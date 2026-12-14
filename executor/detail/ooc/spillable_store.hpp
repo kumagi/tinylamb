@@ -31,6 +31,7 @@ class SpillableStore {
     QueryMemoryGrant* grant{nullptr};
     size_t io_buffer_bytes{SpillStore::kBlockSize};
     bool force_spill{false};
+    bool register_consumer_guard{true};
   };
 
   explicit SpillableStore(Options options);
@@ -60,6 +61,16 @@ class SpillableStore {
 
   // Streams the next DataChunk. Returns `false` at EOF.
   [[nodiscard]] StatusOr<bool> NextChunk(DataChunk* chunk_out);
+
+  // Streams the next DataChunk, moving resident chunks out (and releasing their
+  // charge) when stored in memory. Single-pass: ResetCursor() returns
+  // kInvalidArgument once a resident chunk has been moved out.
+  [[nodiscard]] StatusOr<bool> NextChunkMove(DataChunk* chunk_out);
+
+  // Zero-copy view for resident chunks; when spilled, decodes the next chunk
+  // into `spill_scratch` and sets `*chunk_out = spill_scratch`.
+  [[nodiscard]] StatusOr<bool> NextChunkView(const DataChunk** chunk_out,
+                                             DataChunk* spill_scratch);
 
   // Convenience row-at-a-time cursor layered over buffered chunks.
   [[nodiscard]] StatusOr<bool> NextRow(Row* row_out,
@@ -99,6 +110,10 @@ class SpillableStore {
   // Release a scratch buffer grown by an oversized single-row frame so its
   // high-water capacity does not stay charged against the operator budget.
   void TrimCodecScratch();
+  // Synchronizes `scratch_codec_.capacity()` against `grant_cache_` when
+  // budgeted; releases scratch capacity if reservation cannot be satisfied.
+  void SyncCodecScratchCharge() noexcept;
+  void ReleaseCodecScratch() noexcept;
 
   Options options_;
   SpillStore::LifetimeTokenHandle spill_store_alive_;
@@ -110,12 +125,15 @@ class SpillableStore {
   size_t staging_bytes_{0};
   size_t staging_reserved_bytes_{0};
   size_t mem_bytes_{0};
+  size_t mem_chunks_cap_reserved_bytes_{0};
+  size_t scratch_reserved_bytes_{0};
   size_t peak_mem_bytes_{0};
   uint64_t spilled_bytes_{0};
   uint64_t total_rows_{0};
 
   bool spilled_{false};
   bool sealed_{false};
+  bool moved_consumed_{false};
   // Append allocation failures can leave a partially modified staging chunk;
   // latch the failure so no partial store can later be sealed or read.
   Status failure_status_{Status::kSuccess};
@@ -127,6 +145,7 @@ class SpillableStore {
   std::unique_ptr<SpillSegmentReader> reader_;
   size_t mem_cursor_idx_{0};
   DataChunk active_read_chunk_;
+  const DataChunk* active_read_view_{nullptr};
   size_t active_read_row_{0};
 };
 

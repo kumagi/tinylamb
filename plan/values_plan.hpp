@@ -17,6 +17,9 @@ class ValuesPlan final : public PlanBase {
   ValuesPlan(Schema schema, std::vector<Row> rows);
   ValuesPlan(Schema schema, std::shared_ptr<const std::vector<Row>> rows);
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kValues;
+  }
   Executor EmitExecutor(TransactionContext& context) const override;
   [[nodiscard]] const Table* ScanSource() const override { return nullptr; }
   [[nodiscard]] const TableStatistics& GetStats() const override {
@@ -60,6 +63,9 @@ class DummyScanPlan final : public PlanBase {
  public:
   DummyScanPlan();
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kDummyScan;
+  }
   Executor EmitExecutor(TransactionContext& context) const override;
   [[nodiscard]] const Table* ScanSource() const override { return nullptr; }
   [[nodiscard]] const TableStatistics& GetStats() const override {

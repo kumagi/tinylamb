@@ -29,6 +29,7 @@
 #include "expression/column_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
+#include "expression/proto_schema.hpp"
 #include "page/row_position.hpp"
 #include "transaction/transaction.hpp"
 #include "type/collation.hpp"
@@ -728,6 +729,7 @@ TEST(SortCollationTest, MergeAppendFoldsACollatedKey) {
 }
 
 TEST(SortCollationTest, SortExecutorOrdersUntaggedEnumStringsByEnumRank) {
+  const ScopedComplianceEnumOrdering enum_scope;
   const std::vector<Row> rows{Row({Value("TESTENUM0")}),
                               Row({Value("TESTENUMNEGATIVE")}),
                               Row({Value("TESTENUM1")})};

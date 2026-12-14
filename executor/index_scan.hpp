@@ -26,6 +26,7 @@
 #include <string>
 #include <vector>
 
+#include "common/runtime_filter.hpp"
 #include "executor/executor_base.hpp"
 #include "expression/expression.hpp"
 #include "expression/named_expression.hpp"
@@ -137,16 +138,6 @@ class IndexScan : public ExecutorBase {
     std::shared_ptr<const RuntimeFilterGroup> group;
     slot_t output_col{0};
     ValueType type{ValueType::kInt64};
-  };
-  struct VarcharRuntimeFilterEntry {
-    std::shared_ptr<const RuntimeFilterGroup> group;
-    slot_t output_col{0};
-  };
-  struct CompositeRuntimeFilterEntry {
-    std::shared_ptr<const RuntimeFilterGroup> group;
-    std::vector<slot_t> output_cols;
-    std::vector<ValueType> types;
-    std::vector<bool> case_insensitive;
   };
   std::vector<IntRuntimeFilterEntry> runtime_filters_;
   std::vector<VarcharRuntimeFilterEntry> varchar_runtime_filters_;

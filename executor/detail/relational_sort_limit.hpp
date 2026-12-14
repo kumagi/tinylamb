@@ -351,7 +351,20 @@ class ExternalKeyedSorter {
         RETURN_IF_FAIL(FlushRun());
       }
     }
-    charge_.Add(entry_bytes);
+    if (!charge_.TryAdd(entry_bytes)) {
+      if (!sortable_.empty()) {
+        RETURN_IF_FAIL(FlushRun());
+      }
+      if (!charge_.TryAdd(entry_bytes)) {
+        // When even a single row exceeds the remaining budget, spill it as a
+        // 1-row run so tight-budget queries still make forward progress.
+        SpillFile run;
+        RETURN_IF_FAIL(run.Append(EncodeKeyedRunRow(std::move(keyed))));
+        RETURN_IF_FAIL(run.FinishWriting());
+        sorted_runs_.push_back(std::move(run));
+        return Status::kSuccess;
+      }
+    }
     buffered_bytes_ += entry_bytes;
     sortable_.push_back(std::move(keyed));
     return Status::kSuccess;

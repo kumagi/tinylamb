@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/hash.hpp"
 #include "common/parallel_work.hpp"
 #include "common/status_or.hpp"
 #include "database/transaction_context.hpp"
@@ -185,9 +186,9 @@ class FlatJoinValueBuckets {
       return 0;  // callers guard empty tables before dereferencing
     }
     if constexpr (std::is_same_v<Key, int64_t>) {
-      uint64_t x = static_cast<uint64_t>(key) * 0x9e3779b97f4a7c15ULL;
-      x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-      return static_cast<size_t>(x ^ (x >> 31)) & (buckets_.size() - 1);
+      return static_cast<size_t>(
+                 SplitMix64Finalizer(static_cast<uint64_t>(key))) &
+             (buckets_.size() - 1);
     } else {
       return hash_(key) & (buckets_.size() - 1);
     }
@@ -305,15 +306,11 @@ class ShardedFlatJoinValueBuckets {
   }
 
   [[nodiscard]] uint64_t HashKey(const Key& key) const {
-    uint64_t h = 0;
     if constexpr (std::is_same_v<Key, int64_t>) {
-      h = static_cast<uint64_t>(key) * 0x94d049bb133111ebULL;
+      return Fmix64(static_cast<uint64_t>(key));
     } else {
-      h = static_cast<uint64_t>(hash_(key));
+      return Fmix64(static_cast<uint64_t>(hash_(key)));
     }
-    h ^= h >> 33;
-    h *= 0xff51afd7ed558ccdULL;
-    return h ^ (h >> 33);
   }
 
   [[nodiscard]] std::pair<const_iterator, const_iterator> equal_range(

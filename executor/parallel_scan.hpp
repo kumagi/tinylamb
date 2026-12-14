@@ -3,21 +3,19 @@
 #define TINYLAMB_EXECUTOR_PARALLEL_SCAN_HPP
 
 #include <atomic>
-#include <condition_variable>
 #include <cstddef>
 #include <deque>
 #include <exception>
 #include <functional>
 #include <limits>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <thread>
 #include <utility>
 #include <vector>
 
 #include "common/parallel_work.hpp"
+#include "common/runtime_filter.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/executor_base.hpp"
 #include "table/full_scan_iterator.hpp"
@@ -143,12 +141,13 @@ class ParallelScan final : public ExecutorBase {
     return projected_schema_ ? *projected_schema_ : table_->GetSchema();
   }
   void Start(size_t batch_size);
-  void RunWorker(size_t batch_size, size_t worker_index);
-  bool Enqueue(size_t morsel_index, DataChunk chunk,
-               bool needs_recheck = false);
-  // Re-checks parked rows (programs raised in the workers) and appends the
-  // survivors to `destination`.  Runs on the consumer thread at end-of-scan.
-  size_t DrainDeferred(DataChunk* destination, size_t max_rows);
+  struct InflightChunk {
+    DataChunk chunk;
+    bool needs_recheck{false};
+  };
+  [[nodiscard]] Status DecodeMorsel(size_t morsel_index, size_t batch_size,
+                                    bool kleene_enabled,
+                                    std::deque<InflightChunk>* out_chunks);
 
   Transaction* txn_;
   const Table* table_;
@@ -160,7 +159,6 @@ class ParallelScan final : public ExecutorBase {
   bool ordered_{false};
   std::vector<Table::ScanMorsel> morsels_;
   size_t worker_count_{1};
-  size_t max_ready_chunks_{2};
 
   // Row predicate decided in the decode workers (see SetRowFilter).  Set
   // once before Start(); read-only afterwards.
@@ -177,52 +175,17 @@ class ParallelScan final : public ExecutorBase {
     slot_t output_col{0};
     ValueType type{ValueType::kInt64};
   };
-  struct VarcharRuntimeFilterEntry {
-    std::shared_ptr<const RuntimeFilterGroup> group;
-    slot_t table_col{0};
-    slot_t output_col{0};
-  };
-  struct CompositeRuntimeFilterEntry {
-    std::shared_ptr<const RuntimeFilterGroup> group;
-    std::vector<slot_t> table_cols;
-    std::vector<slot_t> output_cols;
-    std::vector<ValueType> types;
-    std::vector<bool> case_insensitive;
-  };
   std::vector<IntRuntimeFilterEntry> runtime_filters_;
   std::vector<VarcharRuntimeFilterEntry> varchar_runtime_filters_;
   std::vector<CompositeRuntimeFilterEntry> composite_runtime_filters_;
-  // Rows whose worker program raised, waiting for the context-free AST
-  // re-check on the consumer thread.  Rare: guarded by deferred_mutex_.
-  std::mutex deferred_mutex_;
-  std::vector<std::pair<Row, RowPosition>> deferred_;
-  size_t deferred_offset_{0};
-  bool deferred_drained_{false};
+  std::vector<ValueType> projection_types_;
+  bool copy_append_{false};
 
-  // Morsel-ordered handoff.  Workers claim morsels by static rotation
-  // (worker w owns morsels w, w+W, w+2W, ...) and enqueue decoded chunks
-  // under their morsel index; the consumer drains morsel 0's chunks before
-  // morsel 1's and so on.  A morsel with no surviving rows still records
-  // morsels_done_ so the consumer can advance past it.  The output order is
-  // therefore the morsel (page-range) order — a deterministic function of
-  // the table state — instead of the worker-completion order, which made
-  // every downstream accumulation order (join build side, per-group FP
-  // partial sums) scheduling-dependent.  All fields below are guarded by
-  // mutex_.
-  struct InflightChunk {
-    DataChunk chunk;
-    bool needs_recheck{false};
-  };
-  std::map<size_t, std::deque<InflightChunk>> inflight_;
-  size_t inflight_chunks_{0};
+  std::vector<std::deque<InflightChunk>> morsel_chunks_;
   std::vector<bool> morsels_done_;
   size_t next_out_morsel_{0};
 
-  std::vector<std::jthread> workers_;
   std::mutex mutex_;
-  std::condition_variable ready_cv_;
-  std::condition_variable space_cv_;
-  size_t space_waiters_{0};
   bool started_{false};
   bool typed_folded_{false};
   std::atomic<bool> cancelled_{false};

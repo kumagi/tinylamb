@@ -19,12 +19,75 @@ namespace tinylamb {
 
 namespace {
 
-bool AdjacentRowsEqual(const Row& a, const Row& b) {
-  if (a.values_.size() != b.values_.size()) {
+bool ChunkColumnCellEquals(const ColumnVector& col, size_t r1, size_t r2) {
+  if (col.IsHeterogeneous()) {
+    return EqualUnderCollation(col.ValueAt(r1), col.ValueAt(r2));
+  }
+  const bool n1 = col.IsNull(r1);
+  const bool n2 = col.IsNull(r2);
+  if (n1 != n2) {
     return false;
   }
-  for (size_t i = 0; i < a.values_.size(); ++i) {
-    if (!EqualUnderCollation(a[i], b[i])) {
+  if (n1) {
+    return true;
+  }
+  switch (col.Type()) {
+    case ValueType::kInt64:
+    case ValueType::kDate:
+      return col.IntegerData()[r1] == col.IntegerData()[r2];
+    case ValueType::kVarChar:
+      if (col.HasMixedCollation() ||
+          col.ColumnCollation() != Collation::kNone) {
+        return EqualUnderCollation(col.ValueAt(r1), col.ValueAt(r2));
+      }
+      return col.StringData()[r1] == col.StringData()[r2];
+    default:
+      return EqualUnderCollation(col.ValueAt(r1), col.ValueAt(r2));
+  }
+}
+
+bool AdjacentChunkRowsEqual(const DataChunk& chunk, size_t r1, size_t r2) {
+  for (size_t c = 0; c < chunk.ColumnCount(); ++c) {
+    if (!ChunkColumnCellEquals(chunk.ColumnAt(c), r1, r2)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool RowEqualsChunkRow(const Row& prev, const DataChunk& chunk, size_t r) {
+  if (prev.values_.size() != chunk.ColumnCount()) {
+    return false;
+  }
+  for (size_t c = 0; c < chunk.ColumnCount(); ++c) {
+    const ColumnVector& col = chunk.ColumnAt(c);
+    const Value& pv = prev.values_[c];
+    if (!col.IsHeterogeneous()) {
+      const bool cn = col.IsNull(r);
+      if (pv.IsNull() != cn) {
+        return false;
+      }
+      if (cn) {
+        continue;
+      }
+      if ((col.Type() == ValueType::kInt64 && pv.type == ValueType::kInt64 &&
+           col.IsUnsigned() == pv.IsUnsigned()) ||
+          (col.Type() == ValueType::kDate && pv.type == ValueType::kDate)) {
+        if (col.IntegerData()[r] != pv.value.int_value) {
+          return false;
+        }
+        continue;
+      }
+      if (col.Type() == ValueType::kVarChar && pv.type == ValueType::kVarChar &&
+          !col.HasMixedCollation() &&
+          col.ColumnCollation() == Collation::kNone && pv.Collation() == 0) {
+        if (col.StringData()[r] != pv.value.varchar_value) {
+          return false;
+        }
+        continue;
+      }
+    }
+    if (!EqualUnderCollation(pv, col.ValueAt(r))) {
       return false;
     }
   }
@@ -154,8 +217,12 @@ StatusOr<bool> ChunkVectorSource::NextBatch(PipelineContext* /*ctx*/,
 
 Status ChunkVectorSource::OpenParallel(PipelineContext* /*ctx*/,
                                        size_t worker_count) {
-  worker_cursors_.assign(std::max<size_t>(1, worker_count), WorkerCursor{});
-  parallel_chunk_cursor_.store(idx_, std::memory_order_release);
+  const size_t wcount = std::max<size_t>(1, worker_count);
+  parallel_worker_count_ = wcount;
+  worker_cursors_.assign(wcount, WorkerCursor{});
+  for (size_t w = 0; w < wcount; ++w) {
+    worker_cursors_[w].next_chunk = idx_ + w;
+  }
   return Status::kSuccess;
 }
 
@@ -193,11 +260,13 @@ StatusOr<bool> ChunkVectorSource::NextBatchParallel(PipelineContext* /*ctx*/,
       wc.chunk_idx = std::numeric_limits<size_t>::max();
       wc.row_in_chunk = 0;
     }
-    const size_t c =
-        parallel_chunk_cursor_.fetch_add(1, std::memory_order_relaxed);
+    const size_t c = wc.next_chunk;
     if (c >= chunks_.size()) {
       return false;
     }
+    wc.next_chunk = (chunks_.size() - c <= parallel_worker_count_)
+                        ? chunks_.size()
+                        : (c + parallel_worker_count_);
     DataChunk& cur = chunks_[c];
     if (cur.Empty()) {
       continue;
@@ -215,6 +284,9 @@ StatusOr<bool> SpillableStoreSource::NextBatch(PipelineContext* /*ctx*/,
                                                DataChunk* out,
                                                size_t max_rows) {
   out->Reset();
+  if (eof_) {
+    return false;
+  }
   if (!store_) {
     return StatusError(StatusCode::kRuntimeError,
                        "SpillableStoreSource has null store");
@@ -225,31 +297,45 @@ StatusOr<bool> SpillableStoreSource::NextBatch(PipelineContext* /*ctx*/,
   if (max_rows == 0) {
     return false;
   }
-  while (active_row_ >= active_chunk_.Size()) {
+  while (active_view_ == nullptr || active_row_ >= active_view_->Size()) {
     active_chunk_.Reset();
+    active_view_ = nullptr;
     active_row_ = 0;
-    ASSIGN_OR_RETURN(bool, has, store_->NextChunk(&active_chunk_));
+    ASSIGN_OR_RETURN(bool, has,
+                     store_->NextChunkView(&active_view_, &active_chunk_));
     if (!has) {
+      active_view_ = nullptr;
+      active_chunk_.Reset();
+      store_.reset();
+      eof_ = true;
       return false;
     }
   }
-  if (active_row_ == 0 && active_chunk_.Size() <= max_rows) {
-    *out = std::move(active_chunk_);
-    active_chunk_.Reset();
+  if (active_row_ == 0 && active_view_->Size() <= max_rows) {
+    if (active_view_ == &active_chunk_) {
+      *out = std::move(active_chunk_);
+      active_chunk_.Reset();
+    } else {
+      *out = *active_view_;
+    }
+    active_view_ = nullptr;
     return true;
   }
   const size_t end =
-      active_row_ + std::min(active_chunk_.Size() - active_row_, max_rows);
+      active_row_ + std::min(active_view_->Size() - active_row_, max_rows);
   // Append column-wise from the source so ColumnVector metadata (collation,
   // unsigned flag, heterogeneous layout) is carried over through
   // ObserveSourceCollation; RowAt()+Append() would infer it from the row's
   // per-value tags only and lose a column-level collation.
   for (size_t r = active_row_; r < end; ++r) {
-    out->AppendFrom(active_chunk_, r);
+    out->AppendFrom(*active_view_, r);
   }
   active_row_ = end;
-  if (active_row_ >= active_chunk_.Size()) {
-    active_chunk_.Reset();
+  if (active_row_ >= active_view_->Size()) {
+    if (active_view_ == &active_chunk_) {
+      active_chunk_.Reset();
+    }
+    active_view_ = nullptr;
     active_row_ = 0;
   }
   return true;
@@ -290,30 +376,43 @@ StatusOr<bool> RowVectorSource::NextBatch(PipelineContext* /*ctx*/,
 }
 
 Status RowVectorSource::OpenParallel(PipelineContext* /*ctx*/,
-                                     size_t /*worker_count*/) {
-  parallel_row_cursor_.store(idx_, std::memory_order_release);
+                                     size_t worker_count) {
+  const size_t wcount = std::max<size_t>(1, worker_count);
+  const size_t total = rows_.size();
+  const size_t start_idx = std::min(idx_, total);
+  const size_t rem = total - start_idx;
+  worker_cursors_.assign(wcount, WorkerCursor{});
+  for (size_t w = 0; w < wcount; ++w) {
+    worker_cursors_[w] = WorkerCursor{
+        .next_row = start_idx + (rem * w) / wcount,
+        .end_row = start_idx + (rem * (w + 1)) / wcount,
+    };
+  }
   return Status::kSuccess;
 }
 
 StatusOr<bool> RowVectorSource::NextBatchParallel(PipelineContext* /*ctx*/,
-                                                  size_t /*worker_id*/,
+                                                  size_t worker_id,
                                                   DataChunk* out,
                                                   size_t max_rows) {
   out->Reset();
   if (max_rows == 0) {
     return false;
   }
-  const size_t total = rows_.size();
-  const size_t start =
-      parallel_row_cursor_.fetch_add(max_rows, std::memory_order_relaxed);
-  if (start >= total) {
+  if (worker_id >= worker_cursors_.size()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "RowVectorSource worker_id out of range");
+  }
+  WorkerCursor& wc = worker_cursors_[worker_id];
+  if (wc.next_row >= wc.end_row) {
     return false;
   }
-  const size_t end = std::min(total, start + max_rows);
-  out->Reserve(end - start);
-  for (size_t i = start; i < end; ++i) {
+  const size_t end = std::min(wc.end_row, wc.next_row + max_rows);
+  out->Reserve(end - wc.next_row);
+  for (size_t i = wc.next_row; i < end; ++i) {
     out->Append(std::move(rows_[i]));
   }
+  wc.next_row = end;
   return true;
 }
 
@@ -407,8 +506,6 @@ bool ParallelTableScanSource::AttachCompositeRuntimeFilter(
   const size_t output_cols = OutputColumnCount();
   std::vector<slot_t> table_cols;
   table_cols.reserve(columns.size());
-  std::vector<uint8_t> ci_flags;
-  ci_flags.reserve(case_insensitive.size());
   for (size_t i = 0; i < columns.size(); ++i) {
     const slot_t out_col = columns[i];
     if (out_col >= output_cols) {
@@ -428,7 +525,6 @@ bool ParallelTableScanSource::AttachCompositeRuntimeFilter(
       return false;
     }
     table_cols.push_back(tcol);
-    ci_flags.push_back(case_insensitive[i] ? 1U : 0U);
   }
   constexpr size_t kMaxCompositeRuntimeFilters = 7;
   if (composite_runtime_filters_.size() >= kMaxCompositeRuntimeFilters) {
@@ -438,7 +534,8 @@ bool ParallelTableScanSource::AttachCompositeRuntimeFilter(
       .group = group,
       .table_cols = table_cols,
       .output_cols = columns,
-      .case_insensitive = std::move(ci_flags),
+      .types = types,
+      .case_insensitive = case_insensitive,
   });
   RecordRuntimeFilterPushdown(std::string(schema.Name()), std::move(table_cols),
                               /*is_string=*/true, /*is_composite=*/true, group);
@@ -602,10 +699,6 @@ std::optional<size_t> ParallelTableScanSource::MaxParallelWorkers(
   if (ctx == nullptr || ctx->txn == nullptr) {
     return std::nullopt;
   }
-  if (table_ != nullptr && table_->GetBackingTlcsStore() != nullptr &&
-      HasRuntimeFilters()) {
-    return size_t{1};
-  }
   if (!PrepareMorsels(ctx).ok()) {
     return size_t{1};
   }
@@ -646,8 +739,10 @@ Status ParallelTableScanSource::OpenParallel(PipelineContext* ctx,
       workers_[0].iter->AddVarcharRuntimeFilter(vf.group.get(), vf.table_col);
     }
     for (const auto& cf : composite_runtime_filters_) {
+      std::vector<uint8_t> ci_bytes(cf.case_insensitive.begin(),
+                                    cf.case_insensitive.end());
       workers_[0].iter->AddCompositeRuntimeFilter(cf.group.get(), cf.table_cols,
-                                                  cf.case_insensitive);
+                                                  ci_bytes);
     }
     use_full_scan_tlcs_ = true;
     opened_ = true;
@@ -657,7 +752,9 @@ Status ParallelTableScanSource::OpenParallel(PipelineContext* ctx,
   active_workers_ = std::max<size_t>(1, worker_count);
   workers_.clear();
   workers_.resize(active_workers_);
-  next_morsel_.store(0, std::memory_order_release);
+  for (size_t w = 0; w < active_workers_; ++w) {
+    workers_[w].next_morsel = w;
+  }
   opened_ = true;
   return Status::kSuccess;
 }
@@ -674,7 +771,6 @@ Status ParallelTableScanSource::Reset(PipelineContext* ctx) {
   morsel_status_ = Status::kSuccess;
   opened_ = false;
   active_workers_ = 1;
-  next_morsel_.store(0, std::memory_order_release);
   return Status::kSuccess;
 }
 
@@ -807,6 +903,7 @@ StatusOr<bool> ParallelTableScanSource::NextBatchWorker(PipelineContext* ctx,
   } reject_flush_guard{varchar_rejected, composite_rejected,
                        varchar_runtime_filters_, composite_runtime_filters_};
 
+  bool chunk_initialized = false;
   while (true) {
     RETURN_IF_FAIL(ctx->CheckCancelled());
     if (!w.iter.has_value() || !w.iter->IsValid()) {
@@ -821,12 +918,14 @@ StatusOr<bool> ParallelTableScanSource::NextBatchWorker(PipelineContext* ctx,
         w.eof = true;
         return !out->Empty();
       }
-      const size_t morsel_idx =
-          next_morsel_.fetch_add(1, std::memory_order_relaxed);
+      const size_t morsel_idx = w.next_morsel;
       if (morsel_idx >= morsels_.size()) {
         w.eof = true;
         return !out->Empty();
       }
+      w.next_morsel = (morsels_.size() - morsel_idx <= active_workers_)
+                          ? morsels_.size()
+                          : (morsel_idx + active_workers_);
       w.iter.emplace(table_->BeginMorselScan(
           txn, morsels_[morsel_idx], projection_, nullptr, std::nullopt,
           peek_compares_.empty() ? nullptr : &peek_compares_));
@@ -842,8 +941,10 @@ StatusOr<bool> ParallelTableScanSource::NextBatchWorker(PipelineContext* ctx,
         w.iter->AddVarcharRuntimeFilter(vf.group.get(), vf.table_col);
       }
       for (const auto& cf : composite_runtime_filters_) {
+        std::vector<uint8_t> ci_bytes(cf.case_insensitive.begin(),
+                                      cf.case_insensitive.end());
         w.iter->AddCompositeRuntimeFilter(cf.group.get(), cf.table_cols,
-                                          cf.case_insensitive);
+                                          ci_bytes);
       }
       if (const Status st = w.iter->GetStatus(); !st.ok()) {
         w.iter.reset();
@@ -967,8 +1068,13 @@ StatusOr<bool> ParallelTableScanSource::NextBatchWorker(PipelineContext* ctx,
       // Fall through to row-by-row decode if typed decode declined a layout.
     }
 
-    if (out->ColumnCount() == 0) {
+    // Track initialization separately: a 0-column projection leaves
+    // ColumnCount() == 0 across morsel transitions, so resetting on
+    // ColumnCount() == 0 would wipe rows already collected from an earlier
+    // morsel.
+    if (!chunk_initialized && out->Empty()) {
       out->Reset(output_schema_, std::min(max_rows, kDefaultVectorSize));
+      chunk_initialized = true;
     }
     const bool check_vf = !varchar_runtime_filters_.empty() &&
                           !w.iter->EnforcesVarcharRuntimeFilters();
@@ -1015,7 +1121,7 @@ StatusOr<bool> ParallelTableScanSource::NextBatchWorker(PipelineContext* ctx,
               AppendTupleKeyInt64(&w.tuple_buf, v.value.int_value);
             } else if (v.type == ValueType::kVarChar) {
               AppendTupleKeyString(&w.tuple_buf, v.value.varchar_value,
-                                   cf.case_insensitive[i] != 0U);
+                                   cf.case_insensitive[i]);
             } else {
               type_ok = false;
               break;
@@ -1098,31 +1204,51 @@ void ParallelTableScanSource::Explain(std::ostream& out, int indent) const {
 }
 
 FilterOp::FilterOp(Expression predicate, Schema input_schema)
-    : predicate_(std::move(predicate)),
-      input_schema_(std::move(input_schema)),
-      selection_(
-          std::make_unique<Selection>(predicate_, input_schema_, nullptr)) {
+    : predicate_(std::move(predicate)), input_schema_(std::move(input_schema)) {
+  auto compiled = std::make_shared<SharedCompiledFilter>();
   if (predicate_ && predicate_->Type() == TypeTag::kConstantValue) {
     const Value& v = predicate_->AsConstantValue().GetValue();
     if (!v.IsNull() && v.Truthy()) {
-      always_true_ = true;
+      compiled->always_true = true;
     } else {
-      always_false_ = true;
+      compiled->always_false = true;
     }
   } else if (predicate_ && BytecodeEnabled()) {
-    bytecode_ = BytecodeCompiler::Compile(predicate_, input_schema_,
-                                          BytecodeCompiler::Context::kFilter);
-    if (bytecode_.has_value()) {
+    compiled->bytecode = BytecodeCompiler::Compile(
+        predicate_, input_schema_, BytecodeCompiler::Context::kFilter);
+    if (compiled->bytecode.has_value()) {
       std::vector<uint8_t> seen(input_schema_.ColumnCount(), 0);
-      for (const BytecodeInstruction& inst : bytecode_->Instructions()) {
+      for (const BytecodeInstruction& inst :
+           compiled->bytecode->Instructions()) {
         if (inst.opcode == BytecodeOp::kLoadColumn &&
             inst.operand < seen.size() && seen[inst.operand] == 0) {
           seen[inst.operand] = 1;
-          referenced_cols_.push_back(inst.operand);
+          compiled->referenced_cols.push_back(inst.operand);
         }
       }
     }
   }
+  compiled_ = std::move(compiled);
+  selection_ = std::make_unique<Selection>(predicate_, input_schema_, nullptr);
+}
+
+FilterOp::FilterOp(Expression predicate, Schema input_schema,
+                   std::shared_ptr<const SharedCompiledFilter> compiled)
+    : predicate_(std::move(predicate)),
+      input_schema_(std::move(input_schema)),
+      compiled_(std::move(compiled)) {}
+
+std::unique_ptr<PipelineOperator> FilterOp::CloneForWorker() const {
+  return std::unique_ptr<FilterOp>(
+      new FilterOp(predicate_, input_schema_, compiled_));
+}
+
+Selection* FilterOp::EnsureSelection() {
+  if (selection_ == nullptr) {
+    selection_ =
+        std::make_unique<Selection>(predicate_, input_schema_, nullptr);
+  }
+  return selection_.get();
 }
 
 Status FilterOp::ProcessInPlaceSelection(PipelineContext* /*ctx*/,
@@ -1137,7 +1263,7 @@ Status FilterOp::ProcessInPlaceSelection(PipelineContext* /*ctx*/,
   const size_t n = chunk->Size();
   const bool matching_width =
       (chunk->ColumnCount() == input_schema_.ColumnCount());
-  if (always_false_) {
+  if (compiled_->always_false) {
     ++empty_batches_;
     if (selection_ != nullptr) {
       selection_->RecordEvaluated(n, 0);
@@ -1146,7 +1272,7 @@ Status FilterOp::ProcessInPlaceSelection(PipelineContext* /*ctx*/,
     *handled = true;
     return Status::kSuccess;
   }
-  if (always_true_ && matching_width) {
+  if (compiled_->always_true && matching_width) {
     ++all_pass_batches_;
     if (selection_ != nullptr) {
       selection_->RecordEvaluated(n, n);
@@ -1154,11 +1280,12 @@ Status FilterOp::ProcessInPlaceSelection(PipelineContext* /*ctx*/,
     *handled = true;
     return Status::kSuccess;
   }
-  if (!bytecode_ || !matching_width) {
+  if (!compiled_->bytecode || !matching_width) {
     return Status::kSuccess;
   }
   if (!chunk->HasSelection()) {
-    StatusOr<ColumnVector> batch = bytecode_->TryEvaluateBatch(*chunk);
+    StatusOr<ColumnVector> batch =
+        compiled_->bytecode->TryEvaluateBatch(*chunk);
     if (!batch.HasValue()) {
       return Status::kSuccess;
     }
@@ -1208,7 +1335,7 @@ Status FilterOp::ProcessInPlaceSelection(PipelineContext* /*ctx*/,
 
   // Evaluate directly on the already-active SelectionVector without copying
   // columns (only referencing surviving physical indices).
-  if (!bytecode_->FastInterpretable()) {
+  if (!compiled_->bytecode->FastInterpretable()) {
     return Status::kSuccess;
   }
   const std::span<const uint32_t> sel = chunk->Selection();
@@ -1220,7 +1347,7 @@ Status FilterOp::ProcessInPlaceSelection(PipelineContext* /*ctx*/,
     sel_sv_bufs_.resize(ncols);
   }
   bool views_ok = true;
-  for (uint16_t c : referenced_cols_) {
+  for (uint16_t c : compiled_->referenced_cols) {
     if (c >= ncols) {
       views_ok = false;
       break;
@@ -1333,7 +1460,7 @@ Status FilterOp::ProcessInPlaceSelection(PipelineContext* /*ctx*/,
       .fallback = &sel_sink_fallback_,
   };
   Status eval_err = Status::kSuccess;
-  const auto st = bytecode_->TryEvaluateColumnarBatch(
+  const auto st = compiled_->bytecode->TryEvaluateColumnarBatch(
       std::span<const BytecodeColumnView>(sel_col_views_.data(), ncols),
       sel.data(), n, &sink, &eval_err);
   if (st == BytecodeProgram::FastEval::kError) {
@@ -1411,14 +1538,14 @@ Status FilterOp::ProcessPassThrough(PipelineContext* /*ctx*/,
   const size_t n = input.Size();
   const bool matching_width =
       (input.ColumnCount() == input_schema_.ColumnCount());
-  if (always_false_) {
+  if (compiled_->always_false) {
     ++empty_batches_;
     if (selection_ != nullptr) {
       selection_->RecordEvaluated(n, 0);
     }
     return Status::kSuccess;
   }
-  if (always_true_ && matching_width) {
+  if (compiled_->always_true && matching_width) {
     *passed_through = true;
     ++all_pass_batches_;
     if (selection_ != nullptr) {
@@ -1426,8 +1553,8 @@ Status FilterOp::ProcessPassThrough(PipelineContext* /*ctx*/,
     }
     return Status::kSuccess;
   }
-  if (bytecode_ && matching_width) {
-    StatusOr<ColumnVector> batch = bytecode_->TryEvaluateBatch(input);
+  if (compiled_->bytecode && matching_width) {
+    StatusOr<ColumnVector> batch = compiled_->bytecode->TryEvaluateBatch(input);
     if (batch.HasValue()) {
       const ColumnVector& column = batch.Value();
       selection_vector_.clear();
@@ -1481,9 +1608,10 @@ Status FilterOp::ProcessPassThrough(PipelineContext* /*ctx*/,
     }
   }
   output->Reset(input_schema_, n);
-  selection_->AppendSelected(input, output);
-  if (selection_->GetStatus() != Status::kSuccess) {
-    return selection_->GetStatus();
+  Selection* sel = EnsureSelection();
+  sel->AppendSelected(input, output);
+  if (sel->GetStatus() != Status::kSuccess) {
+    return sel->GetStatus();
   }
   if (output->Empty()) {
     ++empty_batches_;
@@ -1506,9 +1634,66 @@ void FilterOp::DumpExplain(std::ostream& out, int indent) const {
 ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
                      Schema input_schema)
     : expressions_(std::move(expressions)),
+      input_schema_(std::move(input_schema)) {
+  auto compiled = std::make_shared<SharedCompiledProject>();
+  bool direct_ok = !expressions_.empty();
+  for (const NamedExpression& named : expressions_) {
+    if (!named.expression ||
+        named.expression->Type() != TypeTag::kColumnValue) {
+      direct_ok = false;
+      break;
+    }
+    const int slot =
+        input_schema_.Offset(named.expression->AsColumnValue().GetColumnName());
+    if (slot < 0) {
+      direct_ok = false;
+      break;
+    }
+    compiled->direct_cols.push_back(static_cast<size_t>(slot));
+  }
+  if (direct_ok) {
+    compiled->is_direct = true;
+  } else {
+    compiled->direct_cols.clear();
+    auto explain_proj =
+        std::make_shared<Projection>(expressions_, input_schema_, nullptr);
+    if (BytecodeEnabled() && explain_proj->CseUseCounts().empty()) {
+      compiled->bytecodes.reserve(expressions_.size());
+      bool all_ok = !expressions_.empty();
+      for (const NamedExpression& named : expressions_) {
+        std::optional<BytecodeProgram> bc =
+            BytecodeCompiler::Compile(named.expression, input_schema_);
+        if (!bc.has_value()) {
+          all_ok = false;
+        }
+        compiled->bytecodes.push_back(std::move(bc));
+      }
+      compiled->all_bytecode_direct = all_ok;
+    }
+    compiled->explain_projection = std::move(explain_proj);
+  }
+  compiled_ = std::move(compiled);
+}
+
+ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
+                     Schema input_schema,
+                     std::shared_ptr<const SharedCompiledProject> compiled)
+    : expressions_(std::move(expressions)),
       input_schema_(std::move(input_schema)),
-      projection_(
-          std::make_unique<Projection>(expressions_, input_schema_, nullptr)) {}
+      compiled_(std::move(compiled)) {}
+
+std::unique_ptr<PipelineOperator> ProjectOp::CloneForWorker() const {
+  return std::unique_ptr<ProjectOp>(
+      new ProjectOp(expressions_, input_schema_, compiled_));
+}
+
+Projection* ProjectOp::EnsureProjection() {
+  if (projection_ == nullptr) {
+    projection_ =
+        std::make_unique<Projection>(expressions_, input_schema_, nullptr);
+  }
+  return projection_.get();
+}
 
 Status ProjectOp::Process(PipelineContext* /*ctx*/, const DataChunk& input,
                           DataChunk* output, bool* exhausted) {
@@ -1517,21 +1702,63 @@ Status ProjectOp::Process(PipelineContext* /*ctx*/, const DataChunk& input,
   if (input.Empty()) {
     return Status::kSuccess;
   }
+  if (compiled_->is_direct && input.HasLayout(input_schema_) &&
+      input.Size() <= std::numeric_limits<uint32_t>::max()) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    direct_selection_.resize(input.Size());
+    for (size_t i = 0; i < input.Size(); ++i) {
+      direct_selection_[i] = static_cast<uint32_t>(i);
+    }
+    output->AppendGatherProjected(input, direct_selection_.data(),
+                                  direct_selection_.size(),
+                                  compiled_->direct_cols);
+    return Status::kSuccess;
+  }
+  if (compiled_->all_bytecode_direct && !input.HasSelection() &&
+      input.Size() < JitDefaultThresholdRows()) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    std::vector<ColumnVector> cols;
+    cols.reserve(compiled_->bytecodes.size());
+    std::vector<const ColumnVector*> sources;
+    sources.reserve(compiled_->bytecodes.size());
+    for (const std::optional<BytecodeProgram>& program : compiled_->bytecodes) {
+      ASSIGN_OR_RETURN(ColumnVector, col, program->TryEvaluateBatch(input));
+      cols.push_back(std::move(col));
+      sources.push_back(&cols.back());
+    }
+    output->Reserve(input.Size());
+    for (size_t r = 0; r < input.Size(); ++r) {
+      output->AppendRowFromColumns(sources, r, input.PositionAt(r));
+    }
+    return Status::kSuccess;
+  }
   output->Reserve(input.Size());
-  projection_->ProjectChunk(input, output);
-  if (projection_->GetStatus() != Status::kSuccess) {
-    return projection_->GetStatus();
+  Projection* proj = EnsureProjection();
+  proj->ProjectChunk(input, output);
+  if (proj->GetStatus() != Status::kSuccess) {
+    return proj->GetStatus();
   }
   return Status::kSuccess;
 }
 
 void ProjectOp::DumpExplain(std::ostream& out, int indent) const {
-  if (projection_ != nullptr) {
+  if (compiled_ != nullptr && compiled_->explain_projection != nullptr) {
+    compiled_->explain_projection->DumpHeader(out, indent,
+                                              /*leading_indent=*/true);
+    out << "\n";
+  } else if (projection_ != nullptr) {
     projection_->DumpHeader(out, indent, /*leading_indent=*/true);
     out << "\n";
   } else {
     out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
-        << Describe() << "\n";
+        << "Projection: [";
+    for (size_t i = 0; i < expressions_.size(); ++i) {
+      if (i > 0) {
+        out << ", ";
+      }
+      out << expressions_[i];
+    }
+    out << "]\n";
   }
 }
 
@@ -1561,7 +1788,7 @@ FusedFilterProjectOp::FusedFilterProjectOp(
           expressions_, evaluate_expressions_ ? narrow_schema_ : input_schema_,
           nullptr)) {
   if (BytecodeEnabled() &&
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_STAGE_JIT") == nullptr &&
+      !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT") &&
       !expressions_.empty()) {
     bool output_types_ok = true;
     if (output_schema_.ColumnCount() == expressions_.size()) {
@@ -1928,14 +2155,24 @@ Status AdjacentDistinctOp::Process(PipelineContext* /*ctx*/,
                                    const DataChunk& input, DataChunk* output,
                                    bool* /*exhausted*/) {
   output->Reset();
+  if (input.Empty()) {
+    return Status::kSuccess;
+  }
   output->Reserve(input.Size());
+  std::optional<size_t> last_in_chunk;
   for (size_t r = 0; r < input.Size(); ++r) {
-    Row row = input.RowAt(r);
-    if (!have_prev_ || !AdjacentRowsEqual(prev_, row)) {
-      prev_ = row;
+    const bool duplicate =
+        last_in_chunk.has_value()
+            ? AdjacentChunkRowsEqual(input, *last_in_chunk, r)
+            : (have_prev_ && RowEqualsChunkRow(prev_, input, r));
+    if (!duplicate) {
+      output->AppendFrom(input, r);
+      last_in_chunk = r;
       have_prev_ = true;
-      output->Append(std::move(row), input.PositionAt(r));
     }
+  }
+  if (last_in_chunk.has_value()) {
+    prev_ = input.RowAt(*last_in_chunk);
   }
   return Status::kSuccess;
 }

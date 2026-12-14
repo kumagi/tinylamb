@@ -25,10 +25,10 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/runtime_filter.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/executor_base.hpp"
 #include "expression/expression.hpp"
-#include "table/fragment/fragment.hpp"
 #include "table/iterator.hpp"
 #include "type/column_name.hpp"
 #include "type/row.hpp"
@@ -65,8 +65,6 @@ class FullScan : public ExecutorBase {
   void Dump(std::ostream& o, int indent) const override;
   StatusOr<bool> TryFoldTypedBatches(
       const std::function<Status(size_t, const TypedCellBatch&)>& consume);
-  [[nodiscard]] StatusOr<ExecResult> ExecuteLSTableFragment(
-      const Fragment& fragment, Runtime runtime = Runtime::kNative) const;
   [[nodiscard]] const Schema& OutputSchema() const { return output_schema_; }
   [[nodiscard]] bool WasTypedFolded() const { return typed_folded_; }
   // Accepts a dynamic join filter published by the hash join this scan probes
@@ -109,17 +107,7 @@ class FullScan : public ExecutorBase {
   std::shared_ptr<const RuntimeFilterGroup> runtime_filter_;
   slot_t runtime_filter_column_{0};
   std::vector<std::shared_ptr<const RuntimeFilterGroup>> extra_runtime_filters_;
-  struct VarcharRuntimeFilterEntry {
-    std::shared_ptr<const RuntimeFilterGroup> group;
-    slot_t output_col{0};
-  };
   std::vector<VarcharRuntimeFilterEntry> varchar_runtime_filters_;
-  struct CompositeRuntimeFilterEntry {
-    std::shared_ptr<const RuntimeFilterGroup> group;
-    std::vector<slot_t> output_cols;
-    std::vector<ValueType> types;
-    std::vector<bool> case_insensitive;
-  };
   std::vector<CompositeRuntimeFilterEntry> composite_runtime_filters_;
   // Owned copy of the schema the projected iterator yields (the table schema
   // when no projection was requested); NextBatch resets chunks to this width.

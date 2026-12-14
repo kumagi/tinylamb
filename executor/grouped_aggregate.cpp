@@ -739,11 +739,10 @@ Status HashAggregateExecutor::BuildSerial() {
       const size_t bytes = table_bytes + replay_bytes;
       const bool over_groups = table_.size() >= group_capacity_;
       const bool over_bytes =
-          (options_.memory_budget_bytes != 0 &&
-           (bytes > options_.memory_budget_bytes ||
-            charge.Bytes() > options_.memory_budget_bytes - bytes)) ||
-          !QueryMemoryBudget::Global().CanReserve(bytes);
-      if (over_groups || over_bytes) {
+          options_.memory_budget_bytes != 0 &&
+          (bytes > options_.memory_budget_bytes ||
+           charge.Bytes() > options_.memory_budget_bytes - bytes);
+      if (over_groups || over_bytes || !charge.TryAdd(bytes)) {
         // The group table is this shape's memory, and the buffered rows exist
         // only so a later spill can re-group them partition by partition. Once
         // either bound is reached the input read so far is partitioned and the
@@ -759,7 +758,6 @@ Status HashAggregateExecutor::BuildSerial() {
       RETURN_IF_FAIL(AccumulateRow(&table_, image));
       NoteResidentGroups(table_);
       buffer_.push_back(image);
-      charge.Add(bytes);
     }
   }
   if (FailWithChildOf(*child_)) {

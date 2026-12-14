@@ -12,9 +12,12 @@
 #include <utility>
 #include <vector>
 
+#include "common/container_util.hpp"
+#include "common/hash.hpp"
 #include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
 #include "common/scope_exit.hpp"
+#include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
 #include "executor/detail/ooc/external_sorter.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
@@ -47,6 +50,13 @@ void FlushBatchedPeakMemory(size_t current_bytes,
   }
 }
 
+Status CheckGroupAggCancel(const PipelineContext* ctx) noexcept {
+  if (ctx != nullptr) {
+    return ctx->CheckCancelled();
+  }
+  return Transaction::CheckThreadStatementTimeout();
+}
+
 Status MergeAccumulatorDirect(
     relational_detail::AggregateAccumulator* dst,
     const relational_detail::AggregateAccumulator& src,
@@ -64,17 +74,91 @@ Status MergeAccumulatorDirect(
 uint64_t HashGroupKeyForPartition(const Row& key) noexcept {
   uint64_t h = 0x9e3779b97f4a7c15ULL;
   for (size_t i = 0; i < key.Count(); ++i) {
-    h = (h << 7) | (h >> 57);
-    h ^= std::hash<Value>{}(key[i]);
-    h *= 0x100000001b3ULL;
+    h = HashCombine64(h, std::hash<Value>{}(key[i]));
   }
-  h ^= h >> 33;
-  h *= 0xff51afd7ed558ccdULL;
-  h ^= h >> 33;
-  return h;
+  return SplitMix64Finalizer(h);
+}
+
+RecursivePartitioner::RowHashFn MakePackedPartitionHash(size_t gcnt) {
+  return [gcnt](const Row& packed) -> uint64_t {
+    uint64_t h = 0x9e3779b97f4a7c15ULL;
+    for (size_t i = 0; i < gcnt && i < packed.Count(); ++i) {
+      h = HashCombine64(h, std::hash<Value>{}(packed[i]));
+    }
+    return SplitMix64Finalizer(h);
+  };
 }
 
 uint64_t HashGroupKeyRow(const Row& key) { return std::hash<Row>{}(key); }
+
+bool NeedsGroupAggCanonicalization(const Value& value, size_t depth = 0) {
+  if (value.IsNull() || depth >= Value::kMaxArrayNestingDepth) {
+    return false;
+  }
+  if (value.type == ValueType::kStruct) {
+    for (const auto& [_, field] : value.StructFields()) {
+      if (NeedsGroupAggCanonicalization(field, depth + 1)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (value.type == ValueType::kArray) {
+    for (const Value& elem : value.ArrayElements()) {
+      if (NeedsGroupAggCanonicalization(elem, depth + 1)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (value.type == ValueType::kVarChar && !value.IsInterval() &&
+      !value.IsJson() && CollationOf(value) == Collation::kCaseInsensitive) {
+    return std::ranges::any_of(value.value.varchar_value,
+                               [](char c) { return c >= 'A' && c <= 'Z'; });
+  }
+  if (value.type == ValueType::kDouble) {
+    const double d = value.value.double_value;
+    return std::isnan(d) || (d == 0.0 && std::signbit(d));
+  }
+  return false;
+}
+
+Value CanonicalGroupAggValue(const Value& value, size_t depth = 0) {
+  if (depth == 0 && value.type != ValueType::kStruct &&
+      value.type != ValueType::kArray) {
+    return relational_detail::CanonicalDistinctValue(value);
+  }
+  if (value.IsNull() || depth >= Value::kMaxArrayNestingDepth) {
+    return value;
+  }
+  if (value.type == ValueType::kStruct) {
+    if (!NeedsGroupAggCanonicalization(value, depth)) {
+      return value;
+    }
+    const auto& fields = value.StructFields();
+    std::vector<std::pair<std::string, Value>> canonical_fields;
+    canonical_fields.reserve(fields.size());
+    for (const auto& [name, field] : fields) {
+      canonical_fields.emplace_back(name,
+                                    CanonicalGroupAggValue(field, depth + 1));
+    }
+    return Value::Struct(std::move(canonical_fields));
+  }
+  if (value.type == ValueType::kArray) {
+    if (!NeedsGroupAggCanonicalization(value, depth)) {
+      return value;
+    }
+    const auto& elems = value.ArrayElements();
+    std::vector<Value> canonical_elems;
+    canonical_elems.reserve(elems.size());
+    for (const Value& elem : elems) {
+      canonical_elems.push_back(CanonicalGroupAggValue(elem, depth + 1));
+    }
+    return Value::Array(std::move(canonical_elems),
+                        value.ArrayElementSqlType());
+  }
+  return relational_detail::CanonicalDistinctValue(value);
+}
 
 StatusOr<bool> EvaluateHavingOnRow(
     const Expression& having_predicate,
@@ -210,6 +294,10 @@ constexpr size_t SaturatingAddBytes(size_t a, size_t b) noexcept {
   return b > std::numeric_limits<size_t>::max() - a
              ? std::numeric_limits<size_t>::max()
              : a + b;
+}
+
+constexpr bool WillAddExceed(size_t a, size_t b, size_t limit) noexcept {
+  return limit > 0 && (a > limit || b > limit - a);
 }
 
 // Validity-bitmap popcount bulk path for COUNT(col): 64 rows per popcount op.
@@ -979,10 +1067,6 @@ StatusOr<bool> TryBulkAccumulateUngroupedColumn(
 
 // Streams finished aggregate rows lazily from PartitionLeafSet one leaf at a
 // time so working memory stays <= B_op throughout Finalize -> NextBatch.
-// NOLINTNEXTLINE(cppcoreguidelines-special-member-functions) guard type is
-// non-copyable by design
-constexpr size_t kDeferredGroupCount = std::numeric_limits<size_t>::max();
-
 class
     GroupAggLeafSource final  // NOLINT(cppcoreguidelines-special-member-functions):
                               // scope-owned cleanup.
@@ -1063,13 +1147,17 @@ class
 
   ~GroupAggLeafSource() override { ReleaseResources(); }
 
-  StatusOr<bool> NextBatch(PipelineContext* /*ctx*/, DataChunk* out,
+  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
                            size_t max_rows) override {
     out->Reset();
     if (max_rows == 0) {
       return false;
     }
+    size_t loop_iter = 0;
     while (out->Empty()) {
+      if ((loop_iter++ & 4095U) == 0) {
+        RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+      }
       if (LimitReached()) {
         ReleaseResources();
         return false;
@@ -1088,8 +1176,12 @@ class
         const size_t cap = std::min(max_rows, remaining_limit);
         const size_t avail = active_table_->size() - active_table_cursor_;
         out->Reserve(std::min(avail, cap));
+        size_t emit_iter = 0;
         while (active_table_cursor_ < active_table_->size() &&
                out->Size() < cap && !LimitReached()) {
+          if ((emit_iter++ & 4095U) == 0) {
+            RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+          }
           ASSIGN_OR_RETURN(Row, finished,
                            active_table_->Finish(active_table_cursor_++));
           RETURN_IF_FAIL(TryEmitGroupRow(out, std::move(finished)).GetStatus());
@@ -1108,7 +1200,7 @@ class
       }
 
       if (multi_distinct_grouped_ != nullptr) {
-        RETURN_IF_FAIL(PumpMultiDistinctGrouped(out, max_rows));
+        RETURN_IF_FAIL(PumpMultiDistinctGrouped(ctx, out, max_rows));
         if (!out->Empty()) {
           return true;
         }
@@ -1116,7 +1208,7 @@ class
       }
 
       if (skew_sorter_ != nullptr) {
-        RETURN_IF_FAIL(PumpSkewSorter(out, max_rows));
+        RETURN_IF_FAIL(PumpSkewSorter(ctx, out, max_rows));
         if (!out->Empty()) {
           return true;
         }
@@ -1133,7 +1225,7 @@ class
       const size_t op_budget = EffectiveLeafBudgetBytes();
       if (leaf.skew_fallback ||
           (op_budget > 0 && leaf.estimated_bytes > op_budget)) {
-        RETURN_IF_FAIL(StartSkewLeaf(current_leaf));
+        RETURN_IF_FAIL(StartSkewLeaf(ctx, current_leaf));
         ++leaf_idx_;
         continue;
       }
@@ -1165,9 +1257,13 @@ class
         return Status::kSuccess;
       };
       Status read_st = Status::kSuccess;
+      size_t read_iter = 0;
       if (partial_mode_) {
         read_st = RecursivePartitioner::ReadLeafRows(
             store_, leaf, [&](Row&& packed) -> Status {
+              if ((read_iter++ & 4095U) == 0) {
+                RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+              }
               const size_t before = table->size();
               RETURN_IF_FAIL(MergePackedPartialRow(table.get(), packed));
               if (table->size() > before) {
@@ -1179,6 +1275,9 @@ class
       } else {
         read_st = RecursivePartitioner::ReadLeafRows(
             store_, leaf, [&](Row&& raw) -> Status {
+              if ((read_iter++ & 4095U) == 0) {
+                RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+              }
               ASSIGN_OR_RETURN(Row, key, ExtractKeyFromRaw(raw));
               const size_t before = table->size();
               // FindOrCreate(Row) takes by value, so this lvalue is copied
@@ -1196,7 +1295,7 @@ class
         if (leaf_grant_cache_.has_value()) {
           leaf_grant_cache_->ReleaseAll();
         }
-        RETURN_IF_FAIL(StartSkewLeaf(current_leaf));
+        RETURN_IF_FAIL(StartSkewLeaf(ctx, current_leaf));
         ++leaf_idx_;
         continue;
       }
@@ -1262,7 +1361,7 @@ class
                          EvalRowExpression(group_keys_[i], input_schema_, raw));
         v = std::move(eval_val);
       }
-      vals.push_back(relational_detail::CanonicalDistinctValue(v));
+      vals.push_back(CanonicalGroupAggValue(v));
     }
     return Row(std::move(vals));
   }
@@ -1277,7 +1376,7 @@ class
     std::vector<Value> key_vals;
     key_vals.reserve(gcnt);
     for (size_t i = 0; i < gcnt; ++i) {
-      key_vals.push_back(packed[i]);
+      key_vals.push_back(CanonicalGroupAggValue(packed[i]));
     }
     ASSIGN_OR_RETURN(size_t, gid,
                      table->FindOrCreate(Row(std::move(key_vals))));
@@ -1436,10 +1535,15 @@ class
     return Status::kSuccess;
   }
 
-  Status PumpMultiDistinctGrouped(DataChunk* out, size_t max_rows) {
+  Status PumpMultiDistinctGrouped(PipelineContext* ctx, DataChunk* out,
+                                  size_t max_rows) {
     MultiDistinctGroupedState* st = multi_distinct_grouped_.get();
     const size_t gcnt = group_keys_.size();
+    size_t step_iter = 0;
     while (out->Size() < max_rows && !LimitReached()) {
+      if ((step_iter++ & 4095U) == 0) {
+        RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+      }
       if (!st->has_active_group) {
         const Row* min_key = nullptr;
         if (st->non_distinct_has_head) {
@@ -1475,6 +1579,9 @@ class
       }
 
       while (!st->non_distinct_done) {
+        if ((step_iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+        }
         if (st->non_distinct_needs_advance) {
           RETURN_IF_FAIL(AdvanceMultiDistinctNonDistinct(st));
         }
@@ -1493,6 +1600,9 @@ class
       while (st->distinct_stream_idx < st->distinct_streams.size()) {
         auto& ds = st->distinct_streams[st->distinct_stream_idx];
         while (true) {
+          if ((step_iter++ & 4095U) == 0) {
+            RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+          }
           if (ds.needs_advance) {
             RETURN_IF_FAIL(AdvanceMultiDistinctStream(&ds));
           }
@@ -1553,7 +1663,8 @@ class
   // For ungrouped (global) leaves, each sorter is built and consumed
   // sequentially; for grouped leaves, sorters are built sequentially sorted by
   // (group_keys_, [distinct_val]) and lock-step merged one group at a time.
-  StatusOr<bool> TryStartMultiDistinctSkewLeaf(size_t current_leaf) {
+  StatusOr<bool> TryStartMultiDistinctSkewLeaf(PipelineContext* ctx,
+                                               size_t current_leaf) {
     const PartitionLeaf& leaf = leaves_.leaves[current_leaf];
     if (partial_mode_ || has_collection_agg_ || !has_distinct_state_agg_ ||
         UseSingleCountDistinctSort()) {
@@ -1627,8 +1738,12 @@ class
           std::make_unique<AggregateGroupTable>(&input_schema_, &table_aggs);
       bool any_row = false;
       if (non_distinct_count > 0) {
+        size_t nd_iter = 0;
         RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
             store_, leaf, [&](Row&& raw) -> Status {
+              if ((nd_iter++ & 4095U) == 0) {
+                RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+              }
               if (!any_row) {
                 ASSIGN_OR_RETURN(size_t, gid, table->FindOrCreate(Row{}));
                 (void)gid;
@@ -1647,8 +1762,12 @@ class
             OocSortKey{.column_index = 0, .ignore_collation_tags = true}};
         opts.register_consumer_guard = false;
         ExternalSorter sorter(std::move(opts));
+        size_t dg_read_iter = 0;
         RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
             store_, leaf, [&](Row&& raw) -> Status {
+              if ((dg_read_iter++ & 4095U) == 0) {
+                RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+              }
               if (!any_row) {
                 ASSIGN_OR_RETURN(size_t, gid, table->FindOrCreate(Row{}));
                 (void)gid;
@@ -1666,15 +1785,18 @@ class
                 return Status::kSuccess;
               }
               Row single;
-              single.values_.push_back(
-                  relational_detail::CanonicalDistinctValue(dv));
+              single.values_.push_back(CanonicalGroupAggValue(dv));
               return sorter.AddRow(std::move(single));
             }));
         RETURN_IF_FAIL(sorter.Finish());
         bool have_prev = false;
         Value prev_val;
         Row sorted_row;
+        size_t sort_iter = 0;
         while (true) {
+          if ((sort_iter++ & 4095U) == 0) {
+            RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+          }
           ASSIGN_OR_RETURN(bool, has, sorter.NextRow(&sorted_row));
           if (!has) {
             break;
@@ -1761,8 +1883,12 @@ class
       state->raw_width = input_schema_.ColumnCount();
       RETURN_IF_FAIL(build_nd_sorter(state->raw_width));
       bool first_row = true;
+      size_t nd_iter = 0;
       RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
           store_, leaf, [&](Row&& raw) -> Status {
+            if ((nd_iter++ & 4095U) == 0) {
+              RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+            }
             if (raw.Count() != state->raw_width) {
               if (!first_row) {
                 return StatusError(
@@ -1803,8 +1929,12 @@ class
       opts.keys = std::move(keys);
       opts.register_consumer_guard = false;
       auto sorter = std::make_unique<ExternalSorter>(std::move(opts));
+      size_t dg_iter = 0;
       RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
           store_, leaf, [&](Row&& raw) -> Status {
+            if ((dg_iter++ & 4095U) == 0) {
+              RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+            }
             Value dv;
             if (dg.slot.has_value() && *dg.slot < raw.Count()) {
               dv = raw[*dg.slot];
@@ -1818,9 +1948,8 @@ class
             }
             ASSIGN_OR_RETURN(Row, key, ExtractKeyFromRaw(raw));
             key.values_.reserve(gcnt + 1);
-            key.values_.push_back(
-                dv.IsNull() ? Value()
-                            : relational_detail::CanonicalDistinctValue(dv));
+            key.values_.push_back(dv.IsNull() ? Value()
+                                              : CanonicalGroupAggValue(dv));
             return sorter->AddRow(std::move(key));
           }));
       RETURN_IF_FAIL(sorter->Finish());
@@ -1842,13 +1971,13 @@ class
     return true;
   }
 
-  Status StartSkewLeaf(size_t current_leaf) {
+  Status StartSkewLeaf(PipelineContext* ctx, size_t current_leaf) {
     const PartitionLeaf& leaf = leaves_.leaves[current_leaf];
     if (leaf_grant_cache_.has_value()) {
       leaf_grant_cache_->ReleaseAll();
     }
     ASSIGN_OR_RETURN(bool, handled_multi_distinct,
-                     TryStartMultiDistinctSkewLeaf(current_leaf));
+                     TryStartMultiDistinctSkewLeaf(ctx, current_leaf));
     if (handled_multi_distinct) {
       return Status::kSuccess;
     }
@@ -1880,9 +2009,14 @@ class
       opts.keys = std::move(sort_keys);
       opts.register_consumer_guard = false;
       local_sorter = std::make_unique<ExternalSorter>(std::move(opts));
+      size_t skew_iter = 0;
       RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
-          store_, leaf,
-          [&](Row&& r) { return local_sorter->AddRow(std::move(r)); }));
+          store_, leaf, [&](Row&& r) -> Status {
+            if ((skew_iter++ & 4095U) == 0) {
+              RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+            }
+            return local_sorter->AddRow(std::move(r));
+          }));
     } else {
       // Raw mode: prefix sort keys as trailing columns [raw_cols...,
       // key_0..g-1]
@@ -1928,8 +2062,12 @@ class
       };
       RETURN_IF_FAIL(build_sorter(local_raw_width));
       bool first_row = true;
+      size_t skew_iter = 0;
       RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
           store_, leaf, [&](Row&& raw) -> Status {
+            if ((skew_iter++ & 4095U) == 0) {
+              RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+            }
             if (raw.Count() != local_raw_width) {
               if (!first_row) {
                 return StatusError(
@@ -1961,8 +2099,7 @@ class
                         input_schema_, raw));
                 dv = std::move(ev);
               }
-              raw.values_.push_back(
-                  relational_detail::CanonicalDistinctValue(dv));
+              raw.values_.push_back(CanonicalGroupAggValue(dv));
             }
             return local_sorter->AddRow(std::move(raw));
           }));
@@ -1976,14 +2113,18 @@ class
     return Status::kSuccess;
   }
 
-  Status PumpSkewSorter(DataChunk* out, size_t max_rows) {
+  Status PumpSkewSorter(PipelineContext* ctx, DataChunk* out, size_t max_rows) {
     const size_t gcnt = group_keys_.size();
     const bool single_cd = !partial_mode_ && UseSingleCountDistinctSort();
     const size_t key_start = partial_mode_ ? 0 : skew_raw_width_;
     const size_t suffix_count =
         partial_mode_ ? aggregates_.size() : static_cast<size_t>(single_cd);
     Row sorted_row;
+    size_t pump_iter = 0;
     while (out->Size() < max_rows && !LimitReached()) {
+      if ((pump_iter++ & 4095U) == 0) {
+        RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+      }
       ASSIGN_OR_RETURN(bool, has, skew_sorter_->NextRow(&sorted_row));
       if (!has) {
         if (skew_table_ != nullptr && !skew_table_->empty()) {
@@ -2218,21 +2359,14 @@ struct OocGroupAggSink::CompactState {
                                        size_t ng) noexcept {
     uint64_t h = 0x9e3779b97f4a7c15ULL ^ null_mask;
     for (size_t i = 0; i < ng; ++i) {
-      uint64_t x = static_cast<uint64_t>(kvals[i]) * 0x9e3779b97f4a7c15ULL;
-      x ^= x >> 30;
-      x *= 0xbf58476d1ce4e5b9ULL;
-      h ^= x;
-      h = std::rotl(h, 13) * 0x100000001b3ULL;
+      h = HashCombine64(h,
+                        SplitMix64Finalizer(static_cast<uint64_t>(kvals[i])));
     }
-    h ^= h >> 33;
-    return h;
+    return SplitMix64Finalizer(h);
   }
 
   [[nodiscard]] uint64_t HashGroupKeyForPartition(size_t g) const noexcept {
-    uint64_t h = MixKey(&keys[g * ng], key_nulls[g], ng);
-    h *= 0xff51afd7ed558ccdULL;
-    h ^= h >> 33;
-    return h;
+    return SplitMix64Finalizer(MixKey(&keys[g * ng], key_nulls[g], ng));
   }
 
   void ReserveGroups(size_t expected) {
@@ -2265,6 +2399,31 @@ struct OocGroupAggSink::CompactState {
       next[idx] = gid;
     }
     buckets.swap(next);
+  }
+
+  [[nodiscard]] uint32_t Find(const int64_t* kvals,
+                              uint8_t null_mask) const noexcept {
+    if (buckets.empty()) {
+      return kEmptyBucket;
+    }
+    const size_t mask = buckets.size() - 1;
+    size_t idx = static_cast<size_t>(MixKey(kvals, null_mask, ng)) & mask;
+    while (buckets[idx] != kEmptyBucket) {
+      const uint32_t gid = buckets[idx];
+      if (KeysMatch(gid, kvals, null_mask)) {
+        return gid;
+      }
+      idx = (idx + 1) & mask;
+    }
+    return kEmptyBucket;
+  }
+
+  [[nodiscard]] size_t NextRehashDeltaBytes() const noexcept {
+    if ((num_groups + 1) * 10 < buckets.size() * 7) {
+      return 0;
+    }
+    const size_t next_cap = buckets.empty() ? 16 : buckets.size() * 2;
+    return (next_cap - buckets.size()) * sizeof(uint32_t);
   }
 
   [[nodiscard]] bool KeysMatch(uint32_t gid, const int64_t* kvals,
@@ -2527,11 +2686,11 @@ struct OocGroupAggSink::CompactState {
     if (out_rows->empty()) {
       out_rows->reserve(reserve_groups);
     } else {
-      relational_detail::ReserveGeometric(*out_rows, reserve_groups);
+      ReserveGeometric(*out_rows, reserve_groups);
     }
     for (size_t g = 0; g < num_groups; ++g) {
-      if (ctx != nullptr && (g & 4095U) == 0) {
-        RETURN_IF_FAIL(ctx->CheckCancelled());
+      if ((g & 4095U) == 0) {
+        RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
       }
       if (output_limit.has_value() && out_rows->size() >= *output_limit) {
         break;
@@ -2644,24 +2803,23 @@ bool OocGroupAggSink::HasPendingGroups() const noexcept {
 }
 
 bool OocGroupAggSink::SupportsParallelConsume() const noexcept {
-  try {
-    return std::ranges::all_of(
-        aggregates_, [&](const AggregateExpression* agg) {
-          if (agg == nullptr) {
-            return true;
-          }
-          if (agg->GetType() == AggregationType::kAnyValue) {
-            return false;
-          }
-          const auto shape =
-              relational_detail::AggregateAccumulator::AnalyzeShape(
-                  agg, &input_schema_);
-          relational_detail::AggregateAccumulator probe(agg, shape);
-          return probe.CanSerializePartial();
-        });
-  } catch (...) {
-    return false;
-  }
+  bool ok = false;
+  const Status st = RunExceptionSafe([&]() -> Status {
+    ok = std::ranges::all_of(aggregates_, [&](const AggregateExpression* agg) {
+      if (agg == nullptr) {
+        return true;
+      }
+      if (agg->GetType() == AggregationType::kAnyValue) {
+        return false;
+      }
+      const auto shape = relational_detail::AggregateAccumulator::AnalyzeShape(
+          agg, &input_schema_);
+      relational_detail::AggregateAccumulator probe(agg, shape);
+      return probe.CanSerializePartial();
+    });
+    return Status::kSuccess;
+  });
+  return st.ok() && ok;
 }
 
 void OocGroupAggSink::SetHavingPredicate(Expression predicate) {
@@ -2705,6 +2863,13 @@ void OocGroupAggSink::ResetInt64KeyIndex() noexcept {
   int64_null_group_id_.reset();
   int64_key_type_ = ValueType::kNull;
   int64_key_is_unsigned_ = false;
+  if (int64_index_bytes_ > 0) {
+    ReleaseMemBytes(int64_index_bytes_);
+    if (grant_cache_.has_value()) {
+      grant_cache_->Release(int64_index_bytes_);
+    }
+    int64_index_bytes_ = 0;
+  }
 }
 
 Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
@@ -2963,17 +3128,8 @@ Status OocGroupAggSink::EnsurePartitioner(PipelineContext* ctx) {
   opts.spill_store = &ctx->spill_store;
   opts.memory_budget_bytes = budget_bytes_;
   opts.grant = &ctx->grant;
-  const size_t gcnt = group_keys_.size();
   partitioner_ = std::make_unique<RecursivePartitioner>(
-      opts, [gcnt](const Row& packed) -> uint64_t {
-        uint64_t h = 0x9e3779b97f4a7c15ULL;
-        for (size_t i = 0; i < gcnt && i < packed.Count(); ++i) {
-          h = (h << 7) | (h >> 57);
-          h ^= std::hash<Value>{}(packed[i]);
-          h *= 0x100000001b3ULL;
-        }
-        return h;
-      });
+      opts, MakePackedPartitionHash(group_keys_.size()));
   spilled_ = true;
   return Status::kSuccess;
 }
@@ -3094,8 +3250,7 @@ Status OocGroupAggSink::ExtractCanonicalGroupKeys(const Row& input_row,
           EvalRowExpression(group_keys_[i], input_schema_, input_row));
       v = std::move(eval_val);
     }
-    canonical_out->values_.push_back(
-        relational_detail::CanonicalDistinctValue(v));
+    canonical_out->values_.push_back(CanonicalGroupAggValue(v));
   }
   return Status::kSuccess;
 }
@@ -3124,6 +3279,9 @@ Status OocGroupAggSink::DemoteCompactToAggTable() {
   size_t new_mem = 0;
   std::vector<Value> key_vals(ng);
   for (size_t g = 0; g < compact_->Size(); ++g) {
+    if ((g & 4095U) == 0) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    }
     for (size_t k = 0; k < ng; ++k) {
       key_vals[k] = compact_->KeyValueAt(g, k);
     }
@@ -3182,6 +3340,8 @@ Status OocGroupAggSink::DemoteCompactToAggTable() {
                (na * (sizeof(relational_detail::AggregateAccumulator) + 16)) +
                80;
   }
+  int64_index_bytes_ = int64_group_index_.TableMemoryBytes();
+  new_mem = SaturatingAddBytes(new_mem, int64_index_bytes_);
   if (new_mem > mem_bytes_) {
     const size_t delta = new_mem - mem_bytes_;
     ChargeMemBytes(delta);
@@ -3215,6 +3375,9 @@ Status OocGroupAggSink::FlushCompactInto(RecursivePartitioner* target) {
   const size_t na = compact_->na;
   std::string blob;
   for (size_t g = 0; g < compact_->Size(); ++g) {
+    if ((g & 4095U) == 0) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    }
     std::vector<Value> packed;
     packed.reserve(gcnt + na);
     for (size_t k = 0; k < gcnt; ++k) {
@@ -3252,6 +3415,9 @@ Status OocGroupAggSink::FlushPartialTableInto(RecursivePartitioner* target) {
   }
   const size_t gcnt = group_keys_.size();
   for (size_t g = flushed_groups_; g < agg_table_->size(); ++g) {
+    if (((g - flushed_groups_) & 4095U) == 0) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    }
     const Row& key = agg_table_->Key(g);
     std::vector<Value> packed;
     packed.reserve(gcnt + aggregates_.size());
@@ -3312,7 +3478,11 @@ Status OocGroupAggSink::TransitionNonCombinableToSpill(PipelineContext* ctx) {
         }
         return HashGroupKeyRow(key);
       });
+  size_t spill_iter = 0;
   for (const Row& r : raw_rows_) {
+    if ((spill_iter++ & 4095U) == 0) {
+      RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+    }
     // The partitioner's hash functor cannot return Status; it records an
     // ExtractCanonicalGroupKeys failure in partition_key_status_ and routes
     // the row to bucket 0. Stop immediately so subsequent rows are not
@@ -3549,6 +3719,9 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   const size_t group_cost = compact_->GroupCostBytes();
   std::array<int64_t, 4> kvals{};
   for (size_t idx = 0; idx < active_rows; ++idx) {
+    if ((idx & 4095U) == 0) {
+      RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+    }
     const size_t r =
         use_selection ? static_cast<size_t>(input_filter_selected_[idx]) : idx;
     uint8_t null_mask = 0;
@@ -3574,17 +3747,74 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       }
     }
 
-    bool inserted = false;
-    const uint32_t gid =
-        compact_->FindOrInsert(kvals.data(), null_mask, &inserted);
+    const uint32_t existing_gid = compact_->Find(kvals.data(), null_mask);
+    uint32_t gid = existing_gid;
     bool grant_exhausted = false;
-    if (inserted) {
-      ChargeMemBytes(group_cost);
+    if (existing_gid == CompactState::kEmptyBucket) {
+      const size_t rehash_delta = compact_->NextRehashDeltaBytes();
+      const size_t insert_delta = SaturatingAddBytes(group_cost, rehash_delta);
+      auto would_exceed_before_insert = [&]() -> bool {
+        if (compact_->Size() < 2) {
+          return false;
+        }
+        if (shared_mem_counter_ != nullptr) {
+          if (parent_budget_bytes_ == 0) {
+            return false;
+          }
+          if (spilled_) {
+            const size_t worker_spill_cap =
+                std::max<size_t>(size_t{8} << 10, budget_bytes_);
+            return WillAddExceed(mem_bytes_, insert_delta, worker_spill_cap);
+          }
+          const size_t min_worker_flush =
+              std::max<size_t>(size_t{4} << 10, budget_bytes_ / 2);
+          const size_t total_shared =
+              shared_mem_counter_->load(std::memory_order_relaxed);
+          return WillAddExceed(total_shared, insert_delta,
+                               parent_budget_bytes_) &&
+                 SaturatingAddBytes(mem_bytes_, insert_delta) >=
+                     min_worker_flush;
+        }
+        const size_t pre_agg_cap =
+            spilled_ ? (budget_bytes_ > 0
+                            ? std::max<size_t>(16384, budget_bytes_ / 4)
+                            : (2ULL << 20))
+                     : budget_bytes_;
+        return !compact_->Empty() &&
+               WillAddExceed(mem_bytes_, insert_delta, pre_agg_cap);
+      };
+
+      bool reserved =
+          !grant_cache_.has_value() || grant_cache_->Reserve(insert_delta);
+      size_t charged_delta = insert_delta;
+      if ((!reserved || would_exceed_before_insert()) && !compact_->Empty()) {
+        if (reserved && grant_cache_.has_value()) {
+          grant_cache_->Release(insert_delta);
+        }
+        RETURN_IF_FAIL(EnsurePartitioner(ctx));
+        RETURN_IF_FAIL(FlushCompactInto(partitioner_.get()));
+        restore_latched_types();
+        const size_t fresh_delta =
+            SaturatingAddBytes(group_cost, compact_->NextRehashDeltaBytes());
+        reserved =
+            !grant_cache_.has_value() || grant_cache_->Reserve(fresh_delta);
+        charged_delta = fresh_delta;
+      }
+      grant_exhausted = !reserved;
+      bool inserted = false;
+      RETURN_IF_FAIL(RunAllocSafeWithRollback(
+          [&]() -> Status {
+            gid = compact_->FindOrInsert(kvals.data(), null_mask, &inserted);
+            return Status::kSuccess;
+          },
+          [&]() {
+            if (reserved && grant_cache_.has_value()) {
+              grant_cache_->Release(charged_delta);
+            }
+          }));
+      ChargeMemBytes(charged_delta);
       if (!spilled_) {
         ObserveBatchedPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
-      }
-      if (grant_cache_.has_value() && !grant_cache_->Reserve(group_cost)) {
-        grant_exhausted = true;
       }
     }
 
@@ -3730,7 +3960,12 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
   bool use_selection = false;
   if (input_filter_) {
     if (input_filter_always_false_) {
+      const size_t prev_bucket = filtered_input_rows_ >> 12;
       filtered_input_rows_ += input.Size();
+      if (filtered_input_rows_ == input.Size() ||
+          (filtered_input_rows_ >> 12) != prev_bucket) {
+        RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+      }
       return Status::kSuccess;
     }
     if (!input_filter_always_true_) {
@@ -3750,12 +3985,18 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
             const int64_t* bits = column.IntegerData().data();
             if (column.NullBitmap().empty()) {
               for (size_t i = 0; i < n; ++i) {
+                if ((i & 4095U) == 0) {
+                  RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+                }
                 if (bits[i] != 0) {
                   input_filter_selected_.push_back(static_cast<uint32_t>(i));
                 }
               }
             } else {
               for (size_t i = 0; i < n; ++i) {
+                if ((i & 4095U) == 0) {
+                  RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+                }
                 if (!column.IsNull(i) && bits[i] != 0) {
                   input_filter_selected_.push_back(static_cast<uint32_t>(i));
                 }
@@ -3763,6 +4004,9 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
             }
           } else {
             for (size_t i = 0; i < n; ++i) {
+              if ((i & 4095U) == 0) {
+                RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+              }
               const Value v = column.ValueAt(i);
               if (!v.IsNull() && v.Truthy()) {
                 input_filter_selected_.push_back(static_cast<uint32_t>(i));
@@ -3773,6 +4017,9 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
       }
       if (!used_bytecode) {
         for (size_t i = 0; i < n; ++i) {
+          if ((i & 4095U) == 0) {
+            RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+          }
           ASSIGN_OR_RETURN(
               bool, keep,
               EvaluateHavingOnRow(input_filter_, input_filter_conjuncts_,
@@ -3794,7 +4041,14 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
   }
   const size_t active_rows =
       use_selection ? input_filter_selected_.size() : input.Size();
+  const size_t prev_input_bucket = total_input_rows_ >> 12;
+  const bool check_input_timeout =
+      total_input_rows_ == 0 ||
+      ((total_input_rows_ + active_rows) >> 12) != prev_input_bucket;
   total_input_rows_ += active_rows;
+  if (check_input_timeout) {
+    RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+  }
   const bool always_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
 
   if (group_keys_.empty() && all_combinable_) {
@@ -3829,6 +4083,9 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
         return Status::kSuccess;
       }
       for (size_t r = 0; r < input.Size(); ++r) {
+        if (r > 0 && (r & 4095U) == 0) {
+          RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+        }
         RETURN_IF_FAIL(agg_table_->AccumulateExcludingMask(0, input.RowAt(r),
                                                            handled_mask));
       }
@@ -3859,7 +4116,12 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
               input.Size()) {
         const ColumnVector& col =
             input.ColumnAt(*agg_direct_slots_[a].child_slot);
+        size_t sel_iter = 0;
         for (const uint32_t r : input_filter_selected_) {
+          if (sel_iter > 0 && (sel_iter & 4095U) == 0) {
+            RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+          }
+          ++sel_iter;
           RETURN_IF_FAIL(
               AccumulateDirectColumnCell(aggregates_[a], state, col, r));
         }
@@ -3870,7 +4132,12 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
     if (handled_count == aggregates_.size()) {
       return Status::kSuccess;
     }
+    size_t sel_iter = 0;
     for (const uint32_t r : input_filter_selected_) {
+      if (sel_iter > 0 && (sel_iter & 4095U) == 0) {
+        RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+      }
+      ++sel_iter;
       RETURN_IF_FAIL(
           agg_table_->AccumulateExcludingMask(0, input.RowAt(r), handled_mask));
     }
@@ -3890,23 +4157,8 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
       RETURN_IF_FAIL(FlushPartialTableToPartitioner());
     }
     if (!spilled_ && always_spill) {
-      RecursivePartitioner::Options opts;
-      opts.spill_store = &ctx->spill_store;
-      opts.memory_budget_bytes = budget_bytes_;
-      opts.grant = &ctx->grant;
-      const size_t gcnt = group_keys_.size();
-      partitioner_ = std::make_unique<RecursivePartitioner>(
-          opts, [gcnt](const Row& packed) -> uint64_t {
-            uint64_t h = 0x9e3779b97f4a7c15ULL;
-            for (size_t i = 0; i < gcnt && i < packed.Count(); ++i) {
-              h = (h << 7) | (h >> 57);
-              h ^= std::hash<Value>{}(packed[i]);
-              h *= 0x100000001b3ULL;
-            }
-            return h;
-          });
+      RETURN_IF_FAIL(EnsurePartitioner(ctx));
       RETURN_IF_FAIL(FlushPartialTableToPartitioner());
-      spilled_ = true;
     }
 
     const size_t pre_agg_cap =
@@ -3915,49 +4167,36 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
                                  : (2ULL << 20))
             : budget_bytes_;
 
-    auto flush_if_needed = [&](bool grant_exhausted) -> Status {
-      bool cap_exceeded = false;
-      if (shared_mem_counter_ != nullptr) {
-        if (parent_budget_bytes_ > 0 && agg_table_->size() >= 2) {
-          if (spilled_) {
-            const size_t worker_spill_cap =
-                std::max<size_t>(size_t{8} << 10, budget_bytes_);
-            cap_exceeded = (mem_bytes_ > worker_spill_cap);
-          } else {
-            const size_t min_worker_flush =
-                std::max<size_t>(size_t{4} << 10, budget_bytes_ / 2);
-            cap_exceeded =
-                (shared_mem_counter_->load(std::memory_order_relaxed) >
-                     parent_budget_bytes_ &&
-                 mem_bytes_ >= min_worker_flush);
-          }
-        }
-      } else {
-        cap_exceeded = (pre_agg_cap > 0 && mem_bytes_ > pre_agg_cap &&
-                        agg_table_->size() >= 2);
+    auto would_exceed_for = [&](size_t extra_delta) -> bool {
+      if (agg_table_->size() < 2) {
+        return false;
       }
+      if (shared_mem_counter_ != nullptr) {
+        if (parent_budget_bytes_ == 0) {
+          return false;
+        }
+        if (spilled_) {
+          const size_t worker_spill_cap =
+              std::max<size_t>(size_t{8} << 10, budget_bytes_);
+          return WillAddExceed(mem_bytes_, extra_delta, worker_spill_cap);
+        }
+        const size_t min_worker_flush =
+            std::max<size_t>(size_t{4} << 10, budget_bytes_ / 2);
+        const size_t total_shared =
+            shared_mem_counter_->load(std::memory_order_relaxed);
+        return WillAddExceed(total_shared, extra_delta, parent_budget_bytes_) &&
+               SaturatingAddBytes(mem_bytes_, extra_delta) >= min_worker_flush;
+      }
+      return WillAddExceed(mem_bytes_, extra_delta, pre_agg_cap);
+    };
+
+    auto flush_if_needed = [&](bool grant_exhausted) -> Status {
+      const bool cap_exceeded = would_exceed_for(0);
       const bool grant_flush = grant_exhausted && !agg_table_->empty();
       if (!cap_exceeded && !grant_flush) {
         return Status::kSuccess;
       }
-      if (!spilled_) {
-        RecursivePartitioner::Options opts;
-        opts.spill_store = &ctx->spill_store;
-        opts.memory_budget_bytes = budget_bytes_;
-        opts.grant = &ctx->grant;
-        const size_t gcnt = group_keys_.size();
-        partitioner_ = std::make_unique<RecursivePartitioner>(
-            opts, [gcnt](const Row& packed) -> uint64_t {
-              uint64_t h = 0x9e3779b97f4a7c15ULL;
-              for (size_t i = 0; i < gcnt && i < packed.Count(); ++i) {
-                h = (h << 7) | (h >> 57);
-                h ^= std::hash<Value>{}(packed[i]);
-                h *= 0x100000001b3ULL;
-              }
-              return h;
-            });
-        spilled_ = true;
-      }
+      RETURN_IF_FAIL(EnsurePartitioner(ctx));
       return FlushPartialTableToPartitioner();
     };
 
@@ -4016,24 +4255,63 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
             all_null_keys ? nullptr : key_col.IntegerData().data();
         std::vector<Value> key_scratch(1);
         for (size_t idx = 0; idx < active_rows; ++idx) {
+          if (idx > 0 && (idx & 4095U) == 0) {
+            RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+          }
           const size_t r =
               use_selection ? static_cast<size_t>(input_filter_selected_[idx])
                             : idx;
           const bool is_null_key =
               all_null_keys || (key_has_nulls && key_col.IsNull(r));
           size_t gid = 0;
-          bool inserted = false;
+          bool grant_exhausted = false;
           if (is_null_key) {
             if (int64_null_group_id_.has_value()) {
               gid = *int64_null_group_id_;
             } else {
               key_scratch[0] = Value();
-              const size_t old_groups = agg_table_->size();
-              ASSIGN_OR_RETURN(size_t, created_gid,
-                               agg_table_->FindOrCreate(key_scratch));
+              const size_t est_cost =
+                  EstimateValueMemoryBytes(key_scratch[0]) + 32 +
+                  (aggregates_.size() *
+                   (sizeof(relational_detail::AggregateAccumulator) + 16)) +
+                  80;
+              bool reserved =
+                  !grant_cache_.has_value() || grant_cache_->Reserve(est_cost);
+              if ((!reserved || would_exceed_for(est_cost)) &&
+                  !agg_table_->empty()) {
+                if (reserved && grant_cache_.has_value()) {
+                  grant_cache_->Release(est_cost);
+                }
+                RETURN_IF_FAIL(EnsurePartitioner(ctx));
+                RETURN_IF_FAIL(FlushPartialTableToPartitioner());
+                if (col_type != ValueType::kNull) {
+                  int64_key_type_ = col_type;
+                  int64_key_is_unsigned_ = col_unsigned;
+                }
+                reserved = !grant_cache_.has_value() ||
+                           grant_cache_->Reserve(est_cost);
+              }
+              grant_exhausted = !reserved;
+              size_t created_gid = 0;
+              RETURN_IF_FAIL(RunAllocSafeWithRollback(
+                  [&]() -> Status {
+                    ASSIGN_OR_RETURN(size_t, g,
+                                     agg_table_->FindOrCreate(key_scratch));
+                    created_gid = g;
+                    return Status::kSuccess;
+                  },
+                  [&]() {
+                    if (reserved && grant_cache_.has_value()) {
+                      grant_cache_->Release(est_cost);
+                    }
+                  }));
               gid = created_gid;
               int64_null_group_id_ = gid;
-              inserted = (agg_table_->size() > old_groups);
+              ChargeMemBytes(est_cost);
+              if (!spilled_) {
+                ObserveBatchedPeakMemory(mem_bytes_,
+                                         &last_reported_peak_bytes_);
+              }
             }
           } else {
             const int64_t raw_key = key_data[r];
@@ -4046,28 +4324,56 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
                       ? Value::DateFromDays(raw_key)
                       : (col_unsigned ? Value(raw_key).WithUnsigned()
                                       : Value(raw_key));
-              const size_t old_groups = agg_table_->size();
-              ASSIGN_OR_RETURN(size_t, created_gid,
-                               agg_table_->FindOrCreate(key_scratch));
+              const size_t base_group_cost =
+                  EstimateValueMemoryBytes(key_scratch[0]) + 32 +
+                  (aggregates_.size() *
+                   (sizeof(relational_detail::AggregateAccumulator) + 16)) +
+                  80;
+              size_t rehash_delta = int64_group_index_.NextRehashDeltaBytes();
+              size_t insert_delta =
+                  SaturatingAddBytes(base_group_cost, rehash_delta);
+              bool reserved = !grant_cache_.has_value() ||
+                              grant_cache_->Reserve(insert_delta);
+              if ((!reserved || would_exceed_for(insert_delta)) &&
+                  !agg_table_->empty()) {
+                if (reserved && grant_cache_.has_value()) {
+                  grant_cache_->Release(insert_delta);
+                }
+                RETURN_IF_FAIL(EnsurePartitioner(ctx));
+                RETURN_IF_FAIL(FlushPartialTableToPartitioner());
+                if (col_type != ValueType::kNull) {
+                  int64_key_type_ = col_type;
+                  int64_key_is_unsigned_ = col_unsigned;
+                }
+                rehash_delta = int64_group_index_.NextRehashDeltaBytes();
+                insert_delta =
+                    SaturatingAddBytes(base_group_cost, rehash_delta);
+                reserved = !grant_cache_.has_value() ||
+                           grant_cache_->Reserve(insert_delta);
+              }
+              grant_exhausted = !reserved;
+              size_t created_gid = 0;
+              RETURN_IF_FAIL(RunAllocSafeWithRollback(
+                  [&]() -> Status {
+                    ASSIGN_OR_RETURN(size_t, g,
+                                     agg_table_->FindOrCreate(key_scratch));
+                    int64_group_index_.Insert(raw_key,
+                                              static_cast<uint32_t>(g));
+                    created_gid = g;
+                    return Status::kSuccess;
+                  },
+                  [&]() {
+                    if (reserved && grant_cache_.has_value()) {
+                      grant_cache_->Release(insert_delta);
+                    }
+                  }));
               gid = created_gid;
-              int64_group_index_.Insert(raw_key, static_cast<uint32_t>(gid));
-              inserted = (agg_table_->size() > old_groups);
-            }
-          }
-          bool grant_exhausted = false;
-          if (inserted) {
-            const size_t group_cost =
-                EstimateRowMemoryBytes(agg_table_->Key(gid)) +
-                (aggregates_.size() *
-                 (sizeof(relational_detail::AggregateAccumulator) + 16)) +
-                80;
-            ChargeMemBytes(group_cost);
-            if (!spilled_) {
-              ObserveBatchedPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
-            }
-            if (grant_cache_.has_value()) {
-              if (!grant_cache_->Reserve(group_cost)) {
-                grant_exhausted = true;
+              int64_index_bytes_ =
+                  SaturatingAddBytes(int64_index_bytes_, rehash_delta);
+              ChargeMemBytes(insert_delta);
+              if (!spilled_) {
+                ObserveBatchedPeakMemory(mem_bytes_,
+                                         &last_reported_peak_bytes_);
               }
             }
           }
@@ -4104,30 +4410,52 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
 
     Row key;
     for (size_t idx = 0; idx < active_rows; ++idx) {
+      if (idx > 0 && (idx & 4095U) == 0) {
+        RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+      }
       const size_t r = use_selection
                            ? static_cast<size_t>(input_filter_selected_[idx])
                            : idx;
       const Row row = input.RowAt(r);
       RETURN_IF_FAIL(ExtractCanonicalGroupKeys(row, &key));
+      const size_t est_cost =
+          EstimateRowMemoryBytes(key) +
+          (aggregates_.size() *
+           (sizeof(relational_detail::AggregateAccumulator) + 16)) +
+          64;
+      bool reserved =
+          !grant_cache_.has_value() || grant_cache_->Reserve(est_cost);
+      if ((!reserved || would_exceed_for(est_cost)) && !agg_table_->empty()) {
+        if (reserved && grant_cache_.has_value()) {
+          grant_cache_->Release(est_cost);
+        }
+        RETURN_IF_FAIL(EnsurePartitioner(ctx));
+        RETURN_IF_FAIL(FlushPartialTableToPartitioner());
+        reserved = !grant_cache_.has_value() || grant_cache_->Reserve(est_cost);
+      }
+      const bool grant_exhausted = !reserved;
       const size_t old_groups = agg_table_->size();
-      ASSIGN_OR_RETURN(size_t, gid, agg_table_->FindOrCreate(key));
+      size_t gid = 0;
+      RETURN_IF_FAIL(RunAllocSafeWithRollback(
+          [&]() -> Status {
+            ASSIGN_OR_RETURN(size_t, created_gid,
+                             agg_table_->FindOrCreate(key));
+            gid = created_gid;
+            return Status::kSuccess;
+          },
+          [&]() {
+            if (reserved && grant_cache_.has_value()) {
+              grant_cache_->Release(est_cost);
+            }
+          }));
       const bool inserted = (agg_table_->size() > old_groups);
-      bool grant_exhausted = false;
       if (inserted) {
-        const size_t group_cost =
-            EstimateRowMemoryBytes(key) +
-            (aggregates_.size() *
-             (sizeof(relational_detail::AggregateAccumulator) + 16)) +
-            64;
-        ChargeMemBytes(group_cost);
+        ChargeMemBytes(est_cost);
         if (!spilled_) {
           ObserveBatchedPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
         }
-        if (grant_cache_.has_value()) {
-          if (!grant_cache_->Reserve(group_cost)) {
-            grant_exhausted = true;
-          }
-        }
+      } else if (reserved && grant_cache_.has_value()) {
+        grant_cache_->Release(est_cost);
       }
       RETURN_IF_FAIL(agg_table_->Accumulate(gid, row));
       RETURN_IF_FAIL(flush_if_needed(grant_exhausted));
@@ -4142,6 +4470,9 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
     RETURN_IF_FAIL(TransitionNonCombinableToSpill(ctx));
   }
   for (size_t idx = 0; idx < active_rows; ++idx) {
+    if (idx > 0 && (idx & 4095U) == 0) {
+      RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+    }
     const size_t r =
         use_selection ? static_cast<size_t>(input_filter_selected_[idx]) : idx;
     Row row = input.RowAt(r);
@@ -4151,19 +4482,257 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
       continue;
     }
     const size_t rb = EstimateRowMemoryBytes(row);
-    if ((budget_bytes_ > 0 && !raw_rows_.empty() &&
-         mem_bytes_ + rb > budget_bytes_) ||
-        (grant_cache_.has_value() && !grant_cache_->Reserve(rb))) {
+    const bool over_budget =
+        !raw_rows_.empty() && WillAddExceed(mem_bytes_, rb, budget_bytes_);
+    const bool grant_ok = !over_budget && (!grant_cache_.has_value() ||
+                                           grant_cache_->Reserve(rb));
+    if (over_budget || !grant_ok) {
       RETURN_IF_FAIL(TransitionNonCombinableToSpill(ctx));
       RETURN_IF_FAIL(partition_key_status_);
       RETURN_IF_FAIL(partitioner_->AddRow(std::move(row)));
       continue;
     }
-    mem_bytes_ += rb;
-    raw_rows_.push_back(std::move(row));
+    RETURN_IF_FAIL(RunAllocSafeWithRollback(
+        [&]() -> Status {
+          raw_rows_.push_back(std::move(row));
+          return Status::kSuccess;
+        },
+        [&]() {
+          if (grant_cache_.has_value()) {
+            grant_cache_->Release(rb);
+          }
+        }));
+    ChargeMemBytes(rb);
     ObserveBatchedPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
   }
   return Status::kSuccess;
+}
+
+StatusOr<std::shared_ptr<PipelineSource>>
+OocGroupAggSink::FinalizeBufferedOutput(
+    PipelineContext* ctx, size_t /*live_table_bytes*/, size_t total_groups,
+    const std::function<StatusOr<std::optional<Row>>(size_t)>& build_row) {
+  std::vector<Row> out_rows;
+  std::unique_ptr<SpillableStore> ready_store;
+  size_t out_count = 0;
+  size_t out_rows_bytes = 0;
+  const size_t reserve_groups = output_limit_.has_value()
+                                    ? std::min(total_groups, *output_limit_)
+                                    : total_groups;
+  if (reserve_groups > 0) {
+    const size_t cap_hint =
+        budget_bytes_ > 0
+            ? std::min<size_t>(reserve_groups,
+                               std::max<size_t>(64, budget_bytes_ / 64))
+            : reserve_groups;
+    RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+      out_rows.reserve(cap_hint);
+      return Status::kSuccess;
+    }));
+  }
+  for (size_t g = 0; g < total_groups; ++g) {
+    if ((g & 4095U) == 0) {
+      RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+    }
+    if (output_limit_.has_value() && out_count >= *output_limit_) {
+      break;
+    }
+    ASSIGN_OR_RETURN(std::optional<Row>, maybe_row, build_row(g));
+    if (!maybe_row.has_value()) {
+      continue;
+    }
+    Row& row = *maybe_row;
+    if (ready_store != nullptr) {
+      RETURN_IF_FAIL(ready_store->AppendRow(row));
+      ++out_count;
+      continue;
+    }
+    const size_t out_rb = EstimateRowMemoryBytes(row);
+    const bool over_out_budget =
+        !out_rows.empty() &&
+        WillAddExceed(out_rows_bytes, out_rb, budget_bytes_);
+    const bool grant_ok = !over_out_budget && (!grant_cache_.has_value() ||
+                                               grant_cache_->Reserve(out_rb));
+    if ((over_out_budget || !grant_ok) && ctx != nullptr) {
+      SpillableStore::Options sopts;
+      sopts.spill_store = &ctx->spill_store;
+      sopts.memory_budget_bytes = budget_bytes_;
+      sopts.grant = &ctx->grant;
+      sopts.force_spill = true;
+      ready_store = std::make_unique<SpillableStore>(sopts);
+      size_t spill_iter = 0;
+      for (const Row& rr : out_rows) {
+        if ((spill_iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+        }
+        RETURN_IF_FAIL(ready_store->AppendRow(rr));
+      }
+      std::vector<Row>().swap(out_rows);
+      if (grant_cache_.has_value() && out_rows_bytes > 0) {
+        grant_cache_->Release(out_rows_bytes);
+      }
+      out_rows_bytes = 0;
+      RETURN_IF_FAIL(ready_store->AppendRow(row));
+      ++out_count;
+      continue;
+    }
+    RETURN_IF_FAIL(RunAllocSafeWithRollback(
+        [&]() -> Status {
+          out_rows.push_back(std::move(row));
+          return Status::kSuccess;
+        },
+        [&]() {
+          if (grant_ok && grant_cache_.has_value()) {
+            grant_cache_->Release(out_rb);
+          }
+        }));
+    out_rows_bytes = SaturatingAddBytes(out_rows_bytes, out_rb);
+    ++out_count;
+  }
+  output_groups_ = std::make_shared<std::atomic<size_t>>(out_count);
+  finalized_ = true;
+  compact_.reset();
+  compact_active_ = false;
+  agg_table_.reset();
+  ResetInt64KeyIndex();
+  if (ready_store != nullptr) {
+    ResetAllMemBytes();
+    RETURN_IF_FAIL(ready_store->Seal());
+    RETURN_IF_FAIL(ready_store->ResetCursor());
+    if (grant_cache_.has_value()) {
+      grant_cache_->ReleaseAll();
+    }
+    grant_cache_.reset();
+    consumer_guard_.reset();
+    return std::make_shared<SpillableStoreSource>(std::move(ready_store),
+                                                  label_ + "Output");
+  }
+  const size_t remaining_live_bytes = mem_bytes_;
+  if (grant_cache_.has_value() && remaining_live_bytes > 0) {
+    grant_cache_->Release(remaining_live_bytes);
+  }
+  ResetAllMemBytes();
+  auto out_guard = std::move(consumer_guard_);
+  consumer_guard_.reset();
+  auto out_cache = std::move(grant_cache_);
+  grant_cache_.reset();
+  return std::make_shared<RowVectorSource>(
+      std::move(out_rows), label_ + "Output", std::move(out_guard),
+      std::move(out_cache));
+}
+
+StatusOr<std::shared_ptr<PipelineSource>>
+OocGroupAggSink::FinalizeParallelOutRows(
+    PipelineContext* ctx, std::vector<std::vector<Row>>* part_out_rows) {
+  size_t total_out = 0;
+  for (const auto& pv : *part_out_rows) {
+    total_out += pv.size();
+  }
+  if (output_limit_.has_value()) {
+    total_out = std::min(total_out, *output_limit_);
+  }
+  std::vector<Row> out_rows;
+  std::unique_ptr<SpillableStore> ready_store;
+  size_t out_count = 0;
+  size_t out_rows_bytes = 0;
+  if (total_out > 0) {
+    const size_t cap_hint =
+        budget_bytes_ > 0
+            ? std::min<size_t>(total_out,
+                               std::max<size_t>(64, budget_bytes_ / 64))
+            : total_out;
+    RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+      out_rows.reserve(cap_hint);
+      return Status::kSuccess;
+    }));
+  }
+  size_t out_iter = 0;
+  for (auto& pv : *part_out_rows) {
+    for (Row& r : pv) {
+      if ((out_iter++ & 4095U) == 0) {
+        RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+      }
+      if (output_limit_.has_value() && out_count >= *output_limit_) {
+        break;
+      }
+      if (ready_store != nullptr) {
+        RETURN_IF_FAIL(ready_store->AppendRow(r));
+        ++out_count;
+        continue;
+      }
+      const size_t out_rb = EstimateRowMemoryBytes(r);
+      const bool over_budget =
+          !out_rows.empty() &&
+          WillAddExceed(out_rows_bytes, out_rb, budget_bytes_);
+      const bool grant_ok = !over_budget && (!grant_cache_.has_value() ||
+                                             grant_cache_->Reserve(out_rb));
+      if ((over_budget || !grant_ok) && ctx != nullptr) {
+        SpillableStore::Options sopts;
+        sopts.spill_store = &ctx->spill_store;
+        sopts.memory_budget_bytes = budget_bytes_;
+        sopts.grant = &ctx->grant;
+        sopts.force_spill = true;
+        ready_store = std::make_unique<SpillableStore>(sopts);
+        size_t spill_iter = 0;
+        for (const Row& rr : out_rows) {
+          if ((spill_iter++ & 4095U) == 0) {
+            RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+          }
+          RETURN_IF_FAIL(ready_store->AppendRow(rr));
+        }
+        std::vector<Row>().swap(out_rows);
+        if (grant_cache_.has_value() && out_rows_bytes > 0) {
+          grant_cache_->Release(out_rows_bytes);
+        }
+        out_rows_bytes = 0;
+        RETURN_IF_FAIL(ready_store->AppendRow(r));
+        ++out_count;
+        continue;
+      }
+      RETURN_IF_FAIL(RunAllocSafeWithRollback(
+          [&]() -> Status {
+            out_rows.push_back(std::move(r));
+            return Status::kSuccess;
+          },
+          [&]() {
+            if (grant_ok && grant_cache_.has_value()) {
+              grant_cache_->Release(out_rb);
+            }
+          }));
+      out_rows_bytes = SaturatingAddBytes(out_rows_bytes, out_rb);
+      ++out_count;
+    }
+    std::vector<Row>().swap(pv);
+    if (output_limit_.has_value() && out_count >= *output_limit_) {
+      break;
+    }
+  }
+  part_out_rows->clear();
+  output_groups_ = std::make_shared<std::atomic<size_t>>(out_count);
+  finalized_ = true;
+  compact_.reset();
+  compact_active_ = false;
+  agg_table_.reset();
+  ResetInt64KeyIndex();
+  ResetAllMemBytes();
+  if (ready_store != nullptr) {
+    RETURN_IF_FAIL(ready_store->Seal());
+    RETURN_IF_FAIL(ready_store->ResetCursor());
+    if (grant_cache_.has_value()) {
+      grant_cache_->ReleaseAll();
+    }
+    grant_cache_.reset();
+    consumer_guard_.reset();
+    return std::make_shared<SpillableStoreSource>(std::move(ready_store),
+                                                  label_ + "Output");
+  }
+  auto out_guard = std::move(consumer_guard_);
+  consumer_guard_.reset();
+  auto out_cache = std::move(grant_cache_);
+  grant_cache_.reset();
+  return std::make_shared<RowVectorSource>(
+      std::move(out_rows), label_ + "Output", std::move(out_guard),
+      std::move(out_cache));
 }
 
 StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
@@ -4264,6 +4833,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         // Zero-copy single-worker adopt (keep `only` alive in
         // `adopted_base_worker` until `agg_table_` is destroyed).
         auto& only = workers_[active_indices[0]];
+        only->ResetInt64KeyIndex();
         agg_table_ = std::move(only->agg_table_);
         compact_active_ = false;
         compact_.reset();
@@ -4296,6 +4866,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
           std::vector<std::vector<std::vector<uint32_t>>> buckets(
               num_active, std::vector<std::vector<uint32_t>>(num_parts));
+          std::vector<Status> scatter_statuses(num_active, Status::kSuccess);
           const Status scatter_st =
               RunParallelTasks(num_active, [&](size_t ai) {
                 Transaction::ScopedThreadStatementDeadline deadline_guard(
@@ -4308,6 +4879,13 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                   wb[p].reserve(est_per_part);
                 }
                 for (size_t g = 0; g < ng; ++g) {
+                  if ((g & 4095U) == 0) {
+                    if (const Status cst = CheckGroupAggCancel(ctx);
+                        !cst.ok()) {
+                      scatter_statuses[ai] = cst;
+                      return;
+                    }
+                  }
                   const size_t p = static_cast<size_t>(
                       w->compact_->HashGroupKeyForPartition(g) &
                       (num_parts - 1));
@@ -4315,6 +4893,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                 }
               });
           RETURN_IF_FAIL(scatter_st);
+          for (const Status& st : scatter_statuses) {
+            RETURN_IF_FAIL(st);
+          }
 
           std::vector<std::vector<Row>> part_out_rows(num_parts);
           std::vector<Status> part_statuses(num_parts, Status::kSuccess);
@@ -4322,7 +4903,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             Transaction::ScopedThreadStatementDeadline deadline_guard(
                 deadline_ns);
             OocQueryScope ooc_scope(&ctx->ooc_metrics);
-            try {
+            part_statuses[p] = RunExceptionSafe([&]() -> Status {
               CompactState local_compact(group_keys_.size(),
                                          aggregates_.size());
               size_t est_groups = 0;
@@ -4336,29 +4917,17 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                     *workers_[active_indices[ai]]->compact_;
                 const auto& gids = buckets[ai][p];
                 for (const uint32_t g : gids) {
-                  if (ctx != nullptr && (step_iter++ & 4095U) == 0) {
-                    if (const Status cst = ctx->CheckCancelled(); !cst.ok()) {
-                      part_statuses[p] = cst;
-                      return;
-                    }
+                  if ((step_iter++ & 4095U) == 0) {
+                    RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
                   }
-                  const Status mst =
-                      local_compact.MergeFromGroup(src, g, aggregates_);
-                  if (!mst.ok()) {
-                    part_statuses[p] = mst;
-                    return;
-                  }
+                  RETURN_IF_FAIL(
+                      local_compact.MergeFromGroup(src, g, aggregates_));
                 }
               }
-              part_statuses[p] = local_compact.FinishToRows(
+              return local_compact.FinishToRows(
                   ctx, aggregates_, having_predicate_, having_conjuncts_,
                   output_schema_, std::nullopt, &part_out_rows[p]);
-            } catch (const std::bad_alloc&) {
-              part_statuses[p] = Status::kMemoryLimitExceeded;
-            } catch (const std::exception& e) {
-              part_statuses[p] =
-                  StatusError(StatusCode::kRuntimeError, e.what());
-            }
+            });
           });
           for (auto& w : workers_) {
             if (w != nullptr) {
@@ -4375,43 +4944,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           for (const Status& st : part_statuses) {
             RETURN_IF_FAIL(st);
           }
-          size_t total_out = 0;
-          for (const auto& pv : part_out_rows) {
-            total_out += pv.size();
-          }
-          if (output_limit_.has_value()) {
-            total_out = std::min(total_out, *output_limit_);
-          }
-          std::vector<Row> out_rows;
-          out_rows.reserve(total_out);
-          for (auto& pv : part_out_rows) {
-            for (Row& r : pv) {
-              if (output_limit_.has_value() &&
-                  out_rows.size() >= *output_limit_) {
-                break;
-              }
-              out_rows.push_back(std::move(r));
-            }
-            if (output_limit_.has_value() &&
-                out_rows.size() >= *output_limit_) {
-              break;
-            }
-          }
-          output_groups_ =
-              std::make_shared<std::atomic<size_t>>(out_rows.size());
-          finalized_ = true;
-          compact_.reset();
-          compact_active_ = false;
-          agg_table_.reset();
-          ResetInt64KeyIndex();
-          mem_bytes_ = 0;
-          auto out_guard = std::move(consumer_guard_);
-          consumer_guard_.reset();
-          auto out_cache = std::move(grant_cache_);
-          grant_cache_.reset();
-          return std::make_shared<RowVectorSource>(
-              std::move(out_rows), label_ + "Output", std::move(out_guard),
-              std::move(out_cache));
+          return FinalizeParallelOutRows(ctx, &part_out_rows);
         }
 
         const size_t base_wi = active_indices[largest_pos];
@@ -4452,13 +4985,20 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             w.reset();
             continue;
           }
+          size_t compact_iter = 0;
           for (size_t g = 0; g < w->compact_->Size(); ++g) {
+            if ((compact_iter++ & 4095U) == 0) {
+              RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+            }
             if (spilled_) {
               // Flush remaining groups [g..Size) of w directly.
               const size_t gcnt = w->compact_->ng;
               const size_t na = w->compact_->na;
               std::string blob;
               for (size_t rg = g; rg < w->compact_->Size(); ++rg) {
+                if (((rg - g) & 4095U) == 0) {
+                  RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+                }
                 std::vector<Value> packed;
                 packed.reserve(gcnt + na);
                 for (size_t k = 0; k < gcnt; ++k) {
@@ -4522,6 +5062,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           // IDs.
           std::vector<std::vector<std::vector<uint32_t>>> buckets(
               num_active, std::vector<std::vector<uint32_t>>(num_parts));
+          std::vector<Status> scatter_statuses(num_active, Status::kSuccess);
           const Status scatter_st =
               RunParallelTasks(num_active, [&](size_t ai) {
                 Transaction::ScopedThreadStatementDeadline deadline_guard(
@@ -4534,6 +5075,13 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                   wb[p].reserve(est_per_part);
                 }
                 for (size_t g = 0; g < ng; ++g) {
+                  if ((g & 4095U) == 0) {
+                    if (const Status cst = CheckGroupAggCancel(ctx);
+                        !cst.ok()) {
+                      scatter_statuses[ai] = cst;
+                      return;
+                    }
+                  }
                   const size_t p = static_cast<size_t>(
                       HashGroupKeyForPartition(w->agg_table_->Key(g)) &
                       (num_parts - 1));
@@ -4541,6 +5089,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                 }
               });
           RETURN_IF_FAIL(scatter_st);
+          for (const Status& st : scatter_statuses) {
+            RETURN_IF_FAIL(st);
+          }
 
           // Check whether all active workers share a homogeneous single-INT64
           // or single-DATE key layout for O(1) int64 merge lookup.
@@ -4573,7 +5124,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             Transaction::ScopedThreadStatementDeadline deadline_guard(
                 deadline_ns);
             OocQueryScope ooc_scope(&ctx->ooc_metrics);
-            try {
+            part_statuses[p] = RunExceptionSafe([&]() -> Status {
               AggregateGroupTable local_table(&input_schema_, &aggregates_);
               FlatInt64GroupMap local_int_idx;
               std::optional<size_t> local_null_gid;
@@ -4590,11 +5141,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                 OocGroupAggSink* w = workers_[active_indices[ai]].get();
                 const auto& gids = buckets[ai][p];
                 for (const uint32_t g : gids) {
-                  if (ctx != nullptr && (step_iter++ & 4095U) == 0) {
-                    if (const Status cst = ctx->CheckCancelled(); !cst.ok()) {
-                      part_statuses[p] = cst;
-                      return;
-                    }
+                  if ((step_iter++ & 4095U) == 0) {
+                    RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
                   }
                   const Row& key = w->agg_table_->Key(g);
                   size_t dst_gid = 0;
@@ -4604,12 +5152,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                       if (local_null_gid.has_value()) {
                         dst_gid = *local_null_gid;
                       } else {
-                        auto gid_or = local_table.FindOrCreate(key);
-                        if (!gid_or.HasValue()) {
-                          part_statuses[p] = gid_or.GetStatus();
-                          return;
-                        }
-                        dst_gid = gid_or.Value();
+                        ASSIGN_OR_RETURN(size_t, created_gid,
+                                         local_table.FindOrCreate(key));
+                        dst_gid = created_gid;
                         local_null_gid = dst_gid;
                       }
                     } else if (kv_val.type == homog_type &&
@@ -4619,52 +5164,32 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                       if (found_gid != FlatInt64GroupMap::kEmpty) {
                         dst_gid = found_gid;
                       } else {
-                        auto gid_or = local_table.FindOrCreate(key);
-                        if (!gid_or.HasValue()) {
-                          part_statuses[p] = gid_or.GetStatus();
-                          return;
-                        }
-                        dst_gid = gid_or.Value();
+                        ASSIGN_OR_RETURN(size_t, created_gid,
+                                         local_table.FindOrCreate(key));
+                        dst_gid = created_gid;
                         local_int_idx.Insert(kv,
                                              static_cast<uint32_t>(dst_gid));
                       }
                     } else {
-                      auto gid_or = local_table.FindOrCreate(key);
-                      if (!gid_or.HasValue()) {
-                        part_statuses[p] = gid_or.GetStatus();
-                        return;
-                      }
-                      dst_gid = gid_or.Value();
+                      ASSIGN_OR_RETURN(size_t, created_gid,
+                                       local_table.FindOrCreate(key));
+                      dst_gid = created_gid;
                     }
                   } else {
-                    auto gid_or = local_table.FindOrCreate(key);
-                    if (!gid_or.HasValue()) {
-                      part_statuses[p] = gid_or.GetStatus();
-                      return;
-                    }
-                    dst_gid = gid_or.Value();
+                    ASSIGN_OR_RETURN(size_t, created_gid,
+                                     local_table.FindOrCreate(key));
+                    dst_gid = created_gid;
                   }
                   for (size_t a = 0; a < aggregates_.size(); ++a) {
                     if (aggregates_[a] == nullptr) {
                       continue;
                     }
-                    auto src_or = w->agg_table_->StateFor(g, a);
-                    if (!src_or.HasValue()) {
-                      part_statuses[p] = src_or.GetStatus();
-                      return;
-                    }
-                    auto dst_or = local_table.StateFor(dst_gid, a);
-                    if (!dst_or.HasValue()) {
-                      part_statuses[p] = dst_or.GetStatus();
-                      return;
-                    }
-                    const Status mst =
-                        MergeAccumulatorDirect(dst_or.Value(), *src_or.Value(),
-                                               shapes_[a], &fallback_blob);
-                    if (!mst.ok()) {
-                      part_statuses[p] = mst;
-                      return;
-                    }
+                    ASSIGN_OR_RETURN(relational_detail::AggregateAccumulator*,
+                                     src_st, w->agg_table_->StateFor(g, a));
+                    ASSIGN_OR_RETURN(relational_detail::AggregateAccumulator*,
+                                     dst_st, local_table.StateFor(dst_gid, a));
+                    RETURN_IF_FAIL(MergeAccumulatorDirect(
+                        dst_st, *src_st, shapes_[a], &fallback_blob));
                   }
                 }
               }
@@ -4672,36 +5197,20 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               auto& out_vec = part_out_rows[p];
               out_vec.reserve(lg);
               for (size_t g = 0; g < lg; ++g) {
-                if (ctx != nullptr && (g & 4095U) == 0) {
-                  if (const Status cst = ctx->CheckCancelled(); !cst.ok()) {
-                    part_statuses[p] = cst;
-                    return;
-                  }
+                if ((g & 4095U) == 0) {
+                  RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
                 }
-                auto fin_or = local_table.Finish(g);
-                if (!fin_or.HasValue()) {
-                  part_statuses[p] = fin_or.GetStatus();
-                  return;
-                }
-                Row finished = fin_or.MoveValue();
+                ASSIGN_OR_RETURN(Row, finished, local_table.Finish(g));
                 if (having_predicate_) {
-                  auto keep_or = KeepsGroupRow(finished);
-                  if (!keep_or.HasValue()) {
-                    part_statuses[p] = keep_or.GetStatus();
-                    return;
-                  }
-                  if (!keep_or.Value()) {
+                  ASSIGN_OR_RETURN(bool, keep, KeepsGroupRow(finished));
+                  if (!keep) {
                     continue;
                   }
                 }
                 out_vec.push_back(std::move(finished));
               }
-            } catch (const std::bad_alloc&) {
-              part_statuses[p] = Status::kMemoryLimitExceeded;
-            } catch (const std::exception& e) {
-              part_statuses[p] =
-                  StatusError(StatusCode::kRuntimeError, e.what());
-            }
+              return Status::kSuccess;
+            });
           });
           for (auto& w : workers_) {
             if (w != nullptr) {
@@ -4716,43 +5225,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           for (const Status& st : part_statuses) {
             RETURN_IF_FAIL(st);
           }
-          size_t total_out = 0;
-          for (const auto& pv : part_out_rows) {
-            total_out += pv.size();
-          }
-          if (output_limit_.has_value()) {
-            total_out = std::min(total_out, *output_limit_);
-          }
-          std::vector<Row> out_rows;
-          out_rows.reserve(total_out);
-          for (auto& pv : part_out_rows) {
-            for (Row& r : pv) {
-              if (output_limit_.has_value() &&
-                  out_rows.size() >= *output_limit_) {
-                break;
-              }
-              out_rows.push_back(std::move(r));
-            }
-            if (output_limit_.has_value() &&
-                out_rows.size() >= *output_limit_) {
-              break;
-            }
-          }
-          output_groups_ =
-              std::make_shared<std::atomic<size_t>>(out_rows.size());
-          finalized_ = true;
-          compact_.reset();
-          compact_active_ = false;
-          agg_table_.reset();
-          ResetInt64KeyIndex();
-          mem_bytes_ = 0;
-          auto out_guard = std::move(consumer_guard_);
-          consumer_guard_.reset();
-          auto out_cache = std::move(grant_cache_);
-          grant_cache_.reset();
-          return std::make_shared<RowVectorSource>(
-              std::move(out_rows), label_ + "Output", std::move(out_guard),
-              std::move(out_cache));
+          return FinalizeParallelOutRows(ctx, &part_out_rows);
         }
 
         // Low-cardinality / tight-budget direct C++ merge (adopt largest
@@ -4761,6 +5234,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         const size_t base_wi = active_indices[largest_pos];
         {
           auto& base = workers_[base_wi];
+          base->ResetInt64KeyIndex();
           agg_table_ = std::move(base->agg_table_);
           compact_active_ = false;
           compact_.reset();
@@ -4794,6 +5268,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             continue;
           }
           for (size_t g = 0; g < w->agg_table_->size(); ++g) {
+            if ((g & 4095U) == 0) {
+              RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+            }
             if (spilled_) {
               w->flushed_groups_ = g;
               RETURN_IF_FAIL(w->FlushPartialTableInto(partitioner_.get()));
@@ -4837,67 +5314,307 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         workers_.clear();
       }
     } else {
-      RETURN_IF_FAIL(ensure_parent_partitioner());
+      // Spilled multi-worker merge (`PIPE-03`, `OOC-10`): zero-repartition fast
+      // path when only one worker produced spilled/pending data, otherwise
+      // parallel hash scatter across sharded RecursivePartitioners + parallel
+      // leaf Finalize.
+      std::vector<size_t> active_spilled;
+      active_spilled.reserve(workers_.size());
       for (size_t wi = 0; wi < workers_.size(); ++wi) {
         auto& w = workers_[wi];
         if (w == nullptr) {
           continue;
         }
-        if (w->HasPendingGroups()) {
-          RETURN_IF_FAIL(w->FlushPartialTableInto(partitioner_.get()));
+        const bool has_leaves = wi < combined_worker_leaves_.size() &&
+                                combined_worker_leaves_[wi].has_value();
+        if (w->spilled_ || w->HasPendingGroups() || has_leaves) {
+          active_spilled.push_back(wi);
+        } else {
+          if (w->grant_cache_.has_value()) {
+            w->grant_cache_->ReleaseAll();
+          }
+          w.reset();
         }
+      }
+
+      PartitionLeafSet leaves(&ctx->spill_store);
+      if (active_spilled.size() == 1) {
+        const size_t wi = active_spilled[0];
+        auto& w = workers_[wi];
         if (wi < combined_worker_leaves_.size() &&
-            combined_worker_leaves_[wi].has_value()) {
-          PartitionLeafSet& w_leaves = *combined_worker_leaves_[wi];
-          for (size_t li = 0; li < w_leaves.leaves.size(); ++li) {
-            RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
-                &ctx->spill_store, w_leaves.leaves[li], [&](Row&& r) -> Status {
-                  return partitioner_->AddRow(std::move(r));
-                }));
-            w_leaves.DropLeaf(li);
-          }
+            combined_worker_leaves_[wi].has_value() && !w->HasPendingGroups()) {
+          leaves = std::move(*combined_worker_leaves_[wi]);
           combined_worker_leaves_[wi].reset();
-        } else if (w->partitioner_ != nullptr) {
-          PartitionLeafSet w_leaves;
-          RETURN_IF_FAIL(w->partitioner_->Finalize(&w_leaves));
-          w->partitioner_.reset();
-          for (size_t li = 0; li < w_leaves.leaves.size(); ++li) {
-            RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
-                &ctx->spill_store, w_leaves.leaves[li], [&](Row&& r) -> Status {
-                  return partitioner_->AddRow(std::move(r));
-                }));
-            w_leaves.DropLeaf(li);
+        } else if (w->spilled_ && w->partitioner_ != nullptr) {
+          if (w->HasPendingGroups()) {
+            RETURN_IF_FAIL(w->FlushPartialTableInto(w->partitioner_.get()));
           }
+          RETURN_IF_FAIL(w->partitioner_->Finalize(&leaves));
+          RETURN_IF_FAIL(w->partition_key_status_);
+          w->partitioner_.reset();
+        } else {
+          RETURN_IF_FAIL(w->EnsurePartitioner(ctx));
+          if (w->HasPendingGroups()) {
+            RETURN_IF_FAIL(w->FlushPartialTableInto(w->partitioner_.get()));
+          }
+          RETURN_IF_FAIL(w->partitioner_->Finalize(&leaves));
+          RETURN_IF_FAIL(w->partition_key_status_);
+          w->partitioner_.reset();
         }
         if (w->grant_cache_.has_value()) {
           w->grant_cache_->ReleaseAll();
         }
         w.reset();
+      } else if (active_spilled.size() >= 2) {
+        size_t max_shards =
+            std::min<size_t>(16, std::max<size_t>(2, active_spilled.size()));
+        if (budget_bytes_ > 0) {
+          const size_t min_shard_span =
+              std::max<size_t>(size_t{32} << 10, SpillStore::kBlockSize);
+          const size_t cap =
+              std::max<size_t>(2, budget_bytes_ / min_shard_span);
+          max_shards = std::min(max_shards, cap);
+        }
+        const size_t num_shards =
+            std::bit_floor(std::max<size_t>(2, max_shards));
+        const size_t shard_budget =
+            budget_bytes_ > 0
+                ? std::max<size_t>(size_t{16} << 10, budget_bytes_ / num_shards)
+                : 0;
+        const auto shard_hash_fn = MakePackedPartitionHash(group_keys_.size());
+
+        std::vector<std::unique_ptr<RecursivePartitioner>> shard_parts(
+            num_shards);
+        std::vector<std::mutex> shard_mu(num_shards);
+        for (size_t s = 0; s < num_shards; ++s) {
+          RecursivePartitioner::Options sopts;
+          sopts.spill_store = &ctx->spill_store;
+          sopts.memory_budget_bytes = shard_budget;
+          sopts.grant = &ctx->grant;
+          sopts.force_spill = true;
+          shard_parts[s] =
+              std::make_unique<RecursivePartitioner>(sopts, shard_hash_fn);
+        }
+
+        const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+        std::vector<Status> scatter_statuses(active_spilled.size(),
+                                             Status::kSuccess);
+        const Status scatter_st =
+            RunParallelTasks(active_spilled.size(), [&](size_t idx) {
+              Transaction::ScopedThreadStatementDeadline deadline_guard(
+                  deadline_ns);
+              OocQueryScope ooc_scope(&ctx->ooc_metrics);
+              scatter_statuses[idx] = RunExceptionSafe([&]() -> Status {
+                const size_t wi = active_spilled[idx];
+                auto& w = workers_[wi];
+                std::vector<std::vector<Row>> local_batches(num_shards);
+                auto flush_shard = [&](size_t s) -> Status {
+                  if (local_batches[s].empty()) {
+                    return Status::kSuccess;
+                  }
+                  std::lock_guard<std::mutex> lock(shard_mu[s]);
+                  for (Row& r : local_batches[s]) {
+                    RETURN_IF_FAIL(shard_parts[s]->AddRow(std::move(r)));
+                  }
+                  local_batches[s].clear();
+                  return Status::kSuccess;
+                };
+                auto route_row = [&](Row&& packed) -> Status {
+                  const size_t s = static_cast<size_t>(shard_hash_fn(packed)) &
+                                   (num_shards - 1);
+                  local_batches[s].push_back(std::move(packed));
+                  if (local_batches[s].size() >= 64) {
+                    return flush_shard(s);
+                  }
+                  return Status::kSuccess;
+                };
+
+                if (w->compact_active_ && w->compact_ != nullptr &&
+                    !w->compact_->Empty()) {
+                  const size_t gcnt = w->compact_->ng;
+                  const size_t na = w->compact_->na;
+                  std::string blob;
+                  for (size_t g = 0; g < w->compact_->Size(); ++g) {
+                    if ((g & 4095U) == 0) {
+                      RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+                    }
+                    std::vector<Value> packed;
+                    packed.reserve(gcnt + na);
+                    for (size_t k = 0; k < gcnt; ++k) {
+                      packed.push_back(w->compact_->KeyValueAt(g, k));
+                    }
+                    for (size_t a = 0; a < na; ++a) {
+                      if (aggregates_[a] == nullptr) {
+                        packed.emplace_back();
+                        continue;
+                      }
+                      blob.clear();
+                      RETURN_IF_FAIL(CompactState::SerializeSlotPartial(
+                          aggregates_[a], w->compact_->slots[g * na + a],
+                          w->compact_->slot_meta[g * na + a], &blob));
+                      packed.emplace_back(std::move(blob));
+                    }
+                    RETURN_IF_FAIL(route_row(Row(std::move(packed))));
+                  }
+                  w->compact_->Reset();
+                } else if (w->agg_table_ != nullptr &&
+                           !w->agg_table_->empty()) {
+                  const size_t gcnt = group_keys_.size();
+                  std::string blob;
+                  for (size_t g = w->flushed_groups_; g < w->agg_table_->size();
+                       ++g) {
+                    if (((g - w->flushed_groups_) & 4095U) == 0) {
+                      RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+                    }
+                    const Row& key = w->agg_table_->Key(g);
+                    std::vector<Value> packed;
+                    packed.reserve(gcnt + aggregates_.size());
+                    for (const Value& kv : key.values_) {
+                      packed.push_back(kv);
+                    }
+                    for (size_t a = 0; a < aggregates_.size(); ++a) {
+                      if (aggregates_[a] == nullptr) {
+                        packed.emplace_back();
+                        continue;
+                      }
+                      blob.clear();
+                      ASSIGN_OR_RETURN(relational_detail::AggregateAccumulator*,
+                                       state, w->agg_table_->StateFor(g, a));
+                      RETURN_IF_FAIL(state->SerializePartialState(&blob));
+                      packed.emplace_back(std::move(blob));
+                    }
+                    RETURN_IF_FAIL(route_row(Row(std::move(packed))));
+                  }
+                  w->agg_table_.reset();
+                }
+                w->ResetInt64KeyIndex();
+                w->ResetAllMemBytes();
+
+                auto drain_leaves = [&](PartitionLeafSet* w_leaves) -> Status {
+                  size_t leaf_iter = 0;
+                  for (size_t li = 0; li < w_leaves->leaves.size(); ++li) {
+                    RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
+                        &ctx->spill_store, w_leaves->leaves[li],
+                        [&](Row&& r) -> Status {
+                          if ((leaf_iter++ & 4095U) == 0) {
+                            RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+                          }
+                          return route_row(std::move(r));
+                        }));
+                    w_leaves->DropLeaf(li);
+                  }
+                  return Status::kSuccess;
+                };
+
+                if (wi < combined_worker_leaves_.size() &&
+                    combined_worker_leaves_[wi].has_value()) {
+                  RETURN_IF_FAIL(drain_leaves(&*combined_worker_leaves_[wi]));
+                  combined_worker_leaves_[wi].reset();
+                } else if (w->partitioner_ != nullptr) {
+                  PartitionLeafSet w_leaves;
+                  RETURN_IF_FAIL(w->partitioner_->Finalize(&w_leaves));
+                  RETURN_IF_FAIL(w->partition_key_status_);
+                  w->partitioner_.reset();
+                  RETURN_IF_FAIL(drain_leaves(&w_leaves));
+                }
+                for (size_t s = 0; s < num_shards; ++s) {
+                  RETURN_IF_FAIL(flush_shard(s));
+                }
+                if (w->grant_cache_.has_value()) {
+                  w->grant_cache_->ReleaseAll();
+                }
+                w.reset();
+                return Status::kSuccess;
+              });
+            });
+        workers_.clear();
+        combined_worker_leaves_.clear();
+        RETURN_IF_FAIL(scatter_st);
+        for (const Status& st : scatter_statuses) {
+          RETURN_IF_FAIL(st);
+        }
+
+        std::vector<PartitionLeafSet> shard_leaves;
+        shard_leaves.reserve(num_shards);
+        for (size_t s = 0; s < num_shards; ++s) {
+          shard_leaves.emplace_back(&ctx->spill_store);
+        }
+        std::vector<Status> fin_statuses(num_shards, Status::kSuccess);
+        const Status fin_st = RunParallelTasks(num_shards, [&](size_t s) {
+          Transaction::ScopedThreadStatementDeadline deadline_guard(
+              deadline_ns);
+          OocQueryScope ooc_scope(&ctx->ooc_metrics);
+          fin_statuses[s] = RunExceptionSafe([&]() -> Status {
+            RETURN_IF_FAIL(shard_parts[s]->Finalize(&shard_leaves[s]));
+            shard_parts[s].reset();
+            return Status::kSuccess;
+          });
+        });
+        RETURN_IF_FAIL(fin_st);
+        for (const Status& st : fin_statuses) {
+          RETURN_IF_FAIL(st);
+        }
+        for (size_t s = 0; s < num_shards; ++s) {
+          for (PartitionLeaf& leaf : shard_leaves[s].leaves) {
+            leaves.leaves.push_back(std::move(leaf));
+          }
+          shard_leaves[s].leaves.clear();
+        }
       }
+
       workers_.clear();
       combined_worker_leaves_.clear();
-    }
-  }
-  if (!spilled_) {
-    if (compact_active_ && compact_ != nullptr) {
-      std::vector<Row> out_rows;
-      RETURN_IF_FAIL(compact_->FinishToRows(ctx, aggregates_, having_predicate_,
-                                            having_conjuncts_, output_schema_,
-                                            output_limit_, &out_rows));
-      output_groups_ = std::make_shared<std::atomic<size_t>>(out_rows.size());
-      finalized_ = true;
       compact_.reset();
       compact_active_ = false;
       agg_table_.reset();
       ResetInt64KeyIndex();
       ResetAllMemBytes();
-      auto out_guard = std::move(consumer_guard_);
+      if (grant_cache_.has_value()) {
+        grant_cache_->ReleaseAll();
+      }
+      auto leaf_guard = std::move(consumer_guard_);
       consumer_guard_.reset();
-      auto out_cache = std::move(grant_cache_);
-      grant_cache_.reset();
-      return std::make_shared<RowVectorSource>(
-          std::move(out_rows), label_ + "Output", std::move(out_guard),
-          std::move(out_cache));
+      output_groups_ = std::make_shared<std::atomic<size_t>>(
+          leaves.leaves.empty() ? size_t{0} : kDeferredGroupCount);
+      finalized_ = true;
+
+      return std::make_shared<GroupAggLeafSource>(
+          &ctx->spill_store, std::move(leaves), input_schema_, output_schema_,
+          group_keys_, group_key_slots_, aggregate_owners_, aggregates_,
+          having_predicate_, having_conjuncts_, output_limit_, all_combinable_,
+          has_collection_agg_, single_distinct_child_slot_,
+          shared_distinct_agg_indices_, skew_strip_aggregates_, budget_bytes_,
+          &ctx->grant, std::move(leaf_guard), label_ + "Output",
+          output_groups_);
+    }
+  }
+  if (!spilled_) {
+    if (compact_active_ && compact_ != nullptr) {
+      return FinalizeBufferedOutput(
+          ctx, mem_bytes_, compact_->Size(),
+          [&](size_t g) -> StatusOr<std::optional<Row>> {
+            std::vector<Value> vals;
+            vals.reserve(compact_->ng + compact_->na);
+            for (size_t k = 0; k < compact_->ng; ++k) {
+              vals.push_back(compact_->KeyValueAt(g, k));
+            }
+            for (size_t a = 0; a < compact_->na; ++a) {
+              ASSIGN_OR_RETURN(
+                  Value, v,
+                  CompactState::FinishSlotValue(
+                      aggregates_[a], compact_->slots[g * compact_->na + a],
+                      compact_->slot_meta[g * compact_->na + a]));
+              vals.push_back(std::move(v));
+            }
+            Row finished(std::move(vals));
+            if (having_predicate_) {
+              ASSIGN_OR_RETURN(bool, keep, KeepsGroupRow(finished));
+              if (!keep) {
+                return std::optional<Row>{};
+              }
+            }
+            return std::optional<Row>(std::move(finished));
+          });
     }
     size_t non_combinable_agg_bytes = 0;
     if (!all_combinable_) {
@@ -4906,8 +5623,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
       // while DISTINCT sets / collection accumulators are still live (OOC-04).
       size_t fold_iter = 0;
       for (Row& row : raw_rows_) {
-        if (ctx != nullptr && (fold_iter++ & 4095U) == 0) {
-          RETURN_IF_FAIL(ctx->CheckCancelled());
+        if ((fold_iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
         }
         const size_t rb = EstimateRowMemoryBytes(row);
         Row key;
@@ -4951,89 +5668,18 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
     if (group_keys_.empty() && agg_table_->empty()) {
       RETURN_IF_FAIL(agg_table_->FindOrCreate(Row{}).GetStatus());
     }
-    std::vector<Row> out_rows;
-    std::unique_ptr<SpillableStore> ready_store;
-    size_t out_count = 0;
-    size_t out_rows_bytes = 0;
-    const size_t total_groups = agg_table_->size();
-    const size_t reserve_groups = output_limit_.has_value()
-                                      ? std::min(total_groups, *output_limit_)
-                                      : total_groups;
-    out_rows.reserve(reserve_groups);
-    for (size_t g = 0; g < total_groups; ++g) {
-      if (ctx != nullptr && (g & 4095U) == 0) {
-        RETURN_IF_FAIL(ctx->CheckCancelled());
-      }
-      if (output_limit_.has_value() && out_count >= *output_limit_) {
-        break;
-      }
-      ASSIGN_OR_RETURN(Row, finished, agg_table_->Finish(g));
-      if (having_predicate_) {
-        ASSIGN_OR_RETURN(bool, keep, KeepsGroupRow(finished));
-        if (!keep) {
-          continue;
-        }
-      }
-      if (!all_combinable_) {
-        if (ready_store != nullptr) {
-          RETURN_IF_FAIL(ready_store->AppendRow(finished));
-          ++out_count;
-          continue;
-        }
-        const size_t out_rb = EstimateRowMemoryBytes(finished);
-        if (grant_cache_.has_value() && !grant_cache_->Reserve(out_rb)) {
-          if (ctx != nullptr) {
-            SpillableStore::Options sopts;
-            sopts.spill_store = &ctx->spill_store;
-            sopts.memory_budget_bytes = budget_bytes_;
-            sopts.grant = &ctx->grant;
-            sopts.force_spill = true;
-            ready_store = std::make_unique<SpillableStore>(sopts);
-            for (const Row& rr : out_rows) {
-              RETURN_IF_FAIL(ready_store->AppendRow(rr));
+    return FinalizeBufferedOutput(
+        ctx, mem_bytes_, agg_table_->size(),
+        [&](size_t g) -> StatusOr<std::optional<Row>> {
+          ASSIGN_OR_RETURN(Row, finished, agg_table_->Finish(g));
+          if (having_predicate_) {
+            ASSIGN_OR_RETURN(bool, keep, KeepsGroupRow(finished));
+            if (!keep) {
+              return std::optional<Row>{};
             }
-            std::vector<Row>().swap(out_rows);
-            if (out_rows_bytes > 0) {
-              grant_cache_->Release(out_rows_bytes);
-              out_rows_bytes = 0;
-            }
-            RETURN_IF_FAIL(ready_store->AppendRow(finished));
-            ++out_count;
-            continue;
           }
-        }
-        out_rows_bytes += out_rb;
-      }
-      out_rows.push_back(std::move(finished));
-      ++out_count;
-    }
-    output_groups_ = std::make_shared<std::atomic<size_t>>(out_count);
-    finalized_ = true;
-    agg_table_.reset();
-    ResetInt64KeyIndex();
-    if (!all_combinable_ && non_combinable_agg_bytes > 0 &&
-        grant_cache_.has_value()) {
-      grant_cache_->Release(non_combinable_agg_bytes);
-    }
-    mem_bytes_ = 0;
-    if (ready_store != nullptr) {
-      RETURN_IF_FAIL(ready_store->Seal());
-      RETURN_IF_FAIL(ready_store->ResetCursor());
-      if (grant_cache_.has_value()) {
-        grant_cache_->ReleaseAll();
-      }
-      grant_cache_.reset();
-      consumer_guard_.reset();
-      return std::make_shared<SpillableStoreSource>(std::move(ready_store),
-                                                    label_ + "Output");
-    }
-    auto out_guard = std::move(consumer_guard_);
-    consumer_guard_.reset();
-    auto out_cache = std::move(grant_cache_);
-    grant_cache_.reset();
-    return std::make_shared<RowVectorSource>(
-        std::move(out_rows), label_ + "Output", std::move(out_guard),
-        std::move(out_cache));
+          return std::optional<Row>(std::move(finished));
+        });
   }
 
   if (all_combinable_) {
@@ -5197,6 +5843,10 @@ bool OocFusedFilterAggSink::SupportsParallelConsume() const noexcept {
 
 Status OocFusedFilterAggSink::Init(PipelineContext* ctx, size_t worker_count) {
   worker_count_ = std::max<size_t>(1, worker_count);
+  combined_ = false;
+  merged_jit_.clear();
+  jit_batches_ = 0;
+  fallback_batches_ = 0;
   workers_.clear();
   workers_.resize(worker_count_);
   for (size_t i = 0; i < worker_count_; ++i) {
@@ -5302,6 +5952,9 @@ Status OocFusedFilterAggSink::ConsumeFallback(PipelineContext* ctx,
     }
   }
   for (size_t r = 0; r < batch->Size(); ++r) {
+    if ((r & 4095U) == 0) {
+      RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+    }
     const Row row = batch->RowAt(r);
     for (size_t a = 0; a < aggregates_.size(); ++a) {
       const AggregateExpression* ae = aggregates_[a];
@@ -5332,6 +5985,9 @@ Status OocFusedFilterAggSink::Consume(PipelineContext* ctx, size_t worker_id,
     return Status::kSuccess;
   }
   WorkerState& w = workers_[worker_id];
+  if (((w.jit_batches + w.fallback_batches) & 63U) == 0) {
+    RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+  }
   if (TryConsumeJit(&w, input)) {
     return Status::kSuccess;
   }
@@ -5372,31 +6028,46 @@ OocFusedFilterAggSink::TryConsumeExactRowCount(PipelineContext* /*ctx*/,
       std::move(out_rows), label_ + "Output"));
 }
 
-StatusOr<std::shared_ptr<PipelineSource>> OocFusedFilterAggSink::Finalize(
-    PipelineContext* /*ctx*/) {
+Status OocFusedFilterAggSink::OnSpillRequested(PipelineContext* /*ctx*/) {
+  for (WorkerState& w : workers_) {
+    w.selected_chunk.Reset();
+    w.projected_chunk.Reset();
+    std::vector<std::vector<uint8_t>>().swap(w.unpacked_nulls);
+  }
+  return Status::kSuccess;
+}
+
+Status OocFusedFilterAggSink::OnSpillRequested(PipelineContext* /*ctx*/,
+                                               size_t worker_id) {
+  if (worker_id < workers_.size()) {
+    WorkerState& w = workers_[worker_id];
+    w.selected_chunk.Reset();
+    w.projected_chunk.Reset();
+    std::vector<std::vector<uint8_t>>().swap(w.unpacked_nulls);
+  }
+  return Status::kSuccess;
+}
+
+Status OocFusedFilterAggSink::Combine(PipelineContext* ctx) {
+  if (combined_) {
+    return Status::kSuccess;
+  }
   const size_t a_cnt = agg_kinds_.size();
-  std::vector<JitStageAggState> merged(a_cnt);
-  bool any_fallback = false;
+  merged_jit_.assign(a_cnt, JitStageAggState{});
   jit_batches_ = 0;
   fallback_batches_ = 0;
 
-  for (const WorkerState& w : workers_) {
+  for (WorkerState& w : workers_) {
+    RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
     jit_batches_ += w.jit_batches;
     fallback_batches_ += w.fallback_batches;
-    any_fallback |= w.has_fallback_data;
     for (size_t a = 0; a < a_cnt; ++a) {
-      if (!JitStageProgram::MergeAggState(agg_kinds_[a], &merged[a],
+      if (!JitStageProgram::MergeAggState(agg_kinds_[a], &merged_jit_[a],
                                           w.jit_states[a])) {
         return StatusError(StatusCode::kIsInfinity, "integer overflow on SUM");
       }
     }
-  }
-
-  if (any_fallback) {
-    for (WorkerState& w : workers_) {
-      if (!w.has_fallback_data) {
-        continue;
-      }
+    if (w.has_fallback_data) {
       for (size_t a = 0; a < a_cnt; ++a) {
         ASSIGN_OR_RETURN(Value, fv, w.fallback_accs[a].TryFinish());
         JitStageAggState fb_st{};
@@ -5421,34 +6092,49 @@ StatusOr<std::shared_ptr<PipelineSource>> OocFusedFilterAggSink::Finalize(
             }
             break;
         }
-        if (!JitStageProgram::MergeAggState(agg_kinds_[a], &merged[a], fb_st)) {
+        if (!JitStageProgram::MergeAggState(agg_kinds_[a], &merged_jit_[a],
+                                            fb_st)) {
           return StatusError(StatusCode::kIsInfinity,
                              "integer overflow on SUM");
         }
       }
     }
+    w.selected_chunk.Reset();
+    w.projected_chunk.Reset();
+    std::vector<std::vector<uint8_t>>().swap(w.unpacked_nulls);
+    w.fallback_accs.clear();
   }
+  workers_.clear();
+  combined_ = true;
+  return Status::kSuccess;
+}
 
+StatusOr<std::shared_ptr<PipelineSource>> OocFusedFilterAggSink::Finalize(
+    PipelineContext* ctx) {
+  if (!combined_) {
+    RETURN_IF_FAIL(Combine(ctx));
+  }
+  const size_t a_cnt = agg_kinds_.size();
   std::vector<Value> values;
   values.reserve(a_cnt);
   for (size_t a = 0; a < a_cnt; ++a) {
     switch (agg_kinds_[a]) {
       case JitStageAggKind::kCountStar:
       case JitStageAggKind::kCountExpr:
-        values.emplace_back(merged[a].value);
+        values.emplace_back(merged_jit_[a].value);
         break;
       case JitStageAggKind::kSumInt64:
       case JitStageAggKind::kMinInt64:
       case JitStageAggKind::kMaxInt64:
-        if (merged[a].count == 0) {
+        if (merged_jit_[a].count == 0) {
           values.emplace_back();
         } else {
-          values.emplace_back(merged[a].value);
+          values.emplace_back(merged_jit_[a].value);
         }
         break;
     }
   }
-  workers_.clear();
+  merged_jit_.clear();
 
   Row finished(std::move(values));
   if (having_predicate_) {
@@ -5564,8 +6250,7 @@ Status OocStreamGroupAggSource::ExtractCanonicalGroupKeys(
           EvalRowExpression(group_keys_[i], input_schema_, input_row));
       v = std::move(eval_val);
     }
-    canonical_out->values_.push_back(
-        relational_detail::CanonicalDistinctValue(v));
+    canonical_out->values_.push_back(CanonicalGroupAggValue(v));
   }
   return Status::kSuccess;
 }
@@ -5573,6 +6258,7 @@ Status OocStreamGroupAggSource::ExtractCanonicalGroupKeys(
 StatusOr<bool> OocStreamGroupAggSource::PullNextUpstreamChunk(
     PipelineContext* ctx) {
   while (!upstream_eof_) {
+    RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
     in_chunk_.Reset();
     ASSIGN_OR_RETURN(
         bool, got,
@@ -5620,7 +6306,11 @@ StatusOr<bool> OocStreamGroupAggSource::NextBatch(PipelineContext* ctx,
   out->Reserve(std::min<size_t>(max_rows, kDefaultVectorSize));
 
   Row cur_key;
+  size_t stream_iter = 0;
   while (out->Size() < max_rows) {
+    if ((stream_iter++ & 4095U) == 0) {
+      RETURN_IF_FAIL(CheckGroupAggCancel(ctx));
+    }
     if (in_idx_ >= in_chunk_.Size()) {
       if (upstream_eof_) {
         if (have_active_group_) {

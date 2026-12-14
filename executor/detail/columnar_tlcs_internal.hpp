@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/hash.hpp"
 #include "common/regex_guard.hpp"
 #include "common/status_or.hpp"
 #include "executor/detail/columnar_tlcs_fast_path.hpp"
@@ -39,12 +40,7 @@ inline double ColumnarMsSince(
       .count();
 }
 
-inline uint64_t MixHash64(uint64_t x) noexcept {
-  x += 0x9e3779b97f4a7c15ULL;
-  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-  return x ^ (x >> 31);
-}
+inline uint64_t MixHash64(uint64_t x) noexcept { return SplitMix64(x); }
 
 inline uint64_t HashView64(std::string_view sv) noexcept {
   return MixHash64(std::hash<std::string_view>{}(sv));
@@ -251,18 +247,7 @@ class ChunkedCharge {
     }
     return charge_->TryAdd(bytes);  // close to the limit: stay exact
   }
-  void Add(size_t bytes) {
-    if (charge_ == nullptr) {
-      return;
-    }
-    if (bytes <= slack_) {
-      slack_ -= bytes;
-      return;
-    }
-    const size_t want = std::max(bytes, kChunk);
-    charge_->Add(want);
-    slack_ += want - bytes;
-  }
+  [[nodiscard]] size_t Slack() const noexcept { return slack_; }
 
  private:
   static constexpr size_t kChunk = size_t{256} << 10;
@@ -529,6 +514,17 @@ struct BlockDecodeScratch {
   std::vector<uint8_t> io1c;
   std::vector<uint8_t> io2;
   std::vector<uint8_t> io_cond;
+  TlcsFile::MmapReadContext read_ctx;
+  const TlcsFile* read_ctx_tlcs{nullptr};
+
+  [[nodiscard]] TlcsFile::MmapReadContext* BindReadContext(
+      const TlcsFile& tlcs) noexcept {
+    if (read_ctx_tlcs != &tlcs) {
+      read_ctx = TlcsFile::MmapReadContext{};
+      read_ctx_tlcs = &tlcs;
+    }
+    return &read_ctx;
+  }
 };
 
 // Reconstructs full key specifications (minus redundant functionally dependent

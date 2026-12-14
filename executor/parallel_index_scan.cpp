@@ -11,10 +11,12 @@
 #include <vector>
 
 #include "common/exception_status.hpp"
-#include "common/scope_exit.hpp"
+#include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
 #include "common/status_or.hpp"
 #include "executor/data_chunk.hpp"
 #include "executor/index_scan.hpp"
+#include "executor/query_memory.hpp"
 #include "index/index.hpp"
 #include "index/index_scan_iterator.hpp"
 #include "index/index_schema.hpp"
@@ -89,57 +91,16 @@ ParallelIndexScan::ParallelIndexScan(
   if (!ascending_) {
     std::reverse(morsels_.begin(), morsels_.end());
   }
-  morsel_chunk_.resize(morsels_.size());
-  morsels_done_.assign(morsels_.size(), false);
-  worker_count_ = std::min(std::max<size_t>(1, worker_count),
-                           std::max<size_t>(1, morsels_.size()));
+  morsel_chunks_.resize(morsels_.size());
+  morsels_done_.assign(morsels_.size(), 0);
+  worker_count_ =
+      std::min(ParallelWorkerCount(std::max<size_t>(1, morsels_.size())),
+               std::max<size_t>(1, worker_count));
 }
 
-ParallelIndexScan::~ParallelIndexScan() {
-  {
-    std::scoped_lock lock(mutex_);
-    cancelled_.store(true, std::memory_order_release);
-  }
-  ready_cv_.notify_all();
-  space_cv_.notify_all();
-  // jthread joins in its destructor.  Join while the mutexes and condition
-  // variables used by workers are still alive.
-  workers_.clear();
-}
+ParallelIndexScan::~ParallelIndexScan() = default;
 
-void ParallelIndexScan::Start(size_t batch_size) {
-  std::scoped_lock lock(mutex_);
-  if (started_) {
-    return;
-  }
-  started_ = true;
-  workers_.reserve(worker_count_);
-  for (size_t worker = 0; worker < worker_count_; ++worker) {
-    try {
-      workers_.emplace_back(
-          [this, batch_size, worker] { RunWorker(batch_size, worker); });
-      // Publish the worker while still holding mutex_: RunWorker decrements
-      // this counter on exit, so setting it once after the loop leaves a
-      // window in which a fast worker can underflow it.
-      ++active_workers_;
-    } catch (...) {
-      // Thread creation can fail (e.g. resource_unavailable).  Static
-      // rotation gives worker w sole ownership of morsels w, w+W, ...; a
-      // worker that never started leaves those morsels unread. Stop the
-      // launched workers as well and surface the sticky error before any
-      // row is handed out, so a caller cannot mistake a partial scan for a
-      // complete (empty) result.
-      if (worker_error_ == Status::kSuccess) {
-        worker_error_ =
-            StatusFromCurrentException("parallel index scan worker failed");
-      }
-      cancelled_.store(true, std::memory_order_release);
-      space_cv_.notify_all();
-      break;
-    }
-  }
-  ready_cv_.notify_all();
-}
+void ParallelIndexScan::Start(size_t /*batch_size*/) { started_ = true; }
 
 bool ParallelIndexScan::KeyEqualsBoundary(
     const Row& row, const std::vector<Value>& boundary) const {
@@ -166,107 +127,62 @@ bool ParallelIndexScan::KeyEqualsBoundary(
   return true;
 }
 
-void ParallelIndexScan::RunWorker(size_t batch_size, size_t worker_index) {
-  ScopeExit completion([this] {
-    {
-      std::scoped_lock lock(mutex_);
-      --active_workers_;
-    }
-    ready_cv_.notify_all();
-    space_cv_.notify_all();
-  });
+Status ParallelIndexScan::DecodeMorsel(size_t morsel_index, size_t batch_size) {
   try {
-    // Static rotation: worker w scans morsels w, w+W, w+2W, ... .  Fixed
-    // ownership is what makes the ordered handoff deadlock-free: the owner of
-    // the morsel the consumer waits for is never blocked behind a later one
-    // it has not claimed yet.
-    for (size_t morsel_index = worker_index; morsel_index < morsels_.size();
-         morsel_index += worker_count_) {
+    if (morsels_done_[morsel_index] != 0) {
+      return Status::kSuccess;
+    }
+    if (cancelled_.load(std::memory_order_relaxed)) {
+      return Status::kSuccess;
+    }
+    if (const Status ts = Transaction::CheckThreadStatementTimeout();
+        ts != Status::kSuccess) {
+      return ts;
+    }
+    const Morsel& morsel = morsels_[morsel_index];
+    IndexScan scan(*txn_, *table_, *index_, morsel.begin_key, morsel.end_key,
+                   ascending_, Expression(), schema_, false, true,
+                   TransactionManager::IndexReadGuard::Borrowed());
+    DataChunk chunk;
+    chunk.Initialize(table_->GetSchema(), batch_size);
+    DataChunk batch;
+    bool reached_boundary = false;
+    while (!reached_boundary && scan.NextBatch(&batch, batch_size) != 0) {
       if (cancelled_.load(std::memory_order_relaxed)) {
-        return;
+        return Status::kSuccess;
       }
-      const Morsel& morsel = morsels_[morsel_index];
-      IndexScan scan(*txn_, *table_, *index_, morsel.begin_key, morsel.end_key,
-                     ascending_, Expression(), schema_, false, true,
-                     TransactionManager::IndexReadGuard::Borrowed());
-      DataChunk chunk;
-      chunk.Initialize(table_->GetSchema(), batch_size);
-      DataChunk batch;
-      bool scan_failed = false;
-      bool reached_boundary = false;
-      while (!reached_boundary && scan.NextBatch(&batch, batch_size) != 0) {
-        if (cancelled_.load(std::memory_order_relaxed)) {
-          return;
-        }
-        for (size_t i = 0; i < batch.Size(); ++i) {
-          Row row = batch.RowAt(i);
-          if (morsel.exclusive_end && KeyEqualsBoundary(row, morsel.end_key)) {
-            if (!ascending_) {
-              continue;
-            }
-            reached_boundary = true;
-            break;
+      if (const Status ts = Transaction::CheckThreadStatementTimeout();
+          ts != Status::kSuccess) {
+        return ts;
+      }
+      for (size_t i = 0; i < batch.Size(); ++i) {
+        Row row = batch.RowAt(i);
+        if (morsel.exclusive_end && KeyEqualsBoundary(row, morsel.end_key)) {
+          if (!ascending_) {
+            continue;
           }
-          chunk.Append(std::move(row), batch.PositionAt(i));
-          if (chunk.Size() == batch_size) {
-            if (!Deposit(morsel_index, std::move(chunk))) {
-              return;
-            }
-            chunk = DataChunk{};
-            chunk.Initialize(table_->GetSchema(), batch_size);
-          }
+          reached_boundary = true;
+          break;
+        }
+        chunk.Append(std::move(row), batch.PositionAt(i));
+        if (chunk.Size() == batch_size) {
+          morsel_chunks_[morsel_index].push_back(std::move(chunk));
+          chunk = DataChunk{};
+          chunk.Initialize(table_->GetSchema(), batch_size);
         }
       }
-      if (scan.GetStatus() != Status::kSuccess) {
-        std::scoped_lock lock(mutex_);
-        if (worker_status_ == Status::kSuccess) {
-          worker_status_ = scan.GetStatus();
-        }
-        cancelled_.store(true, std::memory_order_release);
-        scan_failed = true;
-      }
-      if (!scan_failed && !chunk.Empty()) {
-        if (!Deposit(morsel_index, std::move(chunk))) {
-          return;
-        }
-        chunk = DataChunk{};
-      }
-      {
-        // The morsel is fully decoded and all of its chunks are queued; the
-        // consumer may now advance past it once it drained them (an empty
-        // morsel records only this flag).
-        std::scoped_lock lock(mutex_);
-        morsels_done_[morsel_index] = true;
-      }
-      ready_cv_.notify_all();
     }
+    if (scan.GetStatus() != Status::kSuccess) {
+      return scan.GetStatus();
+    }
+    if (!chunk.Empty()) {
+      morsel_chunks_[morsel_index].push_back(std::move(chunk));
+    }
+    morsels_done_[morsel_index] = 1;
+    return Status::kSuccess;
   } catch (...) {
-    std::scoped_lock lock(mutex_);
-    if (worker_error_ == Status::kSuccess) {
-      worker_error_ =
-          StatusFromCurrentException("parallel index scan worker failed");
-    }
-    cancelled_.store(true, std::memory_order_release);
+    return StatusFromCurrentException("parallel index scan worker failed");
   }
-}
-
-bool ParallelIndexScan::Deposit(size_t morsel_index, DataChunk chunk) {
-  std::unique_lock lock(mutex_);
-  // Backpressure: the deposit waits while the consumer has not drained the
-  // previous chunk of this morsel.  Progress is unconditional -- the owner of
-  // the morsel the consumer waits for is exactly this thread, and it only
-  // waits for a slot the consumer will drain in morsel order.
-  space_cv_.wait(lock, [&] {
-    return cancelled_.load(std::memory_order_relaxed) ||
-           !morsel_chunk_[morsel_index].has_value();
-  });
-  if (cancelled_.load(std::memory_order_relaxed)) {
-    return false;
-  }
-  morsel_chunk_[morsel_index] = std::move(chunk);
-  lock.unlock();
-  ready_cv_.notify_one();
-  return true;
 }
 
 size_t ParallelIndexScan::NextBatch(DataChunk* destination, size_t max_rows) {
@@ -274,28 +190,21 @@ size_t ParallelIndexScan::NextBatch(DataChunk* destination, size_t max_rows) {
   if (max_rows == 0) {
     return 0;
   }
+  if (const Status ts = Transaction::CheckThreadStatementTimeout();
+      ts != Status::kSuccess) {
+    FailWith(ts);
+    return 0;
+  }
 
-  // Workers use a fixed chunk size; per-consumer max_rows is absorbed by the
-  // pending_ split below so the first caller cannot dictate global capacity.
   Start(kDefaultVectorSize);
-  const auto report_worker_failure = [&] {
-    const Status& status =
-        worker_error_ != Status::kSuccess ? worker_error_ : worker_status_;
-    if (status == Status::kSuccess) {
-      return false;
-    }
-    FailWith(status);
+  if (worker_error_ != Status::kSuccess || worker_status_ != Status::kSuccess) {
+    FailWith(worker_error_ != Status::kSuccess ? worker_error_
+                                               : worker_status_);
     destination->Reset();
-    return true;
-  };
+    return 0;
+  }
   while (destination->Size() < max_rows) {
     if (pending_) {
-      {
-        std::scoped_lock lock(mutex_);
-        if (report_worker_failure()) {
-          return 0;
-        }
-      }
       while (pending_offset_ < pending_->Size() &&
              destination->Size() < max_rows) {
         destination->AppendFrom(*pending_, pending_offset_++);
@@ -308,39 +217,49 @@ size_t ParallelIndexScan::NextBatch(DataChunk* destination, size_t max_rows) {
       }
     }
 
-    std::unique_lock lock(mutex_);
-    ready_cv_.wait(lock, [&] {
-      return cancelled_.load(std::memory_order_relaxed) ||
-             worker_error_ != Status::kSuccess ||
-             worker_status_ != Status::kSuccess ||
-             next_out_morsel_ >= morsels_.size() ||
-             morsels_done_[next_out_morsel_] ||
-             morsel_chunk_[next_out_morsel_].has_value();
-    });
-    if (report_worker_failure()) {
-      return 0;
-    }
-    if (cancelled_.load(std::memory_order_relaxed)) {
-      return destination->Size();
+    while (next_out_morsel_ < morsels_.size() &&
+           morsels_done_[next_out_morsel_] != 0 &&
+           morsel_chunks_[next_out_morsel_].empty()) {
+      ++next_out_morsel_;
     }
     if (next_out_morsel_ >= morsels_.size()) {
       return destination->Size();
     }
-    auto& slot_opt = morsel_chunk_[next_out_morsel_];
-    if (!slot_opt.has_value()) {
-      // The morsel finished with nothing queued (all rows filtered out or
-      // the range was empty): advance past it instead of reporting a false
-      // end-of-scan.
-      ++next_out_morsel_;
-      space_cv_.notify_all();
+    if (morsels_done_[next_out_morsel_] == 0) {
+      const size_t wave_begin = next_out_morsel_;
+      const size_t remaining = morsels_.size() - wave_begin;
+      size_t wave_count =
+          std::min({worker_count_, ParallelWorkerCount(remaining), remaining});
+      if (ProcessMemoryBudget::Global().UnderMemoryPressure() ||
+          QueryMemoryBudget::Global().Remaining() < (size_t{4} << 20)) {
+        wave_count = 1;
+      }
+      std::vector<Status> wave_errors(wave_count, Status::kSuccess);
+      cancelled_.store(false, std::memory_order_release);
+      const Status run_st = RunParallelTasks(wave_count, [&](size_t offset) {
+        const Status st = DecodeMorsel(wave_begin + offset, kDefaultVectorSize);
+        if (st != Status::kSuccess) {
+          wave_errors[offset] = st;
+          cancelled_.store(true, std::memory_order_release);
+        }
+      });
+      for (size_t offset = 0; offset < wave_count; ++offset) {
+        if (wave_errors[offset] != Status::kSuccess) {
+          FailWith(wave_errors[offset]);
+          destination->Reset();
+          return 0;
+        }
+      }
+      if (run_st != Status::kSuccess) {
+        FailWith(run_st);
+        destination->Reset();
+        return 0;
+      }
       continue;
     }
-    DataChunk chunk = std::move(*slot_opt);
-    slot_opt.reset();
-    lock.unlock();
-    // Whichever producer is parked on this slot must observe the freed one;
-    // one random wakeup cannot guarantee that.
-    space_cv_.notify_all();
+
+    DataChunk chunk = std::move(morsel_chunks_[next_out_morsel_].front());
+    morsel_chunks_[next_out_morsel_].pop_front();
 
     if (destination->Size() == 0 && chunk.Size() <= max_rows) {
       // Whole-chunk handover keeps the chunk's zone maps intact (move

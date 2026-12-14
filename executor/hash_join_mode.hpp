@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "common/memory_budget.hpp"
 #include "executor/query_memory.hpp"
 
 namespace tinylamb {
@@ -29,27 +30,42 @@ enum class HashJoinMode : uint8_t {
 // Rough per-row footprint used by the planner when TableStatistics lack width.
 inline constexpr size_t kHashJoinRowBytesEstimate = 128;
 
-// Prefer hybrid when the estimated build-side footprint exceeds the soft
-// query-memory budget (80% of TINYLAMB_QUERY_MEMORY_BYTES).
-[[nodiscard]] inline bool PreferHybridHashJoin(size_t estimated_build_bytes) {
-  return !QueryMemoryBudget::Global().CanReserve(estimated_build_bytes);
+// Deterministic soft per-operator cap derived purely from static configuration
+// (Limit() / OpMemoryOverrideBytes()) so plan choice does not vary with
+// transient concurrent execution memory usage.
+[[nodiscard]] inline size_t EffectiveHybridJoinSoftBudgetBytes() noexcept {
+  const QueryMemoryBudget& budget = QueryMemoryBudget::Global();
+  size_t cap = budget.Unlimited() ? 0 : (budget.Limit() / 5) * 4;
+  const size_t op_override =
+      ProcessMemoryBudget::Global().OpMemoryOverrideBytes();
+  if (op_override > 0) {
+    cap = (cap == 0) ? op_override : std::min(cap, op_override);
+  }
+  return cap;
 }
 
-// Partition count so a typical resident partition fits in ~half the remaining
-// soft budget (clamped).
+// Prefer hybrid when the estimated build-side footprint exceeds the
+// deterministic soft query-memory cap (or always-spill fault injection is
+// enabled).
+[[nodiscard]] inline bool PreferHybridHashJoin(size_t estimated_build_bytes) {
+  if (ProcessMemoryBudget::Global().AlwaysSpillEnabled()) {
+    return estimated_build_bytes > 0;
+  }
+  const size_t soft_cap = EffectiveHybridJoinSoftBudgetBytes();
+  return soft_cap > 0 && estimated_build_bytes > soft_cap;
+}
+
+// Partition count so a typical resident partition fits in ~half the soft
+// budget (clamped), computed deterministically from Limit() / overrides.
 [[nodiscard]] inline size_t HybridPartitionCount(size_t estimated_build_bytes) {
   constexpr size_t kMin = 8;
   constexpr size_t kMax = 256;
   constexpr size_t kDefault = 32;
-  const QueryMemoryBudget& budget = QueryMemoryBudget::Global();
-  if (budget.Unlimited() || estimated_build_bytes == 0) {
+  const size_t soft = EffectiveHybridJoinSoftBudgetBytes();
+  if (soft == 0 || estimated_build_bytes == 0) {
     return kDefault;
   }
-  const size_t soft =
-      budget.Limit() / 5 * 4;  // match QueryMemoryBudget soft fraction
-  const size_t used = budget.Used();
-  const size_t remaining = used >= soft ? 0 : soft - used;
-  const size_t target = std::max(remaining / 2, size_t{1} << 20);
+  const size_t target = std::max(soft / 2, size_t{1} << 20);
   const size_t needed =
       (estimated_build_bytes / target) +
       static_cast<size_t>(estimated_build_bytes % target != 0);

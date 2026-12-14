@@ -4294,13 +4294,14 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
                   const int offset =
                       schema_found->second.Offset(ColumnName("", column.name));
                   if (offset >= 0) {
-                    const ValueType domain =
-                        schema_found->second
-                            .GetColumn(static_cast<size_t>(offset))
-                            .Type();
-                    const bool reflexive = domain == ValueType::kInt64 ||
-                                           domain == ValueType::kDate ||
-                                           domain == ValueType::kVarChar;
+                    const Column& col_meta = schema_found->second.GetColumn(
+                        static_cast<size_t>(offset));
+                    const ValueType domain = col_meta.Type();
+                    const bool reflexive =
+                        domain == ValueType::kInt64 ||
+                        domain == ValueType::kDate ||
+                        domain == ValueType::kVarChar ||
+                        (domain == ValueType::kBytes && !col_meta.IsVector());
                     if (reflexive) {
                       const Expression col = ColumnValueExp(column);
                       if (binary.Op() == BinaryOperation::kEquals) {

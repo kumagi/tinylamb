@@ -31,7 +31,8 @@ TryLowerGroupedStatementToPipeline(
     const SelectStatement& select, const Plan& core_plan,
     TransactionContext& ctx,
     std::function<std::string()> explain_text_producer = {},
-    const std::function<Expression(const Expression&)>& resolve_alias = {});
+    const std::function<Expression(const Expression&)>& resolve_alias = {},
+    bool capture_explain = false);
 
 }  // namespace tinylamb
 

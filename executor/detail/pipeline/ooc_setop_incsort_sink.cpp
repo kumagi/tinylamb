@@ -5,9 +5,11 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <ostream>
 #include <ranges>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -15,12 +17,15 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/container_util.hpp"
+#include "common/hash.hpp"
 #include "common/memory_budget.hpp"
 #include "common/query_grant.hpp"
 #include "common/set_operation.hpp"
 #include "common/status_or.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/data_chunk.hpp"
+#include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
 #include "executor/detail/ooc/external_sorter.hpp"
 #include "executor/detail/ooc/recursive_partitioner.hpp"
@@ -208,7 +213,8 @@ Status CoerceChunkToSchema(DataChunk* chunk, const Schema& output_schema,
   return Status::kSuccess;
 }
 
-bool SameSetRow(const Row& left, const Row& right, size_t compare_cols) {
+bool SameSetRow(const Row& left, const Row& right, size_t compare_cols,
+                const std::vector<bool>& col_has_ci = {}) {
   if (left.Count() < compare_cols || right.Count() < compare_cols) {
     return false;
   }
@@ -225,11 +231,22 @@ bool SameSetRow(const Row& left, const Row& right, size_t compare_cols) {
     } else if (a.type == ValueType::kVarChar && !a.IsInterval() &&
                !b.IsInterval()) {
       // Same SQL-equality contract as the legacy SetOperationRowEqual: a
-      // case-insensitive VARCHAR pair is one row, matching `=` and DISTINCT.
-      // Interval-shaped text stays byte-exact: EqualUnderCollation would fold
-      // its case, but SetRowPrefixHash hashes it without folding, so mixing
-      // the two contracts would split peers into different buckets.
-      if (!EqualUnderCollation(a, b)) {
+      // case-insensitive VARCHAR pair (from either operand tag or column
+      // schema/widening collation) is one row, matching `=`,
+      // `SetRowPrefixHash`, and the skew sorter. Interval-shaped text stays
+      // byte-exact to match `SetRowPrefixHash`.
+      if (!a.IsJson() && !b.IsJson() &&
+          (i < col_has_ci.size() && col_has_ci[i])) {
+        const Collation pair_col = ResolveCollation(a, b);
+        if (pair_col == Collation::kBinary) {
+          if (!(a == b)) {
+            return false;
+          }
+        } else if (CompareUnderCollation(a, b, Collation::kCaseInsensitive) !=
+                   0) {
+          return false;
+        }
+      } else if (!EqualUnderCollation(a, b)) {
         return false;
       }
     } else if (!(a == b)) {
@@ -241,6 +258,7 @@ bool SameSetRow(const Row& left, const Row& right, size_t compare_cols) {
 
 struct SetRowPrefixHash {
   size_t compare_cols{0};
+  std::vector<bool> col_has_ci{};
   size_t operator()(const Row& row) const {
     uint64_t seed = compare_cols;
     for (size_t i = 0; i < compare_cols && i < row.Count(); ++i) {
@@ -249,26 +267,205 @@ struct SetRowPrefixHash {
       // NULL / NaN / -0 canonicalisation is owned by std::hash<Value>; using
       // it directly keeps this hash in lockstep with EqualUnderCollation's
       // equality contract instead of duplicating the constants here.
-      if (v.type == ValueType::kVarChar && !v.IsInterval()) {
+      if (v.type == ValueType::kVarChar && !v.IsInterval() && !v.IsJson() &&
+          ((i < col_has_ci.size() && col_has_ci[i]) || v.IsCaseInsensitive())) {
         // EqualUnderCollation folds a case-insensitive VARCHAR pair, so both
-        // peers must land in the same bucket. Fold every text cell: a single
-        // CI tag resolves the comparison for both operands (distinct.cpp's
-        // DistinctRowHash pattern).
-        h = std::hash<std::string>{}(
-            FoldCaseForCollation(v.value.varchar_value));
+        // peers must land in the same bucket. Only fold when this column has
+        // case-insensitive collation (schema or cell tag) so case-sensitive
+        // columns skip folding overhead and hash collisions.
+        h = HashFoldedForCollation(v.value.varchar_value);
       } else {
         h = std::hash<Value>{}(v);
       }
-      seed ^= h + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2);
+      seed = HashCombine64(seed, h);
     }
     return static_cast<size_t>(seed);
   }
 };
 
-struct SetRowPrefixEq {
-  size_t compare_cols{0};
-  bool operator()(const Row& a, const Row& b) const {
-    return SameSetRow(a, b, compare_cols);
+void AppendIndentedLines(std::ostream& out, int indent,
+                         const std::string& text) {
+  if (text.empty()) {
+    return;
+  }
+  const std::string pad(static_cast<size_t>(std::max(0, indent)), ' ');
+  size_t pos = 0;
+  while (pos < text.size()) {
+    const size_t nl = text.find('\n', pos);
+    const size_t end = (nl == std::string::npos) ? text.size() : nl;
+    out << pad << std::string_view(text.data() + pos, end - pos) << '\n';
+    if (nl == std::string::npos) {
+      break;
+    }
+    pos = nl + 1;
+  }
+}
+
+uint64_t ComputeSetOpEmitCount(SetOperationKind op,
+                               const std::vector<uint64_t>& counts) {
+  if (op == SetOperationKind::kUnion) {
+    for (uint64_t c : counts) {
+      if (c > 0) {
+        return 1;
+      }
+    }
+    return 0;
+  }
+  if (op == SetOperationKind::kIntersect ||
+      op == SetOperationKind::kIntersectAll) {
+    uint64_t m = counts.empty() ? 0 : counts[0];
+    for (size_t s = 1; s < counts.size(); ++s) {
+      m = std::min(m, counts[s]);
+    }
+    if (op == SetOperationKind::kIntersect) {
+      return m > 0 ? 1 : 0;
+    }
+    return m;
+  }
+  const uint64_t left = counts.empty() ? 0 : counts[0];
+  uint64_t sub = 0;
+  for (size_t s = 1; s < counts.size(); ++s) {
+    // Saturate instead of wrapping: once subtractants reach `left`,
+    // EXCEPT ALL emits nothing, and a wrap would flip `left > sub` back.
+    if (counts[s] > std::numeric_limits<uint64_t>::max() - sub) {
+      sub = std::numeric_limits<uint64_t>::max();
+      break;
+    }
+    sub += counts[s];
+  }
+  if (op == SetOperationKind::kExcept) {
+    return (left > 0 && sub == 0) ? 1 : 0;
+  }
+  return left > sub ? (left - sub) : 0;
+}
+
+template <typename Vec>
+size_t SetOpVecGrowthBytes(const Vec& v) noexcept {
+  if (v.size() < v.capacity()) {
+    return 0;
+  }
+  const size_t cur = v.capacity();
+  return (cur == 0 ? 1 : cur) * sizeof(typename Vec::value_type);
+}
+
+struct SetOpGroupEntry {
+  Row row;
+  std::vector<uint64_t> counts;
+};
+
+// Compact flat open-addressed group index storing each distinct Row once
+// (`OOC-04(h)`).
+struct SetOpGroupTable {
+  static constexpr uint32_t kEmpty = std::numeric_limits<uint32_t>::max();
+  size_t width{0};
+  size_t num_sources{0};
+  SetRowPrefixHash hasher;
+  std::vector<uint32_t> slots;
+  std::vector<uint64_t> hashes;
+  std::vector<SetOpGroupEntry> entries;
+
+  SetOpGroupTable(size_t w, size_t n_src, const std::vector<bool>& ci)
+      : width(w), num_sources(n_src), hasher{w, ci} {}
+
+  void Reset() noexcept {
+    std::vector<uint32_t>().swap(slots);
+    std::vector<uint64_t>().swap(hashes);
+    for (auto& e : entries) {
+      std::vector<uint64_t>().swap(e.counts);
+    }
+    std::vector<SetOpGroupEntry>().swap(entries);
+  }
+
+  [[nodiscard]] size_t EstimateNewEntryBytes(
+      const Row& row, bool include_row_bytes) const noexcept {
+    const bool need_rehash =
+        slots.empty() || ((entries.size() + 1) * 10 >= slots.size() * 7);
+    const size_t new_slot_cap =
+        need_rehash ? std::max<size_t>(16, slots.size() * 2) : slots.size();
+    const size_t slot_delta =
+        need_rehash ? (new_slot_cap - slots.size()) * sizeof(uint32_t) : 0;
+    const size_t meta_bytes = slot_delta + SetOpVecGrowthBytes(hashes) +
+                              SetOpVecGrowthBytes(entries) +
+                              (num_sources * sizeof(uint64_t)) + 16;
+    return meta_bytes + (include_row_bytes ? EstimateRowMemoryBytes(row) : 0);
+  }
+
+  // Returns `entries.size()` if not found, else index in `entries`.
+  [[nodiscard]] size_t Find(const Row& row, uint64_t hash) const {
+    if (slots.empty()) {
+      return entries.size();
+    }
+    const size_t mask = slots.size() - 1;
+    size_t pos = static_cast<size_t>(hash) & mask;
+    while (slots[pos] != kEmpty) {
+      const uint32_t idx = slots[pos];
+      if (hashes[idx] == hash &&
+          SameSetRow(entries[idx].row, row, width, hasher.col_has_ci)) {
+        return idx;
+      }
+      pos = (pos + 1) & mask;
+    }
+    return entries.size();
+  }
+
+  Status InsertNew(Row row, uint64_t hash, size_t src_idx,
+                   QueryMemoryGrant::LocalBatchCache* grant_cache,
+                   size_t reserved_bytes) {
+    if (entries.size() >= kEmpty) {
+      if (grant_cache != nullptr && reserved_bytes > 0) {
+        grant_cache->Release(reserved_bytes);
+      }
+      return StatusError(StatusCode::kTooBigData,
+                         "set operation group table exceeds uint32_t limit");
+    }
+    const uint32_t new_idx = static_cast<uint32_t>(entries.size());
+    const bool need_rehash =
+        slots.empty() || ((entries.size() + 1) * 10 >= slots.size() * 7);
+    const size_t new_slot_cap =
+        need_rehash ? std::max<size_t>(16, slots.size() * 2) : slots.size();
+    return RunAllocSafeWithRollback(
+        [&]() {
+          std::vector<uint64_t> counts(num_sources, 0);
+          if (src_idx < counts.size()) {
+            ++counts[src_idx];
+          }
+          if (need_rehash) {
+            std::vector<uint32_t> new_slots(new_slot_cap, kEmpty);
+            const size_t mask = new_slot_cap - 1;
+            for (size_t i = 0; i < hashes.size(); ++i) {
+              size_t pos = static_cast<size_t>(hashes[i]) & mask;
+              while (new_slots[pos] != kEmpty) {
+                pos = (pos + 1) & mask;
+              }
+              new_slots[pos] = static_cast<uint32_t>(i);
+            }
+            slots.swap(new_slots);
+          }
+          ReserveGeometric(hashes, 1);
+          ReserveGeometric(entries, 1);
+          hashes.push_back(hash);
+          entries.push_back(SetOpGroupEntry{std::move(row), std::move(counts)});
+          const size_t mask = slots.size() - 1;
+          size_t pos = static_cast<size_t>(hash) & mask;
+          while (slots[pos] != kEmpty) {
+            pos = (pos + 1) & mask;
+          }
+          slots[pos] = new_idx;
+        },
+        [&]() {
+          if (hashes.size() > new_idx) {
+            hashes.pop_back();
+          }
+          if (entries.size() > new_idx) {
+            entries.pop_back();
+          }
+          if (grant_cache != nullptr && reserved_bytes > 0) {
+            grant_cache->Release(reserved_bytes);
+          }
+        },
+        "set operation group table allocation failed",
+        StatusCode::kMemoryLimitExceeded,
+        "set operation group table buffer is too large");
   }
 };
 
@@ -283,7 +480,7 @@ class OocSetOpOutputSource final : public PipelineSource {
       std::unique_ptr<SpillableStore> ready_store, size_t budget_bytes,
       std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard,
       std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache,
-      std::vector<std::shared_ptr<PipelineSource>> explain_srcs)
+      std::vector<OocSetOpExplainRef> explain_srcs)
       : op_(op),
         output_schema_(std::move(output_schema)),
         num_sources_(num_sources),
@@ -302,7 +499,11 @@ class OocSetOpOutputSource final : public PipelineSource {
   StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
                            size_t max_rows) override {
     out->Reset(output_schema_, max_rows);
+    size_t iter = 0;
     while (out->Size() < max_rows) {
+      if (ctx != nullptr && (iter++ & 4095U) == 0) {
+        RETURN_IF_FAIL(ctx->CheckCancelled());
+      }
       if (ready_cursor_ < ready_rows_.size()) {
         const size_t avail = std::min(max_rows - out->Size(),
                                       ready_rows_.size() - ready_cursor_);
@@ -401,8 +602,12 @@ class OocSetOpOutputSource final : public PipelineSource {
         // Finish succeed so a mid-build failure leaves neither a partial
         // skew_sorter_ nor an advanced leaf_idx_ (#39349).
         auto local_sorter = std::make_unique<ExternalSorter>(std::move(opts));
+        size_t skew_iter = 0;
         RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
             store_, leaf, [&](Row&& tagged) -> Status {
+              if (ctx != nullptr && (skew_iter++ & 4095U) == 0) {
+                RETURN_IF_FAIL(ctx->CheckCancelled());
+              }
               if (!common_types_.empty() && tagged.Count() >= width_) {
                 Row prefix;
                 prefix.values_.assign(
@@ -430,9 +635,11 @@ class OocSetOpOutputSource final : public PipelineSource {
   void DumpExplain(std::ostream& out, int indent) const override {
     const std::string pad(static_cast<size_t>(std::max(0, indent)), ' ');
     out << pad << "SetOperation\n";
-    for (const auto& s : explain_srcs_) {
-      if (s != nullptr) {
-        s->DumpExplain(out, indent + 2);
+    for (const auto& ref : explain_srcs_) {
+      if (auto locked = ref.source.lock()) {
+        locked->DumpExplain(out, indent + 2);
+      } else {
+        AppendIndentedLines(out, indent + 2, ref.fallback_explain);
       }
     }
   }
@@ -446,42 +653,7 @@ class OocSetOpOutputSource final : public PipelineSource {
  private:
   [[nodiscard]] uint64_t ComputeEmitCount(
       const std::vector<uint64_t>& counts) const {
-    if (op_ == SetOperationKind::kUnion) {
-      for (uint64_t c : counts) {
-        if (c > 0) {
-          return 1;
-        }
-      }
-      return 0;
-    }
-    if (op_ == SetOperationKind::kIntersect ||
-        op_ == SetOperationKind::kIntersectAll) {
-      uint64_t m = counts.empty() ? 0 : counts[0];
-      for (size_t s = 1; s < counts.size(); ++s) {
-        m = std::min(m, counts[s]);
-      }
-      if (op_ == SetOperationKind::kIntersect) {
-        return m > 0 ? 1 : 0;
-      }
-      return m;
-    }
-    // EXCEPT / EXCEPT ALL:
-    const uint64_t left = counts.empty() ? 0 : counts[0];
-    uint64_t sub = 0;
-    for (size_t s = 1; s < counts.size(); ++s) {
-      // Saturate instead of wrapping: once the subtractants reach left,
-      // EXCEPT ALL emits nothing, and a wrap could make `left > sub` flip
-      // back to true and resurrect rows that must have been subtracted.
-      if (counts[s] > std::numeric_limits<uint64_t>::max() - sub) {
-        sub = std::numeric_limits<uint64_t>::max();
-        break;
-      }
-      sub += counts[s];
-    }
-    if (op_ == SetOperationKind::kExcept) {
-      return (left > 0 && sub == 0) ? 1 : 0;
-    }
-    return left > sub ? (left - sub) : 0;
+    return ComputeSetOpEmitCount(op_, counts);
   }
 
   StatusOr<size_t> RemoveSourceTag(Row* tagged) const {
@@ -542,7 +714,7 @@ class OocSetOpOutputSource final : public PipelineSource {
         skew_has_row_ = true;
         continue;
       }
-      if (SameSetRow(skew_current_row_, tagged, width_)) {
+      if (SameSetRow(skew_current_row_, tagged, width_, col_has_ci_)) {
         if (src_idx < skew_counts_.size()) {
           ++skew_counts_[src_idx];
         }
@@ -576,53 +748,45 @@ class OocSetOpOutputSource final : public PipelineSource {
       grant_cache_.emplace(&ctx->grant, refill);
     }
 
-    SetRowPrefixHash hasher{width_};
-    SetRowPrefixEq eq{width_};
-    std::unordered_map<Row, std::vector<uint64_t>, SetRowPrefixHash,
-                       SetRowPrefixEq>
-        counts(16, hasher, eq);
-    std::vector<Row> ordered_keys;
-    const auto discard_leaf_containers = [&] {
-      decltype(counts) empty_counts(0, hasher, eq);
-      counts.swap(empty_counts);
-      std::vector<Row> empty_keys;
-      ordered_keys.swap(empty_keys);
-    };
+    SetOpGroupTable groups(width_, num_sources_, col_has_ci_);
     size_t leaf_reserved = 0;
     bool grant_exhausted = false;
+    size_t leaf_iter = 0;
 
     Status read_st = RecursivePartitioner::ReadLeafRows(
         store_, leaf, [&](Row&& tagged) -> Status {
+          if (ctx != nullptr && (leaf_iter++ & 4095U) == 0) {
+            RETURN_IF_FAIL(ctx->CheckCancelled());
+          }
           ASSIGN_OR_RETURN(size_t, src_idx, RemoveSourceTag(&tagged));
           if (!common_types_.empty()) {
             RETURN_IF_FAIL(CoerceRowToTypes(&tagged, common_types_));
           }
-          auto it = counts.find(tagged);
-          if (it == counts.end()) {
-            const size_t add_bytes =
-                (EstimateRowMemoryBytes(tagged) * 2) + (num_sources_ * 8) + 64;
+          const uint64_t hash = groups.hasher(tagged);
+          const size_t existing = groups.Find(tagged, hash);
+          if (existing >= groups.entries.size()) {
+            const size_t add_bytes = groups.EstimateNewEntryBytes(
+                tagged, /*include_row_bytes=*/true);
             if (grant_cache_.has_value() && !grant_cache_->Reserve(add_bytes)) {
               grant_exhausted = true;
               return StatusError(StatusCode::kMemoryLimitExceeded,
                                  "set operation leaf grant exhausted");
             }
             leaf_reserved += add_bytes;
-            std::vector<uint64_t> vec(num_sources_, 0);
-            if (src_idx < vec.size()) {
-              ++vec[src_idx];
-            }
-            ordered_keys.push_back(tagged);
-            counts.emplace(std::move(tagged), std::move(vec));
+            RETURN_IF_FAIL(groups.InsertNew(
+                std::move(tagged), hash, src_idx,
+                grant_cache_.has_value() ? &*grant_cache_ : nullptr,
+                add_bytes));
           } else {
-            if (src_idx < it->second.size()) {
-              ++it->second[src_idx];
+            if (src_idx < groups.entries[existing].counts.size()) {
+              ++groups.entries[existing].counts[src_idx];
             }
           }
           return Status::kSuccess;
         });
 
     if (grant_exhausted) {
-      discard_leaf_containers();
+      groups.Reset();
       if (grant_cache_.has_value()) {
         grant_cache_->ReleaseAll();
       }
@@ -630,7 +794,7 @@ class OocSetOpOutputSource final : public PipelineSource {
       return Status::kSuccess;
     }
     if (!read_st.ok()) {
-      discard_leaf_containers();
+      groups.Reset();
       if (grant_cache_.has_value()) {
         grant_cache_->ReleaseAll();
       }
@@ -640,36 +804,73 @@ class OocSetOpOutputSource final : public PipelineSource {
     ready_rows_.clear();
     ready_cursor_ = 0;
     size_t ready_bytes = 0;
-    // leaf_reserved covers `counts` + `ordered_keys`; `ready_rows_` is a third
-    // copy, so it must be charged *on top of* leaf_reserved while all three
-    // coexist. Destroy the leaf containers before returning their reservation
-    // below, leaving only `ready_rows_` resident.
     size_t charged_bytes = leaf_reserved;
-    for (Row& key : ordered_keys) {
-      auto it = counts.find(key);
-      if (it == counts.end()) {
+    for (SetOpGroupEntry& entry : groups.entries) {
+      if (ctx != nullptr && (leaf_iter++ & 4095U) == 0) {
+        RETURN_IF_FAIL(ctx->CheckCancelled());
+      }
+      const uint64_t emit_n = ComputeSetOpEmitCount(op_, entry.counts);
+      std::vector<uint64_t>().swap(entry.counts);
+      if (emit_n == 0) {
         continue;
       }
-      const uint64_t emit_n = ComputeEmitCount(it->second);
-      const size_t key_bytes = EstimateRowMemoryBytes(key) + 16;
-      for (uint64_t i = 0; i < emit_n; ++i) {
-        const size_t needed = leaf_reserved + ready_bytes + key_bytes;
-        if (needed > charged_bytes && grant_cache_.has_value()) {
-          const size_t deficit = needed - charged_bytes;
-          if (!grant_cache_->Reserve(deficit)) {
-            std::vector<Row>().swap(ready_rows_);
-            discard_leaf_containers();
-            grant_cache_->ReleaseAll();
-            *fell_back_to_skew = true;
-            return Status::kSuccess;
-          }
-          charged_bytes += deficit;
+      const size_t key_bytes = EstimateRowMemoryBytes(entry.row) + 16;
+      const size_t ready_cap = budget_bytes_ > 0
+                                   ? budget_bytes_
+                                   : std::numeric_limits<size_t>::max();
+      const size_t vec_delta = SetOpVecGrowthBytes(ready_rows_);
+      if (emit_n > ready_cap / key_bytes ||
+          (budget_bytes_ > 0 &&
+           (ready_bytes >
+                budget_bytes_ - std::min(budget_bytes_, emit_n * key_bytes) ||
+            vec_delta > budget_bytes_))) {
+        std::vector<Row>().swap(ready_rows_);
+        groups.Reset();
+        if (grant_cache_.has_value()) {
+          grant_cache_->ReleaseAll();
         }
-        ready_bytes += key_bytes;
-        ready_rows_.push_back(key);
+        *fell_back_to_skew = true;
+        return Status::kSuccess;
       }
+      // `emit_n == 1` moves `entry.row` (net 0 extra Row bytes when freed from
+      // `groups`); extra duplicates (`emit_n > 1`) charge on top of
+      // `leaf_reserved`.
+      const size_t extra_copies = static_cast<size_t>(emit_n - 1);
+      const size_t extra_bytes = (extra_copies * key_bytes) + vec_delta;
+      const size_t needed = leaf_reserved + ready_bytes + extra_bytes;
+      if (needed > charged_bytes && grant_cache_.has_value()) {
+        const size_t deficit = needed - charged_bytes;
+        if (!grant_cache_->Reserve(deficit)) {
+          std::vector<Row>().swap(ready_rows_);
+          groups.Reset();
+          grant_cache_->ReleaseAll();
+          *fell_back_to_skew = true;
+          return Status::kSuccess;
+        }
+        charged_bytes += deficit;
+      }
+      const Status append_st = RunAllocSafe(
+          [&]() {
+            ReserveGeometric(ready_rows_, static_cast<size_t>(emit_n));
+            for (size_t i = 0; i < extra_copies; ++i) {
+              ready_rows_.push_back(entry.row);
+            }
+            ready_rows_.push_back(std::move(entry.row));
+          },
+          "set operation ready rows allocation failed",
+          StatusCode::kMemoryLimitExceeded,
+          "set operation ready rows buffer is too large");
+      if (!append_st.ok()) {
+        std::vector<Row>().swap(ready_rows_);
+        groups.Reset();
+        if (grant_cache_.has_value()) {
+          grant_cache_->ReleaseAll();
+        }
+        return append_st;
+      }
+      ready_bytes += static_cast<size_t>(emit_n) * key_bytes;
     }
-    discard_leaf_containers();
+    groups.Reset();
     if (grant_cache_.has_value() && charged_bytes > ready_bytes) {
       grant_cache_->Release(charged_bytes - ready_bytes);
     }
@@ -692,7 +893,7 @@ class OocSetOpOutputSource final : public PipelineSource {
   size_t budget_bytes_{0};
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard_;
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
-  std::vector<std::shared_ptr<PipelineSource>> explain_srcs_;
+  std::vector<OocSetOpExplainRef> explain_srcs_;
 
   size_t leaf_idx_{0};
   std::unique_ptr<ExternalSorter> skew_sorter_;
@@ -900,18 +1101,32 @@ Status OocMergeAppendSource::Open(PipelineContext* ctx) {
     RETURN_IF_FAIL(ObserveSortKeys(key_orders_, c.cached_keys));
     return Status::kSuccess;
   };
+  heap_.clear();
+  heap_.reserve(cursors_.size());
   for (size_t i = 0; i < cursors_.size(); ++i) {
     RETURN_IF_FAIL(pull_cursor(i));
+    if (!cursors_[i].eof) {
+      heap_.push_back(i);
+    }
   }
+  const auto heap_worse = [this](size_t lhs, size_t rhs) {
+    const int cmp = CompareHeads(lhs, rhs);
+    if (cmp != 0) {
+      return cmp > 0;
+    }
+    return lhs > rhs;
+  };
+  std::make_heap(heap_.begin(), heap_.end(), heap_worse);
   return Status::kSuccess;
 }
 
 int OocMergeAppendSource::CompareHeads(size_t lhs_idx, size_t rhs_idx) const {
   const auto& lk = cursors_[lhs_idx].cached_keys;
   const auto& rk = cursors_[rhs_idx].cached_keys;
+  static const Value kNullVal;
   for (size_t i = 0; i < key_orders_.size(); ++i) {
-    const Value& lv = i < lk.size() ? lk[i] : Value();
-    const Value& rv = i < rk.size() ? rk[i] : Value();
+    const Value& lv = i < lk.size() ? lk[i] : kNullVal;
+    const Value& rv = i < rk.size() ? rk[i] : kNullVal;
     const int cmp = key_orders_[i].Compare(lv, rv);
     if (cmp != 0) {
       return cmp;
@@ -924,19 +1139,21 @@ StatusOr<bool> OocMergeAppendSource::NextBatch(PipelineContext* ctx,
                                                DataChunk* out,
                                                size_t max_rows) {
   out->Reset(output_schema_, max_rows);
-  while (out->Size() < max_rows) {
-    size_t best = cursors_.size();
-    for (size_t i = 0; i < cursors_.size(); ++i) {
-      if (cursors_[i].eof) {
-        continue;
-      }
-      if (best == cursors_.size() || CompareHeads(i, best) < 0) {
-        best = i;
-      }
+  const auto heap_worse = [this](size_t lhs, size_t rhs) {
+    const int cmp = CompareHeads(lhs, rhs);
+    if (cmp != 0) {
+      return cmp > 0;
     }
-    if (best == cursors_.size()) {
-      break;
+    return lhs > rhs;
+  };
+  size_t iter = 0;
+  while (out->Size() < max_rows && !heap_.empty()) {
+    if (ctx != nullptr && (iter++ & 4095U) == 0) {
+      RETURN_IF_FAIL(ctx->CheckCancelled());
     }
+    std::pop_heap(heap_.begin(), heap_.end(), heap_worse);
+    const size_t best = heap_.back();
+    heap_.pop_back();
     Cursor& c = cursors_[best];
     out->Append(c.chunk.RowAt(c.row_idx), c.chunk.PositionAt(c.row_idx));
     ++c.row_idx;
@@ -964,6 +1181,8 @@ StatusOr<bool> OocMergeAppendSource::NextBatch(PipelineContext* ctx,
       c.cached_keys.push_back(std::move(kv));
     }
     RETURN_IF_FAIL(ObserveSortKeys(key_orders_, c.cached_keys));
+    heap_.push_back(best);
+    std::push_heap(heap_.begin(), heap_.end(), heap_worse);
   }
   return !out->Empty();
 }
@@ -993,6 +1212,14 @@ OocSetOpCoordinator::OocSetOpCoordinator(SetOperationKind operation,
   if (!child_schemas.empty()) {
     width_ = child_schemas[0].ColumnCount();
     col_has_ci_.assign(*width_, false);
+    for (const Schema& s : child_schemas) {
+      for (size_t c = 0; c < *width_ && c < s.ColumnCount(); ++c) {
+        if (CollationOf(s.GetColumn(c).GetCollation()) ==
+            Collation::kCaseInsensitive) {
+          col_has_ci_[c] = true;
+        }
+      }
+    }
     common_type_status_ = InferCommonTypes(
         child_schemas.size(),
         [&](size_t i) -> const Schema& { return child_schemas[i]; },
@@ -1002,12 +1229,28 @@ OocSetOpCoordinator::OocSetOpCoordinator(SetOperationKind operation,
 
 OocSetOpCoordinator::~OocSetOpCoordinator() {
   partitioner_.reset();
+  for (auto& rows : in_mem_rows_) {
+    std::vector<Row>().swap(rows);
+  }
   in_mem_rows_.clear();
+  if (grant_cache_.has_value()) {
+    grant_cache_->ReleaseAll();
+    grant_cache_.reset();
+  }
 }
 
 void OocSetOpCoordinator::RegisterExplainSource(
-    std::shared_ptr<PipelineSource> src) {
-  explain_sources_.push_back(std::move(src));
+    const std::shared_ptr<PipelineSource>& src, std::string fallback_explain) {
+  if (src == nullptr && fallback_explain.empty()) {
+    return;
+  }
+  if (src != nullptr && fallback_explain.empty()) {
+    std::ostringstream oss;
+    src->DumpExplain(oss, 0);
+    fallback_explain = oss.str();
+  }
+  explain_sources_.push_back(
+      OocSetOpExplainRef{src, std::move(fallback_explain)});
 }
 
 Status OocSetOpCoordinator::CoerceRow(Row* row, size_t expected_cols) const {
@@ -1026,15 +1269,20 @@ Status OocSetOpCoordinator::TransitionToSpill(PipelineContext* ctx) {
   opts.spill_store = &ctx->spill_store;
   opts.memory_budget_bytes = budget_bytes_;
   opts.grant = &ctx->grant;
-  SetRowPrefixHash hasher{w};
+  SetRowPrefixHash hasher{w, col_has_ci_};
   auto candidate = std::make_unique<RecursivePartitioner>(
       opts, [hasher](const Row& r) -> uint64_t { return hasher(r); });
 
+  size_t spill_iter = 0;
   for (size_t s = 0; s < in_mem_rows_.size(); ++s) {
-    for (Row r : in_mem_rows_[s]) {
-      RETURN_IF_FAIL(CoerceRowToTypes(&r, common_types_));
-      r.values_.emplace_back(static_cast<int64_t>(s));
-      RETURN_IF_FAIL(candidate->AddRow(std::move(r)));
+    for (Row& r : in_mem_rows_[s]) {
+      if (ctx != nullptr && (spill_iter++ & 4095U) == 0) {
+        RETURN_IF_FAIL(ctx->CheckCancelled());
+      }
+      Row out_row = r;
+      RETURN_IF_FAIL(CoerceRowToTypes(&out_row, common_types_));
+      out_row.values_.emplace_back(static_cast<int64_t>(s));
+      RETURN_IF_FAIL(candidate->AddRow(std::move(out_row)));
     }
   }
   partitioner_ = std::move(candidate);
@@ -1053,6 +1301,13 @@ Status OocSetOpCoordinator::ConsumeFromSource(PipelineContext* ctx,
                                               size_t source_idx,
                                               const DataChunk& input) {
   RETURN_IF_FAIL(common_type_status_);
+  if (input.Empty()) {
+    return Status::kSuccess;
+  }
+  if (ctx != nullptr) {
+    RETURN_IF_FAIL(ctx->CheckCancelled());
+  }
+  std::lock_guard<std::mutex> lock(mu_);
   if (!initialized_) {
     initialized_ = true;
     consumer_guard_.emplace(&ctx->grant);
@@ -1067,9 +1322,6 @@ Status OocSetOpCoordinator::ConsumeFromSource(PipelineContext* ctx,
             : QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes;
     grant_cache_.emplace(&ctx->grant, refill);
     type_widened_after_spill_ = false;
-  }
-  if (input.Empty()) {
-    return Status::kSuccess;
   }
   const size_t cols = input.ColumnCount();
   if (!width_.has_value()) {
@@ -1088,6 +1340,9 @@ Status OocSetOpCoordinator::ConsumeFromSource(PipelineContext* ctx,
     for (size_t c = 0; c < cols; ++c) {
       if (!row[c].IsNull()) {
         if (row[c].IsCaseInsensitive()) {
+          if (spilled_ && !col_has_ci_[c]) {
+            type_widened_after_spill_ = true;
+          }
           col_has_ci_[c] = true;
         }
         const ValueType prev_type = common_types_[c];
@@ -1101,27 +1356,42 @@ Status OocSetOpCoordinator::ConsumeFromSource(PipelineContext* ctx,
     }
     RETURN_IF_FAIL(CoerceRowToTypes(&row, common_types_));
 
-    const size_t row_bytes = EstimateRowMemoryBytes(row) + 16;
-    const bool always_spill =
-        ProcessMemoryBudget::Global().AlwaysSpillEnabled();
-    if (!spilled_ &&
-        (always_spill ||
-         (in_mem_budget_ > 0 && mem_bytes_ + row_bytes > in_mem_budget_) ||
-         (grant_cache_.has_value() && !grant_cache_->Reserve(row_bytes)))) {
-      RETURN_IF_FAIL(TransitionToSpill(ctx));
-    }
-
     if (spilled_) {
       row.values_.emplace_back(static_cast<int64_t>(source_idx));
       RETURN_IF_FAIL(partitioner_->AddRow(std::move(row)));
-    } else {
-      if (source_idx >= in_mem_rows_.size()) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "set operation source index out of range");
-      }
-      mem_bytes_ += row_bytes;
-      in_mem_rows_[source_idx].push_back(std::move(row));
+      continue;
     }
+    if (source_idx >= in_mem_rows_.size()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "set operation source index out of range");
+    }
+    const size_t row_bytes = EstimateRowMemoryBytes(row) +
+                             SetOpVecGrowthBytes(in_mem_rows_[source_idx]) + 16;
+    const bool always_spill =
+        ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+    if (always_spill ||
+        (in_mem_budget_ > 0 && (row_bytes > in_mem_budget_ ||
+                                mem_bytes_ > in_mem_budget_ - row_bytes)) ||
+        (grant_cache_.has_value() && !grant_cache_->Reserve(row_bytes))) {
+      RETURN_IF_FAIL(TransitionToSpill(ctx));
+      row.values_.emplace_back(static_cast<int64_t>(source_idx));
+      RETURN_IF_FAIL(partitioner_->AddRow(std::move(row)));
+      continue;
+    }
+    RETURN_IF_FAIL(RunAllocSafeWithRollback(
+        [&]() {
+          ReserveGeometric(in_mem_rows_[source_idx], 1);
+          in_mem_rows_[source_idx].push_back(std::move(row));
+        },
+        [&]() {
+          if (grant_cache_.has_value()) {
+            grant_cache_->Release(row_bytes);
+          }
+        },
+        "set operation input buffer allocation failed",
+        StatusCode::kMemoryLimitExceeded,
+        "set operation input buffer is too large"));
+    mem_bytes_ += row_bytes;
   }
   return Status::kSuccess;
 }
@@ -1135,95 +1405,143 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSetOpCoordinator::Finalize(
   const size_t w = width_.value_or(output_schema_.ColumnCount());
 
   if (!spilled_) {
-    SetRowPrefixHash hasher{w};
-    SetRowPrefixEq eq{w};
-    std::unordered_map<Row, std::vector<uint64_t>, SetRowPrefixHash,
-                       SetRowPrefixEq>
-        counts(16, hasher, eq);
-    std::vector<Row> ordered;
+    SetOpGroupTable groups(w, num_sources_, col_has_ci_);
     size_t finalize_iter = 0;
+    size_t group_meta_bytes = 0;
+    bool overflowed = false;
+    std::unique_ptr<SpillableStore> ready_store;
+    auto open_spill_store = [&]() {
+      SpillableStore::Options sopts;
+      sopts.spill_store = &ctx->spill_store;
+      sopts.memory_budget_bytes = budget_bytes_;
+      sopts.grant = &ctx->grant;
+      sopts.force_spill = true;
+      ready_store = std::make_unique<SpillableStore>(sopts);
+    };
     for (size_t s = 0; s < in_mem_rows_.size(); ++s) {
       for (Row& r : in_mem_rows_[s]) {
         if (ctx != nullptr && (finalize_iter++ & 4095U) == 0) {
           RETURN_IF_FAIL(ctx->CheckCancelled());
         }
         RETURN_IF_FAIL(CoerceRowToTypes(&r, common_types_));
-        auto it = counts.find(r);
-        if (it == counts.end()) {
-          std::vector<uint64_t> vec(num_sources_, 0);
-          ++vec[s];
-          ordered.push_back(r);
-          counts.emplace(std::move(r), std::move(vec));
-        } else {
-          ++it->second[s];
+        const uint64_t hash = groups.hasher(r);
+        const size_t existing = groups.Find(r, hash);
+        if (existing < groups.entries.size()) {
+          if (s < groups.entries[existing].counts.size()) {
+            ++groups.entries[existing].counts[s];
+          }
+          continue;
         }
+        // Row bytes were already charged into `mem_bytes_` during Consume;
+        // only reserve index slot / hash / count vector metadata here.
+        const size_t meta_delta =
+            groups.EstimateNewEntryBytes(r, /*include_row_bytes=*/false);
+        if (grant_cache_.has_value() && meta_delta > 0) {
+          (void)grant_cache_->Reserve(meta_delta);
+        }
+        const Status insert_st = groups.InsertNew(
+            std::move(r), hash, s,
+            grant_cache_.has_value() ? &*grant_cache_ : nullptr, meta_delta);
+        if (!insert_st.ok()) {
+          groups.Reset();
+          for (auto& rows : in_mem_rows_) {
+            std::vector<Row>().swap(rows);
+          }
+          if (grant_cache_.has_value()) {
+            grant_cache_->ReleaseAll();
+          }
+          return insert_st;
+        }
+        group_meta_bytes += meta_delta;
       }
       std::vector<Row>().swap(in_mem_rows_[s]);
     }
+    const size_t charged_total = mem_bytes_ + group_meta_bytes;
+    mem_bytes_ = charged_total;
+
     std::vector<Row> ready;
     size_t ready_bytes = 0;
-    for (Row& key : ordered) {
+    const size_t ready_cap =
+        budget_bytes_ > 0 ? budget_bytes_ : std::numeric_limits<size_t>::max();
+    for (SetOpGroupEntry& entry : groups.entries) {
       if (ctx != nullptr && (finalize_iter++ & 4095U) == 0) {
         RETURN_IF_FAIL(ctx->CheckCancelled());
       }
-      auto it = counts.find(key);
-      if (it == counts.end()) {
+      const uint64_t emit_n = ComputeSetOpEmitCount(operation_, entry.counts);
+      std::vector<uint64_t>().swap(entry.counts);
+      if (emit_n == 0) {
         continue;
       }
-      const auto& cs = it->second;
-      uint64_t emit_n = 0;
-      if (operation_ == SetOperationKind::kUnion) {
-        emit_n = 1;
-      } else if (operation_ == SetOperationKind::kIntersect ||
-                 operation_ == SetOperationKind::kIntersectAll) {
-        uint64_t m = cs[0];
-        for (size_t s = 1; s < cs.size(); ++s) {
-          m = std::min(m, cs[s]);
-        }
-        emit_n =
-            (operation_ == SetOperationKind::kIntersect) ? (m > 0 ? 1 : 0) : m;
-      } else {
-        uint64_t sub = 0;
-        for (size_t s = 1; s < cs.size(); ++s) {
-          // Same saturation as ComputeEmitCount on the spilled path: a wrap
-          // would make `cs[0] > sub` true again and resurrect already
-          // subtracted rows, i.e. change the answer based on spilling.
-          if (cs[s] > std::numeric_limits<uint64_t>::max() - sub) {
-            sub = std::numeric_limits<uint64_t>::max();
-            break;
+      if (overflowed) {
+        for (uint64_t i = 0; i < emit_n; ++i) {
+          if (ctx != nullptr && (finalize_iter++ & 4095U) == 0) {
+            RETURN_IF_FAIL(ctx->CheckCancelled());
           }
-          sub += cs[s];
+          RETURN_IF_FAIL(ready_store->AppendRow(entry.row));
         }
-        emit_n = (operation_ == SetOperationKind::kExcept)
-                     ? ((cs[0] > 0 && sub == 0) ? 1 : 0)
-                     : (cs[0] > sub ? cs[0] - sub : 0);
+        continue;
       }
-      const size_t key_bytes = EstimateRowMemoryBytes(key) + 16;
-      for (uint64_t i = 0; i < emit_n; ++i) {
-        ready_bytes += key_bytes;
-        ready.push_back(key);
-      }
-    }
-    std::unique_ptr<SpillableStore> ready_store;
-    if (grant_cache_.has_value()) {
-      if (mem_bytes_ > ready_bytes) {
-        grant_cache_->Release(mem_bytes_ - ready_bytes);
-      } else if (ready_bytes > mem_bytes_) {
-        if (!grant_cache_->Reserve(ready_bytes - mem_bytes_)) {
-          SpillableStore::Options sopts;
-          sopts.spill_store = &ctx->spill_store;
-          sopts.memory_budget_bytes = budget_bytes_;
-          sopts.grant = &ctx->grant;
-          sopts.force_spill = true;
-          ready_store = std::make_unique<SpillableStore>(sopts);
-          for (Row& rr : ready) {
-            RETURN_IF_FAIL(ready_store->AppendRow(rr));
+      const size_t key_bytes = EstimateRowMemoryBytes(entry.row) + 16;
+      const size_t vec_delta = SetOpVecGrowthBytes(ready);
+      const bool mul_overflow = emit_n > ready_cap / key_bytes;
+      const size_t add_bytes =
+          mul_overflow ? 0 : static_cast<size_t>(emit_n) * key_bytes;
+      bool need_spill =
+          mul_overflow ||
+          (budget_bytes_ > 0 && (add_bytes > budget_bytes_ ||
+                                 ready_bytes > budget_bytes_ - add_bytes));
+      if (!need_spill && grant_cache_.has_value()) {
+        const size_t projected = ready_bytes + add_bytes + vec_delta;
+        if (projected > mem_bytes_) {
+          const size_t deficit = projected - mem_bytes_;
+          if (!grant_cache_->Reserve(deficit)) {
+            need_spill = true;
+          } else {
+            mem_bytes_ += deficit;
           }
-          RETURN_IF_FAIL(ready_store->Seal());
-          RETURN_IF_FAIL(ready_store->ResetCursor());
-          std::vector<Row>().swap(ready);
+        }
+      }
+      if (need_spill) {
+        open_spill_store();
+        for (Row& rr : ready) {
+          RETURN_IF_FAIL(ready_store->AppendRow(rr));
+        }
+        std::vector<Row>().swap(ready);
+        ready_bytes = 0;
+        if (grant_cache_.has_value()) {
           grant_cache_->ReleaseAll();
         }
+        mem_bytes_ = 0;
+        overflowed = true;
+        for (uint64_t i = 0; i < emit_n; ++i) {
+          if (ctx != nullptr && (finalize_iter++ & 4095U) == 0) {
+            RETURN_IF_FAIL(ctx->CheckCancelled());
+          }
+          RETURN_IF_FAIL(ready_store->AppendRow(entry.row));
+        }
+        continue;
+      }
+      const size_t extra_copies = static_cast<size_t>(emit_n - 1);
+      RETURN_IF_FAIL(RunAllocSafe(
+          [&]() {
+            ReserveGeometric(ready, static_cast<size_t>(emit_n));
+            for (size_t i = 0; i < extra_copies; ++i) {
+              ready.push_back(entry.row);
+            }
+            ready.push_back(std::move(entry.row));
+          },
+          "set operation finalize allocation failed",
+          StatusCode::kMemoryLimitExceeded,
+          "set operation finalize buffer is too large"));
+      ready_bytes += add_bytes;
+    }
+    groups.Reset();
+    if (ready_store != nullptr) {
+      RETURN_IF_FAIL(ready_store->Seal());
+      RETURN_IF_FAIL(ready_store->ResetCursor());
+    } else if (grant_cache_.has_value()) {
+      if (mem_bytes_ > ready_bytes) {
+        grant_cache_->Release(mem_bytes_ - ready_bytes);
       }
     }
     mem_bytes_ = 0;
@@ -1242,12 +1560,16 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSetOpCoordinator::Finalize(
     opts.spill_store = &ctx->spill_store;
     opts.memory_budget_bytes = budget_bytes_;
     opts.grant = &ctx->grant;
-    SetRowPrefixHash hasher{w};
+    SetRowPrefixHash hasher{w, col_has_ci_};
     RecursivePartitioner repartitioner(
         opts, [hasher](const Row& r) -> uint64_t { return hasher(r); });
+    size_t widen_iter = 0;
     for (size_t i = 0; i < leaves.leaves.size(); ++i) {
       RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
           &ctx->spill_store, leaves.leaves[i], [&](Row&& tagged) -> Status {
+            if (ctx != nullptr && (widen_iter++ & 4095U) == 0) {
+              RETURN_IF_FAIL(ctx->CheckCancelled());
+            }
             if (!common_types_.empty() && tagged.Count() >= w) {
               Row prefix;
               prefix.values_.assign(
@@ -1276,9 +1598,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSetOpCoordinator::Finalize(
 void OocSetOpCoordinator::DumpExplain(std::ostream& out, int indent) const {
   const std::string pad(static_cast<size_t>(std::max(0, indent)), ' ');
   out << pad << "SetOperation\n";
-  for (const auto& s : explain_sources_) {
-    if (s != nullptr) {
-      s->DumpExplain(out, indent + 2);
+  for (const auto& ref : explain_sources_) {
+    if (auto locked = ref.source.lock()) {
+      locked->DumpExplain(out, indent + 2);
+    } else {
+      AppendIndentedLines(out, indent + 2, ref.fallback_explain);
     }
   }
 }
@@ -1289,12 +1613,18 @@ OocSetOpInputSink::OocSetOpInputSink(
     : coord_(std::move(coord)),
       source_idx_(source_idx),
       is_final_(is_final),
-      explain_src_(std::move(explain_src)) {}
+      explain_src_(explain_src) {
+  if (explain_src != nullptr) {
+    std::ostringstream oss;
+    explain_src->DumpExplain(oss, 0);
+    explain_fallback_ = oss.str();
+  }
+}
 
 Status OocSetOpInputSink::Init(PipelineContext* /*ctx*/,
                                size_t /*worker_count*/) {
-  if (explain_src_ != nullptr) {
-    coord_->RegisterExplainSource(explain_src_);
+  if (!explain_src_.expired() || !explain_fallback_.empty()) {
+    coord_->RegisterExplainSource(explain_src_.lock(), explain_fallback_);
   }
   return Status::kSuccess;
 }
@@ -1305,6 +1635,7 @@ Status OocSetOpInputSink::Consume(PipelineContext* ctx, size_t /*worker_id*/,
 }
 
 Status OocSetOpCoordinator::OnSpillRequested(PipelineContext* ctx) {
+  std::lock_guard<std::mutex> lock(mu_);
   if (!initialized_) {
     return Status::kSuccess;
   }
@@ -1360,6 +1691,13 @@ IncrementalSortSource::IncrementalSortSource(
 Status IncrementalSortSource::Open(PipelineContext* ctx) {
   consumer_guard_.emplace(&ctx->grant);
   budget_bytes_ = ctx->OperatorBudgetBytes();
+  const size_t refill =
+      budget_bytes_ > 0
+          ? std::min<size_t>(
+                QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes,
+                std::max<size_t>(16384, budget_bytes_ / 4))
+          : QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes;
+  group_cache_.emplace(&ctx->grant, refill);
   txn_ = ctx->txn;
   in_chunk_.Reset();
   in_idx_ = 0;
@@ -1367,9 +1705,12 @@ Status IncrementalSortSource::Open(PipelineContext* ctx) {
   has_lookahead_ = false;
   lookahead_row_ = Row();
   lookahead_prefix_ = Row();
+  std::vector<Row>().swap(in_mem_group_rows_);
+  in_mem_group_cursor_ = 0;
   group_sorter_.reset();
   singleton_row_.reset();
   singleton_runs_ = 0;
+  RETURN_IF_FAIL(EnsureSuffixKeysResolved());
   if (upstream_source_ != nullptr) {
     RETURN_IF_FAIL(upstream_source_->Open(ctx));
   }
@@ -1379,24 +1720,13 @@ Status IncrementalSortSource::Open(PipelineContext* ctx) {
   return Status::kSuccess;
 }
 
-StatusOr<Row> IncrementalSortSource::ExtractPrefix(const Row& row) {
-  std::vector<Value> vals;
-  vals.reserve(prefix_keys_.size());
-  for (const auto& k : prefix_keys_) {
-    ASSIGN_OR_RETURN(Value, kv, EvalSortKeyValue(k, schema_, row));
-    vals.push_back(std::move(kv));
+Status IncrementalSortSource::EnsureSuffixKeysResolved() {
+  if (suffix_keys_resolved_) {
+    return Status::kSuccess;
   }
-  RETURN_IF_FAIL(ObserveSortKeys(prefix_orders_, vals));
-  return Row(std::move(vals));
-}
-
-Status IncrementalSortSource::FillNextGroup(PipelineContext* ctx) {
-  group_sorter_.reset();
-  singleton_row_.reset();
-
-  std::vector<OocSortKey> sort_keys;
-  sort_keys.reserve(suffix_keys_.size());
-  std::vector<size_t> computed_indices;
+  cached_sort_keys_.clear();
+  cached_computed_indices_.clear();
+  cached_sort_keys_.reserve(suffix_keys_.size());
   const size_t base_cols = schema_.ColumnCount();
   const size_t max_slot = std::numeric_limits<slot_t>::max();
   for (size_t i = 0; i < suffix_keys_.size(); ++i) {
@@ -1416,12 +1746,12 @@ Status IncrementalSortSource::FillNextGroup(PipelineContext* ctx) {
     size_t slot = 0;
     if (off < 0) {
       if (base_cols > max_slot ||
-          computed_indices.size() > max_slot - base_cols) {
+          cached_computed_indices_.size() > max_slot - base_cols) {
         return StatusError(StatusCode::kInvalidArgument,
                            "sort key column index out of range");
       }
-      slot = base_cols + computed_indices.size();
-      computed_indices.push_back(i);
+      slot = base_cols + cached_computed_indices_.size();
+      cached_computed_indices_.push_back(i);
     } else {
       slot = static_cast<size_t>(off);
       if (slot > max_slot) {
@@ -1429,11 +1759,40 @@ Status IncrementalSortSource::FillNextGroup(PipelineContext* ctx) {
                            "sort key column index out of range");
       }
     }
-    sort_keys.push_back(OocSortKey{.column_index = static_cast<slot_t>(slot),
-                                   .ascending = suffix_keys_[i].ascending,
-                                   .nulls_first = suffix_keys_[i].nulls_first,
-                                   .collation = suffix_keys_[i].collation});
+    cached_sort_keys_.push_back(
+        OocSortKey{.column_index = static_cast<slot_t>(slot),
+                   .ascending = suffix_keys_[i].ascending,
+                   .nulls_first = suffix_keys_[i].nulls_first,
+                   .collation = suffix_keys_[i].collation});
   }
+  suffix_keys_resolved_ = true;
+  return Status::kSuccess;
+}
+
+StatusOr<Row> IncrementalSortSource::ExtractPrefix(const Row& row) {
+  std::vector<Value> vals;
+  vals.reserve(prefix_keys_.size());
+  for (const auto& k : prefix_keys_) {
+    ASSIGN_OR_RETURN(Value, kv, EvalSortKeyValue(k, schema_, row));
+    vals.push_back(std::move(kv));
+  }
+  RETURN_IF_FAIL(ObserveSortKeys(prefix_orders_, vals));
+  return Row(std::move(vals));
+}
+
+Status IncrementalSortSource::FillNextGroup(PipelineContext* ctx) {
+  group_sorter_.reset();
+  singleton_row_.reset();
+  std::vector<Row>().swap(in_mem_group_rows_);
+  in_mem_group_cursor_ = 0;
+  if (group_cache_.has_value()) {
+    group_cache_->ReleaseAll();
+  }
+  RETURN_IF_FAIL(EnsureSuffixKeysResolved());
+
+  const size_t base_cols = schema_.ColumnCount();
+  const auto& sort_keys = cached_sort_keys_;
+  const auto& computed_indices = cached_computed_indices_;
 
   auto next_upstream_row = [&](Row* out_row) -> StatusOr<bool> {
     while (in_idx_ >= in_chunk_.Size()) {
@@ -1487,7 +1846,7 @@ Status IncrementalSortSource::FillNextGroup(PipelineContext* ctx) {
   has_lookahead_ = false;
 
   // Peek second row: if it belongs to a different prefix run, fast-emit
-  // singleton without touching ExternalSorter!
+  // singleton without sorting or touching ExternalSorter.
   Row second_row;
   ASSIGN_OR_RETURN(bool, got_second, next_upstream_row(&second_row));
   if (!got_second) {
@@ -1523,22 +1882,69 @@ Status IncrementalSortSource::FillNextGroup(PipelineContext* ctx) {
     return Status::kSuccess;
   }
 
-  // Group has >= 2 rows: sort suffix inside bounded ExternalSorter.
-  ExternalSorter::Options opts;
-  opts.spill_store = &ctx->spill_store;
-  opts.memory_budget_bytes = budget_bytes_;
-  opts.grant = &ctx->grant;
-  opts.keys = sort_keys;
-  opts.force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
-  opts.register_consumer_guard = false;
-  auto sorter = std::make_unique<ExternalSorter>(std::move(opts));
+  // Group has >= 2 rows: sort small/medium groups directly in memory (`OOC-16`)
+  // and escalate to `ExternalSorter` only on overflow or `AlwaysSpill`.
+  const bool force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+  const size_t in_mem_cap =
+      force_spill ? 0
+                  : (budget_bytes_ > 0
+                         ? std::max<size_t>(size_t{16} << 10, budget_bytes_ / 2)
+                         : size_t{4} << 20);
+  std::unique_ptr<ExternalSorter> sorter;
+  auto make_sorter = [&]() {
+    ExternalSorter::Options opts;
+    opts.spill_store = &ctx->spill_store;
+    opts.memory_budget_bytes = budget_bytes_;
+    opts.grant = &ctx->grant;
+    opts.keys = sort_keys;
+    opts.force_spill = force_spill;
+    opts.register_consumer_guard = false;
+    return std::make_unique<ExternalSorter>(std::move(opts));
+  };
+  size_t in_mem_bytes = 0;
+  auto buffer_or_spill_row = [&](Row&& r) -> Status {
+    if (sorter != nullptr) {
+      return sorter->AddRow(std::move(r));
+    }
+    const size_t add_bytes =
+        EstimateRowMemoryBytes(r) + SetOpVecGrowthBytes(in_mem_group_rows_) + 8;
+    if (force_spill || add_bytes > in_mem_cap ||
+        in_mem_bytes > in_mem_cap - add_bytes ||
+        (group_cache_.has_value() && !group_cache_->Reserve(add_bytes))) {
+      sorter = make_sorter();
+      for (Row& prev : in_mem_group_rows_) {
+        RETURN_IF_FAIL(sorter->AddRow(std::move(prev)));
+      }
+      std::vector<Row>().swap(in_mem_group_rows_);
+      in_mem_bytes = 0;
+      if (group_cache_.has_value()) {
+        group_cache_->ReleaseAll();
+      }
+      return sorter->AddRow(std::move(r));
+    }
+    RETURN_IF_FAIL(RunAllocSafeWithRollback(
+        [&]() {
+          ReserveGeometric(in_mem_group_rows_, 1);
+          in_mem_group_rows_.push_back(std::move(r));
+        },
+        [&]() {
+          if (group_cache_.has_value()) {
+            group_cache_->Release(add_bytes);
+          }
+        },
+        "incremental sort group buffer allocation failed",
+        StatusCode::kMemoryLimitExceeded,
+        "incremental sort group buffer is too large"));
+    in_mem_bytes += add_bytes;
+    return Status::kSuccess;
+  };
 
-  RETURN_IF_FAIL(sorter->AddRow(std::move(first_row)));
-  RETURN_IF_FAIL(sorter->AddRow(std::move(second_row)));
+  RETURN_IF_FAIL(buffer_or_spill_row(std::move(first_row)));
+  RETURN_IF_FAIL(buffer_or_spill_row(std::move(second_row)));
 
   size_t group_rows = 2;
   while (true) {
-    if ((group_rows++ & 4095U) == 0) {
+    if (ctx != nullptr && (group_rows++ & 4095U) == 0) {
       RETURN_IF_FAIL(ctx->CheckCancelled());
     }
     Row nxt;
@@ -1553,11 +1959,40 @@ Status IncrementalSortSource::FillNextGroup(PipelineContext* ctx) {
       has_lookahead_ = true;
       break;
     }
-    RETURN_IF_FAIL(sorter->AddRow(std::move(nxt)));
+    RETURN_IF_FAIL(buffer_or_spill_row(std::move(nxt)));
   }
 
-  RETURN_IF_FAIL(sorter->Finish());
-  group_sorter_ = std::move(sorter);
+  if (sorter != nullptr) {
+    RETURN_IF_FAIL(sorter->Finish());
+    group_sorter_ = std::move(sorter);
+    return Status::kSuccess;
+  }
+
+  static const Value kNullVal;
+  std::stable_sort(
+      in_mem_group_rows_.begin(), in_mem_group_rows_.end(),
+      [&](const Row& lhs, const Row& rhs) {
+        for (size_t i = 0; i < suffix_orders_.size(); ++i) {
+          const size_t col_idx = sort_keys[i].column_index;
+          const Value& lv = col_idx < lhs.Count() ? lhs[col_idx] : kNullVal;
+          const Value& rv = col_idx < rhs.Count() ? rhs[col_idx] : kNullVal;
+          const bool l_null = lv.IsNull();
+          const bool r_null = rv.IsNull();
+          if (l_null || r_null) {
+            if (l_null == r_null) {
+              continue;
+            }
+            const bool nf = suffix_orders_[i].NullsFirst();
+            return nf ? l_null : !l_null;
+          }
+          const int cmp = suffix_orders_[i].Compare(lv, rv);
+          if (cmp != 0) {
+            return cmp < 0;
+          }
+        }
+        return false;
+      });
+  in_mem_group_cursor_ = 0;
   return Status::kSuccess;
 }
 
@@ -1575,6 +2010,24 @@ StatusOr<bool> IncrementalSortSource::NextBatch(PipelineContext* ctx,
       singleton_row_.reset();
       continue;
     }
+    if (in_mem_group_cursor_ < in_mem_group_rows_.size()) {
+      while (out->Size() < max_rows &&
+             in_mem_group_cursor_ < in_mem_group_rows_.size()) {
+        Row& r = in_mem_group_rows_[in_mem_group_cursor_++];
+        if (r.Count() > base_cols) {
+          r.values_.resize(base_cols);
+        }
+        out->Append(std::move(r), RowPosition());
+      }
+      if (in_mem_group_cursor_ >= in_mem_group_rows_.size()) {
+        std::vector<Row>().swap(in_mem_group_rows_);
+        in_mem_group_cursor_ = 0;
+        if (group_cache_.has_value()) {
+          group_cache_->ReleaseAll();
+        }
+      }
+      continue;
+    }
     if (group_sorter_ != nullptr) {
       Row r;
       ASSIGN_OR_RETURN(bool, has, group_sorter_->NextRow(&r));
@@ -1588,7 +2041,8 @@ StatusOr<bool> IncrementalSortSource::NextBatch(PipelineContext* ctx,
       group_sorter_.reset();
     }
     RETURN_IF_FAIL(FillNextGroup(ctx));
-    if (!singleton_row_.has_value() && group_sorter_ == nullptr) {
+    if (!singleton_row_.has_value() && group_sorter_ == nullptr &&
+        in_mem_group_cursor_ >= in_mem_group_rows_.size()) {
       consumer_guard_.reset();
       break;
     }
@@ -1854,6 +2308,8 @@ Status OocBitmapScanSource::Open(PipelineContext* ctx) {
   const size_t per_sorter_budget =
       total_budget / std::max<size_t>(1, ranges_.size());
 
+  std::vector<std::unique_ptr<ExternalSorter>> sorters;
+  sorters.reserve(ranges_.size());
   for (const OocIndexRange& range : ranges_) {
     const auto found = std::ranges::find_if(
         held, [root = range.index->Root()](const auto& entry) {
@@ -1870,20 +2326,32 @@ Status OocBitmapScanSource::Open(PipelineContext* ctx) {
     opts.force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
     auto sorter = std::make_unique<ExternalSorter>(std::move(opts));
 
-    IndexScanIterator it(*table_, *range.index, txn_->txn_, range.begin_key,
-                         range.end_key, true, false, &found->second);
-    size_t scanned_iter = 0;
-    for (; it.IsValid(); ++it) {
-      if ((scanned_iter++ & 4095U) == 0) {
-        RETURN_IF_FAIL(ctx->CheckCancelled());
+    {
+      IndexScanIterator it(*table_, *range.index, txn_->txn_, range.begin_key,
+                           range.end_key, true, false, &found->second);
+      size_t scanned_iter = 0;
+      for (; it.IsValid(); ++it) {
+        if ((scanned_iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(ctx->CheckCancelled());
+        }
+        if (it.Position().IsValid()) {
+          RETURN_IF_FAIL(sorter->AddRow(EncodeRowPositionKey(it.Position())));
+        }
       }
-      if (it.Position().IsValid()) {
-        RETURN_IF_FAIL(sorter->AddRow(EncodeRowPositionKey(it.Position())));
+      if (it.GetStatus() != Status::kSuccess) {
+        return it.GetStatus();
       }
     }
-    if (it.GetStatus() != Status::kSuccess) {
-      return it.GetStatus();
-    }
+    sorters.push_back(std::move(sorter));
+  }
+
+  // All index cursors are closed and only owned 3-INT64 RowPosition rows are
+  // stored in `sorters` (no pointers or slices into guarded pages survive past
+  // AddRow), so release every IndexReadGuard before sorter->Finish() merge I/O.
+  held.clear();
+
+  cursors_.reserve(sorters.size());
+  for (auto& sorter : sorters) {
     RETURN_IF_FAIL(sorter->Finish());
 
     SortedPosCursor cur;
@@ -1975,8 +2443,15 @@ StatusOr<bool> OocBitmapScanSource::NextBatch(PipelineContext* ctx,
   if (fallback_full_scan_) {
     return fallback_source_->NextBatch(ctx, out, max_rows);
   }
+  if (ctx != nullptr) {
+    RETURN_IF_FAIL(ctx->CheckCancelled());
+  }
   out->Reset(schema_, max_rows);
+  size_t iter = 0;
   while (out->Size() < max_rows) {
+    if (ctx != nullptr && (iter++ & 4095U) == 0) {
+      RETURN_IF_FAIL(ctx->CheckCancelled());
+    }
     RowPosition pos;
     ASSIGN_OR_RETURN(bool, got, NextPosition(&pos));
     if (!got) {
@@ -2123,8 +2598,14 @@ Status OocMultiIndexCoveringSource::Open(PipelineContext* ctx) {
     held.emplace_back(root, std::move(guard));
   }
 
-  const size_t per_budget = std::max<size_t>(
-      16384, ctx->OperatorBudgetBytes() / participants_.size());
+  const size_t total_budget = ctx->OperatorBudgetBytes();
+  const size_t per_budget =
+      total_budget == 0
+          ? 0
+          : std::max<size_t>(
+                1, total_budget / std::max<size_t>(1, participants_.size()));
+  std::vector<std::unique_ptr<ExternalSorter>> sorters;
+  sorters.reserve(participants_.size());
   for (ParticipantState& ps : participants_) {
     const auto found = std::ranges::find_if(
         held, [root = ps.range.index->Root()](const auto& entry) {
@@ -2142,39 +2623,48 @@ Status OocMultiIndexCoveringSource::Open(PipelineContext* ctx) {
     opts.keys = RowPositionSortKeys();
     opts.force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
     auto sorter = std::make_unique<ExternalSorter>(std::move(opts));
-
-    IndexScanIterator iter(*table_, *ps.range.index, txn_->txn_,
-                           ps.range.begin_key, ps.range.end_key, true, false,
-                           &found->second);
-    size_t scanned_iter = 0;
-    for (; iter.IsValid(); ++iter) {
-      if ((scanned_iter++ & 4095U) == 0) {
-        RETURN_IF_FAIL(ctx->CheckCancelled());
-      }
-      const RowPosition pos = iter.Position();
-      if (!pos.IsValid()) {
-        continue;
-      }
-      Row encoded = EncodeRowPositionKey(pos);
-      Row image;
-      const bool index_only = iter.TryReadIndexOnly(&image);
-      encoded.values_.emplace_back(static_cast<int64_t>(index_only ? 0 : 1));
-      if (index_only) {
-        for (const auto& [out_col, entry_idx] : ps.fills) {
-          (void)out_col;
-          encoded.values_.push_back(entry_idx < image.Count() ? image[entry_idx]
-                                                              : Value());
+    {
+      IndexScanIterator iter(*table_, *ps.range.index, txn_->txn_,
+                             ps.range.begin_key, ps.range.end_key, true, false,
+                             &found->second);
+      size_t scanned_iter = 0;
+      for (; iter.IsValid(); ++iter) {
+        if ((scanned_iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(ctx->CheckCancelled());
         }
+        const RowPosition pos = iter.Position();
+        if (!pos.IsValid()) {
+          continue;
+        }
+        Row encoded = EncodeRowPositionKey(pos);
+        Row image;
+        const bool index_only = iter.TryReadIndexOnly(&image);
+        encoded.values_.emplace_back(static_cast<int64_t>(index_only ? 0 : 1));
+        if (index_only) {
+          for (const auto& [out_col, entry_idx] : ps.fills) {
+            (void)out_col;
+            encoded.values_.push_back(
+                entry_idx < image.Count() ? image[entry_idx] : Value());
+          }
+        }
+        RETURN_IF_FAIL(sorter->AddRow(std::move(encoded)));
       }
-      RETURN_IF_FAIL(sorter->AddRow(std::move(encoded)));
+      if (iter.GetStatus() != Status::kSuccess) {
+        return iter.GetStatus();
+      }
     }
-    if (iter.GetStatus() != Status::kSuccess) {
-      return iter.GetStatus();
-    }
-    RETURN_IF_FAIL(sorter->Finish());
-    ps.sorter = std::move(sorter);
-    ps.valid = false;
-    RETURN_IF_FAIL(AdvanceParticipant(&ps));
+    sorters.push_back(std::move(sorter));
+  }
+  // All index iterators are destroyed and only owned Row values live inside
+  // `sorters`, so release every IndexReadGuard before sorter->Finish()
+  // spill/merge I/O (`docs/lock_order.md`).
+  held.clear();
+
+  for (size_t i = 0; i < participants_.size(); ++i) {
+    RETURN_IF_FAIL(sorters[i]->Finish());
+    participants_[i].sorter = std::move(sorters[i]);
+    participants_[i].valid = false;
+    RETURN_IF_FAIL(AdvanceParticipant(&participants_[i]));
   }
   return Status::kSuccess;
 }
@@ -2185,8 +2675,15 @@ StatusOr<bool> OocMultiIndexCoveringSource::NextBatch(PipelineContext* ctx,
   if (fallback_source_ != nullptr) {
     return fallback_source_->NextBatch(ctx, out, max_rows);
   }
+  if (ctx != nullptr) {
+    RETURN_IF_FAIL(ctx->CheckCancelled());
+  }
   out->Reset(output_schema_, max_rows);
+  size_t iter = 0;
   while (out->Size() < max_rows) {
+    if (ctx != nullptr && (iter++ & 4095U) == 0) {
+      RETURN_IF_FAIL(ctx->CheckCancelled());
+    }
     RowPosition max_pos = participants_[0].cur_pos;
     bool all_valid = participants_[0].valid;
     bool all_equal = true;

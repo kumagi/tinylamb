@@ -12,6 +12,7 @@
 
 #include "common/parallel_work.hpp"
 #include "common/platform/extended_float.hpp"
+#include "common/platform/int128_conversion.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/executor_base.hpp"
 #include "executor/query_memory.hpp"
@@ -71,6 +72,9 @@ class ParallelAggregationExecutor final : public ExecutorBase {
   struct PartialState {
     std::vector<Value> values;
     std::vector<int64_t> counts;
+    std::vector<double> double_compensations;
+    std::vector<platform::Int128> avg_int128_totals;
+    std::vector<bool> avg_all_ints;
     // Long-double partial sums for statistical aggregates, indexed like
     // values/counts.  They mirror AggregateAccumulator::StatState so merged
     // partials finalize exactly like the serial ground-truth path.
@@ -85,7 +89,7 @@ class ParallelAggregationExecutor final : public ExecutorBase {
     QueryMemoryCharge distinct_charge;
     std::vector<relational_detail::DistinctValueSet> distinct_values;
 
-    bool InsertDistinct(size_t index, const Value& value);
+    StatusOr<bool> TryInsertDistinct(size_t index, const Value& value);
   };
 
   [[nodiscard]] PartialState MakeState() const;
@@ -126,7 +130,7 @@ class ParallelAggregationExecutor final : public ExecutorBase {
   [[nodiscard]] Value FinalizeStat(const PartialState& state,
                                    size_t index) const;
   Status Merge(PartialState* destination, const PartialState& source) const;
-  [[nodiscard]] Row Finalize(PartialState&& state) const;
+  [[nodiscard]] StatusOr<Row> Finalize(PartialState&& state) const;
 
   std::shared_ptr<ExecutorBase> child_;
   Schema input_schema_;

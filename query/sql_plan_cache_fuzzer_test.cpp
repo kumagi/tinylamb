@@ -3,10 +3,12 @@
 #include "query/sql_plan_cache_fuzzer.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <string>
 #include <utility>
@@ -15,28 +17,70 @@
 #include "gtest/gtest.h"
 
 namespace tinylamb {
+namespace {
 
-TEST(SqlPlanCacheFuzzer, SeededPhasesAgree) {
-  int compared = 0;
+bool TryParseCustomFuzzIters(uint32_t* out) {
   const char* scale = ::tinylamb::platform::GetEnv("TINYLAMB_FUZZ_ITERS");
-  int kIterations = 32;
-  if (scale != nullptr) {
-    char* end = nullptr;
-    errno = 0;
-    const long parsed = std::strtol(scale, &end, 10);
-    if (errno == 0 && end != scale && *end == '\0' && parsed > 0 &&
-        parsed <= std::numeric_limits<int>::max()) {
-      kIterations = static_cast<int>(parsed);
-    }
+  if (scale == nullptr) {
+    return false;
   }
-  for (uint32_t seed = 0; std::cmp_less(seed, kIterations); ++seed) {
+  char* end = nullptr;
+  errno = 0;
+  const long parsed = std::strtol(scale, &end, 10);
+  if (errno == 0 && end != scale && *end == '\0' && parsed > 0 &&
+      parsed <= std::numeric_limits<int>::max()) {
+    *out = static_cast<uint32_t>(parsed);
+    return true;
+  }
+  return false;
+}
+
+void RunPlanCacheSeedRange(uint32_t begin_seed, uint32_t end_seed) {
+  int compared = 0;
+  for (uint32_t seed = begin_seed; seed < end_seed; ++seed) {
     std::mt19937 rng(seed);
     PlanCacheFuzzStats stats;
     std::string report = RunPlanCacheIteration(rng, false, &stats);
     ASSERT_EQ(report, "") << "failing seed=" << seed << "\n" << report;
     compared += stats.queries_compared;
   }
-  EXPECT_GT(compared, kIterations * 4) << "differential barely ran";
+  const int expected_min = static_cast<int>(end_seed - begin_seed) * 4;
+  EXPECT_GT(compared, expected_min) << "differential barely ran";
+}
+
+}  // namespace
+
+TEST(SqlPlanCacheFuzzer, SeededPhasesAgree) {
+  uint32_t end_seed = 8;
+  uint32_t custom_iters = 0;
+  if (TryParseCustomFuzzIters(&custom_iters)) {
+    end_seed = custom_iters;
+  }
+  ASSERT_NO_FATAL_FAILURE(RunPlanCacheSeedRange(0, end_seed));
+}
+
+TEST(SqlPlanCacheFuzzer, SeededPhasesAgreeShard1) {
+  uint32_t custom_iters = 0;
+  if (TryParseCustomFuzzIters(&custom_iters)) {
+    return;
+  }
+  ASSERT_NO_FATAL_FAILURE(RunPlanCacheSeedRange(8, 16));
+}
+
+TEST(SqlPlanCacheFuzzer, SeededPhasesAgreeShard2) {
+  uint32_t custom_iters = 0;
+  if (TryParseCustomFuzzIters(&custom_iters)) {
+    return;
+  }
+  ASSERT_NO_FATAL_FAILURE(RunPlanCacheSeedRange(16, 24));
+}
+
+TEST(SqlPlanCacheFuzzer, SeededPhasesAgreeShard3) {
+  uint32_t custom_iters = 0;
+  if (TryParseCustomFuzzIters(&custom_iters)) {
+    return;
+  }
+  ASSERT_NO_FATAL_FAILURE(RunPlanCacheSeedRange(24, 32));
 }
 
 TEST(SqlPlanCacheFuzzer, ReplayCommittedRegressionFiles) {

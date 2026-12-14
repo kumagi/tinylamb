@@ -36,6 +36,7 @@
 #include "expression/binary_expression.hpp"
 #include "expression/bytecode.hpp"
 #include "expression/case_expression.hpp"
+#include "expression/cast_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/function_call_expression.hpp"
@@ -194,11 +195,19 @@ TEST_P(StreamGroupedJoinTest, DeclinesRowExpansionBeyondQueryBudget) {
                              Value(std::string(count == 64 ? 2048 : 0, 'x'))});
     }
     ASSERT_NO_FATAL_FAILURE(MakeJoinInputColumnar(&inputs[1]));
-    // Leave the same grant for the expansion in both cases. The narrow
-    // input exceeds it in row objects alone, the shorter one in text copies.
+    // Leave the same soft-budget grant for the expansion in both cases. The
+    // narrow input exceeds it in row objects alone, the shorter one in text
+    // copies.
     constexpr size_t grant = 128 << 10;
-    ASSERT_GT(budget.Remaining(), grant);
-    QueryMemoryCharge pressure(budget.Remaining() - grant);
+    const size_t soft_limit = (budget.Limit() / 5) * 4;
+    ASSERT_GT(soft_limit, budget.Used() + grant);
+    const size_t pressure_bytes = soft_limit - budget.Used() - grant;
+    QueryMemoryCharge pressure(pressure_bytes);
+    ASSERT_EQ(pressure.Bytes(), pressure_bytes);
+    // Keep the outer join off the collapsed columnar-probe path so the budget
+    // gate exercises TryFusedGroupedJoin's columnar-to-row expansion.
+    ScopedEnvVar disable_collapsed("TINYLAMB_DISABLE_COLLAPSED_RIGHT_JOIN",
+                                   "1");
     auto statement = JoinStatement(JoinType::kInner);
     const auto key = JoinCell("d", "bucket");
     const auto sum =
@@ -5442,6 +5451,613 @@ TEST(FusedGroupedJoinTest, ClassifyProgramAndEvaluateProgramValueShapes) {
   std::vector<slot_t> touched;
   CollectLoadCells(*profit_prog, &touched);
   EXPECT_EQ(touched.size(), 4U);
+}
+
+TEST_P(StreamGroupedJoinTest, AnyValuePreservesTypesNullsAndMixedAggs) {
+  auto context = database_->BeginReadOnlyContext();
+  auto make_uint_col = [](const char* tbl, const char* name) {
+    Column col = JoinColumn(tbl, name, ValueType::kInt64);
+    col.SetUnsigned(true);
+    return col;
+  };
+  relational_detail::Relation left(context.execution_runtime());
+  left.schema = Schema(
+      "p", {JoinColumn("p", "k", ValueType::kInt64),
+            JoinColumn("p", "i", ValueType::kInt64), make_uint_col("p", "u"),
+            JoinColumn("p", "d", ValueType::kDouble),
+            JoinColumn("p", "dt", ValueType::kDate),
+            JoinColumn("p", "n", ValueType::kNumeric),
+            JoinColumn("p", "s", ValueType::kVarChar)});
+  relational_detail::Relation right(context.execution_runtime());
+  right.schema = Schema("b", {JoinColumn("b", "k", ValueType::kInt64),
+                              JoinColumn("b", "qty", ValueType::kInt64)});
+  const Numeric128 n1 = Numeric128::FromInt64(12345, 2);
+  const Numeric128 n2 = Numeric128::FromInt64(999, 2);
+  const uint64_t umax = std::numeric_limits<uint64_t>::max();
+  left.rows = {
+      Row({Value(1), Value(), Value(), Value(), Value(), Value(), Value()}),
+      Row({Value(1), Value(42),
+           Value(static_cast<int64_t>(umax)).WithUnsigned(), Value(3.5),
+           Value::DateFromDays(19000), Value::Numeric(n1), Value("alpha")}),
+      Row({Value(1), Value(99), Value(1).WithUnsigned(), Value(7.5),
+           Value::DateFromDays(19001), Value::Numeric(n2), Value("beta")}),
+      Row({Value(2), Value(), Value(), Value(), Value(), Value(), Value()}),
+      Row({Value(2), Value(), Value(), Value(), Value(), Value(), Value()}),
+  };
+  right.rows = {Row({Value(1), Value(5)}), Row({Value(2), Value(10)})};
+  if (GetParam()) {
+    ASSERT_NO_FATAL_FAILURE(MakeJoinInputColumnar(&left));
+    ASSERT_NO_FATAL_FAILURE(MakeJoinInputColumnar(&right));
+  }
+  const auto key = JoinCell("b", "k");
+  const auto a_i =
+      AggregateExpressionExp(AggregationType::kAnyValue, JoinCell("p", "i"));
+  const auto a_u =
+      AggregateExpressionExp(AggregationType::kAnyValue, JoinCell("p", "u"));
+  const auto a_d =
+      AggregateExpressionExp(AggregationType::kAnyValue, JoinCell("p", "d"));
+  const auto a_dt =
+      AggregateExpressionExp(AggregationType::kAnyValue, JoinCell("p", "dt"));
+  const auto a_n =
+      AggregateExpressionExp(AggregationType::kAnyValue, JoinCell("p", "n"));
+  const auto a_s =
+      AggregateExpressionExp(AggregationType::kAnyValue, JoinCell("p", "s"));
+  const auto sum_qty =
+      AggregateExpressionExp(AggregationType::kSum, JoinCell("b", "qty"));
+  const auto cnt_all = AggregateExpressionExp(AggregationType::kCount, nullptr);
+  relational_detail::GroupedJoinFusionSpec fusion;
+  fusion.group_keys = {key};
+  fusion.aggregates = {
+      &a_i->AsAggregateExpression(),     &a_u->AsAggregateExpression(),
+      &a_d->AsAggregateExpression(),     &a_dt->AsAggregateExpression(),
+      &a_n->AsAggregateExpression(),     &a_s->AsAggregateExpression(),
+      &sum_qty->AsAggregateExpression(), &cnt_all->AsAggregateExpression(),
+  };
+  fusion.count_star = {false, false, false, false, false, false, false, true};
+  fusion.select_items = {key, a_i, a_u, a_d, a_dt, a_n, a_s, sum_qty, cnt_all};
+  fusion.select_names = {"k", "ai", "au", "ad", "adt", "an", "as", "sq", "cnt"};
+  fusion.eligible = true;
+  const auto eq = BinaryExpressionExp(
+      JoinCell("p", "k"), BinaryOperation::kEquals, JoinCell("b", "k"));
+
+  auto result = relational_detail::TryFusedGroupedJoin(
+      context, left, right, {eq}, JoinType::kInner, nullptr, {}, &fusion);
+
+  ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+  ASSERT_TRUE(result.Value().has_value());
+  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
+  const std::vector<Row> expected{
+      Row({Value(1), Value(42),
+           Value(static_cast<int64_t>(umax)).WithUnsigned(), Value(3.5),
+           Value::DateFromDays(19000), Value::Numeric(n1), Value("alpha"),
+           Value(15), Value(3)}),
+      Row({Value(2), Value(), Value(), Value(), Value(), Value(), Value(),
+           Value(20), Value(2)}),
+  };
+  EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+  for (const Row& row : result.Value()->rows) {
+    if (row[0] == Value(1)) {
+      EXPECT_TRUE(row[2].IsUnsigned());
+    }
+  }
+}
+
+TEST_P(StreamGroupedJoinTest, AnyValueHandlesLeftJoinUnmatchedAndEmptyGroups) {
+  auto context = database_->BeginReadOnlyContext();
+  relational_detail::Relation left(context.execution_runtime());
+  left.schema = Schema("p", {JoinColumn("p", "k", ValueType::kInt64),
+                             JoinColumn("p", "g", ValueType::kInt64),
+                             JoinColumn("p", "lv", ValueType::kVarChar)});
+  relational_detail::Relation right(context.execution_runtime());
+  right.schema = Schema("b", {JoinColumn("b", "k", ValueType::kInt64),
+                              JoinColumn("b", "rv", ValueType::kVarChar)});
+  left.rows = {
+      Row({Value(1), Value(1), Value("left1")}),
+      Row({Value(99), Value(2), Value("left2_unmatched")}),
+      Row({Value(2), Value(2), Value("left2_matched")}),
+  };
+  right.rows = {Row({Value(2), Value("right2")})};
+  if (GetParam()) {
+    ASSERT_NO_FATAL_FAILURE(MakeJoinInputColumnar(&left));
+    ASSERT_NO_FATAL_FAILURE(MakeJoinInputColumnar(&right));
+  }
+  const auto eq = BinaryExpressionExp(
+      JoinCell("p", "k"), BinaryOperation::kEquals, JoinCell("b", "k"));
+  const auto key = JoinCell("p", "g");
+  const auto any_left =
+      AggregateExpressionExp(AggregationType::kAnyValue, JoinCell("p", "lv"));
+  const auto any_right =
+      AggregateExpressionExp(AggregationType::kAnyValue, JoinCell("b", "rv"));
+  const auto fallback_expr = FunctionCallExp(
+      "coalesce", {JoinCell("b", "rv"), ConstantValueExp(Value("fallback"))});
+  const auto any_coalesce =
+      AggregateExpressionExp(AggregationType::kAnyValue, fallback_expr);
+  relational_detail::GroupedJoinFusionSpec left_fusion;
+  left_fusion.group_keys = {key};
+  left_fusion.aggregates = {&any_left->AsAggregateExpression(),
+                            &any_right->AsAggregateExpression(),
+                            &any_coalesce->AsAggregateExpression()};
+  left_fusion.count_star = {false, false, false};
+  left_fusion.select_items = {key, any_left, any_right, any_coalesce};
+  left_fusion.select_names = {"g", "al", "ar", "ac"};
+  left_fusion.eligible = true;
+
+  auto left_res = relational_detail::TryFusedGroupedJoin(
+      context, left, right, {eq}, JoinType::kLeft, nullptr, {}, &left_fusion);
+
+  ASSERT_TRUE(left_res.HasValue()) << left_res.GetStatus();
+  ASSERT_TRUE(left_res.Value().has_value());
+  ASSERT_SUCCESS(left_res.Value()->EnsureRowsMaterialized());
+  const std::vector<Row> expected_left{
+      Row({Value(1), Value("left1"), Value(), Value("fallback")}),
+      Row({Value(2), Value("left2_unmatched"), Value("right2"),
+           Value("fallback")}),
+  };
+  EXPECT_TRUE(
+      std::ranges::is_permutation(left_res.Value()->rows, expected_left));
+
+  relational_detail::Relation no_match_right(context.execution_runtime());
+  no_match_right.schema = right.schema;
+  no_match_right.rows = {Row({Value(777), Value("none")})};
+  const auto cnt_all = AggregateExpressionExp(AggregationType::kCount, nullptr);
+  relational_detail::GroupedJoinFusionSpec global_fusion;
+  global_fusion.aggregates = {&any_right->AsAggregateExpression(),
+                              &cnt_all->AsAggregateExpression()};
+  global_fusion.count_star = {false, true};
+  global_fusion.select_items = {any_right, cnt_all};
+  global_fusion.select_names = {"ar", "cnt"};
+  global_fusion.eligible = true;
+
+  auto global_res = relational_detail::TryFusedGroupedJoin(
+      context, left, no_match_right, {eq}, JoinType::kInner, nullptr, {},
+      &global_fusion);
+
+  ASSERT_TRUE(global_res.HasValue()) << global_res.GetStatus();
+  ASSERT_TRUE(global_res.Value().has_value());
+  ASSERT_SUCCESS(global_res.Value()->EnsureRowsMaterialized());
+  EXPECT_EQ(global_res.Value()->rows,
+            (std::vector<Row>{Row({Value(), Value(0)})}));
+}
+
+TEST(FusedGroupedJoinTest, AnyValueEvaluatesChildErrorsAfterPopulated) {
+  auto db = Database::Create("any-value-err-" + RandomString());
+  ASSERT_TRUE(db.HasValue()) << db.GetStatus();
+  const ScopeExit cleanup([&] { db.Value()->DeleteAll(); });
+  auto context = db.Value()->BeginReadOnlyContext();
+  relational_detail::Relation left(context.execution_runtime());
+  left.schema = Schema("p", {JoinColumn("p", "k", ValueType::kInt64),
+                             JoinColumn("p", "g", ValueType::kInt64),
+                             JoinColumn("p", "denom", ValueType::kInt64)});
+  relational_detail::Relation right(context.execution_runtime());
+  right.schema = Schema("b", {JoinColumn("b", "k", ValueType::kInt64)});
+  left.rows = {Row({Value(1), Value(1), Value(2)}),
+               Row({Value(1), Value(1), Value(0)})};
+  right.rows = {Row({Value(1)})};
+  const auto div_expr =
+      BinaryExpressionExp(ConstantValueExp(Value(10)), BinaryOperation::kDivide,
+                          JoinCell("p", "denom"));
+  const auto any_div =
+      AggregateExpressionExp(AggregationType::kAnyValue, div_expr);
+  const auto key = JoinCell("p", "g");
+  relational_detail::GroupedJoinFusionSpec fusion;
+  fusion.group_keys = {key};
+  fusion.aggregates = {&any_div->AsAggregateExpression()};
+  fusion.count_star = {false};
+  fusion.select_items = {key, any_div};
+  fusion.select_names = {"g", "av"};
+  fusion.eligible = true;
+  const auto eq = BinaryExpressionExp(
+      JoinCell("p", "k"), BinaryOperation::kEquals, JoinCell("b", "k"));
+
+  auto result = relational_detail::TryFusedGroupedJoin(
+      context, left, right, {eq}, JoinType::kInner, nullptr, {}, &fusion);
+
+  EXPECT_FALSE(result.HasValue());
+  EXPECT_EQ(result.GetStatus(), Status::kIsInfinity);
+}
+
+TEST_P(StreamGroupedJoinTest,
+       AnyValueParallelWorkerMergePreservesFirstNonNull) {
+  auto context = database_->BeginReadOnlyContext();
+  relational_detail::Relation left(context.execution_runtime());
+  left.schema = Schema("p", {JoinColumn("p", "k", ValueType::kInt64),
+                             JoinColumn("p", "iv", ValueType::kInt64),
+                             JoinColumn("p", "sv", ValueType::kVarChar)});
+  relational_detail::Relation right(context.execution_runtime());
+  right.schema = Schema("b", {JoinColumn("b", "k", ValueType::kInt64),
+                              JoinColumn("b", "grp", ValueType::kInt64)});
+  right.rows = {Row({Value(10), Value(10)}), Row({Value(20), Value(20)}),
+                Row({Value(30), Value(30)})};
+  constexpr size_t kRows = 17000;
+  left.rows.reserve(kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    if (i == 100) {
+      left.rows.emplace_back(
+          std::vector<Value>{Value(20), Value(111), Value("w0")});
+    } else if (i == 9000) {
+      left.rows.emplace_back(
+          std::vector<Value>{Value(10), Value(777), Value("from_worker1")});
+    } else if (i == 9001) {
+      left.rows.emplace_back(
+          std::vector<Value>{Value(20), Value(222), Value("w1")});
+    } else {
+      const int64_t k = (i % 3 == 0) ? 10 : ((i % 3 == 1) ? 20 : 30);
+      left.rows.emplace_back(std::vector<Value>{Value(k), Value(), Value()});
+    }
+  }
+  if (GetParam()) {
+    ASSERT_NO_FATAL_FAILURE(MakeJoinInputColumnar(&left));
+    ASSERT_NO_FATAL_FAILURE(MakeJoinInputColumnar(&right));
+  }
+  std::atomic<size_t> active{0};
+  const ScopedQueryParallelismBudget workers(&active, 2);
+  const auto key = JoinCell("b", "grp");
+  const auto any_i =
+      AggregateExpressionExp(AggregationType::kAnyValue, JoinCell("p", "iv"));
+  const auto any_s =
+      AggregateExpressionExp(AggregationType::kAnyValue, JoinCell("p", "sv"));
+  relational_detail::GroupedJoinFusionSpec fusion;
+  fusion.group_keys = {key};
+  fusion.aggregates = {&any_i->AsAggregateExpression(),
+                       &any_s->AsAggregateExpression()};
+  fusion.count_star = {false, false};
+  fusion.select_items = {key, any_i, any_s};
+  fusion.select_names = {"grp", "iv", "sv"};
+  fusion.eligible = true;
+  const auto eq = BinaryExpressionExp(
+      JoinCell("p", "k"), BinaryOperation::kEquals, JoinCell("b", "k"));
+
+  auto result = relational_detail::TryFusedGroupedJoin(
+      context, left, right, {eq}, JoinType::kInner, nullptr, {}, &fusion);
+
+  ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+  ASSERT_TRUE(result.Value().has_value());
+  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
+  const std::vector<Row> expected{
+      Row({Value(10), Value(777), Value("from_worker1")}),
+      Row({Value(20), Value(111), Value("w0")}),
+      Row({Value(30), Value(), Value()}),
+  };
+  EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+}
+
+TEST(FusedGroupedJoinTest, AnyValueNullSignatureFullAggregate) {
+  auto db = Database::Create("any-value-full-" + RandomString());
+  ASSERT_TRUE(db.HasValue()) << db.GetStatus();
+  const ScopeExit cleanup([&] { db.Value()->DeleteAll(); });
+  auto context = db.Value()->BeginReadOnlyContext();
+  relational_detail::Relation left(context.execution_runtime());
+  left.schema = Schema("l", {JoinColumn("l", "k", ValueType::kInt64)});
+  relational_detail::Relation right(context.execution_runtime());
+  right.schema = Schema("r", {JoinColumn("r", "k", ValueType::kInt64)});
+  left.rows = {Row({Value(1)}), Row({Value(2)})};
+  right.rows = {Row({Value(2)}), Row({Value(3)})};
+  const auto r_is_null =
+      UnaryExpressionExp(JoinCell("r", "k"), UnaryOperation::kIsNull);
+  const auto l_is_null =
+      UnaryExpressionExp(JoinCell("l", "k"), UnaryOperation::kIsNull);
+  const auto both_null =
+      BinaryExpressionExp(l_is_null, BinaryOperation::kAnd, r_is_null);
+  const auto case_unmatched_left = CaseExpressionExp(
+      {{r_is_null, ConstantValueExp(Value(7))}}, ConstantValueExp(Value()));
+  const auto case_both_null = CaseExpressionExp(
+      {{both_null, ConstantValueExp(Value(9))}}, ConstantValueExp(Value()));
+  const auto any_left_unmatched =
+      AggregateExpressionExp(AggregationType::kAnyValue, case_unmatched_left);
+  const auto any_bool =
+      AggregateExpressionExp(AggregationType::kAnyValue, r_is_null);
+  const auto any_none =
+      AggregateExpressionExp(AggregationType::kAnyValue, case_both_null);
+  relational_detail::GroupedJoinFusionSpec fusion;
+  fusion.aggregates = {&any_left_unmatched->AsAggregateExpression(),
+                       &any_bool->AsAggregateExpression(),
+                       &any_none->AsAggregateExpression()};
+  fusion.count_star = {false, false, false};
+  fusion.select_items = {any_left_unmatched, any_bool, any_none};
+  fusion.select_names = {"a_left", "a_bool", "a_none"};
+  fusion.eligible = true;
+  const auto eq = BinaryExpressionExp(
+      JoinCell("l", "k"), BinaryOperation::kEquals, JoinCell("r", "k"));
+
+  auto result = relational_detail::TryFusedGroupedJoin(
+      context, left, right, {eq}, JoinType::kFull, nullptr, {}, &fusion);
+
+  ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+  ASSERT_TRUE(result.Value().has_value());
+  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
+  ASSERT_EQ(result.Value()->rows.size(), 1U);
+  EXPECT_EQ(result.Value()->rows[0][0], Value(7));
+  EXPECT_FALSE(result.Value()->rows[0][1].IsNull());
+  EXPECT_TRUE(result.Value()->rows[0][2].IsNull());
+  if (auto* runtime = context.execution_runtime()) {
+    EXPECT_EQ(runtime->grouped_join_fusions, 1U);
+  }
+}
+
+TEST(FusedGroupedJoinTest, BuildGroupedJoinFusionSpecAcceptsAnyValue) {
+  const auto key = JoinCell("p", "k");
+  const auto any_val =
+      AggregateExpressionExp(AggregationType::kAnyValue, JoinCell("b", "v"));
+  SelectStatement ok_stmt({{"k", key}, {"any_v", any_val}}, {"p", "b"},
+                          nullptr);
+  ok_stmt.SetGroupBy({key});
+
+  const auto ok_fusion = relational_detail::BuildGroupedJoinFusionSpec(ok_stmt);
+
+  EXPECT_TRUE(ok_fusion.eligible);
+
+  const auto distinct_any = AggregateExpressionExp(AggregationType::kAnyValue,
+                                                   JoinCell("b", "v"), true);
+  SelectStatement distinct_stmt({{"k", key}, {"any_v", distinct_any}},
+                                {"p", "b"}, nullptr);
+  distinct_stmt.SetGroupBy({key});
+
+  const auto distinct_fusion =
+      relational_detail::BuildGroupedJoinFusionSpec(distinct_stmt);
+
+  EXPECT_FALSE(distinct_fusion.eligible);
+}
+
+TEST_P(StreamGroupedJoinTest,
+       CaseDoubleArithEvaluatesQ4ExpressionAndMixedColumns) {
+  using Op = BinaryOperation;
+  using Agg = AggregationType;
+  auto context = database_->BeginReadOnlyContext();
+  relational_detail::Relation left(context.execution_runtime());
+  left.schema =
+      Schema("ss", {JoinColumn("ss", "d_key", ValueType::kInt64),
+                    JoinColumn("ss", "grp", ValueType::kVarChar),
+                    JoinColumn("ss", "ext_list", ValueType::kDouble),
+                    JoinColumn("ss", "ext_wholesale", ValueType::kDouble),
+                    JoinColumn("ss", "ext_discount", ValueType::kDouble),
+                    JoinColumn("ss", "ext_sales", ValueType::kDouble),
+                    JoinColumn("ss", "int_adj", ValueType::kInt64)});
+  relational_detail::Relation right(context.execution_runtime());
+  right.schema = Schema("d", {JoinColumn("d", "d_key", ValueType::kInt64),
+                              JoinColumn("d", "d_year", ValueType::kInt64)});
+  left.rows = {
+      Row({Value(1), Value("g1"), Value(20.0), Value(4.0), Value(2.0),
+           Value(10.0), Value(3)}),
+      Row({Value(1), Value("g1"), Value(10.0), Value(2.0), Value(), Value(6.0),
+           Value(5)}),
+      Row({Value(2), Value("g1"), Value(100.0), Value(10.0), Value(5.0),
+           Value(25.0), Value(7)}),
+      Row({Value(3), Value("g1"), Value(50.0), Value(5.0), Value(5.0),
+           Value(20.0), Value(9)}),
+      Row({Value(1), Value("g2"), Value(14.0), Value(3.0), Value(1.0),
+           Value(6.0), Value(4)}),
+      Row({Value(2), Value("g2"), Value(8.0), Value(1.0), Value(1.0),
+           Value(4.0), Value(2)}),
+      Row({Value(2), Value("g3"), Value(9.0), Value(1.0), Value(1.0),
+           Value(3.0), Value(6)}),
+      Row({Value(1), Value("g4"), Value(), Value(1.0), Value(1.0), Value(3.0),
+           Value(6)}),
+  };
+  right.rows = {Row({Value(1), Value(2001)}), Row({Value(2), Value(2002)}),
+                Row({Value(3), Value()})};
+  if (GetParam()) {
+    ASSERT_NO_FATAL_FAILURE(MakeJoinInputColumnar(&left));
+    ASSERT_NO_FATAL_FAILURE(MakeJoinInputColumnar(&right));
+  }
+  const Schema joined_schema = left.schema + right.schema;
+  const auto grp = JoinCell("ss", "grp");
+  const auto d_year = JoinCell("d", "d_year");
+  const auto ext_list = JoinCell("ss", "ext_list");
+  const auto ext_wholesale = JoinCell("ss", "ext_wholesale");
+  const auto ext_discount = JoinCell("ss", "ext_discount");
+  const auto ext_sales = JoinCell("ss", "ext_sales");
+  const auto int_adj = JoinCell("ss", "int_adj");
+  const auto year_2001 =
+      BinaryExpressionExp(d_year, Op::kEquals, ConstantValueExp(Value(2001)));
+  const auto q4_then = BinaryExpressionExp(
+      BinaryExpressionExp(
+          BinaryExpressionExp(
+              BinaryExpressionExp(ext_list, Op::kSubtract, ext_wholesale),
+              Op::kSubtract, ext_discount),
+          Op::kAdd, ext_sales),
+      Op::kDivide, ConstantValueExp(Value(2)));
+  const auto mixed_then = BinaryExpressionExp(
+      BinaryExpressionExp(
+          std::make_shared<CastExpression>(int_adj, "DOUBLE"), Op::kAdd,
+          UnaryExpressionExp(ext_discount, UnaryOperation::kMinus)),
+      Op::kDivide, ConstantValueExp(Value(2.0)));
+  const auto int_div_then =
+      BinaryExpressionExp(int_adj, Op::kDivide, ConstantValueExp(Value(2)));
+  const auto q4_case_null = CaseExpressionExp({{year_2001, q4_then}}, nullptr);
+  const auto q4_case_zero =
+      CaseExpressionExp({{year_2001, q4_then}}, ConstantValueExp(Value(0.0)));
+  const auto q4_case_izero =
+      CaseExpressionExp({{year_2001, q4_then}}, ConstantValueExp(Value(0)));
+  const auto mixed_case = CaseExpressionExp({{year_2001, mixed_then}}, nullptr);
+  const auto int_div_case =
+      CaseExpressionExp({{year_2001, int_div_then}}, nullptr);
+
+  auto compiled_q4 = BytecodeCompiler::Compile(q4_case_null, joined_schema);
+  ASSERT_TRUE(compiled_q4.has_value());
+  EXPECT_EQ(
+      ClassifyProgram(*compiled_q4, q4_case_null, &joined_schema).case_val,
+      ProgramShape::CaseValKind::kDoubleArith);
+  auto compiled_mixed = BytecodeCompiler::Compile(mixed_case, joined_schema);
+  ASSERT_TRUE(compiled_mixed.has_value());
+  EXPECT_EQ(
+      ClassifyProgram(*compiled_mixed, mixed_case, &joined_schema).case_val,
+      ProgramShape::CaseValKind::kDoubleArith);
+  auto compiled_idiv = BytecodeCompiler::Compile(int_div_case, joined_schema);
+  ASSERT_TRUE(compiled_idiv.has_value());
+  EXPECT_EQ(
+      ClassifyProgram(*compiled_idiv, int_div_case, &joined_schema).case_val,
+      ProgramShape::CaseValKind::kDoubleArith);
+
+  SelectStatement stmt(
+      {{"grp", grp},
+       {"sum_null", AggregateExpressionExp(Agg::kSum, q4_case_null)},
+       {"sum_zero", AggregateExpressionExp(Agg::kSum, q4_case_zero)},
+       {"sum_izero", AggregateExpressionExp(Agg::kSum, q4_case_izero)},
+       {"cnt_null", AggregateExpressionExp(Agg::kCount, q4_case_null)},
+       {"cnt_zero", AggregateExpressionExp(Agg::kCount, q4_case_zero)},
+       {"sum_mixed", AggregateExpressionExp(Agg::kSum, mixed_case)},
+       {"avg_idiv", AggregateExpressionExp(Agg::kAvg, int_div_case)}},
+      {"ss", "d"}, nullptr);
+  stmt.SetGroupBy({grp});
+  auto fusion = relational_detail::BuildGroupedJoinFusionSpec(stmt);
+  ASSERT_TRUE(fusion.eligible);
+  const auto eq = BinaryExpressionExp(JoinCell("ss", "d_key"), Op::kEquals,
+                                      JoinCell("d", "d_key"));
+
+  auto result = relational_detail::TryFusedGroupedJoin(
+      context, left, right, {eq}, JoinType::kInner, nullptr, {}, &fusion);
+
+  ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+  ASSERT_TRUE(result.Value().has_value());
+  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
+  if (auto* runtime = context.execution_runtime()) {
+    EXPECT_EQ(runtime->grouped_join_fusions, 1U);
+  }
+  const std::vector<Row> expected{
+      Row({Value("g1"), Value(12.0), Value(12.0), Value(12.0), Value(1),
+           Value(3), Value(0.5), Value(2.0)}),
+      Row({Value("g2"), Value(8.0), Value(8.0), Value(8.0), Value(1), Value(2),
+           Value(1.5), Value(2.0)}),
+      Row({Value("g3"), Value(), Value(0.0), Value(0.0), Value(0), Value(1),
+           Value(), Value()}),
+      Row({Value("g4"), Value(), Value(), Value(), Value(0), Value(0),
+           Value(2.5), Value(3.0)}),
+  };
+  EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+}
+
+TEST_P(StreamGroupedJoinTest,
+       CaseDoubleArithDivisionByZeroAndShortCircuitSemantics) {
+  using Op = BinaryOperation;
+  using Agg = AggregationType;
+  auto context = database_->BeginReadOnlyContext();
+  relational_detail::Relation right(context.execution_runtime());
+  right.schema = Schema("d", {JoinColumn("d", "k", ValueType::kInt64),
+                              JoinColumn("d", "d_year", ValueType::kInt64)});
+  right.rows = {Row({Value(1), Value(2001)}), Row({Value(2), Value(2002)}),
+                Row({Value(3), Value()})};
+  if (GetParam()) {
+    ASSERT_NO_FATAL_FAILURE(MakeJoinInputColumnar(&right));
+  }
+  const auto run_case = [&](std::vector<Row> left_rows, const Expression& arith)
+      -> StatusOr<std::optional<relational_detail::Relation>> {
+    relational_detail::Relation left(context.execution_runtime());
+    left.schema = Schema("ss", {JoinColumn("ss", "k", ValueType::kInt64),
+                                JoinColumn("ss", "grp", ValueType::kVarChar),
+                                JoinColumn("ss", "num", ValueType::kDouble),
+                                JoinColumn("ss", "den", ValueType::kDouble)});
+    left.rows = std::move(left_rows);
+    if (GetParam()) {
+      MakeJoinInputColumnar(&left);
+    }
+    const auto year_2001 = BinaryExpressionExp(
+        JoinCell("d", "d_year"), Op::kEquals, ConstantValueExp(Value(2001)));
+    const auto case_expr = CaseExpressionExp({{year_2001, arith}}, nullptr);
+    const auto grp = JoinCell("ss", "grp");
+    SelectStatement stmt(
+        {{"grp", grp}, {"val", AggregateExpressionExp(Agg::kSum, case_expr)}},
+        {"ss", "d"}, nullptr);
+    stmt.SetGroupBy({grp});
+    auto fusion = relational_detail::BuildGroupedJoinFusionSpec(stmt);
+    EXPECT_TRUE(fusion.eligible);
+    const auto eq = BinaryExpressionExp(JoinCell("ss", "k"), Op::kEquals,
+                                        JoinCell("d", "k"));
+    return relational_detail::TryFusedGroupedJoin(
+        context, left, right, {eq}, JoinType::kInner, nullptr, {}, &fusion);
+  };
+  const auto div_expr = BinaryExpressionExp(JoinCell("ss", "num"), Op::kDivide,
+                                            JoinCell("ss", "den"));
+
+  auto ok_res =
+      run_case({Row({Value(2), Value("ok"), Value(5.0), Value(0.0)}),
+                Row({Value(3), Value("ok"), Value(5.0), Value(-0.0)}),
+                Row({Value(1), Value("ok"), Value(), Value(0.0)}),
+                Row({Value(1), Value("ok"), Value(10.0), Value(2.0)})},
+               div_expr);
+
+  ASSERT_TRUE(ok_res.HasValue()) << ok_res.GetStatus();
+  ASSERT_TRUE(ok_res.Value().has_value());
+  ASSERT_SUCCESS(ok_res.Value()->EnsureRowsMaterialized());
+  EXPECT_EQ(ok_res.Value()->rows,
+            (std::vector<Row>{Row({Value("ok"), Value(5.0)})}));
+
+  auto pos_zero_err = run_case(
+      {Row({Value(1), Value("div0"), Value(10.0), Value(0.0)})}, div_expr);
+  ASSERT_FALSE(pos_zero_err.HasValue());
+  EXPECT_EQ(pos_zero_err.GetStatus().GetCode(), StatusCode::kIsInfinity);
+  EXPECT_NE(pos_zero_err.GetStatus().GetMessage().find("division by zero"),
+            std::string_view::npos);
+
+  auto neg_zero_err = run_case(
+      {Row({Value(1), Value("neg0"), Value(10.0), Value(-0.0)})}, div_expr);
+  ASSERT_FALSE(neg_zero_err.HasValue());
+  EXPECT_EQ(neg_zero_err.GetStatus().GetCode(), StatusCode::kIsInfinity);
+  EXPECT_NE(neg_zero_err.GetStatus().GetMessage().find("division by zero"),
+            std::string_view::npos);
+
+  const auto overflow_expr = BinaryExpressionExp(
+      JoinCell("ss", "num"), Op::kMultiply, ConstantValueExp(Value(2.0)));
+  auto ovf_err = run_case(
+      {Row({Value(1), Value("ovf"), Value(1e308), Value(1.0)})}, overflow_expr);
+  ASSERT_FALSE(ovf_err.HasValue());
+  EXPECT_EQ(ovf_err.GetStatus().GetCode(), StatusCode::kIsInfinity);
+}
+
+TEST(FusedGroupedJoinTest, CaseDoubleArithRejectsUnsignedIntColumnsSafely) {
+  auto db = Database::Create("case-arith-uint-" + RandomString());
+  ASSERT_TRUE(db.HasValue()) << db.GetStatus();
+  const ScopeExit cleanup([&] { db.Value()->DeleteAll(); });
+  auto context = db.Value()->BeginReadOnlyContext();
+  Column uint_col = JoinColumn("ss", "u", ValueType::kInt64);
+  uint_col.SetUnsigned(true);
+  relational_detail::Relation left(context.execution_runtime());
+  left.schema = Schema("ss", {JoinColumn("ss", "k", ValueType::kInt64),
+                              JoinColumn("ss", "grp", ValueType::kVarChar),
+                              std::move(uint_col)});
+  relational_detail::Relation right(context.execution_runtime());
+  right.schema = Schema("d", {JoinColumn("d", "k", ValueType::kInt64),
+                              JoinColumn("d", "d_year", ValueType::kInt64)});
+  const uint64_t umax = std::numeric_limits<uint64_t>::max();
+  left.rows = {
+      Row({Value(1), Value("g"),
+           Value(static_cast<int64_t>(umax)).WithUnsigned()}),
+      Row({Value(2), Value("g"), Value(int64_t{7}).WithUnsigned()}),
+  };
+  right.rows = {Row({Value(1), Value(2001)}), Row({Value(2), Value(2002)})};
+  const auto year_2001 =
+      BinaryExpressionExp(JoinCell("d", "d_year"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(2001)));
+  const auto then_expr = BinaryExpressionExp(
+      std::make_shared<CastExpression>(JoinCell("ss", "u"), "DOUBLE"),
+      BinaryOperation::kAdd, ConstantValueExp(Value(1.0)));
+  const auto case_expr = CaseExpressionExp({{year_2001, then_expr}}, nullptr);
+  const Schema joined = left.schema + right.schema;
+  auto compiled = BytecodeCompiler::Compile(case_expr, joined);
+  ASSERT_TRUE(compiled.has_value());
+  EXPECT_NE(ClassifyProgram(*compiled, case_expr, &joined).case_val,
+            ProgramShape::CaseValKind::kDoubleArith);
+  const auto grp = JoinCell("ss", "grp");
+  SelectStatement stmt(
+      {{"grp", grp},
+       {"sum_u", AggregateExpressionExp(AggregationType::kSum, case_expr)}},
+      {"ss", "d"}, nullptr);
+  stmt.SetGroupBy({grp});
+  auto fusion = relational_detail::BuildGroupedJoinFusionSpec(stmt);
+  ASSERT_TRUE(fusion.eligible);
+  const auto eq = BinaryExpressionExp(
+      JoinCell("ss", "k"), BinaryOperation::kEquals, JoinCell("d", "k"));
+
+  auto result = relational_detail::TryFusedGroupedJoin(
+      context, left, right, {eq}, JoinType::kInner, nullptr, {}, &fusion);
+
+  ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+  ASSERT_TRUE(result.Value().has_value());
+  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
+  ASSERT_EQ(result.Value()->rows.size(), 1U);
+  EXPECT_EQ(result.Value()->rows[0][0], Value("g"));
+  EXPECT_GT(result.Value()->rows[0][1].AsDouble(), 0.0);
+  EXPECT_DOUBLE_EQ(result.Value()->rows[0][1].AsDouble(),
+                   static_cast<double>(umax) + 1.0);
 }
 
 }  // namespace

@@ -3145,9 +3145,12 @@ TEST(ExecutorRelationalDirectTest, SimdFkTwoLevelSkipScanSpillAndQ03Coverage) {
     EXPECT_NE(sp_pos.Append(Row({Value(int64_t{3})}), RowPosition(1, 1)),
               Status::kSuccess);
     EXPECT_NE(sp_pos.OpenRowReader().GetStatus(), Status::kSuccess);
-    auto pr = sp_pos.ReadAllPositioned();
-    ASSERT_TRUE(pr.HasValue());
-    EXPECT_EQ(pr.Value().size(), 1U);
+    std::vector<std::pair<Row, RowPosition>> pr;
+    ASSERT_SUCCESS(
+        sp_pos.ForEachPositioned([&](const Row& row, const RowPosition& pos) {
+          pr.emplace_back(row, pos);
+        }));
+    EXPECT_EQ(pr.size(), 1U);
   }
 
   const std::string db_name = "reldir_q03_" + RandomString();

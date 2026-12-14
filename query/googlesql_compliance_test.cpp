@@ -28,6 +28,7 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/executor_base.hpp"
+#include "expression/proto_schema.hpp"
 #include "index/index_schema.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/sql_engine.hpp"
@@ -979,6 +980,7 @@ TEST_P(GoogleSqlComplianceFileTest, RunsFile) {
   struct ModeReset {  // NOLINT(cppcoreguidelines-special-member-functions)
     ~ModeReset() { SqlEngine::SetCompliancePrimaryKeyMode(false); }
   } mode_reset;
+  ScopedComplianceEnumOrdering enum_ordering;
   const std::string path_prefix = "googlesql_compliance-" + RandomString(8);
   auto database = Database::Create(path_prefix).MoveValue();
   auto context = std::make_unique<TransactionContext>(database->BeginContext());

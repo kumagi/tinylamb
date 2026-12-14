@@ -17,7 +17,9 @@
 #include <limits>
 
 #include "expression/window_function_expression.hpp"
+#include "plan/aggregation_plan.hpp"
 #include "plan/optimizer_test.hpp"
+#include "plan/projection_plan.hpp"
 #include "plan/set_operation_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "query/statement.hpp"
@@ -2439,6 +2441,66 @@ TEST_F(OptimizerTest, SnapshotProofScansRespectExplainFlagAndFkFastPath) {
     EXPECT_FALSE(plan->DependsOnSnapshotProof());
     EXPECT_EQ(dump.str().find("Opt17Dim"), std::string::npos) << dump.str();
   }
+}
+
+TEST_F(OptimizerTest, OptimizeGroupingForwardsOptimizerOptions) {
+  {
+    TransactionContext writer = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, table,
+        rs_->CreateTable(
+            writer, Schema("Opt18Grouped", {Column("k", ValueType::kInt64),
+                                            Column("v", ValueType::kInt64)})));
+    for (int64_t i = 0; i < 8; ++i) {
+      ASSERT_SUCCESS(
+          table.Insert(writer.txn_, Row({Value(i % 3), Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(writer.PreCommit());
+  }
+  {
+    TransactionContext stat_ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(stat_ctx, "Opt18Grouped"));
+    ASSERT_SUCCESS(stat_ctx.PreCommit());
+  }
+  QueryData core{
+      {"Opt18Grouped"},
+      nullptr,
+      {NamedExpression("k", ColumnValueExp(ColumnName("Opt18Grouped", "k"))),
+       NamedExpression("v", ColumnValueExp(ColumnName("Opt18Grouped", "v")))}};
+  TransactionContext ctx = rs_->BeginContext();
+  ASSERT_SUCCESS(core.Rewrite(ctx));
+  ASSIGN_OR_ASSERT_FAIL(Plan, input, Optimizer::Optimize(core, ctx));
+  const std::vector<Expression> keys{ColumnValueExp("k")};
+  const std::vector<NamedExpression> outputs{
+      NamedExpression("k", ColumnValueExp("k")),
+      NamedExpression("cnt", AggregateExpressionExp(AggregationType::kCount,
+                                                    ColumnValueExp("v")))};
+  constexpr size_t kCustomBudgetBytes = size_t{32} << 10;
+  OptimizerOptions custom_options = OptimizerOptions::Default();
+  custom_options.operator_memory_budget_bytes = kCustomBudgetBytes;
+
+  ASSIGN_OR_ASSERT_FAIL(
+      Plan, default_plan,
+      Optimizer::OptimizeGrouping(core, input, keys, outputs, ctx));
+  ASSIGN_OR_ASSERT_FAIL(Plan, custom_plan,
+                        Optimizer::OptimizeGrouping(core, input, keys, outputs,
+                                                    ctx, custom_options));
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  const auto* default_proj =
+      dynamic_cast<const ProjectionPlan*>(default_plan.get());
+  ASSERT_NE(default_proj, nullptr);
+  const auto* default_agg =
+      dynamic_cast<const AggregationPlan*>(default_proj->GetSource().get());
+  ASSERT_NE(default_agg, nullptr);
+  const auto* custom_proj =
+      dynamic_cast<const ProjectionPlan*>(custom_plan.get());
+  ASSERT_NE(custom_proj, nullptr);
+  const auto* custom_agg =
+      dynamic_cast<const AggregationPlan*>(custom_proj->GetSource().get());
+  ASSERT_NE(custom_agg, nullptr);
+  EXPECT_NE(default_agg->Memory().memory_budget_bytes, kCustomBudgetBytes);
+  EXPECT_EQ(custom_agg->Memory().memory_budget_bytes, kCustomBudgetBytes);
 }
 
 }  // namespace tinylamb

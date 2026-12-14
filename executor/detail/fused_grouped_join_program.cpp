@@ -14,6 +14,92 @@
 #include "expression/unary_expression.hpp"
 
 namespace tinylamb::relational_detail {
+namespace {
+
+bool IsSignedNumber(ValueType t, bool is_unsigned) {
+  return !is_unsigned && (t == ValueType::kDouble || t == ValueType::kInt64);
+}
+
+bool IsZeroNumber(const Value& v) {
+  return !v.IsNull() && !v.IsUnsigned() &&
+         ((v.type == ValueType::kDouble && v.value.double_value == 0.0) ||
+          (v.type == ValueType::kInt64 && v.value.int_value == 0));
+}
+
+std::optional<size_t> ColumnSlot(const Schema& schema, const Expression& expr) {
+  return (expr && expr->Type() == TypeTag::kColumnValue)
+             ? LocalColumnOffset(schema, expr->AsColumnValue().GetColumnName())
+             : std::nullopt;
+}
+
+std::optional<double> MatchOneMinusPrefix(const BytecodeProgram& program,
+                                          size_t exact_size) {
+  const auto& insts = program.Instructions();
+  if (insts.size() != exact_size ||
+      insts[0].opcode != BytecodeOp::kLoadColumn ||
+      insts[1].opcode != BytecodeOp::kLoadConstant ||
+      insts[2].opcode != BytecodeOp::kLoadColumn ||
+      insts[3].opcode != BytecodeOp::kBinaryDouble ||
+      insts[3].binary != BinaryOperation::kSubtract ||
+      insts[4].opcode != BytecodeOp::kBinaryDouble ||
+      insts[4].binary != BinaryOperation::kMultiply) {
+    return std::nullopt;
+  }
+  const Value& k = program.Constants()[insts[1].operand];
+  if (k.IsNull() || !IsSignedNumber(k.type, k.IsUnsigned())) {
+    return std::nullopt;
+  }
+  return k.type == ValueType::kDouble ? k.value.double_value
+                                      : static_cast<double>(k.value.int_value);
+}
+
+bool IsDoubleArithBytecode(const BytecodeProgram& prog, const Schema& schema) {
+  if (prog.ResultType() != ValueType::kDouble) {
+    return false;
+  }
+  size_t depth = 0;
+  for (const BytecodeInstruction& inst : prog.Instructions()) {
+    bool ok = false;
+    if (inst.opcode == BytecodeOp::kLoadColumn &&
+        inst.operand < schema.ColumnCount()) {
+      const Column& c = schema.GetColumn(inst.operand);
+      ok = IsSignedNumber(c.Type(), c.IsUnsigned());
+      ++depth;
+    } else if (inst.opcode == BytecodeOp::kLoadConstant &&
+               inst.operand < prog.Constants().size()) {
+      const Value& v = prog.Constants()[inst.operand];
+      ok = !v.IsNull() && IsSignedNumber(v.type, v.IsUnsigned());
+      ++depth;
+    } else if (depth >= 2 && ((inst.opcode == BytecodeOp::kBinaryDouble &&
+                               (inst.binary == BinaryOperation::kAdd ||
+                                inst.binary == BinaryOperation::kSubtract ||
+                                inst.binary == BinaryOperation::kMultiply ||
+                                inst.binary == BinaryOperation::kDivide)) ||
+                              (inst.opcode == BytecodeOp::kBinaryInt64 &&
+                               inst.binary == BinaryOperation::kDivide))) {
+      ok = true;
+      --depth;
+    } else if (depth >= 1 &&
+               ((inst.opcode == BytecodeOp::kUnaryDouble &&
+                 inst.unary == UnaryOperation::kMinus) ||
+                (inst.opcode == BytecodeOp::kCast &&
+                 inst.operand < prog.Casts().size() &&
+                 prog.Casts()[inst.operand].target_value_type ==
+                     ValueType::kDouble &&
+                 (IdentifierEquals(prog.Casts()[inst.operand].target_type_name,
+                                   "DOUBLE") ||
+                  IdentifierEquals(prog.Casts()[inst.operand].target_type_name,
+                                   "FLOAT64"))))) {
+      ok = true;
+    }
+    if (!ok || depth > 16) {
+      return false;
+    }
+  }
+  return depth == 1;
+}
+
+}  // namespace
 
 ProgramShape ClassifyProgram(const BytecodeProgram& program,
                              const Expression& expr, const Schema* schema) {
@@ -35,48 +121,22 @@ ProgramShape ClassifyProgram(const BytecodeProgram& program,
              instructions[2].binary == BinaryOperation::kMultiply) {
     shape.mul_col0 = static_cast<int32_t>(instructions[0].operand);
     shape.mul_col1 = static_cast<int32_t>(instructions[1].operand);
-  } else if (instructions.size() == 5 &&
-             instructions[0].opcode == BytecodeOp::kLoadColumn &&
-             instructions[1].opcode == BytecodeOp::kLoadConstant &&
-             instructions[2].opcode == BytecodeOp::kLoadColumn &&
-             instructions[3].opcode == BytecodeOp::kBinaryDouble &&
-             instructions[3].binary == BinaryOperation::kSubtract &&
-             instructions[4].opcode == BytecodeOp::kBinaryDouble &&
-             instructions[4].binary == BinaryOperation::kMultiply) {
-    const Value& k = program.Constants()[instructions[1].operand];
-    if (!k.IsNull() && (k.type == ValueType::kDouble ||
-                        (k.type == ValueType::kInt64 && !k.IsUnsigned()))) {
-      shape.mul_one_minus_col0 = static_cast<int32_t>(instructions[0].operand);
-      shape.mul_one_minus_col1 = static_cast<int32_t>(instructions[2].operand);
-      shape.mul_one_minus_const = k.type == ValueType::kDouble
-                                      ? k.value.double_value
-                                      : static_cast<double>(k.value.int_value);
-    }
-  } else if (instructions.size() == 9 &&
-             instructions[0].opcode == BytecodeOp::kLoadColumn &&
-             instructions[1].opcode == BytecodeOp::kLoadConstant &&
-             instructions[2].opcode == BytecodeOp::kLoadColumn &&
-             instructions[3].opcode == BytecodeOp::kBinaryDouble &&
-             instructions[3].binary == BinaryOperation::kSubtract &&
-             instructions[4].opcode == BytecodeOp::kBinaryDouble &&
-             instructions[4].binary == BinaryOperation::kMultiply &&
-             instructions[5].opcode == BytecodeOp::kLoadColumn &&
+  } else if (const auto om_k = MatchOneMinusPrefix(program, 5)) {
+    shape.mul_one_minus_col0 = static_cast<int32_t>(instructions[0].operand);
+    shape.mul_one_minus_col1 = static_cast<int32_t>(instructions[2].operand);
+    shape.mul_one_minus_const = *om_k;
+  } else if (const auto profit_k = MatchOneMinusPrefix(program, 9);
+             profit_k && instructions[5].opcode == BytecodeOp::kLoadColumn &&
              instructions[6].opcode == BytecodeOp::kLoadColumn &&
              instructions[7].opcode == BytecodeOp::kBinaryDouble &&
              instructions[7].binary == BinaryOperation::kMultiply &&
              instructions[8].opcode == BytecodeOp::kBinaryDouble &&
              instructions[8].binary == BinaryOperation::kSubtract) {
-    const Value& k = program.Constants()[instructions[1].operand];
-    if (!k.IsNull() && (k.type == ValueType::kDouble ||
-                        (k.type == ValueType::kInt64 && !k.IsUnsigned()))) {
-      shape.profit_col0 = static_cast<int32_t>(instructions[0].operand);
-      shape.profit_col1 = static_cast<int32_t>(instructions[2].operand);
-      shape.profit_col2 = static_cast<int32_t>(instructions[5].operand);
-      shape.profit_col3 = static_cast<int32_t>(instructions[6].operand);
-      shape.profit_const = k.type == ValueType::kDouble
-                               ? k.value.double_value
-                               : static_cast<double>(k.value.int_value);
-    }
+    shape.profit_col0 = static_cast<int32_t>(instructions[0].operand);
+    shape.profit_col1 = static_cast<int32_t>(instructions[2].operand);
+    shape.profit_col2 = static_cast<int32_t>(instructions[5].operand);
+    shape.profit_col3 = static_cast<int32_t>(instructions[6].operand);
+    shape.profit_const = *profit_k;
   }
   if (instructions.size() == 3 &&
       instructions[2].opcode == BytecodeOp::kBinaryVarchar &&
@@ -104,54 +164,32 @@ ProgramShape ClassifyProgram(const BytecodeProgram& program,
         if (e && e->Type() == TypeTag::kCastExp &&
             e->AsCastExpression().TargetValueType() == ValueType::kDouble &&
             e->AsCastExpression().Child() != nullptr) {
-          if (saw_cast != nullptr) {
-            *saw_cast = true;
-          }
+          if (saw_cast) *saw_cast = true;
           return e->AsCastExpression().Child();
         }
         return e;
       };
-      const Expression& a0 = unwrap_double_cast(call.Args()[0], nullptr);
-      const Expression& a1 = unwrap_double_cast(call.Args()[1], nullptr);
-      bool zero_ok = false;
-      if (a1 && a1->Type() == TypeTag::kConstantValue) {
-        const Value& kv = a1->AsConstantValue().GetValue();
-        if (!kv.IsNull() && !kv.IsUnsigned()) {
-          if ((kv.type == ValueType::kDouble && kv.value.double_value == 0.0) ||
-              (kv.type == ValueType::kInt64 && kv.value.int_value == 0)) {
-            zero_ok = true;
-          }
-        }
-      }
+      const Expression a0 = unwrap_double_cast(call.Args()[0], nullptr);
+      const Expression a1 = unwrap_double_cast(call.Args()[1], nullptr);
+      const bool zero_ok = a1 && a1->Type() == TypeTag::kConstantValue &&
+                           IsZeroNumber(a1->AsConstantValue().GetValue());
       if (zero_ok && a0 && a0->Type() == TypeTag::kBinaryExp &&
           a0->AsBinaryExpression().Op() == BinaryOperation::kMultiply) {
         const BinaryExpression& mb = a0->AsBinaryExpression();
-        bool saw_left_cast = false;
-        bool saw_right_cast = false;
-        const Expression& ml = unwrap_double_cast(mb.Left(), &saw_left_cast);
-        const Expression& mr = unwrap_double_cast(mb.Right(), &saw_right_cast);
-        if (ml && ml->Type() == TypeTag::kColumnValue && mr &&
-            mr->Type() == TypeTag::kColumnValue) {
-          const auto off0 =
-              LocalColumnOffset(*schema, ml->AsColumnValue().GetColumnName());
-          const auto off1 =
-              LocalColumnOffset(*schema, mr->AsColumnValue().GetColumnName());
-          if (off0.has_value() && off1.has_value()) {
-            const Column& c0 = schema->GetColumn(*off0);
-            const Column& c1 = schema->GetColumn(*off1);
-            const bool t0_ok =
-                !c0.IsUnsigned() && (c0.Type() == ValueType::kDouble ||
-                                     c0.Type() == ValueType::kInt64);
-            const bool t1_ok =
-                !c1.IsUnsigned() && (c1.Type() == ValueType::kDouble ||
-                                     c1.Type() == ValueType::kInt64);
-            const bool is_double_mul = c0.Type() == ValueType::kDouble ||
-                                       c1.Type() == ValueType::kDouble ||
-                                       saw_left_cast || saw_right_cast;
-            if (t0_ok && t1_ok && is_double_mul) {
-              shape.coalesce_mul_col0 = static_cast<int32_t>(*off0);
-              shape.coalesce_mul_col1 = static_cast<int32_t>(*off1);
-            }
+        bool saw_cast = false;
+        const auto off0 =
+            ColumnSlot(*schema, unwrap_double_cast(mb.Left(), &saw_cast));
+        const auto off1 =
+            ColumnSlot(*schema, unwrap_double_cast(mb.Right(), &saw_cast));
+        if (off0 && off1) {
+          const Column& c0 = schema->GetColumn(*off0);
+          const Column& c1 = schema->GetColumn(*off1);
+          if (IsSignedNumber(c0.Type(), c0.IsUnsigned()) &&
+              IsSignedNumber(c1.Type(), c1.IsUnsigned()) &&
+              (saw_cast || c0.Type() == ValueType::kDouble ||
+               c1.Type() == ValueType::kDouble)) {
+            shape.coalesce_mul_col0 = static_cast<int32_t>(*off0);
+            shape.coalesce_mul_col1 = static_cast<int32_t>(*off1);
           }
         }
       }
@@ -167,12 +205,10 @@ ProgramShape ClassifyProgram(const BytecodeProgram& program,
       const Value& ev = ce.else_clause_
                             ? ce.else_clause_->AsConstantValue().GetValue()
                             : null_else;
-      const bool else_zero_int = !ev.IsNull() && ev.type == ValueType::kInt64 &&
-                                 !ev.IsUnsigned() && ev.value.int_value == 0;
-      const bool else_zero_double = !ev.IsNull() &&
-                                    ev.type == ValueType::kDouble &&
-                                    ev.value.double_value == 0.0;
-      if (else_zero_int || else_zero_double || ev.IsNull()) {
+      const bool else_zero = IsZeroNumber(ev);
+      const bool else_zero_int = else_zero && ev.type == ValueType::kInt64;
+      const bool else_zero_double = else_zero && ev.type == ValueType::kDouble;
+      if (else_zero || ev.IsNull()) {
         const Expression& cond = ce.when_clauses_[0].first;
         const Expression& val = ce.when_clauses_[0].second;
         ProgramShape::CaseCondKind ck = ProgramShape::CaseCondKind::kNone;
@@ -182,82 +218,80 @@ ProgramShape ClassifyProgram(const BytecodeProgram& program,
         std::string_view cstr1;
         if (cond && cond->Type() == TypeTag::kBinaryExp) {
           const BinaryExpression& cb = cond->AsBinaryExpression();
-          if (cb.Op() == BinaryOperation::kEquals && cb.Left() && cb.Right() &&
-              cb.Left()->Type() == TypeTag::kColumnValue &&
-              cb.Right()->Type() == TypeTag::kConstantValue) {
-            const auto off = LocalColumnOffset(
-                *schema, cb.Left()->AsColumnValue().GetColumnName());
-            const Value& cv = cb.Right()->AsConstantValue().GetValue();
-            if (off.has_value() && !cv.IsNull()) {
-              const Column& sc = schema->GetColumn(*off);
-              if (sc.Type() == ValueType::kInt64 && !sc.IsUnsigned() &&
-                  cv.type == ValueType::kInt64 && !cv.IsUnsigned()) {
-                ck = ProgramShape::CaseCondKind::kColEqInt;
-                ccol = static_cast<int32_t>(*off);
-                cint = cv.value.int_value;
-              } else if (sc.Type() == ValueType::kVarChar &&
-                         cv.type == ValueType::kVarChar &&
-                         cv.Collation() == 0 && !cv.IsCaseInsensitive()) {
-                ck = ProgramShape::CaseCondKind::kColEqStr;
-                ccol = static_cast<int32_t>(*off);
-                cstr0 = cv.value.varchar_value;
-              }
+          const auto plain_str = [](const Value& v) {
+            return !v.IsNull() && v.type == ValueType::kVarChar &&
+                   v.Collation() == 0 && !v.IsCaseInsensitive();
+          };
+          const auto match_col_const = [&](const Expression& e,
+                                           BinaryOperation want_op)
+              -> std::optional<std::pair<size_t, const Value*>> {
+            if (!e || e->Type() != TypeTag::kBinaryExp) {
+              return std::nullopt;
             }
-          } else if (cb.Op() == BinaryOperation::kLike && cb.Left() &&
-                     cb.Right() && cb.Left()->Type() == TypeTag::kColumnValue &&
-                     cb.Right()->Type() == TypeTag::kConstantValue) {
-            const auto off = LocalColumnOffset(
-                *schema, cb.Left()->AsColumnValue().GetColumnName());
-            const Value& cv = cb.Right()->AsConstantValue().GetValue();
-            if (off.has_value() &&
-                schema->GetColumn(*off).Type() == ValueType::kVarChar &&
-                !cv.IsNull() && cv.type == ValueType::kVarChar &&
-                cv.Collation() == 0 && !cv.IsCaseInsensitive()) {
-              const std::string_view pat = cv.value.varchar_value;
+            const BinaryExpression& bin = e->AsBinaryExpression();
+            if (bin.Op() != want_op || !bin.Left() || !bin.Right()) {
+              return std::nullopt;
+            }
+            const bool swapped =
+                (want_op == BinaryOperation::kEquals ||
+                 want_op == BinaryOperation::kNotEquals) &&
+                bin.Left()->Type() == TypeTag::kConstantValue &&
+                bin.Right()->Type() == TypeTag::kColumnValue;
+            const auto off =
+                ColumnSlot(*schema, swapped ? bin.Right() : bin.Left());
+            const Expression& cst_e = swapped ? bin.Left() : bin.Right();
+            if (!off || cst_e->Type() != TypeTag::kConstantValue) {
+              return std::nullopt;
+            }
+            const Value& v = cst_e->AsConstantValue().GetValue();
+            if (v.IsNull()) {
+              return std::nullopt;
+            }
+            return std::pair{*off, &v};
+          };
+          if (const auto m = match_col_const(cond, BinaryOperation::kEquals)) {
+            const Column& sc = schema->GetColumn(m->first);
+            if (sc.Type() == ValueType::kInt64 && !sc.IsUnsigned() &&
+                m->second->type == ValueType::kInt64 &&
+                !m->second->IsUnsigned()) {
+              ck = ProgramShape::CaseCondKind::kColEqInt;
+              ccol = static_cast<int32_t>(m->first);
+              cint = m->second->value.int_value;
+            } else if (sc.Type() == ValueType::kVarChar &&
+                       plain_str(*m->second)) {
+              ck = ProgramShape::CaseCondKind::kColEqStr;
+              ccol = static_cast<int32_t>(m->first);
+              cstr0 = m->second->value.varchar_value;
+            }
+          } else if (const auto mlike =
+                         match_col_const(cond, BinaryOperation::kLike)) {
+            if (schema->GetColumn(mlike->first).Type() == ValueType::kVarChar &&
+                plain_str(*mlike->second)) {
+              const std::string_view pat = mlike->second->value.varchar_value;
               if (pat.size() >= 2 && pat.back() == '%' &&
                   pat.substr(0, pat.size() - 1).find_first_of("%_") ==
                       std::string_view::npos) {
                 ck = ProgramShape::CaseCondKind::kColLikePrefix;
-                ccol = static_cast<int32_t>(*off);
+                ccol = static_cast<int32_t>(mlike->first);
                 cstr0 = pat.substr(0, pat.size() - 1);
               }
             }
-          } else if ((cb.Op() == BinaryOperation::kOr ||
-                      cb.Op() == BinaryOperation::kAnd) &&
-                     cb.Left() && cb.Right() &&
-                     cb.Left()->Type() == TypeTag::kBinaryExp &&
-                     cb.Right()->Type() == TypeTag::kBinaryExp) {
-            const BinaryExpression& b0 = cb.Left()->AsBinaryExpression();
-            const BinaryExpression& b1 = cb.Right()->AsBinaryExpression();
-            const BinaryOperation exp_op = (cb.Op() == BinaryOperation::kOr)
+          } else if (cb.Op() == BinaryOperation::kOr ||
+                     cb.Op() == BinaryOperation::kAnd) {
+            const BinaryOperation exp_op = cb.Op() == BinaryOperation::kOr
                                                ? BinaryOperation::kEquals
                                                : BinaryOperation::kNotEquals;
-            if (b0.Op() == exp_op && b1.Op() == exp_op && b0.Left() &&
-                b0.Right() && b1.Left() && b1.Right() &&
-                b0.Left()->Type() == TypeTag::kColumnValue &&
-                b0.Right()->Type() == TypeTag::kConstantValue &&
-                b1.Left()->Type() == TypeTag::kColumnValue &&
-                b1.Right()->Type() == TypeTag::kConstantValue) {
-              const auto off0 = LocalColumnOffset(
-                  *schema, b0.Left()->AsColumnValue().GetColumnName());
-              const auto off1 = LocalColumnOffset(
-                  *schema, b1.Left()->AsColumnValue().GetColumnName());
-              const Value& v0 = b0.Right()->AsConstantValue().GetValue();
-              const Value& v1 = b1.Right()->AsConstantValue().GetValue();
-              if (off0.has_value() && off1.has_value() && *off0 == *off1 &&
-                  schema->GetColumn(*off0).Type() == ValueType::kVarChar &&
-                  !v0.IsNull() && !v1.IsNull() &&
-                  v0.type == ValueType::kVarChar &&
-                  v1.type == ValueType::kVarChar && v0.Collation() == 0 &&
-                  v1.Collation() == 0 && !v0.IsCaseInsensitive() &&
-                  !v1.IsCaseInsensitive()) {
-                ck = (cb.Op() == BinaryOperation::kOr)
-                         ? ProgramShape::CaseCondKind::kColEq2StrOr
-                         : ProgramShape::CaseCondKind::kColNe2StrAnd;
-                ccol = static_cast<int32_t>(*off0);
-                cstr0 = v0.value.varchar_value;
-                cstr1 = v1.value.varchar_value;
-              }
+            const auto m0 = match_col_const(cb.Left(), exp_op);
+            const auto m1 = match_col_const(cb.Right(), exp_op);
+            if (m0 && m1 && m0->first == m1->first &&
+                schema->GetColumn(m0->first).Type() == ValueType::kVarChar &&
+                plain_str(*m0->second) && plain_str(*m1->second)) {
+              ck = cb.Op() == BinaryOperation::kOr
+                       ? ProgramShape::CaseCondKind::kColEq2StrOr
+                       : ProgramShape::CaseCondKind::kColNe2StrAnd;
+              ccol = static_cast<int32_t>(m0->first);
+              cstr0 = m0->second->value.varchar_value;
+              cstr1 = m1->second->value.varchar_value;
             }
           }
         }
@@ -286,7 +320,7 @@ ProgramShape ClassifyProgram(const BytecodeProgram& program,
                           comparison.Right()->AsConstantValue().GetValue())
                     : TryDecideConstantConjunct(comparison.Right());
             const bool is_date_cmp =
-                constant.has_value() && constant->type == ValueType::kDate;
+                constant && constant->type == ValueType::kDate;
             if (!constant ||
                 (!is_date_cmp && (constant->type != ValueType::kInt64 ||
                                   constant->IsUnsigned()))) {
@@ -304,23 +338,14 @@ ProgramShape ClassifyProgram(const BytecodeProgram& program,
               lhs = lhs->AsBinaryExpression().Left();
             }
             const auto column = [&](const Expression& e) -> int32_t {
-              if (!e || e->Type() != TypeTag::kColumnValue) {
-                return -1;
-              }
-              auto offset = LocalColumnOffset(
-                  *schema, e->AsColumnValue().GetColumnName());
-              if (!offset) {
-                return -1;
-              }
+              const auto offset = ColumnSlot(*schema, e);
+              if (!offset) return -1;
               const Column& sc = schema->GetColumn(*offset);
-              if (is_date_cmp) {
-                if (sc.Type() != ValueType::kDate) {
-                  return -1;
-                }
-              } else if (sc.Type() != ValueType::kInt64 || sc.IsUnsigned()) {
-                return -1;
-              }
-              return static_cast<int32_t>(*offset);
+              return (is_date_cmp ? sc.Type() == ValueType::kDate
+                                  : (sc.Type() == ValueType::kInt64 &&
+                                     !sc.IsUnsigned()))
+                         ? static_cast<int32_t>(*offset)
+                         : -1;
             };
             const int32_t left_col = column(lhs);
             const int32_t right_col = column(rhs);
@@ -353,71 +378,34 @@ ProgramShape ClassifyProgram(const BytecodeProgram& program,
                 !tv.IsUnsigned() && tv.value.int_value == 1) {
               vk = ProgramShape::CaseValKind::kIntConst1;
             }
-          } else if (val->Type() == TypeTag::kColumnValue) {
-            const auto voff = LocalColumnOffset(
-                *schema, val->AsColumnValue().GetColumnName());
-            if (voff.has_value()) {
-              const Column& vc = schema->GetColumn(*voff);
-              if (vc.Type() == ValueType::kDouble) {
-                vk = ProgramShape::CaseValKind::kDirectDoubleCol;
-                vcol0 = static_cast<int32_t>(*voff);
-              } else if ((else_zero_int || ev.IsNull()) &&
-                         vc.Type() == ValueType::kInt64 && !vc.IsUnsigned()) {
-                vk = ProgramShape::CaseValKind::kDirectInt64Col;
-                vcol0 = static_cast<int32_t>(*voff);
-              }
+          } else if (const auto voff = ColumnSlot(*schema, val)) {
+            const Column& vc = schema->GetColumn(*voff);
+            if (vc.Type() == ValueType::kDouble ||
+                (else_zero_double && vc.Type() == ValueType::kInt64 &&
+                 !vc.IsUnsigned())) {
+              vk = ProgramShape::CaseValKind::kDirectDoubleCol;
+              vcol0 = static_cast<int32_t>(*voff);
+            } else if ((else_zero_int || ev.IsNull()) &&
+                       vc.Type() == ValueType::kInt64 && !vc.IsUnsigned()) {
+              vk = ProgramShape::CaseValKind::kDirectInt64Col;
+              vcol0 = static_cast<int32_t>(*voff);
             }
-          } else if (val->Type() == TypeTag::kBinaryExp) {
-            std::optional<BytecodeProgram> vprog =
-                BytecodeCompiler::CompileRowCached(
-                    val, *schema, BytecodeCompiler::Context::kValue);
-            if (vprog.has_value()) {
+          } else if (val->Type() == TypeTag::kBinaryExp ||
+                     val->Type() == TypeTag::kCastExp ||
+                     val->Type() == TypeTag::kUnaryExp ||
+                     val->Type() == TypeTag::kConstantValue) {
+            if (auto vprog = BytecodeCompiler::CompileRowCached(
+                    val, *schema, BytecodeCompiler::Context::kValue)) {
               const ProgramShape vs = ClassifyProgram(*vprog);
               if (vs.mul_one_minus_col0 >= 0) {
                 vk = ProgramShape::CaseValKind::kMulOneMinus;
                 vcol0 = vs.mul_one_minus_col0;
                 vcol1 = vs.mul_one_minus_col1;
                 vconst = vs.mul_one_minus_const;
-              } else if (vprog->ResultType() == ValueType::kDouble) {
-                size_t d_depth = 0;
-                bool d_ok = true;
-                for (const auto& inst : vprog->Instructions()) {
-                  if (inst.opcode == BytecodeOp::kLoadColumn) {
-                    if (inst.operand < schema->ColumnCount()) {
-                      const Column& col = schema->GetColumn(inst.operand);
-                      d_ok = d_ok && (col.Type() == ValueType::kDouble ||
-                                      (col.Type() == ValueType::kInt64 &&
-                                       !col.IsUnsigned()));
-                    } else {
-                      d_ok = false;
-                    }
-                    ++d_depth;
-                  } else if (inst.opcode == BytecodeOp::kLoadConstant) {
-                    const Value& kv = vprog->Constants()[inst.operand];
-                    d_ok = d_ok && !kv.IsNull() && !kv.IsUnsigned() &&
-                           (kv.type == ValueType::kDouble ||
-                            kv.type == ValueType::kInt64);
-                    ++d_depth;
-                  } else if (inst.opcode == BytecodeOp::kBinaryDouble &&
-                             d_depth >= 2 &&
-                             (inst.binary == BinaryOperation::kAdd ||
-                              inst.binary == BinaryOperation::kSubtract ||
-                              inst.binary == BinaryOperation::kMultiply ||
-                              inst.binary == BinaryOperation::kDivide)) {
-                    --d_depth;
-                  } else {
-                    d_ok = false;
-                  }
-                  if (!d_ok || d_depth > 16) {
-                    d_ok = false;
-                    break;
-                  }
-                }
-                if (d_ok && d_depth == 1) {
-                  vk = ProgramShape::CaseValKind::kDoubleArith;
-                  vprog_shared =
-                      std::make_shared<BytecodeProgram>(std::move(*vprog));
-                }
+              } else if (IsDoubleArithBytecode(*vprog, *schema)) {
+                vk = ProgramShape::CaseValKind::kDoubleArith;
+                vprog_shared =
+                    std::make_shared<BytecodeProgram>(std::move(*vprog));
               }
             }
           }
@@ -569,9 +557,13 @@ StatusOr<std::optional<Relation>> TryNullSignatureFullAggregate(
   };
   for (size_t i = 0; i < fusion.aggregates.size(); ++i) {
     const auto* aggregate = fusion.aggregates[i];
-    if ((aggregate->GetType() != AggregationType::kSum &&
-         aggregate->GetType() != AggregationType::kCount) ||
-        aggregate->Distinct() ||
+    if (aggregate->GetType() != AggregationType::kSum &&
+        aggregate->GetType() != AggregationType::kCount &&
+        aggregate->GetType() != AggregationType::kAnyValue) {
+      return std::optional<Relation>{};
+    }
+    if (aggregate->Distinct() || aggregate->WhereFilter() ||
+        aggregate->NeedsGroupContext() ||
         (!fusion.count_star[i] &&
          !null_expression(null_expression, aggregate->Child()))) {
       return std::optional<Relation>{};
@@ -636,7 +628,9 @@ StatusOr<std::optional<Relation>> TryNullSignatureFullAggregate(
   for (size_t i = 0; i < fusion.aggregates.size(); ++i) {
     const auto* aggregate = fusion.aggregates[i];
     const bool is_count = aggregate->GetType() == AggregationType::kCount;
+    const bool is_any = aggregate->GetType() == AggregationType::kAnyValue;
     int64_t sum = 0;
+    Value any_val;
     bool any = false;
     for (size_t mask = 0; mask < signature_count; ++mask) {
       if (counts[mask] == 0) {
@@ -646,28 +640,32 @@ StatusOr<std::optional<Relation>> TryNullSignatureFullAggregate(
         representative.values_[null_columns[c]] =
             (mask & (size_t{1} << c)) != 0 ? Value() : Value(1);
       }
-      Value value(1);
-      if (!fusion.count_star[i]) {
-        ASSIGN_OR_RETURN(
-            Value, evaluated,
-            TryEvaluate(aggregate->Child(), scope, nullptr, context, ctes));
-        value = std::move(evaluated);
+      ASSIGN_OR_RETURN(
+          Value, value,
+          fusion.count_star[i]
+              ? StatusOr<Value>(Value(1))
+              : TryEvaluate(aggregate->Child(), scope, nullptr, context, ctes));
+      if (!value.IsNull() && is_any) {
+        if (!any) {
+          any_val = std::move(value);
+          any = true;
+        }
+      } else if (!value.IsNull()) {
+        const int64_t contribution = is_count ? 1 : value.value.int_value;
+        int64_t increment = 0;
+        if (counts[mask] > static_cast<uint64_t>(INT64_MAX) ||
+            __builtin_mul_overflow(
+                contribution, static_cast<int64_t>(counts[mask]), &increment) ||
+            __builtin_add_overflow(sum, increment, &sum)) {
+          return StatusError(StatusCode::kIsInfinity,
+                             "integer overflow in aggregate");
+        }
+        any = true;
       }
-      if (value.IsNull()) {
-        continue;
-      }
-      const int64_t contribution = is_count ? 1 : value.value.int_value;
-      int64_t increment = 0;
-      if (counts[mask] > static_cast<uint64_t>(INT64_MAX) ||
-          __builtin_mul_overflow(
-              contribution, static_cast<int64_t>(counts[mask]), &increment) ||
-          __builtin_add_overflow(sum, increment, &sum)) {
-        return StatusError(StatusCode::kIsInfinity,
-                           "integer overflow in aggregate");
-      }
-      any = true;
     }
-    finished.emplace(aggregate, any || is_count ? Value(sum) : Value());
+    finished.emplace(aggregate, is_any
+                                    ? (any ? std::move(any_val) : Value())
+                                    : (any || is_count ? Value(sum) : Value()));
   }
   Row output;
   std::vector<Column> columns;

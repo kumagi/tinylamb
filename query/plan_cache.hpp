@@ -827,14 +827,111 @@ CloneSelectShapeForExecution(
 // column read may also use the global cache; replay requires exact parameters.
 extern thread_local std::unordered_map<std::string, CompiledPlanPtr>
     thread_compiled_plans;
-extern thread_local std::unordered_set<std::string>
-    thread_volatile_specialized_plans;
+class VolatileFingerprintLru;
 inline constexpr size_t kThreadCompiledPlanCapacity = 256;
 inline constexpr size_t kSessionCompiledPlanMaxBytes = size_t{16} << 20;
 inline constexpr size_t kVolatileFingerprintCapacity = 1024;
-inline thread_local bool thread_volatile_fingerprints_saturated = false;
 
 namespace plan_cache_detail {
+
+// Bounded O(1) LRU set of fingerprints whose compilation folded session-local
+// data (`SQL-04`): once capacity hits `kVolatileFingerprintCapacity`, evicting
+// the least-recently-used entry instead of setting a session-wide saturation
+// kill-switch keeps compiled-plan reuse healthy across unrelated queries.
+class VolatileFingerprintLru {
+ public:
+  VolatileFingerprintLru() = default;
+  VolatileFingerprintLru(const VolatileFingerprintLru& other)
+      : lru_(other.lru_) {
+    RebuildIndex();
+  }
+  VolatileFingerprintLru& operator=(const VolatileFingerprintLru& other) {
+    if (this != &other) {
+      index_.clear();
+      lru_ = other.lru_;
+      RebuildIndex();
+    }
+    return *this;
+  }
+  VolatileFingerprintLru(VolatileFingerprintLru&& other) noexcept
+      : lru_(std::move(other.lru_)), index_(std::move(other.index_)) {}
+  VolatileFingerprintLru& operator=(VolatileFingerprintLru&& other) noexcept {
+    if (this != &other) {
+      lru_ = std::move(other.lru_);
+      index_ = std::move(other.index_);
+    }
+    return *this;
+  }
+
+  [[nodiscard]] bool TouchAndContains(std::string_view fingerprint) noexcept {
+    const auto it = index_.find(fingerprint);
+    if (it == index_.end()) {
+      return false;
+    }
+    lru_.splice(lru_.begin(), lru_, it->second);
+    return true;
+  }
+
+  bool InsertBounded(const std::string& fingerprint, size_t capacity) {
+    if (capacity == 0) {
+      return false;
+    }
+    if (const auto it = index_.find(fingerprint); it != index_.end()) {
+      lru_.splice(lru_.begin(), lru_, it->second);
+      return false;
+    }
+    while (lru_.size() >= capacity) {
+      const auto victim = std::prev(lru_.end());
+      index_.erase(std::string_view(*victim));
+      lru_.erase(victim);
+    }
+    lru_.push_front(fingerprint);
+    const auto head = lru_.begin();
+    try {
+      index_.emplace(std::string_view(*head), head);
+    } catch (...) {
+      lru_.pop_front();
+      throw;
+    }
+    return true;
+  }
+
+  bool Erase(std::string_view fingerprint) noexcept {
+    const auto it = index_.find(fingerprint);
+    if (it == index_.end()) {
+      return false;
+    }
+    const auto node = it->second;
+    index_.erase(it);
+    lru_.erase(node);
+    return true;
+  }
+
+  void Clear() noexcept {
+    index_.clear();
+    lru_.clear();
+  }
+
+  [[nodiscard]] bool empty() const noexcept { return lru_.empty(); }
+  [[nodiscard]] size_t size() const noexcept { return lru_.size(); }
+  [[nodiscard]] bool contains(std::string_view fp) const noexcept {
+    return index_.contains(fp);
+  }
+  void clear() noexcept { Clear(); }
+  size_t erase(std::string_view fp) noexcept { return Erase(fp) ? 1U : 0U; }
+
+ private:
+  void RebuildIndex() {
+    index_.clear();
+    index_.reserve(lru_.size());
+    for (auto it = lru_.begin(); it != lru_.end(); ++it) {
+      index_.emplace(std::string_view(*it), it);
+    }
+  }
+
+  std::list<std::string> lru_;
+  std::unordered_map<std::string_view, std::list<std::string>::iterator> index_;
+};
 
 struct SessionLruEntry {
   std::string key;
@@ -958,6 +1055,8 @@ struct SessionPlanLruState {
 
 inline thread_local plan_cache_detail::SessionPlanLruState
     thread_compiled_plans_lru;
+inline thread_local plan_cache_detail::VolatileFingerprintLru
+    thread_volatile_specialized_plans;
 
 // A migrating SQL session exclusively owns its mutable parameter slots.
 // The scheduler must allow at most one active scope per session; unrelated
@@ -965,8 +1064,7 @@ inline thread_local plan_cache_detail::SessionPlanLruState
 struct PreparedPlanSessionCache {
   std::unordered_map<std::string, CompiledPlanPtr> plans;
   plan_cache_detail::SessionPlanLruState lru_state;
-  std::unordered_set<std::string> volatile_fingerprints;
-  bool volatile_fingerprints_saturated = false;
+  plan_cache_detail::VolatileFingerprintLru volatile_fingerprints;
 
   [[nodiscard]] size_t CachedBytes() const noexcept {
     return plans.empty() ? 0 : lru_state.cached_bytes;
@@ -1031,12 +1129,6 @@ inline auto& CurrentVolatileFingerprints() {
              : thread_volatile_specialized_plans;
 }
 
-inline bool& CurrentVolatileFingerprintsSaturated() {
-  return active_plan_session != nullptr
-             ? active_plan_session->volatile_fingerprints_saturated
-             : thread_volatile_fingerprints_saturated;
-}
-
 // A reused SELECT is planned again when a later execution is slower than
 // 50ms and more than 8x the first replay. Point lookups stay cached. A plan
 // that becomes pathologically slow for a new literal is dropped.
@@ -1060,36 +1152,21 @@ inline bool SelectReuseExceededThreshold(uint64_t elapsed_ns,
 }
 
 inline bool IsVolatileSpecializedPlan(const std::string& fingerprint) {
-  return CurrentVolatileFingerprintsSaturated() ||
-         CurrentVolatileFingerprints().contains(fingerprint);
+  return CurrentVolatileFingerprints().TouchAndContains(fingerprint);
 }
 
-// Prepends a fingerprint to the volatile set for the duration of one
+// Prepends a fingerprint to the bounded volatile LRU for the duration of one
 // statement compile (used by the DML subquery fold path), returning true
 // when the entry was freshly added so the caller can demote it later.
 inline bool MarkFingerprintVolatile(const std::string& fingerprint) {
-  if (CurrentVolatileFingerprintsSaturated()) {
-    return false;
-  }
-  auto& fingerprints = CurrentVolatileFingerprints();
-  if (fingerprints.contains(fingerprint)) {
-    return false;
-  }
-  if (fingerprints.size() >= kVolatileFingerprintCapacity) {
-    // Forgetting one mark could resurrect a stale globally cached DML fold.
-    // Saturation therefore disables compiled-plan reuse for this session.
-    // The flag costs constant space and survives every temporary demotion.
-    CurrentVolatileFingerprintsSaturated() = true;
-    fingerprints.clear();
-    return false;
-  }
-  return fingerprints.insert(fingerprint).second;
+  return CurrentVolatileFingerprints().InsertBounded(
+      fingerprint, kVolatileFingerprintCapacity);
 }
 
 inline void DemoteVolatileFingerprint(const std::string& fingerprint,
                                       bool was_fresh) {
   if (was_fresh) {
-    CurrentVolatileFingerprints().erase(fingerprint);
+    CurrentVolatileFingerprints().Erase(fingerprint);
   }
 }
 
@@ -1218,22 +1295,46 @@ template <typename... Args>
       v != nullptr && std::string_view(v) == "0") {
     bits |= uint64_t{1} << 26U;
   }
-  const auto env_truthy = [](const char* name) noexcept {
-    const char* v = ::tinylamb::platform::GetEnv(name);
-    return v != nullptr && v[0] != '\0' && std::string_view(v) != "0" &&
-           std::string_view(v) != "false";
-  };
-  if (env_truthy("TINYLAMB_ENABLE_PER_SPLIT_PLAN")) {
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_ENABLE_PER_SPLIT_PLAN")) {
     bits |= uint64_t{1} << 27U;
   }
-  if (env_truthy("TINYLAMB_DISABLE_PER_SPLIT_PLAN")) {
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_PER_SPLIT_PLAN")) {
     bits |= uint64_t{1} << 28U;
   }
-  if (env_truthy("TINYLAMB_DISABLE_SPLIT_JOIN")) {
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_SPLIT_JOIN")) {
     bits |= uint64_t{1} << 29U;
   }
-  if (env_truthy("TINYLAMB_DISABLE_LPBOUND")) {
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_LPBOUND")) {
     bits |= uint64_t{1} << 30U;
+  }
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_ENABLE_SPLIT_JOIN")) {
+    bits |= uint64_t{1} << 31U;
+  }
+  if (const char* v =
+          ::tinylamb::platform::GetEnv("TINYLAMB_SCALAR_FN_CASCADES");
+      v != nullptr && std::string_view(v) == "1") {
+    bits |= uint64_t{1} << 32U;
+  }
+  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_EAGER_CTE_COST_GUARD") !=
+      nullptr) {
+    bits |= uint64_t{1} << 33U;
+  }
+  if (env_on("TINYLAMB_DISABLE_GROUPED_PIPELINE")) {
+    bits |= uint64_t{1} << 34U;
+  }
+  if (env_on("TINYLAMB_ENABLE_GROUPED_PIPELINE")) {
+    bits |= uint64_t{1} << 35U;
+  }
+  if (const char* v = ::tinylamb::platform::GetEnv("TINYLAMB_GROUPED_ROUTE");
+      v != nullptr && v[0] != '\0') {
+    const std::string_view route(v);
+    if (route == "cascades") {
+      bits |= uint64_t{1} << 36U;
+    } else if (route == "relational") {
+      bits |= uint64_t{1} << 37U;
+    } else {
+      bits |= (uint64_t{1} << 36U) | (uint64_t{1} << 37U);
+    }
   }
   return bits;
 }

@@ -16,8 +16,11 @@
 
 namespace tinylamb {
 
-TEST(SqlDiffOracleFuzzer, TqsBitmapAgreesAndRoundTrips) {
-  for (uint32_t seed = 0; seed < 16; ++seed) {
+class SqlDiffOracleTqsTest : public ::testing::TestWithParam<uint32_t> {};
+
+TEST_P(SqlDiffOracleTqsTest, TqsBitmapAgreesAndRoundTrips) {
+  const uint32_t start = GetParam();
+  for (uint32_t seed = start; seed < start + 4; ++seed) {
     std::mt19937 rng(seed);
     DiffOracleStats stats;
     DiffOracleTrace trace;
@@ -34,6 +37,12 @@ TEST(SqlDiffOracleFuzzer, TqsBitmapAgreesAndRoundTrips) {
     EXPECT_EQ(parsed_seed, seed);
     EXPECT_EQ(parsed, trace);
   }
+}
+
+INSTANTIATE_TEST_SUITE_P(SeedShards, SqlDiffOracleTqsTest,
+                         ::testing::Range(0U, 16U, 4U));
+
+TEST(SqlDiffOracleFuzzer, TqsTamperedTraceDetectsMismatch) {
   // Keep the generated regression trace deterministic.
   // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp)
   std::mt19937 rng(3);
@@ -44,9 +53,12 @@ TEST(SqlDiffOracleFuzzer, TqsBitmapAgreesAndRoundTrips) {
   EXPECT_NE(mismatch.find("[TQS MISMATCH]"), std::string::npos) << mismatch;
 }
 
-TEST(SqlDiffOracleFuzzer, SubsetAndExpressionRewriteHold) {
+class SqlDiffOracleSubsetTest : public ::testing::TestWithParam<uint32_t> {};
+
+TEST_P(SqlDiffOracleSubsetTest, SubsetAndExpressionRewriteHold) {
+  const uint32_t start = GetParam();
   int checks = 0;
-  for (uint32_t seed = 0; seed < 24; ++seed) {
+  for (uint32_t seed = start; seed < start + 3; ++seed) {
     std::mt19937 rng(seed + 20);
     DiffOracleStats stats;
     DiffOracleTrace trace;
@@ -55,12 +67,18 @@ TEST(SqlDiffOracleFuzzer, SubsetAndExpressionRewriteHold) {
     checks += stats.subset_checks;
     EXPECT_EQ(ReplayDiffOracleTrace(trace), "");
   }
-  EXPECT_GT(checks, 24);
+  EXPECT_GT(checks, 3);
 }
 
-TEST(SqlDiffOracleFuzzer, DqpPathsAgree) {
+INSTANTIATE_TEST_SUITE_P(SeedShards, SqlDiffOracleSubsetTest,
+                         ::testing::Range(0U, 24U, 3U));
+
+class SqlDiffOracleDqpTest : public ::testing::TestWithParam<uint32_t> {};
+
+TEST_P(SqlDiffOracleDqpTest, DqpPathsAgree) {
+  const uint32_t start = GetParam();
   int compared = 0;
-  for (uint32_t seed = 0; seed < 12; ++seed) {
+  for (uint32_t seed = start; seed < start + 3; ++seed) {
     std::mt19937 rng(seed + 100);
     DiffOracleStats stats;
     DiffOracleTrace trace;
@@ -73,10 +91,16 @@ TEST(SqlDiffOracleFuzzer, DqpPathsAgree) {
   EXPECT_GT(compared, 0);
 }
 
-TEST(SqlDiffOracleFuzzer, RadarInstancesAgree) {
+INSTANTIATE_TEST_SUITE_P(SeedShards, SqlDiffOracleDqpTest,
+                         ::testing::Range(0U, 12U, 3U));
+
+class SqlDiffOracleRadarTest : public ::testing::TestWithParam<uint32_t> {};
+
+TEST_P(SqlDiffOracleRadarTest, RadarInstancesAgree) {
+  const uint32_t start = GetParam();
   int compared = 0;
   int skipped = 0;
-  for (uint32_t seed = 0; seed < 12; ++seed) {
+  for (uint32_t seed = start; seed < start + 3; ++seed) {
     std::mt19937 rng(seed + 200);
     DiffOracleStats stats;
     const std::string report = RunRadarIteration(rng, false, &stats, nullptr);
@@ -87,8 +111,11 @@ TEST(SqlDiffOracleFuzzer, RadarInstancesAgree) {
   // Disk-quota pressure makes ScopedDb fail and that arm contributes no
   // query -- a skip, not a disagreement.  Require all four queries only for
   // the seeds that actually ran.
-  EXPECT_EQ(compared, 4 * (12 - skipped));
+  EXPECT_EQ(compared, 4 * (3 - skipped));
 }
+
+INSTANTIATE_TEST_SUITE_P(SeedShards, SqlDiffOracleRadarTest,
+                         ::testing::Range(0U, 12U, 3U));
 
 TEST(SqlDiffOracleFuzzer, ResourcePressureCountsAsSkippedNotAgreed) {
   // A ScopedDb creation failure (disk-quota pressure) runs no query at all.

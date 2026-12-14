@@ -78,9 +78,12 @@ TEST(PipelineP3aTest, FusedSumLowersAndKeepsNullAndErrorSemantics) {
   std::vector<Row> values(65536, Row({Value(1), Value(2)}));
   values.emplace_back(Row({Value(-1), Value(INT64_MAX)}));
   values.emplace_back(Row({Value(1), Value()}));
-  ASSIGN_OR_ASSERT_FAIL(
-      Executor, fused,
-      PipelineLowering::LowerToExecutor(make_plan(std::move(values)), ctx));
+  PipelineLoweringOptions explain_opts;
+  explain_opts.capture_explain = true;
+
+  ASSIGN_OR_ASSERT_FAIL(Executor, fused,
+                        PipelineLowering::LowerToExecutor(
+                            make_plan(std::move(values)), ctx, explain_opts));
   const auto result = DrainExecutor(fused.get());
   ASSERT_TRUE(fused->GetStatus().ok()) << fused->GetStatus();
   ASSERT_EQ(result.size(), 1U);
@@ -88,7 +91,10 @@ TEST(PipelineP3aTest, FusedSumLowersAndKeepsNullAndErrorSemantics) {
   if (kernel) {
     std::ostringstream explain;
     fused->Dump(explain, 0);
-    EXPECT_NE(explain.str().find("FusedFilterProjectSum (jit_batches=1)"),
+    EXPECT_NE(explain.str().find("FusedFilterAgg (jit_batches="),
+              std::string::npos)
+        << explain.str();
+    EXPECT_EQ(explain.str().find("FusedFilterAgg (jit_batches=0,"),
               std::string::npos)
         << explain.str();
   }
@@ -1257,6 +1263,27 @@ TEST(PipelineP3aTest, ParallelBlockingStageStaysSerialForDistinctOnAndLimitOp) {
     EXPECT_EQ(sink->WorkerCount(), 1U);
     EXPECT_EQ(exec.Metrics().effective_dop, 1U);
   }
+}
+
+TEST(PipelineP3aTest, CaptureExplainDefaultsFalseInPipelineLoweringOptions) {
+  const Schema schema("v", {Column("a", ValueType::kInt64)});
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_cap_explain_" + RandomString()));
+  auto ctx = db->BeginReadOnlyContext();
+  auto values =
+      std::make_shared<ValuesPlan>(schema, std::vector<Row>{Row({Value(1)})});
+
+  ASSIGN_OR_ASSERT_FAIL(PipelineGraph, default_graph,
+                        PipelineLowering::Lower(values, ctx));
+  PipelineLoweringOptions enabled_opts;
+  enabled_opts.capture_explain = true;
+  ASSIGN_OR_ASSERT_FAIL(PipelineGraph, enabled_graph,
+                        PipelineLowering::Lower(values, ctx, enabled_opts));
+
+  EXPECT_FALSE(default_graph.capture_explain);
+  EXPECT_TRUE(enabled_graph.capture_explain);
+  EXPECT_EQ(ctx.Abort(), Status::kSuccess);
+  db->DeleteAll();
 }
 
 }  // namespace

@@ -40,6 +40,7 @@
 #include "common/constants.hpp"
 #include "common/exc_shim.hpp"
 #include "common/exception_status.hpp"
+#include "common/hash.hpp"
 #include "common/join_hash.hpp"
 #include "common/join_kind.hpp"
 #include "common/parallel_work.hpp"
@@ -79,9 +80,8 @@ struct ValueKeyEqual {
 
 struct ValuePairHash {
   size_t operator()(const std::pair<Value, Value>& p) const noexcept {
-    const size_t h1 = std::hash<Value>{}(p.first);
-    const size_t h2 = std::hash<Value>{}(p.second);
-    return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6U) + (h1 >> 2U));
+    return HashCombine64(std::hash<Value>{}(p.first),
+                         std::hash<Value>{}(p.second));
   }
 };
 
@@ -205,7 +205,10 @@ bool ContainsUnmatchableNaN(const Value& value) {
          std::isnan(value.value.double_value);
 }
 
-void AppendMemComparableValue(const Value& v, std::string* out) {
+constexpr size_t kMaxJoinKeyDepth = 64;
+
+void AppendMemComparableValue(const Value& v, std::string* out,
+                              size_t depth = 0) {
   switch (v.type) {
     case ValueType::kInt64: {
       const bool negative = !v.IsUnsigned() && v.value.int_value < 0;
@@ -233,12 +236,9 @@ void AppendMemComparableValue(const Value& v, std::string* out) {
       // 'A' and 'a' land in the same hash bucket, matching the OOC sink
       // (ooc_hash_join_sink.cpp) and the = ground truth (P372).
       // T4632: keys without ASCII uppercase fold to themselves -- skip the
-      // copy; other CI keys fold into a thread-local scratch reused across
-      // rows instead of one heap allocation per key per row. `s` is fully
-      // consumed by this call (no recursion into this switch arm), so the
-      // scratch cannot be clobbered while referenced.
+      // copy; other CI keys fold into a local string before encoding.
+      std::string folded;
       if (v.IsCaseInsensitive()) {
-        static thread_local std::string folded;
         const bool has_upper = std::any_of(s.begin(), s.end(), [](char c) {
           const auto uc = static_cast<unsigned char>(c);
           return uc >= 'A' && uc <= 'Z';
@@ -271,7 +271,7 @@ void AppendMemComparableValue(const Value& v, std::string* out) {
     case ValueType::kBytes: {
       const std::string_view s(v.value.varchar_value.data(),
                                v.value.varchar_value.size());
-      out->push_back(static_cast<char>(8));  // kMemcomparableBytes
+      out->push_back(static_cast<char>(v.IsVector() ? 9 : 8));
       if (s.empty()) {
         out->append(9, '\0');
         break;
@@ -312,10 +312,48 @@ void AppendMemComparableValue(const Value& v, std::string* out) {
       out->append(buf.data(), buf.size());
       break;
     }
-    case ValueType::kArray:
-    case ValueType::kStruct:
     case ValueType::kNumeric:
-      out->append(v.EncodeMemcomparableFormat());
+      out->push_back(static_cast<char>(11));
+      v.value.numeric_value.AppendMemcomparable(out);
+      break;
+    case ValueType::kArray: {
+      out->push_back(static_cast<char>(ValueType::kArray));
+      StatusOr<std::string> empty_encoded =
+          Value::Array({}, v.ArrayElementSqlType())
+              .TryEncodeMemcomparableFormat();
+      if (empty_encoded.HasValue()) {
+        out->append(empty_encoded.Value());
+      } else {
+        out->append(v.ArrayElementSqlType());
+        out->push_back('\0');
+      }
+      if (depth < kMaxJoinKeyDepth) {
+        for (const Value& elem : v.ArrayElements()) {
+          if (elem.IsNull()) {
+            out->push_back('\x01');
+            continue;
+          }
+          out->push_back('\x02');
+          AppendMemComparableValue(elem, out, depth + 1);
+        }
+      }
+      out->push_back('\x00');
+      break;
+    }
+    case ValueType::kStruct:
+      out->push_back(static_cast<char>(10));
+      if (depth < kMaxJoinKeyDepth) {
+        for (const auto& [name, field] : v.StructFields()) {
+          (void)name;
+          if (field.IsNull()) {
+            out->push_back('\x01');
+            continue;
+          }
+          out->push_back('\x02');
+          AppendMemComparableValue(field, out, depth + 1);
+        }
+      }
+      out->push_back('\x00');
       break;
     case ValueType::kNull:
       CHECK_MSG(false, "Cannot encode unknown type.");
@@ -491,7 +529,8 @@ struct SideIndex {
 template <typename Container>
 SideIndex BuildSideIndex(const Container& rows, const std::vector<slot_t>& cols,
                          std::optional<ValueType> int_mode,
-                         const std::vector<bool>* null_safe = nullptr) {
+                         const std::vector<bool>* null_safe = nullptr,
+                         Status* error_out = nullptr) {
   SideIndex side;
   // The int64 fast path cannot represent the null-presence marker, so a
   // null-safe key always uses the byte encoding.  `int_mode` is the joint
@@ -504,6 +543,15 @@ SideIndex BuildSideIndex(const Container& rows, const std::vector<slot_t>& cols,
   side.index.Init(side.mode, rows.size());
   std::string scratch;
   for (size_t i = 0; i < rows.size(); ++i) {
+    if ((i & 4095U) == 0) {
+      if (const Status ts = Transaction::CheckThreadStatementTimeout();
+          ts != Status::kSuccess) {
+        if (error_out != nullptr) {
+          *error_out = ts;
+        }
+        return side;
+      }
+    }
     for (const slot_t col : cols) {
       side.has_null_key = side.has_null_key || RowOf(rows[i])[col].IsNull();
     }
@@ -571,7 +619,8 @@ int LookupProbeRow(const SideIndex& side, const Row& row,
 template <typename Container>
 std::optional<PreparedProbeKeys> TryPrepareProbeKeys(
     const Container& rows, const std::vector<slot_t>& cols,
-    std::optional<ValueType> int_mode, const std::vector<bool>* null_safe) {
+    std::optional<ValueType> int_mode, const std::vector<bool>* null_safe,
+    Status* error_out = nullptr) {
   PreparedProbeKeys out;
   ValueType int_type = ValueType::kInt64;
   if (null_safe == nullptr && int_mode.has_value()) {
@@ -594,6 +643,15 @@ std::optional<PreparedProbeKeys> TryPrepareProbeKeys(
   size_t charged_bytes_cap = 0;
   std::string scratch;
   for (size_t i = 0; i < rows.size(); ++i) {
+    if ((i & 4095U) == 0) {
+      if (const Status ts = Transaction::CheckThreadStatementTimeout();
+          ts != Status::kSuccess) {
+        if (error_out != nullptr) {
+          *error_out = ts;
+        }
+        return std::nullopt;
+      }
+    }
     const KeyRef k =
         KeyOf(RowOf(rows[i]), cols, out.mode, int_type, &scratch, null_safe);
     if (k.valid) {
@@ -632,6 +690,135 @@ size_t SumRowBytes(const Container& rows) {
   return total;
 }
 
+template <typename RightCont>
+Status JoinPartitionPairChecked(const std::vector<PositionedRow>& left_part,
+                                const RightCont& right_part,
+                                const std::vector<slot_t>& left_cols,
+                                const std::vector<slot_t>& right_cols,
+                                const std::vector<bool>* null_safe,
+                                std::vector<PositionedRow>* out) {
+  if (left_part.empty() || right_part.empty()) {
+    return Status::kSuccess;
+  }
+  const bool left_builds = SumRowBytes(left_part) < SumRowBytes(right_part);
+  // Partitioned paths re-derive the key domain per pair; the byte encoding
+  // is domain-safe for any input, so no int fast path here.
+  Status build_st = Status::kSuccess;
+  const SideIndex build =
+      left_builds ? BuildSideIndex(left_part, left_cols, std::nullopt,
+                                   null_safe, &build_st)
+                  : BuildSideIndex(right_part, right_cols, std::nullopt,
+                                   null_safe, &build_st);
+  RETURN_IF_FAIL(build_st);
+  const std::vector<slot_t>& probe_cols = left_builds ? right_cols : left_cols;
+  std::string scratch;
+  size_t chain_iter = 0;
+  if (left_builds) {
+    for (size_t probe_index = 0; probe_index < right_part.size();
+         ++probe_index) {
+      if ((probe_index & 4095U) == 0) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
+      PrefetchProbeRow(right_part, probe_index + 8);
+      const auto& probe_row = right_part[probe_index];
+      const KeyRef k = KeyOf(RowOf(probe_row), probe_cols, build.mode,
+                             build.int_type, &scratch, null_safe);
+      if (!k.valid) {
+        continue;
+      }
+      for (size_t e = build.index.Find(k.hash, k.int_key, k.byte_key);
+           e != JoinHashIndex::kNil; e = build.index.ChainNext(e)) {
+        if ((chain_iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        }
+        const PositionedRow& b = left_part[build.index.RowIndex(e)];
+        out->emplace_back(b.first + RowOf(probe_row), b.second);
+      }
+    }
+  } else {
+    for (size_t probe_index = 0; probe_index < left_part.size();
+         ++probe_index) {
+      if ((probe_index & 4095U) == 0) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
+      PrefetchProbeRow(left_part, probe_index + 8);
+      const PositionedRow& probe = left_part[probe_index];
+      const KeyRef k = KeyOf(probe.first, probe_cols, build.mode,
+                             build.int_type, &scratch, null_safe);
+      if (!k.valid) {
+        continue;
+      }
+      for (size_t e = build.index.Find(k.hash, k.int_key, k.byte_key);
+           e != JoinHashIndex::kNil; e = build.index.ChainNext(e)) {
+        if ((chain_iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        }
+        out->emplace_back(
+            probe.first + RowOf(right_part[build.index.RowIndex(e)]),
+            probe.second);
+      }
+    }
+  }
+  return Status::kSuccess;
+}
+
+Status ReadPositionedRowsFromSpill(const SpillFile& file,
+                                   std::vector<PositionedRow>* out) {
+  out->clear();
+  if (file.Empty()) {
+    return Status::kSuccess;
+  }
+  ASSIGN_OR_RETURN(SpillFile::RowReader, reader, file.OpenPositionedReader());
+  Row row;
+  RowPosition pos;
+  bool has_row = false;
+  size_t iter = 0;
+  while (true) {
+    if ((iter++ & 4095U) == 0) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    }
+    RETURN_IF_FAIL(reader.NextPositioned(&row, &pos, &has_row));
+    if (!has_row) {
+      break;
+    }
+    out->emplace_back(std::move(row), pos);
+  }
+  return Status::kSuccess;
+}
+
+template <typename Fn>
+Status ForEachPositionedBatch(SpillFile& file, Fn&& visit) {
+  if (file.Empty()) {
+    return Status::kSuccess;
+  }
+  std::vector<PositionedRow> batch;
+  batch.reserve(kDefaultVectorSize);
+  Status callback_status = Status::kSuccess;
+  size_t row_iter = 0;
+  RETURN_IF_FAIL(file.ForEachPositioned([&](Row& row, RowPosition pos) {
+    if (callback_status != Status::kSuccess) {
+      return;
+    }
+    if ((row_iter++ & 4095U) == 0) {
+      if (const Status ts = Transaction::CheckThreadStatementTimeout();
+          ts != Status::kSuccess) {
+        callback_status = ts;
+        return;
+      }
+    }
+    batch.emplace_back(std::move(row), pos);
+    if (batch.size() == kDefaultVectorSize) {
+      callback_status = visit(batch);
+      batch.clear();
+    }
+  }));
+  RETURN_IF_FAIL(callback_status);
+  if (!batch.empty()) {
+    return visit(batch);
+  }
+  return Status::kSuccess;
+}
+
 }  // namespace
 
 size_t JoinHashIndex::AllocatedBytes() const {
@@ -645,7 +832,13 @@ void JoinHashIndex::SyncCharge() {
   const size_t current = AllocatedBytes();
   const size_t charged = charge_.Bytes();
   if (current > charged) {
-    charge_.Add(current - charged);
+    const size_t delta = current - charged;
+    if (!charge_.TryAdd(delta)) {
+      const size_t remaining = QueryMemoryBudget::Global().Remaining();
+      if (remaining > 0) {
+        (void)charge_.TryAdd(remaining);
+      }
+    }
   } else if (charged > current) {
     charge_.Release(charged - current);
   }
@@ -861,6 +1054,9 @@ struct HashJoin::JoinState {
           return true;
         }
         Flush(cols);
+        if (spill_error != Status::kSuccess) {
+          return false;
+        }
       }
       Status st_sp = Status::kSuccess;
       if (!EncodeJoinKeyInto(row, cols, &spill_key, null_safe)) {
@@ -879,7 +1075,15 @@ struct HashJoin::JoinState {
 
     void Flush(const std::vector<slot_t>& cols) {
       spills.resize(kReactiveSpillPartitions);
+      size_t iter = 0;
       for (const PositionedRow& item : rows) {
+        if ((iter++ & 4095U) == 0) {
+          if (const Status ts = Transaction::CheckThreadStatementTimeout();
+              ts != Status::kSuccess) {
+            spill_error = ts;
+            break;
+          }
+        }
         Status st_sp = Status::kSuccess;
         if (!EncodeJoinKeyInto(item.first, cols, &spill_key, null_safe)) {
           st_sp = spills[0].Append(item.first, item.second);
@@ -898,6 +1102,13 @@ struct HashJoin::JoinState {
       rows.shrink_to_fit();
     }
 
+    Status FinishSpills() {
+      for (SpillFile& part : spills) {
+        RETURN_IF_FAIL(part.FinishWriting());
+      }
+      return Status::kSuccess;
+    }
+
     // D8 (docs/design.md): strategies that cannot partition-join their input
     // (single-row subquery joins) reload every spilled partition instead of
     // silently dropping the spilled remainder.
@@ -906,25 +1117,51 @@ struct HashJoin::JoinState {
         return;
       }
       std::vector<PositionedRow> loaded;
-      loaded.reserve(spills.size());
+      QueryMemoryCharge reload_charge;
       for (SpillFile& file : spills) {
         if (file.Empty()) {
           continue;
         }
-        StatusOr<std::vector<PositionedRow>> file_rows =
-            file.ReadAllPositioned();
-        if (!file_rows.HasValue()) {
-          spill_error = file_rows.GetStatus();
+        StatusOr<SpillFile::RowReader> reader_or = file.OpenPositionedReader();
+        if (!reader_or.HasValue()) {
+          spill_error = reader_or.GetStatus();
           return;
         }
-        for (auto&& item : file_rows.Value()) {
-          loaded.push_back(std::move(item));
+        SpillFile::RowReader reader = reader_or.MoveValue();
+        Row row;
+        RowPosition pos;
+        bool has_row = false;
+        size_t load_iter = 0;
+        while (true) {
+          if ((load_iter++ & 4095U) == 0) {
+            if (const Status ts = Transaction::CheckThreadStatementTimeout();
+                ts != Status::kSuccess) {
+              reload_charge.ReleaseAll();
+              spill_error = ts;
+              return;
+            }
+          }
+          const Status st = reader.NextPositioned(&row, &pos, &has_row);
+          if (st != Status::kSuccess) {
+            reload_charge.ReleaseAll();
+            spill_error = st;
+            return;
+          }
+          if (!has_row) {
+            break;
+          }
+          if (!reload_charge.TryAdd(EstimateRowBytes(row))) {
+            reload_charge.ReleaseAll();
+            spill_error = StatusError(
+                StatusCode::kMemoryLimitExceeded,
+                "HashJoin spilled input reload exceeds query memory budget");
+            return;
+          }
+          loaded.emplace_back(std::move(row), pos);
         }
       }
       spills.clear();
-      for (const PositionedRow& item : loaded) {
-        charge.Add(EstimateRowBytes(item.first));
-      }
+      charge = std::move(reload_charge);
       rows = std::move(loaded);
     }
   };
@@ -955,9 +1192,16 @@ struct HashJoin::JoinState {
   size_t nl_pos = 0;
 
   std::vector<JoinHashIndex> shards;
+  std::optional<SpillFile::RowReader> spill_reader;
   std::vector<PositionedRow> spill_cache;
   std::vector<std::vector<PositionedRow>> stripe_outputs;
   std::vector<std::vector<PositionedRow>> part_outputs;
+  struct OutputSpill {
+    bool active{false};
+    SpillFile file;
+    std::optional<SpillFile::RowReader> reader;
+    bool eof{false};
+  } output_spill;
   std::vector<LinearKey> linear_keys;
   std::string nl_probe_bytes;
   std::string scratch;
@@ -971,6 +1215,12 @@ struct HashJoin::JoinState {
     std::vector<SpillFile> left_spills;
     std::vector<SpillFile> right_spills;
     size_t part_idx = 0;
+    size_t cur_part = 0;
+    std::optional<SpillFile::RowReader> left_reader;
+    bool left_eof = false;
+    std::optional<SpillFile::RowReader> right_reader;
+    std::optional<Row> stashed_right;
+    bool right_eof = true;
     std::vector<PositionedRow> cur_left;
     std::vector<Row> cur_right;
     SideIndex cur_right_index;
@@ -1015,8 +1265,16 @@ struct HashJoin::JoinState {
     const bool apply_filter = !fallback_filters.empty();
     std::string tuple_buf;
     bool stopped = false;
+    size_t row_iter = 0;
     while (!stopped && child->NextBatch(&batch) != 0) {
       for (size_t i = 0; i < batch.Size(); ++i) {
+        if ((row_iter++ & 4095U) == 0) {
+          if (const Status ts = Transaction::CheckThreadStatementTimeout();
+              ts != Status::kSuccess) {
+            side->child_status = ts;
+            return;
+          }
+        }
         Row row = batch.RowAt(i);
         const RowPosition position = batch.PositionAt(i);
         ++side->seen_rows;
@@ -1118,6 +1376,13 @@ struct HashJoin::JoinState {
     }
     if (side->child_status == Status::kSuccess) {
       side->child_status = child->GetStatus();
+    }
+    if (side->child_status == Status::kSuccess &&
+        side->spill_error == Status::kSuccess && side->Spilled()) {
+      if (const Status st_fin = side->FinishSpills();
+          st_fin != Status::kSuccess) {
+        side->spill_error = st_fin;
+      }
     }
     if (filtered.load() != 0) {
       side->filtered_rows += filtered.load();
@@ -1222,7 +1487,21 @@ size_t HashJoin::NextBatch(DataChunk* destination, size_t max_rows) try {
   Row row;
   RowPosition position;
   if (pipelined_) {
-    while (destination->Size() < max_rows && EmitNextMatch(&row, &position)) {
+    size_t emit_iter = 0;
+    while (destination->Size() < max_rows) {
+      if ((emit_iter++ & 4095U) == 0) {
+        if (const Status ts = Transaction::CheckThreadStatementTimeout();
+            ts != Status::kSuccess) {
+          destination->Reset();
+          materialize_failed_ = true;
+          materialize_error_ = ts;
+          FailWith(ts);
+          return 0;
+        }
+      }
+      if (!EmitNextMatch(&row, &position)) {
+        break;
+      }
       if (residual_predicate_) {
         StatusOr<Value> pass =
             residual_predicate_->TryEvaluate(row, residual_schema_);
@@ -1251,7 +1530,63 @@ size_t HashJoin::NextBatch(DataChunk* destination, size_t max_rows) try {
     }
     return destination->Size();
   }
+  if (state_ && state_->output_spill.active) {
+    auto& osp = state_->output_spill;
+    if (osp.eof) {
+      return 0;
+    }
+    if (!osp.reader.has_value()) {
+      StatusOr<SpillFile::RowReader> opened = osp.file.OpenPositionedReader();
+      if (!opened.HasValue()) {
+        destination->Reset();
+        materialize_failed_ = true;
+        materialize_error_ = opened.GetStatus();
+        FailWith(materialize_error_);
+        return 0;
+      }
+      osp.reader = opened.MoveValue();
+    }
+    bool has_row = false;
+    size_t emit_iter = 0;
+    while (destination->Size() < max_rows) {
+      if ((emit_iter++ & 4095U) == 0) {
+        if (const Status ts = Transaction::CheckThreadStatementTimeout();
+            ts != Status::kSuccess) {
+          destination->Reset();
+          materialize_failed_ = true;
+          materialize_error_ = ts;
+          FailWith(ts);
+          return 0;
+        }
+      }
+      const Status st = osp.reader->NextPositioned(&row, &position, &has_row);
+      if (st != Status::kSuccess) {
+        destination->Reset();
+        materialize_failed_ = true;
+        materialize_error_ = st;
+        FailWith(st);
+        return 0;
+      }
+      if (!has_row) {
+        osp.eof = true;
+        break;
+      }
+      destination->Append(std::move(row), position);
+    }
+    return destination->Size();
+  }
+  size_t emit_iter = 0;
   while (output_offset_ < output_.size() && destination->Size() < max_rows) {
+    if ((emit_iter++ & 4095U) == 0) {
+      if (const Status ts = Transaction::CheckThreadStatementTimeout();
+          ts != Status::kSuccess) {
+        destination->Reset();
+        materialize_failed_ = true;
+        materialize_error_ = ts;
+        FailWith(ts);
+        return 0;
+      }
+    }
     destination->Append(output_[output_offset_].first,
                         output_[output_offset_].second);
     ++output_offset_;
@@ -1331,31 +1666,26 @@ Status HashJoin::MaterializeSingle() {
   state_ = std::make_unique<JoinState>();
   JoinState& s = *state_;
   RETURN_IF_FAIL(IntakeBothSides());
-  // D8 (docs/design.md): the single-row (scalar subquery) join cannot stream
-  // partition-by-partition, so reload any spilled input rather than dropping
-  // the spilled rows and returning a wrong (missing) result.
-  s.left.LoadAll();
-  if (s.left.spill_error != Status::kSuccess) {
-    return s.left.spill_error;
-  }
-  s.right.LoadAll();
-  if (s.right.spill_error != Status::kSuccess) {
-    return s.right.spill_error;
-  }
-  // Keep the intake/reload charges until JoinState dies: the rows stay
-  // resident for the whole single-row join below, and releasing the charge
-  // here would let the global budget be over-subscribed mid-join.
-
-  const std::vector<PositionedRow>& left_rows = s.left.rows;
-  const std::vector<PositionedRow>& right_rows = s.right.rows;
-  if (right_width_ == 0 && !right_rows.empty()) {
-    right_width_ = right_rows.front().first.Count();
-  }
-  if (right_width_ == 0 && right_rows.empty() && !left_rows.empty()) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "SingleJoin requires the empty right input width");
-  }
-  std::string scratch;
+  auto append_output = [&](Row row, RowPosition pos) -> Status {
+    if (s.output_spill.active) {
+      return s.output_spill.file.Append(row, pos);
+    }
+    if (output_charge_.TryAdd(EstimateRowBytes(row))) {
+      output_.emplace_back(std::move(row), pos);
+      return Status::kSuccess;
+    }
+    s.output_spill.active = true;
+    size_t flush_iter = 0;
+    for (const PositionedRow& item : output_) {
+      if ((flush_iter++ & 4095U) == 0) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
+      RETURN_IF_FAIL(s.output_spill.file.Append(item.first, item.second));
+    }
+    decltype(output_){}.swap(output_);
+    output_charge_.ReleaseAll();
+    return s.output_spill.file.Append(row, pos);
+  };
   Row combined_scratch;
   const auto pair_passes = [&](const PositionedRow& left,
                                const PositionedRow& right) -> StatusOr<bool> {
@@ -1378,26 +1708,208 @@ Status HashJoin::MaterializeSingle() {
     }
     return !value.Value().IsNull() && value.Value().Truthy();
   };
+  std::string scratch;
+
+  if (s.left.Spilled() || s.right.Spilled()) {
+    if (right_width_ == 0 && !s.right.rows.empty()) {
+      right_width_ = s.right.rows.front().first.Count();
+    }
+    if (!s.left.Spilled()) {
+      s.left.Flush(left_cols_);
+      RETURN_IF_FAIL(s.left.spill_error);
+      for (SpillFile& part : s.left.spills) {
+        RETURN_IF_FAIL(part.FinishWriting());
+      }
+    } else {
+      s.left.charge.ReleaseAll();
+    }
+    if (!s.right.Spilled()) {
+      s.right.Flush(right_cols_);
+      RETURN_IF_FAIL(s.right.spill_error);
+      for (SpillFile& part : s.right.spills) {
+        RETURN_IF_FAIL(part.FinishWriting());
+      }
+    } else {
+      s.right.charge.ReleaseAll();
+    }
+    bool left_any = false;
+    bool right_any = false;
+    for (size_t p = 0; p < kReactiveSpillPartitions; ++p) {
+      left_any = left_any || !s.left.spills[p].Empty();
+      right_any = right_any || !s.right.spills[p].Empty();
+      if (right_width_ == 0 && !s.right.spills[p].Empty()) {
+        ASSIGN_OR_RETURN(SpillFile::RowReader, reader,
+                         s.right.spills[p].OpenPositionedReader());
+        Row first;
+        RowPosition pos;
+        bool has_row = false;
+        RETURN_IF_FAIL(reader.NextPositioned(&first, &pos, &has_row));
+        if (has_row) {
+          right_width_ = first.Count();
+        }
+      }
+    }
+    if (right_width_ == 0 && !right_any && left_any) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "SingleJoin requires the empty right input width");
+    }
+    for (size_t p = 0; p < kReactiveSpillPartitions; ++p) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      if (s.left.spills[p].Empty()) {
+        continue;
+      }
+      if (s.right.spills[p].Empty()) {
+        const Row pad(std::vector<Value>(right_width_, Value()));
+        Status cb_st = Status::kSuccess;
+        size_t iter = 0;
+        RETURN_IF_FAIL(s.left.spills[p].ForEachPositioned([&](Row& row,
+                                                              RowPosition pos) {
+          if (cb_st != Status::kSuccess) {
+            return;
+          }
+          if ((iter++ & 4095U) == 0) {
+            if (const Status ts = Transaction::CheckThreadStatementTimeout();
+                ts != Status::kSuccess) {
+              cb_st = ts;
+              return;
+            }
+          }
+          cb_st = append_output(row + pad, pos);
+        }));
+        RETURN_IF_FAIL(cb_st);
+        continue;
+      }
+      std::vector<PositionedRow> right_part;
+      QueryMemoryCharge part_right_charge;
+      {
+        ASSIGN_OR_RETURN(SpillFile::RowReader, rr,
+                         s.right.spills[p].OpenPositionedReader());
+        Row r;
+        RowPosition rpos;
+        bool has_r = false;
+        size_t r_iter = 0;
+        while (true) {
+          if ((r_iter++ & 4095U) == 0) {
+            RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+          }
+          RETURN_IF_FAIL(rr.NextPositioned(&r, &rpos, &has_r));
+          if (!has_r) {
+            break;
+          }
+          if (!part_right_charge.TryAdd(EstimateRowBytes(r))) {
+            return StatusError(
+                StatusCode::kMemoryLimitExceeded,
+                "SingleJoin spilled partition exceeds query memory budget");
+          }
+          right_part.emplace_back(std::move(r), rpos);
+        }
+      }
+      Status build_st = Status::kSuccess;
+      const SideIndex build = BuildSideIndex(
+          right_part, right_cols_, std::nullopt, NullSafeArg(), &build_st);
+      RETURN_IF_FAIL(build_st);
+      ASSIGN_OR_RETURN(SpillFile::RowReader, lr,
+                       s.left.spills[p].OpenPositionedReader());
+      Row left_row;
+      RowPosition left_pos;
+      bool has_left = false;
+      size_t probe_iter = 0;
+      size_t chain_iter = 0;
+      while (true) {
+        if ((probe_iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        }
+        RETURN_IF_FAIL(lr.NextPositioned(&left_row, &left_pos, &has_left));
+        if (!has_left) {
+          break;
+        }
+        const PositionedRow left{std::move(left_row), left_pos};
+        const KeyRef key = KeyOf(left.first, left_cols_, build.mode,
+                                 build.int_type, &scratch, NullSafeArg());
+        const size_t first =
+            key.valid ? build.index.Find(key.hash, key.int_key, key.byte_key)
+                      : JoinHashIndex::kNil;
+        if (first == JoinHashIndex::kNil) {
+          RETURN_IF_FAIL(append_output(
+              left.first + Row(std::vector<Value>(right_width_)), left.second));
+          continue;
+        }
+        size_t match_count = 0;
+        size_t matched_right_index = 0;
+        for (size_t entry = first; entry != JoinHashIndex::kNil;
+             entry = build.index.ChainNext(entry)) {
+          if ((chain_iter++ & 4095U) == 0) {
+            RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+          }
+          const size_t right_index = build.index.RowIndex(entry);
+          StatusOr<bool> passes = pair_passes(left, right_part[right_index]);
+          if (!passes.HasValue()) {
+            return passes.GetStatus();
+          }
+          if (!passes.Value()) {
+            continue;
+          }
+          matched_right_index = right_index;
+          ++match_count;
+          if (match_count > 1) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "SingleJoin subquery returned more than 1 row");
+          }
+        }
+        if (match_count == 0) {
+          RETURN_IF_FAIL(append_output(
+              left.first + Row(std::vector<Value>(right_width_)), left.second));
+          continue;
+        }
+        RETURN_IF_FAIL(append_output(
+            left.first + right_part[matched_right_index].first, left.second));
+      }
+    }
+    if (s.output_spill.active) {
+      RETURN_IF_FAIL(s.output_spill.file.FinishWriting());
+    }
+    return Status::kSuccess;
+  }
+
+  const std::vector<PositionedRow>& left_rows = s.left.rows;
+  const std::vector<PositionedRow>& right_rows = s.right.rows;
+  if (right_width_ == 0 && !right_rows.empty()) {
+    right_width_ = right_rows.front().first.Count();
+  }
+  if (right_width_ == 0 && right_rows.empty() && !left_rows.empty()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "SingleJoin requires the empty right input width");
+  }
 
   const std::optional<ValueType> int_mode =
       JoinIntModeType(left_rows, left_cols_, right_rows, right_cols_);
-  const SideIndex build =
-      BuildSideIndex(right_rows, right_cols_, int_mode, NullSafeArg());
+  Status build_st = Status::kSuccess;
+  const SideIndex build = BuildSideIndex(right_rows, right_cols_, int_mode,
+                                         NullSafeArg(), &build_st);
+  RETURN_IF_FAIL(build_st);
+  size_t probe_iter = 0;
+  size_t chain_iter = 0;
   for (const auto& left : left_rows) {
+    if ((probe_iter++ & 4095U) == 0) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    }
     const KeyRef key = KeyOf(left.first, left_cols_, build.mode, build.int_type,
                              &scratch, NullSafeArg());
     const size_t first =
         key.valid ? build.index.Find(key.hash, key.int_key, key.byte_key)
                   : JoinHashIndex::kNil;
     if (first == JoinHashIndex::kNil) {
-      output_.emplace_back(left.first + Row(std::vector<Value>(right_width_)),
-                           left.second);
+      RETURN_IF_FAIL(append_output(
+          left.first + Row(std::vector<Value>(right_width_)), left.second));
       continue;
     }
     size_t match_count = 0;
     size_t matched_right_index = 0;
     for (size_t entry = first; entry != JoinHashIndex::kNil;
          entry = build.index.ChainNext(entry)) {
+      if ((chain_iter++ & 4095U) == 0) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       const size_t right_index = build.index.RowIndex(entry);
       StatusOr<bool> passes = pair_passes(left, right_rows[right_index]);
       if (!passes.HasValue()) {
@@ -1414,20 +1926,16 @@ Status HashJoin::MaterializeSingle() {
       }
     }
     if (match_count == 0) {
-      output_.emplace_back(left.first + Row(std::vector<Value>(right_width_)),
-                           left.second);
+      RETURN_IF_FAIL(append_output(
+          left.first + Row(std::vector<Value>(right_width_)), left.second));
       continue;
     }
-    output_.emplace_back(left.first + right_rows[matched_right_index].first,
-                         left.second);
+    RETURN_IF_FAIL(append_output(
+        left.first + right_rows[matched_right_index].first, left.second));
   }
-
-  size_t output_bytes = 0;
-  for (const auto& row : output_) {
-    output_bytes += EstimateRowBytes(row.first);
+  if (s.output_spill.active) {
+    RETURN_IF_FAIL(s.output_spill.file.FinishWriting());
   }
-  output_charge_.Add(output_bytes);
-
   return Status::kSuccess;
 }
 
@@ -1439,12 +1947,27 @@ Status HashJoin::MaterializeMarkJoin() {
   s.right.charge.ReleaseAll();
 
   std::string scratch;
-  size_t output_bytes = 0;
   const std::optional<ValueType> int_mode =
       JoinIntModeAvoidingSpillLoss(s.left, s.right, left_cols_, right_cols_);
-  const auto emit_row = [&](const Row& row, const RowPosition& pos) {
-    output_bytes += EstimateRowBytes(row);
-    output_.emplace_back(row, pos);
+  const auto emit_row = [&](const Row& row, const RowPosition& pos) -> Status {
+    if (s.output_spill.active) {
+      return s.output_spill.file.Append(row, pos);
+    }
+    if (output_charge_.TryAdd(EstimateRowBytes(row))) {
+      output_.emplace_back(row, pos);
+      return Status::kSuccess;
+    }
+    s.output_spill.active = true;
+    size_t flush_iter = 0;
+    for (const PositionedRow& item : output_) {
+      if ((flush_iter++ & 4095U) == 0) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
+      RETURN_IF_FAIL(s.output_spill.file.Append(item.first, item.second));
+    }
+    decltype(output_){}.swap(output_);
+    output_charge_.ReleaseAll();
+    return s.output_spill.file.Append(row, pos);
   };
 
   Row combined_scratch;
@@ -1485,8 +2008,12 @@ Status HashJoin::MaterializeMarkJoin() {
     if (!residual_predicate_) {
       return 1;
     }
+    size_t chain_iter = 0;
     for (size_t entry = first; entry != JoinHashIndex::kNil;
          entry = build.index.ChainNext(entry)) {
+      if ((chain_iter++ & 4095U) == 0) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       ASSIGN_OR_RETURN(
           bool, passes,
           pair_passes(probe, build_rows[build.index.RowIndex(entry)]));
@@ -1503,11 +2030,17 @@ Status HashJoin::MaterializeMarkJoin() {
   }
 
   if (!s.right.Spilled()) {
-    const SideIndex build =
-        BuildSideIndex(s.right.rows, right_cols_, int_mode, NullSafeArg());
+    Status build_st = Status::kSuccess;
+    const SideIndex build = BuildSideIndex(s.right.rows, right_cols_, int_mode,
+                                           NullSafeArg(), &build_st);
+    RETURN_IF_FAIL(build_st);
     const auto process_probe_rows =
         [&](const std::vector<PositionedRow>& rows) -> Status {
+      size_t probe_iter = 0;
       for (const PositionedRow& probe : rows) {
+        if ((probe_iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        }
         ASSIGN_OR_RETURN(int, match, probe_lookup(probe, build, s.right.rows));
         Value marker;
         if (match == 1) {
@@ -1525,7 +2058,7 @@ Status HashJoin::MaterializeMarkJoin() {
             marker = Value();
           }
         }
-        emit_row(probe.first + Row({marker}), probe.second);
+        RETURN_IF_FAIL(emit_row(probe.first + Row({marker}), probe.second));
       }
       return Status::kSuccess;
     };
@@ -1534,12 +2067,13 @@ Status HashJoin::MaterializeMarkJoin() {
       RETURN_IF_FAIL(process_probe_rows(s.left.rows));
     } else {
       for (SpillFile& part : s.left.spills) {
-        ASSIGN_OR_RETURN(std::vector<PositionedRow>, h_read,
-                         (part.ReadAllPositioned()));
-        RETURN_IF_FAIL(process_probe_rows(h_read));
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        RETURN_IF_FAIL(ForEachPositionedBatch(part, process_probe_rows));
       }
     }
-    output_charge_.Add(output_bytes);
+    if (s.output_spill.active) {
+      RETURN_IF_FAIL(s.output_spill.file.FinishWriting());
+    }
     return Status::kSuccess;
   }
 
@@ -1548,6 +2082,9 @@ Status HashJoin::MaterializeMarkJoin() {
     std::vector<int> match_state(rows.size(), 0);
     std::string scratch_key;
     for (size_t i = 0; i < rows.size(); ++i) {
+      if ((i & 4095U) == 0) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       const KeyRef k =
           KeyOf(rows[i].first, left_cols_, JoinHashIndex::KeyMode::kBytes,
                 ValueType::kInt64, &scratch_key, NullSafeArg());
@@ -1556,19 +2093,28 @@ Status HashJoin::MaterializeMarkJoin() {
       }
     }
 
+    Status prep_st = Status::kSuccess;
     const std::optional<PreparedProbeKeys> probe_keys =
-        residual_predicate_
-            ? std::nullopt
-            : TryPrepareProbeKeys(rows, left_cols_, int_mode, NullSafeArg());
+        residual_predicate_ ? std::nullopt
+                            : TryPrepareProbeKeys(rows, left_cols_, int_mode,
+                                                  NullSafeArg(), &prep_st);
+    RETURN_IF_FAIL(prep_st);
     for (size_t p = 0; p < kReactiveSpillPartitions; ++p) {
-      ASSIGN_OR_RETURN(std::vector<PositionedRow>, right_part,
-                       (s.right.spills[p].ReadAllPositioned()));
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      std::vector<PositionedRow> right_part;
+      RETURN_IF_FAIL(
+          ReadPositionedRowsFromSpill(s.right.spills[p], &right_part));
       if (right_part.empty()) {
         continue;
       }
-      const SideIndex build =
-          BuildSideIndex(right_part, right_cols_, int_mode, NullSafeArg());
+      Status part_build_st = Status::kSuccess;
+      const SideIndex build = BuildSideIndex(right_part, right_cols_, int_mode,
+                                             NullSafeArg(), &part_build_st);
+      RETURN_IF_FAIL(part_build_st);
       for (size_t i = 0; i < rows.size(); ++i) {
+        if ((i & 4095U) == 0) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        }
         if (match_state[i] == 1 || match_state[i] == -1) {
           continue;
         }
@@ -1590,6 +2136,9 @@ Status HashJoin::MaterializeMarkJoin() {
     }
 
     for (size_t i = 0; i < rows.size(); ++i) {
+      if ((i & 4095U) == 0) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       Value marker;
       if (match_state[i] == 1) {
         marker = Value(true);
@@ -1606,7 +2155,7 @@ Status HashJoin::MaterializeMarkJoin() {
           marker = Value();
         }
       }
-      emit_row(rows[i].first + Row({marker}), rows[i].second);
+      RETURN_IF_FAIL(emit_row(rows[i].first + Row({marker}), rows[i].second));
     }
     return Status::kSuccess;
   };
@@ -1615,12 +2164,13 @@ Status HashJoin::MaterializeMarkJoin() {
     RETURN_IF_FAIL(process_probe_spilled(s.left.rows));
   } else {
     for (SpillFile& part : s.left.spills) {
-      ASSIGN_OR_RETURN(std::vector<PositionedRow>, h_read,
-                       (part.ReadAllPositioned()));
-      RETURN_IF_FAIL(process_probe_spilled(h_read));
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      RETURN_IF_FAIL(ForEachPositionedBatch(part, process_probe_spilled));
     }
   }
-  output_charge_.Add(output_bytes);
+  if (s.output_spill.active) {
+    RETURN_IF_FAIL(s.output_spill.file.FinishWriting());
+  }
 
   return Status::kSuccess;
 }
@@ -1629,65 +2179,29 @@ Status HashJoin::MaterializeOuter() {
   state_ = std::make_unique<JoinState>();
   JoinState& s = *state_;
   RETURN_IF_FAIL(IntakeBothSides());
-  s.left.charge.ReleaseAll();
-  s.right.charge.ReleaseAll();
-
-  std::vector<PositionedRow> left_rows;
-  left_rows.reserve(s.left.rows.size());
-  for (const PositionedRow& row : s.left.rows) {
-    left_rows.push_back(row);
-  }
-  for (SpillFile& part : s.left.spills) {
-    ASSIGN_OR_RETURN(std::vector<PositionedRow>, rows,
-                     (part.ReadAllPositioned()));
-    left_rows.insert(left_rows.end(), rows.begin(), rows.end());
-  }
-  std::vector<PositionedRow> right_rows;
-  right_rows.reserve(s.right.rows.size());
-  for (const PositionedRow& row : s.right.rows) {
-    right_rows.push_back(row);
-  }
-  for (SpillFile& part : s.right.spills) {
-    ASSIGN_OR_RETURN(std::vector<PositionedRow>, rows,
-                     (part.ReadAllPositioned()));
-    right_rows.insert(right_rows.end(), rows.begin(), rows.end());
-  }
-  if (right_width_ == 0 && !right_rows.empty()) {
-    right_width_ = right_rows.front().first.values_.size();
-  }
-  if (left_width_ == 0 && !left_rows.empty()) {
-    left_width_ = left_rows.front().first.values_.size();
-  }
-  // D8 (docs/design.md): outer joins reprocess resident + spilled rows
-  // together (no silent row loss); the reload is charged to the query budget
-  // so RSS growth stays observable instead of vanishing from accounting.
-  size_t left_reload_bytes = 0;
-  for (const PositionedRow& row : left_rows) {
-    left_reload_bytes += EstimateRowBytes(row.first);
-  }
-  s.left.charge.Add(left_reload_bytes);
-  size_t right_reload_bytes = 0;
-  for (const PositionedRow& row : right_rows) {
-    right_reload_bytes += EstimateRowBytes(row.first);
-  }
-  s.right.charge.Add(right_reload_bytes);
+  auto append_output = [&](Row row, RowPosition pos) -> Status {
+    if (s.output_spill.active) {
+      return s.output_spill.file.Append(row, pos);
+    }
+    if (output_charge_.TryAdd(EstimateRowBytes(row))) {
+      output_.emplace_back(std::move(row), pos);
+      return Status::kSuccess;
+    }
+    s.output_spill.active = true;
+    size_t flush_iter = 0;
+    for (const PositionedRow& item : output_) {
+      if ((flush_iter++ & 4095U) == 0) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
+      RETURN_IF_FAIL(s.output_spill.file.Append(item.first, item.second));
+    }
+    decltype(output_){}.swap(output_);
+    output_charge_.ReleaseAll();
+    return s.output_spill.file.Append(row, pos);
+  };
 
   const bool preserve_left = kind_ != JoinKind::kRightOuter;
   const bool preserve_right = kind_ != JoinKind::kLeftOuter;
-  if ((preserve_left && !left_rows.empty() && right_rows.empty() &&
-       right_width_ == 0) ||
-      (preserve_right && !right_rows.empty() && left_rows.empty() &&
-       left_width_ == 0)) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "outer join requires the empty input width");
-  }
-  std::vector<bool> matched_right(right_rows.size(), false);
-  std::string scratch;
-  const std::optional<ValueType> int_mode =
-      JoinIntModeType(left_rows, left_cols_, right_rows, right_cols_);
-  // Reuse one scratch row across all candidate pairs: Row::operator+ deep
-  // copies VARCHAR payloads, so allocating one per rejected candidate was
-  // charged to every pair, not just the matching ones.
   Row combined_scratch;
   const auto pair_passes = [&](const PositionedRow& left,
                                const PositionedRow& right) -> StatusOr<bool> {
@@ -1710,88 +2224,457 @@ Status HashJoin::MaterializeOuter() {
     }
     return !value.Value().IsNull() && value.Value().Truthy();
   };
+  std::string scratch;
 
-  if (preserve_left) {
-    const SideIndex build =
-        BuildSideIndex(right_rows, right_cols_, int_mode, NullSafeArg());
-    for (const auto& left : left_rows) {
-      const KeyRef key = KeyOf(left.first, left_cols_, build.mode,
-                               build.int_type, &scratch, NullSafeArg());
-      const size_t first =
-          key.valid ? build.index.Find(key.hash, key.int_key, key.byte_key)
-                    : JoinHashIndex::kNil;
-      bool left_matched = false;
-      if (first == JoinHashIndex::kNil) {
-        output_.emplace_back(left.first + Row(std::vector<Value>(right_width_)),
-                             left.second);
-        continue;
-      }
-      for (size_t entry = first; entry != JoinHashIndex::kNil;
-           entry = build.index.ChainNext(entry)) {
-        const size_t right_index = build.index.RowIndex(entry);
-        StatusOr<bool> passes = pair_passes(left, right_rows[right_index]);
-        if (!passes.HasValue()) {
-          return passes.GetStatus();
+  if (!s.left.Spilled() && !s.right.Spilled()) {
+    const std::vector<PositionedRow>& left_rows = s.left.rows;
+    const std::vector<PositionedRow>& right_rows = s.right.rows;
+    if (right_width_ == 0 && !right_rows.empty()) {
+      right_width_ = right_rows.front().first.values_.size();
+    }
+    if (left_width_ == 0 && !left_rows.empty()) {
+      left_width_ = left_rows.front().first.values_.size();
+    }
+    if ((preserve_left && !left_rows.empty() && right_rows.empty() &&
+         right_width_ == 0) ||
+        (preserve_right && !right_rows.empty() && left_rows.empty() &&
+         left_width_ == 0)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "outer join requires the empty input width");
+    }
+    std::vector<bool> matched_right(right_rows.size(), false);
+    const std::optional<ValueType> int_mode =
+        JoinIntModeType(left_rows, left_cols_, right_rows, right_cols_);
+    if (preserve_left) {
+      Status build_st = Status::kSuccess;
+      const SideIndex build = BuildSideIndex(right_rows, right_cols_, int_mode,
+                                             NullSafeArg(), &build_st);
+      RETURN_IF_FAIL(build_st);
+      size_t probe_iter = 0;
+      size_t chain_iter = 0;
+      for (const auto& left : left_rows) {
+        if ((probe_iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
         }
-        if (!passes.Value()) {
+        const KeyRef key = KeyOf(left.first, left_cols_, build.mode,
+                                 build.int_type, &scratch, NullSafeArg());
+        const size_t first =
+            key.valid ? build.index.Find(key.hash, key.int_key, key.byte_key)
+                      : JoinHashIndex::kNil;
+        bool left_matched = false;
+        if (first == JoinHashIndex::kNil) {
+          RETURN_IF_FAIL(append_output(
+              left.first + Row(std::vector<Value>(right_width_)), left.second));
           continue;
         }
-        left_matched = true;
-        matched_right[right_index] = true;
-        output_.emplace_back(left.first + right_rows[right_index].first,
-                             left.second);
+        for (size_t entry = first; entry != JoinHashIndex::kNil;
+             entry = build.index.ChainNext(entry)) {
+          if ((chain_iter++ & 4095U) == 0) {
+            RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+          }
+          const size_t right_index = build.index.RowIndex(entry);
+          StatusOr<bool> passes = pair_passes(left, right_rows[right_index]);
+          if (!passes.HasValue()) {
+            return passes.GetStatus();
+          }
+          if (!passes.Value()) {
+            continue;
+          }
+          left_matched = true;
+          matched_right[right_index] = true;
+          RETURN_IF_FAIL(append_output(
+              left.first + right_rows[right_index].first, left.second));
+        }
+        if (!left_matched) {
+          RETURN_IF_FAIL(append_output(
+              left.first + Row(std::vector<Value>(right_width_)), left.second));
+        }
       }
-      if (!left_matched) {
-        output_.emplace_back(left.first + Row(std::vector<Value>(right_width_)),
-                             left.second);
+    } else {
+      Status build_st = Status::kSuccess;
+      const SideIndex build = BuildSideIndex(left_rows, left_cols_, int_mode,
+                                             NullSafeArg(), &build_st);
+      RETURN_IF_FAIL(build_st);
+      size_t chain_iter = 0;
+      for (size_t right_index = 0; right_index < right_rows.size();
+           ++right_index) {
+        if ((right_index & 4095U) == 0) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        }
+        const PositionedRow& right = right_rows[right_index];
+        const KeyRef key = KeyOf(right.first, right_cols_, build.mode,
+                                 build.int_type, &scratch, NullSafeArg());
+        const size_t first =
+            key.valid ? build.index.Find(key.hash, key.int_key, key.byte_key)
+                      : JoinHashIndex::kNil;
+        if (first == JoinHashIndex::kNil) {
+          continue;
+        }
+        for (size_t entry = first; entry != JoinHashIndex::kNil;
+             entry = build.index.ChainNext(entry)) {
+          if ((chain_iter++ & 4095U) == 0) {
+            RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+          }
+          const PositionedRow& left = left_rows[build.index.RowIndex(entry)];
+          StatusOr<bool> passes = pair_passes(left, right);
+          if (!passes.HasValue()) {
+            return passes.GetStatus();
+          }
+          if (!passes.Value()) {
+            continue;
+          }
+          matched_right[right_index] = true;
+          RETURN_IF_FAIL(append_output(left.first + right.first, left.second));
+        }
       }
+    }
+    if (preserve_right) {
+      for (size_t right_index = 0; right_index < right_rows.size();
+           ++right_index) {
+        if ((right_index & 4095U) == 0) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        }
+        if (matched_right[right_index]) {
+          continue;
+        }
+        RETURN_IF_FAIL(append_output(Row(std::vector<Value>(left_width_)) +
+                                         right_rows[right_index].first,
+                                     right_rows[right_index].second));
+      }
+    }
+    if (s.output_spill.active) {
+      RETURN_IF_FAIL(s.output_spill.file.FinishWriting());
+    }
+    return Status::kSuccess;
+  }
+
+  // Partitioned grace outer join: flush any resident side so both sides are
+  // symmetrically partitioned on disk and release intake charges before opening
+  // per-partition blocks.
+  if (left_width_ == 0 && !s.left.rows.empty()) {
+    left_width_ = s.left.rows.front().first.values_.size();
+  }
+  if (right_width_ == 0 && !s.right.rows.empty()) {
+    right_width_ = s.right.rows.front().first.values_.size();
+  }
+  if (!s.left.Spilled()) {
+    s.left.Flush(left_cols_);
+    RETURN_IF_FAIL(s.left.spill_error);
+    for (SpillFile& part : s.left.spills) {
+      RETURN_IF_FAIL(part.FinishWriting());
     }
   } else {
-    const SideIndex build =
-        BuildSideIndex(left_rows, left_cols_, int_mode, NullSafeArg());
-    for (size_t right_index = 0; right_index < right_rows.size();
-         ++right_index) {
-      const PositionedRow& right = right_rows[right_index];
-      const KeyRef key = KeyOf(right.first, right_cols_, build.mode,
-                               build.int_type, &scratch, NullSafeArg());
-      const size_t first =
-          key.valid ? build.index.Find(key.hash, key.int_key, key.byte_key)
-                    : JoinHashIndex::kNil;
-      if (first == JoinHashIndex::kNil) {
-        continue;
+    s.left.charge.ReleaseAll();
+  }
+  if (!s.right.Spilled()) {
+    s.right.Flush(right_cols_);
+    RETURN_IF_FAIL(s.right.spill_error);
+    for (SpillFile& part : s.right.spills) {
+      RETURN_IF_FAIL(part.FinishWriting());
+    }
+  } else {
+    s.right.charge.ReleaseAll();
+  }
+  bool left_any = false;
+  bool right_any = false;
+  for (size_t p = 0; p < kReactiveSpillPartitions; ++p) {
+    if (!s.left.spills[p].Empty()) {
+      left_any = true;
+      if (left_width_ == 0) {
+        ASSIGN_OR_RETURN(SpillFile::RowReader, lr,
+                         s.left.spills[p].OpenPositionedReader());
+        Row first;
+        RowPosition pos;
+        bool has_row = false;
+        RETURN_IF_FAIL(lr.NextPositioned(&first, &pos, &has_row));
+        if (has_row) {
+          left_width_ = first.values_.size();
+        }
       }
-      for (size_t entry = first; entry != JoinHashIndex::kNil;
-           entry = build.index.ChainNext(entry)) {
-        const PositionedRow& left = left_rows[build.index.RowIndex(entry)];
-        StatusOr<bool> passes = pair_passes(left, right);
-        if (!passes.HasValue()) {
-          return passes.GetStatus();
+    }
+    if (!s.right.spills[p].Empty()) {
+      right_any = true;
+      if (right_width_ == 0) {
+        ASSIGN_OR_RETURN(SpillFile::RowReader, rr,
+                         s.right.spills[p].OpenPositionedReader());
+        Row first;
+        RowPosition pos;
+        bool has_row = false;
+        RETURN_IF_FAIL(rr.NextPositioned(&first, &pos, &has_row));
+        if (has_row) {
+          right_width_ = first.values_.size();
         }
-        if (!passes.Value()) {
-          continue;
-        }
-        matched_right[right_index] = true;
-        output_.emplace_back(left.first + right.first, left.second);
       }
     }
   }
-  if (preserve_right) {
-    for (size_t right_index = 0; right_index < right_rows.size();
-         ++right_index) {
-      if (matched_right[right_index]) {
-        continue;
-      }
-      output_.emplace_back(
-          Row(std::vector<Value>(left_width_)) + right_rows[right_index].first,
-          right_rows[right_index].second);
-    }
+  if ((preserve_left && left_any && !right_any && right_width_ == 0) ||
+      (preserve_right && right_any && !left_any && left_width_ == 0)) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "outer join requires the empty input width");
   }
-  size_t output_bytes = 0;
-  for (const auto& row : output_) {
-    output_bytes += EstimateRowBytes(row.first);
-  }
-  output_charge_.Add(output_bytes);
 
+  for (size_t p = 0; p < kReactiveSpillPartitions; ++p) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    const bool left_empty = s.left.spills[p].Empty();
+    const bool right_empty = s.right.spills[p].Empty();
+    if (left_empty && right_empty) {
+      continue;
+    }
+    if (right_empty) {
+      if (preserve_left) {
+        const Row pad(std::vector<Value>(right_width_, Value()));
+        Status cb_st = Status::kSuccess;
+        size_t iter = 0;
+        RETURN_IF_FAIL(s.left.spills[p].ForEachPositioned([&](Row& row,
+                                                              RowPosition pos) {
+          if (cb_st != Status::kSuccess) {
+            return;
+          }
+          if ((iter++ & 4095U) == 0) {
+            if (const Status ts = Transaction::CheckThreadStatementTimeout();
+                ts != Status::kSuccess) {
+              cb_st = ts;
+              return;
+            }
+          }
+          cb_st = append_output(row + pad, pos);
+        }));
+        RETURN_IF_FAIL(cb_st);
+      }
+      continue;
+    }
+    if (left_empty) {
+      if (preserve_right) {
+        const Row pad(std::vector<Value>(left_width_, Value()));
+        Status cb_st = Status::kSuccess;
+        size_t iter = 0;
+        RETURN_IF_FAIL(
+            s.right.spills[p].ForEachPositioned([&](Row& row, RowPosition pos) {
+              if (cb_st != Status::kSuccess) {
+                return;
+              }
+              if ((iter++ & 4095U) == 0) {
+                if (const Status ts =
+                        Transaction::CheckThreadStatementTimeout();
+                    ts != Status::kSuccess) {
+                  cb_st = ts;
+                  return;
+                }
+              }
+              cb_st = append_output(pad + row, pos);
+            }));
+        RETURN_IF_FAIL(cb_st);
+      }
+      continue;
+    }
+
+    // Both sides non-empty in partition p. Read right side in blocks bounded by
+    // QueryMemoryBudget::TryAdd; if the entire partition fits on the first
+    // block use SideIndex, otherwise fall back to block-nested-loop over
+    // blocks.
+    ASSIGN_OR_RETURN(SpillFile::RowReader, rr,
+                     s.right.spills[p].OpenPositionedReader());
+    std::optional<PositionedRow> stashed_right;
+    bool right_eof = false;
+    auto read_right_block = [&](std::vector<PositionedRow>* block,
+                                QueryMemoryCharge* block_charge) -> Status {
+      block->clear();
+      block_charge->ReleaseAll();
+      size_t iter = 0;
+      while (!right_eof) {
+        if ((iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        }
+        PositionedRow item;
+        if (stashed_right.has_value()) {
+          item = std::move(*stashed_right);
+          stashed_right.reset();
+        } else {
+          bool has_row = false;
+          RETURN_IF_FAIL(
+              rr.NextPositioned(&item.first, &item.second, &has_row));
+          if (!has_row) {
+            right_eof = true;
+            break;
+          }
+        }
+        if (!block_charge->TryAdd(EstimateRowBytes(item.first))) {
+          if (block->empty()) {
+            return StatusError(
+                StatusCode::kMemoryLimitExceeded,
+                "HashJoin outer partition row exceeds query memory budget");
+          }
+          stashed_right = std::move(item);
+          break;
+        }
+        block->push_back(std::move(item));
+      }
+      return Status::kSuccess;
+    };
+
+    std::vector<PositionedRow> right_block;
+    QueryMemoryCharge right_block_charge;
+    RETURN_IF_FAIL(read_right_block(&right_block, &right_block_charge));
+    if (right_eof && !right_block.empty()) {
+      Status build_st = Status::kSuccess;
+      const SideIndex build = BuildSideIndex(
+          right_block, right_cols_, std::nullopt, NullSafeArg(), &build_st);
+      RETURN_IF_FAIL(build_st);
+      std::vector<bool> matched_right(right_block.size(), false);
+      ASSIGN_OR_RETURN(SpillFile::RowReader, lr,
+                       s.left.spills[p].OpenPositionedReader());
+      Row left_row;
+      RowPosition left_pos;
+      bool has_left = false;
+      size_t probe_iter = 0;
+      size_t chain_iter = 0;
+      while (true) {
+        if ((probe_iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        }
+        RETURN_IF_FAIL(lr.NextPositioned(&left_row, &left_pos, &has_left));
+        if (!has_left) {
+          break;
+        }
+        const PositionedRow left{std::move(left_row), left_pos};
+        const KeyRef key = KeyOf(left.first, left_cols_, build.mode,
+                                 build.int_type, &scratch, NullSafeArg());
+        const size_t first =
+            key.valid ? build.index.Find(key.hash, key.int_key, key.byte_key)
+                      : JoinHashIndex::kNil;
+        bool left_matched = false;
+        if (first != JoinHashIndex::kNil) {
+          for (size_t entry = first; entry != JoinHashIndex::kNil;
+               entry = build.index.ChainNext(entry)) {
+            if ((chain_iter++ & 4095U) == 0) {
+              RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+            }
+            const size_t right_index = build.index.RowIndex(entry);
+            StatusOr<bool> passes = pair_passes(left, right_block[right_index]);
+            if (!passes.HasValue()) {
+              return passes.GetStatus();
+            }
+            if (!passes.Value()) {
+              continue;
+            }
+            left_matched = true;
+            matched_right[right_index] = true;
+            RETURN_IF_FAIL(append_output(
+                left.first + right_block[right_index].first, left.second));
+          }
+        }
+        if (preserve_left && !left_matched) {
+          RETURN_IF_FAIL(append_output(
+              left.first + Row(std::vector<Value>(right_width_)), left.second));
+        }
+      }
+      if (preserve_right) {
+        for (size_t right_index = 0; right_index < right_block.size();
+             ++right_index) {
+          if ((right_index & 4095U) == 0) {
+            RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+          }
+          if (!matched_right[right_index]) {
+            RETURN_IF_FAIL(append_output(Row(std::vector<Value>(left_width_)) +
+                                             right_block[right_index].first,
+                                         right_block[right_index].second));
+          }
+        }
+      }
+      continue;
+    }
+
+    // Multi-block partition fallback: outer partition could not fit in one
+    // budget block (e.g. tight QueryMemoryBudget); probe left stream block by
+    // block so memory stays bounded within the block charge.
+    std::vector<uint8_t> left_matched;
+    std::string left_key;
+    while (!right_block.empty()) {
+      std::vector<std::string> right_keys(right_block.size());
+      std::vector<bool> right_valid(right_block.size(), false);
+      for (size_t r = 0; r < right_block.size(); ++r) {
+        right_valid[r] = EncodeJoinKeyInto(right_block[r].first, right_cols_,
+                                           &right_keys[r], NullSafeArg());
+      }
+      std::vector<bool> matched_right(right_block.size(), false);
+      ASSIGN_OR_RETURN(SpillFile::RowReader, lr,
+                       s.left.spills[p].OpenPositionedReader());
+      Row left_row;
+      RowPosition left_pos;
+      bool has_left = false;
+      size_t left_idx = 0;
+      while (true) {
+        if ((left_idx & 4095U) == 0) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        }
+        RETURN_IF_FAIL(lr.NextPositioned(&left_row, &left_pos, &has_left));
+        if (!has_left) {
+          break;
+        }
+        if (preserve_left && left_idx >= left_matched.size()) {
+          left_matched.push_back(0);
+        }
+        const PositionedRow left{std::move(left_row), left_pos};
+        if (EncodeJoinKeyInto(left.first, left_cols_, &left_key,
+                              NullSafeArg())) {
+          for (size_t r = 0; r < right_block.size(); ++r) {
+            if (!right_valid[r] || left_key != right_keys[r]) {
+              continue;
+            }
+            StatusOr<bool> passes = pair_passes(left, right_block[r]);
+            if (!passes.HasValue()) {
+              return passes.GetStatus();
+            }
+            if (!passes.Value()) {
+              continue;
+            }
+            matched_right[r] = true;
+            if (preserve_left) {
+              left_matched[left_idx] = 1;
+            }
+            RETURN_IF_FAIL(
+                append_output(left.first + right_block[r].first, left.second));
+          }
+        }
+        ++left_idx;
+      }
+      if (preserve_right) {
+        for (size_t r = 0; r < right_block.size(); ++r) {
+          if (!matched_right[r]) {
+            RETURN_IF_FAIL(append_output(
+                Row(std::vector<Value>(left_width_)) + right_block[r].first,
+                right_block[r].second));
+          }
+        }
+      }
+      RETURN_IF_FAIL(read_right_block(&right_block, &right_block_charge));
+    }
+    if (preserve_left) {
+      ASSIGN_OR_RETURN(SpillFile::RowReader, lr,
+                       s.left.spills[p].OpenPositionedReader());
+      Row left_row;
+      RowPosition left_pos;
+      bool has_left = false;
+      size_t left_idx = 0;
+      const Row pad(std::vector<Value>(right_width_, Value()));
+      while (true) {
+        if ((left_idx & 4095U) == 0) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        }
+        RETURN_IF_FAIL(lr.NextPositioned(&left_row, &left_pos, &has_left));
+        if (!has_left) {
+          break;
+        }
+        if (left_idx >= left_matched.size() || left_matched[left_idx] == 0) {
+          RETURN_IF_FAIL(append_output(left_row + pad, left_pos));
+        }
+        ++left_idx;
+      }
+    }
+  }
+  if (s.output_spill.active) {
+    RETURN_IF_FAIL(s.output_spill.file.FinishWriting());
+  }
   return Status::kSuccess;
 }
 
@@ -1871,16 +2754,31 @@ Status HashJoin::MaterializeSemiAntiReduced() {
     domain->Insert(hash, 0, domain_key, domain_keys);
     ++domain_keys;
   };
+  size_t probe_iter = 0;
   for (const PositionedRow& probe : s.left.rows) {
+    if ((probe_iter++ & 4095U) == 0) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    }
     observe(probe);
   }
   if (!domain_capped) {
     for (SpillFile& part : s.left.spills) {
-      ASSIGN_OR_RETURN(std::vector<PositionedRow>, part_rows,
-                       (part.ReadAllPositioned()));
-      for (const PositionedRow& probe : part_rows) {
-        observe(probe);
-      }
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      Status cb_st = Status::kSuccess;
+      RETURN_IF_FAIL(part.ForEachPositioned([&](Row& row, RowPosition pos) {
+        if (cb_st != Status::kSuccess) {
+          return;
+        }
+        if ((probe_iter++ & 4095U) == 0) {
+          if (const Status ts = Transaction::CheckThreadStatementTimeout();
+              ts != Status::kSuccess) {
+            cb_st = ts;
+            return;
+          }
+        }
+        observe(PositionedRow(std::move(row), pos));
+      }));
+      RETURN_IF_FAIL(cb_st);
     }
   }
   if (domain_capped) {
@@ -1913,8 +2811,12 @@ Status HashJoin::MaterializeSemiAntiReduced() {
   std::string build_key;
   DataChunk build_batch;
   bool build_stopped = false;
+  size_t build_iter = 0;
   while (!build_stopped && right_->NextBatch(&build_batch) != 0) {
     for (size_t i = 0; i < build_batch.Size(); ++i) {
+      if ((build_iter++ & 4095U) == 0) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       Row build_row = build_batch.RowAt(i);
       const RowPosition build_position = build_batch.PositionAt(i);
       ++semi_reduction_build_rows_;
@@ -1966,6 +2868,9 @@ Status HashJoin::MaterializeSemiAntiReduced() {
   if (right_->GetStatus() != Status::kSuccess) {
     return right_->GetStatus();
   }
+  if (s.right.Spilled()) {
+    RETURN_IF_FAIL(s.right.FinishSpills());
+  }
   s.right.charge.ReleaseAll();
   semi_reduction_active_ = true;
 
@@ -1982,10 +2887,25 @@ Status HashJoin::EmitSemiAnti(std::optional<ValueType> int_mode,
   JoinState& s = *state_;
   const bool semi = kind_ == JoinKind::kSemi;
   std::string scratch;
-  size_t output_bytes = 0;
-  const auto emit_probe = [&](const PositionedRow& probe) {
-    output_bytes += EstimateRowBytes(probe.first);
-    output_.emplace_back(probe.first, probe.second);
+  const auto emit_probe = [&](const PositionedRow& probe) -> Status {
+    if (s.output_spill.active) {
+      return s.output_spill.file.Append(probe.first, probe.second);
+    }
+    if (output_charge_.TryAdd(EstimateRowBytes(probe.first))) {
+      output_.emplace_back(probe.first, probe.second);
+      return Status::kSuccess;
+    }
+    s.output_spill.active = true;
+    size_t flush_iter = 0;
+    for (const PositionedRow& item : output_) {
+      if ((flush_iter++ & 4095U) == 0) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
+      RETURN_IF_FAIL(s.output_spill.file.Append(item.first, item.second));
+    }
+    decltype(output_){}.swap(output_);
+    output_charge_.ReleaseAll();
+    return s.output_spill.file.Append(probe.first, probe.second);
   };
   Row combined_scratch;
   const auto pair_passes = [&](const PositionedRow& left,
@@ -2026,8 +2946,12 @@ Status HashJoin::EmitSemiAnti(std::optional<ValueType> int_mode,
     if (!residual_predicate_) {
       return 1;
     }
+    size_t chain_iter = 0;
     for (size_t entry = first; entry != JoinHashIndex::kNil;
          entry = side.index.ChainNext(entry)) {
+      if ((chain_iter++ & 4095U) == 0) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       ASSIGN_OR_RETURN(
           bool, passes,
           pair_passes(probe, build_rows[side.index.RowIndex(entry)]));
@@ -2058,12 +2982,14 @@ Status HashJoin::EmitSemiAnti(std::optional<ValueType> int_mode,
   // keys, partition the build side by NULL pattern for exact 3VL O(1) probes.
   const bool any_null_safe_key =
       std::ranges::any_of(key_null_safe_, [](bool ns) { return ns; });
+  Status tc_st = Status::kSuccess;
   auto tuple_anti_compatible = [&]() -> bool {
     if (!null_aware || left_cols_.size() != 2 || right_cols_.size() != 2 ||
         semi_reduction_active_ || s.left.Spilled() || s.right.Spilled() ||
         residual_predicate_ || any_null_safe_key) {
       return false;
     }
+    size_t scan_iter = 0;
     for (size_t k = 0; k < 2; ++k) {
       std::optional<ValueType> dom_type;
       bool dom_unsigned = false;
@@ -2093,11 +3019,25 @@ Status HashJoin::EmitSemiAnti(std::optional<ValueType> int_mode,
         return *dom_type == v.type && dom_unsigned == v.IsUnsigned();
       };
       for (const PositionedRow& br : s.right.rows) {
+        if ((scan_iter++ & 4095U) == 0) {
+          if (const Status ts = Transaction::CheckThreadStatementTimeout();
+              ts != Status::kSuccess) {
+            tc_st = ts;
+            return false;
+          }
+        }
         if (!accept(br.first, right_cols_[k])) {
           return false;
         }
       }
       for (const PositionedRow& pr : s.left.rows) {
+        if ((scan_iter++ & 4095U) == 0) {
+          if (const Status ts = Transaction::CheckThreadStatementTimeout();
+              ts != Status::kSuccess) {
+            tc_st = ts;
+            return false;
+          }
+        }
         if (!accept(pr.first, left_cols_[k])) {
           return false;
         }
@@ -2105,7 +3045,9 @@ Status HashJoin::EmitSemiAnti(std::optional<ValueType> int_mode,
     }
     return true;
   };
-  if (tuple_anti_compatible()) {
+  const bool use_tuple_anti = tuple_anti_compatible();
+  RETURN_IF_FAIL(tc_st);
+  if (use_tuple_anti) {
     const slot_t rc0 = right_cols_[0];
     const slot_t rc1 = right_cols_[1];
     const slot_t lc0 = left_cols_[0];
@@ -2114,7 +3056,11 @@ Status HashJoin::EmitSemiAnti(std::optional<ValueType> int_mode,
     {
       TupleAntiIndex tuple_anti;
       QueryMemoryCharge tuple_anti_charge;
+      size_t build_iter = 0;
       for (const PositionedRow& br : s.right.rows) {
+        if ((build_iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        }
         const Value& v0 = br.first[rc0];
         const Value& v1 = br.first[rc1];
         const size_t est_bytes =
@@ -2131,12 +3077,18 @@ Status HashJoin::EmitSemiAnti(std::optional<ValueType> int_mode,
         tuple_anti.Insert(v0, v1);
       }
       if (tuple_anti_fit) {
+        size_t probe_iter = 0;
         for (const PositionedRow& probe : s.left.rows) {
+          if ((probe_iter++ & 4095U) == 0) {
+            RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+          }
           if (tuple_anti.Keep(probe.first[lc0], probe.first[lc1])) {
-            emit_probe(probe);
+            RETURN_IF_FAIL(emit_probe(probe));
           }
         }
-        output_charge_.Add(output_bytes);
+        if (s.output_spill.active) {
+          RETURN_IF_FAIL(s.output_spill.file.FinishWriting());
+        }
         return Status::kSuccess;
       }
     }
@@ -2184,8 +3136,12 @@ Status HashJoin::EmitSemiAnti(std::optional<ValueType> int_mode,
     };
     auto visit_batches = [](SpillFile& file, auto&& visit) -> Status {
       std::vector<PositionedRow> batch;
+      size_t row_iter = 0;
       RETURN_IF_FAIL(
           file.ForEachPositioned([&](Row& row, RowPosition pos) -> Status {
+            if ((row_iter++ & 4095U) == 0) {
+              RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+            }
             batch.emplace_back(std::move(row), pos);
             if (batch.size() == kDefaultVectorSize) {
               RETURN_IF_FAIL(visit(batch));
@@ -2203,11 +3159,15 @@ Status HashJoin::EmitSemiAnti(std::optional<ValueType> int_mode,
       std::vector<uint8_t> keep(probes.size(), 1);
       auto check_against =
           [&](const std::vector<PositionedRow>& builds) -> Status {
+        size_t pair_iter = 0;
         for (size_t i = 0; i < probes.size(); ++i) {
           if (keep[i] == 0) {
             continue;
           }
           for (const PositionedRow& br : builds) {
+            if ((pair_iter++ & 4095U) == 0) {
+              RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+            }
             ASSIGN_OR_RETURN(int, st,
                              eval_tuple_match(probes[i].first, br.first));
             if (st != 0) {
@@ -2226,8 +3186,11 @@ Status HashJoin::EmitSemiAnti(std::optional<ValueType> int_mode,
         }
       }
       for (size_t i = 0; i < probes.size(); ++i) {
+        if ((i & 4095U) == 0) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        }
         if (keep[i] != 0) {
-          emit_probe(probes[i]);
+          RETURN_IF_FAIL(emit_probe(probes[i]));
         }
       }
       return Status::kSuccess;
@@ -2239,7 +3202,9 @@ Status HashJoin::EmitSemiAnti(std::optional<ValueType> int_mode,
         RETURN_IF_FAIL(visit_batches(part, filter_probes));
       }
     }
-    output_charge_.Add(output_bytes);
+    if (s.output_spill.active) {
+      RETURN_IF_FAIL(s.output_spill.file.FinishWriting());
+    }
     return Status::kSuccess;
   }
 
@@ -2256,35 +3221,58 @@ Status HashJoin::EmitSemiAnti(std::optional<ValueType> int_mode,
   // build key so this case cannot arise (see optimizer.cpp).
   const size_t build_total = build.total_rows;
   if (!semi && build_total == 0) {
+    size_t emit_iter = 0;
     if (!s.left.Spilled()) {
       for (const PositionedRow& probe : s.left.rows) {
-        emit_probe(probe);
+        if ((emit_iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        }
+        RETURN_IF_FAIL(emit_probe(probe));
       }
     } else {
       for (SpillFile& part : s.left.spills) {
-        ASSIGN_OR_RETURN(std::vector<PositionedRow>, h_read,
-                         (part.ReadAllPositioned()));
-        for (const PositionedRow& probe : h_read) {
-          emit_probe(probe);
-        }
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        Status cb_st = Status::kSuccess;
+        RETURN_IF_FAIL(part.ForEachPositioned([&](Row& row, RowPosition pos) {
+          if (cb_st != Status::kSuccess) {
+            return;
+          }
+          if ((emit_iter++ & 4095U) == 0) {
+            if (const Status ts = Transaction::CheckThreadStatementTimeout();
+                ts != Status::kSuccess) {
+              cb_st = ts;
+              return;
+            }
+          }
+          cb_st = emit_probe(PositionedRow(std::move(row), pos));
+        }));
+        RETURN_IF_FAIL(cb_st);
       }
     }
-    output_charge_.Add(output_bytes);
+    if (s.output_spill.active) {
+      RETURN_IF_FAIL(s.output_spill.file.FinishWriting());
+    }
     return Status::kSuccess;
   }
 
   if (!s.right.Spilled()) {
     // Resident build side: index it once and stream every left partition
     // through an existence check.
-    const SideIndex side_index =
-        BuildSideIndex(s.right.rows, right_cols_, int_mode, NullSafeArg());
+    Status build_st = Status::kSuccess;
+    const SideIndex side_index = BuildSideIndex(
+        s.right.rows, right_cols_, int_mode, NullSafeArg(), &build_st);
+    RETURN_IF_FAIL(build_st);
     const auto stream_left =
         [&](const std::vector<PositionedRow>& rows) -> Status {
+      size_t probe_iter = 0;
       for (const PositionedRow& probe : rows) {
+        if ((probe_iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        }
         ASSIGN_OR_RETURN(int, st,
                          probe_lookup(probe, side_index, s.right.rows));
         if (probe_survives(st)) {
-          emit_probe(probe);
+          RETURN_IF_FAIL(emit_probe(probe));
         }
       }
       return Status::kSuccess;
@@ -2293,12 +3281,13 @@ Status HashJoin::EmitSemiAnti(std::optional<ValueType> int_mode,
       RETURN_IF_FAIL(stream_left(s.left.rows));
     } else {
       for (SpillFile& part : s.left.spills) {
-        ASSIGN_OR_RETURN(std::vector<PositionedRow>, h_read,
-                         (part.ReadAllPositioned()));
-        RETURN_IF_FAIL(stream_left(h_read));
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        RETURN_IF_FAIL(ForEachPositionedBatch(part, stream_left));
       }
     }
-    output_charge_.Add(output_bytes);
+    if (s.output_spill.active) {
+      RETURN_IF_FAIL(s.output_spill.file.FinishWriting());
+    }
     return Status::kSuccess;
   }
 
@@ -2313,6 +3302,9 @@ Status HashJoin::EmitSemiAnti(std::optional<ValueType> int_mode,
     enum class ProbeState : int8_t { kNull = -1, kNoMatch = 0, kMatch = 1 };
     std::vector<ProbeState> matched(s.left.rows.size(), ProbeState::kNoMatch);
     for (size_t i = 0; i < s.left.rows.size(); ++i) {
+      if ((i & 4095U) == 0) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       const KeyRef k = KeyOf(s.left.rows[i].first, left_cols_,
                              JoinHashIndex::KeyMode::kBytes, ValueType::kInt64,
                              &scratch, NullSafeArg());
@@ -2320,19 +3312,29 @@ Status HashJoin::EmitSemiAnti(std::optional<ValueType> int_mode,
         matched[i] = ProbeState::kNull;
       }
     }
+    Status prep_st = Status::kSuccess;
     const std::optional<PreparedProbeKeys> probe_keys =
-        residual_predicate_ ? std::nullopt
-                            : TryPrepareProbeKeys(s.left.rows, left_cols_,
-                                                  int_mode, NullSafeArg());
+        residual_predicate_
+            ? std::nullopt
+            : TryPrepareProbeKeys(s.left.rows, left_cols_, int_mode,
+                                  NullSafeArg(), &prep_st);
+    RETURN_IF_FAIL(prep_st);
     for (size_t p = 0; p < kReactiveSpillPartitions; ++p) {
-      ASSIGN_OR_RETURN(std::vector<PositionedRow>, right_part,
-                       (s.right.spills[p].ReadAllPositioned()));
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      std::vector<PositionedRow> right_part;
+      RETURN_IF_FAIL(
+          ReadPositionedRowsFromSpill(s.right.spills[p], &right_part));
       if (right_part.empty()) {
         continue;
       }
-      const SideIndex side_index =
-          BuildSideIndex(right_part, right_cols_, int_mode, NullSafeArg());
+      Status part_build_st = Status::kSuccess;
+      const SideIndex side_index = BuildSideIndex(
+          right_part, right_cols_, int_mode, NullSafeArg(), &part_build_st);
+      RETURN_IF_FAIL(part_build_st);
       for (size_t i = 0; i < s.left.rows.size(); ++i) {
+        if ((i & 4095U) == 0) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        }
         if (matched[i] == ProbeState::kMatch ||
             matched[i] == ProbeState::kNull) {
           continue;
@@ -2357,43 +3359,84 @@ Status HashJoin::EmitSemiAnti(std::optional<ValueType> int_mode,
       }
     }
     for (size_t i = 0; i < s.left.rows.size(); ++i) {
+      if ((i & 4095U) == 0) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       if (probe_survives(static_cast<int>(matched[i]))) {
-        emit_probe(s.left.rows[i]);
+        RETURN_IF_FAIL(emit_probe(s.left.rows[i]));
       }
     }
   } else {
     for (size_t p = 0; p < kReactiveSpillPartitions; ++p) {
-      ASSIGN_OR_RETURN(std::vector<PositionedRow>, right_part,
-                       (s.right.spills[p].ReadAllPositioned()));
-      ASSIGN_OR_RETURN(std::vector<PositionedRow>, left_part,
-                       (s.left.spills[p].ReadAllPositioned()));
-      if (left_part.empty()) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      if (s.left.spills[p].Empty()) {
         continue;
       }
-      if (right_part.empty()) {
+      if (s.right.spills[p].Empty()) {
         if (!semi) {
-          for (const PositionedRow& probe : left_part) {
-            const KeyRef k =
-                KeyOf(probe.first, left_cols_, JoinHashIndex::KeyMode::kBytes,
-                      ValueType::kInt64, &scratch, NullSafeArg());
-            if (probe_survives((!k.valid && k.has_null) ? -1 : 0)) {
-              emit_probe(probe);
-            }
-          }
+          size_t emit_iter = 0;
+          Status cb_st = Status::kSuccess;
+          RETURN_IF_FAIL(s.left.spills[p].ForEachPositioned(
+              [&](Row& row, RowPosition pos) {
+                if (cb_st != Status::kSuccess) {
+                  return;
+                }
+                if ((emit_iter++ & 4095U) == 0) {
+                  if (const Status ts =
+                          Transaction::CheckThreadStatementTimeout();
+                      ts != Status::kSuccess) {
+                    cb_st = ts;
+                    return;
+                  }
+                }
+                const KeyRef k =
+                    KeyOf(row, left_cols_, JoinHashIndex::KeyMode::kBytes,
+                          ValueType::kInt64, &scratch, NullSafeArg());
+                if (probe_survives((!k.valid && k.has_null) ? -1 : 0)) {
+                  cb_st = emit_probe(PositionedRow(std::move(row), pos));
+                }
+              }));
+          RETURN_IF_FAIL(cb_st);
         }
         continue;
       }
-      const SideIndex side_index =
-          BuildSideIndex(right_part, right_cols_, int_mode, NullSafeArg());
-      for (const PositionedRow& probe : left_part) {
-        ASSIGN_OR_RETURN(int, st, probe_lookup(probe, side_index, right_part));
-        if (probe_survives(st)) {
-          emit_probe(probe);
-        }
-      }
+      std::vector<PositionedRow> right_part;
+      RETURN_IF_FAIL(
+          ReadPositionedRowsFromSpill(s.right.spills[p], &right_part));
+      Status part_build_st = Status::kSuccess;
+      const SideIndex side_index = BuildSideIndex(
+          right_part, right_cols_, int_mode, NullSafeArg(), &part_build_st);
+      RETURN_IF_FAIL(part_build_st);
+      size_t probe_iter = 0;
+      Status cb_st = Status::kSuccess;
+      RETURN_IF_FAIL(
+          s.left.spills[p].ForEachPositioned([&](Row& row, RowPosition pos) {
+            if (cb_st != Status::kSuccess) {
+              return;
+            }
+            if ((probe_iter++ & 4095U) == 0) {
+              if (const Status ts = Transaction::CheckThreadStatementTimeout();
+                  ts != Status::kSuccess) {
+                cb_st = ts;
+                return;
+              }
+            }
+            const PositionedRow probe(std::move(row), pos);
+            StatusOr<int> st = probe_lookup(probe, side_index, right_part);
+            if (!st.HasValue()) {
+              cb_st = st.GetStatus();
+              return;
+            }
+            if (probe_survives(st.Value())) {
+              cb_st = emit_probe(probe);
+            }
+          }));
+      RETURN_IF_FAIL(cb_st);
     }
   }
-  output_charge_.Add(output_bytes);
+  if (s.output_spill.active) {
+    RETURN_IF_FAIL(s.output_spill.file.FinishWriting());
+  }
 
   return Status::kSuccess;
 }
@@ -2483,6 +3526,9 @@ Status HashJoin::BuildShards() {
   std::string key_arena;
   key_arena.reserve(rows.size());
   for (size_t i = 0; i < rows.size(); ++i) {
+    if ((i & 4095U) == 0) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    }
     const KeyRef k = KeyOf(rows[i].first, cols, s.key_mode, s.int_mode_type,
                            &scratch, NullSafeArg());
     hashes[i] = k.hash;
@@ -2499,6 +3545,9 @@ Status HashJoin::BuildShards() {
   {
     std::vector<size_t> cursor(counts.begin(), counts.end() - 1);
     for (size_t i = 0; i < rows.size(); ++i) {
+      if ((i & 4095U) == 0) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       ordered[cursor[shard_of(hashes[i])]++] = i;
     }
   }
@@ -2508,8 +3557,11 @@ Status HashJoin::BuildShards() {
     s.shards[k].Init(s.key_mode, counts[k + 1] - counts[k]);
   }
 
-  const auto fill_range = [&](size_t begin, size_t end) {
+  const auto fill_range = [&](size_t begin, size_t end) -> Status {
     for (size_t pos = begin; pos < end; ++pos) {
+      if (((pos - begin) & 4095U) == 0) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       const size_t i = ordered[pos];
       // NULL (invalid) build keys must stay out of the index: their default
       // KeyRef carries int_key=0/hash=0, which a probe key of 0 would chain
@@ -2522,11 +3574,11 @@ Status HashJoin::BuildShards() {
                                       byte_spans[i].second);
       s.shards[shard_of(hashes[i])].Insert(hashes[i], int_keys[i], byte_key, i);
     }
+    return Status::kSuccess;
   };
 
   if (!parallel_build || shard_count == 1) {
-    fill_range(0, ordered.size());
-    return Status::kSuccess;
+    return fill_range(0, ordered.size());
   }
   const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
   Status error{Status::kSuccess};
@@ -2543,7 +3595,12 @@ Status HashJoin::BuildShards() {
     }
     const size_t begin = counts[k];
     const size_t end = k + 1 < shard_count ? counts[k + 1] : ordered.size();
-    fill_range(begin, end);
+    if (const Status ts = fill_range(begin, end); ts != Status::kSuccess) {
+      std::scoped_lock lock(error_mutex);
+      if (error == Status::kSuccess) {
+        error = ts;
+      }
+    }
   }));
   return error;
 }
@@ -2559,19 +3616,49 @@ bool HashJoin::FetchNextProbe() {
   JoinState& s = *state_;
   if (s.probe_spills != nullptr) {
     while (s.spill_cursor >= s.spill_cache.size()) {
-      if (s.spill_partition >= s.probe_spills->size()) {
+      if (const Status ts = Transaction::CheckThreadStatementTimeout();
+          ts != Status::kSuccess) {
+        s.spill_error = ts;
         s.have_probe_row = false;
         return false;
       }
-      StatusOr<std::vector<PositionedRow>> next_part =
-          (*s.probe_spills)[s.spill_partition++].ReadAllPositioned();
-      if (!next_part.HasValue()) {
-        s.spill_error = next_part.GetStatus();
-        s.have_probe_row = false;
-        return false;
-      }
-      s.spill_cache = next_part.MoveValue();
+      s.spill_cache.clear();
       s.spill_cursor = 0;
+      if (!s.spill_reader.has_value()) {
+        while (s.spill_partition < s.probe_spills->size() &&
+               (*s.probe_spills)[s.spill_partition].Empty()) {
+          ++s.spill_partition;
+        }
+        if (s.spill_partition >= s.probe_spills->size()) {
+          s.have_probe_row = false;
+          return false;
+        }
+        StatusOr<SpillFile::RowReader> opened =
+            (*s.probe_spills)[s.spill_partition++].OpenPositionedReader();
+        if (!opened.HasValue()) {
+          s.spill_error = opened.GetStatus();
+          s.have_probe_row = false;
+          return false;
+        }
+        s.spill_reader = opened.MoveValue();
+      }
+      Row row;
+      RowPosition pos;
+      bool has_row = false;
+      while (s.spill_cache.size() < kDefaultVectorSize) {
+        const Status st = s.spill_reader->NextPositioned(&row, &pos, &has_row);
+        if (st != Status::kSuccess) {
+          s.spill_error = st;
+          s.spill_reader.reset();
+          s.have_probe_row = false;
+          return false;
+        }
+        if (!has_row) {
+          s.spill_reader.reset();
+          break;
+        }
+        s.spill_cache.emplace_back(std::move(row), pos);
+      }
     }
     s.probe_index = s.spill_cursor++;
     s.have_probe_row = true;
@@ -2622,7 +3709,11 @@ Status HashJoin::SetupInMemoryJoin() {
       runtime_filter_active_ && s.probe_rows->size() < kParallelProbeMinRows;
   if (s.defer_build) {
     s.linear_keys.reserve(build_count);
+    size_t key_iter = 0;
     for (const PositionedRow& item : *s.build_rows) {
+      if ((key_iter++ & 4095U) == 0) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       JoinState::LinearKey key;
       key.valid = EncodeJoinKeyInto(item.first, *s.build_cols, &key.bytes,
                                     NullSafeArg());
@@ -2674,53 +3765,10 @@ template <typename RightCont>
 void HashJoin::JoinPartitionPair(const std::vector<PositionedRow>& left_part,
                                  const RightCont& right_part,
                                  std::vector<PositionedRow>* out) {
-  if (left_part.empty() || right_part.empty()) {
-    return;
-  }
-  const bool left_builds = SumRowBytes(left_part) < SumRowBytes(right_part);
-  // Partitioned paths re-derive the key domain per pair; the byte encoding
-  // is domain-safe for any input, so no int fast path here.
-  const SideIndex build =
-      left_builds
-          ? BuildSideIndex(left_part, left_cols_, std::nullopt, NullSafeArg())
-          : BuildSideIndex(right_part, right_cols_, std::nullopt,
-                           NullSafeArg());
-  const std::vector<slot_t>& probe_cols =
-      left_builds ? right_cols_ : left_cols_;
-  std::string scratch;
-  if (left_builds) {
-    for (size_t probe_index = 0; probe_index < right_part.size();
-         ++probe_index) {
-      PrefetchProbeRow(right_part, probe_index + 8);
-      const auto& probe_row = right_part[probe_index];
-      const KeyRef k = KeyOf(RowOf(probe_row), probe_cols, build.mode,
-                             build.int_type, &scratch, NullSafeArg());
-      if (!k.valid) {
-        continue;
-      }
-      for (size_t e = build.index.Find(k.hash, k.int_key, k.byte_key);
-           e != JoinHashIndex::kNil; e = build.index.ChainNext(e)) {
-        const PositionedRow& b = left_part[build.index.RowIndex(e)];
-        out->emplace_back(b.first + RowOf(probe_row), b.second);
-      }
-    }
-  } else {
-    for (size_t probe_index = 0; probe_index < left_part.size();
-         ++probe_index) {
-      PrefetchProbeRow(left_part, probe_index + 8);
-      const PositionedRow& probe = left_part[probe_index];
-      const KeyRef k = KeyOf(probe.first, probe_cols, build.mode,
-                             build.int_type, &scratch, NullSafeArg());
-      if (!k.valid) {
-        continue;
-      }
-      for (size_t e = build.index.Find(k.hash, k.int_key, k.byte_key);
-           e != JoinHashIndex::kNil; e = build.index.ChainNext(e)) {
-        out->emplace_back(
-            probe.first + RowOf(right_part[build.index.RowIndex(e)]),
-            probe.second);
-      }
-    }
+  if (const Status st = JoinPartitionPairChecked(
+          left_part, right_part, left_cols_, right_cols_, NullSafeArg(), out);
+      st != Status::kSuccess) {
+    FailWith(st);
   }
 }
 
@@ -2751,34 +3799,79 @@ Status HashJoin::SetupBothSpilled() {
       if (p >= kReactiveSpillPartitions) {
         break;
       }
-      StatusOr<std::vector<PositionedRow>> left_part =
-          s.left.spills[p].ReadAllPositioned();
-      StatusOr<std::vector<PositionedRow>> right_part =
-          s.right.spills[p].ReadAllPositioned();
-      if (!left_part.HasValue() || !right_part.HasValue()) {
+      std::vector<PositionedRow> left_part;
+      std::vector<PositionedRow> right_part;
+      const Status left_st =
+          ReadPositionedRowsFromSpill(s.left.spills[p], &left_part);
+      const Status right_st =
+          ReadPositionedRowsFromSpill(s.right.spills[p], &right_part);
+      if (left_st != Status::kSuccess || right_st != Status::kSuccess) {
         std::scoped_lock lock(error_mutex);
         if (error == Status::kSuccess) {
-          error = left_part.HasValue() ? right_part.GetStatus()
-                                       : left_part.GetStatus();
+          error = left_st != Status::kSuccess ? left_st : right_st;
         }
         return;
       }
-      JoinPartitionPair(left_part.Value(), right_part.Value(),
-                        &s.part_outputs[p]);
+      if (const Status join_st = JoinPartitionPairChecked(
+              left_part, right_part, left_cols_, right_cols_, NullSafeArg(),
+              &s.part_outputs[p]);
+          join_st != Status::kSuccess) {
+        std::scoped_lock lock(error_mutex);
+        if (error == Status::kSuccess) {
+          error = join_st;
+        }
+        return;
+      }
     }
   }));
   if (error != Status::kSuccess) {
     return error;
   }
-  size_t output_bytes = 0;
+  size_t out_iter = 0;
   join_matches_ = 0;
-  for (const auto& part : s.part_outputs) {
+  for (size_t p_idx = 0; p_idx < s.part_outputs.size(); ++p_idx) {
+    auto& part = s.part_outputs[p_idx];
     join_matches_ += part.size();
-    for (const auto& item : part) {
-      output_bytes += EstimateRowBytes(item.first);
+    for (size_t r_idx = 0; r_idx < part.size(); ++r_idx) {
+      if ((out_iter++ & 4095U) == 0) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
+      if (s.output_spill.active) {
+        RETURN_IF_FAIL(
+            s.output_spill.file.Append(part[r_idx].first, part[r_idx].second));
+        continue;
+      }
+      if (!output_charge_.TryAdd(EstimateRowBytes(part[r_idx].first))) {
+        s.output_spill.active = true;
+        output_charge_.ReleaseAll();
+        size_t flush_iter = 0;
+        for (size_t prev_p = 0; prev_p <= p_idx; ++prev_p) {
+          const size_t limit =
+              prev_p < p_idx ? s.part_outputs[prev_p].size() : r_idx;
+          for (size_t prev_i = 0; prev_i < limit; ++prev_i) {
+            if ((flush_iter++ & 4095U) == 0) {
+              RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+            }
+            RETURN_IF_FAIL(s.output_spill.file.Append(
+                s.part_outputs[prev_p][prev_i].first,
+                s.part_outputs[prev_p][prev_i].second));
+          }
+          if (prev_p < p_idx) {
+            std::vector<PositionedRow>{}.swap(s.part_outputs[prev_p]);
+          }
+        }
+        RETURN_IF_FAIL(
+            s.output_spill.file.Append(part[r_idx].first, part[r_idx].second));
+      }
+    }
+    if (s.output_spill.active) {
+      std::vector<PositionedRow>{}.swap(part);
     }
   }
-  output_charge_.Add(output_bytes);
+  if (s.output_spill.active) {
+    std::vector<std::vector<PositionedRow>>{}.swap(s.part_outputs);
+    RETURN_IF_FAIL(s.output_spill.file.FinishWriting());
+  }
   return Status::kSuccess;
 }
 
@@ -2810,6 +3903,7 @@ Status HashJoin::RunStripedProbe() {
     const size_t begin = worker * chunk;
     const size_t end = std::min(n, begin + chunk);
     std::string scratch;
+    size_t chain_iter = 0;
     for (size_t i = begin; i < end; ++i) {
       if ((i & 4095U) == 0) {
         if (const Status ts = Transaction::CheckThreadStatementTimeout();
@@ -2836,6 +3930,16 @@ Status HashJoin::RunStripedProbe() {
       const JoinHashIndex& table = s.shards[shard];
       for (size_t e = table.Find(k.hash, k.int_key, k.byte_key);
            e != JoinHashIndex::kNil; e = table.ChainNext(e)) {
+        if ((chain_iter++ & 4095U) == 0) {
+          if (const Status ts = Transaction::CheckThreadStatementTimeout();
+              ts != Status::kSuccess) {
+            std::scoped_lock lock(error_mutex);
+            if (error == Status::kSuccess) {
+              error = ts;
+            }
+            return;
+          }
+        }
         const PositionedRow& b = (*s.build_rows)[table.RowIndex(e)];
         const size_t match_bytes =
             EstimateRowBytes(b.first) + EstimateRowBytes(probe.first);
@@ -2864,8 +3968,12 @@ Status HashJoin::RunStripedProbe() {
     return Status::kSuccess;
   }
   size_t output_bytes = 0;
+  size_t out_iter = 0;
   for (const auto& stripe : outs) {
     for (const auto& item : stripe) {
+      if ((out_iter++ & 4095U) == 0) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       output_bytes += EstimateRowBytes(item.first);
     }
   }
@@ -2973,7 +4081,11 @@ Status HashJoin::MaterializeDynamicFilter() {
       const slot_t bcol = build_cols[ki];
       ValueType col_type = ValueType::kNull;
       bool col_supported = true;
+      size_t detect_iter = 0;
       for (const PositionedRow& item : build.rows) {
+        if ((detect_iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        }
         if (bcol >= item.first.Count()) {
           col_supported = false;
           break;
@@ -3011,7 +4123,11 @@ Status HashJoin::MaterializeDynamicFilter() {
         // Fold ASCII case so probe-side CI collation never causes false drops;
         // exact collated equality stays in the join.
         StringRuntimeFilterBuilder str_builder(/*case_insensitive=*/true);
+        size_t build_iter = 0;
         for (const PositionedRow& item : build.rows) {
+          if ((build_iter++ & 4095U) == 0) {
+            RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+          }
           const Value& key = item.first[bcol];
           if (key.IsNull()) {
             str_builder.ObserveNull();
@@ -3023,7 +4139,11 @@ Status HashJoin::MaterializeDynamicFilter() {
       } else {
         RuntimeFilterBuilder int_builder;
         int_builder.Reserve(build.rows.size());
+        size_t build_iter = 0;
         for (const PositionedRow& item : build.rows) {
+          if ((build_iter++ & 4095U) == 0) {
+            RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+          }
           const Value& key = item.first[bcol];
           if (key.IsNull()) {
             int_builder.ObserveNull();
@@ -3075,7 +4195,11 @@ Status HashJoin::MaterializeDynamicFilter() {
       StringRuntimeFilterBuilder tuple_builder(/*case_insensitive=*/false);
       std::string tuple_buf;
       bool tuple_ok = true;
+      size_t tuple_iter = 0;
       for (const PositionedRow& item : build.rows) {
+        if ((tuple_iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        }
         tuple_buf.clear();
         bool any_null = false;
         for (size_t ki = 0; ki < key_count; ++ki) {
@@ -3169,7 +4293,36 @@ bool HashJoin::EmitNextMatch(Row* dst, RowPosition* rp) {
         ++join_matches_;
         return true;
       }
+      if (h.left_cursor >= h.cur_left.size() && h.left_reader.has_value() &&
+          !h.left_eof) {
+        constexpr size_t kHybridLeftBatchRows = 64;
+        h.cur_left.clear();
+        h.left_cursor = 0;
+        Row row;
+        RowPosition pos;
+        bool has_row = false;
+        while (h.cur_left.size() < kHybridLeftBatchRows) {
+          const Status st = h.left_reader->NextPositioned(&row, &pos, &has_row);
+          if (st != Status::kSuccess) {
+            s.spill_error = st;
+            return false;
+          }
+          if (!has_row) {
+            h.left_eof = true;
+            h.left_reader.reset();
+            break;
+          }
+          h.cur_left.emplace_back(std::move(row), pos);
+        }
+      }
       while (h.left_cursor < h.cur_left.size()) {
+        if ((h.left_cursor & 4095U) == 0) {
+          if (const Status ts = Transaction::CheckThreadStatementTimeout();
+              ts != Status::kSuccess) {
+            s.spill_error = ts;
+            return false;
+          }
+        }
         const PositionedRow& lp = h.cur_left[h.left_cursor++];
         const KeyRef k =
             KeyOf(lp.first, left_cols_, h.cur_right_index.mode,
@@ -3187,74 +4340,171 @@ bool HashJoin::EmitNextMatch(Row* dst, RowPosition* rp) {
       if (h.match_entry != JoinHashIndex::kNil) {
         continue;
       }
-      // Current partition exhausted: release its memory before loading next.
+      if (h.left_reader.has_value() && !h.left_eof) {
+        continue;
+      }
+      // Current block's left scan finished: release its memory before loading
+      // the next right block of the same partition or advancing to the next
+      // one.
       h.cur_left.clear();
       h.cur_left.shrink_to_fit();
+      h.left_reader.reset();
+      h.left_eof = false;
       h.cur_right.clear();
       h.cur_right.shrink_to_fit();
       h.cur_right_index = SideIndex{};
       h.resident_charge.ReleaseAll();
       h.left_cursor = 0;
 
+      auto load_right_block = [&](size_t p) -> StatusOr<bool> {
+        QueryMemoryCharge part_charge;
+        Row r;
+        size_t r_iter = 0;
+        while (!h.right_eof) {
+          if ((r_iter++ & 4095U) == 0) {
+            RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+          }
+          if (h.stashed_right.has_value()) {
+            r = std::move(*h.stashed_right);
+            h.stashed_right.reset();
+          } else {
+            bool has_r = false;
+            RETURN_IF_FAIL(h.right_reader->Next(&r, &has_r));
+            if (!has_r) {
+              h.right_eof = true;
+              break;
+            }
+          }
+          if (!part_charge.TryAdd(EstimateRowBytes(r))) {
+            if (h.cur_right.empty()) {
+              const QueryMemoryBudget& budget = QueryMemoryBudget::Global();
+              const size_t hard_limit = budget.Limit();
+              const size_t used = budget.Used();
+              const size_t row_bytes = EstimateRowBytes(r);
+              if (hard_limit > 0 && used + row_bytes > hard_limit) {
+                return StatusError(StatusCode::kMemoryLimitExceeded,
+                                   "HashJoin hybrid right partition exceeds "
+                                   "query memory budget");
+              }
+              // Single row fits within hard Limit() (inside the 80% soft
+              // reserve margin): stream it as a 1-row block instead of
+              // deadlocking or forcing budget over-commit.
+              h.cur_right.push_back(std::move(r));
+              break;
+            }
+            h.stashed_right = std::move(r);
+            break;
+          }
+          h.cur_right.push_back(std::move(r));
+        }
+        if (h.cur_right.empty()) {
+          return false;
+        }
+        StatusOr<SpillFile::RowReader> lr_or =
+            h.left_spills[p].OpenPositionedReader();
+        if (!lr_or.HasValue()) {
+          h.cur_right.clear();
+          return lr_or.GetStatus();
+        }
+        h.left_reader = lr_or.MoveValue();
+        h.left_eof = false;
+        h.resident_charge = std::move(part_charge);
+        Status build_st = Status::kSuccess;
+        h.cur_right_index = BuildSideIndex(
+            h.cur_right, right_cols_, std::nullopt, NullSafeArg(), &build_st);
+        if (build_st != Status::kSuccess) {
+          h.cur_right.clear();
+          h.left_reader.reset();
+          h.resident_charge.ReleaseAll();
+          return build_st;
+        }
+        return true;
+      };
+
       bool loaded = false;
-      while (h.part_idx < h.left_spills.size()) {
+      if (h.right_reader.has_value() &&
+          (!h.right_eof || h.stashed_right.has_value())) {
+        StatusOr<bool> next_block = load_right_block(h.cur_part);
+        if (!next_block.HasValue()) {
+          s.spill_error = next_block.GetStatus();
+          return false;
+        }
+        if (next_block.Value()) {
+          loaded = true;
+        }
+      }
+      while (!loaded && h.part_idx < h.left_spills.size()) {
+        if (const Status ts = Transaction::CheckThreadStatementTimeout();
+            ts != Status::kSuccess) {
+          s.spill_error = ts;
+          return false;
+        }
         const size_t p = h.part_idx++;
         if (h.left_spills[p].Empty() || h.right_spills[p].Empty()) {
           continue;
         }
-        const uint64_t left_file_bytes = h.left_spills[p].FileBytes();
-        const uint64_t right_file_bytes = h.right_spills[p].FileBytes();
-        constexpr uint64_t kMaxSizeT = std::numeric_limits<size_t>::max();
-        const auto est_bytes =
-            static_cast<size_t>(left_file_bytes > kMaxSizeT - right_file_bytes
-                                    ? kMaxSizeT
-                                    : left_file_bytes + right_file_bytes);
-        // Charge the estimated partition bytes before materializing so the
-        // budget reflects the upcoming allocation and automatically rolls back
-        // if reading either spill file fails.
-        QueryMemoryCharge pre_charge;
-        if (!pre_charge.TryAdd(est_bytes)) {
-          pre_charge.Add(est_bytes);
-        }
-        auto left_or = h.left_spills[p].ReadAllPositioned();
-        if (!left_or.HasValue()) {
-          s.spill_error = left_or.GetStatus();
+        StatusOr<SpillFile::RowReader> rr_or =
+            h.right_spills[p].OpenRowReader();
+        if (!rr_or.HasValue()) {
+          s.spill_error = rr_or.GetStatus();
           return false;
         }
-        auto right_or = h.right_spills[p].ReadAllRows();
-        if (!right_or.HasValue()) {
-          s.spill_error = right_or.GetStatus();
+        h.right_reader = rr_or.MoveValue();
+        h.stashed_right.reset();
+        h.right_eof = false;
+        h.cur_part = p;
+        StatusOr<bool> first_block = load_right_block(p);
+        if (!first_block.HasValue()) {
+          h.right_reader.reset();
+          h.stashed_right.reset();
+          h.right_eof = true;
+          s.spill_error = first_block.GetStatus();
           return false;
         }
-        h.cur_left = left_or.MoveValue();
-        h.cur_right = right_or.MoveValue();
-        if (h.cur_left.empty() || h.cur_right.empty()) {
-          h.cur_left.clear();
-          h.cur_right.clear();
-          continue;
+        if (first_block.Value()) {
+          loaded = true;
+          break;
         }
-        size_t part_bytes = 0;
-        for (const PositionedRow& pr : h.cur_left) {
-          part_bytes += EstimateRowBytes(pr.first);
-        }
-        for (const Row& r : h.cur_right) {
-          part_bytes += EstimateRowBytes(r);
-        }
-        if (part_bytes > pre_charge.Bytes()) {
-          pre_charge.Add(part_bytes - pre_charge.Bytes());
-        } else if (part_bytes < pre_charge.Bytes()) {
-          pre_charge.Release(pre_charge.Bytes() - part_bytes);
-        }
-        h.resident_charge = std::move(pre_charge);
-        h.cur_right_index = BuildSideIndex(h.cur_right, right_cols_,
-                                           std::nullopt, NullSafeArg());
-        loaded = true;
-        break;
+        h.right_reader.reset();
+        h.stashed_right.reset();
+        h.right_eof = true;
       }
       if (!loaded) {
+        h.right_reader.reset();
+        h.stashed_right.reset();
+        h.right_eof = true;
         return false;
       }
     }
+  }
+  if (s.output_spill.active) {
+    auto& osp = s.output_spill;
+    if (osp.eof) {
+      return false;
+    }
+    if (!osp.reader.has_value()) {
+      StatusOr<SpillFile::RowReader> opened = osp.file.OpenPositionedReader();
+      if (!opened.HasValue()) {
+        s.spill_error = opened.GetStatus();
+        return false;
+      }
+      osp.reader = opened.MoveValue();
+    }
+    RowPosition pos;
+    bool has_row = false;
+    const Status st = osp.reader->NextPositioned(dst, &pos, &has_row);
+    if (st != Status::kSuccess) {
+      s.spill_error = st;
+      return false;
+    }
+    if (!has_row) {
+      osp.eof = true;
+      return false;
+    }
+    if (rp != nullptr) {
+      *rp = pos;
+    }
+    return true;
   }
   if (!s.stripe_outputs.empty() || !s.part_outputs.empty()) {
     auto& queues = s.stripe_outputs.empty() ? s.part_outputs : s.stripe_outputs;
@@ -3268,18 +4518,40 @@ bool HashJoin::EmitNextMatch(Row* dst, RowPosition* rp) {
         }
         return true;
       }
+      if ((s.queue_index & 4095U) == 0) {
+        if (const Status ts = Transaction::CheckThreadStatementTimeout();
+            ts != Status::kSuccess) {
+          s.spill_error = ts;
+          return false;
+        }
+      }
       ++s.queue_index;
       s.queue_offset = 0;
     }
     return false;
   }
 
+  size_t probe_iter = 0;
   while (true) {
+    if ((probe_iter++ & 4095U) == 0) {
+      if (const Status ts = Transaction::CheckThreadStatementTimeout();
+          ts != Status::kSuccess) {
+        s.spill_error = ts;
+        return false;
+      }
+    }
     // Nested-loop phase: stream the current probe row's linear matches over
     // the pre-encoded build keys (small build, outer still below the switch
     // threshold).
     if (s.nl_row_active) {
       while (s.nl_pos < s.linear_keys.size()) {
+        if ((s.nl_pos & 4095U) == 0) {
+          if (const Status ts = Transaction::CheckThreadStatementTimeout();
+              ts != Status::kSuccess) {
+            s.spill_error = ts;
+            return false;
+          }
+        }
         const JoinState::LinearKey& b = s.linear_keys[s.nl_pos];
         const size_t build_index = s.nl_pos;
         ++s.nl_pos;
@@ -3418,12 +4690,16 @@ Status HashJoin::MaterializeHybrid() {
   size_t right_total_rows = 0;
   size_t left_total_rows = 0;
   size_t hybrid_peak_bytes = 0;
+  size_t right_iter = 0;
   while (right_->NextBatch(&batch) != 0) {
     if (!resident_reserved && batch.Size() > 0) {
       resident_right.reserve(std::max(batch.Size(), kDefaultVectorSize));
       resident_reserved = true;
     }
     for (size_t i = 0; i < batch.Size(); ++i) {
+      if ((right_iter++ & 4095U) == 0) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       Row row = batch.RowAt(i);
       if (!EncodeJoinKeyInto(row, right_cols_, &key, NullSafeArg())) {
         continue;
@@ -3446,8 +4722,12 @@ Status HashJoin::MaterializeHybrid() {
   }
   RETURN_IF_FAIL(right_->GetStatus());
 
+  size_t left_iter = 0;
   while (left_->NextBatch(&batch) != 0) {
     for (size_t i = 0; i < batch.Size(); ++i) {
+      if ((left_iter++ & 4095U) == 0) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       Row row = batch.RowAt(i);
       const RowPosition position = batch.PositionAt(i);
       if (!EncodeJoinKeyInto(row, left_cols_, &key, NullSafeArg())) {
@@ -3476,13 +4756,20 @@ Status HashJoin::MaterializeHybrid() {
   // partition 0 directly from memory without ever materializing `output_`.
   const bool part0_resident = right_spill[0].Empty() && left_spill[0].Empty();
   if (!part0_resident) {
+    size_t spill_iter = 0;
     for (const Row& right_row : resident_right) {
+      if ((spill_iter++ & 4095U) == 0) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       if (Status st_sp = right_spill[0].Append(right_row);
           st_sp != Status::kSuccess) {
         return st_sp;
       }
     }
     for (const PositionedRow& left_row : resident_left) {
+      if ((spill_iter++ & 4095U) == 0) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       if (Status st_sp = left_spill[0].Append(left_row.first, left_row.second);
           st_sp != Status::kSuccess) {
         return st_sp;
@@ -3497,6 +4784,9 @@ Status HashJoin::MaterializeHybrid() {
 
   size_t non_empty_spills = 0;
   for (size_t i = 0; i < partitions; ++i) {
+    if ((i & 4095U) == 0) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    }
     if (Status st_sp = left_spill[i].FinishWriting();
         st_sp != Status::kSuccess) {
       return st_sp;
@@ -3519,8 +4809,10 @@ Status HashJoin::MaterializeHybrid() {
   if (part0_resident && !resident_left.empty() && !resident_right.empty()) {
     h.cur_left = std::move(resident_left);
     h.cur_right = std::move(resident_right);
-    h.cur_right_index =
-        BuildSideIndex(h.cur_right, right_cols_, std::nullopt, NullSafeArg());
+    Status build_st = Status::kSuccess;
+    h.cur_right_index = BuildSideIndex(h.cur_right, right_cols_, std::nullopt,
+                                       NullSafeArg(), &build_st);
+    RETURN_IF_FAIL(build_st);
     h.part_idx = 1;
   } else {
     resident_left.clear();

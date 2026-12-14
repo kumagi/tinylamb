@@ -356,7 +356,10 @@ TEST(ExprOracleFuzzer, ReplayPinnedReassociateAddOverflowRegression) {
 // Seeded end-to-end runs: rewrite equivalence plus engine-vs-AST-reference
 // for every generated expression. A non-empty report is a logic bug in the
 // rewrite rules, the optimizer, or the executor.
-TEST(ExprOracleFuzzer, SeededIterationsHoldOracles) {
+class ExprOracleDefaultTest : public ::testing::TestWithParam<uint32_t> {};
+constexpr uint32_t kDefaultOpsShards = 4;
+
+TEST_P(ExprOracleDefaultTest, SeededIterationsHoldOracles) {
   int ran = 0;
   int engine_ran = 0;
   const char* scale = ::tinylamb::platform::GetEnv("TINYLAMB_FUZZ_ITERS");
@@ -370,7 +373,9 @@ TEST(ExprOracleFuzzer, SeededIterationsHoldOracles) {
       kIterations = static_cast<int>(parsed);
     }
   }
-  for (uint32_t seed = 0; std::cmp_less(seed, kIterations); ++seed) {
+  const uint32_t shard = GetParam();
+  for (uint32_t seed = shard; std::cmp_less(seed, kIterations);
+       seed += kDefaultOpsShards) {
     const auto seed32 = seed;
     const uint64_t packed = (static_cast<uint64_t>(seed32) << 32) | seed32;
     std::mt19937 rng(seed32);
@@ -390,11 +395,19 @@ TEST(ExprOracleFuzzer, SeededIterationsHoldOracles) {
     }
     ++ran;
   }
-  EXPECT_EQ(ran, kIterations);
+  const auto iterations = static_cast<uint32_t>(kIterations);
+  EXPECT_EQ(ran,
+            (iterations + kDefaultOpsShards - 1 - shard) / kDefaultOpsShards);
   // The engine oracle must actually execute (not skip every iteration),
   // or the sweep is vacuous.
-  EXPECT_GT(engine_ran, kIterations / 2);
+  if (ran > 0) {
+    EXPECT_GT(engine_ran, 0);
+    EXPECT_GT(engine_ran, ran / 2);
+  }
 }
+
+INSTANTIATE_TEST_SUITE_P(SeedShards, ExprOracleDefaultTest,
+                         ::testing::Range(uint32_t{0}, kDefaultOpsShards));
 
 class ExprOracleExtendedTest : public ::testing::TestWithParam<uint32_t> {};
 constexpr uint32_t kExtendedOpsShards = 12;
@@ -478,7 +491,10 @@ TEST(ExprOracleFuzzer, TestFileRoundTripAndReplay) {
   EXPECT_FALSE(ParseExprOracleTest("-- tinylamb-expr-oracle-test v1\n", &junk));
 }
 
-TEST(ExprOracleFuzzer, RowAwareNullRejectAndDifferentialEquivalence) {
+class ExprOracleRowAwareTest : public ::testing::TestWithParam<uint32_t> {};
+constexpr uint32_t kRowAwareShards = 8;
+
+TEST_P(ExprOracleRowAwareTest, RowAwareNullRejectAndDifferentialEquivalence) {
   const char* scale = ::tinylamb::platform::GetEnv("TINYLAMB_FUZZ_ITERS");
   int kIterations = 64;
   if (scale != nullptr) {
@@ -490,10 +506,12 @@ TEST(ExprOracleFuzzer, RowAwareNullRejectAndDifferentialEquivalence) {
       kIterations = static_cast<int>(parsed);
     }
   }
-  int null_reject_verified_count = 0;
+  int ran = 0;
   int engine_ran_count = 0;
 
-  for (uint32_t seed = 0; std::cmp_less(seed, kIterations); ++seed) {
+  const uint32_t shard = GetParam();
+  for (uint32_t seed = shard; std::cmp_less(seed, kIterations);
+       seed += kRowAwareShards) {
     const auto seed32 = seed;
     const uint64_t packed = (static_cast<uint64_t>(seed32) << 32) | seed32;
     std::mt19937 rng(seed32);
@@ -504,18 +522,45 @@ TEST(ExprOracleFuzzer, RowAwareNullRejectAndDifferentialEquivalence) {
     EXPECT_EQ(trace.seed, packed);
     EXPECT_FALSE(trace.predicate_sql.empty());
     EXPECT_GT(trace.total_rows, 0U);
-    if (trace.null_reject_verified) {
-      ++null_reject_verified_count;
-    }
     if (trace.engine_ran) {
       ++engine_ran_count;
     }
+    ++ran;
   }
 
-  EXPECT_EQ(engine_ran_count, kIterations);
-  EXPECT_GT(null_reject_verified_count, 0)
+  EXPECT_EQ(engine_ran_count, ran);
+}
+
+INSTANTIATE_TEST_SUITE_P(SeedShards, ExprOracleRowAwareTest,
+                         ::testing::Range(uint32_t{0}, kRowAwareShards));
+
+TEST(ExprOracleFuzzer, RowAwareNullRejectCoverageAcrossSweeps) {
+  int base_verified = 0;
+  for (uint32_t seed = 0; seed < 64; ++seed) {
+    bool verified = false;
+    ASSERT_EQ(VerifyRowNullRejectionForSeed(seed, {}, &verified), "");
+    if (verified) {
+      ++base_verified;
+    }
+  }
+  EXPECT_GT(base_verified, 0)
       << "Expected null rejection verification to trigger on generated "
          "predicates";
+
+  ExprGenConfig config;
+  config.extended_ops = true;
+  int ext_verified = 0;
+  for (uint32_t seed = 0; seed < 100; ++seed) {
+    bool verified = false;
+    ASSERT_EQ(VerifyRowNullRejectionForSeed(seed + 1000, config, &verified),
+              "");
+    if (verified) {
+      ++ext_verified;
+    }
+  }
+  EXPECT_GT(ext_verified, 0)
+      << "Expected null rejection verification to trigger on generated "
+         "extended-op predicates";
 }
 
 TEST(ExprOracleFuzzer, RowTraceReplayEquivalence) {
@@ -534,32 +579,37 @@ TEST(ExprOracleFuzzer, RowTraceReplayEquivalence) {
   EXPECT_NE(ReplayRowExprOracleTrace(tampered, false), "");
 }
 
-TEST(ExprOracleFuzzer, RowAwareExtendedOpsEquivalence) {
+class ExprOracleRowAwareExtendedTest
+    : public ::testing::TestWithParam<uint32_t> {};
+constexpr uint32_t kRowAwareExtendedShards = 12;
+
+TEST_P(ExprOracleRowAwareExtendedTest, RowAwareExtendedOpsEquivalence) {
   ExprGenConfig config;
   config.extended_ops = true;
   constexpr int kIterations = 100;
-  int null_reject_verified_count = 0;
+  int ran = 0;
   int engine_ran_count = 0;
 
-  for (uint32_t seed = 0; seed < static_cast<uint32_t>(kIterations); ++seed) {
+  const uint32_t shard = GetParam();
+  for (uint32_t seed = shard; seed < static_cast<uint32_t>(kIterations);
+       seed += kRowAwareExtendedShards) {
     std::mt19937 rng(seed + 1000);
     RowExprOracleTrace trace;
     trace.seed = (static_cast<uint64_t>(seed + 1000) << 32) | (seed + 1000);
     std::string report = RunRowExprOracleIteration(rng, false, &trace, config);
     ASSERT_EQ(report, "") << "Seed " << seed << " failed:\n" << report;
-    if (trace.null_reject_verified) {
-      ++null_reject_verified_count;
-    }
     if (trace.engine_ran) {
       ++engine_ran_count;
     }
+    ++ran;
   }
 
-  EXPECT_EQ(engine_ran_count, kIterations);
-  EXPECT_GT(null_reject_verified_count, 0)
-      << "Expected null rejection verification to trigger on generated "
-         "extended-op predicates";
+  EXPECT_EQ(engine_ran_count, ran);
 }
+
+INSTANTIATE_TEST_SUITE_P(SeedShards, ExprOracleRowAwareExtendedTest,
+                         ::testing::Range(uint32_t{0},
+                                          kRowAwareExtendedShards));
 
 TEST(ExprOracleFuzzer, ReplayPinnedFuzzFindingsRegressions) {
   // Row-aware ABS(INT64_MIN) error-suppression regressions:

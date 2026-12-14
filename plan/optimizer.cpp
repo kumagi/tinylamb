@@ -65,6 +65,7 @@
 #include "plan/product_plan.hpp"
 #include "plan/projection_plan.hpp"
 #include "plan/relational_plan.hpp"
+#include "plan/sort_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "query/query_data.hpp"
 #include "query/statement.hpp"
@@ -81,6 +82,34 @@
 
 namespace tinylamb {
 namespace {
+
+// Keeps safe relational rules active under TABLESAMPLE (e.g. join
+// commutativity, projection pushdown, and filter pushdown on unsampled join
+// partners) while excluding rules that bypass sample_barrier groups via
+// EnsureGroup, duplicate unseeded sample nodes across UNION ALL, or collapse
+// self-joins / 1:1 base-table containment across sampled relations.
+cascades::RuleSet BuildSampleSafeRuleSet(const cascades::RuleSet& base) {
+  cascades::RuleSet safe = base;
+  static constexpr std::string_view kExcludedSampleRules[] = {
+      "join_enumeration",
+      "join_associativity_left",
+      "join_associativity_right",
+      "or_to_union",
+      "full_outer_join_decomposition",
+      "self_join_elimination",
+      "self_join_agg_to_window",
+      "topn_push_through_proven_one_to_one_join",
+      "limit_push_through_proven_one_to_one_join",
+      "setop_empty_simplification",
+      "setop_empty_identity",
+      "join_empty_simplification",
+      "join_on_false_to_empty",
+  };
+  for (const std::string_view rule_name : kExcludedSampleRules) {
+    safe.Remove(rule_name);
+  }
+  return safe;
+}
 
 void AttachAppliedRuleNames(const Plan& plan,
                             const cascades::SearchEngine& search) {
@@ -3210,8 +3239,10 @@ bool Optimizer::SupportsGrouping(const std::vector<Expression>& keys,
 StatusOr<Plan> Optimizer::OptimizeGrouping(
     const QueryData& core, const Plan& input,
     const std::vector<Expression>& keys,
-    const std::vector<NamedExpression>& outputs, TransactionContext& ctx) {
-  if (!SupportsGrouping(keys, outputs)) {
+    const std::vector<NamedExpression>& outputs, TransactionContext& ctx,
+    const OptimizerOptions& options) {
+  if (!SupportsGrouping(keys, outputs) ||
+      ContainsQueryExpression(core.where_)) {
     return Status::kNotImplemented;
   }
   std::vector<Expression> resolved_keys;
@@ -3289,7 +3320,7 @@ StatusOr<Plan> Optimizer::OptimizeGrouping(
   QueryData grouped = core;
   grouped.select_ = std::move(aggregates);
   grouped.grouping_keys_ = std::move(resolved_keys);
-  ASSIGN_OR_RETURN(Plan, aggregate, Optimize(grouped, ctx));
+  ASSIGN_OR_RETURN(Plan, aggregate, Optimize(grouped, ctx, options));
   Plan result = std::make_shared<ProjectionPlan>(aggregate, projection);
   result->SetExplainInfo(aggregate->ExplainInfo());
   return result;
@@ -4385,20 +4416,17 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
           const std::string pred_text = join.predicate && *join.predicate
                                             ? (*join.predicate)->ToString()
                                             : std::string("<null>");
-          const cascades::GroupId target =
-              i + 1 == query.from_.size()
-                  ? search_root
-                  // Key by the child group ids and predicate identity, not the
-                  // loop position: the same position can be reached from
-                  // different subtrees or predicates.
-                  : memo.EnsureDerivedGroup(
-                        covered, "sample_join|" + std::to_string(accumulated) +
-                                     "|" + std::to_string(right) + "|" +
-                                     std::to_string(pred_text.size()) + "/" +
-                                     pred_text);
+          // Key by the child group ids and predicate identity, never reusing
+          // search_root directly so the unsampled memo.Build join group cannot
+          // compete with sampled joins.
+          const cascades::GroupId target = memo.EnsureDerivedGroup(
+              covered, "sample_join|" + std::to_string(accumulated) + "|" +
+                           std::to_string(right) + "|" +
+                           std::to_string(pred_text.size()) + "/" + pred_text);
           memo.AddExpression(target, std::move(join));
           accumulated = target;
         }
+        search_root = accumulated;
       }
     } else if (left_join_chain) {
       const size_t preserved_count = query.outer_joins_.front().right_index;
@@ -4453,7 +4481,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   // Snapshot 1:1 proofs for TopN pushdown. Inner joins
   // only: outer-join memos carry kOuterJoin (never matched by the TopN push
   // rule), so marking there would be dead data.
-  if (!is_outer) {
+  if (!is_outer && query.samples_.empty()) {
     MarkProvenOneToOneJoins(query, ctx, memo,
                             options.allow_snapshot_proof_scans);
   }
@@ -4576,7 +4604,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
                                  .limit_count = query.limit_count_,
                                  .limit_offset = query.limit_offset_});
     search_root = topn;
-  } else if (!query.order_expressions_.empty() &&
+  } else if (decorrelations.empty() && !query.order_expressions_.empty() &&
              query.order_expressions_.size() == query.order_ascending_.size()) {
     const std::vector<Expression> sort_expressions =
         NormalizeOrderingForOutput(effective_order, projection_items);
@@ -4615,7 +4643,8 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   properties.require_row_position = query.require_row_position_;
   properties.wait_for_write_intent = query.wait_for_write_intent_;
   properties.access_method = options.access_method;
-  if (query.order_expressions_.size() == query.order_ascending_.size() &&
+  if (decorrelations.empty() &&
+      query.order_expressions_.size() == query.order_ascending_.size() &&
       !query.order_expressions_.empty()) {
     std::vector<ColumnName> ordering;
     ordering.reserve(query.order_expressions_.size());
@@ -4688,6 +4717,9 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   }
 
   cascades::RuleSet sample_rules;
+  if (!query.samples_.empty()) {
+    sample_rules = BuildSampleSafeRuleSet(options.relational_rules);
+  }
   const cascades::RuleSet& active_logical_rules =
       query.samples_.empty() ? options.relational_rules : sample_rules;
   cascades::SearchEngine search(std::move(memo), active_logical_rules);
@@ -4778,6 +4810,12 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       }
     }
   } decorrelation_depth_guard(!decorrelations.empty());
+  struct PreparedDecorrelation {
+    DecorrelationSpec spec;
+    Plan inner_plan;
+  };
+  std::vector<PreparedDecorrelation> prepared_decorrelations;
+  prepared_decorrelations.reserve(decorrelations.size());
   for (DecorrelationSpec& spec : decorrelations) {
     QueryData inner_query;
     inner_query.from_ = spec.from;
@@ -4786,24 +4824,41 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     if (!inner_query.where_) {
       inner_query.where_ = ConstantValueExp(Value(true));
     }
+    std::vector<ColumnName> projected_inner_cols;
+    projected_inner_cols.reserve(spec.inner_keys.size());
     for (const Expression& inner_key : spec.inner_keys) {
-      inner_query.select_.emplace_back(
-          inner_key->AsColumnValue().GetColumnName());
+      const ColumnName& col = inner_key->AsColumnValue().GetColumnName();
+      if (std::ranges::find(projected_inner_cols, col) ==
+          projected_inner_cols.end()) {
+        projected_inner_cols.push_back(col);
+        inner_query.select_.emplace_back(col);
+      }
     }
     ASSIGN_OR_RETURN(Plan, inner_plan, Optimize(inner_query, ctx, options));
+    prepared_decorrelations.push_back(PreparedDecorrelation{
+        .spec = std::move(spec), .inner_plan = std::move(inner_plan)});
+  }
+  // Order smaller build sides first so selective/small semi/anti joins reduce
+  // the outer stream before larger hash builds run.
+  std::ranges::stable_sort(
+      prepared_decorrelations,
+      [](const PreparedDecorrelation& a, const PreparedDecorrelation& b) {
+        return a.inner_plan->EmitRowCount() < b.inner_plan->EmitRowCount();
+      });
+  for (PreparedDecorrelation& item : prepared_decorrelations) {
     std::vector<ColumnName> outer_keys;
     std::vector<ColumnName> inner_keys;
-    outer_keys.reserve(spec.outer_keys.size());
-    inner_keys.reserve(spec.inner_keys.size());
-    for (const Expression& outer_key : spec.outer_keys) {
+    outer_keys.reserve(item.spec.outer_keys.size());
+    inner_keys.reserve(item.spec.inner_keys.size());
+    for (const Expression& outer_key : item.spec.outer_keys) {
       outer_keys.push_back(outer_key->AsColumnValue().GetColumnName());
     }
-    for (const Expression& inner_key : spec.inner_keys) {
+    for (const Expression& inner_key : item.spec.inner_keys) {
       inner_keys.push_back(inner_key->AsColumnValue().GetColumnName());
     }
     Plan joined = std::make_shared<ProductPlan>(
-        best->plan, std::move(outer_keys), inner_plan, std::move(inner_keys),
-        spec.kind);
+        best->plan, std::move(outer_keys), item.inner_plan,
+        std::move(inner_keys), item.spec.kind);
     // Hash semi reduction. The decorrelated
     // IN / EXISTS / NOT IN shape builds this ProductPlan directly instead of
     // going through the memo, so the marker is decided here -- against the very
@@ -4816,10 +4871,51 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       product->PreferSemiReduction();
     }
     preserve_explain(joined, best->plan);
-    if (inner_plan != nullptr && inner_plan->DependsOnSnapshotProof()) {
+    if (item.inner_plan != nullptr &&
+        item.inner_plan->DependsOnSnapshotProof()) {
       joined->MarkDependsOnSnapshotProof();
     }
     best->plan = std::move(joined);
+  }
+
+  // Decorrelated hash joins drop probe ordering when spilling/repartitioning,
+  // so ORDER BY was deferred out of the search memo and is enforced here.
+  const bool apply_deferred_sort =
+      !decorrelations.empty() && !query.order_expressions_.empty() &&
+      query.order_expressions_.size() == query.order_ascending_.size();
+  const auto wrap_post_sort =
+      [&](const std::vector<NamedExpression>& output_items) {
+        const std::vector<Expression> post_sort_expressions =
+            NormalizeOrderingForOutput(effective_order, output_items);
+        const Schema& sort_schema = best->plan->GetSchema();
+        std::vector<SortKey> sort_keys;
+        sort_keys.reserve(post_sort_expressions.size());
+        for (size_t i = 0; i < post_sort_expressions.size(); ++i) {
+          const std::optional<bool> nulls_first =
+              i < query.order_nulls_first_.size() ? query.order_nulls_first_[i]
+                                                  : std::nullopt;
+          sort_keys.push_back(
+              SortKey{.expression = post_sort_expressions[i],
+                      .ascending = query.order_ascending_[i],
+                      .nulls_first = nulls_first,
+                      .collation = CollationOfExpression(
+                          post_sort_expressions[i], sort_schema)});
+        }
+        SortMemoryPolicy sort_memory;
+        if (options.operator_memory_budget_bytes > 0) {
+          sort_memory.memory_budget_bytes =
+              options.operator_memory_budget_bytes;
+        }
+        sort_memory.estimated_row_bytes = cascades::EffectiveEstimatedRowBytes(
+            rule_context, sort_schema, kSortEstimatedRowBytes);
+        Plan sorted = MakeSortPlan(
+            best->plan, std::move(sort_keys),
+            static_cast<double>(best->plan->EmitRowCount()), sort_memory);
+        preserve_explain(sorted, best->plan);
+        best->plan = std::move(sorted);
+      };
+  if (apply_deferred_sort && (has_aggregate || hidden_order_keys_added)) {
+    wrap_post_sort(projection_items);
   }
 
   // Correlation keys added only for the semi/anti join and hidden ORDER BY
@@ -4849,6 +4945,9 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       Plan distinct = std::make_shared<DistinctPlan>(best->plan);
       preserve_explain(distinct, best->plan);
       best->plan = std::move(distinct);
+    }
+    if (apply_deferred_sort && !hidden_order_keys_added) {
+      wrap_post_sort(expanded_select);
     }
   }
 

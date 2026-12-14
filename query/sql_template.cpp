@@ -7,6 +7,7 @@
 #include <cctype>
 #include <cerrno>
 #include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -45,6 +46,7 @@
 #include "type/type.hpp"
 #include "type/value.hpp"
 #include "type/value_type.hpp"
+#include "type/vector.hpp"
 
 namespace tinylamb {
 namespace {
@@ -935,15 +937,25 @@ size_t DollarQuoteDelimiterEnd(std::string_view sql, size_t pos) {
 // doubled quote escapes.  Contents never reach the literal scanner, so an
 // apostrophe inside an identifier cannot start a string parameter.
 void AppendQuotedIdentifier(std::string_view sql, size_t& i,
-                            std::string& fingerprint, char quote) {
-  fingerprint.push_back(quote);
+                            std::string& fingerprint, std::string* expanded,
+                            std::string* parsed_sql, char quote) {
+  auto emit_char = [&](char ch) {
+    fingerprint.push_back(ch);
+    if (expanded != nullptr) {
+      expanded->push_back(ch);
+    }
+    if (parsed_sql != nullptr) {
+      parsed_sql->push_back(ch);
+    }
+  };
+  emit_char(quote);
   ++i;
   while (i < sql.size()) {
-    fingerprint.push_back(sql[i]);
+    emit_char(sql[i]);
     if (sql[i] == quote) {
       ++i;
       if (i < sql.size() && sql[i] == quote) {
-        fingerprint.push_back(quote);
+        emit_char(quote);
         ++i;
         continue;
       }
@@ -953,58 +965,371 @@ void AppendQuotedIdentifier(std::string_view sql, size_t& i,
   }
 }
 
-}  // namespace
+std::string QuoteSqlStringLiteral(std::string_view text) {
+  std::string out;
+  out.reserve(text.size() + 2U);
+  out.push_back('\'');
+  for (const unsigned char ch : text) {
+    if (ch == '\0') {
+      out += "\\x00";
+    } else if (ch == '\'' || ch == '\\') {
+      out.push_back('\\');
+      out.push_back(static_cast<char>(ch));
+    } else {
+      out.push_back(static_cast<char>(ch));
+    }
+  }
+  out.push_back('\'');
+  return out;
+}
 
-// The scanner is a quote/comment aware state machine mirroring
-// SplitSqlStatements: string literals, quoted identifiers, dollar-quoted
-// strings and comments are consumed atomically so that quote characters
-// inside them are never mistaken for literal delimiters (
-// the original design).
-SqlTemplate ExtractSqlTemplate(std::string_view sql) {
-  SqlTemplate result;
+std::string QuoteSqlBytesLiteral(std::string_view bytes) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(bytes.size() + 3U);
+  out += "b'";
+  for (const unsigned char ch : bytes) {
+    if (ch == '\'' || ch == '\\') {
+      out.push_back('\\');
+      out.push_back(static_cast<char>(ch));
+    } else if (ch >= 0x20U && ch <= 0x7eU) {
+      out.push_back(static_cast<char>(ch));
+    } else {
+      out += "\\x";
+      out.push_back(kHex[(ch >> 4U) & 0x0fU]);
+      out.push_back(kHex[ch & 0x0fU]);
+    }
+  }
+  out.push_back('\'');
+  return out;
+}
+
+std::string QuoteBacktickIdentifier(std::string_view ident) {
+  std::string out;
+  out.reserve(ident.size() + 2U);
+  out.push_back('`');
+  for (const char ch : ident) {
+    if (ch == '`') {
+      out.push_back('`');
+    }
+    out.push_back(ch);
+  }
+  out.push_back('`');
+  return out;
+}
+
+std::string FormatFiniteDoubleLiteral(double value) {
+  std::array<char, 64> buf{};
+  const auto res = std::to_chars(buf.data(), buf.data() + buf.size(), value,
+                                 std::chars_format::general);
+  std::string out =
+      res.ec == std::errc{} ? std::string(buf.data(), res.ptr) : "0.0";
+  if (out.find_first_of(".eE") == std::string::npos) {
+    out += ".0";
+  }
+  return out;
+}
+
+// Forward declaration for recursive ARRAY/STRUCT SQL literal formatting.
+std::string FormatValueAsSqlLiteral(  // NOLINT(misc-no-recursion)
+    const Value& value);
+
+std::string FormatValueAsSqlLiteral(  // NOLINT(misc-no-recursion)
+    const Value& value) {
+  if (value.IsNull() || value.type == ValueType::kNull) {
+    return "NULL";
+  }
+  switch (value.type) {
+    case ValueType::kNull:
+      return "NULL";
+    case ValueType::kInt64:
+      return std::to_string(value.value.int_value);
+    case ValueType::kDouble: {
+      const double d = value.value.double_value;
+      if (std::isnan(d)) {
+        return "CAST('NaN' AS FLOAT64)";
+      }
+      if (!std::isfinite(d)) {
+        return d > 0 ? "CAST('Infinity' AS FLOAT64)"
+                     : "CAST('-Infinity' AS FLOAT64)";
+      }
+      return FormatFiniteDoubleLiteral(d);
+    }
+    case ValueType::kVarChar:
+      return QuoteSqlStringLiteral(value.value.varchar_value);
+    case ValueType::kBytes:
+      if (value.IsVector()) {
+        uint16_t dim = 0;
+        if (PeekVectorDimension(value.value.varchar_value, &dim) ==
+            Status::kSuccess) {
+          StatusOr<std::string> formatted =
+              FormatVectorText(value.value.varchar_value);
+          if (formatted.HasValue()) {
+            return "CAST(" + QuoteSqlStringLiteral(formatted.Value()) +
+                   " AS VECTOR(" + std::to_string(dim) + "))";
+          }
+        }
+      }
+      return QuoteSqlBytesLiteral(value.value.varchar_value);
+    case ValueType::kDate:
+      return "DATE '" + value.AsString() + "'";
+    case ValueType::kNumeric:
+      return "NUMERIC '" + value.AsString() + "'";
+    case ValueType::kArray: {
+      std::string out = "[";
+      const auto& elems = value.ArrayElements();
+      for (size_t i = 0; i < elems.size(); ++i) {
+        if (i > 0) {
+          out += ", ";
+        }
+        out += FormatValueAsSqlLiteral(elems[i]);
+      }
+      out.push_back(']');
+      return out;
+    }
+    case ValueType::kStruct: {
+      std::string out = "STRUCT(";
+      const auto& fields = value.StructFields();
+      for (size_t i = 0; i < fields.size(); ++i) {
+        if (i > 0) {
+          out += ", ";
+        }
+        out += FormatValueAsSqlLiteral(fields[i].second);
+        if (!fields[i].first.empty()) {
+          out += " AS ";
+          out += QuoteBacktickIdentifier(fields[i].first);
+        }
+      }
+      out.push_back(')');
+      return out;
+    }
+  }
+  return "NULL";
+}
+
+// Tries to parse `$1..$N` at `pos` when `dollar_params != nullptr`. Returns:
+// - `false` if `sql[pos]` does not form a valid `$digits` parameter token,
+// - `true` and fills `zero_idx_out` & `token_end_out` if it is a `$N` token,
+// - `Status::kInvalidArgument` if `$0` or out-of-range index.
+StatusOr<bool> TryMatchDollarParamToken(std::string_view sql, size_t pos,
+                                        const std::vector<Value>* dollar_params,
+                                        size_t* zero_idx_out,
+                                        size_t* token_end_out) {
+  if (dollar_params == nullptr || pos + 1 >= sql.size() || sql[pos] != '$' ||
+      std::isdigit(static_cast<unsigned char>(sql[pos + 1])) == 0) {
+    return false;
+  }
+  if (pos > 0 && IsIdentChar(static_cast<unsigned char>(sql[pos - 1]))) {
+    return false;
+  }
+  size_t end = pos + 1;
+  while (end < sql.size() &&
+         std::isdigit(static_cast<unsigned char>(sql[end])) != 0) {
+    ++end;
+  }
+  if (end < sql.size() && IsIdentChar(static_cast<unsigned char>(sql[end]))) {
+    return false;
+  }
+  size_t param_num = 0;
+  const std::string_view digits = sql.substr(pos + 1, end - (pos + 1));
+  const auto res =
+      std::from_chars(digits.data(), digits.data() + digits.size(), param_num);
+  if (res.ec != std::errc{} || res.ptr != digits.data() + digits.size() ||
+      param_num == 0) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "there is no parameter $" + std::string(digits));
+  }
+  if (param_num > dollar_params->size()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "parameter index $" + std::string(digits) +
+                           " out of range (have " +
+                           std::to_string(dollar_params->size()) + ")");
+  }
+  *zero_idx_out = param_num - 1;
+  *token_end_out = end;
+  return true;
+}
+
+void AppendMaybeSeparatedMinus(std::string& out, std::string_view literal) {
+  if (!literal.empty() && literal.front() == '-' && !out.empty() &&
+      out.back() == '-') {
+    out.push_back(' ');
+  }
+  out.append(literal);
+}
+
+struct RenderedDollarParam {
+  std::string expanded_lit;
+  std::string parse_lit;
+  std::string fp_lit;
+  std::optional<Value> bind_default;
+};
+
+RenderedDollarParam RenderDollarParamForSlot(const Value& val,
+                                             bool after_timestamp_kw,
+                                             bool allow_slot_binding) {
+  RenderedDollarParam out;
+  if (val.IsNull() || val.type == ValueType::kNull) {
+    out.expanded_lit = "NULL";
+    out.parse_lit = "NULL";
+    out.fp_lit = "NULL";
+    return out;
+  }
+  out.expanded_lit = FormatValueAsSqlLiteral(val);
+  if (!allow_slot_binding) {
+    out.parse_lit = out.expanded_lit;
+    out.fp_lit = out.expanded_lit;
+    return out;
+  }
+  switch (val.type) {
+    case ValueType::kInt64:
+      out.parse_lit =
+          val.value.int_value >= 0 ? out.expanded_lit : std::string("0");
+      out.fp_lit = "0";
+      out.bind_default = Value(int64_t{0});
+      return out;
+    case ValueType::kDouble: {
+      const double d = val.value.double_value;
+      if (!std::isfinite(d)) {
+        out.parse_lit = out.expanded_lit;
+        out.fp_lit = out.expanded_lit;
+        return out;
+      }
+      out.parse_lit = !std::signbit(d) ? out.expanded_lit : std::string("0.0");
+      out.fp_lit = "0.0";
+      out.bind_default = Value(0.0);
+      return out;
+    }
+    case ValueType::kVarChar: {
+      const std::string_view sv = val.value.varchar_value;
+      if (sv.find('\0') != std::string_view::npos) {
+        out.parse_lit = out.expanded_lit;
+        out.fp_lit = out.expanded_lit;
+        return out;
+      }
+      if (after_timestamp_kw &&
+          !NormalizeTimestampText(std::string(sv)).has_value()) {
+        out.parse_lit = out.expanded_lit;
+        out.fp_lit = out.expanded_lit;
+        return out;
+      }
+      out.parse_lit = out.expanded_lit;
+      out.fp_lit = "'?'";
+      out.bind_default = Value(std::string());
+      return out;
+    }
+    case ValueType::kBytes:
+      if (val.IsVector()) {
+        out.parse_lit = out.expanded_lit;
+        out.fp_lit = out.expanded_lit;
+        return out;
+      }
+      out.parse_lit = out.expanded_lit;
+      out.fp_lit = "'?'";
+      out.bind_default = Value::Bytes(std::string());
+      return out;
+    case ValueType::kDate:
+      out.parse_lit = out.expanded_lit;
+      out.fp_lit = "DATE '?'";
+      out.bind_default = val;
+      return out;
+    case ValueType::kNull:
+    case ValueType::kNumeric:
+    case ValueType::kArray:
+    case ValueType::kStruct:
+      out.parse_lit = out.expanded_lit;
+      out.fp_lit = out.expanded_lit;
+      return out;
+  }
+  out.parse_lit = out.expanded_lit;
+  out.fp_lit = out.expanded_lit;
+  return out;
+}
+
+StatusOr<ParameterizedTemplatePlan> ScanSqlTemplateImpl(
+    std::string_view sql, const std::vector<Value>* dollar_params) {
+  ParameterizedTemplatePlan result;
   result.fingerprint.reserve(sql.size());
+  const bool expand_dollars = dollar_params != nullptr;
+  if (expand_dollars) {
+    result.expanded_sql.reserve(sql.size());
+    result.parse_sql.reserve(sql.size());
+  }
   result.templatable = true;
   size_t i = 0;
-  // End offset in `sql` of the most recent non-whitespace, non-comment token,
-  // so typed string prefixes like `TIMESTAMP /*c*/ '...'` or `DATETIME --c\n
-  // '...'` are recognized across arbitrary comments.
   size_t last_non_trivia_end = 0;
+  auto emit_verbatim_char = [&](char ch) {
+    result.fingerprint.push_back(ch);
+    if (expand_dollars) {
+      result.expanded_sql.push_back(ch);
+      result.parse_sql.push_back(ch);
+    }
+  };
+  auto emit_verbatim_slice = [&](std::string_view sv) {
+    result.fingerprint.append(sv);
+    if (expand_dollars) {
+      result.expanded_sql.append(sv);
+      result.parse_sql.append(sv);
+    }
+  };
+  auto append_inline_param = [&](Value val) {
+    result.base_parameters.push_back(std::move(val));
+    result.dollar_slot_indices.push_back(std::nullopt);
+  };
+  auto consume_structural_dollar = [&]() -> StatusOr<bool> {
+    size_t zero_idx = 0;
+    size_t end = 0;
+    ASSIGN_OR_RETURN(
+        bool, matched,
+        TryMatchDollarParamToken(sql, i, dollar_params, &zero_idx, &end));
+    if (!matched) {
+      return false;
+    }
+    result.required_parameter_count =
+        std::max(result.required_parameter_count, zero_idx + 1);
+    result.templatable = false;
+    const RenderedDollarParam rendered = RenderDollarParamForSlot(
+        (*dollar_params)[zero_idx], /*after_timestamp_kw=*/false,
+        /*allow_slot_binding=*/false);
+    result.fingerprint.append(rendered.fp_lit);
+    if (expand_dollars) {
+      AppendMaybeSeparatedMinus(result.expanded_sql, rendered.expanded_lit);
+      AppendMaybeSeparatedMinus(result.parse_sql, rendered.parse_lit);
+    }
+    i = end;
+    return true;
+  };
   while (i < sql.size()) {
     const auto c = static_cast<unsigned char>(sql[i]);
     const char next = i + 1 < sql.size() ? sql[i + 1] : '\0';
     if (std::isspace(c) != 0) {
-      result.fingerprint.push_back(sql[i]);
+      emit_verbatim_char(sql[i]);
       ++i;
       continue;
     }
     if (c == '-' && next == '-') {
       while (i < sql.size() && sql[i] != '\n') {
-        result.fingerprint.push_back(sql[i]);
+        emit_verbatim_char(sql[i]);
         ++i;
       }
       continue;
     }
     if (c == '/' && next == '*') {
-      result.fingerprint += "/*";
+      emit_verbatim_slice("/*");
       i += 2;
       while (i < sql.size()) {
         if (sql[i] == '*' && i + 1 < sql.size() && sql[i + 1] == '/') {
-          result.fingerprint += "*/";
+          emit_verbatim_slice("*/");
           i += 2;
           break;
         }
-        result.fingerprint.push_back(sql[i]);
+        emit_verbatim_char(sql[i]);
         ++i;
       }
       continue;
     }
     const bool is_triple_single = (c == '\'' && i + 2 < sql.size() &&
                                    sql[i + 1] == '\'' && sql[i + 2] == '\'');
-    // Look at the whole run of double quotes.  A run of 4 or 5 is an empty
-    // quoted token next to a `"""` boundary, not a triple-quoted literal;
-    // 6+ is a genuine triple literal whose content begins with quotes.  A
-    // b/r prefix is resolved by the backward scan below, which starts at the
-    // first quote of the run (`quote_pos`).
     size_t double_run = 0;
     if (c == '"') {
       while (i + double_run < sql.size() && sql[i + double_run] == '"') {
@@ -1016,15 +1341,6 @@ SqlTemplate ExtractSqlTemplate(std::string_view sql) {
       const bool is_triple = is_triple_single || is_triple_double;
       const char quote = is_triple_double ? '"' : '\'';
       const size_t quote_pos = i;
-      // T2547: resolve the r/B prefix BEFORE scanning.  In a raw literal a
-      // backslash is a plain character; treating it as an escape made the
-      // closing quote of `r'...\'` look escaped, dropping the statement to
-      // a permanent verbatim parse (closed=false → templatable=false).
-      // A b/B prefix (up to three r/B letters, matching the visitor's own
-      // DecodeSingleComponent: r?, b?, r?) marks a bytes literal: decoding it
-      // as text would UTF-8-encode its high bytes, so a cache replay bound a
-      // different constant than the first parse evaluated.  Stopping at two
-      // letters mis-scanned a composite prefix such as `rbr'...'`.
       bool is_raw_prefix = false;
       bool is_bytes_prefix = false;
       size_t prefix_end = quote_pos;
@@ -1044,7 +1360,6 @@ SqlTemplate ExtractSqlTemplate(std::string_view sql) {
         const char before = sql[prefix_end - 1];
         if (std::isalnum(static_cast<unsigned char>(before)) != 0 ||
             before == '_') {
-          // The letters belong to a longer identifier, not a literal prefix.
           is_bytes_prefix = false;
           is_raw_prefix = false;
         }
@@ -1054,9 +1369,6 @@ SqlTemplate ExtractSqlTemplate(std::string_view sql) {
       bool closed = false;
       while (i < sql.size()) {
         if (!is_raw_prefix && sql[i] == '\\' && i + 1 < sql.size()) {
-          // Backslash escapes the next character inside a quoted
-          // string (the parser decodes \' and the splitter swallows the
-          // pair); consume both so a \' does not terminate this scan.
           raw_literal.push_back(sql[i]);
           raw_literal.push_back(sql[i + 1]);
           i += 2;
@@ -1089,56 +1401,38 @@ SqlTemplate ExtractSqlTemplate(std::string_view sql) {
       if (!closed) {
         result.templatable = false;
       }
+      if (expand_dollars) {
+        const std::string_view raw_span = sql.substr(quote_pos, i - quote_pos);
+        result.expanded_sql.append(raw_span);
+        result.parse_sql.append(raw_span);
+      }
       std::string literal = raw_literal;
       if (!is_raw_prefix) {
         auto decoded =
             DecodeStringEscapes(raw_literal, is_bytes_prefix, is_triple, quote);
         if (!decoded.HasValue()) {
-          // T2541: decline templating but keep scanning so the fingerprint
-          // still covers the rest of the statement. Keep the raw text in the
-          // parameter slot to preserve alignment with accumulated '?' slots.
           result.templatable = false;
-          result.parameters.emplace_back(std::move(literal));
+          append_inline_param(Value(std::move(literal)));
           result.fingerprint += "'?'";
           continue;
         }
         literal = decoded.MoveValue();
       }
-      // PRODUCTION FIX (Q3): a TIMESTAMP '...' literal is UTC-normalized by
-      // the visitor on the first parse, but the template/plan caches replayed
-      // the RAW string parameter on later runs, so the same SQL returned a
-      // different value the second time.  Normalize at extraction so every
-      // consumer observes the same value.  The normalization is idempotent,
-      // so re-binding a cached constant stays correct.
-      // `last_non_trivia_end` points past the token immediately preceding the
-      // opening quote (skipping whitespace and comments).
       const size_t kw_end =
           (is_raw_prefix || is_bytes_prefix) ? 0 : last_non_trivia_end;
-      // Case-insensitive: the visitor normalizes typed literals regardless
-      // of keyword case (`timestamp '...'` included).  KeywordAt checks both
-      // token boundaries, so `MY_TIMESTAMP '...'` / `1TIMESTAMP '...'` are not
-      // mistaken for the bare keyword.
       const bool is_timestamp_kw =
           9 <= kw_end && KeywordAt(sql, kw_end - 9, "TIMESTAMP");
       const bool is_datetime_kw =
           8 <= kw_end && KeywordAt(sql, kw_end - 8, "DATETIME");
       const bool is_time_kw = 4 <= kw_end && KeywordAt(sql, kw_end - 4, "TIME");
       if (is_datetime_kw || is_time_kw) {
-        // DATETIME/TIME literals undergo leap-second folding and civil-time
-        // validation in the AST visitor; decline templating so every execution
-        // validates and normalizes verbatim.
         result.templatable = false;
       }
       if (is_timestamp_kw) {
         std::optional<std::string> normalized = NormalizeTimestampText(literal);
         if (!normalized.has_value()) {
-          // An invalid TIMESTAMP literal must not enter the template cache:
-          // a cached slot would rebind the raw text without the visitor's
-          // validation.  Decline templating so every run parses verbatim and
-          // surfaces the diagnostic. T2541: finish the scan instead of
-          // returning mid-statement so the statement fingerprint is complete.
           result.templatable = false;
-          result.parameters.emplace_back(std::move(literal));
+          append_inline_param(Value(std::move(literal)));
           result.fingerprint += "'?'";
           last_non_trivia_end = i;
           continue;
@@ -1146,21 +1440,25 @@ SqlTemplate ExtractSqlTemplate(std::string_view sql) {
         literal = std::move(*normalized);
       }
       if (is_bytes_prefix) {
-        result.parameters.push_back(Value::Bytes(std::move(literal)));
+        append_inline_param(Value::Bytes(std::move(literal)));
       } else {
-        result.parameters.emplace_back(std::move(literal));
+        append_inline_param(Value(std::move(literal)));
       }
       result.fingerprint += "'?'";
       last_non_trivia_end = i;
       continue;
     }
     if (c == '"') {
-      AppendQuotedIdentifier(sql, i, result.fingerprint, '"');
+      AppendQuotedIdentifier(sql, i, result.fingerprint,
+                             expand_dollars ? &result.expanded_sql : nullptr,
+                             expand_dollars ? &result.parse_sql : nullptr, '"');
       last_non_trivia_end = i;
       continue;
     }
     if (c == '`') {
-      AppendQuotedIdentifier(sql, i, result.fingerprint, '`');
+      AppendQuotedIdentifier(sql, i, result.fingerprint,
+                             expand_dollars ? &result.expanded_sql : nullptr,
+                             expand_dollars ? &result.parse_sql : nullptr, '`');
       last_non_trivia_end = i;
       continue;
     }
@@ -1171,54 +1469,91 @@ SqlTemplate ExtractSqlTemplate(std::string_view sql) {
         const size_t close = sql.find(delimiter, delimiter_end);
         const size_t content_end =
             close == std::string_view::npos ? sql.size() : close;
-        result.parameters.emplace_back(std::string(
-            sql.substr(delimiter_end, content_end - delimiter_end)));
+        const size_t next_i = close == std::string_view::npos
+                                  ? sql.size()
+                                  : close + delimiter.size();
+        if (expand_dollars) {
+          const std::string_view raw_span = sql.substr(i, next_i - i);
+          result.expanded_sql.append(raw_span);
+          result.parse_sql.append(raw_span);
+        }
+        append_inline_param(Value(std::string(
+            sql.substr(delimiter_end, content_end - delimiter_end))));
         result.fingerprint += "'?'";
-        i = close == std::string_view::npos ? sql.size()
-                                            : close + delimiter.size();
+        i = next_i;
+        last_non_trivia_end = i;
+        continue;
+      }
+      size_t zero_idx = 0;
+      size_t token_end = 0;
+      ASSIGN_OR_RETURN(bool, matched_param,
+                       TryMatchDollarParamToken(sql, i, dollar_params,
+                                                &zero_idx, &token_end));
+      if (matched_param) {
+        result.required_parameter_count =
+            std::max(result.required_parameter_count, zero_idx + 1);
+        const size_t kw_end = last_non_trivia_end;
+        const bool is_timestamp_kw =
+            9 <= kw_end && KeywordAt(sql, kw_end - 9, "TIMESTAMP");
+        const bool is_non_templatable_kw =
+            (8 <= kw_end && KeywordAt(sql, kw_end - 8, "DATETIME")) ||
+            (4 <= kw_end && KeywordAt(sql, kw_end - 4, "TIME")) ||
+            (7 <= kw_end && KeywordAt(sql, kw_end - 7, "NUMERIC")) ||
+            (7 <= kw_end && KeywordAt(sql, kw_end - 7, "DECIMAL")) ||
+            (10 <= kw_end && KeywordAt(sql, kw_end - 10, "BIGNUMERIC")) ||
+            (10 <= kw_end && KeywordAt(sql, kw_end - 10, "BIGDECIMAL"));
+        const RenderedDollarParam rendered = RenderDollarParamForSlot(
+            (*dollar_params)[zero_idx], is_timestamp_kw,
+            /*allow_slot_binding=*/!is_non_templatable_kw);
+        if (!rendered.bind_default.has_value()) {
+          result.templatable = false;
+        } else {
+          result.base_parameters.push_back(*rendered.bind_default);
+          result.dollar_slot_indices.push_back(zero_idx);
+        }
+        result.fingerprint.append(rendered.fp_lit);
+        AppendMaybeSeparatedMinus(result.expanded_sql, rendered.expanded_lit);
+        AppendMaybeSeparatedMinus(result.parse_sql, rendered.parse_lit);
+        i = token_end;
         last_non_trivia_end = i;
         continue;
       }
     }
     const char upper_c = AsciiToUpper(static_cast<char>(c));
     if (upper_c == 'F' && KeywordAt(sql, i, "FETCH")) {
-      // FETCH [FIRST|NEXT] n ROWS is rewritten to LIMIT n metadata by the
-      // frontend and not bound through expression parameters; keep the count
-      // verbatim in the fingerprint just like LIMIT/OFFSET.
-      result.fingerprint.append(sql.substr(i, 5));
+      emit_verbatim_slice(sql.substr(i, 5));
       i += 5;
       while (i < sql.size() &&
              std::isspace(static_cast<unsigned char>(sql[i])) != 0) {
-        result.fingerprint.push_back(sql[i]);
+        emit_verbatim_char(sql[i]);
         ++i;
       }
       if (KeywordAt(sql, i, "FIRST")) {
-        result.fingerprint.append(sql.substr(i, 5));
+        emit_verbatim_slice(sql.substr(i, 5));
         i += 5;
       } else if (KeywordAt(sql, i, "NEXT")) {
-        result.fingerprint.append(sql.substr(i, 4));
+        emit_verbatim_slice(sql.substr(i, 4));
         i += 4;
       }
       while (i < sql.size() &&
              std::isspace(static_cast<unsigned char>(sql[i])) != 0) {
-        result.fingerprint.push_back(sql[i]);
+        emit_verbatim_char(sql[i]);
         ++i;
       }
-      while (i < sql.size() &&
-             (std::isdigit(static_cast<unsigned char>(sql[i])) != 0 ||
-              sql[i] == '.' || sql[i] == '-' || sql[i] == '+')) {
-        result.fingerprint.push_back(sql[i]);
-        ++i;
+      ASSIGN_OR_RETURN(bool, handled_dollar, consume_structural_dollar());
+      if (!handled_dollar) {
+        while (i < sql.size() &&
+               (std::isdigit(static_cast<unsigned char>(sql[i])) != 0 ||
+                sql[i] == '.' || sql[i] == '-' || sql[i] == '+')) {
+          emit_verbatim_char(sql[i]);
+          ++i;
+        }
       }
       last_non_trivia_end = i;
       continue;
     }
     if ((upper_c == 'T' && KeywordAt(sql, i, "TRUE")) ||
         (upper_c == 'F' && KeywordAt(sql, i, "FALSE"))) {
-      // Boolean literals lower to Int64 constants (1/0) in the AST visitor,
-      // which the binder would consume as parameter slots even though the
-      // extractor emits no parameter for them. Decline templating so boolean
-      // literals cannot shift or consume unrelated parameters.
       result.templatable = false;
     }
     if ((upper_c == 'L' || upper_c == 'O' || upper_c == 'I') &&
@@ -1230,68 +1565,64 @@ SqlTemplate ExtractSqlTemplate(std::string_view sql) {
       } else if (KeywordAt(sql, i, "OFFSET")) {
         keyword_size = 6;
       }
-      result.fingerprint.append(sql.substr(i, keyword_size));
+      emit_verbatim_slice(sql.substr(i, keyword_size));
       i += keyword_size;
       while (i < sql.size() &&
              std::isspace(static_cast<unsigned char>(sql[i])) != 0) {
-        result.fingerprint.push_back(sql[i]);
+        emit_verbatim_char(sql[i]);
         ++i;
       }
-      while (i < sql.size() &&
-             (std::isdigit(static_cast<unsigned char>(sql[i])) != 0 ||
-              sql[i] == '.' || sql[i] == '-' || sql[i] == '+')) {
-        result.fingerprint.push_back(sql[i]);
-        ++i;
-      }
-      if (keyword_size == 8 && i < sql.size() && sql[i] == '\'') {
-        // P363/432: quoted interval amount (INTERVAL '5 hours' /
-        // INTERVAL '5' DAY). The binder's kIntervalExp arm rebuilds the
-        // interval from AST metadata and cannot tell INTERVAL '5' DAY from
-        // INTERVAL 5 DAY (identical folded nodes), so keep the quoted amount
-        // verbatim in the template instead of emitting a string parameter:
-        // extraction and binding then agree on consuming nothing.
-        result.fingerprint.push_back('\'');
-        ++i;
-        while (i < sql.size()) {
-          if (sql[i] == '\\' && i + 1 < sql.size()) {
-            result.fingerprint.append(sql, i, 2);
-            i += 2;
-            continue;
-          }
-          if (sql[i] == '\'') {
-            if (i + 1 < sql.size() && sql[i + 1] == '\'') {
-              result.fingerprint.append("''");
+      ASSIGN_OR_RETURN(bool, handled_dollar, consume_structural_dollar());
+      if (!handled_dollar) {
+        while (i < sql.size() &&
+               (std::isdigit(static_cast<unsigned char>(sql[i])) != 0 ||
+                sql[i] == '.' || sql[i] == '-' || sql[i] == '+')) {
+          emit_verbatim_char(sql[i]);
+          ++i;
+        }
+        if (keyword_size == 8 && i < sql.size() && sql[i] == '\'') {
+          emit_verbatim_char('\'');
+          ++i;
+          while (i < sql.size()) {
+            if (sql[i] == '\\' && i + 1 < sql.size()) {
+              emit_verbatim_slice(sql.substr(i, 2));
               i += 2;
               continue;
             }
-            result.fingerprint.push_back('\'');
+            if (sql[i] == '\'') {
+              if (i + 1 < sql.size() && sql[i + 1] == '\'') {
+                emit_verbatim_slice("''");
+                i += 2;
+                continue;
+              }
+              emit_verbatim_char('\'');
+              ++i;
+              break;
+            }
+            emit_verbatim_char(sql[i]);
             ++i;
-            break;
           }
-          result.fingerprint.push_back(sql[i]);
-          ++i;
         }
       }
       last_non_trivia_end = i;
       continue;
     }
     if (upper_c == 'A' && KeywordAt(sql, i, "ASSERT_ROWS_MODIFIED")) {
-      // The row-count assert is statement metadata carried outside the
-      // expression tree; parameterizing its literal would let two asserts
-      // that differ only in the count collide on one fingerprint (and one
-      // cached shape) while binding substitutes the wrong value.
       constexpr std::string_view kAssert = "ASSERT_ROWS_MODIFIED";
-      result.fingerprint.append(kAssert);
+      emit_verbatim_slice(kAssert);
       i += kAssert.size();
       while (i < sql.size() &&
              std::isspace(static_cast<unsigned char>(sql[i])) != 0) {
-        result.fingerprint.push_back(sql[i]);
+        emit_verbatim_char(sql[i]);
         ++i;
       }
-      while (i < sql.size() &&
-             std::isdigit(static_cast<unsigned char>(sql[i])) != 0) {
-        result.fingerprint.push_back(sql[i]);
-        ++i;
+      ASSIGN_OR_RETURN(bool, handled_dollar, consume_structural_dollar());
+      if (!handled_dollar) {
+        while (i < sql.size() &&
+               std::isdigit(static_cast<unsigned char>(sql[i])) != 0) {
+          emit_verbatim_char(sql[i]);
+          ++i;
+        }
       }
       last_non_trivia_end = i;
       continue;
@@ -1300,14 +1631,10 @@ SqlTemplate ExtractSqlTemplate(std::string_view sql) {
         (upper_c == 'D' && KeywordAt(sql, i, "DECIMAL")) ||
         (upper_c == 'B' && (KeywordAt(sql, i, "BIGNUMERIC") ||
                             KeywordAt(sql, i, "BIGDECIMAL")))) {
-      // Exact decimal literals (NUMERIC '...', CAST(1.005 AS NUMERIC(10,2)))
-      // must parse verbatim rather than passing through double parameter slots.
       result.templatable = false;
     }
     if ((upper_c == 'C' || upper_c == 'D') &&
         (KeywordAt(sql, i, "CREATE") || KeywordAt(sql, i, "DROP"))) {
-      // Only a statement-leading CREATE/DROP is DDL. A column, alias or table
-      // named "create"/"drop" inside a SELECT must not disable templating.
       size_t stmt_begin = 0;
       for (size_t j = i; j-- > 0;) {
         if (sql[j] == ';') {
@@ -1315,10 +1642,6 @@ SqlTemplate ExtractSqlTemplate(std::string_view sql) {
           break;
         }
       }
-      // Comments are copied verbatim into the fingerprint by the scanner
-      // above, so treat a leading line/block comment as whitespace when
-      // deciding whether CREATE/DROP starts the statement; otherwise a
-      // commented DDL silently enters the literal template cache.
       bool only_whitespace = true;
       for (size_t j = stmt_begin; j < i;) {
         if (sql[j] == '-' && j + 1 < i && sql[j + 1] == '-') {
@@ -1354,10 +1677,6 @@ SqlTemplate ExtractSqlTemplate(std::string_view sql) {
          std::isdigit(static_cast<unsigned char>(sql[i + 1])) != 0);
     if (number_start &&
         (i == 0 || !IsIdentChar(static_cast<unsigned char>(sql[i - 1])))) {
-      // Hex integer literal (0x1F): the AST visitor decodes it as a raw
-      // INT64 bit pattern, which a decimal-only re-scan would poison into a
-      // different bound value (0xFFFFFFFFFFFFFFFF -> parameter 0). Keep the
-      // statement out of the template cache so it always parses verbatim.
       if (c == '0' && i + 1 < sql.size() &&
           (sql[i + 1] == 'x' || sql[i + 1] == 'X')) {
         size_t hex_end = i + 2;
@@ -1367,7 +1686,7 @@ SqlTemplate ExtractSqlTemplate(std::string_view sql) {
         }
         if (hex_end > i + 2) {
           result.templatable = false;
-          result.fingerprint.append(sql.substr(i, hex_end - i));
+          emit_verbatim_slice(sql.substr(i, hex_end - i));
           i = hex_end;
           last_non_trivia_end = i;
           continue;
@@ -1399,25 +1718,25 @@ SqlTemplate ExtractSqlTemplate(std::string_view sql) {
         }
       }
       const std::string_view token = sql.substr(begin, i - begin);
+      if (expand_dollars) {
+        result.expanded_sql.append(token);
+        result.parse_sql.append(token);
+      }
       if (is_float) {
         double parsed = 0;
         if (TryParseDouble(token, &parsed)) {
-          result.parameters.emplace_back(parsed);
+          append_inline_param(Value(parsed));
           result.fingerprint += "0.0";
         } else {
-          // Unrepresentable magnitude (e.g. 1e999): keep the raw token in the
-          // fingerprint so the statement stays its own cache entry and is
-          // always parsed verbatim instead of bound from a template.
           result.templatable = false;
           result.fingerprint.append(token);
         }
       } else {
         int64_t parsed = 0;
         if (TryParseInt64(token, &parsed)) {
-          result.parameters.emplace_back(parsed);
+          append_inline_param(Value(parsed));
           result.fingerprint += "0";
         } else {
-          // Out-of-int64-range integer: same treatment as float overflow.
           result.templatable = false;
           result.fingerprint.append(token);
         }
@@ -1425,14 +1744,59 @@ SqlTemplate ExtractSqlTemplate(std::string_view sql) {
       last_non_trivia_end = i;
       continue;
     }
-    result.fingerprint.push_back(sql[i]);
+    emit_verbatim_char(sql[i]);
     ++i;
     last_non_trivia_end = i;
   }
-  if (result.parameters.empty()) {
+  if (result.base_parameters.empty()) {
     result.templatable = false;
   }
   return result;
+}
+
+}  // namespace
+
+SqlTemplate ExtractSqlTemplate(std::string_view sql) {
+  StatusOr<ParameterizedTemplatePlan> scanned =
+      ScanSqlTemplateImpl(sql, /*dollar_params=*/nullptr);
+  SqlTemplate out;
+  if (scanned.HasValue()) {
+    ParameterizedTemplatePlan plan = scanned.MoveValue();
+    out.fingerprint = std::move(plan.fingerprint);
+    out.parameters = std::move(plan.base_parameters);
+    out.templatable = plan.templatable;
+  }
+  return out;
+}
+
+StatusOr<ParameterizedTemplatePlan> ExpandDollarParameters(
+    std::string_view sql, const std::vector<Value>& parameters) {
+  return ScanSqlTemplateImpl(sql, &parameters);
+}
+
+StatusOr<std::vector<Value>> BindParameterizedSlots(
+    const ParameterizedTemplatePlan& plan,
+    const std::vector<Value>& parameters) {
+  if (parameters.size() < plan.required_parameter_count) {
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        "parameter index $" + std::to_string(plan.required_parameter_count) +
+            " out of range (have " + std::to_string(parameters.size()) + ")");
+  }
+  std::vector<Value> bound = plan.base_parameters;
+  for (size_t i = 0; i < plan.dollar_slot_indices.size(); ++i) {
+    if (!plan.dollar_slot_indices[i].has_value()) {
+      continue;
+    }
+    const size_t param_idx = *plan.dollar_slot_indices[i];
+    if (param_idx >= parameters.size()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "parameter index $" + std::to_string(param_idx + 1) +
+                             " out of range");
+    }
+    bound[i] = parameters[param_idx];
+  }
+  return bound;
 }
 
 StatusOr<std::unique_ptr<Statement>> BindStatementLiterals(

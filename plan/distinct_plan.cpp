@@ -226,13 +226,14 @@ bool SkipScanDistinctPlan::IsOrderedBy(
   if (!index_.sc_.key_.empty() && static_cast<size_t>(index_.sc_.key_[0]) <
                                       table_.GetSchema().ColumnCount()) {
     const Column& key_col = table_.GetSchema().GetColumn(index_.sc_.key_[0]);
-    if (key_col.Type() == ValueType::kVarChar && !key_col.IsInterval() &&
+    if (HasComplianceEnumRanks() && key_col.Type() == ValueType::kVarChar &&
+        !key_col.IsInterval() &&
         key_col.GetCollation() !=
             static_cast<uint8_t>(Collation::kCaseInsensitive) &&
         index_.sc_.KeyCollation(0) != Collation::kCaseInsensitive) {
-      // Binary VARCHAR ORDER BY ranks synthetic ENUM spellings ("TESTENUM*")
-      // by EnumRank while index keys store raw bytes; an unbounded skip scan
-      // cannot prove the ENUM band is absent.
+      // Binary VARCHAR ORDER BY ranks compliance ENUM spellings by EnumRank
+      // while index keys store raw bytes; an unbounded skip scan cannot prove
+      // the registered ENUM band is absent.
       return false;
     }
   }

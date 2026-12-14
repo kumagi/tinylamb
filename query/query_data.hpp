@@ -212,7 +212,26 @@ struct QueryData {
   // Bare name of the ambiguous column that made Rewrite fail with
   // kAmbiguousQuery (empty when several names collide or nothing matched).
   std::string ambiguous_column_;
+  // Resolved proto message types (e.g. "googlesql_test.TestExtraPB") for
+  // single-column proto value tables/CTEs/derived sources, keyed by FROM
+  // relation identity or lowercase table name.
+  std::unordered_map<std::string, std::string> proto_value_table_types_;
 };
+
+// Tracks proto value tables created via CREATE TABLE ... AS SELECT AS <proto>
+// so QueryData/SqlEngine resolve field lists from ProtoSchema rather than
+// hardcoded fixture names.
+void RegisterProtoValueTable(uint64_t catalog_instance_id,
+                             std::string_view physical_table,
+                             std::string_view proto_type_name);
+void UnregisterProtoValueTable(uint64_t catalog_instance_id,
+                               std::string_view physical_table);
+[[nodiscard]] std::optional<std::string> LookupProtoValueTable(
+    uint64_t catalog_instance_id, std::string_view physical_table);
+[[nodiscard]] std::string ExtractProtoValueTableTypeFromSelect(
+    const SelectStatement& select, uint64_t catalog_instance_id,
+    const std::unordered_map<std::string, std::string>* known_relations =
+        nullptr);
 
 }  // namespace tinylamb
 

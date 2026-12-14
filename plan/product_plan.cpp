@@ -27,6 +27,8 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/join_kind.hpp"
+#include "common/memory_budget.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/hash_join_mode.hpp"
 #include "expression/expression.hpp"
@@ -40,27 +42,58 @@
 namespace tinylamb {
 namespace {
 
-// JoinKind values (executor/join_kind.hpp). The plan layer sees only the
-// opaque enum, so comparisons go through the fixed underlying values; the
-// executor header owns the names and any future additions. Inner (0) needs
-// no constant: it is the complement of the semi/anti/outer predicates.
-constexpr uint8_t kJoinKindSemi = 1;
-constexpr uint8_t kJoinKindAnti = 2;
-constexpr uint8_t kJoinKindNullAwareAnti = 3;
-constexpr uint8_t kJoinKindLeftOuter = 4;
-constexpr uint8_t kJoinKindRightOuter = 5;
-constexpr uint8_t kJoinKindFullOuter = 6;
-
 [[nodiscard]] bool IsSemiOrAnti(JoinKind kind) {
-  const auto value = static_cast<uint8_t>(kind);
-  return value == kJoinKindSemi || value == kJoinKindAnti ||
-         value == kJoinKindNullAwareAnti;
+  return kind == JoinKind::kSemi || kind == JoinKind::kAnti ||
+         kind == JoinKind::kNullAwareAnti;
 }
 
 [[nodiscard]] bool IsOuter(JoinKind kind) {
-  const auto value = static_cast<uint8_t>(kind);
-  return value == kJoinKindLeftOuter || value == kJoinKindRightOuter ||
-         value == kJoinKindFullOuter;
+  return kind == JoinKind::kLeftOuter || kind == JoinKind::kRightOuter ||
+         kind == JoinKind::kFullOuter;
+}
+
+bool StatsAreUnmeasured(const TableStatistics& stats) {
+  if (stats.Rows() > 0 || stats.LayoutGeneration() != 0) {
+    return false;
+  }
+  for (size_t i = 0; i < stats.Columns(); ++i) {
+    if (!stats.Column(i).Unmeasured()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+size_t EstimateHashJoinBuildWeight(const Plan& side) {
+  if (!side) {
+    return 0;
+  }
+  const size_t width = std::max<size_t>(1, side->GetSchema().ColumnCount());
+  size_t rows = side->EmitRowCount();
+  if (rows == 0) {
+    const Table* table = side->ScanSource();
+    if (table != nullptr && StatsAreUnmeasured(side->GetStats())) {
+      if (const uint64_t col_rows = table->BackingColumnarRowCount();
+          col_rows > 0) {
+        rows = static_cast<size_t>(col_rows);
+      } else if (const auto dir = table->GetCleanPageDirectory();
+                 dir != nullptr && !dir->page_ids.empty()) {
+        rows = dir->page_ids.size() * 64;
+      } else if (const uint64_t gen = table->LayoutGeneration(); gen > 0) {
+        rows = static_cast<size_t>(std::max<uint64_t>(1, gen / 2));
+      } else if (table->FirstPageId() != table->LastPageId()) {
+        rows = 128;
+      } else {
+        rows = 1;
+      }
+    } else {
+      return 0;
+    }
+  }
+  if (rows > std::numeric_limits<size_t>::max() / width) {
+    return std::numeric_limits<size_t>::max();
+  }
+  return rows * width;
 }
 
 // Row-count statistics feed cost comparisons only; a pathological estimate
@@ -397,49 +430,33 @@ ProductPlan::ProductPlan(Plan left_src, std::vector<ColumnName> left_cols,
                   std::move(right_src), std::move(right_cols),
                   HashJoinMode::kInMemory, kind, estimated_rows) {}
 
-bool IsSemiJoinKind(JoinKind kind) {
-  return static_cast<uint8_t>(kind) == kJoinKindSemi;
-}
+bool IsSemiJoinKind(JoinKind kind) { return kind == JoinKind::kSemi; }
 
-bool IsAntiJoinKind(JoinKind kind) {
-  return static_cast<uint8_t>(kind) == kJoinKindAnti;
-}
+bool IsAntiJoinKind(JoinKind kind) { return kind == JoinKind::kAnti; }
 
 bool IsNullAwareAntiJoinKind(JoinKind kind) {
-  return static_cast<uint8_t>(kind) == kJoinKindNullAwareAnti;
+  return kind == JoinKind::kNullAwareAnti;
 }
 
-bool IsLeftOuterJoinKind(JoinKind kind) {
-  return static_cast<uint8_t>(kind) == kJoinKindLeftOuter;
-}
+bool IsLeftOuterJoinKind(JoinKind kind) { return kind == JoinKind::kLeftOuter; }
 
 bool IsRightOuterJoinKind(JoinKind kind) {
-  return static_cast<uint8_t>(kind) == kJoinKindRightOuter;
+  return kind == JoinKind::kRightOuter;
 }
 
-bool IsFullOuterJoinKind(JoinKind kind) {
-  return static_cast<uint8_t>(kind) == kJoinKindFullOuter;
-}
+bool IsFullOuterJoinKind(JoinKind kind) { return kind == JoinKind::kFullOuter; }
 
-JoinKind SemiJoinKind() { return static_cast<JoinKind>(kJoinKindSemi); }
+JoinKind SemiJoinKind() { return JoinKind::kSemi; }
 
-JoinKind AntiJoinKind() { return static_cast<JoinKind>(kJoinKindAnti); }
+JoinKind AntiJoinKind() { return JoinKind::kAnti; }
 
-JoinKind NullAwareAntiJoinKind() {
-  return static_cast<JoinKind>(kJoinKindNullAwareAnti);
-}
+JoinKind NullAwareAntiJoinKind() { return JoinKind::kNullAwareAnti; }
 
-JoinKind LeftOuterJoinKind() {
-  return static_cast<JoinKind>(kJoinKindLeftOuter);
-}
+JoinKind LeftOuterJoinKind() { return JoinKind::kLeftOuter; }
 
-JoinKind RightOuterJoinKind() {
-  return static_cast<JoinKind>(kJoinKindRightOuter);
-}
+JoinKind RightOuterJoinKind() { return JoinKind::kRightOuter; }
 
-JoinKind FullOuterJoinKind() {
-  return static_cast<JoinKind>(kJoinKindFullOuter);
-}
+JoinKind FullOuterJoinKind() { return JoinKind::kFullOuter; }
 
 double JoinKeyDomainEstimate(const Plan& plan, const ColumnName& column) {
   if (plan == nullptr) {
@@ -629,12 +646,32 @@ size_t ProductPlan::AccessRowCount() const {
     // plain add would wrap to a tiny estimate that makes hybrid look cheapest.
     return SaturatingAdd(base, base / 2);
   }
-  // Penalize in-memory hash when the build side clearly will not fit so
-  // Cascades prefers HybridHashJoin.
-  if (PreferHybridHashJoin(build_bytes)) {
+  // Penalize in-memory hash when the build side exceeds the deterministic
+  // process query-memory budget so Cascades prefers HybridHashJoin.
+  const size_t global_limit = QueryMemoryBudget::Global().Limit();
+  if (global_limit > 0 && build_bytes >= global_limit / 4) {
     return SaturatingMul(base, 1000);
   }
   return base;
+}
+
+bool ProductPlan::HasExplicitBuildSide() const noexcept {
+  return IsSemiOrAnti(kind_) || kind_ == JoinKind::kMark ||
+         kind_ == JoinKind::kSingle || right_tbl_ != nullptr ||
+         left_cols_.empty() || dynamic_filter_;
+}
+
+bool ProductPlan::BuildLeft() const noexcept {
+  if (IsSemiOrAnti(kind_) || kind_ == JoinKind::kMark ||
+      kind_ == JoinKind::kSingle || right_tbl_ != nullptr ||
+      left_cols_.empty()) {
+    return false;
+  }
+  if (dynamic_filter_) {
+    return dynamic_filter_build_left_;
+  }
+  return EstimateHashJoinBuildWeight(left_src_) <
+         EstimateHashJoinBuildWeight(right_src_);
 }
 
 size_t ProductPlan::EmitRowCount() const { return stats_.Rows(); }
@@ -664,17 +701,17 @@ void ProductPlan::Dump(std::ostream& o, int indent) const {
   if (batch_nested_loop_) {
     o << "Batch ";
   }
-  if (static_cast<uint8_t>(kind_) == kJoinKindSemi) {
+  if (kind_ == JoinKind::kSemi) {
     o << "Semi Join ";
-  } else if (static_cast<uint8_t>(kind_) == kJoinKindAnti) {
+  } else if (kind_ == JoinKind::kAnti) {
     o << "Anti Join ";
-  } else if (static_cast<uint8_t>(kind_) == kJoinKindNullAwareAnti) {
+  } else if (kind_ == JoinKind::kNullAwareAnti) {
     o << "Null-aware Anti Join ";
-  } else if (static_cast<uint8_t>(kind_) == kJoinKindLeftOuter) {
+  } else if (kind_ == JoinKind::kLeftOuter) {
     o << "Left Outer Join ";
-  } else if (static_cast<uint8_t>(kind_) == kJoinKindRightOuter) {
+  } else if (kind_ == JoinKind::kRightOuter) {
     o << "Right Outer Join ";
-  } else if (static_cast<uint8_t>(kind_) == kJoinKindFullOuter) {
+  } else if (kind_ == JoinKind::kFullOuter) {
     o << "Full Outer Join ";
   } else if (left_cols_.empty() && right_cols_.empty()) {
     o << "Cross Join ";
@@ -724,17 +761,17 @@ std::string ProductPlan::ToString() const {
   if (batch_nested_loop_) {
     s += "Batch ";
   }
-  if (static_cast<uint8_t>(kind_) == kJoinKindSemi) {
+  if (kind_ == JoinKind::kSemi) {
     s += "Semi Join ";
-  } else if (static_cast<uint8_t>(kind_) == kJoinKindAnti) {
+  } else if (kind_ == JoinKind::kAnti) {
     s += "Anti Join ";
-  } else if (static_cast<uint8_t>(kind_) == kJoinKindNullAwareAnti) {
+  } else if (kind_ == JoinKind::kNullAwareAnti) {
     s += "Null-aware Anti Join ";
-  } else if (static_cast<uint8_t>(kind_) == kJoinKindLeftOuter) {
+  } else if (kind_ == JoinKind::kLeftOuter) {
     s += "Left Outer Join ";
-  } else if (static_cast<uint8_t>(kind_) == kJoinKindRightOuter) {
+  } else if (kind_ == JoinKind::kRightOuter) {
     s += "Right Outer Join ";
-  } else if (static_cast<uint8_t>(kind_) == kJoinKindFullOuter) {
+  } else if (kind_ == JoinKind::kFullOuter) {
     s += "Full Outer Join ";
   } else if (left_cols_.empty() && right_cols_.empty()) {
     s += "Cross Join ";

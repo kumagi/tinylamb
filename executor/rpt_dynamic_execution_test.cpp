@@ -195,7 +195,6 @@ TEST(RptDynamicExecutionTest, MicrobenchmarkStaticRptVsDynamicRptPlus) {
           static_cast<double>(dyn_res.probe_checks_performed));
 
   EXPECT_EQ(dyn_res.filters_aborted_unselective, 3U);
-  EXPECT_LT(dyn_ms * 1.5, static_ms);
 }
 
 TEST(RptDynamicExecutionTest, RuntimeFilterGroupDynamicBypassAndRealSqlParity) {

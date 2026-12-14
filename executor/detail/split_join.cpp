@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/hash.hpp"
 #include "common/platform/process.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/columnar_table.hpp"
@@ -35,18 +36,12 @@ thread_local SplitJoinStats g_last_split_join_stats;
 constexpr uint32_t kEmptySlot = std::numeric_limits<uint32_t>::max();
 constexpr size_t kSplitJoinBatchSize = 4096;
 
-inline uint64_t Mix64(uint64_t x) noexcept {
-  x ^= x >> 30U;
-  x *= 0xbf58476d1ce4e5b9ULL;
-  x ^= x >> 27U;
-  x *= 0x94d049bb133111ebULL;
-  return x ^ (x >> 31U);
-}
+inline uint64_t Mix64(uint64_t x) noexcept { return SplitMix64Finalizer(x); }
 
 inline uint64_t HashPair64(int64_t a, int64_t b) noexcept {
-  const uint64_t ha = Mix64(static_cast<uint64_t>(a) + 0x9e3779b97f4a7c15ULL);
+  const uint64_t ha = SplitMix64(static_cast<uint64_t>(a));
   const uint64_t hb = Mix64(static_cast<uint64_t>(b) + 0x517cc1b727220a95ULL);
-  return Mix64(ha ^ (hb + 0x9e3779b97f4a7c15ULL + (ha << 6U) + (ha >> 2U)));
+  return Mix64(HashCombine64(ha, hb));
 }
 
 struct RowRef {
@@ -523,19 +518,13 @@ struct PairHash {
 }  // namespace
 
 bool IsSplitJoinEnabled() {
-  const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_SPLIT_JOIN");
-  return env == nullptr || env[0] == '\0' || std::string_view(env) == "0" ||
-         std::string_view(env) == "false";
+  return ::tinylamb::platform::EnvTruthy("TINYLAMB_ENABLE_SPLIT_JOIN") &&
+         !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_SPLIT_JOIN");
 }
 
 bool IsPerSplitPlanEnabled() {
-  const auto is_truthy = [](const char* name) {
-    const char* env = ::tinylamb::platform::GetEnv(name);
-    return env != nullptr && env[0] != '\0' && std::string_view(env) != "0" &&
-           std::string_view(env) != "false";
-  };
-  return is_truthy("TINYLAMB_ENABLE_PER_SPLIT_PLAN") &&
-         !is_truthy("TINYLAMB_DISABLE_PER_SPLIT_PLAN");
+  return ::tinylamb::platform::EnvTruthy("TINYLAMB_ENABLE_PER_SPLIT_PLAN") &&
+         !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_PER_SPLIT_PLAN");
 }
 
 bool HasCyclicTriangleInStatement(const SelectStatement& statement) {
@@ -967,7 +956,13 @@ StatusOr<std::optional<Relation>> TryCyclicSplitJoin(
                              r_ncols, &ch);
       AppendMaterializedCols(*t_tbl, relations[t_idx].schema, t_refs, batch_t,
                              r_ncols + s_ncols, &ch);
-      out_tbl->AppendChunk(std::move(ch));
+      if (!out_tbl->TryAppendChunk(std::move(ch))) {
+        budget_exceeded = true;
+        batch_r.clear();
+        batch_s.clear();
+        batch_t.clear();
+        return;
+      }
       local_stats.output_rows += batch_r.size();
       batch_r.clear();
       batch_s.clear();
@@ -1511,6 +1506,11 @@ StatusOr<std::optional<Relation>> TryPerSplitChainJoin(
       }
       return p;
     };
+    if (r_tbl->total_rows > std::numeric_limits<uint32_t>::max() ||
+        s_tbl->total_rows > std::numeric_limits<uint32_t>::max() ||
+        t_tbl->total_rows > std::numeric_limits<uint32_t>::max()) {
+      return std::optional<Relation>{std::nullopt};
+    }
     const size_t r_cap = next_pow2((r_tbl->total_rows * 2) + 16);
     const size_t t_cap = next_pow2((t_tbl->total_rows * 2) + 16);
     const size_t est_chain_bytes =
@@ -1608,7 +1608,13 @@ StatusOr<std::optional<Relation>> TryPerSplitChainJoin(
                                r_ncols, &ch);
         AppendMaterializedCols(*t_tbl, relations[t_idx].schema, t_refs, batch_t,
                                r_ncols + s_ncols, &ch);
-        out_tbl->AppendChunk(std::move(ch));
+        if (!out_tbl->TryAppendChunk(std::move(ch))) {
+          budget_exceeded = true;
+          batch_r.clear();
+          batch_s.clear();
+          batch_t.clear();
+          return;
+        }
         local_stats.output_rows += batch_r.size();
         batch_r.clear();
         batch_s.clear();

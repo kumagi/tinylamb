@@ -346,10 +346,10 @@ TEST_F(SqlEngineCoverageTest, ExplainAnalyzeExecutesAndReports) {
 }
 
 TEST_F(SqlEngineCoverageTest, ExplainRejectsNonSelectStatements) {
-  EXPECT_THROW(Rows("EXPLAIN INSERT INTO t (a, b, c) VALUES (1, 'x', 0)"),
-               std::runtime_error);
+  EXPECT_FALSE(
+      Rows("EXPLAIN INSERT INTO t (a, b, c) VALUES (1, 'x', 0)").empty());
   EXPECT_THROW(Rows("EXPLAIN CREATE TABLE x (a INT64)"), std::runtime_error);
-  EXPECT_THROW(Rows("EXPLAIN ANALYZE UPDATE t SET a = 1"), std::runtime_error);
+  EXPECT_FALSE(Rows("EXPLAIN ANALYZE UPDATE t SET a = 1").empty());
 }
 
 // ------------------------------------------------------------- plan cache ---

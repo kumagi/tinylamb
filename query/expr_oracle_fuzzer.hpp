@@ -130,6 +130,13 @@ std::string RunRowExprOracleIteration(std::mt19937& rng, bool verbose,
 std::string ReplayRowExprOracleTrace(const RowExprOracleTrace& trace,
                                      bool verbose = false);
 
+// Evaluates Oracle 1 (null-rejection soundness) for `seed` without creating a
+// database; sets `*null_reject_verified` when at least one NULL row was tested
+// under a claimed null-rejection column, and returns "" on soundness pass.
+std::string VerifyRowNullRejectionForSeed(uint32_t seed,
+                                          const ExprGenConfig& config,
+                                          bool* null_reject_verified);
+
 }  // namespace tinylamb
 
 #endif  // TINYLAMB_EXPR_ORACLE_FUZZER_HPP

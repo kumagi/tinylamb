@@ -71,6 +71,8 @@ void RunSeededSessionRange(uint64_t begin_seed, uint64_t end_seed,
                                   : 0;
     if (executed > 0) {
       EXPECT_GT(total_checks, 0) << "no state checks ran; harness is broken";
+    }
+    if (executed >= 8) {
       EXPECT_GT(indexes_created, 0) << "index DDL never ran; harness is broken";
       EXPECT_GT(commits, 0) << "no commit boundaries; harness is broken";
     }
@@ -116,7 +118,7 @@ void ReplayCommittedRegressionShard(size_t shard, size_t total_shards) {
 // must equal the C++ mirror.  A mismatch means some layer lost or invented a
 // committed mutation.
 TEST(SqlSessionFuzzer, SeededSessionsHoldStateShard0) {
-  constexpr uint64_t kShardIterations = 8;
+  constexpr uint64_t kShardIterations = 4;
   const char* only = ::tinylamb::platform::GetEnv("TINYLAMB_SESSION_ONLY_SEED");
   // A seed asked for via TINYLAMB_SESSION_ONLY_SEED runs even when it
   // lies outside the sweep range (libFuzzer seeds are full-width; the
@@ -152,13 +154,21 @@ TEST(SqlSessionFuzzer, SeededSessionsHoldStateShard0) {
     }                                                                 \
     RunSeededSessionRange(lo, hi, true);                              \
   }
-TINYLAMB_SESSION_SHARD(1, 8, 16)
-TINYLAMB_SESSION_SHARD(2, 16, 24)
-TINYLAMB_SESSION_SHARD(3, 24, 32)
-TINYLAMB_SESSION_SHARD(4, 32, 40)
-TINYLAMB_SESSION_SHARD(5, 40, 48)
-TINYLAMB_SESSION_SHARD(6, 48, 56)
-TINYLAMB_SESSION_SHARD(7, 56, 64)
+TINYLAMB_SESSION_SHARD(1, 4, 8)
+TINYLAMB_SESSION_SHARD(2, 8, 12)
+TINYLAMB_SESSION_SHARD(3, 12, 16)
+TINYLAMB_SESSION_SHARD(4, 16, 20)
+TINYLAMB_SESSION_SHARD(5, 20, 24)
+TINYLAMB_SESSION_SHARD(6, 24, 28)
+TINYLAMB_SESSION_SHARD(7, 28, 32)
+TINYLAMB_SESSION_SHARD(8, 32, 36)
+TINYLAMB_SESSION_SHARD(9, 36, 40)
+TINYLAMB_SESSION_SHARD(10, 40, 44)
+TINYLAMB_SESSION_SHARD(11, 44, 48)
+TINYLAMB_SESSION_SHARD(12, 48, 52)
+TINYLAMB_SESSION_SHARD(13, 52, 56)
+TINYLAMB_SESSION_SHARD(14, 56, 60)
+TINYLAMB_SESSION_SHARD(15, 60, 64)
 #undef TINYLAMB_SESSION_SHARD
 
 TEST(SqlSessionFuzzer, ResourcePressureSkipsWithoutFailure) {
@@ -450,28 +460,36 @@ TEST(SqlSessionFuzzer, ParseSessionTestValidatesCheckStepsAndOrdering) {
   EXPECT_EQ(parsed.checks[0].after_step, 0U);
 }
 
-// Default eight-seed shards are below the 16-seed per-shard floor; run seeds
-// until DROP TABLE, crash recovery, and checkpointing are all observed (capped
-// at 16) so a generator regression dropping any boundary fails default ctest.
+// Default four-seed shards are below the 8/16-seed per-shard floor; run seeds
+// until index DDL, commits, DROP TABLE, crash recovery, and checkpointing are
+// all observed (capped at 16) so a generator regression dropping any boundary
+// fails default ctest.
 TEST(SqlSessionFuzzer, SeededSessionsCoverDropCrashAndCheckpoint) {
   constexpr uint64_t kMaxSeeds = 16;
+  int indexes_created = 0;
+  int commits = 0;
   int tables_dropped = 0;
   int crashes = 0;
   int checkpoints = 0;
 
   for (uint64_t seed = 0;
        seed < kMaxSeeds &&
-       (tables_dropped == 0 || crashes == 0 || checkpoints == 0);
+       (indexes_created == 0 || commits == 0 || tables_dropped == 0 ||
+        crashes == 0 || checkpoints == 0);
        ++seed) {
     std::mt19937 rng(static_cast<uint32_t>(seed ^ (seed >> 32)));
     SessionStats stats;
     std::string report = RunSessionIteration(rng, false, &stats);
     ASSERT_EQ(report, "") << "failing seed=" << seed << "\n" << report;
+    indexes_created += stats.indexes_created;
+    commits += stats.commits;
     tables_dropped += stats.tables_dropped;
     crashes += stats.crashes;
     checkpoints += stats.checkpoints;
   }
 
+  EXPECT_GT(indexes_created, 0) << "index DDL never ran; harness is broken";
+  EXPECT_GT(commits, 0) << "no commit boundaries; harness is broken";
   EXPECT_GT(tables_dropped, 0) << "DROP TABLE never ran; harness is broken";
   EXPECT_GT(crashes, 0) << "no crash boundaries; harness is broken";
   EXPECT_GT(checkpoints, 0) << "no checkpoints ran; harness is broken";

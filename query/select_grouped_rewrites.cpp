@@ -590,9 +590,7 @@ bool DeferOneUniqueDimJoinPastGroupBy(SelectStatement* stmt,
 
     // Check Having and SelectList: no AggregateExpression may touch `dim_si`,
     // and Having may not touch `dim_si` outside aggregates either.
-    std::vector<const AggregateExpression*> aggs;
-    std::unordered_set<std::string> seen_agg_str;
-    std::unordered_map<std::string, size_t> agg_to_idx;
+    std::vector<Expression> agg_exprs;
     bool exprs_ok = true;
     auto check_and_collect = [&](auto& self, const Expression& e,
                                  bool allow_dim_scalar) -> bool {
@@ -624,10 +622,10 @@ bool DeferOneUniqueDimJoinPastGroupBy(SelectStatement* stmt,
             return false;
           }
         }
-        const std::string key = e->ToString();
-        if (seen_agg_str.insert(key).second) {
-          agg_to_idx.emplace(key, aggs.size());
-          aggs.push_back(&agg);
+        if (std::ranges::none_of(agg_exprs, [&](const Expression& prev) {
+              return ExprAstEquals(prev, e);
+            })) {
+          agg_exprs.push_back(e);
         }
         return true;
       }
@@ -713,7 +711,7 @@ bool DeferOneUniqueDimJoinPastGroupBy(SelectStatement* stmt,
         UnaryExpressionExp(fk_col_expr, UnaryOperation::kIsNotNull));
 
     std::vector<NamedExpression> pre_select;
-    pre_select.reserve(1 + retained_non_dim_gkeys.size() + aggs.size());
+    pre_select.reserve(1 + retained_non_dim_gkeys.size() + agg_exprs.size());
     std::vector<Expression> pre_group;
     pre_select.emplace_back("__fk", fk_col_expr);
     pre_group.push_back(fk_col_expr);
@@ -734,8 +732,8 @@ bool DeferOneUniqueDimJoinPastGroupBy(SelectStatement* stmt,
       pre_select.emplace_back("__gk" + std::to_string(sl), ge);
       pre_group.push_back(ge);
     }
-    for (size_t ai = 0; ai < aggs.size(); ++ai) {
-      const AggregateExpression& a = *aggs[ai];
+    for (size_t ai = 0; ai < agg_exprs.size(); ++ai) {
+      const AggregateExpression& a = agg_exprs[ai]->AsAggregateExpression();
       Expression qual_child =
           (a.Child() && a.Child()->Type() == TypeTag::kColumnValue &&
            a.Child()->AsColumnValue().GetColumnName().name == "*")
@@ -788,10 +786,11 @@ bool DeferOneUniqueDimJoinPastGroupBy(SelectStatement* stmt,
               return std::nullopt;
             }
             if (node->Type() == TypeTag::kAggregateExp) {
-              const auto it = agg_to_idx.find(node->ToString());
-              if (it != agg_to_idx.end()) {
-                return ColumnValueExp(ColumnName(
-                    pre_alias, "__agg" + std::to_string(it->second)));
+              for (size_t ai = 0; ai < agg_exprs.size(); ++ai) {
+                if (ExprAstEquals(agg_exprs[ai], node)) {
+                  return ColumnValueExp(
+                      ColumnName(pre_alias, "__agg" + std::to_string(ai)));
+                }
               }
               return std::nullopt;
             }
@@ -2566,7 +2565,7 @@ bool RewriteAdjacentRankSelfJoinToLagLead(SelectStatement* outer) {
 
     // Verify `rn_win->partition_by` U `rn_win->order_by` covers ALL of
     // `v1.GroupBy()` (guaranteeing 0 ties per partition!).
-    std::unordered_set<std::string> po_exprs;
+    std::vector<Expression> po_exprs;
     std::vector<std::string> part_out_names;
     bool po_ok = true;
     for (const Expression& pe : rn_win->partition_by) {
@@ -2574,11 +2573,11 @@ bool RewriteAdjacentRankSelfJoinToLagLead(SelectStatement* outer) {
         po_ok = false;
         break;
       }
-      po_exprs.insert(pe->ToString());
+      po_exprs.push_back(pe);
       std::string found_out;
       for (size_t i = 0; i < v1.SelectList().size(); ++i) {
         if (v1.SelectList()[i].expression &&
-            v1.SelectList()[i].expression->ToString() == pe->ToString()) {
+            ExprAstEquals(v1.SelectList()[i].expression, pe)) {
           found_out = InferSelectItemOutputName(v1.SelectList()[i], i);
           break;
         }
@@ -2594,13 +2593,15 @@ bool RewriteAdjacentRankSelfJoinToLagLead(SelectStatement* outer) {
         po_ok = false;
         break;
       }
-      po_exprs.insert(ot.expression->ToString());
+      po_exprs.push_back(ot.expression);
     }
     if (!po_ok) {
       continue;
     }
     for (const Expression& gk : v1.GroupBy()) {
-      if (!gk || !po_exprs.contains(gk->ToString())) {
+      if (!gk || std::ranges::none_of(po_exprs, [&](const Expression& po) {
+            return ExprAstEquals(gk, po);
+          })) {
         po_ok = false;
         break;
       }
@@ -4284,23 +4285,6 @@ bool PushDisjunctiveNullRejectingLeftJoinSemiFilter(SelectStatement* outer,
 
 namespace select_rewrite_detail {
 
-// Returns true when `expr` contains any kAggregateExp node.
-namespace {
-bool ContainsAggregateExpression(  // NOLINT(misc-no-recursion)
-    const Expression& expr) {
-  if (!expr) {
-    return false;
-  }
-  if (expr->Type() == TypeTag::kAggregateExp) {
-    return true;
-  }
-  return std::ranges::any_of(ExpressionChildren(expr),
-                             [](const Expression& child) {
-                               return ContainsAggregateExpression(child);
-                             });
-}
-}  // namespace
-
 namespace {
 void CollectWindowFunctionCalls(  // NOLINT(misc-no-recursion)
     const Expression& expr,
@@ -4481,17 +4465,17 @@ bool PushPartitionOnlyQualifyToWhere(  // NOLINT(misc-no-recursion)
   std::vector<const WindowFunctionCallExpression*> windows;
   for (const NamedExpression& item : select->SelectList()) {
     CollectWindowFunctionCalls(item.expression, &windows);
-    if (!is_grouped && ContainsAggregateExpression(item.expression)) {
+    if (!is_grouped && relational_detail::ContainsAggregate(item.expression)) {
       return changed;
     }
   }
   CollectWindowFunctionCalls(select->Qualify(), &windows);
-  if (!is_grouped && ContainsAggregateExpression(select->Qualify())) {
+  if (!is_grouped && relational_detail::ContainsAggregate(select->Qualify())) {
     return changed;
   }
   for (const auto& term : select->OrderBy()) {
     CollectWindowFunctionCalls(term.expression, &windows);
-    if (!is_grouped && ContainsAggregateExpression(term.expression)) {
+    if (!is_grouped && relational_detail::ContainsAggregate(term.expression)) {
       return changed;
     }
   }
@@ -5185,12 +5169,10 @@ bool PreGroupBeforeExpressionGroupBy(SelectStatement* select,
   std::vector<std::string> base_cols;
   std::unordered_set<std::string> base_col_set;
   bool has_expensive_varchar_key = false;
-  std::unordered_set<std::string> group_expr_strs;
   for (const Expression& key : select->GroupBy()) {
     if (!key || ContainsQueryExpression(key)) {
       return false;
     }
-    group_expr_strs.insert(key->ToString());
     const bool is_expr_key = (key->Type() != TypeTag::kColumnValue);
     const bool is_expensive = is_expr_key && ContainsExpensiveStringOp(key);
     bool touches_varchar = false;
@@ -5220,6 +5202,11 @@ bool PreGroupBeforeExpressionGroupBy(SelectStatement* select,
     return false;
   }
 
+  const auto is_group_key = [&](const Expression& e) -> bool {
+    return e && std::ranges::any_of(
+                    select->GroupBy(),
+                    [&](const Expression& k) { return ExprAstEquals(k, e); });
+  };
   size_t count_items = 0;
   for (const NamedExpression& item : select->SelectList()) {
     if (!item.expression || ContainsQueryExpression(item.expression)) {
@@ -5229,7 +5216,7 @@ bool PreGroupBeforeExpressionGroupBy(SelectStatement* select,
       ++count_items;
       continue;
     }
-    if (group_expr_strs.contains(item.expression->ToString())) {
+    if (is_group_key(item.expression)) {
       continue;
     }
     return false;
@@ -5242,7 +5229,7 @@ bool PreGroupBeforeExpressionGroupBy(SelectStatement* select,
     if (!term.expression || ContainsQueryExpression(term.expression)) {
       return false;
     }
-    if (group_expr_strs.contains(term.expression->ToString()) ||
+    if (is_group_key(term.expression) ||
         IsCountStarOrNonNullConst(term.expression)) {
       continue;
     }
@@ -5322,7 +5309,7 @@ bool PreGroupBeforeExpressionGroupBy(SelectStatement* select,
     for (auto& term : new_order) {
       if (IsCountStarOrNonNullConst(term.expression)) {
         term.expression = outer_sum;
-      } else if (group_expr_strs.contains(term.expression->ToString())) {
+      } else if (is_group_key(term.expression)) {
         term.expression = RequalifySingleSourceColumns(
             term.expression, src.table, src.alias, kPreAlias);
       }
@@ -5821,13 +5808,20 @@ bool FoldNestedSumUnionAllBranches(SelectStatement* select) {
     if (q.Sources().empty() || !q.WithQueries().empty() ||
         !q.UnionAll().empty() || q.GetSetOperationTree() != nullptr ||
         !q.GroupBy().empty() || q.Having() || q.Qualify() || q.Distinct() ||
-        q.HasLimit() || q.Offset() != 0 || !q.OrderBy().empty() ||
-        q.SelectList().size() != 1) {
+        q.HasDistinctOn() || q.HasLimit() || q.Offset() != 0 ||
+        !q.OrderBy().empty() || q.SelectList().size() != 1 ||
+        relational_detail::StatementContainsVolatileFunction(q)) {
+      return false;
+    }
+    if (q.WhereClause() && (ContainsQueryExpression(q.WhereClause()) ||
+                            ContainsParameterSlot(q.WhereClause()))) {
       return false;
     }
     for (const SelectSource& s : q.Sources()) {
       if (s.query != nullptr || s.table.empty() || s.is_lateral || s.unnest ||
-          s.sample.has_value()) {
+          s.sample.has_value() ||
+          (s.join_condition && (ContainsQueryExpression(s.join_condition) ||
+                                ContainsParameterSlot(s.join_condition)))) {
         return false;
       }
     }
@@ -5837,8 +5831,13 @@ bool FoldNestedSumUnionAllBranches(SelectStatement* select) {
     }
     const auto& agg = expr->AsAggregateExpression();
     return agg.GetType() == AggregationType::kSum && !agg.Distinct() &&
-           !agg.HasWhereFilter() && agg.Child() != nullptr &&
-           !ContainsQueryExpression(agg.Child());
+           !agg.HasWhereFilter() &&
+           agg.Having() == AggregateHavingModifier::kNone &&
+           agg.InnerOrderBy().empty() && !agg.SecondaryArg() &&
+           agg.ExtraArgs().empty() && agg.TrailingArgs().empty() &&
+           !agg.HasInnerGroupBy() && agg.Child() != nullptr &&
+           !ContainsQueryExpression(agg.Child()) &&
+           !ContainsParameterSlot(agg.Child());
   };
 
   std::string outer_sum_col;
@@ -5856,30 +5855,21 @@ bool FoldNestedSumUnionAllBranches(SelectStatement* select) {
   bool flattened_any = false;
   auto collect_leaves = [&](auto&& self, const SelectStatement& node,
                             int depth) -> bool {
-    if (depth > 8) {
-      return false;
-    }
+    if (depth > 8) return false;
     if (is_pure_union_all_stmt(node)) {
       if (const auto& tree = node.GetSetOperationTree(); tree != nullptr) {
-        if (!tree->first || !self(self, *tree->first, depth + 1)) {
-          return false;
-        }
-        return std::ranges::all_of(tree->branches, [&](const auto& br) {
-          return br && self(self, *br, depth + 1);
-        });
+        return tree->first && self(self, *tree->first, depth + 1) &&
+               std::ranges::all_of(tree->branches, [&](const auto& br) {
+                 return br && self(self, *br, depth + 1);
+               });
       }
-      // Split head (copy without UnionAll) and tail branches.
       auto head = std::make_shared<SelectStatement>(node);
       head->ClearUnionAll();
-      if (!self(self, *head, depth + 1)) {
-        return false;
-      }
-      return std::ranges::all_of(node.UnionAll(), [&](const auto& br) {
-        return br && self(self, *br, depth + 1);
-      });
+      return self(self, *head, depth + 1) &&
+             std::ranges::all_of(node.UnionAll(), [&](const auto& br) {
+               return br && self(self, *br, depth + 1);
+             });
     }
-    // Nested `SELECT SUM(col) FROM (... UNION ALL ...) alias`
-    std::string inner_col;
     if (node.Sources().size() == 1 && node.Sources()[0].query != nullptr &&
         !node.Sources()[0].is_lateral && !node.Sources()[0].unnest &&
         !node.Sources()[0].sample.has_value() && node.WithQueries().empty() &&
@@ -5887,40 +5877,34 @@ bool FoldNestedSumUnionAllBranches(SelectStatement* select) {
         !node.WhereClause() && node.GroupBy().empty() && !node.Having() &&
         !node.Qualify() && !node.Distinct() && !node.HasLimit() &&
         node.Offset() == 0 && node.OrderBy().empty() &&
-        is_simple_sum_of_col(node, &inner_col) &&
+        is_simple_sum_of_col(node, nullptr) &&
         is_pure_union_all_stmt(*node.Sources()[0].query)) {
       flattened_any = true;
       return self(self, *node.Sources()[0].query, depth + 1);
     }
-    if (is_simple_leaf_sum(node)) {
-      leaves.push_back(std::make_shared<SelectStatement>(node));
-      return true;
-    }
-    return false;
+    if (!is_simple_leaf_sum(node)) return false;
+    leaves.push_back(std::make_shared<SelectStatement>(node));
+    return true;
   };
-
   if (!collect_leaves(collect_leaves, *top_src.query, 0) || leaves.size() < 2) {
     return false;
   }
-
-  // Deduplicate structurally identical leaf branches and count multiplicity.
   std::unordered_map<std::string, size_t> fp_to_idx;
   std::vector<std::shared_ptr<SelectStatement>> unique_leaves;
   std::vector<int64_t> multiplicities;
   unique_leaves.reserve(leaves.size());
   multiplicities.reserve(leaves.size());
   for (auto& leaf : leaves) {
-    // Normalize output alias to `outer_sum_col` before fingerprinting so
-    // branches differing only in alias still fold.
     std::vector<NamedExpression> norm_sel = leaf->SelectList();
     norm_sel[0].name = outer_sum_col;
     leaf->SetSelectList(std::move(norm_sel));
-    std::string fp = CanonicalGroupedDerivedFingerprint(*leaf);
-    auto [it, inserted] =
-        fp_to_idx.emplace(std::move(fp), unique_leaves.size());
+    auto [it, inserted] = fp_to_idx.emplace(
+        CanonicalGroupedDerivedFingerprint(*leaf), unique_leaves.size());
     if (inserted) {
       unique_leaves.push_back(std::move(leaf));
       multiplicities.push_back(1);
+    } else if (multiplicities[it->second] == INT64_MAX) {
+      return false;
     } else {
       ++multiplicities[it->second];
     }

@@ -134,9 +134,23 @@ TEST_F(SplitJoinTest, CyclicTriangleSkewedHubParityAndZeroBlowup) {
       "JOIN t ON s.c = t.c AND t.a = r.a "
       "ORDER BY r.a, s.b, t.c, r.payload, s.label";
 
-  relational_detail::ResetLastSplitJoinStats();
-  const auto split_rows = QueryRows(sql);
-  const auto stats = relational_detail::LastSplitJoinStats();
+  {
+    const ScopedEnvVar unset_enable("TINYLAMB_ENABLE_SPLIT_JOIN", nullptr);
+    const ScopedEnvVar unset_disable("TINYLAMB_DISABLE_SPLIT_JOIN", nullptr);
+    relational_detail::ResetLastSplitJoinStats();
+    const auto default_rows = QueryRows(sql);
+    EXPECT_EQ(relational_detail::LastSplitJoinStats().triangles_executed, 0U);
+    EXPECT_EQ(default_rows.size(), 8023U);
+  }
+
+  std::vector<Row> split_rows;
+  relational_detail::SplitJoinStats stats;
+  {
+    const ScopedEnvVar enable("TINYLAMB_ENABLE_SPLIT_JOIN", "1");
+    relational_detail::ResetLastSplitJoinStats();
+    split_rows = QueryRows(sql);
+    stats = relational_detail::LastSplitJoinStats();
+  }
   EXPECT_EQ(stats.triangles_executed, 1U);
   EXPECT_EQ(stats.peak_intermediate_rows, 0U);
   EXPECT_GT(stats.light_s_probes + stats.light_t_probes, 0U);
@@ -145,6 +159,7 @@ TEST_F(SplitJoinTest, CyclicTriangleSkewedHubParityAndZeroBlowup) {
 
   std::vector<Row> baseline_rows;
   {
+    const ScopedEnvVar enable("TINYLAMB_ENABLE_SPLIT_JOIN", "1");
     const ScopedEnvVar disable("TINYLAMB_DISABLE_SPLIT_JOIN", "1");
     baseline_rows = QueryRows(sql);
   }
@@ -173,12 +188,17 @@ TEST_F(SplitJoinTest, CyclicTriangleWithResidualAndEmptyClosure) {
       "WHERE r.v + s.v > 20 "
       "ORDER BY r.a, s.c, total";
 
-  relational_detail::ResetLastSplitJoinStats();
-  const auto split_rows = QueryRows(sql);
+  std::vector<Row> split_rows;
+  {
+    const ScopedEnvVar enable("TINYLAMB_ENABLE_SPLIT_JOIN", "1");
+    relational_detail::ResetLastSplitJoinStats();
+    split_rows = QueryRows(sql);
+  }
   EXPECT_EQ(relational_detail::LastSplitJoinStats().triangles_executed, 1U);
 
   std::vector<Row> baseline_rows;
   {
+    const ScopedEnvVar enable("TINYLAMB_ENABLE_SPLIT_JOIN", "1");
     const ScopedEnvVar disable("TINYLAMB_DISABLE_SPLIT_JOIN", "1");
     baseline_rows = QueryRows(sql);
   }
@@ -212,12 +232,17 @@ TEST_F(SplitJoinTest, FourWayLollipopJoinFoldsTriangle) {
       "JOIN u ON u.a = r.a "
       "ORDER BY r.a, s.b, t.c, u.tag";
 
-  relational_detail::ResetLastSplitJoinStats();
-  const auto split_rows = QueryRows(sql);
+  std::vector<Row> split_rows;
+  {
+    const ScopedEnvVar enable("TINYLAMB_ENABLE_SPLIT_JOIN", "1");
+    relational_detail::ResetLastSplitJoinStats();
+    split_rows = QueryRows(sql);
+  }
   EXPECT_EQ(relational_detail::LastSplitJoinStats().triangles_executed, 1U);
 
   std::vector<Row> baseline_rows;
   {
+    const ScopedEnvVar enable("TINYLAMB_ENABLE_SPLIT_JOIN", "1");
     const ScopedEnvVar disable("TINYLAMB_DISABLE_SPLIT_JOIN", "1");
     baseline_rows = QueryRows(sql);
   }
@@ -260,9 +285,14 @@ TEST_F(SplitJoinTest, SkewedManyToManyBinaryJoinCsrParity) {
       "SELECT COUNT(*), SUM(build_t.bv), SUM(probe_t.pv) "
       "FROM probe_t JOIN build_t ON probe_t.k = build_t.k";
 
-  const auto split_rows = QueryRows(sql);
+  std::vector<Row> split_rows;
+  {
+    const ScopedEnvVar enable("TINYLAMB_ENABLE_SPLIT_JOIN", "1");
+    split_rows = QueryRows(sql);
+  }
   std::vector<Row> baseline_rows;
   {
+    const ScopedEnvVar enable("TINYLAMB_ENABLE_SPLIT_JOIN", "1");
     const ScopedEnvVar disable("TINYLAMB_DISABLE_SPLIT_JOIN", "1");
     baseline_rows = QueryRows(sql);
   }
@@ -300,20 +330,30 @@ TEST_F(SplitJoinTest, TriangleMicrobenchmark) {
       "ORDER BY br.a";
 
   // Warmup both paths once to exclude one-time planner/cache initialization.
-  (void)QueryRows(sql);
+  {
+    const ScopedEnvVar enable("TINYLAMB_ENABLE_SPLIT_JOIN", "1");
+    (void)QueryRows(sql);
+  }
   {
     const ScopedEnvVar disable("TINYLAMB_DISABLE_SPLIT_JOIN", "1");
     (void)QueryRows(sql);
   }
 
-  auto t0 = std::chrono::steady_clock::now();
-  const auto split_rows = QueryRows(sql);
-  auto t1 = std::chrono::steady_clock::now();
+  std::vector<Row> split_rows;
+  std::chrono::steady_clock::time_point t0;
+  std::chrono::steady_clock::time_point t1;
+  {
+    const ScopedEnvVar enable("TINYLAMB_ENABLE_SPLIT_JOIN", "1");
+    t0 = std::chrono::steady_clock::now();
+    split_rows = QueryRows(sql);
+    t1 = std::chrono::steady_clock::now();
+  }
 
   std::vector<Row> base_rows;
   std::chrono::steady_clock::time_point t2;
   std::chrono::steady_clock::time_point t3;
   {
+    const ScopedEnvVar enable("TINYLAMB_ENABLE_SPLIT_JOIN", "1");
     const ScopedEnvVar disable("TINYLAMB_DISABLE_SPLIT_JOIN", "1");
     t2 = std::chrono::steady_clock::now();
     base_rows = QueryRows(sql);
@@ -395,6 +435,8 @@ TEST_F(SplitJoinTest, PerSplitChainJoinSymmetricSkewParityAndMicrobench) {
   // Default must be OFF (opt-in via TINYLAMB_ENABLE_PER_SPLIT_PLAN=1) so
   // 3-way chain joins do not bypass the default OOC pipeline path.
   {
+    const ScopedEnvVar unset_sj_enable("TINYLAMB_ENABLE_SPLIT_JOIN", nullptr);
+    const ScopedEnvVar unset_sj_disable("TINYLAMB_DISABLE_SPLIT_JOIN", nullptr);
     const ScopedEnvVar unset_enable("TINYLAMB_ENABLE_PER_SPLIT_PLAN", nullptr);
     const ScopedEnvVar unset_disable("TINYLAMB_DISABLE_PER_SPLIT_PLAN",
                                      nullptr);
@@ -406,10 +448,12 @@ TEST_F(SplitJoinTest, PerSplitChainJoinSymmetricSkewParityAndMicrobench) {
 
   // Warmup both paths once.
   {
+    const ScopedEnvVar enable_sj("TINYLAMB_ENABLE_SPLIT_JOIN", "1");
     const ScopedEnvVar enable("TINYLAMB_ENABLE_PER_SPLIT_PLAN", "1");
     (void)QueryRows(sql);
   }
   {
+    const ScopedEnvVar enable_sj("TINYLAMB_ENABLE_SPLIT_JOIN", "1");
     const ScopedEnvVar disable("TINYLAMB_DISABLE_PER_SPLIT_PLAN", "1");
     (void)QueryRows(sql);
   }
@@ -419,6 +463,7 @@ TEST_F(SplitJoinTest, PerSplitChainJoinSymmetricSkewParityAndMicrobench) {
   std::chrono::steady_clock::time_point t0;
   std::chrono::steady_clock::time_point t1;
   {
+    const ScopedEnvVar enable_sj("TINYLAMB_ENABLE_SPLIT_JOIN", "1");
     const ScopedEnvVar enable("TINYLAMB_ENABLE_PER_SPLIT_PLAN", "1");
     relational_detail::ResetLastSplitJoinStats();
     t0 = std::chrono::steady_clock::now();
@@ -436,6 +481,7 @@ TEST_F(SplitJoinTest, PerSplitChainJoinSymmetricSkewParityAndMicrobench) {
   std::chrono::steady_clock::time_point t2;
   std::chrono::steady_clock::time_point t3;
   {
+    const ScopedEnvVar enable_sj("TINYLAMB_ENABLE_SPLIT_JOIN", "1");
     const ScopedEnvVar enable("TINYLAMB_ENABLE_PER_SPLIT_PLAN", "1");
     const ScopedEnvVar disable("TINYLAMB_DISABLE_PER_SPLIT_PLAN", "1");
     t2 = std::chrono::steady_clock::now();
@@ -479,12 +525,17 @@ TEST_F(SplitJoinTest,
       "JOIN ts ON ss.c = ts.c AND ts.a = rs.a "
       "ORDER BY rs.a";
 
-  relational_detail::ResetLastSplitJoinStats();
-  const auto split_rows = QueryRows(sql);
+  std::vector<Row> split_rows;
+  {
+    const ScopedEnvVar enable("TINYLAMB_ENABLE_SPLIT_JOIN", "1");
+    relational_detail::ResetLastSplitJoinStats();
+    split_rows = QueryRows(sql);
+  }
   EXPECT_EQ(relational_detail::LastSplitJoinStats().triangles_executed, 0U);
 
   std::vector<Row> baseline_rows;
   {
+    const ScopedEnvVar enable("TINYLAMB_ENABLE_SPLIT_JOIN", "1");
     const ScopedEnvVar disable("TINYLAMB_DISABLE_SPLIT_JOIN", "1");
     baseline_rows = QueryRows(sql);
   }
@@ -527,6 +578,7 @@ TEST_F(SplitJoinTest,
       "SELECT r.a FROM r JOIN s ON r.b = s.b "
       "JOIN t ON s.c = t.c AND t.a = r.a ORDER BY r.a";
   {
+    const ScopedEnvVar enable("TINYLAMB_ENABLE_SPLIT_JOIN", "1");
     TransactionContext ctx = db_->BeginContext();
     auto res = engine_->Execute(ctx, tri_sql);
     if (res.HasValue()) {
@@ -548,6 +600,29 @@ TEST_F(SplitJoinTest,
   ASSERT_EQ(exists_rows.size(), 1U);
   EXPECT_EQ(exists_rows[0][0], Value(int64_t{64}));
   EXPECT_EQ(budget.Used(), baseline_used);
+}
+
+TEST_F(SplitJoinTest, OptInEnvGateDefaultsOffAndHonorsDisable) {
+  ScopedEnvVar enable("TINYLAMB_ENABLE_SPLIT_JOIN", nullptr);
+  ScopedEnvVar disable("TINYLAMB_DISABLE_SPLIT_JOIN", nullptr);
+
+  EXPECT_FALSE(relational_detail::IsSplitJoinEnabled());
+
+  for (const char* truthy : {"1", "true", "on"}) {
+    enable.Set(truthy);
+    EXPECT_TRUE(relational_detail::IsSplitJoinEnabled()) << truthy;
+  }
+  for (const char* falsy : {"", "0", "false", "FALSE", "off", "OFF"}) {
+    enable.Set(falsy);
+    EXPECT_FALSE(relational_detail::IsSplitJoinEnabled()) << falsy;
+  }
+  enable.Set("1");
+  disable.Set("1");
+  EXPECT_FALSE(relational_detail::IsSplitJoinEnabled());
+  disable.Set("0");
+  EXPECT_TRUE(relational_detail::IsSplitJoinEnabled());
+  disable.Set("false");
+  EXPECT_TRUE(relational_detail::IsSplitJoinEnabled());
 }
 
 }  // namespace

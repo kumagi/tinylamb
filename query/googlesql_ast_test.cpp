@@ -1728,6 +1728,35 @@ TEST(GooglesqlSessionRegistryTest,
   EXPECT_EQ(ActiveSharedViewRegistryCountForTest(), before);
 }
 
+TEST(GooglesqlSessionRegistryTest,
+     SharedUdfAndConstantRegistriesWorkAcrossThreadsWithoutLeaking) {
+  constexpr uint64_t kWorkerSession = 0x5E551101ULL;
+
+  std::thread worker([&] {
+    SetUdfSessionScope(kWorkerSession);
+    ast_visitor_detail::SessionConstantExpressions()["c"] =
+        ConstantValueExp(Value(int64_t{99}));
+    ast_visitor_detail::SqlUdf udf;
+    udf.name = "f";
+    udf.table_function_source = "SELECT 1";
+    udf.owner_session = kWorkerSession;
+    ast_visitor_detail::RegisterUdf(std::move(udf));
+    SetUdfSessionScope(0);
+  });
+  worker.join();
+
+  SetUdfSessionScope(kWorkerSession);
+  EXPECT_NE(ast_visitor_detail::FindSessionConstantExpressions(), nullptr);
+  EXPECT_NE(ast_visitor_detail::FindUdf("f"), nullptr);
+  EXPECT_TRUE(HasSessionLocalDefinitions());
+
+  ClearSessionRegistries();
+  EXPECT_EQ(ast_visitor_detail::FindSessionConstantExpressions(), nullptr);
+  EXPECT_EQ(ast_visitor_detail::FindUdf("f"), nullptr);
+  EXPECT_FALSE(HasSessionLocalDefinitions());
+  SetUdfSessionScope(0);
+}
+
 TEST(GoogleSqlAstTest,
      ParsesCreateTableWithColumnsAndAsSelectAndColumnCollate) {
   if (!GoogleSqlFrontend::Available()) {

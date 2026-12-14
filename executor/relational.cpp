@@ -32,6 +32,7 @@
 #include "common/constants.hpp"
 #include "common/container_util.hpp"
 #include "common/exc_shim.hpp"
+#include "common/hash.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/int128_conversion.hpp"
 #include "common/platform/process.hpp"
@@ -1000,10 +1001,8 @@ StatusOr<std::optional<std::vector<Relation>>> TryExecuteBranchesParallel(
     TransactionContext& context,
     std::span<const SelectStatement* const> branches, const CteMap& ctes,
     bool columnar_output) {
-  static const bool parallel_branches_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PARALLEL_BRANCHES") !=
-      nullptr;
-  if (parallel_branches_disabled || branches.size() < 2) {
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_PARALLEL_BRANCHES") ||
+      branches.size() < 2) {
     return std::optional<std::vector<Relation>>{};
   }
   // Spilled CTE Relations are not thread-safe for concurrent ForEachRow scans
@@ -3242,11 +3241,7 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
           // Lean proof: lean/TinylambOpt/VectorizedJoinAndPruning.lean
           //   (intersect_dim_key_semifilter_sound)
           auto hash_mix = [](uint64_t h, uint64_t v) noexcept -> uint64_t {
-            v += 0x9e3779b97f4a7c15ULL;
-            v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ULL;
-            v = (v ^ (v >> 27)) * 0x94d049bb133111ebULL;
-            v ^= (v >> 31);
-            return (h * 0x100000001b3ULL) ^ v;
+            return (h * 0x100000001b3ULL) ^ SplitMix64(v);
           };
           auto hash_col_cell = [&](uint64_t h, const ColumnarColumn& col,
                                    size_t r, bool* ok) noexcept -> uint64_t {
@@ -3776,8 +3771,7 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
       }
     }
   }
-  if (::tinylamb::platform::GetEnv("TINYLAMB_DEBUG_GS") !=
-      nullptr) {  // NOLINT(cert-err33-c)
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DEBUG_GS")) {
     (void)fprintf(stderr,
                   "[ROUTE] stream_agg=%d sources=%zu groupby=%zu "
                   "groupall=%d\n",
@@ -4222,9 +4216,8 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
     // partial entry.  A/B hatch: TINYLAMB_DISABLE_REUSABLE_TYPED_AGG=1
     // restores the pre-change gate that kept shared-table statements on the
     // generic stream loop.
-    static const bool reusable_typed_disabled =
-        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_REUSABLE_TYPED_AGG") !=
-        nullptr;
+    const bool reusable_typed_disabled =
+        ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_REUSABLE_TYPED_AGG");
     // The aggregate list above uses resolved ORDER BY nodes. Give the typed
     // planner those same nodes: the original COUNT(*) spelling can be a
     // different AST object from the SELECT aggregate it resolves to.
@@ -4361,9 +4354,8 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
         // (same append order) so the typed fold's cache-hit pass can stream
         // cells; eligibility mirrors the typed route's fill-side check.
         std::shared_ptr<BaseRelationArena> generic_arena;
-        static const bool generic_arena_disabled =
-            ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_AGG_ARENA") !=
-            nullptr;
+        const bool generic_arena_disabled =
+            ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_AGG_ARENA");
         if (!generic_arena_disabled && scan_schema.ColumnCount() > 0) {
           bool all_fixed = true;
           for (slot_t i = 0; i < scan_schema.ColumnCount(); ++i) {
@@ -4480,8 +4472,8 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
     } else if (!dictionary_rows_folded) {
       bool handled_by_split_vector = false;
       if (statement.WhereClause() != nullptr &&
-          ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN") ==
-              nullptr) {
+          !::tinylamb::platform::EnvTruthy(
+              "TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN")) {
         CosineRangeFilter vrf;
         if (TryExtractCosineRangeFilter(statement.WhereClause(), table_schema,
                                         &vrf)) {
@@ -5240,6 +5232,9 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
           return v.IsUnsigned() ? static_cast<double>(
                                       static_cast<uint64_t>(v.value.int_value))
                                 : static_cast<double>(v.value.int_value);
+        }
+        if (v.type == ValueType::kNumeric) {
+          return v.value.numeric_value.ToDouble();
         }
         return StatusError(StatusCode::kInvalidArgument,
                            "HAVING comparison requires numeric aggregate");

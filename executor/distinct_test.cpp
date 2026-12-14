@@ -22,6 +22,7 @@
 #include "expression/expression.hpp"
 #include "gtest/gtest.h"
 #include "page/row_position.hpp"
+#include "transaction/transaction.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -302,6 +303,29 @@ TEST(DistinctExecutorTest, RespectsQueryMemoryBudgetAndFoldsCaseInsensitive) {
   while (tight_distinct.NextBatch(&chunk, 64) != 0) {
   }
   EXPECT_EQ(tight_distinct.GetStatus(), Status::kMemoryLimitExceeded);
+}
+
+TEST(DistinctExecutorTest, AbortsWhenStatementDeadlineExpires) {
+  std::vector<Row> rows;
+  rows.reserve(64);
+  for (int64_t i = 0; i < 64; ++i) {
+    rows.push_back(Row({Value(i / 2)}));
+  }
+  const Transaction::ScopedThreadStatementDeadline expired(-1);
+  DistinctExecutor hash_distinct(std::make_shared<FakeSource>(rows));
+  SortDistinctExecutor sort_distinct(std::make_shared<FakeSource>(rows));
+  DataChunk hash_chunk;
+  DataChunk sort_chunk;
+
+  const size_t hash_count = hash_distinct.NextBatch(&hash_chunk, 64);
+  const size_t sort_count = sort_distinct.NextBatch(&sort_chunk, 64);
+
+  EXPECT_EQ(hash_count, 0U);
+  EXPECT_EQ(hash_chunk.Size(), 0U);
+  EXPECT_EQ(hash_distinct.GetStatus(), StatusCode::kQueryCanceled);
+  EXPECT_EQ(sort_count, 0U);
+  EXPECT_EQ(sort_chunk.Size(), 0U);
+  EXPECT_EQ(sort_distinct.GetStatus(), StatusCode::kQueryCanceled);
 }
 
 }  // namespace

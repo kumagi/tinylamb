@@ -10,10 +10,12 @@
 #include <unordered_map>
 #include <vector>
 
+#include "common/hash.hpp"
 #include "common/parallel_work.hpp"
 #include "executor/detail/columnar_table.hpp"
 #include "executor/distinct.hpp"
 #include "executor/set_operation.hpp"
+#include "transaction/transaction.hpp"
 
 namespace tinylamb::relational_detail {
 
@@ -316,14 +318,9 @@ std::optional<QueryMemoryCharge> ResidentSetCharge(const Relation& left,
 
 namespace {
 inline uint64_t MixSetHash(uint64_t h) noexcept {
-  h ^= h >> 30;
-  h *= 0xbf58476d1ce4e5b9ULL;
-  h ^= h >> 27;
-  h *= 0x94d049bb133111ebULL;
-  h ^= h >> 31;
+  h = SplitMix64Finalizer(h);
   return h == 0 ? 1 : h;
 }
-
 }  // namespace
 
 Status DistinctResidentRows(Relation& relation) {
@@ -344,6 +341,9 @@ Status DistinctResidentRows(Relation& relation) {
     seen.reserve(n);
     std::vector<unsigned char> keep(n);
     for (size_t i = 0; i < n; ++i) {
+      if ((i & 4095U) == 0U) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       keep[i] = seen.insert(i).second ? 1 : 0;
     }
     seen.clear();
@@ -373,17 +373,26 @@ Status DistinctResidentRows(Relation& relation) {
   for (auto& b : buckets) {
     b.reserve(est_per_bucket);
   }
+  std::atomic<bool> timed_out{false};
   const Status part_st = RunParallelTasks(workers, [&](size_t w) {
     const size_t begin = n * w / workers;
     const size_t end = n * (w + 1) / workers;
     const size_t base = w * partitions;
     for (size_t i = begin; i < end; ++i) {
+      if (((i - begin) & 4095U) == 0U &&
+          Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+        timed_out.store(true, std::memory_order_relaxed);
+        return;
+      }
       const uint64_t h = MixSetHash(DistinctRowHash{}(relation.rows[i]));
       buckets[base + ((h >> 32) & p_mask)].push_back(
           HashedRowRef{.row = i, .hash = h});
     }
   });
   RETURN_IF_FAIL(part_st);
+  if (timed_out.load(std::memory_order_relaxed)) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+  }
 
   std::vector<uint8_t> keep(n, 0);
   std::atomic<size_t> next_p{0};
@@ -392,6 +401,10 @@ Status DistinctResidentRows(Relation& relation) {
     std::vector<HashedRowRef> slots;
     for (size_t p = next_p.fetch_add(1, std::memory_order_relaxed);
          p < partitions; p = next_p.fetch_add(1, std::memory_order_relaxed)) {
+      if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+        timed_out.store(true, std::memory_order_relaxed);
+        return;
+      }
       size_t total = 0;
       for (size_t w = 0; w < workers; ++w) {
         total += buckets[(w * partitions) + p].size();
@@ -421,6 +434,9 @@ Status DistinctResidentRows(Relation& relation) {
     }
   });
   RETURN_IF_FAIL(dedup_st);
+  if (timed_out.load(std::memory_order_relaxed)) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+  }
   size_t output = 0;
   for (size_t i = 0; i < n; ++i) {
     if (keep[i] == 0) {
@@ -771,16 +787,13 @@ bool TryConcatenateColumnarUnionAll(Relation& left, Relation& right) {
                          right.columnar->chunks.size());
   merged->keepalives.reserve(left.columnar->keepalives.size() +
                              right.columnar->keepalives.size());
-  const auto append_copy = [&](const relational_detail::ColumnarTable& src) {
+  const auto append_copy =
+      [&](const relational_detail::ColumnarTable& src) -> bool {
     for (const auto& owner : src.keepalives) {
-      if (owner != nullptr) {
-        merged->keepalives.push_back(owner);
-      }
+      if (owner != nullptr) merged->keepalives.push_back(owner);
     }
     for (const auto& chunk : src.chunks) {
-      if (chunk.rows == 0) {
-        continue;
-      }
+      if (chunk.rows == 0) continue;
       relational_detail::ColumnarChunk dst = chunk;
       for (size_t c = 0; c < ncols; ++c) {
         auto& col = dst.columns[c];
@@ -797,11 +810,12 @@ bool TryConcatenateColumnarUnionAll(Relation& left, Relation& right) {
           col.has_null = (expected[c].type != ValueType::kNull);
         }
       }
-      merged->AppendChunk(std::move(dst));
+      if (!merged->TryAppendChunk(std::move(dst))) return false;
     }
+    return true;
   };
-  append_copy(*left.columnar);
-  append_copy(*right.columnar);
+  if (!append_copy(*left.columnar) || !append_copy(*right.columnar))
+    return false;
   std::vector<Column> merged_cols;
   merged_cols.reserve(ncols);
   bool schema_changed = false;
@@ -2114,7 +2128,7 @@ ColumnarChunk MaterializeSetChunk(
   return out_chunk;
 }
 
-void AppendSetMaterializedSide(
+bool AppendSetMaterializedSide(
     const std::shared_ptr<const ColumnarTable>& src_tbl,
     std::vector<std::vector<std::pair<uint32_t, uint32_t>>>& part_refs,
     std::span<const uint8_t> side_all_null,
@@ -2124,9 +2138,7 @@ void AppendSetMaterializedSide(
   for (const auto& refs : part_refs) {
     total_refs += refs.size();
   }
-  if (total_refs == 0) {
-    return;
-  }
+  if (total_refs == 0) return true;
 
   std::vector<std::pair<uint32_t, uint32_t>> flat_refs;
   struct ChunkRange {
@@ -2151,48 +2163,33 @@ void AppendSetMaterializedSide(
       ClassifySetMaterializeColumns(*src_tbl, side_all_null, canon_types);
   std::vector<ColumnarChunk> out_chunks(ranges.size());
   std::atomic<bool> any_varchar{false};
+  auto fill_range = [&](size_t bi) {
+    bool local_varchar = false;
+    out_chunks[bi] = MaterializeSetChunk(
+        src_tbl, {ranges[bi].ptr, ranges[bi].count}, side_all_null, canon_types,
+        canon_unsigned, col_modes, &local_varchar);
+    if (local_varchar) {
+      any_varchar.store(true, std::memory_order_relaxed);
+    }
+  };
   if (parallel_build && ranges.size() > 1) {
-    const Status st = RunParallelTasks(ranges.size(), [&](size_t bi) {
-      bool local_varchar = false;
-      out_chunks[bi] = MaterializeSetChunk(
-          src_tbl, {ranges[bi].ptr, ranges[bi].count}, side_all_null,
-          canon_types, canon_unsigned, col_modes, &local_varchar);
-      if (local_varchar) {
-        any_varchar.store(true, std::memory_order_relaxed);
-      }
-    });
-    if (!st.ok()) {
+    if (!RunParallelTasks(ranges.size(), fill_range).ok()) {
       // A worker that never started leaves out_chunks[bi] empty. Redo every
       // range serially rather than emitting partially materialized chunks or
       // silently dropping the thread-creation failure.
       any_varchar.store(false, std::memory_order_relaxed);
-      for (size_t bi = 0; bi < ranges.size(); ++bi) {
-        bool local_varchar = false;
-        out_chunks[bi] = MaterializeSetChunk(
-            src_tbl, {ranges[bi].ptr, ranges[bi].count}, side_all_null,
-            canon_types, canon_unsigned, col_modes, &local_varchar);
-        if (local_varchar) {
-          any_varchar.store(true, std::memory_order_relaxed);
-        }
-      }
+      for (size_t bi = 0; bi < ranges.size(); ++bi) fill_range(bi);
     }
   } else {
-    bool local_varchar = false;
-    for (size_t bi = 0; bi < ranges.size(); ++bi) {
-      out_chunks[bi] = MaterializeSetChunk(
-          src_tbl, {ranges[bi].ptr, ranges[bi].count}, side_all_null,
-          canon_types, canon_unsigned, col_modes, &local_varchar);
-    }
-    if (local_varchar) {
-      any_varchar.store(true, std::memory_order_relaxed);
-    }
+    for (size_t bi = 0; bi < ranges.size(); ++bi) fill_range(bi);
   }
   if (any_varchar.load(std::memory_order_relaxed)) {
     out_table->AppendKeepalive(src_tbl);
   }
   for (ColumnarChunk& ch : out_chunks) {
-    out_table->AppendChunk(std::move(ch));
+    if (!out_table->TryAppendChunk(std::move(ch))) return false;
   }
+  return true;
 }
 
 struct PartitionedSetWorkerBuckets {
@@ -2530,15 +2527,17 @@ bool TryColumnarSetOperation(Relation& left, Relation& right,
   std::vector<PartitionedSetWorkerBuckets>{}.swap(workers);
 
   auto out_table = std::make_shared<ColumnarTable>();
-  if (left.columnar) {
-    AppendSetMaterializedSide(left.columnar, out_left, meta.left_all_null,
-                              meta.canon_types, meta.canon_unsigned,
-                              out_table.get());
+  if (left.columnar &&
+      !AppendSetMaterializedSide(left.columnar, out_left, meta.left_all_null,
+                                 meta.canon_types, meta.canon_unsigned,
+                                 out_table.get())) {
+    return false;
   }
-  if (right.columnar) {
-    AppendSetMaterializedSide(right.columnar, out_right, meta.right_all_null,
-                              meta.canon_types, meta.canon_unsigned,
-                              out_table.get());
+  if (right.columnar &&
+      !AppendSetMaterializedSide(right.columnar, out_right, meta.right_all_null,
+                                 meta.canon_types, meta.canon_unsigned,
+                                 out_table.get())) {
+    return false;
   }
   return finish_with_table(std::move(out_table));
 }
@@ -2691,9 +2690,10 @@ bool TryColumnarMultiUnion(std::span<Relation*> inputs) {
     if (inputs[idx]->columnar) {
       const std::span<const uint8_t> side_null_span(
           per_input_all_null.data() + (idx * ncols), ncols);
-      AppendSetMaterializedSide(inputs[idx]->columnar, out_by_input[idx],
-                                side_null_span, canon_types, canon_unsigned,
-                                out_table.get());
+      if (!AppendSetMaterializedSide(inputs[idx]->columnar, out_by_input[idx],
+                                     side_null_span, canon_types,
+                                     canon_unsigned, out_table.get()))
+        return false;
     }
   }
   return finish_with_table(std::move(out_table));

@@ -29,7 +29,9 @@
 
 #include "common/constants.hpp"
 #include "common/exception_status.hpp"
+#include "common/hash.hpp"
 #include "common/literal_like_pattern.hpp"
+#include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_parallelism.hpp"
@@ -555,9 +557,8 @@ std::optional<SimpleComparePredicate> TryCompileSimpleCompare(
   }
   // A/B hatch: TINYLAMB_DISABLE_COLCOL_COMPARE=1 keeps column-vs-column
   // predicates in the residual (bytecode/AST) path.
-  static const bool colcol_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_COLCOL_COMPARE") !=
-      nullptr;
+  const bool colcol_disabled =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_COLCOL_COMPARE");
   if (!is_like && !colcol_disabled && column->Type() == TypeTag::kColumnValue &&
       constant->Type() == TypeTag::kColumnValue) {
     // Like-kind column pairs only: the positional match below cannot raise
@@ -824,8 +825,8 @@ bool MatchPrefixIn(const Row& row, const PrefixInPredicate& pred) {
 
 std::optional<PrefixInPredicate> TryCompilePrefixIn(const Expression& predicate,
                                                     const Schema& schema) {
-  static const bool prefix_in_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PREFIX_IN") != nullptr;
+  const bool prefix_in_disabled =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_PREFIX_IN");
   if (prefix_in_disabled || !predicate ||
       predicate->Type() != TypeTag::kInExp) {
     return std::nullopt;
@@ -917,12 +918,10 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
     const Expression& predicate, const Schema& schema,
     TransactionContext& context, const CteMap& ctes,
     bool allow_grouped_override = false) {
-  static const bool membership_peel_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PREBUILT_MEMBERSHIP") !=
-      nullptr;
-  static const bool membership_peel_debug =
-      ::tinylamb::platform::GetEnv("TINYLAMB_PREBUILT_MEMBERSHIP_DEBUG") !=
-      nullptr;
+  const bool membership_peel_disabled =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_PREBUILT_MEMBERSHIP");
+  const bool membership_peel_debug =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_PREBUILT_MEMBERSHIP_DEBUG");
   const auto mbail = [&](const char* why) {
     if (membership_peel_debug) {
       std::cerr << "[prebuilt-mem] not peeled: " << why << "\n";
@@ -1029,9 +1028,8 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
   // FlatIntSet cannot grow, so the reserve upper-bounds the distinct keys:
   // the table's ANALYZE row count with a running safety check that falls
   // back to the generic execution below the moment the estimate looks stale.
-  static const bool direct_fill_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_ARENA_MEMBERSHIP") !=
-      nullptr;
+  const bool direct_fill_disabled =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_ARENA_MEMBERSHIP");
   if (!direct_fill_disabled && !grouped_subquery &&
       statement.Sources().size() == 1 && statement.SelectList().size() == 1 &&
       statement.SelectList()[0].expression->Type() == TypeTag::kColumnValue &&
@@ -1424,9 +1422,9 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
             values->Reserve(reserve_members);
             const std::vector<slot_t> projection{col_idx};
             bool overflow = false;
-            static const bool parallel_membership_disabled =
-                ::tinylamb::platform::GetEnv(
-                    "TINYLAMB_DISABLE_PARALLEL_MEMBERSHIP") != nullptr;
+            const bool parallel_membership_disabled =
+                ::tinylamb::platform::EnvTruthy(
+                    "TINYLAMB_DISABLE_PARALLEL_MEMBERSHIP");
             // Morsel-parallel fill: the serial walk boxes one Row per member
             // on one thread (Q22: 1.5M orders rows ≈ 90 ms of the filter
             // phase).  Workers collect raw int payloads per morsel chunk; the
@@ -3606,9 +3604,8 @@ bool IsNonThrowingLocalFilter(  // NOLINT(misc-no-recursion)
 std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltExists(
     const Expression& predicate, const Schema& schema,
     const FilterCompileEnv& env) {
-  static const bool disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PREBUILT_MEMBERSHIP") !=
-      nullptr;
+  const bool disabled =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_PREBUILT_MEMBERSHIP");
   if (disabled || !predicate || predicate->Type() != TypeTag::kQueryExp ||
       env.input_rows == 0 || env.context == nullptr || env.ctes == nullptr ||
       env.context->execution_runtime() == nullptr) {
@@ -4426,18 +4423,10 @@ std::optional<PrebuiltScalarComparePredicate> TryCompilePrebuiltScalarCompare(
   // dominate (measured: Q2 -100 ms at SF1 with the build reused, +170 ms
   // when the grouped execution re-pays the join).  Off until the build can
   // share the statement's own join.
-  const bool scalar_peel_enabled = [] {
-    const char* env =
-        ::tinylamb::platform::GetEnv("TINYLAMB_ENABLE_PREBUILT_SCALAR");
-    return env != nullptr && env[0] != '\0' && std::string_view(env) != "0" &&
-           std::string_view(env) != "false";
-  }();
-  const bool scalar_peel_debug = [] {
-    const char* env =
-        ::tinylamb::platform::GetEnv("TINYLAMB_PREBUILT_SCALAR_DEBUG");
-    return env != nullptr && env[0] != '\0' && std::string_view(env) != "0" &&
-           std::string_view(env) != "false";
-  }();
+  const bool scalar_peel_enabled =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_ENABLE_PREBUILT_SCALAR");
+  const bool scalar_peel_debug =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_PREBUILT_SCALAR_DEBUG");
   const auto bail = [&](const char* why) {
     if (scalar_peel_debug) {
       std::cerr << "[prebuilt-scalar] not peeled: " << why
@@ -5452,9 +5441,7 @@ CompiledScanFilter CompileScanFilterUncached(
   // sequential/bytecode evaluation so cheap predicates short-circuit expensive
   // LIKE / REGEXP_CONTAINS / OR checks.
   if (compiled.residual.size() >= 2) {
-    const char* disable_order =
-        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FILTER_ORDER");
-    if (disable_order == nullptr || disable_order[0] != '1') {
+    if (!::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_FILTER_ORDER")) {
       auto residual_error_free = [&](const Expression& expr) -> bool {
         if (IsNonThrowingLocalFilter(expr, schema, nullptr)) {
           return true;
@@ -5590,20 +5577,60 @@ CompiledScanFilter CompileScanFilter(const std::vector<Expression>& predicates,
     return CompileScanFilterUncached(predicates, schema, env);
   }
   key->push_back(BytecodeEnabled() ? char{1} : char{0});
-  {
-    const char* disable_order =
-        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FILTER_ORDER");
-    key->push_back(disable_order != nullptr && disable_order[0] == '1'
-                       ? char{1}
-                       : char{0});
-  }
-  struct Cache {
-    size_t bytes{0};
+  key->push_back(
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_FILTER_ORDER")
+          ? char{1}
+          : char{0});
+  constexpr size_t kNumShards = 16;
+  struct CacheShard {
+    std::mutex mu;
+    uint64_t env_gen{0};
+    ProcessMemoryCharge charge{MemoryPoolKind::kColumnar};
     std::unordered_map<std::string, CompiledScanFilter> entries;
+
+    void Clear(std::atomic<size_t>& total_charged) {
+      const size_t freed = charge.Bytes();
+      entries.clear();
+      charge.ReleaseAll();
+      if (freed > 0) {
+        total_charged.fetch_sub(freed, std::memory_order_relaxed);
+      }
+    }
   };
-  static thread_local Cache cache;
-  if (auto found = cache.entries.find(*key); found != cache.entries.end()) {
-    return found->second;
+  struct ScanFilterCache {
+    std::array<CacheShard, kNumShards> shards;
+    std::atomic<size_t> total_charged{0};
+    ScopedReclaimHook reclaim_hook;
+
+    ScanFilterCache()
+        : reclaim_hook(ReclaimStage::kColumnar, [this](size_t) -> size_t {
+            size_t total_freed = 0;
+            for (CacheShard& shard : shards) {
+              std::unique_lock<std::mutex> lk(shard.mu, std::try_to_lock);
+              if (!lk.owns_lock() || shard.entries.empty()) {
+                continue;
+              }
+              total_freed += shard.charge.Bytes();
+              shard.Clear(total_charged);
+            }
+            return total_freed;
+          }) {}
+  };
+  static auto* const cache = new ScanFilterCache();
+  ProcessMemoryBudget& proc_budget = ProcessMemoryBudget::Global();
+  const size_t shard_idx =
+      static_cast<size_t>(Fnv1a64(*key)) & (kNumShards - 1);
+  CacheShard& shard = cache->shards[shard_idx];
+  const uint64_t gen = ::tinylamb::platform::EnvGeneration();
+  {
+    std::lock_guard<std::mutex> lk(shard.mu);
+    if (shard.env_gen != gen || proc_budget.UnderMemoryPressure()) {
+      shard.Clear(cache->total_charged);
+      shard.env_gen = gen;
+    } else if (auto found = shard.entries.find(*key);
+               found != shard.entries.end()) {
+      return found->second;
+    }
   }
   std::vector<Expression> frozen;
   frozen.reserve(predicates.size());
@@ -5613,7 +5640,7 @@ CompiledScanFilter CompileScanFilter(const std::vector<Expression>& predicates,
   auto filter = CompileScanFilterUncached(frozen, schema, env);
   // Prebuilt membership / scalar-compare sets are evaluated against the
   // compiling transaction's MVCC snapshot and must never be reused from the
-  // thread-local cache across transactions.
+  // process cache across transactions.
   const bool has_prebuilt =
       !filter.prebuilt_membership.empty() ||
       !filter.prebuilt_scalar_compare.empty() ||
@@ -5641,16 +5668,36 @@ CompiledScanFilter CompileScanFilter(const std::vector<Expression>& predicates,
   for (const auto& branch : filter.disjunctive_branches) {
     bytes += sizeof(branch) + comparisons_bytes(branch.simple);
   }
-  constexpr size_t kLimit = size_t{2} * 1024 * 1024;
-  if (bytes > kLimit) {
+  const size_t query_cap =
+      proc_budget.EffectivePoolMaxBytes(MemoryPoolKind::kColumnar);
+  const size_t pool_limit =
+      (proc_budget.Unlimited() || query_cap == 0)
+          ? (size_t{2} << 20)
+          : std::min(query_cap,
+                     std::max<size_t>(size_t{64} << 10, query_cap / 32));
+  const size_t limit = std::min(size_t{2} << 20, pool_limit);
+  if (bytes > limit) {
     return filter;
   }
-  if (cache.entries.size() >= 256 || cache.bytes > kLimit - bytes) {
-    cache.entries.clear();
-    cache.bytes = 0;
+  std::lock_guard<std::mutex> lk(shard.mu);
+  if (shard.env_gen != gen || proc_budget.UnderMemoryPressure()) {
+    shard.Clear(cache->total_charged);
+    shard.env_gen = gen;
   }
-  cache.bytes += bytes;
-  cache.entries.emplace(std::move(*key), filter);
+  if (shard.entries.contains(*key)) {
+    return filter;
+  }
+  if (shard.entries.size() >= 16 ||
+      cache->total_charged.load(std::memory_order_relaxed) > limit - bytes ||
+      !shard.charge.TryAdd(bytes, /*respect_soft_limit=*/true)) {
+    shard.Clear(cache->total_charged);
+    if (cache->total_charged.load(std::memory_order_relaxed) > limit - bytes ||
+        !shard.charge.TryAdd(bytes, /*respect_soft_limit=*/true)) {
+      return filter;
+    }
+  }
+  cache->total_charged.fetch_add(bytes, std::memory_order_relaxed);
+  shard.entries.emplace(std::move(*key), filter);
   return filter;
 }
 

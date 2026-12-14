@@ -61,8 +61,7 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
       left.using_columns == nullptr && right.using_columns == nullptr &&
       right.TotalRows() >= kFlipMinBuildRows &&
       right.TotalRows() > left.TotalRows() * kFlipRatio && !left.HasSpill() &&
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_ORDERED_INNER_FLIP") ==
-          nullptr) {
+      !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_ORDERED_INNER_FLIP")) {
     const auto predicates = SplitConjuncts(source.join_condition);
     const Schema flip_schema = left.schema + right.schema;
     if (std::ranges::all_of(predicates, [&](const Expression& pred) {
@@ -406,8 +405,8 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
     // keys and LEFT/RIGHT/FULL outer with full partition reprocessing.
     const bool has_null_safe_key = std::ranges::any_of(
         equality_keys, [](const EqualityKey& key) { return key.null_safe; });
-    static const bool flip_disabled =
-        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_JOIN_FLIP") != nullptr;
+    const bool flip_disabled =
+        ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_JOIN_FLIP");
     const bool flip = !flip_disabled && !has_null_safe_key &&
                       using_residuals.empty() && source.using_columns.empty() &&
                       (source.join_type == JoinType::kFull ||
@@ -557,9 +556,8 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
     // decision (no residual re-entering TryEvaluate) and a probe side big
     // enough to amortize the threads. Unmatched build rows use private
     // per-worker bitmaps merged after probing.
-    static const bool probe_disabled =
-        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PARALLEL_PROBE") !=
-        nullptr;
+    const bool probe_disabled =
+        ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_PARALLEL_PROBE");
     bool can_parallelize =
         !probe_disabled &&
         (residual.empty() || compiled_residuals.has_value()) &&

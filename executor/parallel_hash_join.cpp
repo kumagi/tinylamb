@@ -449,8 +449,8 @@ Status SharedBuildParallelHashJoin::BuildSharedHashTable() {
   if (all_int) {
     check_int_side(probe_tuples_, probe_cols);
   }
-  static const bool int_keys_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_INT_KEY_JOIN") != nullptr;
+  const bool int_keys_disabled =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_INT_KEY_JOIN");
   // The int-key path stores exactly the key parts it is told, so it is only
   // valid for a key that fits the fixed width AND has the same arity on both
   // sides. A wider (or mismatched) key keeps the memcomparable byte encoding;
@@ -519,7 +519,11 @@ Status SharedBuildParallelHashJoin::BuildSharedHashTable() {
   };
 
   RETURN_IF_FAIL(RunParallelTasks(num_threads, build_worker));
-  charge_.Add(shared_hash_table_.EstimatedBytes());
+  const size_t ht_bytes = shared_hash_table_.EstimatedBytes();
+  if (ht_bytes > 0 && !charge_.TryAdd(ht_bytes)) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "parallel hash join build exceeds memory budget");
+  }
   if (kind_ == JoinKind::kNullAwareAnti && left_cols_.size() >= 2 &&
       !build_tuples.empty()) {
     null_aware_build_rows_.reserve(build_tuples.size());

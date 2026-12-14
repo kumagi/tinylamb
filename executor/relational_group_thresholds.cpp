@@ -46,6 +46,7 @@
 #include "table/lstable_bridge.hpp"
 #include "table/table.hpp"
 #include "table/tlcs_file.hpp"
+#include "transaction/transaction.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/type.hpp"
@@ -72,8 +73,7 @@ StatusOr<std::optional<Relation>> TryExecuteTwoPassGroupAvgThreshold(
     const CteMap& ctes, bool columnar_output) {
   thread_local int two_pass_depth = 0;
   if (two_pass_depth > 0 ||
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_TWO_PASS_GROUP_AVG") !=
-          nullptr) {
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_TWO_PASS_GROUP_AVG")) {
     return std::optional<Relation>{};
   }
   if (!statement.WithQueries().empty() || ctes.contains("__two_pass_avg_sc") ||
@@ -559,8 +559,7 @@ StatusOr<std::optional<Relation>> TryExecuteTwoPassGroupAvgThreshold(
 StatusOr<std::optional<Relation>> TryExecuteDirectionBuckets(
     TransactionContext& context, const SelectStatement& statement,
     const CteMap& ctes) {
-  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_DIRECTION_BUCKETS") !=
-      nullptr) {
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_DIRECTION_BUCKETS")) {
     return std::optional<Relation>{};
   }
   if (!statement.WithQueries().empty() || !statement.UnionAll().empty() ||
@@ -1153,9 +1152,16 @@ StatusOr<std::optional<Relation>> TryExecuteDirectionBuckets(
     const size_t nb = st->blocks.size();
     const size_t nw = std::max<size_t>(1, ParallelWorkerCount(nb));
     std::vector<std::vector<std::pair<int64_t, SideCnt>>> wout(nw);
+    std::atomic<bool> timed_out{false};
     auto scan = [&](size_t w) {
       auto& out = wout[w];
-      for (size_t b = w; b < nb; b += nw) {
+      for (size_t b = w; b < nb && !timed_out.load(std::memory_order_relaxed);
+           b += nw) {
+        if ((b & 7U) == 0U &&
+            Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+          timed_out.store(true, std::memory_order_relaxed);
+          return;
+        }
         const LSTablePageBlock& blk = st->blocks[b];
         const auto& c_pk = blk.columns[pk_s];
         const auto& c_fk = blk.columns[fk_s];
@@ -1172,7 +1178,8 @@ StatusOr<std::optional<Relation>> TryExecuteDirectionBuckets(
         }
       }
     };
-    if (RunParallelTasks(nw, scan) != Status::kSuccess) {
+    if (RunParallelTasks(nw, scan) != Status::kSuccess ||
+        timed_out.load(std::memory_order_relaxed)) {
       return std::nullopt;
     }
     SideLookup res;
@@ -1192,8 +1199,7 @@ StatusOr<std::optional<Relation>> TryExecuteDirectionBuckets(
     const uint64_t diff =
         static_cast<uint64_t>(res.max_k) - static_cast<uint64_t>(res.min_k);
     if (diff < 1000000ULL && (diff + 1ULL) <= tot * 4) {
-      const uint64_t span = diff + 1ULL;
-      res.arr.assign(static_cast<size_t>(span), SideCnt{.a = 0, .b = 0});
+      res.arr.assign(static_cast<size_t>(diff + 1ULL), SideCnt{0, 0});
       for (const auto& v : wout) {
         for (const auto& [k, sc] : v) {
           SideCnt& d = res.arr[static_cast<size_t>(
@@ -1209,16 +1215,10 @@ StatusOr<std::optional<Relation>> TryExecuteDirectionBuckets(
         for (const auto& [k, sc] : v) {
           const uint64_t d =
               static_cast<uint64_t>(k) - static_cast<uint64_t>(res.min_k);
-          if (d != 0) {
-            g = g == 0 ? d : std::gcd(g, d);
-            if (g == 1) {
-              break;
-            }
-          }
+          if (d != 0) g = g == 0 ? d : std::gcd(g, d);
+          if (g == 1) break;
         }
-        if (g == 1) {
-          break;
-        }
+        if (g == 1) break;
       }
       res.stride = g == 0 ? 1ULL : g;
       res.stride_pow2 = (res.stride & (res.stride - 1ULL)) == 0;
@@ -1267,6 +1267,7 @@ StatusOr<std::optional<Relation>> TryExecuteDirectionBuckets(
                    const SideCnt* p = n2_map->Find(nk);
                    return p != nullptr ? *p : SideCnt{.a = 0, .b = 0};
                  });
+  RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   if (!sup_side || !cust_side) {
     return std::optional<Relation>{};
   }
@@ -1277,6 +1278,7 @@ StatusOr<std::optional<Relation>> TryExecuteDirectionBuckets(
   auto ord_side = build_side(
       ord_idx, ord_pk_slot, ord_cust_slot,
       [&](int64_t ck) noexcept -> SideCnt { return cust_side->Get(ck); });
+  RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   if (!ord_side) {
     return std::optional<Relation>{};
   }
@@ -1307,12 +1309,7 @@ StatusOr<std::optional<Relation>> TryExecuteDirectionBuckets(
   auto dbl_at = [](const LSTableColumnBlock& col, uint32_t r,
                    bool is_d) noexcept -> double {
     const int64_t bits = col.IntAt(r);
-    if (!is_d) {
-      return static_cast<double>(bits);
-    }
-    double d = 0.0;
-    std::memcpy(&d, &bits, sizeof(d));
-    return d;
+    return is_d ? std::bit_cast<double>(bits) : static_cast<double>(bits);
   };
 
   struct RevBucket {
@@ -1323,9 +1320,17 @@ StatusOr<std::optional<Relation>> TryExecuteDirectionBuckets(
   const size_t l_blocks = l_store->blocks.size();
   const size_t l_workers = std::max<size_t>(1, ParallelWorkerCount(l_blocks));
   std::vector<std::array<std::map<int64_t, RevBucket>, 2>> wb(l_workers);
+  std::atomic<bool> l_timed_out{false};
   auto scan_l = [&](size_t w) {
     auto& loc = wb[w];
-    for (size_t b = w; b < l_blocks; b += l_workers) {
+    for (size_t b = w;
+         b < l_blocks && !l_timed_out.load(std::memory_order_relaxed);
+         b += l_workers) {
+      if ((b & 7U) == 0U &&
+          Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+        l_timed_out.store(true, std::memory_order_relaxed);
+        return;
+      }
       const LSTablePageBlock& blk = l_store->blocks[b];
       const uint32_t nr = blk.row_count;
       if (nr == 0) {
@@ -1368,27 +1373,27 @@ StatusOr<std::optional<Relation>> TryExecuteDirectionBuckets(
         const double vol = v_null ? 0.0
                                   : dbl_at(c_pr, r, price_dbl) *
                                         (1.0 - dbl_at(c_ds, r, disc_dbl));
-        if (w_ab > 0) {
-          RevBucket& dst = loc[0][yr];
+        auto add_bucket = [&](size_t dir, uint64_t wt) {
+          if (wt == 0) {
+            return;
+          }
+          RevBucket& dst = loc[dir][yr];
           dst.present = true;
           if (!v_null) {
-            dst.sum += static_cast<double>(w_ab) * vol;
-            dst.non_null_cnt += w_ab;
+            dst.sum += static_cast<double>(wt) * vol;
+            dst.non_null_cnt += wt;
           }
-        }
-        if (w_ba > 0) {
-          RevBucket& dst = loc[1][yr];
-          dst.present = true;
-          if (!v_null) {
-            dst.sum += static_cast<double>(w_ba) * vol;
-            dst.non_null_cnt += w_ba;
-          }
-        }
+        };
+        add_bucket(0, w_ab);
+        add_bucket(1, w_ba);
       }
     }
   };
   if (RunParallelTasks(l_workers, scan_l) != Status::kSuccess) {
     return std::optional<Relation>{};
+  }
+  if (l_timed_out.load(std::memory_order_relaxed)) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   }
 
   std::array<std::map<int64_t, RevBucket>, 2> merged;
@@ -1425,13 +1430,7 @@ StatusOr<std::optional<Relation>> TryExecuteDirectionBuckets(
     }
   }
   std::ranges::sort(rows, [](const OutRow& a, const OutRow& b) {
-    if (a.s_nat != b.s_nat) {
-      return a.s_nat < b.s_nat;
-    }
-    if (a.c_nat != b.c_nat) {
-      return a.c_nat < b.c_nat;
-    }
-    return a.yr < b.yr;
+    return std::tie(a.s_nat, a.c_nat, a.yr) < std::tie(b.s_nat, b.c_nat, b.yr);
   });
   Relation out = make_empty();
   out.rows.reserve(rows.size());

@@ -27,6 +27,9 @@ class LimitPlan final : public PlanBase {
   LimitPlan& operator=(LimitPlan&&) = delete;
   ~LimitPlan() override = default;
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kLimit;
+  }
   Executor EmitExecutor(TransactionContext& ctx) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override {
     return src_->ContainsParameterSlots();

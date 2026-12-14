@@ -1329,7 +1329,8 @@ TEST_F(RelationalRegressionTest, ExactIntegerRollupReusesWeightedFineGroups) {
           matched[index] = true;
         }
         if (!wide && minimum == 0) {
-          EXPECT_NE(ExplainAnalyze(*rs_, query).find("grouped_join_fusions=1"),
+          EXPECT_NE(ExplainAnalyze(*rs_, query, /*force_relational=*/true)
+                        .find("grouped_join_fusions=1"),
                     std::string::npos);
         }
       }

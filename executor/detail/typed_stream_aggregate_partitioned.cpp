@@ -9,23 +9,21 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <ranges>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
-#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
-#include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/int128_conversion.hpp"
 #include "common/platform/process.hpp"
@@ -33,12 +31,12 @@
 #include "common/spill/spill_store.hpp"
 #include "common/status_or.hpp"
 #include "executor/detail/analytics_factorized_join.hpp"
-#include "executor/detail/charged_vector.hpp"
 #include "executor/detail/columnar_tlcs_fast_path.hpp"
 #include "executor/detail/columnar_tlcs_internal.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/partitioned_aggregate_internal.hpp"
 #include "executor/detail/planning_heuristics.hpp"
+#include "executor/detail/typed_stream_aggregate_internal.hpp"
 #include "executor/detail/zippy_topk_agg.hpp"
 #include "executor/query_memory.hpp"
 #include "expression/collation.hpp"
@@ -51,6 +49,45 @@
 namespace tinylamb::relational_detail {
 using namespace partitioned_detail;
 namespace {
+template <typename Slot>
+Status GrowChargedSlots(std::vector<Slot>& slots, QueryMemoryCharge& ht_charge,
+                        const char* err_msg) {
+  if (slots.size() > std::numeric_limits<size_t>::max() / (2 * sizeof(Slot))) {
+    return StatusError(StatusCode::kMemoryLimitExceeded, err_msg);
+  }
+  const size_t old_bytes = slots.size() * sizeof(Slot);
+  const size_t next_cap = slots.size() * 2;
+  const size_t next_bytes = next_cap * sizeof(Slot);
+  if (!ht_charge.TryAdd(next_bytes)) {
+    return StatusError(StatusCode::kMemoryLimitExceeded, err_msg);
+  }
+  std::vector<Slot> next;
+  try {
+    next.resize(next_cap);
+  } catch (const std::bad_alloc&) {
+    ht_charge.Release(next_bytes);
+    return StatusError(StatusCode::kMemoryLimitExceeded, err_msg);
+  } catch (const std::length_error&) {
+    ht_charge.Release(next_bytes);
+    return StatusError(StatusCode::kMemoryLimitExceeded, err_msg);
+  }
+  const size_t mask = next_cap - 1;
+  for (const Slot& old : slots) {
+    if (old.gid_plus_one == 0) {
+      continue;
+    }
+    size_t pos = static_cast<size_t>(old.hash) & mask;
+    while (next[pos].gid_plus_one != 0) {
+      pos = (pos + 1) & mask;
+    }
+    next[pos] = old;
+  }
+  slots.swap(next);
+  std::vector<Slot>().swap(next);
+  ht_charge.Release(old_bytes);
+  return Status::kSuccess;
+}
+
 inline void CopyNonDistinctAggState(const RuntimeAggState& src,
                                     RuntimeAggState& dst) noexcept {
   dst.int_val = src.int_val;
@@ -459,42 +496,114 @@ QueryMemoryCharge& SurvivorChargeFor(
   return *charges[shard];
 }
 
+namespace {
+
+[[nodiscard]] Status TryPushChargedSurvivor(std::vector<SurvivorGroupRow>* rows,
+                                            QueryMemoryCharge* charge,
+                                            SurvivorGroupRow row) {
+  if (charge != nullptr &&
+      !charge->TryAdd(EstimateSurvivorGroupRowBytes(row))) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "partitioned agg survivor budget exceeded");
+  }
+  rows->push_back(std::move(row));
+  return Status::kSuccess;
+}
+
+[[nodiscard]] Status TryPushChargedSurvivor(std::vector<SurvivorGroupRow>* rows,
+                                            ChunkedCharge* charge,
+                                            SurvivorGroupRow row) {
+  if (charge != nullptr &&
+      !charge->TryAdd(EstimateSurvivorGroupRowBytes(row))) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "partitioned agg survivor budget exceeded");
+  }
+  rows->push_back(std::move(row));
+  return Status::kSuccess;
+}
+
+[[nodiscard]] Status TryReplaceBackChargedSurvivor(
+    std::vector<SurvivorGroupRow>* rows, QueryMemoryCharge* charge,
+    SurvivorGroupRow row) {
+  const size_t old_bytes = EstimateSurvivorGroupRowBytes(rows->back());
+  const size_t new_bytes = EstimateSurvivorGroupRowBytes(row);
+  if (charge != nullptr) {
+    if (new_bytes >= old_bytes) {
+      if (!charge->TryAdd(new_bytes - old_bytes)) {
+        return StatusError(StatusCode::kMemoryLimitExceeded,
+                           "partitioned agg survivor budget exceeded");
+      }
+    } else {
+      charge->Release(std::min(old_bytes - new_bytes, charge->Bytes()));
+    }
+  }
+  rows->back() = std::move(row);
+  return Status::kSuccess;
+}
+
+[[nodiscard]] Status TryReplaceBackChargedSurvivor(
+    std::vector<SurvivorGroupRow>* rows, ChunkedCharge* charge,
+    QueryMemoryCharge* underlying, SurvivorGroupRow row) {
+  const size_t old_bytes = EstimateSurvivorGroupRowBytes(rows->back());
+  const size_t new_bytes = EstimateSurvivorGroupRowBytes(row);
+  if (new_bytes >= old_bytes) {
+    if (charge != nullptr && !charge->TryAdd(new_bytes - old_bytes)) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "partitioned agg survivor budget exceeded");
+    }
+  } else if (underlying != nullptr) {
+    underlying->Release(std::min(old_bytes - new_bytes, underlying->Bytes()));
+  }
+  rows->back() = std::move(row);
+  return Status::kSuccess;
+}
+
+template <typename Cmp>
+[[nodiscard]] Status TryPushOrReplaceSurvivorRow(
+    std::vector<SurvivorGroupRow>* rows, ChunkedCharge* batch,
+    QueryMemoryCharge* charge, bool use_shard_heap, size_t topk_cap,
+    bool gate_with_front, const Cmp& local_cmp, SurvivorGroupRow row) {
+  if (!use_shard_heap) {
+    return batch != nullptr
+               ? TryPushChargedSurvivor(rows, batch, std::move(row))
+               : TryPushChargedSurvivor(rows, charge, std::move(row));
+  }
+  if (rows->size() < topk_cap) {
+    RETURN_IF_FAIL(batch != nullptr
+                       ? TryPushChargedSurvivor(rows, batch, std::move(row))
+                       : TryPushChargedSurvivor(rows, charge, std::move(row)));
+    std::push_heap(rows->begin(), rows->end(), local_cmp);
+    return Status::kSuccess;
+  }
+  if (gate_with_front && !local_cmp(row, rows->front())) {
+    return Status::kSuccess;
+  }
+  std::pop_heap(rows->begin(), rows->end(), local_cmp);
+  RETURN_IF_FAIL(
+      batch != nullptr
+          ? TryReplaceBackChargedSurvivor(rows, batch, charge, std::move(row))
+          : TryReplaceBackChargedSurvivor(rows, charge, std::move(row)));
+  std::push_heap(rows->begin(), rows->end(), local_cmp);
+  return Status::kSuccess;
+}
+
+}  // namespace
+
 void PushChargedSurvivor(std::vector<SurvivorGroupRow>* rows,
                          QueryMemoryCharge* charge, SurvivorGroupRow row) {
-  charge->Add(EstimateSurvivorGroupRowBytes(row));
-  rows->push_back(std::move(row));
+  if (TryPushChargedSurvivor(rows, charge, std::move(row)) !=
+      Status::kSuccess) {
+    throw std::bad_alloc();
+  }
 }
 
 void PushChargedSurvivor(std::vector<SurvivorGroupRow>* rows,
                          ChunkedCharge* charge, SurvivorGroupRow row) {
-  charge->Add(EstimateSurvivorGroupRowBytes(row));
-  rows->push_back(std::move(row));
-}
-
-namespace {
-
-void ReplaceBackChargedSurvivor(std::vector<SurvivorGroupRow>* rows,
-                                QueryMemoryCharge* charge,
-                                SurvivorGroupRow row) {
-  const size_t old_bytes = EstimateSurvivorGroupRowBytes(rows->back());
-  const size_t new_bytes = EstimateSurvivorGroupRowBytes(row);
-  if (new_bytes >= old_bytes) {
-    charge->Add(new_bytes - old_bytes);
-  } else {
-    charge->Release(old_bytes - new_bytes);
+  if (TryPushChargedSurvivor(rows, charge, std::move(row)) !=
+      Status::kSuccess) {
+    throw std::bad_alloc();
   }
-  rows->back() = std::move(row);
 }
-
-void ReplaceBackChargedSurvivor(std::vector<SurvivorGroupRow>* rows,
-                                ChunkedCharge* charge,
-                                QueryMemoryCharge* underlying,
-                                SurvivorGroupRow row) {
-  (void)charge;
-  ReplaceBackChargedSurvivor(rows, underlying, std::move(row));
-}
-
-}  // namespace
 
 Status EvaluateNumericOrderValue(const OutputSlotBinding& b,
                                  const ColAggSpec* agg_spec,
@@ -650,8 +759,8 @@ Relation FinalizePartitionedRelation(
           survivors.begin(),
           survivors.begin() + static_cast<std::ptrdiff_t>(emit_count),
           survivors.end(), cmp_rows);
-    } else if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RADIX_SORT") ==
-                   nullptr &&
+    } else if (!::tinylamb::platform::EnvTruthy(
+                   "TINYLAMB_DISABLE_RADIX_SORT") &&
                fast_order_kind == PartOrderKind::kInt &&
                req.order_bindings.size() == 1 && survivors.size() >= 1024 &&
                // Lean proof:
@@ -707,7 +816,7 @@ Relation FinalizePartitionedRelation(
   }
   output.schema = Schema("", std::move(out_cols));
 
-  if (::tinylamb::platform::GetEnv("TINYLAMB_DEBUG_TLCS") != nullptr) {
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DEBUG_TLCS")) {
     (void)std::fprintf(stderr,
                        "[TLCS-AGG-OK] partitioned-%s dir=%.2fms scan=%.2fms "
                        "merge=%.2fms cands=%zu/%u rows=%zu/%zu groups=%zu\n",
@@ -980,10 +1089,10 @@ StatusOr<std::optional<Relation>> ExecutePartitionedDistinct(
         num_shards,
         std::vector<SpillSegmentId>(workers, kInvalidSpillSegmentId));
 
-    std::atomic<size_t> next_blk{0};
-    std::atomic<uint64_t> total_scanned{0};
-    std::atomic<uint64_t> total_matching{0};
-    std::atomic<bool> cardinality_overflow{false};
+    alignas(64) std::atomic<size_t> next_blk{0};
+    alignas(64) std::atomic<uint64_t> total_scanned{0};
+    alignas(64) std::atomic<uint64_t> total_matching{0};
+    alignas(64) std::atomic<bool> cardinality_overflow{false};
     std::vector<Status> worker_status(workers, Status::kSuccess);
 
     const bool single_int_group_key =
@@ -1306,7 +1415,7 @@ StatusOr<std::optional<Relation>> ExecutePartitionedDistinct(
           workers);
       std::vector<QueryMemoryCharge> count_charges(workers);
       std::vector<Status> p2_status(workers, Status::kSuccess);
-      std::atomic<size_t> next_s{0};
+      alignas(64) std::atomic<size_t> next_s{0};
 
       RETURN_IF_FAIL(
           RunParallelTasks(std::min(workers, num_shards), [&](size_t tid) {
@@ -1394,8 +1503,8 @@ StatusOr<std::optional<Relation>> ExecutePartitionedDistinct(
 
       QueryMemoryCharge distinct_charge;
       std::vector<uint64_t> global_distinct;
-      if (!ReserveChargedVector(global_distinct, distinct_charge,
-                                total_groups)) {
+      if (!TryReserveChargedVector(global_distinct, distinct_charge,
+                                   total_groups)) {
         return std::optional<Relation>{};
       }
       global_distinct.resize(total_groups, 0);
@@ -1498,7 +1607,8 @@ StatusOr<std::optional<Relation>> ExecutePartitionedDistinct(
                                    finished_aggs, &cached_keys));
           row.emit_vals.push_back(std::move(ev));
         }
-        PushChargedSurvivor(&out_rows, &survivor_charge, std::move(row));
+        RETURN_IF_FAIL(TryPushChargedSurvivor(&out_rows, &survivor_charge,
+                                              std::move(row)));
       }
 
       return FinalizePartitionedRelation(req, single_surv, total_groups,
@@ -1542,9 +1652,9 @@ StatusOr<std::optional<Relation>> ExecutePartitionedDistinct(
   std::vector<std::vector<SpillSegmentId>> shard_worker_segments(
       num_shards, std::vector<SpillSegmentId>(workers, kInvalidSpillSegmentId));
 
-  std::atomic<size_t> next_blk{0};
-  std::atomic<uint64_t> total_scanned{0};
-  std::atomic<uint64_t> total_matching{0};
+  alignas(64) std::atomic<size_t> next_blk{0};
+  alignas(64) std::atomic<uint64_t> total_scanned{0};
+  alignas(64) std::atomic<uint64_t> total_matching{0};
   std::vector<Status> p1_status(workers, Status::kSuccess);
   const size_t init_chunk_bytes =
       req.candidate_blocks.size() <= 32 ? size_t{1024} : size_t{4096};
@@ -1734,8 +1844,8 @@ StatusOr<std::optional<Relation>> ExecutePartitionedDistinct(
   std::vector<std::unique_ptr<QueryMemoryCharge>> shard_survivor_charges(
       num_shards);
   std::vector<Status> p2_status(workers, Status::kSuccess);
-  std::atomic<size_t> total_groups_out{0};
-  std::atomic<size_t> next_s{0};
+  alignas(64) std::atomic<size_t> total_groups_out{0};
+  alignas(64) std::atomic<size_t> next_s{0};
 
   RETURN_IF_FAIL(RunParallelTasks(std::min(workers, num_shards), [&](size_t
                                                                          tid) {
@@ -1780,7 +1890,7 @@ StatusOr<std::optional<Relation>> ExecutePartitionedDistinct(
           return;
         }
         pairs.clear();
-        if (!ReserveChargedVector(pairs, pairs_charge, shard_bytes / 24)) {
+        if (!TryReserveChargedVector(pairs, pairs_charge, shard_bytes / 24)) {
           p2_status[tid] = StatusError(StatusCode::kMemoryLimitExceeded,
                                        "distinct pairs exceeded budget");
           return;
@@ -1860,7 +1970,7 @@ StatusOr<std::optional<Relation>> ExecutePartitionedDistinct(
                   const size_t next =
                       pairs.capacity() == 0 ? 1 : pairs.capacity() * 2;
                   if (next <= pairs.capacity() ||
-                      !ReserveChargedVector(pairs, pairs_charge, next)) {
+                      !TryReserveChargedVector(pairs, pairs_charge, next)) {
                     p2_status[tid] =
                         StatusError(StatusCode::kMemoryLimitExceeded,
                                     "distinct pairs exceeded budget");
@@ -1974,7 +2084,7 @@ StatusOr<std::optional<Relation>> ExecutePartitionedDistinct(
 
         const size_t ng = wt.NumGroups();
         total_groups_out.fetch_add(ng, std::memory_order_relaxed);
-        if (!ReserveChargedVector(distinct_counts, counts_charge, ng)) {
+        if (!TryReserveChargedVector(distinct_counts, counts_charge, ng)) {
           p2_status[tid] = StatusError(StatusCode::kMemoryLimitExceeded,
                                        "distinct counts exceeded budget");
           return;
@@ -2117,22 +2227,16 @@ StatusOr<std::optional<Relation>> ExecutePartitionedDistinct(
             row.emit_vals.push_back(std::move(ev_or.Value()));
           }
 
-          if (use_shard_heap) {
-            if (out_vec.size() < topk_cap) {
-              PushChargedSurvivor(&out_vec, &survivor_batch, std::move(row));
-              std::push_heap(out_vec.begin(), out_vec.end(), local_cmp);
-            } else {
-              std::pop_heap(out_vec.begin(), out_vec.end(), local_cmp);
-              ReplaceBackChargedSurvivor(&out_vec, &survivor_batch,
-                                         &survivor_charge, std::move(row));
-              std::push_heap(out_vec.begin(), out_vec.end(), local_cmp);
-            }
-          } else {
-            PushChargedSurvivor(&out_vec, &survivor_batch, std::move(row));
-            if (req.order_bindings.empty() && req.stmt.HasLimit() &&
-                out_vec.size() >= topk_cap) {
-              break;
-            }
+          Status pst = TryPushOrReplaceSurvivorRow(
+              &out_vec, &survivor_batch, &survivor_charge, use_shard_heap,
+              topk_cap, /*gate_with_front=*/false, local_cmp, std::move(row));
+          if (pst != Status::kSuccess) {
+            p2_status[tid] = std::move(pst);
+            return;
+          }
+          if (!use_shard_heap && req.order_bindings.empty() &&
+              req.stmt.HasLimit() && out_vec.size() >= topk_cap) {
+            break;
           }
         }
       }
@@ -2326,9 +2430,9 @@ StatusOr<std::optional<Relation>> ExecutePartitionedFixedKeys(
   std::vector<std::vector<SpillSegmentId>> shard_worker_segments(
       num_shards, std::vector<SpillSegmentId>(workers, kInvalidSpillSegmentId));
 
-  std::atomic<size_t> next_blk{0};
-  std::atomic<uint64_t> total_scanned{0};
-  std::atomic<uint64_t> total_matching{0};
+  alignas(64) std::atomic<size_t> next_blk{0};
+  alignas(64) std::atomic<uint64_t> total_scanned{0};
+  alignas(64) std::atomic<uint64_t> total_matching{0};
   std::vector<Status> p1_status(workers, Status::kSuccess);
   const size_t init_chunk_bytes =
       req.candidate_blocks.size() <= 32 ? size_t{1024} : size_t{4096};
@@ -2712,8 +2816,8 @@ StatusOr<std::optional<Relation>> ExecutePartitionedFixedKeys(
   std::vector<std::unique_ptr<QueryMemoryCharge>> shard_survivor_charges(
       num_shards);
   std::vector<Status> p2_status(workers, Status::kSuccess);
-  std::atomic<size_t> total_groups_out{0};
-  std::atomic<size_t> next_s{0};
+  alignas(64) std::atomic<size_t> total_groups_out{0};
+  alignas(64) std::atomic<size_t> next_s{0};
 
   struct FixedSlot {
     uint64_t hash{0};
@@ -2779,32 +2883,11 @@ StatusOr<std::optional<Relation>> ExecutePartitionedFixedKeys(
         }
         size_t ng = 0;
 
-        auto rehash_slots = [&](size_t next_cap) -> Status {
-          const size_t delta = (next_cap - slots.size()) * sizeof(FixedSlot);
-          if (!ht_charge.TryAdd(delta)) {
-            return StatusError(StatusCode::kMemoryLimitExceeded,
-                               "fixed shard slot grow exceeded budget");
-          }
-          std::vector<FixedSlot> next(next_cap);
-          const size_t mask = next_cap - 1;
-          for (const FixedSlot& old : slots) {
-            if (old.gid_plus_one == 0) {
-              continue;
-            }
-            size_t pos = static_cast<size_t>(old.hash) & mask;
-            while (next[pos].gid_plus_one != 0) {
-              pos = (pos + 1) & mask;
-            }
-            next[pos] = old;
-          }
-          slots.swap(next);
-          return Status::kSuccess;
-        };
-
         auto find_or_insert = [&](uint64_t kh, uint8_t kmask,
                                   const int64_t* kw) -> StatusOr<uint32_t> {
           if ((ng + 1) * 10 >= slots.size() * 7) {
-            RETURN_IF_FAIL(rehash_slots(slots.size() * 2));
+            RETURN_IF_FAIL(GrowChargedSlots(
+                slots, ht_charge, "fixed shard slot grow exceeded budget"));
           }
           const size_t mask = slots.size() - 1;
           size_t pos = static_cast<size_t>(kh) & mask;
@@ -3168,8 +3251,12 @@ StatusOr<std::optional<Relation>> ExecutePartitionedFixedKeys(
                 p2_status[tid] = row_or.GetStatus();
                 return;
               }
-              PushChargedSurvivor(&out_vec, &survivor_batch,
-                                  std::move(row_or.Value()));
+              Status pst = TryPushChargedSurvivor(&out_vec, &survivor_batch,
+                                                  std::move(row_or.Value()));
+              if (pst != Status::kSuccess) {
+                p2_status[tid] = std::move(pst);
+                return;
+              }
             }
             shard_worker_chunks[s].clear();
             shard_worker_charges[s].clear();
@@ -3289,22 +3376,16 @@ StatusOr<std::optional<Relation>> ExecutePartitionedFixedKeys(
             row.emit_vals.push_back(std::move(ev_or.Value()));
           }
 
-          if (use_shard_heap) {
-            if (out_vec.size() < topk_cap) {
-              PushChargedSurvivor(&out_vec, &survivor_charge, std::move(row));
-              std::push_heap(out_vec.begin(), out_vec.end(), local_cmp);
-            } else {
-              std::pop_heap(out_vec.begin(), out_vec.end(), local_cmp);
-              ReplaceBackChargedSurvivor(&out_vec, &survivor_charge,
-                                         std::move(row));
-              std::push_heap(out_vec.begin(), out_vec.end(), local_cmp);
-            }
-          } else {
-            PushChargedSurvivor(&out_vec, &survivor_charge, std::move(row));
-            if (req.order_bindings.empty() && req.stmt.HasLimit() &&
-                out_vec.size() >= topk_cap) {
-              break;
-            }
+          Status pst = TryPushOrReplaceSurvivorRow(
+              &out_vec, nullptr, &survivor_charge, use_shard_heap, topk_cap,
+              /*gate_with_front=*/false, local_cmp, std::move(row));
+          if (pst != Status::kSuccess) {
+            p2_status[tid] = std::move(pst);
+            return;
+          }
+          if (!use_shard_heap && req.order_bindings.empty() &&
+              req.stmt.HasLimit() && out_vec.size() >= topk_cap) {
+            break;
           }
         }
       }
@@ -3404,9 +3485,9 @@ StatusOr<std::optional<Relation>> ExecutePartitionedMixedKeysInternal(
       std::max<size_t>(1, (QueryMemoryBudget::Global().Remaining() / 2) /
                               (SpillStore::kBlockSize * num_shards * workers)));
 
-  std::atomic<size_t> next_blk{0};
-  std::atomic<uint64_t> total_scanned{0};
-  std::atomic<uint64_t> total_matching{0};
+  alignas(64) std::atomic<size_t> next_blk{0};
+  alignas(64) std::atomic<uint64_t> total_scanned{0};
+  alignas(64) std::atomic<uint64_t> total_matching{0};
   std::vector<Status> p1_status(workers, Status::kSuccess);
 
   RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t tid) {
@@ -3725,8 +3806,8 @@ StatusOr<std::optional<Relation>> ExecutePartitionedMixedKeysInternal(
   std::vector<std::unique_ptr<QueryMemoryCharge>> shard_survivor_charges(
       num_shards);
   std::vector<Status> p2_status(workers, Status::kSuccess);
-  std::atomic<size_t> total_groups_out{0};
-  std::atomic<size_t> next_s{0};
+  alignas(64) std::atomic<size_t> total_groups_out{0};
+  alignas(64) std::atomic<size_t> next_s{0};
 
   const size_t active_shards = shard0_only_attempt ? 1 : num_shards;
   RETURN_IF_FAIL(
@@ -3800,29 +3881,6 @@ StatusOr<std::optional<Relation>> ExecutePartitionedMixedKeysInternal(
               counts_flat.reserve(reserved_group_cap);
               size_t ng = 0;
 
-              auto rehash_slots = [&](size_t next_cap) -> Status {
-                const size_t delta =
-                    (next_cap - slots.size()) * sizeof(MixedSlot);
-                if (!ht_charge.TryAdd(delta)) {
-                  return StatusError(StatusCode::kMemoryLimitExceeded,
-                                     "mixed shard count grow exceeded budget");
-                }
-                std::vector<MixedSlot> next(next_cap);
-                const size_t mask = next_cap - 1;
-                for (const MixedSlot& old : slots) {
-                  if (old.gid_plus_one == 0) {
-                    continue;
-                  }
-                  size_t pos = static_cast<size_t>(old.hash) & mask;
-                  while (next[pos].gid_plus_one != 0) {
-                    pos = (pos + 1) & mask;
-                  }
-                  next[pos] = old;
-                }
-                slots.swap(next);
-                return Status::kSuccess;
-              };
-
               for (size_t w = 0; w < workers; ++w) {
                 SlabChunkReader chunk_reader(spill_store,
                                              shard_worker_segments[s][w]);
@@ -3864,7 +3922,9 @@ StatusOr<std::optional<Relation>> ExecutePartitionedMixedKeysInternal(
                       }
                     }
                     if ((ng + 1) * 10 >= slots.size() * 7) {
-                      Status rst = rehash_slots(slots.size() * 2);
+                      Status rst = GrowChargedSlots(
+                          slots, ht_charge,
+                          "mixed shard count grow exceeded budget");
                       if (rst != Status::kSuccess) {
                         p2_status[tid] = std::move(rst);
                         return;
@@ -4016,8 +4076,12 @@ StatusOr<std::optional<Relation>> ExecutePartitionedMixedKeysInternal(
                     p2_status[tid] = row_or.GetStatus();
                     return;
                   }
-                  PushChargedSurvivor(&out_vec, &survivor_charge,
-                                      std::move(row_or.Value()));
+                  Status pst = TryPushChargedSurvivor(
+                      &out_vec, &survivor_charge, std::move(row_or.Value()));
+                  if (pst != Status::kSuccess) {
+                    p2_status[tid] = std::move(pst);
+                    return;
+                  }
                 }
                 shard_worker_chunks[s].clear();
                 shard_worker_charges[s].clear();
@@ -4062,24 +4126,17 @@ StatusOr<std::optional<Relation>> ExecutePartitionedMixedKeysInternal(
                   return;
                 }
                 SurvivorGroupRow row = std::move(row_or.Value());
-                if (use_shard_heap) {
-                  if (out_vec.size() < topk_cap) {
-                    PushChargedSurvivor(&out_vec, &survivor_charge,
-                                        std::move(row));
-                    std::push_heap(out_vec.begin(), out_vec.end(), local_cmp);
-                  } else if (local_cmp(row, out_vec.front())) {
-                    std::pop_heap(out_vec.begin(), out_vec.end(), local_cmp);
-                    ReplaceBackChargedSurvivor(&out_vec, &survivor_charge,
-                                               std::move(row));
-                    std::push_heap(out_vec.begin(), out_vec.end(), local_cmp);
-                  }
-                } else {
-                  PushChargedSurvivor(&out_vec, &survivor_charge,
-                                      std::move(row));
-                  if (req.order_bindings.empty() && req.stmt.HasLimit() &&
-                      out_vec.size() >= topk_cap) {
-                    break;
-                  }
+                Status pst = TryPushOrReplaceSurvivorRow(
+                    &out_vec, nullptr, &survivor_charge, use_shard_heap,
+                    topk_cap, /*gate_with_front=*/true, local_cmp,
+                    std::move(row));
+                if (pst != Status::kSuccess) {
+                  p2_status[tid] = std::move(pst);
+                  return;
+                }
+                if (!use_shard_heap && req.order_bindings.empty() &&
+                    req.stmt.HasLimit() && out_vec.size() >= topk_cap) {
+                  break;
                 }
               }
               shard_worker_chunks[s].clear();
@@ -4354,23 +4411,16 @@ StatusOr<std::optional<Relation>> ExecutePartitionedMixedKeysInternal(
                 row.emit_vals.push_back(std::move(ev_or.Value()));
               }
 
-              if (use_shard_heap) {
-                if (out_vec.size() < topk_cap) {
-                  PushChargedSurvivor(&out_vec, &survivor_charge,
-                                      std::move(row));
-                  std::push_heap(out_vec.begin(), out_vec.end(), local_cmp);
-                } else {
-                  std::pop_heap(out_vec.begin(), out_vec.end(), local_cmp);
-                  ReplaceBackChargedSurvivor(&out_vec, &survivor_charge,
-                                             std::move(row));
-                  std::push_heap(out_vec.begin(), out_vec.end(), local_cmp);
-                }
-              } else {
-                PushChargedSurvivor(&out_vec, &survivor_charge, std::move(row));
-                if (req.order_bindings.empty() && req.stmt.HasLimit() &&
-                    out_vec.size() >= topk_cap) {
-                  break;
-                }
+              Status pst = TryPushOrReplaceSurvivorRow(
+                  &out_vec, nullptr, &survivor_charge, use_shard_heap, topk_cap,
+                  /*gate_with_front=*/false, local_cmp, std::move(row));
+              if (pst != Status::kSuccess) {
+                p2_status[tid] = std::move(pst);
+                return;
+              }
+              if (!use_shard_heap && req.order_bindings.empty() &&
+                  req.stmt.HasLimit() && out_vec.size() >= topk_cap) {
+                break;
               }
             }
           }
@@ -4689,8 +4739,7 @@ StatusOr<std::optional<Relation>> TryRunDirectTwoKeyBoundedIntAggregate(
   // Lean proof:
   // lean/TinylambOpt/ResearchProofs/BoundedMultiKeyDirectArrayAggregate.lean
   // (sound)
-  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_TWO_KEY_DIRECT_AGG") !=
-          nullptr ||
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_TWO_KEY_DIRECT_AGG") ||
       req.candidate_blocks.empty() || req.key_specs.size() != 2 ||
       req.stmt.Distinct() || req.any_scalar_distinct) {
     return std::optional<Relation>{};
@@ -4819,55 +4868,9 @@ StatusOr<std::optional<Relation>> TryRunDirectTwoKeyBoundedIntAggregate(
       (req.agg_specs[0].kind == ColAggKind::kCountStar ||
        req.agg_specs[0].kind == ColAggKind::kAvgDouble ||
        req.agg_specs[0].kind == ColAggKind::kSumDouble) &&
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_EPOCH_TWO_KEY_AGG") ==
-          nullptr;
+      !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_EPOCH_TWO_KEY_AGG");
 
-  struct CompactEpochSlot {
-    uint32_t stamp{0};
-    uint8_t saw_inf{0};
-    uint64_t count{0};
-    double sum{0.0};
-  };
-  struct CompactEpochBuffer {
-    uint32_t epoch{0};
-    std::vector<CompactEpochSlot> slots;
-  };
-  constexpr size_t kMaxCompactEpochCached = 64;
-  constexpr size_t kMaxCompactEpochPoolBytes = size_t{64} << 20;
-  struct CompactEpochBufferPool {
-    std::mutex mu;
-    std::vector<std::unique_ptr<CompactEpochBuffer>> buffers;
-    ProcessMemoryCharge charge{MemoryPoolKind::kColumnar};
-    ScopedReclaimHook reclaim_hook;
-
-    static size_t BufferBytes(const CompactEpochBuffer& buf) noexcept {
-      return buf.slots.capacity() * sizeof(CompactEpochSlot);
-    }
-
-    CompactEpochBufferPool()
-        : reclaim_hook(ReclaimStage::kColumnar,
-                       [this](size_t target_bytes) -> size_t {
-                         std::unique_lock<std::mutex> lk(mu, std::try_to_lock);
-                         if (!lk.owns_lock() || buffers.empty()) {
-                           return 0;
-                         }
-                         size_t freed = 0;
-                         while (!buffers.empty() &&
-                                (target_bytes == 0 || freed < target_bytes)) {
-                           const size_t b = BufferBytes(*buffers.back());
-                           buffers.pop_back();
-                           if (b > 0) {
-                             charge.Release(std::min(b, charge.Bytes()));
-                             freed += b;
-                           }
-                         }
-                         if (buffers.empty()) {
-                           charge.ReleaseAll();
-                         }
-                         return freed;
-                       }) {}
-  };
-  static auto* const epoch_pool = new CompactEpochBufferPool();
+  auto& epoch_pool = SharedCompactEpochPool<CompactEpochSlot>();
 
   const size_t bytes_per_worker =
       use_compact_epoch
@@ -4889,63 +4892,22 @@ StatusOr<std::optional<Relation>> TryRunDirectTwoKeyBoundedIntAggregate(
     PagedStringArena arena{&charge};
     std::vector<uint8_t> present;
     std::vector<RuntimeAggState> aggs;
-    std::unique_ptr<CompactEpochBuffer> epoch_buf;
+    std::unique_ptr<CompactEpochBuffer<CompactEpochSlot>> epoch_buf;
     bool epoch_active{false};
     uint64_t scanned{0};
     uint64_t matching{0};
     Status err{Status::kSuccess};
   };
   std::vector<TwoKeyWorkerState> states(workers_used);
-  struct EpochPoolReturnGuard {
-    explicit EpochPoolReturnGuard(std::vector<TwoKeyWorkerState>* states)
-        : states_ptr(states) {}
-    EpochPoolReturnGuard(const EpochPoolReturnGuard&) = delete;
-    EpochPoolReturnGuard& operator=(const EpochPoolReturnGuard&) = delete;
-    EpochPoolReturnGuard(EpochPoolReturnGuard&&) = delete;
-    EpochPoolReturnGuard& operator=(EpochPoolReturnGuard&&) = delete;
-    std::vector<TwoKeyWorkerState>* states_ptr{nullptr};
-    ~EpochPoolReturnGuard() {
-      if (states_ptr == nullptr) {
-        return;
-      }
-      std::scoped_lock lock(epoch_pool->mu);
-      for (auto& st : *states_ptr) {
-        if (!st.epoch_buf ||
-            epoch_pool->buffers.size() >= kMaxCompactEpochCached) {
-          continue;
-        }
-        const size_t b = CompactEpochBufferPool::BufferBytes(*st.epoch_buf);
-        if (epoch_pool->charge.Bytes() + b > kMaxCompactEpochPoolBytes) {
-          continue;
-        }
-        if (b == 0 || epoch_pool->charge.TryAdd(b)) {
-          epoch_pool->buffers.push_back(std::move(st.epoch_buf));
-        }
-      }
-    }
-  } epoch_return_guard{use_compact_epoch ? &states : nullptr};
+  EpochPoolReturnGuard<TwoKeyWorkerState, CompactEpochSlot> epoch_return_guard{
+      use_compact_epoch ? &states : nullptr, &epoch_pool};
   if (use_compact_epoch) {
-    std::scoped_lock lock(epoch_pool->mu);
     for (size_t w = 0; w < workers_used; ++w) {
-      if (!epoch_pool->buffers.empty()) {
-        std::unique_ptr<CompactEpochBuffer> buf =
-            std::move(epoch_pool->buffers.back());
-        epoch_pool->buffers.pop_back();
-        const size_t b = CompactEpochBufferPool::BufferBytes(*buf);
-        if (b > 0) {
-          epoch_pool->charge.Release(std::min(b, epoch_pool->charge.Bytes()));
-        }
-        if (epoch_pool->buffers.empty()) {
-          epoch_pool->charge.ReleaseAll();
-        }
-        states[w].epoch_buf = std::move(buf);
-      } else {
-        states[w].epoch_buf = std::make_unique<CompactEpochBuffer>();
-      }
+      states[w].epoch_buf = epoch_pool.Acquire();
     }
   }
-  std::atomic<size_t> next_blk{0};
-  std::atomic<bool> budget_fallback{false};
+  alignas(64) std::atomic<size_t> next_blk{0};
+  alignas(64) std::atomic<bool> budget_fallback{false};
 
   const ColumnarStageSchedule sched = BuildColumnarStageSchedule(
       req.table_schema, req.preds, req.key_specs, req.agg_specs);
@@ -4980,22 +4942,8 @@ StatusOr<std::optional<Relation>> TryRunDirectTwoKeyBoundedIntAggregate(
       }
       if (use_compact_epoch) {
         if (!wst.epoch_active) {
-          CompactEpochBuffer& eb = *wst.epoch_buf;
-          const size_t reused_bytes =
-              std::max(eb.slots.size(), total_slots) * sizeof(CompactEpochSlot);
-          if (wst.charge.TryAdd(reused_bytes)) {
-            if (eb.slots.size() < total_slots ||
-                eb.epoch == std::numeric_limits<uint32_t>::max()) {
-              eb.slots.assign(total_slots, CompactEpochSlot{});
-              eb.epoch = 1;
-            } else {
-              ++eb.epoch;
-            }
-          } else if (reused_bytes > bytes_per_worker &&
-                     wst.charge.TryAdd(bytes_per_worker)) {
-            std::vector<CompactEpochSlot>(total_slots).swap(eb.slots);
-            eb.epoch = 1;
-          } else {
+          if (!ActivateChargedEpochBuffer(*wst.epoch_buf, total_slots,
+                                          bytes_per_worker, wst.charge)) {
             budget_fallback.store(true, std::memory_order_relaxed);
             return;
           }
@@ -5255,8 +5203,8 @@ StatusOr<std::optional<Relation>> TryRunDirectTwoKeyBoundedIntAggregate(
   std::vector<std::vector<SurvivorGroupRow>> shard_survivors(emit_shards);
   std::vector<std::unique_ptr<QueryMemoryCharge>> surv_charges(emit_shards);
   std::vector<Status> emit_status(emit_shards, Status::kSuccess);
-  std::atomic<size_t> total_groups{0};
-  std::atomic<bool> merge_budget_fallback{false};
+  alignas(64) std::atomic<size_t> total_groups{0};
+  alignas(64) std::atomic<bool> merge_budget_fallback{false};
 
   RETURN_IF_FAIL(RunParallelTasks(emit_shards, [&](size_t s) {
     if (active_workers.empty()) {
@@ -5283,7 +5231,7 @@ StatusOr<std::optional<Relation>> TryRunDirectTwoKeyBoundedIntAggregate(
         uint64_t total_cnt = 0;
         double total_sum = 0.0;
         for (const size_t w : active_workers) {
-          const CompactEpochBuffer& eb = *states[w].epoch_buf;
+          const CompactEpochBuffer<CompactEpochSlot>& eb = *states[w].epoch_buf;
           const CompactEpochSlot& slot = eb.slots[idx];
           if (slot.stamp == eb.epoch) {
             any = true;
@@ -5369,7 +5317,12 @@ StatusOr<std::optional<Relation>> TryRunDirectTwoKeyBoundedIntAggregate(
         emit_status[s] = std::move(bst);
         return;
       }
-      PushChargedSurvivor(&out_vec, &surv_batch, std::move(row));
+      Status pst =
+          TryPushChargedSurvivor(&out_vec, &surv_batch, std::move(row));
+      if (pst != Status::kSuccess) {
+        emit_status[s] = std::move(pst);
+        return;
+      }
     }
     total_groups.fetch_add(local_groups, std::memory_order_relaxed);
   }));
@@ -5396,8 +5349,8 @@ StatusOr<std::optional<Relation>> TryRunSingleVarCharLocalDictAggregate(
   //   (sound)
   //   - lean/TinylambOpt/ResearchProofs/ExactIntTotalOverflowGuard.lean
   //   (sound)
-  if (::tinylamb::platform::GetEnv(
-          "TINYLAMB_DISABLE_LOCAL_DICT_TWO_STAGE_AGG") != nullptr ||
+  if (::tinylamb::platform::EnvTruthy(
+          "TINYLAMB_DISABLE_LOCAL_DICT_TWO_STAGE_AGG") ||
       req.candidate_blocks.empty() || req.candidate_blocks.size() > 256 ||
       req.key_specs.size() != 1 ||
       req.key_specs[0].kind != ColKeyKind::kColVarChar || req.stmt.Distinct() ||
@@ -5452,8 +5405,8 @@ StatusOr<std::optional<Relation>> TryRunSingleVarCharLocalDictAggregate(
     Status err{Status::kSuccess};
   };
   std::vector<WorkerState> workers(workers_used);
-  std::atomic<size_t> next_blk{0};
-  std::atomic<bool> bail_fallback{false};
+  alignas(64) std::atomic<size_t> next_blk{0};
+  alignas(64) std::atomic<bool> bail_fallback{false};
 
   const ColumnarStageSchedule sched = BuildColumnarStageSchedule(
       req.table_schema, req.preds, req.key_specs, req.agg_specs);
@@ -5722,7 +5675,8 @@ StatusOr<std::optional<Relation>> TryRunSingleVarCharLocalDictAggregate(
           req, fast_order_kind, &kc,
           std::span<const RuntimeAggState>(ast, naggs), &finished_aggs,
           &cached_keys, &row));
-      PushChargedSurvivor(&out_vec, &surv_batch, std::move(row));
+      RETURN_IF_FAIL(
+          TryPushChargedSurvivor(&out_vec, &surv_batch, std::move(row)));
       return Status::kSuccess;
     };
     if (wt.has_null) {
@@ -5765,8 +5719,8 @@ StatusOr<std::optional<Relation>> TryRunSingleVarCharLocalDictAggregate(
   std::vector<std::vector<SurvivorGroupRow>> shard_survivors(merge_shards);
   std::vector<std::unique_ptr<QueryMemoryCharge>> surv_charges(merge_shards);
   std::vector<Status> merge_status(merge_shards, Status::kSuccess);
-  std::atomic<size_t> total_groups{0};
-  std::atomic<bool> merge_bail{false};
+  alignas(64) std::atomic<size_t> total_groups{0};
+  alignas(64) std::atomic<bool> merge_bail{false};
 
   RETURN_IF_FAIL(RunParallelTasks(merge_shards, [&](size_t s) {
     if (shard_refs[s].empty()) {
@@ -5831,7 +5785,8 @@ StatusOr<std::optional<Relation>> TryRunSingleVarCharLocalDictAggregate(
           req, fast_order_kind, &kc,
           std::span<const RuntimeAggState>(ast, naggs), &finished_aggs,
           &cached_keys, &row));
-      PushChargedSurvivor(&out_vec, &surv_batch, std::move(row));
+      RETURN_IF_FAIL(
+          TryPushChargedSurvivor(&out_vec, &surv_batch, std::move(row)));
       return Status::kSuccess;
     };
     if (merged.has_null) {
@@ -6009,7 +5964,7 @@ StatusOr<std::optional<Relation>> TryRunTwoKeyTemplateDoubleAggregate(
     uint64_t scanned{0};
   };
   std::vector<WorkerSt> workers(workers_used);
-  std::atomic<bool> failed{false};
+  alignas(64) std::atomic<bool> failed{false};
   alignas(64) std::atomic<size_t> next_blk{0};
   const size_t total_cands = req.candidate_blocks.size();
   const size_t morsel_blks = std::clamp<size_t>(
@@ -6249,7 +6204,8 @@ StatusOr<std::optional<Relation>> TryRunTwoKeyTemplateDoubleAggregate(
           BuildSurvivorRowFromStates(req, fast_order_kind, kcs.data(),
                                      std::span<const RuntimeAggState>(&ast, 1),
                                      &finished_aggs, &cached_keys, &row));
-      PushChargedSurvivor(shard_survivors.data(), &surv_batch, std::move(row));
+      RETURN_IF_FAIL(TryPushChargedSurvivor(shard_survivors.data(), &surv_batch,
+                                            std::move(row)));
     }
   }
 
@@ -6390,7 +6346,7 @@ StatusOr<std::optional<Relation>> TryRunSingleKeyTemplateAggregate(
     uint64_t scanned{0};
   };
   std::vector<WorkerSt> workers(workers_used);
-  std::atomic<bool> failed{false};
+  alignas(64) std::atomic<bool> failed{false};
   alignas(64) std::atomic<size_t> next_blk{0};
   const size_t total_cands = req.candidate_blocks.size();
   const size_t morsel_blks = std::clamp<size_t>(
@@ -6604,7 +6560,7 @@ StatusOr<std::optional<Relation>> TryRunSingleKeyTemplateAggregate(
       };
       if (entries.size() >= 16384 && workers_used >= 2) {
         // Parallel block sort + 2-level parallel merge.
-        const size_t nparts = std::min<size_t>(workers_used, size_t{32});
+        const size_t nparts = workers_used;
         std::vector<size_t> bounds(nparts + 1);
         for (size_t p = 0; p <= nparts; ++p) {
           bounds[p] = (entries.size() * p) / nparts;
@@ -6647,8 +6603,7 @@ StatusOr<std::optional<Relation>> TryRunSingleKeyTemplateAggregate(
       Relation output(req.runtime);
       output.rows.resize(entries.size());
       const size_t emit_workers =
-          entries.size() >= 16384 ? std::min<size_t>(workers_used, size_t{32})
-                                  : size_t{1};
+          entries.size() >= 16384 ? workers_used : size_t{1};
       RETURN_IF_FAIL(RunParallelTasks(emit_workers, [&](size_t w) {
         const size_t r_begin = (entries.size() * w) / emit_workers;
         const size_t r_end = (entries.size() * (w + 1)) / emit_workers;
@@ -6697,7 +6652,7 @@ StatusOr<std::optional<Relation>> TryRunSingleKeyTemplateAggregate(
         out_cols.emplace_back(ProjectionName(req.stmt.SelectList()[i], i), vt);
       }
       output.schema = Schema("", std::move(out_cols));
-      if (::tinylamb::platform::GetEnv("TINYLAMB_DEBUG_TLCS") != nullptr) {
+      if (::tinylamb::platform::EnvTruthy("TINYLAMB_DEBUG_TLCS")) {
         (void)std::fprintf(
             stderr,
             "[TLCS-AGG-OK] partitioned-single-key-template-direct dir=%.2fms "
@@ -6782,7 +6737,8 @@ StatusOr<std::optional<Relation>> TryRunSingleKeyTemplateAggregate(
       RETURN_IF_FAIL(BuildSurvivorRowFromStates(
           req, fast_order_kind, &kc, std::span<const RuntimeAggState>(&ast, 1),
           &finished_aggs, &cached_keys, &row));
-      PushChargedSurvivor(shard_survivors.data(), &surv_batch, std::move(row));
+      RETURN_IF_FAIL(TryPushChargedSurvivor(shard_survivors.data(), &surv_batch,
+                                            std::move(row)));
     }
   }
 

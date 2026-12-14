@@ -16,6 +16,9 @@ class DistinctPlan final : public PlanBase {
  public:
   explicit DistinctPlan(Plan child, std::vector<Expression> distinct_on = {});
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kDistinct;
+  }
   Executor EmitExecutor(TransactionContext& ctx) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override;
   bool InstallParameterSlots(const std::vector<Value>& parameters,

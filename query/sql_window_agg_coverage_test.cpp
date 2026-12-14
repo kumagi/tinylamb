@@ -39,6 +39,7 @@
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/named_expression.hpp"
+#include "expression/proto_schema.hpp"
 #include "expression/window_function_expression.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/plan_cache.hpp"
@@ -1644,6 +1645,8 @@ class DirectWinCov : public ::testing::Test {
 };
 
 TEST_F(DirectWinCov, WindowStringOrderUsesEnumRanks) {
+  ScopedComplianceEnumOrdering enum_ordering;
+
   auto rank = MakeWindow("RANK", {});
   const std::vector<Value> values{Value("TESTENUM!"), Value("TESTENUM0"),
                                   Value("TESTENUM!"), Value("TESTENUMNEGATIVE"),

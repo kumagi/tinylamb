@@ -64,6 +64,26 @@ namespace tinylamb {
 using namespace select_rewrite_detail;
 namespace select_rewrite_detail {
 
+bool TpcdsExprHasParam(const Expression& expr);  // NOLINT(misc-no-recursion)
+
+namespace {
+bool StmtOwnClausesHaveParam(  // NOLINT(misc-no-recursion)
+    const SelectStatement& s) {
+  return TpcdsExprHasParam(s.WhereClause()) || TpcdsExprHasParam(s.Having()) ||
+         TpcdsExprHasParam(s.Qualify()) ||
+         std::ranges::any_of(s.SelectList(),
+                             [](const NamedExpression& item) {
+                               return TpcdsExprHasParam(item.expression);
+                             }) ||
+         std::ranges::any_of(s.GroupBy(), TpcdsExprHasParam) ||
+         std::ranges::any_of(s.OrderBy(),
+                             [](const auto& ord) {
+                               return TpcdsExprHasParam(ord.expression);
+                             }) ||
+         std::ranges::any_of(s.DistinctOn(), TpcdsExprHasParam);
+}
+}  // namespace
+
 bool TpcdsExprHasParam(const Expression& expr) {  // NOLINT(misc-no-recursion)
   if (!expr) {
     return false;
@@ -78,69 +98,16 @@ bool TpcdsExprHasParam(const Expression& expr) {  // NOLINT(misc-no-recursion)
   }
   if (expr->Type() == TypeTag::kQueryExp) {
     const auto& q = expr->AsQueryExpression();
-    if (q.Test() && TpcdsExprHasParam(q.Test())) {
-      return true;
-    }
-    if (q.Query() != nullptr) {
-      const SelectStatement& s = *q.Query();
-      if (TpcdsExprHasParam(s.WhereClause()) || TpcdsExprHasParam(s.Having()) ||
-          TpcdsExprHasParam(s.Qualify())) {
-        return true;
-      }
-      for (const NamedExpression& item : s.SelectList()) {
-        if (TpcdsExprHasParam(item.expression)) {
-          return true;
-        }
-      }
-      // The statement-level scanner covers these clauses; the expression-level
-      // one must too, or a parameter hidden in a subquery's GROUP BY / ORDER BY
-      // / DISTINCT ON would be treated as a closed constant at plan time.
-      for (const Expression& e : s.GroupBy()) {
-        if (TpcdsExprHasParam(e)) {
-          return true;
-        }
-      }
-      for (const auto& ord : s.OrderBy()) {
-        if (TpcdsExprHasParam(ord.expression)) {
-          return true;
-        }
-      }
-      for (const Expression& d : s.DistinctOn()) {
-        if (TpcdsExprHasParam(d)) {
-          return true;
-        }
-      }
-    }
-    return false;
+    return (q.Test() && TpcdsExprHasParam(q.Test())) ||
+           (q.Query() != nullptr && StmtOwnClausesHaveParam(*q.Query()));
   }
   return std::ranges::any_of(ExpressionChildren(expr), TpcdsExprHasParam);
 }
 
 bool TpcdsStmtHasParam(  // NOLINT(misc-no-recursion)
     const SelectStatement& stmt) {
-  if (TpcdsExprHasParam(stmt.WhereClause()) ||
-      TpcdsExprHasParam(stmt.Having()) || TpcdsExprHasParam(stmt.Qualify())) {
+  if (StmtOwnClausesHaveParam(stmt)) {
     return true;
-  }
-  for (const NamedExpression& item : stmt.SelectList()) {
-    if (TpcdsExprHasParam(item.expression)) {
-      return true;
-    }
-  }
-  for (const Expression& g : stmt.GroupBy()) {
-    if (TpcdsExprHasParam(g)) {
-      return true;
-    }
-  }
-  for (const auto& ord : stmt.OrderBy()) {
-    if (TpcdsExprHasParam(ord.expression)) {
-      return true;
-    }
-  }
-  for (const Expression& d : stmt.DistinctOn()) {
-    if (TpcdsExprHasParam(d)) {
-      return true;
-    }
   }
   for (const SelectSource& src : stmt.Sources()) {
     if (TpcdsExprHasParam(src.join_condition) ||
@@ -217,6 +184,13 @@ bool SelectListHasStarOrModifiers(const SelectStatement& stmt) {
         if (item.expression->Type() == TypeTag::kColumnValue &&
             item.expression->AsColumnValue().GetColumnName().name == "*") {
           return true;
+        }
+        if (item.expression->Type() == TypeTag::kFunctionCallExp) {
+          const auto& fn = item.expression->AsFunctionCallExpression();
+          if (fn.FuncName() == "__value_table_value" ||
+              fn.FuncName() == "__proto_new") {
+            return true;
+          }
         }
         return false;
       });
@@ -2252,14 +2226,15 @@ bool RewriteFullOuterIndicatorSumsToSemiJoin(SelectStatement* select) {
       }
       out_to_expr.emplace(LoweredStarName(item.name), item.expression);
     }
-    std::vector<std::string> key_expr_strs;
+    std::vector<Expression> key_exprs;
+    key_exprs.reserve(key_pairs.size());
     for (const auto& [lk, rk] : key_pairs) {
       const std::string& kn = left_side ? lk : rk;
       const auto it = out_to_expr.find(LoweredStarName(kn));
       if (it == out_to_expr.end()) {
         return false;
       }
-      key_expr_strs.push_back(it->second->ToString());
+      key_exprs.push_back(it->second);
     }
     if (body.Distinct() && !body.HasDistinctOn() &&
         body.SelectList().size() == key_pairs.size()) {
@@ -2267,8 +2242,9 @@ bool RewriteFullOuterIndicatorSumsToSemiJoin(SelectStatement* select) {
     }
     if (!body.GroupBy().empty() && !body.IsGroupAll()) {
       return std::ranges::all_of(body.GroupBy(), [&](const Expression& gk) {
-        return gk && std::ranges::find(key_expr_strs, gk->ToString()) !=
-                         key_expr_strs.end();
+        return gk && std::ranges::any_of(key_exprs, [&](const Expression& ke) {
+                 return ExprAstEquals(gk, ke);
+               });
       });
     }
     return false;
@@ -3443,8 +3419,7 @@ bool BypassDisjointUnionGroupBy(SelectStatement* select) {
     }
   }
 
-  // Check if at least one outer GroupBy key maps to a column projected as
-  // pairwise-distinct safe constants across all branches.
+  // Require an outer GroupBy key mapped to distinct safe branch constants.
   bool found_disjoint_key = false;
   for (const Expression& gk : select->GroupBy()) {
     if (!gk || gk->Type() != TypeTag::kColumnValue) {
@@ -3480,11 +3455,8 @@ bool BypassDisjointUnionGroupBy(SelectStatement* select) {
     }
     bool distinct = true;
     for (size_t a = 0; a < tags.size() && distinct; ++a) {
-      for (size_t b = a + 1; b < tags.size(); ++b) {
-        if (tags[a] == tags[b]) {
-          distinct = false;
-          break;
-        }
+      for (size_t b = a + 1; b < tags.size() && distinct; ++b) {
+        distinct = !(tags[a] == tags[b]);
       }
     }
     if (distinct) {
@@ -3496,9 +3468,8 @@ bool BypassDisjointUnionGroupBy(SelectStatement* select) {
     return false;
   }
 
-  // Ensure every outer SelectList item has a deterministic unique output name
-  // and every outer OrderBy term binds cleanly to an ordinal or output column
-  // for `ExecuteSetOperation`'s post-union merge sort!
+  // Give outer SelectList items unique names and bind OrderBy terms for
+  // `ExecuteSetOperation`'s post-union merge sort.
   // NOLINTNEXTLINE(performance-inefficient-string-concatenation) short fixed
   // concatenations
   std::vector<std::string> outer_out_names;
@@ -3543,8 +3514,7 @@ bool BypassDisjointUnionGroupBy(SelectStatement* select) {
           }
         }
       }
-      if (si.expression &&
-          si.expression->ToString() == term.expression->ToString()) {
+      if (si.expression && ExprAstEquals(si.expression, term.expression)) {
         matched_out = i;
         break;
       }
@@ -3597,18 +3567,26 @@ bool BypassDisjointUnionGroupBy(SelectStatement* select) {
       return false;
     }
 
-    // Strip constant expressions from `b_outer->GroupBy()` as long as at least
-    // one non-constant grouping key remains.
-    std::vector<Expression> non_const_group;
-    non_const_group.reserve(b_outer->GroupBy().size());
-    for (const Expression& g : b_outer->GroupBy()) {
-      if (g && g->Type() != TypeTag::kConstantValue) {
-        non_const_group.push_back(g);
-      }
-    }
+    auto non_const_group = b_outer->GroupBy();
+    std::erase_if(non_const_group, [](const Expression& g) {
+      return !g || g->Type() == TypeTag::kConstantValue;
+    });
     if (!non_const_group.empty() &&
         non_const_group.size() < b_outer->GroupBy().size()) {
       b_outer->SetGroupBy(std::move(non_const_group));
+    }
+    auto non_const_order = b_outer->OrderBy();
+    std::erase_if(non_const_order, [](const SelectStatement::OrderByTerm& t) {
+      const Expression& e = t.expression;
+      if (!e || e->Type() != TypeTag::kConstantValue ||
+          dynamic_cast<const ParameterSlot*>(e.get()) != nullptr) {
+        return false;
+      }
+      const Value& cv = e->AsConstantValue().GetValue();
+      return cv.type != ValueType::kInt64 || cv.IsNull();
+    });
+    if (non_const_order.size() < b_outer->OrderBy().size()) {
+      b_outer->SetOrderBy(std::move(non_const_order));
     }
     flat_branches.push_back(std::move(b_outer));
   }
@@ -3655,11 +3633,8 @@ bool BypassDisjointUnionGroupBy(SelectStatement* select) {
       if (all_lead_const) {
         bool distinct = true;
         for (size_t a = 0; a < keyed.size() && distinct; ++a) {
-          for (size_t b = a + 1; b < keyed.size(); ++b) {
-            if (keyed[a].first == keyed[b].first) {
-              distinct = false;
-              break;
-            }
+          for (size_t b = a + 1; b < keyed.size() && distinct; ++b) {
+            distinct = !(keyed[a].first == keyed[b].first);
           }
         }
         if (distinct) {
@@ -3727,7 +3702,7 @@ bool PruneRedundantGroupByKeys(SelectStatement* select) {
 
   std::vector<Expression> reduced;
   reduced.reserve(select->GroupBy().size());
-  std::unordered_set<std::string> seen_deterministic;
+  std::vector<Expression> seen_deterministic;
   for (const Expression& key : select->GroupBy()) {
     if (!key) {
       return changed;
@@ -3742,10 +3717,12 @@ bool PruneRedundantGroupByKeys(SelectStatement* select) {
     }
     if (!ContainsQueryExpression(key) && !ContainsParameterSlot(key) &&
         DerivedExpressionIsImmutable(key)) {
-      const std::string repr = key->ToString();
-      if (!seen_deterministic.insert(repr).second) {
+      if (std::ranges::any_of(seen_deterministic, [&](const Expression& prev) {
+            return ExprAstEquals(prev, key);
+          })) {
         continue;
       }
+      seen_deterministic.push_back(key);
     }
     reduced.push_back(key);
   }

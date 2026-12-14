@@ -1315,7 +1315,17 @@ bool TryFilterColumnarTable(TransactionContext& context,
         });
       };
 
+  std::vector<Status> worker_errors(workers, Status::kSuccess);
   const auto eval_chunk_worker = [&](size_t w) {
+    Status append_status = Status::kSuccess;
+    const auto append_worker_chunk = [&](ColumnarChunk&& ch) -> bool {
+      append_status = worker_tables[w].TryAppendChunkStatus(std::move(ch));
+      if (!append_status.ok()) {
+        worker_errors[w] = append_status;
+        return false;
+      }
+      return true;
+    };
     const size_t cbegin = (nchunks * w) / workers;
     const size_t cend = (nchunks * (w + 1)) / workers;
     ColumnarChunk cur_chunk;
@@ -1920,12 +1930,16 @@ bool TryFilterColumnarTable(TransactionContext& context,
       }
       if (!has_sel && keep_count == nrows) {
         if (cur_chunk_init && cur_chunk.rows > 0) {
-          worker_tables[w].AppendChunk(std::move(cur_chunk));
+          if (!append_worker_chunk(std::move(cur_chunk))) {
+            return;
+          }
           cur_chunk = ColumnarChunk{};
           cur_chunk_init = false;
           cur_gathers.clear();
         }
-        worker_tables[w].AppendChunk(ColumnarChunk(chunk));
+        if (!append_worker_chunk(ColumnarChunk(chunk))) {
+          return;
+        }
         local_accepted_rows += keep_count;
         continue;
       }
@@ -2039,7 +2053,9 @@ bool TryFilterColumnarTable(TransactionContext& context,
         cur_chunk.rows += n;
         offset += n;
         if (cur_chunk.rows == kColumnarChunkRows) {
-          worker_tables[w].AppendChunk(std::move(cur_chunk));
+          if (!append_worker_chunk(std::move(cur_chunk))) {
+            return;
+          }
           cur_chunk = ColumnarChunk{};
           cur_chunk_init = false;
           cur_gathers.clear();
@@ -2048,7 +2064,9 @@ bool TryFilterColumnarTable(TransactionContext& context,
       local_accepted_rows += keep_count;
     }
     if (cur_chunk_init && cur_chunk.rows > 0) {
-      worker_tables[w].AppendChunk(std::move(cur_chunk));
+      if (!append_worker_chunk(std::move(cur_chunk))) {
+        return;
+      }
     }
     if (has_rf) {
       key_rejected.fetch_add(local_rej, std::memory_order_relaxed);
@@ -2068,20 +2086,29 @@ bool TryFilterColumnarTable(TransactionContext& context,
     }
   }
 
+  for (const Status& wes : worker_errors) {
+    if (!wes.ok()) {
+      if (error != nullptr && error->ok()) {
+        *error = wes;
+      }
+      return true;
+    }
+  }
+
   auto out = std::make_shared<ColumnarTable>();
   out->keepalives = input.keepalives;
+  const auto record_error = [&](Status status) {
+    if (error != nullptr && error->ok() && status != Status::kSuccess) {
+      *error = std::move(status);
+    }
+  };
   const bool any_deferred =
       std::ranges::any_of(deferred, [](const auto& d) { return !d.empty(); });
   if (!any_deferred) {
     for (size_t w = 0; w < workers; ++w) {
-      out->AppendTable(std::move(worker_tables[w]));
+      record_error(out->TryAppendTableStatus(std::move(worker_tables[w])));
     }
   } else {
-    const auto record_error = [&](Status status) {
-      if (error != nullptr && error->ok() && status != Status::kSuccess) {
-        *error = std::move(status);
-      }
-    };
     ColumnarChunk merged_chunk;
     bool merged_chunk_init = false;
     const auto emit_row = [&](const Row& r) {
@@ -2091,7 +2118,7 @@ bool TryFilterColumnarTable(TransactionContext& context,
       }
       merged_chunk.AppendRow(r);
       if (merged_chunk.rows == kColumnarChunkRows) {
-        out->AppendChunk(std::move(merged_chunk));
+        record_error(out->TryAppendChunkStatus(std::move(merged_chunk)));
         merged_chunk = ColumnarChunk{};
         merged_chunk_init = false;
       }
@@ -2099,11 +2126,11 @@ bool TryFilterColumnarTable(TransactionContext& context,
     for (size_t w = 0; w < workers; ++w) {
       if (deferred[w].empty()) {
         if (merged_chunk_init && merged_chunk.rows > 0) {
-          out->AppendChunk(std::move(merged_chunk));
+          record_error(out->TryAppendChunkStatus(std::move(merged_chunk)));
           merged_chunk = ColumnarChunk{};
           merged_chunk_init = false;
         }
-        out->AppendTable(std::move(worker_tables[w]));
+        record_error(out->TryAppendTableStatus(std::move(worker_tables[w])));
         continue;
       }
       size_t accepted = 0;
@@ -2133,7 +2160,7 @@ bool TryFilterColumnarTable(TransactionContext& context,
       deferred[w].clear();
     }
     if (merged_chunk_init && merged_chunk.rows > 0) {
-      out->AppendChunk(std::move(merged_chunk));
+      record_error(out->TryAppendChunkStatus(std::move(merged_chunk)));
     }
   }
   const bool out_uniform = ComputeColumnarUniformNonNull(*out);
@@ -2156,9 +2183,8 @@ bool TryParallelFilterRows(TransactionContext& context, const Relation& source,
                            Relation* result, Status* error,
                            Relation* movable_source) {
   constexpr size_t kMinParallelFilterRows = 16384;
-  static const bool parallel_filter_disabled =
-      ::tinylamb::platform::GetEnv(
-          "TINYLAMB_DISABLE_PARALLEL_RELATION_FILTER") != nullptr;
+  const bool parallel_filter_disabled = ::tinylamb::platform::EnvTruthy(
+      "TINYLAMB_DISABLE_PARALLEL_RELATION_FILTER");
   if (source.HasSpill() ||
       (movable_source != nullptr && movable_source != &source)) {
     return false;

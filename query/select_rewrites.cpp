@@ -116,28 +116,41 @@ bool ContainsQueryExpression(const Expression& expression) {
 // is recomputed with the visitor's own locality rule).
 namespace select_rewrite_detail {
 namespace {
-void CountCteReferencesInStatementImpl(  // NOLINT(misc-no-recursion)
-    const SelectStatement& statement,
-    const std::unordered_set<std::string>& names,
-    std::unordered_map<std::string, size_t>* counts, bool is_root);
+template <typename Fn>
+void VisitStatementClauses(const SelectStatement& stmt, Fn&& visit_fn) {
+  visit_fn(stmt.WhereClause());
+  for (const NamedExpression& item : stmt.SelectList()) {
+    visit_fn(item.expression);
+  }
+  for (const Expression& expression : stmt.DistinctOn()) {
+    visit_fn(expression);
+  }
+  for (const Expression& expression : stmt.GroupBy()) {
+    visit_fn(expression);
+  }
+  visit_fn(stmt.Having());
+  visit_fn(stmt.Qualify());
+  for (const auto& term : stmt.OrderBy()) {
+    visit_fn(term.expression);
+  }
+}
 
-void CountCteReferencesInExpression(  // NOLINT(misc-no-recursion)
-    const Expression& expression, const std::unordered_set<std::string>& names,
-    std::unordered_map<std::string, size_t>* counts) {
-  if (!expression || names.empty()) {
+template <typename QueryFn>
+void VisitExpressionQueryNodes(  // NOLINT(misc-no-recursion)
+    const Expression& expression, QueryFn&& on_query) {
+  if (!expression) {
     return;
   }
   if (expression->Type() == TypeTag::kQueryExp) {
     const QueryExpression& query = expression->AsQueryExpression();
     if (query.Query() != nullptr) {
-      CountCteReferencesInStatementImpl(*query.Query(), names, counts,
-                                        /*is_root=*/false);
+      on_query(query.Query().get());
     }
-    CountCteReferencesInExpression(query.Test(), names, counts);
+    VisitExpressionQueryNodes(query.Test(), on_query);
     return;
   }
   for (const Expression& child : ExpressionChildren(expression)) {
-    CountCteReferencesInExpression(child, names, counts);
+    VisitExpressionQueryNodes(child, on_query);
   }
 }
 
@@ -159,6 +172,12 @@ void CountCteReferencesInStatementImpl(  // NOLINT(misc-no-recursion)
     }
     active_names = &unshadowed;
   }
+  const auto count_expr = [&](const Expression& expr) {
+    VisitExpressionQueryNodes(expr, [&](const SelectStatement* q) {
+      CountCteReferencesInStatementImpl(*q, *active_names, counts,
+                                        /*is_root=*/false);
+    });
+  };
   if (!active_names->empty()) {
     for (const SelectSource& source : statement.Sources()) {
       if (!source.table.empty() && active_names->contains(source.table)) {
@@ -168,26 +187,10 @@ void CountCteReferencesInStatementImpl(  // NOLINT(misc-no-recursion)
         CountCteReferencesInStatementImpl(*source.query, *active_names, counts,
                                           /*is_root=*/false);
       }
-      CountCteReferencesInExpression(source.join_condition, *active_names,
-                                     counts);
-      CountCteReferencesInExpression(source.unnest, *active_names, counts);
+      count_expr(source.join_condition);
+      count_expr(source.unnest);
     }
-    CountCteReferencesInExpression(statement.WhereClause(), *active_names,
-                                   counts);
-    for (const NamedExpression& item : statement.SelectList()) {
-      CountCteReferencesInExpression(item.expression, *active_names, counts);
-    }
-    for (const Expression& expression : statement.DistinctOn()) {
-      CountCteReferencesInExpression(expression, *active_names, counts);
-    }
-    for (const Expression& expression : statement.GroupBy()) {
-      CountCteReferencesInExpression(expression, *active_names, counts);
-    }
-    CountCteReferencesInExpression(statement.Having(), *active_names, counts);
-    CountCteReferencesInExpression(statement.Qualify(), *active_names, counts);
-    for (const auto& term : statement.OrderBy()) {
-      CountCteReferencesInExpression(term.expression, *active_names, counts);
-    }
+    VisitStatementClauses(statement, count_expr);
     for (const auto& branch : statement.UnionAll()) {
       if (branch != nullptr) {
         CountCteReferencesInStatementImpl(*branch, *active_names, counts,
@@ -280,45 +283,11 @@ CteReferenceSite FindSingleCteReference(  // NOLINT(misc-no-recursion)
           }
         }
         const auto visit_expression = [&](const Expression& expression) {
-          std::vector<Expression> stack;
-          if (expression) {
-            stack.push_back(expression);
-          }
-          while (!stack.empty()) {
-            Expression current_expr = std::move(stack.back());
-            stack.pop_back();
-            if (!current_expr) {
-              continue;
-            }
-            if (current_expr->Type() == TypeTag::kQueryExp) {
-              const QueryExpression& query = current_expr->AsQueryExpression();
-              if (query.Query() != nullptr) {
-                visit(const_cast<SelectStatement*>(query.Query().get()), in_map,
-                      false);
-              }
-            }
-            for (const Expression& child : ExpressionChildren(current_expr)) {
-              if (child) {
-                stack.push_back(child);
-              }
-            }
-          }
+          VisitExpressionQueryNodes(expression, [&](const SelectStatement* q) {
+            visit(const_cast<SelectStatement*>(q), in_map, false);
+          });
         };
-        visit_expression(current->WhereClause());
-        for (const NamedExpression& item : current->SelectList()) {
-          visit_expression(item.expression);
-        }
-        for (const Expression& expression : current->DistinctOn()) {
-          visit_expression(expression);
-        }
-        for (const Expression& expression : current->GroupBy()) {
-          visit_expression(expression);
-        }
-        visit_expression(current->Having());
-        visit_expression(current->Qualify());
-        for (const auto& term : current->OrderBy()) {
-          visit_expression(term.expression);
-        }
+        VisitStatementClauses(*current, visit_expression);
         for (const auto& branch : current->UnionAll()) {
           visit(branch.get(), in_map, false);
         }
@@ -806,20 +775,9 @@ Expression StripCteQualifier(  // NOLINT(misc-no-recursion)
 
 void CountNestedCteReferencesInExpression(  // NOLINT(misc-no-recursion)
     const Expression& expression, const std::string& name, size_t* count) {
-  if (!expression) {
-    return;
-  }
-  if (expression->Type() == TypeTag::kQueryExp) {
-    const QueryExpression& query = expression->AsQueryExpression();
-    if (query.Query() != nullptr) {
-      *count += CountNestedCteReferences(*query.Query(), name, true, true);
-    }
-    CountNestedCteReferencesInExpression(query.Test(), name, count);
-    return;
-  }
-  for (const Expression& child : ExpressionChildren(expression)) {
-    CountNestedCteReferencesInExpression(child, name, count);
-  }
+  VisitExpressionQueryNodes(expression, [&](const SelectStatement* q) {
+    *count += CountNestedCteReferences(*q, name, true, true);
+  });
 }
 
 size_t CountNestedCteReferences(  // NOLINT(misc-no-recursion)
@@ -837,21 +795,9 @@ size_t CountNestedCteReferences(  // NOLINT(misc-no-recursion)
     CountNestedCteReferencesInExpression(source.join_condition, name, &count);
     CountNestedCteReferencesInExpression(source.unnest, name, &count);
   }
-  CountNestedCteReferencesInExpression(statement.WhereClause(), name, &count);
-  for (const NamedExpression& item : statement.SelectList()) {
-    CountNestedCteReferencesInExpression(item.expression, name, &count);
-  }
-  for (const Expression& expression : statement.DistinctOn()) {
-    CountNestedCteReferencesInExpression(expression, name, &count);
-  }
-  for (const Expression& expression : statement.GroupBy()) {
-    CountNestedCteReferencesInExpression(expression, name, &count);
-  }
-  CountNestedCteReferencesInExpression(statement.Having(), name, &count);
-  CountNestedCteReferencesInExpression(statement.Qualify(), name, &count);
-  for (const auto& term : statement.OrderBy()) {
-    CountNestedCteReferencesInExpression(term.expression, name, &count);
-  }
+  VisitStatementClauses(statement, [&](const Expression& expr) {
+    CountNestedCteReferencesInExpression(expr, name, &count);
+  });
   for (const auto& branch : statement.UnionAll()) {
     if (branch != nullptr) {
       count += CountNestedCteReferences(*branch, name, true, true);
@@ -1543,20 +1489,13 @@ SubstituteDerivedOutputs(  // NOLINT(misc-no-recursion)
       if (!IdentifierEquals(column.schema, scope.derived_alias)) {
         return expression;
       }
-      std::string lowered = column.name;
-      for (char& c : lowered) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-      }
-      const auto found = scope.outputs.find(lowered);
+      const auto found = scope.outputs.find(LoweredStarName(column.name));
       if (found == scope.outputs.end()) {
         return std::nullopt;
       }
       return found->second;
     }
-    std::string lowered = column.name;
-    for (char& c : lowered) {
-      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
+    const std::string lowered = LoweredStarName(column.name);
     const auto found = scope.outputs.find(lowered);
     if (found == scope.outputs.end()) {
       return expression;
@@ -1912,13 +1851,9 @@ void CollectEqualityConsts(
       if (column_side != nullptr && const_side != nullptr) {
         const ColumnName& column =
             (*column_side)->AsColumnValue().GetColumnName();
-        std::string lowered = column.name;
-        for (char& c : lowered) {
-          c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        }
         const Value& constant = (*const_side)->AsConstantValue().GetValue();
         if (!constant.IsNull()) {
-          out->emplace(lowered, constant);
+          out->emplace(LoweredStarName(column.name), constant);
         }
       }
       continue;
@@ -1931,11 +1866,7 @@ void CollectEqualityConsts(
                                      .Child()
                                      ->AsColumnValue()
                                      .GetColumnName();
-      std::string lowered = column.name;
-      for (char& c : lowered) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-      }
-      out->emplace(lowered, std::nullopt);
+      out->emplace(LoweredStarName(column.name), std::nullopt);
     }
   }
 }
@@ -2061,8 +1992,7 @@ bool MergeCompatibleUnionBranches(SelectStatement* outer,
     }
     for (size_t c = 0; c < head_list.size(); ++c) {
       if (!head_list[c].expression || !branch_list[c].expression ||
-          head_list[c].expression->ToString() !=
-              branch_list[c].expression->ToString()) {
+          !ExprAstEquals(head_list[c].expression, branch_list[c].expression)) {
         return false;
       }
     }
@@ -2143,8 +2073,8 @@ bool MergeCompatibleUnionBranches(SelectStatement* outer,
       if (!expanded_head[c].expression || !expanded_branch[c].expression ||
           expanded_head[c].star_modifiers ||
           expanded_branch[c].star_modifiers ||
-          expanded_head[c].expression->ToString() !=
-              expanded_branch[c].expression->ToString()) {
+          !ExprAstEquals(expanded_head[c].expression,
+                         expanded_branch[c].expression)) {
         return false;
       }
     }
@@ -2530,8 +2460,8 @@ struct FuseMember {
   std::vector<Expression> keys;
   // Lowered outer output name -> fused column name.
   std::unordered_map<std::string, std::string> output_to_fused;
-  // Aggregate ToString -> fused column name (select-list and HAVING-only).
-  std::unordered_map<std::string, std::string> agg_to_fused;
+  // Aggregate AST -> fused column name (select-list and HAVING-only).
+  std::vector<std::pair<Expression, std::string>> agg_to_fused;
   // Fused column name -> original aggregate expression.
   std::vector<std::pair<std::string, Expression>> aggs;
   Expression where;
@@ -2653,7 +2583,7 @@ bool FusableSiblingBody(const SelectStatement& query) {
     }
     const bool is_key = std::ranges::any_of(
         query.GroupBy(), [&expression](const Expression& key) {
-          return key->ToString() == expression->ToString();
+          return ExprAstEquals(key, expression);
         });
     if (is_key) {
       continue;
@@ -2702,13 +2632,25 @@ bool OuterReferenceIsUnsafe(  // NOLINT(misc-no-recursion)
 // Rewrites references to a member's outputs: `alias.name` becomes
 // `__fagg.<fused>`; a bare name maps only when `lift_bare_names` (lifted
 // HAVINGs still speak the member body's scope).  An aggregate node whose
-// ToString is in `agg_to_fused` becomes its fused column.  Returns nullopt
+// matching `agg_to_fused` becomes its fused column.  Returns nullopt
 // when a reference cannot be mapped (the caller aborts the whole fusion).
 namespace {
+using FusedAggLookup = std::vector<std::pair<Expression, std::string>>;
+
+const std::string* FindFusedAggName(const FusedAggLookup& agg_to_fused,
+                                    const Expression& expr) {
+  for (const auto& [candidate, name] : agg_to_fused) {
+    if (ExprAstEquals(candidate, expr)) {
+      return &name;
+    }
+  }
+  return nullptr;
+}
+
 std::optional<Expression> RebindToFused(  // NOLINT(misc-no-recursion)
     const Expression& expression, const FuseMember& member,
     const std::string& fused_alias, bool lift_bare_names,
-    const std::unordered_map<std::string, std::string>* agg_to_fused) {
+    const FusedAggLookup* agg_to_fused) {
   if (!expression) {
     return expression;
   }
@@ -2719,12 +2661,11 @@ std::optional<Expression> RebindToFused(  // NOLINT(misc-no-recursion)
       // only occur inside a lifted HAVING, which passes its own map.
       return expression;
     }
-    const auto found =
-        agg_to_fused->find(expression->AsAggregateExpression().ToString());
-    if (found == agg_to_fused->end()) {
+    const std::string* found = FindFusedAggName(*agg_to_fused, expression);
+    if (found == nullptr) {
       return std::nullopt;
     }
-    return ColumnValueExp(ColumnName(fused_alias, found->second));
+    return ColumnValueExp(ColumnName(fused_alias, *found));
   }
   if (expression->Type() == TypeTag::kColumnValue) {
     const ColumnName& column = expression->AsColumnValue().GetColumnName();
@@ -2963,11 +2904,11 @@ size_t FuseSiblingDerivedAggregates(SelectStatement* outer) {
       std::string lowered = LoweredStarName(item.name);
       const bool is_key =
           std::ranges::any_of(members[m].keys, [&item](const Expression& key) {
-            return key->ToString() == item.expression->ToString();
+            return ExprAstEquals(key, item.expression);
           });
       if (is_key) {
         for (size_t k = 0; k < members[m].keys.size(); ++k) {
-          if (members[m].keys[k]->ToString() == item.expression->ToString()) {
+          if (ExprAstEquals(members[m].keys[k], item.expression)) {
             members[m].output_to_fused[lowered] = "__fk" + std::to_string(k);
             break;
           }
@@ -2976,9 +2917,7 @@ size_t FuseSiblingDerivedAggregates(SelectStatement* outer) {
       }
       const std::string fused_name =
           "__fa" + std::to_string(m) + "_" + std::to_string(agg_slot++);
-      members[m]
-          .agg_to_fused[item.expression->AsAggregateExpression().ToString()] =
-          fused_name;
+      members[m].agg_to_fused.emplace_back(item.expression, fused_name);
       members[m].output_to_fused[lowered] = fused_name;
       members[m].aggs.emplace_back(fused_name, item.expression);
     }
@@ -2989,11 +2928,10 @@ size_t FuseSiblingDerivedAggregates(SelectStatement* outer) {
         return true;
       }
       if (expression->Type() == TypeTag::kAggregateExp) {
-        const std::string key = expression->AsAggregateExpression().ToString();
-        if (!members[m].agg_to_fused.contains(key)) {
+        if (FindFusedAggName(members[m].agg_to_fused, expression) == nullptr) {
           const std::string fused_name =
               "__fa" + std::to_string(m) + "_" + std::to_string(agg_slot++);
-          members[m].agg_to_fused[key] = fused_name;
+          members[m].agg_to_fused.emplace_back(expression, fused_name);
           members[m].aggs.emplace_back(fused_name, expression);
         }
         return true;
@@ -3305,7 +3243,7 @@ size_t FuseSiblingDerivedAggregates(SelectStatement* outer) {
         const NamedExpression* match = nullptr;
         for (const NamedExpression& item : outer->SelectList()) {
           if (item.expression != nullptr &&
-              item.expression->ToString() == term.expression->ToString()) {
+              ExprAstEquals(item.expression, term.expression)) {
             match = &item;
             break;
           }
@@ -4204,21 +4142,13 @@ bool TryNarrowCteBody(SelectStatement* body, const SelectStatement& outer,
       return false;
     }
   }
-  // Lowered output-name -> base column for bare passthrough targets only.
-  // Expression outputs have no mapping (conservative: no injection).
-  auto lower = [](std::string text) {
-    for (char& c : text) {
-      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    return text;
-  };
   std::unordered_map<std::string, ColumnName> output_to_base;
   for (const NamedExpression& item : body->SelectList()) {
     if (item.name.empty() || !item.expression ||
         item.expression->Type() != TypeTag::kColumnValue) {
       continue;
     }
-    output_to_base.emplace(lower(item.name),
+    output_to_base.emplace(LoweredStarName(item.name),
                            item.expression->AsColumnValue().GetColumnName());
   }
   if (output_to_base.empty()) {
@@ -4241,7 +4171,7 @@ bool TryNarrowCteBody(SelectStatement* body, const SelectStatement& outer,
   };
   std::unordered_map<std::string, size_t> site_index;
   for (size_t i = 0; i < site_aliases.size(); ++i) {
-    site_index.emplace(lower(site_aliases[i]), i);
+    site_index.emplace(LoweredStarName(site_aliases[i]), i);
   }
   std::vector<SiteBounds> sites(site_aliases.size());
   for (const Expression& conjunct : SplitConjuncts(outer.WhereClause())) {
@@ -4295,7 +4225,7 @@ bool TryNarrowCteBody(SelectStatement* body, const SelectStatement& outer,
     }
     const ColumnName& outer_col =
         (*column_side)->AsColumnValue().GetColumnName();
-    const auto site_it = site_index.find(lower(outer_col.schema));
+    const auto site_it = site_index.find(LoweredStarName(outer_col.schema));
     if (site_it == site_index.end()) {
       continue;
     }
@@ -4303,7 +4233,7 @@ bool TryNarrowCteBody(SelectStatement* body, const SelectStatement& outer,
     if (site.dead) {
       continue;
     }
-    const std::string key = lower(outer_col.name);
+    const std::string key = LoweredStarName(outer_col.name);
     if (!output_to_base.contains(key)) {
       continue;
     }
@@ -4554,6 +4484,145 @@ struct RuntimeUniqueColCacheEntry {
   RuntimeUniqueColInfo info;
 };
 
+bool IsCleanImmutableTableSnapshot(const Table& table,
+                                   TransactionContext& ctx) {
+  if (ctx.txn_.IsFailed() || table.RowsRewrittenInPlace() ||
+      ctx.txn_.RequiresHistoricalRead() || table.LayoutGeneration() == 0 ||
+      (!ctx.txn_.IsReadOnly() && !ctx.txn_.WriteSetEmpty())) {
+    return false;
+  }
+  if (ctx.txn_.HasAnyPageVersionChains()) {
+    ctx.txn_.SweepCommittedVersionChains();
+    if (ctx.txn_.HasAnyPageVersionChains()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+namespace {
+enum class SnapshotSynopsisKind : uint8_t {
+  kUnknown,
+  kNotUnique,
+  kUniqueNonNull
+};
+
+SnapshotSynopsisKind ProbeSnapshotColumnSynopsis(
+    const Table& table, slot_t col_idx, TransactionContext& ctx,
+    bool verify_dense_key, bool lazy_block, uint64_t max_lazy_rows,
+    RuntimeUniqueColInfo* out_info, bool* out_has_rows) {
+  const uint64_t generation = table.LayoutGeneration();
+  const auto tlcs = table.GetBackingTlcsStore();
+  if (tlcs != nullptr && tlcs->LayoutGeneration() == generation &&
+      tlcs->FirstPageId() == table.FirstPageId() && tlcs->HasColumnSynopses() &&
+      col_idx < tlcs->ColumnSynopses().size()) {
+    if (out_has_rows != nullptr) {
+      *out_has_rows = true;
+    }
+    if (out_info != nullptr) {
+      out_info->row_count = static_cast<size_t>(tlcs->TotalRows());
+    }
+    if (tlcs->TotalRows() == 0) {
+      return SnapshotSynopsisKind::kUniqueNonNull;
+    }
+    const auto& syn = tlcs->ColumnSynopses()[col_idx];
+    const ValueType ctype = table.GetSchema().GetColumn(col_idx).Type();
+    if (syn.has_null) {
+      return SnapshotSynopsisKind::kNotUnique;
+    }
+    if (syn.is_unique_nonnull ||
+        (verify_dense_key && ctype == ValueType::kInt64 &&
+         tlcs->VerifyDenseIntKey(col_idx, table.GetSchema(), ctx.txn_) &&
+         !table.RowsRewrittenInPlace() && table.GetBackingTlcsStore() == tlcs &&
+         table.LayoutGeneration() == generation &&
+         !ctx.txn_.HasAnyPageVersionChains())) {
+      if (out_info != nullptr &&
+          (ctype == ValueType::kInt64 || ctype == ValueType::kDate)) {
+        out_info->min_int = syn.min_int;
+        out_info->max_int = syn.max_int;
+      }
+      return SnapshotSynopsisKind::kUniqueNonNull;
+    }
+  }
+  if (max_lazy_rows > 0 &&
+      (table.BackingColumnarRowCount() > max_lazy_rows ||
+       (out_has_rows != nullptr && *out_has_rows && out_info != nullptr &&
+        out_info->row_count > max_lazy_rows))) {
+    if (lazy_block || (tlcs != nullptr && tlcs->IsPaged() &&
+                       table.GetLSTableStore() == nullptr)) {
+      return SnapshotSynopsisKind::kUnknown;
+    }
+  }
+  const std::vector<slot_t> proj{col_idx};
+  std::shared_ptr<const LSTableStore> lst = GetOrBuildLSTableStore(
+      ctx.txn_, table, /*allow_lazy_build=*/true, &proj, lazy_block);
+  if (lst == nullptr || lst->layout_generation != generation ||
+      lst->first_pid != table.FirstPageId() || !lst->HasColumn(col_idx) ||
+      (lst->uncommitted_owner_txn != 0 &&
+       (lazy_block || lst->uncommitted_owner_txn != ctx.txn_.ID()))) {
+    return SnapshotSynopsisKind::kUnknown;
+  }
+  if (max_lazy_rows > 0 && lazy_block && lst->total_rows > max_lazy_rows) {
+    return SnapshotSynopsisKind::kNotUnique;
+  }
+  if (out_has_rows != nullptr) {
+    *out_has_rows = true;
+  }
+  if (out_info != nullptr) {
+    out_info->row_count = static_cast<size_t>(lst->total_rows);
+  }
+  if (lst->total_rows == 0) {
+    return SnapshotSynopsisKind::kUniqueNonNull;
+  }
+  if (col_idx < lst->column_has_null.size() &&
+      lst->column_has_null[col_idx] != 0) {
+    return SnapshotSynopsisKind::kNotUnique;
+  }
+  if (col_idx < lst->column_is_unique_nonnull.size() &&
+      lst->column_is_unique_nonnull[col_idx] != 0) {
+    const ValueType ctype = table.GetSchema().GetColumn(col_idx).Type();
+    if (out_info != nullptr &&
+        (ctype == ValueType::kInt64 || ctype == ValueType::kDate) &&
+        col_idx < lst->column_min_int.size() &&
+        col_idx < lst->column_max_int.size()) {
+      out_info->min_int = lst->column_min_int[col_idx];
+      out_info->max_int = lst->column_max_int[col_idx];
+    }
+    return SnapshotSynopsisKind::kUniqueNonNull;
+  }
+  return SnapshotSynopsisKind::kUnknown;
+}
+}  // namespace
+
+bool IsColumnCertifiedUniqueNotNull(const Table& table, slot_t col_idx,
+                                    TransactionContext& ctx,
+                                    bool verify_dense_key) {
+  const Schema& schema = table.GetSchema();
+  if (col_idx >= schema.ColumnCount() ||
+      schema.GetColumn(col_idx).IsInterval()) {
+    return false;
+  }
+  const Constraint::ConstraintType ctype =
+      schema.GetColumn(col_idx).GetConstraint().ctype;
+  if (ctype == Constraint::kPrimaryKey) {
+    return true;
+  }
+  if (ctype == Constraint::kNotNull) {
+    for (size_t i = 0; i < table.IndexCount(); ++i) {
+      const Index& idx = table.GetIndex(i);
+      if (idx.IsUnique() && idx.sc_.key_.size() == 1 &&
+          idx.sc_.key_[0] == col_idx) {
+        return true;
+      }
+    }
+  }
+  return IsCleanImmutableTableSnapshot(table, ctx) &&
+         ProbeSnapshotColumnSynopsis(table, col_idx, ctx, verify_dense_key,
+                                     /*lazy_block=*/false, 4'000'000ULL,
+                                     nullptr, nullptr) ==
+             SnapshotSynopsisKind::kUniqueNonNull;
+}
+
 // Runtime-verifies on the current transaction snapshot that
 // `table_name.col_name` contains zero NULLs and zero duplicate values.
 // A clean file's uniqueness synopsis is independent of table size. Only
@@ -4588,25 +4657,14 @@ RuntimeUniqueColInfo InspectRuntimeUniqueNonNullColumn(
     return info;
   }
 
-  // Process-lifetime memo shared by all threads; the static mutex is exactly
-  // the lock that makes it safe. Every access below (lookup and store) holds
-  // it, and the two critical sections are disjoint scopes rather than nested,
-  // so there is no second mutex and no lock-order cycle here.
   static std::mutex cache_mu;
   static std::unordered_map<RuntimeUniqueColCacheKey,
                             RuntimeUniqueColCacheEntry,
                             RuntimeUniqueColCacheKeyHash>
       cache;
   const std::shared_ptr<TableIncarnation>& inc_state = tbl->IncarnationState();
-  // Never read or populate the shared current-head cache on a historical
-  // snapshot (including read-only historical transactions): LayoutGeneration()
-  // and backing columnar synopses reflect the latest committed head, not an
-  // older MVCC snapshot.
   const bool clean_snapshot =
-      inc_state != nullptr && tbl->LayoutGeneration() != 0 &&
-      !tbl->RowsRewrittenInPlace() && !ctx.txn_.HasAnyPageVersionChains() &&
-      !ctx.txn_.RequiresHistoricalRead() &&
-      (ctx.txn_.IsReadOnly() || ctx.txn_.WriteSetEmpty());
+      inc_state != nullptr && IsCleanImmutableTableSnapshot(*tbl, ctx);
   const uint64_t catalog_id =
       ctx.GetCatalog() != nullptr ? ctx.GetCatalog()->CatalogInstanceId() : 0;
   const RuntimeUniqueColCacheKey ckey{.catalog_instance_id = catalog_id,
@@ -4643,75 +4701,21 @@ RuntimeUniqueColInfo InspectRuntimeUniqueNonNullColumn(
   };
 
   if (clean_snapshot) {
-    if (const auto tlcs = tbl->GetBackingTlcsStore();
-        tlcs != nullptr &&
-        tlcs->LayoutGeneration() == tbl->LayoutGeneration() &&
-        tlcs->FirstPageId() == tbl->FirstPageId() &&
-        tlcs->HasColumnSynopses() && slot < tlcs->ColumnSynopses().size()) {
-      info.row_count = static_cast<size_t>(tlcs->TotalRows());
-      if (info.row_count == 0) {
+    bool has_rows = false;
+    const SnapshotSynopsisKind syn = ProbeSnapshotColumnSynopsis(
+        *tbl, slot, ctx, /*verify_dense_key=*/true, /*lazy_block=*/true,
+        kMaxRuntimeUniqueRows, &info, &has_rows);
+    if (syn != SnapshotSynopsisKind::kUnknown) {
+      if (syn == SnapshotSynopsisKind::kUniqueNonNull &&
+          (col_meta.Type() == ValueType::kInt64 ||
+           col_meta.Type() == ValueType::kDate ||
+           (has_rows && info.row_count == 0))) {
         info.unique_non_null = true;
-        return remember_and_return(info);
       }
-      const auto& syn = tlcs->ColumnSynopses()[slot];
-      if ((col_meta.Type() == ValueType::kInt64 ||
-           col_meta.Type() == ValueType::kDate) &&
-          syn.is_unique_nonnull) {
-        info.min_int = syn.min_int;
-        info.max_int = syn.max_int;
-        info.unique_non_null = true;
-        return remember_and_return(info);
-      }
-      if (syn.has_null) {
-        return remember_and_return(info);
-      }
-      // Bulk loads can interleave sorted runs. Verify just the dense key
-      // bitmap of this snapshot without materializing the relation.
-      if (info.row_count > kMaxRuntimeUniqueRows &&
-          col_meta.Type() == ValueType::kInt64 &&
-          tlcs->VerifyDenseIntKey(slot, schema, ctx.txn_) &&
-          !tbl->RowsRewrittenInPlace() && tbl->GetBackingTlcsStore() == tlcs &&
-          tbl->LayoutGeneration() == ckey.layout_gen &&
-          !ctx.txn_.HasAnyPageVersionChains()) {
-        info.min_int = syn.min_int;
-        info.max_int = syn.max_int;
-        info.unique_non_null = true;
-        return remember_and_return(info);
-      }
+      return remember_and_return(info);
     }
     if (est > kMaxRuntimeUniqueRows || info.row_count > kMaxRuntimeUniqueRows) {
       return info;
-    }
-    const std::vector<slot_t> proj_slot{slot};
-    std::shared_ptr<const LSTableStore> lst = GetOrBuildLSTableStore(
-        ctx.txn_, *tbl, /*allow_lazy_build=*/true, &proj_slot,
-        /*allow_block_lazy=*/true);
-    if (lst != nullptr && lst->uncommitted_owner_txn == 0 &&
-        lst->layout_generation == tbl->LayoutGeneration() &&
-        lst->first_pid == tbl->FirstPageId() && lst->HasColumn(slot)) {
-      if (lst->total_rows > kMaxRuntimeUniqueRows) {
-        return remember_and_return(info);
-      }
-      info.row_count = static_cast<size_t>(lst->total_rows);
-      if (info.row_count == 0) {
-        info.unique_non_null = true;
-        return remember_and_return(info);
-      }
-      if ((col_meta.Type() == ValueType::kInt64 ||
-           col_meta.Type() == ValueType::kDate) &&
-          slot < lst->column_is_unique_nonnull.size() &&
-          lst->column_is_unique_nonnull[slot] != 0 &&
-          slot < lst->column_min_int.size() &&
-          slot < lst->column_max_int.size()) {
-        info.min_int = lst->column_min_int[slot];
-        info.max_int = lst->column_max_int[slot];
-        info.unique_non_null = true;
-        return remember_and_return(info);
-      }
-      if (slot < lst->column_has_null.size() &&
-          lst->column_has_null[slot] != 0) {
-        return remember_and_return(info);
-      }
     }
   }
 
@@ -4861,6 +4865,9 @@ RuntimeUniqueColInfo InspectRuntimeUniqueNonNullColumn(
   }
   std::unordered_set<std::string> seen_str;
   seen_str.reserve(total);
+  const auto check_str = [&](std::string_view sv) -> bool {
+    return PlainStringComparable(sv) && seen_str.emplace(sv).second;
+  };
   if (rel.columnar != nullptr) {
     for (const relational_detail::ColumnarChunk& ch : rel.columnar->chunks) {
       if (ch.columns.empty()) {
@@ -4868,11 +4875,7 @@ RuntimeUniqueColInfo InspectRuntimeUniqueNonNullColumn(
       }
       const auto& cc = ch.columns[0];
       for (size_t r = 0; r < ch.rows; ++r) {
-        if (cc.IsNull(r)) {
-          return remember_and_return(info);
-        }
-        const std::string_view sv = cc.StringAt(r);
-        if (!PlainStringComparable(sv) || !seen_str.emplace(sv).second) {
+        if (cc.IsNull(r) || !check_str(cc.StringAt(r))) {
           return remember_and_return(info);
         }
       }
@@ -4880,11 +4883,8 @@ RuntimeUniqueColInfo InspectRuntimeUniqueNonNullColumn(
   } else {
     for (const Row& row : rel.InMemoryRows()) {
       if (row.Size() == 0 || row[0].IsNull() ||
-          row[0].type != ValueType::kVarChar || row[0].Collation() != 0) {
-        return remember_and_return(info);
-      }
-      const std::string_view sv = row[0].AsStringView();
-      if (!PlainStringComparable(sv) || !seen_str.emplace(sv).second) {
+          row[0].type != ValueType::kVarChar || row[0].Collation() != 0 ||
+          !check_str(row[0].AsStringView())) {
         return remember_and_return(info);
       }
     }
@@ -4895,6 +4895,92 @@ RuntimeUniqueColInfo InspectRuntimeUniqueNonNullColumn(
 
 }  // namespace select_rewrite_detail
 
+namespace select_rewrite_detail {
+namespace {
+Expression SubstituteSelectAliases(  // NOLINT(misc-no-recursion)
+    const Expression& expression,
+    const std::unordered_map<std::string, Expression>& aliases,
+    bool stop_at_complex) {
+  if (!expression) {
+    return expression;
+  }
+  if (expression->Type() == TypeTag::kColumnValue) {
+    const ColumnName& column = expression->AsColumnValue().GetColumnName();
+    if (column.schema.empty()) {
+      const auto found = aliases.find(column.name);
+      if (found != aliases.end()) {
+        return found->second;
+      }
+    }
+    return expression;
+  }
+  if (stop_at_complex && (expression->Type() == TypeTag::kAggregateExp ||
+                          expression->Type() == TypeTag::kWindowFunctionExp ||
+                          expression->Type() == TypeTag::kQueryExp)) {
+    return expression;
+  }
+  const std::vector<Expression> children = ExpressionChildren(expression);
+  if (children.empty()) {
+    return expression;
+  }
+  std::vector<Expression> mapped;
+  mapped.reserve(children.size());
+  for (const Expression& child : children) {
+    mapped.push_back(SubstituteSelectAliases(child, aliases, stop_at_complex));
+  }
+  return WithExpressionChildren(expression, std::move(mapped));
+}
+
+std::unordered_map<std::string, Expression> CollectSelectAliases(
+    const SelectStatement& select) {
+  std::unordered_map<std::string, Expression> aliases;
+  for (const NamedExpression& item : select.SelectList()) {
+    if (!item.name.empty() && item.expression) {
+      aliases.emplace(item.name, item.expression);
+    }
+  }
+  return aliases;
+}
+bool CollectPlainBaseGroupingRelations(
+    const SelectStatement& select, TransactionContext& ctx,
+    bool inner_or_cross_only, bool reject_duplicate_names,
+    bool reject_sampled_or_outer_right_full,
+    std::vector<std::shared_ptr<Table>>* table_holders,
+    std::vector<GroupingRelation>* relations) {
+  table_holders->reserve(select.Sources().size());
+  relations->reserve(select.Sources().size());
+  std::unordered_set<std::string> seen_names;
+  for (size_t i = 0; i < select.Sources().size(); ++i) {
+    const SelectSource& source = select.Sources()[i];
+    if (source.table.empty() || source.query != nullptr || source.unnest ||
+        source.is_lateral || source.from_nested_join ||
+        !source.using_columns.empty() ||
+        (inner_or_cross_only && source.join_type != JoinType::kCross &&
+         source.join_type != JoinType::kInner) ||
+        (reject_sampled_or_outer_right_full &&
+         (source.sample.has_value() ||
+          (i > 0 && (source.join_type == JoinType::kRight ||
+                     source.join_type == JoinType::kFull))))) {
+      return false;
+    }
+    StatusOr<std::shared_ptr<Table>> table = ctx.GetTable(source.table);
+    if (!table.HasValue()) {
+      return false;
+    }
+    std::string rel_name = source.alias.empty() ? source.table : source.alias;
+    if (reject_duplicate_names &&
+        !seen_names.insert(LoweredStarName(rel_name)).second) {
+      return false;
+    }
+    table_holders->push_back(table.MoveValue());
+    relations->push_back({.name = std::move(rel_name),
+                          .schema = &table_holders->back()->GetSchema()});
+  }
+  return true;
+}
+}  // namespace
+}  // namespace select_rewrite_detail
+
 bool ReduceGroupByFunctionalDependencies(SelectStatement* select,
                                          TransactionContext& ctx) {
   if (select == nullptr || select->GroupBy().size() < 2 ||
@@ -4903,26 +4989,12 @@ bool ReduceGroupByFunctionalDependencies(SelectStatement* select,
   }
   std::vector<std::shared_ptr<Table>> table_holders;
   std::vector<GroupingRelation> relations;
-  table_holders.reserve(select->Sources().size());
-  relations.reserve(select->Sources().size());
-  for (const SelectSource& source : select->Sources()) {
-    if (source.table.empty() || source.query != nullptr || source.unnest ||
-        source.is_lateral || source.from_nested_join ||
-        !source.using_columns.empty() ||
-        (source.join_type != JoinType::kCross &&
-         source.join_type != JoinType::kInner)) {
-      return false;
-    }
-    StatusOr<std::shared_ptr<Table>> table = ctx.GetTable(source.table);
-    if (!table.HasValue()) {
-      return false;
-    }
-    table_holders.push_back(table.MoveValue());
-    relations.push_back(
-        {.name = source.alias.empty() ? source.table : source.alias,
-         .schema = &table_holders.back()->GetSchema()});
-  }
-  if (relations.empty()) {
+  if (!CollectPlainBaseGroupingRelations(
+          *select, ctx, /*inner_or_cross_only=*/true,
+          /*reject_duplicate_names=*/false,
+          /*reject_sampled_or_outer_right_full=*/false, &table_holders,
+          &relations) ||
+      relations.empty()) {
     return false;
   }
 
@@ -4971,33 +5043,10 @@ bool ReduceGroupByFunctionalDependencies(SelectStatement* select,
     return false;
   }
 
-  std::unordered_map<std::string, Expression> aliases;
-  for (const NamedExpression& item : select->SelectList()) {
-    if (!item.name.empty() && item.expression) {
-      aliases.emplace(std::string(item.name), item.expression);
-    }
-  }
-  const std::function<Expression(const Expression&)> substitute_aliases =
-      [&](const Expression& expression) -> Expression {
-    if (!expression) {
-      return expression;
-    }
-    if (expression->Type() == TypeTag::kColumnValue) {
-      const ColumnName& column = expression->AsColumnValue().GetColumnName();
-      if (!column.schema.empty()) {
-        return expression;
-      }
-      const auto found = aliases.find(column.name);
-      if (found == aliases.end()) {
-        return expression;
-      }
-      return found->second;
-    }
-    std::vector<Expression> children;
-    for (const Expression& child : ExpressionChildren(expression)) {
-      children.push_back(substitute_aliases(child));
-    }
-    return WithExpressionChildren(expression, std::move(children));
+  const auto aliases = CollectSelectAliases(*select);
+  const auto substitute_aliases = [&](const Expression& expression) {
+    return SubstituteSelectAliases(expression, aliases,
+                                   /*stop_at_complex=*/false);
   };
   const std::function<bool(const Expression&)> columns_are_functional =
       [&](const Expression& expression) -> bool {
@@ -5440,12 +5489,8 @@ bool PushHavingExtremumBounds(SelectStatement* select,
     }
   }
 
-  std::unordered_set<std::string> existing_where_strs;
-  for (const Expression& w : SplitConjuncts(select->WhereClause())) {
-    if (w) {
-      existing_where_strs.insert(w->ToString());
-    }
-  }
+  std::vector<Expression> existing_where =
+      SplitConjuncts(select->WhereClause());
 
   std::vector<Expression> new_bounds;
   for (const Expression& conj : SplitConjuncts(resolved_having)) {
@@ -5487,19 +5532,21 @@ bool PushHavingExtremumBounds(SelectStatement* select,
     if (cval.IsNull() || cval.type != target_domain) {
       continue;
     }
-    Expression bound;
-    if (ext_type == AggregationType::kMax &&
-        (op == BinaryOperation::kGreaterThan ||
-         // NOLINTNEXTLINE(bugprone-branch-clone) distinct intent in each branch
-         op == BinaryOperation::kGreaterThanEquals)) {
-      bound = BinaryExpressionExp(ColumnValueExp(target_col), op, rhs);
-    } else if (ext_type == AggregationType::kMin &&
-               (op == BinaryOperation::kLessThan ||
-                op == BinaryOperation::kLessThanEquals)) {
-      bound = BinaryExpressionExp(ColumnValueExp(target_col), op, rhs);
-    }
-    if (bound && existing_where_strs.insert(bound->ToString()).second) {
-      new_bounds.push_back(std::move(bound));
+    if ((ext_type == AggregationType::kMax &&
+         (op == BinaryOperation::kGreaterThan ||
+          op == BinaryOperation::kGreaterThanEquals)) ||
+        (ext_type == AggregationType::kMin &&
+         (op == BinaryOperation::kLessThan ||
+          op == BinaryOperation::kLessThanEquals))) {
+      const Expression bound =
+          BinaryExpressionExp(ColumnValueExp(target_col), op, rhs);
+      if (bound &&
+          std::ranges::none_of(existing_where, [&](const Expression& w) {
+            return w && ExprAstEquals(w, bound);
+          })) {
+        existing_where.push_back(bound);
+        new_bounds.push_back(bound);
+      }
     }
   }
   if (new_bounds.empty()) {
@@ -5529,73 +5576,17 @@ bool EliminateUnusedOuterJoinsForIdempotentResult(SelectStatement* select,
   std::vector<SelectSource> sources = select->Sources();
   std::vector<std::shared_ptr<Table>> table_holders;
   std::vector<GroupingRelation> relations;
-  table_holders.reserve(sources.size());
-  relations.reserve(sources.size());
-  std::unordered_set<std::string> seen_names;
-  for (size_t i = 0; i < sources.size(); ++i) {
-    const SelectSource& src = sources[i];
-    if (src.table.empty() || src.query != nullptr || src.unnest ||
-        src.is_lateral || src.from_nested_join || !src.using_columns.empty() ||
-        src.sample.has_value()) {
-      return false;
-    }
-    if (i > 0 && (src.join_type == JoinType::kRight ||
-                  src.join_type == JoinType::kFull)) {
-      return false;
-    }
-    StatusOr<std::shared_ptr<Table>> tbl = ctx.GetTable(src.table);
-    if (!tbl.HasValue()) {
-      return false;
-    }
-    std::string rel_name = src.alias.empty() ? src.table : src.alias;
-    std::string lowered = rel_name;
-    for (char& c : lowered) {
-      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    if (!seen_names.insert(std::move(lowered)).second) {
-      return false;
-    }
-    table_holders.push_back(tbl.MoveValue());
-    relations.push_back({.name = std::move(rel_name),
-                         .schema = &table_holders.back()->GetSchema()});
+  if (!CollectPlainBaseGroupingRelations(
+          *select, ctx, /*inner_or_cross_only=*/false,
+          /*reject_duplicate_names=*/true,
+          /*reject_sampled_or_outer_right_full=*/true, &table_holders,
+          &relations)) {
+    return false;
   }
 
-  std::unordered_map<std::string, Expression> aliases;
-  for (const NamedExpression& item : select->SelectList()) {
-    if (!item.name.empty() && item.expression) {
-      aliases.emplace(item.name, item.expression);
-    }
-  }
-  const std::function<Expression(const Expression&)> substitute_aliases =
-      [&](const Expression& expr) -> Expression {
-    if (!expr) {
-      return expr;
-    }
-    if (expr->Type() == TypeTag::kColumnValue) {
-      const ColumnName& col = expr->AsColumnValue().GetColumnName();
-      if (col.schema.empty()) {
-        const auto found = aliases.find(col.name);
-        if (found != aliases.end()) {
-          return found->second;
-        }
-      }
-      return expr;
-    }
-    if (expr->Type() == TypeTag::kAggregateExp ||
-        expr->Type() == TypeTag::kWindowFunctionExp ||
-        expr->Type() == TypeTag::kQueryExp) {
-      return expr;
-    }
-    const std::vector<Expression> children = ExpressionChildren(expr);
-    if (children.empty()) {
-      return expr;
-    }
-    std::vector<Expression> mapped;
-    mapped.reserve(children.size());
-    for (const Expression& child : children) {
-      mapped.push_back(substitute_aliases(child));
-    }
-    return WithExpressionChildren(expr, std::move(mapped));
+  const auto aliases = CollectSelectAliases(*select);
+  const auto substitute_aliases = [&](const Expression& expr) {
+    return SubstituteSelectAliases(expr, aliases, /*stop_at_complex=*/true);
   };
 
   bool ok = true;

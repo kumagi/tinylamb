@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/hash.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/endian.hpp"
 #include "common/platform/hash.hpp"
@@ -770,11 +771,9 @@ bool HasMixedKeySignednessOrType(const Relation& left, const Relation& right,
 std::vector<Expression> ResidualJoinPredicates(
     const Schema& left, const Schema& right,
     const std::vector<Expression>& predicates, bool allow_binary_varchar) {
-  static const bool varchar_elision_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_VARCHAR_KEY_ELISION") !=
-      nullptr;
   const bool elide_binary_varchar =
-      allow_binary_varchar && !varchar_elision_disabled;
+      allow_binary_varchar &&
+      !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_VARCHAR_KEY_ELISION");
   const std::vector<EqualityKey> keys = EqualityKeys(left, right, predicates);
   const bool can_elide_exact =
       !keys.empty() && keys.size() <= 4 &&
@@ -945,21 +944,11 @@ bool CompositeIntJoinKey(const Schema& left_schema,
 namespace {
 
 bool LegacyJoinEstimateEnabled() {
-  const char* legacy = ::tinylamb::platform::GetEnv("TINYLAMB_LEGACY_ESTIMATE");
-  if (legacy == nullptr) {
-    return false;
-  }
-  const std::string_view value(legacy);
-  return !value.empty() && value != "0" && value != "false";
+  return ::tinylamb::platform::EnvTruthy("TINYLAMB_LEGACY_ESTIMATE");
 }
 
 bool LegacyPlannerEnabled() {
-  const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_LEGACY_PLANNER");
-  if (env == nullptr) {
-    return false;
-  }
-  const std::string_view value(env);
-  return !value.empty() && value != "0" && value != "false";
+  return ::tinylamb::platform::EnvTruthy("TINYLAMB_LEGACY_PLANNER");
 }
 
 size_t JoinEstimateExactLimit(bool spilled) {
@@ -1089,12 +1078,17 @@ void BuildJoinKeyFrequencyMaps(const Relation& right,
           std::clamp(static_cast<double>(kCorrelatedHashMapTarget) /
                          static_cast<double>(total),
                      1.0 / 256.0, 1.0);
-      constexpr double kMaxU64D =
-          static_cast<double>(std::numeric_limits<uint64_t>::max());
+      constexpr uint64_t kMaxSafeThreshold =
+          std::numeric_limits<uint64_t>::max() - 1024ULL;
       maps->correlated_hash = true;
-      maps->hash_threshold = static_cast<uint64_t>(target_rate * kMaxU64D);
+      maps->hash_threshold =
+          target_rate >= 1.0
+              ? std::numeric_limits<uint64_t>::max()
+              : static_cast<uint64_t>(target_rate *
+                                      static_cast<double>(kMaxSafeThreshold));
       maps->hash_sample_rate =
-          static_cast<double>(maps->hash_threshold) / kMaxU64D;
+          static_cast<double>(maps->hash_threshold) /
+          static_cast<double>(std::numeric_limits<uint64_t>::max());
       maps->build_stride = 1;
       reserve_entries =
           kCorrelatedHashMapTarget + (kCorrelatedHashMapTarget / 4);
@@ -1778,10 +1772,7 @@ size_t EstimateJoinRowsCached(
 
 namespace {
 uint64_t MixPartitionHash(uint64_t h, uint64_t salt) {
-  uint64_t z = h ^ salt;
-  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-  return z ^ (z >> 31);
+  return SplitMix64Finalizer(h ^ salt);
 }
 }  // namespace
 
@@ -1939,8 +1930,7 @@ StatusOr<Relation> HybridHashJoin(
     const size_t part = right_partition(row, partitions, 0);
     const size_t bytes = EstimateRowBytes(row);
     if (part == 0 && (resident_charge.Bytes() + bytes) <= resident_cap &&
-        budget.CanReserve(bytes)) {
-      resident_charge.Add(bytes);
+        resident_charge.TryAdd(bytes)) {
       resident_right.push_back(row);
       if (right_join) {
         resident_matched.push_back(0);
@@ -2253,7 +2243,16 @@ StatusOr<Relation> HybridHashJoin(
             chunk_charge.Bytes() + row_bytes > chunk_budget) {
           break;
         }
-        chunk_charge.Add(row_bytes);
+        if (!chunk_charge.TryAdd(row_bytes)) {
+          if (!chunk_rows.empty()) {
+            break;
+          }
+          // Admit a single oversized row per slice so tight-budget joins still
+          // make forward progress.
+          chunk_rows.push_back(std::move(pending_row));
+          RETURN_IF_FAIL(r_reader.Next(&pending_row, &has_pending));
+          break;
+        }
         chunk_rows.push_back(std::move(pending_row));
         RETURN_IF_FAIL(r_reader.Next(&pending_row, &has_pending));
       }
@@ -2432,31 +2431,43 @@ bool ShouldHybridJoin(const Relation& left, const Relation& right) {
   if (left.HasSpill() || right.HasSpill()) {
     return true;
   }
-  // Rough hash-table estimate: keys + pointers for the build (right) side.
-  size_t estimate = 0;
-  if (right.HasColumnarOnly()) {
-    estimate =
-        right.columnar->total_rows * (right.schema.ColumnCount() * 8 + 64);
-  } else if (right.HasSharedRowsOnly()) {
-    const size_t n = right.shared_rows->rows.size();
-    if (right.shared_rows->reserved_bytes >= n * 16) {
-      estimate = right.shared_rows->reserved_bytes + (n * 64);
-    } else {
-      for (const Row& row : right.shared_rows->rows) {
-        estimate += EstimateRowBytes(row) + 64;
+  auto resident_bytes = [](const Relation& rel) -> size_t {
+    if (rel.HasColumnarOnly()) {
+      return rel.columnar->total_rows * (rel.schema.ColumnCount() * 8 + 64);
+    }
+    if (rel.HasSharedRowsOnly()) {
+      if (rel.shared_rows->reserved_bytes >=
+          rel.shared_rows->rows.size() * 16) {
+        return rel.shared_rows->reserved_bytes;
       }
+      size_t bytes = 0;
+      for (const Row& row : rel.shared_rows->rows) {
+        bytes += EstimateRowBytes(row);
+      }
+      return bytes;
     }
-  } else if (right.ChargedBytes() >= right.rows.size() * 16) {
-    // AddRow already maintains the per-row byte total; avoid re-walking every
-    // cell of the build side for each join.  Relations whose rows were
-    // assigned directly have no (or an implausibly small) charge and take the
-    // exact scan below.
-    estimate = right.ChargedBytes() + (right.rows.size() * 64);
-  } else {
-    for (const Row& row : right.rows) {
-      estimate += EstimateRowBytes(row) + 64;
+    if (rel.ChargedBytes() >= rel.rows.size() * 16) {
+      // AddRow already maintains the per-row byte total; avoid re-walking every
+      // cell for each join. Relations whose rows were assigned directly have
+      // no (or an implausibly small) charge and take the exact scan below.
+      return rel.ChargedBytes();
     }
-  }
+    size_t bytes = 0;
+    for (const Row& row : rel.rows) {
+      bytes += EstimateRowBytes(row);
+    }
+    return bytes;
+  };
+  // Rough hash-table estimate: resident probe side + keys/pointers for the
+  // build (right) side.
+  const size_t left_bytes = resident_bytes(left);
+  const size_t right_bytes = resident_bytes(right);
+  const size_t right_ht_overhead = right.TotalRows() * 64;
+  size_t estimate = right_bytes > SIZE_MAX - right_ht_overhead
+                        ? SIZE_MAX
+                        : right_bytes + right_ht_overhead;
+  estimate =
+      left_bytes > SIZE_MAX - estimate ? SIZE_MAX : left_bytes + estimate;
   return PreferHybridHashJoin(estimate);
 }
 

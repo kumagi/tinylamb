@@ -43,7 +43,8 @@ struct SplitJoinOptions {
   size_t degree_threshold{0};
 };
 
-// Returns false when TINYLAMB_DISABLE_SPLIT_JOIN is set to a truthy value.
+// Opt-in gate: returns true only when TINYLAMB_ENABLE_SPLIT_JOIN is set to a
+// truthy value and TINYLAMB_DISABLE_SPLIT_JOIN is not set to a truthy value.
 [[nodiscard]] bool IsSplitJoinEnabled();
 
 // Opt-in gate: returns true only when TINYLAMB_ENABLE_PER_SPLIT_PLAN is set to

@@ -36,7 +36,8 @@ TEST_F(RelationalRegressionTest, FusedJoinKeepsMixedNumericCaseBranches) {
       "FROM CaseFact f JOIN CaseDim d ON f.k=d.k";
   EXPECT_EQ(RelationalRun(*rs_, sql),
             std::vector<Row>({Row({Value(6.0), Value(24.0)})}));
-  EXPECT_NE(ExplainAnalyze(*rs_, sql).find("grouped_join_fusions=1"),
+  EXPECT_NE(ExplainAnalyze(*rs_, sql, /*force_relational=*/true)
+                .find("grouped_join_fusions=1"),
             std::string::npos);
 }
 
@@ -59,7 +60,8 @@ TEST_F(RelationalRegressionTest, WideFusedAggregatesKeepNullsAndDuplicateKeys) {
                       Value(2), Value(2), Value(1), Value(24.0)}),
                  Row({Value("b"), Value(1), Value(0), Value(), Value(),
                       Value(0), Value(0), Value(1), Value()})}));
-  EXPECT_NE(ExplainAnalyze(*rs_, sql).find("grouped_join_fusions=1"),
+  EXPECT_NE(ExplainAnalyze(*rs_, sql, /*force_relational=*/true)
+                .find("grouped_join_fusions=1"),
             std::string::npos);
 }
 
@@ -82,7 +84,8 @@ TEST_F(RelationalRegressionTest, FusedDirectEmissionKeepsRawCellsAndErrors) {
                                    Value(0), Value(1), Value(), Value(17)}),
                               Row({Value(3), Value(), Value(), Value(),
                                    Value(0), Value(1), Value(), Value(17)})}));
-  EXPECT_NE(ExplainAnalyze(*rs_, sql).find("grouped_join_fusions=1"),
+  EXPECT_NE(ExplainAnalyze(*rs_, sql, /*force_relational=*/true)
+                .find("grouped_join_fusions=1"),
             std::string::npos);
   RelationalRun(*rs_, "INSERT INTO EmitFact VALUES (1,9223372036854775807,1)");
   auto context = rs_->BeginContext();
@@ -115,7 +118,8 @@ TEST_F(RelationalRegressionTest, FusedIntegerCaseRangesKeepNullAndOverflow) {
                                    Value(0), Value(2), Value(10)}),
                               Row({Value("b"), Value(0), Value(0), Value(0),
                                    Value(0), Value(0), Value(1)})}));
-  EXPECT_NE(ExplainAnalyze(*rs_, sql).find("grouped_join_fusions=1"),
+  EXPECT_NE(ExplainAnalyze(*rs_, sql, /*force_relational=*/true)
+                .find("grouped_join_fusions=1"),
             std::string::npos);
   RelationalRun(*rs_,
                 "INSERT INTO RangeFact VALUES (2,9223372036854775807,-1)");
@@ -273,7 +277,8 @@ TEST_F(RelationalRegressionTest, DeferredFilteredPkKeepsNullsAndSnapshots) {
       Row({Value("a"), Value(2001), Value(10000), Value(10000)}),
       Row({Value("b"), Value(), Value(20000), Value(20000)})};
   EXPECT_EQ(RelationalRun(*rs_, sql), expected);
-  EXPECT_NE(ExplainAnalyze(*rs_, sql).find("grouped_join_fusions=1"),
+  EXPECT_NE(ExplainAnalyze(*rs_, sql, /*force_relational=*/true)
+                .find("grouped_join_fusions=1"),
             std::string::npos);
   for (const size_t workers : {size_t{1}, size_t{2}}) {
     std::atomic<size_t> active{0};
@@ -408,14 +413,15 @@ TEST_F(RelationalRegressionTest,
       Row({Value(0), Value(12), Value(20), Value(3), Value(2)}),
       Row({Value(3), Value(), Value(), Value(1), Value(0)})};
   EXPECT_EQ(RelationalRun(*rs_, sql), expected);
-  const auto profile = ExplainAnalyze(*rs_, sql);
+  const auto profile = ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
   EXPECT_NE(profile.find("streamed_grouped_joins=1"), std::string::npos)
       << profile;
   EXPECT_NE(profile.find("relation_spills=0"), std::string::npos) << profile;
   const std::string no_groups =
       "SELECT d.g AS g, COUNT(*) AS n FROM StreamDim d "
       "JOIN StreamFact f ON f.k=d.k WHERE d.g<0 GROUP BY d.g";
-  const auto empty_profile = ExplainAnalyze(*rs_, no_groups);
+  const auto empty_profile =
+      ExplainAnalyze(*rs_, no_groups, /*force_relational=*/true);
   EXPECT_NE(empty_profile.find("streamed_grouped_joins=1"), std::string::npos)
       << empty_profile;
   EXPECT_TRUE(RelationalRun(*rs_, no_groups).empty());
@@ -458,7 +464,8 @@ TEST_F(RelationalRegressionTest,
   } restore;
   QueryMemoryBudget::Global().ResetForTest(128);
   EXPECT_EQ(RelationalRun(*rs_, sql), fresh);
-  EXPECT_NE(ExplainAnalyze(*rs_, sql).find("streamed_grouped_joins=0"),
+  EXPECT_NE(ExplainAnalyze(*rs_, sql, /*force_relational=*/true)
+                .find("streamed_grouped_joins=0"),
             std::string::npos);
   EXPECT_EQ(QueryMemoryBudget::Global().Used(), 0U);
 }
@@ -852,7 +859,7 @@ TEST_F(RelationalRegressionTest,
   EXPECT_EQ(RelationalRun(*rs_, query),
             std::vector<Row>(
                 {Row({Value(1), Value(expected_count), Value(expected_sum)})}));
-  const auto profile = ExplainAnalyze(*rs_, query);
+  const auto profile = ExplainAnalyze(*rs_, query, /*force_relational=*/true);
   const std::string field = "scan_output_rows=";
   const size_t position = profile.find(field);
   ASSERT_NE(position, std::string::npos) << profile;
@@ -873,7 +880,8 @@ TEST_F(RelationalRegressionTest,
     EXPECT_EQ(RelationalRun(*rs_, ordered_query),
               std::vector<Row>({Row({Value(1), Value(expected_count),
                                      Value(expected_sum), Value(0)})}));
-    const auto ordered_profile = ExplainAnalyze(*rs_, ordered_query);
+    const auto ordered_profile =
+        ExplainAnalyze(*rs_, ordered_query, /*force_relational=*/true);
     const size_t ordered_position = ordered_profile.find(field);
     ASSERT_NE(ordered_position, std::string::npos) << ordered_profile;
     const auto ordered_rows =
@@ -959,11 +967,12 @@ TEST_F(RelationalRegressionTest,
     // nonnegative frequency folding allocate a group table for each morsel.
     QueryMemoryBudget::Global().ResetForTest(size_t{512} * 1024);
     check(RelationalRun(*rs_, sql), false);
-    const auto profile = ExplainAnalyze(*rs_, sql);
+    const auto profile = ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
     EXPECT_NE(profile.find("streamed_grouped_joins=1"), std::string::npos)
         << profile;
   }
-  EXPECT_NE(ExplainAnalyze(*rs_, sql).find("streamed_grouped_joins=1"),
+  EXPECT_NE(ExplainAnalyze(*rs_, sql, /*force_relational=*/true)
+                .find("streamed_grouped_joins=1"),
             std::string::npos);
   auto old = rs_->BeginReadOnlyContext();
   SqlEngine engine(*rs_);

@@ -2,9 +2,7 @@
 
 Pure batch-driven execution via `virtual size_t NextBatch(DataChunk*,
 max_rows = kDefaultVectorSize = 1024) = 0` (`executor_base.hpp`;
-`Executor = shared_ptr<ExecutorBase>`), with `lstable::Fragment` WASM/native
-pushdown over `lstable::PaxChunk` (`FullScan::ExecuteLSTableFragment` /
-`LSTableStore::ExecuteFragment`). A non-virtual `bool Next(Row*, RowPosition*)`
+`Executor = shared_ptr<ExecutorBase>`). A non-virtual `bool Next(Row*, RowPosition*)`
 sink adapter on `ExecutorBase` buffers up to `kDefaultVectorSize` (1024) rows
 via `NextBatch(&row_buffer_, kDefaultVectorSize)` for outermost row-consumer
 boundaries only; internal operators pull batches exclusively via `NextBatch`.

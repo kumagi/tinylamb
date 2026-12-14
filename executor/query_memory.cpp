@@ -139,16 +139,6 @@ bool QueryMemoryBudget::TryReserve(size_t bytes) {
   }
 }
 
-void QueryMemoryBudget::ReserveForced(size_t bytes) {
-  if (bytes == 0) {
-    return;
-  }
-  used_.fetch_add(bytes, std::memory_order_acq_rel);
-  if (!test_isolated_.load(std::memory_order_acquire)) {
-    ProcessMemoryBudget::Global().ReserveForced(MemoryPoolKind::kQuery, bytes);
-  }
-}
-
 void QueryMemoryBudget::Release(size_t bytes) {
   if (bytes == 0) {
     return;
@@ -189,8 +179,7 @@ size_t EstimateValueBytes(const Value& value) {
 size_t EstimateRowBytes(const Row& row) { return EstimateRowBytesFast(row); }
 
 QueryMemoryCharge::QueryMemoryCharge(size_t bytes) {
-  if (bytes != 0) {
-    QueryMemoryBudget::Global().ReserveForced(bytes);
+  if (bytes != 0 && QueryMemoryBudget::Global().TryReserve(bytes)) {
     bytes_ = bytes;
   }
 }
@@ -212,18 +201,7 @@ QueryMemoryCharge& QueryMemoryCharge::operator=(
 
 QueryMemoryCharge::~QueryMemoryCharge() { ReleaseAll(); }
 
-void QueryMemoryCharge::Add(size_t bytes) {
-  if (bytes == 0) {
-    return;
-  }
-  const size_t headroom = std::numeric_limits<size_t>::max() - bytes_;
-  const size_t delta = std::min(bytes, headroom);
-  if (delta == 0) {
-    return;
-  }
-  QueryMemoryBudget::Global().ReserveForced(delta);
-  bytes_ += delta;
-}
+void QueryMemoryCharge::Add(size_t bytes) { (void)TryAdd(bytes); }
 
 bool QueryMemoryCharge::TryAdd(size_t bytes) {
   if (bytes == 0) {

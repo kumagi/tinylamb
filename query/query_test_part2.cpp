@@ -2034,7 +2034,7 @@ TEST_F(QueryTest, SqlEngineOuterNonRejectingFilterContract) {
   const std::vector<Row> right_strict =
       RunSql(ctx, *db_,
              "SELECT l.id, r.id, r.val FROM of_l l RIGHT JOIN of_r r "
-             "ON l.id = r.id WHERE l.id >= 0 ORDER BY r.id, l.id;");
+             "ON l.id = r.id WHERE l.id >= 0 ORDER BY r.id, l.id, r.val;");
   EXPECT_EQ(
       right_strict,
       (std::vector<Row>{
@@ -2049,7 +2049,7 @@ TEST_F(QueryTest, SqlEngineOuterNonRejectingFilterContract) {
       RunSql(ctx, *db_,
              "SELECT l.id, r.id, r.val FROM of_l l FULL JOIN of_r r "
              "ON l.id = r.id WHERE l.id >= 0 AND r.val >= 0 "
-             "ORDER BY l.id, r.id;");
+             "ORDER BY l.id, r.id, r.val;");
   EXPECT_EQ(
       full_strict,
       (std::vector<Row>{

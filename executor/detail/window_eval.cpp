@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/hash.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/extended_float.hpp"
 #include "common/platform/int128_conversion.hpp"
@@ -91,16 +92,41 @@ size_t WindowPartitionKeyHash(const std::vector<Value>& key) {
   uint64_t hash = 0x9e3779b97f4a7c15ULL;
   // EqualUnderCollation folds BOTH sides when either operand is CI, and
   // ignores collation tags when comparing binary vs untagged strings. Hash
-  // every non-interval VARCHAR with HashFoldedForCollation directly so equal
-  // tuples always land in the same bucket.
+  // every non-interval VARCHAR (including nested STRUCT/ARRAY fields) with
+  // HashWindowValue so equal tuples always land in the same bucket.
   for (const Value& value : key) {
-    const uint64_t h = (value.type == ValueType::kVarChar && !value.IsNull() &&
-                        !value.IsInterval())
-                           ? HashFoldedForCollation(value.value.varchar_value)
-                           : static_cast<uint64_t>(std::hash<Value>()(value));
-    hash ^= h + 0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2);
+    hash = HashCombine64(hash, HashWindowValue(value));
   }
   return static_cast<size_t>(hash);
+}
+
+const std::vector<Expression>* FindSharedPartitionKey(
+    std::span<const WindowFunctionCallExpression* const> calls) {
+  const std::vector<Expression>* shared = nullptr;
+  for (const WindowFunctionCallExpression* call : calls) {
+    if (call == nullptr) {
+      return nullptr;
+    }
+    const std::vector<Expression>& partition_by = call->partition_by;
+    if (shared == nullptr) {
+      shared = &partition_by;
+      continue;
+    }
+    if (partition_by.size() != shared->size()) {
+      return nullptr;
+    }
+    for (size_t i = 0; i < partition_by.size(); ++i) {
+      const std::string left = partition_by[i] == nullptr
+                                   ? std::string()
+                                   : partition_by[i]->ToString();
+      const std::string right =
+          (*shared)[i] == nullptr ? std::string() : (*shared)[i]->ToString();
+      if (left != right) {
+        return nullptr;
+      }
+    }
+  }
+  return shared;
 }
 
 namespace {
@@ -1687,22 +1713,38 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
     }
     if (fn == "AVG") {
       // AVG mirrors AggregateAccumulator: NUMERIC accumulates exactly via
-      // Numeric128 unless a DOUBLE is present; INT64/DOUBLE sums through a
-      // double intermediate with tag-respecting casts (never an overflow
-      // error).
-      double total = 0.0;
+      // Numeric128 unless a DOUBLE is present; INT64 accumulates exactly via
+      // Int128 unless widened by DOUBLE/NUMERIC; DOUBLE uses Neumaier
+      // compensated summation.
+      NeumaierSum double_acc;
+      platform::Int128 int128_total = 0;
       Numeric128 numeric_total = Numeric128::Zero(0);
       bool total_is_double = false;
       bool total_is_numeric = false;
+      bool all_int = true;
       size_t seen = 0;
       for (const Value& value : non_null) {
         if (value.type == ValueType::kNumeric) {
-          if (total_is_double || (seen > 0 && !total_is_numeric)) {
-            total += value.value.numeric_value.ToDouble();
-            total_is_double = true;
+          if (total_is_double) {
+            double_acc.Add(value.value.numeric_value.ToDouble());
+          } else if (all_int && seen > 0) {
+            StatusOr<Numeric128> prior = WindowInt128ToNumeric(int128_total);
+            if (prior.HasValue()) {
+              ASSIGN_OR_RETURN(
+                  Numeric128, updated,
+                  Numeric128::Add(prior.Value(), value.value.numeric_value));
+              numeric_total = updated;
+              total_is_numeric = true;
+            } else {
+              double_acc.Add(static_cast<double>(int128_total));
+              double_acc.Add(value.value.numeric_value.ToDouble());
+              total_is_double = true;
+            }
+            all_int = false;
           } else if (!total_is_numeric) {
             numeric_total = value.value.numeric_value;
             total_is_numeric = true;
+            all_int = false;
           } else {
             ASSIGN_OR_RETURN(
                 Numeric128, updated,
@@ -1711,11 +1753,19 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
           }
         } else if (value.type == ValueType::kDouble) {
           if (total_is_numeric) {
-            total += numeric_total.ToDouble();
+            double_acc.Add(numeric_total.ToDouble());
             numeric_total = Numeric128::Zero(0);
             total_is_numeric = false;
+          } else if (all_int && seen > 0) {
+            const double hi_val = static_cast<double>(int128_total);
+            const double lo_val = static_cast<double>(
+                static_cast<platform::ExtendedFloat>(int128_total) -
+                static_cast<platform::ExtendedFloat>(hi_val));
+            double_acc.sum = hi_val;
+            double_acc.comp = lo_val;
           }
-          total += value.value.double_value;
+          all_int = false;
+          double_acc.Add(value.value.double_value);
           total_is_double = true;
         } else if (total_is_numeric) {
           const Numeric128 input_num =
@@ -1726,11 +1776,17 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
           ASSIGN_OR_RETURN(Numeric128, updated,
                            Numeric128::Add(numeric_total, input_num));
           numeric_total = updated;
+        } else if (all_int) {
+          int128_total +=
+              value.IsUnsigned()
+                  ? static_cast<platform::Int128>(
+                        static_cast<uint64_t>(value.value.int_value))
+                  : static_cast<platform::Int128>(value.value.int_value);
         } else {
-          total += value.IsUnsigned()
-                       ? static_cast<double>(
-                             static_cast<uint64_t>(value.value.int_value))
-                       : static_cast<double>(value.value.int_value);
+          double_acc.Add(value.IsUnsigned()
+                             ? static_cast<double>(
+                                   static_cast<uint64_t>(value.value.int_value))
+                             : static_cast<double>(value.value.int_value));
         }
         ++seen;
       }
@@ -1742,16 +1798,20 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
                                    static_cast<int64_t>(non_null.size()), 0)));
         return Value::Numeric(avg);
       }
-      return Value(total / static_cast<double>(non_null.size()));
+      if (all_int) {
+        return Value(FinalizeWindowInt128Avg(
+            int128_total, static_cast<int64_t>(non_null.size())));
+      }
+      return Value(double_acc.Result() / static_cast<double>(non_null.size()));
     }
-    // SUM mirrors AggregateAccumulator: doubles keep a separate running
+    // SUM mirrors AggregateAccumulator: doubles keep a compensated running
     // total, NUMERIC accumulates exactly via Numeric128 unless a DOUBLE is
     // present, and integer inputs stay exact in the signed or uint64 domain;
     // any UINT64 input switches the integer total to an exact Int128
     // accumulation bounded to the uint64 range and the result carries the
     // UINT64 tag. A plain signed wrap would make SUM(u) OVER () disagree
     // with SUM(u) over the same rows in the same statement.
-    double double_total = 0.0;
+    NeumaierSum double_acc;
     Numeric128 numeric_total = Numeric128::Zero(0);
     uint64_t uint_total = 0;
     int64_t int_total = 0;
@@ -1762,7 +1822,7 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
     for (const Value& value : non_null) {
       if (value.type == ValueType::kNumeric) {
         if (saw_double) {
-          double_total += value.value.numeric_value.ToDouble();
+          double_acc.Add(value.value.numeric_value.ToDouble());
         } else {
           if (!total_is_numeric) {
             if (seen > 0) {
@@ -1782,12 +1842,12 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
         }
       } else if (value.type == ValueType::kDouble) {
         if (total_is_numeric) {
-          double_total += numeric_total.ToDouble();
+          double_acc.Add(numeric_total.ToDouble());
           numeric_total = Numeric128::Zero(0);
           total_is_numeric = false;
         }
         saw_double = true;
-        double_total += value.value.double_value;
+        double_acc.Add(value.value.double_value);
       } else if (total_is_numeric) {
         const Numeric128 input_num =
             value.IsUnsigned()
@@ -1829,9 +1889,9 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
                  ? Value(static_cast<int64_t>(uint_total)).WithUnsigned()
                  : Value(int_total);
     }
-    return Value(double_total + (sum_is_uint64
-                                     ? static_cast<double>(uint_total)
-                                     : static_cast<double>(int_total)));
+    double_acc.Add(sum_is_uint64 ? static_cast<double>(uint_total)
+                                 : static_cast<double>(int_total));
+    return Value(double_acc.Result());
   }
   if (fn == "MIN" || fn == "MAX") {
     for (const Value& value : non_null) {
@@ -1899,6 +1959,7 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
             element_type = "DATE";
             break;
           default:
+            element_type = std::string(ElementSqlTypeName(col.Type()));
             break;
         }
       }
@@ -2425,7 +2486,8 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
     for (size_t pos = 0; pos < width; ++pos) {
       bool any_double = false;
       int64_t int_sum = 0;
-      double double_sum = 0.0;
+      platform::Int128 avg_int128 = 0;
+      NeumaierSum double_acc;
       int64_t seen = 0;
       for (const Value& value : non_null) {
         if (value.IsNull() || !value.IsArray()) {
@@ -2439,22 +2501,24 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
         ++seen;
         if (element.type == ValueType::kDouble) {
           any_double = true;
-          double_sum += element.value.double_value;
+          double_acc.Add(element.value.double_value);
         } else if (element.type == ValueType::kInt64 ||
                    element.type == ValueType::kDate) {
-          // Same contract as the grouped accumulator: an INT64 lane raises
-          // on overflow for SUM until a DOUBLE sibling widens it (AVG always
-          // finishes in double, so it spills the addend instead).
-          int64_t updated = 0;
-          if (__builtin_add_overflow(int_sum, element.value.int_value,
-                                     &updated)) {
-            if (!is_avg && !any_double) {
-              return StatusError(StatusCode::kIsInfinity,
-                                 "integer overflow in ELEMENTWISE_SUM");
-            }
-            double_sum += static_cast<double>(element.value.int_value);
+          if (is_avg) {
+            avg_int128 +=
+                static_cast<platform::Int128>(element.value.int_value);
           } else {
-            int_sum = updated;
+            int64_t updated = 0;
+            if (__builtin_add_overflow(int_sum, element.value.int_value,
+                                       &updated)) {
+              if (!any_double) {
+                return StatusError(StatusCode::kIsInfinity,
+                                   "integer overflow in ELEMENTWISE_SUM");
+              }
+              double_acc.Add(static_cast<double>(element.value.int_value));
+            } else {
+              int_sum = updated;
+            }
           }
         } else {
           // VARCHAR/ARRAY/other payloads have no int_value to sum; reading
@@ -2469,14 +2533,16 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
         continue;
       }
       if (is_avg) {
-        out.emplace_back(
-            (double_sum +
-             static_cast<double>(int_sum)) /  // NOLINT(modernize-use-emplace)
-            static_cast<double>(seen));
+        if (!any_double) {
+          out.emplace_back(FinalizeWindowInt128Avg(avg_int128, seen));
+        } else {
+          const double hi_val = static_cast<double>(avg_int128);
+          double_acc.Add(hi_val);
+          out.emplace_back(double_acc.Result() / static_cast<double>(seen));
+        }
       } else if (any_double) {
-        out.emplace_back(
-            double_sum +
-            static_cast<double>(int_sum));  // NOLINT(modernize-use-emplace)
+        double_acc.Add(static_cast<double>(int_sum));
+        out.emplace_back(double_acc.Result());
       } else {
         out.emplace_back(Value(int_sum));  // NOLINT(modernize-use-emplace)
       }
@@ -2664,7 +2730,7 @@ StatusOr<WindowOrderLayout> BuildWindowOrderLayout(
   bool saw_partition_key = false;
   if (prove_integer_partition || need_order_scan) {
     const size_t prove_workers =
-        rows.size() >= 16384 ? ParallelWorkerCount(rows.size() / 4096) : 1;
+        rows.size() >= 4096 ? ParallelWorkerCount(rows.size() / 2048) : 1;
     if (prove_workers > 1) {
       struct ProveState {
         bool int_part{false};
@@ -2848,12 +2914,10 @@ StatusOr<WindowOrderLayout> BuildWindowOrderLayout(
       const Value& raw = rows[row][direct_partition_columns[idx]];
       const Collation col = partition_collations[idx];
       if (col != Collation::kNone || raw.Collation() != 0) {
-        const Value folded = ApplyKeyCollation(raw, col);
-        hash ^= std::hash<Value>{}(folded) + 0x9e3779b97f4a7c15ULL +
-                (hash << 6) + (hash >> 2);
+        hash =
+            HashCombine64(hash, HashWindowValue(ApplyKeyCollation(raw, col)));
       } else {
-        hash ^= std::hash<Value>{}(raw) + 0x9e3779b97f4a7c15ULL + (hash << 6) +
-                (hash >> 2);
+        hash = HashCombine64(hash, HashWindowValue(raw));
       }
     }
     return static_cast<size_t>(hash);
@@ -2883,8 +2947,8 @@ StatusOr<WindowOrderLayout> BuildWindowOrderLayout(
   std::optional<size_t> null_partition;
   const auto partition_started = std::chrono::steady_clock::now();
   const size_t part_workers =
-      rows.size() >= 16384 && (integer_partition || direct_partition)
-          ? ParallelWorkerCount(rows.size() / 4096)
+      rows.size() >= 4096 && (integer_partition || direct_partition)
+          ? ParallelWorkerCount(rows.size() / 2048)
           : 1;
   std::vector<uint32_t> dense_partition;
   if (use_dense_partition && part_workers <= 1) {
@@ -2934,16 +2998,15 @@ StatusOr<WindowOrderLayout> BuildWindowOrderLayout(
           const size_t b =
               value.IsNull()
                   ? 0
-                  : static_cast<size_t>(
-                        (static_cast<uint64_t>(value.value.int_value) *
-                         0x9e3779b97f4a7c15ULL) >>
-                        58);
+                  : static_cast<size_t>(SplitMix64(static_cast<uint64_t>(
+                                            value.value.int_value)) >>
+                                        58);
           buckets[b].push_back(i);
         }
       } else {
         for (size_t i = begin; i < end; ++i) {
-          const uint64_t h = static_cast<uint64_t>(hash_direct_partition(i)) *
-                             0x9e3779b97f4a7c15ULL;
+          const uint64_t h =
+              SplitMix64(static_cast<uint64_t>(hash_direct_partition(i)));
           buckets[static_cast<size_t>(h >> 58)].push_back(i);
         }
       }
@@ -2972,6 +3035,14 @@ StatusOr<WindowOrderLayout> BuildWindowOrderLayout(
                   1
             : 0;
     RETURN_IF_FAIL(RunParallelTasks(part_workers, [&](size_t w) {
+      std::vector<LocalBucketGroup> local_groups;
+      std::vector<uint32_t> elem_group;
+      std::vector<uint32_t> slot_of(
+          use_dense_partition ? dense_bucket_slots : 0, UINT32_MAX);
+      FlatIntKeyMap<uint32_t> local_int_groups;
+      std::unordered_map<size_t, uint32_t, decltype(hash_direct_partition),
+                         decltype(equal_direct_partition)>
+          local_direct(0, hash_direct_partition, equal_direct_partition);
       for (size_t b = w; b < kPartitionBuckets; b += part_workers) {
         size_t total_b = 0;
         for (size_t tw = 0; tw < part_workers; ++tw) {
@@ -2980,8 +3051,8 @@ StatusOr<WindowOrderLayout> BuildWindowOrderLayout(
         if (total_b == 0) {
           continue;
         }
-        std::vector<LocalBucketGroup> local_groups;
-        std::vector<uint32_t> elem_group;
+        local_groups.clear();
+        elem_group.clear();
         elem_group.reserve(total_b);
         auto scatter_into_flat = [&](auto&& resolve_group) {
           for (size_t tw = 0; tw < part_workers; ++tw) {
@@ -3012,7 +3083,7 @@ StatusOr<WindowOrderLayout> BuildWindowOrderLayout(
           }
         };
         if (use_dense_partition) {
-          std::vector<uint32_t> slot_of(dense_bucket_slots, UINT32_MAX);
+          std::fill(slot_of.begin(), slot_of.end(), UINT32_MAX);
           uint32_t null_slot = UINT32_MAX;
           scatter_into_flat([&](size_t i) -> uint32_t {
             const auto& value = rows[i][integer_column];
@@ -3035,7 +3106,7 @@ StatusOr<WindowOrderLayout> BuildWindowOrderLayout(
             return slot;
           });
         } else if (integer_partition) {
-          FlatIntKeyMap<uint32_t> local_int_groups;
+          local_int_groups.Clear();
           uint32_t local_null = UINT32_MAX;
           scatter_into_flat([&](size_t i) -> uint32_t {
             const auto& value = rows[i][integer_column];
@@ -3056,9 +3127,7 @@ StatusOr<WindowOrderLayout> BuildWindowOrderLayout(
             return *slot;
           });
         } else {
-          std::unordered_map<size_t, uint32_t, decltype(hash_direct_partition),
-                             decltype(equal_direct_partition)>
-              local_direct(0, hash_direct_partition, equal_direct_partition);
+          local_direct.clear();
           scatter_into_flat([&](size_t i) -> uint32_t {
             const auto [entry, inserted] = local_direct.try_emplace(
                 i, static_cast<uint32_t>(local_groups.size()));
@@ -3149,7 +3218,7 @@ StatusOr<WindowOrderLayout> BuildWindowOrderLayout(
       layout.partitions[entry->second].ordered.push_back(i);
     }
   }
-  if (::tinylamb::platform::GetEnv("TINYLAMB_GROUP_PHASES") != nullptr &&
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_GROUP_PHASES") &&
       rows.size() >= 100000) {
     const double ms = std::chrono::duration<double, std::milli>(
                           std::chrono::steady_clock::now() - partition_started)
@@ -3174,7 +3243,7 @@ StatusOr<WindowOrderLayout> BuildWindowOrderLayout(
       numeric_nulls.resize(rows.size());
       constexpr uint64_t sign = uint64_t{1} << 63;
       const size_t encode_workers =
-          rows.size() >= 16384 ? ParallelWorkerCount(rows.size() / 4096) : 1;
+          rows.size() >= 4096 ? ParallelWorkerCount(rows.size() / 2048) : 1;
       auto encode_range = [&](size_t begin, size_t end, bool* has_null_out) {
         bool local_null = false;
         if (integer_order) {
@@ -3237,8 +3306,11 @@ StatusOr<WindowOrderLayout> BuildWindowOrderLayout(
     };
     const bool ascending = window.order_by[0].ascending;
     const bool nulls_first = window.order_by[0].nulls_first.value_or(ascending);
-    const size_t workers =
-        rows.size() < 16384 ? 1 : ParallelWorkerCount(layout.partitions.size());
+    const size_t workers = (rows.size() < 1024 || layout.partitions.size() <= 1)
+                               ? 1
+                               : ParallelWorkerCount(std::min(
+                                     layout.partitions.size(),
+                                     std::max<size_t>(2, rows.size() / 1024)));
     alignas(64) std::atomic<size_t> next_p{0};
     RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t /*worker*/) {
       std::vector<NumericSortItem> items;
@@ -3401,36 +3473,50 @@ StatusOr<WindowOrderLayout> BuildWindowOrderLayout(
       const bool ascending = window.order_by[0].ascending;
       const bool nulls_first =
           window.order_by[0].nulls_first.value_or(ascending);
-      std::stable_sort(ordered.begin(), ordered.end(), [&](size_t a, size_t b) {
+      std::sort(ordered.begin(), ordered.end(), [&](size_t a, size_t b) {
         const auto& lhs = rows[a][slot];
         const auto& rhs = rows[b][slot];
         if (lhs.IsNull() || rhs.IsNull()) {
-          return lhs.IsNull() != rhs.IsNull() && (lhs.IsNull() == nulls_first);
+          if (lhs.IsNull() != rhs.IsNull()) {
+            return lhs.IsNull() == nulls_first;
+          }
+          return a < b;
         }
         const double l = lhs.value.double_value;
         const double r = rhs.value.double_value;
         if (std::isnan(l) || std::isnan(r)) {
-          return std::isnan(l) != std::isnan(r) &&
-                 (ascending ? std::isnan(l) : std::isnan(r));
+          if (std::isnan(l) != std::isnan(r)) {
+            return ascending ? std::isnan(l) : std::isnan(r);
+          }
+          return a < b;
         }
-        return ascending ? l < r : l > r;
+        if (l != r) {
+          return ascending ? l < r : l > r;
+        }
+        return a < b;
       });
     } else if (integer_order) {
       const auto slot = *integer_order_slot;
       const bool ascending = window.order_by[0].ascending;
       const bool nulls_first =
           window.order_by[0].nulls_first.value_or(ascending);
-      std::stable_sort(ordered.begin(), ordered.end(), [&](size_t a, size_t b) {
+      std::sort(ordered.begin(), ordered.end(), [&](size_t a, size_t b) {
         const auto& lhs = rows[a][slot];
         const auto& rhs = rows[b][slot];
         if (lhs.IsNull() || rhs.IsNull()) {
-          return lhs.IsNull() != rhs.IsNull() && (lhs.IsNull() == nulls_first);
+          if (lhs.IsNull() != rhs.IsNull()) {
+            return lhs.IsNull() == nulls_first;
+          }
+          return a < b;
         }
-        return ascending ? lhs.value.int_value < rhs.value.int_value
-                         : lhs.value.int_value > rhs.value.int_value;
+        if (lhs.value.int_value != rhs.value.int_value) {
+          return ascending ? lhs.value.int_value < rhs.value.int_value
+                           : lhs.value.int_value > rhs.value.int_value;
+        }
+        return a < b;
       });
     } else if (direct_order) {
-      std::stable_sort(ordered.begin(), ordered.end(), [&](size_t a, size_t b) {
+      std::sort(ordered.begin(), ordered.end(), [&](size_t a, size_t b) {
         for (size_t t = 0; t < order_offsets.size(); ++t) {
           const auto& lhs = rows[a][*order_offsets[t]];
           const auto& rhs = rows[b][*order_offsets[t]];
@@ -3440,7 +3526,7 @@ StatusOr<WindowOrderLayout> BuildWindowOrderLayout(
           const auto& term = window.order_by[t];
           return WindowOrderLess(lhs, rhs, term);
         }
-        return false;
+        return a < b;
       });
     }
   };
@@ -3507,12 +3593,14 @@ StatusOr<WindowOrderLayout> BuildWindowOrderLayout(
       }
     };
     const size_t general_workers =
-        rows.size() >= 16384 && layout.partitions.size() > 1
-            ? ParallelWorkerCount(layout.partitions.size())
+        (rows.size() >= 1024 && layout.partitions.size() > 1)
+            ? ParallelWorkerCount(
+                  std::min(layout.partitions.size(),
+                           std::max<size_t>(2, rows.size() / 1024)))
             : 1;
     const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
     if (general_workers > 1) {
-      std::atomic<bool> timed_out{false};
+      alignas(64) std::atomic<bool> timed_out{false};
       alignas(64) std::atomic<size_t> next_p{0};
       RETURN_IF_FAIL(RunParallelTasks(general_workers, [&](size_t /*worker*/) {
         Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
@@ -3741,7 +3829,7 @@ StatusOr<bool> ComputeDoublePrefix(const std::vector<Row>& rows, size_t slot,
                                    const std::vector<size_t>& peer_end,
                                    PrefixFrameMode mode, EmitFn&& emit) {
   if constexpr (kOp == PrefixOp::kSum || kOp == PrefixOp::kAvg) {
-    double total = 0.0;
+    NeumaierSum total;
     int64_t count = 0;
     auto advance = [&](size_t row_idx, size_t /*next_k*/, Status* /*err*/) {
       const Value& v = rows[row_idx][slot];
@@ -3753,7 +3841,7 @@ StatusOr<bool> ComputeDoublePrefix(const std::vector<Row>& rows, size_t slot,
           return false;
         }
       }
-      total += v.value.double_value;
+      total.Add(v.value.double_value);
       ++count;
       return true;
     };
@@ -3762,9 +3850,9 @@ StatusOr<bool> ComputeDoublePrefix(const std::vector<Row>& rows, size_t slot,
         return Value();
       }
       if constexpr (kOp == PrefixOp::kAvg) {
-        return Value(total / static_cast<double>(count));
+        return Value(total.Result() / static_cast<double>(count));
       } else {
-        return Value(total);
+        return Value(total.Result());
       }
     };
     return RunPrefixFrameLoop(ordered, peer_end, mode, advance, result, emit);
@@ -3809,7 +3897,7 @@ StatusOr<bool> ComputeInt64Prefix(const std::string& fn,
                                   PrefixFrameMode mode, EmitFn&& emit) {
   if constexpr (kOp == PrefixOp::kSum || kOp == PrefixOp::kAvg) {
     int64_t total = 0;
-    double avg_total = 0.0;
+    platform::Int128 avg_total = 0;
     int64_t count = 0;
     const size_t m = ordered.size();
     auto advance = [&](size_t row_idx, size_t next_k, Status* err) {
@@ -3823,7 +3911,7 @@ StatusOr<bool> ComputeInt64Prefix(const std::string& fn,
         }
       }
       if constexpr (kOp == PrefixOp::kAvg) {
-        avg_total += static_cast<double>(v.value.int_value);
+        avg_total += static_cast<platform::Int128>(v.value.int_value);
       } else if (__builtin_add_overflow(total, v.value.int_value, &total)) {
         if constexpr (!kUniform) {
           for (size_t rem_k = next_k; rem_k < m; ++rem_k) {
@@ -3846,7 +3934,7 @@ StatusOr<bool> ComputeInt64Prefix(const std::string& fn,
         return Value();
       }
       if constexpr (kOp == PrefixOp::kAvg) {
-        return Value(avg_total / static_cast<double>(count));
+        return Value(FinalizeWindowInt128Avg(avg_total, count));
       } else {
         return Value(total);
       }
@@ -3958,7 +4046,8 @@ StatusOr<bool> TryComputeColumnPrefixImpl(
   size_t consumed = 0;
   int64_t count = 0;
   int64_t int_total = 0;
-  double double_total = 0;
+  platform::Int128 avg_int128 = 0;
+  NeumaierSum double_acc;
   bool has_best_double = false;
   bool best_double_nan = false;
   double best_double = 0.0;
@@ -3989,9 +4078,9 @@ StatusOr<bool> TryComputeColumnPrefixImpl(
       ++count;
       if (numeric) {
         if (numeric_type == ValueType::kDouble) {
-          double_total += value.value.double_value;
+          double_acc.Add(value.value.double_value);
         } else if (op == PrefixOp::kAvg) {
-          double_total += static_cast<double>(value.value.int_value);
+          avg_int128 += static_cast<platform::Int128>(value.value.int_value);
         } else if (__builtin_add_overflow(int_total, value.value.int_value,
                                           &int_total)) {
           while (consumed < m) {
@@ -4064,10 +4153,13 @@ StatusOr<bool> TryComputeColumnPrefixImpl(
       }
     } else if (count != 0) {
       if (op == PrefixOp::kAvg) {
-        emit(ordered[k], Value(double_total / static_cast<double>(count)));
+        emit(ordered[k],
+             numeric_type == ValueType::kDouble
+                 ? Value(double_acc.Result() / static_cast<double>(count))
+                 : Value(FinalizeWindowInt128Avg(avg_int128, count)));
       } else {
         emit(ordered[k], numeric_type == ValueType::kDouble
-                             ? Value(double_total)
+                             ? Value(double_acc.Result())
                              : Value(int_total));
       }
     } else {
@@ -4112,9 +4204,8 @@ static StatusOr<bool> TryComputeSlidingDistinctRows(
     const WindowFunctionCallExpression& window, const std::vector<Row>& rows,
     std::span<const size_t> ordered, const std::vector<size_t>& peer_end,
     const WindowRuntime& runtime, std::vector<Value>* out) {
-  const char* disable_env =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_WINDOW_DISTINCT_INVERSE");
-  if (disable_env != nullptr && disable_env[0] == '1') {
+  if (::tinylamb::platform::EnvTruthy(
+          "TINYLAMB_DISABLE_WINDOW_DISTINCT_INVERSE")) {
     return false;
   }
   const bool is_exclude_ties = window.exclusion == WindowFrameExclusion::kTies;
@@ -4495,10 +4586,7 @@ static StatusOr<bool> TryComputeNthNonNullFrame(
     std::span<const size_t> ordered, const WindowOrderValues& order_values,
     const std::vector<size_t>& peer_end, const std::vector<size_t>& group_ends,
     const WindowRuntime& runtime, std::vector<Value>* out) {
-  const char* disable_env =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_NTH_NON_NULL_FRAME");
-  if (disable_env != nullptr && disable_env[0] != '\0' &&
-      disable_env[0] != '0') {
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_NTH_NON_NULL_FRAME")) {
     return false;
   }
   if (!window.ignore_nulls || window.where_filter ||
@@ -4912,10 +5000,8 @@ static StatusOr<bool> TryComputeRangeDistinctIndex(
     std::span<const size_t> ordered, const WindowOrderValues& order_values,
     const std::vector<size_t>& peer_end, const std::vector<size_t>& group_ends,
     const WindowRuntime& runtime, std::vector<Value>* out) {
-  const char* disable_env =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RANGE_DISTINCT_INDEX");
-  if (disable_env != nullptr && disable_env[0] != '\0' &&
-      disable_env[0] != '0') {
+  if (::tinylamb::platform::EnvTruthy(
+          "TINYLAMB_DISABLE_RANGE_DISTINCT_INDEX")) {
     return false;
   }
   if (!window.distinct || window.function != "COUNT" ||
@@ -5286,8 +5372,9 @@ Status ComputeOneWindowImpl(TransactionContext& context,
   std::optional<size_t> prefix_slot;
   const bool prefix_eligible =
       IsPrefixWindowEligible(window, schema, &prefix_slot);
-  if (prefix_eligible && n >= 16384 && layout->partitions.size() > 1) {
-    const auto workers = ParallelWorkerCount(layout->partitions.size());
+  if (prefix_eligible && n >= 1024 && layout->partitions.size() > 1) {
+    const auto workers = ParallelWorkerCount(
+        std::min(layout->partitions.size(), std::max<size_t>(2, n / 1024)));
     if (workers > 1) {
       // Each partition owns disjoint output positions. This helper only reads
       // column values; contextual expressions stay on the serial evaluator.
@@ -5295,8 +5382,8 @@ Status ComputeOneWindowImpl(TransactionContext& context,
       // partition.
       std::vector<Status> errors(workers, Status::kSuccess);
       std::vector<size_t> error_partitions(workers, SIZE_MAX);
-      std::atomic<bool> unhandled{false};
-      std::atomic<bool> timed_out{false};
+      alignas(64) std::atomic<bool> unhandled{false};
+      alignas(64) std::atomic<bool> timed_out{false};
       const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
       alignas(64) std::atomic<size_t> next_p{0};
       RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
@@ -5357,6 +5444,9 @@ Status ComputeOneWindowImpl(TransactionContext& context,
 
     if (fn == "ROW_NUMBER") {
       for (size_t k = 0; k < m; ++k) {
+        if ((k & 4095U) == 0) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        }
         (*out)[ordered[k]] = Value(static_cast<int64_t>(k + 1));
       }
       continue;
@@ -5370,6 +5460,9 @@ Status ComputeOneWindowImpl(TransactionContext& context,
         ++dense;
         const auto rank = static_cast<int64_t>(k + 1);
         for (size_t p = k; p <= end; ++p) {
+          if ((p & 4095U) == 0) {
+            RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+          }
           if (fn == "RANK") {
             (*out)[ordered[p]] = Value(rank);
           } else if (fn == "DENSE_RANK") {
@@ -5413,8 +5506,14 @@ Status ComputeOneWindowImpl(TransactionContext& context,
       const int64_t extra = static_cast<int64_t>(m) % buckets;
       size_t cursor = 0;
       for (int64_t b = 0; b < buckets && cursor < m; ++b) {
+        if ((b & 4095) == 0) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        }
         const int64_t size = base + (b < extra ? 1 : 0);
         for (int64_t r = 0; r < size && cursor < m; ++r) {
+          if ((cursor & 4095U) == 0) {
+            RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+          }
           (*out)[ordered[cursor++]] = Value(b + 1);
         }
       }
@@ -5426,6 +5525,9 @@ Status ComputeOneWindowImpl(TransactionContext& context,
                            fn + " requires at least one argument");
       }
       for (size_t k = 0; k < m; ++k) {
+        if ((k & 4095U) == 0) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        }
         int64_t offset = 1;
         if (window.args.size() > 1) {
           ASSIGN_OR_RETURN(Value, offset_value,
@@ -5846,14 +5948,16 @@ struct CoEvalTask {
 struct CoEvalState {
   int64_t count{0};
   int64_t int_acc{0};
-  double dbl_acc{0.0};
+  platform::Int128 int128_acc{0};
+  NeumaierSum dbl_acc;
   bool has_best{false};
   bool best_nan{false};
 
   void Reset() {
     count = 0;
     int_acc = 0;
-    dbl_acc = 0.0;
+    int128_acc = 0;
+    dbl_acc = NeumaierSum{};
     has_best = false;
     best_nan = false;
   }
@@ -6026,7 +6130,7 @@ inline bool AdvanceCoEvalAgg(const CoEvalTask& task, CoEvalState& st,
       if (v.type != ValueType::kInt64 || v.IsUnsigned()) {
         return false;
       }
-      st.dbl_acc += static_cast<double>(v.value.int_value);
+      st.int128_acc += static_cast<platform::Int128>(v.value.int_value);
       ++st.count;
       return true;
     }
@@ -6058,7 +6162,7 @@ inline bool AdvanceCoEvalAgg(const CoEvalTask& task, CoEvalState& st,
       if (v.type != ValueType::kDouble || v.IsUnsigned()) {
         return false;
       }
-      st.dbl_acc += v.value.double_value;
+      st.dbl_acc.Add(v.value.double_value);
       ++st.count;
       return true;
     }
@@ -6075,13 +6179,13 @@ inline bool AdvanceCoEvalAgg(const CoEvalTask& task, CoEvalState& st,
       const bool cur_nan = std::isnan(cur);
       if (!st.has_best) {
         st.has_best = true;
-        st.dbl_acc = cur;
+        st.dbl_acc.sum = cur;
         st.best_nan = cur_nan;
       } else if (!st.best_nan &&
-                 (cur_nan ||
-                  (task.kind == CoEvalKind::kMinDouble ? (cur < st.dbl_acc)
-                                                       : (cur > st.dbl_acc)))) {
-        st.dbl_acc = cur;
+                 (cur_nan || (task.kind == CoEvalKind::kMinDouble
+                                  ? (cur < st.dbl_acc.sum)
+                                  : (cur > st.dbl_acc.sum)))) {
+        st.dbl_acc.sum = cur;
         st.best_nan = cur_nan;
       }
       return true;
@@ -6099,17 +6203,21 @@ inline Value FinalizeCoEvalAgg(const CoEvalTask& task, const CoEvalState& st) {
     case CoEvalKind::kSumInt64:
       return st.count == 0 ? Value() : Value(st.int_acc);
     case CoEvalKind::kAvgInt64:
+      return st.count == 0
+                 ? Value()
+                 : Value(FinalizeWindowInt128Avg(st.int128_acc, st.count));
     case CoEvalKind::kAvgDouble:
-      return st.count == 0 ? Value()
-                           : Value(st.dbl_acc / static_cast<double>(st.count));
+      return st.count == 0
+                 ? Value()
+                 : Value(st.dbl_acc.Result() / static_cast<double>(st.count));
     case CoEvalKind::kSumDouble:
-      return st.count == 0 ? Value() : Value(st.dbl_acc);
+      return st.count == 0 ? Value() : Value(st.dbl_acc.Result());
     case CoEvalKind::kMinInt64:
     case CoEvalKind::kMaxInt64:
       return st.has_best ? Value(st.int_acc) : Value();
     case CoEvalKind::kMinDouble:
     case CoEvalKind::kMaxDouble:
-      return st.has_best ? Value(st.dbl_acc) : Value();
+      return st.has_best ? Value(st.dbl_acc.sum) : Value();
     default:
       return {};
   }
@@ -6292,14 +6400,13 @@ Status ComputeWindowColumns(
       }
 
       const size_t num_tasks = tasks.size();
-      std::vector<std::atomic<bool>> task_failed(num_tasks);
-      for (auto& flag : task_failed) {
-        flag.store(false, std::memory_order_relaxed);
-      }
+      std::vector<PaddedAtomicBool> task_failed(num_tasks);
 
-      const size_t workers = (n >= 16384 && layout.partitions.size() > 1)
-                                 ? ParallelWorkerCount(layout.partitions.size())
-                                 : 1;
+      const size_t workers =
+          (n >= 1024 && layout.partitions.size() > 1)
+              ? ParallelWorkerCount(std::min(layout.partitions.size(),
+                                             std::max<size_t>(2, n / 1024)))
+              : 1;
 
       auto eval_partition = [&](size_t p, std::vector<CoEvalState>& states,
                                 std::vector<uint8_t>& local_failed) -> bool {
@@ -6314,7 +6421,7 @@ Status ComputeWindowColumns(
         for (size_t t = 0; t < num_tasks; ++t) {
           states[t].Reset();
           if (local_failed[t] == 0 &&
-              task_failed[t].load(std::memory_order_relaxed)) {
+              task_failed[t].value.load(std::memory_order_relaxed)) {
             local_failed[t] = 1;
           }
         }
@@ -6368,7 +6475,7 @@ Status ComputeWindowColumns(
               default: {
                 if (!AdvanceCoEvalAgg(task, states[t], row)) {
                   local_failed[t] = 1;
-                  task_failed[t].store(true, std::memory_order_relaxed);
+                  task_failed[t].value.store(true, std::memory_order_relaxed);
                   break;
                 }
                 if (task.mode == PrefixFrameMode::kRows) {
@@ -6392,12 +6499,17 @@ Status ComputeWindowColumns(
             const CoEvalTask& task = tasks[t];
             if (task.mode != PrefixFrameMode::kWholePartition ||
                 local_failed[t] != 0 ||
-                task_failed[t].load(std::memory_order_relaxed)) {
+                task_failed[t].value.load(std::memory_order_relaxed)) {
               continue;
             }
             const Value val = FinalizeCoEvalAgg(task, states[t]);
             auto& out_col = (*outputs)[task.output_idx];
             for (size_t k = 0; k < m; ++k) {
+              if ((k & 4095U) == 0 &&
+                  Transaction::CheckThreadStatementTimeout() !=
+                      Status::kSuccess) {
+                return false;
+              }
               out_col[ordered[k]] = val;
             }
           }
@@ -6407,7 +6519,7 @@ Status ComputeWindowColumns(
 
       const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
       if (workers > 1) {
-        std::atomic<bool> timed_out{false};
+        alignas(64) std::atomic<bool> timed_out{false};
         alignas(64) std::atomic<size_t> next_p{0};
         RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t /*worker*/) {
           Transaction::ScopedThreadStatementDeadline deadline_guard(
@@ -6445,7 +6557,7 @@ Status ComputeWindowColumns(
       }
 
       for (size_t t = 0; t < num_tasks; ++t) {
-        if (task_failed[t].load(std::memory_order_relaxed)) {
+        if (task_failed[t].value.load(std::memory_order_relaxed)) {
           fallback_indices.push_back(tasks[t].output_idx);
         }
       }
@@ -6460,6 +6572,153 @@ Status ComputeWindowColumns(
                                           &layout, false));
     }
   }
+  return Status::kSuccess;
+}
+
+Status TryRunFusedPrefixWindows(
+    TransactionContext& context,
+    std::span<const WindowFunctionCallExpression* const> win_nodes,
+    std::vector<Row>& rows, const Schema& base_schema, const Scope* outer,
+    const CteMap& ctes, bool uniform_cell_types,
+    std::unordered_map<std::string, WindowOrderLayout>& layouts,
+    std::vector<WindowColTypeSummary>& final_types,
+    std::vector<std::vector<Value>>* computed, bool* fused_done,
+    QueryMemoryCharge* working_charge) {
+  *fused_done = false;
+  const size_t win_count = win_nodes.size();
+  const size_t n = rows.size();
+  if (win_count == 0 || n == 0) {
+    return Status::kSuccess;
+  }
+  const std::string first_layout_key = WindowLayoutKey(*win_nodes[0]);
+  std::vector<std::optional<size_t>> prefix_slots(win_count);
+  for (size_t w = 0; w < win_count; ++w) {
+    if (WindowLayoutKey(*win_nodes[w]) != first_layout_key ||
+        !IsPrefixWindowEligible(*win_nodes[w], base_schema, &prefix_slots[w])) {
+      return Status::kSuccess;
+    }
+  }
+  RETURN_IF_FAIL(TryChargeWindowArray(working_charge, n, sizeof(size_t) * 2,
+                                      "window order layout"));
+  bool need_peer_end = false;
+  bool need_order_values = false;
+  for (const auto* window_node : win_nodes) {
+    bool win_peer = true;
+    const bool win_vals = WindowLayoutNeedsOrderValues(*window_node, &win_peer);
+    need_order_values = need_order_values || win_vals;
+    need_peer_end = need_peer_end || win_peer;
+  }
+  WindowRuntime runtime{.context = context,
+                        .outer = outer,
+                        .ctes = &ctes,
+                        .schema = &base_schema,
+                        .uniform_cell_types = uniform_cell_types};
+  ASSIGN_OR_RETURN(
+      WindowOrderLayout, built_layout,
+      (BuildWindowOrderLayout(*win_nodes[0], rows, runtime, std::nullopt,
+                              need_order_values, need_peer_end)));
+  if (computed != nullptr) {
+    computed->resize(win_count);
+    for (size_t w = 0; w < win_count; ++w) {
+      (*computed)[w].resize(n);
+    }
+  }
+  const size_t base_width = base_schema.ColumnCount();
+  const size_t fused_workers =
+      (n < 1024 || built_layout.partitions.size() <= 1)
+          ? 1
+          : ParallelWorkerCount(std::min(built_layout.partitions.size(),
+                                         std::max<size_t>(2, n / 1024)));
+  std::vector<std::vector<Status>> errors(
+      win_count, std::vector<Status>(fused_workers, Status::kSuccess));
+  std::vector<std::vector<size_t>> error_partitions(
+      win_count, std::vector<size_t>(fused_workers, SIZE_MAX));
+  std::vector<std::vector<WindowColTypeSummary>> worker_types(
+      fused_workers, std::vector<WindowColTypeSummary>(win_count));
+  alignas(64) std::atomic<bool> any_unhandled{false};
+  alignas(64) std::atomic<bool> fused_timed_out{false};
+  const int64_t fused_deadline_ns = Transaction::ThreadStatementDeadlineNs();
+  alignas(64) std::atomic<size_t> next_p{0};
+  RETURN_IF_FAIL(RunParallelTasks(fused_workers, [&](size_t worker) {
+    Transaction::ScopedThreadStatementDeadline deadline_guard(
+        fused_deadline_ns);
+    auto& local_types = worker_types[worker];
+    while (!fused_timed_out.load(std::memory_order_relaxed)) {
+      if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+        fused_timed_out.store(true, std::memory_order_relaxed);
+        return;
+      }
+      const size_t p = next_p.fetch_add(1, std::memory_order_relaxed);
+      if (p >= built_layout.partitions.size()) {
+        break;
+      }
+      const auto& partition = built_layout.partitions[p];
+      std::span<const size_t> ordered = built_layout.Ordered(partition);
+      for (size_t w = 0; w < win_count; ++w) {
+        WindowColTypeSummary& summary = local_types[w];
+        const auto eval_result = TryComputeColumnPrefixImpl(
+            *win_nodes[w], rows, *prefix_slots[w], ordered, partition.peer_end,
+            base_schema, uniform_cell_types, [&](size_t row_idx, Value&& val) {
+              summary.Observe(val);
+              if (computed != nullptr) {
+                (*computed)[w][row_idx] = std::move(val);
+              } else {
+                auto& vals = rows[row_idx].values_;
+                if (w == 0) {
+                  vals.reserve(base_width + win_count);
+                }
+                vals.push_back(std::move(val));
+              }
+            });
+        if (!eval_result.HasValue()) {
+          if (p < error_partitions[w][worker]) {
+            errors[w][worker] = eval_result.GetStatus();
+            error_partitions[w][worker] = p;
+          }
+          break;
+        }
+        if (!eval_result.Value()) {
+          any_unhandled.store(true, std::memory_order_relaxed);
+          break;
+        }
+      }
+    }
+  }));
+  if (fused_timed_out.load(std::memory_order_relaxed)) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+  }
+  if (any_unhandled.load(std::memory_order_relaxed)) {
+    if (computed != nullptr) {
+      for (size_t w = 0; w < win_count; ++w) {
+        (*computed)[w].clear();
+      }
+    } else {
+      const size_t append_workers =
+          n < 4096 ? 1 : ParallelWorkerCount(n / 2048);
+      RETURN_IF_FAIL(RunParallelTasks(append_workers, [&](size_t worker) {
+        const size_t begin = n * worker / append_workers;
+        const size_t end = n * (worker + 1) / append_workers;
+        for (size_t r = begin; r < end; ++r) {
+          if (rows[r].values_.size() > base_width) {
+            rows[r].values_.resize(base_width);
+          }
+        }
+      }));
+    }
+    layouts.emplace(first_layout_key, std::move(built_layout));
+    return Status::kSuccess;
+  }
+  for (size_t w = 0; w < win_count; ++w) {
+    const auto first = std::ranges::min_element(error_partitions[w]);
+    if (*first != SIZE_MAX) {
+      return errors[w]
+                   [static_cast<size_t>(first - error_partitions[w].begin())];
+    }
+    for (size_t worker = 0; worker < fused_workers; ++worker) {
+      final_types[w].MergeFrom(worker_types[worker][w]);
+    }
+  }
+  *fused_done = true;
   return Status::kSuccess;
 }
 
@@ -6548,8 +6807,8 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
   }
 
   std::optional<size_t> rank_bound;
-  static const bool rank_bound_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RANK_BOUND") != nullptr;
+  const bool rank_bound_disabled =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_RANK_BOUND");
   if (!rank_bound_disabled && windows.size() == 1 && statement.Qualify()) {
     const auto* window = windows.begin()->first;
     QualifyAliasMap aliases;
@@ -6595,10 +6854,7 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
   // under a deterministic LIMIT/OFFSET, extract only the sorted halo slice
   // `[offset - max_preceding, min(n, offset + limit + max_following))` before
   // running window evaluation.
-  const char* disable_halo_env =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_WINDOW_HALO");
-  if ((disable_halo_env == nullptr || disable_halo_env[0] == '\0' ||
-       disable_halo_env[0] == '0') &&
+  if (!::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_WINDOW_HALO") &&
       allow_window_halo && !rank_bound && !input.HasSpill() &&
       statement.HasLimit() && statement.Limit() > 0 && !statement.WithTies() &&
       !statement.Qualify() && !statement.Distinct() &&
@@ -6965,33 +7221,8 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
     return result;
   }
 
-  RETURN_IF_FAIL(input.EnsureRowsMaterializedChecked());
-  const bool input_had_spill = input.HasSpill();
-  const bool input_uniform_cell_types = input.uniform_cell_types;
-  std::vector<Row> rows;
-  QueryMemoryCharge spilled_rows_charge;
-  if (!input_had_spill) {
-    // Keep the input's charge alive while the windows borrow these rows.
-    // Moving the resident rows avoids copying every string and Value twice.
-    rows = std::move(input.rows);
-  } else {
-    rows.reserve(input.TotalRows());
-    size_t materialized_bytes = 0;
-    RETURN_IF_FAIL(
-        input.ForEachRow([&rows, &materialized_bytes](const Row& row) {
-          materialized_bytes += EstimateRowBytes(row);
-          rows.push_back(row);
-        }));
-    spilled_rows_charge.Add(materialized_bytes);
-    // Drop the spilled input's resident prefix and spill files now that
-    // `rows` owns the materialized copy under `spilled_rows_charge`.
-    input.ResetContents();
-  }
-  if (auto* runtime_stats = context.execution_runtime()) {
-    runtime_stats->window_input_rows += rows.size();
-  }
   const Schema base_schema = input.schema;
-
+  const bool input_uniform_cell_types = input.uniform_cell_types;
   ReplacementMap replacements;
   std::vector<Column> extended_columns;
   const size_t base_width = base_schema.ColumnCount();
@@ -7004,8 +7235,6 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
     replacements.emplace(window_node, ColumnValueExp(ColumnName(name)));
     extended_columns.emplace_back(name, ValueType::kNull);
   }
-
-  // Compute every hidden column.
   std::vector<const WindowFunctionCallExpression*> win_nodes;
   win_nodes.reserve(windows.size());
   for (const auto& [window_node, index] : windows) {
@@ -7013,130 +7242,155 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
     win_nodes.push_back(window_node);
   }
   const size_t win_count = win_nodes.size();
-  std::unordered_map<std::string, WindowOrderLayout> layouts;
   std::vector<WindowColTypeSummary> final_types(win_count);
+
+  const std::vector<Expression>* shared_part =
+      rank_bound ? nullptr : FindSharedPartitionKey(win_nodes);
+  if (input.HasSpill() && shared_part != nullptr && !shared_part->empty()) {
+    constexpr size_t kSpillBuckets = 16;
+    std::vector<SpillFile> buckets(kSpillBuckets);
+    Status spill_err = Status::kSuccess;
+    size_t row_iter = 0;
+    const Status read_st = input.ForEachRow([&](const Row& row) {
+      if (spill_err != Status::kSuccess) {
+        return;
+      }
+      if ((row_iter++ & 4095U) == 0) {
+        if (const Status ts = Transaction::CheckThreadStatementTimeout();
+            ts != Status::kSuccess) {
+          spill_err = ts;
+          return;
+        }
+      }
+      std::vector<Value> key;
+      key.reserve(shared_part->size());
+      Scope scope;
+      scope.row = &row;
+      scope.schema = &base_schema;
+      scope.outer = outer;
+      for (const Expression& term : *shared_part) {
+        StatusOr<Value> val =
+            TryEvaluate(term, scope, /*aggregates=*/nullptr, context, ctes);
+        if (!val.HasValue()) {
+          spill_err = val.GetStatus();
+          return;
+        }
+        key.push_back(val.MoveValue());
+      }
+      const size_t b = WindowPartitionKeyHash(key) % kSpillBuckets;
+      const Status app_st = buckets[b].Append(row);
+      if (app_st != Status::kSuccess) {
+        spill_err = app_st;
+      }
+    });
+    RETURN_IF_FAIL(read_st);
+    RETURN_IF_FAIL(spill_err);
+    for (SpillFile& bucket : buckets) {
+      RETURN_IF_FAIL(bucket.FinishWriting());
+    }
+    Relation extended(context.execution_runtime());
+    extended.schema = Schema("", extended_columns);
+    CopyExecutionStats(&extended, input);
+    input.ResetContents();
+
+    for (size_t b = 0; b < kSpillBuckets; ++b) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      if (buckets[b].Empty()) {
+        buckets[b] = SpillFile{};
+        continue;
+      }
+      ASSIGN_OR_RETURN(SpillFile::RowReader, reader,
+                       buckets[b].OpenRowReader());
+      std::vector<Row> bucket_rows;
+      Row row;
+      bool has_row = false;
+      size_t bucket_iter = 0;
+      while (true) {
+        if ((bucket_iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        }
+        RETURN_IF_FAIL(reader.Next(&row, &has_row));
+        if (!has_row) {
+          break;
+        }
+        bucket_rows.push_back(std::move(row));
+      }
+      buckets[b] = SpillFile{};
+      if (bucket_rows.empty()) {
+        continue;
+      }
+      if (auto* runtime_stats = context.execution_runtime()) {
+        runtime_stats->window_input_rows += bucket_rows.size();
+      }
+      std::vector<std::vector<Value>> computed;
+      RETURN_IF_FAIL(ComputeWindowColumns(context, win_nodes, bucket_rows,
+                                          base_schema, outer, ctes, &computed));
+      for (size_t r = 0; r < bucket_rows.size(); ++r) {
+        bucket_rows[r].values_.reserve(base_width + win_count);
+        for (size_t w = 0; w < win_count; ++w) {
+          final_types[w].Observe(computed[w][r]);
+          bucket_rows[r].values_.push_back(std::move(computed[w][r]));
+        }
+        extended.AddRow(std::move(bucket_rows[r]));
+      }
+    }
+    bool propagated_uniform = input_uniform_cell_types;
+    for (size_t w = 0; w < win_count; ++w) {
+      final_types[w].ApplyToColumn(&extended_columns[base_width + w],
+                                   &propagated_uniform);
+    }
+    extended.schema = Schema("", std::move(extended_columns));
+    extended.uniform_cell_types = propagated_uniform;
+    RETURN_IF_FAIL(extended.FinishSpill());
+    RETURN_IF_FAIL(extended.GetStatus());
+    RETURN_IF_FAIL(FinalizeWindowedStatement(context, statement, outer, ctes,
+                                             replacements, windows.size(),
+                                             std::move(extended), &result));
+    return result;
+  }
+
+  const bool input_had_spill = input.HasSpill();
+  std::vector<Row> rows;
+  if (!input_had_spill) {
+    RETURN_IF_FAIL(input.EnsureRowsMaterializedChecked());
+    // Keep the input's charge alive while the windows borrow these rows.
+    // Moving the resident rows avoids copying every string and Value twice.
+    rows = std::move(input.rows);
+  } else {
+    Status stream_err = Status::kSuccess;
+    size_t row_iter = 0;
+    const Status read_st = input.ForEachRow([&](const Row& row) {
+      if (stream_err != Status::kSuccess) {
+        return;
+      }
+      if ((row_iter++ & 4095U) == 0) {
+        if (const Status ts = Transaction::CheckThreadStatementTimeout();
+            ts != Status::kSuccess) {
+          stream_err = ts;
+          return;
+        }
+      }
+      rows.push_back(row);
+    });
+    RETURN_IF_FAIL(read_st);
+    RETURN_IF_FAIL(stream_err);
+    input.ResetContents();
+  }
+  if (auto* runtime_stats = context.execution_runtime()) {
+    runtime_stats->window_input_rows += rows.size();
+  }
+
+  // Compute every hidden column.
+  std::unordered_map<std::string, WindowOrderLayout> layouts;
   bool fused_direct_done = false;
   const size_t append_workers =
-      rows.size() < 16384 ? 1 : ParallelWorkerCount(rows.size() / 8192);
+      rows.size() < 4096 ? 1 : ParallelWorkerCount(rows.size() / 2048);
 
   if (!rank_bound && !input_had_spill && !rows.empty() && win_count > 0) {
-    const std::string first_layout_key = WindowLayoutKey(*win_nodes[0]);
-    bool single_layout = true;
-    std::vector<std::optional<size_t>> prefix_slots(win_count);
-    bool all_prefix_eligible = true;
-    for (size_t w = 0; w < win_count; ++w) {
-      if (WindowLayoutKey(*win_nodes[w]) != first_layout_key) {
-        single_layout = false;
-      }
-      if (!IsPrefixWindowEligible(*win_nodes[w], base_schema,
-                                  &prefix_slots[w])) {
-        all_prefix_eligible = false;
-      }
-    }
-    if (single_layout && all_prefix_eligible) {
-      bool need_peer_end = false;
-      bool need_order_values = false;
-      for (const auto* window_node : win_nodes) {
-        bool win_peer = true;
-        const bool win_vals =
-            WindowLayoutNeedsOrderValues(*window_node, &win_peer);
-        need_order_values = need_order_values || win_vals;
-        need_peer_end = need_peer_end || win_peer;
-      }
-      WindowRuntime runtime{.context = context,
-                            .outer = outer,
-                            .ctes = &ctes,
-                            .schema = &base_schema,
-                            .uniform_cell_types = input_uniform_cell_types};
-      ASSIGN_OR_RETURN(
-          WindowOrderLayout, built_layout,
-          (BuildWindowOrderLayout(*win_nodes[0], rows, runtime, std::nullopt,
-                                  need_order_values, need_peer_end)));
-      const size_t fused_workers =
-          rows.size() < 16384 || built_layout.partitions.size() <= 1
-              ? 1
-              : ParallelWorkerCount(built_layout.partitions.size());
-      std::vector<std::vector<Status>> errors(
-          win_count, std::vector<Status>(fused_workers, Status::kSuccess));
-      std::vector<std::vector<size_t>> error_partitions(
-          win_count, std::vector<size_t>(fused_workers, SIZE_MAX));
-      std::vector<std::vector<WindowColTypeSummary>> worker_types(
-          fused_workers, std::vector<WindowColTypeSummary>(win_count));
-      std::atomic<bool> any_unhandled{false};
-      std::atomic<bool> fused_timed_out{false};
-      const int64_t fused_deadline_ns =
-          Transaction::ThreadStatementDeadlineNs();
-      alignas(64) std::atomic<size_t> next_p{0};
-      RETURN_IF_FAIL(RunParallelTasks(fused_workers, [&](size_t worker) {
-        Transaction::ScopedThreadStatementDeadline deadline_guard(
-            fused_deadline_ns);
-        auto& local_types = worker_types[worker];
-        while (!fused_timed_out.load(std::memory_order_relaxed)) {
-          if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
-            fused_timed_out.store(true, std::memory_order_relaxed);
-            return;
-          }
-          const size_t p = next_p.fetch_add(1, std::memory_order_relaxed);
-          if (p >= built_layout.partitions.size()) {
-            break;
-          }
-          const auto& partition = built_layout.partitions[p];
-          std::span<const size_t> ordered = built_layout.Ordered(partition);
-          for (size_t w = 0; w < win_count; ++w) {
-            WindowColTypeSummary& summary = local_types[w];
-            const auto eval_result = TryComputeColumnPrefixImpl(
-                *win_nodes[w], rows, *prefix_slots[w], ordered,
-                partition.peer_end, base_schema, input_uniform_cell_types,
-                [&](size_t row_idx, Value&& val) {
-                  summary.Observe(val);
-                  auto& vals = rows[row_idx].values_;
-                  if (w == 0) {
-                    vals.reserve(base_width + win_count);
-                  }
-                  vals.push_back(std::move(val));
-                });
-            if (!eval_result.HasValue()) {
-              if (p < error_partitions[w][worker]) {
-                errors[w][worker] = eval_result.GetStatus();
-                error_partitions[w][worker] = p;
-              }
-              break;
-            }
-            if (!eval_result.Value()) {
-              any_unhandled.store(true, std::memory_order_relaxed);
-              break;
-            }
-          }
-        }
-      }));
-      if (fused_timed_out.load(std::memory_order_relaxed)) {
-        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
-      }
-      if (any_unhandled.load(std::memory_order_relaxed)) {
-        RETURN_IF_FAIL(RunParallelTasks(append_workers, [&](size_t worker) {
-          const size_t begin = rows.size() * worker / append_workers;
-          const size_t end = rows.size() * (worker + 1) / append_workers;
-          for (size_t r = begin; r < end; ++r) {
-            if (rows[r].values_.size() > base_width) {
-              rows[r].values_.resize(base_width);
-            }
-          }
-        }));
-        layouts.emplace(first_layout_key, std::move(built_layout));
-      } else {
-        for (size_t w = 0; w < win_count; ++w) {
-          const auto first = std::ranges::min_element(error_partitions[w]);
-          if (*first != SIZE_MAX) {
-            return errors[w][static_cast<size_t>(first -
-                                                 error_partitions[w].begin())];
-          }
-          for (size_t worker = 0; worker < fused_workers; ++worker) {
-            final_types[w].MergeFrom(worker_types[worker][w]);
-          }
-        }
-        fused_direct_done = true;
-      }
-    }
+    RETURN_IF_FAIL(TryRunFusedPrefixWindows(
+        context, win_nodes, rows, base_schema, outer, ctes,
+        input_uniform_cell_types, layouts, final_types, /*computed=*/nullptr,
+        &fused_direct_done));
   }
 
   std::vector<uint8_t> retained;
@@ -7229,11 +7483,10 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
   const bool reuse_input =
       !rank_bound && !input_had_spill &&
       (extra_charge == 0 ||
-       QueryMemoryBudget::Global().CanReserve(extra_charge));
+       QueryMemoryBudget::Global().TryReserve(extra_charge));
   Relation extended(context.execution_runtime());
   if (reuse_input) {
     if (extra_charge != 0) {
-      QueryMemoryBudget::Global().ReserveForced(extra_charge);
       input.charged_bytes_ += extra_charge;
     }
     input.rows = std::move(rows);
@@ -7250,7 +7503,6 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
     }
     rows.clear();
     rows.shrink_to_fit();
-    spilled_rows_charge.ReleaseAll();
   }
   Relation& window_output = reuse_input ? input : extended;
   RETURN_IF_FAIL(window_output.FinishSpill());

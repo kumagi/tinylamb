@@ -22,6 +22,7 @@
 #include "common/container_util.hpp"
 #include "common/exception_status.hpp"
 #include "common/fulltext_analyzer.hpp"
+#include "common/hash.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_parallelism.hpp"
@@ -917,8 +918,7 @@ StatusOr<bool> TrySearchIndexSource(
     const std::vector<Expression>& predicates, const CompiledScanFilter& filter,
     const Scope* outer, const CteMap& ctes, Relation* result) {
   if (table.SearchIndexCount() == 0 ||
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_SEARCH_INDEX") !=
-          nullptr) {
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_SEARCH_INDEX")) {
     return false;
   }
   const Index* selected = nullptr;
@@ -1370,9 +1370,8 @@ bool TryFilterArenaCache(
           ? CompileWorkerFilter(*filter, *filter_view)
           : WorkerScanFilterPrograms{};
   constexpr size_t kMinParallelFilterRows = 32768;
-  static const bool parallel_filter_disabled =
-      ::tinylamb::platform::GetEnv(
-          "TINYLAMB_DISABLE_PARALLEL_RELATION_FILTER") != nullptr;
+  const bool parallel_filter_disabled = ::tinylamb::platform::EnvTruthy(
+      "TINYLAMB_DISABLE_PARALLEL_RELATION_FILTER");
   const size_t workers =
       (!parallel_filter_disabled && arena.rows >= kMinParallelFilterRows &&
        (!has_non_simple || programs.complete))
@@ -2032,10 +2031,7 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
         uint64_t h_sum = 0;
         uint64_t h_xor = 0;
         for (int64_t k : exact_keys) {
-          auto x = static_cast<uint64_t>(k) + 0x9e3779b97f4a7c15ULL;
-          x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-          x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-          const uint64_t m = x ^ (x >> 31);
+          const uint64_t m = SplitMix64(static_cast<uint64_t>(k));
           h_sum += m;
           h_xor ^= m;
         }
@@ -2133,9 +2129,8 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
                                         ? int_runtime_filter->type
                                         : ValueType::kNull;
       Status eval_error{Status::kSuccess};
-      static const bool keyed_parallel_disabled =
-          ::tinylamb::platform::GetEnv(
-              "TINYLAMB_DISABLE_PARALLEL_KEYED_SCAN") != nullptr;
+      const bool keyed_parallel_disabled = ::tinylamb::platform::EnvTruthy(
+          "TINYLAMB_DISABLE_PARALLEL_KEYED_SCAN");
       bool indexed_ok = false;
       if (!reusable && filter_during_scan && int_runtime_filter == nullptr &&
           tuple_filter == nullptr) {
@@ -2251,8 +2246,8 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
       bool handled_by_split_vector = false;
       if (!parallel_ok && effective_filter_during_scan &&
           scan_predicates != nullptr && !scan_predicates->empty() &&
-          ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN") ==
-              nullptr) {
+          !::tinylamb::platform::EnvTruthy(
+              "TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN")) {
         CosineRangeFilter vrf;
         bool found_vrf = false;
         for (const Expression& pred : *scan_predicates) {
@@ -2688,9 +2683,8 @@ bool ContainsReentrantQueryIn(  // NOLINT(misc-no-recursion)
 std::vector<Expression> FoldRowIndependentSubqueries(
     TransactionContext& context, const std::vector<Expression>& predicates,
     const Scope* outer, const CteMap& ctes) {
-  static const bool fold_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_SUBQUERY_FOLD") != nullptr;
-  if (fold_disabled || context.execution_runtime() == nullptr ||
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_SUBQUERY_FOLD") ||
+      context.execution_runtime() == nullptr ||
       std::ranges::none_of(predicates, [](const Expression& predicate) {
         return ContainsQuery(predicate);
       })) {

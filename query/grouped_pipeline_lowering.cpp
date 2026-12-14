@@ -2,9 +2,10 @@
 #include "query/grouped_pipeline_lowering.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cstddef>
-#include <exception>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -16,11 +17,15 @@
 #include <utility>
 #include <vector>
 
+#include "common/hash.hpp"
 #include "common/log_message.hpp"
 #include "common/parallel_work.hpp"
+#include "common/platform/process.hpp"
 #include "executor/detail/expression_eval.hpp"
+#include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
+#include "executor/detail/scan_filter.hpp"
 #include "executor/detail/window_eval.hpp"
 #include "executor/pipeline_lowering.hpp"
 #include "executor/relational_revenue_runs.hpp"
@@ -42,6 +47,14 @@
 namespace tinylamb {
 namespace {
 
+bool AsciiEqualsIgnoreCase(std::string_view a, std::string_view b) {
+  return a.size() == b.size() &&
+         std::equal(a.begin(), a.end(), b.begin(), [](char c1, char c2) {
+           return std::toupper(static_cast<unsigned char>(c1)) ==
+                  std::toupper(static_cast<unsigned char>(c2));
+         });
+}
+
 ValueType InferExprValueType(const Expression& expr, const Schema& schema) {
   if (!expr) {
     return ValueType::kVarChar;
@@ -61,6 +74,45 @@ ValueType InferExprValueType(const Expression& expr, const Schema& schema) {
   if (expr->Type() == TypeTag::kCastExp) {
     return expr->AsCastExpression().TargetValueType();
   }
+  if (expr->Type() == TypeTag::kFunctionCallExp) {
+    const auto& fn = expr->AsFunctionCallExpression();
+    if (AsciiEqualsIgnoreCase(fn.FuncName(), "STRUCT") ||
+        AsciiEqualsIgnoreCase(fn.FuncName(), "NAMED_STRUCT") ||
+        AsciiEqualsIgnoreCase(fn.FuncName(), "__struct_json__")) {
+      return ValueType::kStruct;
+    }
+    if (AsciiEqualsIgnoreCase(fn.FuncName(), "IF") && fn.Args().size() >= 3) {
+      if (InferExprValueType(fn.Args()[1], schema) == ValueType::kStruct ||
+          InferExprValueType(fn.Args()[2], schema) == ValueType::kStruct) {
+        return ValueType::kStruct;
+      }
+    } else if (AsciiEqualsIgnoreCase(fn.FuncName(), "COALESCE") ||
+               AsciiEqualsIgnoreCase(fn.FuncName(), "IFNULL")) {
+      for (const Expression& arg : fn.Args()) {
+        if (InferExprValueType(arg, schema) == ValueType::kStruct) {
+          return ValueType::kStruct;
+        }
+      }
+    } else if (AsciiEqualsIgnoreCase(fn.FuncName(), "NULLIF") &&
+               !fn.Args().empty()) {
+      if (InferExprValueType(fn.Args()[0], schema) == ValueType::kStruct) {
+        return ValueType::kStruct;
+      }
+    }
+  }
+  if (expr->Type() == TypeTag::kCaseExp) {
+    const auto& ce = expr->AsCaseExpression();
+    for (const auto& [cond, res] : ce.when_clauses_) {
+      (void)cond;
+      if (InferExprValueType(res, schema) == ValueType::kStruct) {
+        return ValueType::kStruct;
+      }
+    }
+    if (ce.else_clause_ &&
+        InferExprValueType(ce.else_clause_, schema) == ValueType::kStruct) {
+      return ValueType::kStruct;
+    }
+  }
   if (expr->Type() == TypeTag::kAggregateExp) {
     const auto& agg = expr->AsAggregateExpression();
     if ((agg.GetType() == AggregationType::kSum ||
@@ -68,42 +120,56 @@ ValueType InferExprValueType(const Expression& expr, const Schema& schema) {
          agg.GetType() == AggregationType::kMin ||
          agg.GetType() == AggregationType::kMax ||
          agg.GetType() == AggregationType::kAnyValue) &&
-        agg.Child() != nullptr &&
-        InferExprValueType(agg.Child(), schema) == ValueType::kNumeric) {
-      return ValueType::kNumeric;
+        agg.Child() != nullptr) {
+      const ValueType child_vt = InferExprValueType(agg.Child(), schema);
+      if (child_vt == ValueType::kNumeric) {
+        return ValueType::kNumeric;
+      }
+      if ((agg.GetType() == AggregationType::kMin ||
+           agg.GetType() == AggregationType::kMax ||
+           agg.GetType() == AggregationType::kAnyValue) &&
+          (child_vt == ValueType::kBytes || child_vt == ValueType::kStruct)) {
+        return child_vt;
+      }
     }
   }
-  try {
-    switch (expr->ResultType(schema).GetType()) {
-      case TypeTag::kInteger:
-      case TypeTag::kBigInt:
-        return ValueType::kInt64;
-      case TypeTag::kDouble:
-        return ValueType::kDouble;
-      case TypeTag::kDate:
-        return ValueType::kDate;
-      case TypeTag::kArray:
-        return ValueType::kArray;
-      // BOOL/TIMESTAMP/INTERVAL are not separate ValueTypes: they are stored
-      // as kInt64/kVarChar, so their ResultType never needs another mapping.
-      // The remaining tags are expression *node* kinds (or kInvalid), not
-      // value types, and kVarChar is the conservative schema fallback.
-      default:
-        return ValueType::kVarChar;
-    }
-  } catch (const std::exception& e) {
+  const StatusOr<Type> rt = RunExceptionSafe(
+      [&]() -> StatusOr<Type> { return expr->ResultType(schema); });
+  if (!rt.HasValue()) {
     // Keep the conservative VARCHAR fallback, but never hide the reason: a
     // schema/type bug would otherwise surface only as a wrong sort order.
-    LOG(WARN) << "InferExprValueType: ResultType threw for " << e.what();
+    LOG(WARN) << "InferExprValueType: ResultType failed: " << rt.GetStatus();
     return ValueType::kVarChar;
-  } catch (...) {
-    LOG(WARN) << "InferExprValueType: ResultType threw an unknown exception";
-    return ValueType::kVarChar;
+  }
+  switch (rt.Value().GetType()) {
+    case TypeTag::kInteger:
+    case TypeTag::kBigInt:
+      return ValueType::kInt64;
+    case TypeTag::kDouble:
+      return ValueType::kDouble;
+    case TypeTag::kDate:
+      return ValueType::kDate;
+    case TypeTag::kArray:
+      return ValueType::kArray;
+    case TypeTag::kBytes:
+      return ValueType::kBytes;
+    case TypeTag::kNumeric:
+      return ValueType::kNumeric;
+    // BOOL/TIMESTAMP/INTERVAL are not separate ValueTypes: they are stored
+    // as kInt64/kVarChar, so their ResultType never needs another mapping.
+    // The remaining tags are expression *node* kinds (or kInvalid), not
+    // value types, and kVarChar is the conservative schema fallback.
+    default:
+      return ValueType::kVarChar;
   }
 }
 
 ValueType InferAggValueType(const AggregateExpression& agg,
                             const Schema& schema) {
+  if (agg.GetType() == AggregationType::kAvg && agg.Child() != nullptr &&
+      InferExprValueType(agg.Child(), schema) == ValueType::kNumeric) {
+    return ValueType::kNumeric;
+  }
   // P461/501: canonical result-kind table shared with
   // AggregateExpression::ResultType and the plan/executor schema sources.
   // (Differences vs. the old local table: PERCENTILE_DISC now follows the
@@ -196,18 +262,304 @@ bool ValidateCoreExpr(const Expression& expr, const Schema& core_schema,
   }
 }
 
+uint64_t HashExpressionAst(
+    const Expression& expr);                  // NOLINT(misc-no-recursion)
+bool EqualExpressionAst(const Expression& a,  // NOLINT(misc-no-recursion)
+                        const Expression& b);
+
+uint64_t HashConstantValue(const Value& v) {
+  uint64_t h = HashCombine64(static_cast<uint64_t>(v.type), v.Collation());
+  if (v.IsNull()) {
+    return HashCombine64(h, 0x9e3779b97f4a7c15ULL);
+  }
+  if (v.type == ValueType::kDouble) {
+    return HashCombine64(h, std::bit_cast<uint64_t>(v.value.double_value));
+  }
+  return HashCombine64(h, std::hash<Value>{}(v));
+}
+
+bool EqualConstantValue(const Value& a, const Value& b) {
+  if (a.type != b.type || a.Collation() != b.Collation()) {
+    return false;
+  }
+  if (a.IsNull() || b.IsNull()) {
+    return a.IsNull() && b.IsNull();
+  }
+  if (a.type == ValueType::kDouble) {
+    return std::bit_cast<uint64_t>(a.value.double_value) ==
+           std::bit_cast<uint64_t>(b.value.double_value);
+  }
+  return a == b;
+}
+
+uint64_t HashExpressionAst(
+    const Expression& expr) {  // NOLINT(misc-no-recursion)
+  if (!expr) {
+    return 0;
+  }
+  uint64_t h = SplitMix64(static_cast<uint64_t>(expr->Type()));
+  switch (expr->Type()) {
+    case TypeTag::kConstantValue:
+      return HashCombine64(
+          h, HashConstantValue(expr->AsConstantValue().GetValue()));
+    case TypeTag::kColumnValue: {
+      const ColumnName& col = expr->AsColumnValue().GetColumnName();
+      h = HashCombine64(h, Fnv1a64(col.schema));
+      return HashCombine64(h, Fnv1a64(col.name));
+    }
+    case TypeTag::kBinaryExp: {
+      const auto& b = expr->AsBinaryExpression();
+      h = HashCombine64(h, static_cast<uint64_t>(b.Op()));
+      h = HashCombine64(h, HashExpressionAst(b.Left()));
+      return HashCombine64(h, HashExpressionAst(b.Right()));
+    }
+    case TypeTag::kUnaryExp: {
+      const auto& u = expr->AsUnaryExpression();
+      h = HashCombine64(h, static_cast<uint64_t>(u.Op()));
+      return HashCombine64(h, HashExpressionAst(u.Child()));
+    }
+    case TypeTag::kCastExp: {
+      const auto& c = expr->AsCastExpression();
+      h = HashCombine64(h, Fnv1a64(c.TargetTypeName()));
+      h = HashCombine64(h, c.ReturnNullOnError() ? 1ULL : 0ULL);
+      return HashCombine64(h, HashExpressionAst(c.Child()));
+    }
+    case TypeTag::kCaseExp: {
+      const auto& ce = expr->AsCaseExpression();
+      h = HashCombine64(h, ce.when_clauses_.size());
+      for (const auto& [cond, res] : ce.when_clauses_) {
+        h = HashCombine64(h, HashExpressionAst(cond));
+        h = HashCombine64(h, HashExpressionAst(res));
+      }
+      return HashCombine64(h, HashExpressionAst(ce.else_clause_));
+    }
+    case TypeTag::kInExp: {
+      const auto& ie = expr->AsInExpression();
+      h = HashCombine64(h, HashExpressionAst(ie.child_));
+      h = HashCombine64(h, ie.list_.size());
+      for (const auto& item : ie.list_) {
+        h = HashCombine64(h, HashExpressionAst(item));
+      }
+      return h;
+    }
+    case TypeTag::kFunctionCallExp: {
+      const auto& fn = expr->AsFunctionCallExpression();
+      h = HashCombine64(h, Fnv1a64(fn.FuncName()));
+      h = HashCombine64(h, fn.Args().size());
+      for (const auto& arg : fn.Args()) {
+        h = HashCombine64(h, HashExpressionAst(arg));
+      }
+      return h;
+    }
+    case TypeTag::kArrayExp: {
+      const auto& arr = expr->AsArrayExpression();
+      h = HashCombine64(h, Fnv1a64(arr.ElementSqlType()));
+      h = HashCombine64(h, arr.Elements().size());
+      for (const auto& el : arr.Elements()) {
+        h = HashCombine64(h, HashExpressionAst(el));
+      }
+      return h;
+    }
+    case TypeTag::kAggregateExp: {
+      const auto& ae = expr->AsAggregateExpression();
+      h = HashCombine64(h, static_cast<uint64_t>(ae.GetType()));
+      h = HashCombine64(h, ae.Distinct() ? 1ULL : 0ULL);
+      h = HashCombine64(h, static_cast<uint64_t>(ae.GetNullHandling()));
+      h = HashCombine64(h, static_cast<uint64_t>(ae.Having()));
+      h = HashCombine64(h, HashExpressionAst(ae.HavingCondition()));
+      h = HashCombine64(h, HashExpressionAst(ae.Child()));
+      h = HashCombine64(h, HashExpressionAst(ae.SecondaryArg()));
+      h = HashCombine64(h, HashExpressionAst(ae.WhereFilter()));
+      h = HashCombine64(h, Fnv1a64(ae.ArrayElementSqlType()));
+      h = HashCombine64(
+          h, ae.InnerLimit().has_value() ? (*ae.InnerLimit() + 1ULL) : 0ULL);
+      h = HashCombine64(h, ae.TrailingArgs().size());
+      for (const auto& arg : ae.TrailingArgs()) {
+        h = HashCombine64(h, HashExpressionAst(arg));
+      }
+      h = HashCombine64(h, ae.InnerGroupBy().size());
+      for (const auto& gk : ae.InnerGroupBy()) {
+        h = HashCombine64(h, HashExpressionAst(gk));
+      }
+      h = HashCombine64(h, ae.InnerOrderBy().size());
+      for (const auto& term : ae.InnerOrderBy()) {
+        h = HashCombine64(h, HashExpressionAst(term.expression));
+        h = HashCombine64(h, term.ascending ? 1ULL : 0ULL);
+        h = HashCombine64(h, term.nulls_first.has_value()
+                                 ? (*term.nulls_first ? 2ULL : 1ULL)
+                                 : 0ULL);
+      }
+      return h;
+    }
+    default:
+      return HashCombine64(
+          h, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(expr.get())));
+  }
+}
+
+bool EqualExpressionAst(const Expression& a,  // NOLINT(misc-no-recursion)
+                        const Expression& b) {
+  if (a.get() == b.get()) {
+    return true;
+  }
+  if (!a || !b || a->Type() != b->Type()) {
+    return false;
+  }
+  switch (a->Type()) {
+    case TypeTag::kConstantValue:
+      return EqualConstantValue(a->AsConstantValue().GetValue(),
+                                b->AsConstantValue().GetValue());
+    case TypeTag::kColumnValue: {
+      const ColumnName& ac = a->AsColumnValue().GetColumnName();
+      const ColumnName& bc = b->AsColumnValue().GetColumnName();
+      return ac.schema == bc.schema && ac.name == bc.name;
+    }
+    case TypeTag::kBinaryExp: {
+      const auto& ab = a->AsBinaryExpression();
+      const auto& bb = b->AsBinaryExpression();
+      return ab.Op() == bb.Op() && EqualExpressionAst(ab.Left(), bb.Left()) &&
+             EqualExpressionAst(ab.Right(), bb.Right());
+    }
+    case TypeTag::kUnaryExp: {
+      const auto& au = a->AsUnaryExpression();
+      const auto& bu = b->AsUnaryExpression();
+      return au.Op() == bu.Op() && EqualExpressionAst(au.Child(), bu.Child());
+    }
+    case TypeTag::kCastExp: {
+      const auto& ac = a->AsCastExpression();
+      const auto& bc = b->AsCastExpression();
+      return ac.TargetTypeName() == bc.TargetTypeName() &&
+             ac.ReturnNullOnError() == bc.ReturnNullOnError() &&
+             EqualExpressionAst(ac.Child(), bc.Child());
+    }
+    case TypeTag::kCaseExp: {
+      const auto& ace = a->AsCaseExpression();
+      const auto& bce = b->AsCaseExpression();
+      if (ace.when_clauses_.size() != bce.when_clauses_.size() ||
+          !EqualExpressionAst(ace.else_clause_, bce.else_clause_)) {
+        return false;
+      }
+      for (size_t i = 0; i < ace.when_clauses_.size(); ++i) {
+        if (!EqualExpressionAst(ace.when_clauses_[i].first,
+                                bce.when_clauses_[i].first) ||
+            !EqualExpressionAst(ace.when_clauses_[i].second,
+                                bce.when_clauses_[i].second)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    case TypeTag::kInExp: {
+      const auto& aie = a->AsInExpression();
+      const auto& bie = b->AsInExpression();
+      if (aie.list_.size() != bie.list_.size() ||
+          !EqualExpressionAst(aie.child_, bie.child_)) {
+        return false;
+      }
+      for (size_t i = 0; i < aie.list_.size(); ++i) {
+        if (!EqualExpressionAst(aie.list_[i], bie.list_[i])) {
+          return false;
+        }
+      }
+      return true;
+    }
+    case TypeTag::kFunctionCallExp: {
+      const auto& afn = a->AsFunctionCallExpression();
+      const auto& bfn = b->AsFunctionCallExpression();
+      if (afn.FuncName() != bfn.FuncName() ||
+          afn.Args().size() != bfn.Args().size()) {
+        return false;
+      }
+      for (size_t i = 0; i < afn.Args().size(); ++i) {
+        if (!EqualExpressionAst(afn.Args()[i], bfn.Args()[i])) {
+          return false;
+        }
+      }
+      return true;
+    }
+    case TypeTag::kArrayExp: {
+      const auto& aarr = a->AsArrayExpression();
+      const auto& barr = b->AsArrayExpression();
+      if (aarr.ElementSqlType() != barr.ElementSqlType() ||
+          aarr.Elements().size() != barr.Elements().size()) {
+        return false;
+      }
+      for (size_t i = 0; i < aarr.Elements().size(); ++i) {
+        if (!EqualExpressionAst(aarr.Elements()[i], barr.Elements()[i])) {
+          return false;
+        }
+      }
+      return true;
+    }
+    case TypeTag::kAggregateExp: {
+      const auto& aag = a->AsAggregateExpression();
+      const auto& bag = b->AsAggregateExpression();
+      if (aag.GetType() != bag.GetType() || aag.Distinct() != bag.Distinct() ||
+          aag.GetNullHandling() != bag.GetNullHandling() ||
+          aag.Having() != bag.Having() ||
+          aag.InnerLimit() != bag.InnerLimit() ||
+          aag.ArrayElementSqlType() != bag.ArrayElementSqlType() ||
+          aag.TrailingArgs().size() != bag.TrailingArgs().size() ||
+          aag.InnerGroupBy().size() != bag.InnerGroupBy().size() ||
+          aag.InnerOrderBy().size() != bag.InnerOrderBy().size() ||
+          !EqualExpressionAst(aag.Child(), bag.Child()) ||
+          !EqualExpressionAst(aag.HavingCondition(), bag.HavingCondition()) ||
+          !EqualExpressionAst(aag.SecondaryArg(), bag.SecondaryArg()) ||
+          !EqualExpressionAst(aag.WhereFilter(), bag.WhereFilter())) {
+        return false;
+      }
+      for (size_t i = 0; i < aag.TrailingArgs().size(); ++i) {
+        if (!EqualExpressionAst(aag.TrailingArgs()[i], bag.TrailingArgs()[i])) {
+          return false;
+        }
+      }
+      for (size_t i = 0; i < aag.InnerGroupBy().size(); ++i) {
+        if (!EqualExpressionAst(aag.InnerGroupBy()[i], bag.InnerGroupBy()[i])) {
+          return false;
+        }
+      }
+      for (size_t i = 0; i < aag.InnerOrderBy().size(); ++i) {
+        if (aag.InnerOrderBy()[i].ascending !=
+                bag.InnerOrderBy()[i].ascending ||
+            aag.InnerOrderBy()[i].nulls_first !=
+                bag.InnerOrderBy()[i].nulls_first ||
+            !EqualExpressionAst(aag.InnerOrderBy()[i].expression,
+                                bag.InnerOrderBy()[i].expression)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    default:
+      return false;
+  }
+}
+
+struct ExpressionAstHash {
+  size_t operator()(const Expression& expr) const {
+    return static_cast<size_t>(HashExpressionAst(expr));
+  }
+};
+
+struct ExpressionAstEqual {
+  bool operator()(const Expression& a, const Expression& b) const {
+    return EqualExpressionAst(a, b);
+  }
+};
+
 struct GroupedRewriter {
   const Schema& core_schema;
   std::vector<Expression> group_keys;
-  std::unordered_map<std::string, size_t> group_by_str;
+  std::unordered_map<Expression, size_t, ExpressionAstHash, ExpressionAstEqual>
+      group_by_expr;
   std::unordered_map<slot_t, size_t> group_by_core_slot;
   std::vector<Expression> agg_exprs;
-  std::unordered_map<std::string, size_t> agg_by_str;
+  std::unordered_map<Expression, size_t, ExpressionAstHash, ExpressionAstEqual>
+      agg_by_expr;
   bool valid{true};
 
   void RegisterGroupKey(const Expression& expr) {
-    const std::string key = expr->ToString();
-    if (group_by_str.contains(key)) {
+    if (group_by_expr.contains(expr)) {
       return;
     }
     const size_t idx = group_keys.size();
@@ -217,7 +569,7 @@ struct GroupedRewriter {
       return;
     }
     group_keys.push_back(expr);
-    group_by_str.emplace(key, idx);
+    group_by_expr.emplace(expr, idx);
     if (expr->Type() == TypeTag::kColumnValue) {
       const int off = core_schema.Offset(expr->AsColumnValue().GetColumnName());
       if (off >= 0) {
@@ -230,8 +582,7 @@ struct GroupedRewriter {
     if (!valid || !expr) {
       return expr;
     }
-    const std::string s = expr->ToString();
-    if (const auto it = group_by_str.find(s); it != group_by_str.end()) {
+    if (const auto it = group_by_expr.find(expr); it != group_by_expr.end()) {
       return MakeSynthCol("__tinylamb_grp_" + std::to_string(it->second));
     }
     if (expr->Type() == TypeTag::kColumnValue) {
@@ -268,12 +619,12 @@ struct GroupedRewriter {
         return {};
       }
       size_t idx = 0;
-      if (const auto ait = agg_by_str.find(s); ait != agg_by_str.end()) {
+      if (const auto ait = agg_by_expr.find(expr); ait != agg_by_expr.end()) {
         idx = ait->second;
       } else {
         idx = agg_exprs.size();
         agg_exprs.push_back(expr);
-        agg_by_str.emplace(s, idx);
+        agg_by_expr.emplace(expr, idx);
       }
       return MakeSynthCol("__tinylamb_agg_" + std::to_string(idx));
     }
@@ -346,6 +697,9 @@ class GroupedAggregateReportingSink final : public PipelineSink {
   [[nodiscard]] bool SupportsParallelConsume() const noexcept override {
     return inner_->SupportsParallelConsume();
   }
+  [[nodiscard]] size_t MinWorkerBudgetBytes() const noexcept override {
+    return inner_->MinWorkerBudgetBytes();
+  }
   Status Init(PipelineContext* ctx, size_t worker_count = 1) override {
     return inner_->Init(ctx, worker_count);
   }
@@ -356,6 +710,9 @@ class GroupedAggregateReportingSink final : public PipelineSink {
   Status Combine(PipelineContext* ctx) override { return inner_->Combine(ctx); }
   Status OnSpillRequested(PipelineContext* ctx) override {
     return inner_->OnSpillRequested(ctx);
+  }
+  Status OnSpillRequested(PipelineContext* ctx, size_t worker_id) override {
+    return inner_->OnSpillRequested(ctx, worker_id);
   }
   StatusOr<std::shared_ptr<PipelineSource>> Finalize(
       PipelineContext* ctx) override {
@@ -372,33 +729,18 @@ class GroupedAggregateReportingSink final : public PipelineSink {
     inner_->Explain(out, indent);
   }
   void DumpExplain(std::ostream& out, int indent) const override {
-    std::ostringstream oss;
-    inner_->DumpExplain(oss, indent);
-    const std::string text = oss.str();
-    out << text;
-    constexpr std::string_view kGroupsPrefix = "(groups=";
-    constexpr std::string_view kInputPrefix = ", input_rows=";
-    const size_t g_pos = text.rfind(kGroupsPrefix);
-    if (g_pos == std::string::npos) {
+    inner_->DumpExplain(out, indent);
+    if (!inner_->Finalized()) {
       return;
     }
-    const size_t g_val_start = g_pos + kGroupsPrefix.size();
-    const size_t in_pos = text.find(kInputPrefix, g_val_start);
-    if (in_pos == std::string::npos) {
-      return;
-    }
-    const size_t in_val_start = in_pos + kInputPrefix.size();
-    const size_t close_pos = text.find(')', in_val_start);
-    if (close_pos == std::string::npos) {
-      return;
-    }
-    const std::string_view groups_sv(text.data() + g_val_start,
-                                     in_pos - g_val_start);
-    const std::string_view input_sv(text.data() + in_val_start,
-                                    close_pos - in_val_start);
     out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
-        << "Aggregate input_rows=" << input_sv << " groups=" << groups_sv
-        << "\n";
+        << "Aggregate input_rows=" << inner_->TotalInputRows() << " groups=";
+    if (inner_->HasDeferredGroupCount()) {
+      out << "deferred";
+    } else {
+      out << inner_->OutputGroupsSnapshot();
+    }
+    out << "\n";
   }
 
  private:
@@ -410,7 +752,8 @@ class GroupedAggregateReportingSink final : public PipelineSink {
 StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
     const SelectStatement& select, const Plan& core_plan,
     TransactionContext& ctx, std::function<std::string()> explain_text_producer,
-    const std::function<Expression(const Expression&)>& resolve_alias) {
+    const std::function<Expression(const Expression&)>& resolve_alias,
+    bool capture_explain) {
   if (!core_plan || !select.WithQueries().empty() || select.WithTies() ||
       select.Qualify() != nullptr || select.HasDistinctOn() ||
       select.AsStruct() || select.IsGroupByAll() || select.ForUpdate() ||
@@ -454,10 +797,10 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
   GroupedRewriter rewriter{
       .core_schema = core_schema,
       .group_keys = {},
-      .group_by_str = {},
+      .group_by_expr = {},
       .group_by_core_slot = {},
       .agg_exprs = {},
-      .agg_by_str = {},
+      .agg_by_expr = {},
       .valid = true,
   };
   // Expand SELECT-list output aliases in GROUP BY / HAVING / ORDER BY before
@@ -496,7 +839,7 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
     }
     if (e->Type() == TypeTag::kColumnValue) {
       const ColumnName& col = e->AsColumnValue().GetColumnName();
-      if (col.schema.empty() && !rewriter.group_by_str.contains(col.name) &&
+      if (col.schema.empty() && !rewriter.group_by_expr.contains(e) &&
           core_schema.Offset(col) < 0) {
         if (const auto it = select_aliases.find(lower_name(col.name));
             it != select_aliases.end() && it->second != e) {
@@ -728,15 +1071,39 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
   }
 
   PipelineGraph graph;
-  graph.plan_explain_producer = std::move(explain_text_producer);
+  graph.capture_explain = capture_explain;
+  graph.plan_explain_producer = capture_explain
+                                    ? std::move(explain_text_producer)
+                                    : std::function<std::string()>{};
   LoweredStream stream;
   RETURN_IF_FAIL(
-      PipelineLowering::LowerNode(core_plan, ctx, {}, &graph, &stream));
+      PipelineLowering::LowerRootStream(core_plan, ctx, {}, &graph, &stream));
 
-  auto agg_sink = std::make_shared<GroupedAggregateReportingSink>(
-      std::make_shared<OocGroupAggSink>(
-          core_schema, std::move(rewriter.group_keys),
-          std::move(rewriter.agg_exprs), agg_schema, "GroupAgg"));
+  auto inner_agg = std::make_shared<OocGroupAggSink>(
+      core_schema, std::move(rewriter.group_keys),
+      std::move(rewriter.agg_exprs), agg_schema, "GroupAgg");
+  if (!::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_FUSED_FILTER_AGG") &&
+      !stream.operators.empty()) {
+    if (const auto* filter_op =
+            dynamic_cast<const FilterOp*>(stream.operators.back().get());
+        filter_op != nullptr && filter_op->Predicate() != nullptr &&
+        !relational_detail::ContainsQuery(filter_op->Predicate())) {
+      const Schema& f_schema = filter_op->InputSchema();
+      bool schema_matches =
+          (f_schema.ColumnCount() == core_schema.ColumnCount());
+      for (size_t i = 0; schema_matches && i < f_schema.ColumnCount(); ++i) {
+        if (f_schema.GetColumn(i).Name() != core_schema.GetColumn(i).Name()) {
+          schema_matches = false;
+        }
+      }
+      if (schema_matches) {
+        inner_agg->SetInputFilter(filter_op->Predicate());
+        stream.operators.pop_back();
+      }
+    }
+  }
+  auto agg_sink =
+      std::make_shared<GroupedAggregateReportingSink>(std::move(inner_agg));
   RETURN_IF_FAIL(PipelineLowering::BreakWithSink(
       &graph, &stream, std::move(agg_sink), "GroupAgg", agg_schema));
 
@@ -810,10 +1177,9 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
   } else {
     est_bytes = std::max<size_t>(est_bytes, size_t{4} << 20);
   }
-  graph.estimated_grant_bytes = PipelineGrantRequestBytes(est_bytes);
-  // A wide GROUP BY key needs a larger floor than the historical flat 64 KiB;
-  // keep it below the request clamp so the coordinator can still shrink it.
-  graph.min_grant_bytes = std::clamp<size_t>(core_cols, 64, 256) << 10;
+  const size_t min_grant = std::clamp<size_t>(core_cols, 64, 256) << 10;
+  PipelineLowering::FinalizeGraphPasses(core_plan, &graph, est_bytes, min_grant,
+                                        /*force_blocking_grant=*/true);
   const auto& budget = ProcessMemoryBudget::Global();
   if (budget.AlwaysSpillEnabled()) {
     graph.requested_dop = 1;

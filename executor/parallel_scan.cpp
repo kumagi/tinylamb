@@ -18,6 +18,7 @@
 #include "common/constants.hpp"
 #include "common/exception_status.hpp"
 #include "common/literal_like_pattern.hpp"
+#include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_parallelism.hpp"
@@ -313,23 +314,14 @@ ParallelScan::ParallelScan(Transaction& txn, const Table& table,
       worker_status_ = morsel_status;
     }
   }
+  morsel_chunks_.resize(morsels_.size());
   morsels_done_.assign(morsels_.size(), false);
-  worker_count_ = std::min(QueryParallelWorkerLimit(worker_count),
-                           std::max<size_t>(1, morsels_.size()));
-  max_ready_chunks_ = std::max<size_t>(2, worker_count_ * 2);
+  worker_count_ =
+      std::min(ParallelWorkerCount(std::max<size_t>(1, morsels_.size())),
+               std::max<size_t>(1, worker_count));
 }
 
-ParallelScan::~ParallelScan() {
-  {
-    std::scoped_lock lock(mutex_);
-    cancelled_.store(true, std::memory_order_release);
-  }
-  ready_cv_.notify_all();
-  space_cv_.notify_all();
-  // jthread joins in its destructor.  Join while the mutexes and condition
-  // variables used by workers are still alive.
-  workers_.clear();
-}
+ParallelScan::~ParallelScan() = default;
 
 bool ParallelScan::RejectedByIntegerMembership() const {
   return lstable_store_ != nullptr && !txn_->HasAnyPageVersionChains() &&
@@ -834,10 +826,9 @@ StatusOr<bool> ParallelScan::TryFoldLSTableBlocks(
         domain == 0 ||
         dictionary.DictionaryCodeCount() != lstable_store_->total_rows ||
         domain > lstable_store_->total_rows / 2 ||
-        !QueryMemoryBudget::Global().CanReserve(domain)) {
+        !predicate_charge.TryAdd(domain)) {
       continue;
     }
-    predicate_charge.Add(domain);
     auto& matches = dictionary_matches[p];
     matches.resize(domain);
     const Status precompute_status =
@@ -892,10 +883,8 @@ StatusOr<bool> ParallelScan::TryFoldLSTableBlocks(
       // NOLINTNEXTLINE(modernize-avoid-c-arrays)
       std::unique_ptr<uint32_t[]> simple_matches;
       size_t simple_capacity = 0;
-      const char* disable_kleene =
-          ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_BLOCK_KLEENE");
       const bool kleene_enabled =
-          disable_kleene == nullptr || disable_kleene[0] != '1';
+          !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_BLOCK_KLEENE");
       for (size_t b = b_begin; b < b_end; ++b) {
         if (failed.load(std::memory_order_acquire)) {
           return;
@@ -1441,7 +1430,7 @@ bool ParallelScan::HasSignedIntegerColumn(size_t offset) const {
          !table_->GetSchema().GetColumn(offset).IsUnsigned();
 }
 
-void ParallelScan::Start(size_t batch_size) {
+void ParallelScan::Start(size_t /*batch_size*/) {
   std::scoped_lock lock(mutex_);
   if (started_) {
     return;
@@ -1464,242 +1453,414 @@ void ParallelScan::Start(size_t batch_size) {
       }
     }
   }
-  const int64_t thread_deadline_ns = Transaction::ThreadStatementDeadlineNs();
-  workers_.reserve(worker_count_);
-  for (size_t worker = 0; worker < worker_count_; ++worker) {
-    try {
-      workers_.emplace_back([this, batch_size, worker, thread_deadline_ns] {
-        Transaction::ScopedThreadStatementDeadline deadline_guard(
-            thread_deadline_ns);
-        RunWorker(batch_size, worker);
-      });
-    } catch (...) {
-      // Thread creation can fail (e.g. resource_unavailable). Static
-      // rotation gives worker w sole ownership of morsels w, w+W, ...; a
-      // worker that never started leaves those morsels unread, and the
-      // survivors would keep decoding into a queue nobody drains. Stop the
-      // launched workers as well and surface the sticky error before any
-      // row is handed out (mirrors ParallelIndexScan::Start).
-      if (worker_error_ == Status::kSuccess) {
-        worker_error_ =
-            StatusFromCurrentException("parallel scan worker failed");
-      }
-      cancelled_.store(true, std::memory_order_release);
-      space_cv_.notify_all();
+  projection_types_.clear();
+  if (projection_) {
+    projection_types_.reserve(projection_->size());
+    for (slot_t slot : *projection_) {
+      projection_types_.push_back(table_->GetSchema().GetColumn(slot).Type());
+    }
+  } else {
+    projection_types_.reserve(table_->GetSchema().ColumnCount());
+    for (size_t i = 0; i < table_->GetSchema().ColumnCount(); ++i) {
+      projection_types_.push_back(table_->GetSchema().GetColumn(i).Type());
+    }
+  }
+  // A/B hatch: TINYLAMB_DISABLE_CHUNK_COPY_APPEND=1 restores move-append.
+  const bool copy_append_disabled =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_CHUNK_COPY_APPEND");
+  // When the chunk layout holds only fixed-width cells (INT64/DATE/DOUBLE,
+  // NULLs), appending by const reference is strictly cheaper than moving:
+  // VARCHAR/ARRAY layouts keep the move so long text still changes hands
+  // without a deep copy.
+  copy_append_ = !copy_append_disabled;
+  for (const ValueType type : projection_types_) {
+    if (type == ValueType::kVarChar || type == ValueType::kArray) {
+      copy_append_ = false;
       break;
     }
   }
-  ready_cv_.notify_all();
 }
 
-void ParallelScan::RunWorker(size_t batch_size, size_t worker_index) {
-  const auto report_error = [this](Status st) {
-    {
-      std::scoped_lock lock(mutex_);
-      if (worker_error_ == Status::kSuccess) {
-        worker_error_ = std::move(st);
-      }
-      cancelled_.store(true, std::memory_order_release);
-    }
-    ready_cv_.notify_all();
-    space_cv_.notify_all();
-  };
-  const auto report_missing_column = [&report_error] {
-    report_error(StatusError(StatusCode::kCorrupt,
-                             "LSTable block lacks a filter column"));
+Status ParallelScan::DecodeMorsel(size_t morsel_index, size_t batch_size,
+                                  bool kleene_enabled,
+                                  std::deque<InflightChunk>* out_chunks) {
+  const auto missing_column_status = [] {
+    return StatusError(StatusCode::kCorrupt,
+                       "LSTable block lacks a filter column");
   };
   try {
-    // The projection layout never changes during the scan, so build the type
-    // vector once and reuse it for every chunk refill.
-    std::vector<ValueType> projection_types;
-    if (projection_) {
-      projection_types.reserve(projection_->size());
-      for (slot_t slot : *projection_) {
-        projection_types.push_back(table_->GetSchema().GetColumn(slot).Type());
-      }
-    } else {
-      projection_types.reserve(table_->GetSchema().ColumnCount());
-      for (size_t i = 0; i < table_->GetSchema().ColumnCount(); ++i) {
-        projection_types.push_back(table_->GetSchema().GetColumn(i).Type());
-      }
+    if (cancelled_.load(std::memory_order_relaxed)) {
+      return Status::kSuccess;
     }
-    // A/B hatch: TINYLAMB_DISABLE_CHUNK_COPY_APPEND=1 restores move-append.
-    static const bool copy_append_disabled =
-        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_CHUNK_COPY_APPEND") !=
-        nullptr;
-    // When the chunk layout holds only fixed-width cells (INT64/DATE/DOUBLE,
-    // NULLs), appending by const reference is strictly cheaper than moving:
-    // the copy is a scalar push per column, and the iterator keeps reusing
-    // its decode buffer instead of re-allocating a fresh values vector (plus
-    // fresh string cells) after every accepted row hands its old one to the
-    // chunk.  VARCHAR/ARRAY layouts keep the move so long text still changes
-    // hands without a deep copy.
-    bool copy_append = !copy_append_disabled;
-    for (const ValueType type : projection_types) {
-      if (type == ValueType::kVarChar || type == ValueType::kArray) {
-        copy_append = false;
-        break;
-      }
+    if (const Status ts = CheckScanTimeout(); ts != Status::kSuccess) {
+      return ts;
     }
-    // Static rotation: worker w decodes morsels w, w+W, w+2W, ... .  The
-    // atomic counter this replaced handed morsels to whichever worker grabbed
-    // them; combined with the ordered drain below it would even deadlock (a
-    // worker blocked on a full queue holds a later morsel while the morsel
-    // the consumer waits for is still unclaimed).  Fixed ownership keeps
-    // every morsel in flight under its owner from the start.
-    for (size_t morsel_index = worker_index; morsel_index < morsels_.size();
-         morsel_index += worker_count_) {
-      if (cancelled_.load(std::memory_order_relaxed)) {
-        return;
+    const std::vector<IntegerPeekCompare>* peek_ptr =
+        peek_compares_.empty() ? nullptr : &peek_compares_;
+    if (lstable_store_ != nullptr && !txn_->HasAnyPageVersionChains()) {
+      DataChunk chunk;
+      if (projection_) {
+        chunk.Initialize(projection_types_, batch_size);
+      } else {
+        chunk.Initialize(table_->GetSchema(), batch_size);
       }
-      if (const Status ts = CheckScanTimeout(); ts != Status::kSuccess) {
-        report_error(ts);
-        return;
-      }
-      const std::vector<IntegerPeekCompare>* peek_ptr =
-          peek_compares_.empty() ? nullptr : &peek_compares_;
-      if (lstable_store_ != nullptr && !txn_->HasAnyPageVersionChains()) {
-        DataChunk chunk;
-        if (projection_) {
-          chunk.Initialize(projection_types, batch_size);
-        } else {
-          chunk.Initialize(table_->GetSchema(), batch_size);
-        }
-        const size_t out_cols = projection_types.size();
-        Row row_scratch{std::vector<Value>(out_cols)};
-        const bool can_inline_simple =
-            row_filter_ != nullptr && !row_filter_->compile_decided_reject &&
-            row_filter_->disjunctive_branches.empty() && !projection_;
-        bool all_simple_inline = can_inline_simple;
-        if (can_inline_simple) {
-          for (const auto& pred : row_filter_->simple) {
-            if (pred.column_payload ||
-                pred.column >= table_->GetSchema().ColumnCount()) {
-              all_simple_inline = false;
-              break;
-            }
-            const auto& col_def = table_->GetSchema().GetColumn(pred.column);
-            const bool ok_double =
-                col_def.Type() == ValueType::kDouble &&
-                (pred.double_payload ||
-                 (pred.int_payload && !pred.constant.IsUnsigned() &&
-                  pred.int_constant >= -(int64_t{1} << 53) &&
-                  pred.int_constant <= (int64_t{1} << 53)));
-            const bool ok_int = (col_def.Type() == ValueType::kInt64 ||
-                                 col_def.Type() == ValueType::kDate) &&
-                                !col_def.IsUnsigned() && pred.int_payload &&
-                                !pred.constant.IsUnsigned();
-            if (!ok_double && !ok_int) {
-              all_simple_inline = false;
-              break;
-            }
+      const size_t out_cols = projection_types_.size();
+      Row row_scratch{std::vector<Value>(out_cols)};
+      const bool can_inline_simple =
+          row_filter_ != nullptr && !row_filter_->compile_decided_reject &&
+          row_filter_->disjunctive_branches.empty() && !projection_;
+      bool all_simple_inline = can_inline_simple;
+      if (can_inline_simple) {
+        for (const auto& pred : row_filter_->simple) {
+          if (pred.column_payload ||
+              pred.column >= table_->GetSchema().ColumnCount()) {
+            all_simple_inline = false;
+            break;
+          }
+          const auto& col_def = table_->GetSchema().GetColumn(pred.column);
+          const bool ok_double =
+              col_def.Type() == ValueType::kDouble &&
+              (pred.double_payload ||
+               (pred.int_payload && !pred.constant.IsUnsigned() &&
+                pred.int_constant >= -(int64_t{1} << 53) &&
+                pred.int_constant <= (int64_t{1} << 53)));
+          const bool ok_int = (col_def.Type() == ValueType::kInt64 ||
+                               col_def.Type() == ValueType::kDate) &&
+                              !col_def.IsUnsigned() && pred.int_payload &&
+                              !pred.constant.IsUnsigned();
+          if (!ok_double && !ok_int) {
+            all_simple_inline = false;
+            break;
           }
         }
-        const bool skip_worker_filter =
-            all_simple_inline && row_filter_->prefix_in.empty() &&
-            row_filter_->prebuilt_membership.empty() &&
-            row_filter_->prebuilt_scalar_compare.empty() &&
-            row_filter_->residual.empty();
-        const char* disable_kleene =
-            ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_BLOCK_KLEENE");
-        const bool kleene_enabled =
-            disable_kleene == nullptr || disable_kleene[0] != '1';
+      }
+      const bool skip_worker_filter =
+          all_simple_inline && row_filter_->prefix_in.empty() &&
+          row_filter_->prebuilt_membership.empty() &&
+          row_filter_->prebuilt_scalar_compare.empty() &&
+          row_filter_->residual.empty();
 
-        for (const page_id_t pid : morsels_[morsel_index]) {
-          if (cancelled_.load(std::memory_order_relaxed)) {
-            return;
-          }
-          if (const Status ts = CheckScanTimeout(); ts != Status::kSuccess) {
-            report_error(ts);
-            return;
-          }
-          if (row_filter_ != nullptr && row_filter_->compile_decided_reject) {
-            continue;
-          }
-          const LSTablePageBlock* blk = lstable_store_->FindBlock(pid);
-          if (blk == nullptr || blk->row_count == 0) {
-            continue;
-          }
-          if (!blk->MatchesZoneMaps(peek_ptr, nullptr, std::nullopt)) {
-            continue;
-          }
-          if (HasRuntimeFilters()) {
-            bool rf_block_rejected = false;
-            for (const IntRuntimeFilterEntry& rf : runtime_filters_) {
-              if (rf.group->RejectsAll()) {
+      for (const page_id_t pid : morsels_[morsel_index]) {
+        if (cancelled_.load(std::memory_order_relaxed)) {
+          return Status::kSuccess;
+        }
+        if (const Status ts = CheckScanTimeout(); ts != Status::kSuccess) {
+          return ts;
+        }
+        if (row_filter_ != nullptr && row_filter_->compile_decided_reject) {
+          continue;
+        }
+        const LSTablePageBlock* blk = lstable_store_->FindBlock(pid);
+        if (blk == nullptr || blk->row_count == 0) {
+          continue;
+        }
+        if (!blk->MatchesZoneMaps(peek_ptr, nullptr, std::nullopt)) {
+          continue;
+        }
+        if (HasRuntimeFilters()) {
+          bool rf_block_rejected = false;
+          for (const IntRuntimeFilterEntry& rf : runtime_filters_) {
+            if (rf.group->RejectsAll()) {
+              rf.group->RecordRejected(blk->row_count);
+              rf_block_rejected = true;
+              break;
+            }
+            if (rf.table_col < blk->columns.size()) {
+              const LSTableColumnBlock& rcol = blk->columns[rf.table_col];
+              if (!rcol.has_min_max ||
+                  (!rcol.is_unsigned &&
+                   rf.group->RejectRange(rcol.min_int, rcol.max_int))) {
                 rf.group->RecordRejected(blk->row_count);
                 rf_block_rejected = true;
                 break;
               }
-              if (rf.table_col < blk->columns.size()) {
-                const LSTableColumnBlock& rcol = blk->columns[rf.table_col];
-                if (!rcol.has_min_max ||
-                    (!rcol.is_unsigned &&
-                     rf.group->RejectRange(rcol.min_int, rcol.max_int))) {
-                  rf.group->RecordRejected(blk->row_count);
-                  rf_block_rejected = true;
+            }
+          }
+          if (!rf_block_rejected) {
+            for (const VarcharRuntimeFilterEntry& vf :
+                 varchar_runtime_filters_) {
+              if (vf.group->RejectsAll()) {
+                vf.group->RecordRejected(blk->row_count);
+                rf_block_rejected = true;
+                break;
+              }
+            }
+          }
+          if (!rf_block_rejected) {
+            for (const CompositeRuntimeFilterEntry& cf :
+                 composite_runtime_filters_) {
+              if (cf.group->RejectsAll()) {
+                cf.group->RecordRejected(blk->row_count);
+                rf_block_rejected = true;
+                break;
+              }
+            }
+          }
+          if (rf_block_rejected) {
+            continue;
+          }
+        }
+        bool kleene_all_pass = !row_filter_conjuncts_.empty();
+        if (!row_filter_conjuncts_.empty()) {
+          if (kleene_enabled) {
+            // Lean proof: lean/TinylambOpt/BlockKleene.lean
+            //   (aeval_contains_ceval, block_kleene_sound,
+            //    block_all_pass_sound)
+            bool kleene_skip = false;
+            for (const Expression& conj : row_filter_conjuncts_) {
+              const KleeneMask m =
+                  EvaluateBlockKleene(conj, table_->GetSchema(), *blk);
+              if (BlockKleeneCanSkip(m)) {
+                kleene_skip = true;
+                break;
+              }
+              if (!BlockKleeneAllPass(m)) {
+                kleene_all_pass = false;
+              }
+            }
+            if (kleene_skip) {
+              continue;
+            }
+          } else {
+            kleene_all_pass = false;
+          }
+        }
+        if (can_inline_simple && !kleene_all_pass) {
+          bool zone_rejected = false;
+          for (const auto& pred : row_filter_->simple) {
+            if (pred.column_payload) {
+              continue;
+            }
+            if (pred.column >= blk->columns.size()) {
+              return missing_column_status();
+            }
+            const LSTableColumnBlock& col = blk->columns[pred.column];
+            const bool is_double_cmp =
+                col.type == ValueType::kDouble &&
+                (pred.double_payload ||
+                 (pred.int_payload && !pred.constant.IsUnsigned() &&
+                  pred.int_constant >= -(int64_t{1} << 53) &&
+                  pred.int_constant <= (int64_t{1} << 53)));
+            const bool is_int_cmp = (col.type == ValueType::kInt64 ||
+                                     col.type == ValueType::kDate) &&
+                                    !col.is_unsigned && pred.int_payload &&
+                                    !pred.constant.IsUnsigned();
+            if (is_double_cmp) {
+              if (col.has_nan ||
+                  (pred.double_payload && std::isnan(pred.double_constant))) {
+                continue;
+              }
+              if (!col.has_double_min_max) {
+                zone_rejected = true;
+                break;
+              }
+              const double c = pred.double_payload
+                                   ? pred.double_constant
+                                   : static_cast<double>(pred.int_constant);
+              switch (pred.op) {
+                case BinaryOperation::kEquals:
+                  if (c < col.min_double || c > col.max_double) {
+                    zone_rejected = true;
+                  }
+                  break;
+                case BinaryOperation::kNotEquals:
+                  if (col.min_double == c && col.max_double == c) {
+                    zone_rejected = true;
+                  }
+                  break;
+                case BinaryOperation::kLessThan:
+                  if (col.min_double >= c) {
+                    zone_rejected = true;
+                  }
+                  break;
+                case BinaryOperation::kLessThanEquals:
+                  if (col.min_double > c) {
+                    zone_rejected = true;
+                  }
+                  break;
+                case BinaryOperation::kGreaterThan:
+                  if (col.max_double <= c) {
+                    zone_rejected = true;
+                  }
+                  break;
+                case BinaryOperation::kGreaterThanEquals:
+                  if (col.max_double < c) {
+                    zone_rejected = true;
+                  }
+                  break;
+                default:
+                  break;
+              }
+            } else if (is_int_cmp) {
+              if (!col.has_min_max) {
+                zone_rejected = true;
+                break;
+              }
+              const int64_t c = pred.int_constant;
+              switch (pred.op) {
+                case BinaryOperation::kEquals:
+                  if (c < col.min_int || c > col.max_int) {
+                    zone_rejected = true;
+                  }
+                  break;
+                case BinaryOperation::kNotEquals:
+                  if (col.min_int == c && col.max_int == c) {
+                    zone_rejected = true;
+                  }
+                  break;
+                case BinaryOperation::kLessThan:
+                  if (col.min_int >= c) {
+                    zone_rejected = true;
+                  }
+                  break;
+                case BinaryOperation::kLessThanEquals:
+                  if (col.min_int > c) {
+                    zone_rejected = true;
+                  }
+                  break;
+                case BinaryOperation::kGreaterThan:
+                  if (col.max_int <= c) {
+                    zone_rejected = true;
+                  }
+                  break;
+                case BinaryOperation::kGreaterThanEquals:
+                  if (col.max_int < c) {
+                    zone_rejected = true;
+                  }
+                  break;
+                default:
+                  break;
+              }
+            }
+            if (zone_rejected) {
+              break;
+            }
+          }
+          if (zone_rejected) {
+            continue;
+          }
+        }
+
+        std::string rf_tuple_buf;
+        BatchedRejectCounts blk_int_rejected;
+        BatchedRejectCounts blk_varchar_rejected;
+        BatchedRejectCounts blk_composite_rejected;
+        struct BlockRejectFlushGuard {
+          BatchedRejectCounts& ic;
+          BatchedRejectCounts& vc;
+          BatchedRejectCounts& cc;
+          const std::vector<IntRuntimeFilterEntry>& rf;
+          const std::vector<VarcharRuntimeFilterEntry>& vf;
+          const std::vector<CompositeRuntimeFilterEntry>& cf;
+          ~BlockRejectFlushGuard() {
+            if (!rf.empty()) {
+              ic.Flush(rf);
+            }
+            if (!vf.empty()) {
+              vc.Flush(vf);
+            }
+            if (!cf.empty()) {
+              cc.Flush(cf);
+            }
+          }
+        } blk_reject_flush{
+            blk_int_rejected,         blk_varchar_rejected,
+            blk_composite_rejected,   runtime_filters_,
+            varchar_runtime_filters_, composite_runtime_filters_};
+        for (uint32_t r = 0; r < blk->row_count; ++r) {
+          if (HasRuntimeFilters()) {
+            bool rf_rejected = false;
+            for (size_t ri = 0; ri < runtime_filters_.size(); ++ri) {
+              const IntRuntimeFilterEntry& rf = runtime_filters_[ri];
+              if (rf.table_col >= blk->columns.size()) {
+                continue;
+              }
+              const LSTableColumnBlock& rcol = blk->columns[rf.table_col];
+              if (rcol.IsNull(r) ||
+                  (!rcol.is_unsigned && rf.group->Reject(rcol.IntAt(r)))) {
+                blk_int_rejected.Add(ri);
+                rf_rejected = true;
+                break;
+              }
+            }
+            if (!rf_rejected) {
+              for (size_t vi = 0; vi < varchar_runtime_filters_.size(); ++vi) {
+                const VarcharRuntimeFilterEntry& vf =
+                    varchar_runtime_filters_[vi];
+                if (vf.table_col >= blk->columns.size()) {
+                  continue;
+                }
+                const LSTableColumnBlock& vcol = blk->columns[vf.table_col];
+                if (vcol.IsNull(r) ||
+                    (vcol.type == ValueType::kVarChar &&
+                     vf.group->RejectString(vcol.VarcharAt(r)))) {
+                  blk_varchar_rejected.Add(vi);
+                  rf_rejected = true;
                   break;
                 }
               }
             }
-            if (!rf_block_rejected) {
-              for (const VarcharRuntimeFilterEntry& vf :
-                   varchar_runtime_filters_) {
-                if (vf.group->RejectsAll()) {
-                  vf.group->RecordRejected(blk->row_count);
-                  rf_block_rejected = true;
+            if (!rf_rejected && !composite_runtime_filters_.empty()) {
+              for (size_t ci = 0; ci < composite_runtime_filters_.size();
+                   ++ci) {
+                const CompositeRuntimeFilterEntry& cf =
+                    composite_runtime_filters_[ci];
+                rf_tuple_buf.clear();
+                bool any_null = false;
+                bool type_ok = true;
+                for (size_t i = 0; i < cf.table_cols.size(); ++i) {
+                  const slot_t tc = cf.table_cols[i];
+                  if (tc >= blk->columns.size() || blk->columns[tc].IsNull(r)) {
+                    any_null = true;
+                    break;
+                  }
+                  const LSTableColumnBlock& ccol = blk->columns[tc];
+                  if (ccol.type == ValueType::kInt64 ||
+                      ccol.type == ValueType::kDate) {
+                    AppendTupleKeyInt64(&rf_tuple_buf, ccol.IntAt(r));
+                  } else if (ccol.type == ValueType::kVarChar) {
+                    AppendTupleKeyString(&rf_tuple_buf, ccol.VarcharAt(r),
+                                         cf.case_insensitive[i]);
+                  } else {
+                    type_ok = false;
+                    break;
+                  }
+                }
+                if (any_null ||
+                    (type_ok && cf.group->RejectString(rf_tuple_buf))) {
+                  blk_composite_rejected.Add(ci);
+                  rf_rejected = true;
                   break;
                 }
               }
             }
-            if (!rf_block_rejected) {
-              for (const CompositeRuntimeFilterEntry& cf :
-                   composite_runtime_filters_) {
-                if (cf.group->RejectsAll()) {
-                  cf.group->RecordRejected(blk->row_count);
-                  rf_block_rejected = true;
-                  break;
-                }
-              }
-            }
-            if (rf_block_rejected) {
+            if (rf_rejected) {
               continue;
             }
           }
-          bool kleene_all_pass = !row_filter_conjuncts_.empty();
-          if (!row_filter_conjuncts_.empty()) {
-            if (kleene_enabled) {
-              // Lean proof: lean/TinylambOpt/BlockKleene.lean
-              //   (aeval_contains_ceval, block_kleene_sound,
-              //    block_all_pass_sound)
-              bool kleene_skip = false;
-              for (const Expression& conj : row_filter_conjuncts_) {
-                const KleeneMask m =
-                    EvaluateBlockKleene(conj, table_->GetSchema(), *blk);
-                if (BlockKleeneCanSkip(m)) {
-                  kleene_skip = true;
-                  break;
-                }
-                if (!BlockKleeneAllPass(m)) {
-                  kleene_all_pass = false;
-                }
+          if (peek_ptr != nullptr) {
+            bool peek_ok = true;
+            for (const IntegerPeekCompare& pred : *peek_ptr) {
+              const LSTableColumnBlock& pcol = blk->columns[pred.column];
+              if (pcol.IsNull(r) ||
+                  !MatchIntegerCompare(pcol.IntAt(r), pred.op, pred.constant,
+                                       pcol.is_unsigned)) {
+                peek_ok = false;
+                break;
               }
-              if (kleene_skip) {
-                continue;
-              }
-            } else {
-              kleene_all_pass = false;
+            }
+            if (!peek_ok) {
+              continue;
             }
           }
           if (can_inline_simple && !kleene_all_pass) {
-            bool zone_rejected = false;
+            bool simple_ok = true;
             for (const auto& pred : row_filter_->simple) {
               if (pred.column_payload) {
                 continue;
               }
               if (pred.column >= blk->columns.size()) {
-                report_missing_column();
-                return;
+                return missing_column_status();
               }
               const LSTableColumnBlock& col = blk->columns[pred.column];
               const bool is_double_cmp =
@@ -1712,633 +1873,331 @@ void ParallelScan::RunWorker(size_t batch_size, size_t worker_index) {
                                        col.type == ValueType::kDate) &&
                                       !col.is_unsigned && pred.int_payload &&
                                       !pred.constant.IsUnsigned();
+              if (!is_double_cmp && !is_int_cmp) {
+                continue;
+              }
+              if (col.IsNull(r)) {
+                simple_ok = false;
+                break;
+              }
               if (is_double_cmp) {
-                if (col.has_nan ||
-                    (pred.double_payload && std::isnan(pred.double_constant))) {
-                  continue;
-                }
-                if (!col.has_double_min_max) {
-                  zone_rejected = true;
-                  break;
-                }
+                const auto v = std::bit_cast<double>(col.IntAt(r));
                 const double c = pred.double_payload
                                      ? pred.double_constant
                                      : static_cast<double>(pred.int_constant);
+                bool ok = false;
                 switch (pred.op) {
                   case BinaryOperation::kEquals:
-                    if (c < col.min_double || c > col.max_double) {
-                      zone_rejected = true;
-                    }
+                    ok = (v == c);
                     break;
                   case BinaryOperation::kNotEquals:
-                    if (col.min_double == c && col.max_double == c) {
-                      zone_rejected = true;
-                    }
+                    ok = (v != c);
                     break;
                   case BinaryOperation::kLessThan:
-                    if (col.min_double >= c) {
-                      zone_rejected = true;
-                    }
+                    ok = (v < c);
                     break;
                   case BinaryOperation::kLessThanEquals:
-                    if (col.min_double > c) {
-                      zone_rejected = true;
-                    }
+                    ok = (v <= c);
                     break;
                   case BinaryOperation::kGreaterThan:
-                    if (col.max_double <= c) {
-                      zone_rejected = true;
-                    }
+                    ok = (v > c);
                     break;
                   case BinaryOperation::kGreaterThanEquals:
-                    if (col.max_double < c) {
-                      zone_rejected = true;
-                    }
+                    ok = (v >= c);
                     break;
                   default:
+                    ok = true;
                     break;
                 }
-              } else if (is_int_cmp) {
-                if (!col.has_min_max) {
-                  zone_rejected = true;
-                  break;
-                }
-                const int64_t c = pred.int_constant;
-                switch (pred.op) {
-                  case BinaryOperation::kEquals:
-                    if (c < col.min_int || c > col.max_int) {
-                      zone_rejected = true;
-                    }
-                    break;
-                  case BinaryOperation::kNotEquals:
-                    if (col.min_int == c && col.max_int == c) {
-                      zone_rejected = true;
-                    }
-                    break;
-                  case BinaryOperation::kLessThan:
-                    if (col.min_int >= c) {
-                      zone_rejected = true;
-                    }
-                    break;
-                  case BinaryOperation::kLessThanEquals:
-                    if (col.min_int > c) {
-                      zone_rejected = true;
-                    }
-                    break;
-                  case BinaryOperation::kGreaterThan:
-                    if (col.max_int <= c) {
-                      zone_rejected = true;
-                    }
-                    break;
-                  case BinaryOperation::kGreaterThanEquals:
-                    if (col.max_int < c) {
-                      zone_rejected = true;
-                    }
-                    break;
-                  default:
-                    break;
-                }
-              }
-              if (zone_rejected) {
-                break;
-              }
-            }
-            if (zone_rejected) {
-              continue;
-            }
-          }
-
-          std::string rf_tuple_buf;
-          BatchedRejectCounts blk_int_rejected;
-          BatchedRejectCounts blk_varchar_rejected;
-          BatchedRejectCounts blk_composite_rejected;
-          struct BlockRejectFlushGuard {
-            BatchedRejectCounts& ic;
-            BatchedRejectCounts& vc;
-            BatchedRejectCounts& cc;
-            const std::vector<IntRuntimeFilterEntry>& rf;
-            const std::vector<VarcharRuntimeFilterEntry>& vf;
-            const std::vector<CompositeRuntimeFilterEntry>& cf;
-            ~BlockRejectFlushGuard() {
-              if (!rf.empty()) {
-                ic.Flush(rf);
-              }
-              if (!vf.empty()) {
-                vc.Flush(vf);
-              }
-              if (!cf.empty()) {
-                cc.Flush(cf);
-              }
-            }
-          } blk_reject_flush{
-              blk_int_rejected,         blk_varchar_rejected,
-              blk_composite_rejected,   runtime_filters_,
-              varchar_runtime_filters_, composite_runtime_filters_};
-          for (uint32_t r = 0; r < blk->row_count; ++r) {
-            if (HasRuntimeFilters()) {
-              bool rf_rejected = false;
-              for (size_t ri = 0; ri < runtime_filters_.size(); ++ri) {
-                const IntRuntimeFilterEntry& rf = runtime_filters_[ri];
-                if (rf.table_col >= blk->columns.size()) {
-                  continue;
-                }
-                const LSTableColumnBlock& rcol = blk->columns[rf.table_col];
-                if (rcol.IsNull(r) ||
-                    (!rcol.is_unsigned && rf.group->Reject(rcol.IntAt(r)))) {
-                  blk_int_rejected.Add(ri);
-                  rf_rejected = true;
-                  break;
-                }
-              }
-              if (!rf_rejected) {
-                for (size_t vi = 0; vi < varchar_runtime_filters_.size();
-                     ++vi) {
-                  const VarcharRuntimeFilterEntry& vf =
-                      varchar_runtime_filters_[vi];
-                  if (vf.table_col >= blk->columns.size()) {
-                    continue;
-                  }
-                  const LSTableColumnBlock& vcol = blk->columns[vf.table_col];
-                  if (vcol.IsNull(r) ||
-                      (vcol.type == ValueType::kVarChar &&
-                       vf.group->RejectString(vcol.VarcharAt(r)))) {
-                    blk_varchar_rejected.Add(vi);
-                    rf_rejected = true;
-                    break;
-                  }
-                }
-              }
-              if (!rf_rejected && !composite_runtime_filters_.empty()) {
-                for (size_t ci = 0; ci < composite_runtime_filters_.size();
-                     ++ci) {
-                  const CompositeRuntimeFilterEntry& cf =
-                      composite_runtime_filters_[ci];
-                  rf_tuple_buf.clear();
-                  bool any_null = false;
-                  bool type_ok = true;
-                  for (size_t i = 0; i < cf.table_cols.size(); ++i) {
-                    const slot_t tc = cf.table_cols[i];
-                    if (tc >= blk->columns.size() ||
-                        blk->columns[tc].IsNull(r)) {
-                      any_null = true;
-                      break;
-                    }
-                    const LSTableColumnBlock& ccol = blk->columns[tc];
-                    if (ccol.type == ValueType::kInt64 ||
-                        ccol.type == ValueType::kDate) {
-                      AppendTupleKeyInt64(&rf_tuple_buf, ccol.IntAt(r));
-                    } else if (ccol.type == ValueType::kVarChar) {
-                      AppendTupleKeyString(&rf_tuple_buf, ccol.VarcharAt(r),
-                                           cf.case_insensitive[i]);
-                    } else {
-                      type_ok = false;
-                      break;
-                    }
-                  }
-                  if (any_null ||
-                      (type_ok && cf.group->RejectString(rf_tuple_buf))) {
-                    blk_composite_rejected.Add(ci);
-                    rf_rejected = true;
-                    break;
-                  }
-                }
-              }
-              if (rf_rejected) {
-                continue;
-              }
-            }
-            if (peek_ptr != nullptr) {
-              bool peek_ok = true;
-              for (const IntegerPeekCompare& pred : *peek_ptr) {
-                const LSTableColumnBlock& pcol = blk->columns[pred.column];
-                if (pcol.IsNull(r) ||
-                    !MatchIntegerCompare(pcol.IntAt(r), pred.op, pred.constant,
-                                         pcol.is_unsigned)) {
-                  peek_ok = false;
-                  break;
-                }
-              }
-              if (!peek_ok) {
-                continue;
-              }
-            }
-            if (can_inline_simple && !kleene_all_pass) {
-              bool simple_ok = true;
-              for (const auto& pred : row_filter_->simple) {
-                if (pred.column_payload) {
-                  continue;
-                }
-                if (pred.column >= blk->columns.size()) {
-                  report_missing_column();
-                  return;
-                }
-                const LSTableColumnBlock& col = blk->columns[pred.column];
-                const bool is_double_cmp =
-                    col.type == ValueType::kDouble &&
-                    (pred.double_payload ||
-                     (pred.int_payload && !pred.constant.IsUnsigned() &&
-                      pred.int_constant >= -(int64_t{1} << 53) &&
-                      pred.int_constant <= (int64_t{1} << 53)));
-                const bool is_int_cmp = (col.type == ValueType::kInt64 ||
-                                         col.type == ValueType::kDate) &&
-                                        !col.is_unsigned && pred.int_payload &&
-                                        !pred.constant.IsUnsigned();
-                if (!is_double_cmp && !is_int_cmp) {
-                  continue;
-                }
-                if (col.IsNull(r)) {
+                if (!ok) {
                   simple_ok = false;
                   break;
                 }
-                if (is_double_cmp) {
-                  const auto v = std::bit_cast<double>(col.IntAt(r));
-                  const double c = pred.double_payload
-                                       ? pred.double_constant
-                                       : static_cast<double>(pred.int_constant);
-                  bool ok = false;
-                  switch (pred.op) {
-                    case BinaryOperation::kEquals:
-                      ok = (v == c);
-                      break;
-                    case BinaryOperation::kNotEquals:
-                      ok = (v != c);
-                      break;
-                    case BinaryOperation::kLessThan:
-                      ok = (v < c);
-                      break;
-                    case BinaryOperation::kLessThanEquals:
-                      ok = (v <= c);
-                      break;
-                    case BinaryOperation::kGreaterThan:
-                      ok = (v > c);
-                      break;
-                    case BinaryOperation::kGreaterThanEquals:
-                      ok = (v >= c);
-                      break;
-                    default:
-                      ok = true;
-                      break;
-                  }
-                  if (!ok) {
-                    simple_ok = false;
-                    break;
-                  }
-                } else {
-                  if (!MatchIntegerCompare(col.IntAt(r), pred.op,
-                                           pred.int_constant)) {
-                    simple_ok = false;
-                    break;
-                  }
-                }
-              }
-              if (!simple_ok) {
-                continue;
-              }
-            }
-            for (size_t i = 0; i < out_cols; ++i) {
-              const slot_t full_col =
-                  projection_ ? (*projection_)[i] : static_cast<slot_t>(i);
-              const LSTableColumnBlock& col = blk->columns[full_col];
-              Value& cell = row_scratch[i];
-              if (col.IsNull(r)) {
-                cell = Value();
-                continue;
-              }
-              switch (col.type) {
-                case ValueType::kInt64:
-                  cell = Value(col.IntAt(r));
-                  if (col.is_unsigned) {
-                    cell.SetUnsigned();
-                  }
-                  break;
-                case ValueType::kDate:
-                  cell.type = ValueType::kDate;
-                  cell.value.int_value = col.IntAt(r);
-                  break;
-                case ValueType::kDouble:
-                  cell = Value(std::bit_cast<double>(col.IntAt(r)));
-                  break;
-                case ValueType::kVarChar:
-                  cell = Value(std::string(col.VarcharAt(r)));
-                  break;
-                case ValueType::kBytes:
-                  cell = Value::Bytes(col.VarcharAt(r));
-                  break;
-                default:
-                  cell = Value();
-                  break;
-              }
-            }
-            const RowPosition position(pid, blk->SlotAt(r));
-            if (row_filter_ != nullptr && !skip_worker_filter &&
-                !kleene_all_pass) {
-              const int decision = relational_detail::MatchScanFilterWorker(
-                  row_scratch, RowSchema(), *row_filter_,
-                  *row_filter_programs_);
-              if (decision == 0) {
-                continue;
-              }
-              if (decision == 2) {
-                if (!chunk.Empty()) {
-                  if (!Enqueue(morsel_index, std::move(chunk))) {
-                    return;
-                  }
-                  chunk = DataChunk{};
-                  if (projection_) {
-                    chunk.Initialize(projection_types, batch_size);
-                  } else {
-                    chunk.Initialize(table_->GetSchema(), batch_size);
-                  }
-                }
-                DataChunk deferred_chunk;
-                if (projection_) {
-                  deferred_chunk.Initialize(projection_types, 1);
-                } else {
-                  deferred_chunk.Initialize(table_->GetSchema(), 1);
-                }
-                deferred_chunk.Append(static_cast<const Row&>(row_scratch),
-                                      position);
-                if (!Enqueue(morsel_index, std::move(deferred_chunk),
-                             /*needs_recheck=*/true)) {
-                  return;
-                }
-                continue;
-              }
-            }
-            chunk.Append(static_cast<const Row&>(row_scratch), position);
-            if (chunk.Size() == batch_size) {
-              if (!Enqueue(morsel_index, std::move(chunk))) {
-                return;
-              }
-              chunk = DataChunk{};
-              if (projection_) {
-                chunk.Initialize(projection_types, batch_size);
               } else {
-                chunk.Initialize(table_->GetSchema(), batch_size);
+                if (!MatchIntegerCompare(col.IntAt(r), pred.op,
+                                         pred.int_constant)) {
+                  simple_ok = false;
+                  break;
+                }
               }
+            }
+            if (!simple_ok) {
+              continue;
+            }
+          }
+          for (size_t i = 0; i < out_cols; ++i) {
+            const slot_t full_col =
+                projection_ ? (*projection_)[i] : static_cast<slot_t>(i);
+            const LSTableColumnBlock& col = blk->columns[full_col];
+            Value& cell = row_scratch[i];
+            if (col.IsNull(r)) {
+              cell = Value();
+              continue;
+            }
+            switch (col.type) {
+              case ValueType::kInt64:
+                cell = Value(col.IntAt(r));
+                if (col.is_unsigned) {
+                  cell.SetUnsigned();
+                }
+                break;
+              case ValueType::kDate:
+                cell.type = ValueType::kDate;
+                cell.value.int_value = col.IntAt(r);
+                break;
+              case ValueType::kDouble:
+                cell = Value(std::bit_cast<double>(col.IntAt(r)));
+                break;
+              case ValueType::kVarChar:
+                cell = Value(std::string(col.VarcharAt(r)));
+                break;
+              case ValueType::kBytes:
+                cell = Value::Bytes(col.VarcharAt(r));
+                break;
+              default:
+                cell = Value();
+                break;
+            }
+          }
+          const RowPosition position(pid, blk->SlotAt(r));
+          if (row_filter_ != nullptr && !skip_worker_filter &&
+              !kleene_all_pass) {
+            const int decision = relational_detail::MatchScanFilterWorker(
+                row_scratch, RowSchema(), *row_filter_, *row_filter_programs_);
+            if (decision == 0) {
+              continue;
+            }
+            if (decision == 2) {
+              if (!chunk.Empty()) {
+                out_chunks->push_back(InflightChunk{.chunk = std::move(chunk),
+                                                    .needs_recheck = false});
+                chunk = DataChunk{};
+                if (projection_) {
+                  chunk.Initialize(projection_types_, batch_size);
+                } else {
+                  chunk.Initialize(table_->GetSchema(), batch_size);
+                }
+              }
+              DataChunk deferred_chunk;
+              if (projection_) {
+                deferred_chunk.Initialize(projection_types_, 1);
+              } else {
+                deferred_chunk.Initialize(table_->GetSchema(), 1);
+              }
+              deferred_chunk.Append(static_cast<const Row&>(row_scratch),
+                                    position);
+              out_chunks->push_back(InflightChunk{
+                  .chunk = std::move(deferred_chunk), .needs_recheck = true});
+              continue;
+            }
+          }
+          chunk.Append(static_cast<const Row&>(row_scratch), position);
+          if (chunk.Size() == batch_size) {
+            out_chunks->push_back(InflightChunk{.chunk = std::move(chunk),
+                                                .needs_recheck = false});
+            chunk = DataChunk{};
+            if (projection_) {
+              chunk.Initialize(projection_types_, batch_size);
+            } else {
+              chunk.Initialize(table_->GetSchema(), batch_size);
             }
           }
         }
-        if (!chunk.Empty()) {
-          if (!Enqueue(morsel_index, std::move(chunk))) {
-            return;
-          }
-          chunk = DataChunk{};
-        }
-        {
-          std::scoped_lock lock(mutex_);
-          morsels_done_[morsel_index] = true;
-        }
-        ready_cv_.notify_all();
-        continue;
       }
-      Iterator iterator =
-          table_->BeginMorselScan(*txn_, morsels_[morsel_index], projection_,
-                                  nullptr, std::nullopt, peek_ptr);
-      for (size_t ri = 0; ri < runtime_filters_.size(); ++ri) {
-        const auto& rf = runtime_filters_[ri];
-        if (ri == 0) {
-          iterator.SetRuntimeFilter(rf.group.get(), rf.table_col, rf.type);
-        } else {
-          iterator.AddExtraRuntimeFilter(rf.group.get(), rf.table_col, rf.type);
-        }
+      if (!chunk.Empty()) {
+        out_chunks->push_back(
+            InflightChunk{.chunk = std::move(chunk), .needs_recheck = false});
       }
-      for (const VarcharRuntimeFilterEntry& vf : varchar_runtime_filters_) {
-        iterator.AddVarcharRuntimeFilter(vf.group.get(), vf.table_col);
-      }
-      for (const CompositeRuntimeFilterEntry& cf : composite_runtime_filters_) {
-        std::vector<uint8_t> ci_flags;
-        ci_flags.reserve(cf.case_insensitive.size());
-        for (const bool ci : cf.case_insensitive) {
-          ci_flags.push_back(ci ? 1 : 0);
-        }
-        iterator.AddCompositeRuntimeFilter(cf.group.get(), cf.table_cols,
-                                           ci_flags);
-      }
-      // The layout never changes across refill, so Initialize is the single
-      // reset path for both the first and subsequent chunks.
-      DataChunk chunk;
-      if (projection_) {
-        chunk.Initialize(projection_types, batch_size);
+      return Status::kSuccess;
+    }
+    Iterator iterator =
+        table_->BeginMorselScan(*txn_, morsels_[morsel_index], projection_,
+                                nullptr, std::nullopt, peek_ptr);
+    for (size_t ri = 0; ri < runtime_filters_.size(); ++ri) {
+      const auto& rf = runtime_filters_[ri];
+      if (ri == 0) {
+        iterator.SetRuntimeFilter(rf.group.get(), rf.table_col, rf.type);
       } else {
-        chunk.Initialize(table_->GetSchema(), batch_size);
+        iterator.AddExtraRuntimeFilter(rf.group.get(), rf.table_col, rf.type);
       }
-      std::string iter_tuple_buf;
-      BatchedRejectCounts iter_varchar_rejected;
-      BatchedRejectCounts iter_composite_rejected;
-      struct IterRejectFlushGuard {
-        BatchedRejectCounts& vc;
-        BatchedRejectCounts& cc;
-        const std::vector<VarcharRuntimeFilterEntry>& vf;
-        const std::vector<CompositeRuntimeFilterEntry>& cf;
-        ~IterRejectFlushGuard() {
-          if (!vf.empty()) {
-            vc.Flush(vf);
-          }
-          if (!cf.empty()) {
-            cc.Flush(cf);
-          }
+    }
+    for (const VarcharRuntimeFilterEntry& vf : varchar_runtime_filters_) {
+      iterator.AddVarcharRuntimeFilter(vf.group.get(), vf.table_col);
+    }
+    for (const CompositeRuntimeFilterEntry& cf : composite_runtime_filters_) {
+      std::vector<uint8_t> ci_flags;
+      ci_flags.reserve(cf.case_insensitive.size());
+      for (const bool ci : cf.case_insensitive) {
+        ci_flags.push_back(ci ? 1 : 0);
+      }
+      iterator.AddCompositeRuntimeFilter(cf.group.get(), cf.table_cols,
+                                         ci_flags);
+    }
+    // The layout never changes across refill, so Initialize is the single
+    // reset path for both the first and subsequent chunks.
+    DataChunk chunk;
+    if (projection_) {
+      chunk.Initialize(projection_types_, batch_size);
+    } else {
+      chunk.Initialize(table_->GetSchema(), batch_size);
+    }
+    std::string iter_tuple_buf;
+    BatchedRejectCounts iter_varchar_rejected;
+    BatchedRejectCounts iter_composite_rejected;
+    struct IterRejectFlushGuard {
+      BatchedRejectCounts& vc;
+      BatchedRejectCounts& cc;
+      const std::vector<VarcharRuntimeFilterEntry>& vf;
+      const std::vector<CompositeRuntimeFilterEntry>& cf;
+      ~IterRejectFlushGuard() {
+        if (!vf.empty()) {
+          vc.Flush(vf);
         }
-      } iter_reject_flush{iter_varchar_rejected, iter_composite_rejected,
-                          varchar_runtime_filters_, composite_runtime_filters_};
-      while (iterator.IsValid()) {
+        if (!cf.empty()) {
+          cc.Flush(cf);
+        }
+      }
+    } iter_reject_flush{iter_varchar_rejected, iter_composite_rejected,
+                        varchar_runtime_filters_, composite_runtime_filters_};
+    size_t iter_steps = 0;
+    while (iterator.IsValid()) {
+      if ((iter_steps++ & 255U) == 0) {
         if (cancelled_.load(std::memory_order_relaxed)) {
           iterator.DropPageLatch();
-          return;
+          return Status::kSuccess;
         }
-        const RowPosition position = iterator.Position();
-        if (!varchar_runtime_filters_.empty() ||
-            !composite_runtime_filters_.empty()) {
-          const Row& row = *iterator;
-          bool rf_rejected = false;
-          if (!iterator.EnforcesVarcharRuntimeFilters()) {
-            for (size_t vi = 0; vi < varchar_runtime_filters_.size(); ++vi) {
-              const VarcharRuntimeFilterEntry& vf =
-                  varchar_runtime_filters_[vi];
-              if (vf.output_col >= row.Count() || row[vf.output_col].IsNull() ||
-                  (row[vf.output_col].type == ValueType::kVarChar &&
-                   vf.group->RejectString(
-                       row[vf.output_col].value.varchar_value))) {
-                iter_varchar_rejected.Add(vi);
-                rf_rejected = true;
-                break;
-              }
-            }
-          }
-          if (!rf_rejected && !iterator.EnforcesCompositeRuntimeFilters() &&
-              !composite_runtime_filters_.empty()) {
-            for (size_t ci = 0; ci < composite_runtime_filters_.size(); ++ci) {
-              const CompositeRuntimeFilterEntry& cf =
-                  composite_runtime_filters_[ci];
-              iter_tuple_buf.clear();
-              bool any_null = false;
-              bool type_ok = true;
-              for (size_t i = 0; i < cf.output_cols.size(); ++i) {
-                const slot_t oc = cf.output_cols[i];
-                if (oc >= row.Count() || row[oc].IsNull()) {
-                  any_null = true;
-                  break;
-                }
-                const Value& v = row[oc];
-                if (v.type == ValueType::kInt64 || v.type == ValueType::kDate) {
-                  AppendTupleKeyInt64(&iter_tuple_buf, v.value.int_value);
-                } else if (v.type == ValueType::kVarChar) {
-                  AppendTupleKeyString(&iter_tuple_buf, v.value.varchar_value,
-                                       cf.case_insensitive[i]);
-                } else {
-                  type_ok = false;
-                  break;
-                }
-              }
-              if (any_null ||
-                  (type_ok && cf.group->RejectString(iter_tuple_buf))) {
-                iter_composite_rejected.Add(ci);
-                rf_rejected = true;
-                break;
-              }
-            }
-          }
-          if (rf_rejected) {
-            ++iterator;
-            continue;
-          }
-        }
-        if (row_filter_ != nullptr) {
-          // Decide the row inside the decode worker: rejected rows never
-          // reach a chunk, so the consumer thread pays nothing for them.
-          const int decision = relational_detail::MatchScanFilterWorker(
-              *iterator, RowSchema(), *row_filter_, *row_filter_programs_);
-          if (decision == 0) {
-            ++iterator;
-            continue;
-          }
-          if (decision == 2) {
-            // The program raised; enqueue the row in-order for context-free
-            // AST re-check on the consumer thread so early-stopping consumers
-            // like LIMIT observe the exact same errors and rows as serial
-            // Selection (#39406).
-            Row deferred_row = *iterator;
-            ++iterator;
-            iterator.DropPageLatch();
-            if (!chunk.Empty()) {
-              if (!Enqueue(morsel_index, std::move(chunk))) {
-                return;
-              }
-              chunk = DataChunk{};
-              if (projection_) {
-                chunk.Initialize(projection_types, batch_size);
-              } else {
-                chunk.Initialize(table_->GetSchema(), batch_size);
-              }
-            }
-            DataChunk deferred_chunk;
-            if (projection_) {
-              deferred_chunk.Initialize(projection_types, 1);
-            } else {
-              deferred_chunk.Initialize(table_->GetSchema(), 1);
-            }
-            deferred_chunk.Append(std::move(deferred_row), position);
-            if (!Enqueue(morsel_index, std::move(deferred_chunk),
-                         /*needs_recheck=*/true)) {
-              return;
-            }
-            continue;
-          }
-        }
-        if (copy_append) {
-          chunk.Append(static_cast<const Row&>(*iterator), position);
-        } else {
-          chunk.Append(std::move(*iterator), position);
-        }
-        ++iterator;
-        if (chunk.Size() == batch_size) {
-          // Never block on a full output queue while holding a page latch:
-          // a writer waiting for that latch could be the very consumer that
-          // would otherwise drain the queue.
+        if (const Status ts = CheckScanTimeout(); ts != Status::kSuccess) {
           iterator.DropPageLatch();
-          if (!Enqueue(morsel_index, std::move(chunk))) {
-            return;
+          return ts;
+        }
+      }
+      const RowPosition position = iterator.Position();
+      if (!varchar_runtime_filters_.empty() ||
+          !composite_runtime_filters_.empty()) {
+        const Row& row = *iterator;
+        bool rf_rejected = false;
+        if (!iterator.EnforcesVarcharRuntimeFilters()) {
+          for (size_t vi = 0; vi < varchar_runtime_filters_.size(); ++vi) {
+            const VarcharRuntimeFilterEntry& vf = varchar_runtime_filters_[vi];
+            if (vf.output_col >= row.Count() || row[vf.output_col].IsNull() ||
+                (row[vf.output_col].type == ValueType::kVarChar &&
+                 vf.group->RejectString(
+                     row[vf.output_col].value.varchar_value))) {
+              iter_varchar_rejected.Add(vi);
+              rf_rejected = true;
+              break;
+            }
           }
-          // The chunk above was handed off; start the refill from a
-          // well-defined state instead of re-initializing a moved-from one.
-          chunk = DataChunk{};
+        }
+        if (!rf_rejected && !iterator.EnforcesCompositeRuntimeFilters() &&
+            !composite_runtime_filters_.empty()) {
+          for (size_t ci = 0; ci < composite_runtime_filters_.size(); ++ci) {
+            const CompositeRuntimeFilterEntry& cf =
+                composite_runtime_filters_[ci];
+            iter_tuple_buf.clear();
+            bool any_null = false;
+            bool type_ok = true;
+            for (size_t i = 0; i < cf.output_cols.size(); ++i) {
+              const slot_t oc = cf.output_cols[i];
+              if (oc >= row.Count() || row[oc].IsNull()) {
+                any_null = true;
+                break;
+              }
+              const Value& v = row[oc];
+              if (v.type == ValueType::kInt64 || v.type == ValueType::kDate) {
+                AppendTupleKeyInt64(&iter_tuple_buf, v.value.int_value);
+              } else if (v.type == ValueType::kVarChar) {
+                AppendTupleKeyString(&iter_tuple_buf, v.value.varchar_value,
+                                     cf.case_insensitive[i]);
+              } else {
+                type_ok = false;
+                break;
+              }
+            }
+            if (any_null ||
+                (type_ok && cf.group->RejectString(iter_tuple_buf))) {
+              iter_composite_rejected.Add(ci);
+              rf_rejected = true;
+              break;
+            }
+          }
+        }
+        if (rf_rejected) {
+          ++iterator;
+          continue;
+        }
+      }
+      if (row_filter_ != nullptr) {
+        // Decide the row inside the decode worker: rejected rows never
+        // reach a chunk, so the consumer thread pays nothing for them.
+        const int decision = relational_detail::MatchScanFilterWorker(
+            *iterator, RowSchema(), *row_filter_, *row_filter_programs_);
+        if (decision == 0) {
+          ++iterator;
+          continue;
+        }
+        if (decision == 2) {
+          // The program raised; enqueue the row in-order for context-free
+          // AST re-check on the consumer thread so early-stopping consumers
+          // like LIMIT observe the exact same errors and rows as serial
+          // Selection (#39406).
+          Row deferred_row = *iterator;
+          ++iterator;
+          iterator.DropPageLatch();
+          if (!chunk.Empty()) {
+            out_chunks->push_back(InflightChunk{.chunk = std::move(chunk),
+                                                .needs_recheck = false});
+            chunk = DataChunk{};
+            if (projection_) {
+              chunk.Initialize(projection_types_, batch_size);
+            } else {
+              chunk.Initialize(table_->GetSchema(), batch_size);
+            }
+          }
+          DataChunk deferred_chunk;
           if (projection_) {
-            chunk.Initialize(projection_types, batch_size);
+            deferred_chunk.Initialize(projection_types_, 1);
           } else {
-            chunk.Initialize(table_->GetSchema(), batch_size);
+            deferred_chunk.Initialize(table_->GetSchema(), 1);
           }
+          deferred_chunk.Append(std::move(deferred_row), position);
+          out_chunks->push_back(InflightChunk{
+              .chunk = std::move(deferred_chunk), .needs_recheck = true});
+          continue;
         }
       }
-      bool scan_failed = false;
-      if (iterator.GetStatus() != Status::kSuccess) {
-        std::scoped_lock lock(mutex_);
-        if (worker_status_ == Status::kSuccess) {
-          worker_status_ = iterator.GetStatus();
-        }
-        cancelled_.store(true, std::memory_order_release);
-        scan_failed = true;
+      if (copy_append_) {
+        chunk.Append(static_cast<const Row&>(*iterator), position);
+      } else {
+        chunk.Append(std::move(*iterator), position);
       }
-      iterator.DropPageLatch();
-
-      if (!scan_failed && !chunk.Empty()) {
-        if (!Enqueue(morsel_index, std::move(chunk))) {
-          return;
-        }
-        // Handing off moved out of `chunk`; restore a well-defined state so
-        // the next morsel iteration starts from a fresh object.
+      ++iterator;
+      if (chunk.Size() == batch_size) {
+        out_chunks->push_back(
+            InflightChunk{.chunk = std::move(chunk), .needs_recheck = false});
+        // The chunk above was handed off; start the refill from a
+        // well-defined state instead of re-initializing a moved-from one.
         chunk = DataChunk{};
+        if (projection_) {
+          chunk.Initialize(projection_types_, batch_size);
+        } else {
+          chunk.Initialize(table_->GetSchema(), batch_size);
+        }
       }
-      {
-        // The morsel is fully decoded and all of its chunks are queued; the
-        // consumer may now advance past it once it drained them (an empty
-        // morsel records only this flag).
-        std::scoped_lock lock(mutex_);
-        morsels_done_[morsel_index] = true;
-      }
-      ready_cv_.notify_all();
     }
+    Status scan_status = iterator.GetStatus();
+    iterator.DropPageLatch();
+    if (scan_status != Status::kSuccess) {
+      return scan_status;
+    }
+    if (!chunk.Empty()) {
+      out_chunks->push_back(
+          InflightChunk{.chunk = std::move(chunk), .needs_recheck = false});
+    }
+    return Status::kSuccess;
   } catch (...) {
-    std::scoped_lock lock(mutex_);
-    if (worker_error_ == Status::kSuccess) {
-      worker_error_ = StatusFromCurrentException("parallel scan worker failed");
-    }
-    cancelled_.store(true, std::memory_order_release);
+    return StatusFromCurrentException("parallel scan worker failed");
   }
-  ready_cv_.notify_all();
-  space_cv_.notify_all();
-}
-
-bool ParallelScan::Enqueue(size_t morsel_index, DataChunk chunk,
-                           bool needs_recheck) {
-  std::unique_lock lock(mutex_);
-  // Backpressure with an escape hatch: the queue cap applies to chunks of
-  // morsels ahead of the consumer, but a chunk the consumer is currently
-  // waiting for (morsel_index <= next_out_morsel_) is always admitted.  With
-  // static morsel ownership this is what makes progress unconditional: the
-  // owner of the waited-for morsel is the only worker that works on morsels
-  // <= next_out_morsel_ before it, so it can never be the one blocked.
-  const auto can_enqueue = [&] {
-    return cancelled_.load(std::memory_order_relaxed) ||
-           inflight_chunks_ < max_ready_chunks_ ||
-           morsel_index <= next_out_morsel_;
-  };
-  if (!can_enqueue()) {
-    ++space_waiters_;
-    struct WaiterGuard {
-      size_t& count;
-      ~WaiterGuard() { --count; }
-    } waiter_guard{space_waiters_};
-    space_cv_.wait(lock, can_enqueue);
-  }
-  if (cancelled_.load(std::memory_order_relaxed)) {
-    return false;
-  }
-  ++inflight_chunks_;
-  inflight_[morsel_index].push_back(
-      InflightChunk{.chunk = std::move(chunk), .needs_recheck = needs_recheck});
-  lock.unlock();
-  ready_cv_.notify_one();
-  return true;
 }
 
 size_t ParallelScan::NextBatch(DataChunk* destination, size_t max_rows) {
@@ -2350,28 +2209,20 @@ size_t ParallelScan::NextBatch(DataChunk* destination, size_t max_rows) {
   if (max_rows == 0) {
     return 0;
   }
+  if (const Status ts = CheckScanTimeout(); ts != Status::kSuccess) {
+    FailWith(ts);
+    return 0;
+  }
 
-  // Workers use a fixed chunk size; per-consumer max_rows is absorbed by the
-  // pending_ split below so the first caller cannot dictate global capacity.
   Start(kDefaultVectorSize);
-  const auto report_worker_failure = [&] {
-    const Status& status =
-        worker_error_ != Status::kSuccess ? worker_error_ : worker_status_;
-    if (status == Status::kSuccess) {
-      return false;
-    }
-    FailWith(status);
+  if (worker_error_ != Status::kSuccess || worker_status_ != Status::kSuccess) {
+    FailWith(worker_error_ != Status::kSuccess ? worker_error_
+                                               : worker_status_);
     destination->Reset();
-    return true;
-  };
+    return 0;
+  }
   while (destination->Size() < max_rows) {
     if (pending_) {
-      {
-        std::scoped_lock lock(mutex_);
-        if (report_worker_failure()) {
-          return 0;
-        }
-      }
       while (pending_offset_ < pending_->Size() &&
              destination->Size() < max_rows) {
         destination->AppendFrom(*pending_, pending_offset_++);
@@ -2384,65 +2235,55 @@ size_t ParallelScan::NextBatch(DataChunk* destination, size_t max_rows) {
       }
     }
 
-    std::unique_lock lock(mutex_);
-    ready_cv_.wait(lock, [&] {
-      return cancelled_.load(std::memory_order_relaxed) ||
-             worker_error_ != Status::kSuccess ||
-             worker_status_ != Status::kSuccess ||
-             next_out_morsel_ >= morsels_.size() ||
-             morsels_done_[next_out_morsel_] || [&] {
-               auto it = inflight_.find(next_out_morsel_);
-               return it != inflight_.end() && !it->second.empty();
-             }();
-    });
-    if (report_worker_failure()) {
-      return 0;
-    }
-    if (cancelled_.load(std::memory_order_relaxed)) {
-      return destination->Size();
+    while (next_out_morsel_ < morsels_.size() &&
+           morsels_done_[next_out_morsel_] &&
+           morsel_chunks_[next_out_morsel_].empty()) {
+      ++next_out_morsel_;
     }
     if (next_out_morsel_ >= morsels_.size()) {
-      lock.unlock();
-      // Every morsel is decoded and drained; rows parked by the worker
-      // filter (programs raised) are re-checked here before reporting
-      // end-of-scan, so their survivors are not silently dropped.
-      DrainDeferred(destination, max_rows);
-      if (GetStatus() != Status::kSuccess) {
-        destination->Reset();
-      }
       return destination->Size();
     }
-    std::deque<InflightChunk>& queue = inflight_[next_out_morsel_];
-    if (queue.empty()) {
-      // The morsel finished with nothing queued (all rows filtered out):
-      // advance past it instead of reporting a false end-of-scan.
-      inflight_.erase(next_out_morsel_);
-      ++next_out_morsel_;
-      // Advancing the admission boundary can turn a parked producer's
-      // Enqueue predicate (morsel_index <= next_out_morsel_) true.  Without
-      // a wakeup here the consumer sleeps on ready_cv_ waiting for chunks
-      // only that producer may push while the producer sleeps on space_cv_
-      // with a stale predicate evaluation — a permanent deadlock.  notify_
-      // all, not one: a single wakeup can be consumed by a producer of a
-      // later morsel whose predicate stays false, sending it straight back
-      // to sleep while the admissible producer keeps waiting.
-      if (space_waiters_ > 0) {
-        space_cv_.notify_all();
+    if (!morsels_done_[next_out_morsel_]) {
+      const size_t wave_begin = next_out_morsel_;
+      const size_t remaining = morsels_.size() - wave_begin;
+      size_t wave_count =
+          std::min({worker_count_, ParallelWorkerCount(remaining), remaining});
+      if (ProcessMemoryBudget::Global().UnderMemoryPressure() ||
+          QueryMemoryBudget::Global().Remaining() < (size_t{4} << 20)) {
+        wave_count = 1;
+      }
+      const bool kleene_enabled =
+          !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_BLOCK_KLEENE");
+      std::vector<Status> wave_errors(wave_count, Status::kSuccess);
+      cancelled_.store(false, std::memory_order_release);
+      const Status par_st = RunParallelTasks(wave_count, [&](size_t offset) {
+        const size_t mid = wave_begin + offset;
+        const Status st = DecodeMorsel(mid, kDefaultVectorSize, kleene_enabled,
+                                       &morsel_chunks_[mid]);
+        if (st != Status::kSuccess) {
+          wave_errors[offset] = st;
+          cancelled_.store(true, std::memory_order_release);
+        } else {
+          morsels_done_[mid] = true;
+        }
+      });
+      for (size_t offset = 0; offset < wave_count; ++offset) {
+        if (wave_errors[offset] != Status::kSuccess) {
+          FailWith(wave_errors[offset]);
+          destination->Reset();
+          return 0;
+        }
+      }
+      if (par_st != Status::kSuccess) {
+        FailWith(par_st);
+        destination->Reset();
+        return 0;
       }
       continue;
     }
-    InflightChunk entry = std::move(queue.front());
-    queue.pop_front();
-    --inflight_chunks_;
-    const bool wake_producers = space_waiters_ > 0;
-    lock.unlock();
-    // Same reasoning as above: whichever parked producer is admissible (the
-    // freed slot or the admission hatch) must actually observe the state
-    // change, and one random wakeup cannot guarantee that. Only notify when at
-    // least one producer is actually parked on space_cv_.
-    if (wake_producers) {
-      space_cv_.notify_all();
-    }
+
+    InflightChunk entry = std::move(morsel_chunks_[next_out_morsel_].front());
+    morsel_chunks_[next_out_morsel_].pop_front();
 
     DataChunk chunk;
     if (entry.needs_recheck && row_filter_ != nullptr) {
@@ -2456,8 +2297,6 @@ size_t ParallelScan::NextBatch(DataChunk* destination, size_t max_rows) {
             });
         if (!pass.HasValue()) {
           FailWith(pass.GetStatus());
-          cancelled_.store(true, std::memory_order_release);
-          space_cv_.notify_all();
           destination->Reset();
           return 0;
         }
@@ -2490,52 +2329,6 @@ size_t ParallelScan::NextBatch(DataChunk* destination, size_t max_rows) {
     for (size_t index = 0; index < chunk.Size(); ++index) {
       destination->AppendFrom(chunk, index);
     }
-  }
-  return destination->Size();
-}
-
-size_t ParallelScan::DrainDeferred(DataChunk* destination, size_t max_rows) {
-  if (row_filter_ == nullptr || deferred_drained_) {
-    return 0;
-  }
-  if (deferred_offset_ >= deferred_.size()) {
-    deferred_drained_ = true;
-    return 0;
-  }
-  // All workers are done, so deferred_ is stable; take the lock once for
-  // the happens-before edge with the worker pushes.  Park order was racy
-  // across workers; drain in physical row order so a raised program cannot
-  // make the surviving row order scheduling-dependent.
-  {
-    std::scoped_lock deferred_lock(deferred_mutex_);
-    std::sort(deferred_.begin() + static_cast<std::ptrdiff_t>(deferred_offset_),
-              deferred_.end(), [](const auto& lhs, const auto& rhs) {
-                return std::tie(lhs.second.page_id, lhs.second.slot) <
-                       std::tie(rhs.second.page_id, rhs.second.slot);
-              });
-  }
-  const Schema& row_schema = RowSchema();
-  if (destination->Size() == 0) {
-    destination->Reset(row_schema, max_rows);
-  }
-  while (deferred_offset_ < deferred_.size() &&
-         destination->Size() < max_rows) {
-    const auto& [row, position] = deferred_[deferred_offset_++];
-    StatusOr<bool> pass = relational_detail::EvaluateConjunctsTolerant(
-        row_filter_conjuncts_, [&](const Expression& conjunct) {
-          return conjunct->TryEvaluate(row, row_schema);
-        });
-    if (!pass.HasValue()) {
-      deferred_drained_ = true;
-      FailWith(pass.GetStatus());
-      return destination->Size();
-    }
-    if (pass.Value()) {
-      destination->Append(row, position);
-    }
-  }
-  if (deferred_offset_ >= deferred_.size()) {
-    deferred_drained_ = true;
   }
   return destination->Size();
 }

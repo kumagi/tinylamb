@@ -254,14 +254,20 @@ class Memo {
                               const std::vector<ConjunctInfo>& conjuncts) {
     return ExcShimUnwrap(TryBuild(relations, conjuncts), "Memo::Build");
   }
+  [[nodiscard]] StatusOr<GroupId> TryEnsureGroup(
+      std::vector<std::string> relations);
   GroupId EnsureGroup(std::vector<std::string> relations);
   // Root-layer groups for Selection/Projection/Aggregation/Limit chains. They
   // share the relation set with their child group but carry a distinct tag so
   // group keys stay unique (D1).
   GroupId EnsureDerivedGroup(const std::vector<std::string>& relations,
                              std::string_view tag);
+  [[nodiscard]] StatusOr<bool> TryAddExpression(GroupId group,
+                                                LogicalExpression expression);
   bool AddExpression(GroupId group, LogicalExpression expression);
 
+  [[nodiscard]] StatusOr<const Group*> TryGet(GroupId group) const;
+  [[nodiscard]] StatusOr<Group*> TryGet(GroupId group);
   [[nodiscard]] const Group& Get(GroupId group) const;
   [[nodiscard]] Group& Get(GroupId group);
   [[nodiscard]] size_t GroupCount() const { return groups_.size(); }
@@ -330,14 +336,12 @@ class Memo {
   [[nodiscard]] bool HasSnapshotProof() const { return has_snapshot_proof_; }
 
   // Bitset of `relations` over the memo-wide relation index.
+  [[nodiscard]] StatusOr<uint64_t> TryRelationMask(
+      const std::vector<std::string>& relations) const;
   [[nodiscard]] uint64_t RelationMask(
       const std::vector<std::string>& relations) const;
 
   // True when every named relation is registered in the memo's join graph.
-  // Rule bodies probing whether a conjunct's tables belong to this memo must
-  // use this instead of try/catch around RelationMask: RelationMask signals
-  // an out-of-graph relation with CHECK (abort), which is a programmer-error
-  // channel, not a control-flow one.
   [[nodiscard]] bool ContainsRelation(
       const std::vector<std::string>& relations) const;
 
@@ -729,16 +733,6 @@ struct RuleContext {
 };
 
 enum class AccessMethod : uint8_t { kAny, kPreferIndex };
-// Reserved for future distributed execution; never differs today
-// but participates in property cache keys already.
-enum class Distribution : uint8_t { kAny, kSingleNode };
-
-enum class JoinMultiplicity : uint8_t {
-  kUnknown,
-  kOneToOne,
-  kOneToMany,
-  kManyToMany
-};
 
 struct PhysicalProperties {
   bool require_row_position{false};
@@ -751,12 +745,7 @@ struct PhysicalProperties {
   // ordering is delivered; enables Top-K costing on ordered scans.
   size_t limit_hint{std::numeric_limits<size_t>::max()};
   AccessMethod access_method{AccessMethod::kAny};
-  Distribution distribution{Distribution::kAny};
   bool distinct{false};
-  std::vector<ColumnName> partition_by{};
-  std::vector<ColumnName> bloom_filter_keys{};
-  bool is_unique{false};
-  JoinMultiplicity join_multiplicity{JoinMultiplicity::kUnknown};
 
   [[nodiscard]] std::string Key() const;
   bool operator==(const PhysicalProperties&) const = default;
@@ -842,6 +831,10 @@ struct PlanAlternative {
   // Estimated output rows of this alternative; parents combine it
   // into join cardinalities and sort penalties.
   double estimated_rows{0};
+  // When set, overrides the default sum of child group costs (e.g., IndexJoin
+  // and LateMaterializationJoin bypass child[1], and Limit(Sort->TopN)
+  // replaces Sort's child cost).
+  std::optional<double> child_cost_override{};
   std::string rule_name{};
   PhysicalProperties required_properties{};
   PhysicalProperties provided_properties{};
@@ -907,6 +900,7 @@ struct BestPlan {
   Plan plan;
   double cost{0};
   double estimated_rows{0};
+  double children_cost{0};
   GroupId group{kInvalidGroup};
   size_t expression_index{0};
 };

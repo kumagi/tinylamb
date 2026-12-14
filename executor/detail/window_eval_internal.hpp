@@ -1,27 +1,155 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #pragma once
 
+#include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
+#include "common/hash.hpp"
+#include "common/platform/extended_float.hpp"
+#include "common/platform/int128_conversion.hpp"
 #include "common/status_or.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/subquery_runtime.hpp"
+#include "executor/detail/window_eval.hpp"
 #include "expression/window_function_expression.hpp"
+#include "type/collation.hpp"
 #include "type/column.hpp"
+#include "type/numeric.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
 
 namespace tinylamb::relational_detail {
+
+struct alignas(64) PaddedAtomicBool {
+  std::atomic<bool> value{false};
+};
+
+struct alignas(64) PaddedAtomicSize {
+  std::atomic<size_t> value{0};
+};
+
+struct NeumaierSum {
+  double sum{0.0};
+  double comp{0.0};
+
+  void Add(double value) noexcept {
+    const double next = sum + value;
+    if (std::isfinite(next)) {
+      if (std::fabs(sum) >= std::fabs(value)) {
+        comp += (sum - next) + value;
+      } else {
+        comp += (value - next) + sum;
+      }
+    } else {
+      comp = 0.0;
+    }
+    sum = next;
+  }
+
+  [[nodiscard]] double Result() const noexcept {
+    return std::isfinite(sum) ? (sum + comp) : sum;
+  }
+};
+
+[[nodiscard]] inline double FinalizeWindowInt128Avg(platform::Int128 total,
+                                                    int64_t count) noexcept {
+  const platform::Int128 q = total / count;
+  const platform::Int128 r = total % count;
+  return static_cast<double>(static_cast<platform::ExtendedFloat>(q) +
+                             static_cast<platform::ExtendedFloat>(r) /
+                                 static_cast<platform::ExtendedFloat>(count));
+}
+
+[[nodiscard]] inline StatusOr<Numeric128> WindowInt128ToNumeric(
+    platform::Int128 total) {
+  if (total >= std::numeric_limits<int64_t>::min() &&
+      total <= std::numeric_limits<int64_t>::max()) {
+    return Numeric128::FromInt64(static_cast<int64_t>(total), 0);
+  }
+  const auto hi = static_cast<int64_t>(total >> 64);
+  const auto lo = static_cast<uint64_t>(total);
+  return Numeric128::FromRaw(hi, lo, 0).Rescale(Numeric128::kMaxPrecision, 0);
+}
+
+[[nodiscard]] inline uint64_t HashWindowValue(  // NOLINT(misc-no-recursion)
+    const Value& value, size_t depth = 0) {
+  if (depth < 64 && !value.IsNull()) {
+    if (value.type == ValueType::kVarChar && !value.IsInterval() &&
+        !value.IsJson()) {
+      return HashFoldedForCollation(value.value.varchar_value);
+    }
+    if (value.type == ValueType::kStruct) {
+      const auto& fields = value.StructFields();
+      uint64_t h = 0x517cc1b727220a95ULL ^ fields.size();
+      for (const auto& [name, field] : fields) {
+        (void)name;
+        h = HashCombine64(h, HashWindowValue(field, depth + 1));
+      }
+      return h;
+    }
+    if (value.type == ValueType::kArray) {
+      const auto& elems = value.ArrayElements();
+      uint64_t h = elems.size();
+      for (const Value& elem : elems) {
+        h = HashCombine64(h, HashWindowValue(elem, depth + 1));
+      }
+      return h;
+    }
+  }
+  return static_cast<uint64_t>(std::hash<Value>()(value));
+}
+
+[[nodiscard]] inline bool CheckedMulBytes(size_t count, size_t elem_size,
+                                          size_t* out) noexcept {
+  return !__builtin_mul_overflow(count, elem_size, out);
+}
+
+[[nodiscard]] inline size_t SaturatingAddWindowBytes(size_t a,
+                                                     size_t b) noexcept {
+  return b > std::numeric_limits<size_t>::max() - a
+             ? std::numeric_limits<size_t>::max()
+             : a + b;
+}
+
+[[nodiscard]] inline Status TryChargeWindowBytes(QueryMemoryCharge* charge,
+                                                 size_t bytes,
+                                                 const char* what) {
+  if (charge == nullptr || bytes == 0) {
+    return Status::kSuccess;
+  }
+  if (!charge->TryAdd(bytes)) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       std::string(what) + " exceeded query memory budget");
+  }
+  return Status::kSuccess;
+}
+
+[[nodiscard]] inline Status TryChargeWindowArray(QueryMemoryCharge* charge,
+                                                 size_t count, size_t elem_size,
+                                                 const char* what) {
+  if (charge == nullptr || count == 0 || elem_size == 0) {
+    return Status::kSuccess;
+  }
+  size_t bytes = 0;
+  if (!CheckedMulBytes(count, elem_size, &bytes)) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       std::string(what) + " exceeded query memory budget");
+  }
+  return TryChargeWindowBytes(charge, bytes, what);
+}
 
 struct PhaseTimer {
   double* slot{nullptr};
@@ -163,7 +291,8 @@ struct WindowColTypeSummary {
 
   void Observe(const Value& v) {
     if (v.type == ValueType::kArray || v.type == ValueType::kStruct ||
-        v.type == ValueType::kNumeric || v.IsCaseInsensitive()) {
+        v.type == ValueType::kNumeric || v.type == ValueType::kBytes ||
+        v.IsCaseInsensitive()) {
       saw_unsafe = true;
     }
     if (v.IsNull()) {
@@ -213,13 +342,15 @@ struct WindowColTypeSummary {
       col->SetInterval(is_interval);
       col->SetUnsigned(is_unsigned);
       if (saw_unsafe || type == ValueType::kArray ||
-          type == ValueType::kStruct || type == ValueType::kNumeric) {
+          type == ValueType::kStruct || type == ValueType::kNumeric ||
+          type == ValueType::kBytes) {
         *all_uniform = false;
       }
     } else if (saw_unsafe || col->Type() == ValueType::kNull ||
                col->Type() == ValueType::kArray ||
                col->Type() == ValueType::kStruct ||
-               col->Type() == ValueType::kNumeric) {
+               col->Type() == ValueType::kNumeric ||
+               col->Type() == ValueType::kBytes) {
       *all_uniform = false;
     }
   }
@@ -252,6 +383,22 @@ StatusOr<bool> TryComputeColumnPrefixWithSummary(
     const std::vector<size_t>& peer_end, const Schema& schema,
     bool uniform_cell_types, std::vector<Value>& computed,
     WindowColTypeSummary& summary);
+
+// Evaluates every window call in `win_nodes` via the fused single-layout
+// prefix engine when all calls share one layout and prefix-window shape.
+// When `computed != nullptr`, stores results into `(*computed)[w][row]`;
+// otherwise appends computed values directly onto `rows[row].values_`.
+// Sets `*fused_done = true` on success. When unhandled, caches any built layout
+// into `layouts` so the caller can reuse it across fallback evaluations.
+Status TryRunFusedPrefixWindows(
+    TransactionContext& context,
+    std::span<const WindowFunctionCallExpression* const> win_nodes,
+    std::vector<Row>& rows, const Schema& base_schema, const Scope* outer,
+    const CteMap& ctes, bool uniform_cell_types,
+    std::unordered_map<std::string, WindowOrderLayout>& layouts,
+    std::vector<WindowColTypeSummary>& final_types,
+    std::vector<std::vector<Value>>* computed, bool* fused_done,
+    QueryMemoryCharge* working_charge = nullptr);
 
 Status ComputeOneWindowImpl(TransactionContext& context,
                             const WindowFunctionCallExpression& window,

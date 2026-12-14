@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 #include <poll.h>
 
+#include "common/platform/os.hpp"
 #include "common/platform/process.hpp"
 // NOLINTNEXTLINE(modernize-deprecated-headers) POSIX sigaction/SIGALRM
 #include <signal.h>
@@ -213,6 +214,51 @@ TEST(GoogleSqlFrontendTest, CacheEvictsSomeStatementPastLimit) {
   if (!GoogleSqlFrontend::Available()) {
     GTEST_SKIP() << "skipped";
   }
+#ifdef TINYLAMB_OS_POSIX
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("tinylamb_fe_cache_evict_" + RandomString(12));
+  ASSERT_TRUE(std::filesystem::create_directories(dir));
+  const auto stub = dir / "echo_ast";
+  {
+    std::ofstream script(stub);
+    script << "#!/bin/sh\ncat >/dev/null\n"
+              "printf 'QueryStatement\\n  Query\\n    Select\\n      "
+              "SelectList\\n        SelectColumn\\n'\n";
+    ASSERT_TRUE(script.good());
+  }
+  std::filesystem::permissions(stub, std::filesystem::perms::owner_exec,
+                               std::filesystem::perm_options::add);
+  const char* old_bin = ::tinylamb::platform::GetEnv("TINYLAMB_GOOGLESQL_BIN");
+  const std::optional<std::string> prev_bin =
+      old_bin != nullptr ? std::optional<std::string>(old_bin) : std::nullopt;
+  const char* old_sock =
+      ::tinylamb::platform::GetEnv("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK");
+  const std::optional<std::string> prev_sock =
+      old_sock != nullptr ? std::optional<std::string>(old_sock) : std::nullopt;
+  const UnwindGuard cleanup([&] {
+    GoogleSqlFrontend::ClearParseCacheForTest();
+    if (prev_bin) {
+      ::tinylamb::platform::SetEnv("TINYLAMB_GOOGLESQL_BIN", prev_bin->c_str(),
+                                   1);
+    } else {
+      ::tinylamb::platform::UnsetEnv("TINYLAMB_GOOGLESQL_BIN");
+    }
+    if (prev_sock) {
+      ::tinylamb::platform::SetEnv("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK",
+                                   prev_sock->c_str(), 1);
+    } else {
+      ::tinylamb::platform::UnsetEnv("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK");
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  });
+  ASSERT_EQ(::tinylamb::platform::UnsetEnv("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK"),
+            0);
+  ASSERT_EQ(
+      ::tinylamb::platform::SetEnv("TINYLAMB_GOOGLESQL_BIN", stub.c_str(), 1),
+      0);
+  GoogleSqlFrontend::ClearParseCacheForTest();
+#endif
   // The parse cache holds kMaxCachedStatements (1024) entries; feed it well
   // beyond that and assert the cache actually evicted instead of growing
   // without bound.

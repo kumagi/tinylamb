@@ -1543,7 +1543,8 @@ TEST_F(RelationalRegressionTest, GroupedWindowFusesJoinBeforeWindowEvaluation) {
   ASSERT_EQ(rows.size(), 2U);
   EXPECT_EQ(rows[0], Row({Value(2), Value(40), Value(20)}));
   EXPECT_EQ(rows[1], Row({Value(40), Value(40), Value(20)}));
-  EXPECT_NE(ExplainAnalyze(*rs_, sql).find("grouped_join_fusions=1"),
+  EXPECT_NE(ExplainAnalyze(*rs_, sql, /*force_relational=*/true)
+                .find("grouped_join_fusions=1"),
             std::string::npos);
   const auto reused = RelationalRun(
       *rs_,
@@ -1602,7 +1603,8 @@ TEST_F(RelationalRegressionTest, FusedConstantOutputsKeepNullsAndTopN) {
                                    Value(42), Value(20), Value(20)}),
                               Row({Value(40), Value("channel"), Value(),
                                    Value(42), Value(), Value(0)})}));
-  EXPECT_NE(ExplainAnalyze(*rs_, sql).find("grouped_join_fusions=1"),
+  EXPECT_NE(ExplainAnalyze(*rs_, sql, /*force_relational=*/true)
+                .find("grouped_join_fusions=1"),
             std::string::npos);
   EXPECT_EQ(RelationalRun(*rs_, "SELECT 'count' AS tag,k.k,COUNT(a.v)" + from +
                                     "GROUP BY k.k ORDER BY tag,k.k LIMIT 1"),
@@ -1633,7 +1635,8 @@ TEST_F(RelationalRegressionTest, FullJoinNullAggregatesKeepMultiplicity) {
   EXPECT_EQ(RelationalRun(*rs_, select + from),
             std::vector<Row>({Row({Value(1), Value(1), Value(4), Value(8),
                                    Value(4), Value(30), Value(3)})}));
-  EXPECT_NE(ExplainAnalyze(*rs_, select + from).find("grouped_join_fusions=1"),
+  EXPECT_NE(ExplainAnalyze(*rs_, select + from, /*force_relational=*/true)
+                .find("grouped_join_fusions=1"),
             std::string::npos);
   // A rejected ON pair leaves BOTH input rows eligible for null extension.
   EXPECT_EQ(RelationalRun(*rs_, select + from + " AND l.v>r.v"),

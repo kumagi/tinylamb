@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/hash.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_parallelism.hpp"
@@ -98,8 +99,8 @@ StatusOr<Relation> BuildOrderedJoinInput(
   // must not change how often they evaluate.
   // TINYLAMB_DISABLE_JOIN_REORDER=1 restores the strict syntactic visit
   // order (A/B hatch; results must be identical either way).
-  static const bool disable_join_reorder =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_JOIN_REORDER") != nullptr;
+  const bool disable_join_reorder =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_JOIN_REORDER");
   const Schema ordered_all_schema = ConcatRelationSchemas(relations);
   std::vector<PredicateInfo> ordered_predicates =
       AnalyzePredicates(statement.WhereClause(), relations);
@@ -181,8 +182,8 @@ StatusOr<Relation> BuildOrderedJoinInput(
   ordered_predicates.insert(ordered_predicates.end(),
                             std::make_move_iterator(disjunct_edges.begin()),
                             std::make_move_iterator(disjunct_edges.end()));
-  static const bool debug_ordered =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DEBUG_ORDERED") != nullptr;
+  const bool debug_ordered =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DEBUG_ORDERED");
   if (debug_ordered) {
     for (size_t p = 0; p < ordered_predicates.size(); ++p) {
       const PredicateInfo& predicate = ordered_predicates[p];
@@ -272,9 +273,8 @@ StatusOr<Relation> BuildOrderedJoinInput(
   // another preserved source makes its key domain a necessary condition;
   // no predicate is pushed through a null-supplying boundary.
   std::vector<bool> loaded(relations.size(), false);
-  static const bool relative_filters_disabled =
-      ::tinylamb::platform::GetEnv(
-          "TINYLAMB_DISABLE_RELATIVE_ORDERED_FILTERS") != nullptr;
+  const bool relative_filters_disabled = ::tinylamb::platform::EnvTruthy(
+      "TINYLAMB_DISABLE_RELATIVE_ORDERED_FILTERS");
   std::vector<size_t> ordered_rows(relations.size());
   size_t largest_scan = 0;
   for (size_t i = 0; i < relations.size(); ++i) {
@@ -1010,9 +1010,8 @@ StatusOr<Relation> BuildOrderedJoinInput(
   }
   Relation result = std::move(relations.front());
   std::unordered_set<size_t> available{0};
-  static const bool prune_columns_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_ORDERED_COLUMN_PRUNE") !=
-      nullptr;
+  const bool prune_columns_disabled =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_ORDERED_COLUMN_PRUNE");
   const bool can_prune_columns =
       !prune_columns_disabled && !statement.HasDistinctOn() &&
       !statement.ForUpdate() &&
@@ -1064,8 +1063,10 @@ StatusOr<Relation> BuildOrderedJoinInput(
     }
     if (result.HasColumnarOnly()) {
       bool all_uniform = true;
-      result.columnar =
-          ProjectColumnarTableBySlots(*result.columnar, columns, &all_uniform);
+      ASSIGN_OR_RETURN(std::shared_ptr<ColumnarTable>, proj_col,
+                       TryProjectColumnarTableBySlots(*result.columnar, columns,
+                                                      &all_uniform));
+      result.columnar = std::move(proj_col);
       result.uniform_cell_types = all_uniform;
       result.schema = ProjectSchema(result.schema, columns);
       return Status::kSuccess;
@@ -1427,10 +1428,7 @@ StatusOr<Relation> BuildOrderedJoinInput(
         use_packed_key ? 0 : (bloom_bits >> 6), 0);
     size_t build_keys = 0;
     const auto mix_hash64 = [](uint64_t x) noexcept -> uint64_t {
-      x ^= x >> 33;
-      x *= 0xff51afd7ed558ccdULL;
-      x ^= x >> 33;
-      return x;
+      return Fmix64(x);
     };
     if (use_packed_key) {
       const size_t nparts = parts.size();
@@ -2493,13 +2491,13 @@ StatusOr<Relation> BuildOrderedJoinInput(
         auto out_col = std::make_shared<ColumnarTable>();
         for (auto& wc : worker_chunks) {
           for (ColumnarChunk& ch : wc) {
-            out_col->AppendChunk(std::move(ch));
+            RETURN_IF_FAIL(out_col->TryAppendChunkStatus(std::move(ch)));
           }
         }
         if (out_col->total_rows > 0) {
           output.columnar = std::move(out_col);
         }
-        if (::tinylamb::platform::GetEnv("TINYLAMB_GROUP_PHASES") != nullptr) {
+        if (::tinylamb::platform::EnvTruthy("TINYLAMB_GROUP_PHASES")) {
           const auto t_m2 = std::chrono::steady_clock::now();
           const double bm_ms =
               std::chrono::duration<double, std::milli>(t_m1 - t_m0).count();
@@ -2900,13 +2898,13 @@ StatusOr<Relation> BuildOrderedJoinInput(
       auto out_col = std::make_shared<ColumnarTable>();
       for (auto& wc : worker_chunks) {
         for (ColumnarChunk& ch : wc) {
-          out_col->AppendChunk(std::move(ch));
+          RETURN_IF_FAIL(out_col->TryAppendChunkStatus(std::move(ch)));
         }
       }
       if (out_col->total_rows > 0) {
         output.columnar = std::move(out_col);
       }
-      if (::tinylamb::platform::GetEnv("TINYLAMB_GROUP_PHASES") != nullptr) {
+      if (::tinylamb::platform::EnvTruthy("TINYLAMB_GROUP_PHASES")) {
         std::cerr << "[stream-tlcs] table=" << probed.table
                   << " left=" << total_left_rows
                   << " out=" << output.TotalRows() << "\n";
@@ -3674,15 +3672,15 @@ StatusOr<Relation> BuildOrderedJoinInput(
           combined_matches.insert(combined_matches.end(), wm.begin(), wm.end());
         }
         if (combined_matches.empty()) {
-          out_col->AppendChunk(
-              build_chunk_from_matches(std::span<const StreamMatch>{}));
+          RETURN_IF_FAIL(out_col->TryAppendChunkStatus(
+              build_chunk_from_matches(std::span<const StreamMatch>{})));
         }
         for (size_t off = 0; off < combined_matches.size();
              off += kColumnarChunkRows) {
-          out_col->AppendChunk(build_chunk_from_matches(
+          RETURN_IF_FAIL(out_col->TryAppendChunkStatus(build_chunk_from_matches(
               std::span<const StreamMatch>(combined_matches)
                   .subspan(off, std::min(kColumnarChunkRows,
-                                         combined_matches.size() - off))));
+                                         combined_matches.size() - off)))));
         }
       } else {
         // One window list per worker, flattened into global group indices
@@ -3706,7 +3704,7 @@ StatusOr<Relation> BuildOrderedJoinInput(
         }));
         for (ColumnarChunk& ch : built_chunks) {
           if (ch.rows > 0) {
-            out_col->AppendChunk(std::move(ch));
+            RETURN_IF_FAIL(out_col->TryAppendChunkStatus(std::move(ch)));
           }
         }
       }
@@ -3726,7 +3724,7 @@ StatusOr<Relation> BuildOrderedJoinInput(
         }
       }
       output.SetColumnarTable(std::move(out_col), all_uniform);
-      if (::tinylamb::platform::GetEnv("TINYLAMB_GROUP_PHASES") != nullptr) {
+      if (::tinylamb::platform::EnvTruthy("TINYLAMB_GROUP_PHASES")) {
         std::cerr << "[stream] table=" << probed.table
                   << " left=" << total_left_rows << " out=" << produced
                   << " columnar=1\n";
@@ -3742,7 +3740,7 @@ StatusOr<Relation> BuildOrderedJoinInput(
     if (produced == 0) {
       return std::optional<Relation>{};
     }
-    if (::tinylamb::platform::GetEnv("TINYLAMB_GROUP_PHASES") != nullptr) {
+    if (::tinylamb::platform::EnvTruthy("TINYLAMB_GROUP_PHASES")) {
       std::cerr << "[stream] table=" << probed.table
                 << " left=" << total_left_rows << " out=" << produced << "\n";
     }

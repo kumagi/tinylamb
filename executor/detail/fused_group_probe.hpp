@@ -1,5 +1,6 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #pragma once
+#include "common/hash.hpp"
 #include "executor/detail/fused_group_key_layout.hpp"
 #include "executor/detail/fused_raw_aggregates.hpp"
 #include "executor/detail/planning_columnar_keys.hpp"
@@ -144,9 +145,7 @@ inline bool ReadFusedCompositeKey(const ColumnarChunk& chunk,
 }
 
 inline size_t FusedRadixBucket(uint64_t ukey) noexcept {
-  uint64_t x = ukey + 0x9e3779b97f4a7c15ULL;
-  x = (x ^ (x >> 30U)) * 0xbf58476d1ce4e5b9ULL;
-  return static_cast<size_t>((x ^ (x >> 27U)) >> 58U);
+  return static_cast<size_t>(SplitMix64(ukey) >> 58U);
 }
 
 struct FusedProbeSource {

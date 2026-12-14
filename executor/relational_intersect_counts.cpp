@@ -78,8 +78,7 @@ namespace tinylamb::relational_detail {
 StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
     TransactionContext& context, const SelectStatement& statement,
     const CteMap& ctes) {
-  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_SURROGATE_INTERSECT") !=
-      nullptr) {
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_SURROGATE_INTERSECT")) {
     return std::optional<Relation>{};
   }
   if (!statement.WithQueries().empty() || !statement.UnionAll().empty() ||
@@ -559,12 +558,12 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
   if (dimA_rel.HasSpill()) {
     return std::optional<Relation>{};
   }
-  auto dA_pk_o = LocalColumnOffset(
-      dimA_rel.schema,
-      ColumnName(dimA_schema.GetColumn(b0.dimA_pk).Name().name));
-  auto dA_vl_o = LocalColumnOffset(
-      dimA_rel.schema,
-      ColumnName(dimA_schema.GetColumn(b0.dimA_val).Name().name));
+  auto col_off = [](const Schema& rel_sc, const Schema& dim_sc, slot_t slot) {
+    return LocalColumnOffset(rel_sc,
+                             ColumnName(dim_sc.GetColumn(slot).Name().name));
+  };
+  auto dA_pk_o = col_off(dimA_rel.schema, dimA_schema, b0.dimA_pk);
+  auto dA_vl_o = col_off(dimA_rel.schema, dimA_schema, b0.dimA_val);
   if (!dA_pk_o || !dA_vl_o) {
     return std::optional<Relation>{};
   }
@@ -618,16 +617,21 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
                                    static_cast<uint64_t>(dA_min))] = id;
     });
   }
-  auto lookup_dimA = [&](int64_t k) noexcept -> uint32_t {
-    if (k < dA_min || k > dA_max) {
+  auto lookup_dim =
+      [](int64_t k, int64_t lo, int64_t hi, const std::vector<uint32_t>& arr,
+         const FlatIntKeyMap<uint32_t>& map) noexcept -> uint32_t {
+    if (k < lo || k > hi) {
       return 0;
     }
-    if (!dimA_arr.empty()) {
-      return dimA_arr[static_cast<size_t>(static_cast<uint64_t>(k) -
-                                          static_cast<uint64_t>(dA_min))];
+    if (!arr.empty()) {
+      return arr[static_cast<size_t>(static_cast<uint64_t>(k) -
+                                     static_cast<uint64_t>(lo))];
     }
-    const uint32_t* p = dimA_map.Find(k);
+    const uint32_t* p = map.Find(k);
     return p ? *p : 0;
+  };
+  auto lookup_dimA = [&](int64_t k) noexcept -> uint32_t {
+    return lookup_dim(k, dA_min, dA_max, dimA_arr, dimA_map);
   };
 
   // Step 2: Load dimB (e.g. customer) ONCE and assign compact name_id (1..nB)
@@ -653,7 +657,25 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
     return h ^ (h >> 33);
   };
 
+  const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+  std::atomic<bool> timed_out{false};
+  auto check_timeout = [&]() -> bool {
+    if (timed_out.load(std::memory_order_relaxed)) return false;
+    if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+      timed_out.store(true, std::memory_order_relaxed);
+      return false;
+    }
+    return true;
+  };
+  std::shared_ptr<QueryMemoryCharge> dimB_arr_charge;
   std::vector<uint32_t> dimB_arr;
+  auto reserve_dimB = [&](uint64_t span) {
+    if (span >= 20000000ULL) return false;
+    const size_t n = static_cast<size_t>(span) + 1;
+    if (n > SIZE_MAX / sizeof(uint32_t)) return false;
+    dimB_arr_charge = TryReserveQueryMemory(n * sizeof(uint32_t));
+    return dimB_arr_charge != nullptr;
+  };
   bool dimB_fast = false;
   if (b0.dimB_filters.empty()) {
     std::vector<slot_t> bcols{b0.dimB_pk, b0.dimB_c1, b0.dimB_c2};
@@ -682,10 +704,12 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
       std::vector<int64_t> w_min(nw, std::numeric_limits<int64_t>::max());
       std::vector<int64_t> w_max(nw, std::numeric_limits<int64_t>::min());
       auto hash_dimB = [&](size_t w) {
+        Transaction::ScopedThreadStatementDeadline dg(deadline_ns);
         auto& local = w_part[w];
         int64_t lmin = std::numeric_limits<int64_t>::max();
         int64_t lmax = std::numeric_limits<int64_t>::min();
         for (size_t bi = w; bi < nb; bi += nw) {
+          if (!check_timeout()) return;
           const LSTablePageBlock& blk = st->blocks[bi];
           const auto& c_pk = blk.columns[b0.dimB_pk];
           const auto& c_1 = blk.columns[b0.dimB_c1];
@@ -705,10 +729,7 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
                 n2 ? std::string_view{} : c_2.VarcharAt(r);
             const uint64_t h = hash_pair(n1, sv1, n2, sv2);
             local[static_cast<size_t>(h >> 32U) & kDimMask].push_back(
-                PendingDimRow{.pk = pk,
-                              .hash = h,
-                              .bi = static_cast<uint32_t>(bi),
-                              .ri = r});
+                {pk, h, static_cast<uint32_t>(bi), r});
           }
         }
         w_min[w] = lmin;
@@ -716,6 +737,9 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
       };
       if (RunParallelTasks(nw, hash_dimB) != Status::kSuccess) {
         return std::optional<Relation>{};
+      }
+      if (timed_out.load(std::memory_order_relaxed)) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
       }
       for (size_t w = 0; w < nw; ++w) {
         dB_min = std::min(dB_min, w_min[w]);
@@ -804,7 +828,7 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
       if (total_dim_rows > 0) {
         const uint64_t span =
             static_cast<uint64_t>(dB_max) - static_cast<uint64_t>(dB_min);
-        if (span < 20000000ULL) {
+        if (reserve_dimB(span)) {
           dimB_arr.assign(static_cast<size_t>(span) + 1, 0);
           std::atomic<bool> pk_conflict{false};
           auto fill_arr = [&](size_t s) {
@@ -853,15 +877,9 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
     if (dimB_rel.HasSpill()) {
       return std::optional<Relation>{};
     }
-    auto dB_pk_o = LocalColumnOffset(
-        dimB_rel.schema,
-        ColumnName(dimB_schema.GetColumn(b0.dimB_pk).Name().name));
-    auto dB_1_o = LocalColumnOffset(
-        dimB_rel.schema,
-        ColumnName(dimB_schema.GetColumn(b0.dimB_c1).Name().name));
-    auto dB_2_o = LocalColumnOffset(
-        dimB_rel.schema,
-        ColumnName(dimB_schema.GetColumn(b0.dimB_c2).Name().name));
+    auto dB_pk_o = col_off(dimB_rel.schema, dimB_schema, b0.dimB_pk);
+    auto dB_1_o = col_off(dimB_rel.schema, dimB_schema, b0.dimB_c1);
+    auto dB_2_o = col_off(dimB_rel.schema, dimB_schema, b0.dimB_c2);
     if (!dB_pk_o || !dB_1_o || !dB_2_o) {
       return std::optional<Relation>{};
     }
@@ -877,20 +895,16 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
       const Value& val1 = r[*dB_1_o];
       const Value& val2 = r[*dB_2_o];
       key_buf.clear();
-      key_buf.push_back(val1.IsNull() ? '\0' : '\1');
-      if (!val1.IsNull()) {
-        const auto len1 =
-            static_cast<uint32_t>(val1.value.varchar_value.size());
-        key_buf.append(reinterpret_cast<const char*>(&len1), sizeof(len1));
-        key_buf.append(val1.value.varchar_value);
-      }
-      key_buf.push_back(val2.IsNull() ? '\0' : '\1');
-      if (!val2.IsNull()) {
-        const auto len2 =
-            static_cast<uint32_t>(val2.value.varchar_value.size());
-        key_buf.append(reinterpret_cast<const char*>(&len2), sizeof(len2));
-        key_buf.append(val2.value.varchar_value);
-      }
+      auto append_vc = [&](const Value& v) {
+        key_buf.push_back(v.IsNull() ? '\0' : '\1');
+        if (!v.IsNull()) {
+          const auto len = static_cast<uint32_t>(v.value.varchar_value.size());
+          key_buf.append(reinterpret_cast<const char*>(&len), sizeof(len));
+          key_buf.append(v.value.varchar_value);
+        }
+      };
+      append_vc(val1);
+      append_vc(val2);
       auto [it, ins] = pair_to_id.emplace(key_buf, next_name_id);
       if (ins) {
         ++next_name_id;
@@ -913,7 +927,7 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
   if (dimB_arr.empty()) {
     const uint64_t dB_span =
         static_cast<uint64_t>(dB_max) - static_cast<uint64_t>(dB_min);
-    if (dB_span < 20000000ULL) {
+    if (reserve_dimB(dB_span)) {
       dimB_arr.assign(static_cast<size_t>(dB_span) + 1, 0);
       dimB_map.ForEach([&](int64_t k, uint32_t id) {
         dimB_arr[static_cast<size_t>(static_cast<uint64_t>(k) -
@@ -922,15 +936,7 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
     }
   }
   auto lookup_dimB = [&](int64_t k) noexcept -> uint32_t {
-    if (k < dB_min || k > dB_max) {
-      return 0;
-    }
-    if (!dimB_arr.empty()) {
-      return dimB_arr[static_cast<size_t>(static_cast<uint64_t>(k) -
-                                          static_cast<uint64_t>(dB_min))];
-    }
-    const uint32_t* p = dimB_map.Find(k);
-    return p ? *p : 0;
+    return lookup_dim(k, dB_min, dB_max, dimB_arr, dimB_map);
   };
 
   // Step 3: Load LSTableStore for each fact branch.
@@ -970,46 +976,47 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
   std::vector<FlatIntKeyMap<uint8_t>> cur_shards(kShards);
   std::vector<uint8_t> live_names(next_name_id, 0);
   std::atomic<size_t> total_cur_size{0};
-  {
-    const size_t bi0 = order[0];
-    const auto& st = *fact_stores[bi0];
-    const slot_t fa = binfo[bi0].fact_a_slot;
-    const slot_t fb = binfo[bi0].fact_b_slot;
+  auto scan_fact_pairs = [&](size_t bi, size_t nw, auto&& emit) -> Status {
+    const auto& st = *fact_stores[bi];
+    const slot_t fa = binfo[bi].fact_a_slot;
+    const slot_t fb = binfo[bi].fact_b_slot;
     const size_t nb = st.blocks.size();
-    const size_t nw = std::max<size_t>(1, ParallelWorkerCount(nb));
-    std::vector<std::array<std::vector<int64_t>, kShards>> w_shards(nw);
-    auto scan0 = [&](size_t w) {
-      auto& local = w_shards[w];
+    return RunParallelTasks(nw, [&](size_t w) {
+      Transaction::ScopedThreadStatementDeadline dg(deadline_ns);
       for (size_t b = w; b < nb; b += nw) {
+        if (!check_timeout()) return;
         const LSTablePageBlock& blk = st.blocks[b];
         const uint32_t nr = blk.row_count;
-        if (nr == 0) {
-          continue;
-        }
+        if (nr == 0) continue;
         const auto& c_a = blk.columns[fa];
-        if (c_a.has_min_max && (c_a.max_int < dA_min || c_a.min_int > dA_max)) {
+        if (c_a.has_min_max && (c_a.max_int < dA_min || c_a.min_int > dA_max))
           continue;
-        }
         const auto& c_b = blk.columns[fb];
         for (uint32_t r = 0; r < nr; ++r) {
           if ((c_a.has_null && c_a.IsNull(r)) ||
-              (c_b.has_null && c_b.IsNull(r))) {
+              (c_b.has_null && c_b.IsNull(r)))
             continue;
-          }
           const uint32_t did = lookup_dimA(c_a.IntAt(r));
-          if (did == 0) {
-            continue;
-          }
+          if (did == 0) continue;
           const uint32_t nid = lookup_dimB(c_b.IntAt(r));
-          if (nid == 0) {
-            continue;
-          }
-          local[nid & kShardMask].push_back(pack_key(nid, did));
+          if (nid == 0) continue;
+          emit(w, nid, did);
         }
       }
-    };
-    if (RunParallelTasks(nw, scan0) != Status::kSuccess) {
+    });
+  };
+  {
+    const size_t bi0 = order[0];
+    const size_t nw = std::max<size_t>(
+        1, ParallelWorkerCount(fact_stores[bi0]->blocks.size()));
+    std::vector<std::array<std::vector<int64_t>, kShards>> w_shards(nw);
+    if (scan_fact_pairs(bi0, nw, [&](size_t w, uint32_t nid, uint32_t did) {
+          w_shards[w][nid & kShardMask].push_back(pack_key(nid, did));
+        }) != Status::kSuccess) {
       return std::optional<Relation>{};
+    }
+    if (timed_out.load(std::memory_order_relaxed)) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     }
     auto build_shard = [&](size_t s) {
       size_t tot = 0;
@@ -1047,48 +1054,21 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
   // Probe subsequent branches in parallel across all 64 L2-resident shards.
   for (size_t oi = 1; oi < order.size(); ++oi) {
     const size_t bi = order[oi];
-    const auto& st = *fact_stores[bi];
-    const slot_t fa = binfo[bi].fact_a_slot;
-    const slot_t fb = binfo[bi].fact_b_slot;
-    const size_t nb = st.blocks.size();
-    const size_t nw = std::max<size_t>(1, ParallelWorkerCount(nb));
+    const size_t nw = std::max<size_t>(
+        1, ParallelWorkerCount(fact_stores[bi]->blocks.size()));
     std::vector<std::array<std::vector<int64_t>, kShards>> w_hit_shards(nw);
-    auto scan_probe = [&](size_t w) {
-      auto& local = w_hit_shards[w];
-      for (size_t b = w; b < nb; b += nw) {
-        const LSTablePageBlock& blk = st.blocks[b];
-        const uint32_t nr = blk.row_count;
-        if (nr == 0) {
-          continue;
-        }
-        const auto& c_a = blk.columns[fa];
-        if (c_a.has_min_max && (c_a.max_int < dA_min || c_a.min_int > dA_max)) {
-          continue;
-        }
-        const auto& c_b = blk.columns[fb];
-        for (uint32_t r = 0; r < nr; ++r) {
-          if ((c_a.has_null && c_a.IsNull(r)) ||
-              (c_b.has_null && c_b.IsNull(r))) {
-            continue;
-          }
-          const uint32_t did = lookup_dimA(c_a.IntAt(r));
-          if (did == 0) {
-            continue;
-          }
-          const uint32_t nid = lookup_dimB(c_b.IntAt(r));
-          if (nid == 0 || live_names[nid] == 0) {
-            continue;
-          }
+    if (scan_fact_pairs(bi, nw, [&](size_t w, uint32_t nid, uint32_t did) {
+          if (live_names[nid] == 0) return;
           const int64_t k = pack_key(nid, did);
           const size_t s = nid & kShardMask;
           if (const uint8_t* p = cur_shards[s].Find(k); p && *p != 0) {
-            local[s].push_back(k);
+            w_hit_shards[w][s].push_back(k);
           }
-        }
-      }
-    };
-    if (RunParallelTasks(nw, scan_probe) != Status::kSuccess) {
+        }) != Status::kSuccess) {
       return std::optional<Relation>{};
+    }
+    if (timed_out.load(std::memory_order_relaxed)) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     }
     if (is_intersect) {
       std::vector<FlatIntKeyMap<uint8_t>> next_shards(kShards);

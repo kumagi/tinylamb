@@ -9,74 +9,44 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <deque>
-#include <exception>
 #include <functional>
-#include <iostream>
 #include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <numeric>
 #include <optional>
-#include <sstream>
-#include <stdexcept>
+#include <ranges>
+#include <span>
 #include <string>
 #include <string_view>
-#include <thread>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "common/constants.hpp"
-#include "common/exc_shim.hpp"
-#include "common/exception_status.hpp"
+#include "common/container_util.hpp"
+#include "common/hash.hpp"
+#include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
-#include "common/platform/extended_float.hpp"
-#include "common/platform/int128_conversion.hpp"
 #include "common/query_parallelism.hpp"
-#include "common/regex_guard.hpp"
 #include "common/sorted_distinct_runs.hpp"
 #include "common/status_or.hpp"
-#include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/aggregation.hpp"
 #include "executor/detail/columnar_table.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/flat_int_key_map.hpp"
-#include "executor/detail/planning_heuristics.hpp"
 #include "executor/detail/relation.hpp"
-#include "executor/detail/scan_filter.hpp"
-#include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/timestamp_trunc_kernel.hpp"
 #include "executor/detail/typed_stream_aggregate.hpp"
-#include "executor/detail/window_eval.hpp"
 #include "executor/query_memory.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
-#include "expression/bytecode.hpp"
-#include "expression/case_expression.hpp"
-#include "expression/cast_expression.hpp"
-#include "expression/collation.hpp"
 #include "expression/column_value.hpp"
-#include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
-#include "expression/function_call_expression.hpp"
-#include "expression/in_expression.hpp"
-#include "expression/named_expression.hpp"
-#include "expression/parameter_slot.hpp"
-#include "expression/query_expression.hpp"
-#include "expression/rewrite.hpp"
-#include "expression/unary_expression.hpp"
 #include "query/statement.hpp"
-#include "table/full_scan_iterator.hpp"
-#include "table/iterator.hpp"
 #include "table/lstable_bridge.hpp"
-#include "table/table.hpp"
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/type.hpp"
@@ -84,6 +54,14 @@
 #include "type/value_type.hpp"
 
 namespace tinylamb::relational_detail {
+
+[[nodiscard]] inline bool IsCountStarAggregate(
+    const AggregateExpression& aggregate) {
+  return aggregate.GetType() == AggregationType::kCount &&
+         (!aggregate.Child() ||
+          (aggregate.Child()->Type() == TypeTag::kColumnValue &&
+           aggregate.Child()->AsColumnValue().GetColumnName().name == "*"));
+}
 
 [[nodiscard]] size_t ParseDictPartitionMinDomain(std::string_view text);
 
@@ -114,15 +92,777 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
     const std::string& fold_cache_key,
     std::chrono::steady_clock::time_point scan_begin);
 
-StatusOr<std::optional<Relation>> TryRunPaxCompressedJitGroupedQ1(
-    const LSTableStore& store, const TypedAggregationPlan& plan,
-    const SelectStatement& stmt, const Expression& having_expr,
-    const std::vector<slot_t>& proj_to_full,
-    const std::vector<ValueType>& proj_types,
-    const std::vector<uint8_t>& proj_unsigned, const Schema& qualified_schema,
-    const Schema& table_schema, ExecutionRuntime* runtime,
-    bool publish_lstable_marker, const std::string& fold_cache_key,
-    std::chrono::steady_clock::time_point scan_begin);
+inline void NeumaierAdd(double& sum, double& comp, double value) noexcept {
+  const double next = sum + value;
+  if (std::isfinite(next)) {
+    if (std::fabs(sum) >= std::fabs(value)) {
+      comp += (sum - next) + value;
+    } else {
+      comp += (value - next) + sum;
+    }
+  }
+  sum = next;
+}
+
+template <typename T, typename Charge>
+[[nodiscard]] inline bool TryReserveChargedVector(std::vector<T>& vec,
+                                                  Charge& charge,
+                                                  size_t target_cap) {
+  if (target_cap <= vec.capacity()) {
+    return true;
+  }
+  if (target_cap > std::numeric_limits<size_t>::max() / sizeof(T)) {
+    return false;
+  }
+  const size_t delta_bytes = (target_cap - vec.capacity()) * sizeof(T);
+  if (!charge.TryAdd(delta_bytes)) {
+    return false;
+  }
+  vec.reserve(target_cap);
+  return true;
+}
+
+inline size_t ComputePartitionBoundaries(
+    std::vector<std::vector<size_t>>& counts, std::vector<size_t>& boundaries) {
+  if (counts.empty()) {
+    boundaries.assign(1, 0);
+    return 0;
+  }
+  const size_t partitions = counts.front().size();
+  boundaries.assign(partitions + 1, 0);
+  for (size_t p = 0; p < partitions; ++p) {
+    size_t next = boundaries[p];
+    for (auto& count : counts) {
+      const size_t size = count[p];
+      count[p] = next;
+      next += size;
+    }
+    boundaries[p + 1] = next;
+  }
+  return boundaries.back();
+}
+
+struct CompactEpochSlot {
+  uint32_t stamp{0};
+  uint8_t saw_inf{0};
+  uint64_t count{0};
+  double sum{0.0};
+};
+
+template <typename SlotT>
+struct CompactEpochBuffer {
+  uint32_t epoch{0};
+  std::vector<SlotT> slots;
+};
+
+template <typename SlotT>
+class CompactEpochBufferPool {
+ public:
+  static constexpr size_t kMaxCached = 64;
+  static constexpr size_t kMaxPoolBytes = size_t{64} << 20;
+
+  static size_t BufferBytes(const CompactEpochBuffer<SlotT>& buf) noexcept {
+    return buf.slots.capacity() * sizeof(SlotT);
+  }
+
+  CompactEpochBufferPool()
+      : reclaim_hook_(ReclaimStage::kColumnar,
+                      [this](size_t target_bytes) -> size_t {
+                        std::unique_lock<std::mutex> lk(mu_, std::try_to_lock);
+                        if (!lk.owns_lock() || buffers_.empty()) {
+                          return 0;
+                        }
+                        size_t freed = 0;
+                        while (!buffers_.empty() &&
+                               (target_bytes == 0 || freed < target_bytes)) {
+                          const size_t b = BufferBytes(*buffers_.back());
+                          buffers_.pop_back();
+                          if (b > 0) {
+                            charge_.Release(std::min(b, charge_.Bytes()));
+                            freed += b;
+                          }
+                        }
+                        if (buffers_.empty()) {
+                          charge_.ReleaseAll();
+                        }
+                        return freed;
+                      }) {}
+
+  std::unique_ptr<CompactEpochBuffer<SlotT>> Acquire() {
+    std::scoped_lock lock(mu_);
+    if (!buffers_.empty()) {
+      auto buf = std::move(buffers_.back());
+      buffers_.pop_back();
+      const size_t b = BufferBytes(*buf);
+      if (b > 0) {
+        charge_.Release(std::min(b, charge_.Bytes()));
+      }
+      if (buffers_.empty()) {
+        charge_.ReleaseAll();
+      }
+      return buf;
+    }
+    return std::make_unique<CompactEpochBuffer<SlotT>>();
+  }
+
+  void Release(std::unique_ptr<CompactEpochBuffer<SlotT>> buf) {
+    if (!buf) {
+      return;
+    }
+    std::scoped_lock lock(mu_);
+    if (buffers_.size() >= kMaxCached) {
+      return;
+    }
+    const size_t b = BufferBytes(*buf);
+    if (charge_.Bytes() + b > kMaxPoolBytes) {
+      return;
+    }
+    if (b == 0 || charge_.TryAdd(b)) {
+      buffers_.push_back(std::move(buf));
+    }
+  }
+
+ private:
+  std::mutex mu_;
+  std::vector<std::unique_ptr<CompactEpochBuffer<SlotT>>> buffers_;
+  ProcessMemoryCharge charge_{MemoryPoolKind::kColumnar};
+  ScopedReclaimHook reclaim_hook_;
+};
+
+template <typename SlotT>
+inline CompactEpochBufferPool<SlotT>& SharedCompactEpochPool() {
+  static auto* const pool = new CompactEpochBufferPool<SlotT>();
+  return *pool;
+}
+
+template <typename WorkerState, typename SlotT = CompactEpochSlot>
+class EpochPoolReturnGuard {
+ public:
+  EpochPoolReturnGuard(std::vector<WorkerState>* states,
+                       CompactEpochBufferPool<SlotT>* pool) noexcept
+      : states_(states), pool_(pool) {}
+  EpochPoolReturnGuard(const EpochPoolReturnGuard&) = delete;
+  EpochPoolReturnGuard& operator=(const EpochPoolReturnGuard&) = delete;
+  EpochPoolReturnGuard(EpochPoolReturnGuard&&) = delete;
+  EpochPoolReturnGuard& operator=(EpochPoolReturnGuard&&) = delete;
+  ~EpochPoolReturnGuard() {
+    if (states_ == nullptr || pool_ == nullptr) {
+      return;
+    }
+    for (auto& st : *states_) {
+      pool_->Release(std::move(st.epoch_buf));
+    }
+  }
+
+ private:
+  std::vector<WorkerState>* states_{nullptr};
+  CompactEpochBufferPool<SlotT>* pool_{nullptr};
+};
+
+template <typename SlotT>
+inline bool ActivateChargedEpochBuffer(CompactEpochBuffer<SlotT>& eb,
+                                       size_t total_slots,
+                                       size_t bytes_per_worker,
+                                       QueryMemoryCharge& charge) {
+  const size_t reused_bytes =
+      std::max(eb.slots.size(), total_slots) * sizeof(SlotT);
+  if (charge.TryAdd(reused_bytes)) {
+    if (eb.slots.size() < total_slots ||
+        eb.epoch == std::numeric_limits<uint32_t>::max()) {
+      eb.slots.assign(total_slots, SlotT{});
+      eb.epoch = 1;
+    } else {
+      ++eb.epoch;
+    }
+    return true;
+  }
+  if (reused_bytes > bytes_per_worker && charge.TryAdd(bytes_per_worker)) {
+    std::vector<SlotT>(total_slots).swap(eb.slots);
+    eb.epoch = 1;
+    return true;
+  }
+  return false;
+}
+
+inline uint64_t FastStringHash64(std::string_view sv) noexcept {
+  return SplitMix64Finalizer(
+      static_cast<uint64_t>(std::hash<std::string_view>{}(sv)));
+}
+
+inline uint64_t FastFoldedStringHash64(std::string_view sv) noexcept {
+  return SplitMix64Finalizer(static_cast<uint64_t>(HashFoldedForCollation(sv)));
+}
+
+inline size_t FastCompactCellHash(const Value& value, bool fold_ascii = false) {
+  if (!value.IsNull()) {
+    if ((value.type == ValueType::kInt64 || value.type == ValueType::kDate) &&
+        !value.IsUnsigned()) {
+      return static_cast<size_t>(
+          SplitMix64(static_cast<uint64_t>(value.value.int_value)));
+    }
+    if (value.type == ValueType::kVarChar && !value.IsInterval() &&
+        !value.IsJson()) {
+      return static_cast<size_t>(
+          fold_ascii || value.IsCaseInsensitive()
+              ? FastFoldedStringHash64(value.value.varchar_value)
+              : FastStringHash64(value.value.varchar_value));
+    }
+  }
+  return static_cast<size_t>(
+      SplitMix64Finalizer(static_cast<uint64_t>(DistinctValueHash{}(value))));
+}
+
+inline bool FastCompactCellEqual(const Value& left, const Value& right) {
+  if (!left.IsNull() && !right.IsNull()) {
+    if (left.type != right.type) {
+      return false;
+    }
+    if ((left.type == ValueType::kInt64 || left.type == ValueType::kDate) &&
+        !left.IsUnsigned() && !right.IsUnsigned()) {
+      return left.value.int_value == right.value.int_value;
+    }
+    if (left.type == ValueType::kVarChar && !left.IsInterval() &&
+        !right.IsInterval()) {
+      if (!left.IsJson() && !right.IsJson() &&
+          (left.IsCaseInsensitive() || right.IsCaseInsensitive())) {
+        return left.value.varchar_value.size() ==
+                   right.value.varchar_value.size() &&
+               CompareVarCharForOrderBy(left.value.varchar_value,
+                                        right.value.varchar_value, true) == 0;
+      }
+      return left.value.varchar_value == right.value.varchar_value;
+    }
+  }
+  return DistinctValueEqual{}(left, right);
+}
+
+inline uint64_t MixCompactInt64(uint64_t x) noexcept { return SplitMix64(x); }
+
+constexpr size_t kColumnarNullHash = 0x9e3779b97f4a7c15ULL;
+constexpr size_t kColumnarNanHash = 0xbf58476d1ce4e5b9ULL;
+
+inline size_t HashCanonicalScalarValue(const Value& v,
+                                       bool fold_ascii = false) noexcept {
+  if (v.IsNull()) {
+    return kColumnarNullHash;
+  }
+  if ((v.type == ValueType::kInt64 || v.type == ValueType::kDate) &&
+      !v.IsUnsigned() && !v.IsInterval()) {
+    return static_cast<size_t>(
+        MixCompactInt64(static_cast<uint64_t>(v.value.int_value)));
+  }
+  if (v.type == ValueType::kVarChar && !v.IsInterval() && !v.IsJson()) {
+    return static_cast<size_t>(
+        fold_ascii || v.IsCaseInsensitive()
+            ? FastFoldedStringHash64(v.value.varchar_value)
+            : FastStringHash64(v.value.varchar_value));
+  }
+  if (v.type == ValueType::kDouble) {
+    double d = v.value.double_value;
+    if (d == 0.0) {
+      d = 0.0;
+    }
+    if (std::isnan(d)) {
+      return kColumnarNanHash;
+    }
+    return static_cast<size_t>(MixCompactInt64(std::bit_cast<uint64_t>(d)));
+  }
+  return FastCompactCellHash(v, fold_ascii);
+}
+
+inline size_t HashColumnarCell(const ColumnarColumn& col, size_t lr,
+                               bool fold_ascii = false) {
+  if (col.is_uniform && !col.is_unsigned && !col.is_interval) {
+    if (col.type == ValueType::kNull || col.IsNull(lr)) {
+      return kColumnarNullHash;
+    }
+    if (col.type == ValueType::kInt64 || col.type == ValueType::kDate) {
+      return static_cast<size_t>(
+          MixCompactInt64(static_cast<uint64_t>(col.IntAt(lr))));
+    }
+    if (col.type == ValueType::kVarChar) {
+      const std::string_view sv = col.StringAt(lr);
+      return static_cast<size_t>(fold_ascii ? FastFoldedStringHash64(sv)
+                                            : FastStringHash64(sv));
+    }
+    if (col.type == ValueType::kDouble) {
+      double d = col.DoubleAt(lr);
+      if (d == 0.0) {
+        d = 0.0;
+      }
+      if (std::isnan(d)) {
+        return kColumnarNanHash;
+      }
+      return static_cast<size_t>(MixCompactInt64(std::bit_cast<uint64_t>(d)));
+    }
+  }
+  Value tmp;
+  col.WriteValueInto(lr, &tmp);
+  tmp = CanonicalDistinctValue(tmp);
+  return HashCanonicalScalarValue(tmp, fold_ascii);
+}
+
+inline bool ColumnarCellsEqual(const ColumnarColumn& col_a, size_t lr_a,
+                               const ColumnarColumn& col_b, size_t lr_b) {
+  if (col_a.is_uniform && col_b.is_uniform && !col_a.is_unsigned &&
+      !col_b.is_unsigned && !col_a.is_interval && !col_b.is_interval) {
+    const bool null_a = (col_a.type == ValueType::kNull) || col_a.IsNull(lr_a);
+    const bool null_b = (col_b.type == ValueType::kNull) || col_b.IsNull(lr_b);
+    if (null_a || null_b) {
+      return null_a && null_b;
+    }
+    if (col_a.type == col_b.type) {
+      if (col_a.encoding == ColumnarColumn::Encoding::kDictionary &&
+          col_b.encoding == ColumnarColumn::Encoding::kDictionary &&
+          col_a.dict != nullptr && col_a.dict == col_b.dict &&
+          col_a.DictCodeAt(lr_a) == col_b.DictCodeAt(lr_b)) {
+        return true;
+      }
+      switch (col_a.type) {
+        case ValueType::kInt64:
+        case ValueType::kDate:
+          return col_a.IntAt(lr_a) == col_b.IntAt(lr_b);
+        case ValueType::kDouble: {
+          const double da = col_a.DoubleAt(lr_a);
+          const double db = col_b.DoubleAt(lr_b);
+          return da == db || (std::isnan(da) && std::isnan(db));
+        }
+        case ValueType::kVarChar:
+          return col_a.StringAt(lr_a) == col_b.StringAt(lr_b);
+        default:
+          break;
+      }
+    }
+  }
+  Value va;
+  Value vb;
+  col_a.WriteValueInto(lr_a, &va);
+  col_b.WriteValueInto(lr_b, &vb);
+  return FastCompactCellEqual(CanonicalDistinctValue(va),
+                              CanonicalDistinctValue(vb));
+}
+
+inline void ExtractCanonicalColumnarKey(const ColumnarColumn& col, size_t lr,
+                                        Value* out) {
+  col.WriteValueInto(lr, out);
+  *out = CanonicalDistinctValue(*out);
+}
+
+struct CompactColDict {
+  struct Slot {
+    size_t hash{0};
+    union {
+      int64_t int_val;
+      const char* str_ptr;
+      const Value* val_ptr;
+    } payload{.val_ptr = nullptr};
+    uint32_t code{0};
+    uint32_t str_len{0};
+    uint8_t kind{0};
+    ValueType vtype{ValueType::kNull};
+  };
+  struct BorrowedDictMap {
+    const LSTableColumnDictionary* dict{nullptr};
+    std::vector<uint32_t> code_to_local;
+    uint32_t null_local{UINT32_MAX};
+  };
+  std::vector<Slot> slots;
+  std::vector<uint32_t> reps;
+  std::vector<size_t> hashes;
+  std::deque<Value> owned_vals;
+  std::vector<BorrowedDictMap> borrowed_maps;
+  size_t mask{0};
+  Slot mru_slot;
+  bool saw_ci{false};
+
+  BorrowedDictMap& GetOrAddBorrowedMap(const LSTableColumnDictionary* src_dict,
+                                       size_t entry_count) {
+    for (auto& entry : borrowed_maps) {
+      if (entry.dict == src_dict) {
+        if (entry.code_to_local.size() < entry_count) {
+          entry.code_to_local.resize(entry_count, UINT32_MAX);
+        }
+        return entry;
+      }
+    }
+    borrowed_maps.push_back(BorrowedDictMap{
+        .dict = src_dict,
+        .code_to_local = std::vector<uint32_t>(entry_count, UINT32_MAX),
+        .null_local = UINT32_MAX,
+    });
+    return borrowed_maps.back();
+  }
+
+  static const Value& NullCell() noexcept {
+    static const Value kNull;
+    return kNull;
+  }
+
+  static size_t HashSignedInt(int64_t val) noexcept {
+    return static_cast<size_t>(SplitMix64(static_cast<uint64_t>(val)));
+  }
+
+  size_t HashStringCell(std::string_view sv) const noexcept {
+    return static_cast<size_t>(saw_ci ? FastFoldedStringHash64(sv)
+                                      : FastStringHash64(sv));
+  }
+
+  static bool CellMatchesSlot(const Value& cell, const Slot& s) noexcept {
+    if (s.kind == 1) {
+      return !cell.IsNull() && cell.type == s.vtype && !cell.IsUnsigned() &&
+             !cell.IsInterval() && cell.value.int_value == s.payload.int_val;
+    }
+    if (s.kind == 2) {
+      if (cell.IsNull() || cell.type != ValueType::kVarChar ||
+          cell.IsInterval() || cell.IsJson()) {
+        return false;
+      }
+      const std::string_view slot_sv(s.payload.str_ptr, s.str_len);
+      if (cell.IsCaseInsensitive()) {
+        return slot_sv.size() == cell.value.varchar_value.size() &&
+               CompareVarCharForOrderBy(slot_sv, cell.value.varchar_value,
+                                        true) == 0;
+      }
+      return slot_sv == cell.value.varchar_value;
+    }
+    return FastCompactCellEqual(cell, *s.payload.val_ptr);
+  }
+
+  static void FillSlotFromValue(Slot& s, size_t h, const Value& stable_cell,
+                                uint32_t code) noexcept {
+    s.hash = h;
+    s.code = code;
+    if (!stable_cell.IsNull() &&
+        (stable_cell.type == ValueType::kInt64 ||
+         stable_cell.type == ValueType::kDate) &&
+        !stable_cell.IsUnsigned() && !stable_cell.IsInterval()) {
+      s.kind = 1;
+      s.vtype = stable_cell.type;
+      s.str_len = 0;
+      s.payload.int_val = stable_cell.value.int_value;
+    } else if (!stable_cell.IsNull() &&
+               stable_cell.type == ValueType::kVarChar &&
+               !stable_cell.IsCaseInsensitive() && !stable_cell.IsInterval() &&
+               !stable_cell.IsJson() &&
+               stable_cell.value.varchar_value.size() <= UINT32_MAX) {
+      s.kind = 2;
+      s.vtype = ValueType::kVarChar;
+      s.str_len = static_cast<uint32_t>(stable_cell.value.varchar_value.size());
+      s.payload.str_ptr = stable_cell.value.varchar_value.data();
+    } else {
+      s.kind = 3;
+      s.vtype = stable_cell.type;
+      s.str_len = 0;
+      s.payload.val_ptr = &stable_cell;
+    }
+  }
+
+  static void FillSlot(Slot& s, size_t h, std::span<const Row> rows, uint32_t r,
+                       slot_t col, uint32_t code) noexcept {
+    FillSlotFromValue(s, h, rows[r][col], code);
+  }
+
+  void Init(size_t initial_cap = 64) {
+    const size_t cap = std::bit_ceil(std::max<size_t>(64, initial_cap));
+    slots.assign(cap, Slot{});
+    mask = cap - 1;
+  }
+
+  void RehashTo(size_t cap, bool rehash_folded) {
+    std::vector<Slot> replacement(cap);
+    const size_t new_mask = cap - 1;
+    for (Slot old : slots) {
+      if (old.kind == 0) {
+        continue;
+      }
+      if (rehash_folded) {
+        if (old.kind == 2) {
+          old.hash = static_cast<size_t>(FastFoldedStringHash64(
+              std::string_view(old.payload.str_ptr, old.str_len)));
+        } else if (old.kind == 3 && old.payload.val_ptr != nullptr) {
+          old.hash = FastCompactCellHash(*old.payload.val_ptr, true);
+        }
+      }
+      size_t pos = old.hash & new_mask;
+      while (replacement[pos].kind != 0) {
+        pos = (pos + 1) & new_mask;
+      }
+      replacement[pos] = old;
+    }
+    slots = std::move(replacement);
+    mask = new_mask;
+  }
+
+  void Grow() { RehashTo(slots.empty() ? 64 : slots.size() * 2, false); }
+
+  void EnableCaseFoldAndRehash() {
+    if (saw_ci) {
+      return;
+    }
+    saw_ci = true;
+    mru_slot = Slot{};
+    if (!slots.empty()) {
+      RehashTo(slots.size(), true);
+    }
+  }
+
+  uint32_t FindOrInsertCell(std::span<const Row> rows, uint32_t r, slot_t col,
+                            const Value& cell) {
+    if (cell.IsCaseInsensitive()) {
+      EnableCaseFoldAndRehash();
+    }
+    if (reps.size() <= 64 && mru_slot.kind != 0 &&
+        CellMatchesSlot(cell, mru_slot)) {
+      return mru_slot.code;
+    }
+    if (slots.empty()) {
+      Init();
+    }
+    if ((reps.size() + 1) * 10 > slots.size() * 7) {
+      Grow();
+    }
+    const size_t h = FastCompactCellHash(cell, saw_ci);
+    size_t pos = h & mask;
+    while (slots[pos].kind != 0) {
+      if (slots[pos].hash == h && CellMatchesSlot(cell, slots[pos])) {
+        if (reps.size() <= 64) {
+          mru_slot = slots[pos];
+        }
+        return slots[pos].code;
+      }
+      pos = (pos + 1) & mask;
+    }
+    const auto code = static_cast<uint32_t>(reps.size());
+    reps.push_back(r);
+    hashes.push_back(h);
+    FillSlot(slots[pos], h, rows, r, col, code);
+    if (reps.size() <= 64) {
+      mru_slot = slots[pos];
+    }
+    return code;
+  }
+
+  template <bool RecordHash>
+  uint32_t FindOrInsertSignedIntImpl(uint32_t r, ValueType vt, int64_t val,
+                                     size_t h) {
+    if (reps.size() <= 64 && mru_slot.kind == 1 && mru_slot.vtype == vt &&
+        mru_slot.payload.int_val == val) {
+      return mru_slot.code;
+    }
+    if (slots.empty()) {
+      Init();
+    }
+    if ((reps.size() + 1) * 10 > slots.size() * 7) {
+      Grow();
+    }
+    size_t pos = h & mask;
+    while (slots[pos].kind != 0) {
+      const Slot& cur = slots[pos];
+      if (cur.kind == 1 && cur.vtype == vt && cur.payload.int_val == val) {
+        if (reps.size() <= 64) {
+          mru_slot = cur;
+        }
+        return cur.code;
+      }
+      pos = (pos + 1) & mask;
+    }
+    const auto code = static_cast<uint32_t>(reps.size());
+    reps.push_back(r);
+    if constexpr (RecordHash) {
+      hashes.push_back(h);
+    }
+    Slot& dst = slots[pos];
+    dst.hash = h;
+    dst.code = code;
+    dst.kind = 1;
+    dst.vtype = vt;
+    dst.str_len = 0;
+    dst.payload.int_val = val;
+    if (reps.size() <= 64) {
+      mru_slot = dst;
+    }
+    return code;
+  }
+
+  template <bool RecordHash>
+  uint32_t FindOrInsertStringImpl(uint32_t r, std::string_view sv, size_t h) {
+    if (sv.size() > UINT32_MAX) {
+      return FindOrInsertStableValueImpl<RecordHash>(r, Value(std::string(sv)),
+                                                     h);
+    }
+    if (reps.size() <= 64 && mru_slot.kind == 2 &&
+        mru_slot.str_len == sv.size() &&
+        (sv.empty() ||
+         std::memcmp(mru_slot.payload.str_ptr, sv.data(), sv.size()) == 0)) {
+      return mru_slot.code;
+    }
+    if (slots.empty()) {
+      Init();
+    }
+    if ((reps.size() + 1) * 10 > slots.size() * 7) {
+      Grow();
+    }
+    size_t pos = h & mask;
+    while (slots[pos].kind != 0) {
+      const Slot& cur = slots[pos];
+      if (cur.kind == 2 && cur.str_len == sv.size() &&
+          (sv.empty() ||
+           std::memcmp(cur.payload.str_ptr, sv.data(), sv.size()) == 0)) {
+        if (reps.size() <= 64) {
+          mru_slot = cur;
+        }
+        return cur.code;
+      }
+      if (cur.kind == 3 && cur.vtype == ValueType::kVarChar &&
+          cur.payload.val_ptr->IsCaseInsensitive() &&
+          !cur.payload.val_ptr->IsInterval() &&
+          !cur.payload.val_ptr->IsJson() &&
+          cur.payload.val_ptr->value.varchar_value.size() == sv.size() &&
+          CompareVarCharForOrderBy(sv, cur.payload.val_ptr->value.varchar_value,
+                                   true) == 0) {
+        return cur.code;
+      }
+      pos = (pos + 1) & mask;
+    }
+    const auto code = static_cast<uint32_t>(reps.size());
+    reps.push_back(r);
+    if constexpr (RecordHash) {
+      hashes.push_back(h);
+    }
+    Slot& dst = slots[pos];
+    dst.hash = h;
+    dst.code = code;
+    dst.kind = 2;
+    dst.vtype = ValueType::kVarChar;
+    dst.str_len = static_cast<uint32_t>(sv.size());
+    dst.payload.str_ptr = sv.data();
+    if (reps.size() <= 64) {
+      mru_slot = dst;
+    }
+    return code;
+  }
+
+  template <bool RecordHash>
+  uint32_t FindOrInsertStableValueImpl(uint32_t r, const Value& cell,
+                                       size_t h) {
+    if (cell.IsCaseInsensitive() && !saw_ci) {
+      EnableCaseFoldAndRehash();
+      h = FastCompactCellHash(cell, true);
+    }
+    if (reps.size() <= 64 && mru_slot.kind != 0 &&
+        CellMatchesSlot(cell, mru_slot)) {
+      return mru_slot.code;
+    }
+    if (slots.empty()) {
+      Init();
+    }
+    if ((reps.size() + 1) * 10 > slots.size() * 7) {
+      Grow();
+    }
+    size_t pos = h & mask;
+    while (slots[pos].kind != 0) {
+      if (slots[pos].hash == h && CellMatchesSlot(cell, slots[pos])) {
+        if (reps.size() <= 64) {
+          mru_slot = slots[pos];
+        }
+        return slots[pos].code;
+      }
+      pos = (pos + 1) & mask;
+    }
+    const auto code = static_cast<uint32_t>(reps.size());
+    reps.push_back(r);
+    if constexpr (RecordHash) {
+      hashes.push_back(h);
+    }
+    if (cell.IsNull()) {
+      FillSlotFromValue(slots[pos], h, NullCell(), code);
+    } else {
+      FillSlotFromValue(slots[pos], h, cell, code);
+      if (slots[pos].kind == 3) {
+        owned_vals.push_back(cell);
+        Value& stored = owned_vals.back();
+        if (stored.type == ValueType::kVarChar && stored.owned_data.empty() &&
+            !stored.value.varchar_value.empty()) {
+          stored.owned_data.assign(stored.value.varchar_value);
+          stored.value.varchar_value = stored.owned_data;
+        }
+        slots[pos].payload.val_ptr = &stored;
+      }
+    }
+    if (reps.size() <= 64) {
+      mru_slot = slots[pos];
+    }
+    return code;
+  }
+
+  uint32_t FindOrInsertNull(uint32_t r) {
+    return FindOrInsertStableValueImpl<true>(
+        r, NullCell(), FastCompactCellHash(NullCell(), saw_ci));
+  }
+
+  uint32_t FindOrInsertSignedInt(uint32_t r, ValueType vt, int64_t val) {
+    return FindOrInsertSignedIntImpl<true>(r, vt, val, HashSignedInt(val));
+  }
+
+  uint32_t FindOrInsertString(uint32_t r, std::string_view sv) {
+    return FindOrInsertStringImpl<true>(r, sv, HashStringCell(sv));
+  }
+
+  uint32_t FindOrInsertStableValue(uint32_t r, const Value& cell) {
+    return FindOrInsertStableValueImpl<true>(r, cell,
+                                             FastCompactCellHash(cell, saw_ci));
+  }
+
+  uint32_t FindOrInsertColumnarGlobal(const ColumnarColumn& col, size_t lr,
+                                      uint32_t r, size_t prehash,
+                                      bool has_prehash) {
+    if (col.is_uniform) {
+      if (col.type == ValueType::kNull || col.IsNull(lr)) {
+        return FindOrInsertStableValueImpl<false>(
+            r, NullCell(),
+            has_prehash ? prehash : FastCompactCellHash(NullCell(), saw_ci));
+      }
+      if ((col.type == ValueType::kInt64 || col.type == ValueType::kDate) &&
+          !col.is_unsigned && !col.is_interval) {
+        const int64_t v = col.IntAt(lr);
+        return FindOrInsertSignedIntImpl<false>(
+            r, col.type, v, has_prehash ? prehash : HashSignedInt(v));
+      }
+      if (col.type == ValueType::kVarChar && !col.is_interval) {
+        const std::string_view sv = col.StringAt(lr);
+        if (sv.size() <= UINT32_MAX) {
+          return FindOrInsertStringImpl<false>(
+              r, sv, has_prehash ? prehash : HashStringCell(sv));
+        }
+      }
+    }
+    Value tmp;
+    col.WriteValueInto(lr, &tmp);
+    const size_t h = has_prehash ? prehash : FastCompactCellHash(tmp, saw_ci);
+    return FindOrInsertStableValueImpl<false>(r, tmp, h);
+  }
+
+  uint32_t FindOrInsertPrehashed(std::span<const Row> rows, uint32_t r,
+                                 slot_t col, size_t h, const Value& cell) {
+    if (slots.empty()) {
+      Init();
+    }
+    if ((reps.size() + 1) * 10 > slots.size() * 7) {
+      Grow();
+    }
+    size_t pos = h & mask;
+    while (slots[pos].kind != 0) {
+      if (slots[pos].hash == h && CellMatchesSlot(cell, slots[pos])) {
+        return slots[pos].code;
+      }
+      pos = (pos + 1) & mask;
+    }
+    const auto code = static_cast<uint32_t>(reps.size());
+    reps.push_back(r);
+    FillSlot(slots[pos], h, rows, r, col, code);
+    return code;
+  }
+};
 
 // Chunked storage for the flat per-group accumulator states.  A plain
 // std::vector<AggregateAccumulator> reallocates on geometric growth, and the
@@ -1677,10 +2417,9 @@ std::optional<EncodedDictionaryPredicate> CompileDictionaryMask(
                                        : dictionary.IntEntryCount();
   // domain is a std::vector size and cannot be SIZE_MAX; only the
   // reservation check is meaningful here.
-  if (!QueryMemoryBudget::Global().CanReserve(domain + 1)) {
+  if (!charge.TryAdd(domain + 1)) {
     return std::nullopt;
   }
-  charge.Add(domain + 1);
   EncodedDictionaryPredicate result{
       .dictionary = &dictionary,
       .null_code = domain,

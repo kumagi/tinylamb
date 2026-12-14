@@ -52,6 +52,7 @@
 #include "table/lstable_bridge.hpp"
 #include "table/table.hpp"
 #include "table/tlcs_file.hpp"
+#include "transaction/transaction.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/type.hpp"
@@ -74,10 +75,7 @@ namespace tinylamb::relational_detail {
 StatusOr<std::optional<Relation>> TrySurrogatePreAggExactGroupingInput(
     TransactionContext& context, const SelectStatement& head,
     const ExactIntegerGroupingSets& partial, const CteMap& ctes) {
-  static const bool disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_SURROGATE_ROLLUP") !=
-      nullptr;
-  if (disabled) {
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_SURROGATE_ROLLUP")) {
     return std::optional<Relation>{};
   }
   const SelectStatement& part = partial.partial;
@@ -794,23 +792,30 @@ StatusOr<std::optional<Relation>> TrySurrogatePreAggExactGroupingInput(
             w.seen.assign(pk_range, 0);
             w.int_sums.resize(num_aggs);
             w.dbl_sums.resize(num_aggs);
-            w.cnts.resize(num_aggs);
+            w.cnts.assign(num_aggs, std::vector<int64_t>(pk_range, 0));
             for (size_t a = 0; a < num_aggs; ++a) {
-              w.cnts[a].assign(pk_range, 0);
-              if (dense_aggs[a].type == AggregationType::kSum) {
-                if (dense_aggs[a].col_type == ValueType::kInt64) {
-                  w.int_sums[a].assign(pk_range, 0);
-                } else {
-                  w.dbl_sums[a].assign(pk_range, 0.0);
-                }
-              }
+              if (dense_aggs[a].type != AggregationType::kSum) continue;
+              if (dense_aggs[a].col_type == ValueType::kInt64)
+                w.int_sums[a].assign(pk_range, 0);
+              else
+                w.dbl_sums[a].assign(pk_range, 0.0);
             }
           }
 
+          std::atomic<bool> dense_timed_out{false};
           auto dense_scan = [&](size_t w) {
             DenseWorker& dw = ws[w];
             std::vector<uint8_t> fd_all_pass(filter_dims.size(), 0);
-            for (size_t b_idx = w; b_idx < num_blocks; b_idx += workers) {
+            for (size_t b_idx = w;
+                 b_idx < num_blocks &&
+                 !dense_timed_out.load(std::memory_order_relaxed);
+                 b_idx += workers) {
+              if ((b_idx & 7U) == 0U &&
+                  Transaction::CheckThreadStatementTimeout() !=
+                      Status::kSuccess) {
+                dense_timed_out.store(true, std::memory_order_relaxed);
+                return;
+              }
               const LSTablePageBlock& blk = fact_store->blocks[b_idx];
               const uint32_t nrows = blk.row_count;
               if (nrows == 0) {
@@ -951,10 +956,8 @@ StatusOr<std::optional<Relation>> TrySurrogatePreAggExactGroupingInput(
                     if (dense_aggs[a].col_type == ValueType::kInt64) {
                       dw.int_sums[a][idx] += a_blk.IntAt(r);
                     } else {
-                      const int64_t raw = a_blk.IntAt(r);
-                      double dv = 0.0;
-                      std::memcpy(&dv, &raw, sizeof(dv));
-                      dw.dbl_sums[a][idx] += dv;
+                      dw.dbl_sums[a][idx] +=
+                          std::bit_cast<double>(a_blk.IntAt(r));
                     }
                   }
                 }
@@ -962,23 +965,21 @@ StatusOr<std::optional<Relation>> TrySurrogatePreAggExactGroupingInput(
             }
           };
 
-          if (RunParallelTasks(workers, dense_scan) == Status::kSuccess) {
+          if (RunParallelTasks(workers, dense_scan) == Status::kSuccess &&
+              !dense_timed_out.load(std::memory_order_relaxed)) {
             bool overflow = false;
             auto& m = ws[0];
             for (size_t w = 1; w < workers; ++w) {
               for (size_t idx = 0; idx < pk_range; ++idx) {
-                if (ws[w].seen[idx] == 0) {
-                  continue;
-                }
+                if (ws[w].seen[idx] == 0) continue;
                 m.seen[idx] = 1;
                 for (size_t a = 0; a < num_aggs; ++a) {
                   m.cnts[a][idx] += ws[w].cnts[a][idx];
                   if (dense_aggs[a].type == AggregationType::kSum) {
-                    if (dense_aggs[a].col_type == ValueType::kInt64) {
+                    if (dense_aggs[a].col_type == ValueType::kInt64)
                       m.int_sums[a][idx] += ws[w].int_sums[a][idx];
-                    } else {
+                    else
                       m.dbl_sums[a][idx] += ws[w].dbl_sums[a][idx];
-                    }
                   }
                 }
               }
@@ -1115,10 +1116,7 @@ StatusOr<std::optional<Relation>> TrySurrogatePreAggExactGroupingInput(
 StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
     TransactionContext& context, const SelectStatement& statement,
     const CteMap& ctes) {
-  static const bool disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_SINGLE_SCAN_BUCKETS") !=
-      nullptr;
-  if (disabled) {
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_SINGLE_SCAN_BUCKETS")) {
     return std::optional<Relation>{};
   }
   const auto& sources = statement.Sources();
@@ -1881,16 +1879,14 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
               l.type != ValueType::kDouble || r.type != ValueType::kDouble) {
             return false;
           }
-          if (l.op == BinaryOperation::kGreaterThanEquals &&
-              r.op == BinaryOperation::kLessThanEquals) {
-            ranges.push_back(
-                OrDoubleRange{.col = l.col, .lo = l.rhs, .hi = r.rhs});
-            return true;
-          }
-          if (r.op == BinaryOperation::kGreaterThanEquals &&
-              l.op == BinaryOperation::kLessThanEquals) {
-            ranges.push_back(
-                OrDoubleRange{.col = l.col, .lo = r.rhs, .hi = l.rhs});
+          if ((l.op == BinaryOperation::kGreaterThanEquals &&
+               r.op == BinaryOperation::kLessThanEquals) ||
+              (r.op == BinaryOperation::kGreaterThanEquals &&
+               l.op == BinaryOperation::kLessThanEquals)) {
+            const bool l_lo = (l.op == BinaryOperation::kGreaterThanEquals);
+            ranges.push_back(OrDoubleRange{.col = l.col,
+                                           .lo = l_lo ? l.rhs : r.rhs,
+                                           .hi = l_lo ? r.rhs : l.rhs});
             return true;
           }
         }
@@ -1905,12 +1901,19 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
   }
 
   std::atomic<bool> tlcs_decode_failed{false};
+  std::atomic<bool> scan_timed_out{false};
   auto scan_worker = [&](size_t w) {
     auto& my_buckets = worker_states[w].bucket_metrics;
     std::vector<uint8_t> io_scratch;
     TlcsFile::DecodedBlock decoded;
-    for (size_t b_idx = w; b_idx < num_blocks; b_idx += workers) {
-      if (tlcs_decode_failed.load(std::memory_order_relaxed)) {
+    for (size_t b_idx = w;
+         b_idx < num_blocks &&
+         !tlcs_decode_failed.load(std::memory_order_relaxed) &&
+         !scan_timed_out.load(std::memory_order_relaxed);
+         b_idx += workers) {
+      if ((b_idx & 7U) == 0U &&
+          Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+        scan_timed_out.store(true, std::memory_order_relaxed);
         return;
       }
       uint32_t nrows = 0;
@@ -1962,9 +1965,6 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
             }
             if (use_dispatch_lut) {
               cand_mask = dispatch_lut[static_cast<size_t>(q - global_lo)];
-              if (cand_mask == 0) {
-                continue;
-              }
             } else {
               cand_mask = 0;
               for (size_t bi = 0; bi < buckets.size(); ++bi) {
@@ -1973,10 +1973,8 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
                   cand_mask |= static_cast<uint16_t>(uint16_t{1} << bi);
                 }
               }
-              if (cand_mask == 0) {
-                continue;
-              }
             }
+            if (cand_mask == 0) continue;
           }
           while (cand_mask != 0) {
             const auto bi = static_cast<size_t>(std::countr_zero(cand_mask));
@@ -1989,11 +1987,9 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
                 if (cblk.has_null && cblk.IsNull(r)) {
                   continue;
                 }
-                double v = 0.0;
                 const int64_t* raw_p = col_raw_ints(cblk);
-                const int64_t raw =
-                    raw_p != nullptr ? raw_p[r] : col_int_at(cblk, r);
-                std::memcpy(&v, &raw, sizeof(v));
+                const double v = std::bit_cast<double>(
+                    raw_p != nullptr ? raw_p[r] : col_int_at(cblk, r));
                 if (v >= rng.lo && v <= rng.hi) {
                   matched = true;
                   break;
@@ -2071,6 +2067,9 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
       tlcs_decode_failed.load(std::memory_order_relaxed)) {
     return std::optional<Relation>{};
   }
+  if (scan_timed_out.load(std::memory_order_relaxed)) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+  }
 
   // Merge worker states into worker_states[0].
   auto& merged = worker_states[0].bucket_metrics;
@@ -2105,38 +2104,36 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
   for (size_t bi = 0; bi < buckets.size(); ++bi) {
     for (const AggOutSpec& os : buckets[bi].outputs) {
       const MetricState& st = merged[bi][os.metric_idx];
+      const ValueType out_t = (os.kind == AggOutSpec::Kind::kAvg ||
+                               (os.kind == AggOutSpec::Kind::kSum &&
+                                os.col_type == ValueType::kDouble))
+                                  ? ValueType::kDouble
+                                  : ValueType::kInt64;
+      out_cols.emplace_back(os.out_name, out_t);
       switch (os.kind) {
         case AggOutSpec::Kind::kAvg:
-          out_cols.emplace_back(os.out_name, ValueType::kDouble);
           out_vals.push_back(
               st.count == 0 ? Value()
                             : Value(st.sum / static_cast<double>(st.count)));
           break;
         case AggOutSpec::Kind::kSum:
-          if (os.col_type == ValueType::kDouble) {
-            out_cols.emplace_back(os.out_name, ValueType::kDouble);
-            out_vals.push_back(st.count == 0 ? Value() : Value(st.sum));
+          out_cols.emplace_back(os.out_name, ValueType::kInt64);
+          if (st.count == 0) {
+            out_vals.emplace_back();
           } else {
-            out_cols.emplace_back(os.out_name, ValueType::kInt64);
-            if (st.count == 0) {
-              out_vals.emplace_back();
-            } else {
-              if (st.int_sum < static_cast<platform::Int128>(
-                                   std::numeric_limits<int64_t>::min()) ||
-                  st.int_sum > static_cast<platform::Int128>(
-                                   std::numeric_limits<int64_t>::max())) {
-                return Status::kIsInfinity;
-              }
-              out_vals.emplace_back(static_cast<int64_t>(st.int_sum));
+            if (st.int_sum < static_cast<platform::Int128>(
+                                 std::numeric_limits<int64_t>::min()) ||
+                st.int_sum > static_cast<platform::Int128>(
+                                 std::numeric_limits<int64_t>::max())) {
+              return Status::kIsInfinity;
             }
+            out_vals.emplace_back(static_cast<int64_t>(st.int_sum));
           }
           break;
         case AggOutSpec::Kind::kCount:
-          out_cols.emplace_back(os.out_name, ValueType::kInt64);
           out_vals.emplace_back(st.count);
           break;
         case AggOutSpec::Kind::kCountDistinct:
-          out_cols.emplace_back(os.out_name, ValueType::kInt64);
           out_vals.emplace_back(static_cast<int64_t>(st.distinct_keys.Size()));
           break;
       }

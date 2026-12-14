@@ -440,14 +440,89 @@ bool IncrementalSortExecutor::NextStreaming(Row* dst, RowPosition* rp) {
 }
 
 void IncrementalSortExecutor::ExecuteIncrementalSort() {
+  auto abort_with = [&](const Status& st) {
+    sort_error_ = st;
+    FailWith(sort_error_);
+    decltype(output_){}.swap(output_);
+    charge_.ReleaseAll();
+    spilled_output_.reset();
+    spill_reader_.reset();
+  };
   Row row;
   RowPosition position;
+  size_t row_iter = 0;
   while (NextStreaming(&row, &position)) {
-    charge_.Add(EstimateRowBytes(row) + sizeof(RowPosition));
+    if ((row_iter++ & 4095U) == 0) {
+      if (const Status ts = Transaction::CheckThreadStatementTimeout();
+          ts != Status::kSuccess) {
+        abort_with(ts);
+        return;
+      }
+    }
+    if (spilled_output_.has_value()) {
+      if (const Status st = spilled_output_->Append(row, position);
+          st != Status::kSuccess) {
+        abort_with(st);
+        return;
+      }
+      continue;
+    }
+    const size_t row_bytes = EstimateRowBytes(row) + sizeof(RowPosition);
+    if (!charge_.TryAdd(row_bytes)) {
+      if (output_.empty()) {
+        const QueryMemoryBudget& budget = QueryMemoryBudget::Global();
+        const size_t limit = budget.Limit();
+        if (limit > 0 && budget.Used() + row_bytes > limit) {
+          abort_with(StatusError(
+              StatusCode::kMemoryLimitExceeded,
+              "IncrementalSort output exceeds query memory budget"));
+          return;
+        }
+      }
+      spilled_output_.emplace();
+      size_t flush_iter = 0;
+      for (const auto& item : output_) {
+        if ((flush_iter++ & 4095U) == 0) {
+          if (const Status ts = Transaction::CheckThreadStatementTimeout();
+              ts != Status::kSuccess) {
+            abort_with(ts);
+            return;
+          }
+        }
+        if (const Status st = spilled_output_->Append(item.first, item.second);
+            st != Status::kSuccess) {
+          abort_with(st);
+          return;
+        }
+      }
+      decltype(output_){}.swap(output_);
+      charge_.ReleaseAll();
+      if (const Status st = spilled_output_->Append(row, position);
+          st != Status::kSuccess) {
+        abort_with(st);
+        return;
+      }
+      continue;
+    }
     if (output_.size() == output_.capacity()) {
       output_.reserve(std::max<size_t>(16, output_.capacity() * 2));
     }
     output_.emplace_back(std::move(row), position);
+  }
+  if (!ok()) {
+    abort_with(GetStatus());
+    return;
+  }
+  if (sort_error_ != Status::kSuccess) {
+    abort_with(sort_error_);
+    return;
+  }
+  if (spilled_output_.has_value()) {
+    if (const Status st = spilled_output_->FinishWriting();
+        st != Status::kSuccess) {
+      abort_with(st);
+      return;
+    }
   }
 }
 
@@ -483,7 +558,19 @@ size_t IncrementalSortExecutor::NextBatch(DataChunk* destination,
   if (!materialized_) {
     Row row;
     RowPosition position;
-    while (destination->Size() < max_rows && NextStreaming(&row, &position)) {
+    size_t stream_iter = 0;
+    while (destination->Size() < max_rows) {
+      if ((stream_iter++ & 4095U) == 0) {
+        if (const Status ts = Transaction::CheckThreadStatementTimeout();
+            ts != Status::kSuccess) {
+          destination->Reset();
+          FailWith(ts);
+          return 0;
+        }
+      }
+      if (!NextStreaming(&row, &position)) {
+        break;
+      }
       destination->Append(std::move(row), position);
     }
     return destination->Size();
@@ -492,7 +579,61 @@ size_t IncrementalSortExecutor::NextBatch(DataChunk* destination,
     FailWith(sort_error_);
     return 0;
   }
+  if (spilled_output_.has_value()) {
+    if (spill_eof_) {
+      return 0;
+    }
+    if (!spill_reader_.has_value()) {
+      StatusOr<SpillFile::RowReader> opened =
+          spilled_output_->OpenPositionedReader();
+      if (!opened.HasValue()) {
+        sort_error_ = opened.GetStatus();
+        FailWith(sort_error_);
+        return 0;
+      }
+      spill_reader_ = opened.MoveValue();
+    }
+    Row row;
+    RowPosition position;
+    bool has_row = false;
+    size_t emit_iter = 0;
+    while (destination->Size() < max_rows) {
+      if ((emit_iter++ & 4095U) == 0) {
+        if (const Status ts = Transaction::CheckThreadStatementTimeout();
+            ts != Status::kSuccess) {
+          destination->Reset();
+          sort_error_ = ts;
+          FailWith(ts);
+          return 0;
+        }
+      }
+      const Status st =
+          spill_reader_->NextPositioned(&row, &position, &has_row);
+      if (st != Status::kSuccess) {
+        destination->Reset();
+        sort_error_ = st;
+        FailWith(st);
+        return 0;
+      }
+      if (!has_row) {
+        spill_eof_ = true;
+        spill_reader_.reset();
+        break;
+      }
+      destination->Append(std::move(row), position);
+    }
+    return destination->Size();
+  }
+  size_t emit_iter = 0;
   while (destination->Size() < max_rows && output_offset_ < output_.size()) {
+    if ((emit_iter++ & 4095U) == 0) {
+      if (const Status ts = Transaction::CheckThreadStatementTimeout();
+          ts != Status::kSuccess) {
+        destination->Reset();
+        FailWith(ts);
+        return 0;
+      }
+    }
     destination->Append(output_[output_offset_].first,
                         output_[output_offset_].second);
     ++output_offset_;

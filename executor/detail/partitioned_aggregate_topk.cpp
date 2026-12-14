@@ -34,6 +34,37 @@
 #include "type/value_type.hpp"
 
 namespace tinylamb::relational_detail::partitioned_detail {
+namespace {
+
+size_t EstimateTopkSurvivorRowBytes(const SurvivorGroupRow& row) noexcept {
+  size_t bytes = sizeof(SurvivorGroupRow);
+  bytes += row.order_keys.capacity() * sizeof(Value);
+  bytes += row.emit_vals.capacity() * sizeof(Value);
+  for (const Value& value : row.order_keys) {
+    if (value.type == ValueType::kVarChar) {
+      bytes += value.value.varchar_value.size();
+    }
+  }
+  for (const Value& value : row.emit_vals) {
+    if (value.type == ValueType::kVarChar) {
+      bytes += value.value.varchar_value.size();
+    }
+  }
+  return bytes;
+}
+
+[[nodiscard]] Status TryPushTopkSurvivor(std::vector<SurvivorGroupRow>* rows,
+                                         QueryMemoryCharge* charge,
+                                         SurvivorGroupRow row) {
+  if (charge != nullptr && !charge->TryAdd(EstimateTopkSurvivorRowBytes(row))) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "partitioned agg survivor budget exceeded");
+  }
+  rows->push_back(std::move(row));
+  return Status::kSuccess;
+}
+
+}  // namespace
 // Lean proof: lean/TinylambOpt/GroupKeyAndDictionaryRewrites.lean
 // Lean proofs:
 //   - lean/TinylambOpt/CountBoundsAndBlockAggregates.lean
@@ -316,9 +347,9 @@ StatusOr<std::optional<Relation>> TryRunKeyFiberUnorderedLimitAggregate(
         &km.phys_specs, &req.agg_specs, &w_charges[w]));
   }
   std::vector<Status> w_status(workers, Status::kSuccess);
-  std::atomic<size_t> next_b{0};
-  std::atomic<uint64_t> total_scanned{0};
-  std::atomic<uint64_t> total_matching{0};
+  alignas(64) std::atomic<size_t> next_b{0};
+  alignas(64) std::atomic<uint64_t> total_scanned{0};
+  alignas(64) std::atomic<uint64_t> total_matching{0};
   const size_t n_phys = km.phys_specs.size();
 
   RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t tid) {
@@ -482,7 +513,8 @@ StatusOr<std::optional<Relation>> TryRunKeyFiberUnorderedLimitAggregate(
                                             finished_aggs, &cached_keys));
       row.emit_vals.push_back(std::move(ev));
     }
-    PushChargedSurvivor(&out_vec, &survivor_charge, std::move(row));
+    RETURN_IF_FAIL(
+        TryPushTopkSurvivor(&out_vec, &survivor_charge, std::move(row)));
     if (out_vec.size() >= topk_cap) {
       break;
     }
@@ -558,8 +590,7 @@ StatusOr<std::optional<Relation>> TryRunQuotientBucketHeavyHittersTopK(
                              return item.kind ==
                                     OutputSlotBinding::Kind::kPostAgg;
                            }) &&
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_TLCS_DUPLICATE_SIEVE") ==
-          nullptr;
+      !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_TLCS_DUPLICATE_SIEVE");
   bool near_unique = false;
   if (try_duplicate_sieve) {
     // The sampled column is sufficient to estimate pair uniqueness. A
@@ -580,7 +611,7 @@ StatusOr<std::optional<Relation>> TryRunQuotientBucketHeavyHittersTopK(
       if (sample.row_count == 0) {
         continue;
       }
-      const auto& col = sample.columns[0];
+      const auto& col = sample.Column(0);
       const size_t rows = std::min<size_t>(sample.row_count, kRowsPerBlock);
       sampled_rows += rows;
       for (size_t r = 0; r < rows; ++r) {
@@ -599,8 +630,7 @@ StatusOr<std::optional<Relation>> TryRunQuotientBucketHeavyHittersTopK(
   const bool try_numeric_quotient =
       numeric_pair && !near_unique && req.order_bindings.size() == 1 &&
       req.candidate_blocks.size() >= 16 &&
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_QUOTIENT_FUSION") ==
-          nullptr;
+      !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_QUOTIENT_FUSION");
   if (!any_varchar_key && !single_raw_int_key && !near_unique &&
       !try_numeric_quotient) {
     return std::optional<Relation>{};
@@ -674,9 +704,8 @@ StatusOr<std::optional<Relation>> TryRunQuotientBucketHeavyHittersTopK(
                       sched.stage1a_cols.empty() &&
                       sched.stage1c_cols.empty() && sched.stage2_cols.empty() &&
                       !sched.stage1b_cols.empty();
-  const bool specialize =
-      direct && ::tinylamb::platform::GetEnv(
-                    "TINYLAMB_DISABLE_QUOTIENT_FUSION") == nullptr;
+  const bool specialize = direct && !::tinylamb::platform::EnvTruthy(
+                                        "TINYLAMB_DISABLE_QUOTIENT_FUSION");
   const auto string_fingerprint_jit =
       specialize && single_raw_varchar_key && input_bound >= (1U << 24)
           ? JitStringFingerprint::Compile()
@@ -712,8 +741,8 @@ StatusOr<std::optional<Relation>> TryRunQuotientBucketHeavyHittersTopK(
           ? GroupKeySliceHasher::HashTyped(&empty_cell, km.phys_specs)
           : 0;
 
-  std::atomic<uint64_t> total_scanned{0};
-  std::atomic<uint64_t> total_matching{0};
+  alignas(64) std::atomic<uint64_t> total_scanned{0};
+  alignas(64) std::atomic<uint64_t> total_matching{0};
   const bool read_projected_streams_directly =
       specialize && sched.stage1b_cols.size() <= 4;
   const auto group_hash_jit =
@@ -741,7 +770,7 @@ StatusOr<std::optional<Relation>> TryRunQuotientBucketHeavyHittersTopK(
   };
   std::vector<SavedSelection> selections;
   QueryMemoryCharge selection_charge;
-  std::atomic<size_t> selection_bytes{0};
+  alignas(64) std::atomic<size_t> selection_bytes{0};
   constexpr size_t kSelectionBudget = size_t{64} << 20;
   if (near_unique && !req.preds.Empty() &&
       selection_charge.TryAdd(kSelectionBudget + (req.candidate_blocks.size() *
@@ -756,7 +785,7 @@ StatusOr<std::optional<Relation>> TryRunQuotientBucketHeavyHittersTopK(
     const size_t active_workers = std::min(workers, blocks.size());
     const auto& scan_sched = leading_only ? leading_key_sched : sched;
     std::vector<Status> errors(active_workers, Status::kSuccess);
-    std::atomic<size_t> next{0};
+    alignas(64) std::atomic<size_t> next{0};
     RETURN_IF_FAIL(RunParallelTasks(active_workers, [&](size_t worker) {
       BlockDecodeScratch scratch;
       std::vector<const TlcsFile::DecodedColumnChunk*> columns(ncols, nullptr);
@@ -1231,7 +1260,8 @@ StatusOr<std::optional<Relation>> TryRunQuotientBucketHeavyHittersTopK(
                                  finished_aggs, &cached_keys));
         row.emit_vals.push_back(std::move(ev));
       }
-      PushChargedSurvivor(&out_vec, &survivor_charge, std::move(row));
+      RETURN_IF_FAIL(
+          TryPushTopkSurvivor(&out_vec, &survivor_charge, std::move(row)));
     }
 
     return FinalizePartitionedRelation(
@@ -1274,8 +1304,8 @@ StatusOr<std::optional<Relation>> TryRunQuotientBucketHeavyHittersTopK(
         group_hash_jit && input_bound >= (uint64_t{1} << 22) &&
         input_bound <= (uint64_t{1} << (64 - kTagBits)) &&
         sizeof(size_t) >= 8 &&
-        ::tinylamb::platform::GetEnv(
-            "TINYLAMB_DISABLE_SHARDED_DUPLICATE_SIEVE") == nullptr &&
+        !::tinylamb::platform::EnvTruthy(
+            "TINYLAMB_DISABLE_SHARDED_DUPLICATE_SIEVE") &&
         replay_charge.TryAdd(replay_words * sizeof(uint64_t)) &&
         shard_charge.TryAdd(
             (input_bound * 2 + workers * (kShards * 64 + 2 * shard_words)) *
@@ -1301,7 +1331,7 @@ StatusOr<std::optional<Relation>> TryRunQuotientBucketHeavyHittersTopK(
             return Status::kSuccess;
           },
           /*leading_only=*/true));
-      std::atomic<size_t> next_shard{0};
+      alignas(64) std::atomic<size_t> next_shard{0};
       RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t) {
         std::vector<uint64_t> seen(shard_words);
         std::vector<uint64_t> repeated(shard_words);
@@ -1627,8 +1657,7 @@ StatusOr<std::optional<Relation>> TryRunZippyTopKAggregate(
   std::vector<uint8_t> io_scratch;
   uint64_t total_scanned = 0;
   const bool read_direct =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_TLCS_DIRECT_COL_READ") ==
-      nullptr;
+      !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_TLCS_DIRECT_COL_READ");
 
   for (uint32_t block : req.candidate_blocks) {
     RETURN_IF_FAIL(req.tlcs->DecodeBlockColumnsWithOptions(
@@ -1639,7 +1668,7 @@ StatusOr<std::optional<Relation>> TryRunZippyTopKAggregate(
     if (nrows == 0) {
       continue;
     }
-    const auto& kchunk = decoded.columns[0];
+    const auto& kchunk = decoded.Column(0);
     if (is_count) {
       if (!kchunk.has_null) {
         zippy.AddCountBatch(kchunk.int_cells.data(), nrows);
@@ -1654,7 +1683,7 @@ StatusOr<std::optional<Relation>> TryRunZippyTopKAggregate(
       }
     } else {
       const auto& vchunk =
-          (val_col == key_col) ? decoded.columns[0] : decoded.columns[1];
+          (val_col == key_col) ? decoded.Column(0) : decoded.Column(1);
       if (!kchunk.has_null && !vchunk.has_null) {
         zippy.AddSumBatch(kchunk.int_cells.data(), vchunk.int_cells.data(),
                           nrows);
@@ -1744,7 +1773,8 @@ StatusOr<std::optional<Relation>> TryRunZippyTopKAggregate(
                                             finished_aggs, &cached_keys));
       row.emit_vals.push_back(std::move(ev));
     }
-    PushChargedSurvivor(&out_vec, &survivor_charge, std::move(row));
+    RETURN_IF_FAIL(
+        TryPushTopkSurvivor(&out_vec, &survivor_charge, std::move(row)));
   }
 
   return FinalizePartitionedRelation(req, single_surv, entries.size(),

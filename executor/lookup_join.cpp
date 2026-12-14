@@ -280,7 +280,20 @@ bool LookupJoin::Load() {
   if (GetStatus() != Status::kSuccess) {
     return false;
   }
+  size_t steps = 0;
   for (;;) {
+    if ((steps++ & 255U) == 0) {
+      if (const Status ts = txn_.CheckStatementTimeout();
+          ts != Status::kSuccess) {
+        FailWith(ts);
+        return false;
+      }
+      if (const Status ts = Transaction::CheckThreadStatementTimeout();
+          ts != Status::kSuccess) {
+        FailWith(ts);
+        return false;
+      }
+    }
     if (left_batch_pos_ >= left_batch_.Size()) {
       left_batch_.Reset();
       left_batch_pos_ = 0;
@@ -415,6 +428,15 @@ bool LookupJoin::NextRow(Row* dst) {
 size_t LookupJoin::NextBatch(DataChunk* destination, size_t max_rows) {
   destination->Reset();
   if (!ok() || max_rows == 0) {
+    return 0;
+  }
+  if (const Status ts = txn_.CheckStatementTimeout(); ts != Status::kSuccess) {
+    FailWith(ts);
+    return 0;
+  }
+  if (const Status ts = Transaction::CheckThreadStatementTimeout();
+      ts != Status::kSuccess) {
+    FailWith(ts);
     return 0;
   }
   Row row;

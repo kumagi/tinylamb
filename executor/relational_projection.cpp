@@ -858,8 +858,8 @@ StatusOr<Relation> Project(TransactionContext& context,
   // through the cache).  Same contract as the scan-filter fold:
   // uncorrelated volatile-free nodes are statement-invariant on this
   // snapshot, and nodes whose evaluation raises keep their original form.
-  static const bool having_fold_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_HAVING_FOLD") != nullptr;
+  const bool having_fold_disabled =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_HAVING_FOLD");
   if (grouped && having_expr && !having_fold_disabled) {
     std::vector<Expression> folded_having =
         FoldRowIndependentSubqueries(context, {having_expr}, outer, ctes);
@@ -1047,37 +1047,36 @@ StatusOr<Relation> Project(TransactionContext& context,
           return std::nullopt;
         }
         if (const auto collated = AsCollatedOrdinal(raw_expr)) {
-          if (collated->ordinal >= 1 &&
-              std::cmp_less_equal(collated->ordinal, select_count)) {
-            return static_cast<size_t>(collated->ordinal - 1);
-          }
-          return std::nullopt;
+          return collated->ordinal >= 1 &&
+                         std::cmp_less_equal(collated->ordinal, select_count)
+                     ? std::optional<size_t>(
+                           static_cast<size_t>(collated->ordinal - 1))
+                     : std::nullopt;
         }
         if (raw_expr->Type() == TypeTag::kConstantValue) {
           const Value& cv = raw_expr->AsConstantValue().GetValue();
-          if (cv.type == ValueType::kInt64 && !cv.IsNull() &&
-              !cv.IsUnsigned() && cv.value.int_value >= 1 &&
-              std::cmp_less_equal(cv.value.int_value, select_count)) {
-            return static_cast<size_t>(cv.value.int_value - 1);
-          }
-          return std::nullopt;
+          return cv.type == ValueType::kInt64 && !cv.IsNull() &&
+                         !cv.IsUnsigned() && cv.value.int_value >= 1 &&
+                         std::cmp_less_equal(cv.value.int_value, select_count)
+                     ? std::optional<size_t>(
+                           static_cast<size_t>(cv.value.int_value - 1))
+                     : std::nullopt;
         }
-        const Expression& resolved = resolved_order_expressions[oi];
-        if (resolved) {
-          for (size_t si = 0; si < select_count; ++si) {
-            const Expression& sel = statement.SelectList()[si].expression;
-            if (sel && sel->ToString() == resolved->ToString()) {
-              return si;
+        if (const Expression& resolved = resolved_order_expressions[oi]) {
+          for (size_t pass = 0; pass < 2; ++pass) {
+            if (pass == 1 &&
+                CollationOfExpression(resolved) == Collation::kNone) {
+              break;
             }
-          }
-          if (CollationOfExpression(resolved) != Collation::kNone) {
-            const Expression& resolved_inner = unwrap_collate(resolved);
-            if (resolved_inner) {
-              for (size_t si = 0; si < select_count; ++si) {
-                const Expression& sel = statement.SelectList()[si].expression;
-                if (sel && sel->ToString() == resolved_inner->ToString()) {
-                  return si;
-                }
+            const Expression& cand =
+                pass == 0 ? resolved : unwrap_collate(resolved);
+            if (!cand) {
+              break;
+            }
+            for (size_t si = 0; si < select_count; ++si) {
+              const Expression& sel = statement.SelectList()[si].expression;
+              if (sel && sel->ToString() == cand->ToString()) {
+                return si;
               }
             }
           }
@@ -1085,46 +1084,37 @@ StatusOr<Relation> Project(TransactionContext& context,
         const Expression& raw_inner = unwrap_collate(raw_expr);
         if (raw_inner && raw_inner->Type() == TypeTag::kColumnValue) {
           const ColumnName& cn = raw_inner->AsColumnValue().GetColumnName();
-          if (cn.schema.empty()) {
-            std::optional<size_t> alias_match;
-            bool alias_ambiguous = false;
+          const auto unique_match = [&](auto pred) -> std::optional<size_t> {
+            std::optional<size_t> match;
             for (size_t si = 0; si < select_count; ++si) {
-              const auto& item = statement.SelectList()[si];
-              if (!item.name.empty() && IdentifierEquals(item.name, cn.name)) {
-                if (alias_match.has_value()) {
-                  alias_ambiguous = true;
-                  break;
+              if (pred(statement.SelectList()[si])) {
+                if (match.has_value()) {
+                  return std::nullopt;
                 }
-                alias_match = si;
+                match = si;
               }
             }
-            if (alias_match.has_value() && !alias_ambiguous) {
-              return alias_match;
+            return match;
+          };
+          if (cn.schema.empty()) {
+            if (auto m = unique_match([&](const NamedExpression& item) {
+                  return !item.name.empty() &&
+                         IdentifierEquals(item.name, cn.name);
+                })) {
+              return m;
             }
           }
-          std::optional<size_t> col_match;
-          bool col_ambiguous = false;
-          for (size_t si = 0; si < select_count; ++si) {
-            const auto& item = statement.SelectList()[si];
+          return unique_match([&](const NamedExpression& item) {
             if (!item.expression ||
                 item.expression->Type() != TypeTag::kColumnValue) {
-              continue;
+              return false;
             }
             const ColumnName& scn =
                 item.expression->AsColumnValue().GetColumnName();
-            if (IdentifierEquals(scn.name, cn.name) &&
-                (cn.schema.empty() ||
-                 IdentifierEquals(scn.schema, cn.schema))) {
-              if (col_match.has_value()) {
-                col_ambiguous = true;
-                break;
-              }
-              col_match = si;
-            }
-          }
-          if (col_match.has_value() && !col_ambiguous) {
-            return col_match;
-          }
+            return IdentifierEquals(scn.name, cn.name) &&
+                   (cn.schema.empty() ||
+                    IdentifierEquals(scn.schema, cn.schema));
+          });
         }
         return std::nullopt;
       };
@@ -1133,6 +1123,14 @@ StatusOr<Relation> Project(TransactionContext& context,
       mapped_order.reserve(statement.OrderBy().size());
       bool all_mapped = true;
       for (size_t oi = 0; oi < statement.OrderBy().size(); ++oi) {
+        const Expression& raw = statement.OrderBy()[oi].expression;
+        if (raw && raw->Type() == TypeTag::kConstantValue &&
+            dynamic_cast<const ParameterSlot*>(raw.get()) == nullptr) {
+          const Value& cv = raw->AsConstantValue().GetValue();
+          if (cv.type != ValueType::kInt64 || cv.IsNull()) {
+            continue;
+          }
+        }
         const std::optional<size_t> target_col = resolve_order_target(oi);
         if (!target_col.has_value()) {
           all_mapped = false;
@@ -1141,7 +1139,7 @@ StatusOr<Relation> Project(TransactionContext& context,
         SelectStatement::OrderByTerm mapped = statement.OrderBy()[oi];
         mapped.expression = ReapplyCollation(
             ConstantValueExp(Value(static_cast<int64_t>(*target_col + 1))),
-            statement.OrderBy()[oi].expression);
+            raw);
         mapped.ordinal_resolved = false;
         mapped_order.push_back(std::move(mapped));
       }
@@ -1151,8 +1149,10 @@ StatusOr<Relation> Project(TransactionContext& context,
         compact_stmt->SetLimit(std::nullopt);
         compact_stmt->SetOffset(0);
         compact_stmt->SetWithTies(false);
-        sort_stmt.emplace(statement);
-        sort_stmt->SetOrderBy(std::move(mapped_order));
+        if (!mapped_order.empty()) {
+          sort_stmt.emplace(statement);
+          sort_stmt->SetOrderBy(std::move(mapped_order));
+        }
         compact_allowed = true;
       }
     }
@@ -1163,7 +1163,7 @@ StatusOr<Relation> Project(TransactionContext& context,
           TryCompactStatisticalAggregate(context, stat_stmt, input,
                                          aggregate_expressions, ctes));
       if (statistics) {
-        if (!has_order_by) {
+        if (!sort_stmt) {
           return std::move(*statistics);
         }
         if (statistics->schema.ColumnCount() == statement.SelectList().size()) {
@@ -1730,10 +1730,8 @@ StatusOr<Relation> Project(TransactionContext& context,
               }
 
               auto out_tbl = std::make_shared<ColumnarTable>();
-              auto append_worker_chunk = [&](MonoWorker& src) {
-                if (src.out_rows == 0) {
-                  return;
-                }
+              auto append_worker_chunk = [&](MonoWorker& src) -> Status {
+                if (src.out_rows == 0) return Status::kSuccess;
                 ColumnarChunk ch;
                 ch.rows = src.out_rows;
                 ch.columns.resize(nsel);
@@ -1757,7 +1755,7 @@ StatusOr<Relation> Project(TransactionContext& context,
                     dst.nulls = std::move(src.out_nulls[s]);
                   }
                 }
-                out_tbl->AppendChunk(std::move(ch));
+                return out_tbl->TryAppendChunkStatus(std::move(ch));
               };
 
               size_t total_seen = 0;
@@ -1765,9 +1763,9 @@ StatusOr<Relation> Project(TransactionContext& context,
               for (size_t wid = 0; wid < mw; ++wid) {
                 total_seen += mworkers[wid].seen_rows;
                 total_groups += mworkers[wid].formed_groups;
-                append_worker_chunk(mworkers[wid]);
+                RETURN_IF_FAIL(append_worker_chunk(mworkers[wid]));
               }
-              append_worker_chunk(boundary_out);
+              RETURN_IF_FAIL(append_worker_chunk(boundary_out));
 
               Relation mono_out(context.execution_runtime());
               CopyExecutionStats(&mono_out, input);
@@ -1781,7 +1779,7 @@ StatusOr<Relation> Project(TransactionContext& context,
                 context.execution_runtime()->aggregate_groups += total_groups;
                 context.execution_runtime()->aggregate_updates += total_seen;
               }
-              if (!has_order_by) {
+              if (!sort_stmt) {
                 return mono_out;
               }
               if (mono_out.schema.ColumnCount() ==
@@ -1799,7 +1797,7 @@ StatusOr<Relation> Project(TransactionContext& context,
                        TryCompactRelationAggregate(context, compact_arg, input,
                                                    aggregate_expressions));
       if (compact) {
-        if (!has_order_by) {
+        if (!sort_stmt) {
           return std::move(*compact);
         }
         if (compact->schema.ColumnCount() == statement.SelectList().size()) {
@@ -2213,9 +2211,9 @@ StatusOr<Relation> Project(TransactionContext& context,
       const auto is_plain_column = [](const Expression& expression) {
         return expression && expression->Type() == TypeTag::kColumnValue;
       };
-      static const bool parallel_expression_keys_disabled =
-          ::tinylamb::platform::GetEnv(
-              "TINYLAMB_DISABLE_PARALLEL_EXPRESSION_KEYS") != nullptr;
+      const bool parallel_expression_keys_disabled =
+          ::tinylamb::platform::EnvTruthy(
+              "TINYLAMB_DISABLE_PARALLEL_EXPRESSION_KEYS");
       const auto bind_parallel_value = [&](const Expression& expression,
                                            std::optional<slot_t>* offset,
                                            BytecodeProgram* program) {
@@ -2533,9 +2531,8 @@ StatusOr<Relation> Project(TransactionContext& context,
           // visits workers in the same order as the serial fold, so floating
           // additions retain their existing association. A rank per first
           // occurrence also preserves the historical output encounter order.
-          static const bool partition_merge_disabled =
-              ::tinylamb::platform::GetEnv(
-                  "TINYLAMB_DISABLE_PARTITIONED_GROUP_MERGE") != nullptr;
+          const bool partition_merge_disabled = ::tinylamb::platform::EnvTruthy(
+              "TINYLAMB_DISABLE_PARTITIONED_GROUP_MERGE");
           const size_t merge_workers = std::min(
               workers, ParallelWorkerCount(total_worker_groups / 4096));
           const size_t staging_per_group =
@@ -3151,23 +3148,23 @@ StatusOr<Relation> Project(TransactionContext& context,
   // CASE WHEN a IS NOT NULL THEN a ELSE b is the FULL OUTER JOIN key
   // coalesce. It only copies one of two cells; the bytecode interpreter
   // would rebuild a stack for every row.
+  const auto local_col = [](const Schema& s,
+                            const ColumnName& cn) -> std::optional<size_t> {
+    if (cn.name == "*" || cn.name.find('.') != std::string::npos ||
+        cn.schema.find('.') != std::string::npos) {
+      return std::nullopt;
+    }
+    const auto off = LocalColumnOffset(s, cn);
+    return (off && IdentifierEquals(s.GetColumn(*off).Name().name, cn.name))
+               ? off
+               : std::nullopt;
+  };
   const auto positional_column =
       [&](const Expression& expression) -> std::optional<size_t> {
-    if (!expression || expression->Type() != TypeTag::kColumnValue) {
-      return std::nullopt;
-    }
-    const auto& name = expression->AsColumnValue().GetColumnName();
-    if (name.name == "*" || name.name.find('.') != std::string::npos ||
-        name.schema.find('.') != std::string::npos) {
-      return std::nullopt;
-    }
-    const auto offset = LocalColumnOffset(input.schema, name);
-    if (!offset ||
-        !IdentifierEquals(input.schema.GetColumn(*offset).Name().name,
-                          name.name)) {
-      return std::nullopt;
-    }
-    return offset;
+    return (expression && expression->Type() == TypeTag::kColumnValue)
+               ? local_col(input.schema,
+                           expression->AsColumnValue().GetColumnName())
+               : std::nullopt;
   };
   const auto column_null_test = [&](const auto& self,
                                     const Expression& expression)
@@ -3238,12 +3235,7 @@ StatusOr<Relation> Project(TransactionContext& context,
       const auto columns = expression->TouchedColumns();
       const bool positional =
           std::ranges::all_of(columns, [&](const auto& name) {
-            const auto offset = LocalColumnOffset(input.schema, name);
-            return name.name != "*" &&
-                   name.name.find('.') == std::string::npos &&
-                   name.schema.find('.') == std::string::npos && offset &&
-                   IdentifierEquals(input.schema.GetColumn(*offset).Name().name,
-                                    name.name);
+            return local_col(input.schema, name).has_value();
           });
       if (!positional) {
         continue;
@@ -3260,11 +3252,12 @@ StatusOr<Relation> Project(TransactionContext& context,
     }
   }
 
-  // Stage A eligibility: for bounded ORDER BY queries whose SELECT items only
-  // pass through columns or coalesce two columns (error-free), rank rows via
-  // ORDER BY keys first and materialize only winning rows.
+  // Stage A: rank rows via ORDER BY keys first and materialize only winners.
+  // Non-volatile throwing programs (e.g. division) are deferred under
+  // bounded_sort when ORDER BY keys are safe, validating discarded rows below.
   std::vector<TopNOutputSlot> stage_a_slots;
   std::vector<ColumnarTopNKey> stage_a_keys;
+  std::vector<const BytecodeProgram*> stage_a_validate_progs;
   bool stage_a_eligible = !grouped && !having_expr && has_order_by &&
                           (bounded_sort || top1_with_ties) &&
                           !statement.Distinct() && hidden_columns == 0 &&
@@ -3289,10 +3282,16 @@ StatusOr<Relation> Project(TransactionContext& context,
             TopNOutputSlot{.col = null_coalesces[item]->first,
                            .is_coalesce = true,
                            .fallback_col = null_coalesces[item]->second});
-      } else if (projection_programs[item] &&
-                 SafeToReduceEvaluationCountWithSchema(
-                     statement.SelectList()[item].expression, input.schema)) {
-        // Lean proof: lean/TinylambOpt/VectorizedJoinAndPruning.lean
+      } else if (projection_programs[item]) {
+        const Expression& expr = statement.SelectList()[item].expression;
+        if (!SafeToReduceEvaluationCountWithSchema(expr, input.schema)) {
+          if (!bounded_sort || ContainsVolatileCall(expr)) {
+            stage_a_eligible = false;
+            break;
+          }
+          stage_a_validate_progs.push_back(&*projection_programs[item]);
+        }
+        // Safe leg: lean/TinylambOpt/VectorizedJoinAndPruning.lean
         //   (topn_deferred_safe_projection_sound)
         stage_a_slots.push_back(
             TopNOutputSlot{.program = &*projection_programs[item]});
@@ -3313,26 +3312,33 @@ StatusOr<Relation> Project(TransactionContext& context,
               IdentifierEquals(column.Name().schema, name.schema));
     });
   };
+  const auto push_slot_key = [&](size_t pos) {
+    const TopNOutputSlot& slot = stage_a_slots[pos];
+    if (slot.program != nullptr) {
+      if (std::ranges::find(stage_a_validate_progs, slot.program) !=
+          stage_a_validate_progs.end()) {
+        return false;
+      }
+      stage_a_keys.push_back(ColumnarTopNKey::Computed(
+          *slot.program, initial_output_schema.GetColumn(pos)));
+    } else {
+      stage_a_keys.push_back(
+          slot.is_coalesce
+              ? ColumnarTopNKey::Coalesce(
+                    static_cast<slot_t>(slot.col),
+                    static_cast<slot_t>(slot.fallback_col))
+              : ColumnarTopNKey::Direct(static_cast<slot_t>(slot.col)));
+    }
+    return true;
+  };
   if (stage_a_eligible) {
     stage_a_keys.reserve(resolved_order_expressions.size());
     for (size_t oi = 0; oi < resolved_order_expressions.size(); ++oi) {
       if (order_positions[oi]) {
         const size_t pos = *order_positions[oi];
-        if (pos >= stage_a_slots.size()) {
+        if (pos >= stage_a_slots.size() || !push_slot_key(pos)) {
           stage_a_eligible = false;
           break;
-        }
-        const TopNOutputSlot& slot = stage_a_slots[pos];
-        if (slot.program != nullptr) {
-          stage_a_keys.push_back(ColumnarTopNKey::Computed(
-              *slot.program, initial_output_schema.GetColumn(pos)));
-        } else {
-          stage_a_keys.push_back(
-              slot.is_coalesce
-                  ? ColumnarTopNKey::Coalesce(
-                        static_cast<slot_t>(slot.col),
-                        static_cast<slot_t>(slot.fallback_col))
-                  : ColumnarTopNKey::Direct(static_cast<slot_t>(slot.col)));
         }
         continue;
       }
@@ -3357,23 +3363,13 @@ StatusOr<Relation> Project(TransactionContext& context,
             IdentifierEquals(
                 initial_output_schema.GetColumn(*projected).Name().name,
                 name.name)) {
-          const TopNOutputSlot& slot = stage_a_slots[*projected];
-          if (slot.program != nullptr) {
-            stage_a_keys.push_back(ColumnarTopNKey::Computed(
-                *slot.program, initial_output_schema.GetColumn(*projected)));
-          } else {
-            stage_a_keys.push_back(
-                slot.is_coalesce
-                    ? ColumnarTopNKey::Coalesce(
-                          static_cast<slot_t>(slot.col),
-                          static_cast<slot_t>(slot.fallback_col))
-                    : ColumnarTopNKey::Direct(static_cast<slot_t>(slot.col)));
+          if (!push_slot_key(*projected)) {
+            stage_a_eligible = false;
+            break;
           }
         } else {
-          const auto base = LocalColumnOffset(input.schema, name);
-          if (!base ||
-              !IdentifierEquals(input.schema.GetColumn(*base).Name().name,
-                                name.name)) {
+          const auto base = local_col(input.schema, name);
+          if (!base) {
             stage_a_eligible = false;
             break;
           }
@@ -3384,14 +3380,8 @@ StatusOr<Relation> Project(TransactionContext& context,
       }
       const auto touches_unshadowed_input = [&](const Expression& node) {
         for (const ColumnName& cn : node->TouchedColumns()) {
-          if (cn.name == "*" || cn.name.find('.') != std::string::npos ||
-              cn.schema.find('.') != std::string::npos) {
-            return false;
-          }
-          const auto base = LocalColumnOffset(input.schema, cn);
-          if (!base ||
-              !IdentifierEquals(input.schema.GetColumn(*base).Name().name,
-                                cn.name)) {
+          const auto base = local_col(input.schema, cn);
+          if (!base) {
             return false;
           }
           const auto proj = LocalColumnOffset(initial_output_schema, cn);
@@ -3399,16 +3389,14 @@ StatusOr<Relation> Project(TransactionContext& context,
             if (has_ambiguous_output_name(cn)) {
               return false;
             }
-          } else {
-            if (*proj >= stage_a_slots.size() ||
-                stage_a_slots[*proj].is_coalesce ||
-                stage_a_slots[*proj].program != nullptr ||
-                stage_a_slots[*proj].col != *base ||
-                !IdentifierEquals(
-                    initial_output_schema.GetColumn(*proj).Name().name,
-                    cn.name)) {
-              return false;
-            }
+          } else if (*proj >= stage_a_slots.size() ||
+                     stage_a_slots[*proj].is_coalesce ||
+                     stage_a_slots[*proj].program != nullptr ||
+                     stage_a_slots[*proj].col != *base ||
+                     !IdentifierEquals(
+                         initial_output_schema.GetColumn(*proj).Name().name,
+                         cn.name)) {
+            return false;
           }
         }
         return true;
@@ -3423,7 +3411,9 @@ StatusOr<Relation> Project(TransactionContext& context,
       if (!ContainsQuery(expression) && !ContainsAggregate(expression) &&
           !ContainsParameterSlot(expression) && BytecodeEnabled() &&
           IsScalarBytecodeCompilable(expression) &&
-          touches_unshadowed_input(expression)) {
+          touches_unshadowed_input(expression) &&
+          (stage_a_validate_progs.empty() ||
+           SafeToReduceEvaluationCountWithSchema(expression, input.schema))) {
         std::optional<BytecodeProgram> compiled =
             BytecodeCompiler::CompileRowCached(
                 expression, input.schema, BytecodeCompiler::Context::kValue);
@@ -3444,7 +3434,8 @@ StatusOr<Relation> Project(TransactionContext& context,
     stage_a_eligible = false;
   }
 
-  if (stage_a_eligible && !top1_with_ties && input.HasColumnarOnly()) {
+  if (stage_a_eligible && stage_a_validate_progs.empty() && !top1_with_ties &&
+      input.HasColumnarOnly()) {
     RETURN_IF_FAIL(input.GetStatus());
     const auto sort_begin = std::chrono::steady_clock::now();
     ASSIGN_OR_RETURN(
@@ -3493,18 +3484,11 @@ StatusOr<Relation> Project(TransactionContext& context,
             order_by[oi].expression->Type() == TypeTag::kColumnValue) {
           const auto& raw_name =
               order_by[oi].expression->AsColumnValue().GetColumnName();
-          if (raw_name.name != "*" &&
-              raw_name.name.find('.') == std::string::npos &&
-              raw_name.schema.find('.') == std::string::npos) {
-            const auto off = LocalColumnOffset(initial_output_schema, raw_name);
-            if (off.has_value() && *off < output_columns.size() &&
-                IdentifierEquals(
-                    initial_output_schema.GetColumn(*off).Name().name,
-                    raw_name.name)) {
-              stage_b_keys.push_back(
-                  ColumnarTopNKey::Direct(static_cast<slot_t>(*off)));
-              continue;
-            }
+          const auto off = local_col(initial_output_schema, raw_name);
+          if (off && *off < output_columns.size()) {
+            stage_b_keys.push_back(
+                ColumnarTopNKey::Direct(static_cast<slot_t>(*off)));
+            continue;
           }
           order_uses_only_projected = false;
           break;
@@ -3516,15 +3500,8 @@ StatusOr<Relation> Project(TransactionContext& context,
           break;
         }
         for (const ColumnName& cn : expr->TouchedColumns()) {
-          if (cn.name == "*" || cn.name.find('.') != std::string::npos ||
-              cn.schema.find('.') != std::string::npos) {
-            order_uses_only_projected = false;
-            break;
-          }
-          const auto off = LocalColumnOffset(initial_output_schema, cn);
-          if (!off.has_value() || *off >= output_columns.size() ||
-              !IdentifierEquals(
-                  initial_output_schema.GetColumn(*off).Name().name, cn.name)) {
+          const auto off = local_col(initial_output_schema, cn);
+          if (!off || *off >= output_columns.size()) {
             order_uses_only_projected = false;
             break;
           }
@@ -3557,11 +3534,7 @@ StatusOr<Relation> Project(TransactionContext& context,
       proj_exprs.reserve(visible_width);
       for (size_t i = 0; i < statement.SelectList().size(); ++i) {
         const NamedExpression& item = statement.SelectList()[i];
-        if (!item.expression) {
-          columnar_eligible = false;
-          break;
-        }
-        if (star_proto[i]) {
+        if (!item.expression || star_proto[i]) {
           columnar_eligible = false;
           break;
         }
@@ -3684,15 +3657,15 @@ StatusOr<Relation> Project(TransactionContext& context,
         }
       }
       const size_t n_prog = prog_key_indices.size();
-      // WITH TIES must return every peer, so this single-pass path can keep
-      // up to n_rows positions even though topn_capacity is zero. Budget for
-      // that worst case instead of letting the `positions` vector grow past
-      // the reserved bytes (the caller then falls back to the spillable
-      // sorter, which emits the same peers).
+      // WITH TIES can keep all n_rows; budget worst-case + validation bitmask.
       const size_t positions_capacity = top1_with_ties ? n_rows : capacity;
-      auto position_charge =
-          TryReserveQueryMemory((positions_capacity * sizeof(size_t)) +
-                                (n_rows * n_prog * sizeof(Value)));
+      const size_t validate_bytes =
+          (!stage_a_validate_progs.empty() && capacity > 0 && capacity < n_rows)
+              ? n_rows
+              : 0;
+      auto position_charge = TryReserveQueryMemory(
+          (positions_capacity * sizeof(size_t)) +
+          (n_rows * n_prog * sizeof(Value)) + validate_bytes);
       if (position_charge) {
         RETURN_IF_FAIL(input.GetStatus());
         const auto sort_begin = std::chrono::steady_clock::now();
@@ -3732,10 +3705,7 @@ StatusOr<Relation> Project(TransactionContext& context,
         };
         std::vector<size_t> positions;
         if (top1_with_ties) {
-          // Lean proof: lean/TinylambOpt/VectorizedJoinAndPruning.lean
-          //   (single_pass_argmax_eq_filterMaxRows)
-          // Every peer of the minimum row must be emitted; the reservation
-          // above accounts for the worst case where all n_rows are peers.
+          // Lean proof: single_pass_argmax_eq_filterMaxRows.
           positions.reserve(positions_capacity);
           for (size_t r = 0; r < n_rows; ++r) {
             if (positions.empty()) {
@@ -3771,17 +3741,58 @@ StatusOr<Relation> Project(TransactionContext& context,
           }
           std::ranges::sort(positions, before);
         }
+        if (!stage_a_validate_progs.empty() && positions.size() < n_rows) {
+          std::vector<uint8_t> selected;
+          if (!positions.empty()) {
+            selected.assign(n_rows, 0);
+            for (const size_t pos : positions) {
+              selected[pos] = 1;
+            }
+          }
+          const auto validate_slice = [&](size_t slice_begin,
+                                          size_t slice_end) -> Status {
+            Value tmp;
+            Status eval_err;
+            for (size_t r = slice_begin; r < slice_end; ++r) {
+              if (!selected.empty() && selected[r] != 0) {
+                continue;
+              }
+              const Row& row = input.rows[r];
+              for (const BytecodeProgram* prog : stage_a_validate_progs) {
+                const auto eval =
+                    prog->TryEvaluateRowFast(row, &tmp, &eval_err);
+                if (eval == BytecodeProgram::FastEval::kError) {
+                  return eval_err;
+                }
+                if (eval == BytecodeProgram::FastEval::kUnsupported) {
+                  RETURN_IF_FAIL(prog->TryEvaluateRow(row).GetStatus());
+                }
+              }
+            }
+            return Status::kSuccess;
+          };
+          const size_t workers =
+              n_rows >= 4096 ? ParallelWorkerCount(n_rows / 2048) : 1;
+          if (workers > 1) {
+            std::vector<Status> worker_errors(workers, Status::kSuccess);
+            RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
+              worker_errors[w] = validate_slice((n_rows * w) / workers,
+                                                (n_rows * (w + 1)) / workers);
+            }));
+            for (const Status& err : worker_errors) {
+              RETURN_IF_FAIL(err);
+            }
+          } else {
+            RETURN_IF_FAIL(validate_slice(0, n_rows));
+          }
+        }
         for (const size_t position : positions) {
           const Row& src_row = input.rows[position];
           std::vector<Value> values;
           values.reserve(stage_a_slots.size());
           for (const TopNOutputSlot& slot : stage_a_slots) {
             if (slot.program != nullptr) {
-              // The sort key may reuse this program, so it is evaluated once
-              // per row for the key and once for each surviving output row.
-              // That is safe only because stage_a_slots accepts a program via
-              // SafeToReduceEvaluationCountWithSchema, which rejects volatile
-              // and externally stateful expressions before we get here.
+              // Non-volatile scalar programs only (safe or checked above).
               ASSIGN_OR_RETURN(Value, evaluated,
                                TryEvaluateRowAuto(*slot.program, src_row));
               values.push_back(std::move(evaluated));
@@ -3866,53 +3877,36 @@ StatusOr<Relation> Project(TransactionContext& context,
         }
       } else {
         const size_t n = input.rows.size();
+        const auto transfer_slice = [&](size_t slice_begin, size_t slice_end) {
+          std::vector<Value> values;
+          if (!ordered) {
+            values.reserve(transfer.size());
+          }
+          for (size_t r = slice_begin; r < slice_end; ++r) {
+            Row& row = input.rows[r];
+            if (ordered) {
+              for (size_t i = 0; i < transfer.size(); ++i) {
+                if (i != transfer[i]) {
+                  row.values_[i] = std::move(row.values_[transfer[i]]);
+                }
+              }
+              row.values_.resize(transfer.size());
+            } else {
+              values.clear();
+              for (const size_t offset : transfer) {
+                values.push_back(std::move(row.values_[offset]));
+              }
+              row.values_.swap(values);
+            }
+          }
+        };
         const size_t workers = n >= 16384 ? ParallelWorkerCount(n / 8192) : 1;
         if (workers > 1) {
           RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
-            const size_t begin = (n * w) / workers;
-            const size_t end = (n * (w + 1)) / workers;
-            if (ordered) {
-              for (size_t r = begin; r < end; ++r) {
-                Row& row = input.rows[r];
-                for (size_t i = 0; i < transfer.size(); ++i) {
-                  if (i != transfer[i]) {
-                    row.values_[i] = std::move(row.values_[transfer[i]]);
-                  }
-                }
-                row.values_.resize(transfer.size());
-              }
-            } else {
-              std::vector<Value> values;
-              values.reserve(transfer.size());
-              for (size_t r = begin; r < end; ++r) {
-                Row& row = input.rows[r];
-                values.clear();
-                for (const size_t offset : transfer) {
-                  values.push_back(std::move(row.values_[offset]));
-                }
-                row.values_.swap(values);
-              }
-            }
+            transfer_slice((n * w) / workers, (n * (w + 1)) / workers);
           }));
-        } else if (ordered) {
-          for (Row& row : input.rows) {
-            for (size_t i = 0; i < transfer.size(); ++i) {
-              if (i != transfer[i]) {
-                row.values_[i] = std::move(row.values_[transfer[i]]);
-              }
-            }
-            row.values_.resize(transfer.size());
-          }
         } else {
-          std::vector<Value> values;
-          values.reserve(transfer.size());
-          for (Row& row : input.rows) {
-            values.clear();
-            for (const size_t offset : transfer) {
-              values.push_back(std::move(row.values_[offset]));
-            }
-            row.values_.swap(values);
-          }
+          transfer_slice(0, n);
         }
         RefineProjectionTypes(input, output_columns);
         input.schema = Schema("", std::move(output_columns));
@@ -4427,11 +4421,8 @@ StatusOr<Relation> Project(TransactionContext& context,
       fast_order_items.push_back(order_item);
     }
   }
-  const bool fast_emit_disabled = [] {
-    const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_LEGACY_PLANNER");
-    return env != nullptr && env[0] != '\0' && std::string_view(env) != "0" &&
-           std::string_view(env) != "false";
-  }();
+  const bool fast_emit_disabled =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_LEGACY_PLANNER");
   if ((fast_emit && having_expr &&
        !HavingReferencesOnlyKeysAndAggregates(having_expr, input.schema,
                                               fast_key_offsets)) ||
@@ -5421,9 +5412,7 @@ StatusOr<bool> TryApplySkylineAntiJoin(
     const SelectStatement& statement,
     const std::vector<Expression>& where_predicates, const Scope* outer,
     Relation* input) {
-  const char* disable =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_SKYLINE_ANTIJOIN");
-  if ((disable != nullptr && disable[0] != '\0' && disable[0] != '0') ||
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_SKYLINE_ANTIJOIN") ||
       outer != nullptr || where_predicates.size() != 1 ||
       !where_predicates[0] || statement.Sources().size() != 1) {
     return false;
@@ -5823,9 +5812,8 @@ StatusOr<Relation> FinishQuery(TransactionContext& context,
       // clauses like TPC-H Q20.
       if (use_compiled_filter) {
         RETURN_IF_FAIL(input.FinishSpill());
-        static const bool finish_parallel_disabled =
-            ::tinylamb::platform::GetEnv(
-                "TINYLAMB_DISABLE_FINISH_PARALLEL_FILTER") != nullptr;
+        const bool finish_parallel_disabled = ::tinylamb::platform::EnvTruthy(
+            "TINYLAMB_DISABLE_FINISH_PARALLEL_FILTER");
         bool handled_direct_columnar = false;
         if (!finish_parallel_disabled && input.HasColumnarOnly() &&
             !compiled.residual_bytecode.has_value() &&

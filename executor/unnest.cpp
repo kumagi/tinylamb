@@ -17,7 +17,6 @@
 #include "expression/expression.hpp"
 #include "page/row_position.hpp"
 #include "plan/plan.hpp"
-#include "query/statement.hpp"
 #include "transaction/transaction.hpp"
 #include "type/column.hpp"
 #include "type/row.hpp"

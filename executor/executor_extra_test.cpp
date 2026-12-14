@@ -36,6 +36,7 @@
 #include "executor/detail/columnar_table.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/planning_heuristics.hpp"
+#include "executor/detail/polar_adaptive_router.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/subquery_runtime.hpp"
@@ -52,6 +53,7 @@
 #include "executor/minmax_index.hpp"
 #include "executor/parallel_aggregation.hpp"
 #include "executor/parallel_hash_join.hpp"
+#include "executor/parallel_merge_join.hpp"
 #include "executor/parallel_scan.hpp"
 #include "executor/pdqsort.hpp"
 #include "executor/pipeline_lowering.hpp"
@@ -65,6 +67,7 @@
 #include "executor/topn.hpp"
 #include "executor/unnest.hpp"
 #include "executor/values.hpp"
+#include "executor/window.hpp"
 #include "executor/zigzag_join.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
@@ -80,6 +83,7 @@
 #include "plan/limit_plan.hpp"
 #include "query/statement.hpp"
 #include "transaction/transaction.hpp"
+#include "type/collation.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -3003,6 +3007,430 @@ TEST(ExecutorExtraTest, ExecutorLoopsPollStatementDeadline) {
     EXPECT_EQ(zz.NextBatch(&out), 0U);
     EXPECT_EQ(zz.GetStatus(), Status::kQueryCanceled);
   }
+}
+
+TEST(ExecSafetyTest, SetOperationCanonicalizesStructAndBytes) {
+  const std::string nul_a("x\0y", 3);
+  const std::string nul_b("x\0z", 3);
+  const Value struct_left_ci = Value::Struct(
+      {{"a", ApplyCollation(Value("Alpha"), Collation::kCaseInsensitive)},
+       {"b", Value(std::numeric_limits<double>::quiet_NaN())},
+       {"c", Value(-0.0)},
+       {"d",
+        Value::Array({ApplyCollation(Value("Hi"), Collation::kCaseInsensitive)},
+                     "STRING")}});
+  const Value struct_right_ci = Value::Struct(
+      {{"renamed_a", Value("alpha")},
+       {"renamed_b", Value(std::numeric_limits<double>::quiet_NaN())},
+       {"renamed_c", Value(0.0)},
+       {"renamed_d", Value::Array({Value("hi")}, "STRING")}});
+  const Value struct_distinct =
+      Value::Struct({{"a", Value("beta")},
+                     {"b", Value(1.0)},
+                     {"c", Value(0.0)},
+                     {"d", Value::Array({Value("lo")}, "STRING")}});
+  const std::vector<Row> left_rows{
+      Row({struct_left_ci, Value::Bytes(nul_a)}),
+      Row({struct_distinct, Value::VectorFromPayload("vec")}),
+      Row({struct_distinct, Value::Bytes("vec")})};
+  const std::vector<Row> right_rows{
+      Row({struct_right_ci, Value::Bytes(nul_a)}),
+      Row({struct_distinct, Value::Bytes(nul_b)})};
+  auto drain_set = [&](SetOperationKind kind, size_t budget_limit) {
+    auto& budget = QueryMemoryBudget::Global();
+    const size_t prev_limit = budget.Limit();
+    const ScopeExit restore([&] { budget.ResetForTest(prev_limit); });
+    if (budget_limit != 0) {
+      budget.ResetForTest(budget_limit);
+    }
+    SetOperationExecutor exec({std::make_shared<ValuesExecutor>(left_rows),
+                               std::make_shared<ValuesExecutor>(right_rows)},
+                              kind);
+    std::vector<Row> out;
+    Row row;
+    while (exec.Next(&row, nullptr)) {
+      out.push_back(std::move(row));
+      row = Row();
+    }
+    EXPECT_EQ(exec.GetStatus(), Status::kSuccess);
+    return out;
+  };
+
+  const auto union_resident = drain_set(SetOperationKind::kUnion, 0);
+  const auto union_spilled = drain_set(SetOperationKind::kUnion, 128);
+  const auto intersect_spilled = drain_set(SetOperationKind::kIntersect, 128);
+  const auto except_spilled = drain_set(SetOperationKind::kExcept, 128);
+
+  EXPECT_EQ(union_resident.size(), 4U);
+  EXPECT_EQ(union_spilled.size(), 4U);
+  ASSERT_EQ(intersect_spilled.size(), 1U);
+  EXPECT_EQ(intersect_spilled[0][1], Value::Bytes(nul_a));
+  EXPECT_EQ(except_spilled.size(), 2U);
+}
+
+TEST(ExecSafetyTest, AggregationDistinctAndExtremaStructBytesAndOom) {
+  const Schema schema("agg_safety", {Column("s", ValueType::kStruct),
+                                     Column("b", ValueType::kBytes)});
+  const std::vector<Row> rows{
+      Row({Value::Struct({{"k", ApplyCollation(Value("One"),
+                                               Collation::kCaseInsensitive)},
+                          {"d", Value(-0.0)}}),
+           Value::Bytes(std::string("p\0a", 3))}),
+      Row({Value::Struct(
+               {{"other_k",
+                 ApplyCollation(Value("one"), Collation::kCaseInsensitive)},
+                {"d", Value(0.0)}}),
+           Value::VectorFromPayload(std::string("p\0a", 3))}),
+      Row({Value::Struct({{"k", Value("two")}, {"d", Value(2.0)}}),
+           Value::Bytes(std::string("p\0a", 3))})};
+  AggregationExecutor distinct_exec(
+      std::make_shared<ValuesExecutor>(rows), schema,
+      {NamedExpression("ds", AggregateExpressionExp(AggregationType::kCount,
+                                                    ColumnValueExp("s"),
+                                                    /*distinct=*/true)),
+       NamedExpression("db", AggregateExpressionExp(AggregationType::kCount,
+                                                    ColumnValueExp("b"),
+                                                    /*distinct=*/true)),
+       NamedExpression("min_b", AggregateExpressionExp(AggregationType::kMin,
+                                                       ColumnValueExp("b"))),
+       NamedExpression("max_b", AggregateExpressionExp(AggregationType::kMax,
+                                                       ColumnValueExp("b")))});
+
+  Row out;
+  ASSERT_TRUE(distinct_exec.Next(&out, nullptr));
+  EXPECT_EQ(distinct_exec.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(out[0], Value(int64_t{2}));
+  EXPECT_EQ(out[1], Value(int64_t{2}));
+  EXPECT_EQ(out[2], Value::Bytes(std::string("p\0a", 3)));
+  EXPECT_EQ(out[3], Value::VectorFromPayload(std::string("p\0a", 3)));
+
+  const Schema mixed_schema("mixed", {Column("v", ValueType::kNull)});
+  AggregationExecutor bad_min(
+      std::make_shared<ValuesExecutor>(
+          std::vector<Row>{Row({Value::Struct({{"a", Value(int64_t{1})}})}),
+                           Row({Value::Struct({{"a", Value("str")}})})}),
+      mixed_schema,
+      {NamedExpression("m", AggregateExpressionExp(AggregationType::kMin,
+                                                   ColumnValueExp("v")))});
+  Row bad_row;
+  EXPECT_NO_THROW(EXPECT_FALSE(bad_min.Next(&bad_row, nullptr)));
+  EXPECT_EQ(bad_min.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+
+  auto& budget = QueryMemoryBudget::Global();
+  const size_t prev_limit = budget.Limit();
+  const ScopeExit restore([&] { budget.ResetForTest(prev_limit); });
+  budget.ResetForTest(32);
+  std::vector<Row> big_distinct;
+  for (int64_t i = 0; i < 64; ++i) {
+    big_distinct.push_back(
+        Row({Value::Struct(
+                 {{"k", Value(std::string(64, 'a') + std::to_string(i))}}),
+             Value::Bytes("x_" + std::to_string(i))}));
+  }
+  AggregationExecutor oom_agg(
+      std::make_shared<ValuesExecutor>(big_distinct), schema,
+      {NamedExpression("ds", AggregateExpressionExp(AggregationType::kCount,
+                                                    ColumnValueExp("s"),
+                                                    /*distinct=*/true))});
+  Row oom_row;
+  EXPECT_FALSE(oom_agg.Next(&oom_row, nullptr));
+  EXPECT_EQ(oom_agg.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+  EXPECT_EQ(budget.Used(), 0U);
+}
+
+TEST(ExecSafetyTest, WindowStructBytesParityAndBudgetOom) {
+  const std::string db_name = "win_safety_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  TransactionContext tx = db->BeginContext();
+  const Schema out_schema(
+      "win",
+      {Column("p", ValueType::kStruct), Column("b", ValueType::kBytes),
+       Column("v", ValueType::kInt64), Column("$win0", ValueType::kInt64)});
+  auto win = std::make_shared<WindowFunctionCallExpression>();
+  win->function = "SUM";
+  win->args = {ColumnValueExp("v")};
+  win->partition_by = {ColumnValueExp("p"), ColumnValueExp("b")};
+  const std::vector<Row> rows{
+      Row({Value::Struct({{"k", Value(int64_t{1})}}),
+           Value::Bytes(std::string("a\0b", 3)), Value(int64_t{10})}),
+      Row({Value::Struct({{"other", Value(int64_t{1})}}),
+           Value::VectorFromPayload(std::string("a\0b", 3)),
+           Value(int64_t{5})}),
+      Row({Value::Struct({{"other", Value(int64_t{1})}}),
+           Value::Bytes(std::string("a\0b", 3)), Value(int64_t{20})}),
+      Row({Value::Struct({{"k", Value(int64_t{1})}}),
+           Value::VectorFromPayload(std::string("a\0b", 3)),
+           Value(int64_t{7})})};
+  auto run_window = [&](WindowExecutor::Options opts,
+                        std::vector<Row>* collected, Status* status) {
+    WindowExecutor exec(tx, std::make_shared<ValuesExecutor>(rows), out_schema,
+                        {NamedExpression("$win0", win)}, opts);
+    Row row;
+    while (exec.Next(&row, nullptr)) {
+      collected->push_back(std::move(row));
+      row = Row();
+    }
+    *status = exec.GetStatus();
+  };
+
+  std::vector<Row> buffered_out;
+  Status buffered_st;
+  run_window(WindowExecutor::Options{}, &buffered_out, &buffered_st);
+  std::vector<Row> spilled_out;
+  Status spilled_st;
+  run_window(WindowExecutor::Options{.memory_budget_bytes = 1,
+                                     .spill_partition_count = 4},
+             &spilled_out, &spilled_st);
+
+  ASSERT_EQ(buffered_st, Status::kSuccess);
+  ASSERT_EQ(spilled_st, Status::kSuccess);
+  ASSERT_EQ(buffered_out.size(), 4U);
+  EXPECT_EQ(buffered_out[0][3], Value(int64_t{30}));
+  EXPECT_EQ(buffered_out[1][3], Value(int64_t{12}));
+  EXPECT_EQ(spilled_out.size(), 4U);
+
+  auto& budget = QueryMemoryBudget::Global();
+  const size_t prev_limit = budget.Limit();
+  const size_t baseline_used = budget.Used();
+  const ScopeExit restore([&] { budget.ResetForTest(prev_limit); });
+  budget.ResetForTest(baseline_used + 64);
+  for (bool spill : {false, true}) {
+    std::vector<Row> oom_out;
+    Status oom_st;
+    run_window(spill ? WindowExecutor::Options{.memory_budget_bytes = 1,
+                                               .spill_partition_count = 2}
+                     : WindowExecutor::Options{},
+               &oom_out, &oom_st);
+    EXPECT_EQ(oom_st.GetCode(), StatusCode::kMemoryLimitExceeded);
+    EXPECT_TRUE(oom_out.empty());
+  }
+  EXPECT_EQ(budget.Used(), baseline_used);
+  ASSERT_SUCCESS(tx.Abort());
+  db->DeleteAll();
+}
+
+TEST(ExecSafetyTest, TryAddOomAcrossOperatorsAndSortBytesVectorOrder) {
+  const Schema key_schema("k", {Column("b", ValueType::kBytes)});
+  const std::vector<Row> bytes_rows{
+      Row({Value::VectorFromPayload("aaa")}),
+      Row({Value::Bytes(std::string("z\0b", 3))}),
+      Row({Value::Bytes(std::string("z\0a", 3))})};
+
+  SortExecutor bytes_sort(std::make_shared<ValuesExecutor>(bytes_rows),
+                          key_schema,
+                          {SortExecutor::Key{.expression = ColumnValueExp("b"),
+                                             .ascending = true}});
+  std::vector<Row> sorted_bytes;
+  Row row;
+  while (bytes_sort.Next(&row, nullptr)) {
+    sorted_bytes.push_back(std::move(row));
+    row = Row();
+  }
+
+  ASSERT_EQ(bytes_sort.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(sorted_bytes.size(), 3U);
+  EXPECT_EQ(sorted_bytes[0][0], Value::Bytes(std::string("z\0a", 3)));
+  EXPECT_EQ(sorted_bytes[1][0], Value::Bytes(std::string("z\0b", 3)));
+  EXPECT_EQ(sorted_bytes[2][0], Value::VectorFromPayload("aaa"));
+
+  std::vector<Row> join_left{
+      Row({Value::Struct({{"x", Value(int64_t{1})}}),
+           Value::Bytes(std::string("a\0b", 3))}),
+      Row({Value::Struct({{"x", Value(int64_t{1})}}),
+           Value::VectorFromPayload(std::string("a\0b", 3))})};
+  std::vector<Row> join_right{
+      Row({Value::Struct({{"y", Value(int64_t{1})}}),
+           Value::VectorFromPayload(std::string("a\0b", 3))})};
+  HashJoin struct_bytes_join(std::make_shared<ValuesExecutor>(join_left),
+                             {0, 1},
+                             std::make_shared<ValuesExecutor>(join_right),
+                             {0, 1}, HashJoinMode::kInMemory, 1);
+  std::vector<Row> join_out;
+  while (struct_bytes_join.Next(&row, nullptr)) {
+    join_out.push_back(std::move(row));
+    row = Row();
+  }
+  EXPECT_EQ(struct_bytes_join.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(join_out.size(), 1U);
+  EXPECT_EQ(join_out[0][1], Value::VectorFromPayload(std::string("a\0b", 3)));
+
+  auto& budget = QueryMemoryBudget::Global();
+  const size_t prev_limit = budget.Limit();
+  const ScopeExit restore([&] { budget.ResetForTest(prev_limit); });
+  std::vector<Row> payload_rows;
+  for (int64_t i = 0; i < 32; ++i) {
+    payload_rows.push_back(Row({Value(i), Value(std::string(64, 'p'))}));
+  }
+  const Schema pair_schema(
+      "p", {Column("k", ValueType::kInt64), Column("v", ValueType::kVarChar)});
+
+  budget.ResetForTest(16);
+  {
+    SortExecutor sort_oom(std::make_shared<ValuesExecutor>(payload_rows),
+                          pair_schema,
+                          {SortExecutor::Key{.expression = ColumnValueExp("k"),
+                                             .ascending = true}});
+    DataChunk out;
+    EXPECT_EQ(sort_oom.NextBatch(&out), 0U);
+    EXPECT_EQ(sort_oom.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+  }
+  EXPECT_EQ(budget.Used(), 0U);
+
+  budget.ResetForTest(16);
+  {
+    IncrementalSortExecutor inc_oom(
+        std::make_shared<ValuesExecutor>(payload_rows), pair_schema,
+        {SortExecutor::Key{.expression = ColumnValueExp("k"),
+                           .ascending = true}},
+        {SortExecutor::Key{.expression = ColumnValueExp("v"),
+                           .ascending = true}});
+    inc_oom.MaterializePipeline();
+    EXPECT_EQ(inc_oom.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+  }
+  EXPECT_EQ(budget.Used(), 0U);
+
+  budget.ResetForTest(2048);
+  {
+    std::vector<Row> dup_rows;
+    dup_rows.reserve(16);
+    for (int64_t i = 0; i < 16; ++i) {
+      dup_rows.push_back(Row({Value(i % 2), Value(std::string(64, 'p'))}));
+    }
+    ParallelMergeJoin pmj_oom(std::make_shared<ValuesExecutor>(dup_rows), {0},
+                              std::make_shared<ValuesExecutor>(dup_rows), {0},
+                              1);
+    pmj_oom.MaterializePipeline();
+    EXPECT_EQ(pmj_oom.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+  }
+  EXPECT_EQ(budget.Used(), 0U);
+
+  budget.ResetForTest(16);
+  {
+    HashJoin hybrid_oom(std::make_shared<ValuesExecutor>(payload_rows), {0},
+                        std::make_shared<ValuesExecutor>(payload_rows), {0},
+                        HashJoinMode::kHybrid, 1);
+    DataChunk out;
+    EXPECT_EQ(hybrid_oom.NextBatch(&out), 0U);
+    EXPECT_EQ(hybrid_oom.GetStatus().GetCode(),
+              StatusCode::kMemoryLimitExceeded);
+  }
+  EXPECT_EQ(budget.Used(), 0U);
+
+  {
+    const Transaction::ScopedThreadStatementDeadline expired(1);
+    ParallelMergeJoin pmj_timeout(
+        std::make_shared<ValuesExecutor>(payload_rows), {0},
+        std::make_shared<ValuesExecutor>(payload_rows), {0}, 1);
+    pmj_timeout.MaterializePipeline();
+    EXPECT_EQ(pmj_timeout.GetStatus(), Status::kQueryCanceled);
+
+    IncrementalSortExecutor inc_timeout(
+        std::make_shared<ValuesExecutor>(payload_rows), pair_schema,
+        {SortExecutor::Key{.expression = ColumnValueExp("k"),
+                           .ascending = true}},
+        {SortExecutor::Key{.expression = ColumnValueExp("v"),
+                           .ascending = true}});
+    inc_timeout.MaterializePipeline();
+    EXPECT_EQ(inc_timeout.GetStatus(), Status::kQueryCanceled);
+
+    SortExecutor sort_timeout(
+        std::make_shared<ValuesExecutor>(payload_rows), pair_schema,
+        {SortExecutor::Key{.expression = ColumnValueExp("k"),
+                           .ascending = true}});
+    DataChunk timeout_out;
+    EXPECT_EQ(sort_timeout.NextBatch(&timeout_out), 0U);
+    EXPECT_EQ(sort_timeout.GetStatus(), Status::kQueryCanceled);
+  }
+}
+
+TEST(ExecSafetyTest, SelectionFusedBytecodeAndPolarCompatibility) {
+  const Schema schema(
+      "sel_safety",
+      {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+       Column("c", ValueType::kInt64), Column("d", ValueType::kInt64),
+       Column("s", ValueType::kVarChar)});
+  std::vector<Row> rows;
+  std::vector<int64_t> expected_a;
+  constexpr size_t kTotalRows = kDefaultVectorSize * 10;
+  rows.reserve(kTotalRows);
+  for (size_t i = 0; i < kTotalRows; ++i) {
+    const auto v = static_cast<int64_t>(i);
+    const int64_t a = (i % 3 == 0) ? 1 : 0;
+    const int64_t b = (i % 5 == 0) ? 2 : 0;
+    const int64_t c = (i % 7 == 0) ? 3 : 0;
+    const int64_t d = (i % 2 == 0) ? 4 : 0;
+    const bool s_ok = (i % 11 != 0);
+    rows.push_back(Row(
+        {Value(a), Value(b), Value(c), Value(d), Value(s_ok ? "ok" : "no")}));
+    if (a == 1 && b == 2 && c == 3 && d == 4 && s_ok) {
+      expected_a.push_back(v);
+    }
+  }
+  const Expression pred = BinaryExpressionExp(
+      BinaryExpressionExp(
+          BinaryExpressionExp(
+              BinaryExpressionExp(
+                  BinaryExpressionExp(ColumnValueExp("a"),
+                                      BinaryOperation::kEquals,
+                                      ConstantValueExp(Value(int64_t{1}))),
+                  BinaryOperation::kAnd,
+                  BinaryExpressionExp(ColumnValueExp("b"),
+                                      BinaryOperation::kEquals,
+                                      ConstantValueExp(Value(int64_t{2})))),
+              BinaryOperation::kAnd,
+              BinaryExpressionExp(ColumnValueExp("c"), BinaryOperation::kEquals,
+                                  ConstantValueExp(Value(int64_t{3})))),
+          BinaryOperation::kAnd,
+          BinaryExpressionExp(ColumnValueExp("d"), BinaryOperation::kEquals,
+                              ConstantValueExp(Value(int64_t{4})))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp("s"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value("ok"))));
+  auto run_sel = [&](const char* polar_env, size_t* out_count,
+                     uint64_t* activations) {
+    ScopedEnvVar env("TINYLAMB_ENABLE_POLAR_ROUTER", polar_env);
+    ScopedEnvVar disable("TINYLAMB_DISABLE_POLAR_ROUTER", nullptr);
+    ResetPolarRouterActivationsForTest();
+    Selection sel(pred, schema, std::make_shared<ValuesExecutor>(rows));
+    DataChunk chunk;
+    *out_count = 0;
+    while (const size_t n = sel.NextBatch(&chunk)) {
+      *out_count += n;
+    }
+    EXPECT_EQ(sel.GetStatus(), Status::kSuccess);
+    *activations = PolarRouterActivationsForTest();
+  };
+
+  size_t fused_count = 0;
+  uint64_t fused_activations = 0;
+  size_t polar_count = 0;
+  uint64_t polar_activations = 0;
+  run_sel(nullptr, &fused_count, &fused_activations);
+  run_sel("1", &polar_count, &polar_activations);
+
+  EXPECT_EQ(fused_count, expected_a.size());
+  EXPECT_EQ(polar_count, expected_a.size());
+  EXPECT_EQ(fused_activations, 0U);
+  EXPECT_GT(polar_activations, 0U);
+
+  const Schema err_schema("err_sel", {Column("a", ValueType::kInt64),
+                                      Column("b", ValueType::kInt64)});
+  const std::vector<Row> err_rows{Row({Value(int64_t{0}), Value(int64_t{0})}),
+                                  Row({Value(int64_t{1}), Value(int64_t{1})})};
+  const Expression tolerant_pred = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{1}))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(
+          BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                              BinaryOperation::kDivide, ColumnValueExp("b")),
+          BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{1}))));
+  Selection tolerant_sel(tolerant_pred, err_schema,
+                         std::make_shared<ValuesExecutor>(err_rows));
+  DataChunk err_out;
+  EXPECT_EQ(tolerant_sel.NextBatch(&err_out), 1U);
+  EXPECT_EQ(tolerant_sel.GetStatus(), Status::kSuccess);
 }
 
 }  // namespace tinylamb

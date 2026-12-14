@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/hash.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/int128_conversion.hpp"
 #include "common/query_parallelism.hpp"
@@ -46,11 +47,127 @@ namespace tinylamb::relational_detail {
 
 namespace {
 
-uint64_t SplitMix64Window(uint64_t x) noexcept {
-  x += 0x9e3779b97f4a7c15ULL;
-  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-  return x ^ (x >> 31);
+template <typename DoubleCol, typename IntCol, typename RunPrefixFn>
+bool EvalColumnarNumericPrefix(PrefixOp op, ValueType arg_type,
+                               const DoubleCol* dbl_src, const IntCol* int_src,
+                               double* out_dbl, int64_t* out_i64,
+                               uint8_t* dst_null, uint8_t& any_null,
+                               RunPrefixFn&& run_prefix) {
+  if (arg_type == ValueType::kDouble) {
+    if (op == PrefixOp::kSum || op == PrefixOp::kAvg) {
+      NeumaierSum total;
+      int64_t count = 0;
+      const bool is_avg = (op == PrefixOp::kAvg);
+      return run_prefix(
+          [&](uint32_t r) {
+            if (!dbl_src->IsNull(r)) {
+              total.Add(dbl_src->vals[r]);
+              ++count;
+            }
+            return true;
+          },
+          [&](uint32_t r) {
+            if (count == 0) {
+              if (dst_null != nullptr) {
+                dst_null[r] = 1;
+              }
+              any_null = 1;
+            } else {
+              out_dbl[r] = is_avg
+                               ? (total.Result() / static_cast<double>(count))
+                               : total.Result();
+            }
+          });
+    }
+    bool has_best = false;
+    double best = 0.0;
+    bool best_nan = false;
+    const bool is_min = (op == PrefixOp::kMin);
+    return run_prefix(
+        [&](uint32_t r) {
+          if (!dbl_src->IsNull(r)) {
+            const double cur = dbl_src->vals[r];
+            const bool cur_nan = std::isnan(cur);
+            if (!has_best) {
+              has_best = true;
+              best = cur;
+              best_nan = cur_nan;
+            } else if (!best_nan &&
+                       (cur_nan || (is_min ? (cur < best) : (cur > best)))) {
+              best = cur;
+              best_nan = cur_nan;
+            }
+          }
+          return true;
+        },
+        [&](uint32_t r) {
+          if (!has_best) {
+            if (dst_null != nullptr) {
+              dst_null[r] = 1;
+            }
+            any_null = 1;
+          } else {
+            out_dbl[r] = best;
+          }
+        });
+  }
+  if (op == PrefixOp::kSum || op == PrefixOp::kAvg) {
+    int64_t total = 0;
+    platform::Int128 avg_total = 0;
+    int64_t count = 0;
+    const bool is_avg = (op == PrefixOp::kAvg);
+    return run_prefix(
+        [&](uint32_t r) {
+          if (!int_src->IsNull(r)) {
+            if (is_avg) {
+              avg_total += static_cast<platform::Int128>(int_src->vals[r]);
+            } else if (__builtin_add_overflow(total, int_src->vals[r],
+                                              &total)) {
+              return false;
+            }
+            ++count;
+          }
+          return true;
+        },
+        [&](uint32_t r) {
+          if (count == 0) {
+            if (dst_null != nullptr) {
+              dst_null[r] = 1;
+            }
+            any_null = 1;
+          } else if (is_avg) {
+            out_dbl[r] = FinalizeWindowInt128Avg(avg_total, count);
+          } else {
+            out_i64[r] = total;
+          }
+        });
+  }
+  bool has_best = false;
+  int64_t best = 0;
+  const bool is_min = (op == PrefixOp::kMin);
+  return run_prefix(
+      [&](uint32_t r) {
+        if (!int_src->IsNull(r)) {
+          const int64_t cur = int_src->vals[r];
+          if (!has_best) {
+            has_best = true;
+            best = cur;
+          } else if (is_min ? (cur < best) : (cur > best)) {
+            best = cur;
+          }
+        }
+        return true;
+      },
+      [&](uint32_t r) {
+        if (!has_best) {
+          if (dst_null != nullptr) {
+            dst_null[r] = 1;
+          }
+          any_null = 1;
+        } else {
+          out_i64[r] = best;
+        }
+      });
 }
 
 uint64_t EncodeSignedIntOrderKey(int64_t v, bool ascending) noexcept {
@@ -113,7 +230,8 @@ struct FlatNumericColumn {
   std::vector<T> owned_vals;
   std::vector<uint8_t> owned_nulls;
 
-  Status Load(const ColumnarTable& table, size_t slot, size_t n) {
+  Status Load(const ColumnarTable& table, size_t slot, size_t n,
+              QueryMemoryCharge* charge = nullptr) {
     if (n > 0 && table.chunks.size() == 1 &&
         slot < table.chunks[0].columns.size() && table.chunks[0].rows == n) {
       const ColumnarColumn& c = table.chunks[0].columns[slot];
@@ -171,15 +289,33 @@ struct FlatNumericColumn {
     if (acc != n) {
       return Status::kCorrupt;
     }
+    size_t val_bytes = 0;
+    size_t null_bytes = 0;
+    if (!CheckedMulBytes(n, sizeof(T), &val_bytes)) {
+      return StatusError(
+          StatusCode::kMemoryLimitExceeded,
+          "window numeric column buffer exceeded query memory budget");
+    }
+    if (may_have_null) {
+      null_bytes = n * sizeof(uint8_t);
+    }
+    if (val_bytes > std::numeric_limits<size_t>::max() - null_bytes) {
+      return StatusError(
+          StatusCode::kMemoryLimitExceeded,
+          "window numeric column buffer exceeded query memory budget");
+    }
+    RETURN_IF_FAIL(TryChargeWindowBytes(charge, val_bytes + null_bytes,
+                                        "window numeric column buffer"));
     owned_vals.assign(n, T{0});
     if (may_have_null) {
       owned_nulls.assign(n, 0);
     }
 
     std::atomic<bool> saw_null{false};
-    const size_t workers = (table.chunks.size() < 4 || n < 16384)
-                               ? 1
-                               : ParallelWorkerCount(table.chunks.size());
+    const size_t workers =
+        (table.chunks.size() < 4 || n < 2048)
+            ? 1
+            : ParallelWorkerCount(std::min(table.chunks.size(), n / 1024));
     RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
       bool local_null = false;
       for (size_t ci = worker; ci < table.chunks.size(); ci += workers) {
@@ -245,6 +381,9 @@ struct FlatNumericColumn {
     any_null = saw_null.load(std::memory_order_relaxed);
     if (!any_null) {
       std::vector<uint8_t>().swap(owned_nulls);
+      if (charge != nullptr && null_bytes > 0) {
+        charge->Release(null_bytes);
+      }
       nulls = nullptr;
     } else {
       nulls = owned_nulls.data();
@@ -293,12 +432,17 @@ Status AssembleColumnarWindowOutput(
     const std::function<void(size_t chunk_idx, size_t row_off,
                              size_t chunk_rows, ColumnarChunk* dst_chunk)>&
         append_win_cols,
-    Relation* out) {
+    Relation* out, QueryMemoryCharge* win_output_charge = nullptr) {
   const bool can_move_src =
       input.columnar != nullptr && input.columnar.use_count() == 1;
   const auto& src_table = *input.columnar;
   ColumnarTable* mut_src_table =
       can_move_src ? const_cast<ColumnarTable*>(input.columnar.get()) : nullptr;
+  const bool reuse_src_charge = can_move_src &&
+                                mut_src_table->memory_charge != nullptr &&
+                                mut_src_table->memory_charge.use_count() == 1;
+  const bool keepalive_src_charge =
+      !can_move_src && src_table.memory_charge != nullptr;
   auto out_table = std::make_shared<ColumnarTable>();
   if (can_move_src) {
     out_table->keepalives = std::move(mut_src_table->keepalives);
@@ -332,6 +476,7 @@ Status AssembleColumnarWindowOutput(
     }
   }
   size_t row_off = 0;
+  size_t added_win_bytes = 0;
   for (size_t ci = 0; ci < src_table.chunks.size(); ++ci) {
     const ColumnarChunk& src_chunk = src_table.chunks[ci];
     if (src_chunk.rows == 0) {
@@ -365,13 +510,84 @@ Status AssembleColumnarWindowOutput(
       }
     }
     append_win_cols(ci, row_off, src_chunk.rows, &dst_chunk);
+    if (keepalive_src_charge) {
+      added_win_bytes = SaturatingAddWindowBytes(
+          added_win_bytes, dst_chunk.string_arena != nullptr
+                               ? dst_chunk.string_arena->allocated_bytes
+                               : 0);
+      for (size_t wc = kept_slots.size(); wc < dst_chunk.columns.size(); ++wc) {
+        added_win_bytes = SaturatingAddWindowBytes(
+            added_win_bytes, dst_chunk.columns[wc].EstimatedBytes());
+      }
+    }
     row_off += src_chunk.rows;
-    out_table->AppendChunk(std::move(dst_chunk));
+    out_table->total_rows += dst_chunk.rows;
+    out_table->chunks.push_back(std::move(dst_chunk));
   }
 
   CopyExecutionStats(out, input);
   out->schema = Schema(input.schema.Name(), std::move(extended_columns));
-  input.ResetContents();
+
+  const size_t pre_win_bytes =
+      win_output_charge != nullptr ? win_output_charge->DetachBytes() : 0;
+  std::shared_ptr<QueryMemoryCharge> out_charge;
+  if (reuse_src_charge) {
+    const size_t out_est = out_table->EstimatedBytes();
+    const size_t src_bytes = mut_src_table->memory_charge->Bytes();
+    const size_t combined = SaturatingAddWindowBytes(src_bytes, pre_win_bytes);
+    if (out_est > combined) {
+      if (!mut_src_table->memory_charge->TryAdd(out_est - combined)) {
+        if (pre_win_bytes > 0) {
+          QueryMemoryBudget::Global().Release(pre_win_bytes);
+        }
+        input.ResetContents();
+        return StatusError(
+            StatusCode::kMemoryLimitExceeded,
+            "columnar window output exceeded query memory budget");
+      }
+      mut_src_table->memory_charge->Adopt(pre_win_bytes);
+    } else {
+      mut_src_table->memory_charge->Adopt(pre_win_bytes);
+      if (combined > out_est) {
+        mut_src_table->memory_charge->Release(combined - out_est);
+      }
+    }
+    out_charge = std::move(mut_src_table->memory_charge);
+    input.ResetContents();
+  } else if (keepalive_src_charge) {
+    // src_table remains alive via out_table->keepalives with its own
+    // memory_charge covering the shared kept columns; charge only the newly
+    // materialized window columns here.
+    input.ResetContents();
+    out_charge = std::make_shared<QueryMemoryCharge>();
+    out_charge->Adopt(pre_win_bytes);
+    if (added_win_bytes > pre_win_bytes) {
+      if (!out_charge->TryAdd(added_win_bytes - pre_win_bytes)) {
+        return StatusError(
+            StatusCode::kMemoryLimitExceeded,
+            "columnar window output exceeded query memory budget");
+      }
+    } else if (pre_win_bytes > added_win_bytes) {
+      out_charge->Release(pre_win_bytes - added_win_bytes);
+    }
+  } else {
+    const size_t out_est = out_table->EstimatedBytes();
+    // Drop input's own Relation charge before claiming out_est so transferring
+    // base columns does not double-charge under tight budgets.
+    input.ResetContents();
+    out_charge = std::make_shared<QueryMemoryCharge>();
+    out_charge->Adopt(pre_win_bytes);
+    if (out_est > pre_win_bytes) {
+      if (!out_charge->TryAdd(out_est - pre_win_bytes)) {
+        return StatusError(
+            StatusCode::kMemoryLimitExceeded,
+            "columnar window output exceeded query memory budget");
+      }
+    } else if (pre_win_bytes > out_est) {
+      out_charge->Release(pre_win_bytes - out_est);
+    }
+  }
+  out_table->memory_charge = std::move(out_charge);
   out->SetColumnarTable(std::move(out_table), propagated_uniform);
   return Status::kSuccess;
 }
@@ -534,26 +750,31 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
     }
   }
 
+  QueryMemoryCharge working_charge;
+  QueryMemoryCharge output_charge;
+
   FlatNumericColumn<int64_t> part_col;
   if (has_part) {
-    RETURN_IF_FAIL(part_col.Load(table, part_slot, n));
+    RETURN_IF_FAIL(part_col.Load(table, part_slot, n, &working_charge));
   }
   FlatNumericColumn<int64_t> ord_int_col;
   FlatNumericColumn<double> ord_dbl_col;
   if (has_order) {
     if (ord_vt == ValueType::kDouble) {
-      RETURN_IF_FAIL(ord_dbl_col.Load(table, ord_slot, n));
+      RETURN_IF_FAIL(ord_dbl_col.Load(table, ord_slot, n, &working_charge));
     } else {
-      RETURN_IF_FAIL(ord_int_col.Load(table, ord_slot, n));
+      RETURN_IF_FAIL(ord_int_col.Load(table, ord_slot, n, &working_charge));
     }
   }
   std::vector<FlatNumericColumn<int64_t>> int_arg_cols(int_col_slots.size());
   for (size_t i = 0; i < int_col_slots.size(); ++i) {
-    RETURN_IF_FAIL(int_arg_cols[i].Load(table, int_col_slots[i], n));
+    RETURN_IF_FAIL(
+        int_arg_cols[i].Load(table, int_col_slots[i], n, &working_charge));
   }
   std::vector<FlatNumericColumn<double>> dbl_arg_cols(dbl_col_slots.size());
   for (size_t i = 0; i < dbl_col_slots.size(); ++i) {
-    RETURN_IF_FAIL(dbl_arg_cols[i].Load(table, dbl_col_slots[i], n));
+    RETURN_IF_FAIL(
+        dbl_arg_cols[i].Load(table, dbl_col_slots[i], n, &working_charge));
   }
 
   std::vector<std::vector<int64_t>> out_ints(win_count);
@@ -561,6 +782,28 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
   std::vector<std::vector<uint8_t>> out_nulls(win_count);
   std::vector<uint8_t> win_any_null(win_count, 0);
   std::vector<uint8_t> win_nullable(win_count, 0);
+  size_t win_out_bytes = 0;
+  for (size_t w = 0; w < win_count; ++w) {
+    const FlatWindowSpec& spec = specs[w];
+    if (spec.out_type == ValueType::kNull) {
+      continue;
+    }
+    const size_t val_sz = (spec.out_type == ValueType::kDouble)
+                              ? sizeof(double)
+                              : sizeof(int64_t);
+    const bool may_emit_null = (spec.kind == FlatWindowSpec::Kind::kPrefix &&
+                                spec.prefix_op != PrefixOp::kCount);
+    size_t per_win_bytes = 0;
+    if (!CheckedMulBytes(n, val_sz + (may_emit_null ? sizeof(uint8_t) : 0),
+                         &per_win_bytes) ||
+        per_win_bytes > std::numeric_limits<size_t>::max() - win_out_bytes) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "columnar window output exceeded query memory budget");
+    }
+    win_out_bytes += per_win_bytes;
+  }
+  RETURN_IF_FAIL(TryChargeWindowBytes(&output_charge, win_out_bytes,
+                                      "columnar window output buffers"));
   for (size_t w = 0; w < win_count; ++w) {
     const FlatWindowSpec& spec = specs[w];
     if (spec.out_type == ValueType::kNull) {
@@ -585,6 +828,7 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
                             size_t p_end, std::vector<uint8_t>& local_any_null,
                             size_t& first_overflow_win) -> bool {
     const size_t m = p_end - p_begin;
+    bool timed_out = false;
     for (size_t w = 0; w < win_count; ++w) {
       const FlatWindowSpec& spec = specs[w];
       if (spec.out_type == ValueType::kNull) {
@@ -593,6 +837,10 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
       if (spec.kind == FlatWindowSpec::Kind::kRowNumber) {
         int64_t* dst = out_ints[w].data();
         for (size_t k = 0; k < m; ++k) {
+          if ((k & 4095U) == 0 &&
+              Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+            return false;
+          }
           dst[items[p_begin + k].row] = static_cast<int64_t>(k + 1);
         }
         continue;
@@ -602,6 +850,11 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
         int64_t* dst = out_ints[w].data();
         if (!has_order) {
           for (size_t k = 0; k < m; ++k) {
+            if ((k & 4095U) == 0 &&
+                Transaction::CheckThreadStatementTimeout() !=
+                    Status::kSuccess) {
+              return false;
+            }
             dst[items[p_begin + k].row] = 1;
           }
           continue;
@@ -609,6 +862,10 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
         int64_t dense = 0;
         size_t k = 0;
         while (k < m) {
+          if ((k & 4095U) == 0 &&
+              Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+            return false;
+          }
           const FlatBucketItem& cur = items[p_begin + k];
           size_t end = k;
           while (end + 1 < m) {
@@ -624,6 +881,11 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
                                   ? static_cast<int64_t>(k + 1)
                                   : dense;
           for (size_t p = k; p <= end; ++p) {
+            if ((p & 4095U) == 0 &&
+                Transaction::CheckThreadStatementTimeout() !=
+                    Status::kSuccess) {
+              return false;
+            }
             dst[items[p_begin + p].row] = val;
           }
           k = end + 1;
@@ -635,6 +897,11 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
         if (spec.prefix_op == PrefixOp::kCount) {
           int64_t* dst = out_ints[w].data();
           for (size_t k = 0; k < m; ++k) {
+            if ((k & 4095U) == 0 &&
+                Transaction::CheckThreadStatementTimeout() !=
+                    Status::kSuccess) {
+              return false;
+            }
             dst[items[p_begin + k].row] = 0;
           }
         }
@@ -650,17 +917,35 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
       auto run_prefix = [&](auto&& advance, auto&& emit_row) -> bool {
         if (eff_mode == PrefixFrameMode::kWholePartition) {
           for (size_t k = 0; k < m; ++k) {
+            if ((k & 4095U) == 0 &&
+                Transaction::CheckThreadStatementTimeout() !=
+                    Status::kSuccess) {
+              timed_out = true;
+              return false;
+            }
             if (!advance(items[p_begin + k].row)) {
               return false;
             }
           }
           for (size_t k = 0; k < m; ++k) {
+            if ((k & 4095U) == 0 &&
+                Transaction::CheckThreadStatementTimeout() !=
+                    Status::kSuccess) {
+              timed_out = true;
+              return false;
+            }
             emit_row(items[p_begin + k].row);
           }
           return true;
         }
         if (eff_mode == PrefixFrameMode::kRows) {
           for (size_t k = 0; k < m; ++k) {
+            if ((k & 4095U) == 0 &&
+                Transaction::CheckThreadStatementTimeout() !=
+                    Status::kSuccess) {
+              timed_out = true;
+              return false;
+            }
             const uint32_t r = items[p_begin + k].row;
             if (!advance(r)) {
               return false;
@@ -671,6 +956,11 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
         }
         size_t k = 0;
         while (k < m) {
+          if ((k & 4095U) == 0 &&
+              Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+            timed_out = true;
+            return false;
+          }
           const FlatBucketItem& cur = items[p_begin + k];
           size_t end = k;
           while (end + 1 < m) {
@@ -682,11 +972,23 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
             ++end;
           }
           for (size_t p = k; p <= end; ++p) {
+            if ((p & 4095U) == 0 &&
+                Transaction::CheckThreadStatementTimeout() !=
+                    Status::kSuccess) {
+              timed_out = true;
+              return false;
+            }
             if (!advance(items[p_begin + p].row)) {
               return false;
             }
           }
           for (size_t p = k; p <= end; ++p) {
+            if ((p & 4095U) == 0 &&
+                Transaction::CheckThreadStatementTimeout() !=
+                    Status::kSuccess) {
+              timed_out = true;
+              return false;
+            }
             emit_row(items[p_begin + p].row);
           }
           k = end + 1;
@@ -699,143 +1001,48 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
         int64_t* dst = out_ints[w].data();
         if (spec.arg_type == ValueType::kDouble) {
           const auto& src = dbl_arg_cols[spec.col_data_idx];
-          run_prefix(
-              [&](uint32_t r) {
-                if (!src.IsNull(r)) {
-                  ++count;
-                }
-                return true;
-              },
-              [&](uint32_t r) { dst[r] = count; });
-        } else {
-          const auto& src = int_arg_cols[spec.col_data_idx];
-          run_prefix(
-              [&](uint32_t r) {
-                if (!src.IsNull(r)) {
-                  ++count;
-                }
-                return true;
-              },
-              [&](uint32_t r) { dst[r] = count; });
-        }
-      } else if (spec.arg_type == ValueType::kDouble) {
-        const auto& src = dbl_arg_cols[spec.col_data_idx];
-        double* dst = out_doubles[w].data();
-        if (spec.prefix_op == PrefixOp::kSum ||
-            spec.prefix_op == PrefixOp::kAvg) {
-          double total = 0.0;
-          int64_t count = 0;
-          run_prefix(
-              [&](uint32_t r) {
-                if (!src.IsNull(r)) {
-                  total += src.vals[r];
-                  ++count;
-                }
-                return true;
-              },
-              [&](uint32_t r) {
-                if (count == 0) {
-                  dst_null[r] = 1;
-                  local_any_null[w] = 1;
-                } else {
-                  dst[r] = spec.prefix_op == PrefixOp::kAvg
-                               ? (total / static_cast<double>(count))
-                               : total;
-                }
-              });
-        } else {
-          bool has_best = false;
-          double best = 0.0;
-          bool best_nan = false;
-          const bool is_min = (spec.prefix_op == PrefixOp::kMin);
-          run_prefix(
-              [&](uint32_t r) {
-                if (!src.IsNull(r)) {
-                  const double cur = src.vals[r];
-                  const bool cur_nan = std::isnan(cur);
-                  if (!has_best) {
-                    has_best = true;
-                    best = cur;
-                    best_nan = cur_nan;
-                  } else if (!best_nan &&
-                             (cur_nan ||
-                              (is_min ? (cur < best) : (cur > best)))) {
-                    best = cur;
-                    best_nan = cur_nan;
-                  }
-                }
-                return true;
-              },
-              [&](uint32_t r) {
-                if (!has_best) {
-                  dst_null[r] = 1;
-                  local_any_null[w] = 1;
-                } else {
-                  dst[r] = best;
-                }
-              });
-        }
-      } else {
-        const auto& src = int_arg_cols[spec.col_data_idx];
-        if (spec.prefix_op == PrefixOp::kSum ||
-            spec.prefix_op == PrefixOp::kAvg) {
-          int64_t total = 0;
-          double avg_total = 0.0;
-          int64_t count = 0;
-          const bool is_avg = (spec.prefix_op == PrefixOp::kAvg);
-          const bool ok = run_prefix(
-              [&](uint32_t r) {
-                if (!src.IsNull(r)) {
-                  if (is_avg) {
-                    avg_total += static_cast<double>(src.vals[r]);
-                  } else if (__builtin_add_overflow(total, src.vals[r],
-                                                    &total)) {
-                    first_overflow_win = std::min(first_overflow_win, w);
-                    return false;
-                  }
-                  ++count;
-                }
-                return true;
-              },
-              [&](uint32_t r) {
-                if (count == 0) {
-                  dst_null[r] = 1;
-                  local_any_null[w] = 1;
-                } else if (is_avg) {
-                  out_doubles[w][r] = avg_total / static_cast<double>(count);
-                } else {
-                  out_ints[w][r] = total;
-                }
-              });
-          if (!ok) {
+          if (!run_prefix(
+                  [&](uint32_t r) {
+                    if (!src.IsNull(r)) {
+                      ++count;
+                    }
+                    return true;
+                  },
+                  [&](uint32_t r) { dst[r] = count; })) {
             return false;
           }
         } else {
-          int64_t* dst = out_ints[w].data();
-          bool has_best = false;
-          int64_t best = 0;
-          const bool is_min = (spec.prefix_op == PrefixOp::kMin);
-          run_prefix(
-              [&](uint32_t r) {
-                if (!src.IsNull(r)) {
-                  const int64_t cur = src.vals[r];
-                  if (!has_best) {
-                    has_best = true;
-                    best = cur;
-                  } else if (is_min ? (cur < best) : (cur > best)) {
-                    best = cur;
-                  }
-                }
-                return true;
-              },
-              [&](uint32_t r) {
-                if (!has_best) {
-                  dst_null[r] = 1;
-                  local_any_null[w] = 1;
-                } else {
-                  dst[r] = best;
-                }
-              });
+          const auto& src = int_arg_cols[spec.col_data_idx];
+          if (!run_prefix(
+                  [&](uint32_t r) {
+                    if (!src.IsNull(r)) {
+                      ++count;
+                    }
+                    return true;
+                  },
+                  [&](uint32_t r) { dst[r] = count; })) {
+            return false;
+          }
+        }
+      } else {
+        const auto* dbl_src = spec.arg_type == ValueType::kDouble
+                                  ? &dbl_arg_cols[spec.col_data_idx]
+                                  : nullptr;
+        const auto* int_src = spec.arg_type != ValueType::kDouble
+                                  ? &int_arg_cols[spec.col_data_idx]
+                                  : nullptr;
+        double* dst_dbl = spec.out_type == ValueType::kDouble
+                              ? out_doubles[w].data()
+                              : nullptr;
+        int64_t* dst_i64 =
+            spec.out_type == ValueType::kDouble ? nullptr : out_ints[w].data();
+        if (!EvalColumnarNumericPrefix(spec.prefix_op, spec.arg_type, dbl_src,
+                                       int_src, dst_dbl, dst_i64, dst_null,
+                                       local_any_null[w], run_prefix)) {
+          if (!timed_out) {
+            first_overflow_win = std::min(first_overflow_win, w);
+          }
+          return false;
         }
       }
     }
@@ -892,8 +1099,10 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
 
   std::atomic<size_t> overflow_win{win_count};
   if (!has_part) {
+    RETURN_IF_FAIL(TryChargeWindowArray(
+        &working_charge, n, sizeof(FlatBucketItem), "window frame items"));
     std::vector<FlatBucketItem> items(n);
-    const size_t fill_workers = n < 16384 ? 1 : ParallelWorkerCount(n / 8192);
+    const size_t fill_workers = n < 4096 ? 1 : ParallelWorkerCount(n / 2048);
     RETURN_IF_FAIL(RunParallelTasks(fill_workers, [&](size_t worker) {
       const size_t begin = n * worker / fill_workers;
       const size_t end = n * (worker + 1) / fill_workers;
@@ -905,8 +1114,8 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
       }
     }));
     if (has_order) {
-      if (n >= 65536) {
-        const auto sort_workers = ParallelWorkerCount(n / 16384);
+      if (n >= 8192) {
+        const auto sort_workers = ParallelWorkerCount(n / 4096);
         RETURN_IF_FAIL(RunParallelTasks(sort_workers, [&](size_t worker) {
           const auto begin =
               static_cast<std::ptrdiff_t>(n * worker / sort_workers);
@@ -941,6 +1150,9 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
     std::vector<uint8_t> local_null(win_count, 0);
     size_t local_ovf = win_count;
     if (!eval_partition(items.data(), 0, n, local_null, local_ovf)) {
+      if (local_ovf >= win_count) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       return StatusError(StatusCode::kIsInfinity,
                          "integer overflow in " + specs[local_ovf].fn_name);
     }
@@ -949,6 +1161,8 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
         win_any_null[w] = 1;
       }
     }
+    std::vector<FlatBucketItem>().swap(items);
+    working_charge.ReleaseAll();
   } else {
     bool done_dense_part_agg = false;
     bool can_dense_part_agg = !has_order && n >= 4096;
@@ -1036,71 +1250,182 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
         const auto null_slot = static_cast<size_t>(span);
         const size_t num_slots = null_slot + (part_col.any_null ? 1 : 0);
         const auto base_k = static_cast<uint64_t>(min_k);
+        // Reserve worst-case per-window dense slot arrays against
+        // QueryMemoryBudget; if the budget cannot fit them, fall back cleanly
+        // to the partitioned bucket path below.
+        size_t max_dense_bytes = 0;
         for (size_t w = 0; w < win_count; ++w) {
           const FlatWindowSpec& spec = specs[w];
           if (spec.out_type == ValueType::kNull) {
             continue;
           }
-          if (spec.prefix_op == PrefixOp::kCount) {
-            std::vector<std::vector<int64_t>> w_cnt(
-                workers, std::vector<int64_t>(num_slots, 0));
-            const bool is_dbl_arg = (spec.arg_type == ValueType::kDouble);
-            RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
-              const size_t begin = n * worker / workers;
-              const size_t end = n * (worker + 1) / workers;
-              int64_t* cnt = w_cnt[worker].data();
-              for (size_t r = begin; r < end; ++r) {
-                const bool arg_null =
-                    is_dbl_arg ? dbl_arg_cols[spec.col_data_idx].IsNull(r)
-                               : int_arg_cols[spec.col_data_idx].IsNull(r);
-                if (arg_null) continue;
-                const size_t slot =
-                    part_col.IsNull(r)
-                        ? null_slot
-                        : static_cast<size_t>(static_cast<uint64_t>(pvals[r]) -
-                                              base_k);
-                ++cnt[slot];
-              }
-            }));
-            std::vector<int64_t> tot_cnt(num_slots, 0);
-            for (size_t wk = 0; wk < workers; ++wk) {
-              for (size_t s = 0; s < num_slots; ++s) {
-                tot_cnt[s] += w_cnt[wk][s];
-              }
+          size_t per_worker_slot_bytes = sizeof(int64_t);
+          size_t slot_out_bytes = sizeof(int64_t);
+          if (spec.prefix_op != PrefixOp::kCount) {
+            if (spec.arg_type == ValueType::kDouble) {
+              per_worker_slot_bytes = sizeof(NeumaierSum) + sizeof(int64_t);
+              slot_out_bytes = sizeof(double) + sizeof(uint8_t);
+            } else {
+              per_worker_slot_bytes =
+                  sizeof(platform::Int128) + sizeof(int64_t);
+              slot_out_bytes =
+                  sizeof(double) + sizeof(int64_t) + sizeof(uint8_t);
             }
-            int64_t* dst = out_ints[w].data();
-            RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
-              const size_t begin = n * worker / workers;
-              const size_t end = n * (worker + 1) / workers;
-              for (size_t r = begin; r < end; ++r) {
-                const size_t slot =
-                    part_col.IsNull(r)
-                        ? null_slot
-                        : static_cast<size_t>(static_cast<uint64_t>(pvals[r]) -
-                                              base_k);
-                dst[r] = tot_cnt[slot];
-              }
-            }));
-          } else if (spec.arg_type == ValueType::kDouble) {
-            const auto& src = dbl_arg_cols[spec.col_data_idx];
-            const double* svals = src.vals;
-            std::vector<std::vector<double>> w_sum(
-                workers, std::vector<double>(num_slots, 0.0));
-            std::vector<std::vector<int64_t>> w_cnt(
-                workers, std::vector<int64_t>(num_slots, 0));
-            RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
-              const size_t begin = n * worker / workers;
-              const size_t end = n * (worker + 1) / workers;
-              double* sum = w_sum[worker].data();
-              int64_t* cnt = w_cnt[worker].data();
-              if (!part_col.any_null && !src.any_null) {
+          }
+          const size_t need = (workers * num_slots * per_worker_slot_bytes) +
+                              (num_slots * slot_out_bytes);
+          max_dense_bytes = std::max(max_dense_bytes, need);
+        }
+        QueryMemoryCharge dense_charge;
+        if (dense_charge.TryAdd(max_dense_bytes)) {
+          for (size_t w = 0; w < win_count; ++w) {
+            const FlatWindowSpec& spec = specs[w];
+            if (spec.out_type == ValueType::kNull) {
+              continue;
+            }
+            if (spec.prefix_op == PrefixOp::kCount) {
+              std::vector<std::vector<int64_t>> w_cnt(
+                  workers, std::vector<int64_t>(num_slots, 0));
+              const bool is_dbl_arg = (spec.arg_type == ValueType::kDouble);
+              RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
+                const size_t begin = n * worker / workers;
+                const size_t end = n * (worker + 1) / workers;
+                int64_t* cnt = w_cnt[worker].data();
                 for (size_t r = begin; r < end; ++r) {
-                  const auto slot = static_cast<size_t>(
-                      static_cast<uint64_t>(pvals[r]) - base_k);
-                  sum[slot] += svals[r];
+                  const bool arg_null =
+                      is_dbl_arg ? dbl_arg_cols[spec.col_data_idx].IsNull(r)
+                                 : int_arg_cols[spec.col_data_idx].IsNull(r);
+                  if (arg_null) continue;
+                  const size_t slot =
+                      part_col.IsNull(r)
+                          ? null_slot
+                          : static_cast<size_t>(
+                                static_cast<uint64_t>(pvals[r]) - base_k);
                   ++cnt[slot];
                 }
-              } else {
+              }));
+              std::vector<int64_t> tot_cnt(num_slots, 0);
+              for (size_t wk = 0; wk < workers; ++wk) {
+                for (size_t s = 0; s < num_slots; ++s) {
+                  tot_cnt[s] += w_cnt[wk][s];
+                }
+              }
+              int64_t* dst = out_ints[w].data();
+              RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
+                const size_t begin = n * worker / workers;
+                const size_t end = n * (worker + 1) / workers;
+                for (size_t r = begin; r < end; ++r) {
+                  const size_t slot =
+                      part_col.IsNull(r)
+                          ? null_slot
+                          : static_cast<size_t>(
+                                static_cast<uint64_t>(pvals[r]) - base_k);
+                  dst[r] = tot_cnt[slot];
+                }
+              }));
+            } else if (spec.arg_type == ValueType::kDouble) {
+              const auto& src = dbl_arg_cols[spec.col_data_idx];
+              const double* svals = src.vals;
+              std::vector<std::vector<NeumaierSum>> w_sum(
+                  workers, std::vector<NeumaierSum>(num_slots));
+              std::vector<std::vector<int64_t>> w_cnt(
+                  workers, std::vector<int64_t>(num_slots, 0));
+              RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
+                const size_t begin = n * worker / workers;
+                const size_t end = n * (worker + 1) / workers;
+                NeumaierSum* sum = w_sum[worker].data();
+                int64_t* cnt = w_cnt[worker].data();
+                if (!part_col.any_null && !src.any_null) {
+                  for (size_t r = begin; r < end; ++r) {
+                    const auto slot = static_cast<size_t>(
+                        static_cast<uint64_t>(pvals[r]) - base_k);
+                    sum[slot].Add(svals[r]);
+                    ++cnt[slot];
+                  }
+                } else {
+                  for (size_t r = begin; r < end; ++r) {
+                    if (src.IsNull(r)) continue;
+                    const size_t slot =
+                        part_col.IsNull(r)
+                            ? null_slot
+                            : static_cast<size_t>(
+                                  static_cast<uint64_t>(pvals[r]) - base_k);
+                    sum[slot].Add(svals[r]);
+                    ++cnt[slot];
+                  }
+                }
+              }));
+              std::vector<double> slot_val(num_slots, 0.0);
+              std::vector<uint8_t> slot_null(num_slots, 1);
+              const bool is_avg = (spec.prefix_op == PrefixOp::kAvg);
+              bool any_slot_null = false;
+              for (size_t s = 0; s < num_slots; ++s) {
+                NeumaierSum tot;
+                int64_t cnt = 0;
+                for (size_t wk = 0; wk < workers; ++wk) {
+                  tot.Add(w_sum[wk][s].sum);
+                  if (std::isfinite(w_sum[wk][s].comp) &&
+                      w_sum[wk][s].comp != 0.0) {
+                    tot.Add(w_sum[wk][s].comp);
+                  }
+                  cnt += w_cnt[wk][s];
+                }
+                if (cnt > 0) {
+                  slot_val[s] = is_avg
+                                    ? (tot.Result() / static_cast<double>(cnt))
+                                    : tot.Result();
+                  slot_null[s] = 0;
+                } else {
+                  any_slot_null = true;
+                }
+              }
+              double* dst = out_doubles[w].data();
+              uint8_t* dst_null = out_nulls[w].data();
+              std::atomic<bool> emitted_null{false};
+              RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
+                const size_t begin = n * worker / workers;
+                const size_t end = n * (worker + 1) / workers;
+                bool local_null = false;
+                if (!part_col.any_null && !any_slot_null) {
+                  for (size_t r = begin; r < end; ++r) {
+                    const auto slot = static_cast<size_t>(
+                        static_cast<uint64_t>(pvals[r]) - base_k);
+                    dst[r] = slot_val[slot];
+                  }
+                } else {
+                  for (size_t r = begin; r < end; ++r) {
+                    const size_t slot =
+                        part_col.IsNull(r)
+                            ? null_slot
+                            : static_cast<size_t>(
+                                  static_cast<uint64_t>(pvals[r]) - base_k);
+                    if (slot_null[slot]) {
+                      dst_null[r] = 1;
+                      local_null = true;
+                    } else {
+                      dst[r] = slot_val[slot];
+                    }
+                  }
+                }
+                if (local_null) {
+                  emitted_null.store(true, std::memory_order_relaxed);
+                }
+              }));
+              if (emitted_null.load(std::memory_order_relaxed)) {
+                win_any_null[w] = 1;
+              }
+            } else {
+              const auto& src = int_arg_cols[spec.col_data_idx];
+              const int64_t* svals = src.vals;
+              std::vector<std::vector<platform::Int128>> w_sum(
+                  workers, std::vector<platform::Int128>(num_slots, 0));
+              std::vector<std::vector<int64_t>> w_cnt(
+                  workers, std::vector<int64_t>(num_slots, 0));
+              RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
+                const size_t begin = n * worker / workers;
+                const size_t end = n * (worker + 1) / workers;
+                platform::Int128* sum = w_sum[worker].data();
+                int64_t* cnt = w_cnt[worker].data();
                 for (size_t r = begin; r < end; ++r) {
                   if (src.IsNull(r)) continue;
                   const size_t slot =
@@ -1108,43 +1433,43 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
                           ? null_slot
                           : static_cast<size_t>(
                                 static_cast<uint64_t>(pvals[r]) - base_k);
-                  sum[slot] += svals[r];
+                  sum[slot] += static_cast<platform::Int128>(svals[r]);
                   ++cnt[slot];
                 }
-              }
-            }));
-            std::vector<double> slot_val(num_slots, 0.0);
-            std::vector<uint8_t> slot_null(num_slots, 1);
-            const bool is_avg = (spec.prefix_op == PrefixOp::kAvg);
-            bool any_slot_null = false;
-            for (size_t s = 0; s < num_slots; ++s) {
-              double tot = 0.0;
-              int64_t cnt = 0;
-              for (size_t wk = 0; wk < workers; ++wk) {
-                tot += w_sum[wk][s];
-                cnt += w_cnt[wk][s];
-              }
-              if (cnt > 0) {
-                slot_val[s] = is_avg ? (tot / static_cast<double>(cnt)) : tot;
-                slot_null[s] = 0;
-              } else {
-                any_slot_null = true;
-              }
-            }
-            double* dst = out_doubles[w].data();
-            uint8_t* dst_null = out_nulls[w].data();
-            std::atomic<bool> emitted_null{false};
-            RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
-              const size_t begin = n * worker / workers;
-              const size_t end = n * (worker + 1) / workers;
-              bool local_null = false;
-              if (!part_col.any_null && !any_slot_null) {
-                for (size_t r = begin; r < end; ++r) {
-                  const auto slot = static_cast<size_t>(
-                      static_cast<uint64_t>(pvals[r]) - base_k);
-                  dst[r] = slot_val[slot];
+              }));
+              const bool is_avg = (spec.prefix_op == PrefixOp::kAvg);
+              std::vector<double> slot_dbl(num_slots, 0.0);
+              std::vector<int64_t> slot_i64(num_slots, 0);
+              std::vector<uint8_t> slot_null(num_slots, 1);
+              for (size_t s = 0; s < num_slots; ++s) {
+                platform::Int128 tot = 0;
+                int64_t cnt = 0;
+                for (size_t wk = 0; wk < workers; ++wk) {
+                  tot += w_sum[wk][s];
+                  cnt += w_cnt[wk][s];
                 }
-              } else {
+                if (cnt > 0) {
+                  if (is_avg) {
+                    slot_dbl[s] = FinalizeWindowInt128Avg(tot, cnt);
+                  } else {
+                    if (tot < static_cast<platform::Int128>(
+                                  std::numeric_limits<int64_t>::min()) ||
+                        tot > static_cast<platform::Int128>(
+                                  std::numeric_limits<int64_t>::max())) {
+                      return StatusError(StatusCode::kIsInfinity,
+                                         "integer overflow in " + spec.fn_name);
+                    }
+                    slot_i64[s] = static_cast<int64_t>(tot);
+                  }
+                  slot_null[s] = 0;
+                }
+              }
+              uint8_t* dst_null = out_nulls[w].data();
+              std::atomic<bool> emitted_null{false};
+              RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
+                const size_t begin = n * worker / workers;
+                const size_t end = n * (worker + 1) / workers;
+                bool local_null = false;
                 for (size_t r = begin; r < end; ++r) {
                   const size_t slot =
                       part_col.IsNull(r)
@@ -1154,102 +1479,26 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
                   if (slot_null[slot]) {
                     dst_null[r] = 1;
                     local_null = true;
+                  } else if (is_avg) {
+                    out_doubles[w][r] = slot_dbl[slot];
                   } else {
-                    dst[r] = slot_val[slot];
+                    out_ints[w][r] = slot_i64[slot];
                   }
                 }
-              }
-              if (local_null) {
-                emitted_null.store(true, std::memory_order_relaxed);
-              }
-            }));
-            if (emitted_null.load(std::memory_order_relaxed)) {
-              win_any_null[w] = 1;
-            }
-          } else {
-            const auto& src = int_arg_cols[spec.col_data_idx];
-            const int64_t* svals = src.vals;
-            std::vector<std::vector<platform::Int128>> w_sum(
-                workers, std::vector<platform::Int128>(num_slots, 0));
-            std::vector<std::vector<int64_t>> w_cnt(
-                workers, std::vector<int64_t>(num_slots, 0));
-            RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
-              const size_t begin = n * worker / workers;
-              const size_t end = n * (worker + 1) / workers;
-              platform::Int128* sum = w_sum[worker].data();
-              int64_t* cnt = w_cnt[worker].data();
-              for (size_t r = begin; r < end; ++r) {
-                if (src.IsNull(r)) continue;
-                const size_t slot =
-                    part_col.IsNull(r)
-                        ? null_slot
-                        : static_cast<size_t>(static_cast<uint64_t>(pvals[r]) -
-                                              base_k);
-                sum[slot] += static_cast<platform::Int128>(svals[r]);
-                ++cnt[slot];
-              }
-            }));
-            const bool is_avg = (spec.prefix_op == PrefixOp::kAvg);
-            std::vector<double> slot_dbl(num_slots, 0.0);
-            std::vector<int64_t> slot_i64(num_slots, 0);
-            std::vector<uint8_t> slot_null(num_slots, 1);
-            for (size_t s = 0; s < num_slots; ++s) {
-              platform::Int128 tot = 0;
-              int64_t cnt = 0;
-              for (size_t wk = 0; wk < workers; ++wk) {
-                tot += w_sum[wk][s];
-                cnt += w_cnt[wk][s];
-              }
-              if (cnt > 0) {
-                if (is_avg) {
-                  slot_dbl[s] =
-                      static_cast<double>(tot) / static_cast<double>(cnt);
-                } else {
-                  if (tot < static_cast<platform::Int128>(
-                                std::numeric_limits<int64_t>::min()) ||
-                      tot > static_cast<platform::Int128>(
-                                std::numeric_limits<int64_t>::max())) {
-                    return StatusError(StatusCode::kIsInfinity,
-                                       "integer overflow in " + spec.fn_name);
-                  }
-                  slot_i64[s] = static_cast<int64_t>(tot);
+                if (local_null) {
+                  emitted_null.store(true, std::memory_order_relaxed);
                 }
-                slot_null[s] = 0;
+              }));
+              if (emitted_null.load(std::memory_order_relaxed)) {
+                win_any_null[w] = 1;
               }
             }
-            uint8_t* dst_null = out_nulls[w].data();
-            std::atomic<bool> emitted_null{false};
-            RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
-              const size_t begin = n * worker / workers;
-              const size_t end = n * (worker + 1) / workers;
-              bool local_null = false;
-              for (size_t r = begin; r < end; ++r) {
-                const size_t slot =
-                    part_col.IsNull(r)
-                        ? null_slot
-                        : static_cast<size_t>(static_cast<uint64_t>(pvals[r]) -
-                                              base_k);
-                if (slot_null[slot]) {
-                  dst_null[r] = 1;
-                  local_null = true;
-                } else if (is_avg) {
-                  out_doubles[w][r] = slot_dbl[slot];
-                } else {
-                  out_ints[w][r] = slot_i64[slot];
-                }
-              }
-              if (local_null) {
-                emitted_null.store(true, std::memory_order_relaxed);
-              }
-            }));
-            if (emitted_null.load(std::memory_order_relaxed)) {
-              win_any_null[w] = 1;
-            }
+            // Mark the dense path as done only inside the span guard above: a
+            // partition-key span over the dense-array cap must still run the
+            // bucket fallback below instead of emitting zero-initialized
+            // output.
+            done_dense_part_agg = true;
           }
-          // Mark the dense path as done only inside the span guard above: a
-          // partition-key span over the dense-array cap must still run the
-          // bucket fallback below instead of emitting zero-initialized output.
-          done_dense_part_agg = true;
         }
       }
     }
@@ -1266,11 +1515,22 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
     };
     const auto run_partitioned_buckets = [&]<size_t kBuckets>() -> Status {
       const size_t scatter_workers =
-          n < 8192 ? 1 : ParallelWorkerCount(n / 4096);
-      std::vector<std::array<std::vector<FlatBucketItem>, kBuckets>>
-          worker_buckets(scatter_workers);
+          n < 2048 ? 1 : ParallelWorkerCount(n / 1024);
       const size_t approx =
           std::max<size_t>(4, ((n / scatter_workers) / kBuckets) + 4);
+      const size_t bucket_vec_items =
+          std::max(n, scatter_workers * kBuckets * approx);
+      size_t scatter_bytes = 0;
+      if (!CheckedMulBytes(bucket_vec_items, sizeof(FlatBucketItem),
+                           &scatter_bytes)) {
+        return StatusError(
+            StatusCode::kMemoryLimitExceeded,
+            "window bucket scatter exceeded query memory budget");
+      }
+      RETURN_IF_FAIL(TryChargeWindowBytes(&working_charge, scatter_bytes,
+                                          "window bucket scatter"));
+      std::vector<std::array<std::vector<FlatBucketItem>, kBuckets>>
+          worker_buckets(scatter_workers);
       for (auto& wb : worker_buckets) {
         for (auto& vec : wb) {
           vec.reserve(approx);
@@ -1285,9 +1545,9 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
           if (!has_order) {
             for (size_t r = begin; r < end; ++r) {
               const int64_t pk = pvals[r];
-              const size_t b = static_cast<size_t>(SplitMix64Window(
-                                   static_cast<uint64_t>(pk))) &
-                               (kBuckets - 1);
+              const size_t b =
+                  static_cast<size_t>(SplitMix64(static_cast<uint64_t>(pk))) &
+                  (kBuckets - 1);
               wb[b].push_back(FlatBucketItem{.part_key = pk,
                                              .ord_key = 0,
                                              .row = static_cast<uint32_t>(r),
@@ -1297,9 +1557,9 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
             const double* ovals = ord_dbl_col.vals;
             for (size_t r = begin; r < end; ++r) {
               const int64_t pk = pvals[r];
-              const size_t b = static_cast<size_t>(SplitMix64Window(
-                                   static_cast<uint64_t>(pk))) &
-                               (kBuckets - 1);
+              const size_t b =
+                  static_cast<size_t>(SplitMix64(static_cast<uint64_t>(pk))) &
+                  (kBuckets - 1);
               wb[b].push_back(FlatBucketItem{
                   .part_key = pk,
                   .ord_key = EncodeDoubleOrderKey(ovals[r], ord_asc),
@@ -1310,9 +1570,9 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
             const int64_t* ovals = ord_int_col.vals;
             for (size_t r = begin; r < end; ++r) {
               const int64_t pk = pvals[r];
-              const size_t b = static_cast<size_t>(SplitMix64Window(
-                                   static_cast<uint64_t>(pk))) &
-                               (kBuckets - 1);
+              const size_t b =
+                  static_cast<size_t>(SplitMix64(static_cast<uint64_t>(pk))) &
+                  (kBuckets - 1);
               wb[b].push_back(FlatBucketItem{
                   .part_key = pk,
                   .ord_key = EncodeSignedIntOrderKey(ovals[r], ord_asc),
@@ -1331,7 +1591,7 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
           } else {
             item.part_key = part_col.vals[r];
             b = static_cast<size_t>(
-                    SplitMix64Window(static_cast<uint64_t>(item.part_key))) &
+                    SplitMix64(static_cast<uint64_t>(item.part_key))) &
                 (kBuckets - 1);
           }
           fill_ord(item.row, &item.ord_key, &item.flags);
@@ -1339,11 +1599,38 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
         }
       }));
 
-      std::atomic<size_t> next_bucket{0};
-      const size_t eval_workers = ParallelWorkerCount(kBuckets);
+      alignas(64) std::atomic<size_t> next_bucket{0};
+      const size_t eval_workers =
+          n < 1024 ? 1
+                   : ParallelWorkerCount(std::min<size_t>(
+                         kBuckets, std::max<size_t>(2, n / 1024)));
+      std::array<size_t, kBuckets> b_sizes{};
+      for (size_t bi = 0; bi < kBuckets; ++bi) {
+        size_t sum_b = 0;
+        for (size_t wi = 0; wi < scatter_workers; ++wi) {
+          sum_b += worker_buckets[wi][bi].size();
+        }
+        b_sizes[bi] = sum_b;
+      }
+      const size_t top_k = std::min<size_t>(eval_workers, kBuckets);
+      std::partial_sort(b_sizes.begin(),
+                        b_sizes.begin() + static_cast<std::ptrdiff_t>(top_k),
+                        b_sizes.end(), std::greater<size_t>{});
+      size_t top_eval_items = 0;
+      for (size_t ti = 0; ti < top_k; ++ti) {
+        top_eval_items += b_sizes[ti];
+      }
+      size_t eval_scratch_bytes = 0;
+      if (!CheckedMulBytes(top_eval_items, sizeof(FlatBucketItem),
+                           &eval_scratch_bytes)) {
+        return StatusError(StatusCode::kMemoryLimitExceeded,
+                           "window bucket eval exceeded query memory budget");
+      }
+      RETURN_IF_FAIL(TryChargeWindowBytes(&working_charge, eval_scratch_bytes,
+                                          "window bucket eval"));
       std::vector<std::vector<uint8_t>> worker_null(
           eval_workers, std::vector<uint8_t>(win_count, 0));
-      std::atomic<bool> eval_timed_out{false};
+      alignas(64) std::atomic<bool> eval_timed_out{false};
       const int64_t eval_deadline_ns = Transaction::ThreadStatementDeadlineNs();
       RETURN_IF_FAIL(RunParallelTasks(eval_workers, [&](size_t worker) {
         Transaction::ScopedThreadStatementDeadline deadline_guard(
@@ -1392,6 +1679,10 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
                 ++end;
               }
               if (!eval_partition(bdata, pos, end, slot_null, local_ovf)) {
+                if (local_ovf >= win_count) {
+                  eval_timed_out.store(true, std::memory_order_relaxed);
+                  return;
+                }
                 size_t cur = overflow_win.load(std::memory_order_relaxed);
                 while (local_ovf < cur &&
                        !overflow_win.compare_exchange_weak(
@@ -1411,6 +1702,10 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
                 ++end;
               }
               if (!eval_partition(bdata, pos, end, slot_null, local_ovf)) {
+                if (local_ovf >= win_count) {
+                  eval_timed_out.store(true, std::memory_order_relaxed);
+                  return;
+                }
                 size_t cur = overflow_win.load(std::memory_order_relaxed);
                 while (local_ovf < cur &&
                        !overflow_win.compare_exchange_weak(
@@ -1438,6 +1733,7 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
           }
         }
       }
+      working_charge.Release(scatter_bytes + eval_scratch_bytes);
       return Status::kSuccess;
     };
     if (!done_dense_part_agg) {
@@ -1448,6 +1744,13 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
       }
     }
   }
+
+  part_col = FlatNumericColumn<int64_t>{};
+  ord_int_col = FlatNumericColumn<int64_t>{};
+  ord_dbl_col = FlatNumericColumn<double>{};
+  int_arg_cols.clear();
+  dbl_arg_cols.clear();
+  working_charge.ReleaseAll();
 
   const size_t kept_width = kept_slots.size();
   std::vector<Column> extended_columns;
@@ -1527,7 +1830,7 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
           }
         }
       },
-      &out));
+      &out, &output_charge));
   return std::optional<Relation>{std::move(out)};
 }
 
@@ -1586,7 +1889,8 @@ struct FlatStringColumn {
   std::vector<std::string_view> owned_vals;
   std::vector<uint8_t> owned_nulls;
 
-  Status Load(const ColumnarTable& table, size_t slot, size_t n) {
+  Status Load(const ColumnarTable& table, size_t slot, size_t n,
+              QueryMemoryCharge* charge = nullptr) {
     if (n > 0 && table.chunks.size() == 1 &&
         slot < table.chunks[0].columns.size() && table.chunks[0].rows == n) {
       const ColumnarColumn& c = table.chunks[0].columns[slot];
@@ -1602,7 +1906,6 @@ struct FlatStringColumn {
       }
     }
 
-    owned_vals.resize(n);
     bool may_have_null = false;
     for (const ColumnarChunk& ch : table.chunks) {
       if (ch.rows == 0) {
@@ -1617,6 +1920,24 @@ struct FlatStringColumn {
         break;
       }
     }
+    size_t val_bytes = 0;
+    size_t null_bytes = 0;
+    if (!CheckedMulBytes(n, sizeof(std::string_view), &val_bytes)) {
+      return StatusError(
+          StatusCode::kMemoryLimitExceeded,
+          "window string column buffer exceeded query memory budget");
+    }
+    if (may_have_null) {
+      null_bytes = n * sizeof(uint8_t);
+    }
+    if (val_bytes > std::numeric_limits<size_t>::max() - null_bytes) {
+      return StatusError(
+          StatusCode::kMemoryLimitExceeded,
+          "window string column buffer exceeded query memory budget");
+    }
+    RETURN_IF_FAIL(TryChargeWindowBytes(charge, val_bytes + null_bytes,
+                                        "window string column buffer"));
+    owned_vals.resize(n);
     if (may_have_null) {
       owned_nulls.assign(n, 0);
     }
@@ -1629,9 +1950,10 @@ struct FlatStringColumn {
     }
 
     std::atomic<bool> saw_null{false};
-    const size_t workers = (table.chunks.size() < 4 || n < 16384)
-                               ? 1
-                               : ParallelWorkerCount(table.chunks.size());
+    const size_t workers =
+        (table.chunks.size() < 4 || n < 2048)
+            ? 1
+            : ParallelWorkerCount(std::min(table.chunks.size(), n / 1024));
     RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
       bool local_null = false;
       for (size_t ci = worker; ci < table.chunks.size(); ci += workers) {
@@ -1685,6 +2007,9 @@ struct FlatStringColumn {
     any_null = saw_null.load(std::memory_order_relaxed);
     if (!any_null) {
       std::vector<uint8_t>().swap(owned_nulls);
+      if (charge != nullptr && null_bytes > 0) {
+        charge->Release(null_bytes);
+      }
       nulls = nullptr;
     } else {
       nulls = owned_nulls.data();
@@ -2008,6 +2333,9 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
     }
   }
 
+  QueryMemoryCharge working_charge;
+  QueryMemoryCharge output_charge;
+
   std::vector<FlatNumericColumn<int64_t>> int_cols;
   int_cols.reserve(cols.size());
   std::vector<FlatNumericColumn<double>> dbl_cols;
@@ -2018,15 +2346,15 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
     if (c.type == ValueType::kInt64 || c.type == ValueType::kDate) {
       c.typed_idx = int_cols.size();
       int_cols.emplace_back();
-      RETURN_IF_FAIL(int_cols.back().Load(table, c.slot, n));
+      RETURN_IF_FAIL(int_cols.back().Load(table, c.slot, n, &working_charge));
     } else if (c.type == ValueType::kDouble) {
       c.typed_idx = dbl_cols.size();
       dbl_cols.emplace_back();
-      RETURN_IF_FAIL(dbl_cols.back().Load(table, c.slot, n));
+      RETURN_IF_FAIL(dbl_cols.back().Load(table, c.slot, n, &working_charge));
     } else if (c.type == ValueType::kVarChar) {
       c.typed_idx = str_cols.size();
       str_cols.emplace_back();
-      RETURN_IF_FAIL(str_cols.back().Load(table, c.slot, n));
+      RETURN_IF_FAIL(str_cols.back().Load(table, c.slot, n, &working_charge));
     }
   }
 
@@ -2034,13 +2362,42 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
   std::vector<std::vector<double>> out_doubles(win_count);
   std::vector<std::vector<uint8_t>> out_nulls(win_count);
   std::vector<uint8_t> win_any_null(win_count, 0);
+  std::vector<uint8_t> win_nullable(win_count, 0);
+  for (const WindowGroup& grp : groups) {
+    for (const MultiWinSpec& sp : grp.specs) {
+      const bool may_emit_null = sp.kind == MultiWinSpec::Kind::kLag ||
+                                 sp.kind == MultiWinSpec::Kind::kLead ||
+                                 (sp.kind == MultiWinSpec::Kind::kPrefix &&
+                                  sp.prefix_op != PrefixOp::kCount);
+      if (may_emit_null) {
+        win_nullable[sp.win_idx] = 1;
+      }
+    }
+  }
+  size_t win_out_bytes = 0;
+  for (size_t w = 0; w < win_count; ++w) {
+    const size_t val_sz =
+        (out_types[w] == ValueType::kDouble) ? sizeof(double) : sizeof(int64_t);
+    size_t per_win_bytes = 0;
+    if (!CheckedMulBytes(n, val_sz + (win_nullable[w] != 0 ? 1 : 0),
+                         &per_win_bytes) ||
+        per_win_bytes > std::numeric_limits<size_t>::max() - win_out_bytes) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "columnar window output exceeded query memory budget");
+    }
+    win_out_bytes += per_win_bytes;
+  }
+  RETURN_IF_FAIL(TryChargeWindowBytes(&output_charge, win_out_bytes,
+                                      "columnar window output buffers"));
   for (size_t w = 0; w < win_count; ++w) {
     if (out_types[w] == ValueType::kDouble) {
       out_doubles[w].resize(n);
     } else {
       out_ints[w].resize(n);
     }
-    out_nulls[w].assign(n, 0);
+    if (win_nullable[w] != 0) {
+      out_nulls[w].assign(n, 0);
+    }
   }
 
   auto col_is_null = [&](size_t col_idx, uint32_t row) noexcept -> bool {
@@ -2101,8 +2458,8 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
       if (c.type == ValueType::kVarChar) {
         const auto& sc = str_cols[c.typed_idx];
         if (!sc.IsNull(r)) {
-          ph = SplitMix64Window(std::hash<std::string_view>{}(sc.vals[r]) ^
-                                0x94d049bb133111ebULL);
+          ph = SplitMix64(std::hash<std::string_view>{}(sc.vals[r]) ^
+                          0x94d049bb133111ebULL);
         }
       } else if (c.type == ValueType::kDouble) {
         const auto& dc = dbl_cols[c.typed_idx];
@@ -2112,16 +2469,16 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
             ph = 0x7ff8000000000001ULL;
           } else {
             const double norm = (d == 0.0) ? 0.0 : d;
-            ph = SplitMix64Window(std::bit_cast<uint64_t>(norm));
+            ph = SplitMix64(std::bit_cast<uint64_t>(norm));
           }
         }
       } else if (c.type != ValueType::kNull) {
         const auto& ic = int_cols[c.typed_idx];
         if (!ic.IsNull(r)) {
-          ph = SplitMix64Window(static_cast<uint64_t>(ic.vals[r]));
+          ph = SplitMix64(static_cast<uint64_t>(ic.vals[r]));
         }
       }
-      h ^= ph + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+      h = HashCombine64(h, ph);
     }
     return h;
   };
@@ -2200,27 +2557,58 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
     });
   };
 
-  const size_t workers = n < 4096 ? 1 : ParallelWorkerCount((n + 2047) / 2048);
+  const size_t workers =
+      n < 1024 ? 1 : ParallelWorkerCount(std::max<size_t>(2, n / 1024));
 
   std::atomic<bool> int_overflowed{false};
 
+  struct HtSlot {
+    uint64_t hash{0};
+    uint32_t rep_row{0};
+    uint32_t part_id{UINT32_MAX};
+  };
+  struct ShardScratch {
+    std::vector<uint32_t> item_row;
+    std::vector<uint32_t> item_part;
+    std::vector<uint32_t> part_counts;
+    std::vector<HtSlot> ht;
+    std::vector<uint32_t> part_offsets;
+    std::vector<uint32_t> part_cursor;
+    std::vector<uint32_t> part_rows;
+    std::vector<int64_t> i64_a;
+    std::vector<int64_t> i64_b;
+    std::vector<platform::Int128> i128_a;
+    std::vector<NeumaierSum> dsum_a;
+    std::vector<double> dbl_a;
+    std::vector<uint8_t> u8_a;
+    std::vector<uint8_t> u8_b;
+  };
+
   for (const WindowGroup& grp : groups) {
     const size_t num_shards =
-        (grp.part_cols.empty() || workers <= 1 || n < 2048) ? 1 : 64;
+        (grp.part_cols.empty() || workers <= 1) ? 1 : (n < 8192 ? 16 : 64);
     const size_t shard_mask = num_shards - 1;
 
     struct ShardItem {
       uint32_t row;
       uint64_t hash;
     };
-    std::vector<std::vector<std::vector<ShardItem>>> worker_shards(
-        workers, std::vector<std::vector<ShardItem>>(num_shards));
+    const size_t src_workers = (num_shards == 1) ? 1 : workers;
+    const size_t shard_items_est =
+        (num_shards == 1) ? n : (n + (src_workers * num_shards * 8));
+    const size_t scratch_bytes_per_row = !grp.part_cols.empty() ? 48 : 20;
+    QueryMemoryCharge grp_charge;
+    RETURN_IF_FAIL(TryChargeWindowArray(&grp_charge, shard_items_est,
+                                        sizeof(ShardItem),
+                                        "window partition shard items"));
+    RETURN_IF_FAIL(TryChargeWindowArray(&grp_charge, n, scratch_bytes_per_row,
+                                        "window shard scratch buffers"));
+    std::vector<std::vector<ShardItem>> worker_shards(src_workers * num_shards);
 
     if (num_shards == 1) {
       // Single shard: row indices stay [0..n-1] without extra hash/scatter if
       // part_cols is empty; otherwise compute hashes cleanly.
-      worker_shards.resize(1);
-      auto& items = worker_shards[0][0];
+      auto& items = worker_shards[0];
       items.resize(n);
       if (grp.part_cols.empty()) {
         for (size_t r = 0; r < n; ++r) {
@@ -2244,56 +2632,55 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
       }
     } else {
       RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t wid) {
+        const size_t base = wid * num_shards;
         const size_t begin = (n * wid) / workers;
         const size_t end = (n * (wid + 1)) / workers;
-        auto& dst = worker_shards[wid];
         const size_t per_shard_est = ((end - begin) / num_shards) + 8;
         for (size_t s = 0; s < num_shards; ++s) {
-          dst[s].reserve(per_shard_est);
+          worker_shards[base + s].reserve(per_shard_est);
         }
         for (size_t r = begin; r < end; ++r) {
           const auto row = static_cast<uint32_t>(r);
           const uint64_t h = part_hash_row(grp.part_cols, row);
-          dst[h & shard_mask].push_back(ShardItem{row, h});
+          worker_shards[base + (h & shard_mask)].push_back(ShardItem{row, h});
         }
       }));
     }
 
-    auto process_shard = [&](size_t s, std::vector<uint8_t>* local_any_null) {
+    auto process_shard = [&](size_t s, ShardScratch& scratch,
+                             std::vector<uint8_t>* local_any_null) {
       size_t shard_rows = 0;
-      for (auto& worker_shard : worker_shards) {
-        shard_rows += worker_shard[s].size();
+      for (size_t wid = 0; wid < src_workers; ++wid) {
+        shard_rows += worker_shards[(wid * num_shards) + s].size();
       }
       if (shard_rows == 0) {
         return;
       }
 
-      std::vector<uint32_t> item_row(shard_rows);
-      std::vector<uint32_t> item_part(shard_rows);
-      std::vector<uint32_t> part_counts;
+      scratch.item_row.resize(shard_rows);
+      scratch.item_part.resize(shard_rows);
+      scratch.part_counts.clear();
+      uint32_t* item_row = scratch.item_row.data();
+      uint32_t* item_part = scratch.item_part.data();
 
       if (grp.part_cols.empty()) {
         // Guaranteed num_shards == 1: all rows belong to partition 0 in row
         // order.
-        const auto& src = worker_shards[0][0];
+        const auto& src = worker_shards[0];
         for (size_t i = 0; i < shard_rows; ++i) {
           item_row[i] = src[i].row;
           item_part[i] = 0;
         }
-        part_counts.push_back(static_cast<uint32_t>(shard_rows));
+        scratch.part_counts.push_back(static_cast<uint32_t>(shard_rows));
+        std::vector<ShardItem>().swap(worker_shards[0]);
       } else {
-        struct HtSlot {
-          uint64_t hash{0};
-          uint32_t rep_row{0};
-          uint32_t part_id{UINT32_MAX};
-        };
         size_t cap = 16;
         while (cap < shard_rows * 2) {
           cap <<= 1;
         }
         const size_t mask = cap - 1;
-        std::vector<HtSlot> ht(cap);
-        part_counts.reserve(std::min<size_t>(shard_rows, 256));
+        scratch.ht.assign(cap, HtSlot{});
+        HtSlot* ht = scratch.ht.data();
 
         auto parts_match = [&](uint32_t a, uint32_t b) noexcept -> bool {
           return std::ranges::all_of(grp.part_cols, [&](size_t pc) {
@@ -2302,18 +2689,19 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
         };
 
         size_t pos = 0;
-        for (auto& worker_shard : worker_shards) {
-          for (const ShardItem& it : worker_shard[s]) {
+        for (size_t wid = 0; wid < src_workers; ++wid) {
+          auto& src = worker_shards[(wid * num_shards) + s];
+          for (const ShardItem& it : src) {
             uint32_t pid = UINT32_MAX;
             size_t slot = static_cast<size_t>(it.hash) & mask;
             while (true) {
               HtSlot& st = ht[slot];
               if (st.part_id == UINT32_MAX) {
-                pid = static_cast<uint32_t>(part_counts.size());
+                pid = static_cast<uint32_t>(scratch.part_counts.size());
                 st.hash = it.hash;
                 st.rep_row = it.row;
                 st.part_id = pid;
-                part_counts.push_back(0);
+                scratch.part_counts.push_back(0);
                 break;
               }
               if (st.hash == it.hash && parts_match(st.rep_row, it.row)) {
@@ -2324,13 +2712,14 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
             }
             item_row[pos] = it.row;
             item_part[pos] = pid;
-            ++part_counts[pid];
+            ++scratch.part_counts[pid];
             ++pos;
           }
+          std::vector<ShardItem>().swap(src);
         }
       }
 
-      const size_t num_parts = part_counts.size();
+      const size_t num_parts = scratch.part_counts.size();
 
       if (grp.all_unsorted_fast) {
         for (const MultiWinSpec& sp : grp.specs) {
@@ -2344,7 +2733,8 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
             continue;
           }
           if (sp.kind == MultiWinSpec::Kind::kRowNumber) {
-            std::vector<int64_t> cursor(num_parts, 0);
+            scratch.i64_a.assign(num_parts, 0);
+            int64_t* cursor = scratch.i64_a.data();
             int64_t* dst = out_ints[w].data();
             for (size_t i = 0; i < shard_rows; ++i) {
               dst[item_row[i]] = ++cursor[item_part[i]];
@@ -2356,10 +2746,11 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
             if (sp.arg_col_idx == SIZE_MAX) {
               for (size_t i = 0; i < shard_rows; ++i) {
                 dst[item_row[i]] =
-                    static_cast<int64_t>(part_counts[item_part[i]]);
+                    static_cast<int64_t>(scratch.part_counts[item_part[i]]);
               }
             } else {
-              std::vector<int64_t> cnts(num_parts, 0);
+              scratch.i64_a.assign(num_parts, 0);
+              int64_t* cnts = scratch.i64_a.data();
               for (size_t i = 0; i < shard_rows; ++i) {
                 if (!col_is_null(sp.arg_col_idx, item_row[i])) {
                   ++cnts[item_part[i]];
@@ -2379,21 +2770,26 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
             uint8_t* dst_null = out_nulls[w].data();
             if (sp.prefix_op == PrefixOp::kSum ||
                 sp.prefix_op == PrefixOp::kAvg) {
-              std::vector<double> sums(num_parts, 0.0);
-              std::vector<int64_t> cnts(num_parts, 0);
+              scratch.dsum_a.assign(num_parts, NeumaierSum{});
+              scratch.i64_a.assign(num_parts, 0);
+              NeumaierSum* sums = scratch.dsum_a.data();
+              int64_t* cnts = scratch.i64_a.data();
               for (size_t i = 0; i < shard_rows; ++i) {
                 const uint32_t r = item_row[i];
                 if (!src.IsNull(r)) {
                   const uint32_t p = item_part[i];
-                  sums[p] += src.vals[r];
+                  sums[p].Add(src.vals[r]);
                   ++cnts[p];
                 }
               }
-              if (sp.prefix_op == PrefixOp::kAvg) {
-                for (size_t p = 0; p < num_parts; ++p) {
-                  if (cnts[p] > 0) {
-                    sums[p] /= static_cast<double>(cnts[p]);
-                  }
+              scratch.dbl_a.resize(num_parts);
+              double* out_vals = scratch.dbl_a.data();
+              const bool is_avg = (sp.prefix_op == PrefixOp::kAvg);
+              for (size_t p = 0; p < num_parts; ++p) {
+                if (cnts[p] > 0) {
+                  out_vals[p] =
+                      is_avg ? (sums[p].Result() / static_cast<double>(cnts[p]))
+                             : sums[p].Result();
                 }
               }
               for (size_t i = 0; i < shard_rows; ++i) {
@@ -2403,14 +2799,17 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
                   dst_null[r] = 1;
                   (*local_any_null)[w] = 1;
                 } else {
-                  dst[r] = sums[p];
+                  dst[r] = out_vals[p];
                 }
               }
             } else {
               const bool is_min = (sp.prefix_op == PrefixOp::kMin);
-              std::vector<double> best(num_parts, 0.0);
-              std::vector<uint8_t> has_best(num_parts, 0);
-              std::vector<uint8_t> best_nan(num_parts, 0);
+              scratch.dbl_a.resize(num_parts);
+              scratch.u8_a.assign(num_parts, 0);
+              scratch.u8_b.assign(num_parts, 0);
+              double* best = scratch.dbl_a.data();
+              uint8_t* has_best = scratch.u8_a.data();
+              uint8_t* best_nan = scratch.u8_b.data();
               for (size_t i = 0; i < shard_rows; ++i) {
                 const uint32_t r = item_row[i];
                 if (src.IsNull(r)) {
@@ -2445,21 +2844,24 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
             const auto& src = int_cols[ac.typed_idx];
             uint8_t* dst_null = out_nulls[w].data();
             if (sp.prefix_op == PrefixOp::kAvg) {
-              std::vector<double> sums(num_parts, 0.0);
-              std::vector<int64_t> cnts(num_parts, 0);
+              scratch.i128_a.assign(num_parts, 0);
+              scratch.i64_a.assign(num_parts, 0);
+              platform::Int128* sums = scratch.i128_a.data();
+              int64_t* cnts = scratch.i64_a.data();
               for (size_t i = 0; i < shard_rows; ++i) {
                 const uint32_t r = item_row[i];
                 if (!src.IsNull(r)) {
                   const uint32_t p = item_part[i];
-                  sums[p] += static_cast<double>(src.vals[r]);
+                  sums[p] += static_cast<platform::Int128>(src.vals[r]);
                   ++cnts[p];
                 }
               }
+              scratch.dbl_a.resize(num_parts);
+              double* out_avgs = scratch.dbl_a.data();
               double* dst = out_doubles[w].data();
-              std::vector<double> avgs(num_parts, 0.0);
               for (size_t p = 0; p < num_parts; ++p) {
                 if (cnts[p] > 0) {
-                  avgs[p] = sums[p] / static_cast<double>(cnts[p]);
+                  out_avgs[p] = FinalizeWindowInt128Avg(sums[p], cnts[p]);
                 }
               }
               for (size_t i = 0; i < shard_rows; ++i) {
@@ -2469,12 +2871,14 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
                   dst_null[r] = 1;
                   (*local_any_null)[w] = 1;
                 } else {
-                  dst[r] = avgs[p];
+                  dst[r] = out_avgs[p];
                 }
               }
             } else if (sp.prefix_op == PrefixOp::kSum) {
-              std::vector<int64_t> sums(num_parts, 0);
-              std::vector<int64_t> cnts(num_parts, 0);
+              scratch.i64_a.assign(num_parts, 0);
+              scratch.i64_b.assign(num_parts, 0);
+              int64_t* sums = scratch.i64_a.data();
+              int64_t* cnts = scratch.i64_b.data();
               for (size_t i = 0; i < shard_rows; ++i) {
                 const uint32_t r = item_row[i];
                 if (!src.IsNull(r)) {
@@ -2499,8 +2903,10 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
               }
             } else {
               const bool is_min = (sp.prefix_op == PrefixOp::kMin);
-              std::vector<int64_t> best(num_parts, 0);
-              std::vector<uint8_t> has_best(num_parts, 0);
+              scratch.i64_a.resize(num_parts);
+              scratch.u8_a.assign(num_parts, 0);
+              int64_t* best = scratch.i64_a.data();
+              uint8_t* has_best = scratch.u8_a.data();
               for (size_t i = 0; i < shard_rows; ++i) {
                 const uint32_t r = item_row[i];
                 if (src.IsNull(r)) {
@@ -2532,14 +2938,19 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
       }
 
       // Case 2B: Build CSR partition arrays and sort per partition if needed.
-      std::vector<size_t> part_offsets(num_parts + 1, 0);
+      scratch.part_offsets.resize(num_parts + 1);
+      scratch.part_offsets[0] = 0;
       for (size_t p = 0; p < num_parts; ++p) {
-        part_offsets[p + 1] = part_offsets[p] + part_counts[p];
+        scratch.part_offsets[p + 1] =
+            scratch.part_offsets[p] + scratch.part_counts[p];
       }
-      std::vector<size_t> cursor = part_offsets;
-      std::vector<uint32_t> part_rows(shard_rows);
+      scratch.part_cursor.assign(scratch.part_offsets.begin(),
+                                 scratch.part_offsets.end());
+      scratch.part_rows.resize(shard_rows);
+      uint32_t* part_cursor = scratch.part_cursor.data();
+      uint32_t* part_rows_ptr = scratch.part_rows.data();
       for (size_t i = 0; i < shard_rows; ++i) {
-        part_rows[cursor[item_part[i]]++] = item_row[i];
+        part_rows_ptr[part_cursor[item_part[i]]++] = item_row[i];
       }
 
       const bool has_order = !grp.order_terms.empty();
@@ -2554,16 +2965,17 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
       };
 
       for (size_t p = 0; p < num_parts; ++p) {
-        const size_t p_begin = part_offsets[p];
-        const size_t p_end = part_offsets[p + 1];
+        const size_t p_begin = scratch.part_offsets[p];
+        const size_t p_end = scratch.part_offsets[p + 1];
         const size_t m = p_end - p_begin;
         if (m == 0) {
           continue;
         }
         if (has_order && m > 1) {
-          std::sort(part_rows.begin() + static_cast<std::ptrdiff_t>(p_begin),
-                    part_rows.begin() + static_cast<std::ptrdiff_t>(p_end),
-                    row_before);
+          std::sort(
+              scratch.part_rows.begin() + static_cast<std::ptrdiff_t>(p_begin),
+              scratch.part_rows.begin() + static_cast<std::ptrdiff_t>(p_end),
+              row_before);
         }
 
         for (const MultiWinSpec& sp : grp.specs) {
@@ -2571,7 +2983,12 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
           if (sp.kind == MultiWinSpec::Kind::kRowNumber) {
             int64_t* dst = out_ints[w].data();
             for (size_t k = 0; k < m; ++k) {
-              dst[part_rows[p_begin + k]] = static_cast<int64_t>(k) + 1;
+              if ((k & 4095U) == 0 &&
+                  Transaction::CheckThreadStatementTimeout() !=
+                      Status::kSuccess) {
+                return;
+              }
+              dst[part_rows_ptr[p_begin + k]] = static_cast<int64_t>(k) + 1;
             }
             continue;
           }
@@ -2580,10 +2997,15 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
             int64_t* dst = out_ints[w].data();
             const bool dense = (sp.kind == MultiWinSpec::Kind::kDenseRank);
             int64_t rank = 1;
-            dst[part_rows[p_begin]] = 1;
+            dst[part_rows_ptr[p_begin]] = 1;
             for (size_t k = 1; k < m; ++k) {
-              const uint32_t prev = part_rows[p_begin + k - 1];
-              const uint32_t cur = part_rows[p_begin + k];
+              if ((k & 4095U) == 0 &&
+                  Transaction::CheckThreadStatementTimeout() !=
+                      Status::kSuccess) {
+                return;
+              }
+              const uint32_t prev = part_rows_ptr[p_begin + k - 1];
+              const uint32_t cur = part_rows_ptr[p_begin + k];
               if (has_order && !ord_peers_equal(grp.order_terms, prev, cur)) {
                 rank = dense ? (rank + 1) : (static_cast<int64_t>(k) + 1);
               }
@@ -2601,7 +3023,12 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
               int64_t* dst = out_ints[w].data();
               const int64_t cval = sp.lag_const_int;
               for (size_t k = 0; k < m; ++k) {
-                const uint32_t cur = part_rows[p_begin + k];
+                if ((k & 4095U) == 0 &&
+                    Transaction::CheckThreadStatementTimeout() !=
+                        Status::kSuccess) {
+                  return;
+                }
+                const uint32_t cur = part_rows_ptr[p_begin + k];
                 const bool in_bounds = is_lag ? (k >= off) : (off < m - k);
                 if (!in_bounds) {
                   dst_null[cur] = 1;
@@ -2614,7 +3041,12 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
               const auto& src = dbl_cols[cols[sp.arg_col_idx].typed_idx];
               double* dst = out_doubles[w].data();
               for (size_t k = 0; k < m; ++k) {
-                const uint32_t cur = part_rows[p_begin + k];
+                if ((k & 4095U) == 0 &&
+                    Transaction::CheckThreadStatementTimeout() !=
+                        Status::kSuccess) {
+                  return;
+                }
+                const uint32_t cur = part_rows_ptr[p_begin + k];
                 const bool in_bounds = is_lag ? (k >= off) : (off < m - k);
                 if (!in_bounds) {
                   dst_null[cur] = 1;
@@ -2622,7 +3054,7 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
                 } else {
                   const size_t tk = is_lag ? (k - static_cast<size_t>(off))
                                            : (k + static_cast<size_t>(off));
-                  const uint32_t src_row = part_rows[p_begin + tk];
+                  const uint32_t src_row = part_rows_ptr[p_begin + tk];
                   if (src.IsNull(src_row)) {
                     dst_null[cur] = 1;
                     (*local_any_null)[w] = 1;
@@ -2635,7 +3067,12 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
               const auto& src = int_cols[cols[sp.arg_col_idx].typed_idx];
               int64_t* dst = out_ints[w].data();
               for (size_t k = 0; k < m; ++k) {
-                const uint32_t cur = part_rows[p_begin + k];
+                if ((k & 4095U) == 0 &&
+                    Transaction::CheckThreadStatementTimeout() !=
+                        Status::kSuccess) {
+                  return;
+                }
+                const uint32_t cur = part_rows_ptr[p_begin + k];
                 const bool in_bounds = is_lag ? (k >= off) : (off < m - k);
                 if (!in_bounds) {
                   dst_null[cur] = 1;
@@ -2643,7 +3080,7 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
                 } else {
                   const size_t tk = is_lag ? (k - static_cast<size_t>(off))
                                            : (k + static_cast<size_t>(off));
-                  const uint32_t src_row = part_rows[p_begin + tk];
+                  const uint32_t src_row = part_rows_ptr[p_begin + tk];
                   if (src.IsNull(src_row)) {
                     dst_null[cur] = 1;
                     (*local_any_null)[w] = 1;
@@ -2656,26 +3093,46 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
             continue;
           }
 
-          uint8_t* dst_null = out_nulls[w].data();
+          uint8_t* dst_null =
+              win_nullable[w] != 0 ? out_nulls[w].data() : nullptr;
           const PrefixFrameMode eff_mode =
               (!has_order && sp.frame_mode == PrefixFrameMode::kPeer)
                   ? PrefixFrameMode::kWholePartition
                   : sp.frame_mode;
+          bool timed_out = false;
           auto run_prefix = [&](auto&& advance, auto&& emit_row) -> bool {
             if (eff_mode == PrefixFrameMode::kWholePartition) {
               for (size_t k = 0; k < m; ++k) {
-                if (!advance(part_rows[p_begin + k])) {
+                if ((k & 4095U) == 0 &&
+                    Transaction::CheckThreadStatementTimeout() !=
+                        Status::kSuccess) {
+                  timed_out = true;
+                  return false;
+                }
+                if (!advance(part_rows_ptr[p_begin + k])) {
                   return false;
                 }
               }
               for (size_t k = 0; k < m; ++k) {
-                emit_row(part_rows[p_begin + k]);
+                if ((k & 4095U) == 0 &&
+                    Transaction::CheckThreadStatementTimeout() !=
+                        Status::kSuccess) {
+                  timed_out = true;
+                  return false;
+                }
+                emit_row(part_rows_ptr[p_begin + k]);
               }
               return true;
             }
             if (eff_mode == PrefixFrameMode::kRows) {
               for (size_t k = 0; k < m; ++k) {
-                const uint32_t row = part_rows[p_begin + k];
+                if ((k & 4095U) == 0 &&
+                    Transaction::CheckThreadStatementTimeout() !=
+                        Status::kSuccess) {
+                  timed_out = true;
+                  return false;
+                }
+                const uint32_t row = part_rows_ptr[p_begin + k];
                 if (!advance(row)) {
                   return false;
                 }
@@ -2685,20 +3142,38 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
             }
             size_t k = 0;
             while (k < m) {
-              const uint32_t cur = part_rows[p_begin + k];
+              if ((k & 4095U) == 0 &&
+                  Transaction::CheckThreadStatementTimeout() !=
+                      Status::kSuccess) {
+                timed_out = true;
+                return false;
+              }
+              const uint32_t cur = part_rows_ptr[p_begin + k];
               size_t end = k;
               while (end + 1 < m &&
                      ord_peers_equal(grp.order_terms, cur,
-                                     part_rows[p_begin + end + 1])) {
+                                     part_rows_ptr[p_begin + end + 1])) {
                 ++end;
               }
               for (size_t q = k; q <= end; ++q) {
-                if (!advance(part_rows[p_begin + q])) {
+                if ((q & 4095U) == 0 &&
+                    Transaction::CheckThreadStatementTimeout() !=
+                        Status::kSuccess) {
+                  timed_out = true;
+                  return false;
+                }
+                if (!advance(part_rows_ptr[p_begin + q])) {
                   return false;
                 }
               }
               for (size_t q = k; q <= end; ++q) {
-                emit_row(part_rows[p_begin + q]);
+                if ((q & 4095U) == 0 &&
+                    Transaction::CheckThreadStatementTimeout() !=
+                        Status::kSuccess) {
+                  timed_out = true;
+                  return false;
+                }
+                emit_row(part_rows_ptr[p_begin + q]);
               }
               k = end + 1;
             }
@@ -2709,142 +3184,50 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
             int64_t count = 0;
             int64_t* dst = out_ints[w].data();
             if (sp.arg_col_idx == SIZE_MAX) {
-              run_prefix(
-                  [&](uint32_t /*r*/) {
-                    ++count;
-                    return true;
-                  },
-                  [&](uint32_t r) { dst[r] = count; });
-            } else {
-              const size_t aci = sp.arg_col_idx;
-              run_prefix(
-                  [&](uint32_t r) {
-                    if (!col_is_null(aci, r)) {
-                      ++count;
-                    }
-                    return true;
-                  },
-                  [&](uint32_t r) { dst[r] = count; });
-            }
-          } else if (cols[sp.arg_col_idx].type == ValueType::kDouble) {
-            const auto& src = dbl_cols[cols[sp.arg_col_idx].typed_idx];
-            double* dst = out_doubles[w].data();
-            if (sp.prefix_op == PrefixOp::kSum ||
-                sp.prefix_op == PrefixOp::kAvg) {
-              double total = 0.0;
-              int64_t count = 0;
-              run_prefix(
-                  [&](uint32_t r) {
-                    if (!src.IsNull(r)) {
-                      total += src.vals[r];
-                      ++count;
-                    }
-                    return true;
-                  },
-                  [&](uint32_t r) {
-                    if (count == 0) {
-                      dst_null[r] = 1;
-                      (*local_any_null)[w] = 1;
-                    } else {
-                      dst[r] = sp.prefix_op == PrefixOp::kAvg
-                                   ? (total / static_cast<double>(count))
-                                   : total;
-                    }
-                  });
-            } else {
-              bool has_best = false;
-              double best = 0.0;
-              bool best_nan = false;
-              const bool is_min = (sp.prefix_op == PrefixOp::kMin);
-              run_prefix(
-                  [&](uint32_t r) {
-                    if (!src.IsNull(r)) {
-                      const double cur = src.vals[r];
-                      const bool cur_nan = std::isnan(cur);
-                      if (!has_best) {
-                        has_best = true;
-                        best = cur;
-                        best_nan = cur_nan;
-                      } else if (!best_nan &&
-                                 (cur_nan ||
-                                  (is_min ? (cur < best) : (cur > best)))) {
-                        best = cur;
-                        best_nan = cur_nan;
-                      }
-                    }
-                    return true;
-                  },
-                  [&](uint32_t r) {
-                    if (!has_best) {
-                      dst_null[r] = 1;
-                      (*local_any_null)[w] = 1;
-                    } else {
-                      dst[r] = best;
-                    }
-                  });
-            }
-          } else {
-            const auto& src = int_cols[cols[sp.arg_col_idx].typed_idx];
-            if (sp.prefix_op == PrefixOp::kSum ||
-                sp.prefix_op == PrefixOp::kAvg) {
-              int64_t total = 0;
-              double avg_total = 0.0;
-              int64_t count = 0;
-              const bool is_avg = (sp.prefix_op == PrefixOp::kAvg);
-              const bool ok = run_prefix(
-                  [&](uint32_t r) {
-                    if (!src.IsNull(r)) {
-                      if (is_avg) {
-                        avg_total += static_cast<double>(src.vals[r]);
-                      } else if (__builtin_add_overflow(total, src.vals[r],
-                                                        &total)) {
-                        int_overflowed.store(true, std::memory_order_relaxed);
-                        return false;
-                      }
-                      ++count;
-                    }
-                    return true;
-                  },
-                  [&](uint32_t r) {
-                    if (count == 0) {
-                      dst_null[r] = 1;
-                      (*local_any_null)[w] = 1;
-                    } else if (is_avg) {
-                      out_doubles[w][r] =
-                          avg_total / static_cast<double>(count);
-                    } else {
-                      out_ints[w][r] = total;
-                    }
-                  });
-              if (!ok) {
+              if (!run_prefix(
+                      [&](uint32_t /*r*/) {
+                        ++count;
+                        return true;
+                      },
+                      [&](uint32_t r) { dst[r] = count; })) {
                 return;
               }
             } else {
-              int64_t* dst = out_ints[w].data();
-              bool has_best = false;
-              int64_t best = 0;
-              const bool is_min = (sp.prefix_op == PrefixOp::kMin);
-              run_prefix(
-                  [&](uint32_t r) {
-                    if (!src.IsNull(r)) {
-                      const int64_t cur = src.vals[r];
-                      if (!has_best) {
-                        has_best = true;
-                        best = cur;
-                      } else if (is_min ? (cur < best) : (cur > best)) {
-                        best = cur;
-                      }
-                    }
-                    return true;
-                  },
-                  [&](uint32_t r) {
-                    if (!has_best) {
-                      dst_null[r] = 1;
-                      (*local_any_null)[w] = 1;
-                    } else {
-                      dst[r] = best;
-                    }
-                  });
+              const size_t aci = sp.arg_col_idx;
+              if (!run_prefix(
+                      [&](uint32_t r) {
+                        if (!col_is_null(aci, r)) {
+                          ++count;
+                        }
+                        return true;
+                      },
+                      [&](uint32_t r) { dst[r] = count; })) {
+                return;
+              }
+            }
+          } else {
+            const ColRef& arg_col = cols[sp.arg_col_idx];
+            const auto* dbl_src = arg_col.type == ValueType::kDouble
+                                      ? &dbl_cols[arg_col.typed_idx]
+                                      : nullptr;
+            const auto* int_src = arg_col.type != ValueType::kDouble
+                                      ? &int_cols[arg_col.typed_idx]
+                                      : nullptr;
+            double* dst_dbl = arg_col.type == ValueType::kDouble ||
+                                      sp.prefix_op == PrefixOp::kAvg
+                                  ? out_doubles[w].data()
+                                  : nullptr;
+            int64_t* dst_i64 = arg_col.type != ValueType::kDouble &&
+                                       sp.prefix_op != PrefixOp::kAvg
+                                   ? out_ints[w].data()
+                                   : nullptr;
+            if (!EvalColumnarNumericPrefix(sp.prefix_op, arg_col.type, dbl_src,
+                                           int_src, dst_dbl, dst_i64, dst_null,
+                                           (*local_any_null)[w], run_prefix)) {
+              if (!timed_out) {
+                int_overflowed.store(true, std::memory_order_relaxed);
+              }
+              return;
             }
           }
         }
@@ -2856,15 +3239,18 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
         shard_workers, std::vector<uint8_t>(win_count, 0));
     const int64_t shard_deadline_ns = Transaction::ThreadStatementDeadlineNs();
     if (shard_workers <= 1) {
+      ShardScratch scratch;
       for (size_t s = 0; s < num_shards; ++s) {
         RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
-        process_shard(s, worker_any_null.data());
+        process_shard(s, scratch, worker_any_null.data());
       }
     } else {
-      std::atomic<bool> shard_timed_out{false};
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      alignas(64) std::atomic<bool> shard_timed_out{false};
       RETURN_IF_FAIL(RunParallelTasks(shard_workers, [&](size_t wid) {
         Transaction::ScopedThreadStatementDeadline deadline_guard(
             shard_deadline_ns);
+        ShardScratch scratch;
         for (size_t s = wid; s < num_shards; s += shard_workers) {
           if (int_overflowed.load(std::memory_order_relaxed) ||
               shard_timed_out.load(std::memory_order_relaxed)) {
@@ -2874,12 +3260,15 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
             shard_timed_out.store(true, std::memory_order_relaxed);
             return;
           }
-          process_shard(s, &worker_any_null[wid]);
+          process_shard(s, scratch, &worker_any_null[wid]);
         }
       }));
       if (shard_timed_out.load(std::memory_order_relaxed)) {
         RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
       }
+    }
+    if (shard_workers <= 1) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     }
     if (int_overflowed.load(std::memory_order_relaxed)) {
       return std::nullopt;
@@ -2890,6 +3279,11 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
       }
     }
   }
+
+  int_cols.clear();
+  dbl_cols.clear();
+  str_cols.clear();
+  working_charge.ReleaseAll();
 
   std::vector<Column> extended_columns;
   const size_t kept_width = kept_slots.size();
@@ -2968,7 +3362,7 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
           }
         }
       },
-      &out));
+      &out, &output_charge));
   return std::optional<Relation>{std::move(out)};
 }
 
@@ -3035,6 +3429,20 @@ StatusOr<Relation> RunGeneralColumnarWindows(
   }
   const Schema eval_schema(base_schema.Name(), std::move(eval_cols));
 
+  QueryMemoryCharge working_charge;
+  QueryMemoryCharge output_charge;
+  if (n > 0) {
+    size_t per_row_bytes = sizeof(Row);
+    size_t vals_per_row = 0;
+    if (!CheckedMulBytes(row_width, sizeof(Value), &vals_per_row) ||
+        vals_per_row > std::numeric_limits<size_t>::max() - per_row_bytes) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "window row materialization exceeded memory budget");
+    }
+    per_row_bytes += vals_per_row;
+    RETURN_IF_FAIL(TryChargeWindowArray(&working_charge, n, per_row_bytes,
+                                        "window row materialization"));
+  }
   std::vector<Row> eval_rows(n);
   std::vector<size_t> chunk_offsets(table.chunks.size(), 0);
   size_t off_acc = 0;
@@ -3044,10 +3452,11 @@ StatusOr<Relation> RunGeneralColumnarWindows(
   }
 
   const size_t mat_workers =
-      (n < 16384 && table.chunks.size() < 4)
+      n < 2048
           ? 1
-          : ParallelWorkerCount(table.chunks.size() > 1 ? table.chunks.size()
-                                                        : (n / 4096));
+          : ParallelWorkerCount(table.chunks.size() > 1
+                                    ? std::min(table.chunks.size(), n / 1024)
+                                    : (n / 1024));
   if (table.chunks.size() == 1 && mat_workers > 1) {
     const ColumnarChunk& ch = table.chunks[0];
     RETURN_IF_FAIL(RunParallelTasks(mat_workers, [&](size_t worker) {
@@ -3100,112 +3509,19 @@ StatusOr<Relation> RunGeneralColumnarWindows(
   bool fused_done = false;
 
   if (win_count > 0) {
-    const std::string first_key = WindowLayoutKey(*win_nodes[0]);
-    bool single_layout = true;
-    bool all_prefix = true;
-    std::vector<std::optional<size_t>> prefix_slots(win_count);
-    for (size_t w = 0; w < win_count; ++w) {
-      if (WindowLayoutKey(*win_nodes[w]) != first_key) {
-        single_layout = false;
+    if (n > 0) {
+      size_t per_row_out_bytes = 0;
+      if (!CheckedMulBytes(win_count, sizeof(Value), &per_row_out_bytes)) {
+        return StatusError(StatusCode::kMemoryLimitExceeded,
+                           "window output values exceeded query memory budget");
       }
-      if (!IsPrefixWindowEligible(*win_nodes[w], eval_schema,
-                                  &prefix_slots[w])) {
-        all_prefix = false;
-      }
+      RETURN_IF_FAIL(TryChargeWindowArray(&output_charge, n, per_row_out_bytes,
+                                          "window output values"));
     }
-    if (single_layout && all_prefix) {
-      bool need_peer_end = false;
-      bool need_order_values = false;
-      for (const auto* wn : win_nodes) {
-        bool wp = true;
-        const bool wv = WindowLayoutNeedsOrderValues(*wn, &wp);
-        need_order_values = need_order_values || wv;
-        need_peer_end = need_peer_end || wp;
-      }
-      WindowRuntime runtime{.context = context,
-                            .outer = outer,
-                            .ctes = &ctes,
-                            .schema = &eval_schema,
-                            .uniform_cell_types = input.uniform_cell_types};
-      ASSIGN_OR_RETURN(WindowOrderLayout, built_layout,
-                       (BuildWindowOrderLayout(
-                           *win_nodes[0], eval_rows, runtime, std::nullopt,
-                           need_order_values, need_peer_end)));
-      for (size_t w = 0; w < win_count; ++w) {
-        computed[w].resize(n);
-      }
-      const size_t fused_workers =
-          n < 16384 || built_layout.partitions.size() <= 1
-              ? 1
-              : ParallelWorkerCount(built_layout.partitions.size());
-      std::vector<std::vector<Status>> errors(
-          win_count, std::vector<Status>(fused_workers, Status::kSuccess));
-      std::vector<std::vector<size_t>> error_partitions(
-          win_count, std::vector<size_t>(fused_workers, SIZE_MAX));
-      std::vector<std::vector<WindowColTypeSummary>> worker_types(
-          fused_workers, std::vector<WindowColTypeSummary>(win_count));
-      std::atomic<bool> any_unhandled{false};
-      std::atomic<bool> fused_timed_out{false};
-      const int64_t fused_deadline_ns =
-          Transaction::ThreadStatementDeadlineNs();
-      alignas(64) std::atomic<size_t> next_p{0};
-      RETURN_IF_FAIL(RunParallelTasks(fused_workers, [&](size_t worker) {
-        Transaction::ScopedThreadStatementDeadline deadline_guard(
-            fused_deadline_ns);
-        auto& local_types = worker_types[worker];
-        while (!fused_timed_out.load(std::memory_order_relaxed)) {
-          if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
-            fused_timed_out.store(true, std::memory_order_relaxed);
-            return;
-          }
-          const size_t p = next_p.fetch_add(1, std::memory_order_relaxed);
-          if (p >= built_layout.partitions.size()) {
-            break;
-          }
-          const auto& partition = built_layout.partitions[p];
-          std::span<const size_t> ordered = built_layout.Ordered(partition);
-          for (size_t w = 0; w < win_count; ++w) {
-            WindowColTypeSummary& summary = local_types[w];
-            const auto res = TryComputeColumnPrefixWithSummary(
-                *win_nodes[w], eval_rows, *prefix_slots[w], ordered,
-                partition.peer_end, eval_schema, input.uniform_cell_types,
-                computed[w], summary);
-            if (!res.HasValue()) {
-              if (p < error_partitions[w][worker]) {
-                errors[w][worker] = res.GetStatus();
-                error_partitions[w][worker] = p;
-              }
-              break;
-            }
-            if (!res.Value()) {
-              any_unhandled.store(true, std::memory_order_relaxed);
-              break;
-            }
-          }
-        }
-      }));
-      if (fused_timed_out.load(std::memory_order_relaxed)) {
-        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
-      }
-      if (any_unhandled.load(std::memory_order_relaxed)) {
-        for (size_t w = 0; w < win_count; ++w) {
-          computed[w].clear();
-        }
-        layouts.emplace(first_key, std::move(built_layout));
-      } else {
-        for (size_t w = 0; w < win_count; ++w) {
-          const auto first = std::ranges::min_element(error_partitions[w]);
-          if (*first != SIZE_MAX) {
-            return errors[w][static_cast<size_t>(first -
-                                                 error_partitions[w].begin())];
-          }
-          for (size_t worker = 0; worker < fused_workers; ++worker) {
-            final_types[w].MergeFrom(worker_types[worker][w]);
-          }
-        }
-        fused_done = true;
-      }
-    }
+    RETURN_IF_FAIL(TryRunFusedPrefixWindows(
+        context, win_nodes, eval_rows, eval_schema, outer, ctes,
+        input.uniform_cell_types, layouts, final_types, &computed, &fused_done,
+        &working_charge));
   }
 
   if (!fused_done) {
@@ -3214,6 +3530,8 @@ StatusOr<Relation> RunGeneralColumnarWindows(
       const std::string layout_key = WindowLayoutKey(*wn);
       auto [layout_it, inserted] = layouts.try_emplace(layout_key);
       if (inserted) {
+        RETURN_IF_FAIL(TryChargeWindowArray(
+            &working_charge, n, sizeof(size_t) * 2, "window order layout"));
         bool need_peer_end = false;
         bool need_order_values = false;
         for (const auto* other_wn : win_nodes) {
@@ -3245,6 +3563,8 @@ StatusOr<Relation> RunGeneralColumnarWindows(
   }
 
   std::vector<Row>().swap(eval_rows);
+  layouts.clear();
+  working_charge.ReleaseAll();
 
   const size_t kept_width = kept_slots.size();
   std::vector<Column> extended_columns;
@@ -3291,7 +3611,7 @@ StatusOr<Relation> RunGeneralColumnarWindows(
           }
         }
       },
-      &out));
+      &out, &output_charge));
   return out;
 }
 

@@ -1188,8 +1188,7 @@ bool TryParallelTableScan(
             rf->Has(RuntimeFilterKind::kExactSet));
   };
   bool prefer_direct_tlcs_stream = false;
-  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_DIRECT_TLCS_STREAM") ==
-          nullptr &&
+  if (!::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_DIRECT_TLCS_STREAM") &&
       columnar_output && pushed_projection == nullptr &&
       tuple_filter == nullptr && result->rows.empty() && !result->HasSpill() &&
       result->columnar == nullptr && Relation::HasAmpleMemoryBudget()) {
@@ -1228,7 +1227,6 @@ bool TryParallelTableScan(
     const bool tlcs_post_filter_ok =
         !tlcs_stage1_preds_ok && filter_during_scan && scan_filter != nullptr &&
         runtime_filter != nullptr && runtime_filter->DistinctKeys() > 0 &&
-        runtime_filter->DistinctKeys() <= 500000 &&
         !scan_filter->compile_decided_reject &&
         !scan_filter->needs_unsigned_tagging &&
         scan_filter->prebuilt_scalar_compare.empty();
@@ -1255,7 +1253,9 @@ bool TryParallelTableScan(
           ResolveCleanBackingTlcs(table, context);
       if (clean_tlcs != nullptr && clean_tlcs->BlockCount() > 0 &&
           clean_tlcs->TotalRows() >= 1000000 &&
-          clean_tlcs->ResidentStore() == nullptr) {
+          clean_tlcs->ResidentStore() == nullptr &&
+          (tlcs_stage1_preds_ok ||
+           runtime_filter->DistinctKeys() <= clean_tlcs->TotalRows() / 2)) {
         prefer_direct_tlcs_stream = true;
       }
     }
@@ -1309,7 +1309,7 @@ bool TryParallelTableScan(
   // parallel over compressed OpDict/BitWeave/ALP encodings, and materializes +
   // re-verifies MatchScanFilter only on the surviving rows.
   if (PaxCompressedJit::IsAvailable() &&
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PAX_JIT") == nullptr &&
+      !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_PAX_JIT") &&
       lstable_store != nullptr && filter_during_scan &&
       scan_filter != nullptr && !scan_filter->compile_decided_reject &&
       !scan_filter->needs_unsigned_tagging && !scan_filter->residual.empty() &&
@@ -1956,13 +1956,20 @@ bool TryParallelTableScan(
               if (use_columnar_gather) {
                 ColumnarChunk cur_chunk;
                 bool cur_init = false;
-                auto flush_chunk = [&]() {
+                auto flush_chunk = [&]() -> bool {
                   if (!cur_init || cur_chunk.rows == 0) {
-                    return;
+                    return true;
                   }
-                  shard_columnar[wid].AppendChunk(std::move(cur_chunk));
+                  const Status append_st =
+                      shard_columnar[wid].TryAppendChunkStatus(
+                          std::move(cur_chunk));
                   cur_chunk = ColumnarChunk{};
                   cur_init = false;
+                  if (!append_st.ok()) {
+                    shard_err[wid] = append_st;
+                    return false;
+                  }
+                  return true;
                 };
 
                 std::vector<uint32_t> blk_sel;
@@ -2190,14 +2197,16 @@ bool TryParallelTableScan(
                     cur_chunk.rows += n;
                     off += n;
                     if (cur_chunk.rows >= kColumnarChunkRows) {
-                      flush_chunk();
+                      if (!flush_chunk()) {
+                        return false;
+                      }
                     }
                   }
                   return true;
                 };
 
                 size_t idx = begin;
-                while (idx < end) {
+                while (idx < end && shard_err[wid].ok()) {
                   const uint32_t first_block_gi = filtered.row_indices[idx];
                   while (bi < lstable_store->blocks.size() &&
                          first_block_gi >= block_starts[bi + 1]) {
@@ -2346,7 +2355,14 @@ bool TryParallelTableScan(
             if (use_columnar_gather) {
               auto merged = std::make_shared<ColumnarTable>();
               for (size_t w = 0; w < nmat_workers; ++w) {
-                merged->AppendTable(std::move(shard_columnar[w]));
+                const Status merge_st =
+                    merged->TryAppendTableStatus(std::move(shard_columnar[w]));
+                if (!merge_st.ok()) {
+                  if (error != nullptr && error->ok()) {
+                    *error = merge_st;
+                  }
+                  return true;
+                }
               }
               total_out = merged->total_rows;
               bool all_uniform_non_null = false;
@@ -2371,8 +2387,7 @@ bool TryParallelTableScan(
                 }
               }
             }
-            if (::tinylamb::platform::GetEnv("TINYLAMB_FUSION_DEBUG") !=
-                nullptr) {
+            if (::tinylamb::platform::EnvTruthy("TINYLAMB_FUSION_DEBUG")) {
               const double jit_ms =
                   std::chrono::duration<double, std::milli>(pax_t1 - pax_t0)
                       .count();
@@ -2403,49 +2418,23 @@ bool TryParallelTableScan(
 
   std::vector<Table::ScanMorsel> morsels;
   TableLease scan_lease;
-  constexpr size_t kMaxParallelScanWorkers = 64;
   size_t workers = 1;
   bool zm_pruned = false;
   size_t lstable_blocks_per_morsel = 8;
-  if (lstable_store != nullptr) {
-    lstable_blocks_per_morsel =
-        std::clamp<size_t>(lstable_store->blocks.size() / 64, 1, 8);
-    const size_t block_morsels = std::max<size_t>(
-        1, (lstable_store->blocks.size() + lstable_blocks_per_morsel - 1) /
-               lstable_blocks_per_morsel);
-    if (lstable_store->total_rows < 4096 || block_morsels < 2) {
-      workers = 1;
-    } else {
-      const size_t lstable_row_workers =
-          std::max<size_t>(2, lstable_store->total_rows / 4096);
-      workers = ParallelWorkerCount(std::min<size_t>(
-          {kMaxParallelScanWorkers, block_morsels, lstable_row_workers}));
-    }
-  } else {
-    if (!prefer_direct_tlcs_stream && row_workers <= 1) {
-      return false;
-    }
-    StatusOr<TableLease> acquired_lease = table.AcquireLease(context.txn_.ID());
-    if (!acquired_lease.HasValue()) {
-      if (error != nullptr) {
-        *error = acquired_lease.GetStatus();
-      }
-      return false;
-    }
-    scan_lease = acquired_lease.MoveValue();
+  enum class PageMorselsOutcome : uint8_t { kReady, kEmptyTrue, kBailFalse };
+  const auto prepare_page_morsels = [&]() -> PageMorselsOutcome {
     Status morsel_status = Status::kSuccess;
     morsels = table.BuildScanMorsels(context.txn_, 8, &morsel_status);
     if (morsel_status != Status::kSuccess) {
       if (error != nullptr) {
         *error = std::move(morsel_status);
       }
-      return false;
+      return PageMorselsOutcome::kBailFalse;
     }
     // Lean proof: lean/TinylambOpt/VectorizedJoinAndPruning.lean
     //   (page_zone_map_rf_prune_sound, page_zone_map_list_prune_sound)
-    if (!prefer_direct_tlcs_stream && !page_rfs.empty() &&
-        context.txn_.IsReadOnly() && !context.txn_.IsFailed() &&
-        !table.RowsRewrittenInPlace() &&
+    if (!page_rfs.empty() && context.txn_.IsReadOnly() &&
+        !context.txn_.IsFailed() && !table.RowsRewrittenInPlace() &&
         !context.txn_.HasAnyPageVersionChains()) {
       std::shared_ptr<const TablePageDirectory> dir =
           table.GetCleanPageDirectory();
@@ -2529,13 +2518,22 @@ bool TryParallelTableScan(
               }
             }
           });
-          bool zm_ok = par_st.ok();
-          for (const Status& e : zm_errs) {
-            if (!e.ok()) {
-              zm_ok = false;
+          Status zm_err = par_st;
+          if (zm_err.ok()) {
+            for (const Status& e : zm_errs) {
+              if (!e.ok()) {
+                zm_err = e;
+                break;
+              }
             }
           }
-          if (zm_ok && table.LayoutGeneration() == dir->layout_generation) {
+          if (!zm_err.ok()) {
+            if (error != nullptr) {
+              *error = std::move(zm_err);
+            }
+            return PageMorselsOutcome::kBailFalse;
+          }
+          if (table.LayoutGeneration() == dir->layout_generation) {
             dir->SetColIntBounds(build_col, built);
           }
         }
@@ -2569,7 +2567,7 @@ bool TryParallelTableScan(
             if (columnar_output) {
               result->columnar = std::make_shared<ColumnarTable>();
             }
-            return true;
+            return PageMorselsOutcome::kEmptyTrue;
           }
           const size_t ppm = std::clamp<size_t>(surviving.size() / 64, 1, 8);
           std::vector<Table::ScanMorsel> pruned;
@@ -2588,11 +2586,47 @@ bool TryParallelTableScan(
     }
     workers = ParallelWorkerCount(
         std::min<size_t>(std::max<size_t>(1, morsels.size()), row_workers));
-    if (!prefer_direct_tlcs_stream && !zm_pruned &&
-        (workers <= 1 || morsels.size() < 8)) {
-      return false;
+    if (!zm_pruned && (workers <= 1 || morsels.size() < 2)) {
+      return PageMorselsOutcome::kBailFalse;
     }
     workers = std::max<size_t>(1, workers);
+    return PageMorselsOutcome::kReady;
+  };
+  if (lstable_store != nullptr) {
+    lstable_blocks_per_morsel =
+        std::clamp<size_t>(lstable_store->blocks.size() / 64, 1, 8);
+    const size_t block_morsels = std::max<size_t>(
+        1, (lstable_store->blocks.size() + lstable_blocks_per_morsel - 1) /
+               lstable_blocks_per_morsel);
+    if (lstable_store->total_rows < 4096 || block_morsels < 2) {
+      workers = 1;
+    } else {
+      const size_t lstable_row_workers =
+          std::max<size_t>(2, lstable_store->total_rows / 4096);
+      workers = ParallelWorkerCount(
+          std::min<size_t>(block_morsels, lstable_row_workers));
+    }
+  } else {
+    if (!prefer_direct_tlcs_stream && row_workers <= 1) {
+      return false;
+    }
+    StatusOr<TableLease> acquired_lease = table.AcquireLease(context.txn_.ID());
+    if (!acquired_lease.HasValue()) {
+      if (error != nullptr) {
+        *error = acquired_lease.GetStatus();
+      }
+      return false;
+    }
+    scan_lease = acquired_lease.MoveValue();
+    if (!prefer_direct_tlcs_stream) {
+      const PageMorselsOutcome outcome = prepare_page_morsels();
+      if (outcome == PageMorselsOutcome::kEmptyTrue) {
+        return true;
+      }
+      if (outcome == PageMorselsOutcome::kBailFalse) {
+        return false;
+      }
+    }
   }
 
   std::vector<Relation> shards(workers);
@@ -2613,8 +2647,8 @@ bool TryParallelTableScan(
   // Simple-only filters keep the original tight inline loop: the generic
   // worker evaluator adds measurable per-row overhead on multi-million-row
   // scans with nothing non-simple to evaluate.
-  static const bool worker_filter_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_WORKER_FILTER") != nullptr;
+  const bool worker_filter_disabled =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_WORKER_FILTER");
   const bool has_post_simple_filter =
       filter_during_scan && scan_filter != nullptr &&
       (scan_filter->compile_decided_reject ||
@@ -3763,7 +3797,8 @@ bool TryParallelTableScan(
   // lineitem in TPC-H Q7/Q8/Q9). Avoids Row heap allocations by decoding
   // filter columns first (with ZoneMap pruning) and gathering surviving rows
   // directly into flat ColumnarChunks.
-  if (lstable_store == nullptr && columnar_output &&
+  if (!::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_DIRECT_TLCS_STREAM") &&
+      lstable_store == nullptr && columnar_output &&
       pushed_projection == nullptr && result->rows.empty() &&
       !result->HasSpill() && result->columnar == nullptr &&
       Relation::HasAmpleMemoryBudget()) {
@@ -3816,7 +3851,6 @@ bool TryParallelTableScan(
     const bool tlcs_post_filter_ok =
         !tlcs_stage1_preds_ok && filter_during_scan && scan_filter != nullptr &&
         runtime_filter != nullptr && runtime_filter->DistinctKeys() > 0 &&
-        runtime_filter->DistinctKeys() <= 500000 &&
         !scan_filter->compile_decided_reject &&
         !scan_filter->needs_unsigned_tagging &&
         scan_filter->prebuilt_scalar_compare.empty();
@@ -3839,7 +3873,9 @@ bool TryParallelTableScan(
       std::shared_ptr<const TlcsFile> clean_tlcs =
           ResolveCleanBackingTlcs(table, context);
       if (clean_tlcs != nullptr && clean_tlcs->BlockCount() > 0 &&
-          clean_tlcs->TotalRows() > 0) {
+          clean_tlcs->TotalRows() > 0 &&
+          (tlcs_stage1_preds_ok ||
+           runtime_filter->DistinctKeys() <= clean_tlcs->TotalRows() / 2)) {
         const size_t out_cols = result_schema.ColumnCount();
         std::vector<slot_t> proj_full_cols(out_cols);
         for (size_t k = 0; k < out_cols; ++k) {
@@ -4013,12 +4049,15 @@ bool TryParallelTableScan(
         }
         const uint32_t total_blocks = clean_tlcs->BlockCount();
         const size_t tworkers = ParallelWorkerCount(total_blocks);
-        std::vector<uint64_t> t_seen(tworkers, 0);
-        std::vector<uint64_t> t_out(tworkers, 0);
-        std::vector<uint64_t> t_jit_blks(tworkers, 0);
-        std::vector<uint64_t> t_fb_blks(tworkers, 0);
-        std::vector<uint64_t> t_s1_gath(tworkers, 0);
-        std::vector<uint64_t> t_s2_gath(tworkers, 0);
+        struct alignas(64) WorkerTimingCounters {
+          uint64_t seen{0};
+          uint64_t out{0};
+          uint64_t jit_blks{0};
+          uint64_t fb_blks{0};
+          uint64_t s1_gath{0};
+          uint64_t s2_gath{0};
+        };
+        std::vector<WorkerTimingCounters> t_counters(tworkers);
         std::vector<PaxJitStats> t_jit_stats(tworkers);
         std::vector<QueryMemoryCharge> t_charges(tworkers);
         std::atomic<bool> abort_tlcs{false};
@@ -4316,11 +4355,14 @@ bool TryParallelTableScan(
               return true;
             }
             const size_t approx_bytes = cur_chunk.rows * tlcs_row_bytes;
-            if (!t_charges[w].TryAdd(approx_bytes)) {
+            if (!t_charges[w].TryAdd(approx_bytes) ||
+                !morsel_columnar[cur_morsel].TryAppendChunk(
+                    std::move(cur_chunk))) {
               abort_tlcs.store(true, std::memory_order_relaxed);
+              cur_chunk = ColumnarChunk{};
+              cur_init = false;
               return false;
             }
-            morsel_columnar[cur_morsel].AppendChunk(std::move(cur_chunk));
             cur_chunk = ColumnarChunk{};
             cur_init = false;
             return true;
@@ -4384,7 +4426,7 @@ bool TryParallelTableScan(
                   }
                   rc = blk2.row_count;
                 }
-                t_seen[w] += rc;
+                t_counters[w].seen += rc;
                 if (rc == 0) {
                   continue;
                 }
@@ -4947,9 +4989,9 @@ bool TryParallelTableScan(
                   }
                   if (ok_jit && has_mask) {
                     {
-                      t_seen[w] += rc;
+                      t_counters[w].seen += rc;
                       if (rc == 0 || alive == 0) {
-                        ++t_jit_blks[w];
+                        ++t_counters[w].jit_blks;
                         continue;
                       }
                       sel.clear();
@@ -5029,7 +5071,7 @@ bool TryParallelTableScan(
                                   b, stage1_cols, sel, table.GetSchema(), &blk1,
                                   &io_scratch)) {
                             stage1_col_gathered.assign(stage1_cols.size(), 1);
-                            ++t_s1_gath[w];
+                            ++t_counters[w].s1_gath;
                           } else {
                             const Status st1 = clean_tlcs->DecodeBlockColumns(
                                 b, stage1_cols, table.GetSchema(), &blk1, true,
@@ -5045,13 +5087,13 @@ bool TryParallelTableScan(
                           }
                         }
                         stage1_pax_done = true;
-                        ++t_jit_blks[w];
+                        ++t_counters[w].jit_blks;
                       }
                     }
                   }
                 }
                 if (!stage1_pax_done) {
-                  ++t_fb_blks[w];
+                  ++t_counters[w].fb_blks;
                   // Fallback Stage 1: decode filter columns lazily one at a
                   // time in selectivity order so selective RFs prune rows (or
                   // entire blocks) before subsequent Stage-1 columns are
@@ -5196,7 +5238,7 @@ bool TryParallelTableScan(
                       return;
                     }
                     rc = blk1.row_count;
-                    t_seen[w] += rc;
+                    t_counters[w].seen += rc;
                     if (rc == 0) {
                       continue;
                     }
@@ -5234,7 +5276,7 @@ bool TryParallelTableScan(
                           return;
                         }
                         rc = blk_tmp.row_count;
-                        t_seen[w] += rc;
+                        t_counters[w].seen += rc;
                         if (rc == 0) {
                           sel_n = 0;
                           break;
@@ -5284,7 +5326,7 @@ bool TryParallelTableScan(
                         return;
                       }
                       rc = blk_tmp.row_count;
-                      t_seen[w] += rc;
+                      t_counters[w].seen += rc;
                       if (rc == 0) {
                         continue;
                       }
@@ -5453,7 +5495,7 @@ bool TryParallelTableScan(
                         &io_scratch);
                     if (stage2_gathered) {
                       stage2_col_gathered.assign(stage2_cols.size(), 1);
-                      ++t_s2_gath[w];
+                      ++t_counters[w].s2_gath;
                     } else if (stage2_cols.size() > 1) {
                       // Mixed encodings (e.g. kNarrowDict/kBitPackedFor +
                       // kXorDouble): sparse-gather each gatherable column in
@@ -5685,7 +5727,7 @@ bool TryParallelTableScan(
                     }
                   }
                   ++cur_chunk.rows;
-                  ++t_out[w];
+                  ++t_counters[w].out;
                   if (cur_chunk.rows >= kColumnarChunkRows) {
                     if (!flush_chunk()) {
                       return;
@@ -5761,7 +5803,7 @@ bool TryParallelTableScan(
 
               const size_t emit_n =
                   select_all ? static_cast<size_t>(rc) : sel.size();
-              t_out[w] += emit_n;
+              t_counters[w].out += emit_n;
               if (!cur_init) {
                 cur_chunk.InitFromSchema(result_schema, kColumnarChunkRows);
                 cur_init = true;
@@ -5867,8 +5909,7 @@ bool TryParallelTableScan(
         const Status run_st = RunParallelTasks(active_tworkers, tlcs_worker);
         if (run_st.ok() && tlcs_err.ok() &&
             !abort_tlcs.load(std::memory_order_relaxed)) {
-          if (::tinylamb::platform::GetEnv("TINYLAMB_FUSION_DEBUG") !=
-              nullptr) {
+          if (::tinylamb::platform::EnvTruthy("TINYLAMB_FUSION_DEBUG")) {
             const double tlcs_ms =
                 std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - tlcs_begin)
@@ -5876,12 +5917,12 @@ bool TryParallelTableScan(
             uint64_t jb = 0, fb = 0, s1g = 0, s2g = 0, s_out = 0, s_seen = 0;
             uint64_t rgs_jit = 0, rgs_fb = 0, rgs_empty = 0;
             for (size_t w = 0; w < tworkers; ++w) {
-              jb += t_jit_blks[w];
-              fb += t_fb_blks[w];
-              s1g += t_s1_gath[w];
-              s2g += t_s2_gath[w];
-              s_out += t_out[w];
-              s_seen += t_seen[w];
+              jb += t_counters[w].jit_blks;
+              fb += t_counters[w].fb_blks;
+              s1g += t_counters[w].s1_gath;
+              s2g += t_counters[w].s2_gath;
+              s_out += t_counters[w].out;
+              s_seen += t_counters[w].seen;
               rgs_jit += t_jit_stats[w].rgs_jit_executed;
               rgs_fb += t_jit_stats[w].rgs_fallback;
               rgs_empty += t_jit_stats[w].rgs_pruned_empty;
@@ -5907,42 +5948,69 @@ bool TryParallelTableScan(
                          static_cast<unsigned long long>(s_out), tlcs_ms);
           }
           auto merged = std::make_shared<ColumnarTable>();
+          bool tlcs_merge_ok = true;
           for (size_t m = 0; m < tlcs_num_morsels; ++m) {
-            merged->AppendTable(std::move(morsel_columnar[m]));
+            if (!merged->TryAppendTable(std::move(morsel_columnar[m]))) {
+              tlcs_merge_ok = false;
+              break;
+            }
           }
-          uint64_t total_seen = 0;
-          uint64_t total_out = 0;
-          for (size_t w = 0; w < active_tworkers; ++w) {
-            total_seen += t_seen[w];
-            total_out += t_out[w];
+          if (tlcs_merge_ok) {
+            uint64_t total_seen = 0;
+            uint64_t total_out = 0;
+            for (size_t w = 0; w < active_tworkers; ++w) {
+              total_seen += t_counters[w].seen;
+              total_out += t_counters[w].out;
+            }
+            bool all_uniform_non_null = false;
+            if (merged->total_rows > 0) {
+              result->schema = RefineSchemaFromColumnarTable(
+                  result_schema, *merged, &all_uniform_non_null);
+            } else {
+              result->schema = result_schema;
+            }
+            result->SetColumnarTable(std::move(merged), all_uniform_non_null);
+            result->peak_intermediate_rows = std::max(
+                result->peak_intermediate_rows, static_cast<size_t>(total_out));
+            if (context.execution_runtime() != nullptr) {
+              context.execution_runtime()->scan_rows += total_seen;
+              context.execution_runtime()->scan_values_available +=
+                  total_seen * table.GetSchema().ColumnCount();
+              context.execution_runtime()->scan_values_decoded +=
+                  total_out * out_cols;
+              context.execution_runtime()->scan_output_rows += total_out;
+            }
+            return true;
           }
-          bool all_uniform_non_null = false;
-          if (merged->total_rows > 0) {
-            result->schema = RefineSchemaFromColumnarTable(
-                result_schema, *merged, &all_uniform_non_null);
-          } else {
-            result->schema = result_schema;
-          }
-          result->SetColumnarTable(std::move(merged), all_uniform_non_null);
-          result->peak_intermediate_rows = std::max(
-              result->peak_intermediate_rows, static_cast<size_t>(total_out));
-          if (context.execution_runtime() != nullptr) {
-            context.execution_runtime()->scan_rows += total_seen;
-            context.execution_runtime()->scan_values_available +=
-                total_seen * table.GetSchema().ColumnCount();
-            context.execution_runtime()->scan_values_decoded +=
-                total_out * out_cols;
-            context.execution_runtime()->scan_output_rows += total_out;
-          }
-          return true;
         }
         // If memory budget exceeded mid-scan, release charges and fall back
         // to the standard spillable morsel scan below.
       }
     }
   }
+  if (lstable_store == nullptr && morsels.empty()) {
+    if (row_workers <= 1) {
+      return false;
+    }
+    const PageMorselsOutcome outcome = prepare_page_morsels();
+    if (outcome == PageMorselsOutcome::kEmptyTrue) {
+      return true;
+    }
+    if (outcome == PageMorselsOutcome::kBailFalse) {
+      return false;
+    }
+    shards.resize(workers);
+    shard_counts.resize(workers);
+    worker_uniform_ok.assign(workers, 0);
+    if (worker_programs.complete) {
+      deferred_rows.resize(workers);
+      for (Relation& deferred : deferred_rows) {
+        deferred.schema = result_schema;
+      }
+    }
+  }
   if (lstable_store == nullptr && !zm_pruned &&
-      (row_workers <= 1 || workers <= 1 || morsels.size() < 8)) {
+      (row_workers <= 1 || workers <= 1 || morsels.size() < 2)) {
     return false;
   }
   std::optional<slot_t> lstable_key_column = full_key_column;
@@ -5997,7 +6065,7 @@ bool TryParallelTableScan(
     for (const auto& interval : scan_intervals) {
       runtime_run_bounds =
           lstable_store->IntegerRunBounds(*lstable_key_column, interval.column);
-      if (::tinylamb::platform::GetEnv("TINYLAMB_FUSION_DEBUG") != nullptr) {
+      if (::tinylamb::platform::EnvTruthy("TINYLAMB_FUSION_DEBUG")) {
         // NOLINTNEXTLINE(cert-err33-c) error intentionally ignored
         std::fprintf(stderr,
                      "[scan-bounds] key=%u value=%u rows=%zu null=%d min=%lld "
@@ -6221,9 +6289,14 @@ bool TryParallelTableScan(
       estimated_scan_rows > (std::numeric_limits<size_t>::max() / est_row_bytes)
           ? std::numeric_limits<size_t>::max()
           : static_cast<size_t>(estimated_scan_rows) * est_row_bytes;
+  const auto& proc_budget = ProcessMemoryBudget::Global();
+  const size_t op_override = proc_budget.OpMemoryOverrideBytes();
+  const size_t scan_budget_cap =
+      op_override > 0 ? op_override
+                      : (QueryMemoryBudget::Global().Remaining() / 2);
   const bool estimated_fits_budget =
-      estimated_scan_rows == 0 ||
-      (QueryMemoryBudget::Global().Remaining() / 2) >= est_in_memory_bytes;
+      !proc_budget.AlwaysSpillEnabled() &&
+      (estimated_scan_rows == 0 || scan_budget_cap >= est_in_memory_bytes);
   const bool has_ample_memory_budget =
       Relation::HasAmpleMemoryBudget() && estimated_fits_budget;
   const bool fast_in_memory_append =
@@ -6242,7 +6315,7 @@ bool TryParallelTableScan(
       (columnar_output && lstable_store != nullptr && has_ample_memory_budget &&
        result->rows.empty() && !result->HasSpill() &&
        result->columnar == nullptr && !filter_unsigned_or_incomplete);
-  if (::tinylamb::platform::GetEnv("TINYLAMB_FUSION_DEBUG") != nullptr) {
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_FUSION_DEBUG")) {
     // NOLINTNEXTLINE(cert-err33-c) error intentionally ignored
     std::fprintf(
         stderr,
@@ -6358,6 +6431,15 @@ bool TryParallelTableScan(
       };
   const auto scan_worker = [&](size_t w) {
     try {
+      const auto record_worker_error = [&](Status st) {
+        abort_columnar_scan.store(true, std::memory_order_relaxed);
+        std::scoped_lock lock(error_mu);
+        if (error != nullptr && *error == Status::kSuccess) {
+          *error = std::move(st);
+        } else if (error == nullptr && error_ex == Status::kSuccess) {
+          error_ex = std::move(st);
+        }
+      };
       auto& local = shards[w];
       if (lstable_store != nullptr) {
         const auto* peek_ptr = integer_peeks.empty() ? nullptr : &integer_peeks;
@@ -6426,9 +6508,9 @@ bool TryParallelTableScan(
             scan_scratch.blk_views.resize(ncols);
           }
         }
-        const auto flush_pending_batch = [&]() {
+        const auto flush_pending_batch = [&]() -> bool {
           if (pending_rows == 0) {
-            return;
+            return true;
           }
           const size_t ncols = columnar_schema.ColumnCount();
           ColumnarChunk out_chunk;
@@ -6486,12 +6568,17 @@ bool TryParallelTableScan(
                 out_chunk.AppendKeepaliveUnique(tk);
               }
             }
-            worker_columnar[w].AppendChunk(std::move(out_chunk));
+            const Status append_st =
+                worker_columnar[w].TryAppendChunkStatus(std::move(out_chunk));
             pending_blocks.clear();
             pending_sel.clear();
             pending_rows = 0;
             release_pending_scratches();
-            return;
+            if (!append_st.ok()) {
+              record_worker_error(append_st);
+              return false;
+            }
+            return true;
           }
           const uint32_t* __restrict sel_all = pending_sel.data();
           uint8_t* __restrict null_buf = pending_null_scratch.data();
@@ -6778,11 +6865,17 @@ bool TryParallelTableScan(
               }
             }
           }
-          worker_columnar[w].AppendChunk(std::move(out_chunk));
+          const Status append_st =
+              worker_columnar[w].TryAppendChunkStatus(std::move(out_chunk));
           pending_blocks.clear();
           pending_sel.clear();
           pending_rows = 0;
           release_pending_scratches();
+          if (!append_st.ok()) {
+            record_worker_error(append_st);
+            return false;
+          }
+          return true;
         };
         const auto flush_block_selection =
             [&](const LSTablePageBlock& blk,
@@ -6798,15 +6891,6 @@ bool TryParallelTableScan(
                        : blk.columns[projection != nullptr
                                          ? (*projection)[k]
                                          : static_cast<slot_t>(k)];
-          };
-          const auto record_worker_error = [&](Status st) {
-            abort_columnar_scan.store(true, std::memory_order_relaxed);
-            std::scoped_lock lock(error_mu);
-            if (error != nullptr && *error == Status::kSuccess) {
-              *error = std::move(st);
-            } else if (error == nullptr && error_ex == Status::kSuccess) {
-              error_ex = std::move(st);
-            }
           };
           if (!apply_pushed_proj) {
             size_t offset = 0;
@@ -6859,7 +6943,13 @@ bool TryParallelTableScan(
                     active_transient_keep != nullptr) {
                   full_chunk.AppendKeepaliveUnique(active_transient_keep);
                 }
-                worker_columnar[w].AppendChunk(std::move(full_chunk));
+                if (const Status append_st =
+                        worker_columnar[w].TryAppendChunkStatus(
+                            std::move(full_chunk));
+                    !append_st.ok()) {
+                  record_worker_error(append_st);
+                  return false;
+                }
                 offset += kColumnarChunkRows;
                 continue;
               }
@@ -7249,7 +7339,15 @@ bool TryParallelTableScan(
             cur_chunk.rows += n;
             offset += n;
             if (cur_chunk.rows == kColumnarChunkRows) {
-              worker_columnar[w].AppendChunk(std::move(cur_chunk));
+              if (const Status append_st =
+                      worker_columnar[w].TryAppendChunkStatus(
+                          std::move(cur_chunk));
+                  !append_st.ok()) {
+                record_worker_error(append_st);
+                cur_chunk = ColumnarChunk{};
+                cur_chunk_init = false;
+                return false;
+              }
               cur_chunk = ColumnarChunk{};
               cur_chunk_init = false;
             }
@@ -8498,10 +8596,14 @@ bool TryParallelTableScan(
           }
         }
         if (use_columnar_sink && !apply_pushed_proj) {
-          flush_pending_batch();
+          (void)flush_pending_batch();
         }
         if (use_columnar_sink && cur_chunk_init && cur_chunk.rows > 0) {
-          worker_columnar[w].AppendChunk(std::move(cur_chunk));
+          if (const Status append_st =
+                  worker_columnar[w].TryAppendChunkStatus(std::move(cur_chunk));
+              !append_st.ok()) {
+            record_worker_error(append_st);
+          }
           cur_chunk = ColumnarChunk{};
           cur_chunk_init = false;
         }
@@ -8537,11 +8639,17 @@ bool TryParallelTableScan(
             chunk_open = true;
           }
         };
-        auto flush_chunk = [&]() {
+        auto flush_chunk = [&]() -> bool {
           if (chunk_open && cur_chunk.rows > 0) {
-            worker_columnar[w].AppendChunk(std::move(cur_chunk));
+            const Status append_st =
+                worker_columnar[w].TryAppendChunkStatus(std::move(cur_chunk));
             chunk_open = false;
+            if (!append_st.ok()) {
+              record_worker_error(append_st);
+              return false;
+            }
           }
+          return true;
         };
         Value cell;
         std::array<uint16_t, 2048> sel{};
@@ -8790,7 +8898,9 @@ bool TryParallelTableScan(
               cur_chunk.rows += take;
               pos += take;
               if (cur_chunk.rows == kColumnarChunkRows) {
-                flush_chunk();
+                if (!flush_chunk()) {
+                  break;
+                }
               }
             }
           }
@@ -8802,7 +8912,7 @@ bool TryParallelTableScan(
             break;
           }
         }
-        flush_chunk();
+        (void)flush_chunk();
         return;
       }
       // Static rotation: worker w scans morsels w, w+W, w+2W, ... .
@@ -8913,7 +9023,7 @@ bool TryParallelTableScan(
     ColumnarChunk deferred_chunk;
     bool deferred_chunk_init = false;
     for (size_t w = 0; w < workers; ++w) {
-      merged->AppendTable(std::move(worker_columnar[w]));
+      record_error(merged->TryAppendTableStatus(std::move(worker_columnar[w])));
       if (w < deferred_rows.size() && deferred_rows[w].TotalRows() > 0) {
         record_error(deferred_rows[w].FinishSpill());
         record_error(deferred_rows[w].GetStatus());
@@ -9020,7 +9130,8 @@ bool TryParallelTableScan(
               deferred_chunk.AppendRow(proj_row);
             }
             if (deferred_chunk.rows == kColumnarChunkRows) {
-              merged->AppendChunk(std::move(deferred_chunk));
+              record_error(
+                  merged->TryAppendChunkStatus(std::move(deferred_chunk)));
               deferred_chunk = ColumnarChunk{};
               deferred_chunk_init = false;
             }
@@ -9035,7 +9146,7 @@ bool TryParallelTableScan(
       shards[w].ResetContents();
     }
     if (deferred_chunk_init && deferred_chunk.rows > 0) {
-      merged->AppendChunk(std::move(deferred_chunk));
+      record_error(merged->TryAppendChunkStatus(std::move(deferred_chunk)));
     }
     bool all_uniform_non_null = false;
     if (apply_pushed_proj || merged->total_rows > 0) {

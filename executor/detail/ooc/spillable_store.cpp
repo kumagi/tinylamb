@@ -7,8 +7,11 @@
 #include <stdexcept>
 #include <utility>
 
+#include "common/container_util.hpp"
 #include "common/memory_budget.hpp"
+#include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
+#include "transaction/transaction.hpp"
 #include "type/row_block_codec.hpp"
 
 namespace tinylamb {
@@ -19,7 +22,9 @@ SpillableStore::SpillableStore(Options options)
                              ? options_.spill_store->LifetimeToken()
                              : SpillStore::LifetimeTokenHandle{}) {
   if (options_.grant != nullptr) {
-    consumer_guard_.emplace(options_.grant);
+    if (options_.register_consumer_guard) {
+      consumer_guard_.emplace(options_.grant);
+    }
     const size_t refill =
         options_.memory_budget_bytes > 0
             ? std::min<size_t>(
@@ -92,11 +97,10 @@ Status SpillableStore::SpillChunk(const DataChunk& chunk) {
   const uint64_t before = writer_->BytesWritten();
   Status st = WriteDataChunk(writer_.get(), chunk, &scratch_codec_,
                              StagingFlushBytes());
-  // Trim even when the write fails: a partially encoded oversized frame still
-  // grew scratch_codec_, so leaving that capacity behind would keep it charged
-  // against the operator budget on every retry.
-  TrimCodecScratch();
   if (st != Status::kSuccess) {
+    // Release scratch capacity on failed spill so transient frame allocation
+    // does not leave residual uncharged or inflated reservation across retries.
+    ReleaseCodecScratch();
     // Abort the segment so no half-built file leaks on disk. If nothing had
     // been written to the segment yet (empty transition followed by first-chunk
     // failure), revert spilled_ so the caller can cleanly retry (e.g. a failed
@@ -115,19 +119,54 @@ Status SpillableStore::SpillChunk(const DataChunk& chunk) {
     if (grant_cache_.has_value()) {
       grant_cache_->ReleaseAll();
     }
+    mem_chunks_cap_reserved_bytes_ = 0;
+    scratch_reserved_bytes_ = 0;
     failure_status_ = st;
     return st;
   }
+  TrimCodecScratch();
   spilled_bytes_ += writer_->BytesWritten() - before;
   return Status::kSuccess;
+}
+
+void SpillableStore::ReleaseCodecScratch() noexcept {
+  std::string().swap(scratch_codec_);
+  if (grant_cache_.has_value() && scratch_reserved_bytes_ > 0) {
+    grant_cache_->Release(scratch_reserved_bytes_);
+  }
+  scratch_reserved_bytes_ = 0;
+}
+
+void SpillableStore::SyncCodecScratchCharge() noexcept {
+  if (!grant_cache_.has_value()) {
+    return;
+  }
+  const size_t cap = scratch_codec_.capacity();
+  if (cap > scratch_reserved_bytes_) {
+    const size_t delta = cap - scratch_reserved_bytes_;
+    if (grant_cache_->Reserve(delta)) {
+      scratch_reserved_bytes_ += delta;
+    } else {
+      // Drop oversized scratch capacity when grant cannot back it.
+      std::string().swap(scratch_codec_);
+      if (scratch_reserved_bytes_ > 0) {
+        grant_cache_->Release(scratch_reserved_bytes_);
+        scratch_reserved_bytes_ = 0;
+      }
+    }
+  } else if (scratch_reserved_bytes_ > cap) {
+    grant_cache_->Release(scratch_reserved_bytes_ - cap);
+    scratch_reserved_bytes_ = cap;
+  }
 }
 
 void SpillableStore::TrimCodecScratch() {
   const size_t threshold =
       std::max<size_t>(64ULL << 10, StagingFlushBytes() * 4);
   if (scratch_codec_.capacity() > threshold) {
-    std::string empty;
-    scratch_codec_.swap(empty);
+    ReleaseCodecScratch();
+  } else {
+    SyncCodecScratchCharge();
   }
 }
 
@@ -152,10 +191,19 @@ Status SpillableStore::TransitionToSpill() {
     writer->Abort();
     return opened;
   }
-  for (const DataChunk& chunk : mem_chunks_) {
-    const Status st = WriteDataChunk(writer.get(), chunk, &scratch_codec_,
-                                     StagingFlushBytes());
+  for (size_t i = 0; i < mem_chunks_.size(); ++i) {
+    if ((i & 15U) == 0) {
+      if (const Status cancel_st = Transaction::CheckThreadStatementTimeout();
+          !cancel_st.ok()) {
+        ReleaseCodecScratch();
+        writer->Abort();
+        return cancel_st;
+      }
+    }
+    const Status st = WriteDataChunk(writer.get(), mem_chunks_[i],
+                                     &scratch_codec_, StagingFlushBytes());
     if (st != Status::kSuccess) {
+      ReleaseCodecScratch();
       writer->Abort();
       return st;
     }
@@ -163,6 +211,7 @@ Status SpillableStore::TransitionToSpill() {
   }
   Status flush = writer->Flush();
   if (flush != Status::kSuccess) {
+    ReleaseCodecScratch();
     writer->Abort();
     return flush;
   }
@@ -171,13 +220,14 @@ Status SpillableStore::TransitionToSpill() {
   // Swap with an empty vector to release capacity without allocating.
   std::vector<DataChunk>().swap(mem_chunks_);
   if (grant_cache_.has_value()) {
-    if (staging_reserved_bytes_ == 0) {
+    if (staging_reserved_bytes_ == 0 && scratch_reserved_bytes_ == 0) {
       grant_cache_->ReleaseAll();
     } else {
-      grant_cache_->Release(mem_bytes_);
+      grant_cache_->Release(mem_bytes_ + mem_chunks_cap_reserved_bytes_);
     }
   }
   mem_bytes_ = 0;
+  mem_chunks_cap_reserved_bytes_ = 0;
   spilled_ = true;
   return Status::kSuccess;
 }
@@ -247,6 +297,16 @@ Status SpillableStore::AppendReadyChunk(ChunkRef&& chunk, size_t reserved) {
                     arbiter_spill;
   const size_t resident_limit =
       budget == 0 ? std::numeric_limits<size_t>::max() : budget;
+  size_t vec_cap_delta = 0;
+  if (mem_chunks_.size() + 1 > mem_chunks_.capacity()) {
+    const size_t doubled =
+        mem_chunks_.capacity() > 0 ? mem_chunks_.capacity() * 2 : size_t{1};
+    const size_t next_cap = std::max(mem_chunks_.size() + 1, doubled);
+    const size_t next_cap_bytes = next_cap * sizeof(DataChunk);
+    if (next_cap_bytes > mem_chunks_cap_reserved_bytes_) {
+      vec_cap_delta = next_cap_bytes - mem_chunks_cap_reserved_bytes_;
+    }
+  }
   if (!need_spill &&
       chunk_bytes > resident_limit - std::min(mem_bytes_, resident_limit)) {
     need_spill = true;
@@ -254,14 +314,23 @@ Status SpillableStore::AppendReadyChunk(ChunkRef&& chunk, size_t reserved) {
   const size_t extra = chunk_bytes - std::min(reserved, chunk_bytes);
   size_t extra_reserved = 0;
   if (!need_spill && grant_cache_.has_value()) {
-    if (!grant_cache_->Reserve(extra)) {
+    const size_t total_need =
+        extra > std::numeric_limits<size_t>::max() - vec_cap_delta
+            ? std::numeric_limits<size_t>::max()
+            : extra + vec_cap_delta;
+    if (!grant_cache_->Reserve(total_need)) {
       need_spill = true;
     } else {
       extra_reserved = extra;
+      mem_chunks_cap_reserved_bytes_ += vec_cap_delta;
     }
   }
 
   if (need_spill) {
+    if (grant_cache_ && vec_cap_delta > 0 && extra_reserved > 0) {
+      // TransitionToSpill releases mem_chunks_cap_reserved_bytes_, so reset
+      // extra_reserved handling cleanly if TransitionToSpill fails.
+    }
     Status transition = TransitionToSpill();
     if (transition != Status::kSuccess) {
       if (grant_cache_ && extra_reserved > 0) {
@@ -291,14 +360,34 @@ Status SpillableStore::AppendReadyChunk(ChunkRef&& chunk, size_t reserved) {
     return Status::kSuccess;
   }
 
-  try {
-    mem_chunks_.push_back(std::forward<ChunkRef>(chunk));
-  } catch (const std::bad_alloc&) {
-    if (grant_cache_) {
-      grant_cache_->Release(extra_reserved);
+  const Status push_st = RunAllocSafeWithRollback(
+      [&]() -> Status {
+        ReserveGeometric(mem_chunks_, 1);
+        mem_chunks_.push_back(std::forward<ChunkRef>(chunk));
+        return Status::kSuccess;
+      },
+      [&]() noexcept {
+        if (grant_cache_) {
+          if (extra_reserved > 0) {
+            grant_cache_->Release(extra_reserved);
+          }
+          const size_t actual_cap = mem_chunks_.capacity() * sizeof(DataChunk);
+          if (mem_chunks_cap_reserved_bytes_ > actual_cap) {
+            grant_cache_->Release(mem_chunks_cap_reserved_bytes_ - actual_cap);
+            mem_chunks_cap_reserved_bytes_ = actual_cap;
+          }
+        }
+      },
+      "spillable store chunk buffer allocation failed");
+  if (!push_st.ok()) {
+    return push_st;
+  }
+  if (grant_cache_) {
+    const size_t actual_cap = mem_chunks_.capacity() * sizeof(DataChunk);
+    if (mem_chunks_cap_reserved_bytes_ > actual_cap) {
+      grant_cache_->Release(mem_chunks_cap_reserved_bytes_ - actual_cap);
+      mem_chunks_cap_reserved_bytes_ = actual_cap;
     }
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "spillable store chunk buffer allocation failed");
   }
   if (grant_cache_ && reserved > chunk_bytes) {
     grant_cache_->Release(reserved - chunk_bytes);
@@ -321,72 +410,75 @@ Status SpillableStore::AppendRow(const Row& row, RowPosition pos) {
   if (failure_status_ != Status::kSuccess) {
     return failure_status_;
   }
-  try {
-    if (sealed_) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "cannot append to sealed SpillableStore");
-    }
-    const size_t content_bytes = EstimateRowMemoryBytes(row);
-    if (content_bytes >
-        std::numeric_limits<size_t>::max() - sizeof(RowPosition)) {
-      return StatusError(StatusCode::kTooBigData,
-                         "row memory exceeds SpillableStore size range");
-    }
-    const size_t row_bytes = content_bytes + sizeof(RowPosition);
-    if (row_bytes > std::numeric_limits<size_t>::max() - staging_bytes_) {
-      RETURN_IF_FAIL(FlushStagingChunk());
-    }
-    size_t reserved_for_row = 0;
-    if (grant_cache_.has_value()) {
-      auto& grant_cache = grant_cache_.value();
-      if (!grant_cache.Reserve(row_bytes)) {
-        if (!staging_chunk_.Empty()) {
+  const Status st = RunAllocSafe(
+      [&]() -> Status {
+        if (sealed_) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "cannot append to sealed SpillableStore");
+        }
+        const size_t content_bytes = EstimateRowMemoryBytes(row);
+        if (content_bytes >
+            std::numeric_limits<size_t>::max() - sizeof(RowPosition)) {
+          return StatusError(StatusCode::kTooBigData,
+                             "row memory exceeds SpillableStore size range");
+        }
+        const size_t row_bytes = content_bytes + sizeof(RowPosition);
+        if (row_bytes > std::numeric_limits<size_t>::max() - staging_bytes_) {
           RETURN_IF_FAIL(FlushStagingChunk());
         }
-        if (!grant_cache.Reserve(row_bytes)) {
-          if (!spilled_) {
-            RETURN_IF_FAIL(TransitionToSpill());
+        size_t reserved_for_row = 0;
+        if (grant_cache_.has_value()) {
+          auto& grant_cache = grant_cache_.value();
+          if (!grant_cache.Reserve(row_bytes)) {
+            if (!staging_chunk_.Empty()) {
+              RETURN_IF_FAIL(FlushStagingChunk());
+            }
+            if (!grant_cache.Reserve(row_bytes)) {
+              if (!spilled_) {
+                RETURN_IF_FAIL(TransitionToSpill());
+              }
+              // A row larger than the available grant must still be spillable.
+              // Do not retain it uncharged in the staging buffer between calls.
+              DataChunk single;
+              single.Append(row, pos);
+              RETURN_IF_FAIL(SpillChunk(single));
+              ++total_rows_;
+              return Status::kSuccess;
+            }
           }
-          // A row larger than the available grant must still be spillable.
-          // Do not retain it uncharged in the staging buffer between calls.
-          DataChunk single;
-          single.Append(row, pos);
-          RETURN_IF_FAIL(SpillChunk(single));
-          ++total_rows_;
-          return Status::kSuccess;
+          reserved_for_row = row_bytes;
         }
-      }
-      reserved_for_row = row_bytes;
-    }
-    try {
-      staging_chunk_.Append(row, pos);
-    } catch (...) {
-      if (reserved_for_row > 0 && grant_cache_.has_value()) {
-        grant_cache_->Release(reserved_for_row);
-      }
-      throw;
-    }
-    staging_reserved_bytes_ += reserved_for_row;
-    staging_bytes_ += row_bytes;
-    const size_t budget = EffectiveBudgetBytes();
-    const size_t staging_cap =
-        budget > 0
-            ? std::max<size_t>(4096, std::min<size_t>(budget / 4, 256ULL << 10))
-            : (256ULL << 10);
-    if (staging_chunk_.Size() >= kDefaultVectorSize ||
-        staging_bytes_ >= staging_cap ||
-        (!spilled_ && budget > 0 &&
-         staging_bytes_ >= budget - std::min(mem_bytes_, budget))) {
-      RETURN_IF_FAIL(FlushStagingChunk());
-    }
-    return Status::kSuccess;
-  } catch (const std::bad_alloc&) {
-    failure_status_ = Status::kMemoryLimitExceeded;
-    return failure_status_;
-  } catch (const std::length_error&) {
-    failure_status_ = Status::kMemoryLimitExceeded;
-    return failure_status_;
+        RETURN_IF_FAIL(RunAllocSafeWithRollback(
+            [&]() -> Status {
+              staging_chunk_.Append(row, pos);
+              return Status::kSuccess;
+            },
+            [&]() noexcept {
+              if (reserved_for_row > 0 && grant_cache_.has_value()) {
+                grant_cache_->Release(reserved_for_row);
+              }
+            },
+            "SpillableStore staging append out of memory"));
+        staging_reserved_bytes_ += reserved_for_row;
+        staging_bytes_ += row_bytes;
+        const size_t budget = EffectiveBudgetBytes();
+        const size_t staging_cap =
+            budget > 0 ? std::max<size_t>(
+                             4096, std::min<size_t>(budget / 4, 256ULL << 10))
+                       : (256ULL << 10);
+        if (staging_chunk_.Size() >= kDefaultVectorSize ||
+            staging_bytes_ >= staging_cap ||
+            (!spilled_ && budget > 0 &&
+             staging_bytes_ >= budget - std::min(mem_bytes_, budget))) {
+          RETURN_IF_FAIL(FlushStagingChunk());
+        }
+        return Status::kSuccess;
+      },
+      "SpillableStore AppendRow out of memory");
+  if (st.GetCode() == StatusCode::kMemoryLimitExceeded) {
+    failure_status_ = st;
   }
+  return st;
 }
 
 Status SpillableStore::Seal() {
@@ -401,10 +493,7 @@ Status SpillableStore::Seal() {
     ASSIGN_OR_RETURN(SpillSegmentId, id, writer_->Finish(true));
     segment_id_ = id;
     writer_.reset();
-    scratch_codec_.clear();
-    // T3462: shrink_to_fit can throw bad_alloc across the Status boundary;
-    // swap-with-empty frees the capacity without allocating (T2060 idiom).
-    std::string().swap(scratch_codec_);
+    ReleaseCodecScratch();
   }
   if (grant_cache_.has_value()) {
     grant_cache_->FlushUnusedCache();
@@ -412,6 +501,7 @@ Status SpillableStore::Seal() {
   sealed_ = true;
   mem_cursor_idx_ = 0;
   active_read_chunk_.Reset();
+  active_read_view_ = nullptr;
   active_read_row_ = 0;
   return Status::kSuccess;
 }
@@ -420,13 +510,19 @@ Status SpillableStore::ResetCursor() {
   if (failure_status_ != Status::kSuccess) {
     return failure_status_;
   }
+  if (moved_consumed_) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "cannot rewind SpillableStore after NextChunkMove");
+  }
   if (!sealed_) {
     RETURN_IF_FAIL(Seal());
   }
   mem_cursor_idx_ = 0;
   active_read_chunk_.Reset();
+  active_read_view_ = nullptr;
   active_read_row_ = 0;
   reader_.reset();
+  ReleaseCodecScratch();
   if (spilled_ && segment_id_ != kInvalidSpillSegmentId) {
     // The reader stores a raw SpillStore pointer. Check the liveness token
     // captured at construction before handing it that pointer, otherwise a
@@ -444,7 +540,7 @@ Status SpillableStore::ResetCursor() {
   return Status::kSuccess;
 }
 
-StatusOr<bool> SpillableStore::NextChunk(DataChunk* chunk_out) try {
+StatusOr<bool> SpillableStore::NextChunk(DataChunk* chunk_out) {
   if (failure_status_ != Status::kSuccess) {
     return failure_status_;
   }
@@ -452,39 +548,119 @@ StatusOr<bool> SpillableStore::NextChunk(DataChunk* chunk_out) try {
     return StatusError(StatusCode::kInvalidArgument,
                        "null chunk_out in SpillableStore::NextChunk");
   }
+  return RunAllocSafe(
+      [&]() -> StatusOr<bool> {
+        if (!sealed_) {
+          RETURN_IF_FAIL(ResetCursor());
+        }
+        if ((mem_cursor_idx_ & 15U) == 0) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        }
+        if (!spilled_) {
+          if (mem_cursor_idx_ >= mem_chunks_.size()) {
+            chunk_out->Reset();
+            return false;
+          }
+          // Copy, not move: ResetCursor() explicitly supports repeated
+          // sequential scans over the in-memory chunks.
+          *chunk_out = mem_chunks_[mem_cursor_idx_];
+          ++mem_cursor_idx_;
+          return true;
+        }
+        if (reader_ == nullptr) {
+          RETURN_IF_FAIL(ResetCursor());
+          if (reader_ == nullptr) {
+            chunk_out->Reset();
+            return false;
+          }
+        }
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        ASSIGN_OR_RETURN(
+            bool, got,
+            ReadDataChunk(reader_.get(), chunk_out, &scratch_codec_));
+        TrimCodecScratch();
+        return got;
+      },
+      "SpillableStore NextChunk out of memory", StatusCode::kTooBigData);
+}
+
+StatusOr<bool> SpillableStore::NextChunkMove(DataChunk* chunk_out) {
+  if (failure_status_ != Status::kSuccess) {
+    return failure_status_;
+  }
+  if (chunk_out == nullptr) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "null chunk_out in SpillableStore::NextChunkMove");
+  }
+  return RunAllocSafe(
+      [&]() -> StatusOr<bool> {
+        if (!sealed_) {
+          RETURN_IF_FAIL(Seal());
+        }
+        if (!spilled_) {
+          if ((mem_cursor_idx_ & 15U) == 0) {
+            RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+          }
+          if (mem_cursor_idx_ >= mem_chunks_.size()) {
+            chunk_out->Reset();
+            return false;
+          }
+          *chunk_out = std::move(mem_chunks_[mem_cursor_idx_]);
+          mem_chunks_[mem_cursor_idx_] = DataChunk{};
+          moved_consumed_ = true;
+          ++mem_cursor_idx_;
+          const size_t freed = EstimateChunkMemoryBytes(*chunk_out);
+          const size_t drop = std::min(freed, mem_bytes_);
+          mem_bytes_ -= drop;
+          if (grant_cache_.has_value() && drop > 0) {
+            grant_cache_->Release(drop);
+          }
+          if (mem_cursor_idx_ >= mem_chunks_.size()) {
+            std::vector<DataChunk>().swap(mem_chunks_);
+            if (grant_cache_.has_value() &&
+                mem_chunks_cap_reserved_bytes_ > 0) {
+              grant_cache_->Release(mem_chunks_cap_reserved_bytes_);
+              grant_cache_->FlushUnusedCache();
+            }
+            mem_chunks_cap_reserved_bytes_ = 0;
+          }
+          return true;
+        }
+        return NextChunk(chunk_out);
+      },
+      "SpillableStore NextChunkMove out of memory", StatusCode::kTooBigData);
+}
+
+StatusOr<bool> SpillableStore::NextChunkView(const DataChunk** chunk_out,
+                                             DataChunk* spill_scratch) {
+  if (failure_status_ != Status::kSuccess) {
+    return failure_status_;
+  }
+  if (chunk_out == nullptr || spill_scratch == nullptr) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "null output in SpillableStore::NextChunkView");
+  }
   if (!sealed_) {
     RETURN_IF_FAIL(ResetCursor());
   }
   if (!spilled_) {
+    if ((mem_cursor_idx_ & 15U) == 0) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    }
     if (mem_cursor_idx_ >= mem_chunks_.size()) {
-      chunk_out->Reset();
+      *chunk_out = nullptr;
       return false;
     }
-    // Copy, not move: ResetCursor() explicitly supports repeated sequential
-    // scans over the in-memory chunks, so the store must retain its own copy
-    // of every batch. The spilled path can reuse a decode buffer instead.
-    *chunk_out = mem_chunks_[mem_cursor_idx_];
+    *chunk_out = &mem_chunks_[mem_cursor_idx_];
     ++mem_cursor_idx_;
     return true;
   }
-  if (reader_ == nullptr) {
-    RETURN_IF_FAIL(ResetCursor());
-    if (reader_ == nullptr) {
-      chunk_out->Reset();
-      return false;
-    }
-  }
-  ASSIGN_OR_RETURN(bool, got,
-                   ReadDataChunk(reader_.get(), chunk_out, &scratch_codec_));
-  TrimCodecScratch();
+  ASSIGN_OR_RETURN(bool, got, NextChunk(spill_scratch));
+  *chunk_out = got ? spill_scratch : nullptr;
   return got;
-} catch (const std::length_error&) {
-  return Status::kTooBigData;
-} catch (const std::bad_alloc&) {
-  return Status::kMemoryLimitExceeded;
 }
 
-StatusOr<bool> SpillableStore::NextRow(Row* row_out, RowPosition* pos_out) try {
+StatusOr<bool> SpillableStore::NextRow(Row* row_out, RowPosition* pos_out) {
   if (failure_status_ != Status::kSuccess) {
     return failure_status_;
   }
@@ -492,23 +668,30 @@ StatusOr<bool> SpillableStore::NextRow(Row* row_out, RowPosition* pos_out) try {
     return StatusError(StatusCode::kInvalidArgument,
                        "null row_out in SpillableStore::NextRow");
   }
-  while (active_read_row_ >= active_read_chunk_.Size()) {
-    ASSIGN_OR_RETURN(bool, has_chunk, NextChunk(&active_read_chunk_));
-    if (!has_chunk) {
-      return false;
-    }
-    active_read_row_ = 0;
-  }
-  *row_out = active_read_chunk_.RowAt(active_read_row_);
-  if (pos_out != nullptr) {
-    *pos_out = active_read_chunk_.PositionAt(active_read_row_);
-  }
-  ++active_read_row_;
-  return true;
-} catch (const std::length_error&) {
-  return Status::kTooBigData;
-} catch (const std::bad_alloc&) {
-  return Status::kMemoryLimitExceeded;
+  return RunAllocSafe(
+      [&]() -> StatusOr<bool> {
+        while (active_read_view_ == nullptr ||
+               active_read_row_ >= active_read_view_->Size()) {
+          ASSIGN_OR_RETURN(
+              bool, has_chunk,
+              NextChunkView(&active_read_view_, &active_read_chunk_));
+          if (!has_chunk) {
+            active_read_view_ = nullptr;
+            return false;
+          }
+          active_read_row_ = 0;
+        }
+        if ((active_read_row_ & 4095U) == 0) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        }
+        *row_out = active_read_view_->RowAt(active_read_row_);
+        if (pos_out != nullptr) {
+          *pos_out = active_read_view_->PositionAt(active_read_row_);
+        }
+        ++active_read_row_;
+        return true;
+      },
+      "SpillableStore NextRow out of memory", StatusCode::kTooBigData);
 }
 
 void SpillableStore::Reset() noexcept {
@@ -532,9 +715,12 @@ void SpillableStore::Reset() noexcept {
   std::vector<DataChunk>().swap(mem_chunks_);
   staging_chunk_.Reset();
   active_read_chunk_.Reset();
+  active_read_view_ = nullptr;
   staging_bytes_ = 0;
   staging_reserved_bytes_ = 0;
   mem_bytes_ = 0;
+  mem_chunks_cap_reserved_bytes_ = 0;
+  scratch_reserved_bytes_ = 0;
   peak_mem_bytes_ = 0;
   spilled_bytes_ = 0;
   total_rows_ = 0;
@@ -542,6 +728,7 @@ void SpillableStore::Reset() noexcept {
   active_read_row_ = 0;
   spilled_ = false;
   sealed_ = false;
+  moved_consumed_ = false;
   failure_status_ = Status::kSuccess;
   // Same high-water argument as mem_chunks_: a single oversized frame must not
   // leave scratch_codec_'s capacity pinned across Reset()/reuse cycles.

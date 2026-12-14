@@ -3,13 +3,10 @@
 #define TINYLAMB_EXECUTOR_PARALLEL_INDEX_SCAN_HPP
 
 #include <atomic>
-#include <condition_variable>
 #include <cstddef>
-#include <exception>
+#include <deque>
 #include <memory>
-#include <mutex>
 #include <optional>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -66,12 +63,7 @@ class ParallelIndexScan final : public ExecutorBase {
   };
 
   void Start(size_t batch_size);
-  void RunWorker(size_t batch_size, size_t worker_index);
-  // Deposits a full chunk for |morsel_index|.  One slot per morsel and one
-  // owner per morsel (static rotation), so the owner never races itself;
-  // the deposit blocks while the consumer has not drained the previous chunk
-  // of that morsel (bounded memory, consumer-driven backpressure).
-  bool Deposit(size_t morsel_index, DataChunk chunk);
+  [[nodiscard]] Status DecodeMorsel(size_t morsel_index, size_t batch_size);
   [[nodiscard]] bool KeyEqualsBoundary(
       const Row& row, const std::vector<Value>& boundary) const;
 
@@ -89,19 +81,11 @@ class ParallelIndexScan final : public ExecutorBase {
   std::vector<Morsel> morsels_;
   size_t worker_count_{1};
 
-  std::vector<std::jthread> workers_;
-  // The only mutex this operator takes. Every acquisition is a single scoped
-  // lock (the condition variables wait on it via unique_lock); no second
-  // mutex is ever held while acquiring it, and the base class's sticky-status
-  // mutex is a leaf with no reverse path, so there is no lock order to invert.
-  std::mutex mutex_;
-  std::condition_variable ready_cv_;
-  std::condition_variable space_cv_;
-  // One in-flight chunk slot per morsel plus a done flag; guarded by mutex_.
-  std::vector<std::optional<DataChunk>> morsel_chunk_;
-  std::vector<bool> morsels_done_;
+  std::vector<std::deque<DataChunk>> morsel_chunks_;
+  // Distinct bytes (not std::vector<bool>) so concurrent workers marking
+  // adjacent morsels done never race on a shared bitfield word.
+  std::vector<uint8_t> morsels_done_;
   size_t next_out_morsel_{0};
-  size_t active_workers_{0};
   bool started_{false};
   std::atomic<bool> cancelled_{false};
   Status worker_error_{Status::kSuccess};

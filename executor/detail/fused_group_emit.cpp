@@ -2273,10 +2273,9 @@ Status FusedGroupEmitter::EmitGroups(GroupAt active_group_at) const {
   if (can_direct_emit && !pushed_output) {
     const size_t emit_denom = direct_emit.size() >= 6 ? 2048 : 8192;
     const size_t emit_workers =
-        (raw_aggregates.raw_count_fusion || raw_aggregates.raw_sum_fusion ||
-         fusion->aggregates.empty()) &&
-                ::tinylamb::platform::GetEnv(
-                    "TINYLAMB_DISABLE_PARALLEL_FUSED_EMIT") == nullptr
+        ((raw_aggregates.raw_count_fusion || raw_aggregates.raw_sum_fusion ||
+          fusion->aggregates.empty()) &&
+         !platform::EnvTruthy("TINYLAMB_DISABLE_PARALLEL_FUSED_EMIT"))
             ? ParallelWorkerCount(total_out_groups / emit_denom)
             : 1;
     std::vector<std::vector<ColumnTypeTracker>> emit_col_tracks(
@@ -2297,7 +2296,8 @@ Status FusedGroupEmitter::EmitGroups(GroupAt active_group_at) const {
         }
         for (auto& chunks : shard_chunks) {
           for (ColumnarChunk& chunk : chunks) {
-            out_columnar->AppendChunk(std::move(chunk));
+            RETURN_IF_FAIL(
+                out_columnar->TryAppendChunkStatus(std::move(chunk)));
           }
         }
       } else {
@@ -2305,7 +2305,7 @@ Status FusedGroupEmitter::EmitGroups(GroupAt active_group_at) const {
         RETURN_IF_FAIL(emit_direct_columnar(0, total_out_groups, &chunks,
                                             emit_col_tracks.data()));
         for (ColumnarChunk& chunk : chunks) {
-          out_columnar->AppendChunk(std::move(chunk));
+          RETURN_IF_FAIL(out_columnar->TryAppendChunkStatus(std::move(chunk)));
         }
       }
       if (right_col_owner != nullptr) {

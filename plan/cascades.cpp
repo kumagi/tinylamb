@@ -964,33 +964,34 @@ Expression BuildEqualityOnAllColumns(const Memo& memo,
   // `=` (where NaN = NaN is FALSE). Exclude DOUBLE/ARRAY columns accordingly.
   const auto is_nan_free_setop_domain = [](ValueType t) {
     return t == ValueType::kInt64 || t == ValueType::kVarChar ||
-           t == ValueType::kDate;
+           t == ValueType::kDate || t == ValueType::kBytes;
   };
   const auto column_domain_safe = [&](const ColumnName& col,
                                       std::optional<ValueType> known_type) {
+    const auto& schemas = memo.GetTableSchemas();
+    if (!schemas.empty() && !col.schema.empty()) {
+      if (const auto found = schemas.find(col.schema); found != schemas.end()) {
+        const int offset = found->second.Offset(ColumnName("", col.name));
+        if (offset >= 0) {
+          const Column& col_meta =
+              found->second.GetColumn(static_cast<size_t>(offset));
+          if (col_meta.IsVector()) {
+            return false;
+          }
+          return is_nan_free_setop_domain(col_meta.Type());
+        }
+      }
+    }
     if (known_type.has_value() && *known_type != ValueType::kNull) {
       return is_nan_free_setop_domain(*known_type);
     }
-    const auto& schemas = memo.GetTableSchemas();
     if (schemas.empty()) {
       // No catalog information means the column type is unknown: a DOUBLE
       // (including a NaN produced without any table, e.g. 0.0/0.0) could be
       // present, so this must fail closed like the missing-schema cases below.
       return false;
     }
-    if (col.schema.empty()) {
-      return false;
-    }
-    const auto found = schemas.find(col.schema);
-    if (found == schemas.end()) {
-      return false;
-    }
-    const int offset = found->second.Offset(ColumnName("", col.name));
-    if (offset < 0) {
-      return false;
-    }
-    return is_nan_free_setop_domain(
-        found->second.GetColumn(static_cast<size_t>(offset)).Type());
+    return false;
   };
 
   const auto resolve_column =
@@ -1043,6 +1044,9 @@ Expression BuildEqualityOnAllColumns(const Memo& memo,
   if (expression.output_schema.ColumnCount() > 0) {
     for (size_t i = 0; i < expression.output_schema.ColumnCount(); ++i) {
       const Column& out_col = expression.output_schema.GetColumn(i);
+      if (out_col.IsVector()) {
+        return Expression{};
+      }
       const ColumnName name = out_col.Name();
       const auto left_col = resolve_column(left_group, i, name, left_rel);
       const auto right_col = resolve_column(right_group, i, name, right_rel);
@@ -2174,19 +2178,30 @@ StatusOr<GroupId> Memo::TryBuild(const std::vector<std::string>& relations,
     // MergeScanFilter/AddExpression and rebuild immediately.
     DeriveLogicalProperties(group.id);
   }
-  return EnsureGroup(relations);
+  return TryEnsureGroup(relations);
 }
 
-uint64_t Memo::RelationMask(const std::vector<std::string>& relations) const {
+StatusOr<uint64_t> Memo::TryRelationMask(
+    const std::vector<std::string>& relations) const {
   uint64_t mask = 0;
   for (const std::string& relation : relations) {
     const auto found = relation_index_.find(relation);
     if (found == relation_index_.end()) {
-      CHECK_MSG(false, "relation outside the join graph: " + relation);
+      return StatusError(StatusCode::kNotExists,
+                         "relation outside the join graph: " + relation);
     }
     mask |= uint64_t{1} << found->second;
   }
   return mask;
+}
+
+uint64_t Memo::RelationMask(const std::vector<std::string>& relations) const {
+  const StatusOr<uint64_t> mask = TryRelationMask(relations);
+  if (!mask.HasValue()) {
+    LOG(WARN) << "Memo::RelationMask: " << mask.GetStatus().GetMessage();
+    return 0;
+  }
+  return mask.Value();
 }
 
 bool Memo::ContainsRelation(const std::vector<std::string>& relations) const {
@@ -2352,7 +2367,8 @@ bool Memo::CutConnected(uint64_t left_mask, uint64_t within_mask) const {
       continue;
     }
     const uint64_t mask = conjunct_masks_[i];
-    if ((mask & left_mask) != 0 && (mask & right_mask) != 0) {
+    if ((mask & left_mask) != 0 && (mask & right_mask) != 0 &&
+        (mask & ~within_mask) == 0) {
       return true;
     }
   }
@@ -2440,14 +2456,14 @@ std::vector<GroupId> Memo::DrainTouchedGroups() {
   return touched;
 }
 
-GroupId Memo::EnsureGroup(
+StatusOr<GroupId> Memo::TryEnsureGroup(
     std::vector<std::string>
         relations) {  // NOLINT(misc-no-recursion) // Cascades memo construction
                       // recurses over join operands by design; relation count
                       // is bounded (kMaxJoinEnumerationRelations).
   relations = Normalize(std::move(relations));
   if (relations.empty()) {
-    CHECK_MSG(false, "empty memo group");
+    return StatusError(StatusCode::kInvalidArgument, "empty memo group");
   }
   const std::string key = GroupKey(relations);
   if (const auto found = groups_by_key_.find(key);
@@ -2455,9 +2471,9 @@ GroupId Memo::EnsureGroup(
     return found->second;
   }
 
+  ASSIGN_OR_RETURN(uint64_t, mask, TryRelationMask(relations));
   const GroupId id = groups_.size();
   groups_by_key_.emplace(key, id);
-  const uint64_t mask = RelationMask(relations);
   groups_.push_back(Group{.id = id,
                           .relations = relations,
                           .expressions = {},
@@ -2467,18 +2483,31 @@ GroupId Memo::EnsureGroup(
                           .logical_properties = {}});
   if (relations.size() == 1) {
     groups_.back().filter = ScanFilterFor(groups_.back());
-    AddExpression(id, LogicalExpression{.operation = LogicalOperator::kScan,
-                                        .table = relations.front()});
+    RETURN_IF_FAIL(
+        TryAddExpression(id,
+                         LogicalExpression{.operation = LogicalOperator::kScan,
+                                           .table = relations.front()})
+            .GetStatus());
     return id;
   }
 
   auto [left, right] = relations.size() > kMaxJoinEnumerationRelations
                            ? GreedyConnectedSplit(*this, relations)
                            : ConnectedSplit(*this, relations);
-  const GroupId left_group = EnsureGroup(std::move(left));
-  const GroupId right_group = EnsureGroup(std::move(right));
-  AddExpression(id, NewJoin(left_group, right_group));
+  ASSIGN_OR_RETURN(GroupId, left_group, TryEnsureGroup(std::move(left)));
+  ASSIGN_OR_RETURN(GroupId, right_group, TryEnsureGroup(std::move(right)));
+  RETURN_IF_FAIL(
+      TryAddExpression(id, NewJoin(left_group, right_group)).GetStatus());
   return id;
+}
+
+GroupId Memo::EnsureGroup(std::vector<std::string> relations) {
+  StatusOr<GroupId> ensured = TryEnsureGroup(std::move(relations));
+  if (!ensured.HasValue()) {
+    LOG(WARN) << "Memo::EnsureGroup: " << ensured.GetStatus().GetMessage();
+    return kInvalidGroup;
+  }
+  return ensured.Value();
 }
 
 GroupId Memo::EnsureDerivedGroup(const std::vector<std::string>& relations,
@@ -2503,8 +2532,11 @@ GroupId Memo::EnsureDerivedGroup(const std::vector<std::string>& relations,
   return id;
 }
 
-bool Memo::AddExpression(GroupId group, LogicalExpression expression) {
-  CHECK_MSG(group < groups_.size(), "memo group");
+StatusOr<bool> Memo::TryAddExpression(GroupId group,
+                                      LogicalExpression expression) {
+  if (group >= groups_.size()) {
+    return StatusError(StatusCode::kInvalidArgument, "memo group out of range");
+  }
   Group& target = groups_[group];
   // Normalize an engaged-but-null predicate (Expression{} is a null
   // shared_ptr) to nullopt: callers only test has_value() / operator bool,
@@ -2525,14 +2557,9 @@ bool Memo::AddExpression(GroupId group, LogicalExpression expression) {
       expression.grouping_sets.empty() && !expression.partition_by.empty()) {
     expression.grouping_sets = std::move(expression.partition_by);
   }
+  const auto has_valid_group = [&](GroupId id) { return id < groups_.size(); };
   switch (expression.operation) {
     case LogicalOperator::kScan: {
-      // A relation is scanned by `table` when it IS that table, or when the
-      // catalog-published schema for the relation (an alias such as t1_1)
-      // names that table.  The catalog decides, never the alias spelling:
-      // distinct real tables such as `orders` and `orders_1` stay distinct
-      // (T224), while self_join_elimination's single scan of the shared
-      // base table still belongs to the aliased join group.
       const auto scans_relation = [&](const std::string& rel) {
         if (rel == expression.table) {
           return true;
@@ -2544,7 +2571,8 @@ bool Memo::AddExpression(GroupId group, LogicalExpression expression) {
       if (expression.table.empty() || !expression.children.empty() ||
           expression.predicate ||
           !std::ranges::all_of(target.relations, scans_relation)) {
-        CHECK_MSG(false, "scan does not belong to memo group");
+        return StatusError(StatusCode::kInvalidArgument,
+                           "scan does not belong to memo group");
       }
     } break;
     case LogicalOperator::kValues:
@@ -2557,15 +2585,26 @@ bool Memo::AddExpression(GroupId group, LogicalExpression expression) {
     case LogicalOperator::kApply: {
       if (expression.children.size() == 1) {
         if (expression.children[0] == target.id) {
-          CHECK_MSG(false, "logical operator references its own group");
+          return StatusError(StatusCode::kInvalidArgument,
+                             "logical operator references its own group");
+        }
+        if (!has_valid_group(expression.children[0])) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "apply child group out of range");
         }
         break;
       }
       if (expression.children.size() != 2) {
-        CHECK_MSG(false, "apply must have one or two child groups");
+        return StatusError(StatusCode::kInvalidArgument,
+                           "apply must have one or two child groups");
       }
-      const Group& left = Get(expression.children[0]);
-      const Group& right = Get(expression.children[1]);
+      if (!has_valid_group(expression.children[0]) ||
+          !has_valid_group(expression.children[1])) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "apply child group out of range");
+      }
+      const Group& left = groups_[expression.children[0]];
+      const Group& right = groups_[expression.children[1]];
       const bool exact_masks =
           left.relation_mask != 0 && right.relation_mask != 0 &&
           target.relation_mask != 0 &&
@@ -2579,7 +2618,8 @@ bool Memo::AddExpression(GroupId group, LogicalExpression expression) {
         if ((left.relation_mask & right.relation_mask) != 0 ||
             (left.relation_mask | right.relation_mask) !=
                 target.relation_mask) {
-          CHECK_MSG(false, "apply children are not equivalent to group");
+          return StatusError(StatusCode::kInvalidArgument,
+                             "apply children are not equivalent to group");
         }
       } else {
         std::vector<std::string> intersection;
@@ -2588,20 +2628,32 @@ bool Memo::AddExpression(GroupId group, LogicalExpression expression) {
         if (!intersection.empty() ||
             UnionRelations(left.relations, right.relations) !=
                 target.relations) {
-          CHECK_MSG(false, "apply children are not equivalent to group");
+          return StatusError(StatusCode::kInvalidArgument,
+                             "apply children are not equivalent to group");
         }
       }
       break;
     }
     case LogicalOperator::kRecursiveCte: {
       if (expression.children.empty() || expression.children.size() == 1) {
+        if (!expression.children.empty() &&
+            !has_valid_group(expression.children[0])) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "recursive cte child group out of range");
+        }
         break;
       }
       if (expression.children.size() != 2) {
-        CHECK_MSG(false, "recursive cte must have at most two child groups");
+        return StatusError(StatusCode::kInvalidArgument,
+                           "recursive cte must have at most two child groups");
       }
-      const Group& left = Get(expression.children[0]);
-      const Group& right = Get(expression.children[1]);
+      if (!has_valid_group(expression.children[0]) ||
+          !has_valid_group(expression.children[1])) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "recursive cte child group out of range");
+      }
+      const Group& left = groups_[expression.children[0]];
+      const Group& right = groups_[expression.children[1]];
       const bool exact_masks =
           left.relation_mask != 0 && right.relation_mask != 0 &&
           target.relation_mask != 0 &&
@@ -2625,17 +2677,24 @@ bool Memo::AddExpression(GroupId group, LogicalExpression expression) {
             UnionRelations(left.relations, right.relations) != target.relations;
       }
       if (mismatch && target.tag.empty()) {
-        CHECK_MSG(false, "join children are not equivalent to group");
+        return StatusError(StatusCode::kInvalidArgument,
+                           "join children are not equivalent to group");
       }
       break;
     }
     case LogicalOperator::kSemiJoin:
     case LogicalOperator::kAntiJoin: {
       if (expression.children.size() != 2) {
-        CHECK_MSG(false, "semi/anti join must have two child groups");
+        return StatusError(StatusCode::kInvalidArgument,
+                           "semi/anti join must have two child groups");
       }
-      const Group& left = Get(expression.children[0]);
-      const Group& right = Get(expression.children[1]);
+      if (!has_valid_group(expression.children[0]) ||
+          !has_valid_group(expression.children[1])) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "semi/anti join child group out of range");
+      }
+      const Group& left = groups_[expression.children[0]];
+      const Group& right = groups_[expression.children[1]];
       const bool exact_masks =
           left.relation_mask != 0 && right.relation_mask != 0 &&
           target.relation_mask != 0 &&
@@ -2653,7 +2712,8 @@ bool Memo::AddExpression(GroupId group, LogicalExpression expression) {
                          UnionRelations(left.relations, right.relations) ==
                              target.relations);
       if (!equivalent) {
-        CHECK_MSG(false, "join children are not equivalent to group");
+        return StatusError(StatusCode::kInvalidArgument,
+                           "join children are not equivalent to group");
       }
       break;
     }
@@ -2664,7 +2724,14 @@ bool Memo::AddExpression(GroupId group, LogicalExpression expression) {
     case LogicalOperator::kExcept:
     case LogicalOperator::kExceptAll: {
       if (expression.children.size() < 2) {
-        CHECK_MSG(false, "set operation needs at least two children");
+        return StatusError(StatusCode::kInvalidArgument,
+                           "set operation needs at least two children");
+      }
+      for (const GroupId child : expression.children) {
+        if (!has_valid_group(child)) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "set operation child group out of range");
+        }
       }
       bool exact_masks =
           target.relation_mask != 0 &&
@@ -2673,7 +2740,7 @@ bool Memo::AddExpression(GroupId group, LogicalExpression expression) {
       uint64_t combined_mask = 0;
       if (exact_masks) {
         for (const GroupId child : expression.children) {
-          const Group& child_group = Get(child);
+          const Group& child_group = groups_[child];
           if (child_group.relation_mask == 0 ||
               static_cast<size_t>(std::popcount(child_group.relation_mask)) !=
                   child_group.relations.size()) {
@@ -2685,17 +2752,19 @@ bool Memo::AddExpression(GroupId group, LogicalExpression expression) {
       }
       if (exact_masks) {
         if (combined_mask != target.relation_mask) {
-          CHECK_MSG(false,
-                    "set operation children are not equivalent to group");
+          return StatusError(
+              StatusCode::kInvalidArgument,
+              "set operation children are not equivalent to group");
         }
       } else {
         std::vector<std::string> relations;
         for (const GroupId child : expression.children) {
-          relations = UnionRelations(relations, Get(child).relations);
+          relations = UnionRelations(relations, groups_[child].relations);
         }
         if (relations != target.relations) {
-          CHECK_MSG(false,
-                    "set operation children are not equivalent to group");
+          return StatusError(
+              StatusCode::kInvalidArgument,
+              "set operation children are not equivalent to group");
         }
       }
       break;
@@ -2712,18 +2781,19 @@ bool Memo::AddExpression(GroupId group, LogicalExpression expression) {
     case LogicalOperator::kUnnest:
     case LogicalOperator::kSample: {
       if (expression.children.size() != 1) {
-        CHECK_MSG(false, "single-child logical operator");
+        return StatusError(StatusCode::kInvalidArgument,
+                           "single-child logical operator");
       }
       if (expression.children[0] == group) {
-        CHECK_MSG(false, "logical operator references its own group");
+        return StatusError(StatusCode::kInvalidArgument,
+                           "logical operator references its own group");
       }
-      const Group& child_group = Get(expression.children[0]);
+      if (!has_valid_group(expression.children[0])) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "single-child logical operator child out of range");
+      }
+      const Group& child_group = groups_[expression.children[0]];
       const auto& child_rels = child_group.relations;
-      // A unary operator preserves the exact relation set. Compare as sets
-      // (the two vectors may list the same aliases in a different order):
-      // the old "all relations name the same physical table" escape hatch
-      // let {t AS a, t AS b} and {t AS a} mix in one chain, violating
-      // "one group, one meaning" for self-joins.
       const bool exact_masks =
           child_group.relation_mask != 0 && target.relation_mask != 0 &&
           static_cast<size_t>(std::popcount(child_group.relation_mask)) ==
@@ -2739,26 +2809,31 @@ bool Memo::AddExpression(GroupId group, LogicalExpression expression) {
                           target.relations.end();
                  }));
       if (!same_relation_set) {
-        CHECK_MSG(false, "operator must preserve the group's relation set");
+        return StatusError(StatusCode::kInvalidArgument,
+                           "operator must preserve the group's relation set");
       }
       if (expression.operation == LogicalOperator::kSelection &&
           (!expression.predicate || !*expression.predicate)) {
-        CHECK_MSG(false, "selection must carry a predicate");
+        return StatusError(StatusCode::kInvalidArgument,
+                           "selection must carry a predicate");
       }
       if ((expression.operation == LogicalOperator::kProjection ||
            expression.operation == LogicalOperator::kAggregation) &&
           expression.target_list.empty()) {
-        CHECK_MSG(false, "projection/aggregation needs a target list");
+        return StatusError(StatusCode::kInvalidArgument,
+                           "projection/aggregation needs a target list");
       }
       if ((expression.operation == LogicalOperator::kSort ||
            expression.operation == LogicalOperator::kTopN) &&
           (expression.target_list.empty() ||
            expression.target_list.size() != expression.sort_ascending.size())) {
-        CHECK_MSG(false, "sort needs one direction per key");
+        return StatusError(StatusCode::kInvalidArgument,
+                           "sort needs one direction per key");
       }
       if (expression.operation == LogicalOperator::kTopN &&
           expression.limit_count == 0) {
-        CHECK_MSG(false, "top-n needs a finite limit");
+        return StatusError(StatusCode::kInvalidArgument,
+                           "top-n needs a finite limit");
       }
       break;
     }
@@ -2863,13 +2938,40 @@ bool Memo::AddExpression(GroupId group, LogicalExpression expression) {
   return true;
 }
 
+bool Memo::AddExpression(GroupId group, LogicalExpression expression) {
+  StatusOr<bool> added = TryAddExpression(group, std::move(expression));
+  if (!added.HasValue()) {
+    LOG(WARN) << "Memo::AddExpression: " << added.GetStatus().GetMessage();
+    return false;
+  }
+  return added.Value();
+}
+
+StatusOr<const Group*> Memo::TryGet(GroupId group) const {
+  if (group >= groups_.size()) {
+    return StatusError(StatusCode::kInvalidArgument, "memo group out of range");
+  }
+  return &groups_[group];
+}
+
+StatusOr<Group*> Memo::TryGet(GroupId group) {
+  if (group >= groups_.size()) {
+    return StatusError(StatusCode::kInvalidArgument, "memo group out of range");
+  }
+  return &groups_[group];
+}
+
 const Group& Memo::Get(GroupId group) const {
-  CHECK_MSG(group < groups_.size(), "memo group");
+  if (group >= groups_.size()) {
+    throw std::out_of_range("memo group out of range");
+  }
   return groups_[group];
 }
 
 Group& Memo::Get(GroupId group) {
-  CHECK_MSG(group < groups_.size(), "memo group");
+  if (group >= groups_.size()) {
+    throw std::out_of_range("memo group out of range");
+  }
   return groups_[group];
 }
 
@@ -3057,8 +3159,9 @@ void EnumerateJoinGroup(Memo& memo, GroupId group,
   }
   std::array<uint64_t, 64> adjacent{};
   for (size_t a = 0; a < n; ++a) {
+    const uint64_t neighbors = memo.NeighborBits(global_bit[a], within);
     for (size_t b = a + 1; b < n; ++b) {
-      if (memo.CutConnected(global_bit[a], global_bit[a] | global_bit[b])) {
+      if ((neighbors & global_bit[b]) != 0) {
         adjacent[a] |= uint64_t{1} << b;
         adjacent[b] |= uint64_t{1} << a;
       }

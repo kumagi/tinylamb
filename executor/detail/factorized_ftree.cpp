@@ -17,80 +17,96 @@
 #include "executor/detail/factorized_ftree.hpp"
 
 #include <algorithm>
+#include <new>
 
 namespace tinylamb {
 
-void FactorizedBranchIndex::Build(const uint64_t* keys, const int64_t* vals,
-                                  size_t n) {
-  slices_.clear();
-  packed_vals_.resize(n);
+bool FactorizedBranchIndex::TryBuild(const uint64_t* keys, const int64_t* vals,
+                                     size_t n) {
+  slices_.Clear();
+  packed_vals_.clear();
+  charge_.ReleaseAll();
   if (n == 0) {
-    return;
+    return true;
   }
+  const size_t val_bytes = n * sizeof(int64_t);
+  if (!charge_.TryAdd(val_bytes)) {
+    return false;
+  }
+  packed_vals_.resize(n);
 
-  // Pass 1: count rows per distinct join key.
-  slices_.reserve((n / 4) + 16);
+  // Pass 1: count rows per distinct join key (charged in slices_).
   for (size_t i = 0; i < n; ++i) {
-    ++slices_[keys[i]].count;
+    bool inserted = false;
+    FactorizedSliceSummary* s = slices_.TryEmplaceCharged(
+        static_cast<int64_t>(keys[i]), charge_, &inserted);
+    if (s == nullptr) {
+      slices_.Clear();
+      packed_vals_.clear();
+      charge_.ReleaseAll();
+      return false;
+    }
+    if (inserted) {
+      *s = FactorizedSliceSummary{};
+    }
+    ++s->count;
   }
 
   // Pass 2: compute prefix-sum slice offsets.
   uint32_t cursor = 0;
-  for (auto& [k, s] : slices_) {
-    (void)k;
+  slices_.ForEach([&](int64_t, FactorizedSliceSummary& s) {
     s.offset = cursor;
     cursor += s.count;
     s.count = 0;  // reuse as write cursor
-  }
+  });
 
-  // Pass 3: scatter values into contiguous per-key slices.
+  // Pass 3: scatter values into contiguous per-key slices and precompute
+  // immutable (sum, min_val, max_val) summaries so concurrent reads are
+  // race-free.
   for (size_t i = 0; i < n; ++i) {
-    auto& s = slices_[keys[i]];
-    packed_vals_[s.offset + s.count] = vals[i];
-    ++s.count;
+    FactorizedSliceSummary* s =
+        slices_.FindMutable(static_cast<int64_t>(keys[i]));
+    const int64_t v = vals[i];
+    packed_vals_[s->offset + s->count] = v;
+    ++s->count;
+    s->sum += v;
+    s->min_val = std::min(v, s->min_val);
+    s->max_val = std::max(v, s->max_val);
+  }
+  return true;
+}
+
+void FactorizedBranchIndex::Build(const uint64_t* keys, const int64_t* vals,
+                                  size_t n) {
+  if (!TryBuild(keys, vals, n)) {
+    throw std::bad_alloc();
   }
 }
 
 const FactorizedSliceSummary* FactorizedBranchIndex::FindSlice(
     uint64_t key) const noexcept {
-  const auto it = slices_.find(key);
-  if (it == slices_.end()) {
-    return nullptr;
-  }
-  return &it->second;
+  return slices_.Find(static_cast<int64_t>(key));
 }
 
-void FactorizedBranchIndex::EnsureSummary(
-    const FactorizedSliceSummary* slice) const noexcept {
-  if (slice == nullptr || slice->summary_cached) {
-    return;
-  }
-  const int64_t* data = packed_vals_.data() + slice->offset;
-  const uint32_t cnt = slice->count;
-  int64_t sum = 0;
-  int64_t mn = std::numeric_limits<int64_t>::max();
-  int64_t mx = std::numeric_limits<int64_t>::min();
-  for (uint32_t i = 0; i < cnt; ++i) {
-    const int64_t v = data[i];
-    sum += v;
-    mn = std::min(v, mn);
-    mx = std::max(v, mx);
-  }
-  slice->sum = sum;
-  slice->min_val = mn;
-  slice->max_val = mx;
-  slice->summary_cached = true;
-}
-
-void FactorizedThreeWayTree::Build(const uint64_t* a_keys,
-                                   const int64_t* a_vals, size_t a_n,
-                                   const uint64_t* b_k1, const uint64_t* b_k2,
-                                   const int64_t* b_vals, size_t b_n,
-                                   const uint64_t* c_keys,
-                                   const int64_t* c_vals, size_t c_n) {
-  branch_a_.Build(a_keys, a_vals, a_n);
-  branch_c_.Build(c_keys, c_vals, c_n);
+bool FactorizedThreeWayTree::TryBuild(
+    const uint64_t* a_keys, const int64_t* a_vals, size_t a_n,
+    const uint64_t* b_k1, const uint64_t* b_k2, const int64_t* b_vals,
+    size_t b_n, const uint64_t* c_keys, const int64_t* c_vals, size_t c_n) {
   product_nodes_.clear();
+  product_charge_.ReleaseAll();
+  if (!branch_a_.TryBuild(a_keys, a_vals, a_n) ||
+      !branch_c_.TryBuild(c_keys, c_vals, c_n)) {
+    return false;
+  }
+  if (b_n == 0) {
+    return true;
+  }
+  const size_t node_bytes = b_n * sizeof(ProductNode);
+  if (!product_charge_.TryAdd(node_bytes)) {
+    branch_a_ = FactorizedBranchIndex{};
+    branch_c_ = FactorizedBranchIndex{};
+    return false;
+  }
   product_nodes_.reserve(b_n);
 
   for (size_t i = 0; i < b_n; ++i) {
@@ -105,14 +121,24 @@ void FactorizedThreeWayTree::Build(const uint64_t* a_keys,
     product_nodes_.push_back(
         ProductNode{.b_val = b_vals[i], .a_slice = sa, .c_slice = sc});
   }
+  return true;
+}
+
+void FactorizedThreeWayTree::Build(const uint64_t* a_keys,
+                                   const int64_t* a_vals, size_t a_n,
+                                   const uint64_t* b_k1, const uint64_t* b_k2,
+                                   const int64_t* b_vals, size_t b_n,
+                                   const uint64_t* c_keys,
+                                   const int64_t* c_vals, size_t c_n) {
+  if (!TryBuild(a_keys, a_vals, a_n, b_k1, b_k2, b_vals, b_n, c_keys, c_vals,
+                c_n)) {
+    throw std::bad_alloc();
+  }
 }
 
 FactorizedThreeWayAggResult FactorizedThreeWayTree::Aggregate() const noexcept {
   FactorizedThreeWayAggResult res;
   for (const ProductNode& node : product_nodes_) {
-    branch_a_.EnsureSummary(node.a_slice);
-    branch_c_.EnsureSummary(node.c_slice);
-
     const uint64_t na = node.a_slice->count;
     const uint64_t nc = node.c_slice->count;
     const uint64_t pairs = na * nc;
@@ -124,10 +150,10 @@ FactorizedThreeWayAggResult FactorizedThreeWayTree::Aggregate() const noexcept {
     // Distributivity over Cartesian product:
     //   sum_{(a, c) in A x C} (a * c) = (sum_a) * (sum_c)
     res.sum_a_mul_c += node.a_slice->sum * node.c_slice->sum;
-    res.min_a_plus_c =
-        std::min(res.min_a_plus_c, node.a_slice->min_val + node.c_slice->min_val);
-    res.max_a_plus_c =
-        std::max(res.max_a_plus_c, node.a_slice->max_val + node.c_slice->max_val);
+    res.min_a_plus_c = std::min(res.min_a_plus_c,
+                                node.a_slice->min_val + node.c_slice->min_val);
+    res.max_a_plus_c = std::max(res.max_a_plus_c,
+                                node.a_slice->max_val + node.c_slice->max_val);
   }
   return res;
 }

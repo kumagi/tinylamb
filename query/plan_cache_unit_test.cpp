@@ -48,22 +48,22 @@ std::shared_ptr<const PreparedValues> Vals(std::vector<Value> values) {
 
 }  // namespace
 
-TEST(VolatileFingerprintTest, SaturationIsBoundedAndCannotReviveStalePlans) {
+TEST(VolatileFingerprintTest, EvictsLruAtCapacityWithoutPermanentSaturation) {
   PreparedPlanSessionCache session;
   ScopedPreparedPlanSession scope(&session);
   for (size_t i = 0; i < kVolatileFingerprintCapacity; ++i) {
     EXPECT_TRUE(MarkFingerprintVolatile("fold-" + std::to_string(i)));
   }
-  EXPECT_FALSE(MarkFingerprintVolatile("overflow"));
-  EXPECT_TRUE(session.volatile_fingerprints.empty());
-  for (size_t i = 0; i < kVolatileFingerprintCapacity * 2; ++i) {
-    const std::string key = "fold-" + std::to_string(i);
-    EXPECT_FALSE(MarkFingerprintVolatile(key));
-    DemoteVolatileFingerprint(key, true);
-    EXPECT_TRUE(IsVolatileSpecializedPlan(key));
-  }
-  EXPECT_TRUE(IsVolatileSpecializedPlan("globally-cached-stale-plan"));
-  EXPECT_TRUE(session.volatile_fingerprints.empty());
+  EXPECT_EQ(session.volatile_fingerprints.size(), kVolatileFingerprintCapacity);
+
+  // Touching fold-0 keeps it hot so overflowing evicts fold-1 instead.
+  EXPECT_TRUE(IsVolatileSpecializedPlan("fold-0"));
+  EXPECT_TRUE(MarkFingerprintVolatile("overflow"));
+  EXPECT_EQ(session.volatile_fingerprints.size(), kVolatileFingerprintCapacity);
+  EXPECT_TRUE(IsVolatileSpecializedPlan("fold-0"));
+  EXPECT_FALSE(IsVolatileSpecializedPlan("fold-1"));
+  EXPECT_TRUE(IsVolatileSpecializedPlan("overflow"));
+
   PreparedPlanSessionCache other;
   ScopedPreparedPlanSession other_scope(&other);
   EXPECT_FALSE(IsVolatileSpecializedPlan("fold-0"));
@@ -86,6 +86,62 @@ TEST(VolatileFingerprintTest, FailedCompileKeepsOnlyAppliedFoldsVolatile) {
     };
     EXPECT_THROW(compile(), std::runtime_error);
     EXPECT_EQ(IsVolatileSpecializedPlan(key), apply_fold);
+  }
+}
+
+TEST(PlanCacheOptTogglesTest, RuntimeOptimizerEnvVarsAffectToggleBits) {
+  struct ScopedEnv {
+    std::string name;
+    std::optional<std::string> prev;
+    ScopedEnv(const char* n, const char* v) : name(n) {
+      if (const char* p = ::tinylamb::platform::GetEnv(n); p != nullptr) {
+        prev = p;
+      }
+      if (v != nullptr) {
+        ::tinylamb::platform::SetEnv(n, v, 1);
+      } else {
+        ::tinylamb::platform::UnsetEnv(n);
+      }
+    }
+    ~ScopedEnv() {
+      if (prev.has_value()) {
+        ::tinylamb::platform::SetEnv(name.c_str(), prev->c_str(), 1);
+      } else {
+        ::tinylamb::platform::UnsetEnv(name.c_str());
+      }
+    }
+  };
+  const ScopedEnv clear_scalar("TINYLAMB_SCALAR_FN_CASCADES", nullptr);
+  const ScopedEnv clear_cte("TINYLAMB_DISABLE_EAGER_CTE_COST_GUARD", nullptr);
+  const ScopedEnv clear_dis("TINYLAMB_DISABLE_GROUPED_PIPELINE", nullptr);
+  const ScopedEnv clear_en("TINYLAMB_ENABLE_GROUPED_PIPELINE", nullptr);
+  const ScopedEnv clear_route("TINYLAMB_GROUPED_ROUTE", nullptr);
+  const uint64_t baseline = CurrentPlanOptToggleBits();
+
+  {
+    const ScopedEnv e("TINYLAMB_SCALAR_FN_CASCADES", "1");
+    EXPECT_NE(CurrentPlanOptToggleBits(), baseline);
+  }
+  {
+    const ScopedEnv e("TINYLAMB_DISABLE_EAGER_CTE_COST_GUARD", "1");
+    EXPECT_NE(CurrentPlanOptToggleBits(), baseline);
+  }
+  {
+    const ScopedEnv e("TINYLAMB_DISABLE_GROUPED_PIPELINE", "1");
+    EXPECT_NE(CurrentPlanOptToggleBits(), baseline);
+  }
+  {
+    const ScopedEnv e("TINYLAMB_ENABLE_GROUPED_PIPELINE", "1");
+    EXPECT_NE(CurrentPlanOptToggleBits(), baseline);
+  }
+  {
+    const ScopedEnv e1("TINYLAMB_GROUPED_ROUTE", "cascades");
+    const uint64_t cascades_bits = CurrentPlanOptToggleBits();
+    EXPECT_NE(cascades_bits, baseline);
+    const ScopedEnv e2("TINYLAMB_GROUPED_ROUTE", "relational");
+    const uint64_t relational_bits = CurrentPlanOptToggleBits();
+    EXPECT_NE(relational_bits, baseline);
+    EXPECT_NE(relational_bits, cascades_bits);
   }
 }
 

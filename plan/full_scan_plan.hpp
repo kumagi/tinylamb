@@ -93,6 +93,9 @@ class FullScanPlan : public PlanBase {
   // compares, no max-rows, no clustered-order claim) is its responsibility.
   FullScanPlan(const FullScanPlan& base, std::vector<slot_t> projection);
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kFullScan;
+  }
   Executor EmitExecutor(TransactionContext& txn) const override;
 
   [[nodiscard]] const Table* ScanSource() const override { return &table_; }

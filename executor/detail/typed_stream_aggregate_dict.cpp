@@ -1,12 +1,20 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include <atomic>
 #include <charconv>
+#include <iostream>
+#include <unordered_map>
 
+#include "common/hash.hpp"
 #include "common/platform/process.hpp"
+#include "common/regex_guard.hpp"
 #include "executor/detail/analytics_factorized_join.hpp"
+#include "executor/detail/timestamp_trunc_kernel.hpp"
 #include "executor/detail/typed_stream_aggregate_internal.hpp"
 #include "executor/detail/zippy_topk_agg.hpp"
+#include "expression/case_expression.hpp"
+#include "expression/parameter_slot.hpp"
 #include "expression/pax_jit.hpp"
+#include "table/table.hpp"
 
 namespace tinylamb::relational_detail {
 
@@ -74,6 +82,98 @@ bool HasPostAggItem(const TypedAggregationPlan& plan) {
   return std::ranges::any_of(plan.emit_items, composite) ||
          std::ranges::any_of(plan.order_items, composite);
 }
+
+template <typename ResolveTypeFn>
+std::vector<Column> BuildEmitColumns(const SelectStatement& statement,
+                                     const TypedAggregationPlan& plan,
+                                     ResolveTypeFn&& resolve_type) {
+  std::vector<Column> columns;
+  columns.reserve(statement.SelectList().size());
+  for (size_t i = 0; i < statement.SelectList().size(); ++i) {
+    ValueType col_type = ValueType::kNull;
+    bool col_unsigned = false;
+    if (i < plan.emit_items.size()) {
+      const auto& item = plan.emit_items[i];
+      if (item.constant) {
+        col_type = ValueTypeOf(*item.constant);
+        col_unsigned = item.constant->IsUnsigned();
+      } else {
+        col_type = resolve_type(item);
+      }
+    }
+    columns.emplace_back(ProjectionName(statement.SelectList()[i], i),
+                         col_type);
+    columns.back().SetUnsigned(col_unsigned);
+  }
+  return columns;
+}
+
+void UpdateNullColumnTypes(std::vector<Column>& columns,
+                           const std::vector<Value>& values) {
+  for (size_t i = 0; i < columns.size() && i < values.size(); ++i) {
+    if (columns[i].Type() == ValueType::kNull && !values[i].IsNull()) {
+      columns[i] = Column(columns[i].Name(), ValueTypeOf(values[i]));
+      columns[i].SetUnsigned(values[i].IsUnsigned());
+    }
+  }
+}
+
+void RecordAggRuntimeStats(ExecutionRuntime* runtime, size_t scan_rows,
+                           size_t input_rows, size_t agg_count, size_t groups,
+                           bool has_limit, size_t capacity, size_t topn_inputs,
+                           std::chrono::steady_clock::time_point started) {
+  if (runtime == nullptr) {
+    return;
+  }
+  runtime->scan_rows += scan_rows;
+  runtime->scan_output_rows += input_rows;
+  ++runtime->typed_parallel_aggregations;
+  runtime->aggregate_input_rows += input_rows;
+  runtime->aggregate_updates += input_rows * agg_count;
+  runtime->aggregate_groups += groups;
+  if (has_limit) {
+    ++runtime->topn_finish_uses;
+    runtime->topn_finish_capacity = capacity;
+    runtime->topn_finish_input_rows = topn_inputs;
+  }
+  runtime->aggregate_ms += ElapsedMs(started);
+}
+
+template <typename GetCountFn, typename GetSumFn, typename TieBreakFn>
+bool TryRadixSortCountOrIntSum(const TypedAggregationPlan& plan,
+                               bool forbid_key_arg, std::vector<size_t>& order,
+                               GetCountFn&& get_count, GetSumFn&& get_sum,
+                               TieBreakFn&& tie_break) {
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_RADIX_SORT") ||
+      order.size() < 1024 || plan.order_items.size() != 1) {
+    return false;
+  }
+  const auto& item = plan.order_items[0];
+  if (item.constant || item.is_key || item.dependent_key || forbid_key_arg) {
+    return false;
+  }
+  const bool asc = plan.order_ascending[0];
+  const auto sum_key = get_sum(item.index);
+  const bool is_count = !sum_key.has_value();
+  if (!is_count && plan.aggregates[item.index].aggregate->GetType() !=
+                       AggregationType::kSum) {
+    return false;
+  }
+  // Lean proof:
+  // lean/TinylambOpt/ResearchProofs/StableRadix.lean
+  // (sound)
+  RadixSortIndicesByUint64Key(
+      order,
+      [&](size_t g) noexcept -> uint64_t {
+        if (is_count) {
+          const uint64_t c = get_count(item.index, g);
+          return asc ? c : ~c;
+        }
+        return EncodeSignedInt64ForRadix((*sum_key)(g), asc);
+      },
+      tie_break);
+  return true;
+}
 }  // namespace
 
 // A proven unique grouping key makes every group a singleton. COUNT(*) is
@@ -112,7 +212,7 @@ StatusOr<std::optional<Relation>> TryUniqueGroupLimit(
   for (const auto& item : plan.order_items) {
     if (!item.constant &&
         (item.is_key || item.dependent_key ||
-         !IsCountStar(*plan.aggregates[item.index].aggregate))) {
+         !IsCountStarAggregate(*plan.aggregates[item.index].aggregate))) {
       return std::optional<Relation>{};
     }
   }
@@ -126,7 +226,7 @@ StatusOr<std::optional<Relation>> TryUniqueGroupLimit(
         !aggregate.TrailingArgs().empty()) {
       return std::optional<Relation>{};
     }
-    if (IsCountStar(aggregate)) {
+    if (IsCountStarAggregate(aggregate)) {
       continue;
     }
     if (!input.column || input.child || input.conditional || input.int_expr ||
@@ -158,35 +258,26 @@ StatusOr<std::optional<Relation>> TryUniqueGroupLimit(
   const auto started = std::chrono::steady_clock::now();
   Relation output(runtime);
   size_t visited = 0;
-  std::vector<Column> columns;
-  for (size_t i = 0; i < plan.emit_items.size(); ++i) {
-    const auto& item = plan.emit_items[i];
-    ValueType type = ValueType::kNull;
-    bool is_unsigned = false;
-    if (item.constant) {
-      type = ValueTypeOf(*item.constant);
-      is_unsigned = item.constant->IsUnsigned();
-    } else if (item.is_key) {
-      const auto& column = schema.GetColumn(plan.key_offsets[item.index]);
-      type = column.Type();
-      is_unsigned = column.IsUnsigned();
-    } else {
-      const auto& input = plan.aggregates[item.index];
-      const auto kind = input.aggregate->GetType();
-      if (kind == AggregationType::kCount) {
-        type = ValueType::kInt64;
-      } else if (kind == AggregationType::kAvg) {
-        type = ValueType::kDouble;
-      } else {
-        if (!input.column.has_value()) {
-          return StatusError(StatusCode::kRuntimeError,
-                             "aggregate input column is missing");
+  std::vector<Column> columns = BuildEmitColumns(
+      statement, plan, [&](const TypedEmitItem& item) -> ValueType {
+        if (item.is_key) {
+          return schema.GetColumn(plan.key_offsets[item.index]).Type();
         }
-        type = schema.GetColumn(input.column.value()).Type();
-      }
+        const auto& input = plan.aggregates[item.index];
+        const auto kind = input.aggregate->GetType();
+        if (kind == AggregationType::kCount) {
+          return ValueType::kInt64;
+        }
+        return kind == AggregationType::kAvg
+                   ? ValueType::kDouble
+                   : schema.GetColumn(input.column.value_or(0)).Type();
+      });
+  for (size_t i = 0; i < plan.emit_items.size() && i < columns.size(); ++i) {
+    if (plan.emit_items[i].is_key) {
+      columns[i].SetUnsigned(
+          schema.GetColumn(plan.key_offsets[plan.emit_items[i].index])
+              .IsUnsigned());
     }
-    columns.emplace_back(ProjectionName(statement.SelectList()[i], i), type);
-    columns.back().SetUnsigned(is_unsigned);
   }
   for (const auto& block : store.blocks) {
     for (size_t row = 0; row < block.row_count && output.TotalRows() < capacity;
@@ -225,7 +316,7 @@ StatusOr<std::optional<Relation>> TryUniqueGroupLimit(
         const auto& input = plan.aggregates[a];
         AggregateAccumulator state(input.aggregate, shapes[a]);
         Value aggregate_input(1);
-        if (!IsCountStar(*input.aggregate)) {
+        if (!IsCountStarAggregate(*input.aggregate)) {
           if (!input.column.has_value()) {
             return StatusError(StatusCode::kRuntimeError,
                                "aggregate input column is missing");
@@ -354,8 +445,8 @@ StatusOr<std::optional<Relation>> TryPartitionedNumericTopN(
   if (HasPostAggItem(plan)) {
     return std::optional<Relation>{};
   }
-  if (::tinylamb::platform::GetEnv(
-          "TINYLAMB_DISABLE_PARTITIONED_NUMERIC_AGG") != nullptr ||
+  if (::tinylamb::platform::EnvTruthy(
+          "TINYLAMB_DISABLE_PARTITIONED_NUMERIC_AGG") ||
       plan.key_offsets.empty() || !plan.dependent_key_programs.empty() ||
       !plan.filter_programs.empty() || !plan.filter_disjunctions.empty() ||
       statement.Having() || statement.Distinct() || !statement.HasLimit() ||
@@ -382,7 +473,8 @@ StatusOr<std::optional<Relation>> TryPartitionedNumericTopN(
   std::vector<size_t> slots(plan.aggregates.size(), SIZE_MAX);
   for (size_t a = 0; a < plan.aggregates.size(); ++a) {
     const auto& input = plan.aggregates[a];
-    if (IsCountStar(*input.aggregate) && !input.aggregate->Distinct()) {
+    if (IsCountStarAggregate(*input.aggregate) &&
+        !input.aggregate->Distinct()) {
       continue;
     }
     const auto* column =
@@ -464,28 +556,16 @@ StatusOr<std::optional<Relation>> TryPartitionedNumericTopN(
         zentries.resize(capacity);
       }
       Relation output(runtime);
-      std::vector<Column> columns;
-      columns.reserve(statement.SelectList().size());
-      for (size_t i = 0; i < statement.SelectList().size(); ++i) {
-        ValueType col_type = ValueType::kNull;
-        bool col_unsigned = false;
-        if (i < plan.emit_items.size()) {
-          const auto& item = plan.emit_items[i];
-          if (item.constant) {
-            col_type = ValueTypeOf(*item.constant);
-            col_unsigned = item.constant->IsUnsigned();
-          } else if (item.is_key) {
-            const Column& src = schema.GetColumn(plan.key_offsets[item.index]);
-            col_type = src.Type() == ValueType::kDate ? ValueType::kDate
-                                                      : ValueType::kInt64;
-          } else {
-            col_type = ValueType::kInt64;
-          }
-        }
-        columns.emplace_back(ProjectionName(statement.SelectList()[i], i),
-                             col_type);
-        columns.back().SetUnsigned(col_unsigned);
-      }
+      std::vector<Column> columns = BuildEmitColumns(
+          statement, plan, [&](const TypedEmitItem& item) -> ValueType {
+            if (item.is_key) {
+              return schema.GetColumn(plan.key_offsets[item.index]).Type() ==
+                             ValueType::kDate
+                         ? ValueType::kDate
+                         : ValueType::kInt64;
+            }
+            return ValueType::kInt64;
+          });
       const bool key_is_date =
           schema.GetColumn(plan.key_offsets[0]).Type() == ValueType::kDate;
       for (const auto& entry : zentries) {
@@ -501,28 +581,15 @@ StatusOr<std::optional<Relation>> TryPartitionedNumericTopN(
             values.emplace_back(entry.agg);
           }
         }
-        for (size_t i = 0; i < columns.size(); ++i) {
-          if (columns[i].Type() == ValueType::kNull && !values[i].IsNull()) {
-            columns[i] = Column(columns[i].Name(), ValueTypeOf(values[i]));
-            columns[i].SetUnsigned(values[i].IsUnsigned());
-          }
-        }
+        UpdateNullColumnTypes(columns, values);
         output.AddRow(Row(std::move(values)));
       }
       RETURN_IF_FAIL(output.GetStatus());
       output.schema = Schema("", std::move(columns));
+      RecordAggRuntimeStats(runtime, rows, rows, 1, zippy.HotCount(), true,
+                            capacity, zentries.size(), zippy_started);
       if (runtime != nullptr) {
-        runtime->scan_rows += rows;
-        runtime->scan_output_rows += rows;
-        ++runtime->typed_parallel_aggregations;
         ++runtime->partitioned_numeric_aggregations;
-        runtime->aggregate_input_rows += rows;
-        runtime->aggregate_updates += rows;
-        runtime->aggregate_groups += zippy.HotCount();
-        ++runtime->topn_finish_uses;
-        runtime->topn_finish_capacity = capacity;
-        runtime->topn_finish_input_rows = zentries.size();
-        runtime->aggregate_ms += ElapsedMs(zippy_started);
       }
       return std::optional<Relation>(std::move(output));
     }
@@ -543,8 +610,7 @@ StatusOr<std::optional<Relation>> TryPartitionedNumericTopN(
   QueryMemoryCharge charge(bytes);
   const auto started = std::chrono::steady_clock::now();
   auto phase_start = started;
-  const bool trace =
-      ::tinylamb::platform::GetEnv("TINYLAMB_GROUP_PHASES") != nullptr;
+  const bool trace = ::tinylamb::platform::EnvTruthy("TINYLAMB_GROUP_PHASES");
   const auto phase = [&](const char* name) {
     if (trace) {
       std::cerr << "[partitioned-numeric] " << name
@@ -552,13 +618,6 @@ StatusOr<std::optional<Relation>> TryPartitionedNumericTopN(
                 << " partitions=" << partitions << '\n';
       phase_start = std::chrono::steady_clock::now();
     }
-  };
-  const auto mix = [](uint64_t value) {
-    value ^= value >> 30;
-    value *= 0xbf58476d1ce4e5b9ULL;
-    value ^= value >> 27;
-    value *= 0x94d049bb133111ebULL;
-    return value ^ (value >> 31);
   };
   std::vector<uint64_t> hashes(rows);
   std::vector<uint8_t> passing(rows, 0);
@@ -579,22 +638,14 @@ StatusOr<std::optional<Relation>> TryPartitionedNumericTopN(
       passing[row] = 1;
       uint64_t hash = 0x9e3779b97f4a7c15ULL;
       for (const auto* key : keys) {
-        hash = mix(hash ^ static_cast<uint64_t>(key[row]));
+        hash = SplitMix64Finalizer(hash ^ static_cast<uint64_t>(key[row]));
       }
       hashes[row] = hash;
       ++counts[worker][hash & (partitions - 1)];
     }
   }));
-  std::vector<size_t> boundaries(partitions + 1, 0);
-  for (size_t p = 0; p < partitions; ++p) {
-    size_t next = boundaries[p];
-    for (auto& count : counts) {
-      const size_t size = count[p];
-      count[p] = next;
-      next += size;
-    }
-    boundaries[p + 1] = next;
-  }
+  std::vector<size_t> boundaries;
+  ComputePartitionBoundaries(counts, boundaries);
   RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
     const size_t begin =
         ((rows / workers) * worker) + std::min(rows % workers, worker);
@@ -742,33 +793,20 @@ StatusOr<std::optional<Relation>> TryPartitionedNumericTopN(
   }
   std::ranges::sort(retained, candidate_precedes);
   Relation output(runtime);
-  std::vector<Column> columns;
-  columns.reserve(statement.SelectList().size());
-  for (size_t i = 0; i < statement.SelectList().size(); ++i) {
-    ValueType col_type = ValueType::kNull;
-    bool col_unsigned = false;
-    if (i < plan.emit_items.size()) {
-      const auto& item = plan.emit_items[i];
-      if (item.constant) {
-        col_type = ValueTypeOf(*item.constant);
-        col_unsigned = item.constant->IsUnsigned();
-      } else if (item.is_key) {
-        const Column& src = schema.GetColumn(plan.key_offsets[item.index]);
-        col_type = src.Type() == ValueType::kDate ? ValueType::kDate
-                                                  : ValueType::kInt64;
-      } else if (slots[item.index] == SIZE_MAX) {
-        col_type = ValueType::kInt64;
-      } else {
-        col_type = plan.aggregates[item.index].aggregate->GetType() ==
-                           AggregationType::kAvg
-                       ? ValueType::kDouble
-                       : ValueType::kInt64;
-      }
-    }
-    columns.emplace_back(ProjectionName(statement.SelectList()[i], i),
-                         col_type);
-    columns.back().SetUnsigned(col_unsigned);
-  }
+  std::vector<Column> columns = BuildEmitColumns(
+      statement, plan, [&](const TypedEmitItem& item) -> ValueType {
+        if (item.is_key) {
+          return schema.GetColumn(plan.key_offsets[item.index]).Type() ==
+                         ValueType::kDate
+                     ? ValueType::kDate
+                     : ValueType::kInt64;
+        }
+        return (slots[item.index] != SIZE_MAX &&
+                plan.aggregates[item.index].aggregate->GetType() ==
+                    AggregationType::kAvg)
+                   ? ValueType::kDouble
+                   : ValueType::kInt64;
+      });
   for (const auto& candidate : retained) {
     std::vector<Value> values;
     values.reserve(plan.emit_items.size());
@@ -793,31 +831,19 @@ StatusOr<std::optional<Relation>> TryPartitionedNumericTopN(
                              : Value(sum));
       }
     }
-    for (size_t i = 0; i < columns.size(); ++i) {
-      if (columns[i].Type() == ValueType::kNull && !values[i].IsNull()) {
-        columns[i] = Column(columns[i].Name(), ValueTypeOf(values[i]));
-        columns[i].SetUnsigned(values[i].IsUnsigned());
-      }
-    }
+    UpdateNullColumnTypes(columns, values);
     output.AddRow(Row(std::move(values)));
   }
   RETURN_IF_FAIL(output.GetStatus());
   output.schema = Schema("", std::move(columns));
   phase("finish");
+  const size_t groups =
+      std::accumulate(group_counts.begin(), group_counts.end(), size_t{0});
+  RecordAggRuntimeStats(runtime, rows, boundaries.back(),
+                        plan.aggregates.size(), groups, true, capacity, groups,
+                        started);
   if (runtime != nullptr) {
-    const size_t groups =
-        std::accumulate(group_counts.begin(), group_counts.end(), size_t{0});
-    runtime->scan_rows += rows;
-    runtime->scan_output_rows += boundaries.back();
-    ++runtime->typed_parallel_aggregations;
     ++runtime->partitioned_numeric_aggregations;
-    runtime->aggregate_input_rows += boundaries.back();
-    runtime->aggregate_updates += boundaries.back() * plan.aggregates.size();
-    runtime->aggregate_groups += groups;
-    ++runtime->topn_finish_uses;
-    runtime->topn_finish_capacity = capacity;
-    runtime->topn_finish_input_rows = groups;
-    runtime->aggregate_ms += ElapsedMs(started);
   }
   return std::optional<Relation>(std::move(output));
 } catch (const std::exception& error) {
@@ -888,8 +914,8 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
     return std::optional<Relation>{};
   }
   if ((!statement.HasLimit() &&
-       ::tinylamb::platform::GetEnv(
-           "TINYLAMB_DISABLE_UNBOUNDED_DICTIONARY_AGG") != nullptr) ||
+       ::tinylamb::platform::EnvTruthy(
+           "TINYLAMB_DISABLE_UNBOUNDED_DICTIONARY_AGG")) ||
       plan.key_offsets.size() != 1 || !plan.filter_programs.empty() ||
       !plan.null_filters.empty() || !plan.filter_disjunctions.empty() ||
       statement.Distinct() || statement.WithTies() ||
@@ -928,7 +954,8 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
   std::vector<size_t> numeric_slots(plan.aggregates.size(), SIZE_MAX);
   for (size_t i = 0; i < plan.aggregates.size(); ++i) {
     const auto& input = plan.aggregates[i];
-    if (IsCountStar(*input.aggregate) && !input.aggregate->Distinct()) {
+    if (IsCountStarAggregate(*input.aggregate) &&
+        !input.aggregate->Distinct()) {
       continue;
     }
     const auto type = input.aggregate->GetType();
@@ -1186,7 +1213,7 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
   bool used_partitioned_jit = false;
   {
     const bool dict_jit_disabled =
-        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_DICT_JIT") != nullptr;
+        ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_DICT_JIT");
     const size_t dict_rows = dictionary.DictionaryCodeCount();
     const bool is_narrow = dictionary.active;
     const bool is_wide =
@@ -1231,6 +1258,33 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
           }
         }
       };
+      auto run_tiles = [&](std::atomic<bool>& failed, auto&& call) {
+        return RunParallelTasks(workers, [&](size_t w) {
+          const size_t begin = (dict_rows * w) / workers;
+          const size_t end = (dict_rows * (w + 1)) / workers;
+          if (begin >= end) {
+            return;
+          }
+          if (!packed) {
+            if (!call(w, begin, static_cast<uint32_t>(end - begin),
+                      raw_codes_base + (begin * code_bytes))) {
+              failed.store(true, std::memory_order_relaxed);
+            }
+            return;
+          }
+          std::vector<uint8_t> scratch(kUnpackTile * code_bytes);
+          for (size_t pos = begin;
+               pos < end && !failed.load(std::memory_order_relaxed);
+               pos += kUnpackTile) {
+            const uint32_t tn =
+                static_cast<uint32_t>(std::min<size_t>(kUnpackTile, end - pos));
+            unpack_range(pos, tn, scratch.data());
+            if (!call(w, pos, tn, scratch.data())) {
+              failed.store(true, std::memory_order_relaxed);
+            }
+          }
+        });
+      };
 
       if (domain >= partition_min_domain && workers > 1) {
         // Large-domain 2-pass Radix Partitioning + L2-resident non-atomic
@@ -1265,36 +1319,12 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
 
           std::vector<std::vector<uint32_t>> worker_counts(
               workers, std::vector<uint32_t>(num_parts, 0U));
-          std::atomic<bool> failed{false};
-          RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
-            const size_t begin = (dict_rows * w) / workers;
-            const size_t end = (dict_rows * (w + 1)) / workers;
-            if (begin >= end) {
-              return;
-            }
-            if (!packed) {
-              if (!PaxCompressedJit::DictRadixCountChunk(
-                      static_cast<uint32_t>(end - begin), spec,
-                      raw_codes_base + (begin * code_bytes), allowed_ptr,
-                      worker_counts[w].data())) {
-                failed.store(true, std::memory_order_relaxed);
-              }
-            } else {
-              std::vector<uint8_t> scratch(kUnpackTile * code_bytes);
-              for (size_t pos = begin;
-                   pos < end && !failed.load(std::memory_order_relaxed);
-                   pos += kUnpackTile) {
-                const uint32_t tn = static_cast<uint32_t>(
-                    std::min<size_t>(kUnpackTile, end - pos));
-                unpack_range(pos, tn, scratch.data());
-                if (!PaxCompressedJit::DictRadixCountChunk(
-                        tn, spec, scratch.data(), allowed_ptr,
-                        worker_counts[w].data())) {
-                  failed.store(true, std::memory_order_relaxed);
-                }
-              }
-            }
-          }));
+          alignas(64) std::atomic<bool> failed{false};
+          RETURN_IF_FAIL(run_tiles(
+              failed, [&](size_t w, size_t, uint32_t tn, const uint8_t* codes) {
+                return PaxCompressedJit::DictRadixCountChunk(
+                    tn, spec, codes, allowed_ptr, worker_counts[w].data());
+              }));
           if (!failed.load(std::memory_order_relaxed)) {
             std::vector<uint32_t> part_begin(num_parts + 1, 0U);
             std::vector<std::vector<uint32_t>> worker_offsets(
@@ -1312,43 +1342,18 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
             std::vector<uint8_t> scattered_codes(total_kept * local_code_bytes);
             std::vector<int64_t> scattered_vals(has_num ? total_kept : 0U);
 
-            RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
-              const size_t begin = (dict_rows * w) / workers;
-              const size_t end = (dict_rows * (w + 1)) / workers;
-              if (begin >= end) {
-                return;
-              }
-              if (!packed) {
-                if (!PaxCompressedJit::DictRadixScatterChunk(
-                        static_cast<uint32_t>(end - begin), spec,
-                        raw_codes_base + (begin * code_bytes),
-                        has_num ? (vals_base + begin) : nullptr, allowed_ptr,
-                        worker_offsets[w].data(), scattered_codes.data(),
-                        has_num ? scattered_vals.data() : nullptr)) {
-                  failed.store(true, std::memory_order_relaxed);
-                }
-              } else {
-                std::vector<uint8_t> scratch(kUnpackTile * code_bytes);
-                for (size_t pos = begin;
-                     pos < end && !failed.load(std::memory_order_relaxed);
-                     pos += kUnpackTile) {
-                  const uint32_t tn = static_cast<uint32_t>(
-                      std::min<size_t>(kUnpackTile, end - pos));
-                  unpack_range(pos, tn, scratch.data());
-                  if (!PaxCompressedJit::DictRadixScatterChunk(
-                          tn, spec, scratch.data(),
-                          has_num ? (vals_base + pos) : nullptr, allowed_ptr,
-                          worker_offsets[w].data(), scattered_codes.data(),
-                          has_num ? scattered_vals.data() : nullptr)) {
-                    failed.store(true, std::memory_order_relaxed);
-                  }
-                }
-              }
+            RETURN_IF_FAIL(run_tiles(failed, [&](size_t w, size_t pos,
+                                                 uint32_t tn,
+                                                 const uint8_t* codes) {
+              return PaxCompressedJit::DictRadixScatterChunk(
+                  tn, spec, codes, has_num ? (vals_base + pos) : nullptr,
+                  allowed_ptr, worker_offsets[w].data(), scattered_codes.data(),
+                  has_num ? scattered_vals.data() : nullptr);
             }));
             if (!failed.load(std::memory_order_relaxed)) {
               merged.slots.resize(domain);
               merged.sums.resize(numeric_inputs.size() * domain, 0);
-              std::atomic<uint32_t> next_part{0};
+              alignas(64) std::atomic<uint32_t> next_part{0};
               RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t) {
                 std::vector<PaxCompressedJit::DictGroupAggSlot> local_table(
                     local_domain);
@@ -1417,38 +1422,14 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
 
           std::vector<std::vector<PaxCompressedJit::DictGroupAggSlot>> w_slots(
               workers, std::vector<PaxCompressedJit::DictGroupAggSlot>(domain));
-          std::atomic<bool> failed{false};
-          RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
-            const size_t begin = (dict_rows * w) / workers;
-            const size_t end = (dict_rows * (w + 1)) / workers;
-            if (begin >= end) {
-              return;
-            }
-            if (!packed) {
-              if (!PaxCompressedJit::DictGroupAggDirectChunk(
-                      static_cast<uint32_t>(end - begin), spec,
-                      raw_codes_base + (begin * code_bytes),
-                      has_num ? (vals_base + begin) : nullptr, allowed_ptr,
-                      w_slots[w].data())) {
-                failed.store(true, std::memory_order_relaxed);
-              }
-            } else {
-              std::vector<uint8_t> scratch(kUnpackTile * code_bytes);
-              for (size_t pos = begin;
-                   pos < end && !failed.load(std::memory_order_relaxed);
-                   pos += kUnpackTile) {
-                const uint32_t tn = static_cast<uint32_t>(
-                    std::min<size_t>(kUnpackTile, end - pos));
-                unpack_range(pos, tn, scratch.data());
-                if (!PaxCompressedJit::DictGroupAggDirectChunk(
-                        tn, spec, scratch.data(),
-                        has_num ? (vals_base + pos) : nullptr, allowed_ptr,
-                        w_slots[w].data())) {
-                  failed.store(true, std::memory_order_relaxed);
-                }
-              }
-            }
-          }));
+          alignas(64) std::atomic<bool> failed{false};
+          RETURN_IF_FAIL(run_tiles(
+              failed,
+              [&](size_t w, size_t pos, uint32_t tn, const uint8_t* codes) {
+                return PaxCompressedJit::DictGroupAggDirectChunk(
+                    tn, spec, codes, has_num ? (vals_base + pos) : nullptr,
+                    allowed_ptr, w_slots[w].data());
+              }));
           if (!failed.load(std::memory_order_relaxed)) {
             merged.slots.resize(domain);
             merged.sums.resize(numeric_inputs.size() * domain, 0);
@@ -1754,19 +1735,14 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
         // Each merge worker owns a contiguous range; probe only the pages a
         // source worker actually materialized instead of scanning `domain`
         // entries times `workers`.
-        for (size_t page =
-                 code_begin >> PagedDomainAccumulator<GroupSlot>::kPageBits;
-             code_begin < code_end &&
-             (page << PagedDomainAccumulator<GroupSlot>::kPageBits) < code_end;
-             ++page) {
-          if (const GroupSlot* slots = source.slots.Page(
-                  page << PagedDomainAccumulator<GroupSlot>::kPageBits)) {
-            const size_t from =
-                std::max(code_begin,
-                         page << PagedDomainAccumulator<GroupSlot>::kPageBits);
-            const size_t to = std::min(
-                code_end, (page + 1)
-                              << PagedDomainAccumulator<GroupSlot>::kPageBits);
+        constexpr size_t kSlotBits =
+            PagedDomainAccumulator<GroupSlot>::kPageBits;
+        constexpr size_t kSumBits = PagedDomainAccumulator<int64_t>::kPageBits;
+        for (size_t pg = code_begin >> kSlotBits;
+             code_begin < code_end && (pg << kSlotBits) < code_end; ++pg) {
+          if (const GroupSlot* slots = source.slots.Page(pg << kSlotBits)) {
+            const size_t from = std::max(code_begin, pg << kSlotBits);
+            const size_t to = std::min(code_end, (pg + 1) << kSlotBits);
             for (size_t code = from; code < to; ++code) {
               const GroupSlot& slot =
                   slots[code & PagedDomainAccumulator<GroupSlot>::kPageMask];
@@ -1776,18 +1752,11 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
             }
           }
         }
-        for (size_t page =
-                 cell_begin >> PagedDomainAccumulator<int64_t>::kPageBits;
-             cell_begin < cell_end &&
-             (page << PagedDomainAccumulator<int64_t>::kPageBits) < cell_end;
-             ++page) {
-          if (const int64_t* sums = source.sums.Page(
-                  page << PagedDomainAccumulator<int64_t>::kPageBits)) {
-            const size_t from = std::max(
-                cell_begin, page << PagedDomainAccumulator<int64_t>::kPageBits);
-            const size_t to = std::min(
-                cell_end, (page + 1)
-                              << PagedDomainAccumulator<int64_t>::kPageBits);
+        for (size_t pg = cell_begin >> kSumBits;
+             cell_begin < cell_end && (pg << kSumBits) < cell_end; ++pg) {
+          if (const int64_t* sums = source.sums.Page(pg << kSumBits)) {
+            const size_t from = std::max(cell_begin, pg << kSumBits);
+            const size_t to = std::min(cell_end, (pg + 1) << kSumBits);
             for (size_t cell = from; cell < to; ++cell) {
               merged.sums[cell] +=
                   sums[cell & PagedDomainAccumulator<int64_t>::kPageMask];
@@ -1980,12 +1949,12 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
       }
       Value canonical = CanonicalDistinctValue(value);
       const size_t value_bytes = EstimateValueBytes(canonical) * 2;
-      if (!QueryMemoryBudget::Global().CanReserve(value_bytes)) {
-        return std::optional<Relation>{};
-      }
       const auto [entry, inserted] = ids.try_emplace(canonical, ids.size());
       if (inserted) {
-        charge.Add(value_bytes);
+        if (!charge.TryAdd(value_bytes)) {
+          ids.erase(entry);
+          return std::optional<Relation>{};
+        }
         transformed_keys.push_back(std::move(canonical));
         transformed.slots.emplace_back();
       }
@@ -2138,138 +2107,192 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
                               ? statement.Offset() + statement.Limit()
                               : groups.size();
   const size_t retained = std::min(capacity, groups.size());
-  bool sorted_with_radix = false;
-  if (retained < groups.size() && retained * 2 < groups.size()) {
+  const bool trivial_order = std::ranges::all_of(
+      plan.order_items,
+      [](const auto& item) { return item.constant.has_value(); });
+  bool sorted_with_radix = trivial_order && (jit_done || use_shared_atomic);
+  if (!sorted_with_radix && trivial_order && groups.size() >= 1024) {
+    RadixSortIndicesByUint64Key(
+        groups,
+        [&](size_t g) noexcept -> uint64_t {
+          return static_cast<uint64_t>(merged.slots[g].first);
+        },
+        [](size_t a, size_t b) noexcept { return a < b; });
+    sorted_with_radix = true;
+  } else if (!sorted_with_radix && retained < groups.size() &&
+             retained * 2 < groups.size()) {
     std::partial_sort(groups.begin(),
                       groups.begin() + static_cast<std::ptrdiff_t>(retained),
                       groups.end(), precedes);
     sorted_with_radix = true;
-  } else if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RADIX_SORT") ==
-                 nullptr &&
-             groups.size() >= 1024 && plan.order_items.size() == 1) {
-    const auto& item = plan.order_items[0];
-    if (!item.constant && !item.is_key && !item.dependent_key &&
-        !key_arguments[item.index]) {
-      const bool asc = plan.order_ascending[0];
-      const bool is_count = (numeric_slots[item.index] == SIZE_MAX);
-      const bool is_int_sum =
-          !is_count && plan.aggregates[item.index].aggregate->GetType() ==
-                           AggregationType::kSum;
-      if (is_count || is_int_sum) {
-        // Lean proof:
-        // lean/TinylambOpt/ResearchProofs/StableRadix.lean
-        // (sound)
-        const size_t nslot = numeric_slots[item.index];
-        RadixSortIndicesByUint64Key(
-            groups,
-            [&](size_t g) noexcept -> uint64_t {
-              if (is_count) {
-                const uint64_t c = aggregate_count(item.index, g);
-                return asc ? c : ~c;
-              }
-              return EncodeSignedInt64ForRadix(
-                  merged.sums[(nslot * domain) + g], asc);
-            },
-            [&](size_t a, size_t b) noexcept {
-              return merged.slots[a].first < merged.slots[b].first;
-            });
-        sorted_with_radix = true;
-      }
-    }
+  } else if (!sorted_with_radix) {
+    sorted_with_radix = TryRadixSortCountOrIntSum(
+        plan,
+        !plan.order_items.empty() && key_arguments[plan.order_items[0].index],
+        groups, [&](size_t idx, size_t g) { return aggregate_count(idx, g); },
+        [&](size_t idx) -> std::optional<std::function<int64_t(size_t)>> {
+          if (numeric_slots[idx] == SIZE_MAX) {
+            return std::nullopt;
+          }
+          const size_t nslot = numeric_slots[idx];
+          return [&, nslot](size_t g) {
+            return merged.sums[(nslot * domain) + g];
+          };
+        },
+        [&](size_t a, size_t b) noexcept {
+          return merged.slots[a].first < merged.slots[b].first;
+        });
   }
   if (!sorted_with_radix) {
     std::sort(groups.begin(), groups.end(), precedes);
   }
+  RecordAggRuntimeStats(runtime, store.total_rows, input_rows,
+                        plan.aggregates.size(), groups.size(),
+                        statement.HasLimit(), capacity, groups.size(), started);
   if (runtime != nullptr) {
-    runtime->scan_rows += store.total_rows;
-    runtime->scan_output_rows += input_rows;
-    ++runtime->typed_parallel_aggregations;
-    runtime->aggregate_input_rows += input_rows;
-    runtime->aggregate_updates += input_rows * plan.aggregates.size();
-    runtime->aggregate_groups += groups.size();
     ++runtime->dictionary_aggregations;
     if (used_partitioned_jit) {
       ++runtime->partitioned_dictionary_aggregations;
     }
     runtime->dictionary_summary_aggregations += summarized ? 1 : 0;
     runtime->dictionary_aggregate_rows += summarized ? 0 : store.total_rows;
-    if (statement.HasLimit()) {
-      ++runtime->topn_finish_uses;
-      runtime->topn_finish_capacity = capacity;
-      runtime->topn_finish_input_rows = groups.size();
-    }
-    runtime->aggregate_ms += ElapsedMs(started);
   }
   groups.resize(retained);
   Relation output(runtime);
-  std::vector<Column> columns;
-  columns.reserve(statement.SelectList().size());
-  for (size_t i = 0; i < statement.SelectList().size(); ++i) {
-    ValueType col_type = ValueType::kNull;
-    bool col_unsigned = false;
-    if (i < plan.emit_items.size()) {
-      const auto& item = plan.emit_items[i];
-      if (item.constant) {
-        col_type = ValueTypeOf(*item.constant);
-        col_unsigned = item.constant->IsUnsigned();
-      } else if (item.is_key && !item.dependent_key) {
-        if (transform_key != nullptr) {
-          if (temporal_unit != nullptr) {
-            col_type = ValueType::kVarChar;
+  std::vector<Column> columns = BuildEmitColumns(
+      statement, plan, [&](const TypedEmitItem& item) -> ValueType {
+        if (item.dependent_key) {
+          const Value& nv = dependent_nulls[*item.dependent_key];
+          return (nv.IsNull() ||
+                  (nv.type == ValueType::kInt64 && !nv.IsUnsigned()))
+                     ? ValueType::kInt64
+                     : ValueType::kNull;
+        }
+        if (item.is_key) {
+          if (transform_key != nullptr) {
+            return temporal_unit != nullptr ? ValueType::kVarChar
+                                            : ValueType::kNull;
           }
-        } else if (numeric_dictionary) {
-          col_type = dictionary.value_type == ValueType::kDate
-                         ? ValueType::kDate
-                         : ValueType::kInt64;
-        } else {
-          col_type = ValueType::kVarChar;
+          return numeric_dictionary ? (dictionary.value_type == ValueType::kDate
+                                           ? ValueType::kDate
+                                           : ValueType::kInt64)
+                                    : ValueType::kVarChar;
+        }
+        if (key_arguments[item.index]) {
+          const auto t = plan.aggregates[item.index].aggregate->GetType();
+          if (t == AggregationType::kCount || t == AggregationType::kSum) {
+            return ValueType::kInt64;
+          }
+          return t == AggregationType::kAvg ? ValueType::kDouble
+                                            : dictionary.value_type;
+        }
+        return (numeric_slots[item.index] != SIZE_MAX &&
+                plan.aggregates[item.index].aggregate->GetType() ==
+                    AggregationType::kAvg)
+                   ? ValueType::kDouble
+                   : ValueType::kInt64;
+      });
+  const auto is_col_safe = [&](const TypedEmitItem& item) {
+    if (item.constant) {
+      const Value& cv = *item.constant;
+      return cv.IsNull() || cv.type == ValueType::kInt64 ||
+             cv.type == ValueType::kDate || cv.type == ValueType::kDouble ||
+             (cv.type == ValueType::kVarChar && cv.Collation() == 0);
+    }
+    return !item.dependent_key ||
+           columns[&item - plan.emit_items.data()].Type() == ValueType::kInt64;
+  };
+  const bool use_columnar =
+      groups.size() >= 16384 && transform_key == nullptr &&
+      columns.size() == plan.emit_items.size() &&
+      Relation::HasAmpleMemoryBudget() &&
+      QueryMemoryBudget::Global().CanReserve(groups.size() * columns.size() *
+                                             sizeof(int64_t)) &&
+      std::ranges::all_of(plan.emit_items, is_col_safe);
+  const auto raw_emit = [&](const TypedEmitItem& item, size_t code) -> Value {
+    if (item.dependent_key) return dependent_value(code, *item.dependent_key);
+    if (item.constant) return *item.constant;
+    if (!item.is_key) return aggregate_value(item.index, code);
+    if (code == null_code) return Value();
+    if (numeric_dictionary) {
+      return dictionary.value_type == ValueType::kDate
+                 ? Value::DateFromDays(dictionary.IntEntryAt(code))
+                 : Value(dictionary.IntEntryAt(code));
+    }
+    Value s;
+    s.type = ValueType::kVarChar;
+    s.value.varchar_value = dictionary.entries[code];
+    return s;
+  };
+  if (use_columnar) {
+    const size_t n_rows = groups.size();
+    const size_t n_chunks =
+        (n_rows + kColumnarChunkRows - 1) / kColumnarChunkRows;
+    std::vector<ColumnarChunk> built(n_chunks);
+    const size_t fw = std::min(ParallelWorkerCount(n_chunks), n_chunks);
+    RETURN_IF_FAIL(RunParallelTasks(fw, [&](size_t w) {
+      for (size_t ci = (n_chunks * w) / fw; ci < (n_chunks * (w + 1)) / fw;
+           ++ci) {
+        const size_t r0 = ci * kColumnarChunkRows;
+        const size_t cnt = std::min(kColumnarChunkRows, n_rows - r0);
+        ColumnarChunk& ch = built[ci];
+        ch.rows = cnt;
+        ch.columns.resize(columns.size());
+        for (size_t c = 0; c < columns.size(); ++c) {
+          ColumnarColumn& dst = ch.columns[c];
+          const auto& item = plan.emit_items[c];
+          ChunkStringArena* arena = columns[c].Type() == ValueType::kVarChar
+                                        ? ch.EnsureArena()
+                                        : nullptr;
+          if (item.constant) {
+            dst.AppendConstant(*item.constant, cnt, arena, 0);
+            continue;
+          }
+          dst.Init(columns[c].Type(), columns[c].IsUnsigned(), false, cnt);
+          for (size_t k = 0; k < cnt; ++k) {
+            const Value v = raw_emit(item, groups[r0 + k]);
+            if (v.IsNull())
+              dst.AppendNull(k);
+            else if (dst.type == ValueType::kDouble)
+              dst.AppendDouble(v.value.double_value);
+            else if (dst.type == ValueType::kVarChar)
+              dst.AppendString(arena->Store(v.value.varchar_value));
+            else
+              dst.AppendInt(v.value.int_value);
+          }
         }
       }
-    }
-    columns.emplace_back(ProjectionName(statement.SelectList()[i], i),
-                         col_type);
-    columns.back().SetUnsigned(col_unsigned);
+    }));
+    auto table = std::make_shared<ColumnarTable>();
+    table->chunks.reserve(n_chunks);
+    for (auto& ch : built) table->AppendChunk(std::move(ch));
+    output.SetColumnarTable(std::move(table), true);
+    output.schema = Schema("", std::move(columns));
+    return std::optional<Relation>(std::move(output));
   }
   for (const size_t code : groups) {
     std::vector<Value> values;
     values.reserve(plan.emit_items.size());
     for (const auto& item : plan.emit_items) {
-      if (item.dependent_key) {
-        values.push_back(dependent_value(code, *item.dependent_key));
-      } else if (item.constant) {
-        values.push_back(*item.constant);
-      } else if (item.is_key) {
-        if (transform_key != nullptr) {
-          if (temporal_unit != nullptr && !transformed_keys[code].IsNull()) {
-            ASSIGN_OR_RETURN(Value, formatted,
-                             FormatUtcTimestampTruncKey(
-                                 transformed_keys[code].value.int_value));
-            values.push_back(std::move(formatted));
-          } else {
-            values.push_back(transformed_keys[code]);
-          }
-        } else if (numeric_dictionary) {
-          values.push_back(
-              code == null_code
-                  ? Value()
-                  : (dictionary.value_type == ValueType::kDate
-                         ? Value::DateFromDays(dictionary.IntEntryAt(code))
-                         : Value(dictionary.IntEntryAt(code))));
+      if (item.is_key && !item.dependent_key && transform_key != nullptr) {
+        if (temporal_unit != nullptr && !transformed_keys[code].IsNull()) {
+          ASSIGN_OR_RETURN(Value, formatted,
+                           FormatUtcTimestampTruncKey(
+                               transformed_keys[code].value.int_value));
+          values.push_back(std::move(formatted));
         } else {
-          values.push_back(code == null_code
-                               ? Value()
-                               : Value(std::string(dictionary.entries[code])));
+          values.push_back(transformed_keys[code]);
         }
       } else {
-        values.push_back(aggregate_value(item.index, code));
+        Value v = raw_emit(item, code);
+        if (!v.IsNull() && v.type == ValueType::kVarChar &&
+            v.owned_data.empty()) {
+          v = Value(std::string(v.value.varchar_value));
+        }
+        values.push_back(std::move(v));
       }
     }
-    for (size_t i = 0; i < columns.size(); ++i) {
-      if (columns[i].Type() == ValueType::kNull && !values[i].IsNull()) {
-        columns[i] = Column(columns[i].Name(), ValueTypeOf(values[i]));
-        columns[i].SetUnsigned(values[i].IsUnsigned());
-      }
-    }
+    UpdateNullColumnTypes(columns, values);
     output.AddRow(Row(std::move(values)));
   }
   RETURN_IF_FAIL(output.GetStatus());
@@ -2297,8 +2320,8 @@ StatusOr<std::optional<Relation>> TryCompositeDictionaryAggregate(
     return std::optional<Relation>{};
   }
   if ((!statement.HasLimit() &&
-       ::tinylamb::platform::GetEnv(
-           "TINYLAMB_DISABLE_UNBOUNDED_DICTIONARY_AGG") != nullptr) ||
+       ::tinylamb::platform::EnvTruthy(
+           "TINYLAMB_DISABLE_UNBOUNDED_DICTIONARY_AGG")) ||
       plan.key_offsets.empty() ||
       (plan.key_offsets.size() < 2 && !require_selective) ||
       plan.key_offsets.size() > 8 || !plan.dependent_key_programs.empty() ||
@@ -2317,7 +2340,8 @@ StatusOr<std::optional<Relation>> TryCompositeDictionaryAggregate(
   std::vector<size_t> numeric_slots(plan.aggregates.size(), SIZE_MAX);
   for (size_t i = 0; i < plan.aggregates.size(); ++i) {
     const auto& input = plan.aggregates[i];
-    if (IsCountStar(*input.aggregate) && !input.aggregate->Distinct()) {
+    if (IsCountStarAggregate(*input.aggregate) &&
+        !input.aggregate->Distinct()) {
       continue;
     }
     const int64_t* column =
@@ -2578,8 +2602,9 @@ StatusOr<std::optional<Relation>> TryCompositeDictionaryAggregate(
           [](const auto& item) { return item.constant.has_value(); }) &&
       std::ranges::all_of(plan.aggregates, [](const auto& input) {
         const auto& agg = *input.aggregate;
-        return IsCountStar(agg) && !agg.Distinct() && !agg.WhereFilter() &&
-               !agg.NeedsGroupContext() && !agg.HasInnerGroupBy() &&
+        return IsCountStarAggregate(agg) && !agg.Distinct() &&
+               !agg.WhereFilter() && !agg.NeedsGroupContext() &&
+               !agg.HasInnerGroupBy() &&
                agg.Having() == AggregateHavingModifier::kNone &&
                !agg.HavingCondition() && agg.InnerOrderBy().empty() &&
                !agg.SecondaryArg() && agg.ExtraArgs().empty() &&
@@ -2854,25 +2879,13 @@ StatusOr<std::optional<Relation>> TryCompositeDictionaryAggregate(
             continue;
           }
           packed[row] = packed_key(row);
-          uint64_t hash = packed[row] + 0x9e3779b97f4a7c15ULL;
-          hash = (hash ^ (hash >> 30)) * 0xbf58476d1ce4e5b9ULL;
-          hash = (hash ^ (hash >> 27)) * 0x94d049bb133111ebULL;
-          const size_t owner = (hash ^ (hash >> 31)) % workers;
+          const size_t owner = SplitMix64(packed[row]) % workers;
           owners[row] = static_cast<uint8_t>(owner);
           ++counts[worker][owner];
         }
       }));
-      std::vector<size_t> boundaries(workers + 1, 0);
-      for (size_t owner = 0; owner < workers; ++owner) {
-        size_t next = boundaries[owner];
-        for (auto& count : counts) {
-          const size_t size = count[owner];
-          count[owner] = next;
-          next += size;
-        }
-        boundaries[owner + 1] = next;
-      }
-      input_rows = boundaries.back();
+      std::vector<size_t> boundaries;
+      input_rows = ComputePartitionBoundaries(counts, boundaries);
       RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
         const size_t begin =
             ((rows / workers) * worker) + std::min(rows % workers, worker);
@@ -2908,7 +2921,7 @@ StatusOr<std::optional<Relation>> TryCompositeDictionaryAggregate(
         std::ranges::all_of(plan.order_items, [&](const auto& item) {
           return item.constant ||
                  (!item.is_key &&
-                  IsCountStar(*plan.aggregates[item.index].aggregate));
+                  IsCountStarAggregate(*plan.aggregates[item.index].aggregate));
         });
     if (statement.HasLimit() && !prefix_only && workers > 1 &&
         !statement.Having() && count_order) {
@@ -3071,92 +3084,59 @@ StatusOr<std::optional<Relation>> TryCompositeDictionaryAggregate(
                                 : order.size();
     const size_t retained = std::min(capacity, order.size());
     bool sorted_with_radix = false;
-    if (plan.order_items.empty() && !statement.HasLimit()) {
-      sorted_with_radix = true;
-    } else if (retained < order.size() && retained * 2 < order.size()) {
+    if (retained < order.size() && retained * 2 < order.size()) {
       std::partial_sort(order.begin(),
                         order.begin() + static_cast<std::ptrdiff_t>(retained),
                         order.end(), precedes);
       sorted_with_radix = true;
-    } else if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RADIX_SORT") ==
-                   nullptr &&
-               order.size() >= 1024 && plan.order_items.size() == 1) {
-      const auto& item = plan.order_items[0];
-      if (!item.constant && !item.is_key && !item.dependent_key) {
-        const bool asc = plan.order_ascending[0];
-        const bool is_count =
-            (!Numeric || numeric_slots[item.index] == SIZE_MAX);
-        const bool is_int_sum =
-            Numeric && numeric_slots[item.index] != SIZE_MAX &&
-            plan.aggregates[item.index].aggregate->GetType() ==
-                AggregationType::kSum;
-        if (is_count || is_int_sum) {
-          // Lean proof:
-          // lean/TinylambOpt/ResearchProofs/StableRadix.lean
-          // (sound)
-          const size_t nslot = numeric_slots[item.index];
-          RadixSortIndicesByUint64Key(
-              order,
-              [&](size_t g) noexcept -> uint64_t {
-                if (is_count) {
-                  const uint64_t c = merged.values[g].count;
-                  return asc ? c : ~c;
-                }
-                if constexpr (Numeric) {
-                  return EncodeSignedInt64ForRadix(
-                      merged.sums[(g * numeric_inputs.size()) + nslot], asc);
-                }
-                return 0;
-              },
-              [&](size_t a, size_t b) noexcept {
-                return merged.values[a].first < merged.values[b].first;
-              });
-          sorted_with_radix = true;
-        }
-      }
+    } else {
+      sorted_with_radix = TryRadixSortCountOrIntSum(
+          plan, false, order,
+          [&](size_t, size_t g) { return merged.values[g].count; },
+          [&](size_t idx) -> std::optional<std::function<int64_t(size_t)>> {
+            if constexpr (Numeric) {
+              if (numeric_slots[idx] != SIZE_MAX) {
+                const size_t nslot = numeric_slots[idx];
+                return [&, nslot](size_t g) {
+                  return merged.sums[(g * numeric_inputs.size()) + nslot];
+                };
+              }
+            }
+            return std::nullopt;
+          },
+          [&](size_t a, size_t b) noexcept {
+            return merged.values[a].first < merged.values[b].first;
+          });
     }
     if (!sorted_with_radix) {
       std::sort(order.begin(), order.end(), precedes);
     }
+    RecordAggRuntimeStats(runtime, rows, input_rows, plan.aggregates.size(),
+                          complete_groups, statement.HasLimit(), capacity,
+                          complete_groups, started);
     if (runtime != nullptr) {
-      runtime->scan_rows += rows;
-      runtime->scan_output_rows += input_rows;
-      ++runtime->typed_parallel_aggregations;
-      runtime->aggregate_input_rows += input_rows;
-      runtime->aggregate_updates += input_rows * plan.aggregates.size();
-      runtime->aggregate_groups += complete_groups;
       ++runtime->dictionary_aggregations;
       runtime->dictionary_aggregate_rows += rows;
-      if (statement.HasLimit()) {
-        ++runtime->topn_finish_uses;
-        runtime->topn_finish_capacity = capacity;
-        runtime->topn_finish_input_rows = complete_groups;
-      }
-      runtime->aggregate_ms += ElapsedMs(started);
     }
     order.resize(retained);
     Relation output(runtime);
-    std::vector<Column> columns;
-    columns.reserve(statement.SelectList().size());
-    for (size_t i = 0; i < statement.SelectList().size(); ++i) {
-      ValueType col_type = ValueType::kNull;
-      bool col_unsigned = false;
-      if (i < plan.emit_items.size()) {
-        const auto& item = plan.emit_items[i];
-        if (item.constant) {
-          col_type = ValueTypeOf(*item.constant);
-          col_unsigned = item.constant->IsUnsigned();
-        } else if (item.is_key &&
-                   (transforms == nullptr || item.index >= transforms->size() ||
-                    !(*transforms)[item.index])) {
-          const Column& src = schema.GetColumn(plan.key_offsets[item.index]);
-          col_type = src.Type();
-          col_unsigned = src.IsUnsigned();
-        }
+    std::vector<Column> columns = BuildEmitColumns(
+        statement, plan, [&](const TypedEmitItem& item) -> ValueType {
+          if (item.is_key &&
+              (transforms == nullptr || item.index >= transforms->size() ||
+               !(*transforms)[item.index])) {
+            return schema.GetColumn(plan.key_offsets[item.index]).Type();
+          }
+          return ValueType::kNull;
+        });
+    for (size_t i = 0; i < plan.emit_items.size() && i < columns.size(); ++i) {
+      const auto& item = plan.emit_items[i];
+      if (!item.constant && item.is_key &&
+          (transforms == nullptr || item.index >= transforms->size() ||
+           !(*transforms)[item.index])) {
+        columns[i].SetUnsigned(
+            schema.GetColumn(plan.key_offsets[item.index]).IsUnsigned());
       }
-      columns.emplace_back(ProjectionName(statement.SelectList()[i], i),
-                           col_type);
-      columns.back().SetUnsigned(col_unsigned);
     }
     for (const size_t index : order) {
       const auto& group = merged.values[index];
@@ -3171,12 +3151,7 @@ StatusOr<std::optional<Relation>> TryCompositeDictionaryAggregate(
           values.push_back(aggregate_value(item.index, index));
         }
       }
-      for (size_t i = 0; i < columns.size(); ++i) {
-        if (columns[i].Type() == ValueType::kNull && !values[i].IsNull()) {
-          columns[i] = Column(columns[i].Name(), ValueTypeOf(values[i]));
-          columns[i].SetUnsigned(values[i].IsUnsigned());
-        }
-      }
+      UpdateNullColumnTypes(columns, values);
       output.AddRow(Row(std::move(values)));
     }
     RETURN_IF_FAIL(output.GetStatus());
@@ -3535,7 +3510,7 @@ StatusOr<bool> TryFoldDictionaryAggregateRows(
       return false;
     }
     const auto type = aggregate->GetType();
-    if ((type == AggregationType::kCount && IsCountStar(*aggregate)) ||
+    if ((type == AggregationType::kCount && IsCountStarAggregate(*aggregate)) ||
         ((type == AggregationType::kCount || type == AggregationType::kMin ||
           type == AggregationType::kMax) &&
          is_input(aggregate->Child()))) {
@@ -3666,7 +3641,7 @@ StatusOr<bool> TryFoldDictionaryAggregateRows(
   // every small preparation wave. No expression results survive this call.
   const auto partitioned_fold = [&]() -> StatusOr<bool> {
     if (!encoded || !pure_key || !prepared_consume || input_count < 8192 ||
-        ::tinylamb::platform::GetEnv(
+        ::tinylamb::platform::EnvTruthy(
             "TINYLAMB_DISABLE_PARTITIONED_DICTIONARY_FOLD")) {
       return false;
     }
@@ -3708,8 +3683,8 @@ StatusOr<bool> TryFoldDictionaryAggregateRows(
     std::vector<std::vector<size_t>> sizes(workers,
                                            std::vector<size_t>(workers, 0));
     std::vector<Status> errors(workers, Status::kSuccess);
-    std::atomic<size_t> retained{base_bytes};
-    std::atomic<bool> too_large{false};
+    alignas(64) std::atomic<size_t> retained{base_bytes};
+    alignas(64) std::atomic<bool> too_large{false};
     std::vector<TypedFilterCompare> filters;
     filters.reserve(predicates.size());
     for (const auto& predicate : predicates) {
@@ -3724,13 +3699,7 @@ StatusOr<bool> TryFoldDictionaryAggregateRows(
       }
       return value;
     };
-    const auto mix = [](uint64_t x) {
-      x ^= x >> 30;
-      x *= 0xbf58476d1ce4e5b9ULL;
-      x ^= x >> 27;
-      x *= 0x94d049bb133111ebULL;
-      return x ^ (x >> 31);
-    };
+    const auto mix = [](uint64_t x) { return SplitMix64Finalizer(x); };
     struct Group {
       size_t first;
       int64_t rows{0};
@@ -3790,7 +3759,7 @@ StatusOr<bool> TryFoldDictionaryAggregateRows(
     const auto start = std::chrono::steady_clock::now();
     auto phase_start = start;
     const auto phase = [&](const char* name) {
-      if (::tinylamb::platform::GetEnv("TINYLAMB_GROUP_PHASES")) {
+      if (::tinylamb::platform::EnvTruthy("TINYLAMB_GROUP_PHASES")) {
         std::cerr << "[dictionary-owned] " << name
                   << " ms=" << ElapsedMs(phase_start) << '\n';
         phase_start = std::chrono::steady_clock::now();
@@ -3986,8 +3955,9 @@ StatusOr<bool> TryFoldDictionaryAggregateRows(
     }));
     phase("aggregate");
     // Only COUNT predicates can be applied before the caller's generic
-    // finalizer. Every admitted argument is non-throwing after key evaluation,
-    // and the exact length bound above covers every complete AVG group.
+    // finalizer. Every admitted argument is non-throwing after key
+    // evaluation, and the exact length bound above covers every complete AVG
+    // group.
     std::vector<TypedAggregateInput> inputs;
     inputs.reserve(aggregates.size());
     for (const auto* aggregate : aggregates) {
@@ -4015,9 +3985,10 @@ StatusOr<bool> TryFoldDictionaryAggregateRows(
         ++folded_groups;
         folded_rows += static_cast<size_t>(group.rows);
         if (having) {
-          const int64_t count = IsCountStar(*aggregates[having->agg_index])
-                                    ? group.rows
-                                    : group.nonnull;
+          const int64_t count =
+              IsCountStarAggregate(*aggregates[having->agg_index])
+                  ? group.rows
+                  : group.nonnull;
           Value pass(count);
           if (having->has_constant) {
             ASSIGN_OR_RETURN(Value, compared,
@@ -4045,8 +4016,8 @@ StatusOr<bool> TryFoldDictionaryAggregateRows(
         auto& state = states.back();
         switch (aggregates[a]->GetType()) {
           case AggregationType::kCount:
-            state.count =
-                IsCountStar(*aggregates[a]) ? group->rows : group->nonnull;
+            state.count = IsCountStarAggregate(*aggregates[a]) ? group->rows
+                                                               : group->nonnull;
             break;
           case AggregationType::kAvg:
             state.count = group->nonnull;
@@ -4145,8 +4116,8 @@ StatusOr<bool> TryFoldDictionaryAggregateRows(
                 : 0;
     std::vector<LocalGroups> local(workers);
     if (prepare) {
-      std::atomic<size_t> next{0};
-      std::atomic<size_t> retained{count * sizeof(Prepared)};
+      alignas(64) std::atomic<size_t> next{0};
+      alignas(64) std::atomic<size_t> retained{count * sizeof(Prepared)};
       const auto evaluate = [&](size_t worker, size_t i) -> Status {
         Row row = input_row(begin + i);
         for (const auto& predicate : predicates) {
@@ -4200,7 +4171,7 @@ StatusOr<bool> TryFoldDictionaryAggregateRows(
           auto& accumulator = output.states[arg];
           switch (aggregates[arg]->GetType()) {
             case AggregationType::kCount:
-              if (IsCountStar(*aggregates[arg]) || !input->IsNull()) {
+              if (IsCountStarAggregate(*aggregates[arg]) || !input->IsNull()) {
                 accumulator.count += repetitions;
               }
               break;
@@ -4261,8 +4232,8 @@ StatusOr<bool> TryFoldDictionaryAggregateRows(
 }
 
 // Single-pass branchless LLVM-JIT scalar COUNT(*)/SUM(INT64) with OR
-// dictionary-domain predicates (e.g. BigBench B4: `search_word LIKE '%data%' OR
-// country_code = 'US'`). Pre-evaluates each branch predicate once over its
+// dictionary-domain predicates (e.g. BigBench B4: `search_word LIKE '%data%'
+// OR country_code = 'US'`). Pre-evaluates each branch predicate once over its
 // dictionary domain (collapsing to `kEqCode` or an L1-resident `kBitset`),
 // executes `PaxCompressedJit::FusedDictDisjScalarAggChunk` in parallel tiles
 // with zero row materialization, and evaluates any `post_agg` expressions
@@ -4272,7 +4243,7 @@ StatusOr<std::optional<Relation>> TryDirectDictDisjScalarAggregate(
     const SelectStatement& statement, const std::vector<slot_t>& projection,
     const Schema& schema, ExecutionRuntime* runtime) try {
   if (!PaxCompressedJit::IsAvailable() ||
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PAX_JIT") != nullptr ||
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_PAX_JIT") ||
       !plan.key_offsets.empty() || !statement.GroupBy().empty() ||
       statement.Having() || statement.Distinct() || statement.WithTies() ||
       !plan.dependent_key_programs.empty() || !plan.filter_programs.empty() ||
@@ -4294,7 +4265,8 @@ StatusOr<std::optional<Relation>> TryDirectDictDisjScalarAggregate(
   std::optional<slot_t> sum_full_col;
   const int64_t* sum_col_data = nullptr;
   for (const auto& input : plan.aggregates) {
-    if (IsCountStar(*input.aggregate) && !input.aggregate->Distinct()) {
+    if (IsCountStarAggregate(*input.aggregate) &&
+        !input.aggregate->Distinct()) {
       continue;
     }
     if (input.aggregate->Distinct() || !input.column.has_value() ||
@@ -4441,7 +4413,7 @@ StatusOr<std::optional<Relation>> TryDirectDictDisjScalarAggregate(
     std::vector<uint64_t> w_cnt(workers, 0);
     std::vector<uint64_t> w_vcnt(workers, 0);
     std::vector<__int128_t> w_sum(workers, 0);
-    std::atomic<bool> failed{false};
+    alignas(64) std::atomic<bool> failed{false};
 
     RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
       const size_t begin = (store.total_rows * w) / workers;
@@ -4534,7 +4506,7 @@ StatusOr<std::optional<Relation>> TryDirectDictDisjScalarAggregate(
   std::vector<Value> finished;
   finished.reserve(plan.aggregates.size());
   for (const auto& input : plan.aggregates) {
-    if (IsCountStar(*input.aggregate)) {
+    if (IsCountStarAggregate(*input.aggregate)) {
       finished.emplace_back(static_cast<int64_t>(total_cnt));
     } else if (input.aggregate->GetType() == AggregationType::kCount) {
       finished.emplace_back(static_cast<int64_t>(total_vcnt));
@@ -4548,24 +4520,10 @@ StatusOr<std::optional<Relation>> TryDirectDictDisjScalarAggregate(
   }
 
   Relation output(runtime);
-  std::vector<Column> columns;
-  columns.reserve(statement.SelectList().size());
-  for (size_t i = 0; i < statement.SelectList().size(); ++i) {
-    ValueType col_type = ValueType::kNull;
-    bool col_unsigned = false;
-    if (i < plan.emit_items.size()) {
-      const auto& item = plan.emit_items[i];
-      if (item.constant) {
-        col_type = ValueTypeOf(*item.constant);
-        col_unsigned = item.constant->IsUnsigned();
-      } else if (item.post_agg == nullptr) {
-        col_type = ValueType::kInt64;
-      }
-    }
-    columns.emplace_back(ProjectionName(statement.SelectList()[i], i),
-                         col_type);
-    columns.back().SetUnsigned(col_unsigned);
-  }
+  std::vector<Column> columns = BuildEmitColumns(
+      statement, plan, [&](const TypedEmitItem& item) -> ValueType {
+        return item.post_agg == nullptr ? ValueType::kInt64 : ValueType::kNull;
+      });
   if (!statement.HasLimit() ||
       (statement.Offset() == 0 && statement.Limit() > 0)) {
     std::vector<Value> values;
@@ -4587,12 +4545,7 @@ StatusOr<std::optional<Relation>> TryDirectDictDisjScalarAggregate(
         values.push_back(finished[item.index]);
       }
     }
-    for (size_t i = 0; i < columns.size() && i < values.size(); ++i) {
-      if (columns[i].Type() == ValueType::kNull && !values[i].IsNull()) {
-        columns[i] = Column(columns[i].Name(), ValueTypeOf(values[i]));
-        columns[i].SetUnsigned(values[i].IsUnsigned());
-      }
-    }
+    UpdateNullColumnTypes(columns, values);
     output.AddRow(Row(std::move(values)));
     RETURN_IF_FAIL(output.GetStatus());
   }

@@ -8,6 +8,8 @@
 #include <ranges>
 #include <utility>
 
+#include "common/hash.hpp"
+
 namespace tinylamb {
 
 RptGraphSolveResult SolveRptTransferGraph(
@@ -279,10 +281,7 @@ RptGraphSolveResult SolveRptTransferGraph(
 namespace {
 
 inline uint64_t RptMix64(uint64_t x) noexcept {
-  x ^= 0x9e3779b97f4a7c15ULL;
-  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-  return x ^ (x >> 31);
+  return SplitMix64Finalizer(x ^ 0x9e3779b97f4a7c15ULL);
 }
 
 class RptBlockedBloom {
@@ -438,7 +437,8 @@ RptDynamicResult ExecuteDynamicRpt(
       continue;
     }
 
-    const size_t sample_n = std::min(dst_rows.size(), options.probe_sample_rows);
+    const size_t sample_n =
+        std::min(dst_rows.size(), options.probe_sample_rows);
     for (size_t i = 0; i < sample_n; ++i) {
       const uint32_t r = dst_rows[i];
       bool keep = true;
@@ -478,9 +478,10 @@ RptDynamicResult ExecuteDynamicRpt(
       }
     }
 
-    std::sort(active_order.begin(), active_order.end(), [&](size_t a, size_t b) {
-      return filters[a].sample_pass < filters[b].sample_pass;
-    });
+    std::sort(active_order.begin(), active_order.end(),
+              [&](size_t a, size_t b) {
+                return filters[a].sample_pass < filters[b].sample_pass;
+              });
 
     if (active_order.empty()) {
       next_rows.insert(next_rows.end(),

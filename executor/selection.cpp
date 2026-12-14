@@ -616,6 +616,29 @@ void Selection::AppendSelectedImpl(const DataChunk& input,
     }
     return;
   }
+  const auto try_fused_bytecode = [&]() {
+    if (!bytecode_) {
+      return;
+    }
+    if (polar_compiled_router_.has_value()) {
+      // Explore every POLAR arm during cold-start and re-probe once every 8
+      // chunks; run fused whole-expression bytecode on steady-state batches.
+      const size_t n_arms = polar_compiled_router_->NumArms();
+      const uint64_t router_batches = polar_compiled_router_->TotalBatches();
+      const size_t batch_idx = rows_seen_ / kDefaultVectorSize;
+      if (router_batches < n_arms) {
+        return;
+      }
+      if ((batch_idx & 7U) == 0 && batch_idx != 0 &&
+          router_batches < n_arms + (batch_idx >> 3)) {
+        return;
+      }
+    }
+    StatusOr<ColumnVector> batch = bytecode_->TryEvaluateBatch(input);
+    if (batch.HasValue()) {
+      predicates.emplace(batch.MoveValue());
+    }
+  };
   if (jit_branchless_ && input.HasNamedLayout(schema_)) {
     const auto& ref_cols = jit_branchless_->ReferencedColumns();
     bool layout_ok = true;
@@ -675,17 +698,11 @@ void Selection::AppendSelectedImpl(const DataChunk& input,
       // arithmetic/domain error. Fall straight to the tolerant per-row
       // conjunct path below (skipping whole-expression `TryEvaluateBatch`,
       // which would fail on the same row anyway).
-    } else if (bytecode_ && !polar_compiled_router_.has_value()) {
-      StatusOr<ColumnVector> batch = bytecode_->TryEvaluateBatch(input);
-      if (batch.HasValue()) {
-        predicates.emplace(batch.MoveValue());
-      }
+    } else {
+      try_fused_bytecode();
     }
-  } else if (bytecode_ && !polar_compiled_router_.has_value()) {
-    StatusOr<ColumnVector> batch = bytecode_->TryEvaluateBatch(input);
-    if (batch.HasValue()) {
-      predicates.emplace(batch.MoveValue());
-    }
+  } else {
+    try_fused_bytecode();
     // A batch-level error does not decide any single row: the compiled
     // program is one left-to-right AND tree, but WHERE semantics are
     // commutative (a conjunct that cleanly rejects the row suppresses
@@ -749,20 +766,27 @@ void Selection::AppendSelectedImpl(const DataChunk& input,
       const size_t order_len =
           std::min(arm_order.size(), PolarAdaptiveRouter::kMaxPredicates);
       std::copy_n(arm_order.begin(), order_len, order_buf.begin());
+      const uint64_t router_batches = polar_compiled_router_->TotalBatches();
+      const bool observe_all = (router_batches & 7U) == 0;
+      const bool observe_lead = !observe_all && router_batches < order_len;
       const auto t0 = std::chrono::steady_clock::now();
       for (size_t oi = 0; oi < order_len; ++oi) {
         if (selection_vector_.empty()) {
           break;
         }
         const size_t local_idx = order_buf[oi];
+        const bool record_pred = observe_all || (observe_lead && oi == 0);
         const size_t in_n = selection_vector_.size();
-        const auto pt0 = std::chrono::steady_clock::now();
+        const auto pt0 = record_pred ? std::chrono::steady_clock::now()
+                                     : std::chrono::steady_clock::time_point{};
         eval_compiled_conjunct(polar_compiled_indices_[local_idx]);
-        const double p_ns = std::chrono::duration<double, std::nano>(
-                                std::chrono::steady_clock::now() - pt0)
-                                .count();
-        polar_compiled_router_->RecordPredicateObservation(
-            local_idx, in_n, selection_vector_.size(), p_ns);
+        if (record_pred) {
+          const double p_ns = std::chrono::duration<double, std::nano>(
+                                  std::chrono::steady_clock::now() - pt0)
+                                  .count();
+          polar_compiled_router_->RecordPredicateObservation(
+              local_idx, in_n, selection_vector_.size(), p_ns);
+        }
       }
       const double elapsed_ns = std::chrono::duration<double, std::nano>(
                                     std::chrono::steady_clock::now() - t0)

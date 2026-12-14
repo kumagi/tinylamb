@@ -8,8 +8,10 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/hash.hpp"
 #include "common/status_or.hpp"
 #include "page/row_position.hpp"
+#include "transaction/transaction.hpp"
 #include "type/collation.hpp"
 #include "type/interval.hpp"
 #include "type/row.hpp"
@@ -60,8 +62,7 @@ size_t DistinctRowHash::operator()(const Row& row) const {
         size_t seed2 = 0;
         for (const int64_t part : {parsed.Value().months, parsed.Value().days,
                                    parsed.Value().nanos}) {
-          seed2 ^= std::hash<int64_t>{}(part) + 0x9e3779b97f4a7c15ULL +
-                   (seed2 << 6U) + (seed2 >> 2U);
+          seed2 = HashCombine64(seed2, std::hash<int64_t>{}(part));
         }
         h = seed2;
       } else {
@@ -75,7 +76,7 @@ size_t DistinctRowHash::operator()(const Row& row) const {
     } else {
       h = std::hash<Value>{}(value);
     }
-    seed ^= h + 0x9e3779b97f4a7c15ULL + (seed << 6U) + (seed >> 2U);
+    seed = HashCombine64(seed, h);
   }
   return seed;
 }
@@ -86,7 +87,21 @@ size_t DistinctExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
     return 0;
   }
   while (destination->Size() < max_rows) {
+    if ((input_rows_ & 4095U) == 0) {
+      if (const Status ts = Transaction::CheckThreadStatementTimeout();
+          ts != Status::kSuccess) {
+        FailWith(ts);
+        destination->Reset();
+        return 0;
+      }
+    }
     if (input_offset_ >= input_batch_.Size()) {
+      if (const Status ts = Transaction::CheckThreadStatementTimeout();
+          ts != Status::kSuccess) {
+        FailWith(ts);
+        destination->Reset();
+        return 0;
+      }
       input_offset_ = 0;
       if (source_->NextBatch(&input_batch_) == 0) {
         if (FailWithChildOf(*source_)) {
@@ -101,19 +116,18 @@ size_t DistinctExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
     ++input_offset_;
     ++input_rows_;
     if (distinct_on_.empty() && key_cols_.empty()) {
-      if (!seen_.contains(row)) {
+      const auto [it, inserted] = seen_.insert(std::move(row));
+      if (inserted) {
         const size_t entry_bytes =
-            EstimateRowBytesFast(row) + (sizeof(void*) * 2);
+            EstimateRowBytesFast(*it) + (sizeof(void*) * 2);
         if (!charge_.TryAdd(entry_bytes)) {
+          seen_.erase(it);
           FailWith(StatusError(StatusCode::kMemoryLimitExceeded,
                                "DistinctExecutor exceeds query memory budget"));
           destination->Reset();
           return 0;
         }
-        const auto [it, inserted] = seen_.insert(std::move(row));
-        if (inserted) {
-          destination->Append(*it, position);
-        }
+        destination->Append(*it, position);
       }
     } else {
       Row current_keys;
@@ -143,18 +157,18 @@ size_t DistinctExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
           current_keys.values_.push_back(row[static_cast<size_t>(c)]);
         }
       }
-      if (!seen_keys_.contains(current_keys)) {
+      const auto [it, inserted] = seen_keys_.insert(std::move(current_keys));
+      if (inserted) {
         const size_t entry_bytes =
-            EstimateRowBytesFast(current_keys) + (sizeof(void*) * 2);
+            EstimateRowBytesFast(*it) + (sizeof(void*) * 2);
         if (!charge_.TryAdd(entry_bytes)) {
+          seen_keys_.erase(it);
           FailWith(StatusError(StatusCode::kMemoryLimitExceeded,
                                "DistinctExecutor exceeds query memory budget"));
           destination->Reset();
           return 0;
         }
-        if (seen_keys_.insert(std::move(current_keys)).second) {
-          destination->Append(std::move(row), position);
-        }
+        destination->Append(std::move(row), position);
       }
     }
   }
@@ -182,7 +196,21 @@ size_t SortDistinctExecutor::NextBatch(DataChunk* destination,
   }
   destination->Reset();
   while (destination->Size() < max_rows) {
+    if ((input_rows_ & 4095U) == 0) {
+      if (const Status ts = Transaction::CheckThreadStatementTimeout();
+          ts != Status::kSuccess) {
+        FailWith(ts);
+        destination->Reset();
+        return 0;
+      }
+    }
     if (input_offset_ >= input_batch_.Size()) {
+      if (const Status ts = Transaction::CheckThreadStatementTimeout();
+          ts != Status::kSuccess) {
+        FailWith(ts);
+        destination->Reset();
+        return 0;
+      }
       input_offset_ = 0;
       if (source_->NextBatch(&input_batch_) == 0) {
         FailWithChildOf(*source_);

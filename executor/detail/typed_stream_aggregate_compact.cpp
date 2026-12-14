@@ -1,8 +1,16 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#include <iostream>
+#include <unordered_map>
+
+#include "common/hash.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/int128_conversion.hpp"
 #include "common/platform/process.hpp"
 #include "executor/detail/typed_stream_aggregate_internal.hpp"
+#include "executor/detail/window_eval.hpp"
+#include "expression/case_expression.hpp"
+#include "expression/constant_value.hpp"
+#include "expression/unary_expression.hpp"
 #include "type/collation.hpp"
 
 namespace tinylamb::relational_detail {
@@ -186,459 +194,6 @@ StatusOr<Value> CompactArgument(const TypedAggregateInput& item, const Row& row,
   }
   return Value(1);
 }
-
-inline uint64_t FastStringHash64(std::string_view sv) {
-  // Fold ASCII case through HashFoldedForCollation so equal CI-tagged and
-  // untagged VARCHAR peers always land in the same bucket; equality still
-  // decides exact vs folded comparison.
-  auto h = static_cast<uint64_t>(HashFoldedForCollation(sv));
-  h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  h = (h ^ (h >> 27)) * 0x94d049bb133111ebULL;
-  return h ^ (h >> 31);
-}
-
-inline size_t FastCompactCellHash(const Value& value) {
-  if (!value.IsNull()) {
-    if ((value.type == ValueType::kInt64 || value.type == ValueType::kDate) &&
-        !value.IsUnsigned()) {
-      auto x = static_cast<uint64_t>(value.value.int_value);
-      x += 0x9e3779b97f4a7c15ULL;
-      x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-      x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-      return static_cast<size_t>(x ^ (x >> 31));
-    }
-    if (value.type == ValueType::kVarChar && !value.IsInterval()) {
-      return static_cast<size_t>(FastStringHash64(value.value.varchar_value));
-    }
-  }
-  auto x = static_cast<uint64_t>(DistinctValueHash{}(value));
-  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  return static_cast<size_t>(x ^ (x >> 31));
-}
-
-inline bool FastCompactCellEqual(const Value& left, const Value& right) {
-  if (!left.IsNull() && !right.IsNull()) {
-    if (left.type != right.type) {
-      return false;
-    }
-    if ((left.type == ValueType::kInt64 || left.type == ValueType::kDate) &&
-        !left.IsUnsigned() && !right.IsUnsigned()) {
-      return left.value.int_value == right.value.int_value;
-    }
-    if (left.type == ValueType::kVarChar && !left.IsInterval() &&
-        !right.IsInterval()) {
-      if (left.IsCaseInsensitive() || right.IsCaseInsensitive()) {
-        return CompareVarCharForOrderBy(left.value.varchar_value,
-                                        right.value.varchar_value, true) == 0;
-      }
-      return left.value.varchar_value == right.value.varchar_value;
-    }
-  }
-  return DistinctValueEqual{}(left, right);
-}
-
-inline uint64_t MixCompactInt64(uint64_t x) {
-  x += 0x9e3779b97f4a7c15ULL;
-  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-  return x ^ (x >> 31);
-}
-
-struct CompactColDict {
-  struct Slot {
-    size_t hash{0};
-    union {
-      int64_t int_val;
-      const char* str_ptr;
-      const Value* val_ptr;
-    } payload{.val_ptr = nullptr};
-    uint32_t code{0};
-    uint32_t str_len{0};
-    uint8_t kind{0};
-    ValueType vtype{ValueType::kNull};
-  };
-  struct BorrowedDictMap {
-    const LSTableColumnDictionary* dict{nullptr};
-    std::vector<uint32_t> code_to_local;
-    uint32_t null_local{UINT32_MAX};
-  };
-  std::vector<Slot> slots;
-  std::vector<uint32_t> reps;
-  std::vector<size_t> hashes;
-  std::deque<Value> owned_vals;
-  std::vector<BorrowedDictMap> borrowed_maps;
-  size_t mask{0};
-  Slot mru_slot;
-  bool saw_ci{false};
-
-  BorrowedDictMap& GetOrAddBorrowedMap(const LSTableColumnDictionary* src_dict,
-                                       size_t entry_count) {
-    for (auto& entry : borrowed_maps) {
-      if (entry.dict == src_dict) {
-        if (entry.code_to_local.size() < entry_count) {
-          entry.code_to_local.resize(entry_count, UINT32_MAX);
-        }
-        return entry;
-      }
-    }
-    borrowed_maps.push_back(BorrowedDictMap{
-        .dict = src_dict,
-        .code_to_local = std::vector<uint32_t>(entry_count, UINT32_MAX),
-        .null_local = UINT32_MAX,
-    });
-    return borrowed_maps.back();
-  }
-
-  static const Value& NullCell() noexcept {
-    static const Value kNull;
-    return kNull;
-  }
-
-  static size_t HashSignedInt(int64_t val) noexcept {
-    auto x = static_cast<uint64_t>(val);
-    x += 0x9e3779b97f4a7c15ULL;
-    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-    return static_cast<size_t>(x ^ (x >> 31));
-  }
-
-  static bool CellMatchesSlot(const Value& cell, const Slot& s) noexcept {
-    if (s.kind == 1) {
-      return !cell.IsNull() && cell.type == s.vtype && !cell.IsUnsigned() &&
-             !cell.IsInterval() && cell.value.int_value == s.payload.int_val;
-    }
-    if (s.kind == 2) {
-      if (cell.IsNull() || cell.type != ValueType::kVarChar ||
-          cell.IsInterval()) {
-        return false;
-      }
-      const std::string_view slot_sv(s.payload.str_ptr, s.str_len);
-      if (cell.IsCaseInsensitive()) {
-        return CompareVarCharForOrderBy(slot_sv, cell.value.varchar_value,
-                                        true) == 0;
-      }
-      return slot_sv == cell.value.varchar_value;
-    }
-    return FastCompactCellEqual(cell, *s.payload.val_ptr);
-  }
-
-  static void FillSlotFromValue(Slot& s, size_t h, const Value& stable_cell,
-                                uint32_t code) noexcept {
-    s.hash = h;
-    s.code = code;
-    if (!stable_cell.IsNull() &&
-        (stable_cell.type == ValueType::kInt64 ||
-         stable_cell.type == ValueType::kDate) &&
-        !stable_cell.IsUnsigned() && !stable_cell.IsInterval()) {
-      s.kind = 1;
-      s.vtype = stable_cell.type;
-      s.str_len = 0;
-      s.payload.int_val = stable_cell.value.int_value;
-    } else if (!stable_cell.IsNull() &&
-               stable_cell.type == ValueType::kVarChar &&
-               !stable_cell.IsCaseInsensitive() &&
-               stable_cell.value.varchar_value.size() <= UINT32_MAX) {
-      s.kind = 2;
-      s.vtype = ValueType::kVarChar;
-      s.str_len = static_cast<uint32_t>(stable_cell.value.varchar_value.size());
-      s.payload.str_ptr = stable_cell.value.varchar_value.data();
-    } else {
-      s.kind = 3;
-      s.vtype = stable_cell.type;
-      s.str_len = 0;
-      s.payload.val_ptr = &stable_cell;
-    }
-  }
-
-  static void FillSlot(Slot& s, size_t h, std::span<const Row> rows, uint32_t r,
-                       slot_t col, uint32_t code) noexcept {
-    FillSlotFromValue(s, h, rows[r][col], code);
-  }
-
-  void Init(size_t initial_cap = 64) {
-    size_t cap = 64;
-    while (cap < initial_cap) {
-      cap *= 2;
-    }
-    slots.assign(cap, Slot{});
-    mask = cap - 1;
-  }
-
-  void Grow() {
-    const size_t next = slots.empty() ? 64 : slots.size() * 2;
-    std::vector<Slot> replacement(next);
-    const size_t new_mask = next - 1;
-    for (const Slot& old : slots) {
-      if (old.kind == 0) {
-        continue;
-      }
-      size_t pos = old.hash & new_mask;
-      while (replacement[pos].kind != 0) {
-        pos = (pos + 1) & new_mask;
-      }
-      replacement[pos] = old;
-    }
-    slots = std::move(replacement);
-    mask = new_mask;
-  }
-
-  uint32_t FindOrInsertCell(std::span<const Row> rows, uint32_t r, slot_t col,
-                            const Value& cell) {
-    if (cell.IsCaseInsensitive()) {
-      saw_ci = true;
-    }
-    if (reps.size() <= 64 && mru_slot.kind != 0 &&
-        CellMatchesSlot(cell, mru_slot)) {
-      return mru_slot.code;
-    }
-    if (slots.empty()) {
-      Init();
-    }
-    if ((reps.size() + 1) * 10 > slots.size() * 7) {
-      Grow();
-    }
-    const size_t h = FastCompactCellHash(cell);
-    size_t pos = h & mask;
-    while (slots[pos].kind != 0) {
-      if (slots[pos].hash == h && CellMatchesSlot(cell, slots[pos])) {
-        if (reps.size() <= 64) {
-          mru_slot = slots[pos];
-        }
-        return slots[pos].code;
-      }
-      pos = (pos + 1) & mask;
-    }
-    const auto code = static_cast<uint32_t>(reps.size());
-    reps.push_back(r);
-    hashes.push_back(h);
-    FillSlot(slots[pos], h, rows, r, col, code);
-    if (reps.size() <= 64) {
-      mru_slot = slots[pos];
-    }
-    return code;
-  }
-
-  template <bool RecordHash>
-  uint32_t FindOrInsertSignedIntImpl(uint32_t r, ValueType vt, int64_t val,
-                                     size_t h) {
-    if (reps.size() <= 64 && mru_slot.kind == 1 && mru_slot.vtype == vt &&
-        mru_slot.payload.int_val == val) {
-      return mru_slot.code;
-    }
-    if (slots.empty()) {
-      Init();
-    }
-    if ((reps.size() + 1) * 10 > slots.size() * 7) {
-      Grow();
-    }
-    size_t pos = h & mask;
-    while (slots[pos].kind != 0) {
-      const Slot& cur = slots[pos];
-      if (cur.kind == 1 && cur.vtype == vt && cur.payload.int_val == val) {
-        if (reps.size() <= 64) {
-          mru_slot = cur;
-        }
-        return cur.code;
-      }
-      pos = (pos + 1) & mask;
-    }
-    const auto code = static_cast<uint32_t>(reps.size());
-    reps.push_back(r);
-    if constexpr (RecordHash) {
-      hashes.push_back(h);
-    }
-    Slot& dst = slots[pos];
-    dst.hash = h;
-    dst.code = code;
-    dst.kind = 1;
-    dst.vtype = vt;
-    dst.str_len = 0;
-    dst.payload.int_val = val;
-    if (reps.size() <= 64) {
-      mru_slot = dst;
-    }
-    return code;
-  }
-
-  template <bool RecordHash>
-  uint32_t FindOrInsertStringImpl(uint32_t r, std::string_view sv, size_t h) {
-    if (sv.size() > UINT32_MAX) {
-      return FindOrInsertStableValueImpl<RecordHash>(r, Value(std::string(sv)),
-                                                     h);
-    }
-    if (reps.size() <= 64 && mru_slot.kind == 2 &&
-        mru_slot.str_len == sv.size() &&
-        (sv.empty() ||
-         std::memcmp(mru_slot.payload.str_ptr, sv.data(), sv.size()) == 0)) {
-      return mru_slot.code;
-    }
-    if (slots.empty()) {
-      Init();
-    }
-    if ((reps.size() + 1) * 10 > slots.size() * 7) {
-      Grow();
-    }
-    size_t pos = h & mask;
-    while (slots[pos].kind != 0) {
-      const Slot& cur = slots[pos];
-      if (cur.kind == 2 && cur.str_len == sv.size() &&
-          (sv.empty() ||
-           std::memcmp(cur.payload.str_ptr, sv.data(), sv.size()) == 0)) {
-        if (reps.size() <= 64) {
-          mru_slot = cur;
-        }
-        return cur.code;
-      }
-      if (cur.kind == 3 && cur.vtype == ValueType::kVarChar &&
-          cur.payload.val_ptr->IsCaseInsensitive() &&
-          !cur.payload.val_ptr->IsInterval() &&
-          CompareVarCharForOrderBy(sv, cur.payload.val_ptr->value.varchar_value,
-                                   true) == 0) {
-        return cur.code;
-      }
-      pos = (pos + 1) & mask;
-    }
-    const auto code = static_cast<uint32_t>(reps.size());
-    reps.push_back(r);
-    if constexpr (RecordHash) {
-      hashes.push_back(h);
-    }
-    Slot& dst = slots[pos];
-    dst.hash = h;
-    dst.code = code;
-    dst.kind = 2;
-    dst.vtype = ValueType::kVarChar;
-    dst.str_len = static_cast<uint32_t>(sv.size());
-    dst.payload.str_ptr = sv.data();
-    if (reps.size() <= 64) {
-      mru_slot = dst;
-    }
-    return code;
-  }
-
-  template <bool RecordHash>
-  uint32_t FindOrInsertStableValueImpl(uint32_t r, const Value& cell,
-                                       size_t h) {
-    if (cell.IsCaseInsensitive()) {
-      saw_ci = true;
-    }
-    if (reps.size() <= 64 && mru_slot.kind != 0 &&
-        CellMatchesSlot(cell, mru_slot)) {
-      return mru_slot.code;
-    }
-    if (slots.empty()) {
-      Init();
-    }
-    if ((reps.size() + 1) * 10 > slots.size() * 7) {
-      Grow();
-    }
-    size_t pos = h & mask;
-    while (slots[pos].kind != 0) {
-      if (slots[pos].hash == h && CellMatchesSlot(cell, slots[pos])) {
-        if (reps.size() <= 64) {
-          mru_slot = slots[pos];
-        }
-        return slots[pos].code;
-      }
-      pos = (pos + 1) & mask;
-    }
-    const auto code = static_cast<uint32_t>(reps.size());
-    reps.push_back(r);
-    if constexpr (RecordHash) {
-      hashes.push_back(h);
-    }
-    if (cell.IsNull()) {
-      FillSlotFromValue(slots[pos], h, NullCell(), code);
-    } else {
-      FillSlotFromValue(slots[pos], h, cell, code);
-      if (slots[pos].kind == 3) {
-        owned_vals.push_back(cell);
-        Value& stored = owned_vals.back();
-        if (stored.type == ValueType::kVarChar && stored.owned_data.empty() &&
-            !stored.value.varchar_value.empty()) {
-          stored.owned_data.assign(stored.value.varchar_value);
-          stored.value.varchar_value = stored.owned_data;
-        }
-        slots[pos].payload.val_ptr = &stored;
-      }
-    }
-    if (reps.size() <= 64) {
-      mru_slot = slots[pos];
-    }
-    return code;
-  }
-
-  uint32_t FindOrInsertNull(uint32_t r) {
-    return FindOrInsertStableValueImpl<true>(r, NullCell(),
-                                             FastCompactCellHash(NullCell()));
-  }
-
-  uint32_t FindOrInsertSignedInt(uint32_t r, ValueType vt, int64_t val) {
-    return FindOrInsertSignedIntImpl<true>(r, vt, val, HashSignedInt(val));
-  }
-
-  uint32_t FindOrInsertString(uint32_t r, std::string_view sv) {
-    return FindOrInsertStringImpl<true>(
-        r, sv, static_cast<size_t>(FastStringHash64(sv)));
-  }
-
-  uint32_t FindOrInsertStableValue(uint32_t r, const Value& cell) {
-    return FindOrInsertStableValueImpl<true>(r, cell,
-                                             FastCompactCellHash(cell));
-  }
-
-  uint32_t FindOrInsertColumnarGlobal(const ColumnarColumn& col, size_t lr,
-                                      uint32_t r, size_t prehash,
-                                      bool has_prehash) {
-    if (col.is_uniform) {
-      if (col.type == ValueType::kNull || col.IsNull(lr)) {
-        return FindOrInsertStableValueImpl<false>(
-            r, NullCell(),
-            has_prehash ? prehash : FastCompactCellHash(NullCell()));
-      }
-      if ((col.type == ValueType::kInt64 || col.type == ValueType::kDate) &&
-          !col.is_unsigned && !col.is_interval) {
-        const int64_t v = col.IntAt(lr);
-        return FindOrInsertSignedIntImpl<false>(
-            r, col.type, v, has_prehash ? prehash : HashSignedInt(v));
-      }
-      if (col.type == ValueType::kVarChar && !col.is_interval) {
-        const std::string_view sv = col.StringAt(lr);
-        if (sv.size() <= UINT32_MAX) {
-          return FindOrInsertStringImpl<false>(
-              r, sv,
-              has_prehash ? prehash
-                          : static_cast<size_t>(FastStringHash64(sv)));
-        }
-      }
-    }
-    Value tmp;
-    col.WriteValueInto(lr, &tmp);
-    const size_t h = has_prehash ? prehash : FastCompactCellHash(tmp);
-    return FindOrInsertStableValueImpl<false>(r, tmp, h);
-  }
-
-  uint32_t FindOrInsertPrehashed(std::span<const Row> rows, uint32_t r,
-                                 slot_t col, size_t h, const Value& cell) {
-    if (slots.empty()) {
-      Init();
-    }
-    if ((reps.size() + 1) * 10 > slots.size() * 7) {
-      Grow();
-    }
-    size_t pos = h & mask;
-    while (slots[pos].kind != 0) {
-      if (slots[pos].hash == h && CellMatchesSlot(cell, slots[pos])) {
-        return slots[pos].code;
-      }
-      pos = (pos + 1) & mask;
-    }
-    const auto code = static_cast<uint32_t>(reps.size());
-    reps.push_back(r);
-    FillSlot(slots[pos], h, rows, r, col, code);
-    return code;
-  }
-};
 
 struct GlobalSourceSlot {
   uint32_t worker{0};
@@ -1367,7 +922,7 @@ StatusOr<bool> TryBuildPackedGroupingSets(
     return false;
   }
   const bool dbg_phases =
-      ::tinylamb::platform::GetEnv("TINYLAMB_GROUP_PHASES") != nullptr;
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_GROUP_PHASES");
   const auto t_p0 = std::chrono::steady_clock::now();
 
   const size_t finest_workers = std::max<size_t>(1, agg_workers);
@@ -1460,6 +1015,7 @@ StatusOr<bool> TryBuildPackedGroupingSets(
       total_local += local_dicts[w][k].reps.size();
     }
     CompactColDict global;
+    global.saw_ci = any_ci;
     global.Init(std::min<size_t>(total_local, 65536));
     global.reps.reserve(local_dicts[0][k].reps.size());
     for (size_t w = 0; w < finest_workers; ++w) {
@@ -1492,7 +1048,7 @@ StatusOr<bool> TryBuildPackedGroupingSets(
     col_cards[k] = global.reps.size();
   };
   if (finest_workers > 1 && kcols > 1) {
-    std::atomic<size_t> next_k{0};
+    alignas(64) std::atomic<size_t> next_k{0};
     RETURN_IF_FAIL(
         RunParallelTasks(std::min(kcols, finest_workers), [&](size_t) {
           for (size_t k = next_k.fetch_add(1); k < kcols;
@@ -2268,110 +1824,6 @@ StatusOr<bool> TryBuildPackedGroupingSets(
   return true;
 }
 
-constexpr size_t kColumnarNullHash = 0x9e3779b97f4a7c15ULL;
-constexpr size_t kColumnarNanHash = 0xbf58476d1ce4e5b9ULL;
-
-inline size_t HashCanonicalScalarValue(const Value& v) noexcept {
-  if (v.IsNull()) {
-    return kColumnarNullHash;
-  }
-  if ((v.type == ValueType::kInt64 || v.type == ValueType::kDate) &&
-      !v.IsUnsigned() && !v.IsInterval()) {
-    return static_cast<size_t>(
-        MixCompactInt64(static_cast<uint64_t>(v.value.int_value)));
-  }
-  if (v.type == ValueType::kVarChar && !v.IsCaseInsensitive() &&
-      !v.IsInterval()) {
-    return static_cast<size_t>(FastStringHash64(v.value.varchar_value));
-  }
-  if (v.type == ValueType::kDouble) {
-    double d = v.value.double_value;
-    if (d == 0.0) {
-      d = 0.0;
-    }
-    if (std::isnan(d)) {
-      return kColumnarNanHash;
-    }
-    return static_cast<size_t>(MixCompactInt64(std::bit_cast<uint64_t>(d)));
-  }
-  return FastCompactCellHash(v);
-}
-
-inline size_t HashColumnarCell(const ColumnarColumn& col, size_t lr) {
-  if (col.is_uniform && !col.is_unsigned && !col.is_interval) {
-    if (col.type == ValueType::kNull || col.IsNull(lr)) {
-      return kColumnarNullHash;
-    }
-    if (col.type == ValueType::kInt64 || col.type == ValueType::kDate) {
-      return static_cast<size_t>(
-          MixCompactInt64(static_cast<uint64_t>(col.IntAt(lr))));
-    }
-    if (col.type == ValueType::kVarChar) {
-      return static_cast<size_t>(FastStringHash64(col.StringAt(lr)));
-    }
-    if (col.type == ValueType::kDouble) {
-      double d = col.DoubleAt(lr);
-      if (d == 0.0) {
-        d = 0.0;
-      }
-      if (std::isnan(d)) {
-        return kColumnarNanHash;
-      }
-      return static_cast<size_t>(MixCompactInt64(std::bit_cast<uint64_t>(d)));
-    }
-  }
-  Value tmp;
-  col.WriteValueInto(lr, &tmp);
-  tmp = CanonicalDistinctValue(tmp);
-  return HashCanonicalScalarValue(tmp);
-}
-
-inline bool ColumnarCellsEqual(const ColumnarColumn& col_a, size_t lr_a,
-                               const ColumnarColumn& col_b, size_t lr_b) {
-  if (col_a.is_uniform && col_b.is_uniform && !col_a.is_unsigned &&
-      !col_b.is_unsigned && !col_a.is_interval && !col_b.is_interval) {
-    const bool null_a = (col_a.type == ValueType::kNull) || col_a.IsNull(lr_a);
-    const bool null_b = (col_b.type == ValueType::kNull) || col_b.IsNull(lr_b);
-    if (null_a || null_b) {
-      return null_a && null_b;
-    }
-    if (col_a.type == col_b.type) {
-      if (col_a.encoding == ColumnarColumn::Encoding::kDictionary &&
-          col_b.encoding == ColumnarColumn::Encoding::kDictionary &&
-          col_a.dict != nullptr && col_a.dict == col_b.dict &&
-          col_a.DictCodeAt(lr_a) == col_b.DictCodeAt(lr_b)) {
-        return true;
-      }
-      switch (col_a.type) {
-        case ValueType::kInt64:
-        case ValueType::kDate:
-          return col_a.IntAt(lr_a) == col_b.IntAt(lr_b);
-        case ValueType::kDouble: {
-          const double da = col_a.DoubleAt(lr_a);
-          const double db = col_b.DoubleAt(lr_b);
-          return da == db || (std::isnan(da) && std::isnan(db));
-        }
-        case ValueType::kVarChar:
-          return col_a.StringAt(lr_a) == col_b.StringAt(lr_b);
-        default:
-          break;
-      }
-    }
-  }
-  Value va;
-  Value vb;
-  col_a.WriteValueInto(lr_a, &va);
-  col_b.WriteValueInto(lr_b, &vb);
-  return FastCompactCellEqual(CanonicalDistinctValue(va),
-                              CanonicalDistinctValue(vb));
-}
-
-inline void ExtractCanonicalColumnarKey(const ColumnarColumn& col, size_t lr,
-                                        Value* out) {
-  col.WriteValueInto(lr, out);
-  *out = CanonicalDistinctValue(*out);
-}
-
 bool TryEvaluateTypedDoubleChunkRow(const TypedDoubleExprInput& expr,
                                     const ColumnarChunk& ch, size_t lr,
                                     bool* out_valid, double* out_val) {
@@ -2497,6 +1949,32 @@ bool TryEvaluateTypedDoubleChunkRow(const TypedDoubleExprInput& expr,
   return true;
 }
 
+template <typename T>
+bool CompareBinaryOp(T a, T b, BinaryOperation op, bool* out) {
+  switch (op) {
+    case BinaryOperation::kEquals:
+      *out = (a == b);
+      return true;
+    case BinaryOperation::kNotEquals:
+      *out = (a != b);
+      return true;
+    case BinaryOperation::kLessThan:
+      *out = (a < b);
+      return true;
+    case BinaryOperation::kLessThanEquals:
+      *out = (a <= b);
+      return true;
+    case BinaryOperation::kGreaterThan:
+      *out = (a > b);
+      return true;
+    case BinaryOperation::kGreaterThanEquals:
+      *out = (a >= b);
+      return true;
+    default:
+      return false;
+  }
+}
+
 bool TryEvaluateTypedFilterCompareChunkRow(const TypedFilterCompare& cmp,
                                            const ColumnarChunk& ch, size_t lr,
                                            bool* out_match) {
@@ -2517,59 +1995,12 @@ bool TryEvaluateTypedFilterCompareChunkRow(const TypedFilterCompare& cmp,
   }
   if (cmp.constant_payload) {
     if (cmp.is_double) {
-      if (lcol.type != ValueType::kDouble) {
-        return false;
-      }
-      const double a = lcol.DoubleAt(lr);
-      switch (cmp.op) {
-        case BinaryOperation::kEquals:
-          *out_match = a == cmp.double_constant;
-          return true;
-        case BinaryOperation::kNotEquals:
-          *out_match = a != cmp.double_constant;
-          return true;
-        case BinaryOperation::kLessThan:
-          *out_match = a < cmp.double_constant;
-          return true;
-        case BinaryOperation::kLessThanEquals:
-          *out_match = a <= cmp.double_constant;
-          return true;
-        case BinaryOperation::kGreaterThan:
-          *out_match = a > cmp.double_constant;
-          return true;
-        case BinaryOperation::kGreaterThanEquals:
-          *out_match = a >= cmp.double_constant;
-          return true;
-        default:
-          return false;
-      }
+      return lcol.type == ValueType::kDouble &&
+             CompareBinaryOp(lcol.DoubleAt(lr), cmp.double_constant, cmp.op,
+                             out_match);
     }
-    if (lcol.type != ValueType::kInt64 && lcol.type != ValueType::kDate) {
-      return false;
-    }
-    const int64_t a = lcol.IntAt(lr);
-    switch (cmp.op) {
-      case BinaryOperation::kEquals:
-        *out_match = a == cmp.int_constant;
-        return true;
-      case BinaryOperation::kNotEquals:
-        *out_match = a != cmp.int_constant;
-        return true;
-      case BinaryOperation::kLessThan:
-        *out_match = a < cmp.int_constant;
-        return true;
-      case BinaryOperation::kLessThanEquals:
-        *out_match = a <= cmp.int_constant;
-        return true;
-      case BinaryOperation::kGreaterThan:
-        *out_match = a > cmp.int_constant;
-        return true;
-      case BinaryOperation::kGreaterThanEquals:
-        *out_match = a >= cmp.int_constant;
-        return true;
-      default:
-        return false;
-    }
+    return (lcol.type == ValueType::kInt64 || lcol.type == ValueType::kDate) &&
+           CompareBinaryOp(lcol.IntAt(lr), cmp.int_constant, cmp.op, out_match);
   }
   const ColumnarColumn& rcol = ch.columns[cmp.right];
   if (!rcol.is_uniform || rcol.is_unsigned || rcol.is_interval) {
@@ -2580,62 +2011,13 @@ bool TryEvaluateTypedFilterCompareChunkRow(const TypedFilterCompare& cmp,
     return true;
   }
   if (cmp.is_double) {
-    if (lcol.type != ValueType::kDouble || rcol.type != ValueType::kDouble) {
-      return false;
-    }
-    const double a = lcol.DoubleAt(lr);
-    const double b = rcol.DoubleAt(lr);
-    switch (cmp.op) {
-      case BinaryOperation::kEquals:
-        *out_match = a == b;
-        return true;
-      case BinaryOperation::kNotEquals:
-        *out_match = a != b;
-        return true;
-      case BinaryOperation::kLessThan:
-        *out_match = a < b;
-        return true;
-      case BinaryOperation::kLessThanEquals:
-        *out_match = a <= b;
-        return true;
-      case BinaryOperation::kGreaterThan:
-        *out_match = a > b;
-        return true;
-      case BinaryOperation::kGreaterThanEquals:
-        *out_match = a >= b;
-        return true;
-      default:
-        return false;
-    }
+    return lcol.type == ValueType::kDouble && rcol.type == ValueType::kDouble &&
+           CompareBinaryOp(lcol.DoubleAt(lr), rcol.DoubleAt(lr), cmp.op,
+                           out_match);
   }
-  if ((lcol.type != ValueType::kInt64 && lcol.type != ValueType::kDate) ||
-      rcol.type != lcol.type) {
-    return false;
-  }
-  const int64_t a = lcol.IntAt(lr);
-  const int64_t b = rcol.IntAt(lr);
-  switch (cmp.op) {
-    case BinaryOperation::kEquals:
-      *out_match = a == b;
-      return true;
-    case BinaryOperation::kNotEquals:
-      *out_match = a != b;
-      return true;
-    case BinaryOperation::kLessThan:
-      *out_match = a < b;
-      return true;
-    case BinaryOperation::kLessThanEquals:
-      *out_match = a <= b;
-      return true;
-    case BinaryOperation::kGreaterThan:
-      *out_match = a > b;
-      return true;
-    case BinaryOperation::kGreaterThanEquals:
-      *out_match = a >= b;
-      return true;
-    default:
-      return false;
-  }
+  return (lcol.type == ValueType::kInt64 || lcol.type == ValueType::kDate) &&
+         rcol.type == lcol.type &&
+         CompareBinaryOp(lcol.IntAt(lr), rcol.IntAt(lr), cmp.op, out_match);
 }
 
 bool TryEvaluateTypedConditionalChunkRow(const TypedConditionalInput& cond,
@@ -2668,14 +2050,114 @@ bool TryEvaluateTypedConditionalChunkRow(const TypedConditionalInput& cond,
   return true;
 }
 
+struct ParallelIntSumState {
+  platform::Int128 sum{0};
+  platform::UInt128 abs_sum{0};
+  int64_t count{0};
+  static platform::UInt128 AbsU128(int64_t v) noexcept {
+    return v < 0 ? static_cast<platform::UInt128>(uint64_t{0} -
+                                                  static_cast<uint64_t>(v))
+                 : static_cast<platform::UInt128>(static_cast<uint64_t>(v));
+  }
+  void Add(int64_t v) noexcept {
+    sum += v;
+    abs_sum += AbsU128(v);
+    ++count;
+  }
+  void AddBatch(platform::Int128 s, platform::UInt128 as, int64_t c) noexcept {
+    sum += s;
+    abs_sum += as;
+    count += c;
+  }
+  bool AddValue(const Value& val, Status* error) {
+    if (val.IsNull()) return true;
+    if (val.type != ValueType::kInt64 || val.IsUnsigned()) {
+      *error = StatusError(StatusCode::kInvalidArgument,
+                           "slim SUM input type mismatch");
+      return false;
+    }
+    Add(val.value.int_value);
+    return true;
+  }
+};
+
+std::vector<uint32_t> BuildColumnarChunkPrefix(const ColumnarTable& table) {
+  std::vector<uint32_t> prefix{0};
+  prefix.reserve(table.chunks.size() + 1);
+  for (const ColumnarChunk& ch : table.chunks) {
+    prefix.push_back(prefix.back() + static_cast<uint32_t>(ch.rows));
+  }
+  return prefix;
+}
+
+bool MergeParallelScalarGroups(
+    const TypedAggregationPlan& plan, size_t workers,
+    std::vector<TypedWorkerGroups>& partials,
+    const std::vector<std::vector<ParallelIntSumState>>* sum_states,
+    TypedWorkerGroups* groups, Status* merge_err) {
+  const size_t agg_count = plan.aggregates.size();
+  for (size_t a = 0; a < agg_count; ++a) {
+    if (sum_states != nullptr && plan.slim_kinds[a] == SlimAggKind::kSumInt64) {
+      platform::UInt128 total_abs = 0;
+      for (size_t w = 0; w < workers; ++w)
+        total_abs += (*sum_states)[w][a].abs_sum;
+      if (total_abs >
+          static_cast<platform::UInt128>(std::numeric_limits<int64_t>::max())) {
+        return false;
+      }
+    }
+    if (plan.slim_kinds[a] == SlimAggKind::kSumDouble) {
+      for (size_t w = 0; w < workers; ++w) {
+        if ((partials[w].SlimFlags(0, a) & 1) != 0 ||
+            !std::isfinite(partials[w].SlimDoubleTotal(0, a))) {
+          return false;
+        }
+      }
+    }
+  }
+  for (size_t a = 0; a < agg_count; ++a) {
+    if (sum_states != nullptr && plan.slim_kinds[a] == SlimAggKind::kSumInt64) {
+      platform::Int128 sum = 0;
+      int64_t cnt = 0;
+      for (size_t w = 0; w < workers; ++w) {
+        sum += (*sum_states)[w][a].sum;
+        cnt += (*sum_states)[w][a].count;
+      }
+      groups->SlimIntTotal(0, a) = static_cast<int64_t>(sum);
+      groups->SlimCount(0, a) = cnt;
+      continue;
+    }
+    for (size_t w = 0; w < workers; ++w) {
+      if (!MergeSlimCell(groups, 0, partials[w], 0, a, plan.slim_kinds[a],
+                         merge_err)) {
+        return false;
+      }
+    }
+    if ((plan.slim_kinds[a] == SlimAggKind::kSumDouble ||
+         plan.slim_kinds[a] == SlimAggKind::kAvgDouble) &&
+        !std::isfinite(groups->SlimDoubleTotal(0, a))) {
+      std::ranges::fill(groups->slim_counts, int64_t{0});
+      std::ranges::fill(groups->slim_int_totals, int64_t{0});
+      std::ranges::fill(groups->slim_double_totals, 0.0);
+      std::ranges::fill(groups->slim_flags, uint8_t{0});
+      return false;
+    }
+  }
+  return true;
+}
+
 bool AccumulateCompactColumnarRow(
     const TypedAggregationPlan& plan,
     const std::vector<const AggregateExpression*>& /*aggregates*/,
     const ColumnarChunk& ch, size_t lr, TypedWorkerGroups* target, size_t group,
-    Row* scratch_row, bool* scratch_ready, Status* error) {
+    Row* scratch_row, bool* scratch_ready, Status* error,
+    std::vector<ParallelIntSumState>* int_sums = nullptr) {
   const bool is_slim = target->slim;
   const auto apply_val = [&](size_t a, Value&& val) -> bool {
     if (is_slim) {
+      if (int_sums != nullptr && plan.slim_kinds[a] == SlimAggKind::kSumInt64) {
+        return (*int_sums)[a].AddValue(val, error);
+      }
       return ApplySlimValue(target, group, a, plan.slim_kinds[a], &val, error);
     }
     const Status st = target->State(group, a).Add(val);
@@ -2744,6 +2226,10 @@ bool AccumulateCompactColumnarRow(
             continue;
           }
           if (kind == SlimAggKind::kSumInt64) {
+            if (int_sums != nullptr) {
+              (*int_sums)[a].Add(v);
+              continue;
+            }
             int64_t sum = target->SlimIntTotal(group, a);
             if (!__builtin_add_overflow(sum, v, &sum)) {
               target->SlimIntTotal(group, a) = sum;
@@ -3054,7 +2540,7 @@ Status AccumulateScalarChunkSlice(
     const std::vector<NullIndicatorCaseSpec>& null_indicator_specs,
     const ColumnarChunk& ch, size_t lr_start, size_t take,
     bool reject_non_finite_double, TypedWorkerGroups* target, bool* non_finite,
-    Status* error) {
+    Status* error, std::vector<ParallelIntSumState>* int_sums = nullptr) {
   constexpr size_t kTile = 1024;
   std::array<double, kTile> tile_vals{};
   std::array<uint8_t, kTile> tile_valid{};
@@ -3085,7 +2571,12 @@ Status AccumulateScalarChunkSlice(
                kind == SlimAggKind::kAvgDouble)) ||
              (col.type == ValueType::kInt64 &&
               (kind == SlimAggKind::kAvgDouble ||
-               kind == SlimAggKind::kSumInt64)))) {
+               kind == SlimAggKind::kSumInt64 ||
+               kind == SlimAggKind::kMinInt64 ||
+               kind == SlimAggKind::kMaxInt64)) ||
+             (col.type == ValueType::kDate &&
+              (kind == SlimAggKind::kMinDate ||
+               kind == SlimAggKind::kMaxDate)))) {
           continue;
         }
         can_fast_tile = false;
@@ -3139,27 +2630,36 @@ Status AccumulateScalarChunkSlice(
               (spec.then_is_null ? 0 : m) + (spec.else_is_null ? 0 : rem_false);
         } else {
           platform::Int128 add_total = 0;
+          platform::UInt128 add_abs = 0;
           int64_t add_cnt = 0;
           if (!spec.then_is_null && m > 0) {
             add_total += static_cast<platform::Int128>(m) * spec.then_int;
+            add_abs += static_cast<platform::UInt128>(m) *
+                       ParallelIntSumState::AbsU128(spec.then_int);
             add_cnt += m;
           }
           if (!spec.else_is_null && rem_false > 0) {
             add_total +=
                 static_cast<platform::Int128>(rem_false) * spec.else_int;
+            add_abs += static_cast<platform::UInt128>(rem_false) *
+                       ParallelIntSumState::AbsU128(spec.else_int);
             add_cnt += rem_false;
           }
-          const platform::Int128 next_total =
-              static_cast<platform::Int128>(target->SlimIntTotal(0, a)) +
-              add_total;
-          if (next_total < std::numeric_limits<int64_t>::min() ||
-              next_total > std::numeric_limits<int64_t>::max()) {
-            *error =
-                StatusError(StatusCode::kIsInfinity, "integer overflow in SUM");
-            return *error;
+          if (int_sums != nullptr) {
+            (*int_sums)[a].AddBatch(add_total, add_abs, add_cnt);
+          } else {
+            const platform::Int128 next_total =
+                static_cast<platform::Int128>(target->SlimIntTotal(0, a)) +
+                add_total;
+            if (next_total < std::numeric_limits<int64_t>::min() ||
+                next_total > std::numeric_limits<int64_t>::max()) {
+              *error = StatusError(StatusCode::kIsInfinity,
+                                   "integer overflow in SUM");
+              return *error;
+            }
+            target->SlimIntTotal(0, a) = static_cast<int64_t>(next_total);
+            target->SlimCount(0, a) += add_cnt;
           }
-          target->SlimIntTotal(0, a) = static_cast<int64_t>(next_total);
-          target->SlimCount(0, a) += add_cnt;
         }
         continue;
       }
@@ -3167,41 +2667,40 @@ Status AccumulateScalarChunkSlice(
         target->SlimCount(0, a) += static_cast<int64_t>(take);
         continue;
       }
+      auto flush_double = [&](size_t agg_idx, double sum, int64_t nn,
+                              auto&& fallback_fn) -> Status {
+        if (std::isfinite(sum)) {
+          target->SlimDoubleTotal(0, agg_idx) += sum;
+          target->SlimCount(0, agg_idx) += nn;
+          return Status::kSuccess;
+        }
+        if (reject_non_finite_double) {
+          *non_finite = true;
+          return Status::kSuccess;
+        }
+        return fallback_fn();
+      };
       if (item.column) {
         const ColumnarColumn& col = ch.columns[*item.column];
         if (kind == SlimAggKind::kCount) {
-          if (col.is_uniform) {
-            if (col.type == ValueType::kNull ||
-                (col.encoding == ColumnarColumn::Encoding::kConstant &&
-                 col.const_is_null)) {
-              continue;
-            }
-            if (!col.has_null) {
-              target->SlimCount(0, a) += static_cast<int64_t>(take);
-              continue;
-            }
-            if (col.IsFlat()) {
-              const uint8_t* __restrict nulls = col.nulls.data() + lr_start;
-              int64_t nn = 0;
-              for (size_t i = 0; i < take; ++i) {
-                nn += nulls[i] == 0 ? 1 : 0;
-              }
-              target->SlimCount(0, a) += nn;
-              continue;
-            }
-            int64_t nn = 0;
-            for (size_t i = 0; i < take; ++i) {
-              nn += col.IsNull(lr_start + i) ? 0 : 1;
-            }
-            target->SlimCount(0, a) += nn;
-            continue;
-          }
           int64_t nn = 0;
-          Value tmp;
-          for (size_t i = 0; i < take; ++i) {
-            col.WriteValueInto(lr_start + i, &tmp);
-            if (!tmp.IsNull()) {
-              ++nn;
+          if (!col.is_uniform) {
+            Value tmp;
+            for (size_t i = 0; i < take; ++i) {
+              col.WriteValueInto(lr_start + i, &tmp);
+              nn += tmp.IsNull() ? 0 : 1;
+            }
+          } else if (col.type != ValueType::kNull &&
+                     (col.encoding != ColumnarColumn::Encoding::kConstant ||
+                      !col.const_is_null)) {
+            if (!col.has_null) {
+              nn = static_cast<int64_t>(take);
+            } else if (col.IsFlat()) {
+              const uint8_t* __restrict nulls = col.nulls.data() + lr_start;
+              for (size_t i = 0; i < take; ++i) nn += nulls[i] == 0 ? 1 : 0;
+            } else {
+              for (size_t i = 0; i < take; ++i)
+                nn += col.IsNull(lr_start + i) ? 0 : 1;
             }
           }
           target->SlimCount(0, a) += nn;
@@ -3223,9 +2722,8 @@ Status AccumulateScalarChunkSlice(
               }
               Value dv(col.const_double);
               for (size_t i = 0; i < take; ++i) {
-                if (!ApplySlimValue(target, 0, a, kind, &dv, error)) {
+                if (!ApplySlimValue(target, 0, a, kind, &dv, error))
                   return *error;
-                }
               }
               continue;
             }
@@ -3233,76 +2731,102 @@ Status AccumulateScalarChunkSlice(
             nn = static_cast<int64_t>(take);
           } else if (col.IsFlat() && !col.has_null) {
             const double* __restrict src = col.doubles.data() + lr_start;
-            for (size_t i = 0; i < take; ++i) {
-              sum += src[i];
-            }
-            nn = static_cast<int64_t>(take);
-          } else if (col.IsFlat() && col.has_null) {
-            const double* __restrict src = col.doubles.data() + lr_start;
-            const uint8_t* __restrict nulls = col.nulls.data() + lr_start;
-            for (size_t i = 0; i < take; ++i) {
-              if (nulls[i] == 0) {
-                sum += src[i];
-                ++nn;
-              }
-            }
-          } else if (!col.has_null) {
-            for (size_t i = 0; i < take; ++i) {
-              sum += col.DoubleAt(lr_start + i);
-            }
+            for (size_t i = 0; i < take; ++i) sum += src[i];
             nn = static_cast<int64_t>(take);
           } else {
             for (size_t i = 0; i < take; ++i) {
               const size_t lr = lr_start + i;
-              if (!col.IsNull(lr)) {
+              if (!col.has_null || !col.IsNull(lr)) {
                 sum += col.DoubleAt(lr);
                 ++nn;
               }
             }
           }
-          if (!std::isfinite(sum)) {
-            if (reject_non_finite_double) {
-              *non_finite = true;
-              return Status::kSuccess;
-            }
+          RETURN_IF_FAIL(flush_double(a, sum, nn, [&]() -> Status {
             for (size_t i = 0; i < take; ++i) {
               const size_t lr = lr_start + i;
-              if (!col.IsNull(lr)) {
+              if (!col.has_null || !col.IsNull(lr)) {
                 Value dv(col.DoubleAt(lr));
-                if (!ApplySlimValue(target, 0, a, kind, &dv, error)) {
+                if (!ApplySlimValue(target, 0, a, kind, &dv, error))
                   return *error;
-                }
               }
             }
-            continue;
-          }
-          target->SlimDoubleTotal(0, a) += sum;
-          target->SlimCount(0, a) += nn;
+            return Status::kSuccess;
+          }));
+          if (*non_finite) return Status::kSuccess;
           continue;
         }
-        // Uniform signed int64 column (SUM INT64 or AVG INT64).
-        if (kind == SlimAggKind::kAvgDouble) {
-          double sum = 0.0;
-          int64_t nn = 0;
-          if (!col.has_null) {
-            for (size_t i = 0; i < take; ++i) {
-              sum += static_cast<double>(col.IntAt(lr_start + i));
-            }
-            nn = static_cast<int64_t>(take);
+        auto for_each_int = [&](auto&& fn) {
+          if (col.IsFlat() && !col.has_null) {
+            const int64_t* __restrict src = col.ints.data() + lr_start;
+            for (size_t i = 0; i < take; ++i) fn(src[i]);
           } else {
             for (size_t i = 0; i < take; ++i) {
               const size_t lr = lr_start + i;
-              if (!col.IsNull(lr)) {
-                sum += static_cast<double>(col.IntAt(lr));
-                ++nn;
-              }
+              if (!col.has_null || !col.IsNull(lr)) fn(col.IntAt(lr));
             }
+          }
+        };
+        if (kind == SlimAggKind::kAvgDouble) {
+          double sum = 0.0;
+          int64_t nn = 0;
+          if (col.encoding == ColumnarColumn::Encoding::kConstant) {
+            sum =
+                static_cast<double>(col.const_int) * static_cast<double>(take);
+            nn = static_cast<int64_t>(take);
+          } else {
+            for_each_int([&](int64_t v) {
+              sum += static_cast<double>(v);
+              ++nn;
+            });
           }
           target->SlimDoubleTotal(0, a) += sum;
           target->SlimCount(0, a) += nn;
           continue;
         }
+        if (kind != SlimAggKind::kSumInt64) {
+          const bool is_min =
+              kind == SlimAggKind::kMinInt64 || kind == SlimAggKind::kMinDate;
+          int64_t best = 0;
+          int64_t nn = 0;
+          if (col.encoding == ColumnarColumn::Encoding::kConstant) {
+            best = col.const_int;
+            nn = static_cast<int64_t>(take);
+          } else {
+            for_each_int([&](int64_t v) {
+              best = (nn == 0 || (is_min ? v < best : best < v)) ? v : best;
+              ++nn;
+            });
+          }
+          if (nn > 0) {
+            int64_t& cur = target->SlimIntTotal(0, a);
+            int64_t& cnt = target->SlimCount(0, a);
+            if (cnt == 0 || (is_min ? best < cur : cur < best)) cur = best;
+            cnt += nn;
+          }
+          continue;
+        }
         // kSumInt64: preserve exact overflow error semantics.
+        if (int_sums != nullptr) {
+          platform::Int128 sum = 0;
+          platform::UInt128 abs_sum = 0;
+          int64_t nn = 0;
+          if (col.encoding == ColumnarColumn::Encoding::kConstant) {
+            sum = static_cast<platform::Int128>(col.const_int) *
+                  static_cast<platform::Int128>(take);
+            abs_sum = ParallelIntSumState::AbsU128(col.const_int) *
+                      static_cast<platform::UInt128>(take);
+            nn = static_cast<int64_t>(take);
+          } else {
+            for_each_int([&](int64_t v) {
+              sum += v;
+              abs_sum += ParallelIntSumState::AbsU128(v);
+              ++nn;
+            });
+          }
+          (*int_sums)[a].AddBatch(sum, abs_sum, nn);
+          continue;
+        }
         int64_t total = target->SlimIntTotal(0, a);
         int64_t nn = target->SlimCount(0, a);
         for (size_t i = 0; i < take; ++i) {
@@ -3349,23 +2873,17 @@ Status AccumulateScalarChunkSlice(
               ++nn;
             }
           }
-          if (!std::isfinite(sum)) {
-            if (reject_non_finite_double) {
-              *non_finite = true;
-              return Status::kSuccess;
-            }
+          RETURN_IF_FAIL(flush_double(a, sum, nn, [&]() -> Status {
             for (size_t i = 0; i < sub; ++i) {
               if (tile_valid[i] != 0) {
                 Value dv(tile_vals[i]);
-                if (!ApplySlimValue(target, 0, a, kind, &dv, error)) {
+                if (!ApplySlimValue(target, 0, a, kind, &dv, error))
                   return *error;
-                }
               }
             }
-          } else {
-            target->SlimDoubleTotal(0, a) += sum;
-            target->SlimCount(0, a) += nn;
-          }
+            return Status::kSuccess;
+          }));
+          if (*non_finite) return Status::kSuccess;
         } else {
           const Value& fb = item.coalesce_double->fallback;
           const bool fb_null = fb.IsNull();
@@ -3388,28 +2906,17 @@ Status AccumulateScalarChunkSlice(
                 ++nn;
               }
             }
-            if (!std::isfinite(sum)) {
-              if (reject_non_finite_double) {
-                *non_finite = true;
-                return Status::kSuccess;
-              }
+            RETURN_IF_FAIL(flush_double(a, sum, nn, [&]() -> Status {
               for (size_t i = 0; i < sub; ++i) {
-                if (tile_valid[i] != 0) {
-                  Value dv(tile_vals[i]);
-                  if (!ApplySlimValue(target, 0, a, kind, &dv, error)) {
-                    return *error;
-                  }
-                } else if (!fb_null) {
-                  Value fbv(fb);
-                  if (!ApplySlimValue(target, 0, a, kind, &fbv, error)) {
-                    return *error;
-                  }
+                Value dv = tile_valid[i] != 0 ? Value(tile_vals[i]) : Value(fb);
+                if (!dv.IsNull() &&
+                    !ApplySlimValue(target, 0, a, kind, &dv, error)) {
+                  return *error;
                 }
               }
-            } else {
-              target->SlimDoubleTotal(0, a) += sum;
-              target->SlimCount(0, a) += nn;
-            }
+              return Status::kSuccess;
+            }));
+            if (*non_finite) return Status::kSuccess;
           } else {
             for (size_t i = 0; i < sub; ++i) {
               Value arg = tile_valid[i] != 0 ? Value(tile_vals[i]) : Value(fb);
@@ -3452,7 +2959,7 @@ Status AccumulateScalarChunkSlice(
     bool scratch_ready = false;
     if (!AccumulateCompactColumnarRow(plan, aggregates, ch, lr_start + i,
                                       target, 0, &scratch_row, &scratch_ready,
-                                      error)) {
+                                      error, int_sums)) {
       return *error;
     }
     if (reject_non_finite_double && is_slim) {
@@ -3524,24 +3031,13 @@ StatusOr<std::optional<Relation>> TryCompactColumnarScalarAggregate(
 
   const size_t max_workers =
       ParallelWorkerCount(std::numeric_limits<size_t>::max());
-  bool parallel_sum_int_safe = true;
-  for (size_t a = 0; a < plan.slim_kinds.size(); ++a) {
-    const SlimAggKind kind = plan.slim_kinds[a];
-    if (IsSlimDistinctKind(kind)) {
-      parallel_sum_int_safe = false;
-      break;
-    }
-    if (kind == SlimAggKind::kSumInt64) {
-      if (a >= null_indicator_specs.size() || !null_indicator_specs[a].valid ||
-          null_indicator_specs[a].then_int < 0 ||
-          null_indicator_specs[a].else_int < 0) {
-        parallel_sum_int_safe = false;
-        break;
-      }
-    }
-  }
-  const bool can_parallel_scalar = plan.slim && total_rows >= 32768 &&
-                                   max_workers > 1 && parallel_sum_int_safe;
+  const bool has_sum_int = std::ranges::any_of(
+      plan.slim_kinds,
+      [](SlimAggKind kind) { return kind == SlimAggKind::kSumInt64; });
+  const bool can_parallel_scalar =
+      plan.slim && groups.mixed_numeric_sums.empty() && total_rows >= 32768 &&
+      max_workers > 1 &&
+      std::ranges::none_of(plan.slim_kinds, IsSlimDistinctKind);
   bool parallel_done = false;
   if (can_parallel_scalar) {
     const size_t workers =
@@ -3553,6 +3049,9 @@ StatusOr<std::optional<Relation>> TryCompactColumnarScalarAggregate(
         partial.ConfigureSlim(plan);
         partial.AppendSlimOnlyGroup();
       }
+      std::vector<std::vector<ParallelIntSumState>> sum_states(
+          has_sum_int ? workers : 0,
+          std::vector<ParallelIntSumState>(agg_count));
       std::vector<Status> errors(workers, Status::kSuccess);
       std::vector<uint8_t> non_finite(workers, 0);
       RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
@@ -3571,7 +3070,8 @@ StatusOr<std::optional<Relation>> TryCompactColumnarScalarAggregate(
           bool nf = false;
           Status st = AccumulateScalarChunkSlice(
               plan, aggregates, null_indicator_specs, ch, lr_start, take, true,
-              &partials[w], &nf, &errors[w]);
+              &partials[w], &nf, &errors[w],
+              has_sum_int ? &sum_states[w] : nullptr);
           if (!st.ok()) {
             if (errors[w].ok()) {
               errors[w] = st;
@@ -3588,33 +3088,20 @@ StatusOr<std::optional<Relation>> TryCompactColumnarScalarAggregate(
         }
       }));
       for (size_t w = 0; w < workers; ++w) {
-        RETURN_IF_FAIL(errors[w]);
-      }
-      if (std::ranges::none_of(non_finite,
-                               [](uint8_t nf) { return nf != 0; })) {
-        bool overflowed_to_inf = false;
-        Status merge_err = Status::kSuccess;
-        for (size_t a = 0; a < agg_count; ++a) {
-          for (size_t w = 0; w < workers; ++w) {
-            if (!MergeSlimCell(&groups, 0, partials[w], 0, a,
-                               plan.slim_kinds[a], &merge_err)) {
-              return merge_err;
-            }
-          }
-          if ((plan.slim_kinds[a] == SlimAggKind::kSumDouble ||
-               plan.slim_kinds[a] == SlimAggKind::kAvgDouble) &&
-              !std::isfinite(groups.SlimDoubleTotal(0, a))) {
-            overflowed_to_inf = true;
-            break;
-          }
+        if (!errors[w].ok()) {
+          if (!has_sum_int) return errors[w];
+          break;
         }
-        if (!overflowed_to_inf) {
-          parallel_done = true;
-        } else {
-          std::ranges::fill(groups.slim_counts, int64_t{0});
-          std::ranges::fill(groups.slim_int_totals, int64_t{0});
-          std::ranges::fill(groups.slim_double_totals, 0.0);
-          std::ranges::fill(groups.slim_flags, uint8_t{0});
+        if (non_finite[w] != 0) break;
+        if (w + 1 == workers) {
+          Status merge_err = Status::kSuccess;
+          parallel_done = MergeParallelScalarGroups(
+              plan, workers, partials, has_sum_int ? &sum_states : nullptr,
+              &groups, &merge_err);
+          RETURN_IF_FAIL(merge_err);
+          if (parallel_done && context.execution_runtime() != nullptr) {
+            ++context.execution_runtime()->typed_parallel_aggregations;
+          }
         }
       }
     }
@@ -4042,12 +3529,14 @@ void HashChunkSliceKeys(
     const std::vector<slot_t>& key_offsets,
     std::unordered_map<const LSTableColumnDictionary*, std::vector<size_t>>*
         dict_hash_cache,
-    size_t* out_hashes) {
+    size_t* out_hashes, const std::vector<uint8_t>* col_may_have_ci = nullptr) {
   const size_t kcols = key_offsets.size();
   const size_t seed = kcols * 0x9e3779b97f4a7c15ULL;
   std::fill_n(out_hashes, take, seed);
   for (size_t k = 0; k < kcols; ++k) {
     const ColumnarColumn& col = ch.columns[key_offsets[k]];
+    const bool fold_ascii =
+        col_may_have_ci != nullptr && (*col_may_have_ci)[k] != 0;
     const auto mix_into = [&](size_t i, size_t chash) {
       out_hashes[i] = (out_hashes[i] * 0x9e3779b97f4a7c15ULL) ^ chash;
     };
@@ -4061,7 +3550,7 @@ void HashChunkSliceKeys(
         continue;
       }
       if (col.encoding == ColumnarColumn::Encoding::kConstant) {
-        const size_t chash = HashColumnarCell(col, lr_start);
+        const size_t chash = HashColumnarCell(col, lr_start, fold_ascii);
         for (size_t i = 0; i < take; ++i) {
           mix_into(i, chash);
         }
@@ -4077,8 +3566,10 @@ void HashChunkSliceKeys(
           dhashes.resize(ec);
           if (col.type == ValueType::kVarChar) {
             for (size_t c = 0; c < ec; ++c) {
-              dhashes[c] = static_cast<size_t>(
-                  FastStringHash64(col.dict->StringEntryAt(c)));
+              const std::string_view sv = col.dict->StringEntryAt(c);
+              dhashes[c] =
+                  static_cast<size_t>(fold_ascii ? FastFoldedStringHash64(sv)
+                                                 : FastStringHash64(sv));
             }
           } else if (col.type == ValueType::kDouble) {
             const auto entries = col.dict->DoubleEntries();
@@ -4136,7 +3627,9 @@ void HashChunkSliceKeys(
             const size_t chash =
                 (nulls != nullptr && nulls[i] != 0)
                     ? kColumnarNullHash
-                    : static_cast<size_t>(FastStringHash64(strs[i]));
+                    : static_cast<size_t>(fold_ascii
+                                              ? FastFoldedStringHash64(strs[i])
+                                              : FastStringHash64(strs[i]));
             mix_into(i, chash);
           }
           continue;
@@ -4163,7 +3656,7 @@ void HashChunkSliceKeys(
       }
     }
     for (size_t i = 0; i < take; ++i) {
-      mix_into(i, HashColumnarCell(col, lr_start + i));
+      mix_into(i, HashColumnarCell(col, lr_start + i, fold_ascii));
     }
   }
 }
@@ -4182,6 +3675,7 @@ StatusOr<std::optional<Relation>> TryCompactColumnarKeyedAggregate(
 
   bool borrow_keys = true;
   bool single_int_key = key_count == 1;
+  std::vector<uint8_t> key_may_have_ci(key_count, 0);
   ValueType first_non_null_type = ValueType::kNull;
   for (const ColumnarChunk& ch : columnar.chunks) {
     if (ch.rows == 0) {
@@ -4189,10 +3683,13 @@ StatusOr<std::optional<Relation>> TryCompactColumnarKeyedAggregate(
     }
     for (size_t k = 0; k < key_count; ++k) {
       const ColumnarColumn& c = ch.columns[plan.key_offsets[k]];
+      if (!c.is_uniform) {
+        key_may_have_ci[k] = 1;
+      }
       if (!c.is_uniform || c.is_unsigned || c.is_interval) {
         borrow_keys = false;
         single_int_key = false;
-        break;
+        continue;
       }
       if (c.type != ValueType::kNull && c.type != ValueType::kInt64 &&
           c.type != ValueType::kDate && c.type != ValueType::kVarChar) {
@@ -4274,7 +3771,7 @@ StatusOr<std::optional<Relation>> TryCompactColumnarKeyedAggregate(
           const ColumnarChunk& ch = columnar.chunks[ci];
           const size_t take = std::min(rem, ch.rows - lr_start);
           HashChunkSliceKeys(ch, lr_start, take, plan.key_offsets, &dict_cache,
-                             hashes.data() + cur_r);
+                             hashes.data() + cur_r, &key_may_have_ci);
           for (size_t i = 0; i < take; ++i) {
             const auto r = static_cast<uint32_t>(cur_r + i);
             chunk_buckets[w][hashes[r] % workers].push_back(r);
@@ -4383,6 +3880,23 @@ StatusOr<std::optional<Relation>> TryCompactColumnarKeyedAggregate(
                              skew_carry_ready ? &probe_ctxs[w] : nullptr);
       }
 
+      auto process_row = [&](size_t w, const ColumnarChunk& ch, uint32_t r,
+                             size_t ci, size_t lr, Row* scratch_row) -> bool {
+        bool inserted = false;
+        const size_t local =
+            lookups[w].FindOrInsert(r, ci, lr, hashes[r], &inserted);
+        if (inserted) {
+          first_rows[w].push_back(r);
+        }
+        bool scratch_ready = false;
+        if (!AccumulateCompactColumnarRow(plan, aggregates, ch, lr,
+                                          &partials[w], local, scratch_row,
+                                          &scratch_ready, &errors[w])) {
+          error_rows[w] = r;
+          return false;
+        }
+        return true;
+      };
       if (skewed) {
         std::vector<std::vector<std::vector<uint32_t>>>().swap(chunk_buckets);
         RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
@@ -4399,19 +3913,8 @@ StatusOr<std::optional<Relation>> TryCompactColumnarKeyedAggregate(
             const ColumnarChunk& ch = columnar.chunks[ci];
             const size_t take = std::min(rem, ch.rows - lr_start);
             for (size_t i = 0; i < take; ++i) {
-              const auto r = static_cast<uint32_t>(cur_r + i);
-              const size_t lr = lr_start + i;
-              bool inserted = false;
-              const size_t local =
-                  lookups[w].FindOrInsert(r, ci, lr, hashes[r], &inserted);
-              if (inserted) {
-                first_rows[w].push_back(r);
-              }
-              bool scratch_ready = false;
-              if (!AccumulateCompactColumnarRow(
-                      plan, aggregates, ch, lr, &partials[w], local,
-                      &scratch_row, &scratch_ready, &errors[w])) {
-                error_rows[w] = r;
+              if (!process_row(w, ch, static_cast<uint32_t>(cur_r + i), ci,
+                               lr_start + i, &scratch_row)) {
                 return;
               }
             }
@@ -4435,18 +3938,8 @@ StatusOr<std::optional<Relation>> TryCompactColumnarKeyedAggregate(
             for (const uint32_t r : chunk_buckets[src][w]) {
               const auto [ci, lr] = TypedWorkerGroups::LocateColumnarChunkRow(
                   chunk_prefix, r, &ci_hint);
-              const ColumnarChunk& ch = columnar.chunks[ci];
-              bool inserted = false;
-              const size_t local =
-                  lookups[w].FindOrInsert(r, ci, lr, hashes[r], &inserted);
-              if (inserted) {
-                first_rows[w].push_back(r);
-              }
-              bool scratch_ready = false;
-              if (!AccumulateCompactColumnarRow(
-                      plan, aggregates, ch, lr, &partials[w], local,
-                      &scratch_row, &scratch_ready, &errors[w])) {
-                error_rows[w] = r;
+              if (!process_row(w, columnar.chunks[ci], r, ci, lr,
+                               &scratch_row)) {
                 return;
               }
             }
@@ -4604,7 +4097,7 @@ StatusOr<std::optional<Relation>> TryCompactColumnarKeyedAggregate(
     if (!single_int_key) {
       chunk_hashes.resize(ch.rows);
       HashChunkSliceKeys(ch, 0, ch.rows, plan.key_offsets, &dict_cache,
-                         chunk_hashes.data());
+                         chunk_hashes.data(), &key_may_have_ci);
     }
     for (size_t lr = 0; lr < ch.rows; ++lr, ++global_r) {
       const size_t h = single_int_key ? 0 : chunk_hashes[lr];
@@ -4679,8 +4172,7 @@ StatusOr<std::optional<Relation>> TryCompactStatisticalAggregate(
       input.InMemoryRows().size() > static_cast<size_t>(INT64_MAX) ||
       !statement.OrderBy().empty() || statement.Distinct() ||
       HasWindowFunctions(statement) ||
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_COMPACT_STATISTICS") !=
-          nullptr) {
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_COMPACT_STATISTICS")) {
     return std::optional<Relation>{};
   }
   std::vector<slot_t> keys;
@@ -4736,7 +4228,7 @@ StatusOr<std::optional<Relation>> TryCompactStatisticalAggregate(
       return std::optional<Relation>{};
     }
     has_statistics = has_statistics || statistical;
-    if (IsCountStar(*aggregate)) {
+    if (IsCountStarAggregate(*aggregate)) {
       add_argument(kind, std::nullopt, false);
       continue;
     }
@@ -5140,14 +4632,21 @@ StatusOr<std::optional<Relation>> TryCompactRelationAggregate(
       }
       if (eval_const_i64(b.Left(), &val) && extract_col(b.Right(), &col)) {
         BinaryOperation flipped = op;
-        if (op == BinaryOperation::kLessThan) {
-          flipped = BinaryOperation::kGreaterThan;
-        } else if (op == BinaryOperation::kLessThanEquals) {
-          flipped = BinaryOperation::kGreaterThanEquals;
-        } else if (op == BinaryOperation::kGreaterThan) {
-          flipped = BinaryOperation::kLessThan;
-        } else if (op == BinaryOperation::kGreaterThanEquals) {
-          flipped = BinaryOperation::kLessThanEquals;
+        switch (op) {
+          case BinaryOperation::kLessThan:
+            flipped = BinaryOperation::kGreaterThan;
+            break;
+          case BinaryOperation::kLessThanEquals:
+            flipped = BinaryOperation::kGreaterThanEquals;
+            break;
+          case BinaryOperation::kGreaterThan:
+            flipped = BinaryOperation::kLessThan;
+            break;
+          case BinaryOperation::kGreaterThanEquals:
+            flipped = BinaryOperation::kLessThanEquals;
+            break;
+          default:
+            break;
         }
         out->push_back({col, flipped, val});
         return true;
@@ -5222,25 +4721,6 @@ StatusOr<std::optional<Relation>> TryCompactRelationAggregate(
                                               : input.InMemoryRows().size();
       std::array<int64_t, 16> totals{};
       totals.fill(0);
-      auto eval_op = [](int64_t v, BinaryOperation op,
-                        int64_t rhs) noexcept -> bool {
-        switch (op) {
-          case BinaryOperation::kEquals:
-            return v == rhs;
-          case BinaryOperation::kNotEquals:
-            return v != rhs;
-          case BinaryOperation::kLessThan:
-            return v < rhs;
-          case BinaryOperation::kLessThanEquals:
-            return v <= rhs;
-          case BinaryOperation::kGreaterThan:
-            return v > rhs;
-          case BinaryOperation::kGreaterThanEquals:
-            return v >= rhs;
-          default:
-            return false;
-        }
-      };
       if (total_rows > 0) {
         const size_t max_w =
             ParallelWorkerCount(std::numeric_limits<size_t>::max());
@@ -5252,101 +4732,81 @@ StatusOr<std::optional<Relation>> TryCompactRelationAggregate(
         for (auto& arr : wcounts) {
           arr.fill(0);
         }
+        auto run_fast = [&](auto&& worker_fn) -> Status {
+          if (workers > 1) return RunParallelTasks(workers, worker_fn);
+          worker_fn(0);
+          return Status::kSuccess;
+        };
         if (columnar_only) {
           const ColumnarTable& col_tbl = *input.columnar;
-          std::vector<uint32_t> chunk_prefix;
-          chunk_prefix.reserve(col_tbl.chunks.size() + 1);
-          chunk_prefix.push_back(0);
-          size_t pfx = 0;
-          for (const ColumnarChunk& ch : col_tbl.chunks) {
-            pfx += ch.rows;
-            chunk_prefix.push_back(static_cast<uint32_t>(pfx));
-          }
-          auto run_w = [&](size_t w) {
+          const std::vector<uint32_t> chunk_prefix =
+              BuildColumnarChunkPrefix(col_tbl);
+          RETURN_IF_FAIL(run_fast([&](size_t w) {
             const size_t begin = (total_rows * w) / workers;
             const size_t end = (total_rows * (w + 1)) / workers;
-            if (begin >= end) {
-              return;
-            }
+            if (begin >= end) return;
             size_t ci_hint = 0;
             auto [ci, lr_start] = TypedWorkerGroups::LocateColumnarChunkRow(
                 chunk_prefix, static_cast<uint32_t>(begin), &ci_hint);
-            size_t rem = end - begin;
-            auto& cnts = wcounts[w];
-            while (rem > 0) {
+            for (size_t rem = end - begin; rem > 0; ++ci, lr_start = 0) {
               const ColumnarChunk& ch = col_tbl.chunks[ci];
               const size_t take = std::min(rem, ch.rows - lr_start);
-              const size_t r_end = lr_start + take;
               for (size_t a = 0; a < agg_count; ++a) {
-                const auto& cmps = fcases[a];
                 int64_t local_c = 0;
-                for (size_t r = lr_start; r < r_end; ++r) {
+                for (size_t r = lr_start; r < lr_start + take; ++r) {
                   bool ok = true;
-                  for (const auto& cmp : cmps) {
+                  for (const auto& cmp : fcases[a]) {
                     const ColumnarColumn& col = ch.columns[cmp.col];
-                    if (col.has_null && col.IsNull(r)) {
-                      ok = false;
-                      break;
-                    }
-                    if (!eval_op(col.IntAt(r), cmp.op, cmp.val)) {
+                    bool cmp_ok = false;
+                    if ((col.has_null && col.IsNull(r)) ||
+                        !CompareBinaryOp(col.IntAt(r), cmp.val, cmp.op,
+                                         &cmp_ok) ||
+                        !cmp_ok) {
                       ok = false;
                       break;
                     }
                   }
                   local_c += ok ? 1 : 0;
                 }
-                cnts[a] += local_c;
+                wcounts[w][a] += local_c;
               }
               rem -= take;
-              ++ci;
-              lr_start = 0;
             }
-          };
-          if (workers > 1) {
-            RETURN_IF_FAIL(RunParallelTasks(workers, run_w));
-          } else {
-            run_w(0);
-          }
+          }));
         } else {
           std::atomic<bool> row_type_mismatch{false};
-          auto run_w = [&](size_t w) {
+          RETURN_IF_FAIL(run_fast([&](size_t w) {
             const size_t begin = (total_rows * w) / workers;
             const size_t end = (total_rows * (w + 1)) / workers;
-            auto& cnts = wcounts[w];
             for (size_t r = begin; r < end; ++r) {
               const Row& row = input.InMemoryRows()[r];
               for (size_t a = 0; a < agg_count; ++a) {
                 bool ok = true;
                 for (const auto& cmp : fcases[a]) {
-                  if (cmp.col >= row.values_.size()) {
+                  if (cmp.col >= row.values_.size() ||
+                      row.values_[cmp.col].IsNull()) {
                     ok = false;
                     break;
                   }
                   const Value& v = row.values_[cmp.col];
-                  if (v.IsNull()) {
-                    ok = false;
-                    break;
-                  }
                   if ((v.type != ValueType::kInt64 &&
                        v.type != ValueType::kDate) ||
                       v.IsUnsigned()) {
                     row_type_mismatch.store(true, std::memory_order_relaxed);
                     return;
                   }
-                  if (!eval_op(v.value.int_value, cmp.op, cmp.val)) {
+                  bool cmp_ok = false;
+                  if (!CompareBinaryOp(v.value.int_value, cmp.val, cmp.op,
+                                       &cmp_ok) ||
+                      !cmp_ok) {
                     ok = false;
                     break;
                   }
                 }
-                cnts[a] += ok ? 1 : 0;
+                wcounts[w][a] += ok ? 1 : 0;
               }
             }
-          };
-          if (workers > 1) {
-            RETURN_IF_FAIL(RunParallelTasks(workers, run_w));
-          } else {
-            run_w(0);
-          }
+          }));
           if (row_type_mismatch.load(std::memory_order_relaxed)) {
             all_fast_cc = false;
           }
@@ -5457,8 +4917,9 @@ StatusOr<std::optional<Relation>> TryCompactRelationAggregate(
     static_cast<void>(
         groups.FindOrInsert({}, 0, aggregates.size(), aggregates, &inserted));
   }
-  const auto accumulate = [&](TypedWorkerGroups& target, size_t group,
-                              const Row& row) -> Status {
+  const auto accumulate =
+      [&](TypedWorkerGroups& target, size_t group, const Row& row,
+          std::vector<ParallelIntSumState>* int_sums = nullptr) -> Status {
     for (size_t i = 0; i < plan.aggregates.size(); ++i) {
       const auto& item = plan.aggregates[i];
       Value computed;
@@ -5487,6 +4948,12 @@ StatusOr<std::optional<Relation>> TryCompactRelationAggregate(
         continue;
       }
       Status error{Status::kSuccess};
+      if (int_sums != nullptr && plan.slim_kinds[i] == SlimAggKind::kSumInt64) {
+        if (value != nullptr && !(*int_sums)[i].AddValue(*value, &error)) {
+          return error;
+        }
+        continue;
+      }
       if (!ApplySlimValue(&target, group, i, plan.slim_kinds[i], value,
                           &error)) {
         return error;
@@ -5495,33 +4962,49 @@ StatusOr<std::optional<Relation>> TryCompactRelationAggregate(
     return Status::kSuccess;
   };
   static const bool partition_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_COMPACT_PARTITION_AGG") !=
-      nullptr;
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_COMPACT_PARTITION_AGG");
   const size_t partitions =
       ParallelWorkerCount(input.InMemoryRows().size() / 8192);
+  const bool has_sum_int = std::ranges::any_of(
+      plan.slim_kinds,
+      [](SlimAggKind kind) { return kind == SlimAggKind::kSumInt64; });
   const bool allow_scalar_parallel =
-      scalar && !partition_disabled && plan.slim && partitions > 1 &&
+      scalar && !partition_disabled && plan.slim &&
+      groups.mixed_numeric_sums.empty() && partitions > 1 &&
       input.InMemoryRows().size() >= 32768 &&
-      std::ranges::none_of(plan.slim_kinds, [](SlimAggKind kind) {
-        return kind == SlimAggKind::kSumInt64 || IsSlimDistinctKind(kind);
-      });
+      std::ranges::none_of(plan.slim_kinds, IsSlimDistinctKind);
   bool scalar_parallel_done = false;
-  if (allow_scalar_parallel) {
-    std::vector<TypedWorkerGroups> local(partitions);
+  const auto init_worker_groups = [&](std::vector<TypedWorkerGroups>& local,
+                                      size_t key_cnt, bool int_k,
+                                      const std::vector<slot_t>* bkeys) {
+    local.resize(partitions);
     for (auto& part : local) {
-      part.Configure(true, 0, plan.aggregates.size());
+      part.Configure(true, key_cnt, plan.aggregates.size());
       part.ConfigureSlim(plan);
+      part.int_key = int_k;
+      part.borrowed_key_offsets = bkeys;
+    }
+  };
+  if (allow_scalar_parallel) {
+    std::vector<TypedWorkerGroups> local;
+    init_worker_groups(local, 0, false, nullptr);
+    for (auto& part : local) {
       bool ins = false;
       static_cast<void>(
           part.FindOrInsert({}, 0, aggregates.size(), aggregates, &ins));
     }
+    std::vector<std::vector<ParallelIntSumState>> sum_states(
+        has_sum_int ? partitions : 0,
+        std::vector<ParallelIntSumState>(aggregates.size()));
     std::vector<Status> errors(partitions, Status::kSuccess);
     std::vector<size_t> error_rows(partitions, SIZE_MAX);
     RETURN_IF_FAIL(RunParallelTasks(partitions, [&](size_t p) {
       const size_t begin = (input.InMemoryRows().size() * p) / partitions;
       const size_t end = (input.InMemoryRows().size() * (p + 1)) / partitions;
+      auto* p_sums = has_sum_int ? &sum_states[p] : nullptr;
       for (size_t r = begin; r < end; ++r) {
-        const Status status = accumulate(local[p], 0, input.InMemoryRows()[r]);
+        const Status status =
+            accumulate(local[p], 0, input.InMemoryRows()[r], p_sums);
         if (status != Status::kSuccess) {
           errors[p] = status;
           error_rows[p] = r;
@@ -5531,32 +5014,20 @@ StatusOr<std::optional<Relation>> TryCompactRelationAggregate(
     }));
     const auto first_err = std::ranges::min_element(error_rows);
     if (*first_err != SIZE_MAX) {
-      return errors[static_cast<size_t>(first_err - error_rows.begin())];
-    }
-    bool nonfinite_sum_double = false;
-    for (size_t p = 0; p < partitions && !nonfinite_sum_double; ++p) {
-      for (size_t a = 0; a < aggregates.size(); ++a) {
-        if (plan.slim_kinds[a] == SlimAggKind::kSumDouble &&
-            ((local[p].SlimFlags(0, a) & 1) != 0 ||
-             !std::isfinite(local[p].SlimDoubleTotal(0, a)))) {
-          nonfinite_sum_double = true;
-          break;
-        }
+      if (!has_sum_int) {
+        return errors[static_cast<size_t>(first_err - error_rows.begin())];
       }
-    }
-    if (!nonfinite_sum_double) {
+    } else {
       Status merge_err = Status::kSuccess;
-      for (size_t p = 0; p < partitions; ++p) {
-        for (size_t a = 0; a < aggregates.size(); ++a) {
-          if (!MergeSlimCell(&groups, 0, local[p], 0, a, plan.slim_kinds[a],
-                             &merge_err)) {
-            return merge_err;
-          }
-        }
+      const bool merged_ok = MergeParallelScalarGroups(
+          plan, partitions, local, has_sum_int ? &sum_states : nullptr, &groups,
+          &merge_err);
+      if (!merge_err.ok()) {
+        return merge_err;
       }
-      scalar_parallel_done = true;
-      if (auto* runtime = context.execution_runtime()) {
-        ++runtime->typed_parallel_aggregations;
+      scalar_parallel_done = merged_ok;
+      if (merged_ok && context.execution_runtime() != nullptr) {
+        ++context.execution_runtime()->typed_parallel_aggregations;
       }
     }
   }
@@ -5590,13 +5061,9 @@ StatusOr<std::optional<Relation>> TryCompactRelationAggregate(
     for (size_t r = 0; r < input.InMemoryRows().size(); ++r) {
       rows[hashes[r] % partitions].push_back(r);
     }
-    std::vector<TypedWorkerGroups> local(partitions);
-    for (auto& part : local) {
-      part.Configure(true, plan.key_offsets.size(), plan.aggregates.size());
-      part.ConfigureSlim(plan);
-      part.int_key = groups.int_key;
-      part.borrowed_key_offsets = &plan.key_offsets;
-    }
+    std::vector<TypedWorkerGroups> local;
+    init_worker_groups(local, plan.key_offsets.size(), groups.int_key,
+                       &plan.key_offsets);
     std::vector<size_t> first(input.InMemoryRows().size(), SIZE_MAX);
     std::vector<Status> errors(partitions, Status::kSuccess);
     std::vector<size_t> error_rows(partitions, SIZE_MAX);
@@ -5697,16 +5164,9 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
   }
   const bool is_columnar_input = input.HasColumnarOnly();
   const size_t total_rows = input.TotalRows();
-  std::vector<uint32_t> chunk_prefix;
-  if (is_columnar_input) {
-    chunk_prefix.reserve(input.columnar->chunks.size() + 1);
-    uint64_t prefix = 0;
-    chunk_prefix.push_back(0);
-    for (const ColumnarChunk& ch : input.columnar->chunks) {
-      prefix += ch.rows;
-      chunk_prefix.push_back(static_cast<uint32_t>(prefix));
-    }
-  }
+  std::vector<uint32_t> chunk_prefix =
+      is_columnar_input ? BuildColumnarChunkPrefix(*input.columnar)
+                        : std::vector<uint32_t>{};
   const size_t count = sets.size();
   std::vector<TypedAggregationPlan> plans;
   plans.reserve(count);
@@ -5898,7 +5358,7 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
   }
   const auto started = std::chrono::steady_clock::now();
   const bool group_phases =
-      ::tinylamb::platform::GetEnv("TINYLAMB_GROUP_PHASES") != nullptr &&
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_GROUP_PHASES") &&
       total_rows >= 100000;
   const auto phase = [&](const char* name) {
     if (!group_phases) {
@@ -6799,8 +6259,8 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
     if (borrow_keys && !has_distinct_aggs && !plans[0].key_offsets.empty() &&
         (plans[0].key_offsets.size() != 1 || !groups[0].int_key) &&
         total_rows <= UINT32_MAX &&
-        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PACKED_GROUPING_DICT") ==
-            nullptr) {
+        !::tinylamb::platform::EnvTruthy(
+            "TINYLAMB_DISABLE_PACKED_GROUPING_DICT")) {
       auto packed_or = TryBuildPackedGroupingSets(
           input, chunk_prefix, plans, groups[0].mixed_numeric_sums, agg_workers,
           arg_chunk, argument_count, all_direct_args, worker_arguments,
@@ -7897,7 +7357,7 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
       }
       std::vector<CategoryTable> worker_tables(rank_workers);
       std::vector<uint8_t> worker_failed(rank_workers, 0);
-      std::atomic<size_t> next_slice{0};
+      alignas(64) std::atomic<size_t> next_slice{0};
       RETURN_IF_FAIL(RunParallelTasks(rank_workers, [&](size_t w) {
         auto& tbl = worker_tables[w];
         for (size_t idx = next_slice.fetch_add(1); idx < slices.size();
@@ -8077,7 +7537,7 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
         }
       };
       if (rank_workers > 1 && merged_categories.cats.size() > 1) {
-        std::atomic<size_t> next_cat{0};
+        alignas(64) std::atomic<size_t> next_cat{0};
         RETURN_IF_FAIL(RunParallelTasks(
             std::min(rank_workers, merged_categories.cats.size()), [&](size_t) {
               for (size_t c = next_cat.fetch_add(1);
@@ -8147,9 +7607,8 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
     // A large finest set must not monopolize one worker while the small
     // rollup totals finish early. Schedule contiguous group ranges across
     // all sets, then concatenate each set in its original encounter order.
-    static const bool split_disabled =
-        ::tinylamb::platform::GetEnv(
-            "TINYLAMB_DISABLE_GROUPING_SET_EMIT_SPLIT") != nullptr;
+    static const bool split_disabled = ::tinylamb::platform::EnvTruthy(
+        "TINYLAMB_DISABLE_GROUPING_SET_EMIT_SPLIT");
     const size_t workers = split_disabled
                                ? set_workers
                                : ParallelWorkerCount(output_groups / 8192);
@@ -8181,7 +7640,7 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
     std::vector<Relation> shards(ranges.size());
     std::vector<std::vector<ColumnTypeTracker>> range_tracks(ranges.size());
     std::vector<Status> errors(ranges.size(), Status::kSuccess);
-    std::atomic<size_t> next{0};
+    alignas(64) std::atomic<size_t> next{0};
     RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
       for (size_t i = next.fetch_add(1); i < ranges.size();
            i = next.fetch_add(1)) {

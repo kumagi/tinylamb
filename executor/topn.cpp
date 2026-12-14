@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/container_util.hpp"
 #include "common/platform/process.hpp"
 #include "common/status_or.hpp"
 #include "executor/data_chunk.hpp"
@@ -28,27 +29,6 @@
 #include "type/value_type.hpp"
 
 namespace tinylamb {
-namespace {
-
-template <typename Vec>
-void ReserveGeometric(Vec& vec, size_t extra) {
-  if (extra == 0) {
-    return;
-  }
-  const size_t cur = vec.size();
-  const size_t needed = (extra > std::numeric_limits<size_t>::max() - cur)
-                            ? std::numeric_limits<size_t>::max()
-                            : cur + extra;
-  if (needed <= vec.capacity()) {
-    return;
-  }
-  const size_t doubled = vec.capacity() > std::numeric_limits<size_t>::max() / 2
-                             ? std::numeric_limits<size_t>::max()
-                             : vec.capacity() * 2;
-  vec.reserve(std::max(needed, doubled));
-}
-
-}  // namespace
 
 Status TopNExecutor::Materialize() {
   if (limit_ == 0) {
@@ -88,11 +68,8 @@ Status TopNExecutor::Materialize() {
     // (sql_outer_fetch_ties_sound) Stream WITH TIES using a bounded heap of
     // size `capacity = offset + limit` plus `boundary_ties` holding rows equal
     // on sort keys to `heap.top()`.
-    const char* disable_ties =
-        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_OUTER_FETCH_TIES");
     const bool use_streaming_ties =
-        (disable_ties == nullptr || disable_ties[0] == '\0' ||
-         disable_ties[0] == '0') &&
+        !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_OUTER_FETCH_TIES") &&
         !keys_.empty() && capacity < std::numeric_limits<size_t>::max();
     if (use_streaming_ties) {
       auto key_compare = [&orders](const Candidate& left,

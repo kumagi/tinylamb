@@ -50,6 +50,7 @@
 #include "table/lstable_bridge.hpp"
 #include "table/table.hpp"
 #include "table/tlcs_file.hpp"
+#include "transaction/transaction.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/type.hpp"
@@ -81,10 +82,8 @@ namespace tinylamb::relational_detail {
 StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
     TransactionContext& context, const SelectStatement& statement,
     const CteMap& ctes) {
-  static const bool disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PROMO_RETURN_THRESHOLD") !=
-      nullptr;
-  if (disabled) {
+  if (::tinylamb::platform::EnvTruthy(
+          "TINYLAMB_DISABLE_PROMO_RETURN_THRESHOLD")) {
     return std::optional<Relation>{};
   }
   const auto& sources = statement.Sources();
@@ -997,6 +996,20 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
                     }
                     const auto& c_pk = blk.columns[fd.dim_pk];
                     const auto& c_fl = blk.columns[flt_slot];
+                    auto mark_hit = [&](uint32_t r, size_t* local_cnt) -> bool {
+                      if (c_pk.has_null && c_pk.IsNull(r)) return true;
+                      const auto off = static_cast<size_t>(
+                          static_cast<uint64_t>(c_pk.IntAt(r)) -
+                          static_cast<uint64_t>(g_min));
+                      if (seen[off].exchange(1, std::memory_order_relaxed) !=
+                          0) {
+                        dup_pk.store(true, std::memory_order_relaxed);
+                        return false;
+                      }
+                      df.bits[off] = 1;
+                      ++(*local_cnt);
+                      return true;
+                    };
                     if (is_str && c_fl.dict != nullptr && c_fl.dict->active &&
                         !c_fl.dict_codes.empty()) {
                       uint32_t want_code = UINT32_MAX;
@@ -1013,47 +1026,16 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
                       const auto wc = static_cast<uint8_t>(want_code);
                       const uint8_t* codes = c_fl.dict_codes.data();
                       for (uint32_t r = 0; r < nr; ++r) {
-                        if (c_fl.has_null && c_fl.IsNull(r)) {
+                        if ((c_fl.has_null && c_fl.IsNull(r)) || codes[r] != wc)
                           continue;
-                        }
-                        if (codes[r] != wc) {
-                          continue;
-                        }
-                        if (c_pk.has_null && c_pk.IsNull(r)) {
-                          continue;
-                        }
-                        const auto off = static_cast<size_t>(
-                            static_cast<uint64_t>(c_pk.IntAt(r)) -
-                            static_cast<uint64_t>(g_min));
-                        if (seen[off].exchange(1, std::memory_order_relaxed) !=
-                            0) {
-                          dup_pk.store(true, std::memory_order_relaxed);
-                          return;
-                        }
-                        df.bits[off] = 1;
-                        ++local_cnt;
+                        if (!mark_hit(r, &local_cnt)) return;
                       }
                     } else {
                       for (uint32_t r = 0; r < nr; ++r) {
-                        if ((c_fl.has_null && c_fl.IsNull(r)) ||
-                            (c_pk.has_null && c_pk.IsNull(r))) {
-                          continue;
-                        }
+                        if (c_fl.has_null && c_fl.IsNull(r)) continue;
                         const bool hit = is_str ? (c_fl.VarcharAt(r) == want_sv)
                                                 : (c_fl.IntAt(r) == want_i);
-                        if (!hit) {
-                          continue;
-                        }
-                        const auto off = static_cast<size_t>(
-                            static_cast<uint64_t>(c_pk.IntAt(r)) -
-                            static_cast<uint64_t>(g_min));
-                        if (seen[off].exchange(1, std::memory_order_relaxed) !=
-                            0) {
-                          dup_pk.store(true, std::memory_order_relaxed);
-                          return;
-                        }
-                        df.bits[off] = 1;
-                        ++local_cnt;
+                        if (hit && !mark_hit(r, &local_cnt)) return;
                       }
                     }
                   }
@@ -1247,6 +1229,7 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
   std::vector<std::vector<LiveSale>> worker_sales(cs_workers);
   std::atomic<bool> qty_overflow{false};
   std::atomic<bool> cs_decode_failed{false};
+  std::atomic<bool> cs_timed_out{false};
   auto col_int_at = [](const auto& col, uint32_t row) noexcept -> int64_t {
     if constexpr (requires { col.IntAt(row); }) {
       return col.IntAt(row);
@@ -1260,7 +1243,13 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
     TlcsFile::DecodedBlock decoded;
     for (size_t b = w; b < cs_blocks; b += cs_workers) {
       if (qty_overflow.load(std::memory_order_relaxed) ||
-          cs_decode_failed.load(std::memory_order_relaxed)) {
+          cs_decode_failed.load(std::memory_order_relaxed) ||
+          cs_timed_out.load(std::memory_order_relaxed)) {
+        return;
+      }
+      if ((b & 7U) == 0U &&
+          Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+        cs_timed_out.store(true, std::memory_order_relaxed);
         return;
       }
       uint32_t nr = 0;
@@ -1345,16 +1334,16 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
             qty_overflow.store(true, std::memory_order_relaxed);
             return;
           }
-          LiveSale ls;
-          ls.item_sk = isk;
-          ls.week_seq = d1i->week_seq;
-          ls.qty_limit = static_cast<int64_t>(scaled);
-          ls.promo_cnt_val = pc;
-          ls.ret_k1 = r1_null ? std::numeric_limits<int64_t>::min()
-                              : col_int_at(c_r1, r);
-          ls.ret_k2 = r2_null ? std::numeric_limits<int64_t>::min()
-                              : col_int_at(c_r2, r);
-          out_vec.push_back(ls);
+          out_vec.push_back(LiveSale{
+              .item_sk = isk,
+              .week_seq = d1i->week_seq,
+              .qty_limit = static_cast<int64_t>(scaled),
+              .promo_cnt_val = pc,
+              .ret_k1 = r1_null ? std::numeric_limits<int64_t>::min()
+                                : col_int_at(c_r1, r),
+              .ret_k2 = r2_null ? std::numeric_limits<int64_t>::min()
+                                : col_int_at(c_r2, r),
+          });
         }
       };
       if (cs_use_tlcs) {
@@ -1372,6 +1361,9 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
       qty_overflow.load(std::memory_order_relaxed) ||
       cs_decode_failed.load(std::memory_order_relaxed)) {
     return std::optional<Relation>{};
+  }
+  if (cs_timed_out.load(std::memory_order_relaxed)) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   }
 
   std::vector<LiveSale> live_sales;
@@ -1465,12 +1457,19 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
     const size_t r_workers = std::max<size_t>(1, ParallelWorkerCount(r_blocks));
     std::vector<std::vector<int64_t>> worker_hits(r_workers);
     std::atomic<bool> ret_decode_failed{false};
+    std::atomic<bool> ret_timed_out{false};
     auto scan_ret = [&](size_t w) {
       auto& hits = worker_hits[w];
       std::vector<uint8_t> io_scratch;
       TlcsFile::DecodedBlock decoded;
       for (size_t b = w; b < r_blocks; b += r_workers) {
-        if (ret_decode_failed.load(std::memory_order_relaxed)) {
+        if (ret_decode_failed.load(std::memory_order_relaxed) ||
+            ret_timed_out.load(std::memory_order_relaxed)) {
+          return;
+        }
+        if ((b & 7U) == 0U &&
+            Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+          ret_timed_out.store(true, std::memory_order_relaxed);
           return;
         }
         if (ret_use_tlcs) {
@@ -1518,10 +1517,13 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
         ret_decode_failed.load(std::memory_order_relaxed)) {
       return std::optional<Relation>{};
     }
+    if (ret_timed_out.load(std::memory_order_relaxed)) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    }
     for (const auto& hits : worker_hits) {
       for (int64_t pk : hits) {
-        if (const uint32_t* p = ret_counts.Find(pk)) {
-          ++(*const_cast<uint32_t*>(p));
+        if (uint32_t* p = ret_counts.FindMutable(pk); p != nullptr) {
+          ++(*p);
         }
       }
     }
@@ -1553,13 +1555,9 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
     int64_t max_qty_limit{0};
   };
   std::ranges::sort(live_sales, [](const LiveSale& a, const LiveSale& b) {
-    if (a.item_sk != b.item_sk) {
-      return a.item_sk < b.item_sk;
-    }
-    if (a.week_seq != b.week_seq) {
-      return a.week_seq < b.week_seq;
-    }
-    return a.qty_limit < b.qty_limit;
+    if (a.item_sk != b.item_sk) return a.item_sk < b.item_sk;
+    return a.week_seq != b.week_seq ? a.week_seq < b.week_seq
+                                    : a.qty_limit < b.qty_limit;
   });
   std::vector<QtySuffixEntry> suf_table(live_sales.size());
   FlatIntKeyMap<ItemWeekRange> iw_map;
@@ -1793,6 +1791,7 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
   };
 
   std::atomic<bool> inv_decode_failed{false};
+  std::atomic<bool> inv_timed_out{false};
   if (inv_tlcs) {
     const auto find_col_pos = [&](slot_t s) -> size_t {
       return static_cast<size_t>(
@@ -1810,7 +1809,13 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
       std::vector<uint8_t> io_scratch;
       for (size_t b = w; b < inv_blocks; b += inv_workers) {
         if (inv_decode_failed.load(std::memory_order_relaxed) ||
-            budget_exceeded.load(std::memory_order_relaxed)) {
+            budget_exceeded.load(std::memory_order_relaxed) ||
+            inv_timed_out.load(std::memory_order_relaxed)) {
+          return;
+        }
+        if ((b & 7U) == 0U &&
+            Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+          inv_timed_out.store(true, std::memory_order_relaxed);
           return;
         }
         const auto bi = static_cast<uint32_t>(b);
@@ -1841,10 +1846,10 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
         if (nr == 0) {
           continue;
         }
-        const auto& c_dt = decoded.columns[pos_dt];
-        const auto& c_it = decoded.columns[pos_it];
-        const auto& c_wh = decoded.columns[pos_wh];
-        const auto& c_qh = decoded.columns[pos_qh];
+        const auto& c_dt = decoded.Column(pos_dt);
+        const auto& c_it = decoded.Column(pos_it);
+        const auto& c_wh = decoded.Column(pos_wh);
+        const auto& c_qh = decoded.Column(pos_qh);
         if (c_dt.int_cells.size() < nr || c_it.int_cells.size() < nr ||
             c_wh.int_cells.size() < nr || c_qh.int_cells.size() < nr) {
           inv_decode_failed.store(true, std::memory_order_relaxed);
@@ -1882,12 +1887,21 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
         budget_exceeded.load(std::memory_order_relaxed)) {
       return std::optional<Relation>{};
     }
+    if (inv_timed_out.load(std::memory_order_relaxed)) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    }
   } else {
     auto scan_inv = [&](size_t w) {
       auto& local_map = worker_groups[w];
       auto& local_charge = worker_charges[w];
       for (size_t b = w; b < inv_blocks; b += inv_workers) {
-        if (budget_exceeded.load(std::memory_order_relaxed)) {
+        if (budget_exceeded.load(std::memory_order_relaxed) ||
+            inv_timed_out.load(std::memory_order_relaxed)) {
+          return;
+        }
+        if ((b & 7U) == 0U &&
+            Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+          inv_timed_out.store(true, std::memory_order_relaxed);
           return;
         }
         const LSTablePageBlock& blk = inv_store->blocks[b];
@@ -1936,6 +1950,9 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
     if (RunParallelTasks(inv_workers, scan_inv) != Status::kSuccess ||
         budget_exceeded.load(std::memory_order_relaxed)) {
       return std::optional<Relation>{};
+    }
+    if (inv_timed_out.load(std::memory_order_relaxed)) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     }
   }
 
@@ -1995,38 +2012,26 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
   // Deduplicate item descriptions and warehouse names to dense integer IDs
   // upfront (O(|item| + |warehouse|)) so final grouping stays on packed integer
   // keys instead of copying & hashing millions of OutGroupKey Value strings.
-  std::vector<uint32_t> item_row_to_desc(item_rel.rows.size(), 0);
+  auto dedup_names = [](const std::vector<Row>& src, slot_t col,
+                        std::vector<uint32_t>* row_to_id,
+                        std::vector<size_t>* id_to_row) {
+    row_to_id->assign(src.size(), 0);
+    id_to_row->reserve(src.size());
+    std::unordered_map<Value, uint32_t> id_map;
+    id_map.reserve(src.size());
+    for (size_t i = 0; i < src.size(); ++i) {
+      auto [it, ins] =
+          id_map.emplace(src[i][col], static_cast<uint32_t>(id_to_row->size()));
+      if (ins) id_to_row->push_back(i);
+      (*row_to_id)[i] = it->second;
+    }
+  };
+  std::vector<uint32_t> item_row_to_desc;
   std::vector<size_t> desc_to_item_row;
-  desc_to_item_row.reserve(item_rel.rows.size());
-  {
-    std::unordered_map<Value, uint32_t> desc_id_map;
-    desc_id_map.reserve(item_rel.rows.size());
-    for (size_t ir = 0; ir < item_rel.rows.size(); ++ir) {
-      auto [it, ins] =
-          desc_id_map.emplace(item_rel.rows[ir][*i_ds_o],
-                              static_cast<uint32_t>(desc_to_item_row.size()));
-      if (ins) {
-        desc_to_item_row.push_back(ir);
-      }
-      item_row_to_desc[ir] = it->second;
-    }
-  }
-  std::vector<uint32_t> wh_row_to_name(wh_rel.rows.size(), 0);
+  dedup_names(item_rel.rows, *i_ds_o, &item_row_to_desc, &desc_to_item_row);
+  std::vector<uint32_t> wh_row_to_name;
   std::vector<size_t> name_to_wh_row;
-  name_to_wh_row.reserve(wh_rel.rows.size());
-  {
-    std::unordered_map<Value, uint32_t> wh_id_map;
-    wh_id_map.reserve(wh_rel.rows.size());
-    for (size_t wr = 0; wr < wh_rel.rows.size(); ++wr) {
-      auto [it, ins] =
-          wh_id_map.emplace(wh_rel.rows[wr][*w_nm_o],
-                            static_cast<uint32_t>(name_to_wh_row.size()));
-      if (ins) {
-        name_to_wh_row.push_back(wr);
-      }
-      wh_row_to_name[wr] = it->second;
-    }
-  }
+  dedup_names(wh_rel.rows, *w_nm_o, &wh_row_to_name, &name_to_wh_row);
 
   bool any_overflow = false;
   for (const auto& wm : worker_groups) {
@@ -2265,18 +2270,9 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
       for (const OrdCol& o : ords) {
         const Value& va = a[o.col];
         const Value& vb = b[o.col];
-        if (va.IsNull() && vb.IsNull()) {
-          continue;
-        }
-        if (va.IsNull()) {
-          return o.nulls_first;
-        }
-        if (vb.IsNull()) {
-          return !o.nulls_first;
-        }
-        if (va == vb) {
-          continue;
-        }
+        if (va.IsNull() != vb.IsNull())
+          return va.IsNull() ? o.nulls_first : !o.nulls_first;
+        if (va == vb) continue;
         if (va.type == ValueType::kVarChar && vb.type == ValueType::kVarChar) {
           return o.asc ? (va.value.varchar_value < vb.value.varchar_value)
                        : (va.value.varchar_value > vb.value.varchar_value);

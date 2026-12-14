@@ -36,7 +36,9 @@ TEST(SpillFileTest, AuditSemanticValueTagsSurviveSpill) {
                       Value("A").WithCollation(2), Value(-1).WithUnsigned()});
   ASSERT_SUCCESS(spill.Append(original));
   ASSERT_SUCCESS(spill.FinishWriting());
-  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, spill.ReadAllRows());
+  std::vector<Row> rows;
+  ASSERT_SUCCESS(
+      spill.ForEachRow([&](Row row) { rows.push_back(std::move(row)); }));
   ASSERT_EQ(rows.size(), 1U);
   EXPECT_TRUE(rows[0][0].IsInterval());
   EXPECT_EQ(rows[0][1].Collation(), 2);
@@ -50,7 +52,9 @@ TEST(SpillFileTest, Append_MultipleRows_ReadsAllRowsCorrectly) {
   ASSERT_SUCCESS(spill.Append(Row({Value(2), Value("b")})));
   ASSERT_SUCCESS(spill.FinishWriting());
   ASSERT_EQ(spill.Count(), 2U);
-  std::vector<Row> rows = spill.ReadAllRows().MoveValue();
+  std::vector<Row> rows;
+  ASSERT_SUCCESS(
+      spill.ForEachRow([&](Row row) { rows.push_back(std::move(row)); }));
   ASSERT_EQ(rows.size(), 2U);
   EXPECT_EQ(rows[0], Row({Value(1), Value("a")}));
   EXPECT_EQ(rows[1], Row({Value(2), Value("b")}));
@@ -82,7 +86,9 @@ TEST(SpillFileTest, AppendSpillsValuesAbove64KiBAndRejectsAboveLogicalLimit) {
   EXPECT_EQ(plain.FileBytes(), plain_bytes_before_rejection);
 
   ASSERT_SUCCESS(plain.Append(large_row));
-  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, plain.ReadAllRows());
+  std::vector<Row> rows;
+  ASSERT_SUCCESS(
+      plain.ForEachRow([&](Row row) { rows.push_back(std::move(row)); }));
   EXPECT_EQ(rows, (std::vector<Row>{large_row, large_row}));
 
   ASSIGN_OR_ASSERT_FAIL(SpillFile::RowReader, reader, plain.OpenRowReader());
@@ -107,11 +113,14 @@ TEST(SpillFileTest, AppendSpillsValuesAbove64KiBAndRejectsAboveLogicalLimit) {
             StatusCode::kTooBigData);
   EXPECT_EQ(positioned.FileBytes(), positioned_bytes_before_rejection);
   ASSERT_SUCCESS(positioned.Append(large_row, location));
-  const auto result = positioned.ReadAllPositioned();
-  ASSERT_TRUE(result.HasValue());
-  ASSERT_EQ(result.Value().size(), 2U);
-  EXPECT_EQ(result.Value()[0], std::make_pair(large_row, location));
-  EXPECT_EQ(result.Value()[1], std::make_pair(large_row, location));
+  ASSERT_SUCCESS(positioned.FinishWriting());
+  std::vector<std::pair<Row, RowPosition>> result;
+  ASSERT_SUCCESS(positioned.ForEachPositioned([&](Row row, RowPosition pos) {
+    result.emplace_back(std::move(row), pos);
+  }));
+  ASSERT_EQ(result.size(), 2U);
+  EXPECT_EQ(result[0], std::make_pair(large_row, location));
+  EXPECT_EQ(result[1], std::make_pair(large_row, location));
 }
 
 TEST(SpillFileTest, RowReaderRejectsMissingOutputsWithoutConsumingRow) {
@@ -136,7 +145,9 @@ TEST(SpillFileTest, FinishWriting_OnEmptySpill_HasZeroRows) {
   ASSERT_SUCCESS(spill.FinishWriting());
   EXPECT_TRUE(spill.Empty());
   EXPECT_EQ(spill.Count(), 0U);
-  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, spill.ReadAllRows());
+  std::vector<Row> rows;
+  ASSERT_SUCCESS(
+      spill.ForEachRow([&](Row row) { rows.push_back(std::move(row)); }));
   EXPECT_TRUE(rows.empty());
 }
 
@@ -144,7 +155,10 @@ TEST(SpillFileTest, Append_PositionedRow_ReadsPositionedRowCorrectly) {
   SpillFile spill;
   ASSERT_SUCCESS(spill.Append(Row({Value(7)}), RowPosition(1, 42)));
   ASSERT_SUCCESS(spill.FinishWriting());
-  auto positioned = spill.ReadAllPositioned().MoveValue();
+  std::vector<std::pair<Row, RowPosition>> positioned;
+  ASSERT_SUCCESS(spill.ForEachPositioned([&](Row row, RowPosition pos) {
+    positioned.emplace_back(std::move(row), pos);
+  }));
   ASSERT_EQ(positioned.size(), 1U);
   EXPECT_EQ(positioned[0].first, Row({Value(7)}));
   EXPECT_EQ(positioned[0].second, RowPosition(1, 42));
@@ -223,25 +237,32 @@ TEST(SpillFileTest, StreamStopsAtStatusLikeCallbackFailure) {
   EXPECT_EQ(positioned_calls, 1);
 }
 
-TEST(SpillFileTest, ReadAllRows_WithoutFinishWriting_AutoFinishesAndReads) {
+TEST(SpillFileTest, RowReader_WithoutFinishWriting_AutoFinishesAndReads) {
   SpillFile spill;
   ASSERT_SUCCESS(spill.Append(Row({Value(7), Value("x")})));
   ASSERT_SUCCESS(spill.Append(Row({Value(8), Value("y")})));
-  std::vector<Row> rows = spill.ReadAllRows().MoveValue();
+  std::vector<Row> rows;
+  ASSERT_SUCCESS(
+      spill.ForEachRow([&](Row row) { rows.push_back(std::move(row)); }));
   ASSERT_EQ(rows.size(), 2U);
   EXPECT_EQ(rows[0], Row({Value(7), Value("x")}));
   EXPECT_EQ(rows[1], Row({Value(8), Value("y")}));
   EXPECT_EQ(spill.Count(), 2U);
-  std::vector<Row> again = spill.ReadAllRows().MoveValue();
+  std::vector<Row> again;
+  ASSERT_SUCCESS(
+      spill.ForEachRow([&](Row row) { again.push_back(std::move(row)); }));
   EXPECT_EQ(again.size(), 2U);
 }
 
 TEST(SpillFileTest,
-     ReadAllPositioned_WithoutFinishWriting_AutoFinishesAndReads) {
+     ForEachPositioned_WithoutFinishWriting_AutoFinishesAndReads) {
   SpillFile spill;
   ASSERT_SUCCESS(spill.Append(Row({Value(9)}), RowPosition(3, 7)));
   ASSERT_SUCCESS(spill.Append(Row({Value(10)}), RowPosition(4, 8)));
-  auto positioned = spill.ReadAllPositioned().MoveValue();
+  std::vector<std::pair<Row, RowPosition>> positioned;
+  ASSERT_SUCCESS(spill.ForEachPositioned([&](Row row, RowPosition pos) {
+    positioned.emplace_back(std::move(row), pos);
+  }));
   ASSERT_EQ(positioned.size(), 2U);
   EXPECT_EQ(positioned[0].first, Row({Value(9)}));
   EXPECT_EQ(positioned[0].second, RowPosition(3, 7));
@@ -270,18 +291,18 @@ TEST(SpillFileTest, Append_PlainAfterPositioned_ThrowsRuntimeError) {
   EXPECT_NE(spill.Append(Row({Value(2)})), Status::kSuccess);
 }
 
-TEST(SpillFileTest, ReadAllRows_OnPositionedSpill_ReturnsError) {
+TEST(SpillFileTest, OpenRowReader_OnPositionedSpill_ReturnsError) {
   SpillFile spill;
   ASSERT_SUCCESS(spill.Append(Row({Value(1)}), RowPosition(1, 2)));
   ASSERT_SUCCESS(spill.FinishWriting());
-  EXPECT_FALSE(spill.ReadAllRows().HasValue());
+  EXPECT_FALSE(spill.OpenRowReader().HasValue());
 }
 
-TEST(SpillFileTest, ReadAllPositioned_OnRowOnlySpill_ReturnsError) {
+TEST(SpillFileTest, OpenPositionedReader_OnRowOnlySpill_ReturnsError) {
   SpillFile spill;
   ASSERT_SUCCESS(spill.Append(Row({Value(1)})));
   ASSERT_SUCCESS(spill.FinishWriting());
-  EXPECT_FALSE(spill.ReadAllPositioned().HasValue());
+  EXPECT_FALSE(spill.OpenPositionedReader().HasValue());
 }
 
 TEST(SpillFileTest, ForEachRow_OnPositionedSpill_ThrowsRuntimeError) {
@@ -297,10 +318,13 @@ TEST(SpillFileTest, ForEachRow_OnEmptySpill_IsNoOp) {
   int calls = 0;
   ASSERT_SUCCESS(spill.ForEachRow([&](const Row&) { ++calls; }));
   EXPECT_EQ(calls, 0);
-  auto positioned = spill.ReadAllPositioned();
-  ASSERT_TRUE(positioned.HasValue());
-  EXPECT_TRUE(positioned.Value().empty());
-  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, spill.ReadAllRows());
+  int pos_calls = 0;
+  ASSERT_SUCCESS(spill.ForEachPositioned(
+      [&](const Row&, const RowPosition&) { ++pos_calls; }));
+  EXPECT_EQ(pos_calls, 0);
+  std::vector<Row> rows;
+  ASSERT_SUCCESS(
+      spill.ForEachRow([&](Row row) { rows.push_back(std::move(row)); }));
   EXPECT_TRUE(rows.empty());
 }
 
@@ -310,7 +334,9 @@ TEST(SpillFileTest, FinishWriting_CalledMultipleTimes_IsIdempotent) {
   ASSERT_SUCCESS(spill.FinishWriting());
   ASSERT_SUCCESS(spill.FinishWriting());
   EXPECT_TRUE(spill.Count() == 1U && !spill.Empty());
-  auto rows = spill.ReadAllRows().MoveValue();
+  std::vector<Row> rows;
+  ASSERT_SUCCESS(
+      spill.ForEachRow([&](Row row) { rows.push_back(std::move(row)); }));
   ASSERT_EQ(rows.size(), 1U);
   EXPECT_EQ(rows[0], Row({Value(3)}));
 }
@@ -337,7 +363,9 @@ TEST(SpillFileTest, MoveConstructor_FromValidSpillFile_TransfersRows) {
   EXPECT_TRUE(std::filesystem::exists(path));
   EXPECT_EQ(dst.Count(), 2U);
   EXPECT_EQ(dst.Path(), path);
-  auto rows = dst.ReadAllRows().MoveValue();
+  std::vector<Row> rows;
+  ASSERT_SUCCESS(
+      dst.ForEachRow([&](Row row) { rows.push_back(std::move(row)); }));
   ASSERT_EQ(rows.size(), 2U);
   EXPECT_EQ(rows[0], Row({Value(1), Value("a")}));
   EXPECT_EQ(rows[1], Row({Value(2), Value("b")}));
@@ -366,7 +394,9 @@ TEST(SpillFileTest, MoveAssignment_ToExistingSpillFile_DeletesOldTargetFile) {
       // NOLINTNEXTLINE(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
       a.Empty());
   EXPECT_EQ(b.Count(), 1U);
-  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, b.ReadAllRows());
+  std::vector<Row> rows;
+  ASSERT_SUCCESS(
+      b.ForEachRow([&](Row row) { rows.push_back(std::move(row)); }));
   ASSERT_EQ(rows.size(), 1U);
   EXPECT_EQ(rows[0], Row({Value(10)}));
 }
@@ -382,7 +412,9 @@ TEST(SpillFileTest, SelfMoveAssignment_OnValidSpillFile_PreservesState) {
   spill = std::move(spill_alias);
   EXPECT_EQ(spill.Count(), 1U);
   EXPECT_TRUE(std::filesystem::exists(path));
-  auto rows = spill.ReadAllRows().MoveValue();
+  std::vector<Row> rows;
+  ASSERT_SUCCESS(
+      spill.ForEachRow([&](Row row) { rows.push_back(std::move(row)); }));
   ASSERT_EQ(rows.size(), 1U);
   EXPECT_EQ(rows[0], Row({Value(5)}));
 }
@@ -445,12 +477,12 @@ TEST(SpillFileTest, TempDirectory_WhenEnvSet_HonorsEnvPath) {
   EXPECT_FALSE(std::filesystem::exists(tmp));
 }
 
-TEST(SpillFileTest, ReadAllRows_WhenFileDeleted_ReturnsError) {
+TEST(SpillFileTest, OpenRowReader_WhenFileDeleted_ReturnsError) {
   SpillFile spill;
   ASSERT_SUCCESS(spill.Append(Row({Value(1)})));
   ASSERT_SUCCESS(spill.FinishWriting());
   EXPECT_TRUE(std::filesystem::remove(spill.Path()));
-  EXPECT_FALSE(spill.ReadAllRows().HasValue());
+  EXPECT_FALSE(spill.OpenRowReader().HasValue());
 }
 
 TEST(SpillFileTest, RowReaderStreamsRowsAndTracksFileBytes) {
@@ -583,7 +615,9 @@ TEST(SpillFileTest, OpenForWriteFailureLeavesSpillRetryableAfterRecovery) {
 
   ASSERT_SUCCESS(spill.Append(Row({Value(1), Value("retry")})));
   ASSERT_SUCCESS(spill.FinishWriting());
-  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, spill.ReadAllRows());
+  std::vector<Row> rows;
+  ASSERT_SUCCESS(
+      spill.ForEachRow([&](Row row) { rows.push_back(std::move(row)); }));
   ASSERT_EQ(rows.size(), 1U);
   EXPECT_EQ(rows[0], Row({Value(1), Value("retry")}));
 }

@@ -18,6 +18,9 @@ class EmptyPlan final : public PlanBase {
   EmptyPlan& operator=(EmptyPlan&&) = delete;
   ~EmptyPlan() override = default;
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kEmpty;
+  }
   Executor EmitExecutor(TransactionContext& ctx) const override;
 
   [[nodiscard]] const Table* ScanSource() const override {

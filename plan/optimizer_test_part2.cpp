@@ -14,9 +14,13 @@
  * limitations under the License.
  */
 
+#include "expression/binary_expression.hpp"
+#include "expression/unary_expression.hpp"
 #include "plan/index_only_scan_plan.hpp"
+#include "plan/limit_plan.hpp"
 #include "plan/optimizer_test.hpp"
 #include "plan/skip_scan_distinct_plan.hpp"
+#include "plan/topn_plan.hpp"
 #include "type/collation.hpp"
 
 namespace tinylamb {
@@ -1815,8 +1819,20 @@ TEST_F(OptimizerTest,
   EXPECT_TRUE(ci_vs_plain.empty());
   EXPECT_TRUE(plain_vs_ci.empty());
   ASSERT_EQ(ci_vs_ci.size(), 1U);
-  EXPECT_NE(std::dynamic_pointer_cast<MergeJoinPlan>(ci_vs_ci.front().plan),
-            nullptr);
+  const auto merge_join =
+      std::dynamic_pointer_cast<MergeJoinPlan>(ci_vs_ci.front().plan);
+  ASSERT_NE(merge_join, nullptr);
+  EXPECT_EQ(merge_join->OrderCollation(), Collation::kCaseInsensitive);
+  const auto left_sort =
+      std::dynamic_pointer_cast<SortPlan>(merge_join->Left());
+  const auto right_sort =
+      std::dynamic_pointer_cast<SortPlan>(merge_join->Right());
+  ASSERT_NE(left_sort, nullptr);
+  ASSERT_NE(right_sort, nullptr);
+  ASSERT_EQ(left_sort->Keys().size(), 1U);
+  ASSERT_EQ(right_sort->Keys().size(), 1U);
+  EXPECT_EQ(left_sort->Keys()[0].collation, Collation::kCaseInsensitive);
+  EXPECT_EQ(right_sort->Keys()[0].collation, Collation::kCaseInsensitive);
 
   QueryData query{
       {"MergeCiLeft", "MergePlainRight"},
@@ -1847,6 +1863,137 @@ TEST_F(OptimizerTest,
   ASSERT_EQ(pairs.size(), 1U);
   EXPECT_EQ(pairs.front(), (std::pair<std::string, std::string>{"a", "a"}));
   ASSERT_SUCCESS(context.PreCommit());
+}
+
+TEST_F(OptimizerTest, BytesColumnSelfPredicateAndCutConnectedHyperedge) {
+  Column bytes_col("b", ValueType::kBytes);
+  Column vec_col("vec", ValueType::kBytes);
+  vec_col.SetVectorDimension(4);
+  cascades::Memo bytes_memo;
+  bytes_memo.SetTableSchemas({{"T", Schema("T", {bytes_col, vec_col})}});
+  const cascades::GroupId scan = bytes_memo.Build({"T"});
+  const cascades::GroupId sel_bytes =
+      bytes_memo.EnsureDerivedGroup({"T"}, "sel_bytes");
+  const cascades::GroupId sel_vec =
+      bytes_memo.EnsureDerivedGroup({"T"}, "sel_vec");
+  ASSERT_TRUE(bytes_memo.AddExpression(
+      sel_bytes,
+      cascades::LogicalExpression{
+          .operation = cascades::LogicalOperator::kSelection,
+          .children = {scan},
+          .predicate = BinaryExpressionExp(
+              ColumnValueExp(ColumnName("T", "b")), BinaryOperation::kEquals,
+              ColumnValueExp(ColumnName("T", "b")))}));
+  ASSERT_TRUE(bytes_memo.AddExpression(
+      sel_vec,
+      cascades::LogicalExpression{
+          .operation = cascades::LogicalOperator::kSelection,
+          .children = {scan},
+          .predicate = BinaryExpressionExp(
+              ColumnValueExp(ColumnName("T", "vec")), BinaryOperation::kEquals,
+              ColumnValueExp(ColumnName("T", "vec")))}));
+  cascades::SearchEngine search(std::move(bytes_memo),
+                                cascades::RuleSet::Default());
+
+  search.Explore(sel_bytes);
+  search.Explore(sel_vec);
+
+  bool rewrote_bytes = false;
+  for (const auto& expr : search.GetMemo().Get(sel_bytes).expressions) {
+    if (expr.predicate && (*expr.predicate)->Type() == TypeTag::kUnaryExp &&
+        (*expr.predicate)->AsUnaryExpression().Op() ==
+            UnaryOperation::kIsNotNull) {
+      rewrote_bytes = true;
+    }
+  }
+  bool rewrote_vec = false;
+  for (const auto& expr : search.GetMemo().Get(sel_vec).expressions) {
+    if (expr.predicate && (*expr.predicate)->Type() == TypeTag::kUnaryExp &&
+        (*expr.predicate)->AsUnaryExpression().Op() ==
+            UnaryOperation::kIsNotNull) {
+      rewrote_vec = true;
+    }
+  }
+  EXPECT_TRUE(rewrote_bytes);
+  EXPECT_FALSE(rewrote_vec);
+
+  cascades::Memo hyper_memo;
+  const Expression three_rel = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp(ColumnName("a", "k")),
+                          BinaryOperation::kAdd,
+                          ColumnValueExp(ColumnName("b", "k"))),
+      BinaryOperation::kEquals, ColumnValueExp(ColumnName("c", "k")));
+  ASSERT_TRUE(
+      hyper_memo.TryBuild({"a", "b", "c"}, {{three_rel, {"a", "b", "c"}}})
+          .HasValue());
+
+  EXPECT_FALSE(hyper_memo.CutConnected(0b001ULL, 0b011ULL));
+  EXPECT_TRUE(hyper_memo.CutConnected(0b001ULL, 0b111ULL));
+}
+
+TEST_F(OptimizerTest, LimitOverSortAndProductBuildLeftContracts) {
+  auto ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, small_tbl, ctx.GetTable("Sc1"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, big_tbl, ctx.GetTable("Sc2"));
+  const TableStatistics small_stats =
+      TableStatistics(small_tbl->GetSchema()).ScaleToRows(20);
+  const TableStatistics big_stats =
+      TableStatistics(big_tbl->GetSchema()).ScaleToRows(5000);
+  Plan small_scan = std::make_shared<FullScanPlan>(*small_tbl, small_stats);
+  Plan big_scan = std::make_shared<FullScanPlan>(*big_tbl, big_stats);
+  Plan sorted = std::make_shared<SortPlan>(
+      big_scan, std::vector<SortKey>{
+                    {.expression = ColumnValueExp(ColumnName("Sc2", "d1")),
+                     .ascending = true,
+                     .nulls_first = std::nullopt}});
+  const cascades::ImplementationRule* limit_rule = nullptr;
+  for (const auto& candidate : DefaultImplementationRules().Rules()) {
+    if (candidate.Name() == "limit") {
+      limit_rule = &candidate;
+      break;
+    }
+  }
+  ASSERT_NE(limit_rule, nullptr);
+  cascades::Memo memo;
+  const cascades::GroupId root = memo.Build({"Sc2"});
+  cascades::LogicalExpression lim;
+  lim.operation = cascades::LogicalOperator::kLimit;
+  lim.limit_count = 10;
+  lim.children = {root};
+  std::vector<cascades::BestPlan> children{
+      cascades::BestPlan{.plan = sorted,
+                         .cost = 999.0,
+                         .estimated_rows = 1024.0,
+                         .children_cost = 42.0}};
+
+  const auto alts = limit_rule->Apply(memo, root, lim, children,
+                                      cascades::PhysicalProperties{},
+                                      cascades::RuleContext::Empty());
+
+  ASSERT_EQ(alts.size(), 1U);
+  ASSERT_TRUE(alts[0].child_cost_override.has_value());
+  EXPECT_DOUBLE_EQ(*alts[0].child_cost_override, 42.0);
+  EXPECT_GT(alts[0].local_cost, 1024.0);
+  EXPECT_EQ(alts[0].plan->NodeKind(), PlanKind::kTopN);
+  EXPECT_EQ(small_scan->NodeKind(), PlanKind::kFullScan);
+  EXPECT_EQ(sorted->NodeKind(), PlanKind::kSort);
+
+  auto small_left_join = std::make_shared<ProductPlan>(
+      small_scan, std::vector<ColumnName>{ColumnName("Sc1", "c1")}, big_scan,
+      std::vector<ColumnName>{ColumnName("Sc2", "d1")}, HashJoinMode::kInMemory,
+      LeftOuterJoinKind());
+  auto semi_join = std::make_shared<ProductPlan>(
+      small_scan, std::vector<ColumnName>{ColumnName("Sc1", "c1")}, big_scan,
+      std::vector<ColumnName>{ColumnName("Sc2", "d1")}, HashJoinMode::kInMemory,
+      SemiJoinKind());
+  small_left_join->PreferDynamicFilter(/*build_left=*/true);
+
+  EXPECT_EQ(small_left_join->NodeKind(), PlanKind::kProduct);
+  EXPECT_TRUE(small_left_join->HasExplicitBuildSide());
+  EXPECT_TRUE(small_left_join->BuildLeft());
+  EXPECT_TRUE(semi_join->HasExplicitBuildSide());
+  EXPECT_FALSE(semi_join->BuildLeft());
+  ASSERT_SUCCESS(ctx.Abort());
 }
 
 }  // namespace tinylamb

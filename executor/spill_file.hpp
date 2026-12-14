@@ -91,10 +91,6 @@ class SpillFile {
   [[nodiscard]] StatusOr<RowReader> OpenRowReader();
   [[nodiscard]] StatusOr<RowReader> OpenPositionedReader() const;
 
-  // Sequential read of all rows (positions ignored if written without them).
-  StatusOr<std::vector<Row>> ReadAllRows();
-  StatusOr<std::vector<std::pair<Row, RowPosition>>> ReadAllPositioned();
-
   // Stream rows without buffering the full file. A callback returning Status,
   // a Status-convertible value or StatusOr can stop iteration on failure.
   template <typename Fn>

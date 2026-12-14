@@ -24,6 +24,9 @@ class RelationalPlan final : public PlanBase {
         // NOLINTNEXTLINE(clang-analyzer-optin.cplusplus.UninitializedObject)
         statistics_(output_schema_) {}
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kRelational;
+  }
   Executor EmitExecutor(TransactionContext& context) const override;
   [[nodiscard]] const Table* ScanSource() const override { return nullptr; }
   [[nodiscard]] const TableStatistics& GetStats() const override {

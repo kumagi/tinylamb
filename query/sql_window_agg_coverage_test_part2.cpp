@@ -683,6 +683,8 @@ TEST_F(AggBigCov, JoinInstallsIntegerKeyFilterOnProbeSide) {
   // Statistics drive the join to build a runtime exact-set filter over big.a
   // and probe med with it; the filter must not change the answer (69
   // matching pairs).
+  engine_->SetForceRelationalFallback(true);
+  const ScopeExit restore([&] { engine_->SetForceRelationalFallback(false); });
   ASSERT_TRUE(
       TryRunSql(engine_.get(), context_.get(), "ANALYZE big;").HasValue());
   const std::string sql =

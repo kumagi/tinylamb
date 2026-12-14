@@ -54,6 +54,9 @@ class IndexScanPlan final : public PlanBase {
   IndexScanPlan& operator=(IndexScanPlan&&) = delete;
   ~IndexScanPlan() override = default;
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kIndexScan;
+  }
   Executor EmitExecutor(TransactionContext& txn) const override;
 
   [[nodiscard]] const Table* ScanSource() const override { return &table_; }
@@ -71,10 +74,10 @@ class IndexScanPlan final : public PlanBase {
   // places it before every number. An index order on a DOUBLE key is only
   // reusable when the seek bounds prove NaN cannot be visited.
   [[nodiscard]] bool DoubleKeyOrderIsSound() const noexcept;
-  // Binary VARCHAR ORDER BY ranks synthetic ENUM spellings ("TESTENUM*") by
-  // EnumRank while memcomparable index keys store raw bytes. An index order on
-  // a non-CI, non-INTERVAL VARCHAR key is only reusable when the seek bounds
-  // exclude the ["TESTENUM", "TESTENUN") band.
+  // Binary VARCHAR ORDER BY ranks compliance ENUM spellings by EnumRank when
+  // compliance ENUM ordering is registered, while memcomparable index keys
+  // store raw bytes. When active, an index order on a non-CI, non-INTERVAL
+  // VARCHAR key is reusable only when seek bounds exclude that ENUM band.
   [[nodiscard]] bool VarCharKeyOrderIsSound(size_t expr_count) const noexcept;
 
   [[nodiscard]] size_t AccessRowCount() const override;

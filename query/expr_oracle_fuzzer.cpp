@@ -904,7 +904,66 @@ RowGenPred GenRowPred(std::mt19937& rng, int depth = 0,
   }
 }
 
+// Oracle 1: Null-Rejection Soundness Oracle shared by RunRowExprOracleIteration
+// and the lightweight non-SQL sweep coverage check.
+std::string EvaluateRowNullRejection(const Schema& schema,
+                                     const std::vector<Row>& rows,
+                                     const RowGenPred& pred,
+                                     RowExprOracleTrace* t) {
+  static const std::vector<std::pair<std::string, slot_t>> kCheckCols = {
+      {"i", 1}, {"f", 2}, {"b", 3}, {"s", 4}};
+  for (const auto& [col_name, col_idx] : kCheckCols) {
+    if (cascades::ExpressionRejectsNullsOnColumn(pred.expr, col_name)) {
+      t->null_reject_claimed = true;
+      t->null_reject_col = col_name;
+      // verified means at least one actual NULL row was evaluated; a column
+      // with no NULLs leaves the claim unverifiable, not proven.
+      bool checked_null_row = false;
+      for (const auto& r_idx : rows) {
+        if (r_idx[col_idx].IsNull()) {
+          checked_null_row = true;
+          StatusOr<Value> v = pred.expr->TryEvaluate(r_idx, schema);
+          if (v.HasValue() && !v.Value().IsNull() && v.Value().Truthy()) {
+            std::string report;
+            report += "[NULL-REJECT SOUNDNESS VIOLATION]\n";
+            report += "  Predicate claims to reject NULL on column '";
+            report += col_name;
+            report += "':\n  Expression SQL: ";
+            report += pred.sql;
+            report += "\n  Expression AST: ";
+            report += pred.expr->ToString();
+            report += "\n  Evaluated to TRUE on row where ";
+            report += col_name;
+            report += " is NULL:\n  Row:            ";
+            report += r_idx.ToString();
+            report += "\n";
+            t->failure =
+                "null-reject soundness violation on column " + col_name;
+            return report;
+          }
+        }
+      }
+      t->null_reject_verified = checked_null_row;
+    }
+  }
+  return {};
+}
+
 }  // namespace
+
+std::string VerifyRowNullRejectionForSeed(uint32_t seed,
+                                          const ExprGenConfig& config,
+                                          bool* null_reject_verified) {
+  std::mt19937 rng(seed);
+  const auto [schema, rows] = BuildRowFuzzDataset(rng);
+  const RowGenPred pred = GenRowPred(rng, 0, config);
+  RowExprOracleTrace t;
+  std::string report = EvaluateRowNullRejection(schema, rows, pred, &t);
+  if (null_reject_verified != nullptr) {
+    *null_reject_verified = t.null_reject_verified;
+  }
+  return report;
+}
 
 std::string RunRowExprOracleIteration(std::mt19937& rng, bool verbose,
                                       RowExprOracleTrace* trace,
@@ -918,44 +977,9 @@ std::string RunRowExprOracleIteration(std::mt19937& rng, bool verbose,
   t.predicate_ast = pred.expr->ToString();
   t.total_rows = rows.size();
 
-  std::string report;
-
-  // Oracle 1: Null-Rejection Soundness Oracle
-  static const std::vector<std::pair<std::string, slot_t>> kCheckCols = {
-      {"i", 1}, {"f", 2}, {"b", 3}, {"s", 4}};
-  for (const auto& [col_name, col_idx] : kCheckCols) {
-    if (cascades::ExpressionRejectsNullsOnColumn(pred.expr, col_name)) {
-      t.null_reject_claimed = true;
-      t.null_reject_col = col_name;
-      // verified means at least one actual NULL row was evaluated; a column
-      // with no NULLs leaves the claim unverifiable, not proven.
-      bool checked_null_row = false;
-      for (const auto& r_idx : rows) {
-        if (r_idx[col_idx].IsNull()) {
-          checked_null_row = true;
-          StatusOr<Value> v = pred.expr->TryEvaluate(r_idx, schema);
-          if (v.HasValue() && !v.Value().IsNull() && v.Value().Truthy()) {
-            report += "[NULL-REJECT SOUNDNESS VIOLATION]\n";
-            report += "  Predicate claims to reject NULL on column '";
-            report += col_name;
-            report += "':\n  Expression SQL: ";
-            report += pred.sql;
-            report += "\n  Expression AST: ";
-            report += pred.expr->ToString();
-            report += "\n  Evaluated to TRUE on row where ";
-            report += col_name;
-            report += " is NULL:\n  Row:            ";
-            report += r_idx.ToString();
-            report += "\n";
-            t.failure = "null-reject soundness violation on column " + col_name;
-            return report;
-          }
-        }
-      }
-      // verified means at least one actual NULL row was evaluated; a column
-      // with no NULLs leaves the claim unverifiable, not proven.
-      t.null_reject_verified = checked_null_row;
-    }
+  std::string report = EvaluateRowNullRejection(schema, rows, pred, &t);
+  if (!report.empty()) {
+    return report;
   }
 
   // Oracle 2: Rewrite 3-Valued Logic Equivalence Oracle

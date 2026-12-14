@@ -38,6 +38,7 @@
 #include "expression/function_call_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "query/statement.hpp"
+#include "transaction/transaction.hpp"
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/row.hpp"
@@ -348,6 +349,9 @@ StatusOr<ColumnarTopNResult> TryColumnarBoundedTopN(
   size_t seq = 0;
 
   for (size_t ci = 0; ci < src_table.chunks.size(); ++ci) {
+    if ((ci & 15U) == 0U) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    }
     const auto& ch = src_table.chunks[ci];
     if (ch.rows == 0) {
       continue;
@@ -521,7 +525,7 @@ StatusOr<ColumnarTopNResult> TryColumnarBoundedTopN(
       break;
     }
   }
-  out_table->AppendChunk(std::move(dst_chunk));
+  RETURN_IF_FAIL(out_table->TryAppendChunkStatus(std::move(dst_chunk)));
   return std::optional<
       std::pair<std::shared_ptr<relational_detail::ColumnarTable>, bool>>(
       std::pair{std::move(out_table), all_uniform});
@@ -596,7 +600,18 @@ StatusOr<Relation> DistinctOf(Relation input,
     distinct.schema = input.schema;
     CopyExecutionStats(&distinct, input);
     RETURN_IF_FAIL(input.FinishSpill());
+    Status distinct_status = Status::kSuccess;
+    size_t steps = 0;
     RETURN_IF_FAIL(input.ForEachRow([&](const Row& row) {
+      if (distinct_status != Status::kSuccess) {
+        return;
+      }
+      if ((steps++ & 4095U) == 0U) {
+        distinct_status = Transaction::CheckThreadStatementTimeout();
+        if (distinct_status != Status::kSuccess) {
+          return;
+        }
+      }
       // Canonicalize the emitted row so a representative value is chosen
       // consistently (NaN -> quiet NaN, -0.0 -> +0.0), matching GoogleSQL.
       Row canonical = row;
@@ -607,6 +622,7 @@ StatusOr<Relation> DistinctOf(Relation input,
         distinct.AddRow(std::move(canonical));
       }
     }));
+    RETURN_IF_FAIL(distinct_status);
     RETURN_IF_FAIL(distinct.FinishSpill());
     return distinct;
   }
@@ -616,7 +632,17 @@ StatusOr<Relation> DistinctOf(Relation input,
   CopyExecutionStats(&distinct, input);
   RETURN_IF_FAIL(input.FinishSpill());
   Status distinct_error{Status::kSuccess};
+  size_t steps = 0;
   Status iterated = input.ForEachRow([&](const Row& row) {
+    if (distinct_error != Status::kSuccess) {
+      return;
+    }
+    if ((steps++ & 4095U) == 0U) {
+      distinct_error = Transaction::CheckThreadStatementTimeout();
+      if (distinct_error != Status::kSuccess) {
+        return;
+      }
+    }
     std::vector<Value> current_keys;
     current_keys.reserve(distinct_on.size());
     for (const auto& expr : distinct_on) {
@@ -731,9 +757,7 @@ StatusOr<bool> TryDistinctOnOrderedWinners(TransactionContext& context,
                                            const SelectStatement& statement,
                                            Relation* output, const Scope* outer,
                                            const CteMap& ctes) {
-  const char* disable_env =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_DISTINCT_ON_TOP1");
-  if (disable_env != nullptr && disable_env[0] == '1') {
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_DISTINCT_ON_TOP1")) {
     return false;
   }
   if (output == nullptr || statement.OrderBy().empty() ||
@@ -979,6 +1003,9 @@ Status ApplyOrderBy(TransactionContext& context,
     std::vector<size_t> winner_indices;
     winner_indices.reserve(output->rows.size());
     for (size_t ri = 0; ri < output->rows.size(); ++ri) {
+      if ((ri & 4095U) == 0U) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       const Row& row = output->rows[ri];
       Scope scope{.row = &row, .schema = &output->schema, .outer = outer};
       for (size_t k = 0; k < key_expressions.size(); ++k) {
@@ -1144,8 +1171,7 @@ Status ApplyOrderBy(TransactionContext& context,
           if (v.type == ValueType::kVarChar && !v.IsCaseInsensitive() &&
               !v.IsInterval()) {
             const std::string_view sv = v.value.varchar_value;
-            if (sv.size() >= 9 && sv.size() <= 18 && sv.starts_with("TESTENUM"))
-                [[unlikely]] {
+            if (MayBeComplianceEnumSpelling(sv)) [[unlikely]] {
               bail_out = true;
               *all_exact = false;
               return 1ULL << 63;
@@ -1206,8 +1232,7 @@ Status ApplyOrderBy(TransactionContext& context,
           if (v.type == ValueType::kVarChar && !v.IsCaseInsensitive() &&
               !v.IsInterval()) {
             const std::string_view sv = v.value.varchar_value;
-            if (sv.size() >= 9 && sv.size() <= 18 && sv.starts_with("TESTENUM"))
-                [[unlikely]] {
+            if (MayBeComplianceEnumSpelling(sv)) [[unlikely]] {
               bail_out = true;
               *all_exact = false;
               return 1U << 31;
@@ -1292,8 +1317,8 @@ Status ApplyOrderBy(TransactionContext& context,
                 entries.begin(),
                 entries.begin() + static_cast<std::ptrdiff_t>(keep),
                 entries.end(), entry_precedes);
-          } else if (::tinylamb::platform::GetEnv(
-                         "TINYLAMB_DISABLE_RADIX_SORT") == nullptr &&
+          } else if (!::tinylamb::platform::EnvTruthy(
+                         "TINYLAMB_DISABLE_RADIX_SORT") &&
                      n >= 1024 && exact0) {
             // Lean proof:
             // lean/TinylambOpt/ResearchProofs/StableRadix.lean
@@ -1438,9 +1463,11 @@ StatusOr<Relation> LimitedRows(const SelectStatement& statement,
         if (begin == 0 && count >= total) {
           return std::move(input);
         }
-        limited.SetColumnarTable(relational_detail::SliceColumnarTable(
-                                     *input.columnar, begin, count),
-                                 input.uniform_cell_types);
+        ASSIGN_OR_RETURN(std::shared_ptr<relational_detail::ColumnarTable>,
+                         sliced,
+                         relational_detail::TrySliceColumnarTable(
+                             *input.columnar, begin, count));
+        limited.SetColumnarTable(std::move(sliced), input.uniform_cell_types);
         return limited;
       }
       if (input.HasSharedRowsOnly()) {

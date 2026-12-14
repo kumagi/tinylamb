@@ -17,6 +17,7 @@
 #ifndef TINYLAMB_PLAN_HPP
 #define TINYLAMB_PLAN_HPP
 
+#include <cstdint>
 #include <iosfwd>
 #include <memory>
 #include <optional>
@@ -48,6 +49,44 @@ struct PlanExplainInfo {
   std::string fallback_reason{};
 };
 
+enum class PlanKind : uint8_t {
+  kOther = 0,
+  kFullScan,
+  kIndexScan,
+  kIndexOnlyScan,
+  kIndexSkipScan,
+  kBitmapScan,
+  kMultiIndexCoveringScan,
+  kMinMaxIndex,
+  kValues,
+  kDummyScan,
+  kEmpty,
+  kSelection,
+  kProjection,
+  kRelationRename,
+  kLimit,
+  kSort,
+  kIncrementalSort,
+  kTopN,
+  kDistinct,
+  kSortDistinct,
+  kSkipScanDistinct,
+  kAggregation,
+  kWindow,
+  kProduct,
+  kMergeJoin,
+  kBandJoin,
+  kZigZagJoin,
+  kLateMaterializationJoin,
+  kSetOperation,
+  kSample,
+  kUnnest,
+  kApply,
+  kRecursiveCte,
+  kRelational,
+  kGroupBy,
+};
+
 class PlanBase {
  public:
   PlanBase() = default;
@@ -56,6 +95,10 @@ class PlanBase {
   PlanBase(PlanBase&&) = delete;
   PlanBase& operator=(PlanBase&&) = delete;
   virtual ~PlanBase() = default;
+
+  [[nodiscard]] virtual PlanKind NodeKind() const noexcept {
+    return PlanKind::kOther;
+  }
 
   virtual Executor EmitExecutor(TransactionContext& txn) const = 0;
 

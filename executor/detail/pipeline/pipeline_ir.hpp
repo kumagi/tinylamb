@@ -313,6 +313,12 @@ class PipelineSink {
     return std::nullopt;
   }
   virtual void SetPlannedMemoryBudget(size_t bytes) noexcept { (void)bytes; }
+  // Preferred minimum memory budget per parallel worker before
+  // ExecuteBlockingStage scales DOP down so workers do not thrash tiny I/O or
+  // hash buffers.
+  [[nodiscard]] virtual size_t MinWorkerBudgetBytes() const noexcept {
+    return size_t{64} << 10;
+  }
   [[nodiscard]] virtual std::string Describe() const = 0;
   virtual void DumpExplain(std::ostream& out, int indent) const {
     out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')

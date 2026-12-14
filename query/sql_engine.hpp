@@ -111,6 +111,16 @@ class SqlEngine {
 
   StatusOr<QueryResult> Execute(TransactionContext& ctx, std::string_view sql);
   StatusOr<Executor> Prepare(TransactionContext& ctx, std::string_view sql);
+  // Parameterized SQL entrypoints using 1-based `$1..$N` placeholders mapped
+  // to 0-based `parameters[i]`. Accepts `Value()` (`ValueType::kNull`) for
+  // untyped `$N` probes and reuses cached template/compiled-plan slots on
+  // repeat invocations without re-formatting SQL literals.
+  StatusOr<Executor> PrepareParameterized(
+      TransactionContext& ctx, std::string_view sql_with_dollar_params,
+      const std::vector<Value>& parameters);
+  StatusOr<QueryResult> ExecuteParameterized(
+      TransactionContext& ctx, std::string_view sql_with_dollar_params,
+      const std::vector<Value>& parameters);
   // Per-worker count of SqlEngine::Execute ingress calls, used by benchmark
   // integrity gates. Direct Prepare calls are planning operations and are not
   // included. The count advances before parsing/preparing, so exceptions do
@@ -190,6 +200,15 @@ class SqlEngine {
   [[nodiscard]] bool BypassTemplateCache() const {
     return bypass_template_cache_;
   }
+  void SetCapturePipelineExplain(bool enabled) noexcept {
+    capture_pipeline_explain_ = enabled;
+  }
+  [[nodiscard]] bool CapturePipelineExplain() const noexcept {
+    return capture_pipeline_explain_;
+  }
+  static void ClearTemplateCacheForTest();
+  [[nodiscard]] static size_t TemplateCacheBytesForTest();
+  [[nodiscard]] static size_t TemplateCacheCountForTest();
   // SELECT ... FOR UPDATE lock acquisition policy.  GoogleSQL has no
   // NOWAIT/SKIP LOCKED grammar (the frontend's parser stops at FOR UPDATE), so
   // the policy is an embedder knob rather than SQL syntax:
@@ -252,6 +271,10 @@ class SqlEngine {
       TransactionContext& ctx, std::string_view sql,
       const ExplainRequest& explain, std::unique_ptr<Statement> statement,
       std::chrono::steady_clock::time_point planning_start);
+  Status ExplainDmlPlanOnly(TransactionContext& ctx, const Statement& statement,
+                            std::string* plan_text,
+                            bool* has_pipeline = nullptr,
+                            std::string* pipeline_text = nullptr);
 
   // Query planning orchestration for SELECT queries (in query/sql_engine.cpp)
   StatusOr<Executor> ExecuteSelect(TransactionContext& ctx,
@@ -360,8 +383,10 @@ class SqlEngine {
   // nested DDL validators such as CREATE VIEW / CREATE MATERIALIZED VIEW),
   // the outer statement's shared transaction deadline is preserved rather than
   // reset.
-  StatusOr<Executor> PrepareImpl(TransactionContext& ctx, std::string_view sql,
-                                 bool begin_timer);
+  struct PrecomputedTemplateArg;
+  StatusOr<Executor> PrepareImpl(
+      TransactionContext& ctx, std::string_view sql, bool begin_timer,
+      const PrecomputedTemplateArg* precomputed_template = nullptr);
 
   // Re-registers persisted view definitions into the session ViewRegistry
   // when the catalog's schema epoch or session scope moved (CREATE/DROP VIEW
@@ -435,6 +460,7 @@ class SqlEngine {
   bool force_relational_fallback_{false};
   bool force_cascades_grouped_route_{false};
   bool bypass_template_cache_{false};
+  bool capture_pipeline_explain_{false};
   ForUpdateWaitMode for_update_wait_mode_{ForUpdateWaitMode::kWait};
   std::vector<SharedGroupingCore> shared_grouping_cores_;
 

@@ -183,11 +183,26 @@ void ParallelMergeJoin::ComputeSteeringPartitions() {
   size_t prev_r = 0;
 
   for (size_t p = 1; p < num_partitions; ++p) {
+    if (const Status ts = Transaction::CheckThreadStatementTimeout();
+        ts != Status::kSuccess) {
+      RecordResidualError(ts);
+      partitions_.clear();
+      return;
+    }
     size_t target_l = (left_n * p) / num_partitions;
     // Advance target_l past equal-key cluster boundary
+    size_t cluster_iter = 0;
     while (target_l < left_n &&
            CompareKeys(left_rows_[target_l].first, left_cols_,
                        left_rows_[target_l - 1].first, left_cols_) == 0) {
+      if ((cluster_iter++ & 4095U) == 0) {
+        if (const Status ts = Transaction::CheckThreadStatementTimeout();
+            ts != Status::kSuccess) {
+          RecordResidualError(ts);
+          partitions_.clear();
+          return;
+        }
+      }
       ++target_l;
     }
     if (target_l >= left_n) {
@@ -262,8 +277,16 @@ void ParallelMergeJoin::ExecuteParallelMerge() {
 
     size_t l = range.left_start;
     size_t r = range.right_start;
+    size_t merge_iter = 0;
 
     while (l < range.left_end && r < range.right_end) {
+      if ((merge_iter++ & 4095U) == 0) {
+        if (const Status ts = Transaction::CheckThreadStatementTimeout();
+            ts != Status::kSuccess) {
+          RecordResidualError(ts);
+          return;
+        }
+      }
       if (KeyCannotMatch(left_rows_[l].first, left_cols_)) {
         if (kind_ == JoinKind::kAnti) {
           out.emplace_back(left_rows_[l].first, left_rows_[l].second);
@@ -315,8 +338,16 @@ void ParallelMergeJoin::ExecuteParallelMerge() {
 
         std::vector<char> matched_left(l_end - l, 0);
         std::vector<char> matched_right(r_end - r, 0);
+        size_t pair_iter = 0;
         for (size_t li = l; li < l_end; ++li) {
           for (size_t ri = r; ri < r_end; ++ri) {
+            if ((pair_iter++ & 4095U) == 0) {
+              if (const Status ts = Transaction::CheckThreadStatementTimeout();
+                  ts != Status::kSuccess) {
+                RecordResidualError(ts);
+                return;
+              }
+            }
             if (!PairPasses(left_rows_[li].first, right_rows_[ri].first)) {
               continue;
             }
@@ -382,7 +413,15 @@ void ParallelMergeJoin::ExecuteParallelMerge() {
     }
 
     // Trailing left rows
+    size_t tail_iter = 0;
     while (l < range.left_end) {
+      if ((tail_iter++ & 4095U) == 0) {
+        if (const Status ts = Transaction::CheckThreadStatementTimeout();
+            ts != Status::kSuccess) {
+          RecordResidualError(ts);
+          return;
+        }
+      }
       if (kind_ == JoinKind::kAnti) {
         out.emplace_back(left_rows_[l].first, left_rows_[l].second);
       } else if (pads_left) {
@@ -392,6 +431,13 @@ void ParallelMergeJoin::ExecuteParallelMerge() {
     }
     // Trailing right rows (RIGHT/FULL outer keep unmatched right rows).
     while (r < range.right_end) {
+      if ((tail_iter++ & 4095U) == 0) {
+        if (const Status ts = Transaction::CheckThreadStatementTimeout();
+            ts != Status::kSuccess) {
+          RecordResidualError(ts);
+          return;
+        }
+      }
       if (pads_right) {
         emit_padded_right(r);
       }
@@ -431,19 +477,31 @@ void ParallelMergeJoin::ExecuteParallelMerge() {
     total_out += out.size();
   }
   output_.reserve(total_out);
+  size_t collect_iter = 0;
   for (auto& out : part_outputs) {
     for (auto& item : out) {
+      if ((collect_iter++ & 4095U) == 0) {
+        if (const Status ts = Transaction::CheckThreadStatementTimeout();
+            ts != Status::kSuccess) {
+          decltype(output_){}.swap(output_);
+          charge_.ReleaseAll();
+          FailWith(ts);
+          return;
+        }
+      }
+      const size_t row_bytes =
+          EstimateRowBytes(item.first) + sizeof(std::pair<Row, RowPosition>);
+      if (!charge_.TryAdd(row_bytes)) {
+        decltype(output_){}.swap(output_);
+        charge_.ReleaseAll();
+        FailWith(StatusError(
+            StatusCode::kMemoryLimitExceeded,
+            "ParallelMergeJoin output exceeds query memory budget"));
+        return;
+      }
       output_.push_back(std::move(item));
     }
   }
-
-  // Row is just a vector shell; charge the VARCHAR/ARRAY payloads too (as
-  // HashJoin / BatchNestedLoopJoin do) so OOC spill decisions see real RSS.
-  size_t bytes = output_.size() * sizeof(std::pair<Row, RowPosition>);
-  for (const auto& item : output_) {
-    bytes += EstimateRowBytes(item.first);
-  }
-  charge_.Add(bytes);
 }
 
 void ParallelMergeJoin::EnsureMaterialized() {
@@ -612,6 +670,14 @@ size_t ParallelMergeJoin::NextBatch(DataChunk* destination, size_t max_rows) {
   }
   const size_t count = std::min(max_rows, output_.size() - output_offset_);
   for (size_t i = 0; i < count; ++i) {
+    if ((i & 4095U) == 0) {
+      if (const Status ts = Transaction::CheckThreadStatementTimeout();
+          ts != Status::kSuccess) {
+        destination->Reset();
+        FailWith(ts);
+        return 0;
+      }
+    }
     destination->Append(output_[output_offset_ + i].first,
                         output_[output_offset_ + i].second);
   }

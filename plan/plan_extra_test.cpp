@@ -629,6 +629,8 @@ TEST(PlanExtraTest, UnnestAndRecursiveCtePlanForwardParamsAndSchemas) {
       explicit_unnest.InstallParameterSlots({Value(9)}, &cursor, &slots));
   EXPECT_EQ(slots.size(), 1U);
   EXPECT_EQ(explicit_unnest.Alias(), "arr");
+  EXPECT_EQ(explicit_unnest.OffsetAlias(), "pos");
+  EXPECT_EQ(explicit_unnest.UnnestExpr().get(), param_expr.get());
   EXPECT_EQ(explicit_unnest.Child().get(), child.get());
   EXPECT_EQ(explicit_unnest.UnnestSection().ColumnCount(), 1U);
   EXPECT_EQ(explicit_unnest.GetSchema().ColumnCount(), 2U);
@@ -709,6 +711,10 @@ TEST(PlanExtraTest, MinMaxSampleApplyAndSortAccessorsCoverage) {
   res_spec.weight_alias = "w";
   res_spec.with_weight = true;
   SamplePlan res_sample(child, res_spec);
+  EXPECT_EQ(res_sample.Child().get(), child.get());
+  EXPECT_EQ(res_sample.Spec().method, TableSampleMethod::kReservoir);
+  EXPECT_EQ(res_sample.Spec().weight_alias, "w");
+  EXPECT_TRUE(res_sample.Spec().with_weight);
   EXPECT_EQ(res_sample.ScanSource(), nullptr);
   EXPECT_EQ(res_sample.AccessRowCount(), 0U);
   EXPECT_EQ(res_sample.OrderCollation(), Collation::kNone);

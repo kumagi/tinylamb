@@ -189,7 +189,7 @@ TEST_F(RelationalRegressionTest,
     EXPECT_EQ(RelationalRun(*rs_, sql),
               std::vector<Row>(
                   {Row({Value(expected_count), Value(expected_matched)})}));
-    const auto profile = ExplainAnalyze(*rs_, sql);
+    const auto profile = ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
     const std::string field = "scan_output_rows=";
     const auto position = profile.find(field);
     ASSERT_NE(position, std::string::npos) << profile;
@@ -276,7 +276,8 @@ TEST_F(RelationalRegressionTest, RelativeDimensionPreloadKeepsDeferredFact) {
     ScopedQueryParallelismBudget budget(&active, workers);
     EXPECT_EQ(RelationalRun(*rs_, sql), expected);
     EXPECT_EQ(RelationalRun(*rs_, wide_sql), wide_expected());
-    const auto profile = ExplainAnalyze(*rs_, wide_sql);
+    const auto profile =
+        ExplainAnalyze(*rs_, wide_sql, /*force_relational=*/true);
     const std::string field = "scan_rows=";
     const auto position = profile.find(field);
     ASSERT_NE(position, std::string::npos) << profile;

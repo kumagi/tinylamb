@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/dynamic_flat_filter.hpp"
 #include "common/platform/process.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/build_input_internal.hpp"
@@ -22,6 +23,7 @@
 #include "executor/detail/scan_filter.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
+#include "transaction/transaction.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/schema.hpp"
@@ -154,7 +156,7 @@ StatusOr<RelationalRptTransferResult> RunRelationalRptTransfer(
   result.reused_relations.resize(n);
 
   if (n < 2 || outer != nullptr ||
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RPT") != nullptr ||
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_RPT") ||
       StatementContainsVolatileFunction(statement)) {
     return result;
   }
@@ -297,8 +299,7 @@ StatusOr<RelationalRptTransferResult> RunRelationalRptTransfer(
 
   // 3. Solve Forward (bottom-up) + Backward (top-down) transfer plan.
   RptGraphSolveOptions solve_opts;
-  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RPT_BACKWARD") !=
-      nullptr) {
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_RPT_BACKWARD")) {
     solve_opts.enable_backward = false;
   }
   const RptGraphSolveResult solved =
@@ -332,6 +333,7 @@ StatusOr<RelationalRptTransferResult> RunRelationalRptTransfer(
 
   // 4. Execute each solved edge in topological order.
   for (size_t ei = 0; ei < solved.edges.size(); ++ei) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     const RptSolvedEdge& edge = solved.edges[ei];
     const size_t src = edge.src_node;
     const size_t dst = edge.dst_node;
@@ -476,8 +478,7 @@ StatusOr<RelationalRptTransferResult> RunRelationalRptTransfer(
             static_cast<slot_t>(std::distance(src_proj_ptr->begin(), pit));
       }
       RuntimeFilterBuilder builder(RuntimeFilterBuilder::kMaxJoinTrackedKeys);
-      if (::tinylamb::platform::GetEnv(
-              "TINYLAMB_DISABLE_DYNAMIC_FLAT_FILTER") == nullptr) {
+      if (IsDynamicFlatFilterEnabled()) {
         builder.EnableDynamicFlatOnOverflow(true);
       }
       builder.Reserve(src_rows);
@@ -491,8 +492,7 @@ StatusOr<RelationalRptTransferResult> RunRelationalRptTransfer(
         return result;
       }
       if (!group->empty()) {
-        if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RPT_DYNAMIC") ==
-            nullptr) {
+        if (!::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_RPT_DYNAMIC")) {
           group->EnableDynamicBypass();
         }
         result.filters_per_source[dst].push_back(RelationalRptFilter{

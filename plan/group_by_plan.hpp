@@ -46,6 +46,9 @@ class GroupByPlan final : public PlanBase {
   GroupByPlan& operator=(GroupByPlan&&) = delete;
   ~GroupByPlan() override = default;
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kGroupBy;
+  }
   Executor EmitExecutor(TransactionContext& context) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override {
     return child_->ContainsParameterSlots();

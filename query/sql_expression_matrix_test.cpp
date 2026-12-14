@@ -213,6 +213,21 @@ TEST_F(SqlExpressionMatrixTest, PinnedScalarTable) {
       {"SELECT NULL < DATE '2026-01-02'", "NULL"},
       {"SELECT DATE '2026-01-02' < NULL", "NULL"},
       {"SELECT DATE '2026-01-02' < DATE '2026-01-02'", "0"},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.sql);
+    const auto rows = RunSql(engine_.get(), context_.get(), c.sql);
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(Repr(rows[0][0]), c.expected);
+  }
+}
+
+TEST_F(SqlExpressionMatrixTest, PinnedScalarTableOrderedAndStringConcat) {
+  struct Case {
+    const char* sql;
+    const char* expected;
+  };
+  const std::vector<Case> cases = {
       {"SELECT 1 <= 1", "1"},
       {"SELECT 1 <= 1.5", "1"},
       {"SELECT 1 <= true", "1"},
@@ -374,6 +389,21 @@ TEST_F(SqlExpressionMatrixTest, PinnedScalarTable) {
       {"SELECT ARRAY_CONCAT([1, 2], [3])", "ARRAY<INT64>[1, 2, 3]"},
       {"SELECT ARRAY_FIRST([7, 8])", "7"},
       {"SELECT SPLIT_SUBSTR('a,b,c', ',', 2, 1)", R"sql("b")sql"},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.sql);
+    const auto rows = RunSql(engine_.get(), context_.get(), c.sql);
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(Repr(rows[0][0]), c.expected);
+  }
+}
+
+TEST_F(SqlExpressionMatrixTest, PinnedScalarTableStructJsonCastsAndTemporal) {
+  struct Case {
+    const char* sql;
+    const char* expected;
+  };
+  const std::vector<Case> cases = {
       // Field access keeps the field's type (INT64), not its JSON text.
       {"SELECT STRUCT(1 AS a, 'x' AS b).a", "1"},
       {"SELECT STRUCT(1 AS a, 'x' AS b).b", R"sql("x")sql"},

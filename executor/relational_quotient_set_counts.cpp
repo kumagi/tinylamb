@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/hash.hpp"
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
@@ -51,6 +52,7 @@
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "table/tlcs_file.hpp"
+#include "transaction/transaction.hpp"
 #include "type/column.hpp"
 #include "type/type.hpp"
 #include "type/value.hpp"
@@ -625,10 +627,7 @@ StatusOr<std::optional<Relation>> TryExecuteQuotientGidDistinctSetOpCount(
             h ^= ch;
             h *= 1099511628211ULL;
           }
-          h ^= h >> 33U;
-          h *= 0xff51afd7ed558ccdULL;
-          h ^= h >> 33U;
-          return h;
+          return Fmix64(h);
         };
         for (const ColumnarChunk& ch : dim_rel.columnar->chunks) {
           const ColumnarColumn& pkc = ch.columns[0];
@@ -710,7 +709,11 @@ StatusOr<std::optional<Relation>> TryExecuteQuotientGidDistinctSetOpCount(
     if (max_pk >= 0) {
       pk_to_gid.assign(static_cast<size_t>(max_pk) + 1, 0);
       std::vector<Value> key_vals(uniq_dim_slots.size());
+      size_t dim_i = 0;
       for (const Row& row : dim_rel.InMemoryRows()) {
+        if ((dim_i++ & 4095U) == 0U) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        }
         const auto pk = static_cast<size_t>(row[0].value.int_value);
         if (pk_to_gid[pk] != 0) {
           return std::optional<Relation>{};
@@ -733,10 +736,8 @@ StatusOr<std::optional<Relation>> TryExecuteQuotientGidDistinctSetOpCount(
 
   struct WidePairHash {
     size_t operator()(const std::pair<uint32_t, int64_t>& p) const noexcept {
-      uint64_t x = (static_cast<uint64_t>(p.first) * 0x9e3779b97f4a7c15ULL) ^
-                   static_cast<uint64_t>(p.second);
-      x = (x ^ (x >> 30U)) * 0xbf58476d1ce4e5b9ULL;
-      return static_cast<size_t>(x ^ (x >> 31U));
+      return static_cast<size_t>(HashCombine64(
+          static_cast<uint64_t>(p.first), static_cast<uint64_t>(p.second)));
     }
   };
   struct QuotientSet {
@@ -775,11 +776,9 @@ StatusOr<std::optional<Relation>> TryExecuteQuotientGidDistinctSetOpCount(
         continue;
       }
       SelectSource cp = br.Sources()[si];
+      cp.join_condition = Expression{};
       if (new_sources.empty()) {
         cp.join_type = JoinType::kInner;
-        cp.join_condition = Expression{};
-      } else {
-        cp.join_condition = Expression{};
       }
       new_sources.push_back(std::move(cp));
     }
@@ -868,9 +867,9 @@ StatusOr<std::optional<Relation>> TryExecuteQuotientGidDistinctSetOpCount(
       if (!shared_other_pos.has_value() || other_null) {
         const auto g = static_cast<int64_t>(gid);
         if (except_target != nullptr) {
-          if (const uint8_t* v = except_target->null_other_gids.Find(g);
+          if (uint8_t* v = except_target->null_other_gids.FindMutable(g);
               v != nullptr) {
-            *const_cast<uint8_t*>(v) = 0;
+            *v = 0;
           }
           return;
         }
@@ -889,9 +888,9 @@ StatusOr<std::optional<Relation>> TryExecuteQuotientGidDistinctSetOpCount(
             static_cast<int64_t>((static_cast<uint64_t>(gid) << 32U) |
                                  static_cast<uint64_t>(u_other));
         if (except_target != nullptr) {
-          if (const uint8_t* v = except_target->packed_i32.Find(packed);
+          if (uint8_t* v = except_target->packed_i32.FindMutable(packed);
               v != nullptr) {
-            *const_cast<uint8_t*>(v) = 0;
+            *v = 0;
           }
           return;
         }
@@ -915,6 +914,7 @@ StatusOr<std::optional<Relation>> TryExecuteQuotientGidDistinctSetOpCount(
 
     if (rel.columnar != nullptr) {
       for (const ColumnarChunk& ch : rel.columnar->chunks) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
         if (fk_slot >= ch.columns.size() ||
             (shared_other_pos.has_value() && other_slot >= ch.columns.size())) {
           return std::optional<QuotientSet>{};
@@ -949,7 +949,11 @@ StatusOr<std::optional<Relation>> TryExecuteQuotientGidDistinctSetOpCount(
         }
       }
     } else {
+      size_t row_i = 0;
       for (const Row& row : rel.InMemoryRows()) {
+        if ((row_i++ & 4095U) == 0U) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        }
         if (fk_slot >= row.Size() || row[fk_slot].IsNull()) {
           continue;
         }
@@ -1093,18 +1097,14 @@ StatusOr<std::optional<Relation>> TryExecuteQuotientGidDistinctSetOpCount(
         return std::optional<Relation>{};
       }
     }
-    size_t live = acc.wide_pairs.size();
-    acc.packed_i32.ForEach([&](int64_t, uint8_t v) {
-      if (v != 0) {
-        ++live;
-      }
-    });
-    acc.null_other_gids.ForEach([&](int64_t, uint8_t v) {
-      if (v != 0) {
-        ++live;
-      }
-    });
-    total = static_cast<int64_t>(live);
+    auto count_live = [](auto& m) {
+      size_t c = 0;
+      m.ForEach([&](int64_t, uint8_t v) { c += v != 0 ? 1U : 0U; });
+      return c;
+    };
+    total = static_cast<int64_t>(acc.wide_pairs.size() +
+                                 count_live(acc.packed_i32) +
+                                 count_live(acc.null_other_gids));
   } else {
     ASSIGN_OR_RETURN(std::optional<QuotientSet>, first_qs, eval_branch(0));
     if (!first_qs.has_value()) {

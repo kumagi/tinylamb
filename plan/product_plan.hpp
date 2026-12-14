@@ -25,10 +25,9 @@
 
 namespace tinylamb {
 
-// Physical join configuration types owned by the executor layer
-// (executor/hash_join_mode.hpp, executor/join_kind.hpp). The plan layer only
-// carries their values opaquely; the relational factory translates them when
-// emitting executors.
+// Physical join configuration types (`executor/hash_join_mode.hpp`,
+// `common/join_kind.hpp`). The plan layer carries their values opaquely; the
+// relational factory translates them when emitting executors.
 enum class HashJoinMode : uint8_t;
 enum class JoinKind : uint8_t;
 
@@ -127,6 +126,9 @@ class ProductPlan final : public PlanBase {
   ProductPlan& operator=(ProductPlan&&) = delete;
   ~ProductPlan() override = default;
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kProduct;
+  }
   Executor EmitExecutor(TransactionContext& ctx) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override;
   bool InstallParameterSlots(const std::vector<Value>& parameters,
@@ -199,6 +201,8 @@ class ProductPlan final : public PlanBase {
   [[nodiscard]] bool DynamicFilterBuildsLeft() const {
     return dynamic_filter_build_left_;
   }
+  [[nodiscard]] bool HasExplicitBuildSide() const noexcept;
+  [[nodiscard]] bool BuildLeft() const noexcept;
   // ---- Hash semi reduction --------------------------------------------------
   // Marks this semi/anti hash join as one whose BUILD side may be shrunk before
   // it is hashed (Phase 2 "Hash Semi Reduction"). A semi/anti join emits only

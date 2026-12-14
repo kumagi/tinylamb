@@ -1037,12 +1037,10 @@ std::vector<std::string> RuleSet::Names() const {
 
 std::string PhysicalProperties::Key() const {
   std::string key = require_row_position ? "rowpos:1" : "rowpos:0";
-  // A key holds the rowpos/wait prefix, every ordering field and all the
-  // trailing properties, not just one character per ordering column. Reserve
-  // enough for the common case so the hot group x property path does not
-  // reallocate on each append.
-  key.reserve(64 + (ordering.size() * 32) + (partition_by.size() * 32) +
-              (bloom_filter_keys.size() * 32) + collation.size());
+  // A key holds the rowpos/wait prefix, every ordering field and trailing
+  // properties. Reserve enough for the common case so the hot group x property
+  // path does not reallocate on each append.
+  key.reserve(64 + (ordering.size() * 32) + collation.size());
   // Names are quoted identifiers and may legally contain the delimiters used
   // below. Escape them so ("a|b", "c") cannot share a key with ("a", "b|c").
   const auto append_name = [&](std::string_view name) {
@@ -1075,49 +1073,14 @@ std::string PhysicalProperties::Key() const {
       key.push_back('?');
     }
   }
-  if (!partition_by.empty()) {
-    key.append("|p:");
-    for (size_t i = 0; i < partition_by.size(); ++i) {
-      if (i > 0) {
-        key.push_back(',');
-      }
-      append_column(partition_by[i]);
-    }
-  }
   if (!collation.empty()) {
     key.append("|col:");
     append_name(collation);
-  }
-  if (!bloom_filter_keys.empty()) {
-    key.append("|bf:");
-    for (size_t i = 0; i < bloom_filter_keys.size(); ++i) {
-      if (i > 0) {
-        key.push_back(',');
-      }
-      append_column(bloom_filter_keys[i]);
-    }
-  }
-  // NOTE: this key order is NOT the FormatPhysicalProperties (EXPLAIN) order:
-  // Key() puts the column list first and emits uniq before mult/lim/am/dist,
-  // while EXPLAIN puts limit/access_method/distribution/distinct before
-  // unique and collation before join_multiplicity. Keep each format stable on
-  // its own; do not assume a key and its EXPLAIN rendering are interchangeable.
-  // Keys are process-local memo cache keys (never persisted or used as a
-  // cross-process golden value), so the uniq prefix is safe to reorder with
-  // the rest of the trailing property block.
-  if (is_unique) {
-    key.append("|uniq:1");
-  }
-  if (join_multiplicity != JoinMultiplicity::kUnknown) {
-    key.append("|mult:");
-    AppendInteger(key, static_cast<int>(join_multiplicity));
   }
   key.append("|lim:");
   AppendInteger(key, limit_hint);
   key.append("|am:");
   AppendInteger(key, static_cast<int>(access_method));
-  key.append("|dist:");
-  AppendInteger(key, static_cast<int>(distribution));
   key.append("|distinct:");
   key.push_back(distinct ? '1' : '0');
   return key;
@@ -1351,8 +1314,6 @@ namespace {
 std::string FormatPhysicalProperties(const PhysicalProperties& properties) {
   std::string out;
   out.reserve(256 + (properties.ordering.size() * 32) +
-              (properties.partition_by.size() * 24) +
-              (properties.bloom_filter_keys.size() * 24) +
               properties.collation.size());
   out.append("row_position=");
   out.append(properties.require_row_position ? "true" : "false");
@@ -1382,39 +1343,11 @@ std::string FormatPhysicalProperties(const PhysicalProperties& properties) {
   }
   out.append(", access_method=");
   AppendInteger(out, static_cast<int>(properties.access_method));
-  out.append(", distribution=");
-  AppendInteger(out, static_cast<int>(properties.distribution));
   out.append(", distinct=");
   out.append(properties.distinct ? "true" : "false");
-  out.append(", unique=");
-  out.append(properties.is_unique ? "true" : "false");
   if (!properties.collation.empty()) {
     out.append(", collation=");
     out.append(properties.collation);
-  }
-  if (properties.join_multiplicity != JoinMultiplicity::kUnknown) {
-    out.append(", join_multiplicity=");
-    AppendInteger(out, static_cast<int>(properties.join_multiplicity));
-  }
-  if (!properties.partition_by.empty()) {
-    out.append(", partition_by=[");
-    for (size_t i = 0; i < properties.partition_by.size(); ++i) {
-      if (i > 0) {
-        out.push_back(',');
-      }
-      out.append(properties.partition_by[i].ToString());
-    }
-    out.push_back(']');
-  }
-  if (!properties.bloom_filter_keys.empty()) {
-    out.append(", bloom_filter_keys=[");
-    for (size_t i = 0; i < properties.bloom_filter_keys.size(); ++i) {
-      if (i > 0) {
-        out.push_back(',');
-      }
-      out.append(properties.bloom_filter_keys[i].ToString());
-    }
-    out.push_back(']');
   }
   return out;
 }
@@ -1468,7 +1401,6 @@ PhysicalProperties InferProvidedProperties(
   provided.require_row_position = required.require_row_position;
   provided.wait_for_write_intent = required.wait_for_write_intent;
   provided.access_method = required.access_method;
-  provided.distribution = required.distribution;
   provided.limit_hint = required.limit_hint;
   provided.distinct = plan != nullptr && plan->EnforcesDistinct();
   provided.ordering = required.ordering;
@@ -2325,9 +2257,20 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion) // Cascades
       if (!std::isfinite(child_cost)) {
         continue;
       }
+      const double min_child_cost =
+          (expression.operation == LogicalOperator::kJoin ||
+           expression.operation == LogicalOperator::kOuterJoin ||
+           expression.operation == LogicalOperator::kSemiJoin ||
+           expression.operation == LogicalOperator::kAntiJoin) &&
+                  !children.empty()
+              ? children[0].cost
+              : (expression.operation == LogicalOperator::kLimit &&
+                         children.size() == 1
+                     ? children[0].children_cost
+                     : child_cost);
       const double pre_impl_bound = std::min(upper_bound, best_score);
       if (branch_and_bound_active_ && !is_empty_op &&
-          std::isfinite(pre_impl_bound) && child_cost >= pre_impl_bound) {
+          std::isfinite(pre_impl_bound) && min_child_cost >= pre_impl_bound) {
         ++pruned_branches_;
         any_branch_pruned = true;
         continue;
@@ -2339,7 +2282,9 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion) // Cascades
           if (!alternative.plan || !std::isfinite(alternative.local_cost)) {
             continue;
           }
-          const double cost = child_cost + alternative.local_cost;
+          const double alt_child_cost =
+              alternative.child_cost_override.value_or(child_cost);
+          const double cost = alt_child_cost + alternative.local_cost;
           double score = cost;
           // Property-driven ordering decision (D6): alternatives that cannot
           // deliver the required ordering carry the sort the engine would have
@@ -2375,6 +2320,7 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion) // Cascades
             best = BestPlan{.plan = alternative.plan,
                             .cost = cost,
                             .estimated_rows = alternative.estimated_rows,
+                            .children_cost = alt_child_cost,
                             .group = group,
                             .expression_index = index};
             if (is_root) {

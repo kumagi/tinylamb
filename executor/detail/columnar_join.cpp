@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/hash.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/int128_conversion.hpp"
 #include "common/platform/process.hpp"
@@ -179,8 +180,8 @@ class FlatCompositeIntMap {
   static uint64_t HashKey(const CompositeIntKey& k) noexcept {
     uint64_t h = MixEstimateHash64(k.count);
     for (uint8_t i = 0; i < k.count; ++i) {
-      h ^= MixEstimateHash64(static_cast<uint64_t>(k.parts[i])) +
-           0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+      h = HashCombine64(h,
+                        MixEstimateHash64(static_cast<uint64_t>(k.parts[i])));
     }
     return h;
   }
@@ -1611,8 +1612,8 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
   } else if (all_int_keys && build_cols.size() == 1) {
     mode = KeyMode::kSingleInt64;
   } else if (all_int_keys && build_cols.size() == 2 &&
-             ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PACKED2X32_HJ") ==
-                 nullptr &&
+             !::tinylamb::platform::EnvTruthy(
+                 "TINYLAMB_DISABLE_PACKED2X32_HJ") &&
              JitPacked2x32HashProbe::Compile(false, false, false, false)
                  .has_value()) {
     mode = KeyMode::kPacked2x32;
@@ -1630,12 +1631,8 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
   size_t build_dict_nd = 0;
   bool use_token_hash = false;
   std::shared_ptr<QueryMemoryCharge> token_heads_charge;
-  const bool token_hash_disabled = [] {
-    const char* env =
-        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_TOKEN_HASH");
-    return env != nullptr && env[0] != '\0' && std::string_view(env) != "0" &&
-           std::string_view(env) != "false";
-  }();
+  const bool token_hash_disabled =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_TOKEN_HASH");
   if (mode == KeyMode::kSingleVarChar && !token_hash_disabled) {
     const slot_t bcol_idx = build_cols[0];
     bool all_same_dict = true;
@@ -1691,9 +1688,8 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
     uint32_t row_begin{0};
     uint32_t row_end{0};
   };
-  static const bool probe_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PARALLEL_PROBE") !=
-      nullptr;
+  const bool probe_disabled =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_PARALLEL_PROBE");
   const size_t max_w = ParallelWorkerCount(std::numeric_limits<size_t>::max());
 
   static constexpr size_t kColumnarBuildShards = 64;

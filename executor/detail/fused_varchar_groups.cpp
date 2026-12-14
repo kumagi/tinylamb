@@ -739,41 +739,32 @@ StatusOr<bool> DenseVarcharGroups::TryAggregate() const {
             break;
           }
           if (dst_chunk.rows >= kV2ChunkRows) {
-            out_table->AppendChunk(std::move(dst_chunk));
+            RETURN_IF_FAIL(
+                out_table->TryAppendChunkStatus(std::move(dst_chunk)));
             dst_chunk = make_chunk();
           }
           const size_t i0 = g / card1;
           const size_t i1 = g % card1;
+          const auto emit_dict_cell = [&](ColumnarColumn& dc, size_t idx,
+                                          const auto& dict) {
+            if (idx == dict.null_id) {
+              if (!dc.has_null) {
+                dc.has_null = true;
+                dc.nulls.assign(dc.strings.size(), 0);
+              }
+              dc.strings.emplace_back();
+              dc.nulls.push_back(1);
+            } else {
+              dc.strings.emplace_back((*dict.reps)[idx]);
+              if (dc.has_null) dc.nulls.push_back(0);
+            }
+          };
           for (size_t c = 0; c < v2_out_items.size(); ++c) {
             ColumnarColumn& dc = dst_chunk.columns[c];
             if (v2_out_items[c].kind == 0) {
-              if (i0 == kdicts[0].null_id) {
-                if (!dc.has_null) {
-                  dc.has_null = true;
-                  dc.nulls.assign(dc.strings.size(), 0);
-                }
-                dc.strings.emplace_back();
-                dc.nulls.push_back(1);
-              } else {
-                dc.strings.emplace_back((*kdicts[0].reps)[i0]);
-                if (dc.has_null) {
-                  dc.nulls.push_back(0);
-                }
-              }
+              emit_dict_cell(dc, i0, kdicts[0]);
             } else if (v2_out_items[c].kind == 1) {
-              if (i1 == kdicts[1].null_id) {
-                if (!dc.has_null) {
-                  dc.has_null = true;
-                  dc.nulls.assign(dc.strings.size(), 0);
-                }
-                dc.strings.emplace_back();
-                dc.nulls.push_back(1);
-              } else {
-                dc.strings.emplace_back((*kdicts[1].reps)[i1]);
-                if (dc.has_null) {
-                  dc.nulls.push_back(0);
-                }
-              }
+              emit_dict_cell(dc, i1, kdicts[1]);
             } else {
               const size_t a = v2_out_items[c].agg_idx;
               if (ghv[a] != 0) {
@@ -796,7 +787,8 @@ StatusOr<bool> DenseVarcharGroups::TryAggregate() const {
         }
         if (!merge_overflow) {
           if (dst_chunk.rows > 0) {
-            out_table->AppendChunk(std::move(dst_chunk));
+            RETURN_IF_FAIL(
+                out_table->TryAppendChunkStatus(std::move(dst_chunk)));
           }
           const bool non_empty = out_table->total_rows > 0;
           result.schema = Schema("", std::move(v2_cols));

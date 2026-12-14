@@ -10,6 +10,8 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/memory_budget.hpp"
+#include "common/string_util.hpp"
 #include "table/table.hpp"
 #include "transaction/transaction.hpp"
 #include "type/row.hpp"
@@ -82,22 +84,9 @@ bool DeleteExecutor::Execute(Row* dst, RowPosition* rp) {
         // Self-referencing edge only: compare normalized schema names rather
         // than Table* pointer identity, since cached-plan replay can hold an
         // earlier Table handle for the same table.
-        const auto same_table_name = [](std::string_view a,
-                                        std::string_view b) {
-          if (a.size() != b.size()) {
-            return false;
-          }
-          for (size_t i = 0; i < a.size(); ++i) {
-            if (std::tolower(static_cast<unsigned char>(a[i])) !=
-                std::tolower(static_cast<unsigned char>(b[i]))) {
-              return false;
-            }
-          }
-          return true;
-        };
         if (check.child != target_ &&
-            !same_table_name(check.child->GetSchema().Name(),
-                             target_->GetSchema().Name())) {
+            !IdentifierEquals(check.child->GetSchema().Name(),
+                              target_->GetSchema().Name())) {
           return Status::kSuccess;
         }
         return pending.ForEach([&](const RowPosition& pos) -> Status {
@@ -159,6 +148,7 @@ bool DeleteExecutor::Execute(Row* dst, RowPosition* rp) {
       // erased here still exists after the statement; one left in the map
       // (count may reach zero) is truly vacated.
       std::unordered_map<std::string, int64_t> vacated;
+      ProcessMemoryCharge vacated_charge(MemoryPoolKind::kQuery);
       const Status vac_st =
           pending.ForEach([&](const RowPosition& pos) -> Status {
             if ((++check_steps & 255U) == 0 && txn_->HasStatementTimeout()) {
@@ -174,7 +164,15 @@ bool DeleteExecutor::Execute(Row* dst, RowPosition* rp) {
             const Row& old_row = old.Value();
             if (check.parent_offset < old_row.values_.size() &&
                 !old_row[check.parent_offset].IsNull()) {
-              ++vacated[ForeignKeyString(old_row[check.parent_offset])];
+              std::string key = ForeignKeyString(old_row[check.parent_offset]);
+              auto [it, inserted] = vacated.try_emplace(std::move(key), 0);
+              if (inserted && !vacated_charge.TryAdd(it->first.size() + 48)) {
+                vacated.erase(it);
+                return StatusError(
+                    StatusCode::kMemoryLimitExceeded,
+                    "query memory limit exceeded in DELETE FK check");
+              }
+              ++it->second;
             }
             return Status::kSuccess;
           });

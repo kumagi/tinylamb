@@ -273,7 +273,7 @@ StatusOr<std::optional<Relation>> DenseFilteredGroups::TryRun() const {
           chunk.rows = total_out_groups;
           chunk.columns.push_back(std::move(col_k));
           chunk.columns.push_back(std::move(col_s));
-          out_table->AppendChunk(std::move(chunk));
+          RETURN_IF_FAIL(out_table->TryAppendChunkStatus(std::move(chunk)));
         }
         fusion->post_having_applied = true;
       } else {
@@ -311,7 +311,7 @@ StatusOr<std::optional<Relation>> DenseFilteredGroups::TryRun() const {
           chunk.rows = cnt;
           chunk.columns.push_back(std::move(col_k));
           chunk.columns.push_back(std::move(col_s));
-          out_table->AppendChunk(std::move(chunk));
+          RETURN_IF_FAIL(out_table->TryAppendChunkStatus(std::move(chunk)));
         }
       }
       Relation out_rel(context.execution_runtime());
@@ -666,7 +666,7 @@ StatusOr<bool> DenseProfitGroups::TryRun() const {
             chunk.columns.push_back(std::move(col_rk));
           }
           chunk.columns.push_back(std::move(col_agg));
-          out_table->AppendChunk(std::move(chunk));
+          RETURN_IF_FAIL(out_table->TryAppendChunkStatus(std::move(chunk)));
         }
         std::string n0 =
             !fusion->select_names.empty() && !fusion->select_names[0].empty()

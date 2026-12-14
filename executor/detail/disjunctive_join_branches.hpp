@@ -205,9 +205,7 @@ inline bool PlainHashableVarChar(const Value& v) noexcept {
 }  // namespace disjunctive_detail
 
 inline bool DisjunctiveOrBranchesDisabled() noexcept {
-  const char* env =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_OUTER_OR_BRANCHES");
-  return env != nullptr && env[0] == '1';
+  return ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_OUTER_OR_BRANCHES");
 }
 
 inline std::optional<std::vector<DisjunctiveJoinBranchSpec>>

@@ -14,6 +14,7 @@
 #include "common/query_parallelism.hpp"
 #include "common/status_or.hpp"
 #include "executor/detail/relation.hpp"
+#include "executor/query_memory.hpp"
 #include "expression/column_value.hpp"
 #include "expression/expression.hpp"
 #include "gtest/gtest.h"
@@ -418,6 +419,40 @@ TEST(ColumnarTableTest, EnsureRowsMaterializedStreamsWideGatheredTableToSpill) {
   }),
             Status::kSuccess);
   EXPECT_EQ(seen, kFanOutRows);
+}
+
+TEST(ColumnarTableTest, TryAppendFailsWhenMemoryBudgetExhausted) {
+  auto& budget = QueryMemoryBudget::Global();
+  const size_t prev_limit = budget.Limit();
+  struct BudgetGuard {
+    QueryMemoryBudget& b;
+    size_t restore_limit;
+    ~BudgetGuard() {
+      b.ResetForTest(restore_limit, /*isolate_from_process=*/false);
+    }
+  } guard{budget, prev_limit};
+  budget.ResetForTest(/*limit_bytes=*/4096, /*isolate_from_process=*/true);
+
+  Schema schema("t", {Column("a", ValueType::kInt64)});
+  ColumnarChunk big_chunk;
+  big_chunk.InitFromSchema(schema, 2048);
+  for (int64_t i = 0; i < 2048; ++i) {
+    big_chunk.AppendRow(Row({Value(i)}));
+  }
+  ColumnarTable dst;
+  EXPECT_FALSE(dst.TryAppendChunk(ColumnarChunk(big_chunk)));
+  EXPECT_EQ(dst.TryAppendChunkStatus(ColumnarChunk(big_chunk)).GetCode(),
+            StatusCode::kMemoryLimitExceeded);
+  EXPECT_EQ(dst.total_rows, 0U);
+
+  ColumnarTable other;
+  budget.ResetForTest(/*limit_bytes=*/64ULL << 20,
+                      /*isolate_from_process=*/true);
+  ASSERT_TRUE(other.TryAppendChunk(std::move(big_chunk)));
+  other.memory_charge.reset();
+  budget.ResetForTest(/*limit_bytes=*/4096, /*isolate_from_process=*/true);
+  EXPECT_FALSE(dst.TryAppendTable(std::move(other)));
+  EXPECT_EQ(dst.total_rows, 0U);
 }
 
 }  // namespace

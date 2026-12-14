@@ -34,7 +34,6 @@
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/flat_int_key_map.hpp"
 #include "executor/detail/fused_grouped_join.hpp"
-#include "executor/detail/parachute_filter.hpp"
 #include "executor/detail/planning_heuristics.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/scan_filter.hpp"
@@ -895,10 +894,10 @@ StatusOr<std::optional<Relation>> TryUnmatchedLeftJoin(
       }
     }
   };
-  const size_t workers = ::tinylamb::platform::GetEnv(
-                             "TINYLAMB_DISABLE_PARALLEL_ANTI_PROBE") != nullptr
-                             ? 1
-                             : ParallelWorkerCount(left_rows.size() / 16384);
+  const size_t workers =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_PARALLEL_ANTI_PROBE")
+          ? 1
+          : ParallelWorkerCount(left_rows.size() / 16384);
   if (workers == 1) {
     probe(result, 0, left_rows.size());
   } else {
@@ -934,7 +933,7 @@ StatusOr<std::optional<Relation>> TryUnmatchedLeftJoin(
   if (auto* runtime = result.runtime()) {
     runtime->join_ms += ElapsedMs(started);
   }
-  if (::tinylamb::platform::GetEnv("TINYLAMB_GROUP_PHASES") != nullptr &&
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_GROUP_PHASES") &&
       left_rows.size() >= 100000) {
     std::cerr << "[anti] left=" << left_rows.size()
               << " right=" << right_rows.size() << " out=" << result.TotalRows()
@@ -1547,7 +1546,7 @@ StatusOr<std::optional<Relation>> TryMaterializedStarJoin(
         dim_chunk.rows = drows;
         auto dim_tbl = std::make_shared<ColumnarTable>();
         if (drows > 0) {
-          dim_tbl->AppendChunk(std::move(dim_chunk));
+          RETURN_IF_FAIL(dim_tbl->TryAppendChunkStatus(std::move(dim_chunk)));
         }
         src.table = std::move(dim_tbl);
         src.single_chunk = true;
@@ -1569,40 +1568,10 @@ StatusOr<std::optional<Relation>> TryMaterializedStarJoin(
         fact_may_have_strings = true;
       }
       const size_t ndims = dimensions.size();
-      // PVLDB 2025 Parachute prefilter: opt-in only
-      // (`TINYLAMB_ENABLE_PARACHUTE_FILTER=1`) because the 4-bit nibble mask
-      // saturates rapidly at high cardinality and adds per-chunk overhead.
-      const bool parachute_enabled = [] {
-        const auto is_truthy = [](const char* name) {
-          const char* env = ::tinylamb::platform::GetEnv(name);
-          return env != nullptr && env[0] != '\0' &&
-                 std::string_view(env) != "0" &&
-                 std::string_view(env) != "false";
-        };
-        return is_truthy("TINYLAMB_ENABLE_PARACHUTE_FILTER") &&
-               !is_truthy("TINYLAMB_DISABLE_PARACHUTE_FILTER");
-      }();
-      std::array<ParachuteKeyMask, 8> allowed{};
-      auto fingerprint_charge =
-          parachute_enabled && total >= 512 &&
-                  std::ranges::count_if(dimensions,
-                                        [](const Dimension& d) {
-                                          return d.dense_rows.empty();
-                                        }) >= 2
-              ? TryReserveQueryMemory(workers * kColumnarChunkRows *
-                                      (2 * sizeof(uint16_t) + sizeof(uint32_t)))
-              : nullptr;
-      if (fingerprint_charge) {
-        for (size_t d = 0; d < ndims; ++d) {
-          if (dimensions[d].dense_rows.empty()) {
-            dimensions[d].keys.ForEach(
-                [&](int64_t key, uint32_t) { allowed[d].Observe(key); });
-          }
-        }
-      }
       const auto probe_chunks = [&](ColumnarTable& out_table, size_t& out_cmp,
                                     bool& out_uniform, size_t c_begin,
-                                    size_t c_end) {
+                                    size_t c_end) -> Status {
+        Status flush_status = Status::kSuccess;
         ColumnarChunk cur_chunk;
         bool cur_init = false;
         std::vector<std::shared_ptr<ChunkGatherIndex>> cur_fact_gis;
@@ -1619,15 +1588,13 @@ StatusOr<std::optional<Relation>> TryMaterializedStarJoin(
         std::vector<uint32_t> sel;
         sel.reserve(kColumnarChunkRows);
         std::array<std::vector<uint32_t>, 8> match_rows;
-        std::array<ParachuteFingerprintColumn, 2> fingerprints;
-        std::vector<uint32_t> candidates;
         for (size_t d = 0; d < ndims; ++d) {
           if (!eff_dim_output[d].empty()) {
             match_rows[d].reserve(kColumnarChunkRows);
           }
         }
         const auto flush_cur_chunk = [&]() {
-          if (!cur_init || cur_chunk.rows == 0) {
+          if (!cur_init || cur_chunk.rows == 0 || !flush_status.ok()) {
             return;
           }
           for (ColumnarColumn& col : cur_chunk.columns) {
@@ -1639,7 +1606,7 @@ StatusOr<std::optional<Relation>> TryMaterializedStarJoin(
               out_uniform = false;
             }
           }
-          out_table.AppendChunk(std::move(cur_chunk));
+          flush_status = out_table.TryAppendChunkStatus(std::move(cur_chunk));
           cur_chunk = ColumnarChunk{};
           cur_fact_gis.clear();
           cur_group_src_gi.clear();
@@ -1707,33 +1674,7 @@ StatusOr<std::optional<Relation>> TryMaterializedStarJoin(
           }
           std::array<uint32_t, 8> tmp_match{};
           if (all_flat_uniform) {
-            bool pruned = false;
-            if (fingerprint_charge && fc.rows >= 512 &&
-                fc.rows <= kColumnarChunkRows) {
-              std::array<uint16_t, 2> masks{};
-              size_t used = 0;
-              for (size_t d = 0; d < ndims && used < 2; ++d) {
-                if (dim_is_const[d] || !dimensions[d].dense_rows.empty()) {
-                  continue;
-                }
-                masks[used] = fingerprints[used].PrepareKeys(
-                    {ints_ptrs[d], fc.rows}, allowed[d]);
-                if (masks[used] != 0) {
-                  ++used;
-                }
-              }
-              if (used == 2) {
-                candidates.reserve(kColumnarChunkRows);
-                ParachuteFilterPairSinglePass(fingerprints[0], masks[0],
-                                              fingerprints[1], masks[1],
-                                              &candidates);
-                pruned = true;
-              }
-            }
-            // All survivors still undergo exact NULL and PK checks.
-            const size_t probes = pruned ? candidates.size() : fc.rows;
-            for (size_t p = 0; p < probes; ++p) {
-              const size_t r = pruned ? candidates[p] : p;
+            for (size_t r = 0; r < fc.rows; ++r) {
               bool matched = true;
               for (size_t d = 0; d < ndims; ++d) {
                 ++out_cmp;
@@ -1957,12 +1898,14 @@ StatusOr<std::optional<Relation>> TryMaterializedStarJoin(
           cur_chunk.rows += hit;
         }
         flush_cur_chunk();
+        return flush_status;
       };
       auto merged = std::make_shared<ColumnarTable>();
       bool all_uniform = true;
       if (workers == 1 || fact_chunks.size() <= 1) {
         size_t cmp = 0;
-        probe_chunks(*merged, cmp, all_uniform, 0, fact_chunks.size());
+        RETURN_IF_FAIL(
+            probe_chunks(*merged, cmp, all_uniform, 0, fact_chunks.size()));
         result.join_comparisons += cmp;
       } else {
         const size_t actual_workers = std::min(workers, fact_chunks.size());
@@ -1983,16 +1926,20 @@ StatusOr<std::optional<Relation>> TryMaterializedStarJoin(
         std::vector<ColumnarTable> shard_tables(actual_workers);
         std::vector<size_t> shard_cmp(actual_workers, 0);
         std::vector<uint8_t> shard_uniform(actual_workers, 1);
+        std::vector<Status> shard_status(actual_workers, Status::kSuccess);
         RETURN_IF_FAIL(RunParallelTasks(actual_workers, [&](size_t worker) {
           bool u = true;
-          probe_chunks(shard_tables[worker], shard_cmp[worker], u,
-                       chunk_splits[worker], chunk_splits[worker + 1]);
+          shard_status[worker] =
+              probe_chunks(shard_tables[worker], shard_cmp[worker], u,
+                           chunk_splits[worker], chunk_splits[worker + 1]);
           shard_uniform[worker] = u ? 1 : 0;
         }));
         for (size_t w = 0; w < actual_workers; ++w) {
+          RETURN_IF_FAIL(shard_status[w]);
           result.join_comparisons += shard_cmp[w];
           all_uniform &= (shard_uniform[w] != 0);
-          merged->AppendTable(std::move(shard_tables[w]));
+          RETURN_IF_FAIL(
+              merged->TryAppendTableStatus(std::move(shard_tables[w])));
         }
       }
       if (merged->total_rows > 0) {
@@ -2023,9 +1970,10 @@ StatusOr<std::optional<Relation>> TryMaterializedStarJoin(
       return std::optional<Relation>(std::move(result));
     }
     const size_t ndims = dimensions.size();
-    const auto probe_rows_to_columnar = [&](ColumnarTable& out_table,
-                                            size_t& out_cmp, bool& out_uniform,
-                                            size_t begin, size_t end) {
+    const auto probe_rows_to_columnar =
+        [&](ColumnarTable& out_table, size_t& out_cmp, bool& out_uniform,
+            size_t begin, size_t end) -> Status {
+      Status flush_status = Status::kSuccess;
       std::vector<size_t> matched_fact;
       matched_fact.reserve(kColumnarChunkRows);
       std::array<std::vector<uint32_t>, 8> match_rows;
@@ -2036,7 +1984,7 @@ StatusOr<std::optional<Relation>> TryMaterializedStarJoin(
       }
       const auto flush_batch = [&]() {
         const size_t hit = matched_fact.size();
-        if (hit == 0) {
+        if (hit == 0 || !flush_status.ok()) {
           return;
         }
         ColumnarChunk chunk;
@@ -2096,7 +2044,7 @@ StatusOr<std::optional<Relation>> TryMaterializedStarJoin(
             break;
           }
         }
-        out_table.AppendChunk(std::move(chunk));
+        flush_status = out_table.TryAppendChunkStatus(std::move(chunk));
         matched_fact.clear();
         for (size_t d = 0; d < ndims; ++d) {
           if (!eff_dim_output[d].empty()) {
@@ -2130,30 +2078,35 @@ StatusOr<std::optional<Relation>> TryMaterializedStarJoin(
         }
       }
       flush_batch();
+      return flush_status;
     };
     auto merged = std::make_shared<ColumnarTable>();
     bool all_uniform = true;
     if (workers == 1) {
       size_t cmp = 0;
-      probe_rows_to_columnar(*merged, cmp, all_uniform, 0, total);
+      RETURN_IF_FAIL(
+          probe_rows_to_columnar(*merged, cmp, all_uniform, 0, total));
       result.join_comparisons += cmp;
     } else {
       std::vector<ColumnarTable> shard_tables(workers);
       std::vector<size_t> shard_cmp(workers, 0);
       std::vector<uint8_t> shard_uniform(workers, 1);
+      std::vector<Status> shard_status(workers, Status::kSuccess);
       RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
         const size_t chunk = total / workers;
         const size_t begin = worker * chunk;
         const size_t end = worker + 1 == workers ? total : begin + chunk;
         bool u = true;
-        probe_rows_to_columnar(shard_tables[worker], shard_cmp[worker], u,
-                               begin, end);
+        shard_status[worker] = probe_rows_to_columnar(
+            shard_tables[worker], shard_cmp[worker], u, begin, end);
         shard_uniform[worker] = u ? 1 : 0;
       }));
       for (size_t w = 0; w < workers; ++w) {
+        RETURN_IF_FAIL(shard_status[w]);
         result.join_comparisons += shard_cmp[w];
         all_uniform &= (shard_uniform[w] != 0);
-        merged->AppendTable(std::move(shard_tables[w]));
+        RETURN_IF_FAIL(
+            merged->TryAppendTableStatus(std::move(shard_tables[w])));
       }
     }
     if (merged->total_rows > 0) {
@@ -2423,7 +2376,7 @@ void ReduceUnmatchedOuterProbes(TransactionContext& context,
     }
     ++kept;
   }
-  if (::tinylamb::platform::GetEnv("TINYLAMB_DEBUG_ORDERED") != nullptr) {
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DEBUG_ORDERED")) {
     std::cerr << "[ordered] match-domain rows=" << rows.size()
               << " kept=" << kept << " build=" << build_rows << '\n';
   }

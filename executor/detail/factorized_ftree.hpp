@@ -20,8 +20,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <unordered_map>
 #include <vector>
+
+#include "common/memory_budget.hpp"
+#include "executor/detail/flat_int_key_map.hpp"
 
 namespace tinylamb {
 
@@ -38,38 +40,37 @@ namespace tinylamb {
 //   O(|A| + |B| + |C|) space and build time instead of O(|B| * deg_A * deg_C).
 // - Factorized aggregation evaluates COUNT(*), SUM(vA), SUM(vB), SUM(vC),
 //   distributive cross-branch SUM(vA * vC), and MIN/MAX(vA + vC) directly on
-//   the f-tree using cached per-slice summaries without flat materialization.
+//   the f-tree using precomputed immutable per-slice summaries without flat
+//   materialization.
 
 struct FactorizedSliceSummary {
   uint32_t offset{0};
   uint32_t count{0};
-  mutable bool summary_cached{false};
-  mutable int64_t sum{0};
-  mutable int64_t min_val{std::numeric_limits<int64_t>::max()};
-  mutable int64_t max_val{std::numeric_limits<int64_t>::min()};
+  int64_t sum{0};
+  int64_t min_val{std::numeric_limits<int64_t>::max()};
+  int64_t max_val{std::numeric_limits<int64_t>::min()};
 };
 
 class FactorizedBranchIndex {
  public:
+  [[nodiscard]] bool TryBuild(const uint64_t* keys, const int64_t* vals,
+                              size_t n);
   void Build(const uint64_t* keys, const int64_t* vals, size_t n);
 
   // Returns pointer to the contiguous slice descriptor for `key`, or nullptr.
   [[nodiscard]] const FactorizedSliceSummary* FindSlice(
       uint64_t key) const noexcept;
 
-  // Lazily computes and caches (sum, min, max) for `slice` in O(|slice|) once,
-  // and returns in O(1) on subsequent probes.
-  void EnsureSummary(const FactorizedSliceSummary* slice) const noexcept;
-
   [[nodiscard]] const int64_t* Values() const noexcept {
     return packed_vals_.data();
   }
   [[nodiscard]] size_t NumRows() const noexcept { return packed_vals_.size(); }
-  [[nodiscard]] size_t DistinctKeys() const noexcept { return slices_.size(); }
+  [[nodiscard]] size_t DistinctKeys() const noexcept { return slices_.Size(); }
 
  private:
+  ProcessMemoryCharge charge_{MemoryPoolKind::kQuery};
   std::vector<int64_t> packed_vals_;
-  std::unordered_map<uint64_t, FactorizedSliceSummary> slices_;
+  relational_detail::FlatIntKeyMap<FactorizedSliceSummary> slices_;
 };
 
 struct FactorizedThreeWayAggResult {
@@ -93,6 +94,11 @@ class FactorizedThreeWayTree {
   };
 
   // Builds the f-tree via top/bottom-insert without materializing flat pairs.
+  [[nodiscard]] bool TryBuild(const uint64_t* a_keys, const int64_t* a_vals,
+                              size_t a_n, const uint64_t* b_k1,
+                              const uint64_t* b_k2, const int64_t* b_vals,
+                              size_t b_n, const uint64_t* c_keys,
+                              const int64_t* c_vals, size_t c_n);
   void Build(const uint64_t* a_keys, const int64_t* a_vals, size_t a_n,
              const uint64_t* b_k1, const uint64_t* b_k2, const int64_t* b_vals,
              size_t b_n, const uint64_t* c_keys, const int64_t* c_vals,
@@ -109,6 +115,7 @@ class FactorizedThreeWayTree {
   [[nodiscard]] uint64_t RepresentedFlatTuples() const noexcept;
 
  private:
+  ProcessMemoryCharge product_charge_{MemoryPoolKind::kQuery};
   FactorizedBranchIndex branch_a_;
   FactorizedBranchIndex branch_c_;
   std::vector<ProductNode> product_nodes_;

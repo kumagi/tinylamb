@@ -337,7 +337,18 @@ bool LateMaterializationJoin::LoadNextIdentity() {
   if (initial_status_ != Status::kSuccess) {
     return FailWith(initial_status_);
   }
+  size_t steps = 0;
   for (;;) {
+    if ((steps++ & 255U) == 0) {
+      if (const Status ts = txn_.CheckStatementTimeout();
+          ts != Status::kSuccess) {
+        return FailWith(ts);
+      }
+      if (const Status ts = Transaction::CheckThreadStatementTimeout();
+          ts != Status::kSuccess) {
+        return FailWith(ts);
+      }
+    }
     if (left_batch_offset_ >= left_batch_.Size()) {
       left_batch_offset_ = 0;
       if (left_->NextBatch(&left_batch_, kDefaultVectorSize) == 0) {
@@ -470,6 +481,15 @@ size_t LateMaterializationJoin::NextBatch(DataChunk* destination,
     return 0;
   }
   destination->Reset(output_schema_, max_rows);
+  if (const Status ts = txn_.CheckStatementTimeout(); ts != Status::kSuccess) {
+    FailWith(ts);
+    return 0;
+  }
+  if (const Status ts = Transaction::CheckThreadStatementTimeout();
+      ts != Status::kSuccess) {
+    FailWith(ts);
+    return 0;
+  }
   while (destination->Size() < max_rows) {
     Row row;
     RowPosition position;

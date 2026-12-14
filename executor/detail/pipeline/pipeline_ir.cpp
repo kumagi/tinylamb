@@ -8,6 +8,7 @@
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
 #include "executor/detail/vectorized_chunk_compactor.hpp"
 
@@ -416,7 +417,7 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
   if (ctx_->permitted_dop > 1 && stage->sink->SupportsParallelConsume() &&
       all_ops_parallel_safe) {
     const size_t min_dop_bytes =
-        std::max<size_t>(size_t{64} << 10, graph_.min_grant_bytes);
+        std::max<size_t>(size_t{64} << 10, stage->sink->MinWorkerBudgetBytes());
     size_t stage_budget = ctx_->OperatorBudgetBytes();
     if (ctx_->grant.GrantedBytes() > 0) {
       const size_t rem =
@@ -691,136 +692,136 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
         }
         return Status::kSuccess;
       };
-      try {
-        while (!stop.load(std::memory_order_acquire)) {
-          if (const Status cancel_st = ctx_->CheckCancelled();
-              !cancel_st.ok()) {
-            worker_statuses[worker_id] = cancel_st;
-            stop.store(true, std::memory_order_release);
-            break;
-          }
-          bool has_batch = false;
-          if (parallel_pull) {
-            batch.Reset();
-            StatusOr<bool> next_or =
-                stage->source->NextBatchParallel(ctx_.get(), worker_id, &batch);
-            if (!next_or.HasValue()) {
-              worker_statuses[worker_id] = next_or.GetStatus();
-              stop.store(true, std::memory_order_release);
-              break;
-            }
-            has_batch = next_or.Value();
-            if (!has_batch) {
-              break;
-            }
-          } else {
-            std::scoped_lock lock(source_mu);
-            if (stop.load(std::memory_order_acquire)) {
-              break;
-            }
-            batch.Reset();
-            StatusOr<bool> next_or =
-                stage->source->NextBatch(ctx_.get(), &batch);
-            if (!next_or.HasValue()) {
-              worker_statuses[worker_id] = next_or.GetStatus();
-              stop.store(true, std::memory_order_release);
-              break;
-            }
-            has_batch = next_or.Value();
-            if (!has_batch) {
-              stop.store(true, std::memory_order_release);
-              break;
-            }
-          }
-          bool exhausted = false;
-          const Status op_st = apply_local_ops(&batch, &exhausted);
-          if (!op_st.ok()) {
-            worker_statuses[worker_id] = op_st;
-            stop.store(true, std::memory_order_release);
-            break;
-          }
-          if (exhausted) {
-            stop.store(true, std::memory_order_release);
-          }
-          if (batch.Empty()) {
-            continue;
-          }
-          Status consume_st = Status::kSuccess;
-          if (!enable_compaction) {
-            consume_st = consume_worker(batch, false, 0);
-          } else {
-            const size_t threshold = compactor_ctrl.CurrentThresholdRows();
-            if (threshold == 0 ||
-                (compact_buf.Empty() &&
-                 (batch.Size() >= threshold ||
-                  batch.Size() > kCompactionMaxPassThroughRows))) {
-              consume_st = consume_worker(batch, false, 0);
-            } else {
-              if (!compact_buf.Empty() &&
-                  (compact_buf.Size() + batch.Size() > kDefaultVectorSize ||
-                   EstimateChunkMemoryBytes(compact_buf) >=
-                       kCompactionMaxBufferedBytes)) {
-                consume_st = consume_worker(compact_buf, compact_sources >= 2,
-                                            pending_copy_ns);
-                compact_buf.Reset();
-                compact_sources = 0;
-                pending_copy_ns = 0;
+      const Status worker_run_st = RunExceptionSafe(
+          [&]() -> Status {
+            while (!stop.load(std::memory_order_acquire)) {
+              if (const Status cancel_st = ctx_->CheckCancelled();
+                  !cancel_st.ok()) {
+                worker_statuses[worker_id] = cancel_st;
+                stop.store(true, std::memory_order_release);
+                break;
               }
-              if (consume_st.ok()) {
-                if (compact_buf.Empty()) {
-                  if (batch.Size() >= threshold ||
-                      batch.Size() > kCompactionMaxPassThroughRows) {
-                    consume_st = consume_worker(batch, false, 0);
-                  } else {
-                    std::swap(compact_buf, batch);
-                    compact_sources = 1;
+              bool has_batch = false;
+              if (parallel_pull) {
+                batch.Reset();
+                StatusOr<bool> next_or = stage->source->NextBatchParallel(
+                    ctx_.get(), worker_id, &batch);
+                if (!next_or.HasValue()) {
+                  worker_statuses[worker_id] = next_or.GetStatus();
+                  stop.store(true, std::memory_order_release);
+                  break;
+                }
+                has_batch = next_or.Value();
+                if (!has_batch) {
+                  break;
+                }
+              } else {
+                std::scoped_lock lock(source_mu);
+                if (stop.load(std::memory_order_acquire)) {
+                  break;
+                }
+                batch.Reset();
+                StatusOr<bool> next_or =
+                    stage->source->NextBatch(ctx_.get(), &batch);
+                if (!next_or.HasValue()) {
+                  worker_statuses[worker_id] = next_or.GetStatus();
+                  stop.store(true, std::memory_order_release);
+                  break;
+                }
+                has_batch = next_or.Value();
+                if (!has_batch) {
+                  stop.store(true, std::memory_order_release);
+                  break;
+                }
+              }
+              bool exhausted = false;
+              const Status op_st = apply_local_ops(&batch, &exhausted);
+              if (!op_st.ok()) {
+                worker_statuses[worker_id] = op_st;
+                stop.store(true, std::memory_order_release);
+                break;
+              }
+              if (exhausted) {
+                stop.store(true, std::memory_order_release);
+              }
+              if (batch.Empty()) {
+                continue;
+              }
+              Status consume_st = Status::kSuccess;
+              if (!enable_compaction) {
+                consume_st = consume_worker(batch, false, 0);
+              } else {
+                const size_t threshold = compactor_ctrl.CurrentThresholdRows();
+                if (threshold == 0 ||
+                    (compact_buf.Empty() &&
+                     (batch.Size() >= threshold ||
+                      batch.Size() > kCompactionMaxPassThroughRows))) {
+                  consume_st = consume_worker(batch, false, 0);
+                } else {
+                  if (!compact_buf.Empty() &&
+                      (compact_buf.Size() + batch.Size() > kDefaultVectorSize ||
+                       EstimateChunkMemoryBytes(compact_buf) >=
+                           kCompactionMaxBufferedBytes)) {
+                    consume_st = consume_worker(
+                        compact_buf, compact_sources >= 2, pending_copy_ns);
+                    compact_buf.Reset();
+                    compact_sources = 0;
                     pending_copy_ns = 0;
                   }
-                } else {
-                  const auto ct0 = std::chrono::steady_clock::now();
-                  compact_buf.AppendChunk(batch);
-                  const auto cdt =
-                      std::chrono::duration_cast<std::chrono::nanoseconds>(
-                          std::chrono::steady_clock::now() - ct0)
-                          .count();
-                  pending_copy_ns +=
-                      static_cast<uint64_t>(std::max<int64_t>(0, cdt));
-                  ++compact_sources;
-                }
-                if (!compact_buf.Empty() &&
-                    (compact_buf.Size() >= threshold ||
-                     EstimateChunkMemoryBytes(compact_buf) >=
-                         kCompactionMaxBufferedBytes)) {
-                  consume_st = consume_worker(compact_buf, compact_sources >= 2,
-                                              pending_copy_ns);
-                  compact_buf.Reset();
-                  compact_sources = 0;
-                  pending_copy_ns = 0;
+                  if (consume_st.ok()) {
+                    if (compact_buf.Empty()) {
+                      if (batch.Size() >= threshold ||
+                          batch.Size() > kCompactionMaxPassThroughRows) {
+                        consume_st = consume_worker(batch, false, 0);
+                      } else {
+                        std::swap(compact_buf, batch);
+                        compact_sources = 1;
+                        pending_copy_ns = 0;
+                      }
+                    } else {
+                      const auto ct0 = std::chrono::steady_clock::now();
+                      compact_buf.AppendChunk(batch);
+                      const auto cdt =
+                          std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              std::chrono::steady_clock::now() - ct0)
+                              .count();
+                      pending_copy_ns +=
+                          static_cast<uint64_t>(std::max<int64_t>(0, cdt));
+                      ++compact_sources;
+                    }
+                    if (!compact_buf.Empty() &&
+                        (compact_buf.Size() >= threshold ||
+                         EstimateChunkMemoryBytes(compact_buf) >=
+                             kCompactionMaxBufferedBytes)) {
+                      consume_st = consume_worker(
+                          compact_buf, compact_sources >= 2, pending_copy_ns);
+                      compact_buf.Reset();
+                      compact_sources = 0;
+                      pending_copy_ns = 0;
+                    }
+                  }
                 }
               }
+              if (!consume_st.ok()) {
+                worker_statuses[worker_id] = consume_st;
+                stop.store(true, std::memory_order_release);
+                break;
+              }
             }
-          }
-          if (!consume_st.ok()) {
-            worker_statuses[worker_id] = consume_st;
-            stop.store(true, std::memory_order_release);
-            break;
-          }
-        }
-        if (worker_statuses[worker_id].ok() && !compact_buf.Empty()) {
-          const Status flush_st = consume_worker(
-              compact_buf, compact_sources >= 2, pending_copy_ns);
-          compact_buf.Reset();
-          if (!flush_st.ok()) {
-            worker_statuses[worker_id] = flush_st;
-            stop.store(true, std::memory_order_release);
-          }
-        }
-      } catch (const std::bad_alloc&) {
-        worker_statuses[worker_id] = Status::kMemoryLimitExceeded;
-        stop.store(true, std::memory_order_release);
-      } catch (const std::exception& e) {
-        worker_statuses[worker_id] =
-            StatusError(StatusCode::kRuntimeError, e.what());
+            if (worker_statuses[worker_id].ok() && !compact_buf.Empty()) {
+              const Status flush_st = consume_worker(
+                  compact_buf, compact_sources >= 2, pending_copy_ns);
+              compact_buf.Reset();
+              if (!flush_st.ok()) {
+                worker_statuses[worker_id] = flush_st;
+                stop.store(true, std::memory_order_release);
+              }
+            }
+            return Status::kSuccess;
+          },
+          "pipeline stage worker out of memory");
+      if (!worker_run_st.ok()) {
+        worker_statuses[worker_id] = worker_run_st;
         stop.store(true, std::memory_order_release);
       }
     });
@@ -885,8 +886,7 @@ Status PipelineExecutor::Initialize() {
   // too few -> lost parallelism).
   ctx_ = std::make_unique<PipelineContext>(txn_, std::move(grant));
 
-  const size_t min_dop_bytes =
-      std::max<size_t>(size_t{64} << 10, graph_.min_grant_bytes);
+  const size_t min_dop_bytes = size_t{64} << 10;
   ctx_->permitted_dop = QueryMemoryGrant::ComputeEffectiveDop(
       graph_.requested_dop, ctx_->OperatorBudgetBytes(), min_dop_bytes);
   OocQueryScope ooc_scope(&ctx_->ooc_metrics);
@@ -1000,84 +1000,63 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
   if (max_rows == 0 || GetStatus() != Status::kSuccess) {
     return 0;
   }
-  try {
-    if (!initialized_) {
-      const Status st = Initialize();
-      if (st != Status::kSuccess) {
-        if (ctx_ != nullptr) {
-          completed_metrics_ = ctx_->Snapshot();
+  size_t produced = 0;
+  const Status batch_st = RunExceptionSafe(
+      [&]() -> Status {
+        if (!initialized_) {
+          RETURN_IF_FAIL(Initialize());
         }
-        FailWith(st);
-        return 0;
-      }
-    }
-    if (root_exhausted_ || !root_source_) {
-      return 0;
-    }
+        if (root_exhausted_ || !root_source_) {
+          return Status::kSuccess;
+        }
 
-    OocQueryScope ooc_scope(&ctx_->ooc_metrics);
-    while (destination->Empty() && !root_exhausted_) {
-      if (const Status cancel_st = ctx_->CheckCancelled(); !cancel_st.ok()) {
-        root_batch_scratch_ = DataChunk{};
-        scratch_chunk_ = DataChunk{};
-        completed_metrics_ = ctx_->Snapshot();
-        FailWith(cancel_st);
-        return 0;
-      }
-      size_t fetch_rows = max_rows;
-      for (const auto& op : root_ops_) {
-        if (const auto demand = op->MaxInputDemand(); demand.has_value()) {
-          fetch_rows = std::min(fetch_rows, *demand);
-          break;
+        OocQueryScope ooc_scope(&ctx_->ooc_metrics);
+        while (destination->Empty() && !root_exhausted_) {
+          RETURN_IF_FAIL(ctx_->CheckCancelled());
+          size_t fetch_rows = max_rows;
+          for (const auto& op : root_ops_) {
+            if (const auto demand = op->MaxInputDemand(); demand.has_value()) {
+              fetch_rows = std::min(fetch_rows, *demand);
+              break;
+            }
+            if (!op->IsRowPreserving()) {
+              break;
+            }
+          }
+          if (fetch_rows == 0) {
+            root_exhausted_ = true;
+            break;
+          }
+          root_batch_scratch_.Reset();
+          ASSIGN_OR_RETURN(bool, has_next,
+                           root_source_->NextBatch(
+                               ctx_.get(), &root_batch_scratch_, fetch_rows));
+          if (!has_next) {
+            root_exhausted_ = true;
+            break;
+          }
+          bool exhausted = false;
+          RETURN_IF_FAIL(
+              ApplyOperators(root_ops_, &root_batch_scratch_, &exhausted));
+          if (exhausted) {
+            root_exhausted_ = true;
+          }
+          if (!root_batch_scratch_.Empty()) {
+            // Swap keeps destination's previous column storage in
+            // `root_batch_scratch_` for the next `NextBatch` call.
+            std::swap(*destination, root_batch_scratch_);
+          }
         }
-        if (!op->IsRowPreserving()) {
-          break;
+        if (root_exhausted_) {
+          root_batch_scratch_ = DataChunk{};
+          scratch_chunk_ = DataChunk{};
         }
-      }
-      if (fetch_rows == 0) {
-        root_exhausted_ = true;
-        break;
-      }
-      root_batch_scratch_.Reset();
-      auto next_or =
-          root_source_->NextBatch(ctx_.get(), &root_batch_scratch_, fetch_rows);
-      if (!next_or.HasValue()) {
-        root_batch_scratch_ = DataChunk{};
-        scratch_chunk_ = DataChunk{};
         completed_metrics_ = ctx_->Snapshot();
-        FailWith(next_or.GetStatus());
-        return 0;
-      }
-      if (!next_or.Value()) {
-        root_exhausted_ = true;
-        break;
-      }
-      bool exhausted = false;
-      const Status op_st =
-          ApplyOperators(root_ops_, &root_batch_scratch_, &exhausted);
-      if (op_st != Status::kSuccess) {
-        root_batch_scratch_ = DataChunk{};
-        scratch_chunk_ = DataChunk{};
-        completed_metrics_ = ctx_->Snapshot();
-        FailWith(op_st);
-        return 0;
-      }
-      if (exhausted) {
-        root_exhausted_ = true;
-      }
-      if (!root_batch_scratch_.Empty()) {
-        // Swap keeps destination's previous column storage in
-        // `root_batch_scratch_` for the next `NextBatch` call.
-        std::swap(*destination, root_batch_scratch_);
-      }
-    }
-    if (root_exhausted_) {
-      root_batch_scratch_ = DataChunk{};
-      scratch_chunk_ = DataChunk{};
-    }
-    completed_metrics_ = ctx_->Snapshot();
-    return destination->Size();
-  } catch (const std::bad_alloc&) {
+        produced = destination->Size();
+        return Status::kSuccess;
+      },
+      "pipeline NextBatch out of memory");
+  if (!batch_st.ok()) {
     destination->Reset();
     root_batch_scratch_ = DataChunk{};
     scratch_chunk_ = DataChunk{};
@@ -1085,19 +1064,10 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
     if (ctx_ != nullptr) {
       completed_metrics_ = ctx_->Snapshot();
     }
-    FailWith(Status::kMemoryLimitExceeded);
-    return 0;
-  } catch (const std::exception& e) {
-    destination->Reset();
-    root_batch_scratch_ = DataChunk{};
-    scratch_chunk_ = DataChunk{};
-    root_exhausted_ = true;
-    if (ctx_ != nullptr) {
-      completed_metrics_ = ctx_->Snapshot();
-    }
-    FailWith(StatusError(StatusCode::kRuntimeError, e.what()));
+    FailWith(batch_st);
     return 0;
   }
+  return produced;
 }
 
 namespace {

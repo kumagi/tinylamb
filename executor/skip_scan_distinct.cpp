@@ -1,8 +1,10 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "executor/skip_scan_distinct.hpp"
 
+#include <array>
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -16,6 +18,7 @@
 #include "executor/data_chunk.hpp"
 #include "expression/expression.hpp"
 #include "index/index.hpp"
+#include "index/index_scan_iterator.hpp"
 #include "index/lsm_index.hpp"
 #include "page/page_manager.hpp"
 #include "page/page_ref.hpp"
@@ -47,7 +50,15 @@ std::string EncodeParts(const std::vector<Value>& parts) {
 std::string EncodeEndParts(const Index& index,
                            const std::vector<Value>& parts) {
   std::string encoded = EncodeParts(parts);
-  if (!encoded.empty() && parts.size() < index.sc_.key_.size()) {
+  // Append 0xFF when matching a prefix, a non-unique/versioned index, or a
+  // NULL-bearing key tuple (which kUnique stores as composite or multi-value)
+  // so composite `(memcomparable_key || 0xFE || RowPosition)` entries share
+  // the exact inclusive range with legacy entries of the same key arity.
+  const bool may_have_composite =
+      !index.StoresSingleValue() ||
+      std::ranges::any_of(parts, [](const Value& v) { return v.IsNull(); });
+  if (!encoded.empty() &&
+      (parts.size() < index.sc_.key_.size() || may_have_composite)) {
     encoded.push_back(static_cast<char>(0xff));
   }
   return encoded;
@@ -159,12 +170,40 @@ Status SkipScanDistinct::ResolveCurrentRow() {
   return decode(row.Value());
 }
 
-void SkipScanDistinct::SeekNextDistinct(const std::string& /*prev_encoded_key*/,
+void SkipScanDistinct::SeekNextDistinct(const std::string& prev_encoded_key,
                                         const Row& prev_key) {
   if (prefix_cols_ == 0 || prefix_cols_ >= index_.sc_.key_.size()) {
-    // Distinct on the entire index key:
-    // Advancing the LsmIndexIterator jumps directly past all duplicate rows
-    // stored under this key entry!
+    // Distinct on the entire index key: skip past all composite siblings
+    // sharing prev_encoded_key (or advance once for legacy single-entry keys).
+    if (!prev_encoded_key.empty()) {
+      if (ascending_) {
+        constexpr int kLinearSkipLimit = 8;
+        int skipped = 0;
+        const auto is_same_composite_sibling = [&](std::string_view k) {
+          return k.size() ==
+                     prev_encoded_key.size() + 1 + RowPosition::Size() &&
+                 k.starts_with(prev_encoded_key) &&
+                 static_cast<uint8_t>(k[prev_encoded_key.size()]) ==
+                     LsmIndex::kSqlCompositePosTag;
+        };
+        do {
+          ++iter_;
+          ++skipped;
+        } while (iter_.IsValid() &&
+                 is_same_composite_sibling(iter_.KeyView()) &&
+                 skipped < kLinearSkipLimit);
+        if (iter_.IsValid() && is_same_composite_sibling(iter_.KeyView())) {
+          std::string seek_after = prev_encoded_key;
+          seek_after.push_back(static_cast<char>(0xff));
+          iter_ = BPlusTreeIterator(&bpt_, &txn_, seek_after,
+                                    EncodeEndParts(index_, end_key_),
+                                    /*ascending=*/true);
+        }
+      } else {
+        (void)iter_.SeekBefore(prev_encoded_key);
+      }
+      return;
+    }
     if (ascending_) {
       ++iter_;
     } else {
@@ -178,7 +217,11 @@ void SkipScanDistinct::SeekNextDistinct(const std::string& /*prev_encoded_key*/,
     ++iter_;
     while (iter_.IsValid()) {
       Row next_key;
-      const Status decoded = next_key.TryDecodeMemcomparableFormat(iter_.Key());
+      bool next_is_composite = false;
+      RowPosition next_composite_pos;
+      const Status decoded = IndexScanIterator::DecodeIndexKeyOrComposite(
+          iter_.KeyView(), index_.sc_.key_.size(), &next_key, nullptr,
+          &next_is_composite, &next_composite_pos);
       if (decoded != Status::kSuccess) {
         // A truncated/corrupt key image cannot define the next prefix
         // boundary. Stop instead of seeking on a half-decoded key, which
@@ -232,18 +275,32 @@ size_t SkipScanDistinct::NextBatch(DataChunk* destination, size_t max_rows) {
   // top of the previous batch and re-emit every stale row once the DISTINCT
   // result exceeds one batch.
   destination->Reset();
+  size_t iter_steps = 0;
   while (destination->Size() < max_rows && !finished_ && iter_.IsValid()) {
-    if (iter_.Value().empty()) {
-      if (ascending_) {
-        ++iter_;
-      } else {
-        --iter_;
+    if ((iter_steps++ & 1023U) == 0) {
+      if (const Status ts = Transaction::CheckThreadStatementTimeout();
+          ts != Status::kSuccess) {
+        finished_ = true;
+        FailWith(ts);
+        destination->Reset();
+        return 0;
       }
-      continue;
+    }
+    const std::string raw_key = iter_.Key();
+    const std::string raw_value = iter_.Value();
+    if (iter_.GetStatus() != Status::kSuccess) {
+      finished_ = true;
+      FailWith(iter_.GetStatus());
+      destination->Reset();
+      return 0;
     }
     current_index_key_.Clear();
-    const Status decoded =
-        current_index_key_.TryDecodeMemcomparableFormat(iter_.Key());
+    std::string key_prefix;
+    bool is_composite = false;
+    RowPosition composite_pos;
+    const Status decoded = IndexScanIterator::DecodeIndexKeyOrComposite(
+        raw_key, index_.sc_.key_.size(), &current_index_key_, &key_prefix,
+        &is_composite, &composite_pos);
     if (decoded != Status::kSuccess) {
       // Same contract as the seek sites above: an undecodable key image
       // cannot define the current position or the next seek boundary.
@@ -254,6 +311,18 @@ size_t SkipScanDistinct::NextBatch(DataChunk* destination, size_t max_rows) {
       // emit a partial DISTINCT result without ever observing the error.
       destination->Reset();
       return 0;
+    }
+    static constexpr std::array<char, sizeof(uint64_t)> kEmptyList{};
+    const bool vanished_composite =
+        is_composite && raw_value.size() == kEmptyList.size() &&
+        raw_value == std::string_view(kEmptyList.data(), kEmptyList.size());
+    if ((!is_composite && raw_value.empty()) || vanished_composite) {
+      if (ascending_) {
+        ++iter_;
+      } else {
+        --iter_;
+      }
+      continue;
     }
 
     bool found_visible = false;
@@ -275,9 +344,27 @@ size_t SkipScanDistinct::NextBatch(DataChunk* destination, size_t max_rows) {
       return true;
     };
 
-    if (is_unique_ && !KeyImageHasNull(current_index_key_)) {
+    if (is_composite) {
+      if (!raw_value.empty()) {
+        const StatusOr<Row> decoded_include = Decode<Row>(raw_value);
+        if (!decoded_include.HasValue()) {
+          finished_ = true;
+          FailWith(decoded_include.GetStatus());
+          destination->Reset();
+          return 0;
+        }
+      }
+      StatusOr<bool> ok = check_candidate(composite_pos);
+      if (!ok.HasValue()) {
+        finished_ = true;
+        FailWith(ok.GetStatus());
+        destination->Reset();
+        return 0;
+      }
+      found_visible = ok.Value();
+    } else if (is_unique_ && !KeyImageHasNull(current_index_key_)) {
       StatusOr<Table::IndexValueType> val =
-          Decode<Table::IndexValueType>(iter_.Value());
+          Decode<Table::IndexValueType>(raw_value);
       if (!val.HasValue()) {
         finished_ = true;
         FailWith(val.GetStatus());
@@ -294,7 +381,7 @@ size_t SkipScanDistinct::NextBatch(DataChunk* destination, size_t max_rows) {
       found_visible = ok.Value();
     } else {
       StatusOr<std::vector<Table::IndexValueType>> val =
-          Decode<std::vector<Table::IndexValueType>>(iter_.Value());
+          Decode<std::vector<Table::IndexValueType>>(raw_value);
       if (!val.HasValue()) {
         finished_ = true;
         FailWith(val.GetStatus());
@@ -317,12 +404,13 @@ size_t SkipScanDistinct::NextBatch(DataChunk* destination, size_t max_rows) {
     }
 
     if (found_visible) {
-      // SeekNextDistinct ignores the encoded-key argument; avoid copying the
-      // whole index key on every emitted DISTINCT row.
-      static const std::string kUnusedEncodedKey;
+      const bool need_composite_skip =
+          is_composite ||
+          (ascending_ && (!is_unique_ || KeyImageHasNull(current_index_key_)));
       Row prev_key = current_index_key_;
       destination->Append(current_row_, current_pos_);
-      SeekNextDistinct(kUnusedEncodedKey, prev_key);
+      SeekNextDistinct(need_composite_skip ? key_prefix : std::string{},
+                       prev_key);
     } else {
       if (ascending_) {
         ++iter_;

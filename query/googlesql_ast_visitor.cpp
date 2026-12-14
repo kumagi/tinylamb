@@ -2273,12 +2273,96 @@ StatusOr<std::shared_ptr<SelectStatement>> FoldPipeOperators(
 
 namespace {
 
-std::unordered_map<uint64_t, std::unordered_map<std::string, Expression>>&
-AllSessionConstantExpressions() {
-  static thread_local std::unordered_map<
-      uint64_t, std::unordered_map<std::string, Expression>>
-      registries;
-  return registries;
+constexpr size_t kSharedSessionRegistryShards = 64;
+
+template <typename Entry>
+struct alignas(64) SharedSessionRegistryShard {
+  std::mutex mu;
+  std::unordered_map<uint64_t, std::shared_ptr<Entry>> by_session;
+};
+
+template <typename Entry>
+size_t SharedSessionShardIndex(uint64_t scope) noexcept {
+  uint64_t h = scope * 0x9e3779b97f4a7c15ULL;
+  h ^= h >> 30U;
+  return static_cast<size_t>(h % kSharedSessionRegistryShards);
+}
+
+using ConstantExpressionMap = std::unordered_map<std::string, Expression>;
+
+std::optional<ConstantExpressionMap>& DefaultScopeConstantExpressions() {
+  static thread_local std::optional<ConstantExpressionMap> entries;
+  return entries;
+}
+
+std::array<SharedSessionRegistryShard<ConstantExpressionMap>,
+           kSharedSessionRegistryShards>&
+SharedConstantExprShards() {
+  static auto* shards =
+      new std::array<SharedSessionRegistryShard<ConstantExpressionMap>,
+                     kSharedSessionRegistryShards>();
+  return *shards;
+}
+
+struct PinnedConstantExprRegistry {
+  uint64_t scope{0};
+  std::shared_ptr<ConstantExpressionMap> entry;
+};
+
+PinnedConstantExprRegistry& ThreadPinnedConstantExpressions() {
+  static thread_local PinnedConstantExprRegistry pinned;
+  return pinned;
+}
+
+ConstantExpressionMap* FindSharedConstantExprEntry(uint64_t scope) {
+  if (scope == 0) {
+    auto& def = DefaultScopeConstantExpressions();
+    return def.has_value() ? &*def : nullptr;
+  }
+  auto& shard =
+      SharedConstantExprShards()[SharedSessionShardIndex<ConstantExpressionMap>(
+          scope)];
+  std::shared_ptr<ConstantExpressionMap> found_entry;
+  {
+    std::scoped_lock lk(shard.mu);
+    if (const auto it = shard.by_session.find(scope);
+        it != shard.by_session.end()) {
+      found_entry = it->second;
+    }
+  }
+  if (!found_entry) {
+    return nullptr;
+  }
+  auto& pinned = ThreadPinnedConstantExpressions();
+  pinned.scope = scope;
+  pinned.entry = std::move(found_entry);
+  return pinned.entry.get();
+}
+
+ConstantExpressionMap& GetOrCreateSharedConstantExprEntry(uint64_t scope) {
+  if (scope == 0) {
+    auto& def = DefaultScopeConstantExpressions();
+    if (!def.has_value()) {
+      def.emplace();
+    }
+    return *def;
+  }
+  auto& shard =
+      SharedConstantExprShards()[SharedSessionShardIndex<ConstantExpressionMap>(
+          scope)];
+  std::shared_ptr<ConstantExpressionMap> entry;
+  {
+    std::scoped_lock lk(shard.mu);
+    auto& slot = shard.by_session[scope];
+    if (!slot) {
+      slot = std::make_shared<ConstantExpressionMap>();
+    }
+    entry = slot;
+  }
+  auto& pinned = ThreadPinnedConstantExpressions();
+  pinned.scope = scope;
+  pinned.entry = std::move(entry);
+  return *pinned.entry;
 }
 
 }  // namespace
@@ -2286,33 +2370,101 @@ AllSessionConstantExpressions() {
 std::unordered_map<std::string, Expression>& SessionConstantExpressions() {
   // Keyed by the same session scope as UDFs/views so a session clear cannot
   // destroy another connection's definitions.
-  return AllSessionConstantExpressions()[UdfSessionScope()];
+  return GetOrCreateSharedConstantExprEntry(UdfSessionScope());
 }
 
 const std::unordered_map<std::string, Expression>*
 FindSessionConstantExpressions() {
-  const auto& registries = AllSessionConstantExpressions();
-  const auto found = registries.find(UdfSessionScope());
-  return found == registries.end() ? nullptr : &found->second;
+  return FindSharedConstantExprEntry(UdfSessionScope());
 }
 
 void ClearSessionConstantExpressionsForScope(uint64_t session_id) {
-  AllSessionConstantExpressions().erase(session_id);
+  if (session_id == 0) {
+    DefaultScopeConstantExpressions().reset();
+    return;
+  }
+  {
+    auto& shard = SharedConstantExprShards()
+        [SharedSessionShardIndex<ConstantExpressionMap>(session_id)];
+    std::scoped_lock lk(shard.mu);
+    shard.by_session.erase(session_id);
+  }
+  auto& pinned = ThreadPinnedConstantExpressions();
+  if (pinned.scope == session_id) {
+    pinned.entry.reset();
+    pinned.scope = 0;
+  }
 }
 
 namespace {
 
-// Per-thread UDF definitions, bucketed by lowered name and tagged with the
-// connection that created them: two sessions may define the same name
-// independently, and a lookup only sees the current scope's bucket entry.
-struct UdfRegistryState {
-  std::unordered_map<std::string, std::vector<SqlUdf>> definitions;
-  uint64_t session_id{0};
+using UdfMap = std::unordered_map<std::string, SqlUdf>;
+
+thread_local uint64_t tls_udf_session_scope = 0;
+
+UdfMap& DefaultScopeUdfs() {
+  static thread_local UdfMap definitions;
+  return definitions;
+}
+
+std::array<SharedSessionRegistryShard<UdfMap>, kSharedSessionRegistryShards>&
+SharedUdfShards() {
+  static auto* shards = new std::array<SharedSessionRegistryShard<UdfMap>,
+                                       kSharedSessionRegistryShards>();
+  return *shards;
+}
+
+struct PinnedUdfRegistry {
+  uint64_t scope{0};
+  std::shared_ptr<UdfMap> entry;
 };
 
-UdfRegistryState& UdfRegistryStateForThread() {
-  static thread_local UdfRegistryState state;
-  return state;
+PinnedUdfRegistry& ThreadPinnedUdfRegistry() {
+  static thread_local PinnedUdfRegistry pinned;
+  return pinned;
+}
+
+UdfMap* FindSharedUdfMap(uint64_t scope) {
+  if (scope == 0) {
+    UdfMap& def = DefaultScopeUdfs();
+    return def.empty() ? nullptr : &def;
+  }
+  auto& shard = SharedUdfShards()[SharedSessionShardIndex<UdfMap>(scope)];
+  std::shared_ptr<UdfMap> found_entry;
+  {
+    std::scoped_lock lk(shard.mu);
+    if (const auto it = shard.by_session.find(scope);
+        it != shard.by_session.end()) {
+      found_entry = it->second;
+    }
+  }
+  if (!found_entry) {
+    return nullptr;
+  }
+  auto& pinned = ThreadPinnedUdfRegistry();
+  pinned.scope = scope;
+  pinned.entry = std::move(found_entry);
+  return pinned.entry.get();
+}
+
+UdfMap& GetOrCreateSharedUdfMap(uint64_t scope) {
+  if (scope == 0) {
+    return DefaultScopeUdfs();
+  }
+  auto& shard = SharedUdfShards()[SharedSessionShardIndex<UdfMap>(scope)];
+  std::shared_ptr<UdfMap> entry;
+  {
+    std::scoped_lock lk(shard.mu);
+    auto& slot = shard.by_session[scope];
+    if (!slot) {
+      slot = std::make_shared<UdfMap>();
+    }
+    entry = slot;
+  }
+  auto& pinned = ThreadPinnedUdfRegistry();
+  pinned.scope = scope;
+  pinned.entry = std::move(entry);
+  return *pinned.entry;
 }
 
 }  // namespace
@@ -2320,10 +2472,20 @@ UdfRegistryState& UdfRegistryStateForThread() {
 void ResetPinnedViewRegistryForThread() noexcept;
 
 void SetUdfSessionScope(uint64_t session_id) {
-  UdfRegistryStateForThread().session_id = session_id;
-  // Release any thread-local pin to a prior named session's shared view map so
+  tls_udf_session_scope = session_id;
+  // Release thread-local pins to prior named sessions' shared registries so
   // worker threads never retain disconnected sessions after leaving a task.
   ResetPinnedViewRegistryForThread();
+  {
+    auto& pinned_const = ThreadPinnedConstantExpressions();
+    pinned_const.entry.reset();
+    pinned_const.scope = 0;
+  }
+  {
+    auto& pinned_udf = ThreadPinnedUdfRegistry();
+    pinned_udf.entry.reset();
+    pinned_udf.scope = 0;
+  }
   // Keep the legacy string-constant ledger and TEMP TABLE registry in lockstep
   // with the typed, scope-keyed registries: a name defined by one connection
   // must not resolve in another that shares the event-loop thread.
@@ -2331,49 +2493,27 @@ void SetUdfSessionScope(uint64_t session_id) {
   SetTempTableSessionScope(session_id);
 }
 
-uint64_t UdfSessionScope() { return UdfRegistryStateForThread().session_id; }
+uint64_t UdfSessionScope() { return tls_udf_session_scope; }
 
 void RegisterUdf(SqlUdf udf) {
-  UdfRegistryState& state = UdfRegistryStateForThread();
-  udf.owner_session = state.session_id;
-  std::vector<SqlUdf>& bucket = state.definitions[udf.name];
-  for (SqlUdf& existing : bucket) {
-    if (existing.owner_session == state.session_id) {
-      existing = std::move(udf);
-      return;
-    }
-  }
-  bucket.push_back(std::move(udf));
+  const uint64_t scope = UdfSessionScope();
+  udf.owner_session = scope;
+  UdfMap& definitions = GetOrCreateSharedUdfMap(scope);
+  definitions.insert_or_assign(udf.name, std::move(udf));
 }
 
 SqlUdf* FindUdf(const std::string& name) {
-  UdfRegistryState& state = UdfRegistryStateForThread();
-  const auto found = state.definitions.find(name);
-  if (found == state.definitions.end()) {
+  UdfMap* definitions = FindSharedUdfMap(UdfSessionScope());
+  if (definitions == nullptr) {
     return nullptr;
   }
-  for (SqlUdf& udf : found->second) {
-    if (udf.owner_session == state.session_id) {
-      return &udf;
-    }
-  }
-  return nullptr;
+  const auto found = definitions->find(name);
+  return found == definitions->end() ? nullptr : &found->second;
 }
 
 bool HasUdfDefinitionsForCurrentScope() {
-  const UdfRegistryState& state = UdfRegistryStateForThread();
-  if (state.definitions.empty()) {
-    return false;
-  }
-  for (const auto& [name, bucket] : state.definitions) {
-    (void)name;
-    for (const SqlUdf& udf : bucket) {
-      if (udf.owner_session == state.session_id) {
-        return true;
-      }
-    }
-  }
-  return false;
+  const UdfMap* definitions = FindSharedUdfMap(UdfSessionScope());
+  return definitions != nullptr && !definitions->empty();
 }
 
 // Issue 2553: SQL UDFs/TVFs live only in the thread_local, session-bucketed
@@ -2537,14 +2677,15 @@ std::optional<std::string> FirstSessionTempViewReference(
 
 std::optional<std::string> FirstSessionTempTableReference(
     const GoogleSqlAstNode& node, uint64_t db_instance_id) {
-  const auto* temp_tables = FindTempTableRegistry(db_instance_id);
-  if (temp_tables == nullptr || temp_tables->empty()) {
+  const TempTableRegistryMap temp_tables =
+      SnapshotSessionTempTables(db_instance_id);
+  if (temp_tables.empty()) {
     return std::nullopt;
   }
   std::unordered_set<std::string> shadowed_ctes;
   return FirstUnshadowedTableRef(node, &shadowed_ctes,
                                  [&](const std::string& lowered) {
-                                   return temp_tables->contains(lowered);
+                                   return temp_tables.contains(lowered);
                                  });
 }
 
@@ -2559,17 +2700,20 @@ bool AstReferencesTable(const GoogleSqlAstNode& node,
 }
 
 void PurgeUdfSessionDefinitions(uint64_t session_id) {
-  auto& definitions = UdfRegistryStateForThread().definitions;
-  for (auto it = definitions.begin(); it != definitions.end();) {
-    std::vector<SqlUdf>& bucket = it->second;
-    std::erase_if(bucket, [session_id](const SqlUdf& udf) {
-      return udf.owner_session == session_id;
-    });
-    if (bucket.empty()) {
-      it = definitions.erase(it);
-    } else {
-      ++it;
-    }
+  if (session_id == 0) {
+    DefaultScopeUdfs().clear();
+    return;
+  }
+  {
+    auto& shard =
+        SharedUdfShards()[SharedSessionShardIndex<UdfMap>(session_id)];
+    std::scoped_lock lk(shard.mu);
+    shard.by_session.erase(session_id);
+  }
+  auto& pinned = ThreadPinnedUdfRegistry();
+  if (pinned.scope == session_id) {
+    pinned.entry.reset();
+    pinned.scope = 0;
   }
 }
 

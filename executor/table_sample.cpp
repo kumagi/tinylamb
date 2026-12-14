@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/hash.hpp"
 #include "common/status_or.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/data_chunk.hpp"
@@ -117,12 +118,7 @@ bool TableSampleExecutor::PartitionEqual::operator()(const Row& left,
   return true;
 }
 
-uint64_t TableSampleExecutor::Mix(uint64_t value) {
-  value += 0x9e3779b97f4a7c15ULL;
-  value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
-  return value ^ (value >> 31);
-}
+uint64_t TableSampleExecutor::Mix(uint64_t value) { return SplitMix64(value); }
 
 double TableSampleExecutor::NextUnit() {
   return static_cast<double>(random_() >> 11) * 0x1.0p-53;
@@ -137,9 +133,8 @@ uint64_t TableSampleExecutor::NextPriority(const RowPosition& position,
   if (position.IsValid()) {
     // A 16-bit shift would fold 16-bit+ slots into the page id bits and make
     // distinct positions share a priority. Mix both components at full width.
-    identity = Mix(static_cast<uint64_t>(position.page_id)) ^
-               (static_cast<uint64_t>(position.slot) + 0x9e3779b97f4a7c15ULL +
-                (identity << 6U) + (identity >> 2U));
+    identity = HashCombine64(Mix(static_cast<uint64_t>(position.page_id)),
+                             static_cast<uint64_t>(position.slot));
   }
   return Mix(*seed_ ^ Mix(identity));
 }

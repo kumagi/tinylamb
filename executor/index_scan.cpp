@@ -99,11 +99,8 @@ struct BatchedRejectCounts {
 inline constexpr size_t kIndexScanPrefetchDistance = 8;
 
 bool IndexScanPrefetchDisabled() {
-  // Environment configuration is sampled once; set it before the first scan.
-  static const bool disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_INDEX_SCAN_PREFETCH") !=
-      nullptr;
-  return disabled;
+  return ::tinylamb::platform::EnvTruthy(
+      "TINYLAMB_DISABLE_INDEX_SCAN_PREFETCH");
 }
 
 TransactionManager::IndexReadGuard AcquireScanIndexReadGuard(
@@ -495,6 +492,26 @@ size_t IndexScan::NextBatch(DataChunk* destination, size_t max_rows) {
     if (!iter_ || runtime_filter_rejects_all_) {
       ReleaseIndexReadGuard();
     }
+    return 0;
+  }
+  const auto check_timeout = [&]() -> bool {
+    if (const Status ts = txn_.CheckStatementTimeout();
+        ts != Status::kSuccess) {
+      ReleaseIndexReadGuard();
+      FailWith(ts);
+      destination->Reset();
+      return false;
+    }
+    if (const Status ts = Transaction::CheckThreadStatementTimeout();
+        ts != Status::kSuccess) {
+      ReleaseIndexReadGuard();
+      FailWith(ts);
+      destination->Reset();
+      return false;
+    }
+    return true;
+  };
+  if (!check_timeout()) {
     return 0;
   }
   Row dst;

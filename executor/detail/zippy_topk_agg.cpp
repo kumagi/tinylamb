@@ -12,12 +12,6 @@ namespace tinylamb::relational_detail::partitioned_detail {
 namespace {
 std::atomic<uint64_t> g_zippy_topk_activations{0};
 
-inline bool IsEnvTruthy(const char* name) noexcept {
-  const char* env = ::tinylamb::platform::GetEnv(name);
-  return env != nullptr && env[0] != '\0' && std::string_view(env) != "0" &&
-         std::string_view(env) != "false";
-}
-
 inline bool CheckedAddNonNeg(int64_t a, int64_t b, int64_t* out) noexcept {
   if (b < 0) {
     return false;
@@ -27,8 +21,8 @@ inline bool CheckedAddNonNeg(int64_t a, int64_t b, int64_t* out) noexcept {
 }  // namespace
 
 bool IsZippyTopKEnabled() noexcept {
-  return IsEnvTruthy("TINYLAMB_ENABLE_ZIPPY_TOPK") &&
-         !IsEnvTruthy("TINYLAMB_DISABLE_ZIPPY_TOPK");
+  return ::tinylamb::platform::EnvTruthy("TINYLAMB_ENABLE_ZIPPY_TOPK") &&
+         !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_ZIPPY_TOPK");
 }
 
 uint64_t ZippyTopKActivationsForTest() noexcept {

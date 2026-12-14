@@ -83,7 +83,8 @@ class Optimizer {
   static StatusOr<Plan> OptimizeGrouping(
       const QueryData& core, const Plan& input,
       const std::vector<Expression>& keys,
-      const std::vector<NamedExpression>& outputs, TransactionContext& ctx);
+      const std::vector<NamedExpression>& outputs, TransactionContext& ctx,
+      const OptimizerOptions& options = OptimizerOptions::Default());
   static StatusOr<Plan> OptimizeRelational(
       std::shared_ptr<const SelectStatement> statement, Schema output_schema,
       TransactionContext& ctx);

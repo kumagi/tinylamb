@@ -19,6 +19,9 @@ class MergeJoinPlan final : public PlanBase {
                 Expression residual = Expression(),
                 std::optional<size_t> estimated_rows = std::nullopt);
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kMergeJoin;
+  }
   Executor EmitExecutor(TransactionContext& ctx) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override;
   bool InstallParameterSlots(const std::vector<Value>& parameters,
@@ -38,6 +41,11 @@ class MergeJoinPlan final : public PlanBase {
       const std::vector<Expression>& expressions,
       const std::vector<bool>& ascending,
       const std::vector<std::optional<bool>>& nulls_first) const override;
+  [[nodiscard]] Collation OrderCollation() const override {
+    return IsRightOuterJoinKind(kind_) || IsFullOuterJoinKind(kind_)
+               ? Collation::kNone
+               : left_->OrderCollation();
+  }
   void Dump(std::ostream& o, int indent) const override;
   [[nodiscard]] std::string ToString() const override;
 

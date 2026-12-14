@@ -406,12 +406,12 @@ StatusOr<std::optional<Relation>> TryExecuteYearlyMargin(
         if (block.row_count == 0) {
           continue;
         }
-        if (block.columns.size() != cols.size() ||
-            std::ranges::any_of(block.columns, [&](const auto& c) {
-              return c.int_cells.size() != block.row_count;
-            })) {
-          return Status::kCorrupt;
-        }
+        const size_t n_cols =
+            std::max(block.columns.size(), block.cached_columns.size());
+        if (n_cols != cols.size()) return Status::kCorrupt;
+        for (size_t i = 0; i < n_cols; ++i)
+          if (block.Column(i).int_cells.size() != block.row_count)
+            return Status::kCorrupt;
         consume(w, block);
       }
       return Status::kSuccess;
@@ -427,8 +427,8 @@ StatusOr<std::optional<Relation>> TryExecuteYearlyMargin(
       scan(*dates, tables[orders]->GetSchema(),
            std::array{order_edge->other.second, date->second},
            [&](size_t, const TlcsFile::DecodedBlock& block) {
-             const auto& k = block.columns[0];
-             const auto& d = block.columns[1];
+             const auto& k = block.Column(0);
+             const auto& d = block.Column(1);
              for (size_t r = 0; r < block.row_count; ++r) {
                if (k.IsNull(r)) continue;
                const uint64_t off = static_cast<uint64_t>(k.int_cells[r]) -
@@ -453,24 +453,24 @@ StatusOr<std::optional<Relation>> TryExecuteYearlyMargin(
            std::array{pair[0].fk, pair[1].fk, order_edge->fk, price->second,
                       discount->second, qty->second},
            [&](size_t w, const TlcsFile::DecodedBlock& block) {
-             const auto& c = block.columns;
+             auto c = [&](size_t i) -> const auto& { return block.Column(i); };
              for (size_t r = 0; r < block.row_count; ++r) {
-               if (c[0].IsNull(r) || c[1].IsNull(r) || c[2].IsNull(r) ||
-                   !std::in_range<uint32_t>(c[0].int_cells[r]) ||
-                   !std::in_range<uint32_t>(c[1].int_cells[r]))
+               if (c(0).IsNull(r) || c(1).IsNull(r) || c(2).IsNull(r) ||
+                   !std::in_range<uint32_t>(c(0).int_cells[r]) ||
+                   !std::in_range<uint32_t>(c(1).int_cells[r]))
                  continue;
                const auto* value =
-                   dict.Find(pack(c[0].int_cells[r], c[1].int_cells[r]));
+                   dict.Find(pack(c(0).int_cells[r], c(1).int_cells[r]));
                if (!value) continue;
-               const uint64_t off = static_cast<uint64_t>(c[2].int_cells[r]) -
+               const uint64_t off = static_cast<uint64_t>(c(2).int_cells[r]) -
                                     static_cast<uint64_t>(key.min_int);
                if (off > span || !lookup[off]) continue;
                auto& out = sums[w][(value->group * static_cast<size_t>(years)) +
                                    lookup[off] - 1];
                out.present = true;
-               if (c[3].IsNull(r) || c[4].IsNull(r) || c[5].IsNull(r)) continue;
+               if (c(3).IsNull(r) || c(4).IsNull(r) || c(5).IsNull(r)) continue;
                auto v = [&](size_t i) {
-                 return std::bit_cast<double>(c[i].int_cells[r]);
+                 return std::bit_cast<double>(c(i).int_cells[r]);
                };
                out.value += (v(3) * (1.0 - v(4))) - (value->cost * v(5));
                out.seen = true;
@@ -532,8 +532,7 @@ StatusOr<std::optional<Relation>> TryExecuteYearlyMargin(
 StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
     TransactionContext& context, const SelectStatement& statement,
     const CteMap& ctes) {
-  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_MARKET_SHARE_ROUTES") !=
-      nullptr) {
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_MARKET_SHARE_ROUTES")) {
     return std::optional<Relation>{};
   }
   if (!statement.WithQueries().empty() || !statement.UnionAll().empty() ||
@@ -1297,6 +1296,7 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
   struct DenseMult {
     int64_t min_k{std::numeric_limits<int64_t>::max()};
     int64_t max_k{std::numeric_limits<int64_t>::min()};
+    std::shared_ptr<QueryMemoryCharge> arr_charge;
     std::vector<uint32_t> arr;
     FlatIntKeyMap<uint32_t> map;
     [[nodiscard]] uint32_t Get(int64_t k) const noexcept {
@@ -1311,90 +1311,111 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
       return p != nullptr ? *p : 0;
     }
   };
+  auto pair_cols = [](slot_t a, slot_t b) {
+    return a == b ? std::vector<slot_t>{a}
+                  : std::vector<slot_t>{std::min(a, b), std::max(a, b)};
+  };
+  auto pk_bounds = [](const LSTableStore& st, slot_t pk, int64_t* gmin,
+                      int64_t* gmax) -> size_t {
+    *gmin = std::numeric_limits<int64_t>::max();
+    *gmax = std::numeric_limits<int64_t>::min();
+    for (const LSTablePageBlock& blk : st.blocks) {
+      if (blk.row_count == 0) continue;
+      const auto& c_pk = blk.columns[pk];
+      if (!c_pk.has_min_max) return 0;
+      *gmin = std::min(*gmin, c_pk.min_int);
+      *gmax = std::max(*gmax, c_pk.max_int);
+    }
+    if (*gmin > *gmax) return 0;
+    const uint64_t d =
+        static_cast<uint64_t>(*gmax) - static_cast<uint64_t>(*gmin);
+    return d < 20000000 ? static_cast<size_t>(d) + 1 : 0;
+  };
+  auto reserve_dense =
+      [](size_t span, size_t* cnt_bytes) -> std::shared_ptr<QueryMemoryCharge> {
+    constexpr size_t kElem = sizeof(std::atomic<uint32_t>) + sizeof(uint32_t);
+    if (span == 0 || span > SIZE_MAX / kElem) {
+      return nullptr;
+    }
+    *cnt_bytes = span * sizeof(std::atomic<uint32_t>);
+    return TryReserveQueryMemory(span * kElem);
+  };
+  auto finish_dense =
+      [](DenseMult& dst, std::vector<std::atomic<uint32_t>>& cnt,
+         std::shared_ptr<QueryMemoryCharge>& charge, size_t cnt_bytes,
+         size_t span, int64_t gmin, int64_t gmax) {
+        dst.arr.resize(span);
+        for (size_t i = 0; i < span; ++i) {
+          dst.arr[i] = cnt[i].load(std::memory_order_relaxed);
+        }
+        std::vector<std::atomic<uint32_t>>().swap(cnt);
+        charge->Release(cnt_bytes);
+        dst.arr_charge = std::move(charge);
+        dst.min_k = gmin;
+        dst.max_k = gmax;
+      };
   DenseMult cust_mult;
   bool cust_fast = false;
   if (local_filters[cust_idx].empty()) {
-    std::vector<slot_t> ccols{cust_pk_slot, cust_n1_slot};
-    std::ranges::sort(ccols);
-    ccols.erase(std::ranges::unique(ccols).begin(), ccols.end());
+    std::vector<slot_t> ccols = pair_cols(cust_pk_slot, cust_n1_slot);
     if (auto st = GetOrBuildLSTableStore(context.txn_, *tables[cust_idx], true,
                                          &ccols, false);
         st && !st->blocks.empty() && st->HasColumn(cust_pk_slot) &&
         st->HasColumn(cust_n1_slot)) {
-      int64_t gmin = std::numeric_limits<int64_t>::max();
-      int64_t gmax = std::numeric_limits<int64_t>::min();
-      bool all_mm = true;
-      for (const LSTablePageBlock& blk : st->blocks) {
-        if (blk.row_count == 0) {
-          continue;
-        }
-        const auto& c_pk = blk.columns[cust_pk_slot];
-        if (!c_pk.has_min_max) {
-          all_mm = false;
-          break;
-        }
-        gmin = std::min(gmin, c_pk.min_int);
-        gmax = std::max(gmax, c_pk.max_int);
-      }
-      if (all_mm && gmin <= gmax &&
-          static_cast<uint64_t>(gmax) - static_cast<uint64_t>(gmin) <
-              20000000) {
-        const size_t span = static_cast<size_t>(static_cast<uint64_t>(gmax) -
-                                                static_cast<uint64_t>(gmin)) +
-                            1;
-        std::vector<std::atomic<uint32_t>> cnt(span);
-        std::atomic<size_t> matched{0};
-        std::atomic<bool> c_timed_out{false};
-        const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
-        const size_t nb = st->blocks.size();
-        const size_t nw = std::max<size_t>(1, ParallelWorkerCount(nb));
-        auto scan_c = [&](size_t w) {
-          Transaction::ScopedThreadStatementDeadline deadline_guard(
-              deadline_ns);
-          size_t lcnt = 0;
-          for (size_t b = w; b < nb; b += nw) {
+      int64_t gmin = 0;
+      int64_t gmax = 0;
+      if (const size_t span = pk_bounds(*st, cust_pk_slot, &gmin, &gmax)) {
+        size_t cnt_bytes = 0;
+        if (auto charge = reserve_dense(span, &cnt_bytes)) {
+          std::vector<std::atomic<uint32_t>> cnt(span);
+          std::atomic<size_t> matched{0};
+          std::atomic<bool> c_timed_out{false};
+          const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+          const size_t nb = st->blocks.size();
+          const size_t nw = std::max<size_t>(1, ParallelWorkerCount(nb));
+          auto scan_c = [&](size_t w) {
+            Transaction::ScopedThreadStatementDeadline deadline_guard(
+                deadline_ns);
+            size_t lcnt = 0;
+            for (size_t b = w; b < nb; b += nw) {
+              if (c_timed_out.load(std::memory_order_relaxed)) {
+                return;
+              }
+              if (Transaction::CheckThreadStatementTimeout() !=
+                  Status::kSuccess) {
+                c_timed_out.store(true, std::memory_order_relaxed);
+                return;
+              }
+              const LSTablePageBlock& blk = st->blocks[b];
+              const auto& c_pk = blk.columns[cust_pk_slot];
+              const auto& c_nk = blk.columns[cust_n1_slot];
+              for (uint32_t r = 0; r < blk.row_count; ++r) {
+                if ((c_pk.has_null && c_pk.IsNull(r)) ||
+                    (c_nk.has_null && c_nk.IsNull(r))) {
+                  continue;
+                }
+                const uint32_t* nm = n1_mult.Find(c_nk.IntAt(r));
+                if (nm == nullptr) {
+                  continue;
+                }
+                cnt[static_cast<size_t>(static_cast<uint64_t>(c_pk.IntAt(r)) -
+                                        static_cast<uint64_t>(gmin))]
+                    .fetch_add(*nm, std::memory_order_relaxed);
+                ++lcnt;
+              }
+            }
+            matched.fetch_add(lcnt, std::memory_order_relaxed);
+          };
+          if (RunParallelTasks(nw, scan_c) == Status::kSuccess) {
             if (c_timed_out.load(std::memory_order_relaxed)) {
-              return;
+              RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
             }
-            if (Transaction::CheckThreadStatementTimeout() !=
-                Status::kSuccess) {
-              c_timed_out.store(true, std::memory_order_relaxed);
-              return;
+            if (matched.load(std::memory_order_relaxed) == 0) {
+              return std::optional<Relation>(make_empty_result());
             }
-            const LSTablePageBlock& blk = st->blocks[b];
-            const auto& c_pk = blk.columns[cust_pk_slot];
-            const auto& c_nk = blk.columns[cust_n1_slot];
-            for (uint32_t r = 0; r < blk.row_count; ++r) {
-              if ((c_pk.has_null && c_pk.IsNull(r)) ||
-                  (c_nk.has_null && c_nk.IsNull(r))) {
-                continue;
-              }
-              const uint32_t* nm = n1_mult.Find(c_nk.IntAt(r));
-              if (nm == nullptr) {
-                continue;
-              }
-              cnt[static_cast<size_t>(static_cast<uint64_t>(c_pk.IntAt(r)) -
-                                      static_cast<uint64_t>(gmin))]
-                  .fetch_add(*nm, std::memory_order_relaxed);
-              ++lcnt;
-            }
+            finish_dense(cust_mult, cnt, charge, cnt_bytes, span, gmin, gmax);
+            cust_fast = true;
           }
-          matched.fetch_add(lcnt, std::memory_order_relaxed);
-        };
-        if (RunParallelTasks(nw, scan_c) == Status::kSuccess) {
-          if (c_timed_out.load(std::memory_order_relaxed)) {
-            RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
-          }
-          if (matched.load(std::memory_order_relaxed) == 0) {
-            return std::optional<Relation>(make_empty_result());
-          }
-          cust_mult.arr.resize(span);
-          for (size_t i = 0; i < span; ++i) {
-            cust_mult.arr[i] = cnt[i].load(std::memory_order_relaxed);
-          }
-          cust_mult.min_k = gmin;
-          cust_mult.max_k = gmax;
-          cust_fast = true;
         }
       }
     }
@@ -1465,128 +1486,106 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
             lit.Collation() != 0) {
           return std::optional<Relation>{};
         }
-        std::vector<slot_t> pcols{part_pk_slot, flt_slot};
-        std::ranges::sort(pcols);
-        pcols.erase(std::ranges::unique(pcols).begin(), pcols.end());
+        std::vector<slot_t> pcols = pair_cols(part_pk_slot, flt_slot);
         if (auto st = GetOrBuildLSTableStore(context.txn_, *tables[*part_idx],
                                              true, &pcols, false);
             st && !st->blocks.empty() && st->HasColumn(part_pk_slot) &&
             st->HasColumn(flt_slot)) {
-          int64_t gmin = std::numeric_limits<int64_t>::max();
-          int64_t gmax = std::numeric_limits<int64_t>::min();
-          bool all_mm = true;
-          for (const LSTablePageBlock& blk : st->blocks) {
-            if (blk.row_count == 0) {
-              continue;
-            }
-            const auto& c_pk = blk.columns[part_pk_slot];
-            if (!c_pk.has_min_max) {
-              all_mm = false;
-              break;
-            }
-            gmin = std::min(gmin, c_pk.min_int);
-            gmax = std::max(gmax, c_pk.max_int);
-          }
-          if (all_mm && gmin <= gmax &&
-              static_cast<uint64_t>(gmax) - static_cast<uint64_t>(gmin) <
-                  20000000) {
-            const size_t span =
-                static_cast<size_t>(static_cast<uint64_t>(gmax) -
-                                    static_cast<uint64_t>(gmin)) +
-                1;
-            std::vector<std::atomic<uint32_t>> cnt(span);
-            std::atomic<size_t> matched{0};
-            const size_t nb = st->blocks.size();
-            const size_t nw = std::max<size_t>(1, ParallelWorkerCount(nb));
-            const bool is_str = lit.type == ValueType::kVarChar;
-            const std::string_view want_sv =
-                is_str ? std::string_view(lit.value.varchar_value)
-                       : std::string_view{};
-            const int64_t want_i = is_str ? 0 : lit.value.int_value;
-            std::atomic<bool> p_timed_out{false};
-            const int64_t deadline_ns =
-                Transaction::ThreadStatementDeadlineNs();
-            auto scan_p = [&](size_t w) {
-              Transaction::ScopedThreadStatementDeadline deadline_guard(
-                  deadline_ns);
-              size_t lcnt = 0;
-              for (size_t b = w; b < nb; b += nw) {
-                if (p_timed_out.load(std::memory_order_relaxed)) {
-                  return;
-                }
-                if (Transaction::CheckThreadStatementTimeout() !=
-                    Status::kSuccess) {
-                  p_timed_out.store(true, std::memory_order_relaxed);
-                  return;
-                }
-                const LSTablePageBlock& blk = st->blocks[b];
-                const uint32_t nr = blk.row_count;
-                if (nr == 0) {
-                  continue;
-                }
-                const auto& c_pk = blk.columns[part_pk_slot];
-                const auto& c_fl = blk.columns[flt_slot];
-                if (is_str && c_fl.dict != nullptr && c_fl.dict->active &&
-                    !c_fl.dict_codes.empty()) {
-                  uint32_t want_code = UINT32_MAX;
-                  const size_t n_ent = c_fl.dict->StringEntryCount();
-                  for (size_t ci = 0; ci < n_ent; ++ci) {
-                    if (c_fl.dict->StringEntryAt(ci) == want_sv) {
-                      want_code = static_cast<uint32_t>(ci);
-                      break;
-                    }
+          int64_t gmin = 0;
+          int64_t gmax = 0;
+          if (const size_t span = pk_bounds(*st, part_pk_slot, &gmin, &gmax)) {
+            size_t cnt_bytes = 0;
+            if (auto charge = reserve_dense(span, &cnt_bytes)) {
+              std::vector<std::atomic<uint32_t>> cnt(span);
+              std::atomic<size_t> matched{0};
+              const size_t nb = st->blocks.size();
+              const size_t nw = std::max<size_t>(1, ParallelWorkerCount(nb));
+              const bool is_str = lit.type == ValueType::kVarChar;
+              const std::string_view want_sv =
+                  is_str ? std::string_view(lit.value.varchar_value)
+                         : std::string_view{};
+              const int64_t want_i = is_str ? 0 : lit.value.int_value;
+              std::atomic<bool> p_timed_out{false};
+              const int64_t deadline_ns =
+                  Transaction::ThreadStatementDeadlineNs();
+              auto scan_p = [&](size_t w) {
+                Transaction::ScopedThreadStatementDeadline deadline_guard(
+                    deadline_ns);
+                size_t lcnt = 0;
+                for (size_t b = w; b < nb; b += nw) {
+                  if (p_timed_out.load(std::memory_order_relaxed)) {
+                    return;
                   }
-                  if (want_code == UINT32_MAX) {
+                  if (Transaction::CheckThreadStatementTimeout() !=
+                      Status::kSuccess) {
+                    p_timed_out.store(true, std::memory_order_relaxed);
+                    return;
+                  }
+                  const LSTablePageBlock& blk = st->blocks[b];
+                  const uint32_t nr = blk.row_count;
+                  if (nr == 0) {
                     continue;
                   }
-                  const auto wc = static_cast<uint8_t>(want_code);
-                  const uint8_t* codes = c_fl.dict_codes.data();
-                  for (uint32_t r = 0; r < nr; ++r) {
-                    if ((c_fl.has_null && c_fl.IsNull(r)) || codes[r] != wc ||
-                        (c_pk.has_null && c_pk.IsNull(r))) {
+                  const auto& c_pk = blk.columns[part_pk_slot];
+                  const auto& c_fl = blk.columns[flt_slot];
+                  if (is_str && c_fl.dict != nullptr && c_fl.dict->active &&
+                      !c_fl.dict_codes.empty()) {
+                    uint32_t want_code = UINT32_MAX;
+                    const size_t n_ent = c_fl.dict->StringEntryCount();
+                    for (size_t ci = 0; ci < n_ent; ++ci) {
+                      if (c_fl.dict->StringEntryAt(ci) == want_sv) {
+                        want_code = static_cast<uint32_t>(ci);
+                        break;
+                      }
+                    }
+                    if (want_code == UINT32_MAX) {
                       continue;
                     }
-                    cnt[static_cast<size_t>(
-                            static_cast<uint64_t>(c_pk.IntAt(r)) -
-                            static_cast<uint64_t>(gmin))]
-                        .fetch_add(1U, std::memory_order_relaxed);
-                    ++lcnt;
-                  }
-                } else {
-                  for (uint32_t r = 0; r < nr; ++r) {
-                    if ((c_fl.has_null && c_fl.IsNull(r)) ||
-                        (c_pk.has_null && c_pk.IsNull(r))) {
-                      continue;
+                    const auto wc = static_cast<uint8_t>(want_code);
+                    const uint8_t* codes = c_fl.dict_codes.data();
+                    for (uint32_t r = 0; r < nr; ++r) {
+                      if ((c_fl.has_null && c_fl.IsNull(r)) || codes[r] != wc ||
+                          (c_pk.has_null && c_pk.IsNull(r))) {
+                        continue;
+                      }
+                      cnt[static_cast<size_t>(
+                              static_cast<uint64_t>(c_pk.IntAt(r)) -
+                              static_cast<uint64_t>(gmin))]
+                          .fetch_add(1U, std::memory_order_relaxed);
+                      ++lcnt;
                     }
-                    const bool hit = is_str ? (c_fl.VarcharAt(r) == want_sv)
-                                            : (c_fl.IntAt(r) == want_i);
-                    if (!hit) {
-                      continue;
+                  } else {
+                    for (uint32_t r = 0; r < nr; ++r) {
+                      if ((c_fl.has_null && c_fl.IsNull(r)) ||
+                          (c_pk.has_null && c_pk.IsNull(r))) {
+                        continue;
+                      }
+                      const bool hit = is_str ? (c_fl.VarcharAt(r) == want_sv)
+                                              : (c_fl.IntAt(r) == want_i);
+                      if (!hit) {
+                        continue;
+                      }
+                      cnt[static_cast<size_t>(
+                              static_cast<uint64_t>(c_pk.IntAt(r)) -
+                              static_cast<uint64_t>(gmin))]
+                          .fetch_add(1U, std::memory_order_relaxed);
+                      ++lcnt;
                     }
-                    cnt[static_cast<size_t>(
-                            static_cast<uint64_t>(c_pk.IntAt(r)) -
-                            static_cast<uint64_t>(gmin))]
-                        .fetch_add(1U, std::memory_order_relaxed);
-                    ++lcnt;
                   }
                 }
+                matched.fetch_add(lcnt, std::memory_order_relaxed);
+              };
+              if (RunParallelTasks(nw, scan_p) == Status::kSuccess) {
+                if (p_timed_out.load(std::memory_order_relaxed)) {
+                  RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+                }
+                if (matched.load(std::memory_order_relaxed) == 0) {
+                  return std::optional<Relation>(make_empty_result());
+                }
+                finish_dense(part_mult, cnt, charge, cnt_bytes, span, gmin,
+                             gmax);
+                part_fast = true;
               }
-              matched.fetch_add(lcnt, std::memory_order_relaxed);
-            };
-            if (RunParallelTasks(nw, scan_p) == Status::kSuccess) {
-              if (p_timed_out.load(std::memory_order_relaxed)) {
-                RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
-              }
-              if (matched.load(std::memory_order_relaxed) == 0) {
-                return std::optional<Relation>(make_empty_result());
-              }
-              part_mult.arr.resize(span);
-              for (size_t i = 0; i < span; ++i) {
-                part_mult.arr[i] = cnt[i].load(std::memory_order_relaxed);
-              }
-              part_mult.min_k = gmin;
-              part_mult.max_k = gmax;
-              part_fast = true;
             }
           }
         }

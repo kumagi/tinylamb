@@ -413,16 +413,25 @@ Value RowAsStructValue(const Row& row, const Schema& schema) {
 }
 
 // ---- Three-valued SQL equality over struct-encoded values ------------------
-// Structs live as flat JSON objects (`{"f1":1,"f2":...}`); GoogleSQL compares
-// them positionally with full three-valued logic (a NULL anywhere yields
-// UNKNOWN, never FALSE), and field names are not part of identity.  Plain
-// scalars keep ordinary equality.
+// Structs live as flat JSON objects (`{"f1":1,"f2":...}` or `{}`); GoogleSQL
+// compares typed STRUCT values positionally (including against JSON-encoded
+// VARCHAR), while two plain VARCHAR values keep ordinary string equality.
+
+bool IsStructJsonText(std::string_view s) {
+  if (s.size() < 2 || s.front() != '{' || s.back() != '}') {
+    return false;
+  }
+  size_t i = 1;
+  while (i + 1 < s.size() &&
+         std::isspace(static_cast<unsigned char>(s[i])) != 0) {
+    ++i;
+  }
+  return s[i] == '"' || s[i] == '}';
+}
 
 bool LooksLikeStructJson(const Value& value) {
   return value.type == ValueType::kVarChar &&
-         value.value.varchar_value.size() >= 2 &&
-         value.value.varchar_value.front() == '{' &&
-         value.value.varchar_value.back() == '}';
+         IsStructJsonText(value.value.varchar_value);
 }
 
 bool IsStructValue(const Value& value) {
@@ -540,76 +549,6 @@ bool JsonObjectFieldTexts(std::string_view json,
 // 1 = TRUE, 0 = FALSE, -1 = UNKNOWN.
 StatusOr<int> ThreeValuedEqualsImpl(const Value& left, const Value& right);
 
-int CompareEncodedField(std::string_view raw_left, std::string_view raw_right) {
-  auto trim = [](std::string_view s) {
-    size_t b = 0;
-    size_t e = s.size();
-    while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) {
-      ++b;
-    }
-    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) {
-      --e;
-    }
-    return s.substr(b, e - b);
-  };
-  const std::string_view l = trim(raw_left);
-  const std::string_view r = trim(raw_right);
-  if (l.empty() || r.empty()) {
-    return l == r ? 1 : 0;
-  }
-  // Match AST StructJsonCompare: only the unquoted JSON null token is SQL NULL;
-  // quoted "\"null\"" is a regular string literal and compares normally below.
-  if (l == "null" || r == "null") {
-    return -1;
-  }
-  if (l.front() == '{' && l.back() == '}' && r.front() == '{' &&
-      r.back() == '}') {
-    std::vector<std::string_view> lv;
-    std::vector<std::string_view> rv;
-    if (!JsonObjectFieldTexts(l, &lv) || !JsonObjectFieldTexts(r, &rv)) {
-      return l == r ? 1 : 0;
-    }
-    if (lv.size() != rv.size()) {
-      return 0;
-    }
-    bool saw_unknown = false;
-    for (size_t i = 0; i < lv.size(); ++i) {
-      const int field = CompareEncodedField(lv[i], rv[i]);
-      if (field == 0) {
-        return 0;
-      }
-      if (field < 0) {
-        saw_unknown = true;
-      }
-    }
-    return saw_unknown ? -1 : 1;
-  }
-  if (l.front() == '"' && l.back() == '"' && r.front() == '"' &&
-      r.back() == '"') {
-    // String values: compare contents.  Contents may themselves be encoded
-    // structs (nested fields), so recurse after stripping the quotes.
-    const std::string_view inner_l = l.substr(1, l.size() - 2);
-    const std::string_view inner_r = r.substr(1, r.size() - 2);
-    if (!inner_l.empty() && !inner_r.empty() && inner_l.front() == '{' &&
-        inner_l.back() == '}' && inner_r.front() == '{' &&
-        inner_r.back() == '}') {
-      return CompareEncodedField(inner_l, inner_r);
-    }
-    return inner_l == inner_r ? 1 : 0;
-  }
-  if (l == r) {
-    return 1;
-  }
-  // Numeric comparison so "1" vs "1.0" agrees with scalar semantics.
-  try {
-    const double ld = std::stod(std::string(l));
-    const double rd = std::stod(std::string(r));
-    return ld == rd ? 1 : 0;
-  } catch (const std::exception&) {
-    return 0;
-  }
-}
-
 StatusOr<int> ThreeValuedEqualsImpl(const Value& left, const Value& right) {
   if (left.IsNull() || right.IsNull()) {
     return -1;
@@ -651,31 +590,11 @@ StatusOr<int> ThreeValuedEqualsImpl(const Value& left, const Value& right) {
     }
     return saw_unknown ? -1 : 1;
   }
-  if (LooksLikeStructJson(left) && LooksLikeStructJson(right)) {
-    std::vector<std::string_view> lv;
-    std::vector<std::string_view> rv;
-    if (!JsonObjectFieldTexts(left.value.varchar_value, &lv) ||
-        !JsonObjectFieldTexts(right.value.varchar_value, &rv)) {
-      return left.value.varchar_value == right.value.varchar_value ? 1 : 0;
-    }
-    if (lv.size() != rv.size()) {
-      return 0;
-    }
-    bool saw_unknown = false;
-    for (size_t i = 0; i < lv.size(); ++i) {
-      const int field = CompareEncodedField(lv[i], rv[i]);
-      if (field == 0) {
-        return 0;
-      }
-      if (field < 0) {
-        saw_unknown = true;
-      }
-    }
-    return saw_unknown ? -1 : 1;
-  }
-  // Mixed types take the canonical `=` path: numeric promotion decides
-  // INT64-vs-DOUBLE (1 IN (SELECT 1.0) is TRUE, mirroring `1 = 1.0`), and
-  // genuinely incomparable operands retain their comparison error.
+  // Mixed types and plain VARCHAR pairs take the canonical `=` path: numeric
+  // promotion decides INT64-vs-DOUBLE (1 IN (SELECT 1.0) is TRUE), STRUCT vs
+  // JSON-encoded VARCHAR uses EvaluateStructJsonBinary, plain VARCHAR vs
+  // VARCHAR compares as raw strings, and incomparable operands keep their
+  // error.
   {
     StatusOr<Value> eq = TryBinary(BinaryOperation::kEquals, left, right);
     if (!eq.HasValue()) {
@@ -693,8 +612,8 @@ StatusOr<int> ThreeValuedEqualsImpl(const Value& left, const Value& right) {
 // Three-valued equality entry point for quantified comparisons
 // (__quantified__ element tests): propagates comparison errors (e.g.
 // collation conflicts or incomparable types) to match subquery IN/ANY/ALL.
-// Struct-shaped operands take the positional JSON path; plain strings keep
-// ordinary (never JSON-parsed) equality.
+// Typed STRUCT operands compare positionally (including against JSON-encoded
+// VARCHAR); plain VARCHAR pairs keep ordinary string equality.
 StatusOr<int> ThreeValuedEquals(const Value& left, const Value& right) {
   return ThreeValuedEqualsImpl(left, right);
 }
@@ -1823,16 +1742,14 @@ StatusOr<Value> TryEvaluate(  // NOLINT(misc-no-recursion)
                op == BinaryOperation::kGreaterThan ||
                op == BinaryOperation::kGreaterThanEquals;
       };
-      const char* qrs_disable = ::tinylamb::platform::GetEnv(
-          "TINYLAMB_DISABLE_QUANTIFIED_RANGE_SUMMARY");
       const bool want_quantified_range =
           !has_own_ctes && !value.Exists() && value.Test() &&
           !value.ArrayResult() && !value.Negated() &&
           (value.Mode() == QuantifierMode::kAny ||
            value.Mode() == QuantifierMode::kAll) &&
           quantified_range_op(value.Op()) &&
-          (qrs_disable == nullptr || qrs_disable[0] == '\0' ||
-           qrs_disable[0] == '0');
+          !::tinylamb::platform::EnvTruthy(
+              "TINYLAMB_DISABLE_QUANTIFIED_RANGE_SUMMARY");
       std::optional<Value> pre_evaluated_test;
       std::optional<QuantifiedProbeSpec> quantified_spec;
       if (want_quantified_range) {
@@ -2020,7 +1937,7 @@ StatusOr<Value> TryEvaluate(  // NOLINT(misc-no-recursion)
         // miss with the build-time NULL flag); blocks the per-miss rescan.
         bool hash_decided = false;
         const bool structural_members =
-            IsStructValue(test) || test.type == ValueType::kArray;
+            test.type == ValueType::kStruct || test.type == ValueType::kArray;
         // Hash membership is exact only when the probe sits in the build's
         // comparison domain (same type tag, same unsigned tag); a mixed
         // domain must take the rescan path where `=` promotion decides.
@@ -2162,8 +2079,7 @@ StatusOr<Value> TryEvaluate(  // NOLINT(misc-no-recursion)
             } else {
               // Accept only canonical decimal integers within exact double
               // precision (<= 15 digits, i.e. < 10^15 < 2^53) so raw text
-              // equality is guaranteed identical to CompareEncodedField's
-              // std::stod comparison.
+              // equality matches JSON numeric comparison.
               size_t pos = 0;
               if (f[pos] == '-') {
                 ++pos;
@@ -2195,7 +2111,7 @@ StatusOr<Value> TryEvaluate(  // NOLINT(misc-no-recursion)
           saw_null = false;
           found = false;
         } else if (uncorrelated && context.execution_runtime() != nullptr &&
-                   structural_members && IsStructValue(test)) {
+                   structural_members && test.type == ValueType::kStruct) {
           const void* membership_node = expression.get();
           auto [cached, inserted] =
               context.execution_runtime()

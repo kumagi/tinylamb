@@ -13,24 +13,15 @@
 namespace tinylamb {
 
 namespace {
-std::atomic<uint64_t> g_polar_router_activations{0};
+alignas(64) std::atomic<uint64_t> g_polar_router_activations{0};
 
-bool EnvTruthy(const char* name) noexcept {
-  const char* env = ::tinylamb::platform::GetEnv(name);
-  if (env == nullptr || env[0] == '\0') {
-    return false;
-  }
-  const std::string_view sv(env);
-  return sv != "0" && sv != "false" && sv != "FALSE" && sv != "off" &&
-         sv != "OFF";
-}
 }  // namespace
 
 bool PolarRouterEnabled() noexcept {
-  if (EnvTruthy("TINYLAMB_DISABLE_POLAR_ROUTER")) {
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_POLAR_ROUTER")) {
     return false;
   }
-  return EnvTruthy("TINYLAMB_ENABLE_POLAR_ROUTER");
+  return ::tinylamb::platform::EnvTruthy("TINYLAMB_ENABLE_POLAR_ROUTER");
 }
 
 uint64_t PolarRouterActivationsForTest() noexcept {

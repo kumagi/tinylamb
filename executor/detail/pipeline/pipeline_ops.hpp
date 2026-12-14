@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "common/runtime_filter.hpp"
 #include "executor/detail/ooc/spillable_store.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/detail/scan_filter.hpp"
@@ -72,6 +73,7 @@ class ChunkVectorSource final : public PipelineSource {
 
  private:
   struct alignas(64) WorkerCursor {
+    size_t next_chunk{0};
     size_t chunk_idx{std::numeric_limits<size_t>::max()};
     size_t row_in_chunk{0};
   };
@@ -80,7 +82,7 @@ class ChunkVectorSource final : public PipelineSource {
   uint64_t total_rows_{0};
   size_t idx_{0};
   size_t row_in_chunk_{0};
-  alignas(64) std::atomic<size_t> parallel_chunk_cursor_{0};
+  size_t parallel_worker_count_{1};
   std::vector<WorkerCursor> worker_cursors_;
   std::string label_;
 };
@@ -112,9 +114,14 @@ class RowVectorSource final : public PipelineSource {
   [[nodiscard]] std::string Describe() const override { return label_; }
 
  private:
+  struct alignas(64) WorkerCursor {
+    size_t next_row{0};
+    size_t end_row{0};
+  };
+
   std::vector<Row> rows_;
   size_t idx_{0};
-  alignas(64) std::atomic<size_t> parallel_row_cursor_{0};
+  std::vector<WorkerCursor> worker_cursors_;
   std::string label_;
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard_;
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
@@ -188,18 +195,8 @@ class ParallelTableScanSource final : public PipelineSource {
     slot_t output_col{0};
     ValueType type{ValueType::kNull};
   };
-  struct VarcharRuntimeFilterEntry {
-    std::shared_ptr<const RuntimeFilterGroup> group;
-    slot_t table_col{0};
-    slot_t output_col{0};
-  };
-  struct CompositeRuntimeFilterEntry {
-    std::shared_ptr<const RuntimeFilterGroup> group;
-    std::vector<slot_t> table_cols;
-    std::vector<slot_t> output_cols;
-    std::vector<uint8_t> case_insensitive;
-  };
   struct alignas(64) WorkerState {
+    size_t next_morsel{0};
     std::optional<Iterator> iter;
     TypedCellBatch typed_batch;
     DataChunk typed_chunk;
@@ -258,7 +255,6 @@ class ParallelTableScanSource final : public PipelineSource {
   bool use_full_scan_tlcs_{false};
   bool opened_{false};
   size_t active_workers_{1};
-  alignas(64) std::atomic<size_t> next_morsel_{0};
   std::vector<WorkerState> workers_;
 };
 
@@ -270,6 +266,7 @@ class SpillableStoreSource final : public PipelineSource {
 
   Status Open(PipelineContext* ctx) override {
     (void)ctx;
+    eof_ = false;
     active_chunk_.Reset();
     active_row_ = 0;
     // T3511: a null store used to report success while NextBatch() then
@@ -280,6 +277,9 @@ class SpillableStoreSource final : public PipelineSource {
       return StatusError(StatusCode::kInvalidArgument,
                          "SpillableStoreSource opened without a spill store");
     }
+    active_view_ = nullptr;
+    active_chunk_.Reset();
+    active_row_ = 0;
     return store_->ResetCursor();
   }
   StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
@@ -287,9 +287,11 @@ class SpillableStoreSource final : public PipelineSource {
   [[nodiscard]] std::string Describe() const override { return label_; }
 
  private:
+  const DataChunk* active_view_{nullptr};
   std::unique_ptr<SpillableStore> store_;
   DataChunk active_chunk_;
   size_t active_row_{0};
+  bool eof_{false};
   std::string label_;
 };
 
@@ -317,19 +319,17 @@ class FilterOp final : public PipelineOperator {
     return input_schema_;
   }
   [[nodiscard]] bool IsPassThrough() const noexcept override {
-    return always_true_;
+    return compiled_ != nullptr && compiled_->always_true;
   }
   [[nodiscard]] bool IsRowPreserving() const noexcept override {
-    return always_true_;
+    return compiled_ != nullptr && compiled_->always_true;
   }
   [[nodiscard]] bool IsParallelSafe() const noexcept override { return true; }
   [[nodiscard]] bool BlocksRuntimeFilterPushdown() const noexcept override {
     return false;
   }
   [[nodiscard]] std::unique_ptr<PipelineOperator> CloneForWorker()
-      const override {
-    return std::make_unique<FilterOp>(predicate_, input_schema_);
-  }
+      const override;
   [[nodiscard]] size_t AllPassBatches() const noexcept {
     return all_pass_batches_;
   }
@@ -337,13 +337,21 @@ class FilterOp final : public PipelineOperator {
   void DumpExplain(std::ostream& out, int indent) const override;
 
  private:
+  struct SharedCompiledFilter {
+    bool always_true{false};
+    bool always_false{false};
+    std::optional<BytecodeProgram> bytecode;
+    std::vector<uint16_t> referenced_cols;
+  };
+
+  FilterOp(Expression predicate, Schema input_schema,
+           std::shared_ptr<const SharedCompiledFilter> compiled);
+  Selection* EnsureSelection();
+
   Expression predicate_;
   Schema input_schema_;
+  std::shared_ptr<const SharedCompiledFilter> compiled_;
   std::unique_ptr<Selection> selection_;
-  bool always_true_{false};
-  bool always_false_{false};
-  std::optional<BytecodeProgram> bytecode_;
-  std::vector<uint16_t> referenced_cols_;
   std::vector<BytecodeColumnView> sel_col_views_;
   std::vector<std::vector<uint8_t>> sel_null_bufs_;
   std::vector<std::vector<std::string_view>> sel_sv_bufs_;
@@ -380,13 +388,25 @@ class ProjectOp final : public PipelineOperator {
     return true;
   }
   [[nodiscard]] std::unique_ptr<PipelineOperator> CloneForWorker()
-      const override {
-    return std::make_unique<ProjectOp>(expressions_, input_schema_);
-  }
+      const override;
 
  private:
+  struct SharedCompiledProject {
+    bool is_direct{false};
+    std::vector<size_t> direct_cols;
+    std::vector<std::optional<BytecodeProgram>> bytecodes;
+    bool all_bytecode_direct{false};
+    std::shared_ptr<const Projection> explain_projection;
+  };
+
+  ProjectOp(std::vector<NamedExpression> expressions, Schema input_schema,
+            std::shared_ptr<const SharedCompiledProject> compiled);
+  Projection* EnsureProjection();
+
   std::vector<NamedExpression> expressions_;
   Schema input_schema_;
+  std::shared_ptr<const SharedCompiledProject> compiled_;
+  std::vector<uint32_t> direct_selection_;
   std::unique_ptr<Projection> projection_;
 };
 

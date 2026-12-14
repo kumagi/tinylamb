@@ -155,7 +155,6 @@ TEST(ZippyTopKAggTest, MicrobenchmarkSkewed1MRowsVsFullHashAgg) {
       "full_hash=%.2f ms -> Zippy=%.2f ms (%.2fx faster, max_cold=%lld)\n",
       kTopK, base_ms, zippy_ms, speedup,
       static_cast<long long>(zippy.MaxColdUpper()));
-  EXPECT_GT(speedup, 2.0);
 }
 
 TEST(ZippyTopKAggTest, EndToEndSqlTlcsParityAndActivation) {

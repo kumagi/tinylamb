@@ -50,6 +50,7 @@
 #include "executor/data_chunk.hpp"
 #include "executor/delete.hpp"
 #include "executor/detail/columnar_tlcs_fast_path.hpp"
+#include "executor/detail/explain_format.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
@@ -66,6 +67,7 @@
 #include "executor/limit.hpp"
 #include "executor/pipeline_lowering.hpp"
 #include "executor/projection.hpp"
+#include "executor/query_memory.hpp"
 #include "executor/relational.hpp"
 #include "executor/selection.hpp"
 #include "executor/set_operation.hpp"
@@ -79,6 +81,7 @@
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/named_expression.hpp"
+#include "expression/proto_schema.hpp"
 #include "expression/proto_text.hpp"
 #include "expression/query_expression.hpp"
 #include "expression/rewrite.hpp"
@@ -123,7 +126,6 @@ namespace tinylamb {
 
 thread_local std::unordered_map<std::string, CompiledPlanPtr>
     thread_compiled_plans;
-thread_local std::unordered_set<std::string> thread_volatile_specialized_plans;
 
 namespace {
 thread_local uint64_t tls_sql_execution_count = 0;
@@ -410,23 +412,32 @@ Status SqlEngine::EnsureViewsRegistered(TransactionContext& ctx) {
   return Status::kSuccess;
 }
 
-StatusOr<QueryResult> SqlEngine::Execute(TransactionContext& ctx,
-                                         std::string_view sql) {
+namespace {
+
+template <typename PrepareFn>
+StatusOr<QueryResult> ExecutePreparedQuery(
+    std::string_view trace_sql, std::string* last_error,
+    std::optional<StatementType>* last_statement_type,
+    std::vector<std::string>* result_column_names,
+    std::vector<ValueType>* result_column_types,
+    std::vector<Column>* result_columns, size_t* fused_sibling_aggregates,
+    size_t* cte_restriction_pushdowns, size_t* inner_prefix_pullups,
+    size_t* cte_materialization_attempts, PrepareFn&& prepare_fn) {
   static const bool kTraceFuzzSql =
       ::tinylamb::platform::GetEnv("TINYLAMB_FUZZ_TRACE_SQL") != nullptr;
   if (kTraceFuzzSql) {
-    std::cerr << "[fuzz-sql] " << sql << "\n" << std::flush;
+    std::cerr << "[fuzz-sql] " << trace_sql << "\n" << std::flush;
   }
   ++tls_sql_execution_count;
-  fused_sibling_aggregates_ = 0;
-  cte_restriction_pushdowns_ = 0;
-  inner_prefix_pullups_ = 0;
-  cte_materialization_attempts_ = 0;
+  *fused_sibling_aggregates = 0;
+  *cte_restriction_pushdowns = 0;
+  *inner_prefix_pullups = 0;
+  *cte_materialization_attempts = 0;
   const auto started = tls_sql_runtime_profiling
                            ? std::chrono::steady_clock::now()
                            : std::chrono::steady_clock::time_point{};
   try {
-    StatusOr<Executor> prepared = Prepare(ctx, sql);
+    StatusOr<Executor> prepared = prepare_fn();
     if (tls_sql_runtime_profiling) {
       tls_sql_runtime_stats.prepare_ns += static_cast<uint64_t>(
           std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -436,13 +447,182 @@ StatusOr<QueryResult> SqlEngine::Execute(TransactionContext& ctx,
     if (!prepared.HasValue()) {
       return prepared.GetStatus();
     }
-    return QueryResult(std::move(prepared.Value()), last_statement_type_,
-                       result_column_names_, result_column_types_,
-                       result_columns_);
+    return QueryResult(std::move(prepared.Value()), *last_statement_type,
+                       *result_column_names, *result_column_types,
+                       *result_columns);
   } catch (const std::exception& e) {
-    last_error_ = e.what();
-    return Status(Status::kUnknown, last_error_);
+    *last_error = e.what();
+    return Status(Status::kUnknown, *last_error);
   }
+}
+
+char ParamTypeSignatureChar(const Value& value) noexcept {
+  if (value.IsNull()) {
+    return 'N';
+  }
+  switch (value.type) {
+    case ValueType::kNull:
+      return 'N';
+    case ValueType::kInt64:
+      return 'I';
+    case ValueType::kDouble:
+      return 'D';
+    case ValueType::kVarChar:
+      return 'S';
+    case ValueType::kDate:
+      return 'd';
+    case ValueType::kBytes:
+      return value.IsVector() ? 'V' : 'B';
+    case ValueType::kNumeric:
+      return 'U';
+    case ValueType::kArray:
+      return 'A';
+    case ValueType::kStruct:
+      return 'T';
+  }
+  return '?';
+}
+
+std::string ParamTypesSignature(const std::vector<Value>& parameters) {
+  std::string sig;
+  sig.reserve(parameters.size());
+  for (const Value& value : parameters) {
+    sig.push_back(ParamTypeSignatureChar(value));
+  }
+  return sig;
+}
+
+class ParameterizedSpecLruCache {
+ public:
+  static constexpr size_t kMaxEntries = 256;
+  static constexpr size_t kMaxKeyBytes = 1ULL << 20;
+
+  struct Key {
+    std::string sql;
+    std::string param_types_sig;
+    SqlEngine::ForUpdateWaitMode wait_mode{SqlEngine::ForUpdateWaitMode::kWait};
+    bool operator==(const Key& other) const = default;
+  };
+  struct KeyView {
+    std::string_view sql;
+    std::string_view param_types_sig;
+    SqlEngine::ForUpdateWaitMode wait_mode{SqlEngine::ForUpdateWaitMode::kWait};
+  };
+  struct KeyHash {
+    using is_transparent = void;
+    static size_t HashParts(std::string_view sql, std::string_view sig,
+                            SqlEngine::ForUpdateWaitMode wait_mode) noexcept {
+      size_t h = std::hash<std::string_view>{}(sql);
+      h ^= std::hash<std::string_view>{}(sig) * 0x9e3779b97f4a7c15ULL;
+      h ^= static_cast<size_t>(wait_mode) + 0x517cc1b727220a95ULL;
+      return h;
+    }
+    size_t operator()(const Key& k) const noexcept {
+      return HashParts(k.sql, k.param_types_sig, k.wait_mode);
+    }
+    size_t operator()(const KeyView& k) const noexcept {
+      return HashParts(k.sql, k.param_types_sig, k.wait_mode);
+    }
+  };
+  struct KeyEqual {
+    using is_transparent = void;
+    template <typename A, typename B>
+    bool operator()(const A& a, const B& b) const noexcept {
+      return a.wait_mode == b.wait_mode &&
+             a.param_types_sig == b.param_types_sig && a.sql == b.sql;
+    }
+  };
+
+  const ParameterizedTemplatePlan* FindAndTouch(
+      std::string_view sql, std::string_view sig,
+      SqlEngine::ForUpdateWaitMode wait_mode) {
+    const auto it = index_.find(KeyView{sql, sig, wait_mode});
+    if (it == index_.end()) {
+      return nullptr;
+    }
+    lru_.splice(lru_.begin(), lru_, it->second);
+    return &it->second->plan;
+  }
+
+  void Put(std::string_view sql, std::string_view sig,
+           SqlEngine::ForUpdateWaitMode wait_mode,
+           ParameterizedTemplatePlan plan) {
+    const size_t key_size = sql.size() + sig.size();
+    if (!plan.templatable || key_size > kMaxKeyBytes) {
+      return;
+    }
+    if (const auto existing = index_.find(KeyView{sql, sig, wait_mode});
+        existing != index_.end()) {
+      existing->second->plan = std::move(plan);
+      lru_.splice(lru_.begin(), lru_, existing->second);
+      return;
+    }
+    while (!lru_.empty() && (lru_.size() >= kMaxEntries ||
+                             key_bytes_ + key_size > kMaxKeyBytes)) {
+      const auto last = std::prev(lru_.end());
+      const KeyView victim{last->key.sql, last->key.param_types_sig,
+                           last->key.wait_mode};
+      key_bytes_ -= std::min(
+          key_bytes_, last->key.sql.size() + last->key.param_types_sig.size());
+      index_.erase(victim);
+      lru_.erase(last);
+    }
+    lru_.push_front(Entry{
+        .key = Key{.sql = std::string(sql),
+                   .param_types_sig = std::string(sig),
+                   .wait_mode = wait_mode},
+        .plan = std::move(plan),
+    });
+    key_bytes_ += key_size;
+    const auto inserted = lru_.begin();
+    index_.emplace(KeyView{inserted->key.sql, inserted->key.param_types_sig,
+                           inserted->key.wait_mode},
+                   inserted);
+  }
+
+ private:
+  struct Entry {
+    Key key;
+    ParameterizedTemplatePlan plan;
+  };
+  using List = std::list<Entry>;
+  using Index = std::unordered_map<KeyView, List::iterator, KeyHash, KeyEqual>;
+  List lru_;
+  Index index_;
+  size_t key_bytes_{0};
+};
+
+ParameterizedSpecLruCache& ThreadParameterizedSpecCache() {
+  static thread_local ParameterizedSpecLruCache cache;
+  return cache;
+}
+
+}  // namespace
+
+struct SqlEngine::PrecomputedTemplateArg {
+  SqlTemplate templated;
+  bool bind_parsed_literals{false};
+};
+
+StatusOr<QueryResult> SqlEngine::Execute(TransactionContext& ctx,
+                                         std::string_view sql) {
+  return ExecutePreparedQuery(
+      sql, &last_error_, &last_statement_type_, &result_column_names_,
+      &result_column_types_, &result_columns_, &fused_sibling_aggregates_,
+      &cte_restriction_pushdowns_, &inner_prefix_pullups_,
+      &cte_materialization_attempts_, [&]() { return Prepare(ctx, sql); });
+}
+
+StatusOr<QueryResult> SqlEngine::ExecuteParameterized(
+    TransactionContext& ctx, std::string_view sql_with_dollar_params,
+    const std::vector<Value>& parameters) {
+  return ExecutePreparedQuery(
+      sql_with_dollar_params, &last_error_, &last_statement_type_,
+      &result_column_names_, &result_column_types_, &result_columns_,
+      &fused_sibling_aggregates_, &cte_restriction_pushdowns_,
+      &inner_prefix_pullups_, &cte_materialization_attempts_, [&]() {
+        return PrepareParameterized(ctx, sql_with_dollar_params, parameters);
+      });
 }
 
 uint64_t SqlEngine::ThreadExecutionCount() { return tls_sql_execution_count; }
@@ -465,8 +645,12 @@ class StatementTimeoutExecutor final : public ExecutorBase {
   // TransactionContext that owns the Transaction (deferred drains in the
   // server). The deadline is an atomic snapshot in Transaction anyway, so
   // copying it here preserves the check semantics without a dangling pointer.
-  explicit StatementTimeoutExecutor(Executor inner, int64_t deadline_ns)
-      : inner_(std::move(inner)), deadline_ns_(deadline_ns) {}
+  explicit StatementTimeoutExecutor(
+      Executor inner, int64_t deadline_ns,
+      std::shared_ptr<const std::atomic<bool>> cancel_signal = nullptr)
+      : inner_(std::move(inner)),
+        deadline_ns_(deadline_ns),
+        cancel_signal_(std::move(cancel_signal)) {}
 
   size_t NextBatch(DataChunk* destination,
                    size_t max_rows = kDefaultVectorSize) override {
@@ -474,11 +658,11 @@ class StatementTimeoutExecutor final : public ExecutorBase {
       FailWith(ts);
       return 0;
     }
-    // Mid-batch interruption is cooperative: publish the deadline so a
-    // deadline-aware operator can call Transaction::CheckThreadStatementTimeout
-    // inside its own pull loop. This wrapper cannot interrupt an operator that
-    // never consults it; the checks below bound such operators at batch edges.
-    Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns_);
+    // Mid-batch interruption is cooperative: publish the deadline and cancel
+    // flag so a blocking operator can call
+    // Transaction::CheckThreadStatementTimeout inside its own pull loop.
+    Transaction::ScopedThreadStatementDeadline deadline_guard(
+        deadline_ns_, cancel_signal_.get());
     const size_t n = inner_->NextBatch(destination, max_rows);
     if (FailWithChildOf(*inner_)) {
       return 0;
@@ -509,6 +693,10 @@ class StatementTimeoutExecutor final : public ExecutorBase {
 
  private:
   Status CheckDeadline() const {
+    if (cancel_signal_ != nullptr &&
+        cancel_signal_->load(std::memory_order_acquire)) {
+      return StatusError(StatusCode::kQueryCanceled, "query canceled");
+    }
     if (deadline_ns_ == 0) {
       return Status::kSuccess;
     }
@@ -525,6 +713,7 @@ class StatementTimeoutExecutor final : public ExecutorBase {
 
   Executor inner_;
   int64_t deadline_ns_{0};
+  std::shared_ptr<const std::atomic<bool>> cancel_signal_;
 };
 
 StatusOr<Executor> FinishPrepareWithTimeout(Transaction& txn,
@@ -537,7 +726,7 @@ StatusOr<Executor> FinishPrepareWithTimeout(Transaction& txn,
     }
     return exec;
   }
-  if (txn.HasStatementTimeout()) {
+  if (txn.HasStatementTimeout() || txn.IsCanceled()) {
     const Status ts = txn.CheckStatementTimeout();
     if (ts != Status::kSuccess) {
       if (wrote_during_prepare) {
@@ -556,7 +745,11 @@ StatusOr<Executor> FinishPrepareWithTimeout(Transaction& txn,
       return exec;
     }
     return Executor(std::make_shared<StatementTimeoutExecutor>(
-        exec.MoveValue(), txn.StatementDeadlineNs()));
+        exec.MoveValue(), txn.StatementDeadlineNs(), txn.CancelSignal()));
+  }
+  if (!wrote_during_prepare) {
+    return Executor(std::make_shared<StatementTimeoutExecutor>(
+        exec.MoveValue(), 0, txn.CancelSignal()));
   }
   return exec;
 }
@@ -626,15 +819,10 @@ bool ContainsArrayQueryExpression(  // NOLINT(misc-no-recursion)
 // when the statement shape can be represented without losing query scope:
 // plain base-table sources, direct WHERE conjuncts, and no nested relational
 // features. More involved subqueries stay on the scope-aware interpreter.
-bool CanUseDecorrelatedSubqueryOptimizer(const SelectStatement& statement) {
+bool CanDecorrelateWhereSources(const SelectStatement& statement) {
   if (statement.Sources().empty() || !statement.WithQueries().empty() ||
-      !statement.GroupBy().empty() || statement.Having() ||
       statement.Qualify() || statement.HasDistinctOn() ||
-      statement.HasLimit() || statement.Offset() != 0 ||
-      std::ranges::any_of(
-          statement.SelectList(), [](const NamedExpression& item) {
-            return relational_detail::ContainsAggregate(item.expression);
-          })) {
+      statement.HasLimit() || statement.Offset() != 0) {
     return false;
   }
   std::unordered_set<std::string> outer_names;
@@ -643,13 +831,25 @@ bool CanUseDecorrelatedSubqueryOptimizer(const SelectStatement& statement) {
     if (source.query || source.unnest ||
         (source.join_type != JoinType::kCross &&
          source.join_type != JoinType::kInner) ||
-        source.join_condition) {
+        (source.join_condition &&
+         relational_detail::ContainsQuery(source.join_condition))) {
       return false;
     }
     outer_names.insert(source.table);
     if (!source.alias.empty()) {
       outer_names.insert(source.alias);
     }
+  }
+  return CanDecorrelateWhereClause(statement.WhereClause(), outer_names);
+}
+
+bool CanUseDecorrelatedSubqueryOptimizer(const SelectStatement& statement) {
+  if (!statement.GroupBy().empty() || statement.Having() ||
+      std::ranges::any_of(
+          statement.SelectList(), [](const NamedExpression& item) {
+            return relational_detail::ContainsAggregate(item.expression);
+          })) {
+    return false;
   }
   if (std::ranges::any_of(statement.SelectList(),
                           [](const NamedExpression& item) {
@@ -661,8 +861,7 @@ bool CanUseDecorrelatedSubqueryOptimizer(const SelectStatement& statement) {
                           })) {
     return false;
   }
-
-  return CanDecorrelateWhereClause(statement.WhereClause(), outer_names);
+  return CanDecorrelateWhereSources(statement);
 }
 
 // Post-rewrite routing predicate (M4/M5/M6): whether the CURRENT statement
@@ -1239,20 +1438,45 @@ bool CanBindZeroLimitExpression(const Expression& expression) {
   }
 }
 
-// A template is the parsed AST, which has views expanded inline, so it is only
-// valid for the schema generation it was parsed under.  Database epochs start
-// from a per-database range (next_database_epoch_base), so the stamp also
-// identifies the database; a view DDL bumps it and orphans stale entries.
 struct TemplateLruEntry {
   std::string key;
   std::shared_ptr<Statement> statement;
   uint64_t epoch{0};
+  size_t charged_bytes{0};
 };
 
-// Exact O(1) LRU store tracking cumulative key bytes (eliminates both the
-// global atomic use-clock contention and the O(K^2) linear eviction scans).
+// A template is the parsed AST, which has views expanded inline, so it is only
+// valid for the schema generation it was parsed under.  Database epochs start
+// from a per-database range (next_database_epoch_base), so the stamp also
+// identifies the database; a view DDL bumps it and orphans stale entries.
+constexpr size_t kTemplateEntryFixedBytes = 512U;
+
+size_t EstimateTemplateEntryBytes(std::string_view key) noexcept {
+  return sizeof(TemplateLruEntry) + key.size() + kTemplateEntryFixedBytes;
+}
+
+std::atomic<bool>& TemplateBudgetAlive() {
+  static std::atomic<bool> alive{true};
+  return alive;
+}
+
+void ReleaseTemplateBudgetBytes(size_t bytes) noexcept {
+  if (bytes > 0 && TemplateBudgetAlive().load(std::memory_order_acquire)) {
+    ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar, bytes);
+  }
+}
+
+// Exact O(1) LRU store tracking cumulative key bytes and ProcessMemoryBudget
+// kColumnar reservations (eliminates global clock contention and O(K^2) scans).
 class TemplateLruMap {
  public:
+  TemplateLruMap() = default;
+  TemplateLruMap(const TemplateLruMap&) = delete;
+  TemplateLruMap& operator=(const TemplateLruMap&) = delete;
+  TemplateLruMap(TemplateLruMap&&) = delete;
+  TemplateLruMap& operator=(TemplateLruMap&&) = delete;
+  ~TemplateLruMap() { Clear(); }
+
   std::shared_ptr<Statement> FindAndTouch(std::string_view key, uint64_t epoch,
                                           bool erase_stale) {
     const auto it = index_.find(key);
@@ -1280,45 +1504,90 @@ class TemplateLruMap {
       existing->second->epoch = epoch;
       lru_.splice(lru_.begin(), lru_, existing->second);
       while (lru_.size() > 1 && key_bytes_ > max_key_bytes) {
-        EraseBack();
+        (void)EraseBack();
         ++evicted;
       }
       return evicted;
     }
     while (!lru_.empty() && (lru_.size() >= max_entries ||
                              key_bytes_ + key.size() > max_key_bytes)) {
-      EraseBack();
+      (void)EraseBack();
       ++evicted;
     }
-    lru_.push_front(TemplateLruEntry{
-        .key = key, .statement = std::move(statement), .epoch = epoch});
+    const size_t entry_bytes = EstimateTemplateEntryBytes(key);
+    if (!ProcessMemoryBudget::Global().TryReserveNoFault(
+            MemoryPoolKind::kColumnar, entry_bytes)) {
+      return evicted;
+    }
+    bool pushed = false;
+    try {
+      lru_.push_front(TemplateLruEntry{.key = key,
+                                       .statement = std::move(statement),
+                                       .epoch = epoch,
+                                       .charged_bytes = entry_bytes});
+      pushed = true;
+      index_.emplace(std::string_view(lru_.front().key), lru_.begin());
+    } catch (...) {
+      if (pushed) {
+        lru_.pop_front();
+      }
+      ReleaseTemplateBudgetBytes(entry_bytes);
+      throw;
+    }
     key_bytes_ += lru_.front().key.size();
-    index_.emplace(std::string_view(lru_.front().key), lru_.begin());
+    charged_bytes_ += entry_bytes;
     return evicted;
   }
+
+  size_t EvictOldest() noexcept {
+    if (lru_.empty()) {
+      return 0;
+    }
+    return EraseBack();
+  }
+
+  void Clear() noexcept {
+    const size_t total = charged_bytes_;
+    index_.clear();
+    lru_.clear();
+    key_bytes_ = 0;
+    charged_bytes_ = 0;
+    ReleaseTemplateBudgetBytes(total);
+  }
+
+  [[nodiscard]] size_t ChargedBytes() const noexcept { return charged_bytes_; }
+  [[nodiscard]] size_t Size() const noexcept { return lru_.size(); }
 
  private:
   using List = std::list<TemplateLruEntry>;
   using Index = std::unordered_map<std::string_view, List::iterator>;
 
-  void EraseIterator(Index::iterator it) {
+  void EraseIterator(Index::iterator it) noexcept {
     const List::iterator node = it->second;
+    const size_t freed = node->charged_bytes;
     key_bytes_ -= std::min(key_bytes_, node->key.size());
+    charged_bytes_ -= std::min(charged_bytes_, freed);
     index_.erase(it);
     lru_.erase(node);
+    ReleaseTemplateBudgetBytes(freed);
   }
 
-  void EraseBack() {
+  size_t EraseBack() noexcept {
     const auto last = std::prev(lru_.end());
     const std::string_view sv(last->key);
+    const size_t freed = last->charged_bytes;
     key_bytes_ -= std::min(key_bytes_, sv.size());
+    charged_bytes_ -= std::min(charged_bytes_, freed);
     index_.erase(sv);
     lru_.erase(last);
+    ReleaseTemplateBudgetBytes(freed);
+    return freed;
   }
 
   List lru_;
   Index index_;
   size_t key_bytes_{0};
+  size_t charged_bytes_{0};
 };
 
 struct alignas(64) TemplateShard {
@@ -1326,20 +1595,170 @@ struct alignas(64) TemplateShard {
   TemplateLruMap cache;
 };
 
-std::array<TemplateShard, kTemplateCacheShards> template_shards;
-thread_local TemplateLruMap local_templates;
+struct ThreadLocalTemplateCache {
+  TemplateLruMap map;
+  uint64_t clear_generation{0};
+  bool in_op{false};
+};
+
+ThreadLocalTemplateCache& LocalTemplateCache() {
+  static thread_local ThreadLocalTemplateCache local;
+  return local;
+}
+
+class TemplateCacheState {
+ public:
+  static TemplateCacheState& Instance() {
+    static TemplateCacheState state;
+    return state;
+  }
+
+  TemplateCacheState(const TemplateCacheState&) = delete;
+  TemplateCacheState& operator=(const TemplateCacheState&) = delete;
+  TemplateCacheState(TemplateCacheState&&) = delete;
+  TemplateCacheState& operator=(TemplateCacheState&&) = delete;
+
+  TemplateShard& ShardFor(std::string_view fingerprint) {
+    return shards_[std::hash<std::string_view>{}(fingerprint) %
+                   kTemplateCacheShards];
+  }
+
+  [[nodiscard]] uint64_t ClearGeneration() const noexcept {
+    return clear_generation_.load(std::memory_order_acquire);
+  }
+
+  void SyncLocalCache(ThreadLocalTemplateCache& local) noexcept {
+    const uint64_t gen = ClearGeneration();
+    if (local.clear_generation != gen) {
+      local.map.Clear();
+      local.clear_generation = gen;
+    }
+  }
+
+  size_t Reclaim(size_t target_bytes) noexcept {
+    if (target_bytes == 0) {
+      return 0;
+    }
+    size_t freed = 0;
+    const size_t start =
+        reclaim_cursor_.fetch_add(1, std::memory_order_relaxed) %
+        kTemplateCacheShards;
+    for (size_t i = 0; i < kTemplateCacheShards && freed < target_bytes; ++i) {
+      TemplateShard& shard = shards_[(start + i) % kTemplateCacheShards];
+      std::unique_lock<std::mutex> lock(shard.mutex, std::try_to_lock);
+      if (!lock.owns_lock()) {
+        continue;
+      }
+      while (freed < target_bytes) {
+        const size_t evicted = shard.cache.EvictOldest();
+        if (evicted == 0) {
+          break;
+        }
+        freed += evicted;
+        PlanCacheStats().template_evictions.fetch_add(
+            1, std::memory_order_relaxed);
+      }
+    }
+    if (freed < target_bytes) {
+      ThreadLocalTemplateCache& local = LocalTemplateCache();
+      if (!local.in_op) {
+        local.in_op = true;
+        while (freed < target_bytes) {
+          const size_t evicted = local.map.EvictOldest();
+          if (evicted == 0) {
+            break;
+          }
+          freed += evicted;
+        }
+        local.in_op = false;
+      }
+    }
+    return freed;
+  }
+
+  void Clear() {
+    clear_generation_.fetch_add(1, std::memory_order_release);
+    for (TemplateShard& shard : shards_) {
+      std::scoped_lock lock(shard.mutex);
+      shard.cache.Clear();
+    }
+  }
+
+  [[nodiscard]] size_t ChargedBytes() {
+    size_t total = 0;
+    for (TemplateShard& shard : shards_) {
+      std::scoped_lock lock(shard.mutex);
+      total += shard.cache.ChargedBytes();
+    }
+    return total;
+  }
+
+  [[nodiscard]] size_t CachedCount() {
+    size_t total = 0;
+    for (TemplateShard& shard : shards_) {
+      std::scoped_lock lock(shard.mutex);
+      total += shard.cache.Size();
+    }
+    return total;
+  }
+
+ private:
+  TemplateCacheState()
+      : reclaim_hook_(ReclaimStage::kColumnar,
+                      [this](size_t target_bytes) -> size_t {
+                        return Reclaim(target_bytes);
+                      }) {
+    // Construct TemplateBudgetAlive() and ProcessMemoryBudget::Global() before
+    // TemplateCacheState and any thread_local cache so teardown runs in order.
+    (void)TemplateBudgetAlive().load(std::memory_order_acquire);
+    (void)ProcessMemoryBudget::Global().ColumnarUsed();
+  }
+
+  ~TemplateCacheState() {
+    reclaim_hook_.Reset();
+    Clear();
+    TemplateBudgetAlive().store(false, std::memory_order_release);
+  }
+
+  std::array<TemplateShard, kTemplateCacheShards> shards_{};
+  std::atomic<uint64_t> clear_generation_{0};
+  std::atomic<size_t> reclaim_cursor_{0};
+  ScopedReclaimHook reclaim_hook_;
+};
+
+struct LocalTemplateOpGuard {
+  ThreadLocalTemplateCache& local;
+  bool active;
+  explicit LocalTemplateOpGuard(TemplateCacheState& state,
+                                ThreadLocalTemplateCache& target)
+      : local(target), active(!target.in_op) {
+    if (active) {
+      local.in_op = true;
+      state.SyncLocalCache(local);
+    }
+  }
+  LocalTemplateOpGuard(const LocalTemplateOpGuard&) = delete;
+  LocalTemplateOpGuard& operator=(const LocalTemplateOpGuard&) = delete;
+  LocalTemplateOpGuard(LocalTemplateOpGuard&&) = delete;
+  LocalTemplateOpGuard& operator=(LocalTemplateOpGuard&&) = delete;
+  ~LocalTemplateOpGuard() {
+    if (active) {
+      local.in_op = false;
+    }
+  }
+};
 
 void RememberLocalTemplate(const std::string& fingerprint,
                            std::shared_ptr<Statement> statement,
                            uint64_t epoch) {
-  (void)local_templates.Put(fingerprint, std::move(statement), epoch,
-                            kMaxCachedTemplates,
-                            kMaxLocalCachedTemplateKeyBytes);
-}
-
-TemplateShard& ShardFor(std::string_view fingerprint) {
-  return template_shards[std::hash<std::string_view>{}(fingerprint) %
-                         kTemplateCacheShards];
+  TemplateCacheState& state = TemplateCacheState::Instance();
+  ThreadLocalTemplateCache& local = LocalTemplateCache();
+  LocalTemplateOpGuard guard(state, local);
+  if (!guard.active) {
+    return;
+  }
+  (void)local.map.Put(fingerprint, std::move(statement), epoch,
+                      kMaxCachedTemplates, kMaxLocalCachedTemplateKeyBytes);
 }
 
 void RememberTemplate(const std::string& fingerprint,
@@ -1347,11 +1766,12 @@ void RememberTemplate(const std::string& fingerprint,
   if (fingerprint.size() > kMaxShardCachedTemplateKeyBytes) {
     return;
   }
+  TemplateCacheState& state = TemplateCacheState::Instance();
   std::shared_ptr<Statement> shared_stmt(std::move(statement));
   RememberLocalTemplate(fingerprint, shared_stmt, epoch);
   size_t evicted = 0;
   {
-    TemplateShard& shard = ShardFor(fingerprint);
+    TemplateShard& shard = state.ShardFor(fingerprint);
     std::scoped_lock lock(shard.mutex);
     evicted = shard.cache.Put(fingerprint, std::move(shared_stmt), epoch,
                               kMaxCachedTemplatesPerShard,
@@ -1365,13 +1785,20 @@ void RememberTemplate(const std::string& fingerprint,
 
 std::shared_ptr<Statement> FindTemplate(const std::string& fingerprint,
                                         uint64_t epoch) {
-  if (std::shared_ptr<Statement> hit = local_templates.FindAndTouch(
-          fingerprint, epoch, /*erase_stale=*/true)) {
-    return hit;
+  TemplateCacheState& state = TemplateCacheState::Instance();
+  {
+    ThreadLocalTemplateCache& local = LocalTemplateCache();
+    LocalTemplateOpGuard guard(state, local);
+    if (guard.active) {
+      if (std::shared_ptr<Statement> hit = local.map.FindAndTouch(
+              fingerprint, epoch, /*erase_stale=*/true)) {
+        return hit;
+      }
+    }
   }
   std::shared_ptr<Statement> shared_hit;
   {
-    TemplateShard& shard = ShardFor(fingerprint);
+    TemplateShard& shard = state.ShardFor(fingerprint);
     std::scoped_lock lock(shard.mutex);
     shared_hit =
         shard.cache.FindAndTouch(fingerprint, epoch, /*erase_stale=*/false);
@@ -1418,15 +1845,11 @@ size_t PipelineRequestedDopForPlan(const Plan& plan) {
 }
 
 bool GroupedPipelineDisabled() noexcept {
-  const char* env =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_GROUPED_PIPELINE");
-  return env != nullptr && env[0] != '\0' && std::string_view(env) != "0";
+  return ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_GROUPED_PIPELINE");
 }
 
 bool GroupedPipelineForced() noexcept {
-  const char* env =
-      ::tinylamb::platform::GetEnv("TINYLAMB_ENABLE_GROUPED_PIPELINE");
-  return env != nullptr && env[0] != '\0' && std::string_view(env) != "0";
+  return ::tinylamb::platform::EnvTruthy("TINYLAMB_ENABLE_GROUPED_PIPELINE");
 }
 
 bool OocGroupedPipelinePressureActive(
@@ -1440,7 +1863,8 @@ bool OocGroupedPipelinePressureActive(
   }
   const auto& budget = ProcessMemoryBudget::Global();
   return budget.OpMemoryOverrideBytes() > 0 || budget.AlwaysSpillEnabled() ||
-         budget.Limit() < ProcessMemoryBudget::kDefaultLimitBytes;
+         (!budget.Unlimited() &&
+          budget.Limit() < ProcessMemoryBudget::kDefaultLimitBytes);
 }
 
 bool SingleTableSupportsDefaultGroupedPipeline(const SelectStatement& select,
@@ -1533,7 +1957,8 @@ StatusOr<Executor> LowerSelectPlanExecutor(
     const std::vector<std::optional<bool>>& order_nulls_first,
     const std::vector<OocSortSink::KeySpec>& sort_keys, bool has_limit,
     size_t limit, size_t offset, bool with_ties, size_t visible_columns,
-    size_t final_select_size, bool keep_plan_explain_text = false) {
+    size_t final_select_size, bool keep_plan_explain_text = false,
+    bool capture_explain = false) {
   if (std::ranges::any_of(order_expressions,
                           [](const Expression& expr) { return !expr; }) ||
       std::ranges::any_of(sort_keys,
@@ -1562,6 +1987,7 @@ StatusOr<Executor> LowerSelectPlanExecutor(
     PipelineLoweringOptions opts;
     opts.requested_dop = PipelineRequestedDopForPlan(plan);
     opts.keep_plan_explain_text = keep_plan_explain_text;
+    opts.capture_explain = capture_explain;
     opts.apply_post_distinct = need_distinct;
     if (need_distinct && visible_columns != final_select_size) {
       // Hidden ORDER BY carriers ($order<i>) trail the visible select list;
@@ -1656,7 +2082,8 @@ StatusOr<Executor> LowerSelectPlanExecutor(
 }
 
 std::optional<Executor> ServeCompiledSelect(TransactionContext& ctx,
-                                            const CompiledPlan& compiled) {
+                                            const CompiledPlan& compiled,
+                                            bool capture_explain = false) {
   // Mirrors the executor-construction tail of PrepareStatement(kSelect);
   // shape metadata was captured from an identical bound statement at fill.
   const CompiledPlan::SelectShape& shape = *compiled.select_shape;
@@ -1678,7 +2105,7 @@ std::optional<Executor> ServeCompiledSelect(TransactionContext& ctx,
       shape.order_ascending, shape.order_nulls_first, sort_keys,
       shape.has_limit, shape.limit, shape.offset, shape.with_ties,
       shape.visible_columns, shape.final_select_size,
-      /*keep_plan_explain_text=*/false);
+      /*keep_plan_explain_text=*/false, capture_explain);
   if (!exec_or.HasValue()) {
     return std::nullopt;
   }
@@ -2813,9 +3240,81 @@ StatusOr<Executor> SqlEngine::Prepare(TransactionContext& ctx,
   return PrepareImpl(ctx, sql, /*begin_timer=*/true);
 }
 
-StatusOr<Executor> SqlEngine::PrepareImpl(TransactionContext& ctx,
-                                          std::string_view sql,
-                                          bool begin_timer) {
+StatusOr<Executor> SqlEngine::PrepareParameterized(
+    TransactionContext& ctx, std::string_view sql_with_dollar_params,
+    const std::vector<Value>& parameters) {
+  last_error_.clear();
+  last_dml_table_.clear();
+  last_parse_input_offset_.reset();
+  last_parse_failure_retryable_ = false;
+  last_statement_type_.reset();
+  last_query_is_literal_constant_ = false;
+  result_column_names_.clear();
+  result_column_types_.clear();
+  result_columns_.clear();
+
+  const std::string types_sig = ParamTypesSignature(parameters);
+  ParameterizedSpecLruCache& spec_cache = ThreadParameterizedSpecCache();
+  if (const ParameterizedTemplatePlan* cached_spec = spec_cache.FindAndTouch(
+          sql_with_dollar_params, types_sig, for_update_wait_mode_)) {
+    StatusOr<std::vector<Value>> slot_values =
+        BindParameterizedSlots(*cached_spec, parameters);
+    if (!slot_values.HasValue()) {
+      last_error_ = slot_values.GetStatus().GetMessage();
+      return slot_values.GetStatus();
+    }
+    const PrecomputedTemplateArg arg{
+        .templated = SqlTemplate{.fingerprint = cached_spec->fingerprint,
+                                 .parameters = slot_values.MoveValue(),
+                                 .templatable = true},
+        .bind_parsed_literals = true};
+    return PrepareImpl(ctx, cached_spec->parse_sql, /*begin_timer=*/true, &arg);
+  }
+
+  StatusOr<ParameterizedTemplatePlan> expanded_or =
+      ExpandDollarParameters(sql_with_dollar_params, parameters);
+  if (!expanded_or.HasValue()) {
+    last_error_ = expanded_or.GetStatus().GetMessage();
+    return expanded_or.GetStatus();
+  }
+  ParameterizedTemplatePlan expanded = expanded_or.MoveValue();
+  const bool is_explain = ParseExplain(sql_with_dollar_params).has_value();
+  if (is_explain || ContainsStructOrProtoKeyword(expanded.parse_sql)) {
+    expanded.templatable = false;
+  }
+  if (!expanded.templatable) {
+    return PrepareImpl(ctx, expanded.expanded_sql, /*begin_timer=*/true);
+  }
+  const std::string ordinal_suffix =
+      OrderByOrdinalFingerprintSuffix(expanded.parse_sql);
+  if (!ordinal_suffix.empty()) {
+    expanded.fingerprint += "\n--order-by-ordinal:" + ordinal_suffix;
+  }
+  if (for_update_wait_mode_ == ForUpdateWaitMode::kNoWait &&
+      ContainsForUpdateClause(expanded.parse_sql)) {
+    expanded.fingerprint.append("\n-- for-update-nowait");
+  }
+  const bool need_cold_rebind = expanded.parse_sql != expanded.expanded_sql;
+  StatusOr<std::vector<Value>> slot_values =
+      BindParameterizedSlots(expanded, parameters);
+  if (!slot_values.HasValue()) {
+    last_error_ = slot_values.GetStatus().GetMessage();
+    return slot_values.GetStatus();
+  }
+  const PrecomputedTemplateArg arg{
+      .templated = SqlTemplate{.fingerprint = expanded.fingerprint,
+                               .parameters = slot_values.MoveValue(),
+                               .templatable = true},
+      .bind_parsed_literals = need_cold_rebind};
+  std::string parse_sql = expanded.parse_sql;
+  spec_cache.Put(sql_with_dollar_params, types_sig, for_update_wait_mode_,
+                 std::move(expanded));
+  return PrepareImpl(ctx, parse_sql, /*begin_timer=*/true, &arg);
+}
+
+StatusOr<Executor> SqlEngine::PrepareImpl(
+    TransactionContext& ctx, std::string_view sql, bool begin_timer,
+    const PrecomputedTemplateArg* precomputed_template) {
   last_error_.clear();
   last_dml_table_.clear();
   last_parse_input_offset_.reset();
@@ -2908,46 +3407,40 @@ StatusOr<Executor> SqlEngine::PrepareImpl(TransactionContext& ctx,
   // This call sits outside every catch below; keep Prepare's StatusOr contract
   // intact by handling that here.
   SqlTemplate templated;
-  try {
-    templated = ExtractSqlTemplate(query_sql);
-  } catch (const std::exception& error) {
-    last_error_ = error.what();
-    return finish(Status::kUnknown);
-  }
-  // T3834: ORDER BY ordinals change plan semantics; mix them into the
-  // fingerprint before the compiled-plan serve, the template lookup and the
-  // fill-site candidate are all derived from it.
-  if (templated.templatable) {
-    const std::string ordinal_suffix =
-        OrderByOrdinalFingerprintSuffix(query_sql);
-    if (!ordinal_suffix.empty()) {
-      templated.fingerprint += "\n--order-by-ordinal:" + ordinal_suffix;
+  const bool bind_parsed_literals = precomputed_template != nullptr &&
+                                    precomputed_template->bind_parsed_literals;
+  if (precomputed_template != nullptr) {
+    templated = precomputed_template->templated;
+  } else {
+    try {
+      templated = ExtractSqlTemplate(query_sql);
+    } catch (const std::exception& error) {
+      last_error_ = error.what();
+      return finish(Status::kUnknown);
     }
-  }
-  // The compact SQL template binder intentionally handles scalar literals,
-  // but it cannot preserve every nested STRUCT/PROTO constructor shape.  A
-  // stale bound tree can silently drop a sibling field (for example turning
-  // STRUCT("abc", 3) into just 3), which is worse than reparsing this small
-  // class of statements.  Keep complex structural queries on the original
-  // parse path until the binder has a structural parameter model.
-  // P363/432: the old substring test (`upper.find("STRUCT")`) also dropped
-  // statements where the token appears only inside a word, string or comment
-  // (WHERE name = 'STRUCTURE', FROM protocols).  Gate on real keywords
-  // outside quoted spans instead; PARSE_PROTO-style embedded tokens now fall
-  // through to the binder, whose parameter-count audit rejects any shape it
-  // cannot re-bind, so correctness is unchanged and the common non-STRUCT
-  // queries get their template.
-  if (ContainsStructOrProtoKeyword(query_sql)) {
-    templated.templatable = false;
-  }
-  // The FOR UPDATE wait policy is baked into the plan (it becomes the scan's
-  // lock mode) and GoogleSQL has no syntax for it, so the policy joins the
-  // fingerprint: a cached plan filled under kWait must never replay a blocking
-  // acquisition for a kNoWait engine. Detect the clause token-wise: FOR and
-  // UPDATE may be separated by any whitespace/comment run.
-  if (for_update_wait_mode_ == ForUpdateWaitMode::kNoWait &&
-      ContainsForUpdateClause(query_sql)) {
-    templated.fingerprint.append("\n-- for-update-nowait");
+    // T3834: ORDER BY ordinals change plan semantics; mix them into the
+    // fingerprint before the compiled-plan serve, the template lookup and the
+    // fill-site candidate are all derived from it.
+    if (templated.templatable) {
+      const std::string ordinal_suffix =
+          OrderByOrdinalFingerprintSuffix(query_sql);
+      if (!ordinal_suffix.empty()) {
+        templated.fingerprint += "\n--order-by-ordinal:" + ordinal_suffix;
+      }
+    }
+    // The compact SQL template binder intentionally handles scalar literals,
+    // but it cannot preserve every nested STRUCT/PROTO constructor shape.
+    if (ContainsStructOrProtoKeyword(query_sql)) {
+      templated.templatable = false;
+    }
+    // The FOR UPDATE wait policy is baked into the plan (it becomes the scan's
+    // lock mode) and GoogleSQL has no syntax for it, so the policy joins the
+    // fingerprint: a cached plan filled under kWait must never replay a
+    // blocking acquisition for a kNoWait engine.
+    if (for_update_wait_mode_ == ForUpdateWaitMode::kNoWait &&
+        ContainsForUpdateClause(query_sql)) {
+      templated.fingerprint.append("\n-- for-update-nowait");
+    }
   }
   // Consult the compiled-plan cache before any parse/bind/plan
   // work. Literal-free SQL bypasses the template binder and may replay only
@@ -3119,6 +3612,15 @@ StatusOr<Executor> SqlEngine::PrepareImpl(TransactionContext& ctx,
       PlanCacheStats().template_fills.fetch_add(1, std::memory_order_relaxed);
     }
   }
+  if (bind_parsed_literals && !cache_hit) {
+    StatusOr<std::unique_ptr<Statement>> rebound_stmt =
+        BindStatementLiterals(*statement, templated.parameters);
+    if (!rebound_stmt.HasValue()) {
+      last_error_ = rebound_stmt.GetStatus().GetMessage();
+      return finish(rebound_stmt.GetStatus());
+    }
+    statement = rebound_stmt.MoveValue();
+  }
   // Arm the compiled-plan fill sites inside PrepareStatement; the guard
   // disarms them on every exit (including EXPLAIN, which never sets one).
   // A statement that folds subqueries into constants at prepare time must
@@ -3208,7 +3710,14 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelectStatement& select,
   // the last-prepared branch and silently drop every other one.
   clear_plan_cache_candidate();
 
-  if (PipelineEngineEnabled()) {
+  const bool can_short_circuit_disjoint_limit =
+      tree != nullptr && tree->grouped && tree->disjoint_ordered_by_head &&
+      select.HasLimit() && !select.WithTies() && !select.UnionDistinct() &&
+      select.Offset() <= std::numeric_limits<size_t>::max() - select.Limit() &&
+      std::ranges::all_of(pair_kinds, [](SetOperationKind k) {
+        return k == SetOperationKind::kUnionAll;
+      });
+  if (PipelineEngineEnabled() && !can_short_circuit_disjoint_limit) {
     class PreparedSetOpBranchPlan final : public PlanBase {
      public:
       PreparedSetOpBranchPlan(Executor executor, Schema schema)
@@ -3414,6 +3923,7 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelectStatement& select,
     }
 
     PipelineLoweringOptions opts;
+    opts.capture_explain = capture_pipeline_explain_;
     opts.custom_plan_lowerer = [](const Plan& plan, TransactionContext& /*txn*/,
                                   PipelineGraph* /*graph*/,
                                   LoweredStream* out) -> StatusOr<bool> {
@@ -3518,13 +4028,6 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelectStatement& select,
     }
     return lowered;
   }
-  const bool can_short_circuit_disjoint_limit =
-      tree != nullptr && tree->grouped && tree->disjoint_ordered_by_head &&
-      select.HasLimit() && !select.WithTies() && !select.UnionDistinct() &&
-      select.Offset() <= std::numeric_limits<size_t>::max() - select.Limit() &&
-      std::ranges::all_of(pair_kinds, [](SetOperationKind k) {
-        return k == SetOperationKind::kUnionAll;
-      });
   const size_t short_circuit_target =
       can_short_circuit_disjoint_limit ? select.Limit() + select.Offset() : 0;
   size_t accumulated_rows = 0;
@@ -4600,24 +5103,29 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
   // LEFT-join row loss with residual-rejected pairs, was root-fixed in
   // TryFusedGroupedJoin).  TINYLAMB_GROUPED_ROUTE=cascades restores the
   // old Cascades-first order.
+  const char* route = ::tinylamb::platform::GetEnv("TINYLAMB_GROUPED_ROUTE");
+  const bool explicit_cascades_route =
+      force_cascades_grouped_route_ ||
+      (route != nullptr && std::string_view(route) == "cascades");
   const bool grouped_route_relational = [&] {
     if (force_cascades_grouped_route_) {
       return false;
     }
-    const char* route = ::tinylamb::platform::GetEnv("TINYLAMB_GROUPED_ROUTE");
-    if (route != nullptr && std::string_view(route) != "cascades") {
-      LOG(LogLevel::kWarn) << "unknown TINYLAMB_GROUPED_ROUTE=" << route
-                           << ", using relational default";
+    if (route == nullptr || route[0] == '\0' ||
+        std::string_view(route) == "cascades") {
+      return false;
     }
-    return route == nullptr || std::string_view(route) != "cascades";
+    if (std::string_view(route) == "relational") {
+      return true;
+    }
+    LOG(LogLevel::kWarn) << "unknown TINYLAMB_GROUPED_ROUTE=" << route
+                         << ", using cascades default";
+    return false;
   }();
   const bool force_ooc_pipeline =
       PipelineEngineEnabled() && !force_relational_fallback_ &&
-      (!grouped_route_relational ||
-       ProcessMemoryBudget::Global().OpMemoryOverrideBytes() > 0 ||
-       ProcessMemoryBudget::Global().AlwaysSpillEnabled() ||
-       ProcessMemoryBudget::Global().Limit() <
-           ProcessMemoryBudget::kDefaultLimitBytes);
+      !GroupedPipelineDisabled() &&
+      OocGroupedPipelinePressureActive(explicit_cascades_route);
   const bool single_table_non_tlcs_default =
       PipelineEngineEnabled() && !force_relational_fallback_ &&
       !GroupedPipelineDisabled() && GroupedPipelineForced() &&
@@ -4721,6 +5229,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     if (PipelineEngineEnabled()) {
       PipelineLoweringOptions opts;
       opts.requested_dop = PipelineRequestedDopForPlan(relational_plan);
+      opts.capture_explain = capture_pipeline_explain_;
       ASSIGN_OR_RETURN(
           Executor, pipe_exec,
           PipelineLowering::LowerToExecutor(relational_plan, ctx, opts));
@@ -4757,41 +5266,74 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     }
     return *cached_core_plan;
   };
+  auto try_build_grouped_pipeline =
+      [&](const std::shared_ptr<const SelectStatement>& stmt,
+          const Plan& plan_core,
+          const Plan& target_plan) -> StatusOr<Executor> {
+    auto pipe_slot = std::make_shared<std::weak_ptr<PipelineExecutor>>();
+    std::function<std::string()> explain_producer;
+    if (capture_pipeline_explain_) {
+      explain_producer = [pipe_slot, stmt, plan_core, &ctx]() {
+        std::ostringstream oss;
+        oss << "GroupedPipeline (OOC)\n";
+        if (std::shared_ptr<PipelineExecutor> pipe = pipe_slot->lock()) {
+          std::ostringstream pipe_dump;
+          pipe->Dump(pipe_dump, 2);
+          std::string dump_text = pipe_dump.str();
+          // Strip Dump()'s trailing runtime summary line so EXPLAIN stays
+          // purely structural and EXPLAIN ANALYZE does not emit a second
+          // "Pipeline: " metrics line ahead of the Runtime: section.
+          if (const size_t nl_metrics = dump_text.rfind("\n  Pipeline: ");
+              nl_metrics != std::string::npos) {
+            dump_text.erase(nl_metrics);
+          } else if (dump_text.rfind("  Pipeline: ", 0) == 0) {
+            dump_text.clear();
+          }
+          if (!dump_text.empty()) {
+            oss << dump_text;
+            if (dump_text.back() != '\n') {
+              oss << '\n';
+            }
+          }
+        }
+        oss << "  Relational Physical Plan (heuristic estimate; not "
+               "selected)\n";
+        relational_detail::WriteEstimatedPhysicalPlan(ctx, *stmt, oss, 2);
+        oss << "\n  Selected Cascades Core (FROM + WHERE)\n";
+        plan_core->Dump(oss, 2);
+        return oss.str();
+      };
+    }
+    ASSIGN_OR_RETURN(std::optional<PipelineGraph>, grouped_graph,
+                     TryLowerGroupedStatementToPipeline(
+                         *stmt, plan_core, ctx, std::move(explain_producer),
+                         substitute_aliases, capture_pipeline_explain_));
+    if (!grouped_graph.has_value()) {
+      return Executor{};
+    }
+    Plan explain_plan = target_plan;
+    if (explain_plan == nullptr) {
+      explain_plan = std::make_shared<GroupByPlan>(
+          plan_core, stmt, Schema("", output_columns),
+          !select.GroupBy().empty(), finite_limit);
+      explain_plan->SetExplainInfo(plan_core->ExplainInfo());
+    }
+    auto exec =
+        std::make_shared<PipelineExecutor>(&ctx, std::move(*grouped_graph));
+    *pipe_slot = exec;
+    return WithPlanExplain(std::move(exec), std::move(explain_plan),
+                           &result_column_types_, &result_columns_);
+  };
   bool tried_grouped_pipeline = false;
   if (grouped_pipeline_enabled && !depends_on_representative_row) {
     const StatusOr<Plan>& pipe_core = optimize_core_once();
     if (pipe_core.HasValue()) {
-      const Plan& core_plan = pipe_core.Value();
-      const Schema out_schema("", output_columns);
-      std::function<std::string()> explain_producer = [statement, out_schema,
-                                                       &ctx]() {
-        StatusOr<Plan> opt_rel =
-            Optimizer::OptimizeRelational(statement, out_schema, ctx);
-        if (!opt_rel.HasValue() || !opt_rel.Value()) {
-          return std::string();
-        }
-        Executor rel_exec = opt_rel.Value()->EmitExecutor(ctx);
-        if (!rel_exec) {
-          return std::string();
-        }
-        std::ostringstream oss;
-        rel_exec->Explain(oss, 0);
-        return oss.str();
-      };
       tried_grouped_pipeline = true;
-      ASSIGN_OR_RETURN(std::optional<PipelineGraph>, grouped_graph,
-                       TryLowerGroupedStatementToPipeline(
-                           *statement, core_plan, ctx,
-                           std::move(explain_producer), substitute_aliases));
-      if (grouped_graph.has_value()) {
-        Plan explain_target = std::make_shared<GroupByPlan>(
-            core_plan, statement, out_schema, !select.GroupBy().empty(),
-            finite_limit);
-        explain_target->SetExplainInfo(core_plan->ExplainInfo());
-        Executor exec =
-            std::make_shared<PipelineExecutor>(&ctx, std::move(*grouped_graph));
-        return WithPlanExplain(std::move(exec), std::move(explain_target),
-                               &result_column_types_, &result_columns_);
+      ASSIGN_OR_RETURN(
+          Executor, grouped_exec,
+          try_build_grouped_pipeline(statement, pipe_core.Value(), Plan{}));
+      if (grouped_exec != nullptr) {
+        return grouped_exec;
       }
     }
   }
@@ -4820,17 +5362,18 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
   if (core.from_.size() == 1 && !select.GroupBy().empty() && !select.Having() &&
       !select.Qualify() && select.OrderBy().empty() && !select.HasLimit() &&
       !select.Distinct()) {
-    auto grouped = Optimizer::OptimizeGrouping(
-        core, core_plan, select.GroupBy(), select.SelectList(), ctx);
+    auto grouped =
+        Optimizer::OptimizeGrouping(core, core_plan, select.GroupBy(),
+                                    select.SelectList(), ctx, core_opt_options);
     if (!grouped.HasValue()) {
       WarnOnUnexpectedOptimizerFailure(grouped.GetStatus(),
                                        "Optimizer::OptimizeGrouping");
-    }
-    if (grouped.HasValue()) {
+    } else {
       Plan plan = std::move(grouped.Value());
       if (PipelineEngineEnabled()) {
         PipelineLoweringOptions opts;
         opts.requested_dop = PipelineRequestedDopForPlan(plan);
+        opts.capture_explain = capture_pipeline_explain_;
         ASSIGN_OR_RETURN(Executor, pipe_exec,
                          PipelineLowering::LowerToExecutor(plan, ctx, opts));
         return WithPlanExplain(std::move(pipe_exec), std::move(plan),
@@ -4847,26 +5390,18 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
   finish->SetExplainInfo(core_plan->ExplainInfo());
   if (PipelineEngineEnabled()) {
     const auto* gb = dynamic_cast<const GroupByPlan*>(finish.get());
-    if (!tried_grouped_pipeline && gb != nullptr &&
-        gb->Statement() != nullptr) {
-      ASSIGN_OR_RETURN(std::optional<PipelineGraph>, grouped_graph,
-                       TryLowerGroupedStatementToPipeline(
-                           *gb->Statement(), core_plan, ctx,
-                           [finish]() {
-                             std::ostringstream oss;
-                             finish->Dump(oss, 0);
-                             return oss.str();
-                           },
-                           substitute_aliases));
-      if (grouped_graph.has_value()) {
-        Executor exec =
-            std::make_shared<PipelineExecutor>(&ctx, std::move(*grouped_graph));
-        return WithPlanExplain(std::move(exec), std::move(finish),
-                               &result_column_types_, &result_columns_);
+    if (!tried_grouped_pipeline && !GroupedPipelineDisabled() &&
+        gb != nullptr && gb->Statement() != nullptr) {
+      ASSIGN_OR_RETURN(
+          Executor, grouped_exec,
+          try_build_grouped_pipeline(gb->Statement(), core_plan, finish));
+      if (grouped_exec != nullptr) {
+        return grouped_exec;
       }
     }
     PipelineLoweringOptions finish_opts;
     finish_opts.requested_dop = PipelineRequestedDopForPlan(finish);
+    finish_opts.capture_explain = capture_pipeline_explain_;
     ASSIGN_OR_RETURN(
         Executor, pipe_exec,
         PipelineLowering::LowerToExecutor(finish, ctx, finish_opts));
@@ -5602,6 +6137,7 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelectStatement& select,
   if (PipelineEngineEnabled()) {
     PipelineLoweringOptions opts;
     opts.requested_dop = PipelineRequestedDopForPlan(explain_plan);
+    opts.capture_explain = capture_pipeline_explain_;
     if (needs_hidden_order_columns) {
       const Schema& schema = best->plan->GetSchema();
       std::vector<Column> vis_cols;
@@ -6004,43 +6540,39 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
         }
       };
     }
-    auto hits_or =
-        table.VectorSearch(ctx.txn_, index_name, q_val.value.varchar_value,
-                           top_k, ef_search, pred_fn);
-    if (!pred_error.ok()) {
-      last_error_ = pred_error.GetMessage();
-      return pred_error;
-    }
-    if (!hits_or.HasValue()) {
-      last_error_ = hits_or.GetStatus().GetMessage();
-      return hits_or.GetStatus();
+    auto hits_or = [&] {
+      ScopedEagerExecutionTimer eager_timer(*this);
+      return table.VectorSearch(ctx.txn_, index_name, q_val.value.varchar_value,
+                                top_k, ef_search, pred_fn);
+    }();
+    if (!pred_error.ok() || !hits_or.HasValue()) {
+      const Status err = !pred_error.ok() ? pred_error : hits_or.GetStatus();
+      last_error_ = err.GetMessage();
+      return err;
     }
     const size_t base_cols = table.GetSchema().ColumnCount();
     std::vector<Row> search_rows;
+    QueryMemoryCharge search_charge;
     search_rows.reserve(hits_or.Value().size());
     for (auto& [row, dist] : hits_or.Value()) {
-      std::vector<Value> vals;
-      vals.reserve(base_cols + 1);
-      for (size_t i = 0; i < base_cols; ++i) {
-        vals.push_back(row[i]);
+      row.values_.resize(base_cols + 1);
+      row.values_[base_cols] = Value(dist);
+      if (!search_charge.TryAdd(EstimateRowBytes(row))) {
+        last_error_ = "VECTOR_SEARCH result exceeds query memory budget";
+        return StatusError(StatusCode::kMemoryLimitExceeded, last_error_);
       }
-      vals.emplace_back(dist);
-      search_rows.emplace_back(std::move(vals));
+      search_rows.emplace_back(std::move(row));
     }
 
     class VectorIndexScanExecutor final : public ExecutorBase {
      public:
-      VectorIndexScanExecutor(std::string table_name, std::string index_name,
-                              std::string column_name, size_t top_k,
-                              size_t ef_search, Schema output_schema,
-                              std::vector<Row> rows)
-          : table_name_(std::move(table_name)),
-            index_name_(std::move(index_name)),
-            column_name_(std::move(column_name)),
-            top_k_(top_k),
-            ef_search_(ef_search),
+      VectorIndexScanExecutor(std::string dump_label, Schema output_schema,
+                              std::vector<Row> rows,
+                              QueryMemoryCharge memory_charge)
+          : dump_label_(std::move(dump_label)),
             output_schema_(std::move(output_schema)),
-            rows_(std::move(rows)) {}
+            rows_(std::move(rows)),
+            memory_charge_(std::move(memory_charge)) {}
 
       size_t NextBatch(DataChunk* destination, size_t max_rows) override {
         destination->Reset(output_schema_);
@@ -6052,30 +6584,31 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
           destination->Append(rows_[cursor_++]);
           ++count;
         }
+        if (cursor_ >= rows_.size() && !rows_.empty()) {
+          std::vector<Row>{}.swap(rows_);
+          cursor_ = 0;
+          memory_charge_.ReleaseAll();
+        }
         return count;
       }
 
       void Dump(std::ostream& o, int indent) const override {
-        o << Indent(indent) << "VectorIndexScan(table=" << table_name_
-          << ", index=" << index_name_ << ", column=" << column_name_
-          << ", top_k=" << top_k_ << ", ef_search=" << ef_search_
-          << ", approx=true)";
+        o << Indent(indent) << dump_label_;
       }
 
      private:
-      std::string table_name_;
-      std::string index_name_;
-      std::string column_name_;
-      size_t top_k_;
-      size_t ef_search_;
+      std::string dump_label_;
       Schema output_schema_;
       std::vector<Row> rows_;
+      QueryMemoryCharge memory_charge_;
       size_t cursor_{0};
     };
 
     Executor exec = std::make_shared<VectorIndexScanExecutor>(
-        spec.table, index_name, spec.column, top_k, ef_search, source_schema,
-        std::move(search_rows));
+        "VectorIndexScan(table=" + spec.table + ", index=" + index_name +
+            ", column=" + spec.column + ", top_k=" + std::to_string(top_k) +
+            ", ef_search=" + std::to_string(ef_search) + ", approx=true)",
+        source_schema, std::move(search_rows), std::move(search_charge));
 
     if (post_where) {
       exec = std::make_shared<Selection>(post_where, source_schema,
@@ -6378,141 +6911,54 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
   // rewritten plans against the unrewritten interpreter.
   if (!force_relational_fallback_) {
     (void)CanonicalizeTwoValuedNegations(select.get());
-    if (CanonicalizeSelectAliasGroupBy(select.get(), ctx)) {
-      plan_cache_fingerprint_.clear();
-      plan_cache_parameters_.clear();
-    }
-    if (PushSharedGroupedCteKeyRestrictions(select.get(), ctx)) {
-      dml_fold_applied_ = true;
-      plan_cache_fingerprint_.clear();
-      plan_cache_parameters_.clear();
-    }
+    bool structural_rewritten = false;
+    bool volatile_rewritten = false;
+    structural_rewritten |= CanonicalizeSelectAliasGroupBy(select.get(), ctx);
+    volatile_rewritten |=
+        PushSharedGroupedCteKeyRestrictions(select.get(), ctx);
     if (PullInnerJoinsBeforeLeftJoins(select.get(), ctx)) {
       ++inner_prefix_pullups_;
+      structural_rewritten = true;
     }
-    if (DistributeZeroPaddedUnionGroupBy(select.get(), ctx)) {
-      if (PullInnerJoinsBeforeLeftJoins(select.get(), ctx)) {
-        ++inner_prefix_pullups_;
-      }
-      dml_fold_applied_ = true;
-      plan_cache_fingerprint_.clear();
-      plan_cache_parameters_.clear();
-    }
-    if (SpecializeAndPivotUnionCtes(select.get(), ctx)) {
-      dml_fold_applied_ = true;
-      plan_cache_fingerprint_.clear();
-      plan_cache_parameters_.clear();
-    }
-    if (RewriteAdjacentRankSelfJoinToLagLead(select.get())) {
-      dml_fold_applied_ = true;
-      plan_cache_fingerprint_.clear();
-      plan_cache_parameters_.clear();
-    }
-    if (FoldSingletonPartitionRankToOne(select.get())) {
-      dml_fold_applied_ = true;
-      plan_cache_fingerprint_.clear();
-      plan_cache_parameters_.clear();
-    }
-    if (RewriteDistributeJoinOverUnionAll(select.get(), ctx)) {
-      dml_fold_applied_ = true;
-      plan_cache_fingerprint_.clear();
-      plan_cache_parameters_.clear();
-    }
-    if (PushTransitiveGroupedSubqueryDimSemiFilter(select.get(), ctx)) {
-      dml_fold_applied_ = true;
-      plan_cache_fingerprint_.clear();
-      plan_cache_parameters_.clear();
-    }
-    if (RewriteCorrelatedSelfAvgToWindow(select.get(), ctx)) {
-      dml_fold_applied_ = true;
-      plan_cache_fingerprint_.clear();
-      plan_cache_parameters_.clear();
-    }
-    if (RewriteScalarAggCrossJoinMerge(select.get(), ctx)) {
-      dml_fold_applied_ = true;
-      plan_cache_fingerprint_.clear();
-      plan_cache_parameters_.clear();
-    }
-    if (DistributeDistinctUnionDimJoins(select.get(), ctx)) {
-      dml_fold_applied_ = true;
-      plan_cache_fingerprint_.clear();
-      plan_cache_parameters_.clear();
-    }
-    if (EliminateUnreferencedUniquePkInnerJoins(select.get(), ctx)) {
-      dml_fold_applied_ = true;
-      plan_cache_fingerprint_.clear();
-      plan_cache_parameters_.clear();
-    }
-    if (EliminateSingletonScalarCrossJoins(select.get(), ctx)) {
-      dml_fold_applied_ = true;
-      plan_cache_fingerprint_.clear();
-      plan_cache_parameters_.clear();
-    }
-    if (DeferUniqueDimJoinPastGroupBy(select.get(), ctx)) {
-      dml_fold_applied_ = true;
-      plan_cache_fingerprint_.clear();
-      plan_cache_parameters_.clear();
-    }
-    if (RewriteFullOuterIndicatorSumsToSemiJoin(select.get())) {
-      dml_fold_applied_ = true;
-      plan_cache_fingerprint_.clear();
-      plan_cache_parameters_.clear();
-    }
-    if (PushPartitionOnlyQualifyToWhere(select.get())) {
-      dml_fold_applied_ = true;
-      plan_cache_fingerprint_.clear();
-      plan_cache_parameters_.clear();
-    }
-    if (RewriteOuterJoinGroupedCountToHistograms(select.get(), ctx)) {
-      dml_fold_applied_ = true;
-      plan_cache_fingerprint_.clear();
-      plan_cache_parameters_.clear();
-    }
-    if (RewriteSelfJoinAggregateToWindow(select.get())) {
-      dml_fold_applied_ = true;
-      plan_cache_fingerprint_.clear();
-      plan_cache_parameters_.clear();
-    }
-    if (HoistIdenticalDerivedSubqueriesToCte(select.get())) {
-      dml_fold_applied_ = true;
-      plan_cache_fingerprint_.clear();
-      plan_cache_parameters_.clear();
-    }
+    volatile_rewritten |= DistributeZeroPaddedUnionGroupBy(select.get(), ctx);
+    volatile_rewritten |= SpecializeAndPivotUnionCtes(select.get(), ctx);
+    structural_rewritten |= RewriteAdjacentRankSelfJoinToLagLead(select.get());
+    structural_rewritten |= FoldSingletonPartitionRankToOne(select.get());
+    volatile_rewritten |= RewriteDistributeJoinOverUnionAll(select.get(), ctx);
+    volatile_rewritten |=
+        PushTransitiveGroupedSubqueryDimSemiFilter(select.get(), ctx);
+    volatile_rewritten |= RewriteCorrelatedSelfAvgToWindow(select.get(), ctx);
+    volatile_rewritten |= RewriteScalarAggCrossJoinMerge(select.get(), ctx);
+    volatile_rewritten |= DistributeDistinctUnionDimJoins(select.get(), ctx);
+    volatile_rewritten |=
+        EliminateUnreferencedUniquePkInnerJoins(select.get(), ctx);
+    volatile_rewritten |= EliminateSingletonScalarCrossJoins(select.get(), ctx);
+    volatile_rewritten |= DeferUniqueDimJoinPastGroupBy(select.get(), ctx);
+    structural_rewritten |=
+        RewriteFullOuterIndicatorSumsToSemiJoin(select.get());
+    structural_rewritten |= PushPartitionOnlyQualifyToWhere(select.get());
+    volatile_rewritten |=
+        RewriteOuterJoinGroupedCountToHistograms(select.get(), ctx);
+    structural_rewritten |= RewriteSelfJoinAggregateToWindow(select.get());
+    structural_rewritten |= HoistIdenticalDerivedSubqueriesToCte(select.get());
     (void)RewriteCteArgmaxSubqueryToTopTies(select.get(), ctx);
-    if (RewriteHavingGlobalSumFubini(select.get(), ctx)) {
+    volatile_rewritten |= RewriteHavingGlobalSumFubini(select.get(), ctx);
+    volatile_rewritten |=
+        RewriteSelfJoinUniqueDimCorrelatedAgg(select.get(), ctx);
+    volatile_rewritten |=
+        RewritePushOuterSemiJoinDomainIntoInSubquery(select.get(), ctx);
+    volatile_rewritten |=
+        RewriteDisjunctiveLeftJoinCteKeyDomain(select.get(), ctx);
+    structural_rewritten |= PruneRedundantGroupByKeys(select.get());
+    volatile_rewritten |=
+        RewriteCorrelatedPositiveCountToInSubquery(select.get(), ctx);
+    volatile_rewritten |=
+        PushDisjunctiveNullRejectingLeftJoinSemiFilter(select.get(), ctx);
+    if (volatile_rewritten) {
       dml_fold_applied_ = true;
-      plan_cache_fingerprint_.clear();
-      plan_cache_parameters_.clear();
     }
-    if (RewriteSelfJoinUniqueDimCorrelatedAgg(select.get(), ctx)) {
-      dml_fold_applied_ = true;
-      plan_cache_fingerprint_.clear();
-      plan_cache_parameters_.clear();
-    }
-    if (RewritePushOuterSemiJoinDomainIntoInSubquery(select.get(), ctx)) {
-      dml_fold_applied_ = true;
-      plan_cache_fingerprint_.clear();
-      plan_cache_parameters_.clear();
-    }
-    if (RewriteDisjunctiveLeftJoinCteKeyDomain(select.get(), ctx)) {
-      dml_fold_applied_ = true;
-      plan_cache_fingerprint_.clear();
-      plan_cache_parameters_.clear();
-    }
-    if (PruneRedundantGroupByKeys(select.get())) {
-      dml_fold_applied_ = true;
-      plan_cache_fingerprint_.clear();
-      plan_cache_parameters_.clear();
-    }
-    if (RewriteCorrelatedPositiveCountToInSubquery(select.get(), ctx)) {
-      dml_fold_applied_ = true;
-      plan_cache_fingerprint_.clear();
-      plan_cache_parameters_.clear();
-    }
-    if (PushDisjunctiveNullRejectingLeftJoinSemiFilter(select.get(), ctx)) {
-      dml_fold_applied_ = true;
-      plan_cache_fingerprint_.clear();
-      plan_cache_parameters_.clear();
+    if (volatile_rewritten || structural_rewritten) {
+      clear_plan_cache_candidate();
     }
   }
   (void)ReduceGroupByFunctionalDependencies(select.get(), ctx);
@@ -6522,12 +6968,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
     bool post_inline_rewritten = false;
     post_inline_rewritten |=
         PushSharedGroupedCteKeyRestrictions(select.get(), ctx);
-    if (DistributeZeroPaddedUnionGroupBy(select.get(), ctx)) {
-      if (PullInnerJoinsBeforeLeftJoins(select.get(), ctx)) {
-        ++inner_prefix_pullups_;
-      }
-      post_inline_rewritten = true;
-    }
+    post_inline_rewritten |=
+        DistributeZeroPaddedUnionGroupBy(select.get(), ctx);
     post_inline_rewritten |= DistributeDistinctUnionDimJoins(select.get(), ctx);
     post_inline_rewritten |=
         EliminateUnreferencedUniquePkInnerJoins(select.get(), ctx);
@@ -6540,8 +6982,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
         RewriteDistributeGroupedSumOverUnionAll(select.get(), ctx);
     if (post_inline_rewritten) {
       dml_fold_applied_ = true;
-      plan_cache_fingerprint_.clear();
-      plan_cache_parameters_.clear();
+      clear_plan_cache_candidate();
     }
   }
   // Hoist structurally identical grouped derived-table sources (e.g. TPC-DS
@@ -6550,23 +6991,15 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
   // lean/TinylambOpt/ResearchProofs/QueryRewrites/PivotedAggregatesAndSemijoinFilters.lean
   // GroupAvgThresholdTwoPassSplit_sound).
   if (HoistDuplicateDerivedTablesToCte(select.get())) {
-    dml_fold_applied_ = true;
-    plan_cache_fingerprint_.clear();
-    plan_cache_parameters_.clear();
+    clear_plan_cache_candidate();
   }
   // Flatten nested `SELECT SUM(col) FROM (... UNION ALL ...)` trees and fold
   // identical leaf `SELECT SUM(expr)` branches with multiplicity m into
   // `SUM(expr) * m` (Lean: CloudBI/NestedBI.lean sound_FlattenSum,
   // sound_BranchHistogram).
-  if (FoldNestedSumUnionAllBranches(select.get())) {
-    dml_fold_applied_ = true;
-    plan_cache_fingerprint_.clear();
-    plan_cache_parameters_.clear();
-  }
-  if (SplitScalarAvgOverUnionAll(select.get())) {
-    dml_fold_applied_ = true;
-    plan_cache_fingerprint_.clear();
-    plan_cache_parameters_.clear();
+  if (FoldNestedSumUnionAllBranches(select.get()) ||
+      SplitScalarAvgOverUnionAll(select.get())) {
+    clear_plan_cache_candidate();
   }
   // A CTE that stays shared cannot take one consumer's filter, but it can
   // take the disjunction of every consumer's restriction: that keeps every
@@ -6618,31 +7051,31 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
       plan_cache_fingerprint_.clear();
       plan_cache_parameters_.clear();
     }
-    bool tpch_rewritten = false;
-    tpch_rewritten |= FoldSingletonPartitionRankToOne(select.get());
-    tpch_rewritten |=
-        EliminateUnreferencedUniquePkInnerJoins(select.get(), ctx);
-    tpch_rewritten |= DeferUniqueDimJoinPastGroupBy(select.get(), ctx);
-    tpch_rewritten |=
+    bool tpch_structural = false;
+    bool tpch_volatile = false;
+    tpch_structural |= FoldSingletonPartitionRankToOne(select.get());
+    tpch_volatile |= EliminateUnreferencedUniquePkInnerJoins(select.get(), ctx);
+    tpch_volatile |= DeferUniqueDimJoinPastGroupBy(select.get(), ctx);
+    tpch_volatile |=
         CollapseSharedUniqueDimAcrossJoinedSubqueries(select.get(), ctx);
-    tpch_rewritten |= FactorAndEnvelopeDisjunctiveWhere(select.get(), ctx);
-    tpch_rewritten |= PreaggregateLeftJoinRightCounts(select.get(), ctx);
-    tpch_rewritten |= AbsorbSelfSemijoinHavingAggregate(select.get(), ctx);
-    tpch_rewritten |= DecorrelateCorrelatedSumComparisons(select.get(), ctx);
-    tpch_rewritten |=
+    tpch_volatile |= FactorAndEnvelopeDisjunctiveWhere(select.get(), ctx);
+    tpch_volatile |= PreaggregateLeftJoinRightCounts(select.get(), ctx);
+    tpch_volatile |= AbsorbSelfSemijoinHavingAggregate(select.get(), ctx);
+    tpch_volatile |= DecorrelateCorrelatedSumComparisons(select.get(), ctx);
+    tpch_volatile |=
         RewriteCorrelatedPositiveCountToInSubquery(select.get(), ctx);
-    tpch_rewritten |= RewriteHavingCountDistinctToMinMax(select.get(), ctx);
-    tpch_rewritten |= SynthesizeTransitiveEquijoins(select.get(), ctx);
-    tpch_rewritten |=
-        DeferUniqueDimensionAttributesAfterTopN(select.get(), ctx);
-    tpch_rewritten |= RewriteAffineLinearSums(select.get(), ctx);
-    tpch_rewritten |= PreGroupBeforeExpressionGroupBy(select.get(), ctx);
-    tpch_rewritten |= CollapseConstantGroupBy(select.get(), ctx);
-    tpch_rewritten |= FactorDeleteAntiJoinSubquery(select.get());
-    if (tpch_rewritten) {
+    tpch_volatile |= RewriteHavingCountDistinctToMinMax(select.get(), ctx);
+    tpch_volatile |= SynthesizeTransitiveEquijoins(select.get(), ctx);
+    tpch_volatile |= DeferUniqueDimensionAttributesAfterTopN(select.get(), ctx);
+    tpch_volatile |= RewriteAffineLinearSums(select.get(), ctx);
+    tpch_volatile |= PreGroupBeforeExpressionGroupBy(select.get(), ctx);
+    tpch_volatile |= CollapseConstantGroupBy(select.get(), ctx);
+    tpch_structural |= FactorDeleteAntiJoinSubquery(select.get());
+    if (tpch_volatile) {
       dml_fold_applied_ = true;
-      plan_cache_fingerprint_.clear();
-      plan_cache_parameters_.clear();
+    }
+    if (tpch_volatile || tpch_structural) {
+      clear_plan_cache_candidate();
     }
   }
   // A qualified star naming no FROM relation must be rejected up front:
@@ -6852,10 +7285,28 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
           return star.has_value() && star->schema.empty();
         });
     const bool all_plain_tables =
-        std::ranges::all_of(select->Sources(), [](const SelectSource& source) {
-          return !source.table.empty() && source.query == nullptr &&
-                 !source.unnest && source.table != "TestExtraPBValueTable" &&
-                 source.table != "WithProtoValueTable";
+        std::ranges::all_of(select->Sources(), [&](const SelectSource& source) {
+          if (source.table.empty() || source.query != nullptr ||
+              source.unnest) {
+            return false;
+          }
+          const std::string physical =
+              ResolveSessionTempTable(database_->CatalogInstanceId(),
+                                      source.table)
+                  .value_or(source.table);
+          if (LookupProtoValueTable(database_->CatalogInstanceId(), physical)
+                  .has_value()) {
+            return false;
+          }
+          for (const auto& [cte_name, cte_stmt] : select->WithQueries()) {
+            if (IdentifierEquals(cte_name, source.table) && cte_stmt &&
+                !ExtractProtoValueTableTypeFromSelect(
+                     *cte_stmt, database_->CatalogInstanceId())
+                     .empty()) {
+              return false;
+            }
+          }
+          return true;
         });
     if (all_plain_tables && !(has_using && has_unqualified_star)) {
       const bool single_source = select->Sources().size() == 1;
@@ -7157,6 +7608,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
     if (PipelineEngineEnabled()) {
       PipelineLoweringOptions opts;
       opts.requested_dop = PipelineRequestedDopForPlan(relational_plan);
+      opts.capture_explain = capture_pipeline_explain_;
       ASSIGN_OR_RETURN(
           Executor, pipe_exec,
           PipelineLowering::LowerToExecutor(relational_plan, ctx, opts));
@@ -7206,6 +7658,14 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
           source->alias.empty() ? source->table : source->alias;
       QueryData query({relation}, select->WhereClause(), select->SelectList());
       query.aliases_.emplace(relation, source->table);
+      const uint64_t db_id = database_->CatalogInstanceId();
+      const std::string physical =
+          ResolveSessionTempTable(db_id, source->table).value_or(source->table);
+      if (const std::optional<std::string> proto_type =
+              LookupProtoValueTable(db_id, physical);
+          proto_type.has_value()) {
+        query.proto_value_table_types_.emplace(relation, *proto_type);
+      }
       for (const auto& term : select->OrderBy()) {
         query.order_expressions_.push_back(term.expression);
       }
@@ -7471,6 +7931,20 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
   // GROUP BY / HAVING / aggregate statements: the Cascades-optimized
   // FROM + WHERE core (join ordering, access paths, filter pushdown)
   // feeds the proven relational grouping finish pipeline (GroupByPlan).
+  const auto touches_query_expression =
+      [](const Expression& expression) -> bool {
+    return expression && relational_detail::ContainsQuery(expression);
+  };
+  bool grouped_expressions_correlate =
+      touches_query_expression(select->Having());
+  for (const Expression& expression : select->GroupBy()) {
+    grouped_expressions_correlate =
+        grouped_expressions_correlate || touches_query_expression(expression);
+  }
+  for (const NamedExpression& item : select->SelectList()) {
+    grouped_expressions_correlate = grouped_expressions_correlate ||
+                                    touches_query_expression(item.expression);
+  }
   {
     const bool has_grouping =
         !select->GroupBy().empty() || select->Having() ||
@@ -7478,26 +7952,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
             select->SelectList(), [](const NamedExpression& item) {
               return relational_detail::ContainsAggregate(item.expression);
             });
-    // Grouped statements whose expressions carry correlated subqueries
-    // need the relational interpreter's scope chain (outer/CTE threading
-    // through Project); the bridge below runs without it.  Aggregates
-    // mixed with bare non-grouped columns inside one expression also stay
-    // put: their result depends on the group representative row, whose
-    // identity is not stable across access-path choices.
-    const auto touches_query_expression =
-        [](const Expression& expression) -> bool {
-      return expression && relational_detail::ContainsQuery(expression);
-    };
-    bool grouped_expressions_correlate =
-        touches_query_expression(select->Having());
-    for (const Expression& expression : select->GroupBy()) {
-      grouped_expressions_correlate =
-          grouped_expressions_correlate || touches_query_expression(expression);
-    }
-    for (const NamedExpression& item : select->SelectList()) {
-      grouped_expressions_correlate = grouped_expressions_correlate ||
-                                      touches_query_expression(item.expression);
-    }
     // The bridge executes multi-relation and single-relation grouped
     // queries through the Cascades core (join ordering, access paths,
     // filter pushdown), feeding the grouping finish pipeline (GroupByPlan).
@@ -7516,6 +7970,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
         !select->AsStruct() && !select->IsGroupByAll() &&
         SingleTableSupportsDefaultGroupedPipeline(*select, ctx,
                                                   /*check_order_by=*/true);
+    const bool can_decorrelate_grouped_where =
+        touches_query_expression(select->WhereClause()) &&
+        CanDecorrelateWhereSources(*select);
     if (!force_relational_fallback_ && !has_table_sample &&
         (select->Sources().size() > 1 || simple_grouped_memo ||
          single_table_grouped_pipeline) &&
@@ -7530,16 +7987,13 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
                              }) &&
         (!PostRewriteNeedsRelational(*select, &lifted,
                                      /*include_grouping=*/false) ||
-         can_decorrelate_subqueries) &&
-        !touches_query_expression(select->WhereClause()) &&
+         can_decorrelate_subqueries || can_decorrelate_grouped_where) &&
+        (!touches_query_expression(select->WhereClause()) ||
+         can_decorrelate_grouped_where) &&
         !grouped_expressions_correlate) {
       return ExecuteGroupedSelect(*select, ctx, &lifted);
     }
   }
-  const auto touches_query_expression =
-      [](const Expression& expression) -> bool {
-    return expression && relational_detail::ContainsQuery(expression);
-  };
   const bool touches_query =
       touches_query_expression(select->WhereClause()) ||
       std::ranges::any_of(select->SelectList(),
@@ -7628,7 +8082,21 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
             return relational_detail::ContainsAggregate(item.expression);
           }) ||
       relational_detail::ContainsAggregate(select->Having());
-  if (multi_relation && has_aggregate && !has_table_sample) {
+  if (multi_relation && has_aggregate && !has_table_sample &&
+      (select->Qualify() != nullptr ||
+       relational_detail::HasWindowFunctions(*select) ||
+       !select->WithQueries().empty() || !sources_plain ||
+       !outer_bridge_slice || has_value_table_operand || select->AsStruct() ||
+       select->HasDistinctOn() || select->WithTies() ||
+       grouped_expressions_correlate ||
+       (touches_query_expression(select->WhereClause()) &&
+        !CanDecorrelateWhereSources(*select)) ||
+       std::ranges::any_of(select->SelectList(),
+                           [](const NamedExpression& item) {
+                             return item.star_modifiers != nullptr;
+                           }) ||
+       PostRewriteNeedsRelational(*select, &lifted,
+                                  /*include_grouping=*/false))) {
     return emit_relational();
   }
   const auto& budget = ProcessMemoryBudget::Global();
@@ -7896,6 +8364,53 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
   const bool use_sql_slots = literal_slots.Complete();
   Expression where = use_sql_slots ? slotted_where : select->WhereClause();
   std::unordered_set<std::string> seen_relations;
+  {
+    const uint64_t db_id = database_->CatalogInstanceId();
+    std::unordered_map<std::string, std::string> cte_protos;
+    for (const auto& [cte_name, cte_stmt] : select->WithQueries()) {
+      if (!cte_stmt) {
+        continue;
+      }
+      std::string proto_type =
+          ExtractProtoValueTableTypeFromSelect(*cte_stmt, db_id, &cte_protos);
+      if (!proto_type.empty()) {
+        cte_protos[AsciiToLower(cte_name)] = std::move(proto_type);
+      }
+    }
+    for (const SelectSource& source : select->Sources()) {
+      const std::string& rel =
+          source.alias.empty() ? source.table : source.alias;
+      if (rel.empty()) {
+        continue;
+      }
+      if (source.query != nullptr) {
+        std::string proto_type = ExtractProtoValueTableTypeFromSelect(
+            *source.query, db_id, &cte_protos);
+        if (!proto_type.empty()) {
+          query.proto_value_table_types_.emplace(rel, std::move(proto_type));
+        }
+        continue;
+      }
+      if (source.table.empty()) {
+        continue;
+      }
+      const std::string table_lower = AsciiToLower(source.table);
+      if (const auto it = cte_protos.find(table_lower);
+          it != cte_protos.end()) {
+        query.proto_value_table_types_.emplace(rel, it->second);
+        query.proto_value_table_types_.emplace(table_lower, it->second);
+        continue;
+      }
+      const std::string physical =
+          ResolveSessionTempTable(db_id, source.table).value_or(source.table);
+      if (const std::optional<std::string> reg =
+              LookupProtoValueTable(db_id, physical);
+          reg.has_value()) {
+        query.proto_value_table_types_.emplace(rel, *reg);
+        query.proto_value_table_types_.emplace(AsciiToLower(physical), *reg);
+      }
+    }
+  }
   for (size_t i = 0; i < select->Sources().size(); ++i) {
     const SelectSource& source = select->Sources()[i];
     const std::string& relation =
@@ -8076,8 +8591,34 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
             }
             matched_relation = true;
             const Schema& source_schema = found.Value()->GetSchema();
-            if (source_schema.ColumnCount() == 1 &&
-                physical.find("TestExtraPBValueTable") != std::string::npos) {
+            const std::vector<ProtoFieldSchema>* expand_proto_fields = nullptr;
+            if (source_schema.ColumnCount() == 1) {
+              std::string proto_type;
+              if (const auto it = query.proto_value_table_types_.find(relation);
+                  it != query.proto_value_table_types_.end()) {
+                proto_type = it->second;
+              } else if (const auto phys_it =
+                             query.proto_value_table_types_.find(
+                                 AsciiToLower(physical));
+                         phys_it != query.proto_value_table_types_.end()) {
+                proto_type = phys_it->second;
+              } else if (const std::optional<std::string> reg =
+                             LookupProtoValueTable(
+                                 database_->CatalogInstanceId(), physical);
+                         reg.has_value()) {
+                proto_type = *reg;
+              }
+              if (!proto_type.empty()) {
+                const std::vector<ProtoFieldSchema>* candidate =
+                    FindProtoMessageFields(proto_type);
+                if (candidate != nullptr && !candidate->empty() &&
+                    std::ranges::none_of(*candidate,
+                                         &ProtoFieldSchema::is_message)) {
+                  expand_proto_fields = candidate;
+                }
+              }
+            }
+            if (expand_proto_fields != nullptr) {
               if (item.star_modifiers) {
                 last_error_ =
                     "SELECT * EXCEPT/REPLACE over this table is not "
@@ -8086,13 +8627,13 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
               }
               const ColumnName base(relation,
                                     source_schema.GetColumn(0).Name().name);
-              for (const char* field :
-                   {"int32_val1", "int32_val2", "str_value"}) {
+              for (const ProtoFieldSchema& field : *expand_proto_fields) {
                 expanded.emplace_back(
-                    field, FunctionCallExp(
-                               "__get_field_safe",
-                               {ColumnValueExp(base),
-                                ConstantValueExp(Value(std::string(field)))}));
+                    field.name,
+                    FunctionCallExp(
+                        "__get_field_safe",
+                        {ColumnValueExp(base),
+                         ConstantValueExp(Value(std::string(field.name)))}));
               }
               if (sample_spec != nullptr && sample_spec->with_weight) {
                 expanded.emplace_back(
@@ -8571,7 +9112,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
         plan, ctx, needs_distinct, ordering_keys, query.order_ascending_,
         query.order_nulls_first_, post_sort_keys, select->HasLimit(),
         select->Limit(), select->Offset(), select->WithTies(), visible_columns,
-        query.select_.size());
+        query.select_.size(), /*keep_plan_explain_text=*/false,
+        capture_pipeline_explain_);
     RETURN_IF_FAIL(pipe_or.GetStatus());
     executor = pipe_or.MoveValue();
   }
@@ -8926,7 +9468,8 @@ std::optional<Executor> SqlEngine::ServeFromPlanCache(
   try {
     switch (compiled->kind) {
       case CompiledPlan::Kind::kSelect: {
-        std::optional<Executor> served = ServeCompiledSelect(ctx, *compiled);
+        std::optional<Executor> served =
+            ServeCompiledSelect(ctx, *compiled, capture_pipeline_explain_);
         if (!served) {
           return std::nullopt;
         }
@@ -9003,6 +9546,32 @@ std::optional<Executor> SqlEngine::ServeFromPlanCache(
     return std::nullopt;
   }
   return std::nullopt;
+}
+
+void SqlEngine::ClearTemplateCacheForTest() {
+  TemplateCacheState& state = TemplateCacheState::Instance();
+  state.Clear();
+  ThreadLocalTemplateCache& local = LocalTemplateCache();
+  LocalTemplateOpGuard guard(state, local);
+  if (guard.active) {
+    local.map.Clear();
+  }
+}
+
+size_t SqlEngine::TemplateCacheBytesForTest() {
+  TemplateCacheState& state = TemplateCacheState::Instance();
+  ThreadLocalTemplateCache& local = LocalTemplateCache();
+  LocalTemplateOpGuard guard(state, local);
+  const size_t local_bytes = guard.active ? local.map.ChargedBytes() : 0;
+  return state.ChargedBytes() + local_bytes;
+}
+
+size_t SqlEngine::TemplateCacheCountForTest() {
+  TemplateCacheState& state = TemplateCacheState::Instance();
+  ThreadLocalTemplateCache& local = LocalTemplateCache();
+  LocalTemplateOpGuard guard(state, local);
+  const size_t local_count = guard.active ? local.map.Size() : 0;
+  return state.CachedCount() + local_count;
 }
 
 }  // namespace tinylamb

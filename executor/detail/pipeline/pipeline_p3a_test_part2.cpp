@@ -755,7 +755,9 @@ TEST(PipelineP3aTest, FusedHashProbeAggExplainAndParityAllJoinKinds) {
   };
 
   auto verify_plan = [&](const Plan& plan, bool expect_fused) {
-    auto exec_or = PipelineLowering::LowerToExecutor(plan, txn);
+    PipelineLoweringOptions explain_opts;
+    explain_opts.capture_explain = true;
+    auto exec_or = PipelineLowering::LowerToExecutor(plan, txn, explain_opts);
     ASSERT_TRUE(exec_or.HasValue()) << exec_or.GetStatus();
     auto exec = exec_or.MoveValue();
 
@@ -826,12 +828,11 @@ TEST(PipelineP3aTest, FusedHashProbeAggExplainAndParityAllJoinKinds) {
     auto grouped = std::make_shared<HashAggregatePlan>(
         join, AggregatePayload{
                   .group_keys = {NamedExpression("grp", ColumnValueExp("grp"))},
-                  .aggregates =
-                      {
-                          NamedExpression("sum_rv", AggregateExpressionExp(
-                                                        AggregationType::kSum,
-                                                        ColumnValueExp("rv"))),
-                      },
+                  .aggregates = {
+                      NamedExpression("sum_rv", AggregateExpressionExp(
+                                                    AggregationType::kSum,
+                                                    ColumnValueExp("rv"))),
+                  },
               });
     verify_plan(grouped, /*expect_fused=*/true);
   }
@@ -864,15 +865,14 @@ TEST(PipelineP3aTest, FusedHashProbeAggExplainAndParityAllJoinKinds) {
         projected,
         AggregatePayload{
             .group_keys = {NamedExpression("grp", ColumnValueExp("grp"))},
-            .aggregates =
-                {
-                    NamedExpression(
-                        "cnt", AggregateExpressionExp(AggregationType::kCount,
-                                                      ColumnValueExp("lv"))),
-                    NamedExpression(
-                        "sum_rv", AggregateExpressionExp(AggregationType::kSum,
-                                                         ColumnValueExp("rv"))),
-                },
+            .aggregates = {
+                NamedExpression("cnt",
+                                AggregateExpressionExp(AggregationType::kCount,
+                                                       ColumnValueExp("lv"))),
+                NamedExpression("sum_rv",
+                                AggregateExpressionExp(AggregationType::kSum,
+                                                       ColumnValueExp("rv"))),
+            },
             .having = BinaryExpressionExp(ColumnValueExp("cnt"),
                                           BinaryOperation::kGreaterThanEquals,
                                           ConstantValueExp(Value(int64_t{1}))),
@@ -976,7 +976,9 @@ TEST(PipelineP3aTest, FusedHashProbeAggParallelDop4Parity) {
                   .aggregates = aggs,
               });
 
-    auto graph_or = PipelineLowering::Lower(grouped, txn);
+    PipelineLoweringOptions explain_opts;
+    explain_opts.capture_explain = true;
+    auto graph_or = PipelineLowering::Lower(grouped, txn, explain_opts);
     ASSERT_TRUE(graph_or.HasValue()) << graph_or.GetStatus();
     PipelineGraph graph = graph_or.MoveValue();
     graph.requested_dop = 4;
@@ -1060,7 +1062,9 @@ TEST(PipelineP3aTest, FusedHashProbeAggAlwaysSpillFallbackParity) {
                   .aggregates = aggs,
               });
 
-    auto graph_or = PipelineLowering::Lower(grouped, txn);
+    PipelineLoweringOptions explain_opts;
+    explain_opts.capture_explain = true;
+    auto graph_or = PipelineLowering::Lower(grouped, txn, explain_opts);
     ASSERT_TRUE(graph_or.HasValue()) << graph_or.GetStatus();
     PipelineGraph graph = graph_or.MoveValue();
     graph.requested_dop = 4;
@@ -1153,19 +1157,17 @@ TEST(PipelineP3aTest, FusedHashProbeAggC4LeftJoinNullVarcharDop32AndSpill) {
         lplan, std::vector<ColumnName>{ColumnName("tags")}, rplan,
         std::vector<ColumnName>{ColumnName("tag_name")}, JoinKind::kLeftOuter);
     auto agg = std::make_shared<HashAggregatePlan>(
-        join,
-        AggregatePayload{
-            .group_keys = {},
-            .aggregates =
-                {
-                    NamedExpression(
-                        "n", AggregateExpressionExp(AggregationType::kCount,
-                                                    ColumnValueExp("*"))),
-                    NamedExpression("v", AggregateExpressionExp(
-                                             AggregationType::kSum,
-                                             ColumnValueExp("view_count"))),
-                },
-        });
+        join, AggregatePayload{
+                  .group_keys = {},
+                  .aggregates = {
+                      NamedExpression(
+                          "n", AggregateExpressionExp(AggregationType::kCount,
+                                                      ColumnValueExp("*"))),
+                      NamedExpression("v", AggregateExpressionExp(
+                                               AggregationType::kSum,
+                                               ColumnValueExp("view_count"))),
+                  },
+              });
 
     auto graph_or = PipelineLowering::Lower(agg, txn);
     ASSERT_TRUE(graph_or.HasValue()) << graph_or.GetStatus();
@@ -1257,25 +1259,22 @@ TEST(PipelineP3aTest, FusedHashProbeAggTpchQ10ShapeDop32AndTightGrantSpill) {
                             BinaryOperation::kSubtract,
                             ColumnValueExp("l_discount")));
     return std::make_shared<HashAggregatePlan>(
-        join,
-        AggregatePayload{
-            .group_keys =
-                {
-                    NamedExpression("c_custkey", ColumnValueExp("c_custkey")),
-                    NamedExpression("c_name", ColumnValueExp("c_name")),
-                    NamedExpression("c_acctbal", ColumnValueExp("c_acctbal")),
-                    NamedExpression("c_phone", ColumnValueExp("c_phone")),
-                    NamedExpression("n_name", ColumnValueExp("n_name")),
-                    NamedExpression("c_address", ColumnValueExp("c_address")),
-                    NamedExpression("c_comment", ColumnValueExp("c_comment")),
-                },
-            .aggregates =
-                {
-                    NamedExpression(
-                        "revenue", AggregateExpressionExp(AggregationType::kSum,
-                                                          std::move(rev_expr))),
-                },
-        });
+        join, AggregatePayload{
+                  .group_keys = {
+                      NamedExpression("c_custkey", ColumnValueExp("c_custkey")),
+                      NamedExpression("c_name", ColumnValueExp("c_name")),
+                      NamedExpression("c_acctbal", ColumnValueExp("c_acctbal")),
+                      NamedExpression("c_phone", ColumnValueExp("c_phone")),
+                      NamedExpression("n_name", ColumnValueExp("n_name")),
+                      NamedExpression("c_address", ColumnValueExp("c_address")),
+                      NamedExpression("c_comment", ColumnValueExp("c_comment")),
+                  },
+                  .aggregates = {
+                      NamedExpression("revenue", AggregateExpressionExp(
+                                                     AggregationType::kSum,
+                                                     std::move(rev_expr))),
+                  },
+              });
   };
 
   auto grouped = build_plan();

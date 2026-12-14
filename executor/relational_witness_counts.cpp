@@ -66,8 +66,7 @@ namespace tinylamb::relational_detail {
 StatusOr<std::optional<Relation>> TryExecuteRetireWitnessExists(
     TransactionContext& context, const SelectStatement& statement,
     const CteMap& ctes) {
-  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RETIRE_WITNESS") !=
-      nullptr) {
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_RETIRE_WITNESS")) {
     return std::optional<Relation>{};
   }
   if (!statement.WithQueries().empty() || !statement.UnionAll().empty() ||
@@ -919,8 +918,7 @@ StatusOr<std::optional<Relation>> TryExecuteRetireWitnessExists(
 StatusOr<std::optional<Relation>> TryExecuteRebucketLeftJoinHist(
     TransactionContext& context, const SelectStatement& statement,
     const CteMap& ctes) {
-  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_REBUCKET_ORDERS") !=
-      nullptr) {
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_REBUCKET_ORDERS")) {
     return std::optional<Relation>{};
   }
   if (!statement.WithQueries().empty() || !statement.UnionAll().empty() ||
@@ -1387,8 +1385,8 @@ StatusOr<std::optional<Relation>> TryExecuteRebucketLeftJoinHist(
 StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
     TransactionContext& context, const SelectStatement& statement,
     const CteMap& ctes) {
-  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_DISTINCT_WITNESS_PAIR") !=
-      nullptr) {
+  if (::tinylamb::platform::EnvTruthy(
+          "TINYLAMB_DISABLE_DISTINCT_WITNESS_PAIR")) {
     return std::optional<Relation>{};
   }
   if (!statement.WithQueries().empty() || !statement.UnionAll().empty() ||

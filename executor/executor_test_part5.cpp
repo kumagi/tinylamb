@@ -15,9 +15,11 @@
  */
 
 #include <cstdlib>
+#include <optional>
 
 #include "common/platform/process.hpp"
 #include "executor/executor_test.hpp"
+#include "expression/proto_schema.hpp"
 
 namespace tinylamb {
 TEST_F(ExecutorTest, OptimizerAndRelationalPathsAgree) {
@@ -401,36 +403,6 @@ TEST_F(ExecutorTest, TypedSerialFoldHonorsLimitsAndDeclinesAfterConsumption) {
   EXPECT_TRUE(unsupported.Next(&row, nullptr));
 }
 
-TEST_F(ExecutorTest, FullScanExecutesLSTableFragmentOverPaxChunk) {
-  TransactionContext reader = rs_->BeginContext();
-  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
-                        reader.GetTable(kTableName));
-  FullScan scan(reader.txn_, *table);
-
-  Fragment fragment;
-  fragment.access = AccessMode::kFilterScan;
-  Conjunct ge_one;
-  ge_one.kind = ConjunctKind::kCompare;
-  ge_one.col = 1;  // column 1 in lstable_schema is "key" (0 is "__rowid")
-  ge_one.op = CompareOp::kGe;
-  ge_one.literal_kind = LiteralKind::kInt64;
-  ge_one.int64_literal = 1;
-  fragment.conjuncts.push_back(ge_one);
-  Aggregate sum_key;
-  sum_key.kind = AggregateKind::kSum;
-  sum_key.col = 1;
-  fragment.aggregate = sum_key;
-
-  StatusOr<ExecResult> exec_or =
-      scan.ExecuteLSTableFragment(fragment, Runtime::kNative);
-  ASSERT_TRUE(exec_or.HasValue());
-  const ExecResult& res = exec_or.Value();
-  EXPECT_FALSE(res.rejected);
-  EXPECT_EQ(res.status, Status::kSuccess);
-  EXPECT_EQ(res.scalar_count, 3U);
-  EXPECT_EQ(res.scalar_value, 6);
-}
-
 TEST_F(ExecutorTest, AffineSumFoldsShareColumnsAndPreserveNullsAndOverflow) {
   const int64_t hi = std::numeric_limits<int64_t>::max();
   const std::vector<std::vector<Value>> cases{
@@ -680,6 +652,10 @@ TEST_F(ExecutorTest,
 
 TEST_F(ExecutorTest, DictionaryTopNUsesProvenOrderAndPreservesSecondaryTies) {
   for (bool enums : {false, true}) {
+    std::optional<ScopedComplianceEnumOrdering> enum_scope;
+    if (enums) {
+      enum_scope.emplace();
+    }
     const std::string name = enums ? "EnumOrderedTop" : "DictionaryOrderedTop";
     const Schema schema(name, {Column("s", ValueType::kVarChar),
                                Column("id", ValueType::kInt64),

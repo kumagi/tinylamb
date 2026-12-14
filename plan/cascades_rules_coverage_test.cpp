@@ -3,11 +3,16 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <bit>
+#include <cstdint>
+#include <limits>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "common/parallel_work.hpp"
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
@@ -18,17 +23,24 @@
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
+#include "expression/query_expression.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/unary_expression.hpp"
 #include "index/index_schema.hpp"
 #include "plan/cascades.hpp"
 #include "plan/implementation_rules.hpp"
+#include "plan/optimizer.hpp"
+#include "plan/parallel_thresholds.hpp"
 #include "query/googlesql_frontend.hpp"
+#include "query/query_data.hpp"
 #include "query/sql_engine.hpp"
+#include "query/statement.hpp"
 #include "table/table.hpp"
+#include "table/table_statistics.hpp"
 #include "type/column.hpp"
 #include "type/constraint.hpp"
 #include "type/row.hpp"
+#include "type/schema.hpp"
 #include "type/value.hpp"
 
 namespace tinylamb {
@@ -941,6 +953,668 @@ TEST_F(CascadesRulesCoverageTest, CaseExpressionInProjection) {
 TEST_F(CascadesRulesCoverageTest, CastInPredicateStaysResidual) {
   const auto rows = Run("SELECT c1 FROM sc1 WHERE CAST(c1 AS DOUBLE) < 2.5");
   EXPECT_EQ(rows.size(), 3U);
+}
+
+TEST_F(CascadesRulesCoverageTest,
+       Uint64EquiJoinUsesHashAndIndexPlansWithoutWraparound) {
+  auto u64_val = [](uint64_t v) {
+    return Value(std::bit_cast<int64_t>(v)).WithUnsigned();
+  };
+  constexpr uint64_t kI64Max =
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+  constexpr uint64_t kHighBit = uint64_t{1} << 63;
+  constexpr uint64_t kU64Max = std::numeric_limits<uint64_t>::max();
+  context_.reset();
+  {
+    TransactionContext ctx = database_->BeginContext();
+    Column uk_col("uk", ValueType::kInt64, Constraint(Constraint::kPrimaryKey));
+    uk_col.SetUnsigned(true);
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, ubuild,
+        database_->CreateTable(
+            ctx,
+            Schema("UBuild", {uk_col, Column("tag", ValueType::kVarChar)})));
+    for (uint64_t i = 0; i < 96; ++i) {
+      ASSERT_SUCCESS(
+          ubuild
+              .Insert(ctx.txn_,
+                      Row({u64_val(i), Value("ub-" + std::to_string(i))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(
+        ubuild.Insert(ctx.txn_, Row({u64_val(kI64Max), Value("i64max")}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        ubuild.Insert(ctx.txn_, Row({u64_val(kHighBit), Value("hibits")}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        ubuild.Insert(ctx.txn_, Row({u64_val(kU64Max - 1), Value("umax_m1")}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        ubuild.Insert(ctx.txn_, Row({u64_val(kU64Max), Value("u64max")}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        database_->CreateIndex(ctx, "UBuild", IndexSchema("UBuildPK", {0})));
+
+    Column pk_col("pk", ValueType::kInt64);
+    pk_col.SetUnsigned(true);
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, uprobe,
+        database_->CreateTable(
+            ctx,
+            Schema("UProbe", {pk_col, Column("lbl", ValueType::kVarChar)})));
+    ASSERT_SUCCESS(
+        uprobe.Insert(ctx.txn_, Row({u64_val(5), Value("p5")})).GetStatus());
+    ASSERT_SUCCESS(
+        uprobe.Insert(ctx.txn_, Row({u64_val(kI64Max), Value("pi64max")}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        uprobe.Insert(ctx.txn_, Row({u64_val(kHighBit), Value("phibits")}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        uprobe.Insert(ctx.txn_, Row({u64_val(kU64Max), Value("pu64max")}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        uprobe
+            .Insert(ctx.txn_, Row({u64_val(kU64Max - 10), Value("punmatched")}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        uprobe.Insert(ctx.txn_, Row({Value(), Value("pnull")})).GetStatus());
+    ASSERT_SUCCESS(ctx.txn_.PreCommit());
+  }
+  TransactionContext stat_tx = database_->BeginContext();
+  ASSERT_SUCCESS(database_->RefreshStatistics(stat_tx, "UBuild"));
+  ASSERT_SUCCESS(database_->RefreshStatistics(stat_tx, "UProbe"));
+  ASSERT_SUCCESS(stat_tx.PreCommit());
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+
+  const std::string inner_sql =
+      "SELECT UProbe.lbl, UBuild.tag FROM UProbe JOIN UBuild "
+      "ON UProbe.pk = UBuild.uk ORDER BY UProbe.pk";
+  const std::string inner_plan = Explain(inner_sql);
+  const auto inner_rows = Run(inner_sql);
+  const auto left_rows =
+      Run("SELECT UProbe.lbl, UBuild.tag FROM UProbe LEFT JOIN UBuild "
+          "ON UProbe.pk = UBuild.uk ORDER BY UProbe.lbl");
+  const auto anti_rows = Run(
+      "SELECT UProbe.lbl FROM UProbe WHERE NOT EXISTS "
+      "(SELECT 1 FROM UBuild WHERE UBuild.uk = UProbe.pk) ORDER BY UProbe.lbl");
+  const auto not_in_rows = Run(
+      "SELECT UProbe.lbl FROM UProbe WHERE UProbe.pk IS NOT NULL AND "
+      "UProbe.pk NOT IN (SELECT UBuild.uk FROM UBuild) ORDER BY UProbe.lbl");
+  const auto band_fallback_rows =
+      Run("SELECT COUNT(*) FROM UProbe JOIN UBuild ON UBuild.uk > UProbe.pk "
+          "WHERE UProbe.lbl = 'p5'");
+
+  EXPECT_NE(inner_plan.find("Join"), std::string::npos) << inner_plan;
+  EXPECT_EQ(inner_plan.find("NestedLoop"), std::string::npos) << inner_plan;
+  EXPECT_EQ(inner_plan.find("CrossJoin"), std::string::npos) << inner_plan;
+  ASSERT_EQ(inner_rows.size(), 4U);
+  EXPECT_EQ(inner_rows[0][0], Value("p5"));
+  EXPECT_EQ(inner_rows[0][1], Value("ub-5"));
+  EXPECT_EQ(inner_rows[1][0], Value("pi64max"));
+  EXPECT_EQ(inner_rows[1][1], Value("i64max"));
+  EXPECT_EQ(inner_rows[2][0], Value("phibits"));
+  EXPECT_EQ(inner_rows[2][1], Value("hibits"));
+  EXPECT_EQ(inner_rows[3][0], Value("pu64max"));
+  EXPECT_EQ(inner_rows[3][1], Value("u64max"));
+
+  ASSERT_EQ(left_rows.size(), 6U);
+  EXPECT_EQ(left_rows[0][0], Value("p5"));
+  EXPECT_EQ(left_rows[0][1], Value("ub-5"));
+  EXPECT_EQ(left_rows[1][0], Value("phibits"));
+  EXPECT_EQ(left_rows[1][1], Value("hibits"));
+  EXPECT_EQ(left_rows[2][0], Value("pi64max"));
+  EXPECT_EQ(left_rows[2][1], Value("i64max"));
+  EXPECT_EQ(left_rows[3][0], Value("pnull"));
+  EXPECT_TRUE(left_rows[3][1].IsNull());
+  EXPECT_EQ(left_rows[4][0], Value("pu64max"));
+  EXPECT_EQ(left_rows[4][1], Value("u64max"));
+  EXPECT_EQ(left_rows[5][0], Value("punmatched"));
+  EXPECT_TRUE(left_rows[5][1].IsNull());
+
+  ASSERT_EQ(anti_rows.size(), 2U);
+  EXPECT_EQ(anti_rows[0][0], Value("pnull"));
+  EXPECT_EQ(anti_rows[1][0], Value("punmatched"));
+
+  ASSERT_EQ(not_in_rows.size(), 1U);
+  EXPECT_EQ(not_in_rows[0][0], Value("punmatched"));
+
+  ASSERT_EQ(band_fallback_rows.size(), 1U);
+  EXPECT_EQ(band_fallback_rows[0][0], Value(int64_t{94}));
+}
+
+TEST_F(CascadesRulesCoverageTest,
+       MixedSignedAndUnsignedEquiJoinPreservesExactSqlSemantics) {
+  auto u64_val = [](uint64_t v) {
+    return Value(std::bit_cast<int64_t>(v)).WithUnsigned();
+  };
+  constexpr uint64_t kI64Max =
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+  constexpr uint64_t kHighBit = uint64_t{1} << 63;
+  constexpr uint64_t kU64Max = std::numeric_limits<uint64_t>::max();
+  context_.reset();
+  {
+    TransactionContext ctx = database_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, srel,
+        database_->CreateTable(
+            ctx, Schema("SRel", {Column("sk", ValueType::kInt64,
+                                        Constraint(Constraint::kPrimaryKey)),
+                                 Column("slbl", ValueType::kVarChar)})));
+    ASSERT_SUCCESS(
+        srel.Insert(ctx.txn_, Row({Value(std::numeric_limits<int64_t>::min()),
+                                   Value("i64min")}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        srel.Insert(ctx.txn_, Row({Value(int64_t{-1}), Value("neg1")}))
+            .GetStatus());
+    ASSERT_SUCCESS(srel.Insert(ctx.txn_, Row({Value(int64_t{0}), Value("s0")}))
+                       .GetStatus());
+    ASSERT_SUCCESS(srel.Insert(ctx.txn_, Row({Value(int64_t{5}), Value("s5")}))
+                       .GetStatus());
+    ASSERT_SUCCESS(
+        srel.Insert(ctx.txn_, Row({Value(std::numeric_limits<int64_t>::max()),
+                                   Value("i64max")}))
+            .GetStatus());
+    for (int64_t i = 10; i < 30; ++i) {
+      ASSERT_SUCCESS(
+          srel.Insert(ctx.txn_,
+                      Row({Value(i), Value("s-" + std::to_string(i))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(
+        database_->CreateIndex(ctx, "SRel", IndexSchema("SRelPK", {0})));
+
+    Column uk_col("uk", ValueType::kInt64, Constraint(Constraint::kPrimaryKey));
+    uk_col.SetUnsigned(true);
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, urel,
+        database_->CreateTable(
+            ctx,
+            Schema("URel", {uk_col, Column("ulbl", ValueType::kVarChar)})));
+    ASSERT_SUCCESS(
+        urel.Insert(ctx.txn_, Row({u64_val(0), Value("u0")})).GetStatus());
+    ASSERT_SUCCESS(
+        urel.Insert(ctx.txn_, Row({u64_val(5), Value("u5")})).GetStatus());
+    ASSERT_SUCCESS(
+        urel.Insert(ctx.txn_, Row({u64_val(kI64Max), Value("ui64max")}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        urel.Insert(ctx.txn_, Row({u64_val(kHighBit), Value("u2p63")}))
+            .GetStatus());
+    ASSERT_SUCCESS(urel.Insert(ctx.txn_, Row({u64_val(kU64Max), Value("umax")}))
+                       .GetStatus());
+    for (uint64_t i = 30; i < 50; ++i) {
+      ASSERT_SUCCESS(
+          urel.Insert(ctx.txn_,
+                      Row({u64_val(i), Value("u-" + std::to_string(i))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(
+        database_->CreateIndex(ctx, "URel", IndexSchema("URelPK", {0})));
+
+    Column pk_col("uk", ValueType::kInt64);
+    pk_col.SetUnsigned(true);
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, unull,
+        database_->CreateTable(
+            ctx, Schema("UNullProbe",
+                        {pk_col, Column("ulbl", ValueType::kVarChar)})));
+    ASSERT_SUCCESS(
+        unull.Insert(ctx.txn_, Row({u64_val(0), Value("p0")})).GetStatus());
+    ASSERT_SUCCESS(
+        unull.Insert(ctx.txn_, Row({u64_val(kHighBit), Value("p2p63")}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        unull.Insert(ctx.txn_, Row({u64_val(kU64Max), Value("pmax")}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        unull.Insert(ctx.txn_, Row({Value(), Value("pnull")})).GetStatus());
+    ASSERT_SUCCESS(ctx.txn_.PreCommit());
+  }
+  TransactionContext stat_tx = database_->BeginContext();
+  ASSERT_SUCCESS(database_->RefreshStatistics(stat_tx, "SRel"));
+  ASSERT_SUCCESS(database_->RefreshStatistics(stat_tx, "URel"));
+  ASSERT_SUCCESS(database_->RefreshStatistics(stat_tx, "UNullProbe"));
+  ASSERT_SUCCESS(stat_tx.PreCommit());
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+
+  const std::string s_join_u_sql =
+      "SELECT SRel.slbl, URel.ulbl FROM SRel JOIN URel "
+      "ON SRel.sk = URel.uk ORDER BY SRel.sk";
+  const std::string s_join_u_plan = Explain(s_join_u_sql);
+  const auto s_join_u_rows = Run(s_join_u_sql);
+  const auto u_join_s_rows =
+      Run("SELECT URel.ulbl, SRel.slbl FROM URel JOIN SRel "
+          "ON URel.uk = SRel.sk ORDER BY URel.uk");
+  const auto left_rows =
+      Run("SELECT UNullProbe.ulbl, SRel.slbl FROM UNullProbe LEFT JOIN SRel "
+          "ON UNullProbe.uk = SRel.sk ORDER BY UNullProbe.ulbl");
+  const auto anti_rows =
+      Run("SELECT SRel.slbl FROM SRel WHERE SRel.sk < 0 AND NOT EXISTS "
+          "(SELECT 1 FROM URel WHERE URel.uk = SRel.sk) ORDER BY SRel.sk");
+
+  EXPECT_NE(s_join_u_plan.find("NestedLoop"), std::string::npos)
+      << s_join_u_plan;
+  ASSERT_EQ(s_join_u_rows.size(), 3U);
+  EXPECT_EQ(s_join_u_rows[0][0], Value("s0"));
+  EXPECT_EQ(s_join_u_rows[0][1], Value("u0"));
+  EXPECT_EQ(s_join_u_rows[1][0], Value("s5"));
+  EXPECT_EQ(s_join_u_rows[1][1], Value("u5"));
+  EXPECT_EQ(s_join_u_rows[2][0], Value("i64max"));
+  EXPECT_EQ(s_join_u_rows[2][1], Value("ui64max"));
+
+  ASSERT_EQ(u_join_s_rows.size(), 3U);
+  EXPECT_EQ(u_join_s_rows[0][0], Value("u0"));
+  EXPECT_EQ(u_join_s_rows[0][1], Value("s0"));
+  EXPECT_EQ(u_join_s_rows[1][0], Value("u5"));
+  EXPECT_EQ(u_join_s_rows[1][1], Value("s5"));
+  EXPECT_EQ(u_join_s_rows[2][0], Value("ui64max"));
+  EXPECT_EQ(u_join_s_rows[2][1], Value("i64max"));
+
+  ASSERT_EQ(left_rows.size(), 4U);
+  EXPECT_EQ(left_rows[0][0], Value("p0"));
+  EXPECT_EQ(left_rows[0][1], Value("s0"));
+  EXPECT_EQ(left_rows[1][0], Value("p2p63"));
+  EXPECT_TRUE(left_rows[1][1].IsNull());
+  EXPECT_EQ(left_rows[2][0], Value("pmax"));
+  EXPECT_TRUE(left_rows[2][1].IsNull());
+  EXPECT_EQ(left_rows[3][0], Value("pnull"));
+  EXPECT_TRUE(left_rows[3][1].IsNull());
+
+  ASSERT_EQ(anti_rows.size(), 2U);
+  EXPECT_EQ(anti_rows[0][0], Value("i64min"));
+  EXPECT_EQ(anti_rows[1][0], Value("neg1"));
+}
+
+namespace {
+
+double EvaluateFullScanRuleCost(const cascades::Memo& memo,
+                                cascades::GroupId group,
+                                const cascades::RuleContext& context,
+                                const cascades::PhysicalProperties& props) {
+  for (const cascades::ImplementationRule& rule :
+       DefaultImplementationRules().Rules()) {
+    if (rule.Name() == "full_scan") {
+      const std::vector<cascades::PlanAlternative> alternatives = rule.Apply(
+          memo, group, memo.Get(group).expressions.front(), {}, props, context);
+      if (alternatives.empty()) {
+        return std::numeric_limits<double>::quiet_NaN();
+      }
+      return alternatives.front().local_cost;
+    }
+  }
+  return std::numeric_limits<double>::quiet_NaN();
+}
+
+std::vector<Row> ExecutePlan(const Plan& plan, TransactionContext& ctx) {
+  Executor exec = plan->EmitExecutor(ctx);
+  std::vector<Row> rows;
+  Row row;
+  while (exec->Next(&row, nullptr)) {
+    rows.push_back(std::move(row));
+    row = Row();
+  }
+  return rows;
+}
+
+}  // namespace
+
+TEST_F(CascadesRulesCoverageTest,
+       FullScanCostRespondsToProjectedWidthAndPreservesSelectiveIndexChoice) {
+  ASSERT_SUCCESS(context_->PreCommit());
+  {
+    TransactionContext wtx = database_->BeginContext();
+    Schema wide_schema(
+        "WideScan",
+        {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+         Column("pad1", ValueType::kInt64), Column("pad2", ValueType::kInt64),
+         Column("pad3", ValueType::kInt64), Column("pad4", ValueType::kInt64),
+         Column("pad5", ValueType::kInt64), Column("pad6", ValueType::kInt64),
+         Column("pad7", ValueType::kInt64), Column("pad8", ValueType::kInt64),
+         Column("wide_txt", ValueType::kVarChar)});
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, database_->CreateTable(wtx, wide_schema));
+    for (int64_t i = 0; i < 400; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(wtx.txn_, Row({Value(i), Value(i + 1), Value(i + 2),
+                                    Value(i + 3), Value(i + 4), Value(i + 5),
+                                    Value(i + 6), Value(i + 7), Value(i + 8),
+                                    Value("payload-" + std::to_string(i))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(database_->CreateIndex(wtx, "WideScan",
+                                          IndexSchema("WideScanPK", {0})));
+    ASSERT_SUCCESS(wtx.PreCommit());
+  }
+  {
+    TransactionContext stx = database_->BeginContext();
+    ASSERT_SUCCESS(database_->RefreshStatistics(stx, "WideScan"));
+    ASSERT_SUCCESS(stx.PreCommit());
+  }
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, database_->GetTable(*context_, "WideScan"));
+  ASSIGN_OR_ASSERT_FAIL(TableStatistics, stats,
+                        database_->GetStatistics(*context_, "WideScan"));
+
+  cascades::Memo memo;
+  ASSIGN_OR_ASSERT_FAIL(cascades::GroupId, root, memo.TryBuild({"WideScan"}));
+  cascades::RuleContext rule_ctx;
+  rule_ctx.transaction = context_.get();
+  rule_ctx.tables["WideScan"] = std::make_shared<Table>(tbl);
+  rule_ctx.statistics["WideScan"] = std::make_shared<TableStatistics>(stats);
+  cascades::PhysicalProperties props;
+
+  rule_ctx.scan_projections["WideScan"] = {
+      NamedExpression(ColumnName("WideScan", "id"))};
+  const double narrow_cost =
+      EvaluateFullScanRuleCost(memo, root, rule_ctx, props);
+  std::vector<NamedExpression> all_cols;
+  all_cols.reserve(tbl.GetSchema().ColumnCount());
+  for (size_t i = 0; i < tbl.GetSchema().ColumnCount(); ++i) {
+    all_cols.emplace_back(tbl.GetSchema().GetColumn(i).Name());
+  }
+  rule_ctx.scan_projections["WideScan"] = std::move(all_cols);
+  const double wide_cost =
+      EvaluateFullScanRuleCost(memo, root, rule_ctx, props);
+
+  const std::string point_plan =
+      Explain("SELECT id FROM WideScan WHERE id = 42");
+  const std::string narrow_range_plan =
+      Explain("SELECT id FROM WideScan WHERE id >= 10 AND id < 20");
+
+  EXPECT_LT(narrow_cost, wide_cost);
+  EXPECT_NE(point_plan.find("Index"), std::string::npos) << point_plan;
+  EXPECT_EQ(point_plan.find("FullScan"), std::string::npos) << point_plan;
+  EXPECT_NE(narrow_range_plan.find("Index"), std::string::npos)
+      << narrow_range_plan;
+  EXPECT_EQ(narrow_range_plan.find("FullScan"), std::string::npos)
+      << narrow_range_plan;
+}
+
+TEST_F(CascadesRulesCoverageTest, FullScanCostRespondsToTlcsAndParallelDop) {
+  ASSERT_SUCCESS(context_->PreCommit());
+  {
+    TransactionContext wtx = database_->BeginContext();
+    Schema s(
+        "TlcsDopT",
+        {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+         Column("val", ValueType::kInt64), Column("tag", ValueType::kVarChar)});
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, database_->CreateTable(wtx, s));
+    for (int64_t i = 0; i < 400; ++i) {
+      ASSERT_SUCCESS(tbl.Insert(wtx.txn_, Row({Value(i), Value(i * 3),
+                                               Value("t" + std::to_string(i))}))
+                         .GetStatus());
+    }
+    ASSERT_SUCCESS(
+        database_->CreateIndex(wtx, "TlcsDopT", IndexSchema("TlcsDopPK", {0})));
+    ASSERT_SUCCESS(wtx.PreCommit());
+  }
+  {
+    TransactionContext stx = database_->BeginContext();
+    ASSERT_SUCCESS(database_->RefreshStatistics(stx, "TlcsDopT"));
+    ASSERT_SUCCESS(stx.PreCommit());
+  }
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+  ASSIGN_OR_ASSERT_FAIL(Table, row_tbl,
+                        database_->GetTable(*context_, "TlcsDopT"));
+  ASSIGN_OR_ASSERT_FAIL(TableStatistics, row_stats,
+                        database_->GetStatistics(*context_, "TlcsDopT"));
+
+  cascades::Memo row_memo;
+  ASSIGN_OR_ASSERT_FAIL(cascades::GroupId, row_root,
+                        row_memo.TryBuild({"TlcsDopT"}));
+  cascades::RuleContext rule_ctx;
+  rule_ctx.transaction = context_.get();
+  rule_ctx.tables["TlcsDopT"] = std::make_shared<Table>(row_tbl);
+  rule_ctx.statistics["TlcsDopT"] =
+      std::make_shared<TableStatistics>(row_stats);
+  cascades::PhysicalProperties props;
+  const double pre_tlcs_cost =
+      EvaluateFullScanRuleCost(row_memo, row_root, rule_ctx, props);
+
+  ASSERT_SUCCESS(context_->PreCommit());
+  {
+    TransactionContext compact_tx = database_->BeginContext();
+    ASSERT_SUCCESS(database_->CompactTableToTlcs(compact_tx, "TlcsDopT"));
+    ASSERT_SUCCESS(compact_tx.PreCommit());
+  }
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+  ASSIGN_OR_ASSERT_FAIL(Table, tlcs_tbl,
+                        database_->GetTable(*context_, "TlcsDopT"));
+  ASSIGN_OR_ASSERT_FAIL(TableStatistics, tlcs_stats,
+                        database_->GetStatistics(*context_, "TlcsDopT"));
+  ASSERT_NE(tlcs_tbl.GetBackingTlcsStore(), nullptr);
+
+  rule_ctx.transaction = context_.get();
+  rule_ctx.tables["TlcsDopT"] = std::make_shared<Table>(tlcs_tbl);
+  rule_ctx.statistics["TlcsDopT"] =
+      std::make_shared<TableStatistics>(tlcs_stats);
+  const double tlcs_cost =
+      EvaluateFullScanRuleCost(row_memo, row_root, rule_ctx, props);
+
+  cascades::Memo pruned_memo;
+  const Expression out_of_range = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("TlcsDopT", "id")), BinaryOperation::kEquals,
+      ConstantValueExp(Value(int64_t{99999})));
+  ASSIGN_OR_ASSERT_FAIL(
+      cascades::GroupId, pruned_root,
+      pruned_memo.TryBuild(
+          {"TlcsDopT"}, {cascades::ConjunctInfo{out_of_range, {"TlcsDopT"}}}));
+  const double zone_pruned_cost =
+      EvaluateFullScanRuleCost(pruned_memo, pruned_root, rule_ctx, props);
+
+  const std::string tlcs_point_plan =
+      Explain("SELECT id, val FROM TlcsDopT WHERE id = 5");
+
+  EXPECT_LT(tlcs_cost, pre_tlcs_cost);
+  EXPECT_LT(zone_pruned_cost, tlcs_cost);
+  EXPECT_NE(tlcs_point_plan.find("Index"), std::string::npos)
+      << tlcs_point_plan;
+  EXPECT_EQ(tlcs_point_plan.find("FullScan"), std::string::npos)
+      << tlcs_point_plan;
+
+  auto large_stats = std::make_shared<TableStatistics>(row_stats);
+  std::vector<ColumnStats> cols;
+  for (size_t c = 0; c < row_stats.Columns(); ++c) {
+    cols.push_back(row_stats.Column(c));
+  }
+  large_stats->Assign(std::max<size_t>(kParallelScanMinRows * 8, 65536), cols,
+                      row_stats.LayoutGeneration());
+  rule_ctx.tables["TlcsDopT"] = std::make_shared<Table>(row_tbl);
+  rule_ctx.statistics["TlcsDopT"] = large_stats;
+  double dop1_cost = 0.0;
+  {
+    const ScopedEnvVar max_threads("TINYLAMB_MAX_THREADS", "1");
+    dop1_cost = EvaluateFullScanRuleCost(row_memo, row_root, rule_ctx, props);
+  }
+  double dop4_cost = 0.0;
+  size_t observed_dop4 = 1;
+  {
+    const ScopedEnvVar max_threads("TINYLAMB_MAX_THREADS", "4");
+    observed_dop4 = ParallelWorkerCount(4);
+    dop4_cost = EvaluateFullScanRuleCost(row_memo, row_root, rule_ctx, props);
+  }
+
+  if (observed_dop4 >= 2U) {
+    EXPECT_LT(dop4_cost, dop1_cost);
+  } else {
+    EXPECT_LE(dop4_cost, dop1_cost);
+  }
+}
+
+TEST_F(CascadesRulesCoverageTest,
+       TableSamplePreservesSafeRulesAndBlocksUnsafeRewrites) {
+  QueryData join_query;
+  join_query.from_ = {"Sc3", "Sc1"};
+  TableSampleSpec sample_spec;
+  sample_spec.method = TableSampleMethod::kSystem;
+  sample_spec.unit = TableSampleUnit::kPercent;
+  sample_spec.size = ConstantValueExp(Value(100));
+  join_query.samples_.emplace("Sc3", std::move(sample_spec));
+  join_query.where_ = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp(ColumnName("Sc3", "e1")),
+                          BinaryOperation::kEquals,
+                          ColumnValueExp(ColumnName("Sc1", "c1"))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp(ColumnName("Sc1", "c1")),
+                          BinaryOperation::kEquals,
+                          ConstantValueExp(Value(5))));
+  join_query.select_ = {NamedExpression(ColumnName("Sc3", "e1")),
+                        NamedExpression(ColumnName("Sc1", "c1"))};
+  ASSERT_SUCCESS(join_query.Rewrite(*context_));
+  ASSIGN_OR_ASSERT_FAIL(
+      Plan, sampled_join_plan,
+      Optimizer::Optimize(join_query, *context_, OptimizerOptions::Default()));
+  std::ostringstream join_dump;
+  sampled_join_plan->Dump(join_dump, 0);
+  const auto sampled_join_rows = ExecutePlan(sampled_join_plan, *context_);
+
+  EXPECT_FALSE(sampled_join_plan->ExplainInfo().applied_rules.empty());
+  EXPECT_NE(join_dump.str().find("Index"), std::string::npos)
+      << join_dump.str();
+  EXPECT_NE(join_dump.str().find("Sample"), std::string::npos)
+      << join_dump.str();
+  ASSERT_EQ(sampled_join_rows.size(), 1U);
+  EXPECT_EQ(sampled_join_rows[0][0], Value(int64_t{5}));
+  EXPECT_EQ(sampled_join_rows[0][1], Value(int64_t{5}));
+
+  const auto commuted_limit_rows =
+      Run("SELECT Sc1.c1 FROM Sc1 TABLESAMPLE BERNOULLI (100 PERCENT) JOIN Sc2 "
+          "ON Sc1.c1 = Sc2.d1 ORDER BY Sc1.c1 LIMIT 5");
+  const auto zero_self_join_rows =
+      Run("SELECT a.c1 FROM Sc1 a TABLESAMPLE BERNOULLI (0 PERCENT) "
+          "JOIN Sc1 b ON a.c1 = b.c1");
+  const auto zero_or_rows =
+      Run("SELECT c1 FROM Sc1 TABLESAMPLE BERNOULLI (0 PERCENT) "
+          "WHERE c1 = 1 OR c1 = 2");
+  const std::string zero_or_plan = Explain(
+      "SELECT c1 FROM Sc1 TABLESAMPLE BERNOULLI (0 PERCENT) "
+      "WHERE c1 = 1 OR c1 = 2");
+  const auto zero_full_outer_rows =
+      Run("SELECT Sc1.c1, Sc3.e1 FROM Sc1 TABLESAMPLE BERNOULLI (0 PERCENT) "
+          "FULL OUTER JOIN Sc3 ON Sc1.c1 = Sc3.e1");
+  const auto zero_filtered_rows =
+      Run("SELECT c1 FROM Sc1 TABLESAMPLE BERNOULLI (0 PERCENT) WHERE c1 = 1");
+
+  ASSERT_EQ(commuted_limit_rows.size(), 5U);
+  for (int64_t i = 0; i < 5; ++i) {
+    EXPECT_EQ(commuted_limit_rows[static_cast<size_t>(i)][0], Value(i));
+  }
+  EXPECT_TRUE(zero_self_join_rows.empty());
+  EXPECT_TRUE(zero_or_rows.empty());
+  EXPECT_EQ(zero_or_plan.find("Union"), std::string::npos) << zero_or_plan;
+  EXPECT_EQ(zero_full_outer_rows.size(), 20U);
+  EXPECT_TRUE(zero_filtered_rows.empty());
+}
+
+TEST_F(CascadesRulesCoverageTest,
+       DecorrelatedSubqueryPreservesOrderHandlesDuplicateKeysAndBudget) {
+  auto make_exists_sc3 = [](Expression extra_pred) {
+    Expression sub_pred = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("Sc3", "e1")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("Sc1", "c1")));
+    if (extra_pred) {
+      sub_pred = BinaryExpressionExp(std::move(sub_pred), BinaryOperation::kAnd,
+                                     std::move(extra_pred));
+    }
+    auto sub = std::make_shared<SelectStatement>(
+        std::vector<NamedExpression>{
+            NamedExpression("1", ConstantValueExp(Value(int64_t{1})))},
+        std::vector<std::string>{"Sc3"}, std::move(sub_pred));
+    return QueryExpressionExp(std::move(sub), nullptr, true, false);
+  };
+
+  QueryData ordered_query;
+  ordered_query.from_ = {"Sc1"};
+  ordered_query.select_ = {NamedExpression(ColumnName("Sc1", "c1"))};
+  ordered_query.where_ = make_exists_sc3(nullptr);
+  ordered_query.order_expressions_ = {ColumnValueExp(ColumnName("Sc1", "c1"))};
+  ordered_query.order_ascending_ = {false};
+  ASSERT_SUCCESS(ordered_query.Rewrite(*context_));
+  ASSIGN_OR_ASSERT_FAIL(Plan, ordered_plan,
+                        Optimizer::Optimize(ordered_query, *context_,
+                                            OptimizerOptions::Default()));
+  const auto ordered_rows = ExecutePlan(ordered_plan, *context_);
+
+  EXPECT_TRUE(ordered_plan->IsOrderedBy(ordered_query.order_expressions_,
+                                        ordered_query.order_ascending_));
+  ASSERT_EQ(ordered_rows.size(), 20U);
+  for (size_t i = 0; i < ordered_rows.size(); ++i) {
+    EXPECT_EQ(ordered_rows[i][0], Value(static_cast<int64_t>(20 - i)));
+  }
+
+  QueryData hidden_order_query;
+  hidden_order_query.from_ = {"Sc1"};
+  hidden_order_query.select_ = {NamedExpression(ColumnName("Sc1", "c2"))};
+  hidden_order_query.where_ = make_exists_sc3(nullptr);
+  hidden_order_query.order_expressions_ = {
+      ColumnValueExp(ColumnName("Sc1", "c1"))};
+  hidden_order_query.order_ascending_ = {true};
+  ASSERT_SUCCESS(hidden_order_query.Rewrite(*context_));
+  ASSIGN_OR_ASSERT_FAIL(Plan, hidden_order_plan,
+                        Optimizer::Optimize(hidden_order_query, *context_,
+                                            OptimizerOptions::Default()));
+  const auto hidden_order_rows = ExecutePlan(hidden_order_plan, *context_);
+
+  ASSERT_EQ(hidden_order_rows.size(), 20U);
+  for (size_t i = 0; i < hidden_order_rows.size(); ++i) {
+    EXPECT_EQ(hidden_order_rows[i][0],
+              Value("c2-" + std::to_string((i + 1) % 7)));
+  }
+
+  QueryData dup_key_query;
+  dup_key_query.from_ = {"Sc1"};
+  dup_key_query.select_ = {NamedExpression(ColumnName("Sc1", "c1"))};
+  dup_key_query.where_ = make_exists_sc3(BinaryExpressionExp(
+      ColumnValueExp(ColumnName("Sc3", "e1")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("Sc1", "c1"))));
+  ASSERT_SUCCESS(dup_key_query.Rewrite(*context_));
+  ASSIGN_OR_ASSERT_FAIL(Plan, dup_key_plan,
+                        Optimizer::Optimize(dup_key_query, *context_,
+                                            OptimizerOptions::Default()));
+  const auto dup_key_rows = ExecutePlan(dup_key_plan, *context_);
+
+  EXPECT_EQ(dup_key_rows.size(), 20U);
+
+  auto sub_sc2 = std::make_shared<SelectStatement>(
+      std::vector<NamedExpression>{
+          NamedExpression("1", ConstantValueExp(Value(int64_t{1})))},
+      std::vector<std::string>{"Sc2"},
+      BinaryExpressionExp(ColumnValueExp(ColumnName("Sc2", "d1")),
+                          BinaryOperation::kEquals,
+                          ColumnValueExp(ColumnName("Sc1", "c1"))));
+  QueryData multi_query;
+  multi_query.from_ = {"Sc1"};
+  multi_query.select_ = {NamedExpression(ColumnName("Sc1", "c1"))};
+  multi_query.where_ = BinaryExpressionExp(
+      QueryExpressionExp(std::move(sub_sc2), nullptr, true, false),
+      BinaryOperation::kAnd, make_exists_sc3(nullptr));
+  multi_query.order_expressions_ = {ColumnValueExp(ColumnName("Sc1", "c1"))};
+  multi_query.order_ascending_ = {false};
+  OptimizerOptions tight_budget = OptimizerOptions::Default();
+  tight_budget.operator_memory_budget_bytes = 64;
+  ASSERT_SUCCESS(multi_query.Rewrite(*context_));
+  ASSIGN_OR_ASSERT_FAIL(
+      Plan, multi_plan,
+      Optimizer::Optimize(multi_query, *context_, tight_budget));
+  std::ostringstream multi_dump;
+  multi_plan->Dump(multi_dump, 0);
+  const auto multi_rows = ExecutePlan(multi_plan, *context_);
+  const std::string dump_str = multi_dump.str();
+  const size_t sc2_join_pos = dump_str.find("right:{Sc2.d1}");
+  const size_t sc3_join_pos = dump_str.find("right:{Sc3.e1}");
+
+  EXPECT_NE(dump_str.find("ExternalMergeSort"), std::string::npos) << dump_str;
+  EXPECT_TRUE(multi_plan->IsOrderedBy(multi_query.order_expressions_,
+                                      multi_query.order_ascending_));
+  ASSERT_NE(sc2_join_pos, std::string::npos) << dump_str;
+  ASSERT_NE(sc3_join_pos, std::string::npos) << dump_str;
+  EXPECT_LT(sc2_join_pos, sc3_join_pos) << dump_str;
+  ASSERT_EQ(multi_rows.size(), 20U);
+  for (size_t i = 0; i < multi_rows.size(); ++i) {
+    EXPECT_EQ(multi_rows[i][0], Value(static_cast<int64_t>(20 - i)));
+  }
 }
 
 }  // namespace tinylamb

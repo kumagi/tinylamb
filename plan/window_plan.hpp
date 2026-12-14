@@ -109,6 +109,9 @@ class WindowPlan final : public PlanBase {
   WindowPlan& operator=(WindowPlan&&) = delete;
   ~WindowPlan() override = default;
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kWindow;
+  }
   Executor EmitExecutor(TransactionContext& ctx) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override;
   bool InstallParameterSlots(const std::vector<Value>& parameters,

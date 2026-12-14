@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
 #include <ranges>
 #include <sstream>
@@ -29,6 +28,8 @@
 #include "executor/parallel_scan.hpp"
 #include "executor/projection.hpp"
 #include "executor/selection.hpp"
+#include "executor/table_sample.hpp"
+#include "executor/unnest.hpp"
 #include "executor/values.hpp"
 #include "executor/zigzag_join.hpp"
 #include "expression/aggregate_expression.hpp"
@@ -60,12 +61,14 @@
 #include "plan/recursive_cte_plan.hpp"
 #include "plan/relation_rename_plan.hpp"
 #include "plan/rpt_transfer_pass.hpp"
+#include "plan/sample_plan.hpp"
 #include "plan/selection_plan.hpp"
 #include "plan/set_operation_plan.hpp"
 #include "plan/skip_scan_distinct_plan.hpp"
 #include "plan/sort_distinct_plan.hpp"
 #include "plan/sort_plan.hpp"
 #include "plan/topn_plan.hpp"
+#include "plan/unnest_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "plan/window_plan.hpp"
 #include "plan/zigzag_join_plan.hpp"
@@ -124,19 +127,35 @@ class ScopedRptTracker {
 };
 
 bool IsStreamingLeafPlan(const PlanBase* base) noexcept {
-  return dynamic_cast<const FullScanPlan*>(base) != nullptr ||
-         dynamic_cast<const IndexScanPlan*>(base) != nullptr ||
-         dynamic_cast<const IndexOnlyScanPlan*>(base) != nullptr ||
-         dynamic_cast<const ValuesPlan*>(base) != nullptr ||
-         dynamic_cast<const EmptyPlan*>(base) != nullptr ||
-         dynamic_cast<const DummyScanPlan*>(base) != nullptr ||
-         dynamic_cast<const SkipScanDistinctPlan*>(base) != nullptr;
+  if (base == nullptr) {
+    return false;
+  }
+  switch (base->NodeKind()) {
+    case PlanKind::kFullScan:
+    case PlanKind::kIndexScan:
+    case PlanKind::kIndexOnlyScan:
+    case PlanKind::kValues:
+    case PlanKind::kEmpty:
+    case PlanKind::kDummyScan:
+    case PlanKind::kSkipScanDistinct:
+      return true;
+    default:
+      return false;
+  }
 }
 
 bool SupportsScanFilterOrigin(const PlanBase* base) noexcept {
-  return dynamic_cast<const FullScanPlan*>(base) != nullptr ||
-         dynamic_cast<const IndexScanPlan*>(base) != nullptr ||
-         dynamic_cast<const IndexOnlyScanPlan*>(base) != nullptr;
+  if (base == nullptr) {
+    return false;
+  }
+  switch (base->NodeKind()) {
+    case PlanKind::kFullScan:
+    case PlanKind::kIndexScan:
+    case PlanKind::kIndexOnlyScan:
+      return true;
+    default:
+      return false;
+  }
 }
 
 bool ResolveKeyOffsets(const Schema& schema,
@@ -264,7 +283,68 @@ size_t EstimateStreamMemoryBytes(const Plan& plan,
       plan->EmitRowCount(), plan->GetSchema().ColumnCount(), extra_per_row);
 }
 
-bool ShouldBuildLeftForHashJoin(const ProductPlan& prod);
+constexpr size_t kUnknownCardinalityGrantFloor = size_t{64} << 20;
+
+bool IsKnownZeroRowPlan(  // NOLINT(misc-no-recursion)
+    const Plan& plan, size_t depth = 0) noexcept {
+  if (!plan || depth >= 64) {
+    return !plan;
+  }
+  switch (plan->NodeKind()) {
+    case PlanKind::kEmpty:
+      return true;
+    case PlanKind::kValues:
+      return plan->EmitRowCount() == 0;
+    case PlanKind::kRelationRename:
+      return IsKnownZeroRowPlan(
+          static_cast<const RelationRenamePlan*>(plan.get())->GetSource(),
+          depth + 1);
+    case PlanKind::kSelection:
+      return IsKnownZeroRowPlan(
+          static_cast<const SelectionPlan*>(plan.get())->Src(), depth + 1);
+    case PlanKind::kProjection:
+      return IsKnownZeroRowPlan(
+          static_cast<const ProjectionPlan*>(plan.get())->GetSource(),
+          depth + 1);
+    case PlanKind::kLimit:
+      return IsKnownZeroRowPlan(
+          static_cast<const LimitPlan*>(plan.get())->Src(), depth + 1);
+    case PlanKind::kSortDistinct:
+      return IsKnownZeroRowPlan(
+          static_cast<const SortDistinctPlan*>(plan.get())->Child(), depth + 1);
+    case PlanKind::kSort:
+      return IsKnownZeroRowPlan(
+          static_cast<const SortPlan*>(plan.get())->Child(), depth + 1);
+    case PlanKind::kTopN:
+      return IsKnownZeroRowPlan(
+          static_cast<const TopNPlan*>(plan.get())->Child(), depth + 1);
+    case PlanKind::kDistinct:
+      return IsKnownZeroRowPlan(
+          static_cast<const DistinctPlan*>(plan.get())->Child(), depth + 1);
+    case PlanKind::kIncrementalSort:
+      return IsKnownZeroRowPlan(
+          static_cast<const IncrementalSortPlan*>(plan.get())->Child(),
+          depth + 1);
+    case PlanKind::kWindow:
+      return IsKnownZeroRowPlan(
+          static_cast<const WindowPlan*>(plan.get())->GetSource(), depth + 1);
+    case PlanKind::kSample:
+      return IsKnownZeroRowPlan(
+          static_cast<const SamplePlan*>(plan.get())->Child(), depth + 1);
+    case PlanKind::kUnnest: {
+      const auto* u = static_cast<const UnnestPlan*>(plan.get());
+      return u->Child() != nullptr && IsKnownZeroRowPlan(u->Child(), depth + 1);
+    }
+    case PlanKind::kAggregation: {
+      const auto* agg = static_cast<const AggregationPlan*>(plan.get());
+      // Scalar (ungrouped) aggregation always emits 1 row even on 0 input rows.
+      return !agg->GroupKeys().empty() &&
+             IsKnownZeroRowPlan(agg->Child(), depth + 1);
+    }
+    default:
+      return false;
+  }
+}
 
 // Recursively sums the working-set memory estimates of every blocking operator
 // in `plan` (OOC-01) so scalar aggregates (`SELECT COUNT(*) FROM 100M JOIN
@@ -276,132 +356,207 @@ size_t EstimatePlanMemoryBytes(const Plan& plan, size_t depth = 0) noexcept {
     return 0;
   }
   const PlanBase* base = plan.get();
-  if (const auto* rn = dynamic_cast<const RelationRenamePlan*>(base)) {
-    return EstimatePlanMemoryBytes(rn->GetSource(), depth + 1);
-  }
-  if (const auto* sel = dynamic_cast<const SelectionPlan*>(base)) {
-    return EstimatePlanMemoryBytes(sel->Src(), depth + 1);
-  }
-  if (const auto* proj = dynamic_cast<const ProjectionPlan*>(base)) {
-    return EstimatePlanMemoryBytes(proj->GetSource(), depth + 1);
-  }
-  if (const auto* lim = dynamic_cast<const LimitPlan*>(base)) {
-    return EstimatePlanMemoryBytes(lim->Src(), depth + 1);
-  }
-  if (const auto* sd = dynamic_cast<const SortDistinctPlan*>(base)) {
-    return EstimatePlanMemoryBytes(sd->Child(), depth + 1);
-  }
-  if (const auto* sort = dynamic_cast<const SortPlan*>(base)) {
-    return SaturatingAdd(EstimatePlanMemoryBytes(sort->Child(), depth + 1),
-                         EstimateStreamMemoryBytes(sort->Child()));
-  }
-  if (const auto* topn = dynamic_cast<const TopNPlan*>(base)) {
-    const size_t child_rows = topn->Child() ? topn->Child()->EmitRowCount() : 0;
-    const size_t keep_cap = SaturatingAdd(topn->Limit(), topn->Offset());
-    const size_t buffered_rows =
-        topn->WithTies() ? child_rows : std::min(child_rows, keep_cap);
-    const size_t cols = topn->Child() ? topn->Child()->GetSchema().ColumnCount()
-                                      : topn->GetSchema().ColumnCount();
-    return SaturatingAdd(EstimatePlanMemoryBytes(topn->Child(), depth + 1),
-                         EstimateRowSetMemoryBytes(buffered_rows, cols));
-  }
-  if (const auto* dist = dynamic_cast<const DistinctPlan*>(base)) {
-    const size_t own = std::max(
-        EstimateStreamMemoryBytes(plan, /*extra_per_row=*/32),
-        EstimateStreamMemoryBytes(dist->Child(), /*extra_per_row=*/32));
-    return SaturatingAdd(EstimatePlanMemoryBytes(dist->Child(), depth + 1),
-                         own);
-  }
-  if (const auto* agg = dynamic_cast<const AggregationPlan*>(base)) {
-    const size_t child_mem = EstimatePlanMemoryBytes(agg->Child(), depth + 1);
-    bool needs_full_input_buffer = false;
-    for (const NamedExpression& ne : agg->Aggregates()) {
-      if (ne.expression && ne.expression->Type() == TypeTag::kAggregateExp) {
-        const auto& ae = ne.expression->AsAggregateExpression();
-        if (ae.Distinct() || ae.NeedsGroupContext()) {
-          needs_full_input_buffer = true;
-          break;
+  switch (base->NodeKind()) {
+    case PlanKind::kRelationRename:
+      return EstimatePlanMemoryBytes(
+          static_cast<const RelationRenamePlan*>(base)->GetSource(), depth + 1);
+    case PlanKind::kSelection:
+      return EstimatePlanMemoryBytes(
+          static_cast<const SelectionPlan*>(base)->Src(), depth + 1);
+    case PlanKind::kProjection:
+      return EstimatePlanMemoryBytes(
+          static_cast<const ProjectionPlan*>(base)->GetSource(), depth + 1);
+    case PlanKind::kLimit:
+      return EstimatePlanMemoryBytes(static_cast<const LimitPlan*>(base)->Src(),
+                                     depth + 1);
+    case PlanKind::kSortDistinct:
+      return EstimatePlanMemoryBytes(
+          static_cast<const SortDistinctPlan*>(base)->Child(), depth + 1);
+    case PlanKind::kSort: {
+      const auto* sort = static_cast<const SortPlan*>(base);
+      size_t own = EstimateStreamMemoryBytes(sort->Child());
+      if (own == 0 && !IsKnownZeroRowPlan(sort->Child())) {
+        own = kUnknownCardinalityGrantFloor;
+      }
+      return SaturatingAdd(EstimatePlanMemoryBytes(sort->Child(), depth + 1),
+                           own);
+    }
+    case PlanKind::kTopN: {
+      const auto* topn = static_cast<const TopNPlan*>(base);
+      const size_t child_rows =
+          topn->Child() ? topn->Child()->EmitRowCount() : 0;
+      const size_t keep_cap = SaturatingAdd(topn->Limit(), topn->Offset());
+      const size_t buffered_rows =
+          topn->WithTies() ? child_rows : std::min(child_rows, keep_cap);
+      const size_t cols = topn->Child()
+                              ? topn->Child()->GetSchema().ColumnCount()
+                              : topn->GetSchema().ColumnCount();
+      size_t own = EstimateRowSetMemoryBytes(buffered_rows, cols);
+      if (own == 0 && topn->WithTies() && !IsKnownZeroRowPlan(topn->Child())) {
+        own = kUnknownCardinalityGrantFloor;
+      }
+      return SaturatingAdd(EstimatePlanMemoryBytes(topn->Child(), depth + 1),
+                           own);
+    }
+    case PlanKind::kDistinct: {
+      const auto* dist = static_cast<const DistinctPlan*>(base);
+      size_t own = std::max(
+          EstimateStreamMemoryBytes(plan, /*extra_per_row=*/32),
+          EstimateStreamMemoryBytes(dist->Child(), /*extra_per_row=*/32));
+      if (own == 0 && !IsKnownZeroRowPlan(dist->Child())) {
+        own = kUnknownCardinalityGrantFloor;
+      }
+      return SaturatingAdd(EstimatePlanMemoryBytes(dist->Child(), depth + 1),
+                           own);
+    }
+    case PlanKind::kAggregation: {
+      const auto* agg = static_cast<const AggregationPlan*>(base);
+      const size_t child_mem = EstimatePlanMemoryBytes(agg->Child(), depth + 1);
+      bool needs_full_input_buffer = false;
+      for (const NamedExpression& ne : agg->Aggregates()) {
+        if (ne.expression && ne.expression->Type() == TypeTag::kAggregateExp) {
+          const auto& ae = ne.expression->AsAggregateExpression();
+          if (ae.Distinct() || ae.NeedsGroupContext()) {
+            needs_full_input_buffer = true;
+            break;
+          }
         }
       }
-    }
-    size_t own = 0;
-    if (!agg->GroupKeys().empty() || needs_full_input_buffer) {
-      own = std::max(
-          EstimateStreamMemoryBytes(plan, /*extra_per_row=*/64),
-          needs_full_input_buffer
-              ? EstimateStreamMemoryBytes(agg->Child(), /*extra_per_row=*/32)
-              : size_t{0});
-    }
-    return SaturatingAdd(child_mem, own);
-  }
-  if (const auto* prod = dynamic_cast<const ProductPlan*>(base)) {
-    size_t total =
-        SaturatingAdd(EstimatePlanMemoryBytes(prod->Left(), depth + 1),
-                      EstimatePlanMemoryBytes(prod->Right(), depth + 1));
-    if (prod->Right() != nullptr) {
-      if (!prod->LeftKeys().empty() &&
-          prod->LeftKeys().size() == prod->RightKeys().size()) {
-        const Plan& build_plan =
-            ShouldBuildLeftForHashJoin(*prod) ? prod->Left() : prod->Right();
-        total = SaturatingAdd(
-            total, EstimateStreamMemoryBytes(build_plan, /*extra_per_row=*/32));
-      } else {
-        // Cross / nested-loop join materializes its right input.
-        total = SaturatingAdd(total, EstimateStreamMemoryBytes(prod->Right()));
+      size_t own = 0;
+      if (!agg->GroupKeys().empty() || needs_full_input_buffer) {
+        own = std::max(
+            EstimateStreamMemoryBytes(plan, /*extra_per_row=*/64),
+            needs_full_input_buffer
+                ? EstimateStreamMemoryBytes(agg->Child(), /*extra_per_row=*/32)
+                : size_t{0});
+        if (own == 0 && !IsKnownZeroRowPlan(agg->Child())) {
+          own = kUnknownCardinalityGrantFloor;
+        }
       }
+      return SaturatingAdd(child_mem, own);
     }
-    return total;
-  }
-  if (const auto* win = dynamic_cast<const WindowPlan*>(base)) {
-    return SaturatingAdd(EstimatePlanMemoryBytes(win->GetSource(), depth + 1),
-                         EstimateStreamMemoryBytes(win->GetSource()));
-  }
-  if (const auto* inc = dynamic_cast<const IncrementalSortPlan*>(base)) {
-    return SaturatingAdd(EstimatePlanMemoryBytes(inc->Child(), depth + 1),
-                         EstimateStreamMemoryBytes(inc->Child()));
-  }
-  if (const auto* setop = dynamic_cast<const SetOperationPlan*>(base)) {
-    size_t total = 0;
-    const bool buffers_branches =
-        setop->Operation() != SetOperationKind::kUnionAll;
-    for (const Plan& child : setop->Children()) {
-      total = SaturatingAdd(total, EstimatePlanMemoryBytes(child, depth + 1));
-      if (buffers_branches) {
-        total = SaturatingAdd(
-            total, EstimateStreamMemoryBytes(child, /*extra_per_row=*/32));
+    case PlanKind::kProduct: {
+      const auto* prod = static_cast<const ProductPlan*>(base);
+      size_t total =
+          SaturatingAdd(EstimatePlanMemoryBytes(prod->Left(), depth + 1),
+                        EstimatePlanMemoryBytes(prod->Right(), depth + 1));
+      if (prod->Right() != nullptr) {
+        if (!prod->LeftKeys().empty() &&
+            prod->LeftKeys().size() == prod->RightKeys().size()) {
+          const Plan& build_plan =
+              prod->BuildLeft() ? prod->Left() : prod->Right();
+          size_t own = EstimateStreamMemoryBytes(build_plan,
+                                                 /*extra_per_row=*/32);
+          if (own == 0 && !IsKnownZeroRowPlan(build_plan)) {
+            own = kUnknownCardinalityGrantFloor;
+          }
+          total = SaturatingAdd(total, own);
+        } else {
+          // Cross / nested-loop join materializes its right input.
+          size_t own = EstimateStreamMemoryBytes(prod->Right());
+          if (own == 0 && !IsKnownZeroRowPlan(prod->Right())) {
+            own = kUnknownCardinalityGrantFloor;
+          }
+          total = SaturatingAdd(total, own);
+        }
       }
+      return total;
     }
-    return total;
+    case PlanKind::kWindow: {
+      const auto* win = static_cast<const WindowPlan*>(base);
+      size_t own = EstimateStreamMemoryBytes(win->GetSource());
+      if (own == 0 && !IsKnownZeroRowPlan(win->GetSource())) {
+        own = kUnknownCardinalityGrantFloor;
+      }
+      return SaturatingAdd(EstimatePlanMemoryBytes(win->GetSource(), depth + 1),
+                           own);
+    }
+    case PlanKind::kIncrementalSort: {
+      const auto* inc = static_cast<const IncrementalSortPlan*>(base);
+      size_t own = EstimateStreamMemoryBytes(inc->Child());
+      if (own == 0 && !IsKnownZeroRowPlan(inc->Child())) {
+        own = kUnknownCardinalityGrantFloor;
+      }
+      return SaturatingAdd(EstimatePlanMemoryBytes(inc->Child(), depth + 1),
+                           own);
+    }
+    case PlanKind::kSetOperation: {
+      const auto* setop = static_cast<const SetOperationPlan*>(base);
+      size_t total = 0;
+      const bool buffers_branches =
+          setop->Operation() != SetOperationKind::kUnionAll;
+      for (const Plan& child : setop->Children()) {
+        total = SaturatingAdd(total, EstimatePlanMemoryBytes(child, depth + 1));
+        if (buffers_branches) {
+          size_t child_est =
+              EstimateStreamMemoryBytes(child, /*extra_per_row=*/32);
+          if (child_est == 0 && !IsKnownZeroRowPlan(child)) {
+            child_est = kUnknownCardinalityGrantFloor;
+          }
+          total = SaturatingAdd(total, child_est);
+        }
+      }
+      return total;
+    }
+    case PlanKind::kMergeJoin: {
+      const auto* mj = static_cast<const MergeJoinPlan*>(base);
+      return SaturatingAdd(EstimatePlanMemoryBytes(mj->Left(), depth + 1),
+                           EstimatePlanMemoryBytes(mj->Right(), depth + 1));
+    }
+    case PlanKind::kBandJoin: {
+      const auto* bj = static_cast<const BandJoinPlan*>(base);
+      return SaturatingAdd(EstimatePlanMemoryBytes(bj->Left(), depth + 1),
+                           EstimatePlanMemoryBytes(bj->Right(), depth + 1));
+    }
+    case PlanKind::kLateMaterializationJoin: {
+      const auto* lm = static_cast<const LateMaterializationJoinPlan*>(base);
+      return EstimatePlanMemoryBytes(lm->Left(), depth + 1);
+    }
+    case PlanKind::kZigZagJoin: {
+      const auto* zz = static_cast<const ZigZagJoinPlan*>(base);
+      return SaturatingAdd(EstimatePlanMemoryBytes(zz->Left(), depth + 1),
+                           EstimatePlanMemoryBytes(zz->Right(), depth + 1));
+    }
+    case PlanKind::kApply: {
+      const auto* app = static_cast<const ApplyPlan*>(base);
+      size_t total =
+          SaturatingAdd(EstimatePlanMemoryBytes(app->Child(), depth + 1),
+                        EstimatePlanMemoryBytes(app->InnerChild(), depth + 1));
+      size_t own = EstimateStreamMemoryBytes(plan);
+      if (own == 0 && !IsKnownZeroRowPlan(app->Child())) {
+        own = kUnknownCardinalityGrantFloor;
+      }
+      return SaturatingAdd(total, own);
+    }
+    case PlanKind::kRecursiveCte: {
+      size_t est = EstimateStreamMemoryBytes(plan, /*extra_per_row=*/32);
+      return est == 0 ? kUnknownCardinalityGrantFloor : est;
+    }
+    case PlanKind::kBitmapScan:
+    case PlanKind::kMultiIndexCoveringScan:
+      return EstimateRowSetMemoryBytes(plan->EmitRowCount(), 1);
+    case PlanKind::kSample: {
+      const auto* samp = static_cast<const SamplePlan*>(base);
+      const size_t child_mem =
+          EstimatePlanMemoryBytes(samp->Child(), depth + 1);
+      if (samp->Spec().method != TableSampleMethod::kReservoir) {
+        return child_mem;
+      }
+      size_t own = EstimateStreamMemoryBytes(plan, /*extra_per_row=*/32);
+      if (own == 0 && !IsKnownZeroRowPlan(samp->Child())) {
+        own = kUnknownCardinalityGrantFloor;
+      }
+      return SaturatingAdd(child_mem, own);
+    }
+    case PlanKind::kUnnest: {
+      const auto* unnest = static_cast<const UnnestPlan*>(base);
+      return unnest->Child()
+                 ? EstimatePlanMemoryBytes(unnest->Child(), depth + 1)
+                 : 0;
+    }
+    default:
+      return 0;
   }
-  if (const auto* mj = dynamic_cast<const MergeJoinPlan*>(base)) {
-    return SaturatingAdd(EstimatePlanMemoryBytes(mj->Left(), depth + 1),
-                         EstimatePlanMemoryBytes(mj->Right(), depth + 1));
-  }
-  if (const auto* bj = dynamic_cast<const BandJoinPlan*>(base)) {
-    return SaturatingAdd(EstimatePlanMemoryBytes(bj->Left(), depth + 1),
-                         EstimatePlanMemoryBytes(bj->Right(), depth + 1));
-  }
-  if (const auto* lm = dynamic_cast<const LateMaterializationJoinPlan*>(base)) {
-    return EstimatePlanMemoryBytes(lm->Left(), depth + 1);
-  }
-  if (const auto* zz = dynamic_cast<const ZigZagJoinPlan*>(base)) {
-    return SaturatingAdd(EstimatePlanMemoryBytes(zz->Left(), depth + 1),
-                         EstimatePlanMemoryBytes(zz->Right(), depth + 1));
-  }
-  if (const auto* app = dynamic_cast<const ApplyPlan*>(base)) {
-    size_t total =
-        SaturatingAdd(EstimatePlanMemoryBytes(app->Child(), depth + 1),
-                      EstimatePlanMemoryBytes(app->InnerChild(), depth + 1));
-    return SaturatingAdd(total, EstimateStreamMemoryBytes(plan));
-  }
-  if (dynamic_cast<const RecursiveCtePlan*>(base) != nullptr) {
-    return EstimateStreamMemoryBytes(plan, /*extra_per_row=*/32);
-  }
-  if (dynamic_cast<const BitmapScanPlan*>(base) != nullptr ||
-      dynamic_cast<const MultiIndexCoveringScanPlan*>(base) != nullptr) {
-    return EstimateRowSetMemoryBytes(plan->EmitRowCount(), 1);
-  }
-  return 0;
 }
 
 bool ChildHasAnyOrder(const Plan& child) {
@@ -602,8 +757,8 @@ bool TryFuseFilterProjectIntoRange(
     const std::vector<NamedExpression>& projections, const Schema& src_schema,
     const Schema* out_schema_opt) {
   if (end_idx == 0 || projections.empty() ||
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FUSED_FILTER_PROJECT") !=
-          nullptr) {
+      ::tinylamb::platform::EnvTruthy(
+          "TINYLAMB_DISABLE_FUSED_FILTER_PROJECT")) {
     return false;
   }
   // Walk backward across layout-preserving boundaries (`RenameOp`, and
@@ -697,7 +852,7 @@ bool TryFuseFilterProjectIntoRange(
   if (needed_cols.size() >= src_schema.ColumnCount()) {
     bool can_stage_jit =
         BytecodeEnabled() &&
-        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_STAGE_JIT") == nullptr &&
+        !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT") &&
         !projections.empty();
     if (can_stage_jit) {
       std::vector<Expression> proj_exprs;
@@ -744,9 +899,8 @@ bool TryFuseFilterProjectIntoRange(
 }
 
 void FusePipelineStageOperators(PipelineGraph* graph) {
-  if (graph == nullptr ||
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FUSED_FILTER_PROJECT") !=
-          nullptr) {
+  if (graph == nullptr || ::tinylamb::platform::EnvTruthy(
+                              "TINYLAMB_DISABLE_FUSED_FILTER_PROJECT")) {
     return;
   }
   for (PipelineStage& stage : graph->stages) {
@@ -838,16 +992,20 @@ bool AreOperatorsRescannable(
 }
 
 const Index* ZigZagIndexOf(const Plan& plan) {
-  if (const auto* scan = dynamic_cast<const IndexScanPlan*>(plan.get())) {
-    return &scan->GetIndex();
+  if (!plan) {
+    return nullptr;
   }
-  if (const auto* scan = dynamic_cast<const IndexOnlyScanPlan*>(plan.get())) {
-    return &scan->GetIndex();
+  switch (plan->NodeKind()) {
+    case PlanKind::kIndexScan:
+      return &static_cast<const IndexScanPlan*>(plan.get())->GetIndex();
+    case PlanKind::kIndexOnlyScan:
+      return &static_cast<const IndexOnlyScanPlan*>(plan.get())->GetIndex();
+    case PlanKind::kIndexSkipScan:
+      return ZigZagIndexOf(
+          static_cast<const IndexSkipScanPlan*>(plan.get())->GetSource());
+    default:
+      return nullptr;
   }
-  if (const auto* scan = dynamic_cast<const IndexSkipScanPlan*>(plan.get())) {
-    return ZigZagIndexOf(scan->GetSource());
-  }
-  return nullptr;
 }
 
 class PipelineStreamExecutor final : public ExecutorBase {
@@ -967,10 +1125,16 @@ class LazyAdaptedPipelineSource final : public PipelineSource {
   LazyAdaptedPipelineSource(
       std::function<StatusOr<Executor>(PipelineContext*)> factory,
       std::string label,
-      std::function<void(std::ostream&, int)> explain_fn = nullptr)
+      std::function<void(std::ostream&, int)> explain_fn = nullptr,
+      bool requires_buffer_memory_grant = false)
       : factory_(std::move(factory)),
         label_(std::move(label)),
-        explain_fn_(std::move(explain_fn)) {}
+        explain_fn_(std::move(explain_fn)),
+        requires_buffer_memory_grant_(requires_buffer_memory_grant) {}
+
+  [[nodiscard]] bool RequiresBufferMemoryGrant() const noexcept override {
+    return requires_buffer_memory_grant_;
+  }
 
   Status Open(PipelineContext* ctx) override {
     if (!exec_) {
@@ -1012,284 +1176,9 @@ class LazyAdaptedPipelineSource final : public PipelineSource {
   std::function<StatusOr<Executor>(PipelineContext*)> factory_;
   std::string label_;
   std::function<void(std::ostream&, int)> explain_fn_;
+  bool requires_buffer_memory_grant_{false};
   Executor exec_;
 };
-
-// This sink replaces only a tail of the chunk-driven pipeline. The original
-// Filter and Project operators remain available for unproven batches.
-class FusedFilterProjectSumSink final : public PipelineSink {
- public:
-  FusedFilterProjectSumSink(
-      std::shared_ptr<PipelineOperator> filter,
-      std::shared_ptr<PipelineOperator> project, Schema input_schema,
-      Schema aggregate_input_schema, Schema output_schema, Expression aggregate,
-      const relational_detail::SimpleComparePredicate& predicate,
-      Projection::Int64Affine affine)
-      : filter_(std::move(filter)),
-        project_(std::move(project)),
-        input_schema_(std::move(input_schema)),
-        aggregate_input_schema_(std::move(aggregate_input_schema)),
-        output_schema_(std::move(output_schema)),
-        aggregate_(std::move(aggregate)),
-        accumulator_(&aggregate_->AsAggregateExpression(),
-                     &aggregate_input_schema_),
-        predicate_column_(predicate.column),
-        operation_(predicate.op),
-        constant_(predicate.int_constant),
-        affine_(affine) {}
-
-  Status Init(PipelineContext* ctx, size_t workers) override {
-    if (workers != 1) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "fused scalar SUM requires a serial sink");
-    }
-    RETURN_IF_FAIL(filter_->Open(ctx));
-    return project_ ? project_->Open(ctx) : Status::kSuccess;
-  }
-
-  Status Consume(PipelineContext* ctx, size_t /*worker*/,
-                 const DataChunk& input) override {
-    if (input.Empty()) {
-      return Status::kSuccess;
-    }
-    constexpr size_t kCompileAfterRows = 65536;
-    if (!attempted_) {
-      seen_ += input.Size();
-      if (seen_ >= kCompileAfterRows) {
-        attempted_ = true;
-        kernel_ = JitInt64Kernels::CompileFilterProjectSum(operation_);
-      }
-    }
-    if (kernel_ && TryConsumeFused(input)) {
-      return Status::kSuccess;
-    }
-    bool exhausted = false;
-    RETURN_IF_FAIL(filter_->Process(ctx, input, &selected_, &exhausted));
-    const DataChunk* batch = &selected_;
-    if (project_) {
-      RETURN_IF_FAIL(
-          project_->Process(ctx, selected_, &projected_, &exhausted));
-      batch = &projected_;
-    }
-    const auto& arg = aggregate_->AsAggregateExpression().Child();
-    for (size_t row = 0; row < batch->Size(); ++row) {
-      ASSIGN_OR_RETURN(
-          Value, value,
-          arg->TryEvaluate(batch->RowAt(row), aggregate_input_schema_));
-      RETURN_IF_FAIL(accumulator_.Add(value));
-    }
-    return Status::kSuccess;
-  }
-
-  StatusOr<std::shared_ptr<PipelineSource>> Finalize(
-      PipelineContext* /*ctx*/) override {
-    ASSIGN_OR_RETURN(Value, sum, accumulator_.TryFinish());
-    DataChunk result;
-    result.Reset(output_schema_, 1);
-    result.Append(Row({std::move(sum)}));
-    std::vector<DataChunk> chunks;
-    chunks.push_back(std::move(result));
-    return std::shared_ptr<PipelineSource>(
-        std::make_shared<ChunkVectorSource>(std::move(chunks), Describe()));
-  }
-
-  [[nodiscard]] std::string Describe() const override {
-    return "FusedFilterProjectSum";
-  }
-
-  void DumpExplain(std::ostream& out, int indent) const override {
-    out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
-        << Describe() << " (jit_batches=" << jit_batches_ << ")\n";
-  }
-
- private:
-  bool TryConsumeFused(const DataChunk& input) {
-    if (!kernel_ || !input.HasLayout(input_schema_) ||
-        accumulator_.sum_is_uint64 || accumulator_.total_is_double ||
-        std::cmp_greater(input.Size(), INT64_MAX - accumulator_.count)) {
-      return false;
-    }
-    const auto valid = [&](size_t slot) {
-      const auto& c = input.ColumnAt(slot);
-      const auto& z = input.ZoneMapAt(slot);
-      return c.Type() == ValueType::kInt64 && !c.IsUnsigned() &&
-             !c.IsHeterogeneous() && z.Initialized() && z.NullCount() == 0;
-    };
-    if (!valid(predicate_column_)) {
-      return false;
-    }
-    if (!input.ZoneMapAt(predicate_column_)
-             .MayMatch(operation_, Value(constant_))) {
-      return true;
-    }
-    if (!valid(affine_.column)) {
-      return false;
-    }
-    const auto& zone = input.ZoneMapAt(affine_.column);
-    const auto& low = zone.Minimum();
-    const auto& high = zone.Maximum();
-    if (!low || !high || low->type != ValueType::kInt64 ||
-        high->type != ValueType::kInt64 || low->IsUnsigned() ||
-        high->IsUnsigned() ||
-        !JitInt64Kernels::CanUseFilterProjectSum(
-            low->AsInt64(), high->AsInt64(), affine_.multiplier, affine_.addend,
-            accumulator_.int_total, input.Size())) {
-      return false;
-    }
-    uint64_t selected = 0;
-    accumulator_.int_total = kernel_->FilterProjectSum(
-        input.ColumnAt(predicate_column_).IntegerData().data(),
-        input.ColumnAt(affine_.column).IntegerData().data(), input.Size(),
-        constant_, affine_.multiplier, affine_.addend, accumulator_.int_total,
-        &selected);
-    accumulator_.count += static_cast<int64_t>(selected);
-    ++jit_batches_;
-    return true;
-  }
-
-  std::shared_ptr<PipelineOperator> filter_;
-  std::shared_ptr<PipelineOperator> project_;
-  Schema input_schema_;
-  Schema aggregate_input_schema_;
-  Schema output_schema_;
-  Expression aggregate_;
-  relational_detail::AggregateAccumulator accumulator_;
-  slot_t predicate_column_;
-  BinaryOperation operation_;
-  int64_t constant_;
-  Projection::Int64Affine affine_;
-  DataChunk selected_;
-  DataChunk projected_;
-  std::optional<JitInt64Kernels> kernel_;
-  size_t seen_{0};
-  size_t jit_batches_{0};
-  bool attempted_{false};
-};
-
-std::shared_ptr<PipelineSink> TryFuseFilterProjectSum(
-    const AggregationPlan& plan, LoweredStream* stream) {
-  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FUSED_SUM_JIT") !=
-          nullptr ||
-      !BytecodeEnabled() || !plan.GroupKeys().empty() || plan.Having() ||
-      plan.Aggregates().size() != 1 || stream->operators.empty()) {
-    return nullptr;
-  }
-  const auto& owner = plan.Aggregates()[0].expression;
-  const auto& aggregate = owner->AsAggregateExpression();
-  if (aggregate.GetType() != AggregationType::kSum || aggregate.Distinct() ||
-      aggregate.HasWhereFilter() || aggregate.NeedsGroupContext() ||
-      aggregate.HasInnerGroupBy() || !aggregate.Child() ||
-      aggregate.Having() != AggregateHavingModifier::kNone ||
-      aggregate.InnerLimit() || !aggregate.InnerOrderBy().empty() ||
-      aggregate.SecondaryArg() || !aggregate.ExtraArgs().empty() ||
-      !aggregate.TrailingArgs().empty()) {
-    return nullptr;
-  }
-
-  const Plan& input = plan.Child();
-  const auto* projection = dynamic_cast<const ProjectionPlan*>(input.get());
-  const auto* selection = dynamic_cast<const SelectionPlan*>(
-      (projection != nullptr ? projection->GetSource() : input).get());
-  if (selection == nullptr) {
-    return nullptr;
-  }
-  const auto same_expression = [](const auto& left, const auto& right) {
-    return left.expression == right.expression;
-  };
-  size_t tail = 0;
-  std::shared_ptr<PipelineOperator> fallback_filter_op;
-  std::shared_ptr<PipelineOperator> fallback_project_op;
-  if (projection != nullptr && !stream->operators.empty()) {
-    if (const auto* fused_fp = dynamic_cast<const FusedFilterProjectOp*>(
-            stream->operators.back().get());
-        fused_fp != nullptr &&
-        fused_fp->Predicate() == selection->Predicate() &&
-        std::ranges::equal(fused_fp->Expressions(), projection->Columns(),
-                           same_expression)) {
-      tail = 1;
-      fallback_filter_op = std::make_shared<FilterOp>(
-          selection->Predicate(), selection->Src()->GetSchema());
-      fallback_project_op = std::make_shared<ProjectOp>(
-          projection->Columns(), projection->GetSource()->GetSchema());
-    }
-  }
-  if (tail == 0) {
-    tail = projection != nullptr ? 2 : 1;
-    if (stream->operators.size() < tail) {
-      return nullptr;
-    }
-    const size_t first_idx = stream->operators.size() - tail;
-    const auto* filter_op =
-        dynamic_cast<const FilterOp*>(stream->operators[first_idx].get());
-    if (filter_op == nullptr ||
-        filter_op->Predicate() != selection->Predicate()) {
-      return nullptr;
-    }
-    if (projection != nullptr) {
-      const auto* project_op =
-          dynamic_cast<const ProjectOp*>(stream->operators.back().get());
-      if (project_op == nullptr ||
-          !std::ranges::equal(project_op->Expressions(), projection->Columns(),
-                              same_expression)) {
-        return nullptr;
-      }
-    }
-    fallback_filter_op = stream->operators[first_idx];
-    fallback_project_op =
-        projection != nullptr ? stream->operators.back() : nullptr;
-  }
-  const size_t first = stream->operators.size() - tail;
-  const auto& raw_schema = selection->Src()->GetSchema();
-  const auto predicate = relational_detail::TryCompileSimpleCompare(
-      selection->Predicate(), raw_schema);
-  if (!predicate || !predicate->int_payload || predicate->column_payload ||
-      predicate->constant.type != ValueType::kInt64 ||
-      predicate->constant.IsUnsigned() || !IsComparison(predicate->op)) {
-    return nullptr;
-  }
-  const auto& key = raw_schema.GetColumn(predicate->column);
-  if (key.Type() != ValueType::kInt64 || key.IsUnsigned()) {
-    return nullptr;
-  }
-  const auto& arg = aggregate.Child();
-  auto affine = Projection::ResolveInt64Affine(
-      arg, projection != nullptr ? input->GetSchema() : raw_schema);
-  if (!affine) {
-    return nullptr;
-  }
-  if (projection != nullptr) {
-    const auto& columns = projection->Columns();
-    const bool pass_through =
-        std::ranges::all_of(columns, [&](const NamedExpression& item) {
-          return item.expression &&
-                 item.expression->Type() == TypeTag::kColumnValue &&
-                 raw_schema.Offset(
-                     item.expression->AsColumnValue().GetColumnName()) >= 0;
-        });
-    if (pass_through) {
-      const auto source = Projection::ResolveInt64Affine(
-          columns[affine->column].expression, raw_schema);
-      if (!source) {
-        return nullptr;
-      }
-      affine->column = source->column;
-    } else if (columns.size() == 1 && arg->Type() == TypeTag::kColumnValue) {
-      affine =
-          Projection::ResolveInt64Affine(columns[0].expression, raw_schema);
-      if (!affine) {
-        return nullptr;
-      }
-    } else {
-      return nullptr;
-    }
-  }
-
-  auto sink = std::make_shared<FusedFilterProjectSumSink>(
-      std::move(fallback_filter_op), std::move(fallback_project_op), raw_schema,
-      input->GetSchema(), plan.GetSchema(), owner, *predicate, *affine);
-  stream->operators.resize(first);
-  return sink;
-}
 
 Expression SubstituteProjectColumns(
     const Expression& expr, const Schema& proj_schema,
@@ -1350,9 +1239,8 @@ bool SchemasMatchColumns(const Schema& a, const Schema& b) {
 std::shared_ptr<PipelineSink> TryFuseFilterStageAggregate(
     const AggregationPlan& plan, const std::vector<Expression>& agg_owners,
     LoweredStream* stream) {
-  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_STAGE_JIT") != nullptr ||
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FUSED_FILTER_AGG") !=
-          nullptr ||
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT") ||
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_FUSED_FILTER_AGG") ||
       !BytecodeEnabled() || !plan.GroupKeys().empty() ||
       plan.Aggregates().empty() || plan.Aggregates().size() > 32 ||
       plan.Child() == nullptr) {
@@ -1557,67 +1445,6 @@ Status PipelineLowering::BreakWithSink(PipelineGraph* graph,
   return Status::kSuccess;
 }
 
-namespace {
-
-bool StatsAreUnmeasured(const TableStatistics& stats) {
-  if (stats.Rows() > 0 || stats.LayoutGeneration() != 0) {
-    return false;
-  }
-  for (size_t i = 0; i < stats.Columns(); ++i) {
-    if (!stats.Column(i).Unmeasured()) {
-      return false;
-    }
-  }
-  return true;
-}
-
-size_t EstimateHashJoinBuildWeight(const Plan& side) {
-  const size_t width = std::max<size_t>(1, side->GetSchema().ColumnCount());
-  size_t rows = side->EmitRowCount();
-  if (rows == 0) {
-    const Table* table = side->ScanSource();
-    if (table != nullptr && StatsAreUnmeasured(side->GetStats())) {
-      if (const uint64_t col_rows = table->BackingColumnarRowCount();
-          col_rows > 0) {
-        rows = static_cast<size_t>(col_rows);
-      } else if (const auto dir = table->GetCleanPageDirectory();
-                 dir != nullptr && !dir->page_ids.empty()) {
-        rows = dir->page_ids.size() * 64;
-      } else if (const uint64_t gen = table->LayoutGeneration(); gen > 0) {
-        // Each row mutation bumps LayoutGeneration twice (start + end).
-        rows = static_cast<size_t>(std::max<uint64_t>(1, gen / 2));
-      } else if (table->FirstPageId() != table->LastPageId()) {
-        rows = 128;
-      } else {
-        rows = 1;
-      }
-    } else {
-      // Analyzed empty table (known 0 rows) or zero-row derived plan: keep 0
-      // so it strictly beats any non-empty build candidate.
-      return 0;
-    }
-  }
-  if (rows > std::numeric_limits<size_t>::max() / width) {
-    return std::numeric_limits<size_t>::max();
-  }
-  return rows * width;
-}
-
-bool ShouldBuildLeftForHashJoin(const ProductPlan& prod) {
-  const JoinKind jk = prod.Kind();
-  if (jk == JoinKind::kSemi || jk == JoinKind::kAnti ||
-      jk == JoinKind::kNullAwareAnti) {
-    return false;
-  }
-  if (prod.PrefersDynamicFilter()) {
-    return prod.DynamicFilterBuildsLeft();
-  }
-  return EstimateHashJoinBuildWeight(prod.Left()) <
-         EstimateHashJoinBuildWeight(prod.Right());
-}
-
-}  // namespace
-
 Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
                                    const CustomPlanLowerer& custom_hook,
                                    PipelineGraph* graph, LoweredStream* out) {
@@ -1640,44 +1467,46 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
 
   // 1. Streaming leaf sources (`FullScan`, `IndexScan`, `IndexOnlyScan`,
   //    `Values`, `Empty`, `DummyScan`, `SkipScanDistinct`).
-  if (const auto* fsp = dynamic_cast<const FullScanPlan*>(base);
-      fsp != nullptr && fsp->ScanSource() != nullptr && !fsp->LockRows() &&
-      fsp->MaxRows() == std::numeric_limits<size_t>::max() &&
-      !fsp->ReportsClusteredOrder() &&
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PARALLEL_SCAN") ==
-          nullptr) {
-    const bool explain_as_parallel =
-        fsp->GetStats().Rows() >= kParallelScanMinRows;
-    const bool fresh_stats =
-        fsp->GetStats().Rows() > 0 && fsp->GetStats().LayoutGeneration() ==
-                                          fsp->ScanSource()->LayoutGeneration();
-    const std::optional<size_t> est_rows =
-        fresh_stats ? std::optional<size_t>(fsp->GetStats().Rows())
-                    : std::nullopt;
-    auto src = std::make_shared<ParallelTableScanSource>(
-        fsp->ScanSource(), fsp->GetSchema(), fsp->Projection(),
-        explain_as_parallel ? fsp->PeekCompares()
-                            : std::vector<IntegerPeekCompare>{},
-        /*pages_per_morsel=*/8, explain_as_parallel, est_rows, fsp->ToString());
-    out->source = src;
-    out->operators.clear();
-    out->schema = plan->GetSchema();
-    out->scan_origin.reset();
-    if (SupportsScanFilterOrigin(base)) {
-      if (g_rpt_tracker != nullptr) {
-        g_rpt_tracker->RecordLeafSource(base, src, graph->stages.size());
+  if (base->NodeKind() == PlanKind::kFullScan) {
+    const auto* fsp = static_cast<const FullScanPlan*>(base);
+    if (fsp->ScanSource() != nullptr && !fsp->LockRows() &&
+        fsp->MaxRows() == std::numeric_limits<size_t>::max() &&
+        !fsp->ReportsClusteredOrder() &&
+        !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_PARALLEL_SCAN")) {
+      const bool explain_as_parallel =
+          fsp->GetStats().Rows() >= kParallelScanMinRows;
+      const bool fresh_stats = fsp->GetStats().Rows() > 0 &&
+                               fsp->GetStats().LayoutGeneration() ==
+                                   fsp->ScanSource()->LayoutGeneration();
+      const std::optional<size_t> est_rows =
+          fresh_stats ? std::optional<size_t>(fsp->GetStats().Rows())
+                      : std::nullopt;
+      auto src = std::make_shared<ParallelTableScanSource>(
+          fsp->ScanSource(), fsp->GetSchema(), fsp->Projection(),
+          explain_as_parallel ? fsp->PeekCompares()
+                              : std::vector<IntegerPeekCompare>{},
+          /*pages_per_morsel=*/8, explain_as_parallel, est_rows,
+          fsp->ToString());
+      out->source = src;
+      out->operators.clear();
+      out->schema = plan->GetSchema();
+      out->scan_origin.reset();
+      if (SupportsScanFilterOrigin(base)) {
+        if (g_rpt_tracker != nullptr) {
+          g_rpt_tracker->RecordLeafSource(base, src, graph->stages.size());
+        }
+        LoweredStream::ScanOrigin origin;
+        origin.leaves.push_back(LoweredStream::LeafRef{
+            .leaf_source = std::move(src), .leaf_schema = out->schema});
+        origin.output_to_leaf_idx.assign(out->schema.ColumnCount(), 0U);
+        origin.output_to_leaf_col.reserve(out->schema.ColumnCount());
+        for (size_t i = 0; i < out->schema.ColumnCount(); ++i) {
+          origin.output_to_leaf_col.push_back(out->schema.GetColumn(i).Name());
+        }
+        out->scan_origin = std::move(origin);
       }
-      LoweredStream::ScanOrigin origin;
-      origin.leaves.push_back(LoweredStream::LeafRef{
-          .leaf_source = std::move(src), .leaf_schema = out->schema});
-      origin.output_to_leaf_idx.assign(out->schema.ColumnCount(), 0U);
-      origin.output_to_leaf_col.reserve(out->schema.ColumnCount());
-      for (size_t i = 0; i < out->schema.ColumnCount(); ++i) {
-        origin.output_to_leaf_col.push_back(out->schema.GetColumn(i).Name());
-      }
-      out->scan_origin = std::move(origin);
+      return Status::kSuccess;
     }
-    return Status::kSuccess;
   }
   if (IsStreamingLeafPlan(base)) {
     Executor leaf_exec = plan->EmitExecutor(ctx);
@@ -1689,12 +1518,18 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
       return plan->EmitExecutor(*pctx->txn);
     };
     std::optional<uint64_t> exact_leaf_rows;
-    if (dynamic_cast<const EmptyPlan*>(base) != nullptr) {
-      exact_leaf_rows = 0;
-    } else if (dynamic_cast<const DummyScanPlan*>(base) != nullptr) {
-      exact_leaf_rows = 1;
-    } else if (const auto* vp = dynamic_cast<const ValuesPlan*>(base)) {
-      exact_leaf_rows = vp->EmitRowCount();
+    switch (base->NodeKind()) {
+      case PlanKind::kEmpty:
+        exact_leaf_rows = 0;
+        break;
+      case PlanKind::kDummyScan:
+        exact_leaf_rows = 1;
+        break;
+      case PlanKind::kValues:
+        exact_leaf_rows = static_cast<const ValuesPlan*>(base)->EmitRowCount();
+        break;
+      default:
+        break;
     }
     auto src = std::make_shared<StreamingExecutorSource>(
         std::move(leaf_exec), plan->ToString(), std::move(reset_factory),
@@ -1721,7 +1556,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
   }
 
   // 2. Layout-transparent relation alias rename.
-  if (const auto* rename = dynamic_cast<const RelationRenamePlan*>(base)) {
+  if (base->NodeKind() == PlanKind::kRelationRename) {
+    const auto* rename = static_cast<const RelationRenamePlan*>(base);
     RETURN_IF_FAIL(
         LowerNode(rename->GetSource(), ctx, custom_hook, graph, out));
     if (!rename->RelationName().empty() || !rename->PhysicalName().empty()) {
@@ -1733,88 +1569,96 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
   }
 
   // 3. Filter (`SelectionPlan`).
-  if (const auto* sel = dynamic_cast<const SelectionPlan*>(base)) {
+  if (base->NodeKind() == PlanKind::kSelection) {
+    const auto* sel = static_cast<const SelectionPlan*>(base);
     if (!sel->ChildAppliesPredicate() &&
-        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN") ==
-            nullptr) {
+        !::tinylamb::platform::EnvTruthy(
+            "TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN")) {
       Plan scan_plan_ref = sel->Src();
       const PlanBase* scan_node = scan_plan_ref.get();
-      if (const auto* rn = dynamic_cast<const RelationRenamePlan*>(scan_node);
-          rn != nullptr && rn->GetSource() != nullptr) {
-        scan_plan_ref = rn->GetSource();
-        scan_node = scan_plan_ref.get();
+      if (scan_node != nullptr &&
+          scan_node->NodeKind() == PlanKind::kRelationRename) {
+        const auto* rn = static_cast<const RelationRenamePlan*>(scan_node);
+        if (rn->GetSource() != nullptr) {
+          scan_plan_ref = rn->GetSource();
+          scan_node = scan_plan_ref.get();
+        }
       }
-      if (const auto* fsp = dynamic_cast<const FullScanPlan*>(scan_node);
-          fsp != nullptr && fsp->ScanSource() != nullptr) {
-        CosineRangeFilter vrf;
-        if (TryExtractCosineRangeFilter(sel->Predicate(),
-                                        sel->Src()->GetSchema(), &vrf)) {
-          slot_t table_col = vrf.schema_col;
-          bool col_valid = true;
-          if (fsp->Projection().has_value()) {
-            if (vrf.schema_col < fsp->Projection()->size()) {
-              table_col = (*fsp->Projection())[vrf.schema_col];
-            } else {
-              col_valid = false;
+      if (scan_node != nullptr &&
+          scan_node->NodeKind() == PlanKind::kFullScan) {
+        const auto* fsp = static_cast<const FullScanPlan*>(scan_node);
+        if (fsp->ScanSource() != nullptr) {
+          CosineRangeFilter vrf;
+          if (TryExtractCosineRangeFilter(sel->Predicate(),
+                                          sel->Src()->GetSchema(), &vrf)) {
+            slot_t table_col = vrf.schema_col;
+            bool col_valid = true;
+            if (fsp->Projection().has_value()) {
+              if (vrf.schema_col < fsp->Projection()->size()) {
+                table_col = (*fsp->Projection())[vrf.schema_col];
+              } else {
+                col_valid = false;
+              }
             }
-          }
-          if (col_valid) {
-            auto build_split_scan =
-                [src_plan = scan_plan_ref, table_col, query = vrf.query,
-                 threshold = vrf.threshold, strict_less = vrf.strict_less](
-                    TransactionContext& tctx) -> Executor {
-              const auto* scan_plan =
-                  dynamic_cast<const FullScanPlan*>(src_plan.get());
-              const slot_t clustered = scan_plan->ClusteredColumn();
-              std::optional<ColumnName> clustered_order;
-              if (clustered != kNoClusteredColumn) {
-                clustered_order = scan_plan->ScanSource()
-                                      ->GetSchema()
-                                      .GetColumn(clustered)
-                                      .Name();
+            if (col_valid) {
+              auto build_split_scan =
+                  [src_plan = scan_plan_ref, table_col, query = vrf.query,
+                   threshold = vrf.threshold, strict_less = vrf.strict_less](
+                      TransactionContext& tctx) -> Executor {
+                const auto* scan_plan =
+                    static_cast<const FullScanPlan*>(src_plan.get());
+                const slot_t clustered = scan_plan->ClusteredColumn();
+                std::optional<ColumnName> clustered_order;
+                if (clustered != kNoClusteredColumn) {
+                  clustered_order = scan_plan->ScanSource()
+                                        ->GetSchema()
+                                        .GetColumn(clustered)
+                                        .Name();
+                }
+                auto full_scan = std::make_shared<FullScan>(
+                    tctx.txn_, *scan_plan->ScanSource(), scan_plan->MaxRows(),
+                    scan_plan->LockRows(), scan_plan->WaitForWriteIntent(),
+                    std::move(clustered_order), scan_plan->Projection());
+                full_scan->SetVectorRangeFilter(table_col, query, threshold,
+                                                strict_less);
+                return full_scan;
+              };
+              Executor leaf_exec = build_split_scan(ctx);
+              StreamingExecutorSource::ResetFactory reset_factory =
+                  [build_split_scan](PipelineContext* pctx) -> Executor {
+                if (pctx == nullptr || pctx->txn == nullptr) {
+                  return nullptr;
+                }
+                return build_split_scan(*pctx->txn);
+              };
+              auto src = std::make_shared<StreamingExecutorSource>(
+                  std::move(leaf_exec), sel->Src()->ToString(),
+                  std::move(reset_factory));
+              out->source = src;
+              out->operators.clear();
+              out->schema = sel->Src()->GetSchema();
+              out->scan_origin.reset();
+              if (SupportsScanFilterOrigin(fsp)) {
+                if (g_rpt_tracker != nullptr) {
+                  g_rpt_tracker->RecordLeafSource(fsp, src,
+                                                  graph->stages.size());
+                }
+                LoweredStream::ScanOrigin origin;
+                origin.leaves.push_back(LoweredStream::LeafRef{
+                    .leaf_source = std::move(src), .leaf_schema = out->schema});
+                origin.output_to_leaf_idx.assign(out->schema.ColumnCount(), 0U);
+                origin.output_to_leaf_col.reserve(out->schema.ColumnCount());
+                for (size_t i = 0; i < out->schema.ColumnCount(); ++i) {
+                  origin.output_to_leaf_col.push_back(
+                      out->schema.GetColumn(i).Name());
+                }
+                out->scan_origin = std::move(origin);
               }
-              auto full_scan = std::make_shared<FullScan>(
-                  tctx.txn_, *scan_plan->ScanSource(), scan_plan->MaxRows(),
-                  scan_plan->LockRows(), scan_plan->WaitForWriteIntent(),
-                  std::move(clustered_order), scan_plan->Projection());
-              full_scan->SetVectorRangeFilter(table_col, query, threshold,
-                                              strict_less);
-              return full_scan;
-            };
-            Executor leaf_exec = build_split_scan(ctx);
-            StreamingExecutorSource::ResetFactory reset_factory =
-                [build_split_scan](PipelineContext* pctx) -> Executor {
-              if (pctx == nullptr || pctx->txn == nullptr) {
-                return nullptr;
-              }
-              return build_split_scan(*pctx->txn);
-            };
-            auto src = std::make_shared<StreamingExecutorSource>(
-                std::move(leaf_exec), sel->Src()->ToString(),
-                std::move(reset_factory));
-            out->source = src;
-            out->operators.clear();
-            out->schema = sel->Src()->GetSchema();
-            out->scan_origin.reset();
-            if (SupportsScanFilterOrigin(fsp)) {
-              if (g_rpt_tracker != nullptr) {
-                g_rpt_tracker->RecordLeafSource(fsp, src, graph->stages.size());
-              }
-              LoweredStream::ScanOrigin origin;
-              origin.leaves.push_back(LoweredStream::LeafRef{
-                  .leaf_source = std::move(src), .leaf_schema = out->schema});
-              origin.output_to_leaf_idx.assign(out->schema.ColumnCount(), 0U);
-              origin.output_to_leaf_col.reserve(out->schema.ColumnCount());
-              for (size_t i = 0; i < out->schema.ColumnCount(); ++i) {
-                origin.output_to_leaf_col.push_back(
-                    out->schema.GetColumn(i).Name());
-              }
-              out->scan_origin = std::move(origin);
+              out->operators.push_back(std::make_shared<FilterOp>(
+                  sel->Predicate(), sel->Src()->GetSchema()));
+              out->schema = sel->GetSchema();
+              return Status::kSuccess;
             }
-            out->operators.push_back(std::make_shared<FilterOp>(
-                sel->Predicate(), sel->Src()->GetSchema()));
-            out->schema = sel->GetSchema();
-            return Status::kSuccess;
           }
         }
       }
@@ -1833,8 +1677,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
           // on morsel-ordered handoff, so it may not take a row filter.
           // Projected scans filter directly in projected-row schema.
           if (pscan->CanTakeRowFilter() &&
-              ::tinylamb::platform::GetEnv(
-                  "TINYLAMB_DISABLE_WORKER_SCAN_FILTER") == nullptr &&
+              !::tinylamb::platform::EnvTruthy(
+                  "TINYLAMB_DISABLE_WORKER_SCAN_FILTER") &&
               !relational_detail::ContainsQuery(sel->Predicate()) &&
               BytecodeEnabled()) {
             std::vector<Expression> conjuncts =
@@ -1858,8 +1702,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
       } else if (auto* ptss = dynamic_cast<ParallelTableScanSource*>(
                      out->source.get())) {
         if (ptss->ExplainAsParallel() && !ptss->HasRowFilter() &&
-            ::tinylamb::platform::GetEnv(
-                "TINYLAMB_DISABLE_WORKER_SCAN_FILTER") == nullptr &&
+            !::tinylamb::platform::EnvTruthy(
+                "TINYLAMB_DISABLE_WORKER_SCAN_FILTER") &&
             !relational_detail::ContainsQuery(sel->Predicate()) &&
             BytecodeEnabled()) {
           std::vector<Expression> conjuncts = SplitConjuncts(sel->Predicate());
@@ -1926,7 +1770,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
   }
 
   // 4. Projection (`ProjectionPlan`).
-  if (const auto* proj = dynamic_cast<const ProjectionPlan*>(base)) {
+  if (base->NodeKind() == PlanKind::kProjection) {
+    const auto* proj = static_cast<const ProjectionPlan*>(base);
     RETURN_IF_FAIL(LowerNode(proj->GetSource(), ctx, custom_hook, graph, out));
     if (auto* ses = dynamic_cast<StreamingExecutorSource*>(out->source.get())) {
       if (auto* idx_scan = dynamic_cast<IndexScan*>(ses->Underlying().get())) {
@@ -1987,7 +1832,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
   }
 
   // 5. Streaming LIMIT / OFFSET (`LimitPlan`).
-  if (const auto* lim = dynamic_cast<const LimitPlan*>(base)) {
+  if (base->NodeKind() == PlanKind::kLimit) {
+    const auto* lim = static_cast<const LimitPlan*>(base);
     RETURN_IF_FAIL(LowerNode(lim->Src(), ctx, custom_hook, graph, out));
     // LimitCount() == 0 is the unbounded sentinel used for OFFSET-only plans.
     const bool has_limit = (lim->LimitCount() > 0);
@@ -2022,7 +1868,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
   }
 
   // 6. Ordered adjacent duplicate elimination (`SortDistinctPlan`).
-  if (const auto* sort_dist = dynamic_cast<const SortDistinctPlan*>(base)) {
+  if (base->NodeKind() == PlanKind::kSortDistinct) {
+    const auto* sort_dist = static_cast<const SortDistinctPlan*>(base);
     RETURN_IF_FAIL(LowerNode(sort_dist->Child(), ctx, custom_hook, graph, out));
     out->operators.push_back(std::make_shared<AdjacentDistinctOp>());
     out->schema = sort_dist->GetSchema();
@@ -2031,7 +1878,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
   }
 
   // 7. Sort (`SortPlan`, `BufferedSortPlan`, `ExternalMergeSortPlan`).
-  if (const auto* sort = dynamic_cast<const SortPlan*>(base)) {
+  if (base->NodeKind() == PlanKind::kSort) {
+    const auto* sort = static_cast<const SortPlan*>(base);
     RETURN_IF_FAIL(LowerNode(sort->Child(), ctx, custom_hook, graph, out));
     std::vector<OocSortSink::KeySpec> keys;
     keys.reserve(sort->Keys().size());
@@ -2051,30 +1899,32 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
                          sort->GetSchema());
   }
 
-  // 8. Bounded Top-N (`TopNPlan`). `WITH TIES` stays on LegacySource in P3a.
-  if (const auto* topn = dynamic_cast<const TopNPlan*>(base)) {
-    if (!topn->WithTies()) {
-      RETURN_IF_FAIL(LowerNode(topn->Child(), ctx, custom_hook, graph, out));
-      std::vector<OocSortSink::KeySpec> keys;
-      keys.reserve(topn->Keys().size());
-      for (const TopNKey& k : topn->Keys()) {
-        keys.push_back(OocSortSink::KeySpec{
-            .expression = k.expression,
-            .ascending = k.ascending,
-            .nulls_first = k.nulls_first,
-            .collation = k.collation,
-        });
-      }
-      auto sink = std::make_shared<OocSortSink>(
-          std::move(keys), topn->Child()->GetSchema(), topn->Limit(),
-          topn->Offset(), "TopN");
-      return BreakWithSink(graph, out, std::move(sink), "TopN",
-                           topn->GetSchema());
+  // 8. Bounded Top-N (`TopNPlan`), including `WITH TIES` (PIPE-13).
+  if (base->NodeKind() == PlanKind::kTopN) {
+    const auto* topn = static_cast<const TopNPlan*>(base);
+    RETURN_IF_FAIL(LowerNode(topn->Child(), ctx, custom_hook, graph, out));
+    std::vector<OocSortSink::KeySpec> keys;
+    keys.reserve(topn->Keys().size());
+    for (const TopNKey& k : topn->Keys()) {
+      keys.push_back(OocSortSink::KeySpec{
+          .expression = k.expression,
+          .ascending = k.ascending,
+          .nulls_first = k.nulls_first,
+          .collation = k.collation,
+      });
     }
+    auto sink = std::make_shared<OocSortSink>(
+        std::move(keys), topn->Child()->GetSchema(), topn->Limit(),
+        topn->Offset(), topn->WithTies() ? "TopNWithTies" : "TopN",
+        topn->WithTies());
+    return BreakWithSink(graph, out, std::move(sink),
+                         topn->WithTies() ? "TopNWithTies" : "TopN",
+                         topn->GetSchema());
   }
 
   // 9. Hash Distinct (`DistinctPlan`, including `DISTINCT ON`).
-  if (const auto* dist = dynamic_cast<const DistinctPlan*>(base)) {
+  if (base->NodeKind() == PlanKind::kDistinct) {
+    const auto* dist = static_cast<const DistinctPlan*>(base);
     RETURN_IF_FAIL(LowerNode(dist->Child(), ctx, custom_hook, graph, out));
     // When plain `DISTINCT` sits on a child that already guarantees ordering on
     // every output column, equal rows arrive adjacent and we can deduplicate
@@ -2104,7 +1954,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
   //     `SortAggregatePlan`, `StreamAggregatePlan`), including
   //     NeedsGroupContext (`ARRAY_AGG`, `STRING_AGG`, inner `ORDER BY`,
   //     `FILTER`, `HAVING MAX/MIN`, `PERCENTILE_*`).
-  if (const auto* agg = dynamic_cast<const AggregationPlan*>(base)) {
+  if (base->NodeKind() == PlanKind::kAggregation) {
+    const auto* agg = static_cast<const AggregationPlan*>(base);
     // Keyless scalar aggregates (`SELECT COUNT(*) FROM t`, `MIN`/`MAX`/`SUM`)
     // hold O(1) 1-row state (zero group hash table) and benefit from
     // `EmitScalarAggregation`'s column narrowing + `AggregationExecutor`
@@ -2123,19 +1974,18 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
         })) {
       const PlanBase* cur = agg->Child().get();
       while (cur != nullptr) {
-        if (const auto* p = dynamic_cast<const ProjectionPlan*>(cur)) {
-          cur = p->GetSource().get();
-        } else if (const auto* s = dynamic_cast<const SelectionPlan*>(cur)) {
-          cur = s->Src().get();
-        } else if (const auto* r =
-                       dynamic_cast<const RelationRenamePlan*>(cur)) {
-          cur = r->GetSource().get();
+        if (cur->NodeKind() == PlanKind::kProjection) {
+          cur = static_cast<const ProjectionPlan*>(cur)->GetSource().get();
+        } else if (cur->NodeKind() == PlanKind::kSelection) {
+          cur = static_cast<const SelectionPlan*>(cur)->Src().get();
+        } else if (cur->NodeKind() == PlanKind::kRelationRename) {
+          cur = static_cast<const RelationRenamePlan*>(cur)->GetSource().get();
         } else {
           break;
         }
       }
-      if (dynamic_cast<const FullScanPlan*>(cur) != nullptr ||
-          dynamic_cast<const IndexOnlyScanPlan*>(cur) != nullptr) {
+      if (cur != nullptr && (cur->NodeKind() == PlanKind::kFullScan ||
+                             cur->NodeKind() == PlanKind::kIndexOnlyScan)) {
         Executor scalar_exec = agg->EmitExecutor(ctx);
         out->source = std::make_shared<StreamingExecutorSource>(
             std::move(scalar_exec), agg->StrategyName());
@@ -2166,22 +2016,22 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
       // directly into a single `OocFusedHashProbeAggSink` stage when the child
       // (directly or through safe Rename/Filter/Project ops) is an eligible
       // equi-join `ProductPlan`.
-      if (::tinylamb::platform::GetEnv(
-              "TINYLAMB_DISABLE_FUSED_HASH_PROBE_AGG") == nullptr) {
+      if (!::tinylamb::platform::EnvTruthy(
+              "TINYLAMB_DISABLE_FUSED_HASH_PROBE_AGG")) {
         const PlanBase* cur = agg->Child().get();
         std::vector<std::shared_ptr<PipelineOperator>> rev_post_ops;
         bool chain_ok = true;
         while (cur != nullptr) {
-          if (const auto* rename =
-                  dynamic_cast<const RelationRenamePlan*>(cur)) {
+          if (cur->NodeKind() == PlanKind::kRelationRename) {
+            const auto* rename = static_cast<const RelationRenamePlan*>(cur);
             if (!rename->RelationName().empty() ||
                 !rename->PhysicalName().empty()) {
               rev_post_ops.push_back(std::make_shared<RenameOp>(
                   rename->PhysicalName(), rename->RelationName()));
             }
             cur = rename->GetSource().get();
-          } else if (const auto* sel =
-                         dynamic_cast<const SelectionPlan*>(cur)) {
+          } else if (cur->NodeKind() == PlanKind::kSelection) {
+            const auto* sel = static_cast<const SelectionPlan*>(cur);
             if (!sel->Predicate() ||
                 relational_detail::ContainsQuery(sel->Predicate())) {
               chain_ok = false;
@@ -2190,8 +2040,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
             rev_post_ops.push_back(std::make_shared<FilterOp>(
                 sel->Predicate(), sel->Src()->GetSchema()));
             cur = sel->Src().get();
-          } else if (const auto* proj =
-                         dynamic_cast<const ProjectionPlan*>(cur)) {
+          } else if (cur->NodeKind() == PlanKind::kProjection) {
+            const auto* proj = static_cast<const ProjectionPlan*>(cur);
             bool proj_ok = true;
             for (const NamedExpression& ne : proj->Columns()) {
               if (ne.expression &&
@@ -2211,8 +2061,10 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
             break;
           }
         }
-        const auto* prod =
-            chain_ok ? dynamic_cast<const ProductPlan*>(cur) : nullptr;
+        const auto* prod = (chain_ok && cur != nullptr &&
+                            cur->NodeKind() == PlanKind::kProduct)
+                               ? static_cast<const ProductPlan*>(cur)
+                               : nullptr;
         std::vector<slot_t> left_slots;
         std::vector<slot_t> right_slots;
         const bool eligible_kind =
@@ -2233,7 +2085,7 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
           const bool use_semi_reduction =
               prod->PrefersSemiReduction() &&
               (jk == JoinKind::kSemi || jk == JoinKind::kAnti);
-          const bool build_left = ShouldBuildLeftForHashJoin(*prod);
+          const bool build_left = prod->BuildLeft();
           const bool residual_ok =
               !prod->ResidualNote() ||
               !relational_detail::ContainsQuery(prod->ResidualNote());
@@ -2276,7 +2128,7 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
             auto join_ctx =
                 std::make_shared<OocHashJoinContext>(std::move(spec));
             join_ctx->build_source_weak = build_stream.source;
-            join_ctx->build_ops_explain = build_stream.operators;
+            join_ctx->SetBuildOpsExplain(build_stream.operators);
 
             auto build_sink = std::make_shared<OocHashBuildSink>(
                 join_ctx,
@@ -2290,6 +2142,14 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
                 .sink = std::move(build_sink),
                 .output_binding = nullptr,
             });
+            if (g_rpt_tracker != nullptr &&
+                !g_rpt_tracker->recording_transfer_scan) {
+              g_rpt_tracker->join_builds[prod] =
+                  RptLoweringTracker::JoinBuildRecord{
+                      .join_ctx = join_ctx,
+                      .build_stage_id = build_stage_id,
+              };
+            }
 
             LoweredStream probe_stream;
             RETURN_IF_FAIL(
@@ -2320,8 +2180,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
             for (size_t i = rev_post_ops.size(); i > 0; --i) {
               post_join_ops.push_back(std::move(rev_post_ops[i - 1]));
             }
-            if (::tinylamb::platform::GetEnv(
-                    "TINYLAMB_DISABLE_FUSED_FILTER_AGG") == nullptr &&
+            if (!::tinylamb::platform::EnvTruthy(
+                    "TINYLAMB_DISABLE_FUSED_FILTER_AGG") &&
                 !post_join_ops.empty()) {
               if (const auto* filter_op =
                       dynamic_cast<const FilterOp*>(post_join_ops.back().get());
@@ -2379,10 +2239,6 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
       }
 
       RETURN_IF_FAIL(LowerNode(agg->Child(), ctx, custom_hook, graph, out));
-      if (auto fused = TryFuseFilterProjectSum(*agg, out)) {
-        return BreakWithSink(graph, out, std::move(fused),
-                             "FusedFilterProjectSum", agg->GetSchema());
-      }
       if (auto fused_stage =
               TryFuseFilterStageAggregate(*agg, agg_owners, out)) {
         return BreakWithSink(graph, out, std::move(fused_stage),
@@ -2449,8 +2305,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
       if (agg->Having()) {
         sink->SetHavingPredicate(agg->Having());
       }
-      if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FUSED_FILTER_AGG") ==
-              nullptr &&
+      if (!::tinylamb::platform::EnvTruthy(
+              "TINYLAMB_DISABLE_FUSED_FILTER_AGG") &&
           !out->operators.empty()) {
         if (const auto* filter_op =
                 dynamic_cast<const FilterOp*>(out->operators.back().get());
@@ -2511,7 +2367,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
   // 11. Equi Hash Join (`ProductPlan` with non-empty join keys and non-lookup
   //     right plan). Cross/BNL are lowered to OOC sinks; lookup stays on its
   //     dedicated executor.
-  if (const auto* prod = dynamic_cast<const ProductPlan*>(base)) {
+  if (base->NodeKind() == PlanKind::kProduct) {
+    const auto* prod = static_cast<const ProductPlan*>(base);
     std::vector<slot_t> left_slots;
     std::vector<slot_t> right_slots;
     const bool is_equi_hash =
@@ -2545,7 +2402,7 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
         spec.residual_schema = spec.left_schema + spec.right_schema;
       }
 
-      spec.build_left = ShouldBuildLeftForHashJoin(*prod);
+      spec.build_left = prod->BuildLeft();
 
       const Plan& build_plan = spec.build_left ? prod->Left() : prod->Right();
       const Plan& probe_plan = spec.build_left ? prod->Right() : prod->Left();
@@ -2566,7 +2423,7 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
 
       auto join_ctx = std::make_shared<OocHashJoinContext>(std::move(spec));
       join_ctx->build_source_weak = build_stream.source;
-      join_ctx->build_ops_explain = build_stream.operators;
+      join_ctx->SetBuildOpsExplain(build_stream.operators);
 
       auto make_build_sink = [&]() {
         return std::make_shared<OocHashBuildSink>(
@@ -2609,7 +2466,7 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
 
       if (use_semi_reduction) {
         join_ctx->probe_source_weak = probe_stream.source;
-        join_ctx->probe_ops_explain = probe_stream.operators;
+        join_ctx->SetProbeOpsExplain(probe_stream.operators);
         const bool can_rescan_probe =
             probe_stream.source != nullptr && probe_stream.source->CanReset() &&
             AreOperatorsRescannable(probe_stream.operators);
@@ -2733,8 +2590,7 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
       cross_ctx->prefer_bnl = prod->PrefersBatchNestedLoop() ||
                               cross_ctx->residual != nullptr ||
                               cross_ctx->kind != JoinKind::kInner;
-      cross_ctx->right_source_explain = right_stream.source;
-      cross_ctx->right_ops_explain = right_stream.operators;
+      cross_ctx->SetRightExplain(right_stream.source, right_stream.operators);
 
       OocSetOpInputStream left_input{
           .source = std::move(left_stream.source),
@@ -2809,6 +2665,11 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
           auto lops = std::move(left_stream.operators);
           const Table* rtbl = prod->RightTable();
           const Index* ridx = prod->RightIndex();
+          const std::string right_table_name(rtbl->GetSchema().Name());
+          const std::string right_index_name =
+              ridx != nullptr ? ridx->sc_.name_ : std::string();
+          auto explain_lsrc = lsrc;
+          auto explain_lops = lops;
           out->source = std::make_shared<LazyAdaptedPipelineSource>(
               [lsrc = std::move(lsrc), lops = std::move(lops),
                lkeys = std::move(lkeys), rkeys = std::move(rkeys),
@@ -2866,7 +2727,27 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
                     *ridx, probe_right, range_pos, range_op, second_range_col,
                     second_op, std::move(guard)));
               },
-              "LookupJoin");
+              "LookupJoin",
+              [right_table_name, right_index_name,
+               explain_lsrc = std::move(explain_lsrc),
+               explain_lops = std::move(explain_lops)](std::ostream& os,
+                                                       int indent) {
+                const std::string pad(static_cast<size_t>(std::max(0, indent)),
+                                      ' ');
+                os << pad << "LookupJoin: right=" << right_table_name;
+                if (!right_index_name.empty()) {
+                  os << " index=" << right_index_name;
+                }
+                os << "\n";
+                int cur = indent + 2;
+                for (size_t i = explain_lops.size(); i > 0; --i) {
+                  explain_lops[i - 1]->DumpExplain(os, cur);
+                  cur += 2;
+                }
+                if (explain_lsrc != nullptr) {
+                  explain_lsrc->DumpExplain(os, cur);
+                }
+              });
           out->operators.clear();
           out->schema = prod->GetSchema();
           out->scan_origin.reset();
@@ -2919,7 +2800,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
   }
 
   // 12. Window functions (`WindowPlan`).
-  if (const auto* win = dynamic_cast<const WindowPlan*>(base)) {
+  if (base->NodeKind() == PlanKind::kWindow) {
+    const auto* win = static_cast<const WindowPlan*>(base);
     RETURN_IF_FAIL(LowerNode(win->GetSource(), ctx, custom_hook, graph, out));
     const bool preserve_order =
         !win->SpillCapable() && ChildHasAnyOrder(win->GetSource());
@@ -2944,7 +2826,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
   }
 
   // 13. IncrementalSort (`IncrementalSortPlan`).
-  if (const auto* inc = dynamic_cast<const IncrementalSortPlan*>(base)) {
+  if (base->NodeKind() == PlanKind::kIncrementalSort) {
+    const auto* inc = static_cast<const IncrementalSortPlan*>(base);
     RETURN_IF_FAIL(LowerNode(inc->Child(), ctx, custom_hook, graph, out));
     auto to_specs = [](const std::vector<SortKey>& keys) {
       std::vector<OocSortSink::KeySpec> specs;
@@ -2969,7 +2852,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
   }
 
   // 14. SetOperation (`SetOperationPlan`).
-  if (const auto* setop = dynamic_cast<const SetOperationPlan*>(base)) {
+  if (base->NodeKind() == PlanKind::kSetOperation) {
+    const auto* setop = static_cast<const SetOperationPlan*>(base);
     const auto& children = setop->Children();
     if (children.empty()) {
       out->source = std::make_shared<RowVectorSource>(std::vector<Row>{},
@@ -3042,7 +2926,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
 
   // 15. Multi-Index & Leaf Scans (`IndexSkipScanPlan`, `MinMaxIndexPlan`,
   //     `BitmapScanPlan`, `MultiIndexCoveringScanPlan`).
-  if (const auto* skip = dynamic_cast<const IndexSkipScanPlan*>(base)) {
+  if (base->NodeKind() == PlanKind::kIndexSkipScan) {
+    const auto* skip = static_cast<const IndexSkipScanPlan*>(base);
     RETURN_IF_FAIL(LowerNode(skip->GetSource(), ctx, custom_hook, graph, out));
     out->source = std::make_shared<IndexSkipScanSource>(
         std::move(out->source), std::move(out->operators), skip->GetSchema());
@@ -3052,7 +2937,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
     return Status::kSuccess;
   }
 
-  if (const auto* mm = dynamic_cast<const MinMaxIndexPlan*>(base)) {
+  if (base->NodeKind() == PlanKind::kMinMaxIndex) {
+    const auto* mm = static_cast<const MinMaxIndexPlan*>(base);
     RETURN_IF_FAIL(LowerNode(mm->Child(), ctx, custom_hook, graph, out));
     out->source = std::make_shared<MinMaxIndexSource>(
         std::move(out->source), std::move(out->operators), mm->GetSchema(),
@@ -3063,7 +2949,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
     return Status::kSuccess;
   }
 
-  if (const auto* bms = dynamic_cast<const BitmapScanPlan*>(base)) {
+  if (base->NodeKind() == PlanKind::kBitmapScan) {
+    const auto* bms = static_cast<const BitmapScanPlan*>(base);
     if (ContainsParameterSlot(bms->Where())) {
       Executor scan = std::make_shared<FullScan>(ctx.txn_, bms->GetTable());
       out->source = std::make_shared<StreamingExecutorSource>(std::move(scan),
@@ -3104,7 +2991,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
     return Status::kSuccess;
   }
 
-  if (const auto* mic = dynamic_cast<const MultiIndexCoveringScanPlan*>(base)) {
+  if (base->NodeKind() == PlanKind::kMultiIndexCoveringScan) {
+    const auto* mic = static_cast<const MultiIndexCoveringScanPlan*>(base);
     std::vector<BitmapIndexRange> raw_participants = mic->Ranges();
     bool force_fallback = false;
     if (ContainsParameterSlot(mic->Where())) {
@@ -3169,7 +3057,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
   }
 
   // 16. MergeJoin (`MergeJoinPlan`).
-  if (const auto* mj = dynamic_cast<const MergeJoinPlan*>(base)) {
+  if (base->NodeKind() == PlanKind::kMergeJoin) {
+    const auto* mj = static_cast<const MergeJoinPlan*>(base);
     std::vector<slot_t> lcols;
     std::vector<slot_t> rcols;
     if (ResolveKeyOffsets(mj->Left()->GetSchema(), mj->LeftKeys(), &lcols) &&
@@ -3200,7 +3089,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
   }
 
   // 17. BandJoin (`BandJoinPlan`).
-  if (const auto* bj = dynamic_cast<const BandJoinPlan*>(base)) {
+  if (base->NodeKind() == PlanKind::kBandJoin) {
+    const auto* bj = static_cast<const BandJoinPlan*>(base);
     std::vector<slot_t> lcols;
     std::vector<slot_t> rcols;
     if (ResolveKeyOffsets(bj->Left()->GetSchema(), bj->LeftKeys(), &lcols) &&
@@ -3231,7 +3121,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
   }
 
   // 18. RecursiveCTE (`RecursiveCtePlan`).
-  if (const auto* rec = dynamic_cast<const RecursiveCtePlan*>(base)) {
+  if (base->NodeKind() == PlanKind::kRecursiveCte) {
+    const auto* rec = static_cast<const RecursiveCtePlan*>(base);
     out->source = std::make_shared<OocRecursiveCteSource>(
         rec->CteName(), rec->Body(), rec->DepthSpec(), rec->GetSchema());
     out->operators.clear();
@@ -3241,7 +3132,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
   }
 
   // 19. Correlated Apply / Lateral Join (`ApplyPlan`).
-  if (const auto* app = dynamic_cast<const ApplyPlan*>(base)) {
+  if (base->NodeKind() == PlanKind::kApply) {
+    const auto* app = static_cast<const ApplyPlan*>(base);
     LoweredStream outer_stream;
     if (app->Child() != nullptr) {
       RETURN_IF_FAIL(
@@ -3281,7 +3173,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
 
   // 20. LateMaterializationJoin (`LateMaterializationJoinPlan`) and
   //     ZigZagJoin (`ZigZagJoinPlan`).
-  if (const auto* lm = dynamic_cast<const LateMaterializationJoinPlan*>(base)) {
+  if (base->NodeKind() == PlanKind::kLateMaterializationJoin) {
+    const auto* lm = static_cast<const LateMaterializationJoinPlan*>(base);
     const bool use_lookup =
         lm->RightTable() != nullptr &&
         (lm->Identity() == LateMaterializationIdentity::kRowId ||
@@ -3363,7 +3256,7 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
               cross_ctx->residual = pred;
               cross_ctx->residual_conjuncts = SplitConjuncts(pred);
               cross_ctx->prefer_bnl = true;
-              cross_ctx->right_source_explain = right_src;
+              cross_ctx->SetRightExplain(right_src, {});
               auto cross_src = std::make_shared<OocLazyCrossJoinSource>(
                   std::move(cross_ctx),
                   OocSetOpInputStream{
@@ -3449,7 +3342,7 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
       cross_ctx->residual = lm->Predicate();
       cross_ctx->residual_conjuncts = SplitConjuncts(lm->Predicate());
       cross_ctx->prefer_bnl = true;
-      cross_ctx->right_source_explain = rsrc;
+      cross_ctx->SetRightExplain(rsrc, {});
 
       out->source = std::make_shared<OocLazyCrossJoinSource>(
           std::move(cross_ctx),
@@ -3465,7 +3358,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
     }
   }
 
-  if (const auto* zz = dynamic_cast<const ZigZagJoinPlan*>(base)) {
+  if (base->NodeKind() == PlanKind::kZigZagJoin) {
+    const auto* zz = static_cast<const ZigZagJoinPlan*>(base);
     std::vector<slot_t> lcols;
     std::vector<slot_t> rcols;
     if (ResolveKeyOffsets(zz->Left()->GetSchema(), zz->LeftKeys(), &lcols) &&
@@ -3515,8 +3409,7 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
         cross_ctx->residual = zz->Predicate();
         cross_ctx->residual_conjuncts = SplitConjuncts(zz->Predicate());
         cross_ctx->prefer_bnl = true;
-        cross_ctx->right_source_explain = rstream.source;
-        cross_ctx->right_ops_explain = rstream.operators;
+        cross_ctx->SetRightExplain(rstream.source, rstream.operators);
 
         out->source = std::make_shared<OocLazyCrossJoinSource>(
             std::move(cross_ctx),
@@ -3534,7 +3427,131 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
     }
   }
 
-  // 21. Fallback: wrap unmigrated operators cleanly in `LegacySource`.
+  // 21. Sample (`SamplePlan`).
+  if (base->NodeKind() == PlanKind::kSample &&
+      static_cast<const SamplePlan*>(base)->Child() != nullptr) {
+    const auto* samp = static_cast<const SamplePlan*>(base);
+    LoweredStream child_stream;
+    RETURN_IF_FAIL(
+        LowerNode(samp->Child(), ctx, custom_hook, graph, &child_stream));
+    auto csrc = std::move(child_stream.source);
+    auto cops = std::move(child_stream.operators);
+    const Schema child_schema = samp->Child()->GetSchema();
+    const TableSampleSpec spec = samp->Spec();
+    const bool requires_grant = spec.method == TableSampleMethod::kReservoir;
+    std::string spec_desc;
+    {
+      std::ostringstream oss;
+      oss << "Sample: ";
+      spec.Dump(oss);
+      spec_desc = oss.str();
+    }
+    auto explain_csrc = csrc;
+    auto explain_cops = cops;
+    out->source = std::make_shared<LazyAdaptedPipelineSource>(
+        [csrc = std::move(csrc), cops = std::move(cops), child_schema,
+         spec](PipelineContext* pctx) -> StatusOr<Executor> {
+          if (pctx == nullptr || pctx->txn == nullptr) {
+            return StatusError(
+                StatusCode::kInvalidArgument,
+                "Sample pipeline source requires transaction context");
+          }
+          Executor child_exec = std::make_shared<PipelineStreamExecutor>(
+              pctx, csrc, cops, "PipelineSampleChild");
+          return Executor(std::make_shared<TableSampleExecutor>(
+              *pctx->txn, std::move(child_exec), child_schema, spec));
+        },
+        "TableSample",
+        [spec_desc = std::move(spec_desc),
+         explain_csrc = std::move(explain_csrc),
+         explain_cops = std::move(explain_cops)](std::ostream& os, int indent) {
+          const std::string pad(static_cast<size_t>(std::max(0, indent)), ' ');
+          os << pad << spec_desc << "\n";
+          int cur = indent + 2;
+          for (size_t i = explain_cops.size(); i > 0; --i) {
+            explain_cops[i - 1]->DumpExplain(os, cur);
+            cur += 2;
+          }
+          if (explain_csrc != nullptr) {
+            explain_csrc->DumpExplain(os, cur);
+          }
+        },
+        requires_grant);
+    out->operators.clear();
+    out->schema = samp->GetSchema();
+    out->scan_origin.reset();
+    return Status::kSuccess;
+  }
+
+  // 22. Unnest (`UnnestPlan`).
+  if (base->NodeKind() == PlanKind::kUnnest) {
+    const auto* unnest = static_cast<const UnnestPlan*>(base);
+    LoweredStream child_stream;
+    Schema child_schema;
+    if (unnest->Child() != nullptr) {
+      RETURN_IF_FAIL(
+          LowerNode(unnest->Child(), ctx, custom_hook, graph, &child_stream));
+      child_schema = unnest->Child()->GetSchema();
+    } else {
+      Executor single_row =
+          std::make_shared<ValuesExecutor>(std::vector<Row>{Row({})});
+      child_stream.source = std::make_shared<StreamingExecutorSource>(
+          std::move(single_row), "Values");
+      child_schema = Schema();
+    }
+    auto csrc = std::move(child_stream.source);
+    auto cops = std::move(child_stream.operators);
+    const Expression unnest_expr = unnest->UnnestExpr();
+    const std::string alias = unnest->Alias();
+    const std::string offset_alias = unnest->OffsetAlias();
+    const Schema unnest_section = unnest->UnnestSection();
+    std::string unnest_header =
+        "Unnest: " + (unnest_expr ? unnest_expr->ToString() : std::string());
+    if (!alias.empty()) {
+      unnest_header += " AS " + alias;
+    }
+    if (!offset_alias.empty()) {
+      unnest_header += " WITH OFFSET " + offset_alias;
+    }
+    auto explain_csrc = csrc;
+    auto explain_cops = cops;
+    out->source = std::make_shared<LazyAdaptedPipelineSource>(
+        [csrc = std::move(csrc), cops = std::move(cops), child_schema,
+         unnest_expr, alias, offset_alias,
+         unnest_section](PipelineContext* pctx) -> StatusOr<Executor> {
+          if (pctx == nullptr || pctx->txn == nullptr) {
+            return StatusError(
+                StatusCode::kInvalidArgument,
+                "Unnest pipeline source requires transaction context");
+          }
+          Executor child_exec = std::make_shared<PipelineStreamExecutor>(
+              pctx, csrc, cops, "PipelineUnnestChild");
+          return Executor(std::make_shared<UnnestExecutor>(
+              *pctx->txn, child_schema, std::move(child_exec), unnest_expr,
+              alias, offset_alias, /*left_outer=*/false, unnest_section));
+        },
+        "Unnest",
+        [unnest_header = std::move(unnest_header),
+         explain_csrc = std::move(explain_csrc),
+         explain_cops = std::move(explain_cops)](std::ostream& os, int indent) {
+          const std::string pad(static_cast<size_t>(std::max(0, indent)), ' ');
+          os << pad << unnest_header << "\n";
+          int cur = indent + 2;
+          for (size_t i = explain_cops.size(); i > 0; --i) {
+            explain_cops[i - 1]->DumpExplain(os, cur);
+            cur += 2;
+          }
+          if (explain_csrc != nullptr) {
+            explain_csrc->DumpExplain(os, cur);
+          }
+        });
+    out->operators.clear();
+    out->schema = unnest->GetSchema();
+    out->scan_origin.reset();
+    return Status::kSuccess;
+  }
+
+  // 23. Fallback: wrap unmigrated operators cleanly in `LegacySource`.
   Executor fallback = plan->EmitExecutor(ctx);
   out->source =
       std::make_shared<LegacySource>(std::move(fallback), plan->ToString());
@@ -3544,18 +3561,14 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
   return Status::kSuccess;
 }
 
-StatusOr<PipelineGraph> PipelineLowering::Lower(
-    const Plan& plan, TransactionContext& ctx,
-    const PipelineLoweringOptions& options) {
-  PipelineGraph graph;
-  graph.requested_dop = std::max<size_t>(1, options.requested_dop);
-  graph.capture_explain = options.capture_explain;
-  if (options.keep_plan_explain_text && plan != nullptr) {
-    std::ostringstream oss;
-    plan->Dump(oss, 0);
-    graph.plan_explain_text = oss.str();
+Status PipelineLowering::LowerRootStream(const Plan& plan,
+                                         TransactionContext& ctx,
+                                         const CustomPlanLowerer& custom_hook,
+                                         PipelineGraph* graph,
+                                         LoweredStream* out) {
+  if (graph == nullptr || out == nullptr) {
+    return Status::kInvalidArgument;
   }
-
   RptLoweringTracker rpt_tracker;
   struct StandaloneSinkRecord {
     std::shared_ptr<OocTransferFilterBuildSink> sink;
@@ -3564,16 +3577,14 @@ StatusOr<PipelineGraph> PipelineLowering::Lower(
   std::vector<StandaloneSinkRecord> standalone_sinks;
   RptTransferPlan rpt_plan;
   if (plan != nullptr &&
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RPT") == nullptr) {
+      !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_RPT")) {
     RptTransferOptions rpt_opts;
-    if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RPT_BACKWARD") !=
-        nullptr) {
+    if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_RPT_BACKWARD")) {
       rpt_opts.enable_backward = false;
     }
     rpt_plan = ExtractRptForwardPlan(plan, rpt_opts);
   }
 
-  LoweredStream stream;
   {
     ScopedRptTracker tracker_guard(rpt_plan.empty() ? nullptr : &rpt_tracker);
     for (const RptTransferEdge& edge : rpt_plan.edges) {
@@ -3585,9 +3596,8 @@ StatusOr<PipelineGraph> PipelineLowering::Lower(
       rpt_tracker.recording_transfer_scan = true;
       rpt_tracker.transfer_leaf_sources.clear();
       LoweredStream xfer_stream;
-      RETURN_IF_FAIL(LowerNode(edge.src_subtree, ctx,
-                               options.custom_plan_lowerer, &graph,
-                               &xfer_stream));
+      RETURN_IF_FAIL(
+          LowerNode(edge.src_subtree, ctx, custom_hook, graph, &xfer_stream));
       rpt_tracker.recording_transfer_scan = false;
       if (auto it = rpt_tracker.transfer_leaf_sources.find(edge.src_leaf);
           it != rpt_tracker.transfer_leaf_sources.end()) {
@@ -3605,8 +3615,8 @@ StatusOr<PipelineGraph> PipelineLowering::Lower(
               : "RptTransferBuild";
       auto sink = std::make_shared<OocTransferFilterBuildSink>(
           edge.src_key_slots, edge.dst_key_slots, edge.key_types, stage_label);
-      const size_t xfer_stage_id = graph.stages.size();
-      graph.stages.push_back(PipelineStage{
+      const size_t xfer_stage_id = graph->stages.size();
+      graph->stages.push_back(PipelineStage{
           .id = xfer_stage_id,
           .name = sink->Describe(),
           .source = std::move(xfer_stream.source),
@@ -3620,8 +3630,7 @@ StatusOr<PipelineGraph> PipelineLowering::Lower(
       });
     }
 
-    RETURN_IF_FAIL(
-        LowerNode(plan, ctx, options.custom_plan_lowerer, &graph, &stream));
+    RETURN_IF_FAIL(LowerNode(plan, ctx, custom_hook, graph, out));
   }
 
   for (const auto& rec : standalone_sinks) {
@@ -3708,6 +3717,62 @@ StatusOr<PipelineGraph> PipelineLowering::Lower(
       }
     }
   }
+  return Status::kSuccess;
+}
+
+void PipelineLowering::FinalizeGraphPasses(const Plan& plan,
+                                           PipelineGraph* graph,
+                                           size_t extra_est_bytes,
+                                           size_t min_grant_bytes,
+                                           bool force_blocking_grant) {
+  if (graph == nullptr) {
+    return;
+  }
+  FusePipelineStageOperators(graph);
+
+  const bool has_blocking_stage =
+      force_blocking_grant || graph->stages.size() > 1 ||
+      (!graph->stages.empty() && graph->stages.back().source != nullptr &&
+       graph->stages.back().source->RequiresBufferMemoryGrant());
+  if (has_blocking_stage) {
+    size_t raw_est =
+        SaturatingAdd(EstimatePlanMemoryBytes(plan), extra_est_bytes);
+    raw_est = std::max(raw_est, EstimateStreamMemoryBytes(plan));
+    if (raw_est == 0 && !IsKnownZeroRowPlan(plan)) {
+      raw_est = kUnknownCardinalityGrantFloor;
+    }
+    for (const PipelineStage& stage : graph->stages) {
+      if (const auto* sort =
+              dynamic_cast<const OocSortSink*>(stage.sink.get())) {
+        raw_est = std::max(raw_est, sort->PreferredColumnarGrantBytes());
+      }
+    }
+    graph->estimated_grant_bytes = PipelineGrantRequestBytes(raw_est);
+    graph->min_grant_bytes =
+        std::max<size_t>(size_t{64} << 10, min_grant_bytes);
+  } else {
+    // ADR 0004 item 3: sink-less streaming queries (e.g. point lookups) run
+    // without acquiring a query memory grant or waiting in the admission queue.
+    graph->estimated_grant_bytes = 0;
+    graph->min_grant_bytes = 0;
+  }
+}
+
+StatusOr<PipelineGraph> PipelineLowering::Lower(
+    const Plan& plan, TransactionContext& ctx,
+    const PipelineLoweringOptions& options) {
+  PipelineGraph graph;
+  graph.requested_dop = std::max<size_t>(1, options.requested_dop);
+  graph.capture_explain = options.capture_explain;
+  if (options.keep_plan_explain_text && plan != nullptr) {
+    std::ostringstream oss;
+    plan->Dump(oss, 0);
+    graph.plan_explain_text = oss.str();
+  }
+
+  LoweredStream stream;
+  RETURN_IF_FAIL(
+      LowerRootStream(plan, ctx, options.custom_plan_lowerer, &graph, &stream));
 
   if (options.apply_post_distinct &&
       (plan == nullptr || !plan->EnforcesDistinct())) {
@@ -3764,32 +3829,12 @@ StatusOr<PipelineGraph> PipelineLowering::Lower(
       .output_binding = nullptr,
   });
   graph.output_schema = std::move(stream.schema);
-  FusePipelineStageOperators(&graph);
-
-  const bool has_blocking_stage =
-      graph.stages.size() > 1 ||
-      (!graph.stages.empty() && graph.stages.back().source != nullptr &&
-       graph.stages.back().source->RequiresBufferMemoryGrant());
-  if (has_blocking_stage) {
-    size_t raw_est = EstimatePlanMemoryBytes(plan);
-    if (options.apply_post_distinct || !options.post_sort_keys.empty()) {
-      raw_est = SaturatingAdd(raw_est, EstimateStreamMemoryBytes(plan));
-    }
-    raw_est = std::max(raw_est, EstimateStreamMemoryBytes(plan));
-    for (const PipelineStage& stage : graph.stages) {
-      if (const auto* sort =
-              dynamic_cast<const OocSortSink*>(stage.sink.get())) {
-        raw_est = std::max(raw_est, sort->PreferredColumnarGrantBytes());
-      }
-    }
-    graph.estimated_grant_bytes = PipelineGrantRequestBytes(raw_est);
-    graph.min_grant_bytes = size_t{64} << 10;
-  } else {
-    // ADR 0004 item 3: sink-less streaming queries (e.g. point lookups) run
-    // without acquiring a query memory grant or waiting in the admission queue.
-    graph.estimated_grant_bytes = 0;
-    graph.min_grant_bytes = 0;
+  size_t extra_est_bytes = 0;
+  if (options.apply_post_distinct || !options.post_sort_keys.empty()) {
+    extra_est_bytes = EstimateStreamMemoryBytes(plan);
   }
+  FinalizeGraphPasses(plan, &graph, extra_est_bytes, size_t{64} << 10,
+                      /*force_blocking_grant=*/false);
   return graph;
 }
 

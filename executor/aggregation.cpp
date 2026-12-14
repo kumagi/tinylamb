@@ -174,6 +174,7 @@ bool AggregationExecutor::Execute(Row* dst) {
     int64_t total = 0;
     bool any = false;
     std::optional<Value> fallback_sum;
+    double fallback_comp = 0.0;
     while (child_->NextBatch(&input_batch_) != 0) {
       if (const Status ts = Transaction::CheckThreadStatementTimeout();
           ts != Status::kSuccess) {
@@ -268,6 +269,12 @@ bool AggregationExecutor::Execute(Row* dst) {
                  column.Type() == ValueType::kInt64 && !column.IsUnsigned() &&
                  !column.IsHeterogeneous()) {
         for (size_t row = 0; row < column.Size(); ++row) {
+          if ((row & 4095U) == 0) {
+            if (const Status ts = Transaction::CheckThreadStatementTimeout();
+                ts != Status::kSuccess) {
+              return FailWith(ts);
+            }
+          }
           if (column.IsNull(row)) {
             continue;
           }
@@ -284,6 +291,12 @@ bool AggregationExecutor::Execute(Row* dst) {
           fallback_sum = any ? Value(total) : Value();
         }
         for (size_t row = 0; row < column.Size(); ++row) {
+          if ((row & 4095U) == 0) {
+            if (const Status ts = Transaction::CheckThreadStatementTimeout();
+                ts != Status::kSuccess) {
+              return FailWith(ts);
+            }
+          }
           if (column.IsNull(row)) {
             continue;
           }
@@ -296,12 +309,13 @@ bool AggregationExecutor::Execute(Row* dst) {
             *fallback_sum = val;
           } else if (val.type == ValueType::kDouble &&
                      fallback_sum->type == ValueType::kDouble) {
-            StatusOr<double> next = relational_detail::CheckedDoubleSumAdd(
-                fallback_sum->value.double_value, val.value.double_value);
-            if (!next.HasValue()) {
-              return FailWith(next.GetStatus());
+            double running = fallback_sum->value.double_value;
+            if (const Status st = agg_detail::CheckedNeumaierSumAdd(
+                    running, fallback_comp, val.value.double_value);
+                st != Status::kSuccess) {
+              return FailWith(st);
             }
-            *fallback_sum = Value(next.Value());
+            *fallback_sum = Value(running);
           } else {
             StatusOr<Value> next =
                 fallback_sum->TryArithmetic(val, BinaryOperation::kAdd);
@@ -316,6 +330,16 @@ bool AggregationExecutor::Execute(Row* dst) {
     }
     if (FailWithChildOf(*child_)) {
       return false;
+    }
+    if (fallback_sum.has_value() && fallback_sum->type == ValueType::kDouble &&
+        !fallback_sum->IsNull()) {
+      const double raw = fallback_sum->value.double_value;
+      const double final_sum = agg_detail::NeumaierResult(raw, fallback_comp);
+      if (std::isfinite(raw) && std::isinf(final_sum)) {
+        return FailWith(StatusError(StatusCode::kIsInfinity,
+                                    "SUM overflow: result is infinite"));
+      }
+      *fallback_sum = Value(final_sum);
     }
     *dst = Row({fallback_sum.has_value() ? *fallback_sum
                                          : (any ? Value(total) : Value())});
@@ -412,7 +436,11 @@ StatusOr<bool> AggregationExecutor::TryFoldAffineSums(Row* dst) {
                               std::numeric_limits<int64_t>::max());
   std::vector<int64_t> maxima(columns.size(),
                               std::numeric_limits<int64_t>::min());
+  size_t block_iter = 0;
   for (const auto& block : store.blocks) {
+    if ((block_iter++ & 4095U) == 0) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    }
     for (size_t c = 0; c < columns.size(); ++c) {
       if (columns[c] >= block.columns.size()) {
         return false;
@@ -449,25 +477,29 @@ StatusOr<bool> AggregationExecutor::TryFoldAffineSums(Row* dst) {
   };
   const size_t workers = scan->WorkerCount();
   std::vector<Partial> partials(workers * columns.size());
-  ASSIGN_OR_RETURN(bool, consumed,
-                   scan->TryFoldLSTableBlocks(
-                       workers,
-                       [&](size_t worker, const LSTablePageBlock& block,
-                           const uint32_t* rows, size_t count) -> Status {
-                         for (size_t c = 0; c < columns.size(); ++c) {
-                           auto& state =
-                               partials[(worker * columns.size()) + c];
-                           const auto& column = block.columns[columns[c]];
-                           for (size_t i = 0; i < count; ++i) {
-                             const size_t row = rows == nullptr ? i : rows[i];
-                             if (!column.IsNull(row)) {
-                               state.sum += column.int_cells[row];
-                               ++state.count;
-                             }
-                           }
-                         }
-                         return Status::kSuccess;
-                       }));
+  ASSIGN_OR_RETURN(
+      bool, consumed,
+      scan->TryFoldLSTableBlocks(
+          workers,
+          [&](size_t worker, const LSTablePageBlock& block,
+              const uint32_t* rows, size_t count) -> Status {
+            size_t row_iter = 0;
+            for (size_t c = 0; c < columns.size(); ++c) {
+              auto& state = partials[(worker * columns.size()) + c];
+              const auto& column = block.columns[columns[c]];
+              for (size_t i = 0; i < count; ++i) {
+                if ((row_iter++ & 4095U) == 0) {
+                  RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+                }
+                const size_t row = rows == nullptr ? i : rows[i];
+                if (!column.IsNull(row)) {
+                  state.sum += column.int_cells[row];
+                  ++state.count;
+                }
+              }
+            }
+            return Status::kSuccess;
+          }));
   if (!consumed) {
     return false;
   }
@@ -540,16 +572,20 @@ StatusOr<bool> AggregationExecutor::TryFoldDistinctColumn(Row* dst) {
   if (code_equality && dictionary.code_counts.size() == domain + 1 &&
       domain <= static_cast<uint64_t>(INT64_MAX)) {
     int64_t distinct = 0;
-    ASSIGN_OR_RETURN(bool, summarized,
-                     scan->TryFoldLSTableStore([&](const LSTableStore&) {
-                       // Physical frequencies belong to this validated
-                       // snapshot. The final NULL slot never contributes to
-                       // COUNT DISTINCT.
-                       for (size_t code = 0; code < domain; ++code) {
-                         distinct += dictionary.code_counts[code] != 0;
-                       }
-                       return Status::kSuccess;
-                     }));
+    ASSIGN_OR_RETURN(
+        bool, summarized,
+        scan->TryFoldLSTableStore([&](const LSTableStore&) -> Status {
+          // Physical frequencies belong to this validated
+          // snapshot. The final NULL slot never contributes to
+          // COUNT DISTINCT.
+          for (size_t code = 0; code < domain; ++code) {
+            if ((code & 4095U) == 0) {
+              RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+            }
+            distinct += dictionary.code_counts[code] != 0;
+          }
+          return Status::kSuccess;
+        }));
     if (summarized) {
       *dst = Row({Value(distinct)});
       return true;
@@ -558,11 +594,13 @@ StatusOr<bool> AggregationExecutor::TryFoldDistinctColumn(Row* dst) {
   size_t bytes = 0;
   if (__builtin_mul_overflow(
           code_equality ? domain : static_cast<size_t>(store.total_rows),
-          size_t{96}, &bytes) ||
-      !QueryMemoryBudget::Global().CanReserve(bytes)) {
+          size_t{96}, &bytes)) {
     return false;
   }
-  QueryMemoryCharge charge(bytes);
+  QueryMemoryCharge charge;
+  if (!charge.TryAdd(bytes)) {
+    return false;
+  }
   // The immutable store owns all byte views until the fold completes. First
   // deduplicate physical strings cheaply, then canonicalize each unique value
   // once so INTERVAL-equivalent renderings retain Value's equality contract.
@@ -579,23 +617,29 @@ StatusOr<bool> AggregationExecutor::TryFoldDistinctColumn(Row* dst) {
   if (!seen_codes.empty()) {
     ASSIGN_OR_RETURN(
         bool, whole_store_consumed,
-        scan->TryFoldLSTableStore([&](const LSTableStore&) {
+        scan->TryFoldLSTableStore([&](const LSTableStore&) -> Status {
           // Codes are contiguous across physical pages. The
           // reserved NULL code is outside the dictionary domain;
           // no row materialization is needed.
           if (dictionary.packed_code_bits != 0) {
             const size_t rows = dictionary.DictionaryCodeCount();
             for (size_t row = 0; row < rows; ++row) {
+              if ((row & 4095U) == 0) {
+                RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+              }
               const uint32_t code = dictionary.DictionaryCodeAt(row);
               if (code < domain) {
                 seen_codes[code] = 1;
               }
             }
           } else {
-            const auto mark = [&]<typename Code>() {
+            const auto mark = [&]<typename Code>() -> Status {
               const auto codes = dictionary.WideCodes();
               const size_t rows = codes.size() / sizeof(Code);
               for (size_t row = 0; row < rows; ++row) {
+                if ((row & 4095U) == 0) {
+                  RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+                }
                 Code code = 0;
                 std::memcpy(&code, codes.data() + (row * sizeof(Code)),
                             sizeof(Code));
@@ -603,11 +647,12 @@ StatusOr<bool> AggregationExecutor::TryFoldDistinctColumn(Row* dst) {
                   seen_codes[code] = 1;
                 }
               }
+              return Status::kSuccess;
             };
             if (dictionary.wide_code_bytes == 2) {
-              mark.template operator()<uint16_t>();
+              RETURN_IF_FAIL(mark.template operator()<uint16_t>());
             } else {
-              mark.template operator()<uint32_t>();
+              RETURN_IF_FAIL(mark.template operator()<uint32_t>());
             }
           }
           return Status::kSuccess;
@@ -617,27 +662,32 @@ StatusOr<bool> AggregationExecutor::TryFoldDistinctColumn(Row* dst) {
   if (!consumed) {
     ASSIGN_OR_RETURN(
         bool, blocks_consumed,
-        scan->TryFoldLSTableBlocks(1, [&](size_t, const LSTablePageBlock& block,
-                                          const uint32_t* rows, size_t count) {
-          const auto& data = block.columns[column];
-          for (size_t i = 0; i < count; ++i) {
-            const size_t row = rows == nullptr ? i : rows[i];
-            if (data.IsNull(row)) {
-              continue;
-            }
-            if (!seen_codes.empty()) {
-              const uint32_t code = data.DictionaryCodeAt(row);
-              if (code < seen_codes.size()) {
-                seen_codes[code] = 1;
+        scan->TryFoldLSTableBlocks(
+            1,
+            [&](size_t, const LSTablePageBlock& block, const uint32_t* rows,
+                size_t count) -> Status {
+              const auto& data = block.columns[column];
+              for (size_t i = 0; i < count; ++i) {
+                if ((i & 4095U) == 0) {
+                  RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+                }
+                const size_t row = rows == nullptr ? i : rows[i];
+                if (data.IsNull(row)) {
+                  continue;
+                }
+                if (!seen_codes.empty()) {
+                  const uint32_t code = data.DictionaryCodeAt(row);
+                  if (code < seen_codes.size()) {
+                    seen_codes[code] = 1;
+                  }
+                } else if (type == ValueType::kVarChar) {
+                  strings.insert(data.VarcharAt(row));
+                } else {
+                  integers.Insert(data.int_cells[row]);
+                }
               }
-            } else if (type == ValueType::kVarChar) {
-              strings.insert(data.VarcharAt(row));
-            } else {
-              integers.Insert(data.int_cells[row]);
-            }
-          }
-          return Status::kSuccess;
-        }));
+              return Status::kSuccess;
+            }));
     consumed = blocks_consumed;
   }
   if (!consumed) {
@@ -649,13 +699,20 @@ StatusOr<bool> AggregationExecutor::TryFoldDistinctColumn(Row* dst) {
     count = static_cast<size_t>(std::ranges::count(seen_codes, uint8_t{1}));
   } else if (type == ValueType::kVarChar) {
     for (size_t code = 0; code < seen_codes.size(); ++code) {
+      if ((code & 4095U) == 0) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       if (seen_codes[code] != 0) {
         strings.insert(dictionary.StringEntryAt(code));
       }
     }
     std::unordered_set<Value> canonical;
     canonical.reserve(strings.size());
+    size_t str_iter = 0;
     for (const auto value : strings) {
+      if ((str_iter++ & 4095U) == 0) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       canonical.emplace(std::string(value));
     }
     count = canonical.size();
@@ -708,8 +765,10 @@ StatusOr<bool> AggregationExecutor::TryFoldDateExtrema(Row* dst) {
   ASSIGN_OR_RETURN(
       bool, consumed,
       scan->TryFoldLSTableBlocks(
-          workers, [&](size_t worker, const LSTablePageBlock& block,
-                       const uint32_t* rows, size_t count) {
+          workers,
+          [&](size_t worker, const LSTablePageBlock& block,
+              const uint32_t* rows, size_t count) -> Status {
+            RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
             for (size_t c = 0; c < columns.size(); ++c) {
               const auto& data = block.columns[columns[c]];
               auto& value = values[worker][c];
@@ -718,6 +777,9 @@ StatusOr<bool> AggregationExecutor::TryFoldDateExtrema(Row* dst) {
                        minimum[c]);
               } else {
                 for (size_t i = 0; i < count; ++i) {
+                  if (i > 0 && (i & 4095U) == 0) {
+                    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+                  }
                   const size_t row = rows == nullptr ? i : rows[i];
                   if (!data.IsNull(row)) {
                     update(value, data.int_cells[row], minimum[c]);
@@ -804,7 +866,11 @@ StatusOr<bool> AggregationExecutor::TryFoldScan(Row* dst) {
             int64_t global_max = std::numeric_limits<int64_t>::min();
             bool valid_bounds = true;
             bool any_non_null = false;
+            size_t blk_iter = 0;
             for (const LSTablePageBlock& blk : store->blocks) {
+              if ((blk_iter++ & 4095U) == 0) {
+                RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+              }
               if (blk.row_count == 0) {
                 continue;
               }
@@ -854,29 +920,35 @@ StatusOr<bool> AggregationExecutor::TryFoldScan(Row* dst) {
                           uint8_t* __restrict seen = worker_seen[w].data();
                           const int64_t* __restrict cells =
                               col.int_cells.data();
-                          if (rows == nullptr && !col.has_null) {
-                            for (size_t r = 0; r < count; ++r) {
-                              seen[static_cast<size_t>(cells[r] - global_min)] =
-                                  1;
-                            }
-                          } else if (rows == nullptr) {
-                            for (size_t r = 0; r < count; ++r) {
-                              if (!col.IsNull(r)) {
+                          for (size_t base = 0; base < count; base += 4096) {
+                            RETURN_IF_FAIL(
+                                Transaction::CheckThreadStatementTimeout());
+                            const size_t end =
+                                std::min(count, base + size_t{4096});
+                            if (rows == nullptr && !col.has_null) {
+                              for (size_t r = base; r < end; ++r) {
                                 seen[static_cast<size_t>(cells[r] -
                                                          global_min)] = 1;
                               }
-                            }
-                          } else if (!col.has_null) {
-                            for (size_t i = 0; i < count; ++i) {
-                              seen[static_cast<size_t>(cells[rows[i]] -
-                                                       global_min)] = 1;
-                            }
-                          } else {
-                            for (size_t i = 0; i < count; ++i) {
-                              const uint32_t r = rows[i];
-                              if (!col.IsNull(r)) {
-                                seen[static_cast<size_t>(cells[r] -
+                            } else if (rows == nullptr) {
+                              for (size_t r = base; r < end; ++r) {
+                                if (!col.IsNull(r)) {
+                                  seen[static_cast<size_t>(cells[r] -
+                                                           global_min)] = 1;
+                                }
+                              }
+                            } else if (!col.has_null) {
+                              for (size_t i = base; i < end; ++i) {
+                                seen[static_cast<size_t>(cells[rows[i]] -
                                                          global_min)] = 1;
+                              }
+                            } else {
+                              for (size_t i = base; i < end; ++i) {
+                                const uint32_t r = rows[i];
+                                if (!col.IsNull(r)) {
+                                  seen[static_cast<size_t>(cells[r] -
+                                                           global_min)] = 1;
+                                }
                               }
                             }
                           }
@@ -887,11 +959,19 @@ StatusOr<bool> AggregationExecutor::TryFoldScan(Row* dst) {
                   for (size_t w = 1; w < workers; ++w) {
                     const uint8_t* __restrict src = worker_seen[w].data();
                     for (size_t k = 0; k < span; ++k) {
+                      if ((k & 4095U) == 0) {
+                        RETURN_IF_FAIL(
+                            Transaction::CheckThreadStatementTimeout());
+                      }
                       merged[k] |= src[k];
                     }
                   }
                   int64_t distinct_count = 0;
                   for (size_t k = 0; k < span; ++k) {
+                    if ((k & 4095U) == 0) {
+                      RETURN_IF_FAIL(
+                          Transaction::CheckThreadStatementTimeout());
+                    }
                     distinct_count += merged[k];
                   }
                   *dst = Row({Value(distinct_count)});
@@ -969,13 +1049,14 @@ StatusOr<bool> AggregationExecutor::TryFoldScan(Row* dst) {
     return false;
   }
   const size_t bytes = states_bytes + (worker_count * batch_bytes);
-  if (!QueryMemoryBudget::Global().CanReserve(bytes)) {
+  QueryMemoryCharge charge;
+  if (!charge.TryAdd(bytes)) {
     return false;
   }
-  QueryMemoryCharge charge(bytes);
   std::vector<Partial> partials(morsel_count * width);
   const auto consume = [&](size_t morsel,
                            const TypedCellBatch& batch) -> Status {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     for (size_t i = 0; i < width; ++i) {
       const AggregateInput& input = inputs_[i];
       Partial& partial = partials[(morsel * width) + i];
@@ -992,6 +1073,9 @@ StatusOr<bool> AggregationExecutor::TryFoldScan(Row* dst) {
       const auto type =
           aggregates_[i].expression->AsAggregateExpression().GetType();
       for (size_t row = 0; row < batch.rows; ++row) {
+        if (row > 0 && (row & 4095U) == 0) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        }
         const size_t cell = (row * batch.stride) + input.column;
         if (batch.nulls[cell]) {
           continue;
@@ -1016,6 +1100,7 @@ StatusOr<bool> AggregationExecutor::TryFoldScan(Row* dst) {
     const auto consume_lstable = [&](size_t worker, const LSTablePageBlock& blk,
                                      const uint32_t* rows,
                                      size_t count) -> Status {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
       for (size_t i = 0; i < width; ++i) {
         const AggregateInput& input = inputs_[i];
         Partial& partial = partials[(worker * width) + i];
@@ -1038,11 +1123,20 @@ StatusOr<bool> AggregationExecutor::TryFoldScan(Row* dst) {
           const int64_t* __restrict cells = col.int_cells.data();
           int64_t blk_sum = 0;
           if (rows == nullptr) {
-            for (size_t r = 0; r < count; ++r) {
-              blk_sum += cells[r];
+            for (size_t base = 0; base < count; base += 4096) {
+              if (base > 0) {
+                RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+              }
+              const size_t end = std::min(count, base + size_t{4096});
+              for (size_t r = base; r < end; ++r) {
+                blk_sum += cells[r];
+              }
             }
           } else {
             for (size_t idx = 0; idx < count; ++idx) {
+              if (idx > 0 && (idx & 4095U) == 0) {
+                RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+              }
               blk_sum += cells[rows[idx]];
             }
           }
@@ -1065,6 +1159,9 @@ StatusOr<bool> AggregationExecutor::TryFoldScan(Row* dst) {
           }
         }
         for (size_t idx = 0; idx < count; ++idx) {
+          if (idx > 0 && (idx & 4095U) == 0) {
+            RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+          }
           const uint32_t r = rows ? rows[idx] : static_cast<uint32_t>(idx);
           if (col.IsNull(r)) {
             continue;
@@ -1118,6 +1215,9 @@ StatusOr<bool> AggregationExecutor::TryFoldScan(Row* dst) {
     int64_t min = std::numeric_limits<int64_t>::max();
     int64_t max = std::numeric_limits<int64_t>::min();
     for (size_t m = 0; m < morsel_count; ++m) {
+      if ((m & 4095U) == 0) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       const Partial& partial = partials[(m * width) + i];
       if (type == AggregationType::kSum &&
           (total + partial.low < std::numeric_limits<int64_t>::min() ||
@@ -1186,6 +1286,7 @@ bool IsTypedAggregate(AggregationType type) {
 
 bool AggregationExecutor::AccumulateTypedBatch(std::vector<Value>* results,
                                                std::vector<int64_t>* counts,
+                                               AggCompensatedState* comp_state,
                                                const DataChunk& chunk) const {
   if (!all_typed_) {
     return false;
@@ -1267,30 +1368,57 @@ bool AggregationExecutor::AccumulateTypedBatch(std::vector<Value>* results,
               (*results)[i] = Value(acc.MoveValue());
             }
           } else {
-            // Fold the constant once per row exactly like the generic
-            // path: a bulk rows*constant multiply rounds differently and
-            // diverges from the row-order reference by ulps.
+            // Fold the constant once per row with Neumaier compensation.
             const double c = constant.value.double_value;
-            for (size_t r = 0; r < rows; ++r) {
-              if ((*results)[i].IsNull()) {
-                // The first contributing row assigns the constant outright
-                // (no relational_detail::CheckedDoubleSumAdd, matching the
-                // generic path).
-                (*results)[i] = Value(c);
-              } else {
-                StatusOr<double> next = relational_detail::CheckedDoubleSumAdd(
-                    (*results)[i].value.double_value, c);
-                if (!next.HasValue()) {
-                  return FailWith(next.GetStatus());
+            double running =
+                (*results)[i].IsNull() ? 0.0 : (*results)[i].value.double_value;
+            double& comp = comp_state->dbl_comp[i];
+            size_t start_r = 0;
+            if ((*results)[i].IsNull() && rows > 0) {
+              running = c;
+              comp = 0.0;
+              start_r = 1;
+            }
+            for (size_t r = start_r; r < rows; ++r) {
+              if ((r & 4095U) == 0) {
+                if (const Status ts =
+                        Transaction::CheckThreadStatementTimeout();
+                    ts != Status::kSuccess) {
+                  return FailWith(ts);
                 }
-                (*results)[i] = Value(next.Value());
               }
+              if (const Status st =
+                      agg_detail::CheckedNeumaierSumAdd(running, comp, c);
+                  st != Status::kSuccess) {
+                return FailWith(st);
+              }
+            }
+            if (rows > 0) {
+              (*results)[i] = Value(running);
             }
           }
           break;
         case AggregationType::kAvg: {
-          // Same row-order folding for AVG: the generic path adds the
-          // constant once per row with a plain += (no overflow check).
+          if (constant.type == ValueType::kInt64 &&
+              comp_state->avg_all_int[i]) {
+            const platform::Int128 per_row =
+                constant.IsUnsigned()
+                    ? static_cast<platform::Int128>(
+                          static_cast<uint64_t>(constant.value.int_value))
+                    : static_cast<platform::Int128>(constant.value.int_value);
+            comp_state->avg_int128[i] +=
+                per_row * static_cast<platform::Int128>(rows);
+            (*counts)[i] += static_cast<int64_t>(rows);
+            break;
+          }
+          if (comp_state->avg_all_int[i]) {
+            if ((*counts)[i] > 0) {
+              agg_detail::FlushInt128ToDoubleComp(
+                  comp_state->avg_int128[i], (*results)[i].value.double_value,
+                  comp_state->dbl_comp[i]);
+            }
+            comp_state->avg_all_int[i] = false;
+          }
           const double c =
               constant.type == ValueType::kInt64
                   ? (constant.IsUnsigned()
@@ -1299,7 +1427,14 @@ bool AggregationExecutor::AccumulateTypedBatch(std::vector<Value>* results,
                          : static_cast<double>(constant.value.int_value))
                   : constant.value.double_value;
           for (size_t r = 0; r < rows; ++r) {
-            (*results)[i].value.double_value += c;
+            if ((r & 4095U) == 0) {
+              if (const Status ts = Transaction::CheckThreadStatementTimeout();
+                  ts != Status::kSuccess) {
+                return FailWith(ts);
+              }
+            }
+            agg_detail::NeumaierAdd((*results)[i].value.double_value,
+                                    comp_state->dbl_comp[i], c);
           }
           (*counts)[i] += static_cast<int64_t>(rows);
           break;
@@ -1397,6 +1532,12 @@ bool AggregationExecutor::AccumulateTypedBatch(std::vector<Value>* results,
       case AggregationType::kCount: {
         int64_t non_null = 0;
         for (size_t row = 0; row < rows; ++row) {
+          if ((row & 4095U) == 0) {
+            if (const Status ts = Transaction::CheckThreadStatementTimeout();
+                ts != Status::kSuccess) {
+              return FailWith(ts);
+            }
+          }
           if (!column.IsNull(row)) {
             ++non_null;
           }
@@ -1419,6 +1560,13 @@ bool AggregationExecutor::AccumulateTypedBatch(std::vector<Value>* results,
                 total.IsNull() ? 0
                                : static_cast<uint64_t>(total.value.int_value);
             for (size_t row = 0; row < rows; ++row) {
+              if ((row & 4095U) == 0) {
+                if (const Status ts =
+                        Transaction::CheckThreadStatementTimeout();
+                    ts != Status::kSuccess) {
+                  return FailWith(ts);
+                }
+              }
               if (column.IsNull(row)) {
                 continue;
               }
@@ -1436,6 +1584,13 @@ bool AggregationExecutor::AccumulateTypedBatch(std::vector<Value>* results,
           } else {
             int64_t running = total.IsNull() ? 0 : total.value.int_value;
             for (size_t row = 0; row < rows; ++row) {
+              if ((row & 4095U) == 0) {
+                if (const Status ts =
+                        Transaction::CheckThreadStatementTimeout();
+                    ts != Status::kSuccess) {
+                  return FailWith(ts);
+                }
+              }
               if (column.IsNull(row)) {
                 continue;
               }
@@ -1452,16 +1607,26 @@ bool AggregationExecutor::AccumulateTypedBatch(std::vector<Value>* results,
           }
         } else {
           double running = total.IsNull() ? 0.0 : total.value.double_value;
+          double& comp = comp_state->dbl_comp[i];
+          const bool was_null = total.IsNull();
           for (size_t row = 0; row < rows; ++row) {
+            if ((row & 4095U) == 0) {
+              if (const Status ts = Transaction::CheckThreadStatementTimeout();
+                  ts != Status::kSuccess) {
+                return FailWith(ts);
+              }
+            }
             if (column.IsNull(row)) {
               continue;
             }
-            StatusOr<double> next =
-                relational_detail::CheckedDoubleSumAdd(running, doubles[row]);
-            if (!next.HasValue()) {
-              return FailWith(next.GetStatus());
+            if (was_null && !any) {
+              running = doubles[row];
+              comp = 0.0;
+            } else if (const Status st = agg_detail::CheckedNeumaierSumAdd(
+                           running, comp, doubles[row]);
+                       st != Status::kSuccess) {
+              return FailWith(st);
             }
-            running = next.Value();
             any = true;
           }
           if (any) {
@@ -1471,16 +1636,53 @@ bool AggregationExecutor::AccumulateTypedBatch(std::vector<Value>* results,
         break;
       }
       case AggregationType::kAvg: {
+        if (is_int && comp_state->avg_all_int[i]) {
+          platform::Int128& sum128 = comp_state->avg_int128[i];
+          for (size_t row = 0; row < rows; ++row) {
+            if ((row & 4095U) == 0) {
+              if (const Status ts = Transaction::CheckThreadStatementTimeout();
+                  ts != Status::kSuccess) {
+                return FailWith(ts);
+              }
+            }
+            if (column.IsNull(row)) {
+              continue;
+            }
+            sum128 += column.IsUnsigned()
+                          ? static_cast<platform::Int128>(
+                                static_cast<uint64_t>(integers[row]))
+                          : static_cast<platform::Int128>(integers[row]);
+            ++(*counts)[i];
+          }
+          break;
+        }
+        if (comp_state->avg_all_int[i]) {
+          if ((*counts)[i] > 0) {
+            agg_detail::FlushInt128ToDoubleComp(
+                comp_state->avg_int128[i], (*results)[i].value.double_value,
+                comp_state->dbl_comp[i]);
+          }
+          comp_state->avg_all_int[i] = false;
+        }
         double& total = (*results)[i].value.double_value;
+        double& comp = comp_state->dbl_comp[i];
         for (size_t row = 0; row < rows; ++row) {
+          if ((row & 4095U) == 0) {
+            if (const Status ts = Transaction::CheckThreadStatementTimeout();
+                ts != Status::kSuccess) {
+              return FailWith(ts);
+            }
+          }
           if (column.IsNull(row)) {
             continue;
           }
-          total += is_int ? (column.IsUnsigned()
-                                 ? static_cast<double>(
-                                       static_cast<uint64_t>(integers[row]))
-                                 : static_cast<double>(integers[row]))
-                          : doubles[row];
+          agg_detail::NeumaierAdd(
+              total, comp,
+              is_int ? (column.IsUnsigned()
+                            ? static_cast<double>(
+                                  static_cast<uint64_t>(integers[row]))
+                            : static_cast<double>(integers[row]))
+                     : doubles[row]);
           ++(*counts)[i];
         }
         break;
@@ -1488,6 +1690,12 @@ bool AggregationExecutor::AccumulateTypedBatch(std::vector<Value>* results,
       case AggregationType::kMin: {
         Value& best = (*results)[i];
         for (size_t row = 0; row < rows; ++row) {
+          if ((row & 4095U) == 0) {
+            if (const Status ts = Transaction::CheckThreadStatementTimeout();
+                ts != Status::kSuccess) {
+              return FailWith(ts);
+            }
+          }
           if (column.IsNull(row)) {
             continue;
           }
@@ -1523,6 +1731,12 @@ bool AggregationExecutor::AccumulateTypedBatch(std::vector<Value>* results,
       case AggregationType::kMax: {
         Value& best = (*results)[i];
         for (size_t row = 0; row < rows; ++row) {
+          if ((row & 4095U) == 0) {
+            if (const Status ts = Transaction::CheckThreadStatementTimeout();
+                ts != Status::kSuccess) {
+              return FailWith(ts);
+            }
+          }
           if (column.IsNull(row)) {
             continue;
           }
@@ -1636,26 +1850,14 @@ bool AggregationExecutor::NextGeneric(Row* dst) {
   std::vector<Value> results;
   results.resize(aggregates_.size());
   std::vector<int64_t> counts(aggregates_.size(), 0);
+  AggCompensatedState comp{
+      std::vector<double>(aggregates_.size(), 0.0),
+      std::vector<platform::Int128>(aggregates_.size(), 0),
+      std::vector<bool>(aggregates_.size(), true),
+  };
   std::vector<relational_detail::DistinctValueSet> distinct_values(
       aggregates_.size());
-  // Every retained distinct value holds a forced global-budget reservation;
-  // without releasing them when this aggregation ends, the process-wide
-  // budget would ratchet up forever and eventually force everything to spill.
-  size_t distinct_charged_bytes = 0;
-  struct DistinctChargeRelease {
-    size_t* bytes;
-    explicit DistinctChargeRelease(size_t* charged_bytes)
-        : bytes(charged_bytes) {}
-    DistinctChargeRelease(const DistinctChargeRelease&) = delete;
-    DistinctChargeRelease& operator=(const DistinctChargeRelease&) = delete;
-    DistinctChargeRelease(DistinctChargeRelease&&) = delete;
-    DistinctChargeRelease& operator=(DistinctChargeRelease&&) = delete;
-    ~DistinctChargeRelease() {
-      if (*bytes != 0) {
-        QueryMemoryBudget::Global().Release(*bytes);
-      }
-    }
-  } distinct_charge_release{&distinct_charged_bytes};
+  QueryMemoryCharge distinct_charge;
   // General accumulators for aggregate kinds the typed switches do not
   // model (kept in aggregate order).
   std::vector<std::unique_ptr<relational_detail::AggregateAccumulator>>
@@ -1667,8 +1869,8 @@ bool AggregationExecutor::NextGeneric(Row* dst) {
     // SUM/AVG in the generic accumulator.  Otherwise the inline typed switch
     // silently treats a UINT64 bit pattern as signed INT64 and can miss the
     // required overflow error.
-    if (IsTypedAggregate(agg.GetType()) &&
-        inputs_[i].kind != AggregateInputKind::kGeneric) {
+    if (IsTypedAggregate(agg.GetType()) && !agg.NeedsGroupContext() &&
+        (inputs_[i].kind != AggregateInputKind::kGeneric || agg.Distinct())) {
       continue;
     }
     accumulators[i] = std::make_unique<relational_detail::AggregateAccumulator>(
@@ -1698,13 +1900,22 @@ bool AggregationExecutor::NextGeneric(Row* dst) {
         break;
     }
   }
-  while (child_->NextBatch(&input_batch_) != 0) {
+  while (true) {
+    bool has_batch = false;
+    try {
+      has_batch = (child_->NextBatch(&input_batch_) != 0);
+    } catch (const std::exception& err) {
+      return FailWith(StatusError(StatusCode::kInvalidArgument, err.what()));
+    }
+    if (!has_batch) {
+      break;
+    }
     if (const Status ts = Transaction::CheckThreadStatementTimeout();
         ts != Status::kSuccess) {
       return FailWith(ts);
     }
     input_rows_ += input_batch_.Size();
-    if (AccumulateTypedBatch(&results, &counts, input_batch_)) {
+    if (AccumulateTypedBatch(&results, &counts, &comp, input_batch_)) {
       continue;
     }
     if (GetStatus() != Status::kSuccess) {
@@ -1731,6 +1942,12 @@ bool AggregationExecutor::NextGeneric(Row* dst) {
       return v.MoveValue();
     };
     for (size_t row_index = 0; row_index < input_batch_.Size(); ++row_index) {
+      if ((row_index & 4095U) == 0) {
+        if (const Status ts = Transaction::CheckThreadStatementTimeout();
+            ts != Status::kSuccess) {
+          return FailWith(ts);
+        }
+      }
       std::optional<Row> materialized;
       auto materialize = [&]() -> const Row& {
         if (!materialized) {
@@ -1800,9 +2017,14 @@ bool AggregationExecutor::NextGeneric(Row* dst) {
               input.trailing_values.push_back(std::move(*trail));
             }
           }
-          if (Status st = accumulators[i]->Add(std::move(input));
-              st != Status::kSuccess) {
-            return FailWith(st);
+          try {
+            if (Status st = accumulators[i]->Add(std::move(input));
+                st != Status::kSuccess) {
+              return FailWith(st);
+            }
+          } catch (const std::exception& err) {
+            return FailWith(
+                StatusError(StatusCode::kInvalidArgument, err.what()));
           }
           continue;
         }
@@ -1822,7 +2044,8 @@ bool AggregationExecutor::NextGeneric(Row* dst) {
         } else if (agg.Child()->Type() == TypeTag::kColumnValue) {
           // T3950: precomputed slot instead of a per-row name scan.
           const int offset = inputs_[i].generic_column;
-          if (offset >= 0) {
+          if (offset >= 0 &&
+              static_cast<size_t>(offset) < input_batch_.ColumnCount()) {
             val = input_batch_.ColumnAt(static_cast<size_t>(offset))
                       .ValueAt(row_index);
           } else {
@@ -1843,16 +2066,19 @@ bool AggregationExecutor::NextGeneric(Row* dst) {
           continue;
         }
         if (agg.Distinct()) {
-          const size_t bytes = EstimateValueBytes(val);
-          QueryMemoryBudget::Global().ReserveForced(bytes);
-          QueryMemoryCharge reservation(QueryMemoryCharge::kAlreadyReserved{},
-                                        bytes);
-          if (!distinct_values[i]
-                   .insert(relational_detail::CanonicalDistinctValue(val))
-                   .second) {
+          Value canonical = agg_detail::CanonicalizeDistinctDeep(val);
+          const auto [it, inserted] =
+              distinct_values[i].insert(std::move(canonical));
+          if (!inserted) {
             continue;
           }
-          distinct_charged_bytes += reservation.DetachBytes();
+          const size_t bytes = EstimateValueBytes(*it);
+          if (!distinct_charge.TryAdd(bytes)) {
+            distinct_values[i].erase(it);
+            return FailWith(StatusError(
+                StatusCode::kMemoryLimitExceeded,
+                "aggregation distinct values exceed query memory budget"));
+          }
         }
         switch (agg.GetType()) {
           case AggregationType::kSum:
@@ -1875,14 +2101,16 @@ bool AggregationExecutor::NextGeneric(Row* dst) {
           case AggregationType::kSum:
             if (results[i].IsNull()) {
               results[i] = val;
+              comp.dbl_comp[i] = 0.0;
             } else if (val.type == ValueType::kDouble &&
                        results[i].type == ValueType::kDouble) {
-              StatusOr<double> next = relational_detail::CheckedDoubleSumAdd(
-                  results[i].value.double_value, val.value.double_value);
-              if (!next.HasValue()) {
-                return FailWith(next.GetStatus());
+              double running = results[i].value.double_value;
+              if (const Status st = agg_detail::CheckedNeumaierSumAdd(
+                      running, comp.dbl_comp[i], val.value.double_value);
+                  st != Status::kSuccess) {
+                return FailWith(st);
               }
-              results[i] = Value(next.Value());
+              results[i] = Value(running);
             } else if ((val.type == ValueType::kNumeric ||
                         results[i].type == ValueType::kNumeric) &&
                        val.type != ValueType::kDouble &&
@@ -1925,6 +2153,26 @@ bool AggregationExecutor::NextGeneric(Row* dst) {
             if (val.type == ValueType::kNumeric) {
               if (counts[i] == 0) {
                 results[i] = val;
+                comp.avg_all_int[i] = false;
+              } else if (comp.avg_all_int[i]) {
+                StatusOr<Numeric128> prior =
+                    agg_detail::Int128ToNumeric(comp.avg_int128[i]);
+                if (prior.HasValue()) {
+                  StatusOr<Numeric128> next =
+                      Numeric128::Add(prior.Value(), val.value.numeric_value);
+                  if (!next.HasValue()) {
+                    return FailWith(next.GetStatus());
+                  }
+                  results[i] = Value::Numeric(next.Value());
+                } else {
+                  agg_detail::FlushInt128ToDoubleComp(
+                      comp.avg_int128[i], results[i].value.double_value,
+                      comp.dbl_comp[i]);
+                  agg_detail::NeumaierAdd(results[i].value.double_value,
+                                          comp.dbl_comp[i],
+                                          val.value.numeric_value.ToDouble());
+                }
+                comp.avg_all_int[i] = false;
               } else if (results[i].type == ValueType::kNumeric) {
                 StatusOr<Numeric128> next = Numeric128::Add(
                     results[i].value.numeric_value, val.value.numeric_value);
@@ -1933,13 +2181,18 @@ bool AggregationExecutor::NextGeneric(Row* dst) {
                 }
                 results[i] = Value::Numeric(next.Value());
               } else {
-                results[i].value.double_value +=
-                    val.value.numeric_value.ToDouble();
+                agg_detail::NeumaierAdd(results[i].value.double_value,
+                                        comp.dbl_comp[i],
+                                        val.value.numeric_value.ToDouble());
               }
             } else if (results[i].type == ValueType::kNumeric) {
               if (val.type == ValueType::kDouble) {
-                results[i] = Value(results[i].value.numeric_value.ToDouble() +
-                                   val.value.double_value);
+                comp.avg_all_int[i] = false;
+                results[i] = Value(results[i].value.numeric_value.ToDouble());
+                comp.dbl_comp[i] = 0.0;
+                agg_detail::NeumaierAdd(results[i].value.double_value,
+                                        comp.dbl_comp[i],
+                                        val.value.double_value);
               } else {
                 const Numeric128 rhs =
                     val.IsUnsigned()
@@ -1953,14 +2206,29 @@ bool AggregationExecutor::NextGeneric(Row* dst) {
                 }
                 results[i] = Value::Numeric(next.Value());
               }
+            } else if (val.type != ValueType::kDouble && comp.avg_all_int[i]) {
+              comp.avg_int128[i] +=
+                  val.IsUnsigned()
+                      ? static_cast<platform::Int128>(
+                            static_cast<uint64_t>(val.value.int_value))
+                      : static_cast<platform::Int128>(val.value.int_value);
             } else {
-              results[i].value.double_value +=
+              if (comp.avg_all_int[i]) {
+                if (counts[i] > 0) {
+                  agg_detail::FlushInt128ToDoubleComp(
+                      comp.avg_int128[i], results[i].value.double_value,
+                      comp.dbl_comp[i]);
+                }
+                comp.avg_all_int[i] = false;
+              }
+              agg_detail::NeumaierAdd(
+                  results[i].value.double_value, comp.dbl_comp[i],
                   val.type == ValueType::kDouble
                       ? val.value.double_value
                       : (val.IsUnsigned()
                              ? static_cast<double>(
                                    static_cast<uint64_t>(val.value.int_value))
-                             : static_cast<double>(val.value.int_value));
+                             : static_cast<double>(val.value.int_value)));
             }
             ++counts[i];
             break;
@@ -1980,8 +2248,16 @@ bool AggregationExecutor::NextGeneric(Row* dst) {
                 std::isnan(results[i].value.double_value)) {
               break;  // NaN best wins; comparisons would be unsound.
             }
-            if (results[i].IsNull() || val < results[i]) {
+            if (results[i].IsNull()) {
               results[i] = val;
+            } else {
+              StatusOr<bool> less = val.TryLess(results[i]);
+              if (!less.HasValue()) {
+                return FailWith(less.GetStatus());
+              }
+              if (less.Value()) {
+                results[i] = val;
+              }
             }
             break;
           case AggregationType::kMax:
@@ -1999,8 +2275,16 @@ bool AggregationExecutor::NextGeneric(Row* dst) {
                 std::isnan(results[i].value.double_value)) {
               break;
             }
-            if (results[i].IsNull() || results[i] < val) {
+            if (results[i].IsNull()) {
               results[i] = val;
+            } else {
+              StatusOr<bool> less = results[i].TryLess(val);
+              if (!less.HasValue()) {
+                return FailWith(less.GetStatus());
+              }
+              if (less.Value()) {
+                results[i] = val;
+              }
             }
             break;
           case AggregationType::kCount:
@@ -2071,8 +2355,23 @@ bool AggregationExecutor::NextGeneric(Row* dst) {
     return false;
   }
   for (size_t i = 0; i < aggregates_.size(); ++i) {
+    if (accumulators[i] != nullptr) {
+      continue;
+    }
     const auto& agg = aggregates_[i].expression->AsAggregateExpression();
     switch (agg.GetType()) {
+      case AggregationType::kSum:
+        if (results[i].type == ValueType::kDouble && !results[i].IsNull()) {
+          const double raw = results[i].value.double_value;
+          const double final_sum =
+              agg_detail::NeumaierResult(raw, comp.dbl_comp[i]);
+          if (std::isfinite(raw) && std::isinf(final_sum)) {
+            return FailWith(StatusError(StatusCode::kIsInfinity,
+                                        "SUM overflow: result is infinite"));
+          }
+          results[i] = Value(final_sum);
+        }
+        break;
       case AggregationType::kAvg:
         if (counts[i] == 0) {
           results[i] = Value();
@@ -2084,8 +2383,14 @@ bool AggregationExecutor::NextGeneric(Row* dst) {
             return FailWith(avg.GetStatus());
           }
           results[i] = Value::Numeric(avg.Value());
+        } else if (comp.avg_all_int[i]) {
+          results[i] = Value(
+              agg_detail::FinalizeInt128Avg(comp.avg_int128[i], counts[i]));
         } else {
-          results[i].value.double_value /= static_cast<double>(counts[i]);
+          results[i] =
+              Value(agg_detail::NeumaierResult(results[i].value.double_value,
+                                               comp.dbl_comp[i]) /
+                    static_cast<double>(counts[i]));
         }
         break;
       default:
@@ -2095,11 +2400,15 @@ bool AggregationExecutor::NextGeneric(Row* dst) {
   }
   for (size_t i = 0; i < aggregates_.size(); ++i) {
     if (accumulators[i]) {
-      StatusOr<Value> finished_value = accumulators[i]->TryFinish();
-      if (!finished_value.HasValue()) {
-        return FailWith(finished_value.GetStatus());
+      try {
+        StatusOr<Value> finished_value = accumulators[i]->TryFinish();
+        if (!finished_value.HasValue()) {
+          return FailWith(finished_value.GetStatus());
+        }
+        results[i] = finished_value.MoveValue();
+      } catch (const std::exception& err) {
+        return FailWith(StatusError(StatusCode::kInvalidArgument, err.what()));
       }
-      results[i] = finished_value.MoveValue();
     }
   }
 

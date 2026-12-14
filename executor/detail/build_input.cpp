@@ -31,6 +31,7 @@
 
 #include "common/constants.hpp"
 #include "common/container_util.hpp"
+#include "common/hash.hpp"
 #include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
@@ -89,6 +90,56 @@ namespace tinylamb::relational_detail {
 // into subqueries so UNNEST arguments like ARRAY(SELECT ... a ...) report
 // their correlated references.
 namespace {
+
+void CompactDroppedRows(std::vector<Row>& rows,
+                        const std::vector<std::vector<size_t>>& worker_drops) {
+  bool any_drop = false;
+  for (const auto& wd : worker_drops) {
+    if (!wd.empty()) {
+      any_drop = true;
+      break;
+    }
+  }
+  if (!any_drop) {
+    return;
+  }
+  size_t out_idx = 0;
+  size_t ri = 0;
+  for (const auto& wd : worker_drops) {
+    for (const size_t drop : wd) {
+      while (ri < drop) {
+        if (out_idx != ri) {
+          rows[out_idx] = std::move(rows[ri]);
+        }
+        ++out_idx;
+        ++ri;
+      }
+      ++ri;
+    }
+  }
+  while (ri < rows.size()) {
+    if (out_idx != ri) {
+      rows[out_idx] = std::move(rows[ri]);
+    }
+    ++out_idx;
+    ++ri;
+  }
+  rows.resize(out_idx);
+}
+
+void AssignAbsorbedScalarValue(Value& dst, ValueType type, bool is_unsigned,
+                               int64_t raw_bits) noexcept {
+  dst = Value();
+  dst.type = type;
+  if (type == ValueType::kDouble) {
+    dst.value.double_value = std::bit_cast<double>(raw_bits);
+  } else {
+    if (is_unsigned) {
+      dst.SetUnsigned();
+    }
+    dst.value.int_value = raw_bits;
+  }
+}
 
 void CollectColumnsRecursive(  // NOLINT(misc-no-recursion)
     const Expression& expression, std::unordered_set<ColumnName>* columns) {
@@ -330,7 +381,7 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
     BuildTimer(BuildTimer&&) = delete;
     BuildTimer& operator=(BuildTimer&&) = delete;
     ~BuildTimer() {
-      if (::tinylamb::platform::GetEnv("TINYLAMB_GROUP_PHASES") == nullptr) {
+      if (!::tinylamb::platform::EnvTruthy("TINYLAMB_GROUP_PHASES")) {
         return;
       }
       const double ms = std::chrono::duration<double, std::milli>(
@@ -488,10 +539,10 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
                                         cte->second->uniform_cell_types);
             } else {
               bool all_uniform = false;
-              filtered.SetColumnarTable(
-                  ProjectColumnarTableBySlots(*cte->second->columnar, kept,
-                                              &all_uniform),
-                  all_uniform);
+              ASSIGN_OR_RETURN(std::shared_ptr<ColumnarTable>, proj_col,
+                               TryProjectColumnarTableBySlots(
+                                   *cte->second->columnar, kept, &all_uniform));
+              filtered.SetColumnarTable(std::move(proj_col), all_uniform);
             }
             columnar_done = true;
           } else {
@@ -515,10 +566,11 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
                                             col_filtered.uniform_cell_types);
                 } else {
                   bool all_uniform = false;
-                  filtered.SetColumnarTable(
-                      ProjectColumnarTableBySlots(*col_filtered.columnar, kept,
-                                                  &all_uniform),
-                      all_uniform);
+                  ASSIGN_OR_RETURN(
+                      std::shared_ptr<ColumnarTable>, proj_col,
+                      TryProjectColumnarTableBySlots(*col_filtered.columnar,
+                                                     kept, &all_uniform));
+                  filtered.SetColumnarTable(std::move(proj_col), all_uniform);
                 }
                 columnar_done = true;
               } else {
@@ -1785,9 +1837,8 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
   };
   std::unordered_map<RelColKey, size_t, RelColKeyHash> key_class_node;
   std::vector<size_t> key_class_parent;
-  static const bool transitive_filter_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_TRANSITIVE_KEY_FILTER") !=
-      nullptr;
+  const bool transitive_filter_disabled =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_TRANSITIVE_KEY_FILTER");
   const auto key_class_find = [&](size_t node) {
     while (key_class_parent[node] != node) {
       key_class_parent[node] = key_class_parent[key_class_parent[node]];
@@ -2015,8 +2066,8 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
     }
     return static_cast<double>(estimated_rows[index]) * best_ratio;
   };
-  static const bool pk_absorption_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PK_ABSORPTION") != nullptr;
+  const bool pk_absorption_disabled =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_PK_ABSORPTION");
   const auto is_large_fact = [&](size_t index) {
     if (!base_sources[index] || estimated_rows[index] < 16384) {
       return false;
@@ -2035,9 +2086,8 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
       single_large_source && std::ranges::any_of(load_order, [&](size_t index) {
         return is_large_fact(index) && estimated_rows[index] >= 65536;
       });
-  static const bool dimension_preload_disabled =
-      ::tinylamb::platform::GetEnv(
-          "TINYLAMB_DISABLE_DEFERRED_DIMENSION_PRELOAD") != nullptr;
+  const bool dimension_preload_disabled = ::tinylamb::platform::EnvTruthy(
+      "TINYLAMB_DISABLE_DEFERRED_DIMENSION_PRELOAD");
   size_t fact_rows = 0;
   for (size_t i : load_order) {
     if (is_large_fact(i)) {
@@ -2724,7 +2774,7 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
       return Status::kSuccess;
     }
     const size_t d_idx = *deferred_probe_rel;
-    if (::tinylamb::platform::GetEnv("TINYLAMB_FUSION_DEBUG") != nullptr) {
+    if (::tinylamb::platform::EnvTruthy("TINYLAMB_FUSION_DEBUG")) {
       std::cerr << "[deferred] materialize table="
                 << statement.Sources()[d_idx].table
                 << " rows=" << deferred_probe->store->total_rows
@@ -3386,9 +3436,8 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
   // person p/p2, C2 users u/u2): reads a repeated base table once into the
   // union of needed columns and splits surviving projected rows by each alias's
   // local predicates.
-  static const bool self_join_shared_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_SELF_JOIN_SHARED_SCAN") !=
-      nullptr;
+  const bool self_join_shared_disabled =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_SELF_JOIN_SHARED_SCAN");
   if (!self_join_shared_disabled && outer == nullptr && ctes.empty() &&
       plain_inner_sources && !selects_star && *where_fully_applied &&
       relations.size() >= 2) {
@@ -4435,12 +4484,12 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
                         dst.value.varchar_value = text;
                       }
                     };
-                    std::vector<uint8_t> worker_had_unmatched(nworkers, 0);
+                    std::vector<std::vector<size_t>> worker_drops(nworkers);
                     auto run_absorb_shard = [&](size_t w) {
                       const size_t r_begin = (tgt.rows.size() * w) / nworkers;
                       const size_t r_end =
                           (tgt.rows.size() * (w + 1)) / nworkers;
-                      uint8_t had_unmatched = 0;
+                      auto& drops = worker_drops[w];
                       int64_t last_key = std::numeric_limits<int64_t>::min();
                       bool have_last = false;
                       bool last_matched = false;
@@ -4451,54 +4500,37 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
                       uint32_t last_nb = 0;
                       uint32_t last_row_in_blk = 0;
                       const AbsorbBlockMeta* const meta_ptr = blk_meta.data();
+                      auto write_matched = [&](Value& cell_ref,
+                                               std::vector<Value>& row_vals) {
+                        auto fill = [&](Value& target) {
+                          if (last_is_null) [[unlikely]] {
+                            target = Value();
+                          } else if (p_type == ValueType::kVarChar) {
+                            assign_text(target, last_sv, last_owned);
+                          } else {
+                            AssignAbsorbedScalarValue(
+                                target, p_type, p_unsigned, last_raw_bits);
+                          }
+                        };
+                        if (keep_pk_col) {
+                          fill(row_vals.emplace_back());
+                        } else {
+                          fill(cell_ref);
+                        }
+                      };
                       for (size_t ri = r_begin; ri < r_end; ++ri) {
                         Value& cell = tgt.rows[ri].values_[*target_col];
                         if (cell.IsNull() || cell.value.int_value < min_k ||
                             cell.value.int_value > max_k) [[unlikely]] {
-                          cell.type = ValueType::kNull;
-                          cell.SetCollation(1);
-                          had_unmatched = 1;
+                          drops.push_back(ri);
                           continue;
                         }
                         const int64_t k = cell.value.int_value;
                         if (have_last && k == last_key) {
                           if (!last_matched) [[unlikely]] {
-                            cell.type = ValueType::kNull;
-                            cell.SetCollation(1);
-                            had_unmatched = 1;
-                          } else if (keep_pk_col) {
-                            Value& dst = tgt.rows[ri].values_.emplace_back();
-                            if (!last_is_null) [[likely]] {
-                              dst.type = p_type;
-                              dst.SetCollation(0);
-                              if (p_type == ValueType::kVarChar) {
-                                assign_text(dst, last_sv, last_owned);
-                              } else if (p_type == ValueType::kDouble) {
-                                dst.value.double_value =
-                                    std::bit_cast<double>(last_raw_bits);
-                              } else {
-                                if (p_unsigned) {
-                                  dst.SetUnsigned();
-                                }
-                                dst.value.int_value = last_raw_bits;
-                              }
-                            }
-                          } else if (last_is_null) [[unlikely]] {
-                            cell = Value();
-                          } else if (p_type == ValueType::kVarChar) {
-                            assign_text(cell, last_sv, last_owned);
-                          } else if (p_type == ValueType::kDouble) {
-                            cell.type = ValueType::kDouble;
-                            cell.SetCollation(0);
-                            cell.value.double_value =
-                                std::bit_cast<double>(last_raw_bits);
+                            drops.push_back(ri);
                           } else {
-                            cell.type = p_type;
-                            cell.SetCollation(0);
-                            if (p_unsigned) {
-                              cell.SetUnsigned();
-                            }
-                            cell.value.int_value = last_raw_bits;
+                            write_matched(cell, tgt.rows[ri].values_);
                           }
                           continue;
                         }
@@ -4544,9 +4576,7 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
                         const AbsorbBlockMeta& bm = meta_ptr[nb];
                         if (k < bm.min_k || k > bm.max_k) {
                           last_matched = false;
-                          cell.type = ValueType::kNull;
-                          cell.SetCollation(1);
-                          had_unmatched = 1;
+                          drops.push_back(ri);
                           continue;
                         }
                         uint32_t row_in_blk = bm.row_count;
@@ -4599,9 +4629,7 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
                         }
                         if (row_in_blk >= bm.row_count) [[unlikely]] {
                           last_matched = false;
-                          cell.type = ValueType::kNull;
-                          cell.SetCollation(1);
-                          had_unmatched = 1;
+                          drops.push_back(ri);
                           continue;
                         }
                         last_matched = true;
@@ -4617,42 +4645,8 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
                             last_raw_bits = bm.pay_cells[row_in_blk];
                           }
                         }
-                        if (keep_pk_col) {
-                          Value& dst = tgt.rows[ri].values_.emplace_back();
-                          if (!last_is_null) [[likely]] {
-                            dst.type = p_type;
-                            dst.SetCollation(0);
-                            if (p_type == ValueType::kVarChar) {
-                              assign_text(dst, last_sv, last_owned);
-                            } else if (p_type == ValueType::kDouble) {
-                              dst.value.double_value =
-                                  std::bit_cast<double>(last_raw_bits);
-                            } else {
-                              if (p_unsigned) {
-                                dst.SetUnsigned();
-                              }
-                              dst.value.int_value = last_raw_bits;
-                            }
-                          }
-                        } else if (last_is_null) [[unlikely]] {
-                          cell = Value();
-                        } else if (p_type == ValueType::kVarChar) {
-                          assign_text(cell, last_sv, last_owned);
-                        } else if (p_type == ValueType::kDouble) {
-                          cell.type = ValueType::kDouble;
-                          cell.SetCollation(0);
-                          cell.value.double_value =
-                              std::bit_cast<double>(last_raw_bits);
-                        } else {
-                          cell.type = p_type;
-                          cell.SetCollation(0);
-                          if (p_unsigned) {
-                            cell.SetUnsigned();
-                          }
-                          cell.value.int_value = last_raw_bits;
-                        }
+                        write_matched(cell, tgt.rows[ri].values_);
                       }
-                      worker_had_unmatched[w] = had_unmatched;
                     };
                     if (nworkers <= 1) {
                       run_absorb_shard(0);
@@ -4660,21 +4654,7 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
                       RETURN_IF_FAIL(
                           RunParallelTasks(nworkers, run_absorb_shard));
                     }
-                    if (std::ranges::any_of(worker_had_unmatched,
-                                            [](uint8_t u) { return u != 0; })) {
-                      size_t out_idx = 0;
-                      for (size_t ri = 0; ri < tgt.rows.size(); ++ri) {
-                        const Value& cell = tgt.rows[ri].values_[*target_col];
-                        if (cell.IsNull() && cell.Collation() == 1) {
-                          continue;
-                        }
-                        if (out_idx != ri) {
-                          tgt.rows[out_idx] = std::move(tgt.rows[ri]);
-                        }
-                        ++out_idx;
-                      }
-                      tgt.rows.resize(out_idx);
-                    }
+                    CompactDroppedRows(tgt.rows, worker_drops);
                   }
                   Column new_payload_col = payload_col.WithConstraint(
                       Constraint(Constraint::kNothing));
@@ -4741,7 +4721,7 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
       }
     }
     if (deferred_probe_rel.has_value()) {
-      if (::tinylamb::platform::GetEnv("TINYLAMB_FUSION_DEBUG") != nullptr) {
+      if (::tinylamb::platform::EnvTruthy("TINYLAMB_FUSION_DEBUG")) {
         std::cerr << "[deferred] interrupted by "
                   << statement.Sources()[idx].table << "\n";
       }
@@ -5928,16 +5908,12 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
   bool deferred_multi_payload_pending =
       !pk_absorption_disabled && deferred_probe_rel && deferred_probe &&
       *where_fully_applied && plain_inner_sources && !selects_star &&
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_DEFERRED_MULTI_PAYLOAD") ==
-          nullptr;
-  if (deferred_multi_payload_pending) {
-    goto run_zero_payload_first;
-  }
-deferred_multi_payload_phase:
+      !::tinylamb::platform::EnvTruthy(
+          "TINYLAMB_DISABLE_DEFERRED_MULTI_PAYLOAD");
   // A deferred fact can borrow several columns from a unique dimension.
   // Append payloads instead of overwriting the foreign key: other joins and
   // runtime filters may still need its original domain.
-  if (deferred_multi_payload_pending) {
+  const auto run_deferred_multi_payload_phase = [&]() {
     deferred_multi_payload_pending = false;
     const size_t fact = *deferred_probe_rel;
     for (size_t d = 0; d < relations.size(); ++d) {
@@ -6200,8 +6176,7 @@ deferred_multi_payload_phase:
       parallel_clear_rows(relations[d].rows);
       relations[d].columnar.reset();
     }
-  }
-run_zero_payload_first:
+  };
   if (!pk_absorption_disabled && *where_fully_applied && plain_inner_sources &&
       !selects_star && relations.size() >= 2) {
     bool absorbed_any = true;
@@ -6411,7 +6386,9 @@ run_zero_payload_first:
         break;
       }
       if (!absorbed_any && deferred_multi_payload_pending) {
-        goto deferred_multi_payload_phase;
+        run_deferred_multi_payload_phase();
+        absorbed_any = true;
+        continue;
       }
       if (!absorbed_any && active_relations > effective_min_remaining) {
         // 2-Column 1:1 PK Payload Column Absorption: when an LSTable base table
@@ -6919,20 +6896,18 @@ run_zero_payload_first:
               }
               tgt.rows.resize(out_idx);
             } else {
-              std::vector<uint8_t> worker_had_unmatched(nworkers, 0);
+              std::vector<std::vector<size_t>> worker_drops(nworkers);
               const size_t total_rows = tgt.rows.size();
               const size_t chunk = (total_rows + nworkers - 1) / nworkers;
               auto run_ptr_shard = [&](size_t w) {
                 const size_t lo = w * chunk;
                 const size_t hi = std::min(total_rows, lo + chunk);
-                uint8_t had_unmatched = 0;
+                auto& drops = worker_drops[w];
                 for (size_t ri = lo; ri < hi; ++ri) {
                   Value& cell = tgt.rows[ri].values_[*target_col];
                   if (cell.IsNull() || cell.value.int_value < min_k ||
                       cell.value.int_value > max_k) [[unlikely]] {
-                    cell.type = ValueType::kNull;
-                    cell.SetCollation(1);
-                    had_unmatched = 1;
+                    drops.push_back(ri);
                     continue;
                   }
                   const auto off = static_cast<size_t>(
@@ -6940,9 +6915,7 @@ run_zero_payload_first:
                       static_cast<uint64_t>(min_k));
                   const Value* pv = dense_val_ptrs[off];
                   if (pv == nullptr) [[unlikely]] {
-                    cell.type = ValueType::kNull;
-                    cell.SetCollation(1);
-                    had_unmatched = 1;
+                    drops.push_back(ri);
                     continue;
                   }
                   if (append_payload) {
@@ -6969,24 +6942,9 @@ run_zero_payload_first:
                     cell = *pv;
                   }
                 }
-                worker_had_unmatched[w] = had_unmatched;
               };
               RETURN_IF_FAIL(RunParallelTasks(nworkers, run_ptr_shard));
-              if (std::ranges::any_of(worker_had_unmatched,
-                                      [](uint8_t u) { return u != 0; })) {
-                size_t out_idx = 0;
-                for (size_t ri = 0; ri < tgt.rows.size(); ++ri) {
-                  const Value& cell = tgt.rows[ri].values_[*target_col];
-                  if (cell.IsNull() && cell.Collation() == 1) {
-                    continue;
-                  }
-                  if (out_idx != ri) {
-                    tgt.rows[out_idx] = std::move(tgt.rows[ri]);
-                  }
-                  ++out_idx;
-                }
-                tgt.rows.resize(out_idx);
-              }
+              CompactDroppedRows(tgt.rows, worker_drops);
             }
           } else {
             if (relations[d].HasColumnarOnly() || tgt.rows.size() < 16384 ||
@@ -7059,11 +7017,11 @@ run_zero_payload_first:
                 }
                 bucket_hi[b] = static_cast<uint32_t>(di + 1);
               }
-              std::vector<uint8_t> worker_had_unmatched(nworkers, 0);
+              std::vector<std::vector<size_t>> worker_drops(nworkers);
               RETURN_IF_FAIL(RunParallelTasks(nworkers, [&](size_t w) {
                 const size_t r_begin = (tgt.rows.size() * w) / nworkers;
                 const size_t r_end = (tgt.rows.size() * (w + 1)) / nworkers;
-                uint8_t had_unmatched = 0;
+                auto& drops = worker_drops[w];
                 size_t cursor = 0;
                 int64_t last_k = std::numeric_limits<int64_t>::min();
                 bool have_last = false;
@@ -7073,9 +7031,7 @@ run_zero_payload_first:
                   Value& cell = tgt.rows[ri].values_[*target_col];
                   if (cell.IsNull() || cell.value.int_value < min_k ||
                       cell.value.int_value > max_k) [[unlikely]] {
-                    cell.type = ValueType::kNull;
-                    cell.SetCollation(1);
-                    had_unmatched = 1;
+                    drops.push_back(ri);
                     continue;
                   }
                   const int64_t k = cell.value.int_value;
@@ -7135,40 +7091,19 @@ run_zero_payload_first:
                     last_match = match_idx;
                   }
                   if (match_idx == d_rows) [[unlikely]] {
-                    cell.type = ValueType::kNull;
-                    cell.SetCollation(1);
-                    had_unmatched = 1;
+                    drops.push_back(ri);
                     continue;
                   }
                   const int32_t p_i32 = mono_payloads[match_idx];
                   if (p_i32 == kNullPayloadI32) [[unlikely]] {
                     cell = Value();
                   } else {
-                    cell.type = p_type;
-                    cell.SetCollation(0);
-                    if (p_unsigned) {
-                      cell.SetUnsigned();
-                    }
-                    cell.value.int_value = static_cast<int64_t>(p_i32);
+                    AssignAbsorbedScalarValue(cell, p_type, p_unsigned,
+                                              static_cast<int64_t>(p_i32));
                   }
                 }
-                worker_had_unmatched[w] = had_unmatched;
               }));
-              if (std::ranges::any_of(worker_had_unmatched,
-                                      [](uint8_t u) { return u != 0; })) {
-                size_t out_idx = 0;
-                for (size_t ri = 0; ri < tgt.rows.size(); ++ri) {
-                  const Value& cell = tgt.rows[ri].values_[*target_col];
-                  if (cell.IsNull() && cell.Collation() == 1) {
-                    continue;
-                  }
-                  if (out_idx != ri) {
-                    tgt.rows[out_idx] = std::move(tgt.rows[ri]);
-                  }
-                  ++out_idx;
-                }
-                tgt.rows.resize(out_idx);
-              }
+              CompactDroppedRows(tgt.rows, worker_drops);
             } else {
               struct DensePayloadPool {
                 std::mutex mu;
@@ -7249,18 +7184,16 @@ run_zero_payload_first:
                       epoch_tag | static_cast<uint32_t>(p_i32);
                 }
               }));
-              std::vector<uint8_t> worker_had_unmatched(nworkers, 0);
+              std::vector<std::vector<size_t>> worker_drops(nworkers);
               RETURN_IF_FAIL(RunParallelTasks(nworkers, [&](size_t w) {
                 const size_t r_begin = (tgt.rows.size() * w) / nworkers;
                 const size_t r_end = (tgt.rows.size() * (w + 1)) / nworkers;
-                uint8_t had_unmatched = 0;
+                auto& drops = worker_drops[w];
                 for (size_t ri = r_begin; ri < r_end; ++ri) {
                   Value& cell = tgt.rows[ri].values_[*target_col];
                   if (cell.IsNull() || cell.value.int_value < min_k ||
                       cell.value.int_value > max_k) [[unlikely]] {
-                    cell.type = ValueType::kNull;
-                    cell.SetCollation(1);
-                    had_unmatched = 1;
+                    drops.push_back(ri);
                     continue;
                   }
                   const auto off = static_cast<size_t>(
@@ -7269,9 +7202,7 @@ run_zero_payload_first:
                   const uint64_t word = shared_dense_payload[off];
                   if ((word & 0xFFFFFFFF00000000ULL) != epoch_tag)
                       [[unlikely]] {
-                    cell.type = ValueType::kNull;
-                    cell.SetCollation(1);
-                    had_unmatched = 1;
+                    drops.push_back(ri);
                     continue;
                   }
                   const auto p_i32 =
@@ -7279,31 +7210,12 @@ run_zero_payload_first:
                   if (p_i32 == kNullPayloadI32) [[unlikely]] {
                     cell = Value();
                   } else {
-                    cell.type = p_type;
-                    cell.SetCollation(0);
-                    if (p_unsigned) {
-                      cell.SetUnsigned();
-                    }
-                    cell.value.int_value = static_cast<int64_t>(p_i32);
+                    AssignAbsorbedScalarValue(cell, p_type, p_unsigned,
+                                              static_cast<int64_t>(p_i32));
                   }
                 }
-                worker_had_unmatched[w] = had_unmatched;
               }));
-              if (std::ranges::any_of(worker_had_unmatched,
-                                      [](uint8_t u) { return u != 0; })) {
-                size_t out_idx = 0;
-                for (size_t ri = 0; ri < tgt.rows.size(); ++ri) {
-                  const Value& cell = tgt.rows[ri].values_[*target_col];
-                  if (cell.IsNull() && cell.Collation() == 1) {
-                    continue;
-                  }
-                  if (out_idx != ri) {
-                    tgt.rows[out_idx] = std::move(tgt.rows[ri]);
-                  }
-                  ++out_idx;
-                }
-                tgt.rows.resize(out_idx);
-              }
+              CompactDroppedRows(tgt.rows, worker_drops);
             }
           }
           Column new_payload_col =
@@ -7556,7 +7468,7 @@ run_zero_payload_first:
           (TrySmallDimStarDirectAggregate(context, relations, absorbed,
                                           predicates, outer, ctes, fusion)));
       if (small_dim_star.has_value()) {
-        if (::tinylamb::platform::GetEnv("TINYLAMB_FUSION_DEBUG") != nullptr) {
+        if (::tinylamb::platform::EnvTruthy("TINYLAMB_FUSION_DEBUG")) {
           std::cerr << "[afj] small_dim_star fired n=" << non_absorbed_count
                     << "\n";
         }
@@ -7568,24 +7480,21 @@ run_zero_payload_first:
             (TryFactorizedJoinTreeAggregate(context, relations, absorbed,
                                             predicates, outer, ctes, fusion)));
         if (factorized_tree.has_value()) {
-          if (::tinylamb::platform::GetEnv("TINYLAMB_FUSION_DEBUG") !=
-              nullptr) {
+          if (::tinylamb::platform::EnvTruthy("TINYLAMB_FUSION_DEBUG")) {
             std::cerr << "[afj] factorized_tree fired n=" << non_absorbed_count
                       << "\n";
           }
           star_joined = std::move(*factorized_tree);
           join_residual.clear();
-        } else if (::tinylamb::platform::GetEnv("TINYLAMB_FUSION_DEBUG") !=
-                   nullptr) {
+        } else if (::tinylamb::platform::EnvTruthy("TINYLAMB_FUSION_DEBUG")) {
           std::cerr << "[afj] both declined n=" << non_absorbed_count << "\n";
         }
       }
-    } else if (::tinylamb::platform::GetEnv("TINYLAMB_FUSION_DEBUG") !=
-               nullptr) {
+    } else if (::tinylamb::platform::EnvTruthy("TINYLAMB_FUSION_DEBUG")) {
       std::cerr << "[afj] gate2 skip equi=" << all_binary_equi
                 << " agg=" << aggs_simple << " gk=" << gkeys_simple << "\n";
     }
-  } else if (::tinylamb::platform::GetEnv("TINYLAMB_FUSION_DEBUG") != nullptr &&
+  } else if (::tinylamb::platform::EnvTruthy("TINYLAMB_FUSION_DEBUG") &&
              fusion != nullptr && non_absorbed_count >= 3) {
     std::cerr << "[afj] gate1 skip star=" << star_joined.has_value()
               << " elig=" << fusion->eligible << " fired=" << fusion->fired
@@ -7603,8 +7512,7 @@ run_zero_payload_first:
   // C`, propagate composite-key semi-joins from smaller relations to larger
   // neighbors (2 passes) before the greedy join loop.
   if (!star_joined && all_inner_equi_sources && non_absorbed_count >= 2 &&
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_COMPOSITE_SEMIJOIN") ==
-          nullptr) {
+      !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_COMPOSITE_SEMIJOIN")) {
     struct CompEdge {
       size_t s1{0};
       size_t s2{0};
@@ -7663,10 +7571,7 @@ run_zero_payload_first:
         size_t operator()(const std::vector<int64_t>& v) const noexcept {
           uint64_t h = 14695981039346656037ULL;
           for (int64_t x : v) {
-            uint64_t z = static_cast<uint64_t>(x) + 0x9e3779b97f4a7c15ULL;
-            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-            h ^= z ^ (z >> 31);
+            h ^= SplitMix64(static_cast<uint64_t>(x));
             h *= 1099511628211ULL;
           }
           return static_cast<size_t>(h);
@@ -7739,11 +7644,9 @@ run_zero_payload_first:
               const size_t mask = cap - 1;
               std::vector<PairSlot> ht(cap);
               auto hash_pair = [](int64_t a, int64_t b) noexcept -> size_t {
-                uint64_t h = static_cast<uint64_t>(a) * 0x9e3779b97f4a7c15ULL;
-                h ^= static_cast<uint64_t>(b) * 0xbf58476d1ce4e5b9ULL;
-                h ^= h >> 30U;
-                h *= 0x94d049bb133111ebULL;
-                return static_cast<size_t>(h ^ (h >> 31U));
+                return static_cast<size_t>(SplitMix64Finalizer(
+                    (static_cast<uint64_t>(a) * 0x9e3779b97f4a7c15ULL) ^
+                    (static_cast<uint64_t>(b) * 0xbf58476d1ce4e5b9ULL)));
               };
               for (const auto& ch : small_tbl.chunks) {
                 if (ch.rows == 0) {
@@ -7832,7 +7735,8 @@ run_zero_payload_first:
                     }
                   }
                 }
-                out_tbl->AppendChunk(std::move(out_ch));
+                RETURN_IF_FAIL(
+                    out_tbl->TryAppendChunkStatus(std::move(out_ch)));
               }
               const bool reduced = out_tbl->total_rows < n_large;
               relations[large_i].SetColumnarTable(std::move(out_tbl), false);
@@ -7939,11 +7843,8 @@ run_zero_payload_first:
   // yields the lowest estimated peak intermediate row count.
   // A truthy TINYLAMB_LEGACY_PLANNER restores per-call estimation behavior;
   // an explicit "0"/"false" must leave the optimized path active.
-  const bool legacy_planner = [] {
-    const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_LEGACY_PLANNER");
-    return env != nullptr && env[0] != '\0' && std::string_view(env) != "0" &&
-           std::string_view(env) != "false";
-  }();
+  const bool legacy_planner =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_LEGACY_PLANNER");
   std::unordered_map<const Relation*, std::vector<JoinKeyFrequencyMaps>>
       frequency_cache;
   // Pairwise equijoin estimate cache for start-table simulation (OPT-08):
@@ -8557,7 +8458,7 @@ run_zero_payload_first:
     // relation.  Everything was already filtered locally, so no join output
     // ever exists.  A nullopt (shape not fusable) falls through to the
     // materializing join below.
-    if (::tinylamb::platform::GetEnv("TINYLAMB_FUSION_DEBUG") != nullptr) {
+    if (::tinylamb::platform::EnvTruthy("TINYLAMB_FUSION_DEBUG")) {
       // The spec is null for statements that never reached the shape gate;
       // reading `fusion->eligible` here would fault (oracle: any grouped
       // query with TINYLAMB_FUSION_DEBUG set).
@@ -8642,9 +8543,8 @@ run_zero_payload_first:
     // Lean proof:
     // lean/TinylambOpt/ResearchProofs/BushyJoinAssociativityWithDeadKeyPrune.lean
     // (sound)
-    static const bool post_join_prune_disabled =
-        ::tinylamb::platform::GetEnv(
-            "TINYLAMB_DISABLE_POST_JOIN_DEAD_COL_PRUNE") != nullptr;
+    const bool post_join_prune_disabled = ::tinylamb::platform::EnvTruthy(
+        "TINYLAMB_DISABLE_POST_JOIN_DEAD_COL_PRUNE");
     if (!post_join_prune_disabled && !remaining.empty() && !selects_star &&
         !result.HasSpill() && result.using_columns == nullptr &&
         result.schema.ColumnCount() >= 6 && !statement.HasDistinctOn() &&
@@ -8696,8 +8596,10 @@ run_zero_payload_first:
             live_cols.size() + 2 <= result.schema.ColumnCount()) {
           if (result.HasColumnarOnly()) {
             bool all_uniform = true;
-            result.columnar = ProjectColumnarTableBySlots(
-                *result.columnar, live_cols, &all_uniform);
+            ASSIGN_OR_RETURN(std::shared_ptr<ColumnarTable>, proj_col,
+                             TryProjectColumnarTableBySlots(
+                                 *result.columnar, live_cols, &all_uniform));
+            result.columnar = std::move(proj_col);
             result.uniform_cell_types = all_uniform;
             result.schema = ProjectSchema(result.schema, live_cols);
           } else {

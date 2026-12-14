@@ -236,6 +236,9 @@ ParallelAggregationExecutor::MakeState() const {
   PartialState state;
   state.values.resize(aggregates_.size());
   state.counts.resize(aggregates_.size(), 0);
+  state.double_compensations.resize(aggregates_.size(), 0.0);
+  state.avg_int128_totals.resize(aggregates_.size(), 0);
+  state.avg_all_ints.resize(aggregates_.size(), true);
   state.stat_sx.resize(aggregates_.size());
   state.stat_sxx.resize(aggregates_.size());
   state.stat_sy.resize(aggregates_.size());
@@ -255,15 +258,19 @@ ParallelAggregationExecutor::MakeState() const {
   return state;
 }
 
-bool ParallelAggregationExecutor::PartialState::InsertDistinct(
+StatusOr<bool> ParallelAggregationExecutor::PartialState::TryInsertDistinct(
     size_t index, const Value& value) {
-  QueryMemoryCharge reservation(EstimateValueBytes(value));
-  if (!distinct_values[index]
-           .insert(relational_detail::CanonicalDistinctValue(value))
-           .second) {
+  const auto [it, inserted] = distinct_values[index].insert(
+      agg_detail::CanonicalizeDistinctDeep(value));
+  if (!inserted) {
     return false;
   }
-  distinct_charge.Adopt(reservation.DetachBytes());
+  if (!distinct_charge.TryAdd(EstimateValueBytes(*it))) {
+    distinct_values[index].erase(it);
+    return StatusError(
+        StatusCode::kMemoryLimitExceeded,
+        "parallel aggregation distinct values exceed query memory budget");
+  }
   return true;
 }
 
@@ -286,21 +293,24 @@ Status ParallelAggregationExecutor::AccumulateValue(PartialState* state,
                          "numeric value required");
     }
   }
-  if (apply_distinct && aggregate.Distinct() &&
-      !state->InsertDistinct(index, value)) {
-    return Status::kSuccess;
+  if (apply_distinct && aggregate.Distinct()) {
+    ASSIGN_OR_RETURN(bool, inserted, state->TryInsertDistinct(index, value));
+    if (!inserted) {
+      return Status::kSuccess;
+    }
   }
   switch (aggregate.GetType()) {
     case AggregationType::kSum:
       if (state->values[index].IsNull()) {
         state->values[index] = value;
+        state->double_compensations[index] = 0.0;
       } else if (state->values[index].type == ValueType::kDouble ||
                  value.type == ValueType::kDouble) {
-        ASSIGN_OR_RETURN(
-            double, next,
-            CheckedDoubleSumAdd(DoubleSumInput(state->values[index]),
-                                DoubleSumInput(value)));
-        state->values[index] = Value(next);
+        double running = DoubleSumInput(state->values[index]);
+        double& comp = state->double_compensations[index];
+        RETURN_IF_FAIL(agg_detail::CheckedNeumaierSumAdd(
+            running, comp, DoubleSumInput(value)));
+        state->values[index] = Value(running);
       } else if (state->values[index].type == ValueType::kNumeric ||
                  value.type == ValueType::kNumeric) {
         const Numeric128 lhs =
@@ -335,6 +345,25 @@ Status ParallelAggregationExecutor::AccumulateValue(PartialState* state,
       if (value.type == ValueType::kNumeric) {
         if (state->counts[index] == 0) {
           state->values[index] = value;
+          state->avg_all_ints[index] = false;
+        } else if (state->avg_all_ints[index]) {
+          StatusOr<Numeric128> prior =
+              agg_detail::Int128ToNumeric(state->avg_int128_totals[index]);
+          if (prior.HasValue()) {
+            ASSIGN_OR_RETURN(
+                Numeric128, next,
+                Numeric128::Add(prior.Value(), value.value.numeric_value));
+            state->values[index] = Value::Numeric(next);
+          } else {
+            agg_detail::FlushInt128ToDoubleComp(
+                state->avg_int128_totals[index],
+                state->values[index].value.double_value,
+                state->double_compensations[index]);
+            agg_detail::NeumaierAdd(state->values[index].value.double_value,
+                                    state->double_compensations[index],
+                                    value.value.numeric_value.ToDouble());
+          }
+          state->avg_all_ints[index] = false;
         } else if (state->values[index].type == ValueType::kNumeric) {
           ASSIGN_OR_RETURN(
               Numeric128, next,
@@ -342,14 +371,19 @@ Status ParallelAggregationExecutor::AccumulateValue(PartialState* state,
                               value.value.numeric_value));
           state->values[index] = Value::Numeric(next);
         } else {
-          state->values[index].value.double_value +=
-              value.value.numeric_value.ToDouble();
+          agg_detail::NeumaierAdd(state->values[index].value.double_value,
+                                  state->double_compensations[index],
+                                  value.value.numeric_value.ToDouble());
         }
       } else if (state->values[index].type == ValueType::kNumeric) {
         if (value.type == ValueType::kDouble) {
+          state->avg_all_ints[index] = false;
           state->values[index] =
-              Value(state->values[index].value.numeric_value.ToDouble() +
-                    value.value.double_value);
+              Value(state->values[index].value.numeric_value.ToDouble());
+          state->double_compensations[index] = 0.0;
+          agg_detail::NeumaierAdd(state->values[index].value.double_value,
+                                  state->double_compensations[index],
+                                  value.value.double_value);
         } else {
           const Numeric128 rhs =
               value.IsUnsigned()
@@ -361,14 +395,32 @@ Status ParallelAggregationExecutor::AccumulateValue(PartialState* state,
               Numeric128::Add(state->values[index].value.numeric_value, rhs));
           state->values[index] = Value::Numeric(next);
         }
+      } else if (value.type != ValueType::kDouble &&
+                 state->avg_all_ints[index]) {
+        state->avg_int128_totals[index] +=
+            value.IsUnsigned()
+                ? static_cast<platform::Int128>(
+                      static_cast<uint64_t>(value.value.int_value))
+                : static_cast<platform::Int128>(value.value.int_value);
       } else {
-        state->values[index].value.double_value +=
+        if (state->avg_all_ints[index]) {
+          if (state->counts[index] > 0) {
+            agg_detail::FlushInt128ToDoubleComp(
+                state->avg_int128_totals[index],
+                state->values[index].value.double_value,
+                state->double_compensations[index]);
+          }
+          state->avg_all_ints[index] = false;
+        }
+        agg_detail::NeumaierAdd(
+            state->values[index].value.double_value,
+            state->double_compensations[index],
             value.type == ValueType::kDouble
                 ? value.value.double_value
                 : (value.IsUnsigned()
                        ? static_cast<double>(
                              static_cast<uint64_t>(value.value.int_value))
-                       : static_cast<double>(value.value.int_value));
+                       : static_cast<double>(value.value.int_value)));
       }
       ++state->counts[index];
       break;
@@ -386,8 +438,17 @@ Status ParallelAggregationExecutor::AccumulateValue(PartialState* state,
         state->values[index] = value;
         break;
       }
-      if (state->values[index].IsNull() || value < state->values[index]) {
+      if (state->values[index].type == ValueType::kDouble &&
+          std::isnan(state->values[index].value.double_value)) {
+        break;
+      }
+      if (state->values[index].IsNull()) {
         state->values[index] = value;
+      } else {
+        ASSIGN_OR_RETURN(bool, is_less, value.TryLess(state->values[index]));
+        if (is_less) {
+          state->values[index] = value;
+        }
       }
       break;
     case AggregationType::kMax:
@@ -400,8 +461,17 @@ Status ParallelAggregationExecutor::AccumulateValue(PartialState* state,
         state->values[index] = value;
         break;
       }
-      if (state->values[index].IsNull() || state->values[index] < value) {
+      if (state->values[index].type == ValueType::kDouble &&
+          std::isnan(state->values[index].value.double_value)) {
+        break;
+      }
+      if (state->values[index].IsNull()) {
         state->values[index] = value;
+      } else {
+        ASSIGN_OR_RETURN(bool, is_less, state->values[index].TryLess(value));
+        if (is_less) {
+          state->values[index] = value;
+        }
       }
       break;
     case AggregationType::kCount:
@@ -603,14 +673,20 @@ Status ParallelAggregationExecutor::AccumulateGeneric(
               continue;
             }
             const Value pair = Value::Array(
-                {relational_detail::CanonicalDistinctValue(value),
-                 relational_detail::CanonicalDistinctValue(trailing_values[0])},
+                {agg_detail::CanonicalizeDistinctDeep(value),
+                 agg_detail::CanonicalizeDistinctDeep(trailing_values[0])},
                 "ANY");
-            if (!state->InsertDistinct(index, pair)) {
+            ASSIGN_OR_RETURN(bool, inserted,
+                             state->TryInsertDistinct(index, pair));
+            if (!inserted) {
               continue;
             }
-          } else if (!state->InsertDistinct(index, value)) {
-            continue;
+          } else {
+            ASSIGN_OR_RETURN(bool, inserted,
+                             state->TryInsertDistinct(index, value));
+            if (!inserted) {
+              continue;
+            }
           }
         }
         RETURN_IF_FAIL(
@@ -698,15 +774,33 @@ Status ParallelAggregationExecutor::AccumulateInt64Column(
       break;
     }
     case AggregationType::kAvg: {
+      if (state->avg_all_ints[aggregate_index]) {
+        platform::Int128& sum128 = state->avg_int128_totals[aggregate_index];
+        int64_t& count = state->counts[aggregate_index];
+        for (size_t row = 0; row < column.Size(); ++row) {
+          if (column.IsNull(row)) {
+            continue;
+          }
+          sum128 += column.IsUnsigned()
+                        ? static_cast<platform::Int128>(
+                              static_cast<uint64_t>(data[row]))
+                        : static_cast<platform::Int128>(data[row]);
+          ++count;
+        }
+        break;
+      }
       double& total = state->values[aggregate_index].value.double_value;
+      double& comp = state->double_compensations[aggregate_index];
       int64_t& count = state->counts[aggregate_index];
       for (size_t row = 0; row < column.Size(); ++row) {
         if (column.IsNull(row)) {
           continue;
         }
-        total += column.IsUnsigned()
-                     ? static_cast<double>(static_cast<uint64_t>(data[row]))
-                     : static_cast<double>(data[row]);
+        agg_detail::NeumaierAdd(
+            total, comp,
+            column.IsUnsigned()
+                ? static_cast<double>(static_cast<uint64_t>(data[row]))
+                : static_cast<double>(data[row]));
         ++count;
       }
       break;
@@ -775,14 +869,21 @@ Status ParallelAggregationExecutor::AccumulateDoubleColumn(
     }
     case AggregationType::kSum: {
       Value& total = state->values[aggregate_index];
+      const bool was_null = total.IsNull();
       double sum = DoubleSumInput(total);
+      double& comp = state->double_compensations[aggregate_index];
       bool any = false;
       for (size_t row = 0; row < column.Size(); ++row) {
         if (column.IsNull(row)) {
           continue;
         }
-        ASSIGN_OR_RETURN(double, next, CheckedDoubleSumAdd(sum, data[row]));
-        sum = next;
+        if (was_null && !any) {
+          sum = data[row];
+          comp = 0.0;
+        } else {
+          RETURN_IF_FAIL(
+              agg_detail::CheckedNeumaierSumAdd(sum, comp, data[row]));
+        }
         any = true;
       }
       if (any) {
@@ -791,13 +892,23 @@ Status ParallelAggregationExecutor::AccumulateDoubleColumn(
       break;
     }
     case AggregationType::kAvg: {
+      if (state->avg_all_ints[aggregate_index]) {
+        if (state->counts[aggregate_index] > 0) {
+          agg_detail::FlushInt128ToDoubleComp(
+              state->avg_int128_totals[aggregate_index],
+              state->values[aggregate_index].value.double_value,
+              state->double_compensations[aggregate_index]);
+        }
+        state->avg_all_ints[aggregate_index] = false;
+      }
       double& total = state->values[aggregate_index].value.double_value;
+      double& comp = state->double_compensations[aggregate_index];
       int64_t& count = state->counts[aggregate_index];
       for (size_t row = 0; row < column.Size(); ++row) {
         if (column.IsNull(row)) {
           continue;
         }
-        total += data[row];
+        agg_detail::NeumaierAdd(total, comp, data[row]);
         ++count;
       }
       break;
@@ -874,7 +985,9 @@ Status ParallelAggregationExecutor::AccumulateDoubleBinaryColumn(
     }
     case AggregationType::kSum: {
       Value& total = state->values[aggregate_index];
+      const bool was_null = total.IsNull();
       double sum = DoubleSumInput(total);
+      double& comp = state->double_compensations[aggregate_index];
       bool any = false;
       for (size_t row = 0; row < lhs.Size(); ++row) {
         if (lhs.IsNull(row) || rhs.IsNull(row)) {
@@ -884,8 +997,12 @@ Status ParallelAggregationExecutor::AccumulateDoubleBinaryColumn(
         const double b = rhs_data[row];
         ASSIGN_OR_RETURN(double, addend,
                          CheckedDoubleSumOperand(a, b, eval(a, b)));
-        ASSIGN_OR_RETURN(double, next, CheckedDoubleSumAdd(sum, addend));
-        sum = next;
+        if (was_null && !any) {
+          sum = addend;
+          comp = 0.0;
+        } else {
+          RETURN_IF_FAIL(agg_detail::CheckedNeumaierSumAdd(sum, comp, addend));
+        }
         any = true;
       }
       if (any) {
@@ -894,13 +1011,24 @@ Status ParallelAggregationExecutor::AccumulateDoubleBinaryColumn(
       break;
     }
     case AggregationType::kAvg: {
+      if (state->avg_all_ints[aggregate_index]) {
+        if (state->counts[aggregate_index] > 0) {
+          agg_detail::FlushInt128ToDoubleComp(
+              state->avg_int128_totals[aggregate_index],
+              state->values[aggregate_index].value.double_value,
+              state->double_compensations[aggregate_index]);
+        }
+        state->avg_all_ints[aggregate_index] = false;
+      }
       double& total = state->values[aggregate_index].value.double_value;
+      double& comp = state->double_compensations[aggregate_index];
       int64_t& count = state->counts[aggregate_index];
       for (size_t row = 0; row < lhs.Size(); ++row) {
         if (lhs.IsNull(row) || rhs.IsNull(row)) {
           continue;
         }
-        total += eval(lhs_data[row], rhs_data[row]);
+        agg_detail::NeumaierAdd(total, comp,
+                                eval(lhs_data[row], rhs_data[row]));
         ++count;
       }
       break;
@@ -1029,7 +1157,24 @@ Status ParallelAggregationExecutor::AccumulateLSTableBlock(
         break;
       }
       case AggregationType::kAvg: {
+        if (state->avg_all_ints[index]) {
+          platform::Int128& sum128 = state->avg_int128_totals[index];
+          int64_t& cnt = state->counts[index];
+          for (size_t i = 0; i < count; ++i) {
+            const uint32_t r =
+                rows == nullptr ? static_cast<uint32_t>(i) : rows[i];
+            if (col.IsNull(r)) {
+              continue;
+            }
+            sum128 += col.is_unsigned ? static_cast<platform::Int128>(
+                                            static_cast<uint64_t>(data[r]))
+                                      : static_cast<platform::Int128>(data[r]);
+            ++cnt;
+          }
+          break;
+        }
         double& total = state->values[index].value.double_value;
+        double& comp = state->double_compensations[index];
         int64_t& cnt = state->counts[index];
         for (size_t i = 0; i < count; ++i) {
           const uint32_t r =
@@ -1037,9 +1182,11 @@ Status ParallelAggregationExecutor::AccumulateLSTableBlock(
           if (col.IsNull(r)) {
             continue;
           }
-          total += col.is_unsigned
-                       ? static_cast<double>(static_cast<uint64_t>(data[r]))
-                       : static_cast<double>(data[r]);
+          agg_detail::NeumaierAdd(
+              total, comp,
+              col.is_unsigned
+                  ? static_cast<double>(static_cast<uint64_t>(data[r]))
+                  : static_cast<double>(data[r]));
           ++cnt;
         }
         break;
@@ -1111,7 +1258,9 @@ Status ParallelAggregationExecutor::AccumulateLSTableBlock(
       }
       case AggregationType::kSum: {
         Value& total = state->values[index];
+        const bool was_null = total.IsNull();
         double sum = DoubleSumInput(total);
+        double& comp = state->double_compensations[index];
         bool any = false;
         for (size_t i = 0; i < count; ++i) {
           const uint32_t row =
@@ -1119,10 +1268,13 @@ Status ParallelAggregationExecutor::AccumulateLSTableBlock(
           if (col.has_null && col.IsNull(row)) {
             continue;
           }
-          ASSIGN_OR_RETURN(
-              double, next,
-              CheckedDoubleSumAdd(sum, std::bit_cast<double>(data[row])));
-          sum = next;
+          const auto v = std::bit_cast<double>(data[row]);
+          if (was_null && !any) {
+            sum = v;
+            comp = 0.0;
+          } else {
+            RETURN_IF_FAIL(agg_detail::CheckedNeumaierSumAdd(sum, comp, v));
+          }
           any = true;
         }
         if (any) {
@@ -1131,16 +1283,28 @@ Status ParallelAggregationExecutor::AccumulateLSTableBlock(
         break;
       }
       case AggregationType::kAvg: {
+        if (state->avg_all_ints[index]) {
+          if (state->counts[index] > 0) {
+            agg_detail::FlushInt128ToDoubleComp(
+                state->avg_int128_totals[index],
+                state->values[index].value.double_value,
+                state->double_compensations[index]);
+          }
+          state->avg_all_ints[index] = false;
+        }
         double& total = state->values[index].value.double_value;
+        double& comp = state->double_compensations[index];
         int64_t& cnt = state->counts[index];
         if (!col.has_null) {
           if (rows == nullptr) {
             for (size_t r = 0; r < count; ++r) {
-              total += std::bit_cast<double>(data[r]);
+              agg_detail::NeumaierAdd(total, comp,
+                                      std::bit_cast<double>(data[r]));
             }
           } else {
             for (size_t i = 0; i < count; ++i) {
-              total += std::bit_cast<double>(data[rows[i]]);
+              agg_detail::NeumaierAdd(total, comp,
+                                      std::bit_cast<double>(data[rows[i]]));
             }
           }
           cnt += static_cast<int64_t>(count);
@@ -1151,7 +1315,8 @@ Status ParallelAggregationExecutor::AccumulateLSTableBlock(
             if (col.IsNull(r)) {
               continue;
             }
-            total += std::bit_cast<double>(data[r]);
+            agg_detail::NeumaierAdd(total, comp,
+                                    std::bit_cast<double>(data[r]));
             ++cnt;
           }
         }
@@ -1240,7 +1405,9 @@ Status ParallelAggregationExecutor::AccumulateLSTableBlock(
       }
       case AggregationType::kSum: {
         Value& total = state->values[index];
+        const bool was_null = total.IsNull();
         double sum = DoubleSumInput(total);
+        double& comp = state->double_compensations[index];
         bool any = false;
         for (size_t i = 0; i < count; ++i) {
           const uint32_t row =
@@ -1253,8 +1420,13 @@ Status ParallelAggregationExecutor::AccumulateLSTableBlock(
           const auto b = std::bit_cast<double>(rhs_data[row]);
           ASSIGN_OR_RETURN(double, addend,
                            CheckedDoubleSumOperand(a, b, eval(a, b)));
-          ASSIGN_OR_RETURN(double, next, CheckedDoubleSumAdd(sum, addend));
-          sum = next;
+          if (was_null && !any) {
+            sum = addend;
+            comp = 0.0;
+          } else {
+            RETURN_IF_FAIL(
+                agg_detail::CheckedNeumaierSumAdd(sum, comp, addend));
+          }
           any = true;
         }
         if (any) {
@@ -1263,19 +1435,31 @@ Status ParallelAggregationExecutor::AccumulateLSTableBlock(
         break;
       }
       case AggregationType::kAvg: {
+        if (state->avg_all_ints[index]) {
+          if (state->counts[index] > 0) {
+            agg_detail::FlushInt128ToDoubleComp(
+                state->avg_int128_totals[index],
+                state->values[index].value.double_value,
+                state->double_compensations[index]);
+          }
+          state->avg_all_ints[index] = false;
+        }
         double& total = state->values[index].value.double_value;
+        double& comp = state->double_compensations[index];
         int64_t& cnt = state->counts[index];
         if (!lhs_col.has_null && !rhs_col.has_null) {
           if (rows == nullptr) {
             for (size_t r = 0; r < count; ++r) {
-              total += eval(std::bit_cast<double>(lhs_data[r]),
-                            std::bit_cast<double>(rhs_data[r]));
+              agg_detail::NeumaierAdd(total, comp,
+                                      eval(std::bit_cast<double>(lhs_data[r]),
+                                           std::bit_cast<double>(rhs_data[r])));
             }
           } else {
             for (size_t i = 0; i < count; ++i) {
               const uint32_t r = rows[i];
-              total += eval(std::bit_cast<double>(lhs_data[r]),
-                            std::bit_cast<double>(rhs_data[r]));
+              agg_detail::NeumaierAdd(total, comp,
+                                      eval(std::bit_cast<double>(lhs_data[r]),
+                                           std::bit_cast<double>(rhs_data[r])));
             }
           }
           cnt += static_cast<int64_t>(count);
@@ -1286,8 +1470,9 @@ Status ParallelAggregationExecutor::AccumulateLSTableBlock(
             if (lhs_col.IsNull(r) || rhs_col.IsNull(r)) {
               continue;
             }
-            total += eval(std::bit_cast<double>(lhs_data[r]),
-                          std::bit_cast<double>(rhs_data[r]));
+            agg_detail::NeumaierAdd(total, comp,
+                                    eval(std::bit_cast<double>(lhs_data[r]),
+                                         std::bit_cast<double>(rhs_data[r])));
             ++cnt;
           }
         }
@@ -1481,7 +1666,9 @@ Status ParallelAggregationExecutor::Merge(PartialState* destination,
           destination->counts[index] = source.counts[index];
         } else {
           for (const Value& value : source.distinct_values[index]) {
-            if (!destination->InsertDistinct(index, value)) {
+            ASSIGN_OR_RETURN(bool, inserted,
+                             destination->TryInsertDistinct(index, value));
+            if (!inserted) {
               continue;
             }
             RETURN_IF_FAIL(AccumulateStatValue(destination, index, value, {}));
@@ -1510,11 +1697,38 @@ Status ParallelAggregationExecutor::Merge(PartialState* destination,
         if (!source.values[index].IsNull()) {
           if (destination->values[index].IsNull()) {
             destination->values[index] = source.values[index];
+            destination->double_compensations[index] =
+                source.double_compensations[index];
+          } else if (destination->values[index].type == ValueType::kDouble &&
+                     source.values[index].type == ValueType::kDouble) {
+            double running = destination->values[index].value.double_value;
+            double& comp = destination->double_compensations[index];
+            RETURN_IF_FAIL(agg_detail::CheckedNeumaierSumAdd(
+                running, comp, source.values[index].value.double_value));
+            if (std::isfinite(source.double_compensations[index]) &&
+                source.double_compensations[index] != 0.0) {
+              RETURN_IF_FAIL(agg_detail::CheckedNeumaierSumAdd(
+                  running, comp, source.double_compensations[index]));
+            }
+            destination->values[index] = Value(running);
           } else {
             relational_detail::AggregateAccumulator merged_sum(&aggregate,
                                                                &input_schema_);
-            RETURN_IF_FAIL(merged_sum.Add(destination->values[index]));
-            RETURN_IF_FAIL(merged_sum.Add(source.values[index]));
+            Value dest_val = destination->values[index];
+            if (dest_val.type == ValueType::kDouble) {
+              dest_val = Value(agg_detail::NeumaierResult(
+                  dest_val.value.double_value,
+                  destination->double_compensations[index]));
+              destination->double_compensations[index] = 0.0;
+            }
+            Value src_val = source.values[index];
+            if (src_val.type == ValueType::kDouble) {
+              src_val = Value(agg_detail::NeumaierResult(
+                  src_val.value.double_value,
+                  source.double_compensations[index]));
+            }
+            RETURN_IF_FAIL(merged_sum.Add(dest_val));
+            RETURN_IF_FAIL(merged_sum.Add(src_val));
             ASSIGN_OR_RETURN(Value, total, merged_sum.TryFinish());
             destination->values[index] = std::move(total);
           }
@@ -1527,6 +1741,16 @@ Status ParallelAggregationExecutor::Merge(PartialState* destination,
         if (destination->counts[index] == 0) {
           destination->values[index] = source.values[index];
           destination->counts[index] = source.counts[index];
+          destination->double_compensations[index] =
+              source.double_compensations[index];
+          destination->avg_int128_totals[index] =
+              source.avg_int128_totals[index];
+          destination->avg_all_ints[index] = source.avg_all_ints[index];
+        } else if (destination->avg_all_ints[index] &&
+                   source.avg_all_ints[index]) {
+          destination->avg_int128_totals[index] +=
+              source.avg_int128_totals[index];
+          destination->counts[index] += source.counts[index];
         } else if (destination->values[index].type == ValueType::kNumeric &&
                    source.values[index].type == ValueType::kNumeric) {
           ASSIGN_OR_RETURN(
@@ -1535,21 +1759,64 @@ Status ParallelAggregationExecutor::Merge(PartialState* destination,
                               source.values[index].value.numeric_value));
           destination->values[index] = Value::Numeric(next);
           destination->counts[index] += source.counts[index];
+          destination->avg_all_ints[index] = false;
         } else if (destination->values[index].type == ValueType::kNumeric ||
                    source.values[index].type == ValueType::kNumeric) {
           const double lhs =
               destination->values[index].type == ValueType::kNumeric
                   ? destination->values[index].value.numeric_value.ToDouble()
-                  : destination->values[index].value.double_value;
+                  : (destination->avg_all_ints[index]
+                         ? static_cast<double>(
+                               destination->avg_int128_totals[index])
+                         : agg_detail::NeumaierResult(
+                               destination->values[index].value.double_value,
+                               destination->double_compensations[index]));
           const double rhs =
               source.values[index].type == ValueType::kNumeric
                   ? source.values[index].value.numeric_value.ToDouble()
-                  : source.values[index].value.double_value;
+                  : (source.avg_all_ints[index]
+                         ? static_cast<double>(source.avg_int128_totals[index])
+                         : agg_detail::NeumaierResult(
+                               source.values[index].value.double_value,
+                               source.double_compensations[index]));
           destination->values[index] = Value(lhs + rhs);
+          destination->double_compensations[index] = 0.0;
+          destination->avg_all_ints[index] = false;
           destination->counts[index] += source.counts[index];
         } else {
-          destination->values[index].value.double_value +=
-              source.values[index].value.double_value;
+          if (destination->avg_all_ints[index]) {
+            agg_detail::FlushInt128ToDoubleComp(
+                destination->avg_int128_totals[index],
+                destination->values[index].value.double_value,
+                destination->double_compensations[index]);
+            destination->avg_all_ints[index] = false;
+          }
+          if (source.avg_all_ints[index]) {
+            double rhs = 0.0;
+            double rhs_comp = 0.0;
+            agg_detail::FlushInt128ToDoubleComp(source.avg_int128_totals[index],
+                                                rhs, rhs_comp);
+            agg_detail::NeumaierAdd(
+                destination->values[index].value.double_value,
+                destination->double_compensations[index], rhs);
+            if (rhs_comp != 0.0) {
+              agg_detail::NeumaierAdd(
+                  destination->values[index].value.double_value,
+                  destination->double_compensations[index], rhs_comp);
+            }
+          } else {
+            agg_detail::NeumaierAdd(
+                destination->values[index].value.double_value,
+                destination->double_compensations[index],
+                source.values[index].value.double_value);
+            if (std::isfinite(source.double_compensations[index]) &&
+                source.double_compensations[index] != 0.0) {
+              agg_detail::NeumaierAdd(
+                  destination->values[index].value.double_value,
+                  destination->double_compensations[index],
+                  source.double_compensations[index]);
+            }
+          }
           destination->counts[index] += source.counts[index];
         }
         break;
@@ -1563,10 +1830,17 @@ Status ParallelAggregationExecutor::Merge(PartialState* destination,
         }
         if (!source.values[index].IsNull() &&
             (destination->values[index].type != ValueType::kDouble ||
-             !std::isnan(destination->values[index].value.double_value)) &&
-            (destination->values[index].IsNull() ||
-             source.values[index] < destination->values[index])) {
-          destination->values[index] = source.values[index];
+             !std::isnan(destination->values[index].value.double_value))) {
+          if (destination->values[index].IsNull()) {
+            destination->values[index] = source.values[index];
+          } else {
+            ASSIGN_OR_RETURN(
+                bool, is_less,
+                source.values[index].TryLess(destination->values[index]));
+            if (is_less) {
+              destination->values[index] = source.values[index];
+            }
+          }
         }
         break;
       case AggregationType::kMax:
@@ -1577,10 +1851,17 @@ Status ParallelAggregationExecutor::Merge(PartialState* destination,
         }
         if (!source.values[index].IsNull() &&
             (destination->values[index].type != ValueType::kDouble ||
-             !std::isnan(destination->values[index].value.double_value)) &&
-            (destination->values[index].IsNull() ||
-             destination->values[index] < source.values[index])) {
-          destination->values[index] = source.values[index];
+             !std::isnan(destination->values[index].value.double_value))) {
+          if (destination->values[index].IsNull()) {
+            destination->values[index] = source.values[index];
+          } else {
+            ASSIGN_OR_RETURN(
+                bool, is_less,
+                destination->values[index].TryLess(source.values[index]));
+            if (is_less) {
+              destination->values[index] = source.values[index];
+            }
+          }
         }
         break;
       case AggregationType::kCount:
@@ -1761,12 +2042,27 @@ Value ParallelAggregationExecutor::FinalizeStat(const PartialState& state,
   }
 }
 
-Row ParallelAggregationExecutor::Finalize(PartialState&& state) const {
+StatusOr<Row> ParallelAggregationExecutor::Finalize(
+    PartialState&& state) const {
   for (size_t index = 0; index < aggregates_.size(); ++index) {
     const auto& aggregate =
         aggregates_[index].expression->AsAggregateExpression();
     if (IsStatisticalAggregate(aggregate.GetType())) {
       state.values[index] = FinalizeStat(state, index);
+      continue;
+    }
+    if (aggregate.GetType() == AggregationType::kSum) {
+      if (state.values[index].type == ValueType::kDouble &&
+          !state.values[index].IsNull()) {
+        const double raw = state.values[index].value.double_value;
+        const double final_sum =
+            agg_detail::NeumaierResult(raw, state.double_compensations[index]);
+        if (std::isfinite(raw) && std::isinf(final_sum)) {
+          return StatusError(StatusCode::kIsInfinity,
+                             "SUM overflow: result is infinite");
+        }
+        state.values[index] = Value(final_sum);
+      }
       continue;
     }
     if (aggregate.GetType() != AggregationType::kAvg) {
@@ -1783,9 +2079,14 @@ Row ParallelAggregationExecutor::Finalize(PartialState&& state) const {
               ? Value::Numeric(avg.Value())
               : Value(state.values[index].value.numeric_value.ToDouble() /
                       static_cast<double>(state.counts[index]));
+    } else if (state.avg_all_ints[index]) {
+      state.values[index] = Value(agg_detail::FinalizeInt128Avg(
+          state.avg_int128_totals[index], state.counts[index]));
     } else {
-      state.values[index].value.double_value /=
-          static_cast<double>(state.counts[index]);
+      state.values[index] = Value(
+          agg_detail::NeumaierResult(state.values[index].value.double_value,
+                                     state.double_compensations[index]) /
+          static_cast<double>(state.counts[index]));
     }
   }
   return Row(std::move(state.values));
@@ -1841,7 +2142,13 @@ bool ParallelAggregationExecutor::Execute(Row* destination) {
             return FailWith(st);
           }
         }
-        *destination = Finalize(std::move(merged));
+        StatusOr<Row> finalized = Finalize(std::move(merged));
+        if (!finalized.HasValue()) {
+          errored_ = true;
+          error_ = finalized.GetStatus();
+          return FailWith(error_);
+        }
+        *destination = finalized.MoveValue();
         executed_ = true;
         return true;
       }
@@ -1931,7 +2238,13 @@ bool ParallelAggregationExecutor::Execute(Row* destination) {
       return FailWith(st);
     }
   }
-  *destination = Finalize(std::move(merged));
+  StatusOr<Row> finalized = Finalize(std::move(merged));
+  if (!finalized.HasValue()) {
+    errored_ = true;
+    error_ = finalized.GetStatus();
+    return FailWith(error_);
+  }
+  *destination = finalized.MoveValue();
   executed_ = true;
   return true;
 }

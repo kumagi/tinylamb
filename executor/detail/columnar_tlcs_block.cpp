@@ -519,6 +519,7 @@ StatusOr<bool> DecodeAndFilterBlock(
     (*col_ptrs)[c] = nullptr;
   }
   cand_rows->clear();
+  TlcsFile::MmapReadContext* read_ctx = scratch->BindReadContext(tlcs);
 
   auto decode_cond_cols_if_needed = [&]() -> Status {
     if (sched.cond_cols.empty()) {
@@ -542,7 +543,7 @@ StatusOr<bool> DecodeAndFilterBlock(
       RETURN_IF_FAIL(tlcs.DecodeBlockColumnsWithOptions(
           bidx, needed, table_schema, &scratch->blk_cond, true,
           &scratch->io_cond, {}, false, {},
-          /*allow_zero_copy_cache=*/true));
+          /*allow_zero_copy_cache=*/true, read_ctx));
       for (size_t i = 0; i < needed.size(); ++i) {
         (*col_ptrs)[needed[i]] = &scratch->blk_cond.Column(i);
       }
@@ -566,7 +567,7 @@ StatusOr<bool> DecodeAndFilterBlock(
     RETURN_IF_FAIL(tlcs.DecodeBlockColumnsWithOptions(
         bidx, sched.stage1b_cols, table_schema, &scratch->blk1b, true,
         &scratch->io1b, stage1b_len_only, false, {},
-        /*allow_zero_copy_cache=*/true));
+        /*allow_zero_copy_cache=*/true, read_ctx));
     *local_scanned += scratch->blk1b.row_count;
     for (size_t i = 0; i < sched.stage1b_cols.size(); ++i) {
       (*col_ptrs)[sched.stage1b_cols[i]] = &scratch->blk1b.Column(i);
@@ -671,7 +672,7 @@ StatusOr<bool> DecodeAndFilterBlock(
           // Materialize ONLY the surviving candidate rows for `stage1a_cols`.
           RETURN_IF_FAIL(tlcs.DecodeBlockColumnsWithOptions(
               bidx, sched.stage1a_cols, table_schema, &scratch->blk1a, true,
-              &scratch->io1a, {}, false, *cand_rows));
+              &scratch->io1a, {}, false, *cand_rows, false, read_ctx));
           (*col_ptrs)[s1a_col] = &scratch->blk1a.Column(0);
           std::erase_if(*cand_rows, [&](uint32_t r) {
             return !RowMatchesColPtrs(preds, *col_ptrs, r);
@@ -684,7 +685,7 @@ StatusOr<bool> DecodeAndFilterBlock(
       RETURN_IF_FAIL(tlcs.DecodeBlockColumnsWithOptions(
           bidx, sched.stage1a_cols, table_schema, &scratch->blk1a, true,
           &scratch->io1a, {}, false, {},
-          /*allow_zero_copy_cache=*/true));
+          /*allow_zero_copy_cache=*/true, read_ctx));
       for (size_t i = 0; i < sched.stage1a_cols.size(); ++i) {
         (*col_ptrs)[sched.stage1a_cols[i]] = &scratch->blk1a.Column(i);
       }
@@ -717,7 +718,7 @@ StatusOr<bool> DecodeAndFilterBlock(
     if (!sched.stage1c_cols.empty()) {
       RETURN_IF_FAIL(tlcs.DecodeBlockColumnsWithOptions(
           bidx, sched.stage1c_cols, table_schema, &scratch->blk1c, true,
-          &scratch->io1c, {}, false, *cand_rows));
+          &scratch->io1c, {}, false, *cand_rows, false, read_ctx));
       for (size_t i = 0; i < sched.stage1c_cols.size(); ++i) {
         (*col_ptrs)[sched.stage1c_cols[i]] = &scratch->blk1c.Column(i);
       }
@@ -738,7 +739,7 @@ StatusOr<bool> DecodeAndFilterBlock(
       RETURN_IF_FAIL(tlcs.DecodeBlockColumnsWithOptions(
           bidx, sched.stage2_cols, table_schema, &scratch->blk2, true,
           &scratch->io2, stage2_len_only, false, {},
-          /*allow_zero_copy_cache=*/true));
+          /*allow_zero_copy_cache=*/true, read_ctx));
       for (size_t i = 0; i < sched.stage2_cols.size(); ++i) {
         (*col_ptrs)[sched.stage2_cols[i]] = &scratch->blk2.Column(i);
       }
@@ -785,7 +786,7 @@ StatusOr<bool> DecodeAndFilterBlock(
           // `stage1a_cols` so downstream predicates/aggregates can read them.
           RETURN_IF_FAIL(tlcs.DecodeBlockColumnsWithOptions(
               bidx, sched.stage1a_cols, table_schema, &scratch->blk1a, true,
-              &scratch->io1a, {}, false, *cand_rows));
+              &scratch->io1a, {}, false, *cand_rows, false, read_ctx));
           (*col_ptrs)[s1a_col] = &scratch->blk1a.Column(0);
           std::erase_if(*cand_rows, [&](uint32_t r) {
             return !RowMatchesColPtrs(preds, *col_ptrs, r);
@@ -797,7 +798,7 @@ StatusOr<bool> DecodeAndFilterBlock(
       RETURN_IF_FAIL(tlcs.DecodeBlockColumnsWithOptions(
           bidx, sched.stage1a_cols, table_schema, &scratch->blk1a, true,
           &scratch->io1a, {}, false, {},
-          /*allow_zero_copy_cache=*/true));
+          /*allow_zero_copy_cache=*/true, read_ctx));
       *local_scanned += scratch->blk1a.row_count;
       for (size_t i = 0; i < sched.stage1a_cols.size(); ++i) {
         (*col_ptrs)[sched.stage1a_cols[i]] = &scratch->blk1a.Column(i);
@@ -824,7 +825,7 @@ StatusOr<bool> DecodeAndFilterBlock(
     if (!sched.stage1c_cols.empty()) {
       RETURN_IF_FAIL(tlcs.DecodeBlockColumnsWithOptions(
           bidx, sched.stage1c_cols, table_schema, &scratch->blk1c, true,
-          &scratch->io1c, {}, false, *cand_rows));
+          &scratch->io1c, {}, false, *cand_rows, false, read_ctx));
       for (size_t i = 0; i < sched.stage1c_cols.size(); ++i) {
         (*col_ptrs)[sched.stage1c_cols[i]] = &scratch->blk1c.Column(i);
       }
@@ -845,7 +846,7 @@ StatusOr<bool> DecodeAndFilterBlock(
       RETURN_IF_FAIL(tlcs.DecodeBlockColumnsWithOptions(
           bidx, sched.stage1b_cols, table_schema, &scratch->blk1b, true,
           &scratch->io1b, stage1b_len_only, false, {},
-          /*allow_zero_copy_cache=*/true));
+          /*allow_zero_copy_cache=*/true, read_ctx));
       for (size_t i = 0; i < sched.stage1b_cols.size(); ++i) {
         (*col_ptrs)[sched.stage1b_cols[i]] = &scratch->blk1b.Column(i);
       }
@@ -865,7 +866,7 @@ StatusOr<bool> DecodeAndFilterBlock(
       RETURN_IF_FAIL(tlcs.DecodeBlockColumnsWithOptions(
           bidx, sched.stage2_cols, table_schema, &scratch->blk2, true,
           &scratch->io2, stage2_len_only, false, {},
-          /*allow_zero_copy_cache=*/true));
+          /*allow_zero_copy_cache=*/true, read_ctx));
       for (size_t i = 0; i < sched.stage2_cols.size(); ++i) {
         (*col_ptrs)[sched.stage2_cols[i]] = &scratch->blk2.Column(i);
       }
@@ -878,7 +879,7 @@ StatusOr<bool> DecodeAndFilterBlock(
     RETURN_IF_FAIL(tlcs.DecodeBlockColumnsWithOptions(
         bidx, sched.stage1b_cols, table_schema, &scratch->blk1b, true,
         &scratch->io1b, stage1b_len_only, false, {},
-        /*allow_zero_copy_cache=*/true));
+        /*allow_zero_copy_cache=*/true, read_ctx));
     const uint32_t rc = scratch->blk1b.row_count;
     *local_scanned += rc;
     for (size_t i = 0; i < sched.stage1b_cols.size(); ++i) {
@@ -934,7 +935,7 @@ StatusOr<bool> DecodeAndFilterBlock(
       RETURN_IF_FAIL(tlcs.DecodeBlockColumnsWithOptions(
           bidx, sched.stage2_cols, table_schema, &scratch->blk2, true,
           &scratch->io2, stage2_len_only, false, {},
-          /*allow_zero_copy_cache=*/true));
+          /*allow_zero_copy_cache=*/true, read_ctx));
       for (size_t i = 0; i < sched.stage2_cols.size(); ++i) {
         (*col_ptrs)[sched.stage2_cols[i]] = &scratch->blk2.Column(i);
       }
@@ -943,7 +944,7 @@ StatusOr<bool> DecodeAndFilterBlock(
     return true;
   }
 
-  ASSIGN_OR_RETURN(uint32_t, rc, tlcs.BlockRowCount(bidx));
+  ASSIGN_OR_RETURN(uint32_t, rc, tlcs.BlockRowCount(bidx, read_ctx));
   *local_scanned += rc;
   cand_rows->resize(rc);
   for (uint32_t r = 0; r < rc; ++r) {
@@ -956,7 +957,7 @@ StatusOr<bool> DecodeAndFilterBlock(
     RETURN_IF_FAIL(tlcs.DecodeBlockColumnsWithOptions(
         bidx, sched.stage2_cols, table_schema, &scratch->blk2, true,
         &scratch->io2, stage2_len_only, false, {},
-        /*allow_zero_copy_cache=*/true));
+        /*allow_zero_copy_cache=*/true, read_ctx));
     for (size_t i = 0; i < sched.stage2_cols.size(); ++i) {
       (*col_ptrs)[sched.stage2_cols[i]] = &scratch->blk2.Column(i);
     }

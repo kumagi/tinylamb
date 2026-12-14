@@ -6,11 +6,10 @@
 #include <string>
 #include <string_view>
 
-#include "query/statement.hpp"
-
 namespace tinylamb {
+class SelectStatement;
 class TransactionContext;
-}
+}  // namespace tinylamb
 
 namespace tinylamb::relational_detail {
 

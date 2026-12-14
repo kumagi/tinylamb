@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/hash.hpp"
 #include "common/parallel_work.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/flat_int_key_map.hpp"
@@ -68,10 +69,7 @@ Status FusedGroupKeyLayout::Prepare(const FusedKeyInputs& input) {
     split_right_subgid_count = 0;
   };
   const auto splitmix_i64 = [](int64_t iv) noexcept -> uint64_t {
-    uint64_t x = static_cast<uint64_t>(iv) + 0x9e3779b97f4a7c15ULL;
-    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-    return x ^ (x >> 31);
+    return SplitMix64(static_cast<uint64_t>(iv));
   };
   const auto build_flat_subgid_dict =
       [](size_t row_count, size_t max_unique, auto&& fill_hashes,

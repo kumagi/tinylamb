@@ -302,11 +302,10 @@ TEST(CascadesTest, MemoAddExpressionRejectsScanWithChildren) {
   const GroupId root = memo.Build({"a"});
 
   // Act + Assert: a scan carrying child groups does not belong to the group.
-  EXPECT_DEATH(memo.AddExpression(
-                   root, LogicalExpression{.operation = LogicalOperator::kScan,
-                                           .children = {root},
-                                           .table = "a"}),
-               "does not belong");
+  const LogicalExpression bad_scan{
+      .operation = LogicalOperator::kScan, .children = {root}, .table = "a"};
+  EXPECT_FALSE(memo.TryAddExpression(root, bad_scan).HasValue());
+  EXPECT_FALSE(memo.AddExpression(root, bad_scan));
 }
 
 TEST(CascadesTest, MemoAddExpressionRejectsJoinWithWrongArity) {
@@ -315,10 +314,10 @@ TEST(CascadesTest, MemoAddExpressionRejectsJoinWithWrongArity) {
   const GroupId root = memo.Build({"a"});
 
   // Act + Assert: a join must have exactly two child groups.
-  EXPECT_DEATH(memo.AddExpression(
-                   root, LogicalExpression{.operation = LogicalOperator::kJoin,
-                                           .children = {root, root, root}}),
-               "one or two child groups");
+  const LogicalExpression bad_join{.operation = LogicalOperator::kJoin,
+                                   .children = {root, root, root}};
+  EXPECT_FALSE(memo.TryAddExpression(root, bad_join).HasValue());
+  EXPECT_FALSE(memo.AddExpression(root, bad_join));
 }
 
 TEST(CascadesTest, MemoAddExpressionRejectsNonEquivalentJoin) {
@@ -332,11 +331,10 @@ TEST(CascadesTest, MemoAddExpressionRejectsNonEquivalentJoin) {
 
   // Act + Assert: joining {b} with {a} inside the {a} group produces a union
   // that is not equivalent to the target group's relations.
-  EXPECT_DEATH(
-      memo.AddExpression(a_group,
-                         LogicalExpression{.operation = LogicalOperator::kJoin,
-                                           .children = {b_group, a_group}}),
-      "not equivalent");
+  const LogicalExpression mismatched_join{.operation = LogicalOperator::kJoin,
+                                          .children = {b_group, a_group}};
+  EXPECT_FALSE(memo.TryAddExpression(a_group, mismatched_join).HasValue());
+  EXPECT_FALSE(memo.AddExpression(a_group, mismatched_join));
 }
 
 TEST(CascadesTest, PatternChildMismatchFailsToMatch) {
@@ -500,19 +498,15 @@ TEST(CascadesTest, PhysicalPropertiesKeysKeepColumnComponentsDistinct) {
   const ColumnName catalog_with_period("catalog.schema", "column");
   const ColumnName name_with_period("catalog", "schema.column");
   const ColumnName unqualified("", "catalog.schema.column");
-  for (auto member :
-       {&PhysicalProperties::ordering, &PhysicalProperties::partition_by,
-        &PhysicalProperties::bloom_filter_keys}) {
-    PhysicalProperties first;
-    PhysicalProperties second;
-    PhysicalProperties third;
-    first.*member = {catalog_with_period};
-    second.*member = {name_with_period};
-    third.*member = {unqualified};
-    EXPECT_NE(first.Key(), second.Key());
-    EXPECT_NE(first.Key(), third.Key());
-    EXPECT_NE(second.Key(), third.Key());
-  }
+  PhysicalProperties first;
+  PhysicalProperties second;
+  PhysicalProperties third;
+  first.ordering = {catalog_with_period};
+  second.ordering = {name_with_period};
+  third.ordering = {unqualified};
+  EXPECT_NE(first.Key(), second.Key());
+  EXPECT_NE(first.Key(), third.Key());
+  EXPECT_NE(second.Key(), third.Key());
 }
 
 TEST(CascadesTest, OrderingPenaltyUsesSelectiveJoinOutput) {
@@ -751,20 +745,21 @@ TEST(CascadesTest, MemoAddExpressionValidatesSingleChildOperators) {
   LogicalExpression no_predicate;
   no_predicate.operation = LogicalOperator::kSelection;
   no_predicate.children = {scan};
-  EXPECT_DEATH(memo.AddExpression(derived, no_predicate),
-               "selection must carry a predicate");
+  EXPECT_FALSE(memo.TryAddExpression(derived, no_predicate).HasValue());
+  EXPECT_FALSE(memo.AddExpression(derived, no_predicate));
   // ...and must preserve the group's relation set.
   LogicalExpression wrong_relations;
   wrong_relations.operation = LogicalOperator::kSelection;
   wrong_relations.children = {join_root};
   wrong_relations.predicate = EqExp("a.x", Value(1));
-  EXPECT_DEATH(memo.AddExpression(derived, wrong_relations),
-               "preserve the group");
+  EXPECT_FALSE(memo.TryAddExpression(derived, wrong_relations).HasValue());
+  EXPECT_FALSE(memo.AddExpression(derived, wrong_relations));
   // Projections need a target list.
   LogicalExpression no_targets;
   no_targets.operation = LogicalOperator::kProjection;
   no_targets.children = {scan};
-  EXPECT_DEATH(memo.AddExpression(derived, no_targets), "target list");
+  EXPECT_FALSE(memo.TryAddExpression(derived, no_targets).HasValue());
+  EXPECT_FALSE(memo.AddExpression(derived, no_targets));
 }
 
 TEST(CascadesTest, SelectionWithinPatternMatchesOnlyCoveredPredicates) {
@@ -1212,7 +1207,8 @@ TEST(CascadesTest, SetOperationValidatesArityRelationsAndDropsProperties) {
 
   LogicalExpression invalid = expression;
   invalid.children = {left};
-  EXPECT_DEATH(memo.AddExpression(set, invalid), "at least two children");
+  EXPECT_FALSE(memo.TryAddExpression(set, invalid).HasValue());
+  EXPECT_FALSE(memo.AddExpression(set, invalid));
 }
 
 TEST(CascadesTest, UnionDistinctRewriteAddsUnionAllAndDistinctAlternative) {
@@ -1646,20 +1642,20 @@ TEST(CascadesTest, UnionAllLimitCapsEveryChildAndKeepsGlobalLimit) {
       }));
 }
 
-TEST(CascadesTest, PropertyKeysIncludeAccessMethodLimitHintAndDistribution) {
+TEST(CascadesTest, PropertyKeysIncludeAccessMethodLimitHintAndWriteIntent) {
   // Arrange: properties that differ only in the scheduling/hint fields.
   PhysicalProperties base;
   PhysicalProperties hinted = base;
   hinted.limit_hint = 10;
   PhysicalProperties indexed = base;
   indexed.access_method = AccessMethod::kPreferIndex;
-  PhysicalProperties distributed = base;
-  distributed.distribution = Distribution::kSingleNode;
+  PhysicalProperties wait_intent = base;
+  wait_intent.wait_for_write_intent = false;
 
   // Act + Assert: every distinguishing field participates in the cache key.
   EXPECT_NE(base.Key(), hinted.Key());
   EXPECT_NE(base.Key(), indexed.Key());
-  EXPECT_NE(base.Key(), distributed.Key());
+  EXPECT_NE(base.Key(), wait_intent.Key());
 }
 
 TEST(CascadesTest, MemoDumpsGroupsAndExpressions) {
@@ -2030,21 +2026,20 @@ TEST(CascadesTest, InferJoinPredicatesCopiesConstantsAcrossEquals) {
   EXPECT_NE(b.filter->ToString().find('1'), std::string::npos);
 }
 
-TEST(CascadesTest,
-     PhysicalPropertiesExtendedKeysIncludeCollationAndPartitioning) {
+TEST(CascadesTest, PhysicalPropertiesExtendedKeysIncludeCollationAndFlags) {
   PhysicalProperties props;
   props.ordering = {ColumnName("x")};
   props.sort_ascending = {true};
   props.collation = "en_US";
-  props.partition_by = {ColumnName("dept")};
-  props.bloom_filter_keys = {ColumnName("k")};
-  props.is_unique = true;
+  props.distinct = true;
+  props.require_row_position = true;
+  props.wait_for_write_intent = true;
 
   const std::string key = props.Key();
   EXPECT_NE(key.find("col:en_US"), std::string::npos);
-  EXPECT_NE(key.find("p:dept"), std::string::npos);
-  EXPECT_NE(key.find("bf:k"), std::string::npos);
-  EXPECT_NE(key.find("uniq:1"), std::string::npos);
+  EXPECT_NE(key.find("distinct:1"), std::string::npos);
+  EXPECT_NE(key.find("rowpos:1"), std::string::npos);
+  EXPECT_NE(key.find("wait:1"), std::string::npos);
 }
 
 TEST(CascadesTest, EliminateSortUnderUnorderedAggregation) {

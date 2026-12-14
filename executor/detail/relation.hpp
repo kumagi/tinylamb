@@ -47,7 +47,7 @@ struct Relation {
   // Immutable shared row buffer for zero-copy MaterializeRelation / CTE / cache
   // replay. Detached via Copy-on-Write in EnsureRowsMaterializedChecked() on
   // mutation.
-  std::shared_ptr<const SharedRowBuffer> shared_rows;
+  std::shared_ptr<SharedRowBuffer> shared_rows;
   // Structure-of-Arrays columnar batches. Producers may leave `rows` empty and
   // populate `columnar` instead; legacy consumers materialize `rows` via
   // EnsureRowsMaterialized() when needed, while columnar operators consume
@@ -98,8 +98,7 @@ struct Relation {
   }
 
   void FreezeSharedRows();
-  void SetSharedRows(std::shared_ptr<const SharedRowBuffer> buf,
-                     bool uniform_types);
+  void SetSharedRows(std::shared_ptr<SharedRowBuffer> buf, bool uniform_types);
 
   [[nodiscard]] bool HasColumnar() const noexcept {
     return !HasSpill() && columnar != nullptr;
@@ -459,7 +458,7 @@ struct Relation {
   // charges in bounded batches (never concurrently: parallel operators merge
   // separately built Relations) so the shared atomic stops being the
   // serialization point of every parallel scan/join row append.
-  void FlushPendingCharge();
+  [[nodiscard]] bool FlushPendingCharge();
   Status SealSpillTail();
   void AddRowSlowWithBytes(Row row, size_t bytes, size_t flush_granularity);
 

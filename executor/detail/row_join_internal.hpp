@@ -87,7 +87,7 @@ namespace tinylamb::relational_detail::row_join_detail {
 // after the probe. Residuals must be pure positional programs; callers exclude
 // null-safe keys.
 constexpr size_t kParallelProbeMinLeftRows = 16384;
-constexpr size_t kParallelProbeChunk = 8192;
+constexpr size_t kParallelProbeChunk = 512;
 
 // A row-only residual can run on probe workers without entering the shared
 // transaction/evaluator context. Preserve conjunct order and short circuiting.
@@ -125,9 +125,8 @@ inline bool IsDeclaredUsingEquality(
 
 inline std::optional<std::vector<BytecodeProgram>> CompileProbeResiduals(
     const std::vector<Expression>& predicates, const Schema& schema) {
-  static const bool disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PARALLEL_JOIN_RESIDUAL") !=
-      nullptr;
+  const bool disabled = ::tinylamb::platform::EnvTruthy(
+      "TINYLAMB_DISABLE_PARALLEL_JOIN_RESIDUAL");
   if (predicates.empty() || disabled || !BytecodeEnabled()) {
     return std::nullopt;
   }
@@ -162,9 +161,8 @@ Status ParallelHashProbe(  // NOLINT(misc-use-anonymous-namespace)
   const std::span<const Row> left_rows = left.InMemoryRows();
   const bool can_move_left = !left.HasSharedRowsOnly();
   const size_t total = left_rows.size();
-  static const bool release_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PARALLEL_PROBE_RELEASE") !=
-      nullptr;
+  const bool release_disabled = ::tinylamb::platform::EnvTruthy(
+      "TINYLAMB_DISABLE_PARALLEL_PROBE_RELEASE");
   const size_t num_chunks =
       (total + kParallelProbeChunk - 1) / kParallelProbeChunk;
   worker_count = std::min({worker_count, num_chunks, total});
@@ -180,11 +178,15 @@ Status ParallelHashProbe(  // NOLINT(misc-use-anonymous-namespace)
     size_t value{0};
   };
   std::vector<PaddedComparison> comparisons(worker_count);
-  const bool use_private_bits = build_matched != nullptr &&
-                                build_base != nullptr && worker_count > 1 &&
-                                worker_count <= 8;
   const size_t bitset_words =
-      use_private_bits ? (build_matched->size() + 63) / 64 : 0;
+      (build_matched != nullptr && build_base != nullptr && worker_count > 1)
+          ? (build_matched->size() + 63) / 64
+          : 0;
+  QueryMemoryCharge bits_charge;
+  const size_t bits_bytes = worker_count * bitset_words * sizeof(uint64_t);
+  const bool use_private_bits =
+      build_matched != nullptr && build_base != nullptr && worker_count > 1 &&
+      (bits_bytes == 0 || bits_charge.TryAdd(bits_bytes));
   std::vector<std::vector<uint64_t>> worker_bits;
   if (use_private_bits && bitset_words > 0) {
     worker_bits.resize(worker_count);
@@ -201,9 +203,11 @@ Status ParallelHashProbe(  // NOLINT(misc-use-anonymous-namespace)
       local.AddRow(std::move(out_row));
     }
   };
-  if (left_outer_emit && Relation::HasAmpleMemoryBudget() && worker_count > 0) {
-    const size_t est_per_shard =
-        std::min<size_t>((total + worker_count - 1) / worker_count, 65536);
+  if (Relation::HasAmpleMemoryBudget() && worker_count > 0) {
+    const size_t per_worker = (total + worker_count - 1) / worker_count;
+    const size_t est_per_shard = left_outer_emit
+                                     ? std::min<size_t>(per_worker, 65536)
+                                     : std::min<size_t>(per_worker, 2048);
     for (Relation& shard : shards) {
       shard.rows.reserve(est_per_shard);
     }
@@ -524,6 +528,7 @@ Status ExecuteFlatBucketJoin(  // NOLINT(misc-use-anonymous-namespace)
           residuals, build_matched_bits, fixed_row_bytes));
       return *residual_error;
     }
+    const size_t flush_granularity = Relation::ChargeFlushGranularity();
     return probe_side.ForEachRow([&](const Row& probe_row) {
       bool matched = false;
       if (!skip_probe(probe_row)) {
@@ -535,7 +540,12 @@ Status ExecuteFlatBucketJoin(  // NOLINT(misc-use-anonymous-namespace)
                                         : ConcatRows(*iter->second, probe_row);
           if (matches(combined)) {
             mark_build(*iter->second);
-            result->AddRow(std::move(combined));
+            if (fixed_row_bytes != 0) {
+              result->AddRowWithKnownBytes(std::move(combined), fixed_row_bytes,
+                                           flush_granularity);
+            } else {
+              result->AddRow(std::move(combined));
+            }
             matched = true;
           }
         }
@@ -610,7 +620,21 @@ Status ForEachRowChunk(Relation& rel, size_t chunk_bytes, Fn&& fn) {
     if (!chunk.empty() && charge.Bytes() + bytes > chunk_bytes) {
       flush();
     }
-    charge.Add(bytes);
+    if (!charge.TryAdd(bytes)) {
+      if (!chunk.empty()) {
+        flush();
+      }
+      if (first != Status::kSuccess) {
+        return;
+      }
+      if (!charge.TryAdd(bytes)) {
+        // Admit one oversized row and flush immediately so tight budgets
+        // never stall single-row progress.
+        chunk.push_back(row);
+        flush();
+        return;
+      }
+    }
     chunk.push_back(row);
   });
   if (first == Status::kSuccess) {

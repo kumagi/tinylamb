@@ -12,7 +12,6 @@
 #include "executor/detail/relation.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "page/row_position.hpp"
-#include "query/statement.hpp"
 #include "type/row.hpp"
 
 namespace tinylamb {

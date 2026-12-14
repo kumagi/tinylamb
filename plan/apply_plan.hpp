@@ -35,6 +35,9 @@ class ApplyPlan final : public PlanBase {
   ApplyPlan& operator=(ApplyPlan&&) = delete;
   ~ApplyPlan() override = default;
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kApply;
+  }
   Executor EmitExecutor(TransactionContext& ctx) const override;
 
   [[nodiscard]] const Table* ScanSource() const override { return nullptr; }

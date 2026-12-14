@@ -5,10 +5,36 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <charconv>
+#include <ranges>
+#include <string>
+#include <string_view>
+#include <unordered_set>
+#include <vector>
 
+#include "common/string_util.hpp"
+#include "expression/aggregate_expression.hpp"
+#include "expression/array_expression.hpp"
+#include "expression/binary_expression.hpp"
+#include "expression/case_expression.hpp"
+#include "expression/cast_expression.hpp"
+#include "expression/column_value.hpp"
+#include "expression/constant_value.hpp"
+#include "expression/expression.hpp"
+#include "expression/function_call_expression.hpp"
+#include "expression/in_expression.hpp"
+#include "expression/interval_expression.hpp"
+#include "expression/lambda_expression.hpp"
+#include "expression/parameter_slot.hpp"
+#include "expression/unary_expression.hpp"
+#include "expression/window_function_expression.hpp"
 #include "query/select_rewrites.hpp"
+
+namespace tinylamb {
+class Table;
+}  // namespace tinylamb
 
 namespace tinylamb::select_rewrite_detail {
 
@@ -76,6 +102,185 @@ struct RuntimeUniqueColInfo {
 RuntimeUniqueColInfo InspectRuntimeUniqueNonNullColumn(
     TransactionContext& ctx, const std::string& table_name,
     std::string_view col_name);
+
+bool IsCleanImmutableTableSnapshot(const Table& table, TransactionContext& ctx);
+
+bool IsColumnCertifiedUniqueNotNull(const Table& table, slot_t col_idx,
+                                    TransactionContext& ctx,
+                                    bool verify_dense_key = false);
+
+inline bool ExprAstEquals(  // NOLINT(misc-no-recursion)
+    const Expression& a, const Expression& b);
+
+inline bool ExprVectorsAstEqual(  // NOLINT(misc-no-recursion)
+    const std::vector<Expression>& a, const std::vector<Expression>& b) {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (!ExprAstEquals(a[i], b[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+inline bool WindowOrderTermsAstEqual(  // NOLINT(misc-no-recursion)
+    const std::vector<WindowOrderTerm>& a,
+    const std::vector<WindowOrderTerm>& b) {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (a[i].ascending != b[i].ascending ||
+        a[i].nulls_first != b[i].nulls_first ||
+        !ExprAstEquals(a[i].expression, b[i].expression)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+inline bool ExprAstEquals(  // NOLINT(misc-no-recursion)
+    const Expression& a, const Expression& b) {
+  if (a == b) {
+    return true;
+  }
+  if (!a || !b || a->Type() != b->Type()) {
+    return false;
+  }
+  switch (a->Type()) {
+    case TypeTag::kColumnValue: {
+      const ColumnName& ca = a->AsColumnValue().GetColumnName();
+      const ColumnName& cb = b->AsColumnValue().GetColumnName();
+      return IdentifierEquals(ca.schema, cb.schema) &&
+             IdentifierEquals(ca.name, cb.name);
+    }
+    case TypeTag::kConstantValue: {
+      if (dynamic_cast<const ParameterSlot*>(a.get()) != nullptr ||
+          dynamic_cast<const ParameterSlot*>(b.get()) != nullptr) {
+        return false;
+      }
+      const auto& ca = a->AsConstantValue();
+      const auto& cb = b->AsConstantValue();
+      const Value& va = ca.GetValue();
+      const Value& vb = cb.GetValue();
+      if (va.IsNull() || vb.IsNull()) {
+        return va.IsNull() && vb.IsNull() && va.type == vb.type &&
+               ca.GetTextDomain() == cb.GetTextDomain();
+      }
+      return ca.GetTextDomain() == cb.GetTextDomain() && va.type == vb.type &&
+             va.IsUnsigned() == vb.IsUnsigned() &&
+             va.IsInterval() == vb.IsInterval() &&
+             va.Collation() == vb.Collation() && va == vb;
+    }
+    case TypeTag::kBinaryExp: {
+      const auto& ba = a->AsBinaryExpression();
+      const auto& bb = b->AsBinaryExpression();
+      return ba.Op() == bb.Op() && ExprAstEquals(ba.Left(), bb.Left()) &&
+             ExprAstEquals(ba.Right(), bb.Right());
+    }
+    case TypeTag::kUnaryExp: {
+      const auto& ua = a->AsUnaryExpression();
+      const auto& ub = b->AsUnaryExpression();
+      return ua.Op() == ub.Op() && ExprAstEquals(ua.Child(), ub.Child());
+    }
+    case TypeTag::kCastExp: {
+      const auto& ca = a->AsCastExpression();
+      const auto& cb = b->AsCastExpression();
+      return ca.TargetValueType() == cb.TargetValueType() &&
+             ca.ReturnNullOnError() == cb.ReturnNullOnError() &&
+             IdentifierEquals(ca.TargetTypeName(), cb.TargetTypeName()) &&
+             ExprAstEquals(ca.Child(), cb.Child());
+    }
+    case TypeTag::kFunctionCallExp: {
+      const auto& fa = a->AsFunctionCallExpression();
+      const auto& fb = b->AsFunctionCallExpression();
+      return fa.FuncId() == fb.FuncId() &&
+             IdentifierEquals(fa.FuncName(), fb.FuncName()) &&
+             ExprVectorsAstEqual(fa.Args(), fb.Args());
+    }
+    case TypeTag::kInExp: {
+      const auto& ia = a->AsInExpression();
+      const auto& ib = b->AsInExpression();
+      return ExprAstEquals(ia.child_, ib.child_) &&
+             ExprVectorsAstEqual(ia.List(), ib.List());
+    }
+    case TypeTag::kCaseExp: {
+      const auto& ca = a->AsCaseExpression();
+      const auto& cb = b->AsCaseExpression();
+      if (ca.IsFromIf() != cb.IsFromIf() ||
+          ca.when_clauses_.size() != cb.when_clauses_.size() ||
+          !ExprAstEquals(ca.else_clause_, cb.else_clause_)) {
+        return false;
+      }
+      for (size_t i = 0; i < ca.when_clauses_.size(); ++i) {
+        if (!ExprAstEquals(ca.when_clauses_[i].first,
+                           cb.when_clauses_[i].first) ||
+            !ExprAstEquals(ca.when_clauses_[i].second,
+                           cb.when_clauses_[i].second)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    case TypeTag::kArrayExp: {
+      const auto& aa = a->AsArrayExpression();
+      const auto& ab = b->AsArrayExpression();
+      return IdentifierEquals(aa.ElementSqlType(), ab.ElementSqlType()) &&
+             ExprVectorsAstEqual(aa.Elements(), ab.Elements());
+    }
+    case TypeTag::kIntervalExp: {
+      const auto& ia = a->AsIntervalExpression();
+      const auto& ib = b->AsIntervalExpression();
+      return ia.Amount() == ib.Amount() && ia.RawAmount() == ib.RawAmount() &&
+             IdentifierEquals(ia.Unit(), ib.Unit());
+    }
+    case TypeTag::kLambdaExp: {
+      const auto& la = a->AsLambdaExpression();
+      const auto& lb = b->AsLambdaExpression();
+      return la.Parameters() == lb.Parameters() &&
+             ExprAstEquals(la.Body(), lb.Body());
+    }
+    case TypeTag::kAggregateExp: {
+      const auto& aa = a->AsAggregateExpression();
+      const auto& ab = b->AsAggregateExpression();
+      return aa.GetType() == ab.GetType() && aa.Distinct() == ab.Distinct() &&
+             aa.GetNullHandling() == ab.GetNullHandling() &&
+             aa.Having() == ab.Having() && aa.InnerLimit() == ab.InnerLimit() &&
+             aa.ArrayElementSqlType() == ab.ArrayElementSqlType() &&
+             ExprAstEquals(aa.Child(), ab.Child()) &&
+             ExprAstEquals(aa.SecondaryArg(), ab.SecondaryArg()) &&
+             ExprAstEquals(aa.WhereFilter(), ab.WhereFilter()) &&
+             ExprAstEquals(aa.HavingCondition(), ab.HavingCondition()) &&
+             ExprVectorsAstEqual(aa.TrailingArgs(), ab.TrailingArgs()) &&
+             ExprVectorsAstEqual(aa.InnerGroupBy(), ab.InnerGroupBy()) &&
+             WindowOrderTermsAstEqual(aa.InnerOrderBy(), ab.InnerOrderBy());
+    }
+    case TypeTag::kWindowFunctionExp: {
+      const auto& wa = a->AsWindowFunctionCallExpression();
+      const auto& wb = b->AsWindowFunctionCallExpression();
+      return IdentifierEquals(wa.function, wb.function) &&
+             wa.distinct == wb.distinct && wa.has_frame == wb.has_frame &&
+             wa.frame_unit == wb.frame_unit &&
+             wa.frame_start.type == wb.frame_start.type &&
+             wa.frame_end.type == wb.frame_end.type &&
+             wa.exclusion == wb.exclusion &&
+             wa.respect_nulls == wb.respect_nulls &&
+             wa.ignore_nulls == wb.ignore_nulls &&
+             wa.inner_limit == wb.inner_limit &&
+             ExprAstEquals(wa.frame_start.offset, wb.frame_start.offset) &&
+             ExprAstEquals(wa.frame_end.offset, wb.frame_end.offset) &&
+             ExprAstEquals(wa.where_filter, wb.where_filter) &&
+             ExprVectorsAstEqual(wa.args, wb.args) &&
+             ExprVectorsAstEqual(wa.partition_by, wb.partition_by) &&
+             WindowOrderTermsAstEqual(wa.inner_order_by, wb.inner_order_by) &&
+             WindowOrderTermsAstEqual(wa.order_by, wb.order_by);
+    }
+    default:
+      return false;
+  }
+}
 
 bool TpcdsExprHasParam(const Expression& expr);
 

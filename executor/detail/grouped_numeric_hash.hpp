@@ -16,6 +16,7 @@
 #include <string_view>
 #include <vector>
 
+#include "common/hash.hpp"
 #include "executor/detail/grouped_output_sink.hpp"
 #include "executor/detail/relation.hpp"
 
@@ -99,17 +100,16 @@ class GroupedNumericHash {
       : keys_(std::move(keys)), track_matches_(track_matches) {}
 
   GroupedOutputSink Sink() {
-    return {
-        .begin = [this](const Schema& schema, size_t rows,
-                        size_t workers) -> StatusOr<bool> {
-          try {
-            return Begin(schema, rows, workers);
-          } catch (const std::bad_alloc&) {
-            return Status::kNoSpace;
-          }
-        },
-        .push =
-            [this](size_t worker, size_t first, std::span<const Value> cells) {
+    return {.begin = [this](const Schema& schema, size_t rows,
+                            size_t workers) -> StatusOr<bool> {
+              try {
+                return Begin(schema, rows, workers);
+              } catch (const std::bad_alloc&) {
+                return Status::kNoSpace;
+              }
+            },
+            .push = [this](size_t worker, size_t first,
+                           std::span<const Value> cells) {
               return Push(worker, first, cells);
             }};
   }
@@ -306,12 +306,8 @@ class GroupedNumericHash {
       if (cells[key].type == ValueType::kVarChar) {
         value = HashStringBytes(cells[key].AsStringView());
       } else {
-        value = static_cast<uint64_t>(cells[key].value.int_value);
-        value ^= value >> 30;
-        value *= 0xbf58476d1ce4e5b9ULL;
-        value ^= value >> 27;
-        value *= 0x94d049bb133111ebULL;
-        value ^= value >> 31;
+        value = SplitMix64Finalizer(
+            static_cast<uint64_t>(cells[key].value.int_value));
       }
       hash = (hash ^ value) * 0x100000001b3ULL;
     }

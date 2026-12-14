@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/hash.hpp"
 #include "expression/expression.hpp"
 #include "type/value.hpp"
 
@@ -93,10 +94,7 @@ struct BlockBloomSignature {
   bool has_null{false};
 
   static constexpr uint64_t HashKey(uint64_t seed_val, int64_t key) noexcept {
-    uint64_t z = static_cast<uint64_t>(key) ^ seed_val;
-    z = (z ^ (z >> 30U)) * 0xbf58476d1ce4e5b9ULL;
-    z = (z ^ (z >> 27U)) * 0x94d049bb133111ebULL;
-    return z ^ (z >> 31U);
+    return SplitMix64Finalizer(static_cast<uint64_t>(key) ^ seed_val);
   }
 
   void Init(size_t num_words, uint64_t seed_val) {

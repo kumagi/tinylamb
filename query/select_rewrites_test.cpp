@@ -18,6 +18,10 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/subquery_runtime.hpp"
+#include "expression/column_value.hpp"
+#include "expression/constant_value.hpp"
+#include "expression/expression.hpp"
+#include "expression/parameter_slot.hpp"
 #include "plan/optimizer.hpp"
 #include "plan/values_plan.hpp"
 #include "query/googlesql_ast.hpp"
@@ -1164,6 +1168,114 @@ TEST_F(SelectRewritesTest, TpcdsDisjointUnionGroupByBypassAndPlanCacheSafety) {
   ASSERT_EQ(opt_colliding.size(), 2U);
   EXPECT_EQ(opt_colliding[0][2], Value(int64_t{3}));
   EXPECT_EQ(opt_colliding[0][3], Value(int64_t{130}));
+}
+
+TEST_F(SelectRewritesTest, BypassDisjointUnionGroupByStripsNonIntConstOrderBy) {
+  ASSERT_TRUE(engine_->Execute(*ctx_, "CREATE TABLE ch_s (k INT64, v INT64);")
+                  .HasValue());
+  ASSERT_TRUE(engine_->Execute(*ctx_, "CREATE TABLE ch_w (k INT64, v INT64);")
+                  .HasValue());
+  auto ins1 = engine_->Execute(
+      *ctx_, "INSERT INTO ch_s VALUES (1, 10), (1, 20), (2, 5);");
+  ASSERT_TRUE(ins1.HasValue());
+  ins1.Value().Drain();
+  ASSERT_EQ(ins1.Value().GetStatus(), Status::kSuccess);
+  auto ins2 = engine_->Execute(
+      *ctx_, "INSERT INTO ch_w VALUES (1, 100), (2, 200), (2, 300);");
+  ASSERT_TRUE(ins2.HasValue());
+  ins2.Value().Drain();
+  ASSERT_EQ(ins2.Value().GetStatus(), Status::kSuccess);
+
+  const std::string mixed_sql =
+      "SELECT ch, col_name, k, COUNT(*), SUM(v) FROM ("
+      "  SELECT 'store' AS ch, 'ss_store_sk' AS col_name, k, v FROM ch_s "
+      "  UNION ALL "
+      "  SELECT 'web' AS ch, 'ws_ship_customer_sk' AS col_name, k, v FROM ch_w"
+      ") foo GROUP BY ch, col_name, k ORDER BY ch, col_name, 3, k LIMIT 4";
+  auto ast = ParseSelect(mixed_sql);
+  ASSERT_NE(ast, nullptr);
+  auto ord = ast->OrderBy();
+  ord.push_back({.expression = ConstantValueExp(Value()),
+                 .ascending = true,
+                 .nulls_first = std::nullopt});
+  ord.push_back({.expression = ConstantValueExp(Value(1.5)),
+                 .ascending = true,
+                 .nulls_first = std::nullopt});
+  ord.push_back({.expression = ConstantValueExp(Value(int64_t{3})),
+                 .ascending = true,
+                 .nulls_first = std::nullopt});
+  ord.push_back({.expression = std::make_shared<ParameterSlot>(
+                     0, Value(std::string("p"))),
+                 .ascending = true,
+                 .nulls_first = std::nullopt});
+  ast->SetOrderBy(std::move(ord));
+
+  const bool bypassed = BypassDisjointUnionGroupBy(ast.get());
+
+  EXPECT_TRUE(bypassed);
+  EXPECT_EQ(ast->OrderBy().size(), 8U);
+  const auto& tree = ast->GetSetOperationTree();
+  ASSERT_NE(tree, nullptr);
+  ASSERT_NE(tree->first, nullptr);
+  ASSERT_EQ(tree->branches.size(), 1U);
+  ASSERT_NE(tree->branches[0], nullptr);
+  for (const auto& branch : {tree->first, tree->branches[0]}) {
+    EXPECT_EQ(branch->GroupBy().size(), 1U);
+    ASSERT_EQ(branch->OrderBy().size(), 4U);
+    const Expression& ord0 = branch->OrderBy()[0].expression;
+    ASSERT_NE(ord0, nullptr);
+    EXPECT_EQ(ord0->Type(), TypeTag::kColumnValue);
+    EXPECT_EQ(ord0->AsColumnValue().GetColumnName().name, "k");
+    const Expression& ord1 = branch->OrderBy()[1].expression;
+    ASSERT_NE(ord1, nullptr);
+    EXPECT_EQ(ord1->Type(), TypeTag::kColumnValue);
+    EXPECT_EQ(ord1->AsColumnValue().GetColumnName().name, "k");
+    const Expression& ord2 = branch->OrderBy()[2].expression;
+    ASSERT_NE(ord2, nullptr);
+    EXPECT_EQ(ord2->Type(), TypeTag::kConstantValue);
+    EXPECT_EQ(ord2->AsConstantValue().GetValue(), Value(int64_t{3}));
+    const Expression& ord3 = branch->OrderBy()[3].expression;
+    ASSERT_NE(ord3, nullptr);
+    EXPECT_NE(dynamic_cast<const ParameterSlot*>(ord3.get()), nullptr);
+  }
+
+  const std::string all_const_sql =
+      "SELECT ch, col_name, k, COUNT(*) FROM ("
+      "  SELECT 'store' AS ch, 'ss_store_sk' AS col_name, k FROM ch_s "
+      "  UNION ALL "
+      "  SELECT 'web' AS ch, 'ws_ship_customer_sk' AS col_name, k FROM ch_w"
+      ") foo GROUP BY ch, col_name, k ORDER BY ch, col_name LIMIT 4";
+  auto all_const_ast = ParseSelect(all_const_sql);
+  ASSERT_NE(all_const_ast, nullptr);
+
+  EXPECT_TRUE(BypassDisjointUnionGroupBy(all_const_ast.get()));
+  EXPECT_EQ(all_const_ast->OrderBy().size(), 2U);
+  const auto& all_const_tree = all_const_ast->GetSetOperationTree();
+  ASSERT_NE(all_const_tree, nullptr);
+  ASSERT_NE(all_const_tree->first, nullptr);
+  ASSERT_EQ(all_const_tree->branches.size(), 1U);
+  ASSERT_NE(all_const_tree->branches[0], nullptr);
+  EXPECT_TRUE(all_const_tree->first->OrderBy().empty());
+  EXPECT_TRUE(all_const_tree->branches[0]->OrderBy().empty());
+
+  auto run_rows = [&](bool fallback, const std::string& sql) {
+    engine_->SetForceRelationalFallback(fallback);
+    auto r = engine_->Execute(*ctx_, sql);
+    EXPECT_TRUE(r.HasValue()) << engine_->LastError();
+    std::vector<Row> out;
+    if (r.HasValue()) {
+      Row row;
+      while (r.Value().Next(&row)) {
+        out.push_back(row);
+        row = Row();
+      }
+      EXPECT_EQ(r.Value().GetStatus(), Status::kSuccess) << sql;
+    }
+    engine_->SetForceRelationalFallback(false);
+    return out;
+  };
+
+  EXPECT_EQ(run_rows(false, mixed_sql), run_rows(true, mixed_sql));
 }
 
 TEST_F(SelectRewritesTest, TpcdsSelfJoinWindowAndNullKeyGuard) {
@@ -2550,6 +2662,39 @@ TEST_F(SelectRewritesTest, FoldNestedSumUnionAllBranchesDeduplicatesLeaves) {
   EXPECT_NE(
       inner.UnionAll()[0]->SelectList()[0].expression->ToString().find('2'),
       std::string::npos);
+}
+
+TEST_F(SelectRewritesTest,
+       FoldNestedSumUnionAllBranchesSkipsVolatileAndWhereSubquery) {
+  const std::vector<std::string> queries = {
+      "SELECT SUM(s) FROM ("
+      "  SELECT SUM(v + RAND()) AS s FROM t WHERE k = 1"
+      "  UNION ALL "
+      "  SELECT SUM(v + RAND()) AS s FROM t WHERE k = 1"
+      ") b",
+      "SELECT SUM(s) FROM ("
+      "  SELECT SUM(v) AS s FROM t WHERE RAND() < 0.5"
+      "  UNION ALL "
+      "  SELECT SUM(v) AS s FROM t WHERE RAND() < 0.5"
+      ") b",
+      "SELECT SUM(s) FROM ("
+      "  SELECT SUM(LENGTH(GENERATE_UUID())) AS s FROM t"
+      "  UNION ALL "
+      "  SELECT SUM(LENGTH(GENERATE_UUID())) AS s FROM t"
+      ") b",
+      "SELECT SUM(s) FROM ("
+      "  SELECT SUM(v) AS s FROM t WHERE k IN (SELECT k FROM t)"
+      "  UNION ALL "
+      "  SELECT SUM(v) AS s FROM t WHERE k IN (SELECT k FROM t)"
+      ") b",
+  };
+
+  for (const std::string& sql : queries) {
+    auto stmt = ParseSelect(sql);
+    ASSERT_NE(stmt, nullptr) << sql;
+
+    EXPECT_FALSE(FoldNestedSumUnionAllBranches(stmt.get())) << sql;
+  }
 }
 
 TEST_F(SelectRewritesTest,

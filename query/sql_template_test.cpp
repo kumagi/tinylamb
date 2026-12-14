@@ -26,6 +26,7 @@
 #include "type/type.hpp"
 #include "type/value.hpp"
 #include "type/value_type.hpp"
+#include "type/vector.hpp"
 
 namespace tinylamb {
 namespace {
@@ -1274,6 +1275,50 @@ TEST(SqlTemplateTest, TimestampCommentAndTypedArrayNormalizeOnBind) {
         *original, {Value("2026-02-01 07:00:00+02:00"), Value("not-a-ts")});
     EXPECT_FALSE(invalid.HasValue());
   }
+}
+
+TEST(SqlTemplateTest, ExpandDollarParametersBindsAndRespectsQuotes) {
+  const auto ok = ExpandDollarParameters(
+      "SELECT '$1', k FROM t WHERE id = $2 AND tag = $1 AND x = -$2",
+      {Value("a'b\\c"), Value(int64_t{-5})});
+  ASSERT_TRUE(ok.HasValue()) << ok.GetStatus();
+  EXPECT_TRUE(ok.Value().templatable);
+  EXPECT_EQ(ok.Value().required_parameter_count, 2U);
+  EXPECT_EQ(ok.Value().expanded_sql,
+            "SELECT '$1', k FROM t WHERE id = -5 AND tag = 'a\\'b\\\\c' AND "
+            "x = - -5");
+  EXPECT_EQ(ok.Value().parse_sql,
+            "SELECT '$1', k FROM t WHERE id = 0 AND tag = 'a\\'b\\\\c' AND "
+            "x = -0");
+
+  const auto rebound =
+      BindParameterizedSlots(ok.Value(), {Value("next"), Value(int64_t{42})});
+  ASSERT_TRUE(rebound.HasValue()) << rebound.GetStatus();
+  ASSERT_EQ(rebound.Value().size(), 4U);
+  EXPECT_EQ(rebound.Value()[0].AsStringView(), "$1");
+  EXPECT_EQ(rebound.Value()[1].value.int_value, 42);
+  EXPECT_EQ(rebound.Value()[2].AsStringView(), "next");
+  EXPECT_EQ(rebound.Value()[3].value.int_value, 42);
+
+  const auto null_probe = ExpandDollarParameters(
+      "SELECT a FROM t WHERE k = $1 LIMIT $2", {Value(), Value(int64_t{3})});
+  ASSERT_TRUE(null_probe.HasValue()) << null_probe.GetStatus();
+  EXPECT_FALSE(null_probe.Value().templatable);
+  EXPECT_EQ(null_probe.Value().expanded_sql,
+            "SELECT a FROM t WHERE k = NULL LIMIT 3");
+
+  EXPECT_FALSE(
+      ExpandDollarParameters("SELECT $0", {Value(int64_t{1})}).HasValue());
+  EXPECT_FALSE(
+      ExpandDollarParameters("SELECT $2", {Value(int64_t{1})}).HasValue());
+
+  std::string vec_payload;
+  ASSERT_EQ(ParseVectorText("[1.0, 2.5]", std::nullopt, &vec_payload),
+            Status::kSuccess);
+  const auto vec_ok = ExpandDollarParameters(
+      "SELECT $1", {Value::VectorFromPayload(vec_payload)});
+  ASSERT_TRUE(vec_ok.HasValue()) << vec_ok.GetStatus();
+  EXPECT_EQ(vec_ok.Value().expanded_sql, "SELECT CAST('[1,2.5]' AS VECTOR(2))");
 }
 
 }  // namespace

@@ -34,6 +34,7 @@
 #include "executor/detail/relation.hpp"
 #include "executor/detail/relational_sort_limit.hpp"
 #include "executor/detail/subquery_runtime.hpp"
+#include "executor/detail/typed_stream_aggregate.hpp"
 #include "executor/detail/window_eval.hpp"
 #include "executor/query_memory.hpp"
 #include "executor/relational.hpp"
@@ -1691,6 +1692,194 @@ TEST(ExecutorDetailDirectPart2Test, OocWindowSetOpAndCteUnderTightBudget) {
       EXPECT_FALSE(rows.empty()) << sql;
     }
     ASSERT_SUCCESS(ro.PreCommit());
+  }
+}
+
+TEST(ExecutorDetailDirectPart2Test,
+     UnorderedDictionaryAggregateEmitsColumnarAndFeedsScalar) {
+  std::atomic<size_t> outstanding{1};
+  ScopedQueryParallelismBudget par(&outstanding, 4);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("uhdict_" + RandomString()));
+  SqlEngine engine(*db);
+  {
+    TransactionContext ctx = db->BeginContext();
+    ExecSql(engine, ctx,
+            "CREATE TABLE fact (id INT64 PRIMARY KEY, hi_key INT64, "
+            "val1 INT64) USING LSTABLE");
+    constexpr int64_t kGroups = 20000;
+    constexpr int64_t kTotalRows = kGroups * 2;
+    for (int64_t base = 0; base < kTotalRows; base += 4000) {
+      std::string ins = "INSERT INTO fact VALUES ";
+      const int64_t limit = std::min(kTotalRows, base + 4000);
+      for (int64_t r = base; r < limit; ++r) {
+        if (r > base) {
+          ins += ',';
+        }
+        const int64_t k = r % kGroups;
+        ins += "(" + std::to_string(r) + "," + std::to_string(k) + "," +
+               std::to_string(k - 5000) + ")";
+      }
+      ExecSql(engine, ctx, ins);
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  auto outer_stmt = ParseSelectStmt(
+      "SELECT COUNT(*) AS n_groups, SUM(s1) AS total_s1, MAX(c) AS max_c "
+      "FROM (SELECT hi_key, COUNT(*) AS c, SUM(val1) AS s1 FROM fact "
+      "GROUP BY hi_key) g");
+  ASSERT_NE(outer_stmt, nullptr);
+  RelationalExecutor outer_rel(ro, outer_stmt);
+  std::vector<Row> outer_rows = DrainRelational(&outer_rel);
+  ASSERT_EQ(outer_rel.GetStatus(), Status::kSuccess);
+
+  ASSERT_EQ(outer_rows.size(), 1U);
+  EXPECT_EQ(outer_rows[0][0].AsInt64(), 20000);
+  EXPECT_EQ(outer_rows[0][1].AsInt64(), 199980000);
+  EXPECT_EQ(outer_rows[0][2].AsInt64(), 2);
+
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryResult, eng_res,
+      engine.Execute(ro,
+                     "SELECT COUNT(*) AS n_groups, SUM(s1) AS total_s1, "
+                     "MAX(c) AS max_c FROM (SELECT hi_key, COUNT(*) AS c, "
+                     "SUM(val1) AS s1 FROM fact GROUP BY hi_key) g"));
+  auto eng_rows = eng_res.Collect();
+  ASSERT_EQ(eng_res.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(eng_rows.size(), 1U);
+  EXPECT_EQ(eng_rows[0][0].AsInt64(), 20000);
+  EXPECT_EQ(eng_rows[0][1].AsInt64(), 199980000);
+  EXPECT_EQ(eng_rows[0][2].AsInt64(), 2);
+
+  auto inner_stmt = ParseSelectStmt(
+      "SELECT hi_key, COUNT(*) AS c, SUM(val1) AS s1 FROM fact GROUP BY "
+      "hi_key");
+  ASSERT_NE(inner_stmt, nullptr);
+  RelationalExecutor inner_rel(ro, inner_stmt);
+  std::vector<Row> inner_rows = DrainRelational(&inner_rel);
+  ASSERT_EQ(inner_rel.GetStatus(), Status::kSuccess);
+  std::ranges::sort(inner_rows, [](const Row& a, const Row& b) {
+    return a[0].AsInt64() < b[0].AsInt64();
+  });
+  ASSERT_EQ(inner_rows.size(), 20000U);
+  for (int64_t k = 0; k < 20000; ++k) {
+    EXPECT_EQ(inner_rows[static_cast<size_t>(k)][0].AsInt64(), k);
+    EXPECT_EQ(inner_rows[static_cast<size_t>(k)][1].AsInt64(), 2);
+    EXPECT_EQ(inner_rows[static_cast<size_t>(k)][2].AsInt64(), 2 * (k - 5000));
+  }
+  ASSERT_SUCCESS(ro.PreCommit());
+}
+
+TEST(ExecutorDetailDirectPart2Test,
+     ParallelCompactScalarSumInt64AndOverflowFallback) {
+  std::atomic<size_t> outstanding{1};
+  ScopedQueryParallelismBudget par(&outstanding, 4);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("pcsum_" + RandomString()));
+  auto stmt = ParseSelectStmt("SELECT SUM(v), MAX(v), COUNT(*) FROM t");
+  ASSERT_NE(stmt, nullptr);
+  std::vector<const AggregateExpression*> aggs;
+  for (const auto& item : stmt->SelectList()) {
+    ASSERT_EQ(item.expression->Type(), TypeTag::kAggregateExp);
+    aggs.push_back(&item.expression->AsAggregateExpression());
+  }
+  const Schema schema("t", {Column("v", ValueType::kInt64)});
+  auto run_case = [&](const std::vector<Value>& vals, bool columnar,
+                      std::optional<Row>* out_row,
+                      size_t* out_parallel) -> Status {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    relational_detail::ExecutionRuntime runtime;
+    ro.set_execution_runtime(&runtime);
+    relational_detail::Relation input(&runtime);
+    input.schema = schema;
+    if (columnar) {
+      std::vector<Row> rows;
+      rows.reserve(vals.size());
+      for (const Value& v : vals) {
+        rows.emplace_back(std::vector<Value>{v});
+      }
+      ASSIGN_OR_RETURN(
+          std::shared_ptr<relational_detail::ColumnarTable>, tbl,
+          relational_detail::BuildColumnarTableFromRows(schema, rows));
+      input.SetColumnarTable(std::move(tbl), true);
+    } else {
+      input.rows.reserve(vals.size());
+      for (const Value& v : vals) {
+        input.rows.emplace_back(std::vector<Value>{v});
+      }
+      input.uniform_cell_types = true;
+    }
+    auto res =
+        relational_detail::TryCompactRelationAggregate(ro, *stmt, input, aggs);
+    if (!res.HasValue()) {
+      Status st = res.GetStatus();
+      RETURN_IF_FAIL(ro.PreCommit());
+      return st;
+    }
+    EXPECT_TRUE(res.Value().has_value());
+    *out_parallel = runtime.typed_parallel_aggregations;
+    std::vector<Row> collected;
+    RETURN_IF_FAIL(
+        res.Value()->ForEachRow([&](const Row& r) { collected.push_back(r); }));
+    EXPECT_EQ(collected.size(), 1U);
+    if (!collected.empty()) {
+      *out_row = std::move(collected[0]);
+    }
+    RETURN_IF_FAIL(ro.PreCommit());
+    return Status::kSuccess;
+  };
+
+  constexpr size_t kRows = 40000;
+  std::vector<Value> safe_vals;
+  safe_vals.reserve(kRows);
+  int64_t expected_safe_sum = 0;
+  for (size_t i = 0; i < kRows; ++i) {
+    if (i % 11 == 0) {
+      safe_vals.emplace_back();
+    } else {
+      const int64_t x = (i % 3 == 0) ? -10 : 7;
+      expected_safe_sum += x;
+      safe_vals.emplace_back(x);
+    }
+  }
+  std::vector<Value> cancel_overflow_vals(kRows, Value(int64_t{0}));
+  cancel_overflow_vals[0] = Value(std::numeric_limits<int64_t>::max());
+  cancel_overflow_vals[1] = Value(int64_t{1});
+  cancel_overflow_vals[2] = Value(-std::numeric_limits<int64_t>::max());
+  std::vector<Value> shard_overflow_vals(kRows, Value(int64_t{0}));
+  shard_overflow_vals[0] = Value(std::numeric_limits<int64_t>::min());
+  shard_overflow_vals[25000] = Value(std::numeric_limits<int64_t>::max());
+  shard_overflow_vals[25001] = Value(std::numeric_limits<int64_t>::max());
+
+  for (bool columnar : {false, true}) {
+    std::optional<Row> row;
+    size_t parallel_cnt = 0;
+    EXPECT_EQ(run_case(safe_vals, columnar, &row, &parallel_cnt),
+              Status::kSuccess);
+    ASSERT_TRUE(row.has_value());
+    EXPECT_EQ((*row)[0].AsInt64(), expected_safe_sum);
+    EXPECT_EQ((*row)[1].AsInt64(), 7);
+    EXPECT_EQ((*row)[2].AsInt64(), static_cast<int64_t>(kRows));
+    EXPECT_GT(parallel_cnt, 0U);
+
+    std::optional<Row> cancel_row;
+    size_t cancel_parallel = 0;
+    EXPECT_EQ(
+        run_case(cancel_overflow_vals, columnar, &cancel_row, &cancel_parallel),
+        Status::kIsInfinity);
+
+    std::optional<Row> shard_row;
+    size_t shard_parallel = 0;
+    EXPECT_EQ(
+        run_case(shard_overflow_vals, columnar, &shard_row, &shard_parallel),
+        Status::kSuccess);
+    ASSERT_TRUE(shard_row.has_value());
+    EXPECT_EQ((*shard_row)[0].AsInt64(),
+              std::numeric_limits<int64_t>::max() - 1);
+    EXPECT_EQ((*shard_row)[1].AsInt64(), std::numeric_limits<int64_t>::max());
+    EXPECT_EQ((*shard_row)[2].AsInt64(), static_cast<int64_t>(kRows));
   }
 }
 

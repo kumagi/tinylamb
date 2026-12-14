@@ -45,6 +45,7 @@
 #include "executor/query_memory.hpp"
 #include "expression/expression.hpp"
 #include "expression/named_expression.hpp"
+#include "expression/proto_schema.hpp"
 #include "full_scan_plan.hpp"
 #include "gtest/gtest.h"
 #include "index/index.hpp"
@@ -2282,6 +2283,8 @@ TEST_F(PlanTest, BatchInsertChunking) {
 }
 
 TEST_F(PlanTest, IndexPlansRejectUnboundedBinaryVarCharOrderForEnumBand) {
+  ScopedComplianceEnumOrdering enum_ordering;
+
   auto ctx = rs_->BeginContext();
   const Schema schema("EnumBandTbl", {Column("k", ValueType::kVarChar)});
   ASSIGN_OR_ASSERT_FAIL(Table, table, rs_->CreateTable(ctx, schema));

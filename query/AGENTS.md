@@ -30,8 +30,9 @@ Entry points for CLI, server and benchmarks are `SqlEngine::Execute(ctx, sql)`
   Statement IR. Missing set-operation text is recovered from source byte ranges.
 - `statement.hpp` — statement types and `SelectStatement`, `SelectSource`,
   `JoinType`, `SetOperationTree`. No `kExplain`: **EXPLAIN [ANALYZE] is a
-  Prepare-level string prefix for SELECT/WITH only**, rejected for other
-  statements without executing them.
+  Prepare-level string prefix for SELECT/WITH and DML
+  (INSERT/UPDATE/DELETE/MERGE)**, rejected for other statements without
+  executing them.
 - `plan_cache.hpp`, `sql_template.{hpp,cpp}` — fingerprint/literal binding.
   SELECT/UPDATE/DELETE retain parameter slots and rebind on replay. A SELECT
   replay slower than 50 ms and eight times its first replay is replanned.

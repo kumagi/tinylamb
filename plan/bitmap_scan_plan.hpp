@@ -29,6 +29,9 @@ class BitmapScanPlan final : public PlanBase {
                  std::vector<BitmapIndexRange> ranges, BitmapCombine combine,
                  Expression where, size_t estimated_rows, size_t access_rows);
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kBitmapScan;
+  }
   Executor EmitExecutor(TransactionContext& context) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override;
   bool InstallParameterSlots(const std::vector<Value>& parameters,

@@ -22,9 +22,12 @@
 #include "executor/detail/fused_grouped_join.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/subquery_runtime.hpp"
+#include "expression/aggregate_expression.hpp"
 #include "expression/bytecode.hpp"
+#include "expression/column_value.hpp"
 #include "table/lstable_bridge.hpp"
 #include "type/schema.hpp"
+#include "type/type.hpp"
 #include "type/value.hpp"
 #include "type/value_type.hpp"
 
@@ -120,6 +123,34 @@ struct DistinctLSTableProbeContext {
   bool distinct_fact_singleton{false};
   bool debug_fusion{false};
 };
+
+inline std::optional<BytecodeProgram> CompileAggregateChildOrDirectColumn(
+    const AggregateExpression& agg, const Schema& schema) {
+  const Expression& child = agg.Child();
+  if (!child) {
+    return BytecodeProgram{};
+  }
+  if (auto prog = BytecodeCompiler::CompileRowCached(
+          child, schema, BytecodeCompiler::Context::kValue)) {
+    return prog;
+  }
+  // Bare non-bytecode columns (e.g. kNumeric) can still feed ANY_VALUE via the
+  // direct-column fast path (eval_pair_program / read_pair_cell bypasses VM).
+  if (agg.GetType() == AggregationType::kAnyValue &&
+      child->Type() == TypeTag::kColumnValue) {
+    const int offset = schema.Offset(child->AsColumnValue().GetColumnName());
+    if (offset >= 0 &&
+        std::cmp_less_equal(offset, std::numeric_limits<uint16_t>::max())) {
+      BytecodeProgram direct;
+      direct.AddInstruction({.opcode = BytecodeOp::kLoadColumn,
+                             .operand = static_cast<uint16_t>(offset)});
+      direct.SetResultType(
+          schema.GetColumn(static_cast<size_t>(offset)).Type());
+      return direct;
+    }
+  }
+  return std::nullopt;
+}
 
 StatusOr<DistinctLSTableProbeOutcome> TryDistinctLSTableProbe(
     const DistinctLSTableProbeContext& ctx);

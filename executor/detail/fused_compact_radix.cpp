@@ -378,8 +378,7 @@ StatusOr<bool> CompactRadixGroups::TryEmit() const {
         (raw_aggregates.slot_agg_kinds[0] == RawAggKind::kAvgDouble);
     const bool raise_inf = raw_aggregates.slot_raises_inf[0];
     const std::optional<JitRadixKeyDoubleAgg> jit_radix_agg =
-        (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_JIT_RADIX_AGG") ==
-         nullptr)
+        !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_JIT_RADIX_AGG")
             ? JitRadixKeyDoubleAgg::Compile(raise_inf)
             : std::nullopt;
     const bool need_right_gi =
@@ -936,7 +935,7 @@ StatusOr<bool> CompactRadixGroups::TryEmit() const {
                 compact_cols[ci].is_interval, ch.rows);
           }
         }
-        out_col->AppendChunk(std::move(ch));
+        RETURN_IF_FAIL(out_col->TryAppendChunkStatus(std::move(ch)));
       }
     }
     if (fallback_chunk.rows > 0) {
@@ -947,7 +946,7 @@ StatusOr<bool> CompactRadixGroups::TryEmit() const {
               compact_cols[ci].is_interval, fallback_chunk.rows);
         }
       }
-      out_col->AppendChunk(std::move(fallback_chunk));
+      RETURN_IF_FAIL(out_col->TryAppendChunkStatus(std::move(fallback_chunk)));
     }
     result.schema = Schema("", compact_out_cols);
     result.SetColumnarTable(std::move(out_col), total_compact_groups > 0);

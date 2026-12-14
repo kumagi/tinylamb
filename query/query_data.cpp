@@ -24,6 +24,7 @@
 #include <cctype>
 #include <cstddef>
 #include <memory>
+#include <mutex>
 #include <ranges>
 #include <string>
 #include <string_view>
@@ -51,10 +52,12 @@ std::string ToLowerCopy(std::string value) {
 #include "expression/binary_expression.hpp"
 #include "expression/case_expression.hpp"
 #include "expression/column_value.hpp"
+#include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/named_expression.hpp"
+#include "expression/proto_schema.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/unary_expression.hpp"
 #include "table/table.hpp"
@@ -105,6 +108,7 @@ bool CanBindFieldPathBase(
     return false;
   }
   return type_it->second == ValueType::kVarChar ||
+         type_it->second == ValueType::kStruct ||
          type_it->second == ValueType::kNull;
 }
 
@@ -157,7 +161,8 @@ Expression BindColumnQualifiedFieldReads(
           only_column = column;
         }
       }
-      if (!only_column.empty()) {
+      if (!only_column.empty() &&
+          !CaseInsensitiveEquals(name.name, only_column)) {
         Expression current =
             ColumnValueExp(ColumnName(*proto_rel, only_column));
         std::string remaining = name.name;
@@ -467,6 +472,80 @@ ResolveExpression(  // NOLINT(misc-no-recursion) // Recursive expression-tree
     const std::unordered_set<std::string>& ambiguous_column_name,
     const std::unordered_set<std::string>& relations,
     const std::vector<ColumnName>& all_cols, bool expand_proto_value_table,
+    std::string* ambiguous_column);
+
+// Returns expandable proto fields when a proto message is registered and
+// contains only non-nested fields (matching GoogleSQL's SELECT * value-table
+// expansion semantics).
+const std::vector<ProtoFieldSchema>* ExpandableProtoFieldsFor(
+    const std::string& proto_type_name) {
+  if (proto_type_name.empty()) {
+    return nullptr;
+  }
+  const std::vector<ProtoFieldSchema>* fields =
+      FindProtoMessageFields(proto_type_name);
+  if (fields == nullptr || fields->empty()) {
+    return nullptr;
+  }
+  if (std::ranges::any_of(*fields, &ProtoFieldSchema::is_message)) {
+    return nullptr;
+  }
+  return fields;
+}
+
+std::string LookupExpandedProtoTypeForRelation(
+    std::string_view relation,
+    const std::unordered_map<std::string, std::string>& expandable_proto_types,
+    const std::vector<ProtoFieldSchema>** fields_out) {
+  for (const auto& [rel_name, proto_type] : expandable_proto_types) {
+    if (!CaseInsensitiveEquals(rel_name, relation)) {
+      continue;
+    }
+    const std::vector<ProtoFieldSchema>* fields =
+        ExpandableProtoFieldsFor(proto_type);
+    if (fields != nullptr) {
+      if (fields_out != nullptr) {
+        *fields_out = fields;
+      }
+      return proto_type;
+    }
+  }
+  return {};
+}
+
+struct ProtoValueTableKey {
+  uint64_t catalog_id{0};
+  std::string table_lower;
+  bool operator==(const ProtoValueTableKey&) const = default;
+};
+
+struct ProtoValueTableKeyHash {
+  size_t operator()(const ProtoValueTableKey& k) const noexcept {
+    size_t h = std::hash<uint64_t>{}(k.catalog_id);
+    h ^= std::hash<std::string>{}(k.table_lower) * 0x9e3779b97f4a7c15ULL;
+    return h;
+  }
+};
+
+struct ProtoValueTableRegistry {
+  std::mutex mu;
+  std::unordered_map<ProtoValueTableKey, std::string, ProtoValueTableKeyHash>
+      entries;
+};
+
+ProtoValueTableRegistry& SharedProtoValueTableRegistry() {
+  static auto* registry = new ProtoValueTableRegistry();
+  return *registry;
+}
+
+Status
+ResolveExpression(  // NOLINT(misc-no-recursion) // Recursive expression-tree
+                    // resolution by design; trees are parser-bounded in depth.
+    Expression& exp,
+    const std::unordered_map<std::string, std::string>& col_table_map,
+    const std::unordered_set<std::string>& ambiguous_column_name,
+    const std::unordered_set<std::string>& relations,
+    const std::vector<ColumnName>& all_cols, bool expand_proto_value_table,
     std::string* ambiguous_column) {
   if (!exp) {
     return Status::kSuccess;
@@ -654,7 +733,9 @@ Status ResolveSelect(
     const std::unordered_set<std::string>& ambiguous_column_name,
     const std::vector<ColumnName>& all_cols,
     const std::unordered_set<std::string>& relations,
-    bool expand_proto_value_table, std::string* ambiguous_column) {
+    const std::unordered_map<std::string, std::string>& expandable_proto_types,
+    std::string* ambiguous_column) {
+  const bool expand_proto_value_table = !expandable_proto_types.empty();
   for (auto it = select.begin(); it != select.end();) {
     if (it->expression->Type() == TypeTag::kColumnValue) {
       auto& cv = it->expression->AsColumnValue();
@@ -681,19 +762,25 @@ Status ResolveSelect(
                                "relation not found: " + col_name.schema);
           }
           it = select.erase(it);
-          if (expand_proto_value_table && matched.size() == 1 &&
+          const std::vector<ProtoFieldSchema>* fields = nullptr;
+          if (matched.size() == 1 &&
+              !LookupExpandedProtoTypeForRelation(
+                   matched.front().schema, expandable_proto_types, &fields)
+                   .empty() &&
+              fields != nullptr &&
               (matched.front().name == "$expr0" ||
-               matched.front().name == "int32_val1")) {
+               CaseInsensitiveEquals(matched.front().name,
+                                     fields->front().name))) {
             const ColumnName& base = matched.front();
-            for (const char* field :
-                 {"int32_val1", "int32_val2", "str_value"}) {
+            for (const ProtoFieldSchema& field : *fields) {
               it = select.insert(
-                  it, NamedExpression(
-                          field,
-                          FunctionCallExp(
-                              "__get_field_safe",
-                              {ColumnValueExp(base),
-                               ConstantValueExp(Value(std::string(field)))})));
+                  it,
+                  NamedExpression(
+                      field.name,
+                      FunctionCallExp(
+                          "__get_field_safe",
+                          {ColumnValueExp(base),
+                           ConstantValueExp(Value(std::string(field.name)))})));
               ++it;
             }
           } else {
@@ -705,18 +792,25 @@ Status ResolveSelect(
           continue;
         }
         it = select.erase(it);
-        if (expand_proto_value_table && all_cols.size() == 1 &&
+        const std::vector<ProtoFieldSchema>* all_fields = nullptr;
+        if (all_cols.size() == 1 &&
+            !LookupExpandedProtoTypeForRelation(
+                 all_cols.front().schema, expandable_proto_types, &all_fields)
+                 .empty() &&
+            all_fields != nullptr &&
             (all_cols.front().name == "$expr0" ||
-             all_cols.front().name == "int32_val1")) {
+             CaseInsensitiveEquals(all_cols.front().name,
+                                   all_fields->front().name))) {
           const ColumnName& base = all_cols.front();
-          for (const char* field : {"int32_val1", "int32_val2", "str_value"}) {
+          for (const ProtoFieldSchema& field : *all_fields) {
             it = select.insert(
                 it,
                 NamedExpression(
-                    field, FunctionCallExp(
-                               "__get_field_safe",
-                               {ColumnValueExp(base),
-                                ConstantValueExp(Value(std::string(field)))})));
+                    field.name,
+                    FunctionCallExp(
+                        "__get_field_safe",
+                        {ColumnValueExp(base),
+                         ConstantValueExp(Value(std::string(field.name)))})));
             ++it;
           }
           continue;
@@ -753,14 +847,16 @@ Status ResolveSelect(
         // struct ("SELECT s FROM t s"): encode every column of that relation
         // explicitly so projection keeps them alive.
         if (FindRelation(relations, col_name.name) != relations.end()) {
-          if (expand_proto_value_table && all_cols.size() == 1) {
+          const std::string proto_type = LookupExpandedProtoTypeForRelation(
+              col_name.name, expandable_proto_types, nullptr);
+          if (!proto_type.empty() && all_cols.size() == 1) {
             it->expression = FunctionCallExp(
                 "__struct_json__",
                 {ConstantValueExp(Value(std::string(col_name.name))),
-                 FunctionCallExp("__value_table_proto_existing",
-                                 {ConstantValueExp(Value(std::string(
-                                      "googlesql_test.TestExtraPB"))),
-                                  ColumnValueExp(all_cols.front())})});
+                 FunctionCallExp(
+                     "__value_table_proto_existing",
+                     {ConstantValueExp(Value(std::string(proto_type))),
+                      ColumnValueExp(all_cols.front())})});
             ++it;
             continue;
           }
@@ -806,18 +902,23 @@ Status ResolveSelect(
       ++it;
     }
   }
-  if (expand_proto_value_table && all_cols.size() == 1 && select.size() == 1 &&
+  const std::vector<ProtoFieldSchema>* single_fields = nullptr;
+  if (all_cols.size() == 1 && select.size() == 1 &&
       select.front().expression->Type() == TypeTag::kColumnValue &&
       select.front().expression->AsColumnValue().GetColumnName().name ==
-          all_cols.front().name) {
+          all_cols.front().name &&
+      !LookupExpandedProtoTypeForRelation(
+           all_cols.front().schema, expandable_proto_types, &single_fields)
+           .empty() &&
+      single_fields != nullptr) {
     const ColumnName& base = all_cols.front();
     select.clear();
-    for (const char* field : {"int32_val1", "int32_val2", "str_value"}) {
+    for (const ProtoFieldSchema& field : *single_fields) {
       select.emplace_back(
-          field,
+          field.name,
           FunctionCallExp("__get_field_safe",
                           {ColumnValueExp(base),
-                           ConstantValueExp(Value(std::string(field)))}));
+                           ConstantValueExp(Value(std::string(field.name)))}));
     }
   }
   return Status::kSuccess;
@@ -942,9 +1043,12 @@ Status QueryData::Rewrite(TransactionContext& ctx) {
   }
 
   // Proto value tables (compliance harness) expose a single message column
-  // whose fields are addressed by name; only those relations may absorb an
-  // unknown bare or relation-qualified column through __get_field_safe.
+  // whose fields are addressed by name; resolve their message type from
+  // explicit query metadata or the catalog registry rather than fixture names.
+  const uint64_t catalog_id =
+      ctx.GetCatalog() != nullptr ? ctx.GetCatalog()->CatalogInstanceId() : 0;
   std::unordered_set<std::string> proto_value_relations;
+  std::unordered_map<std::string, std::string> expandable_proto_types;
   for (const std::string& relation : from_) {
     const auto cnt_it = relation_column_counts.find(relation);
     if (cnt_it == relation_column_counts.end() || cnt_it->second != 1) {
@@ -953,9 +1057,24 @@ Status QueryData::Rewrite(TransactionContext& ctx) {
     const auto found = aliases_.find(relation);
     const std::string& physical =
         found == aliases_.end() ? relation : found->second;
-    if (physical.find("TestExtraPBValueTable") != std::string::npos ||
-        physical.find("WithProtoValueTable") != std::string::npos) {
+    std::string proto_type;
+    if (const auto explicit_it = proto_value_table_types_.find(relation);
+        explicit_it != proto_value_table_types_.end()) {
+      proto_type = explicit_it->second;
+    } else if (const auto phys_it =
+                   proto_value_table_types_.find(ToLowerCopy(physical));
+               phys_it != proto_value_table_types_.end()) {
+      proto_type = phys_it->second;
+    } else if (const std::optional<std::string> reg =
+                   LookupProtoValueTable(catalog_id, physical);
+               reg.has_value()) {
+      proto_type = *reg;
+    }
+    if (!proto_type.empty() && FindProtoMessageFields(proto_type) != nullptr) {
       proto_value_relations.insert(relation);
+      if (ExpandableProtoFieldsFor(proto_type) != nullptr) {
+        expandable_proto_types.emplace(relation, std::move(proto_type));
+      }
     }
   }
 
@@ -984,7 +1103,7 @@ Status QueryData::Rewrite(TransactionContext& ctx) {
             : edge.on_condition;
   }
 
-  const bool expand_proto_value_table = !proto_value_relations.empty();
+  const bool expand_proto_value_table = !expandable_proto_types.empty();
 
   // ORDER BY is evaluated after projection, so a bare identifier may refer
   // to a SELECT-list alias (for example `SELECT id + 10 AS shifted ...
@@ -1031,7 +1150,7 @@ Status QueryData::Rewrite(TransactionContext& ctx) {
   }
   const Status select_status =
       ResolveSelect(select_, col_table_map, ambiguous_column_name, all_cols,
-                    relations, expand_proto_value_table, &ambiguous_column_);
+                    relations, expandable_proto_types, &ambiguous_column_);
   if (select_status != Status::kSuccess) {
     return RecordAmbiguousColumn(select_status, ambiguous_column_name);
   }
@@ -1093,6 +1212,136 @@ Status QueryData::RecordAmbiguousColumn(
     ambiguous_column_ = *ambiguous_names.begin();
   }
   return status;
+}
+
+void RegisterProtoValueTable(uint64_t catalog_instance_id,
+                             std::string_view physical_table,
+                             std::string_view proto_type_name) {
+  if (physical_table.empty() || proto_type_name.empty()) {
+    return;
+  }
+  ProtoValueTableRegistry& reg = SharedProtoValueTableRegistry();
+  std::scoped_lock lk(reg.mu);
+  reg.entries[ProtoValueTableKey{
+      .catalog_id = catalog_instance_id,
+      .table_lower = ToLowerCopy(std::string(physical_table))}] =
+      std::string(proto_type_name);
+}
+
+void UnregisterProtoValueTable(uint64_t catalog_instance_id,
+                               std::string_view physical_table) {
+  if (physical_table.empty()) {
+    return;
+  }
+  ProtoValueTableRegistry& reg = SharedProtoValueTableRegistry();
+  std::scoped_lock lk(reg.mu);
+  reg.entries.erase(ProtoValueTableKey{
+      .catalog_id = catalog_instance_id,
+      .table_lower = ToLowerCopy(std::string(physical_table))});
+}
+
+std::optional<std::string> LookupProtoValueTable(
+    uint64_t catalog_instance_id, std::string_view physical_table) {
+  if (physical_table.empty()) {
+    return std::nullopt;
+  }
+  ProtoValueTableRegistry& reg = SharedProtoValueTableRegistry();
+  std::scoped_lock lk(reg.mu);
+  const auto it = reg.entries.find(ProtoValueTableKey{
+      .catalog_id = catalog_instance_id,
+      .table_lower = ToLowerCopy(std::string(physical_table))});
+  if (it == reg.entries.end()) {
+    return std::nullopt;
+  }
+  return it->second;
+}
+
+std::string ExtractProtoValueTableTypeFromSelect(
+    const SelectStatement& select, uint64_t catalog_instance_id,
+    const std::unordered_map<std::string, std::string>* known_relations) {
+  std::unordered_map<std::string, std::string> local_known;
+  if (known_relations != nullptr) {
+    local_known = *known_relations;
+  }
+  for (const auto& [cte_name, cte_stmt] : select.WithQueries()) {
+    if (!cte_stmt) {
+      continue;
+    }
+    std::string cte_type = ExtractProtoValueTableTypeFromSelect(
+        *cte_stmt, catalog_instance_id, &local_known);
+    if (!cte_type.empty()) {
+      local_known[ToLowerCopy(cte_name)] = std::move(cte_type);
+    }
+  }
+  for (const SelectSource& src : select.Sources()) {
+    const std::string rel = src.alias.empty() ? src.table : src.alias;
+    if (rel.empty()) {
+      continue;
+    }
+    if (src.query != nullptr) {
+      std::string sub_type = ExtractProtoValueTableTypeFromSelect(
+          *src.query, catalog_instance_id, &local_known);
+      if (!sub_type.empty()) {
+        local_known[ToLowerCopy(rel)] = std::move(sub_type);
+      }
+      continue;
+    }
+    if (!src.table.empty() && !local_known.contains(ToLowerCopy(rel))) {
+      const std::optional<std::string> resolved_temp =
+          ResolveSessionTempTable(catalog_instance_id, src.table);
+      const std::string& physical =
+          resolved_temp.has_value() ? *resolved_temp : src.table;
+      if (const std::optional<std::string> reg =
+              LookupProtoValueTable(catalog_instance_id, physical);
+          reg.has_value()) {
+        local_known[ToLowerCopy(rel)] = *reg;
+        local_known[ToLowerCopy(src.table)] = *reg;
+      } else if (const auto tbl_it = local_known.find(ToLowerCopy(src.table));
+                 tbl_it != local_known.end()) {
+        local_known[ToLowerCopy(rel)] = tbl_it->second;
+      }
+    }
+  }
+  const SelectStatement* target = &select;
+  if (select.GetSetOperationTree() != nullptr &&
+      select.GetSetOperationTree()->first != nullptr) {
+    target = select.GetSetOperationTree()->first.get();
+  }
+  if (target->SelectList().size() != 1 || !target->SelectList()[0].expression) {
+    return {};
+  }
+  const Expression& expr = target->SelectList()[0].expression;
+  if (expr->Type() == TypeTag::kFunctionCallExp) {
+    const auto& fn = expr->AsFunctionCallExpression();
+    if ((fn.FuncName() == "__proto_new" ||
+         fn.FuncName() == "__value_table_proto" ||
+         fn.FuncName() == "__value_table_proto_existing") &&
+        !fn.Args().empty() && fn.Args()[0] &&
+        fn.Args()[0]->Type() == TypeTag::kConstantValue &&
+        fn.Args()[0]->AsConstantValue().GetValue().type ==
+            ValueType::kVarChar) {
+      return std::string(
+          fn.Args()[0]->AsConstantValue().GetValue().AsStringView());
+    }
+  }
+  if (expr->Type() == TypeTag::kColumnValue) {
+    const ColumnName& col = expr->AsColumnValue().GetColumnName();
+    if (col.schema.empty()) {
+      if (const auto it = local_known.find(ToLowerCopy(col.name));
+          it != local_known.end()) {
+        return it->second;
+      }
+      if (col.name == "*" && select.Sources().size() == 1) {
+        const SelectSource& src = select.Sources().front();
+        const std::string rel = src.alias.empty() ? src.table : src.alias;
+        if (const auto it = local_known.find(ToLowerCopy(rel));
+            it != local_known.end()) {
+          return it->second;
+        }
+      }
+    }
+  }
+  return {};
 }
 
 }  // namespace tinylamb

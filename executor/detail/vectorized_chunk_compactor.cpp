@@ -24,25 +24,11 @@
 
 namespace tinylamb {
 
-namespace {
-
-bool EnvTruthy(const char* name) noexcept {
-  const char* env = ::tinylamb::platform::GetEnv(name);
-  if (env == nullptr || env[0] == '\0') {
-    return false;
-  }
-  const std::string_view sv(env);
-  return sv != "0" && sv != "false" && sv != "FALSE" && sv != "off" &&
-         sv != "OFF";
-}
-
-}  // namespace
-
 bool ChunkCompactionEnabled() noexcept {
-  if (EnvTruthy("TINYLAMB_DISABLE_CHUNK_COMPACTION")) {
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_CHUNK_COMPACTION")) {
     return false;
   }
-  return EnvTruthy("TINYLAMB_ENABLE_CHUNK_COMPACTION");
+  return ::tinylamb::platform::EnvTruthy("TINYLAMB_ENABLE_CHUNK_COMPACTION");
 }
 
 AdaptiveCompactionController::AdaptiveCompactionController(size_t vector_size)

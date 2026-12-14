@@ -29,6 +29,9 @@ class SetOperationPlan final : public PlanBase {
         schema_(GenerateSchema()),
         stats_(TableStatistics(schema_).ScaleCardinality(EmitRowCount())) {}
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kSetOperation;
+  }
   Executor EmitExecutor(TransactionContext& ctx) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override;
   bool InstallParameterSlots(const std::vector<Value>& parameters,

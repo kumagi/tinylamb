@@ -24,6 +24,7 @@
 #include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
+#include "common/query_grant.hpp"
 #include "common/query_parallelism.hpp"
 #include "common/status_or.hpp"
 #include "database/transaction_context.hpp"
@@ -55,6 +56,29 @@
 namespace tinylamb {
 
 namespace {
+
+// Matches query/sql_engine.cpp's PipelineRequestedDopForPlan (PIPE-01) so
+// falling back from the direct columnar fast path preserves parallel DOP while
+// honoring always-spill mode, operator memory overrides, CpuSet affinity, and
+// concurrent query parallelism budgets.
+size_t FallbackRequestedDopForPlan(const Plan& plan) {
+  const auto& budget = ProcessMemoryBudget::Global();
+  if (budget.AlwaysSpillEnabled()) {
+    return 1;
+  }
+  const size_t work_rows =
+      plan != nullptr ? std::max(plan->AccessRowCount(), plan->EmitRowCount())
+                      : size_t{0};
+  const size_t dop_tasks = work_rows == 0
+                               ? std::numeric_limits<size_t>::max()
+                               : std::max<size_t>(1, work_rows / 4096);
+  size_t requested = ParallelWorkerCount(dop_tasks);
+  if (budget.OpMemoryOverrideBytes() > 0) {
+    requested = QueryMemoryGrant::ComputeEffectiveDop(
+        requested, budget.OpMemoryOverrideBytes(), size_t{64} << 10);
+  }
+  return std::max<size_t>(1, requested);
+}
 
 Schema EnsureQualified(const Schema& schema, const std::string& qualifier) {
   if (qualifier.empty()) {
@@ -511,6 +535,8 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
       const auto current_tlcs =
           relational_detail::ResolveCleanBackingTlcs(*spec_.table, ctx_);
       if (current_tlcs == nullptr || current_tlcs.get() != spec_.tlcs.get()) {
+        fallback_options_.requested_dop =
+            FallbackRequestedDopForPlan(fallback_plan_);
         StatusOr<Executor> fb = PipelineLowering::LowerToExecutor(
             fallback_plan_, ctx_, fallback_options_);
         if (!fb.HasValue()) {
@@ -702,7 +728,7 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
               return;
             }
             for (size_t i = 0; i < stage1_cols_.size(); ++i) {
-              col_ptrs[stage1_cols_[i]] = &blk.columns[i];
+              col_ptrs[stage1_cols_[i]] = &blk.Column(i);
             }
             matching_rows.clear();
             if (pf == PaxPrefilterOutcome::kPartial) {
@@ -804,7 +830,7 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
               const int32_t ci = (*emit_col_map)[full_col];
               const uint8_t collation =
                   spec_.table_schema.GetColumn(full_col).GetCollation();
-              AppendDecodedColumnRows(blk.columns[static_cast<size_t>(ci)],
+              AppendDecodedColumnRows(blk.Column(static_cast<size_t>(ci)),
                                       slice, collation, &dst.ColumnAt(oc),
                                       &int_buf, &dbl_buf, &sv_buf, &null_buf);
             }
@@ -1153,13 +1179,13 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
     const size_t workers = ParallelWorkerCount(candidate_blocks_.size());
     std::vector<std::vector<TopKWinner>> worker_heaps(workers);
     std::vector<Status> worker_status(workers, Status::kSuccess);
-    std::atomic<size_t> next_idx{0};
+    alignas(64) std::atomic<size_t> next_idx{0};
     std::mutex cutoff_mu;
-    std::atomic<bool> cutoff_ready{false};
-    std::atomic<int64_t> cutoff_val{0};
-    std::atomic<double> cutoff_dbl{0.0};
+    alignas(64) std::atomic<bool> cutoff_ready{false};
+    alignas(64) std::atomic<int64_t> cutoff_val{0};
+    alignas(64) std::atomic<double> cutoff_dbl{0.0};
     std::mutex v_cutoff_mu;
-    std::atomic<uint64_t> v_cutoff_seq{0};
+    alignas(64) std::atomic<uint64_t> v_cutoff_seq{0};
     std::string v_cutoff_str;
 
     auto publish_cutoff = [&](int64_t worst_val) {
@@ -1205,13 +1231,12 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
       }
     };
 
-    // CompareVarCharForOrderBy re-keys ENUM spellings ("TESTENUM"+rank byte)
-    // below every printable byte, but the block bounds and the cutoff below
-    // use raw bytes. If either side is in that band the two orders disagree
-    // and pruning would silently drop correct rows -- disable the cutoff
-    // (the sibling relational_sort_limit.cpp bails out on the same band).
+    // CompareVarCharForOrderBy re-keys registered compliance ENUM spellings
+    // below printable bytes, whereas block bounds and the cutoff below use
+    // raw bytes. When synthetic ENUM ordering is enabled and either side falls
+    // in that band, disable pruning so blocks are not dropped erroneously.
     const auto in_enum_band = [](std::string_view sv) noexcept {
-      return sv.size() >= 9 && sv.size() <= 18 && sv.starts_with("TESTENUM");
+      return MayBeComplianceEnumSpelling(sv);
     };
     auto publish_v_cutoff = [&](const std::string& worst_str) {
       if (!use_varchar_cutoff) {
@@ -1302,7 +1327,9 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
                                            bm.vbound.nonempty_min_len)
                         : std::string_view(bm.vbound.min_prefix.data(),
                                            bm.vbound.min_len);
-                if (!mp.starts_with("TESTENUM") &&
+                if (!VarCharBandMayContainComplianceEnum(mp, /*has_lower=*/true,
+                                                         mp,
+                                                         /*has_upper=*/true) &&
                     mp > std::string_view(local_v_cut)) {
                   continue;
                 }
@@ -1357,7 +1384,7 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
             return;
           }
           for (size_t i = 0; i < sort_only_stage1b_cols.size(); ++i) {
-            col_ptrs[sort_only_stage1b_cols[i]] = &blk1b.columns[i];
+            col_ptrs[sort_only_stage1b_cols[i]] = &blk1b.Column(i);
           }
         } else {
           if (pf == PaxPrefilterOutcome::kPartial) {
@@ -1463,7 +1490,7 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
               return false;
             }
             for (size_t i = 0; i < deferred_sort_cols.size(); ++i) {
-              col_ptrs[deferred_sort_cols[i]] = &blk_def.columns[i];
+              col_ptrs[deferred_sort_cols[i]] = &blk_def.Column(i);
             }
             deferred_loaded = true;
           }
@@ -1716,8 +1743,7 @@ bool TryBuildDirectColumnarScanSpec(
     const std::vector<OocSortSink::KeySpec>& sort_keys, bool has_limit,
     size_t limit, size_t offset, size_t visible_columns,
     DirectColumnarScanSpec* out) {
-  static const bool dbg =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DEBUG_TLCS") != nullptr;
+  const bool dbg = ::tinylamb::platform::EnvTruthy("TINYLAMB_DEBUG_TLCS");
   auto dbg_bail = [&](const char* why) -> bool {
     if (dbg) {
       (void)std::fprintf(stderr, "[TLCS-SCAN-BAIL] %s\n", why);

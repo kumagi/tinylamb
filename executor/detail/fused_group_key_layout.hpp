@@ -1,5 +1,6 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #pragma once
+#include "common/hash.hpp"
 #include "executor/detail/fused_group_storage.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "type/collation.hpp"
@@ -27,11 +28,7 @@ inline uint64_t HashFusedKeyValue(const Value& value) {
   }
   if ((value.type == ValueType::kInt64 || value.type == ValueType::kDate) &&
       !value.IsUnsigned()) {
-    uint64_t x =
-        static_cast<uint64_t>(value.value.int_value) + 0x9e3779b97f4a7c15ULL;
-    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-    return x ^ (x >> 31);
+    return SplitMix64(static_cast<uint64_t>(value.value.int_value));
   }
   return (value.IsCaseInsensitive() || value.type == ValueType::kDouble)
              ? DistinctValueHash{}(value)

@@ -451,7 +451,8 @@ bool IndexScanPlan::VarCharKeyOrderIsSound(size_t expr_count) const noexcept {
         break;
       }
     }
-    if (pos == index_.sc_.key_.size() || is_binary_varchar(pos)) {
+    if (pos == index_.sc_.key_.size() ||
+        (HasComplianceEnumRanks() && is_binary_varchar(pos))) {
       return false;
     }
   }
@@ -466,7 +467,7 @@ bool IndexScanPlan::VarCharKeyOrderIsSound(size_t expr_count) const noexcept {
   if (key_pos == index_.sc_.key_.size()) {
     return false;
   }
-  if (!is_binary_varchar(key_pos)) {
+  if (!HasComplianceEnumRanks() || !is_binary_varchar(key_pos)) {
     return true;
   }
   const auto range_excludes_enum_band = [&](const std::vector<Value>& begin_k,
@@ -479,15 +480,17 @@ bool IndexScanPlan::VarCharKeyOrderIsSound(size_t expr_count) const noexcept {
         return false;
       }
     }
-    const bool upper_below = end_k.size() > key_pos &&
-                             end_k[key_pos].type == ValueType::kVarChar &&
-                             !end_k[key_pos].IsInterval() &&
-                             end_k[key_pos].AsStringView() < "TESTENUM";
-    const bool lower_above = begin_k.size() > key_pos &&
-                             begin_k[key_pos].type == ValueType::kVarChar &&
-                             !begin_k[key_pos].IsInterval() &&
-                             begin_k[key_pos].AsStringView() >= "TESTENUN";
-    return upper_below || lower_above;
+    const bool has_lower = begin_k.size() > key_pos &&
+                           begin_k[key_pos].type == ValueType::kVarChar &&
+                           !begin_k[key_pos].IsInterval();
+    const bool has_upper = end_k.size() > key_pos &&
+                           end_k[key_pos].type == ValueType::kVarChar &&
+                           !end_k[key_pos].IsInterval();
+    return !VarCharBandMayContainComplianceEnum(
+        has_lower ? begin_k[key_pos].AsStringView() : std::string_view{},
+        has_lower,
+        has_upper ? end_k[key_pos].AsStringView() : std::string_view{},
+        has_upper);
   };
   if (!point_ranges_.empty()) {
     return std::ranges::all_of(point_ranges_, [&](const auto& r) {

@@ -1,6 +1,7 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -37,6 +38,7 @@
 #include "table/lstable_bridge.hpp"
 #include "table/table.hpp"
 #include "table/tlcs_file.hpp"
+#include "transaction/transaction.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/type.hpp"
@@ -60,8 +62,7 @@ namespace tinylamb::relational_detail {
 StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
     TransactionContext& context, const SelectStatement& statement,
     const CteMap& ctes) {
-  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_ORDERED_FETCH") !=
-      nullptr) {
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_ORDERED_FETCH")) {
     return std::optional<Relation>{};
   }
   if (!statement.WithQueries().empty() || !statement.UnionAll().empty() ||
@@ -517,10 +518,10 @@ StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
         }
       }
     }
-    if (a.bi != b.bi) {
-      return a.bi < b.bi;
+    if (a.bi != b.bi || a.ri != b.ri) {
+      return a.bi != b.bi ? a.bi < b.bi : a.ri < b.ri;
     }
-    return a.ri < b.ri;
+    return false;
   };
   // Max-heap comparator so heap.front() is the WORST element in top-K.
   auto heap_worse = [&](const Candidate& a, const Candidate& b) -> bool {
@@ -543,6 +544,7 @@ StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
   const size_t wave_size = any_has_bound ? std::max<size_t>(nw, 16) : nb;
 
   for (size_t wbegin = 0; wbegin < nb; wbegin += wave_size) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     // Early-stop check (OrderedFetch_sound): if we already have K winners and
     // the best remaining block cannot beat global_heap.front(), stop!
     if (global_heap.size() == K) {
@@ -575,10 +577,18 @@ StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
         has_cutoff && ord_is_str ? global_heap.front().str_key : std::string{};
 
     std::vector<std::vector<Candidate>> local_heaps(w_workers);
+    std::atomic<bool> wave_timed_out{false};
     auto scan_wave = [&](size_t w) {
       auto& lhp = local_heaps[w];
       lhp.reserve(K + 1);
-      for (size_t wi = wbegin + w; wi < wend; wi += w_workers) {
+      for (size_t wi = wbegin + w;
+           wi < wend && !wave_timed_out.load(std::memory_order_relaxed);
+           wi += w_workers) {
+        if ((wi & 7U) == 0U &&
+            Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+          wave_timed_out.store(true, std::memory_order_relaxed);
+          return;
+        }
         const BlockOrder& bo = block_order[wi];
         const LSTablePageBlock& ord_blk = store->blocks[bo.bi];
         const uint32_t nr = ord_blk.row_count;
@@ -624,14 +634,12 @@ StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
             bool any_hit = false;
             for (size_t ci = 0; ci < ne; ++ci) {
               const std::string_view sv = bp.col->dict->StringEntryAt(ci);
-              bool ok = false;
-              if (bp.pred->kind == SimplePredKind::kStrContains) {
-                ok = sv.find(bp.pred->str_val) != std::string_view::npos;
-              } else if (bp.pred->kind == SimplePredKind::kStrEq) {
-                ok = (sv == bp.pred->str_val);
-              } else {
-                ok = (sv != bp.pred->str_val);
-              }
+              const bool ok =
+                  bp.pred->kind == SimplePredKind::kStrContains
+                      ? sv.find(bp.pred->str_val) != std::string_view::npos
+                  : bp.pred->kind == SimplePredKind::kStrEq
+                      ? (sv == bp.pred->str_val)
+                      : (sv != bp.pred->str_val);
               if (ok) {
                 bp.dict_mask[ci >> 6] |= (uint64_t{1} << (ci & 63));
                 any_hit = true;
@@ -651,50 +659,22 @@ StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
         for (uint32_t r = 0; r < nr; ++r) {
           // 1. Cheap order-key cutoff check BEFORE evaluating string LIKE.
           const bool r_null = c_ord.has_null && c_ord.IsNull(r);
-          int64_t r_int = 0;
-          std::string_view r_sv;
-          if (!r_null) {
-            if (!ord_is_str) {
-              r_int = c_ord.IntAt(r);
-            } else {
-              r_sv = c_ord.VarcharAt(r);
-            }
-          }
-          if (has_cutoff) {
-            if (r_null) {
-              if (!nulls_first && !cut_is_null) {
-                continue;
-              }
-            } else if (!cut_is_null) {
-              const bool worse =
-                  !ord_is_str ? (asc ? (r_int > cut_int) : (r_int < cut_int))
-                              : (asc ? (compare_str(r_sv, cut_str) > 0)
-                                     : (compare_str(r_sv, cut_str) < 0));
-              if (worse) {
-                continue;
-              }
-            } else if (nulls_first) {
-              continue;
-            }
-          }
-          if (lhp.size() == K) {
-            const Candidate& lw = lhp.front();
-            if (r_null) {
-              if (!nulls_first && !lw.is_null) {
-                continue;
-              }
-            } else if (!lw.is_null) {
-              const bool worse =
-                  !ord_is_str
-                      ? (asc ? (r_int > lw.int_key) : (r_int < lw.int_key))
-                      : (asc ? (compare_str(r_sv, lw.str_key) > 0)
-                             : (compare_str(r_sv, lw.str_key) < 0));
-              if (worse) {
-                continue;
-              }
-            } else if (nulls_first) {
-              continue;
-            }
+          const int64_t r_int = (!r_null && !ord_is_str) ? c_ord.IntAt(r) : 0;
+          const std::string_view r_sv =
+              (!r_null && ord_is_str) ? c_ord.VarcharAt(r) : std::string_view{};
+          auto worse_than = [&](bool o_null, int64_t o_int,
+                                std::string_view o_sv) -> bool {
+            if (r_null) return !nulls_first && !o_null;
+            if (o_null) return nulls_first;
+            return !ord_is_str ? (asc ? (r_int > o_int) : (r_int < o_int))
+                               : (asc ? (compare_str(r_sv, o_sv) > 0)
+                                      : (compare_str(r_sv, o_sv) < 0));
+          };
+          if (has_cutoff && worse_than(cut_is_null, cut_int, cut_str)) continue;
+          if (lhp.size() == K &&
+              worse_than(lhp.front().is_null, lhp.front().int_key,
+                         lhp.front().str_key)) {
+            continue;
           }
 
           // 2. Evaluate filter predicates.
@@ -750,20 +730,21 @@ StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
           if (!match) {
             continue;
           }
-          Candidate c;
-          c.is_null = r_null;
-          c.int_key = r_int;
-          if (!r_null && ord_is_str) {
-            c.str_key = std::string(r_sv);
-          }
-          c.bi = static_cast<uint32_t>(bo.bi);
-          c.ri = r;
-          push_cand(lhp, std::move(c));
+          push_cand(lhp, Candidate{.is_null = r_null,
+                                   .int_key = r_int,
+                                   .str_key = (!r_null && ord_is_str)
+                                                  ? std::string(r_sv)
+                                                  : std::string{},
+                                   .bi = static_cast<uint32_t>(bo.bi),
+                                   .ri = r});
         }
       }
     };
     if (RunParallelTasks(w_workers, scan_wave) != Status::kSuccess) {
       return std::optional<Relation>{};
+    }
+    if (wave_timed_out.load(std::memory_order_relaxed)) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     }
     for (auto& lhp : local_heaps) {
       for (Candidate& c : lhp) {

@@ -11,7 +11,10 @@
 #include <stdexcept>
 #include <vector>
 
+#include "common/hash.hpp"
 #include "common/platform/process.hpp"
+#include "executor/detail/ooc/alloc_safe.hpp"
+#include "transaction/transaction.hpp"
 #include "type/row_block_codec.hpp"
 #include "type/value.hpp"
 #include "type/value_type.hpp"
@@ -88,12 +91,7 @@ enum class ColumnEncoding : uint8_t {
 }
 
 [[nodiscard]] inline uint64_t HashStringForDict(std::string_view s) noexcept {
-  uint64_t h = 14695981039346656037ULL ^ s.size();
-  for (const char ch : s) {
-    h ^= static_cast<unsigned char>(ch);
-    h *= 1099511628211ULL;
-  }
-  return h;
+  return Fnv1a64(s, 14695981039346656037ULL ^ s.size());
 }
 
 struct IntColumnPlan {
@@ -109,13 +107,7 @@ struct IntColumnPlan {
 };
 
 bool OocForBpDisabled() noexcept {
-  const char* val = platform::GetEnv("TINYLAMB_DISABLE_OOC_FOR_BP");
-  if (val == nullptr || val[0] == '\0') {
-    return false;
-  }
-  const std::string_view sv(val);
-  return sv != "0" && sv != "false" && sv != "FALSE" && sv != "off" &&
-         sv != "OFF";
+  return platform::EnvTruthy("TINYLAMB_DISABLE_OOC_FOR_BP");
 }
 
 IntColumnPlan AnalyzeIntColumn(const ColumnVector& col, uint32_t row_count,
@@ -125,6 +117,7 @@ IntColumnPlan AnalyzeIntColumn(const ColumnVector& col, uint32_t row_count,
     return plan;
   }
   const int64_t* vals = col.IntegerData().data();
+  const bool is_unsigned = col.Type() == ValueType::kInt64 && col.IsUnsigned();
 
   bool has_non_null = false;
   bool is_constant = true;
@@ -166,8 +159,15 @@ IntColumnPlan AnalyzeIntColumn(const ColumnVector& col, uint32_t row_count,
       if (v != const_val) {
         is_constant = false;
       }
-      min_val = std::min(v, min_val);
-      max_val = std::max(v, max_val);
+      if (is_unsigned) {
+        min_val = static_cast<int64_t>(
+            std::min(static_cast<uint64_t>(v), static_cast<uint64_t>(min_val)));
+        max_val = static_cast<int64_t>(
+            std::max(static_cast<uint64_t>(v), static_cast<uint64_t>(max_val)));
+      } else {
+        min_val = std::min(v, min_val);
+        max_val = std::max(v, max_val);
+      }
       if (v != run_val) {
         run_val = v;
         ++runs;
@@ -472,7 +472,7 @@ Status ValidateChunkColumns(const DataChunk& chunk) {
   return Status::kSuccess;
 }
 
-Status EncodeDataChunkPayload(const DataChunk& chunk, std::string* dst) try {
+Status EncodeDataChunkPayloadImpl(const DataChunk& chunk, std::string* dst) {
   const auto row_count = static_cast<uint32_t>(chunk.Size());
   const auto col_count = static_cast<uint32_t>(chunk.ColumnCount());
   AppendPod(row_count, dst);
@@ -753,10 +753,11 @@ Status EncodeDataChunkPayload(const DataChunk& chunk, std::string* dst) try {
     }
   }
   return Status::kSuccess;
-} catch (const std::length_error&) {
-  return Status::kTooBigData;
-} catch (const std::bad_alloc&) {
-  return Status::kMemoryLimitExceeded;
+}
+
+Status EncodeDataChunkPayload(const DataChunk& chunk, std::string* dst) {
+  return RunAllocSafe([&]() { return EncodeDataChunkPayloadImpl(chunk, dst); },
+                      "EncodeDataChunk out of memory", StatusCode::kTooBigData);
 }
 
 }  // namespace
@@ -782,7 +783,7 @@ Status EncodeDataChunk(const DataChunk& chunk, std::string* dst) {
 
 namespace {
 
-Status DecodeDataChunkPayload(std::string_view* src, DataChunk* chunk_out) try {
+Status DecodeDataChunkPayloadImpl(std::string_view* src, DataChunk* chunk_out) {
   uint32_t row_count = 0;
   uint32_t col_count = 0;
   uint8_t has_positions = 0;
@@ -1226,11 +1227,11 @@ Status DecodeDataChunkPayload(std::string_view* src, DataChunk* chunk_out) try {
         }
         if (vt == ValueType::kBytes) {
           for (uint32_t r = 0; r < row_count; ++r) {
-            if (nulls_ptr != nullptr && nulls_ptr[r] != 0) {
-              col.Append(Value());
-            } else {
-              col.Append(Value::Bytes(sv_scratch[r]));
-            }
+            const Value v = (nulls_ptr != nullptr && nulls_ptr[r] != 0)
+                                ? Value()
+                                : Value::Bytes(sv_scratch[r]);
+            col.Append(v);
+            zm->Add(v);
           }
         } else {
           col.AppendStringViewBatch(sv_scratch.data(), nulls_ptr, row_count,
@@ -1253,10 +1254,12 @@ Status DecodeDataChunkPayload(std::string_view* src, DataChunk* chunk_out) try {
     }
   }
   return Status::kSuccess;
-} catch (const std::length_error&) {
-  return Status::kTooBigData;
-} catch (const std::bad_alloc&) {
-  return Status::kMemoryLimitExceeded;
+}
+
+Status DecodeDataChunkPayload(std::string_view* src, DataChunk* chunk_out) {
+  return RunAllocSafe(
+      [&]() { return DecodeDataChunkPayloadImpl(src, chunk_out); },
+      "DecodeDataChunk out of memory", StatusCode::kTooBigData);
 }
 
 // Upper-bound estimate of the `EncodeDataChunk` bytes contributed by one row
@@ -1294,63 +1297,56 @@ size_t EstimateEncodedRowBytes(const DataChunk& chunk, size_t r) {
 }
 
 // Encodes rows [begin, end) of `chunk` and writes them as one frame; when the
-// encoded payload exceeds `max_frame_bytes` the range is bisected
-// recursively.  A single row that alone exceeds the cap is written as-is.
+// encoded payload exceeds `max_frame_bytes` the range is split iteratively
+// using an explicit stack to prevent stack overflow.
 Status WriteRowRange(SpillSegmentWriter* writer, const DataChunk& chunk,
-                     size_t begin, size_t end, size_t max_frame_bytes,
+                     size_t init_begin, size_t init_end, size_t max_frame_bytes,
                      std::string* buf) {
-  buf->clear();
-  buf->resize(sizeof(uint32_t));
-  const DataChunk* payload = nullptr;
-  DataChunk sub;
-  if (begin == 0 && end == chunk.Size()) {
-    payload = &chunk;
-  } else {
-    for (size_t r = begin; r < end; ++r) {
-      sub.AppendFrom(chunk, r);
+  struct PendingRange {
+    size_t begin;
+    size_t end;
+  };
+  std::vector<PendingRange> stack;
+  stack.push_back(PendingRange{init_begin, init_end});
+  while (!stack.empty()) {
+    const PendingRange range = stack.back();
+    stack.pop_back();
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    buf->clear();
+    buf->resize(sizeof(uint32_t));
+    const DataChunk* payload = nullptr;
+    DataChunk sub;
+    if (range.begin == 0 && range.end == chunk.Size()) {
+      payload = &chunk;
+    } else {
+      for (size_t r = range.begin; r < range.end; ++r) {
+        sub.AppendFrom(chunk, r);
+      }
+      payload = &sub;
     }
-    payload = &sub;
+    RETURN_IF_FAIL(EncodeDataChunk(*payload, buf));
+    const size_t payload_bytes = buf->size() - sizeof(uint32_t);
+    if (max_frame_bytes != 0 && payload_bytes > max_frame_bytes &&
+        range.end - range.begin > 1) {
+      const size_t mid = range.begin + ((range.end - range.begin) / 2);
+      // Push right half first so left half writes in original row order.
+      stack.push_back(PendingRange{mid, range.end});
+      stack.push_back(PendingRange{range.begin, mid});
+      continue;
+    }
+    if (payload_bytes > std::numeric_limits<uint32_t>::max()) {
+      return StatusError(StatusCode::kTooBigData,
+                         "DataChunk spill frame exceeds uint32_t");
+    }
+    const auto frame_len = static_cast<uint32_t>(payload_bytes);
+    std::memcpy(buf->data(), &frame_len, sizeof(uint32_t));
+    RETURN_IF_FAIL(writer->Write(buf->data(), buf->size()));
   }
-  RETURN_IF_FAIL(EncodeDataChunk(*payload, buf));
-  const size_t payload_bytes = buf->size() - sizeof(uint32_t);
-  if (max_frame_bytes != 0 && payload_bytes > max_frame_bytes &&
-      end - begin > 1) {
-    const size_t mid = begin + ((end - begin) / 2);
-    RETURN_IF_FAIL(
-        WriteRowRange(writer, chunk, begin, mid, max_frame_bytes, buf));
-    return WriteRowRange(writer, chunk, mid, end, max_frame_bytes, buf);
-  }
-  if (payload_bytes > std::numeric_limits<uint32_t>::max()) {
-    return StatusError(StatusCode::kTooBigData,
-                       "DataChunk spill frame exceeds uint32_t");
-  }
-  const auto frame_len = static_cast<uint32_t>(payload_bytes);
-  std::memcpy(buf->data(), &frame_len, sizeof(uint32_t));
-  return writer->Write(buf->data(), buf->size());
-}
-
-}  // namespace
-
-Status DecodeDataChunk(std::string_view* src, DataChunk* chunk_out) {
-  if (src == nullptr || chunk_out == nullptr) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "null argument in DecodeDataChunk");
-  }
-  std::string_view remaining = *src;
-  Status decoded = DecodeDataChunkPayload(&remaining, chunk_out);
-  if (!decoded.ok()) {
-    *chunk_out = DataChunk{};
-    return decoded;
-  }
-  *src = remaining;
   return Status::kSuccess;
 }
 
-// Spill frames carry only a length header; no magic/version. Spill files are
-// process-local temporaries, so format drift cannot mix readers/writers across
-// binaries; corruption relies on the payload decoder's own end checks.
-Status WriteDataChunk(SpillSegmentWriter* writer, const DataChunk& chunk,
-                      std::string* scratch_buffer, size_t max_frame_bytes) try {
+Status WriteDataChunkImpl(SpillSegmentWriter* writer, const DataChunk& chunk,
+                          std::string* scratch_buffer, size_t max_frame_bytes) {
   if (writer == nullptr) {
     return StatusError(StatusCode::kInvalidArgument,
                        "null writer in WriteDataChunk");
@@ -1363,6 +1359,7 @@ Status WriteDataChunk(SpillSegmentWriter* writer, const DataChunk& chunk,
     return WriteRowRange(writer, chunk, 0, chunk.Size(), max_frame_bytes, buf);
   }
   for (size_t begin = 0; begin < chunk.Size();) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     const size_t row_limit =
         begin + std::min<size_t>(kMaxFrameRows, chunk.Size() - begin);
     size_t end = row_limit;
@@ -1389,10 +1386,36 @@ Status WriteDataChunk(SpillSegmentWriter* writer, const DataChunk& chunk,
     begin = end;
   }
   return Status::kSuccess;
-} catch (const std::length_error&) {
-  return Status::kTooBigData;
-} catch (const std::bad_alloc&) {
-  return Status::kMemoryLimitExceeded;
+}
+
+}  // namespace
+
+Status DecodeDataChunk(std::string_view* src, DataChunk* chunk_out) {
+  if (src == nullptr || chunk_out == nullptr) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "null argument in DecodeDataChunk");
+  }
+  std::string_view remaining = *src;
+  Status decoded = DecodeDataChunkPayload(&remaining, chunk_out);
+  if (!decoded.ok()) {
+    *chunk_out = DataChunk{};
+    return decoded;
+  }
+  *src = remaining;
+  return Status::kSuccess;
+}
+
+// Spill frames carry only a length header; no magic/version. Spill files are
+// process-local temporaries, so format drift cannot mix readers/writers across
+// binaries; corruption relies on the payload decoder's own end checks.
+Status WriteDataChunk(SpillSegmentWriter* writer, const DataChunk& chunk,
+                      std::string* scratch_buffer, size_t max_frame_bytes) {
+  return RunAllocSafe(
+      [&]() {
+        return WriteDataChunkImpl(writer, chunk, scratch_buffer,
+                                  max_frame_bytes);
+      },
+      "WriteDataChunk out of memory", StatusCode::kTooBigData);
 }
 
 StatusOr<bool> ReadDataChunk(SpillSegmentReader* reader, DataChunk* chunk_out,
@@ -1401,6 +1424,7 @@ StatusOr<bool> ReadDataChunk(SpillSegmentReader* reader, DataChunk* chunk_out,
     return StatusError(StatusCode::kInvalidArgument,
                        "null argument in ReadDataChunk");
   }
+  RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   RETURN_IF_FAIL(reader->Open());
   if (reader->Eof()) {
     return false;
@@ -1420,13 +1444,12 @@ StatusOr<bool> ReadDataChunk(SpillSegmentReader* reader, DataChunk* chunk_out,
   if (frame_bytes > reader->Remaining()) {
     return StatusError(StatusCode::kCorrupt, "truncated DataChunk spill frame");
   }
-  try {
-    buf->resize(frame_bytes);
-  } catch (const std::length_error&) {
-    return Status::kTooBigData;
-  } catch (const std::bad_alloc&) {
-    return Status::kMemoryLimitExceeded;
-  }
+  RETURN_IF_FAIL(RunAllocSafe(
+      [&]() -> Status {
+        buf->resize(frame_bytes);
+        return Status::kSuccess;
+      },
+      "ReadDataChunk out of memory", StatusCode::kTooBigData));
   if (frame_bytes > 0) {
     RETURN_IF_FAIL(reader->ReadExact(buf->data(), frame_bytes));
   }

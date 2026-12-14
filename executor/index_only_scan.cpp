@@ -165,8 +165,19 @@ size_t IndexOnlyScan::NextBatch(DataChunk* destination, size_t max_rows) {
     destination->Reset();
     return 0;
   };
+  if (const Status ts = Transaction::CheckThreadStatementTimeout();
+      ts != Status::kSuccess) {
+    return fail_batch(ts);
+  }
   Row dst;
+  size_t steps = 0;
   while (destination->Size() < max_rows && iter_.IsValid()) {
+    if ((steps++ & 255U) == 0) {
+      if (const Status ts = Transaction::CheckThreadStatementTimeout();
+          ts != Status::kSuccess) {
+        return fail_batch(ts);
+      }
+    }
     // Advancing below can load the next key. Capture this entry's identity
     // first; the iterator increments it whenever it decodes a value list.
     const size_t key_generation = iter_.ValueListsDecoded();

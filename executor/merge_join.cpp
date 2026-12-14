@@ -185,8 +185,11 @@ void MergeJoin::Materialize() {
           pos_dst->push_back(batch.PositionAt(i));
         }
       }
-      if (batch_bytes > 0) {
-        materialized_charge_.Add(batch_bytes);
+      if (batch_bytes > 0 && !materialized_charge_.TryAdd(batch_bytes)) {
+        FailWith(
+            StatusError(StatusCode::kMemoryLimitExceeded,
+                        "merge join materialization exceeds memory budget"));
+        return false;
       }
     }
     if (FailWithChildOf(exec)) {

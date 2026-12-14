@@ -31,7 +31,6 @@
 #include "expression/column_value.hpp"
 #include "expression/function_call_expression.hpp"
 #include "table/full_scan_iterator.hpp"
-#include "table/lstable_bridge.hpp"
 #include "table/table.hpp"
 #include "table/tlcs_file.hpp"
 #include "transaction/transaction.hpp"
@@ -456,13 +455,30 @@ size_t FullScan::NextBatch(DataChunk* destination, size_t max_rows) {
   if (batch_limit == 0 || !ok()) {
     return 0;
   }
+  const auto check_timeout = [&]() -> bool {
+    if (const Status ts = txn_->CheckStatementTimeout();
+        ts != Status::kSuccess) {
+      FailWith(ts);
+      destination->Reset();
+      return false;
+    }
+    if (const Status ts = Transaction::CheckThreadStatementTimeout();
+        ts != Status::kSuccess) {
+      FailWith(ts);
+      destination->Reset();
+      return false;
+    }
+    return true;
+  };
+  if (!check_timeout()) {
+    return 0;
+  }
   if (typed_batch_scan_) {
     return NextTypedBatch(destination,
                           std::min(batch_limit, kDefaultVectorSize));
   }
   if (first_batch && vector_range_filter_.has_value() && !lock_rows_ &&
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN") ==
-          nullptr) {
+      !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN")) {
     const VectorRangeFilter& f = *vector_range_filter_;
     StatusOr<bool> used = table_->TrySplitVectorRangeScan(
         *txn_, f.table_col, f.query, f.threshold, f.strict_less,
@@ -478,8 +494,12 @@ size_t FullScan::NextBatch(DataChunk* destination, size_t max_rows) {
     }
   }
   if (using_split_vector_rows_) {
+    size_t split_steps = 0;
     while (split_matched_cursor_ < split_matched_rows_.size() &&
            emitted_ < max_rows_ && destination->Size() < batch_limit) {
+      if ((split_steps++ & 255U) == 0 && !check_timeout()) {
+        return 0;
+      }
       Row& full_row = split_matched_rows_[split_matched_cursor_++];
       if (projection_.has_value()) {
         std::vector<Value> projected_vals;
@@ -517,8 +537,12 @@ size_t FullScan::NextBatch(DataChunk* destination, size_t max_rows) {
     }
   } reject_flush_guard{varchar_rejected, composite_rejected,
                        varchar_runtime_filters_, composite_runtime_filters_};
+  size_t scan_steps = 0;
   while (iter_.IsValid() && emitted_ < max_rows_ &&
          destination->Size() < batch_limit) {
+    if ((scan_steps++ & 255U) == 0 && !check_timeout()) {
+      return 0;
+    }
     const RowPosition position = iter_.Position();
     Row& row = *iter_;
     if (const Status status = iter_.GetStatus(); !status.ok()) {
@@ -673,6 +697,16 @@ StatusOr<bool> FullScan::TryFoldTypedBatches(
   }
   TypedCellBatch batch;
   while (emitted_ < max_rows_) {
+    if (const Status ts = txn_->CheckStatementTimeout();
+        ts != Status::kSuccess) {
+      FailWith(ts);
+      return ts;
+    }
+    if (const Status ts = Transaction::CheckThreadStatementTimeout();
+        ts != Status::kSuccess) {
+      FailWith(ts);
+      return ts;
+    }
     const size_t limit = std::min(kDefaultVectorSize, max_rows_ - emitted_);
     const size_t count = iter_.DecodeNextTypedBatch(&batch, limit);
     iter_.DropPageLatch();
@@ -712,31 +746,6 @@ StatusOr<bool> FullScan::TryFoldTypedBatches(
       std::string("FullScan::TryFoldTypedBatches failed: ") + e.what());
   FailWith(error);
   return error;
-}
-
-// NOTE: this is currently a test-only path. It delegates to the store
-// without re-applying max_rows_/projection/lock_rows_/MVCC gates; do not wire
-// it into production statement execution until those contracts are honored
-// (see TryExactUnfilteredRowCount below for the full gate list).
-StatusOr<ExecResult> FullScan::ExecuteLSTableFragment(const Fragment& fragment,
-                                                      Runtime runtime) const {
-  if (txn_ == nullptr || table_ == nullptr) {
-    ExecResult rejected;
-    rejected.status = Status::kNotImplemented;
-    rejected.rejected = true;
-    rejected.coverage = Coverage::kNone;
-    return rejected;
-  }
-  std::shared_ptr<const LSTableStore> store =
-      GetOrBuildLSTableStore(*txn_, *table_, /*allow_lazy_build=*/true);
-  if (store == nullptr) {
-    ExecResult rejected;
-    rejected.status = Status::kNotImplemented;
-    rejected.rejected = true;
-    rejected.coverage = Coverage::kNone;
-    return rejected;
-  }
-  return store->ExecuteFragment(fragment, runtime);
 }
 
 std::optional<uint64_t> FullScan::TryExactUnfilteredRowCount() const {

@@ -1012,8 +1012,7 @@ StatusOr<std::optional<Relation>> TryFoldTlcsBoundaryAggregate(
     const std::vector<ColumnarOrderBinding>& order,
     std::span<const NamedExpression> output_names, ExecutionRuntime* runtime) {
   if (tlcs.TotalRows() > static_cast<uint64_t>(INT64_MAX) ||
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_TLCS_BOUNDARY_AGG") !=
-          nullptr) {
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_TLCS_BOUNDARY_AGG")) {
     return std::nullopt;
   }
   const bool extrema =

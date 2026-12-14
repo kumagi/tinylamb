@@ -42,6 +42,7 @@
 #include "expression/rewrite.hpp"
 #include "expression/unary_expression.hpp"
 #include "plan/plan.hpp"
+#include "transaction/transaction.hpp"
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/type.hpp"
@@ -86,13 +87,6 @@ bool IsIdentityDerived(const SelectStatement& statement) {
 bool ParentOnlyReferencesDerivedOutputs(const SelectStatement& statement,
                                         const SelectSource& source,
                                         const SelectStatement& derived) {
-  auto to_lower = [](std::string_view s) {
-    std::string out(s);
-    for (char& c : out) {
-      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    return out;
-  };
   std::unordered_set<std::string> derived_outputs;
   derived_outputs.reserve(derived.SelectList().size());
   for (const NamedExpression& item : derived.SelectList()) {
@@ -103,13 +97,13 @@ bool ParentOnlyReferencesDerivedOutputs(const SelectStatement& statement,
         item.name.empty()
             ? item.expression->AsColumnValue().GetColumnName().name
             : item.name;
-    derived_outputs.insert(to_lower(output_name));
+    derived_outputs.insert(AsciiToLower(output_name));
   }
   std::unordered_set<std::string> select_aliases;
   select_aliases.reserve(statement.SelectList().size());
   for (const NamedExpression& item : statement.SelectList()) {
     if (!item.name.empty()) {
-      select_aliases.insert(to_lower(item.name));
+      select_aliases.insert(AsciiToLower(item.name));
     }
   }
   auto check_expr = [&](const Expression& root, bool allow_select_aliases) {
@@ -134,9 +128,9 @@ bool ParentOnlyReferencesDerivedOutputs(const SelectStatement& statement,
         }
         const size_t dot = col.name.find('.');
         const std::string base =
-            to_lower(dot == std::string::npos
-                         ? std::string_view(col.name)
-                         : std::string_view(col.name).substr(0, dot));
+            AsciiToLower(dot == std::string::npos
+                             ? std::string_view(col.name)
+                             : std::string_view(col.name).substr(0, dot));
         if (!col.schema.empty()) {
           if (source.alias.empty() ||
               !IdentifierEquals(col.schema, source.alias) ||
@@ -1091,7 +1085,8 @@ size_t FlattenableProjectionDepth(const SelectStatement& statement) {
 std::shared_ptr<SelectStatement> OptimizeDerivedBoundaries(
     const SelectStatement& statement, const CteMap& inherited_ctes,
     TransactionContext* context) {
-  if (statement.Sources().size() != 1 ||
+  if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess ||
+      statement.Sources().size() != 1 ||
       statement.Sources()[0].query == nullptr) {
     return nullptr;
   }

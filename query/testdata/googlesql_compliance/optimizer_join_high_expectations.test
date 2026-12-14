@@ -106,11 +106,11 @@ ARRAY<STRUCT<customer_id INT64, region_id INT64>>[
 ]
 ==
 
-# M6: the null-rejecting WHERE still collapses the LEFT join to an inner
-# join (statement-level reduction), but the reduced query now plans through
-# Cascades (PartitionedHashJoin) instead of the relational fallback.
+# M6: the null-rejecting WHERE collapses the LEFT join to an inner join
+# (statement-level reduction), and Cascades plans the reduced join as a
+# LookupJoin probing opt_customers PK on the 2-row filtered opt_orders outer.
 [mode=explain]
-[plan_contains=HashJoin]
+[plan_contains=LookupJoin]
 [plan_not_contains=type=left]
 [plan_not_contains=LeftHashJoin]
 [name=null_rejecting_where_reduces_left_join_to_inner]
@@ -316,7 +316,10 @@ ARRAY<STRUCT<left_id INT64, right_id INT64>>[
 ==
 
 [mode=explain]
-[plan_contains=HashJoin]
+[plan_contains=LookupJoin]
+[plan_contains=opt_regions]
+[plan_contains=opt_customers]
+[plan_contains=opt_orders]
 [plan_not_contains=CrossJoin]
 [plan_not_contains=HeuristicJoinOrder=]
 [name=four_way_join_uses_non_cross_connected_plan]

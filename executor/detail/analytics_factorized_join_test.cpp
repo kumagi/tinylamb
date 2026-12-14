@@ -937,5 +937,165 @@ TEST(AnalyticsFactorizedJoinTest,
   }
 }
 
+TEST(AnalyticsFactorizedJoinTest,
+     WindowOverAggregateDirectEmitMultiColumnDimAndNulls) {
+  auto db =
+      Database::Create("afj_win_direct_emit_" + RandomString()).MoveValue();
+  SqlEngine engine(*db);
+  ExecDml(&engine, db.get(),
+          "CREATE TABLE dim_item (i_sk INT64, i_cat VARCHAR, i_brand VARCHAR)");
+  ExecDml(&engine, db.get(),
+          "CREATE TABLE dim_date (d_sk INT64, d_yr INT64, d_moy INT64)");
+  ExecDml(&engine, db.get(),
+          "CREATE TABLE fact_sales (i_sk INT64, d_sk INT64, amt DOUBLE, "
+          "qty INT64)");
+  {
+    TransactionContext ctx = db->BeginContext();
+    Table ti = db->GetTable(ctx, "dim_item").MoveValue();
+    Table td = db->GetTable(ctx, "dim_date").MoveValue();
+    Table tf = db->GetTable(ctx, "fact_sales").MoveValue();
+    for (int64_t i = 1; i <= 120; ++i) {
+      Value cat = (i % 15 == 0)
+                      ? Value()
+                      : (i % 15 == 1 ? Value(std::string(""))
+                                     : Value("cat_" + std::to_string(i % 20)));
+      Value brand =
+          (i % 20 == 0) ? Value() : Value("brand_" + std::to_string(i / 20));
+      ASSERT_TRUE(
+          ti.Insert(ctx.txn_, Row({Value(i), std::move(cat), std::move(brand)}))
+              .HasValue());
+    }
+    for (int64_t d = 1; d <= 30; ++d) {
+      const int64_t yr = 2000 + ((d - 1) / 10);
+      const int64_t moy = 1 + ((d - 1) % 10);
+      ASSERT_TRUE(td.Insert(ctx.txn_, Row({Value(d), Value(yr), Value(moy)}))
+                      .HasValue());
+    }
+    for (int64_t r = 0; r < 7200; ++r) {
+      const int64_t i_sk = (r % 120) + 1;
+      const int64_t d_sk = ((r * 7) % 30) + 1;
+      const Value amt =
+          (r % 13 == 0) ? Value() : Value(static_cast<double>(r % 97) * 1.25);
+      const Value qty = (r % 11 == 0) ? Value() : Value((r % 17) + 1);
+      ASSERT_TRUE(tf.Insert(ctx.txn_, Row({Value(i_sk), Value(d_sk), amt, qty}))
+                      .HasValue());
+    }
+    ASSERT_EQ(ctx.txn_.PreCommit(), Status::kSuccess);
+  }
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_EQ(db->CompactTableToTlcs(ctx, "fact_sales"), Status::kSuccess);
+    ASSERT_EQ(ctx.txn_.PreCommit(), Status::kSuccess);
+  }
+
+  const std::string star_win_sql =
+      "SELECT i.i_cat, i.i_brand, d.d_yr, d.d_moy, SUM(f.amt) AS s_amt, "
+      "COUNT(*) AS n_rows, COUNT(f.qty) AS n_qty, NULL AS n_lit, "
+      "1 + 2 AS c_int, 'lbl' AS c_str, "
+      "AVG(SUM(f.amt)) OVER (PARTITION BY i.i_cat, i.i_brand "
+      "ORDER BY d.d_yr, d.d_moy) AS win_avg "
+      "FROM fact_sales f "
+      "JOIN dim_item i ON f.i_sk = i.i_sk "
+      "JOIN dim_date d ON f.d_sk = d.d_sk "
+      "GROUP BY i.i_cat, i.i_brand, d.d_yr, d.d_moy";
+  const std::string two_table_win_sql =
+      "SELECT i.i_cat, SUM(f.qty) AS s_qty, NULL AS n_lit, 'x' AS c_str, "
+      "SUM(SUM(f.qty)) OVER (PARTITION BY i.i_cat) AS win_sum "
+      "FROM fact_sales f "
+      "JOIN dim_item i ON f.i_sk = i.i_sk "
+      "GROUP BY i.i_cat";
+
+  for (const std::string& sql : {star_win_sql, two_table_win_sql}) {
+    std::string baseline;
+    {
+      ScopedEnvVar off_col("TINYLAMB_DISABLE_COLLAPSED_RIGHT_JOIN", "1");
+      ScopedEnvVar off_tree("TINYLAMB_DISABLE_FACTORIZED_JOIN_TREE", "1");
+      ScopedEnvVar off_star("TINYLAMB_DISABLE_SMALL_DIM_DENSE_LOOKUP", "1");
+      baseline = CanonicalizeRows(RunQuery(&engine, db.get(), sql), true);
+    }
+    std::string no_star;
+    {
+      ScopedEnvVar off_star("TINYLAMB_DISABLE_SMALL_DIM_DENSE_LOOKUP", "1");
+      no_star = CanonicalizeRows(RunQuery(&engine, db.get(), sql), true);
+    }
+    const std::string opt_first =
+        CanonicalizeRows(RunQuery(&engine, db.get(), sql), true);
+    const std::string opt_second =
+        CanonicalizeRows(RunQuery(&engine, db.get(), sql), true);
+
+    EXPECT_FALSE(baseline.empty());
+    EXPECT_EQ(no_star, baseline);
+    EXPECT_EQ(opt_first, baseline);
+    EXPECT_EQ(opt_second, opt_first);
+  }
+}
+
+TEST(AnalyticsFactorizedJoinTest,
+     DirectEmitAllNullAggsWideIntPairsAndEmptyConstantSafety) {
+  auto db = Database::Create("afj_direct_edge_" + RandomString()).MoveValue();
+  SqlEngine engine(*db);
+  ExecDml(&engine, db.get(),
+          "CREATE TABLE dim_wide (k INT64, hi INT64, lo INT64)");
+  ExecDml(&engine, db.get(),
+          "CREATE TABLE fact_edge (k INT64, null_v DOUBLE, c INT64)");
+  {
+    TransactionContext ctx = db->BeginContext();
+    Table td = db->GetTable(ctx, "dim_wide").MoveValue();
+    Table tf = db->GetTable(ctx, "fact_edge").MoveValue();
+    const int64_t big_base =
+        static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 100LL;
+    ASSERT_TRUE(
+        td.Insert(ctx.txn_, Row({Value(int64_t{1}), Value(int64_t{2025}),
+                                 Value(int64_t{1})}))
+            .HasValue());
+    ASSERT_TRUE(
+        td.Insert(ctx.txn_, Row({Value(int64_t{2}), Value(big_base), Value()}))
+            .HasValue());
+    ASSERT_TRUE(td.Insert(ctx.txn_, Row({Value(int64_t{3}), Value(big_base),
+                                         Value(int64_t{7})}))
+                    .HasValue());
+    for (int64_t i = 0; i < 60; ++i) {
+      ASSERT_TRUE(
+          tf.Insert(ctx.txn_, Row({Value((i % 3) + 1), Value(), Value(i)}))
+              .HasValue());
+    }
+    ASSERT_EQ(ctx.txn_.PreCommit(), Status::kSuccess);
+  }
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_EQ(db->CompactTableToTlcs(ctx, "fact_edge"), Status::kSuccess);
+    ASSERT_EQ(ctx.txn_.PreCommit(), Status::kSuccess);
+  }
+
+  const std::vector<std::string> queries = {
+      "SELECT d.hi, d.lo, SUM(f.null_v) AS sn, AVG(f.null_v) AS an, "
+      "COUNT(*) AS n, NULL AS ph, 10 + 5 AS c15, 'ok' AS cs, "
+      "AVG(COUNT(*)) OVER (PARTITION BY d.hi) AS w_cnt "
+      "FROM fact_edge f JOIN dim_wide d ON f.k = d.k "
+      "GROUP BY d.hi, d.lo",
+      "SELECT d.hi, SUM(f.c) AS sc, NULL AS ph, 42 AS c42 "
+      "FROM fact_edge f JOIN dim_wide d ON f.k = d.k "
+      "WHERE f.c < 0 "
+      "GROUP BY d.hi",
+  };
+
+  for (const std::string& sql : queries) {
+    std::string baseline;
+    {
+      ScopedEnvVar off_col("TINYLAMB_DISABLE_COLLAPSED_RIGHT_JOIN", "1");
+      ScopedEnvVar off_tree("TINYLAMB_DISABLE_FACTORIZED_JOIN_TREE", "1");
+      ScopedEnvVar off_star("TINYLAMB_DISABLE_SMALL_DIM_DENSE_LOOKUP", "1");
+      baseline = CanonicalizeRows(RunQuery(&engine, db.get(), sql), true);
+    }
+    const std::string opt_first =
+        CanonicalizeRows(RunQuery(&engine, db.get(), sql), true);
+    const std::string opt_second =
+        CanonicalizeRows(RunQuery(&engine, db.get(), sql), true);
+
+    EXPECT_EQ(opt_first, baseline);
+    EXPECT_EQ(opt_second, opt_first);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -30,6 +30,9 @@ class TopNPlan final : public PlanBase {
         with_ties_(with_ties),
         prior_offset_(prior_offset) {}
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kTopN;
+  }
   Executor EmitExecutor(TransactionContext& ctx) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override;
   bool InstallParameterSlots(const std::vector<Value>& parameters,

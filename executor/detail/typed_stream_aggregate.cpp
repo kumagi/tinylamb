@@ -1,92 +1,37 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "executor/detail/typed_stream_aggregate.hpp"
 
-#include <algorithm>
-#include <array>
-#include <atomic>
-#include <bit>
 #include <chrono>
-#include <cmath>
-#include <cstddef>
-#include <cstdint>
-#include <cstdio>
 #include <cstdlib>
-#include <cstring>
-#include <deque>
-#include <exception>
-#include <functional>
 #include <iostream>
-#include <iterator>
-#include <limits>
-#include <memory>
-#include <mutex>
-#include <numeric>
-#include <optional>
-#include <sstream>
-#include <stdexcept>
-#include <string>
-#include <string_view>
-#include <thread>
 #include <unordered_map>
-#include <unordered_set>
-#include <utility>
-#include <vector>
 
-#include "common/constants.hpp"
-#include "common/exc_shim.hpp"
-#include "common/exception_status.hpp"
 #include "common/log_message.hpp"
-#include "common/parallel_work.hpp"
-#include "common/platform/extended_float.hpp"
-#include "common/platform/int128_conversion.hpp"
 #include "common/platform/process.hpp"
 #include "common/platform/range_selection.hpp"
-#include "common/query_parallelism.hpp"
 #include "common/regex_guard.hpp"
-#include "common/sorted_distinct_runs.hpp"
-#include "common/status_or.hpp"
-#include "common/string_util.hpp"
-#include "database/transaction_context.hpp"
 #include "executor/aggregation.hpp"
 #include "executor/detail/analytics_factorized_join.hpp"
-#include "executor/detail/columnar_table.hpp"
 #include "executor/detail/columnar_tlcs_fast_path.hpp"
-#include "executor/detail/expression_eval.hpp"
-#include "executor/detail/flat_int_key_map.hpp"
 #include "executor/detail/planning_heuristics.hpp"
-#include "executor/detail/relation.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/timestamp_trunc_kernel.hpp"
 #include "executor/detail/typed_stream_aggregate_internal.hpp"
-#include "executor/detail/window_eval.hpp"
-#include "executor/query_memory.hpp"
-#include "expression/aggregate_expression.hpp"
-#include "expression/binary_expression.hpp"
 #include "expression/bytecode.hpp"
 #include "expression/case_expression.hpp"
 #include "expression/cast_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
-#include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/parameter_slot.hpp"
-#include "expression/query_expression.hpp"
-#include "expression/rewrite.hpp"
 #include "expression/unary_expression.hpp"
-#include "query/statement.hpp"
 #include "table/full_scan_iterator.hpp"
 #include "table/iterator.hpp"
-#include "table/lstable_bridge.hpp"
 #include "table/table.hpp"
-#include "type/collation.hpp"
-#include "type/column.hpp"
-#include "type/type.hpp"
-#include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb::relational_detail {
 
@@ -106,7 +51,7 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
   ExecutionRuntime* runtime = context.execution_runtime();
   const auto scan_begin = std::chrono::steady_clock::now();
   const bool group_phases =
-      ::tinylamb::platform::GetEnv("TINYLAMB_GROUP_PHASES") != nullptr;
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_GROUP_PHASES");
   auto phase_begin = scan_begin;
   const auto phase = [&](const char* name, size_t workers, size_t groups) {
     if (group_phases) {
@@ -377,6 +322,77 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
       }
     }
   }
+  // Checked SUM(INT64) is order-sensitive only when intermediate prefixes
+  // can overflow int64_t and recover later on opposite signs; when a clean
+  // LSTableStore guarantees same-sign monotonic bounds or total_rows *
+  // max(|min|, |max|) <= INT64_MAX, parallel folding matches serial overflow
+  // semantics. Floating-point SUM/AVG only stays single-worker when
+  // TINYLAMB_STRICT_SERIAL_DOUBLE_AGG explicitly requests exact row-order
+  // folding.
+  auto sum_int64_overflow_free = [&]() -> bool {
+    if (direct_lstable_store == nullptr || cached_relation != nullptr) {
+      return false;
+    }
+    if (direct_lstable_store->total_rows == 0) {
+      return true;
+    }
+    const __uint128_t nrows = direct_lstable_store->total_rows;
+    for (size_t i = 0; i < plan.slim_kinds.size(); ++i) {
+      if (plan.slim_kinds[i] != SlimAggKind::kSumInt64) {
+        continue;
+      }
+      if (i >= plan.aggregates.size() ||
+          !plan.aggregates[i].column.has_value() ||
+          plan.aggregates[i].int_expr.has_value() ||
+          plan.aggregates[i].double_expr.has_value()) {
+        return false;
+      }
+      const slot_t col = *plan.aggregates[i].column;
+      if (col >= qualified_schema.ColumnCount() ||
+          (!projection.empty() && col >= projection.size())) {
+        return false;
+      }
+      const Column& schema_col = qualified_schema.GetColumn(col);
+      if (schema_col.Type() != ValueType::kInt64 || schema_col.IsUnsigned()) {
+        return false;
+      }
+      const slot_t fc = projection.empty() ? col : projection[col];
+      if (!direct_lstable_store->HasColumn(fc) ||
+          fc >= direct_lstable_store->column_min_int.size() ||
+          fc >= direct_lstable_store->column_max_int.size()) {
+        return false;
+      }
+      const int64_t lo = direct_lstable_store->column_min_int[fc];
+      const int64_t hi = direct_lstable_store->column_max_int[fc];
+      if (lo > hi || lo >= 0 || hi <= 0) {
+        continue;
+      }
+      const auto abs_u64 = [](int64_t v) -> uint64_t {
+        return v < 0 ? (uint64_t{0} - static_cast<uint64_t>(v))
+                     : static_cast<uint64_t>(v);
+      };
+      const __uint128_t max_abs = std::max(abs_u64(lo), abs_u64(hi));
+      if (nrows * max_abs >
+          static_cast<__uint128_t>(std::numeric_limits<int64_t>::max())) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const bool strict_serial_double =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_STRICT_SERIAL_DOUBLE_AGG");
+  const bool force_serial_slim =
+      plan.slim &&
+      ((strict_serial_double &&
+        std::ranges::any_of(plan.slim_kinds,
+                            [](SlimAggKind k) {
+                              return k == SlimAggKind::kSumDouble ||
+                                     k == SlimAggKind::kAvgDouble;
+                            })) ||
+       (std::ranges::any_of(
+            plan.slim_kinds,
+            [](SlimAggKind k) { return k == SlimAggKind::kSumInt64; }) &&
+        !sum_int64_overflow_free()));
   if (direct_lstable_store != nullptr && cached_relation == nullptr &&
       !fill_cache && stream_runtime_filter == nullptr &&
       stream_prebuilt_membership == nullptr &&
@@ -393,73 +409,7 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
     size_t early_workers =
         std::max<size_t>(1, ParallelWorkerCount(std::max<size_t>(
                                 1, direct_lstable_store->blocks.size())));
-    // Match the single-worker guarantee of the general aggregation path:
-    // floating-point SUM/AVG reassociation requires row-order folding on a
-    // single worker. Checked SUM(INT64) is order-sensitive only if an
-    // intermediate prefix can overflow int64_t; when the column's global
-    // [min, max] guarantees total_rows * max(|min|, |max|) <= INT64_MAX,
-    // no prefix in any permutation can overflow and parallel folding is exact.
-    auto sum_int64_overflow_free = [&]() -> bool {
-      if (direct_lstable_store->total_rows == 0) {
-        return true;
-      }
-      const __uint128_t nrows = direct_lstable_store->total_rows;
-      for (size_t i = 0; i < plan.slim_kinds.size(); ++i) {
-        if (plan.slim_kinds[i] != SlimAggKind::kSumInt64) {
-          continue;
-        }
-        if (i >= plan.aggregates.size() ||
-            !plan.aggregates[i].column.has_value() ||
-            plan.aggregates[i].int_expr.has_value() ||
-            plan.aggregates[i].double_expr.has_value()) {
-          return false;
-        }
-        const slot_t col = *plan.aggregates[i].column;
-        if (col >= fast_proj_to_full.size()) {
-          return false;
-        }
-        const slot_t fc = fast_proj_to_full[col];
-        if (fc >= direct_lstable_store->column_min_int.size() ||
-            fc >= direct_lstable_store->column_max_int.size()) {
-          return false;
-        }
-        const int64_t lo = direct_lstable_store->column_min_int[fc];
-        const int64_t hi = direct_lstable_store->column_max_int[fc];
-        if (lo > hi || lo >= 0 || hi <= 0) {
-          // Empty or monotonic same-sign columns have monotonic partial sums:
-          // no intermediate overflow can ever cancel later, so parallel
-          // checked folding matches serial row-order overflow semantics.
-          continue;
-        }
-        const auto abs_u64 = [](int64_t v) -> uint64_t {
-          return v < 0 ? (uint64_t{0} - static_cast<uint64_t>(v))
-                       : static_cast<uint64_t>(v);
-        };
-        const __uint128_t max_abs = std::max(abs_u64(lo), abs_u64(hi));
-        if (nrows * max_abs >
-            static_cast<__uint128_t>(std::numeric_limits<int64_t>::max())) {
-          return false;
-        }
-      }
-      return true;
-    };
-    const bool strict_serial_double = []() {
-      const char* env =
-          ::tinylamb::platform::GetEnv("TINYLAMB_STRICT_SERIAL_DOUBLE_AGG");
-      return env != nullptr && env[0] != '\0' && std::string_view(env) != "0" &&
-             std::string_view(env) != "false";
-    }();
-    if (plan.slim &&
-        ((strict_serial_double &&
-          std::ranges::any_of(plan.slim_kinds,
-                              [](SlimAggKind k) {
-                                return k == SlimAggKind::kSumDouble ||
-                                       k == SlimAggKind::kAvgDouble;
-                              })) ||
-         (std::ranges::any_of(
-              plan.slim_kinds,
-              [](SlimAggKind k) { return k == SlimAggKind::kSumInt64; }) &&
-          !sum_int64_overflow_free()))) {
+    if (force_serial_slim) {
       early_workers = 1;
     }
     ASSIGN_OR_RETURN(
@@ -486,16 +436,6 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
       phase("lstable-bounded-int-fast", early_workers,
             bounded_fast_result->rows.size());
       return std::move(*bounded_fast_result);
-    }
-    ASSIGN_OR_RETURN(
-        std::optional<Relation>, pax_q1_result,
-        TryRunPaxCompressedJitGroupedQ1(
-            *direct_lstable_store, plan, stmt, having_expr, fast_proj_to_full,
-            fast_proj_types, fast_proj_unsigned, qualified_schema, table_schema,
-            runtime, publish_lstable_marker, fold_cache_key, scan_begin));
-    if (pax_q1_result) {
-      phase("lstable-pax-jit-q1", early_workers, pax_q1_result->rows.size());
-      return std::move(*pax_q1_result);
     }
   }
   if (!tried_columnar_tlcs && cached_relation == nullptr && !fill_cache &&
@@ -572,7 +512,7 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
   // same trade ParallelScan makes for its chunk appends; VARCHAR/ARRAY cells
   // keep the move so long text never deep-copies.
   static const bool fill_copy_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FILL_COPY") != nullptr;
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_FILL_COPY");
   bool fill_copy = !fill_copy_disabled;
   for (slot_t i = 0; i < qualified_schema.ColumnCount(); ++i) {
     const ValueType type = qualified_schema.GetColumn(i).Type();
@@ -1299,7 +1239,7 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
   // cache-hit pass can stream cells without visiting per-Row heap blocks
   // (Q18/Q21's multi-million-row folds).
   static const bool arena_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_AGG_ARENA") != nullptr;
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_AGG_ARENA");
   std::shared_ptr<BaseRelationArena> fill_arena;
   std::vector<int64_t> arena_cell_buffer;
   std::vector<char> arena_null_buffer;
@@ -1310,7 +1250,7 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
   // same decoded batches without mirroring them. Programs needing a Row use
   // owned scratch cells and the existing filter/accumulator evaluator.
   static const bool typed_fill_enabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_TYPED_FILL") == nullptr;
+      !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_TYPED_FILL");
   bool typed_fill = false;
   if (!arena_disabled) {
     bool all_typed = qualified_schema.ColumnCount() > 0;
@@ -1422,18 +1362,10 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
   if (worker_count < 2) {
     worker_count = 1;
   }
-  // Floating-point SUM/AVG over workers merges partial sums with a blind `+=`,
-  // which reassociates the additions and can differ from the canonical
-  // row-order accumulator (e.g. 2^53 + many small terms). Keep DOUBLE sums on
-  // one worker so the fold order matches the AST ground truth.
-  // A checked SUM(INT64) is order-sensitive the same way: per-worker partial
-  // accumulators start at 0, so a range-local running sum that wraps
-  // fabricates "integer overflow in SUM" the row-order canonical never
-  // raises, and an overflow that only materializes across range boundaries
-  // goes undetected (each partial stays inside INT64). The checked add lives
-  // both in the per-row fold and in the worker-order merge, so splitting is
-  // unsound for it in every shape; keep the fold on one worker (COUNT/MIN/
-  // MAX stay parallel-capable kinds).
+  // Respect force_serial_slim on the general parallel stream fold just like
+  // the direct kernels: keep overflow-capable checked SUM(INT64) and
+  // opt-in strict row-order DOUBLE SUM/AVG on a single worker, while letting
+  // provably overflow-free SUM(INT64) and standard DOUBLE SUM/AVG scale.
   bool bounded = false;
   size_t topn_capacity = 0;
   if (!stmt.Distinct() && stmt.HasLimit() && !stmt.WithTies() &&
@@ -1444,7 +1376,7 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
   // A/B hatch: TINYLAMB_DISABLE_HAVING_FAST=1 restores the per-group
   // AggregateResultMap path for every HAVING shape.
   static const bool having_fast_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_HAVING_FAST") != nullptr;
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_HAVING_FAST");
   std::vector<PositionalHaving> positional_having;
   if (having_expr != nullptr && !having_fast_disabled) {
     if (!TryCompilePositionalHavingConjuncts(having_expr, plan.aggregates,
@@ -1455,29 +1387,8 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
   // A/B hatch: TINYLAMB_DISABLE_FLAT_GROUP_FOLD=1 restores the per-group
   // vector-of-vector group storage.
   static const bool flat_fold_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FLAT_GROUP_FOLD") !=
-      nullptr;
-  const slot_t early_mono_full_key =
-      (int_key && plan.key_offsets.size() == 1)
-          ? (projection.empty() ? plan.key_offsets[0]
-                                : projection[plan.key_offsets[0]])
-          : 0;
-  const bool early_monotonic_int_key =
-      use_direct_lstable && direct_lstable_store->total_rows >= 65536 &&
-      stream_prebuilt_membership == nullptr && int_key &&
-      plan.key_offsets.size() == 1 && !flat_fold_disabled && plan.slim &&
-      plan.order_items.empty() && plan.dependent_key_programs.empty() &&
-      !bounded && (!having_expr || !positional_having.empty()) &&
-      early_mono_full_key < direct_lstable_store->column_is_monotonic.size() &&
-      direct_lstable_store->column_is_monotonic[early_mono_full_key] != 0 &&
-      direct_lstable_store->column_has_null[early_mono_full_key] == 0;
-  if (plan.slim && std::ranges::any_of(plan.slim_kinds, [&](SlimAggKind k) {
-        if (k == SlimAggKind::kSumInt64) {
-          return true;
-        }
-        return !early_monotonic_int_key &&
-               (k == SlimAggKind::kSumDouble || k == SlimAggKind::kAvgDouble);
-      })) {
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_FLAT_GROUP_FOLD");
+  if (force_serial_slim) {
     worker_count = 1;
   }
   // The per-aggregate classification (array element type, SUM column-name

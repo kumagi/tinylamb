@@ -15,6 +15,7 @@
 #include <string_view>
 #include <vector>
 
+#include "common/container_util.hpp"
 #include "common/status_or.hpp"
 #include "executor/query_memory.hpp"
 #include "expression/bytecode.hpp"
@@ -32,22 +33,6 @@ namespace tinylamb::relational_detail {
 // Maximum target rows per Structure-of-Arrays chunk so column slices fit L1/L2
 // cache and worker shards concatenate in O(chunks) without row copies.
 inline constexpr size_t kColumnarChunkRows = 2048;
-
-// Reserves room for `extra` additional elements using geometric (2x) growth so
-// repeated append calls stay O(N) amortized instead of degrading to O(N^2)
-// reallocation-and-copy on every small batch.
-template <typename Vec>
-inline void ReserveGeometric(Vec& vec, size_t extra) {
-  const size_t cur = vec.size();
-  const size_t max_sz = vec.max_size();
-  const size_t needed = (extra > max_sz - cur) ? max_sz : (cur + extra);
-  if (needed <= vec.capacity()) {
-    return;
-  }
-  const size_t cur_cap = vec.capacity();
-  const size_t doubled = (cur_cap > max_sz / 2) ? max_sz : (cur_cap * 2);
-  vec.reserve(std::max(needed, doubled));
-}
 
 // Append-only slab arena owning computed/copied VARCHAR payloads inside a
 // chunk. Using deque slabs ensures existing string_views remain stable across
@@ -1223,32 +1208,62 @@ struct ColumnarTable {
   std::vector<std::shared_ptr<const void>> keepalives;
   std::shared_ptr<QueryMemoryCharge> memory_charge;
 
-  void AppendChunk(ColumnarChunk&& chunk) {
+  [[nodiscard]] bool TryAppendChunk(ColumnarChunk&& chunk) {
     if (chunk.rows == 0) {
-      return;
+      return true;
     }
     const size_t added_bytes = chunk.EstimatedBytes();
+    if (added_bytes > 0) {
+      auto target_charge = memory_charge != nullptr
+                               ? memory_charge
+                               : std::make_shared<QueryMemoryCharge>();
+      if (!target_charge->TryAdd(added_bytes)) {
+        return false;
+      }
+      memory_charge = std::move(target_charge);
+    }
     total_rows += chunk.rows;
     chunks.push_back(std::move(chunk));
-    if (added_bytes > 0) {
-      if (memory_charge == nullptr) {
-        memory_charge = std::make_shared<QueryMemoryCharge>();
-      }
-      memory_charge->Add(added_bytes);
+    return true;
+  }
+
+  [[nodiscard]] Status TryAppendChunkStatus(
+      ColumnarChunk&& chunk,
+      const char* oom_msg = "columnar table exceeds memory budget") {
+    if (!TryAppendChunk(std::move(chunk))) {
+      return StatusError(StatusCode::kMemoryLimitExceeded, oom_msg);
+    }
+    return Status::kSuccess;
+  }
+
+  void AppendChunk(ColumnarChunk&& chunk) {
+    if (!TryAppendChunk(std::move(chunk))) {
+      throw std::bad_alloc();
     }
   }
 
-  void AppendTable(ColumnarTable&& other) {
+  [[nodiscard]] bool TryAppendTable(ColumnarTable&& other) {
     if (other.total_rows == 0 && other.chunks.empty()) {
       other.memory_charge.reset();
-      return;
+      return true;
+    }
+    const size_t fallback_bytes = other.EstimatedBytes();
+    const bool adopt_unique =
+        other.memory_charge != nullptr && other.memory_charge.use_count() == 1;
+    if (!adopt_unique && fallback_bytes > 0) {
+      auto target_charge = memory_charge != nullptr
+                               ? memory_charge
+                               : std::make_shared<QueryMemoryCharge>();
+      if (!target_charge->TryAdd(fallback_bytes)) {
+        return false;
+      }
+      memory_charge = std::move(target_charge);
     }
     for (auto& owner : other.keepalives) {
       if (owner != nullptr) {
         keepalives.push_back(std::move(owner));
       }
     }
-    const size_t fallback_bytes = other.EstimatedBytes();
     total_rows += other.total_rows;
     ReserveGeometric(chunks, other.chunks.size());
     for (ColumnarChunk& chunk : other.chunks) {
@@ -1256,31 +1271,34 @@ struct ColumnarTable {
         chunks.push_back(std::move(chunk));
       }
     }
-    if (other.memory_charge != nullptr) {
-      if (other.memory_charge.use_count() == 1) {
-        if (memory_charge == nullptr) {
-          memory_charge = std::move(other.memory_charge);
-        } else {
-          memory_charge->Adopt(other.memory_charge->DetachBytes());
-          other.memory_charge.reset();
-        }
-      } else {
-        other.memory_charge.reset();
-        if (fallback_bytes > 0) {
-          if (memory_charge == nullptr) {
-            memory_charge = std::make_shared<QueryMemoryCharge>();
-          }
-          memory_charge->Add(fallback_bytes);
-        }
-      }
-    } else if (fallback_bytes > 0) {
+    if (adopt_unique) {
       if (memory_charge == nullptr) {
-        memory_charge = std::make_shared<QueryMemoryCharge>();
+        memory_charge = std::move(other.memory_charge);
+      } else {
+        memory_charge->Adopt(other.memory_charge->DetachBytes());
+        other.memory_charge.reset();
       }
-      memory_charge->Add(fallback_bytes);
+    } else {
+      other.memory_charge.reset();
     }
     other.total_rows = 0;
     other.chunks.clear();
+    return true;
+  }
+
+  [[nodiscard]] Status TryAppendTableStatus(
+      ColumnarTable&& other,
+      const char* oom_msg = "columnar table exceeds memory budget") {
+    if (!TryAppendTable(std::move(other))) {
+      return StatusError(StatusCode::kMemoryLimitExceeded, oom_msg);
+    }
+    return Status::kSuccess;
+  }
+
+  void AppendTable(ColumnarTable&& other) {
+    if (!TryAppendTable(std::move(other))) {
+      throw std::bad_alloc();
+    }
   }
 
   void AppendKeepalive(std::shared_ptr<const void> owner) {
@@ -1391,7 +1409,10 @@ TryProjectColumnarTable(
     std::shared_ptr<const ColumnarTable>* mutable_input = nullptr);
 
 // Slices `[begin, begin + count)` from `input` preserving zero-copy chunk
-// references and string lifetimes.
+// references and string lifetimes, returning kMemoryLimitExceeded on OOM.
+[[nodiscard]] StatusOr<std::shared_ptr<ColumnarTable>> TrySliceColumnarTable(
+    const ColumnarTable& input, size_t begin, size_t count);
+
 [[nodiscard]] std::shared_ptr<ColumnarTable> SliceColumnarTable(
     const ColumnarTable& input, size_t begin, size_t count);
 
@@ -1403,6 +1424,11 @@ TryProjectColumnarTable(
 
 // Converts row-oriented storage into SoA ColumnarChunks when interoperating
 // with row-emitting producers (parallel when large).
+[[nodiscard]] StatusOr<std::shared_ptr<ColumnarTable>>
+TryProjectColumnarTableBySlots(const ColumnarTable& input,
+                               std::span<const slot_t> slots,
+                               bool* all_uniform_out = nullptr);
+
 std::shared_ptr<ColumnarTable> ProjectColumnarTableBySlots(
     const ColumnarTable& input, std::span<const slot_t> slots,
     bool* all_uniform_out = nullptr);

@@ -1945,9 +1945,8 @@ std::optional<ScanRuntimeFilter> CorrelationDomainFilter(
     const Schema& source_schema, slot_t local_column,
     const ColumnName& outer_column, const std::vector<slot_t>& projection,
     const ExecutionRuntime& runtime) {
-  static const bool disabled =
-      ::tinylamb::platform::GetEnv(
-          "TINYLAMB_DISABLE_CORRELATED_DOMAIN_FILTER") != nullptr;
+  const bool disabled = ::tinylamb::platform::EnvTruthy(
+      "TINYLAMB_DISABLE_CORRELATED_DOMAIN_FILTER");
   if (disabled || runtime.correlated_outer_relation == nullptr ||
       local_column >= source_schema.ColumnCount()) {
     return std::nullopt;
@@ -2188,8 +2187,7 @@ void StashBuildDomainFilter(
 }
 
 bool SubqueryEnvDisabled(const char* name) {
-  const char* v = ::tinylamb::platform::GetEnv(name);
-  return v != nullptr && v[0] != '\0' && v[0] != '0';
+  return ::tinylamb::platform::EnvTruthy(name);
 }
 
 // Lean proof: lean/TinylambOpt/ResearchProofs/IntervalCountSweep.lean (sound)
@@ -2368,6 +2366,12 @@ std::unique_ptr<CorrelatedIndex> TryBuildIntervalCountSweep(
     int64_t delta{0};
   };
   std::vector<SweepEvent> events;
+  QueryMemoryCharge sweep_charge;
+  if (source.TotalRows() >
+          std::numeric_limits<size_t>::max() / (2 * sizeof(SweepEvent)) ||
+      !sweep_charge.TryAdd(source.TotalRows() * 2 * sizeof(SweepEvent))) {
+    return nullptr;
+  }
   events.reserve(source.TotalRows() * 2);
   const CompiledScanFilter local_filter =
       CompileScanFilter(local_preds, source.schema);
@@ -2847,8 +2851,7 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
       const auto& runtime = *context.execution_runtime();
       const Relation* domain = runtime.correlated_outer_relation;
       const bool domain_disabled =
-          ::tinylamb::platform::GetEnv(
-              "TINYLAMB_DISABLE_CORRELATED_DOMAIN_FILTER") != nullptr;
+          SubqueryEnvDisabled("TINYLAMB_DISABLE_CORRELATED_DOMAIN_FILTER");
       if (!domain_disabled && (domain != nullptr) && !domain->HasSpill() &&
           !source.HasSpill() && domain->TotalRows() <= 2000000) {
         const auto offset =
@@ -2861,7 +2864,22 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
           std::unordered_set<std::string, TransparentStringHash,
                              std::equal_to<>>
               keys;
+          QueryMemoryCharge domain_charge;
+          size_t domain_pending_bytes = 0;
           bool compatible = true;
+          auto observe_str_key = [&](std::string_view sv) -> bool {
+            if (keys.emplace(sv).second) {
+              domain_pending_bytes += sv.size() + 48;
+              if (domain_pending_bytes >= 16384) {
+                if (!domain_charge.TryAdd(domain_pending_bytes)) {
+                  compatible = false;
+                  return false;
+                }
+                domain_pending_bytes = 0;
+              }
+            }
+            return true;
+          };
           auto observe_key = [&](const Value& key) {
             if (key.IsNull()) {
               return true;
@@ -2870,8 +2888,7 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
               compatible = false;
               return false;
             }
-            keys.emplace(key.AsStringView());
-            return true;
+            return observe_str_key(key.AsStringView());
           };
           if (domain->HasColumnarOnly()) {
             for (const ColumnarChunk& chunk : domain->columnar->chunks) {
@@ -2906,7 +2923,9 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
                     compatible = false;
                     break;
                   }
-                  keys.emplace(sv);
+                  if (!observe_str_key(sv)) {
+                    break;
+                  }
                 }
               } else {
                 for (size_t r = 0; r < chunk.rows; ++r) {
@@ -2915,7 +2934,9 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
                     compatible = false;
                     break;
                   }
-                  keys.emplace(sv);
+                  if (!observe_str_key(sv)) {
+                    break;
+                  }
                 }
               }
             }
@@ -2925,6 +2946,10 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
                 break;
               }
             }
+          }
+          if (compatible && domain_pending_bytes > 0 &&
+              !domain_charge.TryAdd(domain_pending_bytes)) {
+            compatible = false;
           }
           if (compatible) {
             // T4539: nullopt here means "take the generic path", which
@@ -3241,9 +3266,8 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
       // A/B hatch: TINYLAMB_DISABLE_FLAT_GROUP_MAP=1 restores the node-based
       // unordered_map for int group keys; the adapter keeps every use site
       // identical across the two backends.
-      static const bool flat_map_disabled =
-          ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FLAT_GROUP_MAP") !=
-          nullptr;
+      const bool flat_map_disabled =
+          SubqueryEnvDisabled("TINYLAMB_DISABLE_FLAT_GROUP_MAP");
       using IntGroupMap = IntGroupMapAdapter<GroupAggs>;
       IntGroupMap int_groups{!flat_map_disabled};
       std::unordered_map<std::string, GroupAggs> str_groups;
@@ -3269,9 +3293,8 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
       };
       // A/B hatch: TINYLAMB_DISABLE_AGG_COLUMN_PEEK=1 keeps column-vs-column
       // conjuncts in the bytecode residual (the pre-change behavior).
-      static const bool column_peek_disabled =
-          ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_AGG_COLUMN_PEEK") !=
-          nullptr;
+      const bool column_peek_disabled =
+          SubqueryEnvDisabled("TINYLAMB_DISABLE_AGG_COLUMN_PEEK");
       std::vector<ColumnCompare> column_compares;
       std::vector<Expression> residual_predicates;
       residual_predicates.reserve(local_predicates.size());
@@ -3403,9 +3426,8 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
       for (size_t i = 0; build_parallel && i < aggregate_expressions.size();
            ++i) {
         const AggregateExpression& aggregate = *aggregate_expressions[i];
-        static const bool distinct_count_disabled =
-            ::tinylamb::platform::GetEnv(
-                "TINYLAMB_DISABLE_PARALLEL_COUNT_DISTINCT") != nullptr;
+        const bool distinct_count_disabled =
+            SubqueryEnvDisabled("TINYLAMB_DISABLE_PARALLEL_COUNT_DISTINCT");
         const bool distinct_count =
             !distinct_count_disabled && aggregate.Distinct() &&
             aggregate.GetType() == AggregationType::kCount;
@@ -3456,8 +3478,13 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
           return;
         }
         if (direct_extrema) {
-          Value* extreme = created->preagg_int_scalars.TryEmplace(
-              IntegerJoinKey(row, created->local_columns[0]));
+          Value* extreme = created->preagg_int_scalars.TryEmplaceCharged(
+              IntegerJoinKey(row, created->local_columns[0]),
+              created->build_charge);
+          if (extreme == nullptr) {
+            group_error = Status::kMemoryLimitExceeded;
+            return;
+          }
           const Value& value = row[*aggregate_child_columns[0]];
           if (value.IsNull()) {
             return;
@@ -4031,9 +4058,6 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
           if (can_use_preagg_int_scalars) {
             created->has_preagg_int_scalars = true;
             created->preagg_two_int_key = packed_two_int_key;
-            size_t group_cnt = 0;
-            int_groups.ForEach([&](int64_t, GroupAggs&) { ++group_cnt; });
-            created->preagg_int_scalars.Reserve(group_cnt + 16);
             int_groups.ForEach([&](int64_t key, GroupAggs& group) {
               if (group_error != Status::kSuccess) {
                 return;
@@ -4042,13 +4066,23 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
               Value val;
               eval_group_scalar(group, &kept, &val);
               if (group_error == Status::kSuccess) {
-                *created->preagg_int_scalars.TryEmplace(key) =
-                    kept ? std::move(val) : Value();
+                Value stored = kept ? std::move(val) : Value();
+                Value* slot = created->preagg_int_scalars.TryEmplaceCharged(
+                    key, created->build_charge);
+                if (slot == nullptr ||
+                    (stored.type == ValueType::kVarChar &&
+                     !created->build_charge.TryAdd(
+                         EstimateScalarValueBytes(stored)))) {
+                  group_error = Status::kMemoryLimitExceeded;
+                  return;
+                }
+                *slot = std::move(stored);
               }
             });
           } else {
             created->has_preagg_str_scalars = true;
             created->preagg_str_scalars.reserve(raw_str_groups.size() + 16);
+            size_t pending_str_bytes = 0;
             for (auto& [key, group] : raw_str_groups) {
               if (group_error != Status::kSuccess) {
                 break;
@@ -4057,9 +4091,22 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
               Value val;
               eval_group_scalar(group, &kept, &val);
               if (group_error == Status::kSuccess) {
-                created->preagg_str_scalars.emplace(
-                    key, kept ? std::move(val) : Value());
+                Value stored = kept ? std::move(val) : Value();
+                pending_str_bytes +=
+                    key.size() + 64 + EstimateScalarValueBytes(stored);
+                if (pending_str_bytes >= 16384) {
+                  if (!created->build_charge.TryAdd(pending_str_bytes)) {
+                    group_error = Status::kMemoryLimitExceeded;
+                    break;
+                  }
+                  pending_str_bytes = 0;
+                }
+                created->preagg_str_scalars.emplace(key, std::move(stored));
               }
+            }
+            if (group_error == Status::kSuccess && pending_str_bytes > 0 &&
+                !created->build_charge.TryAdd(pending_str_bytes)) {
+              group_error = Status::kMemoryLimitExceeded;
             }
           }
         }
@@ -4089,9 +4136,8 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
       // conjuncts into exists_residual_predicates and probes the shared
       // rows instead of re-scanning the base table.  Domain-filtered
       // entries are only shared under the same registration context.
-      static const bool sharing_disabled =
-          ::tinylamb::platform::GetEnv(
-              "TINYLAMB_DISABLE_SHARED_EXISTS_BUILD") != nullptr;
+      const bool sharing_disabled =
+          SubqueryEnvDisabled("TINYLAMB_DISABLE_SHARED_EXISTS_BUILD");
       const bool shareable = !sharing_disabled && !source.HasSpill() &&
                              statement.Sources().size() == 1 && !from.query &&
                              !from.table.empty() &&
@@ -4149,7 +4195,13 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
       } else {
         const CompiledScanFilter local_filter =
             CompileScanFilter(build_predicates, source.schema);
+        const size_t est_vec_bytes =
+            source.TotalRows() * sizeof(std::pair<int64_t, Row>);
+        if (!created->build_charge.TryAdd(est_vec_bytes)) {
+          return std::nullopt;
+        }
         created->int_rows.reserve(source.TotalRows());
+        size_t pending_row_bytes = 0;
         const Status source_status = source.ForEachRow([&](const Row& row) {
           if (group_error != Status::kSuccess ||
               HasNullKey(row, created->local_columns)) {
@@ -4160,9 +4212,21 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
                                context, ctes, &group_error)) {
             return;
           }
+          pending_row_bytes += EstimateRowBytes(row);
+          if (pending_row_bytes >= 16384) {
+            if (!created->build_charge.TryAdd(pending_row_bytes)) {
+              group_error = Status::kMemoryLimitExceeded;
+              return;
+            }
+            pending_row_bytes = 0;
+          }
           created->int_rows.emplace_back(
               IntegerJoinKey(row, created->local_columns.front()), row);
         });
+        if (group_error == Status::kSuccess && pending_row_bytes > 0 &&
+            !created->build_charge.TryAdd(pending_row_bytes)) {
+          group_error = Status::kMemoryLimitExceeded;
+        }
         if (source_status != Status::kSuccess ||
             group_error != Status::kSuccess) {
           return std::nullopt;
@@ -4311,7 +4375,12 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
           return;
         }
         const int64_t key = IntegerJoinKey(row, key_col);
-        auto* entry = created->quantified_int_summaries.TryEmplace(key);
+        auto* entry = created->quantified_int_summaries.TryEmplaceCharged(
+            key, created->build_charge);
+        if (entry == nullptr) {
+          group_error = Status::kMemoryLimitExceeded;
+          return;
+        }
         const Value& pv = row[proj_slot];
         if (pv.IsNull()) {
           entry->has_null = true;

@@ -2454,13 +2454,13 @@ StatusOr<std::optional<std::shared_ptr<ColumnarTable>>> TryProjectColumnarTable(
     }
   }
   for (ColumnarChunk& c : out_chunks) {
-    out->AppendChunk(std::move(c));
+    RETURN_IF_FAIL(out->TryAppendChunkStatus(std::move(c)));
   }
   return std::optional<std::shared_ptr<ColumnarTable>>(std::move(out));
 }
 
-std::shared_ptr<ColumnarTable> SliceColumnarTable(const ColumnarTable& input,
-                                                  size_t begin, size_t count) {
+StatusOr<std::shared_ptr<ColumnarTable>> TrySliceColumnarTable(
+    const ColumnarTable& input, size_t begin, size_t count) {
   auto out = std::make_shared<ColumnarTable>();
   out->keepalives = input.keepalives;
   if (count == 0 || begin >= input.total_rows) {
@@ -2478,7 +2478,7 @@ std::shared_ptr<ColumnarTable> SliceColumnarTable(const ColumnarTable& input,
     const size_t lo = c_begin < begin ? begin - c_begin : 0;
     const size_t hi = std::min(src.rows, end - c_begin);
     if (lo == 0 && hi == src.rows) {
-      out->AppendChunk(ColumnarChunk(src));
+      RETURN_IF_FAIL(out->TryAppendChunkStatus(ColumnarChunk(src)));
       continue;
     }
     const size_t sub_count = hi - lo;
@@ -2575,9 +2575,18 @@ std::shared_ptr<ColumnarTable> SliceColumnarTable(const ColumnarTable& input,
       sub.columns[c].InitEmptyLike(scol, sub_count);
       sub.columns[c].AppendSliceFrom(scol, sel.data(), sub_count, nullptr, 0);
     }
-    out->AppendChunk(std::move(sub));
+    RETURN_IF_FAIL(out->TryAppendChunkStatus(std::move(sub)));
   }
   return out;
+}
+
+std::shared_ptr<ColumnarTable> SliceColumnarTable(const ColumnarTable& input,
+                                                  size_t begin, size_t count) {
+  auto sliced = TrySliceColumnarTable(input, begin, count);
+  if (!sliced.HasValue()) {
+    throw std::bad_alloc();
+  }
+  return sliced.MoveValue();
 }
 
 Status MaterializeColumnarTableToRows(const ColumnarTable& table,
@@ -2653,7 +2662,7 @@ Status MaterializeColumnarTableToRows(const ColumnarTable& table,
   return Status::kSuccess;
 }
 
-std::shared_ptr<ColumnarTable> ProjectColumnarTableBySlots(
+StatusOr<std::shared_ptr<ColumnarTable>> TryProjectColumnarTableBySlots(
     const ColumnarTable& input, std::span<const slot_t> slots,
     bool* all_uniform_out) {
   auto out = std::make_shared<ColumnarTable>();
@@ -2680,12 +2689,23 @@ std::shared_ptr<ColumnarTable> ProjectColumnarTableBySlots(
         all_uniform = false;
       }
     }
-    out->AppendChunk(std::move(dst));
+    RETURN_IF_FAIL(out->TryAppendChunkStatus(std::move(dst)));
   }
   if (all_uniform_out != nullptr) {
     *all_uniform_out = all_uniform && out->total_rows > 0;
   }
   return out;
+}
+
+std::shared_ptr<ColumnarTable> ProjectColumnarTableBySlots(
+    const ColumnarTable& input, std::span<const slot_t> slots,
+    bool* all_uniform_out) {
+  auto projected =
+      TryProjectColumnarTableBySlots(input, slots, all_uniform_out);
+  if (!projected.HasValue()) {
+    throw std::bad_alloc();
+  }
+  return projected.MoveValue();
 }
 
 StatusOr<std::shared_ptr<ColumnarTable>> BuildColumnarTableFromRows(

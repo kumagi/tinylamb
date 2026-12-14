@@ -2,10 +2,12 @@
 #ifndef TINYLAMB_EXECUTOR_DETAIL_SUBQUERY_RUNTIME_HPP
 #define TINYLAMB_EXECUTOR_DETAIL_SUBQUERY_RUNTIME_HPP
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -16,6 +18,8 @@
 #include <utility>
 #include <vector>
 
+#include "common/platform/hash.hpp"
+#include "common/platform/process.hpp"
 #include "common/runtime_filter.hpp"
 #include "common/status_or.hpp"
 #include "executor/detail/flat_int_key_map.hpp"
@@ -117,18 +121,28 @@ struct SharedBaseRelationCache {
   bool AcquireSplitRightDictSlot(
       const std::string& key,
       std::shared_ptr<const CachedSplitRightDict>* out_hit) {
-    return AcquireCachedSlot(split_right_dict_entries_,
-                             split_right_dict_in_flight_, key, out_hit);
+    Shard& shard = ShardFor(key);
+    return AcquireCachedSlot(shard, shard.split_right_dict_entries,
+                             shard.split_right_dict_in_flight, key, out_hit);
   }
 
   void PublishSplitRightDict(const std::string& key,
                              std::shared_ptr<const CachedSplitRightDict> dict) {
-    PublishCachedSlot(split_right_dict_entries_, split_right_dict_in_flight_,
-                      key, std::move(dict));
+    Shard& shard = ShardFor(key);
+    const size_t est = dict == nullptr
+                           ? 0
+                           : key.size() + 64 +
+                                 (dict->subgid.size() * sizeof(uint32_t)) +
+                                 (dict->rep_idx.size() * sizeof(uint32_t));
+    PublishCachedSlot(shard, shard.split_right_dict_entries,
+                      shard.split_right_dict_fifo, shard.split_right_dict_bytes,
+                      shard.split_right_dict_in_flight, key, std::move(dict),
+                      est);
   }
 
   void AbandonSplitRightDict(const std::string& key) {
-    AbandonCachedSlot(split_right_dict_in_flight_, key);
+    Shard& shard = ShardFor(key);
+    AbandonCachedSlot(shard, shard.split_right_dict_in_flight, key);
   }
 
   bool AcquireBaseSlot(const std::string& key, RelationPtr* out_hit) {
@@ -137,124 +151,176 @@ struct SharedBaseRelationCache {
     if (active.contains(tag)) {
       return false;
     }
-    std::unique_lock<std::mutex> lock(mu_);
+    Shard& shard = ShardFor(key);
+    std::unique_lock<std::mutex> lock(shard.mu);
     for (;;) {
-      if (auto it = base_entries_.find(key); it != base_entries_.end()) {
+      if (auto it = shard.base_entries.find(key);
+          it != shard.base_entries.end()) {
         *out_hit = it->second;
         return false;
       }
-      if (!base_in_flight_.contains(key)) {
-        base_in_flight_.insert(key);
+      auto infl = shard.base_in_flight.find(key);
+      if (infl == shard.base_in_flight.end()) {
+        shard.base_in_flight.emplace(key, std::make_shared<WaitChannel>());
         active.insert(tag);
         return true;
       }
-      cv_.wait(lock);
+      std::shared_ptr<WaitChannel> ch = infl->second;
+      ch->cv.wait(lock);
     }
   }
 
   void PublishBase(const std::string& key, RelationPtr rel) {
     ActiveThreadKeys().erase(ThreadTag(this, key));
+    Shard& shard = ShardFor(key);
+    std::shared_ptr<WaitChannel> ch;
     {
-      std::scoped_lock lock(mu_);
-      const size_t max_cache_bytes = std::min<size_t>(
-          size_t{256} << 20, QueryMemoryBudget::Global().Limit() / 8);
-      if (rel != nullptr && !rel->HasSpill()) {
-        const size_t est = rel->EstimatedMemoryBytes();
-        if (est <= max_cache_bytes &&
-            total_base_bytes_ + est <= max_cache_bytes) {
-          total_base_bytes_ += est;
-          base_entries_.emplace(key, std::move(rel));
+      std::scoped_lock lock(shard.mu);
+      const size_t max_cache_bytes = MaxBaseBytes();
+      if (rel != nullptr && !rel->HasSpill() && max_cache_bytes > 0 &&
+          !shard.base_entries.contains(key)) {
+        const size_t est = rel->EstimatedMemoryBytes() + key.size() + 64;
+        const size_t max_shard_bytes =
+            std::max<size_t>(est, max_cache_bytes / kNumShards);
+        if (est <= max_cache_bytes) {
+          while (!shard.base_fifo.empty() &&
+                 (shard.base_entries.size() >= kMaxEntriesPerShard ||
+                  shard.base_bytes + est > max_shard_bytes)) {
+            const auto& [old_key, old_bytes] = shard.base_fifo.front();
+            shard.base_entries.erase(old_key);
+            shard.base_bytes -= std::min(shard.base_bytes, old_bytes);
+            shard.base_fifo.pop_front();
+          }
+          if (shard.base_bytes + est <= max_shard_bytes) {
+            shard.base_bytes += est;
+            shard.base_fifo.emplace_back(key, est);
+            shard.base_entries.emplace(key, std::move(rel));
+          }
         }
       }
-      base_in_flight_.erase(key);
+      if (auto it = shard.base_in_flight.find(key);
+          it != shard.base_in_flight.end()) {
+        ch = std::move(it->second);
+        shard.base_in_flight.erase(it);
+      }
     }
-    cv_.notify_all();
+    if (ch != nullptr) {
+      ch->cv.notify_all();
+    }
   }
 
   void AbandonBase(const std::string& key) {
     ActiveThreadKeys().erase(ThreadTag(this, key));
-    {
-      std::scoped_lock lock(mu_);
-      base_in_flight_.erase(key);
-    }
-    cv_.notify_all();
+    Shard& shard = ShardFor(key);
+    AbandonCachedSlot(shard, shard.base_in_flight, key);
   }
 
   bool AcquirePkDenseSlot(
       const std::string& key,
       std::shared_ptr<const std::vector<DensePkEntry>>* out_hit) {
-    std::unique_lock<std::mutex> lock(mu_);
-    for (;;) {
-      if (auto it = pk_dense_entries_.find(key);
-          it != pk_dense_entries_.end()) {
-        *out_hit = it->second;
-        return false;
-      }
-      if (!pk_dense_in_flight_.contains(key)) {
-        pk_dense_in_flight_.insert(key);
-        return true;
-      }
-      cv_.wait(lock);
-    }
+    Shard& shard = ShardFor(key);
+    return AcquireCachedSlot(shard, shard.pk_dense_entries,
+                             shard.pk_dense_in_flight, key, out_hit);
   }
 
   void PublishPkDense(const std::string& key,
                       std::shared_ptr<const std::vector<DensePkEntry>> dense) {
-    {
-      std::scoped_lock lock(mu_);
-      if (dense != nullptr) {
-        pk_dense_entries_.emplace(key, std::move(dense));
-      }
-      pk_dense_in_flight_.erase(key);
-    }
-    cv_.notify_all();
+    Shard& shard = ShardFor(key);
+    const size_t est =
+        dense == nullptr
+            ? 0
+            : key.size() + 64 + (dense->size() * sizeof(DensePkEntry));
+    PublishCachedSlot(shard, shard.pk_dense_entries, shard.pk_dense_fifo,
+                      shard.pk_dense_bytes, shard.pk_dense_in_flight, key,
+                      std::move(dense), est);
   }
 
   void AbandonPkDense(const std::string& key) {
-    {
-      std::scoped_lock lock(mu_);
-      pk_dense_in_flight_.erase(key);
-    }
-    cv_.notify_all();
+    Shard& shard = ShardFor(key);
+    AbandonCachedSlot(shard, shard.pk_dense_in_flight, key);
   }
 
   bool AcquirePkDictSlot(const std::string& key,
                          std::shared_ptr<const CachedPkDict>* out_hit) {
-    std::unique_lock<std::mutex> lock(mu_);
-    for (;;) {
-      if (auto it = pk_dict_entries_.find(key); it != pk_dict_entries_.end()) {
-        *out_hit = it->second;
-        return false;
-      }
-      if (!pk_dict_in_flight_.contains(key)) {
-        pk_dict_in_flight_.insert(key);
-        return true;
-      }
-      cv_.wait(lock);
-    }
+    Shard& shard = ShardFor(key);
+    return AcquireCachedSlot(shard, shard.pk_dict_entries,
+                             shard.pk_dict_in_flight, key, out_hit);
   }
 
   void PublishPkDict(const std::string& key,
                      std::shared_ptr<const CachedPkDict> dict) {
-    {
-      std::scoped_lock lock(mu_);
-      if (dict != nullptr) {
-        pk_dict_entries_.emplace(key, std::move(dict));
-      }
-      pk_dict_in_flight_.erase(key);
-    }
-    cv_.notify_all();
+    Shard& shard = ShardFor(key);
+    const size_t est =
+        dict == nullptr
+            ? 0
+            : key.size() + 64 +
+                  (dict->remapped_dense.size() * sizeof(DensePkEntry)) +
+                  (dict->subgid.size() * sizeof(uint32_t)) +
+                  (dict->subgid_rep_loc.size() * sizeof(uint32_t) * 2);
+    PublishCachedSlot(shard, shard.pk_dict_entries, shard.pk_dict_fifo,
+                      shard.pk_dict_bytes, shard.pk_dict_in_flight, key,
+                      std::move(dict), est);
   }
 
   void AbandonPkDict(const std::string& key) {
-    {
-      std::scoped_lock lock(mu_);
-      pk_dict_in_flight_.erase(key);
-    }
-    cv_.notify_all();
+    Shard& shard = ShardFor(key);
+    AbandonCachedSlot(shard, shard.pk_dict_in_flight, key);
   }
 
  private:
+  static constexpr size_t kNumShards = 16;
+  static constexpr size_t kMaxEntriesPerShard = 32;
+
+  struct WaitChannel {
+    std::condition_variable cv;
+  };
+  using InFlightMap =
+      std::unordered_map<std::string, std::shared_ptr<WaitChannel>>;
+
+  struct alignas(64) Shard {
+    std::mutex mu;
+    std::unordered_map<std::string, RelationPtr> base_entries;
+    std::deque<std::pair<std::string, size_t>> base_fifo;
+    size_t base_bytes{0};
+    InFlightMap base_in_flight;
+    std::unordered_map<std::string,
+                       std::shared_ptr<const std::vector<DensePkEntry>>>
+        pk_dense_entries;
+    std::deque<std::pair<std::string, size_t>> pk_dense_fifo;
+    size_t pk_dense_bytes{0};
+    InFlightMap pk_dense_in_flight;
+    std::unordered_map<std::string, std::shared_ptr<const CachedPkDict>>
+        pk_dict_entries;
+    std::deque<std::pair<std::string, size_t>> pk_dict_fifo;
+    size_t pk_dict_bytes{0};
+    InFlightMap pk_dict_in_flight;
+    std::unordered_map<std::string, std::shared_ptr<const CachedSplitRightDict>>
+        split_right_dict_entries;
+    std::deque<std::pair<std::string, size_t>> split_right_dict_fifo;
+    size_t split_right_dict_bytes{0};
+    InFlightMap split_right_dict_in_flight;
+  };
+
+  Shard& ShardFor(std::string_view key) noexcept {
+    return shards_[platform::StableHashBytes(key) % kNumShards];
+  }
+  static size_t MaxBaseBytes() noexcept {
+    const auto& budget = QueryMemoryBudget::Global();
+    if (budget.Unlimited()) {
+      return size_t{256} << 20;
+    }
+    return std::min<size_t>(size_t{256} << 20, budget.Limit() / 8);
+  }
+  static size_t MaxAuxBytesPerShard() noexcept {
+    const auto& budget = QueryMemoryBudget::Global();
+    if (budget.Unlimited()) {
+      return size_t{8} << 20;
+    }
+    return std::max<size_t>(
+        size_t{256} << 10,
+        std::min<size_t>(size_t{8} << 20, budget.Limit() / (8 * kNumShards)));
+  }
+
   static std::unordered_set<std::string>& ActiveThreadKeys() {
     thread_local std::unordered_set<std::string> keys;
     return keys;
@@ -265,63 +331,79 @@ struct SharedBaseRelationCache {
 
   template <typename EntryT>
   bool AcquireCachedSlot(
+      Shard& shard,
       const std::unordered_map<std::string, std::shared_ptr<const EntryT>>&
           entries,
-      std::unordered_set<std::string>& in_flight, const std::string& key,
+      InFlightMap& in_flight, const std::string& key,
       std::shared_ptr<const EntryT>* out_hit) {
-    std::unique_lock<std::mutex> lock(mu_);
+    std::unique_lock<std::mutex> lock(shard.mu);
     for (;;) {
       if (auto it = entries.find(key); it != entries.end()) {
         *out_hit = it->second;
         return false;
       }
-      if (!in_flight.contains(key)) {
-        in_flight.insert(key);
+      auto infl = in_flight.find(key);
+      if (infl == in_flight.end()) {
+        in_flight.emplace(key, std::make_shared<WaitChannel>());
         return true;
       }
-      cv_.wait(lock);
+      std::shared_ptr<WaitChannel> ch = infl->second;
+      ch->cv.wait(lock);
     }
   }
 
   template <typename EntryT>
   void PublishCachedSlot(
+      Shard& shard,
       std::unordered_map<std::string, std::shared_ptr<const EntryT>>& entries,
-      std::unordered_set<std::string>& in_flight, const std::string& key,
-      std::shared_ptr<const EntryT> entry) {
+      std::deque<std::pair<std::string, size_t>>& fifo, size_t& total_bytes,
+      InFlightMap& in_flight, const std::string& key,
+      std::shared_ptr<const EntryT> entry, size_t est_bytes) {
+    std::shared_ptr<WaitChannel> ch;
     {
-      std::scoped_lock lock(mu_);
-      if (entry != nullptr) {
-        entries.emplace(key, std::move(entry));
+      std::scoped_lock lock(shard.mu);
+      const size_t max_bytes = MaxAuxBytesPerShard();
+      if (entry != nullptr && est_bytes <= max_bytes &&
+          !entries.contains(key)) {
+        while (!fifo.empty() && (entries.size() >= kMaxEntriesPerShard ||
+                                 total_bytes + est_bytes > max_bytes)) {
+          const auto& [old_key, old_bytes] = fifo.front();
+          entries.erase(old_key);
+          total_bytes -= std::min(total_bytes, old_bytes);
+          fifo.pop_front();
+        }
+        if (total_bytes + est_bytes <= max_bytes) {
+          total_bytes += est_bytes;
+          fifo.emplace_back(key, est_bytes);
+          entries.emplace(key, std::move(entry));
+        }
       }
-      in_flight.erase(key);
+      if (auto it = in_flight.find(key); it != in_flight.end()) {
+        ch = std::move(it->second);
+        in_flight.erase(it);
+      }
     }
-    cv_.notify_all();
+    if (ch != nullptr) {
+      ch->cv.notify_all();
+    }
   }
 
-  void AbandonCachedSlot(std::unordered_set<std::string>& in_flight,
+  void AbandonCachedSlot(Shard& shard, InFlightMap& in_flight,
                          const std::string& key) {
+    std::shared_ptr<WaitChannel> ch;
     {
-      std::scoped_lock lock(mu_);
-      in_flight.erase(key);
+      std::scoped_lock lock(shard.mu);
+      if (auto it = in_flight.find(key); it != in_flight.end()) {
+        ch = std::move(it->second);
+        in_flight.erase(it);
+      }
     }
-    cv_.notify_all();
+    if (ch != nullptr) {
+      ch->cv.notify_all();
+    }
   }
 
-  std::mutex mu_;
-  std::condition_variable cv_;
-  std::unordered_map<std::string, RelationPtr> base_entries_;
-  size_t total_base_bytes_{0};
-  std::unordered_set<std::string> base_in_flight_;
-  std::unordered_map<std::string,
-                     std::shared_ptr<const std::vector<DensePkEntry>>>
-      pk_dense_entries_;
-  std::unordered_set<std::string> pk_dense_in_flight_;
-  std::unordered_map<std::string, std::shared_ptr<const CachedPkDict>>
-      pk_dict_entries_;
-  std::unordered_set<std::string> pk_dict_in_flight_;
-  std::unordered_map<std::string, std::shared_ptr<const CachedSplitRightDict>>
-      split_right_dict_entries_;
-  std::unordered_set<std::string> split_right_dict_in_flight_;
+  std::array<Shard, kNumShards> shards_;
 };
 
 struct CorrelatedIndex {

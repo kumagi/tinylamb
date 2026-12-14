@@ -515,10 +515,16 @@ TEST_F(QueryTest, SqlEngineExplainDoesNotExecuteDdlOrDml) {
   EXPECT_FALSE(explain_create.HasValue());
   ASSERT_EQ(RunSql(ctx, *db_, "SELECT a FROM t;").size(), 1U);
 
-  // Act + Assert -- EXPLAIN INSERT neither inserts nor drains the executor.
+  // Act + Assert -- EXPLAIN INSERT plans cleanly without mutating the table.
   StatusOr<Executor> explain_insert =
       engine.Prepare(ctx, "EXPLAIN INSERT INTO t VALUES (2);");
-  EXPECT_FALSE(explain_insert.HasValue());
+  ASSERT_TRUE(explain_insert.HasValue()) << engine.LastError();
+  Row explain_row;
+  std::string explain_text;
+  while (explain_insert.Value()->Next(&explain_row, nullptr)) {
+    explain_text += explain_row[0].AsString();
+  }
+  EXPECT_NE(explain_text.find("Insert"), std::string::npos) << explain_text;
   ASSERT_EQ(RunSql(ctx, *db_, "SELECT a FROM t;").size(), 1U);
 
   // Act + Assert -- EXPLAIN over SELECT still works.
@@ -2463,11 +2469,16 @@ TEST_F(QueryTest, CancellationResourceLeakVerification) {
   TransactionContext ctx = db_->BeginContext();
   RunSql(ctx, *db_, "CREATE TABLE cancel_t (id INT64, val INT64, str STRING);");
 
-  for (int i = 0; i < 300; ++i) {
-    std::string sql = "INSERT INTO cancel_t VALUES (" + std::to_string(i) +
-                      ", " + std::to_string(300 - i) + ", '" +
-                      std::string(80, static_cast<char>('A' + (i % 26))) +
-                      "');";
+  {
+    std::string sql = "INSERT INTO cancel_t VALUES ";
+    for (int i = 0; i < 300; ++i) {
+      if (i > 0) {
+        sql += ", ";
+      }
+      sql += "(" + std::to_string(i) + ", " + std::to_string(300 - i) + ", '" +
+             std::string(80, static_cast<char>('A' + (i % 26))) + "')";
+    }
+    sql += ";";
     RunSql(ctx, *db_, sql);
   }
 
@@ -2573,10 +2584,16 @@ TEST_F(QueryTest, CancellationResourceLeakVerification) {
   // destruction.
   RunSql(ctx, *db_,
          "CREATE TABLE cancel_t2 (id INT64, val INT64, info STRING);");
-  for (int i = 0; i < 200; ++i) {
-    std::string sql = "INSERT INTO cancel_t2 VALUES (" + std::to_string(i) +
-                      ", " + std::to_string(i) + ", '" + std::string(80, 'x') +
-                      "');";
+  {
+    std::string sql = "INSERT INTO cancel_t2 VALUES ";
+    for (int i = 0; i < 200; ++i) {
+      if (i > 0) {
+        sql += ", ";
+      }
+      sql += "(" + std::to_string(i) + ", " + std::to_string(i) + ", '" +
+             std::string(80, 'x') + "')";
+    }
+    sql += ";";
     RunSql(ctx, *db_, sql);
   }
 

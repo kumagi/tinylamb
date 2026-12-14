@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <span>
@@ -39,6 +40,7 @@
 #include "executor/foreign_key.hpp"
 #include "executor/full_scan.hpp"
 #include "executor/insert.hpp"
+#include "executor/query_memory.hpp"
 #include "executor/relational.hpp"
 #include "executor/update.hpp"
 #include "expression/binary_expression.hpp"
@@ -132,6 +134,7 @@ namespace {
 
 struct CachedReferencedByEntry {
   const Database* database{nullptr};
+  uint64_t catalog_instance_id{0};
   uint64_t schema_epoch{0};
   // Lowercase parent table name -> list of (child table name, child_offset,
   // parent_offset). Empty map means no table in the database has any FK.
@@ -166,11 +169,12 @@ StatusOr<std::vector<ReferencedByCheck>> ResolveReferencedByChecks(
   // never pollute the process-global ReferencedByCache, so scan the current
   // session's temp registry separately for child FK edges referencing target.
   const auto append_session_temp_children = [&]() -> Status {
-    const auto* temp_reg = FindTempTableRegistry(database->CatalogInstanceId());
-    if (temp_reg == nullptr || temp_reg->empty()) {
+    const TempTableRegistryMap temp_reg =
+        SnapshotSessionTempTables(database->CatalogInstanceId());
+    if (temp_reg.empty()) {
       return Status::kSuccess;
     }
-    for (const auto& [logical_name, physical_name] : *temp_reg) {
+    for (const auto& [logical_name, physical_name] : temp_reg) {
       (void)logical_name;
       StatusOr<std::shared_ptr<Table>> h_child = ctx.GetTable(physical_name);
       if (!h_child.HasValue()) {
@@ -209,12 +213,14 @@ StatusOr<std::vector<ReferencedByCheck>> ResolveReferencedByChecks(
   };
   if (!ctx.txn_.IsCatalogDirty() &&
       ctx.txn_.SnapshotTimestamp() >= database->LastCatalogCommitTimestamp()) {
+    const uint64_t db_id = database->CatalogInstanceId();
     const uint64_t epoch = database->SchemaEpoch();
     const std::string target_lower = LowerAsciiCopy(target_name);
     {
       std::shared_lock lock(ReferencedByCacheMutex());
       const CachedReferencedByEntry& cache = ReferencedByCache();
-      if (cache.database == database && cache.schema_epoch == epoch) {
+      if (cache.database == database && cache.catalog_instance_id == db_id &&
+          cache.schema_epoch == epoch) {
         const auto found = cache.edges.find(target_lower);
         if (found != cache.edges.end()) {
           for (const auto& [child_name, child_offset, parent_offset] :
@@ -277,6 +283,7 @@ StatusOr<std::vector<ReferencedByCheck>> ResolveReferencedByChecks(
       std::unique_lock lock(ReferencedByCacheMutex());
       CachedReferencedByEntry& cache = ReferencedByCache();
       cache.database = database;
+      cache.catalog_instance_id = db_id;
       cache.schema_epoch = epoch;
       cache.edges = std::move(built);
     }
@@ -1761,32 +1768,50 @@ Value DecodeStructMember(const std::string& text) {
 
 // Resolves `segs` member positions inside `json` by name; returns the index
 // at every level or an empty optional when the path does not exist here.
+// Resolves a dotted STRUCT path against either a native ValueType::kStruct
+// or a legacy JSON string object, returning field ordinals per segment (with
+// trailing -1 slots once traversal enters an embedded proto TEXT field).
 std::optional<std::vector<int>> FindStructPathOrdinals(
-    const std::string& json, const std::vector<std::string>& segs) {
+    const Value& root, const std::vector<std::string>& segs) {
   std::vector<int> ordinals;
   ordinals.reserve(segs.size());
-  std::string current = json;
+  Value current = root;
   for (const std::string& seg : segs) {
-    if (current.size() < 2 || current.front() != '{' || current.back() != '}') {
+    if (current.IsNull()) {
       return std::nullopt;
     }
-    const auto members =
-        SplitJsonObjectMembers(current.substr(1, current.size() - 2));
     int index = -1;
-    size_t ordinal = 0;
-    for (const auto& [key, text] : members) {
-      if (IdentifierEquals(key, seg)) {
-        index = static_cast<int>(ordinal);
-        break;
+    Value decoded;
+    if (current.type == ValueType::kStruct) {
+      const auto& fields = current.StructFields();
+      for (size_t i = 0; i < fields.size(); ++i) {
+        if (IdentifierEquals(fields[i].first, seg)) {
+          index = static_cast<int>(i);
+          decoded = fields[i].second;
+          break;
+        }
       }
-      ++ordinal;
+    } else if (current.type == ValueType::kVarChar &&
+               current.value.varchar_value.size() >= 2 &&
+               current.value.varchar_value.front() == '{' &&
+               current.value.varchar_value.back() == '}') {
+      const std::string_view json = current.value.varchar_value;
+      const auto members =
+          SplitJsonObjectMembers(std::string(json.substr(1, json.size() - 2)));
+      for (size_t i = 0; i < members.size(); ++i) {
+        if (IdentifierEquals(members[i].first, seg)) {
+          index = static_cast<int>(i);
+          decoded = DecodeStructMember(members[i].second);
+          break;
+        }
+      }
+    } else {
+      return std::nullopt;
     }
     if (index < 0) {
       return std::nullopt;
     }
     ordinals.push_back(index);
-    Value decoded =
-        DecodeStructMember(members[static_cast<size_t>(index)].second);
     if (decoded.IsNull()) {
       return std::nullopt;
     }
@@ -1794,71 +1819,116 @@ std::optional<std::vector<int>> FindStructPathOrdinals(
         !std::string_view(decoded.value.varchar_value).starts_with("{")) {
       // A STRUCT may contain a protocol message encoded as a TEXT member.
       // The remaining path is resolved by the proto setter rather than by
-      // looking for JSON object ordinals.
+      // looking for field ordinals.
       ordinals.resize(segs.size(), -1);
       return ordinals;
     }
-    current = decoded.type == ValueType::kVarChar
-                  ? std::string(decoded.value.varchar_value)
-                  : std::string("null");
+    current = std::move(decoded);
   }
   return ordinals;
 }
 
-// Rewrites `json` by replacing the member addressed by `ordinals` (one index
-// per path segment). Missing positions leave the document untouched.
-StatusOr<std::optional<std::string>> SetStructPathByOrdinals(
-    const std::string& json, const std::vector<std::string>& segs,
+// Rewrites one dotted path inside either a native ValueType::kStruct or a
+// legacy JSON string object, returning the updated container Value.
+StatusOr<std::optional<Value>> SetStructPathByOrdinals(
+    const Value& current, const std::vector<std::string>& segs,
     const std::vector<int>& ordinals, size_t depth, const Value& new_value) {
-  if (json.size() < 2 || json.front() != '{' || json.back() != '}') {
-    // Assigning through a NULL / non-object intermediate.
+  if (current.IsNull()) {
     return Status(Status::kInvalidArgument, "Cannot set field of NULL STRUCT");
   }
-  const auto members = SplitJsonObjectMembers(json.substr(1, json.size() - 2));
-  const int index = ordinals[depth];
-  if (index < 0 || static_cast<size_t>(index) >= members.size()) {
+  auto resolve_index = [&](const auto& entries) -> int {
+    int idx = ordinals[depth];
+    if (idx < 0) {
+      for (size_t i = 0; i < entries.size(); ++i) {
+        if (IdentifierEquals(entries[i].first, segs[depth])) {
+          return static_cast<int>(i);
+        }
+      }
+      return -1;
+    }
+    return static_cast<size_t>(idx) < entries.size() ? idx : -1;
+  };
+  auto update_nested_value =
+      [&](const Value& nested_value) -> StatusOr<std::optional<Value>> {
+    if (nested_value.type == ValueType::kVarChar &&
+        !std::string_view(nested_value.value.varchar_value).starts_with("{")) {
+      std::vector<std::string> proto_path(
+          segs.begin() + static_cast<std::ptrdiff_t>(depth + 1), segs.end());
+      const std::string_view proto_text(nested_value.value.varchar_value);
+      const std::string proto_type = InferProtoTypeName(proto_text, proto_path);
+      ASSIGN_OR_RETURN(
+          std::optional<std::string>, proto,
+          TryProtoTextSetField(proto_text, proto_path, new_value, proto_type));
+      if (!proto.has_value()) {
+        return std::nullopt;
+      }
+      return Value(std::string(*proto));
+    }
+    return SetStructPathByOrdinals(nested_value, segs, ordinals, depth + 1,
+                                   new_value);
+  };
+  if (current.type == ValueType::kStruct) {
+    std::vector<std::pair<std::string, Value>> fields = current.StructFields();
+    const int index = resolve_index(fields);
+    if (index < 0) {
+      return std::nullopt;
+    }
+    Value& target_field = fields[static_cast<size_t>(index)].second;
+    if (depth + 1 == segs.size()) {
+      target_field = new_value;
+    } else {
+      ASSIGN_OR_RETURN(std::optional<Value>, nested,
+                       update_nested_value(target_field));
+      if (nested.has_value()) {
+        target_field = std::move(*nested);
+      }
+    }
+    return Value::Struct(std::move(fields));
+  }
+  const bool is_json_struct = current.type == ValueType::kVarChar &&
+                              current.value.varchar_value.size() >= 2 &&
+                              current.value.varchar_value.front() == '{' &&
+                              current.value.varchar_value.back() == '}';
+  if (!is_json_struct) {
+    return Status(Status::kInvalidArgument,
+                  depth == 0 ? "Cannot set field of non-STRUCT column"
+                             : "Cannot set field of NULL STRUCT");
+  }
+  const std::string_view json = current.value.varchar_value;
+  const auto members =
+      SplitJsonObjectMembers(std::string(json.substr(1, json.size() - 2)));
+  const int index = resolve_index(members);
+  if (index < 0) {
     return std::nullopt;
   }
   std::string rebuilt = "{";
-  bool first = true;
   for (size_t i = 0; i < members.size(); ++i) {
-    if (!first) {
+    if (i > 0) {
       rebuilt += ",";
     }
-    first = false;
     rebuilt += "\"";
     rebuilt += EscapeStructKey(members[i].first);
     rebuilt += "\":";
     if (std::cmp_equal(i, index)) {
       if (depth + 1 == segs.size()) {
-        rebuilt += EncodeStructMemberJson(new_value);
+        ASSIGN_OR_RETURN(std::string, encoded_new,
+                         TryEncodeStructMemberJson(new_value));
+        rebuilt += encoded_new;
       } else {
-        Value nested_value = DecodeStructMember(members[i].second);
-        if (nested_value.type == ValueType::kVarChar &&
-            !std::string_view(nested_value.value.varchar_value)
-                 .starts_with("{")) {
-          std::vector<std::string> proto_path(
-              segs.begin() + static_cast<std::ptrdiff_t>(depth + 1),
-              segs.end());
-          const std::string_view proto_text(nested_value.value.varchar_value);
-          const std::string proto_type =
-              InferProtoTypeName(proto_text, proto_path);
-          ASSIGN_OR_RETURN(std::optional<std::string>, proto,
-                           TryProtoTextSetField(proto_text, proto_path,
-                                                new_value, proto_type));
-          rebuilt += proto.has_value()
-                         ? EncodeStructMemberJson(Value(std::string(*proto)))
-                         : members[i].second;
+        ASSIGN_OR_RETURN(
+            std::optional<Value>, nested,
+            update_nested_value(DecodeStructMember(members[i].second)));
+        if (!nested.has_value()) {
+          rebuilt += members[i].second;
+        } else if (nested->type == ValueType::kVarChar &&
+                   nested->value.varchar_value.size() >= 2 &&
+                   nested->value.varchar_value.front() == '{' &&
+                   nested->value.varchar_value.back() == '}') {
+          rebuilt += nested->value.varchar_value;
         } else {
-          ASSIGN_OR_RETURN(
-              std::optional<std::string>, nested,
-              (SetStructPathByOrdinals(
-                  nested_value.IsNull() ? std::string("null")
-                  : nested_value.type == ValueType::kVarChar
-                      ? std::string(nested_value.value.varchar_value)
-                      : std::string("null"),
-                  segs, ordinals, depth + 1, new_value)));
-          rebuilt += nested.has_value() ? *nested : members[i].second;
+          ASSIGN_OR_RETURN(std::string, encoded_nested,
+                           TryEncodeStructMemberJson(*nested));
+          rebuilt += encoded_nested;
         }
       }
     } else {
@@ -1866,7 +1936,7 @@ StatusOr<std::optional<std::string>> SetStructPathByOrdinals(
     }
   }
   rebuilt += "}";
-  return rebuilt;
+  return Value(std::move(rebuilt));
 }
 }  // namespace
 
@@ -1938,76 +2008,97 @@ StatusOr<Executor> ExecuteStructFieldUpdate(TransactionContext& ctx,
                       plain_targets.front().first.ToString());
   }
 
-  // Dotted references inside the predicate resolve as STRUCT field access
-  // against the column named by the first path component.
-  Expression where_clause = update.WhereClause();
-  if (where_clause) {
-    // Alias-qualified references ("x.b" after "UPDATE t AS x") name the
-    // scanned table; drop the alias so the struct-field binding below sees
-    // the bare column or dotted path.
-    const std::string& update_alias = update.Alias();
-    if (!update_alias.empty()) {
-      std::function<Expression(const Expression&)> bind_update_alias =
-          [&](const Expression& expr) -> Expression {
-        if (!expr) {
-          return expr;
-        }
-        if (expr->Type() == TypeTag::kColumnValue) {
-          const ColumnName& name = expr->AsColumnValue().GetColumnName();
-          if (!name.schema.empty() &&
-              IdentifierEquals(name.schema, update_alias)) {
-            const size_t dot = name.name.find('.');
-            if (dot == std::string::npos) {
-              return ColumnValueExp(ColumnName(std::string(), name.name));
-            }
-            return ColumnValueExp(ColumnName(name.name.substr(0, dot),
-                                             name.name.substr(dot + 1)));
-          }
-          return expr;
-        }
-        std::vector<Expression> children = ExpressionChildren(expr);
-        bool changed = false;
-        for (Expression& child : children) {
-          Expression mapped = bind_update_alias(child);
-          changed |= child->ToString() != mapped->ToString();
-          child = std::move(mapped);
-        }
-        return changed ? WithExpressionChildren(expr, std::move(children))
-                       : expr;
-      };
-      where_clause = bind_update_alias(where_clause);
-    }
-    std::function<Expression(const Expression&)> bind_struct_fields =
+  // Dotted references inside WHERE and SET RHS resolve as STRUCT/PROTO field
+  // reads against the base column named by the first path component.
+  const std::string& update_alias = update.Alias();
+  auto map_struct_expr = [&](const Expression& root) -> Expression {
+    std::function<Expression(const Expression&)> rewrite =
         [&](const Expression& expr) -> Expression {
       if (!expr) {
         return expr;
       }
       if (expr->Type() == TypeTag::kColumnValue) {
-        const ColumnName& name = expr->AsColumnValue().GetColumnName();
-        if (!name.schema.empty() && name.schema != update.TableName() &&
-            !name.name.empty() && name.name != "*") {
-          const int base = column_index(name.schema);
-          if (base >= 0) {
-            return FunctionCallExp(
-                "__get_field_safe",
-                {ColumnValueExp(ColumnName(
-                     update.TableName(),
-                     schema.GetColumn(static_cast<size_t>(base)).Name().name)),
-                 ConstantValueExp(Value(std::string(name.name)))});
+        ColumnName name = expr->AsColumnValue().GetColumnName();
+        if (!update_alias.empty() && !name.schema.empty() &&
+            IdentifierEquals(name.schema, update_alias)) {
+          const size_t dot = name.name.find('.');
+          name = dot == std::string::npos
+                     ? ColumnName(std::string(), name.name)
+                     : ColumnName(name.name.substr(0, dot),
+                                  name.name.substr(dot + 1));
+        } else if (!name.schema.empty() &&
+                   IdentifierEquals(name.schema, update.TableName()) &&
+                   column_index(name.name) < 0) {
+          const size_t dot = name.name.find('.');
+          if (dot != std::string::npos) {
+            name =
+                ColumnName(name.name.substr(0, dot), name.name.substr(dot + 1));
           }
+        }
+        if (!name.schema.empty() &&
+            !IdentifierEquals(name.schema, update.TableName()) &&
+            !name.name.empty() && name.name != "*") {
+          const size_t first_dot = name.schema.find('.');
+          const std::string head = first_dot == std::string::npos
+                                       ? name.schema
+                                       : name.schema.substr(0, first_dot);
+          const int base = column_index(head);
+          if (base >= 0) {
+            Expression current = ColumnValueExp(ColumnName(
+                update.TableName(),
+                schema.GetColumn(static_cast<size_t>(base)).Name().name));
+            auto push_segments = [&](std::string_view path_text) {
+              while (!path_text.empty()) {
+                const size_t dot = path_text.find('.');
+                const std::string_view part = dot == std::string_view::npos
+                                                  ? path_text
+                                                  : path_text.substr(0, dot);
+                if (!part.empty()) {
+                  current = FunctionCallExp(
+                      "__get_field_safe",
+                      {std::move(current),
+                       ConstantValueExp(Value(std::string(part)))});
+                }
+                if (dot == std::string_view::npos) {
+                  break;
+                }
+                path_text.remove_prefix(dot + 1);
+              }
+            };
+            if (first_dot != std::string::npos) {
+              push_segments(
+                  std::string_view(name.schema).substr(first_dot + 1));
+            }
+            push_segments(name.name);
+            return current;
+          }
+        }
+        if (name.schema != expr->AsColumnValue().GetColumnName().schema ||
+            name.name != expr->AsColumnValue().GetColumnName().name) {
+          return ColumnValueExp(std::move(name));
         }
         return expr;
       }
       std::vector<Expression> children = ExpressionChildren(expr);
       bool changed = false;
       for (Expression& child : children) {
-        Expression mapped = bind_struct_fields(child);
+        Expression mapped = rewrite(child);
         changed |= child->ToString() != mapped->ToString();
         child = std::move(mapped);
       }
       return changed ? WithExpressionChildren(expr, std::move(children)) : expr;
     };
-    where_clause = bind_struct_fields(where_clause);
+    return rewrite(root);
+  };
+  Expression where_clause = update.WhereClause();
+  if (where_clause) {
+    where_clause = map_struct_expr(where_clause);
+  }
+  std::vector<Expression> rewritten_target_values;
+  rewritten_target_values.reserve(field_targets.size());
+  for (auto& target : field_targets) {
+    rewritten_target_values.push_back(map_struct_expr(*target.value));
+    target.value = &rewritten_target_values.back();
   }
   std::vector<std::pair<Row, RowPosition>> pending;
   auto source = table->BeginFullScan(ctx.txn_);
@@ -2037,11 +2128,10 @@ StatusOr<Executor> ExecuteStructFieldUpdate(TransactionContext& ctx,
     target.ordinals.assign(target.segments.size(), -1);
     for (const auto& [candidate, candidate_position] : pending) {
       const Value& cell = candidate.values_[target.offset];
-      if (cell.IsNull() || cell.type != ValueType::kVarChar) {
+      if (cell.IsNull()) {
         continue;
       }
-      auto found = FindStructPathOrdinals(std::string(cell.value.varchar_value),
-                                          target.segments);
+      auto found = FindStructPathOrdinals(cell, target.segments);
       if (found.has_value()) {
         target.ordinals = *found;
         break;
@@ -2058,7 +2148,8 @@ StatusOr<Executor> ExecuteStructFieldUpdate(TransactionContext& ctx,
     new_row = std::move(fresh_row);
     for (const auto& target : field_targets) {
       Value& cell = new_row.values_[target.offset];
-      // Struct JSON objects start with '{'; proto TEXT payloads never do.
+      // Native kStruct values and legacy struct JSON objects ('{...') handle
+      // struct paths directly; proto TEXT payloads never start with '{'.
       // Proto cells (and NULLs whose target addresses a modeled proto
       // field) rewrite through the shared dotted-field setter; required-
       // field and enum-member violations surface as errors.
@@ -2066,15 +2157,17 @@ StatusOr<Executor> ExecuteStructFieldUpdate(TransactionContext& ctx,
                              cell.type == ValueType::kVarChar &&
                              !cell.value.varchar_value.empty() &&
                              cell.value.varchar_value.front() == '{';
+      const bool struct_cell =
+          !cell.IsNull() && (cell.type == ValueType::kStruct || json_cell);
       std::string_view payload =
           !json_cell && !cell.IsNull() && cell.type == ValueType::kVarChar
               ? std::string_view(cell.value.varchar_value)
               : std::string_view();
       const std::string proto_type =
-          (json_cell || (!cell.IsNull() && cell.type != ValueType::kVarChar))
+          (struct_cell || (!cell.IsNull() && cell.type != ValueType::kVarChar))
               ? std::string()
               : InferProtoTypeName(payload, target.segments);
-      const bool proto_cell = !json_cell && !proto_type.empty();
+      const bool proto_cell = !struct_cell && !proto_type.empty();
       if (proto_cell) {
         if (cell.IsNull()) {
           return Status(Status::kInvalidArgument,
@@ -2110,11 +2203,6 @@ StatusOr<Executor> ExecuteStructFieldUpdate(TransactionContext& ctx,
         return Status(Status::kInvalidArgument,
                       "Cannot set field of NULL STRUCT");
       }
-      if (cell.type != ValueType::kVarChar) {
-        return Status(Status::kInvalidArgument,
-                      "Cannot set field of non-STRUCT column");
-      }
-      const std::string text(cell.value.varchar_value);
       relational_detail::Scope row_scope{
           .row = &new_row, .schema = &schema, .outer = nullptr};
       ASSIGN_OR_RETURN(
@@ -2125,15 +2213,15 @@ StatusOr<Executor> ExecuteStructFieldUpdate(TransactionContext& ctx,
       // the path against this row's own member names first and only fall
       // back to the shared ordinals for rows whose keys are anonymous (fN).
       const std::optional<std::vector<int>> own_ordinals =
-          FindStructPathOrdinals(text, target.segments);
+          FindStructPathOrdinals(cell, target.segments);
       ASSIGN_OR_RETURN(
-          std::optional<std::string>, rewritten,
+          std::optional<Value>, rewritten,
           (SetStructPathByOrdinals(
-              text, target.segments,
+              cell, target.segments,
               own_ordinals.has_value() ? *own_ordinals : target.ordinals, 0,
               assigned)));
       if (rewritten.has_value()) {
-        cell = Value(std::move(*rewritten));
+        cell = std::move(*rewritten);
       }
     }
     StatusOr<RowPosition> updated =
@@ -2189,6 +2277,7 @@ StatusOr<Executor> SqlEngine::ExecuteMerge(TransactionContext& ctx,
                    ctx.GetTable(merge.TargetTable()));
   const Schema& schema = table->GetSchema();
   last_dml_table_ = merge.TargetTable();
+  ScopedEagerExecutionTimer eager_timer(*this);
   const std::string& target_qualifier =
       merge.TargetAlias().empty() ? merge.TargetTable() : merge.TargetAlias();
 
@@ -2196,13 +2285,46 @@ StatusOr<Executor> SqlEngine::ExecuteMerge(TransactionContext& ctx,
   ASSIGN_OR_RETURN(
       relational_detail::Relation, source_rel,
       (relational_detail::ExecuteQuery(ctx, *merge.Source(), nullptr, {})));
-  std::vector<Row> source_rows;
-  RETURN_IF_FAIL(source_rel.ForEachRow(
-      [&](const Row& row) { source_rows.push_back(row); }));
+  RETURN_IF_FAIL(source_rel.GetStatus());
   const std::string source_alias =
-      merge.SourceAlias().empty() ? merge.TargetTable() : merge.SourceAlias();
+      merge.SourceAlias().empty()
+          ? (IdentifierEquals(target_qualifier, "__merge_source")
+                 ? "__merge_source_src"
+                 : "__merge_source")
+          : merge.SourceAlias();
   const Schema source_schema =
       relational_detail::QualifySchema(source_rel.schema, source_alias);
+  std::vector<Row> source_rows;
+  QueryMemoryCharge source_charge;
+  if (!source_rel.HasSpill() && source_rel.columnar == nullptr &&
+      source_rel.shared_rows == nullptr) {
+    source_rows = std::move(source_rel.rows);
+    source_rel.ResetContents();
+    for (const Row& row : source_rows) {
+      if (!source_charge.TryAdd(EstimateRowBytes(row))) {
+        return MaterializeFailure(
+            StatusError(StatusCode::kMemoryLimitExceeded,
+                        "MERGE source exceeds query memory budget"),
+            &last_error_);
+      }
+    }
+  } else {
+    Status source_mem_status = Status::kSuccess;
+    RETURN_IF_FAIL(source_rel.ForEachRowBounded(
+        std::numeric_limits<size_t>::max(), [&](const Row& row) -> bool {
+          if (!source_charge.TryAdd(EstimateRowBytes(row))) {
+            source_mem_status = MaterializeFailure(
+                StatusError(StatusCode::kMemoryLimitExceeded,
+                            "MERGE source exceeds query memory budget"),
+                &last_error_);
+            return false;
+          }
+          source_rows.push_back(row);
+          return true;
+        }));
+    RETURN_IF_FAIL(source_mem_status);
+    source_rel.ResetContents();
+  }
 
   auto target_column_index = [&](std::string_view name) -> int {
     for (size_t i = 0; i < schema.ColumnCount(); ++i) {
@@ -2234,6 +2356,13 @@ StatusOr<Executor> SqlEngine::ExecuteMerge(TransactionContext& ctx,
     if (expr->Type() == TypeTag::kColumnValue) {
       const ColumnName& name = expr->AsColumnValue().GetColumnName();
       if (!name.schema.empty()) {
+        if (IdentifierEquals(name.schema, source_alias) &&
+            IdentifierEquals(name.schema, target_qualifier)) {
+          return Status(Status::kInvalidArgument,
+                        "MERGE column qualifier " + name.schema +
+                            " is ambiguous (matches both the target and the "
+                            "source)");
+        }
         if (IdentifierEquals(name.schema, source_alias)) {
           return expr;
         }
@@ -3459,114 +3588,171 @@ StatusOr<Expression> SqlEngine::DecorateDmlWhere(TransactionContext& ctx,
 
 namespace {
 
-void RegisterTempTableTxnUndo(Database* db, Transaction& txn, uint64_t db_id,
-                              const std::string& lowered_logical_name,
-                              std::optional<std::string> prev_physical) {
-  using TxnKey = std::pair<const Transaction*, txn_id_t>;
+struct UndoHookRegistry {
+  struct TxnKey {
+    uint64_t db_id;
+    txn_id_t txn_id;
+    bool operator==(const TxnKey& o) const = default;
+  };
   struct TxnKeyHash {
     size_t operator()(const TxnKey& k) const noexcept {
-      return std::hash<const Transaction*>{}(k.first) ^
-             (std::hash<txn_id_t>{}(k.second) * 0x9e3779b97f4a7c15ULL);
+      return std::hash<uint64_t>{}(k.db_id) ^
+             (std::hash<txn_id_t>{}(k.txn_id) * 0x9e3779b97f4a7c15ULL);
     }
   };
   struct EntryKey {
-    uint64_t db_id;
     uint64_t session_scope;
     std::string logical_name;
     bool operator==(const EntryKey& o) const = default;
   };
   struct EntryKeyHash {
     size_t operator()(const EntryKey& k) const noexcept {
-      return std::hash<uint64_t>{}(k.db_id) ^
-             (std::hash<uint64_t>{}(k.session_scope) * 0x9e3779b97f4a7c15ULL) ^
-             (std::hash<std::string>{}(k.logical_name) << 1);
+      return std::hash<uint64_t>{}(k.session_scope) ^
+             (std::hash<std::string>{}(k.logical_name) * 0x9e3779b97f4a7c15ULL);
     }
   };
-  static thread_local std::unordered_map<
+  std::mutex mu;
+  std::unordered_map<
       TxnKey,
       std::unordered_map<EntryKey, std::weak_ptr<TransactionFinishHook>,
                          EntryKeyHash>,
       TxnKeyHash>
-      hooks;
-  const TxnKey txn_key{&txn, txn.ID()};
-  const uint64_t session_scope = TempTableSessionScope();
-  const EntryKey entry_key{.db_id = db_id,
-                           .session_scope = session_scope,
-                           .logical_name = lowered_logical_name};
-  auto& per_txn = hooks[txn_key];
-  if (auto it = per_txn.find(entry_key); it != per_txn.end()) {
-    if (!it->second.expired()) {
-      return;
+      by_txn;
+};
+
+UndoHookRegistry& SharedTempTableUndoHooks() {
+  static auto* registry = new UndoHookRegistry();
+  return *registry;
+}
+
+void EraseUndoHookEntry(UndoHookRegistry& registry, uint64_t db_id,
+                        txn_id_t txn_id, uint64_t session_scope,
+                        const std::string& key,
+                        const TransactionFinishHook* self) {
+  std::scoped_lock lk(registry.mu);
+  const UndoHookRegistry::TxnKey txn_key{.db_id = db_id, .txn_id = txn_id};
+  if (const auto tit = registry.by_txn.find(txn_key);
+      tit != registry.by_txn.end()) {
+    const UndoHookRegistry::EntryKey entry_key{.session_scope = session_scope,
+                                               .logical_name = key};
+    if (const auto kit = tit->second.find(entry_key);
+        kit != tit->second.end()) {
+      const auto locked = kit->second.lock();
+      if (locked == nullptr || locked.get() == self) {
+        tit->second.erase(kit);
+      }
     }
-    per_txn.erase(it);
+    if (tit->second.empty()) {
+      registry.by_txn.erase(tit);
+    }
   }
+}
+
+void PruneExpiredUndoHooksLocked(UndoHookRegistry& registry) {
+  if (registry.by_txn.size() < 64) {
+    return;
+  }
+  for (auto it = registry.by_txn.begin(); it != registry.by_txn.end();) {
+    for (auto kit = it->second.begin(); kit != it->second.end();) {
+      if (kit->second.expired()) {
+        kit = it->second.erase(kit);
+      } else {
+        ++kit;
+      }
+    }
+    if (it->second.empty()) {
+      it = registry.by_txn.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+void RegisterTempTableTxnUndo(Database* db, Transaction& txn, uint64_t db_id,
+                              const std::string& lowered_logical_name,
+                              std::optional<std::string> prev_physical) {
+  const uint64_t session_scope = TempTableSessionScope();
+  std::shared_ptr<ZeroScopeRegistry> zero_scope_registry;
+  if (session_scope == 0) {
+    zero_scope_registry = CaptureZeroScopeTempRegistry();
+  }
+  const UndoHookRegistry::TxnKey txn_key{.db_id = db_id, .txn_id = txn.ID()};
+  const UndoHookRegistry::EntryKey entry_key{
+      .session_scope = session_scope, .logical_name = lowered_logical_name};
+
   class TempTableTxnUndoHook final : public TransactionFinishHook {
    public:
-    TempTableTxnUndoHook(Database* db_in, uint64_t db_id_in,
-                         uint64_t session_scope_in, std::string key,
-                         std::optional<std::string> orig)
+    TempTableTxnUndoHook(Database* db_in, uint64_t db_id_in, txn_id_t txn_id_in,
+                         uint64_t session_scope_in,
+                         std::shared_ptr<ZeroScopeRegistry> zero_scope_in,
+                         std::string key, std::optional<std::string> orig)
         : db_(db_in),
+          db_alive_(db_in != nullptr ? db_in->AliveToken()
+                                     : std::weak_ptr<const uint8_t>{}),
           db_id_(db_id_in),
+          txn_id_(txn_id_in),
           session_scope_(session_scope_in),
+          zero_scope_registry_(std::move(zero_scope_in)),
           key_(std::move(key)),
           orig_(std::move(orig)) {}
     void OnTransactionFinished(TransactionStatus status) noexcept override {
       try {
         if (status == TransactionStatus::kAborted) {
-          struct ScopeGuard {
-            uint64_t saved;
-            explicit ScopeGuard(uint64_t target)
-                : saved(TempTableSessionScope()) {
-              SetTempTableSessionScope(target);
+          if (session_scope_ == 0) {
+            if (orig_.has_value()) {
+              SetZeroScopeTempTable(zero_scope_registry_, db_id_, key_, *orig_);
+            } else {
+              EraseZeroScopeTempTable(zero_scope_registry_, db_id_, key_);
             }
-            ScopeGuard(const ScopeGuard&) = delete;
-            ScopeGuard& operator=(const ScopeGuard&) = delete;
-            ScopeGuard(ScopeGuard&&) = delete;
-            ScopeGuard& operator=(ScopeGuard&&) = delete;
-            ~ScopeGuard() { SetTempTableSessionScope(saved); }
-          } scope_guard(session_scope_);
-          auto& reg = TempTableRegistry(db_id_);
-          if (orig_.has_value()) {
-            reg[key_] = *orig_;
           } else {
-            reg.erase(key_);
+            if (orig_.has_value()) {
+              SetSessionTempTable(session_scope_, db_id_, key_, *orig_);
+            } else {
+              EraseSessionTempTable(session_scope_, db_id_, key_);
+            }
           }
-          if (db_ != nullptr) {
+          if (db_ != nullptr && !db_alive_.expired()) {
             db_->BumpSchemaEpoch();
           }
         }
+      } catch (...) {  // NOLINT(bugprone-empty-catch): noexcept finish hook
+      }
+      try {
+        EraseUndoHookEntry(SharedTempTableUndoHooks(), db_id_, txn_id_,
+                           session_scope_, key_, this);
       } catch (...) {  // NOLINT(bugprone-empty-catch): noexcept finish hook
       }
     }
 
    private:
     Database* db_;
+    std::weak_ptr<const uint8_t> db_alive_;
     uint64_t db_id_;
+    txn_id_t txn_id_;
     uint64_t session_scope_;
+    std::shared_ptr<ZeroScopeRegistry> zero_scope_registry_;
     std::string key_;
     std::optional<std::string> orig_;
   };
-  auto hook = std::make_shared<TempTableTxnUndoHook>(
-      db, db_id, session_scope, lowered_logical_name, std::move(prev_physical));
-  std::weak_ptr<TransactionFinishHook> weak_hook(hook);
-  txn.AddFinishHook(std::move(hook));
-  if (hooks.size() >= 64) {
-    for (auto it = hooks.begin(); it != hooks.end();) {
-      for (auto kit = it->second.begin(); kit != it->second.end();) {
-        if (kit->second.expired()) {
-          kit = it->second.erase(kit);
-        } else {
-          ++kit;
-        }
+
+  std::shared_ptr<TempTableTxnUndoHook> hook;
+  {
+    auto& registry = SharedTempTableUndoHooks();
+    std::scoped_lock lk(registry.mu);
+    auto& per_txn = registry.by_txn[txn_key];
+    if (const auto it = per_txn.find(entry_key); it != per_txn.end()) {
+      if (!it->second.expired()) {
+        return;
       }
-      if (it->second.empty()) {
-        it = hooks.erase(it);
-      } else {
-        ++it;
-      }
+      per_txn.erase(it);
     }
+    hook = std::make_shared<TempTableTxnUndoHook>(
+        db, db_id, txn.ID(), session_scope, std::move(zero_scope_registry),
+        lowered_logical_name, std::move(prev_physical));
+    per_txn.emplace(entry_key, hook);
+    PruneExpiredUndoHooksLocked(registry);
   }
-  hooks[txn_key][entry_key] = std::move(weak_hook);
+  txn.AddFinishHook(std::move(hook));
 }
 
 void CopyDerivedColumnAttributes(const Column& source,
@@ -3652,7 +3838,7 @@ StatusOr<Executor> SqlEngine::ExecuteCreateTable(
         RETURN_IF_FAIL(database_->DropTable(ctx, *existing_temp_physical));
         RegisterTempTableTxnUndo(database_, ctx.txn_, db_id, logical_lower,
                                  existing_temp_physical);
-        TempTableRegistry(db_id).erase(logical_lower);
+        EraseSessionTempTable(db_id, logical_lower);
         ctx.EraseCachedRelation(create.TableName());
         ctx.EraseCachedRelation(*existing_temp_physical);
       }
@@ -3751,7 +3937,7 @@ StatusOr<Executor> SqlEngine::ExecuteCreateTable(
     }
     RegisterTempTableTxnUndo(database_, ctx.txn_, db_id, logical_lower,
                              existing_temp_physical);
-    TempTableRegistry(db_id)[logical_lower] = target_name;
+    SetSessionTempTable(db_id, logical_lower, target_name);
     ctx.EraseCachedRelation(create.TableName());
     ctx.EraseCachedRelation(target_name);
   };
@@ -3822,9 +4008,6 @@ StatusOr<Executor> SqlEngine::ExecuteCreateTable(
             vtype = ValueType::kNumeric;
           }
         }
-        if (vtype == ValueType::kStruct) {
-          vtype = ValueType::kVarChar;
-        }
         const Constraint constraint = CompliancePrimaryKeyMode() && i == 0
                                           ? Constraint(Constraint::kPrimaryKey)
                                           : Constraint();
@@ -3836,13 +4019,15 @@ StatusOr<Executor> SqlEngine::ExecuteCreateTable(
     if (drop_existing_before_create) {
       if (is_temp) {
         RETURN_IF_FAIL(database_->DropTable(ctx, *existing_temp_physical));
+        UnregisterProtoValueTable(db_id, *existing_temp_physical);
         RegisterTempTableTxnUndo(database_, ctx.txn_, db_id, logical_lower,
                                  existing_temp_physical);
-        TempTableRegistry(db_id).erase(logical_lower);
+        EraseSessionTempTable(db_id, logical_lower);
         ctx.EraseCachedRelation(create.TableName());
         ctx.EraseCachedRelation(*existing_temp_physical);
       } else {
         RETURN_IF_FAIL(database_->DropTable(ctx, create.TableName()));
+        UnregisterProtoValueTable(db_id, create.TableName());
         RETURN_IF_FAIL(database_->DeleteMaterializedViewDefinition(
             ctx, create.TableName()));
         ctx.EraseCachedRelation(create.TableName());
@@ -3871,6 +4056,13 @@ StatusOr<Executor> SqlEngine::ExecuteCreateTable(
     }
     if (!rows.empty()) {
       table.RebuildLSTableStore(ctx.txn_);
+    }
+    if (columns.size() == 1 && create.AsQuery() != nullptr) {
+      const std::string proto_type =
+          ExtractProtoValueTableTypeFromSelect(*create.AsQuery(), db_id);
+      if (!proto_type.empty()) {
+        RegisterProtoValueTable(db_id, target_name, proto_type);
+      }
     }
     register_temp_table();
     return Executor(std::make_shared<ConstantExecutor>(Row(
@@ -3955,6 +4147,7 @@ StatusOr<Executor> SqlEngine::ExecuteInsert(TransactionContext& ctx,
     const Column& column = table->GetSchema().GetColumn(column_index);
     return column.DefaultValue().value_or(Value());
   };
+  ScopedEagerExecutionTimer eager_timer(*this);
   if (insert.Query() != nullptr) {
     // A plain projection has a statically known arity. Reject an obvious
     // width mismatch before running the source SELECT, so a volatile or
@@ -5314,9 +5507,10 @@ StatusOr<Executor> SqlEngine::ExecuteDropTable(TransactionContext& ctx,
       }
     }
     RETURN_IF_FAIL(database_->DropTable(ctx, *temp_phys));
+    UnregisterProtoValueTable(db_id, *temp_phys);
     RegisterTempTableTxnUndo(database_, ctx.txn_, db_id, logical_lower,
                              temp_phys);
-    TempTableRegistry(db_id).erase(logical_lower);
+    EraseSessionTempTable(db_id, logical_lower);
     ctx.EraseCachedRelation(drop.TableName());
     ctx.EraseCachedRelation(*temp_phys);
     return Executor(std::make_shared<ConstantExecutor>(
@@ -5341,6 +5535,10 @@ StatusOr<Executor> SqlEngine::ExecuteDropTable(TransactionContext& ctx,
                                               drop.TableName(), canonical_lower,
                                               &last_error_));
   Status drop_status = database_->DropTable(ctx, drop.TableName());
+  if (drop_status == Status::kSuccess) {
+    UnregisterProtoValueTable(db_id, drop.TableName());
+    UnregisterProtoValueTable(db_id, canonical_lower);
+  }
   if (drop.IfExists() && drop_status == Status::kNotExists) {
     drop_status = Status::kSuccess;
   }
@@ -5439,9 +5637,6 @@ StatusOr<Executor> SqlEngine::ExecuteCreateMaterializedView(
         vtype = ValueType::kNumeric;
       }
     }
-    if (vtype == ValueType::kStruct) {
-      vtype = ValueType::kVarChar;
-    }
     columns.emplace_back(col_name, vtype, Constraint());
     CopyDerivedColumnAttributes(schema_column, rows, i, &columns.back());
   }
@@ -5451,13 +5646,8 @@ StatusOr<Executor> SqlEngine::ExecuteCreateMaterializedView(
   for (auto& row : rows) {
     for (size_t i = 0; i < row.Count() && i < table.GetSchema().ColumnCount();
          ++i) {
-      if (row[i].type == ValueType::kStruct &&
-          table.GetSchema().GetColumn(i).Type() == ValueType::kVarChar) {
-        row[i] = Value(row[i].AsString());
-      } else {
-        RETURN_IF_FAIL(
-            table.GetSchema().GetColumn(i).ValidateAndCoerceValue(&row[i]));
-      }
+      RETURN_IF_FAIL(
+          table.GetSchema().GetColumn(i).ValidateAndCoerceValue(&row[i]));
     }
     RETURN_IF_FAIL(table.Insert(ctx.txn_, row).GetStatus());
   }
@@ -5506,51 +5696,31 @@ StatusOr<Executor> SqlEngine::ExecuteDropMaterializedView(
 
 namespace {
 
-struct TempViewTxnKey {
-  const Transaction* txn = nullptr;
-  txn_id_t tid = 0;
-
-  bool operator==(const TempViewTxnKey&) const = default;
-};
-
-struct TempViewTxnKeyHash {
-  size_t operator()(const TempViewTxnKey& k) const noexcept {
-    const size_t h1 = std::hash<const Transaction*>{}(k.txn);
-    const size_t h2 = std::hash<txn_id_t>{}(k.tid);
-    return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6U) + (h1 >> 2U));
-  }
-};
-
-using TempViewHookMap = std::unordered_map<
-    TempViewTxnKey,
-    std::unordered_map<std::string, std::weak_ptr<TransactionFinishHook>>,
-    TempViewTxnKeyHash>;
-
-TempViewHookMap& TxnTempViewHooks() {
-  static thread_local TempViewHookMap hooks;
-  return hooks;
+UndoHookRegistry& SharedTempViewUndoHooks() {
+  static auto* registry = new UndoHookRegistry();
+  return *registry;
 }
 
 void RegisterTempViewTxnUndo(Database* db, Transaction& txn,
                              const std::string& lowered_name,
                              std::optional<StoredViewDefinition> prev_entry) {
-  auto& hooks = TxnTempViewHooks();
-  const TempViewTxnKey txn_key{.txn = &txn, .tid = txn.ID()};
-  if (auto tit = hooks.find(txn_key); tit != hooks.end()) {
-    if (auto kit = tit->second.find(lowered_name); kit != tit->second.end()) {
-      if (!kit->second.expired()) {
-        return;
-      }
-      tit->second.erase(kit);
-    }
-  }
+  const uint64_t db_id = db != nullptr ? db->CatalogInstanceId() : 0;
+  const uint64_t session_scope = UdfSessionScope();
+  const UndoHookRegistry::TxnKey txn_key{.db_id = db_id, .txn_id = txn.ID()};
+  const UndoHookRegistry::EntryKey entry_key{.session_scope = session_scope,
+                                             .logical_name = lowered_name};
+
   class TempViewTxnUndoHook final : public TransactionFinishHook {
    public:
-    TempViewTxnUndoHook(Database* db_in, uint64_t session_scope,
-                        std::string key,
+    TempViewTxnUndoHook(Database* db_in, uint64_t db_id_in, txn_id_t txn_id_in,
+                        uint64_t session_scope_in, std::string key,
                         std::optional<StoredViewDefinition> orig)
         : db_(db_in),
-          session_scope_(session_scope),
+          db_alive_(db_in != nullptr ? db_in->AliveToken()
+                                     : std::weak_ptr<const uint8_t>{}),
+          db_id_(db_id_in),
+          txn_id_(txn_id_in),
+          session_scope_(session_scope_in),
           key_(std::move(key)),
           orig_(std::move(orig)) {}
     void OnTransactionFinished(TransactionStatus status) noexcept override {
@@ -5567,50 +5737,53 @@ void RegisterTempViewTxnUndo(Database* db, Transaction& txn,
             ScopeGuard& operator=(ScopeGuard&&) = delete;
             ~ScopeGuard() { SetUdfSessionScope(saved); }
           } scope_guard(session_scope_);
-          auto& reg = ViewRegistry();
           if (orig_.has_value()) {
-            reg[key_] = *orig_;
-          } else {
-            reg.erase(key_);
+            ViewRegistry()[key_] = *orig_;
+          } else if (FindViewRegistry() != nullptr) {
+            ViewRegistry().erase(key_);
+            EraseViewRegistryIfEmpty();
           }
-          if (db_ != nullptr) {
+          if (db_ != nullptr && !db_alive_.expired()) {
             db_->BumpSchemaEpoch();
           }
         }
+      } catch (...) {  // NOLINT(bugprone-empty-catch): noexcept finish hook
+      }
+      try {
+        EraseUndoHookEntry(SharedTempViewUndoHooks(), db_id_, txn_id_,
+                           session_scope_, key_, this);
       } catch (...) {  // NOLINT(bugprone-empty-catch): noexcept finish hook
       }
     }
 
    private:
     Database* db_;
+    std::weak_ptr<const uint8_t> db_alive_;
+    uint64_t db_id_;
+    txn_id_t txn_id_;
     uint64_t session_scope_;
     std::string key_;
     std::optional<StoredViewDefinition> orig_;
   };
-  auto hook = std::make_shared<TempViewTxnUndoHook>(
-      db, UdfSessionScope(), lowered_name, std::move(prev_entry));
-  std::weak_ptr<TransactionFinishHook> weak_hook(hook);
-  txn.AddFinishHook(std::move(hook));
-  // Prune expired buckets from finished transactions or torn-down managers so
-  // recycled txn IDs never see stale entries and the thread-local map stays
-  // bounded.
-  if (hooks.size() >= 64) {
-    for (auto it = hooks.begin(); it != hooks.end();) {
-      for (auto kit = it->second.begin(); kit != it->second.end();) {
-        if (kit->second.expired()) {
-          kit = it->second.erase(kit);
-        } else {
-          ++kit;
-        }
+
+  std::shared_ptr<TempViewTxnUndoHook> hook;
+  {
+    auto& registry = SharedTempViewUndoHooks();
+    std::scoped_lock lk(registry.mu);
+    auto& per_txn = registry.by_txn[txn_key];
+    if (const auto it = per_txn.find(entry_key); it != per_txn.end()) {
+      if (!it->second.expired()) {
+        return;
       }
-      if (it->second.empty()) {
-        it = hooks.erase(it);
-      } else {
-        ++it;
-      }
+      per_txn.erase(it);
     }
+    hook = std::make_shared<TempViewTxnUndoHook>(db, db_id, txn.ID(),
+                                                 session_scope, lowered_name,
+                                                 std::move(prev_entry));
+    per_txn.emplace(entry_key, hook);
+    PruneExpiredUndoHooksLocked(registry);
   }
-  hooks[txn_key][lowered_name] = std::move(weak_hook);
+  txn.AddFinishHook(std::move(hook));
 }
 
 }  // namespace
@@ -5984,7 +6157,8 @@ StatusOr<Executor> SqlEngine::ExecuteDropIndex(TransactionContext& ctx,
       }
     }
     if (matched_tables.empty()) {
-      for (const auto& [logical_lower, phys_name] : TempTableRegistry(db_id)) {
+      const TempTableRegistryMap temp_tables = SnapshotSessionTempTables(db_id);
+      for (const auto& [logical_lower, phys_name] : temp_tables) {
         (void)logical_lower;
         const StatusOr<Table> tbl_or = database_->GetTable(ctx, phys_name);
         if (tbl_or.HasValue() && table_has_index(tbl_or.Value())) {
@@ -6091,9 +6265,8 @@ StatusOr<Executor> SqlEngine::ExecuteAlterTable(
                                  temp_phys);
         RegisterTempTableTxnUndo(database_, ctx.txn_, db_id, lowered_target,
                                  std::nullopt);
-        auto& reg = TempTableRegistry(db_id);
-        reg.erase(lowered_old);
-        reg[lowered_target] = new_physical;
+        EraseSessionTempTable(db_id, lowered_old);
+        SetSessionTempTable(db_id, lowered_target, new_physical);
         ctx.EraseCachedRelation(alter.TableName());
         ctx.EraseCachedRelation(action.new_name);
         ctx.EraseCachedRelation(*temp_phys);
@@ -6156,15 +6329,305 @@ StatusOr<Executor> SqlEngine::ExecuteAlterTable(
   return Status::kNotImplemented;
 }
 
+Status SqlEngine::ExplainDmlPlanOnly(TransactionContext& ctx,
+                                     const Statement& statement,
+                                     std::string* plan_text, bool* has_pipeline,
+                                     std::string* pipeline_text) {
+  std::ostringstream oss;
+  auto drop_qualifier_alias = [&](const Expression& root,
+                                  std::string_view alias) -> Expression {
+    if (!root || alias.empty()) {
+      return root;
+    }
+    std::function<Expression(const Expression&)> rewrite =
+        [&](const Expression& expr) -> Expression {
+      if (!expr) {
+        return expr;
+      }
+      if (expr->Type() == TypeTag::kColumnValue) {
+        const ColumnName& col = expr->AsColumnValue().GetColumnName();
+        if (!col.schema.empty() && IdentifierEquals(col.schema, alias)) {
+          return ColumnValueExp(ColumnName(std::string(), col.name));
+        }
+        return expr;
+      }
+      std::vector<Expression> children = ExpressionChildren(expr);
+      bool changed = false;
+      for (Expression& child : children) {
+        Expression mapped = rewrite(child);
+        changed |= mapped.get() != child.get();
+        child = std::move(mapped);
+      }
+      return changed ? WithExpressionChildren(expr, std::move(children)) : expr;
+    };
+    return rewrite(root);
+  };
+  const auto render_source_select = [&](const SelectStatement& source,
+                                        int indent) -> Status {
+    NestedPrepareState nested(*this);
+    StatusOr<Executor> source_exec =
+        PrepareStatement(ctx, std::make_unique<SelectStatement>(source));
+    if (!source_exec.HasValue()) {
+      return source_exec.GetStatus();
+    }
+    source_exec.Value()->Explain(oss, indent);
+    if (pipeline_text != nullptr) {
+      const ExecutorBase* root_exec = source_exec.Value().get();
+      if (const auto* wrapped =
+              dynamic_cast<const PlannedExplainExecutor*>(root_exec)) {
+        root_exec = wrapped->Inner().get();
+      }
+      if (const auto* pipe = dynamic_cast<const PipelineExecutor*>(root_exec)) {
+        *pipeline_text = pipe->ExplainPipeline();
+        if (has_pipeline != nullptr) {
+          *has_pipeline = true;
+        }
+      }
+    }
+    return Status::kSuccess;
+  };
+  switch (statement.Type()) {
+    case StatementType::kInsert: {
+      const auto& insert = dynamic_cast<const InsertStatement&>(statement);
+      ASSIGN_OR_RETURN(std::shared_ptr<Table>, table,
+                       ctx.GetTable(insert.TableName()));
+      const Schema& schema = table->GetSchema();
+      std::vector<size_t> seen_offsets;
+      for (const std::string& col : insert.Columns()) {
+        const int offset = schema.Offset(ColumnName(col));
+        if (offset < 0) {
+          last_error_ = "unknown INSERT column: " + col;
+          return Status::kNotExists;
+        }
+        if (std::find(seen_offsets.begin(), seen_offsets.end(),
+                      static_cast<size_t>(offset)) != seen_offsets.end()) {
+          last_error_ = "duplicate INSERT column: " + col;
+          return Status::kInvalidArgument;
+        }
+        seen_offsets.push_back(static_cast<size_t>(offset));
+      }
+      if (insert.Query() == nullptr && insert.Values().empty()) {
+        last_error_ = "INSERT requires at least one VALUES row or a query";
+        return Status::kInvalidArgument;
+      }
+      const size_t expected_width =
+          insert.Columns().empty() ? schema.ColumnCount() : seen_offsets.size();
+      for (const auto& value_row : insert.Values()) {
+        if (value_row.size() != expected_width &&
+            !(insert.Columns().empty() && value_row.size() == 1)) {
+          last_error_ = "INSERT value count does not match table schema";
+          return Status::kInvalidArgument;
+        }
+      }
+      oss << "Insert (table=" << insert.TableName();
+      if (!insert.Columns().empty()) {
+        oss << ", columns=" << insert.Columns().size();
+      }
+      oss << ")";
+      if (insert.Query() != nullptr) {
+        oss << "\n";
+        RETURN_IF_FAIL(render_source_select(*insert.Query(), 2));
+      } else {
+        oss << "\n  Values (rows=" << insert.Values().size() << ")";
+      }
+      *plan_text = oss.str();
+      return Status::kSuccess;
+    }
+    case StatementType::kUpdate: {
+      const auto& update = dynamic_cast<const UpdateStatement&>(statement);
+      ASSIGN_OR_RETURN(std::shared_ptr<Table>, table,
+                       ctx.GetTable(update.TableName()));
+      const Schema& schema = table->GetSchema();
+      oss << "Update (table=" << update.TableName()
+          << ", assignments=" << update.SetClause().size() << ")";
+      if (update.HasNestedDml()) {
+        oss << "\n  NestedArrayUpdate";
+        *plan_text = oss.str();
+        return Status::kSuccess;
+      }
+      const std::string& update_alias = update.Alias();
+      bool dotted_target = false;
+      bool plain_target = false;
+      std::vector<bool> seen_targets(schema.ColumnCount(), false);
+      for (const auto& [raw_target, expr] : update.SetClause()) {
+        (void)expr;
+        ColumnName target = raw_target;
+        if (!target.schema.empty() && !target.name.empty() &&
+            (IdentifierEquals(target.schema, update.TableName()) ||
+             (!update_alias.empty() &&
+              IdentifierEquals(target.schema, update_alias)))) {
+          const size_t dot = target.name.find('.');
+          if (dot == std::string::npos) {
+            target = ColumnName(std::string(), target.name);
+          } else {
+            target = ColumnName(target.name.substr(0, dot),
+                                target.name.substr(dot + 1));
+          }
+        }
+        if (!target.schema.empty() && !target.name.empty()) {
+          dotted_target = true;
+          continue;
+        }
+        plain_target = true;
+        if (schema.ColumnCount() == 1 && !update_alias.empty() &&
+            IdentifierEquals(target.name, update_alias)) {
+          seen_targets[0] = true;
+          continue;
+        }
+        const int off = schema.Offset(ColumnName(target.name));
+        if (off < 0) {
+          last_error_ = "unknown UPDATE column: " + target.name;
+          return Status::kNotExists;
+        }
+        if (seen_targets[static_cast<size_t>(off)]) {
+          last_error_ =
+              "UPDATE SET target appears more than once: " + target.name;
+          return Status::kInvalidArgument;
+        }
+        seen_targets[static_cast<size_t>(off)] = true;
+      }
+      if (dotted_target && plain_target) {
+        last_error_ =
+            "UPDATE cannot mix dotted STRUCT field targets with plain column "
+            "targets in one SET clause";
+        return Status::kInvalidArgument;
+      }
+      if (dotted_target) {
+        oss << "\n  StructFieldUpdate";
+        *plan_text = oss.str();
+        return Status::kSuccess;
+      }
+      Expression where_clause = update.WhereClause();
+      if (ExprContainsQuery(where_clause)) {
+        oss << "\n  Filter: "
+            << (where_clause ? where_clause->ToString() : "TRUE");
+        *plan_text = oss.str();
+        return Status::kSuccess;
+      }
+      QueryData query;
+      query.from_ = {update.TableName()};
+      if (where_clause && !update_alias.empty() && schema.ColumnCount() > 1) {
+        where_clause = drop_qualifier_alias(where_clause, update_alias);
+      }
+      query.where_ =
+          where_clause ? where_clause : ConstantValueExp(Value(true));
+      for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+        query.select_.emplace_back(
+            ColumnName(update.TableName(), schema.GetColumn(i).Name().name));
+      }
+      query.require_row_position_ = false;
+      if (query.Rewrite(ctx) == Status::kSuccess) {
+        if (StatusOr<Plan> plan = Optimizer::Optimize(query, ctx);
+            plan.HasValue()) {
+          oss << "\n";
+          plan.Value()->Explain(oss, 2);
+          *plan_text = oss.str();
+          return Status::kSuccess;
+        }
+      }
+      oss << "\n  FullScan (table=" << update.TableName() << ")";
+      *plan_text = oss.str();
+      return Status::kSuccess;
+    }
+    case StatementType::kDelete: {
+      const auto& remove = dynamic_cast<const DeleteStatement&>(statement);
+      ASSIGN_OR_RETURN(std::shared_ptr<Table>, table,
+                       ctx.GetTable(remove.TableName()));
+      const Schema& schema = table->GetSchema();
+      oss << "Delete (table=" << remove.TableName() << ")";
+      Expression where_clause = remove.WhereClause();
+      if (ExprContainsQuery(where_clause)) {
+        oss << "\n  Filter: "
+            << (where_clause ? where_clause->ToString() : "TRUE");
+        *plan_text = oss.str();
+        return Status::kSuccess;
+      }
+      const std::string& delete_alias = remove.Alias();
+      if (where_clause && !delete_alias.empty() && schema.ColumnCount() > 1) {
+        where_clause = drop_qualifier_alias(where_clause, delete_alias);
+      }
+      QueryData query;
+      query.from_ = {remove.TableName()};
+      query.where_ =
+          where_clause ? where_clause : ConstantValueExp(Value(true));
+      for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+        query.select_.emplace_back(
+            ColumnName(remove.TableName(), schema.GetColumn(i).Name().name));
+      }
+      query.require_row_position_ = false;
+      if (query.Rewrite(ctx) == Status::kSuccess) {
+        if (StatusOr<Plan> plan = Optimizer::Optimize(query, ctx);
+            plan.HasValue()) {
+          oss << "\n";
+          plan.Value()->Explain(oss, 2);
+          *plan_text = oss.str();
+          return Status::kSuccess;
+        }
+      }
+      oss << "\n  FullScan (table=" << remove.TableName() << ")";
+      *plan_text = oss.str();
+      return Status::kSuccess;
+    }
+    case StatementType::kMerge: {
+      const auto& merge = dynamic_cast<const MergeStatement&>(statement);
+      ASSIGN_OR_RETURN(std::shared_ptr<Table>, table,
+                       ctx.GetTable(merge.TargetTable()));
+      (void)table;
+      bool has_insert = false;
+      bool has_by_source = false;
+      for (const MergeWhenClause& clause : merge.Clauses()) {
+        if (clause.match_type ==
+            MergeWhenClause::MatchType::kNotMatchedByTarget) {
+          if (has_insert) {
+            last_error_ =
+                "MERGE allows at most one WHEN NOT MATCHED [BY TARGET] clause";
+            return Status::kInvalidArgument;
+          }
+          has_insert = true;
+        } else if (clause.match_type ==
+                   MergeWhenClause::MatchType::kNotMatchedBySource) {
+          if (has_by_source) {
+            last_error_ =
+                "MERGE allows at most one WHEN NOT MATCHED BY SOURCE clause";
+            return Status::kInvalidArgument;
+          }
+          has_by_source = true;
+        }
+      }
+      oss << "Merge (target=" << merge.TargetTable()
+          << ", clauses=" << merge.Clauses().size() << ")";
+      if (merge.Source() != nullptr) {
+        oss << "\n  Source:\n";
+        RETURN_IF_FAIL(render_source_select(*merge.Source(), 4));
+      }
+      *plan_text = oss.str();
+      return Status::kSuccess;
+    }
+    default:
+      last_error_ =
+          "EXPLAIN currently supports SELECT, WITH, INSERT, UPDATE, DELETE, "
+          "and MERGE statements";
+      return Status::kNotImplemented;
+  }
+}
+
 StatusOr<Executor> SqlEngine::ExecuteExplain(
     TransactionContext& ctx, std::string_view /*sql*/,
     const ExplainRequest& explain, std::unique_ptr<Statement> statement,
     std::chrono::steady_clock::time_point planning_start) {
-  if (statement->Type() != StatementType::kSelect) {
-    last_error_ = "EXPLAIN currently supports SELECT and WITH queries";
+  const StatementType stmt_type = statement->Type();
+  const bool is_explainable_dml = stmt_type == StatementType::kInsert ||
+                                  stmt_type == StatementType::kUpdate ||
+                                  stmt_type == StatementType::kDelete ||
+                                  stmt_type == StatementType::kMerge;
+  if (stmt_type != StatementType::kSelect && !is_explainable_dml) {
+    last_error_ =
+        "EXPLAIN currently supports SELECT, WITH, INSERT, UPDATE, DELETE, and "
+        "MERGE statements";
     return Status::kNotImplemented;
   }
   last_statement_type_ = StatementType::kSelect;
+  last_dml_table_.clear();
   const auto* explain_select = dynamic_cast<const SelectStatement*>(
       statement
           .get());  // NOLINT(cppcoreguidelines-pro-type-static-cast-downcast)
@@ -6172,50 +6635,108 @@ StatusOr<Executor> SqlEngine::ExecuteExplain(
   // row cells), so exclude them by name from the statement's own WITH list.
   // Enumerating database_->ListTables() instead was O(all tables), depended on
   // database_ being present, and missed tables created in this transaction.
-  std::unordered_set<std::string> explain_cte_names;
-  for (const auto& entry : explain_select->WithQueries()) {
-    explain_cte_names.insert(AsciiToLower(entry.first));
-  }
   std::vector<std::string> explain_base_tables;
   bool explain_has_inner_join_source = false;
-  for (const SelectSource& source : explain_select->Sources()) {
-    if (source.table.empty() || source.unnest || source.query) {
-      continue;
+  if (explain_select != nullptr) {
+    std::unordered_set<std::string> explain_cte_names;
+    for (const auto& entry : explain_select->WithQueries()) {
+      explain_cte_names.insert(AsciiToLower(entry.first));
     }
-    if (source.join_type == JoinType::kLeft ||
-        source.join_type == JoinType::kRight ||
-        source.join_type == JoinType::kFull) {
-      continue;
+    for (const SelectSource& source : explain_select->Sources()) {
+      if (source.table.empty() || source.unnest || source.query) {
+        continue;
+      }
+      if (source.join_type == JoinType::kLeft ||
+          source.join_type == JoinType::kRight ||
+          source.join_type == JoinType::kFull) {
+        continue;
+      }
+      if (explain_cte_names.contains(AsciiToLower(source.table))) {
+        continue;
+      }
+      // Resolve through the transaction context: it sees tables created (but
+      // not yet committed) in this transaction and needs no catalog handle.
+      StatusOr<bool> exists_or = ctx.TableExists(source.table);
+      if (!exists_or.HasValue()) {
+        last_error_ = "failed to check table " + source.table + ": " +
+                      exists_or.GetStatus().GetMessage();
+        return exists_or.GetStatus();
+      }
+      if (!exists_or.Value()) {
+        continue;
+      }
+      if (source.join_type == JoinType::kInner) {
+        explain_has_inner_join_source = true;
+      }
+      // Explain() renders the FROM alias, not the physical name, so track the
+      // name that can actually appear in the plan body.
+      explain_base_tables.push_back(source.alias.empty() ? source.table
+                                                         : source.alias);
     }
-    if (explain_cte_names.contains(AsciiToLower(source.table))) {
-      continue;
-    }
-    // Resolve through the transaction context: it sees tables created (but
-    // not yet committed) in this transaction and needs no catalog handle.
-    StatusOr<bool> exists_or = ctx.TableExists(source.table);
-    if (!exists_or.HasValue()) {
-      last_error_ = "failed to check table " + source.table + ": " +
-                    exists_or.GetStatus().GetMessage();
-      return exists_or.GetStatus();
-    }
-    if (!exists_or.Value()) {
-      continue;
-    }
-    if (source.join_type == JoinType::kInner) {
-      explain_has_inner_join_source = true;
-    }
-    // Explain() renders the FROM alias, not the physical name, so track the
-    // name that can actually appear in the plan body.
-    explain_base_tables.push_back(source.alias.empty() ? source.table
-                                                       : source.alias);
   }
   OocQueryMetrics ooc_metrics;
   PaxJitStats pax_jit_stats;
   eager_execution_duration_ = std::chrono::steady_clock::duration::zero();
   eager_execution_depth_ = 0;
+  struct ScopedCapturePipelineExplain {
+    SqlEngine& engine;
+    bool prev;
+    explicit ScopedCapturePipelineExplain(SqlEngine& target, bool enabled)
+        : engine(target), prev(target.CapturePipelineExplain()) {
+      engine.SetCapturePipelineExplain(enabled);
+    }
+    ScopedCapturePipelineExplain(const ScopedCapturePipelineExplain&) = delete;
+    ScopedCapturePipelineExplain& operator=(
+        const ScopedCapturePipelineExplain&) = delete;
+    ScopedCapturePipelineExplain(ScopedCapturePipelineExplain&&) = delete;
+    ScopedCapturePipelineExplain& operator=(ScopedCapturePipelineExplain&&) =
+        delete;
+    ~ScopedCapturePipelineExplain() { engine.SetCapturePipelineExplain(prev); }
+  };
+  if (!explain.analyze && is_explainable_dml) {
+    std::string dml_plan;
+    bool dml_has_pipeline = false;
+    std::string dml_pipeline;
+    {
+      OocQueryScope ooc_scope(&ooc_metrics);
+      PaxJitQueryScope pax_jit_scope(&pax_jit_stats);
+      ScopedCapturePipelineExplain capture_explain_guard(*this, true);
+      Transaction::ScopedThreadStatementDeadline deadline_guard(
+          ctx.txn_.StatementDeadlineNs());
+      RETURN_IF_FAIL(ExplainDmlPlanOnly(ctx, *statement, &dml_plan,
+                                        &dml_has_pipeline, &dml_pipeline));
+      if (ctx.txn_.HasStatementTimeout()) {
+        RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
+      }
+    }
+    const auto planning_end = std::chrono::steady_clock::now();
+    const double planning_ms =
+        std::chrono::duration<double, std::milli>(planning_end - planning_start)
+            .count();
+    std::ostringstream output;
+    output << dml_plan;
+    if (explain.pipeline) {
+      if (dml_has_pipeline) {
+        output << "\n" << dml_pipeline;
+      } else {
+        output << "\nPipeline: (not lowered to pipeline executor)";
+      }
+    }
+    output << "\nPlanning Time: " << planning_ms << " ms";
+    last_statement_type_ = StatementType::kSelect;
+    last_dml_table_.clear();
+    result_column_names_ = {"QUERY PLAN"};
+    result_column_types_ = {ValueType::kVarChar};
+    result_columns_.clear();
+    return Executor(
+        std::make_shared<ConstantExecutor>(ExplainRows(output.str())));
+  }
+  const std::shared_ptr<const std::atomic<bool>> cancel_signal =
+      ctx.txn_.CancelSignal();
   StatusOr<Executor> prepared = [&]() -> StatusOr<Executor> {
     OocQueryScope ooc_scope(&ooc_metrics);
     PaxJitQueryScope pax_jit_scope(&pax_jit_stats);
+    ScopedCapturePipelineExplain capture_explain_guard(*this, true);
     // OPT-17: Snapshot containment proofs are already capped to tiny tables
     // (kMaxJoinEliminationProofRows = 256) and declared FK + NOT NULL proofs
     // run in O(1); keep EXPLAIN aligned with the actual SELECT plan.
@@ -6223,9 +6744,9 @@ StatusOr<Executor> SqlEngine::ExecuteExplain(
     // deadline guard here, a complex plan could consume the whole timeout
     // before the drain loop below ever checks it.
     Transaction::ScopedThreadStatementDeadline deadline_guard(
-        ctx.txn_.StatementDeadlineNs());
+        ctx.txn_.StatementDeadlineNs(), cancel_signal.get());
     StatusOr<Executor> result = PrepareStatement(ctx, std::move(statement));
-    if (ctx.txn_.HasStatementTimeout()) {
+    if (ctx.txn_.HasStatementTimeout() || ctx.txn_.IsCanceled()) {
       RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
     }
     return result;
@@ -6257,11 +6778,11 @@ StatusOr<Executor> SqlEngine::ExecuteExplain(
     // deadline-aware operators and check the statement timeout between
     // batches.
     Transaction::ScopedThreadStatementDeadline deadline_guard(
-        ctx.txn_.StatementDeadlineNs());
+        ctx.txn_.StatementDeadlineNs(), cancel_signal.get());
     DataChunk chunk;
     while (prepared.Value()->NextBatch(&chunk) != 0) {
       rows += chunk.Size();
-      if (ctx.txn_.HasStatementTimeout()) {
+      if (ctx.txn_.HasStatementTimeout() || ctx.txn_.IsCanceled()) {
         RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
       }
     }
@@ -6389,11 +6910,19 @@ StatusOr<Executor> SqlEngine::ExecuteExplain(
       output << "\nPaxJit: " << pax_jit_stats.FormatSummary();
     }
   }
+  last_statement_type_ = StatementType::kSelect;
+  last_dml_table_.clear();
   result_column_names_ = {"QUERY PLAN"};
   result_column_types_ = {ValueType::kVarChar};
   result_columns_.clear();
   return Executor(
       std::make_shared<ConstantExecutor>(ExplainRows(output.str())));
+}
+
+size_t ActiveTempTableUndoHookCountForTest() {
+  auto& registry = SharedTempTableUndoHooks();
+  std::scoped_lock lk(registry.mu);
+  return registry.by_txn.size();
 }
 
 }  // namespace tinylamb

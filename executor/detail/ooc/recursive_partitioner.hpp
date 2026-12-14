@@ -53,6 +53,7 @@ class PartitionLeafSet {
   friend class RecursivePartitioner;
   SpillStore* store_{nullptr};
   SpillStore::LifetimeTokenHandle store_alive_;
+  std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
 };
 
 // Grace-style recursive radix hash partitioner (`ooca-v2.md` §5.2, ADR 0005 /
@@ -133,9 +134,9 @@ class RecursivePartitioner {
     std::unique_ptr<SpillSegmentWriter> writer;
     std::vector<Row> batch;
     size_t batch_bytes{0};
+    size_t batch_reserved_bytes{0};
     uint64_t row_count{0};
     uint64_t estimated_bytes{0};
-    std::string scratch;
     Status failed_status{Status::kSuccess};
   };
 
@@ -148,10 +149,20 @@ class RecursivePartitioner {
     uint32_t bit_offset{0};
   };
 
+  void InitGrantCache() noexcept;
   [[nodiscard]] size_t EffectiveBudgetBytes() const noexcept;
-  [[nodiscard]] static Status WriteRowToBucket(BucketWriter* bucket, Row&& row,
-                                               size_t est_bytes);
-  [[nodiscard]] static Status FlushBucket(BucketWriter* bucket);
+  [[nodiscard]] size_t BoundWriterBufferByGrant(
+      size_t fanout, size_t writer_buf) const noexcept;
+  [[nodiscard]] size_t EncodeScratchTrimThreshold(
+      size_t writer_buf) const noexcept;
+  void TrimEncodeScratch(std::string* scratch,
+                         size_t writer_buf) const noexcept;
+  [[nodiscard]] Status FlushBucket(BucketWriter* bucket, std::string* scratch,
+                                   size_t writer_buf);
+  [[nodiscard]] Status WriteRowToBucket(BucketWriter* bucket, Row&& row,
+                                        size_t est_bytes, std::string* scratch,
+                                        size_t writer_buf,
+                                        bool flush_writer_if_unreserved);
   [[nodiscard]] Status TransitionToSpill();
   // hash_fn_ is a caller-supplied std::function and may throw; the Status
   // boundary requires translating any exception instead of letting it escape.
@@ -168,6 +179,10 @@ class RecursivePartitioner {
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
 
   uint32_t root_fanout_bits_{4};
+  size_t root_writer_buf_bytes_{0};
+  size_t root_writer_reserved_bytes_{0};
+  bool root_writers_unreserved_{false};
+  std::string encode_scratch_;
 
   std::vector<Row> mem_rows_;
   size_t mem_bytes_{0};

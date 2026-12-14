@@ -52,14 +52,10 @@ uint64_t BSwap64(uint64_t v) { return __builtin_bswap64(v); }
 
 void AppendMemComparableValue(const Value& v, std::string* out) {
   if (v.IsInterval()) {
-    // ENUM values are interval-tagged VARCHAR.  They must sort by EnumRank
-    // ("TESTENUM"+rank byte), not raw bytes, otherwise ORDER BY over an ENUM
-    // column yields byte order instead of member order (P373).
-    const int rank = EnumRank(v.value.varchar_value);
-    if (rank >= 0) {
-      out->push_back(static_cast<char>(ValueType::kVarChar));
-      out->append("TESTENUM", 8);
-      out->push_back(static_cast<char>(rank));
+    // Compliance ENUM values are interval-tagged VARCHAR.  When synthetic ENUM
+    // ordering is enabled, encode their rank sort key so ORDER BY yields member
+    // order rather than raw byte order (P373).
+    if (AppendComplianceEnumSortKey(v.value.varchar_value, out)) {
       return;
     }
     out->append(v.EncodeMemcomparableFormat());
@@ -95,11 +91,7 @@ void AppendMemComparableValue(const Value& v, std::string* out) {
     case ValueType::kVarChar: {
       const std::string_view s(v.value.varchar_value.data(),
                                v.value.varchar_value.size());
-      const int rank = EnumRank(s);
-      if (rank >= 0) {
-        out->push_back(static_cast<char>(ValueType::kVarChar));
-        out->append("TESTENUM", 8);
-        out->push_back(static_cast<char>(rank));
+      if (AppendComplianceEnumSortKey(s, out)) {
         break;
       }
       out->push_back(static_cast<char>(ValueType::kVarChar));
@@ -125,7 +117,7 @@ void AppendMemComparableValue(const Value& v, std::string* out) {
     case ValueType::kBytes: {
       const std::string_view s(v.value.varchar_value.data(),
                                v.value.varchar_value.size());
-      out->push_back(static_cast<char>(8));  // kMemcomparableBytes
+      out->push_back(static_cast<char>(v.IsVector() ? 9 : 8));
       if (s.empty()) {
         out->append(9, '\0');
         break;
@@ -253,11 +245,8 @@ class SortKeyEncoder {
       specs_.push_back(spec);
     }
     single_int_ = specs_.size() == 1 && specs_[0].column >= 0;
-    const char* disable_packed =
-        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PACKED_ORDER_KEY");
-    const bool allow_packed = disable_packed == nullptr ||
-                              disable_packed[0] == '\0' ||
-                              disable_packed[0] == '0';
+    const bool allow_packed =
+        !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_PACKED_ORDER_KEY");
     if (!single_int_ && allow_packed && specs_.size() == 2 &&
         specs_[0].column >= 0 && specs_[1].column >= 0 &&
         !specs_[0].is_unsigned && !specs_[1].is_unsigned) {
@@ -720,6 +709,69 @@ void ApplyPermutation(std::vector<PositionedRow>* rows,
   *rows = std::move(sorted);
 }
 
+class SpillStreamExecutor final : public ExecutorBase {
+ public:
+  SpillStreamExecutor(Executor original_source, Schema schema, SpillFile file)
+      : original_source_(std::move(original_source)),
+        schema_(std::move(schema)),
+        file_(std::move(file)) {}
+
+  size_t NextBatch(DataChunk* destination, size_t max_rows) override {
+    destination->Reset(schema_, max_rows);
+    if (!ok() || max_rows == 0 || eof_) {
+      return 0;
+    }
+    if (!reader_.has_value()) {
+      StatusOr<SpillFile::RowReader> opened = file_.OpenPositionedReader();
+      if (!opened.HasValue()) {
+        destination->Reset();
+        FailWith(opened.GetStatus());
+        return 0;
+      }
+      reader_ = opened.MoveValue();
+    }
+    Row row;
+    RowPosition position;
+    bool has_row = false;
+    size_t iter = 0;
+    while (destination->Size() < max_rows) {
+      if ((iter++ & 4095U) == 0) {
+        if (const Status ts = Transaction::CheckThreadStatementTimeout();
+            ts != Status::kSuccess) {
+          destination->Reset();
+          FailWith(ts);
+          return 0;
+        }
+      }
+      const Status st = reader_->NextPositioned(&row, &position, &has_row);
+      if (st != Status::kSuccess) {
+        destination->Reset();
+        FailWith(st);
+        return 0;
+      }
+      if (!has_row) {
+        eof_ = true;
+        break;
+      }
+      destination->Append(std::move(row), position);
+    }
+    return destination->Size();
+  }
+
+  void Dump(std::ostream& output, int indent) const override {
+    if (original_source_) {
+      original_source_->Dump(output, indent);
+    }
+  }
+
+ private:
+  Executor original_source_;
+  Schema schema_;
+  SpillFile file_;
+  std::optional<SpillFile::RowReader> reader_;
+  bool eof_{false};
+};
+
 }  // namespace
 
 Status SortExecutor::Materialize() {
@@ -738,7 +790,11 @@ Status SortExecutor::Materialize() {
         ordering.BuildPermutation(rows_.size(), worker_count_, &rows_));
     ApplyPermutation(&rows_, permutation);
     SpillFile run;
+    size_t write_iter = 0;
     for (const auto& item : rows_) {
+      if ((write_iter++ & 4095U) == 0) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       RETURN_IF_FAIL(run.Append(item.first, item.second));
     }
     RETURN_IF_FAIL(run.FinishWriting());
@@ -785,7 +841,28 @@ Status SortExecutor::Materialize() {
         charge.ReleaseAll();
         buffered_bytes = 0;
       }
-      charge.Add(bytes);
+      if (!charge.TryAdd(bytes)) {
+        if (!rows_.empty()) {
+          RETURN_IF_FAIL(write_sorted_run());
+          charge.ReleaseAll();
+          buffered_bytes = 0;
+        }
+        if (!charge.TryAdd(bytes)) {
+          if (budget.Limit() > 0 && bytes > budget.Limit()) {
+            return StatusError(StatusCode::kMemoryLimitExceeded,
+                               "sort row exceeds query memory budget");
+          }
+          // Concurrent operators (e.g. parallel HashJoin intake) may
+          // temporarily hold part of QueryMemoryBudget while this row still
+          // fits within Limit(): spill it directly as a 1-row sorted run so
+          // sort proceeds.
+          SpillFile single_run;
+          RETURN_IF_FAIL(single_run.Append(row, position));
+          RETURN_IF_FAIL(single_run.FinishWriting());
+          runs.push_back(std::move(single_run));
+          continue;
+        }
+      }
       buffered_bytes += bytes;
       ordering.AppendRow(row, &encode_error);
       RETURN_IF_FAIL(encode_error);
@@ -806,7 +883,7 @@ Status SortExecutor::Materialize() {
                      ordering.BuildPermutation(rows_.size(), workers, &rows_));
     ApplyPermutation(&rows_, permutation);
     rows_charge_ = std::move(charge);
-  } else {
+  } else if (!runs.empty() || !rows_.empty()) {
     if (!rows_.empty()) {
       RETURN_IF_FAIL(write_sorted_run());
       charge.ReleaseAll();
@@ -816,33 +893,73 @@ Status SortExecutor::Materialize() {
     const size_t window_rows = MergeWindowRows();
 
     struct MergeWindow {
-      explicit MergeWindow(size_t rows_per_window)
-          : window_rows(rows_per_window) {}
+      explicit MergeWindow(size_t rows_per_window, size_t max_bytes)
+          : window_rows(rows_per_window), max_window_bytes(max_bytes) {}
       QueryMemoryCharge charge;
       std::vector<PositionedRow> rows;
       std::string keys;
       std::vector<std::pair<size_t, size_t>> spans;
       size_t index{0};
       size_t window_rows{0};
+      size_t max_window_bytes{0};
 
       bool Fill(const KeyOrdering& ord, RunReader* reader,
-                Status* error = nullptr) {
+                std::optional<PositionedRow>* stashed,
+                bool allow_pressure_single = false,
+                bool (*on_low_memory)(void*) = nullptr,
+                void* low_mem_ctx = nullptr, Status* error = nullptr) {
         charge.ReleaseAll();
         rows.clear();
         keys.clear();
         spans.clear();
         index = 0;
         PositionedRow item;
-        size_t window_bytes = 0;
-        while (rows.size() < window_rows && reader->Next(&item)) {
-          window_bytes += EstimateRowBytes(item.first) + sizeof(RowPosition);
+        while (rows.size() < window_rows) {
+          if (stashed->has_value()) {
+            item = std::move(**stashed);
+            stashed->reset();
+          } else if (!reader->Next(&item)) {
+            break;
+          }
+          const size_t row_bytes =
+              EstimateRowBytes(item.first) + sizeof(RowPosition);
+          if (!rows.empty() && max_window_bytes > 0 &&
+              charge.Bytes() + row_bytes > max_window_bytes) {
+            *stashed = std::move(item);
+            break;
+          }
+          bool admitted_via_pressure = false;
+          if (!charge.TryAdd(row_bytes)) {
+            if (rows.empty() && on_low_memory != nullptr &&
+                on_low_memory(low_mem_ctx) && charge.TryAdd(row_bytes)) {
+              // Freed buffered output to SpillFile; retry succeeded.
+            } else if (rows.empty() && allow_pressure_single &&
+                       (QueryMemoryBudget::Global().Limit() == 0 ||
+                        row_bytes <= QueryMemoryBudget::Global().Limit())) {
+              admitted_via_pressure = true;
+            } else {
+              if (rows.empty()) {
+                if (error != nullptr && *error == Status::kSuccess) {
+                  *error = StatusError(
+                      StatusCode::kMemoryLimitExceeded,
+                      "sort merge window exceeds query memory budget");
+                }
+                return false;
+              }
+              *stashed = std::move(item);
+              break;
+            }
+          }
           const size_t begin = keys.size();
           ord.AppendEncodedTo(item.first, &keys, error);
+          if (error != nullptr && *error != Status::kSuccess) {
+            return false;
+          }
           spans.emplace_back(begin, keys.size() - begin);
           rows.push_back(std::move(item));
-        }
-        if (window_bytes > 0) {
-          charge.Add(window_bytes);
+          if (admitted_via_pressure) {
+            break;
+          }
         }
         return !rows.empty();
       }
@@ -851,13 +968,17 @@ Status SortExecutor::Materialize() {
       size_t run_id{0};
       std::unique_ptr<RunReader> reader;
       std::optional<MergeWindow> window;
+      std::optional<PositionedRow> stashed;
 
       bool FillInitial(const KeyOrdering& ord, size_t window_rows,
+                       size_t max_bytes, bool allow_pressure_single,
                        Status* error) {
-        window.emplace(window_rows);
-        return window->Fill(ord, reader.get(), error);
+        window.emplace(window_rows, max_bytes);
+        return window->Fill(ord, reader.get(), &stashed, allow_pressure_single,
+                            nullptr, nullptr, error);
       }
-      bool Advance(const KeyOrdering& ord, Status* error) {
+      bool Advance(const KeyOrdering& ord, bool (*on_low_memory)(void*),
+                   void* low_mem_ctx, Status* error) {
         if (!window) {
           return false;
         }
@@ -865,66 +986,171 @@ Status SortExecutor::Materialize() {
         if (window->index < window->rows.size()) {
           return true;
         }
-        return window->Fill(ord, reader.get(), error);
+        return window->Fill(ord, reader.get(), &stashed,
+                            /*allow_pressure_single=*/true, on_low_memory,
+                            low_mem_ctx, error);
       }
     };
 
-    std::vector<RunCursor> cursors(runs.size());
-    for (size_t i = 0; i < cursors.size(); ++i) {
-      cursors[i].run_id = i;
-      cursors[i].reader = std::make_unique<RunReader>(runs[i]);
-      if (auto st = cursors[i].reader->GetStatus(); st != Status::kSuccess) {
-        return st;
+    while (true) {
+      const size_t total_limit = budget.Limit() > 0
+                                     ? budget.Limit()
+                                     : std::numeric_limits<size_t>::max();
+      const size_t per_window_bytes = std::max<size_t>(
+          1, (total_limit / 2) / std::max<size_t>(1, runs.size()));
+
+      std::vector<RunCursor> cursors;
+      cursors.reserve(runs.size());
+      size_t next_unopened = 0;
+      for (; next_unopened < runs.size(); ++next_unopened) {
+        RunCursor candidate;
+        candidate.run_id = next_unopened;
+        candidate.reader = std::make_unique<RunReader>(runs[next_unopened]);
+        if (auto st = candidate.reader->GetStatus(); st != Status::kSuccess) {
+          return st;
+        }
+        Status init_error{Status::kSuccess};
+        const bool has_rows =
+            candidate.FillInitial(ordering, window_rows, per_window_bytes,
+                                  cursors.size() < 2, &init_error);
+        if (init_error != Status::kSuccess) {
+          if (init_error.GetCode() == StatusCode::kMemoryLimitExceeded &&
+              cursors.size() >= 2) {
+            break;
+          }
+          return init_error;
+        }
+        if (has_rows) {
+          cursors.push_back(std::move(candidate));
+        } else if (auto st = candidate.reader->GetStatus();
+                   st != Status::kSuccess) {
+          return st;
+        }
       }
-      cursors[i].FillInitial(ordering, window_rows, &encode_error);
-    }
-    auto current_key = [&cursors](size_t id) -> std::string_view {
-      const MergeWindow& w = *cursors[id].window;
-      const auto span = w.spans[w.index];
-      return {w.keys.data() + span.first, span.second};
-    };
-    auto cursor_less = [&](size_t a, size_t b) {
-      const int c = CompareSpans(current_key(a), current_key(b));
-      if (c != 0) {
-        return c > 0;
-      }
-      // Tie-break: with this inverted (min-heap) comparator, "less" means
-      // the larger run id, so the heap pops the smaller run id first.  Rows
-      // from earlier runs appeared earlier in the pre-spill total order,
-      // keeping the external merge stable like std::stable_sort.
-      return cursors[a].run_id > cursors[b].run_id;
-    };
-    std::priority_queue<size_t, std::vector<size_t>, decltype(cursor_less)>
-        heap(cursor_less);
-    for (size_t i = 0; i < cursors.size(); ++i) {
-      const std::optional<MergeWindow>& window = cursors[i].window;
-      if (window && !window->rows.empty()) {
+
+      const bool final_pass = (next_unopened == runs.size());
+      auto current_key = [&cursors](size_t id) -> std::string_view {
+        const MergeWindow& w = *cursors[id].window;
+        const auto span = w.spans[w.index];
+        return {w.keys.data() + span.first, span.second};
+      };
+      auto cursor_less = [&](size_t a, size_t b) {
+        const int c = CompareSpans(current_key(a), current_key(b));
+        if (c != 0) {
+          return c > 0;
+        }
+        // Tie-break: with this inverted (min-heap) comparator, "less" means
+        // the larger run id, so the heap pops the smaller run id first. Rows
+        // from earlier runs appeared earlier in the pre-spill total order,
+        // keeping the external merge stable like std::stable_sort.
+        return cursors[a].run_id > cursors[b].run_id;
+      };
+      std::priority_queue<size_t, std::vector<size_t>, decltype(cursor_less)>
+          heap(cursor_less);
+      for (size_t i = 0; i < cursors.size(); ++i) {
         heap.push(i);
       }
-    }
-    QueryMemoryCharge output_charge;
-    while (!heap.empty()) {
-      const size_t id = heap.top();
-      heap.pop();
-      RunCursor& cursor = cursors[id];
-      if (!cursor.window ||
-          cursor.window->index >= cursor.window->rows.size()) {
-        continue;
+
+      QueryMemoryCharge output_charge;
+      std::optional<SpillFile> spilled_output;
+      if (!final_pass) {
+        spilled_output.emplace();
       }
-      rows_.push_back(std::move(cursor.window->rows[cursor.window->index]));
-      output_charge.Add(EstimateRowBytes(rows_.back().first) +
-                        sizeof(RowPosition));
-      if (cursor.Advance(ordering, &encode_error)) {
-        heap.push(id);
+      auto flush_output_to_spill = [&]() -> bool {
+        if (spilled_output.has_value() || rows_.empty()) {
+          return false;
+        }
+        spilled_output.emplace();
+        size_t flush_iter = 0;
+        for (const PositionedRow& item : rows_) {
+          if ((flush_iter++ & 4095U) == 0) {
+            if (const Status ts = Transaction::CheckThreadStatementTimeout();
+                ts != Status::kSuccess) {
+              encode_error = ts;
+              return false;
+            }
+          }
+          if (const Status st = spilled_output->Append(item.first, item.second);
+              st != Status::kSuccess) {
+            encode_error = st;
+            return false;
+          }
+        }
+        decltype(rows_){}.swap(rows_);
+        output_charge.ReleaseAll();
+        return true;
+      };
+      auto flush_output_hook = +[](void* ctx) -> bool {
+        return (*static_cast<decltype(flush_output_to_spill)*>(ctx))();
+      };
+
+      size_t merge_iter = 0;
+      while (!heap.empty()) {
+        if ((merge_iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        }
+        const size_t id = heap.top();
+        heap.pop();
+        RunCursor& cursor = cursors[id];
+        if (!cursor.window ||
+            cursor.window->index >= cursor.window->rows.size()) {
+          continue;
+        }
+        PositionedRow merged_row =
+            std::move(cursor.window->rows[cursor.window->index]);
+        if (spilled_output.has_value()) {
+          RETURN_IF_FAIL(
+              spilled_output->Append(merged_row.first, merged_row.second));
+        } else {
+          const size_t row_bytes =
+              EstimateRowBytes(merged_row.first) + sizeof(RowPosition);
+          if (output_charge.TryAdd(row_bytes)) {
+            rows_.push_back(std::move(merged_row));
+          } else {
+            if (!flush_output_to_spill()) {
+              if (encode_error != Status::kSuccess) {
+                return encode_error;
+              }
+              spilled_output.emplace();
+            }
+            RETURN_IF_FAIL(
+                spilled_output->Append(merged_row.first, merged_row.second));
+          }
+        }
+        if (cursor.Advance(ordering, flush_output_hook, &flush_output_to_spill,
+                           &encode_error)) {
+          heap.push(id);
+        }
+        RETURN_IF_FAIL(encode_error);
       }
-    }
-    RETURN_IF_FAIL(encode_error);
-    charge.ReleaseAll();
-    rows_charge_ = std::move(output_charge);
-    for (const RunCursor& cursor : cursors) {
-      if (auto st = cursor.reader->GetStatus(); st != Status::kSuccess) {
-        return st;
+      RETURN_IF_FAIL(encode_error);
+      for (const RunCursor& cursor : cursors) {
+        if (auto st = cursor.reader->GetStatus(); st != Status::kSuccess) {
+          return st;
+        }
       }
+      cursors.clear();
+      charge.ReleaseAll();
+
+      if (final_pass) {
+        if (spilled_output.has_value()) {
+          RETURN_IF_FAIL(spilled_output->FinishWriting());
+          source_ = std::make_shared<SpillStreamExecutor>(
+              std::move(source_), schema_, std::move(*spilled_output));
+        } else {
+          rows_charge_ = std::move(output_charge);
+        }
+        break;
+      }
+
+      RETURN_IF_FAIL(spilled_output->FinishWriting());
+      std::vector<SpillFile> next_runs;
+      next_runs.reserve(1 + (runs.size() - next_unopened));
+      next_runs.push_back(std::move(*spilled_output));
+      for (size_t k = next_unopened; k < runs.size(); ++k) {
+        next_runs.push_back(std::move(runs[k]));
+      }
+      runs = std::move(next_runs);
     }
   }
 
@@ -956,7 +1182,27 @@ size_t SortExecutor::NextBatch(DataChunk* destination, size_t max_rows) try {
       return 0;
     }
   }
+  if (auto* stream = dynamic_cast<SpillStreamExecutor*>(source_.get())) {
+    const size_t count = stream->NextBatch(destination, max_rows);
+    if (stream->GetStatus() != Status::kSuccess) {
+      destination->Reset();
+      materialize_failed_ = true;
+      materialize_error_ = stream->GetStatus();
+      FailWith(materialize_error_);
+      return 0;
+    }
+    return count;
+  }
+  size_t emit_iter = 0;
   while (destination->Size() < max_rows && offset_ < rows_.size()) {
+    if ((emit_iter++ & 4095U) == 0) {
+      if (const Status ts = Transaction::CheckThreadStatementTimeout();
+          ts != Status::kSuccess) {
+        destination->Reset();
+        FailWith(ts);
+        return 0;
+      }
+    }
     destination->Append(std::move(rows_[offset_].first), rows_[offset_].second);
     ++offset_;
   }

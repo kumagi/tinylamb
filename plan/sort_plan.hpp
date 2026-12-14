@@ -103,6 +103,9 @@ class SortPlan : public PlanBase {
   SortPlan& operator=(SortPlan&&) = delete;
   ~SortPlan() override = default;
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kSort;
+  }
   Executor EmitExecutor(TransactionContext& ctx) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override;
   bool InstallParameterSlots(const std::vector<Value>& parameters,

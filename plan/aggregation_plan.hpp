@@ -131,6 +131,9 @@ class AggregationPlan : public PlanBase {
   AggregationPlan& operator=(AggregationPlan&&) = delete;
   ~AggregationPlan() override = default;
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kAggregation;
+  }
   [[nodiscard]] const Schema& GetSchema() const override;
   [[nodiscard]] Executor EmitExecutor(TransactionContext& ctx) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override;

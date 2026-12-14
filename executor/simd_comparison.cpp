@@ -1481,63 +1481,79 @@ inline uint64_t PackNeonMask4(uint64x2_t cmp0, uint64x2_t cmp1,
   return static_cast<uint64_t>(vaddvq_u32(vandq_u32(packed, weights)));
 }
 
-void EvaluateScalarInt64Neon(const int64_t* data, size_t count,
-                             BinaryOperation op, int64_t target,
-                             ValidityBitmap* out_mask) {
-  out_mask->Reset(count, false);
-  const int64x2_t target_vec = vdupq_n_s64(target);
-  const uint32x4_t weights = LoadNeonWeights();
-  const size_t vector_count = count & ~size_t{3};
+template <typename CmpFn>
+inline void RunNeonMaskLoop(size_t vector_count, ValidityBitmap* out_mask,
+                            uint32x4_t weights, CmpFn&& cmp4) {
   for (size_t base = 0; base < vector_count; base += 4) {
-    const int64x2_t v0 = vld1q_s64(data + base);
-    const int64x2_t v1 = vld1q_s64(data + base + 2);
-    uint64x2_t c0;
-    uint64x2_t c1;
-    switch (op) {
-      case BinaryOperation::kEquals:
-        c0 = vceqq_s64(v0, target_vec);
-        c1 = vceqq_s64(v1, target_vec);
-        break;
-      case BinaryOperation::kNotEquals:
-        c0 = vreinterpretq_u64_u32(
-            vmvnq_u32(vreinterpretq_u32_u64(vceqq_s64(v0, target_vec))));
-        c1 = vreinterpretq_u64_u32(
-            vmvnq_u32(vreinterpretq_u32_u64(vceqq_s64(v1, target_vec))));
-        break;
-      case BinaryOperation::kLessThan:
-        c0 = vcltq_s64(v0, target_vec);
-        c1 = vcltq_s64(v1, target_vec);
-        break;
-      case BinaryOperation::kLessThanEquals:
-        c0 = vcleq_s64(v0, target_vec);
-        c1 = vcleq_s64(v1, target_vec);
-        break;
-      case BinaryOperation::kGreaterThan:
-        c0 = vcgtq_s64(v0, target_vec);
-        c1 = vcgtq_s64(v1, target_vec);
-        break;
-      case BinaryOperation::kGreaterThanEquals:
-        c0 = vcgeq_s64(v0, target_vec);
-        c1 = vcgeq_s64(v1, target_vec);
-        break;
-      default:
-        return;
-    }
-    const uint64_t mask = PackNeonMask4(c0, c1, weights);
-    out_mask->Words()[base / 64] |= mask << (base % 64);
+    out_mask->Words()[base / 64] |= cmp4(base, weights) << (base % 64);
+  }
+}
+
+template <typename Cmp4Fn, typename TailScalarFn>
+inline void DispatchNeon6Compare(size_t count, BinaryOperation op,
+                                 ValidityBitmap* out_mask, uint32x4_t weights,
+                                 Cmp4Fn&& cmp4, TailScalarFn&& tail_cmp) {
+  const size_t vector_count = count & ~size_t{3};
+  if (!cmp4(vector_count)) {
+    return;
   }
   if (vector_count != count) {
     const size_t base = vector_count;
     const size_t remaining = count - vector_count;
     uint64_t word_mask = 0;
     for (size_t i = 0; i < remaining; ++i) {
-      word_mask |=
-          static_cast<uint64_t>(CompareInt64Scalar(data[base + i], op, target))
-          << i;
+      word_mask |= static_cast<uint64_t>(tail_cmp(base + i, op)) << i;
     }
     OrWordMask(out_mask, vector_count / 64, word_mask << (vector_count % 64),
                (vector_count % 64) + remaining);
   }
+}
+
+void EvaluateScalarInt64Neon(const int64_t* data, size_t count,
+                             BinaryOperation op, int64_t target,
+                             ValidityBitmap* out_mask) {
+  out_mask->Reset(count, false);
+  const int64x2_t target_vec = vdupq_n_s64(target);
+  const uint32x4_t weights = LoadNeonWeights();
+  const auto cmp4 = [&](size_t vector_count) -> bool {
+    auto run = [&](auto pred) {
+      RunNeonMaskLoop(
+          vector_count, out_mask, weights, [&](size_t base, uint32x4_t w) {
+            const int64x2_t v0 = vld1q_s64(data + base);
+            const int64x2_t v1 = vld1q_s64(data + base + 2);
+            return PackNeonMask4(pred(v0, target_vec), pred(v1, target_vec), w);
+          });
+    };
+    switch (op) {
+      case BinaryOperation::kEquals:
+        run([](int64x2_t a, int64x2_t b) { return vceqq_s64(a, b); });
+        return true;
+      case BinaryOperation::kNotEquals:
+        run([](int64x2_t a, int64x2_t b) {
+          return vreinterpretq_u64_u32(
+              vmvnq_u32(vreinterpretq_u32_u64(vceqq_s64(a, b))));
+        });
+        return true;
+      case BinaryOperation::kLessThan:
+        run([](int64x2_t a, int64x2_t b) { return vcltq_s64(a, b); });
+        return true;
+      case BinaryOperation::kLessThanEquals:
+        run([](int64x2_t a, int64x2_t b) { return vcleq_s64(a, b); });
+        return true;
+      case BinaryOperation::kGreaterThan:
+        run([](int64x2_t a, int64x2_t b) { return vcgtq_s64(a, b); });
+        return true;
+      case BinaryOperation::kGreaterThanEquals:
+        run([](int64x2_t a, int64x2_t b) { return vcgeq_s64(a, b); });
+        return true;
+      default:
+        return false;
+    }
+  };
+  DispatchNeon6Compare(count, op, out_mask, weights, cmp4,
+                       [&](size_t i, BinaryOperation cmp_op) {
+                         return CompareInt64Scalar(data[i], cmp_op, target);
+                       });
 }
 
 void EvaluateVectorInt64Neon(const int64_t* lhs, const int64_t* rhs,
@@ -1545,59 +1561,47 @@ void EvaluateVectorInt64Neon(const int64_t* lhs, const int64_t* rhs,
                              ValidityBitmap* out_mask) {
   out_mask->Reset(count, false);
   const uint32x4_t weights = LoadNeonWeights();
-  const size_t vector_count = count & ~size_t{3};
-  for (size_t base = 0; base < vector_count; base += 4) {
-    const int64x2_t l0 = vld1q_s64(lhs + base);
-    const int64x2_t l1 = vld1q_s64(lhs + base + 2);
-    const int64x2_t r0 = vld1q_s64(rhs + base);
-    const int64x2_t r1 = vld1q_s64(rhs + base + 2);
-    uint64x2_t c0;
-    uint64x2_t c1;
+  const auto cmp4 = [&](size_t vector_count) -> bool {
+    auto run = [&](auto pred) {
+      RunNeonMaskLoop(vector_count, out_mask, weights,
+                      [&](size_t base, uint32x4_t w) {
+                        const int64x2_t l0 = vld1q_s64(lhs + base);
+                        const int64x2_t l1 = vld1q_s64(lhs + base + 2);
+                        const int64x2_t r0 = vld1q_s64(rhs + base);
+                        const int64x2_t r1 = vld1q_s64(rhs + base + 2);
+                        return PackNeonMask4(pred(l0, r0), pred(l1, r1), w);
+                      });
+    };
     switch (op) {
       case BinaryOperation::kEquals:
-        c0 = vceqq_s64(l0, r0);
-        c1 = vceqq_s64(l1, r1);
-        break;
+        run([](int64x2_t a, int64x2_t b) { return vceqq_s64(a, b); });
+        return true;
       case BinaryOperation::kNotEquals:
-        c0 = vreinterpretq_u64_u32(
-            vmvnq_u32(vreinterpretq_u32_u64(vceqq_s64(l0, r0))));
-        c1 = vreinterpretq_u64_u32(
-            vmvnq_u32(vreinterpretq_u32_u64(vceqq_s64(l1, r1))));
-        break;
+        run([](int64x2_t a, int64x2_t b) {
+          return vreinterpretq_u64_u32(
+              vmvnq_u32(vreinterpretq_u32_u64(vceqq_s64(a, b))));
+        });
+        return true;
       case BinaryOperation::kLessThan:
-        c0 = vcltq_s64(l0, r0);
-        c1 = vcltq_s64(l1, r1);
-        break;
+        run([](int64x2_t a, int64x2_t b) { return vcltq_s64(a, b); });
+        return true;
       case BinaryOperation::kLessThanEquals:
-        c0 = vcleq_s64(l0, r0);
-        c1 = vcleq_s64(l1, r1);
-        break;
+        run([](int64x2_t a, int64x2_t b) { return vcleq_s64(a, b); });
+        return true;
       case BinaryOperation::kGreaterThan:
-        c0 = vcgtq_s64(l0, r0);
-        c1 = vcgtq_s64(l1, r1);
-        break;
+        run([](int64x2_t a, int64x2_t b) { return vcgtq_s64(a, b); });
+        return true;
       case BinaryOperation::kGreaterThanEquals:
-        c0 = vcgeq_s64(l0, r0);
-        c1 = vcgeq_s64(l1, r1);
-        break;
+        run([](int64x2_t a, int64x2_t b) { return vcgeq_s64(a, b); });
+        return true;
       default:
-        return;
+        return false;
     }
-    const uint64_t mask = PackNeonMask4(c0, c1, weights);
-    out_mask->Words()[base / 64] |= mask << (base % 64);
-  }
-  if (vector_count != count) {
-    const size_t base = vector_count;
-    const size_t remaining = count - vector_count;
-    uint64_t word_mask = 0;
-    for (size_t i = 0; i < remaining; ++i) {
-      word_mask |= static_cast<uint64_t>(
-                       CompareInt64Scalar(lhs[base + i], op, rhs[base + i]))
-                   << i;
-    }
-    OrWordMask(out_mask, vector_count / 64, word_mask << (vector_count % 64),
-               (vector_count % 64) + remaining);
-  }
+  };
+  DispatchNeon6Compare(count, op, out_mask, weights, cmp4,
+                       [&](size_t i, BinaryOperation cmp_op) {
+                         return CompareInt64Scalar(lhs[i], cmp_op, rhs[i]);
+                       });
 }
 
 void EvaluateScalarDoubleNeon(const double* data, size_t count,
@@ -1606,60 +1610,48 @@ void EvaluateScalarDoubleNeon(const double* data, size_t count,
   out_mask->Reset(count, false);
   const float64x2_t target_vec = vdupq_n_f64(target);
   const uint32x4_t weights = LoadNeonWeights();
-  const size_t vector_count = count & ~size_t{3};
-  for (size_t base = 0; base < vector_count; base += 4) {
-    const float64x2_t v0 = vld1q_f64(data + base);
-    const float64x2_t v1 = vld1q_f64(data + base + 2);
-    uint64x2_t c0;
-    uint64x2_t c1;
+  const auto cmp4 = [&](size_t vector_count) -> bool {
+    auto run = [&](auto pred) {
+      RunNeonMaskLoop(
+          vector_count, out_mask, weights, [&](size_t base, uint32x4_t w) {
+            const float64x2_t v0 = vld1q_f64(data + base);
+            const float64x2_t v1 = vld1q_f64(data + base + 2);
+            return PackNeonMask4(pred(v0, target_vec), pred(v1, target_vec), w);
+          });
+    };
     switch (op) {
       case BinaryOperation::kEquals:
-        c0 = vceqq_f64(v0, target_vec);
-        c1 = vceqq_f64(v1, target_vec);
-        break;
+        run([](float64x2_t a, float64x2_t b) { return vceqq_f64(a, b); });
+        return true;
       case BinaryOperation::kNotEquals:
         // Inverting the ordered-equal mask yields the *unordered* not-equal
-        // mask (true for NaN lanes), which is what the engine's
-        // TryEvaluateBinary and the scalar tail below both return.
-        c0 = vreinterpretq_u64_u32(
-            vmvnq_u32(vreinterpretq_u32_u64(vceqq_f64(v0, target_vec))));
-        c1 = vreinterpretq_u64_u32(
-            vmvnq_u32(vreinterpretq_u32_u64(vceqq_f64(v1, target_vec))));
-        break;
+        // mask (true for NaN lanes), which is what TryEvaluateBinary and the
+        // scalar tail below both return.
+        run([](float64x2_t a, float64x2_t b) {
+          return vreinterpretq_u64_u32(
+              vmvnq_u32(vreinterpretq_u32_u64(vceqq_f64(a, b))));
+        });
+        return true;
       case BinaryOperation::kLessThan:
-        c0 = vcltq_f64(v0, target_vec);
-        c1 = vcltq_f64(v1, target_vec);
-        break;
+        run([](float64x2_t a, float64x2_t b) { return vcltq_f64(a, b); });
+        return true;
       case BinaryOperation::kLessThanEquals:
-        c0 = vcleq_f64(v0, target_vec);
-        c1 = vcleq_f64(v1, target_vec);
-        break;
+        run([](float64x2_t a, float64x2_t b) { return vcleq_f64(a, b); });
+        return true;
       case BinaryOperation::kGreaterThan:
-        c0 = vcgtq_f64(v0, target_vec);
-        c1 = vcgtq_f64(v1, target_vec);
-        break;
+        run([](float64x2_t a, float64x2_t b) { return vcgtq_f64(a, b); });
+        return true;
       case BinaryOperation::kGreaterThanEquals:
-        c0 = vcgeq_f64(v0, target_vec);
-        c1 = vcgeq_f64(v1, target_vec);
-        break;
+        run([](float64x2_t a, float64x2_t b) { return vcgeq_f64(a, b); });
+        return true;
       default:
-        return;
+        return false;
     }
-    const uint64_t mask = PackNeonMask4(c0, c1, weights);
-    out_mask->Words()[base / 64] |= mask << (base % 64);
-  }
-  if (vector_count != count) {
-    const size_t base = vector_count;
-    const size_t remaining = count - vector_count;
-    uint64_t word_mask = 0;
-    for (size_t i = 0; i < remaining; ++i) {
-      word_mask |=
-          static_cast<uint64_t>(CompareDoubleScalar(data[base + i], op, target))
-          << i;
-    }
-    OrWordMask(out_mask, vector_count / 64, word_mask << (vector_count % 64),
-               (vector_count % 64) + remaining);
-  }
+  };
+  DispatchNeon6Compare(count, op, out_mask, weights, cmp4,
+                       [&](size_t i, BinaryOperation cmp_op) {
+                         return CompareDoubleScalar(data[i], cmp_op, target);
+                       });
 }
 
 void EvaluateVectorDoubleNeon(const double* lhs, const double* rhs,
@@ -1667,59 +1659,47 @@ void EvaluateVectorDoubleNeon(const double* lhs, const double* rhs,
                               ValidityBitmap* out_mask) {
   out_mask->Reset(count, false);
   const uint32x4_t weights = LoadNeonWeights();
-  const size_t vector_count = count & ~size_t{3};
-  for (size_t base = 0; base < vector_count; base += 4) {
-    const float64x2_t l0 = vld1q_f64(lhs + base);
-    const float64x2_t l1 = vld1q_f64(lhs + base + 2);
-    const float64x2_t r0 = vld1q_f64(rhs + base);
-    const float64x2_t r1 = vld1q_f64(rhs + base + 2);
-    uint64x2_t c0;
-    uint64x2_t c1;
+  const auto cmp4 = [&](size_t vector_count) -> bool {
+    auto run = [&](auto pred) {
+      RunNeonMaskLoop(vector_count, out_mask, weights,
+                      [&](size_t base, uint32x4_t w) {
+                        const float64x2_t l0 = vld1q_f64(lhs + base);
+                        const float64x2_t l1 = vld1q_f64(lhs + base + 2);
+                        const float64x2_t r0 = vld1q_f64(rhs + base);
+                        const float64x2_t r1 = vld1q_f64(rhs + base + 2);
+                        return PackNeonMask4(pred(l0, r0), pred(l1, r1), w);
+                      });
+    };
     switch (op) {
       case BinaryOperation::kEquals:
-        c0 = vceqq_f64(l0, r0);
-        c1 = vceqq_f64(l1, r1);
-        break;
+        run([](float64x2_t a, float64x2_t b) { return vceqq_f64(a, b); });
+        return true;
       case BinaryOperation::kNotEquals:
-        c0 = vreinterpretq_u64_u32(
-            vmvnq_u32(vreinterpretq_u32_u64(vceqq_f64(l0, r0))));
-        c1 = vreinterpretq_u64_u32(
-            vmvnq_u32(vreinterpretq_u32_u64(vceqq_f64(l1, r1))));
-        break;
+        run([](float64x2_t a, float64x2_t b) {
+          return vreinterpretq_u64_u32(
+              vmvnq_u32(vreinterpretq_u32_u64(vceqq_f64(a, b))));
+        });
+        return true;
       case BinaryOperation::kLessThan:
-        c0 = vcltq_f64(l0, r0);
-        c1 = vcltq_f64(l1, r1);
-        break;
+        run([](float64x2_t a, float64x2_t b) { return vcltq_f64(a, b); });
+        return true;
       case BinaryOperation::kLessThanEquals:
-        c0 = vcleq_f64(l0, r0);
-        c1 = vcleq_f64(l1, r1);
-        break;
+        run([](float64x2_t a, float64x2_t b) { return vcleq_f64(a, b); });
+        return true;
       case BinaryOperation::kGreaterThan:
-        c0 = vcgtq_f64(l0, r0);
-        c1 = vcgtq_f64(l1, r1);
-        break;
+        run([](float64x2_t a, float64x2_t b) { return vcgtq_f64(a, b); });
+        return true;
       case BinaryOperation::kGreaterThanEquals:
-        c0 = vcgeq_f64(l0, r0);
-        c1 = vcgeq_f64(l1, r1);
-        break;
+        run([](float64x2_t a, float64x2_t b) { return vcgeq_f64(a, b); });
+        return true;
       default:
-        return;
+        return false;
     }
-    const uint64_t mask = PackNeonMask4(c0, c1, weights);
-    out_mask->Words()[base / 64] |= mask << (base % 64);
-  }
-  if (vector_count != count) {
-    const size_t base = vector_count;
-    const size_t remaining = count - vector_count;
-    uint64_t word_mask = 0;
-    for (size_t i = 0; i < remaining; ++i) {
-      word_mask |= static_cast<uint64_t>(
-                       CompareDoubleScalar(lhs[base + i], op, rhs[base + i]))
-                   << i;
-    }
-    OrWordMask(out_mask, vector_count / 64, word_mask << (vector_count % 64),
-               (vector_count % 64) + remaining);
-  }
+  };
+  DispatchNeon6Compare(count, op, out_mask, weights, cmp4,
+                       [&](size_t i, BinaryOperation cmp_op) {
+                         return CompareDoubleScalar(lhs[i], cmp_op, rhs[i]);
+                       });
 }
 
 void EvaluateScalarStringNeon(const std::string_view* data, size_t count,

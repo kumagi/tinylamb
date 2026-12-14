@@ -11,6 +11,8 @@
 #include <utility>
 #include <vector>
 
+#include "common/hash.hpp"
+
 namespace tinylamb::relational_detail {
 
 // Open-addressing int64 -> T table.  Grouped builds create millions of
@@ -137,6 +139,10 @@ class FlatIntKeyMap {
     return nullptr;
   }
 
+  [[nodiscard]] T* FindMutable(int64_t key) {
+    return const_cast<T*>(static_cast<const FlatIntKeyMap*>(this)->Find(key));
+  }
+
   template <typename Fn>
   void ForEach(Fn&& fn) {
     // slots_.size() == Capacity() whenever the map has grown at least once;
@@ -216,11 +222,7 @@ class FlatIntKeyMap {
   [[nodiscard]] size_t Capacity() const { return mask_ + 1; }
   [[nodiscard]] static size_t SlotOfWithMask(int64_t key,
                                              size_t mask) noexcept {
-    auto x = static_cast<uint64_t>(key);
-    x += 0x9e3779b97f4a7c15ULL;
-    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-    return static_cast<size_t>(x ^ (x >> 31)) & mask;
+    return static_cast<size_t>(SplitMix64(static_cast<uint64_t>(key))) & mask;
   }
   [[nodiscard]] size_t SlotOf(int64_t key) const {
     return SlotOfWithMask(key, mask_);
@@ -688,11 +690,7 @@ class FlatIntSet {
   }
 
   [[nodiscard]] size_t SlotOf(int64_t key) const {
-    auto x = static_cast<uint64_t>(key);
-    x += 0x9e3779b97f4a7c15ULL;
-    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-    return static_cast<size_t>(x ^ (x >> 31)) & mask_;
+    return static_cast<size_t>(SplitMix64(static_cast<uint64_t>(key))) & mask_;
   }
 
   // The bounds start at sentinels so every Insert can use an atomic RMW (C++20

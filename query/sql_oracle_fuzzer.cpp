@@ -1161,14 +1161,12 @@ void OracleSession::RewardFlavour(int flavour, bool discovered_new_plan) {
 // Iteration: generate the trace, then replay it as the authoritative check.
 // ---------------------------------------------------------------------------
 
-std::string RunOracleIteration(std::mt19937& rng, bool verbose,
-                               OracleIterationStats* stats, OracleTrace* trace,
-                               OracleSession* session) {
-  Gen g(rng);
+void GenerateOracleTrace(std::mt19937& rng, bool is_fuzz_run, int flavour,
+                         OracleTrace* trace) {
   OracleTrace local;
   OracleTrace& t = (trace != nullptr) ? *trace : local;
-
-  const int flavour = session != nullptr ? session->SelectFlavour(3) : 0;
+  t = OracleTrace{};
+  Gen g(rng);
 
   // Unique table name per iteration: the compiled-plan cache is process
   // global and keyed by SQL text + schema epoch, so identical SQL against a
@@ -1512,7 +1510,6 @@ std::string RunOracleIteration(std::mt19937& rng, bool verbose,
   // set-operation flavour, so the derived spelling and the per-branch
   // spelling must agree (Bug-36 class: injecting the predicate into the
   // head operand only left UNION tails unfiltered).
-  const bool is_fuzz_run = (stats == nullptr && session == nullptr);
   if (!stab.empty() && g.Chance(35)) {
     static const std::array<const char*, 5> kSafeDsoOps = {
         "UNION ALL", "INTERSECT ALL", "INTERSECT DISTINCT", "EXCEPT ALL",
@@ -2546,6 +2543,47 @@ std::string RunOracleIteration(std::mt19937& rng, bool verbose,
     t.xmode_probes.assign(candidates.begin(),
                           candidates.begin() + static_cast<ptrdiff_t>(keep));
   }
+}
+
+std::string ReplayOrdinalOrderTrace(const OracleTrace& trace, bool verbose,
+                                    bool* skipped) {
+  if (trace.setup.empty() || !trace.setup[0].starts_with("CREATE TABLE")) {
+    return "malformed trace: no CREATE TABLE in setup";
+  }
+  ScopedDb sdb("sql_oracle_ordinal");
+  if (sdb.get() == nullptr) {
+    if (skipped != nullptr) {
+      *skipped = true;
+    }
+    return "replay skipped: could not create database (resource pressure)";
+  }
+  Database& db = *sdb;
+  TransactionContext setup_ctx = db.BeginContext();
+  std::string setup_err = RunSetup(db, setup_ctx, trace.setup, verbose);
+  if (!setup_err.empty()) {
+    return setup_err;
+  }
+  if (setup_ctx.txn_.PreCommit() != Status::kSuccess) {
+    return "ordinal order replay setup commit failed";
+  }
+  TransactionContext ctx = db.BeginContext();
+  std::string report;
+  if (!CheckExpected(db, ctx, trace.ordinal_order, trace.ordinal_order_expect,
+                     /*ordered=*/true, "ORDINAL_ORDER", &report, verbose) &&
+      report.empty()) {
+    report = "ordinal order probe skipped";
+  }
+  return report;
+}
+
+std::string RunOracleIteration(std::mt19937& rng, bool verbose,
+                               OracleIterationStats* stats, OracleTrace* trace,
+                               OracleSession* session) {
+  OracleTrace local;
+  OracleTrace& t = (trace != nullptr) ? *trace : local;
+  const int flavour = session != nullptr ? session->SelectFlavour(3) : 0;
+  const bool is_fuzz_run = (stats == nullptr && session == nullptr);
+  GenerateOracleTrace(rng, is_fuzz_run, flavour, &t);
 
   // Plan feedback: reward flavours that surface unseen plan shapes.
   if (session != nullptr) {

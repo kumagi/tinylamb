@@ -6,14 +6,17 @@ concrete `EmitExecutor` bodies live in `executor/relational_factory.cpp`
 
 ## Key files
 
-- `plan.hpp` (`PlanBase`: `EmitExecutor/ScanSource/GetStats/GetSchema/
-  AccessRowCount/EmitRowCount/IsOrderedBy/OrderIsMeasured/EnforcesLimit/Dump`
-  and parameter-slot / distinct / collation / EXPLAIN metadata) + one
-  `*_plan.{hpp,cpp}` per operator (full/index/index-only/bitmap/minmax scan,
-  projection, selection, product, merge-join, sort, topn, limit, aggregation,
-  distinct, set-op, values, unnest, apply, recursive-cte, …) +
-  `relational_plan.hpp` (`RelationalPlan{SelectStatement + output_schema}` —
-  the un-lowered physical shape chosen through the memo).
+- `plan.hpp` (`PlanBase`: `NodeKind` (`enum class PlanKind : uint8_t`),
+  `EmitExecutor/ScanSource/GetStats/GetSchema/AccessRowCount/EmitRowCount/
+  IsOrderedBy/OrderIsMeasured/EnforcesLimit/Dump` and parameter-slot /
+  distinct / collation / EXPLAIN metadata) + one `*_plan.{hpp,cpp}` per operator
+  (full/index/index-only/bitmap/minmax/multi-index-covering scan, projection,
+  selection, product, merge-join, sort, topn, limit, aggregation, distinct,
+  set-op, values, unnest, apply, recursive-cte, …) + `relational_plan.hpp`
+  (`RelationalPlan{SelectStatement + output_schema}` — the un-lowered physical
+  shape chosen through the memo). Every `PlanBase` subclass overrides
+  `NodeKind()` so callers (`pipeline_lowering`, `rpt_transfer_pass`) dispatch
+  via `PlanKind` without RTTI `dynamic_cast`s.
 - `full_scan_plan.{hpp,cpp}` — `FullScanPlan` plus the **clustered index
   order** claim: `ClusteredOrderColumn(table, stats)` returns the single column
   whose stored ascending order a plain scan can *prove* (unique single-column
@@ -29,12 +32,16 @@ concrete `EmitExecutor` bodies live in `executor/relational_factory.cpp`
   discount (projection/selection/limit forward it).
 - `collation_property` contract: `SortKey`/`TopNKey` carry the collation
   their expression resolves to (`expression/collation.hpp`) and override
-  `PlanBase::OrderCollation()`; `PhysicalProperties::collation` (empty = the
-  engine default, i.e. binary) travels in `Key()` and EXPLAIN, and
-  `SatisfiesOrderingCollation(plan, required)` decides whether a delivered
-  order may serve a requirement — a case-insensitive order is *not* a binary
-  order, so `ORDER BY x COLLATE 'und:ci'` never folds into a scan/index order.
-  The row-shaping wrappers (projection/selection/limit) forward the claim.
+  `PlanBase::OrderCollation()` (`MergeJoinPlan` propagates `OrderCollation()`
+  and `MergeJoinAlternative` assigns per-key `SortKey::collation`);
+  `PhysicalProperties::collation` (empty = the engine default, i.e. binary)
+  travels in `Key()` and EXPLAIN, and `SatisfiesOrderingCollation(plan,
+  required)` decides whether a delivered order may serve a requirement — a
+  case-insensitive order is *not* a binary order, so `ORDER BY x COLLATE
+  'und:ci'` never folds into a scan/index order. The row-shaping wrappers
+  (projection/selection/limit) forward the claim. Dead `PhysicalProperties`
+  fields (`distribution`, `partition_by`, `bloom_filter_keys`, `is_unique`,
+  `join_multiplicity`) have been removed from both the struct and `Key()`.
   Test: `./build/collation_property_test`.
 - `sort_plan.{hpp,cpp}` — one logical ORDER BY, two memory shapes:
   `BufferedSortPlan` (in memory) and `ExternalMergeSortPlan` (sorted runs +
@@ -86,7 +93,24 @@ concrete `EmitExecutor` bodies live in `executor/relational_factory.cpp`
   SearchEngine/PhysicalProperties/ImplementationRule/BestPlan`. Groups are
   keyed by relation-set + tag; each `Group` owns its scan filter so
   alternatives stay semantically identical; expression cap 4096 degrades
-  gracefully (`Degraded`).
+  gracefully (`Degraded`). `Memo::CutConnected(left_mask, within_mask)` rejects
+  hyperedges spanning outside `within_mask` (`(mask & ~within_mask) == 0`);
+  `cascades.cpp` and `cascades_predicate_rules.cpp` support `ValueType::kBytes`
+  constant/predicate rules and propagate errors cleanly via `StatusOr` (no
+  `CHECK_MSG` abort). `PlanAlternative::child_cost_override` +
+  `BestPlan::children_cost` allow `IndexJoin`, `LateMaterializationJoin`, and
+  `Limit(Sort->TopN)` to price local work without double-counting child costs.
+- `product_plan.{hpp,cpp}` — `ProductPlan::HasExplicitBuildSide()` and
+  `ProductPlan::BuildLeft()` are the single source of truth for HashJoin
+  build-side orientation shared across `ProductPlan`, `implementation_rules.cpp`,
+  `rpt_transfer_pass.cpp`, and `pipeline_lowering.cpp`. HashJoin hybrid spill
+  thresholding uses `QueryMemoryBudget::Global().Limit()` and
+  `RuleContext::operator_memory_budget_bytes` (`ShouldUseHybridHashJoinForPlan`),
+  avoiding non-deterministic `Used()` heuristics while retaining only the
+  `HashJoinMode` enum from `executor/hash_join_mode.hpp`.
+- `rpt_transfer_pass.{hpp,cpp}` — RPT semi-join transfer pass dispatches over
+  `PlanBase::NodeKind()` across all 35 `PlanKind`s, guards `Interval` /
+  `Collation` / `TextDomain` compatibility, and uses `ProductPlan::BuildLeft()`.
 - `window_plan.{hpp,cpp}` — one kWindow node, two memory shapes.
   `WindowMemoryPolicy{memory_budget_bytes, spill_partition_count}` is the only
   per-shape logical information: `WindowRowCapacity` turns the budget into a row
@@ -163,11 +187,11 @@ lowers the chosen `Plan` via `executor/pipeline_lowering.hpp` (or
 
 Remaining allowlisted edges: `plan/* -> query/query_data.hpp` (same CMake
 target), `plan/{product_plan,implementation_rules}.cpp ->
-executor/hash_join_mode.hpp` (cost-estimation helper location debt, V4),
-`plan/implementation_rules.cpp -> executor/detail/scan_filter.hpp` is a legal
-downward plan-to-relational dependency, not an allowlisted violation.
-`JoinKind` itself lives in `common/join_kind.hpp`; `executor/join_kind.hpp`
-is a compat include.
+executor/hash_join_mode.hpp` (`HashJoinMode` enum), and `plan/* ->
+query/statement.hpp`; `plan/implementation_rules.cpp ->
+executor/detail/scan_filter.hpp` is a legal downward plan-to-relational
+dependency, not an allowlisted violation. `JoinKind` lives in
+`common/join_kind.hpp` (`executor/join_kind.hpp` is a compat include).
 
 Test: `./build/plan_test`, `optimizer_test` (`optimizer_test_part*.cpp`),
 `cascades_test` (`cascades_test_part*.cpp`),

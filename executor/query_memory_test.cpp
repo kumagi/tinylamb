@@ -13,7 +13,6 @@
 #include <string>
 #include <utility>
 
-#include "executor/detail/charged_vector.hpp"
 #include "executor/detail/relation.hpp"
 #include "gtest/gtest.h"
 #include "type/row.hpp"
@@ -26,25 +25,6 @@ class QueryMemoryTest : public ::testing::Test {
   void TearDown() override { QueryMemoryBudget::Global().ResetForTest(0); }
 };
 
-TEST_F(QueryMemoryTest, ChargedVectorReservesPeakAndRefunds) {
-  auto& budget = QueryMemoryBudget::Global();
-  budget.ResetForTest(100, /*isolate_from_process=*/true);
-  {
-    QueryMemoryCharge charge;
-    std::vector<uint64_t> values;
-    ASSERT_TRUE(relational_detail::ReserveChargedVector(values, charge, 5));
-    values.push_back(42);
-    EXPECT_EQ(budget.Used(), 40U);
-    // The old 40 bytes and the new 48 bytes exceed the 80-byte soft limit.
-    EXPECT_FALSE(relational_detail::ReserveChargedVector(values, charge, 6));
-    EXPECT_EQ(values[0], 42U);
-    EXPECT_EQ(budget.Used(), 40U);
-    values.clear();
-    EXPECT_EQ(budget.Used(), 40U);
-  }
-  EXPECT_EQ(budget.Used(), 0U);
-}
-
 TEST_F(QueryMemoryTest, QueryMemoryBudget_ReserveAndRelease_TracksUsage) {
   QueryMemoryBudget& budget = QueryMemoryBudget::Global();
   budget.ResetForTest(1000);
@@ -52,7 +32,7 @@ TEST_F(QueryMemoryTest, QueryMemoryBudget_ReserveAndRelease_TracksUsage) {
   EXPECT_EQ(budget.Limit(), 1000U);
   EXPECT_EQ(budget.Used(), 0U);
   EXPECT_TRUE(budget.CanReserve(100));
-  budget.ReserveForced(100);
+  EXPECT_TRUE(budget.TryReserve(100));
   EXPECT_EQ(budget.Used(), 100U);
   EXPECT_EQ(budget.Remaining(), 900U);
   budget.Release(40);
@@ -67,7 +47,7 @@ TEST_F(QueryMemoryTest, CanReserve_PastSoftLimit_RejectsReservation) {
   EXPECT_TRUE(budget.CanReserve(700));
   EXPECT_TRUE(budget.CanReserve(800));
   EXPECT_FALSE(budget.CanReserve(801));
-  budget.ReserveForced(800);
+  EXPECT_TRUE(budget.TryReserve(800));
   EXPECT_FALSE(budget.CanReserve(1));
   budget.ResetForTest(0);
   EXPECT_TRUE(budget.Unlimited());
@@ -138,42 +118,42 @@ TEST_F(QueryMemoryTest, Remaining_WhenUnlimited_ReturnsMaxSize) {
   EXPECT_TRUE(budget.Unlimited());
   EXPECT_EQ(budget.Remaining(), static_cast<size_t>(-1));
   EXPECT_TRUE(budget.CanReserve(1 << 20));
-  budget.ReserveForced(100);
+  EXPECT_TRUE(budget.TryReserve(100));
   EXPECT_TRUE(budget.Unlimited());
   EXPECT_EQ(budget.Used(), 100U);
   EXPECT_EQ(budget.Remaining(), static_cast<size_t>(-1));
 }
 
-TEST_F(QueryMemoryTest, Remaining_WhenExceedingLimit_ClampsAtZero) {
+TEST_F(QueryMemoryTest, Remaining_WhenReachingSoftLimit_RejectsOverflow) {
   QueryMemoryBudget& budget = QueryMemoryBudget::Global();
   budget.ResetForTest(100);
   EXPECT_EQ(budget.Remaining(), 100U);
-  budget.ReserveForced(100);
-  EXPECT_EQ(budget.Remaining(), 0U);
-  budget.ReserveForced(50);
-  EXPECT_EQ(budget.Used(), 150U);
-  EXPECT_EQ(budget.Remaining(), 0U);
+  EXPECT_TRUE(budget.TryReserve(80));
+  EXPECT_EQ(budget.Remaining(), 20U);
+  EXPECT_FALSE(budget.TryReserve(1));
+  EXPECT_EQ(budget.Used(), 80U);
+  EXPECT_EQ(budget.Remaining(), 20U);
 }
 
 TEST_F(QueryMemoryTest, CanReserve_AtBoundaries_ReturnsExpectedBoolean) {
   QueryMemoryBudget& budget = QueryMemoryBudget::Global();
   budget.ResetForTest(1000);
   EXPECT_TRUE(budget.CanReserve(0));
-  budget.ReserveForced(799);
+  EXPECT_TRUE(budget.TryReserve(799));
   EXPECT_TRUE(budget.CanReserve(1));
   EXPECT_FALSE(budget.CanReserve(2));
-  budget.ReserveForced(1);
+  EXPECT_TRUE(budget.TryReserve(1));
   EXPECT_FALSE(budget.CanReserve(1));
   EXPECT_TRUE(budget.CanReserve(0));  // bytes==0 is always allowed
 }
 
 TEST_F(QueryMemoryTest,
-       ReserveForcedAndRelease_VariousAmounts_ClampsUsageCorrectly) {
+       TryReserveAndRelease_VariousAmounts_ClampsUsageCorrectly) {
   QueryMemoryBudget& budget = QueryMemoryBudget::Global();
   budget.ResetForTest(1000);
-  budget.ReserveForced(0);
+  EXPECT_TRUE(budget.TryReserve(0));
   EXPECT_EQ(budget.Used(), 0U);
-  budget.ReserveForced(250);
+  EXPECT_TRUE(budget.TryReserve(250));
   budget.Release(0);
   EXPECT_EQ(budget.Used(), 250U);
   budget.Release(100);
@@ -201,10 +181,10 @@ TEST_F(QueryMemoryTest, QueryMemoryCharge_RaiiScope_AcquiresAndReleasesMemory) {
     QueryMemoryCharge charge(100);
     EXPECT_EQ(charge.Bytes(), 100U);
     EXPECT_EQ(budget.Used(), 100U);
-    charge.Add(50);
+    EXPECT_TRUE(charge.TryAdd(50));
     EXPECT_EQ(charge.Bytes(), 150U);
     EXPECT_EQ(budget.Used(), 150U);
-    charge.Add(0);
+    EXPECT_TRUE(charge.TryAdd(0));
     EXPECT_EQ(charge.Bytes(), 150U);
   }
   EXPECT_EQ(budget.Used(), 0U);
@@ -242,7 +222,7 @@ TEST_F(QueryMemoryTest, QueryMemoryCharge_AddAndTryAddDoNotWrap) {
   EXPECT_FALSE(charge.TryAdd(2));
   EXPECT_EQ(charge.Bytes(), kMax - 1);
   EXPECT_EQ(budget.Used(), kMax - 1);
-  charge.Add(2);
+  EXPECT_TRUE(charge.TryAdd(1));
   EXPECT_EQ(charge.Bytes(), kMax);
   EXPECT_EQ(budget.Used(), kMax);
   EXPECT_FALSE(charge.TryAdd(1));
@@ -319,7 +299,7 @@ TEST_F(
   // usage cleanly.
   budget.ResetForTest(4096, /*isolate_from_process=*/true);
   EXPECT_EQ(proc.QueryUsed(), 0U);
-  budget.ReserveForced(1024);
+  EXPECT_TRUE(budget.TryReserve(1024));
   EXPECT_EQ(budget.Used(), 1024U);
   EXPECT_EQ(proc.QueryUsed(), 0U);
 

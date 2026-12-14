@@ -20,11 +20,13 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/hash.hpp"
 #include "common/log_message.hpp"
 #include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
@@ -59,18 +61,6 @@
 namespace tinylamb::relational_detail {
 
 namespace {
-
-inline void NeumaierAdd(double& sum, double& comp, double value) noexcept {
-  const double next = sum + value;
-  if (std::isfinite(next)) {
-    if (std::fabs(sum) >= std::fabs(value)) {
-      comp += (sum - next) + value;
-    } else {
-      comp += (value - next) + sum;
-    }
-  }
-  sum = next;
-}
 
 uint64_t ParsePaxJitMinRowsEnv(uint64_t fallback = 4096) {
   const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_PAX_JIT_MIN_ROWS");
@@ -1187,7 +1177,7 @@ inline bool CollectDirectAggBindings(
     }
     DirectAggBinding b;
     b.kind = kind;
-    if (kind == SlimAggKind::kCount && IsCountStar(*input.aggregate)) {
+    if (kind == SlimAggKind::kCount && IsCountStarAggregate(*input.aggregate)) {
       b.is_count_star = true;
       out_bindings->push_back(b);
       continue;
@@ -1548,10 +1538,8 @@ inline Value FinishDirectState(SlimAggKind kind, int64_t cnt, int64_t itot,
 }
 
 inline uint64_t MixScalarHash64(uint64_t z) noexcept {
-  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-  z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-  z ^= z >> 31;
-  return z == 0 ? 1ULL : z;
+  const uint64_t h = SplitMix64Finalizer(z);
+  return h == 0 ? 1ULL : h;
 }
 
 inline uint64_t MixStringHash64(std::string_view sv) noexcept {
@@ -1784,7 +1772,7 @@ StatusOr<std::optional<Relation>> TryRunParallelScalarCountDistinct(
   constexpr size_t kShards = 64;
   constexpr size_t kShardMask = kShards - 1;
 
-  std::atomic<bool> budget_exceeded{false};
+  alignas(64) std::atomic<bool> budget_exceeded{false};
   std::vector<QueryMemoryCharge> worker_charges(workers_used);
   std::vector<size_t> worker_scanned(workers_used, 0);
   std::vector<size_t> worker_matching(workers_used, 0);
@@ -1940,7 +1928,7 @@ StatusOr<std::optional<Relation>> TryRunParallelScalarCountDistinct(
 
     const auto merge_begin = std::chrono::steady_clock::now();
     std::array<size_t, kShards> shard_distinct{};
-    std::atomic<size_t> next_shard{0};
+    alignas(64) std::atomic<size_t> next_shard{0};
     RETURN_IF_FAIL(RunParallelTasks(workers_used, [&](size_t w) {
       std::vector<StrSlice> table;
       size_t charged_table_cap = 0;
@@ -1960,11 +1948,8 @@ StatusOr<std::optional<Relation>> TryRunParallelScalarCountDistinct(
           shard_distinct[s] = 0;
           continue;
         }
-        size_t cap = 16;
-        const size_t min_cap = total_in_shard * 2;
-        while (cap < min_cap) {
-          cap *= 2;
-        }
+        const size_t cap =
+            std::bit_ceil(std::max<size_t>(16, total_in_shard * 2));
         if (cap > charged_table_cap) {
           if (!worker_charges[w].TryAdd((cap - charged_table_cap) *
                                         sizeof(StrSlice))) {
@@ -2169,7 +2154,7 @@ StatusOr<std::optional<Relation>> TryRunParallelScalarCountDistinct(
 
   const auto merge_begin = std::chrono::steady_clock::now();
   std::array<size_t, kShards> shard_distinct{};
-  std::atomic<size_t> next_shard{0};
+  alignas(64) std::atomic<size_t> next_shard{0};
   RETURN_IF_FAIL(RunParallelTasks(workers_used, [&](size_t w) {
     FlatIntKeyMap<uint8_t> dmap;
     size_t charged_cap = 0;
@@ -3053,7 +3038,7 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
   // Compressed-domain PaxChunk LLVM ORC JIT fast path for single-table scalar
   // DOUBLE / COUNT(*) aggregates (e.g. TPC-H Q6, Q14-style revenue scans).
   if (PaxCompressedJit::IsAvailable() &&
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PAX_JIT") == nullptr &&
+      !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_PAX_JIT") &&
       plan.aggregates.size() == 1 && plan.filter_disjunctions.empty() &&
       plan.null_filters.empty() && !plan.aggregates[0].aggregate->Distinct()) {
     const uint64_t min_rows = ParsePaxJitMinRowsEnv();
@@ -3232,7 +3217,8 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
       const SlimAggKind sk = plan.slim_kinds[0];
       const auto& ainput = plan.aggregates[0];
       if (ok) {
-        if (sk == SlimAggKind::kCount && IsCountStar(*ainput.aggregate)) {
+        if (sk == SlimAggKind::kCount &&
+            IsCountStarAggregate(*ainput.aggregate)) {
           agg_spec.shape = PaxDoubleAggShape::kCountStar;
         } else if ((sk == SlimAggKind::kSumDouble ||
                     sk == SlimAggKind::kAvgDouble) &&
@@ -4261,16 +4247,22 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
     count_tail_order = true;
     count_tail_agg_idx = plan.order_items[0].index;
   }
+  const bool single_key_order =
+      nkeys == 1 && plan.order_items.size() == 1 &&
+      plan.order_ascending.size() == 1 && plan.order_nulls_first.size() == 1 &&
+      !plan.order_items[0].constant && plan.order_items[0].is_key &&
+      !plan.order_items[0].dependent_key &&
+      plan.order_items[0].post_agg == nullptr && plan.order_items[0].index == 0;
   if (stream_runtime_filter != nullptr ||
       stream_prebuilt_membership != nullptr ||
       (!plan.filter_programs.empty() && !plan.only_null_filter_programs) ||
       stmt.GroupBy().empty() || stmt.IsGroupAll() ||
       (nkeys != 1 && nkeys != 2) ||
-      (nkeys == 2 && (::tinylamb::platform::GetEnv(
-                          "TINYLAMB_DISABLE_TWO_KEY_DIRECT_AGG") != nullptr ||
+      (nkeys == 2 && (::tinylamb::platform::EnvTruthy(
+                          "TINYLAMB_DISABLE_TWO_KEY_DIRECT_AGG") ||
                       having_expr != nullptr)) ||
       stmt.HasLimit() || stmt.Distinct() || stmt.WithTies() ||
-      (!plan.order_items.empty() && !count_tail_order) ||
+      (!plan.order_items.empty() && !count_tail_order && !single_key_order) ||
       !plan.dependent_key_programs.empty() || !plan.inlist_compares.empty() ||
       !plan.slim || plan.aggregates.empty() || plan.aggregates.size() > 4) {
     return std::optional<Relation>{};
@@ -4387,8 +4379,9 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
   // null_filters, no disjunctions, no min/max, no non-constant/double compares,
   // and at most 1 aggregate exist.
   bool needs_this_path =
-      nkeys == 2 || key_nullable0 || !plan.filter_programs.empty() ||
-      !plan.filter_disjunctions.empty() || bindings.size() > 1 ||
+      nkeys == 2 || key_nullable0 || single_key_order ||
+      !plan.filter_programs.empty() || !plan.filter_disjunctions.empty() ||
+      bindings.size() > 1 ||
       (having_expr != nullptr && positional_having.empty()) || span0 > 65536U ||
       (store.total_rows >= 65536 && worker_count > 1 &&
        std::ranges::any_of(plan.slim_kinds, [](SlimAggKind k) {
@@ -4444,71 +4437,54 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
         (bindings[0].col_type == ValueType::kInt64 ||
          bindings[0].col_type == ValueType::kDouble)));
 
-  struct alignas(16) DirectCompactEpochSlot {
-    uint32_t stamp{0};
-    uint32_t count{0};
-    double sum{0.0};
-  };
-  struct DirectCompactEpochBuffer {
-    std::vector<DirectCompactEpochSlot> slots;
-    uint32_t epoch{0};
-  };
-  constexpr size_t kMaxDirectEpochCached = 64;
-  constexpr size_t kMaxDirectEpochPoolBytes = size_t{64} << 20;
-  struct DirectEpochBufferPool {
-    std::mutex mu;
-    std::vector<std::unique_ptr<DirectCompactEpochBuffer>> buffers;
-    ProcessMemoryCharge charge{MemoryPoolKind::kColumnar};
-    ScopedReclaimHook reclaim_hook;
-
-    static size_t BufferBytes(const DirectCompactEpochBuffer& buf) noexcept {
-      return buf.slots.capacity() * sizeof(DirectCompactEpochSlot);
-    }
-
-    DirectEpochBufferPool()
-        : reclaim_hook(ReclaimStage::kColumnar,
-                       [this](size_t target_bytes) -> size_t {
-                         std::unique_lock<std::mutex> lk(mu, std::try_to_lock);
-                         if (!lk.owns_lock() || buffers.empty()) {
-                           return 0;
-                         }
-                         size_t freed = 0;
-                         while (!buffers.empty() &&
-                                (target_bytes == 0 || freed < target_bytes)) {
-                           const size_t b = BufferBytes(*buffers.back());
-                           buffers.pop_back();
-                           if (b > 0) {
-                             charge.Release(std::min(b, charge.Bytes()));
-                             freed += b;
-                           }
-                         }
-                         if (buffers.empty()) {
-                           charge.ReleaseAll();
-                         }
-                         return freed;
-                       }) {}
-  };
-  static auto* const direct_epoch_pool = new DirectEpochBufferPool();
+  auto& epoch_pool = SharedCompactEpochPool<CompactEpochSlot>();
 
   const bool use_compensated_double = workers_used > 1;
   struct alignas(64) BoundedWorkerState {
+    QueryMemoryCharge charge;
     std::vector<uint8_t> present;
     std::array<std::vector<int64_t>, 4> counts;
     std::array<std::vector<int64_t>, 4> int_totals;
     std::array<std::vector<double>, 4> double_totals;
     std::array<std::vector<double>, 4> double_comps;
     std::array<std::vector<uint8_t>, 4> flags;
-    std::unique_ptr<DirectCompactEpochBuffer> epoch_buf;
+    std::unique_ptr<CompactEpochBuffer<CompactEpochSlot>> epoch_buf;
     bool epoch_active{false};
     size_t scanned_rows{0};
     size_t matching_rows{0};
     size_t updates{0};
     Status err{Status::kSuccess};
 
-    void EnsureAllocated(size_t s, const std::vector<DirectAggBinding>& bs,
-                         bool compensated_double = false) {
+    [[nodiscard]] bool EnsureAllocated(size_t s,
+                                       const std::vector<DirectAggBinding>& bs,
+                                       bool compensated_double = false) {
       if (!present.empty()) {
-        return;
+        return true;
+      }
+      size_t bytes = s;
+      for (size_t a = 0; a < bs.size(); ++a) {
+        bytes += s * sizeof(int64_t);
+        const SlimAggKind k = bs[a].kind;
+        if (k == SlimAggKind::kSumInt64 || k == SlimAggKind::kMinInt64 ||
+            k == SlimAggKind::kMaxInt64 || k == SlimAggKind::kMinDate ||
+            k == SlimAggKind::kMaxDate) {
+          bytes += s * sizeof(int64_t);
+        }
+        if (k == SlimAggKind::kSumDouble || k == SlimAggKind::kAvgDouble ||
+            k == SlimAggKind::kMinDouble || k == SlimAggKind::kMaxDouble) {
+          bytes += s * sizeof(double);
+        }
+        if (compensated_double &&
+            (k == SlimAggKind::kSumDouble || k == SlimAggKind::kAvgDouble)) {
+          bytes += s * sizeof(double);
+        }
+        if (k == SlimAggKind::kSumDouble || k == SlimAggKind::kMinDouble ||
+            k == SlimAggKind::kMaxDouble) {
+          bytes += s;
+        }
+      }
+      if (!charge.TryAdd(bytes)) {
+        return false;
       }
       present.assign(s, 0);
       for (size_t a = 0; a < bs.size(); ++a) {
@@ -4532,64 +4508,23 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
           flags[a].assign(s, 0);
         }
       }
+      return true;
     }
   };
   std::vector<BoundedWorkerState> states(workers_used);
-  struct DirectEpochPoolReturnGuard {
-    explicit DirectEpochPoolReturnGuard(std::vector<BoundedWorkerState>* st)
-        : states_ptr(st) {}
-    DirectEpochPoolReturnGuard(const DirectEpochPoolReturnGuard&) = delete;
-    DirectEpochPoolReturnGuard& operator=(const DirectEpochPoolReturnGuard&) =
-        delete;
-    DirectEpochPoolReturnGuard(DirectEpochPoolReturnGuard&&) = delete;
-    DirectEpochPoolReturnGuard& operator=(DirectEpochPoolReturnGuard&&) =
-        delete;
-    std::vector<BoundedWorkerState>* states_ptr{nullptr};
-    ~DirectEpochPoolReturnGuard() {
-      if (states_ptr == nullptr) {
-        return;
-      }
-      std::scoped_lock lock(direct_epoch_pool->mu);
-      for (auto& st : *states_ptr) {
-        if (!st.epoch_buf ||
-            direct_epoch_pool->buffers.size() >= kMaxDirectEpochCached) {
-          continue;
-        }
-        const size_t b = DirectEpochBufferPool::BufferBytes(*st.epoch_buf);
-        if (direct_epoch_pool->charge.Bytes() + b > kMaxDirectEpochPoolBytes) {
-          continue;
-        }
-        if (b == 0 || direct_epoch_pool->charge.TryAdd(b)) {
-          direct_epoch_pool->buffers.push_back(std::move(st.epoch_buf));
-        }
-      }
-    }
-  } direct_epoch_guard{use_compact_epoch ? &states : nullptr};
+  EpochPoolReturnGuard<BoundedWorkerState, CompactEpochSlot> direct_epoch_guard{
+      use_compact_epoch ? &states : nullptr, &epoch_pool};
   if (use_compact_epoch) {
-    std::scoped_lock lock(direct_epoch_pool->mu);
     for (size_t w = 0; w < workers_used; ++w) {
-      if (!direct_epoch_pool->buffers.empty()) {
-        std::unique_ptr<DirectCompactEpochBuffer> buf =
-            std::move(direct_epoch_pool->buffers.back());
-        direct_epoch_pool->buffers.pop_back();
-        const size_t b = DirectEpochBufferPool::BufferBytes(*buf);
-        if (b > 0) {
-          direct_epoch_pool->charge.Release(
-              std::min(b, direct_epoch_pool->charge.Bytes()));
-        }
-        if (direct_epoch_pool->buffers.empty()) {
-          direct_epoch_pool->charge.ReleaseAll();
-        }
-        states[w].epoch_buf = std::move(buf);
-      } else {
-        states[w].epoch_buf = std::make_unique<DirectCompactEpochBuffer>();
-      }
+      states[w].epoch_buf = epoch_pool.Acquire();
     }
   }
 
   const size_t bounded_morsel_blks =
       std::clamp<size_t>(nblocks / std::max<size_t>(1, workers_used * 8), 1, 4);
   alignas(64) std::atomic<size_t> next_bounded_blk{0};
+  alignas(64) std::atomic<bool> budget_fallback{false};
+  const size_t epoch_bytes_per_worker = total_slots * sizeof(CompactEpochSlot);
 
   RETURN_IF_FAIL(RunParallelTasks(workers_used, [&](size_t w) {
     BoundedWorkerState& st = states[w];
@@ -4599,6 +4534,9 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
     std::vector<uint32_t> row_gidx;
 
     for (;;) {
+      if (budget_fallback.load(std::memory_order_relaxed)) {
+        break;
+      }
       const size_t blk_begin = next_bounded_blk.fetch_add(
           bounded_morsel_blks, std::memory_order_relaxed);
       if (blk_begin >= nblocks) {
@@ -4620,13 +4558,11 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
         }
         if (use_compact_epoch) {
           if (!st.epoch_active) {
-            DirectCompactEpochBuffer& eb = *st.epoch_buf;
-            if (eb.slots.size() < total_slots ||
-                eb.epoch == std::numeric_limits<uint32_t>::max()) {
-              eb.slots.assign(total_slots, DirectCompactEpochSlot{});
-              eb.epoch = 1;
-            } else {
-              ++eb.epoch;
+            if (!ActivateChargedEpochBuffer(*st.epoch_buf, total_slots,
+                                            epoch_bytes_per_worker,
+                                            st.charge)) {
+              budget_fallback.store(true, std::memory_order_relaxed);
+              return;
             }
             st.epoch_active = true;
           }
@@ -4636,44 +4572,34 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
           const DirectBlockCol& kcol1 = ws.cols[key_full1];
           const int64_t* __restrict__ keys0 = kcol0.cells;
           const int64_t* __restrict__ keys1 = kcol1.cells;
-          DirectCompactEpochSlot* __restrict__ eslots =
-              st.epoch_buf->slots.data();
+          CompactEpochSlot* __restrict__ eslots = st.epoch_buf->slots.data();
           const uint32_t ep = st.epoch_buf->epoch;
           if (bindings[0].is_count_star) {
             if (!kcol0.has_null && !kcol1.has_null) {
-              if (all_pass) {
-                for (uint32_t r = 0; r < m; ++r) {
-                  const size_t gi =
-                      ((static_cast<size_t>(static_cast<uint64_t>(keys0[r]) -
-                                            static_cast<uint64_t>(key_min0)) *
-                        s1) +
-                       static_cast<size_t>(static_cast<uint64_t>(keys1[r]) -
-                                           static_cast<uint64_t>(key_min1)));
-                  DirectCompactEpochSlot& slot = eslots[gi];
-                  if (slot.stamp != ep) {
-                    slot.stamp = ep;
-                    slot.count = 1;
-                  } else {
-                    ++slot.count;
-                  }
-                }
-              } else {
+              const auto fill_count_dense = [&](auto is_all_pass) {
+                constexpr bool kAllPass = decltype(is_all_pass)::value;
                 for (uint32_t idx = 0; idx < m; ++idx) {
-                  const uint32_t r = sel_ptr[idx];
+                  const uint32_t r = kAllPass ? idx : sel_ptr[idx];
                   const size_t gi =
                       ((static_cast<size_t>(static_cast<uint64_t>(keys0[r]) -
                                             static_cast<uint64_t>(key_min0)) *
                         s1) +
                        static_cast<size_t>(static_cast<uint64_t>(keys1[r]) -
                                            static_cast<uint64_t>(key_min1)));
-                  DirectCompactEpochSlot& slot = eslots[gi];
+                  CompactEpochSlot& slot = eslots[gi];
                   if (slot.stamp != ep) {
                     slot.stamp = ep;
+                    slot.saw_inf = 0;
                     slot.count = 1;
                   } else {
                     ++slot.count;
                   }
                 }
+              };
+              if (all_pass) {
+                fill_count_dense(std::true_type{});
+              } else {
+                fill_count_dense(std::false_type{});
               }
             } else {
               for (uint32_t idx = 0; idx < m; ++idx) {
@@ -4688,9 +4614,10 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
                         ? span1
                         : static_cast<size_t>(static_cast<uint64_t>(keys1[r]) -
                                               static_cast<uint64_t>(key_min1));
-                DirectCompactEpochSlot& slot = eslots[(i0 * s1) + i1];
+                CompactEpochSlot& slot = eslots[(i0 * s1) + i1];
                 if (slot.stamp != ep) {
                   slot.stamp = ep;
+                  slot.saw_inf = 0;
                   slot.count = 1;
                 } else {
                   ++slot.count;
@@ -4705,36 +4632,20 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
           if (!kcol0.has_null && !kcol1.has_null && !vcol.has_null) {
             if (is_int_v) {
               const int64_t* __restrict__ vals = vcol.cells;
-              if (all_pass) {
-                for (uint32_t r = 0; r < m; ++r) {
-                  const size_t gi =
-                      ((static_cast<size_t>(static_cast<uint64_t>(keys0[r]) -
-                                            static_cast<uint64_t>(key_min0)) *
-                        s1) +
-                       static_cast<size_t>(static_cast<uint64_t>(keys1[r]) -
-                                           static_cast<uint64_t>(key_min1)));
-                  DirectCompactEpochSlot& slot = eslots[gi];
-                  if (slot.stamp != ep) {
-                    slot.stamp = ep;
-                    slot.count = 1;
-                    slot.sum = static_cast<double>(vals[r]);
-                  } else {
-                    ++slot.count;
-                    slot.sum += static_cast<double>(vals[r]);
-                  }
-                }
-              } else {
+              const auto fill_int_dense = [&](auto is_all_pass) {
+                constexpr bool kAllPass = decltype(is_all_pass)::value;
                 for (uint32_t idx = 0; idx < m; ++idx) {
-                  const uint32_t r = sel_ptr[idx];
+                  const uint32_t r = kAllPass ? idx : sel_ptr[idx];
                   const size_t gi =
                       ((static_cast<size_t>(static_cast<uint64_t>(keys0[r]) -
                                             static_cast<uint64_t>(key_min0)) *
                         s1) +
                        static_cast<size_t>(static_cast<uint64_t>(keys1[r]) -
                                            static_cast<uint64_t>(key_min1)));
-                  DirectCompactEpochSlot& slot = eslots[gi];
+                  CompactEpochSlot& slot = eslots[gi];
                   if (slot.stamp != ep) {
                     slot.stamp = ep;
+                    slot.saw_inf = 0;
                     slot.count = 1;
                     slot.sum = static_cast<double>(vals[r]);
                   } else {
@@ -4742,6 +4653,11 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
                     slot.sum += static_cast<double>(vals[r]);
                   }
                 }
+              };
+              if (all_pass) {
+                fill_int_dense(std::true_type{});
+              } else {
+                fill_int_dense(std::false_type{});
               }
             } else {
               for (uint32_t idx = 0; idx < m; ++idx) {
@@ -4752,14 +4668,19 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
                       s1) +
                      static_cast<size_t>(static_cast<uint64_t>(keys1[r]) -
                                          static_cast<uint64_t>(key_min1)));
-                DirectCompactEpochSlot& slot = eslots[gi];
+                const double dv = vcol.Double(r);
+                CompactEpochSlot& slot = eslots[gi];
                 if (slot.stamp != ep) {
                   slot.stamp = ep;
+                  slot.saw_inf = std::isinf(dv) ? 1 : 0;
                   slot.count = 1;
-                  slot.sum = vcol.Double(r);
+                  slot.sum = dv;
                 } else {
                   ++slot.count;
-                  slot.sum += vcol.Double(r);
+                  slot.sum += dv;
+                  if (std::isinf(dv)) {
+                    slot.saw_inf = 1;
+                  }
                 }
               }
             }
@@ -4778,16 +4699,21 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
                       ? span1
                       : static_cast<size_t>(static_cast<uint64_t>(keys1[r]) -
                                             static_cast<uint64_t>(key_min1));
-              DirectCompactEpochSlot& slot = eslots[(i0 * s1) + i1];
+              CompactEpochSlot& slot = eslots[(i0 * s1) + i1];
               if (slot.stamp != ep) {
                 slot.stamp = ep;
+                slot.saw_inf = 0;
                 slot.count = 0;
                 slot.sum = 0.0;
               }
               if (!vcol.IsNull(r)) {
                 ++slot.count;
-                slot.sum += is_int_v ? static_cast<double>(vcol.Int(r))
-                                     : vcol.Double(r);
+                const double dv = is_int_v ? static_cast<double>(vcol.Int(r))
+                                           : vcol.Double(r);
+                slot.sum += dv;
+                if (!is_int_v && std::isinf(dv)) {
+                  slot.saw_inf = 1;
+                }
                 ++upd;
               }
             }
@@ -4795,7 +4721,11 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
           }
           continue;
         }
-        st.EnsureAllocated(total_slots, bindings, use_compensated_double);
+        if (!st.EnsureAllocated(total_slots, bindings,
+                                use_compensated_double)) {
+          budget_fallback.store(true, std::memory_order_relaxed);
+          return;
+        }
         st.matching_rows += m;
         const uint32_t* sel_ptr = sel.data();
         uint8_t* __restrict__ pres = st.present.data();
@@ -4807,20 +4737,10 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
           const int64_t* keys0 = kcol0.cells;
           const int64_t* keys1 = kcol1.cells;
           if (!kcol0.has_null && !kcol1.has_null) {
-            if (all_pass) {
-              for (uint32_t r = 0; r < m; ++r) {
-                const auto gi =
-                    static_cast<uint32_t>(((static_cast<uint64_t>(keys0[r]) -
-                                            static_cast<uint64_t>(key_min0)) *
-                                           s1) +
-                                          (static_cast<uint64_t>(keys1[r]) -
-                                           static_cast<uint64_t>(key_min1)));
-                gidx[r] = gi;
-                pres[gi] = 1;
-              }
-            } else {
+            const auto fill_gidx_2key = [&](auto is_all_pass) {
+              constexpr bool kAllPass = decltype(is_all_pass)::value;
               for (uint32_t idx = 0; idx < m; ++idx) {
-                const uint32_t r = sel_ptr[idx];
+                const uint32_t r = kAllPass ? idx : sel_ptr[idx];
                 const auto gi =
                     static_cast<uint32_t>(((static_cast<uint64_t>(keys0[r]) -
                                             static_cast<uint64_t>(key_min0)) *
@@ -4830,6 +4750,11 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
                 gidx[idx] = gi;
                 pres[gi] = 1;
               }
+            };
+            if (all_pass) {
+              fill_gidx_2key(std::true_type{});
+            } else {
+              fill_gidx_2key(std::false_type{});
             }
           } else {
             for (uint32_t idx = 0; idx < m; ++idx) {
@@ -5231,6 +5156,9 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
       return st.err;
     }
   }
+  if (budget_fallback.load(std::memory_order_acquire)) {
+    return std::optional<Relation>{};
+  }
   if (publish_lstable_marker && runtime != nullptr) {
     auto marker = std::make_shared<Relation>(runtime);
     marker->schema = qualified_schema;
@@ -5266,8 +5194,7 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
   // merging/finishing remaining aggregates or decoding keys.
   std::optional<size_t> having_freq_agg;
   int64_t having_min_freq = 0;
-  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_HAVING_FREQ_PRUNE") ==
-          nullptr &&
+  if (!::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_HAVING_FREQ_PRUNE") &&
       !positional_having.empty() && naggs > 1) {
     bool has_overflow_sum = false;
     for (size_t a = 0; a < naggs; ++a) {
@@ -5311,6 +5238,7 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
       count_tail_order ? emit_workers : 0);
   std::vector<size_t> emit_groups(emit_workers, 0);
   std::vector<Status> emit_errors(emit_workers, Status::kSuccess);
+  bool null_key_emitted = false;
 
   RETURN_IF_FAIL(RunParallelTasks(emit_workers, [&](size_t ew) {
     try {
@@ -5328,14 +5256,17 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
         int64_t order_count_val = 0;
         if (use_compact_epoch) {
           bool any = false;
+          bool saw_inf = false;
           int64_t total_cnt = 0;
           double total_dbl = 0.0;
           double total_comp = 0.0;
           for (const size_t w : active_workers) {
-            const DirectCompactEpochBuffer& eb = *states[w].epoch_buf;
-            const DirectCompactEpochSlot& slot = eb.slots[idx];
+            const CompactEpochBuffer<CompactEpochSlot>& eb =
+                *states[w].epoch_buf;
+            const CompactEpochSlot& slot = eb.slots[idx];
             if (slot.stamp == eb.epoch) {
               any = true;
+              saw_inf = saw_inf || (slot.saw_inf != 0);
               total_cnt += static_cast<int64_t>(slot.count);
               if (use_compensated_double) {
                 NeumaierAdd(total_dbl, total_comp, slot.sum);
@@ -5352,8 +5283,9 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
           }
           ++emit_groups[ew];
           order_count_val = total_cnt;
-          finished[0] = FinishDirectState(bindings[0].kind, total_cnt, 0,
-                                          total_dbl, 0, 0, &emit_errors[ew]);
+          finished[0] = FinishDirectState(
+              bindings[0].kind, total_cnt, 0, total_dbl,
+              saw_inf ? uint8_t{1} : uint8_t{0}, 0, &emit_errors[ew]);
           if (!emit_errors[ew].ok()) {
             return;
           }
@@ -5543,6 +5475,9 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
             row_values.push_back(finished[item.index]);
           }
         }
+        if (single_key_order && key_nullable0 && idx == span0) {
+          null_key_emitted = true;
+        }
         out.emplace_back(std::move(row_values));
         if (count_tail_order) {
           emit_order_counts[ew].push_back(order_count_val);
@@ -5641,6 +5576,19 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
       }
     }
   }
+  if (single_key_order && output.rows.size() > 1) {
+    const size_t non_null_end =
+        null_key_emitted ? (output.rows.size() - 1) : output.rows.size();
+    if (!plan.order_ascending[0] && non_null_end > 1) {
+      std::reverse(
+          output.rows.begin(),
+          output.rows.begin() + static_cast<std::ptrdiff_t>(non_null_end));
+    }
+    if (null_key_emitted && plan.order_nulls_first[0]) {
+      std::rotate(output.rows.begin(), output.rows.end() - 1,
+                  output.rows.end());
+    }
+  }
   if (!output.rows.empty()) {
     for (size_t i = 0; i < output_columns.size(); ++i) {
       if (output.rows[0][i].IsNull()) {
@@ -5667,284 +5615,6 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
     runtime->aggregate_groups += formed_groups;
     runtime->aggregate_input_rows += total_matching;
     runtime->aggregate_updates += total_updates;
-    runtime->aggregate_ms += ElapsedMs(merge_begin);
-  }
-  return std::optional<Relation>(std::move(output));
-}
-
-StatusOr<std::optional<Relation>> TryRunPaxCompressedJitGroupedQ1(
-    const LSTableStore& store, const TypedAggregationPlan& plan,
-    const SelectStatement& stmt, const Expression& having_expr,
-    const std::vector<slot_t>& proj_to_full,
-    const std::vector<ValueType>& proj_types,
-    const std::vector<uint8_t>& proj_unsigned, const Schema& qualified_schema,
-    const Schema& /*table_schema*/, ExecutionRuntime* runtime,
-    bool publish_lstable_marker, const std::string& fold_cache_key,
-    std::chrono::steady_clock::time_point scan_begin) {
-  if (!PaxCompressedJit::IsAvailable() ||
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PAX_JIT") != nullptr ||
-      having_expr != nullptr || stmt.HasLimit() || stmt.Distinct() ||
-      stmt.WithTies() || stmt.GroupBy().empty() || stmt.IsGroupAll() ||
-      plan.key_offsets.size() != 2 || !plan.dependent_key_programs.empty() ||
-      !plan.filter_disjunctions.empty() || !plan.inlist_compares.empty() ||
-      !plan.null_filters.empty() || !plan.slim || plan.aggregates.empty()) {
-    return std::optional<Relation>{};
-  }
-  const uint64_t min_rows = ParsePaxJitMinRowsEnv();
-  if (store.total_rows < min_rows) {
-    return std::optional<Relation>{};
-  }
-  // Require 2 non-null VARCHAR group keys.
-  const slot_t kp0 = plan.key_offsets[0];
-  const slot_t kp1 = plan.key_offsets[1];
-  if (kp0 >= proj_types.size() || kp1 >= proj_types.size() ||
-      proj_types[kp0] != ValueType::kVarChar ||
-      proj_types[kp1] != ValueType::kVarChar) {
-    return std::optional<Relation>{};
-  }
-  // ORDER BY must be empty or (key0 ASC, key1 ASC).
-  if (!plan.order_items.empty()) {
-    if (plan.order_items.size() != 2 || plan.order_ascending.size() != 2 ||
-        !plan.order_ascending[0] || !plan.order_ascending[1] ||
-        !plan.order_items[0].is_key || plan.order_items[0].index != 0 ||
-        !plan.order_items[1].is_key || plan.order_items[1].index != 1 ||
-        plan.order_items[0].post_agg != nullptr ||
-        plan.order_items[1].post_agg != nullptr) {
-      return std::optional<Relation>{};
-    }
-  }
-  // Filter: at most 1 INT64/DATE <= or < constant predicate.
-  if (plan.filter_compares.size() != 1) {
-    return std::optional<Relation>{};
-  }
-  const auto& fc = plan.filter_compares[0];
-  if (!fc.constant_payload || fc.is_double || fc.string_payload ||
-      (fc.op != BinaryOperation::kLessThanEquals &&
-       fc.op != BinaryOperation::kLessThan)) {
-    return std::optional<Relation>{};
-  }
-  if (fc.op == BinaryOperation::kLessThan &&
-      fc.int_constant == std::numeric_limits<int64_t>::min()) {
-    return std::optional<Relation>{};
-  }
-  const int64_t sd_le = (fc.op == BinaryOperation::kLessThanEquals)
-                            ? fc.int_constant
-                            : (fc.int_constant - 1);
-
-  auto check_col = [&](slot_t proj_c) -> std::optional<slot_t> {
-    if (proj_c >= proj_to_full.size() || proj_unsigned[proj_c] != 0) {
-      return std::nullopt;
-    }
-    const slot_t full_c = proj_to_full[proj_c];
-    if (!store.HasColumn(full_c) || (full_c < store.column_has_null.size() &&
-                                     store.column_has_null[full_c] != 0)) {
-      return std::nullopt;
-    }
-    return static_cast<slot_t>(full_c + 1);
-  };
-
-  const auto pax_sd = check_col(fc.left);
-  const auto pax_rf = check_col(kp0);
-  const auto pax_ls = check_col(kp1);
-  if (!pax_sd || !pax_rf || !pax_ls) {
-    return std::optional<Relation>{};
-  }
-
-  // Identify the 4 DOUBLE payload columns (qty, ext, disc, tax) from the
-  // aggregate shapes (generalized TPC-H Q1 pattern).
-  std::optional<slot_t> qty_proj, ext_proj, disc_proj, tax_proj;
-  enum class Q1AggSlot : uint8_t {
-    kCountStar,
-    kSumQty,
-    kSumBase,
-    kSumDiscPrice,
-    kSumCharge,
-    kAvgQty,
-    kAvgBase,
-    kAvgDisc,
-    kSumDisc,
-  };
-  std::vector<Q1AggSlot> agg_map(plan.aggregates.size());
-
-  // First pass: find (ext, disc, tax) from compound double expressions.
-  for (const auto& a : plan.aggregates) {
-    if (a.aggregate->Distinct()) {
-      return std::optional<Relation>{};
-    }
-    if (a.double_expr.has_value()) {
-      const auto& de = *a.double_expr;
-      if (de.shape == TypedDoubleExprInput::Shape::kMulConstMinusCol &&
-          de.k0 == 1.0) {
-        ext_proj = de.col0;
-        disc_proj = de.col1;
-      } else if (de.shape == TypedDoubleExprInput::Shape::
-                                 kMulConstMinusColMulConstPlusCol &&
-                 de.k0 == 1.0 && de.k1 == 1.0) {
-        ext_proj = de.col0;
-        disc_proj = de.col1;
-        tax_proj = de.col2;
-      }
-    }
-  }
-  if (!ext_proj || !disc_proj || !tax_proj) {
-    return std::optional<Relation>{};
-  }
-  // Second pass: classify every aggregate slot and locate qty_proj.
-  for (size_t i = 0; i < plan.aggregates.size(); ++i) {
-    const auto& a = plan.aggregates[i];
-    const SlimAggKind sk = plan.slim_kinds[i];
-    if (sk == SlimAggKind::kCount && IsCountStar(*a.aggregate)) {
-      agg_map[i] = Q1AggSlot::kCountStar;
-    } else if (sk == SlimAggKind::kSumDouble && a.double_expr.has_value()) {
-      const auto& de = *a.double_expr;
-      if (de.shape == TypedDoubleExprInput::Shape::kMulConstMinusCol &&
-          de.col0 == *ext_proj && de.col1 == *disc_proj && de.k0 == 1.0) {
-        agg_map[i] = Q1AggSlot::kSumDiscPrice;
-      } else if (de.shape == TypedDoubleExprInput::Shape::
-                                 kMulConstMinusColMulConstPlusCol &&
-                 de.col0 == *ext_proj && de.col1 == *disc_proj &&
-                 de.col2 == *tax_proj && de.k0 == 1.0 && de.k1 == 1.0) {
-        agg_map[i] = Q1AggSlot::kSumCharge;
-      } else {
-        return std::optional<Relation>{};
-      }
-    } else if ((sk == SlimAggKind::kSumDouble ||
-                sk == SlimAggKind::kAvgDouble) &&
-               a.column.has_value() &&
-               proj_types[*a.column] == ValueType::kDouble) {
-      const slot_t c = *a.column;
-      if (c == *ext_proj) {
-        agg_map[i] = (sk == SlimAggKind::kAvgDouble) ? Q1AggSlot::kAvgBase
-                                                     : Q1AggSlot::kSumBase;
-      } else if (c == *disc_proj) {
-        agg_map[i] = (sk == SlimAggKind::kAvgDouble) ? Q1AggSlot::kAvgDisc
-                                                     : Q1AggSlot::kSumDisc;
-      } else {
-        if (!qty_proj) {
-          qty_proj = c;
-        } else if (*qty_proj != c) {
-          return std::optional<Relation>{};
-        }
-        agg_map[i] = (sk == SlimAggKind::kAvgDouble) ? Q1AggSlot::kAvgQty
-                                                     : Q1AggSlot::kSumQty;
-      }
-    } else {
-      return std::optional<Relation>{};
-    }
-  }
-  if (!qty_proj) {
-    return std::optional<Relation>{};
-  }
-  const auto pax_qty = check_col(*qty_proj);
-  const auto pax_ext = check_col(*ext_proj);
-  const auto pax_disc = check_col(*disc_proj);
-  const auto pax_tax = check_col(*tax_proj);
-  if (!pax_qty || !pax_ext || !pax_disc || !pax_tax) {
-    return std::optional<Relation>{};
-  }
-  for (const auto& item : plan.emit_items) {
-    if (item.dependent_key || item.post_agg != nullptr || item.constant) {
-      return std::optional<Relation>{};
-    }
-  }
-
-  auto pax = store.TryGetCachedFullPaxChunk();
-  if (!pax) {
-    return std::optional<Relation>{};
-  }
-
-  const int threads = ParsePaxJitThreadsEnv(static_cast<int>(
-      ParallelWorkerCount(std::numeric_limits<size_t>::max())));
-  const auto jit_res = PaxCompressedJit::FusedTpchQ1Double(
-      *pax, *pax_sd, sd_le, *pax_rf, *pax_ls, *pax_qty, *pax_ext, *pax_disc,
-      *pax_tax, threads);
-  if (!jit_res.status.ok()) {
-    return jit_res.status;
-  }
-  if (jit_res.stats.rgs_fallback > 0) {
-    return std::optional<Relation>{};
-  }
-
-  const auto merge_begin = std::chrono::steady_clock::now();
-  std::vector<Column> output_columns;
-  output_columns.reserve(stmt.SelectList().size());
-  for (size_t i = 0; i < stmt.SelectList().size(); ++i) {
-    output_columns.emplace_back(
-        ProjectionName(stmt.SelectList()[i], i),
-        ValueTypeFromTypeTag(stmt.SelectList()[i]
-                                 .expression->ResultType(qualified_schema)
-                                 .GetType()));
-  }
-  Relation output(runtime);
-  output.rows.reserve(jit_res.groups.size());
-  uint64_t total_matching = 0;
-  for (const auto& g : jit_res.groups) {
-    total_matching += g.count_order;
-    std::vector<Value> row_vals;
-    row_vals.reserve(plan.emit_items.size());
-    for (const auto& item : plan.emit_items) {
-      if (item.is_key) {
-        row_vals.emplace_back(item.index == 0 ? std::string(g.returnflag)
-                                              : std::string(g.linestatus));
-      } else {
-        const auto cnt_d = static_cast<double>(g.count_order);
-        switch (agg_map[item.index]) {
-          case Q1AggSlot::kCountStar:
-            row_vals.emplace_back(static_cast<int64_t>(g.count_order));
-            break;
-          case Q1AggSlot::kSumQty:
-            row_vals.emplace_back(g.sum_qty);
-            break;
-          case Q1AggSlot::kSumBase:
-            row_vals.emplace_back(g.sum_base_price);
-            break;
-          case Q1AggSlot::kSumDiscPrice:
-            row_vals.emplace_back(g.sum_disc_price);
-            break;
-          case Q1AggSlot::kSumCharge:
-            row_vals.emplace_back(g.sum_charge);
-            break;
-          case Q1AggSlot::kSumDisc:
-            row_vals.emplace_back(g.sum_disc);
-            break;
-          case Q1AggSlot::kAvgQty:
-            row_vals.emplace_back(g.sum_qty / cnt_d);
-            break;
-          case Q1AggSlot::kAvgBase:
-            row_vals.emplace_back(g.sum_base_price / cnt_d);
-            break;
-          case Q1AggSlot::kAvgDisc:
-            row_vals.emplace_back(g.sum_disc / cnt_d);
-            break;
-        }
-      }
-    }
-    output.AddRow(Row(std::move(row_vals)));
-  }
-  if (!output.rows.empty()) {
-    for (size_t i = 0; i < output_columns.size(); ++i) {
-      if (!output.rows[0][i].IsNull()) {
-        output_columns[i] =
-            Column(output_columns[i].Name(), ValueTypeOf(output.rows[0][i]));
-      }
-    }
-  }
-  output.schema = Schema("", std::move(output_columns));
-
-  if (publish_lstable_marker && runtime != nullptr && !fold_cache_key.empty()) {
-    auto marker = std::make_shared<Relation>(runtime);
-    marker->schema = qualified_schema;
-    runtime->base_relations.emplace(fold_cache_key, std::move(marker));
-  }
-  if (runtime != nullptr) {
-    const double scan_ms = ElapsedMs(scan_begin);
-    runtime->scan_ms += scan_ms;
-    runtime->filter_ms += scan_ms;
-    runtime->scan_rows += store.total_rows;
-    runtime->scan_output_rows += total_matching;
-    runtime->typed_parallel_aggregations += 1;
-    runtime->aggregate_groups += jit_res.groups.size();
-    runtime->aggregate_input_rows += total_matching;
     runtime->aggregate_ms += ElapsedMs(merge_begin);
   }
   return std::optional<Relation>(std::move(output));

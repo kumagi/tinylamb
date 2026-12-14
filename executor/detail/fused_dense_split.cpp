@@ -875,7 +875,7 @@ StatusOr<std::optional<Relation>> DenseSplitExecution::Run() const {
                                         ch.rows);
         }
       }
-      out_col->AppendChunk(std::move(ch));
+      RETURN_IF_FAIL(out_col->TryAppendChunkStatus(std::move(ch)));
     }
   }
 

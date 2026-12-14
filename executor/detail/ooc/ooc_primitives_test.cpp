@@ -16,6 +16,7 @@
 #include "common/memory_budget.hpp"
 #include "common/query_grant.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "common/spill/spill_store.hpp"
 #include "common/test_util.hpp"
 #include "executor/data_chunk.hpp"
@@ -2084,6 +2085,74 @@ TEST(ChunkCodecTest, DisableForBpParsesZeroAndFalseAsEnabled) {
   EXPECT_EQ(zero_buf.size(), false_buf.size());
 }
 
+TEST(ChunkCodecTest, DecodeBytesPopulatesZoneMap) {
+  const std::string lo("\x00\x01", 2);
+  const std::string mid("\x01\x05", 2);
+  const std::string hi("\xff\x02", 2);
+  DataChunk chunk;
+  chunk.Append(Row({Value::Bytes(mid)}));
+  chunk.Append(Row({Value()}));
+  chunk.Append(Row({Value::Bytes(lo)}));
+  chunk.Append(Row({Value::Bytes(hi)}));
+
+  std::string encoded;
+  ASSERT_EQ(EncodeDataChunk(chunk, &encoded), Status::kSuccess);
+  std::string_view sv(encoded);
+  DataChunk decoded;
+  ASSERT_EQ(DecodeDataChunk(&sv, &decoded), Status::kSuccess);
+
+  EXPECT_TRUE(sv.empty());
+  ASSERT_EQ(decoded.Size(), 4U);
+  EXPECT_EQ(decoded.ColumnAt(0).Type(), ValueType::kBytes);
+  const ZoneMap& zm = decoded.ZoneMapAt(0);
+  EXPECT_TRUE(zm.Initialized());
+  EXPECT_EQ(zm.NullCount(), 1U);
+  EXPECT_EQ(zm.ValueCount(), 3U);
+  EXPECT_EQ(zm.Minimum(), Value::Bytes(lo));
+  EXPECT_EQ(zm.Maximum(), Value::Bytes(hi));
+  EXPECT_TRUE(zm.MayMatch(BinaryOperation::kEquals, Value::Bytes(mid)));
+  EXPECT_FALSE(zm.MayMatch(BinaryOperation::kGreaterThan, Value::Bytes(hi)));
+}
+
+TEST(ChunkCodecTest, UnsignedForBitPackHandlesSignBitBoundary) {
+  constexpr size_t kRows = 1024;
+  constexpr uint64_t kBase = (uint64_t{1} << 63) - 200ULL;
+  DataChunk chunk;
+  for (size_t i = 0; i < kRows; ++i) {
+    const uint64_t val = kBase + ((static_cast<uint64_t>(i) * 37ULL) % 400ULL);
+    chunk.Append(Row({Value(static_cast<int64_t>(val)).WithUnsigned()}));
+  }
+
+  std::string baseline;
+  {
+    const ScopedEnvVar env("TINYLAMB_DISABLE_OOC_FOR_BP", "1");
+    ASSERT_EQ(EncodeDataChunk(chunk, &baseline), Status::kSuccess);
+  }
+  std::string encoded;
+  ASSERT_EQ(EncodeDataChunk(chunk, &encoded), Status::kSuccess);
+  std::string_view sv(encoded);
+  DataChunk decoded;
+  ASSERT_EQ(DecodeDataChunk(&sv, &decoded), Status::kSuccess);
+
+  EXPECT_TRUE(sv.empty());
+  EXPECT_LT(encoded.size() * 2, baseline.size());
+  ASSERT_EQ(decoded.Size(), kRows);
+  EXPECT_TRUE(decoded.ColumnAt(0).IsUnsigned());
+  for (size_t i = 0; i < kRows; ++i) {
+    EXPECT_EQ(decoded.RowAt(i), chunk.RowAt(i)) << "row=" << i;
+  }
+  const Value min_v = Value(static_cast<int64_t>(kBase)).WithUnsigned();
+  const Value max_v =
+      Value(static_cast<int64_t>(kBase + 399ULL)).WithUnsigned();
+  const Value mid_v =
+      Value(static_cast<int64_t>(kBase + 100ULL)).WithUnsigned();
+  const ZoneMap& zm = decoded.ZoneMapAt(0);
+  EXPECT_EQ(zm.Minimum(), min_v);
+  EXPECT_EQ(zm.Maximum(), max_v);
+  EXPECT_TRUE(zm.MayMatch(BinaryOperation::kEquals, mid_v));
+  EXPECT_FALSE(zm.MayMatch(BinaryOperation::kLessThan, min_v));
+}
+
 TEST(ExternalSorterTest, MultiPassMergePreservesMultiKeyOrderAndHonorsTimeout) {
   TempDirGuard dir("ooc_sorter_multipass");
   SpillStoreOptions store_opts;
@@ -2157,6 +2226,236 @@ TEST(RecursivePartitionerTest, FinalizeCancelsOnExpiredThreadDeadline) {
   const Status st = part.Finalize(&leaves);
 
   EXPECT_EQ(st.GetCode(), StatusCode::kQueryCanceled);
+}
+
+TEST(RecursivePartitionerTest,
+     InMemoryFinalizeTransfersGrantChargeUntilDropLeaf) {
+  TempDirGuard dir("ooc_part_inmem_grant");
+  SpillStoreOptions store_opts;
+  store_opts.temp_dir = dir.path;
+  store_opts.temp_dir_set = true;
+  SpillStore store(store_opts);
+  ProcessMemoryBudget& mb = ProcessMemoryBudget::Global();
+  struct ResetGuard {
+    explicit ResetGuard(ProcessMemoryBudget* b) : budget(b) {}
+    ResetGuard(const ResetGuard&) = delete;
+    ResetGuard& operator=(const ResetGuard&) = delete;
+    ResetGuard(ResetGuard&&) = delete;
+    ResetGuard& operator=(ResetGuard&&) = delete;
+    ~ResetGuard() { budget->ResetForTest(0); }
+    ProcessMemoryBudget* budget;
+  } guard(&mb);
+  constexpr size_t kBudget = 256ULL << 10;
+  mb.ResetForTest(64ULL << 20, 64ULL << 20, 64ULL << 20, false);
+  QueryMemoryCoordinator coord(&mb);
+  auto grant_or = coord.AcquireGrant(kBudget, kBudget);
+  ASSERT_TRUE(grant_or.HasValue()) << grant_or.GetStatus();
+  auto grant = grant_or.MoveValue();
+
+  PartitionLeafSet leaves;
+  uint64_t expected_bytes = 0;
+  {
+    RecursivePartitioner part(
+        RecursivePartitioner::Options{
+            .spill_store = &store,
+            .memory_budget_bytes = kBudget,
+            .grant = &grant,
+        },
+        [](const Row& r) { return static_cast<uint64_t>(r[0].AsInt64()); });
+    for (int64_t i = 0; i < 8; ++i) {
+      ASSERT_EQ(part.AddRow(Row({Value(i), Value(std::string(512, 'M'))})),
+                Status::kSuccess);
+    }
+    ASSERT_FALSE(part.Spilled());
+    EXPECT_GT(grant.UsedBytes(), 0U);
+
+    ASSERT_EQ(part.Finalize(&leaves), Status::kSuccess);
+    ASSERT_EQ(leaves.leaves.size(), 1U);
+    EXPECT_TRUE(leaves.leaves[0].in_memory);
+    expected_bytes = leaves.leaves[0].estimated_bytes;
+    EXPECT_GT(expected_bytes, 0U);
+    EXPECT_EQ(grant.UsedBytes(), expected_bytes);
+  }
+  EXPECT_EQ(grant.UsedBytes(), expected_bytes);
+
+  leaves.DropLeaf(0);
+
+  EXPECT_TRUE(leaves.leaves[0].memory_rows.empty());
+  EXPECT_EQ(leaves.leaves[0].memory_rows.capacity(), 0U);
+  EXPECT_FALSE(leaves.leaves[0].in_memory);
+  EXPECT_EQ(leaves.leaves[0].row_count, 0U);
+  EXPECT_EQ(leaves.leaves[0].estimated_bytes, 0U);
+  EXPECT_EQ(grant.UsedBytes(), 0U);
+
+  leaves.DropLeaf(0);
+  EXPECT_EQ(grant.UsedBytes(), 0U);
+
+  PartitionLeafSet leaves2;
+  RecursivePartitioner part2(
+      RecursivePartitioner::Options{
+          .spill_store = &store,
+          .memory_budget_bytes = kBudget,
+          .grant = &grant,
+      },
+      [](const Row& r) { return static_cast<uint64_t>(r[0].AsInt64()); });
+  for (int64_t i = 0; i < 4; ++i) {
+    ASSERT_EQ(part2.AddRow(Row({Value(i), Value(std::string(512, 'N'))})),
+              Status::kSuccess);
+  }
+  ASSERT_EQ(part2.Finalize(&leaves2), Status::kSuccess);
+  ASSERT_EQ(leaves2.leaves.size(), 1U);
+  const uint64_t expected_bytes2 = leaves2.leaves[0].estimated_bytes;
+  part2.Reset();
+  EXPECT_EQ(grant.UsedBytes(), expected_bytes2);
+
+  leaves2.DropAll();
+  EXPECT_EQ(leaves2.leaves.capacity(), 0U);
+  EXPECT_EQ(grant.UsedBytes(), 0U);
+
+  ASSERT_EQ(
+      part2.AddRow(Row({Value(int64_t{9}), Value(std::string(512, 'R'))})),
+      Status::kSuccess);
+  EXPECT_GT(grant.UsedBytes(), 0U);
+  part2.Reset();
+  EXPECT_EQ(grant.UsedBytes(), 0U);
+}
+
+TEST(RecursivePartitionerTest,
+     TransitionToSpillReleasesRowsAndChargesWriterBuffers) {
+  TempDirGuard dir("ooc_part_spill_grant");
+  SpillStoreOptions store_opts;
+  store_opts.temp_dir = dir.path;
+  store_opts.temp_dir_set = true;
+  SpillStore store(store_opts);
+  ProcessMemoryBudget& mb = ProcessMemoryBudget::Global();
+  struct ResetGuard {
+    explicit ResetGuard(ProcessMemoryBudget* b) : budget(b) {}
+    ResetGuard(const ResetGuard&) = delete;
+    ResetGuard& operator=(const ResetGuard&) = delete;
+    ResetGuard(ResetGuard&&) = delete;
+    ResetGuard& operator=(ResetGuard&&) = delete;
+    ~ResetGuard() { budget->ResetForTest(0); }
+    ProcessMemoryBudget* budget;
+  } guard(&mb);
+  constexpr size_t kBudget = 64ULL << 10;
+  mb.ResetForTest(64ULL << 20, 64ULL << 20, 64ULL << 20, false);
+  QueryMemoryCoordinator coord(&mb);
+  auto grant_or = coord.AcquireGrant(kBudget, kBudget);
+  ASSERT_TRUE(grant_or.HasValue()) << grant_or.GetStatus();
+  auto grant = grant_or.MoveValue();
+
+  size_t writer_buf = 0;
+  const uint32_t fanout_bits =
+      RecursivePartitioner::ComputeFanoutBits(kBudget, &writer_buf);
+  const size_t expected_writer_bytes = (size_t{1} << fanout_bits) * writer_buf;
+  ASSERT_GT(expected_writer_bytes, 0U);
+
+  RecursivePartitioner part(
+      RecursivePartitioner::Options{
+          .spill_store = &store,
+          .memory_budget_bytes = kBudget,
+          .grant = &grant,
+      },
+      [](const Row& r) { return static_cast<uint64_t>(r[0].AsInt64()) << 62; });
+  for (int64_t i = 0; i < 8; ++i) {
+    ASSERT_EQ(part.AddRow(Row({Value(i), Value(std::string(5000, 'A'))})),
+              Status::kSuccess);
+  }
+  ASSERT_FALSE(part.Spilled());
+
+  ASSERT_EQ(
+      part.AddRow(Row({Value(int64_t{8}), Value(std::string(30000, 'B'))})),
+      Status::kSuccess);
+  ASSERT_TRUE(part.Spilled());
+  EXPECT_GE(grant.UsedBytes(), expected_writer_bytes);
+  EXPECT_LE(grant.UsedBytes(), kBudget);
+
+  PartitionLeafSet leaves;
+  ASSERT_EQ(part.Finalize(&leaves), Status::kSuccess);
+  EXPECT_EQ(grant.UsedBytes(), 0U);
+
+  std::vector<int64_t> ids;
+  for (const PartitionLeaf& leaf : leaves.leaves) {
+    ASSERT_EQ(
+        RecursivePartitioner::ReadLeafRows(&store, leaf,
+                                           [&](Row&& row) {
+                                             ids.push_back(row[0].AsInt64());
+                                             return Status::kSuccess;
+                                           }),
+        Status::kSuccess);
+  }
+  std::ranges::sort(ids);
+  EXPECT_EQ(ids, (std::vector<int64_t>{0, 1, 2, 3, 4, 5, 6, 7, 8}));
+  leaves.DropAll();
+  EXPECT_EQ(store.Stats().live_segments, 0U);
+}
+
+TEST(RecursivePartitionerTest, SpillWithTightSharedGrantBoundsWriterBuffers) {
+  TempDirGuard dir("ooc_part_tight_shared_grant");
+  SpillStoreOptions store_opts;
+  store_opts.temp_dir = dir.path;
+  store_opts.temp_dir_set = true;
+  SpillStore store(store_opts);
+  ProcessMemoryBudget& mb = ProcessMemoryBudget::Global();
+  struct ResetGuard {
+    explicit ResetGuard(ProcessMemoryBudget* b) : budget(b) {}
+    ResetGuard(const ResetGuard&) = delete;
+    ResetGuard& operator=(const ResetGuard&) = delete;
+    ResetGuard(ResetGuard&&) = delete;
+    ResetGuard& operator=(ResetGuard&&) = delete;
+    ~ResetGuard() { budget->ResetForTest(0); }
+    ProcessMemoryBudget* budget;
+  } guard(&mb);
+  constexpr size_t kBudget = 64ULL << 10;
+  constexpr size_t kSiblingHeld = 56ULL << 10;
+  mb.ResetForTest(64ULL << 20, 64ULL << 20, 64ULL << 20, false);
+  QueryMemoryCoordinator coord(&mb);
+  auto grant_or = coord.AcquireGrant(kBudget, kBudget);
+  ASSERT_TRUE(grant_or.HasValue()) << grant_or.GetStatus();
+  auto grant = grant_or.MoveValue();
+  ASSERT_TRUE(grant.TryConsume(kSiblingHeld));
+
+  RecursivePartitioner part(
+      RecursivePartitioner::Options{
+          .spill_store = &store,
+          .memory_budget_bytes = kBudget,
+          .grant = &grant,
+          .force_spill = true,
+      },
+      [](const Row& r) {
+        const uint64_t v = static_cast<uint64_t>(r[0].AsInt64());
+        return ((v & 0x3ULL) << 62) | (((v >> 2) & 0x3ULL) << 60);
+      });
+  constexpr int64_t kRows = 160;
+  const std::string payload(2048, 'S');
+  for (int64_t i = 0; i < kRows; ++i) {
+    ASSERT_EQ(part.AddRow(Row({Value(i), Value(std::string(payload))})),
+              Status::kSuccess);
+    EXPECT_LE(grant.UsedBytes(), grant.GrantedBytes());
+  }
+
+  PartitionLeafSet leaves;
+  ASSERT_EQ(part.Finalize(&leaves), Status::kSuccess);
+  EXPECT_EQ(part.MaxObservedDepth(), 1U);
+  EXPECT_EQ(part.SkewFallbackCount(), 0U);
+  EXPECT_EQ(grant.UsedBytes(), kSiblingHeld);
+
+  uint64_t seen = 0;
+  for (const PartitionLeaf& leaf : leaves.leaves) {
+    ASSERT_EQ(RecursivePartitioner::ReadLeafRows(
+                  &store, leaf,
+                  [&](Row&& row) {
+                    EXPECT_EQ(row[1].AsStringView(), payload);
+                    ++seen;
+                    return Status::kSuccess;
+                  }),
+              Status::kSuccess);
+  }
+  EXPECT_EQ(seen, static_cast<uint64_t>(kRows));
+  leaves.DropAll();
+  EXPECT_EQ(store.Stats().live_segments, 0U);
+  grant.ReleaseConsumed(kSiblingHeld);
+  EXPECT_EQ(grant.UsedBytes(), 0U);
 }
 
 TEST(ExternalSorterTest,
@@ -2305,6 +2604,120 @@ TEST(ExternalSorterTest, ForceSpillCurrentRunFlushesBufferAndReleasesGrant) {
     EXPECT_EQ(row[0].AsInt64(), expected++);
   }
   EXPECT_EQ(expected, 401);
+}
+
+TEST(ExternalSorterTest, NextChunkReusesScratchAcrossBatchesAndReset) {
+  TempDirGuard dir("ooc_sorter_next_chunk_reuse");
+  SpillStoreOptions store_opts;
+  store_opts.temp_dir = dir.path;
+  store_opts.temp_dir_set = true;
+  SpillStore store(store_opts);
+
+  auto verify_pass = [&](bool force_spill, int64_t total_rows, size_t max_rows,
+                         int64_t offset) {
+    ExternalSorter::Options opts;
+    opts.spill_store = &store;
+    opts.memory_budget_bytes = force_spill ? (16ULL << 10) : (4ULL << 20);
+    opts.force_spill = force_spill;
+    opts.keys = {OocSortKey{.column_index = 0, .ascending = true}};
+    ExternalSorter sorter(opts);
+
+    for (int pass = 0; pass < 2; ++pass) {
+      const int64_t base = offset + static_cast<int64_t>(pass) * 10000;
+      for (int64_t i = total_rows - 1; i >= 0; --i) {
+        ASSERT_EQ(
+            sorter.AddRow(Row({Value(base + i), Value(std::string(32, 'x'))})),
+            Status::kSuccess);
+      }
+      ASSERT_EQ(sorter.Finish(), Status::kSuccess);
+
+      std::vector<int64_t> seen;
+      DataChunk chunk;
+      while (true) {
+        ASSIGN_OR_ASSERT_FAIL(bool, has, sorter.NextChunk(&chunk, max_rows));
+        if (!has) {
+          EXPECT_TRUE(chunk.Empty());
+          break;
+        }
+        for (size_t r = 0; r < chunk.Size(); ++r) {
+          seen.push_back(chunk.RowAt(r)[0].AsInt64());
+        }
+      }
+
+      ASSERT_EQ(seen.size(), static_cast<size_t>(total_rows));
+      for (int64_t i = 0; i < total_rows; ++i) {
+        EXPECT_EQ(seen[static_cast<size_t>(i)], base + i);
+      }
+      sorter.Reset();
+    }
+  };
+
+  verify_pass(/*force_spill=*/false, /*total_rows=*/2500, /*max_rows=*/128,
+              /*offset=*/0);
+  verify_pass(/*force_spill=*/true, /*total_rows=*/600, /*max_rows=*/64,
+              /*offset=*/500);
+}
+
+TEST(SpillableStoreTest, NextChunkMoveAndNextChunkViewManageGrantCharge) {
+  TempDirGuard dir("ooc_store_move_view");
+  SpillStoreOptions store_opts;
+  store_opts.temp_dir = dir.path;
+  store_opts.temp_dir_set = true;
+  SpillStore spill_store(store_opts);
+  ProcessMemoryBudget& mb = ProcessMemoryBudget::Global();
+  mb.ResetForTest(16ULL << 20, 16ULL << 20, 16ULL << 20, false);
+  const ScopeExit mb_guard([&mb] { mb.ResetForTest(0); });
+  QueryMemoryCoordinator coord(&mb);
+
+  auto verify_mode = [&](bool force_spill) {
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(4ULL << 20, 256ULL << 10));
+    SpillableStore::Options opts;
+    opts.spill_store = &spill_store;
+    opts.grant = &grant;
+    opts.force_spill = force_spill;
+    opts.memory_budget_bytes = force_spill ? (16ULL << 10) : (2ULL << 20);
+    SpillableStore store(opts);
+
+    for (int64_t i = 0; i < 64; ++i) {
+      ASSERT_EQ(store.AppendRow(Row({Value(i), Value(std::string(64, 'm'))})),
+                Status::kSuccess);
+    }
+    ASSERT_EQ(store.Seal(), Status::kSuccess);
+
+    size_t view_rows = 0;
+    const DataChunk* view_ptr = nullptr;
+    DataChunk scratch;
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, has,
+                            store.NextChunkView(&view_ptr, &scratch));
+      if (!has) {
+        break;
+      }
+      ASSERT_NE(view_ptr, nullptr);
+      view_rows += view_ptr->Size();
+    }
+    EXPECT_EQ(view_rows, 64U);
+
+    ASSERT_EQ(store.ResetCursor(), Status::kSuccess);
+    size_t move_rows = 0;
+    DataChunk moved;
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, has, store.NextChunkMove(&moved));
+      if (!has) {
+        break;
+      }
+      move_rows += moved.Size();
+    }
+    EXPECT_EQ(move_rows, 64U);
+    EXPECT_EQ(store.ResetCursor(),
+              force_spill ? Status::kSuccess : StatusCode::kInvalidArgument);
+    store.Reset();
+    EXPECT_EQ(grant.UsedBytes(), 0U);
+  };
+
+  verify_mode(/*force_spill=*/false);
+  verify_mode(/*force_spill=*/true);
 }
 
 }  // namespace

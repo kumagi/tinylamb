@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/hash.hpp"
 #include "common/platform/extended_float.hpp"
 #include "common/status_or.hpp"
 #include "executor/detail/analytics_factorized_join.hpp"
@@ -3431,10 +3432,7 @@ Status FusedGroupProbe::Run(size_t w, FusedWorkerLocal& local,
                     callbacks.record_compact_split(local, packed_u64));
               } else if (local.compact_count_log) {
                 ++local.compact_count_inputs;
-                uint64_t h = packed_u64 + 0x9e3779b97f4a7c15ULL;
-                h = (h ^ (h >> 30U)) * 0xbf58476d1ce4e5b9ULL;
-                h = (h ^ (h >> 27U)) * 0x94d049bb133111ebULL;
-                h ^= h >> 31U;
+                const uint64_t h = SplitMix64(packed_u64);
                 local.compact_split_shards[h & (kCompactSplitShards - 1)]
                     .push_back(packed_u64);
               } else {

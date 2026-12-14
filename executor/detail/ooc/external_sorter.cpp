@@ -11,10 +11,12 @@
 #include <stdexcept>
 #include <utility>
 
+#include "common/container_util.hpp"
 #include "common/log_message.hpp"
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
 #include "common/scope_exit.hpp"
+#include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
 #include "transaction/transaction.hpp"
 #include "type/collation.hpp"
@@ -28,8 +30,24 @@ constexpr size_t kWriteBatchRows = 256;
 constexpr size_t kWriteBatchMaxBytes = 16ULL
                                        << 10;  // 16 KiB baseline decode unit
 constexpr size_t kPeakReportStepBytes = size_t{64} << 10;
+constexpr size_t kMaxRetainedScratchBytes = size_t{256} << 10;
 constexpr uint8_t kRunFormatDataChunk = 0x43;  // 'C'
 constexpr uint8_t kRunFormatRowBlock = 0x52;   // 'R'
+
+[[nodiscard]] size_t ComputeInitialWriterBufBytes(size_t budget) noexcept {
+  return budget > 0 ? std::clamp<size_t>(budget / 8, 4096, size_t{256} << 10)
+                    : (size_t{256} << 10);
+}
+
+[[nodiscard]] size_t ComputeWriteBatchMaxBytes(size_t writer_buf_bytes,
+                                               size_t budget) noexcept {
+  const size_t min_batch =
+      budget > 0
+          ? std::clamp<size_t>(budget / 8, size_t{4096}, kWriteBatchMaxBytes)
+          : kWriteBatchMaxBytes;
+  return std::clamp<size_t>(writer_buf_bytes / 4, min_batch,
+                            SpillStore::kBlockSize);
+}
 
 enum class KeyPreviewKind : uint8_t {
   kNone = 0,
@@ -47,24 +65,6 @@ enum class KeyPreviewKind : uint8_t {
   return kind == KeyPreviewKind::kSignedInt ||
          kind == KeyPreviewKind::kUnsignedInt ||
          kind == KeyPreviewKind::kDate || kind == KeyPreviewKind::kDouble;
-}
-
-template <typename Vec>
-void ReserveGeometric(Vec& vec, size_t extra) {
-  if (extra == 0) {
-    return;
-  }
-  const size_t cur = vec.size();
-  const size_t needed = (extra > std::numeric_limits<size_t>::max() - cur)
-                            ? std::numeric_limits<size_t>::max()
-                            : cur + extra;
-  if (needed <= vec.capacity()) {
-    return;
-  }
-  const size_t doubled = vec.capacity() > std::numeric_limits<size_t>::max() / 2
-                             ? std::numeric_limits<size_t>::max()
-                             : vec.capacity() * 2;
-  vec.reserve(std::max(needed, doubled));
 }
 
 // Writes a single tagged columnar DataChunk frame (`[tag='C'][u32
@@ -453,10 +453,7 @@ int ExternalSorter::CompareRows(const Row& lhs, const Row& rhs) const noexcept {
 // Lean proof: lean/TinylambOpt/ResearchProofs/StableRadix.lean (sound)
 bool ExternalSorter::TrySortRowsPackedTwoKey(
     const std::vector<Row>& rows, std::vector<uint32_t>* order_out) const {
-  const char* disable_env =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PACKED_ORDER_KEY");
-  if (disable_env != nullptr && disable_env[0] != '\0' &&
-      disable_env[0] != '0') {
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_PACKED_ORDER_KEY")) {
     return false;
   }
   const size_t n = rows.size();
@@ -486,10 +483,14 @@ bool ExternalSorter::TrySortRowsPackedTwoKey(
   };
   std::vector<PackedEntry> entries;
   std::vector<PackedEntry> scratch;
-  try {
-    entries.resize(n);
-    scratch.resize(n);
-  } catch (const std::bad_alloc&) {
+  if (!RunAllocSafe(
+           [&]() -> Status {
+             entries.resize(n);
+             scratch.resize(n);
+             return Status::kSuccess;
+           },
+           "packed order key scratch out of memory")
+           .ok()) {
     return false;
   }
 
@@ -853,60 +854,59 @@ int ExternalSorter::CompareKeyCells(const MergeStream& lhs,
 // resize/assign and the deep Value copy can allocate, so translate allocation
 // failure into a Status instead of terminating inside this noexcept helper.
 Status ExternalSorter::RefreshStreamKey(MergeStream* stream) noexcept {
-  try {
-    const size_t nk = key_orders_.size();
-    // Populate persistent scratch buffers and swap only on success: the loser
-    // tree compares stream->key_cells directly, so a partially written cache
-    // would corrupt ordering for every later comparison, while swapping avoids
-    // two fresh std::vector heap allocations per merged row.
-    key_refresh_cells_.resize(nk);
-    key_refresh_present_.assign(nk, 0);
-    uint64_t next_preview = 0;
-    uint8_t next_null_rank = 1;
-    uint8_t next_kind = 0;
-    if (!stream->eof && stream->has_row) {
-      const Row& row = stream->current_row;
-      for (size_t i = 0; i < nk; ++i) {
-        const size_t col_idx = options_.keys[i].column_index;
-        if (col_idx < row.Count()) {
-          key_refresh_present_[i] = 1;
-          key_refresh_cells_[i] = row[col_idx];
+  return RunAllocSafe(
+      [&]() -> Status {
+        const size_t nk = key_orders_.size();
+        // Populate persistent scratch buffers and swap only on success: the
+        // loser tree compares stream->key_cells directly, so a partially
+        // written cache would corrupt ordering for every later comparison,
+        // while swapping avoids two fresh std::vector heap allocations per
+        // merged row.
+        key_refresh_cells_.resize(nk);
+        key_refresh_present_.assign(nk, 0);
+        uint64_t next_preview = 0;
+        uint8_t next_null_rank = 1;
+        uint8_t next_kind = 0;
+        if (!stream->eof && stream->has_row) {
+          const Row& row = stream->current_row;
+          for (size_t i = 0; i < nk; ++i) {
+            const size_t col_idx = options_.keys[i].column_index;
+            if (col_idx < row.Count()) {
+              key_refresh_present_[i] = 1;
+              key_refresh_cells_[i] = row[col_idx];
+            } else {
+              key_refresh_cells_[i] = Value{};
+            }
+          }
+          if (nk > 0) {
+            if (key_refresh_present_[0] == 0 ||
+                key_refresh_cells_[0].IsNull()) {
+              next_null_rank = key_orders_[0].NullsFirst() ? 0 : 2;
+              next_kind = 0;
+              next_preview = 0;
+            } else {
+              next_null_rank = 1;
+              next_kind = static_cast<uint8_t>(EncodeKeyPreview(
+                  key_refresh_cells_[0], key_orders_[0].Ascending(),
+                  options_.keys[0].ignore_collation_tags,
+                  options_.keys[0].fold_ci_values,
+                  key_orders_[0].KeyCollation(), &next_preview));
+            }
+          }
         } else {
-          key_refresh_cells_[i] = Value{};
+          for (size_t i = 0; i < nk; ++i) {
+            key_refresh_cells_[i] = Value{};
+          }
         }
-      }
-      if (nk > 0) {
-        if (key_refresh_present_[0] == 0 || key_refresh_cells_[0].IsNull()) {
-          next_null_rank = key_orders_[0].NullsFirst() ? 0 : 2;
-          next_kind = 0;
-          next_preview = 0;
-        } else {
-          next_null_rank = 1;
-          next_kind = static_cast<uint8_t>(EncodeKeyPreview(
-              key_refresh_cells_[0], key_orders_[0].Ascending(),
-              options_.keys[0].ignore_collation_tags,
-              options_.keys[0].fold_ci_values, key_orders_[0].KeyCollation(),
-              &next_preview));
-        }
-      }
-    } else {
-      for (size_t i = 0; i < nk; ++i) {
-        key_refresh_cells_[i] = Value{};
-      }
-    }
-    stream->key_cells.swap(key_refresh_cells_);
-    stream->key_present.swap(key_refresh_present_);
-    stream->key0_preview = next_preview;
-    stream->key0_null_rank = next_null_rank;
-    stream->key0_kind = next_kind;
-  } catch (const std::bad_alloc&) {
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "ExternalSorter key refresh out of memory");
-  } catch (const std::length_error&) {
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "ExternalSorter key refresh too large");
-  }
-  return Status::kSuccess;
+        stream->key_cells.swap(key_refresh_cells_);
+        stream->key_present.swap(key_refresh_present_);
+        stream->key0_preview = next_preview;
+        stream->key0_null_rank = next_null_rank;
+        stream->key0_kind = next_kind;
+        return Status::kSuccess;
+      },
+      "ExternalSorter key refresh out of memory",
+      StatusCode::kMemoryLimitExceeded, "ExternalSorter key refresh too large");
 }
 
 // Fast pre-check for the TopK heap. This duplicates SortKeyOrder::Compare
@@ -1024,20 +1024,6 @@ bool ExternalSorter::ShouldSkipTopKChunkRow(
         cmp = order.Ascending() ? c : -c;
         break;
       }
-      case ValueType::kVarChar: {
-        if (col.HasMixedCollation() || rhs.IsInterval()) {
-          return false;
-        }
-        const Collation resolved = ResolveCollation(
-            order.KeyCollation(),
-            ResolveCollation(col.ColumnCollation(), CollationOf(rhs)));
-        const std::string_view lv = col.StringData()[row_idx];
-        const std::string_view rv = rhs.value.varchar_value;
-        const int c = CompareVarCharForOrderBy(
-            lv, rv, resolved == Collation::kCaseInsensitive);
-        cmp = order.Ascending() ? c : -c;
-        break;
-      }
       default:
         return false;
     }
@@ -1125,33 +1111,30 @@ Status ExternalSorter::WriteSortedRun(std::vector<Row>* rows,
         StatusCode::kMemoryLimitExceeded,
         "ExternalSorter exceeded memory budget with no SpillStore");
   }
+  RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   std::vector<uint32_t> order;
   const bool use_indexed = rows->size() <= std::numeric_limits<uint32_t>::max();
-  try {
-    if (use_indexed) {
-      BuildSortedOrder(*rows, &order);
-    } else {
-      std::stable_sort(
-          rows->begin(), rows->end(),
-          [this](const Row& a, const Row& b) { return RowPrecedes(a, b); });
-      if (options_.limit.has_value() && rows->size() > *options_.limit) {
-        rows->resize(*options_.limit);
-      }
-    }
-  } catch (const std::bad_alloc&) {
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "ExternalSorter run sort out of memory");
-  } catch (const std::length_error&) {
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "ExternalSorter run resize too large");
-  }
+  RETURN_IF_FAIL(RunAllocSafe(
+      [&]() -> Status {
+        if (use_indexed) {
+          BuildSortedOrder(*rows, &order);
+        } else {
+          std::stable_sort(
+              rows->begin(), rows->end(),
+              [this](const Row& a, const Row& b) { return RowPrecedes(a, b); });
+          if (options_.limit.has_value() && rows->size() > *options_.limit) {
+            rows->resize(*options_.limit);
+          }
+        }
+        return Status::kSuccess;
+      },
+      "ExternalSorter run sort out of memory", StatusCode::kMemoryLimitExceeded,
+      "ExternalSorter run resize too large"));
 
   const size_t budget = EffectiveBudgetBytes();
-  const size_t writer_buf =
-      budget > 0 ? std::clamp<size_t>(budget / 8, 4096, size_t{256} << 10)
-                 : (size_t{256} << 10);
-  const size_t write_batch_max_bytes = std::clamp<size_t>(
-      writer_buf / 4, kWriteBatchMaxBytes, SpillStore::kBlockSize);
+  const size_t writer_buf = ComputeInitialWriterBufBytes(budget);
+  const size_t write_batch_max_bytes =
+      ComputeWriteBatchMaxBytes(writer_buf, budget);
   SpillSegmentWriter writer(options_.spill_store, writer_buf);
   RETURN_IF_FAIL(writer.EnsureOpen());
 
@@ -1178,6 +1161,10 @@ Status ExternalSorter::WriteSortedRun(std::vector<Row>* rows,
           &writer, *rows,
           std::span<const uint32_t>(order.data() + idx, batch_end - idx),
           &chunk_scratch, &scratch));
+      if (scratch.capacity() > kMaxRetainedScratchBytes) {
+        std::string().swap(scratch);
+        chunk_scratch.Reset();
+      }
       idx = batch_end;
       if ((idx & 4095U) < kWriteBatchRows) {
         RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
@@ -1205,6 +1192,10 @@ Status ExternalSorter::WriteSortedRun(std::vector<Row>* rows,
       RETURN_IF_FAIL(WriteTaggedRowSlice(
           &writer, std::span<const Row>(rows->data() + idx, batch_end - idx),
           &chunk_scratch, &scratch));
+      if (scratch.capacity() > kMaxRetainedScratchBytes) {
+        std::string().swap(scratch);
+        chunk_scratch.Reset();
+      }
       idx = batch_end;
       if ((idx & 4095U) < kWriteBatchRows) {
         RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
@@ -1225,17 +1216,17 @@ Status ExternalSorter::FlushCurrentRun() {
   if (in_limit_heap_) {
     in_limit_heap_ = false;
   }
-  try {
-    ReserveGeometric(run_segments_, 1);
-  } catch (const std::bad_alloc&) {
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "ExternalSorter run directory out of memory");
-  }
+  RETURN_IF_FAIL(RunAllocSafe(
+      [&]() -> Status {
+        ReserveGeometric(run_segments_, 1);
+        return Status::kSuccess;
+      },
+      "ExternalSorter run directory out of memory"));
   SpillSegmentId seg = kInvalidSpillSegmentId;
   RETURN_IF_FAIL(WriteSortedRun(&run_rows_, &seg));
   run_segments_.push_back(seg);
   ++run_count_;
-  run_rows_.clear();
+  std::vector<Row>().swap(run_rows_);
   run_bytes_ = 0;
   if (grant_cache_.has_value()) {
     grant_cache_->ReleaseAll();
@@ -1261,16 +1252,13 @@ Status ExternalSorter::ForceSpillCurrentRun() {
 }
 
 Status ExternalSorter::AddRow(const Row& row) {
-  try {
-    Row copy = row;
-    return AddRow(std::move(copy));
-  } catch (const std::bad_alloc&) {
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "ExternalSorter row copy out of memory");
-  } catch (const std::length_error&) {
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "ExternalSorter row copy too large");
-  }
+  return RunAllocSafe(
+      [&]() -> Status {
+        Row copy = row;
+        return AddRow(std::move(copy));
+      },
+      "ExternalSorter row copy out of memory", StatusCode::kMemoryLimitExceeded,
+      "ExternalSorter row copy too large");
 }
 
 Status ExternalSorter::AddRow(Row&& row) {
@@ -1281,6 +1269,9 @@ Status ExternalSorter::AddRow(Row&& row) {
   if (options_.spill_store != nullptr && spill_store_alive_.expired()) {
     return StatusError(StatusCode::kInvalidArgument,
                        "spill store is no longer alive");
+  }
+  if ((total_rows_ & 4095U) == 0) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   }
   if (options_.limit.has_value() && *options_.limit == 0) {
     // Every submitted row is dropped, but still contributes to TotalRows().
@@ -1373,49 +1364,43 @@ Status ExternalSorter::AddRow(Row&& row) {
       }
       ObservePeakMemory(row_bytes);
       std::vector<Row> single;
-      try {
-        single.push_back(std::move(row));
-      } catch (const std::bad_alloc&) {
-        return StatusError(StatusCode::kMemoryLimitExceeded,
-                           "ExternalSorter single-row buffer out of memory");
-      } catch (const std::length_error&) {
-        return StatusError(StatusCode::kMemoryLimitExceeded,
-                           "ExternalSorter single-row buffer too large");
-      }
+      RETURN_IF_FAIL(RunAllocSafe(
+          [&]() -> Status {
+            single.push_back(std::move(row));
+            return Status::kSuccess;
+          },
+          "ExternalSorter single-row buffer out of memory",
+          StatusCode::kMemoryLimitExceeded,
+          "ExternalSorter single-row buffer too large"));
       SpillSegmentId seg = kInvalidSpillSegmentId;
       RETURN_IF_FAIL(WriteSortedRun(&single, &seg));
-      try {
-        run_segments_.push_back(seg);
-      } catch (const std::bad_alloc&) {
-        options_.spill_store->DropSegment(seg);
-        return StatusError(StatusCode::kMemoryLimitExceeded,
-                           "ExternalSorter run list out of memory");
-      } catch (const std::length_error&) {
-        options_.spill_store->DropSegment(seg);
-        return StatusError(StatusCode::kMemoryLimitExceeded,
-                           "ExternalSorter run list too large");
-      }
+      RETURN_IF_FAIL(RunAllocSafeWithRollback(
+          [&]() -> Status {
+            run_segments_.push_back(seg);
+            return Status::kSuccess;
+          },
+          [&]() noexcept { options_.spill_store->DropSegment(seg); },
+          "ExternalSorter run list out of memory",
+          StatusCode::kMemoryLimitExceeded,
+          "ExternalSorter run list too large"));
       ++run_count_;
       spilled_ = true;
       return Status::kSuccess;
     }
   }
 
-  try {
-    run_rows_.push_back(std::move(row));
-  } catch (const std::bad_alloc&) {
-    if (row_grant_reserved) {
-      grant_cache_->Release(row_bytes);
-    }
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "ExternalSorter row buffer out of memory");
-  } catch (const std::length_error&) {
-    if (row_grant_reserved) {
-      grant_cache_->Release(row_bytes);
-    }
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "ExternalSorter row buffer too large");
-  }
+  RETURN_IF_FAIL(RunAllocSafeWithRollback(
+      [&]() -> Status {
+        run_rows_.push_back(std::move(row));
+        return Status::kSuccess;
+      },
+      [&]() noexcept {
+        if (row_grant_reserved) {
+          grant_cache_->Release(row_bytes);
+        }
+      },
+      "ExternalSorter row buffer out of memory",
+      StatusCode::kMemoryLimitExceeded, "ExternalSorter row buffer too large"));
   run_bytes_ += row_bytes;
   ObservePeakMemory(run_bytes_);
 
@@ -1425,98 +1410,109 @@ Status ExternalSorter::AddRow(Row&& row) {
   return Status::kSuccess;
 }
 
-Status ExternalSorter::AddChunk(const DataChunk& chunk) try {
-  for (size_t r = 0; r < chunk.Size(); ++r) {
-    RETURN_IF_FAIL(AddRow(chunk.RowAt(r)));
-  }
-  return Status::kSuccess;
-} catch (const std::length_error&) {
-  return Status::kTooBigData;
-} catch (const std::bad_alloc&) {
-  return Status::kMemoryLimitExceeded;
+Status ExternalSorter::AddChunk(const DataChunk& chunk) {
+  return RunAllocSafe(
+      [&]() -> Status {
+        for (size_t r = 0; r < chunk.Size(); ++r) {
+          RETURN_IF_FAIL(AddRow(chunk.RowAt(r)));
+        }
+        return Status::kSuccess;
+      },
+      "ExternalSorter AddChunk out of memory", StatusCode::kTooBigData);
 }
 
-Status ExternalSorter::AdvanceMergeStream(MergeStream* stream) try {
-  if (stream->eof || stream->has_row) {
-    return Status::kSuccess;
-  }
-  if (stream->pushback_row.has_value()) {
-    stream->current_row = std::move(*stream->pushback_row);
-    stream->pushback_row.reset();
-    stream->has_row = true;
-    return Status::kSuccess;
-  }
-  while (true) {
-    if (stream->chunk_row_idx < stream->chunk_buf.Size()) {
-      stream->current_row = stream->chunk_buf.RowAt(stream->chunk_row_idx++);
-      stream->has_row = true;
-      return Status::kSuccess;
-    }
-    if (stream->row_buf_idx < stream->row_buf.size()) {
-      stream->current_row = std::move(stream->row_buf[stream->row_buf_idx++]);
-      stream->has_row = true;
-      return Status::kSuccess;
-    }
-    RETURN_IF_FAIL(stream->reader->Open());
-    if (stream->reader->Eof()) {
-      stream->chunk_buf.Reset();
-      stream->chunk_row_idx = 0;
-      stream->row_buf.clear();
-      stream->row_buf_idx = 0;
-      stream->current_row = Row();
-      stream->has_row = false;
-      stream->eof = true;
-      return Status::kSuccess;
-    }
-    const uint64_t saved_offset = stream->reader->Offset();
-    bool committed = false;
-    const ScopeExit rollback([&] {
-      if (!committed) {
-        stream->chunk_buf.Reset();
-        stream->chunk_row_idx = 0;
-        stream->row_buf.clear();
-        stream->row_buf_idx = 0;
-        if (const Status status = stream->reader->Seek(saved_offset);
-            !status.ok()) {
-          LOG(WARN) << "Could not restore sort merge cursor: " << status;
+Status ExternalSorter::AdvanceMergeStream(MergeStream* stream) {
+  return RunAllocSafe(
+      [&]() -> Status {
+        if (stream->eof || stream->has_row) {
+          return Status::kSuccess;
         }
-      }
-    });
-    uint8_t tag = 0;
-    RETURN_IF_FAIL(stream->reader->ReadExact(&tag, sizeof(tag)));
-    if (tag == kRunFormatDataChunk) {
-      stream->chunk_buf.Reset();
-      stream->chunk_row_idx = 0;
-      ASSIGN_OR_RETURN(bool, got,
-                       ReadDataChunk(stream->reader.get(), &stream->chunk_buf,
-                                     &stream->decode_scratch));
-      if (!got) {
-        return StatusError(StatusCode::kCorrupt,
-                           "truncated DataChunk sort run frame");
-      }
-      committed = true;
-    } else if (tag == kRunFormatRowBlock) {
-      stream->row_buf.clear();
-      stream->row_buf_idx = 0;
-      ASSIGN_OR_RETURN(bool, got,
-                       ReadRowBlock(stream->reader.get(), &stream->row_buf,
-                                    &stream->decode_scratch));
-      if (!got) {
-        return StatusError(StatusCode::kCorrupt,
-                           "truncated RowBlock sort run frame");
-      }
-      committed = true;
-    } else {
-      return StatusError(StatusCode::kCorrupt,
-                         "unknown ExternalSorter run frame tag");
-    }
-  }
-} catch (const std::bad_alloc&) {
-  return StatusError(StatusCode::kMemoryLimitExceeded,
-                     "ExternalSorter merge stream read out of memory");
-} catch (const std::length_error&) {
-  return StatusError(StatusCode::kMemoryLimitExceeded,
-                     "ExternalSorter merge stream read too large");
+        if (stream->pushback_row.has_value()) {
+          stream->current_row = std::move(*stream->pushback_row);
+          stream->pushback_row.reset();
+          stream->has_row = true;
+          return Status::kSuccess;
+        }
+        while (true) {
+          if (stream->chunk_row_idx < stream->chunk_buf.Size()) {
+            stream->current_row =
+                stream->chunk_buf.RowAt(stream->chunk_row_idx++);
+            stream->has_row = true;
+            return Status::kSuccess;
+          }
+          if (stream->row_buf_idx < stream->row_buf.size()) {
+            stream->current_row =
+                std::move(stream->row_buf[stream->row_buf_idx++]);
+            stream->has_row = true;
+            return Status::kSuccess;
+          }
+          RETURN_IF_FAIL(stream->reader->Open());
+          if (stream->reader->Eof()) {
+            stream->chunk_buf.Reset();
+            stream->chunk_row_idx = 0;
+            std::vector<Row>().swap(stream->row_buf);
+            stream->row_buf_idx = 0;
+            std::string().swap(stream->decode_scratch);
+            stream->current_row = Row();
+            stream->has_row = false;
+            stream->eof = true;
+            return Status::kSuccess;
+          }
+          const uint64_t saved_offset = stream->reader->Offset();
+          bool committed = false;
+          const ScopeExit rollback([&] {
+            if (!committed) {
+              stream->chunk_buf.Reset();
+              stream->chunk_row_idx = 0;
+              stream->row_buf.clear();
+              stream->row_buf_idx = 0;
+              if (const Status status = stream->reader->Seek(saved_offset);
+                  !status.ok()) {
+                LOG(WARN) << "Could not restore sort merge cursor: " << status;
+              }
+            }
+          });
+          uint8_t tag = 0;
+          RETURN_IF_FAIL(stream->reader->ReadExact(&tag, sizeof(tag)));
+          if (tag == kRunFormatDataChunk) {
+            stream->chunk_buf.Reset();
+            stream->chunk_row_idx = 0;
+            ASSIGN_OR_RETURN(
+                bool, got,
+                ReadDataChunk(stream->reader.get(), &stream->chunk_buf,
+                              &stream->decode_scratch));
+            if (!got) {
+              return StatusError(StatusCode::kCorrupt,
+                                 "truncated DataChunk sort run frame");
+            }
+            if (stream->decode_scratch.capacity() > kMaxRetainedScratchBytes) {
+              std::string().swap(stream->decode_scratch);
+            }
+            committed = true;
+          } else if (tag == kRunFormatRowBlock) {
+            stream->row_buf.clear();
+            stream->row_buf_idx = 0;
+            ASSIGN_OR_RETURN(
+                bool, got,
+                ReadRowBlock(stream->reader.get(), &stream->row_buf,
+                             &stream->decode_scratch));
+            if (!got) {
+              return StatusError(StatusCode::kCorrupt,
+                                 "truncated RowBlock sort run frame");
+            }
+            if (stream->decode_scratch.capacity() > kMaxRetainedScratchBytes) {
+              std::string().swap(stream->decode_scratch);
+            }
+            committed = true;
+          } else {
+            return StatusError(StatusCode::kCorrupt,
+                               "unknown ExternalSorter run frame tag");
+          }
+        }
+      },
+      "ExternalSorter merge stream read out of memory",
+      StatusCode::kMemoryLimitExceeded,
+      "ExternalSorter merge stream read too large");
 }
 
 void ExternalSorter::ComputeMergeGeometry(
@@ -1530,14 +1526,17 @@ void ExternalSorter::ComputeMergeGeometry(
     return;
   }
   // Scale I/O buffers up to 256 KiB and fan-in up to 128 on large budgets
-  // (`OOC-06`), while preserving bounded fan-in under tight budgets.
+  // (`OOC-06`), while accounting for both writer staging and each stream's
+  // reader buffer + encoded/decoded batch pair (`2 * batch_max`).
   const size_t rbuf = std::clamp<size_t>(budget / 32, 4096, size_t{256} << 10);
   const size_t wbuf = std::clamp<size_t>(budget / 16, 4096, size_t{256} << 10);
+  const size_t initial_wbuf = ComputeInitialWriterBufBytes(budget);
+  const size_t stream_batch = ComputeWriteBatchMaxBytes(initial_wbuf, budget);
+  const size_t merge_batch = ComputeWriteBatchMaxBytes(wbuf, budget);
+  const size_t writer_footprint = wbuf + (2 * merge_batch);
   const size_t usable_for_readers =
-      budget > wbuf ? (budget - wbuf) : (budget / 2);
-  // Each merge stream holds `rbuf` plus a decoded batch (up to
-  // SpillStore::kBlockSize = 64 KiB).
-  const size_t per_stream = rbuf + SpillStore::kBlockSize;
+      budget > writer_footprint ? (budget - writer_footprint) : (budget / 2);
+  const size_t per_stream = rbuf + (2 * stream_batch);
   const size_t fan_in = std::clamp<size_t>(
       usable_for_readers / std::max<size_t>(per_stream, 8192), 2, 128);
   *reader_buf_out = rbuf;
@@ -1553,120 +1552,137 @@ Status ExternalSorter::MergeRunGroup(std::span<const SpillSegmentId> inputs,
     return StatusError(StatusCode::kInvalidArgument,
                        "spill store is no longer alive");
   }
-  try {
-    std::vector<MergeStream> streams(inputs.size());
+  return RunAllocSafe(
+      [&]() -> Status {
+        std::vector<MergeStream> streams(inputs.size());
 
-    for (size_t i = 0; i < inputs.size(); ++i) {
-      streams[i].reader = std::make_unique<SpillSegmentReader>(
-          options_.spill_store, inputs[i], reader_buf_bytes);
-      RETURN_IF_FAIL(AdvanceMergeStream(&streams[i]));
-      RETURN_IF_FAIL(RefreshStreamKey(&streams[i]));
-    }
-    // P34/61: loser tree on cached key cells; equal keys break by stream
-    // index (run order), keeping the merge deterministic.
-    const auto key_beats = [this, &streams](int a, int b) {
-      const int cmp = CompareKeyCells(streams[a], streams[b]);
-      return cmp < 0 || (cmp == 0 && a < b);
-    };
-    std::vector<uint8_t> initial_active(inputs.size(), 1);
-    for (size_t i = 0; i < inputs.size(); ++i) {
-      initial_active[i] = streams[i].eof ? 0 : 1;
-    }
-    LoserMerge tree;
-    tree.Build(inputs.size(), initial_active, key_beats);
+        for (size_t i = 0; i < inputs.size(); ++i) {
+          streams[i].reader = std::make_unique<SpillSegmentReader>(
+              options_.spill_store, inputs[i], reader_buf_bytes);
+          RETURN_IF_FAIL(AdvanceMergeStream(&streams[i]));
+          RETURN_IF_FAIL(RefreshStreamKey(&streams[i]));
+        }
+        // P34/61: loser tree on cached key cells; equal keys break by stream
+        // index (run order), keeping the merge deterministic.
+        const auto key_beats = [this, &streams](int a, int b) {
+          const int cmp = CompareKeyCells(streams[a], streams[b]);
+          return cmp < 0 || (cmp == 0 && a < b);
+        };
+        std::vector<uint8_t> initial_active(inputs.size(), 1);
+        for (size_t i = 0; i < inputs.size(); ++i) {
+          initial_active[i] = streams[i].eof ? 0 : 1;
+        }
+        LoserMerge tree;
+        tree.Build(inputs.size(), initial_active, key_beats);
 
-    SpillSegmentWriter writer(options_.spill_store, writer_buf_bytes);
-    RETURN_IF_FAIL(writer.EnsureOpen());
+        SpillSegmentWriter writer(options_.spill_store, writer_buf_bytes);
+        RETURN_IF_FAIL(writer.EnsureOpen());
 
-    std::vector<Row> batch;
-    batch.reserve(kWriteBatchRows);
-    size_t batch_bytes = 0;
-    const size_t write_batch_max_bytes = std::clamp<size_t>(
-        writer_buf_bytes / 4, kWriteBatchMaxBytes, SpillStore::kBlockSize);
-    DataChunk chunk_scratch;
-    std::string write_scratch;
-    size_t written = 0;
+        std::vector<Row> batch;
+        batch.reserve(kWriteBatchRows);
+        size_t batch_bytes = 0;
+        const size_t write_batch_max_bytes =
+            ComputeWriteBatchMaxBytes(writer_buf_bytes, EffectiveBudgetBytes());
+        DataChunk chunk_scratch;
+        std::string write_scratch;
+        size_t written = 0;
 
-    while (tree.Top() >= 0) {
-      if ((written & 4095U) == 0) {
-        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
-      }
-      if (options_.limit.has_value() && written >= *options_.limit) {
-        // Top-N pruning: only the first `limit` rows of a merge can hold the
-        // global top-N, so leaving the rest unread is intentional. The limit is
-        // fixed in Options at construction (Reset() cannot clear it), so a
-        // limit-less sorter never enters this branch and cannot lose runs.
-        break;
-      }
-      const auto idx = static_cast<size_t>(tree.Top());
+        while (tree.Top() >= 0) {
+          if ((written & 4095U) == 0) {
+            RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+          }
+          if (options_.limit.has_value() && written >= *options_.limit) {
+            // Top-N pruning: only the first `limit` rows of a merge can hold
+            // the global top-N, so leaving the rest unread is intentional. The
+            // limit is fixed in Options at construction (Reset() cannot clear
+            // it), so a limit-less sorter never enters this branch and cannot
+            // lose runs.
+            break;
+          }
+          const auto idx = static_cast<size_t>(tree.Top());
 
-      Row row = std::move(streams[idx].current_row);
-      streams[idx].has_row = false;
-      batch_bytes += EstimateRowMemoryBytes(row);
-      batch.push_back(std::move(row));
-      ++written;
+          const size_t row_bytes =
+              EstimateRowMemoryBytes(streams[idx].current_row);
+          if (!batch.empty() &&
+              (batch.size() >= kWriteBatchRows ||
+               row_bytes > write_batch_max_bytes -
+                               std::min(batch_bytes, write_batch_max_bytes))) {
+            RETURN_IF_FAIL(WriteTaggedRowSlice(&writer, batch, &chunk_scratch,
+                                               &write_scratch));
+            batch.clear();
+            batch_bytes = 0;
+            if (write_scratch.capacity() > kMaxRetainedScratchBytes) {
+              std::string().swap(write_scratch);
+              chunk_scratch.Reset();
+            }
+          }
 
-      if (batch.size() >= kWriteBatchRows ||
-          batch_bytes >= write_batch_max_bytes) {
-        RETURN_IF_FAIL(WriteTaggedRowSlice(&writer, batch, &chunk_scratch,
-                                           &write_scratch));
-        batch.clear();
-        batch_bytes = 0;
-      }
+          Row row = std::move(streams[idx].current_row);
+          streams[idx].has_row = false;
+          batch_bytes += row_bytes;
+          batch.push_back(std::move(row));
+          ++written;
 
-      RETURN_IF_FAIL(AdvanceMergeStream(&streams[idx]));
-      RETURN_IF_FAIL(RefreshStreamKey(&streams[idx]));
-      tree.SetActive(idx, !streams[idx].eof);
-      tree.Replay(static_cast<int>(idx), key_beats);
-    }
+          if (batch.size() >= kWriteBatchRows ||
+              batch_bytes >= write_batch_max_bytes) {
+            RETURN_IF_FAIL(WriteTaggedRowSlice(&writer, batch, &chunk_scratch,
+                                               &write_scratch));
+            batch.clear();
+            batch_bytes = 0;
+            if (write_scratch.capacity() > kMaxRetainedScratchBytes) {
+              std::string().swap(write_scratch);
+              chunk_scratch.Reset();
+            }
+          }
 
-    if (!batch.empty()) {
-      RETURN_IF_FAIL(
-          WriteTaggedRowSlice(&writer, batch, &chunk_scratch, &write_scratch));
-      batch.clear();
-    }
-    ASSIGN_OR_RETURN(SpillSegmentId, out_id, writer.Finish(true));
-    spilled_bytes_ += writer.BytesWritten();
-    *merged_out = out_id;
-    return Status::kSuccess;
-  } catch (const std::bad_alloc&) {
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "ExternalSorter merge allocation out of memory");
-  } catch (const std::length_error&) {
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "ExternalSorter merge allocation too large");
-  }
+          RETURN_IF_FAIL(AdvanceMergeStream(&streams[idx]));
+          RETURN_IF_FAIL(RefreshStreamKey(&streams[idx]));
+          tree.SetActive(idx, !streams[idx].eof);
+          tree.Replay(static_cast<int>(idx), key_beats);
+        }
+
+        if (!batch.empty()) {
+          RETURN_IF_FAIL(WriteTaggedRowSlice(&writer, batch, &chunk_scratch,
+                                             &write_scratch));
+          batch.clear();
+        }
+        ASSIGN_OR_RETURN(SpillSegmentId, out_id, writer.Finish(true));
+        spilled_bytes_ += writer.BytesWritten();
+        *merged_out = out_id;
+        return Status::kSuccess;
+      },
+      "ExternalSorter merge allocation out of memory",
+      StatusCode::kMemoryLimitExceeded,
+      "ExternalSorter merge allocation too large");
 }
 
 Status ExternalSorter::OpenFinalMergeStreams(size_t reader_buf_bytes) {
-  try {
-    final_streams_.clear();
-    final_merge_ = std::make_unique<LoserMerge>();
-    final_streams_.resize(run_segments_.size());
+  return RunAllocSafe(
+      [&]() -> Status {
+        final_streams_.clear();
+        final_merge_ = std::make_unique<LoserMerge>();
+        final_streams_.resize(run_segments_.size());
 
-    for (size_t i = 0; i < run_segments_.size(); ++i) {
-      final_streams_[i].reader = std::make_unique<SpillSegmentReader>(
-          options_.spill_store, run_segments_[i], reader_buf_bytes);
-      RETURN_IF_FAIL(AdvanceMergeStream(&final_streams_[i]));
-      RETURN_IF_FAIL(RefreshStreamKey(&final_streams_[i]));
-    }
-    const auto key_beats = [this](int a, int b) {
-      const int cmp = CompareKeyCells(final_streams_[a], final_streams_[b]);
-      return cmp < 0 || (cmp == 0 && a < b);
-    };
-    std::vector<uint8_t> initial_active(run_segments_.size(), 1);
-    for (size_t i = 0; i < run_segments_.size(); ++i) {
-      initial_active[i] = final_streams_[i].eof ? 0 : 1;
-    }
-    final_merge_->Build(run_segments_.size(), initial_active, key_beats);
-    return Status::kSuccess;
-  } catch (const std::bad_alloc&) {
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "ExternalSorter final merge allocation out of memory");
-  } catch (const std::length_error&) {
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "ExternalSorter final merge allocation too large");
-  }
+        for (size_t i = 0; i < run_segments_.size(); ++i) {
+          final_streams_[i].reader = std::make_unique<SpillSegmentReader>(
+              options_.spill_store, run_segments_[i], reader_buf_bytes);
+          RETURN_IF_FAIL(AdvanceMergeStream(&final_streams_[i]));
+          RETURN_IF_FAIL(RefreshStreamKey(&final_streams_[i]));
+        }
+        const auto key_beats = [this](int a, int b) {
+          const int cmp = CompareKeyCells(final_streams_[a], final_streams_[b]);
+          return cmp < 0 || (cmp == 0 && a < b);
+        };
+        std::vector<uint8_t> initial_active(run_segments_.size(), 1);
+        for (size_t i = 0; i < run_segments_.size(); ++i) {
+          initial_active[i] = final_streams_[i].eof ? 0 : 1;
+        }
+        final_merge_->Build(run_segments_.size(), initial_active, key_beats);
+        return Status::kSuccess;
+      },
+      "ExternalSorter final merge allocation out of memory",
+      StatusCode::kMemoryLimitExceeded,
+      "ExternalSorter final merge allocation too large");
 }
 
 Status ExternalSorter::Finish() {
@@ -1681,31 +1697,34 @@ Status ExternalSorter::Finish() {
   }
 
   if (!spilled_) {
-    try {
-      in_mem_order_.clear();
-      if (in_limit_heap_) {
-        auto less_fn = [this](const Row& a, const Row& b) {
-          return RowPrecedes(a, b);
-        };
-        std::sort_heap(run_rows_.begin(), run_rows_.end(), less_fn);
-        in_limit_heap_ = false;
-        if (options_.limit.has_value() && run_rows_.size() > *options_.limit) {
-          run_rows_.resize(*options_.limit);
-        }
-      } else if (run_rows_.size() <= std::numeric_limits<uint32_t>::max()) {
-        BuildSortedOrder(run_rows_, &in_mem_order_);
-      } else {
-        std::stable_sort(
-            run_rows_.begin(), run_rows_.end(),
-            [this](const Row& a, const Row& b) { return RowPrecedes(a, b); });
-        if (options_.limit.has_value() && run_rows_.size() > *options_.limit) {
-          run_rows_.resize(*options_.limit);
-        }
-      }
-    } catch (const std::bad_alloc&) {
-      return StatusError(StatusCode::kMemoryLimitExceeded,
-                         "ExternalSorter::Finish out of memory");
-    }
+    RETURN_IF_FAIL(RunAllocSafe(
+        [&]() -> Status {
+          in_mem_order_.clear();
+          if (in_limit_heap_) {
+            auto less_fn = [this](const Row& a, const Row& b) {
+              return RowPrecedes(a, b);
+            };
+            std::sort_heap(run_rows_.begin(), run_rows_.end(), less_fn);
+            in_limit_heap_ = false;
+            if (options_.limit.has_value() &&
+                run_rows_.size() > *options_.limit) {
+              run_rows_.resize(*options_.limit);
+            }
+          } else if (run_rows_.size() <= std::numeric_limits<uint32_t>::max()) {
+            BuildSortedOrder(run_rows_, &in_mem_order_);
+          } else {
+            std::stable_sort(run_rows_.begin(), run_rows_.end(),
+                             [this](const Row& a, const Row& b) {
+                               return RowPrecedes(a, b);
+                             });
+            if (options_.limit.has_value() &&
+                run_rows_.size() > *options_.limit) {
+              run_rows_.resize(*options_.limit);
+            }
+          }
+          return Status::kSuccess;
+        },
+        "ExternalSorter::Finish out of memory"));
     in_mem_cursor_ = 0;
     emitted_rows_ = 0;
     finished_ = true;
@@ -1887,78 +1906,87 @@ StatusOr<bool> ExternalSorter::NextRow(Row* row_out) {
 }
 
 StatusOr<bool> ExternalSorter::NextChunk(DataChunk* chunk_out,
-                                         size_t max_rows) try {
+                                         size_t max_rows) {
   if (chunk_out == nullptr || max_rows == 0) {
     return StatusError(StatusCode::kInvalidArgument,
                        "invalid arguments in ExternalSorter::NextChunk");
   }
-  chunk_out->Reset();
-  std::vector<Row> staged;
-  Row row;
-  while (staged.size() < max_rows) {
-    StatusOr<bool> next = NextRow(&row);
-    if (!next.HasValue()) {
-      if (!staged.empty()) {
-        // Restore already-pulled rows so a retry after a transient read error
-        // does not drop them.
-        const size_t restored = staged.size();
-        if (next_chunk_pushback_idx_ < next_chunk_pushback_.size()) {
-          for (size_t i = next_chunk_pushback_idx_;
-               i < next_chunk_pushback_.size(); ++i) {
-            staged.push_back(std::move(next_chunk_pushback_[i]));
+  return RunAllocSafeWithRollback(
+      [&]() -> StatusOr<bool> {
+        chunk_out->Reset();
+        const bool reusing_pushback =
+            (next_chunk_pushback_idx_ == next_chunk_pushback_.size());
+        std::vector<Row> staged;
+        if (reusing_pushback) {
+          // Reuse `next_chunk_pushback_` as cleared per-sorter scratch when no
+          // retry rows are pending so `NextChunk` avoids per-batch vector
+          // allocations while `Reset()` and `~ExternalSorter()` still release
+          // the buffer.
+          staged.swap(next_chunk_pushback_);
+          staged.clear();
+          next_chunk_pushback_idx_ = 0;
+        }
+        ScopeExit restore_scratch([&]() noexcept {
+          if (reusing_pushback) {
+            staged.clear();
+            next_chunk_pushback_.swap(staged);
+            next_chunk_pushback_idx_ = 0;
           }
+        });
+        const size_t reserve_rows =
+            std::min<size_t>(max_rows, kDefaultVectorSize);
+        if (staged.capacity() < reserve_rows) {
+          staged.reserve(reserve_rows);
         }
-        next_chunk_pushback_ = std::move(staged);
-        next_chunk_pushback_idx_ = 0;
-        emitted_rows_ -= restored;
-      }
-      chunk_out->Reset();
-      return next.GetStatus();
-    }
-    if (!next.Value()) {
-      break;
-    }
-    staged.push_back(std::move(row));
-  }
-  for (size_t i = 0; i < staged.size(); ++i) {
-    try {
-      chunk_out->Append(staged[i]);
-    } catch (const std::length_error&) {
-      // Preserve all un-returned rows for retry.
-      const size_t restored = staged.size();
-      if (next_chunk_pushback_idx_ < next_chunk_pushback_.size()) {
-        for (size_t j = next_chunk_pushback_idx_;
-             j < next_chunk_pushback_.size(); ++j) {
-          staged.push_back(std::move(next_chunk_pushback_[j]));
+        auto restore_to_pushback = [&]() {
+          const size_t restored = staged.size();
+          if (next_chunk_pushback_idx_ < next_chunk_pushback_.size()) {
+            for (size_t j = next_chunk_pushback_idx_;
+                 j < next_chunk_pushback_.size(); ++j) {
+              staged.push_back(std::move(next_chunk_pushback_[j]));
+            }
+          }
+          restore_scratch.Release();
+          next_chunk_pushback_ = std::move(staged);
+          next_chunk_pushback_idx_ = 0;
+          emitted_rows_ -= restored;
+          chunk_out->Reset();
+        };
+        Row row;
+        while (staged.size() < max_rows) {
+          StatusOr<bool> next = NextRow(&row);
+          if (!next.HasValue()) {
+            if (!staged.empty()) {
+              // Restore already-pulled rows so a retry after a transient read
+              // error does not drop them.
+              restore_to_pushback();
+            } else {
+              chunk_out->Reset();
+            }
+            return next.GetStatus();
+          }
+          if (!next.Value()) {
+            break;
+          }
+          staged.push_back(std::move(row));
         }
-      }
-      next_chunk_pushback_ = std::move(staged);
-      next_chunk_pushback_idx_ = 0;
-      emitted_rows_ -= restored;
-      chunk_out->Reset();
-      return Status::kTooBigData;
-    } catch (const std::bad_alloc&) {
-      const size_t restored = staged.size();
-      if (next_chunk_pushback_idx_ < next_chunk_pushback_.size()) {
-        for (size_t j = next_chunk_pushback_idx_;
-             j < next_chunk_pushback_.size(); ++j) {
-          staged.push_back(std::move(next_chunk_pushback_[j]));
+        const Status append_st = RunAllocSafeWithRollback(
+            [&]() -> Status {
+              for (size_t i = 0; i < staged.size(); ++i) {
+                chunk_out->Append(staged[i]);
+              }
+              return Status::kSuccess;
+            },
+            [&]() { restore_to_pushback(); },
+            "ExternalSorter NextChunk append out of memory",
+            StatusCode::kTooBigData);
+        if (!append_st.ok()) {
+          return append_st;
         }
-      }
-      next_chunk_pushback_ = std::move(staged);
-      next_chunk_pushback_idx_ = 0;
-      emitted_rows_ -= restored;
-      chunk_out->Reset();
-      return Status::kMemoryLimitExceeded;
-    }
-  }
-  return !chunk_out->Empty();
-} catch (const std::length_error&) {
-  chunk_out->Reset();
-  return Status::kTooBigData;
-} catch (const std::bad_alloc&) {
-  chunk_out->Reset();
-  return Status::kMemoryLimitExceeded;
+        return !chunk_out->Empty();
+      },
+      [&]() noexcept { chunk_out->Reset(); },
+      "ExternalSorter NextChunk out of memory", StatusCode::kTooBigData);
 }
 
 }  // namespace tinylamb

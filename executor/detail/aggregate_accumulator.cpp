@@ -30,6 +30,7 @@
 
 #include "common/constants.hpp"
 #include "common/digest.hpp"
+#include "common/hash.hpp"
 #include "common/math_utils.hpp"
 #include "common/platform/extended_float.hpp"
 #include "common/platform/int128_conversion.hpp"
@@ -270,24 +271,153 @@ AggregateAccumulator::Shape AggregateAccumulator::AnalyzeShape(
   return shape;
 }
 
+struct AggregateAccumulator::DistinctValueState {
+  std::unique_ptr<DistinctValueSet> set;
+  size_t inline_value_count{0};
+  std::array<Value, kInlineDistinctValueCapacity> inline_values{};
+};
+
+struct AggregateAccumulator::ColdState {
+  struct BufferedRow {
+    Value value;
+    std::vector<Value> order_keys;
+    Value condition;
+    Value auxiliary;
+    std::vector<Value> trailing_values;
+  };
+  struct StatState {
+    platform::ExtendedFloat sx = 0;   // Σx (or Σy for two-input forms)
+    platform::ExtendedFloat sxx = 0;  // Σx²
+    platform::ExtendedFloat sy = 0;   // Σy
+    platform::ExtendedFloat syy = 0;  // Σy²
+    platform::ExtendedFloat sxy = 0;  // Σxy
+  };
+  struct SumWeight {
+    Value value;
+    platform::ExtendedFloat sum = 0;
+    int64_t int_sum = 0;
+    int64_t weights = 0;  // non-null weight count (0 => NULL sum)
+    bool is_double = false;
+  };
+
+  SumWeight& FindOrAddTopSum(const Value& value);
+  int64_t& FindOrAddTopCount(const Value& value);
+
+  std::unique_ptr<std::vector<BufferedRow>> buffer_;
+  std::vector<Value> array_values_;
+  std::optional<std::string> delimiter_;
+  // BIT_AND/OR/XOR fold state.
+  int64_t bit_acc_{0};
+  bool bit_saw_value_{false};
+  bool bit_is_uint64_{false};
+  // ARRAY_AGG DISTINCT: a repeated NULL collapses to one element.
+  bool array_saw_null_{false};
+  // ARRAY_AGG element type resolved against the input schema at
+  // construction: runtime values cannot recover the declared type when
+  // every element is NULL (an all-NULL INT64 column produced ARRAY<>).
+  std::string resolved_element_type_;
+  // ARRAY_CONCAT_AGG declared element type (captured even for empty arrays)
+  // and count of accepted input arrays (for LIMIT, where [] counts as 1).
+  std::string concat_elem_type_;
+  bool concat_has_non_empty_type_{false};
+  size_t concat_array_count_{0};
+  // ELEMENTWISE_SUM/AVG positional state.
+  std::vector<int64_t> ew_int_sum_;
+  std::vector<double> ew_double_sum_;
+  std::vector<int64_t> ew_count_;
+  std::vector<bool> ew_saw_double_;
+  size_t ew_len_{0};
+  bool ew_any_input_{false};
+  std::string ew_input_elem_type_;
+
+  StatState stat_;
+  bool saw_any_ = false;         // ANY_VALUE captured its value
+  bool saw_null_param_ = false;  // KLL INIT: NULL precision seen
+  std::unique_ptr<ApproxQuantilesKll> approx_quantiles_;
+  int64_t quantile_count_ = 0;
+  bool quantile_count_valid_ = false;
+  int64_t top_count_limit_ = 0;
+  bool top_count_valid_ = false;
+  // Entries kept insertion-ordered; lookup uses NULL-aware equality because
+  // NULL is a legitimate APPROX_TOP_* input and Value::operator< rejects it.
+  std::vector<SumWeight> top_sums_;
+  std::vector<Value> top_count_values_;
+  std::vector<int64_t> top_count_counts_;
+  // MODE: counts keyed by value, with the value vector pinned in
+  // first-insertion order so ties resolve deterministically (first value to
+  // reach the maximum count wins).
+  std::vector<Value> mode_values_;
+  std::vector<int64_t> mode_counts_;
+  std::unique_ptr<std::unordered_map<Value, size_t>> mode_index_;
+  std::vector<std::string> sketch_values_;  // HLL/KLL distinct entries
+  int sketch_type_ = 0;                     // 0 = unset
+  int64_t sketch_precision_ = 0;
+  // PERCENTILE_CONT inputs and the group-wide percentile parameter.
+  std::vector<double> percentile_values_;
+  size_t percentile_null_count_{0};
+  // T2243: PERCENTILE_DISC must return an actual input element (type
+  // preserved), so keep the original Values next to the double projection.
+  std::vector<Value> percentile_originals_;
+  double percentile_p_ = 0;
+  bool percentile_p_valid_ = false;
+  // Bounded-memory HyperLogLog++ sketch for APPROX_COUNT_DISTINCT (AGG-05).
+  std::unique_ptr<ApproxDistinctHll> approx_distinct_;
+};
+
 AggregateAccumulator::AggregateAccumulator(const AggregateExpression* aggregate,
                                            const Shape& shape)
     : expression(aggregate),
       core_type_((aggregate != nullptr) ? aggregate->GetType()
                                         : AggregationType::kCount),
       sum_is_uint64(shape.sum_is_uint64),
-      distinct_mode_(shape.distinct_mode),
-      resolved_element_type_(shape.resolved_element_type) {
-  if (shape.needs_buffer) {
-    buffer_ = std::make_unique<std::vector<BufferedRow>>();
+      distinct_mode_(shape.distinct_mode) {
+  if (shape.needs_buffer ||
+      (!shape.resolved_element_type.empty() &&
+       (core_type_ == AggregationType::kArrayAgg ||
+        core_type_ == AggregationType::kApproxQuantiles))) {
+    ColdState& cold = EnsureCold();
+    cold.resolved_element_type_ = shape.resolved_element_type;
+    if (shape.needs_buffer) {
+      cold.buffer_ = std::make_unique<std::vector<ColdState::BufferedRow>>();
+    }
   }
 }
 
-DistinctValueSet& AggregateAccumulator::EnsureDistinctSet() {
-  if (distinct == nullptr) {
-    distinct = std::make_unique<DistinctValueSet>();
+AggregateAccumulator::~AggregateAccumulator() = default;
+AggregateAccumulator::AggregateAccumulator(AggregateAccumulator&&) noexcept =
+    default;
+AggregateAccumulator& AggregateAccumulator::operator=(
+    AggregateAccumulator&&) noexcept = default;
+
+AggregateAccumulator::ColdState& AggregateAccumulator::EnsureCold() {
+  if (cold_ == nullptr) {
+    cold_ = std::make_unique<ColdState>();
   }
-  return *distinct;
+  return *cold_;
+}
+
+size_t AggregateAccumulator::ApproxDistinctRetainedBytesForTest()
+    const noexcept {
+  return (cold_ != nullptr && cold_->approx_distinct_)
+             ? cold_->approx_distinct_->RetainedBytes()
+             : 0;
+}
+
+size_t AggregateAccumulator::ApproxQuantilesRetainedItemsForTest()
+    const noexcept {
+  return (cold_ != nullptr && cold_->approx_quantiles_)
+             ? cold_->approx_quantiles_->RetainedItems()
+             : 0;
+}
+
+DistinctValueSet& AggregateAccumulator::EnsureDistinctSet() {
+  if (distinct_values_ == nullptr) {
+    distinct_values_ = std::make_unique<DistinctValueState>();
+  }
+  if (distinct_values_->set == nullptr) {
+    distinct_values_->set = std::make_unique<DistinctValueSet>();
+  }
+  return *distinct_values_->set;
 }
 namespace {
 
@@ -306,12 +436,12 @@ Status AggregateAccumulator::TryApplyCore(
   const AggregationType core_type = expression->GetType();
   if (core_type == AggregationType::kApproxTopCount) {
     RETURN_IF_FAIL(TryRecordLimitParam(trailing_values));
-    ++FindOrAddTopCount(value);
+    ++EnsureCold().FindOrAddTopCount(value);
     return Status::kSuccess;
   }
   if (core_type == AggregationType::kApproxTopSum) {
     RETURN_IF_FAIL(TryRecordLimitParam(trailing_values));
-    SumWeight& entry = FindOrAddTopSum(value);
+    ColdState::SumWeight& entry = EnsureCold().FindOrAddTopSum(value);
     const Value& weight =
         trailing_values.empty() ? Value() : trailing_values[0];
     if (!weight.IsNull()) {
@@ -371,9 +501,10 @@ Status AggregateAccumulator::TryApplyCore(
   }
   if (core_type == AggregationType::kArrayAgg && value.IsNull() &&
       !expression->IgnoreNulls()) {
-    if (!distinct_mode_ || !array_saw_null_) {
-      array_saw_null_ = true;
-      array_values_.push_back(value);
+    ColdState& cold = EnsureCold();
+    if (!distinct_mode_ || !cold.array_saw_null_) {
+      cold.array_saw_null_ = true;
+      cold.array_values_.push_back(value);
     }
     return Status::kSuccess;
   }
@@ -535,9 +666,15 @@ Status AggregateAccumulator::TryApplyCore(
       if (!value.IsNull() && value.type == ValueType::kDouble &&
           std::isnan(value.value.double_value)) {
         saw_nan_ = true;
-      }
-      if (extreme.IsNull() || value < extreme) {
-        extreme = value;
+      } else if (!saw_nan_) {
+        if (extreme.IsNull()) {
+          extreme = value;
+        } else {
+          ASSIGN_OR_RETURN(bool, is_less, value.TryLess(extreme));
+          if (is_less) {
+            extreme = value;
+          }
+        }
       }
       // count is the "saw a contributing input" marker the parallel merge
       // paths test to skip empty partials; MIN/MAX must set it like the
@@ -552,9 +689,15 @@ Status AggregateAccumulator::TryApplyCore(
       if (!value.IsNull() && value.type == ValueType::kDouble &&
           std::isnan(value.value.double_value)) {
         saw_nan_ = true;
-      }
-      if (extreme.IsNull() || extreme < value) {
-        extreme = value;
+      } else if (!saw_nan_) {
+        if (extreme.IsNull()) {
+          extreme = value;
+        } else {
+          ASSIGN_OR_RETURN(bool, is_less, extreme.TryLess(value));
+          if (is_less) {
+            extreme = value;
+          }
+        }
       }
       ++count;
       break;
@@ -585,7 +728,7 @@ Status AggregateAccumulator::TryApplyCore(
       break;
     case AggregationType::kArrayAgg:
     case AggregationType::kStringAgg:
-      array_values_.push_back(value);
+      EnsureCold().array_values_.push_back(value);
       break;
     case AggregationType::kBitAnd:
     case AggregationType::kBitOr:
@@ -594,19 +737,20 @@ Status AggregateAccumulator::TryApplyCore(
         return StatusError(StatusCode::kInvalidArgument,
                            "BIT aggregate requires an integer argument");
       }
+      ColdState& cold = EnsureCold();
       const int64_t next = value.value.int_value;
       if (value.IsUnsigned()) {
-        bit_is_uint64_ = true;
+        cold.bit_is_uint64_ = true;
       }
-      if (!bit_saw_value_) {
-        bit_acc_ = next;
-        bit_saw_value_ = true;
+      if (!cold.bit_saw_value_) {
+        cold.bit_acc_ = next;
+        cold.bit_saw_value_ = true;
       } else if (expression->GetType() == AggregationType::kBitAnd) {
-        bit_acc_ &= next;
+        cold.bit_acc_ &= next;
       } else if (expression->GetType() == AggregationType::kBitOr) {
-        bit_acc_ |= next;
+        cold.bit_acc_ |= next;
       } else {
-        bit_acc_ ^= next;
+        cold.bit_acc_ ^= next;
       }
       break;
     }
@@ -615,6 +759,7 @@ Status AggregateAccumulator::TryApplyCore(
         return StatusError(StatusCode::kInvalidArgument,
                            "ARRAY_CONCAT_AGG requires an ARRAY argument");
       }
+      ColdState& cold = EnsureCold();
       const auto& elements = value.ArrayElements();
       std::string arr_type = value.ArrayElementSqlType();
       if (arr_type.empty() && !elements.empty()) {
@@ -627,24 +772,24 @@ Status AggregateAccumulator::TryApplyCore(
       }
       if (!elements.empty()) {
         if (!arr_type.empty()) {
-          if (!concat_has_non_empty_type_) {
-            concat_elem_type_ = arr_type;
-            concat_has_non_empty_type_ = true;
-          } else if (CanonicalArrayElemType(concat_elem_type_) !=
+          if (!cold.concat_has_non_empty_type_) {
+            cold.concat_elem_type_ = arr_type;
+            cold.concat_has_non_empty_type_ = true;
+          } else if (CanonicalArrayElemType(cold.concat_elem_type_) !=
                      CanonicalArrayElemType(arr_type)) {
             return StatusError(
                 StatusCode::kInvalidArgument,
                 "ARRAY_CONCAT_AGG arguments must have matching element types");
           }
         }
-      } else if (!concat_has_non_empty_type_ && concat_elem_type_.empty() &&
-                 !arr_type.empty()) {
-        concat_elem_type_ = arr_type;
+      } else if (!cold.concat_has_non_empty_type_ &&
+                 cold.concat_elem_type_.empty() && !arr_type.empty()) {
+        cold.concat_elem_type_ = arr_type;
       }
       for (const Value& element : elements) {
-        array_values_.push_back(element);
+        cold.array_values_.push_back(element);
       }
-      ++concat_array_count_;
+      ++cold.concat_array_count_;
       break;
     }
     case AggregationType::kElementwiseSum:
@@ -654,22 +799,24 @@ Status AggregateAccumulator::TryApplyCore(
     case AggregationType::kAnyValue:
       // GoogleSQL leaves the choice unspecified; keep the first non-NULL
       // input so results are deterministic.
-      if (!saw_any_) {
+      if (cold_ == nullptr || !cold_->saw_any_) {
         extreme = value;
-        saw_any_ = true;
+        EnsureCold().saw_any_ = true;
       }
       break;
     case AggregationType::kMode: {
-      if (!mode_index_) {
-        mode_index_ = std::make_unique<std::unordered_map<Value, size_t>>();
+      ColdState& cold = EnsureCold();
+      if (!cold.mode_index_) {
+        cold.mode_index_ =
+            std::make_unique<std::unordered_map<Value, size_t>>();
       }
       const auto [iterator, inserted] =
-          mode_index_->try_emplace(value, mode_values_.size());
+          cold.mode_index_->try_emplace(value, cold.mode_values_.size());
       if (inserted) {
-        mode_values_.push_back(value);
-        mode_counts_.push_back(1);
+        cold.mode_values_.push_back(value);
+        cold.mode_counts_.push_back(1);
       } else {
-        ++mode_counts_[iterator->second];
+        ++cold.mode_counts_[iterator->second];
       }
       break;
     }
@@ -679,14 +826,15 @@ Status AggregateAccumulator::TryApplyCore(
     case AggregationType::kStddevPop: {
       ASSIGN_OR_RETURN(platform::ExtendedFloat, x, (TryToLongDouble(value)));
 
+      ColdState& cold = EnsureCold();
       // Welford's online update: stat_.sx holds the running mean and
       // stat_.sxx holds M2 = Σ(x_i - mean)^2, avoiding catastrophic
       // cancellation (negative variance / NaN stddev on constant inputs).
       ++count;
-      const platform::ExtendedFloat delta = x - stat_.sx;
-      stat_.sx += delta / count;
-      const platform::ExtendedFloat delta2 = x - stat_.sx;
-      stat_.sxx += delta * delta2;
+      const platform::ExtendedFloat delta = x - cold.stat_.sx;
+      cold.stat_.sx += delta / count;
+      const platform::ExtendedFloat delta2 = x - cold.stat_.sx;
+      cold.stat_.sxx += delta * delta2;
       break;
     }
     case AggregationType::kCovarSamp:
@@ -715,21 +863,24 @@ Status AggregateAccumulator::TryApplyCore(
 
       ASSIGN_OR_RETURN(platform::ExtendedFloat, x, (TryToLongDouble(other)));
 
-      stat_.sy += y;
-      stat_.syy += y * y;
-      stat_.sx += x;
-      stat_.sxx += x * x;
-      stat_.sxy += x * y;
+      ColdState& cold = EnsureCold();
+      cold.stat_.sy += y;
+      cold.stat_.syy += y * y;
+      cold.stat_.sx += x;
+      cold.stat_.sxx += x * x;
+      cold.stat_.sxy += x * y;
       ++count;
       break;
     }
-    case AggregationType::kApproxQuantiles:
+    case AggregationType::kApproxQuantiles: {
       RETURN_IF_FAIL(TryRecordQuantileParam(trailing_values));
-      if (!approx_quantiles_) {
-        approx_quantiles_ = std::make_unique<ApproxQuantilesKll>();
+      ColdState& cold = EnsureCold();
+      if (!cold.approx_quantiles_) {
+        cold.approx_quantiles_ = std::make_unique<ApproxQuantilesKll>();
       }
-      approx_quantiles_->Add(value);
+      cold.approx_quantiles_->Add(value);
       break;
+    }
     case AggregationType::kHllInit:
     case AggregationType::kKllInitInt64:
     case AggregationType::kKllInitUint64:
@@ -741,12 +892,14 @@ Status AggregateAccumulator::TryApplyCore(
     case AggregationType::kKllMergePartial:
       RETURN_IF_FAIL(TrySketchMerge(value));
       break;
-    case AggregationType::kApproxCountDistinct:
-      if (!approx_distinct_) {
-        approx_distinct_ = std::make_unique<ApproxDistinctHll>();
+    case AggregationType::kApproxCountDistinct: {
+      ColdState& cold = EnsureCold();
+      if (!cold.approx_distinct_) {
+        cold.approx_distinct_ = std::make_unique<ApproxDistinctHll>();
       }
-      approx_distinct_->Add(value);
+      cold.approx_distinct_->Add(value);
       break;
+    }
     case AggregationType::kApproxTopCount:
     case AggregationType::kApproxTopSum:
       // These are accumulated by the specialized path above.
@@ -790,22 +943,24 @@ Status AggregateAccumulator::TryApplyCore(
             StatusCode::kInvalidArgument,
             "The second argument to " + fname + " must be between 0 and 1");
       }
-      percentile_p_ = p;
-      percentile_p_valid_ = true;
+      ColdState& cold = EnsureCold();
+      cold.percentile_p_ = p;
+      cold.percentile_p_valid_ = true;
       if (val.IsNull()) {
         if (core_type_ == AggregationType::kPercentileDisc) {
-          percentile_originals_.emplace_back();
+          cold.percentile_originals_.emplace_back();
         } else {
-          ++percentile_null_count_;
+          ++cold.percentile_null_count_;
         }
       } else if (core_type_ == AggregationType::kPercentileDisc) {
-        percentile_originals_.push_back(val);
+        cold.percentile_originals_.push_back(val);
       } else if (val.type == ValueType::kDouble) {
-        percentile_values_.push_back(val.value.double_value);
+        cold.percentile_values_.push_back(val.value.double_value);
       } else if (val.type == ValueType::kNumeric) {
-        percentile_values_.push_back(val.value.numeric_value.ToDouble());
+        cold.percentile_values_.push_back(val.value.numeric_value.ToDouble());
       } else if (val.type == ValueType::kInt64) {
-        percentile_values_.push_back(static_cast<double>(val.value.int_value));
+        cold.percentile_values_.push_back(
+            static_cast<double>(val.value.int_value));
       } else {
         return StatusError(StatusCode::kInvalidArgument,
                            "numeric value required");
@@ -824,17 +979,18 @@ Status AggregateAccumulator::TryElementwiseApply(const Value& arr) {
                            ? "ELEMENTWISE_SUM requires an ARRAY argument"
                            : "ELEMENTWISE_AVG requires an ARRAY argument");
   }
-  ew_any_input_ = true;
-  if (ew_input_elem_type_.empty()) {
-    ew_input_elem_type_ = arr.ArrayElementSqlType();
+  ColdState& cold = EnsureCold();
+  cold.ew_any_input_ = true;
+  if (cold.ew_input_elem_type_.empty()) {
+    cold.ew_input_elem_type_ = arr.ArrayElementSqlType();
   }
   const auto& elements = arr.ArrayElements();
-  if (elements.size() > ew_len_) {
-    ew_len_ = elements.size();
-    ew_int_sum_.resize(ew_len_, 0);
-    ew_double_sum_.resize(ew_len_, 0.0);
-    ew_count_.resize(ew_len_, 0);
-    ew_saw_double_.resize(ew_len_, false);
+  if (elements.size() > cold.ew_len_) {
+    cold.ew_len_ = elements.size();
+    cold.ew_int_sum_.resize(cold.ew_len_, 0);
+    cold.ew_double_sum_.resize(cold.ew_len_, 0.0);
+    cold.ew_count_.resize(cold.ew_len_, 0);
+    cold.ew_saw_double_.resize(cold.ew_len_, false);
   }
   for (size_t i = 0; i < elements.size(); ++i) {
     const Value& element = elements[i];
@@ -842,26 +998,26 @@ Status AggregateAccumulator::TryElementwiseApply(const Value& arr) {
       continue;
     }
     if (element.type == ValueType::kDouble) {
-      ++ew_count_[i];
-      ew_saw_double_[i] = true;
-      ew_double_sum_[i] += element.value.double_value;
+      ++cold.ew_count_[i];
+      cold.ew_saw_double_[i] = true;
+      cold.ew_double_sum_[i] += element.value.double_value;
     } else if (element.type == ValueType::kInt64 ||
                element.type == ValueType::kDate) {
-      ++ew_count_[i];
+      ++cold.ew_count_[i];
       // GoogleSQL SUM raises on INT64 overflow rather than wrapping; keep
       // ELEMENTWISE_SUM on the same contract. AVG (and SUM lanes already
       // widened to DOUBLE) finish in double, so spill the addend there.
       int64_t updated = 0;
-      if (__builtin_add_overflow(ew_int_sum_[i], element.value.int_value,
+      if (__builtin_add_overflow(cold.ew_int_sum_[i], element.value.int_value,
                                  &updated)) {
         if (expression->GetType() == AggregationType::kElementwiseSum &&
-            !ew_saw_double_[i]) {
+            !cold.ew_saw_double_[i]) {
           return StatusError(StatusCode::kIsInfinity,
                              "integer overflow in ELEMENTWISE_SUM");
         }
-        ew_double_sum_[i] += static_cast<double>(element.value.int_value);
+        cold.ew_double_sum_[i] += static_cast<double>(element.value.int_value);
       } else {
-        ew_int_sum_[i] = updated;
+        cold.ew_int_sum_[i] = updated;
       }
     } else {
       // VARCHAR/ARRAY/other payloads have no int_value to sum; reading
@@ -928,8 +1084,9 @@ Status AggregateAccumulator::TryRecordQuantileParam(
         "The second argument to APPROX_QUANTILES function cannot be greater "
         "than 100000");
   }
-  quantile_count_ = n;
-  quantile_count_valid_ = true;
+  ColdState& cold = EnsureCold();
+  cold.quantile_count_ = n;
+  cold.quantile_count_valid_ = true;
 
   return Status::kSuccess;
 }
@@ -975,14 +1132,15 @@ Status AggregateAccumulator::TryRecordLimitParam(
                        "The second argument to " + which +
                            " function cannot be greater than 100000");
   }
-  top_count_limit_ = n;
-  top_count_valid_ = true;
+  ColdState& cold = EnsureCold();
+  cold.top_count_limit_ = n;
+  cold.top_count_valid_ = true;
 
   return Status::kSuccess;
 }
 
-AggregateAccumulator::SumWeight& AggregateAccumulator::FindOrAddTopSum(
-    const Value& value) {
+AggregateAccumulator::ColdState::SumWeight&
+AggregateAccumulator::ColdState::FindOrAddTopSum(const Value& value) {
   for (SumWeight& entry : top_sums_) {
     if ((entry.value.IsNull() && value.IsNull()) ||
         (!entry.value.IsNull() && !value.IsNull() && entry.value == value)) {
@@ -995,7 +1153,8 @@ AggregateAccumulator::SumWeight& AggregateAccumulator::FindOrAddTopSum(
   return top_sums_.back();
 }
 
-int64_t& AggregateAccumulator::FindOrAddTopCount(const Value& value) {
+int64_t& AggregateAccumulator::ColdState::FindOrAddTopCount(
+    const Value& value) {
   for (size_t i = 0; i < top_count_values_.size(); ++i) {
     const Value& seen = top_count_values_[i];
     if ((seen.IsNull() && value.IsNull()) ||
@@ -1385,13 +1544,6 @@ bool LooksLikeZonedTimestampText(std::string_view text) {
 
 namespace {
 
-uint64_t SplitMix64(uint64_t x) noexcept {
-  x += 0x9e3779b97f4a7c15ULL;
-  x = (x ^ (x >> 30U)) * 0xbf58476d1ce4e5b9ULL;
-  x = (x ^ (x >> 27U)) * 0x94d049bb133111ebULL;
-  return x ^ (x >> 31U);
-}
-
 uint64_t HashValueForHll(const Value& canonical) {
   const uint64_t base = static_cast<uint64_t>(DistinctValueHash{}(canonical));
   // Mix the type tag into a secondary salt so distinct types that happen to
@@ -1429,11 +1581,11 @@ size_t KllLevelCapacity(size_t level, size_t height) noexcept {
 void ApproxDistinctHll::Add(const Value& value) {
   Value canonical = CanonicalDistinctValue(value);
   if (!dense) {
-    if (sparse.contains(canonical)) {
-      return;
-    }
     if (sparse.size() < kSparseCap) {
       sparse.insert(std::move(canonical));
+      return;
+    }
+    if (sparse.contains(canonical)) {
       return;
     }
     registers.assign(kNumRegisters, 0);
@@ -1727,7 +1879,7 @@ Status AggregateAccumulator::SketchAdd(
       const Value& precision = trailing_values[0];
       if (precision.IsNull()) {
         // KLL treats a NULL precision as "no sketch at all".
-        saw_null_param_ = true;
+        EnsureCold().saw_null_param_ = true;
         return Status::kSuccess;
       }
       if (precision.type != ValueType::kInt64) {
@@ -1742,12 +1894,14 @@ Status AggregateAccumulator::SketchAdd(
             "KLL failed: Provided inv_eps:" + std::to_string(p) +
                 " but inv_eps needs to be >= 1 and <= 200000000.");
       }
-      sketch_precision_ = std::max(sketch_precision_, p);
+      ColdState& cold = EnsureCold();
+      cold.sketch_precision_ = std::max(cold.sketch_precision_, p);
     }
-    if (sketch_type_ == 0) {
-      sketch_type_ = SketchTypeCode(type, value);
+    ColdState& cold = EnsureCold();
+    if (cold.sketch_type_ == 0) {
+      cold.sketch_type_ = SketchTypeCode(type, value);
     }
-    sketch_values_.push_back(ValueToSketchEntry(sketch_type_, value));
+    cold.sketch_values_.push_back(ValueToSketchEntry(cold.sketch_type_, value));
   }
 
   return Status::kSuccess;
@@ -1762,21 +1916,22 @@ Status AggregateAccumulator::TrySketchMerge(const Value& sketch_bytes) {
     return StatusError(StatusCode::kInvalidArgument,
                        "Invalid or incompatible sketch");
   }
-  if (sketch_type_ != 0 && sketch_type_ != typecode) {
+  ColdState& cold = EnsureCold();
+  if (cold.sketch_type_ != 0 && cold.sketch_type_ != typecode) {
     return StatusError(StatusCode::kInvalidArgument,
                        "Invalid or incompatible sketch");
   }
-  sketch_type_ = typecode;
-  sketch_precision_ = std::max(sketch_precision_, precision);
-  sketch_values_.insert(sketch_values_.end(),
-                        std::make_move_iterator(entries.begin()),
-                        std::make_move_iterator(entries.end()));
+  cold.sketch_type_ = typecode;
+  cold.sketch_precision_ = std::max(cold.sketch_precision_, precision);
+  cold.sketch_values_.insert(cold.sketch_values_.end(),
+                             std::make_move_iterator(entries.begin()),
+                             std::make_move_iterator(entries.end()));
 
   return Status::kSuccess;
 }
 
 Value AggregateAccumulator::FinishSketch(bool extract_count) const {
-  if (sketch_type_ == 0 || saw_null_param_) {
+  if (cold_ == nullptr || cold_->sketch_type_ == 0 || cold_->saw_null_param_) {
     return {};
   }
   const bool distinct_entries =
@@ -1785,15 +1940,16 @@ Value AggregateAccumulator::FinishSketch(bool extract_count) const {
       expression->GetType() == AggregationType::kHllMergePartial;
   std::vector<std::string> entries;
   if (distinct_entries) {
-    std::set<std::string> unique_entries(sketch_values_.begin(),
-                                         sketch_values_.end());
+    std::set<std::string> unique_entries(cold_->sketch_values_.begin(),
+                                         cold_->sketch_values_.end());
     entries.assign(unique_entries.begin(), unique_entries.end());
   } else {
     // KLL sketches are multisets: duplicate inputs shift quantiles.
-    entries = sketch_values_;
+    entries = cold_->sketch_values_;
     std::sort(entries.begin(), entries.end());
   }
-  std::string encoded = EncodeSketch(sketch_type_, sketch_precision_, entries);
+  std::string encoded =
+      EncodeSketch(cold_->sketch_type_, cold_->sketch_precision_, entries);
   if (extract_count) {
     return Value(static_cast<int64_t>(entries.size()));
   }
@@ -1801,24 +1957,23 @@ Value AggregateAccumulator::FinishSketch(bool extract_count) const {
 }
 
 bool AggregateAccumulator::IsDone() const {
-  return expression != nullptr &&
-         expression->GetType() == AggregationType::kAnyValue && saw_any_ &&
-         !extreme.IsNull();
+  return expression != nullptr && core_type_ == AggregationType::kAnyValue &&
+         cold_ != nullptr && cold_->saw_any_ && !extreme.IsNull();
 }
 
 Status AggregateAccumulator::Add(AggregateInput input) {
   if (IsDone()) {
     return Status::kSuccess;
   }
-  if (!buffer_) {
+  if (cold_ == nullptr || cold_->buffer_ == nullptr) {
     return TryApplyCore(input.value, input.trailing_values, input.order_keys);
   }
-  buffer_->push_back(
-      BufferedRow{.value = std::move(input.value),
-                  .order_keys = std::move(input.order_keys),
-                  .condition = std::move(input.condition),
-                  .auxiliary = std::move(input.auxiliary),
-                  .trailing_values = std::move(input.trailing_values)});
+  cold_->buffer_->push_back(ColdState::BufferedRow{
+      .value = std::move(input.value),
+      .order_keys = std::move(input.order_keys),
+      .condition = std::move(input.condition),
+      .auxiliary = std::move(input.auxiliary),
+      .trailing_values = std::move(input.trailing_values)});
   return Status::kSuccess;
 }
 
@@ -1849,7 +2004,12 @@ bool AggregateAccumulator::InsertDistinctInt(int64_t raw) {
 }
 
 size_t AggregateAccumulator::DistinctValueCount() const {
-  return distinct != nullptr ? distinct->size() : inline_distinct_value_count;
+  if (distinct_values_ == nullptr) {
+    return 0;
+  }
+  return distinct_values_->set != nullptr
+             ? distinct_values_->set->size()
+             : distinct_values_->inline_value_count;
 }
 
 size_t AggregateAccumulator::DistinctRetainedBytes() const {
@@ -1865,50 +2025,58 @@ size_t AggregateAccumulator::DistinctRetainedBytes() const {
     return std::numeric_limits<size_t>::max();
   }
   bytes += n_int * (sizeof(int64_t) + kSetNodeOverhead);
-  if (distinct != nullptr) {
-    for (const Value& v : *distinct) {
-      const size_t vbytes = EstimateValueMemoryBytes(v) + kSetNodeOverhead;
-      if (vbytes > std::numeric_limits<size_t>::max() - bytes) {
-        return std::numeric_limits<size_t>::max();
+  if (distinct_values_ != nullptr) {
+    const DistinctValueState& dv = *distinct_values_;
+    if (dv.set != nullptr) {
+      for (const Value& v : *dv.set) {
+        const size_t vbytes = EstimateValueMemoryBytes(v) + kSetNodeOverhead;
+        if (vbytes > std::numeric_limits<size_t>::max() - bytes) {
+          return std::numeric_limits<size_t>::max();
+        }
+        bytes += vbytes;
       }
-      bytes += vbytes;
-    }
-  } else {
-    for (size_t i = 0; i < inline_distinct_value_count; ++i) {
-      const size_t vbytes = EstimateValueMemoryBytes(inline_distinct_values[i]);
-      if (vbytes > std::numeric_limits<size_t>::max() - bytes) {
-        return std::numeric_limits<size_t>::max();
+    } else {
+      for (size_t i = 0; i < dv.inline_value_count; ++i) {
+        const size_t vbytes = EstimateValueMemoryBytes(dv.inline_values[i]);
+        if (vbytes > std::numeric_limits<size_t>::max() - bytes) {
+          return std::numeric_limits<size_t>::max();
+        }
+        bytes += vbytes;
       }
-      bytes += vbytes;
     }
   }
   return bytes;
 }
 
 bool AggregateAccumulator::InsertDistinctValue(Value canonical) {
-  if (distinct != nullptr) {
-    return distinct->insert(std::move(canonical)).second;
+  if (distinct_values_ == nullptr) {
+    distinct_values_ = std::make_unique<DistinctValueState>();
   }
-  for (size_t i = 0; i < inline_distinct_value_count; ++i) {
-    if (DistinctValueEqual{}(inline_distinct_values[i], canonical)) {
+  DistinctValueState& dv = *distinct_values_;
+  if (dv.set != nullptr) {
+    return dv.set->insert(std::move(canonical)).second;
+  }
+  for (size_t i = 0; i < dv.inline_value_count; ++i) {
+    if (DistinctValueEqual{}(dv.inline_values[i], canonical)) {
       return false;
     }
   }
-  if (inline_distinct_value_count < kInlineDistinctValueCapacity) {
-    inline_distinct_values[inline_distinct_value_count++] =
-        std::move(canonical);
+  if (dv.inline_value_count < kInlineDistinctValueCapacity) {
+    dv.inline_values[dv.inline_value_count++] = std::move(canonical);
     return true;
   }
-  EnsureDistinctSet().reserve(kInlineDistinctValueCapacity * 2);
-  for (size_t i = 0; i < inline_distinct_value_count; ++i) {
-    distinct->insert(std::move(inline_distinct_values[i]));
+  DistinctValueSet& set = EnsureDistinctSet();
+  set.reserve(kInlineDistinctValueCapacity * 2);
+  for (size_t i = 0; i < dv.inline_value_count; ++i) {
+    set.insert(std::move(dv.inline_values[i]));
   }
-  inline_distinct_value_count = 0;
-  return distinct->insert(std::move(canonical)).second;
+  dv.inline_value_count = 0;
+  return set.insert(std::move(canonical)).second;
 }
 
 bool AggregateAccumulator::CanMerge() const {
-  return buffer_ == nullptr && !expression->NeedsGroupContext() &&
+  return (cold_ == nullptr || cold_->buffer_ == nullptr) &&
+         !expression->NeedsGroupContext() &&
          (expression->GetType() == AggregationType::kCount ||
           expression->GetType() == AggregationType::kSum ||
           expression->GetType() == AggregationType::kAvg ||
@@ -1926,30 +2094,35 @@ bool AggregateAccumulator::CanMerge() const {
 Status AggregateAccumulator::Merge(const AggregateAccumulator& other) {
   const AggregationType type = expression->GetType();
   if (type == AggregationType::kApproxCountDistinct) {
-    if (other.approx_distinct_ != nullptr) {
-      if (!approx_distinct_) {
-        approx_distinct_ = std::make_unique<ApproxDistinctHll>();
+    if (other.cold_ != nullptr && other.cold_->approx_distinct_ != nullptr) {
+      ColdState& cold = EnsureCold();
+      if (!cold.approx_distinct_) {
+        cold.approx_distinct_ = std::make_unique<ApproxDistinctHll>();
       }
-      approx_distinct_->Merge(*other.approx_distinct_);
+      cold.approx_distinct_->Merge(*other.cold_->approx_distinct_);
     }
     return Status::kSuccess;
   }
   if (type == AggregationType::kApproxQuantiles) {
-    if (other.quantile_count_valid_) {
-      if (!quantile_count_valid_) {
-        quantile_count_ = other.quantile_count_;
-        quantile_count_valid_ = true;
-      } else if (quantile_count_ != other.quantile_count_) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "APPROX_QUANTILES requires a constant number of "
-                           "quantiles");
+    if (other.cold_ != nullptr) {
+      if (other.cold_->quantile_count_valid_) {
+        ColdState& cold = EnsureCold();
+        if (!cold.quantile_count_valid_) {
+          cold.quantile_count_ = other.cold_->quantile_count_;
+          cold.quantile_count_valid_ = true;
+        } else if (cold.quantile_count_ != other.cold_->quantile_count_) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "APPROX_QUANTILES requires a constant number of "
+                             "quantiles");
+        }
       }
-    }
-    if (other.approx_quantiles_ != nullptr) {
-      if (!approx_quantiles_) {
-        approx_quantiles_ = std::make_unique<ApproxQuantilesKll>();
+      if (other.cold_->approx_quantiles_ != nullptr) {
+        ColdState& cold = EnsureCold();
+        if (!cold.approx_quantiles_) {
+          cold.approx_quantiles_ = std::make_unique<ApproxQuantilesKll>();
+        }
+        cold.approx_quantiles_->Merge(*other.cold_->approx_quantiles_);
       }
-      approx_quantiles_->Merge(*other.approx_quantiles_);
     }
     return Status::kSuccess;
   }
@@ -1959,13 +2132,16 @@ Status AggregateAccumulator::Merge(const AggregateAccumulator& other) {
       // must never be added.  Int64/date values live in the int state and
       // everything else in the canonical Value set; the merged count is the
       // merged-set size, exactly like the serial Add path kept it.
-      if (other.distinct != nullptr) {
-        for (const Value& value : *other.distinct) {
-          static_cast<void>(InsertDistinctValue(value));
+      if (other.distinct_values_ != nullptr) {
+        const DistinctValueState& odv = *other.distinct_values_;
+        if (odv.set != nullptr) {
+          for (const Value& value : *odv.set) {
+            static_cast<void>(InsertDistinctValue(value));
+          }
         }
-      }
-      for (size_t i = 0; i < other.inline_distinct_value_count; ++i) {
-        static_cast<void>(InsertDistinctValue(other.inline_distinct_values[i]));
+        for (size_t i = 0; i < odv.inline_value_count; ++i) {
+          static_cast<void>(InsertDistinctValue(odv.inline_values[i]));
+        }
       }
       if (other.distinct_ints != nullptr) {
         for (const int64_t raw : *other.distinct_ints) {
@@ -2082,22 +2258,25 @@ Status AggregateAccumulator::Merge(const AggregateAccumulator& other) {
   }
   saw_nan_ = saw_nan_ || other.saw_nan_;
   count += other.count;
-  if (extreme.IsNull()) {
-    extreme = other.extreme;
-  } else if (!other.extreme.IsNull()) {
-    const bool other_better = type == AggregationType::kMin
-                                  ? other.extreme < extreme
-                                  : extreme < other.extreme;
-    if (other_better) {
+  if (!saw_nan_) {
+    if (extreme.IsNull()) {
       extreme = other.extreme;
+    } else if (!other.extreme.IsNull()) {
+      ASSIGN_OR_RETURN(bool, other_better,
+                       type == AggregationType::kMin
+                           ? other.extreme.TryLess(extreme)
+                           : extreme.TryLess(other.extreme));
+      if (other_better) {
+        extreme = other.extreme;
+      }
     }
   }
   return Status::kSuccess;
 }
 
 bool AggregateAccumulator::CanSerializePartial() const noexcept {
-  if (buffer_ != nullptr || distinct_mode_ || expression == nullptr ||
-      expression->NeedsGroupContext() ||
+  if ((cold_ != nullptr && cold_->buffer_ != nullptr) || distinct_mode_ ||
+      expression == nullptr || expression->NeedsGroupContext() ||
       (expression->Distinct() &&
        !IsIdempotentDistinctInsensitive(core_type_))) {
     return false;
@@ -2190,12 +2369,22 @@ Status AggregateAccumulator::SerializePartialState(std::string* dst) const {
     case AggregationType::kBitAnd:
     case AggregationType::kBitOr:
     case AggregationType::kBitXor:
-      AppendAggPod(bit_acc_, dst);
-      AppendAggPod(static_cast<uint8_t>(bit_saw_value_ ? 1U : 0U), dst);
-      AppendAggPod(static_cast<uint8_t>(bit_is_uint64_ ? 1U : 0U), dst);
+      if (cold_ == nullptr) {
+        AppendAggPod(int64_t{0}, dst);
+        AppendAggPod(uint8_t{0}, dst);
+        AppendAggPod(uint8_t{0}, dst);
+      } else {
+        AppendAggPod(cold_->bit_acc_, dst);
+        AppendAggPod(static_cast<uint8_t>(cold_->bit_saw_value_ ? 1U : 0U),
+                     dst);
+        AppendAggPod(static_cast<uint8_t>(cold_->bit_is_uint64_ ? 1U : 0U),
+                     dst);
+      }
       return Status::kSuccess;
     case AggregationType::kAnyValue:
-      AppendAggPod(static_cast<uint8_t>(saw_any_ ? 1U : 0U), dst);
+      AppendAggPod(
+          static_cast<uint8_t>(cold_ != nullptr && cold_->saw_any_ ? 1U : 0U),
+          dst);
       return EncodeSpillValue(extreme, dst);
     default:
       return StatusError(StatusCode::kInvalidArgument,
@@ -2304,9 +2493,9 @@ Status AggregateAccumulator::MergeSerializedPartialState(std::string_view* src,
       uint8_t other_saw = 0;
       RETURN_IF_FAIL(ReadAggPod(src, &other_saw));
       ASSIGN_OR_RETURN(Value, other_val, DecodeSpillValue(src));
-      if (other_saw != 0U && !saw_any_) {
+      if (other_saw != 0U && (cold_ == nullptr || !cold_->saw_any_)) {
         extreme = std::move(other_val);
-        saw_any_ = true;
+        EnsureCold().saw_any_ = true;
       }
       return Status::kSuccess;
     }
@@ -2320,12 +2509,12 @@ Status AggregateAccumulator::Add(const Value& value) {
   if (IsDone()) {
     return Status::kSuccess;
   }
-  if (buffer_) {
-    buffer_->push_back(BufferedRow{.value = value,
-                                   .order_keys = {},
-                                   .condition = Value(),
-                                   .auxiliary = Value(),
-                                   .trailing_values = {}});
+  if (cold_ != nullptr && cold_->buffer_ != nullptr) {
+    cold_->buffer_->push_back(ColdState::BufferedRow{.value = value,
+                                                     .order_keys = {},
+                                                     .condition = Value(),
+                                                     .auxiliary = Value(),
+                                                     .trailing_values = {}});
     return Status::kSuccess;
   }
   // Streaming fast lanes for the two multi-million-input kinds (Q18/Q21
@@ -2359,16 +2548,16 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
   // Replay buffered rows: gate through the HAVING modifier, apply inner
   // ORDER BY / LIMIT, then feed the survivors into the streaming logic
   // (or build the ARRAY/STRING payload directly).
-  if (buffer_ != nullptr) {
+  if (cold_ != nullptr && cold_->buffer_ != nullptr) {
     if (expression == nullptr) {
       return StatusError(StatusCode::kInvalidArgument,
                          "aggregate accumulator has no expression");
     }
-    std::vector<BufferedRow>& rows = *buffer_;
+    std::vector<ColdState::BufferedRow>& rows = *cold_->buffer_;
     if (expression->Having() != AggregateHavingModifier::kNone) {
       bool saw_threshold = false;
       Value threshold;
-      for (const BufferedRow& row : rows) {
+      for (const ColdState::BufferedRow& row : rows) {
         if (row.condition.IsNull()) {
           continue;
         }
@@ -2376,16 +2565,20 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
           threshold = row.condition;
           saw_threshold = true;
         } else if (expression->Having() == AggregateHavingModifier::kMax) {
-          if (threshold < row.condition) {
+          ASSIGN_OR_RETURN(bool, less, threshold.TryLess(row.condition));
+          if (less) {
             threshold = row.condition;
           }
-        } else if (row.condition < threshold) {
-          threshold = row.condition;
+        } else {
+          ASSIGN_OR_RETURN(bool, less, row.condition.TryLess(threshold));
+          if (less) {
+            threshold = row.condition;
+          }
         }
       }
-      std::vector<BufferedRow> gated;
+      std::vector<ColdState::BufferedRow> gated;
       gated.reserve(rows.size());
-      for (BufferedRow& row : rows) {
+      for (ColdState::BufferedRow& row : rows) {
         if (saw_threshold && !row.condition.IsNull() &&
             row.condition == threshold) {
           gated.push_back(std::move(row));
@@ -2396,7 +2589,8 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
     if (!expression->InnerOrderBy().empty()) {
       const auto& terms = expression->InnerOrderBy();
       std::stable_sort(rows.begin(), rows.end(),
-                       [&](const BufferedRow& left, const BufferedRow& right) {
+                       [&](const ColdState::BufferedRow& left,
+                           const ColdState::BufferedRow& right) {
                          for (size_t t = 0; t < terms.size(); ++t) {
                            const WindowOrderTerm& term = terms[t];
                            const Value& a = t < left.order_keys.size()
@@ -2442,26 +2636,26 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
     const size_t limit = limited ? *expression->InnerLimit() : 0;
     const bool is_concat_agg =
         expression->GetType() == AggregationType::kArrayConcatAgg;
-    for (const BufferedRow& row : rows) {
+    for (const ColdState::BufferedRow& row : rows) {
       // GoogleSQL: ARRAY_CONCAT_AGG LIMIT bounds the number of non-NULL input
       // arrays (an empty array counts as 1), not the number of flattened output
       // elements.
-      if (limited && (is_concat_agg ? concat_array_count_
-                                    : array_values_.size()) >= limit) {
+      if (limited && (is_concat_agg ? cold_->concat_array_count_
+                                    : cold_->array_values_.size()) >= limit) {
         break;
       }
       RETURN_IF_FAIL(
           TryApplyCore(row.value, row.trailing_values, row.order_keys));
       // STRING_AGG delimiter comes from the first buffered row.
       if (expression->GetType() == AggregationType::kStringAgg &&
-          !delimiter_.has_value()) {
+          !cold_->delimiter_.has_value()) {
         if (!row.auxiliary.IsNull()) {
           // Raw text: AsString wraps VARCHAR values in display quotes.
           const Value& delim = row.auxiliary;
-          delimiter_ = delim.type == ValueType::kVarChar ||
-                               delim.type == ValueType::kBytes
-                           ? std::string(delim.value.varchar_value)
-                           : delim.AsString();
+          cold_->delimiter_ = delim.type == ValueType::kVarChar ||
+                                      delim.type == ValueType::kBytes
+                                  ? std::string(delim.value.varchar_value)
+                                  : delim.AsString();
         } else if (expression->SecondaryArg()) {
           // A delimiter argument that evaluates to NULL is rejected by
           // GoogleSQL instead of falling back to a default separator.
@@ -2470,7 +2664,7 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
         }
       }
     }
-    buffer_.reset();  // replayed
+    cold_->buffer_.reset();  // replayed
   }
   switch (expression->GetType()) {
     case AggregationType::kCount:
@@ -2525,7 +2719,7 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
       return extreme.IsNull() ? Value() : extreme;
     case AggregationType::kArrayAgg: {
       // An empty input produces a NULL array, not an empty one.
-      if (array_values_.empty()) {
+      if (cold_ == nullptr || cold_->array_values_.empty()) {
         return Value();
       }
       // Prefer the statically inferred element type (BOOL/INT32/... are
@@ -2536,9 +2730,9 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
       // still upgraded when the buffered values carry the canonical
       // zoned-timestamp shape; without this the schema resolution turns
       // every ARRAY_AGG over TIMESTAMP into ARRAY<STRING>.
-      std::string element_type = resolved_element_type_;
+      std::string element_type = cold_->resolved_element_type_;
       if (element_type.empty()) {
-        for (const Value& value : array_values_) {
+        for (const Value& value : cold_->array_values_) {
           if (!value.IsNull()) {
             element_type = RuntimeElementSqlType(value);
             break;
@@ -2546,7 +2740,7 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
         }
       }
       if (element_type == "STRING") {
-        for (const Value& value : array_values_) {
+        for (const Value& value : cold_->array_values_) {
           if (!value.IsNull()) {
             if (value.type == ValueType::kVarChar &&
                 LooksLikeZonedTimestampText(value.value.varchar_value)) {
@@ -2559,30 +2753,30 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
       if (element_type.empty()) {
         element_type = "INT64";
       }
-      return Value::Array(array_values_, std::move(element_type));
+      return Value::Array(cold_->array_values_, std::move(element_type));
     }
     case AggregationType::kStringAgg: {
       // No rows: STRING_AGG is NULL, not the empty string.
-      if (array_values_.empty()) {
+      if (cold_ == nullptr || cold_->array_values_.empty()) {
         return Value();
       }
       // STRING_AGG(BYTES[, BYTES]) concatenates raw bytes and returns BYTES;
       // AsString() would splice the b"..." display form into the result.
       bool bytes = false;
-      for (const Value& element : array_values_) {
+      for (const Value& element : cold_->array_values_) {
         if (!element.IsNull()) {
           bytes = element.type == ValueType::kBytes;
           break;
         }
       }
       std::string out;
-      out.reserve(array_values_.size());
-      for (size_t i = 0; i < array_values_.size(); ++i) {
+      out.reserve(cold_->array_values_.size());
+      for (size_t i = 0; i < cold_->array_values_.size(); ++i) {
         if (i != 0U) {
-          out += delimiter_.value_or(",");
+          out += cold_->delimiter_.value_or(",");
         }
         // Raw text, not AsString(): AsString wraps VARCHAR values in quotes.
-        const Value& element = array_values_[i];
+        const Value& element = cold_->array_values_[i];
         if (element.IsNull()) {
           continue;
         }
@@ -2596,66 +2790,66 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
     case AggregationType::kCountIf:
       return Value(count);
     case AggregationType::kAnyValue:
-      return saw_any_ ? extreme : Value();
+      return (cold_ != nullptr && cold_->saw_any_) ? extreme : Value();
     case AggregationType::kVarPop: {
-      if (count == 0) {
+      if (count == 0 || cold_ == nullptr) {
         return Value();
       }
       const platform::ExtendedFloat ssd =
-          stat_.sxx < 0 ? platform::ExtendedFloat{0} : stat_.sxx;
+          cold_->stat_.sxx < 0 ? platform::ExtendedFloat{0} : cold_->stat_.sxx;
       return Value(static_cast<double>(ssd / count));
     }
     case AggregationType::kVarSamp: {
-      if (count < 2) {
+      if (count < 2 || cold_ == nullptr) {
         return Value();
       }
       const platform::ExtendedFloat ssd =
-          stat_.sxx < 0 ? platform::ExtendedFloat{0} : stat_.sxx;
+          cold_->stat_.sxx < 0 ? platform::ExtendedFloat{0} : cold_->stat_.sxx;
       return Value(static_cast<double>(ssd / (count - 1)));
     }
     case AggregationType::kStddevPop: {
-      if (count == 0) {
+      if (count == 0 || cold_ == nullptr) {
         return Value();
       }
       const platform::ExtendedFloat ssd =
-          stat_.sxx < 0 ? platform::ExtendedFloat{0} : stat_.sxx;
+          cold_->stat_.sxx < 0 ? platform::ExtendedFloat{0} : cold_->stat_.sxx;
       return Value(static_cast<double>(platform::Sqrt(ssd / count)));
     }
     case AggregationType::kStddevSamp: {
-      if (count < 2) {
+      if (count < 2 || cold_ == nullptr) {
         return Value();
       }
       const platform::ExtendedFloat ssd =
-          stat_.sxx < 0 ? platform::ExtendedFloat{0} : stat_.sxx;
+          cold_->stat_.sxx < 0 ? platform::ExtendedFloat{0} : cold_->stat_.sxx;
       return Value(static_cast<double>(platform::Sqrt(ssd / (count - 1))));
     }
     case AggregationType::kCovarPop: {
-      if (count == 0) {
+      if (count == 0 || cold_ == nullptr) {
         return Value();
       }
-      const platform::ExtendedFloat mx = stat_.sx / count;
-      const platform::ExtendedFloat my = stat_.sy / count;
-      const platform::ExtendedFloat sdd = stat_.sxy - (count * mx * my);
+      const platform::ExtendedFloat mx = cold_->stat_.sx / count;
+      const platform::ExtendedFloat my = cold_->stat_.sy / count;
+      const platform::ExtendedFloat sdd = cold_->stat_.sxy - (count * mx * my);
       return Value(static_cast<double>(sdd / count));
     }
     case AggregationType::kCovarSamp: {
-      if (count < 2) {
+      if (count < 2 || cold_ == nullptr) {
         return Value();
       }
-      const platform::ExtendedFloat mx = stat_.sx / count;
-      const platform::ExtendedFloat my = stat_.sy / count;
-      const platform::ExtendedFloat sdd = stat_.sxy - (count * mx * my);
+      const platform::ExtendedFloat mx = cold_->stat_.sx / count;
+      const platform::ExtendedFloat my = cold_->stat_.sy / count;
+      const platform::ExtendedFloat sdd = cold_->stat_.sxy - (count * mx * my);
       return Value(static_cast<double>(sdd / (count - 1)));
     }
     case AggregationType::kCorr: {
-      if (count < 2) {
+      if (count < 2 || cold_ == nullptr) {
         return Value();
       }
-      const platform::ExtendedFloat mx = stat_.sx / count;
-      const platform::ExtendedFloat my = stat_.sy / count;
-      const platform::ExtendedFloat sdd = stat_.sxy - (count * mx * my);
-      const platform::ExtendedFloat vx = stat_.sxx - (count * mx * mx);
-      const platform::ExtendedFloat vy = stat_.syy - (count * my * my);
+      const platform::ExtendedFloat mx = cold_->stat_.sx / count;
+      const platform::ExtendedFloat my = cold_->stat_.sy / count;
+      const platform::ExtendedFloat sdd = cold_->stat_.sxy - (count * mx * my);
+      const platform::ExtendedFloat vx = cold_->stat_.sxx - (count * mx * mx);
+      const platform::ExtendedFloat vy = cold_->stat_.syy - (count * my * my);
       if (vx <= 0 || vy <= 0) {
         return Value(std::numeric_limits<double>::quiet_NaN());
       }
@@ -2664,12 +2858,15 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
     case AggregationType::kMode: {
       // First-insertion order + strictly-greater comparison keeps the first
       // value to reach the maximum count; no non-NULL input yields NULL.
+      if (cold_ == nullptr) {
+        return Value();
+      }
       Value best;
       int64_t best_count = -1;
-      for (size_t i = 0; i < mode_values_.size(); ++i) {
-        if (mode_counts_[i] > best_count) {
-          best_count = mode_counts_[i];
-          best = mode_values_[i];
+      for (size_t i = 0; i < cold_->mode_values_.size(); ++i) {
+        if (cold_->mode_counts_[i] > best_count) {
+          best_count = cold_->mode_counts_[i];
+          best = cold_->mode_values_[i];
         }
       }
       return best;
@@ -2685,15 +2882,15 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
     case AggregationType::kRegrSxx:
     case AggregationType::kRegrSyy:
     case AggregationType::kRegrSxy: {
-      if (count == 0) {
+      if (count == 0 || cold_ == nullptr) {
         return Value();
       }
       // x is the trailing argument, y the child: Σx lives in sx.
-      const platform::ExtendedFloat mx = stat_.sx / count;
-      const platform::ExtendedFloat my = stat_.sy / count;
-      const platform::ExtendedFloat sxy = stat_.sxy - (count * mx * my);
-      const platform::ExtendedFloat sxx = stat_.sxx - (count * mx * mx);
-      const platform::ExtendedFloat syy = stat_.syy - (count * my * my);
+      const platform::ExtendedFloat mx = cold_->stat_.sx / count;
+      const platform::ExtendedFloat my = cold_->stat_.sy / count;
+      const platform::ExtendedFloat sxy = cold_->stat_.sxy - (count * mx * my);
+      const platform::ExtendedFloat sxx = cold_->stat_.sxx - (count * mx * mx);
+      const platform::ExtendedFloat syy = cold_->stat_.syy - (count * my * my);
       switch (expression->GetType()) {
         case AggregationType::kRegrAvgX:
           return Value(static_cast<double>(mx));
@@ -2733,15 +2930,16 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
     case AggregationType::kApproxQuantiles: {
       // No rows reached the aggregate (empty input): the result is a NULL
       // array rather than an error.
-      if (!quantile_count_valid_ || !approx_quantiles_ ||
-          approx_quantiles_->Empty()) {
+      if (cold_ == nullptr || !cold_->quantile_count_valid_ ||
+          !cold_->approx_quantiles_ || cold_->approx_quantiles_->Empty()) {
         return Value();
       }
-      const int64_t number = quantile_count_;
-      std::vector<Value> picked = approx_quantiles_->ExtractQuantiles(number);
-      std::string element_type = resolved_element_type_;
+      const int64_t number = cold_->quantile_count_;
+      std::vector<Value> picked =
+          cold_->approx_quantiles_->ExtractQuantiles(number);
+      std::string element_type = cold_->resolved_element_type_;
       if (element_type.empty()) {
-        element_type = approx_quantiles_->InferElementTypeName();
+        element_type = cold_->approx_quantiles_->InferElementTypeName();
       }
       if (element_type == "BOOL") {
         // Boolean inputs materialize as text; report canonical INT64
@@ -2756,16 +2954,17 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
       return Value::Array(std::move(picked), std::move(element_type));
     }
     case AggregationType::kApproxTopCount: {
-      if (!top_count_valid_ || top_count_values_.empty()) {
+      if (cold_ == nullptr || !cold_->top_count_valid_ ||
+          cold_->top_count_values_.empty()) {
         return Value();
       }
-      const int64_t number = top_count_limit_;
-      std::vector<size_t> order(top_count_values_.size());
+      const int64_t number = cold_->top_count_limit_;
+      std::vector<size_t> order(cold_->top_count_values_.size());
       for (size_t i = 0; i < order.size(); ++i) {
         order[i] = i;
       }
       std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-        return top_count_counts_[a] > top_count_counts_[b];
+        return cold_->top_count_counts_[a] > cold_->top_count_counts_[b];
       });
       std::vector<Value> elements;
       for (size_t idx : order) {
@@ -2773,33 +2972,34 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
           break;
         }
         elements.emplace_back(
-            TopEntryString(top_count_values_[idx], "count",
-                           std::to_string(top_count_counts_[idx])));
+            TopEntryString(cold_->top_count_values_[idx], "count",
+                           std::to_string(cold_->top_count_counts_[idx])));
       }
       // Struct entries ride as text payloads; the "STRING" element type
       // lets the compliance matcher compare struct content field-wise.
       return Value::Array(std::move(elements), "STRING");
     }
     case AggregationType::kApproxTopSum: {
-      if (!top_count_valid_ || top_sums_.empty()) {
+      if (cold_ == nullptr || !cold_->top_count_valid_ ||
+          cold_->top_sums_.empty()) {
         return Value();
       }
-      const int64_t number = top_count_limit_;
-      std::vector<size_t> order(top_sums_.size());
+      const int64_t number = cold_->top_count_limit_;
+      std::vector<size_t> order(cold_->top_sums_.size());
       for (size_t i = 0; i < order.size(); ++i) {
         order[i] = i;
       }
       // Highest sum first; entries whose weights were all NULL rank last.
       std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-        const SumWeight& left = top_sums_[a];
-        const SumWeight& right = top_sums_[b];
+        const ColdState::SumWeight& left = cold_->top_sums_[a];
+        const ColdState::SumWeight& right = cold_->top_sums_[b];
         if (left.weights == 0 || right.weights == 0) {
           return left.weights != 0 && right.weights == 0;
         }
         return left.sum > right.sum;
       });
       bool any_double = false;
-      for (const SumWeight& weight : top_sums_) {
+      for (const ColdState::SumWeight& weight : cold_->top_sums_) {
         any_double = any_double || weight.is_double;
       }
       std::vector<Value> elements;
@@ -2807,7 +3007,7 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
         if (std::cmp_greater_equal(elements.size(), number)) {
           break;
         }
-        const SumWeight& weight = top_sums_[idx];
+        const ColdState::SumWeight& weight = cold_->top_sums_[idx];
         std::string sum_text;
         if (weight.weights == 0) {
           sum_text = "null";
@@ -2823,23 +3023,25 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
     case AggregationType::kBitAnd:
     case AggregationType::kBitOr:
     case AggregationType::kBitXor:
-      return bit_saw_value_ ? (bit_is_uint64_ ? Value(bit_acc_).WithUnsigned()
-                                              : Value(bit_acc_))
-                            : Value();
+      return (cold_ != nullptr && cold_->bit_saw_value_)
+                 ? (cold_->bit_is_uint64_
+                        ? Value(cold_->bit_acc_).WithUnsigned()
+                        : Value(cold_->bit_acc_))
+                 : Value();
     case AggregationType::kArrayConcatAgg:
-      if (concat_array_count_ == 0) {
+      if (cold_ == nullptr || cold_->concat_array_count_ == 0) {
         // No non-NULL input arrays reached the accumulator: NULL array.
         return Value();
       }
-      if (concat_elem_type_.empty()) {
-        concat_elem_type_ = "INT64";
+      if (cold_->concat_elem_type_.empty()) {
+        cold_->concat_elem_type_ = "INT64";
       }
-      return Value::Array(array_values_, concat_elem_type_);
+      return Value::Array(cold_->array_values_, cold_->concat_elem_type_);
     case AggregationType::kElementwiseSum:
     case AggregationType::kElementwiseAvg: {
       const bool is_avg =
           expression->GetType() == AggregationType::kElementwiseAvg;
-      if (!ew_any_input_) {
+      if (cold_ == nullptr || !cold_->ew_any_input_) {
         // All input arrays were NULL: NULL result.
         return Value();
       }
@@ -2860,28 +3062,28 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
         return "INT64";
       };
       std::vector<Value> elements;
-      elements.reserve(ew_len_);
-      for (size_t i = 0; i < ew_len_; ++i) {
-        if (ew_count_[i] == 0) {
+      elements.reserve(cold_->ew_len_);
+      for (size_t i = 0; i < cold_->ew_len_; ++i) {
+        if (cold_->ew_count_[i] == 0) {
           elements.emplace_back();
           continue;
         }
-        if (is_avg || ew_saw_double_[i]) {
-          const double sum =
-              ew_double_sum_[i] + static_cast<double>(ew_int_sum_[i]);
+        if (is_avg || cold_->ew_saw_double_[i]) {
+          const double sum = cold_->ew_double_sum_[i] +
+                             static_cast<double>(cold_->ew_int_sum_[i]);
           elements.push_back(
-              is_avg ? Value(sum / static_cast<double>(ew_count_[i]))
+              is_avg ? Value(sum / static_cast<double>(cold_->ew_count_[i]))
                      : Value(sum));
         } else {
-          elements.emplace_back(ew_int_sum_[i]);
+          elements.emplace_back(cold_->ew_int_sum_[i]);
         }
       }
       const std::string elem_type =
-          is_avg ? "DOUBLE" : mapped_elem_type(ew_input_elem_type_);
+          is_avg ? "DOUBLE" : mapped_elem_type(cold_->ew_input_elem_type_);
       return Value::Array(std::move(elements), elem_type);
     }
     case AggregationType::kHllMerge:
-      if (sketch_type_ == 0) {
+      if (cold_ == nullptr || cold_->sketch_type_ == 0) {
         return Value(int64_t{0});
       }
       return FinishSketch(/*extract_count=*/true);
@@ -2896,17 +3098,20 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
     case AggregationType::kKllInitDouble:
       return FinishSketch(/*extract_count=*/false);
     case AggregationType::kApproxCountDistinct:
-      return Value(approx_distinct_ ? approx_distinct_->Estimate()
-                                    : int64_t{0});
+      return Value((cold_ != nullptr && cold_->approx_distinct_)
+                       ? cold_->approx_distinct_->Estimate()
+                       : int64_t{0});
     case AggregationType::kPercentileDisc: {
       // GoogleSQL semantics: NULL inputs are ignored, NaN sorts before every
       // other value (including -inf), and PERCENTILE_DISC accepts any
       // orderable input type and returns an actual input element (type
       // preserved), mirroring executor/detail/window_eval.cpp.
-      if (!percentile_p_valid_ || percentile_originals_.empty()) {
+      if (cold_ == nullptr || !cold_->percentile_p_valid_ ||
+          cold_->percentile_originals_.empty()) {
         return Value();
       }
-      std::sort(percentile_originals_.begin(), percentile_originals_.end(),
+      std::sort(cold_->percentile_originals_.begin(),
+                cold_->percentile_originals_.end(),
                 [](const Value& a, const Value& b) {
                   if (a.IsNull() || b.IsNull()) {
                     return a.IsNull() && !b.IsNull();
@@ -2920,28 +3125,32 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
                   }
                   return CompareForOrderBy(a, b) < 0;
                 });
-      if (!std::isfinite(percentile_p_) || percentile_p_ < 0.0 ||
-          percentile_p_ > 1.0) {
+      if (!std::isfinite(cold_->percentile_p_) || cold_->percentile_p_ < 0.0 ||
+          cold_->percentile_p_ > 1.0) {
         return StatusError(StatusCode::kInvalidArgument,
                            "invalid percentile position");
       }
       // GoogleSQL PERCENTILE_DISC returns the first value with cume_dist >= p,
       // i.e. 0-based index max(1, ceil(p * n)) - 1 (0 when p == 0).
-      const double disc_pos = std::ceil(
-          percentile_p_ * static_cast<double>(percentile_originals_.size()));
-      const size_t pick = disc_pos <= 1.0
-                              ? 0
-                              : std::min(static_cast<size_t>(disc_pos) - 1,
-                                         percentile_originals_.size() - 1);
-      return percentile_originals_[pick];
+      const double disc_pos =
+          std::ceil(cold_->percentile_p_ *
+                    static_cast<double>(cold_->percentile_originals_.size()));
+      const size_t pick =
+          disc_pos <= 1.0 ? 0
+                          : std::min(static_cast<size_t>(disc_pos) - 1,
+                                     cold_->percentile_originals_.size() - 1);
+      return cold_->percentile_originals_[pick];
     }
     case AggregationType::kPercentileCont: {
       // GoogleSQL semantics: default IGNORE NULLS (RESPECT NULLS sorts NULLs
       // before every value), NaN sorts before -inf, and linear interpolation
       // between NULL and a non-NULL value yields the non-NULL value.
+      if (cold_ == nullptr) {
+        return Value();
+      }
       const size_t total_count =
-          percentile_null_count_ + percentile_values_.size();
-      if (!percentile_p_valid_ || total_count == 0) {
+          cold_->percentile_null_count_ + cold_->percentile_values_.size();
+      if (!cold_->percentile_p_valid_ || total_count == 0) {
         return Value();
       }
       const auto nan_first = [](double x, double y) {
@@ -2952,10 +3161,10 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
         }
         return x < y;
       };
-      std::sort(percentile_values_.begin(), percentile_values_.end(),
-                nan_first);
+      std::sort(cold_->percentile_values_.begin(),
+                cold_->percentile_values_.end(), nan_first);
       const double position =
-          percentile_p_ * static_cast<double>(total_count - 1);
+          cold_->percentile_p_ * static_cast<double>(total_count - 1);
       // Defensive: p is validated in Add(), but a corrupted partial state must
       // not turn into an out-of-range index on a hostile deserialized value.
       if (!std::isfinite(position) || position < 0.0 ||
@@ -2965,19 +3174,23 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
       }
       const auto low = static_cast<size_t>(std::floor(position));
       const auto high = static_cast<size_t>(std::ceil(position));
-      const bool low_null = low < percentile_null_count_;
-      const bool high_null = high < percentile_null_count_;
+      const bool low_null = low < cold_->percentile_null_count_;
+      const bool high_null = high < cold_->percentile_null_count_;
       if (low_null && high_null) {
         return Value();
       }
       if (low_null) {
-        return Value(percentile_values_[high - percentile_null_count_]);
+        return Value(
+            cold_->percentile_values_[high - cold_->percentile_null_count_]);
       }
       if (high_null) {
-        return Value(percentile_values_[low - percentile_null_count_]);
+        return Value(
+            cold_->percentile_values_[low - cold_->percentile_null_count_]);
       }
-      const double a = percentile_values_[low - percentile_null_count_];
-      const double b = percentile_values_[high - percentile_null_count_];
+      const double a =
+          cold_->percentile_values_[low - cold_->percentile_null_count_];
+      const double b =
+          cold_->percentile_values_[high - cold_->percentile_null_count_];
       // Guard the degenerate fractions: 0 * inf is NaN, so exact positions
       // must return the boundary value untouched. The weighted form
       // a*(1-f) + b*f matches the reference engine on infinite bounds.

@@ -228,11 +228,13 @@ StatusOr<std::shared_ptr<PipelineSource>> PartitionRevenue(
         if (block.row_count == 0) {
           continue;
         }
-        for (const auto& col : block.columns) {
+        const size_t n_cols =
+            std::max(block.columns.size(), block.cached_columns.size());
+        for (size_t ci = 0; ci < n_cols; ++ci) {
+          const auto& col = block.Column(ci);
           if (col.type != ValueType::kVarChar &&
-              col.int_cells.size() != block.row_count) {
+              col.int_cells.size() != block.row_count)
             return StatusError(StatusCode::kCorrupt, "short revenue column");
-          }
         }
         RETURN_IF_FAIL(consume(w, block));
       }
@@ -243,8 +245,8 @@ StatusOr<std::shared_ptr<PipelineSource>> PartitionRevenue(
   customers.bits.resize(customers.Bytes() / 8);
   RETURN_IF_FAIL(scan(
       customer, [&](size_t, const TlcsFile::DecodedBlock& block) -> Status {
-        const auto& key = block.columns[0];
-        const auto& value = block.columns[1];
+        const auto& key = block.Column(0);
+        const auto& value = block.Column(1);
         for (uint32_t r = 0; r < block.row_count; ++r) {
           if (!key.IsNull(r) && !value.IsNull(r) &&
               value.VarcharAt(r) == segment &&
@@ -262,10 +264,10 @@ StatusOr<std::shared_ptr<PipelineSource>> PartitionRevenue(
   eligible.bits.resize(eligible.Bytes() / 8);
   RETURN_IF_FAIL(scan(
       orders, [&](size_t w, const TlcsFile::DecodedBlock& block) -> Status {
-        const auto& key = block.columns[0];
-        const auto& fk = block.columns[1];
-        const auto& date = block.columns[2];
-        const auto& priority = block.columns[3];
+        const auto& key = block.Column(0);
+        const auto& fk = block.Column(1);
+        const auto& date = block.Column(2);
+        const auto& priority = block.Column(3);
         for (uint32_t r = 0; r < block.row_count; ++r) {
           if (date.IsNull(r) || date.int_cells[r] > date_hi || key.IsNull(r) ||
               fk.IsNull(r) || !customers.Contains(fk.int_cells[r])) {
@@ -295,10 +297,10 @@ StatusOr<std::shared_ptr<PipelineSource>> PartitionRevenue(
 
   RETURN_IF_FAIL(
       scan(lines, [&](size_t w, const TlcsFile::DecodedBlock& block) -> Status {
-        const auto& key = block.columns[0];
-        const auto& date = block.columns[1];
-        const auto& price = block.columns[2];
-        const auto& disc = block.columns[3];
+        const auto& key = block.Column(0);
+        const auto& date = block.Column(1);
+        const auto& price = block.Column(2);
+        const auto& disc = block.Column(3);
         for (uint32_t r = 0; r < block.row_count; ++r) {
           if (date.IsNull(r) || date.int_cells[r] < ship_lo || key.IsNull(r) ||
               !eligible.Contains(key.int_cells[r])) {
@@ -481,8 +483,7 @@ struct RevenueQuery {
 StatusOr<std::optional<RevenueQuery>> MatchRevenueQuery(
     TransactionContext& context, const SelectStatement& statement,
     const CteMap& ctes) {
-  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_REVENUE_RUNS") !=
-      nullptr) {
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_REVENUE_RUNS")) {
     return std::optional<RevenueQuery>{};
   }
   if (statement.Qualify() || statement.HasDistinctOn() ||
@@ -1097,11 +1098,8 @@ StatusOr<std::optional<Relation>> RevenueQuery::Contiguous(
             continue;
           }
           const bool sp_null = c_sp.has_null && c_sp.IsNull(r);
-          out.push_back(QualOrd{.ok = c_ok.IntAt(r),
-                                .dt = dt,
-                                .sp = sp_null ? 0 : c_sp.IntAt(r),
-                                .mult = cm,
-                                .sp_null = sp_null});
+          out.push_back(
+              {c_ok.IntAt(r), dt, sp_null ? 0 : c_sp.IntAt(r), cm, sp_null});
         }
       }
     };
@@ -1182,11 +1180,7 @@ StatusOr<std::optional<Relation>> RevenueQuery::Contiguous(
             continue;
           }
           const bool sp_null = c_sp.IsNull(r);
-          out.push_back(QualOrd{.ok = ok_p[r],
-                                .dt = dt,
-                                .sp = sp_null ? 0 : sp_p[r],
-                                .mult = cm,
-                                .sp_null = sp_null});
+          out.push_back({ok_p[r], dt, sp_null ? 0 : sp_p[r], cm, sp_null});
         }
       }
     };
@@ -1268,6 +1262,7 @@ StatusOr<std::optional<Relation>> RevenueQuery::Contiguous(
     return true;
   };
   std::vector<OrdInfo> ord_arr;
+  std::shared_ptr<QueryMemoryCharge> ord_bits_charge;
   std::vector<uint64_t> ord_bits;
   FlatIntKeyMap<OrdInfo> ord_map;
   if (dense_ord) {
@@ -1282,10 +1277,7 @@ StatusOr<std::optional<Relation>> RevenueQuery::Contiguous(
           // back cleanly.
           return std::optional<Relation>{};
         }
-        dst = OrdInfo{.orderdate = q.dt,
-                      .shipprio = q.sp,
-                      .mult = q.mult,
-                      .shipprio_null = q.sp_null};
+        dst = {q.dt, q.sp, q.mult, q.sp_null};
       }
     }
   } else {
@@ -1293,7 +1285,13 @@ StatusOr<std::optional<Relation>> RevenueQuery::Contiguous(
     // Strided dense bitset pre-filter
     // (SF30ScalingAndJoinCliffs::StridedDenseBitsetSound).
     if (o_scaled_span != 0 && o_scaled_span <= 1024000000ULL) {
-      ord_bits.assign(static_cast<size_t>((o_scaled_span + 63) >> 6), 0);
+      const auto words = static_cast<size_t>((o_scaled_span + 63) >> 6);
+      ord_bits_charge = words <= SIZE_MAX / sizeof(uint64_t)
+                            ? TryReserveQueryMemory(words * sizeof(uint64_t))
+                            : nullptr;
+      if (ord_bits_charge) {
+        ord_bits.assign(words, 0);
+      }
     }
     for (const auto& v : w_ords) {
       for (const QualOrd& q : v) {
@@ -1307,10 +1305,7 @@ StatusOr<std::optional<Relation>> RevenueQuery::Contiguous(
         if (!emp) {
           return std::optional<Relation>{};
         }
-        *sl = OrdInfo{.orderdate = q.dt,
-                      .shipprio = q.sp,
-                      .mult = q.mult,
-                      .shipprio_null = q.sp_null};
+        *sl = {q.dt, q.sp, q.mult, q.sp_null};
       }
     }
   }
@@ -1693,12 +1688,9 @@ StatusOr<std::optional<Relation>> RevenueQuery::Contiguous(
     } else {
       if (wr.has_last) {
         push_topk(global_topk, wr.first_run);
-        pending = wr.last_run;
-        has_pending = true;
-      } else {
-        pending = wr.first_run;
-        has_pending = true;
       }
+      pending = wr.has_last ? wr.last_run : wr.first_run;
+      has_pending = true;
     }
     for (const RunEntry& e : wr.topk) {
       push_topk(global_topk, e);

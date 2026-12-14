@@ -13,12 +13,12 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/hash.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/int128_conversion.hpp"
 #include "common/query_parallelism.hpp"
@@ -44,6 +44,7 @@
 #include "expression/rewrite.hpp"
 #include "expression/unary_expression.hpp"
 #include "table/table.hpp"
+#include "transaction/transaction.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/type.hpp"
@@ -415,7 +416,7 @@ StatusOr<std::optional<Relation>> TryExecuteRadixPacked2x32JoinCount(
       [&](const ColumnarTable& tbl, const std::array<slot_t, 2>& cols,
           std::vector<std::array<std::vector<int64_t>, kPartitions>>*
               worker_bins,
-          bool* ok_out) {
+          bool* ok_out, std::atomic<bool>* timed_out_out) {
         *ok_out = true;
         worker_bins->resize(workers);
         std::vector<std::pair<uint32_t, std::pair<uint32_t, uint32_t>>> slices;
@@ -441,8 +442,31 @@ StatusOr<std::optional<Relation>> TryExecuteRadixPacked2x32JoinCount(
           for (auto& b : bins) {
             b.reserve(per_bucket_est);
           }
+          auto emit_pair = [&](int64_t k0, int64_t k1) -> bool {
+            if (k0 < INT32_MIN || k0 > INT32_MAX || k1 < INT32_MIN ||
+                k1 > INT32_MAX) [[unlikely]] {
+              range_ok.store(false, std::memory_order_relaxed);
+              return false;
+            }
+            const uint64_t packed =
+                (static_cast<uint64_t>(
+                     static_cast<uint32_t>(static_cast<int32_t>(k0)))
+                 << 32U) |
+                static_cast<uint64_t>(
+                    static_cast<uint32_t>(static_cast<int32_t>(k1)));
+            const uint64_t h = Fmix64(packed);
+            bins[(h >> 56U) & (kPartitions - 1)].push_back(
+                static_cast<int64_t>(packed));
+            return true;
+          };
           for (size_t si = w; si < slices.size(); si += used_w) {
-            if (!range_ok.load(std::memory_order_relaxed)) {
+            if (!range_ok.load(std::memory_order_relaxed) ||
+                timed_out_out->load(std::memory_order_relaxed)) {
+              return;
+            }
+            if ((si & 7U) == 0U && Transaction::CheckThreadStatementTimeout() !=
+                                       Status::kSuccess) {
+              timed_out_out->store(true, std::memory_order_relaxed);
               return;
             }
             const ColumnarChunk& ch = tbl.chunks[slices[si].first];
@@ -463,49 +487,14 @@ StatusOr<std::optional<Relation>> TryExecuteRadixPacked2x32JoinCount(
                   c1.has_null ? c1.nulls.data() : nullptr;
               for (uint32_t r = beg; r < end; ++r) {
                 if ((n0 != nullptr && n0[r] != 0) ||
-                    (n1 != nullptr && n1[r] != 0)) {
+                    (n1 != nullptr && n1[r] != 0))
                   continue;
-                }
-                const int64_t k0 = v0[r];
-                const int64_t k1 = v1[r];
-                if (k0 < INT32_MIN || k0 > INT32_MAX || k1 < INT32_MIN ||
-                    k1 > INT32_MAX) [[unlikely]] {
-                  range_ok.store(false, std::memory_order_relaxed);
-                  return;
-                }
-                const uint64_t packed =
-                    (static_cast<uint64_t>(
-                         static_cast<uint32_t>(static_cast<int32_t>(k0)))
-                     << 32U) |
-                    static_cast<uint64_t>(
-                        static_cast<uint32_t>(static_cast<int32_t>(k1)));
-                const uint64_t h =
-                    (packed ^ (packed >> 33U)) * 0xff51afd7ed558ccdULL;
-                bins[(h >> 56U) & (kPartitions - 1)].push_back(
-                    static_cast<int64_t>(packed));
+                if (!emit_pair(v0[r], v1[r])) return;
               }
             } else {
               for (uint32_t r = beg; r < end; ++r) {
-                if (c0.IsNull(r) || c1.IsNull(r)) {
-                  continue;
-                }
-                const int64_t k0 = c0.IntAt(r);
-                const int64_t k1 = c1.IntAt(r);
-                if (k0 < INT32_MIN || k0 > INT32_MAX || k1 < INT32_MIN ||
-                    k1 > INT32_MAX) [[unlikely]] {
-                  range_ok.store(false, std::memory_order_relaxed);
-                  return;
-                }
-                const uint64_t packed =
-                    (static_cast<uint64_t>(
-                         static_cast<uint32_t>(static_cast<int32_t>(k0)))
-                     << 32U) |
-                    static_cast<uint64_t>(
-                        static_cast<uint32_t>(static_cast<int32_t>(k1)));
-                const uint64_t h =
-                    (packed ^ (packed >> 33U)) * 0xff51afd7ed558ccdULL;
-                bins[(h >> 56U) & (kPartitions - 1)].push_back(
-                    static_cast<int64_t>(packed));
+                if (c0.IsNull(r) || c1.IsNull(r)) continue;
+                if (!emit_pair(c0.IntAt(r), c1.IntAt(r))) return;
               }
             }
           }
@@ -523,16 +512,24 @@ StatusOr<std::optional<Relation>> TryExecuteRadixPacked2x32JoinCount(
   std::vector<std::array<std::vector<int64_t>, kPartitions>> r_bins;
   bool lok = false;
   bool rok = false;
-  partition_side(lt, l_cols, &l_bins, &lok);
+  std::atomic<bool> part_timed_out{false};
+  partition_side(lt, l_cols, &l_bins, &lok, &part_timed_out);
+  if (part_timed_out.load(std::memory_order_relaxed)) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+  }
   if (!lok) {
     return std::optional<Relation>{};
   }
-  partition_side(rt, r_cols, &r_bins, &rok);
+  partition_side(rt, r_cols, &r_bins, &rok, &part_timed_out);
+  if (part_timed_out.load(std::memory_order_relaxed)) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+  }
   if (!rok) {
     return std::optional<Relation>{};
   }
 
   std::vector<int64_t> worker_counts(workers, 0);
+  std::atomic<bool> join_timed_out{false};
   auto join_worker = [&](size_t w) {
     struct GenSlot {
       int64_t key{0};
@@ -542,7 +539,13 @@ StatusOr<std::optional<Relation>> TryExecuteRadixPacked2x32JoinCount(
     std::vector<GenSlot> table;
     uint32_t cur_gen = 0;
     int64_t w_acc = 0;
-    for (size_t p = w; p < kPartitions; p += workers) {
+    for (size_t p = w;
+         p < kPartitions && !join_timed_out.load(std::memory_order_relaxed);
+         p += workers) {
+      if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+        join_timed_out.store(true, std::memory_order_relaxed);
+        return;
+      }
       size_t l_n = 0;
       size_t r_n = 0;
       for (const auto& wb : l_bins) {
@@ -577,10 +580,8 @@ StatusOr<std::optional<Relation>> TryExecuteRadixPacked2x32JoinCount(
         const size_t kn = wb[p].size();
         for (size_t i = 0; i < kn; ++i) {
           const int64_t k = keys[i];
-          const auto u = static_cast<uint64_t>(k);
           size_t idx =
-              static_cast<size_t>((u ^ (u >> 33U)) * 0xff51afd7ed558ccdULL) &
-              mask;
+              static_cast<size_t>(Fmix64(static_cast<uint64_t>(k))) & mask;
           while (true) {
             GenSlot& s = slots[idx];
             if (s.gen != cur_gen) {
@@ -602,10 +603,8 @@ StatusOr<std::optional<Relation>> TryExecuteRadixPacked2x32JoinCount(
         const size_t kn = wb[p].size();
         for (size_t i = 0; i < kn; ++i) {
           const int64_t k = keys[i];
-          const auto u = static_cast<uint64_t>(k);
           size_t idx =
-              static_cast<size_t>((u ^ (u >> 33U)) * 0xff51afd7ed558ccdULL) &
-              mask;
+              static_cast<size_t>(Fmix64(static_cast<uint64_t>(k))) & mask;
           while (true) {
             const GenSlot& s = slots[idx];
             if (s.gen != cur_gen) {
@@ -624,6 +623,9 @@ StatusOr<std::optional<Relation>> TryExecuteRadixPacked2x32JoinCount(
   };
   if (RunParallelTasks(workers, join_worker) != Status::kSuccess) {
     return std::optional<Relation>{};
+  }
+  if (join_timed_out.load(std::memory_order_relaxed)) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   }
   int64_t total_matches = 0;
   for (int64_t c : worker_counts) {
@@ -1354,9 +1356,8 @@ StatusOr<std::optional<Relation>> TryExecutePostingBandJoinScalarAgg(
         }
         cache_hit = true;
       } else if (use_probe_cache) {
-        const auto u = static_cast<uint64_t>(cache_key);
         cache_slot = static_cast<size_t>(
-                         ((u ^ (u >> 33U)) * 0xff51afd7ed558ccdULL) >> 54U) &
+                         Fmix64(static_cast<uint64_t>(cache_key)) >> 54U) &
                      kProbeCacheMask;
         const ProbeCacheEntry& ce = probe_cache[cache_slot];
         if (ce.valid != 0 && ce.key == cache_key) {
@@ -1829,21 +1830,22 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
   std::unordered_map<int64_t, Row> dim_by_k;
   dim_by_k.reserve((dim_rel->TotalRows() * 2) + 16);
   bool dim_ok = true;
+  Status dim_timeout = Status::kSuccess;
+  size_t dim_i = 0;
   const Status dst_st = dim_rel->ForEachRow([&](const Row& r) {
-    if (!dim_ok || dk_slot >= r.values_.size()) {
+    if (dim_timeout != Status::kSuccess || !dim_ok) return;
+    if ((dim_i++ & 4095U) == 0U) {
+      dim_timeout = Transaction::CheckThreadStatementTimeout();
+      if (dim_timeout != Status::kSuccess) return;
+    }
+    if (dk_slot >= r.values_.size()) {
       dim_ok = false;
       return;
     }
     const Value& kv = r.values_[dk_slot];
-    if (kv.IsNull()) {
-      return;
-    }
-    if (kv.IsUnsigned() || kv.type != dk_col.Type()) {
-      dim_ok = false;
-      return;
-    }
-    auto [it, inserted] = dim_by_k.emplace(kv.value.int_value, r);
-    if (!inserted) {
+    if (kv.IsNull()) return;
+    if (kv.IsUnsigned() || kv.type != dk_col.Type() ||
+        !dim_by_k.emplace(kv.value.int_value, r).second) {
       dim_ok = false;
     }
   });
@@ -1873,17 +1875,10 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
   for (size_t ki = 0; ki < span_sz; ++ki) {
     const int64_t k = min_k + static_cast<int64_t>(ki);
     const auto dit = dim_by_k.find(k);
-    if (dit == dim_by_k.end()) {
-      if (!is_left) {
-        continue;
-      }
-      for (size_t j = 0; j < n1; ++j) {
-        probe_row.values_[n0 + j] = Value();
-      }
-    } else {
-      for (size_t j = 0; j < n1; ++j) {
-        probe_row.values_[n0 + j] = dit->second.values_[j];
-      }
+    if (dit == dim_by_k.end() && !is_left) continue;
+    for (size_t j = 0; j < n1; ++j) {
+      probe_row.values_[n0 + j] =
+          (dit == dim_by_k.end()) ? Value() : dit->second.values_[j];
     }
     probe_row.values_[fk_slot] =
         (fk_col.Type() == ValueType::kDate) ? Value::DateFromDays(k) : Value(k);
@@ -1927,6 +1922,7 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
   std::vector<__int128_t> w_sum(nworkers, 0);
   std::vector<char> w_any(nworkers, 0);
   std::atomic<bool> w_err{false};
+  std::atomic<bool> w_timed_out{false};
 
   auto run_w = [&](size_t w) {
     const size_t b_begin = (nblocks * w) / nworkers;
@@ -1936,7 +1932,13 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
     const int64_t* __restrict wp = weights.data();
     const uint8_t* __restrict wpres = weight_present.data();
     for (size_t bi = b_begin; bi < b_end; ++bi) {
-      if (w_err.load(std::memory_order_relaxed)) {
+      if (w_err.load(std::memory_order_relaxed) ||
+          w_timed_out.load(std::memory_order_relaxed)) {
+        return;
+      }
+      if (((bi - b_begin) & 7U) == 0U &&
+          Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+        w_timed_out.store(true, std::memory_order_relaxed);
         return;
       }
       const LSTablePageBlock& blk = fact_store->blocks[bi];
@@ -2003,10 +2005,14 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
     w_any[w] = lany ? 1 : 0;
   };
 
+  RETURN_IF_FAIL(dim_timeout);
   if (nworkers == 1) {
     run_w(0);
   } else {
     RETURN_IF_FAIL(RunParallelTasks(nworkers, run_w));
+  }
+  if (w_timed_out.load(std::memory_order_relaxed)) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   }
   if (w_err.load(std::memory_order_relaxed)) {
     return std::optional<Relation>{};
@@ -2243,6 +2249,7 @@ StatusOr<std::optional<Relation>> TryExecuteSingleTableMembershipScalarAgg(
       w_any[w].fill(0);
     }
     std::atomic<bool> w_err{false};
+    std::atomic<bool> w_timed_out{false};
 
     auto cmp_i64 = [](BinaryOperation op, int64_t a,
                       int64_t b) noexcept -> bool {
@@ -2272,7 +2279,13 @@ StatusOr<std::optional<Relation>> TryExecuteSingleTableMembershipScalarAgg(
       std::array<char, 4> lany{};
 
       for (size_t bi = b_begin; bi < b_end; ++bi) {
-        if (w_err.load(std::memory_order_relaxed)) {
+        if (w_err.load(std::memory_order_relaxed) ||
+            w_timed_out.load(std::memory_order_relaxed)) {
+          return;
+        }
+        if (((bi - b_begin) & 7U) == 0U &&
+            Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+          w_timed_out.store(true, std::memory_order_relaxed);
           return;
         }
         const LSTablePageBlock& blk = store->blocks[bi];
@@ -2283,6 +2296,19 @@ StatusOr<std::optional<Relation>> TryExecuteSingleTableMembershipScalarAgg(
             return;
           }
         }
+        auto accum_aggs = [&](uint32_t r) {
+          for (size_t ai = 0; ai < naggs; ++ai) {
+            if (aggs[ai].is_count_star) {
+              ++lcnt[ai];
+            } else {
+              const auto& acb = blk.columns[aggs[ai].col];
+              if (!acb.has_null || !acb.IsNull(r)) {
+                lsum[ai] += acb.int_cells[r];
+                lany[ai] = 1;
+              }
+            }
+          }
+        };
         // Fast path: single NOT IN dense bitset + no nulls on membership col!
         const bool fast_single_notin =
             (compiled.prebuilt_membership.size() == 1 &&
@@ -2318,23 +2344,8 @@ StatusOr<std::optional<Relation>> TryExecuteSingleTableMembershipScalarAgg(
                   break;
                 }
               }
-              if (!pass) {
-                continue;
-              }
-              if (mset.Contains(mp_cells[r])) {
-                continue;
-              }
-              for (size_t ai = 0; ai < naggs; ++ai) {
-                if (aggs[ai].is_count_star) {
-                  ++lcnt[ai];
-                } else {
-                  const auto& acb = blk.columns[aggs[ai].col];
-                  if (!acb.has_null || !acb.IsNull(r)) {
-                    lsum[ai] += acb.int_cells[r];
-                    lany[ai] = 1;
-                  }
-                }
-              }
+              if (!pass || mset.Contains(mp_cells[r])) continue;
+              accum_aggs(r);
             }
             continue;
           }
@@ -2368,43 +2379,21 @@ StatusOr<std::optional<Relation>> TryExecuteSingleTableMembershipScalarAgg(
           }
           for (const auto& mp : compiled.prebuilt_membership) {
             const auto& mcb = blk.columns[mp.column];
-            if (mp.negated) {
-              if (mp.values->Empty() && !mp.contains_null) {
-                continue;
-              }
-              if (mcb.has_null && mcb.IsNull(r)) {
-                pass = false;
-                break;
-              }
-              if (mp.values->Contains(mcb.int_cells[r])) {
-                pass = false;
-                break;
-              }
-            } else {
-              if (mcb.has_null && mcb.IsNull(r)) {
-                pass = false;
-                break;
-              }
-              if (!mp.values->Contains(mcb.int_cells[r])) {
-                pass = false;
-                break;
-              }
+            if (mp.negated && mp.values->Empty() && !mp.contains_null) {
+              continue;
+            }
+            if (mcb.has_null && mcb.IsNull(r)) {
+              pass = false;
+              break;
+            }
+            const bool in_set = mp.values->Contains(mcb.int_cells[r]);
+            if (in_set == mp.negated) {
+              pass = false;
+              break;
             }
           }
-          if (!pass) {
-            continue;
-          }
-          for (size_t ai = 0; ai < naggs; ++ai) {
-            if (aggs[ai].is_count_star) {
-              ++lcnt[ai];
-            } else {
-              const auto& acb = blk.columns[aggs[ai].col];
-              if (!acb.has_null || !acb.IsNull(r)) {
-                lsum[ai] += acb.int_cells[r];
-                lany[ai] = 1;
-              }
-            }
-          }
+          if (!pass) continue;
+          accum_aggs(r);
         }
       }
       w_cnt[w] = lcnt;
@@ -2416,6 +2405,9 @@ StatusOr<std::optional<Relation>> TryExecuteSingleTableMembershipScalarAgg(
       run_w(0);
     } else {
       RETURN_IF_FAIL(RunParallelTasks(nworkers, run_w));
+    }
+    if (w_timed_out.load(std::memory_order_relaxed)) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     }
     if (w_err.load(std::memory_order_relaxed)) {
       return std::optional<Relation>{};

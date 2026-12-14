@@ -14,8 +14,11 @@
  * limitations under the License.
  */
 
+#include <functional>
+
 #include "common/test_util.hpp"
 #include "query/query_test.hpp"
+#include "query/sql_template.hpp"
 
 namespace tinylamb {
 
@@ -241,12 +244,12 @@ TEST_F(QueryTest, DefaultAndNotNullCombineAndSurviveReopen) {
     const auto rows =
         RunSql(ctx, *db_, "SELECT id, x, s FROM dnn ORDER BY id;");
     ASSERT_EQ(rows.size(), 3U);
-    EXPECT_EQ(rows[0], (Row({Value(int64_t{1}), Value(int64_t{42}),
-                             Value("ok")})));
-    EXPECT_EQ(rows[1], (Row({Value(int64_t{3}), Value(int64_t{42}),
-                             Value("ok")})));
-    EXPECT_EQ(rows[2], (Row({Value(int64_t{100}), Value(int64_t{7}),
-                             Value("ok")})));
+    EXPECT_EQ(rows[0],
+              (Row({Value(int64_t{1}), Value(int64_t{42}), Value("ok")})));
+    EXPECT_EQ(rows[1],
+              (Row({Value(int64_t{3}), Value(int64_t{42}), Value("ok")})));
+    EXPECT_EQ(rows[2],
+              (Row({Value(int64_t{100}), Value(int64_t{7}), Value("ok")})));
     ASSERT_SUCCESS(ctx.txn_.Abort());
   }
 }
@@ -1684,7 +1687,8 @@ TEST_F(QueryTest, SqlEngineExplainRejectsNonSelect) {
   EXPECT_FALSE(prepared.HasValue());
   EXPECT_EQ(prepared.GetStatus(), Status::kNotImplemented);
   EXPECT_EQ(engine.LastError(),
-            "EXPLAIN currently supports SELECT and WITH queries");
+            "EXPLAIN currently supports SELECT, WITH, INSERT, UPDATE, DELETE, "
+            "and MERGE statements");
   EXPECT_EQ(tinylamb::Status::kSuccess, ctx.txn_.Abort());
 }
 
@@ -1719,6 +1723,70 @@ TEST_F(QueryTest, SqlEngineExplainAnalyzeSelect) {
   EXPECT_NE(text.find("Actual Rows: 3"), std::string::npos) << text;
   EXPECT_NE(text.find("Execution Time"), std::string::npos) << text;
   EXPECT_NE(text.find("Buffer Pool"), std::string::npos) << text;
+  EXPECT_EQ(tinylamb::Status::kSuccess, ctx.txn_.Abort());
+}
+
+TEST_F(QueryTest, SqlEngineExplainAndAnalyzeSupportDmlStatements) {
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+  auto run_all = [&](std::string_view sql) -> std::string {
+    StatusOr<Executor> prepared = engine.Prepare(ctx, sql);
+    EXPECT_TRUE(prepared.HasValue()) << sql << "\n" << engine.LastError();
+    if (!prepared.HasValue()) {
+      return {};
+    }
+    Row row;
+    std::string text;
+    while (prepared.Value()->Next(&row, nullptr)) {
+      if (!row.values_.empty() && row[0].type == ValueType::kVarChar) {
+        text += row[0].AsString();
+      }
+    }
+    EXPECT_EQ(prepared.Value()->GetStatus(), Status::kSuccess) << sql;
+    return text;
+  };
+  (void)run_all("CREATE TABLE dml_t (k INT64, v INT64);");
+  (void)run_all("INSERT INTO dml_t VALUES (1, 10), (2, 20);");
+
+  const std::string ex_ins =
+      run_all("EXPLAIN INSERT INTO dml_t VALUES (3, 30);");
+  const std::string ex_upd =
+      run_all("EXPLAIN UPDATE dml_t SET v = v + 1 WHERE k = 1;");
+  const std::string ex_del = run_all("EXPLAIN DELETE FROM dml_t WHERE k = 2;");
+  const std::string ex_mrg = run_all(
+      "EXPLAIN MERGE dml_t USING (SELECT 1 AS k, 99 AS v) s ON dml_t.k = s.k "
+      "WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT "
+      "VALUES (s.k, s.v);");
+  EXPECT_NE(ex_ins.find("Insert"), std::string::npos) << ex_ins;
+  EXPECT_NE(ex_upd.find("Update"), std::string::npos) << ex_upd;
+  EXPECT_NE(ex_del.find("Delete"), std::string::npos) << ex_del;
+  EXPECT_NE(ex_mrg.find("Merge"), std::string::npos) << ex_mrg;
+  EXPECT_EQ(RunSql(ctx, *db_, "SELECT k, v FROM dml_t ORDER BY k;"),
+            (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{10})}),
+                              Row({Value(int64_t{2}), Value(int64_t{20})})}));
+
+  const std::string an_ins =
+      run_all("EXPLAIN ANALYZE INSERT INTO dml_t VALUES (3, 30);");
+  EXPECT_EQ(engine.LastStatementType(), std::optional(StatementType::kSelect));
+  EXPECT_NE(an_ins.find("Execution Time"), std::string::npos) << an_ins;
+
+  const std::string an_upd =
+      run_all("EXPLAIN ANALYZE UPDATE dml_t SET v = 11 WHERE k = 1;");
+  EXPECT_NE(an_upd.find("Execution Time"), std::string::npos) << an_upd;
+
+  const std::string an_del =
+      run_all("EXPLAIN ANALYZE DELETE FROM dml_t WHERE k = 2;");
+  EXPECT_NE(an_del.find("Execution Time"), std::string::npos) << an_del;
+
+  const std::string an_mrg = run_all(
+      "EXPLAIN ANALYZE MERGE dml_t USING (SELECT 3 AS k, 33 AS v UNION ALL "
+      "SELECT 4 AS k, 44 AS v) s ON dml_t.k = s.k WHEN MATCHED THEN UPDATE SET "
+      "v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.k, s.v);");
+  EXPECT_NE(an_mrg.find("Execution Time"), std::string::npos) << an_mrg;
+  EXPECT_EQ(RunSql(ctx, *db_, "SELECT k, v FROM dml_t ORDER BY k;"),
+            (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{11})}),
+                              Row({Value(int64_t{3}), Value(int64_t{33})}),
+                              Row({Value(int64_t{4}), Value(int64_t{44})})}));
   EXPECT_EQ(tinylamb::Status::kSuccess, ctx.txn_.Abort());
 }
 
@@ -2000,20 +2068,27 @@ TEST_F(QueryTest, SqlEngineTemplateCacheEvictsFullShard) {
   const uint64_t evictions_before =
       PlanCacheStats().template_evictions.load(std::memory_order_relaxed);
   // Every fingerprint must resolve against the real table, otherwise the
-  // template fill never happens.  Keep the SQL shape identical and vary only
-  // a comment so each statement has its own literal-free fingerprint.  The
-  // loop stops as soon as a shard actually overflows (16 shards x 64 entries
-  // => at most 1025 fingerprints by pigeonhole; the bound is just a guard).
-  for (size_t i = 0;
-       i < 2048 && PlanCacheStats().template_evictions.load(
-                       std::memory_order_relaxed) == evictions_before;
-       ++i) {
+  // template fill never happens.  Keep the SQL shape identical, vary only a
+  // comment so each statement has its own literal-free fingerprint, and
+  // pre-hash into shard 0 so overflowing its 64-entry cap takes 65 prepares
+  // instead of ~1025 across all 16 shards.
+  for (size_t candidate = 0, prepared_in_shard = 0;
+       candidate < 4096 && prepared_in_shard < 128 &&
+       PlanCacheStats().template_evictions.load(std::memory_order_relaxed) ==
+           evictions_before;
+       ++candidate) {
     const std::string sql =
-        "INSERT INTO tpl_t /* " + std::to_string(i) + " */ VALUES (1);";
+        "INSERT INTO tpl_t /* " + std::to_string(candidate) + " */ VALUES (1);";
+    if (std::hash<std::string_view>{}(ExtractSqlTemplate(sql).fingerprint) %
+            16U !=
+        0U) {
+      continue;
+    }
     TransactionContext ctx = db_->BeginContext();
     ASSERT_TRUE(engine.Prepare(ctx, sql).HasValue()) << sql << "\n"
                                                      << engine.LastError();
     ASSERT_SUCCESS(ctx.txn_.Abort());
+    ++prepared_in_shard;
   }
   // Assert -- the shard really overflowed and dropped its oldest template.
   EXPECT_GT(PlanCacheStats().template_evictions.load(std::memory_order_relaxed),
@@ -2714,9 +2789,12 @@ TEST_F(QueryTest, SqlEngineUnnestStructColumnKeepsWholeElementWidth) {
   }
   EXPECT_EQ(rows[0][0], Value());
   EXPECT_EQ(rows[1][0], Value());
-  EXPECT_EQ(rows[2], Row({Value::Struct({{"f1", Value(11)}, {"f2", Value(12)}})}));
-  EXPECT_EQ(rows[3], Row({Value::Struct({{"f1", Value(21)}, {"f2", Value(22)}})}));
-  EXPECT_EQ(rows[4], Row({Value::Struct({{"f1", Value(31)}, {"f2", Value(32)}})}));
+  EXPECT_EQ(rows[2],
+            Row({Value::Struct({{"f1", Value(11)}, {"f2", Value(12)}})}));
+  EXPECT_EQ(rows[3],
+            Row({Value::Struct({{"f1", Value(21)}, {"f2", Value(22)}})}));
+  EXPECT_EQ(rows[4],
+            Row({Value::Struct({{"f1", Value(31)}, {"f2", Value(32)}})}));
 
   // A positional ORDER BY over an alias-qualified field reference must sort
   // the rewritten accessor, not the pre-rewrite column (which the unnest

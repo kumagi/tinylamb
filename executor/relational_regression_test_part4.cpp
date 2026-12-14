@@ -783,7 +783,7 @@ TEST_F(RelationalRegressionTest, GroupedJoinUsesProjectedFactStore) {
       "SELECT f.k,d.v,e.v,SUM(f.x) FROM ProjectedDim d, "
       "ProjectedOther e,ProjectedFact f WHERE d.k=e.k AND e.k=f.k AND "
       "d.flag=1 AND f.x>0 GROUP BY f.k,d.v,e.v ORDER BY f.k";
-  const auto expected = RelationalRun(*rs_, sql);
+  const auto expected = RelationalRun(*rs_, sql, /*force_relational=*/true);
   ASSERT_FALSE(expected.empty());
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -800,7 +800,7 @@ TEST_F(RelationalRegressionTest, GroupedJoinUsesProjectedFactStore) {
     fact->RejectLSTableCapacity(fact->LayoutGeneration());
     std::atomic<size_t> active{1};
     ScopedQueryParallelismBudget budget(&active, workers);
-    EXPECT_EQ(RelationalRun(*rs_, sql), expected);
+    EXPECT_EQ(RelationalRun(*rs_, sql, /*force_relational=*/true), expected);
     EXPECT_EQ(fact->GetLSTableStore(), nullptr);
     ASSERT_NE(fact->GetProjectedLSTableStore(), nullptr);
     EXPECT_FALSE(fact->GetProjectedLSTableStore()->HasColumn(2));

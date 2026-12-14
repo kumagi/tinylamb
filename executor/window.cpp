@@ -74,35 +74,16 @@ StatusOr<Schema> WindowExecutor::InputSchema() const {
 }
 
 const std::vector<Expression>* WindowExecutor::SharedPartitionKey() const {
-  const std::vector<Expression>* shared = nullptr;
+  std::vector<const WindowFunctionCallExpression*> calls;
+  calls.reserve(outputs_.size());
   for (const NamedExpression& item : outputs_) {
     if (item.expression == nullptr ||
         item.expression->Type() != TypeTag::kWindowFunctionExp) {
       return nullptr;
     }
-    const std::vector<Expression>& partition_by =
-        item.expression->AsWindowFunctionCallExpression().partition_by;
-    if (shared == nullptr) {
-      shared = &partition_by;
-      continue;
-    }
-    if (partition_by.size() != shared->size()) {
-      return nullptr;
-    }
-    for (size_t i = 0; i < partition_by.size(); ++i) {
-      // Same expression list, not merely the same width: two calls may only
-      // share the spill key if their partitions are the same sets of rows.
-      const std::string left = partition_by[i] == nullptr
-                                   ? std::string()
-                                   : partition_by[i]->ToString();
-      const std::string right =
-          (*shared)[i] == nullptr ? std::string() : (*shared)[i]->ToString();
-      if (left != right) {
-        return nullptr;
-      }
-    }
+    calls.push_back(&item.expression->AsWindowFunctionCallExpression());
   }
-  return shared;
+  return relational_detail::FindSharedPartitionKey(calls);
 }
 
 bool WindowExecutor::ComputeColumns() {
@@ -145,8 +126,15 @@ bool WindowExecutor::ComputeColumns() {
           Status(StatusCode::kUnknown, "window output width mismatch"));
     }
   }
+  size_t append_iter = 0;
   for (std::vector<Value>& column : computed) {
     for (size_t i = 0; i < rows_.size(); ++i) {
+      if ((append_iter++ & 4095U) == 0) {
+        if (const Status st = Transaction::CheckThreadStatementTimeout();
+            st != Status::kSuccess) {
+          return FailWith(st);
+        }
+      }
       rows_[i].values_.push_back(std::move(column[i]));
     }
   }
@@ -167,26 +155,33 @@ bool WindowExecutor::EnsureComputed() {
   // retry after a window-call failure skips the drain: the child is already
   // exhausted and rows_ holds the partially extended input.
   if (!buffered_input_ready_) {
-    std::vector<Row> input;
     DataChunk batch;
     while (child_->NextBatch(&batch) != 0) {
       if (const Status st = Transaction::CheckThreadStatementTimeout();
           st != Status::kSuccess) {
+        decltype(rows_){}.swap(rows_);
+        resident_charge_.ReleaseAll();
         return FailWith(st);
       }
       // No reserve: reserve(size()+batch) exhausts capacity every batch and
       // copies all buffered rows; push_back growth is already amortized.
       for (size_t i = 0; i < batch.Size(); ++i) {
-        input.push_back(batch.RowAt(i));
+        Row row = batch.RowAt(i);
+        if (!resident_charge_.TryAdd(EstimateRowBytes(row))) {
+          decltype(rows_){}.swap(rows_);
+          resident_charge_.ReleaseAll();
+          return FailWith(
+              StatusError(StatusCode::kMemoryLimitExceeded,
+                          "window buffered input exceeds query memory budget"));
+        }
+        rows_.push_back(std::move(row));
       }
     }
     if (child_->GetStatus() != Status::kSuccess) {
+      decltype(rows_){}.swap(rows_);
+      resident_charge_.ReleaseAll();
       FailWithChildOf(*child_);
       return false;
-    }
-    rows_.reserve(input.size());
-    for (Row& input_row : input) {
-      rows_.push_back(std::move(input_row));
     }
     peak_resident_rows_ = std::max(peak_resident_rows_, rows_.size());
     buffered_input_ready_ = true;
@@ -246,7 +241,15 @@ bool WindowExecutor::DrainIntoSpills(
     FailWithChildOf(*child_);
     return false;
   }
+  size_t file_iter = 0;
   for (SpillFile& file : spills_) {
+    if ((file_iter++ & 4095U) == 0) {
+      if (const Status st = Transaction::CheckThreadStatementTimeout();
+          st != Status::kSuccess) {
+        FailWith(st);
+        return false;
+      }
+    }
     if (file.Empty()) {
       continue;
     }
@@ -311,35 +314,65 @@ bool WindowExecutor::NextChunk() {
   decltype(rows_){}.swap(rows_);
   resident_charge_.ReleaseAll();
   while (next_spill_ < spills_.size()) {
+    if (const Status st = Transaction::CheckThreadStatementTimeout();
+        st != Status::kSuccess) {
+      next_spill_ = spills_.size();
+      decltype(rows_){}.swap(rows_);
+      resident_charge_.ReleaseAll();
+      exhausted_ = true;
+      return FailWith(st);
+    }
     SpillFile& file = spills_[next_spill_++];
     if (file.Empty()) {
       continue;
     }
-    const size_t est_bytes = static_cast<size_t>(std::min<uint64_t>(
-        file.FileBytes(), std::numeric_limits<size_t>::max()));
-    QueryMemoryCharge chunk_charge;
-    if (!chunk_charge.TryAdd(est_bytes)) {
-      chunk_charge.Add(est_bytes);
-    }
-    StatusOr<std::vector<Row>> chunk = file.ReadAllRows();
-    if (!chunk.HasValue()) {
-      FailWith(chunk.GetStatus());
+    StatusOr<SpillFile::RowReader> reader_or = file.OpenRowReader();
+    if (!reader_or.HasValue()) {
+      FailWith(reader_or.GetStatus());
       next_spill_ = spills_.size();
       exhausted_ = true;
       return false;
     }
-    rows_ = chunk.MoveValue();
+    SpillFile::RowReader reader = reader_or.MoveValue();
+    QueryMemoryCharge chunk_charge;
+    Row row;
+    bool has_row = false;
+    size_t row_iter = 0;
+    while (true) {
+      if ((row_iter++ & 4095U) == 0) {
+        if (const Status st = Transaction::CheckThreadStatementTimeout();
+            st != Status::kSuccess) {
+          chunk_charge.ReleaseAll();
+          next_spill_ = spills_.size();
+          decltype(rows_){}.swap(rows_);
+          exhausted_ = true;
+          return FailWith(st);
+        }
+      }
+      const Status next_st = reader.Next(&row, &has_row);
+      if (next_st != Status::kSuccess) {
+        chunk_charge.ReleaseAll();
+        next_spill_ = spills_.size();
+        decltype(rows_){}.swap(rows_);
+        exhausted_ = true;
+        return FailWith(next_st);
+      }
+      if (!has_row) {
+        break;
+      }
+      if (!chunk_charge.TryAdd(EstimateRowBytes(row))) {
+        chunk_charge.ReleaseAll();
+        next_spill_ = spills_.size();
+        decltype(rows_){}.swap(rows_);
+        exhausted_ = true;
+        return FailWith(
+            StatusError(StatusCode::kMemoryLimitExceeded,
+                        "window spill partition exceeds query memory budget"));
+      }
+      rows_.push_back(std::move(row));
+    }
     if (rows_.empty()) {
       continue;
-    }
-    size_t chunk_bytes = 0;
-    for (const Row& row : rows_) {
-      chunk_bytes += EstimateRowBytes(row);
-    }
-    if (chunk_bytes > chunk_charge.Bytes()) {
-      chunk_charge.Add(chunk_bytes - chunk_charge.Bytes());
-    } else if (chunk_bytes < chunk_charge.Bytes()) {
-      chunk_charge.Release(chunk_charge.Bytes() - chunk_bytes);
     }
     resident_charge_ = std::move(chunk_charge);
     appended_columns_ = 0;
@@ -365,12 +398,26 @@ size_t WindowExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
     return 0;
   }
   destination->Reset();
+  if (!ok()) {
+    return 0;
+  }
   if (read_offset_ >= rows_.size() && !NextChunk()) {
     return 0;
   }
   const size_t count = std::min(max_rows, rows_.size() - read_offset_);
   destination->Reset(schema_, count);
   for (size_t i = 0; i < count; ++i) {
+    if ((i & 4095U) == 0) {
+      if (const Status st = Transaction::CheckThreadStatementTimeout();
+          st != Status::kSuccess) {
+        destination->Reset();
+        exhausted_ = true;
+        decltype(rows_){}.swap(rows_);
+        resident_charge_.ReleaseAll();
+        FailWith(st);
+        return 0;
+      }
+    }
     destination->Append(rows_[read_offset_ + i], RowPosition());
   }
   read_offset_ += count;

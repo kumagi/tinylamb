@@ -114,6 +114,7 @@
 #include "plan/zigzag_join_plan.hpp"
 #include "table/lstable_bridge.hpp"
 #include "table/table.hpp"
+#include "transaction/transaction.hpp"
 #include "type/column_name.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -239,9 +240,8 @@ Executor FullScanPlan::EmitExecutor(TransactionContext& txn) const {
   // single-threaded FullScan.  TINYLAMB_DISABLE_PARALLEL_SCAN is an A/B hatch
   // (read per call, not cached) so tests can compare the serial and morsel
   // paths on one statement.
-  const bool parallel_scan_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PARALLEL_SCAN") != nullptr;
-  if (!lock_rows_ && !parallel_scan_disabled &&
+  if (!lock_rows_ &&
+      !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_PARALLEL_SCAN") &&
       MaxRows() == std::numeric_limits<size_t>::max() &&
       stats_.Rows() >= kParallelScanMinRows) {
     const size_t workers = ParallelWorkerCount(
@@ -262,8 +262,7 @@ Executor FullScanPlan::EmitExecutor(TransactionContext& txn) const {
 
 Executor SelectionPlan::EmitExecutor(TransactionContext& ctx) const {
   if (!ChildAppliesPredicate() &&
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN") ==
-          nullptr) {
+      !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN")) {
     const PlanBase* scan_node = src_.get();
     if (const auto* rn = dynamic_cast<const RelationRenamePlan*>(scan_node);
         rn != nullptr && rn->GetSource() != nullptr) {
@@ -318,8 +317,7 @@ Executor SelectionPlan::EmitExecutor(TransactionContext& ctx) const {
   // keeps the streaming serial Selection.
   auto* scan = dynamic_cast<ParallelScan*>(src.get());
   if (scan != nullptr && scan->CanTakeRowFilter() &&
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_WORKER_SCAN_FILTER") ==
-          nullptr &&
+      !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_WORKER_SCAN_FILTER") &&
       !relational_detail::ContainsQuery(exp_) && BytecodeEnabled()) {
     std::vector<Expression> conjuncts = SplitConjuncts(exp_);
     auto filter = std::make_unique<relational_detail::CompiledScanFilter>(
@@ -1254,10 +1252,9 @@ Executor IndexScanPlan::EmitExecutor(TransactionContext& txn) const {
   // source scans (lock_rows_) stay serial.
   // Read per call like TINYLAMB_DISABLE_PARALLEL_SCAN so interactive A/B and
   // regression tests can toggle the hatch after warm-up.
-  const bool parallel_index_scan_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PARALLEL_INDEX_SCAN") !=
-      nullptr;
-  if (!parallel_index_scan_disabled && ascending_ && !lock_rows_ &&
+  if (!::tinylamb::platform::EnvTruthy(
+          "TINYLAMB_DISABLE_PARALLEL_INDEX_SCAN") &&
+      ascending_ && !lock_rows_ &&
       LimitHint() == std::numeric_limits<size_t>::max() &&
       EmitRowCount() >= kParallelIndexScanMinRows) {
     constexpr size_t kLeavesPerIndexMorsel = 8;
@@ -1962,13 +1959,12 @@ StatusOr<Relation> ApplyTableSample(TransactionContext& context,
   output.schema = executor->OutputSchema();
   DataChunk batch;
   while (executor->NextBatch(&batch) != 0) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     for (size_t i = 0; i < batch.Size(); ++i) {
       output.AddRow(batch.RowAt(i));
     }
   }
-  if (executor->GetStatus() != Status::kSuccess) {
-    return executor->GetStatus();
-  }
+  RETURN_IF_FAIL(executor->GetStatus());
   CopyExecutionStats(&output, input);
   RETURN_IF_FAIL(output.FinishSpill());
   RETURN_IF_FAIL(output.GetStatus());

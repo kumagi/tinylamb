@@ -24,7 +24,9 @@
 #include "common/encoder.hpp"
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
+#include "executor/detail/ooc/alloc_safe.hpp"
 #include "page/row_position.hpp"
+#include "transaction/transaction.hpp"
 #include "type/row.hpp"
 #include "type/row_block_codec.hpp"
 
@@ -239,12 +241,13 @@ Status ReadFramedSpillRow(std::istream& stream,
   if (file_bytes > 0 && static_cast<uint64_t>(frame_len) > file_bytes) {
     return truncated_error();
   }
-  try {
-    decode_buf->resize(frame_len);
-  } catch (const std::bad_alloc&) {
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "spill row decode buffer allocation failed");
-  }
+  RETURN_IF_FAIL(RunAllocSafe(
+      [&]() -> Status {
+        decode_buf->resize(frame_len);
+        return Status::kSuccess;
+      },
+      "spill row decode buffer allocation failed",
+      StatusCode::kMemoryLimitExceeded));
   if (frame_len > 0) {
     stream.read(decode_buf->data(), static_cast<std::streamsize>(frame_len));
     if (stream.gcount() != static_cast<std::streamsize>(frame_len)) {
@@ -576,6 +579,9 @@ Status SpillFile::RowReader::NextPositioned(Row* out, RowPosition* position,
     decltype(decode_buffer_){}.swap(decode_buffer_);
     return Status::kSuccess;
   }
+  if ((remaining_ & 4095U) == 0) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+  }
   if (ProcessMemoryBudget::Global().ConsumeInjectedSpillIoFailure()) {
     return StatusError(StatusCode::kIOError,
                        "injected spill I/O failure during read");
@@ -615,6 +621,9 @@ Status SpillFile::RowReader::Next(Row* out, bool* has_row) {
     decltype(io_buffer_){}.swap(io_buffer_);
     decltype(decode_buffer_){}.swap(decode_buffer_);
     return Status::kSuccess;
+  }
+  if ((remaining_ & 4095U) == 0) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   }
   if (ProcessMemoryBudget::Global().ConsumeInjectedSpillIoFailure()) {
     return StatusError(StatusCode::kIOError,
@@ -690,52 +699,6 @@ StatusOr<uint64_t> SpillFile::ReadStoredCount() {
                        "spill file header mismatch: " + path_.string());
   }
   return stored;
-}
-
-StatusOr<std::vector<Row>> SpillFile::ReadAllRows() {
-  // An empty spill has no layout yet (nothing fixed has_positions_), so it
-  // reads as empty under either reader, like ForEachRow/ForEachPositioned.
-  if (count_ == 0) {
-    return std::vector<Row>{};
-  }
-  if (has_positions_) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "ReadAllRows on positioned spill");
-  }
-  RETURN_IF_FAIL(EnsureReader());
-  ASSIGN_OR_RETURN(uint64_t, stored, ReadStoredCount());
-  std::vector<Row> rows;
-  rows.reserve(static_cast<size_t>(stored));
-  std::string decode_buf;
-  for (uint64_t i = 0; i < stored; ++i) {
-    Row row;
-    RETURN_IF_FAIL(ReadNextRow(&row, &decode_buf));
-    rows.push_back(std::move(row));
-  }
-  return rows;
-}
-
-StatusOr<std::vector<std::pair<Row, RowPosition>>>
-SpillFile::ReadAllPositioned() {
-  if (count_ == 0) {
-    return std::vector<std::pair<Row, RowPosition>>{};
-  }
-  if (!has_positions_) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "ReadAllPositioned on row-only spill");
-  }
-  RETURN_IF_FAIL(EnsureReader());
-  ASSIGN_OR_RETURN(uint64_t, stored, ReadStoredCount());
-  std::vector<std::pair<Row, RowPosition>> rows;
-  rows.reserve(static_cast<size_t>(stored));
-  std::string decode_buf;
-  for (uint64_t i = 0; i < stored; ++i) {
-    Row row;
-    RowPosition position;
-    RETURN_IF_FAIL(ReadNextPositionedRow(&row, &position, &decode_buf));
-    rows.emplace_back(std::move(row), position);
-  }
-  return rows;
 }
 
 }  // namespace tinylamb

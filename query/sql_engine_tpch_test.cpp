@@ -447,6 +447,7 @@ TEST_F(SqlEngineTpchTest, Q6KeepsDoubleQuantityWithIntegerBoundInParallelScan) {
     SCOPED_TRACE(iteration);
     TransactionContext context = database_->BeginReadOnlyContext();
     SqlEngine engine(*database_);
+    engine.SetCapturePipelineExplain(true);
     auto result = engine.Execute(context, kQuery);
     ASSERT_TRUE(result.HasValue()) << engine.LastError();
     std::vector<Row> rows = result.Value().Collect();
@@ -466,6 +467,7 @@ TEST_F(SqlEngineTpchTest, ExplainReturnsPlanAndAnalyzeReturnsRuntimeProfile) {
 
   auto collect_plan = [&](std::string_view prefix) {
     SqlEngine engine(*database_);
+    engine.SetForceRelationalFallback(true);
     StatusOr<Executor> prepared = engine.Prepare(
         context, std::string(prefix) + std::string(kTpchQueries[0]));
     EXPECT_TRUE(prepared.HasValue()) << engine.LastError();
@@ -513,6 +515,8 @@ TEST_F(SqlEngineTpchTest, FusesAllAggregatesIntoOnePassPerInputRow) {
       "('A',NULL),('B',NULL);");
 
   SqlEngine engine(*database_);
+  engine.SetForceRelationalFallback(true);
+  engine.SetCapturePipelineExplain(true);
   StatusOr<Executor> prepared = engine.Prepare(
       context,
       "SELECT g, COUNT(*) AS row_count, COUNT(v) AS value_count, SUM(v) AS "
@@ -577,6 +581,8 @@ TEST_F(SqlEngineTpchTest, PrunesScanColumnsAndFiltersBeforeMaterialization) {
       "(3,30,'z',3.0),(4,40,'w',4.0);");
 
   SqlEngine engine(*database_);
+  engine.SetForceRelationalFallback(true);
+  engine.SetCapturePipelineExplain(true);
   StatusOr<Executor> prepared = engine.Prepare(
       context,
       "SELECT SUM(a) AS total FROM wide WHERE b >= 20 AND b < 40 "
@@ -645,7 +651,31 @@ TEST_F(SqlEngineTpchTest, UsesHashJoinsWithoutMaterializingCartesianProducts) {
   Run(*database_, context, orders.str());
   Run(*database_, context, lineitems.str());
 
+  struct ScopedGroupedRoute {
+    ScopedGroupedRoute() {
+      const char* prev = ::tinylamb::platform::GetEnv("TINYLAMB_GROUPED_ROUTE");
+      if (prev != nullptr) {
+        saved_ = prev;
+      }
+      ::tinylamb::platform::SetEnv("TINYLAMB_GROUPED_ROUTE", "relational", 1);
+    }
+    ScopedGroupedRoute(const ScopedGroupedRoute&) = delete;
+    ScopedGroupedRoute& operator=(const ScopedGroupedRoute&) = delete;
+    ScopedGroupedRoute(ScopedGroupedRoute&&) = delete;
+    ScopedGroupedRoute& operator=(ScopedGroupedRoute&&) = delete;
+    ~ScopedGroupedRoute() {
+      if (saved_.has_value()) {
+        ::tinylamb::platform::SetEnv("TINYLAMB_GROUPED_ROUTE", saved_->c_str(),
+                                     1);
+      } else {
+        ::tinylamb::platform::UnsetEnv("TINYLAMB_GROUPED_ROUTE");
+      }
+    }
+    std::optional<std::string> saved_;
+  } grouped_route_guard;
+
   SqlEngine engine(*database_);
+  engine.SetCapturePipelineExplain(true);
   StatusOr<Executor> prepared = engine.Prepare(
       context,
       "SELECT COUNT(*) AS matched FROM customer, orders, lineitem "

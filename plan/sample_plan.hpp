@@ -24,6 +24,9 @@ class SamplePlan final : public PlanBase {
   SamplePlan& operator=(SamplePlan&&) = delete;
   ~SamplePlan() override = default;
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kSample;
+  }
   Executor EmitExecutor(TransactionContext& ctx) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override;
   bool InstallParameterSlots(const std::vector<Value>& parameters,
@@ -85,6 +88,8 @@ class SamplePlan final : public PlanBase {
   }
   void Dump(std::ostream& o, int indent) const override;
   [[nodiscard]] std::string ToString() const override;
+  [[nodiscard]] const Plan& Child() const { return child_; }
+  [[nodiscard]] const TableSampleSpec& Spec() const noexcept { return spec_; }
 
  private:
   static Schema BuildSchema(const Schema& child, const TableSampleSpec& spec);

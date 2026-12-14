@@ -42,6 +42,9 @@ class MultiIndexCoveringScanPlan final : public PlanBase {
                              Expression where, size_t estimated_rows,
                              size_t access_rows);
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kMultiIndexCoveringScan;
+  }
   Executor EmitExecutor(TransactionContext& ctx) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override;
   bool InstallParameterSlots(const std::vector<Value>& parameters,

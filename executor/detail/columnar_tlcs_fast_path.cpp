@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/hash.hpp"
 #include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/int128_conversion.hpp"
@@ -52,6 +53,7 @@
 #include "expression/binary_expression.hpp"
 #include "expression/case_expression.hpp"
 #include "expression/cast_expression.hpp"
+#include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/function_call_expression.hpp"
@@ -128,10 +130,7 @@ class SingleIntWorkerTable {
     const auto gid = static_cast<uint32_t>(keys_.size());
     *slot = gid;
     keys_.push_back(key);
-    uint64_t x = static_cast<uint64_t>(key) + 0x9e3779b97f4a7c15ULL;
-    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-    hashes_.push_back(x ^ (x >> 31));
+    hashes_.push_back(SplitMix64(static_cast<uint64_t>(key)));
     if (count_star_only_) {
       counts_only_.push_back(0);
     } else {
@@ -770,7 +769,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsDictDisjScalarAggregate(
       plan.filter_disjunctions.empty() && plan.filter_compares.size() == 1 &&
       plan.filter_compares.front().op == BinaryOperation::kLike;
   if ((!single_like && !PaxCompressedJit::IsAvailable()) ||
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PAX_JIT") != nullptr ||
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_PAX_JIT") ||
       !plan.key_offsets.empty() || !stmt.GroupBy().empty() ||
       !plan.dependent_key_programs.empty() || !plan.filter_programs.empty() ||
       !plan.null_filters.empty() || !plan.inlist_compares.empty() ||
@@ -795,7 +794,8 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsDictDisjScalarAggregate(
   std::optional<slot_t> val_full_col;
   bool has_sum = false;
   for (const auto& input : plan.aggregates) {
-    if (IsCountStar(*input.aggregate) && !input.aggregate->Distinct()) {
+    if (IsCountStarAggregate(*input.aggregate) &&
+        !input.aggregate->Distinct()) {
       continue;
     }
     if (input.aggregate->Distinct() || !input.column.has_value() ||
@@ -1360,7 +1360,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsDictDisjScalarAggregate(
   std::vector<Value> finished;
   finished.reserve(plan.aggregates.size());
   for (const auto& input : plan.aggregates) {
-    if (IsCountStar(*input.aggregate)) {
+    if (IsCountStarAggregate(*input.aggregate)) {
       finished.emplace_back(static_cast<int64_t>(total_cnt));
     } else if (input.aggregate->GetType() == AggregationType::kCount) {
       finished.emplace_back(static_cast<int64_t>(total_vcnt));
@@ -1454,8 +1454,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
     bool publish_lstable_marker, const std::string& fold_cache_key,
     std::chrono::steady_clock::time_point scan_begin,
     const RuntimeFilterGroup* stream_rf, std::optional<slot_t> stream_key_col) {
-  static const bool dbg =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DEBUG_TLCS") != nullptr;
+  const bool dbg = ::tinylamb::platform::EnvTruthy("TINYLAMB_DEBUG_TLCS");
   auto dbg_bail = [&](const char* why) -> std::optional<Relation> {
     if (dbg) {
       (void)std::fprintf(stderr, "[TLCS-AGG-BAIL] %s (typed=%d, ngroups=%zu)\n",
@@ -1464,8 +1463,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
     }
     return std::optional<Relation>{};
   };
-  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_COLUMNAR_TLCS_AGG") !=
-      nullptr) {
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_COLUMNAR_TLCS_AGG")) {
     return dbg_bail("disabled by env");
   }
   if (stmt.Distinct() || stmt.HasDistinctOn() || stmt.Qualify() ||
@@ -1672,7 +1670,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                 worker_st[tid] = std::move(dst);
                 return;
               }
-              const auto& col_dec = decode_scratch.blk1b.columns[0];
+              const auto& col_dec = decode_scratch.blk1b.Column(0);
               const size_t nrows = col_dec.int_cells.size();
               const int64_t* vals = col_dec.int_cells.data();
               if (!col_dec.has_null || col_dec.nulls.empty()) {
@@ -1896,8 +1894,8 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                 worker_st[tid] = std::move(dst);
                 return;
               }
-              const auto& kc = decode_scratch.blk1b.columns[0];
-              const auto& dc = decode_scratch.blk1b.columns[same_col ? 0 : 1];
+              const auto& kc = decode_scratch.blk1b.Column(0);
+              const auto& dc = decode_scratch.blk1b.Column(same_col ? 0 : 1);
               const size_t nrows = kc.int_cells.size();
               const int64_t* kvals = kc.int_cells.data();
               const int64_t* dvals = dc.int_cells.data();
@@ -2238,8 +2236,8 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                   worker_st[tid] = std::move(dst);
                   return;
                 }
-                const auto& kc = decode_scratch.blk1b.columns[0];
-                const auto& dc = decode_scratch.blk1b.columns[1];
+                const auto& kc = decode_scratch.blk1b.Column(0);
+                const auto& dc = decode_scratch.blk1b.Column(1);
                 if (!kc.dict_encoded || kc.dict != &gdict ||
                     kc.dict_codes.size() != dc.int_cells.size()) {
                   dict_bail.store(true, std::memory_order_relaxed);
@@ -2606,7 +2604,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                 worker_st[tid] = std::move(dst);
                 return;
               }
-              const auto& kc = decode_scratch.blk1b.columns[0];
+              const auto& kc = decode_scratch.blk1b.Column(0);
               const size_t nrows = kc.int_cells.size();
               const int64_t* kvals = kc.int_cells.data();
               uint8_t* seen = wa.seen.data();
@@ -2614,17 +2612,17 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                 // Fast specialization for 2 non-null double aggs (CB_Q13).
                 if (naggs == 2 && agg_specs[0].kind != ColAggKind::kCountStar &&
                     agg_specs[1].kind != ColAggKind::kCountStar &&
-                    (!decode_scratch.blk1b.columns[agg_col_pos[0]].has_null ||
-                     decode_scratch.blk1b.columns[agg_col_pos[0]]
+                    (!decode_scratch.blk1b.Column(agg_col_pos[0]).has_null ||
+                     decode_scratch.blk1b.Column(agg_col_pos[0])
                          .nulls.empty()) &&
-                    (!decode_scratch.blk1b.columns[agg_col_pos[1]].has_null ||
-                     decode_scratch.blk1b.columns[agg_col_pos[1]]
+                    (!decode_scratch.blk1b.Column(agg_col_pos[1]).has_null ||
+                     decode_scratch.blk1b.Column(agg_col_pos[1])
                          .nulls.empty())) {
                   const int64_t* a0 =
-                      decode_scratch.blk1b.columns[agg_col_pos[0]]
+                      decode_scratch.blk1b.Column(agg_col_pos[0])
                           .int_cells.data();
                   const int64_t* a1 =
-                      decode_scratch.blk1b.columns[agg_col_pos[1]]
+                      decode_scratch.blk1b.Column(agg_col_pos[1])
                           .int_cells.data();
                   double* sum0 = wa.sums[0].data();
                   int64_t* c0 = wa.cnts[0].data();
@@ -2651,7 +2649,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                         ++wa.cnts[a][koff];
                       } else {
                         const auto& ac =
-                            decode_scratch.blk1b.columns[agg_col_pos[a]];
+                            decode_scratch.blk1b.Column(agg_col_pos[a]);
                         if (!ac.has_null || ac.nulls.empty() ||
                             ac.nulls[r] == 0U) {
                           wa.sums[a][koff] +=
@@ -2663,7 +2661,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                   }
                 }
               } else {
-                const auto& fc = decode_scratch.blk1b.columns[flt_pos];
+                const auto& fc = decode_scratch.blk1b.Column(flt_pos);
                 const int64_t* fvals = fc.int_cells.data();
                 const uint8_t* fn = (fc.has_null && !fc.nulls.empty())
                                         ? fc.nulls.data()
@@ -2681,7 +2679,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                       ++wa.cnts[a][koff];
                     } else {
                       const auto& ac =
-                          decode_scratch.blk1b.columns[agg_col_pos[a]];
+                          decode_scratch.blk1b.Column(agg_col_pos[a]);
                       if (!ac.has_null || ac.nulls.empty() ||
                           ac.nulls[r] == 0U) {
                         wa.sums[a][koff] +=
@@ -3536,11 +3534,11 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
           std::vector<std::vector<int64_t>> w_keys(mworkers);
           std::vector<std::vector<MinMaxBoundary>> w_bmm(mworkers);
           std::vector<Status> w_st(mworkers, Status::kSuccess);
-          std::atomic<bool> fallback_needed{false};
-          std::atomic<size_t> next_mb{0};
-          std::atomic<uint64_t> mm_scanned{0};
-          std::atomic<uint64_t> mm_matching{0};
-          std::atomic<uint64_t> mm_groups{0};
+          alignas(64) std::atomic<bool> fallback_needed{false};
+          alignas(64) std::atomic<size_t> next_mb{0};
+          alignas(64) std::atomic<uint64_t> mm_scanned{0};
+          alignas(64) std::atomic<uint64_t> mm_matching{0};
+          alignas(64) std::atomic<uint64_t> mm_groups{0};
 
           auto mm_worker = [&](size_t tid) {
             BlockDecodeScratch scratch;
@@ -3698,9 +3696,9 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
             const ValueType ktype = (key_specs[0].kind == ColKeyKind::kColDate)
                                         ? ValueType::kDate
                                         : ValueType::kInt64;
-            auto append_vec = [&](std::vector<int64_t>&& vec) {
+            auto append_vec = [&](std::vector<int64_t>&& vec) -> Status {
               if (vec.empty()) {
-                return;
+                return Status::kSuccess;
               }
               ColumnarColumn col;
               col.type = ktype;
@@ -3711,12 +3709,12 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
               ColumnarChunk chunk;
               chunk.rows = col.ints.size();
               chunk.columns.push_back(std::move(col));
-              out_table->AppendChunk(std::move(chunk));
+              return out_table->TryAppendChunkStatus(std::move(chunk));
             };
             for (auto& wk : w_keys) {
-              append_vec(std::move(wk));
+              RETURN_IF_FAIL(append_vec(std::move(wk)));
             }
-            append_vec(std::move(b_survivors));
+            RETURN_IF_FAIL(append_vec(std::move(b_survivors)));
 
             Relation output(plan_runtime);
             std::string cname = plan_select_names[0].name;
@@ -3839,10 +3837,10 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
         std::vector<std::vector<MonoSurvivor>> w_survivors(mworkers);
         std::vector<std::vector<BoundaryGroup>> w_boundaries(mworkers);
         std::vector<Status> w_status(mworkers, Status::kSuccess);
-        std::atomic<size_t> next_mb{0};
-        std::atomic<uint64_t> mono_scanned{0};
-        std::atomic<uint64_t> mono_matching{0};
-        std::atomic<uint64_t> mono_interior_groups{0};
+        alignas(64) std::atomic<size_t> next_mb{0};
+        alignas(64) std::atomic<uint64_t> mono_scanned{0};
+        alignas(64) std::atomic<uint64_t> mono_matching{0};
+        alignas(64) std::atomic<uint64_t> mono_interior_groups{0};
 
         auto copy_to_boundary =
             [&](int64_t key, RuntimeAggState* src_aggs, ChunkedCharge& charge,
@@ -4546,9 +4544,9 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
       bucket_counts.assign(
           workers, std::vector<uint32_t>(certificate->tracked.size(), 0));
     }
-    std::atomic<size_t> next_idx{0};
-    std::atomic<uint64_t> total_scanned{0};
-    std::atomic<uint64_t> total_matching{0};
+    alignas(64) std::atomic<size_t> next_idx{0};
+    alignas(64) std::atomic<uint64_t> total_scanned{0};
+    alignas(64) std::atomic<uint64_t> total_matching{0};
     // High-cardinality guard: when multiple workers build unpartitioned
     // per-worker hash tables on a high-cardinality GROUP BY (e.g. 2M distinct
     // VARCHAR keys across 16 workers), each worker duplicates most of the key
@@ -4678,7 +4676,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
               return;
             }
             for (size_t i = 0; i < dyn_scalar_cols.size(); ++i) {
-              col_ptrs[dyn_scalar_cols[i]] = &decode_scratch.blk1b.columns[i];
+              col_ptrs[dyn_scalar_cols[i]] = &decode_scratch.blk1b.Column(i);
             }
           }
           auto& sa = scalar_worker_aggs[tid];
@@ -6252,8 +6250,8 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
             survivors.begin(),
             survivors.begin() + static_cast<std::ptrdiff_t>(emit_count),
             survivors.end(), cmp_rows);
-      } else if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RADIX_SORT") ==
-                     nullptr &&
+      } else if (!::tinylamb::platform::EnvTruthy(
+                     "TINYLAMB_DISABLE_RADIX_SORT") &&
                  !bounded_topk &&
                  fast_order_kind == FastSingleOrderKind::kInt &&
                  plan_order.size() == 1 && survivors.size() >= 1024 &&
@@ -6410,8 +6408,8 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
       key_specs.size() == 1 && key_specs[0].regex_capture_jit &&
       tlcs->TotalRows() <= UINT32_MAX && min_having_count <= UINT32_MAX &&
       candidate_blocks.size() >= 8 &&
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FUSED_CAPTURE_HAVING") ==
-          nullptr &&
+      !::tinylamb::platform::EnvTruthy(
+          "TINYLAMB_DISABLE_FUSED_CAPTURE_HAVING") &&
       std::ranges::all_of(agg_specs, [&](const ColAggSpec& agg) {
         return agg.kind == ColAggKind::kCountStar ||
                (agg.full_col == key_specs[0].full_col &&
@@ -7186,7 +7184,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                   if (leading.row_count == 0) {
                     continue;
                   }
-                  const auto& column = leading.columns[0];
+                  const auto& column = leading.Column(0);
                   bool hit = false;
                   for (uint32_t row = 0; row < leading.row_count; ++row) {
                     const int64_t value = column.int_cells[row];
@@ -7217,7 +7215,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                       return;
                     }
                     for (size_t i = 0; i < p2_memo_key_cols.size(); ++i) {
-                      col_ptrs[p2_memo_key_cols[i]] = &scratch.blk1a.columns[i];
+                      col_ptrs[p2_memo_key_cols[i]] = &scratch.blk1a.Column(i);
                     }
                   }
                   const auto& saved = s1_memo.block_rows[bidx];
@@ -7331,7 +7329,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                     return;
                   }
                   for (size_t i = 0; i < need_late_cols.size(); ++i) {
-                    col_ptrs[need_late_cols[i]] = &blk_extra.columns[i];
+                    col_ptrs[need_late_cols[i]] = &blk_extra.Column(i);
                   }
                 }
 
@@ -7551,9 +7549,8 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                           dv = int64_t{0x7ff8000000000000LL};
                         }
                       }
-                      const uint64_t dh = MixHash64(
-                          static_cast<uint64_t>(dv) ^
-                          (static_cast<uint64_t>(w) * 0x9e3779b97f4a7c15ULL));
+                      const uint64_t dh = HashCombine64(
+                          static_cast<uint64_t>(dv), static_cast<uint64_t>(w));
                       L1DistEntry& le =
                           l1_dist[static_cast<size_t>(dh) & (kL1DistSlots - 1)];
                       if (le.win_plus_one == w + 1 && le.dv == dv) {
@@ -7702,9 +7699,8 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                       struct PairHash {
                         size_t operator()(const PairKey& k) const noexcept {
                           return static_cast<size_t>(
-                              MixHash64(static_cast<uint64_t>(k.v) ^
-                                        (static_cast<uint64_t>(k.w) *
-                                         0x9e3779b97f4a7c15ULL)));
+                              HashCombine64(static_cast<uint64_t>(k.v),
+                                            static_cast<uint64_t>(k.w)));
                         }
                       };
                       QueryMemoryCharge exact_charge;

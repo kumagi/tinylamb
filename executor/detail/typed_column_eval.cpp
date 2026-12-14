@@ -1190,7 +1190,7 @@ TypedAggregationPlan PlanTypedAggregation(
   // Operational escape hatch: TINYLAMB_DISABLE_TYPED_AGG=1 routes every
   // statement back through the generic stream-aggregation loop.
   const bool typed_agg_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_TYPED_AGG") != nullptr;
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_TYPED_AGG");
   if (typed_agg_disabled) {
     return plan;
   }
@@ -1260,14 +1260,12 @@ TypedAggregationPlan PlanTypedAggregation(
     }
   }
   // WHERE: every conjunct must compile to context-free bytecode.
-  static const bool filter_peek_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_AGG_FILTER_PEEK") !=
-      nullptr;
+  const bool filter_peek_disabled =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_AGG_FILTER_PEEK");
   // A/B hatch: TINYLAMB_DISABLE_TYPED_CONST_PEEK=1 keeps col-vs-constant
   // conjuncts in the bytecode programs (col-vs-col peeling stays on).
-  static const bool const_peek_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_TYPED_CONST_PEEK") !=
-      nullptr;
+  const bool const_peek_disabled =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_TYPED_CONST_PEEK");
   // Only a PREFIX of the conjunct list may peel to positional compares: the
   // typed path evaluates conjuncts in order and a raising program aborts the
   // aggregate, so reordering a peel past a raising conjunct could silently
@@ -1571,8 +1569,8 @@ TypedAggregationPlan PlanTypedAggregation(
   // ~300-byte accumulator.  One kNone anywhere keeps the whole plan on the
   // chunked-accumulator layout (MIN/MAX need the extreme Value, DISTINCT
   // needs the set, UINT64 needs the unsigned domain — none are slim).
-  static const bool slim_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_SLIM_AGG") != nullptr;
+  const bool slim_disabled =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_SLIM_AGG");
   plan.slim_kinds.reserve(plan.aggregates.size());
   bool all_slim = !plan.aggregates.empty() && !slim_disabled;
   for (const TypedAggregateInput& input : plan.aggregates) {
@@ -1954,8 +1952,8 @@ bool TryCompilePositionalHavingConjuncts(
 // BuildInput; this pass only decides whether the statement shape qualifies.
 std::optional<ExactIntegerGroupingSets> PlanExactIntegerGroupingSets(
     const std::vector<const SelectStatement*>& sets) {
-  static const bool disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_EXACT_ROLLUP") != nullptr;
+  const bool disabled =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_EXACT_ROLLUP");
   if (disabled || sets.size() < 3 || sets.size() > 32 ||
       sets.front() == nullptr) {
     return std::nullopt;
@@ -2331,19 +2329,18 @@ bool CanUseExactIntegerGroupingSets(TransactionContext& context,
 GroupedJoinFusionSpec BuildGroupedJoinFusionSpec(
     const SelectStatement& statement) {
   GroupedJoinFusionSpec spec;
-  if (::tinylamb::platform::GetEnv("TINYLAMB_FUSION_DEBUG") != nullptr) {
+  const bool debug_fusion =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_FUSION_DEBUG");
+  if (debug_fusion) {
     std::cerr << "[fusion] spec: sources=" << statement.Sources().size()
               << " group_by=" << statement.GroupBy().size()
               << " distinct=" << statement.Distinct()
               << " having=" << (statement.Having() != nullptr)
               << " order=" << statement.OrderBy().size() << "\n";
   }
-  static const bool disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_GROUPED_JOIN_FUSION") !=
-      nullptr;
-  static const bool debug_fusion =
-      ::tinylamb::platform::GetEnv("TINYLAMB_FUSION_DEBUG") != nullptr;
-  const auto bail = [&spec](const char* reason) {
+  const bool disabled =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_GROUPED_JOIN_FUSION");
+  const auto bail = [&spec, debug_fusion](const char* reason) {
     if (debug_fusion) {
       std::cerr << "[fusion] spec bail: " << reason << "\n";
     }
@@ -2467,6 +2464,7 @@ GroupedJoinFusionSpec BuildGroupedJoinFusionSpec(
         aggregate->GetType() == AggregationType::kMin ||
         aggregate->GetType() == AggregationType::kMax ||
         aggregate->GetType() == AggregationType::kAvg ||
+        aggregate->GetType() == AggregationType::kAnyValue ||
         aggregate->GetType() == AggregationType::kStddevSamp ||
         aggregate->GetType() == AggregationType::kStddevPop ||
         aggregate->GetType() == AggregationType::kVarSamp ||

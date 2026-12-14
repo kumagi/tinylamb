@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/hash.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/int128_conversion.hpp"
 #include "common/platform/process.hpp"
@@ -118,8 +119,8 @@ StatusOr<std::optional<Relation>> TryStreamGroupedBaseJoin(
   if ((fusion == nullptr) || !fusion->eligible || fusion->having ||
       statement.Sources().size() != 2 || (outer != nullptr) || !ctes.empty() ||
       fusion->group_keys.size() > 1 || fusion->aggregates.empty() ||
-      (::tinylamb::platform::GetEnv(
-           "TINYLAMB_DISABLE_FUSED_STREAM_GROUPED_JOIN") != nullptr)) {
+      ::tinylamb::platform::EnvTruthy(
+          "TINYLAMB_DISABLE_FUSED_STREAM_GROUPED_JOIN")) {
     return decline();
   }
   for (size_t i = 0; i < 2; ++i) {
@@ -3311,11 +3312,10 @@ StatusOr<DistinctLSTableProbeOutcome> TryDistinctLSTableProbe(
                 const size_t width = dist_items.size();
                 std::vector<std::pair<bool, int64_t>> chunk_buf;
                 chunk_buf.reserve(kColumnarChunkRows);
+                Status append_status = Status::kSuccess;
                 const auto flush_chunk = [&]() {
                   const size_t count = chunk_buf.size();
-                  if (count == 0) {
-                    return;
-                  }
+                  if (!append_status.ok() || count == 0) return;
                   ColumnarChunk chunk;
                   chunk.rows = count;
                   chunk.columns.resize(width);
@@ -3338,35 +3338,32 @@ StatusOr<DistinctLSTableProbeOutcome> TryDistinctLSTableProbe(
                       for (size_t r = 0; r < count; ++r) {
                         if (dist_items[c].constant.type ==
                                 ValueType::kVarChar &&
-                            arena == nullptr) {
+                            arena == nullptr)
                           arena = chunk.EnsureArena();
-                        }
                         chunk.columns[c].AppendValue(dist_items[c].constant,
                                                      arena, r);
                       }
                     } else {
                       for (size_t r = 0; r < count; ++r) {
-                        if (chunk_buf[r].first) {
+                        if (chunk_buf[r].first)
                           chunk.columns[c].AppendNull(r);
-                        } else {
+                        else
                           chunk.columns[c].AppendInt(chunk_buf[r].second);
-                        }
                       }
                     }
-                    if (!chunk.columns[c].is_uniform) {
-                      distinct_uniform = false;
-                    }
+                    if (!chunk.columns[c].is_uniform) distinct_uniform = false;
                   }
-                  out_distinct_columnar->AppendChunk(std::move(chunk));
+                  append_status = out_distinct_columnar->TryAppendChunkStatus(
+                      std::move(chunk));
                   chunk_buf.clear();
                 };
                 for_each_bitset_key([&](bool is_null, int64_t val) {
+                  if (!append_status.ok()) return;
                   chunk_buf.emplace_back(is_null, val);
-                  if (chunk_buf.size() == kColumnarChunkRows) {
-                    flush_chunk();
-                  }
+                  if (chunk_buf.size() == kColumnarChunkRows) flush_chunk();
                 });
                 flush_chunk();
+                RETURN_IF_FAIL(append_status);
               }
             } else if (!pushed_distinct) {
               result.rows.reserve(total_unique);
@@ -3421,14 +3418,11 @@ StatusOr<DistinctLSTableProbeOutcome> TryDistinctLSTableProbe(
       }
     };
     const auto hash_entry = [](const DistinctIntEntry& e) noexcept -> uint64_t {
-      uint64_t x = static_cast<uint64_t>(e.k0) * 0x9e3779b97f4a7c15ULL;
-      x ^= static_cast<uint64_t>(e.k1) * 0xbf58476d1ce4e5b9ULL;
-      x ^= static_cast<uint64_t>(e.null_mask) * 0x94d049bb133111ebULL;
-      x ^= x >> 30;
-      x *= 0xbf58476d1ce4e5b9ULL;
-      x ^= x >> 27;
-      x *= 0x94d049bb133111ebULL;
-      return x ^ (x >> 31);
+      const uint64_t x =
+          (static_cast<uint64_t>(e.k0) * 0x9e3779b97f4a7c15ULL) ^
+          (static_cast<uint64_t>(e.k1) * 0xbf58476d1ce4e5b9ULL) ^
+          (static_cast<uint64_t>(e.null_mask) * 0x94d049bb133111ebULL);
+      return SplitMix64Finalizer(x);
     };
     const size_t n_keys = key_programs.size();
     const size_t kParts = scan_workers > 1 ? 64 : 16;
@@ -3436,8 +3430,7 @@ StatusOr<DistinctLSTableProbeOutcome> TryDistinctLSTableProbe(
     const size_t part_mask = kParts - 1;
     bool use_jit_packed_dedup =
         deferred_left_probe != nullptr && n_keys == 2 &&
-        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_JIT_PACKED_DEDUP") ==
-            nullptr;
+        !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_JIT_PACKED_DEDUP");
     std::array<std::optional<JitPacked2x32RadixDedup::PackKernel>, 8>
         jit_pack_kernels;
     std::optional<JitPacked2x32RadixDedup::ScatterKernel> jit_scatter_kernel;
@@ -4547,11 +4540,10 @@ StatusOr<DistinctLSTableProbeOutcome> TryDistinctLSTableProbe(
         for (auto& pchunks : part_chunks) {
           for (ColumnarChunk& chunk : pchunks) {
             for (const ColumnarColumn& col : chunk.columns) {
-              if (!col.is_uniform) {
-                distinct_uniform = false;
-              }
+              if (!col.is_uniform) distinct_uniform = false;
             }
-            out_distinct_columnar->AppendChunk(std::move(chunk));
+            RETURN_IF_FAIL(
+                out_distinct_columnar->TryAppendChunkStatus(std::move(chunk)));
           }
         }
       }

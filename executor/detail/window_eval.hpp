@@ -26,6 +26,11 @@ bool HasWindowFunctions(const SelectStatement& statement);
 // requirement for ranking/navigation functions, constant NTILE bucket count).
 Status ValidateWindowFunctionCall(const WindowFunctionCallExpression& window);
 
+// Returns the shared PARTITION BY list when every call in `calls` agrees on
+// the exact sequence of partition expressions, or nullptr otherwise.
+const std::vector<Expression>* FindSharedPartitionKey(
+    std::span<const WindowFunctionCallExpression* const> calls);
+
 // Hash of a PARTITION BY key tuple, consistent with the partition equality in
 // the safe direction: equal tuples hash equally. All VARCHAR components are
 // unconditionally folded under kCaseInsensitive before hashing (since

@@ -17,11 +17,17 @@
 #ifndef TINYLAMB_AGGREGATION_EXECUTOR_HPP
 #define TINYLAMB_AGGREGATION_EXECUTOR_HPP
 
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
+#include <string>
+#include <utility>
 #include <vector>
 
+#include "common/platform/extended_float.hpp"
+#include "common/platform/int128_conversion.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/executor_base.hpp"
 #include "expression/aggregate_expression.hpp"
@@ -32,6 +38,112 @@
 #include "type/value_type.hpp"
 
 namespace tinylamb {
+
+namespace agg_detail {
+
+inline void NeumaierAdd(double& sum, double& comp, double value) noexcept {
+  const double next = sum + value;
+  if (std::isfinite(next)) {
+    if (std::fabs(sum) >= std::fabs(value)) {
+      comp += (sum - next) + value;
+    } else {
+      comp += (value - next) + sum;
+    }
+  } else {
+    comp = 0.0;
+  }
+  sum = next;
+}
+
+inline Status CheckedNeumaierSumAdd(double& sum, double& comp,
+                                    double value) noexcept {
+  const double next = sum + value;
+  if (std::isinf(next) && std::isfinite(sum) && std::isfinite(value)) {
+    return StatusError(StatusCode::kIsInfinity,
+                       "SUM overflow: result is infinite");
+  }
+  if (std::isfinite(next)) {
+    if (std::fabs(sum) >= std::fabs(value)) {
+      comp += (sum - next) + value;
+    } else {
+      comp += (value - next) + sum;
+    }
+  } else {
+    comp = 0.0;
+  }
+  sum = next;
+  return Status::kSuccess;
+}
+
+inline double NeumaierResult(double sum, double comp) noexcept {
+  return std::isfinite(sum) ? (sum + comp) : sum;
+}
+
+inline void FlushInt128ToDoubleComp(platform::Int128 total, double& sum,
+                                    double& comp) noexcept {
+  const double hi = static_cast<double>(total);
+  const double lo =
+      static_cast<double>(static_cast<platform::ExtendedFloat>(total) -
+                          static_cast<platform::ExtendedFloat>(hi));
+  sum = hi;
+  comp = lo;
+}
+
+inline StatusOr<Numeric128> Int128ToNumeric(platform::Int128 total) {
+  if (total >= std::numeric_limits<int64_t>::min() &&
+      total <= std::numeric_limits<int64_t>::max()) {
+    return Numeric128::FromInt64(static_cast<int64_t>(total), 0);
+  }
+  const auto hi = static_cast<int64_t>(total >> 64);
+  const auto lo = static_cast<uint64_t>(total);
+  return Numeric128::FromRaw(hi, lo, 0).Rescale(Numeric128::kMaxPrecision, 0);
+}
+
+inline double FinalizeInt128Avg(platform::Int128 total,
+                                int64_t count) noexcept {
+  const platform::Int128 q = total / count;
+  const platform::Int128 r = total % count;
+  return static_cast<double>(static_cast<platform::ExtendedFloat>(q) +
+                             static_cast<platform::ExtendedFloat>(r) /
+                                 static_cast<platform::ExtendedFloat>(count));
+}
+
+inline Value CanonicalizeDistinctDeep(  // NOLINT(misc-no-recursion)
+    const Value& v, size_t depth = 0) {
+  if (depth >= 64 || v.IsNull()) {
+    return v;
+  }
+  if (v.type == ValueType::kStruct) {
+    const auto& fields = v.StructFields();
+    std::vector<std::pair<std::string, Value>> out_fields;
+    out_fields.reserve(fields.size());
+    bool changed = false;
+    for (const auto& [name, field] : fields) {
+      Value norm = CanonicalizeDistinctDeep(field, depth + 1);
+      changed =
+          changed || !(norm == field) || norm.Collation() != field.Collation();
+      out_fields.emplace_back(name, std::move(norm));
+    }
+    return changed ? Value::Struct(std::move(out_fields)) : v;
+  }
+  if (v.type == ValueType::kArray) {
+    const auto& elems = v.ArrayElements();
+    std::vector<Value> out_elems;
+    out_elems.reserve(elems.size());
+    bool changed = false;
+    for (const Value& elem : elems) {
+      Value norm = CanonicalizeDistinctDeep(elem, depth + 1);
+      changed =
+          changed || !(norm == elem) || norm.Collation() != elem.Collation();
+      out_elems.push_back(std::move(norm));
+    }
+    return changed ? Value::Array(std::move(out_elems), v.ArrayElementSqlType())
+                   : v;
+  }
+  return relational_detail::CanonicalDistinctValue(v);
+}
+
+}  // namespace agg_detail
 
 // COUNT(*) has two spellings: a kCount aggregate whose child is the column
 // "*", and a kCount aggregate with no child at all (the form the Cascades
@@ -84,6 +196,11 @@ class AggregationExecutor : public ExecutorBase {
     // for each row instead of reusing this loop invariant.
     int generic_column{-1};
   };
+  struct AggCompensatedState {
+    std::vector<double> dbl_comp;
+    std::vector<platform::Int128> avg_int128;
+    std::vector<bool> avg_all_int;
+  };
   // Accumulates one whole batch through the typed accumulators.  Returns
   // false when the batch layout does not match the declared types; the caller
   // must then run the generic per-row loop for that batch untouched. A false
@@ -91,6 +208,7 @@ class AggregationExecutor : public ExecutorBase {
   // failure may occur after earlier accumulators have consumed the batch.
   bool AccumulateTypedBatch(std::vector<Value>* results,
                             std::vector<int64_t>* counts,
+                            AggCompensatedState* comp_state,
                             const DataChunk& chunk) const;
 
   std::shared_ptr<ExecutorBase> child_;

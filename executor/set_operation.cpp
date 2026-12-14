@@ -17,6 +17,7 @@
 
 #include "common/constants.hpp"
 #include "common/exc_shim.hpp"
+#include "common/hash.hpp"
 #include "common/parallel_work.hpp"
 #include "common/query_parallelism.hpp"
 #include "common/set_operation.hpp"
@@ -25,7 +26,9 @@
 #include "executor/executor_base.hpp"
 #include "executor/query_memory.hpp"
 #include "executor/spill_file.hpp"
+#include "transaction/transaction.hpp"
 #include "type/collation.hpp"
+#include "type/interval.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
 #include "type/value_type.hpp"
@@ -36,10 +39,107 @@ namespace {
 
 constexpr size_t kSetOperationPartitions = 32;
 
-// Set operations use SQL equality, which folds case-insensitive VARCHAR text.
-// The hash must fold the same text or CI peers land in different shards /
-// spill partitions and are never compared with SetOperationRowEqual.
-using SetOperationRowHash = DistinctRowHash;
+constexpr size_t kMaxSetValueDepth = 64;
+
+void CombineSetHash(size_t* seed, size_t value_hash) {
+  *seed = HashCombine64(*seed, value_hash);
+}
+
+size_t SetValueHash(const Value& value, size_t depth = 0) {
+  if (value.IsNull()) {
+    return 0x9e3779b97f4a7c15ULL;
+  }
+  if (depth >= kMaxSetValueDepth) {
+    return std::hash<Value>{}(value);
+  }
+  if (value.type == ValueType::kVarChar) {
+    if (value.IsInterval()) {
+      const auto parsed = IntervalValue::TryParse(value.value.varchar_value);
+      if (parsed.HasValue()) {
+        size_t seed = 0;
+        for (const int64_t part : {parsed.Value().months, parsed.Value().days,
+                                   parsed.Value().nanos}) {
+          CombineSetHash(&seed, std::hash<int64_t>{}(part));
+        }
+        return seed;
+      }
+      return std::hash<Value>{}(value);
+    }
+    // Fold every non-interval text cell, tagged or not, including values
+    // nested inside STRUCT/ARRAY, so CI peers always land in the same bucket.
+    return HashFoldedForCollation(value.value.varchar_value);
+  }
+  if (value.type == ValueType::kArray) {
+    size_t seed =
+        std::hash<Value>{}(Value::Array({}, value.ArrayElementSqlType()));
+    for (const Value& element : value.ArrayElements()) {
+      CombineSetHash(&seed, SetValueHash(element, depth + 1));
+    }
+    return seed;
+  }
+  if (value.type == ValueType::kStruct) {
+    size_t seed = 0x517cc1b727220a95ULL ^ value.StructFields().size();
+    for (const auto& [name, field] : value.StructFields()) {
+      (void)name;
+      CombineSetHash(&seed, SetValueHash(field, depth + 1));
+    }
+    return seed;
+  }
+  return std::hash<Value>{}(value);
+}
+
+bool SetValueEqual(const Value& left, const Value& right, size_t depth = 0) {
+  if (left.IsNull() || right.IsNull()) {
+    return left.IsNull() && right.IsNull();
+  }
+  if (depth >= kMaxSetValueDepth) {
+    return CompareForOrderBy(left, right) == 0;
+  }
+  if (left.type == ValueType::kStruct && right.type == ValueType::kStruct) {
+    const auto& lf = left.StructFields();
+    const auto& rf = right.StructFields();
+    if (lf.size() != rf.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < lf.size(); ++i) {
+      if (!SetValueEqual(lf[i].second, rf[i].second, depth + 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (left.type == ValueType::kArray && right.type == ValueType::kArray) {
+    if (Value::Array({}, left.ArrayElementSqlType()) !=
+        Value::Array({}, right.ArrayElementSqlType())) {
+      return false;
+    }
+    const auto& le = left.ArrayElements();
+    const auto& re = right.ArrayElements();
+    if (le.size() != re.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < le.size(); ++i) {
+      if (!SetValueEqual(le[i], re[i], depth + 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return EqualUnderCollation(left, right);
+}
+
+// Set operations use SQL equality, which folds case-insensitive VARCHAR text
+// (including inside STRUCT and ARRAY values). The hash must fold the same text
+// or CI peers land in different shards / spill partitions.
+struct SetOperationRowHash {
+  size_t operator()(const Row& row) const {
+    size_t seed = row.values_.size();
+    for (const Value& value : row.values_) {
+      CombineSetHash(&seed, SetValueHash(value));
+    }
+    return seed;
+  }
+};
 
 StatusOr<ValueType> CommonSetValueType(ValueType left, ValueType right) {
   if (left == ValueType::kNull) {
@@ -77,19 +177,7 @@ bool SetOperationRowEqual::operator()(const Row& left, const Row& right) const {
     if (a.type != b.type) {
       return false;
     }
-    if (a.type == ValueType::kDouble || a.type == ValueType::kArray) {
-      if (CompareForOrderBy(a, b) != 0) {
-        return false;
-      }
-    } else if (a.type == ValueType::kVarChar) {
-      // One COLLATE tag on either side resolves the comparison for both;
-      // Value::operator== compares raw bytes and would keep 'A' and 'a' as
-      // two distinct rows even though `=` folds them (set_operation.hpp's
-      // "SQL equality" contract).
-      if (!EqualUnderCollation(a, b)) {
-        return false;
-      }
-    } else if (!(a == b)) {
+    if (!SetValueEqual(a, b)) {
       return false;
     }
   }
@@ -119,8 +207,12 @@ Status SetOperationExecutor::MaterializeRows(
   }
   if (width_known) {
     if (workers <= 1) {
+      size_t width_iter = 0;
       for (const auto& source : rows) {
         for (const Positioned& item : source) {
+          if ((width_iter++ & 4095U) == 0) {
+            RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+          }
           if (item.row.values_.size() != width) {
             return StatusError(
                 StatusCode::kInvalidArgument,
@@ -129,8 +221,12 @@ Status SetOperationExecutor::MaterializeRows(
         }
       }
       std::vector<ValueType> common_types(width, ValueType::kNull);
+      size_t type_iter = 0;
       for (const auto& source : rows) {
         for (const Positioned& item : source) {
+          if ((type_iter++ & 4095U) == 0) {
+            RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+          }
           for (size_t column = 0; column < width; ++column) {
             ASSIGN_OR_RETURN(
                 ValueType, common,
@@ -140,8 +236,12 @@ Status SetOperationExecutor::MaterializeRows(
           }
         }
       }
+      size_t coerce_iter = 0;
       for (auto& source : rows) {
         for (Positioned& item : source) {
+          if ((coerce_iter++ & 4095U) == 0) {
+            RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+          }
           for (size_t column = 0; column < width; ++column) {
             Value& value = item.row.values_[column];
             if (value.IsNull() || value.type == common_types[column]) {
@@ -175,10 +275,18 @@ Status SetOperationExecutor::MaterializeRows(
       std::vector<uint8_t> worker_mixed(workers, 0);
       RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
         auto& local_types = worker_types[w];
+        size_t iter = 0;
         for (const auto& source : rows) {
           const size_t lo = (source.size() * w) / workers;
           const size_t hi = (source.size() * (w + 1)) / workers;
           for (size_t i = lo; i < hi; ++i) {
+            if ((iter++ & 4095U) == 0) {
+              if (const Status ts = Transaction::CheckThreadStatementTimeout();
+                  ts != Status::kSuccess) {
+                worker_errors[w] = ts;
+                return;
+              }
+            }
             const Row& r = source[i].row;
             if (r.values_.size() != width) {
               worker_errors[w] = StatusError(
@@ -235,10 +343,19 @@ Status SetOperationExecutor::MaterializeRows(
       if (any_coercion) {
         std::fill(worker_errors.begin(), worker_errors.end(), Status::kSuccess);
         RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
+          size_t iter = 0;
           for (auto& source : rows) {
             const size_t lo = (source.size() * w) / workers;
             const size_t hi = (source.size() * (w + 1)) / workers;
             for (size_t i = lo; i < hi; ++i) {
+              if ((iter++ & 4095U) == 0) {
+                if (const Status ts =
+                        Transaction::CheckThreadStatementTimeout();
+                    ts != Status::kSuccess) {
+                  worker_errors[w] = ts;
+                  return;
+                }
+              }
               Row& r = source[i].row;
               for (size_t column = 0; column < width; ++column) {
                 Value& value = r.values_[column];
@@ -295,24 +412,38 @@ Status SetOperationExecutor::MaterializeRows(
     for (auto& wv : local_shards) {
       wv.resize(num_sources);
     }
+    std::vector<Status> shard_errors(workers, Status::kSuccess);
     RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
       const SetOperationRowHash hasher;
+      size_t iter = 0;
       for (size_t s = 0; s < num_sources; ++s) {
         const auto& src = rows[s];
         const size_t lo = (src.size() * w) / workers;
         const size_t hi = (src.size() * (w + 1)) / workers;
         auto& bins = local_shards[w][s];
         for (size_t i = lo; i < hi; ++i) {
+          if ((iter++ & 4095U) == 0) {
+            if (const Status ts = Transaction::CheckThreadStatementTimeout();
+                ts != Status::kSuccess) {
+              shard_errors[w] = ts;
+              return;
+            }
+          }
           const uint64_t h = hasher(src[i].row);
           const size_t shard = (h ^ (h >> 29)) & (kShards - 1);
           bins[shard].push_back(ShardItem{.row_idx = i, .hash = h});
         }
       }
     }));
+    for (const Status& st : shard_errors) {
+      RETURN_IF_FAIL(st);
+    }
 
     std::array<std::vector<std::pair<size_t, size_t>>, kShards> shard_picks;
     const SetOperationKind op = operation_;
+    std::fill(shard_errors.begin(), shard_errors.end(), Status::kSuccess);
     RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
+      size_t shard_iter = 0;
       for (size_t shard = w; shard < kShards; shard += workers) {
         auto& out_picks = shard_picks[shard];
         size_t s0_count = 0;
@@ -338,6 +469,14 @@ Status SetOperationExecutor::MaterializeRows(
             const auto src_u32 = static_cast<uint32_t>(s);
             for (size_t ww = 0; ww < workers; ++ww) {
               for (const ShardItem& item : local_shards[ww][s][shard]) {
+                if ((shard_iter++ & 4095U) == 0) {
+                  if (const Status ts =
+                          Transaction::CheckThreadStatementTimeout();
+                      ts != Status::kSuccess) {
+                    shard_errors[w] = ts;
+                    return;
+                  }
+                }
                 if (seen.emplace(
                             HashedRowRef{&src[item.row_idx].row, item.hash})
                         .second) {
@@ -358,6 +497,14 @@ Status SetOperationExecutor::MaterializeRows(
           counts.reserve(s0_count);
           for (size_t ww = 0; ww < workers; ++ww) {
             for (const ShardItem& item : local_shards[ww][0][shard]) {
+              if ((shard_iter++ & 4095U) == 0) {
+                if (const Status ts =
+                        Transaction::CheckThreadStatementTimeout();
+                    ts != Status::kSuccess) {
+                  shard_errors[w] = ts;
+                  return;
+                }
+              }
               ++counts[HashedRowRef{&rows[0][item.row_idx].row, item.hash}];
             }
           }
@@ -376,6 +523,14 @@ Status SetOperationExecutor::MaterializeRows(
             current.reserve(std::min(s_count, counts.size()));
             for (size_t ww = 0; ww < workers; ++ww) {
               for (const ShardItem& item : local_shards[ww][s][shard]) {
+                if ((shard_iter++ & 4095U) == 0) {
+                  if (const Status ts =
+                          Transaction::CheckThreadStatementTimeout();
+                      ts != Status::kSuccess) {
+                    shard_errors[w] = ts;
+                    return;
+                  }
+                }
                 const HashedRowRef ref{&rows[s][item.row_idx].row, item.hash};
                 if (counts.contains(ref)) {
                   ++current[ref];
@@ -383,6 +538,14 @@ Status SetOperationExecutor::MaterializeRows(
               }
             }
             for (auto iter = counts.begin(); iter != counts.end();) {
+              if ((shard_iter++ & 4095U) == 0) {
+                if (const Status ts =
+                        Transaction::CheckThreadStatementTimeout();
+                    ts != Status::kSuccess) {
+                  shard_errors[w] = ts;
+                  return;
+                }
+              }
               const auto found = current.find(iter->first);
               if (found == current.end()) {
                 iter = counts.erase(iter);
@@ -403,6 +566,14 @@ Status SetOperationExecutor::MaterializeRows(
           out_picks.reserve(all ? s0_count : counts.size());
           for (size_t ww = 0; ww < workers; ++ww) {
             for (const ShardItem& item : local_shards[ww][0][shard]) {
+              if ((shard_iter++ & 4095U) == 0) {
+                if (const Status ts =
+                        Transaction::CheckThreadStatementTimeout();
+                    ts != Status::kSuccess) {
+                  shard_errors[w] = ts;
+                  return;
+                }
+              }
               const HashedRowRef ref{&rows[0][item.row_idx].row, item.hash};
               const auto found = counts.find(ref);
               if (found == counts.end() || found->second == 0) {
@@ -435,6 +606,14 @@ Status SetOperationExecutor::MaterializeRows(
               const auto& src = rows[s];
               for (size_t ww = 0; ww < workers; ++ww) {
                 for (const ShardItem& item : local_shards[ww][s][shard]) {
+                  if ((shard_iter++ & 4095U) == 0) {
+                    if (const Status ts =
+                            Transaction::CheckThreadStatementTimeout();
+                        ts != Status::kSuccess) {
+                      shard_errors[w] = ts;
+                      return;
+                    }
+                  }
                   ++removed[HashedRowRef{&src[item.row_idx].row, item.hash}];
                 }
               }
@@ -448,6 +627,14 @@ Status SetOperationExecutor::MaterializeRows(
           out_picks.reserve(s0_count);
           for (size_t ww = 0; ww < workers; ++ww) {
             for (const ShardItem& item : local_shards[ww][0][shard]) {
+              if ((shard_iter++ & 4095U) == 0) {
+                if (const Status ts =
+                        Transaction::CheckThreadStatementTimeout();
+                    ts != Status::kSuccess) {
+                  shard_errors[w] = ts;
+                  return;
+                }
+              }
               const HashedRowRef ref{&rows[0][item.row_idx].row, item.hash};
               if (!removed.empty()) {
                 const auto found = removed.find(ref);
@@ -467,6 +654,9 @@ Status SetOperationExecutor::MaterializeRows(
         }
       }
     }));
+    for (const Status& st : shard_errors) {
+      RETURN_IF_FAIL(st);
+    }
 
     std::array<size_t, kShards + 1> shard_offsets{};
     for (size_t shard = 0; shard < kShards; ++shard) {
@@ -476,18 +666,33 @@ Status SetOperationExecutor::MaterializeRows(
     const size_t total_out = shard_offsets[kShards];
     output_.resize(total_out);
     if (total_out >= 8192) {
+      std::fill(shard_errors.begin(), shard_errors.end(), Status::kSuccess);
       RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
+        size_t iter = 0;
         for (size_t shard = w; shard < kShards; shard += workers) {
           size_t dst = shard_offsets[shard];
           for (const auto& [src_idx, row_idx] : shard_picks[shard]) {
+            if ((iter++ & 4095U) == 0) {
+              if (const Status ts = Transaction::CheckThreadStatementTimeout();
+                  ts != Status::kSuccess) {
+                shard_errors[w] = ts;
+                return;
+              }
+            }
             output_[dst++] = std::move(rows[src_idx][row_idx]);
           }
         }
       }));
+      for (const Status& st : shard_errors) {
+        RETURN_IF_FAIL(st);
+      }
     } else if (total_out > 0) {
       size_t dst = 0;
       for (size_t shard = 0; shard < kShards; ++shard) {
         for (const auto& [src_idx, row_idx] : shard_picks[shard]) {
+          if ((dst & 4095U) == 0) {
+            RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+          }
           output_[dst++] = std::move(rows[src_idx][row_idx]);
         }
       }
@@ -512,14 +717,19 @@ Status SetOperationExecutor::MaterializeRows(
   switch (operation_) {
     case SetOperationKind::kUnionAll:
       for (const auto& source : rows) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
         AppendAll(source);
       }
       break;
     case SetOperationKind::kUnion: {
       const SetOperationRowHash hasher;
       SetOperationRowSet seen;
+      size_t iter = 0;
       for (const auto& source : rows) {
         for (const Positioned& item : source) {
+          if ((iter++ & 4095U) == 0) {
+            RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+          }
           const HashedRowRef ref{.row = &item.row, .hash = hasher(item.row)};
           if (seen.insert(ref).second) {
             output_.push_back(item);
@@ -541,6 +751,7 @@ Status SetOperationExecutor::MaterializeRows(
       AppendExcept(rows, true);
       break;
   }
+  RETURN_IF_FAIL(GetStatus());
   return Status::kSuccess;
 }
 
@@ -564,9 +775,17 @@ Status SetOperationExecutor::MaterializePartitioned() {
   for (size_t source = 0; source < spill_sources_.size(); ++source) {
     for (SpillFile& raw_partition : spill_sources_[source]) {
       Status row_error = Status::kSuccess;
+      size_t row_iter = 0;
       RETURN_IF_FAIL(raw_partition.ForEachRow([&](const Row& raw) {
         if (row_error != Status::kSuccess) {
           return;
+        }
+        if ((row_iter++ & 4095U) == 0) {
+          if (const Status ts = Transaction::CheckThreadStatementTimeout();
+              ts != Status::kSuccess) {
+            row_error = ts;
+            return;
+          }
         }
         Row row = raw;
         if (spill_width_.has_value() && row.values_.size() != *spill_width_) {
@@ -632,15 +851,29 @@ Status SetOperationExecutor::MaterializePartitioned() {
 Status SetOperationExecutor::LoadNextPartition() {
   while (!spill_sources_.empty() &&
          next_partition_ < spill_sources_.front().size()) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     const size_t part = next_partition_++;
     std::vector<std::vector<Positioned>> rows(spill_sources_.size());
     for (size_t source = 0; source < spill_sources_.size(); ++source) {
       SpillFile file = std::move(spill_sources_[source][part]);
       rows[source].reserve(file.Count());
+      Status load_err = Status::kSuccess;
+      size_t load_iter = 0;
       RETURN_IF_FAIL(file.ForEachRow([&](Row& row) {
+        if (load_err != Status::kSuccess) {
+          return;
+        }
+        if ((load_iter++ & 4095U) == 0) {
+          if (const Status ts = Transaction::CheckThreadStatementTimeout();
+              ts != Status::kSuccess) {
+            load_err = ts;
+            return;
+          }
+        }
         rows[source].push_back(
             Positioned{.row = std::move(row), .position = {}});
       }));
+      RETURN_IF_FAIL(load_err);
     }
     RETURN_IF_FAIL(MaterializeRows(std::move(rows)));
     output_offset_ = 0;
@@ -662,15 +895,40 @@ void SetOperationExecutor::AppendIntersection(
   }
   const SetOperationRowHash hasher;
   SetOperationRowMap counts;
+  size_t check_iter = 0;
   for (const Positioned& item : rows[0]) {
+    if ((check_iter++ & 4095U) == 0) {
+      if (const Status ts = Transaction::CheckThreadStatementTimeout();
+          ts != Status::kSuccess) {
+        FailWith(ts);
+        output_.clear();
+        return;
+      }
+    }
     ++counts[HashedRowRef{.row = &item.row, .hash = hasher(item.row)}];
   }
   for (size_t source = 1; source < rows.size(); ++source) {
     SetOperationRowMap current;
     for (const Positioned& item : rows[source]) {
+      if ((check_iter++ & 4095U) == 0) {
+        if (const Status ts = Transaction::CheckThreadStatementTimeout();
+            ts != Status::kSuccess) {
+          FailWith(ts);
+          output_.clear();
+          return;
+        }
+      }
       ++current[HashedRowRef{.row = &item.row, .hash = hasher(item.row)}];
     }
     for (auto iter = counts.begin(); iter != counts.end();) {
+      if ((check_iter++ & 4095U) == 0) {
+        if (const Status ts = Transaction::CheckThreadStatementTimeout();
+            ts != Status::kSuccess) {
+          FailWith(ts);
+          output_.clear();
+          return;
+        }
+      }
       const auto found = current.find(iter->first);
       if (found == current.end()) {
         iter = counts.erase(iter);
@@ -682,6 +940,14 @@ void SetOperationExecutor::AppendIntersection(
   }
   SetOperationRowSet emitted;
   for (const Positioned& item : rows[0]) {
+    if ((check_iter++ & 4095U) == 0) {
+      if (const Status ts = Transaction::CheckThreadStatementTimeout();
+          ts != Status::kSuccess) {
+        FailWith(ts);
+        output_.clear();
+        return;
+      }
+    }
     const HashedRowRef ref{.row = &item.row, .hash = hasher(item.row)};
     const auto found = counts.find(ref);
     if (found == counts.end() || found->second == 0) {
@@ -704,13 +970,30 @@ void SetOperationExecutor::AppendExcept(
   }
   const SetOperationRowHash hasher;
   SetOperationRowMap removed;
+  size_t check_iter = 0;
   for (size_t source = 1; source < rows.size(); ++source) {
     for (const Positioned& item : rows[source]) {
+      if ((check_iter++ & 4095U) == 0) {
+        if (const Status ts = Transaction::CheckThreadStatementTimeout();
+            ts != Status::kSuccess) {
+          FailWith(ts);
+          output_.clear();
+          return;
+        }
+      }
       ++removed[HashedRowRef{.row = &item.row, .hash = hasher(item.row)}];
     }
   }
   SetOperationRowSet emitted;
   for (const Positioned& item : rows[0]) {
+    if ((check_iter++ & 4095U) == 0) {
+      if (const Status ts = Transaction::CheckThreadStatementTimeout();
+          ts != Status::kSuccess) {
+        FailWith(ts);
+        output_.clear();
+        return;
+      }
+    }
     const HashedRowRef ref{.row = &item.row, .hash = hasher(item.row)};
     const auto found = removed.find(ref);
     if (found != removed.end() && found->second != 0) {
@@ -774,15 +1057,32 @@ Status SetOperationExecutor::UnionPartitions(
       SetOperationRowSet seen;
       for (auto& source : spill_sources_) {
         SpillFile file = std::move(source[p]);
+        Status row_err = Status::kSuccess;
+        size_t iter = 0;
         RETURN_IF_FAIL(file.ForEachRow([&](Row& row) {
+          if (row_err != Status::kSuccess) {
+            return;
+          }
+          if ((iter++ & 4095U) == 0) {
+            if (const Status ts = Transaction::CheckThreadStatementTimeout();
+                ts != Status::kSuccess) {
+              row_err = ts;
+              return;
+            }
+          }
           const uint64_t hash = SetOperationRowHash{}(row);
           if (seen.contains(HashedRowRef{.row = &row, .hash = hash})) return;
           keys.push_back(std::move(row));
           seen.insert(HashedRowRef{.row = &keys.back(), .hash = hash});
         }));
+        RETURN_IF_FAIL(row_err);
       }
       seen.clear();
+      size_t emit_iter = 0;
       for (Row& row : keys) {
+        if ((emit_iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        }
         shard.AddRow(std::move(row));
       }
       RETURN_IF_FAIL(shard.GetStatus());
@@ -816,7 +1116,11 @@ Status SetOperationExecutor::FoldRelations(
       return op.UnionPartitions(result);
     }
     for (;;) {
+      size_t emit_iter = 0;
       for (auto& item : op.output_) {
+        if ((emit_iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        }
         result.AddRow(std::move(item.row));
       }
       RETURN_IF_FAIL(result.GetStatus());
@@ -878,8 +1182,12 @@ Status SetOperationExecutor::Materialize(
     for (auto& source : spill_sources_) {
       source.resize(partitions);
     }
+    size_t spill_iter = 0;
     for (size_t source = 0; source < rows.size(); ++source) {
       for (const Positioned& item : rows[source]) {
+        if ((spill_iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        }
         RETURN_IF_FAIL(
             spill_sources_[source][SetOperationRowHash{}(item.row) % partitions]
                 .Append(item.row));
@@ -893,8 +1201,12 @@ Status SetOperationExecutor::Materialize(
           inputs, [](const auto* input) { return input->HasSpill(); })) {
     RETURN_IF_FAIL(begin_spill());
   }
+  size_t consume_iter = 0;
   for (size_t source = 0; source < count; ++source) {
     const auto consume = [&](const Row& row, RowPosition position) -> Status {
+      if ((consume_iter++ & 4095U) == 0) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       RETURN_IF_FAIL(observe_types(row));
       if (!spilling && !charge.TryAdd(EstimateRowBytes(row))) {
         RETURN_IF_FAIL(begin_spill());
@@ -943,7 +1255,14 @@ size_t SetOperationExecutor::NextBatch(DataChunk* destination,
     if (!materialized_) {
       st = Materialize();
     }
+    size_t emit_iter = 0;
     while (st == Status::kSuccess && destination->Size() < max_rows) {
+      if ((emit_iter++ & 4095U) == 0) {
+        st = Transaction::CheckThreadStatementTimeout();
+        if (st != Status::kSuccess) {
+          break;
+        }
+      }
       if (output_offset_ == output_.size()) {
         output_.clear();
         output_offset_ = 0;

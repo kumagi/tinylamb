@@ -100,10 +100,10 @@ bool DoubleKeyOrderIsSound(const Table& table, const Index& index,
          std::isfinite(lowest.front().value.value.double_value);
 }
 
-// Binary VARCHAR ORDER BY ranks synthetic ENUM spellings ("TESTENUM*") by
-// EnumRank while memcomparable index keys store raw bytes. Without seek bounds
-// that exclude ["TESTENUM", "TESTENUN"), index byte order cannot prove ORDER BY
-// compatibility.
+// Binary VARCHAR ORDER BY ranks compliance ENUM spellings by EnumRank when
+// compliance ENUM ordering is registered, while memcomparable index keys store
+// raw bytes. Without seek bounds that exclude that ENUM band, index byte order
+// cannot prove ORDER BY compatibility.
 bool VarCharKeyOrderIsSound(const Table& table, const Index& index,
                             const std::vector<Value>& begin_key,
                             const std::vector<Value>& end_key,
@@ -126,7 +126,8 @@ bool VarCharKeyOrderIsSound(const Table& table, const Index& index,
         break;
       }
     }
-    if (pos == index.sc_.key_.size() || is_binary_varchar(pos)) {
+    if (pos == index.sc_.key_.size() ||
+        (HasComplianceEnumRanks() && is_binary_varchar(pos))) {
       return false;
     }
   }
@@ -141,7 +142,7 @@ bool VarCharKeyOrderIsSound(const Table& table, const Index& index,
   if (key_pos == index.sc_.key_.size()) {
     return false;
   }
-  if (!is_binary_varchar(key_pos)) {
+  if (!HasComplianceEnumRanks() || !is_binary_varchar(key_pos)) {
     return true;
   }
   for (size_t k = 0; k < key_pos; ++k) {
@@ -152,15 +153,17 @@ bool VarCharKeyOrderIsSound(const Table& table, const Index& index,
       return false;
     }
   }
-  const bool upper_below = end_key.size() > key_pos &&
-                           end_key[key_pos].type == ValueType::kVarChar &&
-                           !end_key[key_pos].IsInterval() &&
-                           end_key[key_pos].AsStringView() < "TESTENUM";
-  const bool lower_above = begin_key.size() > key_pos &&
-                           begin_key[key_pos].type == ValueType::kVarChar &&
-                           !begin_key[key_pos].IsInterval() &&
-                           begin_key[key_pos].AsStringView() >= "TESTENUN";
-  return upper_below || lower_above;
+  const bool has_lower = begin_key.size() > key_pos &&
+                         begin_key[key_pos].type == ValueType::kVarChar &&
+                         !begin_key[key_pos].IsInterval();
+  const bool has_upper = end_key.size() > key_pos &&
+                         end_key[key_pos].type == ValueType::kVarChar &&
+                         !end_key[key_pos].IsInterval();
+  return !VarCharBandMayContainComplianceEnum(
+      has_lower ? begin_key[key_pos].AsStringView() : std::string_view{},
+      has_lower,
+      has_upper ? end_key[key_pos].AsStringView() : std::string_view{},
+      has_upper);
 }
 
 bool OrderMatches(const std::vector<ColumnName>& provided, bool scan_ascending,

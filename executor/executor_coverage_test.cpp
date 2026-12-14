@@ -3405,4 +3405,137 @@ TEST(ExecutorCoverageTest, DirectExecutorsAndPipelineLoweringCoverage) {
   db->DeleteAll();
 }
 
+TEST(ExecutorCoverageTest, SkipScanDistinctHandlesCompositeAndMixedEntries) {
+  EXPECT_TRUE(Table::CompositeNonUniqueIndexWritesEnabled());
+  const std::string prefix = "ssd_comp_" + RandomString();
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  const Schema schema(
+      "ssd_comp",
+      {Column("id", ValueType::kInt64), Column("a", ValueType::kInt64),
+       Column("b", ValueType::kInt64), Column("tag", ValueType::kVarChar)});
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(ctx, schema).GetStatus());
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, "ssd_comp",
+        IndexSchema("idx_a_inc", {1}, {3}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, "ssd_comp",
+        IndexSchema("idx_ab", {1, 2}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, "ssd_comp",
+        IndexSchema("idx_b_uniq", {2}, {3}, IndexMode::kUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "ssd_comp"));
+
+    {
+      struct RestoreFlag {
+        bool prev;
+        explicit RestoreFlag(bool p) : prev(p) {}
+        RestoreFlag(const RestoreFlag&) = delete;
+        RestoreFlag& operator=(const RestoreFlag&) = delete;
+        ~RestoreFlag() { Table::SetCompositeNonUniqueIndexWritesForTest(prev); }
+      } restore(Table::CompositeNonUniqueIndexWritesEnabled());
+      Table::SetCompositeNonUniqueIndexWritesForTest(false);
+      ASSERT_TRUE(tbl.Insert(ctx.txn_, Row{Value(int64_t{0}), Value(int64_t{2}),
+                                           Value(int64_t{10}), Value("leg")})
+                      .HasValue());
+    }
+
+    for (int64_t i = 0; i < 12; ++i) {
+      ASSERT_TRUE(tbl.Insert(ctx.txn_,
+                             Row{Value(1 + i), Value(int64_t{2}), Value(20 + i),
+                                 Value("a2_" + std::to_string(i))})
+                      .HasValue());
+    }
+    for (int64_t i = 0; i < 3; ++i) {
+      ASSERT_TRUE(tbl.Insert(ctx.txn_, Row{Value(20 + i), Value(int64_t{1}),
+                                           Value(100 + i),
+                                           Value("a1_" + std::to_string(i))})
+                      .HasValue());
+      ASSERT_TRUE(tbl.Insert(ctx.txn_, Row{Value(30 + i), Value(int64_t{3}),
+                                           Value(200 + i),
+                                           Value("a3_" + std::to_string(i))})
+                      .HasValue());
+      ASSERT_TRUE(tbl.Insert(ctx.txn_, Row{Value(40 + i), Value(), Value(),
+                                           Value("null_" + std::to_string(i))})
+                      .HasValue());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  auto collect_col = [&](Transaction& txn, const Table& tbl, const Index& idx,
+                         const std::vector<Value>& begin_key,
+                         const std::vector<Value>& end_key, bool ascending,
+                         size_t prefix_cols, size_t col) {
+    SkipScanDistinct ssd(txn, tbl, idx, begin_key, end_key, ascending,
+                         Expression{}, schema, prefix_cols);
+    DataChunk chunk;
+    std::vector<Value> out;
+    while (ssd.NextBatch(&chunk, 4) > 0) {
+      for (size_t i = 0; i < chunk.Size(); ++i) {
+        out.push_back(chunk.RowAt(i)[col]);
+      }
+    }
+    EXPECT_EQ(ssd.GetStatus(), Status::kSuccess);
+    return out;
+  };
+
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "ssd_comp"));
+    const std::vector<Value> expected_a_asc = {
+        Value(), Value(int64_t{1}), Value(int64_t{2}), Value(int64_t{3})};
+    const std::vector<Value> expected_a_desc = {
+        Value(int64_t{3}), Value(int64_t{2}), Value(int64_t{1}), Value()};
+    const std::vector<Value> expected_a_range_asc = {
+        Value(int64_t{1}), Value(int64_t{2}), Value(int64_t{3})};
+    const std::vector<Value> expected_a_range_desc = {
+        Value(int64_t{3}), Value(int64_t{2}), Value(int64_t{1})};
+
+    EXPECT_EQ(collect_col(ro.txn_, tbl, tbl.GetIndex(0), {}, {}, true, 0, 1),
+              expected_a_asc);
+    EXPECT_EQ(collect_col(ro.txn_, tbl, tbl.GetIndex(0), {}, {}, false, 0, 1),
+              expected_a_desc);
+    EXPECT_EQ(collect_col(ro.txn_, tbl, tbl.GetIndex(0), {Value(int64_t{1})},
+                          {Value(int64_t{3})}, true, 0, 1),
+              expected_a_range_asc);
+    EXPECT_EQ(collect_col(ro.txn_, tbl, tbl.GetIndex(0), {Value(int64_t{1})},
+                          {Value(int64_t{3})}, false, 0, 1),
+              expected_a_range_desc);
+    EXPECT_EQ(collect_col(ro.txn_, tbl, tbl.GetIndex(0), {Value(int64_t{2})},
+                          {Value(int64_t{2})}, true, 0, 1),
+              (std::vector<Value>{Value(int64_t{2})}));
+    EXPECT_EQ(collect_col(ro.txn_, tbl, tbl.GetIndex(0), {Value(int64_t{2})},
+                          {Value(int64_t{2})}, false, 0, 1),
+              (std::vector<Value>{Value(int64_t{2})}));
+
+    EXPECT_EQ(collect_col(ro.txn_, tbl, tbl.GetIndex(1), {}, {}, true, 1, 1),
+              expected_a_asc);
+    EXPECT_EQ(collect_col(ro.txn_, tbl, tbl.GetIndex(1), {}, {}, false, 1, 1),
+              expected_a_desc);
+
+    const std::vector<Value> uniq_asc =
+        collect_col(ro.txn_, tbl, tbl.GetIndex(2), {}, {}, true, 0, 2);
+    ASSERT_EQ(uniq_asc.size(), 20U);
+    EXPECT_TRUE(uniq_asc.front().IsNull());
+    for (size_t i = 2; i < uniq_asc.size(); ++i) {
+      EXPECT_LT(uniq_asc[i - 1].AsInt64(), uniq_asc[i].AsInt64());
+    }
+    const std::vector<Value> uniq_desc =
+        collect_col(ro.txn_, tbl, tbl.GetIndex(2), {}, {}, false, 0, 2);
+    ASSERT_EQ(uniq_desc.size(), 20U);
+    EXPECT_TRUE(uniq_desc.back().IsNull());
+    for (size_t i = 1; i + 1 < uniq_desc.size(); ++i) {
+      EXPECT_GT(uniq_desc[i - 1].AsInt64(), uniq_desc[i].AsInt64());
+    }
+    const std::vector<Value> uniq_null_only = collect_col(
+        ro.txn_, tbl, tbl.GetIndex(2), {Value()}, {Value()}, true, 0, 2);
+    ASSERT_EQ(uniq_null_only.size(), 1U);
+    EXPECT_TRUE(uniq_null_only[0].IsNull());
+    ASSERT_SUCCESS(ro.Abort());
+  }
+
+  db->DeleteAll();
+}
+
 }  // namespace tinylamb

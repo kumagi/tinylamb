@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <iosfwd>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -15,6 +16,7 @@
 #include "executor/pipeline_breaker.hpp"
 #include "executor/query_memory.hpp"
 #include "executor/sort.hpp"
+#include "executor/spill_file.hpp"
 #include "page/row_position.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -52,7 +54,8 @@ class IncrementalSortExecutor : public ExecutorBase, public PipelineBreaker {
   [[nodiscard]] bool IsMaterialized() const override { return materialized_; }
   void MaterializePipeline() override;
   [[nodiscard]] size_t MaterializedRowCount() const override {
-    return output_.size();
+    return spilled_output_.has_value() ? spilled_output_->Count()
+                                       : output_.size();
   }
   [[nodiscard]] size_t MaterializedBytes() const override {
     return charge_.Bytes() +
@@ -78,6 +81,9 @@ class IncrementalSortExecutor : public ExecutorBase, public PipelineBreaker {
 
   std::vector<std::pair<Row, RowPosition>> output_;
   size_t output_offset_{0};
+  std::optional<SpillFile> spilled_output_;
+  std::optional<SpillFile::RowReader> spill_reader_;
+  bool spill_eof_{false};
   Status sort_error_{Status::kSuccess};
   bool materialized_{false};
   QueryMemoryCharge charge_;

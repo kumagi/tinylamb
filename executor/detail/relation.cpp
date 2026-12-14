@@ -167,13 +167,15 @@ void Relation::FreezeSharedRows() {
     return;
   }
   columnar.reset();
-  FlushPendingCharge();
+  if (!FlushPendingCharge()) {
+    // Transfer only the committed reservation to SharedRowBuffer so its
+    // destructor never releases bytes that were not reserved.
+    charged_bytes_ -= std::min(charged_bytes_, pending_charge_);
+    pending_charge_ = 0;
+  }
   const size_t bytes = charged_bytes_;
   // Allocate the SharedRowBuffer before clearing charged_bytes_ so a bad_alloc
-  // leaves rows and charged_bytes_ intact for ~Relation() to release. Allocate
-  // as non-const SharedRowBuffer (exposed as shared_ptr<const SharedRowBuffer>)
-  // so sole-owner detach in EnsureRowsMaterializedChecked() can legally move
-  // rows out in O(1) without copying or double-charging.
+  // leaves rows and charged_bytes_ intact for ~Relation() to release.
   auto created = std::make_shared<SharedRowBuffer>(std::vector<Row>{}, bytes);
   created->rows = std::move(rows);
   rows.clear();
@@ -182,7 +184,7 @@ void Relation::FreezeSharedRows() {
   shared_rows = std::move(created);
 }
 
-void Relation::SetSharedRows(std::shared_ptr<const SharedRowBuffer> buf,
+void Relation::SetSharedRows(std::shared_ptr<SharedRowBuffer> buf,
                              bool uniform_types) {
   ClearRelationRows(rows);
   shared_rows.reset();
@@ -211,8 +213,9 @@ void Relation::SetColumnarTable(std::shared_ptr<const ColumnarTable> table,
       const size_t bytes = columnar->EstimatedBytes();
       charged_bytes_ = bytes;
       pending_charge_ = bytes;
-      if (pending_charge_ >= ChargeFlushGranularity()) {
-        FlushPendingCharge();
+      if (pending_charge_ >= ChargeFlushGranularity() &&
+          !FlushPendingCharge()) {
+        ReleaseCharge();
       }
     }
   }
@@ -225,9 +228,8 @@ Status Relation::EnsureRowsMaterializedChecked() {
     if (buf.use_count() == 1) {
       // Sole owner: transfer rows and their QueryMemoryBudget reservation back
       // in O(1) without deep-copying or double-charging the budget.
-      auto* mutable_buf = const_cast<SharedRowBuffer*>(buf.get());
-      rows = std::move(mutable_buf->rows);
-      charged_bytes_ += std::exchange(mutable_buf->reserved_bytes, 0);
+      rows = std::move(buf->rows);
+      charged_bytes_ += std::exchange(buf->reserved_bytes, 0);
       peak_intermediate_rows = std::max(peak_intermediate_rows, rows.size());
       uniform_cell_types = was_uniform;
       return spill_error_;
@@ -336,8 +338,9 @@ Status Relation::EnsureRowsMaterializedChecked() {
   ReleaseCharge();
   charged_bytes_ = materialized_bytes;
   pending_charge_ = materialized_bytes;
-  if (pending_charge_ >= ChargeFlushGranularity()) {
-    FlushPendingCharge();
+  if (pending_charge_ >= ChargeFlushGranularity() && !FlushPendingCharge()) {
+    EnsureSpill();
+    return spill_error_;
   }
   if (!HasSpill() && charged_bytes_ > MaxResidentRelationBytes()) {
     EnsureSpill();
@@ -379,11 +382,15 @@ size_t Relation::MaxResidentRelationBytes() noexcept {
                             size_t{4} << 30);
 }
 
-void Relation::FlushPendingCharge() {
-  if (pending_charge_ != 0) {
-    QueryMemoryBudget::Global().ReserveForced(pending_charge_);
-    pending_charge_ = 0;
+bool Relation::FlushPendingCharge() {
+  if (pending_charge_ == 0) {
+    return true;
   }
+  if (!QueryMemoryBudget::Global().TryReserve(pending_charge_)) {
+    return false;
+  }
+  pending_charge_ = 0;
+  return true;
 }
 
 void Relation::ReleaseCharge() {
@@ -507,7 +514,6 @@ void Relation::AddRowSlowWithBytes(Row row, size_t bytes,
   if (spill || spill_tail_ || !extra_spills.empty() ||
       charged_bytes_ + bytes > MaxResidentRelationBytes() ||
       !QueryMemoryBudget::Global().CanReserve(bytes + pending_charge_)) {
-    FlushPendingCharge();
     if (!spill_tail_) {
       EnsureSpill();
     }
@@ -538,11 +544,11 @@ void Relation::AddRowSlowWithBytes(Row row, size_t bytes,
   }
   charged_bytes_ += bytes;
   pending_charge_ += bytes;
-  if (pending_charge_ >= flush_granularity) {
-    FlushPendingCharge();
-  }
   rows.push_back(std::move(row));
   peak_intermediate_rows = std::max(peak_intermediate_rows, rows.size());
+  if (pending_charge_ >= flush_granularity && !FlushPendingCharge()) {
+    EnsureSpill();
+  }
 }
 
 Status Relation::MergeShardsInto(std::vector<Relation>& shards, Relation* out) {
@@ -651,9 +657,10 @@ Status Relation::MergeShardsInto(std::vector<Relation>& shards, Relation* out) {
   }
   const bool over_resident_cap =
       total_charged_bytes > MaxResidentRelationBytes();
+  const size_t flush_total = total_pending_charge + out->pending_charge_;
   if (!any_spilled && !over_resident_cap && total_in_memory > 0 &&
-      QueryMemoryBudget::Global().CanReserve(total_pending_charge +
-                                             out->pending_charge_)) {
+      (flush_total == 0 ||
+       QueryMemoryBudget::Global().TryReserve(flush_total))) {
     const bool initial_empty = out->rows.empty();
     bool all_shards_uniform = true;
     for (const Relation& shard : shards) {
@@ -666,13 +673,10 @@ Status Relation::MergeShardsInto(std::vector<Relation>& shards, Relation* out) {
         (initial_empty || out->uniform_cell_types) && all_shards_uniform;
     for (Relation& shard : shards) {
       out->charged_bytes_ += shard.charged_bytes_;
-      out->pending_charge_ += shard.pending_charge_;
       shard.charged_bytes_ = 0;
       shard.pending_charge_ = 0;
     }
-    if (out->pending_charge_ >= ChargeFlushGranularity()) {
-      out->FlushPendingCharge();
-    }
+    out->pending_charge_ = 0;
     const size_t base = out->rows.size();
     std::vector<size_t> shard_offsets(shards.size(), base);
     size_t cursor = base;
@@ -895,17 +899,15 @@ void Relation::MergeInMemoryShard(Relation&& shard) {
   if (HasSpill() || !shard.uniform_cell_types) {
     uniform_cell_types = false;
   }
+  const size_t flush_shard = shard.pending_charge_ + pending_charge_;
   if (!HasSpill() &&
       charged_bytes_ + shard.charged_bytes_ <= MaxResidentRelationBytes() &&
-      QueryMemoryBudget::Global().CanReserve(shard.pending_charge_ +
-                                             pending_charge_)) {
+      (flush_shard == 0 ||
+       QueryMemoryBudget::Global().TryReserve(flush_shard))) {
     charged_bytes_ += shard.charged_bytes_;
-    pending_charge_ += shard.pending_charge_;
+    pending_charge_ = 0;
     shard.charged_bytes_ = 0;
     shard.pending_charge_ = 0;
-    if (pending_charge_ >= ChargeFlushGranularity()) {
-      FlushPendingCharge();
-    }
     if (rows.empty() && rows.capacity() <= shard.rows.capacity()) {
       rows = std::move(shard.rows);
     } else {

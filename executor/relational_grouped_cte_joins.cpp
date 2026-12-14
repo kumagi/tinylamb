@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -21,6 +22,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/hash.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/int128_conversion.hpp"
 #include "common/platform/process.hpp"
@@ -68,6 +70,7 @@
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "table/tlcs_file.hpp"
+#include "transaction/transaction.hpp"
 #include "type/column.hpp"
 #include "type/type.hpp"
 #include "type/value.hpp"
@@ -276,8 +279,7 @@ struct GroupedTransferProof {
 
 std::optional<GroupedTransferProof> ProveGroupedTransfer(
     TransactionContext& context, const SelectStatement& body) {
-  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PREDICATE_TRANSFER") !=
-          nullptr ||
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_PREDICATE_TRANSFER") ||
       body.Sources().empty() || body.Sources().size() > 16 ||
       !context.txn_.WriteSetEmpty()) {
     return std::nullopt;
@@ -735,8 +737,7 @@ BuildReverseGroupedTransfers(
     const std::vector<std::vector<size_t>>& probe_keys,
     const std::vector<std::unique_ptr<GroupedNumericHash>>& builds) {
   std::vector<std::shared_ptr<const ScanTupleFilter>> filters(bodies.size());
-  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_REVERSE_TRANSFER") !=
-      nullptr) {
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_REVERSE_TRANSFER")) {
     return filters;
   }
   const auto left = ProveGroupedTransfer(context, *bodies[0]);
@@ -803,11 +804,8 @@ BuildReverseGroupedTransfers(
   if (!charge) {
     return filters;
   }
-  std::vector<std::vector<uint64_t>> words;
-  words.reserve(workers);
-  for (size_t w = 0; w < workers; ++w) {
-    words.emplace_back(bits / 64, 0);
-  }
+  std::vector<std::vector<uint64_t>> words(workers,
+                                           std::vector<uint64_t>(bits / 64, 0));
   std::vector<slot_t> columns;
   std::vector<ValueType> left_types;
   columns.reserve(selected.size());
@@ -818,10 +816,17 @@ BuildReverseGroupedTransfers(
     left_types.push_back(tc.type);
   }
   std::atomic<bool> incomplete{false};
+  std::atomic<bool> timed_out{false};
   RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
     for (size_t b = nblocks * worker / workers;
          b < nblocks * (worker + 1) / workers; ++b) {
-      if (incomplete.load(std::memory_order_relaxed)) {
+      if (incomplete.load(std::memory_order_relaxed) ||
+          timed_out.load(std::memory_order_relaxed)) {
+        break;
+      }
+      if ((b & 7U) == 0U &&
+          Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+        timed_out.store(true, std::memory_order_relaxed);
         break;
       }
       const auto& block = left->store->blocks[b];
@@ -873,6 +878,9 @@ BuildReverseGroupedTransfers(
       }
     }
   }));
+  if (timed_out.load(std::memory_order_relaxed)) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+  }
   if (incomplete.load(std::memory_order_relaxed)) {
     // An unresolved lazy block would leave its keys absent from the Bloom
     // filter, causing false-negative pruning on the right side. Abandon the
@@ -912,7 +920,7 @@ StatusOr<std::optional<Relation>> TryPushGroupedCteJoins(
     TransactionContext& context, const SelectStatement& statement,
     const CteMap& inherited_ctes) {
   const auto decline = [&](int line) {
-    if (::tinylamb::platform::GetEnv("TINYLAMB_FUSION_DEBUG") != nullptr &&
+    if (::tinylamb::platform::EnvTruthy("TINYLAMB_FUSION_DEBUG") &&
         statement.Sources().size() >= 2) {
       std::cerr << "[group-push] decline=" << line
                 << " sources=" << statement.Sources().size()
@@ -921,8 +929,7 @@ StatusOr<std::optional<Relation>> TryPushGroupedCteJoins(
     return std::optional<Relation>{};
   };
   const auto& sources = statement.Sources();
-  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_GROUP_OUTPUT_PUSH") !=
-          nullptr ||
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_GROUP_OUTPUT_PUSH") ||
       sources.size() < 2 || sources.size() > 8 ||
       (!statement.WithQueries().empty() &&
        statement.WithQueries().size() != sources.size()) ||
@@ -1134,8 +1141,7 @@ StatusOr<std::optional<Relation>> TryPushGroupedCteJoins(
       statement.OrderBy().empty() && statement.Offset() == 0 &&
       (!statement.HasLimit() || statement.Limit() >= 1) && BytecodeEnabled() &&
       !statement.SelectList().empty() &&
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PUSHED_SCALAR_AGG") ==
-          nullptr;
+      !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_PUSHED_SCALAR_AGG");
   bool use_direct_scalar = false;
   std::vector<DirectScalarTerm> scalar_terms;
   std::vector<std::vector<DirectScalarSlot>> worker_scalars;
@@ -1732,6 +1738,10 @@ StatusOr<std::optional<Relation>> TryPushGroupedCteJoins(
       Row& row = right_scratch[w];
       Status& err = right_errors[w];
       for (size_t r = begin; r < end && err.ok(); ++r) {
+        if (((r - begin) & 4095U) == 0U) {
+          err = Transaction::CheckThreadStatementTimeout();
+          if (!err.ok()) break;
+        }
         if (builds[1]->IsMatched(r)) continue;
         const auto cells = builds[1]->RowCells(r);
         for (size_t c = 0; c < cells.size(); ++c) {
@@ -1754,18 +1764,19 @@ StatusOr<std::optional<Relation>> TryPushGroupedCteJoins(
       RETURN_IF_FAIL(st);
     }
     if (use_sig_scalar) {
-      for (const auto& rc : right_sig_counts) {
-        worker_sig_counts.push_back(rc);
-      }
+      worker_sig_counts.insert(worker_sig_counts.end(),
+                               right_sig_counts.begin(),
+                               right_sig_counts.end());
     } else if (use_direct_scalar) {
-      for (auto& ws : right_scalars) {
-        worker_scalars.push_back(std::move(ws));
-      }
+      worker_scalars.insert(worker_scalars.end(),
+                            std::make_move_iterator(right_scalars.begin()),
+                            std::make_move_iterator(right_scalars.end()));
     } else {
-      for (size_t w = 0; w < right_workers; ++w) {
-        shards.push_back(std::move(right_shards[w]));
-        runtimes.push_back(std::move(right_runtimes[w]));
-      }
+      shards.insert(shards.end(), std::make_move_iterator(right_shards.begin()),
+                    std::make_move_iterator(right_shards.end()));
+      runtimes.insert(runtimes.end(),
+                      std::make_move_iterator(right_runtimes.begin()),
+                      std::make_move_iterator(right_runtimes.end()));
     }
   }
   if (!sources.empty()) {
@@ -1926,6 +1937,7 @@ StatusOr<std::optional<Relation>> TryPushGroupedCteJoins(
     return std::optional<Relation>(std::move(finished));
   }
   for (size_t w = 0; w < shards.size(); ++w) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     RETURN_IF_FAIL(shards[w].FinishSpill());
     RETURN_IF_FAIL(shards[w].GetStatus());
     if (shards[w].HasSpill()) {
@@ -1967,8 +1979,8 @@ StatusOr<std::optional<Relation>> TryPushGroupedCteJoins(
 StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
     TransactionContext& context, const SelectStatement& statement,
     const CteMap& ctes) {
-  if (::tinylamb::platform::GetEnv(
-          "TINYLAMB_DISABLE_SURROGATE_CHANNEL_PIVOT") != nullptr) {
+  if (::tinylamb::platform::EnvTruthy(
+          "TINYLAMB_DISABLE_SURROGATE_CHANNEL_PIVOT")) {
     return std::optional<Relation>{};
   }
   if (!ctes.empty() || statement.WithQueries().empty() ||
@@ -3225,11 +3237,19 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
   std::vector<std::array<std::vector<DimKeyRow>, kShards>> w_dim_shards(dim_nw);
   std::vector<int64_t> w_sk_min(dim_nw, std::numeric_limits<int64_t>::max());
   std::vector<int64_t> w_sk_max(dim_nw, std::numeric_limits<int64_t>::min());
+  std::atomic<bool> dim_timed_out{false};
   auto scan_dim = [&](size_t w) {
     auto& local = w_dim_shards[w];
     int64_t lmin = std::numeric_limits<int64_t>::max();
     int64_t lmax = std::numeric_limits<int64_t>::min();
-    for (size_t bi = w; bi < dim_nb; bi += dim_nw) {
+    for (size_t bi = w;
+         bi < dim_nb && !dim_timed_out.load(std::memory_order_relaxed);
+         bi += dim_nw) {
+      if ((bi & 7U) == 0U &&
+          Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+        dim_timed_out.store(true, std::memory_order_relaxed);
+        return;
+      }
       const LSTablePageBlock& blk = dim_store->blocks[bi];
       const auto& c_pk = blk.columns[dim_pk];
       const auto& c_jk = blk.columns[join_col_slot];
@@ -3241,14 +3261,10 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
         const int64_t pk = c_pk.IntAt(r);
         lmin = std::min(lmin, pk);
         lmax = std::max(lmax, pk);
-        uint64_t h = 0;
-        if (join_col_type == ValueType::kVarChar) {
-          h = std::hash<std::string_view>{}(c_jk.VarcharAt(r));
-        } else {
-          const auto u = static_cast<uint64_t>(c_jk.IntAt(r));
-          h = (u ^ (u >> 30U)) * 0xbf58476d1ce4e5b9ULL;
-          h ^= (h >> 27U);
-        }
+        const uint64_t h =
+            join_col_type == ValueType::kVarChar
+                ? std::hash<std::string_view>{}(c_jk.VarcharAt(r))
+                : SplitMix64Finalizer(static_cast<uint64_t>(c_jk.IntAt(r)));
         local[static_cast<size_t>(h >> 32U) & kShardMask].push_back(DimKeyRow{
             .pk = pk, .hash = h, .bi = static_cast<uint32_t>(bi), .ri = r});
       }
@@ -3258,6 +3274,9 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
   };
   if (RunParallelTasks(dim_nw, scan_dim) != Status::kSuccess) {
     return std::optional<Relation>{};
+  }
+  if (dim_timed_out.load(std::memory_order_relaxed)) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   }
   int64_t sk_min = std::numeric_limits<int64_t>::max();
   int64_t sk_max = std::numeric_limits<int64_t>::min();
@@ -3479,6 +3498,7 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
       ++shard_shift;
     }
 
+    std::atomic<bool> fact_timed_out{false};
     auto scan_fact = [&](size_t w) {
       auto& local = w_buckets[w];
       if (use_tlcs) {
@@ -3497,7 +3517,13 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
         std::vector<MatchedRow> matched;
         matched.reserve(4096);
         for (size_t b = w; b < nb; b += nw) {
-          if (decode_err.load(std::memory_order_relaxed)) {
+          if (decode_err.load(std::memory_order_relaxed) ||
+              fact_timed_out.load(std::memory_order_relaxed)) {
+            return;
+          }
+          if ((b & 7U) == 0U &&
+              Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+            fact_timed_out.store(true, std::memory_order_relaxed);
             return;
           }
           int64_t bmin = 0;
@@ -3572,30 +3598,28 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
               return false;
             }
             const int64_t bits = col.int_cells[r];
-            if (!is_dbl) {
-              *out_v = static_cast<double>(bits);
-            } else {
-              std::memcpy(out_v, &bits, sizeof(double));
-            }
+            *out_v = is_dbl ? std::bit_cast<double>(bits)
+                            : static_cast<double>(bits);
             return true;
           };
           for (const MatchedRow& m : matched) {
             const uint32_t shard = (m.dense_yr >> 1U) >> shard_shift;
             double val = 0.0;
-            if (!eval_expr_row(get_cell, m.r, &val)) {
-              // NULL inside SUM() is ignored, but still creates the group!
-              local[shard].push_back(
-                  Tuple{.dense_yr = m.dense_yr, .is_null = true, .val = 0.0});
-              continue;
-            }
+            const bool is_null = !eval_expr_row(get_cell, m.r, &val);
             local[shard].push_back(
-                Tuple{.dense_yr = m.dense_yr, .is_null = false, .val = val});
+                Tuple{m.dense_yr, is_null, is_null ? 0.0 : val});
           }
         }
         return;
       }
       const auto& st = *ch_stores[ch];
-      for (size_t b = w; b < nb; b += nw) {
+      for (size_t b = w;
+           b < nb && !fact_timed_out.load(std::memory_order_relaxed); b += nw) {
+        if ((b & 7U) == 0U &&
+            Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+          fact_timed_out.store(true, std::memory_order_relaxed);
+          return;
+        }
         const LSTablePageBlock& blk = st.blocks[b];
         const uint32_t nr = blk.row_count;
         if (nr == 0) {
@@ -3614,11 +3638,8 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
             return false;
           }
           const int64_t bits = col.IntAt(r);
-          if (!is_dbl) {
-            *out_v = static_cast<double>(bits);
-          } else {
-            std::memcpy(out_v, &bits, sizeof(double));
-          }
+          *out_v =
+              is_dbl ? std::bit_cast<double>(bits) : static_cast<double>(bits);
           return true;
         };
         for (uint32_t r = 0; r < nr; ++r) {
@@ -3645,23 +3666,19 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
             continue;
           }
           double val = 0.0;
-          if (!eval_expr_row(get_cell, r, &val)) {
-            local[did >> shard_shift].push_back(Tuple{
-                .dense_yr = (did << 1U) | static_cast<uint32_t>(yr_tag - 1U),
-                .is_null = true,
-                .val = 0.0});
-            continue;
-          }
-          local[did >> shard_shift].push_back(Tuple{
-              .dense_yr = (did << 1U) | static_cast<uint32_t>(yr_tag - 1U),
-              .is_null = false,
-              .val = val});
+          const bool is_null = !eval_expr_row(get_cell, r, &val);
+          local[did >> shard_shift].push_back(
+              Tuple{(did << 1U) | static_cast<uint32_t>(yr_tag - 1U), is_null,
+                    is_null ? 0.0 : val});
         }
       }
     };
     if (RunParallelTasks(nw, scan_fact) != Status::kSuccess ||
         decode_err.load(std::memory_order_relaxed)) {
       return std::optional<Relation>{};
+    }
+    if (fact_timed_out.load(std::memory_order_relaxed)) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     }
 
     // Parallel 64-shard L2-resident accumulation.
@@ -3714,32 +3731,23 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
       }
     }
     // Compact previously saved channels and store this channel's sums.
+    auto compact_vec = [&](const auto& src) {
+      using VecT = std::decay_t<decltype(src)>;
+      VecT out(keep_old_did.size());
+      for (size_t j = 0; j < keep_old_did.size(); ++j) {
+        out[j] = src[keep_old_did[j]];
+      }
+      return out;
+    };
     for (size_t prev_oi = 0; prev_oi < oi; ++prev_oi) {
       const size_t pch = ch_order[prev_oi];
-      std::vector<double> ny1(keep_old_did.size());
-      std::vector<double> ny2(keep_old_did.size());
-      std::vector<uint8_t> nv(keep_old_did.size());
-      for (size_t j = 0; j < keep_old_did.size(); ++j) {
-        ny1[j] = saved_y1[pch][keep_old_did[j]];
-        ny2[j] = saved_y2[pch][keep_old_did[j]];
-        nv[j] = saved_y2_valid[pch][keep_old_did[j]];
-      }
-      saved_y1[pch] = std::move(ny1);
-      saved_y2[pch] = std::move(ny2);
-      saved_y2_valid[pch] = std::move(nv);
+      saved_y1[pch] = compact_vec(saved_y1[pch]);
+      saved_y2[pch] = compact_vec(saved_y2[pch]);
+      saved_y2_valid[pch] = compact_vec(saved_y2_valid[pch]);
     }
-    std::vector<double> ny1(keep_old_did.size());
-    std::vector<double> ny2(keep_old_did.size());
-    std::vector<uint8_t> nvalid(keep_old_did.size(), 0);
-    for (size_t j = 0; j < keep_old_did.size(); ++j) {
-      const uint32_t od = keep_old_did[j];
-      ny1[j] = cur_y1[od];
-      ny2[j] = cur_y2[od];
-      nvalid[j] = cur_y2_nonnull[od];
-    }
-    saved_y1[ch] = std::move(ny1);
-    saved_y2[ch] = std::move(ny2);
-    saved_y2_valid[ch] = std::move(nvalid);
+    saved_y1[ch] = compact_vec(cur_y1);
+    saved_y2[ch] = compact_vec(cur_y2);
+    saved_y2_valid[ch] = compact_vec(cur_y2_nonnull);
     active_sks = std::move(next_sks);
   }
 
@@ -3813,21 +3821,13 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
           const int64_t vb = cb.IntAt(b.ri);
           cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
         } else if (pc.type == ValueType::kDouble) {
-          double va = 0.0;
-          double vb = 0.0;
-          const int64_t ba = ca.IntAt(a.ri);
-          const int64_t bb = cb.IntAt(b.ri);
-          std::memcpy(&va, &ba, sizeof(double));
-          std::memcpy(&vb, &bb, sizeof(double));
+          const double va = std::bit_cast<double>(ca.IntAt(a.ri));
+          const double vb = std::bit_cast<double>(cb.IntAt(b.ri));
           const bool a_nan = std::isnan(va);
           const bool b_nan = std::isnan(vb);
-          if (a_nan != b_nan) {
-            cmp = a_nan ? -1 : 1;
-          } else if (a_nan) {
-            cmp = 0;
-          } else {
-            cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
-          }
+          cmp = (a_nan != b_nan)
+                    ? (a_nan ? -1 : 1)
+                    : (a_nan ? 0 : (va < vb ? -1 : (va > vb ? 1 : 0)));
         }
         if (cmp != 0) {
           return os.asc ? (cmp < 0) : (cmp > 0);
@@ -3868,13 +3868,9 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
           case ValueType::kDate:
             vals.push_back(Value::DateFromDays(col.IntAt(r.ri)));
             break;
-          case ValueType::kDouble: {
-            double d = 0.0;
-            const int64_t bits = col.IntAt(r.ri);
-            std::memcpy(&d, &bits, sizeof(double));
-            vals.emplace_back(d);
+          case ValueType::kDouble:
+            vals.emplace_back(std::bit_cast<double>(col.IntAt(r.ri)));
             break;
-          }
           default:
             vals.emplace_back();
             break;

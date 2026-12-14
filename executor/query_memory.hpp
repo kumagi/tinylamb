@@ -38,7 +38,6 @@ class QueryMemoryBudget {
   [[nodiscard]] bool CanReserve(size_t bytes) const;
   // Atomically checks CanReserve-equivalent headroom and reserves `bytes`.
   [[nodiscard]] bool TryReserve(size_t bytes);
-  void ReserveForced(size_t bytes);
   void Release(size_t bytes);
 
   // Test helper: replace the limit (0 = unlimited). By default keeps linkage
@@ -76,6 +75,7 @@ class QueryMemoryBudget {
     case ValueType::kNumeric:
       return kBase + 24;
     case ValueType::kVarChar:
+    case ValueType::kBytes:
       return kBase + value.value.varchar_value.size();
     default:
       return kBase + 16;
@@ -98,7 +98,7 @@ class QueryMemoryCharge {
  public:
   // Tag for adopting bytes that were already atomically reserved via
   // QueryMemoryBudget::TryReserve (T3724): the reservation must not be
-  // forced through ReserveForced a second time.
+  // reserved a second time.
   struct kAlreadyReserved {};
   QueryMemoryCharge() = default;
   explicit QueryMemoryCharge(size_t bytes);
@@ -110,7 +110,8 @@ class QueryMemoryCharge {
   QueryMemoryCharge& operator=(QueryMemoryCharge&& other) noexcept;
   ~QueryMemoryCharge();
 
-  // Force-charge as many bytes as this owner can account for without overflow.
+  // Reserves up to `bytes` via TryAdd; kept only while legacy callers migrate
+  // to bool TryAdd(bytes).
   void Add(size_t bytes);
   [[nodiscard]] bool TryAdd(size_t bytes);
   void Release(size_t bytes);

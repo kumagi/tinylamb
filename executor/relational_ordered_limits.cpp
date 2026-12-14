@@ -44,6 +44,7 @@
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "table/tlcs_file.hpp"
+#include "transaction/transaction.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/type.hpp"
@@ -51,6 +52,15 @@
 #include "type/value_type.hpp"
 
 namespace tinylamb::relational_detail {
+namespace {
+struct DepthGuard {
+  int* depth;
+  explicit DepthGuard(int* d) : depth(d) { ++(*depth); }
+  DepthGuard(const DepthGuard&) = delete;
+  DepthGuard& operator=(const DepthGuard&) = delete;
+  ~DepthGuard() { --(*depth); }
+};
+}  // namespace
 
 // Lean proof: lean/TinylambOpt/PredicateAndRelationalLowering.lean
 //   (partitioned_order_by_limit_band_pruning_sound)
@@ -583,11 +593,9 @@ StatusOr<std::optional<Relation>> TryExecutePartitionBandedOrderByLimit(
 StatusOr<std::optional<Relation>> TryExecuteLexicographicDimPrefixTopK(
     TransactionContext& context, const SelectStatement& statement,
     const CteMap& inherited_ctes, bool columnar_output) {
-  static const bool disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_LEX_DIM_PREFIX_TOPK") !=
-      nullptr;
   thread_local int lex_prefix_depth = 0;
-  if (disabled || lex_prefix_depth > 0) {
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_LEX_DIM_PREFIX_TOPK") ||
+      lex_prefix_depth > 0) {
     return std::optional<Relation>{};
   }
   if (!statement.WithQueries().empty() || !statement.UnionAll().empty() ||
@@ -1036,22 +1044,13 @@ StatusOr<std::optional<Relation>> TryExecuteLexicographicDimPrefixTopK(
   // prefix group selectivity is small enough relative to LIMIT that the first
   // group can saturate LIMIT without paying full scan + fallback overhead.
   const bool force_lex_prefix =
-      ::tinylamb::platform::GetEnv("TINYLAMB_FORCE_LEX_DIM_PREFIX_TOPK") !=
-      nullptr;
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_FORCE_LEX_DIM_PREFIX_TOPK");
   if (!force_lex_prefix &&
       (pk_groups.size() < 2 || entries.size() <= statement.Limit())) {
     return std::optional<Relation>{};
   }
 
-  struct LexDepthGuard {
-    int* depth;
-    explicit LexDepthGuard(int* d) : depth(d) { ++(*depth); }
-    LexDepthGuard(const LexDepthGuard&) = delete;
-    LexDepthGuard& operator=(const LexDepthGuard&) = delete;
-    LexDepthGuard(LexDepthGuard&&) = delete;
-    LexDepthGuard& operator=(LexDepthGuard&&) = delete;
-    ~LexDepthGuard() { --(*depth); }
-  } depth_guard(&lex_prefix_depth);
+  DepthGuard depth_guard(&lex_prefix_depth);
 
   const size_t want_rows = statement.Limit() + statement.Offset();
   // Try only the leading primary-key group once; if it yields < want_rows,
@@ -1163,19 +1162,17 @@ StatusOr<std::optional<Relation>> TryExecuteLexicographicDimPrefixTopK(
 StatusOr<std::optional<Relation>> TryExecuteRollupPartitionPrefixTopK(
     TransactionContext& context, const SelectStatement& statement,
     const CteMap& inherited_ctes, bool /*columnar_output*/) {
-  static const bool disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_ROLLUP_PREFIX_TOPK") !=
-      nullptr;
   thread_local int rollup_prefix_depth = 0;
   const bool debug_rp =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DEBUG_ROLLUP_PREFIX") != nullptr;
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DEBUG_ROLLUP_PREFIX");
   auto bail = [&](const char* tag) -> std::optional<Relation> {
     if (debug_rp) {
       (void)std::fprintf(stderr, "[rollup-prefix] bail=%s\n", tag);
     }
     return std::optional<Relation>{};
   };
-  if (disabled || rollup_prefix_depth > 0) {
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_ROLLUP_PREFIX_TOPK") ||
+      rollup_prefix_depth > 0) {
     return std::optional<Relation>{};
   }
   if (!statement.WithQueries().empty() || !statement.UnionAll().empty() ||
@@ -1640,11 +1637,23 @@ StatusOr<std::optional<Relation>> TryExecuteRollupPartitionPrefixTopK(
       }
     }
   };
+  Status timeout_status = Status::kSuccess;
+  size_t dim_steps = 0;
   RETURN_IF_FAIL(dim_rel.ForEachRow([&](const Row& row) {
+    if (timeout_status != Status::kSuccess) {
+      return;
+    }
+    if ((dim_steps++ & 4095U) == 0U) {
+      timeout_status = Transaction::CheckThreadStatementTimeout();
+      if (timeout_status != Status::kSuccess) {
+        return;
+      }
+    }
     if (row.Count() > 0) {
       observe_dim_val(row[0]);
     }
   }));
+  RETURN_IF_FAIL(timeout_status);
   if (too_many_distinct || distinct_vals.size() < 2) {
     return bail("distinct");
   }
@@ -1671,15 +1680,9 @@ StatusOr<std::optional<Relation>> TryExecuteRollupPartitionPrefixTopK(
   };
   std::vector<Band> bands;
   bands.reserve(distinct_vals.size() + 1);
-  if (need_null_band && nulls_first) {
-    bands.push_back(Band{.is_null = true, .val = Value()});
-  }
-  for (Value& v : distinct_vals) {
-    bands.push_back(Band{.is_null = false, .val = std::move(v)});
-  }
-  if (need_null_band && !nulls_first) {
-    bands.push_back(Band{.is_null = true, .val = Value()});
-  }
+  if (need_null_band && nulls_first) bands.push_back(Band{true, Value()});
+  for (Value& v : distinct_vals) bands.push_back(Band{false, std::move(v)});
+  if (need_null_band && !nulls_first) bands.push_back(Band{true, Value()});
 
   const size_t want_rows = has_prefix_limit
                                ? (statement.Limit() + statement.Offset())
@@ -1691,20 +1694,12 @@ StatusOr<std::optional<Relation>> TryExecuteRollupPartitionPrefixTopK(
                        bands.size(), want_rows, one_hop ? 1 : 0,
                        keyed_branches.size(), grand_total_branches.size());
   }
-  ++rollup_prefix_depth;
-  struct DepthReset {
-    int* p{nullptr};
-    explicit DepthReset(int* ptr) : p(ptr) {}
-    DepthReset(const DepthReset&) = delete;
-    DepthReset& operator=(const DepthReset&) = delete;
-    DepthReset(DepthReset&&) = delete;
-    DepthReset& operator=(DepthReset&&) = delete;
-    ~DepthReset() { --(*p); }
-  } reset(&rollup_prefix_depth);
+  DepthGuard reset(&rollup_prefix_depth);
 
   Relation combined(context.execution_runtime());
   bool have_schema = false;
   for (const Band& band : bands) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     if (combined.rows.size() >= want_rows) {
       break;
     }

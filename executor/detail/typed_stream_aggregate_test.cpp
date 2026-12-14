@@ -27,6 +27,7 @@
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/typed_stream_aggregate_internal.hpp"
+#include "executor/query_memory.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/case_expression.hpp"
@@ -4044,6 +4045,128 @@ TEST(TypedStreamAggregateTest, HugeOffsetWithSmallLimitDoesNotWrapUnsigned) {
 
   ASSERT_EQ(status, Status::kSuccess);
   EXPECT_TRUE(rows.empty());
+  db->DeleteAll();
+}
+
+TEST(TypedStreamAggregateTest,
+     CompactColDictPreservesCaseSensitiveAndJsonDistinctness) {
+  const std::vector<Row> cs_rows{
+      Row({Value("Alpha")}),
+      Row({Value("alpha")}),
+      Row({Value("Alpha")}),
+  };
+  relational_detail::CompactColDict cs_dict;
+
+  const uint32_t c0 = cs_dict.FindOrInsertCell(cs_rows, 0, 0, cs_rows[0][0]);
+  const uint32_t c1 = cs_dict.FindOrInsertCell(cs_rows, 1, 0, cs_rows[1][0]);
+  const uint32_t c2 = cs_dict.FindOrInsertCell(cs_rows, 2, 0, cs_rows[2][0]);
+
+  EXPECT_EQ(c0, 0U);
+  EXPECT_EQ(c1, 1U);
+  EXPECT_EQ(c2, 0U);
+  EXPECT_FALSE(cs_dict.saw_ci);
+
+  const std::vector<Row> mixed_rows{
+      Row({Value("Alpha")}),
+      Row({Value("alpha")}),
+      Row({Value("ALPHA").WithCollation(2)}),
+  };
+  relational_detail::CompactColDict mixed_dict;
+
+  const uint32_t m0 =
+      mixed_dict.FindOrInsertCell(mixed_rows, 0, 0, mixed_rows[0][0]);
+  const uint32_t m1 =
+      mixed_dict.FindOrInsertCell(mixed_rows, 1, 0, mixed_rows[1][0]);
+  const uint32_t m2 =
+      mixed_dict.FindOrInsertCell(mixed_rows, 2, 0, mixed_rows[2][0]);
+
+  EXPECT_EQ(m0, 0U);
+  EXPECT_EQ(m1, 1U);
+  EXPECT_EQ(m2, 0U);
+  EXPECT_TRUE(mixed_dict.saw_ci);
+
+  const std::vector<Row> json_rows{
+      Row({Value("{\"k\":\"Val\"}").WithJson()}),
+      Row({Value("{\"k\":\"val\"}").WithCollation(2)}),
+  };
+  relational_detail::CompactColDict json_dict;
+
+  const uint32_t j0 =
+      json_dict.FindOrInsertCell(json_rows, 0, 0, json_rows[0][0]);
+  const uint32_t j1 =
+      json_dict.FindOrInsertCell(json_rows, 1, 0, json_rows[1][0]);
+
+  EXPECT_EQ(j0, 0U);
+  EXPECT_EQ(j1, 1U);
+}
+
+TEST(TypedStreamAggregateTest,
+     DirectBoundedIntFastTracksInfAndRespectsTightBudget) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "execute_query unavailable";
+  }
+  const std::string prefix = "tsagg_binf_" + RandomString();
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  const Schema schema("t_binf", {Column("k", ValueType::kInt64),
+                                 Column("d", ValueType::kDouble)});
+  const double inf = std::numeric_limits<double>::infinity();
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_EQ(db->CreateTable(ctx, schema).GetStatus(), Status::kSuccess);
+    Table table = db->GetTable(ctx, "t_binf").MoveValue();
+    for (int64_t i = 0; i < 512; ++i) {
+      const int64_t k = i % 8;
+      const double d = (k == 3 && i == 11) ? inf : static_cast<double>(i % 7);
+      ASSERT_TRUE(table.Insert(ctx.txn_, Row({Value(k), Value(d)})).HasValue());
+    }
+    ASSERT_EQ(ctx.txn_.PreCommit(), Status::kSuccess);
+  }
+
+  SqlEngine engine(*db);
+  TransactionContext ctx = db->BeginReadOnlyContext();
+  const std::atomic<size_t> one_active{1};
+  ScopedQueryParallelismBudget multi_worker(&one_active, 4);
+  Status status = Status::kSuccess;
+  const std::vector<Row> fast_rows = RunGroupedQuery(
+      &engine, &ctx,
+      "SELECT k, COUNT(*), SUM(d), AVG(d) FROM t_binf GROUP BY k ORDER BY k",
+      &status);
+  ASSERT_EQ(status, Status::kSuccess);
+
+  ScopedEnvVar disable_typed("TINYLAMB_DISABLE_TYPED_AGG", "1");
+  const std::vector<Row> canon_rows = RunGroupedQuery(
+      &engine, &ctx,
+      "SELECT k, COUNT(*), SUM(d), AVG(d) FROM t_binf GROUP BY k ORDER BY k",
+      &status);
+  disable_typed.Set(nullptr);
+  ASSERT_EQ(status, Status::kSuccess);
+
+  ASSERT_EQ(fast_rows.size(), 8U);
+  ASSERT_EQ(canon_rows.size(), 8U);
+  for (size_t i = 0; i < 8U; ++i) {
+    EXPECT_EQ(fast_rows[i][0], canon_rows[i][0]);
+    EXPECT_EQ(fast_rows[i][1], canon_rows[i][1]);
+    if (i == 3U) {
+      EXPECT_TRUE(std::isinf(fast_rows[i][2].value.double_value));
+      EXPECT_TRUE(std::isinf(fast_rows[i][3].value.double_value));
+    } else {
+      EXPECT_NEAR(fast_rows[i][2].value.double_value,
+                  canon_rows[i][2].value.double_value, 1e-9);
+      EXPECT_NEAR(fast_rows[i][3].value.double_value,
+                  canon_rows[i][3].value.double_value, 1e-9);
+    }
+  }
+
+  struct BudgetResetGuard {
+    ~BudgetResetGuard() { QueryMemoryBudget::Global().ResetForTest(0); }
+  } budget_guard;
+  QueryMemoryBudget::Global().ResetForTest(128);
+  const std::vector<Row> tight_rows = RunGroupedQuery(
+      &engine, &ctx, "SELECT k, SUM(d) FROM t_binf GROUP BY k ORDER BY k",
+      &status);
+  EXPECT_TRUE(status == Status::kSuccess ||
+              status == Status::kMemoryLimitExceeded);
+  (void)tight_rows;
   db->DeleteAll();
 }
 

@@ -16,6 +16,7 @@
 //     file chosen from one call's key would cut another call's partition.
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -34,6 +35,7 @@
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/detail/window_eval.hpp"
+#include "executor/query_memory.hpp"
 #include "executor/values.hpp"
 #include "executor/window.hpp"
 #include "expression/expression.hpp"
@@ -1103,6 +1105,97 @@ TEST_F(WindowSpillTest,
   }
   budget.ResetTestKnobs();
   EXPECT_TRUE(saw_injected_failure);
+}
+
+TEST_F(WindowSpillTest, ApplyWindowsStreamsSpilledInputByPartitionBuckets) {
+  auto& budget = ProcessMemoryBudget::Global();
+  struct Guard {
+    ProcessMemoryBudget& proc_budget;
+    ~Guard() {
+      proc_budget.ResetTestKnobs();
+      QueryMemoryBudget::Global().ResetForTest(0);
+    }
+  } guard{budget};
+
+  const Schema schema(
+      "apply_spill",
+      {Column("p", ValueType::kInt64), Column("k", ValueType::kInt64),
+       Column("v", ValueType::kInt64), Column("pad", ValueType::kVarChar)});
+  auto sum_win = SumByGroup();
+  sum_win->args = {ColumnValueExp("v")};
+  sum_win->partition_by = {ColumnValueExp("p")};
+  auto rn_win = RowNumberByGroup();
+  rn_win->partition_by = {ColumnValueExp("p")};
+  const SelectStatement stmt({{"p", ColumnValueExp("p")},
+                              {"k", ColumnValueExp("k")},
+                              {"s", sum_win},
+                              {"rn", rn_win}},
+                             {}, Expression(), {});
+
+  const std::string pad(512, 'z');
+  const auto build_input = [&](bool spill) {
+    relational_detail::Relation rel(context_->execution_runtime());
+    rel.schema = schema;
+    for (int64_t i = 0; i < 96; ++i) {
+      rel.AddRow(
+          Row({Value(i % 8), Value(i), Value(i + 1), Value(std::string(pad))}));
+    }
+    if (spill) {
+      rel.EnsureSpill();
+    }
+    EXPECT_EQ(rel.FinishSpill(), Status::kSuccess);
+    EXPECT_EQ(rel.HasSpill(), spill);
+    return rel;
+  };
+
+  auto collect_sorted = [](relational_detail::Relation& rel) {
+    std::vector<Row> rows;
+    EXPECT_EQ(rel.ForEachRow([&](const Row& r) { rows.push_back(r); }),
+              Status::kSuccess);
+    std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+      return a[1].value.int_value < b[1].value.int_value;
+    });
+    return rows;
+  };
+
+  budget.ResetTestKnobs();
+  relational_detail::Relation mem_in = build_input(false);
+  auto expected_or = relational_detail::ApplyWindows(
+      *context_, stmt, std::move(mem_in), nullptr, {});
+  ASSERT_TRUE(expected_or.HasValue()) << expected_or.GetStatus().GetMessage();
+  const std::vector<Row> expected = collect_sorted(expected_or.Value().input);
+
+  budget.SetTestOpMemoryBytes(size_t{32} << 10);
+  budget.SetTestAlwaysSpill(true);
+  relational_detail::Relation spill_in = build_input(true);
+  auto actual_or = relational_detail::ApplyWindows(
+      *context_, stmt, std::move(spill_in), nullptr, {});
+  ASSERT_TRUE(actual_or.HasValue()) << actual_or.GetStatus().GetMessage();
+  const std::vector<Row> actual = collect_sorted(actual_or.Value().input);
+
+  ASSERT_EQ(actual.size(), expected.size());
+  for (size_t i = 0; i < expected.size(); ++i) {
+    EXPECT_EQ(actual[i][0], expected[i][0]);
+    EXPECT_EQ(actual[i][1], expected[i][1]);
+    EXPECT_EQ(actual[i][4], expected[i][4]);
+    EXPECT_EQ(actual[i][5], expected[i][5]);
+  }
+
+  relational_detail::Relation tight_in = build_input(true);
+  QueryMemoryBudget::Global().ResetForTest(512);
+  auto tight_or = relational_detail::ApplyWindows(
+      *context_, stmt, std::move(tight_in), nullptr, {});
+
+  ASSERT_TRUE(tight_or.HasValue()) << tight_or.GetStatus().GetMessage();
+  EXPECT_TRUE(tight_or.Value().input.HasSpill());
+  const std::vector<Row> tight_rows = collect_sorted(tight_or.Value().input);
+  ASSERT_EQ(tight_rows.size(), expected.size());
+  for (size_t i = 0; i < expected.size(); ++i) {
+    EXPECT_EQ(tight_rows[i][0], expected[i][0]);
+    EXPECT_EQ(tight_rows[i][1], expected[i][1]);
+    EXPECT_EQ(tight_rows[i][4], expected[i][4]);
+    EXPECT_EQ(tight_rows[i][5], expected[i][5]);
+  }
 }
 
 }  // namespace tinylamb

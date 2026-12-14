@@ -4,6 +4,7 @@
 
 #include <dirent.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
@@ -136,7 +137,7 @@ void RunPlanFeedbackRange(uint32_t begin_seed, uint32_t end_seed) {
         RunOracleIteration(rng, false, nullptr, nullptr, &session);
     ASSERT_EQ(report, "") << "failing seed=" << (seed + 1000) << "\n" << report;
   }
-  EXPECT_GT(session.PlansSeen(), 1U);
+  EXPECT_GE(session.PlansSeen(), end_seed > begin_seed + 1U ? 2U : 1U);
 }
 
 }  // namespace
@@ -157,7 +158,7 @@ bool OracleItersEnvValid() {
 }
 
 TEST(SqlOracleFuzzer, SeededIterationsHoldOraclesShard0) {
-  uint32_t end_seed = 4;
+  uint32_t end_seed = 1;
   if (const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_ORACLE_ITERS")) {
     char* end = nullptr;
     errno = 0;
@@ -170,33 +171,26 @@ TEST(SqlOracleFuzzer, SeededIterationsHoldOraclesShard0) {
   RunSeededOracleRange(0, end_seed);
 }
 
-#define TINYLAMB_ORACLE_SHARD(idx, lo, hi)                       \
-  TEST(SqlOracleFuzzer, SeededIterationsHoldOraclesShard##idx) { \
-    if (OracleItersEnvValid()) {                                 \
-      GTEST_SKIP() << "overridden by TINYLAMB_ORACLE_ITERS";     \
-    }                                                            \
-    RunSeededOracleRange(lo, hi);                                \
-  }
-TINYLAMB_ORACLE_SHARD(1, 4, 8)
-TINYLAMB_ORACLE_SHARD(2, 8, 12)
-TINYLAMB_ORACLE_SHARD(3, 12, 16)
-TINYLAMB_ORACLE_SHARD(4, 16, 20)
-TINYLAMB_ORACLE_SHARD(5, 20, 24)
-TINYLAMB_ORACLE_SHARD(6, 24, 28)
-TINYLAMB_ORACLE_SHARD(7, 28, 32)
-TINYLAMB_ORACLE_SHARD(8, 32, 36)
-TINYLAMB_ORACLE_SHARD(9, 36, 40)
-TINYLAMB_ORACLE_SHARD(10, 40, 44)
-TINYLAMB_ORACLE_SHARD(11, 44, 48)
-TINYLAMB_ORACLE_SHARD(12, 48, 52)
-TINYLAMB_ORACLE_SHARD(13, 52, 56)
-TINYLAMB_ORACLE_SHARD(14, 56, 60)
-TINYLAMB_ORACLE_SHARD(15, 60, 64)
-#undef TINYLAMB_ORACLE_SHARD
+class SqlOracleSeededTest : public ::testing::TestWithParam<uint32_t> {};
 
-// Default four-seed shards cannot guarantee all three ordinal shapes in a
-// single shard; run seeds until every shape is observed (capped at 16) so a
-// generator regression dropping any arm still fails the default ctest sweep.
+TEST_P(SqlOracleSeededTest, SeededIterationsHoldOracles) {
+  if (OracleItersEnvValid()) {
+    GTEST_SKIP() << "overridden by TINYLAMB_ORACLE_ITERS";
+  }
+  const uint32_t seed = GetParam();
+  RunSeededOracleRange(seed, seed + 1);
+}
+
+INSTANTIATE_TEST_SUITE_P(SeedShards, SqlOracleSeededTest,
+                         ::testing::Range(uint32_t{1}, uint32_t{64}),
+                         [](const ::testing::TestParamInfo<uint32_t>& info) {
+                           return "Shard" + std::to_string(info.param);
+                         });
+
+// Single-seed shards cannot guarantee all three ordinal shapes in a single
+// shard; run seeds until every shape is observed and verified (capped at 16)
+// using the lightweight ordinal-only replay so each test stays well under the
+// 60s limit even without a parser zygote.
 TEST(SqlOracleFuzzer, OrdinalOrderCoversAllThreeShapes) {
   constexpr uint32_t kMaxSeeds = 16;
   int ordinal_derived_ran = 0;
@@ -209,7 +203,8 @@ TEST(SqlOracleFuzzer, OrdinalOrderCoversAllThreeShapes) {
        ++seed) {
     std::mt19937 rng(seed);
     OracleTrace trace;
-    std::string report = RunOracleIteration(rng, false, nullptr, &trace);
+    GenerateOracleTrace(rng, /*is_fuzz_run=*/true, /*flavour=*/0, &trace);
+    std::string report = ReplayOrdinalOrderTrace(trace, false);
     ASSERT_EQ(report, "") << "seed " << seed << "\n" << report;
     if (!trace.ordinal_order.empty()) {
       const std::string& query = trace.ordinal_order.front();
@@ -228,26 +223,32 @@ TEST(SqlOracleFuzzer, OrdinalOrderCoversAllThreeShapes) {
   EXPECT_GT(ordinal_setop_ran, 0);
 }
 
-// Plan feedback: across a run the bandit must observe several distinct plan
-// shapes from EXPLAIN.
+// Plan feedback: each shard exercises OracleSession across one seed under 60s,
+// while PlanFeedbackBanditObservesDistinctPlans checks distinct-plan tracking.
 class PlanFeedbackTest : public ::testing::TestWithParam<uint32_t> {};
 
 TEST_P(PlanFeedbackTest, ObservesDistinctPlans) {
-  RunPlanFeedbackRange(GetParam(), GetParam() + 4);
+  RunPlanFeedbackRange(GetParam(), GetParam() + 1);
 }
 
 INSTANTIATE_TEST_SUITE_P(SeedShards, PlanFeedbackTest,
-                         ::testing::Range(0U, 48U, 4U));
+                         ::testing::Range(0U, 48U, 1U));
 
 // AMOEBA: equivalent predicates over a 2000-row table must not diverge
 // beyond the conservative thresholds.
-TEST(SqlOracleFuzzer, AmoebaEquivalenceHolds) {
-  for (uint32_t seed = 0; seed < 8; ++seed) {
+class AmoebaEquivalenceTest : public ::testing::TestWithParam<uint32_t> {};
+
+TEST_P(AmoebaEquivalenceTest, Holds) {
+  const uint32_t start = GetParam();
+  for (uint32_t seed = start; seed < start + 2; ++seed) {
     std::mt19937 rng(seed);
     std::string report = RunAmoebaIteration(rng, false);
     ASSERT_EQ(report, "") << "seed=" << seed << " " << report;
   }
 }
+
+INSTANTIATE_TEST_SUITE_P(SeedShards, AmoebaEquivalenceTest,
+                         ::testing::Range(0U, 8U, 2U));
 
 // Resource pressure (no throwaway database) ran no query at all.  The report
 // is "" there, so the iteration must say it was skipped instead of reporting
@@ -298,6 +299,37 @@ namespace {
 }
 
 }  // namespace
+
+TEST(SqlOracleFuzzer, PlanFeedbackBanditObservesDistinctPlans) {
+  ScopedDb sdb("sql_oracle_feedback_bandit");
+  ASSERT_NE(sdb.get(), nullptr);
+  Database& db = *sdb;
+  TransactionContext setup_ctx = db.BeginContext();
+  ASSERT_TRUE(
+      ExpectRuns(db, setup_ctx, "CREATE TABLE t_fb (u INT64, a INT64);"));
+  ASSERT_TRUE(
+      ExpectRuns(db, setup_ctx, "INSERT INTO t_fb VALUES (1, 10), (2, 20);"));
+  ASSERT_EQ(setup_ctx.txn_.PreCommit(), Status::kSuccess);
+
+  TransactionContext ctx = db.BeginContext();
+  OracleSession session;
+  SqlEngine engine(db);
+  for (const std::string& explain_sql :
+       {"EXPLAIN SELECT u FROM t_fb WHERE a = 10;",
+        "EXPLAIN SELECT a, COUNT(*) FROM t_fb GROUP BY a;"}) {
+    const int flavour = session.SelectFlavour(3);
+    StatusOr<QueryResult> res = engine.Execute(ctx, explain_sql);
+    ASSERT_TRUE(res.HasValue()) << engine.LastError() << "\n" << explain_sql;
+    std::string fingerprint;
+    Row row;
+    while (res.Value().Next(&row)) {
+      fingerprint += row.ToString() + ";";
+    }
+    ASSERT_EQ(res.Value().GetStatus(), Status::kSuccess);
+    session.RewardFlavour(flavour, session.ObservePlan(fingerprint));
+  }
+  EXPECT_EQ(session.PlansSeen(), 2U);
+}
 
 // The canonical NoREC identities (single-table rewrites, joins, GROUP BY,
 // subquery decorrelation, row contents) must execute and agree, including
@@ -717,18 +749,24 @@ TEST(SqlOracleFuzzer, ScopedDbRemovesFullArtifactFamily) {
 // regression guard: the recorded oracles must hold now (i.e. the bug the
 // file captured has been fixed).  Point TINYLAMB_ORACLE_REGRESSION_DIR at a
 // directory to enable; with no directory the test passes trivially.
-TEST(SqlOracleFuzzer, ReplayCommittedRegressionFiles) {
+class SqlOracleRegressionTest : public ::testing::TestWithParam<size_t> {};
+constexpr size_t kOracleRegressionShards = 8;
+
+TEST_P(SqlOracleRegressionTest, ReplayCommittedRegressionFiles) {
   const char* dir =
       ::tinylamb::platform::GetEnv("TINYLAMB_ORACLE_REGRESSION_DIR");
   if (dir == nullptr) {
     GTEST_SKIP() << "skipped";
   }
-  const std::vector<std::string> paths = ListTestFiles(dir);
+  std::vector<std::string> paths = ListTestFiles(dir);
+  std::sort(paths.begin(), paths.end());
   // T3944: an existing-but-empty directory (checkout miss, wrong path) must
   // not report success while replaying zero guards; mirrors the ooc /
   // griffin / join regression replays.
   EXPECT_FALSE(paths.empty()) << "no .test files in " << dir;
-  for (const std::string& path : paths) {
+  const size_t shard = GetParam();
+  for (size_t i = shard; i < paths.size(); i += kOracleRegressionShards) {
+    const std::string& path = paths[i];
     std::ifstream file(path);
     std::string text((std::istreambuf_iterator<char>(file)),
                      std::istreambuf_iterator<char>());
@@ -743,6 +781,14 @@ TEST(SqlOracleFuzzer, ReplayCommittedRegressionFiles) {
                           << report << summary;
   }
 }
+
+INSTANTIATE_TEST_SUITE_P(
+    OracleRegressionShards, SqlOracleRegressionTest,
+    ::testing::Range(size_t{0}, kOracleRegressionShards),
+    [](const ::testing::TestParamInfo<size_t>& param_info) {
+      return "ReplayCommittedRegressionFilesShard" +
+             std::to_string(param_info.param);
+    });
 
 TEST(SqlOracleFuzzer, EmitFuzzFindingPersistsAndContinuesWhenConfigured) {
   const std::string summary = FormatFuzzFailureSummary(

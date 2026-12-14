@@ -13,6 +13,9 @@ class SortDistinctPlan final : public PlanBase {
  public:
   explicit SortDistinctPlan(Plan child);
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kSortDistinct;
+  }
   Executor EmitExecutor(TransactionContext& ctx) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override {
     return child_->ContainsParameterSlots();

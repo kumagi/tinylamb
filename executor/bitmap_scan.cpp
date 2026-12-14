@@ -14,6 +14,7 @@
 #include "expression/rewrite.hpp"
 #include "index/index_scan_iterator.hpp"
 #include "page/row_position.hpp"
+#include "transaction/transaction.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -43,10 +44,17 @@ BitmapIndexScan::BitmapIndexScan(
       index_read_guard_(index_read_guard) {}
 
 StatusOr<std::vector<RowPosition>> BitmapIndexScan::ScanPositions() const {
+  RETURN_IF_FAIL(txn_->CheckStatementTimeout());
+  RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   std::vector<RowPosition> positions;
   IndexScanIterator it(*table_, *index_, *txn_, begin_key_, end_key_, true,
                        false, index_read_guard_);
+  size_t steps = 0;
   for (; it.IsValid(); ++it) {
+    if ((steps++ & 255U) == 0) {
+      RETURN_IF_FAIL(txn_->CheckStatementTimeout());
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    }
     positions.push_back(it.Position());
   }
   // A sticky page/IO error makes IsValid() false just like a clean exhaustion.
@@ -83,7 +91,29 @@ size_t BitmapHeapScan::NextBatch(DataChunk* destination, size_t max_rows) {
   if (!ok() || max_rows == 0) {
     return 0;
   }
+  const auto check_timeout = [&]() -> bool {
+    if (const Status ts = txn_->CheckStatementTimeout();
+        ts != Status::kSuccess) {
+      FailWith(ts);
+      destination->Reset();
+      return false;
+    }
+    if (const Status ts = Transaction::CheckThreadStatementTimeout();
+        ts != Status::kSuccess) {
+      FailWith(ts);
+      destination->Reset();
+      return false;
+    }
+    return true;
+  };
+  if (!check_timeout()) {
+    return 0;
+  }
+  size_t steps = 0;
   while (destination->Size() < max_rows && offset_ < positions_.size()) {
+    if ((steps++ & 255U) == 0 && !check_timeout()) {
+      return 0;
+    }
     const RowPosition pos = positions_[offset_++];
     StatusOr<Row> row_or = table_->Read(*txn_, pos);
     if (row_or.GetStatus() == Status::kNotExists) {

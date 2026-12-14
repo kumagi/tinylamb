@@ -66,7 +66,10 @@ inline StatusOr<std::vector<Row>> TryRunSql(SqlEngine* engine,
 inline std::optional<std::string> DumpSql(SqlEngine* engine,
                                           TransactionContext* ctx,
                                           const std::string& sql) {
+  const bool prev_capture = engine->CapturePipelineExplain();
+  engine->SetCapturePipelineExplain(true);
   StatusOr<Executor> prepared = engine->Prepare(*ctx, sql);
+  engine->SetCapturePipelineExplain(prev_capture);
   if (!prepared.HasValue()) {
     return std::nullopt;
   }

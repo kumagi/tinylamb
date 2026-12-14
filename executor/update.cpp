@@ -19,6 +19,7 @@
 #include "common/constants.hpp"
 #include "common/memory_budget.hpp"
 #include "common/status_or.hpp"
+#include "common/string_util.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "table/table.hpp"
 #include "transaction/transaction.hpp"
@@ -159,6 +160,7 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
   // claimed twice within this statement) is a duplicate-key error, and NULL
   // participates like any other key value.
   std::unordered_map<std::string, int64_t> live_keys;
+  ProcessMemoryCharge pk_charge(MemoryPoolKind::kQuery);
   if (enforce_primary_key_ && !pending.Empty()) {
     const std::vector<slot_t> pk_projection = {0};
     auto it = target_->GetSchema().ColumnCount() > 0
@@ -176,7 +178,15 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
       if (current.values_.empty()) {
         continue;
       }
-      ++live_keys[UpdateKeyString(current[0])];
+      std::string key = UpdateKeyString(current[0]);
+      auto [hit, inserted] = live_keys.try_emplace(std::move(key), 0);
+      if (inserted && !pk_charge.TryAdd(hit->first.size() + 48)) {
+        live_keys.erase(hit);
+        return FailWith(
+            StatusError(StatusCode::kMemoryLimitExceeded,
+                        "query memory limit exceeded in UPDATE PK check"));
+      }
+      ++hit->second;
     }
     if (it.GetStatus() != Status::kSuccess) {
       return FailWith(it.GetStatus());
@@ -219,11 +229,16 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
         return Status::kSuccess;
       }
       const std::string new_key = UpdateKeyString(updated_row[0]);
-      if (!claimed.insert(new_key).second || live_keys.contains(new_key)) {
+      if (claimed.contains(new_key) || live_keys.contains(new_key)) {
         return StatusError(
             StatusCode::kDuplicates,
             "Modification resulted in duplicate primary key (" + new_key + ")");
       }
+      if (!pk_charge.TryAdd(new_key.size() + 40)) {
+        return StatusError(StatusCode::kMemoryLimitExceeded,
+                           "query memory limit exceeded in UPDATE PK check");
+      }
+      claimed.insert(new_key);
       return Status::kSuccess;
     });
     if (claim_st != Status::kSuccess) {
@@ -238,18 +253,6 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
   // referenced old key rejects the statement).
   std::vector<std::optional<ForeignKeyCounts>> fk_counts;
   if (!pending.Empty() && (!fk_checks_.empty() || !ref_checks_.empty())) {
-    const auto same_table_name = [](std::string_view a, std::string_view b) {
-      if (a.size() != b.size()) {
-        return false;
-      }
-      for (size_t i = 0; i < a.size(); ++i) {
-        if (std::tolower(static_cast<unsigned char>(a[i])) !=
-            std::tolower(static_cast<unsigned char>(b[i]))) {
-          return false;
-        }
-      }
-      return true;
-    };
     if (!fk_checks_.empty()) {
       fk_counts.resize(fk_checks_.size());
       const auto ensure_fk_counts = [&](size_t c) -> Status {
@@ -258,8 +261,8 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
         }
         const ForeignKeyCheck& check = fk_checks_[c];
         const bool self_ref = check.parent == target_ ||
-                              same_table_name(check.parent->GetSchema().Name(),
-                                              target_->GetSchema().Name());
+                              IdentifierEquals(check.parent->GetSchema().Name(),
+                                               target_->GetSchema().Name());
         StatusOr<ForeignKeyCounts> counts =
             self_ref ? BuildForeignKeyCounts(*check.parent, *txn_,
                                              check.parent_offset)
@@ -350,6 +353,7 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
         // and remove keys supplied by the post-images.
         std::unordered_set<std::string> supplied_keys;
         std::unordered_map<std::string, size_t> vacated_keys;
+        ProcessMemoryCharge fk_ref_charge(MemoryPoolKind::kQuery);
         size_t ref_scan_steps = 0;
         const Status scan_st = pending.ForEach(
             [&](const Row& updated_row, const RowPosition& pos) -> Status {
@@ -359,8 +363,16 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
               }
               if (check.parent_offset < updated_row.values_.size() &&
                   !updated_row[check.parent_offset].IsNull()) {
-                supplied_keys.insert(
-                    ForeignKeyString(updated_row[check.parent_offset]));
+                std::string skey =
+                    ForeignKeyString(updated_row[check.parent_offset]);
+                if (!supplied_keys.contains(skey)) {
+                  if (!fk_ref_charge.TryAdd(skey.size() + 40)) {
+                    return StatusError(
+                        StatusCode::kMemoryLimitExceeded,
+                        "query memory limit exceeded in UPDATE FK check");
+                  }
+                  supplied_keys.insert(std::move(skey));
+                }
               }
               Row scratch;
               StatusOr<const Row*> old =
@@ -378,7 +390,16 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
               if (new_key == old_key || old_key.IsNull()) {
                 return Status::kSuccess;
               }
-              ++vacated_keys[ForeignKeyString(old_key)];
+              std::string vkey = ForeignKeyString(old_key);
+              auto [vit, inserted] =
+                  vacated_keys.try_emplace(std::move(vkey), 0);
+              if (inserted && !fk_ref_charge.TryAdd(vit->first.size() + 48)) {
+                vacated_keys.erase(vit);
+                return StatusError(
+                    StatusCode::kMemoryLimitExceeded,
+                    "query memory limit exceeded in UPDATE FK check");
+              }
+              ++vit->second;
               return Status::kSuccess;
             });
         if (scan_st != Status::kSuccess) {
@@ -470,22 +491,9 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
                   // Self-referencing edge only: compare normalized schema names
                   // rather than Table* pointer identity so cached-plan replay
                   // recognizes self-referencing FK edges.
-                  const auto is_same_table_name = [](std::string_view a,
-                                                     std::string_view b) {
-                    if (a.size() != b.size()) {
-                      return false;
-                    }
-                    for (size_t i = 0; i < a.size(); ++i) {
-                      if (std::tolower(static_cast<unsigned char>(a[i])) !=
-                          std::tolower(static_cast<unsigned char>(b[i]))) {
-                        return false;
-                      }
-                    }
-                    return true;
-                  };
                   if (check.child != target_ &&
-                      !is_same_table_name(check.child->GetSchema().Name(),
-                                          target_->GetSchema().Name())) {
+                      !IdentifierEquals(check.child->GetSchema().Name(),
+                                        target_->GetSchema().Name())) {
                     return Status::kSuccess;
                   }
                   return pending.ForEach(
@@ -503,22 +511,9 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
                   " violates foreign key constraint (referenced by " +
                   std::string(check.child->GetSchema().Name()) + ")"));
         }
-        const auto matches_table_name = [](std::string_view a,
-                                           std::string_view b) {
-          if (a.size() != b.size()) {
-            return false;
-          }
-          for (size_t i = 0; i < a.size(); ++i) {
-            if (std::tolower(static_cast<unsigned char>(a[i])) !=
-                std::tolower(static_cast<unsigned char>(b[i]))) {
-              return false;
-            }
-          }
-          return true;
-        };
         if (check.child == target_ ||
-            matches_table_name(check.child->GetSchema().Name(),
-                               target_->GetSchema().Name())) {
+            IdentifierEquals(check.child->GetSchema().Name(),
+                             target_->GetSchema().Name())) {
           // The probe skipped this statement's own rows (pre-images); a
           // rewritten row whose post-image still references a vacated key
           // is a violation the scan cannot see.

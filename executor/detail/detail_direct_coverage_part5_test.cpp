@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <format>
@@ -5195,6 +5196,281 @@ TEST(ExecutorDetailDirectPart5Test,
       FAIL();
     }
     EXPECT_GE(j2_opt->TotalRows(), 15U);
+  }
+
+  ASSERT_SUCCESS(ro.PreCommit());
+}
+
+TEST(ExecutorDetailDirectPart5Test,
+     MediumMultiPartitionWindowPathsAreBitDeterministicAcrossThreads) {
+  using relational_detail::ApplyWindows;
+  using relational_detail::ChunkStringArena;
+  using relational_detail::ColumnarChunk;
+  using relational_detail::ColumnarColumn;
+  using relational_detail::ColumnarTable;
+  using relational_detail::ComputeOneWindow;
+  using relational_detail::ComputeWindowColumns;
+  using relational_detail::CteMap;
+  using relational_detail::ExtendColumnarRelationWithWindows;
+  using relational_detail::Relation;
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p5_winbit_" + RandomString()));
+  TransactionContext ro = db->BeginReadOnlyContext();
+  const Schema schema(
+      "wbit",
+      {Column("p0", ValueType::kInt64), Column("s0", ValueType::kVarChar),
+       Column("s1", ValueType::kVarChar), Column("o0", ValueType::kInt64),
+       Column("o1", ValueType::kInt64), Column("dv", ValueType::kDouble)});
+
+  auto make_rows = [&](size_t count) {
+    std::vector<Row> rows;
+    rows.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+      const double dv = (i % 29 == 0)
+                            ? 0.0
+                            : (1.0e6 + static_cast<double>(i % 97) * 0.1 +
+                               static_cast<double>(i % 13) * 1.0e-5);
+      rows.emplace_back(std::vector<Value>{
+          Value(static_cast<int64_t>(i % 41)),
+          Value("cat_" + std::to_string(i % 11)),
+          Value("sub_" + std::to_string(i % 7)),
+          Value(static_cast<int64_t>((i * 17) % 53)),
+          Value(static_cast<int64_t>((i * 31) % 19)),
+          (i % 29 == 0) ? Value() : Value(dv),
+      });
+    }
+    return rows;
+  };
+
+  auto make_columnar_rel = [&](size_t chunks, size_t per_chunk) {
+    auto tbl = std::make_shared<ColumnarTable>();
+    for (size_t ch_idx = 0; ch_idx < chunks; ++ch_idx) {
+      ColumnarChunk ch;
+      ch.rows = per_chunk;
+      ch.columns.resize(6);
+      ch.columns[0].Init(ValueType::kInt64, false, false, per_chunk);
+      ch.columns[1].Init(ValueType::kVarChar, false, false, per_chunk);
+      ch.columns[2].Init(ValueType::kVarChar, false, false, per_chunk);
+      ch.columns[3].Init(ValueType::kInt64, false, false, per_chunk);
+      ch.columns[4].Init(ValueType::kInt64, false, false, per_chunk);
+      ch.columns[5].Init(ValueType::kDouble, false, true, per_chunk);
+      ch.columns[5].has_null = true;
+      ChunkStringArena* arena = ch.EnsureArena();
+      for (size_t r = 0; r < per_chunk; ++r) {
+        const size_t i = (ch_idx * per_chunk) + r;
+        ch.columns[0].ints.push_back(static_cast<int64_t>(i % 41));
+        ch.columns[1].strings.push_back(
+            arena->Store("cat_" + std::to_string(i % 11)));
+        ch.columns[2].strings.push_back(
+            arena->Store("sub_" + std::to_string(i % 7)));
+        ch.columns[3].ints.push_back(static_cast<int64_t>((i * 17) % 53));
+        ch.columns[4].ints.push_back(static_cast<int64_t>((i * 31) % 19));
+        const bool is_null = (i % 29 == 0);
+        ch.columns[5].nulls.push_back(is_null ? 1U : 0U);
+        ch.columns[5].doubles.push_back(
+            is_null ? 0.0
+                    : (1.0e6 + static_cast<double>(i % 97) * 0.1 +
+                       static_cast<double>(i % 13) * 1.0e-5));
+      }
+      tbl->AppendChunk(std::move(ch));
+    }
+    Relation rel(ro.execution_runtime());
+    rel.schema = schema;
+    rel.SetColumnarTable(std::move(tbl), true);
+    return rel;
+  };
+
+  auto extract_win_nodes = [](const SelectStatement& stmt) {
+    std::vector<std::shared_ptr<WindowFunctionCallExpression>> owned;
+    std::vector<const WindowFunctionCallExpression*> ptrs;
+    std::vector<std::string> names;
+    for (size_t i = 0; i < stmt.SelectList().size(); ++i) {
+      const auto& expr = stmt.SelectList()[i].expression;
+      if (expr && expr->Type() == TypeTag::kWindowFunctionExp) {
+        owned.push_back(
+            std::static_pointer_cast<WindowFunctionCallExpression>(expr));
+        ptrs.push_back(owned.back().get());
+        names.push_back("$win" + std::to_string(i));
+      }
+    }
+    return std::tuple{std::move(owned), std::move(ptrs), std::move(names)};
+  };
+
+  auto expect_values_bit_equal = [](const Value& a, const Value& b,
+                                    std::string_view label, size_t idx) {
+    ASSERT_EQ(a.type, b.type) << label << " idx=" << idx;
+    ASSERT_EQ(a.IsNull(), b.IsNull()) << label << " idx=" << idx;
+    if (!a.IsNull() && a.type == ValueType::kDouble) {
+      EXPECT_EQ(std::bit_cast<uint64_t>(a.value.double_value),
+                std::bit_cast<uint64_t>(b.value.double_value))
+          << label << " idx=" << idx;
+    } else {
+      EXPECT_EQ(a, b) << label << " idx=" << idx;
+    }
+  };
+
+  const auto coeval_stmt = ParseSelectStmt(
+      "SELECT "
+      "ROW_NUMBER() OVER (PARTITION BY p0 ORDER BY o0), "
+      "RANK() OVER (PARTITION BY p0 ORDER BY o0), "
+      "SUM(dv) OVER (PARTITION BY p0 ORDER BY o0 "
+      "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), "
+      "AVG(dv) OVER (PARTITION BY p0), "
+      "MAX(dv) OVER (PARTITION BY p0 ORDER BY o0) "
+      "FROM wbit");
+  const auto [coeval_owned, coeval_ptrs, coeval_names] =
+      extract_win_nodes(*coeval_stmt);
+
+  const auto apply_stmt = ParseSelectStmt(
+      "SELECT "
+      "SUM(dv) OVER (PARTITION BY p0 ORDER BY o0, o1 "
+      "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), "
+      "AVG(dv) OVER (PARTITION BY p0 ORDER BY o0, o1) "
+      "FROM wbit");
+
+  const auto flat_col_stmt = ParseSelectStmt(
+      "SELECT "
+      "SUM(dv) OVER (PARTITION BY p0 ORDER BY o0 "
+      "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), "
+      "AVG(dv) OVER (PARTITION BY p0 ORDER BY o0), "
+      "RANK() OVER (PARTITION BY p0 ORDER BY o0) "
+      "FROM wbit");
+  const auto [flat_owned, flat_ptrs, flat_names] =
+      extract_win_nodes(*flat_col_stmt);
+
+  const auto multikey_stmt = ParseSelectStmt(
+      "SELECT "
+      "AVG(dv) OVER (PARTITION BY s0, s1, p0), "
+      "RANK() OVER (PARTITION BY s0, s1 ORDER BY o0, o1), "
+      "SUM(dv) OVER (PARTITION BY s0, s1 ORDER BY o0, o1 "
+      "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) "
+      "FROM wbit");
+  const auto [mk_owned, mk_ptrs, mk_names] = extract_win_nodes(*multikey_stmt);
+
+  const auto gen_col_stmt = ParseSelectStmt(
+      "SELECT "
+      "SUM(dv) OVER (PARTITION BY p0 ORDER BY o0 + 1 "
+      "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), "
+      "AVG(dv) OVER (PARTITION BY p0 ORDER BY o0 + 1) "
+      "FROM wbit");
+  const auto [gen_owned, gen_ptrs, gen_names] =
+      extract_win_nodes(*gen_col_stmt);
+
+  auto run_bundle = [&](const char* max_threads, size_t row_count,
+                        size_t col_chunks, size_t col_per_chunk) {
+    const ScopedEnvVar threads_guard("TINYLAMB_MAX_THREADS", max_threads);
+    const CteMap empty_ctes;
+
+    std::vector<Row> rows_one = make_rows(row_count);
+    std::vector<Value> one_out;
+    EXPECT_EQ(ComputeOneWindow(ro, *coeval_ptrs[2], rows_one, schema, nullptr,
+                               empty_ctes, &one_out),
+              Status::kSuccess);
+
+    std::vector<Row> rows_coeval = make_rows(row_count);
+    std::vector<std::vector<Value>> coeval_out;
+    EXPECT_EQ(ComputeWindowColumns(ro, coeval_ptrs, rows_coeval, schema,
+                                   nullptr, empty_ctes, &coeval_out, true),
+              Status::kSuccess);
+
+    Relation row_rel(ro.execution_runtime());
+    row_rel.schema = schema;
+    row_rel.rows = make_rows(row_count);
+    auto apply_or =
+        ApplyWindows(ro, *apply_stmt, std::move(row_rel), nullptr, empty_ctes);
+    EXPECT_TRUE(apply_or.HasValue()) << apply_or.GetStatus();
+    std::vector<Row> apply_rows;
+    if (apply_or.HasValue()) {
+      apply_rows = std::move(apply_or.Value().input.rows);
+    }
+
+    auto flat_or = ExtendColumnarRelationWithWindows(
+        ro, make_columnar_rel(col_chunks, col_per_chunk), flat_ptrs, flat_names,
+        nullptr, empty_ctes);
+    EXPECT_TRUE(flat_or.HasValue()) << flat_or.GetStatus();
+    std::vector<Row> flat_rows;
+    if (flat_or.HasValue()) {
+      EXPECT_EQ(flat_or.Value().EnsureRowsMaterializedChecked(),
+                Status::kSuccess);
+      flat_rows = std::move(flat_or.Value().rows);
+    }
+
+    auto mk_or = ExtendColumnarRelationWithWindows(
+        ro, make_columnar_rel(col_chunks, col_per_chunk), mk_ptrs, mk_names,
+        nullptr, empty_ctes);
+    EXPECT_TRUE(mk_or.HasValue()) << mk_or.GetStatus();
+    std::vector<Row> mk_rows;
+    if (mk_or.HasValue()) {
+      EXPECT_EQ(mk_or.Value().EnsureRowsMaterializedChecked(),
+                Status::kSuccess);
+      mk_rows = std::move(mk_or.Value().rows);
+    }
+
+    auto gen_or = ExtendColumnarRelationWithWindows(
+        ro, make_columnar_rel(col_chunks, col_per_chunk), gen_ptrs, gen_names,
+        nullptr, empty_ctes);
+    EXPECT_TRUE(gen_or.HasValue()) << gen_or.GetStatus();
+    std::vector<Row> gen_rows;
+    if (gen_or.HasValue()) {
+      EXPECT_EQ(gen_or.Value().EnsureRowsMaterializedChecked(),
+                Status::kSuccess);
+      gen_rows = std::move(gen_or.Value().rows);
+    }
+
+    return std::tuple{std::move(one_out),    std::move(coeval_out),
+                      std::move(apply_rows), std::move(flat_rows),
+                      std::move(mk_rows),    std::move(gen_rows)};
+  };
+
+  for (const auto& [rows_n, chunks, per_chunk] :
+       std::array<std::tuple<size_t, size_t, size_t>, 2>{
+           {{256, 2, 128}, {4200, 4, 1050}}}) {
+    const auto [one_1, coeval_1, apply_1, flat_1, mk_1, gen_1] =
+        run_bundle("1", rows_n, chunks, per_chunk);
+    const auto [one_8, coeval_8, apply_8, flat_8, mk_8, gen_8] =
+        run_bundle("8", rows_n, chunks, per_chunk);
+
+    ASSERT_EQ(one_1.size(), rows_n);
+    ASSERT_EQ(one_8.size(), rows_n);
+    ASSERT_EQ(coeval_1.size(), coeval_ptrs.size());
+    ASSERT_EQ(coeval_8.size(), coeval_ptrs.size());
+    ASSERT_EQ(apply_1.size(), rows_n);
+    ASSERT_EQ(apply_8.size(), rows_n);
+    ASSERT_EQ(flat_1.size(), rows_n);
+    ASSERT_EQ(flat_8.size(), rows_n);
+    ASSERT_EQ(mk_1.size(), rows_n);
+    ASSERT_EQ(mk_8.size(), rows_n);
+    ASSERT_EQ(gen_1.size(), rows_n);
+    ASSERT_EQ(gen_8.size(), rows_n);
+
+    for (size_t r = 0; r < rows_n; ++r) {
+      expect_values_bit_equal(one_1[r], one_8[r], "ComputeOneWindow", r);
+      for (size_t w = 0; w < coeval_ptrs.size(); ++w) {
+        expect_values_bit_equal(coeval_1[w][r], coeval_8[w][r],
+                                "ComputeWindowColumns", r);
+      }
+      ASSERT_EQ(apply_1[r].values_.size(), apply_8[r].values_.size());
+      for (size_t c = 0; c < apply_1[r].values_.size(); ++c) {
+        expect_values_bit_equal(apply_1[r].values_[c], apply_8[r].values_[c],
+                                "ApplyWindows", r);
+      }
+      ASSERT_EQ(flat_1[r].values_.size(), flat_8[r].values_.size());
+      for (size_t c = 0; c < flat_1[r].values_.size(); ++c) {
+        expect_values_bit_equal(flat_1[r].values_[c], flat_8[r].values_[c],
+                                "FlatColumnar", r);
+      }
+      ASSERT_EQ(mk_1[r].values_.size(), mk_8[r].values_.size());
+      for (size_t c = 0; c < mk_1[r].values_.size(); ++c) {
+        expect_values_bit_equal(mk_1[r].values_[c], mk_8[r].values_[c],
+                                "MultiKeyColumnar", r);
+      }
+      ASSERT_EQ(gen_1[r].values_.size(), gen_8[r].values_.size());
+      for (size_t c = 0; c < gen_1[r].values_.size(); ++c) {
+        expect_values_bit_equal(gen_1[r].values_[c], gen_8[r].values_[c],
+                                "GeneralColumnar", r);
+      }
+    }
   }
 
   ASSERT_SUCCESS(ro.PreCommit());

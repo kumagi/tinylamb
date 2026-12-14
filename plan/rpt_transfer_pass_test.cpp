@@ -31,12 +31,14 @@
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
 #include "plan/full_scan_plan.hpp"
+#include "plan/merge_join_plan.hpp"
 #include "plan/plan.hpp"
 #include "plan/product_plan.hpp"
 #include "plan/selection_plan.hpp"
 #include "query/sql_engine.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
+#include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/row.hpp"
@@ -72,7 +74,8 @@ class ScopedDisableRpt {  // NOLINT(cppcoreguidelines-special-member-functions)
   std::string prev_;
 };
 
-class ScopedDisableRptBackward {  // NOLINT(cppcoreguidelines-special-member-functions)
+class
+    ScopedDisableRptBackward {  // NOLINT(cppcoreguidelines-special-member-functions)
  public:
   ScopedDisableRptBackward() {
     const char* prev =
@@ -442,9 +445,9 @@ TEST_F(RptTransferPassTest,
       std::make_shared<FullScanPlan>(*d1_, MakeStats(d1_->GetSchema(), 5000));
   Plan d2_scan =
       std::make_shared<FullScanPlan>(*d2_, MakeStats(d2_->GetSchema(), 500));
-  Expression flag_eq = BinaryExpressionExp(
-      ColumnValueExp("flag"), BinaryOperation::kEquals,
-      ConstantValueExp(Value(int64_t{1})));
+  Expression flag_eq =
+      BinaryExpressionExp(ColumnValueExp("flag"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{1})));
   Plan d2_sel = std::make_shared<SelectionPlan>(
       d2_scan, flag_eq, MakeStats(d2_->GetSchema(), 50));
 
@@ -528,9 +531,9 @@ TEST_F(RptTransferPassTest, BackwardPassTwoHopChainFromLargestRoot) {
   // (hop 2).
   Plan fact_scan = std::make_shared<FullScanPlan>(
       *fact_, MakeStats(fact_->GetSchema(), 50000));
-  Expression v_gt = BinaryExpressionExp(
-      ColumnValueExp("v"), BinaryOperation::kGreaterThan,
-      ConstantValueExp(Value(int64_t{7})));
+  Expression v_gt =
+      BinaryExpressionExp(ColumnValueExp("v"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{7})));
   Plan fact_sel = std::make_shared<SelectionPlan>(
       fact_scan, v_gt, MakeStats(fact_->GetSchema(), 50000));
   Plan d1_scan =
@@ -596,11 +599,11 @@ TEST_F(RptTransferPassTest,
       std::make_shared<FullScanPlan>(*d1_, MakeStats(d1_->GetSchema(), 2000));
   Plan d2_scan =
       std::make_shared<FullScanPlan>(*d2_, MakeStats(d2_->GetSchema(), 20));
-  Expression flag_eq = BinaryExpressionExp(
-      ColumnValueExp("flag"), BinaryOperation::kEquals,
-      ConstantValueExp(Value(int64_t{1})));
-  Plan d2_sel = std::make_shared<SelectionPlan>(
-      d2_scan, flag_eq, MakeStats(d2_->GetSchema(), 1));
+  Expression flag_eq =
+      BinaryExpressionExp(ColumnValueExp("flag"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{1})));
+  Plan d2_sel = std::make_shared<SelectionPlan>(d2_scan, flag_eq,
+                                                MakeStats(d2_->GetSchema(), 1));
 
   Plan join1 = std::make_shared<ProductPlan>(
       fact_scan, std::vector<ColumnName>{ColumnName("fact", "d2_k")}, d2_sel,
@@ -629,8 +632,7 @@ TEST_F(RptTransferPassTest,
         << "Expected standalone Forward stage feeding Backward source";
     EXPECT_LT(bwd_idx, graph.stages.size())
         << "Expected standalone Backward stage RptTransferBuildBwd";
-    EXPECT_LT(fwd_idx, bwd_idx)
-        << "Forward stage must precede Backward stage";
+    EXPECT_LT(fwd_idx, bwd_idx) << "Forward stage must precede Backward stage";
   }
   {
     ResetRuntimeFilterPushdownTelemetry();
@@ -720,10 +722,9 @@ class RptEndToEndSqlTest : public ::testing::Test {
           d1.Insert(setup.txn_, Row({Value(i), d2_id, code})).GetStatus());
     }
     // Duplicate d1.id to verify multi-match semantics.
-    ASSERT_SUCCESS(
-        d1.Insert(setup.txn_,
-                  Row({Value(int64_t{5}), Value(int64_t{5}), Value("c5")}))
-            .GetStatus());
+    ASSERT_SUCCESS(d1.Insert(setup.txn_, Row({Value(int64_t{5}),
+                                              Value(int64_t{5}), Value("c5")}))
+                       .GetStatus());
 
     ASSIGN_OR_ASSERT_FAIL(
         Table, fact,
@@ -735,9 +736,8 @@ class RptEndToEndSqlTest : public ::testing::Test {
       const Value d1_id = (i % 97 == 0) ? Value() : Value(i % 1000);
       const Value code =
           (i % 97 == 0) ? Value() : Value("c" + std::to_string(i % 100));
-      ASSERT_SUCCESS(
-          fact.Insert(setup.txn_, Row({d1_id, code, Value(i % 17)}))
-              .GetStatus());
+      ASSERT_SUCCESS(fact.Insert(setup.txn_, Row({d1_id, code, Value(i % 17)}))
+                         .GetStatus());
     }
 
     ASSERT_SUCCESS(setup.txn_.PreCommit());
@@ -852,6 +852,73 @@ TEST_F(RptEndToEndSqlTest, OuterSemiAntiAndNullSafeInMultiTableQueries) {
       "FROM d1 "
       "JOIN d2 ON d1.d2_id IS NOT DISTINCT FROM d2.id "
       "WHERE d2.flag = 1");
+}
+
+TEST_F(RptTransferPassTest,
+       BoundaryMergeJoinRecursesAndSpecialTextKeysAreExcluded) {
+  Plan fact_scan = std::make_shared<FullScanPlan>(
+      *fact_, MakeStats(fact_->GetSchema(), 50000));
+  Plan d1_scan =
+      std::make_shared<FullScanPlan>(*d1_, MakeStats(d1_->GetSchema(), 5000));
+  Plan d2_scan =
+      std::make_shared<FullScanPlan>(*d2_, MakeStats(d2_->GetSchema(), 500));
+  Plan d2_sel = std::make_shared<SelectionPlan>(
+      d2_scan,
+      BinaryExpressionExp(ColumnValueExp("flag"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{1}))),
+      MakeStats(d2_->GetSchema(), 50));
+  Plan inner_join = std::make_shared<ProductPlan>(
+      fact_scan, std::vector<ColumnName>{ColumnName("fact", "d2_k")}, d2_sel,
+      std::vector<ColumnName>{ColumnName("d2", "k")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+  Plan boundary = std::make_shared<MergeJoinPlan>(
+      inner_join, std::vector<ColumnName>{ColumnName("fact", "d1_k")}, d1_scan,
+      std::vector<ColumnName>{ColumnName("d1", "k")}, JoinKind::kInner);
+
+  const RptTransferPlan nested = ExtractRptForwardPlan(boundary);
+
+  EXPECT_EQ(nested.components_analyzed, 1U);
+  EXPECT_FALSE(nested.edges.empty());
+
+  auto ctx = database_->BeginContext();
+  Column interval_col("iv", ValueType::kVarChar);
+  interval_col.SetInterval(true);
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column ts_col("ts", ValueType::kVarChar);
+  ts_col.SetTextDomain(TextDomain::kTimestamp);
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, lhs_tbl,
+      database_->CreateTable(
+          ctx, Schema("SpecialL", {interval_col, ci_col, ts_col})));
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, rhs_tbl,
+      database_->CreateTable(
+          ctx, Schema("SpecialR", {interval_col, ci_col, ts_col})));
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  Plan lhs_plan = std::make_shared<FullScanPlan>(
+      lhs_tbl, MakeStats(lhs_tbl.GetSchema(), 5000));
+  Plan rhs_plan = std::make_shared<FullScanPlan>(
+      rhs_tbl, MakeStats(rhs_tbl.GetSchema(), 50));
+  Plan rhs_filtered =
+      std::make_shared<SelectionPlan>(rhs_plan, ConstantValueExp(Value(true)),
+                                      MakeStats(rhs_tbl.GetSchema(), 10));
+  Plan special_join = std::make_shared<ProductPlan>(
+      lhs_plan,
+      std::vector<ColumnName>{ColumnName("SpecialL", "iv"),
+                              ColumnName("SpecialL", "ci"),
+                              ColumnName("SpecialL", "ts")},
+      rhs_filtered,
+      std::vector<ColumnName>{ColumnName("SpecialR", "iv"),
+                              ColumnName("SpecialR", "ci"),
+                              ColumnName("SpecialR", "ts")},
+      HashJoinMode::kInMemory, JoinKind::kInner);
+
+  const RptTransferPlan excluded = ExtractRptForwardPlan(special_join);
+
+  EXPECT_EQ(excluded.components_analyzed, 0U);
+  EXPECT_TRUE(excluded.edges.empty());
 }
 
 }  // namespace

@@ -59,11 +59,10 @@ struct PipelineLoweringOptions {
   std::vector<NamedExpression> post_projection;
   Schema post_projection_schema;
   bool keep_plan_explain_text{false};
-  // When true (default for EXPLAIN ANALYZE / Dump() parity), blocking stages
-  // capture stage summaries and DumpExplain snapshots before releasing stage
-  // state. Callers that never call Dump()/ExplainPipeline() may set false to
-  // skip all blocking-stage explain string formatting.
-  bool capture_explain{true};
+  // When true (set by EXPLAIN / Dump() callers), blocking stages capture stage
+  // summaries and DumpExplain snapshots before releasing stage state. Default
+  // is false so hot execution skips blocking-stage explain string formatting.
+  bool capture_explain{false};
   size_t requested_dop{1};
   CustomPlanLowerer custom_plan_lowerer{};
 };
@@ -96,6 +95,16 @@ class PipelineLowering {
                                         const CustomPlanLowerer& custom_hook,
                                         PipelineGraph* graph,
                                         LoweredStream* out);
+
+  [[nodiscard]] static Status LowerRootStream(
+      const Plan& plan, TransactionContext& ctx,
+      const CustomPlanLowerer& custom_hook, PipelineGraph* graph,
+      LoweredStream* out);
+
+  static void FinalizeGraphPasses(const Plan& plan, PipelineGraph* graph,
+                                  size_t extra_est_bytes = 0,
+                                  size_t min_grant_bytes = size_t{64} << 10,
+                                  bool force_blocking_grant = false);
 
   static Status BreakWithSink(PipelineGraph* graph, LoweredStream* stream,
                               std::shared_ptr<PipelineSink> sink,

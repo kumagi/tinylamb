@@ -1,6 +1,7 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "executor/zone_map.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -11,7 +12,7 @@
 #include <string_view>
 
 #include "common/constants.hpp"
-#include "executor/detail/execution_strategies.hpp"
+#include "common/platform/int128_conversion.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
@@ -875,6 +876,57 @@ KleeneMask EvalColConstCompare(const LSTableColumnBlock& col,
   return kKleeneAll;
 }
 
+struct IntInterval {
+  int64_t lo{0};
+  int64_t hi{0};
+  bool empty{false};
+};
+
+// Exact integer preimage of `x / d == q` (truncation toward zero, d > 0).
+// Lean proof: lean/TinylambOpt/Storage/IndexPreimages.lean (TruncBucket_sound)
+IntInterval TruncBucketPreimage(int64_t d, int64_t q) {
+  if (d <= 0) {
+    return IntInterval{.lo = 0, .hi = 0, .empty = true};
+  }
+  const platform::Int128 prod = static_cast<platform::Int128>(q) * d;
+  platform::Int128 lo = 0;
+  platform::Int128 hi = 0;
+  if (q > 0) {
+    lo = prod;
+    hi = prod + d - 1;
+  } else if (q < 0) {
+    lo = prod - d + 1;
+    hi = prod;
+  } else {
+    lo = -(static_cast<platform::Int128>(d) - 1);
+    hi = static_cast<platform::Int128>(d) - 1;
+  }
+  constexpr platform::Int128 kMin = std::numeric_limits<int64_t>::min();
+  constexpr platform::Int128 kMax = std::numeric_limits<int64_t>::max();
+  if (lo > kMax || hi < kMin) {
+    return IntInterval{.lo = 0, .hi = 0, .empty = true};
+  }
+  return IntInterval{.lo = static_cast<int64_t>(std::max(lo, kMin)),
+                     .hi = static_cast<int64_t>(std::min(hi, kMax)),
+                     .empty = false};
+}
+
+// Exact integer preimage of `|x - center| <= rad` (overflow-safe).
+// Lean proof: lean/TinylambOpt/Storage/IndexPreimages.lean
+// (CheckedDistanceBand_sound)
+IntInterval CheckedDistanceBand(int64_t center, int64_t rad) {
+  if (rad < 0) {
+    return IntInterval{.lo = 0, .hi = 0, .empty = true};
+  }
+  const platform::Int128 lo = static_cast<platform::Int128>(center) - rad;
+  const platform::Int128 hi = static_cast<platform::Int128>(center) + rad;
+  constexpr platform::Int128 kMin = std::numeric_limits<int64_t>::min();
+  constexpr platform::Int128 kMax = std::numeric_limits<int64_t>::max();
+  return IntInterval{.lo = static_cast<int64_t>(std::max(lo, kMin)),
+                     .hi = static_cast<int64_t>(std::min(hi, kMax)),
+                     .empty = false};
+}
+
 KleeneMask EvalKleeneImpl(  // NOLINT(misc-no-recursion)
     const Expression& expr, const Schema& schema, const LSTablePageBlock& blk) {
   if (!expr || blk.row_count == 0) {
@@ -986,13 +1038,12 @@ KleeneMask EvalKleeneImpl(  // NOLINT(misc-no-recursion)
         op = FlipOp(op);
         flipped = true;
       } else {
-        // Lean-backed (ExecutionStrategies/IndexPreimages.lean:
-        // CheckedDistanceBand, TruncBucket): derive exact integer preimage
-        // intervals for `ABS(col - center) <= rad` (or `< rad`) and
+        // Lean-backed (lean/TinylambOpt/Storage/IndexPreimages.lean:
+        // CheckedDistanceBand_sound, TruncBucket_sound): derive exact integer
+        // preimage intervals for `ABS(col - center) <= rad` (or `< rad`) and
         // `col / d = q` so zone maps prune blocks without row evaluation.
-        auto eval_int_band =
-            [&](const ColumnName& cn,
-                const execution_strategies::IntInterval& iv) -> KleeneMask {
+        auto eval_int_band = [&](const ColumnName& cn,
+                                 const IntInterval& iv) -> KleeneMask {
           const int off = schema.Offset(cn);
           if (off < 0 || !blk.columns.Contains(static_cast<size_t>(off))) {
             return kKleeneAll;
@@ -1049,8 +1100,8 @@ KleeneMask EvalKleeneImpl(  // NOLINT(misc-no-recursion)
                                        std::numeric_limits<int64_t>::min()
                                    ? -1
                                    : rv.value.int_value - 1);
-                    const auto iv = execution_strategies::CheckedDistanceBand(
-                        cv.value.int_value, rad);
+                    const auto iv =
+                        CheckedDistanceBand(cv.value.int_value, rad);
                     // Guard against signed overflow in `col - center` when
                     // min/max could overflow int64.
                     const int off = schema.Offset(
@@ -1087,8 +1138,8 @@ KleeneMask EvalKleeneImpl(  // NOLINT(misc-no-recursion)
                 const Value& dv = fc.Args()[1]->AsConstantValue().GetValue();
                 if (!dv.IsNull() && dv.type == ValueType::kInt64 &&
                     !dv.IsUnsigned() && dv.value.int_value > 0) {
-                  const auto iv = execution_strategies::TruncBucketPreimage(
-                      dv.value.int_value, rv.value.int_value);
+                  const auto iv = TruncBucketPreimage(dv.value.int_value,
+                                                      rv.value.int_value);
                   return eval_int_band(
                       fc.Args()[0]->AsColumnValue().GetColumnName(), iv);
                 }

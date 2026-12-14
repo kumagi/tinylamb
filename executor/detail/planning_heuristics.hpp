@@ -13,6 +13,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "common/hash.hpp"
 #include "executor/detail/flat_int_key_map.hpp"
 #include "executor/detail/grouped_output_sink.hpp"
 #include "executor/detail/relation.hpp"
@@ -147,8 +148,8 @@ struct CompositeIntKeyHash {
   size_t operator()(const CompositeIntKey& key) const {
     size_t hash = key.count;
     for (uint8_t i = 0; i < key.count; ++i) {
-      hash ^= std::hash<int64_t>{}(key.parts[i]) + 0x9e3779b97f4a7c15ULL +
-              (hash << 6) + (hash >> 2);
+      hash = static_cast<size_t>(HashCombine64(
+          static_cast<uint64_t>(hash), std::hash<int64_t>{}(key.parts[i])));
     }
     return hash;
   }

@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/hash.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/extended_float.hpp"
 #include "common/platform/int128_conversion.hpp"
@@ -59,7 +60,6 @@
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/query_memory.hpp"
-#include "executor/spill_file.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/bytecode.hpp"
@@ -115,6 +115,205 @@ class FusedGroupLock {
   uint8_t* state_;
 };
 
+struct PairDoubleArithStep {
+  enum class Kind : uint8_t {
+    kLoadCol,
+    kLoadConst,
+    kAdd,
+    kSub,
+    kMul,
+    kDiv,
+    kDivConst,
+    kNeg,
+  };
+  Kind kind = Kind::kLoadCol;
+  uint32_t operand = 0;
+  double cst = 0.0;
+};
+
+struct PairDoubleArithPlan {
+  std::vector<PairDoubleArithStep> steps;
+  bool Active() const noexcept { return !steps.empty(); }
+};
+
+bool IsPlainDoubleCast(const BytecodeProgram& prog, uint32_t cast_idx) {
+  if (cast_idx >= prog.Casts().size()) {
+    return false;
+  }
+  const auto& c = prog.Casts()[cast_idx];
+  return c.target_value_type == ValueType::kDouble &&
+         (IdentifierEquals(c.target_type_name, "DOUBLE") ||
+          IdentifierEquals(c.target_type_name, "FLOAT64"));
+}
+
+bool CompilePairDoubleArithPlan(const BytecodeProgram& prog,
+                                const Schema& schema,
+                                PairDoubleArithPlan* plan) {
+  plan->steps.clear();
+  if (prog.ResultType() != ValueType::kDouble) {
+    return false;
+  }
+  const auto& insts = prog.Instructions();
+  const auto& consts = prog.Constants();
+  std::vector<PairDoubleArithStep> steps;
+  steps.reserve(insts.size());
+  size_t depth = 0;
+  for (const BytecodeInstruction& inst : insts) {
+    PairDoubleArithStep st;
+    if (inst.opcode == BytecodeOp::kLoadColumn) {
+      if (inst.operand >= schema.ColumnCount()) return false;
+      const Column& col = schema.GetColumn(inst.operand);
+      if (col.Type() != ValueType::kDouble &&
+          (col.Type() != ValueType::kInt64 || col.IsUnsigned())) {
+        return false;
+      }
+      st.kind = PairDoubleArithStep::Kind::kLoadCol;
+      st.operand = inst.operand;
+      ++depth;
+    } else if (inst.opcode == BytecodeOp::kLoadConstant) {
+      if (inst.operand >= consts.size()) return false;
+      const Value& cv = consts[inst.operand];
+      if (cv.IsNull() || cv.IsUnsigned() ||
+          (cv.type != ValueType::kDouble && cv.type != ValueType::kInt64)) {
+        return false;
+      }
+      st.kind = PairDoubleArithStep::Kind::kLoadConst;
+      st.cst = cv.type == ValueType::kDouble
+                   ? cv.value.double_value
+                   : static_cast<double>(cv.value.int_value);
+      ++depth;
+    } else if (depth >= 2 && (inst.opcode == BytecodeOp::kBinaryDouble ||
+                              (inst.opcode == BytecodeOp::kBinaryInt64 &&
+                               inst.binary == BinaryOperation::kDivide))) {
+      switch (inst.binary) {
+        case BinaryOperation::kAdd:
+          st.kind = PairDoubleArithStep::Kind::kAdd;
+          break;
+        case BinaryOperation::kSubtract:
+          st.kind = PairDoubleArithStep::Kind::kSub;
+          break;
+        case BinaryOperation::kMultiply:
+          st.kind = PairDoubleArithStep::Kind::kMul;
+          break;
+        case BinaryOperation::kDivide:
+          if (!steps.empty() &&
+              steps.back().kind == PairDoubleArithStep::Kind::kLoadConst &&
+              std::isfinite(steps.back().cst) &&
+              std::abs(steps.back().cst) >= 1.0) {
+            st.kind = PairDoubleArithStep::Kind::kDivConst;
+            st.cst = steps.back().cst;
+            steps.pop_back();
+          } else {
+            st.kind = PairDoubleArithStep::Kind::kDiv;
+          }
+          break;
+        default:
+          return false;
+      }
+      --depth;
+    } else if (depth >= 1 && inst.opcode == BytecodeOp::kUnaryDouble &&
+               inst.unary == UnaryOperation::kMinus) {
+      st.kind = PairDoubleArithStep::Kind::kNeg;
+    } else if (depth >= 1 && inst.opcode == BytecodeOp::kCast &&
+               IsPlainDoubleCast(prog, inst.operand)) {
+      continue;
+    } else {
+      return false;
+    }
+    if (depth > 16) return false;
+    steps.push_back(st);
+  }
+  if (depth != 1 || steps.empty()) return false;
+  plan->steps = std::move(steps);
+  return true;
+}
+
+template <typename GetCellFn>
+Status EvalPairDoubleArith(const PairDoubleArithPlan& plan,
+                           GetCellFn&& get_cell, double* out, bool* is_null,
+                           bool* supported) {
+  std::array<double, 16> vals{};
+  std::array<uint8_t, 16> nulls{};
+  size_t depth = 0;
+  for (const PairDoubleArithStep& st : plan.steps) {
+    switch (st.kind) {
+      case PairDoubleArithStep::Kind::kLoadCol: {
+        const Value& v = get_cell(static_cast<slot_t>(st.operand));
+        const bool n = v.IsNull();
+        nulls[depth] = static_cast<uint8_t>(n);
+        if (!n && !ReadFusedDouble(v, &vals[depth])) [[unlikely]] {
+          *supported = false;
+          return Status::kSuccess;
+        }
+        ++depth;
+        break;
+      }
+      case PairDoubleArithStep::Kind::kLoadConst:
+        vals[depth] = st.cst;
+        nulls[depth++] = 0;
+        break;
+      case PairDoubleArithStep::Kind::kNeg:
+        if (nulls[depth - 1] == 0) {
+          vals[depth - 1] = -vals[depth - 1];
+        }
+        break;
+      case PairDoubleArithStep::Kind::kDivConst:
+        if (nulls[depth - 1] == 0) {
+          vals[depth - 1] /= st.cst;
+        }
+        break;
+      case PairDoubleArithStep::Kind::kAdd:
+      case PairDoubleArithStep::Kind::kSub:
+      case PairDoubleArithStep::Kind::kMul:
+      case PairDoubleArithStep::Kind::kDiv: {
+        const size_t rhs = --depth;
+        const size_t lhs = depth - 1;
+        nulls[lhs] |= nulls[rhs];
+        if (nulls[lhs] != 0) {
+          break;
+        }
+        const double l = vals[lhs];
+        const double r = vals[rhs];
+        double res = 0.0;
+        if (st.kind == PairDoubleArithStep::Kind::kAdd) {
+          res = l + r;
+        } else if (st.kind == PairDoubleArithStep::Kind::kSub) {
+          res = l - r;
+        } else if (st.kind == PairDoubleArithStep::Kind::kMul) {
+          res = l * r;
+        } else {
+          if (r == 0.0) [[unlikely]] {
+            return StatusError(StatusCode::kIsInfinity, "division by zero");
+          }
+          res = l / r;
+        }
+        if (std::isfinite(l) && std::isfinite(r) && std::isinf(res))
+            [[unlikely]] {
+          return StatusError(StatusCode::kIsInfinity, "double overflow");
+        }
+        vals[lhs] = res;
+        break;
+      }
+    }
+  }
+  *out = vals[0];
+  *is_null = nulls[0] != 0;
+  *supported = true;
+  return Status::kSuccess;
+}
+
+void OwnRowVarchars(std::vector<Row>& rows) {
+  for (Row& row : rows) {
+    for (Value& cell : row.values_) {
+      if (cell.type == ValueType::kVarChar && cell.owned_data.empty() &&
+          !cell.value.varchar_value.empty()) {
+        cell.owned_data.assign(cell.value.varchar_value);
+        cell.value.varchar_value = cell.owned_data;
+      }
+    }
+  }
+}
+
 }  // namespace
 
 // Tries to fuse the final join of a grouped statement with the grouping
@@ -136,11 +335,10 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
     JoinType join_type, const Scope* outer, const CteMap& ctes,
     GroupedJoinFusionSpec* fusion,
     const DeferredLSTableProbe* deferred_left_probe) {
-  static const bool disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_GROUPED_JOIN_FUSION") !=
-      nullptr;
+  const bool disabled =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_GROUPED_JOIN_FUSION");
   const bool debug_fusion =
-      ::tinylamb::platform::GetEnv("TINYLAMB_FUSION_DEBUG") != nullptr;
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_FUSION_DEBUG");
   const auto not_fusable = [&](const char* why) {
     if (debug_fusion) {
       std::cerr << "[fusion] not fusable: " << why << "\n";
@@ -229,15 +427,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
         (TryNullSignatureFullAggregate(context, full_left, full_right,
                                        predicates, outer, ctes, *fusion)));
     if (full_res.has_value()) {
-      for (Row& r : full_res->rows) {
-        for (Value& v : r.values_) {
-          if (v.type == ValueType::kVarChar && v.owned_data.empty() &&
-              !v.value.varchar_value.empty()) {
-            v.owned_data.assign(v.value.varchar_value);
-            v.value.varchar_value = v.owned_data;
-          }
-        }
-      }
+      OwnRowVarchars(full_res->rows);
     }
     return full_res;
   }
@@ -461,16 +651,16 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       continue;
     }
     std::optional<BytecodeProgram> program =
-        compile_or(fusion->aggregates[aggregate_index]->Child(),
-                   BytecodeCompiler::Context::kValue);
+        CompileAggregateChildOrDirectColumn(
+            *fusion->aggregates[aggregate_index], result.schema);
     if (!program.has_value()) {
       return not_fusable("child compile");
     }
     child_programs.push_back(std::move(*program));
   }
   if (deferred_left_probe != nullptr && !disabled &&
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_COLLAPSED_RIGHT_JOIN") ==
-          nullptr &&
+      !::tinylamb::platform::EnvTruthy(
+          "TINYLAMB_DISABLE_COLLAPSED_RIGHT_JOIN") &&
       outer == nullptr && ctes.empty() && !fusion->anti_unmatched_only &&
       !fusion->rollup_count_distribution && fusion->output_sink == nullptr &&
       join_type == JoinType::kInner && equality_keys.size() == 1 &&
@@ -552,9 +742,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   // entries are gone.  The throw-safe gate keeps the hoisted evaluation
   // from surfacing errors the per-pair path would only reach on
   // hash-matched rows.
-  static const bool hoist_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_BUILD_RESIDUAL_HOIST") !=
-      nullptr;
+  const bool hoist_disabled =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_BUILD_RESIDUAL_HOIST");
   if (!hoist_disabled && !residual_programs.empty() && right.TotalRows() > 0) {
     // Evaluate each right-only residual once per build row (Q13's
     // `o_comment NOT LIKE ...` is row-invariant on the probe side) and drop
@@ -1015,6 +1204,25 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   // completely on the rare new-group path).  Direct-column keys and children
   // read straight from left_row/right_row without touching scratch, avoiding
   // per-pair VARCHAR copies on group hits (Q10, Q9, Q3, Q5, Q7, Q18, Q21).
+  // Compile flat zero-boxing RPN plans for straight DOUBLE/INT64 arithmetic and
+  // CASE WHEN ... THEN <arith> END children before building the scratch mask so
+  // fast-evaluated inputs need not be copied per joined row.
+  std::vector<PairDoubleArithPlan> pair_double_plans(child_programs.size());
+  std::vector<bool> double_arithmetic(child_programs.size(), false);
+  for (size_t i = 0; i < child_programs.size(); ++i) {
+    if (fusion->count_star[i]) {
+      continue;
+    }
+    if (child_shapes[i].case_val == ProgramShape::CaseValKind::kDoubleArith &&
+        child_shapes[i].case_val_program != nullptr) {
+      (void)CompilePairDoubleArithPlan(*child_shapes[i].case_val_program,
+                                       result.schema, &pair_double_plans[i]);
+    } else if (!child_shapes[i].HasPairDirect() &&
+               child_shapes[i].case_val == ProgramShape::CaseValKind::kNone) {
+      double_arithmetic[i] = CompilePairDoubleArithPlan(
+          child_programs[i], result.schema, &pair_double_plans[i]);
+    }
+  }
   std::vector<slot_t> scratch_cells;
   for (const BytecodeProgram& program : residual_programs) {
     CollectLoadCells(program, &scratch_cells);
@@ -1025,7 +1233,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
     }
   }
   for (size_t i = 0; i < child_programs.size(); ++i) {
-    if (!fusion->count_star[i] && !child_shapes[i].HasPairDirect()) {
+    if (!fusion->count_star[i] && !child_shapes[i].HasPairDirect() &&
+        !pair_double_plans[i].Active()) {
       CollectLoadCells(child_programs[i], &scratch_cells);
     }
   }
@@ -1199,8 +1408,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   // probe and one integer add per outer row.  The per-pair scratch fills,
   // flat-map probes and build-row dereferences all disappear (Q13's customer
   // LEFT JOIN orders COUNT(o_orderkey) walked ~915K pairs at ~330 ns each).
-  static const bool bulk_count_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_BULK_COUNT") != nullptr;
+  const bool bulk_count_disabled =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_BULK_COUNT");
   const bool anti_unmatched_only =
       join_type == JoinType::kLeft && fusion->anti_unmatched_only;
   const bool bulk_raw_count = !singleton_right_relation && !left.HasSpill() &&
@@ -1423,190 +1632,6 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
     }
     return lut;
   }();
-  const auto eval_pair_program = [&](const BytecodeProgram& program,
-                                     const ProgramShape& shape, Row& scratch,
-                                     const Row* left_row,
-                                     const Row* right_row) -> StatusOr<Value> {
-    if (shape.direct_column >= 0) {
-      return get_pair_cell(left_row, right_row,
-                           static_cast<slot_t>(shape.direct_column));
-    }
-    if (shape.extract_date_col >= 0) {
-      const Value& c = get_pair_cell(
-          left_row, right_row, static_cast<slot_t>(shape.extract_date_col));
-      if (c.IsNull()) {
-        return Value();
-      }
-      if (c.type == ValueType::kDate && c.value.int_value >= kDateMinDays &&
-          c.value.int_value <= kDateMaxDays) [[likely]] {
-        if (shape.extract_date_part == 0 && c.value.int_value >= 0 &&
-            std::cmp_less(c.value.int_value, kFastYearLut.size())) [[likely]] {
-          return Value(static_cast<int64_t>(
-              kFastYearLut[static_cast<size_t>(c.value.int_value)]));
-        }
-        const std::chrono::year_month_day ymd{std::chrono::sys_days{
-            std::chrono::days{static_cast<int>(c.value.int_value)}}};
-        if (shape.extract_date_part == 0) {
-          const int64_t year = static_cast<int>(ymd.year());
-          return Value(year);
-        }
-        if (shape.extract_date_part == 1) {
-          return Value(
-              static_cast<int64_t>(static_cast<unsigned>(ymd.month())));
-        }
-        return Value(static_cast<int64_t>(static_cast<unsigned>(ymd.day())));
-      }
-      scratch.values_[static_cast<size_t>(shape.extract_date_col)] = c;
-      return EvaluateProgramValue(program, shape, scratch);
-    }
-    if (shape.mul_col0 >= 0) {
-      const Value& c0 = get_pair_cell(left_row, right_row,
-                                      static_cast<slot_t>(shape.mul_col0));
-      const Value& c1 = get_pair_cell(left_row, right_row,
-                                      static_cast<slot_t>(shape.mul_col1));
-      if (c0.IsNull() || c1.IsNull()) {
-        return Value();
-      }
-      double d0 = 0.0, d1 = 0.0;
-      if (ReadFusedDouble(c0, &d0) && ReadFusedDouble(c1, &d1)) [[likely]] {
-        return Value(d0 * d1);
-      }
-      scratch.values_[static_cast<size_t>(shape.mul_col0)] = c0;
-      scratch.values_[static_cast<size_t>(shape.mul_col1)] = c1;
-      return EvaluateProgramValue(program, shape, scratch);
-    }
-    if (shape.coalesce_mul_col0 >= 0) {
-      const Value& c0 = get_pair_cell(
-          left_row, right_row, static_cast<slot_t>(shape.coalesce_mul_col0));
-      const Value& c1 = get_pair_cell(
-          left_row, right_row, static_cast<slot_t>(shape.coalesce_mul_col1));
-      if (c0.IsNull() || c1.IsNull()) {
-        return Value(0.0);
-      }
-      double d0 = 0.0, d1 = 0.0;
-      if (ReadFusedDouble(c0, &d0) && ReadFusedDouble(c1, &d1)) [[likely]] {
-        return Value(d0 * d1);
-      }
-      scratch.values_[static_cast<size_t>(shape.coalesce_mul_col0)] = c0;
-      scratch.values_[static_cast<size_t>(shape.coalesce_mul_col1)] = c1;
-      return EvaluateProgramValue(program, shape, scratch);
-    }
-    if (shape.mul_one_minus_col0 >= 0) {
-      const Value& c0 = get_pair_cell(
-          left_row, right_row, static_cast<slot_t>(shape.mul_one_minus_col0));
-      const Value& c1 = get_pair_cell(
-          left_row, right_row, static_cast<slot_t>(shape.mul_one_minus_col1));
-      if (c0.IsNull() || c1.IsNull()) {
-        return Value();
-      }
-      double d0 = 0.0, d1 = 0.0;
-      if (ReadFusedDouble(c0, &d0) && ReadFusedDouble(c1, &d1)) [[likely]] {
-        return Value(d0 * (shape.mul_one_minus_const - d1));
-      }
-      scratch.values_[static_cast<size_t>(shape.mul_one_minus_col0)] = c0;
-      scratch.values_[static_cast<size_t>(shape.mul_one_minus_col1)] = c1;
-      return EvaluateProgramValue(program, shape, scratch);
-    }
-    if (shape.profit_col0 >= 0) {
-      const Value& c0 = get_pair_cell(left_row, right_row,
-                                      static_cast<slot_t>(shape.profit_col0));
-      const Value& c1 = get_pair_cell(left_row, right_row,
-                                      static_cast<slot_t>(shape.profit_col1));
-      const Value& c2 = get_pair_cell(left_row, right_row,
-                                      static_cast<slot_t>(shape.profit_col2));
-      const Value& c3 = get_pair_cell(left_row, right_row,
-                                      static_cast<slot_t>(shape.profit_col3));
-      if (c0.IsNull() || c1.IsNull() || c2.IsNull() || c3.IsNull()) {
-        return Value();
-      }
-      double d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
-      if (ReadFusedDouble(c0, &d0) && ReadFusedDouble(c1, &d1) &&
-          ReadFusedDouble(c2, &d2) && ReadFusedDouble(c3, &d3)) [[likely]] {
-        return Value((d0 * (shape.profit_const - d1)) - (d2 * d3));
-      }
-      scratch.values_[static_cast<size_t>(shape.profit_col0)] = c0;
-      scratch.values_[static_cast<size_t>(shape.profit_col1)] = c1;
-      scratch.values_[static_cast<size_t>(shape.profit_col2)] = c2;
-      scratch.values_[static_cast<size_t>(shape.profit_col3)] = c3;
-      return EvaluateProgramValue(program, shape, scratch);
-    }
-    if (shape.case_cond != ProgramShape::CaseCondKind::kNone &&
-        shape.case_val != ProgramShape::CaseValKind::kNone) {
-      bool cond_true = false;
-      if (eval_case_cond(shape, left_row, right_row, &cond_true)) [[likely]] {
-        if (!cond_true) {
-          if (shape.case_else_null) {
-            return Value();
-          }
-          return (shape.case_val == ProgramShape::CaseValKind::kIntConst1 ||
-                  shape.case_val == ProgramShape::CaseValKind::kDirectInt64Col)
-                     ? Value(int64_t{0})
-                     : Value(0.0);
-        }
-        if (shape.case_val == ProgramShape::CaseValKind::kIntConst1) {
-          return Value(int64_t{1});
-        }
-        if (shape.case_val == ProgramShape::CaseValKind::kDirectInt64Col) {
-          const Value& v0 = get_pair_cell(
-              left_row, right_row, static_cast<slot_t>(shape.case_val_col0));
-          if (v0.IsNull()) {
-            return Value();
-          }
-          if (v0.type == ValueType::kInt64 && !v0.IsUnsigned()) [[likely]] {
-            return Value(v0.value.int_value);
-          }
-        }
-        if (shape.case_val == ProgramShape::CaseValKind::kDirectDoubleCol) {
-          const Value& v0 = get_pair_cell(
-              left_row, right_row, static_cast<slot_t>(shape.case_val_col0));
-          if (v0.IsNull()) {
-            return Value();
-          }
-          double d0 = 0.0;
-          if (ReadFusedDouble(v0, &d0)) [[likely]] {
-            return Value(d0);
-          }
-        } else if (shape.case_val == ProgramShape::CaseValKind::kMulOneMinus) {
-          const Value& v0 = get_pair_cell(
-              left_row, right_row, static_cast<slot_t>(shape.case_val_col0));
-          const Value& v1 = get_pair_cell(
-              left_row, right_row, static_cast<slot_t>(shape.case_val_col1));
-          if (v0.IsNull() || v1.IsNull()) {
-            return Value();
-          }
-          double d0 = 0.0, d1 = 0.0;
-          if (ReadFusedDouble(v0, &d0) && ReadFusedDouble(v1, &d1)) [[likely]] {
-            return Value(d0 * (shape.case_val_const - d1));
-          }
-        }
-      }
-      if (shape.case_cond_col >= 0) {
-        scratch.values_[static_cast<size_t>(shape.case_cond_col)] =
-            get_pair_cell(left_row, right_row,
-                          static_cast<slot_t>(shape.case_cond_col));
-      }
-      for (const auto& test : shape.case_int_comparisons) {
-        scratch.values_[static_cast<size_t>(test.left)] =
-            get_pair_cell(left_row, right_row, static_cast<slot_t>(test.left));
-        if (test.subtract >= 0) {
-          scratch.values_[static_cast<size_t>(test.subtract)] = get_pair_cell(
-              left_row, right_row, static_cast<slot_t>(test.subtract));
-        }
-      }
-      if (shape.case_val_col0 >= 0) {
-        scratch.values_[static_cast<size_t>(shape.case_val_col0)] =
-            get_pair_cell(left_row, right_row,
-                          static_cast<slot_t>(shape.case_val_col0));
-      }
-      if (shape.case_val_col1 >= 0) {
-        scratch.values_[static_cast<size_t>(shape.case_val_col1)] =
-            get_pair_cell(left_row, right_row,
-                          static_cast<slot_t>(shape.case_val_col1));
-      }
-      return EvaluateProgramValue(program, shape, scratch);
-    }
-    return EvaluateProgramValue(program, shape, scratch);
-  };
   std::vector<std::vector<double>> right_profit_doubles(child_shapes.size());
   if (!right_col_only && raw_aggregates.raw_sum_fusion &&
       !right_ptr->HasSpill() && !right_ptr->InMemoryRows().empty() &&
@@ -1649,44 +1674,234 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       }
     }
   }
-  // Straight DOUBLE arithmetic needs neither a Value stack nor a joined
-  // scratch row. Keep the exact expression order and NULL flags, and leave
-  // integer subexpressions, functions and control flow to the canonical VM.
-  std::vector<bool> double_arithmetic(child_programs.size(), false);
-  for (size_t i = 0; i < child_programs.size(); ++i) {
-    const auto& program = child_programs[i];
-    size_t depth = 0;
-    bool eligible = program.ResultType() == ValueType::kDouble;
-    for (const auto& instruction : program.Instructions()) {
-      if (instruction.opcode == BytecodeOp::kLoadColumn) {
-        eligible = eligible &&
-                   instruction.operand < result.schema.ColumnCount() &&
-                   result.schema.GetColumn(instruction.operand).Type() ==
-                       ValueType::kDouble;
-        ++depth;
-      } else if (instruction.opcode == BytecodeOp::kLoadConstant) {
-        const auto& value = program.Constants()[instruction.operand];
-        eligible = eligible && !value.IsNull() && !value.IsUnsigned() &&
-                   (value.type == ValueType::kDouble ||
-                    value.type == ValueType::kInt64);
-        ++depth;
-      } else if (instruction.opcode == BytecodeOp::kBinaryDouble &&
-                 depth >= 2 &&
-                 (instruction.binary == BinaryOperation::kAdd ||
-                  instruction.binary == BinaryOperation::kSubtract ||
-                  instruction.binary == BinaryOperation::kMultiply ||
-                  instruction.binary == BinaryOperation::kDivide)) {
-        --depth;
-      } else {
-        eligible = false;
+  const auto try_eval_pair_double =
+      [&](size_t agg_idx, const ProgramShape& shape, const Row* left_row,
+          const Row* right_row, double* out, bool* is_null,
+          bool* handled) -> Status {
+    *handled = false;
+    const auto read_two_doubles = [&](int32_t col0, int32_t col1, double* d0,
+                                      double* d1, bool* saw_null) -> bool {
+      const Value& v0 =
+          get_pair_cell(left_row, right_row, static_cast<slot_t>(col0));
+      const Value& v1 =
+          get_pair_cell(left_row, right_row, static_cast<slot_t>(col1));
+      if (v0.IsNull() || v1.IsNull()) {
+        *saw_null = true;
+        return true;
       }
-      if (!eligible || depth > 16) {
-        eligible = false;
-        break;
+      *saw_null = false;
+      return ReadFusedDouble(v0, d0) && ReadFusedDouble(v1, d1);
+    };
+    if (shape.mul_col0 >= 0 || shape.coalesce_mul_col0 >= 0 ||
+        shape.mul_one_minus_col0 >= 0) {
+      const bool is_coalesce = shape.coalesce_mul_col0 >= 0;
+      const bool is_one_minus = shape.mul_one_minus_col0 >= 0;
+      const int32_t col0 = shape.mul_col0 >= 0
+                               ? shape.mul_col0
+                               : (is_coalesce ? shape.coalesce_mul_col0
+                                              : shape.mul_one_minus_col0);
+      const int32_t col1 = shape.mul_col0 >= 0
+                               ? shape.mul_col1
+                               : (is_coalesce ? shape.coalesce_mul_col1
+                                              : shape.mul_one_minus_col1);
+      double d0 = 0.0, d1 = 0.0;
+      bool saw_null = false;
+      if (read_two_doubles(col0, col1, &d0, &d1, &saw_null)) [[likely]] {
+        *out = saw_null ? 0.0
+                        : (is_one_minus ? d0 * (shape.mul_one_minus_const - d1)
+                                        : d0 * d1);
+        *is_null = saw_null && !is_coalesce;
+        *handled = true;
+      }
+      return Status::kSuccess;
+    }
+    if (shape.profit_col0 >= 0) {
+      if (!right_col_only && agg_idx < right_profit_doubles.size() &&
+          !right_profit_doubles[agg_idx].empty() && left_row != nullptr &&
+          right_row != nullptr) [[likely]] {
+        const auto r_idx =
+            static_cast<size_t>(right_row - right_ptr->InMemoryRows().data());
+        const Value& c0 =
+            left_row->values_[static_cast<size_t>(shape.profit_col0)];
+        const Value& c1 =
+            left_row->values_[static_cast<size_t>(shape.profit_col1)];
+        const bool col2_right =
+            std::cmp_greater_equal(shape.profit_col2, left_width);
+        const Value& left_factor = left_row->values_[static_cast<size_t>(
+            col2_right ? shape.profit_col3 : shape.profit_col2)];
+        if (c0.IsNull() || c1.IsNull() || left_factor.IsNull()) [[unlikely]] {
+          *is_null = true;
+          *handled = true;
+          return Status::kSuccess;
+        }
+        double d0 = 0.0, d1 = 0.0, left_number = 0.0;
+        if (ReadFusedDouble(c0, &d0) && ReadFusedDouble(c1, &d1) &&
+            ReadFusedDouble(left_factor, &left_number)) [[likely]] {
+          const double dr = right_profit_doubles[agg_idx][r_idx];
+          *out = (d0 * (shape.profit_const - d1)) -
+                 (col2_right ? (dr * left_number) : (left_number * dr));
+          *is_null = false;
+          *handled = true;
+          return Status::kSuccess;
+        }
+      }
+      double d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
+      bool n01 = false, n23 = false;
+      if (read_two_doubles(shape.profit_col0, shape.profit_col1, &d0, &d1,
+                           &n01) &&
+          read_two_doubles(shape.profit_col2, shape.profit_col3, &d2, &d3,
+                           &n23)) [[likely]] {
+        *is_null = n01 || n23;
+        if (!*is_null) {
+          *out = (d0 * (shape.profit_const - d1)) - (d2 * d3);
+        }
+        *handled = true;
+      }
+      return Status::kSuccess;
+    }
+    if (shape.case_cond != ProgramShape::CaseCondKind::kNone &&
+        (shape.case_val == ProgramShape::CaseValKind::kDirectDoubleCol ||
+         shape.case_val == ProgramShape::CaseValKind::kMulOneMinus ||
+         shape.case_val == ProgramShape::CaseValKind::kDoubleArith)) {
+      bool cond_true = false;
+      const bool cond_ok =
+          agg_idx < right_case_conditions.size()
+              ? cached_case_cond(agg_idx, left_row, right_row, &cond_true)
+              : eval_case_cond(shape, left_row, right_row, &cond_true);
+      if (cond_ok) [[likely]] {
+        if (!cond_true) {
+          *out = 0.0;
+          *is_null = shape.case_else_null;
+          *handled = true;
+          return Status::kSuccess;
+        }
+        if (shape.case_val == ProgramShape::CaseValKind::kDirectDoubleCol) {
+          const Value& v0 = get_pair_cell(
+              left_row, right_row, static_cast<slot_t>(shape.case_val_col0));
+          *is_null = v0.IsNull();
+          if (*is_null || ReadFusedDouble(v0, out)) [[likely]] {
+            *handled = true;
+          }
+          return Status::kSuccess;
+        }
+        if (shape.case_val == ProgramShape::CaseValKind::kMulOneMinus) {
+          double d0 = 0.0, d1 = 0.0;
+          bool saw_null = false;
+          if (read_two_doubles(shape.case_val_col0, shape.case_val_col1, &d0,
+                               &d1, &saw_null)) [[likely]] {
+            *is_null = saw_null;
+            if (!saw_null) {
+              *out = d0 * (shape.case_val_const - d1);
+            }
+            *handled = true;
+          }
+          return Status::kSuccess;
+        }
+        if (agg_idx < pair_double_plans.size() &&
+            pair_double_plans[agg_idx].Active()) [[likely]] {
+          return EvalPairDoubleArith(
+              pair_double_plans[agg_idx],
+              [&](slot_t col) -> const Value& {
+                return get_pair_cell(left_row, right_row, col);
+              },
+              out, is_null, handled);
+        }
+      }
+      return Status::kSuccess;
+    }
+    if (shape.case_val == ProgramShape::CaseValKind::kNone &&
+        agg_idx < pair_double_plans.size() &&
+        pair_double_plans[agg_idx].Active()) {
+      return EvalPairDoubleArith(
+          pair_double_plans[agg_idx],
+          [&](slot_t col) -> const Value& {
+            return get_pair_cell(left_row, right_row, col);
+          },
+          out, is_null, handled);
+    }
+    return Status::kSuccess;
+  };
+  const auto eval_pair_program =
+      [&](const BytecodeProgram& program, const ProgramShape& shape,
+          Row& scratch, const Row* left_row, const Row* right_row,
+          size_t agg_idx =
+              std::numeric_limits<size_t>::max()) -> StatusOr<Value> {
+    if (shape.direct_column >= 0) {
+      return get_pair_cell(left_row, right_row,
+                           static_cast<slot_t>(shape.direct_column));
+    }
+    if (shape.extract_date_col >= 0) {
+      const Value& c = get_pair_cell(
+          left_row, right_row, static_cast<slot_t>(shape.extract_date_col));
+      if (c.IsNull()) {
+        return Value();
+      }
+      if (c.type == ValueType::kDate && c.value.int_value >= kDateMinDays &&
+          c.value.int_value <= kDateMaxDays) [[likely]] {
+        if (shape.extract_date_part == 0 && c.value.int_value >= 0 &&
+            std::cmp_less(c.value.int_value, kFastYearLut.size())) [[likely]] {
+          return Value(static_cast<int64_t>(
+              kFastYearLut[static_cast<size_t>(c.value.int_value)]));
+        }
+        const std::chrono::year_month_day ymd{std::chrono::sys_days{
+            std::chrono::days{static_cast<int>(c.value.int_value)}}};
+        if (shape.extract_date_part == 0) {
+          return Value(static_cast<int64_t>(static_cast<int>(ymd.year())));
+        }
+        if (shape.extract_date_part == 1) {
+          return Value(
+              static_cast<int64_t>(static_cast<unsigned>(ymd.month())));
+        }
+        return Value(static_cast<int64_t>(static_cast<unsigned>(ymd.day())));
+      }
+      scratch.values_[static_cast<size_t>(shape.extract_date_col)] = c;
+      return EvaluateProgramValue(program, shape, scratch);
+    }
+    if (shape.case_cond != ProgramShape::CaseCondKind::kNone &&
+        (shape.case_val == ProgramShape::CaseValKind::kIntConst1 ||
+         shape.case_val == ProgramShape::CaseValKind::kDirectInt64Col)) {
+      bool cond_true = false;
+      const bool cond_ok =
+          agg_idx < right_case_conditions.size()
+              ? cached_case_cond(agg_idx, left_row, right_row, &cond_true)
+              : eval_case_cond(shape, left_row, right_row, &cond_true);
+      if (cond_ok) [[likely]] {
+        if (!cond_true) {
+          return shape.case_else_null ? Value() : Value(int64_t{0});
+        }
+        if (shape.case_val == ProgramShape::CaseValKind::kIntConst1) {
+          return Value(int64_t{1});
+        }
+        const Value& v0 = get_pair_cell(
+            left_row, right_row, static_cast<slot_t>(shape.case_val_col0));
+        if (v0.IsNull()) {
+          return Value();
+        }
+        if (v0.type == ValueType::kInt64 && !v0.IsUnsigned()) [[likely]] {
+          return Value(v0.value.int_value);
+        }
+      }
+    } else {
+      double dv = 0.0;
+      bool is_null = false;
+      bool handled = false;
+      RETURN_IF_FAIL(try_eval_pair_double(agg_idx, shape, left_row, right_row,
+                                          &dv, &is_null, &handled));
+      if (handled) {
+        return is_null ? Value() : Value(dv);
       }
     }
-    double_arithmetic[i] = eligible && depth == 1;
-  }
+    if (shape.HasPairDirect() || (agg_idx < pair_double_plans.size() &&
+                                  pair_double_plans[agg_idx].Active())) {
+      for (const BytecodeInstruction& inst : program.Instructions()) {
+        if (inst.opcode == BytecodeOp::kLoadColumn) {
+          scratch.values_[inst.operand] =
+              get_pair_cell(left_row, right_row, inst.operand);
+        }
+      }
+    }
+    return EvaluateProgramValue(program, shape, scratch);
+  };
   const auto eval_pair_double = [&](size_t agg_idx, Row& scratch,
                                     const Row* left_row, const Row* right_row,
                                     double* out, bool* is_null) -> Status {
@@ -1702,205 +1917,17 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
         *is_null = false;
         return Status::kSuccess;
       }
-    } else if (shape.mul_col0 >= 0) {
-      const Value& c0 = get_pair_cell(left_row, right_row,
-                                      static_cast<slot_t>(shape.mul_col0));
-      const Value& c1 = get_pair_cell(left_row, right_row,
-                                      static_cast<slot_t>(shape.mul_col1));
-      if (c0.IsNull() || c1.IsNull()) {
-        *is_null = true;
-        return Status::kSuccess;
-      }
-      double d0 = 0.0, d1 = 0.0;
-      if (ReadFusedDouble(c0, &d0) && ReadFusedDouble(c1, &d1)) [[likely]] {
-        *out = d0 * d1;
-        *is_null = false;
-        return Status::kSuccess;
-      }
-    } else if (shape.coalesce_mul_col0 >= 0) {
-      const Value& c0 = get_pair_cell(
-          left_row, right_row, static_cast<slot_t>(shape.coalesce_mul_col0));
-      const Value& c1 = get_pair_cell(
-          left_row, right_row, static_cast<slot_t>(shape.coalesce_mul_col1));
-      if (c0.IsNull() || c1.IsNull()) {
-        *out = 0.0;
-        *is_null = false;
-        return Status::kSuccess;
-      }
-      double d0 = 0.0, d1 = 0.0;
-      if (ReadFusedDouble(c0, &d0) && ReadFusedDouble(c1, &d1)) [[likely]] {
-        *out = d0 * d1;
-        *is_null = false;
-        return Status::kSuccess;
-      }
-    } else if (shape.mul_one_minus_col0 >= 0) {
-      const Value& c0 = get_pair_cell(
-          left_row, right_row, static_cast<slot_t>(shape.mul_one_minus_col0));
-      const Value& c1 = get_pair_cell(
-          left_row, right_row, static_cast<slot_t>(shape.mul_one_minus_col1));
-      if (c0.IsNull() || c1.IsNull()) {
-        *is_null = true;
-        return Status::kSuccess;
-      }
-      double d0 = 0.0, d1 = 0.0;
-      if (ReadFusedDouble(c0, &d0) && ReadFusedDouble(c1, &d1)) [[likely]] {
-        *out = d0 * (shape.mul_one_minus_const - d1);
-        *is_null = false;
-        return Status::kSuccess;
-      }
-    } else if (shape.profit_col0 >= 0) {
-      if (!right_col_only && !right_profit_doubles[agg_idx].empty() &&
-          left_row != nullptr && right_row != nullptr) [[likely]] {
-        const auto r_idx =
-            static_cast<size_t>(right_row - right_ptr->InMemoryRows().data());
-        const Value& c0 =
-            left_row->values_[static_cast<size_t>(shape.profit_col0)];
-        const Value& c1 =
-            left_row->values_[static_cast<size_t>(shape.profit_col1)];
-        const bool col2_right =
-            std::cmp_greater_equal(shape.profit_col2, left_width);
-        const Value& left_factor = left_row->values_[static_cast<size_t>(
-            col2_right ? shape.profit_col3 : shape.profit_col2)];
-        if (c0.IsNull() || c1.IsNull() || left_factor.IsNull()) [[unlikely]] {
-          *is_null = true;
-          return Status::kSuccess;
-        }
-        double d0 = 0.0, d1 = 0.0, left_number = 0.0;
-        if (ReadFusedDouble(c0, &d0) && ReadFusedDouble(c1, &d1) &&
-            ReadFusedDouble(left_factor, &left_number)) [[likely]] {
-          const double dr = right_profit_doubles[agg_idx][r_idx];
-          *out = (d0 * (shape.profit_const - d1)) -
-                 (col2_right ? (dr * left_number) : (left_number * dr));
-          *is_null = false;
-          return Status::kSuccess;
-        }
-      }
-      const Value& c0 = get_pair_cell(left_row, right_row,
-                                      static_cast<slot_t>(shape.profit_col0));
-      const Value& c1 = get_pair_cell(left_row, right_row,
-                                      static_cast<slot_t>(shape.profit_col1));
-      const Value& c2 = get_pair_cell(left_row, right_row,
-                                      static_cast<slot_t>(shape.profit_col2));
-      const Value& c3 = get_pair_cell(left_row, right_row,
-                                      static_cast<slot_t>(shape.profit_col3));
-      if (c0.IsNull() || c1.IsNull() || c2.IsNull() || c3.IsNull()) {
-        *is_null = true;
-        return Status::kSuccess;
-      }
-      double d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
-      if (ReadFusedDouble(c0, &d0) && ReadFusedDouble(c1, &d1) &&
-          ReadFusedDouble(c2, &d2) && ReadFusedDouble(c3, &d3)) [[likely]] {
-        *out = (d0 * (shape.profit_const - d1)) - (d2 * d3);
-        *is_null = false;
-        return Status::kSuccess;
-      }
-    } else if (shape.case_cond != ProgramShape::CaseCondKind::kNone &&
-               shape.case_val != ProgramShape::CaseValKind::kNone) {
-      bool cond_true = false;
-      if (cached_case_cond(agg_idx, left_row, right_row, &cond_true))
-          [[likely]] {
-        if (!cond_true) {
-          *out = 0.0;
-          *is_null = shape.case_else_null;
-          return Status::kSuccess;
-        }
-        if (shape.case_val == ProgramShape::CaseValKind::kDirectDoubleCol) {
-          const Value& v0 = get_pair_cell(
-              left_row, right_row, static_cast<slot_t>(shape.case_val_col0));
-          if (v0.IsNull()) {
-            *is_null = true;
-            return Status::kSuccess;
-          }
-          if (ReadFusedDouble(v0, out)) [[likely]] {
-            *is_null = false;
-            return Status::kSuccess;
-          }
-        } else if (shape.case_val == ProgramShape::CaseValKind::kMulOneMinus) {
-          const Value& v0 = get_pair_cell(
-              left_row, right_row, static_cast<slot_t>(shape.case_val_col0));
-          const Value& v1 = get_pair_cell(
-              left_row, right_row, static_cast<slot_t>(shape.case_val_col1));
-          if (v0.IsNull() || v1.IsNull()) {
-            *is_null = true;
-            return Status::kSuccess;
-          }
-          double d0 = 0.0, d1 = 0.0;
-          if (ReadFusedDouble(v0, &d0) && ReadFusedDouble(v1, &d1)) [[likely]] {
-            *out = d0 * (shape.case_val_const - d1);
-            *is_null = false;
-            return Status::kSuccess;
-          }
-        }
-      }
-    }
-    if (double_arithmetic[agg_idx]) {
-      std::array<double, 16> values{};
-      std::array<bool, 16> nulls{};
-      size_t depth = 0;
-      bool supported = true;
-      const auto& program = child_programs[agg_idx];
-      for (const auto& instruction : program.Instructions()) {
-        if (instruction.opcode == BytecodeOp::kLoadColumn) {
-          const auto& value =
-              get_pair_cell(left_row, right_row, instruction.operand);
-          nulls[depth] = value.IsNull();
-          if (!nulls[depth]) {
-            if (value.type != ValueType::kDouble) {
-              supported = false;
-              break;
-            }
-            values[depth] = value.value.double_value;
-          }
-          ++depth;
-        } else if (instruction.opcode == BytecodeOp::kLoadConstant) {
-          const auto& value = program.Constants()[instruction.operand];
-          values[depth] = value.type == ValueType::kDouble
-                              ? value.value.double_value
-                              : static_cast<double>(value.value.int_value);
-          nulls[depth++] = false;
-        } else {
-          const size_t rhs = --depth;
-          const size_t lhs = depth - 1;
-          nulls[lhs] = nulls[lhs] || nulls[rhs];
-          if (nulls[lhs]) {
-            continue;
-          }
-          switch (instruction.binary) {
-            case BinaryOperation::kAdd:
-              values[lhs] += values[rhs];
-              break;
-            case BinaryOperation::kSubtract:
-              values[lhs] -= values[rhs];
-              break;
-            case BinaryOperation::kMultiply:
-              values[lhs] *= values[rhs];
-              break;
-            case BinaryOperation::kDivide: {
-              if (values[rhs] == 0.0) {
-                return StatusError(StatusCode::kIsInfinity, "division by zero");
-              }
-              const double quotient = values[lhs] / values[rhs];
-              if (std::isfinite(values[lhs]) && std::isfinite(values[rhs]) &&
-                  std::isinf(quotient)) {
-                return StatusError(StatusCode::kIsInfinity, "double overflow");
-              }
-              values[lhs] = quotient;
-              break;
-            }
-            default:
-              break;
-          }
-        }
-      }
-      if (supported) {
-        *out = values[0];
-        *is_null = nulls[0];
+    } else {
+      bool handled = false;
+      RETURN_IF_FAIL(try_eval_pair_double(agg_idx, shape, left_row, right_row,
+                                          out, is_null, &handled));
+      if (handled) {
         return Status::kSuccess;
       }
     }
     ASSIGN_OR_RETURN(Value, child,
                      eval_pair_program(child_programs[agg_idx], shape, scratch,
-                                       left_row, right_row));
+                                       left_row, right_row, agg_idx));
     if (child.IsNull()) {
       *is_null = true;
       return Status::kSuccess;
@@ -3055,10 +3082,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
     ++local.compact_count_inputs;
     if (local.compact_count_log) {
       init_compact_shards(local);
-      uint64_t h = packed_u64 + 0x9e3779b97f4a7c15ULL;
-      h = (h ^ (h >> 30U)) * 0xbf58476d1ce4e5b9ULL;
-      h = (h ^ (h >> 27U)) * 0x94d049bb133111ebULL;
-      h ^= h >> 31U;
+      const uint64_t h = SplitMix64(packed_u64);
       local.compact_split_shards[h & (kCompactSplitShards - 1)].push_back(
           packed_u64);
       return Status::kSuccess;
@@ -3233,7 +3257,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
               ASSIGN_OR_RETURN(
                   Value, child,
                   eval_pair_program(child_programs[src], child_shapes[src],
-                                    scratch, left_row, right_row));
+                                    scratch, left_row, right_row, src));
               if (!child.IsNull()) {
                 group.RawCounts()[s] += 1;
               }
@@ -3280,7 +3304,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
                 ASSIGN_OR_RETURN(
                     Value, child,
                     eval_pair_program(child_programs[src], child_shapes[src],
-                                      scratch, left_row, right_row));
+                                      scratch, left_row, right_row, src));
                 is_null = child.IsNull();
                 if (!is_null) {
                   iv = child.value.int_value;
@@ -3290,7 +3314,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
               ASSIGN_OR_RETURN(
                   Value, child,
                   eval_pair_program(child_programs[src], child_shapes[src],
-                                    scratch, left_row, right_row));
+                                    scratch, left_row, right_row, src));
               is_null = child.IsNull();
               if (!is_null) {
                 iv = child.value.int_value;
@@ -3354,7 +3378,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
               ASSIGN_OR_RETURN(
                   Value, child,
                   eval_pair_program(child_programs[src], child_shapes[src],
-                                    scratch, left_row, right_row));
+                                    scratch, left_row, right_row, src));
               is_null = child.IsNull();
               if (!is_null) {
                 iv = child.value.int_value;
@@ -3389,7 +3413,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       }
       ASSIGN_OR_RETURN(Value, child,
                        eval_pair_program(child_programs[i], child_shapes[i],
-                                         scratch, left_row, right_row));
+                                         scratch, left_row, right_row, i));
       RETURN_IF_FAIL(accumulator.Add(child));
     }
     return Status::kSuccess;
@@ -3625,8 +3649,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       !right_arg.HasSpill() && total_left > 0 && total_left < 96000 &&
       !singleton_right_relation && right_build_count() >= 256 &&
       (left.HasColumnarOnly() || left.InMemoryRows().size() == total_left) &&
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FANOUT_WORK_SPLIT") ==
-          nullptr) {
+      !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_FANOUT_WORK_SPLIT")) {
     const size_t n_samples = std::min<size_t>(total_left, 64);
     const size_t r_total = right_build_count();
     const size_t r_limit = std::min<size_t>(r_total, 65536);
@@ -4514,8 +4537,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   if (workers > 1 && estimated_avg_depth >= 4.0 && !singleton_right_relation &&
       !left.HasSpill() && !left.HasColumnarOnly() && total_left > 0 &&
       total_left <= 65536 && key_buckets.has_value() &&
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FANOUT_WORK_SPLIT") ==
-          nullptr) {
+      !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_FANOUT_WORK_SPLIT")) {
     std::vector<uint64_t> prefix_weight(total_left + 1, 0);
     for (size_t ri = 0; ri < total_left; ++ri) {
       const Row& lr = left.InMemoryRows()[ri];
@@ -4596,9 +4618,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   // A proven unique build bounds the append log by the number of probe
   // rows. Charge vector growth slack before enabling it, and retain local
   // aggregation when the query memory budget cannot cover the log.
-  static const bool compact_log_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_COMPACT_COUNT_LOG") !=
-      nullptr;
+  const bool compact_log_disabled =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_COMPACT_COUNT_LOG");
   const size_t log_entry_bytes =
       compact_split_key_only ? sizeof(uint64_t) : sizeof(CompactCountGroup);
   const size_t est_compact_log_rows = std::max(total_left, effective_left_rows);
@@ -4840,7 +4861,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
         const size_t n_keys = key_shapes.size();
         const auto& rchunks = right_ptr->columnar->chunks;
         size_t n_parts = 1;
-        while (n_parts < workers && n_parts < 16) {
+        while (n_parts < workers) {
           n_parts <<= 1U;
         }
         const size_t part_mask = n_parts - 1;
@@ -4861,20 +4882,11 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
               kh = 0x517cc1b727220a95ULL;
             } else if (pg_types[k] == ValueType::kVarChar) {
               const std::string_view sv = cc.StringAt(rr);
-              // FNV-1a 64-bit over bytes (zero allocation).
-              uint64_t sh = 14695981039346656037ULL;
-              for (const char c : sv) {
-                sh ^= static_cast<uint8_t>(c);
-                sh *= 1099511628211ULL;
-              }
-              kh = sh ^ (sv.size() * 0x9e3779b97f4a7c15ULL);
+              kh = Fnv1a64(sv) ^ (sv.size() * 0x9e3779b97f4a7c15ULL);
             } else {
-              auto z = static_cast<uint64_t>(cc.IntAt(rr));
-              z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-              z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-              kh = z ^ (z >> 31);
+              kh = SplitMix64Finalizer(static_cast<uint64_t>(cc.IntAt(rr)));
             }
-            h ^= kh + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h = HashCombine64(h, kh);
           }
           return h;
         };
@@ -5231,7 +5243,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       } else {
         ASSIGN_OR_RETURN(Value, child,
                          eval_pair_program(child_programs[0], child_shapes[0],
-                                           scratch, &left_row, right_row));
+                                           scratch, &left_row, right_row, 0));
         is_null = child.IsNull();
         if (!is_null) {
           iv = child.value.int_value;
@@ -5339,7 +5351,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
             ASSIGN_OR_RETURN(
                 Value, child,
                 eval_pair_program(child_programs[src], child_shapes[src],
-                                  scratch, &left_row, right_row));
+                                  scratch, &left_row, right_row, src));
             non_null = !child.IsNull();
           }
           if (non_null) {
@@ -5387,7 +5399,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
               ASSIGN_OR_RETURN(
                   Value, child,
                   eval_pair_program(child_programs[src], child_shapes[src],
-                                    scratch, &left_row, right_row));
+                                    scratch, &left_row, right_row, src));
               is_null = child.IsNull();
               if (!is_null) {
                 iv = child.value.int_value;
@@ -5397,7 +5409,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
             ASSIGN_OR_RETURN(
                 Value, child,
                 eval_pair_program(child_programs[src], child_shapes[src],
-                                  scratch, &left_row, right_row));
+                                  scratch, &left_row, right_row, src));
             is_null = child.IsNull();
             if (!is_null) {
               iv = child.value.int_value;
@@ -5545,60 +5557,33 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
         return false;
       }
     }
-    const auto& insts = prog.Instructions();
-    const auto& consts = prog.Constants();
+    PairDoubleArithPlan raw;
+    if (!CompilePairDoubleArithPlan(prog, result.schema, &raw)) {
+      return false;
+    }
     plan->steps.clear();
-    plan->steps.reserve(insts.size());
-    bool can_simplify = true;
-    for (const auto& inst : insts) {
-      CompiledDefDoubleArith::Step st;
-      if (inst.opcode == BytecodeOp::kLoadColumn) {
-        if (inst.operand < def_base_types.size()) {
-          st.kind = def_base_types[inst.operand] == ValueType::kInt64 ? 8 : 0;
-          st.operand = inst.operand;
-        } else {
-          st.kind = 1;
-          st.operand = static_cast<uint32_t>(inst.operand - left_width);
-        }
-      } else if (inst.opcode == BytecodeOp::kLoadConstant) {
-        st.kind = 2;
-        const Value& cv = consts[inst.operand];
-        st.cst = cv.type == ValueType::kDouble
-                     ? cv.value.double_value
-                     : static_cast<double>(cv.value.int_value);
-      } else if (inst.opcode == BytecodeOp::kBinaryDouble ||
-                 inst.opcode == BytecodeOp::kBinaryInt64) {
-        switch (inst.binary) {
-          case BinaryOperation::kAdd:
-            st.kind = 3;
-            break;
-          case BinaryOperation::kSubtract:
-            st.kind = 4;
-            break;
-          case BinaryOperation::kMultiply:
-            st.kind = 5;
-            break;
-          case BinaryOperation::kDivide:
-            st.kind = 6;
-            break;
-          default:
-            can_simplify = false;
-            break;
-        }
-      } else {
-        can_simplify = false;
+    plan->steps.reserve(raw.steps.size());
+    static constexpr uint8_t kDefKinds[] = {0, 2, 3, 4, 5, 6, 7};
+    for (const PairDoubleArithStep& rs : raw.steps) {
+      if (rs.kind == PairDoubleArithStep::Kind::kNeg) {
+        plan->steps.clear();
+        return false;
       }
-      if (st.kind == 6 && !plan->steps.empty() &&
-          plan->steps.back().kind == 2 &&
-          std::isfinite(plan->steps.back().cst) &&
-          std::abs(plan->steps.back().cst) >= 1.0) {
-        st.kind = 7;
-        st.cst = plan->steps.back().cst;
-        plan->steps.pop_back();
+      CompiledDefDoubleArith::Step st{.cst = rs.cst};
+      if (rs.kind == PairDoubleArithStep::Kind::kLoadCol) {
+        const bool is_left = rs.operand < def_base_types.size();
+        st.kind =
+            is_left ? (def_base_types[rs.operand] == ValueType::kInt64 ? 8 : 0)
+                    : 1;
+        st.operand = is_left ? rs.operand
+                             : static_cast<uint32_t>(rs.operand - left_width);
+      } else {
+        st.kind = kDefKinds[static_cast<size_t>(rs.kind)];
       }
       plan->steps.push_back(st);
     }
-    if (can_simplify && plan->steps.size() == 8 && plan->steps[0].kind == 0 &&
+    plan->pattern = CompiledDefDoubleArith::Pattern::kGeneral;
+    if (plan->steps.size() == 8 && plan->steps[0].kind == 0 &&
         plan->steps[1].kind == 0 && plan->steps[2].kind == 4 &&
         plan->steps[3].kind == 0 && plan->steps[4].kind == 4 &&
         plan->steps[5].kind == 0 && plan->steps[6].kind == 3 &&
@@ -5607,15 +5592,15 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       plan->fast_cols = {plan->steps[0].operand, plan->steps[1].operand,
                          plan->steps[3].operand, plan->steps[5].operand};
       plan->fast_div = plan->steps[7].cst;
-    } else if (can_simplify && plan->steps.size() == 4 &&
-               plan->steps[0].kind == 0 && plan->steps[1].kind == 0 &&
-               plan->steps[2].kind == 4 && plan->steps[3].kind == 7) {
+    } else if (plan->steps.size() == 4 && plan->steps[0].kind == 0 &&
+               plan->steps[1].kind == 0 && plan->steps[2].kind == 4 &&
+               plan->steps[3].kind == 7) {
       plan->pattern = CompiledDefDoubleArith::Pattern::kSubDivConst;
       plan->fast_cols[0] = plan->steps[0].operand;
       plan->fast_cols[1] = plan->steps[1].operand;
       plan->fast_div = plan->steps[3].cst;
-    } else if (can_simplify && plan->steps.size() == 3 &&
-               plan->steps[0].kind == 0 && plan->steps[1].kind == 0 &&
+    } else if (plan->steps.size() == 3 && plan->steps[0].kind == 0 &&
+               plan->steps[1].kind == 0 &&
                (plan->steps[2].kind == 4 || plan->steps[2].kind == 3)) {
       plan->pattern = plan->steps[2].kind == 4
                           ? CompiledDefDoubleArith::Pattern::kSub
@@ -6317,8 +6302,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       !fusion->having && !fusion->post_having_active &&
       fusion->topn_limit == 0 && !fusion->rollup_count_distribution &&
       !result.HasSpill() && !fusion->select_items.empty() &&
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_JIT_DENSE_SPLIT") ==
-          nullptr) {
+      !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_JIT_DENSE_SPLIT")) {
     const auto& pk0 = def_pk_groups[0];
     const uint64_t r_card =
         layout.split_uses_right_subgid ? layout.split_right_subgid_count : 1ULL;
@@ -6755,7 +6739,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       ((layout.use_left_packed_key && layout.left_pack_unpack_only) ||
        (layout.use_split_key_gid && layout.split_key_unpack_only) ||
        (layout.packed_2x32_group_key && layout.packed_2x32_unpack_only)) &&
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RADIX_AGG") == nullptr) {
+      !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_RADIX_AGG")) {
     const bool radix_def_path =
         (deferred_left_probe != nullptr && def_group_cell_probe &&
          (def_pk_groups.empty() ||
@@ -7698,7 +7682,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   };
 
   const bool track_group_phases =
-      ::tinylamb::platform::GetEnv("TINYLAMB_GROUP_PHASES") != nullptr &&
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_GROUP_PHASES") &&
       effective_left_rows >= 100000;
   std::chrono::steady_clock::time_point phase_probe_begin = join_begin;
   std::chrono::steady_clock::time_point phase_merge_begin = join_begin;
@@ -7956,10 +7940,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
         size_t total_entries = 0;
         for (auto& local : locals) {
           for (const auto& entry : local.compact_counts) {
-            uint64_t h = entry.hash + 0x9e3779b97f4a7c15ULL;
-            h = (h ^ (h >> 30U)) * 0xbf58476d1ce4e5b9ULL;
-            h = (h ^ (h >> 27U)) * 0x94d049bb133111ebULL;
-            h ^= h >> 31U;
+            const uint64_t h = SplitMix64(entry.hash);
             pre_entries[h & (kCompactSplitShards - 1)].push_back(
                 PreSplitEntry{.key = entry.hash, .count = entry.count});
             ++total_entries;
@@ -8101,17 +8082,15 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       }
       const size_t merge_workers =
           std::min(locals.size(), ParallelWorkerCount(partial_count / 4096));
-      static const bool merge_disabled =
-          ::tinylamb::platform::GetEnv(
-              "TINYLAMB_DISABLE_FUSED_PARTITION_MERGE") != nullptr;
+      const bool merge_disabled = ::tinylamb::platform::EnvTruthy(
+          "TINYLAMB_DISABLE_FUSED_PARTITION_MERGE");
       auto merge_charge = !merge_disabled && merge_workers > 1 &&
                                   partial_count <= SIZE_MAX / 256
                               ? TryReserveQueryMemory(partial_count * 256)
                               : nullptr;
       if (merge_charge) {
-        static const bool prefilter_disabled =
-            ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_COUNT_PREFILTER") !=
-            nullptr;
+        const bool prefilter_disabled =
+            ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_COUNT_PREFILTER");
         uint8_t prefilter_limit = 0;
         if (!prefilter_disabled) {
           if (layout.compact_integer_threshold &&
@@ -8902,34 +8881,31 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
     }
   }
   size_t total_worker_groups = 0;
+  auto extract_single_int_key = [&](const FusedGroup& group,
+                                    int64_t* out_key) -> bool {
+    Value col_tmp;
+    const Value* cell = nullptr;
+    if (group.key.values_.size() == 1) {
+      cell = group.key.values_.data();
+    } else if (all_direct_group_keys &&
+               (group.rep_left != nullptr ||
+                group.rep_col_chunk != std::numeric_limits<uint32_t>::max() ||
+                group.rep_right_idx != kInvalidRightIdx)) {
+      cell = &read_group_pair_cell(group, int_group_slot, &col_tmp);
+    }
+    if (cell != nullptr && !cell->IsNull() && cell->type == int_group_type &&
+        !cell->IsUnsigned()) {
+      *out_key = cell->value.int_value;
+      return true;
+    }
+    return false;
+  };
   if (!use_group_ptrs) {
     for (const FusedWorkerLocal& local : locals) {
       total_worker_groups += local.groups.size();
     }
-    auto extract_single_int_key = [&](const FusedGroup& group,
-                                      int64_t* out_key) -> bool {
-      Value col_tmp;
-      const Value* cell = nullptr;
-      if (group.key.values_.size() == 1) {
-        cell = group.key.values_.data();
-      } else if (all_direct_group_keys &&
-                 (group.rep_left != nullptr ||
-                  group.rep_col_chunk != std::numeric_limits<uint32_t>::max() ||
-                  group.rep_right_idx != kInvalidRightIdx)) {
-        cell = &read_group_pair_cell(group, int_group_slot, &col_tmp);
-      }
-      if (cell != nullptr && !cell->IsNull() && cell->type == int_group_type &&
-          !cell->IsUnsigned()) {
-        *out_key = cell->value.int_value;
-        return true;
-      }
-      return false;
-    };
     auto mix_int_partition = [](int64_t key) noexcept -> uint64_t {
-      auto x = static_cast<uint64_t>(key) + 0x9e3779b97f4a7c15ULL;
-      x = (x ^ (x >> 30U)) * 0xbf58476d1ce4e5b9ULL;
-      x = (x ^ (x >> 27U)) * 0x94d049bb133111ebULL;
-      return x ^ (x >> 31U);
+      return SplitMix64(static_cast<uint64_t>(key));
     };
     const size_t merge_workers = std::min(
         locals.size(), ParallelWorkerCount(total_worker_groups / 8192));
@@ -8946,8 +8922,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
         (raw_aggregates.raw_sum_fusion || raw_aggregates.raw_count_fusion ||
          fusion->aggregates.empty()) &&
         (partitionable_hash || partitionable_int) &&
-        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RAW_PARTITION_MERGE") ==
-            nullptr;
+        !::tinylamb::platform::EnvTruthy(
+            "TINYLAMB_DISABLE_RAW_PARTITION_MERGE");
     auto partition_charge =
         partitionable && total_worker_groups <= SIZE_MAX / 128
             ? TryReserveQueryMemory(total_worker_groups * 128)
@@ -9116,9 +9092,19 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       }
     }
   }
-  if (!use_group_ptrs) {
-    if (total_worker_groups > 0) {
-      groups.reserve(total_worker_groups);
+  std::shared_ptr<QueryMemoryCharge> merge_charge;
+  if (!use_group_ptrs && total_worker_groups > 0) {
+    const bool single_move =
+        groups.empty() && offsets.empty() &&
+        std::ranges::any_of(locals, [&](const FusedWorkerLocal& l) {
+          return l.offsets.empty() && l.groups.size() == total_worker_groups;
+        });
+    constexpr size_t kMergeBytes = sizeof(FusedGroup) + 48;
+    if (!single_move && (total_worker_groups > SIZE_MAX / kMergeBytes ||
+                         !(merge_charge = TryReserveQueryMemory(
+                               total_worker_groups * kMergeBytes)))) {
+      fusion->post_having_applied = false;
+      return not_fusable("merge exceeds budget");
     }
     for (FusedWorkerLocal& local : locals) {
       if (groups.empty() && offsets.empty() && local.offsets.empty() &&
@@ -9136,31 +9122,17 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
         }
         continue;
       }
-      if (groups.empty() && total_worker_groups > 0) {
+      if (groups.empty() && !local.groups.empty()) {
         int_merge_offsets.Reserve(total_worker_groups);
+        groups.reserve(total_worker_groups);
       }
       for (FusedGroup& group : local.groups) {
         bool inserted = false;
-        size_t target_idx = 0;
-        Value single_int_tmp;
-        const Value* single_int_cell = nullptr;
-        if (int_group_key) {
-          if (group.key.values_.size() == 1) {
-            single_int_cell = group.key.values_.data();
-          } else if (all_direct_group_keys &&
-                     (group.rep_left != nullptr ||
-                      group.rep_col_chunk !=
-                          std::numeric_limits<uint32_t>::max() ||
-                      group.rep_right_idx != kInvalidRightIdx)) {
-            single_int_cell =
-                &read_group_pair_cell(group, int_group_slot, &single_int_tmp);
-          }
-        }
-        if (single_int_cell != nullptr && !single_int_cell->IsNull() &&
-            single_int_cell->type == int_group_type &&
-            !single_int_cell->IsUnsigned()) {
-          size_t* slot = int_merge_offsets.TryEmplace(
-              single_int_cell->value.int_value, &inserted);
+        size_t target_idx = SIZE_MAX;
+        int64_t single_int_key = 0;
+        if (int_group_key && extract_single_int_key(group, &single_int_key)) {
+          size_t* slot =
+              int_merge_offsets.TryEmplace(single_int_key, &inserted);
           if (inserted) {
             *slot = groups.size();
           }
@@ -9183,12 +9155,9 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
             target_idx = *slot;
           } else {
             ensure_group_key(groups[*slot]);
-            ensure_group_key(group);
-            auto [iter, ins] = offsets.emplace(group.key, groups.size());
-            inserted = ins;
-            target_idx = iter->second;
           }
-        } else {
+        }
+        if (target_idx == SIZE_MAX) {
           ensure_group_key(group);
           auto [iter, ins] = offsets.emplace(group.key, groups.size());
           inserted = ins;
@@ -9211,7 +9180,17 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
           FusedGroup& destination = groups[target_idx];
           for (size_t i = 0; i < fusion->aggregates.size(); ++i) {
             AggregateAccumulator& target = states[destination.state_offset + i];
-            RETURN_IF_FAIL(target.Merge(local.states[group.state_offset + i]));
+            const AggregateAccumulator& other =
+                local.states[group.state_offset + i];
+            const auto* agg = fusion->aggregates[i];
+            if (agg->GetType() == AggregationType::kAnyValue &&
+                !agg->NeedsGroupContext()) {
+              if (!target.IsDone() && other.IsDone()) {
+                RETURN_IF_FAIL(target.Add(other.extreme));
+              }
+            } else {
+              RETURN_IF_FAIL(target.Merge(other));
+            }
           }
         }
       }
@@ -9312,15 +9291,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
         }
       }
     } else {
-      for (Row& row : result.rows) {
-        for (Value& cell : row.values_) {
-          if (cell.type == ValueType::kVarChar && cell.owned_data.empty() &&
-              !cell.value.varchar_value.empty()) {
-            cell.owned_data.assign(cell.value.varchar_value);
-            cell.value.varchar_value = cell.owned_data;
-          }
-        }
-      }
+      OwnRowVarchars(result.rows);
     }
   }
   const size_t final_group_count = use_group_ptrs
@@ -9376,51 +9347,48 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
               << " groups=" << final_group_count << "\n";
   }
   if (debug_fusion) {
-    std::cerr << "[fusion] fused groups=" << final_group_count
-              << " dense=" << use_dense_int_rows
-              << " unique=" << use_unique_int_table
-              << " radix=" << use_radix_agg
-              << " def_cell=" << def_group_cell_probe
-              << " dense_split=" << use_dense_split_direct_gid
-              << " split_unpack=" << layout.split_key_unpack_only
-              << " left_pack_unpack=" << layout.left_pack_unpack_only
-              << " packed2x32_unpack=" << layout.packed_2x32_unpack_only
-              << " ordered_sum=" << static_cast<bool>(ordered_sum_charge)
-              << " shared_gid=" << use_shared_direct_gid
-              << " workers=" << workers
-              << " single_double=" << single_double_sum
-              << " count_star=" << raw_aggregates.count_star_only
-              << " preassigned=" << use_preassigned_build_groups
-              << " right_keys=" << right_only_group_keys
-              << " residual=" << residual_programs.size()
-              << " numprobe=" << left_numeric_probe
-              << " deferred=" << (deferred_left_probe != nullptr) << " pk="
-              << (deferred_left_probe == nullptr
-                      ? 0
-                      : deferred_left_probe->pk_lookups.size())
-              << " raw=" << raw_aggregates.raw_sum_fusion
-              << " aggs=" << agg_count << " darith="
-              << (!double_arithmetic.empty() && double_arithmetic[0])
-              << " width=" << left_width << " keys=";
+    const auto b = [](bool v) { return v ? 1 : 0; };
+    const bool mono =
+        deferred_left_probe && !left_columns.empty() &&
+        left_columns[0] < deferred_left_probe->projection.size() &&
+        deferred_left_probe->projection[left_columns[0]] <
+            deferred_left_probe->store->column_is_monotonic.size() &&
+        deferred_left_probe->store->column_is_monotonic
+                [deferred_left_probe->projection[left_columns[0]]] != 0;
+    std::fprintf(
+        stderr,
+        "[fusion] fused groups=%zu dense=%d unique=%d radix=%d def_cell=%d"
+        " dense_split=%d split_unpack=%d left_pack_unpack=%d"
+        " packed2x32_unpack=%d ordered_sum=%d shared_gid=%d workers=%zu"
+        " single_double=%d count_star=%d preassigned=%d right_keys=%d"
+        " residual=%zu numprobe=%d deferred=%d pk=%zu raw=%d aggs=%zu"
+        " darith=%d width=%zu keys=",
+        final_group_count, b(use_dense_int_rows), b(use_unique_int_table),
+        b(use_radix_agg), b(def_group_cell_probe),
+        b(use_dense_split_direct_gid), b(layout.split_key_unpack_only),
+        b(layout.left_pack_unpack_only), b(layout.packed_2x32_unpack_only),
+        b(static_cast<bool>(ordered_sum_charge)), b(use_shared_direct_gid),
+        workers, b(single_double_sum), b(raw_aggregates.count_star_only),
+        b(use_preassigned_build_groups), b(right_only_group_keys),
+        residual_programs.size(), b(left_numeric_probe),
+        b(deferred_left_probe != nullptr),
+        deferred_left_probe ? deferred_left_probe->pk_lookups.size()
+                            : size_t{0},
+        b(raw_aggregates.raw_sum_fusion), agg_count,
+        b(!double_arithmetic.empty() && double_arithmetic[0]), left_width);
     for (size_t ki = 0; ki < key_programs.size() && ki < 10; ++ki) {
-      std::cerr << key_shapes[ki].direct_column << ",";
+      std::fprintf(stderr, "%d,", key_shapes[ki].direct_column);
     }
-    std::cerr << " kinds=";
+    std::fprintf(stderr, " kinds=");
     for (size_t ai = 0; ai < agg_count && ai < 4; ++ai) {
-      std::cerr << static_cast<int>(raw_aggregates.raw_agg_kinds[ai]) << ":"
-                << child_shapes[ai].mul_col0 << "/" << child_shapes[ai].mul_col1
-                << "/" << child_shapes[ai].direct_column << ",";
+      std::fprintf(stderr, "%d:%d/%d/%d,",
+                   static_cast<int>(raw_aggregates.raw_agg_kinds[ai]),
+                   child_shapes[ai].mul_col0, child_shapes[ai].mul_col1,
+                   child_shapes[ai].direct_column);
     }
-    std::cerr << " pre_groups=" << pre_group_count
-              << " ranked=" << ranked_int_rows.size() << " monotonic="
-              << (deferred_left_probe != nullptr && !left_columns.empty() &&
-                  left_columns[0] < deferred_left_probe->projection.size() &&
-                  deferred_left_probe->projection[left_columns[0]] <
-                      deferred_left_probe->store->column_is_monotonic.size() &&
-                  deferred_left_probe->store->column_is_monotonic
-                          [deferred_left_probe->projection[left_columns[0]]] !=
-                      0)
-              << " left=" << effective_left_rows << "\n";
+    std::fprintf(stderr, " pre_groups=%zu ranked=%zu monotonic=%d left=%zu\n",
+                 pre_group_count, ranked_int_rows.size(), b(mono),
+                 effective_left_rows);
   }
   return std::optional<Relation>(std::move(result));
 }
