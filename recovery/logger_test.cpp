@@ -1108,4 +1108,29 @@ TEST_F(LoggerTest, ReadFdCacheExceedsEightSegmentsAndFdLogicalSizeMatches) {
   RemoveLogAndSegments(log_name_);
 }
 
+TEST_F(LoggerTest, WaitForDurableFastPathAndAdviseEarlyExit) {
+  l_.reset();
+  RemoveLogAndSegments(log_name_);
+  constexpr size_t kSeg = 256;
+  const std::string rec_bytes =
+      LogRecord::InsertingLogRecord(0, 1, 1, 0, std::string(150, 'w'))
+          .Serialize();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Logger>, fixed,
+                        Logger::Create(log_name_, 4096, 1, kSeg, true));
+  for (size_t i = 0; i < 6; ++i) {
+    ASSERT_TRUE(fixed->AddLog(rec_bytes).HasValue());
+  }
+  const lsn_t end = fixed->BufferedLSN();
+
+  ASSERT_SUCCESS(fixed->WaitForDurable(end));
+  ASSERT_SUCCESS(fixed->WaitForDurable(end));
+  ASSERT_SUCCESS(fixed->WaitForDurable(0));
+  fixed->AdviseOldBytesDurable(kSeg);
+  fixed->AdviseOldBytesDurable(end);
+
+  EXPECT_GE(fixed->DurableLSN(), end);
+  ASSERT_SUCCESS(fixed->Finish());
+  RemoveLogAndSegments(log_name_);
+}
+
 }  // namespace tinylamb

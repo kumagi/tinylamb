@@ -22,12 +22,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -36,6 +38,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/container_util.hpp"
 #include "common/exception_status.hpp"
 #include "common/hash.hpp"
 #include "common/log_message.hpp"
@@ -714,15 +717,62 @@ StatusOr<lsn_t> RecoveryManager::ValidLogEnd(lsn_t from) const {
 class RecoveryManager::BufferedWalReader {
  public:
   static constexpr size_t kMinReadAheadBytes = 4096;
+  static constexpr size_t kBackwardTailBytes = size_t{16} << 10;  // 16 KiB
+  static constexpr size_t kBackwardReadAheadBytes = size_t{256}
+                                                    << 10;       // 256 KiB
   static constexpr size_t kMaxReadAheadBytes = size_t{2} << 20;  // 2 MiB
   static constexpr size_t kMaxParallelReadAheadTotalBytes =
       size_t{32} << 20;  // 32 MiB cap across parallel Pass-1 workers
 
+  struct ForwardScanConfig {
+    const Logger* ring_logger{nullptr};
+    lsn_t disk_limit{0};
+    size_t buf_bytes{kMinReadAheadBytes};
+  };
+
+  static ForwardScanConfig MakeForwardScanConfig(
+      const RecoveryManager& rm, lsn_t first_lsn, lsn_t end_lsn,
+      const Logger* fallback_logger) {
+    const Logger* ring_logger =
+        fallback_logger != nullptr ? fallback_logger : rm.logger_;
+    const lsn_t disk_limit =
+        ring_logger != nullptr ? std::min(end_lsn, ring_logger->CommittedLSN())
+                               : end_lsn;
+    const size_t buf_bytes = disk_limit > first_lsn
+                                 ? static_cast<size_t>(std::clamp<lsn_t>(
+                                       disk_limit - first_lsn,
+                                       kMinReadAheadBytes, kMaxReadAheadBytes))
+                                 : kMinReadAheadBytes;
+    return {.ring_logger = ring_logger,
+            .disk_limit = disk_limit,
+            .buf_bytes = buf_bytes};
+  }
+
+  static WalScanStep FailScan(WalScanStep step, lsn_t at,
+                              lsn_t* failed_lsn_out) noexcept {
+    if (failed_lsn_out != nullptr) {
+      *failed_lsn_out = at;
+    }
+    return step;
+  }
+
+  static WalScanStep StepForReadFailure(LogReadStatus status) noexcept {
+    return (status == LogReadStatus::kCorrupt ||
+            status == LogReadStatus::kShort)
+               ? WalScanStep::kCorrupt
+               : WalScanStep::kUnavailable;
+  }
+
   BufferedWalReader(const RecoveryManager& rm, lsn_t logical_end,
-                    size_t target_buffer_bytes)
+                    size_t target_buffer_bytes,
+                    std::optional<lsn_t> disk_limit_override = std::nullopt,
+                    const Logger* ring_logger = nullptr)
       : rm_(rm),
+        ring_logger_(ring_logger != nullptr ? ring_logger : rm.logger_),
         logical_end_(logical_end),
-        disk_limit_(ComputeDiskLimit(rm, logical_end)) {
+        disk_limit_(disk_limit_override.has_value()
+                        ? std::min(logical_end, *disk_limit_override)
+                        : ComputeDiskLimit(rm, logical_end)) {
     const size_t cap = std::clamp<size_t>(
         target_buffer_bytes, kMinReadAheadBytes, kMaxReadAheadBytes);
     try {
@@ -734,6 +784,16 @@ class RecoveryManager::BufferedWalReader {
   }
 
   [[nodiscard]] LogReadResult ReadRecord(lsn_t lsn, LogRecord* dst) {
+    return ReadRecordWithFill(lsn, dst, /*backward=*/false);
+  }
+
+  [[nodiscard]] LogReadResult ReadRecordBackward(lsn_t lsn, LogRecord* dst) {
+    return ReadRecordWithFill(lsn, dst, /*backward=*/true);
+  }
+
+ private:
+  [[nodiscard]] LogReadResult ReadRecordWithFill(lsn_t lsn, LogRecord* dst,
+                                                 bool backward) {
     constexpr size_t kMinHeader = 8;
     if (rm_.format_status_ != Status::kSuccess) {
       return {.status = LogReadStatus::kUnavailable};
@@ -749,7 +809,8 @@ class RecoveryManager::BufferedWalReader {
             lsn >= buf_start_lsn_ &&
             buf_start_lsn_ + buf_len_ >= cur_seg_readable_end_;
         if (!already_at_seg_end) {
-          const ReadAtStatus fill_st = FillWindow(lsn);
+          const ReadAtStatus fill_st =
+              backward ? FillWindowBackward(lsn) : FillWindow(lsn);
           if (fill_st == ReadAtStatus::kUnavailable) {
             return {.status = LogReadStatus::kUnavailable};
           }
@@ -779,7 +840,8 @@ class RecoveryManager::BufferedWalReader {
         if (total_len <= buf_len_ - off) {
           return DeserializeRecord(hdr, total_len, dst);
         }
-        if (total_len <= buf_.size() && lsn <= cur_seg_readable_end_ &&
+        if (!backward && total_len <= buf_.size() &&
+            lsn <= cur_seg_readable_end_ &&
             total_len <= cur_seg_readable_end_ - lsn) {
           const ReadAtStatus fill_st = FillWindow(lsn);
           if (fill_st == ReadAtStatus::kUnavailable) {
@@ -843,6 +905,7 @@ class RecoveryManager::BufferedWalReader {
     return DeserializeRecord(overflow_buf_.data(), total_len, dst);
   }
 
+ public:
   [[nodiscard]] std::optional<lsn_t> PreRollPaddingEnd(
       lsn_t lsn, bool* missing_successor = nullptr) {
     if (missing_successor != nullptr) {
@@ -1077,6 +1140,39 @@ class RecoveryManager::BufferedWalReader {
     return ReadAtStatus::kComplete;
   }
 
+  ReadAtStatus FillWindowBackward(lsn_t lsn) {
+    if (rm_.segment_size_ == 0) {
+      buf_len_ = 0;
+      return ReadAtStatus::kUnavailable;
+    }
+    if (lsn >= disk_limit_) {
+      buf_start_lsn_ = lsn;
+      buf_len_ = 0;
+      return ReadAtStatus::kEof;
+    }
+    const size_t seg_idx = Logger::SegmentIndex(lsn, rm_.segment_size_);
+    if (!BindSegment(seg_idx, lsn)) {
+      buf_len_ = 0;
+      return ReadAtStatus::kUnavailable;
+    }
+    if (lsn >= cur_seg_readable_end_) {
+      buf_start_lsn_ = lsn;
+      buf_len_ = 0;
+      return ReadAtStatus::kEof;
+    }
+    const lsn_t seg_base = cached_unmigrated_base_
+                               ? 0
+                               : static_cast<lsn_t>(seg_idx) *
+                                     static_cast<lsn_t>(rm_.segment_size_);
+    const lsn_t tail_avail = cur_seg_readable_end_ - lsn;
+    const lsn_t tail = std::min<lsn_t>(
+        tail_avail, std::min<size_t>(kBackwardTailBytes, buf_.size()));
+    const size_t head_budget = buf_.size() - static_cast<size_t>(tail);
+    const lsn_t win_start =
+        (lsn - seg_base > head_budget) ? (lsn - head_budget) : seg_base;
+    return FillWindow(win_start);
+  }
+
   ReadAtResult ReadSpan(lsn_t lsn, char* dst, size_t len) {
     if (len == 0) {
       return {.bytes = 0, .status = ReadAtStatus::kComplete};
@@ -1093,11 +1189,22 @@ class RecoveryManager::BufferedWalReader {
                     done == 0 ? ReadAtStatus::kEof : ReadAtStatus::kTruncated};
       }
       if (absolute >= disk_limit_) {
+        const size_t tail_want = static_cast<size_t>(
+            std::min<lsn_t>(len - done, logical_end_ - absolute));
+        if (ring_logger_ != nullptr &&
+            ring_logger_->TryCopyBuffered(absolute, dst + done, tail_want)) {
+          done += tail_want;
+          return {.bytes = done,
+                  .status = done == len ? ReadAtStatus::kComplete
+                                        : ReadAtStatus::kTruncated};
+        }
         const ReadAtResult tail =
-            rm_.ReadAtDetailed(absolute, dst + done, len - done);
+            rm_.ReadAtDetailed(absolute, dst + done, tail_want);
         done += tail.bytes;
         if (tail.status == ReadAtStatus::kComplete) {
-          return {.bytes = done, .status = ReadAtStatus::kComplete};
+          return {.bytes = done,
+                  .status = done == len ? ReadAtStatus::kComplete
+                                        : ReadAtStatus::kTruncated};
         }
         if (tail.status == ReadAtStatus::kEof && done > 0) {
           return {.bytes = done, .status = ReadAtStatus::kTruncated};
@@ -1136,6 +1243,7 @@ class RecoveryManager::BufferedWalReader {
   }
 
   const RecoveryManager& rm_;
+  const Logger* ring_logger_{nullptr};
   lsn_t logical_end_{0};
   lsn_t disk_limit_{0};
   std::vector<char> buf_;
@@ -1152,6 +1260,151 @@ class RecoveryManager::BufferedWalReader {
   bool has_fixed_logical_size_{false};
   size_t cached_fixed_logical_size_{0};
 };
+
+RecoveryManager::WalScanStep RecoveryManager::WalkWalRecordsForward(
+    lsn_t first_lsn, lsn_t end_lsn,
+    const std::function<void(lsn_t, LogRecord&, size_t)>& on_record,
+    lsn_t* failed_lsn_out, const Logger* fallback_logger) const {
+  if (first_lsn >= end_lsn) {
+    return WalScanStep::kRecord;
+  }
+  try {
+    const auto cfg = BufferedWalReader::MakeForwardScanConfig(
+        *this, first_lsn, end_lsn, fallback_logger);
+    BufferedWalReader reader(*this, end_lsn, cfg.buf_bytes, cfg.disk_limit,
+                             cfg.ring_logger);
+    LogRecord record;
+    lsn_t cur = first_lsn;
+    while (cur < end_lsn) {
+      lsn_t next_cur = 0;
+      const LogReadResult res = reader.ReadRecord(cur, &record);
+      if (res.status == LogReadStatus::kComplete) {
+        const size_t rec_size = record.Size();
+        if (rec_size == 0 ||
+            rec_size > std::numeric_limits<lsn_t>::max() - cur) {
+          return BufferedWalReader::FailScan(WalScanStep::kCorrupt, cur,
+                                             failed_lsn_out);
+        }
+        on_record(cur, record, rec_size);
+        next_cur = cur + static_cast<lsn_t>(rec_size);
+      } else {
+        bool missing_successor = false;
+        if (const auto next = reader.PreRollPaddingEnd(cur, &missing_successor);
+            next.has_value()) {
+          next_cur = *next;
+        } else {
+          return BufferedWalReader::FailScan(
+              BufferedWalReader::StepForReadFailure(res.status), cur,
+              failed_lsn_out);
+        }
+      }
+      if (next_cur <= cur) {
+        return BufferedWalReader::FailScan(WalScanStep::kCorrupt, cur,
+                                           failed_lsn_out);
+      }
+      cur = next_cur;
+    }
+    return WalScanStep::kRecord;
+  } catch (const std::bad_alloc&) {
+    return BufferedWalReader::FailScan(WalScanStep::kUnavailable, first_lsn,
+                                       failed_lsn_out);
+  } catch (const std::exception&) {
+    return BufferedWalReader::FailScan(WalScanStep::kUnavailable, first_lsn,
+                                       failed_lsn_out);
+  }
+}
+
+RecoveryManager::WalScanStep RecoveryManager::ReadWalRecordsAtLsns(
+    std::span<const lsn_t> lsns, lsn_t end_lsn,
+    const std::function<bool(lsn_t, LogRecord&, size_t)>& on_record,
+    lsn_t* failed_lsn_out, const Logger* fallback_logger) const {
+  if (lsns.empty()) {
+    return WalScanStep::kRecord;
+  }
+  lsn_t cur = lsns.front();
+  if (cur >= end_lsn) {
+    return BufferedWalReader::FailScan(WalScanStep::kCorrupt, cur,
+                                       failed_lsn_out);
+  }
+  try {
+    const auto cfg = BufferedWalReader::MakeForwardScanConfig(
+        *this, cur, end_lsn, fallback_logger);
+    BufferedWalReader reader(*this, end_lsn, cfg.buf_bytes, cfg.disk_limit,
+                             cfg.ring_logger);
+    LogRecord record;
+    lsn_t min_next_lsn = 0;
+    for (const lsn_t target : lsns) {
+      cur = target;
+      if (cur >= end_lsn || cur < min_next_lsn) {
+        return BufferedWalReader::FailScan(WalScanStep::kCorrupt, cur,
+                                           failed_lsn_out);
+      }
+      const LogReadResult res = reader.ReadRecord(cur, &record);
+      if (res.status != LogReadStatus::kComplete) {
+        return BufferedWalReader::FailScan(
+            BufferedWalReader::StepForReadFailure(res.status), cur,
+            failed_lsn_out);
+      }
+      const size_t rec_size = record.Size();
+      if (rec_size == 0 || rec_size > end_lsn - cur) {
+        return BufferedWalReader::FailScan(WalScanStep::kCorrupt, cur,
+                                           failed_lsn_out);
+      }
+      if (!on_record(cur, record, rec_size)) {
+        return WalScanStep::kRecord;
+      }
+      min_next_lsn = cur + static_cast<lsn_t>(rec_size);
+    }
+    return WalScanStep::kRecord;
+  } catch (const std::bad_alloc&) {
+    return BufferedWalReader::FailScan(WalScanStep::kUnavailable, cur,
+                                       failed_lsn_out);
+  } catch (const std::exception&) {
+    return BufferedWalReader::FailScan(WalScanStep::kUnavailable, cur,
+                                       failed_lsn_out);
+  }
+}
+
+void RecoveryManager::WalkWalRecordsBackward(
+    lsn_t start_lsn,
+    const std::function<std::optional<lsn_t>(lsn_t, LogRecord&, size_t)>&
+        on_record,
+    const Logger* fallback_logger) const {
+  try {
+    const Logger* ring_logger =
+        fallback_logger != nullptr ? fallback_logger : logger_;
+    const lsn_t disk_limit = ring_logger != nullptr
+                                 ? ring_logger->CommittedLSN()
+                                 : std::numeric_limits<lsn_t>::max();
+    const size_t buf_bytes = static_cast<size_t>(
+        std::min<lsn_t>(start_lsn, BufferedWalReader::kBackwardReadAheadBytes -
+                                       BufferedWalReader::kBackwardTailBytes) +
+        BufferedWalReader::kBackwardTailBytes);
+    BufferedWalReader reader(*this, std::numeric_limits<lsn_t>::max(),
+                             buf_bytes, disk_limit, ring_logger);
+    LogRecord record;
+    lsn_t cur = start_lsn;
+    while (true) {
+      const LogReadResult res = reader.ReadRecordBackward(cur, &record);
+      if (res.status != LogReadStatus::kComplete) {
+        return;
+      }
+      const size_t rec_size = record.Size();
+      if (rec_size == 0) {
+        return;
+      }
+      const std::optional<lsn_t> next = on_record(cur, record, rec_size);
+      if (!next.has_value()) {
+        return;
+      }
+      cur = *next;
+    }
+  } catch (const std::bad_alloc&) {
+    return;
+  } catch (const std::exception&) {
+    return;
+  }
+}
 
 StatusOr<lsn_t> RecoveryManager::ValidLogEndStatus(lsn_t from) const {
   ASSIGN_OR_RETURN(lsn_t, filesize, LogEndStatus());
@@ -1442,7 +1695,8 @@ Status RecoveryManager::RecoverFrom(lsn_t checkpoint_lsn,
     // WAL prefix `[scan_start, valid_end)`, all committed transactions, maximum
     // transaction ID, and per-(owner, page) maximum destroy LSNs in a single
     // buffered scan — eliminating the legacy pre-scan pass (`ValidLogEndStatus`
-    // before Pass 1).
+    // before Pass 1). Large WALs (>4096 segments) process in parallel 4096-
+    // segment windows rather than falling back to a serial scan.
     // Lean proof:
     // lean/TinylambOpt/ResearchProofs/RestartRaces/Goal_Recovery_DestroySummary.lean
     // (sound): independent per-segment Pass-1 summaries (max owner, commits,
@@ -1478,10 +1732,13 @@ Status RecoveryManager::RecoverFrom(lsn_t checkpoint_lsn,
       Status error{Status::kSuccess};
     };
     RecoveryMetaCharge destroy_meta{"destroy-floor"};
+    constexpr size_t kDestroySummaryEntryBytes =
+        sizeof(std::pair<const DestroyOwnerPageKey, lsn_t>) +
+        (2 * sizeof(void*));
+    std::unordered_map<DestroyOwnerPageKey, lsn_t, DestroyOwnerPageHash>
+        global_destroy_max;
     txn_id_t max_seen_txn = pm_ != nullptr ? pm_->MaxCommittedTxnId() : 0;
-    std::vector<Pass1SegmentSummary> summaries;
     lsn_t valid_end = scan_start;
-    bool streamed_pass1 = false;
 
     const size_t single_scan_buf_bytes =
         scan_start < on_disk
@@ -1493,14 +1750,10 @@ Status RecoveryManager::RecoverFrom(lsn_t checkpoint_lsn,
       const size_t first_seg = Logger::SegmentIndex(scan_start, segment_size_);
       const size_t last_seg = Logger::SegmentIndex(on_disk - 1, segment_size_);
       const size_t num_segs = last_seg - first_seg + 1;
-      constexpr size_t kMaxParallelPass1Segments = 4096;
-      if (num_segs == 1 || num_segs > kMaxParallelPass1Segments) {
-        // Bounded-memory streaming Pass 1: handles single-segment WALs without
-        // summary-vector overhead and avoids allocating num_segs slots when a
-        // small segment_size spans a large LSN range.
-        streamed_pass1 = true;
-        summaries.resize(1);
-        Pass1SegmentSummary& out = summaries[0];
+      constexpr size_t kPass1BatchSegments = 4096;
+      if (num_segs == 1) {
+        // Bounded-memory streaming Pass 1 for single-segment WALs: merges
+        // directly without intermediate per-segment vectors.
         BufferedWalReader reader(*this, on_disk, single_scan_buf_bytes);
         lsn_t offset = scan_start;
         LogRecord log;
@@ -1536,188 +1789,248 @@ Status RecoveryManager::RecoverFrom(lsn_t checkpoint_lsn,
           } else if (log.type == LogType::kSystemDestroyPage &&
                      pm_ != nullptr) {
             const DestroyOwnerPageKey key{.owner = log.owner, .pid = log.pid};
-            auto [it, inserted] = out.destroy_max.emplace(key, offset);
-            if (!inserted && offset > it->second) {
+            auto [it, inserted] = global_destroy_max.emplace(key, offset);
+            if (inserted) {
+              destroy_meta.Add(kDestroySummaryEntryBytes);
+            } else if (offset > it->second) {
               it->second = offset;
             }
           }
           offset += log.Size();
         }
         valid_end = offset;
-        constexpr size_t kDestroySummaryEntryBytes =
-            sizeof(std::pair<const DestroyOwnerPageKey, lsn_t>) +
-            (2 * sizeof(void*));
-        if (!out.destroy_max.empty()) {
-          destroy_meta.Add(out.destroy_max.size() * kDestroySummaryEntryBytes);
-        }
       } else {
-        summaries.resize(num_segs);
-
-        auto scan_segment_from = [&](BufferedWalReader& reader, size_t idx,
-                                     lsn_t seg_begin) {
-          Pass1SegmentSummary& out = summaries[idx];
-          out = Pass1SegmentSummary{};
-          const size_t seg = first_seg + idx;
-          const auto seg_lsn = static_cast<lsn_t>(seg);
-          const lsn_t seg_end =
-              (seg_lsn < std::numeric_limits<lsn_t>::max() &&
-               segment_size_ <=
-                   std::numeric_limits<lsn_t>::max() / (seg_lsn + 1))
-                  ? std::min(on_disk,
-                             (seg_lsn + 1) * static_cast<lsn_t>(segment_size_))
-                  : on_disk;
-          lsn_t offset = seg_begin;
-          LogRecord log;
-          try {
-            while (offset < seg_end) {
-              const LogReadResult read = reader.ReadRecord(offset, &log);
-              if (read.status == LogReadStatus::kUnavailable) {
-                out.end_offset = offset;
-                out.stop_reason = SegmentStopReason::kUnavailable;
-                return;
-              }
-              if (read.status != LogReadStatus::kComplete) {
-                bool missing_successor = false;
-                if (const auto next =
-                        reader.PreRollPaddingEnd(offset, &missing_successor);
-                    next.has_value()) {
-                  offset = *next;
-                  continue;
-                }
-                out.end_offset = offset;
-                out.stop_reason = missing_successor
-                                      ? SegmentStopReason::kPaddingMissingSucc
-                                      : SegmentStopReason::kDamaged;
-                return;
-              }
-              // owner==0 is the default of a LogRecord whose decode failed; it
-              // is not a real transaction id (TransactionManager starts at 1).
-              // Ignoring it prevents a corrupt record from seeding id 1, which
-              // could alias an old committed transaction after a crash.
-              if (log.type != LogType::kBeginCheckpoint &&
-                  log.type != LogType::kEndCheckpoint && log.owner != 0) {
-                out.max_seen_txn = std::max(out.max_seen_txn, log.owner);
-              }
-              if (log.type == LogType::kCommit && log.owner != 0) {
-                out.committed_owners.push_back(log.owner);
-              } else if (log.type == LogType::kSystemDestroyPage &&
-                         pm_ != nullptr) {
-                const DestroyOwnerPageKey key{.owner = log.owner,
-                                              .pid = log.pid};
-                auto [it, inserted] = out.destroy_max.emplace(key, offset);
-                if (!inserted && offset > it->second) {
-                  it->second = offset;
-                }
-              }
-              offset += log.Size();
-            }
-            out.end_offset = offset;
-            out.stop_reason = SegmentStopReason::kReachedSegEnd;
-          } catch (...) {
-            out.error =
-                StatusFromCurrentException("recovery pass-1 segment scan");
-          }
-        };
-
-        auto scan_segment = [&](BufferedWalReader& reader, size_t idx) {
-          const size_t seg = first_seg + idx;
-          const lsn_t seg_begin = (idx == 0)
-                                      ? scan_start
-                                      : (static_cast<lsn_t>(seg) *
-                                         static_cast<lsn_t>(segment_size_));
-          scan_segment_from(reader, idx, seg_begin);
-        };
-
-        const size_t workers =
-            std::min(num_segs, ParallelWorkerCount(num_segs));
-        const size_t per_worker_budget = std::min<size_t>(
-            Logger::kDefaultReadAheadBytes,
-            BufferedWalReader::kMaxParallelReadAheadTotalBytes /
-                std::max<size_t>(1, workers));
-        const size_t worker_buf_bytes = static_cast<size_t>(
-            std::min<lsn_t>(on_disk - scan_start, per_worker_budget));
-        if (workers > 1) {
-          RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
-            BufferedWalReader worker_reader(*this, on_disk, worker_buf_bytes);
-            for (size_t i = w; i < num_segs; i += workers) {
-              scan_segment(worker_reader, i);
-            }
-          }));
-        } else {
-          BufferedWalReader seq_reader(*this, on_disk, single_scan_buf_bytes);
-          for (size_t i = 0; i < num_segs; ++i) {
-            scan_segment(seq_reader, i);
-          }
-        }
-
-        // Validate segment outcomes strictly in LSN order:
-        // - Migrated legacy WALs may contain records straddling segment
-        //   boundaries; clear spanned segments and re-scan the landing segment
-        //   from the true continuation offset before checking its stop reason.
-        // - The first unparsable record (`kDamaged`) defines `valid_end`, and
-        //   every subsequent segment summary is dropped before tail checks or
-        //   commit/destroy merging.
+        std::vector<Pass1SegmentSummary> summaries;
         std::optional<BufferedWalReader> fixup_reader;
+        lsn_t carry_offset = scan_start;
+        bool aborted_pass1 = false;
         valid_end = on_disk;
-        size_t valid_summary_count = num_segs;
-        for (size_t i = 0; i < num_segs; ++i) {
-          RETURN_IF_FAIL(summaries[i].error);
-          if (summaries[i].stop_reason == SegmentStopReason::kUnavailable) {
-            return StatusError(StatusCode::kIOError,
-                               "WAL read failed at LSN " +
-                                   std::to_string(summaries[i].end_offset));
-          }
-          if (summaries[i].stop_reason ==
-              SegmentStopReason::kPaddingMissingSucc) {
-            return StatusError(
-                StatusCode::kIOError,
-                "missing WAL segment after pre-roll padding at LSN " +
-                    std::to_string(summaries[i].end_offset));
-          }
-          if (summaries[i].stop_reason == SegmentStopReason::kDamaged) {
-            valid_end = summaries[i].end_offset;
-            valid_summary_count = i + 1;
-            break;
-          }
-          const lsn_t end_offset = summaries[i].end_offset;
-          if (i + 1 >= num_segs) {
-            valid_end = end_offset;
-            valid_summary_count = num_segs;
-            break;
-          }
-          const lsn_t next_seg_start = static_cast<lsn_t>(first_seg + i + 1) *
-                                       static_cast<lsn_t>(segment_size_);
-          if (end_offset <= next_seg_start) {
+
+        for (size_t batch_start = 0; batch_start < num_segs && !aborted_pass1;
+             batch_start += kPass1BatchSegments) {
+          const size_t batch_count =
+              std::min(kPass1BatchSegments, num_segs - batch_start);
+          const size_t batch_end_seg = first_seg + batch_start + batch_count;
+          const auto batch_end_seg_lsn = static_cast<lsn_t>(batch_end_seg);
+          const lsn_t batch_end_lsn =
+              (batch_end_seg_lsn > 0 &&
+               segment_size_ <=
+                   std::numeric_limits<lsn_t>::max() / batch_end_seg_lsn)
+                  ? std::min(on_disk, batch_end_seg_lsn *
+                                          static_cast<lsn_t>(segment_size_))
+                  : on_disk;
+
+          const size_t landing_global_idx =
+              carry_offset < on_disk
+                  ? Logger::SegmentIndex(carry_offset, segment_size_) -
+                        first_seg
+                  : num_segs;
+          if (landing_global_idx >= batch_start + batch_count) {
             continue;
           }
-          const size_t target_idx =
-              end_offset < on_disk
-                  ? (Logger::SegmentIndex(end_offset, segment_size_) -
-                     first_seg)
-                  : num_segs;
-          for (size_t skip = i + 1; skip < std::min(target_idx, num_segs);
-               ++skip) {
-            summaries[skip] = Pass1SegmentSummary{};
-            summaries[skip].end_offset = end_offset;
+          const size_t first_live_idx = landing_global_idx > batch_start
+                                            ? landing_global_idx - batch_start
+                                            : 0;
+          summaries.assign(batch_count, Pass1SegmentSummary{});
+
+          auto scan_segment_from = [&](BufferedWalReader& reader,
+                                       RecoveryMetaCharge& owner_meta,
+                                       size_t idx, lsn_t seg_begin) {
+            Pass1SegmentSummary& out = summaries[idx];
+            out = Pass1SegmentSummary{};
+            const size_t seg = first_seg + batch_start + idx;
+            const auto seg_lsn = static_cast<lsn_t>(seg);
+            const lsn_t seg_end =
+                (seg_lsn < std::numeric_limits<lsn_t>::max() &&
+                 segment_size_ <=
+                     std::numeric_limits<lsn_t>::max() / (seg_lsn + 1))
+                    ? std::min(on_disk, (seg_lsn + 1) *
+                                            static_cast<lsn_t>(segment_size_))
+                    : on_disk;
+            lsn_t offset = seg_begin;
+            LogRecord log;
+            try {
+              while (offset < seg_end) {
+                const LogReadResult read = reader.ReadRecord(offset, &log);
+                if (read.status == LogReadStatus::kUnavailable) {
+                  out.end_offset = offset;
+                  out.stop_reason = SegmentStopReason::kUnavailable;
+                  return;
+                }
+                if (read.status != LogReadStatus::kComplete) {
+                  bool missing_successor = false;
+                  if (const auto next =
+                          reader.PreRollPaddingEnd(offset, &missing_successor);
+                      next.has_value()) {
+                    offset = *next;
+                    continue;
+                  }
+                  out.end_offset = offset;
+                  out.stop_reason = missing_successor
+                                        ? SegmentStopReason::kPaddingMissingSucc
+                                        : SegmentStopReason::kDamaged;
+                  return;
+                }
+                // owner==0 is the default of a LogRecord whose decode failed;
+                // it is not a real transaction id (TransactionManager starts
+                // at 1). Ignoring it prevents a corrupt record from seeding
+                // id 1, which could alias an old committed transaction after a
+                // crash.
+                if (log.type != LogType::kBeginCheckpoint &&
+                    log.type != LogType::kEndCheckpoint && log.owner != 0) {
+                  out.max_seen_txn = std::max(out.max_seen_txn, log.owner);
+                }
+                if (log.type == LogType::kCommit && log.owner != 0) {
+                  const size_t prev_cap = out.committed_owners.capacity();
+                  ReserveGeometric(out.committed_owners, 1);
+                  out.committed_owners.push_back(log.owner);
+                  const size_t new_cap = out.committed_owners.capacity();
+                  if (new_cap > prev_cap) {
+                    owner_meta.Add((new_cap - prev_cap) * sizeof(txn_id_t));
+                  }
+                } else if (log.type == LogType::kSystemDestroyPage &&
+                           pm_ != nullptr) {
+                  const DestroyOwnerPageKey key{.owner = log.owner,
+                                                .pid = log.pid};
+                  auto [it, inserted] = out.destroy_max.emplace(key, offset);
+                  if (!inserted && offset > it->second) {
+                    it->second = offset;
+                  }
+                }
+                offset += log.Size();
+              }
+              out.end_offset = offset;
+              out.stop_reason = SegmentStopReason::kReachedSegEnd;
+            } catch (...) {
+              out.error =
+                  StatusFromCurrentException("recovery pass-1 segment scan");
+            }
+          };
+
+          auto scan_segment = [&](BufferedWalReader& reader,
+                                  RecoveryMetaCharge& owner_meta, size_t idx) {
+            const size_t seg = first_seg + batch_start + idx;
+            const lsn_t natural_begin =
+                static_cast<lsn_t>(seg) * static_cast<lsn_t>(segment_size_);
+            const lsn_t seg_begin = (idx == first_live_idx)
+                                        ? std::max(natural_begin, carry_offset)
+                                        : natural_begin;
+            scan_segment_from(reader, owner_meta, idx, seg_begin);
+          };
+
+          const size_t live_segs = batch_count - first_live_idx;
+          const size_t workers =
+              std::min(live_segs, ParallelWorkerCount(live_segs));
+          const size_t per_worker_budget = std::min<size_t>(
+              Logger::kDefaultReadAheadBytes,
+              BufferedWalReader::kMaxParallelReadAheadTotalBytes /
+                  std::max<size_t>(1, workers));
+          const size_t worker_buf_bytes = static_cast<size_t>(
+              std::min<lsn_t>(on_disk - scan_start, per_worker_budget));
+          if (workers > 1) {
+            RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
+              BufferedWalReader worker_reader(*this, on_disk, worker_buf_bytes);
+              RecoveryMetaCharge worker_owner_meta{"commit-owners"};
+              for (size_t i = first_live_idx + w; i < batch_count;
+                   i += workers) {
+                scan_segment(worker_reader, worker_owner_meta, i);
+              }
+            }));
+          } else {
+            BufferedWalReader seq_reader(*this, on_disk, single_scan_buf_bytes);
+            RecoveryMetaCharge seq_owner_meta{"commit-owners"};
+            for (size_t i = first_live_idx; i < batch_count; ++i) {
+              scan_segment(seq_reader, seq_owner_meta, i);
+            }
           }
-          if (target_idx < num_segs) {
+
+          // Validate segment outcomes strictly in LSN order inside this batch.
+          size_t valid_summary_count = batch_count;
+          for (size_t i = first_live_idx; i < batch_count; ++i) {
+            RETURN_IF_FAIL(summaries[i].error);
+            if (summaries[i].stop_reason == SegmentStopReason::kUnavailable) {
+              return StatusError(StatusCode::kIOError,
+                                 "WAL read failed at LSN " +
+                                     std::to_string(summaries[i].end_offset));
+            }
+            if (summaries[i].stop_reason ==
+                SegmentStopReason::kPaddingMissingSucc) {
+              return StatusError(
+                  StatusCode::kIOError,
+                  "missing WAL segment after pre-roll padding at LSN " +
+                      std::to_string(summaries[i].end_offset));
+            }
+            if (summaries[i].stop_reason == SegmentStopReason::kDamaged) {
+              valid_end = summaries[i].end_offset;
+              valid_summary_count = i + 1;
+              aborted_pass1 = true;
+              break;
+            }
+            const lsn_t end_offset = summaries[i].end_offset;
+            if (batch_start + i + 1 >= num_segs) {
+              valid_end = end_offset;
+              valid_summary_count = i + 1;
+              aborted_pass1 = true;
+              break;
+            }
+            const lsn_t next_seg_start =
+                static_cast<lsn_t>(first_seg + batch_start + i + 1) *
+                static_cast<lsn_t>(segment_size_);
+            if (end_offset <= next_seg_start) {
+              carry_offset = end_offset;
+              continue;
+            }
+            if (end_offset >= batch_end_lsn) {
+              // Record straddles across the batch boundary: skip remaining
+              // slots in this batch and let the next batch start cleanly at
+              // `end_offset`.
+              carry_offset = end_offset;
+              valid_summary_count = i + 1;
+              break;
+            }
+            const size_t target_idx =
+                Logger::SegmentIndex(end_offset, segment_size_) -
+                (first_seg + batch_start);
+            for (size_t skip = i + 1; skip < std::min(target_idx, batch_count);
+                 ++skip) {
+              summaries[skip] = Pass1SegmentSummary{};
+              summaries[skip].end_offset = end_offset;
+            }
             const lsn_t target_seg_start =
-                static_cast<lsn_t>(first_seg + target_idx) *
+                static_cast<lsn_t>(first_seg + batch_start + target_idx) *
                 static_cast<lsn_t>(segment_size_);
             if (end_offset > target_seg_start) {
               if (!fixup_reader.has_value()) {
                 fixup_reader.emplace(*this, on_disk, single_scan_buf_bytes);
               }
-              scan_segment_from(*fixup_reader, target_idx, end_offset);
+              RecoveryMetaCharge fixup_owner_meta{"commit-owners"};
+              scan_segment_from(*fixup_reader, fixup_owner_meta, target_idx,
+                                end_offset);
             }
+            carry_offset = end_offset;
             i = target_idx - 1;
-          } else {
-            valid_end = end_offset;
-            valid_summary_count = num_segs;
-            break;
           }
+
+          for (size_t i = first_live_idx;
+               i < std::min(valid_summary_count, summaries.size()); ++i) {
+            const Pass1SegmentSummary& s = summaries[i];
+            RETURN_IF_FAIL(s.error);
+            max_seen_txn = std::max(max_seen_txn, s.max_seen_txn);
+            for (const txn_id_t owner : s.committed_owners) {
+              RETURN_IF_FAIL(committed_txns.Insert(owner));
+            }
+            for (const auto& [key, lsn] : s.destroy_max) {
+              auto [it, inserted] = global_destroy_max.emplace(key, lsn);
+              if (inserted) {
+                destroy_meta.Add(kDestroySummaryEntryBytes);
+              } else if (lsn > it->second) {
+                it->second = lsn;
+              }
+            }
+          }
+          summaries.clear();
         }
-        summaries.resize(std::min(valid_summary_count, summaries.size()));
+        std::vector<Pass1SegmentSummary>().swap(summaries);
       }
     }
 
@@ -1775,22 +2088,6 @@ Status RecoveryManager::RecoverFrom(lsn_t checkpoint_lsn,
     }
     const lsn_t filesize = std::min(on_disk, valid_end);
 
-    if (!streamed_pass1 && !summaries.empty()) {
-      constexpr size_t kDestroySummaryEntryBytes =
-          sizeof(std::pair<const DestroyOwnerPageKey, lsn_t>) +
-          (2 * sizeof(void*));
-      for (const Pass1SegmentSummary& s : summaries) {
-        RETURN_IF_FAIL(s.error);
-        max_seen_txn = std::max(max_seen_txn, s.max_seen_txn);
-        for (const txn_id_t owner : s.committed_owners) {
-          RETURN_IF_FAIL(committed_txns.Insert(owner));
-        }
-        if (!s.destroy_max.empty()) {
-          destroy_meta.Add(s.destroy_max.size() * kDestroySummaryEntryBytes);
-        }
-      }
-    }
-
     // max_seen_txn + 1 would wrap to 0 at UINT64_MAX, so the exhaustion check
     // must run unconditionally -- not only when a TransactionManager was passed
     // in. A caller that creates the manager after recovery must never inherit
@@ -1804,24 +2101,19 @@ Status RecoveryManager::RecoverFrom(lsn_t checkpoint_lsn,
 
     // Pass 2: replay only committed transactions from scan_start.
     if (pm_ != nullptr) {
-      const bool has_destroy_events = std::ranges::any_of(
-          summaries,
-          [](const Pass1SegmentSummary& s) { return !s.destroy_max.empty(); });
-      if (has_destroy_events) {
+      if (!global_destroy_max.empty()) {
         std::unordered_map<page_id_t, lsn_t> destroy_floors;
         // ~unordered_map node footprint per distinct destroyed page.
         constexpr size_t kFloorEntryBytes =
             sizeof(std::pair<const page_id_t, lsn_t>) + (2 * sizeof(void*));
         try {
-          for (const Pass1SegmentSummary& s : summaries) {
-            for (const auto& [key, lsn] : s.destroy_max) {
-              if (committed_txns.Contains(key.owner)) {
-                auto [it, inserted] = destroy_floors.emplace(key.pid, lsn);
-                if (inserted) {
-                  destroy_meta.Add(kFloorEntryBytes);
-                } else if (lsn > it->second) {
-                  it->second = lsn;
-                }
+          for (const auto& [key, lsn] : global_destroy_max) {
+            if (committed_txns.Contains(key.owner)) {
+              auto [it, inserted] = destroy_floors.emplace(key.pid, lsn);
+              if (inserted) {
+                destroy_meta.Add(kFloorEntryBytes);
+              } else if (lsn > it->second) {
+                it->second = lsn;
               }
             }
           }
@@ -1830,6 +2122,7 @@ Status RecoveryManager::RecoverFrom(lsn_t checkpoint_lsn,
         }
         pm_->SetRecoveryDestroyFloorLsns(std::move(destroy_floors));
       }
+      decltype(global_destroy_max)().swap(global_destroy_max);
       // NOLINTNEXTLINE(cppcoreguidelines-special-member-functions) guard type
       // is non-copyable by design
       struct
@@ -1844,40 +2137,342 @@ Status RecoveryManager::RecoverFrom(lsn_t checkpoint_lsn,
         }
       } floor_guard{pm_};
       if (scan_start < filesize) {
-        const size_t pass2_buf_bytes = static_cast<size_t>(std::min<lsn_t>(
-            filesize - scan_start, BufferedWalReader::kMaxReadAheadBytes));
-        BufferedWalReader pass2_reader(*this, filesize, pass2_buf_bytes);
-        lsn_t offset = scan_start;
-        LogRecord log;
-        while (offset < filesize) {
-          const LogReadResult read = pass2_reader.ReadRecord(offset, &log);
-          if (read.status == LogReadStatus::kUnavailable) {
-            return StatusError(
-                StatusCode::kIOError,
-                "WAL read failed at LSN " + std::to_string(offset));
-          }
-          if (read.status != LogReadStatus::kComplete) {
-            bool missing_successor = false;
-            if (const auto next =
-                    pass2_reader.PreRollPaddingEnd(offset, &missing_successor);
-                next.has_value()) {
-              offset = *next;
-              continue;
-            }
-            if (missing_successor) {
+        const size_t p2_first_seg =
+            Logger::SegmentIndex(scan_start, segment_size_);
+        const size_t p2_last_seg =
+            Logger::SegmentIndex(filesize - 1, segment_size_);
+        const size_t p2_num_segs = p2_last_seg - p2_first_seg + 1;
+        const size_t p2_workers =
+            p2_num_segs > 1
+                ? std::min(p2_num_segs, ParallelWorkerCount(p2_num_segs))
+                : 1;
+        if (p2_num_segs == 1 || p2_workers <= 1) {
+          const size_t pass2_buf_bytes = static_cast<size_t>(std::min<lsn_t>(
+              filesize - scan_start, BufferedWalReader::kMaxReadAheadBytes));
+          BufferedWalReader pass2_reader(*this, filesize, pass2_buf_bytes);
+          lsn_t offset = scan_start;
+          LogRecord log;
+          while (offset < filesize) {
+            const LogReadResult read = pass2_reader.ReadRecord(offset, &log);
+            if (read.status == LogReadStatus::kUnavailable) {
               return StatusError(
                   StatusCode::kIOError,
-                  "missing WAL segment after pre-roll padding at LSN " +
-                      std::to_string(offset));
+                  "WAL read failed at LSN " + std::to_string(offset));
             }
-            return StatusError(
-                StatusCode::kCorrupt,
-                "failed to read WAL record at LSN " + std::to_string(offset));
+            if (read.status != LogReadStatus::kComplete) {
+              bool missing_successor = false;
+              if (const auto next = pass2_reader.PreRollPaddingEnd(
+                      offset, &missing_successor);
+                  next.has_value()) {
+                offset = *next;
+                continue;
+              }
+              if (missing_successor) {
+                return StatusError(
+                    StatusCode::kIOError,
+                    "missing WAL segment after pre-roll padding at LSN " +
+                        std::to_string(offset));
+              }
+              return StatusError(
+                  StatusCode::kCorrupt,
+                  "failed to read WAL record at LSN " + std::to_string(offset));
+            }
+            if (committed_txns.Contains(log.owner)) {
+              RETURN_IF_FAIL(pm_->ReplayCommittedRecord(offset, log));
+            }
+            offset += log.Size();
           }
-          if (committed_txns.Contains(log.owner)) {
-            RETURN_IF_FAIL(pm_->ReplayCommittedRecord(offset, log));
+        } else {
+          // Parallel Pass 2 decode/CRC/loser filtering across WAL segments,
+          // followed by strictly LSN-ordered ReplayCommittedRecord in bounded
+          // segment batches (preserving single-threaded Pass 2 page/ool
+          // invariants).
+          struct Pass2Entry {
+            lsn_t lsn{0};
+            LogRecord record;
+          };
+          struct Pass2SegmentResult {
+            std::vector<Pass2Entry> entries;
+            lsn_t end_offset{0};
+            lsn_t stream_from{0};
+            bool hit_memory_cap{false};
+            SegmentStopReason stop_reason{SegmentStopReason::kReachedSegEnd};
+            Status error{Status::kSuccess};
+          };
+          constexpr size_t kMaxDecodedBytesPerSegment = size_t{8} << 20;
+          const size_t batch_segs = std::clamp<size_t>(p2_workers * 4, 8, 64);
+          std::vector<Pass2SegmentResult> p2_batch;
+          std::optional<BufferedWalReader> p2_stream_reader;
+          const auto stream_segment_tail = [&](lsn_t from, lsn_t limit_lsn,
+                                               lsn_t* end_out) -> Status {
+            if (!p2_stream_reader.has_value()) {
+              const size_t buf_b = static_cast<size_t>(
+                  std::min<lsn_t>(filesize - scan_start,
+                                  BufferedWalReader::kMaxReadAheadBytes));
+              p2_stream_reader.emplace(*this, filesize, buf_b);
+            }
+            lsn_t off = from;
+            LogRecord rec;
+            while (off < limit_lsn) {
+              const LogReadResult rd = p2_stream_reader->ReadRecord(off, &rec);
+              if (rd.status == LogReadStatus::kUnavailable) {
+                return StatusError(
+                    StatusCode::kIOError,
+                    "WAL read failed at LSN " + std::to_string(off));
+              }
+              if (rd.status != LogReadStatus::kComplete) {
+                bool missing_succ = false;
+                if (const auto next =
+                        p2_stream_reader->PreRollPaddingEnd(off, &missing_succ);
+                    next.has_value()) {
+                  off = *next;
+                  continue;
+                }
+                if (missing_succ) {
+                  return StatusError(
+                      StatusCode::kIOError,
+                      "missing WAL segment after pre-roll padding at LSN " +
+                          std::to_string(off));
+                }
+                return StatusError(
+                    StatusCode::kCorrupt,
+                    "failed to read WAL record at LSN " + std::to_string(off));
+              }
+              if (committed_txns.Contains(rec.owner)) {
+                RETURN_IF_FAIL(pm_->ReplayCommittedRecord(off, rec));
+              }
+              off += rec.Size();
+            }
+            if (end_out != nullptr) {
+              *end_out = off;
+            }
+            return Status::kSuccess;
+          };
+
+          lsn_t carry_lsn = scan_start;
+          bool done_p2 = false;
+          for (size_t bstart = 0; bstart < p2_num_segs && !done_p2;
+               bstart += batch_segs) {
+            const size_t bcount = std::min(batch_segs, p2_num_segs - bstart);
+            const size_t bend_seg = p2_first_seg + bstart + bcount;
+            const auto bend_seg_lsn = static_cast<lsn_t>(bend_seg);
+            const lsn_t bend_lsn =
+                (bend_seg_lsn > 0 &&
+                 segment_size_ <=
+                     std::numeric_limits<lsn_t>::max() / bend_seg_lsn)
+                    ? std::min(filesize,
+                               bend_seg_lsn * static_cast<lsn_t>(segment_size_))
+                    : filesize;
+            const size_t landing_global =
+                carry_lsn < filesize
+                    ? Logger::SegmentIndex(carry_lsn, segment_size_) -
+                          p2_first_seg
+                    : p2_num_segs;
+            if (landing_global >= bstart + bcount) {
+              continue;
+            }
+            const size_t first_live =
+                landing_global > bstart ? landing_global - bstart : 0;
+            p2_batch.assign(bcount, Pass2SegmentResult{});
+
+            const size_t live = bcount - first_live;
+            const size_t workers = std::min(live, p2_workers);
+            const size_t per_worker_budget = std::min<size_t>(
+                Logger::kDefaultReadAheadBytes,
+                BufferedWalReader::kMaxParallelReadAheadTotalBytes /
+                    std::max<size_t>(1, workers));
+            const size_t wbuf_bytes = static_cast<size_t>(
+                std::min<lsn_t>(filesize - scan_start, per_worker_budget));
+
+            auto decode_segment = [&](BufferedWalReader& rdr,
+                                      RecoveryMetaCharge& rec_meta, size_t idx,
+                                      lsn_t start_lsn) {
+              Pass2SegmentResult& out = p2_batch[idx];
+              out = Pass2SegmentResult{};
+              const size_t seg = p2_first_seg + bstart + idx;
+              const auto seg_lsn = static_cast<lsn_t>(seg);
+              const lsn_t seg_end =
+                  (seg_lsn < std::numeric_limits<lsn_t>::max() &&
+                   segment_size_ <=
+                       std::numeric_limits<lsn_t>::max() / (seg_lsn + 1))
+                      ? std::min(filesize, (seg_lsn + 1) * static_cast<lsn_t>(
+                                                               segment_size_))
+                      : filesize;
+              lsn_t offset = start_lsn;
+              size_t seg_bytes = 0;
+              LogRecord log;
+              try {
+                while (offset < seg_end) {
+                  const LogReadResult rd = rdr.ReadRecord(offset, &log);
+                  if (rd.status == LogReadStatus::kUnavailable) {
+                    out.end_offset = offset;
+                    out.stop_reason = SegmentStopReason::kUnavailable;
+                    return;
+                  }
+                  if (rd.status != LogReadStatus::kComplete) {
+                    bool missing_succ = false;
+                    if (const auto next =
+                            rdr.PreRollPaddingEnd(offset, &missing_succ);
+                        next.has_value()) {
+                      offset = *next;
+                      continue;
+                    }
+                    out.end_offset = offset;
+                    out.stop_reason =
+                        missing_succ ? SegmentStopReason::kPaddingMissingSucc
+                                     : SegmentStopReason::kDamaged;
+                    return;
+                  }
+                  const lsn_t next_off = offset + log.Size();
+                  if (committed_txns.Contains(log.owner)) {
+                    const size_t entry_bytes =
+                        sizeof(Pass2Entry) + log.key.capacity() +
+                        log.redo_data.capacity() + log.undo_data.capacity();
+                    if (seg_bytes + entry_bytes > kMaxDecodedBytesPerSegment &&
+                        !out.entries.empty()) {
+                      out.hit_memory_cap = true;
+                      out.stream_from = offset;
+                      out.end_offset = offset;
+                      return;
+                    }
+                    ReserveGeometric(out.entries, 1);
+                    out.entries.push_back(
+                        Pass2Entry{.lsn = offset, .record = std::move(log)});
+                    rec_meta.Add(entry_bytes);
+                    seg_bytes += entry_bytes;
+                  }
+                  offset = next_off;
+                }
+                out.end_offset = offset;
+                out.stop_reason = SegmentStopReason::kReachedSegEnd;
+              } catch (...) {
+                out.error = StatusFromCurrentException(
+                    "recovery pass-2 segment decode");
+              }
+            };
+
+            if (workers > 1) {
+              RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
+                BufferedWalReader worker_reader(*this, filesize, wbuf_bytes);
+                RecoveryMetaCharge rec_meta{"pass2-decoded"};
+                for (size_t i = first_live + w; i < bcount; i += workers) {
+                  const size_t seg = p2_first_seg + bstart + i;
+                  const lsn_t natural = static_cast<lsn_t>(seg) *
+                                        static_cast<lsn_t>(segment_size_);
+                  const lsn_t seg_begin = (i == first_live)
+                                              ? std::max(natural, carry_lsn)
+                                              : natural;
+                  decode_segment(worker_reader, rec_meta, i, seg_begin);
+                }
+              }));
+            } else {
+              BufferedWalReader seq_reader(*this, filesize, wbuf_bytes);
+              RecoveryMetaCharge rec_meta{"pass2-decoded"};
+              for (size_t i = first_live; i < bcount; ++i) {
+                const size_t seg = p2_first_seg + bstart + i;
+                const lsn_t natural =
+                    static_cast<lsn_t>(seg) * static_cast<lsn_t>(segment_size_);
+                const lsn_t seg_begin =
+                    (i == first_live) ? std::max(natural, carry_lsn) : natural;
+                decode_segment(seq_reader, rec_meta, i, seg_begin);
+              }
+            }
+
+            for (size_t i = first_live; i < bcount; ++i) {
+              Pass2SegmentResult& res = p2_batch[i];
+              RETURN_IF_FAIL(res.error);
+              for (const Pass2Entry& entry : res.entries) {
+                RETURN_IF_FAIL(
+                    pm_->ReplayCommittedRecord(entry.lsn, entry.record));
+              }
+              std::vector<Pass2Entry>().swap(res.entries);
+
+              lsn_t end_offset = res.end_offset;
+              if (res.hit_memory_cap) {
+                const size_t seg = p2_first_seg + bstart + i;
+                const auto seg_lsn = static_cast<lsn_t>(seg);
+                const lsn_t seg_end =
+                    (seg_lsn < std::numeric_limits<lsn_t>::max() &&
+                     segment_size_ <=
+                         std::numeric_limits<lsn_t>::max() / (seg_lsn + 1))
+                        ? std::min(filesize, (seg_lsn + 1) * static_cast<lsn_t>(
+                                                                 segment_size_))
+                        : filesize;
+                RETURN_IF_FAIL(
+                    stream_segment_tail(res.stream_from, seg_end, &end_offset));
+              } else {
+                if (res.stop_reason == SegmentStopReason::kUnavailable) {
+                  return StatusError(StatusCode::kIOError,
+                                     "WAL read failed at LSN " +
+                                         std::to_string(res.end_offset));
+                }
+                if (res.stop_reason == SegmentStopReason::kPaddingMissingSucc) {
+                  return StatusError(
+                      StatusCode::kIOError,
+                      "missing WAL segment after pre-roll padding at LSN " +
+                          std::to_string(res.end_offset));
+                }
+                if (res.stop_reason == SegmentStopReason::kDamaged) {
+                  return StatusError(StatusCode::kCorrupt,
+                                     "failed to read WAL record at LSN " +
+                                         std::to_string(res.end_offset));
+                }
+              }
+              while (true) {
+                if (bstart + i + 1 >= p2_num_segs) {
+                  carry_lsn = end_offset;
+                  done_p2 = true;
+                  break;
+                }
+                const lsn_t next_seg_start =
+                    static_cast<lsn_t>(p2_first_seg + bstart + i + 1) *
+                    static_cast<lsn_t>(segment_size_);
+                if (end_offset <= next_seg_start) {
+                  carry_lsn = end_offset;
+                  break;
+                }
+                if (end_offset >= bend_lsn) {
+                  carry_lsn = end_offset;
+                  i = bcount;
+                  break;
+                }
+                const size_t target_idx =
+                    Logger::SegmentIndex(end_offset, segment_size_) -
+                    (p2_first_seg + bstart);
+                for (size_t skip = i + 1; skip < std::min(target_idx, bcount);
+                     ++skip) {
+                  std::vector<Pass2Entry>().swap(p2_batch[skip].entries);
+                }
+                const size_t target_seg = p2_first_seg + bstart + target_idx;
+                const lsn_t target_seg_start =
+                    static_cast<lsn_t>(target_seg) *
+                    static_cast<lsn_t>(segment_size_);
+                const auto tseg_lsn = static_cast<lsn_t>(target_seg);
+                const lsn_t target_seg_end =
+                    (tseg_lsn < std::numeric_limits<lsn_t>::max() &&
+                     segment_size_ <=
+                         std::numeric_limits<lsn_t>::max() / (tseg_lsn + 1))
+                        ? std::min(filesize,
+                                   (tseg_lsn + 1) *
+                                       static_cast<lsn_t>(segment_size_))
+                        : filesize;
+                if (end_offset > target_seg_start) {
+                  std::vector<Pass2Entry>().swap(p2_batch[target_idx].entries);
+                  RETURN_IF_FAIL(stream_segment_tail(end_offset, target_seg_end,
+                                                     &end_offset));
+                  i = target_idx;
+                  continue;
+                }
+                carry_lsn = end_offset;
+                i = target_idx - 1;
+                break;
+              }
+              if (done_p2) {
+                break;
+              }
+            }
+            p2_batch.clear();
           }
-          offset += log.Size();
         }
       }
     }

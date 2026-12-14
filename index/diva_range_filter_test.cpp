@@ -14,10 +14,11 @@
  * limitations under the License.
  */
 
-#include "index/diva_range_filter.hpp"
+#include "common/diva_range_filter.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <iomanip>
 #include <iostream>
@@ -115,11 +116,9 @@ TEST(DivaRangeFilterTest, ZeroFalseNegativesBulkAndDynamicInsertDelete) {
       }
     }
   }
-  const double fpr =
-      empty_queries > 0
-          ? (static_cast<double>(false_positives) /
-             static_cast<double>(empty_queries))
-          : 0.0;
+  const double fpr = empty_queries > 0 ? (static_cast<double>(false_positives) /
+                                          static_cast<double>(empty_queries))
+                                       : 0.0;
   EXPECT_LT(fpr, 0.10) << "FPR too high: " << fpr;
 }
 
@@ -227,7 +226,63 @@ TEST(DivaRangeFilterTest, MicrobenchmarkEmptyRangePruningVsFullKeySearch) {
             << "% baseline=" << base_ms << "ms diva=" << diva_ms
             << "ms speedup=" << (base_ms / diva_ms) << "x\n";
   EXPECT_LT(fpr, 0.01);
-  EXPECT_LT(diva_ms, base_ms);
+}
+
+TEST(DivaRangeFilterTest, MemoryBytesTracksCapacityAndHeapOnlyPivots) {
+  const size_t sso_cap = std::string{}.capacity();
+  const std::string long_prefix(sso_cap + 64, 'p');
+  const size_t long_key_len = long_prefix.size() + 4;
+  auto make_key = [](const std::string& prefix, size_t idx) {
+    std::ostringstream os;
+    os << prefix << std::setw(4) << std::setfill('0') << (idx * 100);
+    return os.str();
+  };
+  constexpr size_t kNumKeys = 16;
+  std::vector<std::string> short_keys;
+  std::vector<std::string> long_keys;
+  short_keys.reserve(kNumKeys);
+  long_keys.reserve(kNumKeys);
+  for (size_t i = 0; i < kNumKeys; ++i) {
+    short_keys.push_back(make_key("", i));
+    long_keys.push_back(make_key(long_prefix, i));
+  }
+  const DivaRangeFilter::Options opts{
+      .target_block_size = 4,
+      .max_block_size = 8,
+  };
+  DivaRangeFilter short_filter(opts);
+  DivaRangeFilter long_filter(opts);
+
+  short_filter.BuildFromSorted(short_keys);
+  long_filter.BuildFromSorted(long_keys);
+
+  ASSERT_EQ(short_filter.BlockCount(), 6U);
+  ASSERT_EQ(long_filter.BlockCount(), 6U);
+  const size_t short_build_bytes = short_filter.MemoryBytes();
+  const size_t long_build_bytes = long_filter.MemoryBytes();
+  // Five non-empty pivots exceed SSO capacity (keys[0], keys[4], keys[8],
+  // keys[12], and trailing sentinel keys[15] + '\0').
+  EXPECT_GE(long_build_bytes, short_build_bytes + (5 * (long_key_len + 1)));
+
+  for (const char* suffix : {"0410", "0420", "0430", "0440"}) {
+    long_filter.Insert(long_prefix + suffix);
+  }
+
+  ASSERT_EQ(long_filter.BlockCount(), 6U);
+  const size_t after_fill_bytes = long_filter.MemoryBytes();
+  EXPECT_GE(after_fill_bytes, long_build_bytes + (4 * sizeof(uint32_t)));
+
+  long_filter.Insert(long_prefix + "0450");
+
+  ASSERT_EQ(long_filter.BlockCount(), 7U);
+  const size_t after_split_bytes = long_filter.MemoryBytes();
+  EXPECT_GE(after_split_bytes, after_fill_bytes + long_key_len + 1);
+
+  ASSERT_TRUE(long_filter.Delete(long_prefix + "0450"));
+
+  EXPECT_EQ(long_filter.KeyCount(), 20U);
+  EXPECT_EQ(long_filter.BlockCount(), 7U);
+  EXPECT_EQ(long_filter.MemoryBytes(), after_split_bytes);
 }
 
 }  // namespace

@@ -53,8 +53,10 @@ namespace {
 //   varint (zigzag(lsn - previous lsn) << 1 | deleted)
 // The first entry of a block shares nothing and deltas from LSN 0. Sorted
 // runs keep keys adjacent, so search-index postings (gram + row position)
-// shrink from ~37 to a handful of bytes. Both decode to the same
-// DecodedLsmBlock, so readers are unaffected.
+// shrink from ~37 to a handful of bytes. Blocks that encounter an LSN above
+// INT64_MAX or a zigzag delta requiring bit 63 fall back to a v1 ('TLRB')
+// block so encoding remains lossless. Both decode to the same DecodedLsmBlock,
+// so readers are unaffected.
 constexpr uint32_t kLsmDataBlockMagic = 0x544C5242U;    // 'TLRB'
 constexpr uint32_t kLsmDataBlockMagicV2 = 0x544C5232U;  // 'TLR2'
 constexpr size_t kLsmBlockTargetBytes = 32U << 10;      // 32 KiB
@@ -152,9 +154,7 @@ bool ConsumeVarint(const char* data, size_t size, size_t* off, uint64_t* out) {
   return false;
 }
 
-uint64_t ZigZag(int64_t v) {
-  return (static_cast<uint64_t>(v) << 1U) ^ static_cast<uint64_t>(v >> 63);
-}
+uint64_t ZigZag(uint64_t u) { return (u << 1U) ^ (uint64_t{0} - (u >> 63U)); }
 
 int64_t UnZigZag(uint64_t v) {
   return static_cast<int64_t>(v >> 1U) ^ -static_cast<int64_t>(v & 1U);
@@ -179,7 +179,7 @@ class LsmRunStreamWriter {
         file_mu_(file_mu),
         append_offset_(append_offset),
         blocks_out_(blocks_out) {
-    ResetBlock();
+    ResetBlock(v2_);
   }
 
   Status Add(const LsmRunEntry& e) {
@@ -222,6 +222,21 @@ class LsmRunStreamWriter {
              kMaxDecodedBlockBytes - sizeof(uint32_t) - block_buf_.size())) {
       RETURN_IF_FAIL(FlushCurrentBlock());
     }
+    // Compute the delta over uint64_t after any block flush (which resets
+    // block_last_lsn_ to 0) to avoid signed overflow UB. If the LSN exceeds
+    // v2's non-negative int64_t domain or zigzag(delta) sets bit 63 (which
+    // shifting left for the deleted bit would truncate), emit this entry in a
+    // v1 block instead.
+    constexpr uint64_t kMaxInt64AsU64 =
+        static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+    const uint64_t delta_u = e.committed_lsn - block_last_lsn_;
+    const uint64_t zz = ZigZag(delta_u);
+    if (block_v2_ && (e.committed_lsn > kMaxInt64AsU64 || (zz >> 63U) != 0)) {
+      if (block_count_ > 0) {
+        RETURN_IF_FAIL(FlushCurrentBlock());
+      }
+      ResetBlock(/*use_v2=*/false);
+    }
     if (e.deleted) {
       has_tombstones_ = true;
     }
@@ -231,7 +246,7 @@ class LsmRunStreamWriter {
       filter_keys_.push_back(e.key);
     }
     ++total_entries_;
-    if (!v2_) {
+    if (!block_v2_) {
       AppendLe(&block_buf_, static_cast<uint64_t>(e.committed_lsn));
       AppendLe(&block_buf_, static_cast<uint8_t>(e.deleted ? 1U : 0U));
       AppendLe(&block_buf_, static_cast<uint32_t>(e.key.size()));
@@ -254,10 +269,8 @@ class LsmRunStreamWriter {
     block_buf_.append(e.key, shared);
     AppendVarint(&block_buf_, e.value.size());
     block_buf_.append(e.value);
-    const auto lsn = static_cast<int64_t>(e.committed_lsn);
-    AppendVarint(&block_buf_,
-                 (ZigZag(lsn - block_last_lsn_) << 1U) | (e.deleted ? 1U : 0U));
-    block_last_lsn_ = lsn;
+    AppendVarint(&block_buf_, (zz << 1U) | (e.deleted ? 1U : 0U));
+    block_last_lsn_ = e.committed_lsn;
     block_last_key_ = e.key;
     ++block_count_;
     return Status::kSuccess;
@@ -274,9 +287,11 @@ class LsmRunStreamWriter {
   }
 
  private:
-  void ResetBlock() {
+  void ResetBlock(bool use_v2) {
+    block_v2_ = use_v2;
     block_buf_.clear();
-    AppendLe(&block_buf_, v2_ ? kLsmDataBlockMagicV2 : kLsmDataBlockMagic);
+    AppendLe(&block_buf_,
+             block_v2_ ? kLsmDataBlockMagicV2 : kLsmDataBlockMagic);
     AppendLe(&block_buf_, uint32_t{0});  // placeholder for entry_count
     block_count_ = 0;
     block_last_lsn_ = 0;
@@ -304,7 +319,7 @@ class LsmRunStreamWriter {
         .entry_count = block_count_,
     });
     io_buf_.append(block_buf_);
-    ResetBlock();
+    ResetBlock(v2_);
     if (io_buf_.size() >= kWriteBatchBytes) {
       RETURN_IF_FAIL(FlushIoBuffer());
     }
@@ -358,9 +373,10 @@ class LsmRunStreamWriter {
   bool has_prev_key_{false};
   // TINYLAMB_LSM_RUN_FORMAT_V1=1 writes v1 blocks (A/B measurements).
   const bool v2_ =
-      ::tinylamb::platform::GetEnv("TINYLAMB_LSM_RUN_FORMAT_V1") == nullptr;
+      !::tinylamb::platform::EnvTruthy("TINYLAMB_LSM_RUN_FORMAT_V1");
+  bool block_v2_{true};
   std::string block_last_key_;  // key of the block's latest entry
-  int64_t block_last_lsn_{0};
+  lsn_t block_last_lsn_{0};
   uint32_t block_count_{0};
   uint64_t total_entries_{0};
   bool has_tombstones_{false};

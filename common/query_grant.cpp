@@ -38,21 +38,77 @@ size_t ReadGrantEnvU64(const char* name, size_t fallback) noexcept {
   return static_cast<size_t>(parsed);
 }
 
+void AddReclaimTarget(std::atomic<size_t>& target, size_t delta) noexcept {
+  if (delta == 0) {
+    return;
+  }
+  size_t cur = target.load(std::memory_order_relaxed);
+  while (true) {
+    const size_t next = delta > std::numeric_limits<size_t>::max() - cur
+                            ? std::numeric_limits<size_t>::max()
+                            : cur + delta;
+    if (target.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
+                                     std::memory_order_relaxed)) {
+      break;
+    }
+  }
+}
+
 }  // namespace
 
-std::shared_ptr<const bool> QueryMemoryGrant::MakeFreshAliveToken() noexcept {
+std::shared_ptr<QueryMemoryGrant::LifetimeAnchor>
+QueryMemoryGrant::MakeFreshAliveToken() noexcept {
   try {
-    return std::make_shared<const bool>(true);
+    return std::make_shared<LifetimeAnchor>();
   } catch (...) {
     return {};
   }
+}
+
+void QueryMemoryGrant::InvalidateAliveToken() noexcept {
+  const bool issued = token_issued_.exchange(false, std::memory_order_acq_rel);
+  if (alive_token_ != nullptr) {
+    if (issued) {
+      try {
+        std::unique_lock<std::shared_mutex> lk(alive_token_->mu);
+        alive_token_->alive = false;
+      } catch (...) {
+        alive_token_->alive = false;
+      }
+    } else {
+      alive_token_->alive = false;
+    }
+    alive_token_.reset();
+  }
+}
+
+void QueryMemoryGrant::ResetSpillRequestedIfSubsided() const noexcept {
+  if (reclaim_state_ == nullptr) {
+    return;
+  }
+  uint64_t state = reclaim_state_->spill_state.load(std::memory_order_acquire);
+  if ((state & 1ULL) == 0) {
+    return;
+  }
+  if (reclaim_state_->reclaim_target_bytes.load(std::memory_order_acquire) !=
+      0) {
+    return;
+  }
+  if (budget_ != nullptr && budget_->UnderMemoryPressure()) {
+    return;
+  }
+  // Clear only if no new reclaim hook invocation bumped the epoch since the
+  // zero target check above.
+  (void)reclaim_state_->spill_state.compare_exchange_strong(
+      state, state & ~1ULL, std::memory_order_release,
+      std::memory_order_relaxed);
 }
 
 QueryMemoryGrant::ActiveConsumerGuard::ActiveConsumerGuard(
     QueryMemoryGrant* grant)
     : grant_(grant),
       alive_(grant != nullptr ? grant->LifetimeToken()
-                              : std::weak_ptr<const bool>{}) {
+                              : std::weak_ptr<const LifetimeAnchor>{}) {
   if (grant_ != nullptr) {
     grant_->active_consumers_.fetch_add(1, std::memory_order_acq_rel);
   }
@@ -61,10 +117,13 @@ QueryMemoryGrant::ActiveConsumerGuard::ActiveConsumerGuard(
 void QueryMemoryGrant::ActiveConsumerGuard::Reset() {
   if (grant_ != nullptr) {
     if (const auto live = alive_.lock()) {
-      size_t cur = grant_->active_consumers_.load(std::memory_order_acquire);
-      while (cur > 0 && !grant_->active_consumers_.compare_exchange_weak(
-                            cur, cur - 1, std::memory_order_acq_rel,
-                            std::memory_order_acquire)) {
+      std::shared_lock<std::shared_mutex> lk(live->mu);
+      if (live->alive) {
+        size_t cur = grant_->active_consumers_.load(std::memory_order_acquire);
+        while (cur > 0 && !grant_->active_consumers_.compare_exchange_weak(
+                              cur, cur - 1, std::memory_order_acq_rel,
+                              std::memory_order_acquire)) {
+        }
       }
     }
     grant_ = nullptr;
@@ -76,7 +135,7 @@ QueryMemoryGrant::LocalBatchCache::LocalBatchCache(QueryMemoryGrant* grant,
                                                    size_t refill_bytes)
     : grant_(grant),
       alive_(grant != nullptr ? grant->LifetimeToken()
-                              : std::weak_ptr<const bool>{}),
+                              : std::weak_ptr<const LifetimeAnchor>{}),
       refill_bytes_(refill_bytes) {
   // Prevent a single worker/operator's local prefetch chunk from swallowing an
   // entire small query grant (e.g. 256 KiB) and starving sibling operators or
@@ -112,6 +171,10 @@ bool QueryMemoryGrant::LocalBatchCache::Reserve(size_t bytes) {
   if (!live) {
     return false;
   }
+  std::shared_lock<std::shared_mutex> lk(live->mu);
+  if (!live->alive) {
+    return false;
+  }
   const size_t deficit = bytes - cached_bytes_;
   const size_t available = kMaxBytes - held_bytes_ - cached_bytes_;
   const size_t chunk = std::max(deficit, std::min(refill_bytes_, available));
@@ -145,7 +208,10 @@ void QueryMemoryGrant::LocalBatchCache::Release(size_t bytes) {
     const size_t excess = cached_bytes_ - refill_bytes_;
     cached_bytes_ -= excess;
     if (const auto live = alive_.lock()) {
-      grant_->ReleaseConsumed(excess);
+      std::shared_lock<std::shared_mutex> lk(live->mu);
+      if (live->alive) {
+        grant_->ReleaseConsumed(excess);
+      }
     }
   }
 }
@@ -155,7 +221,10 @@ void QueryMemoryGrant::LocalBatchCache::FlushUnusedCache() {
   cached_bytes_ = 0;
   if (cached > 0 && grant_ != nullptr) {
     if (const auto live = alive_.lock()) {
-      grant_->ReleaseConsumed(cached);
+      std::shared_lock<std::shared_mutex> lk(live->mu);
+      if (live->alive) {
+        grant_->ReleaseConsumed(cached);
+      }
     }
   }
 }
@@ -166,7 +235,10 @@ void QueryMemoryGrant::LocalBatchCache::ReleaseAll() {
   cached_bytes_ = 0;
   if (total > 0 && grant_ != nullptr) {
     if (const auto live = alive_.lock()) {
-      grant_->ReleaseConsumed(total);
+      std::shared_lock<std::shared_mutex> lk(live->mu);
+      if (live->alive) {
+        grant_->ReleaseConsumed(total);
+      }
     }
   }
 }
@@ -186,19 +258,11 @@ QueryMemoryGrant::QueryMemoryGrant(ProcessMemoryBudget* budget,
           ReclaimStage::kSpillableQuery,
           [weak_state](size_t target_bytes) -> size_t {
             if (auto state = weak_state.lock()) {
-              state->spill_requested.store(true, std::memory_order_release);
-              size_t cur =
-                  state->reclaim_target_bytes.load(std::memory_order_relaxed);
-              while (true) {
-                const size_t next =
-                    target_bytes > std::numeric_limits<size_t>::max() - cur
-                        ? std::numeric_limits<size_t>::max()
-                        : cur + target_bytes;
-                if (state->reclaim_target_bytes.compare_exchange_weak(
-                        cur, next, std::memory_order_acq_rel,
-                        std::memory_order_relaxed)) {
-                  break;
-                }
+              AddReclaimTarget(state->reclaim_target_bytes, target_bytes);
+              uint64_t cur = state->spill_state.load(std::memory_order_relaxed);
+              while (!state->spill_state.compare_exchange_weak(
+                  cur, (cur | 1ULL) + 2ULL, std::memory_order_acq_rel,
+                  std::memory_order_relaxed)) {
               }
             }
             return 0;
@@ -233,11 +297,11 @@ QueryMemoryGrant::QueryMemoryGrant(QueryMemoryGrant&& other) noexcept
   // Never transfer an observed alive_token_ to a different object address:
   // LocalBatchCache / LifetimeToken() holders retain a raw pointer to `other`
   // and must see expiration once `other` is moved-from or destroyed.
-  if (!other.token_issued_.exchange(false, std::memory_order_acq_rel) &&
+  if (!other.token_issued_.load(std::memory_order_acquire) &&
       other.alive_token_ != nullptr) {
     alive_token_ = std::move(other.alive_token_);
   } else {
-    other.alive_token_.reset();
+    other.InvalidateAliveToken();
     alive_token_ = MakeFreshAliveToken();
   }
   other.budget_ = nullptr;
@@ -260,18 +324,13 @@ QueryMemoryGrant& QueryMemoryGrant::operator=(
         "assigning to a QueryMemoryGrant with active consumers is unsafe");
     CHECK_MSG(other.active_consumers_.load(std::memory_order_acquire) == 0,
               "moving a QueryMemoryGrant with active consumers is unsafe");
-    const bool this_issued =
-        token_issued_.exchange(false, std::memory_order_acq_rel);
-    const bool other_issued =
-        other.token_issued_.exchange(false, std::memory_order_acq_rel);
-    if (this_issued) {
-      alive_token_.reset();
-    }
+    InvalidateAliveToken();
     ReleaseGrant();
-    if (!other_issued && other.alive_token_ != nullptr) {
+    if (!other.token_issued_.load(std::memory_order_acquire) &&
+        other.alive_token_ != nullptr) {
       alive_token_ = std::move(other.alive_token_);
     } else {
-      other.alive_token_.reset();
+      other.InvalidateAliveToken();
       if (alive_token_ == nullptr) {
         alive_token_ = MakeFreshAliveToken();
       }
@@ -369,8 +428,7 @@ bool QueryMemoryGrant::TryConsume(size_t bytes) noexcept {
   if (ProcessMemoryBudget::Global().ConsumeInjectedMemoryFailure()) {
     return false;
   }
-  const size_t limit = granted_bytes_.load(std::memory_order_acquire);
-  if (!limited_ || limit == 0) {
+  if (!limited_) {
     // Unlimited grants still track usage for peak telemetry and fair-share
     // accounting; saturate instead of wrapping around SIZE_MAX.
     size_t prev = used_bytes_.load(std::memory_order_acquire);
@@ -388,14 +446,23 @@ bool QueryMemoryGrant::TryConsume(size_t bytes) noexcept {
   }
   size_t cur = used_bytes_.load(std::memory_order_acquire);
   while (true) {
+    const size_t limit = granted_bytes_.load(std::memory_order_acquire);
     if (cur > limit || bytes > limit - cur) {
       return false;
     }
-    if (used_bytes_.compare_exchange_weak(cur, cur + bytes,
-                                          std::memory_order_acq_rel,
+    const size_t next = cur + bytes;
+    if (used_bytes_.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
                                           std::memory_order_acquire)) {
-      RecordPeak(cur + bytes);
-      return true;
+      // Dekker fence paired with ReleaseUnusedGrantForReclaim so a concurrent
+      // grant shrink cannot push granted_bytes_ below an accepted reservation.
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      const size_t limit_after = granted_bytes_.load(std::memory_order_acquire);
+      if (next <= limit_after) {
+        RecordPeak(next);
+        return true;
+      }
+      ReleaseConsumed(bytes);
+      return false;
     }
   }
 }
@@ -415,35 +482,79 @@ void QueryMemoryGrant::ReleaseConsumed(size_t bytes) noexcept {
 }
 
 bool QueryMemoryGrant::SpillRequested() const noexcept {
-  return reclaim_state_ != nullptr &&
-         reclaim_state_->spill_requested.load(std::memory_order_acquire);
+  if (reclaim_state_ == nullptr) {
+    return false;
+  }
+  ResetSpillRequestedIfSubsided();
+  return (reclaim_state_->spill_state.load(std::memory_order_acquire) & 1ULL) !=
+         0;
 }
 
 size_t QueryMemoryGrant::ReleaseUnusedGrantForReclaim(
     size_t min_retain_bytes) noexcept {
   if (!limited_ || budget_ == nullptr || reclaim_state_ == nullptr ||
-      !reclaim_state_->spill_requested.load(std::memory_order_acquire)) {
+      (reclaim_state_->spill_state.load(std::memory_order_acquire) & 1ULL) ==
+          0) {
     return 0;
   }
-  const size_t target = reclaim_state_->reclaim_target_bytes.exchange(
-      0, std::memory_order_acq_rel);
+  size_t target =
+      reclaim_state_->reclaim_target_bytes.load(std::memory_order_acquire);
   if (target == 0) {
+    ResetSpillRequestedIfSubsided();
     return 0;
+  }
+  // Check headroom before claiming reclaim_target_bytes so a full grant keeps
+  // the pending target intact until spilling frees bytes below granted_bytes_.
+  const size_t initial_granted = granted_bytes_.load(std::memory_order_acquire);
+  const size_t initial_used = used_bytes_.load(std::memory_order_acquire);
+  const size_t initial_floor = std::max(initial_used, min_retain_bytes);
+  if (initial_granted <= initial_floor) {
+    return 0;
+  }
+  const size_t want = std::min(initial_granted - initial_floor, target);
+  size_t cur_target = target;
+  while (true) {
+    if (cur_target == 0) {
+      return 0;
+    }
+    const size_t claim = std::min(cur_target, want);
+    if (reclaim_state_->reclaim_target_bytes.compare_exchange_weak(
+            cur_target, cur_target - claim, std::memory_order_acq_rel,
+            std::memory_order_acquire)) {
+      target = claim;
+      break;
+    }
   }
   size_t granted = granted_bytes_.load(std::memory_order_acquire);
   while (true) {
     const size_t used = used_bytes_.load(std::memory_order_acquire);
     const size_t floor = std::max(used, min_retain_bytes);
     if (granted <= floor) {
+      AddReclaimTarget(reclaim_state_->reclaim_target_bytes, target);
       return 0;
     }
     const size_t give_back = std::min(granted - floor, target);
-    if (granted_bytes_.compare_exchange_weak(granted, granted - give_back,
+    const size_t next_granted = granted - give_back;
+    if (granted_bytes_.compare_exchange_weak(granted, next_granted,
                                              std::memory_order_acq_rel,
                                              std::memory_order_acquire)) {
-      budget_->Release(MemoryPoolKind::kQuery, give_back);
-      budget_->RecordReclaim(give_back);
-      return give_back;
+      // Dekker fence paired with TryConsume: restore any overshoot caused by a
+      // concurrent reservation that passed its pre-check against `granted`.
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      const size_t used_after = used_bytes_.load(std::memory_order_acquire);
+      size_t released = give_back;
+      if (used_after > next_granted) {
+        const size_t overshoot = std::min(give_back, used_after - next_granted);
+        granted_bytes_.fetch_add(overshoot, std::memory_order_acq_rel);
+        released = give_back - overshoot;
+      }
+      AddReclaimTarget(reclaim_state_->reclaim_target_bytes, target - released);
+      if (released > 0) {
+        budget_->Release(MemoryPoolKind::kQuery, released);
+        budget_->RecordReclaim(released);
+      }
+      ResetSpillRequestedIfSubsided();
+      return released;
     }
   }
 }

@@ -24,6 +24,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -347,7 +348,7 @@ class OutOfLineStore {
   // active segments at a time (never held simultaneously with page latches).
   mutable std::mutex pack_mu_;
   // Leaf lock protecting directory maps, pending maps, and pin registry.
-  mutable std::mutex dir_mu_;
+  mutable std::shared_mutex dir_mu_;
   // Leaf lock protecting the bounded LRU open segment-FD cache. Never held
   // across file open/close/read/write/fsync syscalls or alongside `dir_mu_`.
   mutable std::mutex fd_cache_mu_;

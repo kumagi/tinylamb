@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -31,6 +32,8 @@
 
 #include "common/decoder.hpp"
 #include "common/encoder.hpp"
+#include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
@@ -772,6 +775,198 @@ TEST_F(LsmIndexTest, NonUniqueCompositeKeysTenThousandDuplicatesAndRollback) {
     EXPECT_EQ(nul_val, "nul");
     ASSERT_SUCCESS(txn.PreCommit());
   }
+}
+
+class ScopedStorageLimit {
+ public:
+  explicit ScopedStorageLimit(size_t limit) noexcept {
+    ProcessMemoryBudget::Global().SetStoragePoolLimitForTest(limit);
+  }
+  ~ScopedStorageLimit() {
+    ProcessMemoryBudget::Global().SetStoragePoolLimitForTest(0);
+  }
+};
+
+std::vector<std::pair<RowPosition, std::string>> MakeTestHnswRows(
+    size_t count, uint16_t dim) {
+  std::vector<std::pair<RowPosition, std::string>> rows;
+  rows.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    std::vector<float> vec(dim, 0.0F);
+    const float angle = static_cast<float>(i) * 0.13F;
+    vec[0] = std::cos(angle);
+    vec[1] = std::sin(angle);
+    for (uint16_t d = 2; d < dim; ++d) {
+      vec[d] = 0.1F * static_cast<float>((i + d) % 7 + 1);
+    }
+    std::string payload;
+    EXPECT_EQ(EncodeVectorPayload(vec, &payload), Status::kSuccess);
+    rows.emplace_back(RowPosition(static_cast<page_id_t>((i / 50) + 1),
+                                  static_cast<slot_t>(i % 50)),
+                      std::move(payload));
+  }
+  return rows;
+}
+
+TEST_F(LsmIndexTest, AscendingDefaultLeafCacheIgnoresForeignUncommittedWrites) {
+  page_id_t root = 0;
+  {
+    auto setup = tm_->Begin();
+    ASSIGN_OR_ASSERT_FAIL(LsmIndex, idx, LsmIndex::Open(setup));
+    root = idx.Root();
+    ASSERT_SUCCESS(idx.Insert(setup, "k1", "v1"));
+    ASSERT_SUCCESS(idx.Insert(setup, "k2", "v2"));
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+  pm_->FlushLsmBuffersForTest(root);
+  {
+    auto setup2 = tm_->Begin();
+    LsmIndex idx(root);
+    ASSERT_SUCCESS(idx.Insert(setup2, "k3", "v3"));
+    ASSERT_SUCCESS(idx.Insert(setup2, "k4", "v4"));
+    ASSERT_SUCCESS(setup2.PreCommit());
+  }
+
+  LsmIndex idx(root);
+  auto writer = tm_->Begin();
+  ASSERT_SUCCESS(idx.Update(writer, "k1", "uncommitted1"));
+  ASSERT_SUCCESS(idx.Delete(writer, "k2"));
+  ASSERT_SUCCESS(idx.Update(writer, "k4", "uncommitted4"));
+
+  auto reader = tm_->Begin();
+  auto asc = idx.Begin(reader, "", "", /*ascending=*/true);
+  EXPECT_TRUE(asc.StableLeafCacheEnabled());
+  ASSERT_SUCCESS(idx.Update(writer, "k3", "uncommitted3"));
+
+  std::vector<std::pair<std::string, std::string>> asc_rows;
+  while (asc.IsValid()) {
+    asc_rows.emplace_back(std::string(asc.Key()), std::string(asc.Value()));
+    ++asc;
+  }
+  EXPECT_EQ(asc_rows,
+            (std::vector<std::pair<std::string, std::string>>{
+                {"k1", "v1"}, {"k2", "v2"}, {"k3", "v3"}, {"k4", "v4"}}));
+
+  auto desc = idx.Begin(reader, "", "", /*ascending=*/false);
+  EXPECT_TRUE(desc.StableLeafCacheEnabled());
+  std::vector<std::pair<std::string, std::string>> desc_rows;
+  while (desc.IsValid()) {
+    desc_rows.emplace_back(std::string(desc.Key()), std::string(desc.Value()));
+    --desc;
+  }
+  std::reverse(desc_rows.begin(), desc_rows.end());
+  EXPECT_EQ(desc_rows, asc_rows);
+
+  auto resolve_head_scan = idx.Begin(reader, "", "", /*ascending=*/true);
+  resolve_head_scan.DisableStableLeafCache();
+  EXPECT_FALSE(resolve_head_scan.StableLeafCacheEnabled());
+
+  ASSERT_SUCCESS(writer.Abort());
+  ASSERT_SUCCESS(reader.PreCommit());
+}
+
+TEST(HnswIndexTest, AccountsStorageMemoryBudgetAndRejectsTightLimit) {
+  constexpr uint16_t kDim = 8;
+  constexpr size_t kRows = 300;
+  auto rows = MakeTestHnswRows(kRows, kDim);
+  HnswParams params{.m = 8, .ef_construction = 32, .ef_search = 16, .seed = 77};
+  auto& budget = ProcessMemoryBudget::Global();
+  const size_t baseline = budget.StorageUsed();
+  std::string serialized;
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<HnswIndex>, graph,
+                          HnswIndex::Build(kDim, rows, params));
+    EXPECT_EQ(graph->NodeCount(), kRows);
+    EXPECT_GT(graph->TrackedMemoryBytes(), 0U);
+    EXPECT_GE(budget.StorageUsed(), baseline + graph->TrackedMemoryBytes());
+    ASSERT_SUCCESS(graph->Serialize(&serialized));
+
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<HnswIndex>, restored,
+                          HnswIndex::Deserialize(serialized));
+    EXPECT_GT(restored->TrackedMemoryBytes(), 0U);
+    EXPECT_GE(budget.StorageUsed(), baseline + graph->TrackedMemoryBytes() +
+                                        restored->TrackedMemoryBytes());
+  }
+  EXPECT_EQ(budget.StorageUsed(), baseline);
+
+  {
+    ScopedStorageLimit tight(baseline + 1024);
+    auto build_fail = HnswIndex::Build(kDim, rows, params);
+    EXPECT_EQ(build_fail.GetStatus(), StatusCode::kMemoryLimitExceeded);
+    auto deser_fail = HnswIndex::Deserialize(serialized);
+    EXPECT_EQ(deser_fail.GetStatus(), StatusCode::kMemoryLimitExceeded);
+  }
+  EXPECT_EQ(budget.StorageUsed(), baseline);
+}
+
+TEST(HnswIndexTest, ParallelBuildDeterminismAndConcurrentSearchSafety) {
+  constexpr uint16_t kDim = 8;
+  constexpr size_t kRows = 320;
+  auto rows = MakeTestHnswRows(kRows, kDim);
+  HnswParams params{
+      .m = 8, .ef_construction = 32, .ef_search = 24, .seed = 123};
+
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<HnswIndex>, g1,
+                        HnswIndex::Build(kDim, rows, params));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<HnswIndex>, g2,
+                        HnswIndex::Build(kDim, rows, params));
+  std::string b1;
+  std::string b2;
+  ASSERT_SUCCESS(g1->Serialize(&b1));
+  ASSERT_SUCCESS(g2->Serialize(&b2));
+  EXPECT_EQ(b1, b2);
+
+  constexpr size_t kQueries = 16;
+  std::vector<Status> statuses(kQueries, Status::kSuccess);
+  std::vector<std::vector<HnswHit>> all_hits(kQueries);
+  RunParallelTasks(kQueries, [&](size_t q) {
+    const size_t target_idx = (q * 19) % kRows;
+    statuses[q] = g1->Search(rows[target_idx].second, /*k=*/3, /*ef_search=*/32,
+                             nullptr, &all_hits[q]);
+  });
+
+  for (size_t q = 0; q < kQueries; ++q) {
+    ASSERT_SUCCESS(statuses[q]);
+    ASSERT_FALSE(all_hits[q].empty());
+    const size_t target_idx = (q * 19) % kRows;
+    EXPECT_EQ(all_hits[q].front().pos, rows[target_idx].first);
+  }
+}
+
+TEST_F(LsmIndexTest, IteratorValueHandlesLiveDeleteWithoutZeroSentinel) {
+  page_id_t root = 0;
+  {
+    Transaction txn = tm_->Begin();
+    ASSIGN_OR_ASSERT_FAIL(LsmIndex, idx, LsmIndex::Open(txn));
+    root = idx.Root();
+    ASSERT_SUCCESS(idx.Insert(txn, "k1", "val_k1"));
+    ASSERT_SUCCESS(idx.Insert(txn, "k2", "val_k2"));
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+
+  Transaction reader = tm_->Begin();
+  ASSIGN_OR_ASSERT_FAIL(LsmIndex, idx, LsmIndex::Open(reader, root));
+  auto it = idx.Begin(reader, "", "", /*ascending=*/true);
+  it.DisableStableLeafCache();
+  ASSERT_TRUE(it.IsValid());
+  ASSERT_EQ(it.Key(), "k1");
+
+  ASSERT_SUCCESS(idx.Delete(reader, "k1"));
+
+  std::string live_val = "stale";
+  bool vanished = false;
+  EXPECT_FALSE(it.TryReadLiveValue(&live_val, &vanished));
+  EXPECT_TRUE(vanished);
+  EXPECT_TRUE(live_val.empty());
+  EXPECT_TRUE(it.Value().empty());
+  EXPECT_EQ(it.GetStatus(), Status::kSuccess);
+
+  ++it;
+  ASSERT_TRUE(it.IsValid());
+  EXPECT_EQ(it.Key(), "k2");
+  EXPECT_EQ(it.Value(), "val_k2");
+  ASSERT_SUCCESS(reader.PreCommit());
 }
 
 }  // namespace

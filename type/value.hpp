@@ -17,6 +17,7 @@
 #ifndef TINYLAMB_VALUE_HPP
 #define TINYLAMB_VALUE_HPP
 
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -521,12 +522,11 @@ class Value {
           return Numeric128::Compare(value.numeric_value,
                                      rhs.value.numeric_value) < 0;
         case ValueType::kVarChar: {
-          // TYPE-07 fast inline path: untagged plain VARCHARs that cannot be
-          // synthetic compliance ENUMs compare directly in raw byte order
-          // without tailing into LessSlow -> TryLess -> CompareWithCollation.
+          // TYPE-07 fast inline path: untagged plain VARCHARs compare directly
+          // in raw byte order in production unless compliance synthetic ENUM
+          // ordering is explicitly enabled for tests/compliance suites.
           if (collation_ == 0 && rhs.collation_ == 0 &&
-              !MayBeComplianceEnum(value.varchar_value) &&
-              !MayBeComplianceEnum(rhs.value.varchar_value)) [[likely]] {
+              !ComplianceEnumOrderingEnabled()) [[likely]] {
             return value.varchar_value < rhs.value.varchar_value;
           }
           break;
@@ -671,20 +671,24 @@ class Value {
   [[nodiscard]] bool IsNull() const { return type == ValueType::kNull; }
 
   void SetNull() {
+    owned_data.clear();
     type = ValueType::kNull;
     collation_ = 0;
   }
   void SetInt64(int64_t v) {
+    owned_data.clear();
     type = ValueType::kInt64;
     value.int_value = v;
     collation_ = 0;
   }
   void SetDouble(double d) {
+    owned_data.clear();
     type = ValueType::kDouble;
     value.double_value = d;
     collation_ = 0;
   }
   void SetNumeric(Numeric128 v) {
+    owned_data.clear();
     type = ValueType::kNumeric;
     value.numeric_value = v;
     collation_ = 0;
@@ -734,9 +738,41 @@ class Value {
   // must fold (HashFoldedForCollation) or canonicalize via
   // CanonicalDistinctValue before hashing.
   [[nodiscard]] uint8_t Collation() const { return collation_; }
-  // Reject unknown serialized tags without changing the existing value.
-  bool SetCollation(uint8_t collation) {
+  [[nodiscard]] static constexpr bool IsValidTagForType(
+      ValueType value_type, uint8_t collation) noexcept {
+    if (collation == 0) {
+      return true;
+    }
     if (collation > 5) {
+      return false;
+    }
+    switch (value_type) {
+      case ValueType::kNull:
+        // Stream codecs preserve the wire tag across round-trips while NULL
+        // accessors (IsUnsigned/CollationOf/IsInterval/IsJson) ignore it.
+        return true;
+      case ValueType::kInt64:
+        return collation == 3 || collation == 4;
+      case ValueType::kVarChar:
+        return collation == 1 || collation == 2 || collation == 4 ||
+               collation == 5;
+      case ValueType::kBytes:
+        return collation == 5;
+      case ValueType::kArray:
+      case ValueType::kStruct:
+        return collation <= 2;
+      case ValueType::kDate:
+      case ValueType::kDouble:
+      case ValueType::kNumeric:
+        return false;
+    }
+    return false;
+  }
+
+  // Reject unknown or type-incompatible tags without changing the existing
+  // value.
+  bool SetCollation(uint8_t collation) {
+    if (!IsValidTagForType(type, collation)) {
       return false;
     }
     collation_ = collation;
@@ -951,11 +987,15 @@ class Value {
   [[no_unique_address]] ValueStorage value{};
   ValueType type{ValueType::kNull};
 
- private:
-  [[nodiscard]] static bool MayBeComplianceEnum(std::string_view s) noexcept {
-    // Compliance synthetic ENUM literals are 9..18 bytes starting with "TE".
-    return s.size() >= 9 && s.size() <= 18 && s[0] == 'T' && s[1] == 'E';
+  [[nodiscard]] static bool ComplianceEnumOrderingEnabled() noexcept {
+    return compliance_enum_ordering_.load(std::memory_order_relaxed);
   }
+  static void SetComplianceEnumOrderingEnabled(bool enabled) noexcept {
+    compliance_enum_ordering_.store(enabled, std::memory_order_release);
+  }
+
+ private:
+  inline static std::atomic<bool> compliance_enum_ordering_{false};
   [[nodiscard]] int CompareCollatedString(const Value& rhs) const;
 
   // Pack both tags into ValueStorage's tail padding (bytes 17..18).

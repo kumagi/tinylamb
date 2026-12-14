@@ -55,6 +55,8 @@ class ShardLock {
     while (flag_.test_and_set(std::memory_order_acquire)) {
 #ifdef __x86_64__
       __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+      __asm__ __volatile__("yield" ::: "memory");
 #endif
     }
   }
@@ -192,7 +194,7 @@ class MemTable final {
   // `active`; Sync swaps it into `sealed` in O(1) under the shard lock, then
   // serializes `sealed` with the lock released while writers continue into a
   // fresh `active`. Point reads consult active first (newest wins).
-  struct Shard {
+  struct alignas(64) Shard {
     mutable ShardLock lock;
     SkipList active;
     SkipList sealed;

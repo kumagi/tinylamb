@@ -4,8 +4,12 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <ranges>
 #include <string>
 #include <string_view>
@@ -15,6 +19,7 @@
 #include "common/flat_hash_map.hpp"
 #include "common/hash.hpp"
 #include "common/json_string.hpp"
+#include "common/math_utils.hpp"
 
 namespace tinylamb {
 
@@ -272,6 +277,172 @@ TEST(FlatHashMapTest, CopyMoveUniquePtrAndDifferentialVsStd) {
   FlatHashMap<uint64_t, uint64_t> moved(std::move(copied));
   EXPECT_EQ(moved, dut);
   EXPECT_TRUE(copied.empty());
+}
+
+void ExpectSameOptionalDouble(std::optional<double> actual,
+                              std::optional<double> expected, double val,
+                              int64_t digits, bool truncate) {
+  ASSERT_EQ(actual.has_value(), expected.has_value())
+      << "val=" << val << " digits=" << digits << " truncate=" << truncate;
+  if (!actual.has_value()) {
+    return;
+  }
+  if (std::isnan(*expected)) {
+    EXPECT_TRUE(std::isnan(*actual))
+        << "val=" << val << " digits=" << digits << " truncate=" << truncate;
+    return;
+  }
+  EXPECT_EQ(std::bit_cast<uint64_t>(*actual),
+            std::bit_cast<uint64_t>(*expected))
+      << "val=" << val << " digits=" << digits << " truncate=" << truncate
+      << " actual=" << *actual << " expected=" << *expected;
+}
+
+TEST(MathUtilsTest, ScaleRoundDoubleFastPathMatchesExactOnEdgeCases) {
+  constexpr double denorm = std::numeric_limits<double>::denorm_min();
+  constexpr double min_normal = std::numeric_limits<double>::min();
+  constexpr double max_val = std::numeric_limits<double>::max();
+  constexpr double inf = std::numeric_limits<double>::infinity();
+  constexpr double qnan = std::numeric_limits<double>::quiet_NaN();
+  const std::array<double, 40> kValues = {
+      0.0,
+      -0.0,
+      inf,
+      -inf,
+      qnan,
+      -qnan,
+      denorm,
+      -denorm,
+      denorm * 2.0,
+      std::nextafter(min_normal, 0.0),
+      min_normal,
+      0.005,
+      -0.005,
+      0.145,
+      -0.145,
+      0.25,
+      0.5,
+      -0.5,
+      1.005,
+      -1.005,
+      1.23,
+      -1.23,
+      1.2349999999999999,
+      -1.2349999999999999,
+      1.235,
+      -1.235,
+      1.2350000000000001,
+      -1.2350000000000001,
+      1.25,
+      -1.25,
+      2.675,
+      -2.675,
+      9.995,
+      99.995,
+      1e12,
+      -1e12,
+      1e14,
+      1e16,
+      1e100,
+      max_val,
+  };
+  constexpr std::array<int64_t, 12> kExtraDigits = {
+      -310, -309, -308, -15, -2, -1, 0, 23, 308, 324, 325, 1000};
+
+  for (const bool truncate : {false, true}) {
+    for (int64_t digits = 1; digits <= 22; ++digits) {
+      const double scale = detail::kPow10[static_cast<size_t>(digits)];
+      for (const double val : kValues) {
+        ExpectSameOptionalDouble(
+            ScaleRoundDouble(val, digits, truncate),
+            detail::ScaleRoundDoubleExact(val, digits, truncate), val, digits,
+            truncate);
+      }
+      for (const double tie : {0.005, 0.5, 1.005, 1.235, 2.675}) {
+        for (const double sign : {1.0, -1.0}) {
+          const double v = sign * tie;
+          for (const double probe :
+               {std::nextafter(v, 0.0), v, std::nextafter(v, 2.0 * v)}) {
+            ExpectSameOptionalDouble(
+                ScaleRoundDouble(probe, digits, truncate),
+                detail::ScaleRoundDoubleExact(probe, digits, truncate), probe,
+                digits, truncate);
+          }
+        }
+      }
+      for (const double boundary : {0.5 / scale, 1.0 / scale, 1.5 / scale,
+                                    1125899906842624.0 / scale}) {
+        for (const double sign : {1.0, -1.0}) {
+          const double v = sign * boundary;
+          for (const double probe :
+               {std::nextafter(v, 0.0), v, std::nextafter(v, 2.0 * v)}) {
+            ExpectSameOptionalDouble(
+                ScaleRoundDouble(probe, digits, truncate),
+                detail::ScaleRoundDoubleExact(probe, digits, truncate), probe,
+                digits, truncate);
+          }
+        }
+      }
+    }
+    for (const int64_t digits : kExtraDigits) {
+      for (const double val : kValues) {
+        ExpectSameOptionalDouble(
+            ScaleRoundDouble(val, digits, truncate),
+            detail::ScaleRoundDoubleExact(val, digits, truncate), val, digits,
+            truncate);
+      }
+    }
+  }
+}
+
+TEST(MathUtilsTest, ScaleRoundDoubleFastPathHitsCommonAndDefersTies) {
+  EXPECT_TRUE(
+      detail::TryScaleRoundDoubleFast(123.456789, 2, false).has_value());
+  EXPECT_TRUE(
+      detail::TryScaleRoundDoubleFast(-98765.4321, 2, false).has_value());
+  EXPECT_TRUE(detail::TryScaleRoundDoubleFast(123.456789, 2, true).has_value());
+  EXPECT_TRUE(
+      detail::TryScaleRoundDoubleFast(0.00123456, 6, false).has_value());
+  EXPECT_TRUE(
+      detail::TryScaleRoundDoubleFast(1.23456789e-18, 22, false).has_value());
+  EXPECT_FALSE(detail::TryScaleRoundDoubleFast(0.005, 2, false).has_value());
+  EXPECT_FALSE(detail::TryScaleRoundDoubleFast(1.005, 2, false).has_value());
+  EXPECT_FALSE(detail::TryScaleRoundDoubleFast(2.675, 2, false).has_value());
+  EXPECT_FALSE(detail::TryScaleRoundDoubleFast(1.235, 2, false).has_value());
+  EXPECT_FALSE(detail::TryScaleRoundDoubleFast(1.23, 2, true).has_value());
+  EXPECT_FALSE(detail::TryScaleRoundDoubleFast(1e16, 2, false).has_value());
+}
+
+TEST(MathUtilsTest, ScaleRoundDoubleFastPathMatchesExactDifferentialRandom) {
+  uint64_t rng = 0xD1B54A32D192ED03ULL;
+  uint64_t fast_hits = 0;
+
+  for (int i = 0; i < 10000; ++i) {
+    rng = SplitMix64(rng);
+    const uint64_t sign_bit = (rng & 1U) << 63U;
+    const uint64_t mantissa = (rng >> 12U) & ((uint64_t{1} << 52U) - 1U);
+    rng = SplitMix64(rng);
+    const int64_t digits = static_cast<int64_t>((rng % 16U) + 1U);
+    const int64_t digits_wide = static_cast<int64_t>((rng % 22U) + 1U);
+    const int exp = static_cast<int>((rng >> 16U) % 90U) - 45;
+    const uint64_t bits =
+        sign_bit | (static_cast<uint64_t>(exp + 1023) << 52U) | mantissa;
+    const double val = std::bit_cast<double>(bits);
+    const int64_t d = (i % 5 == 0) ? digits_wide : digits;
+    const bool truncate = ((rng >> 32U) & 1U) != 0U;
+
+    const auto fast = detail::TryScaleRoundDoubleFast(val, d, truncate);
+    if (fast.has_value()) {
+      ++fast_hits;
+    }
+    const auto actual = ScaleRoundDouble(val, d, truncate);
+    const auto expected = detail::ScaleRoundDoubleExact(val, d, truncate);
+
+    ExpectSameOptionalDouble(actual, expected, val, d, truncate);
+  }
+
+  EXPECT_GT(fast_hits, 6000U);
+  EXPECT_LT(fast_hits, 10000U);
 }
 
 }  // namespace tinylamb

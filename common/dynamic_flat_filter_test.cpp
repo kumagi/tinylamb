@@ -24,7 +24,9 @@
 #include <random>
 #include <vector>
 
+#include "common/hash.hpp"
 #include "common/runtime_filter.hpp"
+#include "common/test_util.hpp"
 
 namespace tinylamb {
 namespace {
@@ -77,10 +79,7 @@ class ChainedDynamicBloomFilter {
 
  private:
   static uint64_t Mix64(uint64_t x) noexcept {
-    x ^= 0x9e3779b97f4a7c15ULL;
-    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-    return x ^ (x >> 31);
+    return SplitMix64Finalizer(x ^ 0x9e3779b97f4a7c15ULL);
   }
 
   void AddSlice() {
@@ -228,6 +227,9 @@ TEST(DynamicFlatFilterTest, DuplicateKeyOneMillionInsertsDoesNotDoubleOrOom) {
 
 TEST(DynamicFlatFilterTest,
      RuntimeFilterBuilderDuplicateKeyOneMillionDoesNotOom) {
+  const ScopedEnvVar enable_dff("TINYLAMB_ENABLE_DYNAMIC_FLAT_FILTER", "1");
+  const ScopedEnvVar unset_disable("TINYLAMB_DISABLE_DYNAMIC_FLAT_FILTER",
+                                   nullptr);
   RuntimeFilterBuilder builder(/*max_tracked_keys=*/256);
   builder.EnableDynamicFlatOnOverflow(true);
   constexpr int64_t kHotKey = 42;
@@ -269,6 +271,9 @@ TEST(DynamicFlatFilterTest, RuntimeFilterBuilderStreamingOverflowIntegration) {
   // Verify that RuntimeFilterBuilder with EnableDynamicFlatOnOverflow(true)
   // preserves NEON membership pruning even when keys exceed max_tracked_keys
   // by 40x (instead of degrading to MinMax-only).
+  const ScopedEnvVar enable_dff("TINYLAMB_ENABLE_DYNAMIC_FLAT_FILTER", "1");
+  const ScopedEnvVar unset_disable("TINYLAMB_DISABLE_DYNAMIC_FLAT_FILTER",
+                                   nullptr);
   RuntimeFilterBuilder builder(/*max_tracked_keys=*/256);
   builder.EnableDynamicFlatOnOverflow(true);
   std::vector<int64_t> build_keys;
@@ -303,6 +308,60 @@ TEST(DynamicFlatFilterTest, RuntimeFilterBuilderStreamingOverflowIntegration) {
   const double rej_rate =
       static_cast<double>(rejected) / static_cast<double>(kAbsent);
   EXPECT_GT(rej_rate, 0.98);
+}
+
+TEST(DynamicFlatFilterTest, OptInEnvGateDefaultsOffAndHonorsDisable) {
+  ScopedEnvVar enable("TINYLAMB_ENABLE_DYNAMIC_FLAT_FILTER", nullptr);
+  ScopedEnvVar disable("TINYLAMB_DISABLE_DYNAMIC_FLAT_FILTER", nullptr);
+
+  EXPECT_FALSE(IsDynamicFlatFilterEnabled());
+
+  RuntimeFilterBuilder builder(/*max_tracked_keys=*/256);
+  builder.EnableDynamicFlatOnOverflow(true);
+  for (int64_t i = 0; i < 1000; ++i) {
+    builder.Observe(i);
+  }
+  const auto group = builder.Build(/*allow_reject_all=*/true);
+
+  ASSERT_NE(group, nullptr);
+  EXPECT_TRUE(builder.overflowed());
+  EXPECT_FALSE(group->Has(RuntimeFilterKind::kDynamicFlat));
+
+  for (const char* truthy : {"1", "true", "on"}) {
+    enable.Set(truthy);
+    EXPECT_TRUE(IsDynamicFlatFilterEnabled()) << truthy;
+  }
+  for (const char* falsy : {"", "0", "false", "FALSE", "off", "OFF"}) {
+    enable.Set(falsy);
+    EXPECT_FALSE(IsDynamicFlatFilterEnabled()) << falsy;
+  }
+  enable.Set("1");
+  disable.Set("1");
+  EXPECT_FALSE(IsDynamicFlatFilterEnabled());
+  disable.Set("0");
+  EXPECT_TRUE(IsDynamicFlatFilterEnabled());
+  disable.Set("false");
+  EXPECT_TRUE(IsDynamicFlatFilterEnabled());
+  disable.Set("no");
+  EXPECT_TRUE(IsDynamicFlatFilterEnabled());
+}
+
+TEST(DynamicFlatFilterTest,
+     LargeExpectedKeysRespectMemoryCapAndOverflowBounds) {
+  DynamicFlatFilter dff(/*initial_expected_keys=*/size_t{1} << 60,
+                        /*max_memory_bytes=*/8192);
+
+  for (uint64_t k = 1; k <= 5000; ++k) {
+    dff.Insert(SplitMix64(k));
+  }
+
+  EXPECT_LE(dff.MemoryBytes(),
+            8192U +
+                (DynamicFlatFilter::kMaxOverflowTableSlots * sizeof(uint64_t)) +
+                256U);
+  for (uint64_t k = 1; k <= 5000; ++k) {
+    ASSERT_TRUE(dff.Contains(SplitMix64(k)));
+  }
 }
 
 }  // namespace

@@ -8,6 +8,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "common/string_util.hpp"
 #include "type/value.hpp"
@@ -159,10 +160,49 @@ enum class Collation : uint8_t {
                                            std::string_view right,
                                            bool case_insensitive) noexcept;
 
-// ENUM member rank for synthetic ENUM values ("TESTENUMNEGATIVE" -> 0,
-// "TESTENUM0" -> 1, ...). Returns -1 for non-ENUM strings. Used by sort-key
-// encoders so ENUM members sort by rank, not raw bytes.
+// Optional compliance synthetic ENUM ordering registry. Disabled in
+// production by default (`HasComplianceEnumRanks() == false`) so plain VARCHAR
+// comparisons, sorts, and index plans never scan for synthetic test spellings.
+[[nodiscard]] inline bool HasComplianceEnumRanks() noexcept {
+  return Value::ComplianceEnumOrderingEnabled();
+}
+
+void RegisterComplianceEnumRanks(
+    std::span<const std::pair<std::string_view, int>> ranked_members);
+void ClearComplianceEnumRanks();
+
+class ScopedComplianceEnumRanks {
+ public:
+  explicit ScopedComplianceEnumRanks(
+      std::span<const std::pair<std::string_view, int>> ranked_members);
+  ~ScopedComplianceEnumRanks();
+  ScopedComplianceEnumRanks(const ScopedComplianceEnumRanks&) = delete;
+  ScopedComplianceEnumRanks& operator=(const ScopedComplianceEnumRanks&) =
+      delete;
+
+ private:
+  const void* previous_{nullptr};
+};
+
+// Registered ENUM member rank (0, 1, ...) when synthetic ENUM ordering is
+// enabled; returns -1 in production or for non-ENUM strings.
 [[nodiscard]] int EnumRank(std::string_view value);
+
+// Fast check for whether `value` falls in the synthetic ENUM spelling band.
+// Always false when no compliance enum table is registered.
+[[nodiscard]] bool MayBeComplianceEnumSpelling(std::string_view value) noexcept;
+
+// True when synthetic ENUM ordering is enabled and the inclusive/open-ended
+// VARCHAR range [lower_inclusive, upper_inclusive] may overlap the registered
+// ENUM spelling band.
+[[nodiscard]] bool VarCharBandMayContainComplianceEnum(
+    std::string_view lower_inclusive, bool has_lower,
+    std::string_view upper_inclusive, bool has_upper) noexcept;
+
+// Appends the memcomparable ENUM sort key when `value` matches a registered
+// compliance ENUM member; returns false otherwise (including all prod runs).
+[[nodiscard]] bool AppendComplianceEnumSortKey(std::string_view value,
+                                               std::string* out);
 
 // Three-way comparison of two ORDER BY operands under their resolved
 // collation. NULLs compare equal (placement is the caller's decision, see

@@ -171,6 +171,15 @@ TEST(Numeric128Test, ExactComparisonBeyondFloat53Precision) {
   EXPECT_GT(
       dec_point_one.CompareWithDouble(-std::numeric_limits<double>::infinity()),
       0);
+  EXPECT_GT(
+      dec_point_one.CompareWithDouble(std::numeric_limits<double>::quiet_NaN()),
+      0);
+  EXPECT_GT(dec_point_one.CompareWithDouble(
+                -std::numeric_limits<double>::quiet_NaN()),
+            0);
+  EXPECT_GT(MustParse("-0.1", 10, 1)
+                .CompareWithDouble(std::numeric_limits<double>::quiet_NaN()),
+            0);
 }
 
 TEST(Numeric128Test, ExactArithmeticAndOverflow) {

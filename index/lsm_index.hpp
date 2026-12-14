@@ -66,6 +66,12 @@ class LsmIndexIterator {
   [[nodiscard]] Status GetStatus() const { return status_; }
   [[nodiscard]] std::string Key() const;
   [[nodiscard]] std::string Value() const;
+  // Reads the live entry value (re-probing LsmRead when !stable_leaf_cache_).
+  // Returns true and writes `*out` when present. On kNotExists, sets
+  // `*vanished = true` and returns false cleanly without a zero-sentinel
+  // payload; on read errors records status_ and returns false.
+  [[nodiscard]] bool TryReadLiveValue(std::string* out,
+                                      bool* vanished = nullptr) const;
   // Zero-copy view of the current key (empty when invalid or errored).
   [[nodiscard]] std::string_view KeyView() const;
   // Decodes the current composite non-unique key (see
@@ -116,7 +122,7 @@ class LsmIndexIterator {
 
   friend std::ostream& operator<<(std::ostream& o, const LsmIndexIterator& it);
 
-  bool stable_leaf_cache_{false};
+  bool stable_leaf_cache_{true};
   size_t idx_{0};
 
  private:
@@ -162,14 +168,13 @@ class LsmIndex {
   [[nodiscard]] StatusOr<std::string> ReadVisible(Transaction& txn,
                                                   std::string_view key) const;
 
-  Status Insert(Transaction& txn, std::string_view key, std::string_view value,
-                page_id_t* hint_leaf = nullptr) const;
-  Status Update(Transaction& txn, std::string_view key, std::string_view value,
-                page_id_t* hint_leaf = nullptr) const;
+  Status Insert(Transaction& txn, std::string_view key,
+                std::string_view value) const;
+  Status Update(Transaction& txn, std::string_view key,
+                std::string_view value) const;
   Status Delete(Transaction& txn, std::string_view key) const;
-  [[nodiscard]] StatusOr<std::string> Read(
-      Transaction& txn, std::string_view key,
-      page_id_t* hint_leaf = nullptr) const;
+  [[nodiscard]] StatusOr<std::string> Read(Transaction& txn,
+                                           std::string_view key) const;
 
   [[nodiscard]] LsmIndexIterator Begin(Transaction& txn,
                                        std::string_view begin = "",
@@ -198,11 +203,9 @@ class LsmIndex {
                                     RowPosition* pos_out);
 
   Status InsertNonUnique(Transaction& txn, std::string_view key,
-                         RowPosition pos, std::string_view value = {},
-                         page_id_t* hint_leaf = nullptr) const;
+                         RowPosition pos, std::string_view value = {}) const;
   Status UpdateNonUnique(Transaction& txn, std::string_view key,
-                         RowPosition pos, std::string_view value,
-                         page_id_t* hint_leaf = nullptr) const;
+                         RowPosition pos, std::string_view value) const;
   Status DeleteNonUnique(Transaction& txn, std::string_view key,
                          RowPosition pos) const;
   [[nodiscard]] StatusOr<std::string> ReadNonUnique(Transaction& txn,

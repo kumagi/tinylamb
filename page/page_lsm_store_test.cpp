@@ -5,9 +5,11 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <new>
 #include <string>
@@ -213,6 +215,72 @@ TEST(LsmRunWriterTest, CorruptPrefixCompressedBlockIsRejected) {
   EXPECT_EQ(cache.GetOrLoad(run.fd, file_mu, 1, 0, blocks[0], 1 << 20, false)
                 .GetStatus(),
             Status::kCorrupt);
+}
+
+TEST(LsmRunWriterTest, ExtremeLsnDeltasRoundTripWithoutOverflow) {
+  TempRunFile run;
+  ASSERT_GE(run.fd, 0);
+  constexpr lsn_t kMaxI64 =
+      static_cast<lsn_t>(std::numeric_limits<int64_t>::max());
+  constexpr lsn_t kMinI64 =
+      static_cast<lsn_t>(std::numeric_limits<int64_t>::min());
+  constexpr lsn_t kMaxU64 = std::numeric_limits<lsn_t>::max();
+  constexpr lsn_t kMaxV2Delta = (uint64_t{1} << 62U) - 1;
+  constexpr lsn_t kMinOverflowV2Delta = uint64_t{1} << 62U;
+  const std::vector<LsmRunEntry> entries = {
+      {.key = "k00", .value = "v0", .deleted = false, .committed_lsn = 0},
+      {.key = "k01",
+       .value = "v1",
+       .deleted = true,
+       .committed_lsn = kMaxV2Delta},
+      {.key = "k02", .value = "v2", .deleted = false, .committed_lsn = 0},
+      {.key = "k03",
+       .value = "v3",
+       .deleted = true,
+       .committed_lsn = kMinOverflowV2Delta},
+      {.key = "k04", .value = "v4", .deleted = false, .committed_lsn = 0},
+      {.key = "k05", .value = "v5", .deleted = true, .committed_lsn = kMaxI64},
+      {.key = "k06", .value = "v6", .deleted = false, .committed_lsn = 0},
+      {.key = "k07", .value = "v7", .deleted = true, .committed_lsn = kMinI64},
+      {.key = "k08", .value = "v8", .deleted = false, .committed_lsn = kMaxU64},
+      {.key = "k09", .value = "v9", .deleted = true, .committed_lsn = 0},
+  };
+  std::mutex file_mu;
+  uint64_t end = 0;
+  uint64_t count = 0;
+  bool tombstones = false;
+  std::vector<LsmRunBlockMeta> blocks;
+  size_t next = 0;
+
+  ASSERT_EQ(WriteLsmRunStream(
+                run.fd, file_mu, &end,
+                [&](LsmRunEntry* entry) {
+                  if (next == entries.size()) {
+                    return false;
+                  }
+                  *entry = entries[next++];
+                  return true;
+                },
+                &blocks, &count, &tombstones),
+            Status::kSuccess);
+
+  ASSERT_EQ(count, entries.size());
+  EXPECT_TRUE(tombstones);
+  ASSERT_FALSE(blocks.empty());
+  LsmBlockCache cache;
+  LsmRunCursor cursor(run.fd, file_mu, cache, /*run_id=*/9, blocks,
+                      /*cache_limit_bytes=*/1 << 20, /*populate_cache=*/true);
+  ASSERT_EQ(cursor.SeekToFirst(), Status::kSuccess);
+  for (const LsmRunEntry& expected : entries) {
+    ASSERT_TRUE(cursor.Valid());
+    const LsmRunEntry& got = cursor.Current();
+    EXPECT_EQ(got.key, expected.key);
+    EXPECT_EQ(got.value, expected.value);
+    EXPECT_EQ(got.deleted, expected.deleted);
+    EXPECT_EQ(got.committed_lsn, expected.committed_lsn);
+    ASSERT_EQ(cursor.Next(), Status::kSuccess);
+  }
+  EXPECT_FALSE(cursor.Valid());
 }
 
 TEST(LsmBlockCacheTest, AllocationFailureReturnsStatusAndLeavesCacheUsable) {

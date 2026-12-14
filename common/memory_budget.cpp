@@ -65,8 +65,7 @@ size_t ReadEnvBytes(const char* name, size_t fallback) noexcept {
 }
 
 bool ReadEnvBool(const char* name) noexcept {
-  const char* raw = ::tinylamb::platform::GetEnv(name);
-  return raw != nullptr && raw[0] != '\0' && std::string_view(raw) != "0";
+  return ::tinylamb::platform::EnvTruthy(name);
 }
 
 std::mutex g_temp_dir_mu;
@@ -564,20 +563,45 @@ uint64_t ProcessMemoryBudget::SampledRssBytes(
   if (!check_rss_pressure_.load(std::memory_order_acquire)) {
     return 0;
   }
-  const uint64_t tick =
-      rss_sample_tick_.fetch_add(1, std::memory_order_relaxed);
-  const int64_t now_ns =
-      std::chrono::duration_cast<std::chrono::nanoseconds>(
-          std::chrono::steady_clock::now().time_since_epoch())
-          .count();
-  const int64_t prev_ns = last_rss_ns_.load(std::memory_order_relaxed);
-  if (force_refresh || last_rss_bytes_.load(std::memory_order_relaxed) == 0 ||
-      (tick & 255ULL) == 0 || (now_ns - prev_ns) >= 2'000'000LL) {
-    last_rss_ns_.store(now_ns, std::memory_order_relaxed);
-    const uint64_t rss = platform::CurrentProcessRssBytes();
-    if (rss > 0) {
-      last_rss_bytes_.store(rss, std::memory_order_release);
-      RecordRssObservation(rss);
+  thread_local uint64_t tl_epoch = 0;
+  thread_local uint64_t tl_tick = 0;
+  const uint64_t epoch = rss_sample_epoch_.load(std::memory_order_acquire);
+  if (tl_epoch != epoch) [[unlikely]] {
+    tl_epoch = epoch;
+    tl_tick = 0;
+  }
+  const uint64_t tick = tl_tick++;
+  const uint64_t cached = last_rss_bytes_.load(std::memory_order_acquire);
+  bool need_refresh = force_refresh || cached == 0 || (tick & 255ULL) == 0;
+  int64_t now_ns = 0;
+  if (!need_refresh) {
+    now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                 std::chrono::steady_clock::now().time_since_epoch())
+                 .count();
+    const int64_t prev_ns = last_rss_ns_.load(std::memory_order_relaxed);
+    need_refresh = (now_ns - prev_ns) >= 2'000'000LL;
+  }
+  if (need_refresh) {
+    // Single-flight guard prevents concurrent threads from stamping
+    // /proc/self/statm when a window expires; force_refresh bypasses so callers
+    // waiting after an allocator purge never observe a pre-purge sample.
+    const bool acquired_flight =
+        !rss_sampling_.exchange(true, std::memory_order_acq_rel);
+    if (acquired_flight || force_refresh || cached == 0) {
+      if (now_ns == 0) {
+        now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                     std::chrono::steady_clock::now().time_since_epoch())
+                     .count();
+      }
+      last_rss_ns_.store(now_ns, std::memory_order_relaxed);
+      const uint64_t rss = platform::CurrentProcessRssBytes();
+      if (rss > 0) {
+        last_rss_bytes_.store(rss, std::memory_order_release);
+        RecordRssObservation(rss);
+      }
+      if (acquired_flight) {
+        rss_sampling_.store(false, std::memory_order_release);
+      }
     }
   }
   return last_rss_bytes_.load(std::memory_order_acquire);
@@ -1073,18 +1097,34 @@ bool ProcessMemoryBudget::ReserveEmergency(MemoryPoolKind pool,
     if (limit != 0 && (cur >= limit || bytes > limit - cur)) {
       return false;
     }
+    // When emergency_limit_ is 0 (uncapped), guard the addition itself so a
+    // huge request cannot wrap emergency_used_.
+    if (bytes > std::numeric_limits<size_t>::max() - cur) {
+      return false;
+    }
     if (emergency_used_.compare_exchange_weak(cur, cur + bytes,
                                               std::memory_order_acq_rel,
                                               std::memory_order_acquire)) {
       break;
     }
   }
+  size_t cur_total = total_used_.load(std::memory_order_acquire);
+  while (true) {
+    // Also guard total_used_ against wraparound when limit == 0.
+    if (bytes > std::numeric_limits<size_t>::max() - cur_total) {
+      emergency_used_.fetch_sub(bytes, std::memory_order_acq_rel);
+      return false;
+    }
+    if (total_used_.compare_exchange_weak(cur_total, cur_total + bytes,
+                                          std::memory_order_acq_rel,
+                                          std::memory_order_acquire)) {
+      break;
+    }
+  }
   const size_t next_pool =
       PoolCounter(pool).fetch_add(bytes, std::memory_order_acq_rel) + bytes;
   UpdatePeak(PoolPeakCounter(pool), next_pool);
-  const size_t next_total =
-      total_used_.fetch_add(bytes, std::memory_order_acq_rel) + bytes;
-  UpdatePeak(total_peak_, next_total);
+  UpdatePeak(total_peak_, cur_total + bytes);
   return true;
 }
 
@@ -1215,9 +1255,9 @@ void ProcessMemoryBudget::ResetForTest(size_t limit_bytes,
   peak_rss_bytes_.store(0, std::memory_order_release);
   peak_unaccounted_rss_bytes_.store(0, std::memory_order_release);
   last_rss_ns_.store(0, std::memory_order_release);
-  // Reset the sampling phase too: `(tick & 255) == 0` otherwise carries over
-  // between tests and makes RSS-pressure checks order-dependent.
-  rss_sample_tick_.store(0, std::memory_order_release);
+  // Advance the sampling epoch so each worker resets its local phase after a
+  // test reset without shared-atomic contention in SampledRssBytes().
+  rss_sample_epoch_.fetch_add(1, std::memory_order_acq_rel);
 }
 
 void ProcessMemoryBudget::ApplyConfigForTest(const PoolBudgetConfig& cfg,
@@ -1320,8 +1360,11 @@ void ProcessMemoryBudget::SetDefaultTempDirectory(
 }
 
 std::filesystem::path ProcessMemoryBudget::ResolveTempDirectory() {
-  if (const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_TEMP");
-      env != nullptr && env[0] != '\0') {
+  const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_TEMP_DIR");
+  if (env == nullptr || env[0] == '\0') {
+    env = ::tinylamb::platform::GetEnv("TINYLAMB_TEMP");
+  }
+  if (env != nullptr && env[0] != '\0') {
     std::filesystem::path dir(env);
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
@@ -1335,7 +1378,9 @@ std::filesystem::path ProcessMemoryBudget::ResolveTempDirectory() {
       return g_default_temp_dir;
     }
   }
-  return std::filesystem::temp_directory_path();
+  std::error_code ec;
+  std::filesystem::path os_tmp = std::filesystem::temp_directory_path(ec);
+  return ec ? std::filesystem::path{} : os_tmp;
 }
 
 ProcessMemoryCharge::ProcessMemoryCharge(MemoryPoolKind pool, size_t bytes,

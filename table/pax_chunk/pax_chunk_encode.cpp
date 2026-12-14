@@ -18,7 +18,13 @@
 #include <cmath>
 #include <utility>
 
+#if defined(__ARM_NEON) && defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+#include "common/container_util.hpp"
 #include "common/platform/process.hpp"
+#include "table/pax_chunk/codec_block_benchmark.hpp"
 #include "table/pax_chunk/pax_chunk.hpp"
 #include "table/pax_chunk/pax_chunk_internal.hpp"
 
@@ -41,23 +47,6 @@ struct ScopedTlsVectorTrim {
   size_t max_bytes{kTlsScratchMaxRetainedBytes};
   ~ScopedTlsVectorTrim() noexcept { TrimTlsVectorIfLarge(vec, max_bytes); }
 };
-
-template <typename Vec>
-void ReserveGeometric(Vec& v, size_t extra) {
-  const size_t cur = v.size();
-  if (extra > std::numeric_limits<size_t>::max() - cur) {
-    return;
-  }
-  const size_t needed = cur + extra;
-  if (needed <= v.capacity()) {
-    return;
-  }
-  const size_t cap = v.capacity();
-  const size_t doubled = cap <= std::numeric_limits<size_t>::max() / 2
-                             ? cap * 2U
-                             : std::numeric_limits<size_t>::max();
-  v.reserve(std::max(needed, doubled));
-}
 
 // Benchmark A/B hook: presence of TINYLAMB_FORCE_PLAIN bypasses the chooser
 // entirely so the same dataset can be measured with and without lightweight
@@ -367,93 +356,6 @@ EncodedCol EncStreamVByteI64(const std::vector<int64_t>& vals, size_t budget) {
   return e;
 }
 
-EncodedCol EncRle8I64(const std::vector<int64_t>& vals, size_t budget) {
-  if (vals.empty() || vals.size() > PaxChunk::kRowGroupSize) {
-    return {};
-  }
-  // Each plane is run-length coded independently (1B value + 2B length per
-  // run, 2B run count). Plane-at-a-time costs one extra streaming pass over a
-  // row-group-sized (L1-resident) array but lets an over-budget column stop
-  // after the first plane instead of after all eight.
-  std::array<std::vector<std::pair<uint8_t, uint16_t>>, 8> planes;
-  uint32_t total_runs = 0;
-  for (auto& runs : planes) {
-    runs.reserve((vals.size() / 4) + 1);
-  }
-  for (int64_t value : vals) {
-    const uint64_t ordered = static_cast<uint64_t>(value) ^ (1ULL << 63);
-    // One pass feeds all eight planes: the per-plane sweep paid the zigzag
-    // xor and the loop bookkeeping eight times per row, and its budget
-    // check ran only once per plane.
-    for (uint32_t plane = 0; plane < 8; ++plane) {
-      const auto byte =
-          static_cast<uint8_t>((ordered >> (56U - 8U * plane)) & 0xFFU);
-      auto& runs = planes[plane];
-      if (!runs.empty() && runs.back().first == byte) {
-        ++runs.back().second;
-      } else {
-        runs.emplace_back(byte, static_cast<uint16_t>(1));
-        ++total_runs;
-        // Monotone: the final total only grows, so once the running sum is
-        // over budget the whole region is. Same bound the per-plane sweep
-        // applied (16 + 3 * total_runs), checked per new run instead of per
-        // completed plane -- strictly earlier abort, and regions that fit
-        // the budget still walk the identical bytes.
-        if (total_runs >= 8 && 16 + (3ULL * total_runs) > budget) {
-          return {};
-        }
-      }
-    }
-  }
-  if (total_runs < 8 || total_runs > 8U * PaxChunk::kRowGroupSize) {
-    return {};
-  }
-  EncodedCol encoded;
-  encoded.scheme = Scheme::kRle8;
-  encoded.param = total_runs;
-  for (const auto& plane : planes) {
-    AppendBE16(encoded.buf, static_cast<uint16_t>(plane.size()));
-    for (const auto& [value, length] : plane) {
-      encoded.buf.push_back(static_cast<char>(value));
-      AppendBE16(encoded.buf, length);
-    }
-  }
-  return encoded;
-}
-
-bool Rle8AdaptiveApplicable(const std::vector<int64_t>& vals,
-                            const EncodedCol& encoded) {
-  if (vals.size() < 8 || vals.size() > PaxChunk::kRowGroupSize) {
-    return false;
-  }
-  if (encoded.buf.empty()) {
-    return false;
-  }
-  if (encoded.buf.size() * 5 > vals.size() * 8 * 4) {
-    return false;
-  }
-  uint32_t stable_planes = 0;
-  for (uint32_t plane = 0; plane < 8; ++plane) {
-    uint32_t runs = 0;
-    uint8_t previous = 0;
-    bool have_previous = false;
-    for (int64_t value : vals) {
-      const uint64_t ordered = static_cast<uint64_t>(value) ^ (1ULL << 63);
-      const auto byte =
-          static_cast<uint8_t>((ordered >> (56U - 8U * plane)) & 0xFFU);
-      if (!have_previous || byte != previous) {
-        ++runs;
-        previous = byte;
-        have_previous = true;
-      }
-    }
-    if (static_cast<size_t>(runs) * 2 <= vals.size()) {
-      ++stable_planes;
-    }
-  }
-  return stable_planes >= 2;
-}
-
 EncodedCol EncRleDeltaI64(const std::vector<int64_t>& vals, size_t budget) {
   if (vals.empty() || vals.size() > PaxChunk::kRowGroupSize) {
     return {};
@@ -684,257 +586,6 @@ EncodedCol EncOpDictI64(const std::vector<int64_t>& vals, size_t budget,
   return e;
 }
 
-// Huffman code LENGTHS for the kHuffDict encoder: min-heap Huffman over the
-// per-symbol frequencies, then a Kraft-completeness verification. Natural
-// depth over n <= 1024 rows is bounded at 13 (the Fibonacci frequency worst
-// case), so the 15-bit cap never engages on valid input -- the check is the
-// same defensive bail the validator enforces, kept here so a future row-group
-// growth fails loudly instead of emitting an undecodable region.
-bool HuffDictCodeLengths(const std::vector<uint32_t>& freq,
-                         std::vector<uint8_t>* lens) {
-  const size_t d = freq.size();
-  if (d < 2 || d > kHuffDictMaxCodes) {
-    return false;
-  }
-  struct HeapItem {
-    uint64_t weight;
-    int32_t node;
-  };
-  struct HeapCmp {
-    bool operator()(const HeapItem& a, const HeapItem& b) const {
-      // Deterministic tie-break (lower node id) keeps the lengths stable
-      // across platforms; only the lengths reach the wire, and the codes are
-      // canonical from the lengths alone.
-      return a.weight != b.weight ? a.weight > b.weight : a.node > b.node;
-    }
-  };
-  std::priority_queue<HeapItem, std::vector<HeapItem>, HeapCmp> pq;
-  std::vector<int32_t> parent;
-  parent.reserve(2 * d);
-  for (size_t i = 0; i < d; ++i) {
-    if (freq[i] == 0) {
-      return false;  // every distinct value occurs >= once
-    }
-    parent.push_back(-1);
-    pq.push({freq[i], static_cast<int32_t>(i)});
-  }
-  while (pq.size() > 1) {
-    const HeapItem a = pq.top();
-    pq.pop();
-    const HeapItem b = pq.top();
-    pq.pop();
-    parent[static_cast<size_t>(a.node)] = parent[static_cast<size_t>(b.node)] =
-        static_cast<int32_t>(parent.size());
-    parent.push_back(-1);
-    pq.push({a.weight + b.weight, static_cast<int32_t>(parent.size() - 1)});
-  }
-  lens->assign(d, 0);
-  uint64_t kraft = 0;
-  for (size_t i = 0; i < d; ++i) {
-    // Depth = edge count from the root: one increment per parent hop (a leaf
-    // whose parent is the root is depth 1).
-    uint32_t len = 0;
-    for (int32_t p = parent[i]; p >= 0; p = parent[static_cast<size_t>(p)]) {
-      ++len;
-    }
-    if (len > kHuffDictMaxLen) {
-      return false;  // unreachable at d <= 1024/n
-    }
-    (*lens)[i] = static_cast<uint8_t>(len);
-    kraft += UINT64_C(1) << (kHuffDictMaxLen - len);
-  }
-  // Huffman trees are exactly complete; anything else is a bug upstream.
-  return kraft == (UINT64_C(1) << kHuffDictMaxLen);
-}
-
-// Canonical Huffman over an order-preserving dictionary (kHuffDict): kOpDict's
-// ascending dictionary with the fixed-width rank stream replaced by a
-// canonical MSB-first Huffman bitstream, plus an exact per-symbol frequency
-// table. The bitstream pays the symbol ENTROPY instead of log2(d) bits per
-// row, which beats the fixed-width dictionaries once the code distribution is
-// MULTI-MODAL skewed (a few hot ranks plus a long tail -- single-mode skew
-// belongs to kFreq, clustered codes to the run family, uniform columns keep
-// kOpDict because the tables cost ~2.25 B per distinct). The frequency table
-// is the compressed-domain payoff: predicates fold to
-// sum(freq[s]*pass[s]) / sum(dict[s]*freq[s]*pass[s]) over the d symbols with
-// zero bitstream reads, EQ COUNT is one binary search plus one table read,
-// and MIN/MAX are the first/last dictionary entries.
-//   Region layout: [d u16 BE][dict d x 8B BE, ascending]
-//                  [lens ceil(d/2) B, nibbles][freq d x u16 BE]
-//                  [ncp u16 BE][ckpt ncp x u32 BE][stream_len u32 BE][stream]
-//   param stores d (mirrors kDict/kOpDict).
-EncodedCol EncHuffDictI64(const std::vector<int64_t>& vals, size_t budget,
-                          int known_distinct) {
-  if (vals.empty() || vals.size() > PaxChunk::kRowGroupSize) {
-    return {};
-  }
-  // Exact-size floor from the profiler's distinct count: every wire term is
-  // final once d is known, so the same strict cut the post-count check makes
-  // can run before the hash pass (same winner, no counting work).
-  if (known_distinct >= 2) {
-    const auto d0 = static_cast<size_t>(known_distinct);
-    const auto n0 = static_cast<uint32_t>(vals.size());
-    const uint32_t ncp0 = (n0 + kHuffDictCheckpoint - 1) / kHuffDictCheckpoint;
-    if (2 + (8 * d0) + ((d0 + 1) / 2) + (2 * d0) + 2 +
-            (static_cast<size_t>(ncp0) * 4) + 4 +
-            ((static_cast<size_t>(n0) + 7) / 8) >
-        budget) {
-      return {};
-    }
-  }
-  // Value -> (freq | rank<<16): the first pass counts in one hash probe per
-  // value, then the distinct/freq arrays are sorted out and the same map is
-  // rewritten to rank form so the second pass is another single probe per
-  // value (the historical route was an O(log d) binary search per value).
-  // d <= kHuffDictMaxCodes (1024) and freq <= n < 2^16 (the wire format
-  // stores u16 frequencies), so both fields fit their halves.
-  // Thread-local scratch: the adaptive cascade re-runs this encoder for
-  // every row group, so the table grows once and resets per attempt.
-  thread_local FlatMapI64 rank_of(0);
-  rank_of.ResetFor(vals.size());
-  for (int64_t v : vals) {
-    ++*rank_of.UpsertSlot(static_cast<uint64_t>(v));
-  }
-  if (rank_of.size() < 2 || rank_of.size() > kHuffDictMaxCodes) {
-    return {};  // kConst owns d == 1
-  }
-  const size_t d0 = rank_of.size();
-  // Exact-size floor with the minimum 1 bit per code: every other term is
-  // final once d is known, so a floor past the budget retires the candidate
-  // before the Huffman build and the bitstream pass (same strict cut as the
-  // post-encode check, hence the same winner).
-  const auto n0 = static_cast<uint32_t>(vals.size());
-  const uint32_t ncp0 = (n0 + kHuffDictCheckpoint - 1) / kHuffDictCheckpoint;
-  if (2 + (8 * d0) + ((d0 + 1) / 2) + (2 * d0) + 2 +
-          (static_cast<size_t>(ncp0) * 4) + 4 +
-          ((static_cast<size_t>(n0) + 7) / 8) >
-      budget) {
-    return {};
-  }
-  std::vector<std::pair<int64_t, uint64_t>> counted;
-  counted.reserve(rank_of.size());
-  rank_of.ForEach([&counted](uint64_t key, uint64_t freq) {
-    counted.emplace_back(static_cast<int64_t>(key), freq);
-  });
-  std::sort(counted.begin(), counted.end(),
-            [](const auto& a, const auto& b) { return a.first < b.first; });
-  const size_t d = counted.size();
-  std::vector<int64_t> distinct(d);
-  std::vector<uint32_t> freq(d);
-  for (size_t s = 0; s < d; ++s) {
-    distinct[s] = counted[s].first;
-    freq[s] = static_cast<uint32_t>(counted[s].second);
-    rank_of.InsertNew(static_cast<uint64_t>(counted[s].first), s);
-  }
-  std::vector<uint16_t> rank(vals.size());
-  for (size_t i = 0; i < vals.size(); ++i) {
-    rank[i] =
-        static_cast<uint16_t>(*rank_of.Find(static_cast<uint64_t>(vals[i])));
-  }
-  std::vector<uint8_t> lens;
-  if (!HuffDictCodeLengths(freq, &lens)) {
-    return {};
-  }
-
-  // Canonical code assignment (RFC 1951 3.2.2): symbols walked by (length,
-  // id) receive the increasing MSB-first codes. The decoder rebuilds the same
-  // tables from the stored lengths alone.
-  std::array<uint32_t, kHuffDictMaxLen + 1> bl_count{};
-  for (uint8_t l : lens) {
-    ++bl_count[l];
-  }
-  std::array<uint32_t, kHuffDictMaxLen + 1> next_code{};
-  uint32_t code = 0;
-  for (uint32_t bits = 1; bits <= kHuffDictMaxLen; ++bits) {
-    code = (code + bl_count[bits - 1]) << 1;
-    next_code[bits] = code;
-  }
-  std::vector<uint32_t> huff_code(d);
-  for (uint32_t bits = 1; bits <= kHuffDictMaxLen; ++bits) {
-    for (size_t s = 0; s < d; ++s) {
-      if (lens[s] == bits) {
-        huff_code[s] = next_code[bits]++;
-      }
-    }
-  }
-
-  // Bitstream in row order with a 64-row checkpoint of the absolute bit
-  // offset (a probe replays at most 63 codes after its seek). The writer
-  // feeds a 64-bit MSB-first accumulator and flushes whole bytes, producing
-  // exactly the historical bit-by-bit stream.
-  const auto n = static_cast<uint32_t>(vals.size());
-  const uint32_t ncp = (n + kHuffDictCheckpoint - 1) / kHuffDictCheckpoint;
-  const size_t stream_cap = (static_cast<size_t>(n) * kHuffDictMaxLen + 7) / 8;
-  std::vector<uint8_t> stream(stream_cap);
-  std::vector<uint32_t> ckpt(ncp, 0);
-  uint64_t acc = 0;
-  uint32_t nbits = 0;
-  uint64_t abs_bits = 0;
-  uint32_t next_ckpt = 0;
-  uint8_t* wp = stream.data();
-  for (uint32_t i = 0; i < n; ++i) {
-    if (i == next_ckpt) {
-      // Absolute bit position in the logical stream: flushed bytes plus the
-      // bits still pending in the accumulator (the historical
-      // stream.size()*8 + fill).
-      ckpt[next_ckpt / kHuffDictCheckpoint] = static_cast<uint32_t>(abs_bits);
-      next_ckpt += kHuffDictCheckpoint;
-    }
-    const uint16_t r = rank[i];
-    const uint32_t c = huff_code[r];
-    const uint32_t w = lens[r];
-    acc = (acc << w) | c;
-    nbits += w;
-    abs_bits += w;
-    while (nbits >= 8) {
-      *wp++ = static_cast<uint8_t>(acc >> (nbits - 8));
-      nbits -= 8;
-    }
-  }
-  auto stream_size = static_cast<size_t>(wp - stream.data());
-  if (nbits != 0) {
-    // The historical writer left-aligned the tail bits in the final byte.
-    stream[stream_size] = static_cast<uint8_t>(acc << (8 - nbits));
-    ++stream_size;
-  }
-
-  const size_t size = 2 + (8 * d) + ((d + 1) / 2) + (2 * d) + 2 +
-                      (static_cast<size_t>(ncp) * 4) + 4 + stream_size;
-  if (size > budget) {
-    return {};
-  }
-  EncodedCol e;
-  e.scheme = Scheme::kHuffDict;
-  e.param = static_cast<uint32_t>(d);
-  AppendBE16(e.buf, static_cast<uint16_t>(d));
-  for (int64_t v : distinct) {
-    AppendI64(e.buf, v);  // ascending
-  }
-  for (size_t j = 0; j < d; j += 2) {
-    auto byte = static_cast<uint8_t>(lens[j] << 4);
-    if (j + 1 < d) {
-      byte |= lens[j + 1];
-    }
-    e.buf.push_back(static_cast<char>(byte));
-  }
-  for (uint32_t f : freq) {
-    AppendBE16(e.buf, static_cast<uint16_t>(f));
-  }
-  AppendBE16(e.buf, static_cast<uint16_t>(ncp));
-  for (uint32_t c : ckpt) {
-    AppendBE32(e.buf, c);
-  }
-  AppendBE32(e.buf, static_cast<uint32_t>(stream_size));
-  e.buf.insert(e.buf.end(), reinterpret_cast<const char*>(stream.data()),
-               reinterpret_cast<const char*>(stream.data() + stream_size));
-  return e;
-}
-
-// Run-length over dictionary codes (kRleDict): the Parquet RLE_DICTIONARY
-// hybrid. Runs are stored as (dict code, length) pairs instead of kRle's
-// (full 8B value, length), so a run costs 5-6B instead of 12B while the
-// dictionary adds 8B per distinct value ONCE per region. Compressed-domain
-// predicates evaluate the dictionary once into a pass table and then fold
 // per run (see RleDictRegionCountSum), so run-structured low-cardinality
 // columns get kRle's O(runs) scan shape at a fraction of its bytes.
 //   Region layout: [d u16 BE][dict d x 8B BE][runs u32 BE]
@@ -1149,529 +800,6 @@ EncodedCol EncBitmap(const std::vector<int64_t>& vals, size_t budget) {
 }
 
 // Word-Aligned Hybrid bitmap (scheme 46): kBitmap's two-value contract with
-// run-compressed 63-row spans. A span of equal rows becomes one fill word
-// (8B for up to 63*L rows) instead of kBitmap's 8B per 64 rows, so clustered
-// flag columns shrink below both kBitmap's flat n/8 and kRle's 12B/run. The
-// predicate kernel needs no value decode: literal words ARE runs of the
-// selection bitmap, and fills are SvSetRange calls.
-EncodedCol EncWahI64(const std::vector<int64_t>& vals, size_t budget) {
-  const size_t n = vals.size();
-  if (n < 2) {
-    return {};
-  }
-  int64_t mx = vals.front(), mn = vals.front();
-  for (int64_t v : vals) {
-    mx = std::max(mx, v);
-    mn = std::min(mn, v);
-  }
-  if (mx == mn) {
-    return {};  // kConst territory
-  }
-  std::vector<uint64_t> words;
-  words.reserve((n + kWahSpan - 1) / kWahSpan);
-  size_t i = 0;
-  for (; i + kWahSpan <= n; i += kWahSpan) {
-    uint64_t lit = 0;
-    for (size_t t = 0; t < kWahSpan; ++t) {
-      if (vals[i + t] == mx) {
-        lit |= 1ULL << (kWahSpan - 1 - t);
-      }
-    }
-    if ((lit & kWahMask63) == kWahMask63 || lit == 0) {
-      const uint64_t fillbit = lit != 0 ? 1ULL : 0ULL;
-      if (!words.empty() && (words.back() >> 63) != 0 &&
-          ((words.back() >> 62) & 1ULL) == fillbit &&
-          (words.back() & kWahLenMask) < kWahLenMask) {
-        ++words.back();  // extend the fill run (62-bit length, cannot wrap)
-      } else {
-        words.push_back((1ULL << 63) | (fillbit << 62) | 1ULL);
-      }
-    } else {
-      words.push_back(lit);
-    }
-  }
-  if (i < n) {  // trailing partial span: literal, zero-padded (never a fill)
-    uint64_t lit = 0;
-    for (size_t t = 0; i + t < n; ++t) {
-      if (vals[i + t] == mx) {
-        lit |= 1ULL << (kWahSpan - 1 - t);
-      }
-    }
-    words.push_back(lit);
-  }
-  if (16 + (words.size() * 8) > budget) {
-    return {};
-  }
-  EncodedCol e;
-  e.scheme = Scheme::kWah;
-  e.param = static_cast<uint32_t>(words.size());
-  AppendI64(e.buf, mx);
-  AppendI64(e.buf, mn);
-  for (uint64_t w : words) {
-    AppendBE64(e.buf, w);
-  }
-  return e;
-}
-
-// Bit-sliced int64: store each bit position as its own bitmap (LSB-first). A
-// value is sum_b bit(i,b)·2^b, so SUM over the column is Σ_b
-// 2^b·popcount(slice_b) — a handful of popcounts instead of decoding and adding
-// every value. Width w is the minimum bits needed to represent all values (1
-// for all-zero).
-EncodedCol EncByteSliceI64(const std::vector<int64_t>& vals, size_t budget) {
-  const auto n = static_cast<uint32_t>(vals.size());
-  uint64_t maxpat = 0;
-  for (int64_t v : vals) {
-    const auto u = static_cast<uint64_t>(v);
-    maxpat = std::max(u, maxpat);  // negatives map to large uint64 -> w=64
-  }
-  const uint8_t w =
-      maxpat == 0 ? 1 : static_cast<uint8_t>(64 - __builtin_clzll(maxpat));
-  const size_t stride = (n + 7) / 8;
-  // Exact region size: one width byte plus w full-column bitmaps. A column
-  // holding a negative value lands on w == 64 and can never fit, which is
-  // precisely the case the budget check retires for free.
-  if (1 + (static_cast<size_t>(w) * stride) > budget) {
-    return {};
-  }
-  EncodedCol e;
-  e.scheme = Scheme::kByteSlice;
-  e.param = w;
-  e.buf.push_back(static_cast<char>(w));
-  // 8x8 bit transpose: gather 8 values, then for each plane build the whole
-  // bitmap byte at once. The old per-(value, plane) branchy read-modify-write
-  // turned an O(n*w) bit gather into O(n*w) unpredictable branches; the
-  // transpose turns it into O(n*w/8) straight-line stores.
-  const size_t planes_off = e.buf.size();
-  e.buf.resize(planes_off + (static_cast<size_t>(w) * stride), '\0');
-  char* const planes = e.buf.data() + planes_off;
-  uint32_t i = 0;
-  for (; i + 8 <= n; i += 8) {
-    std::array<uint64_t, 8> lane{};
-    for (uint32_t t = 0; t < 8; ++t) {
-      lane[t] = static_cast<uint64_t>(vals[i + t]);
-    }
-    for (uint8_t b = 0; b < w; ++b) {
-      uint8_t byte = 0;
-      for (uint32_t t = 0; t < 8; ++t) {
-        if (((lane[t] >> b) & 1) != 0U) {
-          byte |= static_cast<uint8_t>(0x80U >> t);
-        }
-      }
-      planes[(static_cast<size_t>(b) * stride) + (i >> 3)] =
-          static_cast<char>(byte);
-    }
-  }
-  // Tail (n % 8 rows): the straightforward per-bit form.
-  for (; i < n; ++i) {
-    const auto u = static_cast<uint64_t>(vals[i]);
-    for (uint8_t b = 0; b < w; ++b) {
-      if (((u >> b) & 1) != 0U) {
-        const size_t off =
-            planes_off + (static_cast<size_t>(b) * stride) + (i >> 3);
-        e.buf[off] = static_cast<char>(e.buf[off] | (0x80 >> (i & 7)));
-      }
-    }
-  }
-  return e;
-}
-
-EncodedCol EncPBitSI64(const std::vector<int64_t>& vals, size_t budget,
-                       bool sorted_hint) {
-  const size_t n = vals.size();
-  if (n == 0 || n > UINT16_MAX) {
-    return {};
-  }
-  // Adaptive selection tries this encoder for every row group, so the
-  // scratch buffers are thread-local and grown once: a fresh 2 x 16 KiB
-  // allocation pair per attempt otherwise feeds the allocator for nothing
-  // when another scheme wins.
-  thread_local std::vector<uint64_t> values_ordered;
-  thread_local std::vector<uint64_t> sorted_values;
-  thread_local std::vector<uint32_t> exception_pos;
-  thread_local std::vector<uint64_t> exception_values;
-  values_ordered.clear();
-  values_ordered.reserve(n);
-  for (int64_t value : vals) {
-    values_ordered.push_back(PBitSOrderValue(value));
-  }
-  // A monotone column maps to a monotone order-value stream (the xor sign
-  // flip preserves int64 order), so the sort degenerates to identity. The
-  // caller's profile computed `mono` over this exact stream.
-  const std::vector<uint64_t>& sorted =
-      sorted_hint ? values_ordered : sorted_values;
-  if (!sorted_hint) {
-    sorted_values = values_ordered;
-    // Range-adaptive sort: std::sort's branchy partitioning costs ~40x a
-    // counting pass on the row-group shapes that dominate adaptive selection
-    // (narrow ranges fit the 64 Ki histogram). The sorted ORDER is identical,
-    // so the frame search and every encoded byte stay the same.
-    uint64_t mn = sorted_values[0];
-    uint64_t mx = mn;
-    for (const uint64_t v : sorted_values) {
-      mn = v < mn ? v : mn;
-      mx = v > mx ? v : mx;
-    }
-    const uint64_t range = mx - mn;
-    if (range <= 8191) {
-      thread_local std::vector<uint32_t> hist;
-      hist.assign(static_cast<size_t>(range) + 1, 0);
-      for (const uint64_t v : sorted_values) {
-        ++hist[v - mn];
-      }
-      size_t out = 0;
-      for (size_t b = 0; b <= range; ++b) {
-        const uint64_t key = mn + b;
-        for (uint32_t c = hist[b]; c != 0; --c) {
-          sorted_values[out++] = key;
-        }
-      }
-    } else {
-      // LSD byte radix instead of std::sort: the sorted content is the same
-      // multiset either way, so the frame search and every encoded byte stay
-      // identical. Passes whose byte plane is uniform across all values are
-      // skipped (the min/max scan above already computed the OR/AND words),
-      // which collapses consecutive-range columns to two or three passes.
-      thread_local std::vector<uint64_t> radix_scratch;
-      radix_scratch.resize(n);
-      uint64_t orx = 0;
-      uint64_t anx = ~0ULL;
-      for (const uint64_t v : sorted_values) {
-        orx |= v;
-        anx &= v;
-      }
-      uint64_t* src = sorted_values.data();
-      uint64_t* dst = radix_scratch.data();
-      for (int pass = 0; pass < 8; ++pass) {
-        const int sh = pass * 8;
-        if ((((orx ^ anx) >> sh) & 0xFFU) != 0U) {
-          std::array<uint32_t, 256> cnt{};
-          for (size_t i = 0; i < n; ++i) {
-            ++cnt[(src[i] >> sh) & 0xFFU];
-          }
-          uint32_t acc = 0;
-          for (unsigned int& b : cnt) {
-            const uint32_t c = b;
-            b = acc;
-            acc += c;
-          }
-          for (size_t i = 0; i < n; ++i) {
-            dst[cnt[(src[i] >> sh) & 0xFFU]++] = src[i];
-          }
-          std::swap(src, dst);
-        }
-      }
-      if (src != sorted_values.data()) {
-        std::memcpy(sorted_values.data(), src, n * sizeof(uint64_t));
-      }
-    }
-  }
-  // All-distinct order values: a frame spans 2^width distinct values and
-  // duplicates are the only way a frame can hold more rows than that, so on
-  // an all-distinct column the 2^width row cap is exact and the exception
-  // load of any width is at least n - 2^width. The adjacent scan below
-  // exits early on the first repeat.
-  bool all_distinct = true;
-  for (size_t i = 1; i < n; ++i) {
-    if (sorted[i] == sorted[i - 1]) {
-      all_distinct = false;
-      break;
-    }
-  }
-  const size_t stride = (n + 7) / 8;
-  size_t best_bytes = SIZE_MAX;
-  uint32_t best_width = 64;
-  uint64_t best_base = sorted.front();
-  size_t best_in_frame = 0;
-  // Distinct-boundary scratch for the frame walks (built lazily on the
-  // first walk that runs; see the loop body).
-  thread_local std::vector<uint32_t> nxt;
-  bool nxt_built = false;
-  // Widest useful width: one bit more than the value range. Past it the
-  // smallest base already frames every value (no exceptions) and the packed
-  // term only grows, so nothing wider can win.
-  const uint32_t max_width = std::min<uint32_t>(
-      64,
-      static_cast<uint32_t>(BitsNeeded(sorted.back() - sorted.front())) + 1);
-  for (uint32_t width = 1; width <= max_width; ++width) {
-    // The packed planes alone already exceed the budget, and the exception
-    // term only adds to it, so no wider width can win: stop the search.
-    if (11 + (static_cast<size_t>(width) * stride) > budget) {
-      break;
-    }
-    // The packed term is a hard lower bound on the region size (the exception
-    // term is >= 0), so once it reaches the best size found so far no wider
-    // width can strictly beat it: every later width pays a larger packed term
-    // against a best that only shrinks. The frame walk below is skipped
-    // entirely for those widths.
-    if (11 + (static_cast<size_t>(width) * stride) >= best_bytes) {
-      break;
-    }
-    // All-distinct columns: the frame row cap bounds every frame, so a
-    // width whose guaranteed exception load (n - 2^width rows, each 10B +
-    // its bitmap bit + the bitmap itself) already reaches the incumbent
-    // cannot win. Wider widths have a larger cap, so this skips only this
-    // width. Duplicate-bearing columns must not assume it (a frame can hold
-    // more rows than 2^width) and run the walk instead.
-    if (width < 64 && all_distinct && (size_t{1} << width) < n) {
-      const size_t lb = 11 + (static_cast<size_t>(width) * stride) + stride +
-                        ((n - (size_t{1} << width)) * 10);
-      if (lb >= best_bytes) {
-        continue;
-      }
-    }
-    // Per left the region size is 11 + width*stride + (n - in_frame)*10,
-    // strictly decreasing in in_frame, so the only candidate that can beat
-    // the incumbent is this width's first argmax frame (its bytes value
-    // dominates every other left's, and equal bytes never update under the
-    // strict '<' the original per-left comparison used). The walk therefore
-    // tracks just the running maximum frame and its base; the size
-    // comparison runs once per width.
-    // A 64-bit frame spans every value: the walk below would set right=n on
-    // the first left and stop, i.e. base = sorted.front(), in_frame = n,
-    // zero exceptions. Settle it here and skip the per-left loop entirely
-    // (the width==64 test inside the loop cost a compare per left).
-    if (width == 64) {
-      const size_t bytes = 11 + (static_cast<size_t>(width) * stride);
-      if (bytes < best_bytes) {
-        best_bytes = bytes;
-        best_width = width;
-        best_base = sorted.front();
-        best_in_frame = n;
-      }
-      break;
-    }
-    // The smallest frame that still beats the incumbent: a partial-frame
-    // region costs fixed + (n - in_frame)*10, where fixed = full_bytes +
-    // stride. When best_bytes <= fixed no partial frame can win, so only a
-    // zero-exception full frame (which omits the exception bitmap and costs
-    // full_bytes < best_bytes, guaranteed by the break above) can beat it.
-    const size_t full_bytes = 11 + (static_cast<size_t>(width) * stride);
-    const size_t fixed = full_bytes + stride;
-    if (best_bytes <= fixed) {
-      if (sorted.back() - sorted.front() < (1ULL << width)) {
-        best_bytes = full_bytes;
-        best_width = width;
-        best_base = sorted.front();
-        best_in_frame = n;
-        break;
-      }
-      continue;
-    }
-    const size_t avail = best_bytes - fixed;
-    const size_t max_exc = (avail - 1) / 10;
-    const size_t frame_need = (max_exc >= n - 1) ? 1 : (n - max_exc);
-    size_t left = 0;
-    size_t right = 0;
-    size_t max_frame = 0;
-    uint64_t max_base = 0;
-    while (left < n) {
-      // One distinct-boundary table per call, built on the first walk that
-      // actually runs: nxt[i] = first index past i holding a strictly
-      // larger value. The duplicate skip below becomes a single jump
-      // regardless of run length (and degenerates to left+1 when every
-      // value is its own base). Columns whose budget break retires them
-      // before any walk never pay for it.
-      if (!nxt_built) {
-        nxt_built = true;
-        nxt.resize(n);
-        nxt[n - 1] = static_cast<uint32_t>(n);
-        for (size_t i = n - 1; i-- > 0;) {
-          nxt[i] = sorted[i] == sorted[i + 1] ? nxt[i + 1]
-                                              : static_cast<uint32_t>(i + 1);
-        }
-      }
-      right = std::max(right, left);
-      const uint64_t base = sorted[left];
-      {
-        const uint64_t span = 1ULL << width;
-        // NOTE: the frame end is a linear ++right walk on purpose. A
-        // gallop+bisect variant was measured SLOWER on the tpch-style
-        // shapes: their widths frame short runs (2-3 values), so the
-        // bisect's extra probes cost more than the 2-3 linear steps they
-        // replace. Dense long frames would win, short frames lose.
-        while (right < n && sorted[right] - base < span) {
-          ++right;
-        }
-      }
-      const size_t in_frame = right - left;
-      if (in_frame > max_frame) {
-        max_frame = in_frame;
-        max_base = base;
-      }
-      if (right == n) {
-        break;
-      }
-      // No later start can host a STRICTLY larger frame: a frame beginning
-      // at index i holds at most n - i rows, so once the next distinct
-      // boundary reaches n - max_frame every remaining frame can only tie.
-      // Ties never update the incumbent (strict '<' in the size compare),
-      // so the walk can stop with the same max_frame/max_base it would have
-      // reported after scanning the rest. The frame_need test is the same
-      // argument against the incumbent's byte count: frames smaller than
-      // frame_need lose to best_bytes no matter how large they are, and
-      // once no remaining start can host one the width is settled.
-      const uint32_t nl = nxt[left];
-      if (static_cast<size_t>(nl) + max_frame >= n) {
-        break;
-      }
-      if (static_cast<size_t>(nl) + frame_need > n) {
-        break;
-      }
-      left = nl;
-    }
-    const size_t exceptions = n - max_frame;
-    const size_t bytes = 11 + (static_cast<size_t>(width) * stride) +
-                         (exceptions == 0 ? 0 : stride + (exceptions * 10));
-    if (bytes < best_bytes) {
-      best_bytes = bytes;
-      best_width = width;
-      best_base = max_base;
-      best_in_frame = max_frame;
-    }
-  }
-  if (best_in_frame == 0) {
-    return {};
-  }
-  if (best_bytes > budget) {
-    return {};
-  }
-  exception_pos.clear();
-  exception_values.clear();
-  exception_pos.reserve(n - best_in_frame);
-  exception_values.reserve(n - best_in_frame);
-  const uint64_t span = best_width == 64 ? 0 : (1ULL << best_width);
-  for (size_t i = 0; i < n; ++i) {
-    const bool in_frame =
-        best_width == 64 || (values_ordered[i] >= best_base &&
-                             values_ordered[i] - best_base < span);
-    if (!in_frame) {
-      exception_pos.push_back(static_cast<uint32_t>(i));
-      exception_values.push_back(values_ordered[i]);
-    }
-  }
-  EncodedCol e;
-  e.scheme = Scheme::kPBitS;
-  e.param = best_width;
-  e.buf.reserve(
-      11 + (static_cast<size_t>(best_width) * stride) +
-      (exception_pos.empty() ? 0 : stride + (exception_pos.size() * 10)));
-  AppendBE64(e.buf, best_base);
-  e.buf.push_back(static_cast<char>(static_cast<uint8_t>(best_width)));
-  AppendBE16(e.buf, static_cast<uint16_t>(exception_pos.size()));
-  const size_t exception_bmp_off = e.buf.size();
-  if (!exception_pos.empty()) {
-    e.buf.insert(e.buf.end(), stride, '\0');
-    for (size_t k = 0; k < exception_pos.size(); ++k) {
-      AppendBE16(e.buf, static_cast<uint16_t>(exception_pos[k]));
-      AppendBE64(e.buf, exception_values[k]);
-    }
-  }
-  const size_t planes_off = e.buf.size();
-  e.buf.insert(e.buf.end(), static_cast<size_t>(best_width) * stride, '\0');
-  // exception_pos was built in ascending i order, so a merge cursor answers
-  // "is i an exception" in one compare instead of a binary search per row.
-  size_t exc_cursor = 0;
-  for (size_t i = 0; i < n; ++i) {
-    const size_t bit = i >> 3;
-    const auto mask = static_cast<uint8_t>(0x80U >> (i & 7U));
-    if (exc_cursor < exception_pos.size() &&
-        exception_pos[exc_cursor] == static_cast<uint32_t>(i)) {
-      ++exc_cursor;
-      e.buf[exception_bmp_off + bit] = static_cast<char>(
-          e.buf[exception_bmp_off + bit] | static_cast<char>(mask));
-      continue;
-    }
-    const uint64_t q = values_ordered[i] - best_base;
-    // Walk only the set bits: an in-frame value has most high planes zero
-    // and the old loop paid one iteration per plane. The left-aligned
-    // window's set-bit position p maps to plane 63-p; ctz iteration clears
-    // exactly the reported bit.
-    uint64_t bits = q << (64 - best_width);
-    while (bits != 0) {
-      const uint32_t b = 63 - static_cast<uint32_t>(__builtin_ctzll(bits));
-      bits &= bits - 1;
-      const size_t off = planes_off + (static_cast<size_t>(b) * stride) + bit;
-      e.buf[off] = static_cast<char>(e.buf[off] | static_cast<char>(mask));
-    }
-  }
-  return e;
-}
-
-EncodedCol EncXorF64(const std::vector<uint64_t>& bits, size_t budget) {
-  if (bits.empty()) {
-    return {};
-  }
-  // Minimum wire size: 8 bytes for the first value (BE64).  Nothing smaller
-  // can be emitted, so a budget below the floor retires the candidate before
-  // any thread-local scratch or bit-packing work (matches EncRleIdxI64 etc.).
-  if (budget < 8) {
-    return {};
-  }
-  // Adaptive selection re-runs this encoder for every row group, so the xor
-  // scratch lives in a thread-local buffer grown once.
-  thread_local std::vector<uint64_t> xors;
-  xors.clear();
-  xors.reserve(bits.size() - 1);
-  uint64_t maxx = 0;
-  for (size_t i = 1; i < bits.size(); ++i) {
-    const uint64_t x = bits[i] ^ bits[i - 1];
-    xors.push_back(x);
-    maxx = std::max(maxx, x);
-  }
-  int w = BitsNeeded(maxx);
-  // A constant column yields all-zero xors => w == 0. The validator rejects
-  // prm == 0 for XOR-FOR (and UnpackBitAt with w=0 is fine but the chunk
-  // would fail ValidateChunkBytes), so widen to a 1-bit stream of zeros.
-  if (w == 0) {
-    w = 1;
-  }
-  EncodedCol e;
-  e.scheme = Scheme::kXorFor;
-  e.param = static_cast<uint32_t>(w);
-  AppendBE64(e.buf, bits.front());
-  AppendPackBits(e.buf, xors, w);
-  return e;
-}
-
-// --- ClickHouse "Gorilla" float codec (scheme 14) ---------------------------
-// Bit-writer/reader used by the XOR-stream. Bits are appended/consumed
-// MSB-first so the decoder reconstructs values identically without any
-// length prefix (the region row count n bounds the stream).
-// bits: bitcast double values (u64). Layout: [first u64 BE][Gorilla bitstream].
-EncodedCol EncGorillaF64(const std::vector<uint64_t>& bits) {
-  EncodedCol e;
-  e.scheme = Scheme::kGorilla;
-  if (bits.empty()) {
-    AppendBE64(e.buf, 0);
-    return e;
-  }
-  AppendBE64(e.buf, bits.front());
-  BitWriter w;
-  uint64_t prev = bits.front();
-  for (size_t i = 1; i < bits.size(); ++i) {
-    const uint64_t x = bits[i] ^ prev;
-    if (x == 0) {
-      w.put1(0);  // control: identical to previous
-    } else {
-      w.put1(1);  // control: XOR delta follows
-      int lz = __builtin_clzll(x);
-      int tz = __builtin_ctzll(x);
-      lz = std::min(lz, 31);  // 5-bit field clamp; extra top zeros are harmless
-      const int mw = 64 - lz - tz;
-      w.put((uint64_t)lz, 5);
-      w.put((uint64_t)tz, 6);
-      w.put(x >> tz, mw);  // meaningful bits, MSB-first
-    }
-    prev = bits[i];
-  }
-  w.finish();
-  e.buf.insert(e.buf.end(), w.buf.begin(), w.buf.end());
-  return e;
-}
-
-// --- Order-preserving dictionary varchar codec (scheme 22) -------------------
-// kDict's byte layout with the dictionary sorted ascending (unsigned-byte
 // lexicographic, the same order std::string_view and StrPredicate compare
 // in) and each code = the rank of its value. Equal size to kDict, but range
 // predicates collapse to a code window: VarcharRegionMatchCount binary-
@@ -2275,129 +1403,6 @@ EncodedCol EncBitWeaveI64(const std::vector<int64_t>& vals, size_t budget) {
   return e;
 }
 
-EncodedCol EncSimple8bI64(const std::vector<int64_t>& vals, size_t budget) {
-  if (vals.empty() || vals.size() > PaxChunk::kRowGroupSize) {
-    return {};
-  }
-  // One min/max pass settles the 60-bit offset cap: offsets are non-negative,
-  // so every offset fits iff max - min does (the old form walked the values
-  // twice -- once for the min, once for the cap).
-  int64_t mn = vals.front();
-  int64_t mx = vals.front();
-  for (int64_t v : vals) {
-    mn = mn < v ? mn : v;
-    mx = mx > v ? mx : v;
-  }
-  // Offsets are capped at 60 bits: selector 15 packs exactly one 60-bit
-  // value per word, so a wider range has no word shape to fall back to.
-  const uint64_t maxoff = static_cast<uint64_t>(mx) - static_cast<uint64_t>(mn);
-  if (maxoff > kSimple8bMaxOffset) {
-    return {};
-  }
-  // Word-count floor before any packing: a value whose offset needs w bits
-  // can only ride a selector with bits >= w, and a word is uniform-width,
-  // so for ANY threshold t the words that contain one of the W_t values of
-  // width >= t hold at most C(t) values each (C(t) = the largest selector
-  // count among shapes with bits >= t). Words without such a value only
-  // add. total >= max_t ceil(W_t / C(t)) -- exact, so over-budget shapes
-  // are retired without the packing walk. Only worth the width pass once
-  // offsets are wide enough for the tight shapes to matter.
-  const auto bmax = static_cast<uint32_t>(BitsNeeded(maxoff));
-  if (bmax >= 16) {
-    // kMaxCntForBits[t] = the largest selector count among word shapes with
-    // bits >= t (from kSimple8bSelBits/kSimple8bSelCount): 240x0, 120x0,
-    // 60x1, 30x2, 20x3, 15x4, 12x5, 10x6, 8x7, 7x8, 6x10, 5x12, 4x15, 3x20,
-    // 2x30, 1x60.
-    static constexpr std::array<uint32_t, 61> kMaxCntForBits = {
-        240, 60, 30, 20, 15, 12, 10, 8, 7, 6, 6, 5, 5,  // t 0..12
-        4,   4,  4,  3,  3,  3,  3,  3,                 // t 13..20
-        2,   2,  2,  2,  2,  2,  2,  2, 2, 2,           // t 21..30
-        1,   1,  1,  1,  1,  1,  1,  1, 1, 1,           // t 31..40
-        1,   1,  1,  1,  1,  1,  1,  1, 1, 1,           // t 41..50
-        1,   1,  1,  1,  1,  1,  1,  1, 1, 1};          // t 51..60
-    static_assert(kMaxCntForBits.size() == 61,
-                  "one entry per offset width 0..60");
-    static_assert(kMaxCntForBits[0] == 240 && kMaxCntForBits[1] == 60 &&
-                      kMaxCntForBits[16] == 3 && kMaxCntForBits[30] == 2 &&
-                      kMaxCntForBits[31] == 1 && kMaxCntForBits[60] == 1,
-                  "shape thresholds must match the selector tables");
-    std::array<uint32_t, 61>
-        wgt{};  // wgt[w] = values whose offset needs w bits
-    for (int64_t v : vals) {
-      ++wgt[static_cast<uint32_t>(BitsNeeded(static_cast<uint64_t>(v) -
-                                             static_cast<uint64_t>(mn))) &
-            63U];
-    }
-    size_t min_words = 0;
-    size_t above = 0;  // values with width > t, accumulated from the top
-    for (uint32_t t = bmax;; --t) {
-      // Words covering the width-t group: they also carry everything wider,
-      // so the capacity bound uses the full above+t population.
-      const size_t with_t = above + wgt[t];
-      const size_t words_t =
-          (with_t + kMaxCntForBits[t] - 1) / kMaxCntForBits[t];
-      min_words = std::max(words_t, min_words);
-      above = with_t;
-      if (t == 0) {
-        break;
-      }
-    }
-    if (8 + (min_words * 8) > budget) {
-      return {};
-    }
-  }
-  // Exact region size: base + one BE64 word per emitted word (checked after
-  // packing -- the word count is a function of the data, unlike the fixed
-  // per-row widths of the FOR/BitWeave family). The scratch is thread_local:
-  // adaptive selection re-runs this encoder for every row group, so a fresh
-  // vector per attempt would feed the allocator for nothing.
-  thread_local std::vector<uint64_t> words;
-  words.clear();
-  words.reserve((vals.size() / 8) + 1);
-  size_t i = 0;
-  while (i < vals.size()) {
-    const size_t remaining = vals.size() - i;
-    // First-fit by descending value count = the canonical greedy: the
-    // earliest selector that covers min(count, remaining) offsets packs the
-    // most rows per word. Selector 15 (1 x 60 bits) always fits, so the
-    // loop always makes progress.
-    for (uint32_t sel = 0; sel < 16; ++sel) {
-      const uint32_t cnt = kSimple8bSelCount[sel];
-      const uint32_t bits = kSimple8bSelBits[sel];
-      const auto avail = static_cast<uint32_t>(remaining);
-      const uint32_t take = cnt < avail ? cnt : avail;
-      uint64_t payload = 0;
-      bool ok = true;
-      for (uint32_t j = 0; j < take; ++j) {
-        const uint64_t off =
-            static_cast<uint64_t>(vals[i + j]) - static_cast<uint64_t>(mn);
-        if ((off >> bits) != 0) {
-          ok = false;
-          break;
-        }
-        payload |= off << (bits * (cnt - 1 - j));
-      }
-      if (!ok) {
-        continue;
-      }
-      words.push_back((static_cast<uint64_t>(sel) << 60) | payload);
-      i += take;
-      break;
-    }
-  }
-  if (8 + (words.size() * 8) > budget) {
-    return {};
-  }
-  EncodedCol e;
-  e.scheme = Scheme::kSimple8b;
-  e.param = static_cast<uint32_t>(words.size());
-  AppendBE64(e.buf, static_cast<uint64_t>(mn));
-  for (uint64_t word : words) {
-    AppendBE64(e.buf, word);
-  }
-  return e;
-}
-
 EncodedCol EncBp128I64(const std::vector<int64_t>& vals, size_t budget) {
   if (vals.empty() || vals.size() > PaxChunk::kRowGroupSize) {
     return {};
@@ -2631,7 +1636,7 @@ EncodedCol EncFreqI64(const std::vector<int64_t>& vals, size_t budget) {
 EncodedCol EncTopKI64(const std::vector<int64_t>& vals, size_t budget) {
   const auto n = static_cast<uint32_t>(vals.size());
   constexpr uint32_t kHot = 15;
-  if (n < 2) {
+  if (n < 2 || n > PaxChunk::kRowGroupSize) {
     return {};
   }
   // Floor before the frequency pass: header + hot/freq tables + the nibble
@@ -2777,543 +1782,6 @@ EncodedCol EncTopKI64(const std::vector<int64_t>& vals, size_t budget) {
   }
   e.scheme = Scheme::kTopk;
   e.param = nexc32;
-  return e;
-}
-
-// Block-local dictionary encoding (kTileDict): the region is a headerless
-// chain of 64-row tiles, each `[d u8][dict d x 8B BE ascending][codes at
-// BitsNeeded(d-1) bits MSB-first]`. Declines when any tile exceeds 64
-// distinct values (the single-u64 pass-mask bound the kernels lean on) or
-// when n <= 64 (a single-tile region is kDict's layout minus one byte; that
-// must stay kDict's niche). Values never repeat GLOBALLY here -- the win is
-// locality, which the size race against kDict/PLAIN prices directly.
-EncodedCol EncTileDictI64(const std::vector<int64_t>& vals, size_t budget) {
-  const auto n = static_cast<uint32_t>(vals.size());
-  if (n <= kTileDictRows) {
-    return {};
-  }
-  const uint32_t ntiles = (n + kTileDictRows - 1) / kTileDictRows;
-  // Pass 1: per-tile distinct sets in first-appearance order (linear scans:
-  // the set is capped at 64, so each membership test is <= 64 compares).
-  std::vector<std::vector<int64_t>> seen(ntiles);
-  uint32_t multi_valued = 0;
-  size_t total = 0;
-  for (uint32_t t = 0; t < ntiles; ++t) {
-    const uint32_t begin = t * kTileDictRows;
-    const uint32_t tile_rows =
-        (n - begin < kTileDictRows) ? n - begin : kTileDictRows;
-    std::vector<int64_t>& s = seen[t];
-    s.reserve(kTileDictMaxD);
-    for (uint32_t i = begin; i < begin + tile_rows; ++i) {
-      bool found = false;
-      for (const int64_t v : s) {
-        if (v == vals[i]) {
-          found = true;
-          break;
-        }
-      }
-      if (!found) {
-        if (s.size() >= kTileDictMaxD) {
-          return {};
-        }
-        if (s.size() == 1) {
-          ++multi_valued;
-        }
-        s.push_back(vals[i]);
-      }
-    }
-    // A tile's byte total is final once its distinct set is built, and the
-    // totals only grow, so once the accumulated total is over budget the
-    // whole region is: retire before the remaining tiles' passes run. Same
-    // verdict as the original end-of-pass-1 comparison.
-    const auto d = static_cast<uint32_t>(s.size());
-    total += 1 + (8 * static_cast<size_t>(d)) +
-             ((static_cast<size_t>(tile_rows) *
-                   static_cast<size_t>(TileDictWidth(d)) +
-               7) /
-              8);
-    if (total > budget) {
-      return {};
-    }
-  }
-  // An ALL-constant-tile region is runs of length >= 32 -- the kRle/kRleX/
-  // kConst family stores the same rows smaller and its niche must stay
-  // theirs (the kMod "wrap-free window stays kArith's" rule). A region with
-  // at least one multi-valued tile is the dictionary's own shape.
-  if (multi_valued == 0) {
-    return {};
-  }
-  EncodedCol e;
-  e.buf.reserve(total);
-  FlatMapI64 code_of(2 * static_cast<size_t>(kTileDictMaxD));
-  for (uint32_t t = 0; t < ntiles; ++t) {
-    if (!std::is_sorted(seen[t].begin(), seen[t].end())) {
-      std::sort(seen[t].begin(), seen[t].end());
-    }
-    const auto d = static_cast<uint32_t>(seen[t].size());
-    e.buf.push_back(static_cast<char>(d));
-    for (uint32_t c = 0; c < d; ++c) {
-      AppendI64(e.buf, seen[t][c]);
-      code_of.InsertNew(seen[t][c], c);
-    }
-    const uint32_t tile_rows = (n - (t * kTileDictRows) < kTileDictRows)
-                                   ? n - (t * kTileDictRows)
-                                   : kTileDictRows;
-    const int w = TileDictWidth(d);
-    const size_t codes_off = e.buf.size();
-    e.buf.insert(
-        e.buf.end(),
-        (static_cast<size_t>(tile_rows) * static_cast<size_t>(w) + 7) / 8,
-        '\0');
-    for (uint32_t j = 0; j < tile_rows; ++j) {
-      const uint64_t* slot =
-          code_of.Find(vals[(static_cast<size_t>(t) * kTileDictRows) + j]);
-      const uint64_t code = slot != nullptr ? *slot : 0;  // d==1: w==0 anyway
-      const uint64_t bit_base =
-          static_cast<uint64_t>(j) * static_cast<uint64_t>(w);
-      for (int b = 0; b < w; ++b) {
-        if (((code >> (w - 1 - b)) & 1U) != 0) {
-          const uint64_t bit = bit_base + static_cast<uint64_t>(b);
-          e.buf[codes_off + (bit >> 3)] = static_cast<char>(
-              static_cast<uint8_t>(e.buf[codes_off + (bit >> 3)]) |
-              (0x80U >> (bit & 7U)));
-        }
-      }
-    }
-    if (t + 1 < ntiles) {
-      code_of.Reset();
-    }
-  }
-  e.scheme = Scheme::kTileDict;
-  e.param = 0;
-  return e;
-}
-
-// Sorted-view permutation encoding (kSortDict): sort the values, store them
-// as a per-64-row-block delta stream, and keep a ceil(log2 n)-bit rank plane
-// mapping row -> sorted index. See the enum comment for the layout and the
-// kernels the sorted view buys. Gates: n >= 2, and MOSTLY-DISTINCT -- at
-// least half the rows unique (distinct_hint * 2 >= n); below that the
-// dictionary family stores the same rows smaller and keeps its niche (the
-// kTileDict wrap-free-window rule).
-// (value, row) pair sort for the SortDict/Postings pair arrays. Rows are
-// unique, so the pair order is total and ANY correct sort yields the same
-// array -- a narrow-range counting sort (range <= 8191, where the histogram
-// pass amortizes) is byte-identical to std::sort and ~20x cheaper on the
-// low-cardinality shapes those encoders gate on. Uniform high bytes skip
-// their radix passes, mirroring EncPBitS.
-void SortValueRowPairs(std::vector<std::pair<int64_t, uint32_t>>& order) {
-  const size_t n = order.size();
-  if (n < 2) {
-    return;
-  }
-  int64_t mn = order[0].first;
-  int64_t mx = order[0].first;
-  for (const auto& p : order) {
-    mn = p.first < mn ? p.first : mn;
-    mx = p.first > mx ? p.first : mx;
-  }
-  const uint64_t range = static_cast<uint64_t>(mx) - static_cast<uint64_t>(mn);
-  if (range <= 8191) {
-    thread_local std::vector<uint32_t> hist;
-    hist.assign(static_cast<size_t>(range) + 1, 0);
-    for (const auto& p : order) {
-      ++hist[static_cast<uint64_t>(p.first) - static_cast<uint64_t>(mn)];
-    }
-    uint32_t acc = 0;
-    for (uint64_t b = 0; b <= range; ++b) {
-      const uint32_t c = hist[b];
-      hist[b] = acc;
-      acc += c;
-    }
-    thread_local std::vector<std::pair<int64_t, uint32_t>> scratch;
-    scratch.resize(n);
-    for (const auto& p : order) {
-      scratch[hist[static_cast<uint64_t>(p.first) -
-                   static_cast<uint64_t>(mn)]++] = p;
-    }
-    order.swap(scratch);
-    return;
-  }
-  // LSD byte radix on the two's-complement bits, skipping planes where all
-  // values agree. Non-negative values only: a negative value's sign bit
-  // would order it after every positive one, and unlike the PBitS order
-  // value these pairs carry raw int64 keys with no monotone transform.
-  if (mn < 0) {
-    std::sort(order.begin(), order.end());
-    return;
-  }
-  uint64_t orx = 0;
-  uint64_t anx = ~0ULL;
-  for (const auto& p : order) {
-    const auto v = static_cast<uint64_t>(p.first);
-    orx |= v;
-    anx &= v;
-  }
-  thread_local std::vector<std::pair<int64_t, uint32_t>> radix_scratch;
-  radix_scratch.resize(n);
-  std::pair<int64_t, uint32_t>* src_p = order.data();
-  std::pair<int64_t, uint32_t>* dst_p = radix_scratch.data();
-  for (int pass = 0; pass < 8; ++pass) {
-    const int sh = pass * 8;
-    if ((((orx ^ anx) >> sh) & 0xFFU) != 0U) {
-      std::array<uint32_t, 256> cnt{};
-      for (size_t i = 0; i < n; ++i) {
-        ++cnt[(static_cast<uint64_t>(src_p[i].first) >> sh) & 0xFFU];
-      }
-      uint32_t acc = 0;
-      for (unsigned int& b : cnt) {
-        const uint32_t c = b;
-        b = acc;
-        acc += c;
-      }
-      for (size_t i = 0; i < n; ++i) {
-        dst_p[cnt[(static_cast<uint64_t>(src_p[i].first) >> sh) & 0xFFU]++] =
-            src_p[i];
-      }
-      std::swap(src_p, dst_p);
-    }
-  }
-  if (src_p != order.data()) {
-    std::copy(src_p, src_p + n, order.begin());
-  }
-}
-
-EncodedCol EncSortDictI64(const std::vector<int64_t>& vals, size_t budget,
-                          int distinct_hint) {
-  const auto n = static_cast<uint32_t>(vals.size());
-  if (n < 2 || n > PaxChunk::kRowGroupSize) {
-    return {};
-  }
-  if (distinct_hint >= 0 &&
-      static_cast<uint64_t>(distinct_hint) * 2 < static_cast<uint64_t>(n)) {
-    return {};
-  }
-  // Floor before the sort: header + rank plane + one bit per gap. Below this
-  // no shape of the data can fit, so the budgeted cascade must not pay the
-  // sort for a region that is already over.
-  const uint32_t nb = (n + kSortDictBlock - 1) / kSortDictBlock;
-  const int rw = BitsNeeded(static_cast<uint64_t>(n) - 1);
-  if (SortDictHeaderBytes(n) +
-          ((static_cast<uint64_t>(n) * static_cast<uint64_t>(rw) + 7) / 8) +
-          ((n - 1) / 8) >
-      budget) {
-    return {};
-  }
-  // Sort (value, row) pairs: the sorted view and the rank assignment in one
-  // pass. Ties break by row index, which keeps the encoder deterministic.
-  thread_local std::vector<std::pair<int64_t, uint32_t>> order;
-  order.clear();
-  order.resize(n);
-  for (uint32_t i = 0; i < n; ++i) {
-    order[i] = {vals[i], i};
-  }
-  // vals non-decreasing makes the pair array sorted outright (ties break by
-  // ascending row), which is exactly the clustered-key shape.
-  if (!std::is_sorted(order.begin(), order.end())) {
-    SortValueRowPairs(order);
-  }
-  // Block scan: widths and gap-plane bytes (the exact extent, needed for the
-  // budget check before any byte is written).
-  uint64_t gap_bytes = 0;
-  std::array<uint8_t, kSortDictMaxBlocks> widths{};
-  for (uint32_t b = 0; b < nb; ++b) {
-    const uint32_t begin = b * kSortDictBlock;
-    const uint32_t rows = std::min<uint32_t>(kSortDictBlock, n - begin);
-    uint64_t maxgap = 0;
-    for (uint32_t t = 1; t < rows; ++t) {
-      const uint64_t gap = static_cast<uint64_t>(order[begin + t].first) -
-                           static_cast<uint64_t>(order[begin + t - 1].first);
-      maxgap = std::max(gap, maxgap);
-    }
-    const int w = BitsNeeded(maxgap);  // 0 for an all-equal block
-    widths[b] = static_cast<uint8_t>(w);
-    gap_bytes +=
-        (static_cast<uint64_t>(rows - 1) * static_cast<uint64_t>(w) + 7) / 8;
-  }
-  const uint64_t total =
-      SortDictHeaderBytes(n) +
-      ((static_cast<uint64_t>(n) * static_cast<uint64_t>(rw) + 7) / 8) +
-      gap_bytes;
-  if (total > budget) {
-    return {};
-  }
-  EncodedCol e;
-  e.buf.reserve(total);
-  // The header is sized once and written through a raw pointer (the PLAIN
-  // baseline's convention): nb + rw + the three planes, then the packed
-  // planes append through AppendPackBits within the reserved capacity.
-  e.buf.resize(SortDictHeaderBytes(n));
-  {
-    char* wp = e.buf.data();
-    *wp++ = static_cast<char>(nb);
-    *wp++ = static_cast<char>(rw);
-    // The kS4 plane discipline: the width table first, then the first-value
-    // table, then the prefix-sum table -- three separate planes, the layout
-    // ParseSortDictRegion (and ValidateWalk's case 61) read back.
-    for (uint32_t b = 0; b < nb; ++b) {
-      *wp++ = static_cast<char>(widths[b]);
-    }
-    for (uint32_t b = 0; b < nb; ++b) {
-      const uint64_t be = htobe64(static_cast<uint64_t>(
-          order[static_cast<size_t>(b) * kSortDictBlock].first));
-      std::memcpy(wp, &be, sizeof(be));
-      wp += sizeof(be);
-    }
-    // psum[0] == 0, psum[b] = wrapped sum of sorted[0 .. 64b), psum[nb] =
-    // the wrapped total -- the word the unpredicated SUM kernel loads.
-    uint64_t running = 0;
-    const uint64_t zero = 0;
-    std::memcpy(wp, &zero, sizeof(zero));
-    wp += sizeof(zero);
-    for (uint32_t b = 0; b < nb; ++b) {
-      const uint32_t begin = b * kSortDictBlock;
-      const uint32_t rows = std::min<uint32_t>(kSortDictBlock, n - begin);
-      for (uint32_t t = 0; t < rows; ++t) {
-        running += static_cast<uint64_t>(order[begin + t].first);
-      }
-      const uint64_t be = htobe64(running);
-      std::memcpy(wp, &be, sizeof(be));
-      wp += sizeof(be);
-    }
-  }
-  // Rank plane: rank[order[j].second] = j.
-  thread_local std::vector<uint64_t> ranks;
-  ranks.clear();
-  ranks.resize(n);
-  for (uint32_t j = 0; j < n; ++j) {
-    ranks[order[j].second] = j;
-  }
-  AppendPackBits(e.buf, ranks, rw);
-  // Per-block byte-aligned gap planes.
-  for (uint32_t b = 0; b < nb; ++b) {
-    const uint32_t begin = b * kSortDictBlock;
-    const uint32_t rows = std::min<uint32_t>(kSortDictBlock, n - begin);
-    if (widths[b] == 0) {
-      continue;  // all-equal block: no gap bytes
-    }
-    thread_local std::vector<uint64_t> gaps;
-    gaps.clear();
-    gaps.resize(rows - 1);
-    for (uint32_t t = 1; t < rows; ++t) {
-      gaps[t - 1] = static_cast<uint64_t>(order[begin + t].first) -
-                    static_cast<uint64_t>(order[begin + t - 1].first);
-    }
-    AppendPackBits(e.buf, gaps, widths[b]);
-  }
-  e.scheme = Scheme::kSortDict;
-  e.param = nb;
-  return e;
-}
-
-// Inverted dictionary (kPostings): each distinct value owns a sorted posting
-// list of its row ids, Rice-coded, behind a count table that IS an exact
-// histogram. The transpose of the dictionary: predicates fold to a code
-// window over the sorted dict and COUNT/SUM answer from the count table in
-// closed form (no row reads), selective masks materialize at O(matched), and
-// random access walks the count table instead of replaying bits.
-//   [d u16 BE][d x 8B BE dict][d x u16 BE counts][ceil(d/2) x u8 k-nibbles]
-//   [d x u16 BE firsts][Rice bitstream: per list (count-1) codes of gap-1]
-//   param = d.
-// Structural gates: n >= 8, 4 <= d <= 64 (the footer inverted index's own
-// coverage band -- this scheme IS that index, compressed, in the codec),
-// d <= n/8 (below 4 the two-value/kFreq family owns the column; above the
-// cap the per-list tables stop amortizing), and the sort is over (value,
-// row) pairs so a list's postings
-// come out ascending (ties by row -- the SortDict pair-sort convention).
-// No economic gate: the cost model arbitrates (a uniform column pays MORE
-// than kDict's flat codes and loses at every hint tier; skew shrinks the
-// Rice stream below the code width and the closed forms earn their keep).
-EncodedCol EncPostingsI64(const std::vector<int64_t>& vals, size_t budget,
-                          int known_distinct) {
-  const auto n = static_cast<uint32_t>(vals.size());
-  if (n < 8 || n > PaxChunk::kRowGroupSize) {
-    return {};
-  }
-  // Distinct probe: the structural gates and the header floor both key on d.
-  // The profiled distinct count (prof.xorset.size()) is the exact same
-  // number the sort-unique probe computes -- both count the distinct raw
-  // cell domain including null-as-0 -- so the hint skips a full copy +
-  // sort + unique of every declined attempt.
-  uint32_t distinct = 0;
-  if (known_distinct > 0) {
-    distinct = static_cast<uint32_t>(known_distinct);
-  } else {
-    thread_local std::vector<int64_t> probe;
-    probe.assign(vals.begin(), vals.end());
-    std::sort(probe.begin(), probe.end());
-    distinct = static_cast<uint32_t>(std::unique(probe.begin(), probe.end()) -
-                                     probe.begin());
-  }
-  // The [4, 64] band is the footer inverted index's own coverage: inside
-  // it, a column would otherwise pay the codec AND the raw ~2 B/row
-  // postings copy in the footer, and this scheme is that index folded into
-  // the encoding (the build skips the footer copy for kPostings cells).
-  // Above 64 nothing is saved; below 4 the two-value/kFreq family owns the
-  // column.
-  if (distinct < 4 || distinct > 64 || distinct > n / 8) {
-    return {};
-  }
-  // Floor before any sort: header + one bit per gap (the smallest Rice code
-  // is a single stop bit). Over budget here, no shape of the data can fit.
-  const uint64_t floor_bytes =
-      PostingsHeaderBytes(distinct) + (((n - distinct) + 7) / 8);
-  if (floor_bytes > budget) {
-    return {};
-  }
-  // Sort (value, row) pairs: dict order AND each list's posting order (ties
-  // break by row) in one pass -- the SortDict pair-sort convention.
-  thread_local std::vector<std::pair<int64_t, uint32_t>> order;
-  order.clear();
-  order.resize(n);
-  for (uint32_t i = 0; i < n; ++i) {
-    order[i] = {vals[i], i};
-  }
-  if (!std::is_sorted(order.begin(), order.end())) {
-    SortValueRowPairs(order);
-  }
-  // List scan: counts, firsts, Rice parameters, and the per-list byte
-  // offsets (each list's sub-stream is byte-aligned so the u16 jump table
-  // hands out flush cursors). The exact extent is needed for the budget
-  // check and the economic gate before any byte is written.
-  thread_local std::vector<uint32_t> counts;
-  counts.reserve(distinct);
-  thread_local std::vector<uint32_t> firsts;
-  firsts.reserve(distinct);
-  thread_local std::vector<uint32_t> ks;
-  ks.reserve(distinct);
-  thread_local std::vector<uint32_t> offs;
-  offs.reserve(distinct);
-  counts.clear();
-  firsts.clear();
-  ks.clear();
-  offs.clear();
-  uint64_t stream_bits = 0;
-  for (uint32_t i = 0; i < n;) {
-    const int64_t v = order[i].first;
-    const uint32_t start = i;
-    while (i < n && order[i].first == v) {
-      ++i;
-    }
-    const uint32_t cnt = i - start;
-    counts.push_back(cnt);
-    firsts.push_back(order[start].second);
-    offs.push_back(static_cast<uint32_t>(stream_bits));
-    // Rice parameter from the mean gap: k = floor(log2(mean_gap + 1)),
-    // clamped to the nibble. count == 1 stores k = 0 (no codes at all).
-    uint32_t k = 0;
-    if (cnt > 1) {
-      const uint64_t mean = ((static_cast<uint64_t>(order[i - 1].second) -
-                              static_cast<uint64_t>(order[start].second)) /
-                             cnt) +
-                            1;
-      k = static_cast<uint32_t>(BitsNeeded(mean + 1)) - 1;
-      k = std::min<uint32_t>(k, 15);
-    }
-    ks.push_back(k);
-    for (uint32_t t = start + 1; t < i; ++t) {
-      const uint64_t gap = static_cast<uint64_t>(order[t].second) -
-                           static_cast<uint64_t>(order[t - 1].second);
-      // The code below emits (gap - 1) as (q ones, stop, k bits) with
-      // q = (gap - 1) >> k -- the scan must price THAT code, not
-      // (gap >> k): at gaps that are exact multiples of 2^k the two differ
-      // by one bit per occurrence and every recorded offset drifts.
-      stream_bits += ((gap - 1) >> k) + 1 + k;
-    }
-    stream_bits = (stream_bits + 7) & ~UINT64_C(7);  // byte-align the list
-  }
-  // The jump table is u16 bit offsets: a stream past 64 Ki bit cannot
-  // address its own lists (and cannot fit a row group's budget anyway).
-  if (stream_bits > UINT64_C(65535)) {
-    return {};
-  }
-  const uint64_t total = PostingsHeaderBytes(distinct) + (stream_bits / 8);
-  if (total > budget) {
-    return {};
-  }
-  // No economic gate against kDict: on a uniform column the flat code width
-  // wins the byte race and the cost model keeps the dictionary family's
-  // niche (postings price at a higher decode tier); where skew makes
-  // per-list Rice far narrower than log2(d), the size race itself decides.
-  // This mirrors kHuffDict, which enters the race on any skewed categorical
-  // and only wins where its entropy bitstream is competitive.
-  EncodedCol e;
-  e.buf.reserve(total);
-  // Header planes through a raw pointer inside the reserved capacity (the
-  // PLAIN baseline convention): the layout ParsePostingsRegion reads back.
-  e.buf.resize(PostingsHeaderBytes(distinct));
-  {
-    char* wp = e.buf.data();
-    *wp++ = static_cast<char>(static_cast<uint8_t>(distinct >> 8));
-    *wp++ = static_cast<char>(static_cast<uint8_t>(distinct & 0xFF));
-    for (uint32_t c = 0; c < distinct; ++c) {
-      const uint64_t be = htobe64(static_cast<uint64_t>(vals[firsts[c]]));
-      std::memcpy(wp, &be, sizeof(be));
-      wp += sizeof(be);
-    }
-    for (uint32_t c = 0; c < distinct; ++c) {
-      *wp++ = static_cast<char>(static_cast<uint8_t>(counts[c] >> 8));
-      *wp++ = static_cast<char>(static_cast<uint8_t>(counts[c] & 0xFF));
-    }
-    for (uint32_t c = 0; c < distinct; c += 2) {
-      const auto lo = static_cast<uint8_t>(ks[c]);
-      const uint8_t hi = c + 1 < distinct ? static_cast<uint8_t>(ks[c + 1]) : 0;
-      *wp++ = static_cast<char>(static_cast<uint8_t>((hi << 4) | lo));
-    }
-    for (uint32_t c = 0; c < distinct; ++c) {
-      *wp++ = static_cast<char>(static_cast<uint8_t>(firsts[c] >> 8));
-      *wp++ = static_cast<char>(static_cast<uint8_t>(firsts[c] & 0xFF));
-    }
-    for (uint32_t c = 0; c < distinct; ++c) {
-      *wp++ = static_cast<char>(static_cast<uint8_t>(offs[c] >> 8));
-      *wp++ = static_cast<char>(static_cast<uint8_t>(offs[c] & 0xFF));
-    }
-  }
-  // Rice stream: one byte-aligned sub-stream per list, gaps from the
-  // ascending posting order the pair sort produced. q one-bits, a zero
-  // stop, then k remainder bits -- the exact code PostingsBitCursor::Rice
-  // replays.
-  e.buf.resize(total);
-  {
-    char* wp = e.buf.data() + PostingsHeaderBytes(distinct);
-    uint64_t acc = 0;  // pending bits (bit63 = next to emit)
-    uint32_t held = 0;
-    const auto emit = [&](uint32_t bit) {
-      if (bit != 0) {
-        acc |= UINT64_C(1) << (63 - held);
-      }
-      if (++held == 8) {
-        *wp++ = static_cast<char>(acc >> 56);
-        acc <<= 8;
-        held = 0;
-      }
-    };
-    uint32_t i = 0;
-    for (uint32_t c = 0; c < distinct; ++c) {
-      const uint32_t cnt = counts[c];
-      const uint32_t k = ks[c];
-      for (uint32_t t = 1; t < cnt; ++t) {
-        const uint64_t x = static_cast<uint64_t>(order[i + t].second) -
-                           static_cast<uint64_t>(order[i + t - 1].second) - 1;
-        for (uint32_t b = 0; b < (x >> k); ++b) {
-          emit(1);
-        }
-        emit(0);
-        for (uint32_t b = 0; b < k; ++b) {
-          emit(static_cast<uint32_t>((x >> (k - 1 - b)) & 1));
-        }
-      }
-      i += cnt;
-      // Pad to the byte boundary (a count-1 list pads nothing): the next
-      // list's sub-stream starts flush, which is exactly the position its
-      // jump-table offset records.
-      while (held != 0) {
-        emit(0);
-      }
-    }
-  }
-  e.scheme = Scheme::kPostings;
-  e.param = distinct;
   return e;
 }
 
@@ -3955,6 +2423,58 @@ EncodedCol EncLaneI64(const std::vector<int64_t>& vals, size_t budget) {
       std::copy(step.begin(), step.end(), step_out);
       return exc;
     }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    if constexpr ((ND & (ND - 1U)) == 0U && ND >= 4U) {
+      constexpr uint32_t R = ND / 2U;
+      std::array<uint64x2_t, R> cv{};
+      std::array<uint64x2_t, R> sv{};
+      for (uint32_t r = 0; r < R; ++r) {
+        cv[r] = vld1q_u64(cur.data() + (2U * r));
+        sv[r] = vld1q_u64(step.data() + (2U * r));
+      }
+      uint32_t i = 2U * ND;
+      for (; i + ND <= n; i += ND) {
+        const uint32_t before = exc;
+        std::array<uint64x2_t, R> ex{};
+        uint32_t mism = 0;
+        uint32_t b = i;
+        for (uint32_t r = 0; r < R; ++r) {
+          const uint64x2_t vv = vld1q_u64(v + b);
+          ex[r] = vaddq_u64(cv[r], sv[r]);
+          const uint64x2_t eq = vceqq_u64(vv, ex[r]);
+          mism += 2U - static_cast<uint32_t>(vaddvq_u64(vshrq_n_u64(eq, 63)));
+          b += 2U;
+        }
+        exc += mism;
+        if (exc >= lim) {
+          exc = before;
+          break;
+        }
+        for (uint32_t r = 0; r < R; ++r) {
+          cv[r] = ex[r];
+        }
+      }
+      for (uint32_t r = 0; r < R; ++r) {
+        vst1q_u64(cur.data() + (2U * r), cv[r]);
+      }
+      uint32_t l = 0;
+      for (; i < n; ++i) {
+        const uint64_t exp = cur[l] + step[l];
+        if (v[i] != exp) {
+          ++exc;
+          if (exc >= lim) {
+            break;
+          }
+        }
+        cur[l] = exp;
+        if (++l == ND) {
+          l = 0;
+        }
+      }
+      std::copy(base.begin(), base.end(), base_out);
+      std::copy(step.begin(), step.end(), step_out);
+      return exc;
+    }
 #endif
     uint32_t l = 0;
     for (uint32_t i = 2 * ND; i < n; ++i) {
@@ -4180,299 +2700,6 @@ EncodedCol EncSparseI64(const std::vector<int64_t>& vals,
   AppendBE32(e.buf, nnz);
   e.buf.insert(e.buf.end(), pe.buf.begin(), pe.buf.end());
   e.buf.insert(e.buf.end(), ve.buf.begin(), ve.buf.end());
-  return e;
-}
-
-// Entropy-coded FOR offsets (kAnsFor): rANS over the row-major
-// little-endian byte stream of the FOR-BA offset array -- the only scheme
-// that prices each byte at its marginal frequency instead of storing a
-// fixed width per offset. Wins on skewed offsets (most rows near base, a
-// few large) and on bpv slots whose high byte is constant (~0 bits).
-// Layout:
-//   [base i64 BE][bpv u8][prec u8][nsym u16 BE]
-//   [nsym x (sym u8, freq u16 BE)]        -- strictly ascending syms,
-//                                          freq >= 1, sum == 1<<prec
-//   [ncp u16 BE][ncp x (state u32 BE, pos u32 BE)]
-//   [slen u32 BE][rANS byte stream]
-//   param = bpv. ncp = ceil(n/64). ckpt[k] = (decoder state, remaining-
-//   byte cursor) immediately before decoding symbol 64k*bpv; the decoder
-//   reads the stream backwards, so pos counts bytes not yet consumed.
-EncodedCol EncAnsForI64(const std::vector<int64_t>& vals, size_t budget) {
-  const auto n = static_cast<uint32_t>(vals.size());
-  if (n == 0) {
-    return {};
-  }
-  int64_t mn = vals.front(), mx = vals.front();
-  for (int64_t v : vals) {
-    mn = std::min(mn, v);
-    mx = std::max(mx, v);
-  }
-  const uint64_t range = static_cast<uint64_t>(mx) - static_cast<uint64_t>(mn);
-  if (range == 0) {
-    return {};  // kConst owns the all-equal case
-  }
-  // Minimum wire size: base i64 (8) + bpv u8 (1) + prec u8 (1) + nsym u16 (2)
-  // = 12 bytes.  A smaller budget cannot hold even the header.
-  if (budget < 12) {
-    return {};
-  }
-  const auto bpv = static_cast<uint32_t>((BitsNeeded(range) + 7) / 8);
-  const size_t nsym_total = static_cast<size_t>(n) * bpv;
-  if (nsym_total == 0 || nsym_total > UINT32_MAX) {
-    return {};
-  }
-  // Byte histogram over the little-endian offset stream.
-  std::array<uint32_t, 256> cnt{};
-  for (int64_t v : vals) {
-    const uint64_t off = static_cast<uint64_t>(v) - static_cast<uint64_t>(mn);
-    for (uint32_t b = 0; b < bpv; ++b) {
-      ++cnt[static_cast<uint8_t>(off >> (8 * b))];
-    }
-  }
-  // Normalize to M slots; every used symbol keeps freq >= 1.
-  const uint32_t M = 1U << kAnsPrec;
-  std::array<uint32_t, 256> f{};
-  uint32_t sum = 0;
-  for (size_t s = 0; s < 256; ++s) {
-    if (cnt[s] == 0) {
-      continue;
-    }
-    f[s] = static_cast<uint32_t>(
-        std::max<uint64_t>(static_cast<uint64_t>(cnt[s]) * M / nsym_total, 1));
-    sum += f[s];
-  }
-  // Fix the rounding residual by adjusting the largest bucket; f stays >= 1
-  // for used symbols (dropping to 0 would make the symbol unencodable). The
-  // candidate scan visits only used symbols -- one compact pass over cnt's
-  // non-zero entries instead of all 256 buckets per adjustment.
-  std::array<uint8_t, 256> used{};
-  size_t nused = 0;
-  for (size_t s = 0; s < 256; ++s) {
-    if (cnt[s] != 0) {
-      used[nused++] = static_cast<uint8_t>(s);
-    }
-  }
-  // The residual normalizer picks the largest f (ties: smallest s) on every
-  // adjustment; a priority queue over the used symbols replaces the linear
-  // scan per adjustment. The linear form could never re-pick an entry it
-  // skipped: sum only decreases while it is > M, so an f==1 entry skipped on
-  // that side of the loop stays un-pickable until the loop ends, and f==0
-  // never enters (only used symbols are enqueued). Ties on f pick the
-  // smallest s because the queue orders by (f, 255 - s) -- same winner as
-  // the strict '>' linear scan.
-  std::priority_queue<std::pair<uint32_t, uint32_t>> norm;
-  for (size_t i = 0; i < nused; ++i) {
-    const size_t s = used[i];
-    norm.emplace(f[s], 255U - static_cast<uint32_t>(s));
-  }
-  while (sum != M) {
-    while (sum > M && !norm.empty() && norm.top().first == 1U) {
-      norm.pop();
-    }
-    if (norm.empty()) {
-      return {};
-    }
-    const uint32_t pick_key = norm.top().second;
-    norm.pop();
-    const size_t pick = 255U - pick_key;
-    if (sum > M) {
-      --f[pick];
-      --sum;
-    } else {
-      ++f[pick];
-      ++sum;
-    }
-    norm.emplace(f[pick], 255U - static_cast<uint32_t>(pick));
-  }
-  // Entropy floor before the rANS encode: every push consumes
-  // log2(M / f[s]) state bits and the state register absorbs at most ~8
-  // (23-bit start minus 31-bit cap), so the emitted stream is at least
-  // total_bits/8 bytes. floor(log2 f) underestimates each symbol by < 1
-  // bit and the remaining slack absorbs that, so a floor past the budget
-  // is provably unwinnable and skips the n*bpv push loop (the encoder is
-  // attempted for every row group; wide-range noise columns always retired
-  // here in practice).
-  if (budget != kNoEncodeBudget) {
-    uint64_t total_bits = 0;
-    uint32_t used_syms = 0;
-    for (size_t s = 0; s < 256; ++s) {
-      if (cnt[s] == 0) {
-        continue;
-      }
-      ++used_syms;
-      // Exact Shannon lower bound per symbol:
-      // log2(M / f[s]) = kAnsPrec - log2(f[s]) >= kAnsPrec - (floor_log2 + 1).
-      const uint32_t sym_upper_log2 =
-          static_cast<uint32_t>(31 - __builtin_clz(f[s])) + 1U;
-      if (sym_upper_log2 < kAnsPrec) {
-        total_bits += static_cast<uint64_t>(cnt[s]) *
-                      static_cast<uint64_t>(kAnsPrec - sym_upper_log2);
-      }
-    }
-    const uint32_t ncp = (n + kAnsCkptRows - 1) / kAnsCkptRows;
-    const uint64_t floor_bytes = (total_bits >> 3) + 18U +
-                                 (3U * static_cast<uint64_t>(used_syms)) +
-                                 (8U * static_cast<uint64_t>(ncp));
-    if (floor_bytes > budget) {
-      return {};
-    }
-  }
-  std::array<uint32_t, 256> cum{};
-  std::array<uint32_t, 256> xmax{};
-  uint32_t acc = 0;
-  int nsym = 0;
-  for (size_t s = 0; s < 256; ++s) {
-    cum[s] = acc;
-    acc += f[s];
-    // x_max = ((L >> prec) << 8) * f[s]: below it, one push keeps the state
-    // inside [L, 256*L) (the renorm invariant).
-    xmax[s] = (f[s] != 0) ? ((kAnsL >> kAnsPrec) << 8) * f[s] : 0;
-    if (f[s] != 0) {
-      ++nsym;
-    }
-  }
-  // Encode in reverse (rANS is a stack). After pushing the symbol at index
-  // j, the state is exactly the decoder state at the START of decoding
-  // symbol j, and the bytes emitted so far equal the decoder's remaining-
-  // bytes cursor -- record that pair as the checkpoint for row j/bpv.
-  const uint32_t ncp = (n + kAnsCkptRows - 1) / kAnsCkptRows;
-  // Adaptive selection re-runs this encoder for every row group, so the
-  // checkpoint tables and the byte stream live in thread_local buffers
-  // grown once: the per-attempt malloc/free triplet would feed the
-  // allocator for nothing whenever another scheme wins the column.
-  thread_local std::vector<uint32_t> ck_state, ck_pos;
-  thread_local std::vector<uint8_t> stream;
-  const ScopedTlsVectorTrim trim_ck_state{ck_state};
-  const ScopedTlsVectorTrim trim_ck_pos{ck_pos};
-  const ScopedTlsVectorTrim trim_stream{stream};
-  if (ck_state.size() < ncp) {
-    ck_state.resize(ncp);
-  }
-  if (ck_pos.size() < ncp) {
-    ck_pos.resize(ncp);
-  }
-  stream.clear();
-  stream.reserve(nsym_total);
-  uint32_t x = kAnsL;
-  // Row-major walk (j = row*bpv + b): folds the historical per-symbol j/bpv
-  // and j%bpv (divisions by a loop-invariant runtime value) into loop
-  // indices, and the checkpoint modulo factorizes to b == 0 with
-  // row % kAnsCkptRows == 0 (same recorded states, same order).
-  uint32_t next_ckpt_row = ((n - 1) / kAnsCkptRows) * kAnsCkptRows;
-  for (uint32_t row = n; row-- > 0;) {
-    const uint64_t off =
-        static_cast<uint64_t>(vals[row]) - static_cast<uint64_t>(mn);
-    const bool ck_row = (row == next_ckpt_row);
-    if (ck_row && row > 0) {
-      next_ckpt_row -= kAnsCkptRows;
-    }
-    for (uint32_t b = bpv; b-- > 0;) {
-      const auto sym = static_cast<uint8_t>(off >> (8 * b));
-      while (x >= xmax[sym]) {
-        stream.push_back(static_cast<uint8_t>(x & 0xFF));
-        x >>= 8;
-        // The stream is the bulk of the region and only grows, so once it
-        // exceeds the budget on its own the candidate cannot win.
-        if ((stream.size() & 0xFFF) == 0 && stream.size() > budget) {
-          return {};
-        }
-      }
-      x = (M * (x / f[sym])) + (x % f[sym]) + cum[sym];
-      if (ck_row && b == 0) {
-        const uint32_t k = row / kAnsCkptRows;
-        ck_state[k] = x;
-        ck_pos[k] = static_cast<uint32_t>(stream.size());
-      }
-    }
-  }
-  EncodedCol e;
-  e.scheme = Scheme::kAnsFor;
-  e.param = bpv;
-  AppendI64(e.buf, mn);
-  e.buf.push_back(static_cast<char>(bpv));
-  e.buf.push_back(static_cast<char>(kAnsPrec));
-  AppendBE16(e.buf, static_cast<uint16_t>(nsym));
-  for (size_t s = 0; s < 256; ++s) {
-    if (f[s] == 0) {
-      continue;
-    }
-    e.buf.push_back(static_cast<char>(s));
-    AppendBE16(e.buf, static_cast<uint16_t>(f[s]));
-  }
-  AppendBE16(e.buf, static_cast<uint16_t>(ncp));
-  for (uint32_t k = 0; k < ncp; ++k) {
-    AppendBE32(e.buf, ck_state[k]);
-    AppendBE32(e.buf, ck_pos[k]);
-  }
-  AppendBE32(e.buf, static_cast<uint32_t>(stream.size()));
-  e.buf.insert(e.buf.end(), stream.begin(), stream.end());
-  return e;
-}
-
-// Cascaded RLE (kRleX): splits the run table into a value list and a length
-// list and compresses each as an inner region (values -> DICT on repeated
-// run heads, counts -> FOR-BA/RLE on skewed run lengths). Beats kRle's flat
-// 12B/run and kRleDict's fixed (code,len) pairs whenever the substreams
-// compress further.
-//   [vscheme u8][cscheme u8][runs u32 BE][vparam u32 BE][cparam u32 BE]
-//   [vlen u32 BE][values region][counts region]
-//   param = runs.
-EncodedCol EncRleXI64(const std::vector<int64_t>& vals, size_t budget) {
-  if (vals.empty()) {
-    return {};
-  }
-  // Thread-local scratch: adaptive selection re-runs this encoder for every
-  // row group, so the run tables are grown once and refilled per attempt.
-  thread_local std::vector<int64_t> run_vals;
-  thread_local std::vector<int64_t> run_lens;
-  run_vals.clear();
-  run_lens.clear();
-  run_vals.reserve((vals.size() / 4) + 1);
-  run_lens.reserve((vals.size() / 4) + 1);
-  for (int64_t v : vals) {
-    if (!run_vals.empty() && run_vals.back() == v) {
-      ++run_lens.back();
-    } else {
-      run_vals.push_back(v);
-      run_lens.push_back(1);
-    }
-  }
-  const auto runs = static_cast<uint32_t>(run_vals.size());
-  // Floor: the fixed 18-byte header + the 4-byte inner-length prefix. Both
-  // inner regions can collapse to kConst (8 B), so no per-run term is a valid
-  // lower bound here; the leaf chooser's own budget does the pruning.
-  if (22 + 8 + 8 > budget) {
-    return {};
-  }
-  EncodedCol ve = EncodeInnerI64(run_vals, budget);
-  if (ve.buf.empty() || ve.buf.size() > UINT32_MAX) {
-    return {};
-  }
-  // The length stream's budget tightens by the value region that is already
-  // committed: total = 18 header bytes + ve + ce, so a ce candidate beyond
-  // the remainder would push the region over budget. A region over budget
-  // can never win the budgeted cascade (its cost exceeds prune_cost, the
-  // incumbent the budget derives from), and forced-scheme calls run with no
-  // budget, so retiring those attempts here changes no selection.
-  if (ve.buf.size() + 18 > budget) {
-    return {};
-  }
-  const size_t ce_budget = budget - ve.buf.size() - 18;
-  EncodedCol ce = EncodeInnerI64(run_lens, ce_budget);
-  if (ce.buf.empty()) {
-    return {};
-  }
-  EncodedCol e;
-  e.scheme = Scheme::kRleX;
-  e.param = runs;
-  e.buf.push_back(static_cast<char>(static_cast<uint8_t>(ve.scheme)));
-  e.buf.push_back(static_cast<char>(static_cast<uint8_t>(ce.scheme)));
-  AppendBE32(e.buf, runs);
-  AppendBE32(e.buf, ve.param);
-  AppendBE32(e.buf, ce.param);
-  AppendBE32(e.buf, static_cast<uint32_t>(ve.buf.size()));
-  e.buf.insert(e.buf.end(), ve.buf.begin(), ve.buf.end());
-  e.buf.insert(e.buf.end(), ce.buf.begin(), ce.buf.end());
   return e;
 }
 
@@ -5421,122 +3648,6 @@ EncodedCol EncDeltaFastPforI64(const std::vector<int64_t>& vals,
   return e;
 }
 
-EncodedCol EncDeltaPForI64(const std::vector<int64_t>& values, size_t budget) {
-  const size_t n = values.size();
-  if (n == 0 || n > PaxChunk::kRowGroupSize) {
-    return {};
-  }
-  for (size_t i = 1; i < n; ++i) {
-    if (values[i] < values[i - 1]) {
-      return {};
-    }
-  }
-
-  // Thread-local scratch: adaptive selection re-runs this encoder for every
-  // row group. resize() only zero-fills grown slots, so delta 0 is written
-  // explicitly (the fill loop below starts at i == 1).
-  thread_local std::vector<uint64_t> deltas;
-  deltas.resize(n);
-  deltas[0] = 0;
-  uint64_t delta_min = 0;
-  for (size_t i = 1; i < n; ++i) {
-    deltas[i] =
-        static_cast<uint64_t>(values[i]) - static_cast<uint64_t>(values[i - 1]);
-    if (deltas[i] > static_cast<uint64_t>(INT64_MAX)) {
-      return {};
-    }
-    if (i == 1 || deltas[i] < delta_min) {
-      delta_min = deltas[i];
-    }
-  }
-
-  const size_t blocks = (n + kDeltaPForBlockRows - 1) / kDeltaPForBlockRows;
-  // One pass buckets every shifted delta by bit width; the exception count
-  // for a width is the suffix sum above that width's bucket.
-  std::array<uint32_t, 65> dhist{};
-  for (size_t i = 1; i < n; ++i) {
-    ++dhist[static_cast<size_t>(BitsNeeded(deltas[i] - delta_min))];
-  }
-  std::array<size_t, 65> dsuf{};
-  dsuf[64] = 0;
-  for (size_t b = 64; b >= 1; --b) {
-    dsuf[b - 1] = dsuf[b] + dhist[b];
-  }
-  int best_width = 0;
-  size_t best_bytes = SIZE_MAX;
-  for (size_t width = 0; width <= 63; ++width) {
-    const size_t packed = (((n - 1) * width) + 7) / 8;
-    // Bracket table + packed deltas already exceed the budget: no wider
-    // width can win, so stop the O(64*n) exception count.
-    if (11 + (blocks * kDeltaPForBracketBytes) + packed > budget) {
-      break;
-    }
-    // The packed part is a hard lower bound on the region size, so once it
-    // reaches the best size found so far no wider width can strictly win.
-    if (11 + (blocks * kDeltaPForBracketBytes) + packed >= best_bytes) {
-      break;
-    }
-    const size_t exception_count = dsuf[width];
-    const size_t bytes = 11 + (blocks * kDeltaPForBracketBytes) + packed +
-                         (exception_count * 10);
-    if (bytes < best_bytes) {
-      best_bytes = bytes;
-      best_width = static_cast<int>(width);
-    }
-    if (exception_count == 0) {
-      break;
-    }
-  }
-  // Every width was rejected by the budget before a candidate was found
-  // (best_bytes stays SIZE_MAX). Building the region anyway would be wasted
-  // work that the caller rejects on cost -- match EncPforI64's guard.
-  if (best_bytes == SIZE_MAX || best_bytes > budget) {
-    return {};
-  }
-
-  const uint64_t low_mask =
-      best_width == 0 ? 0 : (uint64_t{1} << best_width) - 1;
-  std::vector<uint64_t> low_offsets;
-  std::vector<std::pair<uint16_t, int64_t>> exceptions;
-  low_offsets.reserve(n - 1);
-  for (size_t i = 1; i < n; ++i) {
-    const uint64_t offset = deltas[i] - delta_min;
-    if ((offset >> best_width) != 0) {
-      low_offsets.push_back(0);
-      exceptions.emplace_back(static_cast<uint16_t>(i),
-                              static_cast<int64_t>(deltas[i]));
-    } else {
-      low_offsets.push_back(offset & low_mask);
-    }
-  }
-
-  EncodedCol encoded;
-  encoded.scheme = Scheme::kDeltaPfor;
-  encoded.param = static_cast<uint32_t>(best_width);
-  AppendBE64(encoded.buf, delta_min);
-  encoded.buf.push_back(static_cast<char>(best_width));
-  AppendBE16(encoded.buf, static_cast<uint16_t>(exceptions.size()));
-  for (size_t block = 0; block < blocks; ++block) {
-    const size_t start = block * kDeltaPForBlockRows;
-    const size_t end = std::min(n, start + kDeltaPForBlockRows);
-    platform::Int128 sum = 0;
-    for (size_t i = start; i < end; ++i) {
-      sum += values[i];
-    }
-    const auto bits = static_cast<platform::UInt128>(sum);
-    AppendBE64(encoded.buf, static_cast<uint64_t>(values[start]));
-    AppendBE64(encoded.buf, static_cast<uint64_t>(values[end - 1]));
-    AppendBE64(encoded.buf, static_cast<uint64_t>(bits >> 64));
-    AppendBE64(encoded.buf, static_cast<uint64_t>(bits));
-  }
-  AppendPackBits(encoded.buf, low_offsets, best_width);
-  for (const auto& [position, delta] : exceptions) {
-    AppendBE16(encoded.buf, position);
-    AppendBE64(encoded.buf, static_cast<uint64_t>(delta));
-  }
-  return encoded;
-}
-
 // Elias-Fano for monotonic non-decreasing int64 columns. Layout:
 //   [base i64 BE][maxd i64 BE][l u8]
 //   [high bitmap: (n + (maxd>>l)) bits][low bits: n*l bits, MSB-first]
@@ -5693,1324 +3804,12 @@ uint64_t SelectBitDir(const char* hbmp, uint64_t len, uint64_t idx,
   return len;
 }
 
-// Wavelet Tree over (val - min), MSB-first bit decomposition, permuted layout
-// (bitmaps rebuilt in the recursively-partitioned order). Rank is computed at
-// decode time by popcounting the bitmap (no materialized prefix array).
-//   [min i64 BE][W u8][bitmap B_0 (n bits, MSB-first)] ... [bitmap B_{W-1}]
-//   param = n (also passed to Int64RegionAt).
-EncodedCol EncWaveletI64(const std::vector<int64_t>& vals, size_t budget) {
-  const size_t n = vals.size();
-  if (n == 0) {
-    return {};
-  }
-  int64_t mn = vals.front(), mx = vals.front();
-  for (int64_t v : vals) {
-    mn = std::min(mn, v);
-    mx = std::max(mx, v);
-  }
-  uint64_t range = static_cast<uint64_t>(mx) - static_cast<uint64_t>(mn);
-  int W = BitsNeeded(range);
-  if (W == 0) {
-    W = 1;
-  }
-  const size_t bmp_bytes = (n + 7) / 8;
-  // Exact region size: base + level count + W full-column bitmaps. The
-  // per-level pass below is O(W*n) with a partition per level, so retiring an
-  // over-budget column here removes the single most expensive candidate on
-  // wide-range data.
-  if (9 + (static_cast<size_t>(W) * bmp_bytes) > budget) {
-    return {};
-  }
-  std::vector<uint64_t> norm;
-  norm.reserve(n);
-  const auto mn_u = static_cast<uint64_t>(mn);
-  for (int64_t v : vals) {
-    norm.push_back(static_cast<uint64_t>(v) - mn_u);
-  }
-
-  EncodedCol e;
-  e.scheme = Scheme::kWavelet;
-  e.param = static_cast<uint32_t>(n);
-  AppendBE64(e.buf, static_cast<uint64_t>(mn));
-  e.buf.push_back(static_cast<char>(W));
-
-  std::vector<size_t> order(n);
-  for (size_t i = 0; i < n; ++i) {
-    order[i] = i;
-  }
-  // Level scratch reused across the W levels: the previous code allocated a
-  // fresh bitmap, bit vector and next-order vector per level (up to 3*W heap
-  // allocations per cell) and grew the order vector by push_back each time.
-  std::vector<uint8_t> bits(n);
-  std::vector<size_t> next_order(n);
-  e.buf.resize(9 + (static_cast<size_t>(W) * bmp_bytes), '\0');
-  char* level_out = e.buf.data() + 9;
-  for (int k = 0; k < W; ++k) {
-    const int shift = W - 1 - k;
-    char* bmp = level_out + (static_cast<size_t>(k) * bmp_bytes);
-    std::memset(bmp, 0, bmp_bytes);
-    for (size_t j = 0; j < n; ++j) {
-      const uint64_t bit = (norm[order[j]] >> shift) & 1;
-      bits[j] = static_cast<uint8_t>(bit);
-      if (bit != 0U) {
-        bmp[j >> 3] = static_cast<char>(bmp[j >> 3] | (0x80 >> (j & 7)));
-      }
-    }
-    // Stable partition: zeros first, then ones, in one pass each.
-    size_t zeros = 0;
-    for (size_t j = 0; j < n; ++j) {
-      if (bits[j] == 0) {
-        next_order[zeros++] = order[j];
-      }
-    }
-    for (size_t j = 0, t = zeros; j < n; ++j) {
-      if (bits[j] == 1) {
-        next_order[t++] = order[j];
-      }
-    }
-    order.swap(next_order);
-  }
-  return e;
-}
-
-EncodedCol EncWaveletRI64(const std::vector<int64_t>& vals) {
-  if (vals.empty() || vals.size() > PaxChunk::kRowGroupSize) {
-    return {};
-  }
-  EncodedCol e = EncWaveletI64(vals);
-  if (e.buf.empty()) {
-    return {};
-  }
-  const uint32_t n = e.param;
-  const uint32_t width = static_cast<uint8_t>(e.buf[8]);
-  const size_t stride = (static_cast<size_t>(n) + 7) / 8;
-  const uint32_t rank_count = WaveletRRankCount(n);
-  e.scheme = Scheme::kWaveletR;
-  const size_t base_size = e.buf.size();
-  e.buf.reserve(base_size + (static_cast<size_t>(width) * rank_count * 2));
-  for (uint32_t level = 0; level < width; ++level) {
-    const char* bitmap =
-        e.buf.data() + 9 + (static_cast<size_t>(level) * stride);
-    uint32_t rank = 0;
-    uint32_t previous = 0;
-    AppendBE16(e.buf, 0);
-    for (uint32_t boundary = kWaveletRRankEvery; boundary <= n;
-         boundary += kWaveletRRankEvery) {
-      rank += PopcountBits(bitmap + (previous / 8), boundary - previous);
-      AppendBE16(e.buf, static_cast<uint16_t>(rank));
-      previous = boundary;
-    }
-    if (previous < n) {
-      rank += PopcountBits(bitmap + (previous / 8), n - previous);
-      AppendBE16(e.buf, static_cast<uint16_t>(rank));
-    }
-  }
-  return e;
-}
-
-// Composite integer encodings: delta-transform the column, then compress the
-// delta vector with a random-accessible inner scheme (FOR-BA or BitWeave).
-// Random access is preserved by storing cumulative checkpoints every
-// kDeltaCheckpointEvery values, so value[i] = checkpoints[i/C] +
-// sum(deltas[i/C*C+1 .. i]) with only O(C) inner decodes. The delta vector is
-// length n with deltas[0]=0.
-// Out-param form of MakeDeltas: lets the encoder trial loop reuse one
-// scratch across row groups (resize only zero-fills on growth, so the
-// steady state pays no per-trial 8 KB memset + alloc). Values match the
-// historical by-value form exactly.
-void MakeDeltasInto(const std::vector<int64_t>& vals,
-                    std::vector<int64_t>* deltas) {
-  const size_t n = vals.size();
-  deltas->resize(n);
-  if (n == 0) {
-    return;
-  }
-  (*deltas)[0] = 0;
-  for (size_t i = 1; i < n; ++i) {
-    (*deltas)[i] = static_cast<int64_t>(static_cast<uint64_t>(vals[i]) -
-                                        static_cast<uint64_t>(vals[i - 1]));
-  }
-}
-
-// `deltas` must equal MakeDeltasInto(vals); `inner_enc` must be the encoding of
-// `deltas` produced by the inner scheme. `outer` names the scheme this wrapper
-// publishes as -- it is passed rather than derived, because the mapping from
-// inner to outer stopped being a function of two cases when kDeltaSimd joined
-// the family (delta + kSimdFor), and a silent mis-derivation here would write
-// a region labeled as one scheme and decoded as another.
-EncodedCol EncDeltaCompositeI64(const std::vector<int64_t>& vals,
-                                const std::vector<int64_t>& deltas,
-                                Scheme outer, const EncodedCol& inner_enc,
-                                size_t budget) {
-  const size_t n = deltas.size();
-  if (n == 0 || inner_enc.buf.empty()) {
-    return {};
-  }
-  // Exact region size: 2-byte checkpoint count + 8 B per checkpoint + the
-  // inner region verbatim.
-  const auto ncp_total = static_cast<uint32_t>(
-      ((n + kDeltaCheckpointEvery - 1) / kDeltaCheckpointEvery) + 1);
-  if (2 + (8 * static_cast<size_t>(ncp_total)) + inner_enc.buf.size() >
-      budget) {
-    return {};
-  }
-  EncodedCol e;
-  e.scheme = outer;
-  e.param = inner_enc.param;  // bpv (FOR-BA), w (BitWeave), w (kSimdFor)
-  const auto ncp = static_cast<uint32_t>(
-      ((n + kDeltaCheckpointEvery - 1) / kDeltaCheckpointEvery) + 1);
-  AppendBE16(e.buf, static_cast<uint16_t>(ncp));
-  for (uint32_t b = 0; b < ncp; ++b) {
-    const size_t idx =
-        std::min<size_t>(static_cast<size_t>(b) * kDeltaCheckpointEvery, n - 1);
-    AppendBE64(e.buf, static_cast<uint64_t>(vals[idx]));
-  }
-  e.buf.insert(e.buf.end(), inner_enc.buf.begin(), inner_enc.buf.end());
-  return e;
-}
-
-EncodedCol EncDeltaForI64(const std::vector<int64_t>& vals, size_t budget) {
-  // One scratch per call site: the delta composite's inner encoder never
-  // nests another MakeDeltasInto call, so the thread_local is never aliased.
-  static thread_local std::vector<int64_t> d;
-  MakeDeltasInto(vals, &d);
-  return EncDeltaCompositeI64(vals, d, Scheme::kDeltaFor, EncForBA(d, budget),
-                              budget);
-}
-EncodedCol EncDeltaBitweaveI64(const std::vector<int64_t>& vals,
-                               size_t budget) {
-  static thread_local std::vector<int64_t> d;
-  MakeDeltasInto(vals, &d);
-  return EncDeltaCompositeI64(vals, d, Scheme::kDeltaBitweave,
-                              EncBitWeaveI64(d, budget), budget);
-}
-
-// kSimdFor (scheme 53): frame-of-reference + four-lane interleaved bit-packing.
-// See the enum comment for the format. The encoder's only real decision is the
-// width: the smallest ADMITTED width that covers the spread. Every width in
-// 1..64 is admitted (SimdForWidthOk), so the search steps one bit at a time
-// and never rounds up to a power of two -- that would silently inflate the
-// output, so a spread needing e.g. 6 or 10 bits keeps its exact width.
-EncodedCol EncSimdForI64(const std::vector<int64_t>& vals, size_t budget) {
-  const auto n = static_cast<uint32_t>(vals.size());
-  if (n == 0) {
-    return {};
-  }
-  int64_t base = vals[0];
-  for (const int64_t v : vals) {
-    base = std::min(v, base);
-  }
-  uint64_t maxd = 0;
-  for (const int64_t v : vals) {
-    const uint64_t d = static_cast<uint64_t>(v) - static_cast<uint64_t>(base);
-    maxd = std::max(d, maxd);
-  }
-  // The smallest width that covers the spread, stepping ONE bit at a time.
-  // Rounding to a power of two would inflate the output by up to 2x on a
-  // spread that needs, say, 6 or 10 bits, and size is the reason this scheme
-  // exists.
-  uint32_t w = 1;
-  while (w < 64 && SimdForMask(w) < maxd) {
-    ++w;
-  }
-  if (!SimdForWidthOk(w)) {
-    return {};
-  }
-  const uint64_t total = SimdForExtent(n, w);
-  if (total > budget) {
-    return {};
-  }
-  const uint32_t gv = SimdForGroupValues(w);
-  const uint64_t ngroups = SimdForGroups(n, w);
-  const auto base_u = static_cast<uint64_t>(base);
-  EncodedCol e;
-  e.scheme = Scheme::kSimdFor;
-  e.param = w;
-  e.buf.reserve(static_cast<size_t>(total));
-  AppendBE64(e.buf, base_u);
-  for (uint64_t g = 0; g < ngroups; ++g) {
-    // Four lane words, then four 8-byte BE appends: the same bytes the
-    // decoder's four aligned loads read back.
-    std::array<uint64_t, kSimdForLanes> lane = {0, 0, 0, 0};
-    for (uint32_t t = 0; t < gv; ++t) {
-      const uint64_t i = (g * gv) + t;
-      if (i >= n) {
-        break;
-      }
-      const uint64_t d = static_cast<uint64_t>(vals[i]) - base_u;
-      lane[t & 3U] |= d << ((t >> 2) * w);
-    }
-    for (unsigned long j : lane) {
-      AppendBE64(e.buf, j);
-    }
-  }
-  if (e.buf.size() != total) {
-    return {};
-  }
-  return e;
-}
-
-// kDeltaSimd (scheme 54): first differences packed by kSimdFor's four-lane
-// interleaved frame-of-reference. Identical seek-table shell to
-// EncDeltaForI64 -- the delta vector is what kSimdFor compresses here, so the
-// 4-lane layout is applied to narrow deltas instead of raw values.
-EncodedCol EncDeltaSimdI64(const std::vector<int64_t>& vals, size_t budget) {
-  static thread_local std::vector<int64_t> d;
-  MakeDeltasInto(vals, &d);
-  return EncDeltaCompositeI64(vals, d, Scheme::kDeltaSimd,
-                              EncSimdForI64(d, budget), budget);
-}
-
-// Encoder for SFOR (scheme 57): try every split 1..63 and keep the smallest
-// encoding; the msb table is strictly ascending by construction (a new group
-// starts whenever the prefix changes), and a group's delta width is the width
-// of its LAST delta (the lsbits are ascending inside a group, so the last row
-// carries the widest). Applicability gate (caller-enforced, re-checked here):
-// non-negative monotone cells only -- with a negative (sign bit set) anywhere,
-// the bitcast order is not value order and the group brackets stop pruning.
-EncodedCol EncSforF64(const std::vector<uint64_t>& bits, size_t budget) {
-  const size_t n = bits.size();
-  if (n < 2 || n > PaxChunk::kRowGroupSize) {
-    return {};
-  }
-  for (size_t i = 0; i < n; ++i) {
-    if ((bits[i] >> 63) != 0) {
-      return {};  // negative (or -0.0): sign bit set
-    }
-    if (i > 0 && bits[i] < bits[i - 1]) {
-      return {};  // not non-decreasing
-    }
-  }
-  size_t best_bytes = SIZE_MAX;
-  uint32_t best_s = 1;
-  std::vector<uint64_t> best_start, best_msb, best_base, best_width;
-  std::vector<uint64_t> gstart, gmsb, gbase, gwidth;
-  for (uint32_t s = 1; s <= 63; ++s) {
-    gstart.clear();
-    gmsb.clear();
-    gbase.clear();
-    gwidth.clear();
-    size_t total = 3;
-    for (size_t i = 0; i < n;) {
-      // Full-width msb: truncating to 32 bits both corrupted the stored
-      // directory (a value with bits >> s >= 2^32 decoded with its high
-      // bits dropped -- silent data loss on mixed-magnitude monotone
-      // columns) and, via the == comparison against the truncated word,
-      // split every such row into a bogus singleton group.
-      const uint64_t msb = bits[i] >> s;
-      const size_t start = i;
-      const uint64_t base = bits[i] & ((UINT64_C(1) << s) - 1);
-      uint64_t last = base;
-      for (++i; i < n && (bits[i] >> s) == msb; ++i) {
-        last = bits[i] & ((UINT64_C(1) << s) - 1);
-      }
-      const auto width =
-          static_cast<uint64_t>(BitsNeeded(last - base));  // 0 == constant
-      gstart.push_back(start);
-      gmsb.push_back(msb);
-      gbase.push_back(base);
-      gwidth.push_back(width);
-      total += kSforDirEntry + (((i - start) * width + 7) / 8);
-    }
-    if (total < best_bytes) {
-      best_bytes = total;
-      best_s = s;
-      best_start = gstart;
-      best_msb = gmsb;
-      best_base = gbase;
-      best_width = gwidth;
-    }
-  }
-  if (best_bytes > budget) {
-    return {};
-  }
-  const auto ng = static_cast<uint32_t>(best_start.size());
-  EncodedCol e;
-  e.scheme = Scheme::kSfor;
-  e.param = best_s;  // the split, echoed for ValidateWalk's pin
-  e.buf.push_back(static_cast<char>(static_cast<uint8_t>(best_s)));
-  AppendBE16(e.buf, static_cast<uint16_t>(ng));
-  for (uint32_t g = 0; g < ng; ++g) {
-    AppendBE64(e.buf, best_msb[g]);
-    AppendBE64(e.buf, best_base[g]);
-    AppendBE16(e.buf, static_cast<uint16_t>(best_start[g]));
-    e.buf.push_back(static_cast<char>(static_cast<uint8_t>(best_width[g])));
-  }
-  for (uint32_t g = 0; g < ng; ++g) {
-    if (best_width[g] == 0) {
-      continue;  // constant group: no payload bytes
-    }
-    const size_t rows = (g + 1 == ng ? n : best_start[g + 1]) - best_start[g];
-    std::vector<uint64_t> deltas(rows);
-    for (size_t t = 0; t < rows; ++t) {
-      const uint64_t lsb =
-          bits[best_start[g] + t] & ((UINT64_C(1) << best_s) - 1);
-      deltas[t] = lsb - best_base[g];
-    }
-    AppendPackBits(e.buf, deltas, static_cast<int>(best_width[g]));
-  }
-  return e;
-}
-
-// Encoder for EXPFOR (scheme 60): runs of consecutive rows sharing an
-// IEEE total-order band (top 12 key bits = sign + biased exponent); each run
-// stores its minimum mantissa as a FOR base and the mantissa offsets at the
-// run's widest-offset width. No split search: the split is structural. The
-// directory is in row order (unsorted columns interleave bands, so gkey is
-// NOT ascending across runs). Applicability gate (caller re-checks nulls):
-// n >= 2 and every cell finite -- NaN/Inf (exponent 0x7ff) have no
-// meaningful order bracket.
-EncodedCol EncExpForF64(const std::vector<uint64_t>& bits, size_t budget) {
-  const size_t n = bits.size();
-  if (n < 2 || n > PaxChunk::kRowGroupSize) {
-    return {};
-  }
-  std::vector<uint64_t> keys(n);
-  for (size_t i = 0; i < n; ++i) {
-    if (((bits[i] >> 52) & UINT64_C(0x7ff)) == UINT64_C(0x7ff)) {
-      return {};
-    }
-    keys[i] = ExpForBitsToKey(bits[i]);
-  }
-  // Single sweep: runs form wherever the 12-bit band changes between
-  // consecutive rows. Rows arrive in ARBITRARY order (the whole point vs
-  // kSfor), so each run's width comes from its widest offset max - base,
-  // not the last row's.
-  std::vector<uint64_t> gkey, gbase, gwidth;
-  std::vector<uint32_t> gstart;
-  gstart.reserve(n);
-  uint64_t payload = 0;
-  for (size_t i = 0; i < n;) {
-    const uint64_t key = keys[i] >> 52;
-    const size_t start = i;
-    uint64_t base = keys[i] & kExpForMantMask;
-    uint64_t mx = base;
-    for (++i; i < n && (keys[i] >> 52) == key; ++i) {
-      const uint64_t lo52 = keys[i] & kExpForMantMask;
-      base = std::min(lo52, base);
-      mx = std::max(lo52, mx);
-    }
-    const auto width = static_cast<uint64_t>(BitsNeeded(mx - base));
-    gkey.push_back(key);
-    gbase.push_back(base);
-    gwidth.push_back(width);
-    gstart.push_back(static_cast<uint32_t>(start));
-    payload += ((i - start) * width + 7) / 8;
-  }
-  const auto ng = static_cast<uint32_t>(gstart.size());
-  // Structure gate (the kTopk head-gate rule): the run partition must stay
-  // BOUNDED -- ng > kExpForMaxRuns means the data alternates magnitude
-  // bands faster than the run structure can pay for AND degrades every
-  // compressed-domain kernel: the predicate fold scans ng entries linearly
-  // and a probe's parse is O(ng), so per-query cost grows with the run
-  // count even when the bytes win the race. Measured (bench_expfor, 65,536
-  // rows, one run per row-group pair): the oscillating shape at ng=83
-  // emitted 7.4B/row (2% under CHIMP128) but its range COUNT ran 6.8x
-  // PLAIN -- parse-dominated -- while the clustered shape the gate admits
-  // (ng = 8-16) emits 5.1B/row (37% under the next best) at 1.7x PLAIN's
-  // COUNT. An ABSOLUTE bound, not a relative one: small cells (an 11-row
-  // tail with one run) are exactly where the 15-byte header amortizes, and
-  // a <= 64-entry scan is a bounded ~0.9KB regardless of n.
-  if (ng > kExpForMaxRuns) {
-    return {};
-  }
-  const size_t total =
-      2 + (static_cast<size_t>(ng) * kExpForDirEntry) + payload;
-  if (total > budget) {
-    return {};
-  }
-  EncodedCol e;
-  e.scheme = Scheme::kExpFor;
-  e.param = 0;  // the split is structural; nothing to echo
-  AppendBE16(e.buf, static_cast<uint16_t>(ng));
-  for (uint32_t g = 0; g < ng; ++g) {
-    AppendBE16(e.buf, static_cast<uint16_t>(gkey[g]));
-    AppendBE64(e.buf, gbase[g]);
-    AppendBE16(e.buf, static_cast<uint16_t>(gstart[g]));
-    e.buf.push_back(static_cast<char>(static_cast<uint8_t>(gwidth[g])));
-  }
-  for (uint32_t g = 0; g < ng; ++g) {
-    if (gwidth[g] == 0) {
-      continue;  // constant group: no payload bytes
-    }
-    const size_t rows = (g + 1 == ng ? n : gstart[g + 1]) - gstart[g];
-    std::vector<uint64_t> offsets(rows);
-    for (size_t t = 0; t < rows; ++t) {
-      offsets[t] = (keys[gstart[g] + t] & kExpForMantMask) - gbase[g];
-    }
-    AppendPackBits(e.buf, offsets, static_cast<int>(gwidth[g]));
-  }
-  return e;
-}
-
-// kS4 (scheme 55): per-block frame of reference on first differences. See the
-// block comment above for why the width and the FOR base are per block rather
-// than per region, and why the predictor is the first difference rather than a
-// running max (the running-max variant was implemented, measured, and dropped
-// -- it lost to kDeltaFp on every shape tried).
-EncodedCol EncS4I64(const std::vector<int64_t>& vals, size_t budget) {
-  const size_t n = vals.size();
-  if (n < 2 || n > PaxChunk::kRowGroupSize) {
-    return {};
-  }
-  const auto nblk = static_cast<uint32_t>((n + kS4Block - 1) / kS4Block);
-
-  std::vector<uint8_t> widths(nblk, 1);
-  std::vector<int64_t> lows(nblk, 0);
-  std::vector<int64_t> ckpt(nblk, 0);
-  std::vector<std::vector<uint64_t>> blocks(nblk);
-  uint64_t total = 0;
-  int64_t run = vals[0];  // the value of the previous row
-  for (uint32_t b = 0; b < nblk; ++b) {
-    const size_t lo = static_cast<size_t>(b) * kS4Block;
-    const size_t hi = std::min(n, lo + kS4Block);
-    // Block 0's first row has no predecessor, so its delta is measured against
-    // itself (0) and its seek value is `base`.
-    if (b != 0) {
-      ckpt[b] = run;
-    }
-    std::vector<uint64_t>& words = blocks[b];
-    words.reserve(hi - lo);
-    int64_t mn = INT64_MAX, mx = INT64_MIN;
-    for (size_t i = lo; i < hi; ++i) {
-      // Unsigned subtraction, then reinterpret: a column that steps from
-      // INT64_MIN to INT64_MAX overflows a signed difference (kDeltaFp's
-      // encoder does the same, and gates on the result being non-negative).
-      const int64_t d =
-          i == 0 ? 0
-                 : static_cast<int64_t>(static_cast<uint64_t>(vals[i]) -
-                                        static_cast<uint64_t>(vals[i - 1]));
-      words.push_back(static_cast<uint64_t>(d));
-      mn = std::min(mn, d);
-      mx = std::max(mx, d);
-      run = vals[i];
-    }
-    lows[b] = mn;
-    // Width 0 would mean the block is a single repeated delta; pin it to 1 so
-    // a block is never an empty payload and the extent stays exact. This is
-    // also the canonicality rule ValidateWalk re-checks.
-    // Wrapping span for the same reason: mx - mn overflows when a block spans
-    // both int64 extremes.
-    const uint64_t span = static_cast<uint64_t>(mx) - static_cast<uint64_t>(mn);
-    const int w = BitsNeeded(span) == 0 ? 1 : BitsNeeded(span);
-    widths[b] = static_cast<uint8_t>(w);
-    total += ((hi - lo) * widths[b] + 7) / 8;
-  }
-
-  if (S4HeaderBytes(static_cast<uint32_t>(n)) + total > budget) {
-    return {};
-  }
-  EncodedCol e;
-  e.scheme = Scheme::kS4;
-  // No single width parameterizes this scheme (the widths are per block and
-  // live in the region), so the footer param is 0. The cost model uses
-  // bytes x decode_cost, and the byte count comes from the region itself.
-  e.param = 0;
-  AppendBE64(e.buf, static_cast<uint64_t>(vals[0]));
-  e.buf.push_back(static_cast<char>(static_cast<uint8_t>(nblk)));
-  for (uint32_t b = 0; b < nblk; ++b) {
-    e.buf.push_back(static_cast<char>(widths[b]));
-  }
-  for (uint32_t b = 0; b < nblk; ++b) {
-    AppendBE64(e.buf, static_cast<uint64_t>(lows[b]));
-  }
-  for (uint32_t b = 1; b < nblk; ++b) {
-    AppendBE64(e.buf, static_cast<uint64_t>(ckpt[b]));
-  }
-  for (uint32_t b = 0; b < nblk; ++b) {
-    std::vector<uint64_t> shifted(blocks[b]);
-    for (uint64_t& word : shifted) {
-      word -= static_cast<uint64_t>(lows[b]);
-    }
-    AppendPackBits(e.buf, shifted, static_cast<int>(widths[b]));
-  }
-  return e;
-}
-
-// kD2Pfor (scheme 52): second differences -> an inner kPfor region, wrapped
-// in a 256-row seek table. n >= 3 (the inner region needs at least
-// one second difference).
-//
-// The checkpoint pair is (v[row], sdp) where sdp = sd[row-1] for row > 0 and
-// sd[0] for row 0 -- see the decode walk for why that single asymmetry is
-// enough. Written in unsigned arithmetic throughout: sd and dd are wrapping
-// subtractions, which is exactly the arithmetic the decoder's `val += sd`
-// replay performs, so a column that walks off the end of int64 round-trips
-// bit for bit instead of trapping.
-EncodedCol EncD2PforI64(const std::vector<int64_t>& vals, size_t budget) {
-  const size_t n = vals.size();
-  if (n < 3 || n > PaxChunk::kRowGroupSize) {
-    return {};
-  }
-  const auto ncp = static_cast<uint32_t>(
-      ((n + kD2PforCheckpointEvery - 1) / kD2PforCheckpointEvery) + 1);
-  // Second differences: dd[k] = v[k+2] - 2*v[k+1] + v[k] = sd[k+1] - sd[k].
-  std::vector<int64_t> dd(n - 2);
-  for (size_t k = 0; k + 2 < n; ++k) {
-    const auto left = static_cast<int64_t>(static_cast<uint64_t>(vals[k + 2]) -
-                                           static_cast<uint64_t>(vals[k + 1]));
-    const auto right = static_cast<int64_t>(static_cast<uint64_t>(vals[k + 1]) -
-                                            static_cast<uint64_t>(vals[k]));
-    dd[k] = static_cast<int64_t>(static_cast<uint64_t>(left) -
-                                 static_cast<uint64_t>(right));
-  }
-  // The inner region must be a SELF-CONTAINED kPfor image, so it is encoded
-  // with its own budget: what matters is that the whole composite fits.
-  EncodedCol inner = EncPforI64(dd, budget);
-  if (inner.scheme != Scheme::kPfor || inner.buf.empty()) {
-    return {};
-  }
-  const size_t total = 2 + (16 * static_cast<size_t>(ncp)) + inner.buf.size();
-  if (total > budget) {
-    return {};
-  }
-  EncodedCol e;
-  e.scheme = Scheme::kD2Pfor;
-  e.param = inner.param;  // the inner PFor width, like kPfor's own param
-  AppendBE16(e.buf, static_cast<uint16_t>(ncp));
-  for (uint32_t b = 0; b < ncp; ++b) {
-    const size_t row = std::min<size_t>(
-        static_cast<size_t>(b) * kD2PforCheckpointEvery, n - 1);
-    AppendBE64(e.buf, static_cast<uint64_t>(vals[row]));
-    const int64_t sdp =
-        (row == 0) ? static_cast<int64_t>(static_cast<uint64_t>(vals[1]) -
-                                          static_cast<uint64_t>(vals[0]))
-                   : static_cast<int64_t>(static_cast<uint64_t>(vals[row]) -
-                                          static_cast<uint64_t>(vals[row - 1]));
-    AppendBE64(e.buf, static_cast<uint64_t>(sdp));
-  }
-  e.buf.insert(e.buf.end(), inner.buf.begin(), inner.buf.end());
-  return e;
-}
-
 // Zigzag: signed domain -> unsigned (small magnitudes stay small). Uses only
 // unsigned arithmetic (INT64_MIN-safe).
 uint64_t ZigZagEnc(int64_t v) {
   return (static_cast<uint64_t>(v) << 1) ^
          static_cast<uint64_t>(-(v < 0 ? 1 : 0));
 }
-// Delta-of-delta + Rice for regular int64 sequences (timestamps). Stores the
-// first value/delta per checkpoint block and Rice(k)-codes zigzagged second
-// differences (dd[1] = d1[1]). Layout: [ncp u16][checkpoints ncp x (val 8B,
-// d1 8B)][bitoffs ncp x u32 BE][k u8][bitstream]. param = k.
-EncodedCol EncDdRiceI64(const std::vector<int64_t>& vals, size_t budget) {
-  const size_t n = vals.size();
-  if (n == 0) {
-    return {};
-  }
-  const uint32_t C = kDeltaCheckpointEvery;
-  const auto ncp = static_cast<uint32_t>(((n - 1) / C) + 1);
-  // ncp is written as u16 and the per-checkpoint bit offsets as u32: inputs
-  // past either bound would wrap the fields and emit a self-inconsistent
-  // region, so fail the encode instead.
-  if (ncp > UINT16_MAX) {
-    return {};
-  }
-  // Second differences in zigzag domain (dd[1] = first delta itself).
-  std::vector<uint64_t> zz(n, 0);
-  uint64_t prev_d1 = 0;
-  for (size_t i = 1; i < n; ++i) {
-    const uint64_t d1 =
-        static_cast<uint64_t>(vals[i]) - static_cast<uint64_t>(vals[i - 1]);
-    const uint64_t dd = (i == 1) ? d1 : d1 - prev_d1;
-    prev_d1 = d1;
-    zz[i] = ZigZagEnc(static_cast<int64_t>(dd));
-  }
-  int best_k = 0;
-  size_t best_bits = SIZE_MAX;
-  // Each of the n-1 coded values costs at least 1 + k bits (a zero quotient
-  // plus the k unary bits), so a k whose floor already blows the byte budget
-  // cannot win: skip its O(n) count without scanning.
-  const size_t ddrice_header =
-      2 + (16 * static_cast<size_t>(ncp)) + (4 * static_cast<size_t>(ncp)) + 1;
-  const size_t ddrice_bit_budget =
-      budget > ddrice_header ? (budget - ddrice_header) * 8 : 0;
-  for (int k = 0; k <= 20; ++k) {
-    if ((n - 1) * static_cast<size_t>(k + 1) > ddrice_bit_budget) {
-      continue;
-    }
-    size_t bits = 0;
-    bool bad = false;
-    for (size_t i = 1; i < n; ++i) {
-      const uint64_t q = (k >= 64) ? 0 : (zz[i] >> k);
-      if (q > kRiceQMax) {
-        bad = true;
-        break;
-      }
-      bits += static_cast<size_t>(q) + 1 + static_cast<size_t>(k);
-    }
-    if (bad) {
-      continue;
-    }
-    if (bits < best_bits) {
-      best_bits = bits;
-      best_k = k;
-    }
-  }
-  if (best_bits == SIZE_MAX) {
-    return {};  // quotients exceed the scan bound
-  }
-  // The checkpoint bit offsets are u32 bit positions: a stream at or past
-  // 2^32 bits would wrap them (and end_pos) into a self-inconsistent
-  // region. Fail the encode instead.
-  if (best_bits >= UINT32_MAX) {
-    return {};
-  }
-  // Exact region size: checkpoint count + (value, d1) per checkpoint +
-  // bit offsets + Rice parameter + the unary-prefixed bitstream.
-  if (2 + (16 * static_cast<size_t>(ncp)) + (4 * static_cast<size_t>(ncp)) + 1 +
-          ((best_bits + 7) / 8) >
-      budget) {
-    return {};
-  }
-  EncodedCol e;
-  e.scheme = Scheme::kDdRice;
-  e.param = static_cast<uint32_t>(best_k);
-  AppendBE16(e.buf, static_cast<uint16_t>(ncp));
-  for (uint32_t b = 0; b < ncp; ++b) {
-    const size_t idx = static_cast<size_t>(b) * C;
-    AppendBE64(e.buf, static_cast<uint64_t>(vals[idx]));
-    const uint64_t d1 = (idx == 0) ? 0
-                                   : static_cast<uint64_t>(vals[idx]) -
-                                         static_cast<uint64_t>(vals[idx - 1]);
-    AppendBE64(e.buf, d1);
-  }
-  const size_t offs_pos = e.buf.size();
-  for (uint32_t b = 0; b < ncp; ++b) {
-    AppendBE32(e.buf, 0);  // patched below
-  }
-  e.buf.push_back(static_cast<char>(best_k));
-  BitWriter w;
-  // offs[b] = bit position of dd[b*C+1] (first code block b needs); offs[0]
-  // is 0 by construction. Single-row tail blocks (b*C == n-1) never read
-  // theirs and keep the stream-end backfill below.
-  std::vector<uint32_t> offs(ncp, UINT32_MAX);
-  offs[0] = 0;
-  const auto bitpos = [&]() -> uint32_t {
-    return static_cast<uint32_t>((w.buf.size() * 8) +
-                                 static_cast<size_t>(w.cnt));
-  };
-  for (size_t i = 1; i < n; ++i) {
-    if (i % C == 1 && i / C < ncp) {
-      offs[i / C] = bitpos();
-    }
-    const uint64_t q = (best_k >= 64) ? 0 : (zz[i] >> best_k);
-    for (uint64_t t = 0; t < q; ++t) {
-      w.put1(1);
-    }
-    w.put1(0);
-    if (best_k > 0) {
-      const uint64_t mask = (best_k >= 64) ? ~0ULL : ((1ULL << best_k) - 1ULL);
-      w.put(zz[i] & mask, best_k);
-    }
-  }
-  w.finish();
-  const auto end_pos = static_cast<uint32_t>(w.buf.size() * 8);
-  for (uint32_t b = 0; b < ncp; ++b) {
-    if (offs[b] == UINT32_MAX) {
-      offs[b] = end_pos;
-    }
-  }
-  for (uint32_t b = 0; b < ncp; ++b) {
-    const size_t o = offs_pos + (static_cast<size_t>(b) * 4);
-    e.buf[o] = static_cast<char>((offs[b] >> 24) & 0xFF);
-    e.buf[o + 1] = static_cast<char>((offs[b] >> 16) & 0xFF);
-    e.buf[o + 2] = static_cast<char>((offs[b] >> 8) & 0xFF);
-    e.buf[o + 3] = static_cast<char>(offs[b] & 0xFF);
-  }
-  e.buf.insert(e.buf.end(), w.buf.begin(), w.buf.end());
-  return e;
-}
-
-// Checkpointed LEB128 deltas (byte-stream varint): first-order zigzag
-// differences with implicit boundaries, so random access needs only a block
-// base value plus a byte offset. Layout: [ncp u16][checkpoints ncp*8B]
-// [byteoffs ncp*u32 BE][LEB128 zigzag deltas, deltas[0]=0]. param = 0.
-EncodedCol EncDeltaVarintI64(const std::vector<int64_t>& vals, size_t budget) {
-  const size_t n = vals.size();
-  if (n == 0) {
-    return {};
-  }
-  const uint32_t C = kDeltaCheckpointEvery;
-  const auto ncp = static_cast<uint32_t>(((n - 1) / C) + 1);
-  // Minimum wire size: ncp u16 (2) + ncp checkpoints (8*ncp) + ncp offsets
-  // (4*ncp) = 2 + 12*ncp bytes; ncp >= 1 when n >= 1.
-  if (budget < 2 + (12 * static_cast<size_t>(ncp))) {
-    return {};
-  }
-  EncodedCol e;
-  e.scheme = Scheme::kDeltaVarint;
-  e.param = 0;
-  AppendBE16(e.buf, static_cast<uint16_t>(ncp));
-  for (uint32_t b = 0; b < ncp; ++b) {
-    AppendBE64(e.buf, static_cast<uint64_t>(vals[static_cast<size_t>(b) * C]));
-  }
-  const size_t offs_pos = e.buf.size();
-  for (uint32_t b = 0; b < ncp; ++b) {
-    AppendBE32(e.buf, 0);
-  }
-  // The scratch stream and offset table are thread_local: adaptive
-  // selection re-runs this encoder for every row group, so per-attempt
-  // malloc/free pairs would feed the allocator for nothing.
-  thread_local std::vector<char> stream;
-  thread_local std::vector<uint32_t> offs;
-  const ScopedTlsVectorTrim trim_stream{stream};
-  const ScopedTlsVectorTrim trim_offs{offs};
-  stream.clear();
-  stream.reserve(n - 1);
-  offs.assign(ncp, 0);
-  // deltas[0] = 0 occupies the first byte, so block 0 starts reading at 1.
-  stream.push_back('\0');
-  offs[0] = 1;
-  for (size_t i = 1; i < n; ++i) {
-    if (i % C == 1 && i / C < ncp && i > 1) {
-      offs[i / C] = static_cast<uint32_t>(stream.size());
-    }
-    uint64_t z = ZigZagEnc(static_cast<int64_t>(
-        static_cast<uint64_t>(vals[i]) - static_cast<uint64_t>(vals[i - 1])));
-    do {
-      auto byte = static_cast<uint8_t>(z & 0x7F);
-      z >>= 7;
-      if (z != 0) {
-        byte = static_cast<uint8_t>(byte | 0x80);
-      }
-      stream.push_back(static_cast<char>(byte));
-    } while (z != 0);
-    // Every delta emits at least one byte, so the final stream is never
-    // shorter than the bytes written so far: once that prefix alone is over
-    // budget the candidate cannot win. Checked every 32 rows, which keeps the
-    // per-row branch off the steady-state path while bounding the abort lag
-    // to the bytes 32 rows can emit.
-    if (i % 32 == 0 && stream.size() > budget) {
-      return {};
-    }
-  }
-  // Single-row tail blocks never read their offset; point it at the end.
-  for (uint32_t b = 0; b < ncp; ++b) {
-    if (offs[b] == 0) {
-      offs[b] = static_cast<uint32_t>(stream.size());
-    }
-  }
-  offs[0] = 1;  // deltas[0] always occupies byte 0
-  for (uint32_t b = 0; b < ncp; ++b) {
-    const size_t o = offs_pos + (static_cast<size_t>(b) * 4);
-    e.buf[o] = static_cast<char>((offs[b] >> 24) & 0xFF);
-    e.buf[o + 1] = static_cast<char>((offs[b] >> 16) & 0xFF);
-    e.buf[o + 2] = static_cast<char>((offs[b] >> 8) & 0xFF);
-    e.buf[o + 3] = static_cast<char>(offs[b] & 0xFF);
-  }
-  e.buf.insert(e.buf.end(), stream.begin(), stream.end());
-  return e;
-}
-
-// ---- Binary interpolative coding (kInterp) --------------------------------
-//
-// Moffat & Stuiver 2000 ("Binary Interpolative Coding for Effective Index
-// Compression"), the posting-list codec of Lucene/PISA-style engines, over
-// NON-DECREASING int64 sequences. A block of rows [i0, i1) whose values lie
-// inside the bracket [lo, hi] stores its middle element as the offset
-// v[mid] - lo in BitsNeeded(hi - lo) bits, then recurses into the left half
-// (bracket [lo, v[mid]]) and the right half (bracket [v[mid], hi]). Widths
-// shrink toward the leaves, so values clustered inside a narrow span cost a
-// handful of bits each while a single huge gap is paid a few times near the
-// root -- Elias-Fano / DELTA-FP instead pad EVERY row to the max-gap width.
-// Each block is encoded as its own tree rooted at the block's checkpoint
-// bracket, so a range predicate can skip whole blocks (bracket misses the
-// window) and answer fully-inside blocks from the header alone.
-
-// Recursive emit for rows [i0, i1) of a non-decreasing run inside [lo, hi]
-// (u64 two's-complement order, so INT64 extremes wrap correctly). Bit order
-// is node, left subtree, right subtree -- the decoder mirrors it exactly.
-void InterpEmit(const std::vector<int64_t>& vals, uint32_t i0, uint32_t i1,
-                uint64_t lo, uint64_t hi, BitWriter* w) {
-  if (i0 >= i1) {
-    return;
-  }
-  const uint32_t mid = i0 + ((i1 - i0) / 2);
-  const int bits = BitsNeeded(hi - lo);
-  if (bits > 0) {
-    w->put(static_cast<uint64_t>(vals[mid]) - lo, bits);
-  }
-  InterpEmit(vals, i0, mid, lo, static_cast<uint64_t>(vals[mid]), w);
-  InterpEmit(vals, mid + 1, i1, static_cast<uint64_t>(vals[mid]), hi, w);
-}
-
-EncodedCol EncInterpI64(const std::vector<int64_t>& vals, size_t budget) {
-  static_cast<void>(budget);
-  const size_t n = vals.size();
-  if (n == 0 || n > PaxChunk::kRowGroupSize) {
-    return {};
-  }
-  for (size_t i = 1; i < n; ++i) {
-    if (vals[i] < vals[i - 1]) {
-      return {};  // non-decreasing input only
-    }
-  }
-  const auto ncp =
-      static_cast<uint32_t>((n + kInterpBlockRows - 1) / kInterpBlockRows);
-  // Minimum wire size: ncp u16 (2) + ncp block bases (16*ncp) + ncp offsets
-  // (4*ncp) = 2 + 20*ncp bytes; ncp >= 1 when n >= 1.
-  if (budget < 2 + (20 * static_cast<size_t>(ncp))) {
-    return {};
-  }
-  EncodedCol e;
-  e.scheme = Scheme::kInterp;
-  e.param = ncp;
-  AppendBE16(e.buf, static_cast<uint16_t>(ncp));
-  for (uint32_t b = 0; b < ncp; ++b) {
-    const size_t s = static_cast<size_t>(b) * kInterpBlockRows;
-    const size_t t = std::min(n, s + kInterpBlockRows);
-    AppendBE64(e.buf, static_cast<uint64_t>(vals[s]));
-    AppendBE64(e.buf, static_cast<uint64_t>(vals[t - 1]));
-  }
-  const size_t offs_pos = e.buf.size();
-  for (uint32_t b = 0; b < ncp; ++b) {
-    AppendBE32(e.buf, 0);  // patched below
-  }
-  BitWriter w;
-  const auto bitpos = [&]() -> uint32_t {
-    return static_cast<uint32_t>((w.buf.size() * 8) +
-                                 static_cast<size_t>(w.cnt));
-  };
-  std::vector<uint32_t> bitoffs(ncp, 0);
-  for (uint32_t b = 0; b < ncp; ++b) {
-    const size_t s = static_cast<size_t>(b) * kInterpBlockRows;
-    const size_t t = std::min(n, s + kInterpBlockRows);
-    bitoffs[b] = bitpos();
-    InterpEmit(vals, static_cast<uint32_t>(s), static_cast<uint32_t>(t),
-               static_cast<uint64_t>(vals[s]),
-               static_cast<uint64_t>(vals[t - 1]), &w);
-  }
-  w.finish();
-  e.buf.insert(e.buf.end(), w.buf.begin(), w.buf.end());
-  for (uint32_t b = 0; b < ncp; ++b) {
-    const size_t o = offs_pos + (static_cast<size_t>(b) * 4);
-    e.buf[o] = static_cast<char>((bitoffs[b] >> 24) & 0xFF);
-    e.buf[o + 1] = static_cast<char>((bitoffs[b] >> 16) & 0xFF);
-    e.buf[o + 2] = static_cast<char>((bitoffs[b] >> 8) & 0xFF);
-    e.buf[o + 3] = static_cast<char>(bitoffs[b] & 0xFF);
-  }
-  return e;
-}
-
-bool QppFitsI64(platform::Int128 value) {
-  return value >= static_cast<platform::Int128>(INT64_MIN) &&
-         value <= static_cast<platform::Int128>(INT64_MAX);
-}
-
-bool QppAdaptiveApplicable(const std::vector<int64_t>& values) {
-  if (values.size() < 3) {
-    return false;
-  }
-  // The old form materialized every second difference and ran nth_element on
-  // a 16-byte-per-element vector for every row group. The upper median of the
-  // m differences is zero exactly when the negative count is <= m/2 and the
-  // non-positive count is >= m/2 + 1 (the sorted element at index m/2 sits
-  // below-or-at zero iff nonpos >= m/2+1 and at-or-above zero iff neg <=
-  // m/2), so a single allocation-free counting pass answers the same gate.
-  size_t neg = 0;
-  size_t nonpos = 0;
-  for (size_t i = 2; i < values.size(); ++i) {
-    const platform::Int128 sd =
-        static_cast<platform::Int128>(values[i]) -
-        (2 * static_cast<platform::Int128>(values[i - 1])) +
-        static_cast<platform::Int128>(values[i - 2]);
-    neg += static_cast<size_t>(sd < 0);
-    nonpos += static_cast<size_t>(sd <= 0);
-  }
-  const size_t m = values.size() - 2;
-  const size_t k = m / 2;
-  return neg > k || nonpos < k + 1;
-}
-
-EncodedCol EncQppI64(const std::vector<int64_t>& vals, size_t budget) {
-  static_cast<void>(budget);
-  const size_t n = vals.size();
-  if (n == 0 || n > PaxChunk::kRowGroupSize) {
-    return {};
-  }
-  const auto pages =
-      static_cast<uint32_t>((n + kQppPageRows - 1) / kQppPageRows);
-  // Minimum wire size: pages u16 (2) + per-page overhead (>= 6 bytes/page)
-  // = 2 + 6*pages bytes; pages >= 1 when n >= 1.
-  if (budget < 2 + (6 * static_cast<size_t>(pages))) {
-    return {};
-  }
-  EncodedCol encoded;
-  encoded.scheme = Scheme::kQpp;
-  encoded.param = pages;
-  AppendBE16(encoded.buf, static_cast<uint16_t>(pages));
-
-  for (uint32_t page_index = 0; page_index < pages; ++page_index) {
-    const size_t start = static_cast<size_t>(page_index) * kQppPageRows;
-    const size_t rows = std::min<size_t>(kQppPageRows, n - start);
-    platform::Int128 a = vals[start];
-    platform::Int128 d1 = 0;
-    platform::Int128 d2 = 0;
-    if (rows == 2) {
-      d1 = static_cast<platform::Int128>(vals[start + 1]) - a;
-    }
-    if (rows >= 3) {
-      std::vector<platform::Int128> second_differences;
-      second_differences.reserve(rows - 2);
-      for (size_t local = 2; local < rows; ++local) {
-        const auto current = static_cast<platform::Int128>(vals[start + local]);
-        const auto previous =
-            static_cast<platform::Int128>(vals[start + local - 1]);
-        const auto before =
-            static_cast<platform::Int128>(vals[start + local - 2]);
-        second_differences.push_back(current - (2 * previous) + before);
-      }
-      const size_t middle = second_differences.size() / 2;
-      std::nth_element(
-          second_differences.begin(),
-          second_differences.begin() + static_cast<std::ptrdiff_t>(middle),
-          second_differences.end());
-      d2 = second_differences[middle];
-      if (!QppFitsI64(d2)) {
-        return {};
-      }
-
-      size_t best_exceptions = SIZE_MAX;
-      platform::Int128 best_cost = 0;
-      bool found = false;
-      for (size_t anchor = 0; anchor + 1 < rows; ++anchor) {
-        const auto anchor_value =
-            static_cast<platform::Int128>(vals[start + anchor]);
-        const auto next_value =
-            static_cast<platform::Int128>(vals[start + anchor + 1]);
-        const platform::Int128 candidate_d1 =
-            next_value - anchor_value -
-            (static_cast<platform::Int128>(anchor) * d2);
-        const platform::Int128 candidate_a =
-            anchor_value -
-            (static_cast<platform::Int128>(anchor) * candidate_d1) -
-            ((static_cast<platform::Int128>(anchor) *
-              (static_cast<platform::Int128>(anchor) - 1) / 2) *
-             d2);
-        if (!QppFitsI64(candidate_a) || !QppFitsI64(candidate_d1)) {
-          continue;
-        }
-        size_t exception_count = 0;
-        platform::Int128 cost = 0;
-        bool fits = true;
-        for (size_t local = 0; local < rows; ++local) {
-          const auto i = static_cast<platform::Int128>(local);
-          const platform::Int128 predicted =
-              candidate_a + (i * candidate_d1) + ((i * (i - 1) / 2) * d2);
-          if (!QppFitsI64(predicted)) {
-            fits = false;
-            break;
-          }
-          const auto actual =
-              static_cast<platform::Int128>(vals[start + local]);
-          if (predicted != actual) {
-            ++exception_count;
-            const platform::Int128 delta = predicted - actual;
-            cost += delta < 0 ? -delta : delta;
-          }
-        }
-        if (!fits) {
-          continue;
-        }
-        if (exception_count < best_exceptions ||
-            (exception_count == best_exceptions && cost < best_cost)) {
-          found = true;
-          best_exceptions = exception_count;
-          best_cost = cost;
-          a = candidate_a;
-          d1 = candidate_d1;
-        }
-      }
-      if (!found) {
-        return {};
-      }
-    }
-    if (!QppFitsI64(a) || !QppFitsI64(d1)) {
-      return {};
-    }
-
-    std::vector<uint8_t> bitmap;
-    std::vector<std::pair<uint16_t, int64_t>> exceptions;
-    exceptions.reserve(rows);
-    for (size_t local = 0; local < rows; ++local) {
-      const auto i = static_cast<platform::Int128>(local);
-      const platform::Int128 predicted =
-          a + (i * d1) + ((i * (i - 1) / 2) * d2);
-      if (!QppFitsI64(predicted)) {
-        return {};
-      }
-      if (predicted != static_cast<platform::Int128>(vals[start + local])) {
-        exceptions.emplace_back(static_cast<uint16_t>(local),
-                                vals[start + local]);
-      }
-    }
-
-    AppendBE64(encoded.buf, static_cast<uint64_t>(a));
-    AppendBE64(encoded.buf, static_cast<uint64_t>(d1));
-    AppendBE64(encoded.buf, static_cast<uint64_t>(d2));
-    AppendBE16(encoded.buf, static_cast<uint16_t>(exceptions.size()));
-    if (exceptions.empty()) {
-      continue;
-    }
-
-    bitmap.assign((rows + 7) / 8, 0);
-    for (const auto& [position, value] : exceptions) {
-      (void)value;
-      bitmap[position >> 3] = static_cast<uint8_t>(bitmap[position >> 3] |
-                                                   (0x80U >> (position & 7U)));
-    }
-    encoded.buf.insert(
-        encoded.buf.end(), reinterpret_cast<const char*>(bitmap.data()),
-        reinterpret_cast<const char*>(bitmap.data()) + bitmap.size());
-    for (const auto& [position, value] : exceptions) {
-      AppendBE16(encoded.buf, position);
-      AppendBE64(encoded.buf, static_cast<uint64_t>(value));
-    }
-  }
-  return encoded;
-}
-
-// Chimp double codec (bitcast u64): '0' identical to previous, '10' reuses
-// the previous (lz, tz) window for the XOR center bits, '11' + 5-bit lz +
-// 6-bit tz + center bits (mw = 64-lz-tz, derived like Gorilla, so mw == 64
-// needs no over-wide length field). Layout: [first u64 BE][bitstream].
-// param unused.
-EncodedCol EncChimpF64(const std::vector<uint64_t>& bits) {
-  EncodedCol e;
-  e.scheme = Scheme::kChimp;
-  e.param = 0;
-  if (bits.empty()) {
-    AppendBE64(e.buf, 0);
-    return e;
-  }
-  AppendBE64(e.buf, bits.front());
-  BitWriter w;
-  uint64_t prev = bits.front();
-  int prev_lz = 0, prev_tz = 64;  // impossible window forces '11' first
-  for (size_t i = 1; i < bits.size(); ++i) {
-    const uint64_t x = bits[i] ^ prev;
-    if (x == 0) {
-      w.put1(0);
-    } else {
-      int lz = __builtin_clzll(x);
-      int tz = __builtin_ctzll(x);
-      lz = std::min(lz, 31);
-      if (lz >= prev_lz && tz >= prev_tz && prev_lz + prev_tz < 64) {
-        w.put1(1);
-        w.put1(0);
-        const int width = 64 - prev_lz - prev_tz;
-        w.put(x >> static_cast<unsigned>(prev_tz), width);
-      } else {
-        w.put1(1);
-        w.put1(1);
-        w.put(static_cast<uint64_t>(lz), 5);
-        w.put(static_cast<uint64_t>(tz), 6);
-        w.put(x >> tz, 64 - lz - tz);
-        prev_lz = lz;
-        prev_tz = tz;
-      }
-    }
-    prev = bits[i];
-  }
-  w.finish();
-  e.buf.insert(e.buf.end(), w.buf.begin(), w.buf.end());
-  return e;
-}
-
-// --- Checkpointed XOR-FOR (scheme 31) ----------------------------------------
-// The scheme-7 stream is serial: value i needs xors[0..i-1] accumulated from
-// row 0. The checkpointed variant stores v[b*128] verbatim, so random access
-// XORs at most 127 deltas. Layout: [ncp u16][ckpts ncp x u64 BE][w u8]
-// [xors (n-1)*w bits MSB-first]; param = w.
-EncodedCol EncXorForCF64(const std::vector<uint64_t>& bits, size_t budget) {
-  static_cast<void>(budget);
-  if (bits.size() <= 1) {
-    return {};
-  }
-  const size_t n = bits.size();
-  const uint32_t C = kDeltaCheckpointEvery;
-  const auto ncp = static_cast<uint32_t>((n + C - 1) / C);
-  // Minimum wire size: ncp u16 (2) + ncp checkpoints (8*ncp) + w u8 (1)
-  // = 3 + 8*ncp bytes; ncp >= 1 when n >= 2.
-  if (budget < 3 + (8 * static_cast<size_t>(ncp))) {
-    return {};
-  }
-  thread_local std::vector<uint64_t> xors;
-  xors.clear();
-  xors.reserve(n - 1);
-  uint64_t maxx = 0;
-  for (size_t i = 1; i < n; ++i) {
-    const uint64_t x = bits[i] ^ bits[i - 1];
-    xors.push_back(x);
-    maxx = std::max(maxx, x);
-  }
-  int w = BitsNeeded(maxx);
-  if (w == 0) {
-    w = 1;  // validator pins param to [1,64] (mirrors EncXorF64)
-  }
-  EncodedCol e;
-  e.scheme = Scheme::kXorForC;
-  e.param = static_cast<uint32_t>(w);
-  AppendBE16(e.buf, static_cast<uint16_t>(ncp));
-  for (uint32_t b = 0; b < ncp; ++b) {
-    AppendBE64(e.buf, bits[static_cast<size_t>(b) * C]);
-  }
-  e.buf.push_back(static_cast<char>(w));
-  AppendPackBits(e.buf, xors, w);
-  return e;
-}
-
-// --- Checkpointed Gorilla (scheme 32) ----------------------------------------
-// Same XOR stream as EncGorillaF64, preceded by a (value, bit-offset) table
-// per 128-row block (the DdRice checkpoint shape). bitoffs[b] is the stream
-// bit position where row b*128+1's code begins; offs[0] = 0.
-EncodedCol EncGorillaCF64(const std::vector<uint64_t>& bits) {
-  if (bits.size() <= 1) {
-    return {};
-  }
-  const size_t n = bits.size();
-  const uint32_t C = kDeltaCheckpointEvery;
-  const auto ncp = static_cast<uint32_t>((n + C - 1) / C);
-  EncodedCol e;
-  e.scheme = Scheme::kGorillaC;
-  e.param = 0;
-  AppendBE16(e.buf, static_cast<uint16_t>(ncp));
-  for (uint32_t b = 0; b < ncp; ++b) {
-    AppendBE64(e.buf, bits[static_cast<size_t>(b) * C]);
-  }
-  const size_t offs_pos = e.buf.size();
-  for (uint32_t b = 0; b < ncp; ++b) {
-    AppendBE32(e.buf, 0);  // patched below
-  }
-  AppendBE64(e.buf, bits.front());
-  BitWriter w;
-  uint64_t prev = bits.front();
-  std::vector<uint32_t> offs(ncp, UINT32_MAX);
-  offs[0] = 0;
-  const auto bitpos = [&]() -> uint32_t {
-    return static_cast<uint32_t>((w.buf.size() * 8) +
-                                 static_cast<size_t>(w.cnt));
-  };
-  for (size_t i = 1; i < n; ++i) {
-    if (i % C == 1 && i / C < ncp) {
-      offs[i / C] = bitpos();
-    }
-    const uint64_t x = bits[i] ^ prev;
-    if (x == 0) {
-      w.put1(0);
-    } else {
-      w.put1(1);
-      int lz = __builtin_clzll(x);
-      int tz = __builtin_ctzll(x);
-      lz = std::min(lz, 31);
-      const int mw = 64 - lz - tz;
-      w.put(static_cast<uint64_t>(lz), 5);
-      w.put(static_cast<uint64_t>(tz), 6);
-      w.put(x >> tz, mw);
-    }
-    prev = bits[i];
-  }
-  w.finish();
-  const auto end_pos = static_cast<uint32_t>(w.buf.size() * 8);
-  for (uint32_t b = 0; b < ncp; ++b) {
-    if (offs[b] == UINT32_MAX) {
-      offs[b] = end_pos;
-    }
-  }
-  for (uint32_t b = 0; b < ncp; ++b) {
-    const size_t o = offs_pos + (static_cast<size_t>(b) * 4);
-    e.buf[o] = static_cast<char>((offs[b] >> 24) & 0xFF);
-    e.buf[o + 1] = static_cast<char>((offs[b] >> 16) & 0xFF);
-    e.buf[o + 2] = static_cast<char>((offs[b] >> 8) & 0xFF);
-    e.buf[o + 3] = static_cast<char>(offs[b] & 0xFF);
-  }
-  e.buf.insert(e.buf.end(), w.buf.begin(), w.buf.end());
-  return e;
-}
-
-// --- Checkpointed Chimp (scheme 33) ------------------------------------------
-// Same envelope as kGorillaC. Chimp's '10' code reuses the previous row's
-// (lz,tz) window; a decoder resuming at bitoffs[b] has no window, so the
-// encoder emits a full '11' code for every row at a block-start + 1
-// boundary (i % 128 == 1).
-EncodedCol EncChimpCF64(const std::vector<uint64_t>& bits) {
-  if (bits.size() <= 1) {
-    return {};
-  }
-  const size_t n = bits.size();
-  const uint32_t C = kDeltaCheckpointEvery;
-  const auto ncp = static_cast<uint32_t>((n + C - 1) / C);
-  EncodedCol e;
-  e.scheme = Scheme::kChimpC;
-  e.param = 0;
-  AppendBE16(e.buf, static_cast<uint16_t>(ncp));
-  for (uint32_t b = 0; b < ncp; ++b) {
-    AppendBE64(e.buf, bits[static_cast<size_t>(b) * C]);
-  }
-  const size_t offs_pos = e.buf.size();
-  for (uint32_t b = 0; b < ncp; ++b) {
-    AppendBE32(e.buf, 0);  // patched below
-  }
-  AppendBE64(e.buf, bits.front());
-  BitWriter w;
-  uint64_t prev = bits.front();
-  int prev_lz = 0, prev_tz = 64;  // impossible window forces '11' first
-  std::vector<uint32_t> offs(ncp, UINT32_MAX);
-  offs[0] = 0;
-  const auto bitpos = [&]() -> uint32_t {
-    return static_cast<uint32_t>((w.buf.size() * 8) +
-                                 static_cast<size_t>(w.cnt));
-  };
-  for (size_t i = 1; i < n; ++i) {
-    if (i % C == 1 && i / C < ncp) {
-      offs[i / C] = bitpos();
-      // The decoder resumes at this row without a window: force '11'.
-      prev_lz = 0;
-      prev_tz = 64;
-    }
-    const uint64_t x = bits[i] ^ prev;
-    if (x == 0) {
-      w.put1(0);
-    } else {
-      int lz = __builtin_clzll(x);
-      int tz = __builtin_ctzll(x);
-      lz = std::min(lz, 31);
-      if (lz >= prev_lz && tz >= prev_tz && prev_lz + prev_tz < 64) {
-        w.put1(1);
-        w.put1(0);
-        const int width = 64 - prev_lz - prev_tz;
-        w.put(x >> static_cast<unsigned>(prev_tz), width);
-      } else {
-        w.put1(1);
-        w.put1(1);
-        w.put(static_cast<uint64_t>(lz), 5);
-        w.put(static_cast<uint64_t>(tz), 6);
-        w.put(x >> tz, 64 - lz - tz);
-        prev_lz = lz;
-        prev_tz = tz;
-      }
-    }
-    prev = bits[i];
-  }
-  w.finish();
-  const auto end_pos = static_cast<uint32_t>(w.buf.size() * 8);
-  for (uint32_t b = 0; b < ncp; ++b) {
-    if (offs[b] == UINT32_MAX) {
-      offs[b] = end_pos;
-    }
-  }
-  for (uint32_t b = 0; b < ncp; ++b) {
-    const size_t o = offs_pos + (static_cast<size_t>(b) * 4);
-    e.buf[o] = static_cast<char>((offs[b] >> 24) & 0xFF);
-    e.buf[o + 1] = static_cast<char>((offs[b] >> 16) & 0xFF);
-    e.buf[o + 2] = static_cast<char>((offs[b] >> 8) & 0xFF);
-    e.buf[o + 3] = static_cast<char>(offs[b] & 0xFF);
-  }
-  e.buf.insert(e.buf.end(), w.buf.begin(), w.buf.end());
-  return e;
-}
-
 EncodedCol EncChimp128F64(const std::vector<uint64_t>& bits) {
   if (bits.empty() || bits.size() > PaxChunk::kRowGroupSize) {
     return {};
@@ -8372,211 +5171,43 @@ double SchemeDecodeCostInternal(PaxChunk::Scheme s) {
     case PaxChunk::Scheme::kPfor:
     case PaxChunk::Scheme::kFastPfor:
     case PaxChunk::Scheme::kDeltaFastPfor:
-    case PaxChunk::Scheme::kPBitS:
-    case PaxChunk::Scheme::kSimple8b:
       return 1.20;  // narrow packed scan + tiny exception patch
     case PaxChunk::Scheme::kEliasFano:
       return 2.29;  // 338K t/s
-    case PaxChunk::Scheme::kWavelet:
-    case PaxChunk::Scheme::kWaveletR:
-      return 2.24;  // 346K t/s
-    // Estimated (not yet micro-benchmarked):
     case PaxChunk::Scheme::kConst:
       return 1.00;
     case PaxChunk::Scheme::kBitmap:
-    case PaxChunk::Scheme::kWah:
-      // WAH shares BITMAP's family decode shape (expand 63-row spans);
-      // its popcount COUNT/SUM kernels are priced through the hint
-      // discounts below, not the linear decode tier.
       return 1.50;
     case PaxChunk::Scheme::kDict:
     case PaxChunk::Scheme::kOpDict:
-    case PaxChunk::Scheme::kTileDict:
-    case PaxChunk::Scheme::kSortDict:
-      // kOpDict shares kDict's byte layout; window predicates skip the
-      // pass table, linear decode cost is identical (a strict '<' keeps
-      // kDict on the tie in the unfiltered case). kTileDict is the same
-      // shape per tile -- one bit extraction plus one dictionary load --
-      // with a <= 16-tile walk on top of a full row group, so it prices
-      // in the same dictionary tier; the window/bracket capability is
-      // priced in the hint discount below. kSortDict's linear decode is
-      // one sequential sorted walk plus a rank gather (random reads inside
-      // an 8 KB cache-resident scratch) -- the same one-load-per-value
-      // shape as a dictionary code expansion; its bracket/window
-      // capability is priced in the hint discount below.
       return 1.30;
     case PaxChunk::Scheme::kRle:
     case PaxChunk::Scheme::kRleBp:
     case PaxChunk::Scheme::kOpRle:
     case PaxChunk::Scheme::kRleDict:
-    case PaxChunk::Scheme::kRle8:
     case PaxChunk::Scheme::kRleDelta:
-      // kRleDict has the same query shape as kRle (run walk), so the same
-      // cost: within the run family the encoded SIZE decides (5-6B/run vs
-      // 12B/run), and the hint discounts price the run-fold capability vs
-      // DICT. Matching kRle keeps the matrix tests' pinned 2-run key
-      // columns on kRle, where the dictionary overhead outweighs the
-      // per-run savings.
-      return 3.00;  // run walk, poor random access
+    case PaxChunk::Scheme::kRleIdx:
+      return 3.00;  // run walk
     case PaxChunk::Scheme::kFreq:
     case PaxChunk::Scheme::kTopk:
-      // Same exception-patch family (1.20): kFreq's linear decode is a
-      // bitmap scan + rare inner lookups, kTopk's a nibble unpack +
-      // dictionary load per row (two rows per byte, no bit-reader state),
-      // and exceptions patch the tail through the inner region. Pricing the
-      // family as one tier keeps the matrix tests' pinned schemes where they
-      // are; the closed-form hot-window capability is priced in the hint
-      // discounts below.
       return 1.20;
-    case PaxChunk::Scheme::kRleX:
-    case PaxChunk::Scheme::kRleIdx:
-      // Sequential decode is a run walk (kRleX over inner-encoded streams,
-      // kRleIdx over two byte-aligned FOR-BA streams), so both sit in the
-      // kRle linear tier. What the index buys kRleIdx is random access,
-      // priced by the hint multipliers below -- the same split
-      // kBp128/kDeltaPfor make.
-      return 3.00;
     case PaxChunk::Scheme::kStreamVByte:
-      // Two byte-assembly loads per value (the 2-bit selector out of the
-      // control byte, then the little-endian payload) plus a zigzag, and no
-      // cross-row carry -- the same shape as the FOR-BA tier, a touch
-      // cheaper because the widths are already byte multiples and there is
-      // no bit-shuffling across a 64-bit word. Sits with kForBp (1.01) and
-      // kBitWeave (1.04), a little above them for the per-value branch on
-      // the width.
       return 1.12;
     case PaxChunk::Scheme::kDictX:
-      // kDict (1.30) + one inner-region indirection per code; random
-      // access stays O(1), but two-stage decode costs more than a flat
-      // dictionary. Below kRle's 3.0 so it still wins when the inner
-      // code stream compresses well, above it when kRle is smaller.
-      return 1.60;
-    case PaxChunk::Scheme::kHuffDict:
-      // Canonical bit-walk decode with an 8-bit peek LUT: bench_huffdict
-      // measures 4.8-6.4x PLAIN on full-region decode (the LUT resolves the
-      // hot short codes in one lookup; the long tail still walks). Priced
-      // between the checkpointed serial walks (kAnsFor 2.50) and the raw
-      // cumulative tiers (kGorilla 6.00). Its hint discounts below price
-      // the closed-form histogram capability, not this tier.
-      return 5.00;
-    case PaxChunk::Scheme::kPostings:
-      // Rice-coded postings decode is one bit-walk plus one scatter per
-      // row, inside a cache-resident region -- the dictionary tier's work
-      // shape with a bit reader in place of the code extraction. Priced
-      // between kDict (1.30) and the serial-walk schemes: the bench
-      // measures the full decode at roughly half again PLAIN. The hint
-      // discounts below price the closed-form histogram and O(matched)
-      // mask capability, not this tier.
       return 1.60;
     case PaxChunk::Scheme::kArith:
     case PaxChunk::Scheme::kPla:
     case PaxChunk::Scheme::kMod:
     case PaxChunk::Scheme::kLane:
-      // Same exception-bitmap family as kFreq (1.20): linear decode is
-      // one FMA per row, exceptions patch the tail. Matching kFreq keeps
-      // the matrix tests' pinned schemes where they are and prices the
-      // closed-form window capability through the hint discounts below.
-      // kPla shares kArith's sequential shape (one FMA per row over a
-      // segment cursor plus the same exception patching); the size race
-      // vs kArith is decided by the wire bytes alone (nseg == 1 never
-      // reaches this code), so the two are priced as one tier. kMod's
-      // walk is the same shape with one conditional subtract per row.
-      // kLane's walk is the same shape with a per-lane cursor array (one
-      // add per row plus a lane counter wrap).
       return 1.20;
-    case PaxChunk::Scheme::kQpp:
     case PaxChunk::Scheme::kSparse:
       return 1.60;
-    case PaxChunk::Scheme::kAnsFor:
-      // Checkpoint jump (64 rows) + a serial rANS step per offset byte:
-      // point access decodes up to 64*bpv symbols, batch decode is one
-      // state update per byte. Priced like the other checkpointed
-      // serial-walk schemes.
-      return 2.50;
     case PaxChunk::Scheme::kDeltaFp:
       return 4.00;  // serial cumulative + unpack
-    case PaxChunk::Scheme::kXorFor:
-      return 6.00;  // serial cumulative XOR
-    case PaxChunk::Scheme::kXorForC:
-      // Checkpoint jump + <= 127 XOR steps: still a bit-serial unpack per
-      // row but ~48x less cumulative work than the scheme-7 walk.
-      return 2.60;
-    case PaxChunk::Scheme::kGorillaC:
-    case PaxChunk::Scheme::kChimpC:
     case PaxChunk::Scheme::kChimp128:
-      // Checkpoint jump + <= 127 variable-length codes.
       return 3.00;
-    case PaxChunk::Scheme::kDeltaFor:
-    case PaxChunk::Scheme::kDeltaSimd:
-      // Measured ~2.6x PLAIN t/s. kDeltaSimd is exactly kDeltaFor's probe:
-      // one checkpoint load plus at most 128 inner decodes to replay the
-      // delta prefix, and the inner decode is kSimdFor's (one aligned lane
-      // load + one shift). The same 2.60 tier is the honest price -- the
-      // inner packer is cheaper than FOR-BA's, but the 128-step replay
-      // dominates and that is identical.
-      return 2.60;
-    case PaxChunk::Scheme::kDeltaPfor:
-      return 3.00;
-    case PaxChunk::Scheme::kS4:
-      // A seek word plus at most kS4Block-1 (63) replayed deltas, each one
-      // bit extraction and one add. That is the same shape of work as
-      // kDeltaFor's 128-row replay, halved by the shorter block, so it
-      // belongs in that tier rather than with the flat packers: an earlier
-      // version of this scheme claimed the kSimdFor tier on the strength of
-      // an O(1) probe that the delta wire format does not actually allow,
-      // and the price was corrected when the reader was fixed.
-      return 2.60;
-    case PaxChunk::Scheme::kSimdFor:
-      // Four values per aligned 8-byte lane load plus one shift each: the
-      // cheapest per-value walk in the file, cheaper than the flat
-      // bit-packers (which pay a byte-serial bit walk) and far cheaper than
-      // anything cumulative. Any width 1..64 is expressible (a lane holds
-      // floor(64/w) values), and the size side is where it earns its place:
-      // no offset table, so at w = 1 it is 8x smaller than kForBp.
-      return 1.30;
-    case PaxChunk::Scheme::kSfor:  // same tier, one branch (branch-clone): the
-                                   // two
-    case PaxChunk::Scheme::kExpFor:  // group-FOR walks are identical work
-      // The bulk decode is kBitWeave's unpack loop (one width extraction
-      // and one add per row) plus a one-time O(ng) directory parse per
-      // cell, so both sit in the packed-scan tier (kPfor/kPBitS/
-      // kSimple8b), a hair above the flat bit-packers. bench_sfor: the
-      // chunk read path (decoded-int cache + per-row arm) is at PLAIN
-      // parity, and the cache-free unpack shares kBitWeave's inner loop
-      // (1.04) with the parse on top. EXPFOR is the same walk one
-      // transform deeper (a total-order XOR per row), so pricing the two
-      // alike keeps them distinguishable by SIZE alone -- kSfor's split
-      // search refines the grouping on monotone columns, EXPFOR's
-      // structural split wins elsewhere -- and keeps every SFOR-pinned
-      // test where it is.
-      return 1.20;
-    case PaxChunk::Scheme::kD2Pfor:
-      // One more prefix sum per row than kDeltaFor (two instead of one) and
-      // the same 128-row seek walk, so it sits just above that tier and
-      // well above the flat bit-packers. The size side of the trade is what
-      // this scheme exists for: a second-difference stream on a smooth
-      // series is far narrower than the first-difference stream kDeltaFor
-      // packs, and the encoded-bytes term in the cost model decides.
-      return 2.80;  // estimated: kDeltaFor tier + one add per row
-    case PaxChunk::Scheme::kDeltaBitweave:
-      return 1.90;  // measured: ~1.9x PLAIN t/s
-    case PaxChunk::Scheme::kByteSlice:
-      return 1.60;  // per-value O(w) slice gather; byte-slice SUM/COUNT fast
-    case PaxChunk::Scheme::kGorilla:
-      return 6.00;  // serial XOR-delta (double codec)
     case PaxChunk::Scheme::kFsst:
       return 2.00;  // string decode over small symbol table
-    case PaxChunk::Scheme::kDdRice:
-      return 3.00;  // checkpoint jump + Rice unary walk
-    case PaxChunk::Scheme::kChimp:
-      return 6.00;  // serial XOR-delta (double codec)
-    case PaxChunk::Scheme::kDeltaVarint:
-    case PaxChunk::Scheme::kInterp:
-      // Checkpoint jump + a <= 128-node bit-serial tree replay for point
-      // access; batch decode walks every code once (measured between
-      // DELTA-FP and ELIAS-FANO on ramps, bench_interp). Same
-      // checkpointed-serial tier as kGorillaC/kChimpC/kDdRice.
-      return 3.00;  // checkpointed serial walk
     case PaxChunk::Scheme::kAlp:
       return 1.20;  // BitWeave-packed mantissa + one multiply per value
     case PaxChunk::Scheme::kAlpRdTans:
@@ -8719,10 +5350,12 @@ EncodedCol EncodeVarcharAdaptive(const std::vector<std::string_view>& sv,
         {"TEMPLATE", Scheme::kTemplate},
         {"DSTREAM", Scheme::kDStream},
     }};
+    bool matched_vmap = false;
     for (const auto& [name, want] : vmap) {
       if (std::strcmp(fv, name) != 0) {
         continue;
       }
+      matched_vmap = true;
       if (want == Scheme::kPlain) {
         return plain_cand;
       }
@@ -8731,14 +5364,34 @@ EncodedCol EncodeVarcharAdaptive(const std::vector<std::string_view>& sv,
           return cand;
         }
       }
+      if (want == Scheme::kFsst) {
+        EncodedCol forced_fsst = EncFsstStr(sv);
+        if (!forced_fsst.buf.empty()) {
+          return forced_fsst;
+        }
+      }
       break;
     }
-    static std::atomic<bool> vwarned{false};
-    bool expected = false;
-    if (vwarned.compare_exchange_strong(expected, true)) {
-      LOG(WARN) << "TINYLAMB_FORCE_SCHEME=" << fv
-                << " not applicable to this varchar column; keeping the"
-                   " adaptive choice";
+    static constexpr auto kNumericOnlyNames = std::to_array<const char*>(
+        {"RLE",      "FORBP",         "FOR_BP",    "FORBA",       "DELTAFP",
+         "BITMAP",   "BITWEAVE",      "ELIASFANO", "BP128",       "PFOR",
+         "FASTPFOR", "DELTAFASTPFOR", "ALP",       "RLEDICT",     "RLEBP",
+         "RLE_BP",   "FREQ",          "TOPK",      "ARITH",       "SPARSE",
+         "OPRLE",    "RLEDELTA",      "RLE_DELTA", "CHIMP128",    "ALPRDTANS",
+         "PATAS",    "PLA",           "RLEIDX",    "STREAMVBYTE", "MOD",
+         "LANE",     "LANES"});
+    const bool numeric_only_force =
+        !matched_vmap &&
+        std::any_of(kNumericOnlyNames.begin(), kNumericOnlyNames.end(),
+                    [fv](const char* n) { return std::strcmp(fv, n) == 0; });
+    if (!numeric_only_force) {
+      static std::atomic<bool> vwarned{false};
+      bool expected = false;
+      if (vwarned.compare_exchange_strong(expected, true)) {
+        LOG(WARN) << "TINYLAMB_FORCE_SCHEME=" << fv
+                  << " not applicable to this varchar column; keeping the"
+                     " adaptive choice";
+      }
     }
   }
   return best;
@@ -8833,176 +5486,7 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
       sv.push_back(v.type == ValueType::kVarChar ? v.AsStringView()
                                                  : std::string_view{});
     }
-    EncodedCol best;
-    best.scheme = Scheme::kPlain;
-    // One exact-size allocation, then pointer writes: the per-string
-    // length-prefix + payload loop ran through vector::insert twice per row.
-    {
-      size_t total = 0;
-      for (const auto& s : sv) {
-        total += 4 + s.size();
-      }
-      best.buf.resize(total);
-      char* wp = best.buf.data();
-      for (const auto& s : sv) {
-        const auto len = static_cast<uint32_t>(s.size());
-        const uint32_t be = htobe32(len);
-        std::memcpy(wp, &be, 4);
-        wp += 4;
-        // Skip the copy for a zero-length piece: an empty std::string_view
-        // has a null data() pointer, and memcpy(dst, nullptr, 0) is undefined
-        // even though it writes nothing. UBSan flags it whenever a chunk
-        // carries an empty string (or a non-varchar cell, which contributes an
-        // empty view here).
-        if (len != 0) {
-          std::memcpy(wp, s.data(), len);
-        }
-        wp += len;
-      }
-    }
-    EncodedCol plain_cand = best;  // raw PLAIN, kept for FORCE_SCHEME
-    bool all_same = !sv.empty();
-    for (const auto& s : sv) {
-      if (s != sv.front()) {
-        all_same = false;
-        break;
-      }
-    }
-    std::vector<EncodedCol> candidates;  // priority order; strict '<' below
-    candidates.reserve(8);
-    if (all_same) {
-      EncodedCol c;
-      c.scheme = Scheme::kConst;
-      AppendBE32(c.buf, static_cast<uint32_t>(sv.front().size()));
-      c.buf.insert(c.buf.end(), sv.front().begin(), sv.front().end());
-      candidates.push_back(std::move(c));
-    } else {
-      // Order-preserving dictionary first: byte-identical to kDict (same
-      // header/code width/entry payload) but its sorted dictionary makes
-      // every predicate -- equality AND range -- a code-window test, so at
-      // an equal size it strictly dominates for native readers. opt-out
-      // (kNoNewSchemes) keeps kDict, which stale cross-runtime readers know.
-      if (!kNoNewSchemes) {
-        candidates.push_back(EncOpDictStr(sv));
-      }
-      // Cascaded dictionary: inner-encoded code stream + flat or FSST pool
-      // (BtrBlocks Dict+FSST). Wins whenever the codes or the string pool
-      // compress below kDict's packed layout; the size check keeps it
-      // honest when they do not.
-      if (!kNoNewSchemes) {
-        candidates.push_back(EncDictXStr(sv));
-      }
-      std::vector<std::string_view> dict;
-      dict.reserve(sv.size());
-      std::unordered_map<std::string_view, uint16_t> code;
-      std::vector<uint64_t> codes;
-      codes.reserve(sv.size());
-      bool feasible = true;
-      for (const auto& s : sv) {
-        auto it = code.find(s);
-        if (it == code.end()) {
-          if (dict.size() >= 256) {
-            feasible = false;
-            break;
-          }
-          it = code.emplace(s, static_cast<uint16_t>(dict.size())).first;
-          dict.push_back(s);
-        }
-        codes.push_back(it->second);
-      }
-      if (feasible) {
-        const int cw = BitsNeeded(dict.size() - 1);
-        EncodedCol d;
-        d.scheme = Scheme::kDict;
-        d.param = static_cast<uint32_t>(dict.size());
-        AppendBE16(d.buf, static_cast<uint16_t>(dict.size()));
-        AppendPackBits(d.buf, codes, cw);
-        for (const auto& s : dict) {
-          AppendBE32(d.buf, static_cast<uint32_t>(s.size()));
-          d.buf.insert(d.buf.end(), s.begin(), s.end());
-        }
-        candidates.push_back(std::move(d));
-      }
-      // FSST: competitive when strings repeat long substrings (e.g. enum-like
-      // or templated text). Costs a bit more to decode than DICT but often
-      // wins on size for free-form text with shared suffixes/prefixes.
-      if (!kNoNewSchemes) {
-        candidates.push_back(EncFsstStr(sv));
-        // Front coding (scheme 21): exploits shared prefixes + row order
-        // (chunk rows arrive key-ordered). Wins on sorted sequences and
-        // prefix-heavy strings where DICT hits its code cap and FSST's
-        // substring mining has nothing to grip; degenerates to PLAIN's
-        // exact size when nothing is shared, so the size comparison alone
-        // keeps it honest. Sorted regions additionally answer predicate
-        // counts by compressed-domain binary search (see
-        // VarcharRegionMatchCount).
-        candidates.push_back(EncFrontCodeStr(sv));
-        // TEMPLATE (64): structured strings as a literal skeleton plus
-        // fixed-width digit runs stored as int64 leaf regions -- the
-        // full-string cardinality past every dictionary's reach whose rows
-        // share a template. Its gates (the >= 97-distinct fence, the
-        // fixed-width digit runs, the 3/4-conformity rule) keep the
-        // dictionary family's home turf; the size race prices the rest.
-        candidates.push_back(EncTemplateStr(sv));
-        // DSTREAM (65): FSST's mined dictionary over length-delimited code
-        // records with a 16-row restart table -- the leaner per-row index
-        // (u8 clen + codes instead of a 4B offset table) wins wherever
-        // symbol mining has no multi-byte grip (high-entropy short/mid
-        // strings), and the memcmp EQ fold answers predicates without
-        // materializing a conforming string. The >= 97-distinct fence keeps
-        // the dictionary family's home turf; the size race prices the rest.
-        candidates.push_back(EncDStreamStr(sv));
-      }
-    }
-    for (const auto& cand : candidates) {
-      if (cand.buf.empty()) {
-        continue;
-      }
-      if (cand.buf.size() < best.buf.size()) {
-        best = cand;
-      }
-    }
-    // Test/benchmark hook, mirroring the numeric pipeline: force a specific
-    // scheme regardless of size so every varchar decoder path stays
-    // measurable even when economically dominated. A recognized-but-
-    // infeasible force (CONST on non-constant data, DICT past 256 codes,
-    // ...) warns once and keeps the adaptive choice instead of silently
-    // benchmarking the wrong encoder.
-    if (const char* fv = env.forced_scheme) {
-      static const std::array<std::pair<const char*, Scheme>, 9> vmap = {{
-          {"CONST", Scheme::kConst},
-          {"DICT", Scheme::kDict},
-          {"OPDICT", Scheme::kOpDict},
-          {"FSST", Scheme::kFsst},
-          {"FRONTCODE", Scheme::kFrontCode},
-          {"PLAIN", Scheme::kPlain},
-          {"DICTX", Scheme::kDictX},
-          {"TEMPLATE", Scheme::kTemplate},
-          {"DSTREAM", Scheme::kDStream},
-      }};
-      for (const auto& [name, want] : vmap) {
-        if (std::strcmp(fv, name) != 0) {
-          continue;
-        }
-        if (want == Scheme::kPlain) {
-          return plain_cand;
-        }
-        for (const auto& cand : candidates) {
-          if (cand.scheme == want && !cand.buf.empty()) {
-            return cand;
-          }
-        }
-        break;  // name recognized, but the scheme is infeasible for this column
-      }
-      static std::atomic<bool> vwarned{false};
-      bool expected = false;
-      if (vwarned.compare_exchange_strong(expected, true)) {
-        LOG(WARN) << "TINYLAMB_FORCE_SCHEME=" << fv
-                  << " not applicable to this varchar column; keeping the"
-                     " adaptive choice";
-      }
-    }
-    return best;
+    return EncodeVarcharAdaptive(sv, env);
   }
 
   // Numeric pipeline (int64 native; double bitcast to u64). Values, shape
@@ -9014,74 +5498,47 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
 
   std::vector<EncodedCol> candidates;
   const char* forced_scheme = env.forced_scheme;
-  static const std::array<std::pair<const char*, Scheme>, 66> forced_map = {{
-      {"CONST", Scheme::kConst},
-      {"RLE", Scheme::kRle},
-      {"FORBP", Scheme::kForBp},
-      {"FORBA", Scheme::kForBp},
-      {"DICT", Scheme::kDict},
-      {"OPDICT", Scheme::kOpDict},
-      {"DELTAFP", Scheme::kDeltaFp},
-      {"BITMAP", Scheme::kBitmap},
-      {"XORFOR", Scheme::kXorFor},
-      {"PLAIN", Scheme::kPlain},
-      {"BITWEAVE", Scheme::kBitWeave},
-      {"ELIASFANO", Scheme::kEliasFano},
-      {"WAVELET", Scheme::kWavelet},
-      {"WAVELETR", Scheme::kWaveletR},
-      {"BP128", Scheme::kBp128},
-      {"DELTAFOR", Scheme::kDeltaFor},
-      {"DELTABITWEAVE", Scheme::kDeltaBitweave},
-      {"BYTESLICE", Scheme::kByteSlice},
-      {"GORILLA", Scheme::kGorilla},
-      {"FSST", Scheme::kFsst},
-      {"PFOR", Scheme::kPfor},
-      {"FASTPFOR", Scheme::kFastPfor},
-      {"DELTAFASTPFOR", Scheme::kDeltaFastPfor},
-      {"DDRICE", Scheme::kDdRice},
-      {"CHIMP", Scheme::kChimp},
-      {"DELTAVARINT", Scheme::kDeltaVarint},
-      {"ALP", Scheme::kAlp},
-      {"RLEDICT", Scheme::kRleDict},
-      {"RLEBP", Scheme::kRleBp},
-      {"FREQ", Scheme::kFreq},
-      {"TOPK", Scheme::kTopk},
-      {"RLEX", Scheme::kRleX},
-      {"DICTX", Scheme::kDictX},
-      {"ARITH", Scheme::kArith},
-      {"QPP", Scheme::kQpp},
-      {"SPARSE", Scheme::kSparse},
-      {"ANSFOR", Scheme::kAnsFor},
-      {"OPRLE", Scheme::kOpRle},
-      {"XORFORC", Scheme::kXorForC},
-      {"GORILLAC", Scheme::kGorillaC},
-      {"CHIMPC", Scheme::kChimpC},
-      {"PBITS", Scheme::kPBitS},
-      {"INTERP", Scheme::kInterp},
-      {"DELTAPFOR", Scheme::kDeltaPfor},
-      {"RLE8", Scheme::kRle8},
-      {"RLEDELTA", Scheme::kRleDelta},
-      {"CHIMP128", Scheme::kChimp128},
-      {"ALPRDTANS", Scheme::kAlpRdTans},
-      {"PATAS", Scheme::kPatas},
-      {"WAH", Scheme::kWah},
-      {"PLA", Scheme::kPla},
-      {"SIMPLE8B", Scheme::kSimple8b},
-      {"RLEIDX", Scheme::kRleIdx},
-      {"STREAMVBYTE", Scheme::kStreamVByte},
-      {"HUFFDICT", Scheme::kHuffDict},
-      {"D2PFOR", Scheme::kD2Pfor},
-      {"SIMDFOR", Scheme::kSimdFor},
-      {"DELTASIMD", Scheme::kDeltaSimd},
-      {"S4", Scheme::kS4},
-      {"SFOR", Scheme::kSfor},
-      {"MOD", Scheme::kMod},
-      {"TILEDICT", Scheme::kTileDict},
-      {"EXPFOR", Scheme::kExpFor},
-      {"SORTDICT", Scheme::kSortDict},
-      {"LANES", Scheme::kLane},
-      {"POSTINGS", Scheme::kPostings},
-  }};
+  static constexpr auto forced_map =
+      std::to_array<std::pair<const char*, Scheme>>({
+          {"CONST", Scheme::kConst},
+          {"RLE", Scheme::kRle},
+          {"FORBP", Scheme::kForBp},
+          {"FOR_BP", Scheme::kForBp},
+          {"FORBA", Scheme::kForBp},
+          {"DICT", Scheme::kDict},
+          {"OPDICT", Scheme::kOpDict},
+          {"DELTAFP", Scheme::kDeltaFp},
+          {"BITMAP", Scheme::kBitmap},
+          {"PLAIN", Scheme::kPlain},
+          {"BITWEAVE", Scheme::kBitWeave},
+          {"ELIASFANO", Scheme::kEliasFano},
+          {"BP128", Scheme::kBp128},
+          {"FSST", Scheme::kFsst},
+          {"PFOR", Scheme::kPfor},
+          {"FASTPFOR", Scheme::kFastPfor},
+          {"DELTAFASTPFOR", Scheme::kDeltaFastPfor},
+          {"ALP", Scheme::kAlp},
+          {"RLEDICT", Scheme::kRleDict},
+          {"RLEBP", Scheme::kRleBp},
+          {"RLE_BP", Scheme::kRleBp},
+          {"FREQ", Scheme::kFreq},
+          {"TOPK", Scheme::kTopk},
+          {"DICTX", Scheme::kDictX},
+          {"ARITH", Scheme::kArith},
+          {"SPARSE", Scheme::kSparse},
+          {"OPRLE", Scheme::kOpRle},
+          {"RLEDELTA", Scheme::kRleDelta},
+          {"RLE_DELTA", Scheme::kRleDelta},
+          {"CHIMP128", Scheme::kChimp128},
+          {"ALPRDTANS", Scheme::kAlpRdTans},
+          {"PATAS", Scheme::kPatas},
+          {"PLA", Scheme::kPla},
+          {"RLEIDX", Scheme::kRleIdx},
+          {"STREAMVBYTE", Scheme::kStreamVByte},
+          {"MOD", Scheme::kMod},
+          {"LANE", Scheme::kLane},
+          {"LANES", Scheme::kLane},
+      });
   Scheme forced_kind = Scheme::kPlain;
   bool forced_known = false;
   if (forced_scheme != nullptr) {
@@ -9123,41 +5580,6 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
   // the selector evaluate compositions and price *capability*, not just raw
   // size.
   const AccessHint hint = sc.GetColumn(col_idx).Hint();
-  // Total-byte accounting for the footer inverted index (v13): the chunk
-  // build publishes a raw postings cell for every int64 column with 2..64
-  // distinct values (kMaxIdxDistinct, the >64 abort sets postings_big)
-  // unless the codec IS the inverted dictionary -- kPostings carries those
-  // posting lists compressed behind the exact count table, and the build
-  // skips the footer copy for its cells (the Inverted* footer APIs fall
-  // back to the scan kernels, which hit the closed forms on these cells).
-  // The cost model prices CHUNK bytes, so every candidate pays the footer
-  // cell its region would carry and kPostings pays none -- that delta is
-  // the scheme's reason to exist, and ignoring it would let the codec race
-  // double-count storage every d <= 64 int64 column pays today. The
-  // estimate mirrors the serializer (12 B cell header + 9 B per posting
-  // entry + the row-id container at its array-or-bitmap bound; the runs
-  // container can only be smaller, which errs in the index's favor).
-  // The charge applies on FILTER and AGGREGATE columns only: those are the
-  // workloads the footer index exists to serve (EQ/IN/range counts), so
-  // replacing the raw copy with the codec is a like-for-like trade there.
-  // On kUnknown/kSortKey/kPointLookup columns the index keeps serving under
-  // whichever codec won the byte race, and the codec race alone decides
-  // (the scheme stays out of their way).
-  const bool kNoInvIdx = env.no_inv_idx;
-  const bool inv_would_build =
-      (hint == AccessHint::kFilter || hint == AccessHint::kAggregate) &&
-      !kNoInvIdx && prof.is_i64 && !prof.postings_big &&
-      prof.postings.key_count >= 2 &&
-      prof.postings.key_count <= kMaxIdxDistinct;
-  uint64_t inv_bytes = 0;
-  if (inv_would_build) {
-    inv_bytes = 12;
-    for (size_t k = 0; k < prof.postings.key_count; ++k) {
-      const uint64_t arr =
-          2 + ((prof.postings.offsets[k + 1] - prof.postings.offsets[k]) * 2);
-      inv_bytes += 9 + std::min<uint64_t>(arr, 130);
-    }
-  }
   auto decode_cost = [](Scheme s) -> double {
     return SchemeDecodeCostInternal(s);
   };
@@ -9165,131 +5587,39 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
     switch (h) {
       case AccessHint::kFilter:
         // pushdown-capable: can answer range/count without full materialization
-        if (s == Scheme::kEliasFano || s == Scheme::kWavelet) {
+        if (s == Scheme::kEliasFano) {
           return 0.35;
         }
-        // kOpDict answers EQ/range counts as a code-window scan -- no
-        // dictionary evaluation, no pass table, no decode. Same bytes as
-        // kDict, so this multiplier alone decides their tie on filter
-        // columns.
+        // kOpDict answers EQ/range counts as a code-window scan.
         if (s == Scheme::kOpDict) {
           return 0.60;
         }
-        // kTileDict folds the predicate per tile through the ascending
-        // tile dictionary: wholly-inside tiles become one range set and
-        // wholly-outside tiles cost nothing (zero code reads), so a
-        // tile-locality column answers from the straddling tiles alone.
-        // Same window tier as kOpDict -- the pruning granularity is a tile
-        // (64 rows) rather than the whole region, which the locality gate
-        // (the encoder declines tiles over 64 distinct) keeps honest.
-        if (s == Scheme::kTileDict) {
-          return 0.60;
-        }
-        // kSortDict resolves ANY predicate to one sorted window by bracket
-        // bisect (the block firsts are an ascending bracket table): a window
-        // that misses or covers the region answers in O(log nb) with zero
-        // row reads, and a partial window falls to the caller's generic
-        // decode -- which bench_sortdict measures at PLAIN parity (the AVX2
-        // kernels), while the flat packers that own these columns pay their
-        // own decode first (PFOR ~1.4x PLAIN) or a bit-sliced walk
-        // (PBitS 60x PLAIN on wide domains). The discount is the
-        // kRleIdx indexed-fold tier: the window resolution is O(log nb)
-        // and the materialization never costs more than a decode.
-        if (s == Scheme::kSortDict) {
-          return 0.45;
-        }
-        // kPostings folds ANY predicate over the exact count table (EQ one
-        // bisect, ranges the passing lists) with zero row reads and zero
-        // bitstream reads -- the kHuffDict closed form without the entropy
-        // tier's decode price -- and a SELECTIVE predicate materializes its
-        // mask at O(matched) straight off the bitoffs jump table. Priced at
-        // the kSortDict/kRleIdx indexed-fold tier: the fold is O(log d +
-        // window) and the mask kernel declines past rc/8 matched rows (the
-        // measured crossover where the AVX2 decode kernels win).
-        if (s == Scheme::kPostings) {
-          return 0.45;
-        }
         // kRleDict folds the predicate per RUN once the dictionary pass
-        // table is built (O(runs) per query) -- worth a discount on filter
-        // columns, like kOpDict's window but weaker (pass table per query).
+        // table is built.
         if (s == Scheme::kRleDict) {
           return 0.70;
         }
         if (s == Scheme::kRleBp) {
           return 0.65;
         }
-        if (s == Scheme::kRle8) {
-          return 0.55;
-        }
         if (s == Scheme::kRleDelta) {
           return 0.60;
         }
-        // kRleIdx bisects the sorted run values into ONE window and emits it
-        // as a single range set, so out-of-window runs are never decoded --
-        // the strongest run-family pushdown, and the only one that is
-        // O(log runs + window) instead of O(runs).
         if (s == Scheme::kRleIdx) {
           return 0.45;
         }
-        // kOpRle folds the predicate per RUN as a code window over the
-        // sorted dict: two binary searches + O(runs), no pass table at all.
         if (s == Scheme::kOpRle) {
           return 0.55;
         }
-        // kHuffDict answers EQ as one binary search + one frequency read and
-        // ANY range as a closed-form histogram fold over the d symbols with
-        // zero bitstream reads: bench_huffdict measures the range fold at
-        // 8.1us vs 145-674us for the dict/run family (40-80x). The discount
-        // prices that fold at the kWavelet pushdown tier, discounted for
-        // EQ-heavy mixes where every dictionary scheme is already ~1us -- so
-        // it only wins when the entropy bitstream is also competitive in
-        // bytes (multi-modal skew), never on uniform columns.
-        if (s == Scheme::kHuffDict) {
-          return 0.16;
-        }
-        // kFreq answers EQ on the dominant value as a bitmap popcount,
-        // but range predicates still walk the full bitmap plus the
-        // exception pass flags -- weaker pushdown than OP-DICT's pure
-        // code-window scan, so a smaller discount.
         if (s == Scheme::kFreq) {
           return 0.75;
         }
-        // kTopk folds COUNT/SUM via a single nibble-stream histogram pass plus
-        // one pass over the nexc exception tail -- O(n + nexc), without full
-        // row materialization: the 2/3 head gate bounds the tail at a third of
-        // the block, and nibble reads touch 0.5 B/row. Priced at kOpDict's
-        // window tier (0.60), not kFreq's 0.75 and not kHuffDict's 0.16
-        // (whose histogram covers all rows with no tail).
         if (s == Scheme::kTopk) {
           return 0.60;
-        }
-        // WAH builds the selection mask by copying literal words verbatim
-        // and answering fills as range sets -- no value decode at all --
-        // and folds COUNT/SUM as popcounts over the same words. Strongest
-        // pushdown shape of the two-value family, but gated to exactly-2-
-        // distinct columns like kBitmap/kConst.
-        if (s == Scheme::kWah) {
-          return 0.55;
-        }
-        if (s == Scheme::kPBitS) {
-          return 0.50;
         }
         if (s == Scheme::kBp128) {
           return 0.65;
         }
-        // kFastPfor HAS the kBp128 bracket kernel (block min/max prune,
-        // stored sums, boundary decode), but on its own niche data the
-        // brackets rarely prune: a block carrying even one spike spans the
-        // full spike range, so most blocks of a spiky column are boundary
-        // blocks. bench_fastpfor measures the mask path at 1.2-6x the fused
-        // AVX2 generic decode there, so unlike kBp128 this scheme takes NO
-        // filter discount -- it competes on wire bytes alone. (A
-        // spike-free-block mixed column would prune like kBp128; the hint
-        // prices the niche shape.)
-        // kDeltaFastPfor (67) shares that bracket kernel AND its niche: the
-        // same delta-spike column keeps every spiked block's stored bracket
-        // wide, and its boundary decode adds a <= 127-step replay on top of
-        // FastPFOR's lane decode. No discount either.
         if (s == Scheme::kDeltaFastPfor) {
           return 1.00;
         }
@@ -9302,84 +5632,9 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
         if (s == Scheme::kPatas) {
           return 0.50;
         }
-        // kArith answers ANY range predicate as a closed-form index window
-        // (one SvSetRange + <= 65536 exception patches) and EQ as a single
-        // candidate index -- the strongest pushdown shape, but only on
-        // arithmetic-progression columns (narrow niche, see EncArithI64).
-        // Same discount tier as kFreq: strong but structure-bound.
-        if (s == Scheme::kArith) {
+        if (s == Scheme::kArith || s == Scheme::kLane || s == Scheme::kPla) {
           return 0.75;
         }
-        // kLane generalizes that closed form to one window PER LANE: an
-        // interleaved-ramp column answers a range predicate from O(nd)
-        // strided window sets + exception patches with no row decode, and
-        // folds to one contiguous range set whenever every lane's window
-        // covers its whole lane. Same family, same structure-bound caveat
-        // (only fires on interleaved equal-step grids) and the same tier
-        // as kArith/kPla -- the dense-partial decline (windows touching
-        // more than a quarter of the rows fall back to the AVX2 decode
-        // kernels) is priced like kSortDict's window decline.
-        if (s == Scheme::kLane) {
-          return 0.75;
-        }
-        // kPla generalizes that closed form to one window PER SEGMENT: a
-        // multi-rate column answers a range predicate from O(nseg) range
-        // sets + exception patches with no row decode. Same family, same
-        // structure-bound caveat (only fires on equal-step runs) and the
-        // same tier as kArith -- matching tiers keep the sawtooth pins
-        // (one wrap per row group) on kArith, whose single window does the
-        // same job for less, while genuine rate switches have no kArith
-        // candidate to lose to.
-        if (s == Scheme::kPla) {
-          return 0.75;
-        }
-        if (s == Scheme::kQpp) {
-          return 0.70;
-        }
-        // kInterp prunes whole blocks on the checkpoint brackets and
-        // answers fully-inside blocks without reading a bit, so a clustered
-        // monotone column answers a range predicate from the boundary
-        // blocks only. Weaker than kArith's closed form (boundary blocks
-        // still walk), stronger than a flat decode.
-        if (s == Scheme::kInterp) {
-          return 0.70;
-        }
-        // kSfor answers ANY range predicate from the directory alone: the
-        // brackets are disjoint and ascending, so the window's groups fold
-        // to ONE SvSetRange and the (at most two) straddling groups resolve
-        // by two in-group bisects -- O(log ng + log rows) unpacks, no scan.
-        // bench_sfor: the 5%-window range COUNT is the fastest of every
-        // scheme on every sorted shape measured (16.3-17.4us vs 24-30us for
-        // the sequential-decode double codecs and 17.7-19.0us for PLAIN).
-        // Structure-bound like kArith (fires only on monotone non-negative
-        // doubles), priced at the kOpDict/kTopk window tier.
-        if (s == Scheme::kSfor) {
-          return 0.60;
-        }
-        // kExpFor folds ANY range predicate over the magnitude-band brackets:
-        // whole runs collapse to one range set or zero reads, and only the
-        // straddling runs walk -- at w bits per row instead of 8B values.
-        // Priced at the kInterp tier (0.70), NOT kSfor/kTileDict's 0.60: the
-        // fold's run scan is linear and its straddle walk has no in-group
-        // bisect (rows are unordered), while kSfor bisects its boundary
-        // groups and kTileDict folds per tile -- and the tighter discount
-        // keeps PATAS's pinned oscillating-history shapes (its own
-        // block-bracket kernels, bench-calibrated) where they were.
-        if (s == Scheme::kExpFor) {
-          return 0.70;
-        }
-        // kSimple8b skips whole words on the selector-implied value range
-        // and folds zero-width words as range sets -- pruning granularity
-        // is a word (<= 240 rows), so whole-block bracket schemes beat it
-        // when they apply, but it beats a flat decode on mixed widths.
-        if (s == Scheme::kSimple8b) {
-          return 0.70;
-        }
-        if (s == Scheme::kDeltaPfor) {
-          return 0.55;
-        }
-        // kSparse evaluates a predicate over the nnz live rows only
-        // (O(nnz) mask build); unlisted rows share the match(0) verdict.
         if (s == Scheme::kSparse) {
           return 0.85;
         }
@@ -9389,181 +5644,50 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
             s == Scheme::kPlain || s == Scheme::kAlp) {
           return 0.80;
         }
-        if (s == Scheme::kXorFor || s == Scheme::kDeltaFp) {
+        if (s == Scheme::kDeltaFp) {
           return 1.20;
         }
-        // Run-structured SUM folds as sum(dict[c] * len) over runs.
-        if (s == Scheme::kRleDict || s == Scheme::kOpRle) {
+        if (s == Scheme::kRleDict || s == Scheme::kOpRle ||
+            s == Scheme::kRleBp || s == Scheme::kRleDelta) {
           return 0.90;
         }
-        if (s == Scheme::kRleBp) {
-          return 0.90;
-        }
-        if (s == Scheme::kRle8) {
-          return 0.85;
-        }
-        if (s == Scheme::kRleDelta) {
-          return 0.90;
-        }
-        // A filtered SUM over a sorted run column folds sum(v*len) over the
-        // predicate's run window only; an unpredicated SUM folds all runs.
-        // Both are O(runs in window) / O(runs) with no row materialized, so
-        // this sits with kRleDict/kOpRle rather than the closed-form tier
-        // (kArith/kPla/WAH) that skips the walk entirely.
         if (s == Scheme::kRleIdx) {
           return 0.80;
         }
-        if (s == Scheme::kChimp128) {
-          return 0.40;
-        }
-        if (s == Scheme::kAlpRdTans) {
+        if (s == Scheme::kChimp128 || s == Scheme::kAlpRdTans) {
           return 0.40;
         }
         if (s == Scheme::kPatas) {
           return 0.50;
         }
-        if (s == Scheme::kPBitS) {
+        if (s == Scheme::kBp128 || s == Scheme::kDeltaFastPfor) {
           return 0.85;
         }
-        if (s == Scheme::kBp128) {
-          return 0.85;
-        }
-        // kFastPfor stores kBp128's exact per-block sum word, so a
-        // fully-selected block folds without reading a lane. bench_fastpfor
-        // measures the unpredicated SUM at PLAIN's fused-AVX2 tier (10.2us
-        // vs PLAIN 9.2 / kBp128 4.5 / kPfor 55) -- the metadata works, the
-        // per-block parse on top costs what kBp128's fixed stride doesn't.
         if (s == Scheme::kFastPfor) {
           return 0.80;
         }
-        // kDeltaFastPfor stores the same per-block sum word (over its true
-        // values, brackets included), so a fully-selected block folds
-        // without replaying its delta chain. bench_deltafastpfor measures
-        // the unpredicated SUM at 14.8us against PLAIN's 8.5 -- the zero
-        // reads work, the wider 51B/block metadata walk on top of the
-        // query costs what FastPFOR's 35B walk doesn't -- so a step less
-        // generous than kFastPfor's 0.80: kBp128/kPBitS's 0.85.
-        if (s == Scheme::kDeltaFastPfor) {
-          return 0.85;
-        }
-        // kArith folds an unpredicated SUM in closed form (n*a + d*n(n-1)/2
-        // minus exception patches) -- aggregate columns running it pay
-        // O(nexc), not O(n).
-        if (s == Scheme::kArith) {
+        if (s == Scheme::kArith || s == Scheme::kLane || s == Scheme::kPla) {
           return 0.80;
         }
-        // kLane folds it as the sum of K closed-form lane sums
-        // (cnt*base + step*cnt(cnt-1)/2 per lane) minus exception patches
-        // -- O(nd + nexc), the kArith closed-form tier.
-        if (s == Scheme::kLane) {
-          return 0.80;
-        }
-        // kPla folds it per segment: sum_j len*first + d*len*(len-1)/2 minus
-        // exception patches -- O(nseg + nexc), same closed-form tier.
-        if (s == Scheme::kPla) {
-          return 0.80;
-        }
-        // kHuffDict folds an unpredicated SUM as sum(dict[s]*freq[s]) over
-        // the d symbols -- the closed-form tier, but structure-free (any row
-        // order, d <= 1024) and with zero bitstream reads, so it prices with
-        // the strongest metadata-grade discounts (kOpDict's 0.60 tier).
-        if (s == Scheme::kHuffDict) {
-          return 0.60;
-        }
-        // kTopk folds an unpredicated SUM as sum(hot[c]*freq[c]) over the
-        // 15 hot entries plus one inner pass over the nexc tail -- the same
-        // closed-form tier, priced with kHuffDict (the tail is the only
-        // walk and the head gate keeps it short).
         if (s == Scheme::kTopk) {
           return 0.60;
         }
-        // kSortDict folds an unpredicated SUM as the psum table's LAST word
-        // -- one load, zero reads of value bytes, the strongest closed-form
-        // shape in the file (the rank bijection makes the row-order sum
-        // equal the sorted sum). Same tier as kHuffDict/kTopk.
-        if (s == Scheme::kSortDict) {
-          return 0.60;
-        }
-        // kPostings folds SUM (predicated or not) as sum(dict[c]*count[c])
-        // over the lists the predicate passes -- the kHuffDict histogram
-        // fold with the count table in place of the frequency table: O(d)
-        // reads of two small tables, zero row bytes, any row order.
-        if (s == Scheme::kPostings) {
-          return 0.60;
-        }
-        // WAH folds an unpredicated SUM in closed form too: one popcount
-        // walk gives the true/false row split, SUM = tv*ones + fv*(n-ones).
-        if (s == Scheme::kWah) {
-          return 0.80;
-        }
-        if (s == Scheme::kQpp) {
-          return 0.80;
-        }
-        // kSparse sums only the nnz live values (unlisted rows contribute
-        // 0) -- on a mostly-null column the SUM is O(nnz), not O(n).
         if (s == Scheme::kSparse) {
           return 0.70;
         }
-        if (s == Scheme::kDeltaPfor) {
-          return 0.40;
-        }
-        // kAnsFor sums through the serial rANS chain (no closed form);
-        // same penalty tier as the other cumulative codecs.
-        if (s == Scheme::kAnsFor) {
-          return 1.20;
-        }
         return 1.0;
       case AccessHint::kPointLookup:
-        // kStreamVByte is the one O(1) probe in the packable-width tier: the
-        // payload offset is one control-byte load plus three width adds, so a
-        // probe never replays from the region head. Priced with the other
-        // genuinely indexed probes rather than the 1.0 default, but above
-        // kForBp's implicit 1.0 because each probe still assembles a
-        // variable-width little-endian word instead of a fixed one.
         if (s == Scheme::kStreamVByte) {
           return 0.85;
         }
-        // kSimple8b has no random-access directory: a probe replays words
-        // from the region head, the same O(param) walk as the run family.
-        if (s == Scheme::kSimple8b) {
-          return 1.50;
-        }
-        if (s == Scheme::kRle) {
+        if (s == Scheme::kRle || s == Scheme::kRleDict || s == Scheme::kOpRle) {
           return 1.50;  // poor random access
-        }
-        if (s == Scheme::kRle8) {
-          return 1.20;
         }
         if (s == Scheme::kRleDelta) {
           return 1.35;
         }
-        if (s == Scheme::kRleDict) {
-          return 1.50;
-        }
-        if (s == Scheme::kOpRle) {
-          return 1.50;
-        }
-        if (s == Scheme::kRleX) {
-          return 1.50;
-        }
-        // The restart table is the one random-access directory in the run
-        // family: a probe is a binary search over nidx entries plus a <= 15-run
-        // walk, i.e. O(1) in the row count where every arm above is O(runs).
-        // Priced next to the other indexed probes (kDeltaPfor 0.90 / kBp128
-        // 1.10); the parse is O(nidx), not O(1) in the strict sense, hence
-        // slightly above kDeltaPfor's block bracket.
         if (s == Scheme::kRleIdx) {
           return 0.95;
-        }
-        // kAnsFor jumps to a 64-row checkpoint then walks the rANS chain
-        // byte-at-a-time -- bounded but still serial.
-        if (s == Scheme::kAnsFor) {
-          return 1.30;
-        }
-        // kHuffDict jumps to a 64-row checkpoint then replays at most 63
-        // canonical codes; same bounded-serial tier as kAnsFor.
-        if (s == Scheme::kHuffDict) {
-          return 1.30;
         }
         if (s == Scheme::kBp128) {
           return 1.10;
@@ -9577,81 +5701,21 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
         if (s == Scheme::kPatas) {
           return 1.30;
         }
-        // kPBitS parses the whole region once (popcount validation +
-        // exception-order audit) before bisecting, so a point probe pays the
-        // full-region parse cost that indexed schemes (kRleIdx, kBp128)
-        // avoid.  Price at kSimple8b's 1.50 tier.
-        if (s == Scheme::kPBitS) {
-          return 1.50;
-        }
-        // kInterp replays a <= 128-node block tree per point probe.
-        if (s == Scheme::kInterp) {
-          return 1.30;
-        }
-        // kSortDict extracts one rank then replays at most 63 gaps from the
-        // block's first -- the kAnsFor/kHuffDict bounded-serial tier.
-        if (s == Scheme::kSortDict) {
-          return 1.30;
-        }
-        // kSfor bisects the row_start table (O(log ng)) and unpacks one
-        // width; the parse is O(ng) like kRleIdx's restart walk, so it
-        // prices a hair above kRleIdx's indexed-probe tier.
-        if (s == Scheme::kSfor) {
-          return 1.05;
-        }
-        // kPostings has NO table shortcut from row to list (the lists
-        // interleave in row space): a probe sorts the d candidates by first
-        // posting and walks their postings -- poor random access, the run
-        // family's tier.
-        if (s == Scheme::kPostings) {
-          return 1.50;
-        }
-        // kExpFor: the identical directory bisect + one unpack.
-        if (s == Scheme::kExpFor) {
-          return 1.05;
-        }
-        // kLane: one lane model eval (a load + a multiply-add) plus a
-        // <= 16-word bitmap popcount for the exception rank -- pure
-        // arithmetic, no replay, so it prices with the indexed-probe tier
-        // (the popcount walk is the parse, and it is bounded by the u16
-        // exception cap's bitmap, not by n).
         if (s == Scheme::kLane) {
           return 1.05;
         }
-        // kFastPfor has NO row -> payload shortcut: the lanes start after
-        // every prior block's variable-length payload, so a probe re-walks
-        // the whole per-block metadata (<= 8 x 35B header reads + bitmap
-        // popcounts) before its one lane extraction. bench_fastpfor measures
-        // the probe sweep at ~12x PLAIN -- worse than simple-8b's word
-        // replay (1.50), better than the serial chains (kAlpRdTans 6.00).
         if (s == Scheme::kFastPfor) {
           return 2.20;
         }
-        // kDeltaFastPfor pays the same metadata re-walk PLUS one batched
-        // lane unpack and a <= 127-step replay (the delta chain).
-        // bench_deltafastpfor measures the probe sweep at ~24x PLAIN
-        // (FastPFOR ~12x at 2.20): the walk dominates, the unpack+replay
-        // roughly doubles it. Below the serial-chain tier (kAlpRdTans
-        // 6.00) -- the replay is bounded, not a full-chain re-derive.
         if (s == Scheme::kDeltaFastPfor) {
           return 3.00;
         }
-        if (s == Scheme::kDeltaPfor) {
-          return 0.90;
-        }
         return 1.0;
       case AccessHint::kSortKey:
-        if (s == Scheme::kEliasFano || s == Scheme::kDeltaFor ||
-            s == Scheme::kDeltaBitweave || s == Scheme::kDdRice ||
-            s == Scheme::kDeltaVarint || s == Scheme::kInterp ||
-            s == Scheme::kQpp || s == Scheme::kDeltaPfor ||
-            s == Scheme::kRleBp || s == Scheme::kRle8 ||
+        if (s == Scheme::kEliasFano || s == Scheme::kRleBp ||
             s == Scheme::kRleDelta) {
           return 0.70;
         }
-        // kRleIdx additionally gives the sort key an O(log runs) lower bound
-        // (the other run schemes walk every run), so it earns the strongest
-        // sort-key tier.
         if (s == Scheme::kRleIdx) {
           return 0.55;
         }
@@ -9664,16 +5728,7 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
         return 1.0;
     }
   };
-  // The footer cell is RAW STORAGE: it is charged at tier 1.0 (one added
-  // term, NOT multiplied by the codec's decode tier) so the charge shifts
-  // every non-postings candidate by the same constant and the relative
-  // order the byte race established is preserved exactly. prune_charged
-  // tracks whether prune_cost currently carries the charge, so the byte
-  // budgets below can strip it back out (a postings incumbent carries none,
-  // and subtracting it there would over-prune candidates that could still
-  // win).
-  double best_cost =
-      static_cast<double>(best.buf.size()) + static_cast<double>(inv_bytes);
+  double best_cost = static_cast<double>(best.buf.size());
   EncodedCol plain_cand = best;
   const bool budgeted = (forced_scheme == nullptr);
   double prune_cost = best_cost;
@@ -9686,17 +5741,7 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
     if (!(m > 0.0)) {
       return kNoEncodeBudget;
     }
-    // The prune cost carries the +inv_bytes storage charge whenever the
-    // incumbent is a non-postings scheme; whether the CHALLENGER pays the
-    // same charge is a property of the challenger's scheme, so the budget
-    // strips the challenger's own charge term: a kPostings challenger
-    // compares wire x tier against the full prune cost, every other
-    // challenger compares wire x tier + charge against it. Region budgets
-    // are compared against WIRE bytes either way.
-    const double limit =
-        (prune_cost -
-         (s == Scheme::kPostings ? 0.0 : static_cast<double>(inv_bytes))) /
-        m;
+    const double limit = prune_cost / m;
     if (limit <= 0.0) {
       return 0;
     }
@@ -9713,16 +5758,11 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
     if (cand.buf.empty()) {
       return;
     }
-    // Copy, not move: the cost evaluation below still needs cand's bytes, and
-    // this path only runs under TINYLAMB_FORCE_SCHEME.
     if (!budgeted) {
       candidates.push_back(cand);
     }
     if (cand.scheme == Scheme::kAlp) {
       alp_size = cand.buf.size();
-    }
-    if (cand.scheme == Scheme::kWaveletR) {
-      return;
     }
     // ALPRDTANS enters the cost race only when it beats BOTH the PLAIN
     // baseline and plain ALP; at an equal or larger size ALP's cheaper
@@ -9732,11 +5772,8 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
          (alp_size != SIZE_MAX && cand.buf.size() >= alp_size))) {
       return;
     }
-    const double charged =
-        cand.scheme == Scheme::kPostings ? 0.0 : static_cast<double>(inv_bytes);
-    const double c = (static_cast<double>(cand.buf.size()) *
-                      decode_cost(cand.scheme) * hint_mult(hint, cand.scheme)) +
-                     charged;
+    const double c = static_cast<double>(cand.buf.size()) *
+                     decode_cost(cand.scheme) * hint_mult(hint, cand.scheme);
     if (c < best_cost) {
       if (!prune_is_running_best || c <= prune_cost) {
         prune_cost = c;
@@ -9789,11 +5826,6 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
           direct = EncBitmap(vals);
         }
         break;
-      case Scheme::kWah:
-        if (distinct_hint == 2 && vals.size() > 1) {
-          direct = EncWahI64(vals);
-        }
-        break;
       case Scheme::kRle:
         direct = EncRleI64(vals);
         break;
@@ -9810,11 +5842,6 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
           direct = EncDeltaFp(vals);
         }
         break;
-      case Scheme::kXorFor:
-        if (vals.size() > 1) {
-          direct = EncXorF64(ubits);
-        }
-        break;
       case Scheme::kBitWeave:
         if (!is_double) {
           direct = EncBitWeaveI64(vals);
@@ -9825,96 +5852,19 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
           direct = EncEliasFanoI64(vals);
         }
         break;
-      case Scheme::kWavelet:
-        if (!is_double && vals.size() > 1) {
-          direct = EncWaveletI64(vals);
-        }
-        break;
-      case Scheme::kDeltaFor:
-        if (!is_double && vals.size() > 1) {
-          direct = EncDeltaForI64(vals);
-        }
-        break;
-      case Scheme::kDeltaBitweave:
-        if (!is_double && vals.size() > 1) {
-          direct = EncDeltaBitweaveI64(vals);
-        }
-        break;
-      case Scheme::kDeltaSimd:
-        if (!is_double && vals.size() > 1) {
-          direct = EncDeltaSimdI64(vals);
-        }
-        break;
-      case Scheme::kS4:
-        if (!is_double && vals.size() > 1) {
-          direct = EncS4I64(vals);
-        }
-        break;
-      case Scheme::kByteSlice:
-        if (!is_double) {
-          direct = EncByteSliceI64(vals);
-        }
-        break;
-      case Scheme::kGorilla:
-        if (is_double && vals.size() > 1) {
-          direct = EncGorillaF64(ubits);
-        }
-        break;
-      case Scheme::kSfor:
-        // Same gate as the adaptive candidate above: monotone non-negative
-        // bitcast cells, no nulls (raw 0 would fake monotonicity).
-        if (is_double && !prof.has_null && vals.size() > 1 && prof.mono &&
-            prof.emin >= 0) {
-          direct = EncSforF64(ubits);
-        }
-        break;
-      case Scheme::kExpFor:
-        // Finite cells only (NaN/Inf decline); the null gate is the family
-        // convention -- a raw-0 null cell would silently join the +0.0 band.
-        if (is_double && !prof.has_null && vals.size() > 1) {
-          direct = EncExpForF64(ubits);
-        }
-        break;
-      case Scheme::kSortDict:
-        // int64 only; the mostly-distinct gate is the encoder's own.
-        if (!is_double && vals.size() > 1) {
-          direct = EncSortDictI64(vals);
-        }
-        break;
       case Scheme::kPfor:
         if (!is_double && vals.size() > 1) {
           direct = EncPforI64(vals);
         }
         break;
       case Scheme::kFastPfor:
-        // n == 1 encodes fine (a single w == 0 block), so unlike the
-        // neighbors the gate is only emptiness -- the trial-list force path
-        // accepts one-row cells and this direct path must agree.
         if (!is_double && !vals.empty()) {
           direct = EncFastPforI64(vals);
         }
         break;
       case Scheme::kDeltaFastPfor:
-        // Same gate as kFastPfor's: n == 1 encodes fine (a single block
-        // with no deltas at all), so the gate is only emptiness and the
-        // trial-list force path must agree.
         if (!is_double && !vals.empty()) {
           direct = EncDeltaFastPforI64(vals);
-        }
-        break;
-      case Scheme::kDdRice:
-        if (!is_double && vals.size() > 1) {
-          direct = EncDdRiceI64(vals);
-        }
-        break;
-      case Scheme::kChimp:
-        if (is_double && vals.size() > 1) {
-          direct = EncChimpF64(ubits);
-        }
-        break;
-      case Scheme::kDeltaVarint:
-        if (!is_double && vals.size() > 1) {
-          direct = EncDeltaVarintI64(vals);
         }
         break;
       case Scheme::kAlp:
@@ -9942,16 +5892,6 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
           direct = EncTopKI64(vals);
         }
         break;
-      case Scheme::kTileDict:
-        // int64 only; the encoder declines single-tile regions and tiles
-        // over the 64-entry pass-mask bound itself.
-        if (!is_double && vals.size() > 1) {
-          direct = EncTileDictI64(vals);
-        }
-        break;
-      case Scheme::kRleX:
-        direct = EncRleXI64(vals);
-        break;
       case Scheme::kDictX:
         if (distinct_hint <= 1024) {
           direct = EncDictXI64(vals);
@@ -9968,39 +5908,18 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
         }
         break;
       case Scheme::kMod:
-        // int64 only; n >= 8, non-negative, wrapped-model gates are the
-        // encoder's own.
         if (!is_double && vals.size() > 1) {
           direct = EncModI64(vals);
         }
         break;
       case Scheme::kLane:
-        // int64 only; n >= 16, nd <= n/4, majority-on-model gates are the
-        // encoder's own.
         if (!is_double && vals.size() > 1) {
           direct = EncLaneI64(vals);
-        }
-        break;
-      case Scheme::kPostings:
-        // int64 only; the structural gates (4 <= d <= 64, d <= n/8) are the
-        // encoder's own and stay under force.
-        if (!is_double && vals.size() > 1) {
-          direct = EncPostingsI64(vals, kNoEncodeBudget, distinct_hint);
-        }
-        break;
-      case Scheme::kQpp:
-        if (!is_double && vals.size() > 2) {
-          direct = EncQppI64(vals);
         }
         break;
       case Scheme::kSparse:
         if (prof.has_null) {
           direct = EncSparseI64(vals, prof.null_bmp);
-        }
-        break;
-      case Scheme::kAnsFor:
-        if (!is_double && vals.size() > 1) {
-          direct = EncAnsForI64(vals);
         }
         break;
       case Scheme::kOpDict:
@@ -10013,31 +5932,6 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
           direct = EncOpRleI64(vals);
         }
         break;
-      case Scheme::kXorForC:
-        if (vals.size() > 1) {
-          direct = EncXorForCF64(ubits);
-        }
-        break;
-      case Scheme::kGorillaC:
-        if (is_double && vals.size() > 1) {
-          direct = EncGorillaCF64(ubits);
-        }
-        break;
-      case Scheme::kChimpC:
-        if (is_double && vals.size() > 1) {
-          direct = EncChimpCF64(ubits);
-        }
-        break;
-      case Scheme::kPBitS:
-        if (!is_double && !vals.empty()) {
-          direct = EncPBitSI64(vals);
-        }
-        break;
-      case Scheme::kSimple8b:
-        if (!is_double && !vals.empty()) {
-          direct = EncSimple8bI64(vals);
-        }
-        break;
       case Scheme::kRleIdx:
         if (!is_double && !vals.empty()) {
           direct = EncRleIdxI64(vals);
@@ -10048,44 +5942,9 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
           direct = EncStreamVByteI64(vals);
         }
         break;
-      case Scheme::kHuffDict:
-        if (!is_double && vals.size() > 1) {
-          direct = EncHuffDictI64(vals);
-        }
-        break;
-      case Scheme::kSimdFor:
-        if (!is_double && vals.size() > 1) {
-          direct = EncSimdForI64(vals);
-        }
-        break;
-      case Scheme::kD2Pfor:
-        if (!is_double && vals.size() > 1) {
-          direct = EncD2PforI64(vals);
-        }
-        break;
-      case Scheme::kInterp:
-        if (!is_double && prof.mono && vals.size() > 1) {
-          direct = EncInterpI64(vals);
-        }
-        break;
-      case Scheme::kDeltaPfor:
-        if (!is_double && prof.mono && vals.size() > 1) {
-          direct = EncDeltaPForI64(vals);
-        }
-        break;
-      case Scheme::kWaveletR:
-        if (!is_double && vals.size() > 1) {
-          direct = EncWaveletRI64(vals);
-        }
-        break;
       case Scheme::kBp128:
         if (!is_double && !vals.empty()) {
           direct = EncBp128I64(vals);
-        }
-        break;
-      case Scheme::kRle8:
-        if (!is_double && !vals.empty()) {
-          direct = EncRle8I64(vals);
         }
         break;
       case Scheme::kRleDelta:
@@ -10112,7 +5971,9 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
       case Scheme::kFrontCode:
       case Scheme::kTemplate:
       case Scheme::kDStream:
-        break;  // varchar-only schemes: the numeric force path never sees them
+        // Varchar-only forced schemes may stay set while compacting a mixed
+        // table with numeric columns; keep the adaptive choice silently.
+        return best;
     }
     if (!direct.buf.empty()) {
       return direct;
@@ -10122,10 +5983,9 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
   if (!kNoNewSchemes && !is_double && vals.size() > 1) {
     bitweave_cand = EncBitWeaveI64(vals);
     if (budgeted && !bitweave_cand.buf.empty()) {
-      const double c = (static_cast<double>(bitweave_cand.buf.size()) *
-                        decode_cost(Scheme::kBitWeave) *
-                        hint_mult(hint, Scheme::kBitWeave)) +
-                       static_cast<double>(inv_bytes);
+      const double c = static_cast<double>(bitweave_cand.buf.size()) *
+                       decode_cost(Scheme::kBitWeave) *
+                       hint_mult(hint, Scheme::kBitWeave);
       if (c < prune_cost) {
         prune_cost = c;
         prune_is_running_best = false;
@@ -10139,211 +5999,64 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
   if (distinct_hint == 2) {
     consider(EncBitmap(vals, budget_for(Scheme::kBitmap)));
   }
-  // Word-Aligned Hybrid: the run-compressed member of the two-value family.
-  // The size comparison against kBitmap/kRle/kDict decides; the fill words
-  // win once spans cluster (63 rows per 8B vs 12B per kRle run).
-  if (distinct_hint == 2 && !kNoNewSchemes && vals.size() > 1) {
-    consider(EncWahI64(vals, budget_for(Scheme::kWah)));
-  }
   consider(EncRleI64(vals, budget_for(Scheme::kRle)));
   if (!kNoNewSchemes && vals.size() > 1) {
     consider(EncRleBpI64(vals, budget_for(Scheme::kRleBp), distinct_hint));
   }
-  // Monotone run-length with a 16-run restart index. The encoder's own
-  // non-decreasing gate rejects the rest, so this costs one comparison per row
-  // on non-monotone columns; where it applies it trades 8 + runs/4 bytes over
-  // kRleBp for the run family's only O(log) lower bound, O(1) row -> run
-  // probe, and O(log + window) range COUNT/SUM. The cost model above decides
-  // (see the kSortKey / kPointLookup / kFilter multipliers).
   if (!kNoNewSchemes && !is_double && vals.size() > 1) {
     consider(EncRleIdxI64(vals, budget_for(Scheme::kRleIdx)));
   }
-  // Byte-aligned variable-byte. Only int64 (a bitcast double never lands in
-  // four bytes, so the encoder would always bail) and never wider than 4
-  // bytes per value. It has no ordering or run structure, so the cost model
-  // settles the race purely on bytes x decode tier: it wins over
-  // kForBp/kBitWeave exactly when the per-value widths are mixed, and loses
-  // by the quarter-byte control overhead when they are uniform.
   if (!kNoNewSchemes && !is_double && !vals.empty()) {
     consider(EncStreamVByteI64(vals, budget_for(Scheme::kStreamVByte)));
   }
-  const bool force_rle8 =
-      forced_scheme != nullptr && std::strcmp(forced_scheme, "RLE8") == 0;
-  if (!kNoNewSchemes && !is_double && !vals.empty()) {
-    // Encode once and let the applicability probe judge that encoding: the
-    // predicate used to re-run the full encoder and the caller then ran it a
-    // second time, so every row group paid for RLE8 twice.
-    EncodedCol rle8 = EncRle8I64(vals, budget_for(Scheme::kRle8));
-    if (force_rle8 || (vals.size() > 1 && Rle8AdaptiveApplicable(vals, rle8))) {
-      consider(std::move(rle8));
-    }
-  }
-  const bool force_rle_delta =
-      forced_scheme != nullptr && std::strcmp(forced_scheme, "RLEDELTA") == 0;
+  const bool force_rle_delta = forced_scheme != nullptr &&
+                               (std::strcmp(forced_scheme, "RLEDELTA") == 0 ||
+                                std::strcmp(forced_scheme, "RLE_DELTA") == 0);
   if (!kNoNewSchemes && !is_double && !vals.empty()) {
     EncodedCol rle_delta = EncRleDeltaI64(vals, budget_for(Scheme::kRleDelta));
     if (force_rle_delta || RleDeltaAdaptiveApplicable(vals, rle_delta)) {
       consider(std::move(rle_delta));
     }
   }
-  // Run-length over dictionary codes: kRle's O(runs) query shape at 5-6B per
-  // run instead of 12B. The size comparison alone decides between the three
-  // run/dict-family candidates; gates mirror EncDictI64 (u16 code space,
-  // adaptive cap 1024 distinct).
   if (!kNoNewSchemes && distinct_hint <= 1024) {
     consider(EncRleDictI64(vals, budget_for(Scheme::kRleDict), distinct_hint));
-  }
-  // Cascaded RLE (BtrBlocks recursive compression): values and run lengths
-  // are each inner-encoded (values -> DICT, counts -> FOR-BA/RLE), so it can
-  // undercut both kRle and kRleDict when the substreams compress further.
-  if (!kNoNewSchemes) {
-    consider(EncRleXI64(vals, budget_for(Scheme::kRleX)));
   }
   if (distinct_hint <= 1024) {
     consider(EncDictI64(vals, budget_for(Scheme::kDict), distinct_hint));
   }
-  // Cascaded dictionary: the code stream itself is an inner region (RLE on
-  // clustered codes, FOR-BA on dense low codes, ...). Same distinct gate as
-  // kDict -- the encoder itself caps at u16 codes.
   if (!kNoNewSchemes && distinct_hint <= 1024) {
     consider(EncDictXI64(vals, budget_for(Scheme::kDictX), distinct_hint));
   }
-  // Frequency encoding: dominant value + exception bitmap + inner-encoded
-  // exceptions. Fills the gap between kBitmap (exactly 2 distinct) and
-  // kDict on skewed columns; EQ COUNT on the dominant value is a popcount.
   if (!kNoNewSchemes && vals.size() > 1) {
     consider(EncFreqI64(vals, budget_for(Scheme::kFreq)));
   }
-  // Top-K frequency: kFreq generalized to the 15 most frequent values with
-  // an exact inline count table. High-cardinality skewed columns where every
-  // d-entry dictionary pays more overhead than the column (d >= ~100) but
-  // the zipf head still covers most rows at 4 bits each; predicates fold
-  // over the hot window in closed form. int64 only.
   if (!kNoNewSchemes && !is_double && vals.size() > 1) {
     consider(EncTopKI64(vals, budget_for(Scheme::kTopk)));
   }
-  // Block-local dictionary: kDict re-scoped to 64-row tiles, for columns
-  // whose GLOBAL cardinality is far beyond any dictionary's reach but whose
-  // values repeat WITHIN a tile (rows grouped by the entity the values
-  // name). Predicates fold per tile through the ascending tile dictionary
-  // -- wholly-inside/outside tiles answer from the bracket alone. int64
-  // only; the encoder declines tiles over 64 distinct (the single-u64
-  // pass-mask bound) and single-tile regions (kDict's niche).
-  if (!kNoNewSchemes && !is_double && vals.size() > 1) {
-    consider(EncTileDictI64(vals, budget_for(Scheme::kTileDict)));
-  }
-  // Sorted-view permutation (scheme 61): the dictionary family pushed past
-  // its code cap. Columns where MOST values are unique have no dictionary
-  // home (kDict/kOpDict cap at 1024 codes, kTileDict at 64 per tile) and
-  // every predicate costs a full decode on the flat packers that store them
-  // today; SORT-DICT re-sorts the row group and answers predicates from the
-  // ascending block brackets, with the wrapped prefix-sum table folding an
-  // unpredicated SUM in one load. The mostly-distinct gate (inside the
-  // encoder) keeps the dictionary family's niche -- below half-unique the
-  // dict stores the same rows smaller -- and the byte race against
-  // PBitS/BitWeave decides the rest (uniform columns pay the ~10-bit rank
-  // tax; outlier-inflated columns SAVE, because per-block widths absorb the
-  // rows that inflate a flat packer's global width). int64 only.
-  if (!kNoNewSchemes && !is_double && vals.size() > 1) {
-    consider(
-        EncSortDictI64(vals, budget_for(Scheme::kSortDict), distinct_hint));
-  }
-  // Inverted dictionary (scheme 63): the dictionary TRANSPOSED -- each
-  // distinct value owns a Rice-coded posting list of its row ids behind an
-  // exact count table. ANY predicate's COUNT and SUM fold in closed form
-  // over the lists it passes (O(log d) for EQ, zero bitstream reads), a
-  // selective predicate materializes its mask at O(matched), and random
-  // access walks the count table without touching a bit. The encoder's
-  // economic gate (coded postings must beat the kDict layout) keeps the
-  // uniform low-cardinality dictionary niche theirs -- postings earn their
-  // bytes only where per-list Rice is narrower than the flat log2(d) code
-  // width (skewed mid-cardinality columns). int64 only.
-  if (!kNoNewSchemes && !is_double && vals.size() > 1) {
-    consider(
-        EncPostingsI64(vals, budget_for(Scheme::kPostings), distinct_hint));
-  }
-  // Exact arithmetic progression: a + i*d with a u16-capped exception list.
-  // Fixed-rate clocks / sequence columns / ramps with rare outliers; range
-  // predicates fold to a closed-form index window and SUM to a closed form.
-  // int64 only -- a bitcast double column has no meaningful step d.
   if (!kNoNewSchemes && !is_double && vals.size() > 1) {
     consider(EncArithI64(vals, budget_for(Scheme::kArith)));
   }
-  // Piecewise-linear exact model: kArith generalized to nseg variable-length
-  // lines. Columns made of several long equal-step runs with different steps
-  // (rate switches, plateau+ramp mixes, sawtooth clocks) that kArith rejects
-  // at its majority-off-line gate; predicates fold to one closed-form window
-  // per segment and SUM to the sum of segment closed forms. int64 only.
   if (!kNoNewSchemes && !is_double && vals.size() > 1) {
     consider(EncPlaI64(vals, budget_for(Scheme::kPla)));
   }
-  // Modular affine exact model: kArith generalized over Z/mZ. Columns that
-  // WRAP -- i % N round-robin keys, (c*i) mod N fillers, clock fields --
-  // where kArith pays one exception per wrap and kPla splits into per-wrap
-  // segments. The encoder's wrap gate keeps wrap-free windows (kArith's
-  // exact niche) out. int64 only.
   if (!kNoNewSchemes && !is_double && vals.size() > 1) {
     consider(EncModI64(vals, budget_for(Scheme::kMod)));
   }
-  // K interleaved arithmetic lanes: kArith generalized to K interleaved
-  // lines. Sharded sequences / round-robin multi-stream sensors sampled in
-  // rotation produce exactly this column; kArith/kPla need the ramp
-  // contiguous in row order and kMod needs one global modulus, so nothing
-  // else owns the shape. Predicates fold to one closed-form window per lane
-  // and SUM to the sum of lane closed forms. int64 only.
   if (!kNoNewSchemes && !is_double && vals.size() > 1) {
     consider(EncLaneI64(vals, budget_for(Scheme::kLane)));
   }
-  const bool force_qpp =
-      forced_scheme != nullptr && std::strcmp(forced_scheme, "QPP") == 0;
-  if (!kNoNewSchemes && !is_double && vals.size() > 2 &&
-      (force_qpp || QppAdaptiveApplicable(vals))) {
-    consider(EncQppI64(vals, budget_for(Scheme::kQpp)));
-  }
-  // Sparse null-majority: only non-null rows are stored (position list +
-  // dense inner values). The size comparison gates it to columns where
-  // nulls are frequent enough that dropping their payload slots pays.
   if (!kNoNewSchemes && prof.has_null) {
     consider(EncSparseI64(vals, prof.null_bmp, budget_for(Scheme::kSparse)));
   }
-  // Entropy-coded FOR offsets (rANS over the offset byte stream): the only
-  // candidate that prices each byte at its marginal frequency. Wins on
-  // skewed offsets where the fixed bpv slot wastes high-order bytes.
-  if (!kNoNewSchemes && !is_double && vals.size() > 1) {
-    consider(EncAnsForI64(vals, budget_for(Scheme::kAnsFor)));
-  }
-  // Order-preserving dictionary: byte-identical to kDict (strict '<' keeps
-  // kDict on the tie) but priced by the cost model below: a filter-target
-  // column rewards the code-window capability and OPDICT wins the tie there.
-  // int64 only: the order it preserves is the raw integer order, which a
-  // bitcast double column does not map to.
   if (!kNoNewSchemes && !is_double && distinct_hint <= 1024) {
     consider(EncOpDictI64(vals, budget_for(Scheme::kOpDict), distinct_hint));
   }
-  // Order-preserving run x dictionary: kRleDict's byte size with a sorted
-  // dict, so range predicates fold to a code window instead of a pass
-  // table. Wins on sorted/low-cardinality filter columns.
   if (!kNoNewSchemes && !is_double && distinct_hint <= 1024) {
     consider(EncOpRleI64(vals, budget_for(Scheme::kOpRle), distinct_hint));
-  }
-  // Entropy-coded order-preserving dictionary (kHuffDict): the per-symbol
-  // frequency table makes every predicate's COUNT/SUM a closed form over the
-  // d symbols, and the Huffman bitstream beats the fixed rank width on
-  // multi-modal skewed categoricals. The table overhead (~2.25 B/distinct
-  // plus 4 B per 64-row checkpoint) loses to kOpDict/kDict on uniform or
-  // single-mode columns -- the cost model arbitrates, exactly as for the
-  // other capability-priced members.
-  if (!kNoNewSchemes && !is_double && distinct_hint >= 2 &&
-      distinct_hint <= 1024) {
-    consider(
-        EncHuffDictI64(vals, budget_for(Scheme::kHuffDict), distinct_hint));
   }
   if (!is_double && prof.mono) {
     consider(EncDeltaFp(vals, budget_for(Scheme::kDeltaFp)));
   }
-  // Opt-out for environments whose readers lack the WASM decoders for
-  // schemes >= 8 (e.g., a stale wasm_scan_module.wasm). Native reads are
-  // always fine; this only guards cross-runtime deployments.
   if (!bitweave_cand.buf.empty()) {
     consider(std::move(bitweave_cand));
   } else if (!kNoNewSchemes && !is_double) {
@@ -10355,138 +6068,21 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
   if (!kNoNewSchemes && !is_double && vals.size() > 1) {
     consider(EncPforI64(vals, budget_for(Scheme::kPfor)));
   }
-  // Block-local patched FOR (scheme 66): kBp128's per-block envelope plus
-  // kPfor's exception patching -- the shape neither owns (block-local ranges
-  // WITH outliers: kBp128 pays one spike on every row of its block, kPfor
-  // pays the global width on every row of the region). Clean blocks emit the
-  // same lanes as kBp128 plus 2B + 16B/block of bracket/bitmap overhead, so
-  // the byte race keeps kBp128's niche theirs wherever nothing overflows.
   if (!kNoNewSchemes && !is_double && !vals.empty()) {
     consider(EncFastPforI64(vals, budget_for(Scheme::kFastPfor)));
   }
-  // Block-local patched frame over FIRST DIFFERENCES (scheme 67): the
-  // delta-transformed sibling of the kFastPfor block above -- kDeltaPfor
-  // keeps kPfor's global width, kS4 has no patch and no brackets, kFastPfor
-  // frames raw values and pays a cumulative series' per-block climb in
-  // width. The 16B/block of extra metadata (base + dmin on top of
-  // FastPFOR's envelope) keeps stationary-delta columns with kDeltaPfor and
-  // mean-reverting columns with kFastPfor; the byte race decides.
-  //
-  // Home-turf fence: when the delta stream is STATIONARY and exception-free
-  // (span <= 15), the sequential-replay delta family owns the column --
-  // DELTA-FP / DELTA-PFOR / D2PFOR pay exactly one narrow delta code per
-  // row while this scheme adds 51B/block of envelope, and the byte race
-  // cannot arbitrate that trade because the family's honest decode tier
-  // (kD2Pfor 2.80) is 2.3x this scheme's flat-pack one (1.20): on a smooth
-  // base+step+jitter series the cost model would flip a 35%-smaller D2PFOR
-  // region to a 52%-bigger one purely on decode speed. The fence prices
-  // neutral workloads storage-first. The forced direct path bypasses it
-  // (the measurement contract), so TINYLAMB_FORCE_SCHEME still round-trips
-  // ramps and every other shape.
   if (!kNoNewSchemes && !is_double && !vals.empty() &&
       !DeltaFastPforStationaryDeltas(vals)) {
     consider(EncDeltaFastPforI64(vals, budget_for(Scheme::kDeltaFastPfor)));
   }
-  if (!kNoNewSchemes && !is_double && !vals.empty()) {
-    consider(EncPBitSI64(vals, budget_for(Scheme::kPBitS), prof.mono));
-  }
-  // Simple-8b word-adaptive packing (scheme 48): per-word width adaptation
-  // for NON-monotone columns whose value widths have a long tail (most rows
-  // narrow, a few wide -- latencies, durations, sizes). BitWeave/BP128 pay
-  // the region/block MAX width on every row and PFOR pays pos+8B per
-  // exception, while simple-8b pays the selector tax (4/60 bits) once per
-  // word; the size comparison against those candidates decides. Predicate
-  // folds skip whole words on the selector-implied range.
-  if (!kNoNewSchemes && !is_double && !vals.empty()) {
-    consider(EncSimple8bI64(vals, budget_for(Scheme::kSimple8b)));
-  }
-  // Bit-sliced: competitive for non-negative / low-range high-cardinality ints,
-  // and enables decode-free SUM via popcount over the slices.
-  if (!kNoNewSchemes && !is_double) {
-    consider(EncByteSliceI64(vals, budget_for(Scheme::kByteSlice)));
-  }
   consider(EncForBA(vals, budget_for(Scheme::kForBp)));
-  if (!kNoNewSchemes && vals.size() > 1 && !is_double) {
-    consider(EncWaveletI64(vals, budget_for(Scheme::kWavelet)));
-  }
-  if (!kNoNewSchemes && vals.size() > 1 && !is_double &&
-      forced_scheme != nullptr && std::strcmp(forced_scheme, "WAVELETR") == 0) {
-    consider(EncWaveletRI64(vals));
-  }
-  {
-    const bool mono = prof.mono;
-    if (!kNoNewSchemes && mono && vals.size() > 1 && !is_double) {
-      consider(EncEliasFanoI64(vals, budget_for(Scheme::kEliasFano)));
-    }
-    // Binary interpolative coding: the monotone candidate for CLUSTERED
-    // (bursty-gap) sequences. Elias-Fano prices every row at l = log2
-    // (max-gap/n) low bits, so one huge gap inflates the whole column;
-    // interpolative coding narrows the code widths toward the leaves and
-    // pays a wide gap only near the root of its block tree. The size
-    // comparison against EF/DELTA-FP/DELTA-FOR decides, as everywhere.
-    if (!kNoNewSchemes && mono && vals.size() > 1 && !is_double) {
-      consider(EncInterpI64(vals, budget_for(Scheme::kInterp)));
-    }
-    if (!kNoNewSchemes && mono && vals.size() > 1 && !is_double) {
-      consider(EncDeltaPForI64(vals, budget_for(Scheme::kDeltaPfor)));
-    }
-  }
-  // Composition exploration: delta-transform then compress the deltas with a
-  // random-accessible inner scheme (FOR-BA / BitWeave). These are evaluated on
-  // equal footing with the atomic candidates by the cost model below.
-  if (!kNoNewSchemes && !is_double && vals.size() > 1) {
-    consider(EncDeltaForI64(vals, budget_for(Scheme::kDeltaFor)));
-    consider(EncDeltaBitweaveI64(vals, budget_for(Scheme::kDeltaBitweave)));
-    // The sd x (4-lane interleaved FOR) cell: the same first differences,
-    // packed by kSimdFor's layout instead of a byte-offset one.
-    consider(EncDeltaSimdI64(vals, budget_for(Scheme::kDeltaSimd)));
-    // Running-max frame of reference (scheme 55): see pax_chunk.hpp:709-721;
-    // does not win the adaptive race against the full candidate set, so only
-    // emit when explicitly forced via TINYLAMB_FORCE_SCHEME=S4.
-    if (forced_scheme != nullptr && std::strcmp(forced_scheme, "S4") == 0) {
-      consider(EncS4I64(vals));
-    }
-    consider(EncDdRiceI64(vals, budget_for(Scheme::kDdRice)));
-    consider(EncDeltaVarintI64(vals, budget_for(Scheme::kDeltaVarint)));
-    // Second difference instead of first: the composite that is missing from
-    // the derivative x inner-codec table. Costs one more prefix sum per probe
-    // (two instead of one) for a dd stream that is typically an order of
-    // magnitude smaller than sd, so the size comparison decides, as always.
-    consider(EncSimdForI64(vals, budget_for(Scheme::kSimdFor)));
-    consider(EncD2PforI64(vals, budget_for(Scheme::kD2Pfor)));
-  }
-  if (vals.size() > 1) {
-    consider(EncXorF64(ubits, budget_for(Scheme::kXorFor)));
-  }
-  // Checkpointed variants: same streams plus a 128-row seek table, so
-  // point access drops from O(i) to O(128). Slightly larger than the
-  // scheme-7/14/18 originals; the cost model arbitrates.
-  if (!kNoNewSchemes && vals.size() > 1) {
-    consider(EncXorForCF64(ubits, budget_for(Scheme::kXorForC)));
+  if (!kNoNewSchemes && prof.mono && vals.size() > 1 && !is_double) {
+    consider(EncEliasFanoI64(vals, budget_for(Scheme::kEliasFano)));
   }
   if (!kNoNewSchemes && is_double && vals.size() > 1) {
-    consider(EncGorillaF64(ubits));
-    consider(EncChimpF64(ubits));
     consider(EncAlpF64(ubits));
-    consider(EncGorillaCF64(ubits));
-    consider(EncChimpCF64(ubits));
     if (!prof.has_null) {
       consider(EncChimp128F64(ubits));
-    }
-    // SFOR (57): the only sorted-aware double candidate. The gate mirrors the
-    // encoder's own: monotone bitcast cells AND no negative (sign-bit) value
-    // anywhere -- raw order must be value order for the group brackets to
-    // prune. Nulls are excluded like the other recent double codecs (a raw-0
-    // null cell would silently make an unsorted column look monotone).
-    if (!prof.has_null && prof.mono && prof.emin >= 0) {
-      consider(EncSforF64(ubits, budget_for(Scheme::kSfor)));
-    }
-    // EXPFOR (60): the general-double group-FOR -- every band grouping
-    // kSfor's monotone gate excludes (unsorted, signed, mixed magnitudes)
-    // plus the monotone ones the byte race decides. Finite cells only and
-    // no nulls (the family convention).
-    if (!prof.has_null) {
-      consider(EncExpForF64(ubits, budget_for(Scheme::kExpFor)));
     }
   }
   if (is_double && vals.size() == 1 && !prof.has_null &&
@@ -10637,9 +6233,6 @@ std::optional<EncodedBlock> EncodeInt64Block(Scheme scheme,
     case Scheme::kStreamVByte:
       encoded = EncStreamVByteI64(input);
       break;
-    case Scheme::kRle8:
-      encoded = EncRle8I64(input);
-      break;
     case Scheme::kRleDelta:
       encoded = EncRleDeltaI64(input);
       break;
@@ -10662,14 +6255,6 @@ std::optional<EncodedBlock> EncodeInt64Block(Scheme scheme,
       encoded = EncOpDictI64(input);
       break;
     }
-    case Scheme::kHuffDict: {
-      std::unordered_set<int64_t> distinct(input.begin(), input.end());
-      if (distinct.size() < 2 || distinct.size() > kHuffDictMaxCodes) {
-        return std::nullopt;
-      }
-      encoded = EncHuffDictI64(input);
-      break;
-    }
     case Scheme::kRleDict: {
       std::unordered_set<int64_t> distinct(input.begin(), input.end());
       if (distinct.size() > UINT16_MAX) {
@@ -10686,9 +6271,6 @@ std::optional<EncodedBlock> EncodeInt64Block(Scheme scheme,
       encoded = EncOpRleI64(input);
       break;
     }
-    case Scheme::kRleX:
-      encoded = EncRleXI64(input);
-      break;
     case Scheme::kDictX: {
       std::unordered_set<int64_t> distinct(input.begin(), input.end());
       if (distinct.size() > UINT16_MAX) {
@@ -10703,15 +6285,6 @@ std::optional<EncodedBlock> EncodeInt64Block(Scheme scheme,
     case Scheme::kTopk:
       encoded = EncTopKI64(input);
       break;
-    case Scheme::kTileDict:
-      encoded = EncTileDictI64(input);
-      break;
-    case Scheme::kSortDict:
-      encoded = EncSortDictI64(input);
-      break;
-    case Scheme::kPostings:
-      encoded = EncPostingsI64(input);
-      break;
     case Scheme::kArith:
       encoded = EncArithI64(input);
       break;
@@ -10724,16 +6297,8 @@ std::optional<EncodedBlock> EncodeInt64Block(Scheme scheme,
     case Scheme::kLane:
       encoded = EncLaneI64(input);
       break;
-    case Scheme::kQpp:
-      encoded = EncQppI64(input);
-      break;
     case Scheme::kSparse:
-      // Needs the row-group null bitmap (a value span cannot express which
-      // cells are null); the benchmark block API has no such input.
       return std::nullopt;
-    case Scheme::kAnsFor:
-      encoded = EncAnsForI64(input);
-      break;
     case Scheme::kDeltaFp:
       encoded = EncDeltaFp(input);
       break;
@@ -10745,14 +6310,6 @@ std::optional<EncodedBlock> EncodeInt64Block(Scheme scheme,
       encoded = EncBitmap(input);
       break;
     }
-    case Scheme::kWah: {
-      std::unordered_set<int64_t> distinct(input.begin(), input.end());
-      if (distinct.size() != 2 || input.size() < 2) {
-        return std::nullopt;
-      }
-      encoded = EncWahI64(input);
-      break;
-    }
     case Scheme::kBitWeave:
       encoded = EncBitWeaveI64(input);
       break;
@@ -10761,21 +6318,6 @@ std::optional<EncodedBlock> EncodeInt64Block(Scheme scheme,
       break;
     case Scheme::kEliasFano:
       encoded = EncEliasFanoI64(input);
-      break;
-    case Scheme::kWavelet:
-      encoded = EncWaveletI64(input);
-      break;
-    case Scheme::kWaveletR:
-      encoded = EncWaveletRI64(input);
-      break;
-    case Scheme::kDeltaFor:
-      encoded = EncDeltaForI64(input);
-      break;
-    case Scheme::kDeltaBitweave:
-      encoded = EncDeltaBitweaveI64(input);
-      break;
-    case Scheme::kByteSlice:
-      encoded = EncByteSliceI64(input);
       break;
     case Scheme::kPfor:
       encoded = EncPforI64(input);
@@ -10786,50 +6328,10 @@ std::optional<EncodedBlock> EncodeInt64Block(Scheme scheme,
     case Scheme::kDeltaFastPfor:
       encoded = EncDeltaFastPforI64(input);
       break;
-    case Scheme::kDeltaPfor:
-      encoded = EncDeltaPForI64(input);
-      break;
-    case Scheme::kPBitS:
-      encoded = EncPBitSI64(input);
-      break;
-    case Scheme::kSimple8b:
-      encoded = EncSimple8bI64(input);
-      break;
-    case Scheme::kInterp:
-      // EncInterpI64 returns an empty buffer for non-monotone input;
-      // WrapEncoded turns that into std::nullopt for the caller.
-      encoded = EncInterpI64(input);
-      break;
-    case Scheme::kDdRice:
-      encoded = EncDdRiceI64(input);
-      break;
-    case Scheme::kSimdFor:
-      encoded = EncSimdForI64(input);
-      break;
-    case Scheme::kD2Pfor:
-      encoded = EncD2PforI64(input);
-      break;
-    case Scheme::kDeltaSimd:
-      encoded = EncDeltaSimdI64(input);
-      break;
-    case Scheme::kS4:
-      encoded = EncS4I64(input);
-      break;
-    case Scheme::kDeltaVarint:
-      encoded = EncDeltaVarintI64(input);
-      break;
-    case Scheme::kXorFor:
-    case Scheme::kGorilla:
-    case Scheme::kChimp:
-    case Scheme::kXorForC:
-    case Scheme::kGorillaC:
-    case Scheme::kChimpC:
     case Scheme::kChimp128:
     case Scheme::kAlpRdTans:
     case Scheme::kPatas:
     case Scheme::kAlp:
-    case Scheme::kSfor:
-    case Scheme::kExpFor:
     case Scheme::kFsst:
     case Scheme::kFrontCode:
     case Scheme::kTemplate:
@@ -10858,24 +6360,6 @@ std::optional<EncodedBlock> EncodeDoubleBitsBlock(
     case Scheme::kPlain:
       encoded = PlainNumeric(input);
       break;
-    case Scheme::kXorFor:
-      encoded = EncXorF64(input);
-      break;
-    case Scheme::kGorilla:
-      encoded = EncGorillaF64(input);
-      break;
-    case Scheme::kChimp:
-      encoded = EncChimpF64(input);
-      break;
-    case Scheme::kXorForC:
-      encoded = EncXorForCF64(input);
-      break;
-    case Scheme::kGorillaC:
-      encoded = EncGorillaCF64(input);
-      break;
-    case Scheme::kChimpC:
-      encoded = EncChimpCF64(input);
-      break;
     case Scheme::kChimp128:
       encoded = EncChimp128F64(input);
       break;
@@ -10887,15 +6371,6 @@ std::optional<EncodedBlock> EncodeDoubleBitsBlock(
       break;
     case Scheme::kAlp:
       encoded = EncAlpF64(input);
-      break;
-    case Scheme::kSfor:
-      // Sorted non-negative monotone doubles only; the encoder declines
-      // anything else and the caller falls back to std::nullopt.
-      encoded = EncSforF64(input);
-      break;
-    case Scheme::kExpFor:
-      // Any finite double; NaN/Inf decline and the caller falls back.
-      encoded = EncExpForF64(input);
       break;
     default: {
       // Bit-pattern-compatible int64 codecs (kConst, kRle, kDict, kOpDict,
@@ -11060,13 +6535,6 @@ void DecodeInt64All(const EncodedBlock& block, std::span<int64_t> output) {
     return;
   }
 
-  if (block.scheme == Scheme::kRle8) {
-    if (!DecodeRle8All(region, n, block.param, region_end, output.data())) {
-      std::fill(output.begin(), output.begin() + n, 0);
-    }
-    return;
-  }
-
   if (block.scheme == Scheme::kRleDelta) {
     if (!DecodeRleDeltaAll(region, n, block.param, region_end, output.data())) {
       std::fill(output.begin(), output.begin() + n, 0);
@@ -11123,26 +6591,6 @@ void DecodeInt64All(const EncodedBlock& block, std::span<int64_t> output) {
     return;
   }
 
-  if (block.scheme == Scheme::kXorFor) {
-    const auto avail = static_cast<size_t>(region_end - region);
-    const size_t packed_bytes =
-        ((static_cast<size_t>(n) - 1) * static_cast<size_t>(block.param) + 7) /
-        8;
-    if (block.param > 64 || avail < 8 || packed_bytes > avail - 8) {
-      std::fill(output.begin(), output.begin() + n, 0);
-      return;
-    }
-    uint64_t value = ReadBE64(region);
-    output[0] = static_cast<int64_t>(value);
-    for (uint32_t i = 1; i < n; ++i) {
-      value ^=
-          UnpackBitAt(region + 8, static_cast<uint64_t>(i - 1) * block.param,
-                      static_cast<int>(block.param));
-      output[i] = static_cast<int64_t>(value);
-    }
-    return;
-  }
-
   if (block.scheme == Scheme::kDeltaFp) {
     if (block.param > 64) {
       std::fill(output.begin(), output.begin() + n, 0);
@@ -11159,7 +6607,7 @@ void DecodeInt64All(const EncodedBlock& block, std::span<int64_t> output) {
     const char* packed = region + 8 + checkpoint_bytes;
     // The walk reads deltas 1..n-1, i.e. ceil((n-1)*param/8) bytes past
     // `packed`. Checking only the start pointer let a truncated region be
-    // read past the vector; fail closed like the PBitS/wavelet arms.
+    // read past the vector; fail closed.
     const size_t packed_bytes =
         ((static_cast<size_t>(n) - 1) * static_cast<size_t>(block.param) + 7) /
         8;
@@ -11174,224 +6622,6 @@ void DecodeInt64All(const EncodedBlock& block, std::span<int64_t> output) {
                            static_cast<int>(block.param));
       output[i] = static_cast<int64_t>(value);
     }
-    return;
-  }
-
-  if (block.scheme == Scheme::kDeltaFor ||
-      block.scheme == Scheme::kDeltaBitweave) {
-    const auto avail = static_cast<size_t>(region_end - region);
-    if (avail < 2) {
-      std::fill(output.begin(), output.begin() + n, 0);
-      return;
-    }
-    const uint32_t checkpoints = ReadBE16(region);
-    const uint32_t need_checkpoints =
-        (n + kDeltaCheckpointEvery - 1) / kDeltaCheckpointEvery;
-    const size_t checkpoint_bytes = static_cast<size_t>(checkpoints) * 8;
-    if (checkpoints < need_checkpoints || 2 + checkpoint_bytes > avail) {
-      std::fill(output.begin(), output.begin() + n, 0);
-      return;
-    }
-    const char* checkpoint = region + 2;
-    const char* inner = checkpoint + checkpoint_bytes;
-    const size_t inner_avail = avail - 2 - checkpoint_bytes;
-    if (inner_avail < 8) {
-      std::fill(output.begin(), output.begin() + n, 0);
-      return;
-    }
-    // Inner payload: [base i64][offset stream]. FOR-BA stores n bpv-byte
-    // offsets; BitWeave stores a width byte then n*w bits. Validate the FULL
-    // extent before the loop indexes into it (the old check only tested the
-    // `inner` start pointer).
-    size_t inner_need = 0;
-    int bit_width = 0;
-    if (block.scheme == Scheme::kDeltaFor) {
-      if (block.param == 0 || block.param > 8) {
-        std::fill(output.begin(), output.begin() + n, 0);
-        return;
-      }
-      inner_need =
-          8 + (static_cast<size_t>(n) * static_cast<size_t>(block.param));
-    } else {
-      if (inner_avail < 9) {
-        std::fill(output.begin(), output.begin() + n, 0);
-        return;
-      }
-      bit_width = static_cast<int>(static_cast<uint8_t>(inner[8]));
-      if (bit_width > 64) {
-        std::fill(output.begin(), output.begin() + n, 0);
-        return;
-      }
-      inner_need =
-          9 +
-          ((static_cast<size_t>(n) * static_cast<size_t>(bit_width) + 7) / 8);
-    }
-    if (inner_need > inner_avail) {
-      std::fill(output.begin(), output.begin() + n, 0);
-      return;
-    }
-    const auto delta_base = static_cast<int64_t>(ReadBE64(inner));
-    uint64_t value = ReadBE64(checkpoint);
-    output[0] = static_cast<int64_t>(value);
-    for (uint32_t i = 1; i < n; ++i) {
-      uint64_t delta_offset = 0;
-      if (block.scheme == Scheme::kDeltaFor) {
-        const auto* bytes = reinterpret_cast<const unsigned char*>(
-            inner + 8 + (static_cast<size_t>(i) * block.param));
-        for (uint32_t byte = 0; byte < block.param; ++byte) {
-          delta_offset |= static_cast<uint64_t>(bytes[byte]) << (byte * 8U);
-        }
-      } else {
-        delta_offset = UnpackBitAt(
-            inner + 9,
-            static_cast<uint64_t>(i) * static_cast<uint64_t>(bit_width),
-            bit_width);
-      }
-      const uint64_t delta = static_cast<uint64_t>(delta_base) + delta_offset;
-      if (i % kDeltaCheckpointEvery == 0) {
-        value = ReadBE64(checkpoint +
-                         (static_cast<size_t>(i / kDeltaCheckpointEvery) * 8));
-      } else {
-        value += delta;
-      }
-      output[i] = static_cast<int64_t>(value);
-    }
-    return;
-  }
-
-  if (block.scheme == Scheme::kDdRice) {
-    if (region + 2 > region_end) {
-      std::fill(output.begin(), output.begin() + n, 0);
-      return;
-    }
-    const uint32_t checkpoints = ReadBE16(region);
-    const char* checkpoint = region + 2;
-    const char* parameter =
-        region + 2 + (static_cast<size_t>(checkpoints) * 20);
-    if (checkpoints == 0 || parameter >= region_end) {
-      std::fill(output.begin(), output.begin() + n, 0);
-      return;
-    }
-    const int rice_k = static_cast<int>(static_cast<uint8_t>(*parameter));
-    BitReader reader(parameter + 1, region_end);
-    uint64_t value = ReadBE64(checkpoint);
-    uint64_t delta = ReadBE64(checkpoint + 8);
-    output[0] = static_cast<int64_t>(value);
-    for (uint32_t i = 1; i < n; ++i) {
-      uint64_t quotient = 0;
-      while (reader.get1() != 0) {
-        if (++quotient > kRiceQMax) {
-          std::fill(output.begin() + i, output.begin() + n, 0);
-          return;
-        }
-      }
-      const uint64_t remainder = reader.get(rice_k);
-      const uint64_t zigzag =
-          rice_k >= 64 ? remainder : ((quotient << rice_k) | remainder);
-      delta += (zigzag >> 1) ^ (0ULL - (zigzag & 1ULL));
-      value += delta;
-      output[i] = static_cast<int64_t>(value);
-    }
-    return;
-  }
-
-  if (block.scheme == Scheme::kDeltaVarint) {
-    if (region + 2 > region_end) {
-      std::fill(output.begin(), output.begin() + n, 0);
-      return;
-    }
-    const uint32_t checkpoints = ReadBE16(region);
-    const char* checkpoint = region + 2;
-    const char* cursor =
-        region + 2 + (static_cast<size_t>(checkpoints) * 12) + 1;
-    if (checkpoints == 0 || cursor > region_end) {
-      std::fill(output.begin(), output.begin() + n, 0);
-      return;
-    }
-    uint64_t value = ReadBE64(checkpoint);
-    output[0] = static_cast<int64_t>(value);
-    for (uint32_t i = 1; i < n; ++i) {
-      uint64_t zigzag = 0;
-      bool complete = false;
-      for (int byte = 0; byte < 10 && cursor < region_end; ++byte) {
-        const auto current = static_cast<uint8_t>(*cursor++);
-        zigzag |= static_cast<uint64_t>(current & 0x7F) << (7 * byte);
-        if ((current & 0x80) == 0) {
-          complete = true;
-          break;
-        }
-      }
-      if (!complete) {
-        std::fill(output.begin() + i, output.begin() + n, 0);
-        return;
-      }
-      value += (zigzag >> 1) ^ (0ULL - (zigzag & 1ULL));
-      output[i] = static_cast<int64_t>(value);
-    }
-    return;
-  }
-
-  if (block.scheme == Scheme::kGorilla) {
-    if (region + 8 > region_end) {
-      std::fill(output.begin(), output.begin() + n, 0);
-      return;
-    }
-    uint64_t previous = ReadBE64(region);
-    output[0] = static_cast<int64_t>(previous);
-    BitReader reader(region + 8, region_end);
-    for (uint32_t i = 1; i < n; ++i) {
-      if (reader.get1() != 0) {
-        const int leading = static_cast<int>(reader.get(5));
-        const int trailing = static_cast<int>(reader.get(6));
-        const int width = std::clamp(64 - leading - trailing, 0, 64);
-        const uint64_t middle = reader.get(width);
-        previous ^= width >= 64 ? middle : (middle << trailing);
-      }
-      output[i] = static_cast<int64_t>(previous);
-    }
-    return;
-  }
-
-  if (block.scheme == Scheme::kChimp) {
-    if (region + 8 > region_end) {
-      std::fill(output.begin(), output.begin() + n, 0);
-      return;
-    }
-    uint64_t previous = ReadBE64(region);
-    output[0] = static_cast<int64_t>(previous);
-    int previous_leading = 0;
-    int previous_trailing = 64;
-    BitReader reader(region + 8, region_end);
-    for (uint32_t i = 1; i < n; ++i) {
-      if (reader.get1() != 0) {
-        if (reader.get1() == 0) {
-          const int width = 64 - previous_leading - previous_trailing;
-          if (width > 0 && width <= 64) {
-            const uint64_t middle = reader.get(width);
-            previous ^= middle << previous_trailing;
-          }
-        } else {
-          const int leading = static_cast<int>(reader.get(5));
-          const int trailing = static_cast<int>(reader.get(6));
-          const int width = std::clamp(64 - leading - trailing, 1, 64);
-          const uint64_t middle = reader.get(width);
-          previous ^= width >= 64 ? middle : (middle << trailing);
-          previous_leading = leading;
-          previous_trailing = trailing;
-        }
-      }
-      output[i] = static_cast<int64_t>(previous);
-    }
-    return;
-  }
-
-  if (block.scheme == Scheme::kPBitS) {
-    PBitSRegion p;
-    if (!ParsePBitSRegion(region, n, block.param, region_end, &p)) {
-      std::fill(output.begin(), output.begin() + n, 0);
-      return;
-    }
-    DecodePBitSAll(p, output.data());
     return;
   }
 
@@ -11433,88 +6663,6 @@ void DecodeInt64All(const EncodedBlock& block, std::span<int64_t> output) {
         output[position] = static_cast<int64_t>(ReadBE64(exception + 2));
       }
       exception += 10;
-    }
-    return;
-  }
-
-  if (block.scheme == Scheme::kWavelet) {
-    if (region + 9 > region_end) {
-      std::fill(output.begin(), output.begin() + n, 0);
-      return;
-    }
-    const auto minimum = static_cast<int64_t>(ReadBE64(region));
-    const int width = static_cast<int>(static_cast<uint8_t>(region[8]));
-    const size_t stride = (static_cast<size_t>(n) + 7) / 8;
-    const char* bitmaps = region + 9;
-    if (width <= 0 || width > 64 ||
-        bitmaps + (static_cast<size_t>(width) * stride) > region_end) {
-      std::fill(output.begin(), output.begin() + n, minimum);
-      return;
-    }
-    std::vector<uint32_t> cumulative(static_cast<size_t>(width) * (stride + 1));
-    const auto tail_mask =
-        static_cast<uint8_t>((n % 8 == 0) ? 0xFFU : (0xFFU << (8U - (n % 8))));
-    for (int level = 0; level < width; ++level) {
-      const auto* bitmap = reinterpret_cast<const unsigned char*>(
-          bitmaps + (static_cast<size_t>(level) * stride));
-      uint32_t* prefix = &cumulative[static_cast<size_t>(level) * (stride + 1)];
-      prefix[0] = 0;
-      for (size_t byte = 0; byte < stride; ++byte) {
-        const unsigned value =
-            (byte + 1 == stride) ? (bitmap[byte] & tail_mask) : bitmap[byte];
-        prefix[byte + 1] =
-            prefix[byte] + static_cast<uint32_t>(__builtin_popcount(value));
-      }
-    }
-    const auto rank_one = [&](uint32_t level, uint32_t position) {
-      const uint32_t* prefix =
-          &cumulative[static_cast<size_t>(level) * (stride + 1)];
-      const uint32_t byte = position >> 3;
-      const uint32_t bit = position & 7U;
-      uint32_t rank = prefix[byte];
-      if (bit != 0) {
-        const auto* bitmap = reinterpret_cast<const unsigned char*>(
-            bitmaps + (static_cast<size_t>(level) * stride));
-        const auto mask = static_cast<uint8_t>(0xFFU << (8U - bit));
-        rank += static_cast<uint32_t>(
-            __builtin_popcount(static_cast<unsigned>(bitmap[byte] & mask)));
-      }
-      return rank;
-    };
-    for (uint32_t i = 0; i < n; ++i) {
-      uint32_t position = i;
-      uint64_t value = 0;
-      for (int level = 0; level < width; ++level) {
-        const auto* bitmap = reinterpret_cast<const unsigned char*>(
-            bitmaps + (static_cast<size_t>(level) * stride));
-        const uint32_t bit = (static_cast<uint32_t>(bitmap[position >> 3]) >>
-                              (7U - (position & 7U))) &
-                             1U;
-        value = (value << 1) | bit;
-        const uint32_t ones_before =
-            rank_one(static_cast<uint32_t>(level), position);
-        if (bit == 0) {
-          position -= ones_before;
-        } else {
-          const uint32_t total_ones =
-              cumulative[(static_cast<size_t>(level) * (stride + 1)) + stride];
-          position = (n - total_ones) + ones_before;
-        }
-      }
-      output[i] = static_cast<int64_t>(static_cast<uint64_t>(minimum) + value);
-    }
-    return;
-  }
-
-  if (block.scheme == Scheme::kWaveletR) {
-    WaveletRRegion p;
-    if (!ParseWaveletRRegion(region, n, block.param, region_end, &p)) {
-      std::fill(output.begin(), output.begin() + n, 0);
-      return;
-    }
-    for (uint32_t i = 0; i < n; ++i) {
-      output[i] = static_cast<int64_t>(static_cast<uint64_t>(p.minimum) +
-                                       WaveletRValueAt(p, i));
     }
     return;
   }
@@ -11837,20 +6985,7 @@ bool DecodePaxNativeNumericSubRegion(const char* region, const char* region_end,
   if (scheme == PaxChunk::Scheme::kRleDelta) {
     return pax_detail::DecodeRleDeltaAll(region, n, param, region_end, output);
   }
-  if (scheme == PaxChunk::Scheme::kRle8) {
-    return pax_detail::DecodeRle8All(region, n, param, region_end, output);
-  }
-  if (scheme == PaxChunk::Scheme::kXorFor) {
-    if (region_len < 8U || param > 64U) {
-      return false;
-    }
-    const size_t bit_len =
-        (n > 1U) ? static_cast<size_t>(n - 1U) * static_cast<size_t>(param)
-                 : 0U;
-    if (region_len - 8U < (bit_len + 7U) / 8U) {
-      return false;
-    }
-  } else if (scheme == PaxChunk::Scheme::kRle) {
+  if (scheme == PaxChunk::Scheme::kRle) {
     if (param > n || region_len < 4U || param > (region_len - 4U) / 12U) {
       return false;
     }
@@ -12086,8 +7221,7 @@ bool DecodePaxNativeVarcharSubRegion(const char* region, const char* region_end,
     DStreamRegion t;
     if (ParseDStreamRegion(region, n, param, region_end, &t)) {
       if (!lengths_only) {
-        pax_detail::ReserveGeometric(*bytes_out,
-                                     static_cast<size_t>(t.stream_len) * 2U);
+        ReserveGeometric(*bytes_out, static_cast<size_t>(t.stream_len) * 2U);
       }
       const char* sp = t.stream;
       const char* const send = t.stream + t.stream_len;
@@ -12177,8 +7311,7 @@ bool DecodePaxNativeVarcharSubRegion(const char* region, const char* region_end,
         fixed_len += t.lit_len[s] + t.widths[s];
       }
       if (!lengths_only) {
-        pax_detail::ReserveGeometric(*bytes_out,
-                                     static_cast<size_t>(t.nconf) * fixed_len);
+        ReserveGeometric(*bytes_out, static_cast<size_t>(t.nconf) * fixed_len);
       }
       const char* ep = t.exc;
       uint32_t conf_rank = 0;
@@ -12815,9 +7948,21 @@ bool DecodePaxNativeVarcharBytes(std::span<const uint8_t> raw,
                                  const uint8_t* nulls, uint32_t expected_rows,
                                  std::vector<uint8_t>* bytes_out,
                                  std::vector<uint32_t>* ends_out,
-                                 bool lengths_only) {
+                                 bool lengths_only,
+                                 std::span<const uint32_t> selected_rows,
+                                 bool* selected_rows_applied) {
+  if (selected_rows_applied != nullptr) {
+    *selected_rows_applied = false;
+  }
   if (ends_out == nullptr || (!lengths_only && bytes_out == nullptr)) {
     return false;
+  }
+  if (!selected_rows.empty()) {
+    if (selected_rows.back() >= expected_rows ||
+        std::ranges::adjacent_find(selected_rows, std::greater_equal<>{}) !=
+            selected_rows.end()) {
+      return false;
+    }
   }
   size_t pos = 0;
   uint8_t version = 0;
@@ -12837,6 +7982,124 @@ bool DecodePaxNativeVarcharBytes(std::span<const uint8_t> raw,
   ends_out->assign(expected_rows, 0);
   if (expected_rows == 0) {
     return pos == raw.size() && sub_count == 0;
+  }
+  if (!selected_rows.empty() && !lengths_only) {
+    if (selected_rows_applied != nullptr) {
+      *selected_rows_applied = true;
+    }
+    uint32_t row_base = 0;
+    uint32_t cursor_len = 0;
+    size_t ri = 0;
+    const size_t nrows = selected_rows.size();
+    std::vector<uint8_t> tmp_bytes;
+    std::vector<uint32_t> tmp_ends;
+    for (uint16_t s = 0; s < sub_count; ++s) {
+      uint8_t scheme_raw = 0;
+      uint32_t param = 0;
+      uint32_t row_count = 0;
+      uint32_t byte_len = 0;
+      if (!ReadLeU8(raw, &pos, &scheme_raw) || scheme_raw >= kPaxSchemeCount ||
+          !ReadLeU32(raw, &pos, &param) || !ReadLeU32(raw, &pos, &row_count) ||
+          !ReadLeU32(raw, &pos, &byte_len) ||
+          row_count > PaxChunk::kRowGroupSize ||
+          row_count > expected_rows - row_base || byte_len > raw.size() - pos) {
+        return false;
+      }
+      const char* region = reinterpret_cast<const char*>(raw.data() + pos);
+      const char* region_end = region + byte_len;
+      pos += byte_len;
+      const uint32_t row_end = row_base + row_count;
+      if (ri >= nrows || selected_rows[ri] >= row_end) {
+        std::fill_n(ends_out->begin() + row_base, row_count, cursor_len);
+        row_base = row_end;
+        continue;
+      }
+      size_t ri_end = ri;
+      while (ri_end < nrows && selected_rows[ri_end] < row_end) {
+        ++ri_end;
+      }
+      const auto scheme = static_cast<PaxChunk::Scheme>(scheme_raw);
+      if (!IsVarcharPaxScheme(scheme)) {
+        return false;
+      }
+      const bool point_fast = scheme == PaxChunk::Scheme::kConst ||
+                              scheme == PaxChunk::Scheme::kFsst ||
+                              scheme == PaxChunk::Scheme::kDict ||
+                              scheme == PaxChunk::Scheme::kOpDict;
+      if (point_fast) {
+        uint32_t next_row = row_base;
+        std::string_view const_sv;
+        if (scheme == PaxChunk::Scheme::kConst) {
+          if (region + 4 > region_end) {
+            return false;
+          }
+          const uint32_t clen = ReadBE32(region);
+          if (std::cmp_less(region_end - (region + 4), clen)) {
+            return false;
+          }
+          const_sv = std::string_view(region + 4, clen);
+        }
+        for (size_t j = ri; j < ri_end; ++j) {
+          const uint32_t r = selected_rows[j];
+          std::fill_n(ends_out->begin() + next_row, r - next_row, cursor_len);
+          if (nulls == nullptr || nulls[r] == 0) {
+            std::string_view sv;
+            if (scheme == PaxChunk::Scheme::kConst) {
+              sv = const_sv;
+            } else {
+              Value tv = VarcharRegionAt(region, scheme, param, row_count,
+                                         r - row_base, region_end);
+              if (tv.type != ValueType::kVarChar) {
+                return false;
+              }
+              sv = tv.AsStringView();
+            }
+            if (!sv.empty()) {
+              const auto* bp = reinterpret_cast<const uint8_t*>(sv.data());
+              bytes_out->insert(bytes_out->end(), bp, bp + sv.size());
+              cursor_len += static_cast<uint32_t>(sv.size());
+            }
+          }
+          (*ends_out)[r] = cursor_len;
+          next_row = r + 1;
+        }
+        std::fill_n(ends_out->begin() + next_row, row_end - next_row,
+                    cursor_len);
+      } else {
+        tmp_bytes.clear();
+        tmp_ends.assign(row_count, 0);
+        uint32_t tmp_cursor = 0;
+        const uint8_t* sub_nulls =
+            nulls != nullptr ? nulls + row_base : nullptr;
+        if (!DecodePaxNativeVarcharSubRegion(
+                region, region_end, scheme, param, row_count, sub_nulls, 0,
+                &tmp_bytes, &tmp_ends, /*lengths_only=*/false, &tmp_cursor)) {
+          return false;
+        }
+        uint32_t next_row = row_base;
+        for (size_t j = ri; j < ri_end; ++j) {
+          const uint32_t r = selected_rows[j];
+          const uint32_t local_r = r - row_base;
+          std::fill_n(ends_out->begin() + next_row, r - next_row, cursor_len);
+          if (nulls == nullptr || nulls[r] == 0) {
+            const uint32_t s_begin = local_r == 0 ? 0U : tmp_ends[local_r - 1];
+            const uint32_t s_end = tmp_ends[local_r];
+            if (s_end > s_begin) {
+              bytes_out->insert(bytes_out->end(), tmp_bytes.data() + s_begin,
+                                tmp_bytes.data() + s_end);
+              cursor_len += (s_end - s_begin);
+            }
+          }
+          (*ends_out)[r] = cursor_len;
+          next_row = r + 1;
+        }
+        std::fill_n(ends_out->begin() + next_row, row_end - next_row,
+                    cursor_len);
+      }
+      ri = ri_end;
+      row_base = row_end;
+    }
+    return ri == nrows && pos == raw.size() && row_base == expected_rows;
   }
   uint32_t row_base = 0;
   uint32_t cursor_len = 0;

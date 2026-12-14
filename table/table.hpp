@@ -19,6 +19,7 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -26,6 +27,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -142,12 +144,34 @@ class Table {
       std::string_view query_payload, size_t k, size_t ef_search = 0,
       const std::function<bool(const Row&)>& predicate = nullptr,
       HnswSearchStats* stats = nullptr) const;
+  // Persistence helpers for `.hnsw.<first_pid>.<hex_name>` sidecar files
+  // keyed to WAL LSN & table incarnation layout generation.
+  static void RegisterPersistedHnswAnchor(
+      const std::shared_ptr<TableIncarnation>& inc, std::string db_prefix,
+      uint64_t expected_wal_lsn, uint64_t initial_gen);
+  static void ClearPersistedHnswAnchor(const TableIncarnation* inc);
+  static std::string HnswSidecarPath(std::string_view db_prefix,
+                                     page_id_t first_pid,
+                                     std::string_view index_name);
+  static Status WriteHnswSidecar(const std::string& path,
+                                 const HnswIndex& graph, uint16_t dim,
+                                 const HnswParams& params, uint64_t wal_lsn);
+  static StatusOr<std::shared_ptr<HnswIndex>> TryReadHnswSidecar(
+      const std::string& path, uint16_t expected_dim,
+      const HnswParams& expected_params, uint64_t expected_wal_lsn);
+  static void RemoveTableHnswSidecars(std::string_view db_prefix,
+                                      page_id_t first_pid);
   [[nodiscard]] StatusOr<bool> TrySplitVectorRangeScan(
       Transaction& txn, slot_t col_idx, std::span<const float> query,
       double threshold, bool strict_less, std::vector<Row>* matched_rows,
       SplitVectorScanStats* stats = nullptr) const;
   static SplitVectorScanStats LastSplitVectorScanStats();
   static void ResetLastSplitVectorScanStats();
+  // Switch for IDX-02 SQL composite non-unique / UNIQUE-NULL index writes
+  // (`memcomparable_key || 0xFE || BE64(page_id) || BE16(slot)`). Defaults to
+  // true; tests may disable it to exercise legacy list-blob compatibility.
+  static bool CompositeNonUniqueIndexWritesEnabled();
+  static void SetCompositeNonUniqueIndexWritesForTest(bool enabled);
 
   StatusOr<RowPosition> Insert(Transaction& txn, const Row& row);
 
@@ -403,28 +427,20 @@ class Table {
                                          RowPosition pos) const;
   [[nodiscard]] StatusOr<Row> ReadFromStub(Transaction& txn,
                                            RowPosition pos) const;
-  // |hint_leaf| threads a BPlusTree landing-leaf cursor so consecutive index
-  // operations on the same tree (e.g. the delete+insert pair of one UPDATE)
-  // skip the root-to-leaf walk when the remembered leaf still covers the
-  // key. nullptr keeps the plain always-descend behavior.
   Status IndexInsert(Transaction& txn, const Index& idx, const Row& new_row,
-                     const RowPosition& pos,
-                     page_id_t* hint_leaf = nullptr) const;
+                     const RowPosition& pos) const;
   // Gate-held RMW bodies; see the escalation loops in IndexInsert/IndexDelete
   // (table.cpp). Callers must hold the index write gate for idx.Root().
   Status IndexInsertGuarded(Transaction& txn, const Index& idx,
                             const Row& new_row, const RowPosition& pos,
-                            page_id_t* hint_leaf,
                             RowPosition* wait_pos = nullptr) const;
   Status IndexDelete(Transaction& txn, const Index& idx,
                      const RowPosition& pos) const;
   static Status IndexDelete(Transaction& txn, const Index& idx,
-                            const RowPosition& pos, const Row& original_row,
-                            page_id_t* hint_leaf = nullptr);
+                            const RowPosition& pos, const Row& original_row);
   static Status IndexDeleteGuarded(Transaction& txn, const Index& idx,
                                    const RowPosition& pos,
-                                   const Row& original_row,
-                                   page_id_t* hint_leaf);
+                                   const Row& original_row);
 
   friend class Database;
   friend class FullScanIterator;

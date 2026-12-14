@@ -485,6 +485,10 @@ void RuntimeFilterBuilder::MaybeInitOverflowDff() {
   if (overflow_dff_ != nullptr || overflow_dff_saturated_) {
     return;
   }
+  if (!IsDynamicFlatFilterEnabled()) {
+    overflow_dff_saturated_ = true;
+    return;
+  }
   size_t max_dff_bytes = DynamicFlatFilter::kDefaultMaxMemoryBytes;
   const size_t proc_limit = ProcessMemoryBudget::Global().Limit();
   if (proc_limit > 0) {

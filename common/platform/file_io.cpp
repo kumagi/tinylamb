@@ -604,6 +604,22 @@ void AdviseDontNeed(int fd, int64_t offset, int64_t length) {
 #endif
 }
 
+void SyncFileRangeWrite(int fd, int64_t offset, int64_t length) noexcept {
+  if (fd < 0 || offset < 0 || length <= 0) {
+    return;
+  }
+#if defined(TINYLAMB_OS_LINUX) && defined(SYNC_FILE_RANGE_WRITE)
+  // POSIX_FADV_DONTNEED is a no-op on dirty pages on Linux; initiate
+  // asynchronous writeback without waiting (no SYNC_FILE_RANGE_WAIT_AFTER) so
+  // the hint can reclaim the pages once writeback completes.
+  (void)::sync_file_range(fd, offset, length, SYNC_FILE_RANGE_WRITE);
+#else
+  (void)fd;
+  (void)offset;
+  (void)length;
+#endif
+}
+
 int Preallocate(int fd, int64_t size) {
 #ifdef __linux__
   int allocated = 0;

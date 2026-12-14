@@ -535,6 +535,9 @@ Decoder& operator>>(Decoder& e, Column& c) {
   }
 
   c.type_ = static_cast<ValueType>(raw_type);
+  c.numeric_kind_ = c.type_ == ValueType::kNumeric
+                        ? DeclaredNumericKind::kNumeric
+                        : DeclaredNumericKind::kNone;
   c.unsigned_ = is_unsigned;
   c.interval_ = is_interval;
   c.text_domain_ = static_cast<TextDomain>(raw_text_domain);
@@ -554,8 +557,12 @@ Decoder& operator>>(Decoder& e, Column& c) {
 Decoder& DecodeLegacyColumn(Decoder& e, Column& c) {
   uint8_t encoded_type = 0;
   e >> c.col_name_ >> encoded_type >> c.constraint_;
-  c.interval_ = (encoded_type & 0x08U) != 0U;
-  const uint8_t raw_type = encoded_type & 0x07U;
+  const bool is_legacy_numeric =
+      (encoded_type & 0x0FU) == static_cast<uint8_t>(ValueType::kNumeric);
+  c.interval_ = !is_legacy_numeric && (encoded_type & 0x08U) != 0U;
+  const uint8_t raw_type = is_legacy_numeric
+                               ? static_cast<uint8_t>(ValueType::kNumeric)
+                               : (encoded_type & 0x07U);
   const bool is_int64 = raw_type == static_cast<uint8_t>(ValueType::kInt64);
   const bool is_varchar = raw_type == static_cast<uint8_t>(ValueType::kVarChar);
   const bool has_bit7 = (encoded_type & 0x80U) != 0U;
@@ -579,7 +586,7 @@ Decoder& DecodeLegacyColumn(Decoder& e, Column& c) {
   c.is_vector_ = false;
   c.is_bool_ = false;
   c.default_value_.reset();
-  if (raw_type > static_cast<uint8_t>(ValueType::kStruct) ||
+  if (raw_type > static_cast<uint8_t>(ValueType::kNumeric) ||
       (has_bit7 && !is_int64 && (!is_varchar || c.interval_)) ||
       (decoded_collation > 2) ||
       (has_text_domain && (!is_varchar || c.interval_)) ||
@@ -592,6 +599,9 @@ Decoder& DecodeLegacyColumn(Decoder& e, Column& c) {
     return e;
   }
   c.type_ = static_cast<ValueType>(raw_type);
+  c.numeric_kind_ = c.type_ == ValueType::kNumeric
+                        ? DeclaredNumericKind::kNumeric
+                        : DeclaredNumericKind::kNone;
   if (has_text_domain) {
     c.text_domain_ =
         (width & 0x01U) != 0U ? TextDomain::kTimestamp : TextDomain::kString;

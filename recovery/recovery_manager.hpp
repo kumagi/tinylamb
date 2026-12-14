@@ -26,6 +26,7 @@
 #include <mutex>
 #include <optional>
 #include <ostream>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -94,6 +95,26 @@ class RecoveryManager {
   bool ReadLog(lsn_t lsn, LogRecord* dst) const;
   [[nodiscard]] WalScanStep ReadWalRecordForward(lsn_t lsn, LogRecord* dst,
                                                  lsn_t* next_lsn_out) const;
+  [[nodiscard]] WalScanStep WalkWalRecordsForward(
+      lsn_t first_lsn, lsn_t end_lsn,
+      const std::function<void(lsn_t, LogRecord&, size_t)>& on_record,
+      lsn_t* failed_lsn_out = nullptr,
+      const Logger* fallback_logger = nullptr) const;
+  // Reads only the WAL records starting at the ascending offsets in `lsns`
+  // (all < `end_lsn`), skipping gaps between sparse records without decoding
+  // or CRC-verifying unrelated interleaved transactions. Invokes `on_record`
+  // as `(rec_lsn, record, serialized_bytes)`; returning false stops early with
+  // WalScanStep::kRecord.
+  [[nodiscard]] WalScanStep ReadWalRecordsAtLsns(
+      std::span<const lsn_t> lsns, lsn_t end_lsn,
+      const std::function<bool(lsn_t, LogRecord&, size_t)>& on_record,
+      lsn_t* failed_lsn_out = nullptr,
+      const Logger* fallback_logger = nullptr) const;
+  void WalkWalRecordsBackward(
+      lsn_t start_lsn,
+      const std::function<std::optional<lsn_t>(lsn_t, LogRecord&, size_t)>&
+          on_record,
+      const Logger* fallback_logger = nullptr) const;
   [[nodiscard]] uint8_t DebugReadStatusFor(lsn_t lsn) const;
 
   // Lossy convenience wrapper: returns 0 both for an empty WAL and for an

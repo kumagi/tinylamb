@@ -17,6 +17,11 @@
 #include "common/dynamic_flat_filter.hpp"
 
 #include <algorithm>
+#include <limits>
+#include <new>
+#include <string_view>
+
+#include "common/platform/process.hpp"
 
 #ifdef __ARM_NEON
 #include <arm_neon.h>
@@ -26,6 +31,13 @@
 
 namespace tinylamb {
 
+bool IsDynamicFlatFilterEnabled() noexcept {
+  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_DYNAMIC_FLAT_FILTER")) {
+    return false;
+  }
+  return ::tinylamb::platform::EnvTruthy("TINYLAMB_ENABLE_DYNAMIC_FLAT_FILTER");
+}
+
 DynamicFlatFilter::DynamicFlatFilter(size_t initial_expected_keys,
                                      size_t max_memory_bytes, bool deduplicate)
     : deduplicate_(deduplicate),
@@ -34,7 +46,9 @@ DynamicFlatFilter::DynamicFlatFilter(size_t initial_expected_keys,
   // Target ~75% initial load factor with 8 slots/bucket, clamped to
   // max_memory_bytes_.
   const size_t needed_buckets =
-      std::max<size_t>(16, (initial_expected_keys + 5) / 6);
+      initial_expected_keys > std::numeric_limits<size_t>::max() - 5
+          ? std::numeric_limits<size_t>::max() / 6
+          : std::max<size_t>(16, (initial_expected_keys + 5) / 6);
   const size_t max_buckets = max_memory_bytes_ / sizeof(Bucket);
   uint8_t d = 4;
   while ((size_t{1} << d) < needed_buckets && d < 28 &&
@@ -44,7 +58,12 @@ DynamicFlatFilter::DynamicFlatFilter(size_t initial_expected_keys,
   depth_ = d;
   doublings_ = 0;
   valid_fp_mask_ = 0xFFFFU;
-  buckets_.resize(size_t{1} << depth_);
+  try {
+    buckets_.resize(size_t{1} << depth_);
+  } catch (const std::bad_alloc&) {
+    std::vector<Bucket>().swap(buckets_);
+    MarkSaturated();
+  }
 }
 
 void DynamicFlatFilter::MarkSaturated() noexcept {
@@ -95,7 +114,13 @@ bool DynamicFlatFilter::OverflowInsert(uint32_t b, uint16_t fp) {
       MarkSaturated();
       return false;
     }
-    std::vector<uint64_t> next_table(new_cap, 0);
+    std::vector<uint64_t> next_table;
+    try {
+      next_table.assign(new_cap, 0);
+    } catch (const std::bad_alloc&) {
+      MarkSaturated();
+      return false;
+    }
     const size_t new_mask = new_cap - 1;
     for (const uint64_t existing : overflow_table_) {
       if (existing == 0) {
@@ -161,7 +186,19 @@ void DynamicFlatFilter::DoubleDirectory() {
     return;
   }
   const size_t old_n = buckets_.size();
-  std::vector<Bucket> next_buckets(old_n * 2);
+  if (old_n > std::numeric_limits<size_t>::max() / (2 * sizeof(Bucket))) {
+    MarkSaturated();
+    return;
+  }
+  std::vector<Bucket> next_buckets;
+  try {
+    next_buckets.resize(old_n * 2);
+  } catch (const std::bad_alloc&) {
+    // Degrade gracefully to pass-through saturated mode rather than leaking
+    // std::bad_alloc out of Insert (preserves 0% false-negative contract).
+    MarkSaturated();
+    return;
+  }
 
   const auto next_doublings = static_cast<uint8_t>(doublings_ + 1);
   const auto next_mask = static_cast<uint16_t>(

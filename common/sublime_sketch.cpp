@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -30,73 +31,21 @@ namespace tinylamb {
 
 namespace {
 
-constexpr std::array<uint64_t, 8> kRowSeeds = {
-    0x9e3779b97f4a7c15ULL, 0xbf58476d1ce4e5b9ULL, 0x94d049bb133111ebULL,
-    0xd6e8feb86659fd93ULL, 0xa0761d6478bd642fULL, 0xe7037ed1a0b428dbULL,
-    0x8ebc6af09c88c6e3ULL, 0x589965cc75374cc3ULL,
-};
+constexpr size_t kMinMaxOverflowEntries = 64;
+constexpr size_t kMaxMaxOverflowEntries = 65536;
+constexpr size_t kOverflowBudgetDivisor = 64;
 
-size_t FloorPow2(size_t v) noexcept {
-  if (v <= 1) {
-    return 1;
-  }
-  size_t p = 1;
-  while ((p << 1) <= v) {
-    p <<= 1;
-  }
-  return p;
+constexpr uint64_t SaturatingAddU64(uint64_t a, uint64_t b) noexcept {
+  return a > std::numeric_limits<uint64_t>::max() - b
+             ? std::numeric_limits<uint64_t>::max()
+             : a + b;
 }
 
-size_t CeilPow2(size_t v) noexcept {
-  if (v <= 1) {
-    return 1;
-  }
-  size_t p = 1;
-  while (p < v) {
-    p <<= 1;
-  }
-  return p;
+size_t FloorPow2(size_t v) noexcept {
+  return std::bit_floor(std::max<size_t>(v, 1));
 }
 
 }  // namespace
-
-inline uint64_t CountMinSketch::MixHash(uint64_t key, uint64_t seed) noexcept {
-  return SplitMix64Finalizer(key ^ seed);
-}
-
-CountMinSketch::CountMinSketch(size_t width_pow2, size_t depth)
-    : width_(CeilPow2(std::max<size_t>(width_pow2, 16))),
-      mask_(width_ - 1),
-      depth_(std::clamp<size_t>(depth, 1, kRowSeeds.size())),
-      counters_(width_ * depth_, 0) {}
-
-void CountMinSketch::Update(uint64_t key, uint64_t delta) noexcept {
-  if (delta == 0) {
-    return;
-  }
-  for (size_t r = 0; r < depth_; ++r) {
-    const size_t col = static_cast<size_t>(MixHash(key, kRowSeeds[r])) & mask_;
-    counters_[(r * width_) + col] += delta;
-  }
-}
-
-uint64_t CountMinSketch::Estimate(uint64_t key) const noexcept {
-  uint64_t best = std::numeric_limits<uint64_t>::max();
-  for (size_t r = 0; r < depth_; ++r) {
-    const size_t col = static_cast<size_t>(MixHash(key, kRowSeeds[r])) & mask_;
-    const uint64_t val = counters_[(r * width_) + col];
-    best = std::min(val, best);
-  }
-  return best;
-}
-
-size_t CountMinSketch::MemoryBytes() const noexcept {
-  return counters_.size() * sizeof(uint64_t);
-}
-
-void CountMinSketch::Clear() noexcept {
-  std::fill(counters_.begin(), counters_.end(), 0ULL);
-}
 
 inline uint64_t SublimeSketch::Mix64(uint64_t x) noexcept {
   return SplitMix64Finalizer(x ^ 0x9e3779b97f4a7c15ULL);
@@ -125,11 +74,20 @@ SublimeSketch::SublimeSketch(Options options) {
   heavy_mask_ = num_sets - 1;
 
   const size_t heavy_bytes = num_sets * sizeof(HeavySet);
+  const size_t overflow_bucket_bytes =
+      tail_overflow_.bucket_count() * sizeof(void*);
+  const size_t overhead_bytes =
+      heavy_bytes + overflow_bucket_bytes + sizeof(*this);
   const size_t tail_budget =
-      (budget > heavy_bytes) ? (budget - heavy_bytes) : 512;
+      (budget > overhead_bytes) ? (budget - overhead_bytes) : 512;
   const size_t per_row_bytes = tail_budget / tail_depth_;
   tail_width_ = std::max<size_t>(per_row_bytes / sizeof(uint16_t), 16);
   tail_counters_.assign(tail_width_ * tail_depth_, 0U);
+  max_overflow_entries_ =
+      options.max_overflow_entries > 0
+          ? options.max_overflow_entries
+          : std::clamp<size_t>(budget / kOverflowBudgetDivisor,
+                               kMinMaxOverflowEntries, kMaxMaxOverflowEntries);
 }
 
 void SublimeSketch::EvictToTail(uint64_t key, uint64_t count) {
@@ -145,8 +103,35 @@ void SublimeSketch::EvictToTail(uint64_t key, uint64_t count) {
   for (size_t r = 0; r < tail_depth_; ++r) {
     tail_counters_[(r * tail_width_) + TailCol(th, r)] = kTailSat;
   }
-  uint64_t& ov = tail_overflow_[key];
-  ov = std::max(ov, count);
+  const auto it = tail_overflow_.find(key);
+  if (it != tail_overflow_.end()) {
+    it->second = std::max(it->second, count);
+    return;
+  }
+  if (tail_overflow_.size() < max_overflow_entries_) {
+    tail_overflow_.emplace(key, count);
+    return;
+  }
+  tail_overflow_fallback_ = std::max(tail_overflow_fallback_, count);
+}
+
+uint64_t SublimeSketch::RecordTailOverflow(uint64_t key, uint16_t min_val,
+                                           uint64_t delta) {
+  const auto it = tail_overflow_.find(key);
+  if (it != tail_overflow_.end()) {
+    it->second =
+        SaturatingAddU64(std::max<uint64_t>(it->second, min_val), delta);
+    return it->second;
+  }
+  if (tail_overflow_.size() < max_overflow_entries_) {
+    const uint64_t base = std::max<uint64_t>(tail_overflow_fallback_, min_val);
+    const uint64_t next = SaturatingAddU64(base, delta);
+    tail_overflow_.emplace(key, next);
+    return next;
+  }
+  tail_overflow_fallback_ = SaturatingAddU64(
+      std::max<uint64_t>(tail_overflow_fallback_, min_val), delta);
+  return tail_overflow_fallback_;
 }
 
 uint64_t SublimeSketch::UpdateTailConservative(uint64_t key, uint64_t hash,
@@ -174,9 +159,7 @@ uint64_t SublimeSketch::UpdateTailConservative(uint64_t key, uint64_t hash,
     tail_counters_[i1] = kTailSat;
     tail_counters_[i2] = kTailSat;
     tail_counters_[i3] = kTailSat;
-    uint64_t& ov = tail_overflow_[key];
-    ov = std::max<uint64_t>(ov, min_val) + delta;
-    return ov;
+    return RecordTailOverflow(key, min_val, delta);
   }
 
   std::array<size_t, 4> idxs{};
@@ -196,9 +179,7 @@ uint64_t SublimeSketch::UpdateTailConservative(uint64_t key, uint64_t hash,
   for (size_t r = 0; r < tail_depth_; ++r) {
     tail_counters_[idxs[r]] = kTailSat;
   }
-  uint64_t& ov = tail_overflow_[key];
-  ov = std::max<uint64_t>(ov, min_val) + delta;
-  return ov;
+  return RecordTailOverflow(key, min_val, delta);
 }
 
 uint64_t SublimeSketch::QueryTail(uint64_t key, uint64_t hash) const noexcept {
@@ -214,7 +195,7 @@ uint64_t SublimeSketch::QueryTail(uint64_t key, uint64_t hash) const noexcept {
   if (it != tail_overflow_.end() && it->second > kTailSat) {
     return it->second;
   }
-  return kTailSat;
+  return std::max<uint64_t>(kTailSat, tail_overflow_fallback_);
 }
 
 void SublimeSketch::Update(uint64_t key, uint64_t delta) {
@@ -305,9 +286,13 @@ std::vector<std::pair<uint64_t, uint64_t>> SublimeSketch::TopK(size_t k) const {
 }
 
 size_t SublimeSketch::MemoryBytes() const noexcept {
-  return (heavy_sets_.size() * sizeof(HeavySet)) +
-         (tail_counters_.size() * sizeof(uint16_t)) +
-         (tail_overflow_.size() * (sizeof(uint64_t) * 2));
+  // Account for object footprint, reserved vector capacities, hash bucket
+  // array, and per-node storage for unordered_map entries.
+  constexpr size_t kOverflowEntryBytes = (sizeof(uint64_t) * 2) + sizeof(void*);
+  return sizeof(*this) + (heavy_sets_.capacity() * sizeof(HeavySet)) +
+         (tail_counters_.capacity() * sizeof(uint16_t)) +
+         (tail_overflow_.bucket_count() * sizeof(void*)) +
+         (tail_overflow_.size() * kOverflowEntryBytes);
 }
 
 void SublimeSketch::Clear() noexcept {
@@ -316,7 +301,8 @@ void SublimeSketch::Clear() noexcept {
     set.counts.fill(0ULL);
   }
   std::fill(tail_counters_.begin(), tail_counters_.end(), 0U);
-  tail_overflow_.clear();
+  std::unordered_map<uint64_t, uint64_t>().swap(tail_overflow_);
+  tail_overflow_fallback_ = 0;
 }
 
 }  // namespace tinylamb

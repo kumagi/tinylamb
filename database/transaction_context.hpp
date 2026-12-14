@@ -19,11 +19,13 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "common/string_util.hpp"
@@ -80,13 +82,44 @@ class ScopedActiveTempTableDb {
   uint64_t previous_;
 };
 
+struct ZeroScopeRegistry;
+
+std::shared_ptr<ZeroScopeRegistry> CaptureZeroScopeTempRegistry();
+std::optional<std::string> ResolveZeroScopeTempTable(
+    const ZeroScopeRegistry& registry, uint64_t db_instance_id,
+    std::string_view logical_name);
+void SetZeroScopeTempTable(const std::shared_ptr<ZeroScopeRegistry>& registry,
+                           uint64_t db_instance_id,
+                           std::string_view logical_name,
+                           std::string_view physical_name);
+bool EraseZeroScopeTempTable(const std::shared_ptr<ZeroScopeRegistry>& registry,
+                             uint64_t db_instance_id,
+                             std::string_view logical_name);
+
 std::string MakeTempTablePhysicalName(uint64_t session_id,
                                       std::string_view logical_name);
 bool ConsumeMintedTempTablePhysicalName(std::string_view physical_name);
+// Legacy compatibility shims kept for database_extra_test; prefer the
+// mutex-protected value-returning/mutating helpers below.
 TempTableRegistryMap& TempTableRegistry(uint64_t db_instance_id);
 const TempTableRegistryMap* FindTempTableRegistry(uint64_t db_instance_id);
+TempTableRegistryMap SnapshotSessionTempTables(uint64_t db_instance_id);
+TempTableRegistryMap SnapshotSessionTempTables(uint64_t session_id,
+                                               uint64_t db_instance_id);
 std::optional<std::string> ResolveSessionTempTable(
     uint64_t db_instance_id, std::string_view logical_name);
+std::optional<std::string> ResolveSessionTempTable(
+    uint64_t session_id, uint64_t db_instance_id,
+    std::string_view logical_name);
+void SetSessionTempTable(uint64_t db_instance_id, std::string_view logical_name,
+                         std::string_view physical_name);
+void SetSessionTempTable(uint64_t session_id, uint64_t db_instance_id,
+                         std::string_view logical_name,
+                         std::string_view physical_name);
+bool EraseSessionTempTable(uint64_t db_instance_id,
+                           std::string_view logical_name);
+bool EraseSessionTempTable(uint64_t session_id, uint64_t db_instance_id,
+                           std::string_view logical_name);
 bool HasAnySessionTempTables() noexcept;
 std::vector<std::string> CollectAndClearSessionTempTables(
     uint64_t db_instance_id);
@@ -117,7 +150,10 @@ class TransactionContext {
         catalog_(catalog),
         catalog_alive_(catalog != nullptr ? catalog->AliveToken()
                                           : std::weak_ptr<const uint8_t>{}),
-        temp_session_scope_(TempTableSessionScope()) {}
+        temp_session_scope_(TempTableSessionScope()),
+        zero_scope_registry_(temp_session_scope_ == 0
+                                 ? CaptureZeroScopeTempRegistry()
+                                 : nullptr) {}
   TransactionContext(const TransactionContext&) = delete;
   TransactionContext& operator=(const TransactionContext&) = delete;
   TransactionContext(TransactionContext&& o) noexcept
@@ -127,6 +163,7 @@ class TransactionContext {
         stats_(std::move(o.stats_)),
         catalog_alive_(std::move(o.catalog_alive_)),
         temp_session_scope_(std::exchange(o.temp_session_scope_, 0)),
+        zero_scope_registry_(std::move(o.zero_scope_registry_)),
         evaluation_context_(o.evaluation_context_),
         execution_runtime_(o.execution_runtime_) {
     o.catalog_alive_.reset();
@@ -149,6 +186,7 @@ class TransactionContext {
     catalog_ = std::exchange(o.catalog_, nullptr);
     catalog_alive_ = std::move(o.catalog_alive_);
     temp_session_scope_ = std::exchange(o.temp_session_scope_, 0);
+    zero_scope_registry_ = std::move(o.zero_scope_registry_);
     o.catalog_alive_.reset();
     // Caches belong to the old context; the moved-in txn must not reuse them.
     // Clear the source too so a moved-from handle cannot observe stale
@@ -277,12 +315,15 @@ class TransactionContext {
       catalog_->BumpCatalogEpoch();
     }
   }
+  std::optional<std::string> ResolveTempTableName(
+      std::string_view logical_name) const;
   static bool LookupThreadRuntimeOverride(
       const TransactionContext* owner,
       relational_detail::ExecutionRuntime** out);
 
   std::weak_ptr<const uint8_t> catalog_alive_;
   uint64_t temp_session_scope_{0};
+  std::shared_ptr<ZeroScopeRegistry> zero_scope_registry_;
   mutable std::mutex cache_mutex_;
   mutable std::atomic<uint32_t> runtime_override_depth_{0};
   EvaluationContext* evaluation_context_{nullptr};

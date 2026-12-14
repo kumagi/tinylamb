@@ -1169,7 +1169,7 @@ uint64_t VarcharCountWith(const PaxChunk& chunk, slot_t col,
 }
 
 uint64_t VarcharGateAndRecord(const PaxChunk& chunk, slot_t col,
-                              const Schema* sc, WorkloadTracker* workload) {
+                              const Schema* sc) {
   if (col >= chunk.GetFooter().column_count) {
     return 0;
   }
@@ -1177,18 +1177,14 @@ uint64_t VarcharGateAndRecord(const PaxChunk& chunk, slot_t col,
                         sc->GetColumn(col).Type() != ValueType::kVarChar)) {
     return 0;  // predicate pushdown is a varchar-column surface
   }
-  if (workload != nullptr && sc != nullptr) {
-    workload->RecordFilter(*sc, col);
-  }
   return 1;  // gate passed
 }
 
 }  // namespace
 
 uint64_t VarcharFilterCount(const PaxChunk& chunk, slot_t col, StrScanOp op,
-                            std::string_view needle, const Schema* sc,
-                            WorkloadTracker* workload) {
-  if (VarcharGateAndRecord(chunk, col, sc, workload) == 0U) {
+                            std::string_view needle, const Schema* sc) {
+  if (VarcharGateAndRecord(chunk, col, sc) == 0U) {
     return 0;
   }
   StrPredicate p;
@@ -1199,9 +1195,9 @@ uint64_t VarcharFilterCount(const PaxChunk& chunk, slot_t col, StrScanOp op,
 
 uint64_t VarcharRangeCount(const PaxChunk& chunk, slot_t col,
                            std::optional<std::string_view> lo,
-                           std::optional<std::string_view> hi, const Schema* sc,
-                           WorkloadTracker* workload) {
-  if (VarcharGateAndRecord(chunk, col, sc, workload) == 0U) {
+                           std::optional<std::string_view> hi,
+                           const Schema* sc) {
+  if (VarcharGateAndRecord(chunk, col, sc) == 0U) {
     return 0;
   }
   if (lo.has_value() && hi.has_value() && *lo >= *hi) {
@@ -1289,9 +1285,8 @@ PaxSelectionVector VarcharSelectionWith(const PaxChunk& chunk, slot_t col,
 
 PaxSelectionVector VarcharFilterSelection(const PaxChunk& chunk, slot_t col,
                                           StrScanOp op, std::string_view needle,
-                                          const Schema* sc,
-                                          WorkloadTracker* workload) {
-  if (VarcharGateAndRecord(chunk, col, sc, workload) == 0U) {
+                                          const Schema* sc) {
+  if (VarcharGateAndRecord(chunk, col, sc) == 0U) {
     return {};
   }
   StrPredicate p;
@@ -1303,9 +1298,8 @@ PaxSelectionVector VarcharFilterSelection(const PaxChunk& chunk, slot_t col,
 PaxSelectionVector VarcharRangeSelection(const PaxChunk& chunk, slot_t col,
                                          std::optional<std::string_view> lo,
                                          std::optional<std::string_view> hi,
-                                         const Schema* sc,
-                                         WorkloadTracker* workload) {
-  if (VarcharGateAndRecord(chunk, col, sc, workload) == 0U) {
+                                         const Schema* sc) {
+  if (VarcharGateAndRecord(chunk, col, sc) == 0U) {
     return {};
   }
   if (lo.has_value() && hi.has_value() && *lo >= *hi) {

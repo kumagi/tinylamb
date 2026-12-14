@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <functional>
 #include <limits>
+#include <list>
 #include <mutex>
 #include <optional>
 #include <ostream>
@@ -270,6 +271,18 @@ class Database final : public CatalogReader {
   void SetBeforeOolGcTableScanHookForTest(std::function<void()> hook) {
     before_ool_gc_table_scan_hook_for_test_ = std::move(hook);
   }
+  void SetBeforeCompactIndexCommitHookForTest(std::function<Status()> hook) {
+    before_compact_index_commit_hook_for_test_ = std::move(hook);
+  }
+  void SetBeforeCreateIndexCatalogCommitHookForTest(
+      std::function<void()> hook) {
+    std::scoped_lock lock(test_hook_mu_);
+    before_create_index_catalog_commit_hook_for_test_ = std::move(hook);
+  }
+  void SetBeforeDropTableDestroyHookForTest(std::function<void()> hook) {
+    std::scoped_lock lock(test_hook_mu_);
+    before_drop_table_destroy_hook_for_test_ = std::move(hook);
+  }
 
   // Compacts `schema_name`'s committed RowPage chain into an immutable `.tlcs`
   // columnar file alongside `<db>.db` and replaces the in-memory pages with
@@ -312,8 +325,11 @@ class Database final : public CatalogReader {
   // Transactions whose SnapshotTimestamp() predates this timestamp may read a
   // pre-DDL catalog image while SchemaEpoch() has already advanced, so they
   // must not read or populate epoch-keyed caches.
-  [[nodiscard]] uint64_t LastCatalogCommitTimestamp() const noexcept {
+  [[nodiscard]] uint64_t LastCatalogCommitTimestamp() const noexcept override {
     return last_catalog_commit_ts_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] bool TracksCatalogCommitTimestamp() const noexcept override {
+    return true;
   }
   void RecordCatalogCommitTimestamp(uint64_t commit_ts) noexcept {
     uint64_t current = last_catalog_commit_ts_.load(std::memory_order_relaxed);
@@ -390,6 +406,55 @@ class Database final : public CatalogReader {
   mutable std::shared_mutex tlcs_attach_mu_;
   std::unordered_set<page_id_t> tlcs_probed_pids_;
 
+  struct CaseInsensitiveHash {
+    using is_transparent = void;
+    [[nodiscard]] size_t operator()(std::string_view sv) const noexcept {
+      size_t h = 14695981039346656037ULL;
+      for (unsigned char c : sv) {
+        if (c >= 'A' && c <= 'Z') {
+          c = static_cast<unsigned char>(c - 'A' + 'a');
+        }
+        h ^= c;
+        h *= 1099511628211ULL;
+      }
+      return h;
+    }
+  };
+  struct CaseInsensitiveEqual {
+    using is_transparent = void;
+    [[nodiscard]] bool operator()(std::string_view a,
+                                  std::string_view b) const noexcept {
+      if (a.size() != b.size()) {
+        return false;
+      }
+      for (size_t i = 0; i < a.size(); ++i) {
+        auto ca = static_cast<unsigned char>(a[i]);
+        auto cb = static_cast<unsigned char>(b[i]);
+        if (ca >= 'A' && ca <= 'Z') {
+          ca = static_cast<unsigned char>(ca - 'A' + 'a');
+        }
+        if (cb >= 'A' && cb <= 'Z') {
+          cb = static_cast<unsigned char>(cb - 'A' + 'a');
+        }
+        if (ca != cb) {
+          return false;
+        }
+      }
+      return true;
+    }
+  };
+  struct SharedTableCacheEntry {
+    Table table;
+    std::list<std::string>::iterator lru_it;
+  };
+  mutable std::shared_mutex shared_table_cache_mu_;
+  uint64_t shared_table_cache_epoch_{0};
+  uint64_t shared_table_cache_commit_ts_{0};
+  std::list<std::string> shared_table_cache_lru_;
+  std::unordered_map<std::string, SharedTableCacheEntry, CaseInsensitiveHash,
+                     CaseInsensitiveEqual>
+      shared_table_cache_;
+
   StatusOr<std::string> ReadTableCatalogEntry(TransactionContext& ctx,
                                               std::string_view name);
   Status MaybeAttachBackingTlcs(Table& table);
@@ -411,6 +476,10 @@ class Database final : public CatalogReader {
   std::atomic<uint64_t> last_catalog_commit_ts_{0};
   std::atomic<bool> auto_tlcs_in_progress_{false};
   std::function<void()> before_ool_gc_table_scan_hook_for_test_;
+  std::function<Status()> before_compact_index_commit_hook_for_test_;
+  mutable std::mutex test_hook_mu_;
+  std::function<void()> before_create_index_catalog_commit_hook_for_test_;
+  std::function<void()> before_drop_table_destroy_hook_for_test_;
 
   bool TryAutoCompactTable(TransactionContext& ctx,
                            std::string_view schema_name);

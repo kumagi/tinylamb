@@ -44,21 +44,15 @@
 namespace tinylamb::fuzz {
 namespace {
 
-constexpr std::array<const char*, 68> kForceNames = {
-    "ARITH",     "SPARSE",      "ANSFOR",        "OPRLE",         "XORFORC",
-    "GORILLAC",  "CHIMPC",      "PLA",           "INTERP",        "RLEIDX",
-    "DELTAPFOR", "ELIASFANO",   "RLEBP",         "WAH",           "BITMAP",
-    "SIMPLE8B",  "FREQ",        "RLEX",          "DICTX",         "ALP",
-    "PBITS",     "BP128",       "QPP",           "RLE8",          "RLEDELTA",
-    "WAVELETR",  "CHIMP",       "GORILLA",       "PATAS",         "RLE",
-    "FORBP",     "DELTAFP",     "XORFOR",        "DELTABITWEAVE", "PFOR",
-    "RLEDICT",   "DICT",        "OPDICT",        "STREAMVBYTE",   "D2PFOR",
-    "HUFFDICT",  "BITWEAVE",    "WAVELET",       "DELTAFOR",      "BYTESLICE",
-    "DDRICE",    "DELTAVARINT", "CHIMP128",      "ALPRDTANS",     "SIMDFOR",
-    "DELTASIMD", "S4",          "TOPK",          "FSST",          "FRONTCODE",
-    "PLAIN",     "CONST",       "SFOR",          "MOD",           "TILEDICT",
-    "EXPFOR",    "SORTDICT",    "LANES",         "POSTINGS",      "TEMPLATE",
-    "DSTREAM",   "FASTPFOR",    "DELTAFASTPFOR",
+constexpr std::array<const char*, 36> kForceNames = {
+    "PLAIN",         "CONST",  "RLE",       "FORBP",       "DICT",
+    "DELTAFP",       "BITMAP", "BITWEAVE",  "ELIASFANO",   "FSST",
+    "PFOR",          "ALP",    "FRONTCODE", "OPDICT",      "RLEDICT",
+    "FREQ",          "DICTX",  "ARITH",     "SPARSE",      "OPRLE",
+    "RLEBP",         "BP128",  "RLEDELTA",  "CHIMP128",    "ALPRDTANS",
+    "PATAS",         "PLA",    "RLEIDX",    "STREAMVBYTE", "TOPK",
+    "MOD",           "LANES",  "TEMPLATE",  "DSTREAM",     "FASTPFOR",
+    "DELTAFASTPFOR",
 };
 constexpr size_t kForceCount = kForceNames.size();
 

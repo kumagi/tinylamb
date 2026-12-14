@@ -26,26 +26,6 @@
 
 namespace tinylamb {
 
-// Standard Count-Min Sketch (baseline for apples-to-apples comparison at equal
-// memory budget).
-class CountMinSketch {
- public:
-  CountMinSketch(size_t width_pow2, size_t depth = 4);
-
-  void Update(uint64_t key, uint64_t delta = 1) noexcept;
-  [[nodiscard]] uint64_t Estimate(uint64_t key) const noexcept;
-  [[nodiscard]] size_t MemoryBytes() const noexcept;
-  void Clear() noexcept;
-
- private:
-  static inline uint64_t MixHash(uint64_t key, uint64_t seed) noexcept;
-
-  size_t width_{0};
-  size_t mask_{0};
-  size_t depth_{4};
-  std::vector<uint64_t> counters_;
-};
-
 // Sublime: Sublinear Error & Space for Unbounded Skewed Streams
 // (Eslami, Bercea, Pagh, Dayan — SIGMOD 2026 Best Research Paper Honorable
 // Mention).
@@ -67,10 +47,14 @@ class SublimeSketch {
     // Total memory budget in bytes (split between heavy-hitter filter and tail
     // sketch). Default: 32 KiB.
     size_t memory_budget_bytes{32768};
-    // Fraction of memory allocated to the 4-way heavy-hitter filter (0.05..0.5).
+    // Fraction of memory allocated to the 4-way heavy-hitter filter
+    // (0.05..0.5).
     double heavy_fraction{0.25};
     // Number of hash rows in the tail sketch (1..4).
     size_t tail_depth{4};
+    // Maximum distinct entries tracked in the exact tail-overflow map.
+    // 0 selects a budget-derived cap clamped to [64, 65536].
+    size_t max_overflow_entries{0};
   };
 
   SublimeSketch();
@@ -88,6 +72,9 @@ class SublimeSketch {
     return heavy_sets_.size() * kWays;
   }
   [[nodiscard]] size_t TailWidth() const noexcept { return tail_width_; }
+  [[nodiscard]] size_t MaxOverflowEntries() const noexcept {
+    return max_overflow_entries_;
+  }
   void Clear() noexcept;
 
  private:
@@ -102,6 +89,7 @@ class SublimeSketch {
   static inline uint64_t Mix64(uint64_t x) noexcept;
   inline size_t TailCol(uint64_t hash, size_t row) const noexcept;
   void EvictToTail(uint64_t key, uint64_t count);
+  uint64_t RecordTailOverflow(uint64_t key, uint16_t min_val, uint64_t delta);
   uint64_t UpdateTailConservative(uint64_t key, uint64_t hash, uint64_t delta);
   [[nodiscard]] uint64_t QueryTail(uint64_t key, uint64_t hash) const noexcept;
 
@@ -109,8 +97,10 @@ class SublimeSketch {
   std::vector<HeavySet> heavy_sets_;
   size_t tail_width_{0};
   size_t tail_depth_{4};
+  size_t max_overflow_entries_{0};
   std::vector<uint16_t> tail_counters_;
   std::unordered_map<uint64_t, uint64_t> tail_overflow_;
+  uint64_t tail_overflow_fallback_{0};
 };
 
 }  // namespace tinylamb

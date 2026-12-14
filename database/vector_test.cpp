@@ -2074,5 +2074,116 @@ TEST_F(VectorSqlTest, DropVectorIndexReleasesGraphAndStopsDeltaTracking) {
   EXPECT_FALSE(inc->HasVectorIndex());
 }
 
+TEST_F(VectorSqlTest,
+       PersistedHnswSidecarDeserializesAcrossCheckpointReopenAndRejectsBad) {
+  ASSERT_TRUE(
+      Exec("CREATE TABLE vec_persist (id INT64, v VECTOR(4))").HasValue());
+  const std::vector<std::vector<float>> vecs = {
+      {1.0F, 0.0F, 0.0F, 0.0F}, {0.9F, 0.1F, 0.0F, 0.0F},
+      {0.0F, 1.0F, 0.0F, 0.0F}, {0.0F, 0.0F, 1.0F, 0.0F},
+      {0.0F, 0.0F, 0.0F, 1.0F}, {-1.0F, 0.0F, 0.0F, 0.0F},
+  };
+  {
+    auto ctx = db_->BeginContext();
+    auto tbl_or = db_->GetTable(ctx, "vec_persist");
+    ASSERT_TRUE(tbl_or.HasValue());
+    for (size_t i = 0; i < vecs.size(); ++i) {
+      ASSERT_TRUE(
+          tbl_or.Value()
+              .Insert(ctx.txn_,
+                      Row({Value(static_cast<int64_t>(i)),
+                           Value::VectorFromPayload(MakePayload(vecs[i]))}))
+              .HasValue());
+    }
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  {
+    auto ctx = db_->BeginContext();
+    ASSERT_EQ(db_->CreateVectorIndex(
+                  ctx, "vec_persist",
+                  IndexSchema("idx_persist", {1}, {}, IndexMode::kNonUnique)),
+              Status::kSuccess);
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  page_id_t first_pid = 0;
+  {
+    auto ctx = db_->BeginReadOnlyContext();
+    auto tbl_or = db_->GetTable(ctx, "vec_persist");
+    ASSERT_TRUE(tbl_or.HasValue());
+    first_pid = tbl_or.Value().FirstPageId();
+  }
+  ASSERT_GT(first_pid, 0U);
+  ASSERT_EQ(db_->WriteCheckpoint().GetStatus(), Status::kSuccess);
+
+  const std::string sidecar_path =
+      Table::HnswSidecarPath(db_name_ + ".db", first_pid, "idx_persist");
+  ASSERT_TRUE(std::filesystem::exists(sidecar_path));
+
+  auto lsn_mismatch =
+      Table::TryReadHnswSidecar(sidecar_path, /*expected_dim=*/4, HnswParams{},
+                                /*expected_wal_lsn=*/1);
+  EXPECT_EQ(lsn_mismatch.GetStatus().GetCode(), StatusCode::kConflicts);
+
+  {
+    const std::string bad_path = sidecar_path + ".bad";
+    std::error_code ec;
+    ASSERT_TRUE(std::filesystem::copy_file(
+        sidecar_path, bad_path,
+        std::filesystem::copy_options::overwrite_existing, ec));
+    {
+      std::fstream bad_file(bad_path, std::ios::in | std::ios::out |
+                                          std::ios::binary | std::ios::ate);
+      const std::streamoff sz = bad_file.tellg();
+      ASSERT_GT(sz, 40);
+      bad_file.seekp(sz - 1);
+      bad_file.seekg(sz - 1);
+      char tail = 0;
+      bad_file.get(tail);
+      bad_file.seekp(sz - 1);
+      tail ^= static_cast<char>(0xFF);
+      bad_file.put(tail);
+    }
+    auto corrupt = Table::TryReadHnswSidecar(
+        bad_path, /*expected_dim=*/4, HnswParams{}, db_->DurableWalLSN());
+    std::filesystem::remove(bad_path, ec);
+    EXPECT_EQ(corrupt.GetStatus().GetCode(), StatusCode::kCorrupt);
+  }
+
+  db_.reset();
+  auto reopened_or = Database::Create(db_name_);
+  ASSERT_TRUE(reopened_or.HasValue()) << reopened_or.GetStatus();
+  db_ = std::move(reopened_or.Value());
+
+  const std::string q_target = MakePayload({0.0F, 0.0F, 1.0F, 0.0F});
+  std::atomic<bool> failed{false};
+  std::vector<std::thread> readers;
+  readers.reserve(4);
+  for (int t = 0; t < 4; ++t) {
+    readers.emplace_back([&] {
+      auto ro = db_->BeginReadOnlyContext();
+      auto tbl_or = db_->GetTable(ro, "vec_persist");
+      if (!tbl_or.HasValue()) {
+        failed.store(true, std::memory_order_relaxed);
+        return;
+      }
+      auto hits = tbl_or.Value().VectorSearch(ro.txn_, "idx_persist", q_target,
+                                              /*k=*/1, /*ef_search=*/32);
+      if (!hits.HasValue() || hits.Value().empty() ||
+          hits.Value()[0].first[0].value.int_value != 3) {
+        failed.store(true, std::memory_order_relaxed);
+      }
+      if (ro.PreCommit() != Status::kSuccess) {
+        failed.store(true, std::memory_order_relaxed);
+      }
+    });
+  }
+  for (std::thread& r : readers) {
+    r.join();
+  }
+  EXPECT_FALSE(failed.load());
+  db_->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -13,7 +13,9 @@
 #include <utility>
 
 #include "common/fulltext_analyzer.hpp"
+#include "common/hash.hpp"
 #include "common/log_message.hpp"
+#include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
 #include "index/index.hpp"
 #include "index/lsm_index.hpp"
@@ -47,7 +49,7 @@ std::array<StaleCounterShard, kStaleCounterShards>& StaleCounters() noexcept {
 }
 
 size_t StaleCounterShardIndex(page_id_t index_root) noexcept {
-  return static_cast<size_t>((index_root * 11400714819323198485ULL) >> 58U) &
+  return static_cast<size_t>(SplitMix64(index_root)) &
          (kStaleCounterShards - 1);
 }
 
@@ -95,12 +97,58 @@ bool PositionLess(const RowPosition& a, const RowPosition& b) {
   return a.page_id != b.page_id ? a.page_id < b.page_id : a.slot < b.slot;
 }
 
+bool TryGrowVectorBudgeted(std::vector<RowPosition>* vec,
+                           ProcessMemoryCharge* charge,
+                           size_t remaining_budget) {
+  const size_t cur_size = vec->size();
+  if (cur_size < vec->capacity()) {
+    return true;
+  }
+  const size_t max_cap =
+      remaining_budget > std::numeric_limits<size_t>::max() - cur_size
+          ? std::numeric_limits<size_t>::max()
+          : cur_size + remaining_budget;
+  const size_t cur_cap = vec->capacity();
+  size_t target_cap = cur_cap == 0 ? 64 : std::min(max_cap, cur_cap * 2);
+  if (target_cap <= cur_size) {
+    target_cap = std::min(max_cap, cur_size + 1);
+  }
+  if (target_cap <= cur_cap) {
+    return false;
+  }
+  const size_t have_bytes = charge->Bytes();
+  size_t want_bytes = target_cap * sizeof(RowPosition);
+  if (want_bytes > have_bytes && !charge->TryAdd(want_bytes - have_bytes)) {
+    if (target_cap > cur_size + 1) {
+      target_cap = cur_size + 1;
+      want_bytes = target_cap * sizeof(RowPosition);
+      if (want_bytes > have_bytes && !charge->TryAdd(want_bytes - have_bytes)) {
+        return false;
+      }
+    } else {
+      return false;
+    }
+  }
+  vec->reserve(target_cap);
+  return true;
+}
+
+void SyncChargeDown(const std::vector<RowPosition>& vec,
+                    ProcessMemoryCharge* charge) noexcept {
+  const size_t actual_bytes = vec.capacity() * sizeof(RowPosition);
+  const size_t have_bytes = charge->Bytes();
+  if (have_bytes > actual_bytes) {
+    charge->Release(have_bytes - actual_bytes);
+  }
+}
+
 // Reads the positions of every posting in [begin, end]. Returns false when
-// the budget ran out first.
+// the posting or memory budget ran out first.
 StatusOr<bool> ReadPostings(Transaction& txn, const Index& index,
                             const std::string& begin, const std::string& end,
                             size_t budget, size_t* read,
-                            std::vector<RowPosition>* out) {
+                            std::vector<RowPosition>* out,
+                            ProcessMemoryCharge* charge) {
   std::unique_ptr<LsmScanCursor> cursor =
       txn.GetPageManager()->OpenLsmScanCursor(index.Root(), begin, end, &txn);
   if (cursor == nullptr) {
@@ -112,6 +160,9 @@ StatusOr<bool> ReadPostings(Transaction& txn, const Index& index,
     if (*read >= budget) {
       return false;
     }
+    if (!TryGrowVectorBudgeted(out, charge, budget - *read)) {
+      return false;
+    }
     ++*read;
     ASSIGN_OR_RETURN(RowPosition, pos, PositionOf(entry.first));
     out->push_back(pos);
@@ -120,11 +171,26 @@ StatusOr<bool> ReadPostings(Transaction& txn, const Index& index,
   return true;
 }
 
-std::vector<RowPosition> Intersect(const std::vector<RowPosition>& a,
-                                   const std::vector<RowPosition>& b) {
-  std::vector<RowPosition> result;
-  std::ranges::set_intersection(a, b, std::back_inserter(result), PositionLess);
-  return result;
+void IntersectInPlace(std::vector<RowPosition>* a,
+                      const std::vector<RowPosition>& b) {
+  size_t out = 0;
+  size_t ia = 0;
+  size_t ib = 0;
+  while (ia < a->size() && ib < b.size()) {
+    if (PositionLess((*a)[ia], b[ib])) {
+      ++ia;
+    } else if (PositionLess(b[ib], (*a)[ia])) {
+      ++ib;
+    } else {
+      if (out != ia) {
+        (*a)[out] = (*a)[ia];
+      }
+      ++out;
+      ++ia;
+      ++ib;
+    }
+  }
+  a->resize(out);
 }
 
 // One posting list of a query: the postings of one gram, or of every gram
@@ -410,6 +476,8 @@ StatusOr<SearchCandidates> CollectSearchCandidates(Transaction& txn,
                                               list.end, posting_budget + 1);
   }
   std::ranges::stable_sort(lists, {}, &PostingList::estimate);
+  auto result_charge =
+      std::make_shared<ProcessMemoryCharge>(MemoryPoolKind::kStorage);
   for (const PostingList& list : lists) {
     if (result.lists_read > 0 &&
         (result.positions.empty() ||
@@ -417,10 +485,11 @@ StatusOr<SearchCandidates> CollectSearchCandidates(Transaction& txn,
       break;  // the rest are longer still (sorted by estimate)
     }
     std::vector<RowPosition> positions;
+    ProcessMemoryCharge list_charge(MemoryPoolKind::kStorage);
     ASSIGN_OR_RETURN(
         bool, complete,
         ReadPostings(txn, index, list.begin, list.end, posting_budget,
-                     &result.postings_read, &positions));
+                     &result.postings_read, &positions, &list_charge));
     if (!complete) {
       if (result.lists_read == 0) {
         result.over_budget = true;
@@ -434,9 +503,17 @@ StatusOr<SearchCandidates> CollectSearchCandidates(Transaction& txn,
       positions.erase(duplicates.begin(), duplicates.end());
     }
     const size_t before = result.positions.size();
-    result.positions = result.lists_read == 0
-                           ? std::move(positions)
-                           : Intersect(result.positions, positions);
+    if (result.lists_read == 0) {
+      result.positions = std::move(positions);
+      list_charge.TransferTo(*result_charge, list_charge.Bytes());
+    } else {
+      IntersectInPlace(&result.positions, positions);
+    }
+    if (result.positions.capacity() > 64 &&
+        result.positions.capacity() > result.positions.size() * 2) {
+      result.positions.shrink_to_fit();
+      SyncChargeDown(result.positions, result_charge.get());
+    }
     ++result.lists_read;
     if (result.lists_read > 1 &&
         result.positions.size() * kReadRatio > before * (kReadRatio - 1)) {
@@ -446,6 +523,7 @@ StatusOr<SearchCandidates> CollectSearchCandidates(Transaction& txn,
       break;
     }
   }
+  result.memory_guard = std::move(result_charge);
   return result;
 }
 

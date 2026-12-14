@@ -504,6 +504,7 @@ Status MemTable::Sync(std::vector<char>* blob_out,
   // Writers only ever contend here, briefly, on their own shard.
   bool any = false;
   bool any_sealed = false;
+  size_t pending = 0;
   for (Shard& s : shards_) {
     std::scoped_lock lk(s.lock);
     if (!s.sealed.Empty()) {
@@ -513,10 +514,12 @@ Status MemTable::Sync(std::vector<char>* blob_out,
       // writes flushed before the leftovers they supersede), breaking both
       // the newest-wins point read and the generation ranking.
       any_sealed = true;
+      pending += s.sealed.Size();
     } else if (!s.active.Empty()) {
       s.active.Swap(s.sealed);
       s.draining = true;
       any = true;
+      pending += s.sealed.Size();
     }
   }
   if (!any && !any_sealed) {
@@ -546,13 +549,6 @@ Status MemTable::Sync(std::vector<char>* blob_out,
   };
   std::vector<Cursor> heap;
   heap.reserve(static_cast<size_t>(kNumShards));
-  size_t pending = 0;
-  {
-    for (Shard& s : shards_) {
-      std::scoped_lock lk(s.lock);
-      pending += s.sealed.Size();
-    }
-  }
   blob_out->clear();
   key_run_out->clear();
   row_run_out->clear();

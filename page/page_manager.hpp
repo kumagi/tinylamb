@@ -19,6 +19,7 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -39,6 +40,7 @@
 
 #include "common/constants.hpp"
 #include "common/flat_hash_map.hpp"
+#include "common/hash.hpp"
 #include "common/log_message.hpp"
 #include "common/memory_budget.hpp"
 #include "common/status_or.hpp"
@@ -340,6 +342,47 @@ class PageManager {
       page_id_t first_pid, const std::vector<page_id_t>& old_pids,
       const std::vector<uint32_t>& block_row_counts, lsn_t commit_lsn,
       const std::vector<page_id_t>& extra_stub_pids = {});
+
+  class ColumnarStubInstallGuard {
+   public:
+    ColumnarStubInstallGuard() = default;
+    ColumnarStubInstallGuard(const ColumnarStubInstallGuard&) = delete;
+    ColumnarStubInstallGuard& operator=(const ColumnarStubInstallGuard&) =
+        delete;
+    ColumnarStubInstallGuard(ColumnarStubInstallGuard&& o) noexcept;
+    ColumnarStubInstallGuard& operator=(ColumnarStubInstallGuard&& o) noexcept;
+    ~ColumnarStubInstallGuard();
+
+    [[nodiscard]] bool Active() const noexcept { return active_; }
+    [[nodiscard]] const std::vector<page_id_t>& InstalledPids() const noexcept {
+      return installed_pids_;
+    }
+    void Commit() noexcept;
+    Status Rollback() noexcept;
+
+   private:
+    friend class PageManager;
+    PageManager* pm_{nullptr};
+    std::unique_lock<std::shared_mutex> stub_install_lk_{};
+    page_id_t first_pid_{0};
+    lsn_t commit_lsn_{0};
+    bool has_prev_table_tail_{false};
+    page_id_t prev_table_tail_{0};
+    std::vector<page_id_t> old_pids_;
+    std::vector<std::shared_ptr<Page>> old_pages_;
+    std::vector<std::pair<page_id_t, EvictedPageDesc>> evicted_descs_;
+    std::vector<page_id_t> installed_pids_;
+    std::vector<page_id_t> added_pids_;
+    std::vector<page_id_t> retired_old_pids_;
+    std::vector<std::pair<page_id_t, uint64_t>> retired_overlays_;
+    bool active_{false};
+  };
+
+  StatusOr<ColumnarStubInstallGuard> BeginColumnarStubReplacement(
+      page_id_t first_pid, const std::vector<page_id_t>& old_pids,
+      const std::vector<uint32_t>& block_row_counts, lsn_t commit_lsn,
+      const std::vector<page_id_t>& extra_stub_pids = {});
+
   Status HydrateColumnarStubPage(page_id_t page_id,
                                  std::vector<std::string>&& encoded_rows);
 
@@ -403,19 +446,12 @@ class PageManager {
   Status LsmDelete(Transaction& txn, page_id_t tree_id, std::string_view key);
   StatusOr<std::string> LsmRead(page_id_t tree_id, std::string_view key,
                                 const Transaction* reader = nullptr) const;
-  std::vector<std::pair<std::string, std::string>> LsmScanRange(
-      page_id_t tree_id, std::string_view begin, std::string_view end,
-      bool ascending, const Transaction* reader = nullptr,
-      Status* status_out = nullptr) const;
-
-  // Lazy ascending or descending variant of LsmScanRange: takes the same
-  // one-shot visibility snapshot at open time, then yields resolved live
-  // (key, value) pairs on demand so early-terminating consumers (LIMIT
-  // pushdown, DESC LIMIT 1) never materialize the whole range. The emitted
-  // sequence is identical to draining LsmScanRange(..., ascending, ...). The
-  // returned cursor owns a duplicated LSM file descriptor, so it stays
-  // readable across LSM file-generation rotation; `reader` provides the
-  // same MVCC/transaction-local visibility rules as LsmScanRange.
+  // Lazy ascending or descending range scan: takes a one-shot visibility
+  // snapshot at open time, then yields resolved live (key, value) pairs on
+  // demand so early-terminating consumers (LIMIT pushdown, DESC LIMIT 1) never
+  // materialize the whole range. The returned cursor owns a duplicated LSM
+  // file descriptor, so it stays readable across LSM file-generation
+  // rotation; `reader` provides MVCC/transaction-local visibility filtering.
   std::unique_ptr<LsmScanCursor> OpenLsmScanCursor(
       page_id_t tree_id, std::string_view begin, std::string_view end,
       const Transaction* reader = nullptr, bool ascending = true) const;
@@ -590,6 +626,8 @@ class PageManager {
   [[nodiscard]] std::string BlocksFilePath(uint64_t generation) const;
   [[nodiscard]] std::string LsmFilePath(uint64_t generation) const;
   static constexpr size_t kNumBlockShards = 64;
+  static_assert(std::has_single_bit(kNumBlockShards));
+  static_assert(kNumBlockShards <= 64);
   static constexpr size_t kBlockShardMask = kNumBlockShards - 1;
 
   struct alignas(64) BlockShard {
@@ -614,7 +652,7 @@ class PageManager {
 
   [[nodiscard]] static constexpr size_t BlockShardIndex(
       page_id_t pid) noexcept {
-    return static_cast<size_t>(pid & kBlockShardMask);
+    return static_cast<size_t>(SplitMix64(pid) & kBlockShardMask);
   }
   [[nodiscard]] BlockShard& BlockShardFor(page_id_t pid) noexcept {
     return block_shards_[BlockShardIndex(pid)];
@@ -760,7 +798,8 @@ class PageManager {
   mutable std::mutex checkpoint_io_mu_;
   int lock_fd_{-1};
 
-  // 64-sharded resident block map and per-shard eviction FIFO (`pid & 63`).
+  // 64-sharded resident block map and per-shard eviction FIFO
+  // (`SplitMix64(pid) & 63`).
   // Lock order (docs/lock_order.md):
   //   eviction_mu_ -> Page::Latch() -> block_shards_[0..63].mu (ascending)
   //     -> blocks_meta_mu_ -> trees_mu_ -> blocks_file_mu_ -> lsm_file_mu_
@@ -782,6 +821,10 @@ class PageManager {
 
   mutable std::mutex eviction_mu_;
   size_t eviction_shard_cursor_{0};
+  // Pages popped from a shard's eviction_fifo whose requeue missed
+  // shard.mu.try_lock() under try_locks_only=true; drained on the next
+  // EvictBatch so they cannot be permanently orphaned from eviction.
+  std::unordered_set<page_id_t> deferred_eviction_pids_;
   alignas(64) std::atomic<size_t> resident_bytes_{0};
   alignas(64) std::atomic<uint64_t> row_chain_epoch_{0};
   std::atomic<size_t> resident_emergency_bytes_{0};

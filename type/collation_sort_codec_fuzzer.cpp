@@ -359,6 +359,18 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   if (size < 2 || size > 4096) {
     return 0;
   }
+  static const bool kRegisteredEnums = [] {
+    constexpr std::array<std::pair<std::string_view, int>, 5> kTestEnums{{
+        {"TESTENUMNEGATIVE", 0},
+        {"TESTENUM0", 1},
+        {"TESTENUM1", 2},
+        {"TESTENUM2", 3},
+        {"TESTENUM2147483647", 4},
+    }};
+    tinylamb::RegisterComplianceEnumRanks(kTestEnums);
+    return true;
+  }();
+  (void)kRegisteredEnums;
   tinylamb::fuzz::Cursor c{.data = data, .size = size, .pos = 0};
   switch (c.NextU8() % 3U) {
     case 0:

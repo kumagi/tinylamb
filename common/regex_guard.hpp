@@ -745,16 +745,16 @@ StatusOr<std::regex> CompileCheckedPattern(const std::string& pattern) {
     }
     const std::string& transformed = *transformed_ptr;
     std::regex compiled = [&] {
-      std::scoped_lock lock(RegexCompileMutex());
-      static bool ctype_narrow_warmed = false;
-      if (!ctype_narrow_warmed) {
+      static std::once_flag ctype_warm_once;
+      std::call_once(ctype_warm_once, [] {
         const auto& ctype =
             std::use_facet<std::ctype<char>>(std::locale::classic());
         for (int i = 0; i < 256; ++i) {
           (void)ctype.narrow(static_cast<char>(i), '\0');
+          (void)ctype.widen(static_cast<char>(i));
         }
-        ctype_narrow_warmed = true;
-      }
+      });
+      std::scoped_lock lock(RegexCompileMutex());
       return std::regex(transformed, syntax_flags);
     }();
     // std::regex exposes no introspection; charge 16x the pattern text plus
@@ -834,11 +834,8 @@ StatusOr<std::regex> CompileCheckedUtf8Regex(const std::string& pattern);
 //   - lean/TinylambOpt/RegexBitsetNfa.lean +
 //     lean/TinylambOpt/ThompsonSearch.lean (compiled_search_iff)
 inline std::atomic<bool>& FastRegexDisabledFlag() noexcept {
-  static std::atomic<bool> flag = [] {
-    const char* env =
-        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FAST_REGEX");
-    return env != nullptr && env[0] == '1';
-  }();
+  static std::atomic<bool> flag =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_FAST_REGEX");
   return flag;
 }
 
@@ -847,9 +844,9 @@ inline void SetFastRegexDisabledForTest(bool disabled) noexcept {
 }
 
 inline void ReloadFastRegexDisabledFromEnv() noexcept {
-  const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FAST_REGEX");
-  FastRegexDisabledFlag().store(env != nullptr && env[0] == '1',
-                                std::memory_order_relaxed);
+  FastRegexDisabledFlag().store(
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_FAST_REGEX"),
+      std::memory_order_relaxed);
 }
 
 // Existence regex search (`REGEXP_CONTAINS`), accelerating validated patterns

@@ -34,16 +34,12 @@
 #include <ranges>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "common/platform/process.hpp"
-#include "table/alp_compression.hpp"
-#include "table/fastlanes_for.hpp"
-#include "table/onpair16_compression.hpp"
 #include "table/tlcs_compression.hpp"
 #include "table/tlcs_import.hpp"
 
@@ -53,6 +49,7 @@
 #endif
 
 #include "common/crc32c.hpp"
+#include "common/hash.hpp"
 #include "common/log_message.hpp"
 #include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
@@ -93,16 +90,6 @@ constexpr bool IsTlcsSupportedColumnType(ValueType type) noexcept {
   return type == ValueType::kInt64 || type == ValueType::kVarChar ||
          type == ValueType::kDouble || type == ValueType::kDate ||
          type == ValueType::kBytes;
-}
-
-bool EnvFlagTruthy(const char* name) noexcept {
-  const char* env = platform::GetEnv(name);
-  if (env == nullptr || env[0] == '\0') {
-    return false;
-  }
-  return std::strcmp(env, "0") != 0 && std::strcmp(env, "false") != 0 &&
-         std::strcmp(env, "FALSE") != 0 && std::strcmp(env, "off") != 0 &&
-         std::strcmp(env, "OFF") != 0;
 }
 
 std::optional<uint64_t> ReadResidentMmapLimitBytes() noexcept {
@@ -1188,6 +1175,69 @@ struct BlockStaging {
 void Int64BufferToLe64(const int64_t* __restrict src, uint32_t n,
                        uint8_t* __restrict dst) noexcept;
 
+void PopulateNarrowDictMeta(std::span<const uint8_t> codes, bool has_null,
+                            TlcsFile::ColumnMeta& meta) noexcept {
+  meta.encoding = TlcsColumnEncoding::kNarrowDict;
+  uint32_t non_null_const = UINT32_MAX;
+  bool same_code = !has_null;
+  for (const uint8_t code : codes) {
+    if (code == LSTableColumnDictionary::kNullCode) {
+      same_code = false;
+      continue;
+    }
+    meta.has_code_min_max = true;
+    meta.min_code = std::min<uint32_t>(meta.min_code, code);
+    meta.max_code = std::max<uint32_t>(meta.max_code, code);
+    meta.dict_mask[code >> 6] |= uint64_t{1} << (code & 63);
+    if (same_code) {
+      if (non_null_const == UINT32_MAX) {
+        non_null_const = code;
+      } else if (non_null_const != code) {
+        same_code = false;
+      }
+    }
+  }
+  if (same_code && non_null_const != UINT32_MAX) {
+    meta.is_const_code = true;
+    meta.const_code = non_null_const;
+  }
+}
+
+bool ForceSchemeMatchesColumnType(const char* forced_scheme, ValueType type) {
+  if (forced_scheme == nullptr || forced_scheme[0] == '\0') {
+    return false;
+  }
+  const std::string_view name(forced_scheme);
+  if (name == "FSST" || name == "FRONTCODE" || name == "TEMPLATE" ||
+      name == "DSTREAM") {
+    return IsByteStringType(type);
+  }
+  if (name == "CONST" || name == "DICT" || name == "OPDICT" ||
+      name == "DICTX" || name == "PLAIN") {
+    return IsByteStringType(type) || type == ValueType::kInt64 ||
+           type == ValueType::kDate || type == ValueType::kDouble;
+  }
+  if (name == "ALP" || name == "CHIMP128" || name == "ALPRDTANS" ||
+      name == "PATAS") {
+    return type == ValueType::kDouble;
+  }
+  if (name == "DELTAFP" || name == "BITWEAVE" || name == "ELIASFANO" ||
+      name == "PFOR" || name == "FASTPFOR" || name == "DELTAFASTPFOR" ||
+      name == "ARITH" || name == "PLA" || name == "MOD" || name == "LANE" ||
+      name == "LANES" || name == "BP128" || name == "STREAMVBYTE" ||
+      name == "RLEIDX" || name == "RLEDELTA" || name == "RLE_DELTA" ||
+      name == "TOPK" || name == "OPRLE") {
+    return type == ValueType::kInt64 || type == ValueType::kDate;
+  }
+  if (name == "RLE" || name == "FORBP" || name == "FOR_BP" || name == "FORBA" ||
+      name == "RLEBP" || name == "RLE_BP" || name == "RLEDICT" ||
+      name == "FREQ" || name == "BITMAP" || name == "SPARSE") {
+    return type == ValueType::kInt64 || type == ValueType::kDate ||
+           type == ValueType::kDouble;
+  }
+  return false;
+}
+
 Status FlushStagedBlock(const BlockStaging& stage,
                         std::vector<OnlineColumnDict>& online_dicts,
                         std::vector<PaxColumnSchemeHint>& pax_hints,
@@ -1251,24 +1301,11 @@ Status FlushStagedBlock(const BlockStaging& stage,
       return env == nullptr || std::strcmp(env, "0") == 0;
     }();
     const char* force_scheme_env = platform::GetEnv("TINYLAMB_FORCE_SCHEME");
-    const bool force_onpair16 = force_scheme_env != nullptr &&
-                                std::strcmp(force_scheme_env, "ONPAIR16") == 0;
-    const bool force_fastlanes =
-        force_scheme_env != nullptr &&
-        std::strcmp(force_scheme_env, "FASTLANES_FOR") == 0;
-    const bool force_alp_double =
-        force_scheme_env != nullptr &&
-        std::strcmp(force_scheme_env, "ALP_DOUBLE") == 0;
     const bool force_pax_scheme =
-        use_pax_native && force_scheme_env != nullptr && !force_onpair16 &&
-        !force_fastlanes && !force_alp_double;
+        use_pax_native &&
+        ForceSchemeMatchesColumnType(force_scheme_env, sc.type);
     bool encoded_dict = false;
-    const bool is_int_col =
-        (sc.type == ValueType::kInt64 || sc.type == ValueType::kDate);
-    if (!force_pax_scheme && !(force_onpair16 && IsByteStringType(sc.type)) &&
-        !(force_fastlanes && is_int_col) &&
-        !(force_alp_double && sc.type == ValueType::kDouble) &&
-        !online_dicts[c].Overflowed()) {
+    if (!force_pax_scheme && !online_dicts[c].Overflowed()) {
       if (sc.type == ValueType::kInt64 || sc.type == ValueType::kDate) {
         encoded_dict = online_dicts[c].TryEncodeBlockInts(
             sc.ints.data(), nulls_ptr, n, sc.has_null, &scratch_codes);
@@ -1283,37 +1320,14 @@ Status FlushStagedBlock(const BlockStaging& stage,
     }
 
     if (encoded_dict) {
-      meta.encoding = TlcsColumnEncoding::kNarrowDict;
-      uint32_t non_null_const = UINT32_MAX;
-      bool same_code = !sc.has_null;
-      for (uint32_t r = 0; r < n; ++r) {
-        const uint8_t code = scratch_codes[r];
-        if (code == LSTableColumnDictionary::kNullCode) {
-          same_code = false;
-          continue;
-        }
-        meta.has_code_min_max = true;
-        meta.min_code = std::min<uint32_t>(meta.min_code, code);
-        meta.max_code = std::max<uint32_t>(meta.max_code, code);
-        meta.dict_mask[code >> 6] |= uint64_t{1} << (code & 63);
-        if (same_code) {
-          if (non_null_const == UINT32_MAX) {
-            non_null_const = code;
-          } else if (non_null_const != code) {
-            same_code = false;
-          }
-        }
-      }
-      if (same_code && non_null_const != UINT32_MAX) {
-        meta.is_const_code = true;
-        meta.const_code = non_null_const;
-        if (enable_compression) {
-          // Lean: Compression/Wire.lean (sound_WidthCliff). Constant-code
-          // blocks carry zero code bytes on disk (`data_size = 0`).
-          meta.data_offset = 0;
-          meta.data_size = 0;
-          continue;
-        }
+      PopulateNarrowDictMeta(std::span<const uint8_t>(scratch_codes.data(), n),
+                             sc.has_null, meta);
+      if (meta.is_const_code && enable_compression) {
+        // Lean: Compression/Wire.lean (sound_WidthCliff). Constant-code
+        // blocks carry zero code bytes on disk (`data_size = 0`).
+        meta.data_offset = 0;
+        meta.data_size = 0;
+        continue;
       }
       RETURN_IF_FAIL(writer.AlignTo8());
       meta.data_offset = writer.Offset();
@@ -1330,28 +1344,6 @@ Status FlushStagedBlock(const BlockStaging& stage,
         meta.for_base = 0;
         continue;
       }
-      // PAPER-04: kFastLanesFor=16 is opt-in only because it steals INT64/DATE
-      // blocks from kPaxNativeNumeric (disabling PaxCompressedJit and
-      // JitBranchlessProgram compressed evaluation).
-      const bool allow_fastlanes =
-          force_fastlanes ||
-          (enable_compression &&
-           EnvFlagTruthy("TINYLAMB_ENABLE_FASTLANES_FOR") &&
-           !EnvFlagTruthy("TINYLAMB_DISABLE_FASTLANES_FOR") && n >= 256);
-      if (force_fastlanes && !sc.is_unsigned && sc.has_min_max && n > 0) {
-        std::vector<uint8_t> fls_buf;
-        if (TryEncodeFastLanesForInt64(sc.ints.data(), nulls_ptr, n,
-                                       &fls_buf)) {
-          meta.encoding = TlcsColumnEncoding::kFastLanesFor;
-          meta.for_width = 0;
-          meta.for_base = sc.min_int;
-          RETURN_IF_FAIL(writer.AlignTo8());
-          meta.data_offset = writer.Offset();
-          meta.data_size = fls_buf.size();
-          RETURN_IF_FAIL(writer.Append(fls_buf.data(), fls_buf.size()));
-          continue;
-        }
-      }
       if (enable_compression && use_pax_native && n > 0) {
         const PaxNativeBlock pax_blk = EncodePaxNativeNumericBlock(
             sc.type, sc.is_unsigned,
@@ -1360,22 +1352,6 @@ Status FlushStagedBlock(const BlockStaging& stage,
                         : std::span<const uint8_t>{},
             c < pax_hints.size() ? &pax_hints[c] : nullptr);
         if (SerializePaxNativeBlock(pax_blk, &scratch_for)) {
-          if (allow_fastlanes && !force_pax_scheme && !sc.is_unsigned &&
-              sc.has_min_max) {
-            std::vector<uint8_t> fls_buf;
-            if (TryEncodeFastLanesForInt64(sc.ints.data(), nulls_ptr, n,
-                                           &fls_buf) &&
-                fls_buf.size() < scratch_for.size()) {
-              meta.encoding = TlcsColumnEncoding::kFastLanesFor;
-              meta.for_width = 0;
-              meta.for_base = sc.min_int;
-              RETURN_IF_FAIL(writer.AlignTo8());
-              meta.data_offset = writer.Offset();
-              meta.data_size = fls_buf.size();
-              RETURN_IF_FAIL(writer.Append(fls_buf.data(), fls_buf.size()));
-              continue;
-            }
-          }
           meta.encoding = TlcsColumnEncoding::kPaxNativeNumeric;
           meta.for_width = 0;
           meta.for_base = sc.has_min_max ? sc.min_int : 0;
@@ -1422,20 +1398,6 @@ Status FlushStagedBlock(const BlockStaging& stage,
               std::span<const int64_t>(sc.ints.data(), n), nulls_ptr, n,
               sc.min_int, sc.max_int, static_cast<uint64_t>(n) * byte_for_width,
               &scratch_for)) {
-        if (allow_fastlanes) {
-          std::vector<uint8_t> fls_buf;
-          if (TryEncodeFastLanesForInt64(sc.ints.data(), nulls_ptr, n,
-                                         &fls_buf) &&
-              fls_buf.size() < scratch_for.size()) {
-            meta.encoding = TlcsColumnEncoding::kFastLanesFor;
-            meta.for_width = 0;
-            RETURN_IF_FAIL(writer.AlignTo8());
-            meta.data_offset = writer.Offset();
-            meta.data_size = fls_buf.size();
-            RETURN_IF_FAIL(writer.Append(fls_buf.data(), fls_buf.size()));
-            continue;
-          }
-        }
         std::vector<uint8_t> zstd_buf;
         if (tlcs_compression::TryCompressZstdFrame(
                 scratch_for,
@@ -1456,20 +1418,6 @@ Status FlushStagedBlock(const BlockStaging& stage,
         meta.data_size = scratch_for.size();
         RETURN_IF_FAIL(writer.Append(scratch_for.data(), scratch_for.size()));
         continue;
-      }
-      if (allow_fastlanes) {
-        std::vector<uint8_t> fls_buf;
-        if (TryEncodeFastLanesForInt64(sc.ints.data(), nulls_ptr, n,
-                                       &fls_buf) &&
-            fls_buf.size() < static_cast<size_t>(n) * byte_for_width) {
-          meta.encoding = TlcsColumnEncoding::kFastLanesFor;
-          meta.for_width = 0;
-          RETURN_IF_FAIL(writer.AlignTo8());
-          meta.data_offset = writer.Offset();
-          meta.data_size = fls_buf.size();
-          RETURN_IF_FAIL(writer.Append(fls_buf.data(), fls_buf.size()));
-          continue;
-        }
       }
       if (span <= 0xFFULL) {
         meta.for_width = 1;
@@ -1519,44 +1467,14 @@ Status FlushStagedBlock(const BlockStaging& stage,
         RETURN_IF_FAIL(writer.Append(scratch_for.data(), meta.data_size));
       }
     } else if (sc.type == ValueType::kDouble) {
-      if (enable_compression && n > 0) {
-        // PAPER-12: kAlpDouble=14 is opt-in only because it steals DOUBLE
-        // blocks from kPaxNativeNumeric (whose PaxChunk::Scheme::kAlp supports
-        // PaxCompressedJit and mmap sparse gather).
-        const bool allow_alp_double =
-            force_alp_double || (EnvFlagTruthy("TINYLAMB_ENABLE_ALP_DOUBLE") &&
-                                 !EnvFlagTruthy("TINYLAMB_DISABLE_ALP_DOUBLE"));
-        std::vector<uint8_t> alp_buf;
-        bool alp_compressed = false;
-        if (allow_alp_double && !force_pax_scheme) {
-          const alp::EncodeStats alp_stats = alp::EncodeDoubleBits(
-              std::span<const int64_t>(sc.ints.data(), n), &alp_buf);
-          alp_compressed = alp_stats.alp_tiles > 0 &&
-                           alp_buf.size() < static_cast<size_t>(n) * 8ULL;
-        }
-        bool wrote_pax = false;
-        if (use_pax_native && !force_alp_double) {
-          const PaxNativeBlock pax_blk = EncodePaxNativeNumericBlock(
-              ValueType::kDouble, false,
-              std::span<const int64_t>(sc.ints.data(), n),
-              sc.has_null ? std::span<const uint8_t>(sc.nulls.data(), n)
-                          : std::span<const uint8_t>{},
-              c < pax_hints.size() ? &pax_hints[c] : nullptr);
-          if (SerializePaxNativeBlock(pax_blk, &scratch_for)) {
-            wrote_pax = true;
-          }
-        }
-        if (alp_compressed &&
-            (!wrote_pax || alp_buf.size() <= scratch_for.size())) {
-          meta.encoding = TlcsColumnEncoding::kAlpDouble;
-          meta.for_width = 0;
-          RETURN_IF_FAIL(writer.AlignTo8());
-          meta.data_offset = writer.Offset();
-          meta.data_size = alp_buf.size();
-          RETURN_IF_FAIL(writer.Append(alp_buf.data(), alp_buf.size()));
-          continue;
-        }
-        if (wrote_pax) {
+      if (enable_compression && use_pax_native && n > 0) {
+        const PaxNativeBlock pax_blk = EncodePaxNativeNumericBlock(
+            ValueType::kDouble, false,
+            std::span<const int64_t>(sc.ints.data(), n),
+            sc.has_null ? std::span<const uint8_t>(sc.nulls.data(), n)
+                        : std::span<const uint8_t>{},
+            c < pax_hints.size() ? &pax_hints[c] : nullptr);
+        if (SerializePaxNativeBlock(pax_blk, &scratch_for)) {
           meta.encoding = TlcsColumnEncoding::kPaxNativeNumeric;
           meta.for_width = 0;
           RETURN_IF_FAIL(writer.AlignTo8());
@@ -1617,23 +1535,6 @@ Status FlushStagedBlock(const BlockStaging& stage,
       meta.data_size = static_cast<uint64_t>(n) * 8ULL;
       RETURN_IF_FAIL(writer.Append(scratch_for.data(), meta.data_size));
     } else if (IsByteStringType(sc.type)) {
-      if (enable_compression && force_onpair16 && n > 0) {
-        const auto vc_bytes = std::span<const char>(
-            reinterpret_cast<const char*>(sc.varchar_bytes.data()),
-            sc.varchar_bytes.size());
-        const auto vc_ends = std::span<const uint32_t>(sc.varchar_ends.data(),
-                                                       sc.varchar_ends.size());
-        std::vector<uint8_t> op_buf;
-        if (TryEncodeOnPair16VarChar(vc_bytes, vc_ends, nulls_ptr, n, &op_buf,
-                                     /*allow_larger=*/true)) {
-          meta.encoding = TlcsColumnEncoding::kOnPair16;
-          RETURN_IF_FAIL(writer.AlignTo8());
-          meta.data_offset = writer.Offset();
-          meta.data_size = op_buf.size();
-          RETURN_IF_FAIL(writer.Append(op_buf.data(), op_buf.size()));
-          continue;
-        }
-      }
       if (enable_compression && force_pax_scheme && n > 0) {
         const PaxNativeBlock pax_blk = EncodePaxNativeVarcharBlock(
             sc.varchar_bytes, sc.varchar_ends,
@@ -1719,19 +1620,7 @@ Status FlushStagedBlock(const BlockStaging& stage,
               consider(TlcsColumnEncoding::kPaxNativeVarChar, scratch_for);
             }
           }
-          // 5. OnPair16 dictionary string compression (opt-in only; PAPER-07:
-          //    defaulting ON steals VARCHAR blocks from kPaxNativeVarChar/kFsst
-          //    and disables FSST LIKE matching).
-          if (EnvFlagTruthy("TINYLAMB_ENABLE_ONPAIR16") &&
-              !EnvFlagTruthy("TINYLAMB_DISABLE_ONPAIR16") &&
-              (!tlcs_compression::HasZstdSupport() ||
-               best_enc == TlcsColumnEncoding::kVarChar ||
-               best_size > raw_total / 2) &&
-              TryEncodeOnPair16VarChar(vc_bytes, vc_ends, nulls_ptr, n,
-                                       &cand)) {
-            consider(TlcsColumnEncoding::kOnPair16, cand);
-          }
-          // 6. Pure-C++ PhraseTable DP shortest parse (non-Zstd builds only).
+          // 5. Pure-C++ PhraseTable DP shortest parse (non-Zstd builds only).
           if (!tlcs_compression::HasZstdSupport() &&
               tlcs_compression::TryEncodeVarCharPhraseTable(
                   vc_bytes, vc_ends, nulls_ptr, n, &cand)) {
@@ -1850,15 +1739,50 @@ void AddImportStats(const ImportColumn& col, ValueType type, slot_t c,
 
 Status EncodeImportColumn(const ImportColumn& col, ValueType type,
                           TlcsFile::ColumnMeta& meta,
-                          std::vector<uint8_t>& bytes) {
+                          std::vector<uint8_t>& bytes,
+                          OnlineColumnDict* online_dict = nullptr) {
   meta.type = type;
+  const bool enable_compression =
+      platform::GetEnv("TINYLAMB_DISABLE_TLCS_COMPRESSION") == nullptr;
+  const bool use_pax_native = []() {
+    const char* env = platform::GetEnv("TINYLAMB_DISABLE_PAX_NATIVE_ENCODING");
+    return env == nullptr || std::strcmp(env, "0") == 0;
+  }();
+  const char* force_scheme_env = platform::GetEnv("TINYLAMB_FORCE_SCHEME");
+  const bool force_pax_scheme =
+      use_pax_native && ForceSchemeMatchesColumnType(force_scheme_env, type);
   PaxColumnSchemeHint hint;
   PaxNativeBlock packed;
   if (type == ValueType::kVarChar) {
     const auto n = static_cast<uint32_t>(col.ends.size());
+    bool all_single = n > 0 && col.bytes.size() == n;
+    if (all_single) {
+      uint32_t prev = 0;
+      for (const uint32_t end : col.ends) {
+        if (end - prev != 1) {
+          all_single = false;
+          break;
+        }
+        prev = end;
+      }
+    }
+    meta.all_single_byte_varchar = all_single;
+    if (online_dict != nullptr && !force_pax_scheme &&
+        !online_dict->Overflowed() &&
+        online_dict->TryEncodeBlockVarChar(col.bytes.data(), col.ends.data(),
+                                           nullptr, n, /*has_null=*/false,
+                                           &bytes)) {
+      PopulateNarrowDictMeta(bytes, /*has_null=*/false, meta);
+      if (meta.is_const_code && enable_compression) {
+        bytes.clear();
+      }
+      return Status::kSuccess;
+    }
+    bytes.clear();
     const std::span<const char> text(
         reinterpret_cast<const char*>(col.bytes.data()), col.bytes.size());
-    if (tlcs_compression::TryEncodeZstdVarChar(text, col.ends, nullptr, n,
+    if (!force_pax_scheme && enable_compression &&
+        tlcs_compression::TryEncodeZstdVarChar(text, col.ends, nullptr, n,
                                                col.bytes.size() + (n * 4ULL), 1,
                                                &bytes)) {
       meta.encoding = TlcsColumnEncoding::kZstdVarChar;
@@ -1891,18 +1815,6 @@ Status EncodeImportColumn(const ImportColumn& col, ValueType type,
     if (!SerializePaxNativeBlock(packed, &bytes)) {
       return Status::kCorrupt;
     }
-    if (type == ValueType::kDouble && !col.words.empty() &&
-        EnvFlagTruthy("TINYLAMB_ENABLE_ALP_DOUBLE") &&
-        !EnvFlagTruthy("TINYLAMB_DISABLE_ALP_DOUBLE")) {
-      std::vector<uint8_t> alp_buf;
-      const alp::EncodeStats alp_stats =
-          alp::EncodeDoubleBits(col.words, &alp_buf);
-      if (alp_stats.alp_tiles > 0 && alp_buf.size() <= bytes.size()) {
-        bytes = std::move(alp_buf);
-        meta.encoding = TlcsColumnEncoding::kAlpDouble;
-        return Status::kSuccess;
-      }
-    }
     meta.encoding = TlcsColumnEncoding::kPaxNativeNumeric;
     return Status::kSuccess;
   }
@@ -1916,6 +1828,7 @@ template <typename FinishBlock>
 Status WriteImportBlocks(const TlcsImportSource& source, const Schema& schema,
                          StreamingStatsCollector& stats,
                          std::vector<StreamingColSynopsis>& synopses,
+                         std::vector<OnlineColumnDict>& online_dicts,
                          BufferedSeqWriter& writer, FinishBlock finish) {
   if (source.blocks > UINT32_MAX) {
     return Status::kTooBigData;
@@ -1957,27 +1870,46 @@ Status WriteImportBlocks(const TlcsImportSource& source, const Schema& schema,
       dirs[i].columns.resize(cols);
     }
     std::vector<std::vector<uint8_t>> payload(n * cols);
-    // One ordered statistics pass per column preserves adjacency across
-    // blocks. Every (block,column) compression job is independent.
-    RETURN_IF_FAIL(
-        ImportTasks(cols + (n * cols), workers, [&](size_t task) -> Status {
-          const size_t c = task % cols;
-          const auto type = schema.GetColumn(c).Type();
-          if (task < cols) {
-            for (const auto& block : blocks) {
-              AddImportStats(block.columns[c], type, c, synopses[c], stats);
-            }
-            return Status::kSuccess;
+    // One ordered pass per column preserves statistics adjacency across
+    // blocks and updates file-wide <=254 VARCHAR dictionaries sequentially.
+    // Remaining high-cardinality or numeric blocks compress in parallel below.
+    RETURN_IF_FAIL(ImportTasks(cols, workers, [&](size_t c) -> Status {
+      const auto type = schema.GetColumn(c).Type();
+      for (const auto& block : blocks) {
+        AddImportStats(block.columns[c], type, c, synopses[c], stats);
+      }
+      if (type == ValueType::kVarChar && !online_dicts[c].Overflowed()) {
+        for (size_t i = 0; i < n; ++i) {
+          RETURN_IF_FAIL(
+              EncodeImportColumn(blocks[i].columns[c], type, dirs[i].columns[c],
+                                 payload[(i * cols) + c], &online_dicts[c]));
+          if (online_dicts[c].Overflowed()) {
+            break;
           }
-          const size_t i = (task / cols) - 1;
-          return EncodeImportColumn(blocks[i].columns[c], type,
-                                    dirs[i].columns[c],
-                                    payload[(i * cols) + c]);
-        }));
+        }
+      }
+      return Status::kSuccess;
+    }));
+    RETURN_IF_FAIL(ImportTasks(n * cols, workers, [&](size_t task) -> Status {
+      const size_t c = task % cols;
+      const size_t i = task / cols;
+      if (dirs[i].columns[c].encoding != TlcsColumnEncoding::kConstNull) {
+        return Status::kSuccess;
+      }
+      const auto type = schema.GetColumn(c).Type();
+      return EncodeImportColumn(blocks[i].columns[c], type, dirs[i].columns[c],
+                                payload[(i * cols) + c]);
+    }));
     for (size_t i = 0; i < n; ++i) {
       for (size_t c = 0; c < cols; ++c) {
         const auto& bytes = payload[(i * cols) + c];
         auto& meta = dirs[i].columns[c];
+        if (meta.encoding == TlcsColumnEncoding::kNarrowDict &&
+            meta.is_const_code && bytes.empty()) {
+          meta.data_offset = 0;
+          meta.data_size = 0;
+          continue;
+        }
         RETURN_IF_FAIL(writer.AlignTo8());
         meta.data_offset = writer.Offset();
         meta.data_size = bytes.size();
@@ -2124,7 +2056,7 @@ Status ParseDirGroupBody(std::span<const uint8_t> raw, uint32_t block_count,
           !ReadU32(body_span, &dpos, &m.max_code)) {
         return StatusError(StatusCode::kCorrupt, "tlcs col meta truncated");
       }
-      if (enc > static_cast<uint32_t>(TlcsColumnEncoding::kFastLanesFor)) {
+      if (enc > static_cast<uint32_t>(TlcsColumnEncoding::kPaxNativeVarChar)) {
         return StatusError(StatusCode::kCorrupt,
                            "tlcs unknown column encoding");
       }
@@ -2222,7 +2154,6 @@ bool ColumnPayloadSpansValid(const TlcsFile::DirGroup& group,
           }
           break;
         case TlcsColumnEncoding::kBitPackedFor:
-        case TlcsColumnEncoding::kFastLanesFor:
           if (!is_int_like || (n > 0 && m.data_size == 0) ||
               !in_file(m.data_offset, m.data_size)) {
             return false;
@@ -2243,7 +2174,6 @@ bool ColumnPayloadSpansValid(const TlcsFile::DirGroup& group,
           }
           break;
         case TlcsColumnEncoding::kXorDouble:
-        case TlcsColumnEncoding::kAlpDouble:
           if (m.type != ValueType::kDouble || (n > 0 && m.data_size == 0) ||
               !in_file(m.data_offset, m.data_size)) {
             return false;
@@ -2268,7 +2198,6 @@ bool ColumnPayloadSpansValid(const TlcsFile::DirGroup& group,
         case TlcsColumnEncoding::kVarCharPhraseTable:
         case TlcsColumnEncoding::kZstdVarChar:
         case TlcsColumnEncoding::kPaxNativeVarChar:
-        case TlcsColumnEncoding::kOnPair16:
           if (!IsByteStringType(m.type) || (n > 0 && m.data_size == 0) ||
               !in_file(m.data_offset, m.data_size)) {
             return false;
@@ -2474,17 +2403,14 @@ bool IsCompressedVarCharEncoding(TlcsColumnEncoding enc) noexcept {
          enc == TlcsColumnEncoding::kVarCharFrontDict ||
          enc == TlcsColumnEncoding::kVarCharPhraseTable ||
          enc == TlcsColumnEncoding::kZstdVarChar ||
-         enc == TlcsColumnEncoding::kPaxNativeVarChar ||
-         enc == TlcsColumnEncoding::kOnPair16;
+         enc == TlcsColumnEncoding::kPaxNativeVarChar;
 }
 
 bool IsCompressedNumericEncoding(TlcsColumnEncoding enc) noexcept {
   return enc == TlcsColumnEncoding::kBitPackedFor ||
          enc == TlcsColumnEncoding::kXorDouble ||
          enc == TlcsColumnEncoding::kZstdNumeric ||
-         enc == TlcsColumnEncoding::kPaxNativeNumeric ||
-         enc == TlcsColumnEncoding::kAlpDouble ||
-         enc == TlcsColumnEncoding::kFastLanesFor;
+         enc == TlcsColumnEncoding::kPaxNativeNumeric;
 }
 
 bool DecompressZstdFrameForBlockDecode(
@@ -2531,13 +2457,8 @@ bool DecodeCompressedVarCharPayload(
           raw, nulls, n, bytes_out, ends_out, lengths_only);
     case TlcsColumnEncoding::kPaxNativeVarChar:
       return DecodePaxNativeVarcharBytes(raw, nulls, n, bytes_out, ends_out,
-                                         lengths_only);
-    case TlcsColumnEncoding::kOnPair16:
-      if (!selected_rows.empty() && selected_rows_applied != nullptr) {
-        *selected_rows_applied = true;
-      }
-      return DecodeOnPair16VarCharBytes(raw, nulls, n, bytes_out, ends_out,
-                                        lengths_only, selected_rows);
+                                         lengths_only, selected_rows,
+                                         selected_rows_applied);
     case TlcsColumnEncoding::kZstdVarChar: {
       uint8_t tag = 0;
       uint8_t subtag = 0;
@@ -2584,31 +2505,14 @@ bool DecodeCompressedNumericPayload(const TlcsFile::ColumnMeta& meta,
   if (n != 0 && dst == nullptr) {
     return false;
   }
-  const auto decode_fast_lanes = [n, dst](std::span<const uint8_t> encoded) {
-    std::vector<int64_t> values;
-    std::vector<uint8_t> nulls;
-    if (!DecodeFastLanesForInt64(encoded, n, &values, &nulls)) {
-      return false;
-    }
-    if (n != 0) {
-      std::memcpy(dst, values.data(), static_cast<size_t>(n) * sizeof(int64_t));
-    }
-    return true;
-  };
   if (meta.encoding == TlcsColumnEncoding::kPaxNativeNumeric) {
     return DecodePaxNativeNumericBytes(raw, n, dst);
   }
   if (meta.encoding == TlcsColumnEncoding::kBitPackedFor) {
     return tlcs_compression::DecodeBitPackedFor(raw, n, meta.for_base, dst);
   }
-  if (meta.encoding == TlcsColumnEncoding::kFastLanesFor) {
-    return decode_fast_lanes(raw);
-  }
   if (meta.encoding == TlcsColumnEncoding::kXorDouble) {
     return tlcs_compression::DecodeXorDouble(raw, n, dst);
-  }
-  if (meta.encoding == TlcsColumnEncoding::kAlpDouble) {
-    return alp::DecodeDoubleBits(raw, n, dst);
   }
   if (meta.encoding == TlcsColumnEncoding::kZstdNumeric) {
     uint8_t inner_tag = 0;
@@ -2624,14 +2528,8 @@ bool DecodeCompressedNumericPayload(const TlcsFile::ColumnMeta& meta,
     if (inner_enc == TlcsColumnEncoding::kBitPackedFor) {
       return tlcs_compression::DecodeBitPackedFor(inner, n, meta.for_base, dst);
     }
-    if (inner_enc == TlcsColumnEncoding::kFastLanesFor) {
-      return decode_fast_lanes(inner);
-    }
     if (inner_enc == TlcsColumnEncoding::kXorDouble) {
       return tlcs_compression::DecodeXorDouble(inner, n, dst);
-    }
-    if (inner_enc == TlcsColumnEncoding::kAlpDouble) {
-      return alp::DecodeDoubleBits(inner, n, dst);
     }
     if (inner_enc == TlcsColumnEncoding::kFor) {
       TlcsFile::ColumnMeta tmp = meta;
@@ -3279,13 +3177,13 @@ Status FillRowFromDecodedBlock(const TlcsFile::DecodedBlock& blk, uint32_t row,
     return Status::kNotExists;
   }
   const slot_t ncols = schema.ColumnCount();
-  if (blk.columns.size() != ncols) {
+  if (std::max(blk.columns.size(), blk.cached_columns.size()) != ncols) {
     return StatusError(StatusCode::kCorrupt,
                        "tlcs decoded block column count mismatch");
   }
   out->values_.resize(ncols);
   for (slot_t c = 0; c < ncols; ++c) {
-    const TlcsFile::DecodedColumnChunk& col = blk.columns[c];
+    const TlcsFile::DecodedColumnChunk& col = blk.Column(c);
     if (col.IsNull(row)) {
       out->values_[c] = Value();
       continue;
@@ -3501,10 +3399,7 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
   }
   size_t freed = 0;
   {
-    std::unique_lock<std::mutex> lk(cache_mu_, std::defer_lock);
-    for (int attempt = 0; attempt < 64 && !lk.try_lock(); ++attempt) {
-      std::this_thread::yield();
-    }
+    std::unique_lock<std::mutex> lk(cache_mu_, std::try_to_lock);
     if (lk.owns_lock() && (cache_bytes_ > 0 || encoded_cache_bytes_ > 0)) {
       size_t cache_freed = 0;
       while (freed + cache_freed < target_bytes && !cache_lru_.empty()) {
@@ -4659,7 +4554,7 @@ bool TlcsFile::VerifyDenseIntKey(slot_t col, const Schema& schema,
     if (block.row_count == 0) {
       continue;
     }
-    const auto& chunk = block.columns.front();
+    const auto& chunk = block.Column(0);
     if (chunk.has_null || chunk.type != ValueType::kInt64 ||
         chunk.is_unsigned) {
       return false;
@@ -4792,7 +4687,7 @@ TlcsFile::GetOrComputeIntFrequencies(slot_t col, const Schema& schema,
       if (block.row_count == 0) {
         continue;
       }
-      const auto& ch = block.columns[0];
+      const auto& ch = block.Column(0);
       for (uint32_t row = 0; row < block.row_count; ++row) {
         if (ch.IsNull(row)) {
           continue;
@@ -5033,7 +4928,7 @@ TlcsFile::GetOrComputeVarcharBlockBounds(slot_t col_idx,
         worker_status[tid] = std::move(st);
         return;
       }
-      const DecodedColumnChunk& ch = blk.columns[0];
+      const DecodedColumnChunk& ch = blk.Column(0);
       out.has_null = ch.has_null;
       std::string min_str;
       std::string max_str;
@@ -5144,6 +5039,24 @@ StatusOr<bool> TlcsFile::TryMatchCompressedVarCharContains(
   thread_local std::vector<uint8_t> raw_buf;
   thread_local std::vector<uint8_t> raw_nulls_buf;
   thread_local std::vector<uint8_t> nulls_buf;
+  struct TlsScratchTrimGuard {
+    std::vector<uint8_t>& raw;
+    std::vector<uint8_t>& raw_nulls;
+    std::vector<uint8_t>& nulls;
+    ~TlsScratchTrimGuard() {
+      constexpr size_t kMaxRetainBytes = 256ULL * 1024ULL;
+      auto trim = [](std::vector<uint8_t>& v) noexcept {
+        if (v.capacity() > kMaxRetainBytes) {
+          std::vector<uint8_t>().swap(v);
+        } else {
+          v.clear();
+        }
+      };
+      trim(raw);
+      trim(raw_nulls);
+      trim(nulls);
+    }
+  } tls_trim{raw_buf, raw_nulls_buf, nulls_buf};
   const uint8_t* nulls_ptr = nullptr;
   if (meta.has_null) {
     if (meta.nulls_size == 0 || meta.nulls_size > static_cast<uint64_t>(n) ||
@@ -5290,7 +5203,6 @@ bool TlcsFile::TryGatherMmapFixedColumns(
         IsCompressedVarCharEncoding(meta.encoding) ||
         (IsCompressedNumericEncoding(meta.encoding) &&
          meta.encoding != TlcsColumnEncoding::kBitPackedFor &&
-         meta.encoding != TlcsColumnEncoding::kFastLanesFor &&
          meta.encoding != TlcsColumnEncoding::kPaxNativeNumeric)) {
       return false;
     }
@@ -5436,17 +5348,6 @@ bool TlcsFile::TryGatherMmapFixedColumns(
                 rows, dst)) {
           return false;
         }
-        break;
-      }
-      case TlcsColumnEncoding::kFastLanesFor: {
-        std::vector<int64_t> tmp_vals;
-        std::vector<uint8_t> tmp_nulls;
-        if (!DecodeFastLanesForInt64(
-                std::span<const uint8_t>(dp, meta.data_size), n, &tmp_vals,
-                &tmp_nulls, rows)) {
-          return false;
-        }
-        std::memcpy(dst, tmp_vals.data(), rows.size() * sizeof(int64_t));
         break;
       }
       case TlcsColumnEncoding::kPaxNativeNumeric: {
@@ -5731,16 +5632,21 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
   }
 
   const size_t stream_cache_limit =
-      (materialize_dict_ints && varchar_lengths_only.empty() &&
-       varchar_rows.empty())
+      (materialize_dict_ints && varchar_rows.empty())
           ? EffectiveStreamBlockCacheLimitBytes()
           : 0;
   const bool use_stream_cache = stream_cache_limit > 0;
+  const auto is_lengths_only = [&](size_t i) noexcept {
+    return i < varchar_lengths_only.size() && varchar_lengths_only[i] != 0;
+  };
   std::vector<uint8_t> col_cache_hit(column_ids.size(), 0);
   size_t cache_hits = 0;
   if (use_stream_cache &&
       stream_cache_bytes_.load(std::memory_order_relaxed) > 0) {
     for (size_t i = 0; i < column_ids.size(); ++i) {
+      if (is_lengths_only(i)) {
+        continue;
+      }
       const slot_t cid = column_ids[i];
       const uint64_t key = (static_cast<uint64_t>(block_idx) << 16U) |
                            static_cast<uint64_t>(cid);
@@ -5818,7 +5724,9 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
   struct CoalescedExtent {
     uint64_t begin{0};
     uint64_t end{0};
-    std::vector<uint8_t> data;
+    size_t size{0};
+    // NOLINTNEXTLINE(modernize-avoid-c-arrays): runtime-sized disk buffer.
+    std::unique_ptr<uint8_t[]> data{nullptr};
   };
   std::vector<CoalescedExtent> io_extents;
   if (!have_mmap && !read_projected_streams_directly) {
@@ -5872,11 +5780,12 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
           window_end = std::max(window_end, s.end);
         }
         io_extents.push_back(
-            {.begin = window_begin, .end = window_end, .data = {}});
+            {.begin = window_begin, .end = window_end, .size = 0, .data = {}});
       } else {
         for (const StreamSpan& s : spans) {
           if (io_extents.empty()) {
-            io_extents.push_back({.begin = s.begin, .end = s.end, .data = {}});
+            io_extents.push_back(
+                {.begin = s.begin, .end = s.end, .size = 0, .data = {}});
             continue;
           }
           CoalescedExtent& back = io_extents.back();
@@ -5884,7 +5793,8 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
               (s.begin - back.end) <= kExtraReadCostBytes) {
             back.end = std::max(back.end, s.end);
           } else {
-            io_extents.push_back({.begin = s.begin, .end = s.end, .data = {}});
+            io_extents.push_back(
+                {.begin = s.begin, .end = s.end, .size = 0, .data = {}});
           }
         }
         // Single large stream or every extent is already a single large
@@ -5899,9 +5809,16 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
         }
       }
       for (CoalescedExtent& ext : io_extents) {
-        ext.data.resize(static_cast<size_t>(ext.end - ext.begin));
-        RETURN_IF_FAIL(
-            PreadAllFd(fd_, ext.data.data(), ext.data.size(), ext.begin));
+        const uint64_t span_len = ext.end - ext.begin;
+        if (span_len > std::numeric_limits<size_t>::max()) {
+          return StatusError(StatusCode::kCorrupt,
+                             "tlcs coalesced extent exceeds addressable size");
+        }
+        const auto len = static_cast<size_t>(span_len);
+        // NOLINTNEXTLINE(modernize-avoid-c-arrays): runtime-sized disk buffer.
+        ext.data = std::make_unique_for_overwrite<uint8_t[]>(len);
+        ext.size = len;
+        RETURN_IF_FAIL(PreadAllFd(fd_, ext.data.get(), ext.size, ext.begin));
       }
     }
   }
@@ -5921,9 +5838,9 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
       return PreadAllFd(fd_, dst, size, offset);
     }
     for (const CoalescedExtent& ext : io_extents) {
-      if (offset >= ext.begin && offset - ext.begin <= ext.data.size() &&
-          size <= ext.data.size() - (offset - ext.begin)) {
-        std::memcpy(dst, ext.data.data() + (offset - ext.begin), size);
+      if (offset >= ext.begin && offset - ext.begin <= ext.size &&
+          size <= ext.size - (offset - ext.begin)) {
+        std::memcpy(dst, ext.data.get() + (offset - ext.begin), size);
         return Status::kSuccess;
       }
     }
@@ -5994,15 +5911,80 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
 
     switch (meta.encoding) {
       case TlcsColumnEncoding::kNarrowDict: {
+        if (meta.is_const_code) {
+          if (meta.data_size != 0) {
+            return StatusError(StatusCode::kCorrupt,
+                               "tlcs dict const code size mismatch");
+          }
+        } else if (meta.data_size != static_cast<uint64_t>(n)) {
+          return StatusError(StatusCode::kCorrupt,
+                             "tlcs dict code size mismatch");
+        }
+        if (!varchar_rows.empty() && materialize_dict_ints &&
+            !IsByteStringType(meta.type)) {
+          const LSTableColumnDictionary& dict = dicts_[cid];
+          const auto decode_code = [&](uint8_t code) noexcept -> int64_t {
+            if (meta.type == ValueType::kDouble) {
+              const auto entries = dict.DoubleEntries();
+              if (code == LSTableColumnDictionary::kNullCode ||
+                  code >= entries.size()) {
+                return 0;
+              }
+              int64_t bits = 0;
+              std::memcpy(&bits, &entries[code], sizeof(bits));
+              return bits;
+            }
+            const auto entries = dict.IntEntries();
+            if (code == LSTableColumnDictionary::kNullCode ||
+                code >= entries.size()) {
+              return 0;
+            }
+            return entries[code];
+          };
+          chunk.dict = nullptr;
+          chunk.dict_encoded = false;
+          chunk.dict_codes.clear();
+          chunk.varchar_bytes.clear();
+          chunk.varchar_ends.clear();
+          chunk.int_cells.assign(n, 0);
+          if (meta.is_const_code) {
+            const int64_t val =
+                decode_code(static_cast<uint8_t>(meta.const_code));
+            for (const uint32_t row : varchar_rows) {
+              chunk.int_cells[row] = val;
+            }
+            RecordTlcsPointDecode(cid, varchar_rows.size(), 0);
+          } else if (have_mmap) {
+            if (meta.data_offset > file_size_ ||
+                meta.data_size > file_size_ - meta.data_offset) {
+              return StatusError(StatusCode::kCorrupt,
+                                 "tlcs stream out of bounds");
+            }
+            const uint8_t* const codes_ptr = mmap_data + meta.data_offset;
+            for (const uint32_t row : varchar_rows) {
+              chunk.int_cells[row] = decode_code(codes_ptr[row]);
+            }
+            RecordTlcsPointDecode(cid, varchar_rows.size(),
+                                  varchar_rows.size());
+          } else {
+            for (const uint32_t row : varchar_rows) {
+              if (chunk.IsNull(row)) {
+                continue;
+              }
+              uint8_t code = 0;
+              RETURN_IF_FAIL(read_slice(meta.data_offset + row, 1, &code));
+              chunk.int_cells[row] = decode_code(code);
+            }
+            RecordTlcsPointDecode(cid, varchar_rows.size(),
+                                  varchar_rows.size());
+          }
+          break;
+        }
         chunk.dict = &dicts_[cid];
         chunk.dict_encoded = true;
         if (meta.is_const_code && meta.data_size == 0) {
           chunk.dict_codes.assign(n, static_cast<uint8_t>(meta.const_code));
         } else {
-          if (meta.data_size != static_cast<uint64_t>(n)) {
-            return StatusError(StatusCode::kCorrupt,
-                               "tlcs dict code size mismatch");
-          }
           chunk.dict_codes.resize(n);
           RETURN_IF_FAIL(read_slice(meta.data_offset, meta.data_size,
                                     chunk.dict_codes.data()));
@@ -6211,8 +6193,7 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
       case TlcsColumnEncoding::kVarCharFrontDict:
       case TlcsColumnEncoding::kVarCharPhraseTable:
       case TlcsColumnEncoding::kZstdVarChar:
-      case TlcsColumnEncoding::kPaxNativeVarChar:
-      case TlcsColumnEncoding::kOnPair16: {
+      case TlcsColumnEncoding::kPaxNativeVarChar: {
         chunk.dict_codes.clear();
         chunk.int_cells.clear();
         std::span<const uint8_t> enc;
@@ -6279,11 +6260,9 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
         break;
       }
       case TlcsColumnEncoding::kBitPackedFor:
-      case TlcsColumnEncoding::kFastLanesFor:
       case TlcsColumnEncoding::kXorDouble:
       case TlcsColumnEncoding::kZstdNumeric:
-      case TlcsColumnEncoding::kPaxNativeNumeric:
-      case TlcsColumnEncoding::kAlpDouble: {
+      case TlcsColumnEncoding::kPaxNativeNumeric: {
         chunk.dict_codes.clear();
         chunk.varchar_bytes.clear();
         chunk.varchar_ends.clear();
@@ -6347,7 +6326,7 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
         return StatusError(StatusCode::kCorrupt,
                            "tlcs unknown column encoding");
     }
-    if (use_stream_cache) {
+    if (use_stream_cache && !is_lengths_only(i)) {
       const uint64_t key = (static_cast<uint64_t>(block_idx) << 16U) |
                            static_cast<uint64_t>(cid);
       const size_t sidx =
@@ -6356,9 +6335,7 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
       // SplitMix64 2-hash Bloom admission filter (independent of `sidx` low
       // bits) so 1st cold scan has <0.5% false-positive admission while 2nd+
       // warm scan admits 100% of hot blocks.
-      uint64_t mix = (key ^ (key >> 30U)) * 0xbf58476d1ce4e5b9ULL;
-      mix = (mix ^ (mix >> 27U)) * 0x94d049bb133111ebULL;
-      mix ^= (mix >> 31U);
+      const uint64_t mix = SplitMix64Finalizer(key);
       const uint64_t h1 = (mix >> 16U) & 4095ULL;
       const uint64_t h2 = (mix >> 32U) & 4095ULL;
       const auto w1 = static_cast<size_t>(h1 >> 6U);
@@ -6906,8 +6883,7 @@ Status TlcsFile::DecodeSingleRowByBlockIndex(uint32_t block_idx,
       case TlcsColumnEncoding::kVarCharFrontDict:
       case TlcsColumnEncoding::kVarCharPhraseTable:
       case TlcsColumnEncoding::kZstdVarChar:
-      case TlcsColumnEncoding::kPaxNativeVarChar:
-      case TlcsColumnEncoding::kOnPair16: {
+      case TlcsColumnEncoding::kPaxNativeVarChar: {
         std::vector<uint8_t> enc(meta.data_size);
         if (meta.data_size > 0) {
           RETURN_IF_FAIL(
@@ -6940,11 +6916,9 @@ Status TlcsFile::DecodeSingleRowByBlockIndex(uint32_t block_idx,
         break;
       }
       case TlcsColumnEncoding::kBitPackedFor:
-      case TlcsColumnEncoding::kFastLanesFor:
       case TlcsColumnEncoding::kXorDouble:
       case TlcsColumnEncoding::kZstdNumeric:
-      case TlcsColumnEncoding::kPaxNativeNumeric:
-      case TlcsColumnEncoding::kAlpDouble: {
+      case TlcsColumnEncoding::kPaxNativeNumeric: {
         std::vector<uint8_t> enc(meta.data_size);
         if (meta.data_size > 0) {
           RETURN_IF_FAIL(
@@ -8817,8 +8791,7 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
     }
     const auto ftype = static_cast<ValueType>(vt);
     if (!IsTlcsSupportedColumnType(ftype)) {
-      return StatusError(StatusCode::kNotImplemented,
-                         "tlcs unsupported column type");
+      return StatusError(StatusCode::kCorrupt, "tlcs unsupported column type");
     }
     if (expected_schema != nullptr &&
         (ftype != expected_schema->GetColumn(c).Type() ||
@@ -9045,10 +9018,7 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
       ReclaimStage::kColumnar,
       [weak = std::move(weak)](size_t target) {
         if (auto b = weak.lock()) {
-          std::unique_lock<std::mutex> lk(b->mu, std::defer_lock);
-          for (int attempt = 0; attempt < 64 && !lk.try_lock(); ++attempt) {
-            std::this_thread::yield();
-          }
+          std::unique_lock<std::mutex> lk(b->mu, std::try_to_lock);
           if (lk.owns_lock() && b->self != nullptr) {
             return b->self->EvictDecodedCacheForReclaim(target);
           }
@@ -9391,8 +9361,8 @@ StatusOr<PendingTlcsCommit> WriteTlcsTempFile(
       page.PageUnlock();
       if (chunks != nullptr) {
         RETURN_IF_FAIL(WriteImportBlocks(
-            *chunks, schema, stats_collector, streaming_synopses, writer,
-            [&](TlcsFile::BlockDirEntry entry) -> Status {
+            *chunks, schema, stats_collector, streaming_synopses, online_dicts,
+            writer, [&](TlcsFile::BlockDirEntry entry) -> Status {
               pending.block_row_counts.push_back(entry.row_count);
               pending.total_rows += entry.row_count;
               ++pending.block_count;

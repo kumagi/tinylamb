@@ -12,9 +12,11 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "common/constants.hpp"
@@ -377,6 +379,52 @@ TEST_F(MemTableSyncTest,
 
   EXPECT_EQ(ctx.calls, 1);
   EXPECT_EQ(ctx.nested_status.GetCode(), StatusCode::kConflicts);
+}
+
+TEST_F(MemTableSyncTest, ConcurrentPutAndSyncPreservesAllUniqueKeys) {
+  constexpr int kThreads = 4;
+  constexpr int kKeysPerThread = 64;
+  MemTable mt(MakeSyncSchema());
+  std::atomic<size_t> drained_keys{0};
+  std::atomic<bool> writers_done{false};
+
+  std::vector<std::thread> writers;
+  writers.reserve(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    writers.emplace_back([&, t] {
+      for (int i = 0; i < kKeysPerThread; ++i) {
+        const int64_t id = static_cast<int64_t>(t * kKeysPerThread + i);
+        ASSERT_SUCCESS(mt.Put(Row{Value(id), Value(id * 10)}));
+      }
+    });
+  }
+  std::thread syncer([&] {
+    std::vector<char> blob;
+    std::vector<uint32_t> key_run;
+    std::vector<uint32_t> row_run;
+    size_t gen = 0;
+    while (!writers_done.load(std::memory_order_acquire)) {
+      ASSERT_SUCCESS(mt.Sync(&blob, &key_run, &row_run, &gen));
+      drained_keys.fetch_add(key_run.size(), std::memory_order_relaxed);
+      if (key_run.empty()) {
+        std::this_thread::yield();
+      }
+    }
+  });
+  for (std::thread& w : writers) {
+    w.join();
+  }
+  writers_done.store(true, std::memory_order_release);
+  syncer.join();
+  std::vector<char> blob;
+  std::vector<uint32_t> key_run;
+  std::vector<uint32_t> row_run;
+  size_t gen = 0;
+  ASSERT_SUCCESS(mt.Sync(&blob, &key_run, &row_run, &gen));
+  drained_keys.fetch_add(key_run.size(), std::memory_order_relaxed);
+
+  EXPECT_EQ(drained_keys.load(),
+            static_cast<size_t>(kThreads * kKeysPerThread));
 }
 
 }  // namespace

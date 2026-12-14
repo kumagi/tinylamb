@@ -41,6 +41,17 @@ class CatalogReader {
 
   [[nodiscard]] virtual uint64_t CatalogEpoch() const noexcept = 0;
 
+  [[nodiscard]] virtual uint64_t LastCatalogCommitTimestamp() const noexcept {
+    return 0;
+  }
+
+  // True when LastCatalogCommitTimestamp() monotonically tracks every
+  // committed catalog/statistics mutation (enabling cross-snapshot sharing in
+  // ThreadStatsCache when SnapshotTimestamp() >= LastCatalogCommitTimestamp()).
+  [[nodiscard]] virtual bool TracksCatalogCommitTimestamp() const noexcept {
+    return false;
+  }
+
   // Invalidates caches stamped at the current schema epoch (T485). Only
   // readers that own a schema epoch implement this; the default is a no-op.
   virtual void BumpCatalogEpoch() noexcept {}

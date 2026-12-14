@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -61,6 +62,39 @@ const char* GetEnv(const char* name);
 
 // Owned-string variant of GetEnv, safe across all subsequent env reads/writes.
 std::optional<std::string> GetEnvString(const char* name);
+
+// Reads `name` from the process environment and returns true iff set to a
+// non-empty value not case-insensitively equal to "0", "false", "off", or "no".
+inline bool EnvTruthy(const char* name) noexcept {
+  try {
+    const char* raw = GetEnv(name);
+    if (raw == nullptr || raw[0] == '\0') {
+      return false;
+    }
+    const std::string_view sv(raw);
+    auto iequals = [](std::string_view a, std::string_view b) noexcept {
+      if (a.size() != b.size()) {
+        return false;
+      }
+      for (size_t i = 0; i < a.size(); ++i) {
+        const auto ca = static_cast<unsigned char>(a[i]);
+        const auto cb = static_cast<unsigned char>(b[i]);
+        const auto la =
+            (ca >= 'A' && ca <= 'Z') ? static_cast<unsigned char>(ca + 32) : ca;
+        const auto lb =
+            (cb >= 'A' && cb <= 'Z') ? static_cast<unsigned char>(cb + 32) : cb;
+        if (la != lb) {
+          return false;
+        }
+      }
+      return true;
+    };
+    return !iequals(sv, "0") && !iequals(sv, "false") && !iequals(sv, "off") &&
+           !iequals(sv, "no");
+  } catch (...) {
+    return false;
+  }
+}
 
 // Returns an owned, thread-safe message for an errno value.
 std::string StrError(int error);

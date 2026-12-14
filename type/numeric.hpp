@@ -124,8 +124,8 @@ class Numeric128 {
   [[nodiscard]] int CompareWithInt64(int64_t v) const noexcept;
   [[nodiscard]] int CompareWithUint64(uint64_t v) const noexcept;
   // Exact comparison against a finite or infinite IEEE-754 double without
-  // rounding the Numeric128 to double. NaN is ordered greater than all finite
-  // values (returns -1).
+  // rounding the Numeric128 to double. Follows GoogleSQL ordering: NaN is
+  // ordered less than all finite values (returns 1).
   [[nodiscard]] int CompareWithDouble(double d) const noexcept;
 
   [[nodiscard]] bool operator==(const Numeric128& rhs) const noexcept {

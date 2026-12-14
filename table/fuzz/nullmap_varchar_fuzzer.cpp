@@ -230,10 +230,6 @@ void RunNullAwareKernels(const PaxChunk& chunk, const PaxChunk::Footer& f,
         continue;
       }
       const uint8_t scheme = f.encodings[cell];
-      if (scheme != static_cast<uint8_t>(PaxChunk::Scheme::kByteSlice) &&
-          scheme != static_cast<uint8_t>(PaxChunk::Scheme::kPBitS)) {
-        continue;
-      }
       const size_t off = f.column_offsets[cell];
       const size_t succ = (cell + 1 < f.column_offsets.size())
                               ? f.column_offsets[cell + 1]
@@ -254,38 +250,15 @@ void RunNullAwareKernels(const PaxChunk& chunk, const PaxChunk::Footer& f,
       size_t bmp_len = 0;
       const bool have_bmp = NullBitmapCell(f, g, c, &bmp, &bmp_len);
       const uint32_t param = cell < f.params.size() ? f.params[cell] : 0;
-      const bool byteslice =
-          scheme == static_cast<uint8_t>(PaxChunk::Scheme::kByteSlice);
-      std::vector<uint64_t> mask(((n + 63) / 64) + 2, 0);
-      for (auto op : {PaxChunk::CompareOp::kEq, PaxChunk::CompareOp::kLe,
-                      PaxChunk::CompareOp::kLt, PaxChunk::CompareOp::kGe,
-                      PaxChunk::CompareOp::kGt}) {
-        if (byteslice) {
-          PaxChunk::ByteSliceCompareMask(region, n, op, lit, bmp, mask.data());
-          (void)PaxChunk::ByteSliceFilteredSum(region, n, bmp, mask.data());
-        } else {
-          PaxChunk::PBitSCompareMask(region, param, n, region_end, op, lit, bmp,
-                                     mask.data());
-          (void)PaxChunk::PBitSFilteredSum(region, param, n, region_end, bmp,
-                                           mask.data());
-        }
-      }
-      if (byteslice && have_bmp) {
+      if (have_bmp && scheme < kPaxSchemeCount) {
         for (auto op : {PaxChunk::CompareOp::kEq, PaxChunk::CompareOp::kLe,
                         PaxChunk::CompareOp::kLt, PaxChunk::CompareOp::kGe,
                         PaxChunk::CompareOp::kGt}) {
           (void)PaxChunk::ByteSliceNullAwareCount(
-              region, PaxChunk::Scheme::kByteSlice, param, n, bmp, op, lit);
+              region, static_cast<PaxChunk::Scheme>(scheme), param, n, bmp, op,
+              lit, region_end);
         }
         (void)bmp_len;
-      }
-      if (!byteslice && have_bmp) {
-        for (auto op : {PaxChunk::CompareOp::kEq, PaxChunk::CompareOp::kLe,
-                        PaxChunk::CompareOp::kLt, PaxChunk::CompareOp::kGe,
-                        PaxChunk::CompareOp::kGt}) {
-          (void)PaxChunk::PBitSNullAwareCount(region, param, n, region_end, bmp,
-                                              op, lit);
-        }
       }
     }
   }

@@ -124,7 +124,7 @@ bool LogUsesColor() {
     if (::tinylamb::platform::GetEnv("NO_COLOR") != nullptr) {
       return false;
     }
-    if (::tinylamb::platform::GetEnv("TINYLAMB_FORCE_COLOR") != nullptr) {
+    if (::tinylamb::platform::EnvTruthy("TINYLAMB_FORCE_COLOR")) {
       return true;
     }
 #ifndef _WIN32

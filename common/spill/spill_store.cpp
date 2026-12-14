@@ -20,6 +20,14 @@
 namespace tinylamb {
 namespace {
 
+void AdviseSpillDontNeed(int fd, int64_t offset, int64_t length) noexcept {
+  if (fd < 0 || offset < 0 || length <= 0) {
+    return;
+  }
+  platform::SyncFileRangeWrite(fd, offset, length);
+  platform::AdviseDontNeed(fd, offset, length);
+}
+
 void UpdateAtomicMax(std::atomic<uint64_t>& target, uint64_t value) noexcept {
   uint64_t cur = target.load(std::memory_order_relaxed);
   while (value > cur &&
@@ -84,7 +92,8 @@ Status PreadAll(int fd, uint8_t* dst, size_t len, int64_t offset) {
 std::filesystem::path ResolveTempDir(const SpillStoreOptions& options) {
   // T2066: an explicitly provided temp_dir is honored verbatim, with ""
   // resolving to the current working directory; only an option the caller
-  // never set falls through to TINYLAMB_TEMP_DIR / the OS temp directory.
+  // never set falls through to TINYLAMB_TEMP_DIR, then TINYLAMB_TEMP, then
+  // the registered default / OS temp directory via ProcessMemoryBudget.
   if (options.temp_dir_set) {
     return options.temp_dir.empty() ? std::filesystem::path(".")
                                     : options.temp_dir;
@@ -96,7 +105,38 @@ std::filesystem::path ResolveTempDir(const SpillStoreOptions& options) {
   if (env_dir != nullptr && env_dir[0] != '\0') {
     return {env_dir};
   }
-  return {};
+  return ProcessMemoryBudget::ResolveTempDirectory();
+}
+
+template <typename StoreT>
+struct PinnedSpillStore {
+  // Declared before `lock` so the shared lock unlocks while `anchor` is live.
+  std::shared_ptr<const SpillStore::LifetimeAnchor> anchor;
+  std::shared_lock<std::shared_mutex> lock;
+  StoreT* store{nullptr};
+
+  explicit operator bool() const noexcept { return store != nullptr; }
+};
+
+template <typename StoreT>
+PinnedSpillStore<StoreT> PinSpillStore(
+    StoreT* store, const SpillStore::LifetimeTokenHandle& token) {
+  PinnedSpillStore<StoreT> pinned;
+  if (store == nullptr) {
+    return pinned;
+  }
+  std::shared_ptr<const SpillStore::LifetimeAnchor> anchor = token.lock();
+  if (!anchor) {
+    return pinned;
+  }
+  std::shared_lock<std::shared_mutex> lock(anchor->mu);
+  if (anchor->store != store) {
+    return pinned;
+  }
+  pinned.anchor = std::move(anchor);
+  pinned.lock = std::move(lock);
+  pinned.store = store;
+  return pinned;
 }
 
 }  // namespace
@@ -113,7 +153,7 @@ SpillStore::SpillStore(SpillStoreOptions options)
 
 SpillStore::~SpillStore() {
   if (alive_anchor_) {
-    std::scoped_lock anchor_lk(alive_anchor_->mu);
+    std::unique_lock anchor_lk(alive_anchor_->mu);
     alive_anchor_->store = nullptr;
   }
   alive_anchor_.reset();
@@ -207,31 +247,44 @@ void SpillStore::ReturnBlocksLocked(
                blocks[idx + run_len]) {
       ++run_len;
     }
-    // Coalesce with the top free extent when adjacent (zero allocation) so
-    // dropped contiguous segments remain contiguous for future coalesced I/O.
-    bool merged = false;
-    if (!stripe.free_extents.empty()) {
-      FreeExtent& back = stripe.free_extents.back();
-      if (back.count <= std::numeric_limits<uint32_t>::max() - run_len) {
-        if (static_cast<uint64_t>(back.start) + back.count == run_start) {
-          back.count += run_len;
-          merged = true;
-        } else if (static_cast<uint64_t>(run_start) + run_len == back.start) {
-          back.start = run_start;
-          back.count += run_len;
-          merged = true;
-        }
+    // Keep `free_extents` sorted strictly ascending by start and pairwise
+    // non-adjacent/non-overlapping by coalescing with both neighboring extents
+    // (zero allocation on merge).
+    constexpr uint32_t kMaxCount = std::numeric_limits<uint32_t>::max();
+    const uint64_t run_end = static_cast<uint64_t>(run_start) + run_len;
+    const auto it =
+        std::lower_bound(stripe.free_extents.begin(), stripe.free_extents.end(),
+                         run_start, [](const FreeExtent& ext, uint32_t start) {
+                           return ext.start < start;
+                         });
+    const bool can_merge_left =
+        it != stripe.free_extents.begin() &&
+        static_cast<uint64_t>(std::prev(it)->start) + std::prev(it)->count ==
+            run_start &&
+        std::prev(it)->count <= kMaxCount - run_len;
+    const bool can_merge_right = it != stripe.free_extents.end() &&
+                                 run_end == it->start &&
+                                 it->count <= kMaxCount - run_len;
+    if (can_merge_left) {
+      const auto left = std::prev(it);
+      if (can_merge_right && it->count <= kMaxCount - (left->count + run_len)) {
+        left->count += run_len + it->count;
+        stripe.free_extents.erase(it);
+      } else {
+        left->count += run_len;
       }
-    }
-    if (!merged) {
+    } else if (can_merge_right) {
+      it->start = run_start;
+      it->count += run_len;
+    } else {
       // Callers (DropSegment/Clear and Append's rollback) are noexcept cleanup
       // paths: an escaping std::bad_alloc would terminate the process. If the
       // free-extent list cannot grow, record the remaining physical blocks in
       // `leaked_blocks` so the temp-space limit stays honest until this stripe
       // drains and truncates.
       try {
-        stripe.free_extents.push_back(
-            FreeExtent{.start = run_start, .count = run_len});
+        stripe.free_extents.insert(
+            it, FreeExtent{.start = run_start, .count = run_len});
       } catch (const std::bad_alloc&) {
         break;
       }
@@ -614,7 +667,7 @@ Status SpillStore::Append(SpillSegmentId id, const void* data, size_t len) {
         break;
       }
       if (run.completed_blocks > 0 && platform::kSupportsAdviseDontNeed) {
-        platform::AdviseDontNeed(
+        AdviseSpillDontNeed(
             fd,
             static_cast<int64_t>(static_cast<uint64_t>(run.start_block) *
                                  kBlockSize),
@@ -959,7 +1012,7 @@ void SpillStore::ReleaseSegmentPageCache(SpillSegmentId id,
         ++run_len;
       }
       advise_calls_.fetch_add(run_len, std::memory_order_relaxed);
-      platform::AdviseDontNeed(
+      AdviseSpillDontNeed(
           fd,
           static_cast<int64_t>(static_cast<uint64_t>(run_start) * kBlockSize),
           static_cast<int64_t>(static_cast<uint64_t>(run_len) * kBlockSize));
@@ -1080,11 +1133,12 @@ Status SpillSegmentWriter::EnsureOpen() {
   if (id_ != kInvalidSpillSegmentId) {
     return Status::kSuccess;
   }
-  if (store_ == nullptr || store_alive_.expired()) {
+  auto pinned = PinSpillStore(store_, store_alive_);
+  if (!pinned) {
     return StatusError(StatusCode::kInvalidArgument,
                        "SpillSegmentWriter has null or expired SpillStore");
   }
-  ASSIGN_OR_RETURN(SpillSegmentId, allocated, store_->AllocateSegment());
+  ASSIGN_OR_RETURN(SpillSegmentId, allocated, pinned.store->AllocateSegment());
   id_ = allocated;
   finished_ = false;
   return Status::kSuccess;
@@ -1095,20 +1149,26 @@ Status SpillSegmentWriter::Write(const void* data, size_t len) {
     return StatusError(StatusCode::kInvalidArgument,
                        "write to finished SpillSegmentWriter");
   }
-  if (store_ == nullptr || store_alive_.expired()) {
+  auto pinned = PinSpillStore(store_, store_alive_);
+  if (!pinned) {
     return StatusError(StatusCode::kInvalidArgument,
                        "write to expired SpillStore");
   }
   if (data == nullptr && len != 0) {
     return StatusError(StatusCode::kInvalidArgument, "null spill write buffer");
   }
-  RETURN_IF_FAIL(EnsureOpen());
+  if (id_ == kInvalidSpillSegmentId) {
+    ASSIGN_OR_RETURN(SpillSegmentId, allocated,
+                     pinned.store->AllocateSegment());
+    id_ = allocated;
+    finished_ = false;
+  }
   if (len == 0) {
     return Status::kSuccess;
   }
 
   if (buffer_capacity_ == 0) {
-    RETURN_IF_FAIL(store_->Append(id_, data, len));
+    RETURN_IF_FAIL(pinned.store->Append(id_, data, len));
     bytes_written_ += len;
     return Status::kSuccess;
   }
@@ -1119,7 +1179,7 @@ Status SpillSegmentWriter::Write(const void* data, size_t len) {
     if (buffer_.empty() && rem >= buffer_capacity_) {
       // Bypass intermediate buffer when caller already writes >=
       // buffer_capacity_.
-      RETURN_IF_FAIL(store_->Append(id_, src, rem));
+      RETURN_IF_FAIL(pinned.store->Append(id_, src, rem));
       bytes_written_ += rem;
       return Status::kSuccess;
     }
@@ -1140,7 +1200,7 @@ Status SpillSegmentWriter::Write(const void* data, size_t len) {
       // must not be counted as written. `bytes_written_` tracks persisted
       // bytes only; BytesWritten() adds the still-buffered tail back so the
       // returned logical offset stays stable across a failed flush + retry.
-      RETURN_IF_FAIL(store_->Append(id_, buffer_.data(), buffer_.size()));
+      RETURN_IF_FAIL(pinned.store->Append(id_, buffer_.data(), buffer_.size()));
       bytes_written_ += buffer_.size();
       buffer_.clear();
     }
@@ -1152,11 +1212,12 @@ Status SpillSegmentWriter::Flush() {
   if (buffer_.empty() || id_ == kInvalidSpillSegmentId) {
     return Status::kSuccess;
   }
-  if (store_ == nullptr || store_alive_.expired()) {
+  auto pinned = PinSpillStore(store_, store_alive_);
+  if (!pinned) {
     return StatusError(StatusCode::kInvalidArgument,
                        "flush to expired SpillStore");
   }
-  RETURN_IF_FAIL(store_->Append(id_, buffer_.data(), buffer_.size()));
+  RETURN_IF_FAIL(pinned.store->Append(id_, buffer_.data(), buffer_.size()));
   bytes_written_ += buffer_.size();
   buffer_.clear();
   return Status::kSuccess;
@@ -1209,12 +1270,16 @@ Status SpillSegmentReader::Open() {
   if (opened_) {
     return Status::kSuccess;
   }
-  if (store_ == nullptr || store_alive_.expired() ||
-      id_ == kInvalidSpillSegmentId) {
+  if (id_ == kInvalidSpillSegmentId) {
     return StatusError(StatusCode::kInvalidArgument,
                        "invalid or expired SpillSegmentReader arguments");
   }
-  ASSIGN_OR_RETURN(uint64_t, size, store_->SegmentSize(id_));
+  auto pinned = PinSpillStore(store_, store_alive_);
+  if (!pinned) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "invalid or expired SpillSegmentReader arguments");
+  }
+  ASSIGN_OR_RETURN(uint64_t, size, pinned.store->SegmentSize(id_));
   total_size_ = size;
   cursor_ = 0;
   buf_start_ = 0;
@@ -1253,7 +1318,8 @@ Status SpillSegmentReader::Refill() {
     buf_len_ = 0;
     return Status::kSuccess;
   }
-  if (store_ == nullptr || store_alive_.expired()) {
+  auto pinned = PinSpillStore(store_, store_alive_);
+  if (!pinned) {
     return StatusError(StatusCode::kInvalidArgument,
                        "read from expired SpillStore");
   }
@@ -1277,12 +1343,12 @@ Status SpillSegmentReader::Refill() {
     return StatusError(StatusCode::kMemoryLimitExceeded,
                        "spill read buffer allocation failed");
   }
-  RETURN_IF_FAIL(store_->Read(id_, cursor_, buffer_.data(), to_read));
+  RETURN_IF_FAIL(pinned.store->Read(id_, cursor_, buffer_.data(), to_read));
   // Advise the OS we no longer need completed blocks prior to `cursor_`.
   const uint64_t completed_boundary =
       (cursor_ / SpillStore::kBlockSize) * SpillStore::kBlockSize;
   if (completed_boundary > last_advised_offset_) {
-    store_->ReleaseSegmentPageCache(id_, completed_boundary);
+    pinned.store->ReleaseSegmentPageCache(id_, completed_boundary);
     last_advised_offset_ = completed_boundary;
   }
   buf_start_ = cursor_;
@@ -1318,16 +1384,17 @@ Status SpillSegmentReader::ReadExact(void* dst, size_t len) {
       continue;
     }
     if (buffer_capacity_ == 0 || rem >= buffer_capacity_) {
-      if (store_ == nullptr || store_alive_.expired()) {
+      auto pinned = PinSpillStore(store_, store_alive_);
+      if (!pinned) {
         return StatusError(StatusCode::kInvalidArgument,
                            "read from expired SpillStore");
       }
-      RETURN_IF_FAIL(store_->Read(id_, cursor_, out, rem));
+      RETURN_IF_FAIL(pinned.store->Read(id_, cursor_, out, rem));
       cursor_ += rem;
       const uint64_t completed_boundary =
           (cursor_ / SpillStore::kBlockSize) * SpillStore::kBlockSize;
       if (completed_boundary > last_advised_offset_) {
-        store_->ReleaseSegmentPageCache(id_, completed_boundary);
+        pinned.store->ReleaseSegmentPageCache(id_, completed_boundary);
         last_advised_offset_ = completed_boundary;
       }
       break;

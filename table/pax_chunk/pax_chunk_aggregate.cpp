@@ -19,6 +19,10 @@
 #include <cmath>
 #include <utility>
 
+#if defined(__ARM_NEON) && defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #include "common/exception_status.hpp"
 #include "common/parallel_work.hpp"
 #include "table/pax_chunk/pax_chunk.hpp"
@@ -113,7 +117,7 @@ inline void AndNotColumnNulls(uint16_t rc, const uint8_t* null_bmp,
   for (size_t byte = 0; byte < bytes; ++byte) {
     const auto shift = static_cast<unsigned>(8U * (byte & 7U));
     bits[byte >> 3U] &=
-        ~(static_cast<uint64_t>(Rle8ReverseByte(null_bmp[byte])) << shift);
+        ~(static_cast<uint64_t>(ReverseByte(null_bmp[byte])) << shift);
   }
 }
 
@@ -445,7 +449,191 @@ struct PlainPredicateMask {
     return false;
   }
 };
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+namespace predicate_mask {
+enum class Cmp { kEq, kLt, kLe, kGt, kGe };
+
+template <Cmp C>
+inline uint64x2_t Mask2Neon(int64x2_t v, int64x2_t vlit) {
+  if constexpr (C == Cmp::kEq) {
+    return vceqq_s64(v, vlit);
+  } else if constexpr (C == Cmp::kLt) {
+    return vcltq_s64(v, vlit);
+  } else if constexpr (C == Cmp::kLe) {
+    return vcleq_s64(v, vlit);
+  } else if constexpr (C == Cmp::kGt) {
+    return vcgtq_s64(v, vlit);
+  } else {
+    return vcgeq_s64(v, vlit);
+  }
+}
+
+template <Cmp C>
+inline uint8_t Pack8MasksNeon(const int64_t* vals, int64x2_t vlit) {
+  static constexpr std::array<uint64_t, 2> kW0 = {1ULL, 2ULL};
+  static constexpr std::array<uint64_t, 2> kW1 = {4ULL, 8ULL};
+  static constexpr std::array<uint64_t, 2> kW2 = {16ULL, 32ULL};
+  static constexpr std::array<uint64_t, 2> kW3 = {64ULL, 128ULL};
+  const uint64x2_t m0 = Mask2Neon<C>(vld1q_s64(vals), vlit);
+  const uint64x2_t m1 = Mask2Neon<C>(vld1q_s64(vals + 2), vlit);
+  const uint64x2_t m2 = Mask2Neon<C>(vld1q_s64(vals + 4), vlit);
+  const uint64x2_t m3 = Mask2Neon<C>(vld1q_s64(vals + 6), vlit);
+  uint64x2_t acc = vandq_u64(m0, vld1q_u64(kW0.data()));
+  acc = vorrq_u64(acc, vandq_u64(m1, vld1q_u64(kW1.data())));
+  acc = vorrq_u64(acc, vandq_u64(m2, vld1q_u64(kW2.data())));
+  acc = vorrq_u64(acc, vandq_u64(m3, vld1q_u64(kW3.data())));
+  return static_cast<uint8_t>(vgetq_lane_u64(acc, 0) | vgetq_lane_u64(acc, 1));
+}
+
+template <Cmp C>
+void FillMaskNeon(const int64_t* vals, uint32_t n, ScanOp op, int64_t lit,
+                  uint64_t* bits) {
+  const int64x2_t vlit = vdupq_n_s64(lit);
+  uint32_t i = 0;
+  for (; i + 64 <= n; i += 64) {
+    uint64_t word = 0;
+    for (int byte = 0; byte < 8; ++byte) {
+      word |=
+          static_cast<uint64_t>(Pack8MasksNeon<C>(vals + i + (byte * 8), vlit))
+          << (byte * 8);
+    }
+    bits[i >> 6] = word;
+  }
+  for (; i + 8 <= n; i += 8) {
+    bits[i >> 6] |= static_cast<uint64_t>(Pack8MasksNeon<C>(vals + i, vlit))
+                    << (i & 63U);
+  }
+  for (; i < n; ++i) {
+    if (ScanMatch(vals[i], op, lit)) {
+      bits[i >> 6] |= 1ULL << (i & 63U);
+    }
+  }
+}
+}  // namespace predicate_mask
+
+bool FillPredicateMaskNeon(const int64_t* vals, uint32_t n, ScanOp op,
+                           int64_t lit, uint64_t* bits) {
+  using predicate_mask::Cmp;
+  using predicate_mask::FillMaskNeon;
+  switch (op) {
+    case ScanOp::kEq:
+      FillMaskNeon<Cmp::kEq>(vals, n, op, lit, bits);
+      return true;
+    case ScanOp::kLt:
+      FillMaskNeon<Cmp::kLt>(vals, n, op, lit, bits);
+      return true;
+    case ScanOp::kLe:
+      FillMaskNeon<Cmp::kLe>(vals, n, op, lit, bits);
+      return true;
+    case ScanOp::kGt:
+      FillMaskNeon<Cmp::kGt>(vals, n, op, lit, bits);
+      return true;
+    case ScanOp::kGe:
+      FillMaskNeon<Cmp::kGe>(vals, n, op, lit, bits);
+      return true;
+  }
+  return false;
+}
+
+struct PlainPredicateMask {
+  using Cmp = predicate_mask::Cmp;
+
+  static inline int64x2_t LoadPlain2Neon(const uint8_t* p, uint32_t row) {
+    return vreinterpretq_s64_u8(
+        vrev64q_u8(vld1q_u8(p + (static_cast<size_t>(row) * sizeof(int64_t)))));
+  }
+
+  template <Cmp C>
+  static inline uint8_t PackPlain8Neon(const uint8_t* p, uint32_t row,
+                                       int64x2_t vlit) {
+    static constexpr std::array<uint64_t, 2> kW0 = {1ULL, 2ULL};
+    static constexpr std::array<uint64_t, 2> kW1 = {4ULL, 8ULL};
+    static constexpr std::array<uint64_t, 2> kW2 = {16ULL, 32ULL};
+    static constexpr std::array<uint64_t, 2> kW3 = {64ULL, 128ULL};
+    const uint64x2_t m0 =
+        predicate_mask::Mask2Neon<C>(LoadPlain2Neon(p, row), vlit);
+    const uint64x2_t m1 =
+        predicate_mask::Mask2Neon<C>(LoadPlain2Neon(p, row + 2), vlit);
+    const uint64x2_t m2 =
+        predicate_mask::Mask2Neon<C>(LoadPlain2Neon(p, row + 4), vlit);
+    const uint64x2_t m3 =
+        predicate_mask::Mask2Neon<C>(LoadPlain2Neon(p, row + 6), vlit);
+    uint64x2_t acc = vandq_u64(m0, vld1q_u64(kW0.data()));
+    acc = vorrq_u64(acc, vandq_u64(m1, vld1q_u64(kW1.data())));
+    acc = vorrq_u64(acc, vandq_u64(m2, vld1q_u64(kW2.data())));
+    acc = vorrq_u64(acc, vandq_u64(m3, vld1q_u64(kW3.data())));
+    return static_cast<uint8_t>(vgetq_lane_u64(acc, 0) |
+                                vgetq_lane_u64(acc, 1));
+  }
+
+  template <Cmp C>
+  static void FillPlainMaskNeon(const char* region, uint32_t n, ScanOp op,
+                                int64_t lit, uint64_t* bits) {
+    const auto* p = reinterpret_cast<const uint8_t*>(region);
+    const int64x2_t vlit = vdupq_n_s64(lit);
+    uint32_t i = 0;
+    for (; i + 64 <= n; i += 64) {
+      uint64_t word = 0;
+      for (int byte = 0; byte < 8; ++byte) {
+        word |= static_cast<uint64_t>(PackPlain8Neon<C>(
+                    p, i + static_cast<uint32_t>(byte * 8), vlit))
+                << (byte * 8);
+      }
+      bits[i >> 6] = word;
+    }
+    for (; i + 8 <= n; i += 8) {
+      bits[i >> 6] |= static_cast<uint64_t>(PackPlain8Neon<C>(p, i, vlit))
+                      << (i & 63U);
+    }
+    for (; i < n; ++i) {
+      if (ScanMatch(static_cast<int64_t>(ReadBE64(
+                        region + (static_cast<size_t>(i) * sizeof(int64_t)))),
+                    op, lit)) {
+        bits[i >> 6] |= 1ULL << (i & 63U);
+      }
+    }
+  }
+
+  static bool FillPlainPredicateMaskNeon(const char* region, uint32_t n,
+                                         ScanOp op, int64_t lit,
+                                         uint64_t* bits) {
+    switch (op) {
+      case ScanOp::kEq:
+        FillPlainMaskNeon<Cmp::kEq>(region, n, op, lit, bits);
+        return true;
+      case ScanOp::kLt:
+        FillPlainMaskNeon<Cmp::kLt>(region, n, op, lit, bits);
+        return true;
+      case ScanOp::kLe:
+        FillPlainMaskNeon<Cmp::kLe>(region, n, op, lit, bits);
+        return true;
+      case ScanOp::kGt:
+        FillPlainMaskNeon<Cmp::kGt>(region, n, op, lit, bits);
+        return true;
+      case ScanOp::kGe:
+        FillPlainMaskNeon<Cmp::kGe>(region, n, op, lit, bits);
+        return true;
+    }
+    return false;
+  }
+};
 #endif
+
+inline bool FillPredicateMaskSimd(const int64_t* vals, uint32_t n, ScanOp op,
+                                  int64_t lit, uint64_t* bits) {
+#ifdef __AVX2__
+  return FillPredicateMaskAvx2(vals, n, op, lit, bits);
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+  return FillPredicateMaskNeon(vals, n, op, lit, bits);
+#else
+  (void)vals;
+  (void)n;
+  (void)op;
+  (void)lit;
+  (void)bits;
+  return false;
+#endif
+}
 
 // AVX2 byte-aligned unpack for FOR-BA (values are `bpv` LE bytes + base).
 // Accelerates the dominant scan path; scalar tail handles the remainder.
@@ -588,6 +776,81 @@ void UnpackForBaAvx2(const unsigned char* src, uint32_t n, uint32_t bpv,
   }
   // Masked u64 loads while the 8-byte window stays inside the value array;
   // byte assembly for the last <ceil(8/bpv) values.
+  const uint64_t m = (bpv >= 8) ? ~0ULL : ((1ULL << (8U * bpv)) - 1);
+  for (; i < n && static_cast<uint64_t>(n - i) * bpv >= 8; ++i) {
+    uint64_t raw{};
+    std::memcpy(&raw, vp + (static_cast<size_t>(i) * bpv), 8);
+    out[i] = static_cast<int64_t>(static_cast<uint64_t>(base) + (raw & m));
+  }
+  for (; i < n; ++i) {
+    uint64_t off = 0;
+    for (uint32_t b = 0; b < bpv; ++b) {
+      off |= static_cast<uint64_t>(vp[(i * bpv) + b]) << (8 * b);
+    }
+    out[i] = static_cast<int64_t>(static_cast<uint64_t>(base) + off);
+  }
+}
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+void UnpackForBaNeon(const unsigned char* src, uint32_t n, uint32_t bpv,
+                     int64_t base, int64_t* out) {
+  if (bpv == 0 || bpv > 8) {
+    std::fill(out, out + n, 0);
+    return;
+  }
+  const unsigned char* vp = src + 8;  // skip base (i64 BE)
+  const uint64x2_t vbase = vreinterpretq_u64_s64(vdupq_n_s64(base));
+  auto store_u32x4 = [&](uint32_t idx, uint32x4_t u32) {
+    vst1q_s64(out + idx, vreinterpretq_s64_u64(
+                             vaddq_u64(vmovl_u32(vget_low_u32(u32)), vbase)));
+    vst1q_s64(out + idx + 2, vreinterpretq_s64_u64(vaddq_u64(
+                                 vmovl_u32(vget_high_u32(u32)), vbase)));
+  };
+  uint32_t i = 0;
+  if (bpv == 1) {
+    for (; i + 16 <= n; i += 16) {
+      const uint8x16_t b = vld1q_u8(vp + i);
+      const uint16x8_t lo16 = vmovl_u8(vget_low_u8(b));
+      const uint16x8_t hi16 = vmovl_u8(vget_high_u8(b));
+      store_u32x4(i, vmovl_u16(vget_low_u16(lo16)));
+      store_u32x4(i + 4, vmovl_u16(vget_high_u16(lo16)));
+      store_u32x4(i + 8, vmovl_u16(vget_low_u16(hi16)));
+      store_u32x4(i + 12, vmovl_u16(vget_high_u16(hi16)));
+    }
+  } else if (bpv == 2) {
+    for (; i + 8 <= n; i += 8) {
+      const uint16x8_t b =
+          vreinterpretq_u16_u8(vld1q_u8(vp + (static_cast<size_t>(i) * 2)));
+      store_u32x4(i, vmovl_u16(vget_low_u16(b)));
+      store_u32x4(i + 4, vmovl_u16(vget_high_u16(b)));
+    }
+  } else if (bpv == 4) {
+    for (; i + 4 <= n; i += 4) {
+      const uint32x4_t b =
+          vreinterpretq_u32_u8(vld1q_u8(vp + (static_cast<size_t>(i) * 4)));
+      store_u32x4(i, b);
+    }
+  } else if (bpv == 8) {
+    for (; i + 2 <= n; i += 2) {
+      const uint64x2_t b =
+          vreinterpretq_u64_u8(vld1q_u8(vp + (static_cast<size_t>(i) * 8)));
+      vst1q_s64(out + i, vreinterpretq_s64_u64(vaddq_u64(b, vbase)));
+    }
+  } else {
+    alignas(16) std::array<unsigned char, 16> ctlb{};
+    std::memset(ctlb.data(), 0x80, sizeof(ctlb));
+    for (uint32_t k = 0; k < bpv; ++k) {
+      ctlb[k] = static_cast<unsigned char>(k);
+      ctlb[8 + k] = static_cast<unsigned char>(bpv + k);
+    }
+    const uint8x16_t ctl = vld1q_u8(ctlb.data());
+    const uint64_t nbytes = static_cast<uint64_t>(n) * bpv;
+    for (; i + 2 <= n && (static_cast<uint64_t>(i) * bpv) + 16 <= nbytes;
+         i += 2) {
+      const uint8x16_t w = vld1q_u8(vp + (static_cast<size_t>(i) * bpv));
+      const uint64x2_t off = vreinterpretq_u64_u8(vqtbl1q_u8(w, ctl));
+      vst1q_s64(out + i, vreinterpretq_s64_u64(vaddq_u64(off, vbase)));
+    }
+  }
   const uint64_t m = (bpv >= 8) ? ~0ULL : ((1ULL << (8U * bpv)) - 1);
   for (; i < n && static_cast<uint64_t>(n - i) * bpv >= 8; ++i) {
     uint64_t raw{};
@@ -835,85 +1098,178 @@ bool ScanPlainCountSumAvx2(const char* region, uint32_t n, ScanOp op,
   }
   return false;
 }
-#endif
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+template <ScanOp Op>
+inline uint64x2_t ScanMatchMaskFixedNeon(int64x2_t v, int64x2_t vlit) {
+  if constexpr (Op == ScanOp::kEq) {
+    return vceqq_s64(v, vlit);
+  } else if constexpr (Op == ScanOp::kLe) {
+    return vcleq_s64(v, vlit);
+  } else if constexpr (Op == ScanOp::kLt) {
+    return vcltq_s64(v, vlit);
+  } else if constexpr (Op == ScanOp::kGe) {
+    return vcgeq_s64(v, vlit);
+  } else {
+    return vcgtq_s64(v, vlit);
+  }
+}
 
-inline bool DecodeXorForByteAligned(const char* packed, uint32_t n,
-                                    uint32_t width, const char* end,
-                                    int64_t* out) {
-  if (n <= 1 || width == 0 || width > 64 || (width & 7U) != 0 ||
-      packed == nullptr || end == nullptr || end < packed) {
-    return false;
+inline uint64x2_t ScanMatchMaskNeon(int64x2_t v, ScanOp op, int64x2_t vlit) {
+  switch (op) {
+    case ScanOp::kEq:
+      return ScanMatchMaskFixedNeon<ScanOp::kEq>(v, vlit);
+    case ScanOp::kLe:
+      return ScanMatchMaskFixedNeon<ScanOp::kLe>(v, vlit);
+    case ScanOp::kLt:
+      return ScanMatchMaskFixedNeon<ScanOp::kLt>(v, vlit);
+    case ScanOp::kGe:
+      return ScanMatchMaskFixedNeon<ScanOp::kGe>(v, vlit);
+    case ScanOp::kGt:
+      return ScanMatchMaskFixedNeon<ScanOp::kGt>(v, vlit);
   }
-  const size_t bytes = width / 8U;
-  const auto available = static_cast<size_t>(end - packed);
-  const size_t needed = static_cast<size_t>(n - 1) * bytes;
-  if (needed > available) {
-    return false;
-  }
-#ifdef __AVX2__
-  if (width == 56) {
-    const __m128i gather =
-        _mm_setr_epi8(6, 5, 4, 3, 2, 1, 0, -1, 13, 12, 11, 10, 9, 8, 7, -1);
-    const __m256i upper_mask = _mm256_set_epi64x(-1, -1, 0, 0);
-    auto x = static_cast<uint64_t>(out[0]);
-    size_t i = 0;
-    for (; i + 4 <= n - 1 && (i * 7) + 30 <= available; i += 4) {
-      const size_t offset = i * 7;
-      const __m128i first = _mm_shuffle_epi8(
-          _mm_loadu_si128(reinterpret_cast<const __m128i*>(packed + offset)),
-          gather);
-      const __m128i second = _mm_shuffle_epi8(
-          _mm_loadu_si128(
-              reinterpret_cast<const __m128i*>(packed + offset + 14)),
-          gather);
-      __m256i values = _mm256_set_m128i(second, first);
-      values = _mm256_xor_si256(values, _mm256_slli_si256(values, 8));
-      const __m128i low = _mm256_castsi256_si128(values);
-      const auto carry = static_cast<uint64_t>(_mm_extract_epi64(low, 1));
-      values = _mm256_xor_si256(
-          values,
-          _mm256_and_si256(_mm256_set1_epi64x(static_cast<long long>(carry)),
-                           upper_mask));
-      values = _mm256_xor_si256(values,
-                                _mm256_set1_epi64x(static_cast<long long>(x)));
-      _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i + 1), values);
-      x = static_cast<uint64_t>(_mm256_extract_epi64(values, 3));
-    }
-    for (; i < n - 1; ++i) {
-      uint64_t value = 0;
-      for (size_t b = 0; b < 7; ++b) {
-        value = (value << 8) | static_cast<unsigned char>(packed[(i * 7) + b]);
-      }
-      x ^= value;
-      out[i + 1] = static_cast<int64_t>(x);
-    }
-    return true;
-  }
-#endif
-  const int shift = 64 - static_cast<int>(width);
-  auto x = static_cast<uint64_t>(out[0]);
+  return vdupq_n_u64(0);
+}
+
+bool PlainSum128Neon(const char* region, uint32_t n,
+                     platform::Int128* sum_out) {
+  const uint64x2_t low_mask = vdupq_n_u64(0xFFFFFFFFULL);
+  uint64x2_t low0 = vdupq_n_u64(0);
+  uint64x2_t low1 = vdupq_n_u64(0);
+  uint64x2_t low2 = vdupq_n_u64(0);
+  uint64x2_t low3 = vdupq_n_u64(0);
+  int64x2_t high0 = vdupq_n_s64(0);
+  int64x2_t high1 = vdupq_n_s64(0);
+  int64x2_t high2 = vdupq_n_s64(0);
+  int64x2_t high3 = vdupq_n_s64(0);
+  const auto* bytes = reinterpret_cast<const unsigned char*>(region);
   size_t i = 0;
-  for (; i < n - 1; ++i) {
-    const size_t offset = i * bytes;
-    if (offset + sizeof(uint64_t) > available) {
-      break;
-    }
-    uint64_t word{};
-    std::memcpy(&word, packed + offset, sizeof(word));
-    x ^= be64toh(word) >> shift;
-    out[i + 1] = static_cast<int64_t>(x);
+  for (; i + 8 <= n; i += 8) {
+    const uint64x2_t v0 =
+        vreinterpretq_u64_u8(vrev64q_u8(vld1q_u8(bytes + (i * 8))));
+    const uint64x2_t v1 =
+        vreinterpretq_u64_u8(vrev64q_u8(vld1q_u8(bytes + (i * 8) + 16)));
+    const uint64x2_t v2 =
+        vreinterpretq_u64_u8(vrev64q_u8(vld1q_u8(bytes + (i * 8) + 32)));
+    const uint64x2_t v3 =
+        vreinterpretq_u64_u8(vrev64q_u8(vld1q_u8(bytes + (i * 8) + 48)));
+    low0 = vaddq_u64(low0, vandq_u64(v0, low_mask));
+    low1 = vaddq_u64(low1, vandq_u64(v1, low_mask));
+    low2 = vaddq_u64(low2, vandq_u64(v2, low_mask));
+    low3 = vaddq_u64(low3, vandq_u64(v3, low_mask));
+    high0 = vaddq_s64(high0, vshrq_n_s64(vreinterpretq_s64_u64(v0), 32));
+    high1 = vaddq_s64(high1, vshrq_n_s64(vreinterpretq_s64_u64(v1), 32));
+    high2 = vaddq_s64(high2, vshrq_n_s64(vreinterpretq_s64_u64(v2), 32));
+    high3 = vaddq_s64(high3, vshrq_n_s64(vreinterpretq_s64_u64(v3), 32));
   }
-  for (; i < n - 1; ++i) {
-    const size_t offset = i * bytes;
-    uint64_t word = 0;
-    for (size_t b = 0; b < bytes; ++b) {
-      word = (word << 8) | static_cast<unsigned char>(packed[offset + b]);
-    }
-    x ^= word;
-    out[i + 1] = static_cast<int64_t>(x);
+  for (; i + 2 <= n; i += 2) {
+    const uint64x2_t v =
+        vreinterpretq_u64_u8(vrev64q_u8(vld1q_u8(bytes + (i * 8))));
+    low0 = vaddq_u64(low0, vandq_u64(v, low_mask));
+    high0 = vaddq_s64(high0, vshrq_n_s64(vreinterpretq_s64_u64(v), 32));
   }
+  const uint64x2_t low_vec =
+      vaddq_u64(vaddq_u64(low0, low1), vaddq_u64(low2, low3));
+  const int64x2_t high_vec =
+      vaddq_s64(vaddq_s64(high0, high1), vaddq_s64(high2, high3));
+  uint64_t low = vgetq_lane_u64(low_vec, 0) + vgetq_lane_u64(low_vec, 1);
+  int64_t high = vgetq_lane_s64(high_vec, 0) + vgetq_lane_s64(high_vec, 1);
+  for (; i < n; ++i) {
+    const uint64_t value = ReadBE64(region + (i * 8));
+    const auto high_bits = static_cast<uint32_t>(value >> 32);
+    low += value & 0xFFFFFFFFULL;
+    high += static_cast<int64_t>(high_bits) -
+            ((high_bits & UINT32_C(0x80000000)) != 0 ? INT64_C(1) << 32 : 0);
+  }
+  *sum_out = (static_cast<platform::Int128>(high) * (INT64_C(1) << 32)) +
+             static_cast<platform::Int128>(low);
   return true;
 }
+
+template <ScanOp Op>
+bool ScanPlainCountSumNeonImpl(const char* region, uint32_t n, ScanOp op,
+                               int64_t lit, uint64_t* count_out,
+                               uint64_t* sum_out) {
+  const int64x2_t vlit = vdupq_n_s64(lit);
+  uint64x2_t sum0 = vdupq_n_u64(0);
+  uint64x2_t sum1 = vdupq_n_u64(0);
+  uint64x2_t sum2 = vdupq_n_u64(0);
+  uint64x2_t sum3 = vdupq_n_u64(0);
+  uint64x2_t cnt0 = vdupq_n_u64(0);
+  uint64x2_t cnt1 = vdupq_n_u64(0);
+  uint64x2_t cnt2 = vdupq_n_u64(0);
+  uint64x2_t cnt3 = vdupq_n_u64(0);
+  const auto* bytes = reinterpret_cast<const unsigned char*>(region);
+  size_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    const int64x2_t v0 =
+        vreinterpretq_s64_u8(vrev64q_u8(vld1q_u8(bytes + (i * 8))));
+    const int64x2_t v1 =
+        vreinterpretq_s64_u8(vrev64q_u8(vld1q_u8(bytes + (i * 8) + 16)));
+    const int64x2_t v2 =
+        vreinterpretq_s64_u8(vrev64q_u8(vld1q_u8(bytes + (i * 8) + 32)));
+    const int64x2_t v3 =
+        vreinterpretq_s64_u8(vrev64q_u8(vld1q_u8(bytes + (i * 8) + 48)));
+    const uint64x2_t m0 = ScanMatchMaskFixedNeon<Op>(v0, vlit);
+    const uint64x2_t m1 = ScanMatchMaskFixedNeon<Op>(v1, vlit);
+    const uint64x2_t m2 = ScanMatchMaskFixedNeon<Op>(v2, vlit);
+    const uint64x2_t m3 = ScanMatchMaskFixedNeon<Op>(v3, vlit);
+    cnt0 = vsubq_u64(cnt0, m0);
+    cnt1 = vsubq_u64(cnt1, m1);
+    cnt2 = vsubq_u64(cnt2, m2);
+    cnt3 = vsubq_u64(cnt3, m3);
+    sum0 = vaddq_u64(sum0, vandq_u64(vreinterpretq_u64_s64(v0), m0));
+    sum1 = vaddq_u64(sum1, vandq_u64(vreinterpretq_u64_s64(v1), m1));
+    sum2 = vaddq_u64(sum2, vandq_u64(vreinterpretq_u64_s64(v2), m2));
+    sum3 = vaddq_u64(sum3, vandq_u64(vreinterpretq_u64_s64(v3), m3));
+  }
+  for (; i + 2 <= n; i += 2) {
+    const int64x2_t v =
+        vreinterpretq_s64_u8(vrev64q_u8(vld1q_u8(bytes + (i * 8))));
+    const uint64x2_t m = ScanMatchMaskFixedNeon<Op>(v, vlit);
+    cnt0 = vsubq_u64(cnt0, m);
+    sum0 = vaddq_u64(sum0, vandq_u64(vreinterpretq_u64_s64(v), m));
+  }
+  const uint64x2_t sum_vec =
+      vaddq_u64(vaddq_u64(sum0, sum1), vaddq_u64(sum2, sum3));
+  const uint64x2_t cnt_vec =
+      vaddq_u64(vaddq_u64(cnt0, cnt1), vaddq_u64(cnt2, cnt3));
+  uint64_t sum = vgetq_lane_u64(sum_vec, 0) + vgetq_lane_u64(sum_vec, 1);
+  uint64_t count = vgetq_lane_u64(cnt_vec, 0) + vgetq_lane_u64(cnt_vec, 1);
+  for (; i < n; ++i) {
+    const uint64_t value = ReadBE64(region + (i * 8));
+    if (ScanMatch(static_cast<int64_t>(value), op, lit)) {
+      ++count;
+      sum += value;
+    }
+  }
+  *count_out = count;
+  *sum_out = sum;
+  return true;
+}
+
+bool ScanPlainCountSumNeon(const char* region, uint32_t n, ScanOp op,
+                           int64_t lit, uint64_t* count_out,
+                           uint64_t* sum_out) {
+  switch (op) {
+    case ScanOp::kEq:
+      return ScanPlainCountSumNeonImpl<ScanOp::kEq>(region, n, op, lit,
+                                                    count_out, sum_out);
+    case ScanOp::kLe:
+      return ScanPlainCountSumNeonImpl<ScanOp::kLe>(region, n, op, lit,
+                                                    count_out, sum_out);
+    case ScanOp::kLt:
+      return ScanPlainCountSumNeonImpl<ScanOp::kLt>(region, n, op, lit,
+                                                    count_out, sum_out);
+    case ScanOp::kGe:
+      return ScanPlainCountSumNeonImpl<ScanOp::kGe>(region, n, op, lit,
+                                                    count_out, sum_out);
+    case ScanOp::kGt:
+      return ScanPlainCountSumNeonImpl<ScanOp::kGt>(region, n, op, lit,
+                                                    count_out, sum_out);
+  }
+  return false;
+}
+#endif
 
 #if defined(__AVX2__) && (defined(__x86_64__) || defined(__i386__))
 __attribute__((target("avx512f,avx512bw"))) void DecodePlainAvx512(
@@ -1016,13 +1372,6 @@ void DecodeInt64RegionFast(const char* region, const char* region_end, Scheme s,
     }
     return;
   }
-  if (s == Scheme::kRle8) {
-    const char* rle8_end = region_end;
-    if (!DecodeRle8All(region, rc, prm, rle8_end, out)) {
-      std::fill(out, out + rc, 0);
-    }
-    return;
-  }
 #ifdef __AVX2__
   // The SIMD fast paths read the header-derived extent in one shot; a
   // hand-built footer must not turn that into an OOB sweep. Take the fast
@@ -1066,6 +1415,32 @@ void DecodeInt64RegionFast(const char* region, const char* region_end, Scheme s,
     }
     return;
   }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+  const char* simd_end = region_end;
+  if (s == Scheme::kForBp && prm >= 1 && prm <= 8 && simd_end != nullptr &&
+      region + 8 + (static_cast<size_t>(rc) * prm) <= simd_end) {
+    UnpackForBaNeon(reinterpret_cast<const unsigned char*>(region), rc, prm,
+                    static_cast<int64_t>(ReadBE64(region)), out);
+    return;
+  }
+  if (s == Scheme::kPlain && simd_end != nullptr &&
+      region + (static_cast<size_t>(rc) * 8) <= simd_end) {
+    const auto* p = reinterpret_cast<const uint8_t*>(region);
+    size_t i = 0;
+    for (; i + 4 <= rc; i += 4) {
+      const int64x2_t v0 =
+          vreinterpretq_s64_u8(vrev64q_u8(vld1q_u8(p + (i * 8))));
+      const int64x2_t v1 =
+          vreinterpretq_s64_u8(vrev64q_u8(vld1q_u8(p + (i * 8) + 16)));
+      vst1q_s64(out + i, v0);
+      vst1q_s64(out + i + 2, v1);
+    }
+    for (; i < rc; ++i) {
+      out[i] = static_cast<int64_t>(
+          ReadBE64(reinterpret_cast<const char*>(p + (i * 8))));
+    }
+    return;
+  }
 #endif
   if (s == Scheme::kRle && prm <= rc) {
     const char* rle_end = region_end;
@@ -1077,80 +1452,6 @@ void DecodeInt64RegionFast(const char* region, const char* region_end, Scheme s,
         return;
       }
     }
-  }
-  if (s == Scheme::kXorFor) {
-    // Single-pass O(n) decode. XOR deltas are independent and packed MSB-first
-    // at fixed width `prm`; extract them from a 64-bit read window instead of
-    // the per-bit UnpackBitAt loop (the previous O(n^2) hot path).
-    const char* reg_end = region_end;
-    if (reg_end == nullptr || region + 8 > reg_end) {
-      std::fill(out, out + rc, 0);
-      return;
-    }
-    // The validator pins XOR-FOR params to [1,64]; a hand-built footer can
-    // carry any u32. prm >= 2^31 casts to a NEGATIVE width in br.get() below
-    // (negative-count shifts / int overflow: UB), and prm in (64, 2^31)
-    // silently decodes every delta as 0. Clamp like the sibling schemes.
-    if (prm > 64) {
-      std::fill(out, out + rc, 0);
-      return;
-    }
-    uint64_t x = ReadBE64(region);
-    out[0] = static_cast<int64_t>(x);
-    const char* packed = region + 8;
-    const size_t bit_len = (rc > 1) ? static_cast<size_t>(rc - 1) * prm : 0;
-    // Clamp the header-derived window by the region: a hostile prm must not
-    // walk the reader past the buffer (the loop then yields 0-bit reads).
-    const char* end = packed + ((bit_len + 7) / 8);
-    end = std::min(end, reg_end);
-    if (DecodeXorForByteAligned(packed, rc, prm, end, out)) {
-      return;
-    }
-    WordBitReader br(packed, end);
-    for (uint32_t t = 1; t < rc; ++t) {
-      x ^= br.get(static_cast<int>(prm));
-      out[t] = static_cast<int64_t>(x);
-    }
-    return;
-  }
-  if (s == Scheme::kGorilla) {
-    // Single-pass O(n) decode of the XOR stream. The control bit + lz(5) +
-    // tz(6)
-    // + value(mw) fields are read from a 64-bit window in one shot, replacing
-    // the byte-by-byte BitReader::get1 loop.
-    const char* gor_end = region_end;
-    if (gor_end == nullptr || region + 8 > gor_end) {
-      std::fill(out, out + rc, 0);
-      return;
-    }
-    uint64_t prev = ReadBE64(region);
-    out[0] = static_cast<int64_t>(prev);
-    const char* packed = region + 8;
-    // Upper bound on the stream length; decode always stops before this.
-    const size_t bit_len =
-        (rc > 1) ? static_cast<size_t>(rc - 1) * (1 + 5 + 6 + 64) : 0;
-    const char* end = packed + ((bit_len + 7) / 8);
-    // Region clamp: see kXorFor above.
-    end = std::min(end, gor_end);
-    WordBitReader br(packed, end);
-    for (uint32_t i = 1; i < rc; ++i) {
-      if (br.get1() != 0) {
-        const int lz = static_cast<int>(br.get(5));
-        const int tz = static_cast<int>(br.get(6));
-        // Valid Gorilla guarantees lz + tz <= 63 (mw >= 1). A corrupt
-        // stream can yield mw < 0, which makes WordBitReader::get do
-        // `1ULL << w` / `>> (64 - w)` with a negative count (UB). Clamp;
-        // mw == 64 also shifts by tz == 0 (lz+tz == 0), so the plain shift
-        // is well-defined in every reachable case.
-        int mw = 64 - lz - tz;
-        mw = std::max(mw, 0);
-        mw = std::min(mw, 64);
-        const uint64_t m = br.get(mw);
-        prev ^= (m << tz);
-      }
-      out[i] = static_cast<int64_t>(prev);
-    }
-    return;
   }
   if (s == Scheme::kAlp) {
     // [exp u8][backend u8][nexc u16][exc 10B x nexc][inner region]. Mantissa
@@ -1469,108 +1770,6 @@ void DecodeInt64RegionFast(const char* region, const char* region_end, Scheme s,
     }
     return;
   }
-  if (s == Scheme::kDeltaFor || s == Scheme::kDeltaBitweave) {
-    // Checkpointed deltas with a running sum: read the checkpoint base once per
-    // block and accumulate deltas in order (O(n) instead of O(n*C)).
-    const char* reg_end = region_end;
-    if (reg_end == nullptr || reg_end - region < 2 || rc == 0) {
-      std::fill(out, out + rc, 0);
-      return;
-    }
-    const uint32_t ncp = ReadBE16(region);
-    const uint32_t C = kDeltaCheckpointEvery;
-    // Checkpoint-count guard (mirrors Int64RegionAt / kDdRice): a hostile
-    // ncp=0 or a table shorter than the last block's checkpoint would read
-    // the base out of the inner payload. The table extent gate below also
-    // stops a hostile ncp from walking the checkpoint reads ~512KB past
-    // the region (the gate used to run only AFTER the first ReadBE64).
-    if (ncp == 0 || (rc - 1) / C >= ncp ||
-        ncp > static_cast<size_t>(reg_end - region - 2) / sizeof(int64_t)) {
-      std::fill(out, out + rc, 0);
-      return;
-    }
-    const char* ck = region + 2;
-    const char* ir = region + 2 + (static_cast<size_t>(ncp) * sizeof(int64_t));
-    // Inner-payload extent for the FULL group must stay inside the region:
-    // ForBp 8B base + rc*param bytes; BitWeave 9B header + ceil(rc*bw/8)
-    // (bw validated below before the packed extent is used).
-    const auto inner_bytes = static_cast<size_t>(reg_end - ir);
-    if (s == Scheme::kDeltaFor) {
-      if (prm > 8 || inner_bytes < 8 + (static_cast<size_t>(rc) * prm)) {
-        std::fill(out, out + rc, 0);
-        return;
-      }
-    } else if (inner_bytes < 9) {
-      std::fill(out, out + rc, 0);
-      return;
-    }
-    const auto inner_base = static_cast<int64_t>(ReadBE64(ir));
-    WordBitReader brb;
-    if (s == Scheme::kDeltaBitweave) {
-      const int bw = static_cast<int>(static_cast<uint8_t>(ir[8]));
-      if (bw > 64) {
-        std::fill(out, out + rc, 0);
-        return;
-      }
-      const char* packed = ir + 9;
-      const size_t bit_len = static_cast<size_t>(rc) * static_cast<size_t>(bw);
-      const char* end = packed + std::min((bit_len + 7) / 8, inner_bytes - 9);
-      brb = WordBitReader(packed, end);
-      // deltas[0] is unused (MakeDeltasInto sets it to 0); consume it to keep
-      // the contiguous word-window reader aligned with rows 1..rc-1.
-      (void)brb.get(bw);
-    }
-    uint64_t v = ReadBE64(ck);
-    out[0] = static_cast<int64_t>(v);
-    for (uint32_t j = 1; j < rc; ++j) {
-      uint64_t d{};
-      if (s == Scheme::kDeltaBitweave) {
-        d = static_cast<uint64_t>(inner_base) +
-            brb.get(static_cast<int>(static_cast<uint8_t>(ir[8])));
-      } else {
-        const char* vp = ir + 8 + (static_cast<size_t>(j) * prm);
-        d = static_cast<uint64_t>(inner_base) +
-            ReadForByteOffset(vp, prm, reg_end - vp >= 8);
-      }
-      if (j % C == 0) {
-        v = ReadBE64(ck + ((j / C) * sizeof(int64_t)));
-      } else {
-        v += d;  // wrapping accumulation in the unsigned domain
-      }
-      out[j] = static_cast<int64_t>(v);
-    }
-    return;
-  }
-  if (s == Scheme::kDeltaSimd) {
-    // Checkpointed deltas packed by kSimdFor: SIMD-decode all deltas in one
-    // pass into `out`, then prefix-sum in place (O(n) instead of O(n*C)).
-    const char* reg_end = region_end;
-    if (reg_end != nullptr && reg_end - region >= 2) {
-      const uint32_t ncp = ReadBE16(region);
-      const uint32_t C = kDeltaCheckpointEvery;
-      if (ncp > 0 && (rc - 1) / C < ncp &&
-          ncp <= static_cast<size_t>(reg_end - region - 2) / sizeof(int64_t)) {
-        const char* ck = region + 2;
-        const char* ir =
-            region + 2 + (static_cast<size_t>(ncp) * sizeof(int64_t));
-        SimdForRegion sf{};
-        if (ParseSimdForRegion(ir, rc, prm, reg_end, &sf)) {
-          DecodeSimdForAll(sf, out);
-          uint64_t v = ReadBE64(ck);
-          out[0] = static_cast<int64_t>(v);
-          for (uint32_t j = 1; j < rc; ++j) {
-            if (j % C == 0) {
-              v = ReadBE64(ck + ((j / C) * sizeof(int64_t)));
-            } else {
-              v += static_cast<uint64_t>(out[j]);
-            }
-            out[j] = static_cast<int64_t>(v);
-          }
-          return;
-        }
-      }
-    }
-  }
   if (s == Scheme::kBitmap) {
     // Two-valued bitmap: [tv 8B BE][fv 8B BE][ceil(rc/8) B MSB-first].
     const size_t bmp_bytes = (static_cast<size_t>(rc) + 7U) / 8U;
@@ -1596,130 +1795,6 @@ void DecodeInt64RegionFast(const char* region, const char* region_end, Scheme s,
       }
       return;
     }
-  }
-  if (s == Scheme::kWavelet || s == Scheme::kWaveletR) {
-    // O(n*W) full scan via per-level cumulative popcount (rank) tables.
-    // The generic per-element path costs O(n^2*W) because PopcountBits(bmp, p)
-    // scans up to p bytes for each (level, index).
-    const char* wv_end = region_end;
-    // Clamp the width byte and bound the W-bitmap extent (mirrors the
-    // scalar decoder: a hostile W walked W bitmaps past the region). The
-    // header extent gate also covers the min/W reads below.
-    if (wv_end == nullptr || region + 9 > wv_end) {
-      std::fill(out, out + rc, 0);
-      return;
-    }
-    const auto mn = static_cast<int64_t>(ReadBE64(region));
-    const int W = static_cast<int>(static_cast<uint8_t>(region[8]));
-    const size_t stride = (static_cast<size_t>(rc) + 7) / 8;
-    const char* base = region + 9;
-    if (W <= 0 || W > 64 || base + (static_cast<size_t>(W) * stride) > wv_end) {
-      std::fill(out, out + rc, mn);
-      return;
-    }
-    // Rank tables are per 64-bit WORD (not per byte): popcount is
-    // byte-order independent, so whole words build and consume 8x fewer
-    // table entries, and both the build and the walk load one u64 instead
-    // of touching per-byte partials.
-    const size_t wwords = (stride + 7) / 8;
-    std::vector<uint32_t> cum(static_cast<size_t>(W) * (wwords + 1));
-    // The final bitmap byte holds rc - (stride-1)*8 valid bits; its padding
-    // must not be counted. A corrupt tail byte with 1-bits in the padding
-    // inflated total_ones, made `rc - total_ones` wrap to ~4e9, and the next
-    // level's bmp[p >> 3] then read up to ~512 MB past the bitmap. Masking
-    // the tail byte keeps bulk totals identical to the scalar path's
-    // PopcountBits(bmp, n) for every input.
-    const auto tail_mask = static_cast<uint8_t>(
-        (rc % 8 == 0) ? 0xFFU : (0xFFU << (8U - (rc % 8))));
-    for (int k = 0; k < W; ++k) {
-      const auto* bmp = reinterpret_cast<const unsigned char*>(
-          base + (static_cast<size_t>(k) * stride));
-      uint32_t* c = &cum[static_cast<size_t>(k) * (wwords + 1)];
-      c[0] = 0;
-      for (size_t j = 0; j < wwords; ++j) {
-        const size_t b0 = j * 8;
-        uint64_t w{};
-        if (b0 + 8 <= stride) {
-          std::memcpy(&w, bmp + b0, sizeof(w));
-          if (b0 + 8 == stride && tail_mask != 0xFFU) {
-            reinterpret_cast<uint8_t*>(&w)[7] &= tail_mask;
-          }
-        } else {
-          // Partial final word: zero-pad bytes past the bitmap extent and
-          // mask the final byte's padding bits.
-          w = 0;
-          for (size_t b = b0; b < stride; ++b) {
-            unsigned byte = bmp[b];
-            if (b + 1 == stride) {
-              byte &= tail_mask;
-            }
-            w = (w << 8) | byte;
-          }
-        }
-        c[j + 1] = c[j] + static_cast<uint32_t>(__builtin_popcountll(w));
-      }
-    }
-    for (uint32_t i = 0; i < rc; ++i) {
-      uint32_t p = i;
-      uint64_t value = 0;
-      for (int k = 0; k < W; ++k) {
-        const auto* bmp = reinterpret_cast<const unsigned char*>(
-            base + (static_cast<size_t>(k) * stride));
-        const uint32_t* c = &cum[static_cast<size_t>(k) * (wwords + 1)];
-        const size_t wi = p >> 6;
-        const uint32_t inW = p & 63U;
-        const size_t b0 = wi * 8;
-        uint64_t w{};
-        if (b0 + 8 <= stride) {
-          std::memcpy(&w, bmp + b0, sizeof(w));
-          if (b0 + 8 == stride && tail_mask != 0xFFU) {
-            reinterpret_cast<uint8_t*>(&w)[7] &= tail_mask;
-          }
-          w = __builtin_bswap64(w);  // MSB-first stream position = bit index
-        } else {
-          // Partial final word: zero-pad bytes past the bitmap extent and
-          // mask the final byte's padding bits. The bytes must land in the
-          // TOP of the word (first byte's MSB at bit 63, exactly like the
-          // bswap of a full word): a bottom-aligned partial word shifted
-          // every bit of the last (stride % 8) bytes -- e.g. every 928-row
-          // trailing row group decoded garbage there.
-          w = 0;
-          for (size_t b = b0; b < stride; ++b) {
-            unsigned byte = bmp[b];
-            if (b + 1 == stride) {
-              byte &= tail_mask;
-            }
-            w = (w << 8) | byte;
-          }
-          w <<= 64U - static_cast<unsigned>((stride - b0) * 8U);
-        }
-        const auto bit = static_cast<uint32_t>((w >> (63U - inW)) & 1U);
-        value = (value << 1) | bit;
-        uint32_t r1 = c[wi];
-        if (inW != 0) {
-          r1 += static_cast<uint32_t>(__builtin_popcountll(w >> (64 - inW)));
-        }
-        if (bit == 0) {
-          p = p - r1;
-        } else {
-          const uint32_t total_ones = c[wwords];
-          p = (rc - total_ones) + r1;
-        }
-      }
-      out[i] = static_cast<int64_t>(static_cast<uint64_t>(mn) + value);
-    }
-    return;
-  }
-  if (s == Scheme::kPBitS) {
-    const char* pbits_end = region_end;
-    PBitSRegion p;
-    if (pbits_end == nullptr ||
-        !ParsePBitSRegion(region, rc, prm, pbits_end, &p)) {
-      std::fill(out, out + rc, 0);
-      return;
-    }
-    DecodePBitSAll(p, out);
-    return;
   }
   if (s == Scheme::kPfor) {
     // Bulk PFOR decode: narrow packed scan from a word window, then scatter
@@ -1764,154 +1839,6 @@ void DecodeInt64RegionFast(const char* region, const char* region_end, Scheme s,
       }
       out[pos] = static_cast<int64_t>(
           ReadBE64(exc + (static_cast<size_t>(k) * 10) + 2));
-    }
-    return;
-  }
-  if (s == Scheme::kDdRice) {
-    // Single-pass Rice decode: checkpoints seed (value, delta), then one
-    // zigzag dd per row. Bounded by the region end (hostile streams stop
-    // at QMAX per value and at the region end overall).
-    const char* reg_end = region_end;
-    if (reg_end == nullptr || region + 2 > reg_end) {
-      std::fill(out, out + rc, 0);
-      return;
-    }
-    const uint32_t ncp = ReadBE16(region);
-    // Full header extent before the k-byte / checkpoint reads: the former
-    // order read region[2 + ncp*20] BEFORE any bound check, ~1.3MB past
-    // the region for a hostile ncp.
-    if (ncp == 0 ||
-        region + 2 + (static_cast<size_t>(ncp) * 20) + 1 > reg_end) {
-      std::fill(out, out + rc, 0);
-      return;
-    }
-    const char* ck = region + 2;
-    const int k = static_cast<int>(
-        static_cast<uint8_t>(region[2 + (static_cast<size_t>(ncp) * 20)]));
-    const char* stream = region + 2 + (static_cast<size_t>(ncp) * 20) + 1;
-    if (k < 0 || k > 64 || reg_end <= stream) {
-      std::fill(out, out + rc, 0);
-      return;
-    }
-    WordBitReader br(stream, reg_end);
-    uint64_t v = ReadBE64(ck);
-    uint64_t d1 = ReadBE64(ck + 8);
-    out[0] = static_cast<int64_t>(v);
-    for (uint32_t j = 1; j < rc; ++j) {
-      uint64_t q = 0;
-      while (br.get1() != 0) {
-        if (++q > kRiceQMax) {
-          // Mirror the scalar walk: a replay crossing the QMax cell returns
-          // 0 for that row AND every row after it (any later-block replay
-          // crosses the same stream position). The old bulk form kept
-          // folding the capped quotient into v, so rows after a hostile
-          // cell disagreed with Int64RegionAt on the same region.
-          std::fill(out + j, out + rc, 0);
-          return;
-        }
-      }
-      uint64_t rem = 0;
-      if (k > 0 && k <= 64) {
-        rem = br.get(k);
-      }
-      const uint64_t zz = (k >= 64) ? rem : ((q << k) | rem);
-      d1 += (zz >> 1) ^ (0ULL - (zz & 1ULL));
-      v += d1;
-      out[j] = static_cast<int64_t>(v);
-    }
-    return;
-  }
-  if (s == Scheme::kDeltaVarint) {
-    // Single-pass LEB128 delta decode from the block-0 base value.
-    const char* reg_end = region_end;
-    // Header extent ([ncp u16][base u64]) before any read.
-    if (reg_end == nullptr || region + 10 > reg_end) {
-      std::fill(out, out + rc, 0);
-      return;
-    }
-    const uint32_t ncp = ReadBE16(region);
-    if (ncp == 0) {
-      std::fill(out, out + rc, 0);
-      return;
-    }
-    uint64_t v = ReadBE64(region + 2);
-    out[0] = static_cast<int64_t>(v);
-    // Bound the header tables before forming the stream pointer: a hostile
-    // ncp (up to 65535) would otherwise form `stream` ~786 KB past the
-    // region (the per-byte loop guard bounds only dereferences). Encoder
-    // regions always carry the 1-byte deltas[0] placeholder, so this never
-    // rejects a valid region.
-    if (region + 2 + (static_cast<size_t>(ncp) * 12) + 1 > reg_end) {
-      std::fill(out, out + rc, 0);
-      return;
-    }
-    const char* stream =
-        region + 2 + (static_cast<size_t>(ncp) * 12) + 1;  // skip deltas[0]
-    const char* p = stream;
-    for (uint32_t j = 1; j < rc; ++j) {
-      uint64_t z = 0;
-      bool done = false;
-      for (int b = 0; b < 10; ++b) {
-        if (reg_end != nullptr && p + b >= reg_end) {
-          break;
-        }
-        const auto byte = static_cast<uint8_t>(p[b]);
-        z |= static_cast<uint64_t>(byte & 0x7F) << (7 * b);
-        if ((byte & 0x80) == 0) {
-          p += b + 1;
-          done = true;
-          break;
-        }
-      }
-      if (!done) {
-        // Fail closed like the scalar walk does for truncated bytes: this
-        // row and the tail answer as raw 0 instead of the old form's
-        // silently-truncated prefix with unwritten remaining cells.
-        std::fill(out + j, out + rc, 0);
-        return;
-      }
-      v += (z >> 1) ^ (0ULL - (z & 1ULL));
-      out[j] = static_cast<int64_t>(v);
-    }
-    return;
-  }
-  if (s == Scheme::kChimp) {
-    // Single-pass Chimp decode (mirrors the Gorilla bulk path).
-    const char* reg_end = region_end;
-    if (reg_end == nullptr || region + 8 > reg_end) {
-      std::fill(out, out + rc, 0);
-      return;
-    }
-    uint64_t prev = ReadBE64(region);
-    out[0] = static_cast<int64_t>(prev);
-    int prev_lz = 0, prev_tz = 64;
-    const char* packed = region + 8;
-    const size_t bit_len =
-        (rc > 1) ? static_cast<size_t>(rc - 1) * (2 + 5 + 6 + 64) : 0;
-    const char* end =
-        (reg_end != nullptr) ? reg_end : packed + ((bit_len + 7) / 8);
-    WordBitReader br(packed, end);
-    for (uint32_t i = 1; i < rc; ++i) {
-      if (br.get1() == 0) {
-        // identical
-      } else if (br.get1() == 0) {
-        const int width = 64 - prev_lz - prev_tz;
-        if (width > 0 && width <= 64) {
-          const uint64_t m = br.get(width);
-          prev ^= (m << prev_tz);
-        }
-      } else {
-        const int lz = static_cast<int>(br.get(5));
-        const int tz = static_cast<int>(br.get(6));
-        int mw = 64 - lz - tz;
-        mw = std::max(mw, 1);
-        mw = std::min(mw, 64);
-        const uint64_t m = br.get(mw);
-        prev ^= (mw >= 64 ? m : (m << tz));
-        prev_lz = lz;
-        prev_tz = tz;
-      }
-      out[i] = static_cast<int64_t>(prev);
     }
     return;
   }
@@ -2003,20 +1930,6 @@ void DecodeInt64RegionFast(const char* region, const char* region_end, Scheme s,
       DeltaFastPforRegion p;
       if (ParseDeltaFastPforRegion(region, rc, prm, rd_end, &p)) {
         DecodeDeltaFastPforAll(p, out);
-        return;
-      }
-    }
-    if (s == Scheme::kD2Pfor) {
-      D2PforRegion p;
-      if (ParseD2PforRegion(region, rc, prm, rd_end, &p)) {
-        DecodeD2PforAll(p, out);
-        return;
-      }
-    }
-    if (s == Scheme::kInterp) {
-      InterpRegion p;
-      if (ParseInterpRegion(region, rc, prm, rd_end, &p)) {
-        DecodeInterpAll(p, out);
         return;
       }
     }
@@ -2138,160 +2051,6 @@ void PaxChunk::DecodeInt64ColumnRg(slot_t col, uint32_t g, int64_t* out) const {
   const uint32_t prm = footer_.params[off_idx];
   pax_detail::DecodeInt64RegionFast(region, RegionEndAt(footer_, g, col, data_),
                                     s, prm, rc, out);
-}
-
-bool ByteSliceColumnSum(const PaxChunk& chunk, slot_t col, uint32_t g,
-                        int64_t* sum_out) {
-  const PaxChunk::Footer& f = chunk.GetFooter();
-  // Public API guard, same contract as ReduceColumn / BuildSelectionVector:
-  // g and the per-cell footer arrays are caller/hand-built-footer controlled;
-  // an out-of-range index reads out of bounds before any row work.
-  if (col >= f.column_count || g >= f.row_group_count ||
-      g >= f.row_counts.size()) {
-    return false;
-  }
-  const uint32_t off_idx = (g * f.column_count) + col;
-  if (off_idx >= f.column_offsets.size() || off_idx >= f.encodings.size() ||
-      off_idx >= f.params.size()) {
-    return false;
-  }
-  if (static_cast<Scheme>(f.encodings[off_idx]) != Scheme::kByteSlice) {
-    return false;
-  }
-  // Form the region pointer through the verified-offset helper: indexing
-  // Data().data() with the raw footer value formed a wild pointer before any
-  // deref (the reg_end gate below then ran on garbage).
-  const char* region = RegionStartAt(f, g, col, chunk.Data(), 1);
-  // The slice layout is driven by the region's own width byte, so bound the
-  // walk against the actual region extent (the validator enforces this for
-  // validated chunks; a hand-built footer must not over-read into the
-  // footer/adjacent regions).
-  const char* reg_end = RegionEndAt(f, g, col, chunk.Data());
-  if (region == nullptr || reg_end == nullptr || reg_end <= region) {
-    return false;
-  }
-  const uint16_t rc = f.row_counts[g];
-  const auto w = static_cast<uint8_t>(region[0]);
-  // Same width clamp as Int64RegionAt / ByteSliceFilteredSum: w past 64 has
-  // no decodable int64 meaning, and the __int128 shift below is UB for
-  // b >= 128 (a hostile width byte reached 255).
-  if (w == 0 || w > 64) {
-    return false;
-  }
-  const auto stride = static_cast<size_t>((rc + 7U) / 8U);
-  if (static_cast<size_t>(reg_end - region) <
-      1 + (static_cast<size_t>(w) * stride)) {
-    return false;
-  }
-  platform::Int128 sum = 0;
-  // Popcount only the rc DATA bits: the final partial stride byte's padding
-  // bits are zero in builder output but garbage in corrupt/hand-built
-  // regions, and counting them inflated the sum by up to 7*(2^w-1) per
-  // slice. full = number of complete bytes; the tail byte is masked.
-  const size_t full = static_cast<size_t>(rc) >> 3;
-  const auto tail_bits = static_cast<uint8_t>(rc & 7U);
-  // MSB-first keep-mask for the tail byte's `tail_bits` data bits.
-  static const std::array<uint8_t, 8> kTailMask = {0x00, 0x80, 0xC0, 0xE0,
-                                                   0xF0, 0xF8, 0xFC, 0xFE};
-  const uint8_t tail_mask = kTailMask[tail_bits & 7U];
-#ifdef __AVX2__
-  // Vectorized popcount over 32-byte lanes; weighted-sum the per-bit counts
-  // without ever materializing a value (the byte-slice SUM identity).
-  const __m256i pop_lut =
-      _mm256_setr_epi8(0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1, 1,
-                       2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4);
-  const __m256i nib_mask = _mm256_set1_epi8(0x0F);
-  const __m256i zero = _mm256_setzero_si256();
-  for (uint8_t b = 0; b < w; ++b) {
-    const unsigned char* sl = reinterpret_cast<const unsigned char*>(region) +
-                              1 + (static_cast<size_t>(b) * stride);
-    __m256i acc = _mm256_setzero_si256();
-    size_t i = 0;
-    for (; i + 32 <= full; i += 32) {
-      __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sl + i));
-      __m256i lo = _mm256_and_si256(v, nib_mask);
-      __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), nib_mask);
-      __m256i pc = _mm256_add_epi8(_mm256_shuffle_epi8(pop_lut, lo),
-                                   _mm256_shuffle_epi8(pop_lut, hi));
-      acc = _mm256_add_epi64(acc, _mm256_sad_epu8(pc, zero));
-    }
-    uint64_t cnt = 0;
-    std::array<uint64_t, 4> lanes{};
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(lanes.data()), acc);
-    cnt = lanes[0] + lanes[1] + lanes[2] + lanes[3];
-    for (; i < full; ++i) {
-      cnt += static_cast<uint64_t>(__builtin_popcount(
-          static_cast<unsigned>(static_cast<unsigned char>(sl[i]))));
-    }
-    if (tail_bits != 0U) {
-      cnt += static_cast<uint64_t>(__builtin_popcount(
-          static_cast<unsigned>(static_cast<uint8_t>(sl[full]) & tail_mask)));
-    }
-    sum += static_cast<platform::Int128>(cnt) *
-           (static_cast<platform::Int128>(1) << b);
-  }
-#else
-  for (uint8_t b = 0; b < w; ++b) {
-    const char* sl = region + 1 + static_cast<size_t>(b) * stride;
-    uint64_t cnt = 0;
-    for (size_t i = 0; i < full; ++i) {
-      cnt += static_cast<uint64_t>(__builtin_popcount(
-          static_cast<unsigned>(static_cast<unsigned char>(sl[i]))));
-    }
-    if (tail_bits != 0U) {
-      cnt += __builtin_popcount(
-          static_cast<unsigned>(static_cast<uint8_t>(sl[full]) & tail_mask));
-    }
-    sum += static_cast<platform::Int128>(cnt) *
-           (static_cast<platform::Int128>(1) << b);
-  }
-#endif
-  if (sum <
-          static_cast<platform::Int128>(std::numeric_limits<int64_t>::min()) ||
-      sum >
-          static_cast<platform::Int128>(std::numeric_limits<int64_t>::max())) {
-    return false;
-  }
-  *sum_out = static_cast<int64_t>(sum);
-  return true;
-}
-
-bool PBitSColumnSum(const PaxChunk& chunk, slot_t col, uint32_t g,
-                    int64_t* sum_out) {
-  if (sum_out == nullptr) {
-    return false;
-  }
-  const PaxChunk::Footer& f = chunk.GetFooter();
-  if (col >= f.column_count || g >= f.row_group_count ||
-      g >= f.row_counts.size()) {
-    return false;
-  }
-  const uint32_t off_idx = (g * f.column_count) + col;
-  if (off_idx >= f.column_offsets.size() || off_idx >= f.encodings.size() ||
-      off_idx >= f.params.size() ||
-      static_cast<Scheme>(f.encodings[off_idx]) != Scheme::kPBitS) {
-    return false;
-  }
-  const char* region = RegionStartAt(f, g, col, chunk.Data(), 11);
-  const char* end = RegionEndAt(f, g, col, chunk.Data());
-  if (region == nullptr || end == nullptr || end <= region) {
-    return false;
-  }
-  PBitSRegion p;
-  if (!ParsePBitSRegion(region, f.row_counts[g], f.params[off_idx], end, &p)) {
-    return false;
-  }
-  platform::Int128 sum128 = 0;
-  std::ignore = PaxChunk::PBitSFilteredSum(region, f.params[off_idx], p.n, end,
-                                           nullptr, nullptr, &sum128);
-  if (sum128 <
-          static_cast<platform::Int128>(std::numeric_limits<int64_t>::min()) ||
-      sum128 >
-          static_cast<platform::Int128>(std::numeric_limits<int64_t>::max())) {
-    return false;
-  }
-  *sum_out = static_cast<int64_t>(sum128);
-  return true;
 }
 
 bool Chimp128ColumnCountSum(const PaxChunk& chunk, slot_t col,
@@ -3126,10 +2885,7 @@ PaxSelectionVector SelectionFromDecodedValues(const int64_t* vals, uint16_t rc,
     return sv;
   }
   uint64_t* const out = sv.bits.data();
-  bool filled = false;
-#ifdef __AVX2__
-  filled = FillPredicateMaskAvx2(vals, rc, p.op, p.lit, out);
-#endif
+  const bool filled = FillPredicateMaskSimd(vals, rc, p.op, p.lit, out);
   if (!filled) {
     for (uint16_t i = 0; i < rc; ++i) {
       if (ScanMatch(vals[i], p.op, p.lit)) {
@@ -3154,7 +2910,7 @@ PaxSelectionVector SelectionFromDecodedValues(const int64_t* vals, uint16_t rc,
 
 ReduceResult ReduceColumn(const PaxChunk& chunk, const ReducePlan& plan,
                           bool parallel, int nthreads, uint32_t scan_sweeps,
-                          const Schema* sc, WorkloadTracker* workload) {
+                          const Schema* sc) {
   (void)parallel;
   (void)nthreads;
   ReduceResult res;
@@ -3195,12 +2951,6 @@ ReduceResult ReduceColumn(const PaxChunk& chunk, const ReducePlan& plan,
       if (!i64(p.col)) {
         return ReduceResult{};
       }
-    }
-  }
-  if (workload != nullptr && sc != nullptr) {
-    workload->RecordAggregate(*sc, plan.col);
-    for (const auto& p : plan.preds) {
-      workload->RecordFilter(*sc, p.col);
     }
   }
 
@@ -3266,7 +3016,7 @@ ReduceResult ReduceColumn(const PaxChunk& chunk, const ReducePlan& plan,
   for (uint32_t sw = 0; sw < sweeps; ++sw) {
     for (uint32_t g = 0; g < rg; ++g) {
       const uint16_t rc = f.row_counts[g];
-#ifdef __AVX2__
+#if defined(__AVX2__) || (defined(__ARM_NEON) && defined(__aarch64__))
       if (predicates_select_all && plan.op == AggOp::kSum &&
           rc <= PaxChunk::kRowGroupSize) {
         const bool preds_null_free = std::all_of(
@@ -3284,7 +3034,12 @@ ReduceResult ReduceColumn(const PaxChunk& chunk, const ReducePlan& plan,
           if (region != nullptr && region_end != nullptr &&
               std::cmp_greater_equal(region_end - region, required)) {
             platform::Int128 sum = 0;
-            if (PlainSum128Avx2(region, rc, &sum)) {
+#ifdef __AVX2__
+            const bool ok = PlainSum128Avx2(region, rc, &sum);
+#else
+            const bool ok = PlainSum128Neon(region, rc, &sum);
+#endif
+            if (ok) {
               res.count += rc;
               if (!TryAccumulateScaledSum(plan.coeff, sum, &res.sum)) {
                 return ReduceResult{};
@@ -3514,83 +3269,6 @@ ReduceResult ReduceColumn(const PaxChunk& chunk, const ReducePlan& plan,
               }
               sum += decoded[row];
             }
-          }
-          if (!TryAccumulateScaledSum(plan.coeff, sum, &res.sum)) {
-            return ReduceResult{};
-          }
-          continue;
-        }
-      }
-      if (ts == Scheme::kDeltaPfor && plan.op == AggOp::kSum && rc > 0) {
-        DeltaPForRegion parsed;
-        if (tr != nullptr && treg_end != nullptr &&
-            ParseDeltaPForRegion(tr, rc, f.params[toff], treg_end, &parsed)) {
-          const uint8_t* tnulls = RgColNullBits(f, g, plan.col);
-          const uint64_t selected_nonnull =
-              tnulls == nullptr ? sel.count
-                                : SelNonNullCount(sel, tnulls, 0, rc);
-          platform::Int128 sum = 0;
-          for (uint32_t block = 0; block < parsed.blocks; ++block) {
-            const uint32_t start = block * kDeltaPForBlockRows;
-            const uint32_t rows =
-                std::min<uint32_t>(kDeltaPForBlockRows, parsed.n - start);
-            const uint64_t selected =
-                SelPopcountRange(sel, start, start + rows);
-            if (selected == 0) {
-              continue;
-            }
-            if (selected == rows && selected_nonnull == rc) {
-              const char* bracket =
-                  parsed.brackets +
-                  (static_cast<size_t>(block) * kDeltaPForBracketBytes);
-              sum += DeltaPForBracketSum(bracket);
-              continue;
-            }
-            std::array<int64_t, kDeltaPForBlockRows> decoded{};
-            DecodeDeltaPForBlock(parsed, block, decoded.data());
-            for (uint32_t i = 0; i < rows; ++i) {
-              const uint32_t row = start + i;
-              if (((sel.bits[row >> 6] >> (row & 63U)) & 1ULL) == 0) {
-                continue;
-              }
-              if (tnulls != nullptr &&
-                  ((static_cast<unsigned>(tnulls[row >> 3]) >>
-                    (7U - (row & 7U))) &
-                   1U) != 0) {
-                continue;
-              }
-              sum += decoded[i];
-            }
-          }
-          if (!TryAccumulateScaledSum(plan.coeff, sum, &res.sum)) {
-            return ReduceResult{};
-          }
-          continue;
-        }
-      }
-      if (ts == Scheme::kQpp && plan.op == AggOp::kSum) {
-        QppRegion parsed;
-        if (tr != nullptr && treg_end != nullptr &&
-            ParseQppRegion(tr, rc, f.params[toff], treg_end, &parsed)) {
-          const uint8_t* nulls = RgColNullBits(f, g, plan.col);
-          if (nulls == nullptr && sel.count == rc) {
-            if (!TryAccumulateScaledSum(plan.coeff, QppRegionSumAll(parsed),
-                                        &res.sum)) {
-              return ReduceResult{};
-            }
-            continue;
-          }
-          platform::Int128 sum = 0;
-          for (uint32_t i = 0; i < rc; ++i) {
-            if (((sel.bits[i >> 6] >> (i & 63U)) & 1ULL) == 0) {
-              continue;
-            }
-            if (nulls != nullptr &&
-                ((static_cast<unsigned>(nulls[i >> 3]) >> (7U - (i & 7U))) &
-                 1U) != 0) {
-              continue;
-            }
-            sum += QppValueAt(parsed, i);
           }
           if (!TryAccumulateScaledSum(plan.coeff, sum, &res.sum)) {
             return ReduceResult{};
@@ -3945,82 +3623,6 @@ ReduceResult ReduceColumn(const PaxChunk& chunk, const ReducePlan& plan,
           }
         }
       }
-      // kSortDict has no closed-form SUM here: the psum table's last word is
-      // only as trustworthy as the footer that carried it --
-      // ParseSortDictRegion pins nb/param/rw/widths/extent but never reconciles
-      // psum against the firsts+gaps stream, so a hand-built footer could
-      // return any total as a "success".  The generic decode below answers from
-      // the rank plane and gap walk instead, agreeing with every other reader
-      // on hostile input.
-      if (ts == Scheme::kPostings && plan.op == AggOp::kSum &&
-          sel.count == rc && tr != nullptr && treg_end != nullptr) {
-        // Closed-form SUM: sum(dict[c]*count[c]) over the d lists in
-        // wrapping u64 -- the exact histogram IS the aggregate, no row
-        // decode, any row order. Full-selection-only, the kSortDict arm's
-        // contract (a subset has no window here either).
-        PostingsRegion parsed;
-        if (ParsePostingsRegion(tr, rc, f.params[toff], treg_end, &parsed)) {
-          const uint8_t* tnulls = RgColNullBits(f, g, plan.col);
-          const bool no_nulls_in_sel =
-              !RgColHasNull(f, g, plan.col) ||
-              (tnulls != nullptr && SelNonNullCount(sel, tnulls, 0, rc) == rc);
-          if (no_nulls_in_sel) {
-            __int128 s = 0;
-            for (uint32_t c = 0; c < parsed.d; ++c) {
-              s += static_cast<__int128>(PostingsDictAt(parsed, c)) *
-                   PostingsCountAt(parsed, c);
-            }
-            if (!TryAccumulateScaledSum(plan.coeff, s, &res.sum)) {
-              return ReduceResult{};
-            }
-            continue;
-          }
-        }
-      }
-      if (ts == Scheme::kWaveletR && plan.op == AggOp::kSum &&
-          sel.count == rc) {
-        WaveletRRegion parsed;
-        const uint8_t* tnulls = RgColNullBits(f, g, plan.col);
-        if (tr != nullptr && treg_end != nullptr &&
-            ParseWaveletRRegion(tr, rc, f.params[toff], treg_end, &parsed) &&
-            SelNonNullCount(sel, tnulls, 0, rc) == rc) {
-          const platform::Int128 normalized =
-              WaveletRSumRange128(parsed, 0, 0, rc);
-          const platform::Int128 sum =
-              (static_cast<platform::Int128>(parsed.minimum) *
-               static_cast<platform::Int128>(rc)) +
-              normalized;
-          if (!TryAccumulateScaledSum(plan.coeff, sum, &res.sum)) {
-            return ReduceResult{};
-          }
-          continue;
-        }
-      }
-      if (ts == Scheme::kPBitS && plan.op == AggOp::kSum && rc <= 1024) {
-        PBitSRegion parsed;
-        if (tr != nullptr && treg_end != nullptr &&
-            ParsePBitSRegion(tr, rc, f.params[toff], treg_end, &parsed)) {
-          const uint8_t* tnulls = RgColNullBits(f, g, plan.col);
-          platform::Int128 sm = 0;
-          std::ignore = PaxChunk::PBitSFilteredSum(
-              tr, f.params[toff], rc, treg_end, tnulls, sel.bits.data(), &sm);
-          if (!TryAccumulateScaledSum(plan.coeff, sm, &res.sum)) {
-            return ReduceResult{};
-          }
-          continue;
-        }
-      }
-      if (ts == Scheme::kRle8 && plan.op == AggOp::kSum && rc <= 1024) {
-        const uint8_t* tnulls = RgColNullBits(f, g, plan.col);
-        platform::Int128 sm = 0;
-        if (Rle8SelectedSum(tr, rc, f.params[toff], treg_end, tnulls,
-                            sel.bits.data(), &sm)) {
-          if (!TryAccumulateScaledSum(plan.coeff, sm, &res.sum)) {
-            return ReduceResult{};
-          }
-          continue;
-        }
-      }
       if (ts == Scheme::kRleDelta && plan.op == AggOp::kSum && rc <= 1024) {
         const uint8_t* tnulls = RgColNullBits(f, g, plan.col);
         platform::Int128 sm = 0;
@@ -4032,77 +3634,11 @@ ReduceResult ReduceColumn(const PaxChunk& chunk, const ReducePlan& plan,
           continue;
         }
       }
-      if (ts == Scheme::kWah && plan.op == AggOp::kSum && rc > 0) {
-        // Closed-form SUM over the words: SUM = Σ tv·ones + fv·zeros with
-        // ones = popcount(sel & literal-bits) per span and fill spans
-        // contributing their pass count in one popcount. No value decode.
-        // NULL rows would need the raw-0 contribution rule, so a null
-        // bitmap falls through to the generic decode.
-        const uint8_t* tnulls = RgColNullBits(f, g, plan.col);
-        if (tnulls == nullptr && tr != nullptr && treg_end != nullptr &&
-            tr + 16 <= treg_end && f.params[toff] > 0) {
-          const auto tv = static_cast<int64_t>(ReadBE64(tr));
-          const auto fv = static_cast<int64_t>(ReadBE64(tr + 8));
-          const uint32_t words = f.params[toff];
-          if (tr + 16 + (static_cast<size_t>(words) * 8) > treg_end) {
-            // Hostile extent: fall through to the bounded generic decode.
-          } else {
-            platform::Int128 sum = 0;
-            uint32_t pos = 0;
-            const char* wp = tr + 16;
-            bool ok = true;
-            for (uint32_t k = 0; k < words && pos < rc; ++k, wp += 8) {
-              const uint64_t w = ReadBE64(wp);
-              if ((w >> 63) == 0) {  // literal span
-                const uint32_t span = (rc - pos < 63U) ? (rc - pos) : 63U;
-                const uint64_t le = WahLiteralBitsLE(wp);
-                uint64_t sel_bits = sel.bits[pos >> 6U] >> (pos & 63U);
-                if ((pos & 63U) + span > 64U) {
-                  sel_bits |= sel.bits[(pos >> 6U) + 1U] << (64 - (pos & 63U));
-                }
-                sel_bits &= (span == 64U) ? ~0ULL : ((1ULL << span) - 1ULL);
-                const auto cnt =
-                    static_cast<uint64_t>(__builtin_popcountll(sel_bits));
-                const auto ones =
-                    static_cast<uint64_t>(__builtin_popcountll(sel_bits & le));
-                sum += (static_cast<platform::Int128>(tv) *
-                        static_cast<platform::Int128>(ones)) +
-                       (static_cast<platform::Int128>(fv) *
-                        static_cast<platform::Int128>(cnt - ones));
-                pos += span;
-              } else {  // fill span
-                const uint64_t len = w & kWahLenMask;
-                if (len == 0 || len > UINT64_MAX / kWahSpan) {
-                  ok = false;
-                  break;
-                }
-                uint64_t rows = len * kWahSpan;
-                if (rows > static_cast<uint64_t>(rc - pos)) {
-                  rows = rc - pos;
-                }
-                const uint64_t cnt = SelPopcountRange(
-                    sel, pos, pos + static_cast<uint32_t>(rows));
-                const int64_t v = ((w >> 62) & 1ULL) != 0 ? tv : fv;
-                sum += static_cast<platform::Int128>(v) *
-                       static_cast<platform::Int128>(cnt);
-                pos += static_cast<uint32_t>(rows);
-              }
-            }
-            if (ok) {
-              if (!TryAccumulateScaledSum(plan.coeff, sum, &res.sum)) {
-                return ReduceResult{};
-              }
-              continue;
-            }
-          }
-        }
-      }
       const bool agg_compressed =
           (ts == Scheme::kConst || ts == Scheme::kRle || ts == Scheme::kRleBp ||
            ts == Scheme::kDict || ts == Scheme::kOpDict ||
            ts == Scheme::kRleDict || ts == Scheme::kOpRle ||
-           ts == Scheme::kTopk || ts == Scheme::kHuffDict ||
-           ts == Scheme::kTileDict) &&
+           ts == Scheme::kTopk) &&
           (plan.op == AggOp::kSum || plan.op == AggOp::kMin ||
            plan.op == AggOp::kMax) &&
           tr != nullptr && treg_end != nullptr && tr + 8 <= treg_end;
@@ -4294,83 +3830,6 @@ ReduceResult ReduceColumn(const PaxChunk& chunk, const ReducePlan& plan,
           }
           continue;
         }
-        if (ts == Scheme::kHuffDict) {
-          // Exact-histogram fold. The stored per-symbol frequencies let the
-          // all-selected, null-free cell answer SUM as
-          // sum(dict[s]*freq[s]) and MIN/MAX as the first/last dictionary
-          // entries -- O(d), zero bitstream reads. A mixed selection or a
-          // null present needs per-row selection weights, so it walks the
-          // bitstream ONCE for symbols (no per-row value decode: symbols
-          // resolve through the dictionary only for codes the selection
-          // touched), then reduces that histogram exactly like the DICT arm
-          // below.
-          HuffDictRegion hp;
-          if (ParseHuffDictRegion(tr, rc, f.params[toff], treg_end, &hp)) {
-            // No closed form over the stored freq histogram or dictionary
-            // order: ParseHuffDictRegion proves the cell is in-bounds and
-            // Kraft-complete but NOT that freq matches the bitstream or that
-            // the dictionary is sorted, so SUM=dict*freq and MIN/MAX=
-            // dict[0]/dict[d-1] would trust unverified footer claims.  The
-            // walk below histograms the symbols the stream actually decodes,
-            // which agrees with the generic path on any footer.
-            HuffDictTables ht;
-            HuffDictBuildTables(hp, &ht);
-            WordBitReader br(
-                reinterpret_cast<const char*>(hp.stream),
-                reinterpret_cast<const char*>(hp.stream + hp.stream_len));
-            std::vector<uint64_t> sfreq(hp.d, 0);
-            bool zero_nonnull = false;
-            for (uint32_t row = 0; row < rc; ++row) {
-              const uint32_t sym = HuffDictDecodeSym(ht, br);
-              if (sym >= hp.d) {
-                continue;  // unreachable on a complete table
-              }
-              if ((sel.bits[row >> 6] >> (row & 63) & 1ULL) == 0) {
-                continue;
-              }
-              if (tnulls != nullptr &&
-                  ((static_cast<unsigned>(tnulls[row >> 3]) >>
-                    (7U - (row & 7U))) &
-                   1U) != 0) {
-                continue;  // NULL cells participate in nothing (generic path)
-              }
-              ++sfreq[sym];
-              if (HuffDictAt(hp, sym) == 0) {
-                zero_nonnull = true;
-              }
-            }
-            if (plan.op == AggOp::kSum) {
-              for (uint32_t sym = 0; sym < hp.d; ++sym) {
-                if (sfreq[sym] == 0) {
-                  continue;
-                }
-                if (!TryAccumulateScaledSum(
-                        plan.coeff,
-                        static_cast<platform::Int128>(HuffDictAt(hp, sym)) *
-                            static_cast<platform::Int128>(sfreq[sym]),
-                        &res.sum)) {
-                  return ReduceResult{};
-                }
-              }
-            } else {
-              for (uint32_t sym = 0; sym < hp.d; ++sym) {
-                if (sfreq[sym] == 0) {
-                  continue;
-                }
-                const int64_t v = HuffDictAt(hp, sym);
-                if (v != 0) {
-                  consider(v);
-                }
-              }
-              if (zero_nonnull) {
-                consider(0);
-              }
-            }
-            continue;
-          }
-          // Unparsable region: fall through to the generic decode below,
-          // which fail-closes the same way.
-        }
         if (ts == Scheme::kTopk) {
           // Single-pass nibble-stream fold: walks the selected rows' nibbles
           // once to histogram the actual hot-code frequencies and evaluate
@@ -4484,116 +3943,10 @@ ReduceResult ReduceColumn(const PaxChunk& chunk, const ReducePlan& plan,
             continue;
           }
         }
-        if (ts == Scheme::kTileDict) {
-          // Per-tile code histogram (d <= 64, one stack array per tile):
-          // SUM folds sum(dict[c] * freq[c]) over occurring codes and
-          // MIN/MAX consider each occurring dictionary value once -- no
-          // value decode anywhere, the codes ride <= 6-bit extractions. The
-          // selection/null gates ride the row walk. Chain or footer
-          // disagreement: skip the group rather than fold garbage (the
-          // kTopk hostile-region precedent -- falling through would misread
-          // the region as DICT).
-          TileDictCursor c;
-          if (treg_end == nullptr || treg_end <= tr || f.params[toff] != 0 ||
-              !TileDictFirst(tr, rc, treg_end, &c)) {
-            continue;
-          }
-          {
-            TileDictCursor probe = c;
-            uint32_t covered = 0;
-            for (;;) {
-              covered += probe.rows;
-              if (!TileDictNext(&probe)) {
-                break;
-              }
-            }
-            if (covered != rc) {
-              continue;
-            }
-          }
-          bool zero_nonnull = false;
-          for (;;) {
-            std::array<uint64_t, kTileDictMaxD> freq{};
-            for (uint32_t j = 0; j < c.rows; ++j) {
-              const uint32_t row = c.tile_start + j;
-              const bool selected =
-                  (sel.bits[row >> 6] >> (row & 63) & 1ULL) != 0;
-              const bool is_null = tnulls != nullptr &&
-                                   ((static_cast<unsigned>(tnulls[row >> 3]) >>
-                                     (7U - (row & 7U))) &
-                                    1U) != 0;
-              if (!selected || is_null) {
-                continue;
-              }
-              const uint64_t code =
-                  c.w == 0 ? 0
-                           : UnpackBitAt(c.codes,
-                                         static_cast<uint64_t>(j) *
-                                             static_cast<uint64_t>(c.w),
-                                         c.w);
-              if (code < c.d) {
-                ++freq[static_cast<size_t>(code)];
-              } else {
-                zero_nonnull = true;  // hostile clamp bucket decodes as 0
-              }
-            }
-            if (plan.op != AggOp::kSum) {
-              // Raw-0 participation: 0 may sit in the dictionary itself;
-              // its rank bisects to one entry (the MIN/MAX contract counts
-              // it as seen only when a selected non-null row carried it).
-              uint32_t za = 0;
-              uint32_t zb = c.d;
-              while (za < zb) {
-                const uint32_t zm = za + ((zb - za) / 2);
-                if (static_cast<int64_t>(
-                        ReadBE64(c.dict + (static_cast<size_t>(zm) * 8))) < 0) {
-                  za = zm + 1;
-                } else {
-                  zb = zm;
-                }
-              }
-              if (za < c.d &&
-                  static_cast<int64_t>(
-                      ReadBE64(c.dict + (static_cast<size_t>(za) * 8))) == 0 &&
-                  freq[za] > 0) {
-                zero_nonnull = true;
-              }
-            }
-            if (plan.op == AggOp::kSum) {
-              platform::Int128 s = 0;
-              for (uint32_t k = 0; k < c.d; ++k) {
-                if (freq[k] == 0) {
-                  continue;
-                }
-                s += static_cast<platform::Int128>(static_cast<int64_t>(
-                         ReadBE64(c.dict + (static_cast<size_t>(k) * 8)))) *
-                     static_cast<platform::Int128>(freq[k]);
-              }
-              if (!TryAccumulateScaledSum(plan.coeff, s, &res.sum)) {
-                return ReduceResult{};
-              }
-            } else {
-              for (uint32_t k = 0; k < c.d; ++k) {
-                if (freq[k] == 0) {
-                  continue;
-                }
-                consider(static_cast<int64_t>(
-                    ReadBE64(c.dict + (static_cast<size_t>(k) * 8))));
-              }
-              if (zero_nonnull) {
-                consider(0);
-              }
-            }
-            if (!TileDictNext(&c)) {
-              break;
-            }
-          }
-          continue;
-        }
         // DICT: histogram the selected codes once, aggregate over the
         // dictionary (LowCardinality-style). Codes past ncodes decode to 0.
         // Gate explicitly on kDict/kOpDict so parse failures in earlier
-        // compressed-domain arms (e.g. kRleBp, kHuffDict) fall through to the
+        // compressed-domain arms (e.g. kRleBp) fall through to the
         // generic decode path instead of interpreting foreign bytes as a dict.
         if (ts == Scheme::kDict || ts == Scheme::kOpDict) {
           const uint16_t ncodes = ReadBE16(tr);
@@ -4881,8 +4234,7 @@ bool FastColumnSum(const PaxChunk& chunk, slot_t col, int64_t* sum_out,
 StatusOr<ScanResult> VectorizedScanColumn(const PaxChunk& chunk, slot_t col,
                                           ScanOp op, int64_t lit, bool parallel,
                                           int nthreads, uint32_t scan_sweeps,
-                                          const Schema* sc,
-                                          WorkloadTracker* workload) {
+                                          const Schema* sc) {
   // Clamp scan_sweeps like ReduceColumn: 0 would otherwise fall through both
   // the parallel gate and the sequential sweep loop, silently returning an
   // all-zero ScanResult for a perfectly healthy chunk.
@@ -4909,9 +4261,6 @@ StatusOr<ScanResult> VectorizedScanColumn(const PaxChunk& chunk, slot_t col,
   // column's region decoded as signed int64 produces wrong hit counts/sums.
   if (sc != nullptr && !IsSignedInt64PushdownColumn(*sc, col)) {
     return ScanResult{};
-  }
-  if (workload != nullptr && sc != nullptr) {
-    workload->RecordFilter(*sc, col);
   }
 
   int64_t plo = INT64_MIN, phi = INT64_MAX;
@@ -5096,132 +4445,6 @@ StatusOr<ScanResult> VectorizedScanColumn(const PaxChunk& chunk, slot_t col,
         }
       }
     }
-    {
-      const size_t qpp_off = (static_cast<size_t>(g) * cc) + col;
-      if (static_cast<Scheme>(f.encodings[qpp_off]) == Scheme::kQpp && rc > 0) {
-        const char* region = RegionStartAt(f, g, col, chunk.Data(), 0);
-        const char* region_end = RegionEndAt(f, g, col, chunk.Data());
-        uint64_t count = 0;
-        int64_t sum = 0;
-        if (region != nullptr && region_end != nullptr &&
-            QppRegionCountSum(region, rc, f.params[qpp_off], region_end,
-                              static_cast<PaxChunk::CompareOp>(op), lit, &count,
-                              &sum)) {
-          r.hit_count += count;
-          r.hit_sum = static_cast<int64_t>(static_cast<uint64_t>(r.hit_sum) +
-                                           static_cast<uint64_t>(sum));
-          return;
-        }
-      }
-    }
-    {
-      const size_t dpf_off = (static_cast<size_t>(g) * cc) + col;
-      if (static_cast<Scheme>(f.encodings[dpf_off]) == Scheme::kDeltaPfor &&
-          rc > 0) {
-        const char* dpf_region = RegionStartAt(f, g, col, chunk.Data(), 0);
-        const char* dpf_end = RegionEndAt(f, g, col, chunk.Data());
-        uint64_t count = 0;
-        int64_t sum = 0;
-        if (dpf_region != nullptr && dpf_end != nullptr &&
-            DeltaPForRegionCountSum(dpf_region, rc, f.params[dpf_off], dpf_end,
-                                    static_cast<PaxChunk::CompareOp>(op), lit,
-                                    &count, &sum)) {
-          r.hit_count += count;
-          r.hit_sum = static_cast<int64_t>(static_cast<uint64_t>(r.hit_sum) +
-                                           static_cast<uint64_t>(sum));
-          return;
-        }
-      }
-    }
-    {
-      const size_t pbits_off = (static_cast<size_t>(g) * cc) + col;
-      if (static_cast<Scheme>(f.encodings[pbits_off]) == Scheme::kPBitS &&
-          rc <= 1024) {
-        const char* region = RegionStartAt(f, g, col, chunk.Data(), 11);
-        const char* reg_end = RegionEndAt(f, g, col, chunk.Data());
-        PBitSRegion parsed;
-        if (region != nullptr && reg_end != nullptr &&
-            ParsePBitSRegion(region, rc, f.params[pbits_off], reg_end,
-                             &parsed)) {
-          std::array<uint64_t, 16> bits = {0};
-          PaxChunk::PBitSCompareMask(region, f.params[pbits_off], rc, reg_end,
-                                     static_cast<PaxChunk::CompareOp>(op), lit,
-                                     nullptr, bits.data());
-          uint64_t count = 0;
-          const size_t words = (static_cast<size_t>(rc) + 63) / 64;
-          for (size_t i = 0; i < words; ++i) {
-            count += static_cast<uint64_t>(__builtin_popcountll(bits[i]));
-          }
-          const int64_t sm = PaxChunk::PBitSFilteredSum(
-              region, f.params[pbits_off], rc, reg_end, nullptr, bits.data());
-          r.hit_count += count;
-          r.hit_sum = static_cast<int64_t>(static_cast<uint64_t>(r.hit_sum) +
-                                           static_cast<uint64_t>(sm));
-          return;
-        }
-      }
-    }
-    {
-      const size_t off = (static_cast<size_t>(g) * cc) + col;
-      if (static_cast<Scheme>(f.encodings[off]) == Scheme::kWaveletR &&
-          rc > 0) {
-        const char* region = RegionStartAt(f, g, col, chunk.Data(), 0);
-        const char* reg_end = RegionEndAt(f, g, col, chunk.Data());
-        uint64_t count = 0;
-        int64_t sum = 0;
-        if (region != nullptr && reg_end != nullptr &&
-            WaveletRRegionCountSum(region, rc, f.params[off], reg_end,
-                                   static_cast<PaxChunk::CompareOp>(op), lit,
-                                   &count, &sum)) {
-          r.hit_count += count;
-          r.hit_sum = static_cast<int64_t>(static_cast<uint64_t>(r.hit_sum) +
-                                           static_cast<uint64_t>(sum));
-          return;
-        }
-      }
-    }
-    // BSI decode-free path: slice-parallel mask + predicated popcount sum.
-    // Nulls participate as raw 0 (identical to the decode path below, which
-    // reports null cells as 0), so both mask and sum run with null_bmp ==
-    // nullptr.
-    {
-      const size_t bso = (static_cast<size_t>(g) * cc) + col;
-      if (static_cast<Scheme>(f.encodings[bso]) == Scheme::kByteSlice &&
-          rc > 0) {
-        // Validate the offset VALUE before dereferencing region[0] (the
-        // array-size gate at the top only proves the entry exists).
-        const char* region = RegionStartAt(f, g, col, chunk.Data(), 0);
-        const char* reg_end = RegionEndAt(f, g, col, chunk.Data());
-        if (region != nullptr && reg_end != nullptr && reg_end > region) {
-          const auto w = static_cast<uint8_t>(region[0]);
-          const size_t stride = (static_cast<size_t>(rc) + 7) / 8;
-          // mbits is sized for kRowGroupSize=1024 rows: ByteSliceCompareMask
-          // writes ceil(rc/64) words, so a hand-built rc up to 65535 with a
-          // big-enough region overwrote ~3.9KB of stack. Match
-          // ByteSliceNullAwareCount's rc <= 1024 gate.
-          if (rc <= 1024 && w != 0 && w <= 64 &&
-              w == static_cast<uint8_t>(f.params[bso]) &&
-              reg_end - region >= static_cast<ptrdiff_t>(
-                                      1 + (static_cast<size_t>(w) * stride))) {
-            std::array<uint64_t, 16> mbits = {0};
-            PaxChunk::ByteSliceCompareMask(region, rc,
-                                           static_cast<PaxChunk::CompareOp>(op),
-                                           lit, nullptr, mbits.data());
-            uint64_t cnt = 0;
-            const size_t words = (static_cast<size_t>(rc) + 63) / 64;
-            for (size_t k = 0; k < words; k++) {
-              cnt += static_cast<uint64_t>(__builtin_popcountll(mbits[k]));
-            }
-            const int64_t sm = PaxChunk::ByteSliceFilteredSum(
-                region, rc, nullptr, mbits.data());
-            r.hit_count += cnt;
-            r.hit_sum = static_cast<int64_t>(static_cast<uint64_t>(r.hit_sum) +
-                                             static_cast<uint64_t>(sm));
-            return;
-          }
-        }
-      }
-    }
     // OP-DICT decode-free path: the predicate is a rank window over the
     // sorted dictionary; count + filtered sum fold straight off the packed
     // codes (no pass table, no decode). Nulls participate as raw 0 exactly
@@ -5237,30 +4460,6 @@ StatusOr<ScanResult> VectorizedScanColumn(const PaxChunk& chunk, slot_t col,
           if (OpDictRegionCountSum(region, rc, f.params[bso], reg_end,
                                    static_cast<PaxChunk::CompareOp>(op), lit,
                                    &cnt, &sm)) {
-            r.hit_count += cnt;
-            r.hit_sum = static_cast<int64_t>(static_cast<uint64_t>(r.hit_sum) +
-                                             static_cast<uint64_t>(sm));
-            return;
-          }
-        }
-      }
-    }
-    // kPostings decode-free path: the exact count table folds count +
-    // filtered sum over the lists the predicate passes -- O(log d + window),
-    // zero bitstream reads, no row materialized whatever the row order.
-    // Nulls participate as raw 0 exactly like the decode path below.
-    {
-      const size_t bso = (static_cast<size_t>(g) * cc) + col;
-      if (static_cast<Scheme>(f.encodings[bso]) == Scheme::kPostings &&
-          rc > 0) {
-        const char* region = RegionStartAt(f, g, col, chunk.Data(), 0);
-        const char* reg_end = RegionEndAt(f, g, col, chunk.Data());
-        if (region != nullptr && reg_end != nullptr && reg_end > region) {
-          uint64_t cnt = 0;
-          int64_t sm = 0;
-          if (PostingsRegionCountSum(region, rc, f.params[bso], reg_end,
-                                     static_cast<PaxChunk::CompareOp>(op), lit,
-                                     &cnt, &sm)) {
             r.hit_count += cnt;
             r.hit_sum = static_cast<int64_t>(static_cast<uint64_t>(r.hit_sum) +
                                              static_cast<uint64_t>(sm));
@@ -5289,24 +4488,6 @@ StatusOr<ScanResult> VectorizedScanColumn(const PaxChunk& chunk, slot_t col,
                                              static_cast<uint64_t>(sm));
             return;
           }
-        }
-      }
-    }
-    {
-      const size_t bso = (static_cast<size_t>(g) * cc) + col;
-      if (static_cast<Scheme>(f.encodings[bso]) == Scheme::kRle8 && rc > 0) {
-        const char* region = RegionStartAt(f, g, col, chunk.Data(), 0);
-        const char* reg_end = RegionEndAt(f, g, col, chunk.Data());
-        uint64_t cnt = 0;
-        int64_t sm = 0;
-        if (region != nullptr && reg_end != nullptr && reg_end > region &&
-            Rle8RegionCountSum(region, rc, f.params[bso], reg_end,
-                               static_cast<PaxChunk::CompareOp>(op), lit, &cnt,
-                               &sm)) {
-          r.hit_count += cnt;
-          r.hit_sum = static_cast<int64_t>(static_cast<uint64_t>(r.hit_sum) +
-                                           static_cast<uint64_t>(sm));
-          return;
         }
       }
     }
@@ -5393,31 +4574,6 @@ StatusOr<ScanResult> VectorizedScanColumn(const PaxChunk& chunk, slot_t col,
         }
       }
     }
-    // HUFF-DICT compressed-domain path: HuffDictRegionCountSum walks the
-    // canonical Huffman bitstream once to histogram actual decoded symbols
-    // (without trusting the stored freq table) and folds count and filtered
-    // sum over the d symbols. Nulls participate as raw 0 exactly like the
-    // decode path below.
-    {
-      const size_t bso = (static_cast<size_t>(g) * cc) + col;
-      if (static_cast<Scheme>(f.encodings[bso]) == Scheme::kHuffDict &&
-          rc > 0) {
-        const char* region = RegionStartAt(f, g, col, chunk.Data(), 0);
-        const char* reg_end = RegionEndAt(f, g, col, chunk.Data());
-        if (region != nullptr && reg_end != nullptr && reg_end - region >= 4) {
-          uint64_t cnt = 0;
-          int64_t sm = 0;
-          if (HuffDictRegionCountSum(region, rc, f.params[bso], reg_end,
-                                     static_cast<PaxChunk::CompareOp>(op), lit,
-                                     &cnt, &sm)) {
-            r.hit_count += cnt;
-            r.hit_sum = static_cast<int64_t>(static_cast<uint64_t>(r.hit_sum) +
-                                             static_cast<uint64_t>(sm));
-            return;
-          }
-        }
-      }
-    }
     // TOP-K compressed-domain path: walks the nibble stream once to build an
     // exact per-code histogram `nfreq[]` (rather than trusting the stored freq
     // table), folds the <= 15 hot entries using `nfreq[]`, and folds the
@@ -5443,31 +4599,7 @@ StatusOr<ScanResult> VectorizedScanColumn(const PaxChunk& chunk, slot_t col,
         }
       }
     }
-    // TILE-DICT decode-free path: the per-tile brackets prune whole tiles
-    // (outside tiles cost nothing, inside tiles contribute their row count
-    // with zero code reads) and straddling tiles walk <= 6-bit codes. Nulls
-    // participate as raw 0 exactly like the decode path.
-    {
-      const size_t bso = (static_cast<size_t>(g) * cc) + col;
-      if (static_cast<Scheme>(f.encodings[bso]) == Scheme::kTileDict &&
-          rc > 0) {
-        const char* region = RegionStartAt(f, g, col, chunk.Data(), 0);
-        const char* reg_end = RegionEndAt(f, g, col, chunk.Data());
-        if (region != nullptr && reg_end != nullptr) {
-          uint64_t cnt = 0;
-          int64_t sm = 0;
-          if (TileDictRegionCountSum(region, rc, f.params[bso], reg_end,
-                                     static_cast<PaxChunk::CompareOp>(op), lit,
-                                     &cnt, &sm)) {
-            r.hit_count += cnt;
-            r.hit_sum = static_cast<int64_t>(static_cast<uint64_t>(r.hit_sum) +
-                                             static_cast<uint64_t>(sm));
-            return;
-          }
-        }
-      }
-    }
-#ifdef __AVX2__
+#if defined(__AVX2__) || (defined(__ARM_NEON) && defined(__aarch64__))
     if (static_cast<Scheme>(f.encodings[zi]) == Scheme::kPlain) {
       const char* plain_region = RegionStartAt(f, g, col, chunk.Data(), 0);
       const char* plain_end = RegionEndAt(f, g, col, chunk.Data());
@@ -5477,7 +4609,14 @@ StatusOr<ScanResult> VectorizedScanColumn(const PaxChunk& chunk, slot_t col,
           std::cmp_greater_equal(plain_end - plain_region, plain_bytes)) {
         uint64_t cnt = 0;
         uint64_t sm = 0;
-        if (ScanPlainCountSumAvx2(plain_region, rc, op, lit, &cnt, &sm)) {
+#ifdef __AVX2__
+        const bool ok =
+            ScanPlainCountSumAvx2(plain_region, rc, op, lit, &cnt, &sm);
+#else
+        const bool ok =
+            ScanPlainCountSumNeon(plain_region, rc, op, lit, &cnt, &sm);
+#endif
+        if (ok) {
           r.hit_count += cnt;
           r.hit_sum =
               static_cast<int64_t>(static_cast<uint64_t>(r.hit_sum) + sm);
@@ -5514,6 +4653,25 @@ StatusOr<ScanResult> VectorizedScanColumn(const PaxChunk& chunk, slot_t col,
       sm += static_cast<uint64_t>(tmp[0]) + static_cast<uint64_t>(tmp[1]) +
             static_cast<uint64_t>(tmp[2]) + static_cast<uint64_t>(tmp[3]);
     }
+    for (; i < rc; ++i) {
+      if (ScanMatch(buf[i], op, lit)) {
+        ++cnt;
+        sm += static_cast<uint64_t>(buf[i]);
+      }
+    }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    const int64x2_t vlit = vdupq_n_s64(lit);
+    uint64x2_t cnt_vec = vdupq_n_u64(0);
+    uint64x2_t sum_vec = vdupq_n_u64(0);
+    uint32_t i = 0;
+    for (; i + 2 <= rc; i += 2) {
+      const int64x2_t v = vld1q_s64(buf + i);
+      const uint64x2_t m = ScanMatchMaskNeon(v, op, vlit);
+      cnt_vec = vsubq_u64(cnt_vec, m);
+      sum_vec = vaddq_u64(sum_vec, vandq_u64(vreinterpretq_u64_s64(v), m));
+    }
+    cnt = vgetq_lane_u64(cnt_vec, 0) + vgetq_lane_u64(cnt_vec, 1);
+    sm = vgetq_lane_u64(sum_vec, 0) + vgetq_lane_u64(sum_vec, 1);
     for (; i < rc; ++i) {
       if (ScanMatch(buf[i], op, lit)) {
         ++cnt;
@@ -5590,9 +4748,11 @@ StatusOr<ScanResult> VectorizedScanColumn(const PaxChunk& chunk, slot_t col,
   return total;
 }
 
-StatusOr<ScanResult> VectorizedScanColumnInList(
-    const PaxChunk& chunk, slot_t col, std::span<const int64_t> lits,
-    bool parallel, int nthreads, const Schema* sc, WorkloadTracker* workload) {
+StatusOr<ScanResult> VectorizedScanColumnInList(const PaxChunk& chunk,
+                                                slot_t col,
+                                                std::span<const int64_t> lits,
+                                                bool parallel, int nthreads,
+                                                const Schema* sc) {
   const PaxChunk::Footer& f = chunk.GetFooter();
   const uint32_t rg = f.row_group_count;
   const uint16_t cc = f.column_count;
@@ -5610,9 +4770,6 @@ StatusOr<ScanResult> VectorizedScanColumnInList(
   }
   if (sc != nullptr && !IsSignedInt64PushdownColumn(*sc, col)) {
     return ScanResult{};
-  }
-  if (workload != nullptr && sc != nullptr) {
-    workload->RecordFilter(*sc, col);
   }
 
   // Sorted unique literal set: dedup gives IN-set semantics (a repeated
@@ -5766,23 +4923,6 @@ StatusOr<ScanResult> VectorizedScanColumnInList(
         return;
       }
     }
-    if (s == Scheme::kQpp && region != nullptr && reg_end != nullptr) {
-      QppRegion parsed;
-      if (ParseQppRegion(region, rc, f.params[zi], reg_end, &parsed)) {
-        uint64_t cnt = 0;
-        uint64_t sm = 0;
-        for (uint32_t i = 0; i < rc; ++i) {
-          const int64_t value = QppValueAt(parsed, i);
-          if (member(value)) {
-            ++cnt;
-            sm += static_cast<uint64_t>(value);
-          }
-        }
-        r.hit_count += cnt;
-        r.hit_sum = static_cast<int64_t>(static_cast<uint64_t>(r.hit_sum) + sm);
-        return;
-      }
-    }
     // kDict/kOpDict pass table: translate the literal set into a code
     // bitmap once per cell, then scan the packed codes once. Codes >= d
     // decode as raw 0 and share the clamp bucket.
@@ -5883,28 +5023,6 @@ StatusOr<ScanResult> VectorizedScanColumnInList(
         }
       }
     }
-    if (s == Scheme::kWaveletR && region != nullptr && reg_end != nullptr) {
-      bool usable = true;
-      uint64_t count = 0;
-      uint64_t sum = 0;
-      for (int64_t literal : slits) {
-        uint64_t matches = 0;
-        if (!WaveletRRegionCountSum(region, rc, f.params[zi], reg_end,
-                                    PaxChunk::CompareOp::kEq, literal, &matches,
-                                    nullptr)) {
-          usable = false;
-          break;
-        }
-        count += matches;
-        sum += static_cast<uint64_t>(literal) * matches;
-      }
-      if (usable) {
-        r.hit_count += count;
-        r.hit_sum =
-            static_cast<int64_t>(static_cast<uint64_t>(r.hit_sum) + sum);
-        return;
-      }
-    }
     if (s == Scheme::kRleBp && region != nullptr && reg_end != nullptr) {
       RleBpRegion parsed;
       if (ParseRleBpRegion(region, rc, f.params[zi], reg_end, &parsed)) {
@@ -5918,50 +5036,6 @@ StatusOr<ScanResult> VectorizedScanColumnInList(
                                      (static_cast<uint64_t>(value) * length));
           }
         }
-        return;
-      }
-    }
-    if (s == Scheme::kDeltaPfor && region != nullptr && reg_end != nullptr) {
-      DeltaPForRegion parsed;
-      if (ParseDeltaPForRegion(region, rc, f.params[zi], reg_end, &parsed)) {
-        uint64_t cnt = 0;
-        uint64_t sm = 0;
-        for (uint32_t block = 0; block < parsed.blocks; ++block) {
-          const char* bracket = parsed.brackets + (static_cast<size_t>(block) *
-                                                   kDeltaPForBracketBytes);
-          const auto first = static_cast<int64_t>(ReadBE64(bracket));
-          const auto last = static_cast<int64_t>(ReadBE64(bracket + 8));
-          auto lit_begin = std::lower_bound(slits.begin(), slits.end(), first);
-          auto lit_end = std::upper_bound(slits.begin(), slits.end(), last);
-          if (lit_begin == lit_end) {
-            continue;
-          }
-          const uint32_t start = block * kDeltaPForBlockRows;
-          const uint32_t rows =
-              std::min<uint32_t>(kDeltaPForBlockRows, parsed.n - start);
-          if (first == last) {
-            if (member(first)) {
-              cnt += rows;
-              sm += static_cast<uint64_t>(first) * rows;
-            }
-            continue;
-          }
-          std::array<int64_t, kDeltaPForBlockRows> decoded{};
-          DecodeDeltaPForBlock(parsed, block, decoded.data());
-          size_t li = static_cast<size_t>(lit_begin - slits.begin());
-          const size_t lend = static_cast<size_t>(lit_end - slits.begin());
-          for (uint32_t i = 0; i < rows; ++i) {
-            while (li < lend && slits[li] < decoded[i]) {
-              ++li;
-            }
-            if (li < lend && slits[li] == decoded[i]) {
-              ++cnt;
-              sm += static_cast<uint64_t>(decoded[i]);
-            }
-          }
-        }
-        r.hit_count += cnt;
-        r.hit_sum = static_cast<int64_t>(static_cast<uint64_t>(r.hit_sum) + sm);
         return;
       }
     }
@@ -6261,7 +5335,8 @@ bool DictPassMaskByteExpanded(const char* codes, uint32_t n, uint32_t cw,
 
 }  // namespace
 
-uint64_t Rle8MaskRange(const uint64_t* bits, uint32_t start, uint32_t end) {
+uint64_t SelectionMaskRange(const uint64_t* bits, uint32_t start,
+                            uint32_t end) {
   uint64_t count = 0;
   while (start < end && (start & 63U) != 0) {
     count += (bits[start >> 6] >> (start & 63U)) & 1ULL;
@@ -6278,132 +5353,7 @@ uint64_t Rle8MaskRange(const uint64_t* bits, uint32_t start, uint32_t end) {
   return count;
 }
 
-bool Rle8FillPredicateMask(const Rle8Region& p, PaxChunk::CompareOp op,
-                           int64_t literal, const uint8_t* null_bmp,
-                           uint64_t* out_bits) {
-  if (out_bits == nullptr || p.n == 0 || p.n > PaxChunk::kRowGroupSize) {
-    return false;
-  }
-  const size_t words = (static_cast<size_t>(p.n) + 63U) / 64U;
-  std::array<uint64_t, PaxChunk::kRowGroupSize / 64U> valid{};
-  std::array<uint64_t, PaxChunk::kRowGroupSize / 64U> less{};
-  std::array<uint64_t, PaxChunk::kRowGroupSize / 64U> equal{};
-  std::fill(valid.begin(), valid.begin() + words, ~0ULL);
-  if ((p.n & 63U) != 0) {
-    valid[(p.n - 1U) >> 6U] = (1ULL << (p.n & 63U)) - 1ULL;
-  }
-  equal = valid;
-
-  for (uint32_t plane = 0; plane < 8; ++plane) {
-    const uint32_t first = p.plane_offsets[plane];
-    const uint32_t count = p.plane_runs[plane];
-    const auto plane_literal =
-        static_cast<uint8_t>(((static_cast<uint64_t>(literal) ^ (1ULL << 63)) >>
-                              (56U - 8U * plane)) &
-                             0xFFU);
-    std::array<uint64_t, PaxChunk::kRowGroupSize / 64U> plane_less{};
-    std::array<uint64_t, PaxChunk::kRowGroupSize / 64U> plane_equal{};
-    for (uint32_t run = 0; run < count; ++run) {
-      const Rle8Run& item = p.runs[first + run];
-      if (item.value < plane_literal) {
-        SvSetRangeRaw(plane_less.data(), item.start, item.start + item.length);
-      } else if (item.value == plane_literal) {
-        SvSetRangeRaw(plane_equal.data(), item.start, item.start + item.length);
-      }
-    }
-    for (size_t word = 0; word < words; ++word) {
-      const uint64_t prior_equal = equal[word];
-      less[word] |= prior_equal & plane_less[word];
-      equal[word] = prior_equal & plane_equal[word];
-    }
-  }
-
-  std::fill_n(out_bits, words, 0ULL);
-  for (size_t word = 0; word < words; ++word) {
-    uint64_t result = 0;
-    switch (op) {
-      case PaxChunk::CompareOp::kEq:
-        result = equal[word];
-        break;
-      case PaxChunk::CompareOp::kLe:
-        result = less[word] | equal[word];
-        break;
-      case PaxChunk::CompareOp::kLt:
-        result = less[word];
-        break;
-      case PaxChunk::CompareOp::kGe:
-        result = valid[word] & ~less[word];
-        break;
-      case PaxChunk::CompareOp::kGt:
-        result = valid[word] & ~(less[word] | equal[word]);
-        break;
-      default:
-        return false;
-    }
-    out_bits[word] = result;
-  }
-
-  if (null_bmp != nullptr) {
-    const size_t bytes = (static_cast<size_t>(p.n) + 7U) / 8U;
-    for (size_t byte = 0; byte < bytes; ++byte) {
-      const auto shift = static_cast<unsigned>(8U * (byte & 7U));
-      out_bits[byte >> 3U] &=
-          ~(static_cast<uint64_t>(Rle8ReverseByte(null_bmp[byte])) << shift);
-    }
-  }
-  return true;
-}
-
-bool Rle8SumMaskWide(const Rle8Region& p, const uint64_t* bits,
-                     platform::Int128* sum_out) {
-  if (bits == nullptr || sum_out == nullptr) {
-    return false;
-  }
-  platform::Int128 ordered_sum = 0;
-  const uint64_t count = Rle8MaskRange(bits, 0, p.n);
-  for (uint32_t plane = 0; plane < 8; ++plane) {
-    const uint32_t first = p.plane_offsets[plane];
-    const uint32_t runs = p.plane_runs[plane];
-    for (uint32_t run = 0; run < runs; ++run) {
-      const Rle8Run& item = p.runs[first + run];
-      const uint64_t selected =
-          Rle8MaskRange(bits, item.start, item.start + item.length);
-      if (selected == 0) {
-        continue;
-      }
-      ordered_sum += static_cast<platform::Int128>(selected) *
-                     (static_cast<uint64_t>(item.value) << (56U - 8U * plane));
-    }
-  }
-  ordered_sum -= static_cast<platform::Int128>(count) << 63;
-  *sum_out = ordered_sum;
-  return true;
-}
-
-bool Rle8SumMask(const Rle8Region& p, const uint64_t* bits, int64_t* sum_out) {
-  if (sum_out == nullptr) {
-    return false;
-  }
-  platform::Int128 wide = 0;
-  if (!Rle8SumMaskWide(p, bits, &wide)) {
-    return false;
-  }
-  *sum_out = static_cast<int64_t>(wide);
-  return true;
-}
-
 namespace {
-
-bool Rle8CompareMask(const char* region, uint32_t n, uint32_t param,
-                     const char* region_end, PaxChunk::CompareOp op,
-                     int64_t literal, const uint8_t* null_bmp,
-                     uint64_t* out_bits) {
-  Rle8Region parsed;
-  if (!ParseRle8Region(region, n, param, region_end, &parsed)) {
-    return false;
-  }
-  return Rle8FillPredicateMask(parsed, op, literal, null_bmp, out_bits);
-}
 
 bool RleDeltaCompareMask(const char* region, uint32_t n, uint32_t param,
                          const char* region_end, PaxChunk::CompareOp op,
@@ -6425,37 +5375,6 @@ bool RleDeltaCompareMask(const char* region, uint32_t n, uint32_t param,
 }
 
 }  // namespace
-
-bool Rle8SelectedSum(const char* region, uint32_t n, uint32_t param,
-                     const char* region_end, const uint8_t* null_bmp,
-                     const uint64_t* selected, platform::Int128* sum_out) {
-  Rle8Region parsed;
-  if (!ParseRle8Region(region, n, param, region_end, &parsed)) {
-    return false;
-  }
-  const size_t words = (static_cast<size_t>(n) + 63U) / 64U;
-  const size_t bytes = (static_cast<size_t>(n) + 7U) / 8U;
-  std::array<uint64_t, PaxChunk::kRowGroupSize / 64U> active{};
-  for (size_t word = 0; word < words; ++word) {
-    const auto start = static_cast<uint32_t>(word * 64U);
-    const uint32_t rows = std::min<uint32_t>(64U, n - start);
-    uint64_t bits = rows == 64U ? ~0ULL : (1ULL << rows) - 1ULL;
-    if (selected != nullptr) {
-      bits &= selected[word];
-    }
-    if (null_bmp != nullptr) {
-      const size_t first_byte = word * 8U;
-      for (size_t byte = first_byte; byte < std::min(bytes, first_byte + 8U);
-           ++byte) {
-        const auto shift = static_cast<unsigned>(8U * (byte & 7U));
-        bits &=
-            ~(static_cast<uint64_t>(Rle8ReverseByte(null_bmp[byte])) << shift);
-      }
-    }
-    active[word] = bits;
-  }
-  return Rle8SumMaskWide(parsed, active.data(), sum_out);
-}
 
 bool RleDeltaSelectedSum(const char* region, uint32_t n, uint32_t param,
                          const char* region_end, const uint8_t* null_bmp,
@@ -6504,8 +5423,7 @@ bool RleDeltaSelectedSum(const char* region, uint32_t n, uint32_t param,
       for (size_t byte = first_byte; byte < std::min(bytes, first_byte + 8U);
            ++byte) {
         const auto shift = static_cast<unsigned>(8U * (byte & 7U));
-        bits &=
-            ~(static_cast<uint64_t>(Rle8ReverseByte(null_bmp[byte])) << shift);
+        bits &= ~(static_cast<uint64_t>(ReverseByte(null_bmp[byte])) << shift);
       }
     }
     active[word] = bits;
@@ -6514,7 +5432,7 @@ bool RleDeltaSelectedSum(const char* region, uint32_t n, uint32_t param,
   for (uint32_t run = 0; run < parsed.run_count; ++run) {
     const RleDeltaRun& item = parsed.runs[run];
     const uint64_t selected_count =
-        Rle8MaskRange(active.data(), item.start, item.start + item.length);
+        SelectionMaskRange(active.data(), item.start, item.start + item.length);
     if (selected_count != 0) {
       sum += static_cast<platform::Int128>(item.value) * selected_count;
     }
@@ -6544,21 +5462,28 @@ bool TryFastPredicateMask(const PaxChunk& chunk, const Predicate& p, uint32_t g,
   if (region == nullptr) {
     return false;
   }
-#ifdef __AVX2__
+#if defined(__AVX2__) || (defined(__ARM_NEON) && defined(__aarch64__))
   if (s == Scheme::kPlain) {
     const char* reg_end = RegionEndAt(f, g, p.col, chunk.Data());
     if (reg_end != nullptr && reg_end >= region &&
         static_cast<size_t>(reg_end - region) >=
             static_cast<size_t>(rc) * sizeof(int64_t)) {
+#ifdef __AVX2__
       if (PlainPredicateMask::FillPlainPredicateMaskAvx2(region, rc, p.op,
                                                          p.lit, out)) {
         return true;
       }
+#else
+      if (PlainPredicateMask::FillPlainPredicateMaskNeon(region, rc, p.op,
+                                                         p.lit, out)) {
+        return true;
+      }
+#endif
     }
   }
 #endif
   if (s == Scheme::kConst) {
-    // Unlike the kRle/kDict/kByteSlice paths there is no later extent check
+    // Unlike the kRle/kDict paths there is no later extent check
     // here: bound the 8-byte constant read directly.
     const char* reg_end = RegionEndAt(f, g, p.col, chunk.Data());
     if (reg_end == nullptr || region + 8 > reg_end) {
@@ -6592,9 +5517,8 @@ bool TryFastPredicateMask(const PaxChunk& chunk, const Predicate& p, uint32_t g,
     for (; row + 64U <= rc; row += 64U) {
       uint64_t word = 0;
       for (uint32_t byte = 0; byte < 8U; ++byte) {
-        word |=
-            static_cast<uint64_t>(Rle8ReverseByte(bitmap[(row >> 3U) + byte]))
-            << (byte * 8U);
+        word |= static_cast<uint64_t>(ReverseByte(bitmap[(row >> 3U) + byte]))
+                << (byte * 8U);
       }
       out[row >> 6U] |= true_passes ? word : ~word;
     }
@@ -6603,75 +5527,11 @@ bool TryFastPredicateMask(const PaxChunk& chunk, const Predicate& p, uint32_t g,
       const uint32_t bytes = (remaining + 7U) / 8U;
       uint64_t word = 0;
       for (uint32_t byte = 0; byte < bytes; ++byte) {
-        word |=
-            static_cast<uint64_t>(Rle8ReverseByte(bitmap[(row >> 3U) + byte]))
-            << (byte * 8U);
+        word |= static_cast<uint64_t>(ReverseByte(bitmap[(row >> 3U) + byte]))
+                << (byte * 8U);
       }
       const uint64_t valid = (1ULL << remaining) - 1ULL;
       out[row >> 6U] |= (true_passes ? word : ~word) & valid;
-    }
-    return true;
-  }
-  if (s == Scheme::kWah) {
-    // WAH IS the selection bitmap in run form: literal words are 63 mask
-    // bits each (one bit-reverse + shift), fills are range sets. No value
-    // decode, no per-row pass table.
-    const char* reg_end = RegionEndAt(f, g, p.col, chunk.Data());
-    const uint32_t words = f.params[off_idx];
-    if (words == 0 || reg_end == nullptr || reg_end < region ||
-        static_cast<size_t>(reg_end - region) <
-            16U + (static_cast<size_t>(words) * 8U)) {
-      return false;
-    }
-    const auto tv = static_cast<int64_t>(ReadBE64(region));
-    const auto fv = static_cast<int64_t>(ReadBE64(region + 8));
-    const bool true_passes = ScanMatch(tv, p.op, p.lit);
-    const bool false_passes = ScanMatch(fv, p.op, p.lit);
-    if (true_passes == false_passes) {
-      if (true_passes) {
-        SvSetRangeRaw(out, 0, rc);
-      }
-      return true;
-    }
-    uint32_t row = 0;
-    const char* wp = region + 16;
-    for (uint32_t k = 0; k < words && row < rc; ++k, wp += 8) {
-      const uint64_t w = ReadBE64(wp);
-      if ((w >> 63) == 0) {  // literal span: 63 mask bits, MSB-first
-        const uint64_t le = WahLiteralBitsLE(wp);
-        const uint32_t span = (rc - row < 63U) ? (rc - row) : 63U;
-        const uint64_t spanmask = span == 64U ? ~0ULL : ((1ULL << span) - 1ULL);
-        const uint64_t m = true_passes ? (le & spanmask) : (~le & spanmask);
-        const uint32_t widx = row >> 6U;
-        const uint32_t bit_off = row & 63U;
-        out[widx] |= m << bit_off;
-        if (bit_off + span > 64U) {
-          out[widx + 1] |= m >> (64 - bit_off);
-        }
-        row += span;
-      } else {  // fill span
-        const uint64_t len = w & kWahLenMask;
-        if (len == 0 || len > UINT64_MAX / kWahSpan) {
-          return false;
-        }
-        uint64_t rows = len * kWahSpan;
-        if (rows > static_cast<uint64_t>(rc - row)) {
-          rows = rc - row;
-        }
-        // The fill carries the "true" (max) value when its bit is set,
-        // the "false" value otherwise; exactly one of them passes here.
-        const bool fill_passes =
-            ((w >> 62) & 1ULL) != 0 ? true_passes : false_passes;
-        if (fill_passes) {
-          SvSetRangeRaw(out, row, row + static_cast<uint32_t>(rows));
-        }
-        row += static_cast<uint32_t>(rows);
-      }
-    }
-    // Uncovered tail rows decode as raw 0 (the documented zero-participation
-    // semantics); mask them the same way the kRle arm does.
-    if (row < rc && ScanMatch(static_cast<int64_t>(0), p.op, p.lit)) {
-      SvSetRangeRaw(out, row, rc);
     }
     return true;
   }
@@ -6752,65 +5612,11 @@ bool TryFastPredicateMask(const PaxChunk& chunk, const Predicate& p, uint32_t g,
     }
     return true;
   }
-  if (s == Scheme::kRle8) {
-    const char* reg_end = RegionEndAt(f, g, p.col, chunk.Data());
-    return Rle8CompareMask(region, rc, f.params[off_idx], reg_end,
-                           static_cast<PaxChunk::CompareOp>(p.op), p.lit,
-                           nullptr, out);
-  }
   if (s == Scheme::kRleDelta) {
     const char* reg_end = RegionEndAt(f, g, p.col, chunk.Data());
     return RleDeltaCompareMask(region, rc, f.params[off_idx], reg_end,
                                static_cast<PaxChunk::CompareOp>(p.op), p.lit,
                                out);
-  }
-  if (s == Scheme::kSimple8b) {
-    // Word-adaptive folding: each word's selector fixes its value range, so
-    // words that cannot match are skipped untouched, zero-width words
-    // (240/120 copies of the base) become one range set, and only words that
-    // straddle the literal decode value-by-value.
-    const char* reg_end = RegionEndAt(f, g, p.col, chunk.Data());
-    const uint32_t words = f.params[off_idx];
-    if (words == 0 || reg_end == nullptr || reg_end < region ||
-        static_cast<size_t>(reg_end - region) <
-            8U + (static_cast<size_t>(words) * 8U)) {
-      return false;
-    }
-    const uint64_t base_u = ReadBE64(region);
-    uint32_t row = 0;
-    const char* wp = region + 8;
-    for (uint32_t k = 0; k < words && row < rc; ++k, wp += 8) {
-      const uint64_t word = ReadBE64(wp);
-      const auto sel = static_cast<uint32_t>(word >> 60);
-      const uint32_t cnt = kSimple8bSelCount[sel];
-      const uint32_t bits = kSimple8bSelBits[sel];
-      const uint32_t avail = rc - row;
-      const uint32_t take = cnt < avail ? cnt : avail;
-      switch (Simple8bWordVerdict(bits, base_u, p.lit, p.op)) {
-        case Simple8bVerdict::kNone:
-          break;
-        case Simple8bVerdict::kAll:
-          SvSetRangeRaw(out, row, row + take);
-          break;
-        default: {
-          const uint64_t mask = bits == 0 ? 0 : ((UINT64_C(1) << bits) - 1);
-          for (uint32_t j = 0; j < take; ++j) {
-            const uint64_t off = (word >> (bits * (cnt - 1 - j))) & mask;
-            if (Simple8bPasses(static_cast<int64_t>(base_u + off), p.op,
-                               p.lit)) {
-              out[(row + j) >> 6] |= UINT64_C(1) << ((row + j) & 63);
-            }
-          }
-          break;
-        }
-      }
-      row += take;
-    }
-    // Truncated-region tail decodes as raw 0 (zero-participation semantics).
-    if (row < rc && Simple8bPasses(static_cast<int64_t>(0), p.op, p.lit)) {
-      SvSetRangeRaw(out, row, rc);
-    }
-    return true;
   }
   if (s == Scheme::kBp128) {
     const char* reg_end = RegionEndAt(f, g, p.col, chunk.Data());
@@ -6953,16 +5759,6 @@ bool TryFastPredicateMask(const PaxChunk& chunk, const Predicate& p, uint32_t g,
         }
       }
     }
-    return true;
-  }
-  if (s == Scheme::kQpp) {
-    const char* reg_end = RegionEndAt(f, g, p.col, chunk.Data());
-    QppRegion parsed;
-    if (reg_end == nullptr ||
-        !ParseQppRegion(region, rc, f.params[off_idx], reg_end, &parsed)) {
-      return false;
-    }
-    QppFillRangeMask(parsed, p.op, p.lit, out);
     return true;
   }
   if (s == Scheme::kRleDict) {
@@ -7155,78 +5951,6 @@ bool TryFastPredicateMask(const PaxChunk& chunk, const Predicate& p, uint32_t g,
         if (ok) {
           out[i >> 6] |= (1ULL << (i & 63));
         }
-      }
-    }
-    return true;
-  }
-  if (s == Scheme::kByteSlice) {
-    // BSI slice-parallel mask over the raw region (nulls arrive as raw 0,
-    // exactly what the generic decode path compares, so no null skipping).
-    const char* reg_end = RegionEndAt(f, g, p.col, chunk.Data());
-    if (reg_end == nullptr || region >= reg_end) {
-      return false;
-    }
-    const auto w = static_cast<uint8_t>(region[0]);
-    const size_t stride = (static_cast<size_t>(rc) + 7) / 8;
-    if (w == 0 || w > 64 || w != static_cast<uint8_t>(f.params[off_idx]) ||
-        reg_end - region <
-            static_cast<ptrdiff_t>(1 + (static_cast<size_t>(w) * stride))) {
-      return false;
-    }
-    PaxChunk::ByteSliceCompareMask(region, rc,
-                                   static_cast<PaxChunk::CompareOp>(p.op),
-                                   p.lit, nullptr, out);
-    return true;
-  }
-  if (s == Scheme::kPBitS && rc <= 1024) {
-    const char* reg_end = RegionEndAt(f, g, p.col, chunk.Data());
-    PBitSRegion parsed;
-    if (reg_end == nullptr ||
-        !ParsePBitSRegion(region, rc, f.params[off_idx], reg_end, &parsed)) {
-      return false;
-    }
-    std::array<uint64_t, 16> bits = {0};
-    PaxChunk::PBitSCompareMask(region, f.params[off_idx], rc, reg_end,
-                               static_cast<PaxChunk::CompareOp>(p.op), p.lit,
-                               nullptr, bits.data());
-    for (uint32_t i = 0; i < rc; ++i) {
-      if (((bits[i >> 6] >> (i & 63U)) & 1ULL) != 0) {
-        out[i >> 6] |= 1ULL << (i & 63U);
-      }
-    }
-    return true;
-  }
-  if (s == Scheme::kWaveletR) {
-#ifdef __AVX2__
-    alignas(64) std::array<int64_t, PaxChunk::kRowGroupSize> stack_values{};
-    std::vector<int64_t> heap_values;
-    int64_t* values = stack_values.data();
-    if (rc > PaxChunk::kRowGroupSize) {
-      heap_values.resize(rc);
-      values = heap_values.data();
-    }
-    if (!TryDecodeInt64ColumnRg(chunk, p.col, g, values)) {
-      return false;
-    }
-    if (FillPredicateMaskAvx2(values, rc, p.op, p.lit, out)) {
-      return true;
-    }
-#endif
-    const char* reg_end = RegionEndAt(f, g, p.col, chunk.Data());
-    WaveletRRegion parsed;
-    if (!ParseWaveletRRegion(region, rc, f.params[off_idx], reg_end, &parsed)) {
-      return false;
-    }
-    uint64_t low = 0;
-    uint64_t high = 0;
-    if (!WaveletRNormalizedRange(parsed, static_cast<PaxChunk::CompareOp>(p.op),
-                                 p.lit, &low, &high)) {
-      return false;
-    }
-    for (uint32_t i = 0; i < rc; ++i) {
-      const uint64_t value = WaveletRValueAt(parsed, i);
-      if (value >= low && value <= high) {
-        out[i >> 6] |= 1ULL << (i & 63U);
       }
     }
     return true;
@@ -7506,152 +6230,6 @@ bool TryFastPredicateMask(const PaxChunk& chunk, const Predicate& p, uint32_t g,
       }
       if (ok != 0) {
         out[i >> 6] |= 1ULL << (i & 63);
-      }
-    }
-    return true;
-  }
-  if (s == Scheme::kTileDict) {
-    // Per-tile bracket fold: the ascending tile dictionary maps the
-    // predicate to ONE code window; a wholly-inside tile is a single range
-    // set and a wholly-outside tile is skipped -- zero code reads for
-    // either. Only a window-straddling tile walks its codes (<= 6 bits per
-    // row of memory traffic, no value decode anywhere).
-    const char* reg_end = RegionEndAt(f, g, p.col, chunk.Data());
-    if (reg_end == nullptr || reg_end <= region || f.params[off_idx] != 0) {
-      return false;
-    }
-    TileDictCursor c;
-    if (!TileDictFirst(region, rc, reg_end, &c)) {
-      return false;
-    }
-    for (;;) {
-      uint64_t lo = 0;
-      uint64_t span = 0;
-      bool clamp_pass = false;
-      TileDictWindowForValue(c, static_cast<PaxChunk::CompareOp>(p.op), p.lit,
-                             &lo, &span, &clamp_pass);
-      if (span == 0 && !clamp_pass) {
-        // Wholly outside: the bracket skips the tile's codes entirely.
-      } else if (lo == 0 && span == c.d) {
-        SvSetRangeRaw(out, c.tile_start, c.tile_start + c.rows);
-      } else {
-        for (uint32_t j = 0; j < c.rows; ++j) {
-          const uint64_t code =
-              c.w == 0 ? 0
-                       : UnpackBitAt(c.codes,
-                                     static_cast<uint64_t>(j) *
-                                         static_cast<uint64_t>(c.w),
-                                     c.w);
-          const bool hit = code < c.d ? (code - lo < span) : clamp_pass;
-          if (hit) {
-            const uint32_t row = c.tile_start + j;
-            out[row >> 6] |= UINT64_C(1) << (row & 63);
-          }
-        }
-      }
-      if (!TileDictNext(&c)) {
-        break;
-      }
-    }
-    return true;
-  }
-  if (s == Scheme::kSortDict) {
-    // Sorted-window fold: the predicate becomes ONE [lo, hi) window over the
-    // sorted view by bracket bisect + a <= 63-gap walk. A window that MISSES
-    // or COVERS the whole region answers in O(log nb) with zero row reads --
-    // the group is pruned (or accepted) without touching a value. A PARTIAL
-    // window declines: the mask would cost one rank extraction per row
-    // (measured ~500us per 64K rows in bench_sortdict), while the generic
-    // decode-and-compare path the caller falls back to runs the same
-    // predicate through the AVX2 kernels at ~40us -- materializing a worse
-    // mask here would throw that win away.
-    const char* reg_end = RegionEndAt(f, g, p.col, chunk.Data());
-    SortDictRegion parsed;
-    if (reg_end == nullptr ||
-        !ParseSortDictRegion(region, rc, f.params[off_idx], reg_end, &parsed)) {
-      return false;
-    }
-    uint32_t wlo = 0;
-    uint32_t whi = 0;
-    if (!SortDictPredicateWindow(parsed, static_cast<PaxChunk::CompareOp>(p.op),
-                                 p.lit, &wlo, &whi)) {
-      return false;
-    }
-    if (wlo >= whi) {
-      return true;  // empty window: nothing selected
-    }
-    if (wlo == 0 && whi >= rc) {
-      SvSetRangeRaw(out, 0, rc);
-      return true;
-    }
-    return false;  // partial window: the generic decode path is faster
-  }
-  if (s == Scheme::kPostings) {
-    // Selective-posting materialization: the predicate passes a contiguous
-    // list window (EQ is one bisect, the ordered ops a prefix/suffix), the
-    // count table prices it in closed form, and only when it is SELECTIVE
-    // does the kernel walk the passing lists' Rice codes to set bits. Two
-    // declines keep it honest: a dense match (more than rc/8 rows -- past
-    // that the caller's AVX2 decode kernels are faster than a Rice walk,
-    // the measured kSortDict decline) and a window that touches nothing
-    // (returns true with no bits set -- the caller's popcount answers 0
-    // without a decode).
-    const char* reg_end = RegionEndAt(f, g, p.col, chunk.Data());
-    PostingsRegion parsed;
-    if (reg_end == nullptr ||
-        !ParsePostingsRegion(region, rc, f.params[off_idx], reg_end, &parsed)) {
-      return false;
-    }
-    uint32_t lo = 0;
-    uint32_t hi = parsed.d;
-    switch (p.op) {
-      case ScanOp::kEq:
-        lo = PostingsLowerBoundList(parsed, p.lit);
-        hi = PostingsUpperBoundList(parsed, p.lit);
-        break;
-      case ScanOp::kLe:
-        hi = PostingsUpperBoundList(parsed, p.lit);
-        break;
-      case ScanOp::kLt:
-        hi = PostingsLowerBoundList(parsed, p.lit);
-        break;
-      case ScanOp::kGe:
-        lo = PostingsLowerBoundList(parsed, p.lit);
-        break;
-      case ScanOp::kGt:
-        lo = PostingsUpperBoundList(parsed, p.lit);
-        break;
-    }
-    uint64_t matched = 0;
-    for (uint32_t c = lo; c < hi; ++c) {
-      matched += PostingsCountAt(parsed, c);
-    }
-    if (matched == 0) {
-      return true;  // nothing selected, zero decode
-    }
-    if (std::cmp_greater(matched, rc / 8)) {
-      return false;  // dense: the AVX2 decode wins
-    }
-    // Jump straight to the first passing list's sub-stream (the bitoffs
-    // table + byte-aligned sub-streams): only the passing lists' Rice codes
-    // are decoded, so the walk is O(matched), not O(rows).
-    PostingsBitCursor cur;
-    for (uint32_t c = lo; c < hi; ++c) {
-      const uint32_t cnt = PostingsCountAt(parsed, c);
-      uint32_t row = PostingsFirstAt(parsed, c);
-      out[row >> 6] |= UINT64_C(1) << (row & 63);
-      if (cnt == 1) {
-        continue;
-      }
-      cur.Init(parsed.stream + (PostingsBitOffAt(parsed, c) / 8),
-               parsed.region_end);
-      for (uint32_t i = 1; i < cnt; ++i) {
-        uint32_t next = 0;
-        if (!PostingsNextRow(parsed, &cur, c, row, &next)) {
-          return false;
-        }
-        row = next;
-        out[row >> 6] |= UINT64_C(1) << (row & 63);
       }
     }
     return true;
@@ -8212,327 +6790,6 @@ bool TryFastPredicateMask(const PaxChunk& chunk, const Predicate& p, uint32_t g,
     }
     return true;
   }
-  if (s == Scheme::kInterp) {
-    // Bracket pruning + boundary-block tree walks: blocks whose checkpoint
-    // bracket misses the predicate window contribute nothing (their mask
-    // bits stay clear), fully-inside brackets are ONE SvSetRange, and only
-    // boundary blocks read their bitstream. Mirrors InterpRegionCountSum's
-    // block-level zone map at mask granularity.
-    const char* reg_end = RegionEndAt(f, g, p.col, chunk.Data());
-    InterpRegion parsed;
-    if (reg_end == nullptr ||
-        !ParseInterpRegion(region, rc, f.params[off_idx], reg_end, &parsed)) {
-      return false;
-    }
-    platform::Int128 plo = 0, phi = 0;
-    if (!InterpWindowForValue(static_cast<PaxChunk::CompareOp>(p.op), p.lit,
-                              &plo, &phi)) {
-      return false;
-    }
-    for (uint32_t b = 0; b < parsed.ncp; ++b) {
-      const char* ck = parsed.ckpts + (static_cast<size_t>(b) * 16);
-      // SIGNED bracket domain (see ParseInterpRegion).
-      const auto first =
-          static_cast<platform::Int128>(static_cast<int64_t>(ReadBE64(ck)));
-      const auto last =
-          static_cast<platform::Int128>(static_cast<int64_t>(ReadBE64(ck + 8)));
-      if (last < plo || first > phi) {
-        continue;  // no row in this block passes
-      }
-      const uint32_t bs = b * kInterpBlockRows;
-      const uint32_t bt = std::min<uint32_t>(rc, (b + 1) * kInterpBlockRows);
-      if (first >= plo && last <= phi) {
-        SvSetRangeRaw(out, bs, bt);
-        continue;
-      }
-      uint64_t ignored = 0;
-      InterpEvalBlock(parsed, b, plo, phi, out, false, &ignored, nullptr);
-    }
-    return true;
-  }
-  if (s == Scheme::kDeltaPfor) {
-    const char* reg_end = RegionEndAt(f, g, p.col, chunk.Data());
-    DeltaPForRegion parsed;
-    if (reg_end == nullptr ||
-        !ParseDeltaPForRegion(region, rc, f.params[off_idx], reg_end,
-                              &parsed)) {
-      return false;
-    }
-    platform::Int128 low_value = 0;
-    platform::Int128 high_value = 0;
-    if (!InterpWindowForValue(static_cast<PaxChunk::CompareOp>(p.op), p.lit,
-                              &low_value, &high_value)) {
-      return false;
-    }
-    for (uint32_t block = 0; block < parsed.blocks; ++block) {
-      const char* bracket = parsed.brackets + (static_cast<size_t>(block) *
-                                               kDeltaPForBracketBytes);
-      const auto first = static_cast<int64_t>(ReadBE64(bracket));
-      const auto last = static_cast<int64_t>(ReadBE64(bracket + 8));
-      if (static_cast<platform::Int128>(last) < low_value ||
-          static_cast<platform::Int128>(first) > high_value) {
-        continue;
-      }
-      const uint32_t start = block * kDeltaPForBlockRows;
-      const uint32_t rows =
-          std::min<uint32_t>(kDeltaPForBlockRows, parsed.n - start);
-      if (static_cast<platform::Int128>(first) >= low_value &&
-          static_cast<platform::Int128>(last) <= high_value) {
-        SvSetRangeRaw(out, start, start + rows);
-        continue;
-      }
-      std::array<int64_t, kDeltaPForBlockRows> decoded{};
-      DecodeDeltaPForBlock(parsed, block, decoded.data());
-      for (uint32_t i = 0; i < rows; ++i) {
-        const platform::Int128 value = decoded[i];
-        if (value >= low_value && value <= high_value) {
-          const uint32_t row = start + i;
-          out[row >> 6] |= 1ULL << (row & 63U);
-        }
-      }
-    }
-    return true;
-  }
-  if (s == Scheme::kSfor) {
-    // SFOR is the double-column analog of the kInterp/kDeltaPfor brackets,
-    // one level stronger: the group directory partitions the column into
-    // DISJOINT ASCENDING value ranges [msb<<s, (msb<<s) | (2^s-1)] AND the
-    // values ascend INSIDE each group (lsbits are ascending under a shared
-    // prefix), so a predicate window folds to whole-group range sets plus
-    // two in-group bisects per boundary group -- the answer is O(ng + log
-    // rows) unpacks, no value array and not even a boundary scan. Values are
-    // raw bitcast bits (the encoder gates the column non-negative, so raw
-    // order is value order and the generic int64 fallback agrees bit for
-    // bit).
-    const char* reg_end = RegionEndAt(f, g, p.col, chunk.Data());
-    SforRegion parsed;
-    if (reg_end == nullptr ||
-        !ParseSforRegion(region, rc, f.params[off_idx], reg_end, &parsed)) {
-      return false;
-    }
-    platform::Int128 plo = 0, phi = 0;
-    if (!InterpWindowForValue(static_cast<PaxChunk::CompareOp>(p.op), p.lit,
-                              &plo, &phi)) {
-      return false;
-    }
-    // The brackets are disjoint and ascending. Let A = the first group with
-    // glo >= plo and B = the first group with ghi > phi (two directory
-    // bisects). Groups [A, B) are wholly inside the window and collapse into
-    // ONE SvSetRange; group A-1 straddles plo from below and group B
-    // straddles phi, and because the values ALSO ascend inside a group, each
-    // resolves into one contiguous run by an in-group bisect. Net cost:
-    // O(log ng + log rows) unpacks -- no value array, no scan.
-    auto bracket = [&](uint32_t gr, platform::Int128* lo128,
-                       platform::Int128* hi128) {
-      const platform::Int128 base =
-          static_cast<platform::Int128>(SforMsb(parsed, gr)) << parsed.s;
-      *lo128 = base;
-      *hi128 = base | ((platform::Int128(1) << parsed.s) - 1);
-    };
-    uint32_t alo = 0, ahi = parsed.ng;
-    while (alo < ahi) {
-      const uint32_t mid = alo + ((ahi - alo) / 2);
-      platform::Int128 glo = 0, ghi = 0;
-      bracket(mid, &glo, &ghi);
-      if (glo < plo) {
-        alo = mid + 1;
-      } else {
-        ahi = mid;
-      }
-    }
-    const uint32_t g_first_inside = alo;  // first group with glo >= plo
-    uint32_t blo2 = 0, bhi2 = parsed.ng;
-    while (blo2 < bhi2) {
-      const uint32_t mid = blo2 + ((bhi2 - blo2) / 2);
-      platform::Int128 glo = 0, ghi = 0;
-      bracket(mid, &glo, &ghi);
-      if (ghi <= phi) {
-        blo2 = mid + 1;
-      } else {
-        bhi2 = mid;
-      }
-    }
-    const uint32_t g_end_inside = blo2;  // first group with ghi > phi
-    // The brackets are disjoint, so exactly three shapes exist: A == B
-    // (the window falls in a GAP between brackets or outside the column
-    // entirely -- nothing passes), A == B + 1 (ONE group's bracket
-    // straddles both window edges), and A < B (wholly-inside groups
-    // [A, B) plus one straddling group on each side, when present).
-    if (g_first_inside == g_end_inside + 1) {
-      const uint32_t gr = g_end_inside;  // < ng by construction
-      const uint64_t boff = SforGroupOffset(parsed, gr);
-      const uint32_t first = SforGroupLowerBound(parsed, gr, boff, plo);
-      const uint32_t last = SforGroupLowerBound(parsed, gr, boff, phi + 1);
-      if (last > first) {
-        const uint32_t rs = SforRowStart(parsed, gr);
-        SvSetRangeRaw(out, rs + first, rs + last);
-      }
-      return true;
-    }
-    if (g_first_inside > g_end_inside) {
-      return true;  // A > B + 1 is impossible; == B means a gap
-    }
-    if (g_first_inside > 0) {
-      // Lower boundary group: its tail is fully inside (its bracket ends at
-      // or below group g_first_inside's start <= phi); only the head needs
-      // the window's lower edge.
-      const uint32_t gr = g_first_inside - 1;
-      const uint64_t boff = SforGroupOffset(parsed, gr);
-      const uint32_t first = SforGroupLowerBound(parsed, gr, boff, plo);
-      const uint32_t rs = SforRowStart(parsed, gr);
-      const uint32_t rows = SforGroupRows(parsed, gr);
-      if (first < rows) {
-        SvSetRangeRaw(out, rs + first, rs + rows);
-      }
-    }
-    if (g_end_inside > g_first_inside) {
-      // Every group in [g_first_inside, g_end_inside) is whole-inside: one
-      // contiguous row run. g_end_inside == ng means even the last group's
-      // bracket ends at or below phi, so the run ends at the row count --
-      // there is no directory entry ng to read.
-      const uint32_t interior_end = g_end_inside == parsed.ng
-                                        ? parsed.n
-                                        : SforRowStart(parsed, g_end_inside);
-      SvSetRangeRaw(out, SforRowStart(parsed, g_first_inside), interior_end);
-    }
-    if (g_end_inside < parsed.ng) {
-      // Upper boundary group: from its head (wholly inside: glo >= plo) to
-      // its last passing row.
-      const uint32_t gr = g_end_inside;
-      const uint64_t boff = SforGroupOffset(parsed, gr);
-      const uint32_t last = SforGroupLowerBound(parsed, gr, boff, phi + 1);
-      if (last > 0) {
-        const uint32_t rs = SforRowStart(parsed, gr);
-        SvSetRangeRaw(out, rs, rs + last);
-      }
-    }
-    return true;
-  }
-  if (s == Scheme::kExpFor) {
-    // EXPFOR is the general-double analogue of the kSfor brackets: each RUN
-    // of same-band rows carries a bracket [(gkey<<52)|base, base + 2^w) that
-    // is a ZONE MAP in value space -- independent of row order (no monotone
-    // gate, the generalization kSfor's gate forbids). The directory is in
-    // ROW ORDER and brackets of runs sharing a band OVERLAP, so the fold
-    // scans it linearly: a run wholly outside the window costs zero reads,
-    // one wholly inside collapses to a single SvSetRange, and only a
-    // straddling run walks its rows -- at w bits per row instead of 8B
-    // values. The literal rides the int64 machinery as raw bitcast bits
-    // compared SIGNED, so the window maps to <= 2 key intervals (one per
-    // sign side of zero) and every comparison happens in the key domain,
-    // which is order-isomorphic to the doubles -- bit-for-bit agreement with
-    // the generic path.
-    const char* reg_end = RegionEndAt(f, g, p.col, chunk.Data());
-    ExpForRegion parsed;
-    if (reg_end == nullptr ||
-        !ParseExpForRegion(region, rc, f.params[off_idx], reg_end, &parsed)) {
-      return false;
-    }
-    platform::Int128 plo = 0, phi = 0;
-    if (!InterpWindowForValue(static_cast<PaxChunk::CompareOp>(p.op), p.lit,
-                              &plo, &phi)) {
-      return false;
-    }
-    // Clamp the signed raw-bit window to [INT64_MIN, INT64_MAX] and bail out
-    // on empty intervals (e.g. `x > INT64_MAX` yields plo = 2^63 > phi).
-    // Without this guard, `(uint64_t)2^63 ^ 0x8000000000000000 == 0` would
-    // wrap into the full [0, UINT64_MAX] key range and match every row.
-    plo = std::max(plo, static_cast<platform::Int128>(INT64_MIN));
-    phi = std::min(phi, static_cast<platform::Int128>(INT64_MAX));
-    if (plo > phi) {
-      return true;
-    }
-    auto fold = [&](uint64_t klo, uint64_t khi) {
-      // One linear pass with the payload offset ACCUMULATED: calling
-      // ExpForGroupOffset per straddling run would rewalk the directory
-      // every time -- O(ng^2) across a fold (the signed-osc bench caught
-      // this at 8x decode cost before the accumulator).
-      uint64_t boff = 0;
-      for (uint32_t gr = 0; gr < parsed.ng; ++gr) {
-        const uint64_t head =
-            (ExpForGKey(parsed, gr) << 52) | ExpForBase(parsed, gr);
-        const uint32_t rs = ExpForRowStart(parsed, gr);
-        const uint32_t rows = ExpForGroupRows(parsed, gr);
-        // The base is an arbitrary mantissa, NOT aligned to w bits (kSfor's
-        // msb<<s is), so the loose upper bracket is base + 2^w - 1 by
-        // ADDITION; base | mask would round the bound DOWN past rows the
-        // run really holds.
-        const uint64_t w = ExpForWidth(parsed, gr);
-        const uint64_t bhi = head + (w == 0 ? 0 : ((UINT64_C(1) << w) - 1));
-        if (bhi >= klo && head <= khi) {
-          if (head >= klo && bhi <= khi) {
-            SvSetRangeRaw(out, rs, rs + rows);
-          } else {
-            for (uint32_t t = 0; t < rows; ++t) {
-              const uint64_t key = head + ExpForOffsetAt(parsed, gr, t, boff);
-              if (key >= klo && key <= khi) {
-                out[(rs + t) >> 6] |= 1ULL << ((rs + t) & 63U);
-              }
-            }
-          }
-        }
-        boff += (static_cast<uint64_t>(rows) * w + 7) / 8;
-      }
-    };
-    // Map the signed raw-bit window [plo, phi] to <= 2 key intervals.
-    // Negative bits (unsigned >= 2^63) REFLECT under the transform
-    // (key = ~bits); positive bits shift (key = bits ^ 2^63). A window
-    // touching only one side of zero yields one interval.
-    if (plo < 0) {
-      const platform::Int128 phi_neg = phi < -1 ? phi : -1;
-      fold(~static_cast<uint64_t>(phi_neg), ~static_cast<uint64_t>(plo));
-    }
-    if (phi >= 0) {
-      const platform::Int128 plo_pos = plo > 0 ? plo : 0;
-      fold(static_cast<uint64_t>(plo_pos) ^ UINT64_C(0x8000000000000000),
-           static_cast<uint64_t>(phi) ^ UINT64_C(0x8000000000000000));
-    }
-    return true;
-  }
-  if (s == Scheme::kRleX) {
-    // Run fold over inner-encoded streams: decode each inner region once,
-    // then one SvSetRange per run (the kRleDict shape generalized).
-    const char* reg_end = RegionEndAt(f, g, p.col, chunk.Data());
-    if (reg_end == nullptr || region + 18 > reg_end) {
-      return false;
-    }
-    const auto vs = static_cast<uint8_t>(region[0]);
-    const auto cs = static_cast<uint8_t>(region[1]);
-    const uint32_t runs = ReadBE32(region + 2);
-    const uint32_t vparam = ReadBE32(region + 6);
-    const uint32_t cparam = ReadBE32(region + 10);
-    const uint64_t vlen = ReadBE32(region + 14);
-    if (runs != f.params[off_idx] || runs == 0 || runs > rc ||
-        std::cmp_greater(vlen, reg_end - (region + 18)) || !InnerSchemeOk(vs) ||
-        !InnerSchemeOk(cs)) {
-      return false;
-    }
-    const char* vreg = region + 18;
-    const char* creg = vreg + vlen;
-    std::vector<int64_t> run_vals(runs, 0), run_lens(runs, 0);
-    if (!DecodeInnerI64All(vreg, vs, vparam, runs, creg, run_vals.data()) ||
-        !DecodeInnerI64All(creg, cs, cparam, runs, reg_end, run_lens.data())) {
-      return false;
-    }
-    uint64_t acc = 0;
-    for (uint32_t r2 = 0; r2 < runs && acc < rc; ++r2) {
-      if (run_lens[r2] < 0) {
-        return false;
-      }
-      const auto len = static_cast<uint64_t>(run_lens[r2]);
-      const uint32_t end =
-          (len >= rc - acc) ? rc : static_cast<uint32_t>(acc + len);
-      if (end > acc && ScanMatch(run_vals[r2], p.op, p.lit)) {
-        SvSetRangeRaw(out, static_cast<uint32_t>(acc), end);
-      }
-      acc = end;
-    }
-    // Tail rows past the run walk decode as raw 0 (same rule as kRle).
-    if (acc < rc && ScanMatch(static_cast<int64_t>(0), p.op, p.lit)) {
-      SvSetRangeRaw(out, static_cast<uint32_t>(acc), rc);
-    }
-    return true;
-  }
   if (s == Scheme::kDictX) {
     // Pass table over the flat dictionary + one inner decode of the code
     // stream -- the kDict arm's shape with a cascaded code region.
@@ -8764,6 +7021,15 @@ inline void FillWords(uint64_t* p, size_t n, uint64_t v) {
   for (; i < n; ++i) {
     p[i] = v;
   }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+  const uint64x2_t vv = vdupq_n_u64(v);
+  size_t i = 0;
+  for (; i + 2 <= n; i += 2) {
+    vst1q_u64(p + i, vv);
+  }
+  for (; i < n; ++i) {
+    p[i] = v;
+  }
 #else
   for (size_t i = 0; i < n; ++i) {
     p[i] = v;
@@ -8906,17 +7172,13 @@ PaxSelectionVector BuildSelectionVector(const PaxChunk& chunk,
           }
         }
         if (rc > 0) {
-#ifdef __AVX2__
-          if (!FillPredicateMaskAvx2(decoded, rc, p.op, p.lit, pm_p)) {
-#endif
+          if (!FillPredicateMaskSimd(decoded, rc, p.op, p.lit, pm_p)) {
             for (uint16_t i = 0; i < rc; ++i) {
               if (ScanMatch(decoded[i], p.op, p.lit)) {
                 pm_p[i >> 6] |= 1ULL << (i & 63);
               }
             }
-#ifdef __AVX2__
           }
-#endif
         }
       }
       uint64_t* dst = cm_p != nullptr ? cm_p : acc_p;
@@ -8956,8 +7218,7 @@ PaxSelectionVector BuildSelectionVector(const PaxChunk& chunk,
 StatusOr<AggResult> PaxChunk::ScanAggregate(const PaxChunk& chunk,
                                             const AggPlan& plan, bool parallel,
                                             int nthreads, uint32_t scan_sweeps,
-                                            const Schema* sc,
-                                            WorkloadTracker* workload) {
+                                            const Schema* sc) {
   // Same clamp as VectorizedScanColumn / ReduceColumn: 0 sweeps must not
   // short-circuit into an empty AggResult.
   scan_sweeps = std::max<uint32_t>(scan_sweeps, 1);
@@ -9005,16 +7266,6 @@ StatusOr<AggResult> PaxChunk::ScanAggregate(const PaxChunk& chunk,
         if (!i64(c)) {
           return AggResult{};
         }
-      }
-    }
-  }
-  if (workload != nullptr && sc != nullptr) {
-    for (const auto& p : plan.preds) {
-      workload->RecordFilter(*sc, p.col);
-    }
-    for (const auto& t : plan.terms) {
-      for (slot_t c : t.cols) {
-        workload->RecordAggregate(*sc, c);
       }
     }
   }
@@ -9318,9 +7569,10 @@ StatusOr<AggResult> PaxChunk::ScanAggregate(const PaxChunk& chunk,
   return total;
 }
 
-StatusOr<std::vector<GroupByEntry>> GroupBySumColumn(
-    const PaxChunk& chunk, slot_t group_col, slot_t sum_col, const Schema* sc,
-    WorkloadTracker* workload) {
+StatusOr<std::vector<GroupByEntry>> GroupBySumColumn(const PaxChunk& chunk,
+                                                     slot_t group_col,
+                                                     slot_t sum_col,
+                                                     const Schema* sc) {
   std::vector<GroupByEntry> out;
   const PaxChunk::Footer& f = chunk.GetFooter();
   const uint16_t cc = f.column_count;
@@ -9341,10 +7593,6 @@ StatusOr<std::vector<GroupByEntry>> GroupBySumColumn(
     if (!i64(group_col) || !i64(sum_col)) {
       return out;
     }
-  }
-  if (workload != nullptr && sc != nullptr) {
-    workload->RecordAggregate(*sc, group_col);
-    workload->RecordAggregate(*sc, sum_col);
   }
   std::unordered_map<int64_t, size_t> index;
   std::vector<platform::Int128> sums;
@@ -9802,22 +8050,16 @@ StatusOr<std::vector<GroupByEntry>> GroupBySumColumn(
   return out;
 }
 
-// The hash of a composite group key. splitmix64's finalizer, mixed once per
-// column: the columns are independent, so a pair of equal columns in a
-// different order hashes differently (the key comparison is by VALUE, so
-// the hash only has to spread, not to order).
+// The hash of a composite group key (fmix64 + HashCombine64): the columns are
+// independent, so a pair of equal columns in a different order hashes
+// differently (the key comparison is by VALUE, so the hash only has to spread,
+// not to order).
 namespace {
 
 uint64_t HashGroupKey(const std::vector<int64_t>& key) {
   uint64_t h = 0x9E3779B97F4A7C15ULL;
   for (int64_t v : key) {
-    auto x = static_cast<uint64_t>(v);
-    x ^= x >> 33;
-    x *= 0xFF51AFD7ED558CCDULL;
-    x ^= x >> 33;
-    x *= 0xC4CEB9FE1A85EC53ULL;
-    x ^= x >> 33;
-    h ^= x + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+    h = HashCombine64(h, Fmix64(static_cast<uint64_t>(v)));
   }
   return h;
 }
@@ -9826,7 +8068,7 @@ uint64_t HashGroupKey(const std::vector<int64_t>& key) {
 
 StatusOr<std::vector<GroupByEntryN>> GroupBySumColumns(
     const PaxChunk& chunk, const std::vector<slot_t>& group_cols,
-    slot_t sum_col, const Schema* sc, WorkloadTracker* workload) try {
+    slot_t sum_col, const Schema* sc) try {
   std::vector<GroupByEntryN> out;
   const PaxChunk::Footer& f = chunk.GetFooter();
   const uint16_t cc = f.column_count;
@@ -9857,12 +8099,6 @@ StatusOr<std::vector<GroupByEntryN>> GroupBySumColumns(
     if (!i64(sum_col)) {
       return Status::kInvalidArgument;
     }
-  }
-  if (workload != nullptr && sc != nullptr) {
-    for (slot_t c : group_cols) {
-      workload->RecordAggregate(*sc, c);
-    }
-    workload->RecordAggregate(*sc, sum_col);
   }
 
   // The composite key -> accumulator index. The entries are kept in
@@ -9952,7 +8188,7 @@ StatusOr<std::vector<GroupByEntryN>> GroupBySumColumns(
 
 std::vector<TopKEntry> TopKColumn(const PaxChunk& chunk, slot_t col, size_t k,
                                   bool descending, const Schema* sc,
-                                  WorkloadTracker* workload, bool* ok_out) {
+                                  bool* ok_out) {
   auto set_ok = [ok_out](bool v) {
     if (ok_out != nullptr) {
       *ok_out = v;
@@ -9975,9 +8211,6 @@ std::vector<TopKEntry> TopKColumn(const PaxChunk& chunk, slot_t col, size_t k,
   if (sc != nullptr && !IsSignedInt64PushdownColumn(*sc, col)) {
     set_ok(false);
     return out;
-  }
-  if (workload != nullptr && sc != nullptr) {
-    workload->RecordSortKey(*sc, col);
   }
   // Bounded heap of the current winners; threshold = worst winner.
   // Max-heap for ascending (top = largest winner), min-heap for descending.

@@ -41,7 +41,6 @@
 #include <utility>
 #include <vector>
 
-#include "table/pax_chunk/codec_block_benchmark.hpp"
 #include "table/pax_chunk/pax_chunk.hpp"
 
 #if defined(__AVX2__) || defined(__x86_64__) || defined(__i386__)
@@ -53,12 +52,12 @@
 
 #include "common/constants.hpp"
 #include "common/crc32c.hpp"
+#include "common/hash.hpp"
 #include "common/log_message.hpp"
 #include "common/platform/endian.hpp"
 #include "common/platform/int128_conversion.hpp"
 #include "common/status_or.hpp"
 #include "table/sorted_run/sorted_run.hpp"
-#include "table/workload/workload.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -289,21 +288,6 @@ struct StreamVByteRegion {
   uint32_t nblk{0};
   uint32_t ctrl_len{0};
 };
-struct Rle8Run {
-  uint32_t start;
-  uint32_t length;
-  uint8_t value;
-};
-struct Rle8Region {
-  Rle8Region()  // NOLINT(cppcoreguidelines-pro-type-member-init)
-      = default;
-
-  uint32_t n{0};
-  uint32_t total_runs{0};
-  std::array<uint32_t, 8> plane_runs{};
-  std::array<uint32_t, 8> plane_offsets{};
-  std::array<Rle8Run, PaxChunk::kRowGroupSize * 8> runs{};
-};
 struct RleDeltaRun {
   uint32_t start;
   uint32_t length;
@@ -317,26 +301,6 @@ struct RleDeltaRegion {
   std::array<RleDeltaRun, PaxChunk::kRowGroupSize> runs{};
 };
 constexpr uint32_t kDeltaCheckpointEvery = 128;
-constexpr uint32_t kInterpBlockRows = kDeltaCheckpointEvery;
-constexpr uint32_t kDeltaPForBlockRows = kDeltaCheckpointEvery;
-constexpr uint32_t kD2PforCheckpointEvery = 256;
-struct D2PforRegion {
-  const char* ckpt{nullptr};
-  const char* inner{nullptr};
-  uint32_t n{0};
-  uint32_t ncp{0};
-};
-constexpr uint32_t kSimdForLanes = 4;
-constexpr uint32_t kSimdForGroupBytes = 32;
-constexpr uint32_t kSimdForHeaderBytes = 8;  // the frame-of-reference base
-struct SimdForRegion {
-  const char* groups;  // first group's first lane
-  int64_t base;
-  uint32_t w;
-  uint32_t n;
-};
-constexpr size_t kDeltaPForBracketBytes = 32;
-constexpr int kInterpMaxDepth = 12;
 constexpr uint64_t kWahSpan = 63;
 constexpr uint64_t kWahMask63 = (1ULL << kWahSpan) - 1;
 constexpr uint64_t kWahLenMask = (1ULL << 62) - 1;
@@ -358,30 +322,13 @@ struct Bp128Region {
   uint32_t block_count{0};
   size_t encoded_size{0};
 };
-struct DeltaPForRegion {
-  const char* brackets{nullptr};
-  const char* packed{nullptr};
-  const char* exceptions{nullptr};
-  uint32_t n{0};
-  uint32_t blocks{0};
-  uint32_t width{0};
-  uint32_t exceptions_count{0};
-  uint64_t delta_min{0};
-};
 constexpr uint64_t kRiceQMax = 65535;
 constexpr size_t kMaxModeKeys = 4096;
 constexpr size_t kMaxIdxDistinct = 64;
 // Splitmix64 finalizer shared by the profiler (bloom/HLL), the Xor cell
 // builder, and every Xor reader (reimplemented in the WASM module; keep the
 // constants in lockstep).
-inline uint64_t XorMix64(uint64_t h) {
-  h ^= h >> 33;
-  h *= 0xFF51AFD7ED558CCDULL;
-  h ^= h >> 33;
-  h *= 0xC4CEB9FE1A85EC53ULL;
-  h ^= h >> 33;
-  return h;
-}
+inline uint64_t XorMix64(uint64_t h) { return Fmix64(h); }
 inline uint64_t XorHash64(int64_t v, uint32_t seed) {
   return XorMix64(static_cast<uint64_t>(v) +
                   (static_cast<uint64_t>(seed) * 0x9E3779B97F4A7C15ULL));
@@ -644,41 +591,6 @@ class FlatMapI64 {
 };
 using Scheme = PaxChunk::Scheme;
 constexpr size_t kNoEncodeBudget = SIZE_MAX;
-constexpr uint32_t kWaveletRRankEvery = 256;
-struct WaveletRRegion {
-  const char* bitmaps{nullptr};
-  const char* ranks{nullptr};
-  int64_t minimum{0};
-  uint32_t n{0};
-  uint32_t width{0};
-  uint32_t stride{0};
-  uint32_t rank_count{0};
-};
-constexpr uint32_t kQppPageRows = 128;
-struct QppPage {
-  const uint8_t* bitmap{nullptr};
-  const char* exceptions{nullptr};
-  int64_t a{0};
-  int64_t d1{0};
-  int64_t d2{0};
-  uint32_t rows{0};
-  uint32_t exception_count{0};
-};
-struct QppRegion {
-  uint32_t n{0};
-  uint32_t pages{0};
-  const char* end{nullptr};
-  std::array<QppPage, PaxChunk::kRowGroupSize / kQppPageRows> page{};
-};
-struct QppSegment {
-  uint32_t begin;
-  uint32_t end;
-  bool increasing;
-};
-struct QppRange {
-  uint32_t begin;
-  uint32_t end;
-};
 struct BitWriter {
   std::vector<char> buf;
   uint64_t acc{0};
@@ -801,174 +713,6 @@ struct WordBitReader {
       return static_cast<int>(v);
     }
     return static_cast<int>(get_slow(1));
-  }
-};
-constexpr uint32_t kHuffDictMaxLen = 15;
-constexpr uint32_t kHuffDictCheckpoint = 64;
-constexpr uint32_t kHuffDictMaxCodes = 1024;
-constexpr uint32_t kPostingsMaxLists = 128;
-struct HuffDictRegion {
-  uint32_t d{0};
-  uint32_t n{0};
-  uint32_t ncp{0};
-  uint32_t stream_len{0};
-  const uint8_t* dict{nullptr};    // d x 8B BE, ascending
-  const uint8_t* lens{nullptr};    // ceil(d/2) B, nibble per symbol
-  const uint8_t* freq{nullptr};    // d x u16 BE, exact row counts
-  const uint8_t* ckpt{nullptr};    // ncp x u32 BE, absolute bit offsets
-  const uint8_t* stream{nullptr};  // stream_len B
-};
-struct HuffDictTables {
-  std::array<uint16_t, kHuffDictMaxLen + 1> count{};
-  std::array<uint16_t, kHuffDictMaxLen + 1>
-      offset{};  // first sym_sorted index per length
-  std::array<uint16_t, kHuffDictMaxCodes> sym_sorted{};
-  // Peek LUT: entry = high 8 bits of the stream; len != 0 marks a resolved
-  // code (len <= 8), len == 0 = "walk" (8-bit prefix is ambiguous).
-  std::array<uint8_t, 256> lut_len{};
-  std::array<uint16_t, 256> lut_sym{};
-};
-constexpr uint32_t kS4Block = 64;
-struct S4Region {
-  const char* widths{nullptr};  // nblk width bytes
-  const char* lows{nullptr};    // nblk FOR bases, 8B BE each
-  const char* ckpt{
-      nullptr};  // nblk-1 words: the value of the row BEFORE each block (b>=1)
-  const char* payload{nullptr};  // per-block payloads, each byte-aligned
-  uint32_t n{0};
-  uint32_t nblk{0};
-  int64_t base{0};  // v[0]; also block 0's seek value
-};
-constexpr uint64_t kSforDirEntry =
-    19;  // msb 8B + base 8B + row_start 2B + w 1B
-struct SforRegion {
-  const char* dir{nullptr};      // ng directory entries, 19B each
-  const char* payload{nullptr};  // per-group payloads, each byte-aligned
-  const char* end{nullptr};      // one past the region (bounds the bit reads)
-  uint32_t n{0};
-  uint32_t s{0};  // split: msb = v >> s, lsbits = v & ((1<<s)-1)
-  uint32_t ng{0};
-};
-constexpr uint64_t kExpForDirEntry =
-    13;  // gkey 2B + base 8B + row_start 2B + w 1B
-constexpr uint32_t kExpForMaxRuns = 64;
-constexpr uint64_t kExpForMantMask = (UINT64_C(1) << 52) - 1;
-struct ExpForRegion {
-  const char* dir{nullptr};      // ng directory entries, 13B each
-  const char* payload{nullptr};  // per-group payloads, each byte-aligned
-  const char* end{nullptr};      // one past the region (bounds the bit reads)
-  uint32_t n{0};
-  uint32_t ng{0};
-};
-constexpr uint32_t kSortDictBlock = 64;
-constexpr uint32_t kSortDictMaxBlocks =
-    static_cast<uint32_t>(PaxChunk::kRowGroupSize / kSortDictBlock);
-struct SortDictRegion {
-  const char* widths{nullptr};  // nb width bytes (w u8 each)
-  const char* firsts{nullptr};  // nb x 8B BE: sorted[64b]
-  const char* psums{nullptr};   // (nb+1) x 8B BE wrapped prefix sums
-  const char* rank{nullptr};    // ceil(n*rw/8) B MSB-first
-  const char* gaps{nullptr};    // per-block byte-aligned gap planes
-  uint32_t n{0};
-  uint32_t nb{0};
-  int rw{0};
-};
-struct PostingsRegion {
-  uint32_t n = 0;
-  uint32_t d = 0;
-  const char* dict = nullptr;        // d x 8B BE, strictly ascending
-  const char* counts = nullptr;      // d x u16 BE, each >= 1, sum == n
-  const char* ks = nullptr;          // ceil(d/2) x u8, low nibble = even list
-  const char* firsts = nullptr;      // d x u16 BE
-  const char* bitoffs = nullptr;     // d x u16 BE, bit position of each list
-  const char* stream = nullptr;      // MSB-first Rice bitstream
-  const char* region_end = nullptr;  // one past the last stream byte
-};
-struct PostingsBitCursor {
-  const uint8_t* p = nullptr;  // next unread byte
-  const uint8_t* end = nullptr;
-  uint64_t window = 0;  // bit63 = next bit
-  uint32_t held = 0;    // unconsumed bits in window
-
-  void Init(const char* base, const char* limit) {
-    p = reinterpret_cast<const uint8_t*>(base);
-    end = reinterpret_cast<const uint8_t*>(limit);
-    window = 0;
-    held = 0;
-  }
-
- private:
-  // Refill with the next (up to) 8 bytes; a short tail zero-pads the low
-  // bits, which the unary scan treats as never-one (it can only stop on a
-  // zero that is still inside `held`, and the validator's consumption
-  // check rules a zero padding tail out on valid regions).
-  bool Refill() {
-    if (p >= end) {
-      return false;
-    }
-    const auto avail = static_cast<size_t>(end - p);
-    const size_t take = avail < 8 ? avail : 8;
-    uint64_t raw = 0;
-    std::memcpy(&raw, p, take);
-    window = be64toh(raw);
-    held = static_cast<uint32_t>(take) * 8;
-    p += take;
-    return true;
-  }
-
- public:
-  // One Rice(2^k) code: quotient in unary (q ones then a zero), then k
-  // remainder bits. Fails only at a truncated stream (the validator's
-  // consumption check makes that unreachable on a validated region).
-  bool Rice(uint32_t k, uint64_t* out) {
-    uint64_t q = 0;
-    for (;;) {
-      if (held == 0) {
-        if (!Refill()) {
-          return false;  // unary run with no stop bit
-        }
-      }
-      const uint64_t inv = ~window;
-      if (inv != 0) {
-        const auto zeros = static_cast<uint32_t>(__builtin_clzll(inv));
-        if (zeros < held) {
-          q += zeros;  // the stop bit consumed below
-          // Drop (zeros + 1) bits: the ones and their stop.
-          if (zeros + 1 == 64) {
-            window = 0;
-          } else {
-            window <<= zeros + 1;
-          }
-          held -= zeros + 1;
-          break;
-        }
-      }
-      q += held;  // all-ones window: refill and keep counting
-      if (!Refill()) {
-        return false;
-      }
-    }
-    // Remainder: k bits taken from the top of the window, refilling as
-    // needed (the window is top-aligned -- bit63 is the next bit -- so a
-    // short window is TOPPED UP, never shifted left: shifting would push
-    // its valid bits out of the word). take is in [1, k] with k <= 15.
-    uint64_t rem = 0;
-    uint32_t got = 0;
-    while (got < k) {
-      if (held == 0 && !Refill()) {
-        return false;
-      }
-      const uint32_t take = held < (k - got) ? held : (k - got);
-      if (take == 0 || take >= 64) {
-        return false;
-      }
-      rem = (rem << take) | (window >> (64 - take));
-      window <<= take;
-      held -= take;
-      got += take;
-    }
-    *out = (q << k) + rem;
-    return true;
   }
 };
 struct CachedBitReader {
@@ -1167,45 +911,6 @@ class PatasHistory {
   uint32_t head_{0};
   uint32_t generation_{0};
 };
-constexpr uint32_t kAnsL = 1U << 23;
-constexpr uint32_t kAnsPrec = 12;
-constexpr uint32_t kAnsCkptRows = 64;
-struct AnsForRegion {
-  int64_t base = 0;
-  uint32_t bpv = 0;
-  uint32_t prec = 0;
-  uint32_t M = 0;
-  uint32_t nsym = 0;
-  std::array<uint32_t, 256> f = {};
-  std::array<uint32_t, 256> cum = {};
-  std::array<uint32_t, 256> ck_sym =
-      {};  // slot-order search keys (cum per entry)
-  std::array<uint8_t, 256> ck_id = {};  // symbol at each entry, ascending cum
-  uint32_t ncp = 0;
-  const char* ckpt = nullptr;  // ncp x 8B (state u32 BE, pos u32 BE)
-  const uint8_t* stream = nullptr;
-  uint32_t slen = 0;
-};
-struct PBitSRegion {
-  const char* r{nullptr};
-  const char* end{nullptr};
-  uint32_t n{0};
-  uint32_t width{0};
-  uint32_t exceptions{0};
-  size_t stride{0};
-  const unsigned char* exception_bmp{nullptr};
-  const char* exception_values{nullptr};
-  const unsigned char* planes{nullptr};
-  uint64_t base{0};
-};
-struct InterpRegion {
-  uint32_t n{0};
-  uint32_t ncp{0};
-  const char* ckpts{nullptr};
-  const char* bitoffs{nullptr};
-  const char* stream{nullptr};
-  const char* stream_end{nullptr};
-};
 constexpr uint32_t kFastPforBlockRows = 128;
 constexpr uint32_t kFastPforMaxBlocks =
     PaxChunk::kRowGroupSize / kFastPforBlockRows;
@@ -1263,12 +968,6 @@ struct PlaRegion {
   const char* hdr{nullptr};   // [ischeme u8][iparam u32 BE][nexc u16 BE]
   const char* bmp{nullptr};   // ceil(n/8) bytes MSB-first
 };
-constexpr std::array<uint32_t, 16> kSimple8bSelBits = {
-    0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 15, 20, 30, 60};
-constexpr std::array<uint32_t, 16> kSimple8bSelCount = {
-    240, 120, 60, 30, 20, 15, 12, 10, 8, 7, 6, 5, 4, 3, 2, 1};
-constexpr uint64_t kSimple8bMaxOffset = (UINT64_C(1) << 60) - 1;
-enum class Simple8bVerdict : uint8_t { kNone, kAll, kSome };
 struct ModRegion {
   uint64_t a{0};
   uint64_t b{0};
@@ -1283,20 +982,6 @@ struct LaneRegion {
   uint32_t iparam{0};
   uint32_t nexc{0};
   const char* bmp{nullptr};  // ceil(n/8) bytes MSB-first, set = on-model
-};
-constexpr uint32_t kTileDictRows = 64;  // rows per tile
-constexpr uint32_t kTileDictMaxD = 64;  // single-u64 pass-mask bound
-struct TileDictCursor {
-  const char* p{nullptr};      // current tile start
-  const char* end{nullptr};    // region end (may be null post-validation)
-  uint32_t n{0};               // rows in the whole region
-  uint32_t tile_start{0};      // first row of the current tile
-  uint32_t d{0};               // distinct count of the current tile (1..64)
-  int w{0};                    // code width, BitsNeeded(d-1), 0..6
-  uint32_t rows{0};            // rows in the current tile (<= 64)
-  const char* dict{nullptr};   // d x 8B BE, strictly ascending
-  const char* codes{nullptr};  // rows * w bits MSB-first (empty at w == 0)
-  size_t codes_bytes{0};
 };
 constexpr uint32_t kTemplateMaxSegments = 8;
 constexpr uint32_t kTemplateMaxWidth = 18;
@@ -1544,188 +1229,20 @@ bool ParseStreamVByteRegion(const char* r, uint32_t n, uint32_t param,
                             const char* end, StreamVByteRegion* out);
 void DecodeStreamVByteAll(const StreamVByteRegion& v, int64_t* out);
 uint32_t StreamVByteLowerBound(const StreamVByteRegion& v, int64_t key);
-bool ParseRle8Region(const char* r, uint32_t n, uint32_t param, const char* end,
-                     Rle8Region* out);
-bool ValidateRle8Region(const char* r, uint32_t n, uint32_t param,
-                        const char* end, std::array<const char*, 8>* plane_data,
-                        std::array<uint32_t, 8>* plane_counts,
-                        uint32_t* total_runs);
-uint32_t ReadRle8Length(const char* run);
-int64_t Rle8ValueAt(const Rle8Region& p, uint32_t index);
-int64_t Rle8ValueAtParsed(const char* r, uint32_t n, uint32_t param,
-                          const char* region_end, uint32_t idx);
-bool Rle8RegionLowerBound(const char* r, uint32_t n, uint32_t param,
-                          const char* region_end, int64_t key, uint32_t* pos);
-uint64_t Rle8Compose(const std::array<uint8_t, 8>& values);
-void Rle8TransposeStore(const std::array<uint64_t, 8>& plane_rows,
-                        int64_t* out);
-bool DecodeRle8All(const char* r, uint32_t n, uint32_t param, const char* end,
-                   int64_t* out);
-bool DecodeByteSliceAll(const char* region, uint32_t n, const char* end,
-                        int64_t* out);
 uint64_t EncodeZigZag64(uint64_t value);
 uint64_t DecodeZigZag64(uint64_t value);
+uint8_t ReverseByte(uint8_t value);
 bool ParseRleDeltaRegion(const char* r, uint32_t n, uint32_t param,
                          const char* end, RleDeltaRegion* out);
 int64_t RleDeltaValueAt(const RleDeltaRegion& region, uint32_t index);
 bool DecodeRleDeltaAll(const char* r, uint32_t n, uint32_t param,
                        const char* end, int64_t* out);
-int64_t D2PforSecondDiff(const D2PforRegion& p, uint32_t k);
-bool ParseD2PforRegion(const char* r, uint32_t n, uint32_t param,
-                       const char* end, D2PforRegion* out);
-int64_t D2PforValueAt(const D2PforRegion& p, uint32_t idx);
-void DecodeD2PforAll(const D2PforRegion& p, int64_t* out);
-uint32_t D2PforLowerBound(const D2PforRegion& p, int64_t key);
-bool SimdForWidthOk(uint32_t w);
-uint32_t SimdForPerLane(uint32_t w);
-uint32_t SimdForGroupValues(uint32_t w);
-uint64_t SimdForGroups(uint32_t n, uint32_t w);
-uint64_t SimdForExtent(uint32_t n, uint32_t w);
-uint64_t SimdForMask(uint32_t w);
-bool ParseSimdForRegion(const char* r, uint32_t n, uint32_t param,
-                        const char* end, SimdForRegion* out);
-int64_t SimdForValueAt(const SimdForRegion& p, uint32_t idx);
-void DecodeSimdForAll(const SimdForRegion& p, int64_t* out);
-uint32_t SimdForLowerBound(const SimdForRegion& p, int64_t key);
-uint8_t Rle8ReverseByte(uint8_t value);
-uint64_t WahLiteralBitsLE(const char* wp);
-bool ParseDeltaPForRegion(const char* region, uint32_t n, uint32_t param,
-                          const char* end, DeltaPForRegion* out);
-uint32_t DeltaPForExceptionAtOrAfter(const DeltaPForRegion& p, uint32_t pos);
 size_t CountRuns(const std::vector<int64_t>& vals);
 uint64_t BitRev64(uint64_t x);
 uint64_t SelectFromWord(uint64_t word, uint64_t k);
 uint64_t HistogramBin(int64_t v, int64_t mn, int64_t mx, uint64_t B);
 uint32_t PopcountBits(const char* b, uint32_t p);
 uint32_t TopKSentinelCount(uint64_t w);
-uint32_t WaveletRRankCount(uint32_t n);
-bool ParseWaveletRRegion(const char* r, uint32_t n, uint32_t param,
-                         const char* end, WaveletRRegion* out);
-uint32_t WaveletRRankOne(const WaveletRRegion& p, uint32_t level,
-                         uint32_t position);
-uint64_t WaveletRValueAt(const WaveletRRegion& p, uint32_t index);
-bool WaveletRNormalizedRange(const WaveletRRegion& p, PaxChunk::CompareOp op,
-                             int64_t literal, uint64_t* low_out,
-                             uint64_t* high_out);
-uint64_t WaveletRPrefixCount(const WaveletRRegion& p, uint64_t bound,
-                             bool inclusive);
-uint64_t WaveletRSumRange(const WaveletRRegion& p, uint32_t level,
-                          uint32_t left, uint32_t right);
-platform::Int128 WaveletRSumRange128(const WaveletRRegion& p, uint32_t level,
-                                     uint32_t left, uint32_t right);
-uint64_t WaveletRRangeSum(const WaveletRRegion& p, uint32_t level,
-                          uint32_t left, uint32_t right, uint64_t prefix,
-                          uint32_t remaining, uint64_t low, uint64_t high);
-bool WaveletRRegionFold(const WaveletRRegion& p, PaxChunk::CompareOp op,
-                        int64_t literal, uint64_t* count_out, int64_t* sum_out);
-platform::Int128 QppModelValue(const QppPage& p, uint32_t index);
-bool ParseQppRegion(const char* region, uint32_t n, uint32_t param,
-                    const char* end, QppRegion* out);
-int64_t QppValueAt(const QppRegion& region, uint32_t index);
-bool QppMatch(PaxChunk::CompareOp op, int64_t literal, int64_t value);
-size_t QppSegments(const QppPage& page, std::array<QppSegment, 2>& segments);
-uint32_t QppFirstGe(const QppPage& page, const QppSegment& segment,
-                    platform::Int128 target);
-uint32_t QppFirstGt(const QppPage& page, const QppSegment& segment,
-                    platform::Int128 target);
-platform::Int128 QppChoose3(uint32_t value);
-platform::Int128 QppModelSum(const QppPage& page, uint32_t begin, uint32_t end);
-uint32_t QppFirstLe(const QppPage& page, const QppSegment& segment,
-                    platform::Int128 target);
-uint32_t QppFirstLt(const QppPage& page, const QppSegment& segment,
-                    platform::Int128 target);
-size_t QppModelRanges(const QppPage& page, platform::Int128 low,
-                      platform::Int128 high, std::array<QppRange, 2>& ranges);
-void QppPatchExceptionCount(const QppRegion& region, PaxChunk::CompareOp op,
-                            int64_t literal, platform::Int128 low,
-                            platform::Int128 high, int64_t* count,
-                            platform::Int128* sum);
-bool QppScanMatch(int64_t value, ScanOp op, int64_t literal);
-void QppSetMaskRange(uint64_t* out, uint32_t begin, uint32_t end);
-platform::Int128 QppRegionSumAll(const QppRegion& region);
-void QppFillRangeMask(const QppRegion& region, ScanOp op, int64_t literal,
-                      uint64_t* out);
-void DecodeQppAll(const QppRegion& region, int64_t* out);
-uint32_t HuffDictLenAtRaw(const uint8_t* lens, uint32_t s);
-uint32_t HuffDictLenAt(const HuffDictRegion& r, uint32_t s);
-int64_t HuffDictAt(const HuffDictRegion& r, uint32_t s);
-uint32_t HuffDictFreqAt(const HuffDictRegion& r, uint32_t s);
-void HuffDictBuildTables(const HuffDictRegion& r, HuffDictTables* t);
-uint32_t HuffDictDecodeSym(const HuffDictTables& t, WordBitReader& br);
-bool ParseHuffDictRegion(const char* r, uint32_t n, uint32_t param,
-                         const char* end, HuffDictRegion* out);
-int64_t HuffDictValueAt(const HuffDictRegion& v, uint32_t i);
-void DecodeHuffDictAll(const HuffDictRegion& v, int64_t* out);
-uint64_t S4HeaderBytes(uint32_t n);
-uint32_t S4BlockRows(const S4Region& p, uint32_t b);
-int S4Width(const S4Region& p, uint32_t b);
-int64_t S4Base(const S4Region& p, uint32_t b);
-uint64_t S4BlockOffset(const S4Region& p, uint32_t b);
-uint64_t S4Extent(const S4Region& p);
-int64_t S4Checkpoint(const S4Region& p, uint32_t i);
-bool ParseS4Region(const char* r, uint32_t n, uint32_t param, const char* end,
-                   S4Region* out);
-int64_t S4ValueAt(const S4Region& p, uint32_t i);
-uint64_t SforMsb(const SforRegion& p, uint32_t g);
-uint64_t SforBase(const SforRegion& p, uint32_t g);
-uint32_t SforRowStart(const SforRegion& p, uint32_t g);
-uint32_t SforWidth(const SforRegion& p, uint32_t g);
-uint32_t SforGroupRows(const SforRegion& p, uint32_t g);
-uint64_t SforGroupOffset(const SforRegion& p, uint32_t g);
-bool ParseSforRegion(const char* r, uint32_t n, uint32_t param, const char* end,
-                     SforRegion* out);
-uint64_t SforDeltaAt(const SforRegion& p, uint32_t g, uint32_t t,
-                     uint64_t boff);
-uint32_t SforGroupLowerBound(const SforRegion& p, uint32_t g, uint64_t boff,
-                             platform::Int128 x);
-int64_t SforValueAt(const SforRegion& p, uint32_t i);
-void DecodeSforAll(const SforRegion& p, int64_t* out);
-void DecodeS4All(const S4Region& p, int64_t* out);
-uint64_t ExpForBitsToKey(uint64_t bits);
-uint64_t ExpForKeyToBits(uint64_t key);
-uint64_t ExpForGKey(const ExpForRegion& p, uint32_t g);
-uint64_t ExpForBase(const ExpForRegion& p, uint32_t g);
-uint32_t ExpForRowStart(const ExpForRegion& p, uint32_t g);
-uint32_t ExpForWidth(const ExpForRegion& p, uint32_t g);
-uint32_t ExpForGroupRows(const ExpForRegion& p, uint32_t g);
-uint64_t ExpForGroupOffset(const ExpForRegion& p, uint32_t g);
-bool ParseExpForRegion(const char* r, uint32_t n, uint32_t param,
-                       const char* end, ExpForRegion* out);
-uint64_t ExpForOffsetAt(const ExpForRegion& p, uint32_t g, uint32_t t,
-                        uint64_t boff);
-int64_t ExpForValueAt(const ExpForRegion& p, uint32_t i);
-void DecodeExpForAll(const ExpForRegion& p, int64_t* out);
-uint64_t SortDictHeaderBytes(uint32_t n);
-uint32_t SortDictBlockRows(const SortDictRegion& p, uint32_t blk);
-int SortDictWidth(const SortDictRegion& p, uint32_t blk);
-int64_t SortDictFirst(const SortDictRegion& p, uint32_t blk);
-uint64_t SortDictPsum(const SortDictRegion& p, uint32_t blk);
-uint64_t SortDictGapOffset(const SortDictRegion& p, uint32_t blk);
-uint64_t SortDictExtent(const SortDictRegion& p);
-bool ParseSortDictRegion(const char* r, uint32_t n, uint32_t param,
-                         const char* end, SortDictRegion* out);
-int64_t SortDictValueAtSorted(const SortDictRegion& p, uint32_t j);
-uint32_t SortDictRankAt(const SortDictRegion& p, uint32_t row);
-uint32_t SortDictLowerBoundSorted(const SortDictRegion& p, int64_t key);
-uint32_t SortDictUpperBoundSorted(const SortDictRegion& p, int64_t key);
-bool SortDictPredicateWindow(const SortDictRegion& p, PaxChunk::CompareOp op,
-                             int64_t lit, uint32_t* wlo, uint32_t* whi);
-uint64_t PostingsHeaderBytes(uint32_t d);
-uint32_t PostingsCountAt(const PostingsRegion& p, uint32_t c);
-uint32_t PostingsFirstAt(const PostingsRegion& p, uint32_t c);
-uint32_t PostingsBitOffAt(const PostingsRegion& p, uint32_t c);
-uint32_t PostingsKAt(const PostingsRegion& p, uint32_t c);
-int64_t PostingsDictAt(const PostingsRegion& p, uint32_t c);
-bool ParsePostingsRegion(const char* r, uint32_t n, uint32_t param,
-                         const char* end, PostingsRegion* out);
-bool PostingsNextRow(const PostingsRegion& p, PostingsBitCursor* cur,
-                     uint32_t c, uint32_t row, uint32_t* next);
-void DecodePostingsAll(const PostingsRegion& p, int64_t* out);
-uint32_t PostingsLowerBoundList(const PostingsRegion& p, int64_t key);
-uint32_t PostingsUpperBoundList(const PostingsRegion& p, int64_t key);
-bool PostingsRegionCountSum(const char* region, uint32_t n, uint32_t param,
-                            const char* region_end, PaxChunk::CompareOp op,
-                            int64_t lit, uint64_t* count_out, int64_t* sum_out);
 double Chimp128Double(uint64_t bits);
 uint64_t Chimp128Bits(double value);
 uint64_t Chimp128CanonicalBits(double value);
@@ -1778,15 +1295,7 @@ bool ParsePatasRegion(const char* region, uint32_t n, uint32_t param,
                       const char* end, PatasRegion* out);
 bool DecodePatasBlock(const PatasBlock& block, uint64_t* output);
 bool PatasMetadataMatches(const PatasRegion& region);
-int64_t DeltaPForValueAt(const DeltaPForRegion& p, uint32_t idx);
-void DecodeDeltaPForBlock(const DeltaPForRegion& p, uint32_t block,
-                          int64_t* out);
-void DecodeDeltaPForAll(const DeltaPForRegion& p, int64_t* out);
 double AlpFactorOf(int exp);
-bool AnsForParse(const char* r, const char* region_end, uint32_t n,
-                 uint32_t param, AnsForRegion* A);
-bool AnsForStep(const AnsForRegion& A, uint32_t* x, uint32_t* pos,
-                uint8_t* sym_out);
 bool InnerSchemeOk(uint8_t s);
 bool ParseBp128Region(const char* region, uint32_t n, uint32_t param,
                       const char* end, Bp128Region* out);
@@ -1838,9 +1347,6 @@ bool ParsePlaRegion(const char* r, uint32_t n, uint32_t param,
                     const char* region_end, PlaRegion* out);
 int64_t PlaSegmentValueAt(const PlaRegion& p, uint32_t j, uint32_t start,
                           uint32_t idx);
-bool Simple8bPasses(int64_t v, ScanOp op, int64_t lit);
-Simple8bVerdict Simple8bWordVerdict(uint32_t bits, uint64_t base_u, int64_t lit,
-                                    ScanOp op);
 int64_t Int64AtArith(const char* r, uint32_t param, uint32_t n, uint32_t idx,
                      const char* region_end, const uint32_t* /*unused*/);
 int64_t Int64AtPla(const char* r, uint32_t param, uint32_t n, uint32_t idx,
@@ -1860,37 +1366,12 @@ bool ParseLaneRegion(const char* r, uint32_t n, uint32_t param,
 int64_t LaneValueAt(const LaneRegion& p, uint32_t idx);
 int64_t Int64AtLane(const char* r, uint32_t param, uint32_t n, uint32_t idx,
                     const char* region_end, const uint32_t* /*unused*/);
-int TileDictWidth(uint32_t d);
-bool TileDictParseTile(const char* p, const char* end, uint32_t n,
-                       uint32_t tile_start, TileDictCursor* c);
-bool TileDictFirst(const char* r, uint32_t n, const char* end,
-                   TileDictCursor* c);
-bool TileDictNext(TileDictCursor* c);
-bool TileDictSeek(const char* r, uint32_t n, const char* end, uint32_t idx,
-                  TileDictCursor* c);
-int64_t TileDictValueAt(const TileDictCursor& c, uint32_t local_row);
 int64_t Int64AtFast(const char* r, Scheme s, uint32_t param, uint32_t n,
                     uint32_t idx, const char* region_end,
                     const uint32_t* ef_dir);
 int64_t Int64RegionAt(const char* r, Scheme s, uint32_t param, uint32_t n,
                       uint32_t idx, const char* region_end,
                       const uint32_t* ef_dir = nullptr);
-bool ParsePBitSRegion(const char* r, uint32_t n, uint32_t param,
-                      const char* end, PBitSRegion* out);
-uint64_t PBitSOrderValue(int64_t value);
-int64_t PBitSValueAt(const PBitSRegion& p, uint32_t idx);
-void DecodePBitSAll(const PBitSRegion& p, int64_t* out);
-bool ParseInterpRegion(const char* r, uint32_t n, uint32_t param,
-                       const char* end, InterpRegion* out);
-void InterpDecodeBlock(const InterpRegion& p, uint32_t b, int64_t* out);
-void DecodeInterpAll(const InterpRegion& p, int64_t* out);
-bool InterpWindowForValue(PaxChunk::CompareOp op, int64_t lit,
-                          platform::Int128* plo, platform::Int128* phi);
-void InterpEvalBlock(const InterpRegion& p, uint32_t b, platform::Int128 plo,
-                     platform::Int128 phi, uint64_t* bits, bool want_sum,
-                     uint64_t* cnt_out, platform::Int128* sum_out);
-bool PBitSOrderedMatch(PaxChunk::CompareOp op, uint64_t value,
-                       uint64_t literal);
 bool CellIsNull(const PaxChunk::Footer& f, uint32_t g, uint32_t c,
                 uint32_t local);
 bool RgColHasNull(const PaxChunk::Footer& f, uint32_t g, uint32_t c);
@@ -1950,10 +1431,6 @@ EncodedCol EncRleIdxI64(const std::vector<int64_t>& vals,
                         size_t budget = kNoEncodeBudget);
 EncodedCol EncStreamVByteI64(const std::vector<int64_t>& vals,
                              size_t budget = kNoEncodeBudget);
-EncodedCol EncRle8I64(const std::vector<int64_t>& vals,
-                      size_t budget = kNoEncodeBudget);
-bool Rle8AdaptiveApplicable(const std::vector<int64_t>& vals,
-                            const EncodedCol& encoded);
 EncodedCol EncRleDeltaI64(const std::vector<int64_t>& vals,
                           size_t budget = kNoEncodeBudget);
 bool RleDeltaAdaptiveApplicable(const std::vector<int64_t>& vals,
@@ -1965,11 +1442,6 @@ EncodedCol EncDictI64(const std::vector<int64_t>& vals,
 EncodedCol EncOpDictI64(const std::vector<int64_t>& vals,
                         size_t budget = kNoEncodeBudget,
                         int known_distinct = 0);
-bool HuffDictCodeLengths(const std::vector<uint32_t>& freq,
-                         std::vector<uint8_t>* lens);
-EncodedCol EncHuffDictI64(const std::vector<int64_t>& vals,
-                          size_t budget = kNoEncodeBudget,
-                          int known_distinct = 0);
 EncodedCol EncRleDictI64(const std::vector<int64_t>& vals,
                          size_t budget = kNoEncodeBudget,
                          int known_distinct = 0);
@@ -1979,23 +1451,11 @@ EncodedCol EncDeltaFp(const std::vector<int64_t>& vals,
                       size_t budget = kNoEncodeBudget);
 EncodedCol EncBitmap(const std::vector<int64_t>& vals,
                      size_t budget = kNoEncodeBudget);
-EncodedCol EncWahI64(const std::vector<int64_t>& vals,
-                     size_t budget = kNoEncodeBudget);
-EncodedCol EncByteSliceI64(const std::vector<int64_t>& vals,
-                           size_t budget = kNoEncodeBudget);
-EncodedCol EncPBitSI64(const std::vector<int64_t>& vals,
-                       size_t budget = kNoEncodeBudget,
-                       bool sorted_hint = false);
-EncodedCol EncXorF64(const std::vector<uint64_t>& bits,
-                     size_t budget = kNoEncodeBudget);
-EncodedCol EncGorillaF64(const std::vector<uint64_t>& bits);
 EncodedCol EncOpDictStr(const std::vector<std::string_view>& sv);
 EncodedCol EncFsstStr(const std::vector<std::string_view>& sv);
 EncodedCol EncFrontCodeStr(const std::vector<std::string_view>& sv,
                            uint32_t restart_every = 16);
 EncodedCol EncBitWeaveI64(const std::vector<int64_t>& vals,
-                          size_t budget = kNoEncodeBudget);
-EncodedCol EncSimple8bI64(const std::vector<int64_t>& vals,
                           size_t budget = kNoEncodeBudget);
 EncodedCol EncBp128I64(const std::vector<int64_t>& vals,
                        size_t budget = kNoEncodeBudget);
@@ -2005,15 +1465,6 @@ EncodedCol EncFreqI64(const std::vector<int64_t>& vals,
                       size_t budget = kNoEncodeBudget);
 EncodedCol EncTopKI64(const std::vector<int64_t>& vals,
                       size_t budget = kNoEncodeBudget);
-EncodedCol EncTileDictI64(const std::vector<int64_t>& vals,
-                          size_t budget = kNoEncodeBudget);
-void SortValueRowPairs(std::vector<std::pair<int64_t, uint32_t>>& order);
-EncodedCol EncSortDictI64(const std::vector<int64_t>& vals,
-                          size_t budget = kNoEncodeBudget,
-                          int distinct_hint = -1);
-EncodedCol EncPostingsI64(const std::vector<int64_t>& vals,
-                          size_t budget = kNoEncodeBudget,
-                          int known_distinct = 0);
 EncodedCol EncArithI64(const std::vector<int64_t>& vals,
                        size_t budget = kNoEncodeBudget);
 EncodedCol EncPlaI64(const std::vector<int64_t>& vals,
@@ -2025,10 +1476,6 @@ EncodedCol EncLaneI64(const std::vector<int64_t>& vals,
 EncodedCol EncSparseI64(const std::vector<int64_t>& vals,
                         const std::vector<uint8_t>& null_bmp,
                         size_t budget = kNoEncodeBudget);
-EncodedCol EncAnsForI64(const std::vector<int64_t>& vals,
-                        size_t budget = kNoEncodeBudget);
-EncodedCol EncRleXI64(const std::vector<int64_t>& vals,
-                      size_t budget = kNoEncodeBudget);
 EncodedCol EncDictXI64(const std::vector<int64_t>& vals,
                        size_t budget = kNoEncodeBudget, int known_distinct = 0);
 EncodedCol EncDictXStr(const std::vector<std::string_view>& sv);
@@ -2041,56 +1488,11 @@ EncodedCol EncFastPforI64(const std::vector<int64_t>& vals,
 bool DeltaFastPforStationaryDeltas(const std::vector<int64_t>& vals);
 EncodedCol EncDeltaFastPforI64(const std::vector<int64_t>& vals,
                                size_t budget = kNoEncodeBudget);
-EncodedCol EncDeltaPForI64(const std::vector<int64_t>& values,
-                           size_t budget = kNoEncodeBudget);
 EncodedCol EncEliasFanoI64(const std::vector<int64_t>& vals,
                            size_t budget = kNoEncodeBudget);
 uint64_t SelectBit(const char* hbmp, uint64_t len, uint64_t idx);
 uint64_t SelectBitDir(const char* hbmp, uint64_t len, uint64_t idx,
                       const uint32_t* dir);
-EncodedCol EncWaveletI64(const std::vector<int64_t>& vals,
-                         size_t budget = kNoEncodeBudget);
-EncodedCol EncWaveletRI64(const std::vector<int64_t>& vals);
-void MakeDeltasInto(const std::vector<int64_t>& vals,
-                    std::vector<int64_t>* deltas);
-EncodedCol EncDeltaCompositeI64(const std::vector<int64_t>& vals,
-                                const std::vector<int64_t>& deltas,
-                                Scheme outer, const EncodedCol& inner_enc,
-                                size_t budget = kNoEncodeBudget);
-EncodedCol EncDeltaForI64(const std::vector<int64_t>& vals,
-                          size_t budget = kNoEncodeBudget);
-EncodedCol EncDeltaBitweaveI64(const std::vector<int64_t>& vals,
-                               size_t budget = kNoEncodeBudget);
-EncodedCol EncSimdForI64(const std::vector<int64_t>& vals,
-                         size_t budget = kNoEncodeBudget);
-EncodedCol EncDeltaSimdI64(const std::vector<int64_t>& vals,
-                           size_t budget = kNoEncodeBudget);
-EncodedCol EncSforF64(const std::vector<uint64_t>& bits,
-                      size_t budget = kNoEncodeBudget);
-EncodedCol EncExpForF64(const std::vector<uint64_t>& bits,
-                        size_t budget = kNoEncodeBudget);
-EncodedCol EncS4I64(const std::vector<int64_t>& vals,
-                    size_t budget = kNoEncodeBudget);
-EncodedCol EncD2PforI64(const std::vector<int64_t>& vals,
-                        size_t budget = kNoEncodeBudget);
-uint64_t ZigZagEnc(int64_t v);
-EncodedCol EncDdRiceI64(const std::vector<int64_t>& vals,
-                        size_t budget = kNoEncodeBudget);
-EncodedCol EncDeltaVarintI64(const std::vector<int64_t>& vals,
-                             size_t budget = kNoEncodeBudget);
-void InterpEmit(const std::vector<int64_t>& vals, uint32_t i0, uint32_t i1,
-                uint64_t lo, uint64_t hi, BitWriter* w);
-EncodedCol EncInterpI64(const std::vector<int64_t>& vals,
-                        size_t budget = kNoEncodeBudget);
-bool QppFitsI64(platform::Int128 value);
-bool QppAdaptiveApplicable(const std::vector<int64_t>& values);
-EncodedCol EncQppI64(const std::vector<int64_t>& vals,
-                     size_t budget = kNoEncodeBudget);
-EncodedCol EncChimpF64(const std::vector<uint64_t>& bits);
-EncodedCol EncXorForCF64(const std::vector<uint64_t>& bits,
-                         size_t budget = kNoEncodeBudget);
-EncodedCol EncGorillaCF64(const std::vector<uint64_t>& bits);
-EncodedCol EncChimpCF64(const std::vector<uint64_t>& bits);
 EncodedCol EncChimp128F64(const std::vector<uint64_t>& bits);
 EncodedCol EncAlpF64(const std::vector<uint64_t>& bits);
 EncodedCol EncAlpRdTansF64(const std::vector<uint64_t>& bits);
@@ -2139,18 +1541,9 @@ void OpDictWindowForValue(const char* region, uint32_t n, uint32_t param,
                           PaxChunk::CompareOp op, int64_t lit, uint64_t* lo,
                           uint64_t* span, bool* clamp_pass);
 bool RleDictMatch(PaxChunk::CompareOp op, int64_t v, int64_t lit);
-bool HuffDictRegionCountSum(const char* region, uint32_t n, uint32_t param,
-                            const char* region_end, PaxChunk::CompareOp op,
-                            int64_t lit, uint64_t* count_out, int64_t* sum_out);
 bool TopKRegionCountSum(const char* region, uint32_t n, uint32_t param,
                         const char* region_end, PaxChunk::CompareOp op,
                         int64_t lit, uint64_t* count_out, int64_t* sum_out);
-void TileDictWindowForValue(const TileDictCursor& c, PaxChunk::CompareOp op,
-                            int64_t lit, uint64_t* lo, uint64_t* span,
-                            bool* clamp_pass);
-bool TileDictRegionCountSum(const char* region, uint32_t n, uint32_t param,
-                            const char* region_end, PaxChunk::CompareOp op,
-                            int64_t lit, uint64_t* count_out, int64_t* sum_out);
 bool Bp128RegionCountSumParsed(const Bp128Region& parsed,
                                PaxChunk::CompareOp op, int64_t literal,
                                uint64_t* count_out, int64_t* sum_out);
@@ -2168,23 +1561,12 @@ bool DeltaFastPforRegionCountSum(const char* region, uint32_t n, uint32_t param,
                                  const char* region_end, PaxChunk::CompareOp op,
                                  int64_t literal, uint64_t* count_out,
                                  int64_t* sum_out);
-uint64_t Rle8MaskRange(const uint64_t* bits, uint32_t start, uint32_t end);
-bool Rle8FillPredicateMask(const Rle8Region& p, PaxChunk::CompareOp op,
-                           int64_t literal, const uint8_t* null_bmp,
-                           uint64_t* out_bits);
-bool Rle8SumMask(const Rle8Region& p, const uint64_t* bits, int64_t* sum_out);
-bool Rle8SumMaskWide(const Rle8Region& p, const uint64_t* bits,
-                     platform::Int128* sum_out);
-bool Rle8SelectedSum(const char* region, uint32_t n, uint32_t param,
-                     const char* region_end, const uint8_t* null_bmp,
-                     const uint64_t* selected, platform::Int128* sum_out);
 bool RleDeltaSelectedSum(const char* region, uint32_t n, uint32_t param,
                          const char* region_end, const uint8_t* null_bmp,
                          const uint64_t* selected, platform::Int128* sum_out);
 bool OpRleRegionCountSum(const char* region, uint32_t n, uint32_t param,
                          const char* region_end, PaxChunk::CompareOp op,
                          int64_t lit, uint64_t* count_out, int64_t* sum_out);
-platform::Int128 DeltaPForBracketSum(const char* bracket);
 
 // Adds coefficient * subtotal if both the product and result fit in signed
 // 128 bits. On overflow, returns false and leaves *total unchanged.

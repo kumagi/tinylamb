@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <optional>
 
 namespace tinylamb {
@@ -194,23 +195,62 @@ struct ExactDecimalBigUInt {
   }
 };
 
-}  // namespace detail
+// Exact powers of ten representable without rounding in IEEE-754 binary64:
+// 10^d = 2^d * 5^d is exact for 0 <= d <= 22 because 5^22 < 2^53.
+inline constexpr std::array<double, 23> kPow10 = {
+    1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
+    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+};
 
-// ROUND / TRUNC of a FLOAT64 to `digits` decimal places. Shared by the AST
-// evaluator and the relational evaluator so both agree at every precision:
-// - returns std::nullopt when a finite input rounds to a non-finite result
-//   (floating-point overflow, e.g. ROUND(1.7e308, -308) -> 2e308);
-// - returns `val` unchanged whenever 10^-digits < 0.5 * ULP_down(val), where
-//   neither rounding nor truncation can move `val` closer to any adjacent
-//   double (e.g. ROUND/TRUNC(1.3599999999999999, 18));
-// - computes the exact decimal quotient/remainder of |val| * 10^digits and
-//   converts back via strtod("<sign><int>e<-digits>") for a single correctly
-//   rounded IEEE-754 conversion with no double-rounding across all digits in
-//   [-308, 324] (including 309..324 where 10^digits overflows double);
-// - digits > 324 leave every finite double unchanged;
-// - digits <= -309 are coarser than half of DBL_MAX, yielding signed zero.
-inline std::optional<double> ScaleRoundDouble(double val, int64_t digits,
-                                              bool truncate) {
+// Exact IEEE-754 fast path for finite non-zero `val` and `digits` in [1, 22].
+// Returns std::nullopt to signal fallback to ScaleRoundDoubleExact (never
+// represents overflow; within this domain `r / scale` is always finite).
+//
+// Proof of bit-exactness under IEEE-754 round-to-nearest-even:
+// 1. `scale = kPow10[digits]` is exact in binary64 (5^22 < 2^53).
+// 2. By monotonicity of IEEE-754 rounding, `RN(|val| * scale) < 0.5` implies
+//    the true product |val| * scale < 0.5, so ROUND and TRUNC return signed 0.
+// 3. When `abs_scaled = RN(|val| * scale)` lies in [0.5, 2^50), `abs_scaled`
+//    is normal so `||val| * scale - abs_scaled| <= 0.5 * eps * abs_scaled`,
+//    with `eps = 2^-52`. Using `margin = 2.0 * eps * abs_scaled` (< 0.5):
+//    - ROUND (!truncate): `|frac - 0.5| > margin` keeps the true product
+//      strictly inside (i - 0.5, i + 0.5) or (i + 0.5, i + 1.5).
+//    - TRUNC (truncate): `frac > margin && 1.0 - frac > margin` keeps the true
+//      product strictly inside (i, i + 1).
+// 4. Both the integer `r <= 2^50 < 2^53` and `scale = 10^digits` are exact
+//    binary64 values, so `r / scale` is a single correctly rounded division
+//    with zero double rounding (never replace with `r * (1.0 / scale)`).
+inline std::optional<double> TryScaleRoundDoubleFast(double val, int64_t digits,
+                                                     bool truncate) noexcept {
+  const double abs_val = std::abs(val);
+  const double scale = kPow10[static_cast<size_t>(digits)];
+  const double abs_scaled = abs_val * scale;
+  if (abs_scaled < 0.5) {
+    return std::copysign(0.0, val);
+  }
+  constexpr double kMaxFastScaled = 1125899906842624.0;  // 2^50
+  if (abs_scaled >= kMaxFastScaled) {
+    return std::nullopt;
+  }
+  const double i = static_cast<double>(static_cast<int64_t>(abs_scaled));
+  const double frac = abs_scaled - i;
+  const double margin =
+      (2.0 * std::numeric_limits<double>::epsilon()) * abs_scaled;
+  if (truncate) {
+    if (frac > margin && (1.0 - frac) > margin) {
+      return std::copysign(i / scale, val);
+    }
+    return std::nullopt;
+  }
+  if (std::abs(frac - 0.5) > margin) {
+    const double r = (frac > 0.5) ? (i + 1.0) : i;
+    return std::copysign(r / scale, val);
+  }
+  return std::nullopt;
+}
+
+inline std::optional<double> ScaleRoundDoubleExact(double val, int64_t digits,
+                                                   bool truncate) {
   if (!std::isfinite(val) || val == 0.0) {
     return val;
   }
@@ -256,8 +296,8 @@ inline std::optional<double> ScaleRoundDouble(double val, int64_t digits,
   const int exp2 = exp2_val + static_cast<int>(digits);
   const int exp5 = static_cast<int>(digits);
 
-  detail::ExactDecimalBigUInt num;
-  detail::ExactDecimalBigUInt den;
+  ExactDecimalBigUInt num;
+  ExactDecimalBigUInt den;
   num.SetU64(mantissa);
   den.SetU64(1);
   if (exp5 > 0) {
@@ -278,7 +318,7 @@ inline std::optional<double> ScaleRoundDouble(double val, int64_t digits,
   const int den_bits = den.BitLength();
   if (num_bits >= den_bits) {
     const int shift = num_bits - den_bits;
-    detail::ExactDecimalBigUInt den_shifted = den;
+    ExactDecimalBigUInt den_shifted = den;
     den_shifted.ShiftLeft(shift);
     for (int s = shift; s >= 0; --s) {
       if (num.Compare(den_shifted) >= 0) {
@@ -313,6 +353,44 @@ inline std::optional<double> ScaleRoundDouble(double val, int64_t digits,
     return std::nullopt;
   }
   return result;
+}
+
+}  // namespace detail
+
+// ROUND / TRUNC of a FLOAT64 to `digits` decimal places. Shared by the AST
+// evaluator and the relational evaluator so both agree at every precision:
+// - returns std::nullopt when a finite input rounds to a non-finite result
+//   (floating-point overflow, e.g. ROUND(1.7e308, -308) -> 2e308);
+// - returns `val` unchanged whenever 10^-digits < 0.5 * ULP_down(val), where
+//   neither rounding nor truncation can move `val` closer to any adjacent
+//   double (e.g. ROUND/TRUNC(1.3599999999999999, 18));
+// - uses an exact IEEE-754 fast path for `digits` in [1, 22] whenever the
+//   scaled value is provably away from the rounding boundary (and always for
+//   |val| * 10^digits < 0.5), avoiding big-integer division, snprintf, and
+//   strtod;
+// - otherwise computes the exact decimal quotient/remainder of |val| *
+//   10^digits and converts back via strtod("<sign><int>e<-digits>") for a
+//   single correctly rounded IEEE-754 conversion with no double-rounding across
+//   all digits in [-308, 324] (including 309..324 where 10^digits overflows
+//   double);
+// - digits > 324 leave every finite double unchanged;
+// - digits <= -309 are coarser than half of DBL_MAX, yielding signed zero.
+inline std::optional<double> ScaleRoundDouble(double val, int64_t digits,
+                                              bool truncate) {
+  if (!std::isfinite(val) || val == 0.0) {
+    return val;
+  }
+  if (digits == 0) {
+    return truncate ? std::trunc(val) : std::round(val);
+  }
+  if (digits >= 1 && digits <= 22) {
+    if (const auto fast =
+            detail::TryScaleRoundDoubleFast(val, digits, truncate);
+        fast.has_value()) {
+      return fast;
+    }
+  }
+  return detail::ScaleRoundDoubleExact(val, digits, truncate);
 }
 
 }  // namespace tinylamb

@@ -389,40 +389,6 @@ TEST(TlcsCompressionTest, EndToEndTlcsFileShrinksStorageAndMatchesExactly) {
   }
 }
 
-TEST(TlcsCompressionTest, ClickBenchLayoutStorageCodecs) {
-  // 1. TieOrientation: Lean #guard example {{"abc"}, {}, {"z", "abd"}} where
-  // reversing group 2 strictly reduces front-coded payload bytes.
-  const std::vector<std::vector<std::string_view>> groups = {
-      {"abc"},
-      {},
-      {"z", "abd"},
-  };
-  const TieOrientationPlan tie_plan = ChooseOptimalTieOrientations(groups);
-  ASSERT_EQ(tie_plan.reversed.size(), groups.size());
-  EXPECT_EQ(tie_plan.reversed[2], 1U);
-  // Forward order ("abc","z","abd"): (2+3)+(2+1)+(2+3) = 13 bytes.
-  // Reversed group 2 ("abc","abd","z"): (2+3)+(2+1)+(2+1) = 11 bytes.
-  EXPECT_EQ(tie_plan.min_bytes, 11U);
-
-  // 2. ClockWindow: Lean #guard example [63, 64, 65], w=2, exc=10 -> base=62
-  // (zigzag(62) = 124 fits in 1 byte, whereas zigzag(64) = 128 takes 2 bytes!).
-  const std::array<int64_t, 3> deltas = {63, 64, 65};
-  const ClockWindowPlan cw = ChooseOptimalClockWindow(deltas, 2U, 10U);
-  EXPECT_EQ(cw.base, 62);
-  EXPECT_EQ(cw.exception_count, 0U);
-
-  // 3. HashExceptions: Lean #guard example [(1,7),(1,8),(2,7),(1,7)].
-  const std::array<uint32_t, 4> codes = {1, 1, 2, 1};
-  const std::array<uint64_t, 4> hashes = {7, 8, 7, 7};
-  const HashExceptionsTable ht = EncodeHashExceptions(codes, hashes);
-  ASSERT_EQ(ht.exceptions.size(), 1U);
-  EXPECT_EQ(ht.exceptions[0].first, 1U);
-  EXPECT_EQ(ht.exceptions[0].second, 8ULL);
-  for (uint32_t i = 0; i < 4; ++i) {
-    EXPECT_EQ(ht.HashAt(i, codes[i]), hashes[i]);
-  }
-}
-
 TEST(TlcsCompressionTest, CompressedVarCharContainsLengthsAndSparseDecode) {
   constexpr uint32_t kRows = 256;
   std::vector<std::string> src(kRows);
@@ -500,8 +466,10 @@ TEST(TlcsCompressionTest, CompressedVarCharContainsLengthsAndSparseDecode) {
         flat.size() + (static_cast<size_t>(kRows) * 4U), 1, &zstd_enc));
     uint8_t tag = 0;
     uint8_t subtag = 0;
-    std::span<const uint8_t> unpacked;
-    ASSERT_TRUE(DecompressZstdFrameRaw(zstd_enc, &tag, &subtag, &unpacked));
+    ZstdDecodedFrame unpacked_frame;
+    ASSERT_TRUE(
+        DecompressZstdFrameScoped(zstd_enc, &tag, &subtag, &unpacked_frame));
+    const std::span<const uint8_t> unpacked = unpacked_frame.payload;
     EXPECT_EQ(tag, 0U);
     std::vector<uint32_t> zstd_hits;
     ASSERT_TRUE(MatchZstdVarCharUnpackedContains(unpacked, nulls.data(), kRows,

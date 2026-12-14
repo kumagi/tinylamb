@@ -20,434 +20,11 @@
 #include <utility>
 
 #include "common/platform/process.hpp"
+#include "table/pax_chunk/codec_block_benchmark.hpp"
 #include "table/pax_chunk/pax_chunk.hpp"
 #include "table/pax_chunk/pax_chunk_internal.hpp"
 
 namespace tinylamb {
-
-bool QppRegionCountSum(const char* region, uint32_t n, uint32_t param,
-                       const char* region_end, PaxChunk::CompareOp op,
-                       int64_t literal, uint64_t* count_out, int64_t* sum_out) {
-  if (count_out == nullptr) {
-    return false;
-  }
-  QppRegion parsed;
-  if (!ParseQppRegion(region, n, param, region_end, &parsed)) {
-    return false;
-  }
-  platform::Int128 low = INT64_MIN;
-  platform::Int128 high = INT64_MAX;
-  switch (op) {
-    case PaxChunk::CompareOp::kEq:
-      low = high = literal;
-      break;
-    case PaxChunk::CompareOp::kLe:
-      high = literal;
-      break;
-    case PaxChunk::CompareOp::kLt:
-      high = static_cast<platform::Int128>(literal) - 1;
-      break;
-    case PaxChunk::CompareOp::kGe:
-      low = literal;
-      break;
-    case PaxChunk::CompareOp::kGt:
-      low = static_cast<platform::Int128>(literal) + 1;
-      break;
-    default:
-      return false;
-  }
-  int64_t count = 0;
-  platform::Int128 sum = 0;
-  for (uint32_t p = 0; p < parsed.pages; ++p) {
-    const QppPage& page = parsed.page[p];
-    std::array<QppRange, 2> ranges{};
-    const size_t range_count = QppModelRanges(page, low, high, ranges);
-    for (size_t i = 0; i < range_count; ++i) {
-      count += ranges[i].end - ranges[i].begin;
-      sum += QppModelSum(page, ranges[i].begin, ranges[i].end);
-    }
-  }
-  QppPatchExceptionCount(parsed, op, literal, low, high, &count, &sum);
-  *count_out = static_cast<uint64_t>(count);
-  if (sum_out != nullptr) {
-    *sum_out = static_cast<int64_t>(sum);
-  }
-  return true;
-}
-
-bool WaveletRRegionCountSum(const char* region, uint32_t n, uint32_t param,
-                            const char* region_end, PaxChunk::CompareOp op,
-                            int64_t literal, uint64_t* count_out,
-                            int64_t* sum_out) {
-  WaveletRRegion p;
-  if (!ParseWaveletRRegion(region, n, param, region_end, &p)) {
-    return false;
-  }
-  return WaveletRRegionFold(p, op, literal, count_out, sum_out);
-}
-
-void PaxChunk::ByteSliceCompareMask(const char* region, uint32_t n,
-                                    CompareOp op, int64_t lit,
-                                    const uint8_t* null_bmp,
-                                    uint64_t* out_bits) {
-  if (n == 0) {
-    return;
-  }
-  const auto w = static_cast<uint8_t>(region[0]);
-  if (w == 0 || w > 64) {
-    return;
-  }
-  const auto set_all_non_null = [&] {
-    for (uint32_t i = 0; i < n; ++i) {
-      if (null_bmp != nullptr &&
-          ((static_cast<unsigned>(null_bmp[i >> 3]) >> (7U - (i & 7U))) & 1U) !=
-              0U) {
-        continue;
-      }
-      out_bits[i >> 6] |= (1ULL << (i & 63));
-    }
-  };
-  // Narrow unsigned domain (w < 64 => values in [0, 2^w)): out-of-domain
-  // literals decide every row without touching a slice.
-  if (w < 64) {
-    const uint64_t dom = ((1ULL << w) - 1ULL);
-    if (lit < 0) {
-      if (op == CompareOp::kGe || op == CompareOp::kGt) {
-        set_all_non_null();
-      }
-      return;
-    }
-    if (std::cmp_greater(lit, dom)) {
-      if (op == CompareOp::kLe || op == CompareOp::kLt) {
-        set_all_non_null();
-      }
-      return;
-    }
-  }
-  const size_t stride = (static_cast<size_t>(n) + 7) / 8;
-  const auto* r = reinterpret_cast<const unsigned char*>(region);
-  // Signed ordering for w == 64: flip the sign bit of literal and slice 63,
-  // turning the signed compare into an unsigned slice walk.
-  const bool flip_top = (w == 64);
-  const uint64_t lu =
-      static_cast<uint64_t>(lit) ^ (flip_top ? (1ULL << 63) : 0ULL);
-  const auto sbyte = [&](uint32_t b, size_t i) -> uint8_t {
-    uint8_t v = r[1 + (static_cast<size_t>(b) * stride) + i];
-    if (flip_top && b == 63) {
-      v = static_cast<uint8_t>(~v);
-    }
-    return v;
-  };
-  uint8_t tail = 0xFF;
-  if ((n & 7U) != 0U) {
-    tail = static_cast<uint8_t>(0xFFU << (8 - (n & 7U)));
-  }
-  constexpr size_t kStackStride = (PaxChunk::kRowGroupSize + 7U) / 8U;
-  std::array<uint8_t, kStackStride> eq_stack{};
-  std::array<uint8_t, kStackStride> res_stack{};
-  std::vector<uint8_t> eq_heap;
-  std::vector<uint8_t> res_heap;
-  uint8_t* eq = eq_stack.data();
-  uint8_t* res = res_stack.data();
-  if (stride > kStackStride) {
-    eq_heap.resize(stride);
-    res_heap.resize(stride);
-    eq = eq_heap.data();
-    res = res_heap.data();
-  }
-  // kind: 0 = EQ bytes in eq, 1 = GT bytes in res, 2 = LT bytes in res,
-  // 3 = GE (complement of LT), 4 = LE (complement of GT).
-  int kind = 0;
-  switch (op) {
-    case CompareOp::kEq:
-      kind = 0;
-      break;
-    case CompareOp::kGt:
-      kind = 1;
-      break;
-    case CompareOp::kLt:
-      kind = 2;
-      break;
-    case CompareOp::kGe:
-      kind = 3;
-      break;
-    case CompareOp::kLe:
-      kind = 4;
-      break;
-  }
-  const bool want_eq = (kind == 0);
-  const bool want_gt = (kind == 1 || kind == 4);
-  const bool want_lt = (kind == 2 || kind == 3);
-  if (want_eq) {
-    std::fill(eq, eq + stride, 0xFF);
-    for (uint32_t b = 0; b < w; ++b) {
-      const uint64_t bit = (lu >> b) & 1ULL;
-      for (size_t i = 0; i < stride; ++i) {
-        eq[i] &= bit != 0U ? sbyte(b, i) : static_cast<uint8_t>(~sbyte(b, i));
-      }
-    }
-    eq[stride - 1] &= tail;
-  }
-  if (want_gt || want_lt) {
-    std::fill(res, res + stride, 0);
-    std::fill(eq, eq + stride, 0xFF);
-    eq[stride - 1] &= tail;
-    for (int b = static_cast<int>(w) - 1; b >= 0; --b) {
-      const auto bb = static_cast<uint32_t>(b);
-      const uint64_t bit = (lu >> bb) & 1ULL;
-      if (want_gt) {
-        if (bit != 0U) {
-          for (size_t i = 0; i < stride; ++i) {
-            eq[i] &= sbyte(bb, i);
-          }
-        } else {
-          for (size_t i = 0; i < stride; ++i) {
-            res[i] = static_cast<uint8_t>(res[i] | (eq[i] & sbyte(bb, i)));
-            eq[i] &= static_cast<uint8_t>(~sbyte(bb, i));
-          }
-        }
-      } else {  // want_lt
-        if (bit != 0U) {
-          for (size_t i = 0; i < stride; ++i) {
-            res[i] = static_cast<uint8_t>(
-                res[i] | (eq[i] & static_cast<uint8_t>(~sbyte(bb, i))));
-            eq[i] &= sbyte(bb, i);
-          }
-        } else {
-          for (size_t i = 0; i < stride; ++i) {
-            eq[i] &= static_cast<uint8_t>(~sbyte(bb, i));
-          }
-        }
-      }
-    }
-    res[stride - 1] &= tail;
-  }
-  const uint8_t* src = want_eq ? eq : res;
-  const bool invert = (kind == 3 || kind == 4);
-  for (uint32_t i = 0; i < n; ++i) {
-    if (null_bmp != nullptr &&
-        ((static_cast<unsigned>(null_bmp[i >> 3]) >> (7U - (i & 7U))) & 1U) !=
-            0U) {
-      continue;
-    }
-    const uint32_t hit =
-        (static_cast<unsigned>(src[i >> 3]) >> (7U - (i & 7U))) & 1U;
-    if ((hit != 0U) != invert) {
-      out_bits[i >> 6] |= (1ULL << (i & 63));
-    }
-  }
-}
-
-int64_t PaxChunk::ByteSliceFilteredSum(const char* region, uint32_t n,
-                                       const uint8_t* null_bmp,
-                                       const uint64_t* sel_bits) {
-  if (n == 0) {
-    return 0;
-  }
-  const auto w = static_cast<uint8_t>(region[0]);
-  if (w == 0 || w > 64) {
-    return 0;
-  }
-  const size_t stride = (static_cast<size_t>(n) + 7) / 8;
-  const auto* r = reinterpret_cast<const unsigned char*>(region);
-  // Combined mask in the slice (MSB-first) domain: selection AND NOT null.
-  constexpr size_t kStackStride = (PaxChunk::kRowGroupSize + 7U) / 8U;
-  std::array<uint8_t, kStackStride> m_stack{};
-  std::vector<uint8_t> m_heap;
-  uint8_t* m = m_stack.data();
-  if (stride > kStackStride) {
-    m_heap.resize(stride);
-    m = m_heap.data();
-  }
-  std::fill(m, m + stride, 0xFF);
-  if ((n & 7U) != 0U) {
-    m[stride - 1] = static_cast<uint8_t>(0xFFU << (8 - (n & 7U)));
-  }
-  if (sel_bits != nullptr) {
-    std::fill(m, m + stride, 0);
-    for (uint32_t i = 0; i < n; ++i) {
-      if (((sel_bits[i >> 6] >> (i & 63)) & 1ULL) != 0ULL) {
-        m[i >> 3] = static_cast<uint8_t>(m[i >> 3] | (0x80 >> (i & 7)));
-      }
-    }
-  }
-  if (null_bmp != nullptr) {
-    for (size_t i = 0; i < stride; ++i) {
-      m[i] &= static_cast<uint8_t>(~null_bmp[i]);
-    }
-    if ((n & 7U) != 0U) {
-      m[stride - 1] &= static_cast<uint8_t>(0xFFU << (8 - (n & 7U)));
-    }
-  }
-  platform::Int128 sum = 0;
-  for (uint32_t b = 0; b < w; ++b) {
-    const unsigned char* sl = r + 1 + (static_cast<size_t>(b) * stride);
-    uint64_t cnt = 0;
-    for (size_t i = 0; i < stride; ++i) {
-      cnt += static_cast<uint64_t>(
-          __builtin_popcount(static_cast<unsigned int>(sl[i] & m[i])));
-    }
-    // Unsigned weight: for w == 64 the sign bit weighs +2^63 mod 2^64,
-    // which equals -2^63 under the final truncation (two's complement).
-    sum += static_cast<platform::Int128>(cnt) *
-           (static_cast<platform::Int128>(1) << b);
-  }
-  return static_cast<int64_t>(sum);
-}
-
-namespace {
-
-std::vector<uint8_t> PBitSActiveBytes(const PBitSRegion& p,
-                                      const uint8_t* null_bmp,
-                                      const uint64_t* sel_bits) {
-  std::vector<uint8_t> active(p.stride, 0xFF);
-  if ((p.n & 7U) != 0 && !active.empty()) {
-    active.back() = static_cast<uint8_t>(0xFFU << (8U - (p.n & 7U)));
-  }
-  if (sel_bits != nullptr) {
-    std::fill(active.begin(), active.end(), 0);
-    for (uint32_t i = 0; i < p.n; ++i) {
-      if ((sel_bits[i >> 6] & (1ULL << (i & 63U))) == 0) {
-        continue;
-      }
-      active[i >> 3] =
-          static_cast<uint8_t>(active[i >> 3] | (0x80U >> (i & 7U)));
-    }
-  }
-  if (null_bmp != nullptr) {
-    for (size_t i = 0; i < p.stride; ++i) {
-      active[i] = static_cast<uint8_t>(active[i] & ~null_bmp[i]);
-    }
-  }
-  if (p.exception_bmp != nullptr) {
-    for (size_t i = 0; i < p.stride; ++i) {
-      active[i] = static_cast<uint8_t>(
-          active[i] & static_cast<uint8_t>(~p.exception_bmp[i]));
-    }
-  }
-  return active;
-}
-
-}  // namespace
-
-void PaxChunk::PBitSCompareMask(const char* region, uint32_t param, uint32_t n,
-                                const char* region_end, CompareOp op,
-                                int64_t lit, const uint8_t* null_bmp,
-                                uint64_t* out_bits) {
-  if (out_bits == nullptr) {
-    return;
-  }
-  PBitSRegion p;
-  if (!ParsePBitSRegion(region, n, param, region_end, &p)) {
-    return;
-  }
-  const uint64_t literal = PBitSOrderValue(lit);
-  for (uint32_t i = 0; i < p.n; ++i) {
-    if (null_bmp != nullptr && (null_bmp[i >> 3] & (0x80U >> (i & 7U))) != 0) {
-      continue;
-    }
-    if (p.exception_bmp != nullptr &&
-        (p.exception_bmp[i >> 3] & (0x80U >> (i & 7U))) != 0) {
-      continue;
-    }
-    uint64_t q = 0;
-    for (uint32_t b = 0; b < p.width; ++b) {
-      const unsigned char* plane =
-          p.planes + (static_cast<size_t>(b) * p.stride);
-      q = (q << 1) |
-          static_cast<uint64_t>(
-              (static_cast<unsigned>(plane[i >> 3]) >> (7U - (i & 7U))) & 1U);
-    }
-    if (PBitSOrderedMatch(op, p.base + q, literal)) {
-      out_bits[i >> 6] |= 1ULL << (i & 63U);
-    }
-  }
-  for (uint32_t k = 0; k < p.exceptions; ++k) {
-    const char* entry = p.exception_values + (static_cast<size_t>(k) * 10);
-    const uint32_t pos = ReadBE16(entry);
-    if (pos >= p.n || (null_bmp != nullptr &&
-                       (null_bmp[pos >> 3] & (0x80U >> (pos & 7U))) != 0)) {
-      continue;
-    }
-    if (PBitSOrderedMatch(op, ReadBE64(entry + 2), literal)) {
-      out_bits[pos >> 6] |= 1ULL << (pos & 63U);
-    }
-  }
-}
-
-uint32_t PaxChunk::PBitSNullAwareCount(const char* region, uint32_t param,
-                                       uint32_t n, const char* region_end,
-                                       const uint8_t* null_bmp, CompareOp op,
-                                       int64_t lit) {
-  if (n == 0) {
-    return 0;
-  }
-  std::vector<uint64_t> bits((static_cast<size_t>(n) + 63) / 64, 0);
-  PBitSCompareMask(region, param, n, region_end, op, lit, null_bmp,
-                   bits.data());
-  uint32_t count = 0;
-  for (uint64_t word : bits) {
-    count += static_cast<uint32_t>(__builtin_popcountll(word));
-  }
-  return count;
-}
-
-int64_t PaxChunk::PBitSFilteredSum(const char* region, uint32_t param,
-                                   uint32_t n, const char* region_end,
-                                   const uint8_t* null_bmp,
-                                   const uint64_t* sel_bits,
-                                   platform::Int128* sum128_out) {
-  if (sum128_out != nullptr) {
-    *sum128_out = 0;
-  }
-  PBitSRegion p;
-  if (!ParsePBitSRegion(region, n, param, region_end, &p)) {
-    return 0;
-  }
-  const std::vector<uint8_t> active = PBitSActiveBytes(p, null_bmp, sel_bits);
-  uint64_t normal_count = 0;
-  for (uint32_t i = 0; i < p.n; ++i) {
-    if ((active[i >> 3] & (0x80U >> (i & 7U))) != 0) {
-      ++normal_count;
-    }
-  }
-  const platform::Int128 base_extended =
-      (p.base & (1ULL << 63)) != 0
-          ? static_cast<platform::Int128>(p.base & ~(1ULL << 63)) +
-                (static_cast<platform::Int128>(1) << 63)
-          : static_cast<platform::Int128>(p.base);
-  platform::Int128 ordered_sum =
-      base_extended * static_cast<platform::Int128>(normal_count);
-  for (uint32_t b = 0; b < p.width; ++b) {
-    const unsigned char* plane = p.planes + (static_cast<size_t>(b) * p.stride);
-    uint64_t count = 0;
-    for (size_t i = 0; i < p.stride; ++i) {
-      count += static_cast<uint64_t>(
-          __builtin_popcount(static_cast<unsigned int>(plane[i] & active[i])));
-    }
-    ordered_sum += static_cast<platform::Int128>(count) *
-                   (static_cast<platform::Int128>(1) << (p.width - 1 - b));
-  }
-  platform::Int128 sum =
-      ordered_sum - (static_cast<platform::Int128>(normal_count) << 63);
-  for (uint32_t k = 0; k < p.exceptions; ++k) {
-    const char* entry = p.exception_values + (static_cast<size_t>(k) * 10);
-    const uint32_t pos = ReadBE16(entry);
-    if (pos >= p.n || (null_bmp != nullptr &&
-                       (null_bmp[pos >> 3] & (0x80U >> (pos & 7U))) != 0)) {
-      continue;
-    }
-    if (sel_bits != nullptr &&
-        (sel_bits[pos >> 6] & (1ULL << (pos & 63U))) == 0) {
-      continue;
-    }
-    sum += static_cast<int64_t>(ReadBE64(entry + 2) ^ (1ULL << 63));
-  }
-  if (sum128_out != nullptr) {
-    *sum128_out = sum;
-  }
-  return static_cast<int64_t>(sum);
-}
 
 // Only cw in {1, 2, 4} may be byte-expanded, and the reason is a CORRECTNESS
 // one, not a speed one: the expansion decodes a whole number of codes out of
@@ -748,62 +325,6 @@ bool RleDictMatch(PaxChunk::CompareOp op, int64_t v, int64_t lit) {
   return false;
 }
 
-// ---- Huffman dictionary (kHuffDict) compressed-domain kernel ---------------
-//
-// The inline frequency table turns the region into an exact histogram, so ANY
-// kHuffDict compressed-domain fold. Walks the canonical Huffman bitstream once
-// to build an exact per-symbol histogram `sfreq[]` (rather than trusting the
-// stored freq table, which may disagree on an unvalidated chunk), then folds
-// COUNT / filtered SUM over the d <= 1024 dictionary entries. Mirrors
-// ReduceColumn and TopKRegionCountSum.
-bool HuffDictRegionCountSum(const char* region, uint32_t n, uint32_t param,
-                            const char* region_end, PaxChunk::CompareOp op,
-                            int64_t lit, uint64_t* count_out,
-                            int64_t* sum_out) {
-  HuffDictRegion p;
-  if (count_out == nullptr || region == nullptr || region_end == nullptr ||
-      !ParseHuffDictRegion(region, n, param, region_end, &p)) {
-    return false;
-  }
-  HuffDictTables ht;
-  HuffDictBuildTables(p, &ht);
-  WordBitReader br(reinterpret_cast<const char*>(p.stream),
-                   reinterpret_cast<const char*>(p.stream + p.stream_len));
-  std::vector<uint64_t> sfreq(p.d, 0);
-  uint64_t invalid_zero_cnt = 0;
-  for (uint32_t row = 0; row < n; ++row) {
-    const uint32_t sym = HuffDictDecodeSym(ht, br);
-    if (sym < p.d) {
-      ++sfreq[sym];
-    } else {
-      ++invalid_zero_cnt;
-    }
-  }
-  uint64_t cnt = 0;
-  uint64_t sum = 0;
-  for (uint32_t s = 0; s < p.d; ++s) {
-    if (sfreq[s] == 0) {
-      continue;
-    }
-    const int64_t v = HuffDictAt(p, s);
-    if (!RleDictMatch(op, v, lit)) {
-      continue;
-    }
-    cnt += sfreq[s];
-    if (sum_out != nullptr) {
-      sum += static_cast<uint64_t>(v) * sfreq[s];
-    }
-  }
-  if (invalid_zero_cnt > 0 && RleDictMatch(op, 0, lit)) {
-    cnt += invalid_zero_cnt;
-  }
-  *count_out = cnt;
-  if (sum_out != nullptr) {
-    *sum_out = static_cast<int64_t>(sum);
-  }
-  return true;
-}
-
 // kTopk compressed-domain fold. Walks the nibble stream once to build an
 // exact per-code histogram `nfreq[]` (rather than trusting the stored freq
 // table, which may disagree on an unvalidated chunk), folds COUNT / filtered
@@ -901,145 +422,6 @@ bool TopKRegionCountSum(const char* region, uint32_t n, uint32_t param,
   return true;
 }
 
-// Per-tile predicate window over the ascending tile dictionary: the rank
-// math OpDictWindowForValue applies region-wide, scoped to d <= 64 entries.
-// Passing entries are one contiguous rank range [lo, lo+span); `clamp_pass`
-// is the verdict for hostile codes >= d (they decode as raw 0) and never
-// fires on encoder output or a validated region.
-void TileDictWindowForValue(const TileDictCursor& c, PaxChunk::CompareOp op,
-                            int64_t lit, uint64_t* lo, uint64_t* span,
-                            bool* clamp_pass) {
-  auto dict_at = [&](uint32_t i) {
-    return static_cast<int64_t>(
-        ReadBE64(c.dict + (static_cast<size_t>(i) * 8)));
-  };
-  auto lower_bound = [&](int64_t key) {
-    uint32_t a = 0;
-    uint32_t b = c.d;
-    while (a < b) {
-      const uint32_t m = a + ((b - a) / 2);
-      if (dict_at(m) < key) {
-        a = m + 1;
-      } else {
-        b = m;
-      }
-    }
-    return a;
-  };
-  auto upper_bound = [&](int64_t key) {
-    uint32_t a = 0;
-    uint32_t b = c.d;
-    while (a < b) {
-      const uint32_t m = a + ((b - a) / 2);
-      if (dict_at(m) <= key) {
-        a = m + 1;
-      } else {
-        b = m;
-      }
-    }
-    return a;
-  };
-  uint64_t wlo = 0;
-  uint64_t whi = c.d;
-  switch (op) {
-    case PaxChunk::CompareOp::kEq:
-      wlo = lower_bound(lit);
-      whi = (wlo < c.d && dict_at(static_cast<uint32_t>(wlo)) == lit) ? wlo + 1
-                                                                      : wlo;
-      break;
-    case PaxChunk::CompareOp::kLe:
-      whi = upper_bound(lit);
-      break;
-    case PaxChunk::CompareOp::kLt:
-      whi = lower_bound(lit);
-      break;
-    case PaxChunk::CompareOp::kGe:
-      wlo = lower_bound(lit);
-      break;
-    case PaxChunk::CompareOp::kGt:
-      wlo = upper_bound(lit);
-      break;
-  }
-  *lo = wlo;
-  *span = whi - wlo;
-  // Same contract as OpDictWindowForValue: a clamp code decodes as raw 0, so
-  // its verdict is `0 OP lit`, not the window position of dictionary rank 0.
-  *clamp_pass = RleDictMatch(op, static_cast<int64_t>(0), lit);
-}
-
-// kTileDict compressed-domain fold. Each tile's bracket [dict[0],
-// dict[d-1]] is a tile-local zone map: a tile wholly outside the predicate
-// window costs nothing, a wholly-inside tile contributes its full row count
-// with ZERO code reads, and only a window-straddling tile walks its codes --
-// at <= 6 bits per row of memory traffic instead of 8B values. COUNT and
-// filtered SUM fold in one pass; nulls participate as raw 0 exactly like
-// the decode path.
-bool TileDictRegionCountSum(const char* region, uint32_t n, uint32_t param,
-                            const char* region_end, PaxChunk::CompareOp op,
-                            int64_t lit, uint64_t* count_out,
-                            int64_t* sum_out) {
-  // region_end == nullptr is the ByteSliceNullAwareCount convention for a
-  // pre-validated region: the chain walk stays bounded by n and every read
-  // by the parsed d/rows, only the end-vs-region gate drops.
-  if (count_out == nullptr || region == nullptr || param != 0) {
-    return false;
-  }
-  TileDictCursor c;
-  if (!TileDictFirst(region, n, region_end, &c)) {
-    return false;
-  }
-  uint64_t cnt = 0;
-  uint64_t sum = 0;  // two's-complement u64 accumulator
-  for (;;) {
-    uint64_t lo = 0;
-    uint64_t span = 0;
-    bool clamp_pass = false;
-    TileDictWindowForValue(c, op, lit, &lo, &span, &clamp_pass);
-    if (span == 0 && !clamp_pass) {
-      // Wholly outside: the bracket skips the tile's codes entirely.
-    } else if (lo == 0 && span == c.d && (c.w == 0 || clamp_pass)) {
-      // Wholly inside: COUNT is the row count, no code read. Require the
-      // clamp verdict too: a tile of clamp codes (w == 0) is counted only
-      // when the clamp code actually satisfies the predicate. SUM still
-      // needs the per-code counts, so it walks the tile once.
-      cnt += c.rows;
-      if (sum_out != nullptr) {
-        if (c.w == 0) {
-          sum += static_cast<uint64_t>(static_cast<int64_t>(ReadBE64(c.dict))) *
-                 c.rows;
-        } else {
-          for (uint32_t j = 0; j < c.rows; ++j) {
-            sum += static_cast<uint64_t>(TileDictValueAt(c, j));
-          }
-        }
-      }
-    } else {
-      for (uint32_t j = 0; j < c.rows; ++j) {
-        const uint64_t code = c.w == 0
-                                  ? 0
-                                  : UnpackBitAt(c.codes,
-                                                static_cast<uint64_t>(j) *
-                                                    static_cast<uint64_t>(c.w),
-                                                c.w);
-        const bool hit = code < c.d ? (code - lo < span) : clamp_pass;
-        if (hit) {
-          ++cnt;
-          if (sum_out != nullptr) {
-            sum += static_cast<uint64_t>(TileDictValueAt(c, j));
-          }
-        }
-      }
-    }
-    if (!TileDictNext(&c)) {
-      break;
-    }
-  }
-  *count_out = cnt;
-  if (sum_out != nullptr) {
-    *sum_out = static_cast<int64_t>(sum);
-  }
-  return true;
-}
 // kRleIdx compressed-domain fold. Because the run values are sorted, the runs
 // passing a comparison are ONE contiguous window, whose endpoints are two value
 // bounds found by bisection -- so no run outside the window is ever touched.
@@ -1418,96 +800,6 @@ bool RleBpRegionCountSum(const char* region, uint32_t n, uint32_t param,
   return true;
 }
 
-bool Simple8bRegionCountSum(const char* region, uint32_t n, uint32_t param,
-                            const char* region_end, PaxChunk::CompareOp op,
-                            int64_t lit, uint64_t* count_out,
-                            int64_t* sum_out) {
-  if (count_out == nullptr || n == 0 || param == 0) {
-    return false;
-  }
-  if (region_end != nullptr &&
-      region + 8 + (static_cast<size_t>(param) * 8) > region_end) {
-    return false;
-  }
-  const uint64_t base_u = ReadBE64(region);
-  const auto s_op = static_cast<ScanOp>(op);
-  uint64_t count = 0;
-  uint64_t sum = 0;  // two's-complement u64 accumulator
-  uint64_t remaining = n;
-  const char* p = region + 8;
-  for (uint32_t w = 0; w < param && remaining > 0; ++w, p += 8) {
-    const uint64_t word = ReadBE64(p);
-    const auto sel = static_cast<uint32_t>(word >> 60);
-    const uint32_t cnt = kSimple8bSelCount[sel];
-    const uint32_t bits = kSimple8bSelBits[sel];
-    const auto avail = static_cast<uint32_t>(remaining);
-    const uint32_t take = cnt < avail ? cnt : avail;
-    // Word-level verdict from the [base, base+mask] value range: a word
-    // that cannot match costs one endpoint compare instead of a decode.
-    const Simple8bVerdict verdict =
-        Simple8bWordVerdict(bits, base_u, lit, s_op);
-    if (verdict == Simple8bVerdict::kNone) {
-      remaining -= take;
-      continue;
-    }
-    if (verdict == Simple8bVerdict::kAll && sum_out == nullptr) {
-      // Whole word passes: count it from the selector alone. Zero-width
-      // words (bits == 0) hit here too -- a 240-row run of the base value
-      // folds in O(1).
-      count += take;
-      remaining -= take;
-      continue;
-    }
-    const uint64_t mask = bits == 0 ? 0 : ((UINT64_C(1) << bits) - 1);
-    if (verdict == Simple8bVerdict::kAll) {
-      // SUM over a passing word still needs the offsets, but skip the
-      // per-value predicate: every row counts.
-      for (uint32_t j = 0; j < take; ++j) {
-        const uint64_t off = (word >> (bits * (cnt - 1 - j))) & mask;
-        sum += base_u + off;
-      }
-      count += take;
-    } else {
-      for (uint32_t j = 0; j < take; ++j) {
-        const uint64_t off = (word >> (bits * (cnt - 1 - j))) & mask;
-        if (Simple8bPasses(static_cast<int64_t>(base_u + off), s_op, lit)) {
-          ++count;
-          sum += base_u + off;
-        }
-      }
-    }
-    remaining -= take;
-  }
-  // Rows past the word walk decode as raw 0 (Int64RegionAt's fail-closed
-  // zeros); fold them like the kRle tail so count/sum match the decode path.
-  if (remaining > 0 && Simple8bPasses(static_cast<int64_t>(0), s_op, lit)) {
-    count += remaining;
-  }
-  *count_out = count;
-  if (sum_out != nullptr) {
-    *sum_out = static_cast<int64_t>(sum);
-  }
-  return true;
-}
-
-bool Rle8RegionCountSum(const char* region, uint32_t n, uint32_t param,
-                        const char* region_end, PaxChunk::CompareOp op,
-                        int64_t lit, uint64_t* count_out, int64_t* sum_out) {
-  if (count_out == nullptr) {
-    return false;
-  }
-  Rle8Region parsed;
-  if (!ParseRle8Region(region, n, param, region_end, &parsed)) {
-    return false;
-  }
-  std::array<uint64_t, 16> bits{};
-  if (!Rle8FillPredicateMask(parsed, op, lit, nullptr, bits.data())) {
-    return false;
-  }
-  *count_out = Rle8MaskRange(bits.data(), 0, n);
-  return sum_out == nullptr || Rle8SumMask(parsed, bits.data(), sum_out);
-}
-
 bool RleDeltaRegionCountSum(const char* region, uint32_t n, uint32_t param,
                             const char* region_end, PaxChunk::CompareOp op,
                             int64_t lit, uint64_t* count_out,
@@ -1658,118 +950,6 @@ bool OpRleRegionCountSum(const char* region, uint32_t n, uint32_t param,
   return true;
 }
 
-// ---- Binary interpolative coding (kInterp) compressed-domain kernel -------
-bool InterpRegionCountSum(const char* region, uint32_t n, uint32_t param,
-                          const char* region_end, PaxChunk::CompareOp op,
-                          int64_t lit, uint64_t* count_out, int64_t* sum_out) {
-  if (count_out == nullptr || region == nullptr || region_end == nullptr) {
-    return false;
-  }
-  platform::Int128 plo = 0, phi = 0;
-  if (!InterpWindowForValue(op, lit, &plo, &phi)) {
-    return false;
-  }
-  InterpRegion p;
-  if (!ParseInterpRegion(region, n, param, region_end, &p)) {
-    return false;
-  }
-  uint64_t cnt = 0;
-  platform::Int128 sum = 0;
-  for (uint32_t b = 0; b < p.ncp; ++b) {
-    const char* ck = p.ckpts + (static_cast<size_t>(b) * 16);
-    // SIGNED bracket domain: a sign-crossing block's u64 words sort
-    // backwards (see ParseInterpRegion).
-    const auto first =
-        static_cast<platform::Int128>(static_cast<int64_t>(ReadBE64(ck)));
-    const auto last =
-        static_cast<platform::Int128>(static_cast<int64_t>(ReadBE64(ck + 8)));
-    // The decoded values of block b provably lie inside [first, last] (the
-    // tree bounds close on them), so the bracket alone decides "cannot
-    // match" and -- when no sum is requested -- "all match" too.
-    if (last < plo || first > phi) {
-      continue;
-    }
-    if (sum_out == nullptr && first >= plo && last <= phi) {
-      const uint32_t s = b * kInterpBlockRows;
-      const uint32_t t = std::min(p.n, (b + 1) * kInterpBlockRows);
-      cnt += t - s;
-      continue;
-    }
-    InterpEvalBlock(p, b, plo, phi, nullptr, sum_out != nullptr, &cnt, &sum);
-  }
-  *count_out = cnt;
-  if (sum_out != nullptr) {
-    *sum_out = static_cast<int64_t>(sum);
-  }
-  return true;
-}
-
-platform::Int128 DeltaPForBracketSum(const char* bracket) {
-  const platform::Int128 high = static_cast<int64_t>(ReadBE64(bracket + 16));
-  const uint64_t low_bits = ReadBE64(bracket + 24);
-  return (high * (static_cast<platform::Int128>(1) << 64)) +
-         static_cast<platform::Int128>(low_bits);
-}
-
-bool DeltaPForRegionCountSum(const char* region, uint32_t n, uint32_t param,
-                             const char* region_end, PaxChunk::CompareOp op,
-                             int64_t lit, uint64_t* count_out,
-                             int64_t* sum_out) {
-  if (count_out == nullptr) {
-    return false;
-  }
-  platform::Int128 low_value = 0;
-  platform::Int128 high_value = 0;
-  if (!InterpWindowForValue(op, lit, &low_value, &high_value)) {
-    return false;
-  }
-  DeltaPForRegion parsed;
-  if (!ParseDeltaPForRegion(region, n, param, region_end, &parsed)) {
-    return false;
-  }
-
-  uint64_t count = 0;
-  platform::Int128 sum = 0;
-  for (uint32_t block = 0; block < parsed.blocks; ++block) {
-    const char* bracket =
-        parsed.brackets + (static_cast<size_t>(block) * kDeltaPForBracketBytes);
-    const auto first = static_cast<int64_t>(ReadBE64(bracket));
-    const auto last = static_cast<int64_t>(ReadBE64(bracket + 8));
-    if (static_cast<platform::Int128>(last) < low_value ||
-        static_cast<platform::Int128>(first) > high_value) {
-      continue;
-    }
-    const uint32_t start = block * kDeltaPForBlockRows;
-    const uint32_t rows =
-        std::min<uint32_t>(kDeltaPForBlockRows, parsed.n - start);
-    if (static_cast<platform::Int128>(first) >= low_value &&
-        static_cast<platform::Int128>(last) <= high_value) {
-      count += rows;
-      if (sum_out != nullptr) {
-        sum += DeltaPForBracketSum(bracket);
-      }
-      continue;
-    }
-    std::array<int64_t, kDeltaPForBlockRows> decoded{};
-    DecodeDeltaPForBlock(parsed, block, decoded.data());
-    for (uint32_t i = 0; i < rows; ++i) {
-      const platform::Int128 value = decoded[i];
-      if (value < low_value || value > high_value) {
-        continue;
-      }
-      ++count;
-      if (sum_out != nullptr) {
-        sum += value;
-      }
-    }
-  }
-  *count_out = count;
-  if (sum_out != nullptr) {
-    *sum_out = static_cast<int64_t>(sum);
-  }
-  return true;
-}
-
 namespace codec_benchmark {
 
 bool OpDictRangeFold(const EncodedBlock& block, int64_t low, int64_t high,
@@ -1848,32 +1028,33 @@ StatusOr<uint32_t> PaxChunk::ByteSliceNullAwareCount(const char* region,
     return StatusError(StatusCode::kCorrupt,
                        "ByteSliceNullAwareCount received null or empty region");
   }
-  // BSI fast path: slice-parallel mask + popcount, no value materialization.
-  if (s == Scheme::kByteSlice && n <= 1024) {
-    const auto w = static_cast<uint8_t>(region[0]);
-    const size_t stride = (static_cast<size_t>(n) + 7) / 8;
-    const size_t need_bytes = 1 + (static_cast<size_t>(w) * stride);
-    if (w != 0 && w <= 64 && w == static_cast<uint8_t>(param) &&
-        (region_end == nullptr ||
-         std::cmp_greater_equal(region_end - region, need_bytes))) {
-      std::array<uint64_t, 16> bits{};
-      ByteSliceCompareMask(region, n, op, lit, null_bmp, bits.data());
-      uint64_t cnt = 0;
-      const size_t words = (static_cast<size_t>(n) + 63) / 64;
-      for (size_t k = 0; k < words; ++k) {
-        cnt += static_cast<uint64_t>(__builtin_popcountll(bits[k]));
-      }
-      return static_cast<uint32_t>(cnt);
+  if (s == Scheme::kArith) {
+    const size_t bmp_bytes = (static_cast<size_t>(n) + 7U) / 8U;
+    if ((region_end != nullptr &&
+         std::cmp_less(region_end - region, 23U + bmp_bytes))) {
+      return StatusError(StatusCode::kCorrupt,
+                         "truncated kArith region in ByteSliceNullAwareCount");
     }
-  }
-  // Simple-8b fast path: word-level range skip + zero-word range sets, no
-  // per-value decode for pruned words. Null rows fall back to the generic
-  // loop below (the word fold has no per-row null gate).
-  if (s == Scheme::kSimple8b && null_bmp == nullptr) {
-    uint64_t cnt = 0;
-    if (Simple8bRegionCountSum(region, n, param, region_end, op, lit, &cnt,
-                               nullptr)) {
-      return static_cast<uint32_t>(cnt);
+    const uint64_t step = ReadBE64(region + 8);
+    const auto ischeme = static_cast<uint8_t>(region[16]);
+    const uint32_t nexc = ReadBE16(region + 21);
+    if (step == 0 || nexc != param || nexc > n ||
+        (nexc > 0 && !InnerSchemeOk(ischeme))) {
+      return StatusError(StatusCode::kCorrupt,
+                         "invalid kArith header in ByteSliceNullAwareCount");
+    }
+    uint32_t ones = 0;
+    for (size_t i = 0; i < bmp_bytes; ++i) {
+      auto byte = static_cast<uint8_t>(region[23 + i]);
+      if (i + 1 == bmp_bytes && (n & 7U) != 0U) {
+        byte &= static_cast<uint8_t>(0xFFU << (8U - (n & 7U)));
+      }
+      ones += static_cast<uint32_t>(__builtin_popcount(byte));
+    }
+    if (ones != n - nexc) {
+      return StatusError(
+          StatusCode::kCorrupt,
+          "inconsistent kArith bitmap in ByteSliceNullAwareCount");
     }
   }
   // kRleIdx fast path: the sorted run values make the matching runs one
@@ -1884,77 +1065,6 @@ StatusOr<uint32_t> PaxChunk::ByteSliceNullAwareCount(const char* region,
     uint64_t cnt = 0;
     if (RleIdxRegionCountSum(region, n, param, region_end, op, lit, &cnt,
                              nullptr)) {
-      return static_cast<uint32_t>(cnt);
-    }
-  }
-  // kHuffDict fast path: the exact frequency table answers COUNT as a closed
-  // form over the d symbols -- zero bitstream reads, zero row decode, no
-  // run/progression structure required. Null rows fall back to the generic
-  // loop below (the histogram fold has no per-row null gate).
-  if (s == Scheme::kHuffDict && null_bmp == nullptr) {
-    uint64_t cnt = 0;
-    if (HuffDictRegionCountSum(region, n, param, region_end, op, lit, &cnt,
-                               nullptr)) {
-      return static_cast<uint32_t>(cnt);
-    }
-  }
-  // kPostings fast path: the exact count table answers COUNT as a closed
-  // form over the lists the predicate passes -- zero bitstream reads, zero
-  // row decode, any row order. A null bitmap is corrected analytically: the
-  // closed form folds the RAW-value histogram (nulls are raw 0 by the
-  // the reference-computation convention), and the null-aware count excludes
-  // null rows, so the null rows are subtracted exactly when raw 0 matches the
-  // literal. (The generic loop below cannot serve this scheme with a null
-  // region_end: the Rice stream has no self-described length.)
-  if (s == Scheme::kPostings) {
-    uint64_t cnt = 0;
-    if (PostingsRegionCountSum(region, n, param, region_end, op, lit, &cnt,
-                               nullptr)) {
-      if (null_bmp != nullptr) {
-        uint64_t nulls = 0;
-        for (uint32_t i = 0; i < n; ++i) {
-          if ((null_bmp[i >> 3] >> (7 - (i & 7)) & 1) != 0) {
-            ++nulls;
-          }
-        }
-        bool zero_matches = false;
-        switch (op) {
-          case CompareOp::kEq:
-            zero_matches = lit == 0;
-            break;
-          case CompareOp::kLe:
-            zero_matches = lit >= 0;
-            break;
-          case CompareOp::kLt:
-            zero_matches = lit > 0;
-            break;
-          case CompareOp::kGe:
-            zero_matches = lit <= 0;
-            break;
-          case CompareOp::kGt:
-            zero_matches = lit < 0;
-            break;
-        }
-        if (zero_matches && cnt >= nulls) {
-          cnt -= nulls;
-        }
-      }
-      return static_cast<uint32_t>(cnt);
-    }
-    // Parse failure: the generic loop below cannot serve kPostings (no
-    // self-described length => Int64RegionAt degrades every row to 0), so
-    // surface corruption instead of counting `0 OP lit`.
-    return StatusError(StatusCode::kCorrupt,
-                       "kPostings COUNT fold failed to decode region");
-  }
-  // kTileDict fast path: bracket-pruned per-tile fold -- a wholly-outside
-  // tile costs nothing, a wholly-inside tile is its row count with zero
-  // code reads, a straddling tile walks <= 6-bit codes. Null rows fall
-  // back to the generic loop below (the fold has no per-row null gate).
-  if (s == Scheme::kTileDict && null_bmp == nullptr) {
-    uint64_t cnt = 0;
-    if (TileDictRegionCountSum(region, n, param, region_end, op, lit, &cnt,
-                               nullptr)) {
       return static_cast<uint32_t>(cnt);
     }
   }
@@ -2681,17 +1791,6 @@ StatusOr<PaxChunk> PaxChunk::BuildFromSortedRun(const SortedRun& run,
               static_cast<uint32_t>(footer.row_counts.size() - 1);
           for (slot_t c = 0; c < footer.column_count && !kNoInvIdx; ++c) {
             if (!prof[c].is_i64) {
-              continue;
-            }
-            // A kPostings cell IS the inverted index: the codec carries the
-            // posting lists compressed behind the exact count table, so the
-            // raw footer copy would be dead weight (every query path this
-            // index serves falls back to the scan kernels, which hit the
-            // closed forms on these cells).
-            const size_t ecell =
-                (static_cast<size_t>(rg_idx) * footer.column_count) + c;
-            if (static_cast<Scheme>(footer.encodings[ecell]) ==
-                Scheme::kPostings) {
               continue;
             }
             const auto& post = prof[c].postings;
@@ -4065,48 +3164,6 @@ void FillIntSeqCursors(const PaxChunk& chunk,
   }
 }
 
-// Serve one kD2Pfor cell through a sequential-cursor state (armed/loc/val/sd
-// owned by the caller: the iterator's SeqCol or a thread-local column-read
-// cursor). The checkpoint replay mirrors D2PforValueAt exactly (same
-// unsigned-wrapping accumulators and guard set -- the scheme's contract),
-// then arms the running (v, sd) pair so the next loc == prev + 1 advances
-// by two adds instead of replaying from the checkpoint again. Rows that hit
-// the checkpoint shortcut (loc == block start) cannot arm: the stored pair
-// would not yet satisfy the invariant.
-uint64_t D2PforValueAtArmed(const D2PforRegion& p, uint32_t loc, bool* armed,
-                            uint32_t* run_loc, uint64_t* run_val,
-                            uint64_t* run_sd) {
-  const uint32_t b = loc / kD2PforCheckpointEvery;
-  if (b >= p.ncp) {
-    *armed = false;
-    return 0;
-  }
-  uint64_t val = ReadBE64(p.ckpt + (static_cast<size_t>(b) * 16));
-  uint64_t sd = ReadBE64(p.ckpt + (static_cast<size_t>(b) * 16) + 8);
-  const uint32_t r = std::min<uint32_t>(b * kD2PforCheckpointEvery, p.n - 1);
-  if (loc <= r) {
-    *armed = false;
-    return val;
-  }
-  if (r != 0) {
-    sd += static_cast<uint64_t>(D2PforSecondDiff(p, r - 1));
-  }
-  for (uint32_t m = r; m < loc; ++m) {
-    val += sd;
-    if (m + 2 < p.n) {
-      sd += static_cast<uint64_t>(D2PforSecondDiff(p, m));
-    }
-  }
-  // After the loop: (val, sd) == (v[loc], sd[loc]) whenever loc+1 < n (the
-  // final iteration's guarded dd update produced sd[loc]); only that state
-  // may arm the cursor.
-  *armed = (static_cast<size_t>(loc) + 1 < p.n);
-  *run_val = val;
-  *run_sd = sd;
-  *run_loc = loc;
-  return val;
-}
-
 }  // namespace
 
 Status PaxChunk::ReadRowInto(size_t global_row_index, const Schema& sc,
@@ -4162,8 +3219,6 @@ Status PaxChunk::ReadRowIntoImpl(size_t global_row_index, const Schema& sc,
     const auto loc = static_cast<uint32_t>(global_row_index - cache->seq_lo);
     row_out->values_.resize(footer_.column_count);
     for (slot_t c = 0; c < footer_.column_count; ++c) {
-      // Non-const: the D2Pfor sequential cursor carries its (v, sd) state
-      // through this loop (the cache is iterator-owned).
       VarcharGroupCache::SeqCol& cur = cache->seq_cols[c];
       Value& slot = row_out->values_[c];
       if (cur.kind == 0) {
@@ -4191,38 +3246,6 @@ Status PaxChunk::ReadRowIntoImpl(size_t global_row_index, const Schema& sc,
         continue;
       }
       if (cur.kind == 2) {
-        // D2Pfor sequential cursor: loc == prev+1 serves off the carried
-        // (v, sd) prefix-sum state; everything else replays the checkpoint
-        // walk from the resolve-time parse (no per-row re-parse). Bits
-        // match the generic Int64AtFast arm exactly (same replay contract).
-        if (cur.d2p_ok) {
-          const D2PforRegion p{.ckpt = cur.d2p_ckpt,
-                               .inner = cur.d2p_inner,
-                               .n = cur.d2p_n,
-                               .ncp = cur.d2p_ncp};
-          uint64_t bits = 0;
-          if (cur.d2p_armed && loc == cur.d2p_loc + 1) {
-            const uint64_t v = cur.d2p_val + cur.d2p_sd;
-            if (static_cast<size_t>(cur.d2p_loc) + 2 < cur.d2p_n) {
-              cur.d2p_sd +=
-                  static_cast<uint64_t>(D2PforSecondDiff(p, cur.d2p_loc));
-            }
-            cur.d2p_val = v;
-            cur.d2p_loc = loc;
-            bits = v;
-          } else {
-            bits = D2PforValueAtArmed(p, loc, &cur.d2p_armed, &cur.d2p_loc,
-                                      &cur.d2p_val, &cur.d2p_sd);
-          }
-          if (cur.is_double) {
-            double d = NAN;
-            memcpy(&d, &bits, sizeof(d));
-            slot.SetDouble(d);
-          } else {
-            slot.SetInt64(static_cast<int64_t>(bits));
-          }
-          continue;
-        }
         const auto bits = static_cast<uint64_t>(
             Int64AtFast(cur.region, cur.scheme, cur.prm, cache->seq_rc, loc,
                         cur.region_end, cur.ef_dir));
@@ -4570,19 +3593,6 @@ Status PaxChunk::ResolveSeqCursors(uint32_t g, const Schema& sc,
     if (!is_num) {
       cur.fsst = FsstViewAt(off_idx);
     }
-    // D2Pfor sequential cursor: hoist the region parse out of the per-row
-    // path. On a parse failure the column keeps taking the generic
-    // Int64AtFast arm (which re-parses and fail-closes the same way).
-    if (cur.scheme == Scheme::kD2Pfor) {
-      D2PforRegion p;
-      if (ParseD2PforRegion(cur.region, rc, cur.prm, cur.region_end, &p)) {
-        cur.d2p_ok = true;
-        cur.d2p_ckpt = p.ckpt;
-        cur.d2p_inner = p.inner;
-        cur.d2p_n = p.n;
-        cur.d2p_ncp = p.ncp;
-      }
-    }
   }
   cache->seq_group = g;
   cache->seq_lo = rg_prefix_[g];
@@ -4774,60 +3784,6 @@ StatusOr<Value> PaxChunk::ReadColumnValue(size_t global_row_index,
         return Value();
       }
       const ValueType vt = sc.GetColumn(col_idx).Type();
-      // kD2Pfor sequential cursor: the chunk is immutable, so the only
-      // mutable state is this thread's cursor, keyed on the chunk instance id
-      // plus region identity (pointer equality alone is not safe across chunk
-      // destruction and heap address reuse).
-      // Sequential column walks (the columnar-scan shape) then cost two
-      // adds per row instead of a checkpoint replay; any jump re-parses
-      // nothing and just replays the walk (same bits as Int64AtFast).
-      if (s == Scheme::kD2Pfor) {
-        struct ColCursor {
-          bool parse_ok = false;
-          bool armed = false;
-          uint32_t loc = 0;
-          uint64_t val = 0;
-          uint64_t sd = 0;
-          uint32_t rc = 0;
-          uint32_t prm = 0;
-          uint64_t chunk_id = 0;
-          const char* region = nullptr;
-          const char* region_end = nullptr;
-          D2PforRegion p{};
-        };
-        static thread_local ColCursor cur;
-        if (cur.chunk_id != instance_id_ || cur.region != region ||
-            cur.region_end != region_end || cur.prm != prm || cur.rc != rc) {
-          cur.chunk_id = instance_id_;
-          cur.region = region;
-          cur.region_end = region_end;
-          cur.prm = prm;
-          cur.rc = rc;
-          cur.armed = false;
-          cur.parse_ok = ParseD2PforRegion(region, rc, prm, region_end, &cur.p);
-        }
-        if (cur.parse_ok) {
-          uint64_t bits = 0;
-          if (cur.armed && local == cur.loc + 1) {
-            const uint64_t v = cur.val + cur.sd;
-            if (static_cast<size_t>(cur.loc) + 2 < cur.p.n) {
-              cur.sd += static_cast<uint64_t>(D2PforSecondDiff(cur.p, cur.loc));
-            }
-            cur.val = v;
-            cur.loc = static_cast<uint32_t>(local);
-            bits = v;
-          } else {
-            bits = D2PforValueAtArmed(cur.p, static_cast<uint32_t>(local),
-                                      &cur.armed, &cur.loc, &cur.val, &cur.sd);
-          }
-          if (vt == ValueType::kInt64) {
-            return Value(static_cast<int64_t>(bits));
-          }
-          double d = NAN;
-          memcpy(&d, &bits, sizeof(d));
-          return Value(d);
-        }
-      }
       if (vt == ValueType::kInt64) {
         return Value(Int64AtFast(region, s, prm, rc,
                                  static_cast<uint32_t>(local), region_end,
@@ -4919,15 +3875,11 @@ bool PgmWindowLowerBound(const PaxChunk& chunk, slot_t kci, const Schema& sc,
 }  // namespace
 
 Status PaxChunk::PointLookup(int64_t key_value, const Schema& sc,
-                             size_t* row_index_out,
-                             WorkloadTracker* workload) const {
+                             size_t* row_index_out) const {
   slot_t kci = footer_.key_column_index;
   if (kci >= footer_.column_count || !IsSignedInt64PushdownColumn(sc, kci) ||
       footer_.key_column_type != static_cast<uint8_t>(ValueType::kInt64)) {
     return Status::kNotImplemented;
-  }
-  if (workload != nullptr) {
-    workload->RecordPointLookup(sc, kci);
   }
   // Fast path: hash index first (O(1), zone-map independent). A hit answers
   // directly and a verified miss may fall through to the zone-map/PGM paths,
@@ -5487,15 +4439,11 @@ Status PaxChunk::HashLookup(int64_t key_value, size_t* row_index_out) const {
 }
 
 Status PaxChunk::LowerBoundIndex(int64_t key_value, const Schema& sc,
-                                 size_t* index_out,
-                                 WorkloadTracker* workload) const {
+                                 size_t* index_out) const {
   slot_t kci = footer_.key_column_index;
   if (kci >= footer_.column_count || !IsSignedInt64PushdownColumn(sc, kci) ||
       footer_.key_column_type != static_cast<uint8_t>(ValueType::kInt64)) {
     return Status::kNotImplemented;
-  }
-  if (workload != nullptr) {
-    workload->RecordSortKey(sc, kci);
   }
   // Learned path: the PGM window is airtight on well-formed chunks (true
   // lower bound inside [pred-eps-1, pred+eps+1]), so a completed window
@@ -5791,11 +4739,12 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
                             uint64_t iprm, uint64_t cnt,
                             bool allow_pfor = false) -> uint64_t {
       switch (ischeme) {
-        case 0:  // PLAIN: cnt x 8B
+        case static_cast<uint64_t>(
+            PaxChunk::Scheme::kPlain):  // PLAIN: cnt x 8B
           return cnt * 8;
-        case 1:  // CONST: 8B
+        case static_cast<uint64_t>(PaxChunk::Scheme::kConst):  // CONST: 8B
           return 8;
-        case 2: {  // RLE: header run count must echo the stored param
+        case static_cast<uint64_t>(PaxChunk::Scheme::kRle): {  // RLE
           if (iprm == 0 || iprm > cnt) {
             return UINT64_MAX;
           }
@@ -5804,21 +4753,13 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           }
           return 4 + (12 * iprm);
         }
-        case 3: {  // FOR-BA: [base 8B][cnt x bpv B]
+        case static_cast<uint64_t>(PaxChunk::Scheme::kForBp): {  // FOR-BA
           if (iprm < 1 || iprm > 8) {
             return UINT64_MAX;
           }
           return 8 + (cnt * iprm);
         }
-        case 53: {  // SIMD-FOR: [base 8B][groups of 4 aligned lanes]
-          if (iprm == 0 || iprm > 64 ||
-              !SimdForWidthOk(static_cast<uint32_t>(iprm))) {
-            return UINT64_MAX;
-          }
-          return SimdForExtent(static_cast<uint32_t>(cnt),
-                               static_cast<uint32_t>(iprm));
-        }
-        case 4: {  // DICT: header code count must echo the stored param
+        case static_cast<uint64_t>(PaxChunk::Scheme::kDict): {  // DICT
           if (iprm == 0 || iprm > 65535) {
             return UINT64_MAX;
           }
@@ -5828,7 +4769,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           const auto cw = static_cast<uint64_t>(BitsNeeded(iprm - 1));
           return 2 + ((cnt * cw + 7) / 8) + (8 * iprm);
         }
-        case 8: {  // BitWeave: header width byte must echo the stored param
+        case static_cast<uint64_t>(PaxChunk::Scheme::kBitWeave): {  // BitWeave
           if (iprm == 0 || iprm > 64) {
             return UINT64_MAX;
           }
@@ -5837,7 +4778,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           }
           return 9 + ((cnt * iprm + 7) / 8);
         }
-        case 16: {  // PFOR: [base 8B][w u8][nexc u16][cnt x w bits][exc]
+        case static_cast<uint64_t>(PaxChunk::Scheme::kPfor): {  // PFOR
           if (!allow_pfor || iprm == 0 || iprm > 64) {
             return UINT64_MAX;
           }
@@ -5878,19 +4819,13 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
       // the same name, and -Wshadow rightly flags the reuse.
       uint64_t region_need = 0;
       switch (scheme) {
-        case 0:  // PLAIN: int64 8B/row or varchar 4B len + bytes per row
-          // The footer does not carry per-column types, so only the varchar
-          // 4B/row floor is provable here: an int64 PLAIN cell could pass
-          // validation at half its true size. The decoders re-check the
-          // 8B/row extent against region_end (Int64RegionAt / the bulk
-          // paths) and yield defined zeros instead of reading into the
-          // successor cell.
+        case static_cast<uint64_t>(PaxChunk::Scheme::kPlain):
           region_need = 4 * n;
           break;
-        case 1:  // CONST: one [8B i64] or [u32 len + bytes] entry
+        case static_cast<uint64_t>(PaxChunk::Scheme::kConst):
           region_need = 4;
           break;
-        case 2:  // RLE: [runs u32][{value 8B}{len u32}] x runs
+        case static_cast<uint64_t>(PaxChunk::Scheme::kRle):
           if (prm == 0 || prm > n) {
             trace(81, prm);
             return w;
@@ -5901,33 +4836,14 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           }
           region_need = 4 + (12 * prm);
           break;
-        case 3:  // FOR-BA: [base 8B][rc*bpv LE offsets]
+        case static_cast<uint64_t>(PaxChunk::Scheme::kForBp):
           if (prm == 0 || prm > 8) {
             trace(82, prm);
             return w;
           }
           region_need = 8 + (n * prm);
           break;
-        case 53: {  // SIMD-FOR: [base 8B][group: 4 lanes x 8B BE]
-          // The width must be one the four-lane layout can express, and the
-          // extent is DERIVED from n and w rather than read from the bytes, so
-          // there is no count field to under-state: a region that decodes is
-          // exactly SimdForExtent(n, prm) bytes, and anything shorter is
-          // rejected here rather than walked off the end later.
-          if (prm == 0 || prm > 64 ||
-              !SimdForWidthOk(static_cast<uint32_t>(prm))) {
-            trace(156, prm);
-            return w;
-          }
-          if (have < kSimdForHeaderBytes) {
-            trace(156, have);
-            return w;
-          }
-          region_need = SimdForExtent(static_cast<uint32_t>(n),
-                                      static_cast<uint32_t>(prm));
-          break;
-        }
-        case 4: {  // DICT: [ncodes u16][packed codes][dict entries]
+        case static_cast<uint64_t>(PaxChunk::Scheme::kDict): {
           if (prm == 0 || prm > 65535) {
             trace(83, prm);
             return w;
@@ -5942,108 +4858,8 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
               2 + ((n * static_cast<uint64_t>(cw) + 7) / 8) + (4 * prm);
           break;
         }
-        case 55: {  // S4: [base 8B][nblk u8][w x nblk][lo x nblk][ck x
-                    // nblk-1][payload]
-          // nblk is DERIVED from n and pinned here, so a hostile region cannot
-          // claim a different block count. Every width is checked before it is
-          // used to size a payload, and the extent is computed FROM the width
-          // table, so a region that decodes is exactly as long as its own
-          // widths say.
-          if (have < 9) {
-            trace(157, have);
-            return w;
-          }
-          const uint64_t nblk = (n + kS4Block - 1) / kS4Block;
-          if (nblk == 0 || rd(off + 8, 1) != nblk) {
-            trace(157, rd(off + 8, 1));
-            return w;
-          }
-          region_need = 9 + nblk + (8 * nblk) + (8 * (nblk - 1));
-          if (region_need > have) {
-            trace(157, have);
-            return w;
-          }
-          uint64_t payload = 0;
-          for (uint64_t blk = 0; blk < nblk; ++blk) {
-            const uint64_t bw = rd(off + 9 + blk, 1);
-            if (bw < 1 || bw > 64) {
-              trace(157, bw);
-              return w;
-            }
-            const uint64_t rows =
-                std::min<uint64_t>(kS4Block, n - (blk * kS4Block));
-            payload += (rows * bw + 7) / 8;
-          }
-          region_need += payload;
-          if (region_need > have) {
-            trace(157, have);
-            return w;
-          }
-          // The semantic replay. This scheme's appeal is that a point lookup
-          // READS its seek word and trusts it, so a seek word that is not the
-          // value of its block's first row would make a point read return a
-          // different value than a scan of the same row -- and no other check
-          // in this file can see that. Replaying the region and pinning every
-          // seek word to the running value is what makes the O(1) probe safe.
-          //
-          // The replay also re-derives each block's widest offset and requires
-          // it to match the stored width. That is a canonicality rule, the same
-          // shape as kHuffDict's Kraft check: it refuses a region padded with
-          // bits it does not need, so a hostile image cannot buy slack width
-          // and a reader cannot disagree with the encoder about how wide the
-          // block really is.
-          {
-            const char* packed =
-                b.data() + off + 9 + nblk + (8 * nblk) + (8 * (nblk - 1));
-            const auto base = static_cast<int64_t>(rd(off, 8));
-            int64_t run = base;
-            uint64_t boff = 0;  // BYTE offset into `packed`
-            for (uint64_t blk = 0; blk < nblk; ++blk) {
-              const int bwid = static_cast<int>(rd(off + 9 + blk, 1));
-              const auto lo =
-                  static_cast<int64_t>(rd(off + 9 + nblk + (8 * blk), 8));
-              const uint64_t rows =
-                  std::min<uint64_t>(kS4Block, n - (blk * kS4Block));
-              if (blk != 0) {
-                const auto seek = static_cast<int64_t>(
-                    rd(off + 9 + nblk + (8 * nblk) + (8 * (blk - 1)), 8));
-                if (seek != run) {
-                  trace(157, static_cast<uint64_t>(seek));
-                  return w;
-                }
-              }
-              // Block payloads are BYTE-aligned (the encoder packs each block
-              // separately), so the walk advances a BYTE offset. Scaling it by
-              // the WIDTH instead agrees only when w == 8.
-              uint64_t maxw = 0;
-              // Unsigned, like the decoders: a region that walks off both int64
-              // ends must still replay deterministically here, or validation
-              // would reject an image the encoder legitimately produced.
-              auto prev = static_cast<uint64_t>(blk == 0 ? base : run);
-              const auto ulo = static_cast<uint64_t>(lo);
-              for (uint64_t t = 0; t < rows; ++t) {
-                const uint64_t word = UnpackBitAt(
-                    packed, (boff * 8) + (t * static_cast<uint64_t>(bwid)),
-                    bwid);
-                maxw = std::max(word, maxw);
-                prev += ulo + word;
-              }
-              run = static_cast<int64_t>(prev);
-              const uint64_t want =
-                  BitsNeeded(maxw) == 0
-                      ? uint64_t{1}
-                      : static_cast<uint64_t>(BitsNeeded(maxw));
-              if (std::cmp_not_equal(want, bwid)) {
-                trace(157, static_cast<uint64_t>(bwid));
-                return w;
-              }
-              boff += (rows * static_cast<uint64_t>(bwid) + 7) / 8;
-            }
-          }
-          break;
-        }
-        case 56: {  // TOPK: [d u16][nexc u16][hot 15x8B][freq 15xu16]
-                    // [ischeme u8][iparam u32][nibbles ceil(n/2)][inner]
+        case static_cast<uint64_t>(PaxChunk::Scheme::kTopk): {
+          // [ischeme u8][iparam u32][nibbles ceil(n/2)][inner]
           // Every downstream extent the decoders derive comes from the
           // header fields, so all of them are pinned here -- including a
           // FULL nibble-stream walk histogrammed against the stored
@@ -6112,7 +4928,8 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
             region_need = kWalkHeader + nib + ineed;
           } else {
             // nexc == 0: no inner bytes may hide past the nibble stream.
-            if (ischeme != 0 || iprm != 0) {
+            if (ischeme != static_cast<uint64_t>(PaxChunk::Scheme::kPlain) ||
+                iprm != 0) {
               trace(158, ischeme);
               return w;
             }
@@ -6148,394 +4965,11 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           }
           break;
         }
-        case 57: {  // SFOR: [s u8][ng u16][dir ng x (msb 8B][base 8B]
-                    //   [row_start u16][w u8])][per-group byte-aligned
-                    //   payloads]
-          // The header drives every extent a reader derives, so it is all
-          // pinned here -- plus a FULL replay: the group table must tile
-          // [0, n) with strictly ascending msb (the disjointness the
-          // predicate brackets prune on), each stored width must equal its
-          // group's widest delta (the kS4 canonicality rule -- no slack
-          // bits), and base+maxdelta must stay under 2^s (the reconstruction
-          // must not carry into the msb, or brackets and values disagree).
-          if (n == 0 || have < 3) {
-            trace(159, have);
-            return w;
-          }
-          const uint64_t s = rd(off, 1);
-          const uint64_t ng = rd(off + 1, 2);
-          if (s < 1 || s > 63 || prm != s || ng == 0 || ng > n) {
-            trace(159, s);
-            return w;
-          }
-          if (3 + (19 * ng) > have) {
-            trace(159, have);
-            return w;
-          }
-          const uint64_t lsb_mask = (UINT64_C(1) << s) - 1;
-          uint64_t payload_bytes = 0;
-          uint64_t prev_rs = 0;
-          uint64_t prev_msb = 0;
-          const uint64_t dirbase = off + 3;
-          for (uint64_t gidx = 0; gidx < ng; ++gidx) {
-            const uint64_t ent = dirbase + (gidx * 19);
-            const uint64_t msb = rd(ent, 8);
-            const uint64_t base = rd(ent + 8, 8);
-            const uint64_t rs = rd(ent + 16, 2);
-            const uint64_t gw = rd(ent + 18, 1);
-            if (gw > s || base > lsb_mask) {
-              trace(159, gw);
-              return w;
-            }
-            if (gidx == 0) {
-              if (rs != 0) {
-                trace(159, rs);
-                return w;
-              }
-            } else {
-              if (rs <= prev_rs || msb <= prev_msb) {
-                trace(159, rs);
-                return w;
-              }
-            }
-            prev_rs = rs;
-            prev_msb = msb;
-            const uint64_t rows =
-                (gidx + 1 == ng) ? n - rs : rd(ent + 19 + 16, 2) - rs;
-            payload_bytes += (rows * gw + 7) / 8;
-          }
-          if (prev_rs >= n) {
-            trace(159, prev_rs);
-            return w;
-          }
-          region_need = 3 + (19 * ng) + payload_bytes;
-          if (region_need > have) {
-            trace(159, have);
-            return w;
-          }
-          // Semantic replay: unpack each group's deltas, require the widest
-          // to match the stored width exactly, and require base+maxdelta to
-          // fit under 2^s. The random-access probe trusts base/w/msb, so a
-          // hand-built footer padded with slack width (or a base whose group
-          // overflows into the prefix) must not validate.
-          {
-            uint64_t boff = 0;
-            for (uint64_t gidx = 0; gidx < ng; ++gidx) {
-              const uint64_t ent = dirbase + (gidx * 19);
-              const uint64_t base = rd(ent + 8, 8);
-              const uint64_t gw = rd(ent + 18, 1);
-              const uint64_t rs = rd(ent + 16, 2);
-              const uint64_t rows =
-                  (gidx + 1 == ng) ? n - rs : rd(ent + 19 + 16, 2) - rs;
-              if (gw != 0) {
-                uint64_t maxd = 0;
-                for (uint64_t t = 0; t < rows; ++t) {
-                  const uint64_t delta =
-                      UnpackBitAt(b.data() + off + 3 + (19 * ng),
-                                  (boff * 8) + (t * gw), static_cast<int>(gw));
-                  maxd = std::max(delta, maxd);
-                }
-                if (std::cmp_not_equal(BitsNeeded(maxd), gw)) {
-                  trace(159, maxd);
-                  return w;
-                }
-                if (base + maxd > lsb_mask) {
-                  trace(159, maxd);
-                  return w;
-                }
-              }
-              boff += (rows * gw + 7) / 8;
-            }
-          }
-          break;
-        }
-        case 60: {  // EXPFOR: [ng u16][dir ng x (gkey u16][base u64]
-                    //   [row_start u16][w u8])][per-run byte-aligned payloads]
-          // The header drives every extent a reader derives, so it is all
-          // pinned here -- plus a FULL replay mirroring case 57: the run
-          // table must tile [0, n) (the directory is IN ROW ORDER -- bands
-          // of an unsorted column interleave, so there is NO gkey ordering
-          // to pin), each gkey must be a finite band (0xffe cap: 0xfff is
-          // exponent 0x7ff, NaN/Inf), each stored width must equal its run's
-          // widest mantissa offset (the kS4/kSfor canonicality rule -- no slack
-          // bits), and base + maxoffset must stay under 2^52 (the
-          // reconstruction must not carry into the band bits, or brackets and
-          // values disagree).
-          if (n == 0 || have < 2) {
-            trace(160, have);
-            return w;
-          }
-          const uint64_t ng = rd(off, 2);
-          if (prm != 0 || ng == 0 || ng > n) {
-            trace(160, ng);
-            return w;
-          }
-          if (2 + (13 * ng) > have) {
-            trace(160, have);
-            return w;
-          }
-          uint64_t payload_bytes = 0;
-          uint64_t prev_rs = 0;
-          const uint64_t dirbase = off + 2;
-          for (uint64_t gidx = 0; gidx < ng; ++gidx) {
-            const uint64_t ent = dirbase + (gidx * 13);
-            const uint64_t gkey = rd(ent, 2);
-            const uint64_t base = rd(ent + 2, 8);
-            const uint64_t rs = rd(ent + 10, 2);
-            const uint64_t gw = rd(ent + 12, 1);
-            if (gkey == 0 || gkey > 0xffe || base > (UINT64_C(1) << 52) - 1 ||
-                gw > 52) {
-              trace(160, gw);
-              return w;
-            }
-            if (gidx == 0) {
-              if (rs != 0) {
-                trace(160, rs);
-                return w;
-              }
-            } else {
-              if (rs <= prev_rs) {
-                trace(160, rs);
-                return w;
-              }
-            }
-            prev_rs = rs;
-            const uint64_t rows =
-                (gidx + 1 == ng) ? n - rs : rd(ent + 13 + 10, 2) - rs;
-            payload_bytes += (rows * gw + 7) / 8;
-          }
-          if (prev_rs >= n) {
-            trace(160, prev_rs);
-            return w;
-          }
-          region_need = 2 + (13 * ng) + payload_bytes;
-          if (region_need > have) {
-            trace(160, have);
-            return w;
-          }
-          // Semantic replay: unpack each group's offsets, require the widest
-          // to match the stored width exactly, and require base+maxoffset to
-          // fit under 2^52. The bracket fold and the probe both trust
-          // base/w/gkey, so a hand-built footer padded with slack width (or
-          // a group whose offsets carry into the band) must not validate.
-          {
-            uint64_t boff = 0;
-            for (uint64_t gidx = 0; gidx < ng; ++gidx) {
-              const uint64_t ent = dirbase + (gidx * 13);
-              const uint64_t base = rd(ent + 2, 8);
-              const uint64_t gw = rd(ent + 12, 1);
-              const uint64_t rs = rd(ent + 10, 2);
-              const uint64_t rows =
-                  (gidx + 1 == ng) ? n - rs : rd(ent + 13 + 10, 2) - rs;
-              if (gw != 0) {
-                uint64_t maxd = 0;
-                for (uint64_t t = 0; t < rows; ++t) {
-                  const uint64_t delta =
-                      UnpackBitAt(b.data() + off + 2 + (13 * ng),
-                                  (boff * 8) + (t * gw), static_cast<int>(gw));
-                  maxd = std::max(delta, maxd);
-                }
-                if (std::cmp_not_equal(BitsNeeded(maxd), gw)) {
-                  trace(160, maxd);
-                  return w;
-                }
-                if (base + maxd > (UINT64_C(1) << 52) - 1) {
-                  trace(160, maxd);
-                  return w;
-                }
-              }
-              boff += (rows * gw + 7) / 8;
-            }
-          }
-          break;
-        }
-        case 61: {  // SORT-DICT: [nb u8][rw u8][nb x (w u8][first 8B])]
-                    // [(nb+1) x 8B psum][rank ceil(n*rw/8)][gap planes]
-          // Every downstream extent derives from (n, nb, the width table),
-          // so all of them are pinned here -- plus a FULL replay: the gap
-          // walk re-derives each block's widest gap (the kS4 canonicality
-          // rule), pins every first (ascending, non-strict: duplicates may
-          // span a block boundary) and every psum against the wrapped
-          // running sum, and the rank plane must BE a permutation of
-          // [0, n) -- the closed-form SUM loads psum[nb] and every reader
-          // gathers through the rank plane, so neither may lie.
-          if (n == 0) {
-            trace(162, n);
-            return w;
-          }
-          const uint64_t wnb = (n + kSortDictBlock - 1) / kSortDictBlock;
-          if (have < 2 || rd(off, 1) != wnb || prm != wnb) {
-            trace(162, rd(off, 1));
-            return w;
-          }
-          const auto wrw =
-              static_cast<uint64_t>(BitsNeeded(static_cast<uint64_t>(n) - 1));
-          if (rd(off + 1, 1) != wrw) {
-            trace(162, rd(off + 1, 1));
-            return w;
-          }
-          if (have < 2 + wnb) {
-            trace(162, have);
-            return w;
-          }
-          uint64_t gap_bytes = 0;
-          for (uint64_t blk = 0; blk < wnb; ++blk) {
-            const uint64_t bw = rd(off + 2 + blk, 1);  // widths plane
-            if (bw > 64) {
-              trace(162, bw);
-              return w;
-            }
-            const uint64_t rows =
-                std::min<uint64_t>(kSortDictBlock, n - (blk * kSortDictBlock));
-            gap_bytes += ((rows - 1) * bw + 7) / 8;
-          }
-          region_need =
-              2 + (wnb * 9) + ((wnb + 1) * 8) + ((n * wrw + 7) / 8) + gap_bytes;
-          if (region_need > have) {
-            trace(162, have);
-            return w;
-          }
-          {
-            const uint64_t rank_base = off + 2 + (wnb * 9) + ((wnb + 1) * 8);
-            const uint64_t gap_base = rank_base + ((n * wrw + 7) / 8);
-            // Permutation check over the rank plane (n <= 1024, so a 16-word
-            // seen bitmap bounds the walk).
-            std::array<uint64_t, 16> seen{};
-            for (uint64_t i = 0; i < n; ++i) {
-              const uint64_t rk = UnpackBitAt(b.data() + rank_base, i * wrw,
-                                              static_cast<int>(wrw));
-              if (rk >= n || ((seen[rk >> 6] >> (rk & 63)) & 1) != 0) {
-                trace(162, rk);
-                return w;
-              }
-              seen[rk >> 6] |= UINT64_C(1) << (rk & 63);
-            }
-            // Semantic replay over the gap planes.
-            uint64_t running = 0;  // wrapped prefix sum up to the block start
-            int64_t prev_last = 0;
-            uint64_t gbyte = 0;
-            for (uint64_t blk = 0; blk < wnb; ++blk) {
-              const int bwid =
-                  static_cast<int>(rd(off + 2 + blk, 1));  // widths plane
-              const auto first =
-                  static_cast<int64_t>(rd(off + 2 + wnb + (blk * 8), 8));
-              const uint64_t psum =
-                  rd(off + 2 + (wnb * 9) + (blk * 8), 8);  // psums plane
-              const uint64_t rows = std::min<uint64_t>(
-                  kSortDictBlock, n - (blk * kSortDictBlock));
-              if (psum != running) {
-                trace(162, psum);
-                return w;
-              }
-              if (blk != 0 && first < prev_last) {
-                trace(162, static_cast<uint64_t>(first));
-                return w;
-              }
-              // Unsigned accumulate: the defined mod-2^64 walk (the decoders
-              // do the same), so a region that wraps through both int64
-              // extremes still replays deterministically here.
-              auto v = static_cast<uint64_t>(first);
-              uint64_t bsum = v;
-              uint64_t maxgap = 0;
-              for (uint64_t t = 1; t < rows; ++t) {
-                const uint64_t gap = UnpackBitAt(
-                    b.data() + gap_base,
-                    (gbyte * 8) + ((t - 1) * static_cast<uint64_t>(bwid)),
-                    bwid);
-                maxgap = std::max(gap, maxgap);
-                v += gap;
-                bsum += v;
-              }
-              const auto want = static_cast<uint64_t>(BitsNeeded(maxgap));
-              if (std::cmp_not_equal(want, bwid)) {
-                trace(162, static_cast<uint64_t>(bwid));
-                return w;
-              }
-              running += bsum;
-              prev_last = static_cast<int64_t>(v);
-              gbyte += ((rows - 1) * static_cast<uint64_t>(bwid) + 7) / 8;
-            }
-            // The total sentinel closes the table: this is the word the
-            // closed-form SUM kernel loads.
-            if (rd(off + 2 + (wnb * 9) + (wnb * 8), 8) != running) {
-              trace(162, running);
-              return w;
-            }
-          }
-          break;
-        }
-        case 59: {  // TILE-DICT: headerless chain of 64-row tiles
-                    //   [d u8][dict d x 8B BE ascending][codes w bits each]
-          // The chain IS the extent, so the walk derives it: tiles must
-          // cover n exactly (no slack rows -- a truncated chain decodes
-          // clamp-bucket zeros, which the kernels must never need), each
-          // dictionary strictly ascending (the code-window fold bisects
-          // it), and every code < d (the clamp bucket never fires on
-          // encoder output, so the kernels are entitled to trust their
-          // windows). param carries no meaning: 0, always.
-          if (n == 0 || prm != 0) {
-            trace(160, prm);
-            return w;
-          }
-          uint64_t tile_start = 0;
-          uint64_t tile_need = 0;
-          for (;;) {
-            const uint64_t tp = off + tile_need;
-            if (tp + 1 > off + have) {
-              trace(160, have);
-              return w;
-            }
-            const uint64_t d = rd8(tp);
-            if (d == 0 || d > kTileDictMaxD) {
-              trace(160, d);
-              return w;
-            }
-            const uint64_t rows = (n - tile_start < kTileDictRows)
-                                      ? n - tile_start
-                                      : kTileDictRows;
-            const int cw = TileDictWidth(static_cast<uint32_t>(d));
-            const uint64_t cb = (rows * static_cast<uint64_t>(cw) + 7) / 8;
-            const uint64_t dict_at = tp + 1;
-            const uint64_t codes_at = dict_at + (d * 8);
-            if (codes_at + cb > off + have) {
-              trace(160, have);
-              return w;
-            }
-            int64_t prev_v = 0;
-            for (uint64_t c = 0; c < d; ++c) {
-              const auto v = static_cast<int64_t>(rd(dict_at + (c * 8), 8));
-              if (c > 0 && v <= prev_v) {
-                trace(160, static_cast<uint64_t>(v));
-                return w;
-              }
-              prev_v = v;
-            }
-            if (cw > 0) {
-              for (uint64_t j = 0; j < rows; ++j) {
-                const uint64_t code = UnpackBitAt(
-                    b.data() + codes_at, j * static_cast<uint64_t>(cw), cw);
-                if (code >= d) {
-                  trace(160, code);
-                  return w;
-                }
-              }
-            }
-            tile_need += 1 + (d * 8) + cb;
-            tile_start += rows;
-            if (tile_start >= n) {
-              break;
-            }
-          }
-          region_need = tile_need;
-          if (region_need > have) {
-            trace(160, have);
-            return w;
-          }
-          break;
-        }
-        case 62: {  // LANES: [nd u8][nd x (base 8B][step 8B)][ischeme u8]
-                    // [iprm u32][nexc u16][bitmap ceil(n/8)][inner region
-                    //   of nexc exceptions; no inner bytes at nexc == 0]
+        case static_cast<uint64_t>(
+            PaxChunk::Scheme::kLane): {  // LANES: [nd u8][nd x (base 8B][step
+                                         // 8B)][ischeme u8]
+          // [iprm u32][nexc u16][bitmap ceil(n/8)][inner region
+          //   of nexc exceptions; no inner bytes at nexc == 0]
           // kMod's envelope door check with the lane-plane extent: nd is
           // pinned to [2, 16] (nd == 1 is kArith's niche and nd > 16 cannot
           // win the header race), the footer param echoes nexc, and the
@@ -6594,144 +5028,10 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           region_need = hdr + bmp + ineed;
           break;
         }
-        case 63: {  // POSTINGS: [d u16][d x 8B dict][d x u16 counts]
-                    // [ceil(d/2) k-nibbles][d x u16 firsts]
-                    // [d x u16 bitoffs][Rice bitstream]
-          // FULL replay: the count table IS the exact histogram the
-          // closed-form COUNT/SUM kernels trust, so the walk re-derives it
-          // from the bitstream -- every list's Rice codes replayed, each row
-          // id marked in a seen bitmap (a row in two lists, or in none, or
-          // past n, fails), every dict entry pinned strictly ascending, the
-          // stored bitoffs pinned to the replayed per-list bit positions,
-          // and the consumed bits must land inside the region. A region
-          // that passes this is entitled to answer every predicate from
-          // its tables alone.
-          if (n == 0 || have < 2) {
-            trace(164, have);
-            return w;
-          }
-          const uint64_t d = rd(off, 2);
-          if (d == 0 || d > kPostingsMaxLists || d > n || prm != d) {
-            trace(164, d);
-            return w;
-          }
-          const uint64_t hdr = 2 + (d * 8) + (d * 2) + ((d + 1) / 2) + (d * 4);
-          if (hdr > have) {
-            trace(164, have);
-            return w;
-          }
-          const uint64_t counts_base = off + 2 + (d * 8);
-          const uint64_t ks_base = counts_base + (d * 2);
-          const uint64_t firsts_base = ks_base + ((d + 1) / 2);
-          const uint64_t bitoffs_base = firsts_base + (d * 2);
-          const uint64_t stream_base = bitoffs_base + (d * 2);
-          // Tables: counts sum to n, each >= 1, firsts in range, dict
-          // strictly ascending, bitoffs[0] == 0 and non-decreasing.
-          uint64_t total = 0;
-          for (uint64_t c = 0; c < d; ++c) {
-            const uint64_t cnt = rd(counts_base + (c * 2), 2);
-            if (cnt == 0 || cnt > n) {
-              trace(164, cnt);
-              return w;
-            }
-            total += cnt;
-            if (rd(firsts_base + (c * 2), 2) >= n) {
-              trace(164, rd(firsts_base + (c * 2), 2));
-              return w;
-            }
-            if (c > 0) {
-              const auto prev =
-                  static_cast<int64_t>(rd(off + 2 + ((c - 1) * 8), 8));
-              const auto cur = static_cast<int64_t>(rd(off + 2 + (c * 8), 8));
-              if (prev >= cur) {
-                trace(164, static_cast<uint64_t>(cur));
-                return w;
-              }
-              if (rd(bitoffs_base + (c * 2), 2) <
-                  rd(bitoffs_base + ((c - 1) * 2), 2)) {
-                trace(164, rd(bitoffs_base + (c * 2), 2));
-                return w;
-              }
-            } else if (rd(bitoffs_base, 2) != 0) {
-              trace(164, rd(bitoffs_base, 2));
-              return w;
-            }
-          }
-          if (total != n) {
-            trace(164, total);
-            return w;
-          }
-          // Full bitstream replay: the codes must reproduce the count table
-          // exactly (row bijection over [0, n)) and stop inside the region.
-          {
-            std::array<uint64_t, 16> seen{};
-            uint64_t bitpos = 0;
-            uint64_t marked = 0;
-            for (uint64_t c = 0; c < d; ++c) {
-              const auto k = static_cast<uint32_t>(
-                  c % 2 == 0 ? rd8(ks_base + (c / 2)) & 0x0F
-                             : rd8(ks_base + (c / 2)) >> 4);
-              if (rd(bitoffs_base + (c * 2), 2) != bitpos) {
-                trace(164, bitpos);
-                return w;
-              }
-              PostingsBitCursor cur;
-              cur.Init(b.data() + stream_base + (bitpos / 8),
-                       b.data() + off + have);
-              uint64_t row = rd(firsts_base + (c * 2), 2);
-              if (((seen[row >> 6] >> (row & 63)) & 1) != 0) {
-                trace(164, row);
-                return w;
-              }
-              seen[row >> 6] |= UINT64_C(1) << (row & 63);
-              ++marked;
-              const uint64_t cnt = rd(counts_base + (c * 2), 2);
-              // A count-1 list carries no codes: its sub-stream is empty and
-              // its recorded offset legitimately sits at the end-of-stream
-              // position (the tail of a zipf head is exactly this shape), so
-              // the in-range check only guards lists that will read codes.
-              if (cnt > 1 && bitpos / 8 >= have - (stream_base - off)) {
-                trace(164, bitpos);
-                return w;
-              }
-              for (uint64_t t = 1; t < cnt; ++t) {
-                uint64_t x = 0;
-                if (!cur.Rice(k, &x)) {
-                  trace(164, t);
-                  return w;
-                }
-                const uint64_t gap = x + 1;
-                if (gap > n || row + gap >= n) {
-                  trace(164, gap);
-                  return w;
-                }
-                row += gap;
-                if (((seen[row >> 6] >> (row & 63)) & 1) != 0) {
-                  trace(164, row);
-                  return w;
-                }
-                seen[row >> 6] |= UINT64_C(1) << (row & 63);
-                ++marked;
-                bitpos += (x >> k) + 1 + k;
-              }
-              bitpos = (bitpos + 7) & ~UINT64_C(7);  // byte-aligned lists
-            }
-            if (marked != n) {
-              trace(164, marked);
-              return w;
-            }
-            region_need = (stream_base - off) + ((bitpos + 7) / 8);
-            if (region_need > have) {
-              trace(164, have);
-              return w;
-            }
-          }
-          break;
-        }
-        case 64: {  // TEMPLATE: [nseg u8][nexc u16][widths nseg u8]
-                    // [(nseg+1) x (u16 len + bytes)][bmp ceil(n/8)]
-                    // [nseg x (ischeme u8][iparam u32][vlen u32][inner vlen])]
-                    // [nexc x (u32 len + bytes)]
+        case static_cast<uint64_t>(PaxChunk::Scheme::kTemplate): {
+          // [(nseg+1) x (u16 len + bytes)][bmp ceil(n/8)]
+          // [nseg x (ischeme u8][iparam u32][vlen u32][inner vlen])]
+          // [nexc x (u32 len + bytes)]
           // Structural walk with the same arithmetic as
           // ParseTemplateRegion, re-derived byte-independently: literal
           // lengths bounded, the bitmap popcount pinned to n - nexc (the
@@ -6833,10 +5133,10 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           }
           break;
         }
-        case 65: {  // DSTREAM: [nsym u8][symbols nsym x (u8 len + bytes)]
-                    // [ndir u16][stream_len u32][restarts ndir x u32]
-                    // [stream (n-nexc) x (u8 clen + clen bytes)]
-                    // [bmp ceil(n/8)][exceptions nexc x (u32 len + bytes)]
+        case static_cast<uint64_t>(PaxChunk::Scheme::kDStream): {  // DSTREAM
+          // [ndir u16][stream_len u32][restarts ndir x u32]
+          // [stream (n-nexc) x (u8 clen + clen bytes)]
+          // [bmp ceil(n/8)][exceptions nexc x (u32 len + bytes)]
           // Structural walk with the same arithmetic as ParseDStreamRegion,
           // re-derived byte-independently: the symbol table bounded, the
           // restart table pinned to the derived count with [0] == 0, every
@@ -6985,8 +5285,8 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           }
           break;
         }
-        case 66: {  // FAST-PFOR: nblk x [min 8B][max 8B][sum 16B][w 1B][nexc
-                    // u16]] + per-block [bmp][packed lanes][exc values]
+        case static_cast<uint64_t>(PaxChunk::Scheme::kFastPfor): {  // FAST-PFOR
+          // u16]] + per-block [bmp][packed lanes][exc values]
           // nblk is DERIVED from n and pinned to the footer param; every
           // payload extent is derived from the metadata walk, so a region
           // that decodes is exactly as long as its own metadata says. The
@@ -7007,9 +5307,9 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           region_need = parsed.encoded_size;
           break;
         }
-        case 67: {  // DELTA-FASTPFOR: nblk x [base 8B][min 8B][max 8B]
-                    // [sum 16B][w 1B][nexc u16][dmin 8B]] + per-block
-                    // [bmp][packed delta lanes][exc deltas]
+        case static_cast<uint64_t>(PaxChunk::Scheme::kDeltaFastPfor): {
+          // [sum 16B][w 1B][nexc u16][dmin 8B]] + per-block
+          // [bmp][packed delta lanes][exc deltas]
           // nblk is DERIVED from n and pinned to the footer param; every
           // payload extent is derived from the metadata walk, so a region
           // that decodes is exactly as long as its own metadata says. The
@@ -7031,9 +5331,9 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           region_need = parsed.encoded_size;
           break;
         }
-        case 58: {  // MOD: [a 8B][b 8B][m 8B][ischeme u8][iprm u32][nexc u16]
-                    // [bitmap ceil(n/8)][inner region of nexc exceptions;
-                    //   no inner bytes at nexc == 0]
+        case static_cast<uint64_t>(PaxChunk::Scheme::kMod): {  // MOD
+          // [bitmap ceil(n/8)][inner region of nexc exceptions;
+          //   no inner bytes at nexc == 0]
           // kArith's arm with the modulus sanity the model arithmetic
           // needs: m in [2, 2^63] (one conditional subtract per step, u128
           // products under 2^74), a and b reduced residues, b != 0 (the
@@ -7093,7 +5393,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           region_need = 31 + bmp + ineed;
           break;
         }
-        case 5: {  // DELTA-FP: [first 8B][cks checkpoints][packed deltas]
+        case static_cast<uint64_t>(PaxChunk::Scheme::kDeltaFp): {  // DELTA-FP
           if (prm == 0 || prm > 64) {
             trace(84, prm);
             return w;
@@ -7125,17 +5425,10 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           }
           break;
         }
-        case 6:  // BITMAP: [tv 8B][fv 8B][ceil(n/8) bitmap]
+        case static_cast<uint64_t>(PaxChunk::Scheme::kBitmap):  // BITMAP
           region_need = 16 + ((n + 7) / 8);
           break;
-        case 7:  // XOR-FOR: [first 8B][packed xors]
-          if (prm == 0 || prm > 64) {
-            trace(84, prm);
-            return w;
-          }
-          region_need = 8 + (((n > 0 ? (n - 1) * prm : 0) + 7) / 8);
-          break;
-        case 8: {  // BitWeave: [base 8B][w u8][packed offsets]
+        case static_cast<uint64_t>(PaxChunk::Scheme::kBitWeave): {  // BitWeave
           if (prm == 0 || prm > 64) {
             trace(86, prm);
             return w;
@@ -7154,7 +5447,8 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           region_need = 9 + ((n * prm + 7) / 8);
           break;
         }
-        case 9: {  // Elias-Fano: [base][maxd][l][high bitmap][low bits]
+        case static_cast<uint64_t>(
+            PaxChunk::Scheme::kEliasFano): {  // Elias-Fano
           if (prm > 64) {
             trace(87, prm);
             return w;
@@ -7182,139 +5476,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           region_need = 17 + ((hlen + 7) / 8) + ((n * prm + 7) / 8);
           break;
         }
-        case 10: {  // Wavelet: [min 8B][W u8][W bitmaps of ceil(n/8)]
-          if (prm == 0 || prm > 1024) {
-            trace(88, prm);
-            return w;
-          }
-          if (have < 9) {
-            trace(88, have);
-            return w;
-          }
-          const uint64_t W = rd(off + 8, 1);
-          if (W == 0 || W > 64) {
-            trace(88, W);
-            return w;
-          }
-          region_need = 9 + (W * ((n + 7) / 8));
-          break;
-        }
-        case 11:  // Delta-For: [ncp u16][checkpoints][FOR-BA inner]
-          if (prm == 0 || prm > 8) {
-            trace(89, prm);
-            return w;
-          }
-          if (have < 2) {
-            trace(89, have);
-            return w;
-          }
-          // Pin the checkpoint count to the builder's formula
-          // (EncDeltaCompositeI64: ceil(n/128)+1). Without the pin a region
-          // could declare ncp=0 (or fewer checkpoints than the highest block
-          // index), and the decoders would read `base` out of the inner
-          // payload for idx >= 128.
-          if (rd(off, 2) !=
-              ((n + kDeltaCheckpointEvery - 1) / kDeltaCheckpointEvery) + 1) {
-            trace(89, rd(off, 2));
-            return w;
-          }
-          region_need =
-              2 + (8 * rd(off, 2)) + 8 + (n * prm);  // inner = [base 8B][n*bpv]
-          break;
-        case 12:  // Delta-BitWeave: [ncp u16][checkpoints][BitWeave inner]
-          if (prm == 0 || prm > 64) {
-            trace(90, prm);
-            return w;
-          }
-          if (have < 2) {
-            trace(90, have);
-            return w;
-          }
-          // Same checkpoint-count pin as case 11.
-          if (rd(off, 2) !=
-              ((n + kDeltaCheckpointEvery - 1) / kDeltaCheckpointEvery) + 1) {
-            trace(90, rd(off, 2));
-            return w;
-          }
-          // Cross-check the inner BitWeave width byte against the footer
-          // param (the decoder walks n*header_w bits driven by the header,
-          // so a mismatch over-reads the region; cf. cases 8/9/13).
-          {
-            const uint64_t ncp = rd(off, 2);
-            const uint64_t inner_off = off + 2 + (ncp * 8) + 8;
-            if (inner_off >= off + have || rd(inner_off, 1) != prm) {
-              trace(90, inner_off);
-              return w;
-            }
-          }
-          region_need = 2 + (8 * rd(off, 2)) + 9 + ((n * prm + 7) / 8);
-          break;
-        case 54: {  // DELTA-SIMD: [ncp u16][ckpt ncp x 8B BE]
-                    //         [inner: a complete kSimdFor region over the n
-                    //         deltas]
-          // Same checkpoint-count pin as cases 11/12, so a hand-built footer
-          // cannot under-count the seek table. The inner width comes from the
-          // footer param ALONE (kSimdFor stores no width byte in its region,
-          // unlike BitWeave's header_w), so there is nothing to cross-check
-          // against -- the param is validated as a width the four-lane layout
-          // can express, and the extent is then derived from (n, param) with
-          // no count field to under-state.
-          if (prm == 0 || prm > 64 ||
-              !SimdForWidthOk(static_cast<uint32_t>(prm))) {
-            trace(158, prm);
-            return w;
-          }
-          if (have < 2) {
-            trace(158, have);
-            return w;
-          }
-          if (rd(off, 2) !=
-              ((n + kDeltaCheckpointEvery - 1) / kDeltaCheckpointEvery) + 1) {
-            trace(158, rd(off, 2));
-            return w;
-          }
-          region_need = 2 + (8 * rd(off, 2)) +
-                        SimdForExtent(static_cast<uint32_t>(n),
-                                      static_cast<uint32_t>(prm));
-          break;
-        }
-        // NOTE: the guard below MUST stay on its OWN line, never merged into
-        // this comment. It was once written on the `case` line, where the `//`
-        // swallowed its `{` and commented the whole `if` out -- so the arm ran
-        // `trace; return w;` unconditionally and the validator rejected EVERY
-        // kByteSlice cell, including ones the encoder had just written in the
-        // same process. It hid because the adaptive selector rarely chose
-        // kByteSlice, so the only ways in were a shape that made it win the
-        // cost race, or an explicit TINYLAMB_FORCE_SCHEME=BYTESLICE.
-        case 13: {  // ByteSlice: [w u8][w slices of ceil(n/8)]
-          if (prm == 0 || prm > 64) {
-            trace(91, prm);
-            return w;
-          }
-          if (have < 1) {
-            trace(91, have);
-            return w;
-          }
-          // Cross-check the region's slice-width byte against the footer
-          // param (decoder reads w slices driven by the header byte).
-          if (rd(off, 1) != prm) {
-            trace(91, rd(off, 1));
-            return w;
-          }
-          region_need = 1 + (prm * ((n + 7) / 8));
-          break;
-        }
-        case 14:  // Gorilla: [first 8B][XOR bitstream]. The stream is
-                  // self-delimiting: the decoder consumes EXACTLY the bits
-                  // the encoder wrote per value, so the real region size is
-                  // unknowable without decoding. A worst-case bound would
-                  // reject legitimate chunks (streams compress hard), and
-                  // byte flips inside the region are caught by crc_data
-                  // before any decoder sees them. Gate the fixed header
-                  // only.
-          region_need = 8;
-          break;
-        case 15: {  // FSST: [nsym u16][tsl u32][symbols][n offsets][stream]
+        case static_cast<uint64_t>(PaxChunk::Scheme::kFsst): {  // FSST
           if (prm == 0 || prm > 254) {
             trace(93, prm);
             return w;
@@ -7354,7 +5516,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           region_need = sp + (static_cast<uint64_t>(n) * 4) + tsl;
           break;
         }
-        case 16: {  // PFOR: [base 8B][w u8][nexc u16][packed][pos+val x nexc]
+        case static_cast<uint64_t>(PaxChunk::Scheme::kPfor): {  // PFOR
           if (prm == 0 || prm > 64) {
             trace(96, prm);
             return w;
@@ -7397,164 +5559,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           }
           break;
         }
-        case 17: {  // DdRice: [ncp u16][ncp x(val,d1)][ncp x u32 offs][k u8]
-          if (prm > 64) {
-            trace(97, prm);
-            return w;
-          }
-          if (have < 3) {
-            trace(97, have);
-            return w;
-          }
-          // Checkpoint count is a pure function of n (C = 128 deltas).
-          const uint64_t ncp_want = (n == 0) ? 0 : ((n - 1) / 128) + 1;
-          const uint64_t ncp = rd(off, 2);
-          if (ncp != ncp_want || ncp == 0 || ncp > 1024) {
-            trace(97, ncp);
-            return w;
-          }
-          const uint64_t k_off = off + 2 + (ncp * 20);
-          if (k_off >= off + have || rd(k_off, 1) != prm) {
-            trace(97, k_off);
-            return w;
-          }
-          region_need = 2 + (ncp * 20) + 1;
-          // Replay the Rice stream to verify every checkpoint (v, d1, bit_off)
-          // matches the linear bulk decode.
-          if (n > 1) {
-            const uint64_t offs_off = off + 2 + (ncp * 16);
-            if (rd(offs_off, 4) != 0) {
-              trace(97, rd(offs_off, 4));
-              return w;
-            }
-            const char* stream = b.data() + k_off + 1;
-            const uint64_t stream_bytes = (off + have) - (k_off + 1);
-            const uint64_t stream_bits = stream_bytes * 8;
-            BitReader br(stream, stream + stream_bytes);
-            uint64_t bit_pos = 0;
-            uint64_t v = rd(off + 2, 8);
-            uint64_t d1 = rd(off + 10, 8);
-            const int rk = static_cast<int>(prm);
-            for (uint64_t j = 1; j < n; ++j) {
-              if (j % kDeltaCheckpointEvery == 1 && j > 1) {
-                const uint64_t blk = j / kDeltaCheckpointEvery;
-                if (rd(offs_off + (blk * 4), 4) != bit_pos) {
-                  trace(97, bit_pos);
-                  return w;
-                }
-              }
-              uint64_t q = 0;
-              while (true) {
-                if (bit_pos >= stream_bits) {
-                  trace(97, bit_pos);
-                  return w;
-                }
-                ++bit_pos;
-                if (br.get1() == 0) {
-                  break;
-                }
-                if (++q > kRiceQMax) {
-                  trace(97, q);
-                  return w;
-                }
-              }
-              uint64_t rem = 0;
-              if (rk > 0) {
-                if (bit_pos + static_cast<uint64_t>(rk) > stream_bits) {
-                  trace(97, bit_pos);
-                  return w;
-                }
-                rem = br.get(rk);
-                bit_pos += static_cast<uint64_t>(rk);
-              }
-              const uint64_t zz = (rk >= 64) ? rem : ((q << rk) | rem);
-              d1 += (zz >> 1) ^ (0ULL - (zz & 1ULL));
-              v += d1;
-              if (j % kDeltaCheckpointEvery == 0) {
-                const uint64_t blk = j / kDeltaCheckpointEvery;
-                if (rd(off + 2 + (blk * 16), 8) != v ||
-                    rd(off + 2 + (blk * 16) + 8, 8) != d1) {
-                  trace(97, blk);
-                  return w;
-                }
-              }
-            }
-          }
-          break;
-        }
-        case 18:  // Chimp: [first 8B][bitstream], self-delimiting like Gorilla
-          region_need = 8;
-          break;
-        case 19: {  // DeltaVarint: [ncp u16][ncp x 8B ck][ncp x u32 offs][LEB]
-          if (prm != 0) {
-            trace(98, prm);
-            return w;
-          }
-          if (have < 2) {
-            trace(98, have);
-            return w;
-          }
-          const uint64_t ncp_want = (n == 0) ? 0 : ((n - 1) / 128) + 1;
-          const uint64_t ncp = rd(off, 2);
-          if (ncp != ncp_want || ncp == 0 || ncp > 1024) {
-            trace(98, ncp);
-            return w;
-          }
-          region_need = 2 + (ncp * 12);
-          if (region_need > have) {
-            trace(98, region_need);
-            return w;
-          }
-          // Replay LEB128 deltas to pin every checkpoint value and byte offset.
-          if (n > 1) {
-            const uint64_t offs_off = off + 2 + (ncp * 8);
-            const uint64_t base_off = off + 2 + (ncp * 12);
-            if (base_off + 1 > off + have || rd(offs_off, 4) != 1) {
-              trace(98, base_off);
-              return w;
-            }
-            uint64_t v = rd(off + 2, 8);
-            uint64_t pos = 1;  // deltas[0] placeholder byte
-            const uint64_t stream_len = (off + have) - base_off;
-            for (uint64_t j = 1; j < n; ++j) {
-              if (j % kDeltaCheckpointEvery == 1 && j > 1) {
-                const uint64_t blk = j / kDeltaCheckpointEvery;
-                if (rd(offs_off + (blk * 4), 4) != pos) {
-                  trace(98, pos);
-                  return w;
-                }
-              }
-              uint64_t z = 0;
-              bool done = false;
-              for (int bi = 0; bi < 10; ++bi) {
-                if (pos >= stream_len) {
-                  trace(98, pos);
-                  return w;
-                }
-                const auto byte = static_cast<uint8_t>(b[base_off + pos++]);
-                z |= static_cast<uint64_t>(byte & 0x7FU) << (bi * 7);
-                if ((byte & 0x80U) == 0) {
-                  done = true;
-                  break;
-                }
-              }
-              if (!done) {
-                trace(98, pos);
-                return w;
-              }
-              v += (z >> 1) ^ (0ULL - (z & 1ULL));
-              if (j % kDeltaCheckpointEvery == 0) {
-                const uint64_t blk = j / kDeltaCheckpointEvery;
-                if (rd(off + 2 + (blk * 8), 8) != v) {
-                  trace(98, blk);
-                  return w;
-                }
-              }
-            }
-          }
-          break;
-        }
-        case 20: {  // ALP: [exp u8][backend u8][nexc u16][exc 10B x][inner]
+        case static_cast<uint64_t>(PaxChunk::Scheme::kAlp): {  // ALP
           if (have < 4) {
             trace(99, have);
             return w;
@@ -7565,7 +5570,10 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
             return w;
           }
           const uint64_t backend = rd(off + 1, 1);
-          if (backend != 1 && backend != 2 && backend != 4 && backend != 8) {
+          if (backend != static_cast<uint64_t>(PaxChunk::Scheme::kConst) &&
+              backend != static_cast<uint64_t>(PaxChunk::Scheme::kRle) &&
+              backend != static_cast<uint64_t>(PaxChunk::Scheme::kDict) &&
+              backend != static_cast<uint64_t>(PaxChunk::Scheme::kBitWeave)) {
             trace(99, backend);
             return w;
           }
@@ -7591,10 +5599,10 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
             prev_epos = epos;
           }
           // Inner region header walk per backend (the inner headers are
-          // authoritative; the footer param is unused for scheme 20).
+          // authoritative; the footer param is unused for kAlp).
           const uint64_t inner_off = off + 4 + (nexc * 10);
           uint64_t inner_need = 0;
-          if (backend == 8) {  // BitWeave: [base 8B][w u8][packed]
+          if (backend == static_cast<uint64_t>(PaxChunk::Scheme::kBitWeave)) {
             if (inner_off + 9 > off + have) {
               trace(99, have);
               return w;
@@ -7605,7 +5613,8 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
               return w;
             }
             inner_need = 9 + ((n * iw + 7) / 8);
-          } else if (backend == 4) {  // DICT: [ncodes u16][codes][dict 8B/e]
+          } else if (backend ==
+                     static_cast<uint64_t>(PaxChunk::Scheme::kDict)) {
             if (inner_off + 2 > off + have) {
               trace(99, have);
               return w;
@@ -7618,7 +5627,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
             const int cw = BitsNeeded((ncodes > 0 ? ncodes - 1 : 0));
             inner_need = 2 + ((n * static_cast<uint64_t>(cw) + 7) / 8) +
                          (8 * ncodes);  // int64 mantissa dict: 8B/entry
-          } else if (backend == 2) {    // RLE: [runs u32][12B x runs]
+          } else if (backend == static_cast<uint64_t>(PaxChunk::Scheme::kRle)) {
             if (inner_off + 4 > off + have) {
               trace(99, have);
               return w;
@@ -7635,8 +5644,9 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           region_need = 4 + (nexc * 10) + inner_need;
           break;
         }
-        case 21: {  // FrontCode: [nrestart u16][stream_len u32]
-                    // [restart u32 x nrestart][entry stream]
+        case static_cast<uint64_t>(
+            PaxChunk::Scheme::kFrontCode): {  // FrontCode
+          // [restart u32 x nrestart][entry stream]
           const uint64_t re = prm & 0x7FFFU;
           if (re == 0 || re > 1024) {
             trace(100, prm);
@@ -7724,9 +5734,9 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           }
           break;
         }
-        case 22: {  // OP-DICT: kDict's byte layout with a strictly ascending
-                    // dictionary. Binary-search kernels (OpDictWindowForValue)
-                    // rely on sortedness, so pin it here.
+        case static_cast<uint64_t>(PaxChunk::Scheme::kOpDict): {  // OP-DICT
+          // dictionary. Binary-search kernels (OpDictWindowForValue)
+          // rely on sortedness, so pin it here.
           if (prm == 0 || prm > 65535) {
             trace(101, prm);
             return w;
@@ -7806,8 +5816,8 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           }
           break;
         }
-        case 23: {  // RLE-DICT: [d u16][dict d x 8B][runs u32]
-                    // [{code cb B}{len u32}] x runs, cb = ceil(cw/8).
+        case static_cast<uint64_t>(PaxChunk::Scheme::kRleDict): {  // RLE-DICT
+          // [{code cb B}{len u32}] x runs, cb = ceil(cw/8).
           // param IS the run count (mirrors case 2's run-count gate).
           if (prm == 0 || prm > n) {
             trace(102, prm);
@@ -7834,8 +5844,8 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           region_need = 2 + (d * 8) + 4 + (prm * (cb + 4));
           break;
         }
-        case 24: {  // FREQ: [top 8B][ischeme u8][iparam u32][nexc u16]
-                    // [bitmap ceil(n/8)][inner region of nexc exceptions]
+        case static_cast<uint64_t>(PaxChunk::Scheme::kFreq): {  // FREQ
+          // [bitmap ceil(n/8)][inner region of nexc exceptions]
           if (have < 15) {
             trace(103, have);
             return w;
@@ -7880,51 +5890,8 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           region_need = 15 + bmp + ineed;
           break;
         }
-        case 25: {  // RLE-X: [vs u8][cs u8][runs u32][vparam u32]
-                    // [cparam u32][vlen u32][values region][counts region]
-          if (prm == 0 || prm > n) {
-            trace(104, prm);
-            return w;
-          }
-          if (have < 18) {
-            trace(104, have);
-            return w;
-          }
-          const uint64_t vs = rd(off, 1);
-          const uint64_t cs = rd(off + 1, 1);
-          if (rd(off + 2, 4) != prm) {  // header echoes the footer run count
-            trace(104, rd(off + 2, 4));
-            return w;
-          }
-          // vw/cw are the header's vparam/cparam (values- vs counts-region
-          // inner-scheme params; the struct comment above names them).
-          // Deliberately NOT named `*prm`/`*_param`: that shape reads as
-          // swappable with the outer `prm` passed as `cnt`
-          // (readability-suspicious-call-argument).
-          const uint64_t vw = rd(off + 6, 4);
-          const uint64_t cw = rd(off + 10, 4);
-          const uint64_t vlen = rd(off + 14, 4);
-          if (vlen > have - 18) {
-            trace(104, vlen);
-            return w;
-          }
-          const uint64_t vneed = inner_extent(off + 18, vlen, vs, vw, prm);
-          if (vneed == UINT64_MAX || vneed > vlen) {
-            trace(104, vneed);
-            return w;
-          }
-          const uint64_t coff = off + 18 + vlen;
-          const uint64_t cneed =
-              inner_extent(coff, off + have - coff, cs, cw, prm);
-          if (cneed == UINT64_MAX || cneed > off + have - coff) {
-            trace(104, cneed);
-            return w;
-          }
-          region_need = 18 + vneed + cneed;
-          break;
-        }
-        case 26: {  // DICT-X: [d u16][cs u8][cprm u32][clen u32]
-                    // [codes region: n entries][pool_scheme u8][pool]
+        case static_cast<uint64_t>(PaxChunk::Scheme::kDictX): {  // DICT-X
+          // [codes region: n entries][pool_scheme u8][pool]
           if (prm == 0 || prm > 65535) {
             trace(105, prm);
             return w;
@@ -7956,11 +5923,11 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           }
           const uint64_t ps = rd(poff, 1);
           uint64_t pool_need = 0;
-          if (ps == 0) {
+          if (ps == static_cast<uint64_t>(PaxChunk::Scheme::kPlain)) {
             // int64 dicts pay 8B/entry, varchar 4B+len: floor at 4B (same
-            // convention as cases 4/22).
+            // convention as kDict / kOpDict).
             pool_need = 4 * prm;
-          } else if (ps == 15) {
+          } else if (ps == static_cast<uint64_t>(PaxChunk::Scheme::kFsst)) {
             // FSST pool of `prm` strings: same structural walk as case 15
             // (symbols then [d x u32 offsets][tsl stream]), but nsym comes
             // from the pool header, not the footer.
@@ -7997,9 +5964,9 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           region_need = 11 + clen + pool_need;
           break;
         }
-        case 27: {  // ARITH: [a 8B][d 8B][ischeme u8][iprm u32][nexc u16]
-                    // [bitmap ceil(n/8)][inner region of nexc exceptions;
-                    //   no inner bytes at nexc == 0]
+        case static_cast<uint64_t>(PaxChunk::Scheme::kArith): {  // ARITH
+          // [bitmap ceil(n/8)][inner region of nexc exceptions;
+          //   no inner bytes at nexc == 0]
           if (have < 23) {
             trace(106, have);
             return w;
@@ -8048,9 +6015,9 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           region_need = 23 + bmp + ineed;
           break;
         }
-        case 28: {  // SPARSE: [vs u8][vprm u32][vlen u32][pos_bpv u8]
-                    // [nnz u32][FOR-BA positions: base 8B + nnz x pos_bpv]
-                    // [values region of nnz entries]
+        case static_cast<uint64_t>(PaxChunk::Scheme::kSparse): {  // SPARSE
+          // [nnz u32][FOR-BA positions: base 8B + nnz x pos_bpv]
+          // [values region of nnz entries]
           if (have < 14) {
             trace(106, have);
             return w;
@@ -8103,120 +6070,10 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           region_need = 14 + pos_need + vlen;
           break;
         }
-        case 29: {  // ANS-FOR: [base 8B][bpv u8][prec u8][nsym u16]
-                    // [nsym x (sym u8, freq u16)][ncp u16]
-                    // [ncp x (state u32, pos u32)][slen u32][stream]
-          if (have < 12) {
-            trace(107, have);
-            return w;
-          }
-          const uint64_t bpv = rd(off + 8, 1);
-          const uint64_t prec = rd(off + 9, 1);
-          const uint64_t nsym = rd(off + 10, 2);
-          // Footer param IS the byte width (like case 1's FOR-BA bpv);
-          // prec outside [8,15] would let M exceed the u32 state math.
-          if (bpv != prm || bpv < 1 || bpv > 8 || prec < 8 || prec > 15 ||
-              nsym == 0 || nsym > 256) {
-            trace(107, prm);
-            return w;
-          }
-          const uint64_t hdr = 12 + (nsym * 3) + 2;
-          if (hdr > have) {
-            trace(107, have);
-            return w;
-          }
-          // Strictly ascending unique symbols, nonzero shares summing to
-          // exactly 1<<prec -- a short sum leaves dead slots that decode
-          // to a phantom symbol.
-          uint64_t acc = 0;
-          uint64_t prev = 0;
-          for (uint64_t i = 0; i < nsym; ++i) {
-            const uint64_t sym = rd(off + 12 + (i * 3), 1);
-            const uint64_t fr = rd(off + 12 + (i * 3) + 1, 2);
-            if (fr == 0 || (i > 0 && sym <= prev)) {
-              trace(107, sym);
-              return w;
-            }
-            prev = sym;
-            acc += fr;
-          }
-          if (acc != (uint64_t{1} << prec)) {
-            trace(107, acc);
-            return w;
-          }
-          const uint64_t ncp = rd(off + 12 + (nsym * 3), 2);
-          if (ncp != (n + 63) / 64) {
-            trace(107, ncp);
-            return w;
-          }
-          const uint64_t ckoff = off + 12 + (nsym * 3) + 2;
-          const uint64_t slen_off = ckoff + (ncp * 8);
-          if (slen_off + 4 > off + have) {
-            trace(107, have);
-            return w;
-          }
-          const uint64_t slen = rd(slen_off, 4);
-          // States in [L, 256*L); cursors within the stream and
-          // non-increasing, ckpt[0] anchored at stream end (row 0 decodes
-          // from the last pushed byte backwards).
-          uint64_t prev_pos = slen;
-          for (uint64_t k = 0; k < ncp; ++k) {
-            const uint64_t st = rd(ckoff + (k * 8), 4);
-            const uint64_t ps = rd(ckoff + (k * 8) + 4, 4);
-            if (st < (uint64_t{1} << 23) || st >= (uint64_t{1} << 31) ||
-                ps > slen || (k == 0 ? ps != slen : ps > prev_pos)) {
-              trace(107, st);
-              return w;
-            }
-            prev_pos = ps;
-          }
-          {
-            // Full replay consistency: the bulk arm's truth is a single
-            // forward walk from ckpt[0], while the point arm trusts each
-            // ckpt[k] verbatim. Replay every 64-row block from its
-            // checkpoint and demand it lands exactly on the next recorded
-            // (state, pos), pinning every checkpoint to that walk (same
-            // replay budget as case 35's INTERP blocks; ~n steps total).
-            AnsForRegion parsed;
-            const char* base = b.data() + off;
-            if (!AnsForParse(base, base + have, static_cast<uint32_t>(n),
-                             static_cast<uint32_t>(prm), &parsed)) {
-              trace(107, have);
-              return w;
-            }
-            for (uint32_t k = 0; k + 1 < parsed.ncp; ++k) {
-              uint32_t cx =
-                  ReadBE32(parsed.ckpt + (static_cast<size_t>(k) * 8));
-              uint32_t cpos =
-                  ReadBE32(parsed.ckpt + (static_cast<size_t>(k) * 8) + 4);
-              // One block covers 64 rows of bpv offset symbols each: the
-              // encoder records the state at the start of each block's
-              // first symbol.
-              const uint32_t steps = kAnsCkptRows * parsed.bpv;
-              for (uint32_t s = 0; s < steps; ++s) {
-                uint8_t sym = 0;
-                if (!AnsForStep(parsed, &cx, &cpos, &sym)) {
-                  trace(107, cx);
-                  return w;
-                }
-              }
-              const uint32_t want_x =
-                  ReadBE32(parsed.ckpt + (static_cast<size_t>(k + 1) * 8));
-              const uint32_t want_pos =
-                  ReadBE32(parsed.ckpt + (static_cast<size_t>(k + 1) * 8) + 4);
-              if (cx != want_x || cpos != want_pos) {
-                trace(107, cx);
-                return w;
-              }
-            }
-          }
-          region_need = hdr + (ncp * 8) + 4 + slen;
-          break;
-        }
-        case 30: {  // OP-RLE: kRleDict's byte layout ([d u16][dict d x 8B]
-                    // [runs u32][{code cb}{len u32}] x runs) with a strictly
-                    // ascending int64 dictionary. OpRleRegionCountSum binary-
-                    // searches the dictionary, so pin sortedness here.
+        case static_cast<uint64_t>(PaxChunk::Scheme::kOpRle): {  // OP-RLE
+          // [runs u32][{code cb}{len u32}] x runs) with a strictly
+          // ascending int64 dictionary. OpRleRegionCountSum binary-
+          // searches the dictionary, so pin sortedness here.
           if (prm == 0 || prm > n) {
             trace(108, prm);
             return w;
@@ -8249,349 +6106,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           region_need = 2 + (d * 8) + 4 + (prm * (cb + 4));
           break;
         }
-        case 31: {  // XOR-FOR-C: [ncp u16][ckpts ncp x 8B][w u8][packed]
-          if (prm == 0 || prm > 64) {
-            trace(109, prm);
-            return w;
-          }
-          if (have < 2) {
-            trace(109, have);
-            return w;
-          }
-          // Pin the checkpoint count to the builder's formula
-          // (EncXorForCF64: ceil(n/128); cf. case 11's pin).
-          if (rd(off, 2) !=
-              (n + kDeltaCheckpointEvery - 1) / kDeltaCheckpointEvery) {
-            trace(109, rd(off, 2));
-            return w;
-          }
-          const uint64_t ncp = rd(off, 2);
-          // Cross-check the region's width byte against the footer param:
-          // the decoders walk (n-1)*prm bits from the packed area, so a
-          // header/param disagreement over-reads the region (cf. case 8).
-          if (2 + (ncp * 8) + 1 > have || rd(off + 2 + (ncp * 8), 1) != prm) {
-            trace(109, ncp);
-            return w;
-          }
-          region_need =
-              2 + (ncp * 8) + 1 + (((n > 0 ? (n - 1) * prm : 0) + 7) / 8);
-          if (region_need > have) {
-            trace(109, region_need);
-            return w;
-          }
-          if (n > 0) {
-            uint64_t x = rd(off + 2, 8);
-            const char* packed = b.data() + off + 2 + (ncp * 8) + 1;
-            for (uint64_t j = 1; j < n; ++j) {
-              x ^= UnpackBitAt(packed, (j - 1) * prm, static_cast<int>(prm));
-              if (j % kDeltaCheckpointEvery == 0) {
-                const uint64_t blk = j / kDeltaCheckpointEvery;
-                if (rd(off + 2 + (blk * 8), 8) != x) {
-                  trace(109, blk);
-                  return w;
-                }
-              }
-            }
-          }
-          break;
-        }
-        case 32:    // GORILLA-C: [ncp u16][ckpts ncp x 8B]
-        case 33: {  // CHIMP-C:    [bitoffs ncp x 4B][first 8B][stream]
-          if (prm != 0) {
-            trace(110, prm);
-            return w;
-          }
-          if (have < 2) {
-            trace(110, have);
-            return w;
-          }
-          if (rd(off, 2) !=
-              (n + kDeltaCheckpointEvery - 1) / kDeltaCheckpointEvery) {
-            trace(110, rd(off, 2));
-            return w;
-          }
-          const uint64_t ncp = rd(off, 2);
-          const uint64_t tbl = 2 + (ncp * 12) + 8;
-          if (tbl > have) {
-            trace(110, have);
-            return w;
-          }
-          // Every resume bit offset must sit inside the bitstream and be
-          // non-decreasing; bitoffs[0] is fixed at 0 by the builder.
-          {
-            const uint64_t offs_off = off + 2 + (ncp * 8);
-            const uint64_t stream_bits = (have - tbl) * 8;
-            uint64_t prev_bit = 0;
-            for (uint64_t bi = 0; bi < ncp; ++bi) {
-              const uint64_t ob = rd(offs_off + (bi * 4), 4);
-              // ob == stream_bits is legitimate for a final block holding
-              // only its checkpoint row (the offset is never consumed); the
-              // bounded BitReader fails closed on any real over-seek.
-              if (ob < prev_bit || (bi == 0 && ob != 0) || ob > stream_bits) {
-                trace(110, ob);
-                return w;
-              }
-              prev_bit = ob;
-            }
-            // Pin ck[0] == first and replay the bitstream to verify every
-            // checkpoint value and resume bit offset matches bulk decode.
-            const uint64_t first_val = rd(offs_off + (ncp * 4), 8);
-            if (rd(off + 2, 8) != first_val) {
-              trace(110, first_val);
-              return w;
-            }
-            const char* gstream = b.data() + off + tbl;
-            BitReader br(gstream, b.data() + off + have);
-            uint64_t bit_pos = 0;
-            uint64_t prev = first_val;
-            int prev_lz = 0;
-            int prev_tz = 64;
-            for (uint64_t i = 1; i < n; ++i) {
-              if (i % kDeltaCheckpointEvery == 1 && i > 1) {
-                const uint64_t blk = i / kDeltaCheckpointEvery;
-                if (rd(offs_off + (blk * 4), 4) != bit_pos) {
-                  trace(110, bit_pos);
-                  return w;
-                }
-              }
-              if (scheme == 32) {
-                if (bit_pos >= stream_bits) {
-                  trace(110, bit_pos);
-                  return w;
-                }
-                ++bit_pos;
-                if (br.get1() != 0) {
-                  if (bit_pos + 11 > stream_bits) {
-                    trace(110, bit_pos);
-                    return w;
-                  }
-                  const int lz = static_cast<int>(br.get(5));
-                  const int tz = static_cast<int>(br.get(6));
-                  bit_pos += 11;
-                  int mw = std::clamp(64 - lz - tz, 0, 64);
-                  if (bit_pos + static_cast<uint64_t>(mw) > stream_bits) {
-                    trace(110, bit_pos);
-                    return w;
-                  }
-                  const uint64_t m = br.get(mw);
-                  bit_pos += static_cast<uint64_t>(mw);
-                  prev ^= (mw >= 64 ? m : (m << tz));
-                }
-              } else {
-                if (bit_pos >= stream_bits) {
-                  trace(110, bit_pos);
-                  return w;
-                }
-                ++bit_pos;
-                if (br.get1() == 0) {
-                  // identical
-                } else {
-                  if (bit_pos >= stream_bits) {
-                    trace(110, bit_pos);
-                    return w;
-                  }
-                  ++bit_pos;
-                  if (br.get1() == 0) {
-                    const int width = 64 - prev_lz - prev_tz;
-                    if (width > 0 && width <= 64) {
-                      if (bit_pos + static_cast<uint64_t>(width) >
-                          stream_bits) {
-                        trace(110, bit_pos);
-                        return w;
-                      }
-                      uint64_t m = 0;
-                      for (int t = 0; t < width; ++t) {
-                        m = (m << 1) | static_cast<uint64_t>(br.get1());
-                      }
-                      bit_pos += static_cast<uint64_t>(width);
-                      prev ^= (m << prev_tz);
-                    }
-                  } else {
-                    if (bit_pos + 11 > stream_bits) {
-                      trace(110, bit_pos);
-                      return w;
-                    }
-                    const int lz = static_cast<int>(br.get(5));
-                    const int tz = static_cast<int>(br.get(6));
-                    bit_pos += 11;
-                    int mw = std::clamp(64 - lz - tz, 0, 64);
-                    if (bit_pos + static_cast<uint64_t>(mw) > stream_bits) {
-                      trace(110, bit_pos);
-                      return w;
-                    }
-                    const uint64_t m = br.get(mw);
-                    bit_pos += static_cast<uint64_t>(mw);
-                    prev ^= (mw >= 64 ? m : (m << tz));
-                    prev_lz = lz;
-                    prev_tz = tz;
-                  }
-                }
-              }
-              if (i % kDeltaCheckpointEvery == 0) {
-                const uint64_t blk = i / kDeltaCheckpointEvery;
-                if (rd(off + 2 + (blk * 8), 8) != prev) {
-                  trace(110, blk);
-                  return w;
-                }
-              }
-            }
-          }
-          region_need = tbl;  // the bitstream itself is variably sized
-          break;
-        }
-        case 34: {
-          if (prm == 0 || prm > 64 || have < 11) {
-            trace(111, prm);
-            return w;
-          }
-          const uint64_t pbits_width = rd(off + 8, 1);
-          const uint64_t nexc = rd(off + 9, 2);
-          if (pbits_width != prm || nexc > n) {
-            trace(112, pbits_width);
-            return w;
-          }
-          const uint64_t stride = (n + 7) / 8;
-          const uint64_t pbits_need = 11 + (stride * pbits_width) +
-                                      (nexc == 0 ? 0 : stride + (nexc * 10));
-          if (pbits_need > have) {
-            trace(113, pbits_need);
-            return w;
-          }
-          if (nexc != 0) {
-            if (11 + stride > have) {
-              trace(114, have);
-              return w;
-            }
-            uint64_t ones = 0;
-            for (uint64_t i = 0; i < stride; ++i) {
-              uint64_t byte = rd8(off + 11 + i);
-              if (i + 1 == stride && (n & 7U) != 0) {
-                const uint64_t tail =
-                    (0xFFULL << (8U - static_cast<unsigned>(n & 7U))) & 0xFFULL;
-                if ((byte & ~tail) != 0) {
-                  trace(115, byte);
-                  return w;
-                }
-                byte &= tail;
-              }
-              ones += static_cast<uint64_t>(__builtin_popcountll(byte));
-            }
-            if (ones != nexc) {
-              trace(116, ones);
-              return w;
-            }
-            const uint64_t entries = off + 11 + stride;
-            uint64_t previous = 0;
-            for (uint64_t k = 0; k < nexc; ++k) {
-              const uint64_t pbits_pos = rd(entries + (k * 10), 2);
-              if (pbits_pos >= n || (k != 0 && pbits_pos <= previous)) {
-                trace(117, pbits_pos);
-                return w;
-              }
-              if ((rd(off + 11 + (pbits_pos >> 3), 1) &
-                   (0x80U >> (pbits_pos & 7U))) == 0) {
-                trace(117, pbits_pos);
-                return w;
-              }
-              previous = pbits_pos;
-            }
-          }
-          region_need = pbits_need;
-          break;
-        }
-        case 35: {  // INTERP: [ncp u16][ckpts ncp x (first 8B, last 8B)]
-                    // [bitoffs ncp x u32 BE][BIC bitstream MSB-first].
-                    // param IS ncp. The predicate kernels lean on global
-                    // non-decreasing order, so the gates pin it here: the
-                    // brackets must satisfy first[b] <= last[b] <=
-                    // first[b+1], the resume offsets must be inside the
-                    // stream, and every block must fully decode to values
-                    // inside its bracket (a hostile bit pattern that breaks
-                    // monotonicity lands outside the bracket and is
-                    // rejected; blocks whose decode agrees with their
-                    // bracket boundaries reconstruct exactly the values the
-                    // encoder captured).
-          if (n == 0 || prm == 0 ||
-              prm != (n + kDeltaCheckpointEvery - 1) / kDeltaCheckpointEvery) {
-            trace(118, prm);
-            return w;
-          }
-          const uint64_t fixed = 2 + (prm * 20);
-          if (have < fixed) {
-            trace(119, have);
-            return w;
-          }
-          for (uint64_t bi = 0; bi < prm; ++bi) {
-            // SIGNED order: the u64 words of a sign-crossing block sort
-            // backwards (see ParseInterpRegion).
-            const auto first = static_cast<int64_t>(rd(off + 2 + (bi * 16), 8));
-            const auto last =
-                static_cast<int64_t>(rd(off + 2 + (bi * 16) + 8, 8));
-            if (last < first) {
-              trace(120, static_cast<uint64_t>(last));
-              return w;
-            }
-            if (bi + 1 < prm) {
-              const auto next_first =
-                  static_cast<int64_t>(rd(off + 2 + ((bi + 1) * 16), 8));
-              if (next_first < last) {
-                trace(121, static_cast<uint64_t>(first));
-                return w;
-              }
-            }
-          }
-          {
-            const uint64_t stream_bits = (have - fixed) * 8;
-            uint64_t prev_bit = 0;
-            for (uint64_t bi = 0; bi < prm; ++bi) {
-              const uint64_t ob = rd(off + 2 + (prm * 16) + (bi * 4), 4);
-              if ((bi == 0 && ob != 0) || ob < prev_bit || ob > stream_bits) {
-                trace(122, ob);
-                return w;
-              }
-              prev_bit = ob;
-            }
-          }
-          {
-            // Full-decode consistency: replay each block tree and demand
-            // the bracket boundaries plus intra-block monotonicity (same
-            // walk the decoders run; n <= 1024 keeps this O(rows)).
-            InterpRegion parsed;
-            const char* base = b.data() + off;
-            if (!ParseInterpRegion(base, static_cast<uint32_t>(n),
-                                   static_cast<uint32_t>(prm), base + have,
-                                   &parsed)) {
-              trace(123, have);
-              return w;
-            }
-            std::vector<int64_t> block(kDeltaCheckpointEvery, 0);
-            for (uint32_t blk = 0; blk < parsed.ncp; ++blk) {
-              std::fill(block.begin(), block.end(), 0);
-              InterpDecodeBlock(parsed, blk, block.data());
-              const uint32_t s = blk * kDeltaCheckpointEvery;
-              const uint32_t t = static_cast<uint32_t>(
-                  std::min<uint64_t>(n, s + kDeltaCheckpointEvery));
-              const uint64_t block_off = static_cast<uint64_t>(blk) * 16;
-              const auto first =
-                  static_cast<int64_t>(rd(off + 2 + block_off, 8));
-              const auto last =
-                  static_cast<int64_t>(rd(off + 2 + block_off + 8, 8));
-              if (block[0] != first || block[t - 1 - s] != last) {
-                trace(124, static_cast<uint64_t>(first));
-                return w;
-              }
-              for (uint32_t i = 1; i + s < t; ++i) {
-                if (block[i] < block[i - 1]) {
-                  trace(125, static_cast<uint64_t>(block[i]));
-                  return w;
-                }
-              }
-            }
-          }
-          region_need = fixed;  // the bitstream itself is variably sized
-          break;
-        }
-        case 36: {
+        case static_cast<uint64_t>(PaxChunk::Scheme::kRleBp): {
           if (n == 0 || prm == 0 || prm > n || have < 14) {
             trace(126, prm);
             return w;
@@ -8628,107 +6143,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           region_need = 14 + value_bytes + length_bytes;
           break;
         }
-        case 37: {
-          if (n == 0 || prm > 63 || have < 11 || rd(off + 8, 1) != prm) {
-            trace(131, prm);
-            return w;
-          }
-          const uint64_t nexc = rd(off + 9, 2);
-          const uint64_t blocks =
-              (n + kDeltaPForBlockRows - 1) / kDeltaPForBlockRows;
-          const uint64_t packed_bytes = ((n - 1) * prm + 7) / 8;
-          region_need = 11 + (blocks * kDeltaPForBracketBytes) + packed_bytes +
-                        (nexc * 10);
-          if (nexc > n - 1 || region_need > have) {
-            trace(132, have);
-            return w;
-          }
-          const char* base = b.data() + off;
-          DeltaPForRegion parsed;
-          if (!ParseDeltaPForRegion(base, static_cast<uint32_t>(n),
-                                    static_cast<uint32_t>(prm), base + have,
-                                    &parsed)) {
-            trace(133, have);
-            return w;
-          }
-          std::array<int64_t, PaxChunk::kRowGroupSize> decoded{};
-          DecodeDeltaPForAll(parsed, decoded.data());
-          uint64_t minimum = n == 1 ? 0 : UINT64_MAX;
-          for (uint32_t i = 1; i < n; ++i) {
-            if (decoded[i] < decoded[i - 1]) {
-              trace(134, static_cast<uint64_t>(decoded[i]));
-              return w;
-            }
-            minimum =
-                std::min(minimum, static_cast<uint64_t>(decoded[i]) -
-                                      static_cast<uint64_t>(decoded[i - 1]));
-          }
-          if (minimum != parsed.delta_min) {
-            trace(135, minimum);
-            return w;
-          }
-          for (uint32_t block = 0; block < parsed.blocks; ++block) {
-            const char* bracket =
-                parsed.brackets +
-                (static_cast<size_t>(block) * kDeltaPForBracketBytes);
-            const uint32_t start = block * kDeltaPForBlockRows;
-            const uint32_t end = static_cast<uint32_t>(std::min<uint64_t>(
-                n, static_cast<uint64_t>(start) + kDeltaPForBlockRows));
-            platform::Int128 sum = 0;
-            for (uint32_t i = start; i < end; ++i) {
-              sum += decoded[i];
-            }
-            const auto bits = static_cast<platform::UInt128>(sum);
-            if (ReadBE64(bracket) != static_cast<uint64_t>(decoded[start]) ||
-                ReadBE64(bracket + 8) !=
-                    static_cast<uint64_t>(decoded[end - 1]) ||
-                ReadBE64(bracket + 16) != static_cast<uint64_t>(bits >> 64) ||
-                ReadBE64(bracket + 24) != static_cast<uint64_t>(bits)) {
-              trace(136, block);
-              return w;
-            }
-          }
-          break;
-        }
-        case 38: {
-          if (n == 0 || prm != n || have < 9) {
-            trace(137, prm);
-            return w;
-          }
-          const uint64_t width = rd(off + 8, 1);
-          if (width == 0 || width > 64) {
-            trace(138, width);
-            return w;
-          }
-          const uint64_t stride = (n + 7) / 8;
-          const uint32_t rank_count =
-              WaveletRRankCount(static_cast<uint32_t>(n));
-          region_need = 9 + (width * stride) + (width * rank_count * 2);
-          if (region_need > have) {
-            trace(139, have);
-            return w;
-          }
-          WaveletRRegion parsed;
-          if (!ParseWaveletRRegion(b.data() + off, static_cast<uint32_t>(n),
-                                   static_cast<uint32_t>(prm),
-                                   b.data() + off + have, &parsed)) {
-            trace(140, have);
-            return w;
-          }
-          break;
-        }
-        case 39: {
-          QppRegion parsed;
-          if (!ParseQppRegion(b.data() + off, static_cast<uint32_t>(n),
-                              static_cast<uint32_t>(prm), b.data() + off + have,
-                              &parsed)) {
-            trace(141, have);
-            return w;
-          }
-          region_need = have;
-          break;
-        }
-        case 40: {
+        case static_cast<uint64_t>(PaxChunk::Scheme::kBp128): {
           Bp128Region parsed;
           if (!ParseBp128Region(b.data() + off, static_cast<uint32_t>(n),
                                 static_cast<uint32_t>(prm),
@@ -8740,18 +6155,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           region_need = parsed.encoded_size;
           break;
         }
-        case 41: {
-          Rle8Region parsed;
-          if (!ParseRle8Region(b.data() + off, static_cast<uint32_t>(n),
-                               static_cast<uint32_t>(prm),
-                               b.data() + off + have, &parsed)) {
-            trace(143, have);
-            return w;
-          }
-          region_need = 16 + (3 * static_cast<uint64_t>(prm));
-          break;
-        }
-        case 42: {
+        case static_cast<uint64_t>(PaxChunk::Scheme::kRleDelta): {
           RleDeltaRegion parsed;
           if (!ParseRleDeltaRegion(b.data() + off, static_cast<uint32_t>(n),
                                    static_cast<uint32_t>(prm),
@@ -8762,7 +6166,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           region_need = have;
           break;
         }
-        case 43: {
+        case static_cast<uint64_t>(PaxChunk::Scheme::kChimp128): {
           Chimp128Region parsed;
           if (!ParseChimp128Region(b.data() + off, static_cast<uint32_t>(n),
                                    static_cast<uint32_t>(prm),
@@ -8774,7 +6178,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           region_need = parsed.encoded_size;
           break;
         }
-        case 44: {
+        case static_cast<uint64_t>(PaxChunk::Scheme::kAlpRdTans): {
           AlpRdTansRegion parsed;
           if (!ParseAlpRdTansRegion(b.data() + off, static_cast<uint32_t>(n),
                                     static_cast<uint32_t>(prm),
@@ -8786,7 +6190,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           region_need = parsed.encoded_size;
           break;
         }
-        case 45: {
+        case static_cast<uint64_t>(PaxChunk::Scheme::kPatas): {
           PatasRegion parsed;
           if (!ParsePatasRegion(b.data() + off, static_cast<uint32_t>(n),
                                 static_cast<uint32_t>(prm),
@@ -8798,47 +6202,10 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           region_need = parsed.encoded_size;
           break;
         }
-        case 46: {  // WAH: [tv 8B][fv 8B][prm words x 8B BE]
-          if (prm == 0 || prm > (n + 62) / 63) {
-            trace(148, prm);
-            return w;
-          }
-          region_need = 16 + (8 * prm);
-          if (region_need > have) {
-            // Gate the word walk before comparing region_need: the loop
-            // below reads every word regardless of the outer extent check.
-            trace(148, have);
-            return w;
-          }
-          uint64_t covered = 0;
-          for (uint64_t k = 0; k < prm; ++k) {
-            const uint64_t word = rd(off + 16 + (k * 8), 8);
-            if ((word >> 63) ==
-                0) {  // literal span of 63 rows (tail: n-covered)
-              if (covered >= n) {
-                trace(148, covered);
-                return w;
-              }
-              covered += (n - covered < 63) ? (n - covered) : 63;
-            } else {  // fill span: bits 61..0 = block count, each covering 63
-              const uint64_t flen = word & ((1ULL << 62) - 1);
-              if (flen == 0 || flen > (n - covered) / 63) {
-                trace(148, flen);
-                return w;
-              }
-              covered += 63 * flen;
-            }
-          }
-          if (covered != n) {  // words must cover the row group exactly
-            trace(148, covered);
-            return w;
-          }
-          break;
-        }
-        case 47: {  // PLA: [nseg u16][nseg x (first 8B, d 8B, end 4B)]
-                    // [ischeme u8][iprm u32][nexc u16]
-                    // [bitmap ceil(n/8)][inner region of nexc exceptions;
-                    //   no inner bytes at nexc == 0]
+        case static_cast<uint64_t>(PaxChunk::Scheme::kPla): {  // PLA
+          // [ischeme u8][iprm u32][nexc u16]
+          // [bitmap ceil(n/8)][inner region of nexc exceptions;
+          //   no inner bytes at nexc == 0]
           if (have < 9) {
             trace(149, have);
             return w;
@@ -8903,39 +6270,8 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           region_need = 9 + (20 * nseg) + bmp + ineed;
           break;
         }
-        case 48: {  // SIMPLE-8B: [base 8B][prm words x 8B BE]
-          // Every word covers >= 1 row, so the word count cannot exceed the
-          // row count (mirrors the RLE runs <= n door).
-          if (prm == 0 || prm > n) {
-            trace(150, prm);
-            return w;
-          }
-          region_need = 8 + (8 * prm);
-          if (region_need > have) {
-            trace(150, have);
-            return w;
-          }
-          // Word-walk integrity: non-final words must lie fully inside n and
-          // the words must cover every row (the final word may pad past n to
-          // its selector's full count, exactly as the encoder emits it).
-          uint64_t covered = 0;
-          for (uint64_t k = 0; k < prm; ++k) {
-            const uint64_t word = rd(off + 8 + (k * 8), 8);
-            const uint64_t cnt = kSimple8bSelCount[word >> 60];
-            if (k + 1 < prm && covered + cnt > n) {
-              trace(150, covered);
-              return w;
-            }
-            covered += cnt;
-          }
-          if (covered < n) {
-            trace(150, covered);
-            return w;
-          }
-          break;
-        }
-        case 49: {  // RLE-IDX: [runs u32][nidx u32][values FOR-BA]
-                    //         [lengths FOR-BA][restart nidx x u32 BE]
+        case static_cast<uint64_t>(PaxChunk::Scheme::kRleIdx): {  // RLE-IDX
+          //         [lengths FOR-BA][restart nidx x u32 BE]
           // The two payload streams are byte-aligned FOR-BA regions (the
           // scheme-3 layout), so their extents are exact functions of `runs`
           // and the header bpv bytes -- no stream walking needed to size the
@@ -9039,73 +6375,9 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           }
           break;
         }
-        case 52: {  // D2-PFOR: [ncp u16][ckpt ncp x (val 8B, sdp 8B)]
-                    //         [inner: a complete PFOR region over n-2 dd]
-          if (n < 3 || prm == 0 || prm > 64 || have < 2) {
-            trace(154, n);
-            return w;
-          }
-          // Pin the seek table to the encoder's formula: without it a region
-          // could declare fewer checkpoints than the highest block index and
-          // D2PforValueAt would read the inner region as a seek table.
-          if (rd(off, 2) !=
-              ((n + kD2PforCheckpointEvery - 1) / kD2PforCheckpointEvery) + 1) {
-            trace(154, rd(off, 2));
-            return w;
-          }
-          const uint64_t ncp = rd(off, 2);
-          const uint64_t inner_off = off + 2 + (16 * ncp);
-          if (inner_off > off + have) {
-            trace(154, inner_off);
-            return w;
-          }
-          const uint64_t avail = off + have - inner_off;
-          const uint64_t ineed = inner_extent(inner_off, avail, 16, prm, n - 2,
-                                              /*allow_pfor=*/true);
-          if (ineed == UINT64_MAX || ineed > avail) {
-            trace(154, ineed);
-            return w;
-          }
-          region_need = 2 + (16 * ncp) + ineed;
-          // Replay the second-difference walk to verify every checkpoint
-          // (val, sdp) matches the linear bulk decode.
-          {
-            D2PforRegion d2p{};
-            if (!ParseD2PforRegion(b.data() + off, static_cast<uint32_t>(n),
-                                   prm, b.data() + off + region_need, &d2p)) {
-              trace(154, region_need);
-              return w;
-            }
-            uint64_t val = rd(off + 2, 8);
-            uint64_t sd = rd(off + 10, 8);
-            for (uint32_t k = 0; k + 1 < n; ++k) {
-              val += sd;
-              const uint32_t row = k + 1;
-              if (row % kD2PforCheckpointEvery == 0 || row == n - 1) {
-                // Check every checkpoint blk whose anchor row min(blk*C, n-1)
-                // == row.
-                for (uint64_t blk = 1; blk < ncp; ++blk) {
-                  const uint64_t r =
-                      std::min<uint64_t>(blk * kD2PforCheckpointEvery, n - 1);
-                  if (r == row) {
-                    if (rd(off + 2 + (blk * 16), 8) != val ||
-                        rd(off + 2 + (blk * 16) + 8, 8) != sd) {
-                      trace(154, blk);
-                      return w;
-                    }
-                  }
-                }
-              }
-              if (k + 2 < n) {
-                sd += static_cast<uint64_t>(D2PforSecondDiff(d2p, k));
-              }
-            }
-          }
-          break;
-        }
-        case 50: {  // STREAM-VBYTE: [stream_len u32 BE][nblk u16]
-                    //               [block_off nblk x u16 BE]
-                    //               [ctrl ceil(n/4)][payload stream_len]
+        case static_cast<uint64_t>(PaxChunk::Scheme::kStreamVByte): {
+          //               [block_off nblk x u16 BE]
+          //               [ctrl ceil(n/4)][payload stream_len]
           // The footer param IS the payload length, so the header must echo
           // it (the same cross-check cases 1/23/24/27/29/30 make). nblk and
           // the control plane are fixed by n alone, so the extent is exact and
@@ -9160,157 +6432,6 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
             return w;
           }
           region_need = 6 + (2 * nblk) + ctrl_len + slen;
-          break;
-        }
-        case 51: {  // HUFF-DICT: [d u16][dict 8d][lens (d+1)/2][freq 2d]
-                    //             [ncp u16][ckpt 4ncp][stream_len u32][stream]
-          // The footer param IS the dictionary size, echoed in the header
-          // (cases 4/15/50 shape). Every downstream extent the decoders
-          // derive comes from the header fields, so all of them are pinned
-          // here -- including a FULL canonical decode of the bitstream,
-          // histogrammed against the stored frequency table: the closed-form
-          // kernels trust `freq` without reading the stream, so the region
-          // must prove that trust once at Deserialize.
-          if (prm == 0 || prm > kHuffDictMaxCodes || n == 0) {
-            trace(153, prm);
-            return w;
-          }
-          if (have < 2) {
-            trace(153, have);
-            return w;
-          }
-          if (rd(off, 2) != prm) {
-            trace(153, rd(off, 2));
-            return w;
-          }
-          const uint64_t d = prm;
-          const uint64_t ncp =
-              (n + kHuffDictCheckpoint - 1) / kHuffDictCheckpoint;
-          const uint64_t lens_off = off + 2 + (8 * d);
-          const uint64_t freq_off = lens_off + ((d + 1) / 2);
-          const uint64_t ncp_off = freq_off + (2 * d);
-          const uint64_t ckpt_off = ncp_off + 2;
-          const uint64_t slen_off = ckpt_off + (4 * ncp);
-          if (slen_off + 4 > off + have) {
-            trace(153, have);
-            return w;
-          }
-          if (rd(ncp_off, 2) != ncp) {
-            trace(153, rd(ncp_off, 2));
-            return w;
-          }
-          const uint64_t slen = rd(slen_off, 4);
-          if (slen == 0 || slen_off + 4 + slen > off + have) {
-            trace(153, slen);
-            return w;
-          }
-          // Lengths in [1,15] with an EXACTLY complete Kraft sum: the
-          // canonical decoder resolves every bit pattern only on a complete
-          // tree, so completeness is what makes hostile streams safe.
-          uint64_t kraft = 0;
-          for (uint64_t s = 0; s < d; ++s) {
-            const auto byte = static_cast<uint8_t>(rd8(lens_off + (s / 2)));
-            const uint64_t nlen = (s % 2 == 0) ? (byte >> 4) : (byte & 0xF);
-            if (nlen < 1 || nlen > kHuffDictMaxLen) {
-              trace(153, nlen);
-              return w;
-            }
-            kraft += UINT64_C(1) << (kHuffDictMaxLen - nlen);
-          }
-          if (kraft != (UINT64_C(1) << kHuffDictMaxLen)) {
-            trace(153, kraft);
-            return w;
-          }
-          // Frequencies: every distinct value occurs at least once and the
-          // counts sum to the row count (a lying table would poison the
-          // closed-form COUNT/SUM answers).
-          uint64_t fsum = 0;
-          for (uint64_t s = 0; s < d; ++s) {
-            const uint64_t fq = rd(freq_off + (2 * s), 2);
-            if (fq == 0 || fq > n) {
-              trace(153, fq);
-              return w;
-            }
-            fsum += fq;
-          }
-          if (fsum != n) {
-            trace(153, fsum);
-            return w;
-          }
-          // Checkpoints: ckpt[0] == 0, non-decreasing, each a real bit
-          // position inside the stream.
-          uint64_t prev = 0;
-          for (uint64_t k = 0; k < ncp; ++k) {
-            const uint64_t bit = rd(ckpt_off + (4 * k), 4);
-            if ((k == 0 && bit != 0) || bit < prev ||
-                bit >= slen * 8) {  // u64 math: slen <= cell <= chunk size
-              trace(153, bit);
-              return w;
-            }
-            prev = bit;
-          }
-          // One-time semantic walk: decode all n symbols with the canonical
-          // tables and require the histogram to equal the stored frequency
-          // table exactly. Every 64-symbol group boundary ALSO pins the
-          // recorded checkpoint bit position: the structural checks above
-          // admit a ckpt[e] landing MID-SYMBOL (a Kraft-complete tree decodes
-          // every bit pattern), and HuffDictValueAt seeks to ckpt[i/64]
-          // verbatim -- an unpinned checkpoint would let a point read return
-          // a different value than DecodeHuffDictAll's scan of the same row,
-          // the divergence kS4's seek-word replay exists to refuse.
-          {
-            HuffDictTables vt;
-            HuffDictRegion hr;
-            hr.d = static_cast<uint32_t>(d);
-            hr.n = static_cast<uint32_t>(n);
-            hr.ncp = static_cast<uint32_t>(ncp);
-            hr.stream_len = static_cast<uint32_t>(slen);
-            // The tables only read the lens nibbles through HuffDictLenAtRaw;
-            // point the struct at the validated offset (no extent use).
-            hr.lens = reinterpret_cast<const uint8_t*>(b.data() + lens_off);
-            // ...and BUILD them. This call was missing, so `vt` stayed
-            // default-initialised and the walk below decoded every symbol
-            // through an empty table: the histogram never matched `freq`, and
-            // the arm rejected EVERY kHuffDict chunk -- including ones the
-            // encoder had just written. It hid because the adaptive selector
-            // only reaches kHuffDict on multi-modal skewed integer columns, so
-            // the only routes in were TINYLAMB_FORCE_SCHEME=HUFFDICT or a shape
-            // that happened to win the cost race. Found by fuzz_encode_agree,
-            // which asserts that whatever the encoder emits VALIDATES -- a
-            // property no byte-corruption harness can check, since it never
-            // asks whether the encoder's own output is valid.
-            HuffDictBuildTables(hr, &vt);
-            std::vector<uint64_t> hist(static_cast<size_t>(d), 0);
-            WordBitReader br(b.data() + slen_off + 4,
-                             b.data() + slen_off + 4 + slen);
-            br.bitpos = 0;
-            for (uint64_t i = 0; i < n; ++i) {
-              const uint32_t sym = HuffDictDecodeSym(vt, br);
-              if (sym >= d) {
-                trace(153, sym);
-                return w;
-              }
-              ++hist[sym];
-              // ckpt[e] is the bit position at which row 64e starts, so
-              // after decoding 64e symbols the walk must sit exactly there.
-              // The encoder records one checkpoint per group START only, so
-              // a stream ending on a boundary (e == ncp) has none to pin.
-              if ((i + 1) % kHuffDictCheckpoint == 0) {
-                const uint64_t e = (i + 1) / kHuffDictCheckpoint;
-                if (e < ncp && br.bitpos != rd(ckpt_off + (4 * e), 4)) {
-                  trace(153, br.bitpos);
-                  return w;
-                }
-              }
-            }
-            for (uint64_t s = 0; s < d; ++s) {
-              if (hist[static_cast<size_t>(s)] != rd(freq_off + (2 * s), 2)) {
-                trace(153, s);
-                return w;
-              }
-            }
-          }
-          region_need = slen_off + 4 + slen - off;
           break;
         }
         default: {

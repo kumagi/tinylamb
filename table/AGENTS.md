@@ -1,8 +1,8 @@
 # `table/` — Layer 5 heap + secondary-index sync + statistics
 
 `Table{Schema, first/last pid, vector<Index>}` over `RowPage` chains. Every
-DML keeps all secondary indexes in sync; `hint_leaf` threads through index
-ops to accelerate consecutive ops inside one UPDATE.
+DML keeps all secondary indexes in sync (the old `hint_leaf` hint was retired
+and removed).
 
 ## Key files
 
@@ -48,16 +48,22 @@ ops to accelerate consecutive ops inside one UPDATE.
   (`plan/full_scan_plan.hpp::ClusteredOrderColumn`), it persists in the
   per-table statistics meta record, and every derived estimate
   (Filter/TransformBy/ScaleToRows/ScaleCardinality/Concat/`operator*`) clears
-  it. Payload format is TLSTATS v4 (adds per-column optional
-  `VectorColumnStatistics`); v3 decodes without vector stats and v2 still
-  decodes as "no proof" (and without vector stats).
+  it. Payload format is TLSTATS v5 (adds LpBound `degree_l2_norm_` /
+  `degree_linf_norm_` via `kTlcsStatsNormsMagic` on top of v4 optional
+  `VectorColumnStatistics`); v4/v3/v2 remain decodable cleanly
+  (`TINYLAMB_DISABLE_SUBLIME_SKETCH` disables Sublime Sketch collection).
 - `lstable_bridge.{hpp,cpp}`, `tlcs_file.{hpp,cpp}`, `memtable/`, `sorted_run/`,
-  `pax_chunk/`, `fragment/`, `workload/`, `fuzz/` — native `tinylamb`
+  `pax_chunk/`, `fuzz/` — native `tinylamb`
   LSM/PAX columnar storage components (`LSTableStore` reserved under
   `MemoryPoolKind::kColumnar`, `TlcsFile` `kFormatVersion = 3` persistent
-  columnar files with `DirGroupMeta` directory groups and mmap / paged `Pread`
-  + bounded LRU cache, `MemTable`, `SkipList`, `SortedRun`, `PaxChunk`,
-  `Fragment`, `WorkloadTracker`) and their 13 libFuzzer storage
+  columnar files with `DirGroupMeta` directory groups, mmap `MmapReadContext`
+  / paged `Pread` + bounded LRU cache, `DecodeBlockColumnsWithOptions`
+  defaulting `allow_zero_copy_cache = true` — callers should read via
+  `.Column(i)` rather than direct `.columns[i]`, `MemTable`, `SkipList`,
+  `SortedRun`, `PaxChunk` with 36 retained codecs `kPlain` (0)..`kDeltaFastPfor`
+  (35), `kPaxSchemeCount == 36`, after retiring 32 dominated codecs), plus
+  persistent `.hnsw.<first_pid>.<hex_lower_name>` HNSW vector index sidecars
+  (`table/table.cpp`, `database/database_files.cpp`), and 13 libFuzzer storage
   harnesses (`row_codec_fuzzer`, `memcmp_fuzzer`, `pax_mutate_fuzzer`,
   `lsm_merge_fuzzer`, `memtable_model_fuzzer`, `schema_fuzzer`,
   `chunk_footer_fuzzer`, `region_scheme_fuzzer`, `nullmap_varchar_fuzzer`,

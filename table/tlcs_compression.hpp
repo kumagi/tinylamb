@@ -8,7 +8,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 #include "common/memory_budget.hpp"
@@ -222,14 +221,6 @@ struct ZstdDecodedFrame {
                                              uint8_t* inner_subtag_out,
                                              ZstdDecodedFrame* frame_out);
 
-// Zero-copy variant backed by a thread-local uninitialized scratch buffer
-// (avoids per-call allocation and zero-initialization; bytes are overwritten by
-// Zstd decompression). The returned span in `payload_out` remains valid until
-// the next call to `DecompressZstdFrameRaw` on the same thread.
-[[nodiscard]] bool DecompressZstdFrameRaw(
-    std::span<const uint8_t> encoded, uint8_t* inner_tag_out,
-    uint8_t* inner_subtag_out, std::span<const uint8_t>* payload_out);
-
 // Packs VARCHAR rows as `(ULEB128 len, bytes)` and compresses with Zstd.
 // Returns true iff Zstd is available and strictly smaller than `max_bytes`.
 [[nodiscard]] bool TryEncodeZstdVarChar(std::span<const char> bytes,
@@ -255,51 +246,6 @@ struct ZstdDecodedFrame {
 [[nodiscard]] bool MatchZstdVarCharUnpackedContains(
     std::span<const uint8_t> packed, const uint8_t* nulls, uint32_t n,
     std::string_view needle, std::vector<uint32_t>* matching_rows_out);
-
-// ============================================================================
-// 8. ClickstreamLayout.Storage: TieOrientation, ClockWindow, HashExceptions
-// Lean proofs:
-//   lean/TinylambOpt/ResearchProofs/ClickstreamLayout/OptimalEqualKeyOrientation.lean
-//   lean/TinylambOpt/ResearchProofs/ClickstreamLayout/ClockResidualWindow.lean
-//   lean/TinylambOpt/ResearchProofs/ClickstreamLayout/ModalHashExceptions.lean
-// ============================================================================
-struct TieOrientationPlan {
-  size_t min_bytes{0};
-  // Per-group orientation: false = forward, true = reversed.
-  std::vector<uint8_t> reversed;
-};
-
-// Two-state DP minimizing exact front-coded payload bytes (including varint
-// LCP/suffix lengths) across all tie-group forward/reverse orientations.
-[[nodiscard]] TieOrientationPlan ChooseOptimalTieOrientations(
-    std::span<const std::vector<std::string_view>> groups);
-
-struct ClockWindowPlan {
-  int64_t base{0};
-  size_t total_bytes{0};
-  size_t exception_count{0};
-};
-
-// Finds the globally optimal residual window base for fixed `bit_width`
-// (0 < bit_width < 63) by testing only `0` and `{d, d - span}` anchors,
-// pricing exact zigzag-varint base + packed slots + exception bytes.
-[[nodiscard]] ClockWindowPlan ChooseOptimalClockWindow(
-    std::span<const int64_t> deltas, unsigned bit_width,
-    size_t exception_bytes);
-
-struct HashExceptionsTable {
-  std::vector<uint64_t> mode_hash_by_code;
-  // Used when codes are sparse (max_code >> n) to keep memory O(n).
-  std::unordered_map<uint32_t, uint64_t> sparse_mode_hash_by_code;
-  // Sorted by row_id ascending: (row_id, actual_hash) for non-mode rows.
-  std::vector<std::pair<uint32_t, uint64_t>> exceptions;
-
-  [[nodiscard]] uint64_t HashAt(uint32_t row, uint32_t code) const noexcept;
-};
-
-// Builds per-code mode hash predictor and minimal exception list.
-[[nodiscard]] HashExceptionsTable EncodeHashExceptions(
-    std::span<const uint32_t> codes, std::span<const uint64_t> hashes);
 
 }  // namespace tinylamb::tlcs_compression
 

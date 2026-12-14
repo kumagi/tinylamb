@@ -593,11 +593,12 @@ class ProcessMemoryBudget {
   alignas(64) std::atomic<size_t> tx_peak_{0};
   alignas(64) std::atomic<size_t> total_peak_{0};
 
-  // Hot RSS sampling tick isolated from the infrequently updated cached RSS
-  // values so SampledRssBytes() fast paths stay read-only on last_rss_bytes_.
-  alignas(64) mutable std::atomic<uint64_t> rss_sample_tick_{0};
+  // Isolated RSS sampling state so fast paths stay read-only unless a thread's
+  // local tick or 2 ms interval triggers a single-flight refresh.
+  alignas(64) mutable std::atomic<uint64_t> rss_sample_epoch_{0};
   alignas(64) mutable std::atomic<uint64_t> last_rss_bytes_{0};
-  mutable std::atomic<int64_t> last_rss_ns_{0};
+  alignas(64) mutable std::atomic<int64_t> last_rss_ns_{0};
+  alignas(64) mutable std::atomic<bool> rss_sampling_{false};
   mutable std::atomic<uint64_t> peak_rss_bytes_{0};
   mutable std::atomic<uint64_t> peak_unaccounted_rss_bytes_{0};
 

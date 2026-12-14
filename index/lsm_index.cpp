@@ -72,7 +72,7 @@ void LsmIndexIterator::Clear() {
   scan_cursor_.reset();
   idx_ = 0;
   status_ = Status::kSuccess;
-  stable_leaf_cache_ = false;
+  stable_leaf_cache_ = true;
   begin_.clear();
   end_.clear();
   ascending_ = true;
@@ -125,7 +125,10 @@ LsmIndexIterator& LsmIndexIterator::operator=(
 LsmIndexIterator::LsmIndexIterator(LsmIndex* tree, Transaction* txn,
                                    std::string_view begin, std::string_view end,
                                    bool ascending)
-    : stable_leaf_cache_(!ascending),
+    // OpenLsmScanCursor produces a transaction-filtered snapshot into the
+    // bounded sliding window without pinning pages or leaves; resolve_head
+    // callers (IndexScanIterator) call DisableStableLeafCache() explicitly.
+    : stable_leaf_cache_(true),
       tree_(tree),
       txn_(txn),
       begin_(begin),
@@ -214,41 +217,61 @@ bool LsmIndexIterator::DecodeCompositeKey(std::string* key_out,
   return LsmIndex::DecodeNonUniqueKey(KeyView(), key_out, pos_out);
 }
 
-std::string LsmIndexIterator::Value() const {
+bool LsmIndexIterator::TryReadLiveValue(std::string* out,
+                                        bool* vanished) const {
+  if (vanished != nullptr) {
+    *vanished = false;
+  }
+  if (out != nullptr) {
+    out->clear();
+  }
   // Mirror Key(): a lazy cursor may have failed while older entries are still
   // buffered. Returning one of those while Key() reports no key would hand
   // callers an inconsistent (empty key, non-empty value) entry and hide the
   // error, so once status_ is set both accessors report no data.
   if (status_ != Status::kSuccess) {
-    return {};
+    return false;
   }
   const auto* e = valid_ ? EntryAt(idx_) : nullptr;
   if (e == nullptr) {
-    return {};
+    return false;
   }
   if (!stable_leaf_cache_ && txn_ != nullptr && tree_ != nullptr &&
       txn_->GetPageManager() != nullptr) {
     StatusOr<std::string> live =
         txn_->GetPageManager()->LsmRead(tree_->Root(), e->first, txn_);
     if (live.HasValue()) {
-      return live.MoveValue();
+      if (out != nullptr) {
+        *out = live.MoveValue();
+      }
+      return true;
     }
     if (live.GetStatus() == Status::kNotExists) {
-      // The key vanished between cursor creation and this live re-read. The
-      // 8 all-zero bytes are the canonical encoding of an *empty* value list
-      // (a u64 count of zero), not a tombstone with an opaque payload -- this
-      // is exactly what a deleted entry's index image looks like. Consumers
-      // (IndexScanIterator::UpdateIteratorState) recognise this encoding and
-      // skip the stale entry instead of decoding it as a RowPosition.
-      const std::string deleted_key(sizeof(uint64_t), '\0');
-      return deleted_key;
+      // The key vanished between cursor creation and this live re-read. Do not
+      // leak a fake payload to generic callers; signal *vanished so
+      // resolve-head index scans can advance past the deleted entry cleanly.
+      if (vanished != nullptr) {
+        *vanished = true;
+      }
+      return false;
     }
     // A real read failure (I/O error, corruption, ...) must reach GetStatus()
     // instead of silently falling through to the stale snapshot value.
     status_ = live.GetStatus();
+    return false;
+  }
+  if (out != nullptr) {
+    *out = e->second;
+  }
+  return true;
+}
+
+std::string LsmIndexIterator::Value() const {
+  std::string out;
+  if (!TryReadLiveValue(&out, nullptr)) {
     return {};
   }
-  return e->second;
+  return out;
 }
 
 void LsmIndexIterator::StepForwardInScanDirection() {
@@ -404,18 +427,12 @@ StatusOr<LsmIndex> LsmIndex::Open(Transaction& txn, page_id_t root) {
 }
 
 Status LsmIndex::Insert(Transaction& txn, std::string_view key,
-                        std::string_view value, page_id_t* hint_leaf) const {
-  if (hint_leaf != nullptr) {
-    *hint_leaf = root_;
-  }
+                        std::string_view value) const {
   return txn.GetPageManager()->LsmInsert(txn, root_, key, value);
 }
 
 Status LsmIndex::Update(Transaction& txn, std::string_view key,
-                        std::string_view value, page_id_t* hint_leaf) const {
-  if (hint_leaf != nullptr) {
-    *hint_leaf = root_;
-  }
+                        std::string_view value) const {
   return txn.GetPageManager()->LsmUpdate(txn, root_, key, value);
 }
 
@@ -423,11 +440,8 @@ Status LsmIndex::Delete(Transaction& txn, std::string_view key) const {
   return txn.GetPageManager()->LsmDelete(txn, root_, key);
 }
 
-StatusOr<std::string> LsmIndex::Read(Transaction& txn, std::string_view key,
-                                     page_id_t* hint_leaf) const {
-  if (hint_leaf != nullptr) {
-    *hint_leaf = root_;
-  }
+StatusOr<std::string> LsmIndex::Read(Transaction& txn,
+                                     std::string_view key) const {
   return txn.GetPageManager()->LsmRead(root_, key, &txn);
 }
 
@@ -546,15 +560,15 @@ bool LsmIndex::DecodeSqlCompositePos(std::string_view trailing_bytes,
 }
 
 Status LsmIndex::InsertNonUnique(Transaction& txn, std::string_view key,
-                                 RowPosition pos, std::string_view value,
-                                 page_id_t* hint_leaf) const {
-  return Insert(txn, EncodeNonUniqueKey(key, pos), value, hint_leaf);
+                                 RowPosition pos,
+                                 std::string_view value) const {
+  return Insert(txn, EncodeNonUniqueKey(key, pos), value);
 }
 
 Status LsmIndex::UpdateNonUnique(Transaction& txn, std::string_view key,
-                                 RowPosition pos, std::string_view value,
-                                 page_id_t* hint_leaf) const {
-  return Update(txn, EncodeNonUniqueKey(key, pos), value, hint_leaf);
+                                 RowPosition pos,
+                                 std::string_view value) const {
+  return Update(txn, EncodeNonUniqueKey(key, pos), value);
 }
 
 Status LsmIndex::DeleteNonUnique(Transaction& txn, std::string_view key,

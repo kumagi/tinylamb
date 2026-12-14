@@ -75,8 +75,6 @@ class DivaRangeFilter {
   [[nodiscard]] size_t FindBlock(std::string_view key) const;
   static uint32_t ExtractInfix(std::string_view key, size_t lcp_len) noexcept;
   static size_t LcpLength(std::string_view a, std::string_view b) noexcept;
-  static std::string ShortestSeparator(std::string_view prev_max,
-                                       std::string_view next_min);
   void SplitBlock(size_t block_idx);
 
   Options options_;

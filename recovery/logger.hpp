@@ -328,10 +328,10 @@ class Logger final {
 
   std::filesystem::path base_path_;
   size_t segment_size_ = kDefaultLogSegmentSize;
-  mutable std::mutex segment_mu_;
+  alignas(64) mutable std::mutex segment_mu_;
   // Leaf mutex. The writer holds segment_mu_ before taking it; a reader can
   // take it without waiting on segment_mu_ or any durability condition.
-  mutable std::mutex footer_mu_;
+  alignas(64) mutable std::mutex footer_mu_;
   // Index of the segment dst_ currently appends to.
   uint64_t current_segment_ = 0;
   // Format is immutable after Create; generation is guarded by segment_mu_.
@@ -383,10 +383,10 @@ class Logger final {
   // See SetRecycleBoundaryValidator. Read without extra locking; installed
   // before the checkpoint worker starts recycling.
   std::function<bool(lsn_t)> recycle_boundary_validator_;
-  std::mutex enqueue_latch_;
-  std::mutex work_mu_;
+  alignas(64) std::mutex enqueue_latch_;
+  alignas(64) std::mutex work_mu_;
   std::condition_variable work_cv_;
-  std::mutex durable_mu_;
+  alignas(64) std::mutex durable_mu_;
   std::condition_variable durable_cv_;
   // Set when Create() repaired a torn fixed-segment footer under
   // allow_torn_footer (--force). While set, durable_lsn_ stays at the start of

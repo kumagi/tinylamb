@@ -27,6 +27,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -36,8 +37,10 @@
 #include <variant>
 #include <vector>
 
+#include "common/flat_hash_map.hpp"
 #include "common/incarnation.hpp"
 #include "common/memory_budget.hpp"
+#include "common/spill/spill_store.hpp"
 #include "page/out_of_line_store.hpp"
 #include "page/page.hpp"
 #include "page/row_position.hpp"
@@ -50,8 +53,6 @@ class TransactionManager;
 class CheckpointManager;
 class PageManager;
 class Logger;
-class SpillStore;
-class SpillSegmentWriter;
 struct Row;
 
 class TransactionWriteSet final {
@@ -216,7 +217,7 @@ class TransactionWriteSet final {
  private:
   static constexpr size_type kSmallCapacity = 64;
   static constexpr size_t kEntryChargeBytes = 40;
-  static constexpr size_t kSpillBufferBytes = 16384;
+  static constexpr size_t kSpillBufferBytes = 8192;
   static constexpr size_t kSpillTailCapacity = 1024;
 
   Status FlushTailToWriter(uint64_t* spilled_bytes_out);
@@ -274,6 +275,8 @@ class Transaction final {
     if (this == &o) {
       return *this;
     }
+    cancel_ptr_.store(nullptr, std::memory_order_release);
+    cancel_state_.reset();
     FinishRunningNoexcept();
     txn_id_ = o.txn_id_;
     snapshot_ts_ = o.snapshot_ts_;
@@ -288,6 +291,7 @@ class Transaction final {
     index_undo_reservations_ = std::move(o.index_undo_reservations_);
     staged_records_ = std::move(o.staged_records_);
     wal_reread_mode_ = o.wal_reread_mode_;
+    pending_wal_state_ = std::move(o.pending_wal_state_);
     staged_bytes_ = o.staged_bytes_;
     staged_charge_ = std::move(o.staged_charge_);
     read_set_count_ = o.read_set_count_;
@@ -327,11 +331,16 @@ class Transaction final {
     durability_dependence_.store(
         o.durability_dependence_.load(std::memory_order_acquire),
         std::memory_order_release);
-    // Carry the victim flag: a Wound() issued right before the move would
-    // otherwise be forgotten and the victim would keep running (and keep
-    // its write intents) forever.
+    // Carry the victim/cancel flags: a Wound()/Cancel() issued right before
+    // the move would otherwise be forgotten and the victim would keep running
+    // (and keep its write intents) forever.
     wounded_.store(o.wounded_.load(std::memory_order_acquire),
                    std::memory_order_release);
+    canceled_.store(o.canceled_.load(std::memory_order_acquire),
+                    std::memory_order_release);
+    cancel_state_ = std::move(o.cancel_state_);
+    cancel_ptr_.store(cancel_state_.get(), std::memory_order_release);
+    o.cancel_ptr_.store(nullptr, std::memory_order_release);
     abort_started_ns_.store(o.abort_started_ns_.load(std::memory_order_acquire),
                             std::memory_order_release);
     intent_wait_failure_ = o.intent_wait_failure_;
@@ -363,9 +372,13 @@ class Transaction final {
     o.transaction_manager_ = nullptr;
     o.finish_hooks_.clear();
     o.finish_hooks_finalized_ = true;
-    // A Wound() arriving at the old handle must not be lost: the registry
-    // now points at the new object, so keep the flags observable there.
+    // A Wound()/Cancel() arriving at the old handle must not be lost: the
+    // registry now points at the new object, so keep the flags observable
+    // there.
     o.wounded_.store(false, std::memory_order_release);
+    if (o.canceled_.exchange(false, std::memory_order_acq_rel)) {
+      Cancel();
+    }
     o.abort_started_ns_.store(0, std::memory_order_release);
     o.catalog_dirty_.store(false, std::memory_order_release);
     return *this;
@@ -521,11 +534,32 @@ class Transaction final {
     return statement_deadline_ns_.load(std::memory_order_acquire);
   }
   [[nodiscard]] Status CheckStatementTimeout() const noexcept;
+  // Async-signal-safe cancellation trigger (SIGINT handler safe): marks the
+  // transaction canceled, expires its statement deadline immediately so
+  // HasStatementTimeout() sees a tripped deadline, and signals any attached
+  // CancelSignal() handle.
+  void Cancel() noexcept {
+    canceled_.store(true, std::memory_order_release);
+    statement_deadline_ns_.store(1, std::memory_order_release);
+    if (std::atomic<bool>* sig = cancel_ptr_.load(std::memory_order_acquire);
+        sig != nullptr) {
+      sig->store(true, std::memory_order_release);
+    }
+  }
+  [[nodiscard]] bool IsCanceled() const noexcept {
+    return canceled_.load(std::memory_order_acquire);
+  }
+  // Shared lifetime-safe cancel signal for long-lived executors that may
+  // outlive TransactionContext while still needing prompt async cancellation.
+  [[nodiscard]] std::shared_ptr<const std::atomic<bool>>
+  CancelSignal() noexcept;
   // Thread-local deadline propagation for blocking executor operators
   // (Aggregation / CrossJoin) inside StatementTimeoutExecutor pulls.
   class ScopedThreadStatementDeadline {
    public:
-    explicit ScopedThreadStatementDeadline(int64_t deadline_ns) noexcept;
+    explicit ScopedThreadStatementDeadline(
+        int64_t deadline_ns,
+        const std::atomic<bool>* cancel_flag = nullptr) noexcept;
     ~ScopedThreadStatementDeadline();
     ScopedThreadStatementDeadline(const ScopedThreadStatementDeadline&) =
         delete;
@@ -537,9 +571,12 @@ class Transaction final {
 
    private:
     int64_t prev_deadline_ns_{0};
+    const std::atomic<bool>* prev_cancel_flag_{nullptr};
   };
   [[nodiscard]] static Status CheckThreadStatementTimeout() noexcept;
   [[nodiscard]] static int64_t ThreadStatementDeadlineNs() noexcept;
+  [[nodiscard]] static const std::atomic<bool>*
+  ThreadStatementCancelFlag() noexcept;
 
   [[nodiscard]] txn_id_t ID() const { return txn_id_; }
   [[nodiscard]] uint64_t SnapshotTimestamp() const { return snapshot_ts_; }
@@ -860,6 +897,7 @@ class Transaction final {
   // chain, and records the record's END LSN for page stamping.  Returns the
   // record's start LSN (the chain pointer).
   StatusOr<lsn_t> AppendLog(const LogRecord& lr);
+  StatusOr<lsn_t> AppendLog(LogRecord&& lr);
 
   // Log the action. Returns LSN.
   StatusOr<lsn_t> InsertLog(page_id_t pid, slot_t slot, std::string_view redo);
@@ -900,6 +938,10 @@ class Transaction final {
   Status ForEachPendingLsmWrite(
       page_id_t root, std::string_view key,
       const std::function<void(const LogRecord&)>& fn) const;
+
+  Status ForEachPendingLsmWritesBatch(
+      page_id_t root, std::span<const std::string_view> keys,
+      const std::function<void(size_t, const LogRecord&)>& fn) const;
 
   Status ReserveIndexUndoBytes(page_id_t pid, size_t bytes);
 
@@ -1038,6 +1080,10 @@ class Transaction final {
     std::scoped_lock shard_lock(shard.mutex);
     return shard.entries_bytes + shard.retired_bytes;
   }
+  [[nodiscard]] bool HasPendingWalStateForTest() const noexcept;
+  [[nodiscard]] bool IsPendingWalDegradedForTest() const noexcept;
+  [[nodiscard]] size_t PendingWalLsmRunsForTest() const noexcept;
+  void ForcePendingWalDegradedForTest() noexcept;
 
  private:
   txn_id_t txn_id_{static_cast<txn_id_t>(-1)};
@@ -1094,6 +1140,122 @@ class Transaction final {
   std::vector<std::pair<page_id_t, uint64_t>> index_undo_reservations_{};
   std::vector<LogRecord> staged_records_{};
   ProcessMemoryCharge staged_charge_{MemoryPoolKind::kTx, 0, /*forced=*/false};
+
+  static constexpr size_t kPendingLsmBlockSlots = 256;
+  static constexpr size_t kMaxPendingLsmRuns = 16;
+
+  struct PendingLsmSlot {
+    uint64_t hash64{0};
+    lsn_t rec_lsn{0};
+  };
+  static_assert(sizeof(PendingLsmSlot) == 16);
+
+  struct SpilledSegmentHandle {
+    std::shared_ptr<SpillStore> store;
+    SpillStore::LifetimeTokenHandle store_alive;
+    SpillSegmentId segment_id{kInvalidSpillSegmentId};
+
+    SpilledSegmentHandle(std::shared_ptr<SpillStore> s, SpillSegmentId id);
+    SpilledSegmentHandle(const SpilledSegmentHandle&) = delete;
+    SpilledSegmentHandle& operator=(const SpilledSegmentHandle&) = delete;
+    SpilledSegmentHandle(SpilledSegmentHandle&&) = delete;
+    SpilledSegmentHandle& operator=(SpilledSegmentHandle&&) = delete;
+    ~SpilledSegmentHandle();
+  };
+
+  struct SpilledLsmRun {
+    uint64_t min_hash{0};
+    uint64_t max_hash{0};
+    std::shared_ptr<const SpilledSegmentHandle> segment;
+    size_t entry_count{0};
+    std::vector<uint64_t> block_max_hashes;
+  };
+
+  struct PendingWalState {
+    PendingWalState() = default;
+    ~PendingWalState();
+    PendingWalState(const PendingWalState&) = delete;
+    PendingWalState& operator=(const PendingWalState&) = delete;
+    PendingWalState(PendingWalState&&) = delete;
+    PendingWalState& operator=(PendingWalState&&) = delete;
+
+    bool degraded{false};
+    size_t own_lsn_inline_cap{64};
+    size_t lsm_inline_cap{128};
+    size_t spill_writer_buf_bytes{512};
+    std::vector<lsn_t> own_lsns_inline;
+    std::unique_ptr<SpillSegmentWriter> own_lsns_writer;
+    std::vector<PendingLsmSlot> lsm_inline;
+    std::vector<SpilledLsmRun> lsm_runs;
+    ProcessMemoryCharge mem_charge{MemoryPoolKind::kTx, 0, /*forced=*/false};
+  };
+
+  class PendingLsmKeyMatcher {
+   public:
+    explicit PendingLsmKeyMatcher(std::span<const std::string_view> keys);
+    void DispatchRecord(
+        page_id_t root, const LogRecord& record,
+        const std::function<void(size_t, const LogRecord&)>& fn);
+    [[nodiscard]] size_t KeyCount() const noexcept { return sorted_.size(); }
+    [[nodiscard]] std::string_view KeyAt(size_t i) const noexcept {
+      return sorted_[i].key;
+    }
+
+   private:
+    struct KeyEntry {
+      std::string_view key;
+      size_t index{0};
+    };
+    struct IndexRange {
+      uint32_t begin{0};
+      uint32_t end{0};
+    };
+    [[nodiscard]] IndexRange Lookup(std::string_view key) const noexcept;
+
+    std::vector<KeyEntry> sorted_;
+    FlatHashMap<std::string_view, IndexRange> map_;
+    bool use_map_{false};
+    size_t max_key_len_{0};
+    std::string scratch_;
+    std::string prev_scratch_;
+    std::vector<std::string_view> batch_prefixes_scratch_;
+  };
+
+  [[nodiscard]] static constexpr bool IsWalPayloadType(LogType type) noexcept {
+    return type != LogType::kBegin && type != LogType::kCommit &&
+           type != LogType::kAbort && type != LogType::kBeginCheckpoint &&
+           type != LogType::kEndCheckpoint && type != LogType::kValueChunk &&
+           type != LogType::kValueSeal;
+  }
+  [[nodiscard]] static uint64_t HashPendingLsmKey(
+      page_id_t root, std::string_view key) noexcept;
+  [[nodiscard]] static uint64_t HashPendingLsmSplitKey(
+      page_id_t root, std::string_view prefix,
+      std::string_view suffix) noexcept;
+  static void AppendRecordToPendingWalStateLocked(PendingWalState* pws,
+                                                  const LogRecord& record,
+                                                  lsn_t rec_lsn);
+  [[nodiscard]] static size_t ComputePendingWalResidentBytesLocked(
+      const PendingWalState& pws) noexcept;
+  static StatusOr<SpilledLsmRun> WriteSortedPendingLsmRun(
+      const std::shared_ptr<SpillStore>& store,
+      const std::vector<PendingLsmSlot>& slots, size_t writer_buf_bytes);
+  static StatusOr<SpilledLsmRun> CompactPendingLsmRuns(
+      const std::shared_ptr<SpillStore>& store,
+      const std::vector<SpilledLsmRun>& runs,
+      const std::vector<PendingLsmSlot>& sorted_tail, size_t writer_buf_bytes);
+  static bool CollectSingleHashRunLsns(const SpilledLsmRun& run,
+                                       uint64_t target_hash,
+                                       std::vector<lsn_t>* out);
+  static bool CollectMultiHashRunLsns(
+      const SpilledLsmRun& run, std::span<const uint64_t> sorted_unique_hashes,
+      std::vector<PendingLsmSlot>* read_buf, std::vector<lsn_t>* out);
+  void FlushPendingWalStateOutsideLock(bool need_own_flush, bool need_lsm_flush,
+                                       size_t wanted_charge_bytes) noexcept;
+
+  StatusOr<lsn_t> AppendLogImpl(LogRecord&& record);
+
+  std::unique_ptr<PendingWalState> pending_wal_state_{};
   std::mutex finish_hooks_mu_{};
   std::vector<std::shared_ptr<TransactionFinishHook>> finish_hooks_;
   std::string serialization_scratch_{};
@@ -1140,7 +1302,13 @@ class Transaction final {
   // detector that chose this transaction as a victim. AcquireWriteIntent
   // checks this on every entry; the next call returns false and the caller
   // aborts the transaction, releasing the held intent cleanly.
+  static_assert(std::atomic<bool>::is_always_lock_free);
+  static_assert(std::atomic<int64_t>::is_always_lock_free);
+  static_assert(std::atomic<std::atomic<bool>*>::is_always_lock_free);
   std::atomic<bool> wounded_{false};
+  std::atomic<bool> canceled_{false};
+  std::shared_ptr<std::atomic<bool>> cancel_state_;
+  std::atomic<std::atomic<bool>*> cancel_ptr_{nullptr};
   // Set by TransactionManager::Abort when the undo walk begins (steady_clock
   // nanoseconds since epoch, 0 when not aborting); see MarkAbortStarted for why
   // waiters consult it.

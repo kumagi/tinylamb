@@ -26,6 +26,11 @@
 
 namespace tinylamb {
 
+// Opt-in gate: returns true only when TINYLAMB_ENABLE_DYNAMIC_FLAT_FILTER is
+// set to a truthy value and TINYLAMB_DISABLE_DYNAMIC_FLAT_FILTER is not set to
+// a truthy value.
+[[nodiscard]] bool IsDynamicFlatFilterEnabled() noexcept;
+
 // Dynamic Flat Filter (DFF): A Unified Framework for Scalable and Stable
 // Fingerprint-Based Filters (Yang Du, Shankui Ji, He Huang, et al. — SIGMOD
 // 2026).

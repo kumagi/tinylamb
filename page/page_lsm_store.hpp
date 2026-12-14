@@ -297,19 +297,15 @@ Status MergeLsmSourcesToFd(
 // cannot leak into the scan), resolves MVCC/transaction-local visibility for
 // the snapshotted memtable entries up front, and then yields resolved live
 // (key, value) pairs one at a time via a heap merge across the memory
-// snapshots and lazy disk-run cursors (~32 KiB per run). Unlike
-// PageManager::LsmScanRange — which materializes every entry across all disk
-// runs and memory overlays before the first one is consumed — callers that
-// stop early (e.g. LIMIT pushdown) never read or materialize on-disk SSTable
-// blocks beyond what they consume (the bounded in-memory overlay slice is
-// still copied at open time).
+// snapshots and lazy disk-run cursors (~32 KiB per run), so callers that stop
+// early (e.g. LIMIT pushdown) never read or materialize on-disk SSTable blocks
+// beyond what they consume (the bounded in-memory overlay slice is still
+// copied at open time).
 //
-// The emitted sequence is identical to draining
-// PageManager::LsmScanRange(..., ascending=true, ...) into a vector:
-// strictly ascending unique keys, tombstones hidden, newest-source-wins
-// value resolution, inclusive bounds (empty `end` means unbounded above).
-// On I/O or decode failure Next() returns false and status() reports the
-// error; entries already emitted stay valid.
+// An ascending cursor yields strictly ascending unique keys, tombstones
+// hidden, newest-source-wins value resolution, inclusive bounds (empty `end`
+// means unbounded above). On I/O or decode failure Next() returns false and
+// status() reports the error; entries already emitted stay valid.
 class LsmScanCursor {  // NOLINT(cppcoreguidelines-special-member-functions):
                        // scope-owned cleanup.
 

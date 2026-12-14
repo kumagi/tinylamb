@@ -42,6 +42,7 @@
 #ifndef TINYLAMB_COMMON_RUNTIME_FILTER_HPP
 #define TINYLAMB_COMMON_RUNTIME_FILTER_HPP
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -355,20 +356,27 @@ class RuntimeFilterGroup final {
     return total;
   }
   [[nodiscard]] double ObservedPassRate() const noexcept {
-    const uint64_t p = adaptive_probed_.load(std::memory_order_relaxed);
+    uint64_t p = adaptive_probed_.load(std::memory_order_relaxed);
+    uint64_t pass = adaptive_passed_.load(std::memory_order_relaxed);
+    const uint64_t gid = bypass_group_id_.load(std::memory_order_acquire);
+    if (gid != 0) {
+      const auto& slot = ThreadSampleSlots()[gid & (kThreadSampleSlots - 1)];
+      if (slot.group_id == gid) {
+        p += slot.probed;
+        pass += slot.passed;
+      }
+    }
     if (p == 0) {
       return -1.0;
     }
-    return static_cast<double>(
-               adaptive_passed_.load(std::memory_order_relaxed)) /
-           static_cast<double>(p);
+    return static_cast<double>(pass) / static_cast<double>(p);
   }
 
   [[nodiscard]] bool Reject(int64_t key) const noexcept {
     if (reject_all_) [[unlikely]] {
       return true;
     }
-    const uint8_t amode = adaptive_mode_.load(std::memory_order_relaxed);
+    const uint8_t amode = adaptive_mode_.load(std::memory_order_acquire);
     if (amode == static_cast<uint8_t>(AdaptiveMode::kBypassed)) {
       RecordBypassSavedProbe();
       return false;
@@ -396,23 +404,7 @@ class RuntimeFilterGroup final {
       }
     }
     if (amode == static_cast<uint8_t>(AdaptiveMode::kSampling)) [[unlikely]] {
-      const uint64_t probed =
-          adaptive_probed_.fetch_add(1, std::memory_order_relaxed) + 1;
-      const uint64_t passed =
-          rejected
-              ? adaptive_passed_.load(std::memory_order_relaxed)
-              : (adaptive_passed_.fetch_add(1, std::memory_order_relaxed) + 1);
-      const uint32_t window =
-          adaptive_sample_window_.load(std::memory_order_relaxed);
-      if (probed >= window) {
-        const uint32_t max_permille =
-            adaptive_max_pass_permille_.load(std::memory_order_relaxed);
-        const bool unselective = (passed * 1000ULL) > (probed * max_permille);
-        adaptive_mode_.store(
-            static_cast<uint8_t>(unselective ? AdaptiveMode::kBypassed
-                                             : AdaptiveMode::kActive),
-            std::memory_order_relaxed);
-      }
+      RecordSampleOutcome(rejected);
     }
     return rejected;
   }
@@ -558,6 +550,83 @@ class RuntimeFilterGroup final {
   friend void RecordRuntimeFilterPushdown(
       std::string table_name, std::vector<slot_t> columns, bool is_string,
       bool is_composite, std::shared_ptr<const RuntimeFilterGroup> group);
+
+  static constexpr size_t kThreadSampleSlots = 16;
+  static constexpr uint32_t kSampleFlushBatch = 64;
+  struct ThreadSampleSlot {
+    uint64_t group_id{0};
+    uint32_t probed{0};
+    uint32_t passed{0};
+    uint32_t next_flush{kSampleFlushBatch};
+  };
+  static std::array<ThreadSampleSlot, kThreadSampleSlots>&
+  ThreadSampleSlots() noexcept {
+    thread_local std::array<ThreadSampleSlot, kThreadSampleSlots> slots{};
+    return slots;
+  }
+  void RecordSampleOutcome(bool rejected) const noexcept {
+    const uint64_t gid = bypass_group_id_.load(std::memory_order_acquire);
+    if (gid == 0) [[unlikely]] {
+      return;
+    }
+    auto& slot = ThreadSampleSlots()[gid & (kThreadSampleSlots - 1)];
+    if (slot.group_id != gid) [[unlikely]] {
+      slot.group_id = gid;
+      slot.probed = 0;
+      slot.passed = 0;
+      const uint32_t window =
+          adaptive_sample_window_.load(std::memory_order_relaxed);
+      const uint64_t global_probed =
+          adaptive_probed_.load(std::memory_order_relaxed);
+      const uint64_t remaining =
+          window > global_probed ? (window - global_probed) : 1ULL;
+      slot.next_flush = static_cast<uint32_t>(
+          std::min<uint64_t>(kSampleFlushBatch, remaining));
+    }
+    ++slot.probed;
+    if (!rejected) {
+      ++slot.passed;
+    }
+    if (slot.probed < slot.next_flush) [[likely]] {
+      return;
+    }
+    FlushSampleSlot(slot);
+  }
+  void FlushSampleSlot(ThreadSampleSlot& slot) const noexcept {
+    const uint32_t delta_p = slot.probed;
+    const uint32_t delta_pass = slot.passed;
+    slot.probed = 0;
+    slot.passed = 0;
+    if (delta_p == 0) {
+      return;
+    }
+    const uint64_t probed =
+        adaptive_probed_.fetch_add(delta_p, std::memory_order_relaxed) +
+        delta_p;
+    const uint64_t passed =
+        delta_pass > 0 ? (adaptive_passed_.fetch_add(
+                              delta_pass, std::memory_order_relaxed) +
+                          delta_pass)
+                       : adaptive_passed_.load(std::memory_order_relaxed);
+    const uint32_t window =
+        adaptive_sample_window_.load(std::memory_order_relaxed);
+    if (probed >= window) {
+      const uint32_t max_permille =
+          adaptive_max_pass_permille_.load(std::memory_order_relaxed);
+      const bool unselective = (passed * 1000ULL) > (probed * max_permille);
+      uint8_t expected = static_cast<uint8_t>(AdaptiveMode::kSampling);
+      adaptive_mode_.compare_exchange_strong(
+          expected,
+          static_cast<uint8_t>(unselective ? AdaptiveMode::kBypassed
+                                           : AdaptiveMode::kActive),
+          std::memory_order_release, std::memory_order_relaxed);
+      slot.next_flush = kSampleFlushBatch;
+      return;
+    }
+    const uint64_t remaining = window - probed;
+    slot.next_flush =
+        static_cast<uint32_t>(std::min<uint64_t>(kSampleFlushBatch, remaining));
+  }
 
   static constexpr size_t kThreadBypassSlots = 4;
   static constexpr uint64_t kBypassFlushMask = 4095ULL;
@@ -744,6 +813,8 @@ class RuntimeFilterBuilder {
   explicit RuntimeFilterBuilder(size_t max_tracked_keys = kMaxTrackedKeys)
       : max_tracked_keys_(max_tracked_keys) {}
 
+  // Also gated at overflow initialization by IsDynamicFlatFilterEnabled()
+  // (default OFF; opt in via TINYLAMB_ENABLE_DYNAMIC_FLAT_FILTER=1).
   void EnableDynamicFlatOnOverflow(bool enable = true) noexcept {
     enable_dynamic_flat_on_overflow_ = enable;
   }
@@ -827,6 +898,25 @@ struct ScanRuntimeFilter {
     }
     return group->Reject(key);
   }
+};
+
+// Canonical VARCHAR scan-filter binding shared across scan executors and
+// pipeline operators. `table_col` stays zero when only `output_col` is used.
+struct VarcharRuntimeFilterEntry {
+  std::shared_ptr<const RuntimeFilterGroup> group{};
+  slot_t table_col{0};
+  slot_t output_col{0};
+};
+
+// Canonical composite-key scan-filter binding shared across scan executors and
+// pipeline operators. `table_cols` may be left empty on consumers that read
+// solely by output slot.
+struct CompositeRuntimeFilterEntry {
+  std::shared_ptr<const RuntimeFilterGroup> group{};
+  std::vector<slot_t> table_cols{};
+  std::vector<slot_t> output_cols{};
+  std::vector<ValueType> types{};
+  std::vector<bool> case_insensitive{};
 };
 
 }  // namespace tinylamb

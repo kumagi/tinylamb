@@ -751,7 +751,7 @@ bool IsAnchoredSingleMatchPattern(std::string_view pattern) {
 #endif
 
 struct ReplacementProgram {
-  std::regex compiled;
+  std::optional<std::regex> compiled;
   std::string format;
   std::vector<RewritePiece> rewrite_pieces;
   std::optional<uint8_t> single_capture;
@@ -796,10 +796,51 @@ constexpr size_t kRe2MaxMemBytes = size_t{64} << 10;
 StatusOr<ReplacementProgram> CompileReplacement(std::string_view pattern,
                                                 std::string_view replacement,
                                                 bool byte_mode) {
-  ASSIGN_OR_RETURN(std::regex, compiled,
+  if (RegexPatternHasNestedRepetition(pattern)) {
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        "regular expression has nested repetition: " + std::string(pattern));
+  }
+
+  std::optional<std::regex> compiled;
+  size_t mark_count = 0;
+#ifdef TINYLAMB_HAVE_RE2
+  std::unique_ptr<RE2> linear;
+  bool anchored_both = false;
+  // Prefer lock-free RE2 compilation when supported and non-empty-matching,
+  // avoiding RegexCompileMutex() and std::regex NFA construction on the hot
+  // path unless a fallback is actually needed.
+  const auto linear_pattern = LinearPattern(pattern);
+  if (linear_pattern) {
+    RE2::Options options;
+    options.set_encoding(RE2::Options::EncodingLatin1);
+    options.set_log_errors(false);
+    options.set_max_mem(static_cast<int64_t>(kRe2MaxMemBytes));
+    auto candidate = std::make_unique<RE2>(*linear_pattern, options);
+    if (candidate->ok() && !RE2::FullMatch("", *candidate)) {
+      const int ncaps = candidate->NumberOfCapturingGroups();
+      if (ncaps >= 0) {
+        mark_count = static_cast<size_t>(ncaps);
+        anchored_both = IsAnchoredSingleMatchPattern(pattern);
+        linear = std::move(candidate);
+      }
+    }
+  }
+  if (linear == nullptr) {
+    ASSIGN_OR_RETURN(std::regex, re,
+                     byte_mode ? CompileCheckedRegex(std::string(pattern))
+                               : CompileCheckedUtf8Regex(std::string(pattern)));
+    mark_count = re.mark_count();
+    compiled.emplace(std::move(re));
+  }
+#else
+  ASSIGN_OR_RETURN(std::regex, re,
                    byte_mode ? CompileCheckedRegex(std::string(pattern))
                              : CompileCheckedUtf8Regex(std::string(pattern)));
-  const size_t mark_count = compiled.mark_count();
+  mark_count = re.mark_count();
+  compiled.emplace(std::move(re));
+#endif
+
   std::string format;
   // Each capture reference grows by one backslash and one brace; reserving
   // twice the input avoids repeated reallocations for replacement-heavy work.
@@ -855,6 +896,15 @@ StatusOr<ReplacementProgram> CompileReplacement(std::string_view pattern,
     }
   }
 
+#ifdef TINYLAMB_HAVE_RE2
+  if (linear != nullptr) {
+    std::string error;
+    if (!linear->CheckRewriteString(replacement, &error)) {
+      return StatusError(StatusCode::kInvalidArgument, error);
+    }
+  }
+#endif
+
   std::optional<uint8_t> single_capture;
   if (rewrite_pieces.size() == 1 && rewrite_pieces[0].is_capture) {
     single_capture = rewrite_pieces[0].capture_index;
@@ -872,30 +922,10 @@ StatusOr<ReplacementProgram> CompileReplacement(std::string_view pattern,
       .prefix_vm = std::move(prefix_vm),
       .has_dot = (pattern.find('.') != std::string_view::npos),
 #ifdef TINYLAMB_HAVE_RE2
-      .linear = nullptr,
-      .anchored_both = false,
+      .linear = std::move(linear),
+      .anchored_both = anchored_both,
 #endif
   };
-#ifdef TINYLAMB_HAVE_RE2
-  // Latin1 preserves the byte-oriented contract. Unsupported patterns and
-  // empty-matching programs retain the checked ECMAScript implementation.
-  const auto linear_pattern = LinearPattern(pattern);
-  if (linear_pattern) {
-    RE2::Options options;
-    options.set_encoding(RE2::Options::EncodingLatin1);
-    options.set_log_errors(false);
-    options.set_max_mem(static_cast<int64_t>(kRe2MaxMemBytes));
-    auto linear = std::make_unique<RE2>(*linear_pattern, options);
-    if (linear->ok() && !RE2::FullMatch("", *linear)) {
-      std::string error;
-      if (!linear->CheckRewriteString(replacement, &error)) {
-        return StatusError(StatusCode::kInvalidArgument, error);
-      }
-      program.anchored_both = IsAnchoredSingleMatchPattern(pattern);
-      program.linear = std::move(linear);
-    }
-  }
-#endif
   return program;
 }
 
@@ -928,9 +958,11 @@ size_t EstimateReplacementProgramBytes(
                 : bytes + extra;
   };
   add_sat(pattern.size());
-  add_sat(pattern.size() > std::numeric_limits<size_t>::max() / 16
-              ? std::numeric_limits<size_t>::max()
-              : pattern.size() * 16);
+  if (compiled.compiled.has_value()) {
+    add_sat(pattern.size() > std::numeric_limits<size_t>::max() / 16
+                ? std::numeric_limits<size_t>::max()
+                : pattern.size() * 16);
+  }
   add_sat(replacement.size());
   add_sat(compiled.format.size());
   for (const RewritePiece& piece : compiled.rewrite_pieces) {
@@ -945,7 +977,7 @@ size_t EstimateReplacementProgramBytes(
   return bytes;
 }
 
-StatusOr<const ReplacementProgram*> LookupOrCompileReplacement(
+StatusOr<ReplacementProgram*> LookupOrCompileReplacement(
     std::string_view pattern, std::string_view replacement, bool byte_mode,
     std::optional<ReplacementProgram>* temporary) {
   // P464 / X-18: cache compiled replacement programs per thread under strict
@@ -2309,7 +2341,7 @@ StatusOr<int64_t> CheckedRegexPosition(std::string_view input,
 StatusOr<std::optional<DelimitedRegexCapture>> DescribeDelimitedRegexCapture(
     std::string_view pattern, std::string_view replacement) try {
   std::optional<ReplacementProgram> temporary;
-  ASSIGN_OR_RETURN(const ReplacementProgram*, program,
+  ASSIGN_OR_RETURN(ReplacementProgram*, program,
                    LookupOrCompileReplacement(pattern, replacement,
                                               /*byte_mode=*/false, &temporary));
   if (!program->prefix_vm || !program->single_capture) {
@@ -2335,7 +2367,7 @@ StatusOr<std::string_view> ReplaceCheckedRegexView(std::string_view input,
   }
   std::optional<ReplacementProgram> temporary;
   ASSIGN_OR_RETURN(
-      const ReplacementProgram*, program,
+      ReplacementProgram*, program,
       LookupOrCompileReplacement(pattern, replacement, byte_mode, &temporary));
 
   // LinearPrefixVM is byte-oriented; in STRING mode when the pattern contains
@@ -2395,9 +2427,15 @@ StatusOr<std::string_view> ReplaceCheckedRegexView(std::string_view input,
   }
 #endif
 
+  if (!program->compiled.has_value()) {
+    ASSIGN_OR_RETURN(std::regex, re,
+                     byte_mode ? CompileCheckedRegex(std::string(pattern))
+                               : CompileCheckedUtf8Regex(std::string(pattern)));
+    program->compiled.emplace(std::move(re));
+  }
   scratch->clear();
   std::regex_replace(std::back_inserter(*scratch), input.begin(), input.end(),
-                     program->compiled, program->format);
+                     *program->compiled, program->format);
   return std::string_view(*scratch);
 } catch (const std::bad_alloc&) {
   // T3722 (ADR 0012): an allocation failure is OOM, not an invalid

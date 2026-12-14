@@ -44,6 +44,7 @@
 #include "table/table.hpp"
 #include "transaction/transaction.hpp"
 #include "transaction/transaction_manager.hpp"
+#include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -370,12 +371,20 @@ TEST_F(TableStatisticsTest, Correlation_RoundTrip_PreservesValue) {
   EXPECT_DOUBLE_EQ(decoded.Correlation(), 0.0);
   EXPECT_EQ(decoded, column);
 
-  // Payloads written before the correlation field (trailing 8-byte double
-  // missing) still decode with the neutral fully-clustered default.
-  ASSIGN_OR_ASSERT_FAIL(
-      ColumnStats, legacy,
-      Decode<ColumnStats>(payload.substr(0, payload.size() - sizeof(double))));
+  // Payloads written before the correlation field (v2: no correlation, vector
+  // stats, or degree norms trailer) still decode with the neutral
+  // fully-clustered default. Encoder::operator<<(string_view) writes a
+  // bin_size_t length prefix for the empty vector_stats blob.
+  constexpr size_t kPreCorrelationTrailerBytes =
+      sizeof(double) + sizeof(bin_size_t) + (2 * sizeof(double));
+  ASSERT_FALSE(column.VectorStats().has_value());
+  ASSERT_GT(payload.size(), kPreCorrelationTrailerBytes);
+  ASSIGN_OR_ASSERT_FAIL(ColumnStats, legacy,
+                        Decode<ColumnStats>(payload.substr(
+                            0, payload.size() - kPreCorrelationTrailerBytes)));
   EXPECT_DOUBLE_EQ(legacy.Correlation(), 1.0);
+  EXPECT_DOUBLE_EQ(legacy.DegreeL2Norm(), 0.0);
+  EXPECT_DOUBLE_EQ(legacy.DegreeLinfNorm(), 1.0);
   EXPECT_EQ(legacy.NonNullCount(), column.NonNullCount());
   EXPECT_EQ(legacy.Distinct(), column.Distinct());
   ASSERT_SUCCESS(context.PreCommit());
@@ -1698,6 +1707,135 @@ TEST_F(TableStatisticsTest,
   EXPECT_LE(stats.Column(0).Distinct(), static_cast<size_t>(kRows));
   EXPECT_EQ(stats.Column(2).Distinct(), 200U);
   ASSERT_SUCCESS(ro.PreCommit());
+}
+
+TEST(StreamingStatsCollectorCollationTest,
+     AddVarCharPreservesCollationAndFoldsCaseInsensitiveNdv) {
+  Column ci_col("ci_name", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column bin_col("bin_name", ValueType::kVarChar);
+  bin_col.SetCollation(static_cast<uint8_t>(Collation::kBinary));
+  const Schema schema("coll_tbl", {ci_col, bin_col});
+  StreamingStatsCollector stream(schema);
+  StreamingStatsCollector row_based(schema);
+
+  const std::vector<std::pair<std::string, std::string>> rows = {
+      {"Alice", "Alice"}, {"alice", "alice"}, {"ALICE", "ALICE"},
+      {"Bob", "Bob"},     {"bob", "bob"},
+  };
+  for (const auto& [ci_val, bin_val] : rows) {
+    stream.BeginRow();
+    stream.AddVarChar(0, ci_val);
+    stream.AddVarChar(1, bin_val);
+    row_based.AddRow(Row(
+        {Value(std::string(ci_val))
+             .WithCollation(static_cast<uint8_t>(Collation::kCaseInsensitive)),
+         Value(std::string(bin_val))
+             .WithCollation(static_cast<uint8_t>(Collation::kBinary))}));
+  }
+
+  const auto stream_stats = stream.FinishStats();
+  const auto row_stats = row_based.FinishStats();
+
+  ASSERT_EQ(stream_stats.size(), 2U);
+  ASSERT_EQ(row_stats.size(), 2U);
+  EXPECT_EQ(stream_stats[0].Distinct(), 2U);
+  EXPECT_EQ(row_stats[0].Distinct(), 2U);
+  ASSERT_EQ(stream_stats[0].MostCommonValues().size(), 2U);
+  EXPECT_EQ(stream_stats[0].MostCommonValues()[0].count, 3U);
+  EXPECT_EQ(stream_stats[0].MostCommonValues()[1].count, 2U);
+  EXPECT_EQ(stream_stats[0].MostCommonValues()[0].value.Collation(),
+            static_cast<uint8_t>(Collation::kCaseInsensitive));
+  EXPECT_EQ(stream_stats[0].LowestValues().front().value.Collation(),
+            static_cast<uint8_t>(Collation::kCaseInsensitive));
+  EXPECT_EQ(stream_stats[1].Distinct(), 5U);
+  EXPECT_EQ(row_stats[1].Distinct(), 5U);
+  EXPECT_EQ(stream_stats[1].LowestValues().front().value.Collation(),
+            static_cast<uint8_t>(Collation::kBinary));
+}
+
+TEST(StreamingStatsCollectorCollationTest,
+     AddVarCharFoldsLongPrefixedStringsInHll) {
+  Column ci_col("ci_long", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema schema("coll_long_tbl", {ci_col});
+  StreamingStatsCollector collector(schema);
+  const std::string lower_prefix = "shared-prefix-exceeding-thirty-two-bytes-";
+  const std::string upper_prefix = "SHARED-PREFIX-EXCEEDING-THIRTY-TWO-BYTES-";
+
+  for (int i = 0; i < 500; ++i) {
+    const std::string suffix = "item-" + std::to_string(i);
+    const std::string upper_suffix = "ITEM-" + std::to_string(i);
+    collector.BeginRow();
+    collector.AddVarChar(0, lower_prefix + suffix);
+    collector.BeginRow();
+    collector.AddVarChar(0, upper_prefix + upper_suffix);
+  }
+
+  const auto stats = collector.FinishStats();
+
+  ASSERT_EQ(stats.size(), 1U);
+  EXPECT_GE(stats[0].Distinct(), 420U);
+  EXPECT_LE(stats[0].Distinct(), 580U);
+  ASSERT_FALSE(stats[0].LowestValues().empty());
+  EXPECT_EQ(stats[0].LowestValues().front().value.Collation(),
+            static_cast<uint8_t>(Collation::kCaseInsensitive));
+}
+
+TEST(LpBoundScalingTest,
+     UnmeasuredL2ReturnsZeroAndScaleDownInvalidatesWithoutShrinking) {
+  const auto unmeasured = ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0,
+                                                    500, {}, {}, {}, {}, 0.0);
+  const auto with_mcv_only = ColumnStats::FromRawParts(
+      ValueType::kInt64, 1000, 0, 500, {}, {}, {}, {{Value(1), 500}}, 0.0);
+
+  EXPECT_DOUBLE_EQ(unmeasured.DegreeL2Norm(), 0.0);
+  EXPECT_DOUBLE_EQ(unmeasured.EstimateLpJoinUpperBound(unmeasured), 1000000.0);
+  EXPECT_DOUBLE_EQ(with_mcv_only.DegreeL2Norm(), 0.0);
+  EXPECT_DOUBLE_EQ(with_mcv_only.DegreeLinfNorm(), 500.0);
+  EXPECT_DOUBLE_EQ(with_mcv_only.EstimateLpJoinUpperBound(with_mcv_only),
+                   500000.0);
+
+  const Schema schema("skew_tbl", {Column("k", ValueType::kInt64)});
+  StreamingStatsCollector collector(schema);
+  for (int i = 0; i < 500; ++i) {
+    collector.AddRow(Row({Value(int64_t{1})}));
+  }
+  for (int i = 2; i <= 1501; ++i) {
+    collector.AddRow(Row({Value(int64_t{i})}));
+  }
+  TableStatistics base(schema);
+  base.Assign(static_cast<size_t>(collector.RowCount()),
+              collector.FinishStats());
+  const double orig_l2 = base.Column(0).DegreeL2Norm();
+  ASSERT_GT(orig_l2, 500.0);
+
+  const TableStatistics card_down = base.ScaleCardinality(500);
+  const TableStatistics rows_down = base.ScaleToRows(500);
+  const TableStatistics card_same = base.ScaleCardinality(2000);
+  const TableStatistics rows_same = base.ScaleToRows(2000);
+  const TableStatistics card_up = base.ScaleCardinality(4000);
+  const TableStatistics rows_up = base.ScaleToRows(4000);
+  const TableStatistics rows_zero = base.ScaleToRows(0);
+
+  EXPECT_DOUBLE_EQ(card_down.Column(0).DegreeL2Norm(), 0.0);
+  EXPECT_DOUBLE_EQ(card_down.Column(0).DegreeLinfNorm(), 500.0);
+  EXPECT_DOUBLE_EQ(
+      card_down.Column(0).EstimateLpJoinUpperBound(card_down.Column(0)),
+      250000.0);
+  EXPECT_DOUBLE_EQ(rows_down.Column(0).DegreeL2Norm(), 0.0);
+  EXPECT_DOUBLE_EQ(rows_down.Column(0).DegreeLinfNorm(), 500.0);
+  EXPECT_DOUBLE_EQ(
+      rows_down.Column(0).EstimateLpJoinUpperBound(rows_down.Column(0)),
+      250000.0);
+  EXPECT_DOUBLE_EQ(card_same.Column(0).DegreeL2Norm(), orig_l2);
+  EXPECT_DOUBLE_EQ(rows_same.Column(0).DegreeL2Norm(), orig_l2);
+  EXPECT_DOUBLE_EQ(card_up.Column(0).DegreeL2Norm(), orig_l2 * 2.0);
+  EXPECT_DOUBLE_EQ(card_up.Column(0).DegreeLinfNorm(), 1000.0);
+  EXPECT_DOUBLE_EQ(rows_up.Column(0).DegreeL2Norm(), orig_l2 * 2.0);
+  EXPECT_DOUBLE_EQ(rows_up.Column(0).DegreeLinfNorm(), 1000.0);
+  EXPECT_DOUBLE_EQ(rows_zero.Column(0).DegreeL2Norm(), 0.0);
+  EXPECT_DOUBLE_EQ(rows_zero.Column(0).DegreeLinfNorm(), 0.0);
 }
 
 }  // namespace tinylamb

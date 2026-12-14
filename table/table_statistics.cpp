@@ -41,7 +41,9 @@
 #include "common/constants.hpp"
 #include "common/decoder.hpp"
 #include "common/encoder.hpp"
+#include "common/hash.hpp"
 #include "common/parallel_work.hpp"
+#include "common/platform/process.hpp"
 #include "common/platform/random.hpp"
 #include "common/sublime_sketch.hpp"
 #include "expression/binary_expression.hpp"
@@ -66,15 +68,20 @@
 namespace tinylamb {
 namespace {
 
-// TLSTATS + v4. v4 appends per-column optional VectorColumnStatistics; v3
+// TLSTATS + v5. v5 appends LpBound degree_l2_norm_ and degree_linf_norm_ per
+// column; v4 appends per-column optional VectorColumnStatistics; v3
 // appends the table's row-layout generation (the clustering proof stamp); v2
-// payloads are still readable and simply carry no proof or vector stats.
+// payloads are still readable and simply carry no proof, vector stats, or
+// LpBound degree norms.
 // The trailing 0x02 byte is a historical marker; the authoritative version
-// is kStatisticsVersion (currently 4), carried as an explicit field.
+// is kStatisticsVersion (currently 5), carried as an explicit field.
 constexpr uint64_t kStatisticsMagic = 0x544C535441545302ULL;
-constexpr uint64_t kStatisticsVersion = 4;
+constexpr uint64_t kTlcsStatsNormsMagic = 0x544C4E4F524D5331ULL;
+constexpr uint64_t kStatisticsVersion = 5;
+constexpr uint64_t kStatisticsVersionV4 = 4;
 constexpr uint64_t kStatisticsVersionV3 = 3;
 constexpr uint64_t kStatisticsVersionWithoutProof = 2;
+constexpr size_t kMaxSublimeSketchBytes = size_t{36} * 1024;
 // Shared by encoder and decoder so a record we write can always be read back.
 constexpr uint64_t kMaxStatisticsColumns = 4096;
 constexpr size_t kStoredStringPrefixLength = 32;
@@ -107,15 +114,6 @@ size_t Utf8SafePrefixLength(std::string_view s, size_t max_bytes) noexcept {
   return max_bytes;
 }
 
-constexpr uint64_t Mix64(uint64_t x) noexcept {
-  x ^= x >> 30;
-  x *= 0xbf58476d1ce4e5b9ULL;
-  x ^= x >> 27;
-  x *= 0x94d049bb133111ebULL;
-  x ^= x >> 31;
-  return x;
-}
-
 uint64_t HashBytes64(std::string_view s) noexcept {
   constexpr uint64_t kMul = 0xc6a4a7935bd1e995ULL;
   uint64_t h = 0x9e3779b97f4a7c15ULL ^ (s.size() * kMul);
@@ -138,14 +136,14 @@ uint64_t HashBytes64(std::string_view s) noexcept {
     h ^= tail;
     h *= kMul;
   }
-  return Mix64(h);
+  return SplitMix64Finalizer(h);
 }
 
 uint64_t HashFullValue(const Value& value) {
   if (value.type == ValueType::kVarChar) {
     if (!value.IsInterval() && !value.IsJson() &&
         CollationOf(value) == Collation::kCaseInsensitive) {
-      return Mix64(static_cast<uint64_t>(
+      return SplitMix64Finalizer(static_cast<uint64_t>(
           HashFoldedForCollation(value.value.varchar_value)));
     }
     if (!value.IsInterval()) {
@@ -153,9 +151,10 @@ uint64_t HashFullValue(const Value& value) {
     }
   } else if (value.type == ValueType::kBytes) {
     const uint64_t h = HashBytes64(value.value.varchar_value);
-    return value.IsVector() ? Mix64(h ^ 0x564543544f525631ULL) : h;
+    return value.IsVector() ? SplitMix64Finalizer(h ^ 0x564543544f525631ULL)
+                            : h;
   }
-  return Mix64(std::hash<Value>{}(value));
+  return SplitMix64Finalizer(std::hash<Value>{}(value));
 }
 
 // Sparse-to-dense HyperLogLog (p=12, 4096 registers = 4 KiB dense, ~1.6% RSE).
@@ -339,16 +338,6 @@ void CompactFrequencies(std::vector<ValueFrequency>* frequencies) {
   }
 }
 
-struct ValueLess {
-  bool operator()(const Value& left, const Value& right) const {
-    // The canonical ORDER BY total order: NaN has a fixed position and every
-    // comparison is defined, unlike IEEE `Value::operator<` where NaN is
-    // unordered — a non-strict-weak-order comparator would scatter NaN
-    // samples through `sorted` and break the sorted-list invariants below.
-    return CompareForOrderBy(left, right) < 0;
-  }
-};
-
 struct CollectedColumn {
   size_t non_null_count{0};
   size_t null_count{0};
@@ -387,8 +376,14 @@ size_t ScaleCount(size_t count, double multiplier) {
 
 class ColumnCollector {
  public:
-  explicit ColumnCollector(ValueType type, uint64_t seed_salt = 0)
+  explicit ColumnCollector(ValueType type, uint64_t seed_salt = 0,
+                           uint8_t collation = 0)
       : type_(type),
+        collation_(type == ValueType::kVarChar
+                       ? static_cast<uint8_t>(CollationOf(collation))
+                       : uint8_t{0}),
+        sketch_disabled_(
+            platform::EnvTruthy("TINYLAMB_DISABLE_SUBLIME_SKETCH")),
         rng_(kStatisticsMagic ^ 0x9E3779B97F4A7C15ULL ^ seed_salt) {}
 
   void AddNull() { ++null_count_; }
@@ -402,7 +397,12 @@ class ColumnCollector {
     ++non_null_count_;
     // Hash full untruncated values into HLL so long strings sharing a 32-byte
     // prefix still produce accurate NDV estimates.
-    hll_.AddHash(HashFullValue(value));
+    if (IsCaseInsensitiveVarChar() && !value.IsInterval() && !value.IsJson()) {
+      hll_.AddHash(SplitMix64Finalizer(static_cast<uint64_t>(
+          HashFoldedForCollation(value.value.varchar_value))));
+    } else {
+      hll_.AddHash(HashFullValue(value));
+    }
     // Track physical order on the full untruncated Value: truncating VARCHARs
     // to kStoredStringPrefixLength before TrackOrder would compare long
     // strings sharing a 32-byte prefix as equal (<= 0), falsely certifying
@@ -430,7 +430,12 @@ class ColumnCollector {
       LOG(FATAL) << "column statistics type mismatch";
     }
     ++non_null_count_;
-    hll_.AddHash(HashBytes64(val));
+    if (IsCaseInsensitiveVarChar()) {
+      hll_.AddHash(SplitMix64Finalizer(
+          static_cast<uint64_t>(HashFoldedForCollation(val))));
+    } else {
+      hll_.AddHash(HashBytes64(val));
+    }
     TrackOrderVarChar(val);
     std::string_view prefix = val;
     if (val.size() > kStoredStringPrefixLength) {
@@ -446,6 +451,9 @@ class ColumnCollector {
       tracked = Value::Bytes(std::string(prefix));
     } else {
       tracked.CopyFromStringView(prefix);
+      if (collation_ != 0) {
+        tracked.SetCollation(collation_);
+      }
     }
     TrackLowest(tracked);
     TrackHighest(tracked);
@@ -509,23 +517,38 @@ class ColumnCollector {
         if (!sketch_) {
           sketch_.emplace();
           for (const Value& v : sample_) {
+            if (sketch_->MemoryBytes() >= kMaxSublimeSketchBytes) {
+              sketch_disabled_ = true;
+              sketch_.reset();
+              extra_sketches_.clear();
+              break;
+            }
             sketch_->Update(static_cast<uint64_t>(v.value.int_value));
           }
         }
-        if (other.sketch_) {
-          extra_sketches_.push_back(std::move(*other.sketch_));
-          for (auto& s : other.extra_sketches_) {
-            extra_sketches_.push_back(std::move(s));
+        if (!sketch_disabled_) {
+          if (other.sketch_) {
+            extra_sketches_.push_back(std::move(*other.sketch_));
+            for (auto& s : other.extra_sketches_) {
+              extra_sketches_.push_back(std::move(s));
+            }
+          } else if (sketch_) {
+            for (const Value& v : other.sample_) {
+              if (sketch_->MemoryBytes() >= kMaxSublimeSketchBytes) {
+                sketch_disabled_ = true;
+                sketch_.reset();
+                extra_sketches_.clear();
+                break;
+              }
+              sketch_->Update(static_cast<uint64_t>(v.value.int_value));
+            }
           }
-        } else {
-          for (const Value& v : other.sample_) {
-            sketch_->Update(static_cast<uint64_t>(v.value.int_value));
+          if (!sketch_disabled_ && sketch_ &&
+              sketch_->MemoryBytes() > kMaxSublimeSketchBytes) {
+            sketch_disabled_ = true;
+            sketch_.reset();
+            extra_sketches_.clear();
           }
-        }
-        if (sketch_->MemoryBytes() > size_t{36} * 1024) {
-          sketch_disabled_ = true;
-          sketch_.reset();
-          extra_sketches_.clear();
         }
       }
     }
@@ -548,11 +571,13 @@ class ColumnCollector {
     // fit into the sample the runs are the exact frequency table; otherwise
     // they are a uniform sample whose counts scale up to the population.
     std::vector<Value> sorted(sample_);
-    std::ranges::sort(sorted, ValueLess{});
+    std::ranges::sort(sorted, [this](const Value& left, const Value& right) {
+      return CompareValue(left, right) < 0;
+    });
     std::vector<ValueFrequency> values;
     values.reserve(sorted.size());
     for (const Value& value : sorted) {
-      if (!values.empty() && SameValue(values.back().value, value)) {
+      if (!values.empty() && ValuesEqual(values.back().value, value)) {
         ++values.back().count;
       } else {
         values.push_back(ValueFrequency{.value = value, .count = 1});
@@ -560,6 +585,11 @@ class ColumnCollector {
     }
 
     result.distinct_count = values.size();
+    std::vector<size_t> raw_counts;
+    raw_counts.reserve(values.size());
+    for (const ValueFrequency& vf : values) {
+      raw_counts.push_back(vf.count);
+    }
     double scale = 1.0;
     if (non_null_count_ > kStatSampleSize) {
       scale = static_cast<double>(non_null_count_) /
@@ -584,10 +614,12 @@ class ColumnCollector {
     // floor would otherwise turn singletons into spurious heavy hitters.
     // Keep the original sample weights for the equi-depth histogram.
     result.most_common = values;
+    std::vector<bool> refined(result.most_common.size(), false);
     if (!sketch_disabled_ &&
         (sketch_.has_value() || !extra_sketches_.empty())) {
-      for (auto& vf : result.most_common) {
-        if (vf.count < non_null_count_ / 256) {
+      for (size_t i = 0; i < result.most_common.size(); ++i) {
+        auto& vf = result.most_common[i];
+        if (vf.count < non_null_count_ / 256 || raw_counts[i] < 2) {
           continue;
         }
         const auto key = static_cast<uint64_t>(vf.value.value.int_value);
@@ -596,24 +628,66 @@ class ColumnCollector {
           estimated += extra.Estimate(key);
         }
         vf.count = std::min<uint64_t>(estimated, non_null_count_);
+        refined[i] = true;
       }
     }
-    double sum_sq = 0.0;
-    double max_deg = 0.0;
-    for (const ValueFrequency& vf : result.most_common) {
-      const auto c = static_cast<double>(vf.count);
-      sum_sq += c * c;
-      max_deg = std::max(c, max_deg);
+    if (non_null_count_ <= kStatSampleSize) {
+      double sum_sq = 0.0;
+      double max_deg = 0.0;
+      for (const ValueFrequency& vf : result.most_common) {
+        const auto c = static_cast<double>(vf.count);
+        sum_sq += c * c;
+        max_deg = std::max(c, max_deg);
+      }
+      result.degree_l2_norm = std::sqrt(sum_sq);
+      result.degree_linf_norm = max_deg;
+    } else if (!result.most_common.empty()) {
+      const auto n = static_cast<double>(non_null_count_);
+      const auto s = static_cast<double>(sorted.size());
+      const double pair_scale =
+          (s > 1.0 && n > 1.0) ? ((n * (n - 1.0)) / (s * (s - 1.0))) : 0.0;
+      const double avg_deg =
+          result.distinct_count > 0
+              ? std::clamp(n / static_cast<double>(result.distinct_count), 1.0,
+                           n)
+              : 1.0;
+      // Avoid sample-inflation distortion: reservoir singletons (raw_count ==
+      // 1) must not scale into a false scale-sized peak, and Horvitz-Thompson
+      // keeps L2 unbiased across uniform and skewed sampled distributions.
+      double max_deg =
+          (result.distinct_count * 20 >= non_null_count_ * 19) ? 1.0 : avg_deg;
+      double sum_sq = 0.0;
+      for (size_t i = 0; i < result.most_common.size(); ++i) {
+        if (refined[i]) {
+          const auto c = static_cast<double>(result.most_common[i].count);
+          sum_sq += c * c;
+          max_deg = std::max(max_deg, c);
+        } else {
+          const size_t rc = raw_counts[i];
+          const auto c_raw = static_cast<double>(rc);
+          sum_sq += (c_raw * scale) +
+                    (rc >= 2 ? c_raw * (c_raw - 1.0) * pair_scale : 0.0);
+          if (rc >= 3) {
+            max_deg = std::max(max_deg, std::min(c_raw * scale, n));
+          }
+        }
+      }
+      const double min_f2 =
+          result.distinct_count > 0
+              ? std::max(n,
+                         (n * n) / static_cast<double>(result.distinct_count))
+              : n;
+      sum_sq = std::clamp(sum_sq, min_f2, n * n);
+      result.degree_l2_norm = std::sqrt(sum_sq);
+      result.degree_linf_norm = max_deg;
     }
-    result.degree_l2_norm = std::sqrt(sum_sq);
-    result.degree_linf_norm = max_deg;
 
-    std::ranges::sort(result.most_common, [](const ValueFrequency& left,
-                                             const ValueFrequency& right) {
+    std::ranges::sort(result.most_common, [this](const ValueFrequency& left,
+                                                 const ValueFrequency& right) {
       if (left.count != right.count) {
         return left.count > right.count;
       }
-      return CompareForOrderBy(left.value, right.value) < 0;
+      return CompareValue(left.value, right.value) < 0;
     });
     if (result.most_common.size() > kMostCommonValueCount) {
       result.most_common.resize(kMostCommonValueCount);
@@ -651,6 +725,25 @@ class ColumnCollector {
   }
 
  private:
+  [[nodiscard]] bool IsCaseInsensitiveVarChar() const noexcept {
+    return type_ == ValueType::kVarChar &&
+           CollationOf(collation_) == Collation::kCaseInsensitive;
+  }
+
+  // Canonical ORDER BY total order (with NaN ordered before every other value,
+  // unlike IEEE Value::operator<), folded when the column is case-insensitive
+  // so sample deduplication matches HllSketch hashing and SQL equality.
+  [[nodiscard]] int CompareValue(const Value& left, const Value& right) const {
+    return IsCaseInsensitiveVarChar()
+               ? CompareUnderCollation(left, right, Collation::kCaseInsensitive)
+               : CompareForOrderBy(left, right);
+  }
+
+  [[nodiscard]] bool ValuesEqual(const Value& left, const Value& right) const {
+    return IsCaseInsensitiveVarChar() ? (CompareValue(left, right) == 0)
+                                      : SameValue(left, right);
+  }
+
   void TrackOrder(const Value& value) {
     if (!has_first_) {
       first_ = value;
@@ -675,6 +768,9 @@ class ColumnCollector {
   void TrackOrderVarChar(std::string_view val) {
     if (!has_first_) {
       first_.CopyFromStringView(val);
+      if (type_ == ValueType::kVarChar && collation_ != 0) {
+        first_.SetCollation(collation_);
+      }
       has_first_ = true;
     }
     if (has_prev_) {
@@ -687,22 +783,28 @@ class ColumnCollector {
       } else {
         Value tmp;
         tmp.CopyFromStringView(val);
+        if (type_ == ValueType::kVarChar && collation_ != 0) {
+          tmp.SetCollation(collation_);
+        }
         if (CompareForOrderBy(prev_, tmp) <= 0) {
           ++ordered_pairs_;
         }
       }
     }
     prev_.CopyFromStringView(val);
+    if (type_ == ValueType::kVarChar && collation_ != 0) {
+      prev_.SetCollation(collation_);
+    }
     has_prev_ = true;
   }
 
   void MergeLowestEntry(const ValueFrequency& entry) {
     for (size_t i = 0; i < lowest_.size(); ++i) {
-      if (SameValue(lowest_[i].value, entry.value)) {
+      if (ValuesEqual(lowest_[i].value, entry.value)) {
         lowest_[i].count += entry.count;
         return;
       }
-      if (CompareForOrderBy(entry.value, lowest_[i].value) < 0) {
+      if (CompareValue(entry.value, lowest_[i].value) < 0) {
         lowest_.insert(lowest_.begin() + static_cast<std::ptrdiff_t>(i), entry);
         if (lowest_.size() > kBoundaryValueCount) {
           lowest_.pop_back();
@@ -717,11 +819,11 @@ class ColumnCollector {
 
   void MergeHighestEntry(const ValueFrequency& entry) {
     for (size_t i = 0; i < highest_.size(); ++i) {
-      if (SameValue(highest_[i].value, entry.value)) {
+      if (ValuesEqual(highest_[i].value, entry.value)) {
         highest_[i].count += entry.count;
         return;
       }
-      if (CompareForOrderBy(highest_[i].value, entry.value) < 0) {
+      if (CompareValue(highest_[i].value, entry.value) < 0) {
         highest_.insert(highest_.begin() + static_cast<std::ptrdiff_t>(i),
                         entry);
         if (highest_.size() > kBoundaryValueCount) {
@@ -742,17 +844,17 @@ class ColumnCollector {
     // compare unequal byte-wise yet be equal as intervals, so they keep the
     // linear scan.
     if (lowest_.size() == kBoundaryValueCount &&
-        CompareForOrderBy(lowest_.back().value, value) < 0 &&
+        CompareValue(lowest_.back().value, value) < 0 &&
         (value.type == ValueType::kInt64 || value.type == ValueType::kDouble ||
          value.type == ValueType::kDate || value.type == ValueType::kNumeric)) {
       return;
     }
     for (size_t i = 0; i < lowest_.size(); ++i) {
-      if (SameValue(lowest_[i].value, value)) {
+      if (ValuesEqual(lowest_[i].value, value)) {
         ++lowest_[i].count;
         return;
       }
-      if (CompareForOrderBy(value, lowest_[i].value) < 0) {
+      if (CompareValue(value, lowest_[i].value) < 0) {
         lowest_.insert(lowest_.begin() + static_cast<std::ptrdiff_t>(i),
                        ValueFrequency{.value = value, .count = 1});
         if (lowest_.size() > kBoundaryValueCount) {
@@ -768,17 +870,17 @@ class ColumnCollector {
 
   void TrackHighest(const Value& value) {
     if (highest_.size() == kBoundaryValueCount &&
-        CompareForOrderBy(value, highest_.back().value) < 0 &&
+        CompareValue(value, highest_.back().value) < 0 &&
         (value.type == ValueType::kInt64 || value.type == ValueType::kDouble ||
          value.type == ValueType::kDate || value.type == ValueType::kNumeric)) {
       return;
     }
     for (size_t i = 0; i < highest_.size(); ++i) {
-      if (SameValue(highest_[i].value, value)) {
+      if (ValuesEqual(highest_[i].value, value)) {
         ++highest_[i].count;
         return;
       }
-      if (CompareForOrderBy(highest_[i].value, value) < 0) {
+      if (CompareValue(highest_[i].value, value) < 0) {
         highest_.insert(highest_.begin() + static_cast<std::ptrdiff_t>(i),
                         ValueFrequency{.value = value, .count = 1});
         if (highest_.size() > kBoundaryValueCount) {
@@ -801,16 +903,26 @@ class ColumnCollector {
       if (non_null_count_ == kStatSampleSize + 1) {
         sketch_.emplace();
         for (const auto& v : sample_) {
+          if (sketch_->MemoryBytes() >= kMaxSublimeSketchBytes) {
+            sketch_disabled_ = true;
+            sketch_.reset();
+            break;
+          }
           sketch_->Update(static_cast<uint64_t>(v.value.int_value));
         }
       }
-      if (sketch_) {
-        sketch_->Update(static_cast<uint64_t>(value.value.int_value));
-        // Saturated 16-bit tail counters spill into a per-key map. Bound
-        // that spill on huge columns by reverting to the reservoir.
-        if (sketch_->MemoryBytes() > size_t{36} * 1024) {
+      if (!sketch_disabled_ && sketch_) {
+        if (sketch_->MemoryBytes() >= kMaxSublimeSketchBytes) {
           sketch_disabled_ = true;
           sketch_.reset();
+        } else {
+          sketch_->Update(static_cast<uint64_t>(value.value.int_value));
+          // Saturated 16-bit tail counters spill into a per-key map. Bound
+          // that spill on huge columns by reverting to the reservoir.
+          if (sketch_->MemoryBytes() > kMaxSublimeSketchBytes) {
+            sketch_disabled_ = true;
+            sketch_.reset();
+          }
         }
       }
     }
@@ -831,6 +943,7 @@ class ColumnCollector {
   }
 
   ValueType type_;
+  uint8_t collation_{0};
   size_t null_count_{0};
   size_t non_null_count_{0};
   bool any_truncated_{false};
@@ -1919,6 +2032,8 @@ bool ColumnStats::operator==(const ColumnStats& other) const {
       highest_values_ != other.highest_values_ ||
       most_common_values_ != other.most_common_values_ ||
       correlation_ != other.correlation_ ||
+      degree_l2_norm_ != other.degree_l2_norm_ ||
+      degree_linf_norm_ != other.degree_linf_norm_ ||
       vector_stats_.has_value() != other.vector_stats_.has_value()) {
     return false;
   }
@@ -2000,31 +2115,9 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
 }
 
 double ColumnStats::DegreeL2Norm() const {
-  if (degree_l2_norm_ > 0.0) {
-    return degree_l2_norm_;
-  }
-  if (non_null_count_ == 0 || distinct_count_ == 0) {
-    return 0.0;
-  }
-  // Conservative fallback from MCVs + remaining mass when constructed without
-  // direct Lp measurement (e.g. legacy catalog decode).
-  double sum_sq = 0.0;
-  auto rem_mass = static_cast<double>(non_null_count_);
-  auto rem_ndv = static_cast<double>(distinct_count_);
-  for (const ValueFrequency& vf : most_common_values_) {
-    const double c = std::min(rem_mass, static_cast<double>(vf.count));
-    sum_sq += c * c;
-    rem_mass -= c;
-    if (c > 0.0 && rem_ndv > 0.0) {
-      rem_ndv -= 1.0;
-    }
-  }
-  if (rem_mass > 0.0) {
-    const double denom = std::max(1.0, rem_ndv);
-    const double avg = rem_mass / denom;
-    sum_sq += denom * avg * avg;
-  }
-  return std::sqrt(sum_sq);
+  // Never synthesize a Cauchy-Schwarz lower bound from MCVs and uniform tail
+  // mass when the direct Lp measurement is absent or invalidated.
+  return degree_l2_norm_ > 0.0 ? degree_l2_norm_ : 0.0;
 }
 
 double ColumnStats::DegreeLinfNorm() const {
@@ -2272,8 +2365,14 @@ ColumnStats& ColumnStats::operator*=(double multiplier) {
           std::clamp(degree_linf_norm_ * std::max(1.0, multiplier), 1.0, nn);
     }
     if (degree_l2_norm_ > 0.0) {
-      const double scaled_l2 = degree_l2_norm_ * std::max(0.0, multiplier);
-      degree_l2_norm_ = std::clamp(scaled_l2, std::sqrt(nn), nn);
+      if (multiplier >= 1.0) {
+        degree_l2_norm_ =
+            std::clamp(degree_l2_norm_ * multiplier, std::sqrt(nn), nn);
+      } else {
+        // Scaling down cannot shrink ||d||_2 linearly without risking an
+        // unsound lower bound when a correlated filter preserves a hot key.
+        degree_l2_norm_ = 0.0;
+      }
     }
   }
   return *this;
@@ -2369,9 +2468,32 @@ std::optional<std::vector<ColumnStats>> DecodeTlcsColumnStats(
       return std::nullopt;
     }
     column.correlation_ = std::clamp(correlation, 0.0, 1.0);
+    column.degree_l2_norm_ = 0.0;
+    column.degree_linf_norm_ = 0.0;
   }
-  if (decoder.Failed() || !decoder.AtEnd()) {
+  if (decoder.Failed()) {
     return std::nullopt;
+  }
+  if (!decoder.AtEnd()) {
+    uint64_t magic = 0;
+    decoder >> magic;
+    if (decoder.Failed() || magic != kTlcsStatsNormsMagic) {
+      return std::nullopt;
+    }
+    for (ColumnStats& column : columns) {
+      double l2 = 0.0;
+      double linf = 0.0;
+      decoder >> l2 >> linf;
+      if (decoder.Failed() || !std::isfinite(l2) || l2 < 0.0 ||
+          !std::isfinite(linf) || linf < 0.0) {
+        return std::nullopt;
+      }
+      column.degree_l2_norm_ = l2;
+      column.degree_linf_norm_ = linf;
+    }
+    if (decoder.Failed() || !decoder.AtEnd()) {
+      return std::nullopt;
+    }
   }
   return columns;
 }
@@ -2507,7 +2629,8 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
   if (nworkers <= 1) {
     collectors.reserve(col_count);
     for (size_t i = 0; i < col_count; ++i) {
-      collectors.emplace_back(schema.GetColumn(i).Type());
+      const tinylamb::Column& col = schema.GetColumn(i);
+      collectors.emplace_back(col.Type(), /*seed_salt=*/0, col.GetCollation());
       if (is_vector_col[i]) {
         vector_reservoirs[i] = std::make_unique<VectorReservoir>();
       }
@@ -2531,7 +2654,9 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
       workers[w].collectors.reserve(col_count);
       workers[w].vector_reservoirs.resize(col_count);
       for (size_t i = 0; i < col_count; ++i) {
-        workers[w].collectors.emplace_back(schema.GetColumn(i).Type(), salt);
+        const tinylamb::Column& col = schema.GetColumn(i);
+        workers[w].collectors.emplace_back(col.Type(), salt,
+                                           col.GetCollation());
         if (is_vector_col[i]) {
           workers[w].vector_reservoirs[i] =
               std::make_unique<VectorReservoir>(salt);
@@ -3214,9 +3339,9 @@ TableStatistics TableStatistics::ScaleCardinality(size_t rows) const {
             std::clamp(orig_linf * std::max(1.0, multiplier), 1.0, nn);
       }
       const double orig_l2 = stats.DegreeL2Norm();
-      if (orig_l2 > 0.0) {
+      if (orig_l2 > 0.0 && multiplier >= 1.0) {
         scaled.degree_l2_norm_ =
-            std::clamp(orig_l2 * std::max(0.0, multiplier), std::sqrt(nn), nn);
+            std::clamp(orig_l2 * multiplier, std::sqrt(nn), nn);
       }
     }
     result.stats_->push_back(std::move(scaled));
@@ -3290,12 +3415,13 @@ void ColumnStats::EncodeFixedFieldsAndCorrelation(Encoder& encoder) const {
 
 Encoder& operator<<(Encoder& encoder, const ColumnStats& stats) {
   stats.EncodeFixedFieldsAndCorrelation(encoder);
+  std::string blob;
   if (stats.vector_stats_.has_value()) {
-    std::string blob;
-    if (stats.vector_stats_->Serialize(&blob) == Status::kSuccess) {
-      encoder << blob;
+    if (stats.vector_stats_->Serialize(&blob) != Status::kSuccess) {
+      blob.clear();
     }
   }
+  encoder << blob << stats.degree_l2_norm_ << stats.degree_linf_norm_;
   return encoder;
 }
 
@@ -3316,6 +3442,8 @@ Decoder& operator>>(Decoder& decoder, ColumnStats& stats) {
   // keep them readable with the neutral (fully clustered) default.  AtEnd
   // is the right probe here because the ColumnStats IS the whole payload.
   stats.correlation_ = 1.0;
+  stats.degree_l2_norm_ = 0.0;
+  stats.degree_linf_norm_ = 0.0;
   stats.vector_stats_.reset();
   if (!decoder.AtEnd()) {
     double correlation = 1.0;
@@ -3331,13 +3459,27 @@ Decoder& operator>>(Decoder& decoder, ColumnStats& stats) {
     if (!decoder.Failed() && !decoder.AtEnd()) {
       std::string blob;
       decoder >> blob;
-      if (!decoder.Failed()) {
+      if (!decoder.Failed() && !blob.empty()) {
         StatusOr<VectorColumnStatistics> vs_or =
             VectorColumnStatistics::Deserialize(blob);
         if (!vs_or.HasValue()) {
           decoder.Fail();
         } else {
           stats.vector_stats_ = vs_or.MoveValue();
+        }
+      }
+    }
+    if (!decoder.Failed() && !decoder.AtEnd()) {
+      double l2 = 0.0;
+      double linf = 0.0;
+      decoder >> l2 >> linf;
+      if (!decoder.Failed()) {
+        if (!std::isfinite(l2) || l2 < 0.0 || !std::isfinite(linf) ||
+            linf < 0.0) {
+          decoder.Fail();
+        } else {
+          stats.degree_l2_norm_ = l2;
+          stats.degree_linf_norm_ = linf;
         }
       }
     }
@@ -3363,6 +3505,7 @@ Encoder& operator<<(Encoder& encoder, const TableStatistics& stats) {
     } else {
       encoder << false;
     }
+    encoder << column.degree_l2_norm_ << column.degree_linf_norm_;
   }
   encoder << stats.layout_generation_;
   return encoder;
@@ -3375,7 +3518,8 @@ Decoder& operator>>(Decoder& decoder, TableStatistics& stats) {
     uint64_t version = 0;
     uint64_t rows = 0;
     decoder >> version;
-    if (version != kStatisticsVersion && version != kStatisticsVersionV3 &&
+    if (version != kStatisticsVersion && version != kStatisticsVersionV4 &&
+        version != kStatisticsVersionV3 &&
         version != kStatisticsVersionWithoutProof) {
       decoder.Fail();
       return decoder;
@@ -3383,13 +3527,8 @@ Decoder& operator>>(Decoder& decoder, TableStatistics& stats) {
     decoder >> rows;
     stats.row_count_ = rows;
     // stats_ is a vector<ColumnStats>, but whether each element carries the
-    // correlation tail and optional VectorColumnStatistics depends on the
-    // record version: v4 writes both, v3 writes correlation only, v2 writes
-    // neither.  Decode the elements here so the version flags reach every
-    // column -- the generic vector decode cannot carry them, and the
-    // per-column AtEnd() probe only works when a ColumnStats is the whole
-    // payload (inside the vector it sees later columns' bytes, and for the
-    // last column it sees layout_generation_).
+    // correlation tail, optional VectorColumnStatistics, and LpBound degree
+    // norms depends on the record version.
     uint64_t column_count = 0;
     decoder >> column_count;
     if (column_count > kMaxStatisticsColumns) {
@@ -3399,10 +3538,13 @@ Decoder& operator>>(Decoder& decoder, TableStatistics& stats) {
     stats.stats_ = std::make_shared<std::vector<ColumnStats>>();
     stats.stats_->resize(static_cast<size_t>(column_count));
     const bool has_correlation = version >= kStatisticsVersionV3;
-    const bool has_vector_stats = version >= kStatisticsVersion;
+    const bool has_vector_stats = version >= kStatisticsVersionV4;
+    const bool has_degree_norms = version >= kStatisticsVersion;
     for (ColumnStats& column : *stats.stats_) {
       column.DecodeFixedFields(decoder);
       column.correlation_ = 1.0;
+      column.degree_l2_norm_ = 0.0;
+      column.degree_linf_norm_ = 0.0;
       column.vector_stats_.reset();
       if (has_correlation) {
         double correlation = 1.0;
@@ -3430,6 +3572,20 @@ Decoder& operator>>(Decoder& decoder, TableStatistics& stats) {
             } else {
               column.vector_stats_ = vs_or.MoveValue();
             }
+          }
+        }
+      }
+      if (has_degree_norms && !decoder.Failed()) {
+        double l2 = 0.0;
+        double linf = 0.0;
+        decoder >> l2 >> linf;
+        if (!decoder.Failed()) {
+          if (!std::isfinite(l2) || l2 < 0.0 || !std::isfinite(linf) ||
+              linf < 0.0) {
+            decoder.Fail();
+          } else {
+            column.degree_l2_norm_ = l2;
+            column.degree_linf_norm_ = linf;
           }
         }
       }
@@ -3579,9 +3735,10 @@ struct StreamingStatsCollector::Impl {
     types.reserve(schema.ColumnCount());
     collectors.reserve(schema.ColumnCount());
     for (slot_t i = 0; i < schema.ColumnCount(); ++i) {
-      const ValueType t = schema.GetColumn(i).Type();
+      const tinylamb::Column& col = schema.GetColumn(i);
+      const ValueType t = col.Type();
       types.push_back(t);
-      collectors.emplace_back(t);
+      collectors.emplace_back(t, /*seed_salt=*/0, col.GetCollation());
     }
   }
   std::vector<ValueType> types;
@@ -3641,12 +3798,11 @@ void StreamingStatsCollector::AddDouble(slot_t col, double val) {
 
 void StreamingStatsCollector::AddVarChar(slot_t col, std::string_view val) {
   if (impl_ && col < impl_->collectors.size()) {
-    // The streaming path sees raw TLCS bytes with no Value tag, unlike
-    // AddRow()->ColumnCollector::Add(), which calls CompactValue and may carry
-    // an existing collation over the truncation.  There is no column-level
-    // collation in Schema to recover here, so a binary VARCHAR is the only
-    // faithful representation of these bytes.  Pass the full view so
-    // TrackOrder observes differences beyond kStoredStringPrefixLength.
+    // ColumnCollector carries the column's schema collation so AddVarChar
+    // hashes folded strings for case-insensitive columns and preserves the
+    // collation tag on tracked boundaries, MCVs, and samples. Pass the full
+    // view so HLL and TrackOrder observe differences beyond
+    // kStoredStringPrefixLength.
     impl_->collectors[col].AddVarChar(val);
   }
 }
@@ -3676,7 +3832,18 @@ std::vector<ColumnStats> StreamingStatsCollector::FinishStats() const {
 }
 
 std::string StreamingStatsCollector::FinishEncoded() const {
-  return Encode(FinishStats());
+  const std::vector<ColumnStats> cols = FinishStats();
+  std::string out;
+  Encoder encoder(out);
+  encoder << static_cast<uint64_t>(cols.size());
+  for (const ColumnStats& cs : cols) {
+    cs.EncodeFixedFieldsAndCorrelation(encoder);
+  }
+  encoder << kTlcsStatsNormsMagic;
+  for (const ColumnStats& cs : cols) {
+    encoder << cs.degree_l2_norm_ << cs.degree_linf_norm_;
+  }
+  return out;
 }
 
 }  // namespace tinylamb

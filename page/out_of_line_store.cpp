@@ -1236,6 +1236,55 @@ Status OutOfLineStore::AppendSpilledFrameToSegment(
   }
   ASSIGN_OR_RETURN(std::shared_ptr<CachedSegmentFd>, seg_fd,
                    GetOrOpenSegmentFd(segment_id, /*writable=*/true));
+
+  constexpr size_t kMaxCoalescedFrameBytes = size_t{16} << 20;
+  static_assert(kMaxCoalescedFrameBytes <=
+                std::numeric_limits<size_t>::max() - kFrameOverheadBytes);
+  if (payload_len <= kMaxCoalescedFrameBytes) {
+    std::string frame;
+    bool built_contiguous = true;
+    try {
+      frame.reserve(kFrameOverheadBytes + payload_len);
+    } catch (const std::bad_alloc&) {
+      built_contiguous = false;
+    }
+    if (built_contiguous) {
+      AppendU32(&frame, kFrameMagic);
+      frame.push_back(static_cast<char>(kFrameVersion));
+      frame.append(reinterpret_cast<const char*>(id.bytes.data()),
+                   OutOfLineValueId::kByteSize);
+      AppendU32(&frame, chunk_no);
+      AppendU32(&frame, payload_len);
+      const size_t payload_pos = frame.size();
+      try {
+        frame.resize(payload_pos + payload_len);
+      } catch (const std::bad_alloc&) {
+        built_contiguous = false;
+      }
+      if (built_contiguous) {
+        if (payload_len > 0) {
+          RETURN_IF_FAIL(ReadSpillAllAt(spill_fd, frame.data() + payload_pos,
+                                        payload_len, spill_offset));
+        }
+        const uint32_t payload_crc =
+            Crc32cOf(frame.data() + payload_pos, payload_len);
+        if (payload_crc != expected_payload_crc) {
+          return StatusError(
+              StatusCode::kCorrupt,
+              "spilled out-of-line chunk CRC32C mismatch on pack");
+        }
+        const uint32_t frame_crc = Crc32cOf(frame.data() + 4, frame.size() - 4);
+        AppendU32(&frame, frame_crc);
+        RETURN_IF_FAIL(
+            WriteAllAt(seg_fd->fd, frame.data(), frame.size(), offset));
+        *out_crc = frame_crc;
+        *out_frame_len = static_cast<uint32_t>(frame.size());
+        return Status::kSuccess;
+      }
+    }
+  }
+
+  // Streaming fallback for oversized frames or tight heap conditions.
   std::string header;
   header.reserve(kFrameHeaderBytes);
   AppendU32(&header, kFrameMagic);
@@ -1765,10 +1814,6 @@ void OutOfLineStore::ResetInMemory() {
 std::unordered_set<uint64_t> OutOfLineStore::CollectPinnedSegmentsLocked()
     const {
   std::unordered_set<uint64_t> pinned;
-  std::erase_if(active_pins_,
-                [](const std::weak_ptr<const OutOfLineGenerationPin>& wp) {
-                  return wp.expired();
-                });
   for (const auto& wp : active_pins_) {
     if (auto sp = wp.lock()) {
       for (const uint64_t sid : sp->segment_ids) {
@@ -1790,158 +1835,179 @@ StatusOr<OutOfLineGcResult> OutOfLineStore::CompactForGc(
   std::scoped_lock pack_lock(pack_mu_);
   OutOfLineGcResult result;
 
-  // Snapshot directory & pin state under dir_mu_.
-  std::unordered_map<uint64_t, SegmentMeta> segs_snap;
-  std::unordered_map<OutOfLineValueId, DiskValueEntry, OutOfLineValueIdHash>
-      disk_snap;
-  std::unordered_set<uint64_t> pinned;
-  uint64_t active_seg = 0;
-  uint64_t next_seg = 1;
-  {
-    std::scoped_lock lock(dir_mu_);
-    segs_snap = segments_;
-    disk_snap = committed_disk_;
-    pinned = CollectPinnedSegmentsLocked();
-    for (const uint64_t s : extra_pinned_segments) {
-      pinned.insert(s);
-    }
-    active_seg = active_segment_id_;
-    next_seg = next_segment_id_;
-  }
-
-  // Drop dead value entries and tally per-segment live frame bytes L.
-  // Entries committed after `gc_cutoff_epoch` (during the mark scan) or with
-  // chunks residing in any pinned segment are preserved so concurrent commits
-  // and pinned readers can always resolve their chunks safely.
-  std::unordered_map<uint64_t, uint64_t> live_bytes_by_seg;
-  for (auto it = disk_snap.begin(); it != disk_snap.end();) {
-    bool pinned_entry = false;
-    for (const ChunkLoc& loc : it->second.chunks) {
-      if (pinned.contains(loc.segment_id)) {
-        pinned_entry = true;
-        break;
-      }
-    }
-    const bool protected_by_epoch = it->second.commit_epoch > gc_cutoff_epoch;
-    if (!live_ids.contains(it->first) && !pinned_entry && !protected_by_epoch) {
-      ++result.dead_values_removed;
-      it = disk_snap.erase(it);
-      continue;
-    }
-    ++result.live_values;
-    for (const ChunkLoc& loc : it->second.chunks) {
-      live_bytes_by_seg[loc.segment_id] += loc.frame_length;
-    }
-    ++it;
-  }
-
-  // Classify sealed, unpinned segments:
-  //   L == 0          -> drop (0 B copied)
-  //   0 < L <= S / 4  -> candidate for selective compaction (sort by L / (S-L))
-  //   L > S / 4       -> inherit unchanged
+  struct RelocateChunkTask {
+    OutOfLineValueId id;
+    uint32_t chunk_index{0};
+    ChunkLoc src_loc;
+    ChunkLoc new_loc;
+  };
   struct Candidate {
     uint64_t segment_id;
     uint64_t live_bytes;
     uint64_t stored_bytes;
   };
-  std::vector<Candidate> candidates;
+
+  std::vector<OutOfLineValueId> dead_ids;
   std::unordered_set<uint64_t> dropped_segments;
-  for (const auto& [sid, meta] : segs_snap) {
-    if (sid == active_seg || !meta.sealed || pinned.contains(sid)) {
-      ++result.segments_inherited;
-      continue;
-    }
-    const uint64_t live_b =
-        live_bytes_by_seg.contains(sid) ? live_bytes_by_seg[sid] : 0;
-    const uint64_t stored_b = meta.stored_frame_bytes;
-    if (live_b == 0) {
-      dropped_segments.insert(sid);
-      ++result.segments_dropped_empty;
-    } else if (stored_b > 0 && live_b <= stored_b / 4) {
-      candidates.push_back({sid, live_b, stored_b});
-    } else {
-      ++result.segments_inherited;
-    }
-  }
-
-  // Sort candidates by ascending L / (S - L) using exact 128-bit integer
-  // cross-multiplication so strict weak ordering holds for arbitrary 64-bit
-  // byte counts (IEEE double loses precision above 2^53).
-  std::ranges::sort(candidates, [](const Candidate& a, const Candidate& b) {
-    const __uint128_t lhs =
-        static_cast<__uint128_t>(a.live_bytes) *
-        static_cast<__uint128_t>(b.stored_bytes - b.live_bytes);
-    const __uint128_t rhs =
-        static_cast<__uint128_t>(b.live_bytes) *
-        static_cast<__uint128_t>(a.stored_bytes - a.live_bytes);
-    if (lhs != rhs) {
-      return lhs < rhs;
-    }
-    return a.segment_id < b.segment_id;
-  });
-
-  // Select candidates fitting within move_budget_bytes.
   std::unordered_set<uint64_t> compact_segments;
-  uint64_t planned_move = 0;
-  for (const Candidate& cand : candidates) {
-    if (planned_move + cand.live_bytes <= move_budget_bytes) {
-      compact_segments.insert(cand.segment_id);
-      planned_move += cand.live_bytes;
-    } else {
-      ++result.segments_inherited;
+  std::vector<RelocateChunkTask> relocate_tasks;
+  std::unordered_map<uint64_t, SegmentMeta> updated_segments;
+  uint64_t cur_seg = 0;
+  uint64_t cur_offset = 0;
+  uint64_t next_seg = 1;
+
+  // Phase 1 (shared lock, zero full-map deep copy): classify dead entries,
+  // tally segment liveness, select compaction candidates, and gather ONLY the
+  // chunks residing in segments selected for relocation.
+  {
+    std::shared_lock<std::shared_mutex> lock(dir_mu_);
+    std::unordered_set<uint64_t> pinned = CollectPinnedSegmentsLocked();
+    for (const uint64_t s : extra_pinned_segments) {
+      pinned.insert(s);
+    }
+    const uint64_t active_seg = active_segment_id_;
+    next_seg = next_segment_id_;
+
+    std::unordered_map<uint64_t, uint64_t> live_bytes_by_seg;
+    for (const auto& [id, entry] : committed_disk_) {
+      bool pinned_entry = false;
+      for (const ChunkLoc& loc : entry.chunks) {
+        if (pinned.contains(loc.segment_id)) {
+          pinned_entry = true;
+          break;
+        }
+      }
+      const bool protected_by_epoch = entry.commit_epoch > gc_cutoff_epoch;
+      if (!live_ids.contains(id) && !pinned_entry && !protected_by_epoch) {
+        ++result.dead_values_removed;
+        dead_ids.push_back(id);
+        continue;
+      }
+      ++result.live_values;
+      for (const ChunkLoc& loc : entry.chunks) {
+        live_bytes_by_seg[loc.segment_id] += loc.frame_length;
+      }
+    }
+
+    std::vector<Candidate> candidates;
+    for (const auto& [sid, meta] : segments_) {
+      if (sid == active_seg || !meta.sealed || pinned.contains(sid)) {
+        ++result.segments_inherited;
+        continue;
+      }
+      const uint64_t live_b =
+          live_bytes_by_seg.contains(sid) ? live_bytes_by_seg[sid] : 0;
+      const uint64_t stored_b = meta.stored_frame_bytes;
+      if (live_b == 0) {
+        dropped_segments.insert(sid);
+        ++result.segments_dropped_empty;
+      } else if (stored_b > 0 && live_b <= stored_b / 4) {
+        candidates.push_back({sid, live_b, stored_b});
+      } else {
+        ++result.segments_inherited;
+      }
+    }
+
+    // Sort candidates by ascending L / (S - L) using exact 128-bit integer
+    // cross-multiplication so strict weak ordering holds for arbitrary 64-bit
+    // byte counts (IEEE double loses precision above 2^53).
+    std::ranges::sort(candidates, [](const Candidate& a, const Candidate& b) {
+      const __uint128_t lhs =
+          static_cast<__uint128_t>(a.live_bytes) *
+          static_cast<__uint128_t>(b.stored_bytes - b.live_bytes);
+      const __uint128_t rhs =
+          static_cast<__uint128_t>(b.live_bytes) *
+          static_cast<__uint128_t>(a.stored_bytes - a.live_bytes);
+      if (lhs != rhs) {
+        return lhs < rhs;
+      }
+      return a.segment_id < b.segment_id;
+    });
+
+    uint64_t planned_move = 0;
+    for (const Candidate& cand : candidates) {
+      if (planned_move + cand.live_bytes <= move_budget_bytes) {
+        compact_segments.insert(cand.segment_id);
+        planned_move += cand.live_bytes;
+      } else {
+        ++result.segments_inherited;
+      }
+    }
+
+    cur_seg = active_seg;
+    if (cur_seg != 0) {
+      if (const auto sit = segments_.find(cur_seg); sit != segments_.end()) {
+        cur_offset = sit->second.committed_end;
+        if (!compact_segments.empty()) {
+          updated_segments.emplace(cur_seg, sit->second);
+        }
+      } else {
+        cur_seg = 0;
+      }
+    }
+
+    if (!compact_segments.empty()) {
+      for (const auto& [id, entry] : committed_disk_) {
+        if (!live_ids.contains(id) && entry.commit_epoch <= gc_cutoff_epoch) {
+          bool pinned_entry = false;
+          for (const ChunkLoc& loc : entry.chunks) {
+            if (pinned.contains(loc.segment_id)) {
+              pinned_entry = true;
+              break;
+            }
+          }
+          if (!pinned_entry) {
+            continue;
+          }
+        }
+        for (uint32_t c = 0; c < entry.chunks.size(); ++c) {
+          const ChunkLoc& loc = entry.chunks[c];
+          if (compact_segments.contains(loc.segment_id)) {
+            relocate_tasks.push_back(RelocateChunkTask{
+                .id = id, .chunk_index = c, .src_loc = loc, .new_loc = {}});
+          }
+        }
+      }
     }
   }
 
-  // Copy only the live frames residing in `compact_segments` into the active
-  // pack segment (leaving chunks of the same value in other segments intact).
+  // Phase 2 (completely outside dir_mu_): copy surviving frames out of
+  // `compact_segments` into active/new segments and fsync.
   const size_t seg_cap =
       std::max<size_t>(4096, segment_capacity_.load(std::memory_order_relaxed));
-  uint64_t cur_seg = active_seg;
-  uint64_t cur_offset = 0;
-  if (cur_seg != 0) {
-    if (const auto sit = segs_snap.find(cur_seg); sit != segs_snap.end()) {
-      cur_offset = sit->second.committed_end;
-    } else {
-      cur_seg = 0;
-    }
-  }
   std::unordered_set<uint64_t> dirty_segments;
-
-  if (!compact_segments.empty()) {
+  if (!relocate_tasks.empty()) {
     std::string chunk_buf;
-    for (auto& [id, entry] : disk_snap) {
-      for (uint32_t c = 0; c < entry.chunks.size(); ++c) {
-        ChunkLoc& loc = entry.chunks[c];
-        if (!compact_segments.contains(loc.segment_id)) {
-          continue;
+    for (RelocateChunkTask& task : relocate_tasks) {
+      RETURN_IF_FAIL(ReadChunkFromDisk(task.id, task.chunk_index, task.src_loc,
+                                       &chunk_buf));
+      const size_t frame_bytes = kFrameOverheadBytes + chunk_buf.size();
+      if (cur_seg == 0 ||
+          (cur_offset > 0 && cur_offset + frame_bytes > seg_cap)) {
+        if (cur_seg != 0) {
+          GetOrInitSegmentMeta(updated_segments, cur_seg).sealed = true;
         }
-        RETURN_IF_FAIL(ReadChunkFromDisk(id, c, loc, &chunk_buf));
-        const size_t frame_bytes = kFrameOverheadBytes + chunk_buf.size();
-        if (cur_seg == 0 ||
-            (cur_offset > 0 && cur_offset + frame_bytes > seg_cap)) {
-          if (cur_seg != 0) {
-            GetOrInitSegmentMeta(segs_snap, cur_seg).sealed = true;
-          }
-          cur_seg = next_seg++;
-          cur_offset = 0;
-          GetOrInitSegmentMeta(segs_snap, cur_seg);
-        }
-        uint32_t crc = 0;
-        uint32_t written_len = 0;
-        RETURN_IF_FAIL(AppendFrameToSegment(cur_seg, cur_offset, id, c,
-                                            chunk_buf, &crc, &written_len));
-        loc.segment_id = cur_seg;
-        loc.offset = cur_offset;
-        loc.frame_length = written_len;
-        loc.payload_length = static_cast<uint32_t>(chunk_buf.size());
-        loc.crc32c = crc;
-        cur_offset += written_len;
-        SegmentMeta& dst_meta = GetOrInitSegmentMeta(segs_snap, cur_seg);
-        dst_meta.committed_end = cur_offset;
-        dst_meta.stored_frame_bytes += written_len;
-        dirty_segments.insert(cur_seg);
-        result.bytes_relocated += written_len;
+        cur_seg = next_seg++;
+        cur_offset = 0;
+        GetOrInitSegmentMeta(updated_segments, cur_seg);
       }
+      uint32_t crc = 0;
+      uint32_t written_len = 0;
+      RETURN_IF_FAIL(AppendFrameToSegment(cur_seg, cur_offset, task.id,
+                                          task.chunk_index, chunk_buf, &crc,
+                                          &written_len));
+      task.new_loc =
+          ChunkLoc{.segment_id = cur_seg,
+                   .offset = cur_offset,
+                   .frame_length = written_len,
+                   .payload_length = static_cast<uint32_t>(chunk_buf.size()),
+                   .crc32c = crc};
+      cur_offset += written_len;
+      SegmentMeta& dst_meta = GetOrInitSegmentMeta(updated_segments, cur_seg);
+      dst_meta.committed_end = cur_offset;
+      dst_meta.stored_frame_bytes += written_len;
+      dirty_segments.insert(cur_seg);
+      result.bytes_relocated += written_len;
     }
     for (const uint64_t sid : dirty_segments) {
       ASSIGN_OR_RETURN(std::shared_ptr<CachedSegmentFd>, seg_fd,
@@ -1958,21 +2024,37 @@ StatusOr<OutOfLineGcResult> OutOfLineStore::CompactForGc(
   }
 
   for (const uint64_t sid : dropped_segments) {
-    segs_snap.erase(sid);
     result.reclaimable_segment_ids.push_back(sid);
   }
   for (const uint64_t sid : compact_segments) {
-    segs_snap.erase(sid);
     result.reclaimable_segment_ids.push_back(sid);
     ++result.segments_compacted;
   }
 
-  // Publish updated directory in memory (caller will now write & publish the
-  // full checkpoint before unlinking `reclaimable_segment_ids`).
+  // Phase 3 (unique lock, delta updates only): apply dead removals, relocated
+  // chunk locations, and segment manifest changes without copying untouched
+  // entries.
   {
-    std::scoped_lock lock(dir_mu_);
-    segments_ = std::move(segs_snap);
-    committed_disk_ = std::move(disk_snap);
+    std::unique_lock<std::shared_mutex> lock(dir_mu_);
+    for (const OutOfLineValueId& id : dead_ids) {
+      committed_disk_.erase(id);
+    }
+    for (const RelocateChunkTask& task : relocate_tasks) {
+      if (const auto dit = committed_disk_.find(task.id);
+          dit != committed_disk_.end() &&
+          task.chunk_index < dit->second.chunks.size()) {
+        dit->second.chunks[task.chunk_index] = task.new_loc;
+      }
+    }
+    for (const uint64_t sid : dropped_segments) {
+      segments_.erase(sid);
+    }
+    for (const uint64_t sid : compact_segments) {
+      segments_.erase(sid);
+    }
+    for (const auto& [sid, meta] : updated_segments) {
+      segments_.insert_or_assign(sid, meta);
+    }
     active_segment_id_ = cur_seg;
     next_segment_id_ = std::max(next_segment_id_, next_seg);
   }

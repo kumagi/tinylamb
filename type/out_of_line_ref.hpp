@@ -28,6 +28,7 @@
 #include <string_view>
 
 #include "common/constants.hpp"
+#include "common/hash.hpp"
 #include "common/status_or.hpp"
 
 namespace tinylamb {
@@ -78,14 +79,8 @@ struct OutOfLineValueIdHash {
     uint64_t hi = 0;
     std::memcpy(&lo, id.bytes.data(), sizeof(lo));
     std::memcpy(&hi, id.bytes.data() + sizeof(lo), sizeof(hi));
-    // Mix both 64-bit halves (SplitMix64 finalizer).
-    uint64_t h = lo ^ (hi * 0x9e3779b97f4a7c15ULL + 0x517cc1b727220a95ULL);
-    h ^= h >> 30;
-    h *= 0xbf58476d1ce4e5b9ULL;
-    h ^= h >> 27;
-    h *= 0x94d049bb133111ebULL;
-    h ^= h >> 31;
-    return static_cast<size_t>(h);
+    return static_cast<size_t>(SplitMix64Finalizer(
+        lo ^ (hi * 0x9e3779b97f4a7c15ULL + 0x517cc1b727220a95ULL)));
   }
 };
 

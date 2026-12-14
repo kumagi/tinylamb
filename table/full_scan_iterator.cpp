@@ -26,6 +26,7 @@
 #include <ostream>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <unordered_set>
 #include <utility>
@@ -960,18 +961,22 @@ void FullScanIterator::DeserializeCurrent(std::string_view row) {
       projection_.has_value() ? &*projection_ : nullptr;
   StatusOr<size_t> decoded = Status::kCorrupt;
   if (Row::HasOutOfLineRefs(row)) [[unlikely]] {
+    // Copy the small physical row image and release the page content latch
+    // BEFORE reading chunks from OutOfLineStore (lock-order invariant).
+    const std::string owned_row(row);
+    DropPageLatch();
     const TxnOutOfLineResolver resolver = txn_->MakeOutOfLineResolver();
     if (kept != nullptr) {
       if (const RowDecodePlan* plan = RowPlan()) {
-        decoded = current_row_.TryDeserializePlannedWithResolver(row, *plan,
-                                                                 &resolver);
+        decoded = current_row_.TryDeserializePlannedWithResolver(
+            owned_row, *plan, &resolver);
       } else {
         decoded = current_row_.TryDeserializeProjectedWithResolver(
-            row, table_->schema_, *kept, &resolver);
+            owned_row, table_->schema_, *kept, &resolver);
       }
     } else {
-      decoded = current_row_.TryDeserializeWithResolver(row, table_->schema_,
-                                                        &resolver);
+      decoded = current_row_.TryDeserializeWithResolver(
+          owned_row, table_->schema_, &resolver);
     }
   } else if (kept != nullptr) {
     if (const RowDecodePlan* plan = RowPlan()) {
@@ -1391,10 +1396,14 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
     slot_t encoded_count = 0;
     cursor += DeserializeSlot(cursor, &encoded_count);
     if (encoded_count == kRowExtHeaderSentinel) [[unlikely]] {
+      // Copy the small physical row image and release the page content latch
+      // BEFORE reading chunks from OutOfLineStore (lock-order invariant).
+      const std::string owned_row(*row);
+      DropPageLatch();
       const TxnOutOfLineResolver resolver = txn_->MakeOutOfLineResolver();
       Row decoded_row;
       const auto st = decoded_row.TryDeserializeProjectedWithResolver(
-          *row, schema, typed_keep_slots_, &resolver);
+          owned_row, schema, typed_keep_slots_, &resolver);
       if (!st.HasValue()) {
         status_ = st.GetStatus();
         pos_.page_id = ~0ULL;
@@ -1428,6 +1437,15 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
             const size_t varchar_slot = typed_varchar_slot_[k];
             auto& bytes = batch->varchar_bytes[varchar_slot];
             const auto sv = v.value.varchar_value;
+            if (sv.size() > std::numeric_limits<uint32_t>::max() ||
+                bytes.size() >
+                    std::numeric_limits<uint32_t>::max() - sv.size()) {
+              status_ = StatusError(StatusCode::kTooBigData,
+                                    "batch varchar bytes exceed uint32 offset");
+              pos_.page_id = ~0ULL;
+              batch->rows = count;
+              return count;
+            }
             const auto* raw = reinterpret_cast<const unsigned char*>(sv.data());
             bytes.insert(bytes.end(), raw, raw + sv.size());
             batch->varchar_ends[varchar_slot][index] =
@@ -1629,6 +1647,13 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
           }
           const size_t varchar_slot = typed_varchar_slot_[kept_cursor];
           auto& bytes = batch->varchar_bytes[varchar_slot];
+          if (bytes.size() > std::numeric_limits<uint32_t>::max() - length) {
+            status_ = StatusError(StatusCode::kTooBigData,
+                                  "batch varchar bytes exceed uint32 offset");
+            pos_.page_id = ~0ULL;
+            batch->rows = count;
+            return count;
+          }
           bytes.insert(bytes.end(), cursor, cursor + length);
           cursor += length;
           batch->varchar_ends[varchar_slot][index] =
@@ -2649,7 +2674,14 @@ bool FullScanIterator::TryEnterStubPage() {
     ClearStubBlockState();
     return false;
   }
-  StatusOr<uint32_t> rc = tlcs->BlockRowCount(bidx);
+  if (stub_cache_ == nullptr) {
+    stub_cache_ = std::make_unique<StubBlockCache>();
+  }
+  if (stub_cache_->read_ctx_owner != tlcs.get()) {
+    stub_cache_->read_ctx = TlcsFile::MmapReadContext{};
+    stub_cache_->read_ctx_owner = tlcs.get();
+  }
+  StatusOr<uint32_t> rc = tlcs->BlockRowCount(bidx, &stub_cache_->read_ctx);
   if (!rc.HasValue()) {
     status_ = rc.GetStatus();
     pos_.page_id = ~0ULL;
@@ -2799,10 +2831,15 @@ bool FullScanIterator::EnsureStubBlockColumns(
     stub_cache_->output_ready = false;
     stub_cache_->block.row_count = rc.Value();
     stub_cache_->block.column_ids.clear();
-    for (auto& ch : stub_cache_->block.columns) {
-      stub_cache_->free_chunks.push_back(std::move(ch));
+    for (size_t i = 0; i < stub_cache_->block.columns.size(); ++i) {
+      if (i >= stub_cache_->block.cached_columns.size() ||
+          stub_cache_->block.cached_columns[i] == nullptr) {
+        stub_cache_->free_chunks.push_back(
+            std::move(stub_cache_->block.columns[i]));
+      }
     }
     stub_cache_->block.columns.clear();
+    stub_cache_->block.cached_columns.clear();
     std::fill(stub_cache_->col_chunk_idx.begin(),
               stub_cache_->col_chunk_idx.end(), kNoChunk);
     stub_cache_->has_sparse_cols = false;
@@ -2832,7 +2869,7 @@ bool FullScanIterator::EnsureStubBlockColumns(
       block_idx, missing, table_->GetSchema(), &delta,
       /*materialize_dict_ints=*/true, &stub_cache_->io_scratch, {},
       /*read_projected_streams_directly=*/false, surviving_rows,
-      /*allow_zero_copy_cache=*/false, &stub_cache_->read_ctx);
+      /*allow_zero_copy_cache=*/true, &stub_cache_->read_ctx);
   if (!ds.ok()) {
     status_ = ds;
     return false;
@@ -2852,6 +2889,9 @@ bool FullScanIterator::EnsureStubBlockColumns(
     const auto idx = static_cast<slot_t>(stub_cache_->block.columns.size());
     stub_cache_->block.column_ids.push_back(cid);
     stub_cache_->block.columns.push_back(std::move(delta.columns[i]));
+    stub_cache_->block.cached_columns.push_back(
+        i < delta.cached_columns.size() ? std::move(delta.cached_columns[i])
+                                        : nullptr);
     if (cid < stub_cache_->col_chunk_idx.size()) {
       stub_cache_->col_chunk_idx[cid] = idx;
     }
@@ -2922,7 +2962,7 @@ void FullScanIterator::ComputeStubBlockMatches(uint32_t start_row) {
       return false;
     }
     const TlcsFile::DecodedColumnChunk& col =
-        stub_cache_->block.columns[chunk_idx];
+        stub_cache_->block.Column(chunk_idx);
     if (col.type != ValueType::kInt64 && col.type != ValueType::kDate) {
       stub_match_rows_.clear();
       if (rf != nullptr && before > 0) {
@@ -3027,7 +3067,7 @@ void FullScanIterator::ComputeStubBlockMatches(uint32_t start_row) {
         return false;
       }
       const TlcsFile::DecodedColumnChunk& col =
-          stub_cache_->block.columns[chunk_idx];
+          stub_cache_->block.Column(chunk_idx);
       if (col.type != ValueType::kInt64 && col.type != ValueType::kDate) {
         stub_match_rows_.clear();
         return false;
@@ -3166,7 +3206,7 @@ void FullScanIterator::ComputeStubBlockMatches(uint32_t start_row) {
       return;
     }
     const TlcsFile::DecodedColumnChunk& col =
-        stub_cache_->block.columns[chunk_idx];
+        stub_cache_->block.Column(chunk_idx);
     if (col.type != ValueType::kVarChar) {
       stub_match_rows_.clear();
       return;
@@ -3199,7 +3239,7 @@ void FullScanIterator::ComputeStubBlockMatches(uint32_t start_row) {
         cols_valid = false;
         break;
       }
-      const ValueType t = stub_cache_->block.columns[chunk_idx].type;
+      const ValueType t = stub_cache_->block.Column(chunk_idx).type;
       if (t != ValueType::kInt64 && t != ValueType::kDate &&
           t != ValueType::kVarChar) {
         cols_valid = false;
@@ -3221,7 +3261,7 @@ void FullScanIterator::ComputeStubBlockMatches(uint32_t start_row) {
         const slot_t c = cf.columns[i];
         const slot_t chunk_idx = stub_cache_->col_chunk_idx[c];
         const TlcsFile::DecodedColumnChunk& col =
-            stub_cache_->block.columns[chunk_idx];
+            stub_cache_->block.Column(chunk_idx);
         if (col.IsNull(r)) {
           any_null = true;
           break;
@@ -3276,7 +3316,7 @@ bool FullScanIterator::StubRowMatches(uint32_t row) const noexcept {
       return false;
     }
     const TlcsFile::DecodedColumnChunk& col =
-        stub_cache_->block.columns[chunk_idx];
+        stub_cache_->block.Column(chunk_idx);
     if (col.IsNull(row) ||
         (col.type != ValueType::kInt64 && col.type != ValueType::kDate)) {
       return false;
@@ -3300,7 +3340,7 @@ bool FullScanIterator::StubRowMatches(uint32_t row) const noexcept {
     if (chunk_idx >= stub_cache_->block.columns.size()) {
       return false;
     }
-    const auto& col = stub_cache_->block.columns[chunk_idx];
+    const auto& col = stub_cache_->block.Column(chunk_idx);
     if (col.IsNull(row) ||
         (col.type != ValueType::kInt64 && col.type != ValueType::kDate) ||
         filter.group->Reject(col.int_cells[row])) {
@@ -3316,7 +3356,7 @@ bool FullScanIterator::StubRowMatches(uint32_t row) const noexcept {
     if (chunk_idx >= stub_cache_->block.columns.size()) {
       return false;
     }
-    const auto& col = stub_cache_->block.columns[chunk_idx];
+    const auto& col = stub_cache_->block.Column(chunk_idx);
     if (col.IsNull(row) || col.type != ValueType::kVarChar ||
         vf.group->RejectString(col.VarcharAt(row))) {
       ++vf.pending_rejected;
@@ -3338,7 +3378,7 @@ bool FullScanIterator::StubRowMatches(uint32_t row) const noexcept {
         ++cf.pending_rejected;
         return false;
       }
-      const auto& col = stub_cache_->block.columns[chunk_idx];
+      const auto& col = stub_cache_->block.Column(chunk_idx);
       if (col.IsNull(row)) {
         any_null = true;
         break;
@@ -3380,7 +3420,7 @@ bool FullScanIterator::StubRowMatches(uint32_t row) const noexcept {
         return false;
       }
       const TlcsFile::DecodedColumnChunk& col =
-          stub_cache_->block.columns[chunk_idx];
+          stub_cache_->block.Column(chunk_idx);
       if (col.IsNull(row) ||
           (col.type != ValueType::kInt64 && col.type != ValueType::kDate)) {
         return false;
@@ -3440,7 +3480,7 @@ void FullScanIterator::EnsureStubRowMaterialized() const {
     const slot_t col_idx = cols[k];
     const slot_t chunk_idx = stub_cache_->col_chunk_idx[col_idx];
     const TlcsFile::DecodedColumnChunk& col =
-        stub_cache_->block.columns[chunk_idx];
+        stub_cache_->block.Column(chunk_idx);
     if (col.IsNull(r)) {
       current_row_.values_[k] = Value();
       continue;
@@ -3573,7 +3613,7 @@ size_t FullScanIterator::DecodeStubBlockBatch(TypedCellBatch* batch,
   for (size_t k = 0; k < kept_count; ++k) {
     const slot_t col_idx = typed_keep_slots_[k];
     const TlcsFile::DecodedColumnChunk& chunk =
-        stub_cache_->block.columns[stub_cache_->col_chunk_idx[col_idx]];
+        stub_cache_->block.Column(stub_cache_->col_chunk_idx[col_idx]);
     if (chunk.has_null) {
       kept_has_null = true;
       break;
@@ -3588,7 +3628,7 @@ size_t FullScanIterator::DecodeStubBlockBatch(TypedCellBatch* batch,
     for (size_t k = 0; k < kept_count; ++k) {
       const slot_t col_idx = typed_keep_slots_[k];
       const TlcsFile::DecodedColumnChunk& col =
-          stub_cache_->block.columns[stub_cache_->col_chunk_idx[col_idx]];
+          stub_cache_->block.Column(stub_cache_->col_chunk_idx[col_idx]);
       const size_t vslot = typed_varchar_slot_[k];
       if (vslot == SIZE_MAX) {
         const int64_t* __restrict src = col.int_cells.data() + r0;
@@ -3683,7 +3723,7 @@ size_t FullScanIterator::DecodeStubBlockBatch(TypedCellBatch* batch,
       for (size_t k = 0; k < kept_count; ++k) {
         const slot_t col_idx = typed_keep_slots_[k];
         const TlcsFile::DecodedColumnChunk& col =
-            stub_cache_->block.columns[stub_cache_->col_chunk_idx[col_idx]];
+            stub_cache_->block.Column(stub_cache_->col_chunk_idx[col_idx]);
         const size_t vslot = typed_varchar_slot_[k];
         if (vslot == SIZE_MAX) {
           const int64_t* __restrict src = col.int_cells.data();
@@ -3719,7 +3759,7 @@ size_t FullScanIterator::DecodeStubBlockBatch(TypedCellBatch* batch,
       for (size_t k = 0; k < kept_count; ++k) {
         const slot_t col_idx = typed_keep_slots_[k];
         const TlcsFile::DecodedColumnChunk& col =
-            stub_cache_->block.columns[stub_cache_->col_chunk_idx[col_idx]];
+            stub_cache_->block.Column(stub_cache_->col_chunk_idx[col_idx]);
         const size_t vslot = typed_varchar_slot_[k];
         if (col.IsNull(r)) {
           batch->nulls[base + k] = 1;

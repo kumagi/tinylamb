@@ -95,15 +95,10 @@ enum class TlcsColumnEncoding : uint8_t {
   kPaxNativeNumeric = 12,
   // LSTable-native 67-scheme adaptive PAX block (VARCHAR).
   kPaxNativeVarChar = 13,
-  // ALP lossless floating-point compression on FastLanes 1024-value tiles
-  // (Afroozeh et al., SIGMOD 2024 / FastLanes PVLDB 2025).
-  kAlpDouble = 14,
-  // OnPair16 dictionary string compression with 16B SIMD decode and O(1)
-  // random access (arXiv 2025).
-  kOnPair16 = 15,
-  // FastLanes 16-lane interleaved bit-packed FOR (1024-value SIMD tiles,
-  // Afroozeh & Boncz, PVLDB 2025).
-  kFastLanesFor = 16,
+  // Reserved (removed opt-in encoders; do not reuse tags):
+  //   14 = kAlpDouble
+  //   15 = kOnPair16
+  //   16 = kFastLanesFor
 };
 
 enum class TlcsDictKind : uint8_t {
@@ -464,7 +459,7 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
       std::span<const uint8_t> varchar_lengths_only,
       bool read_projected_streams_directly = false,
       std::span<const uint32_t> varchar_rows = {},
-      bool allow_zero_copy_cache = false,
+      bool allow_zero_copy_cache = true,
       MmapReadContext* read_ctx = nullptr) const;
 
   // Sparse O(|rows|) direct gather from resident mmap for fixed-width numeric

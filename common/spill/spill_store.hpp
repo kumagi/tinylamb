@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -143,7 +144,7 @@ class SpillStore {
   }
 
   struct LifetimeAnchor {
-    mutable std::mutex mu;
+    mutable std::shared_mutex mu;
     SpillStore* store{nullptr};
   };
   using LifetimeTokenHandle = std::weak_ptr<const LifetimeAnchor>;
@@ -161,7 +162,7 @@ class SpillStore {
     if (!anchor) {
       return;
     }
-    std::scoped_lock lk(anchor->mu);
+    std::shared_lock lk(anchor->mu);
     if (anchor->store == store) {
       store->DropSegment(id);
     }

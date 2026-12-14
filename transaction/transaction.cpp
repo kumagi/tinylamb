@@ -22,13 +22,17 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <optional>
+#include <queue>
 #include <ranges>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -36,6 +40,8 @@
 #include <utility>
 
 #include "common/constants.hpp"
+#include "common/hash.hpp"
+#include "common/log_message.hpp"
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
 #include "common/serdes.hpp"
@@ -96,16 +102,43 @@ TransactionWriteSet& TransactionWriteSet::operator=(
   return *this;
 }
 
+namespace {
+
+Status WritePackedRowPositions(SpillSegmentWriter* writer,
+                               const std::vector<RowPosition>& positions,
+                               uint64_t* bytes_written_out) {
+  constexpr size_t kPackedBatch = 512;
+  std::array<char, kPackedBatch * RowPosition::Size()> buf{};
+  size_t idx = 0;
+  while (idx < positions.size()) {
+    const size_t n = std::min(kPackedBatch, positions.size() - idx);
+    char* dst = buf.data();
+    for (size_t i = 0; i < n; ++i) {
+      const RowPosition& rp = positions[idx + i];
+      SerializePID(dst, rp.page_id);
+      dst += sizeof(rp.page_id);
+      SerializeSlot(dst, rp.slot);
+      dst += sizeof(rp.slot);
+    }
+    const size_t bytes = n * RowPosition::Size();
+    RETURN_IF_FAIL(writer->Write(buf.data(), bytes));
+    if (bytes_written_out != nullptr) {
+      *bytes_written_out += bytes;
+    }
+    idx += n;
+  }
+  return Status::kSuccess;
+}
+
+}  // namespace
+
 Status TransactionWriteSet::FlushTailToWriter(uint64_t* spilled_bytes_out) {
   if (spill_tail_.empty() || segment_writer_ == nullptr) {
     return Status::kSuccess;
   }
-  const size_t bytes = spill_tail_.size() * sizeof(RowPosition);
-  RETURN_IF_FAIL(segment_writer_->Write(spill_tail_.data(), bytes));
+  RETURN_IF_FAIL(WritePackedRowPositions(segment_writer_.get(), spill_tail_,
+                                         spilled_bytes_out));
   spill_tail_.clear();
-  if (spilled_bytes_out != nullptr) {
-    *spilled_bytes_out += bytes;
-  }
   return Status::kSuccess;
 }
 
@@ -166,7 +199,7 @@ bool TransactionWriteSet::TryInsert(const value_type& value,
     // entry charges held by mem_charge_.
     ProcessMemoryCharge spill_charge(MemoryPoolKind::kTx, 0);
     if (!spill_charge.TryAdd(
-            kSpillBufferBytes + (kSpillTailCapacity * sizeof(RowPosition)),
+            kSpillBufferBytes + (kSpillTailCapacity * RowPosition::Size()),
             /*respect_soft_limit=*/false)) {
       if (error_out != nullptr) {
         *error_out = StatusError(
@@ -203,44 +236,40 @@ bool TransactionWriteSet::TryInsert(const value_type& value,
     }
     spill_store_ = store;
     spill_segment_id_ = segment_writer_->SegmentId();
+    const auto abort_writer = [&] {
+      segment_writer_
+          ->Abort();  // NOLINT(bugprone-unused-return-value): best-effort
+                      // rollback preserves the primary error.
+      segment_writer_.reset();
+      spill_segment_id_ = kInvalidSpillSegmentId;
+      spill_store_.reset();
+    };
     uint64_t written = 0;
     for (const RowPosition& rp : entries) {
       chunk.push_back(rp);
       if (chunk.size() >= kSpillTailCapacity) {
-        const size_t bytes = chunk.size() * sizeof(RowPosition);
-        const Status write_st = segment_writer_->Write(chunk.data(), bytes);
+        const Status write_st =
+            WritePackedRowPositions(segment_writer_.get(), chunk, &written);
         if (write_st != Status::kSuccess) {
           if (error_out != nullptr) {
             *error_out = write_st;
           }
-          segment_writer_
-              ->Abort();  // NOLINT(bugprone-unused-return-value): best-effort
-                          // rollback preserves the primary error.
-          segment_writer_.reset();
-          spill_segment_id_ = kInvalidSpillSegmentId;
-          spill_store_.reset();
+          abort_writer();
           return false;
         }
-        written += bytes;
         chunk.clear();
       }
     }
     if (!chunk.empty()) {
-      const size_t bytes = chunk.size() * sizeof(RowPosition);
-      const Status write_st = segment_writer_->Write(chunk.data(), bytes);
+      const Status write_st =
+          WritePackedRowPositions(segment_writer_.get(), chunk, &written);
       if (write_st != Status::kSuccess) {
         if (error_out != nullptr) {
           *error_out = write_st;
         }
-        segment_writer_
-            ->Abort();  // NOLINT(bugprone-unused-return-value): best-effort
-                        // rollback preserves the primary error.
-        segment_writer_.reset();
-        spill_segment_id_ = kInvalidSpillSegmentId;
-        spill_store_.reset();
+        abort_writer();
         return false;
       }
-      written += bytes;
     }
     std::vector<RowPosition>().swap(small_);
     std::unordered_set<RowPosition>().swap(spill_);
@@ -426,17 +455,31 @@ Status TransactionWriteSet::ForEach(
     // re-delivering already-seen segment rows matches the in-memory path's
     // retry semantics.
     RETURN_IF_FAIL(reader.Open());
-    std::array<RowPosition, 512> batch{};
+    constexpr size_t kRecordBytes = RowPosition::Size();
+    std::array<char, (512 * kRecordBytes) + kRecordBytes> buf{};
+    size_t carry = 0;
     while (!reader.Eof()) {
       ASSIGN_OR_RETURN(size_t, bytes,
-                       reader.ReadUpTo(batch.data(), sizeof(batch)));
+                       reader.ReadUpTo(buf.data() + carry, 512 * kRecordBytes));
       if (bytes == 0) {
         break;
       }
-      const size_t count = bytes / sizeof(RowPosition);
+      const size_t total = carry + bytes;
+      const size_t count = total / kRecordBytes;
+      const size_t consumed = count * kRecordBytes;
       for (size_t i = 0; i < count; ++i) {
-        RETURN_IF_FAIL(fn(batch[i]));
+        RowPosition rp;
+        rp.Deserialize(buf.data() + (i * kRecordBytes));
+        RETURN_IF_FAIL(fn(rp));
       }
+      carry = total - consumed;
+      if (carry > 0) {
+        std::memmove(buf.data(), buf.data() + consumed, carry);
+      }
+    }
+    if (carry != 0) {
+      return StatusError(StatusCode::kCorrupt,
+                         "truncated packed RowPosition in write-set spill");
     }
     store->DropSegment(seg_id);
     spill_segment_id_ = kInvalidSpillSegmentId;
@@ -528,6 +571,696 @@ Status Transaction::ForEachPendingLsmWrite(
   return Status::kSuccess;
 }
 
+Status Transaction::ForEachPendingLsmWritesBatch(
+    page_id_t root, std::span<const std::string_view> keys,
+    const std::function<void(size_t, const LogRecord&)>& fn) const {
+  if (keys.empty() || !fn) {
+    return Status::kSuccess;
+  }
+  {
+    std::scoped_lock guard(chain_mu_);
+    if (!wal_reread_mode_) {
+      if (staged_records_.empty()) {
+        return Status::kSuccess;
+      }
+      PendingLsmKeyMatcher matcher(keys);
+      for (const LogRecord& record : staged_records_) {
+        matcher.DispatchRecord(root, record, fn);
+      }
+      return Status::kSuccess;
+    }
+  }
+  if (transaction_manager_ != nullptr) {
+    return transaction_manager_->ForEachPendingLsmWritesBatchViaWal(*this, root,
+                                                                    keys, fn);
+  }
+  return Status::kSuccess;
+}
+
+Transaction::SpilledSegmentHandle::SpilledSegmentHandle(
+    std::shared_ptr<SpillStore> s, SpillSegmentId id)
+    : store(std::move(s)),
+      store_alive(store != nullptr ? store->LifetimeToken()
+                                   : SpillStore::LifetimeTokenHandle{}),
+      segment_id(id) {}
+
+Transaction::SpilledSegmentHandle::~SpilledSegmentHandle() {
+  SpillStore::DropSegmentIfAlive(store.get(), store_alive, segment_id);
+}
+
+Transaction::PendingWalState::~PendingWalState() {
+  if (own_lsns_writer != nullptr) {
+    own_lsns_writer->Abort();
+    own_lsns_writer.reset();
+  }
+  lsm_runs.clear();
+  mem_charge.ReleaseAll();
+}
+
+bool Transaction::HasPendingWalStateForTest() const noexcept {
+  std::scoped_lock guard(chain_mu_);
+  return pending_wal_state_ != nullptr;
+}
+
+bool Transaction::IsPendingWalDegradedForTest() const noexcept {
+  std::scoped_lock guard(chain_mu_);
+  return pending_wal_state_ != nullptr && pending_wal_state_->degraded;
+}
+
+size_t Transaction::PendingWalLsmRunsForTest() const noexcept {
+  std::scoped_lock guard(chain_mu_);
+  return pending_wal_state_ != nullptr ? pending_wal_state_->lsm_runs.size()
+                                       : 0;
+}
+
+void Transaction::ForcePendingWalDegradedForTest() noexcept {
+  std::vector<SpilledLsmRun> dropped_runs;
+  std::unique_ptr<SpillSegmentWriter> old_writer;
+  {
+    std::scoped_lock guard(chain_mu_);
+    if (pending_wal_state_ == nullptr) {
+      return;
+    }
+    pending_wal_state_->degraded = true;
+    std::vector<lsn_t>().swap(pending_wal_state_->own_lsns_inline);
+    std::vector<PendingLsmSlot>().swap(pending_wal_state_->lsm_inline);
+    dropped_runs = std::move(pending_wal_state_->lsm_runs);
+    pending_wal_state_->lsm_runs.clear();
+    old_writer = std::move(pending_wal_state_->own_lsns_writer);
+  }
+  dropped_runs.clear();
+  if (old_writer != nullptr) {
+    old_writer->Abort();
+  }
+  if (pending_wal_state_ != nullptr) {
+    pending_wal_state_->mem_charge.ReleaseAll();
+  }
+}
+
+uint64_t Transaction::HashPendingLsmKey(page_id_t root,
+                                        std::string_view key) noexcept {
+  return SplitMix64(
+      HashCombine64(SplitMix64(static_cast<uint64_t>(root)), Fnv1a64(key)));
+}
+
+uint64_t Transaction::HashPendingLsmSplitKey(page_id_t root,
+                                             std::string_view prefix,
+                                             std::string_view suffix) noexcept {
+  const uint64_t key_hash = Fnv1a64(suffix, Fnv1a64(prefix));
+  return SplitMix64(
+      HashCombine64(SplitMix64(static_cast<uint64_t>(root)), key_hash));
+}
+
+Transaction::PendingLsmKeyMatcher::PendingLsmKeyMatcher(
+    std::span<const std::string_view> keys) {
+  sorted_.reserve(keys.size());
+  for (size_t i = 0; i < keys.size(); ++i) {
+    sorted_.push_back(KeyEntry{.key = keys[i], .index = i});
+    max_key_len_ = std::max(max_key_len_, keys[i].size());
+  }
+  std::sort(sorted_.begin(), sorted_.end(),
+            [](const KeyEntry& a, const KeyEntry& b) {
+              if (a.key != b.key) {
+                return a.key < b.key;
+              }
+              return a.index < b.index;
+            });
+  if (sorted_.size() > 16) {
+    use_map_ = true;
+    map_.reserve(sorted_.size());
+    uint32_t pos = 0;
+    const auto total = static_cast<uint32_t>(sorted_.size());
+    while (pos < total) {
+      uint32_t end = pos + 1;
+      while (end < total && sorted_[end].key == sorted_[pos].key) {
+        ++end;
+      }
+      map_.emplace(sorted_[pos].key, IndexRange{.begin = pos, .end = end});
+      pos = end;
+    }
+  }
+}
+
+Transaction::PendingLsmKeyMatcher::IndexRange
+Transaction::PendingLsmKeyMatcher::Lookup(std::string_view key) const noexcept {
+  if (use_map_) {
+    const auto it = map_.find(key);
+    return it == map_.end() ? IndexRange{} : it->second;
+  }
+  const auto lo =
+      std::lower_bound(sorted_.begin(), sorted_.end(), key,
+                       [](const KeyEntry& entry, std::string_view target) {
+                         return entry.key < target;
+                       });
+  if (lo == sorted_.end() || lo->key != key) {
+    return {};
+  }
+  auto hi = lo + 1;
+  while (hi != sorted_.end() && hi->key == key) {
+    ++hi;
+  }
+  return {.begin = static_cast<uint32_t>(lo - sorted_.begin()),
+          .end = static_cast<uint32_t>(hi - sorted_.begin())};
+}
+
+void Transaction::PendingLsmKeyMatcher::DispatchRecord(
+    page_id_t root, const LogRecord& record,
+    const std::function<void(size_t, const LogRecord&)>& fn) {
+  if (record.pid != root || sorted_.empty()) {
+    return;
+  }
+  if (record.type == LogType::kLsmPut || record.type == LogType::kLsmDelete) {
+    const IndexRange range = Lookup(record.key);
+    for (uint32_t i = range.begin; i < range.end; ++i) {
+      fn(sorted_[i].index, record);
+    }
+    return;
+  }
+  if (record.type != LogType::kLsmPutBatch) {
+    return;
+  }
+  const std::string_view suffix = record.key;
+  if (suffix.size() > max_key_len_) {
+    return;
+  }
+  const std::string_view packed = record.redo_data;
+  if (packed.size() < sizeof(uint32_t)) {
+    return;
+  }
+  uint32_t count = 0;
+  std::memcpy(&count, packed.data(), sizeof(count));
+  if (count == 0 || count > LogRecord::kMaxLsmBatchKeys) {
+    return;
+  }
+  if (sorted_.size() <= 64 || sorted_.size() * 4 < count) {
+    bool any_suffix = false;
+    for (const KeyEntry& entry : sorted_) {
+      if (entry.key.size() >= suffix.size() &&
+          entry.key.compare(entry.key.size() - suffix.size(), suffix.size(),
+                            suffix) == 0) {
+        any_suffix = true;
+        break;
+      }
+    }
+    if (!any_suffix) {
+      return;
+    }
+  }
+  if (sorted_.front().key == sorted_.back().key) {
+    const std::string_view target = sorted_.front().key;
+    if (target.size() < suffix.size() ||
+        target.compare(target.size() - suffix.size(), suffix.size(), suffix) !=
+            0) {
+      return;
+    }
+    const std::string_view wanted_prefix =
+        target.substr(0, target.size() - suffix.size());
+    size_t off = sizeof(uint32_t);
+    bool matched = false;
+    for (uint32_t i = 0; i < count; ++i) {
+      if (off + sizeof(uint16_t) > packed.size()) {
+        return;
+      }
+      const auto length = static_cast<size_t>(
+          static_cast<unsigned char>(packed[off]) |
+          (static_cast<unsigned>(static_cast<unsigned char>(packed[off + 1]))
+           << 8U));
+      off += sizeof(uint16_t);
+      if (off + length > packed.size()) {
+        return;
+      }
+      const std::string_view prefix = packed.substr(off, length);
+      off += length;
+      scratch_.assign(prefix);
+      scratch_.append(suffix);
+      if (i > 0 && !(prev_scratch_ < scratch_)) {
+        return;
+      }
+      prev_scratch_.swap(scratch_);
+      if (prefix == wanted_prefix) {
+        matched = true;
+      }
+    }
+    if (off != packed.size() || !matched) {
+      return;
+    }
+    LogRecord put = LogRecord::LsmPutLogRecord(record.prev_lsn, record.owner,
+                                               root, target, {});
+    put.record_lsn = record.record_lsn;
+    for (const KeyEntry& entry : sorted_) {
+      fn(entry.index, put);
+    }
+    return;
+  }
+
+  batch_prefixes_scratch_.clear();
+  batch_prefixes_scratch_.reserve(count);
+  size_t off = sizeof(uint32_t);
+  for (uint32_t i = 0; i < count; ++i) {
+    if (off + sizeof(uint16_t) > packed.size()) {
+      return;
+    }
+    const auto length = static_cast<size_t>(
+        static_cast<unsigned char>(packed[off]) |
+        (static_cast<unsigned>(static_cast<unsigned char>(packed[off + 1]))
+         << 8U));
+    off += sizeof(uint16_t);
+    if (off + length > packed.size()) {
+      return;
+    }
+    const std::string_view prefix = packed.substr(off, length);
+    off += length;
+    scratch_.assign(prefix);
+    scratch_.append(suffix);
+    if (i > 0 && !(prev_scratch_ < scratch_)) {
+      return;
+    }
+    prev_scratch_.swap(scratch_);
+    batch_prefixes_scratch_.push_back(prefix);
+  }
+  if (off != packed.size()) {
+    return;
+  }
+  for (const std::string_view prefix : batch_prefixes_scratch_) {
+    scratch_.assign(prefix);
+    scratch_.append(suffix);
+    const IndexRange range = Lookup(scratch_);
+    if (range.begin < range.end) {
+      LogRecord put = LogRecord::LsmPutLogRecord(record.prev_lsn, record.owner,
+                                                 root, scratch_, {});
+      put.record_lsn = record.record_lsn;
+      for (uint32_t i = range.begin; i < range.end; ++i) {
+        fn(sorted_[i].index, put);
+      }
+    }
+  }
+}
+
+void Transaction::AppendRecordToPendingWalStateLocked(PendingWalState* pws,
+                                                      const LogRecord& record,
+                                                      lsn_t rec_lsn) {
+  if (pws == nullptr || pws->degraded || !IsWalPayloadType(record.type)) {
+    return;
+  }
+  pws->own_lsns_inline.push_back(rec_lsn);
+  if (record.type == LogType::kLsmPut || record.type == LogType::kLsmDelete) {
+    pws->lsm_inline.push_back(PendingLsmSlot{
+        .hash64 = HashPendingLsmKey(record.pid, record.key),
+        .rec_lsn = rec_lsn,
+    });
+    return;
+  }
+  if (record.type != LogType::kLsmPutBatch) {
+    return;
+  }
+  const std::string_view packed = record.redo_data;
+  if (packed.size() < sizeof(uint32_t)) {
+    return;
+  }
+  uint32_t count = 0;
+  std::memcpy(&count, packed.data(), sizeof(count));
+  if (count == 0 || count > LogRecord::kMaxLsmBatchKeys) {
+    return;
+  }
+  const size_t prev_size = pws->lsm_inline.size();
+  size_t off = sizeof(uint32_t);
+  for (uint32_t i = 0; i < count; ++i) {
+    if (off + sizeof(uint16_t) > packed.size()) {
+      pws->lsm_inline.resize(prev_size);
+      return;
+    }
+    const auto length = static_cast<size_t>(
+        static_cast<unsigned char>(packed[off]) |
+        (static_cast<unsigned>(static_cast<unsigned char>(packed[off + 1]))
+         << 8U));
+    off += sizeof(uint16_t);
+    if (off + length > packed.size()) {
+      pws->lsm_inline.resize(prev_size);
+      return;
+    }
+    const std::string_view prefix = packed.substr(off, length);
+    off += length;
+    pws->lsm_inline.push_back(PendingLsmSlot{
+        .hash64 = HashPendingLsmSplitKey(record.pid, prefix, record.key),
+        .rec_lsn = rec_lsn,
+    });
+  }
+  if (off != packed.size()) {
+    pws->lsm_inline.resize(prev_size);
+  }
+}
+
+size_t Transaction::ComputePendingWalResidentBytesLocked(
+    const PendingWalState& pws) noexcept {
+  size_t bytes = (pws.own_lsns_inline.capacity() * sizeof(lsn_t)) +
+                 (pws.lsm_inline.capacity() * sizeof(PendingLsmSlot));
+  for (const SpilledLsmRun& run : pws.lsm_runs) {
+    bytes += run.block_max_hashes.capacity() * sizeof(uint64_t);
+  }
+  if (pws.own_lsns_writer != nullptr) {
+    bytes += pws.spill_writer_buf_bytes;
+  }
+  return bytes;
+}
+
+StatusOr<Transaction::SpilledLsmRun> Transaction::WriteSortedPendingLsmRun(
+    const std::shared_ptr<SpillStore>& store,
+    const std::vector<PendingLsmSlot>& slots, size_t writer_buf_bytes) {
+  SpilledLsmRun run;
+  if (slots.empty()) {
+    return run;
+  }
+  SpillSegmentWriter writer(store.get(), writer_buf_bytes);
+  RETURN_IF_FAIL(writer.EnsureOpen());
+  run.min_hash = slots.front().hash64;
+  run.max_hash = slots.back().hash64;
+  run.entry_count = slots.size();
+  constexpr size_t kBlockSlots = kPendingLsmBlockSlots;
+  const size_t num_blocks = (slots.size() + kBlockSlots - 1) / kBlockSlots;
+  run.block_max_hashes.reserve(num_blocks);
+  for (size_t b = 0; b < num_blocks; ++b) {
+    const size_t end_idx = std::min((b + 1) * kBlockSlots, slots.size());
+    run.block_max_hashes.push_back(slots[end_idx - 1].hash64);
+  }
+  RETURN_IF_FAIL(
+      writer.Write(slots.data(), slots.size() * sizeof(PendingLsmSlot)));
+  ASSIGN_OR_RETURN(SpillSegmentId, seg_id, writer.Finish(/*keep_empty=*/false));
+  try {
+    run.segment = std::make_shared<const SpilledSegmentHandle>(store, seg_id);
+  } catch (const std::bad_alloc&) {
+    store->DropSegment(seg_id);
+    return Status::kMemoryLimitExceeded;
+  }
+  return run;
+}
+
+StatusOr<Transaction::SpilledLsmRun> Transaction::CompactPendingLsmRuns(
+    const std::shared_ptr<SpillStore>& store,
+    const std::vector<SpilledLsmRun>& runs,
+    const std::vector<PendingLsmSlot>& sorted_tail, size_t writer_buf_bytes) {
+  struct MergeItem {
+    PendingLsmSlot slot;
+    size_t source_idx{0};
+  };
+  struct MergeItemGreater {
+    bool operator()(const MergeItem& a, const MergeItem& b) const noexcept {
+      if (a.slot.hash64 != b.slot.hash64) {
+        return a.slot.hash64 > b.slot.hash64;
+      }
+      return a.slot.rec_lsn > b.slot.rec_lsn;
+    }
+  };
+  const size_t reader_buf_bytes = std::max<size_t>(
+      sizeof(PendingLsmSlot) * 32,
+      std::min<size_t>(4096, writer_buf_bytes) & ~(sizeof(PendingLsmSlot) - 1));
+  std::vector<SpillSegmentReader> readers;
+  readers.reserve(runs.size());
+  std::vector<size_t> remaining;
+  remaining.reserve(runs.size());
+
+  std::priority_queue<MergeItem, std::vector<MergeItem>, MergeItemGreater> heap;
+  for (size_t i = 0; i < runs.size(); ++i) {
+    if (runs[i].segment == nullptr || runs[i].entry_count == 0) {
+      readers.emplace_back(store.get(), kInvalidSpillSegmentId,
+                           reader_buf_bytes);
+      remaining.push_back(0);
+      continue;
+    }
+    readers.emplace_back(runs[i].segment->store.get(),
+                         runs[i].segment->segment_id, reader_buf_bytes);
+    RETURN_IF_FAIL(readers.back().Open());
+    if (readers.back().TotalSize() !=
+        runs[i].entry_count * sizeof(PendingLsmSlot)) {
+      return StatusError(StatusCode::kCorrupt,
+                         "pending LSM spill run size mismatch");
+    }
+    PendingLsmSlot first{};
+    RETURN_IF_FAIL(readers.back().ReadPod(&first));
+    remaining.push_back(runs[i].entry_count - 1);
+    heap.push(MergeItem{.slot = first, .source_idx = i});
+  }
+
+  size_t tail_pos = 0;
+  const size_t tail_source = runs.size();
+  if (!sorted_tail.empty()) {
+    heap.push(MergeItem{.slot = sorted_tail[0], .source_idx = tail_source});
+    tail_pos = 1;
+  }
+
+  SpilledLsmRun merged;
+  if (heap.empty()) {
+    return merged;
+  }
+  SpillSegmentWriter writer(store.get(), writer_buf_bytes);
+  RETURN_IF_FAIL(writer.EnsureOpen());
+
+  constexpr size_t kBlockSlots = kPendingLsmBlockSlots;
+  std::array<PendingLsmSlot, kBlockSlots> out_chunk{};
+  size_t out_chunk_len = 0;
+  bool has_prev = false;
+  PendingLsmSlot prev{};
+
+  while (!heap.empty()) {
+    const MergeItem top = heap.top();
+    heap.pop();
+    if (!has_prev || top.slot.hash64 != prev.hash64 ||
+        top.slot.rec_lsn != prev.rec_lsn) {
+      if (!has_prev) {
+        merged.min_hash = top.slot.hash64;
+      }
+      merged.max_hash = top.slot.hash64;
+      ++merged.entry_count;
+      out_chunk[out_chunk_len++] = top.slot;
+      if (out_chunk_len == kBlockSlots) {
+        merged.block_max_hashes.push_back(out_chunk[out_chunk_len - 1].hash64);
+        RETURN_IF_FAIL(writer.Write(out_chunk.data(),
+                                    out_chunk_len * sizeof(PendingLsmSlot)));
+        out_chunk_len = 0;
+      }
+      prev = top.slot;
+      has_prev = true;
+    }
+    if (top.source_idx == tail_source) {
+      if (tail_pos < sorted_tail.size()) {
+        heap.push(MergeItem{.slot = sorted_tail[tail_pos++],
+                            .source_idx = tail_source});
+      }
+    } else if (remaining[top.source_idx] > 0) {
+      PendingLsmSlot next{};
+      RETURN_IF_FAIL(readers[top.source_idx].ReadPod(&next));
+      --remaining[top.source_idx];
+      heap.push(MergeItem{.slot = next, .source_idx = top.source_idx});
+    }
+  }
+  if (out_chunk_len > 0) {
+    merged.block_max_hashes.push_back(out_chunk[out_chunk_len - 1].hash64);
+    RETURN_IF_FAIL(
+        writer.Write(out_chunk.data(), out_chunk_len * sizeof(PendingLsmSlot)));
+  }
+  ASSIGN_OR_RETURN(SpillSegmentId, seg_id, writer.Finish(/*keep_empty=*/false));
+  try {
+    merged.segment =
+        std::make_shared<const SpilledSegmentHandle>(store, seg_id);
+  } catch (const std::bad_alloc&) {
+    store->DropSegment(seg_id);
+    return Status::kMemoryLimitExceeded;
+  }
+  return merged;
+}
+
+void Transaction::FlushPendingWalStateOutsideLock(
+    bool need_own_flush, bool need_lsm_flush,
+    size_t wanted_charge_bytes) noexcept {
+  std::vector<SpilledLsmRun> existing_runs;
+  auto degrade_all = [&]() noexcept {
+    std::vector<SpilledLsmRun> dropped_runs;
+    PendingWalState* pws = nullptr;
+    {
+      std::scoped_lock guard(chain_mu_);
+      pws = pending_wal_state_.get();
+      if (pws != nullptr) {
+        pws->degraded = true;
+        std::vector<lsn_t>().swap(pws->own_lsns_inline);
+        std::vector<PendingLsmSlot>().swap(pws->lsm_inline);
+        dropped_runs = std::move(pws->lsm_runs);
+        pws->lsm_runs.clear();
+      }
+    }
+    dropped_runs.clear();
+    existing_runs.clear();
+    if (pws != nullptr) {
+      if (pws->own_lsns_writer != nullptr) {
+        pws->own_lsns_writer->Abort();
+        pws->own_lsns_writer.reset();
+      }
+      pws->mem_charge.ReleaseAll();
+    }
+  };
+
+  try {
+    if (!need_own_flush && !need_lsm_flush) {
+      PendingWalState* pws = pending_wal_state_.get();
+      if (pws == nullptr || pws->degraded) {
+        return;
+      }
+      const size_t cur = pws->mem_charge.Bytes();
+      if (wanted_charge_bytes > cur) {
+        if (!pws->mem_charge.TryAdd(wanted_charge_bytes - cur,
+                                    /*respect_soft_limit=*/false)) {
+          degrade_all();
+        }
+      } else if (wanted_charge_bytes < cur) {
+        pws->mem_charge.Release(cur - wanted_charge_bytes);
+      }
+      return;
+    }
+
+    if (write_set_spill_store_ == nullptr && transaction_manager_ != nullptr) {
+      write_set_spill_store_ =
+          transaction_manager_->GetOrCreateWriteSetSpillStore();
+    }
+    const std::shared_ptr<SpillStore> store = write_set_spill_store_;
+    if (store == nullptr) {
+      degrade_all();
+      return;
+    }
+
+    std::vector<lsn_t> own_to_flush;
+    std::vector<PendingLsmSlot> lsm_to_flush;
+    size_t orig_lsm_flush_count = 0;
+    bool need_compact = false;
+    size_t writer_buf_bytes = 512;
+    size_t own_cap = 64;
+    size_t lsm_cap = 128;
+    {
+      std::scoped_lock guard(chain_mu_);
+      PendingWalState* pws = pending_wal_state_.get();
+      if (pws == nullptr || pws->degraded) {
+        return;
+      }
+      writer_buf_bytes = pws->spill_writer_buf_bytes;
+      own_cap = pws->own_lsn_inline_cap;
+      lsm_cap = pws->lsm_inline_cap;
+      if (need_own_flush && !pws->own_lsns_inline.empty()) {
+        own_to_flush = pws->own_lsns_inline;
+      }
+      if (need_lsm_flush && !pws->lsm_inline.empty()) {
+        lsm_to_flush = pws->lsm_inline;
+        orig_lsm_flush_count = lsm_to_flush.size();
+        need_compact = pws->lsm_runs.size() + 1 >= kMaxPendingLsmRuns;
+        if (need_compact) {
+          existing_runs = pws->lsm_runs;
+        }
+      }
+    }
+
+    if (!own_to_flush.empty()) {
+      PendingWalState* pws = pending_wal_state_.get();
+      if (pws == nullptr) {
+        return;
+      }
+      if (pws->own_lsns_writer == nullptr) {
+        pws->own_lsns_writer =
+            std::make_unique<SpillSegmentWriter>(store.get(), writer_buf_bytes);
+        if (pws->own_lsns_writer->EnsureOpen() != Status::kSuccess) {
+          degrade_all();
+          return;
+        }
+      }
+      if (pws->own_lsns_writer->Write(own_to_flush.data(),
+                                      own_to_flush.size() * sizeof(lsn_t)) !=
+          Status::kSuccess) {
+        degrade_all();
+        return;
+      }
+    }
+
+    SpilledLsmRun new_run;
+    if (!lsm_to_flush.empty()) {
+      std::sort(lsm_to_flush.begin(), lsm_to_flush.end(),
+                [](const PendingLsmSlot& a, const PendingLsmSlot& b) {
+                  if (a.hash64 != b.hash64) {
+                    return a.hash64 < b.hash64;
+                  }
+                  return a.rec_lsn < b.rec_lsn;
+                });
+      lsm_to_flush.erase(
+          std::unique(lsm_to_flush.begin(), lsm_to_flush.end(),
+                      [](const PendingLsmSlot& a, const PendingLsmSlot& b) {
+                        return a.hash64 == b.hash64 && a.rec_lsn == b.rec_lsn;
+                      }),
+          lsm_to_flush.end());
+      StatusOr<SpilledLsmRun> run_or =
+          need_compact
+              ? CompactPendingLsmRuns(store, existing_runs, lsm_to_flush,
+                                      writer_buf_bytes)
+              : WriteSortedPendingLsmRun(store, lsm_to_flush, writer_buf_bytes);
+      if (!run_or.HasValue()) {
+        degrade_all();
+        return;
+      }
+      new_run = run_or.MoveValue();
+    }
+
+    std::vector<SpilledLsmRun> dropped_runs;
+    size_t target_charge_bytes = wanted_charge_bytes;
+    {
+      std::scoped_lock guard(chain_mu_);
+      PendingWalState* pws = pending_wal_state_.get();
+      if (pws == nullptr || pws->degraded) {
+        return;
+      }
+      if (!own_to_flush.empty() &&
+          pws->own_lsns_inline.size() >= own_to_flush.size()) {
+        pws->own_lsns_inline.erase(
+            pws->own_lsns_inline.begin(),
+            pws->own_lsns_inline.begin() +
+                static_cast<std::ptrdiff_t>(own_to_flush.size()));
+        if (pws->own_lsns_inline.empty() &&
+            pws->own_lsns_inline.capacity() > own_cap * 2) {
+          std::vector<lsn_t>().swap(pws->own_lsns_inline);
+        }
+      }
+      if (orig_lsm_flush_count > 0 &&
+          pws->lsm_inline.size() >= orig_lsm_flush_count) {
+        pws->lsm_inline.erase(
+            pws->lsm_inline.begin(),
+            pws->lsm_inline.begin() +
+                static_cast<std::ptrdiff_t>(orig_lsm_flush_count));
+        if (pws->lsm_inline.empty() &&
+            pws->lsm_inline.capacity() > lsm_cap * 2) {
+          std::vector<PendingLsmSlot>().swap(pws->lsm_inline);
+        }
+        if (need_compact) {
+          dropped_runs = std::move(pws->lsm_runs);
+          pws->lsm_runs.clear();
+        }
+        if (new_run.entry_count > 0) {
+          pws->lsm_runs.push_back(std::move(new_run));
+        }
+      }
+      target_charge_bytes = ComputePendingWalResidentBytesLocked(*pws);
+    }
+    dropped_runs.clear();
+    existing_runs.clear();
+
+    PendingWalState* pws = pending_wal_state_.get();
+    if (pws != nullptr) {
+      const size_t cur = pws->mem_charge.Bytes();
+      if (target_charge_bytes > cur) {
+        if (!pws->mem_charge.TryAdd(target_charge_bytes - cur,
+                                    /*respect_soft_limit=*/false)) {
+          degrade_all();
+        }
+      } else if (target_charge_bytes < cur) {
+        pws->mem_charge.Release(cur - target_charge_bytes);
+      }
+    }
+  } catch (...) {
+    degrade_all();
+  }
+}
+
 std::ostream& operator<<(std::ostream& o, const TransactionStatus& t) {
   switch (t) {
     case TransactionStatus::kUnknown:
@@ -546,7 +1279,10 @@ std::ostream& operator<<(std::ostream& o, const TransactionStatus& t) {
   return o;
 }
 
-Transaction::~Transaction() noexcept { FinishRunningNoexcept(); }
+Transaction::~Transaction() noexcept {
+  cancel_ptr_.store(nullptr, std::memory_order_release);
+  FinishRunningNoexcept();
+}
 
 void Transaction::FinishRunningNoexcept() noexcept {
   if (!IsFinished()) {
@@ -589,6 +1325,7 @@ void Transaction::FinishRunningNoexcept() noexcept {
         staged_charge_.ReleaseAll();
         staged_bytes_ = 0;
         wal_reread_mode_ = false;
+        pending_wal_state_.reset();
         try {
           manager->AbortVersions(*this);
         } catch (...) {
@@ -652,9 +1389,14 @@ void Transaction::FinalizeFinishHooks() noexcept {
     }
     try {
       hook->OnTransactionFinished(status);
-    } catch (...) {  // NOLINT(bugprone-empty-catch)
-      // Hooks are observer callbacks: a throwing hook must not fail (or
-      // abort) the transaction finish path, so swallow and move on.
+    } catch (const std::exception& error) {
+      std::fprintf(stderr, "tinylamb: transaction finish hook threw: %s\n",
+                   error.what());
+      continue;
+    } catch (...) {
+      std::fprintf(
+          stderr,
+          "tinylamb: transaction finish hook threw an unknown exception\n");
       continue;
     }
   }
@@ -698,6 +1440,7 @@ Transaction::Transaction(Transaction&& o) noexcept
       index_undo_reservations_(std::move(o.index_undo_reservations_)),
       staged_records_(std::move(o.staged_records_)),
       staged_charge_(std::move(o.staged_charge_)),
+      pending_wal_state_(std::move(o.pending_wal_state_)),
       finish_hooks_(std::move(o.finish_hooks_)),
       serialization_scratch_(std::move(o.serialization_scratch_)),
       read_set_(std::move(o.read_set_)),
@@ -715,10 +1458,14 @@ Transaction::Transaction(Transaction&& o) noexcept
       failed_(o.failed_.load(std::memory_order_acquire)),
       read_only_(o.read_only_),
       wounded_(o.wounded_.load(std::memory_order_acquire)),
+      canceled_(o.canceled_.load(std::memory_order_acquire)),
+      cancel_state_(std::move(o.cancel_state_)),
       abort_started_ns_(o.abort_started_ns_.load(std::memory_order_acquire)),
       catalog_dirty_(o.catalog_dirty_.load(std::memory_order_acquire)),
       intent_wait_failure_(o.intent_wait_failure_),
       write_set_failure_status_(std::move(o.write_set_failure_status_)) {
+  cancel_ptr_.store(cancel_state_.get(), std::memory_order_release);
+  o.cancel_ptr_.store(nullptr, std::memory_order_release);
   debug_phase_.store(o.debug_phase_.load(std::memory_order_relaxed),
                      std::memory_order_relaxed);
   debug_tid_.store(o.debug_tid_.load(std::memory_order_relaxed),
@@ -731,6 +1478,9 @@ Transaction::Transaction(Transaction&& o) noexcept
   o.transaction_manager_ = nullptr;
   o.finish_hooks_.clear();
   o.finish_hooks_finalized_ = true;
+  if (o.canceled_.exchange(false, std::memory_order_acq_rel)) {
+    Cancel();
+  }
   o.wal_reread_mode_ = false;
   o.staged_bytes_ = 0;
   o.read_set_count_ = 0;
@@ -817,14 +1567,34 @@ Status Transaction::Abort() {
     staged_charge_.ReleaseAll();
     staged_bytes_ = 0;
     wal_reread_mode_ = false;
+    pending_wal_state_.reset();
     try {
       transaction_manager_->AbortVersions(*this);
-    } catch (...) {  // NOLINT(bugprone-empty-catch)
+    } catch (const std::exception& error) {
+      LOG(ERROR) << "AbortVersions threw without recovery for transaction "
+                 << txn_id_ << ": " << error.what();
+      if (undo_error == Status::kSuccess) {
+        undo_error = StatusError(StatusCode::kRuntimeError, error.what());
+      }
+    } catch (...) {
+      LOG(ERROR) << "AbortVersions threw without recovery for transaction "
+                 << txn_id_;
+      if (undo_error == Status::kSuccess) {
+        undo_error =
+            StatusError(StatusCode::kRuntimeError, "abort versions threw");
+      }
     }
     if (transaction_manager_->page_manager_ != nullptr) {
       try {
         transaction_manager_->page_manager_->AbortOutOfLineValues(txn_id_);
-      } catch (...) {  // NOLINT(bugprone-empty-catch)
+      } catch (const std::exception& error) {
+        LOG(ERROR) << "AbortOutOfLineValues threw without recovery for "
+                      "transaction "
+                   << txn_id_ << ": " << error.what();
+      } catch (...) {
+        LOG(ERROR) << "AbortOutOfLineValues threw without recovery for "
+                      "transaction "
+                   << txn_id_;
       }
     }
     status_.store(TransactionStatus::kAborted, std::memory_order_release);
@@ -1305,6 +2075,8 @@ bool Transaction::CancelStagedVersion(const RowPosition& rp) {
     }
     bool canceled = false;
     bool notify_waiters = false;
+    std::shared_ptr<const TransactionManager::SpilledVersionSegment>
+        dropped_segment;
     auto& shard =
         transaction_manager_
             ->version_shards_[tinylamb::TransactionManager::VersionShardIndex(
@@ -1323,6 +2095,8 @@ bool Transaction::CancelStagedVersion(const RowPosition& rp) {
         // later abort can recover the charge if we skip it here.
         transaction_manager_->ReleaseVersionPayloadBytes(
             found->second.pending->payload.InlineBytes());
+        dropped_segment =
+            std::move(found->second.pending->payload.spilled_segment);
         found->second.pending.reset();
         notify_waiters = shard.waiter_count.load(std::memory_order_relaxed) > 0;
         canceled = true;
@@ -1332,6 +2106,7 @@ bool Transaction::CancelStagedVersion(const RowPosition& rp) {
         }
       }
     }
+    dropped_segment.reset();
     if (notify_waiters) {
       shard.write_intent_released.notify_all();
     }
@@ -1341,8 +2116,16 @@ bool Transaction::CancelStagedVersion(const RowPosition& rp) {
     write_set_.erase(rp);
     InvalidateVersionReadCache();
     return true;
+  } catch (const std::exception& error) {
+    std::fprintf(stderr,
+                 "tinylamb: CancelStagedVersion failed for txn %llu: %s\n",
+                 static_cast<unsigned long long>(txn_id_), error.what());
+    return false;
   } catch (...) {
-    // Never let a cleanup failure escape the Status-returning WAL error path.
+    std::fprintf(stderr,
+                 "tinylamb: CancelStagedVersion failed for txn %llu: unknown "
+                 "exception\n",
+                 static_cast<unsigned long long>(txn_id_));
     return false;
   }
 }
@@ -1363,6 +2146,24 @@ bool Transaction::IndexKeysMayBeStale(page_id_t index_root) const {
 }
 
 StatusOr<lsn_t> Transaction::AppendLog(const LogRecord& lr) {
+  LogRecord record;
+  try {
+    record = lr;
+  } catch (const std::bad_alloc&) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "out of memory preparing WAL log record");
+  } catch (const std::length_error&) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "WAL log record exceeds maximum size");
+  }
+  return AppendLogImpl(std::move(record));
+}
+
+StatusOr<lsn_t> Transaction::AppendLog(LogRecord&& lr) {
+  return AppendLogImpl(std::move(lr));
+}
+
+StatusOr<lsn_t> Transaction::AppendLogImpl(LogRecord&& record) {
   if (read_only_) {
     return StatusError(StatusCode::kInvalidArgument,
                        "read-only transaction cannot append WAL");
@@ -1393,7 +2194,7 @@ StatusOr<lsn_t> Transaction::AppendLog(const LogRecord& lr) {
   // {record append, prev_lsn/first_lsn stores} atomic with respect to the
   // checkpoint's active-transaction snapshot while leaving unrelated
   // transactions' appends fully parallel.
-  std::scoped_lock chain_guard(chain_mu_);
+  std::unique_lock<std::mutex> chain_guard(chain_mu_);
   if (IsFinished()) {
     return Status::kRuntimeError;
   }
@@ -1402,9 +2203,7 @@ StatusOr<lsn_t> Transaction::AppendLog(const LogRecord& lr) {
   }
   DebugSetPhase("wal-append");
   const UnwindGuard clear_phase([&] { DebugSetPhase(nullptr); });
-  LogRecord record;
   try {
-    record = lr;
     record.prev_lsn = prev_lsn_.load(std::memory_order_relaxed);
     serialization_scratch_.clear();
     record.SerializeTo(serialization_scratch_);
@@ -1419,30 +2218,48 @@ StatusOr<lsn_t> Transaction::AppendLog(const LogRecord& lr) {
   RETURN_IF_FAIL(transaction_manager_->logger_->CheckAppendSize(rec_bytes));
   // Reserve the serialized record before advancing the WAL. A transaction
   // without a recovery reader must keep every appended change for replay.
-  const bool needs_staging =
-      record.type != LogType::kBegin && record.type != LogType::kCommit &&
-      record.type != LogType::kAbort &&
-      record.type != LogType::kBeginCheckpoint &&
-      record.type != LogType::kEndCheckpoint &&
-      record.type != LogType::kValueChunk &&
-      record.type != LogType::kValueSeal && !wal_reread_mode_;
+  const bool is_payload = IsWalPayloadType(record.type);
+  const bool needs_staging = is_payload && !wal_reread_mode_;
+  const bool can_reread = transaction_manager_->CanWalReread();
+  const size_t reread_limit =
+      can_reread ? transaction_manager_->EffectiveWalRereadThresholdBytes()
+                 : std::numeric_limits<size_t>::max();
   bool staged = false;
+  size_t newly_charged_bytes = 0;
   if (needs_staging) {
-    const bool can_reread = transaction_manager_->CanWalReread();
-    const size_t limit =
-        can_reread ? transaction_manager_->EffectiveWalRereadThresholdBytes()
-                   : std::numeric_limits<size_t>::max();
     const bool within_limit =
-        rec_bytes <= limit - std::min(staged_bytes_, limit);
-    if (within_limit &&
-        staged_charge_.TryAdd(rec_bytes, /*respect_soft_limit=*/false)) {
-      try {
-        staged_records_.push_back(std::move(record));
-        staged = true;
-      } catch (const std::bad_alloc&) {
-        staged_charge_.Release(rec_bytes);
-      } catch (const std::length_error&) {
-        staged_charge_.Release(rec_bytes);
+        rec_bytes <= reread_limit - std::min(staged_bytes_, reread_limit);
+    if (within_limit) {
+      const size_t need_total = staged_bytes_ + rec_bytes;
+      const size_t held = staged_charge_.Bytes();
+      bool charge_ok = need_total <= held;
+      if (!charge_ok) {
+        const size_t deficit = need_total - held;
+        constexpr size_t kStagingChargeQuantum = size_t{64} << 10;
+        const size_t headroom =
+            reread_limit >= need_total ? reread_limit - need_total : 0;
+        const size_t desired_total =
+            need_total + std::min(kStagingChargeQuantum, headroom);
+        const size_t desired_add = desired_total - held;
+        const size_t avail = ProcessMemoryBudget::Global().Available();
+        const size_t batch_bytes =
+            avail >= desired_add ? desired_add : std::max(deficit, avail);
+        if (staged_charge_.TryAdd(batch_bytes, /*respect_soft_limit=*/false)) {
+          newly_charged_bytes = batch_bytes;
+          charge_ok = true;
+        }
+      }
+      if (charge_ok) {
+        try {
+          staged_records_.push_back(std::move(record));
+          staged = true;
+        } catch (const std::bad_alloc&) {
+          staged_charge_.Release(newly_charged_bytes);
+          newly_charged_bytes = 0;
+        } catch (const std::length_error&) {
+          staged_charge_.Release(newly_charged_bytes);
+          newly_charged_bytes = 0;
+        }
       }
     }
     if (!staged && !can_reread) {
@@ -1453,7 +2270,7 @@ StatusOr<lsn_t> Transaction::AppendLog(const LogRecord& lr) {
   UnwindGuard undo_staging([&] {
     if (staged) {
       staged_records_.pop_back();
-      staged_charge_.Release(rec_bytes);
+      staged_charge_.Release(newly_charged_bytes);
     }
   });
   ASSIGN_OR_RETURN(
@@ -1465,17 +2282,92 @@ StatusOr<lsn_t> Transaction::AppendLog(const LogRecord& lr) {
   }
   has_log_.store(true, std::memory_order_release);
   prev_end_lsn_ = start + static_cast<lsn_t>(rec_bytes);
+  bool need_own_flush = false;
+  bool need_lsm_flush = false;
+  bool need_charge_update = false;
+  size_t wanted_charge_bytes = 0;
   if (staged) {
     staged_records_.back().record_lsn = start;
     staged_bytes_ += rec_bytes;
-  } else if (needs_staging) {
-    wal_reread_mode_ = true;
-    std::vector<LogRecord>().swap(staged_records_);
-    staged_charge_.ReleaseAll();
-    staged_bytes_ = 0;
-    transaction_manager_->RecordWalRereadActivation();
+  } else if (is_payload) {
+    if (!wal_reread_mode_) {
+      wal_reread_mode_ = true;
+      transaction_manager_->RecordWalRereadActivation();
+      try {
+        auto pws = std::make_unique<PendingWalState>();
+        pws->own_lsn_inline_cap =
+            std::clamp<size_t>(reread_limit / (4 * sizeof(lsn_t)), 64, 4096);
+        pws->lsm_inline_cap = std::clamp<size_t>(
+            reread_limit / (4 * sizeof(PendingLsmSlot)), 128, 8192);
+        pws->spill_writer_buf_bytes =
+            std::clamp<size_t>(reread_limit / 4, 512, 16384);
+        pws->lsm_runs.reserve(kMaxPendingLsmRuns);
+        for (LogRecord& sr : staged_records_) {
+          AppendRecordToPendingWalStateLocked(pws.get(), sr, sr.record_lsn);
+          std::string().swap(sr.key);
+          std::string().swap(sr.redo_data);
+          std::string().swap(sr.undo_data);
+        }
+        pending_wal_state_ = std::move(pws);
+      } catch (const std::exception& error) {
+        LOG(WARN) << "pending WAL activation fell back to degraded mode for "
+                     "txn "
+                  << txn_id_ << ": " << error.what();
+        if (pending_wal_state_ != nullptr) {
+          pending_wal_state_->degraded = true;
+          std::vector<lsn_t>().swap(pending_wal_state_->own_lsns_inline);
+          std::vector<PendingLsmSlot>().swap(pending_wal_state_->lsm_inline);
+        }
+      } catch (...) {
+        LOG(WARN) << "pending WAL activation fell back to degraded mode for "
+                     "txn "
+                  << txn_id_;
+        if (pending_wal_state_ != nullptr) {
+          pending_wal_state_->degraded = true;
+          std::vector<lsn_t>().swap(pending_wal_state_->own_lsns_inline);
+          std::vector<PendingLsmSlot>().swap(pending_wal_state_->lsm_inline);
+        }
+      }
+      std::vector<LogRecord>().swap(staged_records_);
+      staged_charge_.ReleaseAll();
+      staged_bytes_ = 0;
+    }
+    if (pending_wal_state_ != nullptr && !pending_wal_state_->degraded) {
+      try {
+        AppendRecordToPendingWalStateLocked(pending_wal_state_.get(), record,
+                                            start);
+      } catch (const std::exception& error) {
+        LOG(WARN) << "pending WAL append fell back to degraded mode for txn "
+                  << txn_id_ << ": " << error.what();
+        pending_wal_state_->degraded = true;
+        std::vector<lsn_t>().swap(pending_wal_state_->own_lsns_inline);
+        std::vector<PendingLsmSlot>().swap(pending_wal_state_->lsm_inline);
+      } catch (...) {
+        LOG(WARN) << "pending WAL append fell back to degraded mode for txn "
+                  << txn_id_;
+        pending_wal_state_->degraded = true;
+        std::vector<lsn_t>().swap(pending_wal_state_->own_lsns_inline);
+        std::vector<PendingLsmSlot>().swap(pending_wal_state_->lsm_inline);
+      }
+    }
+    if (pending_wal_state_ != nullptr && !pending_wal_state_->degraded) {
+      need_own_flush = pending_wal_state_->own_lsns_inline.size() >=
+                       pending_wal_state_->own_lsn_inline_cap;
+      need_lsm_flush = pending_wal_state_->lsm_inline.size() >=
+                       pending_wal_state_->lsm_inline_cap;
+      wanted_charge_bytes =
+          ComputePendingWalResidentBytesLocked(*pending_wal_state_);
+      need_charge_update =
+          need_own_flush || need_lsm_flush ||
+          wanted_charge_bytes > pending_wal_state_->mem_charge.Bytes();
+    }
   }
   undo_staging.Disarm();
+  chain_guard.unlock();
+  if (need_charge_update) {
+    FlushPendingWalStateOutsideLock(need_own_flush, need_lsm_flush,
+                                    wanted_charge_bytes);
+  }
   return start;
 }
 
@@ -1764,6 +2656,10 @@ std::chrono::milliseconds Transaction::StatementTimeout() const noexcept {
 }
 
 void Transaction::BeginStatementTimer() noexcept {
+  if (IsCanceled()) {
+    statement_deadline_ns_.store(1, std::memory_order_release);
+    return;
+  }
   const int64_t ms = StatementTimeout().count();
   if (ms > 0) {
     const int64_t now_ns =
@@ -1778,30 +2674,61 @@ void Transaction::BeginStatementTimer() noexcept {
 }
 
 Status Transaction::CheckStatementTimeout() const noexcept {
+  if (IsCanceled()) {
+    return StatusError(StatusCode::kQueryCanceled, "query canceled");
+  }
   return CheckDeadlineNs(
       statement_deadline_ns_.load(std::memory_order_relaxed));
 }
 
+std::shared_ptr<const std::atomic<bool>> Transaction::CancelSignal() noexcept {
+  if (cancel_state_ == nullptr) {
+    try {
+      cancel_state_ = std::make_shared<std::atomic<bool>>(IsCanceled());
+      cancel_ptr_.store(cancel_state_.get(), std::memory_order_release);
+      if (IsCanceled()) {
+        cancel_state_->store(true, std::memory_order_release);
+      }
+    } catch (const std::bad_alloc&) {
+      return nullptr;
+    }
+  }
+  return cancel_state_;
+}
+
 Transaction::ScopedThreadStatementDeadline::ScopedThreadStatementDeadline(
-    int64_t deadline_ns) noexcept
-    : prev_deadline_ns_(ThreadStatementDeadlineSlot()) {
+    int64_t deadline_ns, const std::atomic<bool>* cancel_flag) noexcept
+    : prev_deadline_ns_(ThreadStatementDeadlineSlot()),
+      prev_cancel_flag_(ThreadStatementCancelFlagSlot()) {
   if (deadline_ns != 0) {
     int64_t& slot = ThreadStatementDeadlineSlot();
     slot = prev_deadline_ns_ == 0 ? deadline_ns
                                   : std::min(prev_deadline_ns_, deadline_ns);
   }
+  if (cancel_flag != nullptr) {
+    ThreadStatementCancelFlagSlot() = cancel_flag;
+  }
 }
 
 Transaction::ScopedThreadStatementDeadline::~ScopedThreadStatementDeadline() {
   ThreadStatementDeadlineSlot() = prev_deadline_ns_;
+  ThreadStatementCancelFlagSlot() = prev_cancel_flag_;
 }
 
 Status Transaction::CheckThreadStatementTimeout() noexcept {
+  if (const std::atomic<bool>* cancel = ::tinylamb::ThreadStatementCancelFlag();
+      cancel != nullptr && cancel->load(std::memory_order_acquire)) {
+    return StatusError(StatusCode::kQueryCanceled, "query canceled");
+  }
   return CheckDeadlineNs(::tinylamb::ThreadStatementDeadlineNs());
 }
 
 int64_t Transaction::ThreadStatementDeadlineNs() noexcept {
   return ::tinylamb::ThreadStatementDeadlineNs();
+}
+
+const std::atomic<bool>* Transaction::ThreadStatementCancelFlag() noexcept {
+  return ::tinylamb::ThreadStatementCancelFlag();
 }
 
 }  // namespace tinylamb

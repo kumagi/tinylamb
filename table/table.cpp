@@ -17,14 +17,18 @@
 #include "table/table.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <ostream>
 #include <string>
@@ -36,9 +40,14 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/crc32c.hpp"
 #include "common/decoder.hpp"
 #include "common/encoder.hpp"
+#include "common/hash.hpp"
 #include "common/log_message.hpp"
+#include "common/memory_budget.hpp"
+#include "common/platform/endian.hpp"
+#include "common/platform/file_io.hpp"
 #include "common/platform/int128_conversion.hpp"
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
@@ -68,7 +77,382 @@ namespace {
 // kMaxDecodedBlockBytes = 64 MiB) so oversized keys are rejected at write time
 // rather than failing lazily during flush/compaction.
 constexpr size_t kMaxIndexKeyBytes = 16ULL * 1024ULL * 1024ULL;
+std::atomic<bool> g_composite_non_unique_index_writes{true};
+
+constexpr uint32_t kHnswSidecarMagic = 0x43534E48U;  // "HNSC"
+constexpr uint32_t kHnswSidecarVersion = 1U;
+constexpr size_t kHnswSidecarHeaderBytes = 40;
+constexpr size_t kHnswSidecarShardCount = 64;
+
+struct PersistedHnswAnchor {
+  std::weak_ptr<TableIncarnation> inc;
+  std::string db_prefix;
+  uint64_t expected_wal_lsn{0};
+  uint64_t initial_gen{0};
+};
+
+struct alignas(64) HnswAnchorShard {
+  std::mutex mu;
+  std::unordered_map<const TableIncarnation*, PersistedHnswAnchor> entries;
+};
+
+HnswAnchorShard& AnchorShardFor(const TableIncarnation* inc) {
+  static std::array<HnswAnchorShard, kHnswSidecarShardCount> shards;
+  const size_t idx =
+      static_cast<size_t>(SplitMix64(reinterpret_cast<uintptr_t>(inc))) &
+      (kHnswSidecarShardCount - 1);
+  return shards[idx];
+}
+
+struct HnswSingleflightEntry {
+  std::condition_variable cv;
+  bool in_flight{true};
+  uint64_t built_generation{0};
+  std::shared_ptr<const HnswIndex> graph;
+  Status status{Status::kSuccess};
+};
+
+struct alignas(64) HnswSingleflightShard {
+  std::mutex mu;
+  std::unordered_map<std::string, std::shared_ptr<HnswSingleflightEntry>>
+      entries;
+};
+
+HnswSingleflightShard& SingleflightShardFor(const TableIncarnation* inc,
+                                            std::string_view lower_name) {
+  static std::array<HnswSingleflightShard, kHnswSidecarShardCount> shards;
+  const uint64_t h = HashCombine64(SplitMix64(reinterpret_cast<uintptr_t>(inc)),
+                                   Fnv1a64(lower_name));
+  return shards[static_cast<size_t>(h) & (kHnswSidecarShardCount - 1)];
+}
+
+std::string HexEncodeLowerName(std::string_view name) {
+  constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(name.size() * 2);
+  for (unsigned char c : AsciiToLower(name)) {
+    out.push_back(kHex[c >> 4]);
+    out.push_back(kHex[c & 0x0F]);
+  }
+  return out;
+}
+
+template <typename T>
+void AppendLe(std::string* dst, T v) {
+  const size_t off = dst->size();
+  dst->resize(off + sizeof(T));
+  if constexpr (sizeof(T) == 2) {
+    uint16_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    bits = htole16(bits);
+    std::memcpy(dst->data() + off, &bits, sizeof(bits));
+  } else if constexpr (sizeof(T) == 4) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    bits = htole32(bits);
+    std::memcpy(dst->data() + off, &bits, sizeof(bits));
+  } else if constexpr (sizeof(T) == 8) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    bits = htole64(bits);
+    std::memcpy(dst->data() + off, &bits, sizeof(bits));
+  } else {
+    std::memcpy(dst->data() + off, &v, sizeof(v));
+  }
+}
+
+template <typename T>
+bool ConsumeLe(std::string_view* src, T* out) {
+  if (src->size() < sizeof(T)) {
+    return false;
+  }
+  if constexpr (sizeof(T) == 2) {
+    uint16_t bits = 0;
+    std::memcpy(&bits, src->data(), sizeof(bits));
+    bits = le16toh(bits);
+    std::memcpy(out, &bits, sizeof(bits));
+  } else if constexpr (sizeof(T) == 4) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, src->data(), sizeof(bits));
+    bits = le32toh(bits);
+    std::memcpy(out, &bits, sizeof(bits));
+  } else if constexpr (sizeof(T) == 8) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, src->data(), sizeof(bits));
+    bits = le64toh(bits);
+    std::memcpy(out, &bits, sizeof(bits));
+  } else {
+    std::memcpy(out, src->data(), sizeof(T));
+  }
+  src->remove_prefix(sizeof(T));
+  return true;
+}
+
+bool WriteAllFd(int fd, const void* data, size_t len) {
+  const auto* p = static_cast<const uint8_t*>(data);
+  size_t done = 0;
+  while (done < len) {
+    const ssize_t n = platform::Write(fd, p + done, len - done);
+    if (n <= 0) {
+      if (n < 0 && errno == EINTR) {
+        continue;
+      }
+      return false;
+    }
+    done += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+Status ScanVectorRowsBudgeted(
+    const Table& table, Transaction& txn, slot_t col_slot,
+    std::vector<std::pair<RowPosition, std::string>>* rows,
+    ProcessMemoryCharge* charge) {
+  size_t accounted_bytes = charge->Bytes();
+  size_t elem_count = 0;
+  size_t string_bytes = 0;
+  constexpr size_t kChargeBatchBytes = 64 * 1024;
+  auto sync_budget = [&](size_t next_elem_count, size_t next_str_bytes,
+                         bool force_flush) -> Status {
+    const size_t approx_cap =
+        next_elem_count * sizeof(std::pair<RowPosition, std::string>) +
+        next_str_bytes;
+    if (!force_flush && approx_cap < accounted_bytes + kChargeBatchBytes) {
+      return Status::kSuccess;
+    }
+    if (approx_cap > accounted_bytes) {
+      const size_t delta = approx_cap - accounted_bytes;
+      if (!charge->TryAddWithReclaim(delta)) {
+        return StatusError(StatusCode::kMemoryLimitExceeded,
+                           "vector index build staging buffer exceeded "
+                           "storage memory budget");
+      }
+      accounted_bytes += delta;
+    }
+    return Status::kSuccess;
+  };
+  Iterator it = table.BeginFullScan(txn);
+  while (it.IsValid()) {
+    const Row& row = *it;
+    if (col_slot < row.values_.size() && !row[col_slot].IsNull() &&
+        row[col_slot].IsVector()) {
+      const std::string_view payload = row[col_slot].value.varchar_value;
+      const size_t str_alloc = payload.size() > 15 ? payload.size() + 1 : 0;
+      RETURN_IF_FAIL(
+          sync_budget(elem_count + 1, string_bytes + str_alloc, false));
+      rows->emplace_back(it.Position(), std::string(payload));
+      ++elem_count;
+      string_bytes += str_alloc;
+    }
+    ++it;
+  }
+  RETURN_IF_FAIL(it.GetStatus());
+  return sync_budget(rows->capacity(), string_bytes, true);
+}
+
+bool TryFindPersistedHnswAnchor(const TableIncarnation* inc,
+                                PersistedHnswAnchor* out) {
+  if (inc == nullptr) {
+    return false;
+  }
+  HnswAnchorShard& shard = AnchorShardFor(inc);
+  std::scoped_lock lock(shard.mu);
+  auto it = shard.entries.find(inc);
+  if (it == shard.entries.end()) {
+    return false;
+  }
+  if (it->second.inc.expired()) {
+    shard.entries.erase(it);
+    return false;
+  }
+  *out = it->second;
+  return true;
+}
 }  // namespace
+
+void Table::RegisterPersistedHnswAnchor(
+    const std::shared_ptr<TableIncarnation>& inc, std::string db_prefix,
+    uint64_t expected_wal_lsn, uint64_t initial_gen) {
+  if (inc == nullptr || db_prefix.empty() || expected_wal_lsn == 0) {
+    return;
+  }
+  HnswAnchorShard& shard = AnchorShardFor(inc.get());
+  std::scoped_lock lock(shard.mu);
+  // Prune expired entries opportunistically so repeated Create/Drop cycles
+  // never grow shard maps unboundedly.
+  for (auto it = shard.entries.begin(); it != shard.entries.end();) {
+    if (it->second.inc.expired()) {
+      it = shard.entries.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  shard.entries[inc.get()] = PersistedHnswAnchor{
+      .inc = inc,
+      .db_prefix = std::move(db_prefix),
+      .expected_wal_lsn = expected_wal_lsn,
+      .initial_gen = initial_gen,
+  };
+}
+
+void Table::ClearPersistedHnswAnchor(const TableIncarnation* inc) {
+  if (inc == nullptr) {
+    return;
+  }
+  HnswAnchorShard& shard = AnchorShardFor(inc);
+  std::scoped_lock lock(shard.mu);
+  shard.entries.erase(inc);
+}
+
+std::string Table::HnswSidecarPath(std::string_view db_prefix,
+                                   page_id_t first_pid,
+                                   std::string_view index_name) {
+  std::string path(db_prefix);
+  path.append(".hnsw.");
+  path.append(std::to_string(first_pid));
+  path.push_back('.');
+  path.append(HexEncodeLowerName(index_name));
+  return path;
+}
+
+Status Table::WriteHnswSidecar(const std::string& path, const HnswIndex& graph,
+                               uint16_t dim, const HnswParams& params,
+                               uint64_t wal_lsn) {
+  std::string payload;
+  RETURN_IF_FAIL(graph.Serialize(&payload));
+  std::string header;
+  header.reserve(kHnswSidecarHeaderBytes);
+  AppendLe(&header, kHnswSidecarMagic);
+  AppendLe(&header, kHnswSidecarVersion);
+  AppendLe(&header, wal_lsn);
+  AppendLe(&header, dim);
+  AppendLe(&header, params.m);
+  AppendLe(&header, params.ef_construction);
+  AppendLe(&header, params.ef_search);
+  AppendLe(&header, params.seed);
+  const uint64_t payload_size = payload.size();
+  const uint32_t payload_crc = Crc32C(payload.data(), payload.size());
+  AppendLe(&header, payload_size);
+  AppendLe(&header, payload_crc);
+  const std::string tmp_path = path + ".tmp";
+  const int fd = platform::OpenFile(
+      tmp_path,
+      platform::OpenFlags{.mode = platform::OpenMode::kReadWrite,
+                          .create = true,
+                          .truncate = true},
+      0644);
+  if (fd < 0) {
+    return StatusError(StatusCode::kIOError,
+                       "failed to open temp HNSW sidecar: " + tmp_path);
+  }
+  const bool wrote = WriteAllFd(fd, header.data(), header.size()) &&
+                     WriteAllFd(fd, payload.data(), payload.size()) &&
+                     platform::DataSync(fd) == 0;
+  const int close_rc = platform::CloseFile(fd);
+  if (!wrote || close_rc != 0) {
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
+    return StatusError(StatusCode::kIOError,
+                       "failed to write HNSW sidecar: " + path);
+  }
+  std::error_code ec;
+  std::filesystem::rename(tmp_path, path, ec);
+  if (ec) {
+    std::error_code rm_ec;
+    std::filesystem::remove(tmp_path, rm_ec);
+    return StatusError(StatusCode::kIOError,
+                       "failed to rename HNSW sidecar: " + ec.message());
+  }
+  const std::filesystem::path parent =
+      std::filesystem::path(path).parent_path();
+  if (!parent.empty()) {
+    (void)platform::SyncDirectory(parent);
+  }
+  return Status::kSuccess;
+}
+
+StatusOr<std::shared_ptr<HnswIndex>> Table::TryReadHnswSidecar(
+    const std::string& path, uint16_t expected_dim,
+    const HnswParams& expected_params, uint64_t expected_wal_lsn) {
+  platform::MemoryMap mmap_file;
+  if (mmap_file.Open(path) != 0) {
+    if (errno == ENOENT) {
+      return Status::kNotExists;
+    }
+    return StatusError(StatusCode::kIOError,
+                       "failed to open HNSW sidecar: " + path);
+  }
+  if (mmap_file.Size() < kHnswSidecarHeaderBytes) {
+    return StatusError(StatusCode::kCorrupt, "truncated HNSW sidecar header");
+  }
+  std::string_view view(reinterpret_cast<const char*>(mmap_file.Data()),
+                        mmap_file.Size());
+  uint32_t magic = 0;
+  uint32_t version = 0;
+  uint64_t file_lsn = 0;
+  uint16_t dim = 0;
+  HnswParams params{};
+  uint64_t payload_size = 0;
+  uint32_t expected_crc = 0;
+  if (!ConsumeLe(&view, &magic) || !ConsumeLe(&view, &version) ||
+      !ConsumeLe(&view, &file_lsn) || !ConsumeLe(&view, &dim) ||
+      !ConsumeLe(&view, &params.m) ||
+      !ConsumeLe(&view, &params.ef_construction) ||
+      !ConsumeLe(&view, &params.ef_search) || !ConsumeLe(&view, &params.seed) ||
+      !ConsumeLe(&view, &payload_size) || !ConsumeLe(&view, &expected_crc)) {
+    return StatusError(StatusCode::kCorrupt, "truncated HNSW sidecar header");
+  }
+  if (magic != kHnswSidecarMagic || version != kHnswSidecarVersion) {
+    return StatusError(StatusCode::kCorrupt, "invalid HNSW sidecar magic");
+  }
+  if (file_lsn != expected_wal_lsn) {
+    return StatusError(StatusCode::kConflicts,
+                       "stale HNSW sidecar WAL LSN mismatch");
+  }
+  if (dim != expected_dim || params != expected_params) {
+    return StatusError(StatusCode::kConflicts,
+                       "HNSW sidecar metadata mismatch");
+  }
+  if (payload_size != view.size()) {
+    return StatusError(StatusCode::kCorrupt, "HNSW sidecar payload length");
+  }
+  if (Crc32C(view.data(), view.size()) != expected_crc) {
+    return StatusError(StatusCode::kCorrupt, "HNSW sidecar checksum mismatch");
+  }
+  return HnswIndex::Deserialize(view);
+}
+
+void Table::RemoveTableHnswSidecars(std::string_view db_prefix,
+                                    page_id_t first_pid) {
+  if (db_prefix.empty() || first_pid == 0) {
+    return;
+  }
+  const std::filesystem::path base(db_prefix);
+  const std::filesystem::path parent = base.parent_path().empty()
+                                           ? std::filesystem::path(".")
+                                           : base.parent_path();
+  const std::string target_prefix =
+      base.filename().string() + ".hnsw." + std::to_string(first_pid) + ".";
+  std::error_code ec;
+  std::filesystem::directory_iterator it(parent, ec);
+  const std::filesystem::directory_iterator end;
+  while (!ec && it != end) {
+    const std::string fname = it->path().filename().string();
+    if (fname.starts_with(target_prefix)) {
+      std::error_code rm_ec;
+      std::filesystem::remove(it->path(), rm_ec);
+    }
+    it.increment(ec);
+  }
+}
+
+bool Table::CompositeNonUniqueIndexWritesEnabled() {
+  return g_composite_non_unique_index_writes.load(std::memory_order_acquire);
+}
+
+void Table::SetCompositeNonUniqueIndexWritesForTest(bool enabled) {
+  g_composite_non_unique_index_writes.store(enabled, std::memory_order_release);
+}
 
 Encoder& operator<<(Encoder& e, const Table::IndexValueType& v) {
   e << v.pos << v.include;
@@ -177,10 +561,9 @@ Status Table::CreateIndex(Transaction& txn, const IndexSchema& idx) {
     }
     auto index_write_guard = txn.AcquireIndexWriteGuard(root_pid);
     BPlusTree bpt(root_pid);
-    page_id_t cursor = 0;
     for (const auto& [key, rps] : grouped_multi) {
       ASSIGN_OR_RETURN(std::string, encoded, TryEncode(rps));
-      Status status = bpt.Insert(txn, key, encoded, &cursor);
+      Status status = bpt.Insert(txn, key, encoded);
       if (status != Status::kSuccess) {
         return status;
       }
@@ -197,7 +580,10 @@ Status Table::CreateIndex(Transaction& txn, const IndexSchema& idx) {
     const bool key_has_null = std::ranges::any_of(
         new_index.sc_.key_,
         [&row](const slot_t key_column) { return row[key_column].IsNull(); });
-    if ((!new_index.IsUnique() || key_has_null) && !streaming_multi) {
+    const bool use_composite = CompositeNonUniqueIndexWritesEnabled() &&
+                               !new_index.RetainsDeletedEntries();
+    if ((!new_index.IsUnique() || key_has_null) && !streaming_multi &&
+        !use_composite) {
       std::vector<Value> include_values;
       include_values.reserve(new_index.sc_.include_.size());
       for (const slot_t& i : new_index.sc_.include_) {
@@ -328,21 +714,23 @@ Status Table::CreateSearchIndex(Transaction& txn, const IndexSchema& idx) {
     }
     return failure;
   };
-  {
-    auto index_write_guard = txn.AcquireIndexWriteGuard(root_pid);
-    Iterator it = BeginFullScan(txn);
-    while (it.IsValid()) {
-      const Status status =
-          AddSearchPostings(txn, new_index, *it, it.Position());
-      if (status != Status::kSuccess) {
-        return fail(status);
-      }
-      ++it;
+  Iterator it = BeginFullScan(txn);
+  while (it.IsValid()) {
+    const Row row = *it;
+    const RowPosition pos = it.Position();
+    Status status = Status::kSuccess;
+    {
+      auto index_write_guard = txn.AcquireIndexWriteGuard(root_pid);
+      status = AddSearchPostings(txn, new_index, row, pos);
     }
-    if (const Status scan_status = it.GetStatus();
-        scan_status != Status::kSuccess) {
-      return fail(scan_status);
+    if (status != Status::kSuccess) {
+      return fail(status);
     }
+    ++it;
+  }
+  if (const Status scan_status = it.GetStatus();
+      scan_status != Status::kSuccess) {
+    return fail(scan_status);
   }
   if (LayoutGeneration() != generation) {
     // NOLINTNEXTLINE(modernize-return-braced-init-list) intentional pattern
@@ -426,17 +814,9 @@ Status Table::CreateVectorIndex(Transaction& txn, const IndexSchema& idx,
   const slot_t col_slot = idx.key_[0];
   const uint16_t dim = col.VectorDimension();
   std::vector<std::pair<RowPosition, std::string>> rows;
-  Iterator it = BeginFullScan(txn);
-  while (it.IsValid()) {
-    const Row& row = *it;
-    if (col_slot < row.values_.size() && !row[col_slot].IsNull() &&
-        row[col_slot].IsVector()) {
-      const std::string_view payload = row[col_slot].value.varchar_value;
-      rows.emplace_back(it.Position(), std::string(payload));
-    }
-    ++it;
-  }
-  RETURN_IF_FAIL(it.GetStatus());
+  ProcessMemoryCharge rows_charge(MemoryPoolKind::kStorage);
+  RETURN_IF_FAIL(
+      ScanVectorRowsBudgeted(*this, txn, col_slot, &rows, &rows_charge));
   if (LayoutGeneration() != generation) {
     return StatusError(
         StatusCode::kConflicts,
@@ -444,6 +824,10 @@ Status Table::CreateVectorIndex(Transaction& txn, const IndexSchema& idx,
   }
   ASSIGN_OR_RETURN(std::shared_ptr<HnswIndex>, graph,
                    HnswIndex::Build(dim, rows, params));
+  {
+    std::vector<std::pair<RowPosition, std::string>>().swap(rows);
+    rows_charge.ReleaseAll();
+  }
   if (LayoutGeneration() != generation) {
     return StatusError(
         StatusCode::kConflicts,
@@ -500,45 +884,170 @@ StatusOr<std::vector<std::pair<Row, double>>> Table::VectorSearch(
   }
   bool rebuilt_now = false;
   if (!graph) {
-    if (incarnation_state_ != nullptr) {
-      incarnation_state_->EnableVectorDeltaTracking();
-      std::atomic_thread_fence(std::memory_order_seq_cst);
-    }
-    const uint64_t rebuild_generation = LayoutGeneration();
-    std::vector<std::pair<RowPosition, std::string>> rows;
-    Iterator it = BeginFullScan(txn);
-    while (it.IsValid()) {
-      const Row& row = *it;
-      if (col_slot < row.values_.size() && !row[col_slot].IsNull() &&
-          row[col_slot].IsVector()) {
-        const std::string_view payload = row[col_slot].value.varchar_value;
-        rows.emplace_back(it.Position(), std::string(payload));
+    const bool cache_eligible = incarnation_state_ != nullptr &&
+                                txn.WriteSetEmpty() &&
+                                !txn.HasCommitsAfterSnapshot();
+    const auto build_local =
+        [&](uint64_t* gen_out) -> StatusOr<std::shared_ptr<const HnswIndex>> {
+      if (incarnation_state_ != nullptr) {
+        incarnation_state_->EnableVectorDeltaTracking();
+        std::atomic_thread_fence(std::memory_order_seq_cst);
       }
-      ++it;
-    }
-    RETURN_IF_FAIL(it.GetStatus());
-    ASSIGN_OR_RETURN(std::shared_ptr<HnswIndex>, built,
-                     HnswIndex::Build(entry->dim, rows, entry->params));
-    graph = built;
-    built_generation = rebuild_generation;
-    if (incarnation_state_ != nullptr &&
-        LayoutGeneration() == rebuild_generation && txn.WriteSetEmpty() &&
-        !txn.HasCommitsAfterSnapshot()) {
-      // Only publish a lazily rebuilt graph when no commit after txn's
-      // snapshot could have been omitted from the scan and no uncommitted
-      // writer can hold an earlier-generation delta that `built_generation`
-      // would exclude.
-      if (txn.HasAnyPageVersionChains()) {
-        txn.SweepCommittedVersionChains();
+      const uint64_t rebuild_generation = LayoutGeneration();
+      std::vector<std::pair<RowPosition, std::string>> rows;
+      ProcessMemoryCharge rows_charge(MemoryPoolKind::kStorage);
+      RETURN_IF_FAIL(
+          ScanVectorRowsBudgeted(*this, txn, col_slot, &rows, &rows_charge));
+      ASSIGN_OR_RETURN(std::shared_ptr<HnswIndex>, built,
+                       HnswIndex::Build(entry->dim, rows, entry->params));
+      {
+        std::vector<std::pair<RowPosition, std::string>>().swap(rows);
+        rows_charge.ReleaseAll();
       }
-      if (!txn.HasAnyPageVersionChains() &&
-          LayoutGeneration() == rebuild_generation &&
-          !txn.HasCommitsAfterSnapshot()) {
-        incarnation_state_->SetVectorIndexGraphRaw(entry->sc.name_, graph,
-                                                   rebuild_generation);
+      *gen_out = rebuild_generation;
+      return std::shared_ptr<const HnswIndex>(std::move(built));
+    };
+
+    if (!cache_eligible) {
+      ASSIGN_OR_RETURN(std::shared_ptr<const HnswIndex>, local_graph,
+                       build_local(&built_generation));
+      graph = std::move(local_graph);
+      rebuilt_now = true;
+    } else {
+      const std::string lower_name = AsciiToLower(entry->sc.name_);
+      HnswSingleflightShard& shard =
+          SingleflightShardFor(incarnation_state_.get(), lower_name);
+      const std::string flight_key = std::to_string(reinterpret_cast<uintptr_t>(
+                                         incarnation_state_.get())) +
+                                     ":" + lower_name;
+
+      while (!graph) {
+        std::shared_ptr<HnswSingleflightEntry> active_flight;
+        bool is_leader = false;
+        {
+          std::unique_lock lock(shard.mu);
+          uint64_t cached_generation = 0;
+          graph = std::static_pointer_cast<const HnswIndex>(
+              incarnation_state_->GetVectorIndexGraphRaw(entry->sc.name_,
+                                                         &cached_generation));
+          if (graph) {
+            if (cached_generation != 0) {
+              built_generation = cached_generation;
+            }
+            break;
+          }
+          auto it = shard.entries.find(flight_key);
+          if (it != shard.entries.end() && it->second != nullptr &&
+              it->second->in_flight) {
+            active_flight = it->second;
+            const uint64_t wait_gen = LayoutGeneration();
+            active_flight->cv.wait(lock,
+                                   [&] { return !active_flight->in_flight; });
+            graph = std::static_pointer_cast<const HnswIndex>(
+                incarnation_state_->GetVectorIndexGraphRaw(entry->sc.name_,
+                                                           &cached_generation));
+            if (graph) {
+              if (cached_generation != 0) {
+                built_generation = cached_generation;
+              }
+              break;
+            }
+            if (active_flight->graph != nullptr &&
+                active_flight->built_generation == wait_gen &&
+                !txn.HasCommitsAfterSnapshot()) {
+              graph = active_flight->graph;
+              built_generation = active_flight->built_generation;
+              break;
+            }
+            if (!active_flight->status.ok() &&
+                active_flight->status.GetCode() != StatusCode::kConflicts) {
+              return active_flight->status;
+            }
+            continue;
+          }
+          active_flight = std::make_shared<HnswSingleflightEntry>();
+          shard.entries[flight_key] = active_flight;
+          is_leader = true;
+        }
+        if (!is_leader) {
+          continue;
+        }
+        struct FlightGuard {
+          HnswSingleflightShard& shard;
+          const std::string& key;
+          std::shared_ptr<HnswSingleflightEntry> entry;
+          ~FlightGuard() {
+            std::scoped_lock lock(shard.mu);
+            entry->in_flight = false;
+            auto it = shard.entries.find(key);
+            if (it != shard.entries.end() && it->second == entry) {
+              shard.entries.erase(it);
+            }
+            entry->cv.notify_all();
+          }
+        } guard{shard, flight_key, active_flight};
+
+        PersistedHnswAnchor anchor;
+        if (TryFindPersistedHnswAnchor(incarnation_state_.get(), &anchor) &&
+            LayoutGeneration() == anchor.initial_gen &&
+            !txn.HasCommitsAfterSnapshot() && !txn.HasAnyPageVersionChains()) {
+          const std::string sidecar_path =
+              HnswSidecarPath(anchor.db_prefix, first_pid_, entry->sc.name_);
+          StatusOr<std::shared_ptr<HnswIndex>> loaded = TryReadHnswSidecar(
+              sidecar_path, entry->dim, entry->params, anchor.expected_wal_lsn);
+          if (loaded.HasValue()) {
+            incarnation_state_->EnableVectorDeltaTracking();
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (LayoutGeneration() == anchor.initial_gen &&
+                !txn.HasCommitsAfterSnapshot() &&
+                !txn.HasAnyPageVersionChains()) {
+              graph = loaded.Value();
+              built_generation = anchor.initial_gen;
+              incarnation_state_->SetVectorIndexGraphRaw(entry->sc.name_, graph,
+                                                         anchor.initial_gen);
+              active_flight->graph = graph;
+              active_flight->built_generation = anchor.initial_gen;
+              break;
+            }
+          } else if (loaded.GetStatus().GetCode() ==
+                     StatusCode::kMemoryLimitExceeded) {
+            active_flight->status = loaded.GetStatus();
+            return loaded.GetStatus();
+          } else if (loaded.GetStatus() != Status::kNotExists &&
+                     loaded.GetStatus().GetCode() != StatusCode::kConflicts) {
+            LOG(WARN) << "VectorSearch: ignoring persisted HNSW sidecar "
+                      << sidecar_path << ": "
+                      << loaded.GetStatus().GetMessage();
+          }
+        }
+
+        uint64_t rebuild_generation = 0;
+        StatusOr<std::shared_ptr<const HnswIndex>> built_or =
+            build_local(&rebuild_generation);
+        if (!built_or.HasValue()) {
+          active_flight->status = built_or.GetStatus();
+          return built_or.GetStatus();
+        }
+        graph = built_or.MoveValue();
+        built_generation = rebuild_generation;
+        if (LayoutGeneration() == rebuild_generation &&
+            !txn.HasCommitsAfterSnapshot()) {
+          if (txn.HasAnyPageVersionChains()) {
+            txn.SweepCommittedVersionChains();
+          }
+          if (!txn.HasAnyPageVersionChains() &&
+              LayoutGeneration() == rebuild_generation &&
+              !txn.HasCommitsAfterSnapshot()) {
+            incarnation_state_->SetVectorIndexGraphRaw(entry->sc.name_, graph,
+                                                       rebuild_generation);
+          }
+        }
+        active_flight->graph = graph;
+        active_flight->built_generation = rebuild_generation;
+        rebuilt_now = true;
+        break;
       }
     }
-    rebuilt_now = true;
   }
 
   auto is_invisible_read_status = [&](const Status& st,
@@ -1822,10 +2331,6 @@ StatusOr<RowPosition> Table::UpdateWithoutSearch(Transaction& txn,
                                   changed_include_columns);
     });
   }
-  // Per-index page-id hints: shared by the delete and insert
-  // phases below so the second descent on the same tree reuses the leaf the
-  // first one landed on whenever the live routing agrees.
-  std::vector<page_id_t> idx_cursors(indexes_.size(), 0);
   // Pre-acquire the write intent BEFORE latching the target page (the same
   // protocol Table::Delete already follows): RowPage::Update's internal
   // AddWriteSet then short-circuits on the write-set entry, so a genuine
@@ -1854,8 +2359,7 @@ StatusOr<RowPosition> Table::UpdateWithoutSearch(Transaction& txn,
   // entries behind (old keys deleted / new keys partially inserted).
   const auto reinstate_old_keys = [&](size_t count, const RowPosition& at) {
     for (size_t j = 0; j < count; ++j) {
-      const Status status =
-          IndexInsert(txn, indexes_[j], original_row, at, &idx_cursors[j]);
+      const Status status = IndexInsert(txn, indexes_[j], original_row, at);
       LogCompensationFailure(txn, "update-rollback IndexInsert", status);
       if (status != Status::kSuccess) {
         txn.MarkFailed();
@@ -1864,8 +2368,7 @@ StatusOr<RowPosition> Table::UpdateWithoutSearch(Transaction& txn,
   };
   const auto undo_index_inserts = [&](size_t count) {
     for (size_t j = 0; j < count; ++j) {
-      const Status status =
-          IndexDelete(txn, indexes_[j], new_pos, row, &idx_cursors[j]);
+      const Status status = IndexDelete(txn, indexes_[j], new_pos, row);
       LogCompensationFailure(txn, "update-rollback IndexDelete", status);
       if (status != Status::kSuccess) {
         txn.MarkFailed();
@@ -1927,8 +2430,7 @@ StatusOr<RowPosition> Table::UpdateWithoutSearch(Transaction& txn,
     Status failure = Status::kSuccess;
     size_t deleted = 0;
     for (; deleted < indexes_.size(); ++deleted) {
-      failure = IndexDelete(txn, indexes_[deleted], pos, original_row,
-                            &idx_cursors[deleted]);
+      failure = IndexDelete(txn, indexes_[deleted], pos, original_row);
       if (failure != Status::kSuccess) {
         break;
       }
@@ -1943,8 +2445,7 @@ StatusOr<RowPosition> Table::UpdateWithoutSearch(Transaction& txn,
     }
     size_t inserted = 0;
     for (; inserted < indexes_.size(); ++inserted) {
-      failure = IndexInsert(txn, indexes_[inserted], row, new_pos,
-                            &idx_cursors[inserted]);
+      failure = IndexInsert(txn, indexes_[inserted], row, new_pos);
       if (failure != Status::kSuccess) {
         break;
       }
@@ -2139,8 +2640,7 @@ StatusOr<RowPosition> Table::UpdateWithoutSearch(Transaction& txn,
   Status failure = Status::kSuccess;
   size_t deleted = 0;
   for (; deleted < indexes_.size(); ++deleted) {
-    failure = IndexDelete(txn, indexes_[deleted], pos, original_row,
-                          &idx_cursors[deleted]);
+    failure = IndexDelete(txn, indexes_[deleted], pos, original_row);
     if (failure != Status::kSuccess) {
       break;
     }
@@ -2169,8 +2669,7 @@ StatusOr<RowPosition> Table::UpdateWithoutSearch(Transaction& txn,
   }
   size_t inserted = 0;
   for (; inserted < indexes_.size(); ++inserted) {
-    failure = IndexInsert(txn, indexes_[inserted], row, new_pos,
-                          &idx_cursors[inserted]);
+    failure = IndexInsert(txn, indexes_[inserted], row, new_pos);
     if (failure != Status::kSuccess) {
       break;
     }
@@ -2502,8 +3001,7 @@ StatusOr<std::optional<RowPosition>> Table::FindLatestUniqueConflict(
     {
       auto index_read_guard = txn.AcquireIndexReadGuard(idx.Root());
       BPlusTree bpt(idx.pid_);
-      page_id_t cursor = 0;
-      StatusOr<std::string> existing_value = bpt.Read(txn, key, &cursor);
+      StatusOr<std::string> existing_value = bpt.Read(txn, key);
       if (!existing_value.HasValue()) {
         if (existing_value.GetStatus() == Status::kNotExists) {
           return std::optional<RowPosition>{};
@@ -2571,8 +3069,7 @@ constexpr int kMaxIndexEscalations = 4;
 }  // namespace
 
 Status Table::IndexInsert(Transaction& txn, const Index& idx,
-                          const Row& new_row, const RowPosition& pos,
-                          page_id_t* hint_leaf) const {
+                          const Row& new_row, const RowPosition& pos) const {
   const bool drain_retry_disabled =
       (TransactionManager::ReservationBisectMode() == 5);
   for (int escalation = 0;; ++escalation) {
@@ -2596,8 +3093,7 @@ Status Table::IndexInsert(Transaction& txn, const Index& idx,
     }
     RowPosition wait_pos;
     auto index_write_guard = txn.AcquireIndexWriteGuard(idx.Root());
-    Status status =
-        IndexInsertGuarded(txn, idx, new_row, pos, hint_leaf, &wait_pos);
+    Status status = IndexInsertGuarded(txn, idx, new_row, pos, &wait_pos);
     index_write_guard.unlock();
     if (status == Status::kDuplicates && wait_pos.IsValid()) {
       const Status waited = txn.WaitForRowWriteIntent(wait_pos);
@@ -2633,7 +3129,6 @@ Status Table::IndexInsert(Transaction& txn, const Index& idx,
 
 Status Table::IndexInsertGuarded(Transaction& txn, const Index& idx,
                                  const Row& new_row, const RowPosition& pos,
-                                 page_id_t* hint_leaf,
                                  RowPosition* wait_pos) const {
   if (idx.IsSearch()) {
     return AddSearchPostings(txn, idx, new_row, pos);
@@ -2659,37 +3154,32 @@ Status Table::IndexInsertGuarded(Transaction& txn, const Index& idx,
     }
     include = Row(std::move(include_values));
   }
-  // A page_id hint serves the read-modify-write pair below (LSM root when
-  // present).
-  page_id_t cursor = 0;
-  if (hint_leaf != nullptr) {
-    cursor = *hint_leaf;
-  }
   // NULL-bearing keys use the multi-value list encoding even for a UNIQUE
   // index: SQL says NULL != NULL, so two rows with a NULL key must both be
   // insertable, while the single-value encoding would collide on the shared
   // NULL key image and reject the second row with kDuplicates.
-  if (idx.StoresSingleValue() && !KeyHasNull(idx, new_row)) {
+  const bool key_has_null = KeyHasNull(idx, new_row);
+  if (idx.StoresSingleValue() && !key_has_null) {
     // LSM index value is encoded pair<RowPosition, vector<Value>>.
     IndexValueType val;
     val.pos = pos;
     val.include = include;
     ASSIGN_OR_RETURN(std::string, encoded, TryEncode(val));
-    const Status ins = bpt.Insert(txn, key, encoded, &cursor);
+    const Status ins = bpt.Insert(txn, key, encoded);
     if (ins == Status::kDuplicates) {
-      StatusOr<std::string> existing_value = bpt.Read(txn, key, &cursor);
+      StatusOr<std::string> existing_value = bpt.Read(txn, key);
       if (!existing_value.HasValue()) {
         if (existing_value.GetStatus() != Status::kNotExists) {
           return existing_value.GetStatus();
         }
-        RETURN_IF_FAIL(bpt.Insert(txn, key, encoded, &cursor));
+        RETURN_IF_FAIL(bpt.Insert(txn, key, encoded));
       } else {
         std::string_view existing_data = existing_value.Value();
         ASSIGN_OR_RETURN(IndexValueType, existing,
                          Decode<IndexValueType>(existing_data));
         if (existing.pos == pos) {
           if (existing.include != include) {
-            RETURN_IF_FAIL(bpt.Update(txn, key, encoded, &cursor));
+            RETURN_IF_FAIL(bpt.Update(txn, key, encoded));
           }
         } else {
           if (txn.HasForeignWriteIntent(existing.pos)) {
@@ -2706,20 +3196,48 @@ Status Table::IndexInsertGuarded(Transaction& txn, const Index& idx,
           } else if (SameIndexKey(idx, conflicting.Value(), new_row)) {
             return Status::kDuplicates;
           }
-          RETURN_IF_FAIL(bpt.Update(txn, key, encoded, &cursor));
+          RETURN_IF_FAIL(bpt.Update(txn, key, encoded));
         }
+      }
+    } else {
+      RETURN_IF_FAIL(ins);
+    }
+  } else if (CompositeNonUniqueIndexWritesEnabled() &&
+             !idx.RetainsDeletedEntries()) {
+    // Composite SQL key `(memcomparable_key || 0xFE || BE64(page_id) ||
+    // BE16(slot))` eliminates O(K^2) value-list RMW on duplicate and NULL keys.
+    const std::string comp_key = LsmIndex::EncodeSqlCompositeKey(key, pos);
+    if (comp_key.size() > kMaxIndexKeyBytes) {
+      return StatusError(StatusCode::kTooBigData,
+                         "index key exceeds maximum size");
+    }
+    std::string encoded_include;
+    if (!idx.sc_.include_.empty()) {
+      ASSIGN_OR_RETURN(std::string, encoded, TryEncode(include));
+      encoded_include = std::move(encoded);
+    }
+    const Status ins = bpt.Insert(txn, comp_key, encoded_include);
+    if (ins == Status::kDuplicates) {
+      StatusOr<std::string> existing_value = bpt.Read(txn, comp_key);
+      if (!existing_value.HasValue()) {
+        if (existing_value.GetStatus() != Status::kNotExists) {
+          return existing_value.GetStatus();
+        }
+        RETURN_IF_FAIL(bpt.Insert(txn, comp_key, encoded_include));
+      } else if (existing_value.Value() != encoded_include) {
+        RETURN_IF_FAIL(bpt.Update(txn, comp_key, encoded_include));
       }
     } else {
       RETURN_IF_FAIL(ins);
     }
   } else {
     // LSM index value is encoded vector<pair<RowPosition, vector<Value>>>.
-    StatusOr<std::string> existing_value = bpt.Read(txn, key, &cursor);
+    StatusOr<std::string> existing_value = bpt.Read(txn, key);
     if (existing_value.HasValue()) {
       std::string_view existing_data = existing_value.Value();
       ASSIGN_OR_RETURN(std::vector<IndexValueType>, rps,
                        Decode<std::vector<IndexValueType>>(existing_data));
-      if (idx.IsUnique() && !KeyHasNull(idx, new_row)) {
+      if (idx.IsUnique() && !key_has_null) {
         for (IndexValueType& value : rps) {
           if (value.pos == pos) {
             // An UPDATE whose key did not change needs no second entry. The
@@ -2728,10 +3246,7 @@ Status Table::IndexInsertGuarded(Transaction& txn, const Index& idx,
             if (value.include != include) {
               value.include = include;
               ASSIGN_OR_RETURN(std::string, encoded, TryEncode(rps));
-              RETURN_IF_FAIL(bpt.Update(txn, key, encoded, &cursor));
-            }
-            if (hint_leaf != nullptr) {
-              *hint_leaf = cursor;
+              RETURN_IF_FAIL(bpt.Update(txn, key, encoded));
             }
             return Status::kSuccess;
           }
@@ -2757,19 +3272,16 @@ Status Table::IndexInsertGuarded(Transaction& txn, const Index& idx,
       }
       rps.push_back({pos, include});
       ASSIGN_OR_RETURN(std::string, encoded, TryEncode(rps));
-      RETURN_IF_FAIL(bpt.Update(txn, key, encoded, &cursor));
+      RETURN_IF_FAIL(bpt.Update(txn, key, encoded));
     } else if (existing_value.GetStatus() == Status::kNotExists) {
       std::vector<IndexValueType> rps{{pos, include}};
       ASSIGN_OR_RETURN(std::string, encoded, TryEncode(rps));
-      RETURN_IF_FAIL(bpt.Insert(txn, key, encoded, &cursor));
+      RETURN_IF_FAIL(bpt.Insert(txn, key, encoded));
     } else {
       // A failed read (kIOError/kCorrupt/...) is not "key absent": treating
       // it as such would insert a duplicate/orphan entry and report success.
       return existing_value.GetStatus();
     }
-  }
-  if (hint_leaf != nullptr) {
-    *hint_leaf = cursor;
   }
   return Status::kSuccess;
 }
@@ -2781,8 +3293,7 @@ Status Table::IndexDelete(Transaction& txn, const Index& idx,
 }
 
 Status Table::IndexDelete(Transaction& txn, const Index& idx,
-                          const RowPosition& pos, const Row& original_row,
-                          page_id_t* hint_leaf) {
+                          const RowPosition& pos, const Row& original_row) {
   // IndexDelete carries no unique-check: unlike IndexInsert there is no
   // read-modify-write pair that needs the gate for correctness -- the gate
   // here only serializes structure-boundary ops against index readers.
@@ -2801,7 +3312,7 @@ Status Table::IndexDelete(Transaction& txn, const Index& idx,
       }
     }
     auto index_write_guard = txn.AcquireIndexWriteGuard(idx.Root());
-    Status status = IndexDeleteGuarded(txn, idx, pos, original_row, hint_leaf);
+    Status status = IndexDeleteGuarded(txn, idx, pos, original_row);
     index_write_guard.unlock();
     const bool drain_exhausted = txn.ConsumeIndexReservationDrainExhausted();
     if (status == Status::kSuccess || drain_retry_disabled ||
@@ -2819,18 +3330,13 @@ Status Table::IndexDelete(Transaction& txn, const Index& idx,
 
 Status Table::IndexDeleteGuarded(Transaction& txn, const Index& idx,
                                  const RowPosition& pos,
-                                 const Row& original_row,
-                                 page_id_t* hint_leaf) {
+                                 const Row& original_row) {
   BPlusTree bpt(idx.pid_);
   const std::string key = idx.GenerateKey(original_row);
-  page_id_t cursor = 0;
   if (idx.RetainsDeletedEntries()) {
     // Keep the key -> RowPosition edge.  RowPage MVCC decides whether the
     // pointed version is visible, which makes the same index usable by both
     // a pre-delete reader and a post-delete reader without a table scan.
-    if (hint_leaf != nullptr) {
-      *hint_leaf = cursor;
-    }
     return Status::kSuccess;
   }
   txn.MarkIndexKeysChanged(idx.Root(), key);
@@ -2840,12 +3346,21 @@ Status Table::IndexDeleteGuarded(Transaction& txn, const Index& idx,
   if (idx.StoresSingleValue() && !KeyHasNull(idx, original_row)) {
     RETURN_IF_FAIL(bpt.Delete(txn, key));
   } else {
-    StatusOr<std::string> existing_data = bpt.Read(txn, key, &cursor);
+    if (CompositeNonUniqueIndexWritesEnabled()) {
+      const std::string comp_key = LsmIndex::EncodeSqlCompositeKey(key, pos);
+      const Status comp_del = bpt.Delete(txn, comp_key);
+      if (comp_del == Status::kSuccess) {
+        return Status::kSuccess;
+      }
+      if (comp_del != Status::kNotExists) {
+        return comp_del;
+      }
+      // Fall through to legacy blob deletion for rows written before
+      // composite mode or rebuilt by Database::CompactTableImpl.
+    }
+    StatusOr<std::string> existing_data = bpt.Read(txn, key);
     if (!existing_data.HasValue()) {
       if (existing_data.GetStatus() == Status::kNotExists) {
-        if (hint_leaf != nullptr) {
-          *hint_leaf = cursor;
-        }
         return Status::kSuccess;
       }
       return existing_data.GetStatus();
@@ -2859,11 +3374,8 @@ Status Table::IndexDeleteGuarded(Transaction& txn, const Index& idx,
       RETURN_IF_FAIL(bpt.Delete(txn, key));
     } else {
       ASSIGN_OR_RETURN(std::string, encoded, TryEncode(values));
-      RETURN_IF_FAIL(bpt.Update(txn, key, encoded, &cursor));
+      RETURN_IF_FAIL(bpt.Update(txn, key, encoded));
     }
-  }
-  if (hint_leaf != nullptr) {
-    *hint_leaf = cursor;
   }
   return Status::kSuccess;
 }

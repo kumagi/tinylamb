@@ -22,6 +22,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
@@ -30,8 +31,73 @@
 #include <unordered_map>
 #include <vector>
 
+#include "common/hash.hpp"
+
 namespace tinylamb {
 namespace {
+
+constexpr std::array<uint64_t, 8> kRowSeeds = {
+    0x9e3779b97f4a7c15ULL, 0xbf58476d1ce4e5b9ULL, 0x94d049bb133111ebULL,
+    0xd6e8feb86659fd93ULL, 0xa0761d6478bd642fULL, 0xe7037ed1a0b428dbULL,
+    0x8ebc6af09c88c6e3ULL, 0x589965cc75374cc3ULL,
+};
+
+size_t CeilPow2(size_t v) noexcept {
+  if (v <= 1) {
+    return 1;
+  }
+  size_t p = 1;
+  while (p < v) {
+    p <<= 1;
+  }
+  return p;
+}
+
+// Standard Count-Min Sketch (baseline for apples-to-apples comparison at equal
+// memory budget).
+class CountMinSketch {
+ public:
+  CountMinSketch(size_t width_pow2, size_t depth = 4)
+      : width_(CeilPow2(std::max<size_t>(width_pow2, 16))),
+        mask_(width_ - 1),
+        depth_(std::clamp<size_t>(depth, 1, kRowSeeds.size())),
+        counters_(width_ * depth_, 0) {}
+
+  void Update(uint64_t key, uint64_t delta = 1) noexcept {
+    if (delta == 0) {
+      return;
+    }
+    for (size_t r = 0; r < depth_; ++r) {
+      const size_t col =
+          static_cast<size_t>(MixHash(key, kRowSeeds[r])) & mask_;
+      counters_[(r * width_) + col] += delta;
+    }
+  }
+
+  [[nodiscard]] uint64_t Estimate(uint64_t key) const noexcept {
+    uint64_t best = std::numeric_limits<uint64_t>::max();
+    for (size_t r = 0; r < depth_; ++r) {
+      const size_t col =
+          static_cast<size_t>(MixHash(key, kRowSeeds[r])) & mask_;
+      best = std::min(counters_[(r * width_) + col], best);
+    }
+    return best;
+  }
+
+  [[nodiscard]] size_t MemoryBytes() const noexcept {
+    return counters_.size() * sizeof(uint64_t);
+  }
+
+ private:
+  static uint64_t MixHash(uint64_t key, uint64_t seed) noexcept {
+    return SplitMix64Finalizer(key ^ seed);
+  }
+
+  size_t width_{0};
+  size_t mask_{0};
+  size_t depth_{4};
+  std::vector<uint64_t> counters_;
+};
 
 uint64_t ScrambleKey(uint64_t rank) {
   uint64_t x = (rank + 1) * 0x9e3779b97f4a7c15ULL;
@@ -138,9 +204,9 @@ TEST(SublimeSketchTest, MicrobenchmarkZipfianAccuracyAndThroughput) {
   constexpr std::array alphas = {1.1, 1.3, 1.5};
 
   for (double alpha : alphas) {
-    auto stream = GenerateZipfianStream(kNumEvents, kNumDistinct, alpha,
-                                        0x12345678ULL +
-                                            static_cast<uint64_t>(alpha * 100));
+    auto stream = GenerateZipfianStream(
+        kNumEvents, kNumDistinct, alpha,
+        0x12345678ULL + static_cast<uint64_t>(alpha * 100));
 
     std::unordered_map<uint64_t, uint64_t> truth;
     truth.reserve(kNumDistinct);
@@ -212,9 +278,8 @@ TEST(SublimeSketchTest, MicrobenchmarkZipfianAccuracyAndThroughput) {
         std::chrono::duration<double, std::milli>(q2 - q1).count();
 
     auto compute_stats = [](std::vector<uint64_t>& errs) {
-      double mean =
-          std::accumulate(errs.begin(), errs.end(), 0.0) /
-          static_cast<double>(errs.size());
+      double mean = std::accumulate(errs.begin(), errs.end(), 0.0) /
+                    static_cast<double>(errs.size());
       std::sort(errs.begin(), errs.end());
       uint64_t p99 = errs[(errs.size() * 99) / 100];
       uint64_t max_e = errs.back();
@@ -250,6 +315,70 @@ TEST(SublimeSketchTest, MicrobenchmarkZipfianAccuracyAndThroughput) {
     EXPECT_LT(sub_mae * 2.0, cms_mae);
     EXPECT_LT(sub_p99, cms_p99);
   }
+}
+
+TEST(SublimeSketchTest, TailOverflowIsBoundedAndNeverUnderestimates) {
+  SublimeSketch default_sketch;
+  EXPECT_EQ(default_sketch.MaxOverflowEntries(), 512U);
+  SublimeSketch tiny_sketch(
+      SublimeSketch::Options{.memory_budget_bytes = 1024});
+  EXPECT_EQ(tiny_sketch.MaxOverflowEntries(), 64U);
+
+  SublimeSketch::Options opts;
+  opts.memory_budget_bytes = 1024;
+  opts.heavy_fraction = 0.25;
+  opts.tail_depth = 4;
+  opts.max_overflow_entries = 8;
+  SublimeSketch sketch(opts);
+  const size_t base_bytes = sketch.MemoryBytes();
+  // Each overflow unordered_map entry carries key+value+next-node pointer plus
+  // amortized bucket slots bounded cleanly below 64B + initial bucket slack.
+  const size_t max_bytes =
+      base_bytes + (opts.max_overflow_entries * 64U) + 256U;
+  constexpr uint64_t kDelta = 70000;
+  constexpr uint64_t kExtra = 500;
+  constexpr uint64_t kNumKeys = 500;
+
+  std::unordered_map<uint64_t, uint64_t> truth;
+  truth.reserve(kNumKeys);
+  bool saw_overflow = false;
+  for (uint64_t k = 1; k <= kNumKeys; ++k) {
+    const size_t before = sketch.MemoryBytes();
+    sketch.Update(k, kDelta);
+    truth[k] = kDelta;
+    if (!saw_overflow && sketch.MemoryBytes() > before) {
+      saw_overflow = true;
+      EXPECT_EQ(sketch.Estimate(k), kDelta);
+      sketch.Update(k, kExtra);
+      truth[k] += kExtra;
+      EXPECT_EQ(sketch.Estimate(k), kDelta + kExtra);
+    }
+    ASSERT_LE(sketch.MemoryBytes(), max_bytes);
+  }
+
+  ASSERT_TRUE(saw_overflow);
+  EXPECT_GT(sketch.MemoryBytes(), base_bytes);
+  EXPECT_LE(sketch.MemoryBytes(), max_bytes);
+  for (const auto& [k, actual] : truth) {
+    ASSERT_GE(sketch.Estimate(k), actual) << "Underestimated key=" << k;
+  }
+
+  sketch.Clear();
+  EXPECT_EQ(sketch.MemoryBytes(), base_bytes);
+  for (const auto& [k, unused] : truth) {
+    (void)unused;
+    ASSERT_EQ(sketch.Estimate(k), 0U) << "Non-zero after Clear for key=" << k;
+  }
+}
+
+TEST(SublimeSketchTest, HugeBudgetFloorPow2DoesNotOverflow) {
+  // Verify options whose raw heavy budget exceeds 2^63 still size cleanly
+  // without UB in FloorPow2 when clamped by heavy_budget / sizeof(HeavySet).
+  SublimeSketch::Options opts;
+  opts.memory_budget_bytes = size_t{1} << 20;
+  opts.heavy_fraction = 0.5;
+  SublimeSketch sketch(opts);
+  EXPECT_LE(sketch.MemoryBytes(), size_t{1} << 20);
 }
 
 }  // namespace

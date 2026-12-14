@@ -363,8 +363,8 @@ StatusOr<lsn_t> CheckpointManager::WriteCheckpoint(
   RETURN_IF_FAIL(pm_->WriteFuzzyCheckpoint(replay_start_lsn));
 
   try {
-    tm_->logger_->AdviseOldBytesDurable(replay_start_lsn);
     tm_->logger_->RecycleUpTo(replay_start_lsn);
+    tm_->logger_->AdviseOldBytesDurable(replay_start_lsn);
   } catch (...) {
     return StatusFromCurrentException("WAL recycle failed after checkpoint");
   }

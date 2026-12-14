@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/hash.hpp"
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
 
@@ -297,6 +298,18 @@ class TableIncarnation {
   }
   void LatchRowRewrite() noexcept {
     rows_rewritten_in_place_.store(true, std::memory_order_release);
+  }
+
+  // Remembers whether MaybeAttachBackingTlcs() already checked disk for a
+  // persisted TLCS store under the current layout generation.
+  [[nodiscard]] bool TlcsProbed() const noexcept {
+    return tlcs_probed_.load(std::memory_order_acquire);
+  }
+  void MarkTlcsProbed() noexcept {
+    tlcs_probed_.store(true, std::memory_order_release);
+  }
+  void ClearTlcsProbed() noexcept {
+    tlcs_probed_.store(false, std::memory_order_release);
   }
 
   [[nodiscard]] std::shared_ptr<const void> GetLSTableStoreRaw() const {
@@ -917,7 +930,7 @@ class TableIncarnation {
       const uint64_t now = static_cast<uint64_t>(
           std::chrono::system_clock::now().time_since_epoch().count());
       const auto pid = static_cast<uint64_t>(platform::GetPid());
-      uint64_t mixed = (now ^ (pid * 0x9E3779B97F4A7C15ULL)) << 32;
+      uint64_t mixed = (now ^ SplitMix64(pid)) << 32;
       if (mixed == 0) {
         mixed = kLayoutGenerationStride;
       }
@@ -934,6 +947,7 @@ class TableIncarnation {
   std::unordered_map<txn_id_t, size_t> owner_leases_;
   std::atomic<uint64_t> layout_generation_{NextLayoutGenerationSeed()};
   std::atomic<bool> rows_rewritten_in_place_{false};
+  std::atomic<bool> tlcs_probed_{false};
   std::shared_ptr<ColumnarCacheState> columnar_cache_{
       std::make_shared<ColumnarCacheState>()};
   ScopedReclaimHook reclaim_hook_;

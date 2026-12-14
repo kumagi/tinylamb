@@ -281,72 +281,6 @@ TEST(PaxStorageFuzzerTest, ChunkFooterSeeds) {
   }
 }
 
-// P340: when the kPostings fold failed to parse, control fell into the
-// generic per-row loop, which cannot decode the self-length-less Rice
-// stream under the region_end == nullptr convention -- every row degraded
-// to 0 and the corrupt region answered a plausible `0 OP lit` count.  The
-// fold must now surface kCorrupt, and a valid region must still answer the
-// exact row-mirror count.
-TEST(PaxStorageFuzzerTest, PostingsCountFoldRejectsUndecodableParam) {
-  const Schema sc = MakeStorageSchema();
-  PaxChunk chunk;
-  bool encoded = false;
-  for (uint8_t shape : {0, 2, 4, 6}) {
-    ScopedForceScheme force("POSTINGS");
-    auto built =
-        PaxChunk::BuildFromSortedRun(MakeRun(MakeStorageRows(shape), sc), sc);
-    ASSERT_TRUE(built.HasValue());
-    chunk = built.MoveValue();
-    const auto& enc = chunk.GetFooter().encodings;
-    if (enc.size() > 4 &&
-        enc[4] == static_cast<uint8_t>(PaxChunk::Scheme::kPostings)) {
-      encoded = true;
-      break;
-    }
-  }
-  ASSERT_TRUE(encoded);
-
-  size_t footer_off = 0;
-  size_t footer_size = 0;
-  ASSERT_TRUE(WireLayout(chunk.Data(), &footer_off, &footer_size));
-  const PaxChunk::Footer& f = chunk.GetFooter();
-  ASSERT_GT(f.column_offsets.size(), 5U);
-  ASSERT_FALSE(f.row_counts.empty());
-  const std::vector<char>& b = chunk.Data();
-  const size_t data_end = b.size() - footer_size - 4;
-  const size_t off = f.column_offsets[4];
-  const size_t succ = f.column_offsets[5];
-  ASSERT_GT(succ, off);
-  ASSERT_LE(succ, data_end);
-  const auto n = static_cast<uint32_t>(f.row_counts[0]);
-  const auto param = static_cast<uint32_t>((static_cast<uint8_t>(b[off]) << 8) |
-                                           static_cast<uint8_t>(b[off + 1]));
-
-  const auto good = PaxChunk::ByteSliceNullAwareCount(
-      b.data() + off, PaxChunk::Scheme::kPostings, param, n, nullptr,
-      PaxChunk::CompareOp::kEq, /*lit=*/2);
-  ASSERT_TRUE(good.HasValue());
-  uint32_t mirror = 0;
-  for (uint32_t i = 0; i < n; ++i) {
-    const auto row = chunk.ReadRow(i, sc);
-    ASSERT_TRUE(row.HasValue());
-    const Value& v = row.Value()[4];
-    if (!v.IsNull() && v.value.int_value == 2) {
-      ++mirror;
-    }
-  }
-  EXPECT_EQ(good.Value(), mirror);
-
-  // param != header d: PostingsRegionCountSum's parse declines; the old
-  // fallback would have answered the (plausible but wrong) all-rows-zero
-  // count instead of reporting corruption.
-  const auto bad = PaxChunk::ByteSliceNullAwareCount(
-      b.data() + off, PaxChunk::Scheme::kPostings, param + 1, n, nullptr,
-      PaxChunk::CompareOp::kEq, /*lit=*/2);
-  ASSERT_FALSE(bad.HasValue());
-  EXPECT_EQ(bad.GetStatus().GetCode(), StatusCode::kCorrupt);
-}
-
 TEST(PaxStorageFuzzerTest, ForceSchemeRestoresPreviousValue) {
   ScopedForceScheme outer("ORIGINAL");
   {
@@ -358,35 +292,13 @@ TEST(PaxStorageFuzzerTest, ForceSchemeRestoresPreviousValue) {
                "ORIGINAL");
 }
 
-TEST(PaxStorageFuzzerTest, ForcedDoubleCasesReachTheRequestedEncoding) {
-  const Schema schema = MakeStorageSchema();
-  auto check = [&schema](const auto& cases) {
-    for (const auto& item : cases) {
-      if (item.expected != PaxChunk::Scheme::kSfor &&
-          item.expected != PaxChunk::Scheme::kExpFor) {
-        continue;
-      }
-      ASSERT_EQ(schema.GetColumn(item.col).Type(), ValueType::kDouble);
-      bool reached = false;
-      for (size_t i = 0; i < item.nshapes; ++i) {
-        ScopedForceScheme force(item.name);
-        auto chunk = PaxChunk::BuildFromSortedRun(
-            MakeRun(MakeStorageRowsForScheme(item.shapes[i], item.expected),
-                    schema),
-            schema);
-        ASSERT_TRUE(chunk.HasValue());
-        const auto& encodings = chunk.Value().GetFooter().encodings;
-        if (item.col < encodings.size() &&
-            encodings[item.col] == static_cast<uint8_t>(item.expected)) {
-          reached = true;
-          break;
-        }
-      }
-      EXPECT_TRUE(reached) << item.name;
-    }
-  };
-  check(kSchemeCases);
-  check(kStrCases);
+TEST(PaxStorageFuzzerTest, MalformedArithRegionCountFoldReturnsCorrupt) {
+  const std::array<char, 8> truncated{};
+  const auto bad = PaxChunk::ByteSliceNullAwareCount(
+      truncated.data(), PaxChunk::Scheme::kArith, 0, 8, nullptr,
+      PaxChunk::CompareOp::kEq, /*lit=*/2, truncated.data() + truncated.size());
+  ASSERT_FALSE(bad.HasValue());
+  EXPECT_EQ(bad.GetStatus().GetCode(), StatusCode::kCorrupt);
 }
 
 TEST(PaxStorageFuzzerTest, RegionSchemeSeeds) {

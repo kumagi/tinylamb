@@ -37,9 +37,11 @@
 #include "common/encoder.hpp"
 #include "common/log_message.hpp"
 #include "gtest/gtest.h"
+#include "type/collation.hpp"
 #include "type/date.hpp"
 #include "type/function.hpp"
 #include "type/interval.hpp"
+#include "type/numeric.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/type.hpp"
@@ -288,10 +290,9 @@ TEST(ValueTest, CollationSetterRejectsUnknownTags) {
   EXPECT_FALSE(value.SetCollation(255));
   EXPECT_EQ(value.Collation(), 2);
   EXPECT_EQ(value.WithCollation(255).Collation(), 2);
-  // Tag 3 is the UINT64 marker, not a collation. The generic tag setter can
-  // restore it, but a VARCHAR payload must not read as an unsigned integer.
-  EXPECT_TRUE(value.SetCollation(3));
-  EXPECT_EQ(value.Collation(), 3);
+  // Tag 3 is the UINT64 marker and is rejected for non-INT64 values.
+  EXPECT_FALSE(value.SetCollation(3));
+  EXPECT_EQ(value.Collation(), 2);
   EXPECT_FALSE(value.IsUnsigned());
   EXPECT_TRUE(value.SetCollation(4));
   EXPECT_EQ(value.Collation(), 4);
@@ -301,8 +302,32 @@ TEST(ValueTest, CollationSetterRejectsUnknownTags) {
   EXPECT_FALSE(value.IsVector());
   EXPECT_TRUE(value.IsJson());
   EXPECT_FALSE(value.IsUnsigned());
-  // NULL never takes a tag: WithCollation leaves it untouched, and even a
-  // direct SetCollation(3) cannot make NULL masquerade as UINT64.
+
+  Value int_val(int64_t{7});
+  EXPECT_FALSE(int_val.SetCollation(1));
+  EXPECT_FALSE(int_val.SetCollation(2));
+  EXPECT_FALSE(int_val.SetCollation(5));
+  EXPECT_TRUE(int_val.SetCollation(3));
+  EXPECT_TRUE(int_val.IsUnsigned());
+  EXPECT_TRUE(int_val.SetCollation(4));
+  EXPECT_TRUE(int_val.SetCollation(0));
+
+  Value bytes_val = Value::Bytes("abc");
+  EXPECT_FALSE(bytes_val.SetCollation(2));
+  EXPECT_FALSE(bytes_val.SetCollation(3));
+  EXPECT_FALSE(bytes_val.SetCollation(4));
+  EXPECT_TRUE(bytes_val.SetCollation(5));
+  EXPECT_TRUE(bytes_val.IsVector());
+
+  Value dbl_val(1.5);
+  EXPECT_FALSE(dbl_val.SetCollation(2));
+  EXPECT_FALSE(dbl_val.SetCollation(3));
+
+  Value num_val = Value::Numeric(Numeric128::FromInt64(1));
+  EXPECT_FALSE(num_val.SetCollation(2));
+  EXPECT_FALSE(num_val.SetCollation(3));
+
+  // NULL preserves round-trip tags without activating non-NULL predicates.
   Value null_value;
   EXPECT_TRUE(null_value.WithCollation(3).IsNull());
   EXPECT_EQ(null_value.WithCollation(3).Collation(), 0);
@@ -1566,6 +1591,15 @@ TEST(ValueTest, GreaterThan_WithArrays_ComparesElementsCorrectly) {
 // uses the canonical (collation / ENUM rank) order -- std::sort and ORDER BY
 // would then disagree on the exact same pair of values.
 TEST(ValueTest, OperatorLessAgreesWithTryLessForVarchar) {
+  constexpr std::array<std::pair<std::string_view, int>, 5> kTestEnums{{
+      {"TESTENUMNEGATIVE", 0},
+      {"TESTENUM0", 1},
+      {"TESTENUM1", 2},
+      {"TESTENUM2", 3},
+      {"TESTENUM2147483647", 4},
+  }};
+  const ScopedComplianceEnumRanks enum_scope(kTestEnums);
+
   const Value negative("TESTENUMNEGATIVE");
   const Value zero("TESTENUM0");
   const Value ci_a = Value("a").WithCollation(2);  // und:ci
@@ -2808,6 +2842,8 @@ TEST(ValueTest, InlinePlainVarcharOperatorLessMatchesTryLess) {
       "TESTENUM2147483647",
   };
 
+  // Production default: plain byte order without synthetic ENUM ranking.
+  EXPECT_LT(Value("TESTENUM0"), Value("TESTENUMNEGATIVE"));
   for (const auto& a : samples) {
     for (const auto& b : samples) {
       const Value va(std::string{a});
@@ -2817,6 +2853,75 @@ TEST(ValueTest, InlinePlainVarcharOperatorLessMatchesTryLess) {
       EXPECT_EQ(va < vb, expected.Value()) << a << " vs " << b;
     }
   }
+
+  constexpr std::array<std::pair<std::string_view, int>, 5> kTestEnums{{
+      {"TESTENUMNEGATIVE", 0},
+      {"TESTENUM0", 1},
+      {"TESTENUM1", 2},
+      {"TESTENUM2", 3},
+      {"TESTENUM2147483647", 4},
+  }};
+  const ScopedComplianceEnumRanks enum_scope(kTestEnums);
+
+  for (const auto& a : samples) {
+    for (const auto& b : samples) {
+      const Value va(std::string{a});
+      const Value vb(std::string{b});
+      const auto expected = va.TryLess(vb);
+      ASSERT_TRUE(expected.HasValue());
+      EXPECT_EQ(va < vb, expected.Value()) << a << " vs " << b;
+    }
+  }
+}
+
+TEST(ValueTest, ScalarSettersReleaseOwnedPayload) {
+  const auto make_samples = []() -> std::vector<Value> {
+    return {
+        Value(std::string(256, 's')),
+        Value::Bytes(std::string(256, 'b')),
+        Value::Array({Value(std::string(64, 'a'))}, "STRING"),
+        Value::Struct({{"k", Value(std::string(64, 't'))}}),
+    };
+  };
+  const Numeric128 num = Numeric128::FromInt64(9);
+
+  std::vector<Value> samples = make_samples();
+  for (Value& v : samples) {
+    ASSERT_GT(v.owned_data.RetainedHeapBytes(), 0U);
+    v.SetNull();
+    EXPECT_TRUE(v.IsNull());
+    EXPECT_EQ(v.owned_data.RetainedHeapBytes(), 0U);
+  }
+  samples = make_samples();
+  for (Value& v : samples) {
+    ASSERT_GT(v.owned_data.RetainedHeapBytes(), 0U);
+    v.SetInt64(42);
+    EXPECT_EQ(v.type, ValueType::kInt64);
+    EXPECT_EQ(v.AsInt64(), 42);
+    EXPECT_EQ(v.owned_data.RetainedHeapBytes(), 0U);
+  }
+  samples = make_samples();
+  for (Value& v : samples) {
+    ASSERT_GT(v.owned_data.RetainedHeapBytes(), 0U);
+    v.SetDouble(3.5);
+    EXPECT_EQ(v.type, ValueType::kDouble);
+    EXPECT_DOUBLE_EQ(v.AsDouble(), 3.5);
+    EXPECT_EQ(v.owned_data.RetainedHeapBytes(), 0U);
+  }
+  samples = make_samples();
+  for (Value& v : samples) {
+    ASSERT_GT(v.owned_data.RetainedHeapBytes(), 0U);
+    v.SetNumeric(num);
+    EXPECT_EQ(v.type, ValueType::kNumeric);
+    EXPECT_EQ(v.AsNumeric(), num);
+    EXPECT_EQ(v.owned_data.RetainedHeapBytes(), 0U);
+  }
+
+  const Value original(std::string(256, 'z'));
+  Value copy = original;
+  copy.SetInt64(7);
+  EXPECT_EQ(copy.owned_data.RetainedHeapBytes(), 0U);
+  EXPECT_EQ(original.AsStringView(), std::string(256, 'z'));
 }
 
 }  // namespace tinylamb

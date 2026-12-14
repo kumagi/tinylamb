@@ -298,6 +298,7 @@ struct TaskBatch {
   QueryParallelismBudget budget{query_parallelism_budget};
   OocQueryScope* ooc_scope{OocQueryScope::CurrentScope()};
   int64_t statement_deadline_ns{ThreadStatementDeadlineNs()};
+  const std::atomic<bool>* statement_cancel_flag{ThreadStatementCancelFlag()};
   // One sched_getaffinity snapshot per submission (P67): helper threads
   // inherit the submitter's affinity; the per-batch check in Work() is the
   // fixed-size memcmp contract from common/platform/cpu_affinity.hpp.
@@ -479,30 +480,45 @@ class TaskScheduler {
     const size_t total = worker_count_.load(std::memory_order_acquire);
     assert(total >= helpers);
 
-    // Select `helpers` distinct target workers, preferring currently idle ones
-    // so concurrent queries spread cleanly across available threads.
+    // Select `helpers` distinct target workers. When no other batch is in
+    // flight, keep the lowest-indexed workers (`0..helpers-1`) warm so small
+    // batches avoid waking cold threads across the full pool (reducing wakeup
+    // latency, cross-thread frees, and TLB shootdowns). When batches run
+    // concurrently, advance `dispatch_cursor_` by `helpers` and prefer idle,
+    // unqueued workers so concurrent queries spread cleanly across threads.
+    const bool solo =
+        in_flight_batches_.fetch_add(1, std::memory_order_acq_rel) == 0;
     std::array<uint16_t, kHardMaxPoolWorkers> targets{};
     size_t selected = 0;
-    const size_t start =
-        dispatch_cursor_.fetch_add(1, std::memory_order_relaxed) % total;
-    if (helpers == total) {
-      for (size_t i = 0; i < total; ++i) {
-        targets[selected++] = static_cast<uint16_t>((start + i) % total);
+    if (solo) {
+      for (size_t i = 0; i < helpers; ++i) {
+        targets[selected++] = static_cast<uint16_t>(i);
       }
     } else {
-      std::bitset<kHardMaxPoolWorkers> chosen;
-      for (size_t i = 0; i < total && selected < helpers; ++i) {
-        const size_t idx = (start + i) % total;
-        if (!workers_[idx]->busy.load(std::memory_order_relaxed)) {
-          chosen.set(idx);
-          targets[selected++] = static_cast<uint16_t>(idx);
+      const size_t start =
+          (dispatch_cursor_.fetch_add(helpers, std::memory_order_relaxed) +
+           helpers) %
+          total;
+      if (helpers == total) {
+        for (size_t i = 0; i < total; ++i) {
+          targets[selected++] = static_cast<uint16_t>((start + i) % total);
         }
-      }
-      for (size_t i = 0; i < total && selected < helpers; ++i) {
-        const size_t idx = (start + i) % total;
-        if (!chosen.test(idx)) {
-          chosen.set(idx);
-          targets[selected++] = static_cast<uint16_t>(idx);
+      } else {
+        std::bitset<kHardMaxPoolWorkers> chosen;
+        for (size_t i = 0; i < total && selected < helpers; ++i) {
+          const size_t idx = (start + i) % total;
+          if (!workers_[idx]->busy.load(std::memory_order_relaxed) &&
+              workers_[idx]->queued_hint.load(std::memory_order_relaxed) == 0) {
+            chosen.set(idx);
+            targets[selected++] = static_cast<uint16_t>(idx);
+          }
+        }
+        for (size_t i = 0; i < total && selected < helpers; ++i) {
+          const size_t idx = (start + i) % total;
+          if (!chosen.test(idx)) {
+            chosen.set(idx);
+            targets[selected++] = static_cast<uint16_t>(idx);
+          }
         }
       }
     }
@@ -529,6 +545,7 @@ class TaskScheduler {
       }
     } catch (...) {
       if (pushed == 0) {
+        FinishBatch();
         return false;
       }
       // At least one token was already published to a worker, so we MUST stay
@@ -537,6 +554,10 @@ class TaskScheduler {
       batch->unpushed_tokens = helpers - pushed;
     }
     return true;
+  }
+
+  void FinishBatch() noexcept {
+    in_flight_batches_.fetch_sub(1, std::memory_order_acq_rel);
   }
 
   // Reclaims any tokens for `batch` that are still sitting unpopped in their
@@ -667,7 +688,8 @@ class TaskScheduler {
       ScopedQueryParallelismBudget budget_scope(
           budget.outstanding, budget.cpu_slots, budget.snapshot_reads);
       InheritedOocQueryScope ooc_scope(batch->ooc_scope);
-      ScopedStatementDeadline deadline_scope(batch->statement_deadline_ns);
+      ScopedStatementDeadline deadline_scope(batch->statement_deadline_ns,
+                                             batch->statement_cancel_flag);
       do {
         const Status task_error = Invoke(batch->task, index);
         if (error.ok() && !task_error.ok()) {
@@ -763,6 +785,7 @@ class TaskScheduler {
   std::array<std::unique_ptr<Worker>, kHardMaxPoolWorkers> workers_{};
   alignas(64) std::atomic<size_t> worker_count_{0};
   alignas(64) std::atomic<size_t> dispatch_cursor_{0};
+  alignas(64) std::atomic<size_t> in_flight_batches_{0};
   alignas(64) std::atomic<size_t> global_queued_tokens_{0};
   alignas(64) std::atomic<bool> stopping_{false};
 };
@@ -789,6 +812,19 @@ Status RunParallelTasks(size_t count, const std::function<void(size_t)>& task) {
     TaskBatch batch(task, count);
     static TaskScheduler scheduler;
     if (scheduler.Submit(&batch)) {
+      class BatchGuard {
+       public:
+        explicit BatchGuard(TaskScheduler& scheduler) noexcept
+            : scheduler_(scheduler) {}
+        BatchGuard(const BatchGuard&) = delete;
+        BatchGuard& operator=(const BatchGuard&) = delete;
+        BatchGuard(BatchGuard&&) = delete;
+        BatchGuard& operator=(BatchGuard&&) = delete;
+        ~BatchGuard() noexcept { scheduler_.FinishBatch(); }
+
+       private:
+        TaskScheduler& scheduler_;
+      } batch_guard(scheduler);
       Status caller_error = Invoke(task, 0);
       // Caller work-helping: after finishing index 0, actively claim and
       // execute remaining morsels from our own batch instead of sitting idle.

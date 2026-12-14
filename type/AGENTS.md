@@ -5,17 +5,25 @@ serializes through here; depends only on `common/`.
 
 ## Key files
 
-- `value.hpp`/`value.cpp` (+ `value_type.hpp`, zero-dependency enum header
+- `value.{hpp,cpp}` (+ `value_type.hpp`, zero-dependency enum header
   also included from `common/`) — `ValueType{kNull/kInt64/kVarChar/kDouble/
-  kDate/kArray/kBytes/kStruct/kNumeric}`, type-safe operators, `Serialize` / memcomparable encoding
+  kDate/kArray/kBytes/kStruct/kNumeric}`, bounded `OwnedValuePayload` / `Value::IsVector()`, type-safe operators, `Serialize` / memcomparable encoding
   (index-key ordering), `CompareForOrderBy` (the ORDER BY total order).
+- `numeric.{hpp,cpp}` — exact decimal `INT128` numeric representation and arithmetic.
+- `vector.{hpp,cpp}` — vector embedding column (`SplitVectorBlock`, `"VSPL"` v2 container) used by `TlcsFile` and vector search.
 - `collation.{hpp,cpp}` — **the comparison contract for ordering**:
   `Collation{kNone/kBinary/kCaseInsensitive}` decoded from `Value`'s tag
   (tag 3 is the unsigned marker, not a collation), `ResolveCollation`
   (either side folds, matching the `=` predicate),
   `ApplyCollation`/`ApplyKeyCollation` (ASCII-only fold, the one fold rule
   `expression::FoldCase` and `CanonicalDistinctValue` delegate to),
-  `CompareVarCharForOrderBy` (the shared ENUM rank + fold), 
+  `CompareVarCharForOrderBy` (fold + optional compliance ENUM ordering),
+  `HasComplianceEnumRanks` / `RegisterComplianceEnumRanks` /
+  `ScopedComplianceEnumRanks` / `MayBeComplianceEnumSpelling` /
+  `VarCharBandMayContainComplianceEnum` / `AppendComplianceEnumSortKey`
+  (compliance synthetic ENUM ordering is disabled by default in production so
+  plain `VARCHAR` comparisons/sorts incur zero string-prefix checks; tests that
+  exercise untagged synthetic ENUM ordering opt in explicitly),
   `CompareWithCollation`/`CompareUnderCollation`/`EqualUnderCollation`
   (peer equality with DISTINCT's NaN/-0.0 canonicalization) and
   `SortKeyOrder` + `MakeSortKeyOrder` (NULL placement, direction, collation —
@@ -26,7 +34,8 @@ serializes through here; depends only on `common/`.
   nullopt, corruption is an error), `TryExtract` (checked projection),
   legacy throwing `Extract`/`operator+`
   (join concatenation).
-- `schema.{hpp,cpp}`, `column.{hpp,cpp}`, `column_name.{hpp,cpp}` —
+- `schema.{hpp,cpp}`, `column.{hpp,cpp}` (`DecodeLegacyColumn` 4-bit type mask
+  decoding), `column_name.{hpp,cpp}` —
   `Schema{name, columns}` owns columns (deep copy; easy dangling diagnosis),
   `Offset(ColumnName)` lookup, `operator+` for join output. `ColumnName`
   handles qualified names (`users.id`).

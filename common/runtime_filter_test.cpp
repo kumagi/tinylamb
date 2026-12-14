@@ -892,5 +892,40 @@ TEST(RuntimeFilterTest, DynamicBypassTracksSavedProbesAcrossThreadsSoundly) {
   EXPECT_GE(group->DynamicBypassSavedProbes(), 7000U + (4U * 16384U));
 }
 
+TEST(RuntimeFilterTest,
+     SamplingTransitionsAtExactSmallWindowAndTracksPartialRate) {
+  RuntimeFilterBuilder builder;
+  for (int64_t k = 0; k < 50; ++k) {
+    builder.Observe(k);
+  }
+  const auto group = builder.Build();
+  ASSERT_NE(group, nullptr);
+  group->EnableDynamicBypass(/*sample_window=*/100,
+                             /*max_useful_pass_rate=*/0.80);
+
+  for (int i = 0; i < 63; ++i) {
+    (void)group->Reject(i < 30 ? 0 : 1000 + i);
+  }
+  EXPECT_NEAR(group->ObservedPassRate(), 30.0 / 63.0, 1e-9);
+  EXPECT_FALSE(group->IsDynamicallyBypassed());
+
+  for (int i = 63; i < 100; ++i) {
+    (void)group->Reject(0);
+  }
+  EXPECT_NEAR(group->ObservedPassRate(), 67.0 / 100.0, 1e-9);
+  EXPECT_FALSE(group->IsDynamicallyBypassed());
+
+  // Unselective second filter hits window=100 cleanly even when 100 % 64 != 0.
+  const auto bypass_group = builder.Build();
+  ASSERT_NE(bypass_group, nullptr);
+  bypass_group->EnableDynamicBypass(/*sample_window=*/100,
+                                    /*max_useful_pass_rate=*/0.50);
+  for (int i = 0; i < 100; ++i) {
+    (void)bypass_group->Reject(0);
+  }
+  EXPECT_TRUE(bypass_group->IsDynamicallyBypassed());
+  EXPECT_NEAR(bypass_group->ObservedPassRate(), 1.0, 1e-9);
+}
+
 }  // namespace
 }  // namespace tinylamb

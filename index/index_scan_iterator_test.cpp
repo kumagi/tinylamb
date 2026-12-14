@@ -1324,6 +1324,17 @@ TEST_F(IndexScanIteratorTest, CompactLeafImagesKeepBinaryIncludesAcrossLeaves) {
 
 namespace tinylamb {
 TEST_F(IndexScanIteratorTest, CompactPositionDecoderRejectsTruncatedPayloads) {
+  struct RestoreCompositeFlag {
+    bool prev;
+    explicit RestoreCompositeFlag(bool p) : prev(p) {}
+    RestoreCompositeFlag(const RestoreCompositeFlag&) = delete;
+    RestoreCompositeFlag& operator=(const RestoreCompositeFlag&) = delete;
+    ~RestoreCompositeFlag() {
+      Table::SetCompositeNonUniqueIndexWritesForTest(prev);
+    }
+  } restore_flag(Table::CompositeNonUniqueIndexWritesEnabled());
+  // Exercise the legacy single-key blob format directly.
+  Table::SetCompositeNonUniqueIndexWritesForTest(false);
   const size_t position_bytes = RowPosition::Size();
   for (const bool nonunique : {false, true}) {
     for (const size_t cut : {size_t{1}, position_bytes, position_bytes + 7}) {
@@ -1666,15 +1677,23 @@ TEST_F(IndexScanIteratorTest,
       } else {
         k9_positions.push_back(pos);
       }
-      // Replace the legacy blob with composite `(memcomparable_key || 0xFE ||
-      // RowPosition) -> Encode(include_row)` entries to verify dual-format
-      // scan.
-      std::ignore =
-          tree.Delete(writer.txn_, Value(key_val).EncodeMemcomparableFormat());
+      // Replace the legacy blob (when composite writes are disabled) with
+      // composite `(memcomparable_key || 0xFE || RowPosition) ->
+      // Encode(include_row)` entries, or verify the default composite write
+      // already stored the exact entry.
       const std::string comp_key = LsmIndex::EncodeSqlCompositeKey(
           Value(key_val).EncodeMemcomparableFormat(), pos);
       const std::string inc_val = Encode(Row({Value(std::string(tag))}));
-      ASSERT_SUCCESS(tree.Insert(writer.txn_, comp_key, inc_val));
+      if (const Status del_st = tree.Delete(
+              writer.txn_, Value(key_val).EncodeMemcomparableFormat());
+          del_st == Status::kSuccess) {
+        ASSERT_SUCCESS(tree.Insert(writer.txn_, comp_key, inc_val));
+      } else {
+        ASSERT_EQ(del_st, Status::kNotExists);
+        ASSIGN_OR_ASSERT_FAIL(std::string, existing,
+                              tree.Read(writer.txn_, comp_key));
+        EXPECT_EQ(existing, inc_val);
+      }
     }
     ASSERT_SUCCESS(writer.PreCommit());
   }

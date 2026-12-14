@@ -84,10 +84,8 @@ template <>
 class hash<tinylamb::RowPosition> {
  public:
   uint64_t operator()(const tinylamb::RowPosition& target) const {
-    uint64_t h = target.page_id * 0x9e3779b97f4a7c15ULL;
-    h ^= static_cast<uint64_t>(target.slot) + 0x517cc1b727220a95ULL + (h << 6) +
-         (h >> 2);
-    return tinylamb::SplitMix64Finalizer(h);
+    return tinylamb::SplitMix64Finalizer(tinylamb::HashCombine64(
+        target.page_id, static_cast<uint64_t>(target.slot)));
   }
 };
 

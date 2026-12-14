@@ -325,10 +325,10 @@ struct AdvanceByteTable {
 // far cheaper than the 32k+ cycle bit loop for a 32 KiB page.
 [[gnu::target("sse4.2")]] [[nodiscard]] inline uint32_t Crc32CRawHardware(
     uint32_t crc, std::span<const uint8_t> data) {
-  // A/B hatch: presence of TINYLAMB_DISABLE_CRC_LANES (any value, even =0)
-  // restores the plain chained loop.
+  // A/B hatch: truthy TINYLAMB_DISABLE_CRC_LANES restores the plain chained
+  // loop.
   static const bool lanes_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_CRC_LANES") != nullptr;
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_CRC_LANES");
   // Below 2 KiB, direct chained _mm_crc32_u64 avoids table-build thrashing on
   // diverse row/WAL record sizes while remaining sub-microsecond.
   if (data.size() >= 2048 && !lanes_disabled) {

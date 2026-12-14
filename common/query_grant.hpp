@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <vector>
 
 #include "common/constants.hpp"
@@ -23,6 +24,15 @@ namespace tinylamb {
 // downstream stages.
 class QueryMemoryGrant {
  public:
+  // Lifetime synchronization anchor shared with LocalBatchCache and
+  // ActiveConsumerGuard. Readers take a shared_lock before dereferencing
+  // `grant_`, while destruction / move-invalidating ops take a unique_lock and
+  // clear `alive` so no caller can outlive `QueryMemoryGrant`.
+  struct LifetimeAnchor {
+    mutable std::shared_mutex mu;
+    bool alive{true};
+  };
+
   class ActiveConsumerGuard {
    public:
     ActiveConsumerGuard() = default;
@@ -48,7 +58,7 @@ class QueryMemoryGrant {
 
    private:
     QueryMemoryGrant* grant_{nullptr};
-    std::weak_ptr<const bool> alive_;
+    std::weak_ptr<const LifetimeAnchor> alive_;
   };
 
   // Worker-local chunk reservation cache. A refill is at least refill_bytes_
@@ -97,7 +107,7 @@ class QueryMemoryGrant {
 
    private:
     QueryMemoryGrant* grant_{nullptr};
-    std::weak_ptr<const bool> alive_;
+    std::weak_ptr<const LifetimeAnchor> alive_;
     size_t refill_bytes_{kDefaultRefillBytes};
     size_t cached_bytes_{0};
     size_t held_bytes_{0};
@@ -109,7 +119,7 @@ class QueryMemoryGrant {
   QueryMemoryGrant(QueryMemoryGrant&& other) noexcept;
   QueryMemoryGrant& operator=(QueryMemoryGrant&& other) noexcept;
   ~QueryMemoryGrant() {
-    alive_token_.reset();
+    InvalidateAliveToken();
     ReleaseGrant();
   }
 
@@ -152,7 +162,8 @@ class QueryMemoryGrant {
   [[nodiscard]] ActiveConsumerGuard TrackActiveConsumer() {
     return ActiveConsumerGuard(this);
   }
-  [[nodiscard]] std::weak_ptr<const bool> LifetimeToken() const noexcept {
+  [[nodiscard]] std::weak_ptr<const LifetimeAnchor> LifetimeToken()
+      const noexcept {
     token_issued_.store(true, std::memory_order_release);
     return alive_token_;
   }
@@ -160,21 +171,26 @@ class QueryMemoryGrant {
  private:
   friend class QueryMemoryCoordinator;
   struct ReclaimState {
-    std::atomic<bool> spill_requested{false};
+    // Bit 0 records whether spilling is requested; bits 1..63 store a
+    // monotonic epoch bumped by every reclaim hook invocation so clearing bit 0
+    // when pressure subsides never drops a concurrent reclaim request.
+    std::atomic<uint64_t> spill_state{0};
     std::atomic<size_t> reclaim_target_bytes{0};
   };
 
   QueryMemoryGrant(ProcessMemoryBudget* budget, size_t granted_bytes,
                    bool limited, uint64_t wait_ns) noexcept;
 
-  static std::shared_ptr<const bool> MakeFreshAliveToken() noexcept;
+  static std::shared_ptr<LifetimeAnchor> MakeFreshAliveToken() noexcept;
+  void InvalidateAliveToken() noexcept;
+  void ResetSpillRequestedIfSubsided() const noexcept;
 
   // Forward only new high-water marks to the process-wide telemetry. Doing a
   // global atomic-max CAS on every tiny TryConsume made parallel operators
   // contend on one cache line per batch refill.
   void RecordPeak(size_t used) noexcept;
 
-  std::shared_ptr<const bool> alive_token_{MakeFreshAliveToken()};
+  std::shared_ptr<LifetimeAnchor> alive_token_{MakeFreshAliveToken()};
   mutable std::atomic<bool> token_issued_{false};
   ProcessMemoryBudget* budget_{nullptr};
   std::atomic<size_t> granted_bytes_{0};

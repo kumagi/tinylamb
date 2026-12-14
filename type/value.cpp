@@ -241,27 +241,33 @@ bool OwnedValuePayload::HasRetainedMutableReference() const noexcept {
 void OwnedValuePayload::assign(std::string_view text) {
   // Copy before releasing shared storage: text can refer to our old buffer,
   // including a string nested inside an array being overwritten. An empty
-  // result owns no StringPayload at all (the ctor only allocates for
-  // non-empty text), so route it through the fresh-payload path too —
-  // otherwise a formerly-long string keeps its heap buffer and
-  // EstimateValueMemoryBytes undercounts the OOC budget.
+  // result releases owned storage directly so old buffers are not retained.
   if (text.empty()) {
-    OwnedValuePayload next{std::string(text)};
-    *this = std::move(next);
+    clear();
     return;
   }
   if (payload_ != nullptr && payload_->kind == ValuePayload::Kind::kString &&
       payload_->references.load(std::memory_order_acquire) == 1) {
     auto* string = static_cast<StringPayload*>(
         payload_);  // NOLINT(cppcoreguidelines-pro-type-static-cast-downcast)
-    if (string->hash.load(std::memory_order_relaxed) != UINT64_MAX) {
+    const bool has_mutable_ref =
+        string->hash.load(std::memory_order_relaxed) == UINT64_MAX;
+    if (!has_mutable_ref) {
       string->hash.store(0, std::memory_order_relaxed);
     }
-    string->text.assign(text);
-  } else {
-    OwnedValuePayload next{std::string(text)};
-    *this = std::move(next);
+    if (!has_mutable_ref && string->text.capacity() > 4096 &&
+        text.size() * 4 < string->text.capacity()) {
+      std::string shrunk(text);
+      string->text = std::move(shrunk);
+      string->text.shrink_to_fit();
+    } else {
+      string->text.assign(text);
+    }
+    return;
   }
+  auto next = std::make_unique<StringPayload>(std::string(text));
+  clear();
+  payload_ = next.release();
 }
 
 std::string OwnedValuePayload::Take() {
@@ -700,17 +706,27 @@ const std::vector<std::pair<std::string, Value>>& Value::StructFields() const {
 // in owned_data here.
 
 namespace {
+bool ViewInsideOwned(std::string_view owned, std::string_view view) noexcept {
+  return !owned.empty() &&
+         !std::less<const char*>{}(view.data(), owned.data()) &&
+         !std::less<const char*>{}(owned.data() + owned.size(),
+                                   view.data() + view.size());
+}
+
 void CopyVarcharPayload(Value& dst, const Value& src) {
-  const std::string_view src_owned = src.owned_data;
   const std::string_view src_view = src.value.varchar_value;
-  if (!src_owned.empty() &&
-      !std::less<const char*>{}(src_view.data(), src_owned.data()) &&
-      !std::less<const char*>{}(src_owned.data() + src_owned.size(),
-                                src_view.data() + src_view.size())) {
-    const auto offset = static_cast<size_t>(src_view.data() - src_owned.data());
+  if (src_view.empty()) {
+    dst.owned_data.clear();
+    dst.value.varchar_value = {};
+    return;
+  }
+  const std::string_view src_owned = src.owned_data;
+  if (ViewInsideOwned(src_owned, src_view) &&
+      !(src_owned.size() > 4096 && src_view.size() * 4 <= src_owned.size() &&
+        !src.owned_data.HasRetainedMutableReference())) {
     dst.owned_data = src.owned_data;
-    const std::string_view dst_owned = dst.owned_data;
-    dst.value.varchar_value = dst_owned.substr(offset, src_view.size());
+    // ValuePayload is heap-allocated and reference-counted; its data stays put.
+    dst.value.varchar_value = src_view;
   } else {
     dst.owned_data.assign(src_view);
     dst.value.varchar_value = dst.owned_data;
@@ -718,19 +734,23 @@ void CopyVarcharPayload(Value& dst, const Value& src) {
 }
 
 void MoveVarcharPayload(Value& dst, Value& src) {
-  const std::string_view src_owned = src.owned_data;
   const std::string_view src_view = src.value.varchar_value;
-  if (!src_owned.empty() &&
-      !std::less<const char*>{}(src_view.data(), src_owned.data()) &&
-      !std::less<const char*>{}(src_owned.data() + src_owned.size(),
-                                src_view.data() + src_view.size())) {
-    const auto offset = static_cast<size_t>(src_view.data() - src_owned.data());
+  if (src_view.empty()) {
+    dst.owned_data.clear();
+    dst.value.varchar_value = {};
+    src.owned_data.clear();
+    return;
+  }
+  const std::string_view src_owned = src.owned_data;
+  if (ViewInsideOwned(src_owned, src_view) &&
+      !(src_owned.size() > 4096 && src_view.size() * 4 <= src_owned.size() &&
+        !src.owned_data.HasRetainedMutableReference())) {
     dst.owned_data = std::move(src.owned_data);
-    const std::string_view dst_owned = dst.owned_data;
-    dst.value.varchar_value = dst_owned.substr(offset, src_view.size());
+    dst.value.varchar_value = src_view;
   } else {
     dst.owned_data.assign(src_view);
     dst.value.varchar_value = dst.owned_data;
+    src.owned_data.clear();
   }
 }
 }  // namespace

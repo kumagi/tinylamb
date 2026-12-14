@@ -240,11 +240,11 @@ TEST_F(TransactionCoverageTest, TryAddWriteSetSucceedsOnceThenShortCircuits) {
 }
 
 TEST_F(TransactionCoverageTest, PageChainPresenceIsExactPerPage) {
-  // Pages 100 and 356 collide on PageChainShardIndex (131 * 256 ≡ 0 mod
-  // 256), so a chain on one page must not poison the shard sibling: the
+  // Pages 100 and 172 collide on PageChainShardIndex (SplitMix64(pid) & 255
+  // == 68), so a chain on one page must not poison the shard sibling: the
   // per-page answer is what gates the physical-scan fast path.
   const page_id_t poisoned = 100;
-  const page_id_t shard_sibling = 356;
+  const page_id_t shard_sibling = 172;
   const RowPosition with_chain(poisoned, 1);
   const RowPosition other_slot(poisoned, 2);
   Transaction txn = tm_->Begin();

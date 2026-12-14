@@ -47,6 +47,7 @@ namespace tinylamb {
 namespace {
 
 std::mutex sync_hook_mutex;
+std::atomic<bool> has_before_sync_hook{false};
 std::function<int(int)> before_sync_hook;
 
 StatusOr<int> CreateFile(const std::filesystem::path& path) {
@@ -1266,6 +1267,8 @@ Status Logger::EnsureLegacyMigratedLocked() {
 void Logger::SetBeforeSyncHookForTest(std::function<int(int)> hook) {
   std::scoped_lock lock(sync_hook_mutex);
   before_sync_hook = std::move(hook);
+  has_before_sync_hook.store(static_cast<bool>(before_sync_hook),
+                             std::memory_order_release);
 }
 
 int Logger::WriteFixedTail(size_t logical_end) {
@@ -1301,16 +1304,18 @@ int Logger::SyncSegment(size_t logical_end) {
       return -1;
     }
   }
-  std::function<int(int)> hook;
-  {
-    std::scoped_lock lock(sync_hook_mutex);
-    hook = before_sync_hook;
-  }
-  if (hook) {
-    const int error = hook(dst_);
-    if (error != 0) {
-      errno = error;
-      return -1;
+  if (has_before_sync_hook.load(std::memory_order_acquire)) [[unlikely]] {
+    std::function<int(int)> hook;
+    {
+      std::scoped_lock lock(sync_hook_mutex);
+      hook = before_sync_hook;
+    }
+    if (hook) {
+      const int error = hook(dst_);
+      if (error != 0) {
+        errno = error;
+        return -1;
+      }
     }
   }
   const int result = FdataSync(dst_);
@@ -1329,38 +1334,37 @@ int Logger::SyncSegment(size_t logical_end) {
 }
 
 Status Logger::WaitForDurable(lsn_t lsn) {
-  pending_durable_waiters_.fetch_add(1, std::memory_order_acq_rel);
-  // condition_variable::wait may throw std::system_error. Without this guard
-  // the waiter count would stay elevated forever, making the worker's
-  // "waiters present" branch fsync on every tick and killing idle backoff.
-  // The guard is constructed immediately after the increment, before any
-  // early-return check, so every exit -- including the already-satisfied path
-  // and the exception translation below -- decrements the waiter count.
-  struct WaiterGuard {  // NOLINT(cppcoreguidelines-special-member-functions):
-                        // scope-owned cleanup.
-    std::atomic<int>& count;
-    ~WaiterGuard() { count.fetch_sub(1, std::memory_order_acq_rel); }
-  } waiter_guard{pending_durable_waiters_};
-  const bool already_satisfied =
-      failed_.load(std::memory_order_acquire) ||
-      finish_.load(std::memory_order_acquire) ||
-      durable_lsn_.load(std::memory_order_acquire) >= lsn;
-  if (!already_satisfied) {
-    // Nudge the worker: it will fsync promptly when it sees the non-zero
-    // waiter count even if the timer has not elapsed.
-    NotifyWorker();
-    try {
-      std::unique_lock lock(durable_mu_);
-      durable_cv_.wait(lock, [&] {
-        return failed_.load(std::memory_order_acquire) ||
-               finish_.load(std::memory_order_acquire) ||
-               durable_lsn_.load(std::memory_order_acquire) >= lsn;
-      });
-    } catch (...) {
-      // Status boundary: translate the wait failure instead of letting an
-      // exception escape (the guard above already released the waiter count).
-      return StatusError(StatusCode::kRuntimeError,
-                         "WAL durability wait failed");
+  auto is_satisfied = [&] {
+    return failed_.load(std::memory_order_acquire) ||
+           finish_.load(std::memory_order_acquire) ||
+           durable_lsn_.load(std::memory_order_acquire) >= lsn;
+  };
+  if (!is_satisfied()) {
+    pending_durable_waiters_.fetch_add(1, std::memory_order_acq_rel);
+    // condition_variable::wait may throw std::system_error. Without this guard
+    // the waiter count would stay elevated forever, making the worker's
+    // "waiters present" branch fsync on every tick and killing idle backoff.
+    // The guard is constructed immediately after the increment, before any
+    // early-return check, so every exit -- including the re-checked satisfied
+    // path and the exception translation below -- decrements the waiter count.
+    struct WaiterGuard {  // NOLINT(cppcoreguidelines-special-member-functions):
+                          // scope-owned cleanup.
+      std::atomic<int>& count;
+      ~WaiterGuard() { count.fetch_sub(1, std::memory_order_acq_rel); }
+    } waiter_guard{pending_durable_waiters_};
+    if (!is_satisfied()) {
+      // Nudge the worker: it will fsync promptly when it sees the non-zero
+      // waiter count even if the timer has not elapsed.
+      NotifyWorker();
+      try {
+        std::unique_lock lock(durable_mu_);
+        durable_cv_.wait(lock, is_satisfied);
+      } catch (...) {
+        // Status boundary: translate the wait failure instead of letting an
+        // exception escape (the guard above already released the waiter count).
+        return StatusError(StatusCode::kRuntimeError,
+                           "WAL durability wait failed");
+      }
     }
   }
   Status failed = CheckFailed();
@@ -1400,6 +1404,7 @@ Status Logger::RollToLocked(uint64_t index) {
       return StatusError(StatusCode::kCorrupt,
                          "Fixed WAL frame length changed before roll");
     }
+    bool legacy_extended = false;
     if (!fixed_size_segments_ && std::cmp_less(file_size, segment_size_)) {
       if (platform::Truncate(dst_, static_cast<int64_t>(segment_size_)) != 0) {
         const int saved = errno;
@@ -1410,6 +1415,7 @@ Status Logger::RollToLocked(uint64_t index) {
             "Failed to extend WAL segment before roll: " +
                 std::string(::tinylamb::platform::StrError(saved)));
       }
+      legacy_extended = true;
     } else if (std::cmp_greater(
                    file_size,
                    segment_size_ + (fixed_size_segments_ ? kTailBytes : 0))) {
@@ -1419,12 +1425,14 @@ Status Logger::RollToLocked(uint64_t index) {
                          "WAL segment is larger than its configured geometry");
     }
     // The old segment will never be fsynced through the new fd: flush it
-    // here, or records already reported durable via the new segment's
-    // barriers could sit unsynced in the closed file forever.
-    if ((!fixed_size_segments_ ||
-         durable_lsn_.load(std::memory_order_acquire) <
-             flushed_lsn_.load(std::memory_order_relaxed)) &&
-        SyncSegment() != 0) {
+    // here if unflushed/un-durable bytes or file extension remain, or records
+    // already reported durable via new barriers could sit unsynced on close.
+    const bool need_sync =
+        legacy_extended ||
+        has_before_sync_hook.load(std::memory_order_acquire) ||
+        durable_lsn_.load(std::memory_order_acquire) <
+            flushed_lsn_.load(std::memory_order_relaxed);
+    if (need_sync && SyncSegment() != 0) {
       const int saved = errno;
       platform::CloseFile(dst_);
       dst_ = -1;
@@ -1696,6 +1704,11 @@ void Logger::AdviseOldBytesDurable(lsn_t before) const {
     if (index > highest_segment) {
       break;
     }
+    const lsn_t segment_start =
+        static_cast<lsn_t>(index) * static_cast<lsn_t>(segment_size_);
+    if (segment_start >= before) {
+      break;
+    }
     const std::filesystem::path path = SegmentPath(base_path_, index);
     std::error_code stat_ec;
     const bool segment_exists = std::filesystem::exists(path, stat_ec);
@@ -1710,8 +1723,6 @@ void Logger::AdviseOldBytesDurable(lsn_t before) const {
     if (!segment_exists) {
       break;
     }
-    const lsn_t segment_start =
-        static_cast<lsn_t>(index) * static_cast<lsn_t>(segment_size_);
     const int fd =
         platform::OpenFile(path, {.mode = platform::OpenMode::kReadOnly});
     if (fd < 0) {
@@ -2139,7 +2150,8 @@ void Logger::LoggerWork() {
                  flushed_lsn_.load(std::memory_order_acquire) <
                      buffered_lsn_.load(std::memory_order_acquire) ||
                  full_buffer_waiters_ != 0 ||
-                 pending_durable_waiters_.load(std::memory_order_acquire) > 0;
+                 (dirty &&
+                  pending_durable_waiters_.load(std::memory_order_acquire) > 0);
         });
         worker_sleeping_.store(false, std::memory_order_release);
       }
@@ -2236,8 +2248,11 @@ void Logger::LoggerWork() {
         Clock::now() - last_sync >= background_interval();
     const bool waiter_present =
         pending_durable_waiters_.load(std::memory_order_acquire) > 0;
-    if (finish_.load(std::memory_order_acquire) || timer_elapsed ||
-        waiter_present) {
+    const bool need_sync =
+        dirty || durable_lsn_.load(std::memory_order_acquire) <
+                     flushed_lsn_.load(std::memory_order_relaxed);
+    if (need_sync && (finish_.load(std::memory_order_acquire) ||
+                      timer_elapsed || waiter_present)) {
       {
         // Lock-order audit note: this segment_mu_ scope is independent of the
         // work_mu_ scope above (which already ended) and of the other

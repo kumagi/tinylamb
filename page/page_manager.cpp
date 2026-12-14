@@ -36,6 +36,7 @@
 #include <ranges>
 #include <set>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -767,10 +768,43 @@ std::string EncodeIndexEntryList(const std::vector<LsmIndexEntry>& entries) {
   return out;
 }
 
-bool TryApplyIndexListDelta(std::string_view before_bytes, bool before_deleted,
-                            std::string_view after_bytes, bool after_deleted,
-                            std::string* target_value, bool* target_deleted) {
+// Matches LsmIndex::EncodeSqlCompositeKey (index/lsm_index.hpp):
+//   memcomparable_key || kSqlCompositePosTag (0xFE) || BE64(page_id) ||
+//   BE16(slot)
+// Composite keys map 1-to-1 to a single RowPosition (value is empty or an
+// encoded INCLUDE Row, never a legacy multi-value LsmIndexEntry list).
+constexpr uint8_t kSqlCompositePosTag = 0xFE;
+
+bool IsSqlCompositeIndexKey(std::string_view key) {
+  constexpr size_t kSuffixSize = 1 + RowPosition::Size();
+  if (key.size() <= kSuffixSize ||
+      static_cast<uint8_t>(key[key.size() - kSuffixSize]) !=
+          kSqlCompositePosTag) {
+    return false;
+  }
+  std::string_view rest = key.substr(0, key.size() - kSuffixSize);
+  while (!rest.empty()) {
+    Value value;
+    const StatusOr<size_t> advanced = value.TryDecodeMemcomparableFormat(rest);
+    if (!advanced.HasValue() || advanced.Value() == 0) {
+      return false;
+    }
+    rest.remove_prefix(advanced.Value());
+  }
+  return true;
+}
+
+bool TryApplyIndexListDelta(std::string_view key, std::string_view before_bytes,
+                            bool before_deleted, std::string_view after_bytes,
+                            bool after_deleted, std::string* target_value,
+                            bool* target_deleted) {
   if (before_deleted && after_deleted) {
+    return false;
+  }
+  // Skip list-delta merging on composite SQL keys so a 1-column INCLUDE Row
+  // whose serialized bytes collide with LsmIndexEntry framing is never
+  // rewritten or merged as a legacy position list.
+  if (IsSqlCompositeIndexKey(key)) {
     return false;
   }
   // Common single-writer / sequential replay fast path: when target matches
@@ -1275,8 +1309,8 @@ StatusOr<bool> PageManager::LsmLookupCommittedLocked(const LsmTreeState& tree,
 StatusOr<bool> PageManager::LsmLookupCommittedBaselineLocked(
     const LsmTreeState& tree, std::string_view key, std::string* value_out,
     bool* deleted_out) const {
-  // Mirrors the committed-source half of the merged map built by
-  // LsmScanRange: newest committed source wins, tombstones included.
+  // Mirrors the committed-source half of the merged view exposed by
+  // OpenLsmScanCursor: newest committed source wins, tombstones included.
   if (auto cit = tree.committed_mem.find(key);
       cit != tree.committed_mem.end()) {
     if (value_out != nullptr) {
@@ -2414,6 +2448,46 @@ Status PageManager::EvictBatch(size_t target_bytes, bool try_locks_only) {
   if (!evict_lk.owns_lock()) {
     return Status::kSuccess;
   }
+  auto requeue_page_locked = [&](BlockShard& shard, Page& p) {
+    if (p.Type() == PageType::kRowPage && !p.IsEvicted() &&
+        !p.in_eviction_queue_) {
+      // Push directly under shard.mu without taking Page::Latch(); the
+      // consumer re-validates type/evicted/stub after taking the latch.
+      p.in_eviction_queue_ = true;
+      shard.eviction_fifo.push_back(p.PageID());
+    }
+  };
+  if (!deferred_eviction_pids_.empty()) {
+    uint64_t failed_shard_mask = 0;
+    for (auto it = deferred_eviction_pids_.begin();
+         it != deferred_eviction_pids_.end();) {
+      const page_id_t pid = *it;
+      const size_t s_idx = BlockShardIndex(pid);
+      if (try_locks_only &&
+          ((failed_shard_mask & (uint64_t{1} << s_idx)) != 0)) {
+        ++it;
+        continue;
+      }
+      bool locked = false;
+      {
+        BlockShard& shard = block_shards_[s_idx];
+        std::unique_lock<std::mutex> lk(shard.mu, std::defer_lock);
+        locked = try_locks_only ? lk.try_lock() : (lk.lock(), true);
+        if (locked) {
+          if (auto bit = shard.blocks.find(pid);
+              bit != shard.blocks.end() && bit->second != nullptr) {
+            requeue_page_locked(shard, *bit->second);
+          }
+        }
+      }
+      if (!locked) {
+        failed_shard_mask |= (uint64_t{1} << s_idx);
+        ++it;
+        continue;
+      }
+      it = deferred_eviction_pids_.erase(it);
+    }
+  }
   struct DirtyCandidate {
     std::shared_ptr<Page> page;
     page_id_t pid{0};
@@ -2477,6 +2551,9 @@ Status PageManager::EvictBatch(size_t target_bytes, bool try_locks_only) {
               continue;
             }
             Page* p = it->second.get();
+            if (!p->in_eviction_queue_) {
+              continue;
+            }
             if (p->TakeReferenced()) {
               shard.eviction_fifo.push_back(pid);
               continue;
@@ -2645,27 +2722,22 @@ Status PageManager::EvictBatch(size_t target_bytes, bool try_locks_only) {
         dirty_items.push_back(std::move(cand));
       }
 
-      auto requeue_page_locked = [&](BlockShard& shard, Page& p) {
-        if (p.Type() == PageType::kRowPage && !p.IsEvicted() &&
-            !p.in_eviction_queue_) {
-          // Push directly under shard.mu without taking Page::Latch(); the
-          // consumer re-validates type/evicted/stub after taking the latch.
-          p.in_eviction_queue_ = true;
-          shard.eviction_fifo.push_back(p.PageID());
-        }
-      };
-
       if (!retry_later.empty() || batch_idx < batch_pages.size()) {
         auto requeue_one = [&](const std::shared_ptr<Page>& sp) {
-          BlockShard& shard = BlockShardFor(sp->PageID());
+          const page_id_t pid = sp->PageID();
+          BlockShard& shard = BlockShardFor(pid);
           std::unique_lock<std::mutex> lk(shard.mu, std::defer_lock);
           const bool locked =
               try_locks_only ? lk.try_lock() : (lk.lock(), true);
           if (locked) {
-            if (auto it = shard.blocks.find(sp->PageID());
+            if (auto it = shard.blocks.find(pid);
                 it != shard.blocks.end() && it->second.get() == sp.get()) {
               requeue_page_locked(shard, *sp);
             }
+          } else {
+            // Record under eviction_mu_ (already held) so the next EvictBatch
+            // restores pid into shard.eviction_fifo without blocking here.
+            deferred_eviction_pids_.insert(pid);
           }
         };
         for (const auto& sp : retry_later) {
@@ -3001,6 +3073,7 @@ void PageManager::DropAllState() {
     std::scoped_lock meta_lk(blocks_meta_mu_);
     ReleaseAllAccountedMemory();
     eviction_shard_cursor_ = 0;
+    deferred_eviction_pids_.clear();
     evicted_page_count_.store(0, std::memory_order_relaxed);
     for (BlockShard& shard : block_shards_) {
       shard.blocks.clear();
@@ -3302,8 +3375,252 @@ std::vector<page_id_t> PageManager::ReserveFreshPageIds(size_t count) {
   return out;
 }
 
-StatusOr<std::vector<page_id_t>>
-PageManager::ReplaceTableChainWithColumnarStubs(
+PageManager::ColumnarStubInstallGuard::ColumnarStubInstallGuard(
+    ColumnarStubInstallGuard&& o) noexcept
+    : pm_(std::exchange(o.pm_, nullptr)),
+      stub_install_lk_(std::move(o.stub_install_lk_)),
+      first_pid_(std::exchange(o.first_pid_, 0)),
+      commit_lsn_(std::exchange(o.commit_lsn_, 0)),
+      has_prev_table_tail_(std::exchange(o.has_prev_table_tail_, false)),
+      prev_table_tail_(std::exchange(o.prev_table_tail_, 0)),
+      old_pids_(std::move(o.old_pids_)),
+      old_pages_(std::move(o.old_pages_)),
+      evicted_descs_(std::move(o.evicted_descs_)),
+      installed_pids_(std::move(o.installed_pids_)),
+      added_pids_(std::move(o.added_pids_)),
+      retired_old_pids_(std::move(o.retired_old_pids_)),
+      retired_overlays_(std::move(o.retired_overlays_)),
+      active_(std::exchange(o.active_, false)) {}
+
+PageManager::ColumnarStubInstallGuard&
+PageManager::ColumnarStubInstallGuard::operator=(
+    ColumnarStubInstallGuard&& o) noexcept {
+  if (this != &o) {
+    if (active_) {
+      std::ignore = Rollback();
+    }
+    pm_ = std::exchange(o.pm_, nullptr);
+    stub_install_lk_ = std::move(o.stub_install_lk_);
+    first_pid_ = std::exchange(o.first_pid_, 0);
+    commit_lsn_ = std::exchange(o.commit_lsn_, 0);
+    has_prev_table_tail_ = std::exchange(o.has_prev_table_tail_, false);
+    prev_table_tail_ = std::exchange(o.prev_table_tail_, 0);
+    old_pids_ = std::move(o.old_pids_);
+    old_pages_ = std::move(o.old_pages_);
+    evicted_descs_ = std::move(o.evicted_descs_);
+    installed_pids_ = std::move(o.installed_pids_);
+    added_pids_ = std::move(o.added_pids_);
+    retired_old_pids_ = std::move(o.retired_old_pids_);
+    retired_overlays_ = std::move(o.retired_overlays_);
+    active_ = std::exchange(o.active_, false);
+  }
+  return *this;
+}
+
+PageManager::ColumnarStubInstallGuard::~ColumnarStubInstallGuard() {
+  if (active_) {
+    std::ignore = Rollback();
+  }
+}
+
+void PageManager::ColumnarStubInstallGuard::Commit() noexcept {
+  if (!active_) {
+    return;
+  }
+  if (pm_ != nullptr) {
+    std::vector<std::shared_ptr<Page>> old_pages_to_drop;
+    {
+      std::scoped_lock meta_lk(pm_->blocks_meta_mu_);
+      for (const auto& p : old_pages_) {
+        if (p != nullptr) {
+          pm_->ReleasePageMemoryOnEraseLocked(*p);
+        }
+      }
+      old_pages_to_drop = std::move(old_pages_);
+      for (const page_id_t pid : retired_old_pids_) {
+        pm_->free_ids_.Insert(pid);
+      }
+      for (const page_id_t pid : installed_pids_) {
+        pm_->AdvanceCommittedMaxPageId(pid);
+      }
+    }
+    old_pages_to_drop.clear();
+    for (const auto& [pid, seg_id] : retired_overlays_) {
+      (void)pid;
+      pm_->DropUncommittedSpillSegment(seg_id);
+    }
+    pm_->NoteCommitReflected(commit_lsn_);
+  }
+  old_pids_.clear();
+  old_pages_.clear();
+  evicted_descs_.clear();
+  installed_pids_.clear();
+  added_pids_.clear();
+  retired_old_pids_.clear();
+  retired_overlays_.clear();
+  first_pid_ = 0;
+  commit_lsn_ = 0;
+  has_prev_table_tail_ = false;
+  prev_table_tail_ = 0;
+  pm_ = nullptr;
+  active_ = false;
+  if (stub_install_lk_.owns_lock()) {
+    stub_install_lk_.unlock();
+  }
+}
+
+Status PageManager::ColumnarStubInstallGuard::Rollback() noexcept {
+  if (!active_) {
+    return Status::kSuccess;
+  }
+  Status result = Status::kSuccess;
+  if (pm_ != nullptr) {
+    try {
+      FlatHashMap<page_id_t, EvictedPageDesc> evicted_map;
+      evicted_map.reserve(evicted_descs_.size());
+      for (const auto& [pid, desc] : evicted_descs_) {
+        evicted_map.emplace(pid, desc);
+      }
+
+      while (true) {
+        std::vector<std::shared_ptr<Page>> stub_pages(installed_pids_.size());
+        {
+          AllBlockShardsLock all_shards(pm_->block_shards_);
+          for (size_t i = 0; i < installed_pids_.size(); ++i) {
+            const page_id_t pid = installed_pids_[i];
+            auto& blocks = pm_->BlockShardFor(pid).blocks;
+            if (auto it = blocks.find(pid); it != blocks.end()) {
+              stub_pages[i] = it->second;
+            }
+          }
+        }
+
+        // Lock order (docs/lock_order.md): stub_install_mu_ -> Page::Latch()
+        // -> block_shards_[0..63].mu -> blocks_meta_mu_.
+        std::vector<std::pair<page_id_t, Page*>> to_lock;
+        to_lock.reserve(installed_pids_.size());
+        for (size_t i = 0; i < installed_pids_.size(); ++i) {
+          if (stub_pages[i] != nullptr &&
+              !stub_pages[i]->IsExclusivelyOwnedByCurrentThread()) {
+            to_lock.emplace_back(installed_pids_[i], stub_pages[i].get());
+          }
+        }
+        std::ranges::sort(to_lock, [](const auto& a, const auto& b) {
+          return a.first < b.first;
+        });
+        std::vector<std::unique_lock<std::shared_mutex>> stub_locks;
+        stub_locks.reserve(to_lock.size());
+        for (const auto& [pid, page_ptr] : to_lock) {
+          (void)pid;
+          stub_locks.emplace_back(*page_ptr->Latch());
+        }
+
+        bool retry = false;
+        {
+          AllBlockShardsLock all_shards(pm_->block_shards_);
+          std::scoped_lock meta_lk(pm_->blocks_meta_mu_);
+          for (size_t i = 0; i < installed_pids_.size(); ++i) {
+            const page_id_t pid = installed_pids_[i];
+            auto& blocks = pm_->BlockShardFor(pid).blocks;
+            auto it = blocks.find(pid);
+            const std::shared_ptr<Page> cur =
+                (it != blocks.end()) ? it->second : nullptr;
+            if (cur != stub_pages[i]) {
+              retry = true;
+              break;
+            }
+          }
+          if (!retry) {
+            for (const page_id_t pid : installed_pids_) {
+              auto& blocks = pm_->BlockShardFor(pid).blocks;
+              if (auto it = blocks.find(pid); it != blocks.end()) {
+                if (it->second != nullptr) {
+                  pm_->ReleasePageMemoryOnEraseLocked(*it->second);
+                }
+                blocks.erase(it);
+              }
+              if (const auto [erased, dir_delta] =
+                      pm_->evicted_pages_.Erase(pid);
+                  erased) {
+                pm_->evicted_page_count_.fetch_sub(1,
+                                                   std::memory_order_relaxed);
+                pm_->AccountEvictedDirDeltaLocked(dir_delta);
+              }
+            }
+            for (size_t i = 0; i < old_pids_.size(); ++i) {
+              const page_id_t pid = old_pids_[i];
+              if (old_pages_[i] != nullptr) {
+                BlockShard& shard = pm_->BlockShardFor(pid);
+                shard.blocks[pid] = old_pages_[i];
+                old_pages_[i]->in_eviction_queue_ = false;
+                pm_->NotePageTouchedLocked(shard, *old_pages_[i]);
+              } else if (const auto evit = evicted_map.find(pid);
+                         evit != evicted_map.end()) {
+                BlockShard& shard = pm_->BlockShardFor(pid);
+                if (auto bit = shard.blocks.find(pid);
+                    bit != shard.blocks.end()) {
+                  if (bit->second != nullptr) {
+                    pm_->ReleasePageMemoryOnEraseLocked(*bit->second);
+                  }
+                  shard.blocks.erase(bit);
+                }
+                const ssize_t delta =
+                    pm_->evicted_pages_.Set(pid, evit->second);
+                pm_->evicted_page_count_.fetch_add(1,
+                                                   std::memory_order_relaxed);
+                pm_->AccountEvictedDirDeltaLocked(delta);
+              }
+            }
+            for (const page_id_t pid : added_pids_) {
+              pm_->free_ids_.Insert(pid);
+            }
+            for (const auto& [pid, seg_id] : retired_overlays_) {
+              pm_->uncommitted_spills_[pid] = seg_id;
+            }
+            pm_->NoteRowChainChange();
+          }
+        }
+        // Unlock stub_locks before stub_pages goes out of scope.
+        stub_locks.clear();
+        if (!retry) {
+          break;
+        }
+      }
+
+      {
+        std::scoped_lock lk(pm_->table_tails_mu_);
+        if (has_prev_table_tail_) {
+          pm_->table_tails_[first_pid_] = prev_table_tail_;
+        } else {
+          pm_->table_tails_.erase(first_pid_);
+        }
+      }
+    } catch (...) {
+      result = StatusFromCurrentException("ColumnarStubInstallGuard::Rollback");
+    }
+  }
+
+  old_pids_.clear();
+  old_pages_.clear();
+  evicted_descs_.clear();
+  installed_pids_.clear();
+  added_pids_.clear();
+  retired_old_pids_.clear();
+  retired_overlays_.clear();
+  first_pid_ = 0;
+  commit_lsn_ = 0;
+  has_prev_table_tail_ = false;
+  prev_table_tail_ = 0;
+  pm_ = nullptr;
+  active_ = false;
+  if (stub_install_lk_.owns_lock()) {
+    stub_install_lk_.unlock();
+  }
+  return result;
+}
+
+StatusOr<PageManager::ColumnarStubInstallGuard>
+PageManager::BeginColumnarStubReplacement(
     page_id_t first_pid, const std::vector<page_id_t>& old_pids,
     const std::vector<uint32_t>& block_row_counts, lsn_t commit_lsn,
     const std::vector<page_id_t>& extra_stub_pids) {
@@ -3326,12 +3643,16 @@ PageManager::ReplaceTableChainWithColumnarStubs(
   const size_t target_count = std::max<size_t>(1, block_row_counts.size());
   std::vector<page_id_t> pids;
   pids.reserve(target_count);
-  std::vector<uint64_t> retired_overlays;
+  std::vector<page_id_t> added_pids;
+  std::vector<page_id_t> retired_old_pids;
+  std::vector<std::pair<page_id_t, EvictedPageDesc>> evicted_descs;
+  std::vector<std::pair<page_id_t, uint64_t>> retired_overlays;
   retired_overlays.reserve(old_pids.size());
 
   // Prevent a concurrent fuzzy checkpoint from straddling this chain rewrite
   // and emitting a mixed row-page/columnar-stub snapshot. Acquired strictly
-  // before Page::Latch(), block_shards_, and blocks_meta_mu_.
+  // before Page::Latch(), block_shards_, and blocks_meta_mu_, and moved into
+  // the returned guard so the checkpoint exclusion spans until Commit/Rollback.
   std::unique_lock<std::shared_mutex> stub_install_lk(stub_install_mu_);
 
   std::vector<std::shared_ptr<Page>> old_pages(old_pids.size());
@@ -3389,33 +3710,43 @@ PageManager::ReplaceTableChainWithColumnarStubs(
       }
     }
 
+    std::unordered_set<page_id_t> used_pids = old_set;
     std::vector<page_id_t> skipped_free_ids;
+    std::vector<page_id_t> return_on_fail_ids;
     for (size_t i = 0; i < target_count; ++i) {
       if (i < old_pids.size()) {
         pids.push_back(old_pids[i]);
         continue;
       }
-      const size_t extra_idx = i - old_pids.size();
-      if (extra_idx < extra_stub_pids.size() &&
-          extra_stub_pids[extra_idx] != 0 &&
-          !old_set.contains(extra_stub_pids[extra_idx]) &&
-          !BlockShardFor(extra_stub_pids[extra_idx])
-               .blocks.contains(extra_stub_pids[extra_idx]) &&
-          !evicted_pages_.Contains(extra_stub_pids[extra_idx])) {
-        pids.push_back(extra_stub_pids[extra_idx]);
-        continue;
-      }
       page_id_t pid = 0;
-      while (free_ids_.TryPop(&pid)) {
-        if (pid != 0 && !old_set.contains(pid) &&
-            !BlockShardFor(pid).blocks.contains(pid) &&
-            !evicted_pages_.Contains(pid)) {
-          break;
+      const size_t extra_idx = i - old_pids.size();
+      if (extra_idx < extra_stub_pids.size()) {
+        const page_id_t candidate = extra_stub_pids[extra_idx];
+        if (candidate != 0 && candidate != kMetaPageId &&
+            candidate != std::numeric_limits<page_id_t>::max() &&
+            !used_pids.contains(candidate) &&
+            !BlockShardFor(candidate).blocks.contains(candidate) &&
+            !evicted_pages_.Contains(candidate)) {
+          pid = candidate;
+          if (free_ids_.Contains(pid)) {
+            free_ids_.Erase(pid);
+            return_on_fail_ids.push_back(pid);
+          }
         }
-        if (pid != 0) {
-          skipped_free_ids.push_back(pid);
+      }
+      if (pid == 0) {
+        while (free_ids_.TryPop(&pid)) {
+          if (pid != 0 && !used_pids.contains(pid) &&
+              !BlockShardFor(pid).blocks.contains(pid) &&
+              !evicted_pages_.Contains(pid)) {
+            return_on_fail_ids.push_back(pid);
+            break;
+          }
+          if (pid != 0) {
+            skipped_free_ids.push_back(pid);
+          }
+          pid = 0;
         }
-        pid = 0;
       }
       if (pid == 0) {
         StatusOr<page_id_t> fresh_or = AllocateNextPageIdLocked();
@@ -3423,47 +3754,46 @@ PageManager::ReplaceTableChainWithColumnarStubs(
           for (page_id_t skipped : skipped_free_ids) {
             free_ids_.Insert(skipped);
           }
+          for (page_id_t ret_id : return_on_fail_ids) {
+            free_ids_.Insert(ret_id);
+          }
           return fresh_or.GetStatus();
         }
         pid = fresh_or.Value();
+        return_on_fail_ids.push_back(pid);
       }
+      used_pids.insert(pid);
       pids.push_back(pid);
+      added_pids.push_back(pid);
     }
     for (page_id_t skipped : skipped_free_ids) {
       free_ids_.Insert(skipped);
     }
     for (const page_id_t pid : pids) {
-      AdvanceCommittedMaxPageId(pid);
+      max_page_id_ = std::max(max_page_id_, pid);
     }
 
     for (size_t i = 0; i < target_count; ++i) {
       const page_id_t pid = pids[i];
       const page_id_t prev_pid = (i == 0) ? 0 : pids[i - 1];
       const page_id_t next_pid = (i + 1 < target_count) ? pids[i + 1] : 0;
-      Page* slot = nullptr;
+      auto stub_sp = std::make_shared<Page>(pid, PageType::kRowPage);
       if (i < old_pages.size() && old_pages[i] != nullptr) {
-        slot = old_pages[i].get();
-        if (slot->IsEvicted()) {
-          evicted_page_count_.fetch_sub(1, std::memory_order_relaxed);
-          slot->SetEvicted(false);
-        }
-        slot->in_eviction_queue_ = false;
-        const bool caller_owned = slot->IsExclusivelyOwnedByCurrentThread();
-        slot->PageInit(pid, PageType::kRowPage);
-        if (caller_owned) {
-          slot->SetExclusiveOwner(std::this_thread::get_id());
+        if (old_pages[i]->IsExclusivelyOwnedByCurrentThread()) {
+          stub_sp->SetExclusiveOwner(std::this_thread::get_id());
         }
       } else {
-        if (const auto [erased, dir_delta] = evicted_pages_.Erase(pid);
-            erased) {
-          evicted_page_count_.fetch_sub(1, std::memory_order_relaxed);
-          AccountEvictedDirDeltaLocked(dir_delta);
+        if (const EvictedPageDesc* found = evicted_pages_.Find(pid);
+            found != nullptr) {
+          evicted_descs.emplace_back(pid, *found);
+          const auto [erased, dir_delta] = evicted_pages_.Erase(pid);
+          if (erased) {
+            evicted_page_count_.fetch_sub(1, std::memory_order_relaxed);
+            AccountEvictedDirDeltaLocked(dir_delta);
+          }
         }
-        auto& entry = BlockShardFor(pid).blocks[pid];
-        entry = std::make_shared<Page>(pid, PageType::kRowPage);
-        slot = entry.get();
       }
-      RowPage& rp = slot->body.row_page;
+      RowPage& rp = stub_sp->body.row_page;
       rp.Initialize();
       rp.disk_offset_ = RowPage::kInvalidDiskOffset;
       rp.disk_length_ = 0;
@@ -3480,50 +3810,78 @@ PageManager::ReplaceTableChainWithColumnarStubs(
       rp.committed_link_lsn_ = max_chain_lsn;
       rp.committed_max_lsn_ = max_chain_lsn;
       rp.committed_columnar_row_count_ = col_rows;
-      slot->SetPageLSN(max_chain_lsn);
-      AccountPageMemoryLocked(*slot);
+      stub_sp->SetPageLSN(max_chain_lsn);
+      AccountPageMemoryLocked(*stub_sp);
+      BlockShardFor(pid).blocks[pid] = std::move(stub_sp);
     }
 
     for (size_t j = target_count; j < old_pids.size(); ++j) {
+      const page_id_t pid = old_pids[j];
       if (old_pages[j] != nullptr) {
-        Page* p = old_pages[j].get();
-        ReleasePageMemoryOnEraseLocked(*p);
-        if (p->IsEvicted()) {
+        BlockShardFor(pid).blocks.erase(pid);
+      } else if (const EvictedPageDesc* found = evicted_pages_.Find(pid);
+                 found != nullptr) {
+        evicted_descs.emplace_back(pid, *found);
+        const auto [erased, dir_delta] = evicted_pages_.Erase(pid);
+        if (erased) {
           evicted_page_count_.fetch_sub(1, std::memory_order_relaxed);
-          p->SetEvicted(false);
+          AccountEvictedDirDeltaLocked(dir_delta);
         }
-        if (held_locks[j].owns_lock()) {
-          held_locks[j].unlock();
-        }
-        BlockShardFor(old_pids[j]).blocks.erase(old_pids[j]);
-        old_pages[j].reset();
-      } else if (const auto [erased, dir_delta] =
-                     evicted_pages_.Erase(old_pids[j]);
-                 erased) {
-        evicted_page_count_.fetch_sub(1, std::memory_order_relaxed);
-        AccountEvictedDirDeltaLocked(dir_delta);
       }
-      free_ids_.Insert(old_pids[j]);
+      retired_old_pids.push_back(pid);
     }
     for (page_id_t pid : old_pids) {
       const auto it = uncommitted_spills_.find(pid);
       if (it != uncommitted_spills_.end()) {
-        retired_overlays.push_back(it->second);
+        retired_overlays.emplace_back(pid, it->second);
         uncommitted_spills_.erase(it);
       }
     }
     NoteRowChainChange();
-    held_locks.clear();
   }
-  for (uint64_t segment : retired_overlays) {
-    DropUncommittedSpillSegment(segment);
-  }
+  held_locks.clear();
 
+  bool has_prev_table_tail = false;
+  page_id_t prev_table_tail = 0;
   {
     std::scoped_lock lk(table_tails_mu_);
+    if (const auto tail_it = table_tails_.find(first_pid);
+        tail_it != table_tails_.end()) {
+      has_prev_table_tail = true;
+      prev_table_tail = tail_it->second;
+    }
     table_tails_[first_pid] = pids.back();
   }
-  NoteCommitReflected(commit_lsn);
+
+  ColumnarStubInstallGuard guard;
+  guard.pm_ = this;
+  guard.stub_install_lk_ = std::move(stub_install_lk);
+  guard.first_pid_ = first_pid;
+  guard.commit_lsn_ = commit_lsn;
+  guard.has_prev_table_tail_ = has_prev_table_tail;
+  guard.prev_table_tail_ = prev_table_tail;
+  guard.old_pids_ = old_pids;
+  guard.old_pages_ = std::move(old_pages);
+  guard.evicted_descs_ = std::move(evicted_descs);
+  guard.installed_pids_ = std::move(pids);
+  guard.added_pids_ = std::move(added_pids);
+  guard.retired_old_pids_ = std::move(retired_old_pids);
+  guard.retired_overlays_ = std::move(retired_overlays);
+  guard.active_ = true;
+  return guard;
+}
+
+StatusOr<std::vector<page_id_t>>
+PageManager::ReplaceTableChainWithColumnarStubs(
+    page_id_t first_pid, const std::vector<page_id_t>& old_pids,
+    const std::vector<uint32_t>& block_row_counts, lsn_t commit_lsn,
+    const std::vector<page_id_t>& extra_stub_pids) {
+  ASSIGN_OR_RETURN(
+      ColumnarStubInstallGuard, guard,
+      BeginColumnarStubReplacement(first_pid, old_pids, block_row_counts,
+                                   commit_lsn, extra_stub_pids));
+  std::vector<page_id_t> pids = guard.InstalledPids();
+  guard.Commit();
   return pids;
 }
 
@@ -3950,10 +4308,10 @@ StatusOr<std::string> PageManager::LsmRead(page_id_t tree_id,
     return Status::kNotExists;
   }
   // LsmRead is the live/head lookup (used by unique-index conflict detection
-  // and resolve_head_ iterators; snapshot-filtered reads use LsmScanRange /
-  // LsmIndex::ReadVisible). Callers need to see foreign uncommitted entries so
-  // concurrent unique inserts wait on the writer's write-intent instead of
-  // colliding immediately in LsmInsert.
+  // and resolve_head_ iterators; snapshot-filtered reads use
+  // OpenLsmScanCursor / LsmIndex::ReadVisible). Callers need to see foreign
+  // uncommitted entries so concurrent unique inserts wait on the writer's
+  // write-intent instead of colliding immediately in LsmInsert.
   std::string value;
   bool touched_disk = false;
   ASSIGN_OR_RETURN(
@@ -3999,10 +4357,8 @@ void CopyLsmSnapshotRange(const std::map<std::string, EntryT, std::less<>>& src,
 // LSM file descriptor, which keeps the exact file generation the snapshot
 // was taken from readable even across checkpoint-driven fd rotation.
 //
-// Emission order and contents are identical to draining
-// PageManager::LsmScanRange(..., ascending=true, ...): strictly ascending
-// unique keys, newest-source-wins value resolution, tombstones hidden,
-// inclusive bounds.
+// Emits strictly ascending unique keys, newest-source-wins value resolution,
+// tombstones hidden, inclusive bounds.
 class
     PageManagerLsmScanCursor final  // NOLINT(cppcoreguidelines-special-member-functions):
                                     // scope-owned cleanup.
@@ -4486,10 +4842,21 @@ std::unique_ptr<LsmScanCursor> PageManager::OpenLsmScanCursor(
         status = StatusError(StatusCode::kIOError,
                              "failed to duplicate LSM file descriptor");
       } else {
-        // Resolve foreign-owned uncommitted memtable keys up front — the
-        // same baseline + own-pending-writes computation the merged-map
-        // path performed, at the same point in the scan's lifetime.
-        for (auto& [key, me] : memtable_snap) {
+        // Resolve foreign-owned uncommitted memtable keys in a single batch —
+        // the same baseline + own-pending-writes computation the merged-map
+        // path performed, at the same point in the scan's lifetime, without
+        // rescanning the reader's WAL / staged records per key.
+        struct ForeignBaseline {
+          size_t memtable_idx{0};
+          std::string value;
+          bool deleted{true};
+          bool found{false};
+          bool has_own{false};
+        };
+        std::vector<std::string_view> foreign_keys;
+        std::vector<ForeignBaseline> baselines;
+        for (size_t idx = 0; idx < memtable_snap.size(); ++idx) {
+          const auto& [key, me] = memtable_snap[idx];
           const auto& owners = me.uncommitted_owners;
           const bool has_foreign_uncommitted =
               reader_txn_id != 0 &&
@@ -4499,19 +4866,24 @@ std::unique_ptr<LsmScanCursor> PageManager::OpenLsmScanCursor(
           if (!has_foreign_uncommitted) {
             continue;
           }
-          std::string cur_val;
-          bool cur_del = true;
-          const StatusOr<bool> base_found_or =
-              LsmLookupCommittedBaselineLocked(*tree, key, &cur_val, &cur_del);
+          ForeignBaseline base;
+          base.memtable_idx = idx;
+          const StatusOr<bool> base_found_or = LsmLookupCommittedBaselineLocked(
+              *tree, key, &base.value, &base.deleted);
           if (!base_found_or.HasValue()) {
             status = base_found_or.GetStatus();
             break;
           }
-          const bool base_found = base_found_or.Value();
-          bool has_own = false;
-          const Status pending_st = reader->ForEachPendingLsmWrite(
-              tree_id, key, [&](const LogRecord& r) {
-                has_own = true;
+          base.found = base_found_or.Value();
+          foreign_keys.emplace_back(key);
+          baselines.push_back(std::move(base));
+        }
+        if (status == Status::kSuccess && !foreign_keys.empty()) {
+          const Status pending_st = reader->ForEachPendingLsmWritesBatch(
+              tree_id, foreign_keys, [&](size_t pos, const LogRecord& r) {
+                ForeignBaseline& base = baselines[pos];
+                base.has_own = true;
+                const std::string_view key = foreign_keys[pos];
                 const bool is_del = r.type == LogType::kLsmDelete;
                 const bool before_del = !is_del && !r.lsm_had_prev;
                 const std::string_view before_bytes =
@@ -4519,27 +4891,30 @@ std::unique_ptr<LsmScanCursor> PageManager::OpenLsmScanCursor(
                                : std::string_view(r.undo_data);
                 const std::string_view after_bytes =
                     is_del ? std::string_view{} : std::string_view(r.redo_data);
-                if (!TryApplyIndexListDelta(before_bytes, before_del,
-                                            after_bytes, is_del, &cur_val,
-                                            &cur_del)) {
-                  cur_del = is_del;
-                  cur_val = is_del ? std::string() : r.redo_data;
+                if (!TryApplyIndexListDelta(key, before_bytes, before_del,
+                                            after_bytes, is_del, &base.value,
+                                            &base.deleted)) {
+                  base.deleted = is_del;
+                  base.value = is_del ? std::string() : r.redo_data;
                 }
               });
           if (pending_st != Status::kSuccess) {
             status = pending_st;
-            break;
-          }
-          if (has_own || base_found) {
-            me.value = std::move(cur_val);
-            me.deleted = cur_del;
           } else {
-            // No committed baseline and no own writes: the key stays
-            // invisible, represented as a resolved tombstone.
-            me.value.clear();
-            me.deleted = true;
+            for (ForeignBaseline& base : baselines) {
+              auto& me = memtable_snap[base.memtable_idx].second;
+              if (base.has_own || base.found) {
+                me.value = std::move(base.value);
+                me.deleted = base.deleted;
+              } else {
+                // No committed baseline and no own writes: the key stays
+                // invisible, represented as a resolved tombstone.
+                me.value.clear();
+                me.deleted = true;
+              }
+              me.uncommitted_owners.clear();
+            }
           }
-          me.uncommitted_owners.clear();
         }
       }
     }
@@ -4576,29 +4951,6 @@ std::unique_ptr<LsmScanCursor> PageManager::OpenLsmScanCursor(
                  std::move(immutable_snap), std::move(memtable_snap),
                  std::move(runs_snap), std::move(run_first_blocks),
                  std::move(begin_str), std::move(end_str), ascending, status));
-}
-
-std::vector<std::pair<std::string, std::string>> PageManager::LsmScanRange(
-    page_id_t tree_id, std::string_view begin, std::string_view end,
-    bool ascending, const Transaction* reader, Status* status_out) const {
-  if (status_out != nullptr) {
-    *status_out = Status::kSuccess;
-  }
-  std::unique_ptr<LsmScanCursor> cursor =
-      OpenLsmScanCursor(tree_id, begin, end, reader, ascending);
-  std::vector<std::pair<std::string, std::string>> result;
-  std::pair<std::string, std::string> entry;
-  while (cursor->Next(&entry)) {
-    result.push_back(std::move(entry));
-  }
-  const Status st = cursor->status();
-  if (st != Status::kSuccess) {
-    if (status_out != nullptr) {
-      *status_out = st;
-    }
-    return {};
-  }
-  return result;
 }
 
 Status PageManager::LsmDestroy(Transaction& txn, page_id_t tree_id) {
@@ -4937,8 +5289,8 @@ Status PageManager::ApplyTransactionCommitRecord(
           // earlier-logged transaction's rec_lsn. Always merge index-list
           // deltas regardless of existing_lsn so out-of-order commits neither
           // drop an insert nor leave a deleted RowPosition behind.
-          if (TryApplyIndexListDelta(before_bytes, before_del, after_bytes,
-                                     is_delete, &committed_val,
+          if (TryApplyIndexListDelta(r.key, before_bytes, before_del,
+                                     after_bytes, is_delete, &committed_val,
                                      &committed_del)) {
             tree->SetCommittedEntryLocked(
                 r.key, LsmTreeState::CommittedEntry{
@@ -5328,8 +5680,9 @@ Status PageManager::ApplyTransactionAbortRecord(txn_id_t txn_id,
                             : std::string_view(r.redo_data);
               const std::string_view undo_bytes =
                   undo_del ? std::string_view{} : std::string_view(r.undo_data);
-              if (TryApplyIndexListDelta(redo_bytes, is_delete, undo_bytes,
-                                         undo_del, &me.value, &me.deleted)) {
+              if (TryApplyIndexListDelta(r.key, redo_bytes, is_delete,
+                                         undo_bytes, undo_del, &me.value,
+                                         &me.deleted)) {
                 me.generation = tree->next_generation++;
               } else if ((is_delete && me.deleted) ||
                          (!is_delete && !me.deleted &&
@@ -7420,6 +7773,7 @@ Status PageManager::LoadFuzzyCheckpoint(lsn_t* replay_start_lsn_out,
 
   ReleaseAllAccountedMemory();
   eviction_shard_cursor_ = 0;
+  deferred_eviction_pids_.clear();
   evicted_page_count_.store(0, std::memory_order_relaxed);
   for (BlockShard& shard : block_shards_) {
     shard.blocks.clear();
@@ -7435,6 +7789,7 @@ Status PageManager::LoadFuzzyCheckpoint(lsn_t* replay_start_lsn_out,
       CloseLsmFileLocked();
       ReleaseAllAccountedMemory();
       eviction_shard_cursor_ = 0;
+      deferred_eviction_pids_.clear();
       evicted_page_count_.store(0, std::memory_order_relaxed);
       for (BlockShard& shard : block_shards_) {
         shard.blocks.clear();
@@ -8132,8 +8487,8 @@ Status PageManager::ReplayCommittedRecord(lsn_t lsn, const LogRecord& r) {
           // applying index-list deltas regardless of existing_lsn preserves
           // both commits while letting any subsequent record for the same
           // RowPosition overwrite in LSN order.
-          if (TryApplyIndexListDelta(before_bytes, before_del, after_bytes,
-                                     is_delete, &committed_val,
+          if (TryApplyIndexListDelta(r.key, before_bytes, before_del,
+                                     after_bytes, is_delete, &committed_val,
                                      &committed_del)) {
             tree->SetCommittedEntryLocked(
                 r.key, LsmTreeState::CommittedEntry{

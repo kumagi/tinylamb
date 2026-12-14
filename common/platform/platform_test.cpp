@@ -1362,5 +1362,27 @@ TEST(PlatformProcessTest, PhysicalMemoryAndRssStayConsistentAcrossCalls) {
   }
 }
 
+TEST(PlatformProcessTest, EnvTruthyParsesFalseValuesCaseInsensitively) {
+  const std::string name = "TINYLAMB_ENV_TRUTHY_TEST_" +
+                           std::to_string(GetPid()) + "_" + RandomString();
+  struct Cleanup {
+    const std::string& key;
+    ~Cleanup() { (void)UnsetEnv(key.c_str()); }
+  } cleanup{name};
+
+  EXPECT_FALSE(EnvTruthy(name.c_str()));
+
+  for (const char* falsy : {"", "0", "false", "False", "FALSE", "off", "Off",
+                            "OFF", "no", "No", "NO"}) {
+    ASSERT_EQ(SetEnv(name.c_str(), falsy, 1), 0);
+    EXPECT_FALSE(EnvTruthy(name.c_str())) << "value='" << falsy << "'";
+  }
+
+  for (const char* truthy : {"1", "true", "TRUE", "on", "yes", "anything"}) {
+    ASSERT_EQ(SetEnv(name.c_str(), truthy, 1), 0);
+    EXPECT_TRUE(EnvTruthy(name.c_str())) << "value='" << truthy << "'";
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb::platform

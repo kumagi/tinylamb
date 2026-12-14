@@ -80,48 +80,6 @@ std::string EncodeEndParts(const Index& index,
   return encoded;
 }
 
-// Decodes either a legacy key (`expected_cols` self-delimiting memcomparable
-// Values) or a composite SQL non-unique key
-// (`memcomparable_key || 0xFE || BE64(page_id) || BE16(slot)`).
-Status DecodeIndexKeyOrComposite(std::string_view raw_key, size_t expected_cols,
-                                 Row* keys_out, std::string* key_prefix_out,
-                                 bool* is_composite_out,
-                                 RowPosition* composite_pos_out) {
-  *is_composite_out = false;
-  if (expected_cols == 0) {
-    if (key_prefix_out != nullptr) {
-      key_prefix_out->assign(raw_key);
-    }
-    return keys_out->TryDecodeMemcomparableFormat(raw_key);
-  }
-  keys_out->values_.clear();
-  keys_out->values_.reserve(expected_cols);
-  std::string_view rest = raw_key;
-  for (size_t i = 0; i < expected_cols; ++i) {
-    Value v;
-    ASSIGN_OR_RETURN(size_t, advanced, v.TryDecodeMemcomparableFormat(rest));
-    rest.remove_prefix(advanced);
-    keys_out->values_.push_back(std::move(v));
-  }
-  const size_t prefix_len = raw_key.size() - rest.size();
-  if (rest.empty()) {
-    if (key_prefix_out != nullptr) {
-      key_prefix_out->assign(raw_key.data(), prefix_len);
-    }
-    return Status::kSuccess;
-  }
-  if (LsmIndex::DecodeSqlCompositePos(rest, composite_pos_out)) {
-    *is_composite_out = true;
-    if (key_prefix_out != nullptr) {
-      key_prefix_out->assign(raw_key.data(), prefix_len);
-    }
-    return Status::kSuccess;
-  }
-  keys_out->Clear();
-  return StatusError(StatusCode::kCorrupt,
-                     "unexpected trailing bytes in index key");
-}
-
 // The decoded key image holds exactly the index key columns in key order;
 // any NULL part means the entry was stored through the multi-value list
 // encoding (see Table::IndexInsert), even on a kUnique index.
@@ -207,6 +165,45 @@ StatusOr<std::vector<IndexValueType>> DecodeIndexValues(
 }
 
 }  // namespace
+
+Status IndexScanIterator::DecodeIndexKeyOrComposite(
+    std::string_view raw_key, size_t expected_cols, Row* keys_out,
+    std::string* key_prefix_out, bool* is_composite_out,
+    RowPosition* composite_pos_out) {
+  *is_composite_out = false;
+  if (expected_cols == 0) {
+    if (key_prefix_out != nullptr) {
+      key_prefix_out->assign(raw_key);
+    }
+    return keys_out->TryDecodeMemcomparableFormat(raw_key);
+  }
+  keys_out->values_.clear();
+  keys_out->values_.reserve(expected_cols);
+  std::string_view rest = raw_key;
+  for (size_t i = 0; i < expected_cols; ++i) {
+    Value v;
+    ASSIGN_OR_RETURN(size_t, advanced, v.TryDecodeMemcomparableFormat(rest));
+    rest.remove_prefix(advanced);
+    keys_out->values_.push_back(std::move(v));
+  }
+  const size_t prefix_len = raw_key.size() - rest.size();
+  if (rest.empty()) {
+    if (key_prefix_out != nullptr) {
+      key_prefix_out->assign(raw_key.data(), prefix_len);
+    }
+    return Status::kSuccess;
+  }
+  if (LsmIndex::DecodeSqlCompositePos(rest, composite_pos_out)) {
+    *is_composite_out = true;
+    if (key_prefix_out != nullptr) {
+      key_prefix_out->assign(raw_key.data(), prefix_len);
+    }
+    return Status::kSuccess;
+  }
+  keys_out->Clear();
+  return StatusError(StatusCode::kCorrupt,
+                     "unexpected trailing bytes in index key");
+}
 
 bool IndexScanIterator::IsUnique() const { return index_.IsUnique(); }
 
@@ -488,11 +485,17 @@ void IndexScanIterator::UpdateIteratorState(bool step_backward,
       return;
     }
     std::string value_copy;
+    bool entry_vanished = false;
     const auto read_current_value = [&]() -> std::string_view {
-      return iter_.stable_leaf_cache_
-                 ? (iter_.HasCachedEntry() ? iter_.CachedValue(iter_.idx_)
-                                           : std::string_view{})
-                 : std::string_view(value_copy = iter_.Value());
+      entry_vanished = false;
+      if (iter_.stable_leaf_cache_) {
+        return iter_.HasCachedEntry() ? iter_.CachedValue(iter_.idx_)
+                                      : std::string_view{};
+      }
+      if (!iter_.TryReadLiveValue(&value_copy, &entry_vanished)) {
+        return std::string_view{};
+      }
+      return std::string_view(value_copy);
     };
     std::string_view encoded_value = read_current_value();
     if (iter_.GetStatus() != Status::kSuccess) {
@@ -500,15 +503,14 @@ void IndexScanIterator::UpdateIteratorState(bool step_backward,
       Clear();
       return;
     }
-    // LsmIndexIterator::Value() yields an 8-byte all-zero "empty value
-    // list" when the key vanished between cursor creation and this probe.
-    // Skip the stale entry for single-value, composite, and multi-value scans:
-    // decoding it as a RowPosition fails with kCorrupt, and falling through
-    // on a multi-value scan would Clear() and end the scan prematurely.
+    // Skip stale vanished entries (observed via live re-read) as well as real
+    // persisted 8-byte empty value lists across single-value, composite, and
+    // multi-value scans.
     static constexpr std::array<char, sizeof(uint64_t)> kEmptyList{};
-    while (encoded_value.size() == sizeof(uint64_t) &&
-           encoded_value ==
-               std::string_view(kEmptyList.data(), kEmptyList.size())) {
+    while (entry_vanished ||
+           (encoded_value.size() == sizeof(uint64_t) &&
+            encoded_value ==
+                std::string_view(kEmptyList.data(), kEmptyList.size()))) {
       if (CheckTimeoutOnStep()) {
         return;
       }
@@ -646,6 +648,48 @@ void IndexScanIterator::ResolveRow() const {
     DecodeVisibleRow(std::string_view(heap_images_).substr(offset, size));
     return;
   }
+  // Lock order (docs/lock_order.md): PageRef (rank 2) precedes
+  // IndexReadGuard (rank 3). When this iterator owns index_read_lock_, release
+  // it before taking any PageRef latch in ResolveRow() and re-acquire it only
+  // after every PageRef in this frame has unlocked.
+  struct OwnedIndexReadGuardPause {
+    Transaction& txn;
+    const Index& index;
+    TransactionManager::IndexReadGuard& lock;
+    const bool& invalidated;
+    Status& status;
+    const IndexScanIterator* self;
+    bool active{false};
+
+    OwnedIndexReadGuardPause(Transaction& t, const Index& idx,
+                             TransactionManager::IndexReadGuard& lk,
+                             const bool& inv, Status& st,
+                             const IndexScanIterator* s)
+        : txn(t), index(idx), lock(lk), invalidated(inv), status(st), self(s) {
+      if (lock.HoldsLock()) {
+        active = true;
+        lock = TransactionManager::IndexReadGuard{};
+      }
+    }
+    OwnedIndexReadGuardPause(const OwnedIndexReadGuardPause&) = delete;
+    OwnedIndexReadGuardPause& operator=(const OwnedIndexReadGuardPause&) =
+        delete;
+    OwnedIndexReadGuardPause(OwnedIndexReadGuardPause&&) = delete;
+    OwnedIndexReadGuardPause& operator=(OwnedIndexReadGuardPause&&) = delete;
+    ~OwnedIndexReadGuardPause() {
+      if (!active || invalidated || status != Status::kSuccess) {
+        return;
+      }
+      lock = txn.AcquireIndexReadGuard(index.Root());
+      if (!lock.HoldsLock() && txn.HasTransactionManager()) {
+        status = Status::kConflicts;
+        const_cast<IndexScanIterator*>(self)->Clear();
+        self->current_row_.Clear();
+        self->current_row_resolved_ = true;
+      }
+    }
+  } index_guard_pause(txn_, index_, index_read_lock_, invalidated_, status_,
+                      this);
   StatusOr<PageRef> ref = txn_.GetPageManager()->GetPage(pos_.page_id, true);
   if (!ref.HasValue()) {
     // const method: record the failure through the mutable sticky status.
@@ -867,9 +911,18 @@ bool IndexScanIterator::ReloadResolveHeadValueList() {
   // list must advance to the next key rather than end the scan. Check
   // iter_.GetStatus() before decoding so a failed live re-read propagates its
   // original I/O or corruption status.
-  const std::string raw = iter_.Value();
-  if (iter_.GetStatus() != Status::kSuccess) {
-    status_ = iter_.GetStatus();
+  std::string raw;
+  bool vanished = false;
+  if (!iter_.TryReadLiveValue(&raw, &vanished)) {
+    if (iter_.GetStatus() != Status::kSuccess) {
+      status_ = iter_.GetStatus();
+      Clear();
+      return false;
+    }
+    if (vanished) {
+      value_list_.clear();
+      return true;
+    }
     Clear();
     return false;
   }

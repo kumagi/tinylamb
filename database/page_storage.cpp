@@ -209,6 +209,26 @@ StatusOr<std::unique_ptr<PageStorage>> PageStorage::Create(
                 return c >= '0' && c <= '9';
               });
             };
+            const auto valid_backup_tag = [&](std::string_view s) {
+              if (s.empty()) {
+                return false;
+              }
+              size_t pos = 0;
+              while (pos < s.size()) {
+                const size_t dot = s.find('.', pos);
+                const std::string_view part = (dot == std::string_view::npos)
+                                                  ? s.substr(pos)
+                                                  : s.substr(pos, dot - pos);
+                if (!all_digits(part)) {
+                  return false;
+                }
+                if (dot == std::string_view::npos) {
+                  return true;
+                }
+                pos = dot + 1;
+              }
+              return false;  // trailing '.'
+            };
             bool is_primary = all_digits(suffix);
             bool is_backup = false;
             if (!is_primary) {
@@ -216,7 +236,8 @@ StatusOr<std::unique_ptr<PageStorage>> PageStorage::Create(
               if (bak_pos != std::string::npos) {
                 is_backup =
                     all_digits(std::string_view(suffix).substr(0, bak_pos)) &&
-                    all_digits(std::string_view(suffix).substr(bak_pos + 5));
+                    valid_backup_tag(
+                        std::string_view(suffix).substr(bak_pos + 5));
               }
             }
             if (!is_primary && !is_backup) {

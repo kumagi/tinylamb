@@ -41,7 +41,7 @@ class Page {
   Page() = default;
 
   void PageInit(page_id_t pid, PageType type) {
-    type_ = type;
+    type_.store(type, std::memory_order_release);
     page_id_ = pid;
     page_lsn_ = 0;
     recovery_lsn_ = 0;
@@ -86,7 +86,9 @@ class Page {
     return body.row_page.SetPrevPage(page_id_, txn, prev);
   }
 
-  [[nodiscard]] PageType Type() const { return type_; }
+  [[nodiscard]] PageType Type() const {
+    return type_.load(std::memory_order_acquire);
+  }
   [[nodiscard]] page_id_t PageID() const { return page_id_; }
   [[nodiscard]] lsn_t PageLSN() const { return page_lsn_; }
   // LSN fields are read by checkpoint liveness snapshots (max_dirty_lsn).
@@ -104,7 +106,7 @@ class Page {
   // recLSN is monotonic (SetRecLSN keeps the minimum); no reset accessor.
   // Note: integrity CRCs live on the serialized block (page_manager.cpp), not
   // on the in-memory Page; there is no page-level SetChecksum API.
-  [[nodiscard]] bool IsValid() const { return type_ == PageType::kRowPage; }
+  [[nodiscard]] bool IsValid() const { return Type() == PageType::kRowPage; }
   [[nodiscard]] std::shared_mutex* Latch() const { return &latch_; }
   void SetExclusiveOwner(std::thread::id id) const {
     exclusive_owner_.store(id, std::memory_order_release);
@@ -130,13 +132,15 @@ class Page {
     evicted_.store(evicted, std::memory_order_release);
   }
   void MarkReferenced() noexcept {
-    referenced_.store(true, std::memory_order_relaxed);
+    if (!referenced_.load(std::memory_order_relaxed)) {
+      referenced_.store(true, std::memory_order_relaxed);
+    }
   }
   bool TakeReferenced() noexcept {
     return referenced_.exchange(false, std::memory_order_relaxed);
   }
 
-  PageType type_{PageType::kUnknown};
+  std::atomic<PageType> type_{PageType::kUnknown};
   page_id_t page_id_{0};
   lsn_t page_lsn_{0};
   lsn_t recovery_lsn_{0};

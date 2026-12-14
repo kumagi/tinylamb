@@ -28,6 +28,8 @@
 #include <utility>
 #include <vector>
 
+#include "common/hash.hpp"
+
 namespace tinylamb {
 
 namespace {
@@ -395,12 +397,6 @@ StatusOr<Numeric128> AddSubImpl(const Numeric128& lhs, const Numeric128& rhs,
                        std::string("NUMERIC overflow in ") + op_name);
   }
   return FromSignedU128(res_neg, res_mag.ToU128(), target_scale);
-}
-
-inline uint64_t Mix64(uint64_t z) noexcept {
-  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-  return z ^ (z >> 31);
 }
 
 inline void AppendBe16(std::string* out, uint16_t v) {
@@ -997,8 +993,8 @@ int Numeric128::CompareWithDouble(double d) const noexcept {
 
   if (raw_exp == 0x7FF) {
     if (frac != 0) {
-      // NaN: ordered greater than all finite values.
-      return -1;
+      // GoogleSQL ordering: NaN sorts before all non-NaN numbers.
+      return 1;
     }
     return d_neg ? 1 : -1;
   }
@@ -1049,7 +1045,7 @@ int Numeric128::CompareWithDouble(double d) const noexcept {
 
 uint64_t Numeric128::Hash() const noexcept {
   if (IsZero()) {
-    return Mix64(0x9e3779b97f4a7c15ULL);
+    return SplitMix64Finalizer(0x9e3779b97f4a7c15ULL);
   }
   u128 mag = AbsU128(*this);
   auto eff_scale = static_cast<int32_t>(scale_);
@@ -1059,11 +1055,12 @@ uint64_t Numeric128::Hash() const noexcept {
   }
   const auto lo = static_cast<uint64_t>(mag);
   const auto hi = static_cast<uint64_t>(mag >> 64);
-  uint64_t h = Mix64(lo ^ 0x9e3779b97f4a7c15ULL);
-  h ^= Mix64(hi + 0xbf58476d1ce4e5b9ULL);
-  h ^= Mix64((static_cast<uint64_t>(static_cast<uint32_t>(eff_scale)) << 1) |
-             (IsNegative() ? 1ULL : 0ULL));
-  return Mix64(h);
+  uint64_t h = SplitMix64Finalizer(lo ^ 0x9e3779b97f4a7c15ULL);
+  h ^= SplitMix64Finalizer(hi + 0xbf58476d1ce4e5b9ULL);
+  h ^= SplitMix64Finalizer(
+      (static_cast<uint64_t>(static_cast<uint32_t>(eff_scale)) << 1) |
+      (IsNegative() ? 1ULL : 0ULL));
+  return SplitMix64Finalizer(h);
 }
 
 namespace {

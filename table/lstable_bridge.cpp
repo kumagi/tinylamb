@@ -26,14 +26,14 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "common/flat_hash_map.hpp"
 #include "common/log_message.hpp"
 #include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
@@ -262,13 +262,92 @@ bool DecodeRowImageIntoBlock(std::string_view image, slot_t slot_id,
   return true;
 }
 
+template <typename Map>
+constexpr size_t FlatMapSlotBytes() noexcept {
+  return sizeof(uint8_t) + sizeof(typename Map::value_type);
+}
+
+template <typename Map>
+bool ReserveFlatMapForCount(Map* map, size_t count, ProcessMemoryCharge* charge,
+                            size_t* charged_bytes) {
+  if (count == 0) {
+    return true;
+  }
+  constexpr size_t kMinCap = 16;
+  constexpr size_t kMaxCap = size_t{1} << (sizeof(size_t) * 8 - 1);
+  if (count > (kMaxCap / 4) * 3) {
+    return false;
+  }
+  const size_t min_slots = (count * 4 + 2) / 3;
+  const size_t want_cap = std::bit_ceil(std::max(kMinCap, min_slots));
+  if (want_cap <= map->capacity()) {
+    return true;
+  }
+  constexpr size_t kSlotBytes = FlatMapSlotBytes<Map>();
+  if (want_cap > std::numeric_limits<size_t>::max() / kSlotBytes) {
+    return false;
+  }
+  const size_t new_bytes = want_cap * kSlotBytes;
+  if (!charge->TryAdd(new_bytes)) {
+    return false;
+  }
+  map->reserve(count);
+  const size_t old_bytes = *charged_bytes;
+  if (old_bytes > 0) {
+    charge->Release(old_bytes);
+  }
+  const size_t actual_bytes = map->MemoryBytes();
+  if (actual_bytes < new_bytes) {
+    charge->Release(new_bytes - actual_bytes);
+  }
+  *charged_bytes = actual_bytes;
+  return true;
+}
+
+template <typename Map, typename Key>
+bool TryEmplaceFlatMapKey(Map* map, const Key& key, ProcessMemoryCharge* charge,
+                          size_t* charged_bytes, size_t max_map_bytes,
+                          bool* inserted) {
+  *inserted = false;
+  if (map->capacity() != 0 && (map->size() + 1) * 4 <= map->capacity() * 3) {
+    *inserted = map->try_emplace(key, 0).second;
+    return true;
+  }
+  if (map->contains(key)) {
+    return true;
+  }
+  constexpr size_t kMinCap = 16;
+  const size_t old_cap = map->capacity();
+  if (old_cap > std::numeric_limits<size_t>::max() / 2) {
+    return false;
+  }
+  const size_t next_cap = old_cap == 0 ? kMinCap : old_cap * 2;
+  constexpr size_t kSlotBytes = FlatMapSlotBytes<Map>();
+  if (next_cap > std::numeric_limits<size_t>::max() / kSlotBytes) {
+    return false;
+  }
+  const size_t next_bytes = next_cap * kSlotBytes;
+  if (next_bytes > max_map_bytes) {
+    return false;
+  }
+  const size_t target_count = (next_cap / 4) * 3;
+  if (!ReserveFlatMapForCount(map, target_count, charge, charged_bytes)) {
+    return false;
+  }
+  *inserted = map->try_emplace(key, 0).second;
+  return true;
+}
+
 // Keep repeated, high-cardinality text shared across page blocks. This is a
 // data encoding, built independently of queries, with codes sorted in byte
 // order so future equality/range kernels can stay in the code domain.
 void BuildWideStringDictionary(LSTableStore* store, slot_t column_index,
                                size_t* summary_budget) {
   auto& dictionary = store->dictionaries[column_index];
-  std::unordered_map<std::string_view, uint32_t> codes;
+  // Declare charge before map so the map releases its buffers first on return.
+  ProcessMemoryCharge scratch_charge(MemoryPoolKind::kColumnar);
+  FlatHashMap<std::string_view, uint32_t> codes;
+  size_t codes_bytes = 0;
   size_t dictionary_bytes = 0;
   size_t source_bytes = 0;
   for (const auto& block : store->blocks) {
@@ -286,10 +365,22 @@ void BuildWideStringDictionary(LSTableStore* store, slot_t column_index,
         continue;
       }
       const auto value = column.VarcharAt(r);
-      const auto [unused, inserted] = codes.try_emplace(value, 0);
+      bool inserted = false;
+      if (!TryEmplaceFlatMapKey(&codes, value, &scratch_charge, &codes_bytes,
+                                std::numeric_limits<size_t>::max(),
+                                &inserted)) {
+        return;
+      }
       if (inserted) {
-        dictionary_bytes += sizeof(std::string) + value.size();
-        if (codes.size() >= UINT32_MAX || dictionary_bytes > dictionary_limit) {
+        if (value.size() > dictionary_limit ||
+            sizeof(std::string) > dictionary_limit - value.size() ||
+            dictionary_bytes >
+                dictionary_limit - (sizeof(std::string) + value.size())) {
+          return;
+        }
+        dictionary_bytes +=
+            sizeof(std::string) + value.size() + (value.size() > 15 ? 1 : 0);
+        if (codes.size() >= UINT32_MAX) {
           return;
         }
       }
@@ -300,7 +391,14 @@ void BuildWideStringDictionary(LSTableStore* store, slot_t column_index,
   }
   const uint8_t width = codes.size() < UINT16_MAX ? 2 : 4;
   const auto bits = static_cast<uint8_t>(std::bit_width(codes.size()));
+  if (bits > 0 &&
+      store->total_rows > (std::numeric_limits<uint64_t>::max() - 64) / bits) {
+    return;
+  }
   const uint64_t stream_bytes = ((store->total_rows * bits + 7) / 8) + 7;
+  if (stream_bytes > std::numeric_limits<size_t>::max() - dictionary_bytes) {
+    return;
+  }
   const uint64_t encoded_bytes = dictionary_bytes + stream_bytes;
   // Estimate owned string metadata as well as payload and codes. Any
   // estimated saving is useful: a fixed extra percentage discards compact
@@ -309,72 +407,92 @@ void BuildWideStringDictionary(LSTableStore* store, slot_t column_index,
   if (encoded_bytes >= source_bytes) {
     return;
   }
-  dictionary.entries.reserve(codes.size());
-  for (const auto& [value, unused] : codes) {
-    dictionary.entries.emplace_back(value);
+  // Account dictionary entries and code stream before allocating so peak
+  // coexistence with source varchar buffers respects the columnar budget.
+  if (!scratch_charge.TryAdd(static_cast<size_t>(encoded_bytes))) {
+    return;
   }
-  std::ranges::sort(dictionary.entries);
-  dictionary.codes_follow_string_order =
-      std::adjacent_find(dictionary.entries.begin(), dictionary.entries.end(),
-                         [](const auto& a, const auto& b) {
-                           return CompareVarCharForOrderBy(a, b, false) >= 0;
-                         }) == dictionary.entries.end();
-  // The encoding must preserve the original bytes even when Value treats
-  // two spellings as equal. Record only a proof that codes can serve as
-  // equality keys; no row counts or query results are retained here.
-  struct Hash {
-    const std::vector<std::string>* entries;
-    size_t operator()(uint32_t code) const {
-      Value value;
-      value.type = ValueType::kVarChar;
-      value.value.varchar_value = (*entries)[code];
-      return std::hash<Value>()(value);
+  bool keep_summary = false;
+  try {
+    dictionary.entries.reserve(codes.size());
+    for (const auto& [value, unused] : codes) {
+      dictionary.entries.emplace_back(value);
     }
-  };
-  struct Equal {
-    const std::vector<std::string>* entries;
-    bool operator()(uint32_t left, uint32_t right) const {
-      Value lhs;
-      lhs.type = ValueType::kVarChar;
-      lhs.value.varchar_value = (*entries)[left];
-      Value rhs;
-      rhs.type = ValueType::kVarChar;
-      rhs.value.varchar_value = (*entries)[right];
-      return lhs == rhs;
+    std::ranges::sort(dictionary.entries);
+    dictionary.codes_follow_string_order =
+        std::adjacent_find(dictionary.entries.begin(), dictionary.entries.end(),
+                           [](const auto& a, const auto& b) {
+                             return CompareVarCharForOrderBy(a, b, false) >= 0;
+                           }) == dictionary.entries.end();
+    // The encoding must preserve the original bytes even when Value treats
+    // two spellings as equal. Record only a proof that codes can serve as
+    // equality keys; no row counts or query results are retained here.
+    struct Hash {
+      const std::vector<std::string>* entries;
+      uint64_t operator()(uint32_t code) const {
+        Value value;
+        value.type = ValueType::kVarChar;
+        value.value.varchar_value = (*entries)[code];
+        return static_cast<uint64_t>(std::hash<Value>()(value));
+      }
+    };
+    struct Equal {
+      const std::vector<std::string>* entries;
+      bool operator()(uint32_t left, uint32_t right) const {
+        Value lhs;
+        lhs.type = ValueType::kVarChar;
+        lhs.value.varchar_value = (*entries)[left];
+        Value rhs;
+        rhs.type = ValueType::kVarChar;
+        rhs.value.varchar_value = (*entries)[right];
+        return lhs == rhs;
+      }
+    };
+    dictionary.bytewise_equality = false;
+    {
+      FlatHashMap<uint32_t, uint8_t, Hash, Equal> peers(
+          0, Hash{&dictionary.entries}, Equal{&dictionary.entries});
+      size_t peers_bytes = 0;
+      if (ReserveFlatMapForCount(&peers, dictionary.entries.size(),
+                                 &scratch_charge, &peers_bytes)) {
+        dictionary.bytewise_equality = true;
+        for (size_t i = 0; i < dictionary.entries.size(); ++i) {
+          if (!peers.try_emplace(static_cast<uint32_t>(i), 0).second) {
+            dictionary.bytewise_equality = false;
+            break;
+          }
+        }
+      }
+      peers.clear();
+      peers.shrink_to_fit();
+      scratch_charge.Release(peers_bytes);
     }
-  };
-  std::unordered_set<uint32_t, Hash, Equal> peers(0, Hash{&dictionary.entries},
-                                                  Equal{&dictionary.entries});
-  peers.reserve(dictionary.entries.size());
-  dictionary.bytewise_equality = true;
-  for (size_t i = 0; i < dictionary.entries.size(); ++i) {
-    if (!peers.insert(static_cast<uint32_t>(i)).second) {
-      dictionary.bytewise_equality = false;
-      break;
+    // The discovery views point into source blocks. Rebind all map keys to
+    // owned dictionary strings before replacing any block's source bytes.
+    codes.clear();
+    for (size_t i = 0; i < dictionary.entries.size(); ++i) {
+      codes.emplace(dictionary.entries[i], static_cast<uint32_t>(i));
     }
-  }
-  // The discovery views point into source blocks. Rebind all map keys to
-  // owned dictionary strings before replacing any block's source bytes.
-  codes.clear();
-  for (size_t i = 0; i < dictionary.entries.size(); ++i) {
-    codes.emplace(dictionary.entries[i], static_cast<uint32_t>(i));
-  }
-  dictionary.wide_code_bytes = width;
-  dictionary.packed_code_bits = bits;
-  dictionary.packed_code_count = static_cast<size_t>(store->total_rows);
-  dictionary.wide_codes.resize(static_cast<size_t>(stream_bytes), 0);
-  const uint64_t summary_bytes =
-      (codes.size() + 1) *
-      (sizeof(int64_t) + sizeof(uint64_t) + sizeof(uint32_t));
-  const bool keep_summary =
-      store->total_rows <= static_cast<uint64_t>(INT64_MAX) &&
-      summary_bytes <= *summary_budget &&
-      summary_bytes < source_bytes - encoded_bytes;
-  if (keep_summary) {
-    *summary_budget -= summary_bytes;
-    dictionary.code_counts.resize(codes.size() + 1, 0);
-    dictionary.code_first_row.resize(codes.size() + 1, UINT64_MAX);
-    dictionary.encounter_codes.reserve(codes.size() + 1);
+    dictionary.wide_code_bytes = width;
+    dictionary.packed_code_bits = bits;
+    dictionary.packed_code_count = static_cast<size_t>(store->total_rows);
+    dictionary.wide_codes.resize(static_cast<size_t>(stream_bytes), 0);
+    const uint64_t summary_bytes =
+        (codes.size() + 1) *
+        (sizeof(int64_t) + sizeof(uint64_t) + sizeof(uint32_t));
+    keep_summary = store->total_rows <= static_cast<uint64_t>(INT64_MAX) &&
+                   summary_bytes <= *summary_budget &&
+                   summary_bytes < source_bytes - encoded_bytes &&
+                   scratch_charge.TryAdd(static_cast<size_t>(summary_bytes));
+    if (keep_summary) {
+      dictionary.code_counts.resize(codes.size() + 1, 0);
+      dictionary.code_first_row.resize(codes.size() + 1, UINT64_MAX);
+      dictionary.encounter_codes.reserve(codes.size() + 1);
+      *summary_budget -= summary_bytes;
+    }
+  } catch (const std::bad_alloc&) {
+    dictionary = LSTableColumnDictionary{};
+    return;
   }
   size_t row_offset = 0;
   for (auto& block : store->blocks) {
@@ -437,48 +555,78 @@ bool ProveIntegerUniqueness(const LSTableStore& store, slot_t column) {
   if (store.total_rows == 0 || store.total_rows > kMaxRows) {
     return false;
   }
-  std::vector<int64_t> values;
-  values.reserve(std::min<size_t>(4096, store.total_rows));
-  for (const auto& block : store.blocks) {
-    const auto& cells = block.columns[column].int_cells;
-    const size_t count = std::min<size_t>(4096 - values.size(), cells.size());
-    values.insert(values.end(), cells.begin(),
-                  cells.begin() + static_cast<std::ptrdiff_t>(count));
-    if (values.size() == 4096) {
-      break;
-    }
-  }
-  std::ranges::sort(values);
-  if (std::adjacent_find(values.begin(), values.end()) != values.end()) {
+  // Declare charge before vector so the buffer is freed before release.
+  ProcessMemoryCharge scratch_charge(MemoryPoolKind::kColumnar);
+  const size_t sample_count = std::min<size_t>(4096, store.total_rows);
+  const size_t sample_bytes = sample_count * sizeof(int64_t);
+  if (!scratch_charge.TryAdd(sample_bytes)) {
     return false;
   }
-  values.clear();
-  values.reserve(store.total_rows);
-  for (const auto& block : store.blocks) {
-    const auto& cells = block.columns[column].int_cells;
-    if (cells.size() != block.row_count) {
+  try {
+    std::vector<int64_t> values;
+    values.reserve(sample_count);
+    for (const auto& block : store.blocks) {
+      const auto& cells = block.columns[column].int_cells;
+      const size_t count =
+          std::min<size_t>(sample_count - values.size(), cells.size());
+      values.insert(values.end(), cells.begin(),
+                    cells.begin() + static_cast<std::ptrdiff_t>(count));
+      if (values.size() == sample_count) {
+        break;
+      }
+    }
+    std::ranges::sort(values);
+    if (std::adjacent_find(values.begin(), values.end()) != values.end()) {
       return false;
     }
-    values.insert(values.end(), cells.begin(), cells.end());
-  }
-  if (values.size() != store.total_rows) {
+    const size_t full_bytes =
+        static_cast<size_t>(store.total_rows) * sizeof(int64_t);
+    if (full_bytes > sample_bytes && !scratch_charge.TryAdd(full_bytes)) {
+      return false;
+    }
+    values.clear();
+    if (full_bytes > sample_bytes) {
+      values.reserve(static_cast<size_t>(store.total_rows));
+      scratch_charge.Release(sample_bytes);
+    }
+    for (const auto& block : store.blocks) {
+      const auto& cells = block.columns[column].int_cells;
+      if (cells.size() != block.row_count ||
+          cells.size() >
+              static_cast<size_t>(store.total_rows) - values.size()) {
+        return false;
+      }
+      values.insert(values.end(), cells.begin(), cells.end());
+    }
+    if (values.size() != store.total_rows) {
+      return false;
+    }
+    std::ranges::sort(values);
+    return std::adjacent_find(values.begin(), values.end()) == values.end();
+  } catch (const std::bad_alloc&) {
     return false;
   }
-  std::ranges::sort(values);
-  return std::adjacent_find(values.begin(), values.end()) == values.end();
 }
 
 void BuildWideIntegerDictionary(LSTableStore* store, slot_t column_index,
                                 ValueType type, size_t* remaining_bytes,
                                 size_t* summary_budget) {
-  std::unordered_map<int64_t, uint32_t> codes;
+  // Declare charge before map so the map releases its buffers first on return.
+  ProcessMemoryCharge scratch_charge(MemoryPoolKind::kColumnar);
+  FlatHashMap<int64_t, uint32_t> codes;
+  size_t codes_bytes = 0;
   for (const auto& block : store->blocks) {
     const auto& column = block.columns[column_index];
     for (size_t row = 0; row < block.row_count; ++row) {
       if (!column.IsNull(row)) {
-        codes.try_emplace(column.int_cells[row], 0);
-        if (codes.size() >= UINT32_MAX ||
-            codes.size() > *remaining_bytes / sizeof(int64_t)) {
+        bool inserted = false;
+        if (!TryEmplaceFlatMapKey(&codes, column.int_cells[row],
+                                  &scratch_charge, &codes_bytes,
+                                  *remaining_bytes, &inserted)) {
+          return;
+        }
+        if (inserted && (codes.size() >= UINT32_MAX ||
+                         codes.size() > *remaining_bytes / sizeof(int64_t))) {
           return;
         }
       }
@@ -495,37 +643,55 @@ void BuildWideIntegerDictionary(LSTableStore* store, slot_t column_index,
   }
   const uint8_t width = codes.size() < UINT16_MAX ? 2 : 4;
   const auto bits = static_cast<uint8_t>(std::bit_width(codes.size()));
+  if (bits > 0 &&
+      store->total_rows > (std::numeric_limits<uint64_t>::max() - 64) / bits) {
+    return;
+  }
   const uint64_t stream_bytes = ((store->total_rows * bits + 7) / 8) + 7;
+  if (stream_bytes >
+      std::numeric_limits<size_t>::max() - (codes.size() * sizeof(int64_t))) {
+    return;
+  }
   const uint64_t bytes = (codes.size() * sizeof(int64_t)) + stream_bytes;
   const uint64_t raw_bytes = store->total_rows * sizeof(int64_t);
   if (bytes > *remaining_bytes || bytes > raw_bytes - (raw_bytes / 5)) {
     return;
   }
+  if (!scratch_charge.TryAdd(static_cast<size_t>(bytes))) {
+    return;
+  }
   auto& dictionary = store->dictionaries[column_index];
-  dictionary.value_type = type;
-  dictionary.int_entries.reserve(codes.size());
-  for (const auto& [value, unused] : codes) {
-    dictionary.int_entries.push_back(value);
-  }
-  std::ranges::sort(dictionary.int_entries);
-  for (size_t code = 0; code < dictionary.int_entries.size(); ++code) {
-    codes[dictionary.int_entries[code]] = static_cast<uint32_t>(code);
-  }
-  dictionary.wide_code_bytes = width;
-  dictionary.packed_code_bits = bits;
-  dictionary.packed_code_count = static_cast<size_t>(store->total_rows);
-  dictionary.wide_codes.resize(static_cast<size_t>(stream_bytes), 0);
-  const uint64_t summary_bytes =
-      (codes.size() + 1) *
-      (sizeof(int64_t) + sizeof(uint64_t) + sizeof(uint32_t));
-  const bool keep_summary =
-      store->total_rows <= static_cast<uint64_t>(INT64_MAX) &&
-      summary_bytes <= *summary_budget && summary_bytes < raw_bytes - bytes;
-  if (keep_summary) {
-    *summary_budget -= summary_bytes;
-    dictionary.code_counts.resize(codes.size() + 1, 0);
-    dictionary.code_first_row.resize(codes.size() + 1, UINT64_MAX);
-    dictionary.encounter_codes.reserve(codes.size() + 1);
+  bool keep_summary = false;
+  try {
+    dictionary.value_type = type;
+    dictionary.int_entries.reserve(codes.size());
+    for (const auto& [value, unused] : codes) {
+      dictionary.int_entries.push_back(value);
+    }
+    std::ranges::sort(dictionary.int_entries);
+    for (size_t code = 0; code < dictionary.int_entries.size(); ++code) {
+      codes[dictionary.int_entries[code]] = static_cast<uint32_t>(code);
+    }
+    dictionary.wide_code_bytes = width;
+    dictionary.packed_code_bits = bits;
+    dictionary.packed_code_count = static_cast<size_t>(store->total_rows);
+    dictionary.wide_codes.resize(static_cast<size_t>(stream_bytes), 0);
+    const uint64_t summary_bytes =
+        (codes.size() + 1) *
+        (sizeof(int64_t) + sizeof(uint64_t) + sizeof(uint32_t));
+    keep_summary = store->total_rows <= static_cast<uint64_t>(INT64_MAX) &&
+                   summary_bytes <= *summary_budget &&
+                   summary_bytes < raw_bytes - bytes &&
+                   scratch_charge.TryAdd(static_cast<size_t>(summary_bytes));
+    if (keep_summary) {
+      dictionary.code_counts.resize(codes.size() + 1, 0);
+      dictionary.code_first_row.resize(codes.size() + 1, UINT64_MAX);
+      dictionary.encounter_codes.reserve(codes.size() + 1);
+      *summary_budget -= summary_bytes;
+    }
+  } catch (const std::bad_alloc&) {
+    dictionary = LSTableColumnDictionary{};
+    return;
   }
   size_t row_offset = 0;
   for (auto& block : store->blocks) {
@@ -1125,28 +1291,6 @@ bool LSTableStore::SupportsSchema(const Schema& schema) noexcept {
   return true;
 }
 
-StatusOr<ExecResult> LSTableStore::ExecuteFragment(const Fragment& fragment,
-                                                   Runtime runtime) const {
-  // UINT64 has a different memcomparable order than the INT64 cells the
-  // chunk stores; decline (as ValidateFragment would for an unsigned
-  // schema) instead of comparing 2^63+1 as a negative number.
-  if (!lstable_schema.has_value() || pax_chunk == nullptr ||
-      pax_chunk->TotalRowCount() != total_rows || has_unsigned_column) {
-    ExecResult rejected;
-    rejected.status = Status::kNotImplemented;
-    rejected.rejected = true;
-    rejected.coverage = Coverage::kNone;
-    return rejected;
-  }
-  ArtifactRef ref;
-  ref.kind = ArtifactRef::Kind::kChunk;
-  ref.chunk = pax_chunk.get();
-  ref.generation = layout_generation;
-  ref.schema = &(*lstable_schema);
-  ArtifactSet artifacts{ref};
-  return Execute(runtime, artifacts, fragment, *lstable_schema);
-}
-
 namespace {
 
 struct AtomicFullPaxRebuildTelemetry {
@@ -1355,7 +1499,9 @@ std::shared_ptr<const PaxChunk> LSTableStore::GetOrBuildFullPaxChunk(
           is_block_lazy ? MaterializeBlockView(bi, &scratch, needed_cols)
                         : &blocks[bi];
       if (blk == nullptr) {
-        full_pax_ready_.store(true, std::memory_order_release);
+        if (!scratch.memory_limited) {
+          full_pax_ready_.store(true, std::memory_order_release);
+        }
         return nullptr;
       }
       for (uint32_t r = 0; r < blk->row_count; ++r) {
@@ -1394,7 +1540,7 @@ std::shared_ptr<const PaxChunk> LSTableStore::GetOrBuildFullPaxChunk(
               break;
           }
         }
-        Row row(vals);
+        Row row(std::move(vals));
         const std::string key = row.EncodeKeyMemcomparableFormat(lst_schema);
         const size_t row_size = row.Size();
         constexpr size_t kMaxBlobBytes = std::numeric_limits<uint32_t>::max();
@@ -1411,7 +1557,23 @@ std::shared_ptr<const PaxChunk> LSTableStore::GetOrBuildFullPaxChunk(
         const size_t old_sz = blob.size();
         const size_t needed_blob_bytes =
             old_sz + sizeof(be_len) + key.size() + row_size;
-        if (needed_blob_bytes > charged_blob_bytes) {
+        if (needed_blob_bytes > blob.capacity()) {
+          const size_t cap_doubled = blob.capacity() <= kMaxBlobBytes / 2
+                                         ? blob.capacity() * 2
+                                         : kMaxBlobBytes;
+          const size_t next_cap = std::max(needed_blob_bytes, cap_doubled);
+          if (next_cap > charged_blob_bytes) {
+            const size_t delta = next_cap - charged_blob_bytes;
+            if (!build_charge.TryAddWithReclaim(delta)) {
+              LOG(WARN)
+                  << "Full PaxChunk build aborted: memory budget declined "
+                  << delta << " additional bytes";
+              return nullptr;
+            }
+            charged_blob_bytes = next_cap;
+          }
+          blob.reserve(next_cap);
+        } else if (needed_blob_bytes > charged_blob_bytes) {
           const size_t delta = needed_blob_bytes - charged_blob_bytes;
           if (!build_charge.TryAddWithReclaim(delta)) {
             LOG(WARN) << "Full PaxChunk build aborted: memory budget declined "
@@ -1427,16 +1589,37 @@ std::shared_ptr<const PaxChunk> LSTableStore::GetOrBuildFullPaxChunk(
         const auto row_off = static_cast<uint32_t>(blob.size());
         row_buf.resize(row_size);
         row.Serialize(row_buf.data());
+        vals = std::move(row.values_);
         blob.insert(blob.end(), row_buf.begin(), row_buf.end());
         index.emplace_back(key_off, row_off, false);
       }
     }
     if (std::cmp_equal(row_id, total_rows)) {
       const uint64_t serialized_bytes = blob.size();
-      if (serialized_bytes > 0 && !build_charge.TryAddWithReclaim(
-                                      static_cast<size_t>(serialized_bytes))) {
+      uint64_t est_pax_work =
+          (total_rows * static_cast<uint64_t>(lst_schema.ColumnCount()) *
+           8ULL) +
+          (64ULL << 10) + (total_rows * sizeof(int64_t));
+      if (::tinylamb::platform::GetEnv("TINYLAMB_NO_HASH_IDX") == nullptr) {
+        const size_t slots_per_row =
+            ::tinylamb::platform::GetEnv("TINYLAMB_SMALL_HASH_IDX") != nullptr
+                ? 2
+                : 4;
+        const size_t hash_slots = std::bit_ceil(std::max<size_t>(
+            1, static_cast<size_t>(total_rows) * slots_per_row));
+        est_pax_work += static_cast<uint64_t>(hash_slots) * 12ULL;
+      }
+      const uint64_t peak_build_reserve =
+          std::max<uint64_t>(serialized_bytes, est_pax_work);
+      if (peak_build_reserve > std::numeric_limits<size_t>::max()) {
+        full_pax_ready_.store(true, std::memory_order_release);
+        return nullptr;
+      }
+      if (peak_build_reserve > 0 &&
+          !build_charge.TryAddWithReclaim(
+              static_cast<size_t>(peak_build_reserve))) {
         LOG(WARN) << "Full PaxChunk build aborted: memory budget declined "
-                  << serialized_bytes << " bytes for PaxChunk output";
+                  << peak_build_reserve << " bytes for PaxChunk output";
         return nullptr;
       }
       SortedRun run(std::move(blob), std::move(index),
@@ -1464,6 +1647,10 @@ std::shared_ptr<const PaxChunk> LSTableStore::GetOrBuildFullPaxChunk(
         }
       }
     }
+  } catch (const std::bad_alloc&) {
+    full_pax_chunk_.reset();
+    full_pax_memory_charge_.reset();
+    return nullptr;
   } catch (...) {
     full_pax_chunk_.reset();
     full_pax_memory_charge_.reset();
@@ -1597,7 +1784,7 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
   page_id_t page_id = table.FirstPageId();
   page_id_t max_page_id = 0;
   const bool any_version_chains = txn.HasAnyPageVersionChains();
-  std::unordered_set<page_id_t> visited;
+  FlatHashMap<page_id_t, uint8_t> visited;
   uint64_t estimated_bytes = 0;
   auto mem_charge =
       std::make_shared<ProcessMemoryCharge>(MemoryPoolKind::kColumnar);
@@ -1636,7 +1823,13 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
   }
 
   while (page_id != 0) {
-    if (!visited.insert(page_id).second) {
+    bool inserted = false;
+    try {
+      inserted = visited.try_emplace(page_id, 0).second;
+    } catch (const std::bad_alloc&) {
+      return nullptr;
+    }
+    if (!inserted) {
       return nullptr;
     }
     StatusOr<PageRef> page_or = txn.GetPageManager()->GetPage(page_id, true);
@@ -1910,6 +2103,7 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
     page_id = next_page;
   }
 
+  visited = FlatHashMap<page_id_t, uint8_t>{};
   store->memory_charge = std::move(mem_charge);
 
   if (table.LayoutGeneration() != generation || table.RowsRewrittenInPlace() ||
@@ -2039,27 +2233,36 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
         const uint64_t span =
             static_cast<uint64_t>(c_max) - static_cast<uint64_t>(c_min);
         if (span <= 33'554'432ULL && span + 1 >= store->total_rows) {
-          std::vector<uint64_t> seen_bits(
-              static_cast<size_t>((span >> 6U) + 1U), 0ULL);
-          const auto base_u = static_cast<uint64_t>(c_min);
-          bool all_unique = true;
-          for (const LSTablePageBlock& blk : store->blocks) {
-            const int64_t* __restrict cells = blk.columns[c].int_cells.data();
-            for (uint32_t r = 0; r < blk.row_count; ++r) {
-              const uint64_t off = static_cast<uint64_t>(cells[r]) - base_u;
-              const uint64_t mask = uint64_t{1} << (off & 63U);
-              uint64_t& word = seen_bits[static_cast<size_t>(off >> 6U)];
-              if ((word & mask) != 0) {
-                all_unique = false;
-                break;
+          const size_t word_count = static_cast<size_t>((span >> 6U) + 1U);
+          const size_t seen_bytes = word_count * sizeof(uint64_t);
+          ProcessMemoryCharge seen_charge(MemoryPoolKind::kColumnar);
+          if (seen_charge.TryAdd(seen_bytes)) {
+            try {
+              std::vector<uint64_t> seen_bits(word_count, 0ULL);
+              const auto base_u = static_cast<uint64_t>(c_min);
+              bool all_unique = true;
+              for (const LSTablePageBlock& blk : store->blocks) {
+                const int64_t* __restrict cells =
+                    blk.columns[c].int_cells.data();
+                for (uint32_t r = 0; r < blk.row_count; ++r) {
+                  const uint64_t off = static_cast<uint64_t>(cells[r]) - base_u;
+                  const uint64_t mask = uint64_t{1} << (off & 63U);
+                  uint64_t& word = seen_bits[static_cast<size_t>(off >> 6U)];
+                  if ((word & mask) != 0) {
+                    all_unique = false;
+                    break;
+                  }
+                  word |= mask;
+                }
+                if (!all_unique) {
+                  break;
+                }
               }
-              word |= mask;
-            }
-            if (!all_unique) {
-              break;
+              strict_monotonic = all_unique;
+            } catch (const std::bad_alloc&) {
+              strict_monotonic = false;
             }
           }
-          strict_monotonic = all_unique;
         }
       }
       store->column_is_monotonic[c] = monotonic ? 1 : 0;
@@ -2458,6 +2661,8 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
   if (store->total_rows >= 8192) {
     const size_t bit_count = std::min<size_t>(
         BloomRuntimeFilter::BitsForKeys(store->total_rows), size_t{1} << 24);
+    const size_t bloom_bytes = (bit_count / 64) * sizeof(uint64_t);
+    ProcessMemoryCharge bloom_scratch(MemoryPoolKind::kColumnar);
     for (slot_t c = 0; c < col_count; ++c) {
       if (!store->HasColumn(c)) {
         continue;
@@ -2468,6 +2673,9 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
           // An all-NULL column stores the inverted sentinel
           // (min=INT64_MAX > max=INT64_MIN); skip it like a constant one.
           store->column_min_int[c] >= store->column_max_int[c]) {
+        continue;
+      }
+      if (!bloom_scratch.TryAdd(bloom_bytes)) {
         continue;
       }
       std::vector<uint64_t> bits(bit_count / 64);
@@ -3515,8 +3723,8 @@ std::shared_ptr<const LSTableStore> GetOrBuildLSTableStore(
     };
     struct FullBuildSingleflight {
       std::mutex mu;
-      std::unordered_map<FullBuildKey, std::shared_ptr<InflightFullBuild>,
-                         FullBuildKeyHash>
+      FlatHashMap<FullBuildKey, std::shared_ptr<InflightFullBuild>,
+                  FullBuildKeyHash>
           inflight;
     };
     static auto* sf = new FullBuildSingleflight();

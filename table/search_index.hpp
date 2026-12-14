@@ -3,6 +3,7 @@
 #define TINYLAMB_TABLE_SEARCH_INDEX_HPP
 
 #include <cstddef>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -77,6 +78,9 @@ struct SearchCandidates {
   // term) and how many of them were read, rarest first.
   size_t lists_total{0};
   size_t lists_read{0};
+  // Retains ProcessMemoryBudget::Global() kStorage reservation for `positions`
+  // until the returned SearchCandidates is destroyed.
+  std::shared_ptr<void> memory_guard;
 };
 
 // Candidate rows for SEARCH_SUBSTRING(column, query). A query without terms

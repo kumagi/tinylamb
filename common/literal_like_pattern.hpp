@@ -22,11 +22,8 @@ namespace tinylamb {
 //   - lean/TinylambOpt/LikeUnderscore.lean (raw_like_fast_sound)
 //   - lean/TinylambOpt/LikeShiftAnd.lean (shiftAnd_iff)
 inline std::atomic<bool>& FastLikeDisabledFlag() noexcept {
-  static std::atomic<bool> flag = [] {
-    const char* env =
-        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FAST_LIKE");
-    return env != nullptr && env[0] == '1';
-  }();
+  static std::atomic<bool> flag =
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_FAST_LIKE");
   return flag;
 }
 
@@ -35,9 +32,9 @@ inline void SetFastLikeDisabledForTest(bool disabled) noexcept {
 }
 
 inline void ReloadFastLikeDisabledFromEnv() noexcept {
-  const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FAST_LIKE");
-  FastLikeDisabledFlag().store(env != nullptr && env[0] == '1',
-                               std::memory_order_relaxed);
+  FastLikeDisabledFlag().store(
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_FAST_LIKE"),
+      std::memory_order_relaxed);
 }
 
 // Returns true when `pattern` ends with an unpaired escape backslash (`\`).

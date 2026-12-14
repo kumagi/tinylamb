@@ -329,7 +329,8 @@ TEST(LpBoundStatisticsTest, NormsAndHolderJoinUpperBound) {
   // sides have moderate max degree but concentrated mass.
   Schema m2m_schema("m2m", {Column("k", ValueType::kInt64)});
   StreamingStatsCollector m2m_col(m2m_schema);
-  // 200 distinct keys each appearing 5 times: L1 = 1000, Linf = 5, L2 = sqrt(5000) ~= 70.71.
+  // 200 distinct keys each appearing 5 times: L1 = 1000, Linf = 5, L2 =
+  // sqrt(5000) ~= 70.71.
   for (int i = 0; i < 200; ++i) {
     for (int j = 0; j < 5; ++j) {
       m2m_col.BeginRow();
@@ -340,6 +341,59 @@ TEST(LpBoundStatisticsTest, NormsAndHolderJoinUpperBound) {
   // L1*Linf = 1000*5 = 5000, L2*L2 = 5000 (exact!), cross = 1,000,000.
   EXPECT_NEAR(m2m_stats[0].EstimateLpJoinUpperBound(m2m_stats[0]), 5000.0,
               1e-6);
+}
+
+TEST(LpBoundStatisticsTest, LargePopulationKillswitchAndLinfNoInflation) {
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  constexpr int kRows = 20000;
+
+  StreamingStatsCollector unique_with_sketch(schema);
+  for (int i = 0; i < kRows; ++i) {
+    unique_with_sketch.BeginRow();
+    unique_with_sketch.AddInt(0, i);
+  }
+  const auto unique_stats = unique_with_sketch.FinishStats();
+
+  ASSERT_EQ(unique_stats.size(), 1U);
+  EXPECT_LE(unique_stats[0].DegreeLinfNorm(), 2.0);
+  EXPECT_GE(unique_stats[0].DegreeL2Norm(), std::sqrt(kRows) * 0.5);
+  EXPECT_LE(unique_stats[0].DegreeL2Norm(), std::sqrt(kRows) * 2.0);
+
+  ScopedEnvVar disable_sketch("TINYLAMB_DISABLE_SUBLIME_SKETCH", "1");
+  StreamingStatsCollector skewed_no_sketch(schema);
+  for (int i = 0; i < 4000; ++i) {
+    skewed_no_sketch.BeginRow();
+    skewed_no_sketch.AddInt(0, 0);
+  }
+  for (int i = 1; i <= 16000; ++i) {
+    skewed_no_sketch.BeginRow();
+    skewed_no_sketch.AddInt(0, i);
+  }
+  const auto skewed_stats = skewed_no_sketch.FinishStats();
+
+  ASSERT_EQ(skewed_stats.size(), 1U);
+  EXPECT_GE(skewed_stats[0].DegreeLinfNorm(), 1000.0);
+  EXPECT_LE(skewed_stats[0].DegreeLinfNorm(), static_cast<double>(kRows));
+  EXPECT_GE(skewed_stats[0].DegreeL2Norm(), 1000.0);
+  EXPECT_LE(skewed_stats[0].DegreeL2Norm(), static_cast<double>(kRows));
+}
+
+TEST(LpBoundStatisticsTest, SublimeSketchBailsOutSafelyOnHighCardinality) {
+  ScopedEnvVar enable_sketch("TINYLAMB_DISABLE_SUBLIME_SKETCH", "0");
+  const Schema schema("hc", {Column("k", ValueType::kInt64)});
+  StreamingStatsCollector collector(schema);
+  constexpr int kRows = 25000;
+
+  for (int i = 0; i < kRows; ++i) {
+    collector.BeginRow();
+    collector.AddInt(0, static_cast<int64_t>(i) * 2654435761LL);
+  }
+  const auto stats = collector.FinishStats();
+
+  ASSERT_EQ(stats.size(), 1U);
+  EXPECT_LE(stats[0].DegreeLinfNorm(), 2.0);
+  EXPECT_GT(stats[0].DegreeL2Norm(), 0.0);
+  EXPECT_LE(stats[0].DegreeL2Norm(), static_cast<double>(kRows));
 }
 
 }  // namespace tinylamb

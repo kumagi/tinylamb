@@ -4,10 +4,12 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cmath>
 #include <limits>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/status_or.hpp"
@@ -186,10 +188,18 @@ TEST(CollationTest, NonAsciiAndIntervalTextKeepTheirExistingOrder) {
 }
 
 TEST(CollationTest, CollatedEnumStringsFallBackToByteOrder) {
-  // The compliance catalog ranks TestEnum members by a fixed table. That
-  // ranking is byte-based, so it survives the binary collation and is
-  // deliberately bypassed once the text is folded (folding would miss every
-  // literal).
+  EXPECT_LT(CompareWithCollation(Value("TESTENUM0"), Value("TESTENUMNEGATIVE")),
+            0);
+
+  constexpr std::array<std::pair<std::string_view, int>, 5> kTestEnums{{
+      {"TESTENUMNEGATIVE", 0},
+      {"TESTENUM0", 1},
+      {"TESTENUM1", 2},
+      {"TESTENUM2", 3},
+      {"TESTENUM2147483647", 4},
+  }};
+  const ScopedComplianceEnumRanks enum_scope(kTestEnums);
+
   EXPECT_LT(CompareWithCollation(Value("TESTENUMNEGATIVE"), Value("TESTENUM0")),
             0);
   // Once folded, the same member in another case is a peer: the fixed

@@ -62,19 +62,6 @@ uint32_t DivaRangeFilter::ExtractInfix(std::string_view key,
   return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
 }
 
-std::string DivaRangeFilter::ShortestSeparator(std::string_view prev_max,
-                                               std::string_view next_min) {
-  if (prev_max >= next_min) {
-    return std::string(next_min);
-  }
-  const size_t lcp = LcpLength(prev_max, next_min);
-  // next_min[0 .. lcp] is strictly > prev_max and <= next_min.
-  if (lcp < next_min.size()) {
-    return std::string(next_min.substr(0, lcp + 1));
-  }
-  return std::string(next_min);
-}
-
 void DivaRangeFilter::Build(std::vector<std::string_view> keys) {
   if (!std::is_sorted(keys.begin(), keys.end())) {
     std::sort(keys.begin(), keys.end());
@@ -272,8 +259,9 @@ void DivaRangeFilter::SplitBlock(size_t block_idx) {
 
   Block right_blk;
   right_blk.lcp_len = blk.lcp_len;
-  right_blk.infixes.assign(blk.infixes.begin() + static_cast<std::ptrdiff_t>(mid),
-                           blk.infixes.end());
+  right_blk.infixes.assign(
+      blk.infixes.begin() + static_cast<std::ptrdiff_t>(mid),
+      blk.infixes.end());
   blk.infixes.resize(mid);
 
   pivots_.insert(pivots_.begin() + static_cast<std::ptrdiff_t>(block_idx + 1),
@@ -330,12 +318,11 @@ bool DivaRangeFilter::MayContainRange(std::string_view lo,
     if (starts_before_or_at_block && ends_at_or_after_next) {
       return true;
     }
-    const uint32_t eff_lo = starts_before_or_at_block
-                                ? uint32_t{0}
-                                : ExtractInfix(lo, blk.lcp_len);
-    const uint32_t eff_hi =
-        ends_at_or_after_next ? std::numeric_limits<uint32_t>::max()
-                              : ExtractInfix(hi, blk.lcp_len);
+    const uint32_t eff_lo =
+        starts_before_or_at_block ? uint32_t{0} : ExtractInfix(lo, blk.lcp_len);
+    const uint32_t eff_hi = ends_at_or_after_next
+                                ? std::numeric_limits<uint32_t>::max()
+                                : ExtractInfix(hi, blk.lcp_len);
     if (eff_lo > eff_hi) {
       continue;
     }
@@ -349,13 +336,19 @@ bool DivaRangeFilter::MayContainRange(std::string_view lo,
 }
 
 size_t DivaRangeFilter::MemoryBytes() const {
-  size_t bytes = pivots_.size() * sizeof(std::string);
+  // Exclude sizeof(*this): LsmRunBlockMeta::FilterBytes() adds
+  // sizeof(DivaRangeFilter) separately. Count vector capacities and heap-only
+  // std::string buffers (SSO bytes live inside sizeof(std::string)).
+  const size_t sso_cap = std::string{}.capacity();
+  size_t bytes = pivots_.capacity() * sizeof(std::string);
   for (const auto& p : pivots_) {
-    bytes += p.size();
+    if (p.capacity() > sso_cap) {
+      bytes += p.capacity() + 1;
+    }
   }
-  bytes += blocks_.size() * sizeof(Block);
+  bytes += blocks_.capacity() * sizeof(Block);
   for (const auto& blk : blocks_) {
-    bytes += blk.infixes.size() * sizeof(uint32_t);
+    bytes += blk.infixes.capacity() * sizeof(uint32_t);
   }
   return bytes;
 }

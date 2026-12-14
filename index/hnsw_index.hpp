@@ -25,10 +25,11 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "common/flat_hash_map.hpp"
+#include "common/memory_budget.hpp"
 #include "common/status_or.hpp"
 #include "page/row_position.hpp"
 
@@ -67,6 +68,13 @@ class HnswIndex {
   static constexpr uint16_t kMaxM = 1024;
   static constexpr uint32_t kMaxLevel = 64;
 
+  HnswIndex() = default;
+  HnswIndex(const HnswIndex&) = delete;
+  HnswIndex& operator=(const HnswIndex&) = delete;
+  HnswIndex(HnswIndex&&) = delete;
+  HnswIndex& operator=(HnswIndex&&) = delete;
+  ~HnswIndex() = default;
+
   [[nodiscard]] static StatusOr<std::shared_ptr<HnswIndex>> Build(
       uint16_t dim,
       const std::vector<std::pair<RowPosition, std::string>>& rows,
@@ -88,6 +96,9 @@ class HnswIndex {
   [[nodiscard]] size_t NodeCount() const noexcept { return nodes_.size(); }
   [[nodiscard]] uint32_t MaxLevel() const noexcept { return max_level_; }
   [[nodiscard]] const HnswParams& Params() const noexcept { return params_; }
+  [[nodiscard]] size_t TrackedMemoryBytes() const noexcept {
+    return memory_charge_.Bytes();
+  }
   [[nodiscard]] bool ContainsPosition(RowPosition pos) const noexcept {
     return indexed_positions_.contains(pos);
   }
@@ -138,13 +149,19 @@ class HnswIndex {
   [[nodiscard]] std::vector<uint32_t> SelectNeighborsHeuristic(
       std::vector<std::pair<double, uint32_t>> candidates,
       size_t max_links) const;
+  [[nodiscard]] size_t ComputeGraphBytes() const noexcept;
+  [[nodiscard]] Status EnsureGraphBytes(size_t required_bytes);
+  [[nodiscard]] Status ReconcileMemoryCharge();
 
   uint16_t dim_{0};
   HnswParams params_{};
   uint32_t entry_point_{0};
   uint32_t max_level_{0};
+  // Declare before nodes_ and indexed_positions_ so graph heap allocations
+  // are freed before releasing the storage budget charge on destruction.
+  ProcessMemoryCharge memory_charge_{MemoryPoolKind::kStorage};
   std::vector<Node> nodes_;
-  std::unordered_set<RowPosition, RowPositionHash> indexed_positions_;
+  FlatHashMap<RowPosition, uint8_t, RowPositionHash> indexed_positions_;
 };
 
 }  // namespace tinylamb

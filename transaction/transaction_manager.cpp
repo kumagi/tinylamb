@@ -24,6 +24,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -33,6 +34,7 @@
 #include <optional>
 #include <ranges>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -97,10 +99,8 @@ bool ProgressResetDisabledFromEnv() {
   thread_local bool cached_val = false;
   const uint64_t gen = ::tinylamb::platform::EnvGeneration();
   if (cached_gen != gen) [[unlikely]] {
-    const char* raw =
-        ::tinylamb::platform::GetEnv("TINYLAMB_INTENT_NO_PROGRESS_RESET");
     cached_val =
-        raw != nullptr && raw[0] != '\0' && std::string_view(raw) != "0";
+        ::tinylamb::platform::EnvTruthy("TINYLAMB_INTENT_NO_PROGRESS_RESET");
     cached_gen = gen;
   }
   return cached_val;
@@ -205,17 +205,23 @@ TransactionManager::~TransactionManager() {
     }
   }
   dropped_hooks.clear();
+  std::shared_ptr<SpilledVersionSegment> dropped_active_seg;
   {
     std::scoped_lock spill_lk(version_spill_mu_);
-    active_version_segment_.reset();
+    dropped_active_seg = std::move(active_version_segment_);
     active_version_segment_bytes_ = 0;
   }
+  dropped_active_seg.reset();
   for (VersionShard& shard : version_shards_) {
-    std::scoped_lock lock(shard.mutex);
-    for (const auto& [rp, chain] : shard.versions) {
-      ReleaseChainPayloadBytes(chain);
+    decltype(shard.versions) dead_versions;
+    {
+      std::scoped_lock lock(shard.mutex);
+      for (const auto& [rp, chain] : shard.versions) {
+        ReleaseChainPayloadBytes(chain);
+      }
+      dead_versions.swap(shard.versions);
     }
-    shard.versions.clear();
+    dead_versions.clear();
   }
   const size_t remaining_ktx =
       version_payload_kTx_charged_.exchange(0, std::memory_order_relaxed);
@@ -819,19 +825,9 @@ Status TransactionManager::PreCommit(Transaction& txn,
           fail_stop_.store(true, std::memory_order_release);
         }
       }
-      try {
-        AbortVersions(txn);
-      } catch (...) {  // NOLINT(bugprone-empty-catch)
-        // Logged/fail-stopped above when it matters; keep releasing state.
-      }
-      if (page_manager_ != nullptr) {
-        page_manager_->AbortOutOfLineValues(txn.ID());
-      }
-      try {
-        ForgetTransaction(txn);
-      } catch (...) {  // NOLINT(bugprone-empty-catch)
-        // The destructor's FinishRunningNoexcept retries the release.
-      }
+      AbortVersionsNoexcept(txn, "precommit-append-failure");
+      AbortOutOfLineValuesNoexcept(txn.ID(), "precommit-append-failure");
+      ForgetTransactionNoexcept(txn, "precommit-append-failure");
       return append_status;
     }
     try {
@@ -860,11 +856,8 @@ Status TransactionManager::PreCommit(Transaction& txn,
         txn.SetStatus(TransactionStatus::kCommitted);
         release_layout_guards();
         RemoveWaitForEdgesOf(txn.ID());
-        try {
-          AbortVersions(txn);
-        } catch (...) {  // NOLINT(bugprone-empty-catch)
-        }
-        ForgetTransaction(txn);
+        AbortVersionsNoexcept(txn, "precommit-publish-failure");
+        ForgetTransactionNoexcept(txn, "precommit-publish-failure");
         // P2995: propagate the cause (CommitVersions' kNoSpace included);
         // flattening to kRuntimeError here stripped the reason from the
         // Status -> SQLSTATE mapping the server performs upstream.
@@ -893,24 +886,10 @@ Status TransactionManager::PreCommit(Transaction& txn,
                  << txn.ID() << ": " << error.what();
       fail_stop_.store(true, std::memory_order_release);
       txn.SetStatus(TransactionStatus::kCommitted);
-      try {
-        RemoveWaitForEdgesOf(txn.ID());
-      } catch (...) {  // NOLINT(bugprone-empty-catch) best-effort cleanup
-                       // during fail-stop without allocating
-      }
-      try {
-        AbortVersions(txn);
-      } catch (...) {  // NOLINT(bugprone-empty-catch) best-effort cleanup
-                       // during fail-stop without allocating
-      }
-      if (page_manager_ != nullptr) {
-        try {
-          page_manager_->AbortOutOfLineValues(txn.ID());
-        } catch (...) {  // NOLINT(bugprone-empty-catch) best-effort cleanup
-                         // during fail-stop without allocating
-        }
-      }
-      ForgetTransaction(txn);
+      RemoveWaitForEdgesOfNoexcept(txn.ID(), "precommit-std-exception");
+      AbortVersionsNoexcept(txn, "precommit-std-exception");
+      AbortOutOfLineValuesNoexcept(txn.ID(), "precommit-std-exception");
+      ForgetTransactionNoexcept(txn, "precommit-std-exception");
       // P2995: keep the causal code (bad_alloc -> kNoSpace) instead of
       // flattening to kRuntimeError.
       return StatusFromCurrentException("PreCommit failed mid-publication");
@@ -919,24 +898,10 @@ Status TransactionManager::PreCommit(Transaction& txn,
                  << txn.ID() << " with an unknown exception";
       fail_stop_.store(true, std::memory_order_release);
       txn.SetStatus(TransactionStatus::kCommitted);
-      try {
-        RemoveWaitForEdgesOf(txn.ID());
-      } catch (...) {  // NOLINT(bugprone-empty-catch) best-effort cleanup
-                       // during fail-stop without allocating
-      }
-      try {
-        AbortVersions(txn);
-      } catch (...) {  // NOLINT(bugprone-empty-catch) best-effort cleanup
-                       // during fail-stop without allocating
-      }
-      if (page_manager_ != nullptr) {
-        try {
-          page_manager_->AbortOutOfLineValues(txn.ID());
-        } catch (...) {  // NOLINT(bugprone-empty-catch) best-effort cleanup
-                         // during fail-stop without allocating
-        }
-      }
-      ForgetTransaction(txn);
+      RemoveWaitForEdgesOfNoexcept(txn.ID(), "precommit-unknown-exception");
+      AbortVersionsNoexcept(txn, "precommit-unknown-exception");
+      AbortOutOfLineValuesNoexcept(txn.ID(), "precommit-unknown-exception");
+      ForgetTransactionNoexcept(txn, "precommit-unknown-exception");
       return StatusError(StatusCode::kRuntimeError,
                          "PreCommit failed mid-publication");
     }
@@ -1068,23 +1033,10 @@ Status TransactionManager::Abort(Transaction& txn) {
                    << txn.ID();
       }
     }
-    try {
-      AbortVersions(txn);
-    } catch (const std::exception& error) {
-      LOG(ERROR) << "AbortVersions threw in fail-stop for transaction "
-                 << txn.ID() << ": " << error.what();
-    } catch (...) {
-      LOG(ERROR) << "AbortVersions threw in fail-stop for transaction "
-                 << txn.ID();
-    }
-    if (page_manager_ != nullptr) {
-      try {
-        page_manager_->AbortOutOfLineValues(txn.ID());
-      } catch (...) {  // NOLINT(bugprone-empty-catch)
-      }
-    }
+    AbortVersionsNoexcept(txn, "abort-fail-stop");
+    AbortOutOfLineValuesNoexcept(txn.ID(), "abort-fail-stop");
     txn.SetStatus(TransactionStatus::kAborted);
-    ForgetTransaction(txn);
+    ForgetTransactionNoexcept(txn, "abort-fail-stop");
     return StatusError(StatusCode::kIOError,
                        "transaction manager is fail-stopped");
   }
@@ -1120,18 +1072,10 @@ Status TransactionManager::Abort(Transaction& txn) {
       }
     }
     RemoveWaitForEdgesOf(txn.ID());
-    try {
-      AbortVersions(txn);
-    } catch (...) {  // NOLINT(bugprone-empty-catch)
-    }
-    if (page_manager_ != nullptr) {
-      try {
-        page_manager_->AbortOutOfLineValues(txn.ID());
-      } catch (...) {  // NOLINT(bugprone-empty-catch)
-      }
-    }
+    AbortVersionsNoexcept(txn, "abort-no-recovery");
+    AbortOutOfLineValuesNoexcept(txn.ID(), "abort-no-recovery");
     txn.SetStatus(TransactionStatus::kAborted);
-    ForgetTransaction(txn);
+    ForgetTransactionNoexcept(txn, "abort-no-recovery");
     if (undo_error != Status::kSuccess) {
       return undo_error;
     }
@@ -1184,35 +1128,21 @@ Status TransactionManager::Abort(Transaction& txn) {
     if (page_manager_ != nullptr && recovery_ != nullptr) {
       fail_stop_.store(true, std::memory_order_release);
     }
-    try {
-      AbortVersions(txn);
-    } catch (...) {  // NOLINT(bugprone-empty-catch)
-    }
-    if (page_manager_ != nullptr) {
-      try {
-        page_manager_->AbortOutOfLineValues(txn.ID());
-      } catch (...) {  // NOLINT(bugprone-empty-catch)
-      }
-    }
+    AbortVersionsNoexcept(txn, "abort-std-exception");
+    AbortOutOfLineValuesNoexcept(txn.ID(), "abort-std-exception");
     txn.SetStatus(TransactionStatus::kAborted);
     undo_status = StatusError(StatusCode::kRuntimeError,
                               std::string("abort failed: ") + error.what());
   } catch (...) {
     // Non-std exceptions must still leave the registry in a consistent
     // state (PreCommit has the same catch-all).
+    LOG(ERROR) << "Abort threw unknown exception mid-undo for transaction "
+               << txn.ID();
     if (page_manager_ != nullptr && recovery_ != nullptr) {
       fail_stop_.store(true, std::memory_order_release);
     }
-    try {
-      AbortVersions(txn);
-    } catch (...) {  // NOLINT(bugprone-empty-catch)
-    }
-    if (page_manager_ != nullptr) {
-      try {
-        page_manager_->AbortOutOfLineValues(txn.ID());
-      } catch (...) {  // NOLINT(bugprone-empty-catch)
-      }
-    }
+    AbortVersionsNoexcept(txn, "abort-unknown-exception");
+    AbortOutOfLineValuesNoexcept(txn.ID(), "abort-unknown-exception");
     txn.SetStatus(TransactionStatus::kAborted);
     undo_status = StatusError(StatusCode::kRuntimeError, "abort failed");
   }
@@ -2229,6 +2159,7 @@ bool TransactionManager::ReleaseWriteIntent(Transaction& txn,
                                             const RowPosition& rp) {
   VersionShard& shard = version_shards_[VersionShardIndex(rp)];
   bool notify_waiters = false;
+  std::shared_ptr<const SpilledVersionSegment> dropped_segment;
   {
     std::scoped_lock lock(shard.mutex);
     const auto found = shard.versions.find(rp);
@@ -2239,6 +2170,7 @@ bool TransactionManager::ReleaseWriteIntent(Transaction& txn,
         return false;
       }
       ReleaseVersionPayloadBytes(chain.pending->payload.InlineBytes());
+      dropped_segment = std::move(chain.pending->payload.spilled_segment);
       chain.pending.reset();
       notify_waiters = shard.waiter_count.load(std::memory_order_relaxed) > 0;
       if (chain.committed.empty()) {
@@ -2247,6 +2179,7 @@ bool TransactionManager::ReleaseWriteIntent(Transaction& txn,
       }
     }
   }
+  dropped_segment.reset();
   if (notify_waiters) {
     shard.write_intent_released.notify_all();
   }
@@ -2659,12 +2592,14 @@ void TransactionManager::InvalidatePageVersions(page_id_t pid,
                                                 Transaction* reclaimer) {
   for (VersionShard& shard : version_shards_) {
     bool notify_waiters = false;
+    std::vector<std::shared_ptr<const SpilledVersionSegment>> deferred_drops;
     {
       std::scoped_lock lock(shard.mutex);
       bool erased = false;
       for (auto it = shard.versions.begin(); it != shard.versions.end();) {
         if (it->first.page_id == pid) {
           ReleaseChainPayloadBytes(it->second);
+          CollectChainSpilledSegments(&it->second, &deferred_drops);
           const RowPosition erased_rp = it->first;
           it = shard.versions.erase(it);
           ForgetVersionChain(erased_rp);
@@ -2678,6 +2613,7 @@ void TransactionManager::InvalidatePageVersions(page_id_t pid,
       notify_waiters =
           erased && shard.waiter_count.load(std::memory_order_relaxed) > 0;
     }
+    deferred_drops.clear();
     if (notify_waiters) {
       shard.write_intent_released.notify_all();
     }
@@ -2709,6 +2645,7 @@ void TransactionManager::CommitRecycledPageAllocation(Transaction& txn,
                                                       page_id_t pid) {
   for (VersionShard& shard : version_shards_) {
     bool notify_waiters = false;
+    std::vector<std::shared_ptr<const SpilledVersionSegment>> deferred_drops;
     {
       std::scoped_lock lock(shard.mutex);
       bool erased = false;
@@ -2718,14 +2655,16 @@ void TransactionManager::CommitRecycledPageAllocation(Transaction& txn,
           continue;
         }
         if (it->second.pending && it->second.pending->owner == txn.ID()) {
-          for (const CommittedVersion& v : it->second.committed) {
+          for (CommittedVersion& v : it->second.committed) {
             ReleaseVersionPayloadBytes(v.payload.InlineBytes());
+            CollectVersionSpilledSegment(&v.payload, &deferred_drops);
           }
           it->second.committed.clear();
           ++it;
           continue;
         }
         ReleaseChainPayloadBytes(it->second);
+        CollectChainSpilledSegments(&it->second, &deferred_drops);
         const RowPosition erased_rp = it->first;
         it = shard.versions.erase(it);
         ForgetVersionChain(erased_rp);
@@ -2734,6 +2673,7 @@ void TransactionManager::CommitRecycledPageAllocation(Transaction& txn,
       notify_waiters =
           erased && shard.waiter_count.load(std::memory_order_relaxed) > 0;
     }
+    deferred_drops.clear();
     if (notify_waiters) {
       shard.write_intent_released.notify_all();
     }
@@ -2811,6 +2751,7 @@ Status TransactionManager::RegisterVersionWrite(
         "failed to allocate MVCC version payload");
   }
   bool should_spill = false;
+  std::shared_ptr<const SpilledVersionSegment> displaced_segment;
   {
     VersionShard& shard = version_shards_[VersionShardIndex(rp)];
     std::scoped_lock lock(shard.mutex);
@@ -2853,7 +2794,8 @@ Status TransactionManager::RegisterVersionWrite(
       return SafeStatusError(StatusCode::kCorrupt,
                              "RegisterVersionWrite intent owner mismatch");
     }
-    AssignInlinePayload(&chain.pending->payload, std::move(after_copy));
+    AssignInlinePayload(&chain.pending->payload, std::move(after_copy),
+                        &displaced_segment);
     chain.pending->staged = true;
     should_spill =
         version_payload_resident_bytes_.load(std::memory_order_relaxed) >
@@ -3233,7 +3175,13 @@ void TransactionManager::NotifyCatalogCommitted(uint64_t commit_ts) noexcept {
   if (callback && *callback) {
     try {
       (*callback)(commit_ts);
-    } catch (...) {  // NOLINT(bugprone-empty-catch)
+    } catch (const std::exception& error) {
+      LOG(WARN) << "catalog commit callback threw for commit_ts " << commit_ts
+                << ": " << error.what();
+    } catch (...) {
+      LOG(WARN) << "catalog commit callback threw unknown exception for "
+                   "commit_ts "
+                << commit_ts;
     }
   }
 }
@@ -3315,6 +3263,7 @@ Status TransactionManager::CommitVersions(Transaction& txn, lsn_t commit_lsn) {
           const auto wait_start = measure
                                       ? std::chrono::steady_clock::now()
                                       : std::chrono::steady_clock::time_point{};
+          std::shared_ptr<const SpilledVersionSegment> dropped_segment;
           {
             std::scoped_lock lock(shard.mutex);
             if (measure) {
@@ -3337,6 +3286,8 @@ Status TransactionManager::CommitVersions(Transaction& txn, lsn_t commit_lsn) {
             }
             if (!chain.pending->staged) {
               ReleaseVersionPayloadBytes(chain.pending->payload.InlineBytes());
+              dropped_segment =
+                  std::move(chain.pending->payload.spilled_segment);
               chain.pending.reset();
               if (shard.waiter_count.load(std::memory_order_relaxed) > 0)
                   [[unlikely]] {
@@ -3404,43 +3355,49 @@ Status TransactionManager::CommitVersions(Transaction& txn, lsn_t commit_lsn) {
     // commits were to share an LSN. Each shard is locked while sweeping, so
     // no concurrent publication can interleave with the undo.
     for (VersionShard& shard : version_shards_) {
-      std::scoped_lock lock(shard.mutex);
-      for (auto map_it = shard.versions.begin();
-           map_it != shard.versions.end();) {
-        const RowPosition rp = map_it->first;
-        auto& chain = map_it->second;
-        bool changed = false;
-        for (auto it = chain.committed.begin(); it != chain.committed.end();) {
-          if (it->begin_ts == commit_ts && it->commit_lsn == commit_lsn) {
-            ReleaseVersionPayloadBytes(it->payload.InlineBytes());
-            it = chain.committed.erase(it);
-            changed = true;
+      std::vector<std::shared_ptr<const SpilledVersionSegment>> deferred_drops;
+      {
+        std::scoped_lock lock(shard.mutex);
+        for (auto map_it = shard.versions.begin();
+             map_it != shard.versions.end();) {
+          const RowPosition rp = map_it->first;
+          auto& chain = map_it->second;
+          bool changed = false;
+          for (auto it = chain.committed.begin();
+               it != chain.committed.end();) {
+            if (it->begin_ts == commit_ts && it->commit_lsn == commit_lsn) {
+              ReleaseVersionPayloadBytes(it->payload.InlineBytes());
+              CollectVersionSpilledSegment(&it->payload, &deferred_drops);
+              it = chain.committed.erase(it);
+              changed = true;
+            } else {
+              ++it;
+            }
+          }
+          if (changed && !chain.committed.empty()) {
+            // Restore the predecessor's visibility (CommitVersions closed it
+            // at commit_ts before appending our version). Do not assume it is
+            // still `back()`: the per-entry locks are released as each row is
+            // published, so a later transaction may have appended a newer
+            // version to this chain before the undo sweep acquired the shard.
+            // commit_ts is unique per transaction, so an end_ts equal to it
+            // identifies exactly the predecessor we closed.
+            auto predecessor = std::ranges::find_if(
+                chain.committed,
+                [commit_ts](const auto& v) { return v.end_ts == commit_ts; });
+            if (predecessor != chain.committed.end()) {
+              predecessor->end_ts = std::numeric_limits<uint64_t>::max();
+            }
+          }
+          if (changed && chain.committed.empty() && !chain.pending) {
+            map_it = shard.versions.erase(map_it);
+            ForgetVersionChain(rp);
           } else {
-            ++it;
+            ++map_it;
           }
-        }
-        if (changed && !chain.committed.empty()) {
-          // Restore the predecessor's visibility (CommitVersions closed it
-          // at commit_ts before appending our version). Do not assume it is
-          // still `back()`: the per-entry locks are released as each row is
-          // published, so a later transaction may have appended a newer
-          // version to this chain before the undo sweep acquired the shard.
-          // commit_ts is unique per transaction, so an end_ts equal to it
-          // identifies exactly the predecessor we closed.
-          auto predecessor = std::ranges::find_if(
-              chain.committed,
-              [commit_ts](const auto& v) { return v.end_ts == commit_ts; });
-          if (predecessor != chain.committed.end()) {
-            predecessor->end_ts = std::numeric_limits<uint64_t>::max();
-          }
-        }
-        if (changed && chain.committed.empty() && !chain.pending) {
-          map_it = shard.versions.erase(map_it);
-          ForgetVersionChain(rp);
-        } else {
-          ++map_it;
         }
       }
+      deferred_drops.clear();
     }
     // Release the timestamp reserved by AllocatePendingCommit. Calling
     // PublishCommit is intentional: erasing the entry from
@@ -3486,16 +3443,21 @@ Status TransactionManager::CommitVersions(Transaction& txn, lsn_t commit_lsn) {
 void TransactionManager::AbortVersions(Transaction& txn) {
   // Release this txn's pending intent on a chain, if it still owns one.
   // Returns true when an intent was actually dropped so the caller can wake
-  // waiters. Spilled payloads are freed by the SpilledVersionSegment
-  // shared_ptr destructor when pending.reset() drops the last reference.
-  const auto release_owned_pending = [&](VersionChain& chain) {
-    if (chain.pending && chain.pending->owner == txn.ID()) {
-      ReleaseVersionPayloadBytes(chain.pending->payload.InlineBytes());
-      chain.pending.reset();
-      return true;
-    }
-    return false;
-  };
+  // waiters. Spilled segments are moved into `deferred_drops` so the last
+  // SpilledVersionSegment destructor (and DropSegment I/O) never executes
+  // while shard.mutex is held (TXN-06).
+  const auto release_owned_pending =
+      [&](VersionChain& chain,
+          std::vector<std::shared_ptr<const SpilledVersionSegment>>*
+              deferred_drops) {
+        if (chain.pending && chain.pending->owner == txn.ID()) {
+          ReleaseVersionPayloadBytes(chain.pending->payload.InlineBytes());
+          CollectVersionSpilledSegment(&chain.pending->payload, deferred_drops);
+          chain.pending.reset();
+          return true;
+        }
+        return false;
+      };
   std::bitset<kVersionShardCount> shards_to_notify;
   bool any_to_notify = false;
   size_t rows_since_notify = 0;
@@ -3512,25 +3474,27 @@ void TransactionManager::AbortVersions(Transaction& txn) {
     any_to_notify = false;
     rows_since_notify = 0;
   };
-  const Status st =
-      txn.write_set_.ForEach([&](const RowPosition& rp) -> Status {
-        const size_t shard_idx = VersionShardIndex(rp);
-        VersionShard& shard = version_shards_[shard_idx];
-        {
-          std::scoped_lock lock(shard.mutex);
-          const auto found = shard.versions.find(rp);
-          if (found != shard.versions.end() &&
-              release_owned_pending(found->second) &&
-              shard.waiter_count.load(std::memory_order_relaxed) > 0) {
-            shards_to_notify.set(shard_idx);
-            any_to_notify = true;
-          }
-        }
-        if (any_to_notify && ++rows_since_notify >= 256) [[unlikely]] {
-          flush_notifications();
-        }
-        return Status::kSuccess;
-      });
+  const Status st = txn.write_set_.ForEach([&](const RowPosition& rp)
+                                               -> Status {
+    const size_t shard_idx = VersionShardIndex(rp);
+    VersionShard& shard = version_shards_[shard_idx];
+    std::vector<std::shared_ptr<const SpilledVersionSegment>> deferred_drops;
+    {
+      std::scoped_lock lock(shard.mutex);
+      const auto found = shard.versions.find(rp);
+      if (found != shard.versions.end() &&
+          release_owned_pending(found->second, &deferred_drops) &&
+          shard.waiter_count.load(std::memory_order_relaxed) > 0) {
+        shards_to_notify.set(shard_idx);
+        any_to_notify = true;
+      }
+    }
+    deferred_drops.clear();
+    if (any_to_notify && ++rows_since_notify >= 256) [[unlikely]] {
+      flush_notifications();
+    }
+    return Status::kSuccess;
+  });
   flush_notifications();
   if (st != Status::kSuccess) {
     LOG(ERROR) << "AbortVersions failed streaming spilled write set for txn "
@@ -3550,17 +3514,19 @@ void TransactionManager::AbortVersions(Transaction& txn) {
     // commit publication (docs/lock_order.md 6).
     for (VersionShard& shard : version_shards_) {
       bool notify_waiters = false;
+      std::vector<std::shared_ptr<const SpilledVersionSegment>> deferred_drops;
       {
         std::scoped_lock lock(shard.mutex);
         bool released = false;
         for (auto& entry : shard.versions) {
-          if (release_owned_pending(entry.second)) {
+          if (release_owned_pending(entry.second, &deferred_drops)) {
             released = true;
           }
         }
         notify_waiters =
             released && shard.waiter_count.load(std::memory_order_relaxed) > 0;
       }
+      deferred_drops.clear();
       if (notify_waiters) {
         shard.write_intent_released.notify_all();
       }
@@ -3661,10 +3627,15 @@ void TransactionManager::ReleaseVersionPayloadBytes(size_t bytes) noexcept {
 }
 
 void TransactionManager::AssignInlinePayload(
-    VersionPayload* dst, std::optional<std::string> value) noexcept {
+    VersionPayload* dst, std::optional<std::string> value,
+    std::shared_ptr<const SpilledVersionSegment>* displaced_seg) noexcept {
   ReleaseVersionPayloadBytes(dst->InlineBytes());
   dst->spilled = false;
-  dst->spilled_segment.reset();
+  if (displaced_seg != nullptr) {
+    *displaced_seg = std::move(dst->spilled_segment);
+  } else {
+    dst->spilled_segment.reset();
+  }
   dst->spill_offset = 0;
   dst->spill_length = 0;
   dst->spill_crc32 = 0;
@@ -3677,6 +3648,108 @@ void TransactionManager::AssignInlinePayload(
   dst->has_value = true;
   dst->inline_data = std::move(*value);
   AddVersionPayloadBytes(dst->inline_data.size());
+}
+
+void TransactionManager::CollectVersionSpilledSegment(
+    VersionPayload* payload,
+    std::vector<std::shared_ptr<const SpilledVersionSegment>>* out) noexcept {
+  if (payload == nullptr || payload->spilled_segment == nullptr ||
+      out == nullptr) {
+    return;
+  }
+  try {
+    out->push_back(std::move(payload->spilled_segment));
+  } catch (const std::bad_alloc&) {
+    std::fprintf(stderr,
+                 "tinylamb: OOM deferring SpilledVersionSegment drop\n");
+    payload->spilled_segment.reset();
+  }
+}
+
+void TransactionManager::CollectChainSpilledSegments(
+    VersionChain* chain,
+    std::vector<std::shared_ptr<const SpilledVersionSegment>>* out) noexcept {
+  if (chain == nullptr) {
+    return;
+  }
+  if (chain->pending) {
+    CollectVersionSpilledSegment(&chain->pending->payload, out);
+  }
+  for (CommittedVersion& v : chain->committed) {
+    CollectVersionSpilledSegment(&v.payload, out);
+  }
+}
+
+void TransactionManager::RemoveWaitForEdgesOfNoexcept(
+    txn_id_t txn_id, const char* context) noexcept {
+  try {
+    RemoveWaitForEdgesOf(txn_id);
+  } catch (const std::exception& error) {
+    std::fprintf(
+        stderr,
+        "tinylamb: RemoveWaitForEdgesOf failed during %s for txn %llu: %s\n",
+        context, static_cast<unsigned long long>(txn_id), error.what());
+  } catch (...) {
+    std::fprintf(
+        stderr,
+        "tinylamb: RemoveWaitForEdgesOf failed during %s for txn %llu: "
+        "unknown exception\n",
+        context, static_cast<unsigned long long>(txn_id));
+  }
+}
+
+void TransactionManager::AbortVersionsNoexcept(Transaction& txn,
+                                               const char* context) noexcept {
+  try {
+    AbortVersions(txn);
+  } catch (const std::exception& error) {
+    std::fprintf(
+        stderr, "tinylamb: AbortVersions failed during %s for txn %llu: %s\n",
+        context, static_cast<unsigned long long>(txn.ID()), error.what());
+  } catch (...) {
+    std::fprintf(stderr,
+                 "tinylamb: AbortVersions failed during %s for txn %llu: "
+                 "unknown exception\n",
+                 context, static_cast<unsigned long long>(txn.ID()));
+  }
+}
+
+void TransactionManager::AbortOutOfLineValuesNoexcept(
+    txn_id_t txn_id, const char* context) noexcept {
+  if (page_manager_ == nullptr) {
+    return;
+  }
+  try {
+    page_manager_->AbortOutOfLineValues(txn_id);
+  } catch (const std::exception& error) {
+    std::fprintf(
+        stderr,
+        "tinylamb: AbortOutOfLineValues failed during %s for txn %llu: %s\n",
+        context, static_cast<unsigned long long>(txn_id), error.what());
+  } catch (...) {
+    std::fprintf(
+        stderr,
+        "tinylamb: AbortOutOfLineValues failed during %s for txn %llu: "
+        "unknown exception\n",
+        context, static_cast<unsigned long long>(txn_id));
+  }
+}
+
+void TransactionManager::ForgetTransactionNoexcept(
+    Transaction& txn, const char* context) noexcept {
+  try {
+    ForgetTransaction(txn);
+  } catch (const std::exception& error) {
+    std::fprintf(
+        stderr,
+        "tinylamb: ForgetTransaction failed during %s for txn %llu: %s\n",
+        context, static_cast<unsigned long long>(txn.ID()), error.what());
+  } catch (...) {
+    std::fprintf(stderr,
+                 "tinylamb: ForgetTransaction failed during %s for txn %llu: "
+                 "unknown exception\n",
+                 context, static_cast<unsigned long long>(txn.ID()));
+  }
 }
 
 void TransactionManager::AssignInlinePayloadView(
@@ -3744,9 +3817,13 @@ void TransactionManager::ReleaseChainPayloadBytes(
 }
 
 void TransactionManager::ResetActiveVersionSegmentIfIdle() noexcept {
-  std::scoped_lock lk(version_spill_mu_);
-  active_version_segment_.reset();
-  active_version_segment_bytes_ = 0;
+  std::shared_ptr<SpilledVersionSegment> dropped_seg;
+  {
+    std::scoped_lock lk(version_spill_mu_);
+    dropped_seg = std::move(active_version_segment_);
+    active_version_segment_bytes_ = 0;
+  }
+  dropped_seg.reset();
 }
 
 void TransactionManager::MaybeSpillColdVersionPayloads() noexcept {
@@ -4071,6 +4148,7 @@ Status TransactionManager::ApplyTransactionAbortRecords(Transaction& txn) {
     txn.staged_charge_.ReleaseAll();
     txn.staged_bytes_ = 0;
     txn.wal_reread_mode_ = false;
+    txn.pending_wal_state_.reset();
     return Status::kSuccess;
   }
   if (!txn.IsWalRereadMode()) {
@@ -4087,55 +4165,95 @@ Status TransactionManager::ApplyTransactionAbortRecords(Transaction& txn) {
   page_manager_->BeginTransactionAbort(txn.ID());
   lsn_t cur = txn.PrevLSN();
   const lsn_t first = txn.FirstLSN();
-  LogRecord record;
   Status first_err = Status::kSuccess;
-  while (txn.HasLogRecord() && cur >= first) {
-    size_t bytes_read = 0;
-    if (!ReadWalRecordAt(cur, &record, &bytes_read)) {
-      LOG(ERROR) << "WAL re-read abort failed reading record at LSN " << cur
-                 << " for txn " << txn.ID();
+  if (txn.HasLogRecord() && cur >= first) {
+    bool walk_finished = false;
+    lsn_t failed_lsn = cur;
+    std::exception_ptr callback_exception;
+    auto process_record = [&](lsn_t rec_lsn, LogRecord& record,
+                              size_t bytes_read) -> std::optional<lsn_t> {
+      RecordWalRereadBytes(bytes_read);
+      if (record.owner == txn.ID() && record.type != LogType::kBegin &&
+          record.type != LogType::kCommit && record.type != LogType::kAbort &&
+          record.type != LogType::kBeginCheckpoint &&
+          record.type != LogType::kEndCheckpoint) {
+        try {
+          const Status s =
+              page_manager_->ApplyTransactionAbortRecord(txn.ID(), record);
+          if (s != Status::kSuccess && first_err == Status::kSuccess) {
+            first_err = s;
+          }
+        } catch (...) {
+          // WalkWalRecordsBackward catches and swallows exceptions, so capture
+          // and rethrow after completing abort cleanup below.
+          callback_exception = std::current_exception();
+          return std::nullopt;
+        }
+      }
+      // LSN 0 is a valid first record. The transaction's explicit first LSN,
+      // not a zero predecessor, identifies the end of its chain.
+      if (rec_lsn == first) {
+        walk_finished = true;
+        return std::nullopt;
+      }
+      if (record.prev_lsn >= rec_lsn || record.prev_lsn < first) {
+        LOG(ERROR) << "WAL re-read abort encountered corrupt prev_lsn "
+                   << record.prev_lsn << " at LSN " << rec_lsn
+                   << " (first=" << first << ") for txn " << txn.ID();
+        fail_stop_.store(true, std::memory_order_release);
+        if (first_err == Status::kSuccess) {
+          first_err =
+              StatusError(StatusCode::kCorrupt,
+                          "WAL re-read abort encountered corrupt prev_lsn");
+        }
+        walk_finished = true;
+        return std::nullopt;
+      }
+      failed_lsn = record.prev_lsn;
+      return record.prev_lsn;
+    };
+    if (recovery_ != nullptr) {
+      recovery_->WalkWalRecordsBackward(cur, process_record, logger_);
+    } else {
+      LogRecord record;
+      while (cur >= first) {
+        size_t bytes_read = 0;
+        if (!ReadWalRecordAt(cur, &record, &bytes_read)) {
+          break;
+        }
+        const std::optional<lsn_t> next =
+            process_record(cur, record, bytes_read);
+        if (!next.has_value()) {
+          break;
+        }
+        cur = *next;
+      }
+    }
+    if (callback_exception != nullptr) {
+      page_manager_->FinishTransactionAbort(txn.ID());
+      txn.staged_records_.clear();
+      txn.staged_charge_.ReleaseAll();
+      txn.staged_bytes_ = 0;
+      txn.wal_reread_mode_ = false;
+      txn.pending_wal_state_.reset();
+      std::rethrow_exception(callback_exception);
+    }
+    if (!walk_finished) {
+      LOG(ERROR) << "WAL re-read abort failed reading record at LSN "
+                 << failed_lsn << " for txn " << txn.ID();
       fail_stop_.store(true, std::memory_order_release);
       if (first_err == Status::kSuccess) {
         first_err = StatusError(StatusCode::kCorrupt,
                                 "WAL re-read abort failed reading record");
       }
-      break;
     }
-    RecordWalRereadBytes(bytes_read);
-    if (record.owner == txn.ID() && record.type != LogType::kBegin &&
-        record.type != LogType::kCommit && record.type != LogType::kAbort &&
-        record.type != LogType::kBeginCheckpoint &&
-        record.type != LogType::kEndCheckpoint) {
-      const Status s =
-          page_manager_->ApplyTransactionAbortRecord(txn.ID(), record);
-      if (s != Status::kSuccess && first_err == Status::kSuccess) {
-        first_err = s;
-      }
-    }
-    // LSN 0 is a valid first record. The transaction's explicit first LSN,
-    // not a zero predecessor, identifies the end of its chain.
-    if (cur == first) {
-      break;
-    }
-    if (record.prev_lsn >= cur || record.prev_lsn < first) {
-      LOG(ERROR) << "WAL re-read abort encountered corrupt prev_lsn "
-                 << record.prev_lsn << " at LSN " << cur << " (first=" << first
-                 << ") for txn " << txn.ID();
-      fail_stop_.store(true, std::memory_order_release);
-      if (first_err == Status::kSuccess) {
-        first_err =
-            StatusError(StatusCode::kCorrupt,
-                        "WAL re-read abort encountered corrupt prev_lsn");
-      }
-      break;
-    }
-    cur = record.prev_lsn;
   }
   page_manager_->FinishTransactionAbort(txn.ID());
   txn.staged_records_.clear();
   txn.staged_charge_.ReleaseAll();
   txn.staged_bytes_ = 0;
   txn.wal_reread_mode_ = false;
+  txn.pending_wal_state_.reset();
   return first_err;
 }
 
@@ -4144,44 +4262,48 @@ bool TransactionManager::WalkWalRecordsForward(
     const std::function<void(lsn_t, LogRecord&)>& on_record,
     const char* caller_name) const {
   try {
+    if (first_lsn >= end_lsn) {
+      return true;
+    }
+    if (recovery_ != nullptr) {
+      lsn_t failed_lsn = first_lsn;
+      const auto step = recovery_->WalkWalRecordsForward(
+          first_lsn, end_lsn,
+          [&](lsn_t rec_lsn, LogRecord& record, size_t bytes_read) {
+            RecordWalRereadBytes(bytes_read);
+            if (record.owner == owner) {
+              on_record(rec_lsn, record);
+            }
+          },
+          &failed_lsn, logger_);
+      if (step == RecoveryManager::WalScanStep::kRecord) {
+        return true;
+      }
+      // T4225: name corruption explicitly so operators can locate and retire
+      // the damaged segment instead of guessing from a generic walk failure.
+      LOG(ERROR) << caller_name
+                 << (step == RecoveryManager::WalScanStep::kCorrupt
+                         ? " hit corrupt WAL record"
+                         : " failed")
+                 << " at LSN " << failed_lsn << " (end=" << end_lsn
+                 << ") for txn " << owner;
+      return false;
+    }
     lsn_t cur = first_lsn;
     LogRecord record;
     while (cur < end_lsn) {
-      lsn_t next_cur = 0;
       size_t bytes_read = 0;
-      if (ReadWalRecordAt(cur, &record, &bytes_read)) {
-        next_cur = cur + static_cast<lsn_t>(bytes_read);
-        RecordWalRereadBytes(bytes_read);
-        if (record.owner == owner) {
-          on_record(cur, record);
-        }
-      } else if (recovery_ != nullptr) {
-        const auto step =
-            recovery_->ReadWalRecordForward(cur, &record, &next_cur);
-        if (step == RecoveryManager::WalScanStep::kRecord) {
-          RecordWalRereadBytes(record.Size());
-          if (record.owner == owner) {
-            on_record(cur, record);
-          }
-        } else if (step != RecoveryManager::WalScanStep::kPaddingSkip) {
-          // T4225: name corruption explicitly so operators can locate and
-          // retire the damaged segment instead of guessing from a generic
-          // walk failure.
-          LOG(ERROR) << caller_name
-                     << (step == RecoveryManager::WalScanStep::kCorrupt
-                             ? " hit corrupt WAL record"
-                             : " failed")
-                     << " at LSN " << cur << " (end=" << end_lsn << ") for txn "
-                     << owner;
-          return false;
-        }
-      } else {
+      if (!ReadWalRecordAt(cur, &record, &bytes_read) || bytes_read == 0) {
         return false;
       }
-      if (next_cur <= cur) {
+      RecordWalRereadBytes(bytes_read);
+      if (record.owner == owner) {
+        on_record(cur, record);
+      }
+      if (bytes_read > std::numeric_limits<lsn_t>::max() - cur) {
         return false;
       }
-      cur = next_cur;
+      cur += static_cast<lsn_t>(bytes_read);
     }
     return true;
   } catch (const std::bad_alloc&) {
@@ -4199,6 +4321,7 @@ Status TransactionManager::ApplyTransactionCommitRecords(Transaction& txn,
     txn.staged_charge_.ReleaseAll();
     txn.staged_bytes_ = 0;
     txn.wal_reread_mode_ = false;
+    txn.pending_wal_state_.reset();
     return Status::kSuccess;
   }
   if (!txn.IsWalRereadMode()) {
@@ -4215,25 +4338,123 @@ Status TransactionManager::ApplyTransactionCommitRecords(Transaction& txn,
   PageManager::TransactionCommitState state;
   Status applied = Status::kSuccess;
   Status scan_status = Status::kSuccess;
-  if (txn.HasLogRecord() &&
-      !WalkWalRecordsForward(
-          txn.ID(), txn.FirstLSN(), commit_start,
-          [&](lsn_t rec_lsn, LogRecord& record) {
-            if (record.type != LogType::kBegin &&
-                record.type != LogType::kCommit &&
-                record.type != LogType::kAbort &&
-                record.type != LogType::kBeginCheckpoint &&
-                record.type != LogType::kEndCheckpoint) {
-              record.record_lsn = rec_lsn;
-              if (applied == Status::kSuccess) {
-                applied = page_manager_->ApplyTransactionCommitRecord(
-                    txn.ID(), commit_end, record, &state);
+  if (txn.HasLogRecord()) {
+    Transaction::PendingWalState* pws = txn.pending_wal_state_.get();
+    lsn_t resume_from = txn.FirstLSN();
+    bool need_full_walk_fallback =
+        (pws == nullptr || pws->degraded || recovery_ == nullptr);
+    bool wal_failed = false;
+
+    auto apply_commit_record = [&](lsn_t rec_lsn, LogRecord& record,
+                                   size_t bytes_read) -> bool {
+      RecordWalRereadBytes(bytes_read);
+      if (bytes_read > 0 &&
+          bytes_read <= std::numeric_limits<lsn_t>::max() - rec_lsn) {
+        resume_from =
+            std::max(resume_from, rec_lsn + static_cast<lsn_t>(bytes_read));
+      }
+      if (record.owner == txn.ID() &&
+          Transaction::IsWalPayloadType(record.type)) {
+        record.record_lsn = rec_lsn;
+        if (applied == Status::kSuccess) {
+          applied = page_manager_->ApplyTransactionCommitRecord(
+              txn.ID(), commit_end, record, &state);
+        }
+      }
+      return applied == Status::kSuccess;
+    };
+
+    auto replay_lsn_span = [&](std::span<const lsn_t> lsns) -> bool {
+      if (lsns.empty() || applied != Status::kSuccess || wal_failed) {
+        return true;
+      }
+      lsn_t failed_lsn = lsns.front();
+      const auto step = recovery_->ReadWalRecordsAtLsns(
+          lsns, commit_start, apply_commit_record, &failed_lsn, logger_);
+      if (step != RecoveryManager::WalScanStep::kRecord) {
+        LOG(ERROR) << "WAL re-read commit scan"
+                   << (step == RecoveryManager::WalScanStep::kCorrupt
+                           ? " hit corrupt WAL record"
+                           : " failed")
+                   << " at LSN " << failed_lsn << " (end=" << commit_start
+                   << ") for txn " << txn.ID();
+        scan_status =
+            StatusError(StatusCode::kIOError, "WAL re-read commit scan failed");
+        wal_failed = true;
+        return false;
+      }
+      return true;
+    };
+
+    if (!need_full_walk_fallback) {
+      if (pws->own_lsns_writer != nullptr) {
+        StatusOr<SpillSegmentId> seg_or =
+            pws->own_lsns_writer->Finish(/*keep_empty=*/false);
+        if (!seg_or.HasValue()) {
+          pws->own_lsns_writer->Abort();
+          need_full_walk_fallback = true;
+        } else {
+          const SpillSegmentId seg_id = seg_or.Value();
+          if (seg_id != kInvalidSpillSegmentId) {
+            const std::shared_ptr<SpillStore> store =
+                txn.write_set_spill_store_;
+            if (store == nullptr) {
+              need_full_walk_fallback = true;
+            } else {
+              const Transaction::SpilledSegmentHandle seg_guard(store, seg_id);
+              const size_t reader_buf =
+                  std::clamp<size_t>(pws->spill_writer_buf_bytes, 512, 16384);
+              SpillSegmentReader reader(store.get(), seg_id, reader_buf);
+              if (reader.Open() != Status::kSuccess ||
+                  reader.TotalSize() % sizeof(lsn_t) != 0) {
+                need_full_walk_fallback = true;
+              } else {
+                std::array<lsn_t, 512> chunk{};
+                while (!reader.Eof() && applied == Status::kSuccess &&
+                       !wal_failed) {
+                  StatusOr<size_t> bytes_or =
+                      reader.ReadUpTo(chunk.data(), sizeof(chunk));
+                  if (!bytes_or.HasValue()) {
+                    need_full_walk_fallback = true;
+                    break;
+                  }
+                  const size_t count = bytes_or.Value() / sizeof(lsn_t);
+                  if (count == 0) {
+                    break;
+                  }
+                  if (!replay_lsn_span(
+                          std::span<const lsn_t>(chunk.data(), count))) {
+                    break;
+                  }
+                }
               }
             }
-          },
-          "WAL re-read commit scan")) {
-    scan_status =
-        StatusError(StatusCode::kIOError, "WAL re-read commit scan failed");
+          }
+        }
+      }
+      if (!need_full_walk_fallback && !wal_failed &&
+          applied == Status::kSuccess && !pws->own_lsns_inline.empty()) {
+        replay_lsn_span(pws->own_lsns_inline);
+      }
+    }
+
+    if (need_full_walk_fallback && !wal_failed && applied == Status::kSuccess &&
+        scan_status == Status::kSuccess &&
+        !WalkWalRecordsForward(
+            txn.ID(), resume_from, commit_start,
+            [&](lsn_t rec_lsn, LogRecord& record) {
+              if (Transaction::IsWalPayloadType(record.type)) {
+                record.record_lsn = rec_lsn;
+                if (applied == Status::kSuccess) {
+                  applied = page_manager_->ApplyTransactionCommitRecord(
+                      txn.ID(), commit_end, record, &state);
+                }
+              }
+            },
+            "WAL re-read commit scan")) {
+      scan_status =
+          StatusError(StatusCode::kIOError, "WAL re-read commit scan failed");
+    }
   }
   // BeginTransactionCommit must always be paired with FinishTransactionCommit,
   // including on a corrupt/short WAL scan or a failed apply: otherwise pending
@@ -4251,7 +4472,133 @@ Status TransactionManager::ApplyTransactionCommitRecords(Transaction& txn,
   txn.staged_charge_.ReleaseAll();
   txn.staged_bytes_ = 0;
   txn.wal_reread_mode_ = false;
+  txn.pending_wal_state_.reset();
   return result;
+}
+
+bool Transaction::CollectSingleHashRunLsns(const SpilledLsmRun& run,
+                                           uint64_t target_hash,
+                                           std::vector<lsn_t>* out) {
+  if (run.segment == nullptr || run.segment->store == nullptr ||
+      run.entry_count == 0 || target_hash < run.min_hash ||
+      target_hash > run.max_hash || run.block_max_hashes.empty()) {
+    return true;
+  }
+  const auto first_it = std::lower_bound(
+      run.block_max_hashes.begin(), run.block_max_hashes.end(), target_hash);
+  if (first_it == run.block_max_hashes.end()) {
+    return true;
+  }
+  const auto last_it =
+      std::upper_bound(first_it, run.block_max_hashes.end(), target_hash);
+  const size_t b_first =
+      static_cast<size_t>(first_it - run.block_max_hashes.begin());
+  const size_t b_last =
+      std::min(static_cast<size_t>(last_it - run.block_max_hashes.begin()),
+               run.block_max_hashes.size() - 1);
+  std::array<PendingLsmSlot, kPendingLsmBlockSlots> block_buf{};
+  for (size_t b = b_first; b <= b_last; ++b) {
+    const size_t slot_start = b * kPendingLsmBlockSlots;
+    const size_t slot_count =
+        std::min(kPendingLsmBlockSlots, run.entry_count - slot_start);
+    const uint64_t byte_off =
+        static_cast<uint64_t>(slot_start) * sizeof(PendingLsmSlot);
+    if (run.segment->store->Read(
+            run.segment->segment_id, byte_off, block_buf.data(),
+            slot_count * sizeof(PendingLsmSlot)) != Status::kSuccess) {
+      return false;
+    }
+    const auto begin_it = block_buf.begin();
+    const auto end_it =
+        block_buf.begin() + static_cast<std::ptrdiff_t>(slot_count);
+    auto lo = std::lower_bound(
+        begin_it, end_it, target_hash,
+        [](const PendingLsmSlot& slot, uint64_t h) { return slot.hash64 < h; });
+    for (; lo != end_it && lo->hash64 == target_hash; ++lo) {
+      out->push_back(lo->rec_lsn);
+    }
+  }
+  return true;
+}
+
+bool Transaction::CollectMultiHashRunLsns(
+    const SpilledLsmRun& run, std::span<const uint64_t> sorted_unique_hashes,
+    std::vector<PendingLsmSlot>* read_buf, std::vector<lsn_t>* out) {
+  if (run.segment == nullptr || run.segment->store == nullptr ||
+      run.entry_count == 0 || sorted_unique_hashes.empty() ||
+      run.block_max_hashes.empty()) {
+    return true;
+  }
+  if (sorted_unique_hashes.back() < run.min_hash ||
+      sorted_unique_hashes.front() > run.max_hash) {
+    return true;
+  }
+  struct BlockSpan {
+    size_t b_begin;
+    size_t b_end;
+  };
+  std::vector<BlockSpan> spans;
+  const size_t num_blocks = run.block_max_hashes.size();
+  auto block_it = run.block_max_hashes.begin();
+  for (const uint64_t qh : sorted_unique_hashes) {
+    if (qh < run.min_hash) {
+      continue;
+    }
+    if (qh > run.max_hash) {
+      break;
+    }
+    block_it = std::lower_bound(block_it, run.block_max_hashes.end(), qh);
+    if (block_it == run.block_max_hashes.end()) {
+      break;
+    }
+    const auto upper_it =
+        std::upper_bound(block_it, run.block_max_hashes.end(), qh);
+    const size_t bf =
+        static_cast<size_t>(block_it - run.block_max_hashes.begin());
+    const size_t bl =
+        std::min(static_cast<size_t>(upper_it - run.block_max_hashes.begin()),
+                 num_blocks - 1);
+    if (!spans.empty() && bf <= spans.back().b_end) {
+      spans.back().b_end = std::max(spans.back().b_end, bl + 1);
+    } else {
+      spans.push_back(BlockSpan{.b_begin = bf, .b_end = bl + 1});
+    }
+  }
+  constexpr size_t kMaxCoalesceBlocks = 16;
+  size_t q_pos = 0;
+  for (const BlockSpan& span : spans) {
+    for (size_t b = span.b_begin;
+         b < span.b_end && q_pos < sorted_unique_hashes.size();
+         b += kMaxCoalesceBlocks) {
+      const size_t b_stop = std::min(span.b_end, b + kMaxCoalesceBlocks);
+      const size_t slot_start = b * kPendingLsmBlockSlots;
+      const size_t slot_end =
+          std::min(b_stop * kPendingLsmBlockSlots, run.entry_count);
+      const size_t slot_count = slot_end - slot_start;
+      read_buf->resize(slot_count);
+      const uint64_t byte_off =
+          static_cast<uint64_t>(slot_start) * sizeof(PendingLsmSlot);
+      if (run.segment->store->Read(
+              run.segment->segment_id, byte_off, read_buf->data(),
+              slot_count * sizeof(PendingLsmSlot)) != Status::kSuccess) {
+        return false;
+      }
+      size_t s_pos = 0;
+      while (s_pos < slot_count && q_pos < sorted_unique_hashes.size()) {
+        const uint64_t sh = (*read_buf)[s_pos].hash64;
+        const uint64_t qh = sorted_unique_hashes[q_pos];
+        if (sh < qh) {
+          ++s_pos;
+        } else if (qh < sh) {
+          ++q_pos;
+        } else {
+          out->push_back((*read_buf)[s_pos].rec_lsn);
+          ++s_pos;
+        }
+      }
+    }
+  }
+  return true;
 }
 
 bool TransactionManager::FindPendingLsmWriteViaWal(const Transaction& txn,
@@ -4261,15 +4608,154 @@ bool TransactionManager::FindPendingLsmWriteViaWal(const Transaction& txn,
                                                    bool* deleted) const {
   lsn_t cur = 0;
   lsn_t first = 0;
+  lsn_t end_lsn = 0;
   bool has_log = false;
+  bool use_index = false;
+  const uint64_t target_hash = Transaction::HashPendingLsmKey(root, key);
+  std::vector<lsn_t> candidate_lsns;
+  std::vector<Transaction::SpilledLsmRun> matching_runs;
   {
     std::scoped_lock guard(txn.chain_mu_);
     cur = txn.PrevLSN();
     first = txn.FirstLSN();
+    end_lsn = txn.PrevRecordEndLSN();
     has_log = txn.HasLogRecord();
+    if (has_log && cur >= first) {
+      const Transaction::PendingWalState* pws = txn.pending_wal_state_.get();
+      if (pws != nullptr && !pws->degraded) {
+        use_index = true;
+        for (const Transaction::PendingLsmSlot& slot : pws->lsm_inline) {
+          if (slot.hash64 == target_hash) {
+            candidate_lsns.push_back(slot.rec_lsn);
+          }
+        }
+        for (const Transaction::SpilledLsmRun& run : pws->lsm_runs) {
+          if (target_hash >= run.min_hash && target_hash <= run.max_hash) {
+            matching_runs.push_back(run);
+          }
+        }
+      }
+    }
+  }
+  if (!has_log || cur < first) {
+    return false;
+  }
+  if (use_index) {
+    for (const Transaction::SpilledLsmRun& run : matching_runs) {
+      if (!Transaction::CollectSingleHashRunLsns(run, target_hash,
+                                                 &candidate_lsns)) {
+        use_index = false;
+        candidate_lsns.clear();
+        break;
+      }
+    }
+    matching_runs.clear();
+  }
+  if (use_index) {
+    if (candidate_lsns.empty()) {
+      return false;
+    }
+    std::sort(candidate_lsns.begin(), candidate_lsns.end(), std::greater<>{});
+    candidate_lsns.erase(
+        std::unique(candidate_lsns.begin(), candidate_lsns.end()),
+        candidate_lsns.end());
+
+    auto check_match = [&](const LogRecord& record) -> bool {
+      if (record.owner == txn.ID() && record.pid == root && record.key == key &&
+          (record.type == LogType::kLsmPut ||
+           record.type == LogType::kLsmDelete)) {
+        *deleted = record.type == LogType::kLsmDelete;
+        *value = *deleted ? std::string() : record.redo_data;
+        return true;
+      }
+      if (record.owner == txn.ID() && record.pid == root &&
+          record.LsmBatchContainsKey(key)) {
+        *deleted = false;
+        value->clear();
+        return true;
+      }
+      return false;
+    };
+
+    if (recovery_ != nullptr) {
+      for (const lsn_t cand_lsn : candidate_lsns) {
+        bool matched = false;
+        lsn_t failed_lsn = cand_lsn;
+        const auto step = recovery_->ReadWalRecordsAtLsns(
+            std::span<const lsn_t>(&cand_lsn, 1), end_lsn,
+            [&](lsn_t /*rec_lsn*/, LogRecord& record, size_t bytes_read) {
+              RecordWalRereadBytes(bytes_read);
+              matched = check_match(record);
+              return !matched;
+            },
+            &failed_lsn, logger_);
+        if (step != RecoveryManager::WalScanStep::kRecord) {
+          LOG(WARN) << "WAL re-read pending-LSM lookup failed at LSN "
+                    << failed_lsn << " for txn " << txn.ID();
+          return false;
+        }
+        if (matched) {
+          return true;
+        }
+      }
+      return false;
+    }
+    LogRecord record;
+    for (const lsn_t cand_lsn : candidate_lsns) {
+      size_t bytes_read = 0;
+      if (!ReadWalRecordAt(cand_lsn, &record, &bytes_read)) {
+        return false;
+      }
+      RecordWalRereadBytes(bytes_read);
+      if (check_match(record)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  if (recovery_ != nullptr) {
+    bool found = false;
+    recovery_->WalkWalRecordsBackward(
+        cur,
+        [&](lsn_t rec_lsn, LogRecord& record,
+            size_t bytes_read) -> std::optional<lsn_t> {
+          RecordWalRereadBytes(bytes_read);
+          if (record.owner == txn.ID() && record.pid == root &&
+              record.key == key &&
+              (record.type == LogType::kLsmPut ||
+               record.type == LogType::kLsmDelete)) {
+            *deleted = record.type == LogType::kLsmDelete;
+            *value = *deleted ? std::string() : record.redo_data;
+            found = true;
+            return std::nullopt;
+          }
+          if (record.owner == txn.ID() && record.pid == root &&
+              record.LsmBatchContainsKey(key)) {
+            *deleted = false;
+            value->clear();
+            found = true;
+            return std::nullopt;
+          }
+          // LSN 0 is a valid first record. The transaction's explicit first
+          // LSN, not a zero predecessor, identifies the end of its chain.
+          if (rec_lsn == first) {
+            return std::nullopt;
+          }
+          if (record.prev_lsn >= rec_lsn || record.prev_lsn < first) {
+            LOG(WARN) << "WAL re-read pending-LSM scan stopped on corrupt "
+                         "prev_lsn "
+                      << record.prev_lsn << " at LSN " << rec_lsn
+                      << " (first=" << first << ") for txn " << txn.ID();
+            return std::nullopt;
+          }
+          return record.prev_lsn;
+        },
+        logger_);
+    return found;
   }
   LogRecord record;
-  while (has_log && cur >= first) {
+  while (cur >= first) {
     size_t bytes_read = 0;
     if (!ReadWalRecordAt(cur, &record, &bytes_read)) {
       return false;
@@ -4307,31 +4793,134 @@ bool TransactionManager::FindPendingLsmWriteViaWal(const Transaction& txn,
 Status TransactionManager::ForEachPendingLsmWriteViaWal(
     const Transaction& txn, page_id_t root, std::string_view key,
     const std::function<void(const LogRecord&)>& fn) const {
+  const std::array<std::string_view, 1> keys{key};
+  return ForEachPendingLsmWritesBatchViaWal(
+      txn, root, keys,
+      [&](size_t /*idx*/, const LogRecord& record) { fn(record); });
+}
+
+Status TransactionManager::ForEachPendingLsmWritesBatchViaWal(
+    const Transaction& txn, page_id_t root,
+    std::span<const std::string_view> keys,
+    const std::function<void(size_t, const LogRecord&)>& fn) const {
+  if (keys.empty() || !fn) {
+    return Status::kSuccess;
+  }
+  Transaction::PendingLsmKeyMatcher matcher(keys);
+  std::vector<uint64_t> sorted_hashes;
+  sorted_hashes.reserve(keys.size());
+  for (const std::string_view k : keys) {
+    sorted_hashes.push_back(Transaction::HashPendingLsmKey(root, k));
+  }
+  std::sort(sorted_hashes.begin(), sorted_hashes.end());
+  sorted_hashes.erase(std::unique(sorted_hashes.begin(), sorted_hashes.end()),
+                      sorted_hashes.end());
+
   lsn_t cur = 0;
   lsn_t end_lsn = 0;
   bool has_log = false;
+  bool use_index = false;
+  std::vector<lsn_t> candidate_lsns;
+  std::vector<Transaction::SpilledLsmRun> matching_runs;
   {
     std::scoped_lock guard(txn.chain_mu_);
     cur = txn.FirstLSN();
     end_lsn = txn.PrevRecordEndLSN();
     has_log = txn.HasLogRecord();
+    if (has_log) {
+      const Transaction::PendingWalState* pws = txn.pending_wal_state_.get();
+      if (pws != nullptr && !pws->degraded) {
+        use_index = true;
+        if (sorted_hashes.size() == 1) {
+          const uint64_t only_h = sorted_hashes[0];
+          for (const Transaction::PendingLsmSlot& slot : pws->lsm_inline) {
+            if (slot.hash64 == only_h) {
+              candidate_lsns.push_back(slot.rec_lsn);
+            }
+          }
+        } else {
+          for (const Transaction::PendingLsmSlot& slot : pws->lsm_inline) {
+            if (std::binary_search(sorted_hashes.begin(), sorted_hashes.end(),
+                                   slot.hash64)) {
+              candidate_lsns.push_back(slot.rec_lsn);
+            }
+          }
+        }
+        const uint64_t min_qh = sorted_hashes.front();
+        const uint64_t max_qh = sorted_hashes.back();
+        for (const Transaction::SpilledLsmRun& run : pws->lsm_runs) {
+          if (max_qh >= run.min_hash && min_qh <= run.max_hash) {
+            matching_runs.push_back(run);
+          }
+        }
+      }
+    }
   }
   if (!has_log) {
     return Status::kSuccess;
   }
+  if (use_index && !matching_runs.empty()) {
+    std::vector<Transaction::PendingLsmSlot> read_buf;
+    for (const Transaction::SpilledLsmRun& run : matching_runs) {
+      if (!Transaction::CollectMultiHashRunLsns(run, sorted_hashes, &read_buf,
+                                                &candidate_lsns)) {
+        use_index = false;
+        candidate_lsns.clear();
+        break;
+      }
+    }
+    matching_runs.clear();
+  }
+  if (use_index) {
+    if (candidate_lsns.empty()) {
+      return Status::kSuccess;
+    }
+    std::sort(candidate_lsns.begin(), candidate_lsns.end());
+    candidate_lsns.erase(
+        std::unique(candidate_lsns.begin(), candidate_lsns.end()),
+        candidate_lsns.end());
+    if (recovery_ != nullptr) {
+      lsn_t failed_lsn = candidate_lsns.front();
+      const auto step = recovery_->ReadWalRecordsAtLsns(
+          candidate_lsns, end_lsn,
+          [&](lsn_t rec_lsn, LogRecord& record, size_t bytes_read) {
+            RecordWalRereadBytes(bytes_read);
+            if (record.owner == txn.ID()) {
+              record.record_lsn = rec_lsn;
+              matcher.DispatchRecord(root, record, fn);
+            }
+            return true;
+          },
+          &failed_lsn, logger_);
+      if (step != RecoveryManager::WalScanStep::kRecord) {
+        return StatusError(StatusCode::kIOError,
+                           "WAL re-read pending LSM scan failed for txn " +
+                               std::to_string(txn.ID()));
+      }
+      return Status::kSuccess;
+    }
+    LogRecord record;
+    for (const lsn_t lsn : candidate_lsns) {
+      size_t bytes_read = 0;
+      if (!ReadWalRecordAt(lsn, &record, &bytes_read)) {
+        return StatusError(StatusCode::kIOError,
+                           "WAL re-read pending LSM scan failed for txn " +
+                               std::to_string(txn.ID()));
+      }
+      RecordWalRereadBytes(bytes_read);
+      if (record.owner == txn.ID()) {
+        record.record_lsn = lsn;
+        matcher.DispatchRecord(root, record, fn);
+      }
+    }
+    return Status::kSuccess;
+  }
+
   const bool walked = WalkWalRecordsForward(
       txn.ID(), cur, end_lsn,
-      [&](lsn_t /*rec_lsn*/, LogRecord& record) {
-        if (record.pid == root && record.key == key &&
-            (record.type == LogType::kLsmPut ||
-             record.type == LogType::kLsmDelete)) {
-          fn(record);
-        } else if (record.pid == root && record.LsmBatchContainsKey(key)) {
-          LogRecord put = LogRecord::LsmPutLogRecord(
-              record.prev_lsn, record.owner, root, key, {});
-          put.record_lsn = record.record_lsn;
-          fn(put);
-        }
+      [&](lsn_t rec_lsn, LogRecord& record) {
+        record.record_lsn = rec_lsn;
+        matcher.DispatchRecord(root, record, fn);
       },
       "WAL re-read pending LSM scan");
   if (!walked) {
@@ -4815,65 +5404,74 @@ void TransactionManager::GarbageCollectVersions(
 
   bool saw_pending_chain = false;
   auto collect_shard = [&](VersionShard& shard, bool record_fence) {
-    std::scoped_lock lock(shard.mutex);
-    for (auto chain_iter = shard.versions.begin();
-         chain_iter != shard.versions.end();) {
-      VersionChain& chain = chain_iter->second;
-      const bool latest_commit_durable =
-          chain.committed.empty() || chain.committed.back().commit_lsn == 0 ||
-          chain.committed.back().commit_lsn <= durable_lsn;
-      // The heap page is the authoritative latest image. Once no active or
-      // future snapshot can need an older image (every snapshot is >=
-      // gc_horizon), retaining the latest committed value here is both
-      // redundant and disastrous for OLTP: GC would scan every row ever loaded
-      // on every pass. A deleted row needs no tombstone for future snapshots
-      // either -- its physical slot/index entry is gone.
-      if (!chain.pending && latest_commit_durable &&
-          (chain.committed.empty() ||
-           chain.committed.back().begin_ts <= gc_horizon)) {
-        ReleaseChainPayloadBytes(chain);
-        const RowPosition erased_rp = chain_iter->first;
-        chain_iter = shard.versions.erase(chain_iter);
-        ForgetVersionChain(erased_rp);
-        continue;
-      }
-      {
-        size_t drop_count = 0;
-        while (chain.committed.size() - drop_count > 1 &&
-               chain.committed[drop_count + 1].begin_ts <= gc_horizon) {
-          ReleaseVersionPayloadBytes(
-              chain.committed[drop_count].payload.InlineBytes());
-          ++drop_count;
+    std::vector<std::shared_ptr<const SpilledVersionSegment>> deferred_drops;
+    {
+      std::scoped_lock lock(shard.mutex);
+      for (auto chain_iter = shard.versions.begin();
+           chain_iter != shard.versions.end();) {
+        VersionChain& chain = chain_iter->second;
+        const bool latest_commit_durable =
+            chain.committed.empty() || chain.committed.back().commit_lsn == 0 ||
+            chain.committed.back().commit_lsn <= durable_lsn;
+        // The heap page is the authoritative latest image. Once no active or
+        // future snapshot can need an older image (every snapshot is >=
+        // gc_horizon), retaining the latest committed value here is both
+        // redundant and disastrous for OLTP: GC would scan every row ever
+        // loaded on every pass. A deleted row needs no tombstone for future
+        // snapshots either -- its physical slot/index entry is gone.
+        if (!chain.pending && latest_commit_durable &&
+            (chain.committed.empty() ||
+             chain.committed.back().begin_ts <= gc_horizon)) {
+          ReleaseChainPayloadBytes(chain);
+          CollectChainSpilledSegments(&chain, &deferred_drops);
+          const RowPosition erased_rp = chain_iter->first;
+          chain_iter = shard.versions.erase(chain_iter);
+          ForgetVersionChain(erased_rp);
+          continue;
         }
-        if (drop_count > 0) {
-          chain.committed.erase(chain.committed.begin(),
-                                chain.committed.begin() +
-                                    static_cast<std::ptrdiff_t>(drop_count));
+        {
+          size_t drop_count = 0;
+          while (chain.committed.size() - drop_count > 1 &&
+                 chain.committed[drop_count + 1].begin_ts <= gc_horizon) {
+            ReleaseVersionPayloadBytes(
+                chain.committed[drop_count].payload.InlineBytes());
+            CollectVersionSpilledSegment(&chain.committed[drop_count].payload,
+                                         &deferred_drops);
+            ++drop_count;
+          }
+          if (drop_count > 0) {
+            chain.committed.erase(chain.committed.begin(),
+                                  chain.committed.begin() +
+                                      static_cast<std::ptrdiff_t>(drop_count));
+          }
         }
-      }
-      if (!chain.pending && chain.committed.empty()) {
-        const RowPosition erased_rp = chain_iter->first;
-        chain_iter = shard.versions.erase(chain_iter);
-        ForgetVersionChain(erased_rp);
-        continue;
-      }
-      if (record_fence) {
-        if (chain.pending) {
-          saw_pending_chain = true;
-        } else if (!chain.committed.empty()) {
-          const std::optional<uint64_t> second_ts =
-              chain.committed.size() >= 2
-                  ? std::optional<uint64_t>(chain.committed[1].begin_ts)
-                  : std::nullopt;
-          const CommittedVersion& last = chain.committed.back();
-          out_fence->ObserveEndpoints(
-              second_ts,
-              mvcc::GcVersionStamp{.ts = last.begin_ts, .lsn = last.commit_lsn},
-              /*pending=*/false);
+        if (!chain.pending && chain.committed.empty()) {
+          CollectChainSpilledSegments(&chain, &deferred_drops);
+          const RowPosition erased_rp = chain_iter->first;
+          chain_iter = shard.versions.erase(chain_iter);
+          ForgetVersionChain(erased_rp);
+          continue;
         }
+        if (record_fence) {
+          if (chain.pending) {
+            saw_pending_chain = true;
+          } else if (!chain.committed.empty()) {
+            const std::optional<uint64_t> second_ts =
+                chain.committed.size() >= 2
+                    ? std::optional<uint64_t>(chain.committed[1].begin_ts)
+                    : std::nullopt;
+            const CommittedVersion& last = chain.committed.back();
+            out_fence->ObserveEndpoints(
+                second_ts,
+                mvcc::GcVersionStamp{.ts = last.begin_ts,
+                                     .lsn = last.commit_lsn},
+                /*pending=*/false);
+          }
+        }
+        ++chain_iter;
       }
-      ++chain_iter;
     }
+    deferred_drops.clear();
   };
 
   // Adaptive pass width: a small version space is swept in one full pass

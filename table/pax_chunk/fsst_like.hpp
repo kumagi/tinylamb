@@ -44,10 +44,25 @@ class FsstLikePattern final {
   static constexpr size_t kMaxTokens = 63;
   static constexpr size_t kMaxStates = 254;
 
+  enum class LikeTokKind : uint8_t {
+    kPercent,
+    kUnderscore,
+    kLiteral,
+  };
+
+  struct LikeToken {
+    LikeTokKind kind{LikeTokKind::kLiteral};
+    uint8_t byte{0};
+  };
+
   explicit FsstLikePattern(std::string_view pattern,
                            std::optional<char> escape_char = '\\');
 
   [[nodiscard]] bool IsCompiled() const noexcept { return compiled_; }
+  [[nodiscard]] bool HasUnderscore() const noexcept { return has_underscore_; }
+  [[nodiscard]] std::span<const LikeToken> Tokens() const noexcept {
+    return tokens_;
+  }
   [[nodiscard]] uint16_t NumStates() const noexcept { return num_states_; }
   [[nodiscard]] uint8_t StartState() const noexcept { return start_state_; }
   [[nodiscard]] uint8_t TerminalThreshold() const noexcept {
@@ -73,6 +88,8 @@ class FsstLikePattern final {
  private:
   std::string raw_pattern_;
   std::optional<char> escape_char_;
+  bool has_underscore_{false};
+  std::vector<LikeToken> tokens_;
   bool compiled_{false};
   uint16_t num_states_{0};
   uint8_t start_state_{0};
@@ -125,9 +142,10 @@ class FsstLikeRegionMatcher final {
 // Whole-chunk LIKE filter over a VARCHAR column. Uses FsstLikeRegionMatcher
 // for kFsst row groups and falls back to decoding + FsstLikePattern::MatchPlain
 // for other varchar encodings.
-[[nodiscard]] uint64_t VarcharLikeCount(
-    const PaxChunk& chunk, slot_t col, std::string_view pattern,
-    const Schema* sc = nullptr, std::optional<char> escape_char = '\\');
+[[nodiscard]] uint64_t VarcharLikeCount(const PaxChunk& chunk, slot_t col,
+                                        std::string_view pattern,
+                                        const Schema* sc = nullptr,
+                                        std::optional<char> escape_char = '\\');
 
 [[nodiscard]] PaxSelectionVector VarcharLikeSelection(
     const PaxChunk& chunk, slot_t col, std::string_view pattern,

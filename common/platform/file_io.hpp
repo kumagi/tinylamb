@@ -140,6 +140,12 @@ inline constexpr bool kSupportsAdviseDontNeed = false;
 // again soon (POSIX_FADV_DONTNEED). No-op where unsupported (macOS, Windows).
 void AdviseDontNeed(int fd, int64_t offset, int64_t length);
 
+// Best-effort hint that initiates asynchronous writeback of dirty pages in
+// [offset, offset + length) of `fd` without waiting for completion
+// (Linux sync_file_range(SYNC_FILE_RANGE_WRITE)). No-op where unsupported
+// (macOS, Windows).
+void SyncFileRangeWrite(int fd, int64_t offset, int64_t length) noexcept;
+
 // Reserves backing storage for [0, size) of `fd` so later writes in that
 // range cannot fail with ENOSPC. Returns 0 on success, including when the
 // platform or file system has no preallocation primitive (the caller then

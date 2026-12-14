@@ -3,44 +3,205 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cctype>
+#include <limits>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "common/string_util.hpp"
 #include "type/value_type.hpp"
 
 namespace tinylamb {
-// The compliance catalog orders its synthetic ENUM members by a fixed table
-// (NEGATIVE, then the numeric members ascending) rather than lexically, and
-// stores them in the compact VARCHAR representation. Every member is between 9
-// and 18 chars, so ordinary strings skip the five literal comparisons below.
-int EnumRank(std::string_view value) {
-  if (value.size() < 9 || value.size() > 18 || value[0] != 'T' ||
-      value[1] != 'E') [[likely]] {
+namespace {
+
+struct ComplianceEnumEntry {
+  std::string spelling;
+  int rank{0};
+};
+
+struct ComplianceEnumTable {
+  std::vector<ComplianceEnumEntry> entries;
+  std::string prefix;
+  std::string band_upper;
+  size_t min_len{0};
+  size_t max_len{0};
+};
+
+std::mutex& ComplianceEnumMutex() {
+  static auto* mu = new std::mutex();
+  return *mu;
+}
+
+std::vector<std::unique_ptr<const ComplianceEnumTable>>&
+ComplianceEnumHistory() {
+  static auto* history =
+      new std::vector<std::unique_ptr<const ComplianceEnumTable>>();
+  return *history;
+}
+
+std::atomic<const ComplianceEnumTable*>& ActiveComplianceEnumSlot() noexcept {
+  static std::atomic<const ComplianceEnumTable*> slot{nullptr};
+  return slot;
+}
+
+const ComplianceEnumTable* BuildComplianceEnumTable(
+    std::span<const std::pair<std::string_view, int>> ranked_members) {
+  if (ranked_members.empty()) {
+    return nullptr;
+  }
+  auto table = std::make_unique<ComplianceEnumTable>();
+  table->entries.reserve(ranked_members.size());
+  table->min_len = std::numeric_limits<size_t>::max();
+  for (const auto& [spelling, rank] : ranked_members) {
+    table->min_len = std::min(table->min_len, spelling.size());
+    table->max_len = std::max(table->max_len, spelling.size());
+    if (table->entries.empty()) {
+      table->prefix = std::string(spelling);
+    } else {
+      const size_t limit = std::min(table->prefix.size(), spelling.size());
+      size_t common = 0;
+      while (common < limit && table->prefix[common] == spelling[common]) {
+        ++common;
+      }
+      table->prefix.resize(common);
+    }
+    table->entries.push_back(ComplianceEnumEntry{std::string(spelling), rank});
+  }
+  if (!table->prefix.empty()) {
+    table->band_upper = table->prefix;
+    for (size_t i = table->band_upper.size(); i > 0; --i) {
+      auto& ch = table->band_upper[i - 1];
+      if (static_cast<unsigned char>(ch) < 0xFFU) {
+        ch = static_cast<char>(static_cast<unsigned char>(ch) + 1U);
+        table->band_upper.resize(i);
+        break;
+      }
+      if (i == 1) {
+        table->band_upper.clear();
+      }
+    }
+  }
+  const ComplianceEnumTable* ptr = table.get();
+  ComplianceEnumHistory().push_back(std::move(table));
+  return ptr;
+}
+
+void PublishComplianceEnumTableLocked(const ComplianceEnumTable* table) {
+  ActiveComplianceEnumSlot().store(table, std::memory_order_release);
+  Value::SetComplianceEnumOrderingEnabled(table != nullptr &&
+                                          !table->entries.empty());
+}
+
+int LookupEnumRank(const ComplianceEnumTable& table,
+                   std::string_view value) noexcept {
+  if (value.size() < table.min_len || value.size() > table.max_len ||
+      !value.starts_with(table.prefix)) [[likely]] {
     return -1;
   }
-  switch (value.size()) {
-    case 9:
-      if (value == "TESTENUM0") {
-        return 1;
-      }
-      if (value == "TESTENUM1") {
-        return 2;
-      }
-      if (value == "TESTENUM2") {
-        return 3;
-      }
-      return -1;
-    case 16:
-      return value == "TESTENUMNEGATIVE" ? 0 : -1;
-    case 18:
-      return value == "TESTENUM2147483647" ? 4 : -1;
-    default:
-      return -1;
+  for (const auto& entry : table.entries) {
+    if (entry.spelling == value) {
+      return entry.rank;
+    }
   }
+  return -1;
+}
+
+}  // namespace
+
+void RegisterComplianceEnumRanks(
+    std::span<const std::pair<std::string_view, int>> ranked_members) {
+  const std::scoped_lock<std::mutex> lock(ComplianceEnumMutex());
+  PublishComplianceEnumTableLocked(BuildComplianceEnumTable(ranked_members));
+}
+
+void ClearComplianceEnumRanks() {
+  const std::scoped_lock<std::mutex> lock(ComplianceEnumMutex());
+  PublishComplianceEnumTableLocked(nullptr);
+}
+
+ScopedComplianceEnumRanks::ScopedComplianceEnumRanks(
+    std::span<const std::pair<std::string_view, int>> ranked_members) {
+  const std::scoped_lock<std::mutex> lock(ComplianceEnumMutex());
+  previous_ = ActiveComplianceEnumSlot().load(std::memory_order_relaxed);
+  PublishComplianceEnumTableLocked(BuildComplianceEnumTable(ranked_members));
+}
+
+ScopedComplianceEnumRanks::~ScopedComplianceEnumRanks() {
+  const std::scoped_lock<std::mutex> lock(ComplianceEnumMutex());
+  PublishComplianceEnumTableLocked(
+      static_cast<const ComplianceEnumTable*>(previous_));
+}
+
+int EnumRank(std::string_view value) {
+  if (!HasComplianceEnumRanks()) [[likely]] {
+    return -1;
+  }
+  const ComplianceEnumTable* table =
+      ActiveComplianceEnumSlot().load(std::memory_order_acquire);
+  return table == nullptr ? -1 : LookupEnumRank(*table, value);
+}
+
+bool MayBeComplianceEnumSpelling(std::string_view value) noexcept {
+  if (!HasComplianceEnumRanks()) [[likely]] {
+    return false;
+  }
+  const ComplianceEnumTable* table =
+      ActiveComplianceEnumSlot().load(std::memory_order_acquire);
+  if (table == nullptr) {
+    return false;
+  }
+  return value.size() >= table->min_len && value.size() <= table->max_len &&
+         value.starts_with(table->prefix);
+}
+
+bool VarCharBandMayContainComplianceEnum(std::string_view lower_inclusive,
+                                         bool has_lower,
+                                         std::string_view upper_inclusive,
+                                         bool has_upper) noexcept {
+  if (!HasComplianceEnumRanks()) [[likely]] {
+    return false;
+  }
+  const ComplianceEnumTable* table =
+      ActiveComplianceEnumSlot().load(std::memory_order_acquire);
+  if (table == nullptr || table->entries.empty()) {
+    return false;
+  }
+  if (table->prefix.empty()) {
+    return true;
+  }
+  if (has_upper && upper_inclusive < table->prefix) {
+    return false;
+  }
+  if (has_lower && !table->band_upper.empty() &&
+      lower_inclusive >= table->band_upper) {
+    return false;
+  }
+  return true;
+}
+
+bool AppendComplianceEnumSortKey(std::string_view value, std::string* out) {
+  if (!HasComplianceEnumRanks()) [[likely]] {
+    return false;
+  }
+  const ComplianceEnumTable* table =
+      ActiveComplianceEnumSlot().load(std::memory_order_acquire);
+  if (table == nullptr) {
+    return false;
+  }
+  const int rank = LookupEnumRank(*table, value);
+  if (rank < 0) {
+    return false;
+  }
+  out->push_back(static_cast<char>(ValueType::kVarChar));
+  out->append(table->prefix);
+  out->push_back(static_cast<char>(static_cast<unsigned char>(rank)));
+  return true;
 }
 
 std::string_view CollationName(Collation collation) {
@@ -113,42 +274,54 @@ Value ApplyKeyCollation(const Value& value, Collation key_collation) {
 
 int CompareVarCharForOrderBy(std::string_view left, std::string_view right,
                              bool case_insensitive) noexcept {
-  if (!case_insensitive) {
-    const bool left_maybe_enum = left.size() >= 9 && left.size() <= 18 &&
-                                 left[0] == 'T' && left[1] == 'E';
-    const bool right_maybe_enum = right.size() >= 9 && right.size() <= 18 &&
-                                  right[0] == 'T' && right[1] == 'E';
-    if (left_maybe_enum || right_maybe_enum) [[unlikely]] {
-      const int left_rank = left_maybe_enum ? EnumRank(left) : -1;
-      const int right_rank = right_maybe_enum ? EnumRank(right) : -1;
-      if (left_rank >= 0 && right_rank >= 0) {
-        return static_cast<int>(left_rank > right_rank) -
-               static_cast<int>(left_rank < right_rank);
-      }
-      if (left_rank >= 0 || right_rank >= 0) {
-        // Order every string by one key function so the comparator stays a
-        // strict weak ordering: an ENUM member sorts as "TESTENUM" followed by
-        // its rank byte (below any printable byte), everything else by its own
-        // bytes. Mixing "rank when both are members, bytes otherwise" built
-        // cycles (NEGATIVE < 0 < "TESTENUM5" < NEGATIVE), which is UB for
-        // std::sort / pdqsort.
-        const int rank = std::max(left_rank, right_rank);
-        assert(rank >= 0 && rank <= 127);
-        const std::array<char, 9> enum_key{
-            'T', 'E', 'S',
-            'T', 'E', 'N',
-            'U', 'M', static_cast<char>(static_cast<unsigned char>(rank))};
-        const std::string_view key(enum_key.data(), enum_key.size());
-        const std::string_view left_key = left_rank >= 0 ? key : left;
-        const std::string_view right_key = right_rank >= 0 ? key : right;
-        if (const int cmp = left_key.compare(right_key); cmp != 0) {
-          return cmp < 0 ? -1 : 1;
+  if (!case_insensitive && HasComplianceEnumRanks()) [[unlikely]] {
+    if (const ComplianceEnumTable* table =
+            ActiveComplianceEnumSlot().load(std::memory_order_acquire)) {
+      const bool left_maybe_enum = left.size() >= table->min_len &&
+                                   left.size() <= table->max_len &&
+                                   left.starts_with(table->prefix);
+      const bool right_maybe_enum = right.size() >= table->min_len &&
+                                    right.size() <= table->max_len &&
+                                    right.starts_with(table->prefix);
+      if (left_maybe_enum || right_maybe_enum) [[unlikely]] {
+        const int left_rank =
+            left_maybe_enum ? LookupEnumRank(*table, left) : -1;
+        const int right_rank =
+            right_maybe_enum ? LookupEnumRank(*table, right) : -1;
+        if (left_rank >= 0 && right_rank >= 0) {
+          return static_cast<int>(left_rank > right_rank) -
+                 static_cast<int>(left_rank < right_rank);
         }
-        // The two keys are identical (e.g. ENUM "TESTENUM0" vs the raw string
-        // "TESTENUM\x01"). They are peers in the key space; falling through to
-        // the raw-byte comparison would order them by the ENUM member's
-        // spelling instead and break the strict-weak-ordering key contract.
-        return 0;
+        if (left_rank >= 0 || right_rank >= 0) {
+          // Order every string by one key function so the comparator stays a
+          // strict weak ordering: a synthetic ENUM member sorts as its
+          // prefix followed by its rank byte (below printable bytes), and
+          // everything else compares by raw bytes.
+          const int rank = std::max(left_rank, right_rank);
+          assert(rank >= 0 && rank <= 127);
+          std::array<char, 64> stack_key{};
+          std::string heap_key;
+          std::string_view key;
+          if (table->prefix.size() + 1 <= stack_key.size()) {
+            std::memcpy(stack_key.data(), table->prefix.data(),
+                        table->prefix.size());
+            stack_key[table->prefix.size()] =
+                static_cast<char>(static_cast<unsigned char>(rank));
+            key = std::string_view(stack_key.data(), table->prefix.size() + 1);
+          } else {
+            heap_key.reserve(table->prefix.size() + 1);
+            heap_key.append(table->prefix);
+            heap_key.push_back(
+                static_cast<char>(static_cast<unsigned char>(rank)));
+            key = heap_key;
+          }
+          const std::string_view left_key = left_rank >= 0 ? key : left;
+          const std::string_view right_key = right_rank >= 0 ? key : right;
+          if (const int cmp = left_key.compare(right_key); cmp != 0) {
+            return cmp < 0 ? -1 : 1;
+          }
+          return 0;
+        }
       }
     }
   }

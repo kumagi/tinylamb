@@ -21,9 +21,10 @@
 namespace tinylamb {
 
 void Page::Dump(std::ostream& o, int indent) const {
-  o << "[PageID: " << page_id_ << " Type: " << type_
-    << " PageLSN: " << page_lsn_ << " RecLSN: " << recovery_lsn_ << "] ";
-  if (type_ == PageType::kRowPage) {
+  const PageType t = Type();
+  o << "[PageID: " << page_id_ << " Type: " << t << " PageLSN: " << page_lsn_
+    << " RecLSN: " << recovery_lsn_ << "] ";
+  if (t == PageType::kRowPage) {
     body.row_page.Dump(o, indent);
   }
 }

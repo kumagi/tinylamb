@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -31,6 +32,7 @@
 #include <ostream>
 #include <set>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -39,6 +41,7 @@
 
 #include "common/constants.hpp"
 #include "common/flat_hash_map.hpp"
+#include "common/hash.hpp"
 #include "common/log_message.hpp"
 #include "common/status_or.hpp"
 #include "page/page_type.hpp"
@@ -494,9 +497,11 @@ class TransactionManager {
   // 3=no per-transaction vector.
   static int ReservationBisectMode();
   static constexpr size_t kIndexMutationShardCount = 256;
+  static_assert((kIndexMutationShardCount & (kIndexMutationShardCount - 1)) ==
+                0);
   [[nodiscard]] static size_t IndexMutationShardIndex(page_id_t root) {
-    return static_cast<size_t>(root * 11400714819323198485ULL) %
-           kIndexMutationShardCount;
+    return static_cast<size_t>(SplitMix64(root) &
+                               (kIndexMutationShardCount - 1));
   }
   // Bytes on |pid| that transactions OTHER than |self| may still claim for
   // their undo. Admission checks subtract this from free_size_ (a hash hit
@@ -774,6 +779,7 @@ class TransactionManager {
   void MoveActiveTransaction(Transaction* from, Transaction* to);
 
   static constexpr size_t kVersionShardCount = 256;
+  static_assert(std::has_single_bit(kVersionShardCount));
 
   template <typename T>
   struct alignas(64) CacheLineSlot {
@@ -791,13 +797,17 @@ class TransactionManager {
     std::unordered_map<RowPosition, VersionChain> versions;
   };
 
-  [[nodiscard]] static size_t VersionShardIndex(const RowPosition& rp) {
-    return static_cast<size_t>((rp.page_id * 131ULL) + rp.slot) %
-           kVersionShardCount;
+  [[nodiscard]] static constexpr size_t VersionShardIndex(
+      const RowPosition& rp) noexcept {
+    return static_cast<size_t>(
+        SplitMix64(HashCombine64(rp.page_id, static_cast<uint64_t>(rp.slot))) &
+        (kVersionShardCount - 1));
   }
   static constexpr size_t kPageChainShardCount = 256;
-  [[nodiscard]] static size_t PageChainShardIndex(page_id_t pid) {
-    return static_cast<size_t>((pid * 131ULL) % kPageChainShardCount);
+  static_assert(std::has_single_bit(kPageChainShardCount));
+  [[nodiscard]] static constexpr size_t PageChainShardIndex(
+      page_id_t pid) noexcept {
+    return static_cast<size_t>(SplitMix64(pid) & (kPageChainShardCount - 1));
   }
   // Lock-free scan fast path: a zero shard counter proves the row's page has
   // no version chain anywhere in the shard, so its physical image is the
@@ -814,6 +824,7 @@ class TransactionManager {
   // the mutex is a leaf lock (admission paths hold it under a page latch,
   // release paths hold no page latch).
   static constexpr size_t kIndexReservationShardCount = 64;
+  static_assert(std::has_single_bit(kIndexReservationShardCount));
   struct alignas(64) IndexReservationShard {
     mutable std::mutex mutex;
     // Signaled whenever a reservation on this shard is released; the drain
@@ -824,8 +835,10 @@ class TransactionManager {
     // test must not walk every page reserved by a large index build.
     std::unordered_map<txn_id_t, size_t> owner_pages;
   };
-  [[nodiscard]] static size_t IndexReservationShardIndex(page_id_t pid) {
-    return static_cast<size_t>((pid * 131ULL) % kIndexReservationShardCount);
+  [[nodiscard]] static constexpr size_t IndexReservationShardIndex(
+      page_id_t pid) noexcept {
+    return static_cast<size_t>(SplitMix64(pid) &
+                               (kIndexReservationShardCount - 1));
   }
   std::array<IndexReservationShard, kIndexReservationShardCount>
       index_reservations_;
@@ -1029,7 +1042,9 @@ class TransactionManager {
   void AddVersionPayloadBytes(size_t bytes) noexcept;
   void ReleaseVersionPayloadBytes(size_t bytes) noexcept;
   void AssignInlinePayload(VersionPayload* dst,
-                           std::optional<std::string> value) noexcept;
+                           std::optional<std::string> value,
+                           std::shared_ptr<const SpilledVersionSegment>*
+                               displaced_seg = nullptr) noexcept;
   void AssignInlinePayloadView(VersionPayload* dst,
                                std::optional<std::string_view> value);
   bool InstallBaseBeforeImageLocked(VersionChain* chain,
@@ -1038,6 +1053,19 @@ class TransactionManager {
   ReadSpilledVersionPayload(
       const std::shared_ptr<const SpilledVersionSegment>& segment,
       uint64_t offset, uint32_t length, uint32_t crc32);
+  static void CollectVersionSpilledSegment(
+      VersionPayload* payload,
+      std::vector<std::shared_ptr<const SpilledVersionSegment>>* out) noexcept;
+  static void CollectChainSpilledSegments(
+      VersionChain* chain,
+      std::vector<std::shared_ptr<const SpilledVersionSegment>>* out) noexcept;
+  void RemoveWaitForEdgesOfNoexcept(txn_id_t txn_id,
+                                    const char* context) noexcept;
+  void AbortVersionsNoexcept(Transaction& txn, const char* context) noexcept;
+  void AbortOutOfLineValuesNoexcept(txn_id_t txn_id,
+                                    const char* context) noexcept;
+  void ForgetTransactionNoexcept(Transaction& txn,
+                                 const char* context) noexcept;
   void ReleaseChainPayloadBytes(const VersionChain& chain) noexcept;
   void MaybeSpillColdVersionPayloads() noexcept;
   void SpillColdVersionPayloadsLockedSweep();
@@ -1078,6 +1106,10 @@ class TransactionManager {
   Status ForEachPendingLsmWriteViaWal(
       const Transaction& txn, page_id_t root, std::string_view key,
       const std::function<void(const LogRecord&)>& fn) const;
+  Status ForEachPendingLsmWritesBatchViaWal(
+      const Transaction& txn, page_id_t root,
+      std::span<const std::string_view> keys,
+      const std::function<void(size_t, const LogRecord&)>& fn) const;
 
   // Background GC (declared last so the worker thread only starts after
   // every member it may touch is fully constructed).

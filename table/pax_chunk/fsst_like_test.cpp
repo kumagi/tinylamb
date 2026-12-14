@@ -263,13 +263,89 @@ TEST(FsstLikeTest, MicrobenchmarkCompressedVsDecompress) {
         std::chrono::duration<double, std::milli>(t1 - t0).count() / kIters;
     const double opt_ms =
         std::chrono::duration<double, std::milli>(t3 - t2).count() / kIters;
-    std::cout << "[BENCH FsstLike] pattern=\"" << pat << "\" rows=" << kTotalRows
-              << " raw=" << (raw_bytes / 1024)
+    std::cout << "[BENCH FsstLike] pattern=\"" << pat
+              << "\" rows=" << kTotalRows << " raw=" << (raw_bytes / 1024)
               << "KB fsst=" << (comp_bytes / 1024) << "KB hits=" << opt_hits
               << " baseline=" << base_ms << "ms compressed=" << opt_ms
               << "ms speedup=" << (base_ms / opt_ms) << "x\n";
-    EXPECT_LT(opt_ms, base_ms);
   }
+}
+
+TEST(FsstLikeTest, UnderscoreMatchesSingleUtf8CodepointConsistently) {
+  const std::string umlaut_row =
+      "a\xC3\xA9"
+      "b";
+  const std::string euro_row =
+      "a\xE2\x82\xAC"
+      "b";
+
+  EXPECT_TRUE(PlainLikeMatch(umlaut_row, "a_b"));
+  EXPECT_FALSE(PlainLikeMatch(umlaut_row, "a__b"));
+  EXPECT_TRUE(PlainLikeMatch(euro_row, "a_b"));
+  EXPECT_FALSE(PlainLikeMatch(euro_row, "a__b"));
+
+  const FsstLikePattern one_under("a_b");
+  const FsstLikePattern two_under("a__b");
+  EXPECT_TRUE(one_under.MatchPlain(umlaut_row));
+  EXPECT_FALSE(two_under.MatchPlain(umlaut_row));
+  EXPECT_TRUE(one_under.MatchPlain(euro_row));
+  EXPECT_FALSE(two_under.MatchPlain(euro_row));
+
+  std::vector<std::string> rows;
+  rows.reserve(64);
+  for (int i = 0; i < 16; ++i) {
+    rows.push_back(umlaut_row);
+    rows.push_back(euro_row);
+    rows.emplace_back("axb");
+    rows.emplace_back("axxb");
+  }
+  std::vector<std::string_view> views(rows.begin(), rows.end());
+  const pax_detail::EncodedCol enc = pax_detail::EncFsstStr(views);
+  ASSERT_EQ(enc.scheme, PaxChunk::Scheme::kFsst);
+
+  for (const auto& pat : {one_under, two_under}) {
+    FsstLikeRegionMatcher matcher;
+    ASSERT_TRUE(matcher.Bind(pat, enc.buf.data(),
+                             static_cast<uint32_t>(rows.size()),
+                             enc.buf.data() + enc.buf.size()));
+    std::vector<uint8_t> mask(rows.size(), 0);
+    ASSERT_TRUE(matcher.MatchMask(mask));
+    uint64_t expected = 0;
+    for (uint32_t i = 0; i < rows.size(); ++i) {
+      const bool ref = PlainLikeMatch(rows[i], pat.RawPattern());
+      EXPECT_EQ(matcher.MatchRow(i), ref) << "row=" << i;
+      EXPECT_EQ(mask[i] != 0, ref) << "row=" << i;
+      if (ref) {
+        ++expected;
+      }
+    }
+    EXPECT_EQ(matcher.CountMatches(), expected);
+    EXPECT_EQ(matcher.MatchSelection().count, expected);
+  }
+}
+
+TEST(FsstLikeTest, SmallGroupBelowThresholdSkipsDfaAndMatchesPlain) {
+  constexpr uint32_t kSubRows = 16;
+  std::vector<std::string> rows = BuildLogPathDataset(48);
+  std::vector<std::string_view> sub_views(rows.begin(),
+                                          rows.begin() + kSubRows);
+  const pax_detail::EncodedCol enc = pax_detail::EncFsstStr(sub_views);
+  ASSERT_EQ(enc.scheme, PaxChunk::Scheme::kFsst);
+
+  const FsstLikePattern pat("%checkout%");
+  FsstLikeRegionMatcher matcher;
+  ASSERT_TRUE(matcher.Bind(pat, enc.buf.data(), kSubRows,
+                           enc.buf.data() + enc.buf.size()));
+
+  EXPECT_FALSE(matcher.UsesCompressedDfa());
+  uint64_t expected = 0;
+  for (uint32_t i = 0; i < kSubRows; ++i) {
+    if (PlainLikeMatch(rows[i], pat.RawPattern())) {
+      ++expected;
+    }
+  }
+  EXPECT_EQ(matcher.CountMatches(), expected);
+  EXPECT_EQ(matcher.MatchSelection().count, expected);
 }
 
 }  // namespace

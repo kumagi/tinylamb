@@ -1141,5 +1141,305 @@ TEST(SpillStoreTest, MultiStripeEnforcesAggregateTempLimitConcurrently) {
   EXPECT_EQ(store.Stats().physical_file_bytes, 0U);
 }
 
+TEST(SpillStoreTest, TempDirPrecedenceUnifiesWithProcessMemoryBudget) {
+  TempDirGuard dir("spill_store_temp_precedence");
+  const std::filesystem::path blocker = dir.path / "blocker";
+  const int blocker_fd = platform::OpenFile(
+      blocker, {.mode = platform::OpenMode::kReadWrite, .create = true});
+  ASSERT_GE(blocker_fd, 0);
+  platform::ReleaseFile(blocker_fd);
+  const std::filesystem::path bad_dir = blocker / "nested";
+
+  struct EnvState {
+    bool had_temp_dir{false};
+    std::string temp_dir;
+    bool had_temp{false};
+    std::string temp;
+    ~EnvState() {
+      if (had_temp_dir) {
+        EXPECT_EQ(platform::SetEnv("TINYLAMB_TEMP_DIR", temp_dir.c_str(), 1),
+                  0);
+      } else {
+        EXPECT_EQ(platform::UnsetEnv("TINYLAMB_TEMP_DIR"), 0);
+      }
+      if (had_temp) {
+        EXPECT_EQ(platform::SetEnv("TINYLAMB_TEMP", temp.c_str(), 1), 0);
+      } else {
+        EXPECT_EQ(platform::UnsetEnv("TINYLAMB_TEMP"), 0);
+      }
+      ProcessMemoryBudget::SetDefaultTempDirectory({});
+    }
+  };
+  const char* saved_temp_dir = platform::GetEnv("TINYLAMB_TEMP_DIR");
+  const char* saved_temp = platform::GetEnv("TINYLAMB_TEMP");
+  EnvState restore{
+      .had_temp_dir = saved_temp_dir != nullptr,
+      .temp_dir = saved_temp_dir != nullptr ? saved_temp_dir : "",
+      .had_temp = saved_temp != nullptr,
+      .temp = saved_temp != nullptr ? saved_temp : "",
+  };
+  (void)restore;
+
+  const auto try_append = [](SpillStore& store) {
+    auto seg_or = store.AllocateSegment();
+    if (!seg_or.HasValue()) {
+      return seg_or.GetStatus();
+    }
+    const uint8_t byte = 0x5A;
+    const Status st = store.Append(seg_or.Value(), &byte, 1);
+    store.DropSegment(seg_or.Value());
+    return st;
+  };
+
+  ASSERT_EQ(platform::SetEnv("TINYLAMB_TEMP_DIR", bad_dir.c_str(), 1), 0);
+  ASSERT_EQ(platform::SetEnv("TINYLAMB_TEMP", bad_dir.c_str(), 1), 0);
+  ProcessMemoryBudget::SetDefaultTempDirectory(bad_dir);
+  SpillStoreOptions explicit_empty;
+  explicit_empty.temp_dir_set = true;
+  SpillStore explicit_empty_store(std::move(explicit_empty));
+  EXPECT_EQ(try_append(explicit_empty_store), Status::kSuccess);
+
+  ASSERT_EQ(platform::SetEnv("TINYLAMB_TEMP_DIR", bad_dir.c_str(), 1), 0);
+  ASSERT_EQ(platform::SetEnv("TINYLAMB_TEMP", dir.path.c_str(), 1), 0);
+  ProcessMemoryBudget::SetDefaultTempDirectory(dir.path);
+  SpillStore env_dir_wins_store;
+  EXPECT_NE(try_append(env_dir_wins_store), Status::kSuccess);
+  EXPECT_EQ(ProcessMemoryBudget::ResolveTempDirectory(), bad_dir);
+
+  ASSERT_EQ(platform::SetEnv("TINYLAMB_TEMP_DIR", "", 1), 0);
+  ASSERT_EQ(platform::SetEnv("TINYLAMB_TEMP", dir.path.c_str(), 1), 0);
+  ProcessMemoryBudget::SetDefaultTempDirectory(bad_dir);
+  SpillStore env_temp_wins_ok;
+  EXPECT_EQ(try_append(env_temp_wins_ok), Status::kSuccess);
+  EXPECT_EQ(ProcessMemoryBudget::ResolveTempDirectory(), dir.path);
+
+  ASSERT_EQ(platform::SetEnv("TINYLAMB_TEMP", bad_dir.c_str(), 1), 0);
+  ProcessMemoryBudget::SetDefaultTempDirectory(dir.path);
+  SpillStore env_temp_wins_fail;
+  EXPECT_NE(try_append(env_temp_wins_fail), Status::kSuccess);
+  EXPECT_EQ(ProcessMemoryBudget::ResolveTempDirectory(), bad_dir);
+
+  ASSERT_EQ(platform::UnsetEnv("TINYLAMB_TEMP_DIR"), 0);
+  ASSERT_EQ(platform::UnsetEnv("TINYLAMB_TEMP"), 0);
+  ProcessMemoryBudget::SetDefaultTempDirectory(bad_dir);
+  SpillStore default_dir_fail;
+  EXPECT_NE(try_append(default_dir_fail), Status::kSuccess);
+  EXPECT_EQ(ProcessMemoryBudget::ResolveTempDirectory(), bad_dir);
+
+  ProcessMemoryBudget::SetDefaultTempDirectory(dir.path);
+  SpillStore default_dir_ok;
+  EXPECT_EQ(try_append(default_dir_ok), Status::kSuccess);
+  EXPECT_EQ(ProcessMemoryBudget::ResolveTempDirectory(), dir.path);
+}
+
+TEST(SpillStoreTest, OutOfOrderBlockFreesCoalesceIntoSingleContiguousExtent) {
+  TempDirGuard dir("spill_store_coalesce_ooo");
+  SpillStore store(SpillStoreOptions{.temp_dir = dir.path, .stripe_count = 1});
+  std::vector<uint8_t> one_block(SpillStore::kBlockSize, 0x11);
+  auto seg0_or = store.AllocateSegment();
+  auto seg1_or = store.AllocateSegment();
+  auto seg2_or = store.AllocateSegment();
+  auto sentinel_or = store.AllocateSegment();
+  ASSERT_TRUE(seg0_or.HasValue());
+  ASSERT_TRUE(seg1_or.HasValue());
+  ASSERT_TRUE(seg2_or.HasValue());
+  ASSERT_TRUE(sentinel_or.HasValue());
+  ASSERT_EQ(store.Append(seg0_or.Value(), one_block.data(), one_block.size()),
+            Status::kSuccess);
+  ASSERT_EQ(store.Append(seg1_or.Value(), one_block.data(), one_block.size()),
+            Status::kSuccess);
+  ASSERT_EQ(store.Append(seg2_or.Value(), one_block.data(), one_block.size()),
+            Status::kSuccess);
+  ASSERT_EQ(
+      store.Append(sentinel_or.Value(), one_block.data(), one_block.size()),
+      Status::kSuccess);
+
+  store.DropSegment(seg0_or.Value());
+  store.DropSegment(seg2_or.Value());
+  store.DropSegment(seg1_or.Value());
+  std::vector<uint8_t> three_blocks(3ULL * SpillStore::kBlockSize);
+  for (size_t i = 0; i < three_blocks.size(); ++i) {
+    three_blocks[i] = static_cast<uint8_t>((i * 17U + 3U) & 0xFFU);
+  }
+  auto reused_or = store.AllocateSegment();
+  ASSERT_TRUE(reused_or.HasValue());
+  const uint64_t writes_before = store.PhysicalWriteOps();
+  const uint64_t reads_before = store.PhysicalReadOps();
+  const uint64_t reused_before = store.Stats().blocks_reused;
+  ASSERT_EQ(
+      store.Append(reused_or.Value(), three_blocks.data(), three_blocks.size()),
+      Status::kSuccess);
+  std::vector<uint8_t> read_back(three_blocks.size(), 0);
+  ASSERT_EQ(
+      store.Read(reused_or.Value(), 0, read_back.data(), read_back.size()),
+      Status::kSuccess);
+
+  EXPECT_EQ(store.PhysicalWriteOps() - writes_before, 1U);
+  EXPECT_EQ(store.PhysicalReadOps() - reads_before, 1U);
+  EXPECT_EQ(store.Stats().blocks_reused - reused_before, 3U);
+  EXPECT_EQ(store.Stats().physical_file_bytes, 4ULL * SpillStore::kBlockSize);
+  EXPECT_EQ(read_back, three_blocks);
+
+  store.DropSegment(reused_or.Value());
+  auto r0 = store.AllocateSegment();
+  auto r1 = store.AllocateSegment();
+  auto r2 = store.AllocateSegment();
+  ASSERT_TRUE(r0.HasValue());
+  ASSERT_TRUE(r1.HasValue());
+  ASSERT_TRUE(r2.HasValue());
+  ASSERT_EQ(store.Append(r0.Value(), one_block.data(), one_block.size()),
+            Status::kSuccess);
+  ASSERT_EQ(store.Append(r1.Value(), one_block.data(), one_block.size()),
+            Status::kSuccess);
+  ASSERT_EQ(store.Append(r2.Value(), one_block.data(), one_block.size()),
+            Status::kSuccess);
+
+  store.DropSegment(r2.Value());
+  store.DropSegment(r1.Value());
+  store.DropSegment(r0.Value());
+  auto rev_or = store.AllocateSegment();
+  ASSERT_TRUE(rev_or.HasValue());
+  const uint64_t rev_writes_before = store.PhysicalWriteOps();
+  const uint64_t rev_reads_before = store.PhysicalReadOps();
+  ASSERT_EQ(
+      store.Append(rev_or.Value(), three_blocks.data(), three_blocks.size()),
+      Status::kSuccess);
+  std::vector<uint8_t> rev_out(three_blocks.size(), 0);
+  ASSERT_EQ(store.Read(rev_or.Value(), 0, rev_out.data(), rev_out.size()),
+            Status::kSuccess);
+
+  EXPECT_EQ(store.PhysicalWriteOps() - rev_writes_before, 1U);
+  EXPECT_EQ(store.PhysicalReadOps() - rev_reads_before, 1U);
+  EXPECT_EQ(store.Stats().physical_file_bytes, 4ULL * SpillStore::kBlockSize);
+  EXPECT_EQ(rev_out, three_blocks);
+
+  store.Clear();
+  std::vector<uint8_t> two_blocks(2ULL * SpillStore::kBlockSize, 0x22);
+  auto m0 = store.AllocateSegment();
+  auto m1 = store.AllocateSegment();
+  auto m2 = store.AllocateSegment();
+  auto m_sentinel = store.AllocateSegment();
+  ASSERT_TRUE(m0.HasValue());
+  ASSERT_TRUE(m1.HasValue());
+  ASSERT_TRUE(m2.HasValue());
+  ASSERT_TRUE(m_sentinel.HasValue());
+  ASSERT_EQ(store.Append(m0.Value(), two_blocks.data(), two_blocks.size()),
+            Status::kSuccess);
+  ASSERT_EQ(store.Append(m1.Value(), two_blocks.data(), two_blocks.size()),
+            Status::kSuccess);
+  ASSERT_EQ(store.Append(m2.Value(), two_blocks.data(), two_blocks.size()),
+            Status::kSuccess);
+  ASSERT_EQ(
+      store.Append(m_sentinel.Value(), one_block.data(), one_block.size()),
+      Status::kSuccess);
+
+  store.DropSegment(m0.Value());
+  store.DropSegment(m2.Value());
+  store.DropSegment(m1.Value());
+  std::vector<uint8_t> six_blocks(6ULL * SpillStore::kBlockSize);
+  for (size_t i = 0; i < six_blocks.size(); ++i) {
+    six_blocks[i] = static_cast<uint8_t>((i * 23U + 5U) & 0xFFU);
+  }
+  auto m_reused = store.AllocateSegment();
+  ASSERT_TRUE(m_reused.HasValue());
+  const uint64_t m_writes_before = store.PhysicalWriteOps();
+  const uint64_t m_reads_before = store.PhysicalReadOps();
+  const uint64_t m_reused_before = store.Stats().blocks_reused;
+  ASSERT_EQ(
+      store.Append(m_reused.Value(), six_blocks.data(), six_blocks.size()),
+      Status::kSuccess);
+  std::vector<uint8_t> m_out(six_blocks.size(), 0);
+  ASSERT_EQ(store.Read(m_reused.Value(), 0, m_out.data(), m_out.size()),
+            Status::kSuccess);
+
+  EXPECT_EQ(store.PhysicalWriteOps() - m_writes_before, 1U);
+  EXPECT_EQ(store.PhysicalReadOps() - m_reads_before, 1U);
+  EXPECT_EQ(store.Stats().blocks_reused - m_reused_before, 6U);
+  EXPECT_EQ(store.Stats().physical_file_bytes, 7ULL * SpillStore::kBlockSize);
+  EXPECT_EQ(m_out, six_blocks);
+
+  store.Clear();
+}
+
+TEST(SpillStoreTest, ConcurrentWriterReaderAndStoreDestructionNoUaf) {
+  TempDirGuard dir("spill_store_concurrent_destroy");
+  constexpr int kIterations = 64;
+  std::vector<uint8_t> payload(4096, 0x42);
+
+  for (int iter = 0; iter < kIterations; ++iter) {
+    auto store =
+        std::make_unique<SpillStore>(SpillStoreOptions{.temp_dir = dir.path});
+    SpillSegmentWriter setup_writer(store.get(), /*buffer_bytes=*/64);
+    ASSERT_EQ(setup_writer.Write(payload.data(), payload.size()),
+              Status::kSuccess);
+    auto seg_or = setup_writer.Finish();
+    ASSERT_TRUE(seg_or.HasValue()) << seg_or.GetStatus();
+
+    SpillSegmentWriter writer(store.get(), /*buffer_bytes=*/64);
+    SpillSegmentReader reader(store.get(), seg_or.Value(), /*buffer_bytes=*/64);
+    std::atomic<bool> start{false};
+
+    std::thread writer_thread([&] {
+      while (!start.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      for (int i = 0; i < 8; ++i) {
+        const size_t write_len = (i % 2 == 0) ? 32U : 128U;
+        const Status st = writer.Write(payload.data(), write_len);
+        EXPECT_TRUE(st == Status::kSuccess ||
+                    st.GetCode() == StatusCode::kInvalidArgument)
+            << st;
+        if (st != Status::kSuccess) {
+          break;
+        }
+        const Status fl = writer.Flush();
+        EXPECT_TRUE(fl == Status::kSuccess ||
+                    fl.GetCode() == StatusCode::kInvalidArgument)
+            << fl;
+        if (fl != Status::kSuccess) {
+          break;
+        }
+      }
+    });
+
+    std::thread reader_thread([&] {
+      std::vector<uint8_t> out(128, 0);
+      while (!start.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      for (int i = 0; i < 8; ++i) {
+        const Status open_st = reader.Open();
+        EXPECT_TRUE(open_st == Status::kSuccess ||
+                    open_st.GetCode() == StatusCode::kInvalidArgument)
+            << open_st;
+        if (open_st != Status::kSuccess) {
+          break;
+        }
+        const Status seek_st = reader.Seek(0);
+        if (seek_st != Status::kSuccess) {
+          EXPECT_EQ(seek_st.GetCode(), StatusCode::kInvalidArgument) << seek_st;
+          break;
+        }
+        const size_t read_len = (i % 2 == 0) ? 16U : 128U;
+        const Status rd = reader.ReadExact(out.data(), read_len);
+        EXPECT_TRUE(rd == Status::kSuccess ||
+                    rd.GetCode() == StatusCode::kInvalidArgument)
+            << rd;
+        if (rd != Status::kSuccess) {
+          break;
+        }
+      }
+    });
+
+    start.store(true, std::memory_order_release);
+    if ((iter % 2) == 1) {
+      std::this_thread::yield();
+    }
+    store.reset();
+    writer_thread.join();
+    reader_thread.join();
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

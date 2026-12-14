@@ -41,7 +41,6 @@
 #include "common/platform/file_io.hpp"
 #include "common/runtime_filter.hpp"
 #include "page/row_position.hpp"
-#include "table/fragment/fragment.hpp"
 #include "table/full_scan_iterator.hpp"
 #include "table/pax_chunk/pax_chunk.hpp"
 #include "type/row.hpp"
@@ -733,8 +732,7 @@ struct LSTableStore {
   std::vector<int64_t> column_max_int;
   std::optional<Schema> lstable_schema;
   // The SQL schema had a UINT* column. lstable_schema re-creates columns as
-  // plain INT64 (no unsigned flag), so ValidateFragment's unsigned refusal
-  // cannot see it there; ExecuteFragment checks this flag instead.
+  // plain INT64 (no unsigned flag), so consumers check this flag instead.
   bool has_unsigned_column{false};
   std::shared_ptr<const PaxChunk> pax_chunk;
   bool is_persistent_tlcs{false};
@@ -772,9 +770,6 @@ struct LSTableStore {
       slot_t column) const;
   [[nodiscard]] std::shared_ptr<const LSTableIntegerRunBounds> IntegerRunBounds(
       slot_t key_column, slot_t value_column) const;
-
-  [[nodiscard]] StatusOr<ExecResult> ExecuteFragment(
-      const Fragment& fragment, Runtime runtime = Runtime::kNative) const;
 
   // Returns an already-available full-table PaxChunk (`full_pax_chunk_` cache
   // or whole-table `pax_chunk`) without serializing rows or rebuilding.
