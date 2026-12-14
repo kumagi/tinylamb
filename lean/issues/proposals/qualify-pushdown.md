@@ -4,7 +4,7 @@
 
 ウィンドウ結果に対する `QUALIFY` と、パーティションキーのみに依存する `WHERE` は順序を入れ替えても同じ行の bagを返す。パーティションキー以外に依存する述語は押し下げてはならない。
 
-[ProposedGoals/QualifyPushdown.Goal](../../TinylambOpt/ProposedGoals/QualifyPushdown.lean) は `PartitionOnly w` のもとで `where(w, qualify(q, rows)) = qualify(q, where(w, rows))` を要求する。
+[ProposedGoals/QualifyPushdown.Goal](../../TinylambOpt/Optimizer/QualifyPushdown.lean) は `PartitionOnly w` のもとで `where(w, qualify(q, rows)) = qualify(q, where(w, rows))` を要求する。
 
 ## モデルと適用条件
 

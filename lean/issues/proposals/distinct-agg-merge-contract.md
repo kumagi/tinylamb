@@ -4,7 +4,7 @@
 
 `COUNT(DISTINCT x)` / `SUM(DISTINCT x)` を分割並列で計算するとき、部分状態が「見た値の集合」なら和集合を取って再度冪等化すれば全体結果と一致する。部分状態が件数だけなら不一致になり得る。
 
-[ProposedGoals/DistinctAggMergeContract.Goal](../../TinylambOpt/ProposedGoals/DistinctAggMergeContract.lean) は任意のパーティション列について `mergePartial` の `values` / `sumValues` と `parts.flatten` のそれが一致することを要求する。**モデル上の注意**: Goal 側の `dedup` は `none`（`NULL`）を 1 グループとして保持するため、`values [some 1, none, some 1, none, some 2] = 3` となる一方、`sumValues` の `addOpt` は `none` を加算せず無視する。SQL の `COUNT(DISTINCT x)`（および `executor/detail/aggregate_accumulator.cpp`）は `NULL` を集合から除外して数えないため、並列 `COUNT(DISTINCT)` の根拠として引用する場合は事前に `NULL` を除外した入力（または非 NULL 列）に限定する必要がある。
+[ProposedGoals/DistinctAggMergeContract.Goal](../../TinylambOpt/Optimizer/DistinctAggMergeContract.lean) は任意のパーティション列について `mergePartial` の `values` / `sumValues` と `parts.flatten` のそれが一致することを要求する。**モデル上の注意**: Goal 側の `dedup` は `none`（`NULL`）を 1 グループとして保持するため、`values [some 1, none, some 1, none, some 2] = 3` となる一方、`sumValues` の `addOpt` は `none` を加算せず無視する。SQL の `COUNT(DISTINCT x)`（および `executor/detail/aggregate_accumulator.cpp`）は `NULL` を集合から除外して数えないため、並列 `COUNT(DISTINCT)` の根拠として引用する場合は事前に `NULL` を除外した入力（または非 NULL 列）に限定する必要がある。
 
 ## モデルと適用条件
 

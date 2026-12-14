@@ -4,7 +4,7 @@
 
 `DISTINCT ON (keys) ORDER BY ...` は、全行をソートしてから key ごとの先頭を残す代わりに、走査中に key ごとの最良行だけを保持しても同じになる。
 
-[ProposedGoals/DistinctOnTop1.Goal](../../TinylambOpt/ProposedGoals/DistinctOnTop1.lean) は `top1Fold rows k = sortDedup rows k` を全 key（NULL を含む）について要求する。順序キー同値は入力位置で安定に解決する。
+[ProposedGoals/DistinctOnTop1.Goal](../../TinylambOpt/Execution/DistinctOnTop1.lean) は `top1Fold rows k = sortDedup rows k` を全 key（NULL を含む）について要求する。順序キー同値は入力位置で安定に解決する。
 
 ## モデルと適用条件
 
