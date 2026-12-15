@@ -14,11 +14,9 @@
  * limitations under the License.
  */
 
-// Differential SQL fuzzer targeting the newest fast execution paths:
-//   - Columnar TLCS fast-path scan & aggregation (compacted .tlcs files)
-//   - Fused grouped join & analytics factorized join
-//   - Typed stream aggregate (dict / compact / direct / partitioned)
-//   - Pipeline lowering + bytecode/JIT vs legacy + relational fallback + AST
+// Differential SQL fuzzer targeting analytical fast execution paths:
+//   - Cascades + OOC pipeline lowering (grouped, join, window, sort)
+//   - Bytecode/JIT expression evaluation vs legacy + relational fallback + AST
 //
 // Builds identical fact/dim tables in two DBs (one compacted to TLCS, one
 // uncompacted row-page DB), runs rich analytical SQL queries on both with
@@ -45,7 +43,7 @@
 #include "common/random_string.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
-#include "query/fuzz_scoped_db.hpp"
+#include "query/scoped_db_fuzzer_util.hpp"
 #include "query/sql_engine.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
@@ -122,7 +120,6 @@ struct ExecOut {
 ExecOut RunQuery(Database& db, const std::string& sql, bool legacy_fallback,
                  bool sort_rows) {
   ExecOut out;
-  ScopedEnv e1("TINYLAMB_EXEC_ENGINE", legacy_fallback ? "legacy" : nullptr);
   ScopedEnv e2("TINYLAMB_DISABLE_BYTECODE", legacy_fallback ? "1" : nullptr);
   TransactionContext ctx = db.BeginReadOnlyContext();
   try {
@@ -387,8 +384,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     fail_setup("INSERT", "failed to populate seed tables");
   }
 
-  // Compact db_fast to TLCS so columnar_tlcs_fast_path + fused_grouped_join
-  // engage!
+  // Compact db_fast to TLCS so compacted-storage scan + OOC pipeline engage.
   if (const Status compact_st = db_fast->CompactAllTablesToTlcs();
       compact_st != Status::kSuccess) {
     fail_setup("CompactAllTablesToTlcs", compact_st.GetMessage());

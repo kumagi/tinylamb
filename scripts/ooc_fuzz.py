@@ -103,14 +103,29 @@ class Outcome:
         return self.signature == OK
 
 
-_HOST_DISK_SPACE_MARKERS = (
-    "Disk quota exceeded",
-    "No space left on device",
+_HOST_DISK_SPACE_RE = re.compile(
+    r"(?:^|[:\-]\s+)(?:Disk quota exceeded|No space left on device)\b",
+    re.MULTILINE,
+)
+_ECHOED_OP_LINE_RE = re.compile(
+    r"^(?:session timeout while running:|process died \([^)]*\) while running:|last op:)[^\n]*",
+    re.MULTILINE,
 )
 
 
-def _is_host_disk_space_error(*texts: str) -> bool:
-    return any(marker in t for t in texts if t for marker in _HOST_DISK_SPACE_MARKERS)
+def _strip_echoed_ops(text: str) -> str:
+    """Remove echoed op/SQL snippets so literal SQL text does not trigger OS error matching."""
+    cleaned = _ECHOED_OP_LINE_RE.sub("", text)
+    return re.sub(r"`[^`]*`", "", cleaned)
+
+
+def _is_host_disk_space_error(report: str = "", stderr: str = "") -> bool:
+    for raw in (report, stderr):
+        if not raw:
+            continue
+        if _HOST_DISK_SPACE_RE.search(_strip_echoed_ops(raw)):
+            return True
+    return False
 
 
 def _kv_line(line: str) -> dict:
@@ -214,8 +229,7 @@ def classify(returncode: Optional[int], stdout: str, stderr: str,
             f"process died ({detail}) while running: {last_op[:400]}\n"
             + "\n".join(stderr.splitlines()[-40:])
         )
-    if not out.ok and _is_host_disk_space_error(
-            out.signature, out.report, stdout, stderr):
+    if not out.ok and _is_host_disk_space_error(out.report, stderr):
         out.host_disk_full = True
     return out
 
@@ -273,6 +287,171 @@ def slug(signature: str) -> str:
 # --------------------------------------------------------------------------
 
 
+def _read_proc_status_kb(pid: int) -> Optional[tuple[int, int]]:
+    """Return (vm_rss_kb, vm_hwm_kb) from /proc/<pid>/status, or None."""
+    try:
+        text = Path(f"/proc/{pid}/status").read_text(
+            encoding="ascii", errors="ignore")
+    except OSError:
+        return None
+    vm_rss = 0
+    vm_hwm = 0
+    for line in text.splitlines():
+        if line.startswith("VmRSS:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                vm_rss = int(parts[1])
+        elif line.startswith("VmHWM:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                vm_hwm = int(parts[1])
+    return vm_rss, vm_hwm
+
+
+def _proc_tree_rss_kb(root_pid: int) -> Optional[int]:
+    """Return current/peak RSS in KiB for `root_pid` plus direct descendants."""
+    root_mem = _read_proc_status_kb(root_pid)
+    if root_mem is None:
+        return None
+    root_rss, root_hwm = root_mem
+    children_rss = 0
+    seen = {root_pid}
+    queue = [root_pid]
+    # Bounded BFS prevents runaway traversal on deeply forked trees.
+    while queue and len(seen) < 64:
+        pid = queue.pop(0)
+        task_dir = Path(f"/proc/{pid}/task")
+        try:
+            task_entries = list(task_dir.iterdir())
+        except OSError:
+            continue
+        for tid_dir in task_entries:
+            try:
+                raw_children = (tid_dir / "children").read_text(
+                    encoding="ascii", errors="ignore")
+            except OSError:
+                continue
+            for tok in raw_children.split():
+                if not tok.isdigit():
+                    continue
+                cpid = int(tok)
+                if cpid in seen or len(seen) >= 64:
+                    continue
+                seen.add(cpid)
+                cmem = _read_proc_status_kb(cpid)
+                if cmem is not None:
+                    children_rss += cmem[0]
+                    queue.append(cpid)
+    return max(root_hwm, root_rss + children_rss)
+
+
+def _read_stream_to_close(stream, chunks: list[str]) -> None:
+    try:
+        chunks.append(stream.read())
+    except BaseException:
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def _communicate_with_rusage(
+    proc: subprocess.Popen,
+    timeout: float,
+    on_exit: Optional[threading.Event] = None,
+) -> tuple[str, str, Optional[int], int]:
+    """Wait for `proc` capturing stdout/stderr, returncode (or None on timeout),
+    and kernel-measured peak RSS in KiB via os.wait4 when available."""
+    if not hasattr(os, "wait4"):
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+            return stdout, stderr, proc.returncode, 0
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            stdout, stderr = proc.communicate()
+            return stdout, stderr, None, 0
+        finally:
+            if on_exit is not None:
+                on_exit.set()
+
+    out_chunks: list[str] = []
+    err_chunks: list[str] = []
+    wait_result: list[tuple[int, object]] = []
+    t_out = threading.Thread(
+        target=_read_stream_to_close, args=(proc.stdout, out_chunks), daemon=True)
+    t_err = threading.Thread(
+        target=_read_stream_to_close, args=(proc.stderr, err_chunks), daemon=True)
+
+    def _wait_child() -> None:
+        try:
+            while True:
+                try:
+                    _, status_word, ru = os.wait4(proc.pid, 0)
+                    wait_result.append((status_word, ru))
+                    break
+                except InterruptedError:
+                    continue
+                except ChildProcessError:
+                    break
+        finally:
+            if on_exit is not None:
+                on_exit.set()
+
+    t_wait = threading.Thread(target=_wait_child, daemon=True)
+    t_out.start()
+    t_err.start()
+    t_wait.start()
+
+    deadline = time.monotonic() + timeout
+    timed_out = False
+    try:
+        t_wait.join(timeout=timeout)
+        if t_wait.is_alive():
+            timed_out = True
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            t_wait.join()
+        else:
+            for reader in (t_out, t_err):
+                rem = max(0.0, deadline - time.monotonic())
+                reader.join(timeout=rem)
+            if t_out.is_alive() or t_err.is_alive():
+                timed_out = True
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+    except BaseException:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        t_wait.join(timeout=1.0)
+        t_out.join(timeout=1.0)
+        t_err.join(timeout=1.0)
+        raise
+
+    t_out.join()
+    t_err.join()
+    stdout = "".join(out_chunks)
+    stderr = "".join(err_chunks)
+    ru_maxrss_kb = 0
+    if wait_result:
+        status_word, ru = wait_result[0]
+        proc.returncode = os.waitstatus_to_exitcode(status_word)
+        raw_rss = int(getattr(ru, "ru_maxrss", 0) or 0)
+        ru_maxrss_kb = (raw_rss // 1024) if sys.platform == "darwin" else raw_rss
+    code = None if timed_out else proc.returncode
+    return stdout, stderr, code, ru_maxrss_kb
+
+
 @dataclass
 class Runner:
     binary: str
@@ -280,9 +459,13 @@ class Runner:
     session_timeout: float = 900.0
     env: dict = field(default_factory=dict)
     # Optional physical RSS ceiling (MiB) enforced on each child sql_ooc_fuzz
-    # session via /proc/<pid>/status (0 = disabled). Exceeding it kills the
-    # child and files an `oom / rss_limit_exceeded` bucket.
+    # session via adaptive /proc monitoring + wait4 ru_maxrss (0 = disabled).
+    # Exceeding it kills the child and files an `oom / rss_limit_exceeded` bucket.
     rss_limit_mb: int = 0
+    # LeakSanitizer override: None uses Linux ASan default (enabled unless
+    # inherited ASAN_OPTIONS sets detect_leaks=), True forces detect_leaks=1,
+    # False forces detect_leaks=0.
+    detect_leaks: Optional[bool] = None
     # Name crash buckets after the faulting engine function (needs gdb).
     symbolize: bool = field(default_factory=lambda: bool(shutil.which("gdb")))
 
@@ -294,6 +477,11 @@ class Runner:
             args = ["replay", str(path)] + (["--lenient"] if lenient else [])
             env = dict(os.environ)
             env.update(self.env)
+            # LSan uses ptrace StopTheWorld which conflicts with gdb attaching.
+            env["ASAN_OPTIONS"] = _merge_sanitizer_options(
+                env.get("ASAN_OPTIONS", ""),
+                {"abort_on_error": "1", "detect_leaks": "0"},
+            )
             try:
                 proc = subprocess.Popen(
                     ["gdb", "-batch", "-ex", "run", "-ex", "bt 25", "--args",
@@ -348,7 +536,14 @@ class Runner:
         # Strip inherited keys before appending: sanitizers can honor the first
         # occurrence, so simply appending after an inherited abort_on_error=0
         # would otherwise silently defeat the guard.
-        asan_overrides = {"abort_on_error": "1", "detect_leaks": "0"}
+        asan_overrides = {"abort_on_error": "1"}
+        if self.detect_leaks is True:
+            asan_overrides["detect_leaks"] = "1"
+        elif self.detect_leaks is False:
+            asan_overrides["detect_leaks"] = "0"
+        elif (sys.platform.startswith("linux")
+              and "detect_leaks=" not in env.get("ASAN_OPTIONS", "")):
+            asan_overrides["detect_leaks"] = "1"
         if self.rss_limit_mb > 0 and "quarantine_size_mb=" not in env.get(
                 "ASAN_OPTIONS", ""):
             # ASan's default 256 MiB quarantine plus sql_ooc_fuzz's ~140 MiB
@@ -376,23 +571,16 @@ class Runner:
         oom_exceeded_kb: list[int] = []
         stop_watch = threading.Event()
         watcher: Optional[threading.Thread] = None
+        limit_kb = self.rss_limit_mb * 1024
         if self.rss_limit_mb > 0:
-            limit_kb = self.rss_limit_mb * 1024
-            status_path = Path(f"/proc/{proc.pid}/status")
 
             def _watch_rss() -> None:
-                while not stop_watch.wait(0.05):
-                    try:
-                        text = status_path.read_text(encoding="ascii",
-                                                     errors="ignore")
-                    except OSError:
+                delay = 0.02
+                prev_kb = 0
+                while not stop_watch.is_set():
+                    peak_kb = _proc_tree_rss_kb(proc.pid)
+                    if peak_kb is None:
                         return
-                    peak_kb = 0
-                    for line in text.splitlines():
-                        if line.startswith(("VmRSS:", "VmHWM:")):
-                            parts = line.split()
-                            if len(parts) >= 2 and parts[1].isdigit():
-                                peak_kb = max(peak_kb, int(parts[1]))
                     if peak_kb > limit_kb:
                         oom_exceeded_kb.append(peak_kb)
                         try:
@@ -400,19 +588,26 @@ class Runner:
                         except ProcessLookupError:
                             pass
                         return
+                    ratio = peak_kb / limit_kb if limit_kb > 0 else 0.0
+                    delta = peak_kb - prev_kb
+                    prev_kb = peak_kb
+                    if ratio >= 0.85 or delta >= max(1024, limit_kb // 10):
+                        delay = 0.01
+                    elif ratio >= 0.50:
+                        delay = 0.05
+                    else:
+                        delay = min(0.25, delay * 1.5)
+                    if stop_watch.wait(delay):
+                        return
 
             watcher = threading.Thread(target=_watch_rss, daemon=True)
             watcher.start()
         try:
-            stdout, stderr = proc.communicate(timeout=self.session_timeout)
-            code: Optional[int] = proc.returncode
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            stdout, stderr = proc.communicate()
-            code = None
+            stdout, stderr, code, ru_maxrss_kb = _communicate_with_rusage(
+                proc, self.session_timeout, on_exit=stop_watch)
+            if (self.rss_limit_mb > 0 and not oom_exceeded_kb
+                    and code is not None and ru_maxrss_kb > limit_kb):
+                oom_exceeded_kb.append(ru_maxrss_kb)
         finally:
             stop_watch.set()
             if watcher is not None:
@@ -662,6 +857,7 @@ def minimize(runner: Runner, text: str, budget_seconds: float, jobs: int,
     # so minimisation keeps the smallest op set rather than the shortest text
     # (the stored trace carries an extra -- failure: header line).
     side_ops: dict[str, int] = {}
+    side_lock = threading.Lock()
     full_runner = runner
     if want.startswith("hang /") and 0 < hang_timeout < runner.op_timeout:
         fast = dataclasses.replace(runner, op_timeout=hang_timeout)
@@ -672,15 +868,18 @@ def minimize(runner: Runner, text: str, budget_seconds: float, jobs: int,
     def outcome_of(candidate: list[str]) -> Outcome:
         text_ = join_trace(state["header"], candidate)
         out = runner.replay(text_, True)
-        if (side is not None and out.signature != want
-                and out.signature.startswith(PROCESS_PREFIXES)
-                and len(candidate) < side_ops.get(out.signature,
-                                                  len(candidate) + 1)):
-            side_ops[out.signature] = len(candidate)
-            side[out.signature] = join_trace(
-                set_failure(state["header"],
-                            f"{out.signature} :: {out.report}"), candidate)
-            log(f"side finding while minimizing: {out.signature}")
+        if (side is not None and not out.host_disk_full
+                and out.signature != want
+                and out.signature.startswith(PROCESS_PREFIXES)):
+            with side_lock:
+                if len(candidate) < side_ops.get(out.signature,
+                                                  len(candidate) + 1):
+                    side_ops[out.signature] = len(candidate)
+                    side[out.signature] = join_trace(
+                        set_failure(state["header"],
+                                    f"{out.signature} :: {out.report}"),
+                        candidate)
+                    log(f"side finding while minimizing: {out.signature}")
         return out
 
     def same_finding(out: Outcome, candidate: list[str]) -> bool:
@@ -795,9 +994,14 @@ def make_runner(args: argparse.Namespace,
     if not binary.is_file():
         sys.exit(f"{binary}: no such binary (build it: "
                  "cmake --build build --target sql_ooc_fuzz)")
+    kwargs: dict = {
+        "rss_limit_mb": getattr(args, "rss_limit_mb", 0),
+        "detect_leaks": getattr(args, "detect_leaks", None),
+    }
+    if getattr(args, "no_symbolize", False):
+        kwargs["symbolize"] = False
     return Runner(str(binary), args.op_timeout, args.session_timeout,
-                  child_env(args, known),
-                  rss_limit_mb=getattr(args, "rss_limit_mb", 0))
+                  child_env(args, known), **kwargs)
 
 
 def write_json_atomic(path: Path, data: dict) -> None:
@@ -892,9 +1096,9 @@ def run_campaign(args: argparse.Namespace) -> int:
     stop_at = (time.monotonic() + args.minutes * 60) if args.minutes else None
 
     def fresh_totals() -> dict:
-        return {"sessions": 0, "worker_errors": 0, "disk_full_skips": 0,
-                "seconds": 0.0, "last_seed": None, "buckets": {}, "counts": {},
-                "stats": {}, "shapes": {}, "operators": {}, "routes": {}}
+        return {"sessions": 0, "worker_errors": 0, "seconds": 0.0,
+                "last_seed": None, "buckets": {}, "counts": {}, "stats": {},
+                "shapes": {}, "operators": {}, "routes": {}}
 
     tot = fresh_totals()
     if args.resume:
@@ -955,7 +1159,7 @@ def run_campaign(args: argparse.Namespace) -> int:
                     f"[worker] skipping host disk-space failure on seed {seed}: "
                     f"{outcome.signature}",
                     file=sys.stderr, flush=True)
-                return seed, outcome
+                return seed, None
             if not outcome.ok:
                 dest = findings_root / slug(outcome.signature)
                 dest.mkdir(parents=True, exist_ok=True)
@@ -1017,9 +1221,6 @@ def run_campaign(args: argparse.Namespace) -> int:
                     continue
                 if outcome is None:
                     continue
-                if not outcome.ok and outcome.host_disk_full:
-                    tot["disk_full_skips"] = tot.get("disk_full_skips", 0) + 1
-                    continue
                 tot["sessions"] += 1
                 # `done` is an unordered set; keep last_seed monotonic so a
                 # late-finishing low seed cannot rewind the reported head.
@@ -1062,6 +1263,7 @@ def run_campaign(args: argparse.Namespace) -> int:
     print_summary(summary)
     fresh = new_buckets(summary)
     if state["interrupted"]:
+        lock_file.close()
         return 130
 
     if args.minimize:
@@ -1074,18 +1276,11 @@ def run_campaign(args: argparse.Namespace) -> int:
         print(f"\ntraces: {findings_root}/<bucket>/  (next: "
               f"{Path(sys.argv[0]).name} triage --bin {args.bin} {out_dir})")
     worker_errors = tot.get("worker_errors", 0)
-    disk_full_skips = tot.get("disk_full_skips", 0)
     if worker_errors > 0:
         print(f"error: {worker_errors} worker session(s) failed with exceptions",
               file=sys.stderr)
-    all_disk_full = disk_full_skips > 0 and tot["sessions"] == 0
-    if all_disk_full:
-        print(
-            f"error: all {disk_full_skips} session(s) skipped due to host "
-            "disk-space failure",
-            file=sys.stderr)
     lock_file.close()
-    return 1 if (fresh or worker_errors > 0 or all_disk_full) else 0
+    return 1 if (fresh or worker_errors > 0) else 0
 
 
 def minimize_bucket(runner: Runner, bucket_dir: Path,
@@ -1376,6 +1571,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         p.add_argument("--rss-limit-mb", type=int, default=0,
                        help="kill and flag any child exceeding this physical "
                             "RSS in MiB (0: disabled)")
+        lsan_group = p.add_mutually_exclusive_group()
+        lsan_group.add_argument(
+            "--detect-leaks", dest="detect_leaks", action="store_const",
+            const=True, default=None,
+            help="force ASan LeakSanitizer on in children (default on Linux)")
+        lsan_group.add_argument(
+            "--disable-lsan", "--no-detect-leaks", dest="detect_leaks",
+            action="store_const", const=False,
+            help="disable ASan LeakSanitizer (ASAN_OPTIONS detect_leaks=0)")
+        p.add_argument("--no-symbolize", action="store_true",
+                       help="skip gdb backtrace symbolization on crashes")
         p.add_argument("--env", action="append", help="KEY=VALUE for children")
 
     def hang(p: argparse.ArgumentParser) -> None:

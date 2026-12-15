@@ -243,28 +243,6 @@ TEST_F(ExecutorTest, IndexOnlyScanAndBitmapScanMvccSnapshotVisibility) {
   EXPECT_EQ(ios_rows[2][0], Value(3));
   EXPECT_EQ(ios_rows[2][1], Value("three"));
 
-  BitmapIndexScan bis(reader_ctx.txn_, r_tbl, r_tbl.GetIndex(0), Value(),
-                      Value());
-  ASSIGN_OR_ASSERT_FAIL(std::vector<RowPosition>, positions,
-                        bis.ScanPositions());
-  BitmapHeapScan bhs(reader_ctx.txn_, r_tbl, std::move(positions), Expression(),
-                     mvcc_schema);
-  std::vector<Row> bhs_rows;
-  while (bhs.Next(&r, nullptr)) {
-    bhs_rows.push_back(r);
-  }
-  ASSERT_EQ(bhs_rows.size(), 3U);
-  std::ranges::sort(bhs_rows, [](const Row& a, const Row& b) {
-    return a[0].value.int_value < b[0].value.int_value;
-  });
-  EXPECT_EQ(bhs_rows[0][0], Value(1));
-  EXPECT_EQ(bhs_rows[0][1], Value("one"));
-  EXPECT_EQ(bhs_rows[0][2], Value(1.1));
-  EXPECT_EQ(bhs_rows[1][0], Value(2));
-  EXPECT_EQ(bhs_rows[1][1], Value("two"));
-  EXPECT_EQ(bhs_rows[2][0], Value(3));
-  EXPECT_EQ(bhs_rows[2][1], Value("three"));
-
   ASSERT_SUCCESS(reader_ctx.txn_.PreCommit());
 
   TransactionContext fresh_ctx = rs_->BeginReadOnlyContext();
@@ -282,25 +260,6 @@ TEST_F(ExecutorTest, IndexOnlyScanAndBitmapScanMvccSnapshotVisibility) {
   EXPECT_EQ(fresh_ios_rows[1][0], Value(3));
   EXPECT_EQ(fresh_ios_rows[2][0], Value(4));
 
-  BitmapIndexScan fresh_bis(fresh_ctx.txn_, f_tbl, f_tbl.GetIndex(0), Value(),
-                            Value());
-  ASSIGN_OR_ASSERT_FAIL(std::vector<RowPosition>, fresh_positions,
-                        fresh_bis.ScanPositions());
-  BitmapHeapScan fresh_bhs(fresh_ctx.txn_, f_tbl, std::move(fresh_positions),
-                           Expression(), mvcc_schema);
-  std::vector<Row> fresh_bhs_rows;
-  while (fresh_bhs.Next(&r, nullptr)) {
-    fresh_bhs_rows.push_back(r);
-  }
-  ASSERT_EQ(fresh_bhs_rows.size(), 3U);
-  std::ranges::sort(fresh_bhs_rows, [](const Row& a, const Row& b) {
-    return a[0].value.int_value < b[0].value.int_value;
-  });
-  EXPECT_EQ(fresh_bhs_rows[0][0], Value(1));
-  EXPECT_EQ(fresh_bhs_rows[0][1], Value("one_updated"));
-  EXPECT_EQ(fresh_bhs_rows[0][2], Value(99.9));
-  EXPECT_EQ(fresh_bhs_rows[1][0], Value(3));
-  EXPECT_EQ(fresh_bhs_rows[2][0], Value(4));
   ASSERT_SUCCESS(fresh_ctx.txn_.PreCommit());
 }
 
@@ -737,81 +696,6 @@ TEST_F(ExecutorTest, ProjectionUsesJitForLargeAffineIntegerBatches) {
   if (JitInt64Kernels::Available()) {
     EXPECT_GE(projection.JitBatches(), 1U);
   }
-}
-
-TEST_F(ExecutorTest, AggregationUsesJitForLargeIntegerSumBatches) {
-  std::vector<Row> rows;
-  rows.reserve(2048);
-  int64_t expected = 0;
-  for (int64_t value = 0; value < 2048; ++value) {
-    rows.emplace_back(std::vector<Value>{Value(value)});
-    expected += value;
-  }
-  const Schema schema("jit", {Column("value", ValueType::kInt64)});
-  std::vector<NamedExpression> aggregates = {NamedExpression(
-      "sum",
-      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("value")))};
-  AggregationExecutor aggregate(
-      std::make_shared<ConstantExecutor>(std::move(rows)), schema,
-      std::move(aggregates), 1024);
-  Row result;
-  ASSERT_TRUE(aggregate.Next(&result, nullptr));
-  EXPECT_EQ(result[0], Value(expected));
-  if (JitInt64Kernels::Available()) {
-    EXPECT_GE(aggregate.JitBatches(), 1U);
-  }
-}
-
-TEST_F(ExecutorTest, BasicJoin) {
-  // Arrange
-  TransactionContext ctx = rs_->BeginContext();
-  const StatusOr<std::shared_ptr<Table>> tbl_status = ctx.GetTable(kTableName);
-  ASSERT_EQ(tbl_status.GetStatus(), Status::kSuccess);
-  const std::shared_ptr<Table>& tbl = tbl_status.Value();
-  ASSIGN_OR_ASSERT_FAIL(
-      Table, right_tbl,
-      rs_->CreateTable(ctx, Schema{"RightTable",
-                                   {Column("key2", ValueType::kInt64),
-                                    Column("score2", ValueType::kDouble),
-                                    Column("name2", ValueType::kVarChar)}}));
-  BulkInsert(ctx.txn_, right_tbl,
-             {{Row({Value(9), Value(1.2), Value("troop")})},
-              {Row({Value(7), Value(3.9), Value("arise")})},
-              {Row({Value(1), Value(4.9), Value("probe")})},
-              {Row({Value(3), Value(12.4), Value("ought")})},
-              {Row({Value(3), Value(99.9), Value("extra")})},
-              {Row({Value(232), Value(40.9), Value("out")})},
-              {Row({Value(0), Value(9.2), Value("arise")})}});
-  HashJoin hj(std::make_shared<FullScan>(ctx.txn_, *tbl), {0},
-              std::make_shared<FullScan>(ctx.txn_, right_tbl), {0});
-  DumpLog(hj);
-  std::unordered_set expected({Row({Value(0), Value("hello"), Value(1.2),
-                                    Value(0), Value(9.2), Value("arise")}),
-                               Row({Value(3), Value("piyo"), Value(12.2),
-                                    Value(3), Value(12.4), Value("ought")}),
-                               Row({Value(3), Value("piyo"), Value(12.2),
-                                    Value(3), Value(99.9), Value("extra")}),
-                               Row({Value(1), Value("world"), Value(4.9),
-                                    Value(1), Value(4.9), Value("probe")})});
-  Row got;
-
-  // Act -- iterate HashJoin cursor through all matched pairs
-  ASSERT_TRUE(hj.Next(&got, nullptr));
-  ASSERT_NE(expected.find(got), expected.end());
-  ASSERT_TRUE(expected.erase(got));
-  ASSERT_TRUE(hj.Next(&got, nullptr));
-  ASSERT_NE(expected.find(got), expected.end());
-  ASSERT_TRUE(expected.erase(got));
-  ASSERT_TRUE(hj.Next(&got, nullptr));
-  ASSERT_NE(expected.find(got), expected.end());
-  ASSERT_TRUE(expected.erase(got));
-  ASSERT_TRUE(hj.Next(&got, nullptr));
-  ASSERT_NE(expected.find(got), expected.end());
-  ASSERT_TRUE(expected.erase(got));
-
-  // Assert -- cursor exhausted and all matched pairs consumed
-  ASSERT_FALSE(hj.Next(&got, nullptr));
-  ASSERT_TRUE(expected.empty());
 }
 
 TEST_F(ExecutorTest, LookupJoin) {

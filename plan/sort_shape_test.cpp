@@ -23,16 +23,15 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/join_kind.hpp"
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/constant_executor.hpp"
+#include "executor/detail/hash_join_mode.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "executor/executor_base.hpp"
-#include "executor/hash_join_mode.hpp"
-#include "executor/join_kind.hpp"
-#include "executor/query_memory.hpp"
-#include "executor/sort.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
@@ -541,16 +540,22 @@ TEST_F(SortShapeTest, TheBaseSortNodeStaysAPlainSortPlan) {
   // keep working: both shapes are SortPlans, and the base type still renders as
   // the historical "Sort" and emits the historical operator configuration (no
   // shape bound, the executor's own spill selection only).
-  const SortPlan legacy(Leaf(), KeysOf({BinaryKey(KKey())}));
+  const SortPlan legacy(LeafWith({Row({Value(int64_t{2}), Value("b")}),
+                                  Row({Value(int64_t{1}), Value("a")})}),
+                        KeysOf({BinaryKey(KKey())}));
   EXPECT_EQ(legacy.StrategyName(), "Sort");
   EXPECT_EQ(legacy.ToString(), "Sort: [k ASC]");
+  EXPECT_TRUE(legacy.MemorySuffix().empty());
+  EXPECT_EQ(legacy.Strategy(), SortStrategy::kBuffered);
+  EXPECT_EQ(legacy.Memory().memory_budget_bytes, kSortDefaultMemoryBudgetBytes);
+  EXPECT_EQ(legacy.Memory().merge_window_rows, kSortDefaultMergeWindowRows);
   TransactionContext ctx = database_->BeginContext();
   const Executor executor = legacy.EmitExecutor(ctx);
-  const auto* sort = dynamic_cast<const SortExecutor*>(executor.get());
-  ASSERT_NE(sort, nullptr);
-  EXPECT_EQ(sort->ActiveSpillMode(), SortExecutor::SpillMode::kAuto);
-  EXPECT_EQ(sort->SortOptions().memory_budget_bytes, 0U);
-  EXPECT_EQ(sort->MergeWindowRows(), SortExecutor::kDefaultMergeWindowRows);
+  ASSERT_NE(executor, nullptr);
+  EXPECT_EQ(Drain(executor),
+            (std::vector<Row>{Row({Value(int64_t{1}), Value("a")}),
+                              Row({Value(int64_t{2}), Value("b")})}));
+  EXPECT_EQ(executor->GetStatus(), Status::kSuccess);
   EXPECT_NE(
       std::dynamic_pointer_cast<SortPlan>(std::make_shared<BufferedSortPlan>(
           Leaf(), KeysOf({BinaryKey(KKey())}))),
@@ -766,43 +771,51 @@ TEST_F(SortShapeTest, EachShapeEmitsItsOwnOperatorConfiguration) {
 
   std::vector<Row> rows;
   rows.reserve(32);
-  for (int64_t i = 0; i < 32; ++i) {
+  for (int64_t i = 31; i >= 0; --i) {
     rows.push_back(Row({Value(i), Value("row")}));
   }
-  const Executor buffered =
-      std::make_shared<BufferedSortPlan>(LeafWith(rows),
-                                         KeysOf({BinaryKey(KKey())}), memory)
-          ->EmitExecutor(ctx);
-  const Executor spilling =
-      std::make_shared<ExternalMergeSortPlan>(
-          LeafWith(rows), KeysOf({BinaryKey(KKey())}), memory)
-          ->EmitExecutor(ctx);
+  const auto buffered_plan = std::make_shared<BufferedSortPlan>(
+      LeafWith(rows), KeysOf({BinaryKey(KKey())}), memory);
+  const auto spilling_plan = std::make_shared<ExternalMergeSortPlan>(
+      LeafWith(rows), KeysOf({BinaryKey(KKey())}), memory);
 
-  const auto* sort = dynamic_cast<const SortExecutor*>(buffered.get());
-  ASSERT_NE(sort, nullptr);
-  const auto* merge = dynamic_cast<const SortExecutor*>(spilling.get());
-  ASSERT_NE(merge, nullptr);
-  // The dedicated wiring hands the plan's memory contract down and keeps the
-  // two shapes apart at the operator.
-  EXPECT_EQ(sort->ActiveSpillMode(), SortExecutor::SpillMode::kBuffered);
-  EXPECT_EQ(sort->SortOptions().memory_budget_bytes,
+  EXPECT_EQ(buffered_plan->Strategy(), SortStrategy::kBuffered);
+  EXPECT_EQ(buffered_plan->Memory().memory_budget_bytes,
             memory.memory_budget_bytes);
-  EXPECT_EQ(sort->SortOptions().spill_threshold_rows, 0U);
-  EXPECT_EQ(sort->MergeWindowRows(), memory.merge_window_rows);
-  EXPECT_EQ(merge->ActiveSpillMode(), SortExecutor::SpillMode::kExternalMerge);
-  EXPECT_EQ(merge->SortOptions().memory_budget_bytes,
+  EXPECT_EQ(buffered_plan->RowCapacity(), 64U);
+  EXPECT_EQ(buffered_plan->Memory().merge_window_rows,
+            memory.merge_window_rows);
+  EXPECT_EQ(spilling_plan->Strategy(), SortStrategy::kExternalMerge);
+  EXPECT_EQ(spilling_plan->Memory().memory_budget_bytes,
             memory.memory_budget_bytes);
-  EXPECT_EQ(merge->SortOptions().spill_threshold_rows, 64U);
-  EXPECT_EQ(merge->MergeWindowRows(), memory.merge_window_rows);
-  EXPECT_EQ(std::string(SortExecutor::SpillModeLabel(sort->ActiveSpillMode())),
-            "buffered");
-  EXPECT_EQ(std::string(SortExecutor::SpillModeLabel(merge->ActiveSpillMode())),
-            "external-merge");
-  std::ostringstream dump;
-  merge->Dump(dump, 0);
-  EXPECT_NE(dump.str().find("spill=external-merge"), std::string::npos)
-      << dump.str();
-  EXPECT_NE(dump.str().find("budget="), std::string::npos) << dump.str();
+  EXPECT_EQ(spilling_plan->SpillThresholdRows(), 64U);
+  EXPECT_EQ(spilling_plan->MergeWindowRows(), memory.merge_window_rows);
+
+  std::ostringstream plan_dump;
+  spilling_plan->Dump(plan_dump, 0);
+  EXPECT_NE(plan_dump.str().find("ExternalMergeSort"), std::string::npos)
+      << plan_dump.str();
+  EXPECT_NE(plan_dump.str().find("spill runs"), std::string::npos)
+      << plan_dump.str();
+  EXPECT_NE(plan_dump.str().find("budget="), std::string::npos)
+      << plan_dump.str();
+
+  const Executor buffered = buffered_plan->EmitExecutor(ctx);
+  const Executor spilling = spilling_plan->EmitExecutor(ctx);
+  ASSERT_NE(buffered, nullptr);
+  ASSERT_NE(spilling, nullptr);
+  std::ostringstream exec_dump;
+  spilling->Dump(exec_dump, 0);
+  EXPECT_FALSE(exec_dump.str().empty());
+  const std::vector<Row> buffered_out = Drain(buffered);
+  const std::vector<Row> spilling_out = Drain(spilling);
+  EXPECT_EQ(buffered->GetStatus(), Status::kSuccess);
+  EXPECT_EQ(spilling->GetStatus(), Status::kSuccess);
+  ASSERT_EQ(buffered_out.size(), 32U);
+  EXPECT_EQ(buffered_out, spilling_out);
+  for (int64_t i = 0; i < 32; ++i) {
+    EXPECT_EQ(buffered_out[static_cast<size_t>(i)][0], Value(i));
+  }
 }
 
 TEST_F(SortShapeTest, BothShapesReturnTheSameRowsInTheSameOrder) {

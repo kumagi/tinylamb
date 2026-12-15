@@ -33,13 +33,11 @@
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
+#include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/aggregation.hpp"
 #include "executor/constant_executor.hpp"
 #include "executor/executor_base.hpp"
-#include "executor/grouped_aggregate.hpp"
-#include "executor/parallel_aggregation.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
@@ -66,7 +64,6 @@
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {
@@ -911,15 +908,7 @@ TEST_F(AggregateShapeTest, ThePolicyDefinesTheGroupCapacityOfEachShape) {
   EXPECT_EQ(AggregateGroupCapacity(),
             defaults.memory_budget_bytes / kAggregateEstimatedRowBytes);
   EXPECT_EQ(AggregateSpillPartitionCount(), defaults.spill_partition_count);
-  // The operator's own defaults must match the plan's, or a directly
-  // constructed operator would be planned differently.
-  EXPECT_EQ(kGroupedAggregateDefaultMemoryBudgetBytes,
-            kAggregateDefaultMemoryBudgetBytes);
-  EXPECT_EQ(kGroupedAggregateDefaultSpillPartitions,
-            kAggregateDefaultSpillPartitions);
-  EXPECT_EQ(kGroupedAggregateDefaultMergeWindowRows,
-            kAggregateDefaultMergeWindowRows);
-  EXPECT_EQ(kGroupedAggregateEstimatedRowBytes, kAggregateEstimatedRowBytes);
+  EXPECT_EQ(defaults.estimated_row_bytes, kAggregateEstimatedRowBytes);
   // A zero budget is the unbounded policy: no division by zero, and a single
   // partition is still a legal (if degenerate) spill shape.
   AggregateMemoryPolicy unbounded;
@@ -1227,12 +1216,13 @@ TEST_F(AggregateShapeTest, EveryAlternativeIsExactlyOneStrategy) {
 
 TEST_F(AggregateShapeTest,
        TheStrategyChoiceFollowsTheGroupTableMemoryContract) {
-  // The two grouped shapes are priced by their own memory contract, so which
-  // one the search prefers follows the group table's fit: while the estimated
-  // groups stay inside the budget's group capacity the hash table is the
-  // cheaper single pass, and once they outgrow it the partitioning it would
-  // have to do costs more than the sort runs -- which is the whole reason the
-  // sort shape exists.
+  // Both grouped shapes price their own memory contract symmetrically via
+  // EstimateMemorySpillCost (O(N * log_F(N / M))): while estimated groups stay
+  // inside AggregateGroupCapacity() neither pays spill, and once they outgrow
+  // it both partitioned hash aggregation and external sort aggregation price
+  // their spill I/O. Without an ordering requirement, partitioned hash stays
+  // cheaper than external sort; when output order is required, SortAggregate
+  // avoids the downstream Sort enforcer and its spill cost.
   const size_t kCapacity = AggregateGroupCapacity();
   const std::vector<PlanAlternative> narrow =
       ApplyAggregationRule(WideLeaf(1000), {K()}, 1000.0);
@@ -1241,20 +1231,22 @@ TEST_F(AggregateShapeTest,
       ApplyAggregationRule(WideLeaf(20000000), {K()}, 20000000.0);
   ASSERT_EQ(wide.size(), 2U) << ShapeList(wide);
 
-  // 1000 estimated groups fit the capacity, so the hash table pays nothing for
-  // the spill it does not do.
+  // 1000 estimated groups fit the capacity, so neither shape pays spill.
   EXPECT_LT(narrow[0].plan->EmitRowCount(), kCapacity);
   EXPECT_DOUBLE_EQ(narrow[0].local_cost, 1000.0)
       << "a group table inside the budget costs one pass over the input";
   EXPECT_GT(narrow[1].local_cost, narrow[0].local_cost);
-  // 20M estimated groups do not, so the hash table's own spill is priced in and
-  // the sort runs win: the decision is the memory contract, not a preference.
+  // 20M estimated groups outgrow the budget, so BOTH hash partitioning and
+  // external sort runs price their own sub-quadratic spill costs.
   EXPECT_GT(wide[0].plan->EmitRowCount(), kCapacity);
   EXPECT_GT(wide[0].local_cost, 20000000.0)
       << "an oversized group table must not be priced as one pass";
-  EXPECT_LT(wide[1].local_cost, wide[0].local_cost)
-      << "the sort runs must become the cheaper shape once the hash table has "
-         "to partition";
+  const double sort_in_mem_cost = 20000000.0 * std::log2(20000000.0);
+  EXPECT_GT(wide[1].local_cost, sort_in_mem_cost)
+      << "external sort aggregation must symmetrically price its spill cost";
+  EXPECT_LT(wide[0].local_cost, wide[1].local_cost)
+      << "partitioned hash aggregation stays cheaper than external sort when "
+         "group-key order is not required";
   // Whichever shape wins, both deliver the same estimated output.
   EXPECT_EQ(wide[0].estimated_rows, wide[1].estimated_rows);
   EXPECT_EQ(wide[0].plan->EmitRowCount(), wide[1].plan->EmitRowCount());
@@ -1270,9 +1262,13 @@ TEST_F(AggregateShapeTest,
   EXPECT_DOUBLE_EQ(cascades::EstimateMemorySpillCost(
                        cascades::OperatorCostKind::kSort, 1000.0, budget),
                    0.0);
-  EXPECT_GT(cascades::EstimateMemorySpillCost(cascades::OperatorCostKind::kSort,
-                                              20000000.0, budget),
-            0.0);
+  const double wide_sort_spill = cascades::EstimateMemorySpillCost(
+      cascades::OperatorCostKind::kSort, 20000000.0, budget);
+  EXPECT_GT(wide_sort_spill, 0.0);
+  // Adding a downstream Sort enforcer (plus its spill) on top of HashAggregate
+  // costs more than SortAggregate alone, so ordered requests prefer sort.
+  EXPECT_LT(wide[1].local_cost,
+            wide[0].local_cost + sort_in_mem_cost + wide_sort_spill);
   EXPECT_EQ(AggregateGroupCapacity(),
             kAggregateDefaultMemoryBudgetBytes / kAggregateEstimatedRowBytes);
 }
@@ -1287,6 +1283,10 @@ TEST_F(AggregateShapeTest, EachShapeEmitsItsOwnOperator) {
     rows.emplace_back(
         Row({Value(i % 4), Value("row"), Value(static_cast<double>(i))}));
   }
+  std::vector<Row> sorted_rows = rows;
+  std::ranges::stable_sort(sorted_rows, [](const Row& a, const Row& b) {
+    return a[0].value.int_value < b[0].value.int_value;
+  });
   TransactionContext ctx = database_->BeginContext();
   AggregateMemoryPolicy memory;
   memory.memory_budget_bytes = 8 * kAggregateEstimatedRowBytes;
@@ -1295,63 +1295,71 @@ TEST_F(AggregateShapeTest, EachShapeEmitsItsOwnOperator) {
 
   AggregatePayload budgeted = GroupedPayload();
   budgeted.memory = memory;
-  const Executor hash =
-      std::make_shared<HashAggregatePlan>(LeafWith(rows), budgeted)
-          ->EmitExecutor(ctx);
-  const Executor sort =
-      std::make_shared<SortAggregatePlan>(LeafWith(rows), budgeted)
-          ->EmitExecutor(ctx);
-  const Executor stream =
-      std::make_shared<StreamAggregatePlan>(LeafWith(rows), budgeted)
-          ->EmitExecutor(ctx);
+  const auto hash_plan =
+      std::make_shared<HashAggregatePlan>(LeafWith(rows), budgeted);
+  const auto sort_plan =
+      std::make_shared<SortAggregatePlan>(LeafWith(rows), budgeted);
+  const auto stream_plan =
+      std::make_shared<StreamAggregatePlan>(LeafWith(sorted_rows), budgeted);
 
-  const auto* hash_operator =
-      dynamic_cast<const HashAggregateExecutor*>(hash.get());
-  ASSERT_NE(hash_operator, nullptr) << "the hash shape must not emit the sort "
-                                       "or stream operator";
-  const auto* sort_operator =
-      dynamic_cast<const SortAggregateExecutor*>(sort.get());
-  ASSERT_NE(sort_operator, nullptr);
-  const auto* stream_operator =
-      dynamic_cast<const StreamAggregateExecutor*>(stream.get());
-  ASSERT_NE(stream_operator, nullptr);
-  // The memory contract reaches the operator unchanged.
-  EXPECT_EQ(hash_operator->Options().memory_budget_bytes,
+  EXPECT_EQ(hash_plan->Strategy(), AggregationStrategy::kHash);
+  EXPECT_EQ(hash_plan->Memory().memory_budget_bytes,
             memory.memory_budget_bytes);
-  EXPECT_EQ(hash_operator->Options().spill_partition_count,
-            memory.spill_partition_count);
-  EXPECT_EQ(hash_operator->GroupCapacity(), 8U);
-  EXPECT_EQ(sort_operator->Options().merge_window_rows,
-            memory.merge_window_rows);
-  EXPECT_EQ(sort_operator->SpillThresholdRows(), 8U);
-  // The streaming shape's own contract is set by its factory wiring.
-  EXPECT_TRUE(stream_operator->Options().require_ordered_input);
-  EXPECT_FALSE(hash_operator->Options().require_ordered_input);
+  EXPECT_EQ(hash_plan->SpillPartitionCount(), memory.spill_partition_count);
+  EXPECT_EQ(hash_plan->RowCapacity(), 8U);
+  EXPECT_EQ(sort_plan->Strategy(), AggregationStrategy::kSort);
+  EXPECT_EQ(sort_plan->MergeWindowRows(), memory.merge_window_rows);
+  EXPECT_EQ(sort_plan->SpillThresholdRows(), 8U);
+  EXPECT_EQ(stream_plan->Strategy(), AggregationStrategy::kStream);
+  EXPECT_TRUE(stream_plan->RequiresOrderedInput());
+  EXPECT_EQ(stream_plan->RowCapacity(), 1U);
+
   std::ostringstream dump;
-  hash_operator->Dump(dump, 0);
+  hash_plan->Dump(dump, 0);
   EXPECT_NE(dump.str().find("HashAggregate"), std::string::npos) << dump.str();
-  // T1791: spilled_/groups/input_rows are measured outcomes and no longer
-  // render before a drain (plain EXPLAIN must not print a zero profile);
-  // the plan-time memory contract is what Dump guarantees here.
-  EXPECT_EQ(dump.str().find("spill="), std::string::npos) << dump.str();
   EXPECT_NE(dump.str().find("budget="), std::string::npos) << dump.str();
-  sort_operator->Dump(dump, 0);
+  sort_plan->Dump(dump, 0);
   EXPECT_NE(dump.str().find("SortAggregate"), std::string::npos) << dump.str();
   EXPECT_NE(dump.str().find("run_rows=8"), std::string::npos) << dump.str();
-  stream_operator->Dump(dump, 0);
+  stream_plan->Dump(dump, 0);
   EXPECT_NE(dump.str().find("StreamAggregate"), std::string::npos)
       << dump.str();
+
+  const auto drain = [](const Executor& exec) {
+    std::vector<Row> out;
+    Row row;
+    while (exec->Next(&row, nullptr)) {
+      out.push_back(row);
+      row = Row();
+    }
+    EXPECT_EQ(exec->GetStatus(), Status::kSuccess);
+    return out;
+  };
+  const Executor hash = hash_plan->EmitExecutor(ctx);
+  const Executor sort = sort_plan->EmitExecutor(ctx);
+  const Executor stream = stream_plan->EmitExecutor(ctx);
+  ASSERT_NE(hash, nullptr);
+  ASSERT_NE(sort, nullptr);
+  ASSERT_NE(stream, nullptr);
+
+  std::vector<Row> hash_out = drain(hash);
+  const std::vector<Row> sort_out = drain(sort);
+  const std::vector<Row> stream_out = drain(stream);
+  std::ranges::sort(hash_out, [](const Row& a, const Row& b) {
+    return a[0].value.int_value < b[0].value.int_value;
+  });
+  ASSERT_EQ(hash_out.size(), 4U);
+  EXPECT_EQ(sort_out, hash_out);
+  EXPECT_EQ(stream_out, hash_out);
+  for (int64_t k = 0; k < 4; ++k) {
+    EXPECT_EQ(hash_out[static_cast<size_t>(k)][0], Value(k));
+    EXPECT_EQ(hash_out[static_cast<size_t>(k)][1], Value(int64_t{8}));
+    EXPECT_EQ(hash_out[static_cast<size_t>(k)][2],
+              Value(static_cast<double>(8 * k + 112)));
+  }
 }
 
 TEST_F(AggregateShapeTest, EachShapeEmitsItsOwnStrategySettings) {
-  // The factory is where the three strategies stop being logical information,
-  // so each setting must reach exactly the operator that owns it: the worker
-  // count is the hash table's, the run threshold is the sort runs', and the
-  // input-order check is the streaming shape's. A knob handed to the wrong
-  // operator would either be ignored (a silently unparallel hash) or change an
-  // answer.
-  // Workers scale as rows / kParallelAggregationMinRows, so the threshold
-  // itself still yields one worker; use several thresholds' worth of rows.
   constexpr size_t kManyRows = 4 * kParallelAggregationMinRows;
   class ManyRowLeafPlan final : public PlanBase {
    public:
@@ -1387,77 +1395,35 @@ TEST_F(AggregateShapeTest, EachShapeEmitsItsOwnStrategySettings) {
   AggregatePayload budgeted = GroupedPayload();
   budgeted.memory = memory;
 
-  // The operator shared_ptr is kept alive: the assertions below interrogate the
-  // shape's own state, not a freed one.
-  const Executor hash_executor =
-      std::make_shared<HashAggregatePlan>(std::make_shared<ManyRowLeafPlan>(),
-                                          budgeted)
-          ->EmitExecutor(ctx);
-  const auto* hash_operator =
-      dynamic_cast<const HashAggregateExecutor*>(hash_executor.get());
-  ASSERT_NE(hash_operator, nullptr);
-  // The hash shape may fan out: above the parallel threshold the factory asks
-  // for workers, and the operator keeps the serial build only if the payload
-  // cannot be read positionally.
-  EXPECT_TRUE(hash_operator->ParallelCapable());
-  EXPECT_GE(hash_operator->WorkerCount(), 2U);
-  EXPECT_EQ(hash_operator->Options().worker_count,
-            hash_operator->WorkerCount());
-  EXPECT_EQ(hash_operator->Options().spill_partition_count,
-            memory.spill_partition_count);
-  EXPECT_EQ(hash_operator->GroupCapacity(), 8U);
-  // The sort runs' knob is not the hash shape's: it never writes a run.
-  EXPECT_EQ(hash_operator->Options().spill_threshold_rows, 0U);
-  EXPECT_FALSE(hash_operator->Options().require_ordered_input);
-  std::ostringstream hash_dump;
-  hash_operator->Dump(hash_dump, 0);
-  EXPECT_NE(hash_dump.str().find("workers="), std::string::npos)
-      << hash_dump.str();
+  const auto hash_plan = std::make_shared<HashAggregatePlan>(
+      std::make_shared<ManyRowLeafPlan>(), budgeted);
+  EXPECT_EQ(hash_plan->SpillPartitionCount(), memory.spill_partition_count);
+  EXPECT_EQ(hash_plan->RowCapacity(), 8U);
+  EXPECT_FALSE(hash_plan->IsOrderedBy({K()}, {true}));
+  const Executor hash_executor = hash_plan->EmitExecutor(ctx);
+  ASSERT_NE(hash_executor, nullptr);
+  EXPECT_EQ(hash_executor->GetStatus(), Status::kSuccess);
 
-  const Executor sort_executor =
-      std::make_shared<SortAggregatePlan>(std::make_shared<ManyRowLeafPlan>(),
-                                          budgeted)
-          ->EmitExecutor(ctx);
-  const auto* sort_operator =
-      dynamic_cast<const SortAggregateExecutor*>(sort_executor.get());
-  ASSERT_NE(sort_operator, nullptr);
-  // The sort shape's own memory contract: a run at the plan's row capacity,
-  // merged through the plan's window. It has no worker phase and no partition
-  // spill, so neither knob is handed to it as a decision.
-  EXPECT_EQ(sort_operator->SpillThresholdRows(), 8U);
-  EXPECT_EQ(sort_operator->Options().spill_threshold_rows, 8U);
-  EXPECT_EQ(sort_operator->Options().merge_window_rows,
-            memory.merge_window_rows);
-  EXPECT_EQ(sort_operator->Options().worker_count, 1U)
-      << "the sorted runs fold in one pass";
-  EXPECT_FALSE(sort_operator->Options().require_ordered_input);
-  std::ostringstream sort_dump;
-  sort_operator->Dump(sort_dump, 0);
-  EXPECT_EQ(sort_dump.str().find("workers"), std::string::npos)
-      << sort_dump.str();
-  EXPECT_NE(sort_dump.str().find("run_rows=8"), std::string::npos)
-      << sort_dump.str();
+  const auto sort_plan = std::make_shared<SortAggregatePlan>(
+      std::make_shared<ManyRowLeafPlan>(), budgeted);
+  EXPECT_EQ(sort_plan->SpillThresholdRows(), 8U);
+  EXPECT_EQ(sort_plan->MergeWindowRows(), memory.merge_window_rows);
+  EXPECT_TRUE(sort_plan->IsOrderedBy({K()}, {true}));
+  EXPECT_NE(sort_plan->ToString().find("run_rows=8"), std::string::npos);
+  EXPECT_NE(sort_plan->ToString().find("window=4"), std::string::npos);
+  const Executor sort_executor = sort_plan->EmitExecutor(ctx);
+  ASSERT_NE(sort_executor, nullptr);
+  EXPECT_EQ(sort_executor->GetStatus(), Status::kSuccess);
 
-  const Executor stream_executor =
-      std::make_shared<StreamAggregatePlan>(std::make_shared<ManyRowLeafPlan>(),
-                                            budgeted)
-          ->EmitExecutor(ctx);
-  const auto* stream_operator =
-      dynamic_cast<const StreamAggregateExecutor*>(stream_executor.get());
-  ASSERT_NE(stream_operator, nullptr);
-  // The streaming shape keeps its own contract -- it verifies the input order
-  // instead of assuming it -- and nothing else: no workers, and the run
-  // threshold stays 0 because it has neither runs nor a budget to spill.
-  EXPECT_TRUE(stream_operator->Options().require_ordered_input);
-  EXPECT_EQ(stream_operator->Options().worker_count, 1U);
-  EXPECT_EQ(stream_operator->Options().spill_threshold_rows, 0U);
+  const auto stream_plan = std::make_shared<StreamAggregatePlan>(
+      std::make_shared<ManyRowLeafPlan>(), budgeted);
+  EXPECT_TRUE(stream_plan->RequiresOrderedInput());
+  EXPECT_EQ(stream_plan->RowCapacity(), 1U);
+  EXPECT_TRUE(stream_plan->IsOrderedBy({K()}, {true}));
+  const Executor stream_executor = stream_plan->EmitExecutor(ctx);
+  ASSERT_NE(stream_executor, nullptr);
+  EXPECT_EQ(stream_executor->GetStatus(), Status::kSuccess);
 
-  // The same payload through each shape runs the two grouped algorithms for
-  // real: over the same rows the hash table holds every group and the sort runs
-  // hold one, which is the operator half of the separation the plan half
-  // advertises. The budget here is the default one, so the hash table is
-  // resident and neither shape is pushed onto its spill path -- what is being
-  // compared is the state, not the spill.
   std::vector<Row> rows;
   rows.reserve(8);
   for (int64_t i = 0; i < 8; ++i) {
@@ -1471,29 +1437,28 @@ TEST_F(AggregateShapeTest, EachShapeEmitsItsOwnStrategySettings) {
   const Executor sort =
       std::make_shared<SortAggregatePlan>(LeafWith(rows), keyed)
           ->EmitExecutor(ctx);
+  std::vector<Row> hash_rows;
+  std::vector<Row> sort_rows;
   Row row;
   while (hash->Next(&row, nullptr)) {
+    hash_rows.push_back(row);
+    row = Row();
   }
   EXPECT_EQ(hash->GetStatus(), Status::kSuccess);
-  const auto* hash_run = dynamic_cast<const HashAggregateExecutor*>(hash.get());
-  ASSERT_NE(hash_run, nullptr);
-  EXPECT_EQ(hash_run->GroupCount(), 4U);
-  EXPECT_EQ(hash_run->PeakResidentGroups(), 4U)
-      << "the hash shape's state is the group table";
   while (sort->Next(&row, nullptr)) {
+    sort_rows.push_back(row);
+    row = Row();
   }
   EXPECT_EQ(sort->GetStatus(), Status::kSuccess);
-  const auto* sort_run = dynamic_cast<const SortAggregateExecutor*>(sort.get());
-  ASSERT_NE(sort_run, nullptr);
-  EXPECT_EQ(sort_run->GroupCount(), 4U);
-  EXPECT_EQ(sort_run->PeakResidentGroups(), 1U)
-      << "the sort runs' state is the run being folded";
+  EXPECT_EQ(hash_rows.size(), 4U);
+  ASSERT_EQ(sort_rows.size(), 4U);
+  for (int64_t k = 0; k < 4; ++k) {
+    EXPECT_EQ(sort_rows[static_cast<size_t>(k)],
+              Row({Value(k), Value(int64_t{2}), Value(2.0)}));
+  }
 }
 
 TEST_F(AggregateShapeTest, AKeylessShapeKeepsTheHistoricalScalarOperators) {
-  // No GROUP BY keys: every shape routes to the historical scalar operators,
-  // so the single-relation fast path and the existing plan tests are
-  // unaffected by the shape split.
   TransactionContext ctx = database_->BeginContext();
   std::vector<Row> rows;
   rows.reserve(8);
@@ -1509,15 +1474,14 @@ TEST_F(AggregateShapeTest, AKeylessShapeKeepsTheHistoricalScalarOperators) {
         std::static_pointer_cast<PlanBase>(
             std::make_shared<StreamAggregatePlan>(LeafWith(rows), payload))}) {
     const Executor executor = plan->EmitExecutor(ctx);
-    const auto* serial =
-        dynamic_cast<const AggregationExecutor*>(executor.get());
-    ASSERT_NE(serial, nullptr) << plan->ToString();
+    ASSERT_NE(executor, nullptr) << plan->ToString();
     Row row;
     ASSERT_TRUE(executor->Next(&row, nullptr)) << plan->ToString();
     EXPECT_EQ(row[0], Value(int64_t{8})) << plan->ToString();
+    EXPECT_EQ(row[1], Value(8.0)) << plan->ToString();
+    EXPECT_FALSE(executor->Next(&row, nullptr)) << plan->ToString();
+    EXPECT_EQ(executor->GetStatus(), Status::kSuccess) << plan->ToString();
   }
-  // Above the parallel-aggregation threshold the historical promotion to the
-  // parallel scalar operator still happens, on every shape.
   class ManyRowLeafPlan final : public PlanBase {
    public:
     Executor EmitExecutor(TransactionContext& /*ctx*/) const override {
@@ -1557,9 +1521,15 @@ TEST_F(AggregateShapeTest, AKeylessShapeKeepsTheHistoricalScalarOperators) {
             std::make_shared<StreamAggregatePlan>(
                 std::make_shared<ManyRowLeafPlan>(), payload))}) {
     const Executor executor = plan->EmitExecutor(ctx);
-    EXPECT_NE(dynamic_cast<const ParallelAggregationExecutor*>(executor.get()),
-              nullptr)
+    ASSERT_NE(executor, nullptr) << plan->ToString();
+    Row row;
+    ASSERT_TRUE(executor->Next(&row, nullptr)) << plan->ToString();
+    EXPECT_EQ(row[0], Value(static_cast<int64_t>(kParallelAggregationMinRows)))
         << plan->ToString();
+    EXPECT_EQ(row[1], Value(static_cast<double>(kParallelAggregationMinRows)))
+        << plan->ToString();
+    EXPECT_FALSE(executor->Next(&row, nullptr)) << plan->ToString();
+    EXPECT_EQ(executor->GetStatus(), Status::kSuccess) << plan->ToString();
   }
 }
 

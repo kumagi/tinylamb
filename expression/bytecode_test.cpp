@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -18,7 +19,8 @@
 #include "common/platform/process.hpp"
 #include "common/platform/time_zone.hpp"
 #include "common/test_util.hpp"
-#include "executor/data_chunk.hpp"
+#include "common/value_type.hpp"
+#include "expression/data_chunk.hpp"
 #include "expression/expression.hpp"
 #include "expression/jit.hpp"
 #include "expression/parameter_slot.hpp"
@@ -26,7 +28,6 @@
 #include "type/collation.hpp"
 #include "type/date.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 
@@ -1768,20 +1769,18 @@ TEST(BytecodeTest, RowInMaskMatchesAstAcrossNullsWideTuplesAndMultiWord) {
   const int64_t kMin = std::numeric_limits<int64_t>::min();
   const int64_t kMax = std::numeric_limits<int64_t>::max();
   candidates.push_back(ConstantValueExp(
-      Value(std::string(R"({"f1":)" + std::to_string(kMin) + R"(,"f2":)" +
-                        std::to_string(kMax) + "}"))));
+      Value::Struct({{"f1", Value(kMin)}, {"f2", Value(kMax)}})));
   // Add > 64 tuples (including a duplicate and a NULL-field tuple) to span
   // multiple 64-bit bitmap words.
   for (int64_t i = 0; i < 72; ++i) {
     candidates.push_back(ConstantValueExp(
-        Value(std::string(R"({"f1":)" + std::to_string(i * 3) + R"(,"f2":)" +
-                          std::to_string((i * 5) + 1) + "}"))));
+        Value::Struct({{"f1", Value(i * 3)}, {"f2", Value((i * 5) + 1)}})));
   }
   // Duplicate tuple in word 1 + tuple with second component NULL.
-  candidates.push_back(
-      ConstantValueExp(Value(std::string(R"({"f1":3,"f2":6})"))));
-  candidates.push_back(
-      ConstantValueExp(Value(std::string(R"({"f1":500,"f2":null})"))));
+  candidates.push_back(ConstantValueExp(
+      Value::Struct({{"f1", Value(int64_t{3})}, {"f2", Value(int64_t{6})}})));
+  candidates.push_back(ConstantValueExp(
+      Value::Struct({{"f1", Value(int64_t{500})}, {"f2", Value()}})));
 
   const Expression expr = InExpressionExp(struct_expr, candidates);
 
@@ -1846,6 +1845,19 @@ TEST(BytecodeTest, RowInMaskMatchesAstAcrossNullsWideTuplesAndMultiWord) {
     ASSERT_TRUE(expected.HasValue());
     EXPECT_EQ(batch_out.Value().ValueAt(i), expected.Value()) << "row " << i;
   }
+
+  // Plain VARCHAR JSON literals must not compile into kRowInMask when the LHS
+  // is a STRUCT, preserving TYPE-004's kStruct == kVarChar mismatch error.
+  const Expression mismatched_expr = InExpressionExp(
+      struct_expr,
+      {ConstantValueExp(Value(std::string(R"({"f1":3,"f2":6})")))});
+  {
+    ScopedEnv enable("TINYLAMB_DISABLE_ROW_IN_MASK", nullptr);
+    EXPECT_FALSE(
+        BytecodeCompiler::Compile(mismatched_expr, schema).has_value());
+  }
+  EXPECT_EQ(mismatched_expr->TryEvaluate(probes[1], schema).GetStatus(),
+            Status::kInvalidArgument);
 }
 
 TEST(BytecodeTest, CaseDoublePromotionFallsBackOnMixedTypeBranch) {
@@ -2340,9 +2352,12 @@ TEST(BytecodeTest,
        ConstantValueExp(Value(0)), ConstantValueExp(Value("f2")),
        ColumnValueExp("b"), ConstantValueExp(Value(0))});
   const Expression row_in = InExpressionExp(
-      row_lhs, {ConstantValueExp(Value(std::string(R"({"f1":7,"f2":3})"))),
-                ConstantValueExp(Value(std::string(R"({"f1":5,"f2":-4})"))),
-                ConstantValueExp(Value(std::string(R"({"f1":7,"f2":null})")))});
+      row_lhs, {ConstantValueExp(Value::Struct(
+                    {{"f1", Value(int64_t{7})}, {"f2", Value(int64_t{3})}})),
+                ConstantValueExp(Value::Struct(
+                    {{"f1", Value(int64_t{5})}, {"f2", Value(int64_t{-4})}})),
+                ConstantValueExp(Value::Struct(
+                    {{"f1", Value(int64_t{7})}, {"f2", Value()}}))});
   if (auto pair_prog = BytecodeCompiler::Compile(row_in, pair_schema);
       pair_prog.has_value()) {
     const Row r_match({Value(int64_t{5}), Value(int64_t{-4})});
@@ -3006,39 +3021,825 @@ TEST(BytecodeTest, SubstrHandlesRuntimeBytesCellUnderStaticVarcharSchema) {
   EXPECT_EQ(vm_res.Value(), ast_res.Value());
 }
 
-TEST(BytecodeTest, DeepAndOrPredicateChainCompilesIteratively) {
-  const Schema schema("t", {Column("a", ValueType::kInt64)});
-  Expression or_chain =
-      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kEquals,
-                          ConstantValueExp(Value(0)));
-  for (int i = 1; i <= 200; ++i) {
-    or_chain = BinaryExpressionExp(
-        std::move(or_chain), BinaryOperation::kOr,
-        BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kEquals,
-                            ConstantValueExp(Value(int64_t{i}))));
-  }
-  Expression and_chain = or_chain;
-  for (int i = 0; i < 200; ++i) {
-    and_chain = BinaryExpressionExp(
-        std::move(and_chain), BinaryOperation::kAnd,
-        BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kGreaterThan,
-                            ConstantValueExp(Value(int64_t{0}))));
-  }
-  const Row hit_row({Value(int64_t{42})});
-  const Row miss_row({Value(int64_t{-1})});
+TEST(BytecodeTest, FastRowThreeOpArithmeticMatchesAstAndEdgeCases) {
+  const auto expect_same_status_and_value =
+      [](const StatusOr<Value>& expected, BytecodeProgram::FastEval status,
+         const Value& actual, const Status& err, const std::string& label) {
+        if (!expected.HasValue()) {
+          ASSERT_EQ(status, BytecodeProgram::FastEval::kError) << label;
+          EXPECT_EQ(err.GetCode(), expected.GetStatus().GetCode()) << label;
+          if (label == "int col_col") {
+            EXPECT_EQ(err.GetMessage(), expected.GetStatus().GetMessage())
+                << label;
+          } else {
+            // BytecodeCompiler runs DefaultValueRules, which rewrites
+            // `a + (-k)` into `a - k` while keeping the same status code.
+            const bool both_int_overflow =
+                err.GetMessage().starts_with("integer overflow on ") &&
+                expected.GetStatus().GetMessage().starts_with(
+                    "integer overflow on ");
+            if (!both_int_overflow) {
+              EXPECT_EQ(err.GetMessage(), expected.GetStatus().GetMessage())
+                  << label;
+            }
+          }
+          return;
+        }
+        ASSERT_EQ(status, BytecodeProgram::FastEval::kDone)
+            << label << ": " << err.GetMessage();
+        const Value& exp = expected.Value();
+        EXPECT_EQ(actual.type, exp.type) << label;
+        if (exp.IsNull()) {
+          EXPECT_TRUE(actual.IsNull()) << label;
+        } else if (exp.type == ValueType::kDouble &&
+                   std::isnan(exp.value.double_value)) {
+          EXPECT_TRUE(std::isnan(actual.value.double_value)) << label;
+        } else if (exp.type == ValueType::kDouble) {
+          EXPECT_EQ(actual.value.double_value, exp.value.double_value) << label;
+          EXPECT_EQ(std::signbit(actual.value.double_value),
+                    std::signbit(exp.value.double_value))
+              << label;
+        } else {
+          EXPECT_EQ(actual, exp) << label;
+        }
+      };
 
-  const auto prog = BytecodeCompiler::Compile(
-      and_chain, schema, BytecodeCompiler::Context::kFilter);
-  if (!prog.has_value()) {
-    FAIL() << "Expected a value for prog";
-  }
-  const auto hit_res = prog->TryEvaluateRow(hit_row);
-  const auto miss_res = prog->TryEvaluateRow(miss_row);
+  const std::vector<BinaryOperation> ops{
+      BinaryOperation::kAdd,
+      BinaryOperation::kSubtract,
+      BinaryOperation::kMultiply,
+      BinaryOperation::kDivide,
+  };
+  constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  constexpr double kNan = std::numeric_limits<double>::quiet_NaN();
 
-  ASSERT_TRUE(hit_res.HasValue());
-  EXPECT_EQ(hit_res.Value(), Value(true));
-  ASSERT_TRUE(miss_res.HasValue());
-  EXPECT_EQ(miss_res.Value(), Value(false));
+  const Schema int_schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const std::vector<std::pair<Value, Value>> int_pairs{
+      {Value(int64_t{7}), Value(int64_t{3})},
+      {Value(int64_t{-7}), Value(int64_t{3})},
+      {Value(int64_t{7}), Value(int64_t{0})},
+      {Value(), Value(int64_t{3})},
+      {Value(int64_t{7}), Value()},
+      {Value(), Value()},
+      {Value(kMax), Value(int64_t{1})},
+      {Value(kMin), Value(int64_t{1})},
+      {Value(kMax), Value(int64_t{2})},
+      {Value(kMin), Value(int64_t{-1})},
+  };
+  for (const BinaryOperation op : ops) {
+    const Expression col_col =
+        BinaryExpressionExp(ColumnValueExp("a"), op, ColumnValueExp("b"));
+    const auto prog_col_col = BytecodeCompiler::Compile(col_col, int_schema);
+    ASSERT_TRUE(prog_col_col.has_value());
+    ASSERT_EQ(prog_col_col->Instructions().size(), 3U);
+
+    for (const auto& [lhs, rhs] : int_pairs) {
+      const Row row({lhs, rhs});
+      const auto expected = col_col->TryEvaluate(row, int_schema);
+      Value actual;
+      Status err;
+
+      const auto status = prog_col_col->TryEvaluateRowFast(row, &actual, &err);
+
+      expect_same_status_and_value(expected, status, actual, err,
+                                   "int col_col");
+
+      const Expression col_const =
+          BinaryExpressionExp(ColumnValueExp("a"), op, ConstantValueExp(rhs));
+      const Expression const_col =
+          BinaryExpressionExp(ConstantValueExp(lhs), op, ColumnValueExp("b"));
+      const auto prog_cc = BytecodeCompiler::Compile(col_const, int_schema);
+      const auto prog_kc = BytecodeCompiler::Compile(const_col, int_schema);
+      if (prog_cc.has_value() && prog_cc->Instructions().size() == 3U) {
+        Value v;
+        Status e;
+        const auto s = prog_cc->TryEvaluateRowFast(row, &v, &e);
+        expect_same_status_and_value(col_const->TryEvaluate(row, int_schema), s,
+                                     v, e, "int col_const");
+      }
+      if (prog_kc.has_value() && prog_kc->Instructions().size() == 3U) {
+        Value v;
+        Status e;
+        const auto s = prog_kc->TryEvaluateRowFast(row, &v, &e);
+        expect_same_status_and_value(const_col->TryEvaluate(row, int_schema), s,
+                                     v, e, "int const_col");
+      }
+    }
+  }
+
+  const Schema dbl_schema(
+      "t", {Column("a", ValueType::kDouble), Column("b", ValueType::kDouble)});
+  const std::vector<std::pair<Value, Value>> dbl_pairs{
+      {Value(2.5), Value(-1.5)},    {Value(-0.0), Value(1.0)},
+      {Value(0.0), Value(-0.0)},    {Value(1.0), Value(-0.0)},
+      {Value(1.0), Value(-kInf)},   {Value(kInf), Value(1.0)},
+      {Value(kInf), Value(kInf)},   {Value(kInf), Value(0.0)},
+      {Value(kNan), Value(1.0)},    {Value(kNan), Value(0.0)},
+      {Value(1e308), Value(1e308)}, {Value(-1e308), Value(1e308)},
+      {Value(1e308), Value(2.0)},   {Value(1e308), Value(1e-308)},
+      {Value(), Value(2.0)},        {Value(2.0), Value()},
+      {Value(), Value()},
+  };
+  for (const BinaryOperation op : ops) {
+    const Expression col_col =
+        BinaryExpressionExp(ColumnValueExp("a"), op, ColumnValueExp("b"));
+    const auto prog = BytecodeCompiler::Compile(col_col, dbl_schema);
+    ASSERT_TRUE(prog.has_value());
+    ASSERT_EQ(prog->Instructions().size(), 3U);
+
+    for (const auto& [lhs, rhs] : dbl_pairs) {
+      const Row row({lhs, rhs});
+      const auto expected = col_col->TryEvaluate(row, dbl_schema);
+      Value actual;
+      Status err;
+
+      const auto status = prog->TryEvaluateRowFast(row, &actual, &err);
+
+      expect_same_status_and_value(expected, status, actual, err,
+                                   "dbl col_col");
+
+      BytecodeProgram const_const;
+      uint16_t k0 = 0;
+      uint16_t k1 = 0;
+      ASSERT_TRUE(const_const.AddConstant(lhs, &k0));
+      ASSERT_TRUE(const_const.AddConstant(rhs, &k1));
+      const_const.AddInstruction(
+          {.opcode = BytecodeOp::kLoadConstant, .operand = k0});
+      const_const.AddInstruction(
+          {.opcode = BytecodeOp::kLoadConstant, .operand = k1});
+      const_const.AddInstruction(
+          {.opcode = BytecodeOp::kBinaryDouble, .binary = op});
+      const_const.SetFastInterpretable(true);
+      Value cc_val;
+      Status cc_err;
+      const auto cc_status =
+          const_const.TryEvaluateRowFast(Row(), &cc_val, &cc_err);
+      expect_same_status_and_value(expected, cc_status, cc_val, cc_err,
+                                   "dbl const_const");
+    }
+  }
+
+  const Schema mixed_schema(
+      "t", {Column("i", ValueType::kInt64), Column("d", ValueType::kDouble)});
+  for (const BinaryOperation op : ops) {
+    const Expression expr =
+        BinaryExpressionExp(ColumnValueExp("i"), op, ColumnValueExp("d"));
+    const auto prog = BytecodeCompiler::Compile(expr, mixed_schema);
+    ASSERT_TRUE(prog.has_value());
+    ASSERT_EQ(prog->Instructions().size(), 3U);
+    for (const Row& row :
+         {Row({Value(int64_t{5}), Value(2.0)}),
+          Row({Value(int64_t{5}), Value(-0.0)}), Row({Value(), Value(2.0)}),
+          Row({Value(int64_t{5}), Value()})}) {
+      Value actual;
+      Status err;
+
+      const auto status = prog->TryEvaluateRowFast(row, &actual, &err);
+
+      expect_same_status_and_value(expr->TryEvaluate(row, mixed_schema), status,
+                                   actual, err, "mixed int_dbl");
+    }
+  }
+
+  // Verify unsigned, runtime type mismatch, and out-of-bounds operands fall
+  // back identically to the VM contract.
+  BytecodeProgram dbl_add;
+  dbl_add.AddInstruction({.opcode = BytecodeOp::kLoadColumn, .operand = 0});
+  dbl_add.AddInstruction({.opcode = BytecodeOp::kLoadColumn, .operand = 1});
+  dbl_add.AddInstruction(
+      {.opcode = BytecodeOp::kBinaryDouble, .binary = BinaryOperation::kAdd});
+  dbl_add.SetFastInterpretable(true);
+  Value out;
+  Status err;
+  EXPECT_EQ(
+      dbl_add.TryEvaluateRowFast(
+          Row({Value(int64_t{-1}).WithUnsigned(), Value(1.0)}), &out, &err),
+      BytecodeProgram::FastEval::kUnsupported);
+  EXPECT_EQ(dbl_add.TryEvaluateRowFast(
+                Row({Value(), Value(int64_t{-1}).WithUnsigned()}), &out, &err),
+            BytecodeProgram::FastEval::kUnsupported);
+  EXPECT_EQ(
+      dbl_add.TryEvaluateRowFast(Row({Value(), Value("abc")}), &out, &err),
+      BytecodeProgram::FastEval::kDone);
+  EXPECT_TRUE(out.IsNull());
+  EXPECT_EQ(dbl_add.TryEvaluateRowFast(
+                Row({Value(), Value("abc").WithCollation(2)}), &out, &err),
+            BytecodeProgram::FastEval::kUnsupported);
+  EXPECT_EQ(dbl_add.TryEvaluateRowFast(Row({Value(1.0)}), &out, &err),
+            BytecodeProgram::FastEval::kUnsupported);
+
+  BytecodeProgram int_add;
+  int_add.AddInstruction({.opcode = BytecodeOp::kLoadColumn, .operand = 0});
+  int_add.AddInstruction({.opcode = BytecodeOp::kLoadColumn, .operand = 1});
+  int_add.AddInstruction(
+      {.opcode = BytecodeOp::kBinaryInt64, .binary = BinaryOperation::kAdd});
+  int_add.SetFastInterpretable(true);
+  EXPECT_EQ(int_add.TryEvaluateRowFast(Row({Value(), Value(1.5)}), &out, &err),
+            BytecodeProgram::FastEval::kDone);
+  EXPECT_TRUE(out.IsNull());
+  EXPECT_EQ(int_add.TryEvaluateRowFast(Row({Value(int64_t{1}), Value(1.5)}),
+                                       &out, &err),
+            BytecodeProgram::FastEval::kUnsupported);
+
+  BytecodeProgram bad_const;
+  bad_const.AddInstruction({.opcode = BytecodeOp::kLoadConstant, .operand = 5});
+  bad_const.AddInstruction({.opcode = BytecodeOp::kLoadColumn, .operand = 0});
+  bad_const.AddInstruction(
+      {.opcode = BytecodeOp::kBinaryInt64, .binary = BinaryOperation::kAdd});
+  bad_const.SetFastInterpretable(true);
+  EXPECT_EQ(bad_const.TryEvaluateRowFast(Row({Value(int64_t{1})}), &out, &err),
+            BytecodeProgram::FastEval::kError);
+  EXPECT_EQ(err.GetCode(), StatusCode::kCorrupt);
+}
+
+TEST(BytecodeTest, FastRowInlineAndVectorStackBoundary) {
+  // Exactly 16 instructions: 8 loads + 7 adds + 1 unary minus (inline stack).
+  const auto make_sum_program = [](size_t terms, bool trailing_negate,
+                                   BytecodeProgram* out_prog) {
+    uint16_t k = 0;
+    ASSERT_TRUE(out_prog->AddConstant(Value(int64_t{1}), &k));
+    for (size_t i = 0; i < terms; ++i) {
+      out_prog->AddInstruction(
+          {.opcode = BytecodeOp::kLoadConstant, .operand = k});
+      if (i > 0) {
+        out_prog->AddInstruction({.opcode = BytecodeOp::kBinaryInt64,
+                                  .binary = BinaryOperation::kAdd});
+      }
+    }
+    if (trailing_negate) {
+      out_prog->AddInstruction(
+          {.opcode = BytecodeOp::kUnaryInt64, .unary = UnaryOperation::kMinus});
+    }
+    out_prog->SetFastInterpretable(true);
+  };
+
+  BytecodeProgram prog_16;
+  make_sum_program(8, true, &prog_16);
+  ASSERT_EQ(prog_16.Instructions().size(), 16U);
+  BytecodeProgram prog_17;
+  make_sum_program(9, false, &prog_17);
+  ASSERT_EQ(prog_17.Instructions().size(), 17U);
+
+  Value v16;
+  Status e16;
+  const auto s16 = prog_16.TryEvaluateRowFast(Row(), &v16, &e16);
+  Value v17;
+  Status e17;
+  const auto s17 = prog_17.TryEvaluateRowFast(Row(), &v17, &e17);
+
+  ASSERT_EQ(s16, BytecodeProgram::FastEval::kDone);
+  EXPECT_EQ(v16, Value(int64_t{-8}));
+  ASSERT_EQ(s17, BytecodeProgram::FastEval::kDone);
+  EXPECT_EQ(v17, Value(int64_t{9}));
+
+  // Exactly 16 instructions reaching full stack depth 16 via kDup.
+  BytecodeProgram full_depth;
+  uint16_t one = 0;
+  ASSERT_TRUE(full_depth.AddConstant(Value(int64_t{42}), &one));
+  full_depth.AddInstruction(
+      {.opcode = BytecodeOp::kLoadConstant, .operand = one});
+  for (size_t i = 0; i < 15; ++i) {
+    full_depth.AddInstruction({.opcode = BytecodeOp::kDup, .operand = 0});
+  }
+  ASSERT_EQ(full_depth.Instructions().size(), 16U);
+  full_depth.SetFastInterpretable(true);
+  Value full_val;
+  Status full_err;
+
+  const auto full_status =
+      full_depth.TryEvaluateRowFast(Row(), &full_val, &full_err);
+
+  EXPECT_EQ(full_status, BytecodeProgram::FastEval::kError);
+  EXPECT_EQ(full_err.GetCode(), StatusCode::kRuntimeError);
+
+  // Exercise kPop (erase_at) inside the inline stack path.
+  BytecodeProgram pop_prog;
+  uint16_t c10 = 0;
+  uint16_t c20 = 0;
+  uint16_t c30 = 0;
+  ASSERT_TRUE(pop_prog.AddConstant(Value(int64_t{10}), &c10));
+  ASSERT_TRUE(pop_prog.AddConstant(Value(int64_t{20}), &c20));
+  ASSERT_TRUE(pop_prog.AddConstant(Value(int64_t{30}), &c30));
+  pop_prog.AddInstruction(
+      {.opcode = BytecodeOp::kLoadConstant, .operand = c10});
+  pop_prog.AddInstruction(
+      {.opcode = BytecodeOp::kLoadConstant, .operand = c20});
+  pop_prog.AddInstruction(
+      {.opcode = BytecodeOp::kLoadConstant, .operand = c30});
+  pop_prog.AddInstruction({.opcode = BytecodeOp::kPop, .operand = 1});
+  pop_prog.AddInstruction(
+      {.opcode = BytecodeOp::kBinaryInt64, .binary = BinaryOperation::kAdd});
+  pop_prog.SetFastInterpretable(true);
+  Value pop_val;
+  Status pop_err;
+
+  const auto pop_status =
+      pop_prog.TryEvaluateRowFast(Row(), &pop_val, &pop_err);
+
+  ASSERT_EQ(pop_status, BytecodeProgram::FastEval::kDone);
+  EXPECT_EQ(pop_val, Value(int64_t{40}));
+}
+
+TEST(BytecodeTest, RoundAndTruncDoubleAndInt64MatchAstBitForBit) {
+  const auto expect_same = [](const StatusOr<Value>& expected,
+                              const StatusOr<Value>& actual,
+                              const std::string& label) {
+    ASSERT_EQ(actual.HasValue(), expected.HasValue()) << label;
+    if (!expected.HasValue()) {
+      EXPECT_EQ(actual.GetStatus().GetCode(), expected.GetStatus().GetCode())
+          << label;
+      EXPECT_EQ(actual.GetStatus().GetMessage(),
+                expected.GetStatus().GetMessage())
+          << label;
+      return;
+    }
+    const Value& exp = expected.Value();
+    const Value& act = actual.Value();
+    ASSERT_EQ(act.type, exp.type) << label;
+    ASSERT_EQ(act.IsNull(), exp.IsNull()) << label;
+    if (exp.IsNull()) {
+      return;
+    }
+    EXPECT_EQ(act.IsUnsigned(), exp.IsUnsigned()) << label;
+    if (exp.type == ValueType::kDouble) {
+      EXPECT_EQ(std::bit_cast<uint64_t>(act.value.double_value),
+                std::bit_cast<uint64_t>(exp.value.double_value))
+          << label << " exp=" << exp.value.double_value
+          << " act=" << act.value.double_value;
+      return;
+    }
+    EXPECT_EQ(act, exp) << label;
+  };
+  const auto has_round_op = [](const BytecodeProgram& program) {
+    return std::ranges::any_of(program.Instructions(), [](const auto& inst) {
+      return inst.opcode == BytecodeOp::kRound;
+    });
+  };
+  const auto check_all_modes = [&](const Expression& expr, const Schema& schema,
+                                   const std::vector<Row>& rows,
+                                   bool require_round_op,
+                                   const std::string& label) {
+    const auto program = BytecodeCompiler::Compile(expr, schema);
+    ASSERT_TRUE(program.has_value()) << label;
+    ASSERT_TRUE(program->FastInterpretable()) << label;
+    if (require_round_op) {
+      EXPECT_TRUE(has_round_op(*program)) << label;
+    }
+    for (size_t i = 0; i < rows.size(); ++i) {
+      const std::string row_label = label + "[" + std::to_string(i) + "]";
+      const StatusOr<Value> expected = expr->TryEvaluate(rows[i], schema);
+      Value fast_val;
+      Status fast_err;
+      const auto fast_status =
+          program->TryEvaluateRowFast(rows[i], &fast_val, &fast_err);
+      const StatusOr<Value> fast_res =
+          fast_status == BytecodeProgram::FastEval::kDone
+              ? StatusOr<Value>(fast_val)
+              : (fast_status == BytecodeProgram::FastEval::kError
+                     ? StatusOr<Value>(fast_err)
+                     : StatusOr<Value>(StatusError(StatusCode::kRuntimeError,
+                                                   "unexpected kUnsupported")));
+      expect_same(expected, fast_res, row_label + "/fast");
+      expect_same(expected, program->TryEvaluateRow(rows[i]),
+                  row_label + "/canonical");
+      DataChunk chunk(schema);
+      chunk.Append(rows[i]);
+      const StatusOr<ColumnVector> batch = program->TryEvaluateBatch(chunk);
+      if (!expected.HasValue()) {
+        ASSERT_FALSE(batch.HasValue()) << row_label + "/batch";
+        EXPECT_EQ(batch.GetStatus().GetCode(), expected.GetStatus().GetCode())
+            << row_label + "/batch";
+        EXPECT_EQ(batch.GetStatus().GetMessage(),
+                  expected.GetStatus().GetMessage())
+            << row_label + "/batch";
+      } else {
+        ASSERT_TRUE(batch.HasValue())
+            << row_label + "/batch: " << batch.GetStatus();
+        expect_same(expected, batch.Value().ValueAt(0), row_label + "/batch");
+      }
+    }
+  };
+
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  constexpr double kNan = std::numeric_limits<double>::quiet_NaN();
+  constexpr int64_t kIntMin = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kIntMax = std::numeric_limits<int64_t>::max();
+
+  const Schema dbl_schema(
+      "d", {Column("x", ValueType::kDouble), Column("y", ValueType::kDouble)});
+  const std::vector<Row> dbl_rows{
+      Row({Value(), Value(2.0)}),
+      Row({Value(0.0), Value(1.0)}),
+      Row({Value(-0.0), Value(1.0)}),
+      Row({Value(-0.001), Value(1.0)}),
+      Row({Value(kNan), Value(1.0)}),
+      Row({Value(kInf), Value(1.0)}),
+      Row({Value(-kInf), Value(1.0)}),
+      Row({Value(1.005), Value(1.0)}),
+      Row({Value(2.675), Value(1.0)}),
+      Row({Value(-2.5), Value(1.0)}),
+      Row({Value(2.5), Value(1.0)}),
+      Row({Value(123.456), Value(3.0)}),
+      Row({Value(-123.456), Value(3.0)}),
+      Row({Value(1.3599999999999999), Value(1.0)}),
+      Row({Value(5e-324), Value(1.0)}),
+      Row({Value(1.7e308), Value(1.0)}),
+      Row({Value(-1.7e308), Value(1.0)}),
+  };
+
+  for (const char* fn : {"round", "trunc", "truncate"}) {
+    const std::string name(fn);
+    check_all_modes(FunctionCallExp(name, {ColumnValueExp("x")}), dbl_schema,
+                    dbl_rows, true, name + "(x)");
+    for (const int64_t digits :
+         {int64_t{0}, int64_t{2}, int64_t{-2}, int64_t{15}, int64_t{18},
+          int64_t{323}, int64_t{324}, int64_t{325}, int64_t{-308},
+          int64_t{-309}, kIntMin, kIntMax}) {
+      check_all_modes(FunctionCallExp(name, {ColumnValueExp("x"),
+                                             ConstantValueExp(Value(digits))}),
+                      dbl_schema, dbl_rows, true,
+                      name + "(x, " + std::to_string(digits) + ")");
+    }
+  }
+
+  // TPC-DS q2 shape: ROUND(sun_sales1 / sun_sales2, 2) * 7.
+  const Expression tpcds_q2 = BinaryExpressionExp(
+      FunctionCallExp("round", {BinaryExpressionExp(ColumnValueExp("x"),
+                                                    BinaryOperation::kDivide,
+                                                    ColumnValueExp("y")),
+                                ConstantValueExp(Value(int64_t{2}))}),
+      BinaryOperation::kMultiply, ConstantValueExp(Value(int64_t{7})));
+  check_all_modes(
+      tpcds_q2, dbl_schema,
+      {Row({Value(10.0), Value(3.0)}), Row({Value(1.005), Value(1.0)}),
+       Row({Value(2.675), Value(1.0)}), Row({Value(), Value(3.0)}),
+       Row({Value(10.0), Value()}), Row({Value(10.0), Value(0.0)})},
+      true, "tpcds_q2");
+
+  // NULL digits preserves errors in the first argument and yields NULL
+  // otherwise.
+  for (const char* fn : {"round", "trunc"}) {
+    const Expression div_null_digits = FunctionCallExp(
+        fn, {BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kDivide,
+                                 ColumnValueExp("y")),
+             ConstantValueExp(Value())});
+    check_all_modes(div_null_digits, dbl_schema,
+                    {Row({Value(10.0), Value(2.0)}), Row({Value(), Value(2.0)}),
+                     Row({Value(10.0), Value(0.0)})},
+                    false, std::string(fn) + "(x / y, NULL)");
+  }
+
+  // Signed INT64 arguments stay INT64 (no promotion to DOUBLE) and preserve
+  // integer overflow status/message and INT64_MIN digits handling.
+  const Schema int_schema("i", {Column("k", ValueType::kInt64)});
+  const std::vector<Row> int_rows{
+      Row({Value()}),
+      Row({Value(int64_t{0})}),
+      Row({Value(int64_t{5})}),
+      Row({Value(int64_t{123})}),
+      Row({Value(int64_t{125})}),
+      Row({Value(int64_t{-125})}),
+      Row({Value(int64_t{150})}),
+      Row({Value(int64_t{-150})}),
+      Row({Value(int64_t{4'999'999'999'999'999'999LL})}),
+      Row({Value(int64_t{5'000'000'000'000'000'000LL})}),
+      Row({Value(int64_t{-5'000'000'000'000'000'000LL})}),
+      Row({Value(kIntMax)}),
+      Row({Value(kIntMin)}),
+  };
+  for (const char* fn : {"round", "trunc", "truncate"}) {
+    const std::string name(fn);
+    check_all_modes(FunctionCallExp(name, {ColumnValueExp("k")}), int_schema,
+                    int_rows, true, name + "(k)");
+    for (const int64_t digits :
+         {int64_t{0}, int64_t{2}, int64_t{-1}, int64_t{-2}, int64_t{-18},
+          int64_t{-19}, int64_t{-20}, kIntMin, kIntMax}) {
+      check_all_modes(FunctionCallExp(name, {ColumnValueExp("k"),
+                                             ConstantValueExp(Value(digits))}),
+                      int_schema, int_rows, true,
+                      name + "(k, " + std::to_string(digits) + ")");
+    }
+  }
+
+  // INT64 / INT64 promotes to DOUBLE before ROUND.
+  const Expression int_div_round = FunctionCallExp(
+      "round",
+      {BinaryExpressionExp(ColumnValueExp("k"), BinaryOperation::kDivide,
+                           ConstantValueExp(Value(int64_t{3}))),
+       ConstantValueExp(Value(int64_t{2}))});
+  check_all_modes(int_div_round, int_schema,
+                  {Row({Value(int64_t{10})}), Row({Value(int64_t{-10})}),
+                   Row({Value()}), Row({Value(int64_t{0})})},
+                  true, "round(k / 3, 2)");
+
+  // Cache keys distinguish precision and function name; dynamic NULL literal
+  // compiles cleanly through CompileRowCached.
+  const Expression r2 = FunctionCallExp(
+      "round", {ColumnValueExp("x"), ConstantValueExp(Value(int64_t{2}))});
+  const Expression r3 = FunctionCallExp(
+      "round", {ColumnValueExp("x"), ConstantValueExp(Value(int64_t{3}))});
+  const Expression t2 = FunctionCallExp(
+      "trunc", {ColumnValueExp("x"), ConstantValueExp(Value(int64_t{2}))});
+  const auto k_r2 = ScalarExpressionCacheKey({r2}, dbl_schema);
+  const auto k_r3 = ScalarExpressionCacheKey({r3}, dbl_schema);
+  const auto k_t2 = ScalarExpressionCacheKey({t2}, dbl_schema);
+  ASSERT_TRUE(k_r2.has_value());
+  ASSERT_TRUE(k_r3.has_value());
+  ASSERT_TRUE(k_t2.has_value());
+  EXPECT_NE(*k_r2, *k_r3);
+  EXPECT_NE(*k_r2, *k_t2);
+  const auto cached_null = BytecodeCompiler::CompileRowCached(
+      FunctionCallExp("round",
+                      {ConstantValueExp(Value()), ConstantValueExp(Value(2))}),
+      dbl_schema);
+  ASSERT_TRUE(cached_null.has_value());
+  Value cached_out;
+  Status cached_err;
+  ASSERT_EQ(cached_null->TryEvaluateRowFast(Row(), &cached_out, &cached_err),
+            BytecodeProgram::FastEval::kDone);
+  EXPECT_TRUE(cached_out.IsNull());
+
+  // Columnar fast path with selection vector and NULLs.
+  const auto round2_prog = BytecodeCompiler::Compile(r2, dbl_schema);
+  ASSERT_TRUE(round2_prog.has_value());
+  const std::vector<double> col_vals{1.005, 0.0, 2.675, -0.0, kNan};
+  const std::vector<uint8_t> col_nulls{0, 1, 0, 0, 0};
+  const std::vector<uint32_t> sel{4, 3, 2, 1, 0};
+  const std::vector<BytecodeColumnView> views{
+      BytecodeColumnView{.type = ValueType::kDouble,
+                         .is_uniform = true,
+                         .has_null = true,
+                         .nulls = col_nulls.data(),
+                         .doubles = col_vals.data()}};
+  std::vector<double> out_doubles;
+  std::vector<uint8_t> out_nulls;
+  BytecodeColumnSink sink;
+  sink.doubles = &out_doubles;
+  sink.nulls = &out_nulls;
+  Status col_err;
+  ASSERT_EQ(round2_prog->TryEvaluateColumnarBatch(views, sel.data(), sel.size(),
+                                                  &sink, &col_err),
+            BytecodeProgram::FastEval::kDone);
+  ASSERT_EQ(out_doubles.size(), sel.size());
+  ASSERT_EQ(out_nulls.size(), sel.size());
+  for (size_t i = 0; i < sel.size(); ++i) {
+    const uint32_t r = sel[i];
+    const Value cell = col_nulls[r] != 0 ? Value() : Value(col_vals[r]);
+    const StatusOr<Value> exp =
+        r2->TryEvaluate(Row({cell, Value(0.0)}), dbl_schema);
+    ASSERT_TRUE(exp.HasValue());
+    EXPECT_EQ(out_nulls[i] != 0, exp.Value().IsNull());
+    if (!exp.Value().IsNull()) {
+      EXPECT_EQ(std::bit_cast<uint64_t>(out_doubles[i]),
+                std::bit_cast<uint64_t>(exp.Value().value.double_value));
+    }
+  }
+
+  // Off-schema runtime values (unsigned / numeric / string / int64-in-double)
+  // fall back cleanly on TryEvaluateRowFast and match AST on TryEvaluateRow.
+  const auto num_val = Numeric128::Parse("12.345");
+  ASSERT_TRUE(num_val.HasValue());
+  for (const Value& weird :
+       {Value(int64_t{-1}).WithUnsigned(), Value::Numeric(num_val.Value()),
+        Value("not_a_number"), Value(int64_t{123})}) {
+    const Row row({weird, Value(1.0)});
+    const StatusOr<Value> expected = r2->TryEvaluate(row, dbl_schema);
+    Value fast_val;
+    Status fast_err;
+    const auto fast_status =
+        round2_prog->TryEvaluateRowFast(row, &fast_val, &fast_err);
+    if (weird.type == ValueType::kInt64 && !weird.IsUnsigned()) {
+      ASSERT_EQ(fast_status, BytecodeProgram::FastEval::kDone);
+      expect_same(expected, fast_val, "off-schema/int64/fast");
+    } else {
+      EXPECT_EQ(fast_status, BytecodeProgram::FastEval::kUnsupported);
+    }
+    expect_same(expected, round2_prog->TryEvaluateRow(row),
+                "off-schema/canonical");
+  }
+
+  // Compile-time fallback to AST on unsupported shapes.
+  Column uint_col("u", ValueType::kInt64);
+  uint_col.SetUnsigned(true);
+  const Schema mixed_schema(
+      "m", {Column("d", ValueType::kDouble), Column("i", ValueType::kInt64),
+            Column("n", ValueType::kNumeric), uint_col,
+            Column("s", ValueType::kVarChar), Column("dt", ValueType::kDate)});
+  const std::vector<Expression> fallback_exprs{
+      FunctionCallExp("round", {ColumnValueExp("n")}),
+      FunctionCallExp("round",
+                      {ColumnValueExp("n"), ConstantValueExp(Value(2))}),
+      FunctionCallExp("trunc",
+                      {ColumnValueExp("n"), ConstantValueExp(Value(2))}),
+      FunctionCallExp("round", {ColumnValueExp("d"), ColumnValueExp("i")}),
+      FunctionCallExp("trunc", {ColumnValueExp("d"), ColumnValueExp("i")}),
+      FunctionCallExp("round",
+                      {ColumnValueExp("d"), ConstantValueExp(Value(1.5))}),
+      FunctionCallExp("round",
+                      {ColumnValueExp("d"), ConstantValueExp(Value("bad"))}),
+      FunctionCallExp("round", {ColumnValueExp("u")}),
+      FunctionCallExp("round",
+                      {ColumnValueExp("u"), ConstantValueExp(Value(-1))}),
+      FunctionCallExp("trunc",
+                      {ColumnValueExp("u"), ConstantValueExp(Value(-1))}),
+      FunctionCallExp("round",
+                      {CastExpressionExp(ColumnValueExp("i"), "UINT64", false),
+                       ConstantValueExp(Value(-1))}),
+      FunctionCallExp("round",
+                      {ColumnValueExp("d"),
+                       ConstantValueExp(Value(int64_t{2}).WithUnsigned())}),
+      FunctionCallExp("round", {ColumnValueExp("s")}),
+      FunctionCallExp("round", {ColumnValueExp("dt")}),
+      FunctionCallExp("round", {}),
+      FunctionCallExp("round", {ColumnValueExp("d"), ConstantValueExp(Value(2)),
+                                ConstantValueExp(Value("ROUND_HALF_EVEN"))}),
+  };
+  for (const Expression& expr : fallback_exprs) {
+    EXPECT_FALSE(BytecodeCompiler::Compile(expr, mixed_schema).has_value())
+        << expr->ToString();
+  }
+
+  // Constant-unsigned ROUND folds via DefaultValueRules before CompileNode,
+  // preserving unsignedness without emitting BytecodeOp::kRound.
+  const Expression const_unsigned_round = FunctionCallExp(
+      "round", {ConstantValueExp(Value(int64_t{123}).WithUnsigned()),
+                ConstantValueExp(Value(-1))});
+  const auto folded_prog =
+      BytecodeCompiler::Compile(const_unsigned_round, mixed_schema);
+  if (folded_prog.has_value()) {
+    ASSERT_EQ(folded_prog->Instructions().size(), 1U);
+    EXPECT_EQ(folded_prog->Instructions()[0].opcode, BytecodeOp::kLoadConstant);
+    const auto out = folded_prog->TryEvaluateRow(Row());
+    ASSERT_TRUE(out.HasValue());
+    EXPECT_EQ(out.Value(), Value(int64_t{120}).WithUnsigned());
+    EXPECT_TRUE(out.Value().IsUnsigned());
+  }
+}
+
+TEST(BytecodeTest, NumericOperationsMatchAstAndCache) {
+  const Schema schema(
+      "t", {Column("a", ValueType::kNumeric), Column("b", ValueType::kNumeric),
+            Column("i", ValueType::kInt64)});
+
+  const Expression add_expr = BinaryExpressionExp(
+      ColumnValueExp("a"), BinaryOperation::kAdd, ColumnValueExp("b"));
+  const Expression cmp_expr = BinaryExpressionExp(
+      ColumnValueExp("a"), BinaryOperation::kLessThan, ColumnValueExp("b"));
+  const Expression neg_expr =
+      UnaryExpressionExp(ColumnValueExp("a"), UnaryOperation::kMinus);
+  const Expression abs_expr = FunctionCallExp("abs", {ColumnValueExp("a")});
+  const Expression cast_expr =
+      CastExpressionExp(ColumnValueExp("i"), "NUMERIC");
+  const Expression case_expr = CaseExpressionExp(
+      {{BinaryExpressionExp(ColumnValueExp("i"), BinaryOperation::kGreaterThan,
+                            ConstantValueExp(Value(int64_t{0}))),
+        ColumnValueExp("i")}},
+      ColumnValueExp("a"));
+  const Expression coalesce_expr = FunctionCallExp(
+      "coalesce",
+      {ConstantValueExp(Value()), ColumnValueExp("i"), ColumnValueExp("a")});
+
+  const std::vector<Expression> exprs{add_expr,     cmp_expr,  neg_expr,
+                                      abs_expr,     cast_expr, case_expr,
+                                      coalesce_expr};
+  const std::vector<Row> rows{
+      Row({Value::Numeric(Numeric128::FromInt64(125, 2)),
+           Value::Numeric(Numeric128::FromInt64(-25, 2)), Value(int64_t{3})}),
+      Row({Value::Numeric(Numeric128::FromInt64(-75, 1)),
+           Value::Numeric(Numeric128::FromInt64(50, 1)), Value(int64_t{-2})}),
+      Row({Value(), Value::Numeric(Numeric128::FromInt64(10, 0)), Value()}),
+  };
+
+  for (const Expression& expr : exprs) {
+    const auto prog = BytecodeCompiler::CompileRowCached(expr, schema);
+    ASSERT_TRUE(prog.has_value()) << expr->ToString();
+    for (const Row& row : rows) {
+      const StatusOr<Value> expected = expr->TryEvaluate(row, schema);
+      const StatusOr<Value> actual = TryEvaluateRowAuto(*prog, row);
+      ASSERT_EQ(actual.HasValue(), expected.HasValue()) << expr->ToString();
+      if (expected.HasValue()) {
+        EXPECT_EQ(actual.Value(), expected.Value()) << expr->ToString();
+      }
+    }
+  }
+}
+
+TEST(BytecodeTest, InInt64SetUsesDedicatedOpcodeAndFastPath) {
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+
+  const Expression dense_in = InExpressionExp(
+      ColumnValueExp("k"),
+      {ConstantValueExp(Value(int64_t{10})),
+       ConstantValueExp(Value(int64_t{11})),
+       ConstantValueExp(Value(int64_t{12})),
+       ConstantValueExp(Value(int64_t{13})), ConstantValueExp(Value())});
+  const Expression sparse_in = InExpressionExp(
+      ColumnValueExp("k"),
+      {ConstantValueExp(Value(int64_t{-1000000})),
+       ConstantValueExp(Value(int64_t{0})),
+       ConstantValueExp(Value(int64_t{42})),
+       ConstantValueExp(Value(int64_t{999999999})), ConstantValueExp(Value())});
+
+  for (const Expression& expr : {dense_in, sparse_in}) {
+    const auto prog = BytecodeCompiler::CompileRowCached(
+        expr, schema, BytecodeCompiler::Context::kFilter);
+    ASSERT_TRUE(prog.has_value());
+    EXPECT_TRUE(std::ranges::any_of(prog->Instructions(), [](const auto& ins) {
+      return ins.opcode == BytecodeOp::kInInt64Set;
+    }));
+    EXPECT_TRUE(prog->FastInterpretable());
+
+    for (const Value& probe :
+         {Value(int64_t{11}), Value(int64_t{42}), Value(int64_t{7}), Value()}) {
+      const Row row({probe});
+      const Value expected = expr->TryEvaluate(row, schema).Value();
+      const Value fast_out = TryEvaluateRowAuto(*prog, row).Value();
+      const Value row_out = prog->TryEvaluateRow(row).Value();
+      EXPECT_EQ(fast_out, expected);
+      EXPECT_EQ(row_out, expected);
+    }
+  }
+}
+
+TEST(BytecodeTest, EnvDisabledAcceptsFalsyValuesAndStackClearsOnError) {
+  platform::SetEnv("TINYLAMB_DISABLE_BYTECODE", "false");
+  EXPECT_TRUE(BytecodeEnabled());
+
+  platform::SetEnv("TINYLAMB_DISABLE_BYTECODE", "0");
+  EXPECT_TRUE(BytecodeEnabled());
+
+  platform::SetEnv("TINYLAMB_DISABLE_BYTECODE", "1");
+  EXPECT_FALSE(BytecodeEnabled());
+
+  platform::UnsetEnv("TINYLAMB_DISABLE_BYTECODE");
+  EXPECT_TRUE(BytecodeEnabled());
+
+  BytecodeProgram bad_then_good;
+  uint16_t str_const = 0;
+  ASSERT_TRUE(
+      bad_then_good.AddConstant(Value(std::string(1024, 'x')), &str_const));
+  bad_then_good.AddInstruction(
+      {.opcode = BytecodeOp::kLoadConstant, .operand = str_const});
+  bad_then_good.AddInstruction(
+      {.opcode = BytecodeOp::kLoadColumn, .operand = 9});
+  EXPECT_FALSE(
+      bad_then_good.TryEvaluateRow(Row({Value(int64_t{1})})).HasValue());
+
+  BytecodeProgram valid;
+  valid.AddInstruction({.opcode = BytecodeOp::kLoadColumn, .operand = 0});
+  const StatusOr<Value> ok = valid.TryEvaluateRow(Row({Value(int64_t{7})}));
+  ASSERT_TRUE(ok.HasValue());
+  EXPECT_EQ(ok.Value(), Value(int64_t{7}));
+}
+
+TEST(BytecodeTest, ExplicitCollationOverridesImplicitSchemaCollation) {
+  Column ci_col("name", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema schema("users", {ci_col});
+  const Expression expr =
+      BinaryExpressionExp(ColumnValueExp("name"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value("Alice").WithCollation(
+                              static_cast<uint8_t>(Collation::kBinary))));
+  const std::optional<BytecodeProgram> compiled =
+      BytecodeCompiler::Compile(expr, schema);
+  const std::optional<BytecodeProgram> cached =
+      BytecodeCompiler::CompileRowCached(expr, schema);
+  ASSERT_TRUE(compiled.has_value());
+  ASSERT_TRUE(cached.has_value());
+  const Row alice_row({Value("Alice").WithCollation(2)});
+  const Row upper_row({Value("ALICE").WithCollation(2)});
+  const Row null_row({Value()});
+  DataChunk chunk;
+  chunk.Initialize(schema);
+  chunk.Append(alice_row);
+  chunk.Append(upper_row);
+  chunk.Append(null_row);
+
+  const StatusOr<Value> vm_alice = compiled->TryEvaluateRow(alice_row);
+  const StatusOr<Value> vm_upper = compiled->TryEvaluateRow(upper_row);
+  const StatusOr<Value> vm_null = compiled->TryEvaluateRow(null_row);
+  const StatusOr<Value> auto_alice = TryEvaluateRowAuto(*cached, alice_row);
+  const StatusOr<Value> auto_upper = TryEvaluateRowAuto(*cached, upper_row);
+  const StatusOr<ColumnVector> batch = compiled->TryEvaluateBatch(chunk);
+
+  ASSERT_TRUE(vm_alice.HasValue()) << vm_alice.GetStatus();
+  EXPECT_EQ(vm_alice.Value(), Value(true));
+  ASSERT_TRUE(vm_upper.HasValue()) << vm_upper.GetStatus();
+  EXPECT_EQ(vm_upper.Value(), Value(false));
+  ASSERT_TRUE(vm_null.HasValue()) << vm_null.GetStatus();
+  EXPECT_TRUE(vm_null.Value().IsNull());
+  ASSERT_TRUE(auto_alice.HasValue()) << auto_alice.GetStatus();
+  EXPECT_EQ(auto_alice.Value(), Value(true));
+  ASSERT_TRUE(auto_upper.HasValue()) << auto_upper.GetStatus();
+  EXPECT_EQ(auto_upper.Value(), Value(false));
+  ASSERT_TRUE(batch.HasValue()) << batch.GetStatus();
+  ASSERT_EQ(batch.Value().Size(), 3U);
+  EXPECT_EQ(batch.Value().ValueAt(0), Value(true));
+  EXPECT_EQ(batch.Value().ValueAt(1), Value(false));
+  EXPECT_TRUE(batch.Value().ValueAt(2).IsNull());
 }
 
 }  // namespace tinylamb

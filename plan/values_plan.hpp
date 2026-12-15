@@ -2,6 +2,7 @@
 #ifndef TINYLAMB_PLAN_VALUES_PLAN_HPP
 #define TINYLAMB_PLAN_VALUES_PLAN_HPP
 
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -14,15 +15,19 @@ namespace tinylamb {
 class ValuesPlan final : public PlanBase {
  public:
   ValuesPlan(Schema schema, std::vector<Row> rows);
+  ValuesPlan(Schema schema, std::shared_ptr<const std::vector<Row>> rows);
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kValues;
+  }
   Executor EmitExecutor(TransactionContext& context) const override;
   [[nodiscard]] const Table* ScanSource() const override { return nullptr; }
   [[nodiscard]] const TableStatistics& GetStats() const override {
     return stats_;
   }
   [[nodiscard]] const Schema& GetSchema() const override { return schema_; }
-  [[nodiscard]] size_t AccessRowCount() const override { return rows_.size(); }
-  [[nodiscard]] size_t EmitRowCount() const override { return rows_.size(); }
+  [[nodiscard]] size_t AccessRowCount() const override { return Rows().size(); }
+  [[nodiscard]] size_t EmitRowCount() const override { return Rows().size(); }
   [[nodiscard]] bool IsOrderedBy(
       const std::vector<Expression>& expressions,
       const std::vector<bool>& ascending) const override;
@@ -34,16 +39,23 @@ class ValuesPlan final : public PlanBase {
     // must not be claimed as satisfied.
     return expressions.empty() && ascending.empty() && nulls_first.empty();
   }
-  [[nodiscard]] const std::vector<Row>& Rows() const { return rows_; }
+  [[nodiscard]] const std::vector<Row>& Rows() const {
+    static const std::vector<Row> kEmpty;
+    return rows_ ? *rows_ : kEmpty;
+  }
+  [[nodiscard]] const std::shared_ptr<const std::vector<Row>>& SharedRows()
+      const {
+    return rows_;
+  }
   [[nodiscard]] bool EnforcesDistinct() const override {
-    return rows_.size() <= 1;
+    return Rows().size() <= 1;
   }
   void Dump(std::ostream& output, int indent) const override;
   [[nodiscard]] std::string ToString() const override;
 
  private:
   Schema schema_;
-  std::vector<Row> rows_;
+  std::shared_ptr<const std::vector<Row>> rows_;
   TableStatistics stats_;
 };
 
@@ -51,6 +63,9 @@ class DummyScanPlan final : public PlanBase {
  public:
   DummyScanPlan();
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kDummyScan;
+  }
   Executor EmitExecutor(TransactionContext& context) const override;
   [[nodiscard]] const Table* ScanSource() const override { return nullptr; }
   [[nodiscard]] const TableStatistics& GetStats() const override {

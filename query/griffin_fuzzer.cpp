@@ -20,14 +20,14 @@
 #include "common/platform/random.hpp"
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
+#include "common/value_type.hpp"
 #include "database/database.hpp"
-#include "executor/query_memory.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "expression/bytecode.hpp"
-#include "query/fuzz_scoped_db.hpp"
+#include "query/scoped_db_fuzzer_util.hpp"
 #include "query/sql_engine.hpp"
 #include "type/column.hpp"
 #include "type/row.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {

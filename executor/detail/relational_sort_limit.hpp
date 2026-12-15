@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -12,13 +13,15 @@
 #include <vector>
 
 #include "common/status_or.hpp"
-#include "executor/detail/columnar_table.hpp"
+#include "common/value_type.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "executor/detail/relation.hpp"
+#include "executor/detail/spill_file.hpp"
 #include "executor/detail/subquery_runtime.hpp"
-#include "executor/query_memory.hpp"
-#include "executor/spill_file.hpp"
 #include "expression/bytecode.hpp"
 #include "type/collation.hpp"
+#include "type/column.hpp"
+#include "type/schema.hpp"
 
 namespace tinylamb {
 class SelectStatement;
@@ -65,15 +68,6 @@ struct ColumnarTopNKey {
   }
 };
 
-using ColumnarTopNResult = std::optional<
-    std::pair<std::shared_ptr<relational_detail::ColumnarTable>, bool>>;
-
-StatusOr<ColumnarTopNResult> TryColumnarBoundedTopN(
-    const relational_detail::ColumnarTable& src_table, const Schema& src_schema,
-    const Schema& out_schema, std::span<const TopNOutputSlot> output_slots,
-    std::span<const ColumnarTopNKey> keys,
-    std::span<const SortKeyOrder> order_specs, size_t topn_capacity);
-
 struct KeyedRow {
   std::vector<Value> keys;
   Row row;
@@ -99,132 +93,26 @@ inline bool KeyedRowKeysEqual(const std::vector<SortKeyOrder>& order_specs,
 Row EncodeKeyedRunRow(KeyedRow&& keyed);
 StatusOr<KeyedRow> DecodeKeyedRunRow(Row&& encoded, size_t key_count);
 
+Status MergeKeyedSpillRunsImpl(
+    const std::vector<SortKeyOrder>& order_specs, std::vector<SpillFile>* runs,
+    std::optional<size_t> max_emit,
+    const std::function<StatusOr<bool>(KeyedRow&&)>& emit_entry);
+
 template <typename EmitEntryFn>
 Status MergeKeyedSpillRunsWithEntries(
     const std::vector<SortKeyOrder>& order_specs, std::vector<SpillFile>* runs,
     std::optional<size_t> max_emit, EmitEntryFn&& emit_entry) {
-  constexpr size_t kMergeFanIn = 32;
-  const size_t key_count = order_specs.size();
-  struct HeapItem {
-    KeyedRow entry;
-    size_t reader_idx{0};
-  };
-  const auto heap_greater = [&](const HeapItem& a, const HeapItem& b) {
-    return KeyedRowPrecedes(order_specs, b.entry, a.entry);
-  };
-
-  while (runs->size() > kMergeFanIn) {
-    std::vector<SpillFile> next_level;
-    next_level.reserve((runs->size() + kMergeFanIn - 1) / kMergeFanIn);
-    for (size_t start = 0; start < runs->size(); start += kMergeFanIn) {
-      const size_t end = std::min(runs->size(), start + kMergeFanIn);
-      SpillFile merged;
-      std::vector<SpillFile::RowReader> readers;
-      readers.reserve(end - start);
-      std::vector<HeapItem> heap;
-      heap.reserve(end - start);
-      for (size_t idx = start; idx < end; ++idx) {
-        ASSIGN_OR_RETURN(SpillFile::RowReader, reader,
-                         (*runs)[idx].OpenRowReader());
-        Row first;
-        bool has_row = false;
-        RETURN_IF_FAIL(reader.Next(&first, &has_row));
-        readers.push_back(std::move(reader));
-        if (has_row) {
-          ASSIGN_OR_RETURN(KeyedRow, decoded,
-                           DecodeKeyedRunRow(std::move(first), key_count));
-          heap.push_back(HeapItem{.entry = std::move(decoded),
-                                  .reader_idx = readers.size() - 1});
-        }
-      }
-      std::make_heap(heap.begin(), heap.end(), heap_greater);
-      size_t written = 0;
-      while (!heap.empty() && (!max_emit.has_value() || written < *max_emit)) {
-        std::pop_heap(heap.begin(), heap.end(), heap_greater);
-        HeapItem top = std::move(heap.back());
-        heap.pop_back();
-        const size_t ridx = top.reader_idx;
-        RETURN_IF_FAIL(merged.Append(EncodeKeyedRunRow(std::move(top.entry))));
-        ++written;
-        if (max_emit.has_value() && written >= *max_emit) {
-          break;
-        }
-        Row next_raw;
-        bool has_row = false;
-        RETURN_IF_FAIL(readers[ridx].Next(&next_raw, &has_row));
-        if (has_row) {
-          ASSIGN_OR_RETURN(KeyedRow, decoded,
-                           DecodeKeyedRunRow(std::move(next_raw), key_count));
-          heap.push_back(
-              HeapItem{.entry = std::move(decoded), .reader_idx = ridx});
-          std::push_heap(heap.begin(), heap.end(), heap_greater);
-        }
-      }
-      readers.clear();
-      for (size_t idx = start; idx < end; ++idx) {
-        (*runs)[idx] = SpillFile{};
-      }
-      RETURN_IF_FAIL(merged.FinishWriting());
-      next_level.push_back(std::move(merged));
-    }
-    *runs = std::move(next_level);
-  }
-  if (runs->empty()) {
-    return Status::kSuccess;
-  }
-
-  std::vector<SpillFile::RowReader> readers;
-  readers.reserve(runs->size());
-  std::vector<HeapItem> heap;
-  heap.reserve(runs->size());
-  for (size_t idx = 0; idx < runs->size(); ++idx) {
-    ASSIGN_OR_RETURN(SpillFile::RowReader, reader,
-                     (*runs)[idx].OpenRowReader());
-    Row first;
-    bool has_row = false;
-    RETURN_IF_FAIL(reader.Next(&first, &has_row));
-    readers.push_back(std::move(reader));
-    if (has_row) {
-      ASSIGN_OR_RETURN(KeyedRow, decoded,
-                       DecodeKeyedRunRow(std::move(first), key_count));
-      heap.push_back(HeapItem{.entry = std::move(decoded), .reader_idx = idx});
-    }
-  }
-  std::make_heap(heap.begin(), heap.end(), heap_greater);
-  size_t emitted = 0;
-  while (!heap.empty() && (!max_emit.has_value() || emitted < *max_emit)) {
-    std::pop_heap(heap.begin(), heap.end(), heap_greater);
-    HeapItem top = std::move(heap.back());
-    heap.pop_back();
-    const size_t ridx = top.reader_idx;
-    ASSIGN_OR_RETURN(bool, keep_going, (emit_entry(std::move(top.entry))));
-    if (!keep_going) {
-      break;
-    }
-    ++emitted;
-    if (max_emit.has_value() && emitted >= *max_emit) {
-      break;
-    }
-    Row next_raw;
-    bool has_row = false;
-    RETURN_IF_FAIL(readers[ridx].Next(&next_raw, &has_row));
-    if (has_row) {
-      ASSIGN_OR_RETURN(KeyedRow, decoded,
-                       DecodeKeyedRunRow(std::move(next_raw), key_count));
-      heap.push_back(HeapItem{.entry = std::move(decoded), .reader_idx = ridx});
-      std::push_heap(heap.begin(), heap.end(), heap_greater);
-    }
-  }
-  readers.clear();
-  runs->clear();
-  return Status::kSuccess;
+  return MergeKeyedSpillRunsImpl(order_specs, runs, max_emit,
+                                 [&](KeyedRow&& entry) -> StatusOr<bool> {
+                                   return emit_entry(std::move(entry));
+                                 });
 }
 
 template <typename EmitFn>
 Status MergeKeyedSpillRuns(const std::vector<SortKeyOrder>& order_specs,
                            std::vector<SpillFile>* runs,
                            std::optional<size_t> max_emit, EmitFn&& emit_row) {
-  return MergeKeyedSpillRunsWithEntries(
+  return MergeKeyedSpillRunsImpl(
       order_specs, runs, max_emit, [&](KeyedRow&& entry) -> StatusOr<bool> {
         RETURN_IF_FAIL(emit_row(std::move(entry.row)));
         return true;
@@ -233,128 +121,11 @@ Status MergeKeyedSpillRuns(const std::vector<SortKeyOrder>& order_specs,
 
 class ExternalKeyedSorter {
  public:
-  // Lean proof: lean/TinylambOpt/VectorizedJoinAndPruning.lean
-  //   (single_pass_argmax_eq_filterMaxRows)
   ExternalKeyedSorter(std::vector<SortKeyOrder> order_specs,
                       bool bounded_requested, size_t topn_capacity,
-                      bool top1_with_ties = false)
-      : order_specs_(std::move(order_specs)),
-        bounded_requested_(bounded_requested),
-        top1_with_ties_(top1_with_ties && !order_specs_.empty()),
-        topn_capacity_(topn_capacity) {
-    use_bounded_heap_ =
-        !top1_with_ties_ && bounded_requested && topn_capacity <= 1000000 &&
-        (topn_capacity <= 4096 ||
-         QueryMemoryBudget::Global().CanReserve(topn_capacity * 160));
-  }
+                      bool top1_with_ties = false);
 
-  Status Add(KeyedRow keyed) {
-    // DecodeKeyedRunRow places the sequence at values_[key_count], so a
-    // wider keys vector would silently shift it and corrupt the spill
-    // image; a narrower one makes the order_specs_ loop read out of bounds.
-    if (keyed.keys.size() != order_specs_.size()) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "keyed row key count does not match sort keys");
-    }
-    RETURN_IF_FAIL(ObserveSortKeys(order_specs_, keyed.keys));
-    keyed.sequence = next_sequence_++;
-    const size_t entry_bytes = EstimateKeyedRowBytes(keyed);
-    auto& budget = QueryMemoryBudget::Global();
-    if (top1_with_ties_) {
-      if (!sortable_.empty()) {
-        int cmp = 0;
-        for (size_t i = 0; i < order_specs_.size(); ++i) {
-          cmp =
-              order_specs_[i].Compare(keyed.keys[i], sortable_.front().keys[i]);
-          if (cmp != 0) {
-            break;
-          }
-        }
-        if (cmp > 0) {
-          return Status::kSuccess;
-        }
-        if (cmp < 0) {
-          charge_.Release(buffered_bytes_);
-          buffered_bytes_ = 0;
-          sortable_.clear();
-        }
-      }
-      if (!budget.Unlimited() && !sortable_.empty() &&
-          !budget.CanReserve(entry_bytes)) {
-        // Fall back to the ordinary external merge. WITH TIES is never a
-        // bounded request (bounded_requested_ is false for LIMIT ... WITH
-        // TIES), so neither EmitSorted's limit nor FlushRun's emit_limit can
-        // truncate the peer group here; every tie survives the spill.
-        top1_with_ties_ = false;
-        RETURN_IF_FAIL(FlushRun());
-      } else {
-        charge_.Add(entry_bytes);
-        buffered_bytes_ += entry_bytes;
-        sortable_.push_back(std::move(keyed));
-        return Status::kSuccess;
-      }
-    }
-    if (use_bounded_heap_) {
-      const auto precedes = [&](const KeyedRow& a, const KeyedRow& b) {
-        return KeyedRowPrecedes(order_specs_, a, b);
-      };
-      if (sortable_.size() < topn_capacity_) {
-        if (!budget.Unlimited() && !sortable_.empty() &&
-            !budget.CanReserve(entry_bytes)) {
-          use_bounded_heap_ = false;
-          RETURN_IF_FAIL(FlushRun());
-        } else {
-          charge_.Add(entry_bytes);
-          buffered_bytes_ += entry_bytes;
-          sortable_.push_back(std::move(keyed));
-          std::push_heap(sortable_.begin(), sortable_.end(), precedes);
-          return Status::kSuccess;
-        }
-      } else if (topn_capacity_ != 0 && precedes(keyed, sortable_.front())) {
-        const size_t old_bytes = EstimateKeyedRowBytes(sortable_.front());
-        if (entry_bytes > old_bytes) {
-          const size_t delta = entry_bytes - old_bytes;
-          if (!budget.Unlimited() && !budget.CanReserve(delta)) {
-            use_bounded_heap_ = false;
-            RETURN_IF_FAIL(FlushRun());
-          } else {
-            charge_.Add(delta);
-            buffered_bytes_ += delta;
-            std::pop_heap(sortable_.begin(), sortable_.end(), precedes);
-            sortable_.back() = std::move(keyed);
-            std::push_heap(sortable_.begin(), sortable_.end(), precedes);
-            return Status::kSuccess;
-          }
-        } else {
-          const size_t diff = old_bytes - entry_bytes;
-          charge_.Release(diff);
-          buffered_bytes_ -= std::min(buffered_bytes_, diff);
-          std::pop_heap(sortable_.begin(), sortable_.end(), precedes);
-          sortable_.back() = std::move(keyed);
-          std::push_heap(sortable_.begin(), sortable_.end(), precedes);
-          return Status::kSuccess;
-        }
-      } else {
-        return Status::kSuccess;
-      }
-    }
-
-    if (!budget.Unlimited() && !sortable_.empty()) {
-      const size_t run_cap = std::max<size_t>(
-          64ULL << 10, std::min<size_t>(128ULL << 20, budget.Limit() / 8));
-      const size_t min_flush = std::max<size_t>(
-          16ULL << 10, std::min<size_t>(1ULL << 20, run_cap / 4));
-      if (buffered_bytes_ >= run_cap ||
-          (buffered_bytes_ >= min_flush &&
-           !budget.CanReserve(entry_bytes + (buffered_bytes_ / 4)))) {
-        RETURN_IF_FAIL(FlushRun());
-      }
-    }
-    charge_.Add(entry_bytes);
-    buffered_bytes_ += entry_bytes;
-    sortable_.push_back(std::move(keyed));
-    return Status::kSuccess;
-  }
+  Status Add(KeyedRow keyed);
 
   [[nodiscard]] bool Empty() const {
     return sortable_.empty() && sorted_runs_.empty();
@@ -368,37 +139,25 @@ class ExternalKeyedSorter {
 
   template <typename EmitFn>
   Status EmitSorted(EmitFn&& emit_row) {
-    const auto precedes = [&](const KeyedRow& a, const KeyedRow& b) {
-      return KeyedRowPrecedes(order_specs_, a, b);
-    };
-    const std::optional<size_t> limit =
-        bounded_requested_ ? std::optional<size_t>(topn_capacity_)
-                           : std::nullopt;
     if (sorted_runs_.empty()) {
-      if (!top1_with_ties_) {
-        if (use_bounded_heap_) {
-          std::ranges::sort(sortable_, precedes);
-        } else {
-          std::ranges::stable_sort(sortable_, precedes);
-        }
-      }
-      const size_t count = limit.has_value()
-                               ? std::min(sortable_.size(), *limit)
+      SortInMemory();
+      const size_t count = bounded_requested_
+                               ? std::min(sortable_.size(), topn_capacity_)
                                : sortable_.size();
       for (size_t i = 0; i < count; ++i) {
         std::vector<Value>().swap(sortable_[i].keys);
         RETURN_IF_FAIL(emit_row(std::move(sortable_[i].row)));
       }
-      std::vector<KeyedRow>().swap(sortable_);
-      buffered_bytes_ = 0;
-      charge_.ReleaseAll();
+      ClearInMemory();
       return Status::kSuccess;
     }
-
     if (!sortable_.empty()) {
       RETURN_IF_FAIL(FlushRun());
     }
-    return MergeKeyedSpillRuns(order_specs_, &sorted_runs_, limit,
+    return MergeKeyedSpillRuns(order_specs_, &sorted_runs_,
+                               bounded_requested_
+                                   ? std::optional<size_t>(topn_capacity_)
+                                   : std::nullopt,
                                std::forward<EmitFn>(emit_row));
   }
 
@@ -406,89 +165,21 @@ class ExternalKeyedSorter {
   Status EmitSortedWithTies(size_t offset, size_t limit, bool has_limit,
                             EmitFn&& emit_row) {
     if (has_limit && limit == 0) {
-      std::vector<KeyedRow>().swap(sortable_);
+      ClearInMemory();
       sorted_runs_.clear();
-      buffered_bytes_ = 0;
-      charge_.ReleaseAll();
       return Status::kSuccess;
     }
-    const size_t end =
-        has_limit ? (offset <= std::numeric_limits<size_t>::max() - limit
-                         ? offset + limit
-                         : std::numeric_limits<size_t>::max())
-                  : std::numeric_limits<size_t>::max();
-    size_t seen = 0;
-    std::vector<Value> boundary_keys;
-    bool has_boundary = false;
-    auto accept = [&](KeyedRow&& entry) -> StatusOr<bool> {
-      const size_t idx = seen++;
-      if (idx < offset) {
-        return true;
-      }
-      if (has_limit && idx >= end) {
-        if (!has_boundary ||
-            !KeyedRowKeysEqual(order_specs_, boundary_keys, entry.keys)) {
-          return false;
-        }
-      } else if (has_limit && idx == end - 1) {
-        boundary_keys = std::move(entry.keys);
-        has_boundary = true;
-      }
-      RETURN_IF_FAIL(emit_row(std::move(entry.row)));
-      return true;
-    };
-    const auto precedes = [&](const KeyedRow& a, const KeyedRow& b) {
-      return KeyedRowPrecedes(order_specs_, a, b);
-    };
-    if (sorted_runs_.empty()) {
-      if (!top1_with_ties_) {
-        if (use_bounded_heap_) {
-          std::ranges::sort(sortable_, precedes);
-        } else {
-          std::ranges::stable_sort(sortable_, precedes);
-        }
-      }
-      for (KeyedRow& entry : sortable_) {
-        ASSIGN_OR_RETURN(bool, keep_going, (accept(std::move(entry))));
-        if (!keep_going) {
-          break;
-        }
-      }
-      std::vector<KeyedRow>().swap(sortable_);
-      buffered_bytes_ = 0;
-      charge_.ReleaseAll();
-      return Status::kSuccess;
-    }
-    if (!sortable_.empty()) {
-      RETURN_IF_FAIL(FlushRun());
-    }
-    return MergeKeyedSpillRunsWithEntries(order_specs_, &sorted_runs_,
-                                          std::nullopt, accept);
+    return EmitSortedWithTiesImpl(
+        offset, limit, has_limit,
+        [&](Row&& r) -> Status { return emit_row(std::move(r)); });
   }
 
  private:
-  Status FlushRun() {
-    if (sortable_.empty()) {
-      return Status::kSuccess;
-    }
-    const auto precedes = [&](const KeyedRow& a, const KeyedRow& b) {
-      return KeyedRowPrecedes(order_specs_, a, b);
-    };
-    std::ranges::stable_sort(sortable_, precedes);
-    SpillFile run;
-    const size_t emit_limit = bounded_requested_
-                                  ? std::min(sortable_.size(), topn_capacity_)
-                                  : sortable_.size();
-    for (size_t i = 0; i < emit_limit; ++i) {
-      RETURN_IF_FAIL(run.Append(EncodeKeyedRunRow(std::move(sortable_[i]))));
-    }
-    RETURN_IF_FAIL(run.FinishWriting());
-    sorted_runs_.push_back(std::move(run));
-    std::vector<KeyedRow>().swap(sortable_);
-    buffered_bytes_ = 0;
-    charge_.ReleaseAll();
-    return Status::kSuccess;
-  }
+  void SortInMemory();
+  void ClearInMemory();
+  Status FlushRun();
+  Status EmitSortedWithTiesImpl(size_t offset, size_t limit, bool has_limit,
+                                const std::function<Status(Row&&)>& emit_row);
 
   std::vector<SortKeyOrder> order_specs_;
   bool bounded_requested_{false};
@@ -514,10 +205,6 @@ StatusOr<Relation> DistinctOf(Relation input,
                               const Scope* outer = nullptr,
                               const CteMap* ctes = nullptr);
 
-// Folds `SELECT DISTINCT ON (...) ... ORDER BY ...` into one pass of O(N)
-// winner tracking + sorting only the K group winners by `(order_keys,
-// row_idx)`. The Top1 name refers to one winner per key; this does not impose
-// a global LIMIT 1 and returns every group's winner.
 StatusOr<bool> TryDistinctOnOrderedWinners(TransactionContext& context,
                                            const SelectStatement& statement,
                                            Relation* output, const Scope* outer,

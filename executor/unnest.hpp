@@ -19,10 +19,6 @@ class TransactionContext;
 
 class UnnestExecutor final : public ExecutorBase {
  public:
-  // `output_schema` (optional) is the plan-level schema for the unnest
-  // section; per-row array shapes can disagree with it (a NULL element in one
-  // array decodes through the scalar path while another row flattens struct
-  // members), so emitted rows are re-projected onto the plan layout by name.
   UnnestExecutor(TransactionContext& ctx, Schema child_schema, Executor child,
                  Expression unnest_expr, std::string alias,
                  std::string offset_alias, bool left_outer = false,
@@ -47,13 +43,8 @@ class UnnestExecutor final : public ExecutorBase {
   Expression unnest_expr_;
   std::string alias_;
   std::string offset_alias_;
-  // LEFT OUTER UNNEST: when the array is empty (or NULL) the driving
-  // row still emits once with NULL-extended unnest columns instead of
-  // disappearing.  INNER (the default) drops the row entirely. There is no
-  // FULL OUTER UNNEST mode: UNNEST emits the array's elements, not a second
-  // independent relation whose unmatched rows could be preserved, so the
-  // planner must not produce one -- this executor only has the left_outer_
-  // flag below and would silently treat any other mode as INNER.
+  // LEFT OUTER UNNEST emits one NULL-extended row for empty/NULL arrays;
+  // INNER drops them. FULL OUTER UNNEST is not supported.
   bool left_outer_{false};
   Schema output_schema_;
 

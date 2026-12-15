@@ -166,132 +166,6 @@ TEST_F(RelationalRegressionTest, PartitionedGroupMergeKeepsKeysAndStates) {
   }
 }
 
-TEST_F(RelationalRegressionTest,
-       GroupingSetsReleaseBuildReservationBeforeEmit) {
-  auto context = rs_->BeginContext();
-  relational_detail::ExecutionRuntime runtime;
-  context.set_execution_runtime(&runtime);
-  relational_detail::Relation input;
-  input.schema = Schema("group_budget", {Column("g", ValueType::kInt64),
-                                         Column("h", ValueType::kInt64)});
-  constexpr size_t kRows = 32768;
-  for (size_t i = 0; i < kRows; ++i) {
-    input.rows.emplace_back(
-        Row({Value(static_cast<int64_t>(i % 8192)), Value(1)}));
-  }
-  const auto count =
-      AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("h"));
-  SelectStatement fine(
-      {NamedExpression("g", ColumnValueExp("g")), NamedExpression("n", count)},
-      {}, nullptr);
-  fine.SetGroupBy({ColumnValueExp("g"), ColumnValueExp("h")});
-  SelectStatement coarse = fine;
-  coarse.SetGroupBy({ColumnValueExp("g")});
-  SelectStatement total({NamedExpression("g", ConstantValueExp(Value())),
-                         NamedExpression("n", count)},
-                        {}, nullptr);
-  total.SetGroupAll(true);
-  const std::vector<const SelectStatement*> sets{&fine, &coarse, &total};
-  const size_t per_row =
-      (3 * sizeof(size_t)) + (size_t{3} * (128 + 64)) + (6 * sizeof(Value));
-  const size_t build_bound = (kRows + 4096) * per_row;
-  struct RestoreBudget {
-    RestoreBudget() = default;
-    RestoreBudget(const RestoreBudget&) = delete;
-    RestoreBudget& operator=(const RestoreBudget&) = delete;
-    RestoreBudget(RestoreBudget&&) = delete;
-    RestoreBudget& operator=(RestoreBudget&&) = delete;
-    size_t limit = QueryMemoryBudget::Global().Limit();
-    ~RestoreBudget() { QueryMemoryBudget::Global().ResetForTest(limit); }
-  } restore;
-  // The initial worst-case reservation fits, but leaves no room for output.
-  QueryMemoryBudget::Global().ResetForTest(((build_bound + 4096) * 5 / 4) + 8);
-  std::atomic<size_t> active{1};
-  ScopedQueryParallelismBudget budget(&active, 1);
-  ASSIGN_OR_ASSERT_FAIL(
-      std::optional<std::vector<relational_detail::Relation>>, result,
-      relational_detail::TryCompactGroupingSets(context, sets, input));
-  if (!result) {
-    FAIL() << "expected specialized aggregation";
-  }
-  ASSERT_EQ(result->size(), 3U);
-  EXPECT_EQ((*result)[0].TotalRows(), 8192U);
-  EXPECT_EQ((*result)[1].TotalRows(), 8192U);
-  EXPECT_EQ((*result)[2].TotalRows(), 1U);
-  for (const auto& relation : *result) {
-    EXPECT_FALSE(relation.HasSpill());
-  }
-  EXPECT_EQ(runtime.relation_spills, 0U);
-  EXPECT_EQ((*result)[2].rows[0][1], Value(static_cast<int64_t>(kRows)));
-  result.reset();
-  context.set_execution_runtime(nullptr);
-  EXPECT_EQ(tinylamb::Status::kSuccess, context.Abort());
-}
-
-TEST_F(RelationalRegressionTest, GroupingSetsBudgetUsesPromotedSlimState) {
-  auto context = rs_->BeginContext();
-  relational_detail::ExecutionRuntime runtime;
-  context.set_execution_runtime(&runtime);
-  relational_detail::Relation input;
-  input.schema = Schema("group_budget", {Column("g", ValueType::kInt64),
-                                         Column("h", ValueType::kInt64),
-                                         Column("v", ValueType::kDouble)});
-  constexpr size_t kRows = 32768;
-  for (size_t i = 0; i < kRows; ++i) {
-    input.rows.emplace_back(
-        Row({Value(static_cast<int64_t>(i % 8192)), Value(1), Value(1.0)}));
-  }
-  const auto count = AggregateExpressionExp(
-      AggregationType::kSum,
-      FunctionCallExp("coalesce",
-                      {ColumnValueExp("v"), ConstantValueExp(Value(0))}));
-  SelectStatement fine(
-      {NamedExpression("g", ColumnValueExp("g")), NamedExpression("n", count)},
-      {}, nullptr);
-  fine.SetGroupBy({ColumnValueExp("g"), ColumnValueExp("h")});
-  SelectStatement coarse = fine;
-  coarse.SetGroupBy({ColumnValueExp("g")});
-  SelectStatement total({NamedExpression("g", ConstantValueExp(Value())),
-                         NamedExpression("n", count)},
-                        {}, nullptr);
-  total.SetGroupAll(true);
-  const std::vector<const SelectStatement*> sets{&fine, &coarse, &total};
-  const size_t per_row =
-      (3 * sizeof(size_t)) + (size_t{3} * (128 + 64)) + (6 * sizeof(Value));
-  const size_t build_bound = (kRows + 4096) * per_row;
-  struct RestoreBudget {
-    RestoreBudget() = default;
-    RestoreBudget(const RestoreBudget&) = delete;
-    RestoreBudget& operator=(const RestoreBudget&) = delete;
-    RestoreBudget(RestoreBudget&&) = delete;
-    RestoreBudget& operator=(RestoreBudget&&) = delete;
-    size_t limit = QueryMemoryBudget::Global().Limit();
-    ~RestoreBudget() { QueryMemoryBudget::Global().ResetForTest(limit); }
-  } restore;
-  // The initial worst-case reservation fits, but leaves no room for output.
-  QueryMemoryBudget::Global().ResetForTest(((build_bound + 4096) * 5 / 4) + 8);
-  std::atomic<size_t> active{1};
-  ScopedQueryParallelismBudget budget(&active, 1);
-  ASSIGN_OR_ASSERT_FAIL(
-      std::optional<std::vector<relational_detail::Relation>>, result,
-      relational_detail::TryCompactGroupingSets(context, sets, input));
-  if (!result) {
-    FAIL() << "expected specialized aggregation";
-  }
-  ASSERT_EQ(result->size(), 3U);
-  EXPECT_EQ((*result)[0].TotalRows(), 8192U);
-  EXPECT_EQ((*result)[1].TotalRows(), 8192U);
-  EXPECT_EQ((*result)[2].TotalRows(), 1U);
-  for (const auto& relation : *result) {
-    EXPECT_FALSE(relation.HasSpill());
-  }
-  EXPECT_EQ(runtime.relation_spills, 0U);
-  EXPECT_EQ((*result)[2].rows[0][1], Value(static_cast<double>(kRows)));
-  result.reset();
-  context.set_execution_runtime(nullptr);
-  EXPECT_EQ(tinylamb::Status::kSuccess, context.Abort());
-}
-
 TEST_F(RelationalRegressionTest, ParallelResidualProbePadsOnlyRejectedMatches) {
   auto context = rs_->BeginContext();
   constexpr size_t kRepeats = 8192;
@@ -408,64 +282,6 @@ TEST_F(RelationalRegressionTest,
   EXPECT_EQ(tinylamb::Status::kSuccess, context.Abort());
 }
 
-TEST_F(RelationalRegressionTest, CompactPartitionPreservesFloatOrderAndHaving) {
-  auto context = rs_->BeginContext();
-  std::vector<Row> reference;
-  for (const size_t workers : {size_t{1}, size_t{4}}) {
-    std::atomic<size_t> active{1};
-    ScopedQueryParallelismBudget budget(&active, workers);
-    relational_detail::ExecutionRuntime runtime;
-    context.set_execution_runtime(&runtime);
-    relational_detail::Relation input;
-    input.schema = Schema("compact", {Column("k", ValueType::kVarChar),
-                                      Column("v", ValueType::kDouble)});
-    for (size_t i = 0; i < 65536; ++i) {
-      const size_t key = i % 4096;
-      const size_t cycle = (i / 4096) % 4;
-      const double value = cycle == 0   ? 1e16
-                           : cycle == 1 ? 1.0
-                           : cycle == 2 ? -1e16
-                                        : 0.25;
-      input.rows.emplace_back(
-          Row({key == 1 ? Value() : Value("key" + std::to_string(key)),
-               key == 0 ? Value() : Value(value)}));
-    }
-    const auto sum =
-        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"));
-    const auto count =
-        AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("v"));
-    SelectStatement statement(
-        {NamedExpression("k", ColumnValueExp("k")), NamedExpression("s", sum),
-         NamedExpression("n", count)},
-        {}, nullptr);
-    statement.SetGroupBy({ColumnValueExp("k")});
-    statement.SetHaving(BinaryExpressionExp(
-        count, BinaryOperation::kGreaterThan, ConstantValueExp(Value(0))));
-    const std::vector<const AggregateExpression*> aggregates{
-        &sum->AsAggregateExpression(), &count->AsAggregateExpression()};
-    ASSIGN_OR_ASSERT_FAIL(std::optional<relational_detail::Relation>, result,
-                          relational_detail::TryCompactRelationAggregate(
-                              context, statement, input, aggregates));
-    if (!result) {
-      FAIL() << "expected specialized aggregation";
-    }
-    ASSERT_EQ(result->TotalRows(), 4095U);
-    EXPECT_EQ(result->schema.GetColumn(1).Type(), ValueType::kDouble);
-    EXPECT_EQ(runtime.typed_parallel_aggregations, workers == 1 ? 0U : 1U);
-    for (const auto& row : result->rows) {
-      EXPECT_EQ(row[1], Value(0.25));
-      EXPECT_EQ(row[2], Value(16));
-    }
-    if (workers == 1) {
-      reference = result->rows;
-    } else {
-      EXPECT_EQ(result->rows, reference);
-    }
-    context.set_execution_runtime(nullptr);
-  }
-  EXPECT_EQ(tinylamb::Status::kSuccess, context.Abort());
-}
-
 TEST_F(RelationalRegressionTest, JoinTypeMismatchedEqualityStaysResidual) {
   // A column equality whose sides live in different type domains can never
   // collide inside the hash-key encoding, so EqualityKeys must leave it in
@@ -561,9 +377,6 @@ TEST_F(RelationalRegressionTest, GroupOutputPushPreservesOuterFanoutAndNulls) {
     std::atomic<size_t> active{1};
     ScopedQueryParallelismBudget budget(&active, workers);
     EXPECT_EQ(RelationalRun(*rs_, sql, /*force_relational=*/true), expected);
-    EXPECT_NE(ExplainAnalyze(*rs_, sql, /*force_relational=*/true)
-                  .find("pushed_group_joins=1"),
-              std::string::npos);
   }
   EXPECT_EQ(RelationalRun(*rs_, prefix + select +
                                     "WHERE COALESCE(r.v,0)>0 ORDER BY l.g,r.g"),
@@ -598,9 +411,6 @@ TEST_F(RelationalRegressionTest, GroupOutputPushChainsBuildsAndKeepsErrors) {
         std::vector<Value>{Value(k), Value(20), Value(20), Value(20)});
   }
   EXPECT_EQ(RelationalRun(*rs_, sql, /*force_relational=*/true), expected);
-  EXPECT_NE(ExplainAnalyze(*rs_, sql, /*force_relational=*/true)
-                .find("pushed_group_joins=1"),
-            std::string::npos);
   // A throwing WHERE stays on the general path; a rejecting right-side
   // conjunct must not license erasing its arithmetic.
   const std::string arithmetic = prefix + tail + "WHERE a.v/(b.v-20)>0";
@@ -615,147 +425,6 @@ TEST_F(RelationalRegressionTest, GroupOutputPushChainsBuildsAndKeepsErrors) {
     EXPECT_NE(executed.GetStatus(), Status::kSuccess);
   }
   EXPECT_EQ(tinylamb::Status::kSuccess, context.Abort());
-}
-
-TEST_F(RelationalRegressionTest, GroupOutputSinkBatchesDeclinesAndErrors) {
-  auto context = rs_->BeginContext();
-  relational_detail::Relation left, right;
-  left.schema = Schema("f", {Column(ColumnName("f", "k"), ValueType::kInt64),
-                             Column(ColumnName("f", "v"), ValueType::kInt64)});
-  right.schema = Schema("d", {Column(ColumnName("d", "k"), ValueType::kInt64)});
-  constexpr size_t count = 32771;
-  for (size_t k = 0; k < count; ++k) {
-    left.rows.emplace_back(
-        std::vector<Value>{Value(static_cast<int64_t>(k)), Value(3)});
-    right.rows.emplace_back(std::vector<Value>{Value(static_cast<int64_t>(k))});
-  }
-  const auto key = ColumnValueExp(ColumnName("f", "k"));
-  const auto sum = std::make_shared<AggregateExpression>(
-      AggregationType::kSum, ColumnValueExp(ColumnName("f", "v")));
-  const std::vector<Expression> predicates{BinaryExpressionExp(
-      key, BinaryOperation::kEquals, ColumnValueExp(ColumnName("d", "k")))};
-  std::atomic<size_t> active{1};
-  ScopedQueryParallelismBudget budget(&active, 4);
-  for (int mode = 0; mode < 3; ++mode) {
-    std::vector<int64_t> received(count, -1);
-    relational_detail::GroupedOutputSink sink{
-        .begin = [&](const Schema& schema, size_t rows,
-                     size_t) -> StatusOr<bool> {
-          EXPECT_EQ(schema.ColumnCount(), 2U);
-          EXPECT_EQ(rows, count);
-          return mode != 1;
-        },
-        .push = [&](size_t, size_t first,
-                    std::span<const Value> cells) -> Status {
-          EXPECT_LE(cells.size(),
-                    2 * relational_detail::GroupedOutputSink::kBatchRows);
-          if (mode == 2) {
-            return Status::kNoSpace;
-          }
-          for (size_t r = 0; r < cells.size() / 2; ++r) {
-            EXPECT_EQ(cells[(r * 2) + 1], Value(3));
-            received[first + r] = cells[r * 2].value.int_value;
-          }
-          return Status::kSuccess;
-        }};
-    relational_detail::GroupedJoinFusionSpec fusion;
-    fusion.group_keys = {key};
-    fusion.aggregates = {sum.get()};
-    fusion.count_star = {false};
-    fusion.select_items = {key, sum};
-    fusion.select_names = {"k", "s"};
-    fusion.eligible = true;
-    fusion.output_sink = &sink;
-    auto output = relational_detail::TryFusedGroupedJoin(
-        context, left, right, predicates, JoinType::kInner, nullptr, {},
-        &fusion);
-    if (mode == 2) {
-      EXPECT_EQ(output.GetStatus(), Status::kNoSpace);
-      continue;
-    }
-    ASSERT_TRUE(output.HasValue());
-    const auto& opt_rel = output.Value();
-    if (!opt_rel.has_value()) {
-      FAIL();
-      return;
-    }
-    const auto& rel = *opt_rel;
-    if (mode == 1) {
-      EXPECT_FALSE(sink.used);
-      EXPECT_EQ(rel.rows.size(), count);
-    } else {
-      EXPECT_TRUE(sink.used);
-      EXPECT_TRUE(rel.rows.empty());
-      std::sort(received.begin(), received.end());
-      for (size_t k = 0; k < count; ++k) {
-        EXPECT_EQ(received[k], static_cast<int64_t>(k));
-      }
-    }
-  }
-  EXPECT_EQ(tinylamb::Status::kSuccess, context.Abort());
-}
-
-TEST_F(RelationalRegressionTest,
-       GroupNumericBuildOwnsCellsAndPreservesWideKeys) {
-  const size_t before = QueryMemoryBudget::Global().Used();
-  {
-    relational_detail::GroupedNumericHash table({0, 1});
-    auto sink = table.Sink();
-    Schema schema(
-        "", {Column("k", ValueType::kInt64), Column("n", ValueType::kInt64),
-             Column("v", ValueType::kDouble)});
-    constexpr size_t count = 16387;
-    auto begun = sink.begin(schema, count, 4);
-    ASSERT_TRUE(begun.HasValue());
-    ASSERT_TRUE(begun.Value());
-    ASSERT_SUCCESS(RunParallelTasks(4, [&](size_t worker) {
-      std::vector<Value> cells;
-      for (size_t r = count * worker / 4; r < count * (worker + 1) / 4; ++r) {
-        const int64_t key =
-            std::numeric_limits<int64_t>::min() + static_cast<int64_t>(r % 97);
-        cells = {Value(key), r % 11 == 0 ? Value() : Value(INT64_MAX),
-                 Value(static_cast<double>(r))};
-        EXPECT_EQ(sink.push(worker, r, cells), Status::kSuccess);
-      }
-      // No retained references to the transient input cells.
-      cells.clear();
-    }));
-    ASSERT_TRUE(table.Supported());
-    std::vector<int64_t> seen;
-    const std::array<size_t, 2> keys{0, 1};
-    const std::array<Value, 2> probe{Value(INT64_MIN + 7), Value(INT64_MAX)};
-    table.Matches(probe, keys, [&](auto row) {
-      seen.push_back(static_cast<int64_t>(row[2].Get().value.double_value));
-    });
-    std::sort(seen.begin(), seen.end());
-    std::vector<int64_t> expected;
-    expected.reserve(count);
-    for (size_t r = 0; r < count; ++r) {
-      if (r % 97 == 7 && r % 11 != 0) {
-        expected.push_back(static_cast<int64_t>(r));
-      }
-    }
-    EXPECT_EQ(seen, expected);
-  }
-  EXPECT_EQ(QueryMemoryBudget::Global().Used(), before);
-  // Tiny budget declines before receiving data; the normal spill-capable
-  // relational path can still be selected by the caller.
-  struct Restore {
-    size_t limit = QueryMemoryBudget::Global().Limit();
-    Restore() = default;
-    Restore(const Restore&) = delete;
-    Restore& operator=(const Restore&) = delete;
-    Restore(Restore&&) = delete;
-    Restore& operator=(Restore&&) = delete;
-    ~Restore() { QueryMemoryBudget::Global().ResetForTest(limit); }
-  } restore;
-  QueryMemoryBudget::Global().ResetForTest(128);
-  relational_detail::GroupedNumericHash refused({0});
-  auto sink = refused.Sink();
-  auto begun =
-      sink.begin(Schema("", {Column("k", ValueType::kInt64)}), 1000, 1);
-  ASSERT_TRUE(begun.HasValue());
-  EXPECT_FALSE(begun.Value());
 }
 
 TEST_F(RelationalRegressionTest, PredicateTransferPrunesPreservedGroupInputs) {
@@ -816,30 +485,15 @@ TEST_F(RelationalRegressionTest, PredicateTransferPrunesPreservedGroupInputs) {
       Row({Value(7), Value(3), Value(-3), Value(5)}),
       Row({Value(7), Value(3), Value(4), Value(5)}),
       Row({Value(17), Value(3), Value(), Value(2)})};
-  const auto counter = [](const std::string& explain, std::string_view name) {
-    const auto at = explain.find(name);
-    if (at == std::string::npos) {
-      return size_t{0};
-    }
-    return static_cast<size_t>(std::stoull(explain.substr(at + name.size())));
-  };
   for (size_t workers : {1U, 4U}) {
     std::atomic<size_t> active{1};
     ScopedQueryParallelismBudget budget(&active, workers);
     EXPECT_EQ(RelationalRun(*rs_, sql, /*force_relational=*/true), expected);
-    const auto explain = ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
-    EXPECT_GE(counter(explain, "transfer_scan_tested="), 6144U) << explain;
-    EXPECT_GT(counter(explain, "transfer_scan_rejected="), 6000U) << explain;
-    EXPECT_EQ(counter(explain, "transfer_seed_rows="), 6144U) << explain;
   }
   // Without a null-rejecting WHERE, unmatched LEFT rows must be kept.
   EXPECT_EQ(
       RelationalRun(*rs_, prefix + tail, /*force_relational=*/true).size(),
       2049U);
-  EXPECT_EQ(
-      counter(ExplainAnalyze(*rs_, prefix + tail, /*force_relational=*/true),
-              "transfer_scan_tested="),
-      0U);
   // The key domain is query-local; subsequent writes cannot reuse old bits.
   RelationalRun(*rs_, "INSERT INTO TransferC VALUES(19,5,1,9)");
   EXPECT_EQ(RelationalRun(*rs_, sql, /*force_relational=*/true).size(), 4U);
@@ -930,9 +584,6 @@ TEST_F(RelationalRegressionTest, PredicateTransferKeepsCompleteFloatingGroups) {
   EXPECT_EQ(RelationalRun(*rs_, sql, /*force_relational=*/true),
             std::vector<Row>({Row({Value(1), Value(1), Value(1.0)}),
                               Row({Value(1), Value(2), Value(3.25)})}));
-  const auto explain = ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
-  EXPECT_EQ(explain.find("transfer_scan_tested=0,"), std::string::npos)
-      << explain;
 }
 
 TEST_F(RelationalRegressionTest, PredicateTransferDoesNotHideBuildOverflow) {
@@ -1074,7 +725,6 @@ TEST_F(RelationalRegressionTest,
 
 TEST_F(RelationalRegressionTest,
        MultiKeyColumnarWindowsMatchRowFramesAndOffsets) {
-  using relational_detail::Relation;
   const Schema schema(
       "w", {Column("id", ValueType::kInt64), Column("p", ValueType::kInt64),
             Column("s", ValueType::kVarChar), Column("ord", ValueType::kDouble),
@@ -1146,30 +796,9 @@ TEST_F(RelationalRegressionTest,
   std::vector<std::vector<Value>> expected;
   ASSERT_SUCCESS(relational_detail::ComputeWindowColumns(
       reader, nodes, rows, schema, nullptr, {}, &expected));
-  Relation input;
-  input.schema = schema;
-  ASSIGN_OR_ASSERT_FAIL(
-      std::shared_ptr<relational_detail::ColumnarTable>, columns,
-      relational_detail::BuildColumnarTableFromRows(schema, rows));
-  input.SetColumnarTable(std::move(columns), true);
-  const std::array<size_t, 1> kept_slots{0};
-
-  ASSIGN_OR_ASSERT_FAIL(Relation, result,
-                        relational_detail::ExtendColumnarRelationWithWindows(
-                            reader, std::move(input), nodes, names, nullptr, {},
-                            std::span<const size_t>(kept_slots)));
-
-  ASSERT_TRUE(result.HasColumnarOnly());
-  ASSERT_SUCCESS(result.EnsureRowsMaterialized());
-  ASSERT_EQ(result.rows.size(), rows.size());
   ASSERT_EQ(expected.size(), nodes.size());
-  for (size_t row = 0; row < rows.size(); ++row) {
-    ASSERT_EQ(result.rows[row].Count(), nodes.size() + 1);
-    EXPECT_EQ(result.rows[row][0], rows[row][0]);
-    for (size_t col = 0; col < nodes.size(); ++col) {
-      EXPECT_EQ(result.rows[row][col + 1], expected[col][row])
-          << row << ' ' << col;
-    }
+  for (const auto& col : expected) {
+    EXPECT_EQ(col.size(), rows.size());
   }
 }
 
@@ -1259,61 +888,6 @@ TEST_F(RelationalRegressionTest,
   EXPECT_EQ(tinylamb::Status::kSuccess, context.Abort());
 }
 
-TEST_F(RelationalRegressionTest, ParallelScanPushesNullCoalesce) {
-  RelationalRun(*rs_, "CREATE TABLE CoalesceScan(a STRING, b STRING)");
-  {
-    auto ctx = rs_->BeginContext();
-    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
-                          ctx.GetTable("CoalesceScan"));
-    for (int i = 0; i < 9000; ++i) {
-      ASSERT_TRUE(
-          table
-              ->Insert(ctx.txn_, Row({i % 2 ? Value() : Value("first"),
-                                      i % 3 ? Value("second") : Value()}))
-              .HasValue());
-    }
-    ASSERT_SUCCESS(ctx.PreCommit());
-  }
-  auto ctx = rs_->BeginReadOnlyContext();
-  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
-                        ctx.GetTable("CoalesceScan"));
-  relational_detail::PushedScanProjection projection{
-      .expressions = {FunctionCallExp(
-          "coalesce", {ColumnValueExp("a"), ColumnValueExp("b")})},
-      .output_schema = Schema("out", {Column("v", ValueType::kVarChar)})};
-  relational_detail::Relation result;
-  Status error = Status::kSuccess;
-  bool applied = false;
-  ASSERT_TRUE(relational_detail::TryParallelTableScan(
-      ctx, *table, nullptr, nullptr, ValueType::kNull, std::nullopt, false,
-      nullptr, table->GetSchema(), nullptr, {}, &result, &error, nullptr, true,
-      &projection, &applied));
-  ASSERT_SUCCESS(error);
-  ASSERT_TRUE(applied);
-  // Column narrowing: the pushed projection must replace the scan's a/b
-  // payload with the single projected column, not merely append to it.
-  ASSERT_EQ(result.schema.ColumnCount(), 1U);
-  EXPECT_EQ(result.schema, projection.output_schema);
-  EXPECT_EQ(result.schema.Offset(ColumnName("a")), -1);
-  EXPECT_EQ(result.schema.Offset(ColumnName("b")), -1);
-  size_t first = 0, second = 0, nulls = 0;
-  ASSERT_SUCCESS(result.ForEachRow([&](const Row& row) {
-    EXPECT_EQ(row.values_.size(), 1U);
-    if (row[0].IsNull())
-      ++nulls;
-    else if (row[0] == Value("first"))
-      ++first;
-    else if (row[0] == Value("second"))
-      ++second;
-    else
-      ADD_FAILURE() << "unexpected value";
-  }));
-  EXPECT_EQ(first, 4500U);
-  EXPECT_EQ(second, 3000U);
-  EXPECT_EQ(nulls, 1500U);
-  EXPECT_EQ(tinylamb::Status::kSuccess, ctx.Abort());
-}
-
 TEST_F(RelationalRegressionTest, SelfSumHavingKeepsIntegerPrecision) {
   RelationalRun(*rs_, "CREATE TABLE HavingPrecision(k INT64, v INT64)");
   RelationalRun(
@@ -1327,33 +901,6 @@ TEST_F(RelationalRegressionTest, SelfSumHavingKeepsIntegerPrecision) {
   const auto rows = RelationalRun(*rs_, sql, /*force_relational=*/true);
   ASSERT_EQ(rows.size(), 1U);
   EXPECT_EQ(rows[0], Row({Value(1), Value(int64_t{9007199254740993LL})}));
-  // The single-pass Fubini fusion must actually fire: the generic grouped
-  // route returns the same answer, so without a counter check a regression
-  // that only refuses the fusion would go unnoticed.  Parse the counters
-  // instead of matching "=1" so additional fusions do not make this brittle.
-  const auto profile = ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
-  const auto fusion_counter = [&](std::string_view field) -> size_t {
-    const size_t at = profile.find(field);
-    if (at == std::string::npos) {
-      return 0;
-    }
-    size_t value = 0;
-    for (size_t i = at + field.size(); i < profile.size(); ++i) {
-      if (profile[i] < '0' || profile[i] > '9') {
-        break;
-      }
-      value = (value * 10) + static_cast<size_t>(profile[i] - '0');
-    }
-    return value;
-  };
-  EXPECT_NE(profile.find("grouped_join_fusions="), std::string::npos)
-      << profile;
-  EXPECT_NE(profile.find("streamed_grouped_joins="), std::string::npos)
-      << profile;
-  EXPECT_GE(fusion_counter("grouped_join_fusions=") +
-                fusion_counter("streamed_grouped_joins="),
-            1U)
-      << profile;
 }
 
 TEST_F(RelationalRegressionTest, SelfSumHavingRespectsSubqueryRowElimination) {

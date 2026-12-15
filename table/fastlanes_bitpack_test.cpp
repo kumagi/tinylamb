@@ -37,8 +37,7 @@ TEST(FastLanesBitpackTest, AllBitWidths1To63NeonMatchesScalarAndGather) {
   for (unsigned bw = 1U; bw <= 63U; ++bw) {
     const uint64_t mask = (uint64_t{1} << bw) - 1ULL;
     for (uint32_t i = 0; i < fastlanes::kTileSize; ++i) {
-      deltas[i] = (i == 0) ? 0ULL
-                           : ((i == 1) ? mask : (rng() & mask));
+      deltas[i] = (i == 0) ? 0ULL : ((i == 1) ? mask : (rng() & mask));
     }
     std::vector<uint8_t> packed(fastlanes::TileByteSize(bw), 0);
     fastlanes::PackTile1024U64(deltas.data(), bw, packed.data());
@@ -53,8 +52,8 @@ TEST(FastLanesBitpackTest, AllBitWidths1To63NeonMatchesScalarAndGather) {
       for (uint32_t i = 0; i < fastlanes::kTileSize; ++i) {
         const auto expected =
             static_cast<int64_t>(base_u + (deltas[i] * stride));
-        ASSERT_EQ(neon_out[i], expected) << "bw=" << bw << " stride=" << stride
-                                         << " i=" << i;
+        ASSERT_EQ(neon_out[i], expected)
+            << "bw=" << bw << " stride=" << stride << " i=" << i;
         ASSERT_EQ(scalar_out[i], expected)
             << "bw=" << bw << " stride=" << stride << " i=" << i;
         ASSERT_EQ(fastlanes::UnpackOneFromTile1024(packed.data(), bw, i),
@@ -99,41 +98,11 @@ TEST(FastLanesBitpackTest, TlcsRoundTripPartialAndMultiTileBlocks) {
       probe_rows.push_back(1024);
     }
     std::vector<int64_t> gathered(probe_rows.size(), 0);
-    ASSERT_TRUE(tlcs_compression::GatherBitPackedFor(
-        encoded, n, mn, probe_rows, gathered.data()));
+    ASSERT_TRUE(tlcs_compression::GatherBitPackedFor(encoded, n, mn, probe_rows,
+                                                     gathered.data()));
     for (size_t i = 0; i < probe_rows.size(); ++i) {
       EXPECT_EQ(gathered[i], vals[probe_rows[i]])
           << "n=" << n << " row=" << probe_rows[i];
-    }
-  }
-}
-
-TEST(FastLanesBitpackTest, SimdRangeFilterMatchesScalar) {
-  auto rng = SeededTestRng<std::mt19937_64>(777);
-  std::array<uint64_t, fastlanes::kTileSize> deltas{};
-  for (unsigned bw : {1U, 5U, 11U, 13U, 16U, 21U, 32U}) {
-    const uint64_t mask = (bw == 32U) ? 0xFFFFFFFFULL : ((1ULL << bw) - 1ULL);
-    for (uint32_t i = 0; i < fastlanes::kTileSize; ++i) {
-      deltas[i] = rng() & mask;
-    }
-    std::vector<uint8_t> packed(fastlanes::TileByteSize(bw), 0);
-    fastlanes::PackTile1024U64(deltas.data(), bw, packed.data());
-
-    const auto ulo = static_cast<uint32_t>(mask / 4U);
-    const auto uhi = static_cast<uint32_t>((mask * 3U) / 4U);
-    std::array<uint32_t, fastlanes::kTileSize> out_rows{};
-    const size_t got_n = fastlanes::FilterRangeTile1024U32(
-        packed.data(), bw, ulo, uhi, 10000U, out_rows.data());
-
-    std::vector<uint32_t> expected;
-    for (uint32_t i = 0; i < fastlanes::kTileSize; ++i) {
-      if (deltas[i] >= ulo && deltas[i] <= uhi) {
-        expected.push_back(10000U + i);
-      }
-    }
-    ASSERT_EQ(got_n, expected.size()) << "bw=" << bw;
-    for (size_t i = 0; i < got_n; ++i) {
-      EXPECT_EQ(out_rows[i], expected[i]) << "bw=" << bw << " i=" << i;
     }
   }
 }
@@ -163,7 +132,8 @@ TEST(FastLanesBitpackTest, DecodeThroughputMicrobenchmark) {
 
   std::vector<int64_t> dst(kRows, 0);
   // Warmup
-  ASSERT_TRUE(tlcs_compression::DecodeBitPackedFor(fl_enc, kRows, mn, dst.data()));
+  ASSERT_TRUE(
+      tlcs_compression::DecodeBitPackedFor(fl_enc, kRows, mn, dst.data()));
   ASSERT_EQ(dst, src);
   ASSERT_TRUE(
       tlcs_compression::DecodeBitPackedFor(legacy_enc, kRows, mn, dst.data()));
@@ -177,8 +147,8 @@ TEST(FastLanesBitpackTest, DecodeThroughputMicrobenchmark) {
   }
   auto t1 = std::chrono::steady_clock::now();
   for (int it = 0; it < kIters; ++it) {
-    ASSERT_TRUE(
-        tlcs_compression::DecodeBitPackedFor(legacy_enc, kRows, mn, dst.data()));
+    ASSERT_TRUE(tlcs_compression::DecodeBitPackedFor(legacy_enc, kRows, mn,
+                                                     dst.data()));
   }
   auto t2 = std::chrono::steady_clock::now();
 

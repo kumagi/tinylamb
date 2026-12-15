@@ -13,19 +13,20 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/value_type.hpp"
 #include "expression/array_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/query_expression.hpp"
+#include "expression/statement.hpp"
 #include "query/googlesql_ast.hpp"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
-#include "query/statement.hpp"
 #include "type/type.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
+#include "type/vector.hpp"
 
 namespace tinylamb {
 namespace {
@@ -669,21 +670,22 @@ TEST(SqlTemplateTest, BindsWithQueriesBeforeMainSelect) {
   EXPECT_EQ(select.SelectList()[0].expression->ToString(), "(x + 8)");
 }
 
-TEST(SqlTemplateTest, FingerprintExtractsDoubleQuotedStringLiterals) {
+TEST(SqlTemplateTest, FingerprintIgnoresQuoteInsideQuotedIdentifier) {
+  // Regression: the apostrophe inside the quoted
+  // identifier used to start a bogus string literal, polluting both the
+  // fingerprint and the parameter list.
   const SqlTemplate extracted =
       ExtractSqlTemplate("SELECT \"it's\" FROM t WHERE a = 1;");
-  const SqlTemplate other =
-      ExtractSqlTemplate("SELECT \"other\" FROM t WHERE a = 2;");
-
   ASSERT_TRUE(extracted.templatable);
-  ASSERT_EQ(extracted.parameters.size(), 2U);
-  EXPECT_EQ(extracted.parameters[0], Value("it's"));
-  EXPECT_EQ(extracted.parameters[1], Value(1));
-  EXPECT_EQ(extracted.fingerprint, "SELECT '?' FROM t WHERE a = 0;");
+  ASSERT_EQ(extracted.parameters.size(), 1U);
+  EXPECT_EQ(extracted.parameters[0], Value(1));
+  EXPECT_EQ(extracted.fingerprint, "SELECT \"it's\" FROM t WHERE a = 0;");
+  const SqlTemplate other =
+      ExtractSqlTemplate("SELECT \"it's\" FROM t WHERE a = 2;");
   EXPECT_EQ(extracted.fingerprint, other.fingerprint);
-  ASSERT_EQ(other.parameters.size(), 2U);
-  EXPECT_EQ(other.parameters[0], Value("other"));
-  EXPECT_EQ(other.parameters[1], Value(2));
+  const SqlTemplate doubled = ExtractSqlTemplate(R"(SELECT "a""b";)");
+  EXPECT_EQ(doubled.fingerprint, "SELECT \"a\"\"b\";");
+  EXPECT_TRUE(doubled.parameters.empty());
 }
 
 TEST(SqlTemplateTest, FingerprintIgnoresQuoteInsideBacktickIdentifier) {
@@ -724,7 +726,7 @@ TEST(SqlTemplateTest, FingerprintIgnoresQuotesInsideComments) {
 TEST(SqlTemplateTest, FingerprintSeparatesIdentifierFromLiteralShapes) {
   // Same parameter count but different identifiers must not collide.
   const SqlTemplate quoted =
-      ExtractSqlTemplate("SELECT `it's` FROM t WHERE a = 1;");
+      ExtractSqlTemplate("SELECT \"it's\" FROM t WHERE a = 1;");
   const SqlTemplate bare = ExtractSqlTemplate("SELECT its FROM t WHERE a = 1;");
   ASSERT_EQ(quoted.parameters.size(), bare.parameters.size());
   EXPECT_NE(quoted.fingerprint, bare.fingerprint);
@@ -1141,29 +1143,23 @@ TEST(SqlTemplateTest, BindsCachedMergeTree) {
             std::string::npos);
 }
 
-TEST(SqlTemplateRawLiteralTest, RawSingleAndTripleQuotedBackslashRules) {
+// T2547: inside a raw (r'...'/br'...') literal a backslash is a plain
+// character; the scanner used to consume `\'` pairs, so a trailing
+// backslash ate the closing quote and the statement was forever excluded
+// from template caching.
+TEST(SqlTemplateRawLiteralTest, TrailingBackslashClosesRawLiteral) {
   const SqlTemplate plain = ExtractSqlTemplate(R"(SELECT 'ab\' AS x)");
-  const SqlTemplate unclosed_raw = ExtractSqlTemplate(R"(SELECT r'ab\' AS x)");
-  const SqlTemplate escaped_raw =
-      ExtractSqlTemplate(R"(SELECT r'a\'b' FROM t WHERE k = 5;)");
-  const SqlTemplate raw_triple =
-      ExtractSqlTemplate(R"(SELECT r'''ab\''' AS x)");
-  const SqlTemplate raw_b_triple =
-      ExtractSqlTemplate(R"(SELECT br'''ab\''' AS x)");
-
+  // Non-raw keeps the escape behaviour: \' does not close the literal.
   EXPECT_FALSE(plain.templatable);
-  EXPECT_FALSE(unclosed_raw.templatable);
-  ASSERT_TRUE(escaped_raw.templatable);
-  ASSERT_EQ(escaped_raw.parameters.size(), 2U);
-  EXPECT_EQ(escaped_raw.parameters[0], Value(std::string(R"(a\'b)")));
-  EXPECT_EQ(escaped_raw.parameters[1], Value(int64_t{5}));
-  EXPECT_EQ(escaped_raw.fingerprint, "SELECT r'?' FROM t WHERE k = 0;");
-  ASSERT_TRUE(raw_triple.templatable);
-  ASSERT_EQ(raw_triple.parameters.size(), 1U);
-  EXPECT_EQ(raw_triple.parameters[0].value.varchar_value, "ab\\");
-  ASSERT_TRUE(raw_b_triple.templatable);
-  ASSERT_EQ(raw_b_triple.parameters.size(), 1U);
-  EXPECT_EQ(raw_b_triple.parameters[0].value.varchar_value, "ab\\");
+  const SqlTemplate raw = ExtractSqlTemplate(R"(SELECT r'ab\' AS x)");
+  EXPECT_FALSE(raw.parameters.empty());
+  ASSERT_EQ(raw.parameters.size(),
+            1u);  // NOLINT(readability-uppercase-literal-suffix)
+  EXPECT_EQ(raw.parameters[0].value.varchar_value, "ab\\");
+  const SqlTemplate raw_b = ExtractSqlTemplate(R"(SELECT br'ab\' AS x)");
+  ASSERT_EQ(raw_b.parameters.size(),
+            1u);  // NOLINT(readability-uppercase-literal-suffix)
+  EXPECT_EQ(raw_b.parameters[0].value.varchar_value, "ab\\");
 }
 
 // T2541: an undecodable escape must decline templating WITHOUT truncating
@@ -1281,26 +1277,48 @@ TEST(SqlTemplateTest, TimestampCommentAndTypedArrayNormalizeOnBind) {
   }
 }
 
-TEST(SqlTemplateTest, HashLineCommentsPreserveQuotesAndParameters) {
-  const std::string_view sql_a =
-      "# don't\nSELECT a FROM t WHERE s='x' AND b=5 # '\n";
-  const std::string_view sql_b =
-      "# don't\nSELECT a FROM t WHERE s='y' AND b=6 # '\n";
+TEST(SqlTemplateTest, ExpandDollarParametersBindsAndRespectsQuotes) {
+  const auto ok = ExpandDollarParameters(
+      "SELECT '$1', k FROM t WHERE id = $2 AND tag = $1 AND x = -$2",
+      {Value("a'b\\c"), Value(int64_t{-5})});
+  ASSERT_TRUE(ok.HasValue()) << ok.GetStatus();
+  EXPECT_TRUE(ok.Value().templatable);
+  EXPECT_EQ(ok.Value().required_parameter_count, 2U);
+  EXPECT_EQ(ok.Value().expanded_sql,
+            "SELECT '$1', k FROM t WHERE id = -5 AND tag = 'a\\'b\\\\c' AND "
+            "x = - -5");
+  EXPECT_EQ(ok.Value().parse_sql,
+            "SELECT '$1', k FROM t WHERE id = 0 AND tag = 'a\\'b\\\\c' AND "
+            "x = -0");
 
-  const SqlTemplate tmpl_a = ExtractSqlTemplate(sql_a);
-  const SqlTemplate tmpl_b = ExtractSqlTemplate(sql_b);
+  const auto rebound =
+      BindParameterizedSlots(ok.Value(), {Value("next"), Value(int64_t{42})});
+  ASSERT_TRUE(rebound.HasValue()) << rebound.GetStatus();
+  ASSERT_EQ(rebound.Value().size(), 4U);
+  EXPECT_EQ(rebound.Value()[0].AsStringView(), "$1");
+  EXPECT_EQ(rebound.Value()[1].value.int_value, 42);
+  EXPECT_EQ(rebound.Value()[2].AsStringView(), "next");
+  EXPECT_EQ(rebound.Value()[3].value.int_value, 42);
 
-  ASSERT_TRUE(tmpl_a.templatable);
-  ASSERT_TRUE(tmpl_b.templatable);
-  EXPECT_EQ(tmpl_a.fingerprint, tmpl_b.fingerprint);
-  EXPECT_EQ(tmpl_a.fingerprint,
-            "# don't\nSELECT a FROM t WHERE s='?' AND b=0 # '\n");
-  ASSERT_EQ(tmpl_a.parameters.size(), 2U);
-  EXPECT_EQ(tmpl_a.parameters[0], Value(std::string("x")));
-  EXPECT_EQ(tmpl_a.parameters[1], Value(int64_t{5}));
-  ASSERT_EQ(tmpl_b.parameters.size(), 2U);
-  EXPECT_EQ(tmpl_b.parameters[0], Value(std::string("y")));
-  EXPECT_EQ(tmpl_b.parameters[1], Value(int64_t{6}));
+  const auto null_probe = ExpandDollarParameters(
+      "SELECT a FROM t WHERE k = $1 LIMIT $2", {Value(), Value(int64_t{3})});
+  ASSERT_TRUE(null_probe.HasValue()) << null_probe.GetStatus();
+  EXPECT_FALSE(null_probe.Value().templatable);
+  EXPECT_EQ(null_probe.Value().expanded_sql,
+            "SELECT a FROM t WHERE k = NULL LIMIT 3");
+
+  EXPECT_FALSE(
+      ExpandDollarParameters("SELECT $0", {Value(int64_t{1})}).HasValue());
+  EXPECT_FALSE(
+      ExpandDollarParameters("SELECT $2", {Value(int64_t{1})}).HasValue());
+
+  std::string vec_payload;
+  ASSERT_EQ(ParseVectorText("[1.0, 2.5]", std::nullopt, &vec_payload),
+            Status::kSuccess);
+  const auto vec_ok = ExpandDollarParameters(
+      "SELECT $1", {Value::VectorFromPayload(vec_payload)});
+  ASSERT_TRUE(vec_ok.HasValue()) << vec_ok.GetStatus();
+  EXPECT_EQ(vec_ok.Value().expanded_sql, "SELECT CAST('[1,2.5]' AS VECTOR(2))");
 }
 
 }  // namespace

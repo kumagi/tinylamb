@@ -23,8 +23,8 @@
 #include "common/random_string.hpp"
 #include "gtest/gtest.h"
 #include "ooc_regression_files.hpp"
-#include "query/fuzz_scoped_db.hpp"
-#include "query/sql_ooc_query_gen.hpp"
+#include "query/scoped_db_fuzzer_util.hpp"
+#include "query/sql_ooc_fuzzer_query_gen.hpp"
 
 namespace tinylamb {
 namespace {

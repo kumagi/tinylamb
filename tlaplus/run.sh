@@ -30,6 +30,10 @@ declare -A EXPECT=(
   [evict_design]=pass [evict_design_evictearly]=pass [evict_bug_resetearly]=fail [evict_bug_omitevicted]=fail [evict_bug_trustlocal]=fail [evict_bug_nogate]=fail [evict_bug_ckptpending]=fail
   [brtxn_design]=pass [brtxn_bug_txnfrombase]=fail [brtxn_bug_exactforparent]=fail
   [manifestgc_design]=pass [manifestgc_bug_headfirst]=fail [manifestgc_bug_sibling]=fail
+  [mvccgc_design]=pass [mvccgc_bug_empty_snap]=fail [mvccgc_bug_undurable]=fail
+  [oolgc_design]=pass [oolgc_bug_pre_scan_only]=fail [oolgc_bug_no_cutoff_epoch]=fail [oolgc_bug_unlink_before_ckpt]=fail [oolgc_bug_ignore_pins]=fail
+  [walv9_design]=pass [walv9_bug_no_seal]=fail [walv9_bug_seal_mismatch]=fail [walv9_bug_recycle_early]=fail
+  [flock_design]=pass [flock_bug_no_attempt_fence]=fail [flock_bug_stale_topology]=fail [flock_bug_partial_ack]=fail
 )
 # config -> invariant the README promises to trip (fail configs only; configs
 # absent here accept any violation, matching the README's "違反" entries).
@@ -52,6 +56,10 @@ declare -A EXPECT_INV=(
   [evict_bug_resetearly]=MemCorrect [evict_bug_omitevicted]=CkptCorrect [evict_bug_trustlocal]=MemCorrect [evict_bug_nogate]=MemCorrect [evict_bug_ckptpending]=CkptCorrect
   [brtxn_bug_txnfrombase]=ChildCorrect [brtxn_bug_exactforparent]=ParentCorrect
   [manifestgc_bug_headfirst]=HeadResolves [manifestgc_bug_sibling]=PublishedChain
+  [mvccgc_bug_empty_snap]=SnapshotConsistent [mvccgc_bug_undurable]=UndurableChainRetained
+  [oolgc_bug_pre_scan_only]=LiveBlobsExist [oolgc_bug_no_cutoff_epoch]=LiveBlobsExist [oolgc_bug_unlink_before_ckpt]=CkptBlobsExist [oolgc_bug_ignore_pins]=PinnedSegsExist
+  [walv9_bug_no_seal]=CommittedBlobsIntact [walv9_bug_seal_mismatch]=CommittedBlobsIntact [walv9_bug_recycle_early]=CommittedBlobsIntact
+  [flock_bug_no_attempt_fence]=NoAttemptContamination [flock_bug_stale_topology]=TopologyReadyBeforeQuery [flock_bug_partial_ack]=ShuffleConservation
 )
 # config name prefix -> module
 module_for() {
@@ -66,6 +74,10 @@ module_for() {
     evict_*) echo PageEvict.tla ;;
     brtxn_*) echo BranchTxn.tla ;;
     manifestgc_*) echo ManifestGc.tla ;;
+    mvccgc_*) echo MvccGc.tla ;;
+    oolgc_*) echo OolBlobGc.tla ;;
+    walv9_*) echo WalV9.tla ;;
+    flock_*) echo FlockExchange.tla ;;
     *) echo TxSpill.tla ;;
   esac
 }
@@ -82,7 +94,11 @@ ORDER=(current current_harm bug_record bug_record_harm fixed bug_stale bug_gen b
   cutover_design cutover_bug_noreservation cutover_bug_cancelafterclose
   evict_design evict_design_evictearly evict_bug_resetearly evict_bug_omitevicted evict_bug_trustlocal evict_bug_nogate evict_bug_ckptpending
   brtxn_design brtxn_bug_txnfrombase brtxn_bug_exactforparent
-  manifestgc_design manifestgc_bug_headfirst manifestgc_bug_sibling)
+  manifestgc_design manifestgc_bug_headfirst manifestgc_bug_sibling
+  mvccgc_design mvccgc_bug_empty_snap mvccgc_bug_undurable
+  oolgc_design oolgc_bug_pre_scan_only oolgc_bug_no_cutoff_epoch oolgc_bug_unlink_before_ckpt oolgc_bug_ignore_pins
+  walv9_design walv9_bug_no_seal walv9_bug_seal_mismatch walv9_bug_recycle_early
+  flock_design flock_bug_no_attempt_fence flock_bug_stale_topology flock_bug_partial_ack)
 TARGETS=("${@:-${ORDER[@]}}")
 mkdir -p out || { echo "cannot create output directory: out" >&2; exit 2; }
 run_dir=$(mktemp -d "out/run.XXXXXX") || { echo "cannot create run directory in out" >&2; exit 2; }

@@ -18,7 +18,7 @@
 #include <vector>
 
 #include "common/string_util.hpp"
-#include "query/googlesql_compliance_file.hpp"
+#include "query/googlesql_compliance_file_test_util.hpp"
 #include "type/column_name.hpp"
 
 #ifdef TINYLAMB_GOOGLESQL_COMPLIANCE_RUN
@@ -28,10 +28,11 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/executor_base.hpp"
+#include "expression/proto_schema.hpp"
+#include "expression/statement.hpp"
 #include "index/index_schema.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/sql_engine.hpp"
-#include "query/statement.hpp"
 #include "type/date.hpp"
 #include "type/row.hpp"
 #endif
@@ -979,6 +980,7 @@ TEST_P(GoogleSqlComplianceFileTest, RunsFile) {
   struct ModeReset {  // NOLINT(cppcoreguidelines-special-member-functions)
     ~ModeReset() { SqlEngine::SetCompliancePrimaryKeyMode(false); }
   } mode_reset;
+  ScopedComplianceEnumOrdering enum_ordering;
   const std::string path_prefix = "googlesql_compliance-" + RandomString(8);
   auto database = Database::Create(path_prefix).MoveValue();
   auto context = std::make_unique<TransactionContext>(database->BeginContext());

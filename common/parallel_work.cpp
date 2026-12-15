@@ -2,156 +2,516 @@
 #include "common/parallel_work.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bitset>
 #include <cassert>
+#include <cerrno>
+#include <charconv>
+#include <chrono>
 #include <condition_variable>
-#include <deque>
-#include <exception>
+#include <cstdint>
+#include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#ifdef __linux__
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 #include "common/exception_status.hpp"
 #include "common/memory_budget.hpp"
 #include "common/platform/cpu_affinity.hpp"
+#include "common/platform/process.hpp"
 #include "common/query_parallelism.hpp"
+#include "common/statement_deadline.hpp"
+#include "common/string_util.hpp"
+#include "common/unwind_guard.hpp"
 
 namespace tinylamb {
+namespace parallel_work_detail {
 namespace {
+
+template <typename T>
+bool ParsePositiveInt(std::string_view sv, T& out) noexcept {
+  if (sv.empty()) {
+    return false;
+  }
+  const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), out);
+  return res.ec == std::errc{} && res.ptr == sv.data() + sv.size() && out > 0;
+}
+
+size_t CeilQuotaToCpus(uint64_t quota, uint64_t period) noexcept {
+  if (quota == 0 || period == 0) {
+    return 0;
+  }
+  const uint64_t whole = quota / period;
+  const uint64_t cpus =
+      whole + (quota % period != 0 && whole < UINT64_MAX ? 1ULL : 0ULL);
+  return std::max<size_t>(1, static_cast<size_t>(std::min<uint64_t>(
+                                 cpus, std::numeric_limits<size_t>::max())));
+}
+
+}  // namespace
+
+size_t ParseCgroupV2CpuMax(std::string_view text) noexcept {
+  const auto line = TrimAsciiWhitespace(text.substr(0, text.find('\n')));
+  const size_t sep = std::min(line.size(), line.find_first_of(" \t"));
+  const auto quota_sv = line.substr(0, sep);
+  uint64_t quota = 0;
+  uint64_t period = 0;
+  return quota_sv != "max" && ParsePositiveInt(quota_sv, quota) &&
+                 ParsePositiveInt(TrimAsciiWhitespace(line.substr(sep)), period)
+             ? CeilQuotaToCpus(quota, period)
+             : 0;
+}
+
+size_t ParseCgroupV1CpuQuota(std::string_view quota_text,
+                             std::string_view period_text) noexcept {
+  int64_t quota = 0;
+  int64_t period = 0;
+  return ParsePositiveInt(
+             TrimAsciiWhitespace(quota_text.substr(0, quota_text.find('\n'))),
+             quota) &&
+                 ParsePositiveInt(TrimAsciiWhitespace(period_text.substr(
+                                      0, period_text.find('\n'))),
+                                  period)
+             ? CeilQuotaToCpus(static_cast<uint64_t>(quota),
+                               static_cast<uint64_t>(period))
+             : 0;
+}
+
+}  // namespace parallel_work_detail
+
+namespace {
+inline constexpr auto kAcq = std::memory_order_acquire;
+inline constexpr auto kRel = std::memory_order_release;
+inline constexpr auto kAcqRel = std::memory_order_acq_rel;
+inline constexpr auto kRlx = std::memory_order_relaxed;
+
+constexpr size_t kDefaultMaxPoolWorkers = 256;
+constexpr size_t kHardMaxPoolWorkers = 1024;
+constexpr size_t kAdaptiveSpinIters = 512;
+
+inline void CpuRelax() noexcept {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
+    defined(_M_IX86)
+  __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+  __asm__ __volatile__("yield" ::: "memory");
+#else
+  std::this_thread::yield();
+#endif
+}
+
+#ifdef __linux__
+bool ReadSmallStackFile(const char* path, std::array<char, 64>& buf,
+                        size_t& out_len) noexcept {
+  const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return false;
+  }
+  ssize_t n = 0;
+  do {
+    n = ::read(fd, buf.data(), buf.size() - 1);
+  } while (n < 0 && errno == EINTR);
+  ::close(fd);
+  if (n <= 0) {
+    return false;
+  }
+  out_len = static_cast<size_t>(n);
+  buf[out_len] = '\0';
+  return true;
+}
+#endif
+
+size_t CgroupCpuQuotaLimit() noexcept {
+#ifdef __linux__
+  constexpr int64_t kCgroupCpuTtlNs = 5'000'000'000LL;
+  alignas(64) static std::atomic<size_t> cached_cpus{0};
+  static std::atomic<int64_t> cached_at_ns{0};
+  static std::atomic<bool> has_cached{false};
+
+  const int64_t now_ns =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count();
+  if (has_cached.load(kAcq) && now_ns >= cached_at_ns.load(kRlx) &&
+      now_ns - cached_at_ns.load(kRlx) < kCgroupCpuTtlNs) {
+    return cached_cpus.load(kRlx);
+  }
+
+  size_t limit = 0;
+  std::array<char, 64> v2_buf{}, v1_q{}, v1_p{};
+  size_t v2_len = 0, v1_ql = 0, v1_pl = 0;
+  if (ReadSmallStackFile("/sys/fs/cgroup/cpu.max", v2_buf, v2_len)) {
+    limit = parallel_work_detail::ParseCgroupV2CpuMax({v2_buf.data(), v2_len});
+  }
+  if (ReadSmallStackFile("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", v1_q, v1_ql) &&
+      ReadSmallStackFile("/sys/fs/cgroup/cpu/cpu.cfs_period_us", v1_p, v1_pl)) {
+    const size_t v1 = parallel_work_detail::ParseCgroupV1CpuQuota(
+        {v1_q.data(), v1_ql}, {v1_p.data(), v1_pl});
+    if (v1 > 0 && (limit == 0 || v1 < limit)) {
+      limit = v1;
+    }
+  }
+  cached_cpus.store(limit, kRlx);
+  cached_at_ns.store(now_ns, kRlx);
+  has_cached.store(true, kRel);
+  return limit;
+#else
+  return 0;
+#endif
+}
+
+size_t EffectiveCpuCap(const std::optional<platform::CpuSet>& cpus) noexcept {
+  size_t cap = std::max(1U, std::thread::hardware_concurrency());
+  if (const size_t cg = CgroupCpuQuotaLimit(); cg > 0) {
+    cap = std::min(cap, cg);
+  }
+  if (cpus && cpus->Count() > 0) {
+    cap = std::min(cap, static_cast<size_t>(cpus->Count()));
+  }
+  return cap;
+}
+
+size_t ConfiguredMaxThreads() noexcept {
+  thread_local uint64_t cached_gen = 0;
+  thread_local size_t cached_val = kDefaultMaxPoolWorkers;
+  if (const uint64_t gen = platform::EnvGeneration(); cached_gen != gen)
+      [[unlikely]] {
+    size_t val = kDefaultMaxPoolWorkers;
+    if (const char* raw = platform::GetEnv("TINYLAMB_MAX_THREADS");
+        raw != nullptr && raw[0] != '\0') {
+      if (size_t parsed = 0; parallel_work_detail::ParsePositiveInt(
+              TrimAsciiWhitespace(raw), parsed)) {
+        val = std::min<size_t>(parsed, kHardMaxPoolWorkers);
+      }
+    }
+    cached_val = val;
+    cached_gen = gen;
+  }
+  return cached_val;
+}
+
 thread_local bool running_parallel_task = false;
 
-class TaskScope {
- public:
-  TaskScope() : previous_(std::exchange(running_parallel_task, true)) {}
-  TaskScope(const TaskScope&) = delete;
-  TaskScope& operator=(const TaskScope&) = delete;
-  TaskScope(TaskScope&&) = delete;
-  TaskScope& operator=(TaskScope&&) = delete;
-  ~TaskScope() { running_parallel_task = previous_; }
-
- private:
-  bool previous_;
-};
-
-Status Invoke(const std::function<void(size_t)>& task, size_t index) {
+void InvokeInto(const std::function<void(size_t)>& task, size_t index,
+                Status& err) {
+  Status st = Status::kSuccess;
   try {
-    TaskScope scope;
+    const bool prev = std::exchange(running_parallel_task, true);
+    UnwindGuard reset([prev] { running_parallel_task = prev; });
     task(index);
-    return Status::kSuccess;
   } catch (...) {
-    // Canonical exception->Status conversion (ADR 0012): bad_alloc reports
-    // kMemoryLimitExceeded instead of collapsing into kRuntimeError, and
-    // invalid_argument/out_of_range/length_error keep their own codes.
-    return StatusFromCurrentException("parallel task failed");
+    st = StatusFromCurrentException("parallel task failed");
+  }
+  if (err.ok() && !st.ok()) {
+    err = st;
   }
 }
 
 struct TaskBatch {
+  static constexpr size_t kInlineWorkerSlots = 64;
+
   TaskBatch(const std::function<void(size_t)>& task_fn, size_t task_count)
-      : task(task_fn),
-        count(task_count),
-        remaining(task_count > 1 ? task_count - 1 : 0) {
+      : task(task_fn), count(task_count) {
     assert(task_count >= 2);
   }
 
   const std::function<void(size_t)>& task;
   size_t count;
-  size_t next{1};  // guarded by the pool mutex
-  std::atomic<size_t> remaining;
   QueryParallelismBudget budget{query_parallelism_budget};
   OocQueryScope* ooc_scope{OocQueryScope::CurrentScope()};
-  // One sched_getaffinity snapshot per submission (P67): helper threads
-  // inherit the submitter's affinity; the per-batch check in Work() is the
-  // fixed-size memcmp contract from common/platform/cpu_affinity.hpp.
+  int64_t statement_deadline_ns{ThreadStatementDeadlineNs()};
+  const std::atomic<bool>* statement_cancel_flag{ThreadStatementCancelFlag()};
   std::optional<platform::CpuSet> affinity{platform::CpuSet::CurrentThread()};
-  std::mutex mutex{};
+
+  alignas(64) std::atomic<size_t> next{1};
+  alignas(64) std::atomic<size_t> pending_helpers{0};
+
+  std::array<uint16_t, kInlineWorkerSlots> inline_workers{};
+  std::vector<uint16_t> overflow_workers{};
+  size_t pushed_worker_count{0};
+  size_t unpushed_tokens{0};
+
+  alignas(64) std::mutex mutex{};
   std::condition_variable done{};
   Status error{Status::kSuccess};
-  bool completed{false};  // guarded by `mutex`
+  bool completed{false};
+
+  void RecordPushedWorker(uint16_t worker_idx) noexcept {
+    if (pushed_worker_count < kInlineWorkerSlots) {
+      inline_workers[pushed_worker_count] = worker_idx;
+    } else {
+      overflow_workers[pushed_worker_count - kInlineWorkerSlots] = worker_idx;
+    }
+    ++pushed_worker_count;
+  }
+  [[nodiscard]] uint16_t PushedWorkerAt(size_t i) const noexcept {
+    return i < kInlineWorkerSlots ? inline_workers[i]
+                                  : overflow_workers[i - kInlineWorkerSlots];
+  }
 };
 
-class ParallelPool {
- public:
-  ParallelPool() = default;
-  ParallelPool(const ParallelPool&) = delete;
-  ParallelPool& operator=(const ParallelPool&) = delete;
-  ParallelPool(ParallelPool&&) = delete;
-  ParallelPool& operator=(ParallelPool&&) = delete;
-  ~ParallelPool() {
-    std::vector<std::jthread> threads;
-    {
-      std::scoped_lock lock(mutex_);
-      stopping_ = true;
-      threads.swap(threads_);
+void RunMorsels(TaskBatch& batch, size_t first_index, Status& err) {
+  size_t idx = first_index;
+  do {
+    InvokeInto(batch.task, idx, err);
+    idx = batch.next.fetch_add(1, kRlx);
+  } while (idx < batch.count);
+}
+
+struct WorkerDeque {
+  static constexpr size_t kInitialCapacity = 32;
+  WorkerDeque() : ring(kInitialCapacity, nullptr) {}
+
+  void PushBack(TaskBatch* batch) {
+    if (size == ring.size()) {
+      std::vector<TaskBatch*> next(ring.size() * 2, nullptr);
+      const size_t mask = ring.size() - 1;
+      for (size_t i = 0; i < size; ++i) {
+        next[i] = ring[(head + i) & mask];
+      }
+      ring.swap(next);
+      head = 0;
     }
-    ready_.notify_all();
-    threads.clear();
+    ring[(head + size++) & (ring.size() - 1)] = batch;
+  }
+
+  TaskBatch* Pop(bool from_front) noexcept {
+    if (size == 0) {
+      return nullptr;
+    }
+    --size;
+    const size_t mask = ring.size() - 1;
+    const size_t idx = from_front ? head : ((head + size) & mask);
+    if (from_front) {
+      head = (head + 1) & mask;
+    }
+    return std::exchange(ring[idx], nullptr);
+  }
+
+  bool EraseOne(const TaskBatch* target) noexcept {
+    const size_t mask = ring.size() - 1;
+    for (size_t i = 0; i < size; ++i) {
+      if (ring[(head + i) & mask] == target) {
+        for (size_t j = i; j + 1 < size; ++j) {
+          ring[(head + j) & mask] = ring[(head + j + 1) & mask];
+        }
+        ring[(head + --size) & mask] = nullptr;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  std::vector<TaskBatch*> ring;
+  size_t head{0};
+  size_t size{0};
+};
+
+class TaskScheduler {
+ public:
+  TaskScheduler() = default;
+  TaskScheduler(const TaskScheduler&) = delete;
+  TaskScheduler& operator=(const TaskScheduler&) = delete;
+  TaskScheduler(TaskScheduler&&) = delete;
+  TaskScheduler& operator=(TaskScheduler&&) = delete;
+
+  ~TaskScheduler() {
+    size_t count = 0;
+    {
+      std::scoped_lock lk(pool_mu_);
+      stopping_.store(true, kRel);
+      count = worker_count_.load(kAcq);
+    }
+    for (size_t i = 0; i < count; ++i) {
+      {
+        std::scoped_lock lk(workers_[i]->mu);
+      }
+      workers_[i]->cv.notify_one();
+    }
+    for (size_t i = 0; i < count; ++i) {
+      if (workers_[i]->thread.joinable()) {
+        workers_[i]->thread.join();
+      }
+    }
   }
 
   bool Submit(TaskBatch* batch) {
-    if (batch->count < 2) {
+    const size_t max_threads = ConfiguredMaxThreads();
+    if (batch->count < 2 || max_threads <= 1 || stopping_.load(kAcq)) {
       return false;
     }
-    size_t helpers = 0;
-    bool wake_all = false;
-    {
-      std::scoped_lock lock(mutex_);
-      if (stopping_) {
-        return false;
-      }
-      // Cap the shared pool so many concurrent queries cannot each spawn an
-      // unbounded number of threads, while still scaling across 16C/32T+ CPUs.
-      constexpr size_t kMaxPoolWorkers = 64;
-      helpers =
-          std::min<size_t>({batch->count - 1, kMaxPoolWorkers,
-                            std::max(1U, std::thread::hardware_concurrency())});
-      // Grow the pool before publishing the batch. A worker that has already
-      // claimed an index must never observe a Submit() failure: the caller
-      // would take the serial path and destroy the stack-allocated TaskBatch
-      // while that worker was still using it (use-after-free).
-      try {
-        while (threads_.size() < helpers) {
-          threads_.emplace_back([this] { Work(); });
-        }
-        batches_.push_back(batch);
-      } catch (...) {
-        // No batch was published, so no worker can reference `batch` here.
-        // Threads created so far stay idle in the shared pool; joining one
-        // while holding this mutex would deadlock.
-        return false;
-      }
-      wake_all = (helpers >= threads_.size());
+    const auto helpers = std::min<size_t>(
+        {batch->count - 1, max_threads - 1, EffectiveCpuCap(batch->affinity)});
+    if (helpers == 0 || !EnsureWorkers(helpers)) {
+      return false;
     }
-    if (wake_all) {
-      ready_.notify_all();
-    } else {
-      for (size_t index = 0; index < helpers; ++index) {
-        ready_.notify_one();
+    if (helpers > TaskBatch::kInlineWorkerSlots) {
+      try {
+        batch->overflow_workers.resize(helpers - TaskBatch::kInlineWorkerSlots);
+      } catch (...) {
+        return false;
       }
+    }
+
+    const size_t total = worker_count_.load(kAcq);
+    assert(total >= helpers);
+    const bool solo = in_flight_batches_.fetch_add(1, kAcqRel) == 0;
+    std::array<uint16_t, kHardMaxPoolWorkers> targets{};
+    size_t selected = 0;
+    if (solo) {
+      for (size_t i = 0; i < helpers; ++i) {
+        targets[selected++] = static_cast<uint16_t>(i);
+      }
+    } else {
+      const size_t start =
+          (dispatch_cursor_.fetch_add(helpers, kRlx) + helpers) % total;
+      std::bitset<kHardMaxPoolWorkers> chosen;
+      for (int pass = 0; pass < 2 && selected < helpers; ++pass) {
+        for (size_t i = 0; i < total && selected < helpers; ++i) {
+          const size_t idx = (start + i) % total;
+          if (!chosen.test(idx) &&
+              (pass == 1 || (!workers_[idx]->busy.load(kRlx) &&
+                             workers_[idx]->queued_hint.load(kRlx) == 0))) {
+            chosen.set(idx);
+            targets[selected++] = static_cast<uint16_t>(idx);
+          }
+        }
+      }
+    }
+
+    batch->pending_helpers.store(helpers, kRlx);
+    size_t pushed = 0;
+    try {
+      for (size_t i = 0; i < helpers; ++i) {
+        const uint16_t worker_idx = targets[i];
+        Worker& w = *workers_[worker_idx];
+        bool should_notify = false;
+        {
+          std::scoped_lock lk(w.mu);
+          w.deque.PushBack(batch);
+          w.queued_hint.store(w.deque.size, kRlx);
+          global_queued_tokens_.fetch_add(1, kRlx);
+          should_notify = w.sleeping;
+        }
+        batch->RecordPushedWorker(worker_idx);
+        ++pushed;
+        if (should_notify) {
+          w.cv.notify_one();
+        }
+      }
+    } catch (...) {
+      if (pushed == 0) {
+        FinishBatch();
+        return false;
+      }
+      batch->unpushed_tokens = helpers - pushed;
     }
     return true;
   }
 
+  void FinishBatch() noexcept { in_flight_batches_.fetch_sub(1, kAcqRel); }
+
+  size_t ReclaimUnclaimed(const TaskBatch* batch) noexcept {
+    size_t reclaimed = 0;
+    for (size_t i = 0; i < batch->pushed_worker_count; ++i) {
+      Worker& w = *workers_[batch->PushedWorkerAt(i)];
+      if (w.queued_hint.load(kRlx) == 0) {
+        continue;
+      }
+      std::scoped_lock lk(w.mu);
+      if (w.deque.EraseOne(batch)) {
+        w.queued_hint.store(w.deque.size, kRlx);
+        global_queued_tokens_.fetch_sub(1, kRlx);
+        ++reclaimed;
+      }
+    }
+    return reclaimed;
+  }
+
  private:
-  void Work() {
-    std::optional<platform::CpuSet> current_affinity;
-    for (;;) {
-      TaskBatch* batch = nullptr;
-      size_t index = 0;
-      {
-        std::unique_lock lock(mutex_);
-        ready_.wait(lock, [&] { return stopping_ || !batches_.empty(); });
-        if (batches_.empty()) {
-          return;
+  struct alignas(64) Worker {
+    alignas(64) std::mutex mu;
+    std::condition_variable cv;
+    WorkerDeque deque;
+    bool sleeping{false};
+    alignas(64) std::atomic<bool> busy{false};
+    alignas(64) std::atomic<size_t> queued_hint{0};
+    std::jthread thread;
+  };
+
+  TaskBatch* PopWorkerLocked(Worker& w, bool from_front) noexcept {
+    TaskBatch* batch = w.deque.Pop(from_front);
+    if (batch != nullptr) {
+      w.queued_hint.store(w.deque.size, kRlx);
+      global_queued_tokens_.fetch_sub(1, kRlx);
+    }
+    return batch;
+  }
+
+  bool EnsureWorkers(size_t target) noexcept {
+    if (worker_count_.load(kAcq) >= target) {
+      return !stopping_.load(kAcq);
+    }
+    std::scoped_lock lk(pool_mu_);
+    if (stopping_.load(kAcq)) {
+      return false;
+    }
+    size_t cur = worker_count_.load(kRlx);
+    try {
+      while (cur < target) {
+        auto worker = std::make_unique<Worker>();
+        Worker* raw = worker.get();
+        workers_[cur] = std::move(worker);
+        try {
+          raw->thread = std::jthread([this, cur] { Work(cur); });
+        } catch (...) {
+          workers_[cur].reset();
+          throw;
         }
-        batch = batches_.front();
-        index = batch->next++;
-        if (batch->next == batch->count) {
-          batches_.pop_front();
+        worker_count_.store(++cur, kRel);
+      }
+    } catch (...) {
+      return false;
+    }
+    return true;
+  }
+
+  TaskBatch* TrySteal(size_t self_idx, size_t total,
+                      size_t& steal_cursor) noexcept {
+    if (total <= 1 || global_queued_tokens_.load(kRlx) == 0) {
+      return nullptr;
+    }
+    const size_t offset = (++steal_cursor) % total;
+    for (size_t step = 0; step < total; ++step) {
+      const size_t victim_idx = (offset + step) % total;
+      if (victim_idx == self_idx ||
+          workers_[victim_idx]->queued_hint.load(kRlx) == 0) {
+        continue;
+      }
+      Worker& victim = *workers_[victim_idx];
+      std::unique_lock lk(victim.mu, std::try_to_lock);
+      if (lk.owns_lock()) {
+        if (TaskBatch* b = PopWorkerLocked(victim, true)) {
+          return b;
         }
       }
+    }
+    return nullptr;
+  }
+
+  static void ExecuteBatch(TaskBatch* batch,
+                           std::optional<platform::CpuSet>& current_affinity) {
+    if (const size_t idx = batch->next.fetch_add(1, kRlx); idx < batch->count) {
       Status error{Status::kSuccess};
       if (batch->affinity && batch->affinity != current_affinity) {
         if (batch->affinity->ApplyToCurrentThread()) {
@@ -161,71 +521,114 @@ class ParallelPool {
                                   "cannot apply parallel task CPU affinity");
         }
       }
-      // Affinity is a scheduling constraint, not permission to skip work.
-      // Run every submitted index even when applying it failed, while still
-      // reporting the affinity failure to the coordinator.
       const auto budget = batch->budget;
-      ScopedQueryParallelismBudget scope(budget.outstanding, budget.cpu_slots,
-                                         budget.snapshot_reads);
+      ScopedQueryParallelismBudget budget_scope(
+          budget.outstanding, budget.cpu_slots, budget.snapshot_reads);
       InheritedOocQueryScope ooc_scope(batch->ooc_scope);
-      const Status task_error = Invoke(batch->task, index);
-      if (error.ok()) {
-        error = task_error;
-      }
+      ScopedStatementDeadline deadline_scope(batch->statement_deadline_ns,
+                                             batch->statement_cancel_flag);
+      RunMorsels(*batch, idx, error);
       if (!error.ok()) {
         std::scoped_lock lock(batch->mutex);
         if (batch->error.ok()) {
           batch->error = error;
         }
       }
-      // Only the final helper takes `batch->mutex` to publish `completed` and
-      // notify: non-final helpers finish lock-free, and the coordinator waits
-      // on `completed` under `batch->mutex` so `batch` cannot be destroyed
-      // before this final unlock completes.
-      if (batch->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        std::scoped_lock lock(batch->mutex);
-        batch->completed = true;
-        batch->done.notify_one();
-      }
+    }
+    if (batch->pending_helpers.fetch_sub(1, kAcqRel) == 1) {
+      std::scoped_lock lock(batch->mutex);
+      batch->completed = true;
+      batch->done.notify_one();
     }
   }
 
-  std::mutex mutex_;
-  std::condition_variable ready_;
-  std::deque<TaskBatch*> batches_;
-  std::vector<std::jthread> threads_;
-  bool stopping_{false};
+  void Work(size_t self_idx) {
+    Worker& self = *workers_[self_idx];
+    std::optional<platform::CpuSet> current_affinity;
+    size_t steal_cursor = self_idx;
+    auto poll_work = [&]() -> TaskBatch* {
+      if (self.queued_hint.load(kRlx) != 0) {
+        std::scoped_lock lk(self.mu);
+        if (TaskBatch* b = PopWorkerLocked(self, false)) {
+          return b;
+        }
+      }
+      return TrySteal(self_idx, worker_count_.load(kAcq), steal_cursor);
+    };
+
+    for (;;) {
+      TaskBatch* batch = poll_work();
+      for (size_t spin = 0; batch == nullptr && spin < kAdaptiveSpinIters &&
+                            !stopping_.load(kAcq);
+           ++spin) {
+        CpuRelax();
+        batch = poll_work();
+      }
+      if (batch == nullptr) {
+        std::unique_lock lk(self.mu);
+        if (self.deque.size == 0) {
+          if (stopping_.load(kAcq)) {
+            return;
+          }
+          self.sleeping = true;
+          self.cv.wait(
+              lk, [&] { return self.deque.size != 0 || stopping_.load(kAcq); });
+          self.sleeping = false;
+        }
+        batch = PopWorkerLocked(self, false);
+        if (batch == nullptr) {
+          if (stopping_.load(kAcq)) {
+            return;
+          }
+          continue;
+        }
+      }
+      self.busy.store(true, kRlx);
+      ExecuteBatch(batch, current_affinity);
+      self.busy.store(false, kRlx);
+    }
+  }
+
+  alignas(64) std::mutex pool_mu_;
+  std::array<std::unique_ptr<Worker>, kHardMaxPoolWorkers> workers_{};
+  alignas(64) std::atomic<size_t> worker_count_{0};
+  alignas(64) std::atomic<size_t> dispatch_cursor_{0};
+  alignas(64) std::atomic<size_t> in_flight_batches_{0};
+  alignas(64) std::atomic<size_t> global_queued_tokens_{0};
+  alignas(64) std::atomic<bool> stopping_{false};
 };
+
 }  // namespace
 
 size_t ParallelWorkerCount(size_t tasks) {
-  size_t available = std::max(1U, std::thread::hardware_concurrency());
-  if (const auto cpus = platform::CpuSet::CurrentThread();
-      cpus && cpus->Count() > 0) {
-    available = std::min(available, static_cast<size_t>(cpus->Count()));
-  }
-  return std::min(std::max<size_t>(1, tasks),
-                  QueryParallelWorkerLimit(available));
+  const auto cpus = platform::CpuSet::CurrentThread();
+  const size_t avail = std::min(ConfiguredMaxThreads(), EffectiveCpuCap(cpus));
+  return std::min(std::max<size_t>(1, tasks), QueryParallelWorkerLimit(avail));
 }
 
 Status RunParallelTasks(size_t count, const std::function<void(size_t)>& task) {
   if (count > 1 && !running_parallel_task) {
     TaskBatch batch(task, count);
-    static ParallelPool pool;
-    if (pool.Submit(&batch)) {
-      const Status caller_error = Invoke(task, 0);
-      std::unique_lock lock(batch.mutex);
-      batch.done.wait(lock, [&] { return batch.completed; });
+    static TaskScheduler scheduler;
+    if (scheduler.Submit(&batch)) {
+      UnwindGuard finish_guard([&] { scheduler.FinishBatch(); });
+      Status caller_error = Status::kSuccess;
+      RunMorsels(batch, 0, caller_error);
+      const size_t reclaimed =
+          scheduler.ReclaimUnclaimed(&batch) + batch.unpushed_tokens;
+      if (reclaimed == 0 ||
+          batch.pending_helpers.fetch_sub(reclaimed, kAcqRel) != reclaimed) {
+        std::unique_lock lock(batch.mutex);
+        batch.done.wait(lock, [&] { return batch.completed; });
+      }
       return caller_error.ok() ? batch.error : caller_error;
     }
   }
   Status error{Status::kSuccess};
   for (size_t index = 0; index < count; ++index) {
-    const Status status = Invoke(task, index);
-    if (error.ok() && !status.ok()) {
-      error = status;
-    }
+    InvokeInto(task, index, error);
   }
   return error;
 }
+
 }  // namespace tinylamb

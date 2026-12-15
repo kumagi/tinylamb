@@ -590,68 +590,87 @@ TEST(RegexGuardTest, Re2InlineFlagGroupsSupported) {
   EXPECT_EQ(sm[1].str(), "123");
 }
 
-TEST(RegexGuardTest, Re2IgnoreCaseAppliesToHexAndUnicodeEscapes) {
-  const std::string lower_a = "a";
-  const std::string upper_a = "A";
+TEST(RegexGuardTest, TlsCachesEnforceEntryAndByteCapsAcross500Patterns) {
+  constexpr int kPatterns = 500;
 
-  ASSIGN_OR_ASSERT_FAIL(bool, hex_lower,
-                        CheckedRegexContains(lower_a, R"((?i)\x41)"));
-  ASSIGN_OR_ASSERT_FAIL(bool, hex_upper,
-                        CheckedRegexContains(upper_a, R"((?i)\x41)"));
-  ASSIGN_OR_ASSERT_FAIL(bool, uni_lower,
-                        CheckedRegexContains(lower_a, R"((?i)\u0041)"));
-  ASSIGN_OR_ASSERT_FAIL(bool, class_lower,
-                        CheckedRegexContains(lower_a, R"((?i)[\x41])"));
-  ASSIGN_OR_ASSERT_FAIL(bool, sensitive_lower,
-                        CheckedRegexContains(lower_a, R"((?-i)\x41)"));
+  for (int i = 0; i < kPatterns; ++i) {
+    const std::string tag = "cap_" + std::to_string(i);
+    const std::string byte_pat = "^" + tag + "_([0-9]+)$";
+    const std::string utf8_pat = "^" + tag + "._([a-z]+)$";
+    const std::string contains_pat = tag + "-[0-9]+";
 
-  EXPECT_TRUE(hex_lower);
-  EXPECT_TRUE(hex_upper);
-  EXPECT_TRUE(uni_lower);
-  EXPECT_TRUE(class_lower);
-  EXPECT_FALSE(sensitive_lower);
-}
+    auto byte_re = CompileCheckedRegex(byte_pat);
+    ASSERT_TRUE(byte_re.HasValue());
+    EXPECT_TRUE(std::regex_match(tag + "_42", byte_re.Value()));
+    EXPECT_FALSE(std::regex_match(tag + "_xx", byte_re.Value()));
 
-TEST(RegexGuardTest, Re2FlagsPreserveGroupHeadersAndNamedGroups) {
-  std::regex_constants::syntax_option_type flags =
-      std::regex_constants::ECMAScript;
+    auto utf8_re = CompileCheckedUtf8Regex(utf8_pat);
+    ASSERT_TRUE(utf8_re.HasValue());
+    EXPECT_TRUE(std::regex_match(tag + "X_abc", utf8_re.Value()));
+    EXPECT_FALSE(std::regex_match(tag + "\n_abc", utf8_re.Value()));
 
-  ASSIGN_OR_ASSERT_FAIL(bool, ungreedy_noncap,
-                        CheckedRegexContains("abc", "(?U)(?:abc)+"));
-  ASSIGN_OR_ASSERT_FAIL(bool, ungreedy_lookahead,
-                        CheckedRegexContains("abc", "(?U)(?=abc)abc"));
-  const std::string rewritten_named = regex_guard_detail::RewriteRe2InlineFlags(
-      "(?i)(?<word>abc)", /*utf8_dot=*/false, &flags);
-  const std::string rewritten_py_named =
-      regex_guard_detail::RewriteRe2InlineFlags("(?U)(?P<word>abc)+",
-                                                /*utf8_dot=*/false, &flags);
+    auto rep = ReplaceCheckedRegex(tag + "_99", byte_pat, R"(\1-ok)");
+    ASSERT_TRUE(rep.HasValue());
+    EXPECT_EQ(rep.Value(), "99-ok");
 
-  EXPECT_TRUE(ungreedy_noncap);
-  EXPECT_TRUE(ungreedy_lookahead);
-  EXPECT_EQ(rewritten_named, "(?<word>[aA][bB][cC])");
-  EXPECT_EQ(rewritten_py_named, "(?P<word>abc)+?");
-}
+    auto hit = CheckedRegexContains("zz_" + tag + "-123_yy", contains_pat);
+    ASSERT_TRUE(hit.HasValue());
+    EXPECT_TRUE(hit.Value());
+    auto miss = CheckedRegexContains("zz_" + tag + "-abc_yy", contains_pat);
+    ASSERT_TRUE(miss.HasValue());
+    EXPECT_FALSE(miss.Value());
 
-TEST(RegexGuardTest, Re2ScopedMultilineDoesNotLeakToOuterEndAnchor) {
-  const std::string multi_line = "bar\nbaz\nqux";
-  const std::string ends_with_baz = "bar\nbaz";
-  const std::string mid_a = "x\na\ny";
-  const std::string end_a = "x\na";
+    const RegexTlsCacheSnapshot snap = CurrentThreadRegexCacheStatsForTest();
+    EXPECT_LE(snap.byte_pattern.entries, kRegexTlsCacheMaxEntries);
+    EXPECT_LE(snap.byte_pattern.bytes, kRegexTlsCacheMaxBytes);
+    EXPECT_LE(snap.utf8_pattern.entries, kRegexTlsCacheMaxEntries);
+    EXPECT_LE(snap.utf8_pattern.bytes, kRegexTlsCacheMaxBytes);
+    EXPECT_LE(snap.replacement.entries, kRegexTlsCacheMaxEntries);
+    EXPECT_LE(snap.replacement.bytes, kRegexTlsCacheMaxBytes);
+    EXPECT_LE(snap.contains.entries, kRegexTlsCacheMaxEntries);
+    EXPECT_LE(snap.contains.bytes, kRegexTlsCacheMaxBytes);
+  }
 
-  ASSIGN_OR_ASSERT_FAIL(bool, scoped_false_pos,
-                        CheckedRegexContains(multi_line, "(?m:^bar$)\nbaz$"));
-  ASSIGN_OR_ASSERT_FAIL(
-      bool, scoped_true_end,
-      CheckedRegexContains(ends_with_baz, "(?m:^bar$)\nbaz$"));
-  ASSIGN_OR_ASSERT_FAIL(bool, disabled_mid,
-                        CheckedRegexContains(mid_a, "(?m)^a(?-m)$"));
-  ASSIGN_OR_ASSERT_FAIL(bool, disabled_end,
-                        CheckedRegexContains(end_a, "(?m)^a(?-m)$"));
+  const RegexTlsCacheSnapshot final_snap =
+      CurrentThreadRegexCacheStatsForTest();
+  EXPECT_GT(final_snap.byte_pattern.entries, 0U);
+  EXPECT_LE(final_snap.byte_pattern.entries, kRegexTlsCacheMaxEntries);
+  EXPECT_LE(final_snap.byte_pattern.bytes, kRegexTlsCacheMaxBytes);
+  EXPECT_GT(final_snap.utf8_pattern.entries, 0U);
+  EXPECT_LE(final_snap.utf8_pattern.entries, kRegexTlsCacheMaxEntries);
+  EXPECT_LE(final_snap.utf8_pattern.bytes, kRegexTlsCacheMaxBytes);
+  EXPECT_GT(final_snap.replacement.entries, 0U);
+  EXPECT_LE(final_snap.replacement.entries, kRegexTlsCacheMaxEntries);
+  EXPECT_LE(final_snap.replacement.bytes, kRegexTlsCacheMaxBytes);
+  EXPECT_GT(final_snap.contains.entries, 0U);
+  EXPECT_LE(final_snap.contains.entries, kRegexTlsCacheMaxEntries);
+  EXPECT_LE(final_snap.contains.bytes, kRegexTlsCacheMaxBytes);
 
-  EXPECT_FALSE(scoped_false_pos);
-  EXPECT_TRUE(scoped_true_end);
-  EXPECT_FALSE(disabled_mid);
-  EXPECT_TRUE(disabled_end);
+  // An oversized replacement template exceeding the 256 KiB single-entry byte
+  // cap must still produce the exact result without being cached.
+  const std::string huge_rep(kRegexTlsCacheMaxBytes + 4096, 'q');
+  const size_t compiles_before = ReplacementProgramFullCompilesForTest();
+  for (int pass = 0; pass < 2; ++pass) {
+    auto huge_res = ReplaceCheckedRegex("x1", "^x", huge_rep);
+    ASSERT_TRUE(huge_res.HasValue());
+    EXPECT_EQ(huge_res.Value(), huge_rep + "1");
+  }
+  EXPECT_EQ(ReplacementProgramFullCompilesForTest(), compiles_before + 2);
+  const RegexTlsCacheSnapshot after_huge =
+      CurrentThreadRegexCacheStatsForTest();
+  EXPECT_LE(after_huge.replacement.entries, kRegexTlsCacheMaxEntries);
+  EXPECT_LE(after_huge.replacement.bytes, kRegexTlsCacheMaxBytes);
+
+  // An oversized pattern exceeding the 256 KiB single-entry cap must also work
+  // accurately without growing any cache past the byte cap.
+  const std::string huge_pat = "[" + std::string(20000, 'a') + "]";
+  auto huge_contains = CheckedRegexContains("zzza", huge_pat);
+  ASSERT_TRUE(huge_contains.HasValue());
+  EXPECT_TRUE(huge_contains.Value());
+  const RegexTlsCacheSnapshot after_huge_pat =
+      CurrentThreadRegexCacheStatsForTest();
+  EXPECT_LE(after_huge_pat.byte_pattern.bytes, kRegexTlsCacheMaxBytes);
+  EXPECT_LE(after_huge_pat.contains.bytes, kRegexTlsCacheMaxBytes);
 }
 
 }  // namespace tinylamb

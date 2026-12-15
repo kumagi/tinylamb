@@ -4,12 +4,22 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstdint>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <ranges>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 #include "common/digest.hpp"
+#include "common/flat_hash_map.hpp"
+#include "common/hash.hpp"
 #include "common/json_string.hpp"
+#include "common/math_utils.hpp"
 
 namespace tinylamb {
 
@@ -148,6 +158,291 @@ TEST(JsonStringTest, EscapedNulIsPreservedAndRawNulIsRejected) {
   EXPECT_EQ(json_text::EncodeJsonString(*decoded), "\"a\\u0000b\"");
   const std::string raw({'"', 'a', '\0', 'b', '"'});
   EXPECT_FALSE(json_text::DecodeJsonString(raw).has_value());
+}
+
+TEST(HashUtilTest, ProducesExpectedNonDegenerateHashes) {
+  EXPECT_NE(SplitMix64(0), 0ULL);
+  EXPECT_NE(SplitMix64(1), SplitMix64(2));
+  EXPECT_EQ(SplitMix64(42), SplitMix64Finalizer(42ULL + 0x9E3779B97F4A7C15ULL));
+
+  EXPECT_NE(Fmix64(1), Fmix64(2));
+  EXPECT_EQ(Fnv1a64(""), 14695981039346656037ULL);
+  EXPECT_EQ(Fnv1a64("abc"), Fnv1a64("abc", 3));
+  EXPECT_NE(Fnv1a64("abc"), Fnv1a64("abd"));
+  EXPECT_NE(HashCombine64(10, 20), HashCombine64(20, 10));
+}
+
+TEST(FlatHashMapTest, BasicCrudAndOverwrite) {
+  FlatHashMap<uint64_t, std::string> map;
+  EXPECT_TRUE(map.empty());
+  EXPECT_EQ(map.size(), 0U);
+  EXPECT_EQ(map.MemoryBytes(), 0U);
+
+  auto [it1, ins1] = map.emplace(1, "one");
+  EXPECT_TRUE(ins1);
+  EXPECT_EQ(it1->first, 1U);
+  EXPECT_EQ(it1->second, "one");
+  auto [it1_dup, ins1_dup] = map.try_emplace(1, "ignored");
+  EXPECT_FALSE(ins1_dup);
+  EXPECT_EQ(it1_dup->second, "one");
+
+  auto [it2, ins2] = map.insert_or_assign(1, "ONE");
+  EXPECT_FALSE(ins2);
+  EXPECT_EQ(it2->second, "ONE");
+  map[2] = "two";
+  EXPECT_EQ(map.size(), 2U);
+  EXPECT_TRUE(map.contains(1));
+  EXPECT_EQ(map.at(2), "two");
+  EXPECT_THROW((void)map.at(99), std::out_of_range);
+}
+
+TEST(FlatHashMapTest, CollisionsTombstonesAndLoopErase) {
+  struct CollidingHash {
+    uint64_t operator()(int k) const noexcept {
+      return static_cast<uint64_t>(k % 3);
+    }
+  };
+  FlatHashMap<int, int, CollidingHash> map;
+  for (int i = 0; i < 64; ++i) {
+    map.emplace(i, i * 10);
+  }
+  EXPECT_EQ(map.size(), 64U);
+
+  for (int i = 0; i < 64; i += 2) {
+    EXPECT_EQ(map.erase(i), 1U);
+  }
+  EXPECT_EQ(map.size(), 32U);
+  for (int i = 0; i < 64; ++i) {
+    if (i % 2 == 0) {
+      EXPECT_FALSE(map.contains(i));
+    } else {
+      ASSERT_TRUE(map.contains(i));
+      EXPECT_EQ(map.at(i), i * 10);
+    }
+  }
+
+  for (auto it = map.begin(); it != map.end();) {
+    if (it->first % 3 == 0) {
+      it = map.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (const auto& [k, v] : map) {
+    EXPECT_NE(k % 3, 0);
+    EXPECT_EQ(v, k * 10);
+  }
+
+  map.shrink_to_fit();
+  EXPECT_GT(map.MemoryBytes(), 0U);
+  map.clear();
+  EXPECT_TRUE(map.empty());
+  map.shrink_to_fit();
+  EXPECT_EQ(map.MemoryBytes(), 0U);
+}
+
+TEST(FlatHashMapTest, CopyMoveUniquePtrAndDifferentialVsStd) {
+  FlatHashMap<uint64_t, std::unique_ptr<int>> ptr_map;
+  for (uint64_t i = 0; i < 200; ++i) {
+    ptr_map.emplace(i, std::make_unique<int>(static_cast<int>(i * 3)));
+  }
+  EXPECT_TRUE(std::ranges::any_of(
+      ptr_map, [](const auto& entry) { return *entry.second == 300; }));
+
+  FlatHashMap<uint64_t, uint64_t> dut;
+  std::unordered_map<uint64_t, uint64_t> ref;
+  uint64_t rng = 0x123456789ABCDEF0ULL;
+  for (int step = 0; step < 5000; ++step) {
+    rng = SplitMix64(rng);
+    const uint64_t key = rng % 256;
+    const uint64_t op = (rng >> 12) % 3;
+    if (op == 0) {
+      dut[key] = rng;
+      ref[key] = rng;
+    } else if (op == 1) {
+      EXPECT_EQ(dut.erase(key), ref.erase(key));
+    } else {
+      const auto it_d = dut.find(key);
+      const auto it_r = ref.find(key);
+      EXPECT_EQ(it_d == dut.end(), it_r == ref.end());
+      if (it_d != dut.end()) {
+        EXPECT_EQ(it_d->second, it_r->second);
+      }
+    }
+    EXPECT_EQ(dut.size(), ref.size());
+  }
+
+  FlatHashMap<uint64_t, uint64_t> copied(dut);
+  EXPECT_EQ(copied, dut);
+  FlatHashMap<uint64_t, uint64_t> moved(std::move(copied));
+  EXPECT_EQ(moved, dut);
+  EXPECT_TRUE(copied.empty());
+}
+
+void ExpectSameOptionalDouble(std::optional<double> actual,
+                              std::optional<double> expected, double val,
+                              int64_t digits, bool truncate) {
+  ASSERT_EQ(actual.has_value(), expected.has_value())
+      << "val=" << val << " digits=" << digits << " truncate=" << truncate;
+  if (!actual.has_value()) {
+    return;
+  }
+  if (std::isnan(*expected)) {
+    EXPECT_TRUE(std::isnan(*actual))
+        << "val=" << val << " digits=" << digits << " truncate=" << truncate;
+    return;
+  }
+  EXPECT_EQ(std::bit_cast<uint64_t>(*actual),
+            std::bit_cast<uint64_t>(*expected))
+      << "val=" << val << " digits=" << digits << " truncate=" << truncate
+      << " actual=" << *actual << " expected=" << *expected;
+}
+
+TEST(MathUtilsTest, ScaleRoundDoubleFastPathMatchesExactOnEdgeCases) {
+  constexpr double denorm = std::numeric_limits<double>::denorm_min();
+  constexpr double min_normal = std::numeric_limits<double>::min();
+  constexpr double max_val = std::numeric_limits<double>::max();
+  constexpr double inf = std::numeric_limits<double>::infinity();
+  constexpr double qnan = std::numeric_limits<double>::quiet_NaN();
+  const std::array<double, 40> kValues = {
+      0.0,
+      -0.0,
+      inf,
+      -inf,
+      qnan,
+      -qnan,
+      denorm,
+      -denorm,
+      denorm * 2.0,
+      std::nextafter(min_normal, 0.0),
+      min_normal,
+      0.005,
+      -0.005,
+      0.145,
+      -0.145,
+      0.25,
+      0.5,
+      -0.5,
+      1.005,
+      -1.005,
+      1.23,
+      -1.23,
+      1.2349999999999999,
+      -1.2349999999999999,
+      1.235,
+      -1.235,
+      1.2350000000000001,
+      -1.2350000000000001,
+      1.25,
+      -1.25,
+      2.675,
+      -2.675,
+      9.995,
+      99.995,
+      1e12,
+      -1e12,
+      1e14,
+      1e16,
+      1e100,
+      max_val,
+  };
+  constexpr std::array<int64_t, 12> kExtraDigits = {
+      -310, -309, -308, -15, -2, -1, 0, 23, 308, 324, 325, 1000};
+
+  for (const bool truncate : {false, true}) {
+    for (int64_t digits = 1; digits <= 22; ++digits) {
+      const double scale = detail::kPow10[static_cast<size_t>(digits)];
+      for (const double val : kValues) {
+        ExpectSameOptionalDouble(
+            ScaleRoundDouble(val, digits, truncate),
+            detail::ScaleRoundDoubleExact(val, digits, truncate), val, digits,
+            truncate);
+      }
+      for (const double tie : {0.005, 0.5, 1.005, 1.235, 2.675}) {
+        for (const double sign : {1.0, -1.0}) {
+          const double v = sign * tie;
+          for (const double probe :
+               {std::nextafter(v, 0.0), v, std::nextafter(v, 2.0 * v)}) {
+            ExpectSameOptionalDouble(
+                ScaleRoundDouble(probe, digits, truncate),
+                detail::ScaleRoundDoubleExact(probe, digits, truncate), probe,
+                digits, truncate);
+          }
+        }
+      }
+      for (const double boundary : {0.5 / scale, 1.0 / scale, 1.5 / scale,
+                                    1125899906842624.0 / scale}) {
+        for (const double sign : {1.0, -1.0}) {
+          const double v = sign * boundary;
+          for (const double probe :
+               {std::nextafter(v, 0.0), v, std::nextafter(v, 2.0 * v)}) {
+            ExpectSameOptionalDouble(
+                ScaleRoundDouble(probe, digits, truncate),
+                detail::ScaleRoundDoubleExact(probe, digits, truncate), probe,
+                digits, truncate);
+          }
+        }
+      }
+    }
+    for (const int64_t digits : kExtraDigits) {
+      for (const double val : kValues) {
+        ExpectSameOptionalDouble(
+            ScaleRoundDouble(val, digits, truncate),
+            detail::ScaleRoundDoubleExact(val, digits, truncate), val, digits,
+            truncate);
+      }
+    }
+  }
+}
+
+TEST(MathUtilsTest, ScaleRoundDoubleFastPathHitsCommonAndDefersTies) {
+  EXPECT_TRUE(
+      detail::TryScaleRoundDoubleFast(123.456789, 2, false).has_value());
+  EXPECT_TRUE(
+      detail::TryScaleRoundDoubleFast(-98765.4321, 2, false).has_value());
+  EXPECT_TRUE(detail::TryScaleRoundDoubleFast(123.456789, 2, true).has_value());
+  EXPECT_TRUE(
+      detail::TryScaleRoundDoubleFast(0.00123456, 6, false).has_value());
+  EXPECT_TRUE(
+      detail::TryScaleRoundDoubleFast(1.23456789e-18, 22, false).has_value());
+  EXPECT_FALSE(detail::TryScaleRoundDoubleFast(0.005, 2, false).has_value());
+  EXPECT_FALSE(detail::TryScaleRoundDoubleFast(1.005, 2, false).has_value());
+  EXPECT_FALSE(detail::TryScaleRoundDoubleFast(2.675, 2, false).has_value());
+  EXPECT_FALSE(detail::TryScaleRoundDoubleFast(1.235, 2, false).has_value());
+  EXPECT_FALSE(detail::TryScaleRoundDoubleFast(1.23, 2, true).has_value());
+  EXPECT_FALSE(detail::TryScaleRoundDoubleFast(1e16, 2, false).has_value());
+}
+
+TEST(MathUtilsTest, ScaleRoundDoubleFastPathMatchesExactDifferentialRandom) {
+  uint64_t rng = 0xD1B54A32D192ED03ULL;
+  uint64_t fast_hits = 0;
+
+  for (int i = 0; i < 10000; ++i) {
+    rng = SplitMix64(rng);
+    const uint64_t sign_bit = (rng & 1U) << 63U;
+    const uint64_t mantissa = (rng >> 12U) & ((uint64_t{1} << 52U) - 1U);
+    rng = SplitMix64(rng);
+    const int64_t digits = static_cast<int64_t>((rng % 16U) + 1U);
+    const int64_t digits_wide = static_cast<int64_t>((rng % 22U) + 1U);
+    const int exp = static_cast<int>((rng >> 16U) % 90U) - 45;
+    const uint64_t bits =
+        sign_bit | (static_cast<uint64_t>(exp + 1023) << 52U) | mantissa;
+    const double val = std::bit_cast<double>(bits);
+    const int64_t d = (i % 5 == 0) ? digits_wide : digits;
+    const bool truncate = ((rng >> 32U) & 1U) != 0U;
+
+    const auto fast = detail::TryScaleRoundDoubleFast(val, d, truncate);
+    if (fast.has_value()) {
+      ++fast_hits;
+    }
+    const auto actual = ScaleRoundDouble(val, d, truncate);
+    const auto expected = detail::ScaleRoundDoubleExact(val, d, truncate);
+
+    ExpectSameOptionalDouble(actual, expected, val, d, truncate);
+  }
+
+  EXPECT_GT(fast_hits, 6000U);
+  EXPECT_LT(fast_hits, 10000U);
 }
 
 }  // namespace tinylamb

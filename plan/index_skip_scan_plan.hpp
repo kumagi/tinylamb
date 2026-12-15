@@ -9,11 +9,6 @@
 
 namespace tinylamb {
 
-// Skip-scan access path over a secondary index.  The scan navigates the
-// index by seeking to range boundaries instead of reading the table; for a
-// constrained leading column it degenerates to a positioned range scan, and
-// the node marks the access path family that can also skip unconstrained
-// leading prefixes.  Delegates execution to the wrapped index scan plan.
 class IndexSkipScanPlan final : public PlanBase {
  public:
   explicit IndexSkipScanPlan(Plan inner) : inner_(std::move(inner)) {}
@@ -23,6 +18,9 @@ class IndexSkipScanPlan final : public PlanBase {
   IndexSkipScanPlan& operator=(IndexSkipScanPlan&&) = delete;
   ~IndexSkipScanPlan() override = default;
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kIndexSkipScan;
+  }
   Executor EmitExecutor(TransactionContext& txn) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override {
     return inner_->ContainsParameterSlots();

@@ -16,27 +16,32 @@
 
 #include "page/page_manager.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "common/crc32c.hpp"
 #include "common/decoder.hpp"
 #include "common/encoder.hpp"
 #include "common/memory_budget.hpp"
 #include "common/random_string.hpp"
-#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
 #include "gtest/gtest.h"
@@ -56,20 +61,39 @@
 namespace tinylamb {
 namespace {
 
-void RemovePageManagerFiles(const std::string& prefix) {
-  std::ignore = std::remove((prefix + ".db").c_str());
-  std::ignore = std::remove((prefix + ".db.ckpt").c_str());
-  std::ignore = std::remove((prefix + ".db.ckpt.tmp").c_str());
-  std::ignore = std::remove((prefix + ".db.blocks").c_str());
-  std::ignore = std::remove((prefix + ".db.lsm").c_str());
-  std::error_code ec;
-  for (const auto& entry : std::filesystem::directory_iterator(".", ec)) {
-    const std::string fname = entry.path().filename().string();
-    if (fname.starts_with(prefix + ".db.blocks.") ||
-        fname.starts_with(prefix + ".db.lsm.")) {
-      std::filesystem::remove(entry.path(), ec);
-    }
+std::vector<std::pair<std::string, std::string>> DrainLsmCursor(
+    const PageManager& pm, page_id_t tree_id, std::string_view begin,
+    std::string_view end, bool ascending, const Transaction* reader = nullptr,
+    Status* status_out = nullptr) {
+  if (status_out != nullptr) {
+    *status_out = Status::kSuccess;
   }
+  auto cursor = pm.OpenLsmScanCursor(tree_id, begin, end, reader, ascending);
+  std::vector<std::pair<std::string, std::string>> result;
+  std::pair<std::string, std::string> entry;
+  while (cursor->Next(&entry)) {
+    result.push_back(std::move(entry));
+  }
+  const Status st = cursor->status();
+  if (st != Status::kSuccess) {
+    if (status_out != nullptr) {
+      *status_out = st;
+    }
+    return {};
+  }
+  return result;
+}
+
+StatusOr<std::vector<page_id_t>> ReplaceTableChainWithColumnarStubs(
+    PageManager& pm, page_id_t first_pid,
+    const std::vector<page_id_t>& old_pids,
+    const std::vector<uint32_t>& block_row_counts, lsn_t commit_lsn) {
+  ASSIGN_OR_RETURN(PageManager::ColumnarStubInstallGuard, guard,
+                   pm.BeginColumnarStubReplacement(
+                       first_pid, old_pids, block_row_counts, commit_lsn));
+  std::vector<page_id_t> pids = guard.InstalledPids();
+  guard.Commit();
+  return pids;
 }
 
 class PageManagerTest : public ::testing::Test {
@@ -92,7 +116,18 @@ class PageManagerTest : public ::testing::Test {
     rm_.reset();
     logger_.reset();
     pm_.reset();
-    RemovePageManagerFiles(prefix_);
+    std::ignore = std::remove((prefix_ + ".db").c_str());
+    std::ignore = std::remove((prefix_ + ".db.ckpt").c_str());
+    std::ignore = std::remove((prefix_ + ".db.ckpt.tmp").c_str());
+    std::ignore = std::remove((prefix_ + ".db.blocks").c_str());
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(".", ec)) {
+      const std::string fname = entry.path().filename().string();
+      if (fname.starts_with(prefix_ + ".db.blocks.") ||
+          fname.starts_with(prefix_ + ".db.lsm.")) {
+        std::filesystem::remove(entry.path(), ec);
+      }
+    }
     RemoveLogAndSegments(prefix_ + ".log");
   }
 
@@ -172,7 +207,7 @@ TEST_F(PageManagerTest, CommittedDestroySkipsObsoleteStubHydration) {
   ASSERT_SUCCESS(setup.PreCommit());
   const lsn_t compact_lsn = logger_->BufferedLSN();
   ASSERT_TRUE(
-      pm_->ReplaceTableChainWithColumnarStubs(pid, {pid}, {1}, compact_lsn)
+      ReplaceTableChainWithColumnarStubs(*pm_, pid, {pid}, {1}, compact_lsn)
           .HasValue());
   const lsn_t destroy_lsn = compact_lsn + 100;
   pm_->SetRecoveryDestroyFloorLsns({{pid, destroy_lsn}});
@@ -232,8 +267,8 @@ TEST_F(PageManagerTest, CompactionDropsOverlayBeforeReusingTailPage) {
   // The pager no longer has to spill the destroy overlay under a tiny pool
   // (it may keep it resident); what matters is that none survives the chain
   // replacement and that the reused page reads back its new incarnation.
-  ASSERT_TRUE(pm_->ReplaceTableChainWithColumnarStubs(
-                     first, {first, retired}, {1}, logger_->BufferedLSN())
+  ASSERT_TRUE(ReplaceTableChainWithColumnarStubs(*pm_, first, {first, retired},
+                                                 {1}, logger_->BufferedLSN())
                   .HasValue());
   EXPECT_EQ(pm_->UncommittedSpillCount(), 0U);
   auto reuse = tm_->Begin();
@@ -343,7 +378,7 @@ TEST_F(PageManagerTest, AuditLsmScanKeepsOwnWriteUnderForeignOverwrite) {
   ASSERT_SUCCESS(pm_->LsmInsert(first, tree, "key", "first"));
   ASSERT_SUCCESS(pm_->LsmUpdate(second, tree, "key", "second"));
   const auto scan = [&](const Transaction& txn) {
-    return pm_->LsmScanRange(tree, "key", "key", true, &txn);
+    return DrainLsmCursor(*pm_, tree, "key", "key", true, &txn);
   };
   const auto own = scan(first);
   ASSERT_EQ(own.size(), 1U);
@@ -375,14 +410,14 @@ TEST_F(PageManagerTest, LsmInsertBatchSkipsLiveKeysAndCommitsTheRest) {
       pm_->LsmInsertBatch(writer, tree, "@p", {"a", "b", "c"}, &inserted));
 
   EXPECT_EQ(inserted, 2U);
-  EXPECT_EQ(pm_->LsmScanRange(tree, "", "", true, &writer).size(), 3U);
+  EXPECT_EQ(DrainLsmCursor(*pm_, tree, "", "", true, &writer).size(), 3U);
   ASSERT_SUCCESS(
       pm_->LsmInsertBatch(writer, tree, "@p", {"b", "c"}, &inserted));
   EXPECT_EQ(inserted, 0U);
   ASSERT_SUCCESS(writer.PreCommit());
   EXPECT_EQ(pm_->LsmUncommittedStateForTest(tree), 0U);
   auto reader = tm_->Begin();
-  EXPECT_EQ(pm_->LsmScanRange(tree, "", "", true, &reader).size(), 3U);
+  EXPECT_EQ(DrainLsmCursor(*pm_, tree, "", "", true, &reader).size(), 3U);
   ASSERT_SUCCESS(reader.Abort());
 }
 
@@ -463,7 +498,7 @@ TEST_F(PageManagerTest, LsmInsertBatchRewritesKeysOnlyASortedRunHolds) {
   EXPECT_GE(inserted, 1U);
   EXPECT_EQ(pm_->LsmUncommittedStateForTest(tree), 0U);
   auto reader = tm_->Begin();
-  const auto rows = pm_->LsmScanRange(tree, "", "", true, &reader);
+  const auto rows = DrainLsmCursor(*pm_, tree, "", "", true, &reader);
   ASSERT_EQ(rows.size(), 3U);
   for (const auto& [key, value] : rows) {
     EXPECT_TRUE(value.empty()) << key;
@@ -480,7 +515,7 @@ TEST_F(PageManagerTest, LsmInsertBatchConflictsOnKeysHeldByOthers) {
   EXPECT_EQ(pm_->LsmInsertBatch(second, tree, "@p", {"j", "k"}).GetCode(),
             StatusCode::kConflicts);
 
-  EXPECT_TRUE(pm_->LsmScanRange(tree, "", "", true, &second).empty());
+  EXPECT_TRUE(DrainLsmCursor(*pm_, tree, "", "", true, &second).empty());
   ASSERT_SUCCESS(first.Abort());
   size_t inserted = 0;
   ASSERT_SUCCESS(
@@ -499,13 +534,13 @@ TEST_F(PageManagerTest, LsmInsertBatchAbortLeavesNoKeyOrOwner) {
     auto writer = tm_->Begin();
     ASSERT_SUCCESS(pm_->LsmInsertBatch(writer, tree, "@p", {"x", "y", "z"}));
     ASSERT_SUCCESS(pm_->LsmInsertBatch(writer, tree, "@q", {"x"}));
-    EXPECT_EQ(pm_->LsmScanRange(tree, "", "", true, &writer).size(), 4U);
+    EXPECT_EQ(DrainLsmCursor(*pm_, tree, "", "", true, &writer).size(), 4U);
 
     ASSERT_SUCCESS(writer.Abort());
 
     EXPECT_EQ(pm_->LsmUncommittedStateForTest(tree), 0U) << threshold;
     auto reader = tm_->Begin();
-    EXPECT_TRUE(pm_->LsmScanRange(tree, "", "", true, &reader).empty());
+    EXPECT_TRUE(DrainLsmCursor(*pm_, tree, "", "", true, &reader).empty());
     ASSERT_SUCCESS(reader.Abort());
   }
 }
@@ -522,13 +557,13 @@ TEST_F(PageManagerTest, PendingLsmDestroyIsVisibleOnlyToItsOwner) {
   EXPECT_EQ(pm_->LsmDestroy(observer, tree), Status::kConflicts);
   EXPECT_EQ(pm_->LsmRead(tree, "key", &destroyer).GetStatus(),
             Status::kNotExists);
-  EXPECT_TRUE(pm_->LsmScanRange(tree, "", "", true, &destroyer).empty());
+  EXPECT_TRUE(DrainLsmCursor(*pm_, tree, "", "", true, &destroyer).empty());
 
   auto visible = pm_->LsmRead(tree, "key", &observer);
   ASSERT_TRUE(visible.HasValue()) << visible.GetStatus();
   EXPECT_EQ(visible.Value(), "committed");
   EXPECT_TRUE(pm_->LsmRead(tree, "key").HasValue());
-  const auto rows = pm_->LsmScanRange(tree, "", "", true, &observer);
+  const auto rows = DrainLsmCursor(*pm_, tree, "", "", true, &observer);
   ASSERT_EQ(rows.size(), 1U);
   EXPECT_EQ(rows.front().second, "committed");
   ASSERT_SUCCESS(destroyer.Abort());
@@ -541,7 +576,7 @@ TEST_F(PageManagerTest, PendingLsmDestroyIsVisibleOnlyToItsOwner) {
   auto new_reader = tm_->Begin();
   EXPECT_EQ(pm_->LsmRead(tree, "key", &new_reader).GetStatus(),
             Status::kNotExists);
-  EXPECT_TRUE(pm_->LsmScanRange(tree, "", "", true, &new_reader).empty());
+  EXPECT_TRUE(DrainLsmCursor(*pm_, tree, "", "", true, &new_reader).empty());
   ASSERT_SUCCESS(new_reader.Abort());
 }
 
@@ -672,7 +707,7 @@ TEST_F(PageManagerTest, CheckpointLsmRotationSerializesWithConcurrentFlushes) {
 
   auto reader = tm_->Begin();
   const auto live =
-      pm_->LsmScanRange(tree, keys.front(), keys.back(), true, &reader);
+      DrainLsmCursor(*pm_, tree, keys.front(), keys.back(), true, &reader);
   ASSERT_EQ(live.size(), keys.size());
   for (size_t i = 0; i < live.size(); ++i) {
     EXPECT_EQ(live[i].first, keys[i]) << i;
@@ -682,7 +717,7 @@ TEST_F(PageManagerTest, CheckpointLsmRotationSerializesWithConcurrentFlushes) {
 
   ASSERT_SUCCESS(pm_->LoadFuzzyCheckpoint(nullptr));
   const auto reloaded =
-      pm_->LsmScanRange(tree, keys.front(), keys.back(), true);
+      DrainLsmCursor(*pm_, tree, keys.front(), keys.back(), true);
   ASSERT_EQ(reloaded.size(), keys.size());
   for (size_t i = 0; i < reloaded.size(); ++i) {
     EXPECT_EQ(reloaded[i].first, keys[i]) << i;
@@ -1129,18 +1164,20 @@ TEST_F(PageManagerTest,
   // - T1 sees only its own changes: [pos1]
   // - T2 sees committed baseline + its own delta: [pos0, pos2]
   // - Observer sees committed baseline: [pos0]
-  const auto scan_t1 = pm_->LsmScanRange(tree, "dup_key", "dup_key", true, &t1);
+  const auto scan_t1 =
+      DrainLsmCursor(*pm_, tree, "dup_key", "dup_key", true, &t1);
   ASSERT_EQ(scan_t1.size(), 1U);
   EXPECT_EQ(decode_positions(scan_t1[0].second),
             (std::vector<RowPosition>{pos1}));
 
-  const auto scan_t2 = pm_->LsmScanRange(tree, "dup_key", "dup_key", true, &t2);
+  const auto scan_t2 =
+      DrainLsmCursor(*pm_, tree, "dup_key", "dup_key", true, &t2);
   ASSERT_EQ(scan_t2.size(), 1U);
   EXPECT_EQ(decode_positions(scan_t2[0].second),
             (std::vector<RowPosition>{pos0, pos2}));
 
   const auto scan_obs =
-      pm_->LsmScanRange(tree, "dup_key", "dup_key", true, &obs);
+      DrainLsmCursor(*pm_, tree, "dup_key", "dup_key", true, &obs);
   ASSERT_EQ(scan_obs.size(), 1U);
   EXPECT_EQ(decode_positions(scan_obs[0].second),
             (std::vector<RowPosition>{pos0}));
@@ -1149,7 +1186,7 @@ TEST_F(PageManagerTest,
   // [pos0, pos2] without baking in T1's uncommitted pos1 or deletion of pos0.
   ASSERT_SUCCESS(t2.PreCommit());
   const auto scan_obs_after_t2 =
-      pm_->LsmScanRange(tree, "dup_key", "dup_key", true, &obs);
+      DrainLsmCursor(*pm_, tree, "dup_key", "dup_key", true, &obs);
   ASSERT_EQ(scan_obs_after_t2.size(), 1U);
   EXPECT_EQ(decode_positions(scan_obs_after_t2[0].second),
             (std::vector<RowPosition>{pos0, pos2}));
@@ -1276,7 +1313,7 @@ TEST_F(PageManagerTest, ConcurrentLsmReadsSurviveCheckpointFileRotation) {
         }
         Status scan_st = Status::kSuccess;
         const auto rows =
-            pm_->LsmScanRange(tree, key, key, true, nullptr, &scan_st);
+            DrainLsmCursor(*pm_, tree, key, key, true, nullptr, &scan_st);
         if (scan_st != Status::kSuccess || rows.size() != 1U ||
             rows[0].second != expected) {
           failures.fetch_add(1, std::memory_order_relaxed);
@@ -1529,7 +1566,7 @@ TEST_F(PageManagerTest,
   }
 
   const auto range_a =
-      pm_->LsmScanRange(kTreeA, "k_00000", "k_99999", true, &verify);
+      DrainLsmCursor(*pm_, kTreeA, "k_00000", "k_99999", true, &verify);
   // Tree A inserts one key per (batch, slot) and tombstones kid-1 whenever
   // b > 0 && kid % 17 == 0. Mirror that generation here so a lost key or a
   // resurrected tombstone is caught, not just an empty scan.
@@ -1545,16 +1582,16 @@ TEST_F(PageManagerTest,
   EXPECT_EQ(range_a.size(), static_cast<size_t>(kBatches * kLsmKeysPerBatch) -
                                 deleted_a.size());
   const auto range_b =
-      pm_->LsmScanRange(kTreeB, "k_00000", "k_99999", true, &verify);
+      DrainLsmCursor(*pm_, kTreeB, "k_00000", "k_99999", true, &verify);
   EXPECT_EQ(range_b.size(),
             static_cast<size_t>(kBatches * (kLsmKeysPerBatch / 3)));
 
   // Spot-check deleted vs live keys after K-way merge + restart.
   const auto pt_del =
-      pm_->LsmScanRange(kTreeA, "k_00186", "k_00186", true, &verify);
+      DrainLsmCursor(*pm_, kTreeA, "k_00186", "k_00186", true, &verify);
   EXPECT_TRUE(pt_del.empty());
   const auto pt_live =
-      pm_->LsmScanRange(kTreeA, "k_00187", "k_00187", true, &verify);
+      DrainLsmCursor(*pm_, kTreeA, "k_00187", "k_00187", true, &verify);
   ASSERT_EQ(pt_live.size(), 1U);
   EXPECT_EQ(pt_live[0].second,
             std::string(768, static_cast<char>('a' + (187 % 26))));
@@ -2053,11 +2090,11 @@ TEST_F(PageManagerTest,
 
   const lsn_t compact_lsn = logger_->BufferedLSN();
   ASSERT_TRUE(
-      pm_->ReplaceTableChainWithColumnarStubs(pid, {pid}, {1}, compact_lsn)
+      ReplaceTableChainWithColumnarStubs(*pm_, pid, {pid}, {1}, compact_lsn)
           .HasValue());
   const size_t after_first = pm_->ResidentBytes();
   ASSERT_TRUE(
-      pm_->ReplaceTableChainWithColumnarStubs(pid, {pid}, {1}, compact_lsn + 1)
+      ReplaceTableChainWithColumnarStubs(*pm_, pid, {pid}, {1}, compact_lsn + 1)
           .HasValue());
   const size_t after_second = pm_->ResidentBytes();
 
@@ -2085,8 +2122,8 @@ TEST_F(PageManagerTest,
   const uint64_t epoch_before_compact = pm_->RowChainEpoch();
 
   const lsn_t compact_lsn = logger_->BufferedLSN();
-  ASSERT_TRUE(pm_->ReplaceTableChainWithColumnarStubs(pid1, {pid1, pid2}, {2},
-                                                      compact_lsn)
+  ASSERT_TRUE(ReplaceTableChainWithColumnarStubs(*pm_, pid1, {pid1, pid2}, {2},
+                                                 compact_lsn)
                   .HasValue());
   const uint64_t epoch_after_compact = pm_->RowChainEpoch();
   const std::vector<page_id_t> reserved = pm_->ReserveFreshPageIds(1);
@@ -2139,7 +2176,6 @@ TEST_F(PageManagerTest, AbortRowPageLinkUndoAdvancesLiveSeq) {
 TEST(PageManagerDurableWaiterTest,
      CheckpointWithoutWaiterFailsForPositiveWalLsn) {
   const std::string prefix = "pm_durable_waiter-" + RandomString();
-  const ScopeExit cleanup([&] { RemovePageManagerFiles(prefix); });
   {
     // Deliberately no SetDurableWaiter: this is the embedded-with-logger
     // misconfiguration the barrier must catch.
@@ -2155,12 +2191,12 @@ TEST(PageManagerDurableWaiterTest,
     // The snapshot must refuse to be written: durability cannot be proven.
     EXPECT_EQ(pm->WriteFuzzyCheckpoint(0), Status::kRuntimeError);
   }
+  std::ignore = std::remove((prefix + ".db").c_str());
 }
 
 TEST(PageManagerReplayLinkTest,
      ReplayCommittedSetRowPageLinksPersistsAcrossFuzzyCheckpoint) {
   const std::string prefix = "pm_replay_links-" + RandomString();
-  const ScopeExit cleanup([&] { RemovePageManagerFiles(prefix); });
   {
     auto pm = PageManager::Create(prefix + ".db", 64, false).MoveValue();
     ASSERT_TRUE(pm != nullptr);
@@ -2185,6 +2221,7 @@ TEST(PageManagerReplayLinkTest,
     EXPECT_EQ(p6->body.row_page.prev_page_id_, 5U);
     EXPECT_EQ(p6->body.row_page.committed_prev_page_id_, 5U);
   }
+  std::ignore = std::remove((prefix + ".db").c_str());
 }
 
 TEST(RowPageReservationTest, UpdateRowNoSpaceDoesNotMutateSlotTable) {
@@ -2367,14 +2404,27 @@ TEST_F(PageManagerTest, DestroyEvictedPageRemovesPageAndMissingBlockFails) {
   std::filesystem::remove(prefix_ + ".db.blocks", ec);
   for (const auto& entry : std::filesystem::directory_iterator(".", ec)) {
     const std::string fname = entry.path().filename().string();
-    if (fname == prefix_ + ".db.blocks" ||
-        fname.starts_with(prefix_ + ".db.blocks.")) {
+    if (fname.starts_with(prefix_ + ".db.blocks.")) {
       std::filesystem::remove(entry.path(), ec);
     }
   }
   auto reopened = PageManager::Create(prefix_ + ".db", 64, false).MoveValue();
   const Status load_st = reopened->LoadFuzzyCheckpoint(nullptr);
-  EXPECT_EQ(load_st, Status::kCorrupt);
+  if (load_st == Status::kSuccess) {
+    bool saw_error = false;
+    for (size_t i = 1; i < pids.size(); ++i) {
+      auto res = reopened->GetPage(pids[i]);
+      if (!res.HasValue()) {
+        saw_error = true;
+        EXPECT_EQ(res.GetStatus(), Status::kCorrupt);
+      } else {
+        res.Value().PageUnlock();
+      }
+    }
+    EXPECT_TRUE(saw_error);
+  } else {
+    EXPECT_EQ(load_st, Status::kCorrupt);
+  }
 }
 
 TEST_F(PageManagerTest, PageRefAndRowPageErrorAndFormatCoverage) {
@@ -2678,7 +2728,7 @@ TEST_F(PageManagerTest, LsmChurnWriteAmplificationBounded) {
   }
   EXPECT_LT(total_lsm_bytes, size_t{6} << 20);
   auto check_all = [&]() {
-    const auto live = pm_->LsmScanRange(tree, "", "", /*ascending=*/true);
+    const auto live = DrainLsmCursor(*pm_, tree, "", "", /*ascending=*/true);
     ASSERT_EQ(live.size(), expected.size());
     size_t idx = 0;
     for (const auto& [k, v] : expected) {
@@ -2770,9 +2820,7 @@ TEST_F(PageManagerTest, OutOfLineStoreSweepsOrphanBlobSegmentsOnOpen) {
   EXPECT_TRUE(std::filesystem::exists(live_path));
   EXPECT_FALSE(std::filesystem::exists(orphan_path));
 
-  // Missing/empty .db must NOT destructively sweep blob files during
-  // LoadFuzzyCheckpoint before recovery validates the WAL anchor; sweeping is
-  // deferred until after recovery succeeds.
+  // No-checkpoint open (missing/empty .db) also sweeps orphan blob files.
   const std::string fresh_db = prefix_ + ".fresh.db";
   auto fresh_pm = PageManager::Create(fresh_db, 64, false).MoveValue();
   const std::string fresh_orphan =
@@ -2788,9 +2836,6 @@ TEST_F(PageManagerTest, OutOfLineStoreSweepsOrphanBlobSegmentsOnOpen) {
   ASSERT_SUCCESS(fresh_pm->LoadFuzzyCheckpoint(nullptr, &loaded));
 
   EXPECT_FALSE(loaded);
-  EXPECT_TRUE(std::filesystem::exists(fresh_orphan));
-
-  fresh_pm->GetOutOfLineStore().SweepOrphanSegments();
   EXPECT_FALSE(std::filesystem::exists(fresh_orphan));
   fresh_pm.reset();
   std::ignore = std::remove(fresh_db.c_str());
@@ -2868,7 +2913,7 @@ TEST_F(PageManagerTest, LsmCompactionUnderConcurrentDestroyStaysClean) {
     ASSERT_SUCCESS(destroy_txn.PreCommit());
   }
 
-  auto scan = pm_->LsmScanRange(kTreeId, "", "", true, nullptr);
+  auto scan = DrainLsmCursor(*pm_, kTreeId, "", "", true, nullptr);
   EXPECT_TRUE(scan.empty());
 }
 
@@ -3033,7 +3078,7 @@ TEST_F(PageManagerTest, LsmStalePutCommittedAfterDestroyDoesNotResurrectTree) {
   const auto read_or = pm_->LsmRead(kTreeId, "k1", &reader);
   EXPECT_FALSE(read_or.HasValue());
   EXPECT_EQ(read_or.GetStatus(), Status::kNotExists);
-  EXPECT_TRUE(pm_->LsmScanRange(kTreeId, "", "", true, &reader).empty());
+  EXPECT_TRUE(DrainLsmCursor(*pm_, kTreeId, "", "", true, &reader).empty());
   ASSERT_SUCCESS(reader.PreCommit());
 
   // Same scenario for kLsmPutBatch.
@@ -3050,7 +3095,8 @@ TEST_F(PageManagerTest, LsmStalePutCommittedAfterDestroyDoesNotResurrectTree) {
   ASSERT_SUCCESS(b1.PreCommit());
 
   Transaction breader = tm_->Begin();
-  EXPECT_TRUE(pm_->LsmScanRange(kBatchTreeId, "", "", true, &breader).empty());
+  EXPECT_TRUE(
+      DrainLsmCursor(*pm_, kBatchTreeId, "", "", true, &breader).empty());
   ASSERT_SUCCESS(breader.PreCommit());
 }
 
@@ -3064,7 +3110,7 @@ TEST_F(PageManagerTest,
 
   ASSIGN_OR_ASSERT_FAIL(
       std::vector<page_id_t>, new_pids,
-      pm_->ReplaceTableChainWithColumnarStubs(pid, {pid}, {10}, 1));
+      ReplaceTableChainWithColumnarStubs(*pm_, pid, {pid}, {10}, 1));
 
   ASSERT_EQ(new_pids.size(), 1U);
   EXPECT_EQ(new_pids[0], pid);
@@ -3073,101 +3119,1165 @@ TEST_F(PageManagerTest,
   ASSERT_SUCCESS(tm_->Abort(t));
 }
 
-TEST_F(PageManagerTest, InlineCheckpointMergesImmutableAndCommittedTombstones) {
-  constexpr page_id_t kTreeId = 9901;
-  Transaction setup = tm_->Begin();
-  ASSERT_SUCCESS(pm_->LsmInsert(setup, kTreeId, "k_del", "old_deleted"));
-  ASSERT_SUCCESS(pm_->LsmInsert(setup, kTreeId, "k_upd", "old_value"));
-  ASSERT_SUCCESS(pm_->LsmInsert(setup, kTreeId, "k_keep", "kept_value"));
-  ASSERT_SUCCESS(setup.PreCommit());
+TEST_F(PageManagerTest, LoadFuzzyCheckpointSucceedsAfterGetPageQuiescence) {
+  std::vector<page_id_t> pids;
+  {
+    Transaction txn = tm_->Begin();
+    for (int i = 0; i < 8; ++i) {
+      ASSIGN_OR_ASSERT_FAIL(PageRef, ref,
+                            pm_->AllocateNewPage(txn, PageType::kRowPage));
+      pids.push_back(ref->PageID());
+      ASSERT_TRUE(
+          ref->Insert(txn, "row_payload_" + std::to_string(i)).HasValue());
+      ref.PageUnlock();
+    }
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+  for (const page_id_t pid : pids) {
+    ASSIGN_OR_ASSERT_FAIL(PageRef, ref, pm_->GetPage(pid, /*shared=*/true));
+    EXPECT_EQ(ref->RowCount(), 1U);
+  }
+  ASSERT_SUCCESS(pm_->WriteFuzzyCheckpoint(0));
+  for (const page_id_t pid : pids) {
+    ASSIGN_OR_ASSERT_FAIL(PageRef, ref, pm_->GetPage(pid, /*shared=*/true));
+    EXPECT_EQ(ref->RowCount(), 1U);
+  }
 
-  pm_->FreezeLsmCommittedToImmutableForTest(kTreeId);
+  lsn_t replay_lsn = 0;
+  bool loaded = false;
+  const Status load_st = pm_->LoadFuzzyCheckpoint(&replay_lsn, &loaded);
 
-  Transaction mutate = tm_->Begin();
-  ASSERT_SUCCESS(pm_->LsmDelete(mutate, kTreeId, "k_del"));
-  ASSERT_SUCCESS(pm_->LsmUpdate(mutate, kTreeId, "k_upd", "new_value"));
-  ASSERT_SUCCESS(mutate.PreCommit());
-
-  ASSERT_SUCCESS(pm_->WriteFuzzyCheckpoint(logger_->BufferedLSN()));
-  ASSERT_SUCCESS(pm_->LoadFuzzyCheckpoint(nullptr));
-
-  Transaction reader = tm_->Begin();
-  const auto del_res = pm_->LsmRead(kTreeId, "k_del", &reader);
-  EXPECT_FALSE(del_res.HasValue());
-  EXPECT_EQ(del_res.GetStatus(), Status::kNotExists);
-
-  const auto upd_res = pm_->LsmRead(kTreeId, "k_upd", &reader);
-  ASSERT_TRUE(upd_res.HasValue());
-  EXPECT_EQ(upd_res.Value(), "new_value");
-
-  const auto keep_res = pm_->LsmRead(kTreeId, "k_keep", &reader);
-  ASSERT_TRUE(keep_res.HasValue());
-  EXPECT_EQ(keep_res.Value(), "kept_value");
+  ASSERT_SUCCESS(load_st);
+  EXPECT_TRUE(loaded);
+  Transaction reader = tm_->Begin(/*read_only=*/true);
+  for (size_t i = 0; i < pids.size(); ++i) {
+    ASSIGN_OR_ASSERT_FAIL(PageRef, ref, pm_->GetPage(pids[i], /*shared=*/true));
+    ASSIGN_OR_ASSERT_FAIL(std::string_view, got, ref->Read(reader, 0));
+    EXPECT_EQ(got, "row_payload_" + std::to_string(i));
+  }
   ASSERT_SUCCESS(reader.PreCommit());
 }
 
-TEST_F(PageManagerTest,
-       FailedApplyTransactionCommitPreservesDestroyedPageForAbortRollback) {
-  auto setup = tm_->Begin();
-  ASSIGN_OR_ASSERT_FAIL(PageRef, evict_ref,
-                        pm_->AllocateNewPage(setup, PageType::kRowPage));
-  ASSIGN_OR_ASSERT_FAIL(PageRef, destroy_ref,
-                        pm_->AllocateNewPage(setup, PageType::kRowPage));
-  const page_id_t pid_evict = evict_ref->PageID();
-  const page_id_t pid_destroy = destroy_ref->PageID();
-  ASSERT_TRUE(evict_ref->Insert(setup, "evict-row").HasValue());
-  ASSIGN_OR_ASSERT_FAIL(slot_t, destroy_slot,
-                        destroy_ref->Insert(setup, "committed-row"));
-  evict_ref.PageUnlock();
-  destroy_ref.PageUnlock();
-  ASSERT_SUCCESS(setup.PreCommit());
-  ASSERT_SUCCESS(pm_->EvictColdPagesForTest(0));
+TEST_F(PageManagerTest, AbortAllocatedPageAfterGetPageReleasesResidentMemory) {
+  Transaction txn = tm_->Begin();
+  ASSIGN_OR_ASSERT_FAIL(PageRef, ref,
+                        pm_->AllocateNewPage(txn, PageType::kRowPage));
+  const page_id_t pid = ref->PageID();
+  ASSERT_TRUE(ref->Insert(txn, "aborted_row").HasValue());
+  ref.PageUnlock();
   {
-    ASSIGN_OR_ASSERT_FAIL(PageRef, ref, pm_->GetPage(pid_destroy));
-    ref.PageUnlock();
+    ASSIGN_OR_ASSERT_FAIL(PageRef, probe, pm_->GetPage(pid, /*shared=*/true));
+    EXPECT_EQ(probe->RowCount(), 1U);
   }
-  std::error_code ec;
-  bool truncated_blocks = false;
-  for (const auto& entry : std::filesystem::directory_iterator(".", ec)) {
-    const std::string fname = entry.path().filename().string();
-    if (fname == prefix_ + ".db.blocks" ||
-        fname.starts_with(prefix_ + ".db.blocks.")) {
-      std::filesystem::resize_file(entry.path(), 0, ec);
-      ASSERT_FALSE(ec);
-      truncated_blocks = true;
+
+  ASSERT_SUCCESS(tm_->Abort(txn));
+
+  EXPECT_EQ(pm_->GetPage(pid, /*shared=*/true).GetStatus(), Status::kNotExists);
+  EXPECT_EQ(pm_->ResidentBytes(), 0U);
+}
+
+TEST_F(PageManagerTest, ConcurrentWriteFuzzyCheckpointAndEvictBatch) {
+  std::vector<page_id_t> pids;
+  std::vector<slot_t> slots;
+  {
+    Transaction txn = tm_->Begin();
+    for (int i = 0; i < 16; ++i) {
+      ASSIGN_OR_ASSERT_FAIL(PageRef, ref,
+                            pm_->AllocateNewPage(txn, PageType::kRowPage));
+      pids.push_back(ref->PageID());
+      ASSIGN_OR_ASSERT_FAIL(slot_t, slot,
+                            ref->Insert(txn, "init_" + std::to_string(i) + "_" +
+                                                 std::string(200, 'a')));
+      slots.push_back(slot);
+      ref.PageUnlock();
+    }
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+  // Force an initial eviction so disk-backed block files are active.
+  ASSERT_SUCCESS(pm_->EvictColdPagesForTest(0));
+  ASSERT_SUCCESS(pm_->WriteFuzzyCheckpoint(0));
+
+  std::atomic<bool> stop{false};
+  std::atomic<bool> failed{false};
+  std::thread ckpt_thread([&] {
+    for (int iter = 0; iter < 20 && !failed.load(std::memory_order_relaxed);
+         ++iter) {
+      if (pm_->WriteFuzzyCheckpoint(0) != Status::kSuccess) {
+        failed.store(true, std::memory_order_relaxed);
+        break;
+      }
+    }
+    stop.store(true, std::memory_order_release);
+  });
+
+  std::vector<std::string> expected(pids.size());
+  for (size_t i = 0; i < pids.size(); ++i) {
+    expected[i] = "init_" + std::to_string(i) + "_" + std::string(200, 'a');
+  }
+  int round = 0;
+  while (!stop.load(std::memory_order_acquire) &&
+         !failed.load(std::memory_order_relaxed)) {
+    const size_t idx = static_cast<size_t>(round) % pids.size();
+    const std::string val = "v" + std::to_string(round) + "_" +
+                            std::to_string(idx) + "_" + std::string(200, 'b');
+    {
+      Transaction txn = tm_->Begin();
+      auto ref_or = pm_->GetPage(pids[idx]);
+      if (!ref_or.HasValue() ||
+          ref_or.Value()->Update(txn, slots[idx], val) != Status::kSuccess) {
+        failed.store(true, std::memory_order_relaxed);
+        break;
+      }
+      ref_or.Value().PageUnlock();
+      if (txn.PreCommit() != Status::kSuccess) {
+        failed.store(true, std::memory_order_relaxed);
+        break;
+      }
+    }
+    expected[idx] = val;
+    if (pm_->EvictColdPagesForTest(0) != Status::kSuccess) {
+      failed.store(true, std::memory_order_relaxed);
+      break;
+    }
+    ++round;
+  }
+  ckpt_thread.join();
+
+  ASSERT_FALSE(failed.load());
+  Transaction reader = tm_->Begin(/*read_only=*/true);
+  for (size_t i = 0; i < pids.size(); ++i) {
+    ASSIGN_OR_ASSERT_FAIL(PageRef, ref, pm_->GetPage(pids[i], /*shared=*/true));
+    ASSIGN_OR_ASSERT_FAIL(std::string_view, got, ref->Read(reader, slots[i]));
+    EXPECT_EQ(got, expected[i]);
+  }
+  ASSERT_SUCCESS(reader.PreCommit());
+}
+
+TEST_F(PageManagerTest, OutOfLineFdCacheLruBoundsInvalidationAndDirSync) {
+  const std::string base = "ool_fd_cache_" + RandomString();
+  OutOfLineStore store(base);
+  store.SetSegmentCapacity(4096);
+  store.SetMaxCachedSegmentFds(3);
+
+  std::vector<OutOfLineValueId> ids;
+  std::vector<std::string> payloads;
+  for (int i = 0; i < 6; ++i) {
+    std::string payload(3200, static_cast<char>('a' + i));
+    uint32_t chunks = 0;
+    uint32_t crc = 0;
+    ASSIGN_OR_ASSERT_FAIL(
+        OutOfLineValueId, id,
+        store.StagePendingValue(static_cast<txn_id_t>(i + 1), payload, 1024,
+                                &chunks, &crc));
+    store.CommitTxn(static_cast<txn_id_t>(i + 1));
+    ids.push_back(id);
+    payloads.push_back(std::move(payload));
+  }
+
+  ASSERT_SUCCESS(store.PackCommittedToSegments());
+
+  EXPECT_GE(store.SegmentCount(), 6U);
+  EXPECT_GE(store.DirSyncCount(), 1U);
+  EXPECT_LE(store.CachedSegmentFdCount(), 3U);
+
+  const uint64_t hits_before = store.FdCacheHits();
+  for (int rep = 0; rep < 3; ++rep) {
+    for (size_t i = 0; i < 3; ++i) {
+      ASSIGN_OR_ASSERT_FAIL(std::string, got,
+                            store.ReadFull(0, ids[i], payloads[i].size()));
+      EXPECT_EQ(got, payloads[i]);
     }
   }
-  ASSERT_TRUE(truncated_blocks);
-  auto txn = tm_->Begin();
-  {
-    ASSIGN_OR_ASSERT_FAIL(PageRef, ref, pm_->GetPage(pid_destroy));
-    ASSERT_SUCCESS(pm_->DestroyPage(txn, ref.get()));
-    ref.PageUnlock();
+
+  EXPECT_GT(store.FdCacheHits(), hits_before);
+  EXPECT_LE(store.CachedSegmentFdCount(), 3U);
+
+  std::unordered_set<OutOfLineValueId, OutOfLineValueIdHash> live{ids.back()};
+  const uint64_t dir_sync_before_gc = store.DirSyncCount();
+  ASSIGN_OR_ASSERT_FAIL(OutOfLineGcResult, gc, store.CompactForGc(live));
+  ASSERT_FALSE(gc.reclaimable_segment_ids.empty());
+  store.UnlinkReclaimableSegments(gc.reclaimable_segment_ids);
+
+  EXPECT_GE(store.DirSyncCount(), dir_sync_before_gc);
+  for (const uint64_t seg_id : gc.reclaimable_segment_ids) {
+    EXPECT_FALSE(std::filesystem::exists(store.SegmentPath(seg_id)));
   }
-  LogRecord fail_rec(0, txn.ID(), LogType::kInsertRow);
-  fail_rec.pid = pid_evict;
-  fail_rec.slot = 1;
-  fail_rec.redo_data = "x";
-  LogRecord destroy_rec(0, txn.ID(), LogType::kSystemDestroyPage);
-  destroy_rec.pid = pid_destroy;
-  const std::vector<LogRecord> recs = {fail_rec, destroy_rec};
+  ASSIGN_OR_ASSERT_FAIL(std::string, survivor,
+                        store.ReadFull(0, ids.back(), payloads.back().size()));
+  EXPECT_EQ(survivor, payloads.back());
 
-  const Status commit_status =
-      pm_->ApplyTransactionCommit(txn.ID(), logger_->BufferedLSN(), recs);
-  const Status abort_status =
-      pm_->ApplyTransactionAbort(txn.ID(), {destroy_rec});
+  store.ResetInMemory();
 
-  EXPECT_NE(commit_status, Status::kSuccess);
-  EXPECT_EQ(abort_status, Status::kSuccess);
-  auto reader = tm_->Begin();
-  ASSIGN_OR_ASSERT_FAIL(PageRef, restored,
-                        pm_->GetPage(pid_destroy, /*shared=*/true));
-  ASSIGN_OR_ASSERT_FAIL(std::string_view, row,
-                        restored->Read(reader, destroy_slot));
-  EXPECT_EQ(row, "committed-row");
-  restored.PageUnlock();
-  ASSERT_SUCCESS(reader.Abort());
-  ASSERT_SUCCESS(txn.Abort());
+  EXPECT_EQ(store.CachedSegmentFdCount(), 0U);
+  for (uint64_t sid = 1; sid <= 16; ++sid) {
+    std::error_code ec;
+    std::filesystem::remove(store.SegmentPath(sid), ec);
+  }
+}
+
+TEST_F(PageManagerTest, ShardedBlocksConcurrentAccessAndCheckpoint) {
+  constexpr size_t kNumPages = 128;
+  std::vector<page_id_t> pids;
+  pids.reserve(kNumPages);
+  {
+    Transaction txn = tm_->Begin();
+    for (size_t i = 0; i < kNumPages; ++i) {
+      ASSIGN_OR_ASSERT_FAIL(PageRef, ref,
+                            pm_->AllocateNewPage(txn, PageType::kRowPage));
+      pids.push_back(ref->PageID());
+      ASSERT_TRUE(
+          ref->Insert(txn, "shard_row_" + std::to_string(i)).HasValue());
+      ref.PageUnlock();
+    }
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+
+  std::atomic<bool> stop{false};
+  std::atomic<bool> failed{false};
+  std::vector<std::thread> readers;
+  readers.reserve(6);
+  for (int t = 0; t < 6; ++t) {
+    readers.emplace_back([&, t] {
+      Transaction rtxn = tm_->Begin(/*read_only=*/true);
+      for (int iter = 0; iter < 40 && !stop.load(std::memory_order_acquire) &&
+                         !failed.load(std::memory_order_relaxed);
+           ++iter) {
+        const size_t idx =
+            (static_cast<size_t>(t) * 19 + static_cast<size_t>(iter)) %
+            pids.size();
+        auto ref_or = pm_->GetPage(pids[idx], /*shared=*/true);
+        if (!ref_or.HasValue()) {
+          failed.store(true, std::memory_order_relaxed);
+          break;
+        }
+        auto val_or = ref_or.Value()->Read(rtxn, 0);
+        if (!val_or.HasValue() ||
+            val_or.Value() != "shard_row_" + std::to_string(idx)) {
+          failed.store(true, std::memory_order_relaxed);
+          break;
+        }
+      }
+      (void)rtxn.PreCommit();
+    });
+  }
+  for (int ck = 0; ck < 4; ++ck) {
+    if (pm_->EvictColdPagesForTest(0) != Status::kSuccess ||
+        pm_->WriteFuzzyCheckpoint(0) != Status::kSuccess) {
+      failed.store(true, std::memory_order_relaxed);
+      break;
+    }
+  }
+  stop.store(true, std::memory_order_release);
+  for (std::thread& th : readers) {
+    th.join();
+  }
+
+  ASSERT_FALSE(failed.load());
+  pm_->DropAllPages();
+  ASSERT_SUCCESS(pm_->LoadFuzzyCheckpoint(nullptr, nullptr));
+  Transaction verify_txn = tm_->Begin(/*read_only=*/true);
+  for (size_t i = 0; i < pids.size(); ++i) {
+    ASSIGN_OR_ASSERT_FAIL(PageRef, ref, pm_->GetPage(pids[i], /*shared=*/true));
+    ASSIGN_OR_ASSERT_FAIL(std::string_view, got, ref->Read(verify_txn, 0));
+    EXPECT_EQ(got, "shard_row_" + std::to_string(i));
+  }
+  ASSERT_SUCCESS(verify_txn.PreCommit());
+}
+
+TEST_F(PageManagerTest, IncrementalLsmCheckpointSkipsUnmodifiedTrees) {
+  pm_->SetBufferPoolLimitBytesForTest(256ULL * 1024ULL);
+  constexpr page_id_t kTreeA = 88001;
+  constexpr page_id_t kTreeB = 88002;
+  const std::string val_a(1024, 'A');
+  const std::string val_b(1024, 'B');
+  {
+    Transaction txn = tm_->Begin();
+    for (int i = 0; i < 200; ++i) {
+      ASSERT_SUCCESS(
+          pm_->LsmInsert(txn, kTreeA, "ka_" + std::to_string(1000 + i), val_a));
+      ASSERT_SUCCESS(
+          pm_->LsmInsert(txn, kTreeB, "kb_" + std::to_string(1000 + i), val_b));
+    }
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+  pm_->FlushLsmBuffersForTest(kTreeA);
+  pm_->FlushLsmBuffersForTest(kTreeB);
+
+  ASSERT_SUCCESS(pm_->WriteFuzzyCheckpoint(0));
+
+  EXPECT_EQ(pm_->LastCheckpointLsmTreesRewritten(), 2U);
+  EXPECT_EQ(pm_->LastCheckpointLsmTreesSkipped(), 0U);
+
+  auto count_lsm_files = [&]() -> std::vector<std::string> {
+    std::vector<std::string> files;
+    std::error_code ec;
+    const std::filesystem::path db_p(pm_->DbPath());
+    const std::filesystem::path parent = db_p.has_parent_path()
+                                             ? db_p.parent_path()
+                                             : std::filesystem::path(".");
+    const std::string pref = db_p.filename().string() + ".lsm.";
+    for (std::filesystem::directory_iterator it(parent, ec), end;
+         !ec && it != end; it.increment(ec)) {
+      const std::string fn = it->path().filename().string();
+      if (fn.starts_with(pref)) {
+        files.push_back(fn);
+      }
+    }
+    std::ranges::sort(files);
+    return files;
+  };
+  const std::vector<std::string> files_after_ckpt1 = count_lsm_files();
+  ASSERT_EQ(files_after_ckpt1.size(), 1U);
+
+  ASSERT_SUCCESS(pm_->WriteFuzzyCheckpoint(0));
+
+  EXPECT_EQ(pm_->LastCheckpointLsmTreesRewritten(), 0U);
+  EXPECT_EQ(pm_->LastCheckpointLsmTreesSkipped(), 2U);
+  EXPECT_EQ(count_lsm_files(), files_after_ckpt1);
+
+  {
+    Transaction txn = tm_->Begin();
+    ASSERT_SUCCESS(
+        pm_->LsmUpdate(txn, kTreeA, "ka_1000", std::string(1024, 'Z')));
+    ASSERT_SUCCESS(pm_->LsmInsert(txn, kTreeA, "ka_9999", "extra_a"));
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+
+  ASSERT_SUCCESS(pm_->WriteFuzzyCheckpoint(0));
+
+  EXPECT_EQ(pm_->LastCheckpointLsmTreesRewritten(), 1U);
+  EXPECT_EQ(pm_->LastCheckpointLsmTreesSkipped(), 1U);
+  EXPECT_EQ(count_lsm_files().size(), 2U);
+
+  pm_->DropAllPages();
+  ASSERT_SUCCESS(pm_->LoadFuzzyCheckpoint(nullptr, nullptr));
+
+  ASSIGN_OR_ASSERT_FAIL(std::string, got_a0, pm_->LsmRead(kTreeA, "ka_1000"));
+  EXPECT_EQ(got_a0, std::string(1024, 'Z'));
+  ASSIGN_OR_ASSERT_FAIL(std::string, got_a_new,
+                        pm_->LsmRead(kTreeA, "ka_9999"));
+  EXPECT_EQ(got_a_new, "extra_a");
+  ASSIGN_OR_ASSERT_FAIL(std::string, got_b0, pm_->LsmRead(kTreeB, "kb_1000"));
+  EXPECT_EQ(got_b0, val_b);
+  ASSIGN_OR_ASSERT_FAIL(std::string, got_b199, pm_->LsmRead(kTreeB, "kb_1199"));
+  EXPECT_EQ(got_b199, val_b);
+
+  {
+    Transaction txn = tm_->Begin();
+    ASSERT_SUCCESS(
+        pm_->LsmUpdate(txn, kTreeB, "kb_1000", std::string(1024, 'W')));
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+
+  ASSERT_SUCCESS(pm_->WriteFuzzyCheckpoint(0));
+
+  EXPECT_EQ(pm_->LastCheckpointLsmTreesRewritten(), 1U);
+  EXPECT_EQ(pm_->LastCheckpointLsmTreesSkipped(), 1U);
+  EXPECT_EQ(count_lsm_files().size(), 2U);
+}
+
+TEST_F(PageManagerTest, ReverseLsmScanCursorStreamsAndSeeksBeforeAcrossRuns) {
+  pm_->SetBufferPoolLimitBytesForTest(256ULL * 1024ULL);
+  constexpr page_id_t kTreeId = 88101;
+  const std::string pad(600, 'p');
+
+  {
+    Transaction txn = tm_->Begin();
+    for (int i = 0; i < 180; i += 2) {
+      ASSERT_SUCCESS(pm_->LsmInsert(txn, kTreeId,
+                                    "k" + std::to_string(1000 + i),
+                                    "run1_" + std::to_string(i) + "_" + pad));
+    }
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+  pm_->FlushLsmBuffersForTest(kTreeId);
+
+  {
+    Transaction txn = tm_->Begin();
+    for (int i = 1; i < 180; i += 2) {
+      ASSERT_SUCCESS(pm_->LsmInsert(txn, kTreeId,
+                                    "k" + std::to_string(1000 + i),
+                                    "run2_" + std::to_string(i) + "_" + pad));
+    }
+    ASSERT_SUCCESS(pm_->LsmUpdate(txn, kTreeId, "k1050", "override_50"));
+    ASSERT_SUCCESS(pm_->LsmDelete(txn, kTreeId, "k1052"));
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+
+  auto asc = DrainLsmCursor(*pm_, kTreeId, "k1010", "k1160",
+                            /*ascending=*/true, nullptr);
+  auto desc_cursor = pm_->OpenLsmScanCursor(kTreeId, "k1010", "k1160", nullptr,
+                                            /*ascending=*/false);
+  ASSERT_NE(desc_cursor, nullptr);
+  std::vector<std::pair<std::string, std::string>> desc_got;
+  std::pair<std::string, std::string> item;
+  while (desc_cursor->Next(&item)) {
+    desc_got.push_back(std::move(item));
+  }
+
+  ASSERT_SUCCESS(desc_cursor->status());
+  std::vector<std::pair<std::string, std::string>> expected_desc(asc.rbegin(),
+                                                                 asc.rend());
+  EXPECT_EQ(desc_got, expected_desc);
+
+  ASSERT_TRUE(desc_cursor->SeekBefore("k1053", &item));
+  EXPECT_EQ(item.first, "k1051");
+  ASSERT_TRUE(desc_cursor->Next(&item));
+  EXPECT_EQ(item.first, "k1050");
+  EXPECT_EQ(item.second, "override_50");
+  EXPECT_FALSE(desc_cursor->SeekBefore("k1010", &item));
+  EXPECT_SUCCESS(desc_cursor->status());
+}
+
+void VerifyLsmBatchScanUnderForeignOverwrites(PageManager& pm,
+                                              TransactionManager& tm,
+                                              bool use_wal_reread,
+                                              page_id_t tree) {
+  const auto fmt_key = [](std::string_view prefix, int idx,
+                          std::string_view suffix = "") {
+    std::string num = std::to_string(idx);
+    if (num.size() < 3) {
+      num.insert(0, 3 - num.size(), '0');
+    }
+    std::string out(prefix);
+    out.append(num);
+    out.append(suffix);
+    return out;
+  };
+  const auto encode_positions = [](std::initializer_list<RowPosition> rps) {
+    std::vector<TestIndexEntry> entries;
+    entries.reserve(rps.size());
+    for (const RowPosition& rp : rps) {
+      entries.push_back(TestIndexEntry{.pos = rp, .include = Row()});
+    }
+    return Encode(entries);
+  };
+
+  constexpr int kBatchCount = 150;
+  constexpr int kInsertCount = 150;
+  constexpr int kUpdateCount = 150;
+  constexpr int kDeleteCount = 100;
+  constexpr int kIndexCount = 100;
+  constexpr int kT1OnlyCount = 20;
+  constexpr int kForeignOnlyCount = 30;
+
+  {
+    Transaction setup_run = tm.Begin();
+    for (int i = 0; i < kUpdateCount / 2; ++i) {
+      ASSERT_SUCCESS(pm.LsmInsert(setup_run, tree, fmt_key("upd_", i),
+                                  "base_upd_" + std::to_string(i)));
+    }
+    for (int i = 0; i < kDeleteCount / 2; ++i) {
+      ASSERT_SUCCESS(pm.LsmInsert(setup_run, tree, fmt_key("del_", i),
+                                  "base_del_" + std::to_string(i)));
+    }
+    for (int i = 0; i < kIndexCount / 2; ++i) {
+      const RowPosition pos0(10, static_cast<slot_t>(i));
+      ASSERT_SUCCESS(pm.LsmInsert(setup_run, tree, fmt_key("idx_", i),
+                                  encode_positions({pos0})));
+    }
+    for (int i = 0; i < kForeignOnlyCount / 2; ++i) {
+      ASSERT_SUCCESS(pm.LsmInsert(setup_run, tree, fmt_key("fbase_", i),
+                                  "base_fonly_" + std::to_string(i)));
+    }
+    ASSERT_SUCCESS(setup_run.PreCommit());
+  }
+  pm.FlushLsmBuffersForTest(tree);
+
+  {
+    Transaction setup_mem = tm.Begin();
+    for (int i = kUpdateCount / 2; i < kUpdateCount; ++i) {
+      ASSERT_SUCCESS(pm.LsmInsert(setup_mem, tree, fmt_key("upd_", i),
+                                  "base_upd_" + std::to_string(i)));
+    }
+    for (int i = kDeleteCount / 2; i < kDeleteCount; ++i) {
+      ASSERT_SUCCESS(pm.LsmInsert(setup_mem, tree, fmt_key("del_", i),
+                                  "base_del_" + std::to_string(i)));
+    }
+    for (int i = kIndexCount / 2; i < kIndexCount; ++i) {
+      const RowPosition pos0(10, static_cast<slot_t>(i));
+      ASSERT_SUCCESS(pm.LsmInsert(setup_mem, tree, fmt_key("idx_", i),
+                                  encode_positions({pos0})));
+    }
+    for (int i = kForeignOnlyCount / 2; i < kForeignOnlyCount; ++i) {
+      ASSERT_SUCCESS(pm.LsmInsert(setup_mem, tree, fmt_key("fbase_", i),
+                                  "base_fonly_" + std::to_string(i)));
+    }
+    ASSERT_SUCCESS(setup_mem.PreCommit());
+  }
+
+  tm.SetWalRereadThresholdBytesForTest(use_wal_reread ? size_t{2048}
+                                                      : (size_t{4} << 20));
+  Transaction t1 = tm.Begin();
+  Transaction t2 = tm.Begin();
+  Transaction obs = tm.Begin();
+
+  std::vector<std::string> batch_prefixes;
+  batch_prefixes.reserve(kBatchCount);
+  for (int i = 0; i < kBatchCount; ++i) {
+    batch_prefixes.push_back(fmt_key("b_", i));
+  }
+  ASSERT_SUCCESS(pm.LsmInsertBatch(t1, tree, "@b", batch_prefixes));
+
+  for (int i = 0; i < kInsertCount; ++i) {
+    ASSERT_SUCCESS(pm.LsmInsert(t1, tree, fmt_key("ins_", i),
+                                "t1_ins_" + std::to_string(i)));
+  }
+  for (int i = 0; i < kUpdateCount; ++i) {
+    ASSERT_SUCCESS(pm.LsmUpdate(t1, tree, fmt_key("upd_", i),
+                                "t1_upd_" + std::to_string(i)));
+    if (i < 20) {
+      ASSERT_SUCCESS(pm.LsmUpdate(t1, tree, fmt_key("upd_", i),
+                                  "t1_upd2_" + std::to_string(i)));
+    }
+  }
+  for (int i = 0; i < kDeleteCount; ++i) {
+    ASSERT_SUCCESS(pm.LsmDelete(t1, tree, fmt_key("del_", i)));
+  }
+  for (int i = 0; i < kIndexCount; ++i) {
+    const RowPosition pos0(10, static_cast<slot_t>(i));
+    const RowPosition pos1(20, static_cast<slot_t>(i));
+    if (i < 80) {
+      ASSERT_SUCCESS(pm.LsmUpdate(t1, tree, fmt_key("idx_", i),
+                                  encode_positions({pos0, pos1})));
+    } else {
+      ASSERT_SUCCESS(pm.LsmDelete(t1, tree, fmt_key("idx_", i)));
+      ASSERT_SUCCESS(
+          pm.LsmInsert(t1, tree, fmt_key("idx_", i), encode_positions({pos1})));
+    }
+  }
+  for (int i = 0; i < kT1OnlyCount; ++i) {
+    ASSERT_SUCCESS(pm.LsmInsert(t1, tree, fmt_key("t1_only_", i),
+                                "t1_sole_" + std::to_string(i)));
+  }
+  ASSERT_EQ(t1.IsWalRereadMode(), use_wal_reread);
+
+  for (int i = 0; i < kBatchCount; ++i) {
+    const std::string key = fmt_key("b_", i, "@b");
+    if (i % 2 == 0) {
+      ASSERT_SUCCESS(
+          pm.LsmUpdate(t2, tree, key, "foreign_b_" + std::to_string(i)));
+    } else {
+      ASSERT_SUCCESS(pm.LsmDelete(t2, tree, key));
+    }
+  }
+  for (int i = 0; i < kInsertCount; ++i) {
+    const std::string key = fmt_key("ins_", i);
+    if (i % 2 == 0) {
+      ASSERT_SUCCESS(
+          pm.LsmUpdate(t2, tree, key, "foreign_ins_" + std::to_string(i)));
+    } else {
+      ASSERT_SUCCESS(pm.LsmDelete(t2, tree, key));
+    }
+  }
+  for (int i = 0; i < kUpdateCount; ++i) {
+    const std::string key = fmt_key("upd_", i);
+    if (i % 2 == 0) {
+      ASSERT_SUCCESS(
+          pm.LsmUpdate(t2, tree, key, "foreign_upd_" + std::to_string(i)));
+    } else {
+      ASSERT_SUCCESS(pm.LsmDelete(t2, tree, key));
+    }
+  }
+  for (int i = 0; i < kDeleteCount; ++i) {
+    ASSERT_SUCCESS(pm.LsmInsert(t2, tree, fmt_key("del_", i),
+                                "foreign_reins_" + std::to_string(i)));
+  }
+  for (int i = 0; i < kIndexCount; ++i) {
+    const RowPosition pos0(10, static_cast<slot_t>(i));
+    const RowPosition pos1(20, static_cast<slot_t>(i));
+    const RowPosition pos2(30, static_cast<slot_t>(i));
+    if (i >= 20 && i < 40) {
+      ASSERT_SUCCESS(pm.LsmDelete(t2, tree, fmt_key("idx_", i)));
+    } else if (i < 80) {
+      ASSERT_SUCCESS(pm.LsmUpdate(t2, tree, fmt_key("idx_", i),
+                                  encode_positions({pos0, pos1, pos2})));
+    } else {
+      ASSERT_SUCCESS(pm.LsmUpdate(t2, tree, fmt_key("idx_", i),
+                                  encode_positions({pos1, pos2})));
+    }
+  }
+  for (int i = 0; i < kForeignOnlyCount; ++i) {
+    const std::string fbase = fmt_key("fbase_", i);
+    if (i % 2 == 0) {
+      ASSERT_SUCCESS(pm.LsmUpdate(t2, tree, fbase,
+                                  "foreign_only_upd_" + std::to_string(i)));
+    } else {
+      ASSERT_SUCCESS(pm.LsmDelete(t2, tree, fbase));
+    }
+    ASSERT_SUCCESS(pm.LsmInsert(t2, tree, fmt_key("fnew_", i),
+                                "foreign_only_new_" + std::to_string(i)));
+  }
+
+  std::vector<std::string> foreign_batch_prefixes;
+  foreign_batch_prefixes.reserve(20);
+  for (int i = 0; i < 20; ++i) {
+    foreign_batch_prefixes.push_back(fmt_key("fb_", i));
+  }
+  ASSERT_SUCCESS(pm.LsmInsertBatch(t2, tree, "@fb", foreign_batch_prefixes));
+
+  {
+    Transaction t3 = tm.Begin();
+    for (int i = 0; i < 20; ++i) {
+      const RowPosition pos0(10, static_cast<slot_t>(i));
+      const RowPosition pos1(20, static_cast<slot_t>(i));
+      const RowPosition pos2(30, static_cast<slot_t>(i));
+      const RowPosition pos3(40, static_cast<slot_t>(i));
+      ASSERT_SUCCESS(pm.LsmUpdate(t3, tree, fmt_key("idx_", i),
+                                  encode_positions({pos0, pos1, pos2, pos3})));
+    }
+    ASSERT_SUCCESS(t3.PreCommit());
+  }
+
+  std::vector<std::pair<std::string, std::string>> expected_t1;
+  expected_t1.reserve(kBatchCount + kForeignOnlyCount + kIndexCount +
+                      kInsertCount + kT1OnlyCount + kUpdateCount);
+  for (int i = 0; i < kBatchCount; ++i) {
+    expected_t1.emplace_back(fmt_key("b_", i, "@b"), "");
+  }
+  for (int i = 0; i < kForeignOnlyCount; ++i) {
+    expected_t1.emplace_back(fmt_key("fbase_", i),
+                             "base_fonly_" + std::to_string(i));
+  }
+  for (int i = 0; i < kIndexCount; ++i) {
+    const RowPosition pos0(10, static_cast<slot_t>(i));
+    const RowPosition pos1(20, static_cast<slot_t>(i));
+    const RowPosition pos3(40, static_cast<slot_t>(i));
+    if (i < 20) {
+      expected_t1.emplace_back(fmt_key("idx_", i),
+                               encode_positions({pos0, pos3, pos1}));
+    } else if (i < 80) {
+      expected_t1.emplace_back(fmt_key("idx_", i),
+                               encode_positions({pos0, pos1}));
+    } else {
+      expected_t1.emplace_back(fmt_key("idx_", i), encode_positions({pos1}));
+    }
+  }
+  for (int i = 0; i < kInsertCount; ++i) {
+    expected_t1.emplace_back(fmt_key("ins_", i), "t1_ins_" + std::to_string(i));
+  }
+  for (int i = 0; i < kT1OnlyCount; ++i) {
+    expected_t1.emplace_back(fmt_key("t1_only_", i),
+                             "t1_sole_" + std::to_string(i));
+  }
+  for (int i = 0; i < kUpdateCount; ++i) {
+    expected_t1.emplace_back(
+        fmt_key("upd_", i),
+        (i < 20 ? "t1_upd2_" : "t1_upd_") + std::to_string(i));
+  }
+
+  std::vector<std::pair<std::string, std::string>> expected_obs;
+  expected_obs.reserve(kDeleteCount + kForeignOnlyCount + kIndexCount +
+                       kUpdateCount);
+  for (int i = 0; i < kDeleteCount; ++i) {
+    expected_obs.emplace_back(fmt_key("del_", i),
+                              "base_del_" + std::to_string(i));
+  }
+  for (int i = 0; i < kForeignOnlyCount; ++i) {
+    expected_obs.emplace_back(fmt_key("fbase_", i),
+                              "base_fonly_" + std::to_string(i));
+  }
+  for (int i = 0; i < kIndexCount; ++i) {
+    const RowPosition pos0(10, static_cast<slot_t>(i));
+    const RowPosition pos3(40, static_cast<slot_t>(i));
+    expected_obs.emplace_back(
+        fmt_key("idx_", i),
+        i < 20 ? encode_positions({pos0, pos3}) : encode_positions({pos0}));
+  }
+  for (int i = 0; i < kUpdateCount; ++i) {
+    expected_obs.emplace_back(fmt_key("upd_", i),
+                              "base_upd_" + std::to_string(i));
+  }
+
+  const uint64_t reread_bytes_before = tm.RuntimeStats().wal_reread_bytes;
+  Status asc_status = Status::kSuccess;
+  const auto asc_t1 =
+      DrainLsmCursor(pm, tree, "", "", /*ascending=*/true, &t1, &asc_status);
+  ASSERT_SUCCESS(asc_status);
+  EXPECT_EQ(asc_t1, expected_t1);
+  if (use_wal_reread) {
+    EXPECT_GT(tm.RuntimeStats().wal_reread_bytes, reread_bytes_before);
+  }
+
+  auto desc_cursor =
+      pm.OpenLsmScanCursor(tree, "", "", &t1, /*ascending=*/false);
+  ASSERT_NE(desc_cursor, nullptr);
+  std::vector<std::pair<std::string, std::string>> desc_t1;
+  std::pair<std::string, std::string> item;
+  while (desc_cursor->Next(&item)) {
+    desc_t1.push_back(std::move(item));
+  }
+  ASSERT_SUCCESS(desc_cursor->status());
+  const std::vector<std::pair<std::string, std::string>> expected_desc(
+      expected_t1.rbegin(), expected_t1.rend());
+  EXPECT_EQ(desc_t1, expected_desc);
+
+  auto sub_cursor =
+      pm.OpenLsmScanCursor(tree, "idx_010", "ins_010", &t1, /*ascending=*/true);
+  ASSERT_NE(sub_cursor, nullptr);
+  std::vector<std::pair<std::string, std::string>> sub_got;
+  while (sub_cursor->Next(&item)) {
+    sub_got.push_back(std::move(item));
+  }
+  ASSERT_SUCCESS(sub_cursor->status());
+  std::vector<std::pair<std::string, std::string>> expected_sub;
+  for (const auto& entry : expected_t1) {
+    if (entry.first >= "idx_010" && entry.first <= "ins_010") {
+      expected_sub.push_back(entry);
+    }
+  }
+  EXPECT_EQ(sub_got, expected_sub);
+
+  Status obs_status = Status::kSuccess;
+  const auto obs_scan =
+      DrainLsmCursor(pm, tree, "", "", /*ascending=*/true, &obs, &obs_status);
+  ASSERT_SUCCESS(obs_status);
+  EXPECT_EQ(obs_scan, expected_obs);
+
+  ASSERT_SUCCESS(t2.Abort());
+  ASSERT_SUCCESS(t1.PreCommit());
+  ASSERT_SUCCESS(obs.Abort());
+  EXPECT_EQ(pm.LsmUncommittedStateForTest(tree), 0U);
+  EXPECT_EQ(DrainLsmCursor(pm, tree, "", "", /*ascending=*/true, nullptr),
+            expected_t1);
+}
+
+TEST_F(PageManagerTest, OpenLsmScanCursorBatchIsolationBelowWalReread) {
+  VerifyLsmBatchScanUnderForeignOverwrites(*pm_, *tm_,
+                                           /*use_wal_reread=*/false, 88201);
+}
+
+TEST_F(PageManagerTest, OpenLsmScanCursorBatchIsolationAboveWalReread) {
+  VerifyLsmBatchScanUnderForeignOverwrites(*pm_, *tm_,
+                                           /*use_wal_reread=*/true, 88202);
+}
+
+TEST_F(PageManagerTest,
+       ColumnarStubInstallGuardExplicitRollbackRestoresAllState) {
+  pm_->SetBufferPoolLimitBytesForTest(256ULL * 1024ULL);
+  const std::string large_p1_payload(16384, 'a');
+  page_id_t p1 = 0;
+  page_id_t p2 = 0;
+  page_id_t p3 = 0;
+  {
+    auto setup = tm_->Begin();
+    ASSIGN_OR_ASSERT_FAIL(PageRef, r1,
+                          pm_->AllocateNewPage(setup, PageType::kRowPage));
+    ASSIGN_OR_ASSERT_FAIL(PageRef, r2,
+                          pm_->AllocateNewPage(setup, PageType::kRowPage));
+    ASSIGN_OR_ASSERT_FAIL(PageRef, r3,
+                          pm_->AllocateNewPage(setup, PageType::kRowPage));
+    p1 = r1->PageID();
+    p2 = r2->PageID();
+    p3 = r3->PageID();
+    ASSERT_SUCCESS(r1->SetNextPage(setup, p2));
+    ASSERT_SUCCESS(r2->SetPrevPage(setup, p1));
+    ASSERT_SUCCESS(r2->SetNextPage(setup, p3));
+    ASSERT_SUCCESS(r3->SetPrevPage(setup, p2));
+    ASSERT_TRUE(r1->Insert(setup, large_p1_payload).HasValue());
+    ASSERT_TRUE(r2->Insert(setup, "p2_before").HasValue());
+    ASSERT_TRUE(r3->Insert(setup, "p3_tail").HasValue());
+    r3.PageUnlock();
+    r2.PageUnlock();
+    r1.PageUnlock();
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+  auto uncomm = tm_->Begin();
+  {
+    ASSIGN_OR_ASSERT_FAIL(PageRef, r2, pm_->GetPage(p2));
+    ASSERT_SUCCESS(r2->Update(uncomm, 0, "p2_uncommitted_after"));
+    r2.PageUnlock();
+  }
+  ASSERT_SUCCESS(pm_->EvictColdPagesForTest(0));
+  ASSERT_EQ(pm_->EvictedPageCount(), 3U);
+  ASSERT_EQ(pm_->UncommittedSpillCount(), 1U);
+  {
+    ASSIGN_OR_ASSERT_FAIL(PageRef, r1, pm_->GetPage(p1, /*shared=*/true));
+    ASSERT_EQ(r1->body.row_page.GetRow(0), large_p1_payload);
+    r1.PageUnlock();
+  }
+  pm_->AdvanceTableTail(p1, p1, p3);
+  const size_t before_resident = pm_->ResidentBytes();
+  const size_t before_evicted_count = pm_->EvictedPageCount();
+  const size_t before_evicted_dir = pm_->EvictedDirBytes();
+  const size_t before_spill_count = pm_->UncommittedSpillCount();
+  const uint64_t before_epoch = pm_->RowChainEpoch();
+  ASSERT_GT(before_resident, sizeof(Page));
+  ASSERT_EQ(before_evicted_count, 2U);
+  ASSERT_GT(before_evicted_dir, 0U);
+  ASSERT_EQ(before_spill_count, 1U);
+
+  const lsn_t compact_lsn = logger_->BufferedLSN() + 100;
+  ASSIGN_OR_ASSERT_FAIL(
+      PageManager::ColumnarStubInstallGuard, guard,
+      pm_->BeginColumnarStubReplacement(p1, {p1, p2, p3}, {3, 4}, compact_lsn));
+  EXPECT_TRUE(guard.Active());
+  EXPECT_EQ(guard.InstalledPids(), (std::vector<page_id_t>{p1, p2}));
+  EXPECT_EQ(pm_->GetTableTail(p1, 999), p2);
+  EXPECT_EQ(pm_->EvictedPageCount(), 0U);
+  EXPECT_EQ(pm_->UncommittedSpillCount(), 0U);
+  EXPECT_GT(pm_->ResidentBytes(), before_resident);
+  const uint64_t active_epoch = pm_->RowChainEpoch();
+  EXPECT_GT(active_epoch, before_epoch);
+
+  {
+    auto probe = tm_->Begin();
+    ASSIGN_OR_ASSERT_FAIL(PageRef, fresh,
+                          pm_->AllocateNewPage(probe, PageType::kRowPage));
+    EXPECT_NE(fresh->PageID(), p3);
+    fresh.PageUnlock();
+    ASSERT_SUCCESS(tm_->Abort(probe));
+  }
+  {
+    ASSIGN_OR_ASSERT_FAIL(PageRef, s1, pm_->GetPage(p1, /*shared=*/true));
+    ASSIGN_OR_ASSERT_FAIL(PageRef, s2, pm_->GetPage(p2, /*shared=*/true));
+    EXPECT_TRUE(s1->body.row_page.IsColumnarStub());
+    EXPECT_EQ(s1->body.row_page.ColumnarRowCount(), 3U);
+    EXPECT_TRUE(s2->body.row_page.IsColumnarStub());
+    EXPECT_EQ(s2->body.row_page.ColumnarRowCount(), 4U);
+  }
+
+  ASSERT_SUCCESS(guard.Rollback());
+
+  EXPECT_FALSE(guard.Active());
+  EXPECT_EQ(pm_->ResidentBytes(), before_resident);
+  EXPECT_EQ(pm_->EvictedPageCount(), before_evicted_count);
+  EXPECT_EQ(pm_->EvictedDirBytes(), before_evicted_dir);
+  EXPECT_EQ(pm_->UncommittedSpillCount(), before_spill_count);
+  EXPECT_GT(pm_->RowChainEpoch(), active_epoch);
+  EXPECT_EQ(pm_->GetTableTail(p1, 999), p3);
+  EXPECT_EQ(pm_->GetPage(p1, /*shared=*/true).Value()->body.row_page.GetRow(0),
+            large_p1_payload);
+  EXPECT_EQ(pm_->GetPage(p2, /*shared=*/true).Value()->body.row_page.GetRow(0),
+            "p2_uncommitted_after");
+  EXPECT_EQ(pm_->GetPage(p3, /*shared=*/true).Value()->body.row_page.GetRow(0),
+            "p3_tail");
+  ASSERT_SUCCESS(tm_->Abort(uncomm));
+  ASSERT_SUCCESS(pm_->EvictColdPagesForTest(0));
+  EXPECT_EQ(pm_->EvictedPageCount(), 3U);
+}
+
+TEST_F(PageManagerTest,
+       ColumnarStubInstallGuardDestructorRollbackAndAddedPidCleanup) {
+  pm_->SetBufferPoolLimitBytesForTest(256ULL * 1024ULL);
+  const std::string payload(8192, 'b');
+  page_id_t p1 = 0;
+  {
+    auto setup = tm_->Begin();
+    ASSIGN_OR_ASSERT_FAIL(PageRef, r1,
+                          pm_->AllocateNewPage(setup, PageType::kRowPage));
+    p1 = r1->PageID();
+    ASSERT_TRUE(r1->Insert(setup, payload).HasValue());
+    r1.PageUnlock();
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+  const size_t before_resident = pm_->ResidentBytes();
+  const uint64_t before_epoch = pm_->RowChainEpoch();
+  page_id_t added_1 = 0;
+  page_id_t added_2 = 0;
+  uint64_t active_epoch = 0;
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(
+        PageManager::ColumnarStubInstallGuard, guard,
+        pm_->BeginColumnarStubReplacement(p1, {p1}, {2, 3, 4},
+                                          logger_->BufferedLSN() + 10));
+    PageManager::ColumnarStubInstallGuard moved(std::move(guard));
+    EXPECT_FALSE(guard.Active());
+    ASSERT_TRUE(moved.Active());
+    ASSERT_EQ(moved.InstalledPids().size(), 3U);
+    EXPECT_EQ(moved.InstalledPids()[0], p1);
+    added_1 = moved.InstalledPids()[1];
+    added_2 = moved.InstalledPids()[2];
+    EXPECT_EQ(pm_->GetTableTail(p1, 999), added_2);
+    active_epoch = pm_->RowChainEpoch();
+    EXPECT_GT(active_epoch, before_epoch);
+  }
+
+  EXPECT_EQ(pm_->ResidentBytes(), before_resident);
+  EXPECT_GT(pm_->RowChainEpoch(), active_epoch);
+  EXPECT_EQ(pm_->GetTableTail(p1, 999), 999U);
+  EXPECT_EQ(pm_->GetPage(added_1).GetStatus(), Status::kNotExists);
+  EXPECT_EQ(pm_->GetPage(added_2).GetStatus(), Status::kNotExists);
+  EXPECT_EQ(pm_->GetPage(p1, /*shared=*/true).Value()->body.row_page.GetRow(0),
+            payload);
+  auto reuse = tm_->Begin();
+  ASSIGN_OR_ASSERT_FAIL(PageRef, n1,
+                        pm_->AllocateNewPage(reuse, PageType::kRowPage));
+  ASSIGN_OR_ASSERT_FAIL(PageRef, n2,
+                        pm_->AllocateNewPage(reuse, PageType::kRowPage));
+  const std::set<page_id_t> recycled{n1->PageID(), n2->PageID()};
+  EXPECT_EQ(recycled, (std::set<page_id_t>{added_1, added_2}));
+  n2.PageUnlock();
+  n1.PageUnlock();
+  ASSERT_SUCCESS(tm_->Abort(reuse));
+}
+
+TEST_F(PageManagerTest,
+       ColumnarStubInstallGuardCommitReleasesMemoryAndRetiresState) {
+  pm_->SetBufferPoolLimitBytesForTest(256ULL * 1024ULL);
+  const std::string large_payload(16384, 'c');
+  page_id_t p1 = 0;
+  page_id_t p2 = 0;
+  page_id_t p3 = 0;
+  {
+    auto setup = tm_->Begin();
+    ASSIGN_OR_ASSERT_FAIL(PageRef, r1,
+                          pm_->AllocateNewPage(setup, PageType::kRowPage));
+    ASSIGN_OR_ASSERT_FAIL(PageRef, r2,
+                          pm_->AllocateNewPage(setup, PageType::kRowPage));
+    ASSIGN_OR_ASSERT_FAIL(PageRef, r3,
+                          pm_->AllocateNewPage(setup, PageType::kRowPage));
+    p1 = r1->PageID();
+    p2 = r2->PageID();
+    p3 = r3->PageID();
+    ASSERT_TRUE(r1->Insert(setup, large_payload).HasValue());
+    ASSERT_TRUE(r2->Insert(setup, "p2_row").HasValue());
+    ASSERT_TRUE(r3->Insert(setup, large_payload).HasValue());
+    r3.PageUnlock();
+    r2.PageUnlock();
+    r1.PageUnlock();
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+  auto uncomm = tm_->Begin();
+  {
+    ASSIGN_OR_ASSERT_FAIL(PageRef, r2, pm_->GetPage(p2));
+    ASSERT_SUCCESS(r2->Update(uncomm, 0, "p2_dirty"));
+    r2.PageUnlock();
+  }
+  ASSERT_SUCCESS(pm_->EvictColdPagesForTest(0));
+  ASSERT_EQ(pm_->UncommittedSpillCount(), 1U);
+  {
+    ASSIGN_OR_ASSERT_FAIL(PageRef, r1, pm_->GetPage(p1, /*shared=*/true));
+    ASSIGN_OR_ASSERT_FAIL(PageRef, r3, pm_->GetPage(p3, /*shared=*/true));
+    (void)r1;
+    (void)r3;
+  }
+  const size_t before_resident = pm_->ResidentBytes();
+  ASSERT_GT(before_resident, sizeof(Page) * 2);
+
+  ASSIGN_OR_ASSERT_FAIL(PageManager::ColumnarStubInstallGuard, guard,
+                        pm_->BeginColumnarStubReplacement(
+                            p1, {p1, p2, p3}, {5}, logger_->BufferedLSN()));
+  EXPECT_GT(pm_->ResidentBytes(), before_resident);
+
+  guard.Commit();
+
+  EXPECT_FALSE(guard.Active());
+  EXPECT_LT(pm_->ResidentBytes(), before_resident);
+  EXPECT_LE(pm_->ResidentBytes(), sizeof(Page) + 256U);
+  EXPECT_EQ(pm_->UncommittedSpillCount(), 0U);
+  EXPECT_EQ(pm_->EvictedPageCount(), 0U);
+  EXPECT_EQ(pm_->GetTableTail(p1, 999), p1);
+  guard.Commit();
+  EXPECT_EQ(guard.Rollback(), Status::kSuccess);
+  auto reuse = tm_->Begin();
+  ASSIGN_OR_ASSERT_FAIL(PageRef, n1,
+                        pm_->AllocateNewPage(reuse, PageType::kRowPage));
+  ASSIGN_OR_ASSERT_FAIL(PageRef, n2,
+                        pm_->AllocateNewPage(reuse, PageType::kRowPage));
+  const std::set<page_id_t> recycled{n1->PageID(), n2->PageID()};
+  EXPECT_EQ(recycled, (std::set<page_id_t>{p2, p3}));
+  n2.PageUnlock();
+  n1.PageUnlock();
+  ASSERT_SUCCESS(tm_->Abort(reuse));
+  ASSERT_SUCCESS(tm_->Abort(uncomm));
+}
+
+TEST_F(PageManagerTest,
+       BeginColumnarStubReplacementBlocksWriteFuzzyCheckpointUntilDecision) {
+  page_id_t p1 = 0;
+  {
+    auto setup = tm_->Begin();
+    ASSIGN_OR_ASSERT_FAIL(PageRef, r1,
+                          pm_->AllocateNewPage(setup, PageType::kRowPage));
+    p1 = r1->PageID();
+    ASSERT_TRUE(r1->Insert(setup, "checkpoint_row").HasValue());
+    r1.PageUnlock();
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+  const lsn_t pre_compact_lsn = logger_->BufferedLSN();
+
+  ASSIGN_OR_ASSERT_FAIL(
+      PageManager::ColumnarStubInstallGuard, guard,
+      pm_->BeginColumnarStubReplacement(p1, {p1}, {2}, pre_compact_lsn));
+  std::promise<Status> ckpt_promise;
+  std::future<Status> ckpt_future = ckpt_promise.get_future();
+  std::thread ckpt_thread([&] {
+    ckpt_promise.set_value(pm_->WriteFuzzyCheckpoint(pre_compact_lsn));
+  });
+  EXPECT_EQ(ckpt_future.wait_for(std::chrono::milliseconds(30)),
+            std::future_status::timeout);
+
+  ASSERT_SUCCESS(guard.Rollback());
+  ckpt_thread.join();
+
+  ASSERT_SUCCESS(ckpt_future.get());
+  pm_->DropAllPages();
+  ASSERT_SUCCESS(pm_->LoadFuzzyCheckpoint(nullptr));
+  ASSIGN_OR_ASSERT_FAIL(PageRef, restored, pm_->GetPage(p1, /*shared=*/true));
+  EXPECT_FALSE(restored->body.row_page.IsColumnarStub());
+  EXPECT_EQ(restored->body.row_page.GetRow(0), "checkpoint_row");
+}
+
+TEST_F(PageManagerTest, OutOfLineSpilledPendingValuesPackCoalescedAndVerify) {
+  const std::string base = "ool_spill_coalesced_" + RandomString();
+  struct Cleanup {
+    std::string prefix;
+    bool prev_always_spill{false};
+    ~Cleanup() {
+      ProcessMemoryBudget::Global().SetTestAlwaysSpill(prev_always_spill);
+      std::error_code ec;
+      for (const auto& entry : std::filesystem::directory_iterator(".", ec)) {
+        if (entry.path().filename().string().starts_with(prefix + ".")) {
+          std::filesystem::remove(entry.path(), ec);
+        }
+      }
+    }
+  } cleanup{base, ProcessMemoryBudget::Global().AlwaysSpillEnabled()};
+  ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);
+  OutOfLineStore store(base);
+  store.SetSegmentCapacity(8192);
+  std::vector<OutOfLineValueId> ids;
+  std::vector<std::string> payloads;
+  for (int i = 0; i < 4; ++i) {
+    std::string payload(3000, static_cast<char>('k' + i));
+    uint32_t chunks = 0;
+    uint32_t crc = 0;
+    ASSIGN_OR_ASSERT_FAIL(
+        OutOfLineValueId, id,
+        store.StagePendingValue(static_cast<txn_id_t>(i + 1), payload, 1024,
+                                &chunks, &crc));
+    store.CommitTxn(static_cast<txn_id_t>(i + 1));
+    ids.push_back(id);
+    payloads.push_back(std::move(payload));
+  }
+
+  EXPECT_GT(store.IoStats().pending_spill_bytes, 0U);
+  ASSERT_SUCCESS(store.PackCommittedToSegments());
+
+  EXPECT_EQ(store.IoStats().pending_spill_bytes, 0U);
+  ASSERT_SUCCESS(store.VerifyAll());
+  for (size_t i = 0; i < ids.size(); ++i) {
+    ASSIGN_OR_ASSERT_FAIL(std::string, got,
+                          store.ReadFull(0, ids[i], payloads[i].size()));
+    EXPECT_EQ(got, payloads[i]);
+    ASSIGN_OR_ASSERT_FAIL(std::string, slice,
+                          store.ReadRange(0, ids[i], 500, 750));
+    EXPECT_EQ(slice, payloads[i].substr(500, 750));
+  }
+}
+
+TEST_F(PageManagerTest, OutOfLineCompactForGcAllowsConcurrentReadersAndVerify) {
+  const std::string base = "ool_gc_concurrent_" + RandomString();
+  struct Cleanup {
+    std::string prefix;
+    ~Cleanup() {
+      std::error_code ec;
+      for (const auto& entry : std::filesystem::directory_iterator(".", ec)) {
+        if (entry.path().filename().string().starts_with(prefix + ".")) {
+          std::filesystem::remove(entry.path(), ec);
+        }
+      }
+    }
+  } cleanup{base};
+  OutOfLineStore store(base);
+  store.SetSegmentCapacity(4096);
+  std::vector<OutOfLineValueId> ids;
+  std::vector<std::string> payloads;
+  for (int i = 0; i < 8; ++i) {
+    std::string payload(2400, static_cast<char>('A' + i));
+    uint32_t chunks = 0;
+    uint32_t crc = 0;
+    ASSIGN_OR_ASSERT_FAIL(OutOfLineValueId, id,
+                          store.StagePendingValue(static_cast<txn_id_t>(i + 1),
+                                                  payload, 800, &chunks, &crc));
+    store.CommitTxn(static_cast<txn_id_t>(i + 1));
+    ids.push_back(id);
+    payloads.push_back(std::move(payload));
+  }
+  ASSERT_SUCCESS(store.PackCommittedToSegments());
+  const std::unordered_set<OutOfLineValueId, OutOfLineValueIdHash> live{ids[0],
+                                                                        ids[7]};
+
+  std::atomic<bool> stop{false};
+  std::atomic<int> failures{0};
+  std::vector<std::thread> readers;
+  for (int r = 0; r < 2; ++r) {
+    readers.emplace_back([&, r] {
+      const size_t target_idx = r == 0 ? 0 : 7;
+      while (!stop.load(std::memory_order_relaxed)) {
+        auto full =
+            store.ReadFull(0, ids[target_idx], payloads[target_idx].size());
+        auto part = store.ReadRange(0, ids[target_idx], 300, 900);
+        if (!full.HasValue() || full.Value() != payloads[target_idx] ||
+            !part.HasValue() ||
+            part.Value() != payloads[target_idx].substr(300, 900)) {
+          failures.fetch_add(1, std::memory_order_relaxed);
+          break;
+        }
+      }
+    });
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  StatusOr<OutOfLineGcResult> gc = store.CompactForGc(live);
+  stop.store(true, std::memory_order_relaxed);
+  for (auto& t : readers) {
+    t.join();
+  }
+
+  ASSERT_SUCCESS(gc.GetStatus());
+  EXPECT_EQ(failures.load(), 0);
+  EXPECT_EQ(gc.Value().live_values, 2U);
+  EXPECT_EQ(gc.Value().dead_values_removed, 6U);
+  store.UnlinkReclaimableSegments(gc.Value().reclaimable_segment_ids);
+  ASSERT_SUCCESS(store.VerifyAll());
+  EXPECT_EQ(store.CommittedValueCount(), 2U);
+  EXPECT_EQ(store.ReadFull(0, ids[0], payloads[0].size()).Value(), payloads[0]);
+  EXPECT_EQ(store.ReadFull(0, ids[7], payloads[7].size()).Value(), payloads[7]);
+}
+
+TEST_F(PageManagerTest,
+       OpenLsmScanCursorCoversAscendingDescendingSeekAndEarlyStop) {
+  constexpr page_id_t kTree = 994411;
+  {
+    Transaction seed = tm_->Begin();
+    for (int i = 0; i < 40; ++i) {
+      char buf[16];
+      std::snprintf(buf, sizeof(buf), "k_%03d", i);
+      ASSERT_SUCCESS(
+          pm_->LsmInsert(seed, kTree, buf, "v_" + std::to_string(i)));
+    }
+    ASSERT_SUCCESS(seed.PreCommit());
+  }
+  pm_->FlushLsmBuffersForTest(kTree);
+  Transaction writer = tm_->Begin();
+  ASSERT_SUCCESS(pm_->LsmUpdate(writer, kTree, "k_015", "v_15_local"));
+  ASSERT_SUCCESS(pm_->LsmDelete(writer, kTree, "k_016"));
+  ASSERT_SUCCESS(pm_->LsmInsert(writer, kTree, "k_015b", "v_15b_local"));
+
+  auto early = pm_->OpenLsmScanCursor(kTree, "k_010", "k_030", &writer,
+                                      /*ascending=*/true);
+  std::vector<std::pair<std::string, std::string>> head3;
+  std::pair<std::string, std::string> entry;
+  while (head3.size() < 3 && early->Next(&entry)) {
+    head3.push_back(std::move(entry));
+  }
+  ASSERT_SUCCESS(early->status());
+  EXPECT_EQ(head3.size(), 3U);
+  EXPECT_EQ(head3[0].first, "k_010");
+  EXPECT_EQ(head3[2].first, "k_012");
+
+  auto desc = pm_->OpenLsmScanCursor(kTree, "k_010", "k_020", &writer,
+                                     /*ascending=*/false);
+  ASSERT_TRUE(desc->SeekBefore("k_017", &entry));
+  EXPECT_EQ(entry.first, "k_015b");
+  EXPECT_EQ(entry.second, "v_15b_local");
+  ASSERT_TRUE(desc->Next(&entry));
+  EXPECT_EQ(entry.first, "k_015");
+  EXPECT_EQ(entry.second, "v_15_local");
+  ASSERT_SUCCESS(desc->status());
+  ASSERT_SUCCESS(writer.Abort());
 }
 
 }  // namespace

@@ -37,7 +37,6 @@
 #include <vector>
 
 #include "common/random_string.hpp"
-#include "common/scope_exit.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
@@ -297,10 +296,16 @@ TEST(VectorStatisticsTest, BudgetedEMeansBuildSerializeAndSelectivity) {
   rows.emplace_back(std::nullopt);
   rows.emplace_back(std::nullopt);
 
-  auto stats_or = VectorColumnStatistics::Build(
-      kDim, rows, VectorColumnStatistics::kDefaultByteBudget, 42);
+  auto stats_or = VectorColumnStatistics::BuildCentroidsFromSample(
+      kDim, storage, VectorColumnStatistics::kDefaultByteBudget, 42);
   ASSERT_TRUE(stats_or.HasValue()) << stats_or.GetStatus();
-  const auto& stats = stats_or.Value();
+  VectorColumnStatistics& stats = stats_or.Value();
+  for (const auto& r : rows) {
+    ASSERT_EQ(stats.AccumulateRow(r), Status::kSuccess);
+  }
+  for (const auto& r : rows) {
+    ASSERT_EQ(stats.AccumulateHistogramRow(r), Status::kSuccess);
+  }
 
   EXPECT_LE(stats.SerializedBytes(),
             VectorColumnStatistics::kDefaultByteBudget);
@@ -917,16 +922,26 @@ TEST(VectorStatisticsTest, ZeroSampleCapAndFp32UnderflowZeroCount) {
   std::string unit = MakePayload({1.0F, 0.0F});
   std::vector<std::optional<std::string_view>> rows = {tiny, unit};
 
-  auto zero_cap = VectorColumnStatistics::Build(
-      2, rows, VectorColumnStatistics::kDefaultByteBudget, 42, 0);
+  auto zero_cap = VectorColumnStatistics::BuildCentroidsFromSample(
+      2, {}, VectorColumnStatistics::kDefaultByteBudget, 42);
   ASSERT_TRUE(zero_cap.HasValue()) << zero_cap.GetStatus();
+  for (const auto& r : rows) {
+    ASSERT_EQ(zero_cap.Value().AccumulateRow(r), Status::kSuccess);
+  }
   EXPECT_EQ(zero_cap.Value().total_rows, 2);
   EXPECT_EQ(zero_cap.Value().zero_count, 1);
   EXPECT_TRUE(zero_cap.Value().centroids.empty());
 
-  auto stats = VectorColumnStatistics::Build(
-      2, rows, VectorColumnStatistics::kDefaultByteBudget, 42, 16);
+  const std::vector<std::string> samples = {tiny, unit};
+  auto stats = VectorColumnStatistics::BuildCentroidsFromSample(
+      2, samples, VectorColumnStatistics::kDefaultByteBudget, 42);
   ASSERT_TRUE(stats.HasValue()) << stats.GetStatus();
+  for (const auto& r : rows) {
+    ASSERT_EQ(stats.Value().AccumulateRow(r), Status::kSuccess);
+  }
+  for (const auto& r : rows) {
+    ASSERT_EQ(stats.Value().AccumulateHistogramRow(r), Status::kSuccess);
+  }
   EXPECT_EQ(stats.Value().zero_count, 1);
   std::vector<float> opp = {-1.0F, 0.0F};
   EXPECT_DOUBLE_EQ(stats.Value().EstimateCosineRangeSelectivity(opp, 0.01),
@@ -1013,29 +1028,21 @@ TEST_F(VectorSqlTest, ConcurrentInsertDuringVectorRebuildNeverHidesRows) {
   constexpr int64_t kAddedRows = 20;
   std::atomic<bool> start{false};
   std::atomic<bool> writer_done{false};
-  std::atomic<int> writer_failures{0};
-  std::atomic<int> reader_failures{0};
   std::string target_payload = MakePayload({1.0F, 0.0F});
 
   std::thread writer([&]() {
-    const ScopeExit mark_done(
-        [&]() { writer_done.store(true, std::memory_order_release); });
     while (!start.load(std::memory_order_acquire)) {
       std::this_thread::yield();
     }
     for (int64_t id = 100; id < 100 + kAddedRows; ++id) {
       auto ctx = db_->BeginContext();
       auto tbl_or = db_->GetTable(ctx, "race_vec");
-      if (!tbl_or.HasValue()) {
-        writer_failures.fetch_add(1, std::memory_order_relaxed);
-        continue;
-      }
+      ASSERT_TRUE(tbl_or.HasValue());
       Row row({Value(id), Value::VectorFromPayload(target_payload)});
-      if (!tbl_or.Value().Insert(ctx.txn_, row).HasValue() ||
-          ctx.PreCommit() != Status::kSuccess) {
-        writer_failures.fetch_add(1, std::memory_order_relaxed);
-      }
+      ASSERT_TRUE(tbl_or.Value().Insert(ctx.txn_, row).HasValue());
+      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
     }
+    writer_done.store(true, std::memory_order_release);
   });
 
   std::thread reader([&]() {
@@ -1046,17 +1053,13 @@ TEST_F(VectorSqlTest, ConcurrentInsertDuringVectorRebuildNeverHidesRows) {
       if (tbl_or.HasValue()) {
         auto hits = tbl_or.Value().VectorSearch(ctx.txn_, "race_vec_idx",
                                                 target_payload, 30, 64);
-        if (!hits.HasValue()) {
-          reader_failures.fetch_add(1, std::memory_order_relaxed);
-        }
+        EXPECT_TRUE(hits.HasValue()) << hits.GetStatus();
       }
     }
   });
 
   writer.join();
   reader.join();
-  ASSERT_EQ(writer_failures.load(std::memory_order_relaxed), 0);
-  ASSERT_EQ(reader_failures.load(std::memory_order_relaxed), 0);
 
   auto verify_ctx = db_->BeginReadOnlyContext();
   auto tbl_or = db_->GetTable(verify_ctx, "race_vec");
@@ -2085,6 +2088,117 @@ TEST_F(VectorSqlTest, DropVectorIndexReleasesGraphAndStopsDeltaTracking) {
   }
   EXPECT_EQ(inc->GetVectorIndexGraphRaw("v_drop_idx"), nullptr);
   EXPECT_FALSE(inc->HasVectorIndex());
+}
+
+TEST_F(VectorSqlTest,
+       PersistedHnswSidecarDeserializesAcrossCheckpointReopenAndRejectsBad) {
+  ASSERT_TRUE(
+      Exec("CREATE TABLE vec_persist (id INT64, v VECTOR(4))").HasValue());
+  const std::vector<std::vector<float>> vecs = {
+      {1.0F, 0.0F, 0.0F, 0.0F}, {0.9F, 0.1F, 0.0F, 0.0F},
+      {0.0F, 1.0F, 0.0F, 0.0F}, {0.0F, 0.0F, 1.0F, 0.0F},
+      {0.0F, 0.0F, 0.0F, 1.0F}, {-1.0F, 0.0F, 0.0F, 0.0F},
+  };
+  {
+    auto ctx = db_->BeginContext();
+    auto tbl_or = db_->GetTable(ctx, "vec_persist");
+    ASSERT_TRUE(tbl_or.HasValue());
+    for (size_t i = 0; i < vecs.size(); ++i) {
+      ASSERT_TRUE(
+          tbl_or.Value()
+              .Insert(ctx.txn_,
+                      Row({Value(static_cast<int64_t>(i)),
+                           Value::VectorFromPayload(MakePayload(vecs[i]))}))
+              .HasValue());
+    }
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  {
+    auto ctx = db_->BeginContext();
+    ASSERT_EQ(db_->CreateVectorIndex(
+                  ctx, "vec_persist",
+                  IndexSchema("idx_persist", {1}, {}, IndexMode::kNonUnique)),
+              Status::kSuccess);
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  page_id_t first_pid = 0;
+  {
+    auto ctx = db_->BeginReadOnlyContext();
+    auto tbl_or = db_->GetTable(ctx, "vec_persist");
+    ASSERT_TRUE(tbl_or.HasValue());
+    first_pid = tbl_or.Value().FirstPageId();
+  }
+  ASSERT_GT(first_pid, 0U);
+  ASSERT_EQ(db_->WriteCheckpoint().GetStatus(), Status::kSuccess);
+
+  const std::string sidecar_path =
+      Table::HnswSidecarPath(db_name_ + ".db", first_pid, "idx_persist");
+  ASSERT_TRUE(std::filesystem::exists(sidecar_path));
+
+  auto lsn_mismatch =
+      Table::TryReadHnswSidecar(sidecar_path, /*expected_dim=*/4, HnswParams{},
+                                /*expected_wal_lsn=*/1);
+  EXPECT_EQ(lsn_mismatch.GetStatus().GetCode(), StatusCode::kConflicts);
+
+  {
+    const std::string bad_path = sidecar_path + ".bad";
+    std::error_code ec;
+    ASSERT_TRUE(std::filesystem::copy_file(
+        sidecar_path, bad_path,
+        std::filesystem::copy_options::overwrite_existing, ec));
+    {
+      std::fstream bad_file(bad_path, std::ios::in | std::ios::out |
+                                          std::ios::binary | std::ios::ate);
+      const std::streamoff sz = bad_file.tellg();
+      ASSERT_GT(sz, 40);
+      bad_file.seekp(sz - 1);
+      bad_file.seekg(sz - 1);
+      char tail = 0;
+      bad_file.get(tail);
+      bad_file.seekp(sz - 1);
+      tail ^= static_cast<char>(0xFF);
+      bad_file.put(tail);
+    }
+    auto corrupt = Table::TryReadHnswSidecar(
+        bad_path, /*expected_dim=*/4, HnswParams{}, db_->DurableWalLSN());
+    std::filesystem::remove(bad_path, ec);
+    EXPECT_EQ(corrupt.GetStatus().GetCode(), StatusCode::kCorrupt);
+  }
+
+  db_.reset();
+  auto reopened_or = Database::Create(db_name_);
+  ASSERT_TRUE(reopened_or.HasValue()) << reopened_or.GetStatus();
+  db_ = std::move(reopened_or.Value());
+
+  const std::string q_target = MakePayload({0.0F, 0.0F, 1.0F, 0.0F});
+  std::atomic<bool> failed{false};
+  std::vector<std::thread> readers;
+  readers.reserve(4);
+  for (int t = 0; t < 4; ++t) {
+    readers.emplace_back([&] {
+      auto ro = db_->BeginReadOnlyContext();
+      auto tbl_or = db_->GetTable(ro, "vec_persist");
+      if (!tbl_or.HasValue()) {
+        failed.store(true, std::memory_order_relaxed);
+        return;
+      }
+      auto hits = tbl_or.Value().VectorSearch(ro.txn_, "idx_persist", q_target,
+                                              /*k=*/1, /*ef_search=*/32);
+      if (!hits.HasValue() || hits.Value().empty() ||
+          hits.Value()[0].first[0].value.int_value != 3) {
+        failed.store(true, std::memory_order_relaxed);
+      }
+      if (ro.PreCommit() != Status::kSuccess) {
+        failed.store(true, std::memory_order_relaxed);
+      }
+    });
+  }
+  for (std::thread& r : readers) {
+    r.join();
+  }
+  EXPECT_FALSE(failed.load());
+  db_->DeleteAll();
 }
 
 }  // namespace

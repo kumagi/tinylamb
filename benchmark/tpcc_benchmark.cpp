@@ -85,10 +85,6 @@ struct WorkerStats {
 // the diagnostic prefixes the engine emits, so a bucket survives unrelated
 // message-wording churn around it.
 std::string ClassifyAbortReason(std::string_view error) {
-  if (error.find("index-undo reservation drain timed out") !=
-      std::string_view::npos) {
-    return "index_undo_drain_timeout";
-  }
   if (error.find("write intent unavailable") != std::string_view::npos) {
     if (error.find("intent holder is aborting") != std::string_view::npos) {
       return "write_intent_holder_aborting";
@@ -822,8 +818,6 @@ int main(int argc, char** argv) {
               << "tm.active_transactions=" << txn_after.active_transactions
               << '\n'
               << "tm.version_chains=" << txn_after.version_chains << '\n'
-              << "tm.index_undo_reserved_pages="
-              << txn_after.index_undo_reserved_pages << '\n'
               << "wait.index_gate.contended=" << index_gate_contended << '\n'
               << "wait.index_gate.total_ms="
               << static_cast<double>(index_gate_wait_ns) / 1'000'000.0 << '\n'

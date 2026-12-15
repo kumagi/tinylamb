@@ -22,7 +22,7 @@
 #include <system_error>
 #include <unordered_map>
 
-#include "common/byte_stream.hpp"
+#include "common/byte_stream_fuzzer_util.hpp"
 #include "common/random_string.hpp"
 #include "common/scope_exit.hpp"
 #include "database/database.hpp"

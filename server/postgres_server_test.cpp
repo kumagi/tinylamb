@@ -30,9 +30,9 @@
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "executor/executor_base.hpp"
+#include "expression/statement.hpp"
 #include "gtest/gtest.h"
 #include "query/sql_engine.hpp"
-#include "query/statement.hpp"
 #include "server/postgres_protocol.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
@@ -261,7 +261,7 @@ TEST(PostgresServerTest, ExecutesQueriesOverTcpProtocol) {
     ASSERT_FALSE(explained.empty());
     EXPECT_NE(explained.find("QUERY PLAN"), std::string::npos);
     EXPECT_NE(explained.find("Planning Time:"), std::string::npos);
-    EXPECT_NE(explained.find("FullScan"), std::string::npos);
+    EXPECT_NE(explained.find("FullScan"), std::string::npos) << explained;
 
     ASSERT_TRUE(SendAll(client, std::string("X\0\0\0\4", 5)));
     close(client);

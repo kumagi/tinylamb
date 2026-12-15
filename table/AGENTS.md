@@ -1,8 +1,8 @@
 # `table/` — Layer 5 heap + secondary-index sync + statistics
 
 `Table{Schema, first/last pid, vector<Index>}` over `RowPage` chains. Every
-DML keeps all secondary indexes in sync; `hint_leaf` threads through index
-ops to accelerate consecutive ops inside one UPDATE.
+DML keeps all secondary indexes in sync (the old `hint_leaf` hint was retired
+and removed).
 
 ## Key files
 
@@ -48,21 +48,25 @@ ops to accelerate consecutive ops inside one UPDATE.
   (`plan/full_scan_plan.hpp::ClusteredOrderColumn`), it persists in the
   per-table statistics meta record, and every derived estimate
   (Filter/TransformBy/ScaleToRows/ScaleCardinality/Concat/`operator*`) clears
-  it. Payload format is TLSTATS v4 (adds per-column optional
-  `VectorColumnStatistics`); v3 decodes without vector stats and v2 still
-  decodes as "no proof" (and without vector stats).
-- `lstable_bridge.{hpp,cpp}`, `tlcs_file.{hpp,cpp}`, `memtable/`, `sorted_run/`,
-  `pax_chunk/`, `fragment/`, `workload/`, `fuzz/` — native `tinylamb`
-  LSM/PAX columnar storage components (`LSTableStore` reserved under
-  `MemoryPoolKind::kColumnar`, `TlcsFile` `kFormatVersion = 3` persistent
-  columnar files with `DirGroupMeta` directory groups and mmap / paged `Pread`
-  + bounded LRU cache, `MemTable`, `SkipList`, `SortedRun`, `PaxChunk`,
-  `Fragment`, `WorkloadTracker`) and their 13 libFuzzer storage
-  harnesses (`row_codec_fuzzer`, `memcmp_fuzzer`, `pax_mutate_fuzzer`,
-  `lsm_merge_fuzzer`, `memtable_model_fuzzer`, `schema_fuzzer`,
-  `chunk_footer_fuzzer`, `region_scheme_fuzzer`, `nullmap_varchar_fuzzer`,
-  `footer_sections_fuzzer`, `encode_agree_fuzzer`, `tlcs_compression_fuzzer`,
-  `tlcs_file_fuzzer`; the first 11 are replayed in the GTest harness
+  it. Payload format is TLSTATS v5 (adds LpBound `degree_l2_norm_` /
+  `degree_linf_norm_` via `kTlcsStatsNormsMagic` on top of v4 optional
+  `VectorColumnStatistics`); v4/v3/v2 remain decodable cleanly
+  (`TINYLAMB_DISABLE_SUBLIME_SKETCH` disables Sublime Sketch collection).
+- `lstable_bridge.{hpp,cpp}`, `tlcs_file.{hpp,cpp}`, `pax_chunk/`, `fuzz/` —
+  native `tinylamb` LSM/PAX columnar storage components (`LSTableStore` reserved
+  under `MemoryPoolKind::kColumnar`, `TlcsFile` `kFormatVersion = 3` persistent
+  columnar files with `DirGroupMeta` directory groups, mmap `MmapReadContext`
+  / paged `Pread` + bounded LRU cache, `DecodeBlockColumnsWithOptions`
+  defaulting `allow_zero_copy_cache = true` — callers should read via
+  `.Column(i)` rather than direct `.columns[i]`; `PaxChunk::Scheme` 11 core
+  codecs `kPlain` (0)..`kChimp128` (10), `kPaxSchemeCount == 11`, and
+  `PaxNative*` block codecs used by `TlcsFile`; standalone `SortedRun`, the
+  `PaxChunk` container, `TryReadIntegerKeyCounts`, `FindCachedIntegerKeyCounts`,
+  and the 8 container-only fuzzers were retired in Wave 9c), plus persistent
+  `.hnsw.<first_pid>.<hex_lower_name>` HNSW vector index sidecars
+  (`table/table.cpp`, `database/database_files.cpp`), and 4 libFuzzer storage
+  harnesses (`row_codec_fuzzer`, `memcmp_fuzzer`, `tlcs_compression_fuzzer`,
+  `tlcs_file_fuzzer`; `row_codec_fuzzer` and `memcmp_fuzzer` are replayed in
   `pax_storage_fuzzer_test`). All reside in `namespace tinylamb` and use
   `common/` and `type/` directly.
   `TlcsFile`'s `cache_mu_`, `dir_cache_mu_`, `resident_mu_`,
@@ -107,20 +111,3 @@ collected statistic. These estimators do not change the serialized format.
 `ClusteringStrength()` derives direction-independent range-I/O locality from the
 stored adjacency fraction. Keep it separate from `Correlation() == 1`, the
 ascending-order proof used by FullScanPlan with the layout-generation gate.
-
-`TryReadIntegerKeyCounts` is a bounded exact physical projection for unfiltered
-integer join keys, independent of SQL text and dimension values. One entry
-(up to 1 MiB) per caller thread stores a dense-domain histogram and page LSNs.
-Every call holds a table lease, checks the complete row-page chain, and under
-each page latch requires no MVCC chains and unchanged LSNs; a stable layout
-generation brackets the pass. Old snapshots, pending writes, runtime undo,
-unpublished tails, different domains and incarnations must never reuse a
-stale histogram. Failure to prove visibility/freshness returns null so the
-caller uses the ordinary snapshot scan. This is not optimizer statistics.
-
-`FindCachedIntegerKeyCounts` uses the saved page list for that same validation
-instead of first building another morsel list. It follows/checks every current
-next-page link, requires the chain to finish at zero, checks PageLSN and MVCC
-under each latch, and checks layout generation before/after. It returns null
-on a miss and cannot build a histogram. This avoids a duplicate page-pool walk
-without treating the saved page list alone as a freshness proof.

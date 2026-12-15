@@ -8,8 +8,8 @@
 #include <string>
 #include <utility>
 
+#include "expression/statement.hpp"
 #include "plan/plan.hpp"
-#include "query/statement.hpp"
 #include "table/table_statistics.hpp"
 #include "type/schema.hpp"
 
@@ -33,6 +33,9 @@ class RecursiveCtePlan final : public PlanBase {
   RecursiveCtePlan& operator=(RecursiveCtePlan&&) = delete;
   ~RecursiveCtePlan() override = default;
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kRecursiveCte;
+  }
   Executor EmitExecutor(TransactionContext& ctx) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override {
     return (child_ && child_->ContainsParameterSlots()) ||
@@ -64,6 +67,7 @@ class RecursiveCtePlan final : public PlanBase {
                : anchor_rows * kRecursionEstimate;
   }
   [[nodiscard]] const Plan& Child() const { return child_; }
+  [[nodiscard]] const Plan& RecursiveChild() const { return recursive_child_; }
   [[nodiscard]] const std::string& CteName() const { return cte_name_; }
   [[nodiscard]] const std::shared_ptr<const SelectStatement>& Body() const {
     return body_;

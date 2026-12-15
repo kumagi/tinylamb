@@ -2,13 +2,19 @@
 #include "cloud/flock/flock_planner.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <filesystem>
+#include <functional>
+#include <limits>
 #include <set>
-#include <sstream>
-#include <stdexcept>
+#include <string>
+#include <string_view>
 
 #include "cloud/flock/catalog_worker.hpp"
+#include "common/constants.hpp"
+#include "common/status_or.hpp"
+#include "common/string_util.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
@@ -25,231 +31,154 @@
 namespace tinylamb::flock {
 
 namespace {
-
 constexpr const char* kExchangeTable = "tlflock_exchange";
+using SelectItem = NamedExpression;
+using OrderByTerm = SelectStatement::OrderByTerm;
+using SelPtr = std::shared_ptr<SelectStatement>;
+using T = TypeTag;
+using A = AggregationType;
 
-std::string ToLower(std::string_view s) {
-  std::string out(s);
-  std::transform(out.begin(), out.end(), out.begin(),
-                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-  return out;
+Status Inv(std::string m) {
+  return StatusError(StatusCode::kInvalidArgument, std::move(m));
+}
+Status Require(bool ok, const char* m) {
+  return ok ? Status::kSuccess : Inv(m);
 }
 
-std::string QuoteIdent(const std::string& id) { return "`" + id + "`"; }
-
-// Find and replace the first SQL table identifier occurrence in a FROM / JOIN
-// clause (including comma-separated table lists and subqueries).
-std::string ReplaceTableInSql(const std::string& sql,
-                              const std::string& target_table,
-                              const std::string& alias,
-                              const std::string& replacement_table) {
-  const std::string lower_sql = ToLower(sql);
-  const std::string lower_target = ToLower(target_table);
-  auto is_ident_char = [](char c) {
-    return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
-  };
-  auto is_clause_end = [](const std::string& w) {
-    return w == "where" || w == "group" || w == "order" || w == "having" ||
-           w == "limit" || w == "offset" || w == "union" || w == "intersect" ||
-           w == "except" || w == "qualify" || w == "window" || w == "select" ||
-           w == "set" || w == "values";
-  };
-  std::vector<bool> in_from_stack{false};
-  bool expect_table = false;
-  size_t i = 0;
-  while (i < lower_sql.size()) {
-    char c = lower_sql[i];
-    if (c == '\'') {
-      ++i;
-      while (i < lower_sql.size()) {
-        if (lower_sql[i] == '\\' && i + 1 < lower_sql.size()) {
-          i += 2;
-          continue;
-        }
-        if (lower_sql[i] == '\'') {
-          ++i;
-          break;
-        }
-        ++i;
-      }
-      continue;
-    }
-    if (std::isspace(static_cast<unsigned char>(c)) != 0) {
-      ++i;
-      continue;
-    }
-    if (c == '(') {
-      in_from_stack.push_back(false);
-      expect_table = false;
-      ++i;
-      continue;
-    }
-    if (c == ')') {
-      if (in_from_stack.size() > 1) {
-        in_from_stack.pop_back();
-      }
-      expect_table = false;
-      ++i;
-      continue;
-    }
-    if (c == ',') {
-      if (in_from_stack.back()) {
-        expect_table = true;
-      }
-      ++i;
-      continue;
-    }
-    if (c == '`' || is_ident_char(c)) {
-      size_t token_start = i;
-      bool backticked = false;
-      if (c == '`') {
-        backticked = true;
-        ++i;
-      }
-      size_t name_start = i;
-      while (i < lower_sql.size() && is_ident_char(lower_sql[i])) {
-        ++i;
-      }
-      std::string word = lower_sql.substr(name_start, i - name_start);
-      if (backticked && i < lower_sql.size() && lower_sql[i] == '`') {
-        ++i;
-      }
-      size_t token_end = i;
-      if (!backticked && word == "from") {
-        in_from_stack.back() = true;
-        expect_table = true;
-        continue;
-      }
-      if (!backticked && word == "join") {
-        expect_table = true;
-        continue;
-      }
-      if (!backticked && is_clause_end(word)) {
-        in_from_stack.back() = false;
-        expect_table = false;
-        continue;
-      }
-      if (expect_table) {
-        expect_table = false;
-        if (word == lower_target) {
-          size_t look = token_end;
-          while (look < lower_sql.size() &&
-                 (std::isspace(static_cast<unsigned char>(lower_sql[look])) !=
-                  0)) {
-            ++look;
-          }
-          const bool has_alias =
-              (!alias.empty() && ToLower(alias) != lower_target) ||
-              (look + 2 <= lower_sql.size() &&
-               lower_sql.compare(look, 2, "as") == 0 &&
-               (look + 2 == lower_sql.size() ||
-                !is_ident_char(lower_sql[look + 2])));
-          std::string repl = replacement_table;
-          if (!has_alias) {
-            repl += " AS " + QuoteIdent(alias.empty() ? target_table : alias);
-          }
-          return sql.substr(0, token_start) + repl + sql.substr(token_end);
-        }
-      }
-      continue;
-    }
-    ++i;
-  }
-  throw std::runtime_error("could not locate physical table '" + target_table +
-                           "' in SQL");
-}
-
-void CollectSelectColumns(const SelectStatement& stmt,
-                          std::set<std::string>& names, bool& has_star);
-
-void CollectReferencedColumns(const Expression& expr,
-                              std::set<std::string>& names, bool& has_star) {
-  if (!expr) {
-    return;
-  }
-  if (expr->Type() == TypeTag::kColumnValue) {
-    const auto& cn = expr->AsColumnValue().GetColumnName();
-    if (cn.name == "*") {
-      has_star = true;
-    } else {
-      names.insert(ToLower(cn.name));
-    }
-    return;
-  }
-  if (expr->Type() == TypeTag::kAggregateExp) {
-    const auto& agg = expr->AsAggregateExpression();
-    if (agg.Child()) {
-      // COUNT(*) does not require all columns.
-      if (agg.GetType() == AggregationType::kCount &&
-          agg.Child()->Type() == TypeTag::kColumnValue &&
-          agg.Child()->AsColumnValue().GetColumnName().name == "*") {
-        return;
-      }
-      CollectReferencedColumns(agg.Child(), names, has_star);
-    }
-    if (agg.WhereFilter()) {
-      CollectReferencedColumns(agg.WhereFilter(), names, has_star);
-    }
-    return;
-  }
-  if (expr->Type() == TypeTag::kQueryExp) {
-    const auto& q = expr->AsQueryExpression();
-    if (q.Test()) {
-      CollectReferencedColumns(q.Test(), names, has_star);
-    }
-    if (q.Query()) {
-      CollectSelectColumns(*q.Query(), names, has_star);
-    }
-    return;
-  }
-  for (const auto& child : ExpressionChildren(expr)) {
-    CollectReferencedColumns(child, names, has_star);
-  }
-}
-
-void CollectSelectColumns(const SelectStatement& stmt,
-                          std::set<std::string>& names, bool& has_star) {
-  for (const auto& item : stmt.SelectList()) {
-    CollectReferencedColumns(item.expression, names, has_star);
-  }
-  CollectReferencedColumns(stmt.WhereClause(), names, has_star);
-  for (const auto& src : stmt.Sources()) {
-    CollectReferencedColumns(src.join_condition, names, has_star);
-    if (src.query) {
-      CollectSelectColumns(*src.query, names, has_star);
-    }
-  }
-  for (const auto& g : stmt.GroupBy()) {
-    CollectReferencedColumns(g, names, has_star);
-  }
-  CollectReferencedColumns(stmt.Having(), names, has_star);
-  for (const auto& o : stmt.OrderBy()) {
-    CollectReferencedColumns(o.expression, names, has_star);
-  }
-  for (const auto& [_, cte] : stmt.WithQueries()) {
-    if (cte) {
-      CollectSelectColumns(*cte, names, has_star);
-    }
-  }
-  for (const auto& u : stmt.UnionAll()) {
-    if (u) {
-      CollectSelectColumns(*u, names, has_star);
-    }
-  }
-}
-
-std::string QuoteSqlString(std::string_view s) {
-  std::string out;
+std::string QuoteWith(std::string_view s, char q) {
+  std::string out(1, q);
   out.reserve(s.size() + 2);
-  out.push_back('\'');
   for (char c : s) {
-    if (c == '\\' || c == '\'') {
+    if (c == '\\' || c == q) {
       out.push_back('\\');
     }
     out.push_back(c);
   }
-  out.push_back('\'');
+  return out += q;
+}
+
+std::string QuoteIdent(std::string_view id) { return QuoteWith(id, '`'); }
+
+template <typename Range, typename Fn = std::identity>
+std::string JoinWith(const Range& items, std::string_view sep, Fn fn = {}) {
+  std::string out;
+  bool first = true;
+  for (const auto& item : items) {
+    if (!first) {
+      out.append(sep);
+    }
+    first = false;
+    out.append(fn(item));
+  }
   return out;
+}
+
+std::string BuildShardScanSql(const std::string& table,
+                              const std::string& alias,
+                              const std::vector<std::string>& cols,
+                              const std::vector<std::string>& preds = {}) {
+  std::string sql =
+      "SELECT " +
+      JoinWith(cols, ", ", [](const std::string& c) { return QuoteIdent(c); }) +
+      " FROM " + QuoteIdent("tlflock_shard_" + table);
+  if (!alias.empty()) {
+    sql += " AS " + QuoteIdent(alias);
+  }
+  if (!preds.empty()) {
+    sql += " WHERE " + JoinWith(preds, " AND ", [](const std::string& p) {
+             return "(" + p + ")";
+           });
+  }
+  return sql;
+}
+
+proto::QueryPlan InitPlan(const std::string& sql, const std::string& drive,
+                          const char* strat) {
+  proto::QueryPlan p;
+  p.set_sql(sql);
+  p.set_drive_table(drive);
+  p.set_strategy(strat);
+  return p;
+}
+
+void AddField(proto::QueryPlan* p, const std::string& t, const std::string& c,
+              const std::string& lbl) {
+  auto* f = p->add_fields();
+  f->set_table(t);
+  f->set_column(c);
+  f->set_label(lbl);
+}
+
+StatusOr<std::string> ReplaceTableInSql(const std::string& sql,
+                                        const std::string& target,
+                                        const std::string& alias,
+                                        const std::string& repl_table) {
+  static constexpr std::array<std::string_view, 14> kEnds{
+      "where",     "group",  "order",   "having", "limit",  "offset", "union",
+      "intersect", "except", "qualify", "window", "select", "set",    "values"};
+  const std::string ls = AsciiToLower(sql), lt = AsciiToLower(target);
+  auto is_id = [](unsigned char c) { return std::isalnum(c) != 0 || c == '_'; };
+  uint64_t from_mask = 0;
+  int depth = 0;
+  bool expect = false;
+  for (size_t i = 0; i < ls.size();) {
+    const char c = ls[i];
+    if (c == '\'') {
+      for (++i; i < ls.size() && ls[i] != '\''; ++i) {
+        if (ls[i] == '\\') {
+          ++i;
+        }
+      }
+      i += (i < ls.size() ? 1 : 0);
+    } else if (c == '(' || c == ')') {
+      if (c == '(') {
+        depth = std::min(62, depth + 1);
+      } else if (depth > 0) {
+        from_mask &= ~(uint64_t{1} << depth);
+        --depth;
+      }
+      expect = false;
+      ++i;
+    } else if (c == ',') {
+      expect = ((from_mask >> depth) & 1U) != 0;
+      ++i;
+    } else if (c == '`' || is_id(static_cast<unsigned char>(c))) {
+      const size_t tok = i, ns = (c == '`') ? ++i : i;
+      while (i < ls.size() && is_id(static_cast<unsigned char>(ls[i]))) {
+        ++i;
+      }
+      const std::string_view w(ls.data() + ns, i - ns);
+      i += (c == '`' && i < ls.size() && ls[i] == '`') ? 1 : 0;
+      if (c != '`' && (w == "from" || w == "join")) {
+        expect = true;
+        if (w == "from") {
+          from_mask |= (uint64_t{1} << depth);
+        }
+      } else if (c != '`' && std::ranges::find(kEnds, w) != kEnds.end()) {
+        from_mask &= ~(uint64_t{1} << depth);
+        expect = false;
+      } else if (expect) {
+        expect = false;
+        if (w == lt) {
+          const size_t lk = ls.find_first_not_of(" \t\r\n\v\f", i);
+          const bool has_as = lk != std::string::npos && lk + 2 <= ls.size() &&
+                              ls.compare(lk, 2, "as") == 0 &&
+                              (lk + 2 == ls.size() ||
+                               !is_id(static_cast<unsigned char>(ls[lk + 2])));
+          const bool has_alias =
+              (!alias.empty() && AsciiToLower(alias) != lt) || has_as;
+          std::string repl = repl_table;
+          if (!has_alias) {
+            repl += " AS " + QuoteIdent(alias.empty() ? target : alias);
+          }
+          return sql.substr(0, tok) + repl + sql.substr(i);
+        }
+      }
+    } else {
+      ++i;
+    }
+  }
+  return StatusError(StatusCode::kNotExists, "table not in SQL: " + target);
 }
 
 std::string FormatSqlExpr(const Expression& expr) {
@@ -259,29 +188,19 @@ std::string FormatSqlExpr(const Expression& expr) {
   switch (expr->Type()) {
     case TypeTag::kConstantValue: {
       const Value& v = expr->AsConstantValue().GetValue();
-      if (v.IsNull()) {
-        return "NULL";
-      }
-      if (v.IsInterval()) {
-        return "INTERVAL " + v.AsString();
-      }
-      if (v.type == ValueType::kDate) {
-        return "DATE " + QuoteSqlString(v.AsString());
-      }
-      if (v.type == ValueType::kVarChar) {
-        return QuoteSqlString(v.AsStringView());
-      }
-      return v.AsString();
+      return v.IsNull()       ? "NULL"
+             : v.IsInterval() ? "INTERVAL " + v.AsString()
+             : v.type == ValueType::kDate
+                 ? "DATE " + QuoteWith(v.AsString(), '\'')
+             : v.type == ValueType::kVarChar ? QuoteWith(v.AsStringView(), '\'')
+                                             : v.AsString();
     }
     case TypeTag::kColumnValue: {
       const auto& cn = expr->AsColumnValue().GetColumnName();
-      if (cn.name == "*") {
-        return "*";
-      }
-      if (!cn.schema.empty()) {
-        return QuoteIdent(cn.schema) + "." + QuoteIdent(cn.name);
-      }
-      return QuoteIdent(cn.name);
+      return cn.name == "*" ? "*"
+             : cn.schema.empty()
+                 ? QuoteIdent(cn.name)
+                 : QuoteIdent(cn.schema) + "." + QuoteIdent(cn.name);
     }
     case TypeTag::kBinaryExp: {
       const auto& b = expr->AsBinaryExpression();
@@ -291,73 +210,49 @@ std::string FormatSqlExpr(const Expression& expr) {
     }
     case TypeTag::kUnaryExp: {
       const auto& u = expr->AsUnaryExpression();
-      const std::string c = FormatSqlExpr(u.Child());
-      switch (u.Op()) {
-        case UnaryOperation::kIsNull:
-          return "(" + c + " IS NULL)";
-        case UnaryOperation::kIsNotNull:
-          return "(" + c + " IS NOT NULL)";
-        case UnaryOperation::kIsTrue:
-          return "(" + c + " IS TRUE)";
-        case UnaryOperation::kIsNotTrue:
-          return "(" + c + " IS NOT TRUE)";
-        case UnaryOperation::kIsFalse:
-          return "(" + c + " IS FALSE)";
-        case UnaryOperation::kIsNotFalse:
-          return "(" + c + " IS NOT FALSE)";
-        case UnaryOperation::kNot:
-          return "(NOT " + c + ")";
-        case UnaryOperation::kMinus:
-          return "(-" + c + ")";
-        case UnaryOperation::kBitwiseNot:
-          return "(~" + c + ")";
+      using U = UnaryOperation;
+      static constexpr std::tuple<U, const char*, const char*> kOps[]{
+          {U::kIsNull, "(", " IS NULL)"},
+          {U::kIsNotNull, "(", " IS NOT NULL)"},
+          {U::kIsTrue, "(", " IS TRUE)"},
+          {U::kIsNotTrue, "(", " IS NOT TRUE)"},
+          {U::kIsFalse, "(", " IS FALSE)"},
+          {U::kIsNotFalse, "(", " IS NOT FALSE)"},
+          {U::kNot, "(NOT ", ")"},
+          {U::kMinus, "(-", ")"},
+          {U::kBitwiseNot, "(~", ")"}};
+      for (const auto& [op, pre, suf] : kOps) {
+        if (u.Op() == op) {
+          return std::string(pre) + FormatSqlExpr(u.Child()) + suf;
+        }
       }
       return expr->ToString();
     }
     case TypeTag::kFunctionCallExp: {
       const auto& f = expr->AsFunctionCallExpression();
-      const auto& args = f.Args();
-      if (ToLower(f.FuncName()) == "__between" && args.size() == 3) {
-        return "(" + FormatSqlExpr(args[0]) + " BETWEEN " +
-               FormatSqlExpr(args[1]) + " AND " + FormatSqlExpr(args[2]) + ")";
-      }
-      std::ostringstream ss;
-      ss << f.FuncName() << "(";
-      for (size_t i = 0; i < args.size(); ++i) {
-        if (i > 0) {
-          ss << ", ";
-        }
-        ss << FormatSqlExpr(args[i]);
-      }
-      ss << ")";
-      return ss.str();
+      const auto& a = f.Args();
+      return (AsciiToLower(f.FuncName()) == "__between" && a.size() == 3)
+                 ? "(" + FormatSqlExpr(a[0]) + " BETWEEN " +
+                       FormatSqlExpr(a[1]) + " AND " + FormatSqlExpr(a[2]) + ")"
+                 : f.FuncName() + "(" + JoinWith(a, ", ", FormatSqlExpr) + ")";
     }
     case TypeTag::kIntervalExp: {
       const auto& iv = expr->AsIntervalExpression();
-      if (!iv.RawAmount().empty()) {
-        return "INTERVAL " + QuoteSqlString(iv.RawAmount()) + " " + iv.Unit();
-      }
-      return "INTERVAL " + std::to_string(iv.Amount()) + " " + iv.Unit();
+      return "INTERVAL " +
+             (iv.RawAmount().empty() ? std::to_string(iv.Amount())
+                                     : QuoteWith(iv.RawAmount(), '\'')) +
+             " " + iv.Unit();
     }
     case TypeTag::kInExp: {
       const auto& in = expr->AsInExpression();
-      std::ostringstream ss;
-      ss << "(" << FormatSqlExpr(in.child_) << " IN (";
-      for (size_t i = 0; i < in.list_.size(); ++i) {
-        if (i > 0) {
-          ss << ", ";
-        }
-        ss << FormatSqlExpr(in.list_[i]);
-      }
-      ss << "))";
-      return ss.str();
+      return "(" + FormatSqlExpr(in.child_) + " IN (" +
+             JoinWith(in.list_, ", ", FormatSqlExpr) + "))";
     }
     default:
       return expr->ToString();
   }
 }
 
-// Extract top-level AND conjuncts.
 void SplitConjuncts(const Expression& expr, std::vector<Expression>& out) {
   if (!expr) {
     return;
@@ -371,47 +266,199 @@ void SplitConjuncts(const Expression& expr, std::vector<Expression>& out) {
   out.push_back(expr);
 }
 
-bool HasSubquery(const Expression& expr) {
-  if (!expr) {
-    return false;
-  }
-  return expr->Type() == TypeTag::kQueryExp ||
-         std::ranges::any_of(ExpressionChildren(expr), HasSubquery);
+bool HasSubquery(const Expression& e) {
+  return e && (e->Type() == TypeTag::kQueryExp ||
+               std::ranges::any_of(ExpressionChildren(e), HasSubquery));
 }
 
-bool IsShuffleKeyColumn(const proto::TableMeta& meta, const std::string& col) {
-  const std::string lc = ToLower(col);
-  return std::ranges::any_of(meta.shuffle_key_columns(), [&](const auto& key) {
-    return ToLower(key) == lc;
-  });
-}
-
-bool HasColumn(const proto::TableMeta& meta, const std::string& col,
-               std::string* canonical = nullptr) {
-  const std::string lc = ToLower(col);
-  const auto& columns = meta.columns();
-  const auto match = std::ranges::find_if(
-      columns, [&](const auto& c) { return ToLower(c) == lc; });
-  if (match == columns.end()) {
+bool IsCountStar(const Expression& e) {
+  if (!e || e->Type() != TypeTag::kAggregateExp) {
     return false;
   }
-  if (canonical != nullptr) {
-    *canonical = *match;
+  const auto& a = e->AsAggregateExpression();
+  return a.GetType() == AggregationType::kCount &&
+         (!a.Child() ||
+          (a.Child()->Type() == TypeTag::kColumnValue &&
+           a.Child()->AsColumnValue().GetColumnName().name == "*"));
+}
+
+bool HasColumn(const proto::TableMeta& m, const std::string& col,
+               std::string* canon = nullptr) {
+  const std::string lc = AsciiToLower(col);
+  auto it = std::ranges::find_if(
+      m.columns(), [&](const std::string& c) { return AsciiToLower(c) == lc; });
+  if (it == m.columns().end()) {
+    return false;
+  }
+  if (canon) {
+    *canon = *it;
   }
   return true;
 }
 
-std::string FindColumnType(const proto::TableMeta& meta,
-                           const std::string& col) {
-  std::string canon;
-  if (!HasColumn(meta, col, &canon)) {
-    return "I";
+struct ScopeEntry {
+  std::string alias;
+  const proto::TableMeta* meta;
+};
+struct ResolvedCol {
+  size_t scope_idx{0};
+  std::string alias, table, col;
+};
+
+Status BuildTableScope(const std::vector<SelectSource>& sources,
+                       const FlockPlanner::TableMap& tables, bool strict_joins,
+                       std::vector<ScopeEntry>* scope) {
+  scope->reserve(sources.size());
+  for (size_t i = 0; i < sources.size(); ++i) {
+    const auto& s = sources[i];
+    RETURN_IF_FAIL(Require(
+        !s.query && !s.table.empty() &&
+            (!strict_joins || (!HasSubquery(s.join_condition) &&
+                               (i == 0 || s.join_type == JoinType::kInner ||
+                                s.join_type == JoinType::kCross))),
+        "unsupported FROM source"));
+    auto it = tables.find(AsciiToLower(s.table));
+    if (it == tables.end()) {
+      return StatusError(StatusCode::kNotExists, "unknown: " + s.table);
+    }
+    scope->push_back({s.alias.empty() ? s.table : s.alias, &it->second});
   }
-  auto it = meta.column_types().find(canon);
-  return it != meta.column_types().end() ? it->second : "I";
+  return Status::kSuccess;
 }
 
-// Attempt to compile a partial-aggregate / partial-join-aggregate plan.
+StatusOr<ResolvedCol> ResolveCol(const ColumnName& cn,
+                                 const std::vector<ScopeEntry>& scope) {
+  RETURN_IF_FAIL(Require(cn.name != "*", "unexpected '*'"));
+  ResolvedCol out;
+  int matches = 0;
+  for (size_t i = 0; i < scope.size(); ++i) {
+    if (!cn.schema.empty() && !IdentifierEquals(cn.schema, scope[i].alias)) {
+      continue;
+    }
+    if (std::string canon; HasColumn(*scope[i].meta, cn.name, &canon)) {
+      out = {i, scope[i].alias, scope[i].meta->name(), std::move(canon)};
+      ++matches;
+    }
+  }
+  return matches == 1
+             ? StatusOr<ResolvedCol>(std::move(out))
+             : StatusError(StatusCode::kInvalidArgument, "bad col: " + cn.name);
+}
+
+StatusOr<std::pair<ResolvedCol, ResolvedCol>> ParseEquijoinCols(
+    const Expression& cond, const std::vector<ScopeEntry>& scope,
+    const char* ctx) {
+  if (!cond || cond->Type() != T::kBinaryExp ||
+      cond->AsBinaryExpression().Op() != BinaryOperation::kEquals) {
+    return Inv(std::string(ctx) + ": equijoin");
+  }
+  const auto &l = cond->AsBinaryExpression().Left(),
+             &r = cond->AsBinaryExpression().Right();
+  if (l->Type() != T::kColumnValue || r->Type() != T::kColumnValue) {
+    return Inv(std::string(ctx) + ": col=col");
+  }
+  ASSIGN_OR_RETURN(ResolvedCol, lr,
+                   ResolveCol(l->AsColumnValue().GetColumnName(), scope));
+  ASSIGN_OR_RETURN(ResolvedCol, rr,
+                   ResolveCol(r->AsColumnValue().GetColumnName(), scope));
+  return std::pair{std::move(lr), std::move(rr)};
+}
+
+using ColPair = std::pair<ResolvedCol, ResolvedCol>;
+
+Status ParseScopedSelect(const std::string& sql,
+                         const FlockPlanner::TableMap& tables, size_t min_src,
+                         size_t max_src, const char* err, SelPtr* stmt,
+                         std::vector<ScopeEntry>* scope) {
+  ASSIGN_OR_RETURN(SelPtr, parsed, FlockPlanner::ParseSelect(sql));
+  *stmt = std::move(parsed);
+  const size_t n = (*stmt)->Sources().size();
+  RETURN_IF_FAIL(Require(n >= min_src && n <= max_src, err));
+  return BuildTableScope((*stmt)->Sources(), tables, false, scope);
+}
+
+size_t ResolveSelectOrdinal(const OrderByTerm& term,
+                            const std::vector<SelectItem>& list) {
+  if (term.resolved_ordinal != 0 || !term.expression) {
+    return term.resolved_ordinal;
+  }
+  const std::string t = AsciiToLower(term.expression->ToString());
+  auto it = std::ranges::find_if(list, [&](const SelectItem& x) {
+    return (x.expression && AsciiToLower(x.expression->ToString()) == t) ||
+           (!x.name.empty() && AsciiToLower(x.name) == t);
+  });
+  return it == list.end() ? 0 : static_cast<size_t>(it - list.begin()) + 1;
+}
+
+struct RefScanner {
+  explicit RefScanner(const FlockPlanner::TableMap& t) : tables(t) {}
+  const FlockPlanner::TableMap& tables;
+  const SelectSource* drive_src{nullptr};
+  const proto::TableMeta* drive_meta{nullptr};
+  std::set<std::string> ref_cols;
+  bool has_star{false};
+
+  void VisitOpt(const SelPtr& q) {
+    if (q) {
+      Visit(*q);
+    }
+  }
+  void VisitExpr(const Expression& e) {
+    if (!e || IsCountStar(e)) {
+      return;
+    }
+    if (e->Type() == T::kColumnValue) {
+      const auto& n = e->AsColumnValue().GetColumnName().name;
+      if (n == "*") {
+        has_star = true;
+      } else {
+        ref_cols.insert(AsciiToLower(n));
+      }
+      return;
+    }
+    if (e->Type() == T::kQueryExp) {
+      const auto& q = e->AsQueryExpression();
+      VisitExpr(q.Test());
+      VisitOpt(q.Query());
+      return;
+    }
+    for (const auto& ch : ExpressionChildren(e)) {
+      VisitExpr(ch);
+    }
+  }
+  void Visit(const SelectStatement& s) {
+    for (const auto& src : s.Sources()) {
+      if (!src.table.empty() && !src.query) {
+        if (auto it = tables.find(AsciiToLower(src.table));
+            it != tables.end() &&
+            (!drive_meta || it->second.rows() > drive_meta->rows())) {
+          drive_src = &src;
+          drive_meta = &it->second;
+        }
+      }
+      VisitExpr(src.join_condition);
+      VisitOpt(src.query);
+    }
+    for (const auto& it : s.SelectList()) {
+      VisitExpr(it.expression);
+    }
+    VisitExpr(s.WhereClause());
+    for (const auto& g : s.GroupBy()) {
+      VisitExpr(g);
+    }
+    for (const auto& o : s.OrderBy()) {
+      VisitExpr(o.expression);
+    }
+    VisitExpr(s.Having());
+    for (const auto& [_, cte] : s.WithQueries()) {
+      VisitOpt(cte);
+    }
+    for (const auto& u : s.UnionAll()) {
+      VisitOpt(u);
+    }
+  }
+};
+
 bool TryCompilePartialAggregate(const std::string& sql,
                                 const SelectStatement& stmt,
                                 const SelectSource& drive_src,
@@ -419,278 +466,153 @@ bool TryCompilePartialAggregate(const std::string& sql,
                                 const FlockPlanner::TableMap& tables,
                                 const PlannerOptions& options,
                                 proto::QueryPlan* out_plan) {
+  std::vector<ScopeEntry> scope;
   if (stmt.Distinct() || stmt.Having() || stmt.Qualify() ||
       !stmt.WithQueries().empty() || !stmt.UnionAll().empty() ||
-      HasSubquery(stmt.WhereClause())) {
+      HasSubquery(stmt.WhereClause()) ||
+      !BuildTableScope(stmt.Sources(), tables, true, &scope).ok()) {
     return false;
   }
-  // Verify all sources are physical tables with inner/cross joins.
-  std::unordered_map<std::string, const proto::TableMeta*> scope_tables;
-  for (size_t i = 0; i < stmt.Sources().size(); ++i) {
-    const auto& src = stmt.Sources()[i];
-    if (src.query || src.table.empty() || HasSubquery(src.join_condition)) {
+  auto resolve = [&](const Expression& e, ResolvedCol* out) {
+    if (!e || e->Type() != T::kColumnValue) {
       return false;
     }
-    if (i > 0 && src.join_type != JoinType::kInner &&
-        src.join_type != JoinType::kCross) {
-      return false;
-    }
-    auto it = tables.find(ToLower(src.table));
-    if (it == tables.end()) {
-      return false;
-    }
-    std::string alias = src.alias.empty() ? src.table : src.alias;
-    scope_tables[ToLower(alias)] = &it->second;
-  }
-
-  auto resolve_col = [&](const Expression& expr, std::string* out_table,
-                         std::string* out_col) -> bool {
-    if (!expr || expr->Type() != TypeTag::kColumnValue) {
-      return false;
-    }
-    const auto& cn = expr->AsColumnValue().GetColumnName();
-    if (cn.name == "*") {
-      return false;
-    }
-    int matches = 0;
-    for (const auto& [alias, meta] : scope_tables) {
-      if (!cn.schema.empty() && ToLower(cn.schema) != alias) {
-        continue;
-      }
-      std::string canon;
-      if (HasColumn(*meta, cn.name, &canon)) {
-        *out_table = meta->name();
-        *out_col = canon;
-        ++matches;
-      }
-    }
-    return matches == 1;
+    auto res = ResolveCol(e->AsColumnValue().GetColumnName(), scope);
+    return res.HasValue() ? (*out = res.MoveValue(), true) : false;
   };
-
-  // Validate GROUP BY columns.
-  std::set<std::string> group_keys;
+  std::unordered_map<std::string, bool> gkeys;
   for (const auto& g : stmt.GroupBy()) {
-    std::string t, c;
-    if (!resolve_col(g, &t, &c)) {
+    ResolvedCol rc;
+    if (!resolve(g, &rc)) {
       return false;
     }
-    group_keys.insert(ToLower(g->ToString()));
+    gkeys.emplace(AsciiToLower(g->ToString()), false);
   }
-
-  struct OutputSpec {
-    std::string label;
-    std::string map_expr;
-    std::string reduce_expr;
-    std::string field_table;
-    std::string field_col;
-    bool is_group_key{false};
-    bool is_count_star{false};
+  proto::QueryPlan plan =
+      InitPlan(sql, drive_meta.name(),
+               stmt.Sources().size() > 1 ? "partial-join-aggregate"
+                                         : "partial-aggregate");
+  std::string map_cols, red_cols, red_gb, first_key;
+  auto add_col = [](std::string& dst, std::string_view v) {
+    if (!dst.empty()) {
+      dst += ", ";
+    }
+    dst += v;
   };
-  std::vector<OutputSpec> outputs;
-  std::vector<std::string> reduce_group_labels;
-  std::set<std::string> seen_group_keys;
+  bool first_is_key = false, second_is_cstar = false;
   int n_aggs = 0;
-
   for (size_t i = 0; i < stmt.SelectList().size(); ++i) {
-    const auto& item = stmt.SelectList()[i];
-    const auto& expr = item.expression;
+    const auto& expr = stmt.SelectList()[i].expression;
     if (!expr) {
       return false;
     }
-    const std::string label = "tlc" + std::to_string(i);
-    std::string t, c;
-    if (resolve_col(expr, &t, &c) &&
-        group_keys.contains(ToLower(expr->ToString()))) {
-      seen_group_keys.insert(ToLower(expr->ToString()));
-      reduce_group_labels.push_back(label);
-      outputs.push_back({label, expr->ToString() + " AS " + label, label, t, c,
-                         true, false});
+    const std::string lbl = "tlc" + std::to_string(i);
+    ResolvedCol rc;
+    if (auto git = gkeys.find(AsciiToLower(expr->ToString()));
+        resolve(expr, &rc) && git != gkeys.end()) {
+      git->second = true;
+      add_col(red_gb, lbl);
+      add_col(map_cols, expr->ToString() + " AS " + lbl);
+      add_col(red_cols, lbl);
+      AddField(&plan, rc.table, rc.col, lbl);
+      if (i == 0) {
+        first_is_key = true;
+        first_key = rc.col;
+      }
       continue;
     }
-    if (expr->Type() == TypeTag::kAggregateExp) {
-      const auto& agg = expr->AsAggregateExpression();
-      if (agg.Distinct() || agg.NeedsGroupContext() || agg.HasWhereFilter()) {
-        return false;
-      }
-      const auto kind = agg.GetType();
-      if (kind == AggregationType::kCount) {
-        bool is_star =
-            !agg.Child() ||
-            (agg.Child()->Type() == TypeTag::kColumnValue &&
-             agg.Child()->AsColumnValue().GetColumnName().name == "*");
-        if (!is_star && !resolve_col(agg.Child(), &t, &c)) {
-          return false;
-        }
-        std::string map_e = "COUNT(";
-        map_e += is_star ? "*" : agg.Child()->ToString();
-        map_e += ") AS ";
-        map_e += label;
-        outputs.push_back({label, map_e, "SUM(" + label + ")", "-", "-", false,
-                           is_star});
-        ++n_aggs;
-        continue;
-      }
-      if (kind == AggregationType::kSum || kind == AggregationType::kMin ||
-          kind == AggregationType::kMax) {
-        if (!resolve_col(agg.Child(), &t, &c)) {
-          return false;
-        }
-        std::string fn = (kind == AggregationType::kSum)
-                             ? "SUM"
-                             : (kind == AggregationType::kMin ? "MIN" : "MAX");
-        std::string mapped = fn;
-        mapped.append("(")
-            .append(agg.Child()->ToString())
-            .append(") AS ")
-            .append(label);
-        std::string reduced = fn;
-        reduced.append("(").append(label).append(")");
-        outputs.push_back(
-            {label, std::move(mapped), std::move(reduced), t, c, false, false});
-        ++n_aggs;
-        continue;
-      }
+    if (expr->Type() != T::kAggregateExp) {
       return false;
     }
-    return false;
-  }
-
-  if (n_aggs == 0 || seen_group_keys != group_keys) {
-    return false;
-  }
-
-  // Build map SQL on tlflock_shard_<drive>.
-  const std::string shard_table = "tlflock_shard_" + drive_meta.name();
-  std::ostringstream map_sql;
-  map_sql << "SELECT ";
-  for (size_t i = 0; i < outputs.size(); ++i) {
-    if (i > 0) {
-      map_sql << ", ";
+    const auto& agg = expr->AsAggregateExpression();
+    const auto kind = agg.GetType();
+    const char* fn = kind == A::kCount ? "COUNT"
+                     : kind == A::kSum ? "SUM"
+                     : kind == A::kMin ? "MIN"
+                     : kind == A::kMax ? "MAX"
+                                       : nullptr;
+    const bool is_star = IsCountStar(expr);
+    if (!fn || agg.Distinct() || agg.NeedsGroupContext() ||
+        agg.HasWhereFilter() || (!is_star && !resolve(agg.Child(), &rc))) {
+      return false;
     }
-    map_sql << outputs[i].map_expr;
+    add_col(map_cols, std::string(fn) + "(" +
+                          (is_star ? "*" : agg.Child()->ToString()) + ") AS " +
+                          lbl);
+    add_col(red_cols,
+            std::string(kind == A::kCount ? "SUM" : fn) + "(" + lbl + ")");
+    AddField(&plan, is_star ? "-" : rc.table, is_star ? "-" : rc.col, lbl);
+    second_is_cstar |= (i == 1 && is_star);
+    ++n_aggs;
   }
-  map_sql << " FROM ";
+  if (n_aggs == 0 ||
+      std::ranges::any_of(gkeys, [](const auto& kv) { return !kv.second; })) {
+    return false;
+  }
+  std::string map_sql = "SELECT " + map_cols + " FROM ";
   for (size_t i = 0; i < stmt.Sources().size(); ++i) {
     const auto& src = stmt.Sources()[i];
-    if (i > 0) {
-      map_sql << (src.join_type == JoinType::kInner ? " INNER JOIN " : ", ");
-    }
-    const bool is_drive =
-        (ToLower(src.table) == ToLower(drive_src.table) &&
-         ToLower(src.alias) == ToLower(drive_src.alias));
-    map_sql << QuoteIdent(is_drive ? shard_table : src.table);
-    std::string alias = src.alias.empty() ? src.table : src.alias;
-    map_sql << " AS " << QuoteIdent(alias);
+    map_sql +=
+        (i == 0 ? ""
+                : (src.join_type == JoinType::kInner ? " INNER JOIN " : ", "));
+    const bool is_drive = IdentifierEquals(src.table, drive_src.table) &&
+                          IdentifierEquals(src.alias, drive_src.alias);
+    map_sql += QuoteIdent(is_drive ? "tlflock_shard_" + drive_meta.name()
+                                   : src.table) +
+               " AS " + QuoteIdent(src.alias.empty() ? src.table : src.alias);
     if (i > 0 && src.join_condition) {
-      map_sql << " ON " << FormatSqlExpr(src.join_condition);
+      map_sql += " ON " + FormatSqlExpr(src.join_condition);
     }
   }
   if (stmt.WhereClause()) {
-    map_sql << " WHERE " << FormatSqlExpr(stmt.WhereClause());
+    map_sql += " WHERE " + FormatSqlExpr(stmt.WhereClause());
   }
   if (!stmt.GroupBy().empty()) {
-    map_sql << " GROUP BY ";
-    for (size_t i = 0; i < stmt.GroupBy().size(); ++i) {
-      if (i > 0) {
-        map_sql << ", ";
-      }
-      map_sql << FormatSqlExpr(stmt.GroupBy()[i]);
-    }
+    map_sql += " GROUP BY " + JoinWith(stmt.GroupBy(), ", ", FormatSqlExpr);
   }
-
-  // Build reduce SQL over tlflock_exchange.
-  std::ostringstream reduce_sql;
-  reduce_sql << "SELECT ";
-  for (size_t i = 0; i < outputs.size(); ++i) {
-    if (i > 0) {
-      reduce_sql << ", ";
-    }
-    reduce_sql << outputs[i].reduce_expr;
-  }
-  reduce_sql << " FROM " << kExchangeTable;
-  if (!reduce_group_labels.empty()) {
-    reduce_sql << " GROUP BY ";
-    for (size_t i = 0; i < reduce_group_labels.size(); ++i) {
-      if (i > 0) {
-        reduce_sql << ", ";
-      }
-      reduce_sql << reduce_group_labels[i];
-    }
+  std::string red_sql = "SELECT " + red_cols + " FROM " + kExchangeTable;
+  if (!red_gb.empty()) {
+    red_sql += " GROUP BY " + red_gb;
   }
   if (!stmt.OrderBy().empty()) {
-    reduce_sql << " ORDER BY ";
+    red_sql += " ORDER BY ";
     for (size_t i = 0; i < stmt.OrderBy().size(); ++i) {
-      if (i > 0) {
-        reduce_sql << ", ";
-      }
-      const auto& term = stmt.OrderBy()[i];
-      size_t ordinal = term.resolved_ordinal;
-      if (ordinal == 0 && term.expression) {
-        const std::string tstr = ToLower(term.expression->ToString());
-        for (size_t j = 0; j < stmt.SelectList().size(); ++j) {
-          const auto& item = stmt.SelectList()[j];
-          if ((item.expression && ToLower(item.expression->ToString()) == tstr) ||
-              (!item.name.empty() && ToLower(item.name) == tstr)) {
-            ordinal = j + 1;
-            break;
-          }
-        }
-      }
-      if (ordinal == 0) {
+      const size_t ord =
+          ResolveSelectOrdinal(stmt.OrderBy()[i], stmt.SelectList());
+      if (ord == 0) {
         return false;
       }
-      reduce_sql << ordinal << (term.ascending ? " ASC" : " DESC");
+      red_sql += (i > 0 ? ", " : "") + std::to_string(ord) +
+                 (stmt.OrderBy()[i].ascending ? " ASC" : " DESC");
     }
   }
   if (stmt.HasLimit()) {
-    reduce_sql << " LIMIT " << stmt.Limit();
+    red_sql += " LIMIT " + std::to_string(stmt.Limit());
   }
   if (stmt.Offset() > 0) {
-    reduce_sql << " OFFSET " << stmt.Offset();
+    red_sql += " OFFSET " + std::to_string(stmt.Offset());
   }
-
-  out_plan->set_sql(sql);
-  out_plan->set_drive_table(drive_meta.name());
-  out_plan->set_strategy(stmt.Sources().size() > 1 ? "partial-join-aggregate"
-                                                   : "partial-aggregate");
-  out_plan->set_map_sql(map_sql.str());
-  out_plan->set_reduce_sql(reduce_sql.str());
-  for (const auto& o : outputs) {
-    auto* f = out_plan->add_fields();
-    f->set_table(o.field_table);
-    f->set_column(o.field_col);
-    f->set_label(o.label);
-  }
-
-  // Detect grouped COUNT(*) Top-K for hash-shuffle-top-k / count-threshold-top-k.
+  plan.set_map_sql(std::move(map_sql));
+  plan.set_reduce_sql(std::move(red_sql));
   if ((options.group_shuffle || options.count_threshold) &&
-      stmt.Sources().size() == 1 && outputs.size() == 2 &&
-      outputs[0].is_group_key && outputs[1].is_count_star &&
-      IsShuffleKeyColumn(drive_meta, outputs[0].field_col) &&
-      stmt.OrderBy().size() == 1 && !stmt.OrderBy()[0].ascending &&
-      stmt.HasLimit() && stmt.Limit() >= 1 && stmt.Limit() <= 1024 &&
-      stmt.Offset() == 0) {
-    size_t ord = stmt.OrderBy()[0].resolved_ordinal;
-    bool order_is_count =
-        (ord == 2) ||
-        (stmt.OrderBy()[0].expression &&
-         ToLower(stmt.OrderBy()[0].expression->ToString()) ==
-             ToLower(stmt.SelectList()[1].expression->ToString())) ||
-        (!stmt.SelectList()[1].name.empty() && stmt.OrderBy()[0].expression &&
-         ToLower(stmt.OrderBy()[0].expression->ToString()) ==
-             ToLower(stmt.SelectList()[1].name));
-    if (order_is_count) {
-      if (options.count_threshold) {
-        out_plan->set_strategy("count-threshold-top-k");
-        out_plan->set_count_threshold_limit(
-            static_cast<uint32_t>(stmt.Limit()));
-        out_plan->set_count_prefix(true);
-      } else {
-        out_plan->set_strategy("hash-shuffle-top-k");
-        out_plan->set_group_shuffle_limit(static_cast<uint32_t>(stmt.Limit()));
-      }
+      stmt.Sources().size() == 1 && stmt.SelectList().size() == 2 &&
+      first_is_key && second_is_cstar && stmt.OrderBy().size() == 1 &&
+      !stmt.OrderBy()[0].ascending && stmt.HasLimit() && stmt.Limit() >= 1 &&
+      stmt.Limit() <= 1024 && stmt.Offset() == 0 &&
+      ResolveSelectOrdinal(stmt.OrderBy()[0], stmt.SelectList()) == 2 &&
+      std::ranges::any_of(drive_meta.shuffle_key_columns(), [&](const auto& k) {
+        return IdentifierEquals(k, first_key);
+      })) {
+    if (options.count_threshold) {
+      plan.set_strategy("count-threshold-top-k");
+      plan.set_count_threshold_limit(static_cast<uint32_t>(stmt.Limit()));
+      plan.set_count_prefix(true);
+    } else {
+      plan.set_strategy("hash-shuffle-top-k");
+      plan.set_group_shuffle_limit(static_cast<uint32_t>(stmt.Limit()));
     }
   }
+  *out_plan = std::move(plan);
   return true;
 }
 
@@ -700,594 +622,326 @@ FlockPlanner::TableMap FlockPlanner::BuildTableMap(
     const std::vector<proto::TableMeta>& metas) {
   TableMap out;
   for (const auto& m : metas) {
-    out[ToLower(m.name())] = m;
+    out[AsciiToLower(m.name())] = m;
   }
   return out;
 }
 
-std::shared_ptr<SelectStatement> FlockPlanner::ParseSelect(
+StatusOr<std::shared_ptr<SelectStatement>> FlockPlanner::ParseSelect(
     const std::string& sql) {
   auto parsed = GoogleSqlFrontend::Parse(sql);
   if (!parsed.ok) {
-    throw std::runtime_error("SQL parse error: " + parsed.error);
+    return Inv("SQL: " + parsed.error);
   }
-  auto ast = Take(GoogleSqlAstParser::Parse(parsed.ast));
-  std::shared_ptr<Statement> stmt = Take(GoogleSqlAstVisitor::Visit(
-      *ast, parsed.source_sql.empty() ? sql : parsed.source_sql));
-  auto select = std::dynamic_pointer_cast<SelectStatement>(stmt);
-  if (!select) {
-    throw std::runtime_error("expected SELECT statement");
-  }
-  return select;
+  ASSIGN_OR_RETURN(std::unique_ptr<GoogleSqlAstNode>, ast,
+                   GoogleSqlAstParser::Parse(parsed.ast));
+  ASSIGN_OR_RETURN(
+      std::unique_ptr<Statement>, stmt,
+      GoogleSqlAstVisitor::Visit(
+          *ast, parsed.source_sql.empty() ? sql : parsed.source_sql));
+  auto select = std::dynamic_pointer_cast<SelectStatement>(
+      std::shared_ptr<Statement>(std::move(stmt)));
+  return select ? StatusOr<SelPtr>(std::move(select)) : Inv("expected SELECT");
 }
 
-proto::QueryPlan FlockPlanner::CompileCatalogPlan(
+StatusOr<proto::QueryPlan> FlockPlanner::CompileCatalogPlan(
     const std::string& sql, const TableMap& tables,
     const PlannerOptions& options) {
-  auto stmt = ParseSelect(sql);
-
-  // Pick largest physical table in the query as the drive table.
-  const SelectSource* drive_src = nullptr;
-  const proto::TableMeta* drive_meta = nullptr;
-  std::function<void(const SelectStatement&)> find_drive;
-  std::function<void(const Expression&)> find_drive_expr =
-      [&](const Expression& e) {
-        if (!e) {
-          return;
-        }
-        if (e->Type() == TypeTag::kQueryExp) {
-          const auto& q = e->AsQueryExpression();
-          if (q.Test()) {
-            find_drive_expr(q.Test());
-          }
-          if (q.Query()) {
-            find_drive(*q.Query());
-          }
-          return;
-        }
-        for (const auto& c : ExpressionChildren(e)) {
-          find_drive_expr(c);
-        }
-      };
-  find_drive = [&](const SelectStatement& s) {
-    for (const auto& src : s.Sources()) {
-      if (!src.table.empty() && !src.query) {
-        auto it = tables.find(ToLower(src.table));
-        if (it != tables.end()) {
-          if (!drive_meta || it->second.rows() > drive_meta->rows()) {
-            drive_src = &src;
-            drive_meta = &it->second;
-          }
-        }
-      }
-      if (src.query) {
-        find_drive(*src.query);
-      }
-      if (src.join_condition) {
-        find_drive_expr(src.join_condition);
-      }
-    }
-    for (const auto& item : s.SelectList()) {
-      find_drive_expr(item.expression);
-    }
-    find_drive_expr(s.WhereClause());
-    find_drive_expr(s.Having());
-    for (const auto& [_, cte] : s.WithQueries()) {
-      if (cte) {
-        find_drive(*cte);
-      }
-    }
-    for (const auto& u : s.UnionAll()) {
-      if (u) {
-        find_drive(*u);
-      }
-    }
-  };
-  find_drive(*stmt);
-  if ((drive_meta == nullptr) || (drive_src == nullptr)) {
-    throw std::runtime_error("no physical relation to partition in SQL");
-  }
-
+  ASSIGN_OR_RETURN(SelPtr, stmt, ParseSelect(sql));
+  RefScanner scan{tables};
+  scan.Visit(*stmt);
+  RETURN_IF_FAIL(
+      Require(scan.drive_meta != nullptr && scan.drive_src != nullptr,
+              "no partitionable table"));
   proto::QueryPlan plan;
-  // 1. Try Partial Aggregate / Group-Shuffle Top-K / Count-Threshold Top-K.
-  if (TryCompilePartialAggregate(sql, *stmt, *drive_src, *drive_meta, tables,
-                                 options, &plan)) {
+  if (TryCompilePartialAggregate(sql, *stmt, *scan.drive_src, *scan.drive_meta,
+                                 tables, options, &plan)) {
     return plan;
   }
 
-  // 2. Collect referenced columns of the drive table.
-  std::set<std::string> ref_cols;
-  bool has_star = false;
-  CollectSelectColumns(*stmt, ref_cols, has_star);
   std::vector<std::string> used_cols;
-  for (const auto& c : drive_meta->columns()) {
-    if (has_star || ref_cols.contains(ToLower(c))) {
+  for (const auto& c : scan.drive_meta->columns()) {
+    if (scan.has_star || scan.ref_cols.contains(AsciiToLower(c))) {
       used_cols.push_back(c);
     }
   }
-  if (used_cols.empty() && drive_meta->columns_size() > 0) {
-    used_cols.push_back(drive_meta->columns(0));
+  if (used_cols.empty() && scan.drive_meta->columns_size() > 0) {
+    used_cols.push_back(scan.drive_meta->columns(0));
   }
 
-  const std::string shard_table = "tlflock_shard_" + drive_meta->name();
-  const std::string drive_alias =
-      drive_src->alias.empty() ? drive_meta->name() : drive_src->alias;
-
-  // Build base projection list for map query.
-  std::ostringstream proj;
-  for (size_t i = 0; i < used_cols.size(); ++i) {
-    if (i > 0) {
-      proj << ", ";
-    }
-    proj << QuoteIdent(used_cols[i]);
-  }
-
-  plan.set_sql(sql);
-  plan.set_drive_table(drive_meta->name());
+  const std::string alias = scan.drive_src->alias.empty()
+                                ? scan.drive_meta->name()
+                                : scan.drive_src->alias;
+  plan = InitPlan(sql, scan.drive_meta->name(), "partitioned-scan");
   for (const auto& c : used_cols) {
-    auto* f = plan.add_fields();
-    f->set_table(drive_meta->name());
-    f->set_column(c);
-    f->set_label(c);
+    AddField(&plan, scan.drive_meta->name(), c, c);
   }
-  plan.set_reduce_sql(
-      ReplaceTableInSql(sql, drive_meta->name(), drive_alias, kExchangeTable));
+  ASSIGN_OR_RETURN(
+      std::string, red_sql,
+      ReplaceTableInSql(sql, scan.drive_meta->name(), alias, kExchangeTable));
+  plan.set_reduce_sql(std::move(red_sql));
 
-  // 3. Single-table filtered-scan / local-top-k pushdown.
-  const bool single_table_top =
-      stmt->Sources().size() == 1 &&
-      ToLower(stmt->Sources()[0].table) == ToLower(drive_meta->name()) &&
-      stmt->WithQueries().empty() && stmt->UnionAll().empty();
-  if (single_table_top) {
+  std::vector<std::string> pushed;
+  bool top_k = false;
+  if (stmt->Sources().size() == 1 &&
+      IdentifierEquals(stmt->Sources()[0].table, scan.drive_meta->name()) &&
+      stmt->WithQueries().empty() && stmt->UnionAll().empty()) {
     std::vector<Expression> conjuncts;
     SplitConjuncts(stmt->WhereClause(), conjuncts);
-    std::vector<Expression> pushed;
     for (const auto& c : conjuncts) {
       if (!HasSubquery(c)) {
-        pushed.push_back(c);
+        pushed.push_back(FormatSqlExpr(c));
       }
     }
-    bool all_pushed = (pushed.size() == conjuncts.size());
-
-    // Check if local Top-K pushdown is legal.
-    bool can_local_top_k =
-        all_pushed && stmt->HasLimit() && !stmt->OrderBy().empty() &&
-        stmt->GroupBy().empty() && !stmt->Having() && !stmt->Distinct() &&
-        !stmt->Qualify();
-    if (can_local_top_k) {
-      for (const auto& term : stmt->OrderBy()) {
-        if (!term.expression ||
-            term.expression->Type() != TypeTag::kColumnValue) {
-          can_local_top_k = false;
-          break;
-        }
-        std::string canon;
-        if (!HasColumn(*drive_meta,
-                       term.expression->AsColumnValue().GetColumnName().name,
-                       &canon)) {
-          can_local_top_k = false;
-          break;
-        }
-      }
-    }
-
-    if (can_local_top_k || !pushed.empty()) {
-      std::ostringstream map_sql;
-      map_sql << "SELECT " << proj.str() << " FROM " << QuoteIdent(shard_table)
-              << " AS " << QuoteIdent(drive_alias);
-      if (!pushed.empty()) {
-        map_sql << " WHERE ";
-        for (size_t i = 0; i < pushed.size(); ++i) {
-          if (i > 0) {
-            map_sql << " AND ";
-          }
-          map_sql << "(" << FormatSqlExpr(pushed[i]) << ")";
-        }
-      }
-      if (can_local_top_k) {
-        map_sql << " ORDER BY ";
-        for (size_t i = 0; i < stmt->OrderBy().size(); ++i) {
-          if (i > 0) {
-            map_sql << ", ";
-          }
-          map_sql << FormatSqlExpr(stmt->OrderBy()[i].expression)
-                  << (stmt->OrderBy()[i].ascending ? " ASC" : " DESC");
-        }
-        map_sql << " LIMIT " << (stmt->Limit() + stmt->Offset());
-        plan.set_strategy("local-top-k");
-      } else {
-        plan.set_strategy("filtered-scan");
-      }
-      plan.set_map_sql(map_sql.str());
-      return plan;
-    }
+    top_k =
+        pushed.size() == conjuncts.size() && stmt->HasLimit() &&
+        !stmt->OrderBy().empty() && stmt->GroupBy().empty() &&
+        !stmt->Having() && !stmt->Distinct() && !stmt->Qualify() &&
+        std::ranges::all_of(stmt->OrderBy(), [&](const OrderByTerm& t) {
+          return t.expression &&
+                 t.expression->Type() == TypeTag::kColumnValue &&
+                 HasColumn(*scan.drive_meta,
+                           t.expression->AsColumnValue().GetColumnName().name);
+        });
   }
-
-  // 4. General partitioned-scan fallback (handles CTEs, joins, subqueries,
-  // window functions, etc. by gathering projected shard rows into
-  // tlflock_exchange and running the original query over it).
-  std::ostringstream map_sql;
-  map_sql << "SELECT " << proj.str() << " FROM " << QuoteIdent(shard_table)
-          << " AS " << QuoteIdent(drive_alias);
-  plan.set_strategy("partitioned-scan");
-  plan.set_map_sql(map_sql.str());
+  std::string map_sql =
+      BuildShardScanSql(scan.drive_meta->name(), alias, used_cols, pushed);
+  if (top_k) {
+    map_sql += " ORDER BY " +
+               JoinWith(stmt->OrderBy(), ", ",
+                        [](const OrderByTerm& t) {
+                          return FormatSqlExpr(t.expression) +
+                                 (t.ascending ? " ASC" : " DESC");
+                        }) +
+               " LIMIT " + std::to_string(stmt->Limit() + stmt->Offset());
+  }
+  plan.set_strategy(
+      top_k ? "local-top-k"
+            : (!pushed.empty() ? "filtered-scan" : "partitioned-scan"));
+  plan.set_map_sql(std::move(map_sql));
   return plan;
 }
 
-proto::QueryPlan FlockPlanner::CompileJoinPlan(const std::string& sql,
-                                               const TableMap& tables,
-                                               const PlannerOptions& options) {
-  auto stmt = ParseSelect(sql);
-  if (stmt->Sources().size() != 2 || stmt->Sources()[0].query ||
-      stmt->Sources()[1].query) {
-    throw std::runtime_error("CompileJoinPlan expects a 2-table join");
-  }
-  const auto& s0 = stmt->Sources()[0];
-  const auto& s1 = stmt->Sources()[1];
-  auto it0 = tables.find(ToLower(s0.table));
-  auto it1 = tables.find(ToLower(s1.table));
-  if (it0 == tables.end() || it1 == tables.end()) {
-    throw std::runtime_error("unknown join table");
-  }
-  const auto& m0 = it0->second;
-  const auto& m1 = it1->second;
-  const std::string a0 = ToLower(s0.alias.empty() ? s0.table : s0.alias);
-  const std::string a1 = ToLower(s1.alias.empty() ? s1.table : s1.alias);
-
-  // Extract equijoin predicate `col0 = col1` from ON or WHERE.
-  Expression cond = s1.join_condition ? s1.join_condition : stmt->WhereClause();
-  if (!cond || cond->Type() != TypeTag::kBinaryExp ||
-      cond->AsBinaryExpression().Op() != BinaryOperation::kEquals) {
-    throw std::runtime_error("CompileJoinPlan requires equijoin predicate");
-  }
-  const auto& lhs = cond->AsBinaryExpression().Left();
-  const auto& rhs = cond->AsBinaryExpression().Right();
-  if (lhs->Type() != TypeTag::kColumnValue ||
-      rhs->Type() != TypeTag::kColumnValue) {
-    throw std::runtime_error("CompileJoinPlan requires column = column ON");
-  }
-
-  auto bind_side = [&](const ColumnName& cn) -> std::pair<int, std::string> {
-    std::string c0, c1;
-    bool in0 =
-        (cn.schema.empty() || ToLower(cn.schema) == a0) &&
-        HasColumn(m0, cn.name, &c0);
-    bool in1 =
-        (cn.schema.empty() || ToLower(cn.schema) == a1) &&
-        HasColumn(m1, cn.name, &c1);
-    if (in0 && !in1) {
-      return {0, c0};
-    }
-    if (in1 && !in0) {
-      return {1, c1};
-    }
-    throw std::runtime_error("ambiguous or unknown join key column: " +
-                             cn.name);
-  };
-  auto [side_l, col_l] = bind_side(lhs->AsColumnValue().GetColumnName());
-  auto [side_r, col_r] = bind_side(rhs->AsColumnValue().GetColumnName());
-  if (side_l == side_r) {
-    throw std::runtime_error("join key columns must belong to distinct tables");
-  }
-  std::string key0 = (side_l == 0) ? col_l : col_r;
-  std::string key1 = (side_l == 1) ? col_l : col_r;
-
-  // Determine projection & count-only mode.
-  bool count_only = false;
-  std::vector<std::pair<int, std::string>> proj_refs;
-  if (stmt->SelectList().size() == 1 && stmt->SelectList()[0].expression &&
-      stmt->SelectList()[0].expression->Type() == TypeTag::kAggregateExp &&
-      stmt->SelectList()[0].expression->AsAggregateExpression().GetType() ==
-          AggregationType::kCount) {
-    count_only = true;
-  } else {
-    for (const auto& item : stmt->SelectList()) {
-      if (!item.expression ||
-          item.expression->Type() != TypeTag::kColumnValue) {
-        throw std::runtime_error("unsupported join projection expression");
-      }
-      proj_refs.push_back(bind_side(item.expression->AsColumnValue().GetColumnName()));
-    }
-  }
-
-  // Build column lists for each table (join key ALWAYS at slot 0).
-  std::vector<std::string> cols0{key0};
-  std::vector<std::string> cols1{key1};
-  for (const auto& [side, col] : proj_refs) {
-    auto& vec = (side == 0) ? cols0 : cols1;
-    if (std::find(vec.begin(), vec.end(), col) == vec.end()) {
-      vec.push_back(col);
-    }
-  }
-
-  auto estimate_bytes = [](const proto::TableMeta& meta,
-                           const std::vector<std::string>& cols) -> uint64_t {
-    uint64_t per_row = 0;
-    for (const auto& c : cols) {
-      per_row += (FindColumnType(meta, c) == "S") ? 32 : 8;
-    }
-    return meta.rows() * per_row;
-  };
-  const uint64_t bytes0 = estimate_bytes(m0, cols0);
-  const uint64_t bytes1 = estimate_bytes(m1, cols1);
-
-  // Pick smaller side as build.
-  const int build_idx = (bytes0 <= bytes1) ? 0 : 1;
-  const int probe_idx = 1 - build_idx;
-  const auto& build_meta = (build_idx == 0) ? m0 : m1;
-  const auto& probe_meta = (probe_idx == 0) ? m0 : m1;
-  const auto& build_cols = (build_idx == 0) ? cols0 : cols1;
-  const auto& probe_cols = (probe_idx == 0) ? cols0 : cols1;
-  const uint64_t build_bytes = (build_idx == 0) ? bytes0 : bytes1;
-  const uint64_t probe_bytes = (probe_idx == 0) ? bytes0 : bytes1;
-
-  // Choose broadcast when build side fits budget and broadcasting moves less
-  // traffic than shuffling both tables.
-  const uint64_t n = std::max<uint32_t>(1, options.world_size);
-  const bool use_broadcast =
-      (n > 1) && (options.broadcast_budget_bytes > 0) &&
-      (build_bytes <= options.broadcast_budget_bytes) &&
-      (build_bytes * (n - 1) <= (build_bytes + probe_bytes) * (n - 1) / n);
-
-  auto make_scan_sql = [](const std::string& table,
-                          const std::vector<std::string>& cols) {
-    std::ostringstream ss;
-    ss << "SELECT ";
-    for (size_t i = 0; i < cols.size(); ++i) {
-      if (i > 0) {
-        ss << ", ";
-      }
-      ss << QuoteIdent(cols[i]);
-    }
-    ss << " FROM " << QuoteIdent("tlflock_shard_" + table);
-    return ss.str();
-  };
-  auto make_types = [](const proto::TableMeta& meta,
-                       const std::vector<std::string>& cols) {
-    std::string t;
-    for (const auto& c : cols) {
-      t.push_back(FindColumnType(meta, c) == "S" ? 'S' : 'I');
-    }
-    return t;
-  };
-
-  proto::QueryPlan plan;
-  plan.set_sql(sql);
-  plan.set_drive_table(probe_meta.name());
-  plan.set_strategy("shards-join");
-  auto* jp = plan.mutable_join_plan();
-  jp->set_build_table(build_meta.name());
-  jp->set_probe_table(probe_meta.name());
-  jp->set_build_sql(make_scan_sql(build_meta.name(), build_cols));
-  jp->set_probe_sql(make_scan_sql(probe_meta.name(), probe_cols));
-  jp->set_build_types(make_types(build_meta, build_cols));
-  jp->set_probe_types(make_types(probe_meta, probe_cols));
-  jp->set_strategy(use_broadcast ? "broadcast" : "shuffle");
-  jp->set_count_only(count_only);
-  jp->set_estimated_build_bytes(
-      build_bytes + ((96 + 32 * build_cols.size()) * build_meta.rows()));
-  jp->set_build_rows(build_meta.rows());
-  jp->set_probe_rows(probe_meta.rows());
-
-  // Output schema of OocHashJoin is probe_cols + build_cols.
-  if (!count_only) {
-    for (const auto& [side, col] : proj_refs) {
-      if (side == probe_idx) {
-        auto pos = std::find(probe_cols.begin(), probe_cols.end(), col) -
-                   probe_cols.begin();
-        jp->add_projection(static_cast<uint32_t>(pos));
-      } else {
-        auto pos = std::find(build_cols.begin(), build_cols.end(), col) -
-                   build_cols.begin();
-        jp->add_projection(static_cast<uint32_t>(probe_cols.size() + pos));
-      }
-    }
-  }
-  return plan;
-}
-
-proto::QueryPlan FlockPlanner::CompileTransferPlan(
+StatusOr<proto::QueryPlan> FlockPlanner::CompileJoinPlan(
     const std::string& sql, const TableMap& tables,
     const PlannerOptions& options) {
-  auto stmt = ParseSelect(sql);
-  if (stmt->Sources().size() < 2) {
-    throw std::runtime_error("CompileTransferPlan requires at least 2 tables");
-  }
-  std::unordered_map<std::string, const proto::TableMeta*> alias_meta;
-  std::vector<std::string> alias_order;
-  for (const auto& src : stmt->Sources()) {
-    if (src.query || src.table.empty()) {
-      throw std::runtime_error("CompileTransferPlan requires base tables");
+  std::shared_ptr<SelectStatement> stmt;
+  std::vector<ScopeEntry> scope;
+  RETURN_IF_FAIL(ParseScopedSelect(sql, tables, 2, 2,
+                                   "CompileJoinPlan: 2 tables", &stmt, &scope));
+  const Expression cond = stmt->Sources()[1].join_condition
+                              ? stmt->Sources()[1].join_condition
+                              : stmt->WhereClause();
+  ASSIGN_OR_RETURN(ColPair, eq,
+                   ParseEquijoinCols(cond, scope, "CompileJoinPlan"));
+  RETURN_IF_FAIL(Require(eq.first.scope_idx != eq.second.scope_idx,
+                         "join keys same table"));
+  std::array<std::vector<std::string>, 2> cols;
+  cols[eq.first.scope_idx].push_back(eq.first.col);
+  cols[eq.second.scope_idx].push_back(eq.second.col);
+
+  const bool count_only =
+      stmt->SelectList().size() == 1 && stmt->SelectList()[0].expression &&
+      stmt->SelectList()[0].expression->Type() == T::kAggregateExp &&
+      stmt->SelectList()[0].expression->AsAggregateExpression().GetType() ==
+          A::kCount;
+  std::vector<std::pair<size_t, std::string>> proj_refs;
+  if (!count_only) {
+    for (const auto& item : stmt->SelectList()) {
+      RETURN_IF_FAIL(
+          Require(item.expression && item.expression->Type() == T::kColumnValue,
+                  "bad join projection"));
+      ASSIGN_OR_RETURN(
+          ResolvedCol, rc,
+          ResolveCol(item.expression->AsColumnValue().GetColumnName(), scope));
+      proj_refs.emplace_back(rc.scope_idx, rc.col);
+      if (auto& v = cols[rc.scope_idx];
+          std::ranges::find(v, rc.col) == v.end()) {
+        v.push_back(rc.col);
+      }
     }
-    auto it = tables.find(ToLower(src.table));
-    if (it == tables.end()) {
-      throw std::runtime_error("unknown transfer table: " + src.table);
-    }
-    std::string alias = src.alias.empty() ? src.table : src.alias;
-    alias_meta[ToLower(alias)] = &it->second;
-    alias_order.push_back(alias);
   }
 
-  auto resolve_alias_col =
-      [&](const ColumnName& cn) -> std::pair<std::string, std::string> {
-    std::string matched_alias, matched_col;
-    int matches = 0;
-    for (const auto& alias : alias_order) {
-      const auto* meta = alias_meta.at(ToLower(alias));
-      if (!cn.schema.empty() && ToLower(cn.schema) != ToLower(alias)) {
-        continue;
-      }
+  std::array<uint64_t, 2> bytes{};
+  std::array<std::string, 2> types;
+  for (size_t idx = 0; idx < 2; ++idx) {
+    uint64_t per_row = 0;
+    for (const auto& c : cols[idx]) {
       std::string canon;
-      if (HasColumn(*meta, cn.name, &canon)) {
-        matched_alias = alias;
-        matched_col = canon;
-        ++matches;
-      }
+      const auto& m = *scope[idx].meta;
+      const bool is_str = HasColumn(m, c, &canon) &&
+                          m.column_types().contains(canon) &&
+                          m.column_types().at(canon) == "S";
+      per_row += is_str ? 32 : 8;
+      types[idx].push_back(is_str ? 'S' : 'I');
     }
-    if (matches != 1) {
-      throw std::runtime_error("cannot uniquely bind transfer column: " +
-                               cn.name);
-    }
-    return {matched_alias, matched_col};
-  };
+    bytes[idx] = scope[idx].meta->rows() * per_row;
+  }
+  const size_t build_idx = (bytes[0] <= bytes[1]) ? 0 : 1,
+               probe_idx = 1 - build_idx;
+  const auto &bm = *scope[build_idx].meta, &pm = *scope[probe_idx].meta;
+  const uint64_t n = std::max<uint32_t>(1, options.world_size);
+  const bool bcast =
+      n > 1 && options.broadcast_budget_bytes > 0 &&
+      bytes[build_idx] <= options.broadcast_budget_bytes &&
+      bytes[build_idx] * (n - 1) <= (bytes[0] + bytes[1]) * (n - 1) / n;
 
-  proto::QueryPlan plan;
-  plan.set_sql(sql);
-  plan.set_drive_table(alias_meta.at(ToLower(alias_order[0]))->name());
-  plan.set_strategy("sharded-transfer");
+  proto::QueryPlan plan = InitPlan(sql, pm.name(), "shards-join");
+  auto* jp = plan.mutable_join_plan();
+  jp->set_build_table(bm.name());
+  jp->set_probe_table(pm.name());
+  jp->set_build_sql(BuildShardScanSql(bm.name(), "", cols[build_idx]));
+  jp->set_probe_sql(BuildShardScanSql(pm.name(), "", cols[probe_idx]));
+  jp->set_build_types(types[build_idx]);
+  jp->set_probe_types(types[probe_idx]);
+  jp->set_strategy(bcast ? "broadcast" : "shuffle");
+  jp->set_count_only(count_only);
+  jp->set_estimated_build_bytes(bytes[build_idx] +
+                                (96 + 32 * cols[build_idx].size()) * bm.rows());
+  jp->set_build_rows(bm.rows());
+  jp->set_probe_rows(pm.rows());
+  for (const auto& [side, col] : proj_refs) {
+    const auto& sc = cols[side];
+    const auto pos =
+        static_cast<uint32_t>(std::ranges::find(sc, col) - sc.begin());
+    jp->add_projection(side == probe_idx
+                           ? pos
+                           : static_cast<uint32_t>(cols[probe_idx].size()) +
+                                 pos);
+  }
+  return plan;
+}
+
+StatusOr<proto::QueryPlan> FlockPlanner::CompileTransferPlan(
+    const std::string& sql, const TableMap& tables,
+    const PlannerOptions& options) {
+  std::shared_ptr<SelectStatement> stmt;
+  std::vector<ScopeEntry> scope;
+  RETURN_IF_FAIL(
+      ParseScopedSelect(sql, tables, 2, std::numeric_limits<size_t>::max(),
+                        "CompileTransferPlan: >=2 tables", &stmt, &scope));
+  proto::QueryPlan plan =
+      InitPlan(sql, scope[0].meta->name(), "sharded-transfer");
   auto* tp = plan.mutable_transfer_plan();
-  tp->set_root_alias(alias_order[0]);
+  tp->set_root_alias(scope[0].alias);
   tp->set_mode(options.transfer_mode);
 
   std::unordered_map<std::string, std::vector<std::string>> needed_cols;
   auto add_col = [&](const std::string& alias, const std::string& col) {
-    auto& vec = needed_cols[alias];
-    if (std::find(vec.begin(), vec.end(), col) == vec.end()) {
-      vec.push_back(col);
+    if (auto& v = needed_cols[alias]; std::ranges::find(v, col) == v.end()) {
+      v.push_back(col);
     }
   };
-
-  // Extract join edges from ON clauses.
   for (size_t i = 1; i < stmt->Sources().size(); ++i) {
-    const auto& src = stmt->Sources()[i];
-    if (!src.join_condition ||
-        src.join_condition->Type() != TypeTag::kBinaryExp ||
-        src.join_condition->AsBinaryExpression().Op() !=
-            BinaryOperation::kEquals) {
-      throw std::runtime_error("CompileTransferPlan expects equijoin ON");
-    }
-    const auto& l = src.join_condition->AsBinaryExpression().Left();
-    const auto& r = src.join_condition->AsBinaryExpression().Right();
-    if (l->Type() != TypeTag::kColumnValue ||
-        r->Type() != TypeTag::kColumnValue) {
-      throw std::runtime_error("CompileTransferPlan expects column = column");
-    }
-    auto [al, cl] = resolve_alias_col(l->AsColumnValue().GetColumnName());
-    auto [ar, cr] = resolve_alias_col(r->AsColumnValue().GetColumnName());
-    const std::string& child_alias = alias_order[i];
-    if (ToLower(ar) == ToLower(child_alias)) {
-      auto* edge = tp->add_edges();
-      edge->set_parent_alias(al);
-      edge->set_parent_col(cl);
-      edge->set_child_alias(ar);
-      edge->set_child_col(cr);
-    } else if (ToLower(al) == ToLower(child_alias)) {
-      auto* edge = tp->add_edges();
-      edge->set_parent_alias(ar);
-      edge->set_parent_col(cr);
-      edge->set_child_alias(al);
-      edge->set_child_col(cl);
-    } else {
-      throw std::runtime_error("join ON does not reference child alias");
-    }
-    add_col(al, cl);
-    add_col(ar, cr);
+    ASSIGN_OR_RETURN(ColPair, eq,
+                     ParseEquijoinCols(stmt->Sources()[i].join_condition, scope,
+                                       "CompileTransferPlan"));
+    const bool rc = IdentifierEquals(eq.second.alias, scope[i].alias);
+    RETURN_IF_FAIL(
+        Require(rc || IdentifierEquals(eq.first.alias, scope[i].alias),
+                "ON missing child"));
+    const auto &p = rc ? eq.first : eq.second, &c = rc ? eq.second : eq.first;
+    auto* edge = tp->add_edges();
+    edge->set_parent_alias(p.alias);
+    edge->set_parent_col(p.col);
+    edge->set_child_alias(c.alias);
+    edge->set_child_col(c.col);
+    add_col(p.alias, p.col);
+    add_col(c.alias, c.col);
   }
 
-  // Extract aggregates (COUNT(*) or SUM(col)).
   for (const auto& item : stmt->SelectList()) {
-    if (!item.expression ||
-        item.expression->Type() != TypeTag::kAggregateExp) {
-      throw std::runtime_error(
-          "CompileTransferPlan expects COUNT/SUM aggregate outputs");
-    }
+    RETURN_IF_FAIL(
+        Require(item.expression && item.expression->Type() == T::kAggregateExp,
+                "expected COUNT/SUM"));
     const auto& agg = item.expression->AsAggregateExpression();
     auto* ta = tp->add_aggregates();
-    if (agg.GetType() == AggregationType::kCount) {
+    if (agg.GetType() == A::kCount) {
       ta->set_kind("count");
-    } else if (agg.GetType() == AggregationType::kSum) {
-      if (!agg.Child() || agg.Child()->Type() != TypeTag::kColumnValue) {
-        throw std::runtime_error("SUM argument must be a column");
-      }
-      auto [a, c] =
-          resolve_alias_col(agg.Child()->AsColumnValue().GetColumnName());
+    } else if (agg.GetType() == A::kSum) {
+      RETURN_IF_FAIL(
+          Require(agg.Child() && agg.Child()->Type() == T::kColumnValue,
+                  "SUM needs column"));
+      ASSIGN_OR_RETURN(
+          ResolvedCol, sc,
+          ResolveCol(agg.Child()->AsColumnValue().GetColumnName(), scope));
       ta->set_kind("sum");
-      ta->set_alias(a);
-      ta->set_column(c);
-      add_col(a, c);
+      ta->set_alias(sc.alias);
+      ta->set_column(sc.col);
+      add_col(sc.alias, sc.col);
     } else {
-      throw std::runtime_error("unsupported transfer aggregate");
+      return Inv("unsupported agg");
     }
   }
 
-  // Push single-table WHERE conjuncts into each table's scan.
   std::unordered_map<std::string, std::vector<std::string>> table_preds;
   std::vector<Expression> conjuncts;
   SplitConjuncts(stmt->WhereClause(), conjuncts);
   for (const auto& c : conjuncts) {
-    std::set<std::string> touched_aliases;
+    std::set<std::string> touched;
     for (const auto& cn : c->TouchedColumns()) {
-      auto [a, _] = resolve_alias_col(cn);
-      touched_aliases.insert(a);
+      ASSIGN_OR_RETURN(ResolvedCol, rc, ResolveCol(cn, scope));
+      touched.insert(rc.alias);
     }
-    if (touched_aliases.size() == 1) {
-      table_preds[*touched_aliases.begin()].push_back(FormatSqlExpr(c));
+    if (touched.size() == 1) {
+      table_preds[*touched.begin()].push_back(FormatSqlExpr(c));
     }
   }
-
-  for (const auto& alias : alias_order) {
-    const auto* meta = alias_meta.at(ToLower(alias));
-    auto& cols = needed_cols[alias];
-    if (cols.empty() && meta->columns_size() > 0) {
-      cols.push_back(meta->columns(0));
+  for (const auto& e : scope) {
+    auto& cols = needed_cols[e.alias];
+    if (cols.empty() && e.meta->columns_size() > 0) {
+      cols.push_back(e.meta->columns(0));
     }
-    auto& sl = (*tp->mutable_columns())[alias];
-    std::ostringstream scan;
-    scan << "SELECT ";
-    for (size_t i = 0; i < cols.size(); ++i) {
-      if (i > 0) {
-        scan << ", ";
-      }
-      scan << QuoteIdent(cols[i]);
-      sl.add_items(cols[i]);
+    auto& sl = (*tp->mutable_columns())[e.alias];
+    for (const auto& c : cols) {
+      sl.add_items(c);
     }
-    scan << " FROM " << QuoteIdent("tlflock_shard_" + meta->name()) << " AS "
-         << QuoteIdent(alias);
-    auto pit = table_preds.find(alias);
-    if (pit != table_preds.end() && !pit->second.empty()) {
-      scan << " WHERE ";
-      for (size_t i = 0; i < pit->second.size(); ++i) {
-        if (i > 0) {
-          scan << " AND ";
-        }
-        scan << "(" << pit->second[i] << ")";
-      }
-    }
-    (*tp->mutable_scans())[alias] = scan.str();
+    auto pit = table_preds.find(e.alias);
+    (*tp->mutable_scans())[e.alias] = BuildShardScanSql(
+        e.meta->name(), e.alias, cols,
+        pit != table_preds.end() ? pit->second : std::vector<std::string>{});
   }
   return plan;
 }
 
-void FlockPlanner::BuildShardedDatabase(
+Status FlockPlanner::BuildShardedDatabase(
     const std::filesystem::path& source_prefix,
     const std::filesystem::path& target_prefix, uint32_t rank,
     uint32_t world_size, const std::vector<std::string>& shard_tables,
     const std::vector<std::pair<std::string, std::string>>& key_shards) {
   namespace fs = std::filesystem;
-  fs::create_directories(target_prefix.parent_path());
-  const std::string src_stem = source_prefix.filename().string();
-  const std::string dst_stem = target_prefix.filename().string();
-  for (const auto& entry : fs::directory_iterator(source_prefix.parent_path())) {
-    if (!entry.is_regular_file()) {
-      continue;
-    }
-    const std::string fname = entry.path().filename().string();
-    if (fname.starts_with(src_stem + ".")) {
-      std::string suffix = fname.substr(src_stem.size());
-      fs::copy_file(entry.path(),
-                    target_prefix.parent_path() / (dst_stem + suffix),
-                    fs::copy_options::overwrite_existing);
+  std::error_code ec;
+  auto chk = [&](const char* op) {
+    return ec ? StatusError(StatusCode::kIOError,
+                            std::string(op) + ec.message())
+              : Status::kSuccess;
+  };
+  fs::create_directories(target_prefix.parent_path(), ec);
+  RETURN_IF_FAIL(chk("mkdir: "));
+  const std::string src_stem = source_prefix.filename().string(),
+                    dst_stem = target_prefix.filename().string();
+  auto dir = fs::directory_iterator(source_prefix.parent_path(), ec);
+  RETURN_IF_FAIL(chk("dir: "));
+  for (const auto& e : dir) {
+    const std::string fn = e.path().filename().string();
+    if (e.is_regular_file() && fn.starts_with(src_stem + ".")) {
+      fs::copy_file(
+          e.path(),
+          target_prefix.parent_path() / (dst_stem + fn.substr(src_stem.size())),
+          fs::copy_options::overwrite_existing, ec);
+      RETURN_IF_FAIL(chk("copy: "));
     }
   }
-  auto source = Take(Database::Create(source_prefix.string()));
-  auto target = Take(Database::Create(target_prefix.string()));
+  using DbPtr = std::unique_ptr<Database>;
+  ASSIGN_OR_RETURN(DbPtr, source, Database::Create(source_prefix.string()));
+  ASSIGN_OR_RETURN(DbPtr, target, Database::Create(target_prefix.string()));
   for (const auto& t : shard_tables) {
-    AddShard(*target, *source, t, rank, world_size);
+    RETURN_IF_FAIL(AddShard(*target, *source, t, rank, world_size));
   }
   for (const auto& [t, key] : key_shards) {
-    AddShard(*target, *source, t, rank, world_size, key);
+    RETURN_IF_FAIL(AddShard(*target, *source, t, rank, world_size, key));
   }
-  Check(target->WriteCheckpoint(false).GetStatus());
+  return target->WriteCheckpoint(false).GetStatus();
 }
 
 }  // namespace tinylamb::flock

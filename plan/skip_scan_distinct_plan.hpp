@@ -17,11 +17,6 @@ namespace tinylamb {
 
 class Table;
 
-// DISTINCT evaluated by skip-scanning a covering single-column index: the
-// executor advances the index iterator past all entries sharing the current
-// key, so each distinct value costs one seek instead of one row.  The output
-// arrives in index order, which satisfies an ORDER BY on the distinct column
-// without a Sort.
 class SkipScanDistinctPlan final : public PlanBase {
  public:
   SkipScanDistinctPlan(const Table& table, const Index& index,
@@ -34,6 +29,9 @@ class SkipScanDistinctPlan final : public PlanBase {
   SkipScanDistinctPlan& operator=(SkipScanDistinctPlan&&) = delete;
   ~SkipScanDistinctPlan() override = default;
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kSkipScanDistinct;
+  }
   Executor EmitExecutor(TransactionContext& txn) const override;
   [[nodiscard]] const Table* ScanSource() const override { return &table_; }
   [[nodiscard]] const Schema& GetSchema() const override {

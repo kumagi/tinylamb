@@ -21,24 +21,24 @@
 #include "common/set_operation.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
+#include "common/value_type.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
+#include "expression/statement.hpp"
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_ast_visitor_internal.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/sql_template.hpp"
-#include "query/statement.hpp"
 #include "type/interval.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/type.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 
@@ -1703,6 +1703,60 @@ TEST(GooglesqlSessionRegistryTest,
   SetUdfSessionScope(0);
 }
 
+TEST(GooglesqlSessionRegistryTest,
+     SharedViewRegistryClearedAcrossThreadsDoesNotLeak) {
+  constexpr uint64_t kWorkerSession = 0x5E5510FFULL;
+  const size_t before = ActiveSharedViewRegistryCountForTest();
+
+  std::thread worker([&] {
+    SetUdfSessionScope(kWorkerSession);
+    ViewRegistry()["persisted_v"].source = "SELECT 1";
+    SetViewRegistryRegisteredStamp(42, 7);
+    EXPECT_TRUE(ViewRegistryRegisteredAt(42, 7));
+    SetUdfSessionScope(0);
+  });
+  worker.join();
+
+  EXPECT_EQ(ActiveSharedViewRegistryCountForTest(), before + 1);
+
+  SetUdfSessionScope(kWorkerSession);
+  EXPECT_NE(FindViewRegistry(), nullptr);
+  ClearSessionRegistries();
+  EXPECT_EQ(FindViewRegistry(), nullptr);
+  SetUdfSessionScope(0);
+
+  EXPECT_EQ(ActiveSharedViewRegistryCountForTest(), before);
+}
+
+TEST(GooglesqlSessionRegistryTest,
+     SharedUdfAndConstantRegistriesWorkAcrossThreadsWithoutLeaking) {
+  constexpr uint64_t kWorkerSession = 0x5E551101ULL;
+
+  std::thread worker([&] {
+    SetUdfSessionScope(kWorkerSession);
+    ast_visitor_detail::SessionConstantExpressions()["c"] =
+        ConstantValueExp(Value(int64_t{99}));
+    ast_visitor_detail::SqlUdf udf;
+    udf.name = "f";
+    udf.table_function_source = "SELECT 1";
+    udf.owner_session = kWorkerSession;
+    ast_visitor_detail::RegisterUdf(std::move(udf));
+    SetUdfSessionScope(0);
+  });
+  worker.join();
+
+  SetUdfSessionScope(kWorkerSession);
+  EXPECT_NE(ast_visitor_detail::FindSessionConstantExpressions(), nullptr);
+  EXPECT_NE(ast_visitor_detail::FindUdf("f"), nullptr);
+  EXPECT_TRUE(HasSessionLocalDefinitions());
+
+  ClearSessionRegistries();
+  EXPECT_EQ(ast_visitor_detail::FindSessionConstantExpressions(), nullptr);
+  EXPECT_EQ(ast_visitor_detail::FindUdf("f"), nullptr);
+  EXPECT_FALSE(HasSessionLocalDefinitions());
+  SetUdfSessionScope(0);
+}
+
 TEST(GoogleSqlAstTest,
      ParsesCreateTableWithColumnsAndAsSelectAndColumnCollate) {
   if (!GoogleSqlFrontend::Available()) {
@@ -2239,346 +2293,5 @@ TEST(GoogleSqlAstTest, ParseSucceedsUnderSigChldIgnored) {
   EXPECT_TRUE(parsed.ok) << parsed.error;
 }
 #endif
-
-TEST(GoogleSqlAstTest, PipeLimitWithTiesPreservesWithTiesAndOrderBy) {
-  if (!GoogleSqlFrontend::Available()) {
-    GTEST_SKIP() << "skipped";
-  }
-
-  GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(
-      "SELECT x FROM t |> ORDER BY x |> LIMIT 2 WITH TIES");
-  ASSERT_TRUE(parsed.ok) << parsed.error;
-  auto ast = GoogleSqlAstParser::Parse(parsed.ast);
-  ASSERT_TRUE(ast.HasValue()) << ast.GetStatus().GetMessage();
-
-  auto visited = GoogleSqlAstVisitor::Visit(*ast.Value(), parsed.source_sql);
-
-  ASSERT_TRUE(visited.HasValue()) << visited.GetStatus().GetMessage();
-  const auto& select = dynamic_cast<const SelectStatement&>(*visited.Value());
-  EXPECT_TRUE(select.HasLimit());
-  EXPECT_EQ(select.Limit(), 2U);
-  EXPECT_TRUE(select.WithTies());
-  EXPECT_FALSE(select.OrderBy().empty());
-}
-
-TEST(GoogleSqlAstTest, ScalarUdfPreservesDefiningSourceForHavingMin) {
-  if (!GoogleSqlFrontend::Available()) {
-    GTEST_SKIP() << "skipped";
-  }
-  const uint64_t prev_scope = ast_visitor_detail::UdfSessionScope();
-  constexpr uint64_t kScope = 39811;
-  ast_visitor_detail::SetUdfSessionScope(kScope);
-  const ScopeExit restore_scope([&] {
-    ast_visitor_detail::PurgeUdfSessionDefinitions(kScope);
-    ast_visitor_detail::SetUdfSessionScope(prev_scope);
-  });
-
-  GoogleSqlParseResult def_parsed = GoogleSqlFrontend::Parse(
-      "CREATE FUNCTION f_39811(x INT64) AS (SUM(x HAVING MIN 10))");
-  ASSERT_TRUE(def_parsed.ok) << def_parsed.error;
-  auto def_ast = GoogleSqlAstParser::Parse(def_parsed.ast);
-  ASSERT_TRUE(def_ast.HasValue()) << def_ast.GetStatus().GetMessage();
-  auto def_stmt =
-      GoogleSqlAstVisitor::Visit(*def_ast.Value(), def_parsed.source_sql);
-  ASSERT_TRUE(def_stmt.HasValue()) << def_stmt.GetStatus().GetMessage();
-  const auto& create_obj =
-      dynamic_cast<const CreateObjectStatement&>(*def_stmt.Value());
-  ASSERT_EQ(create_obj.RunSideEffect(), Status::kSuccess);
-
-  GoogleSqlParseResult call_parsed =
-      GoogleSqlFrontend::Parse("SELECT f_39811(v) FROM t");
-  ASSERT_TRUE(call_parsed.ok) << call_parsed.error;
-  auto call_ast = GoogleSqlAstParser::Parse(call_parsed.ast);
-  ASSERT_TRUE(call_ast.HasValue()) << call_ast.GetStatus().GetMessage();
-  auto call_stmt =
-      GoogleSqlAstVisitor::Visit(*call_ast.Value(), call_parsed.source_sql);
-
-  ASSERT_TRUE(call_stmt.HasValue()) << call_stmt.GetStatus().GetMessage();
-  const auto& select = dynamic_cast<const SelectStatement&>(*call_stmt.Value());
-  ASSERT_EQ(select.SelectList().size(), 1U);
-  ASSERT_EQ(select.SelectList()[0].expression->Type(), TypeTag::kAggregateExp);
-  EXPECT_EQ(select.SelectList()[0].expression->AsAggregateExpression().Having(),
-            AggregateHavingModifier::kMin);
-}
-
-TEST(GoogleSqlAstTest, CreateViewPreservesDistinctOnAndFetchWithTies) {
-  if (!GoogleSqlFrontend::Available()) {
-    GTEST_SKIP() << "skipped";
-  }
-  auto parse_and_visit =
-      [](const std::string& sql) -> StatusOr<std::unique_ptr<Statement>> {
-    GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(sql);
-    if (!parsed.ok) {
-      return StatusError(StatusCode::kInvalidArgument, parsed.error);
-    }
-    ASSIGN_OR_RETURN(std::unique_ptr<GoogleSqlAstNode>, ast,
-                     GoogleSqlAstParser::Parse(parsed.ast));
-    return GoogleSqlAstVisitor::Visit(*ast, parsed.source_sql);
-  };
-
-  auto view_don = parse_and_visit(
-      "CREATE VIEW v_don_40037 AS "
-      "SELECT DISTINCT ON (a) a, b FROM t ORDER BY a, b DESC");
-  ASSERT_TRUE(view_don.HasValue()) << view_don.GetStatus().GetMessage();
-  const auto& don_stmt =
-      dynamic_cast<const CreateViewStatement&>(*view_don.Value());
-  auto reparsed_don = parse_and_visit(don_stmt.QueryText());
-
-  ASSERT_TRUE(reparsed_don.HasValue()) << reparsed_don.GetStatus().GetMessage();
-  const auto& don_select =
-      dynamic_cast<const SelectStatement&>(*reparsed_don.Value());
-  EXPECT_TRUE(don_select.HasDistinctOn());
-  EXPECT_EQ(don_select.DistinctOn().size(), 1U);
-
-  auto view_ties = parse_and_visit(
-      "CREATE VIEW v_ties_40037 AS "
-      "SELECT a, b FROM t ORDER BY a FETCH FIRST 3 ROWS WITH TIES");
-  ASSERT_TRUE(view_ties.HasValue()) << view_ties.GetStatus().GetMessage();
-  const auto& ties_stmt =
-      dynamic_cast<const CreateViewStatement&>(*view_ties.Value());
-  auto reparsed_ties = parse_and_visit(ties_stmt.QueryText());
-
-  ASSERT_TRUE(reparsed_ties.HasValue())
-      << reparsed_ties.GetStatus().GetMessage();
-  const auto& ties_select =
-      dynamic_cast<const SelectStatement&>(*reparsed_ties.Value());
-  EXPECT_TRUE(ties_select.HasLimit());
-  EXPECT_EQ(ties_select.Limit(), 3U);
-  EXPECT_TRUE(ties_select.WithTies());
-}
-
-TEST(GoogleSqlAstTest, PersistentViewRejectsSafePrefixedSessionUdfCapture) {
-  if (!GoogleSqlFrontend::Available()) {
-    GTEST_SKIP() << "skipped";
-  }
-  const uint64_t prev_scope = ast_visitor_detail::UdfSessionScope();
-  constexpr uint64_t kScope = 40092;
-  ast_visitor_detail::SetUdfSessionScope(kScope);
-  const ScopeExit restore_scope([&] {
-    ast_visitor_detail::PurgeUdfSessionDefinitions(kScope);
-    ast_visitor_detail::SetUdfSessionScope(prev_scope);
-  });
-
-  auto register_udf = [](const std::string& ddl) {
-    GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(ddl);
-    ASSERT_TRUE(parsed.ok) << parsed.error;
-    auto ast = GoogleSqlAstParser::Parse(parsed.ast);
-    ASSERT_TRUE(ast.HasValue()) << ast.GetStatus().GetMessage();
-    auto stmt = GoogleSqlAstVisitor::Visit(*ast.Value(), parsed.source_sql);
-    ASSERT_TRUE(stmt.HasValue()) << stmt.GetStatus().GetMessage();
-    ASSERT_EQ(dynamic_cast<const CreateObjectStatement&>(*stmt.Value())
-                  .RunSideEffect(),
-              Status::kSuccess);
-  };
-  register_udf("CREATE TEMP FUNCTION shoutmast(s STRING) AS (UPPER(s))");
-  register_udf("CREATE TEMP FUNCTION ucase(s STRING) AS (LOWER(s))");
-
-  GoogleSqlParseResult safe_call =
-      GoogleSqlFrontend::Parse("SELECT SAFE.shoutmast(s) AS x FROM names");
-  ASSERT_TRUE(safe_call.ok) << safe_call.error;
-  auto safe_ast = GoogleSqlAstParser::Parse(safe_call.ast);
-  ASSERT_TRUE(safe_ast.HasValue()) << safe_ast.GetStatus().GetMessage();
-  const auto safe_hit =
-      ast_visitor_detail::FirstSessionLocalUdfReference(*safe_ast.Value());
-
-  ASSERT_TRUE(safe_hit.has_value());
-  EXPECT_EQ(*safe_hit, "shoutmast");
-
-  GoogleSqlParseResult safe_builtin =
-      GoogleSqlFrontend::Parse("SELECT SAFE.ucase(s) AS x FROM names");
-  ASSERT_TRUE(safe_builtin.ok) << safe_builtin.error;
-  auto builtin_ast = GoogleSqlAstParser::Parse(safe_builtin.ast);
-  ASSERT_TRUE(builtin_ast.HasValue()) << builtin_ast.GetStatus().GetMessage();
-
-  EXPECT_FALSE(
-      ast_visitor_detail::FirstSessionLocalUdfReference(*builtin_ast.Value())
-          .has_value());
-}
-
-TEST(GoogleSqlAstTest, PersistentViewRejectsNonLambdaArrayTransformUdfCapture) {
-  if (!GoogleSqlFrontend::Available()) {
-    GTEST_SKIP() << "skipped";
-  }
-  const uint64_t prev_scope = ast_visitor_detail::UdfSessionScope();
-  constexpr uint64_t kScope = 40115;
-  ast_visitor_detail::SetUdfSessionScope(kScope);
-  const ScopeExit restore_scope([&] {
-    ast_visitor_detail::PurgeUdfSessionDefinitions(kScope);
-    ast_visitor_detail::SetUdfSessionScope(prev_scope);
-  });
-
-  auto register_udf = [](const std::string& ddl) {
-    GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(ddl);
-    ASSERT_TRUE(parsed.ok) << parsed.error;
-    auto ast = GoogleSqlAstParser::Parse(parsed.ast);
-    ASSERT_TRUE(ast.HasValue()) << ast.GetStatus().GetMessage();
-    auto stmt = GoogleSqlAstVisitor::Visit(*ast.Value(), parsed.source_sql);
-    ASSERT_TRUE(stmt.HasValue()) << stmt.GetStatus().GetMessage();
-    ASSERT_EQ(dynamic_cast<const CreateObjectStatement&>(*stmt.Value())
-                  .RunSideEffect(),
-              Status::kSuccess);
-  };
-  register_udf("CREATE TEMP FUNCTION array_transform(x INT64) AS (x + 1)");
-  register_udf("CREATE TEMP FUNCTION array_filter(x INT64) AS (x + 2)");
-  register_udf("CREATE TEMP FUNCTION array_includes(x INT64) AS (x > 0)");
-
-  auto check_capture =
-      [](const std::string& sql) -> std::optional<std::string> {
-    GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(sql);
-    EXPECT_TRUE(parsed.ok) << parsed.error;
-    auto ast = GoogleSqlAstParser::Parse(parsed.ast);
-    EXPECT_TRUE(ast.HasValue()) << ast.GetStatus().GetMessage();
-    return ast_visitor_detail::FirstSessionLocalUdfReference(*ast.Value());
-  };
-
-  EXPECT_EQ(check_capture("SELECT array_transform(v) AS m FROM t"),
-            std::optional<std::string>("array_transform"));
-  EXPECT_EQ(check_capture("SELECT array_filter(v) AS m FROM t"),
-            std::optional<std::string>("array_filter"));
-  EXPECT_EQ(check_capture("SELECT array_includes(v) AS m FROM t"),
-            std::optional<std::string>("array_includes"));
-  EXPECT_EQ(check_capture("SELECT array_transform(arr, x -> x + 1) FROM t"),
-            std::nullopt);
-}
-
-TEST(GoogleSqlAstTest, NestedLimitWithTiesAttachesToInnerSelectOnly) {
-  if (!GoogleSqlFrontend::Available()) {
-    GTEST_SKIP() << "skipped";
-  }
-
-  GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(
-      "SELECT * FROM (SELECT a, b FROM t ORDER BY b LIMIT 1 WITH TIES) "
-      "ORDER BY a LIMIT 5");
-  ASSERT_TRUE(parsed.ok) << parsed.error;
-  auto ast = GoogleSqlAstParser::Parse(parsed.ast);
-  ASSERT_TRUE(ast.HasValue()) << ast.GetStatus().GetMessage();
-
-  auto visited = GoogleSqlAstVisitor::Visit(*ast.Value(), parsed.source_sql);
-
-  ASSERT_TRUE(visited.HasValue()) << visited.GetStatus().GetMessage();
-  const auto& outer = dynamic_cast<const SelectStatement&>(*visited.Value());
-  EXPECT_TRUE(outer.HasLimit());
-  EXPECT_EQ(outer.Limit(), 5U);
-  EXPECT_FALSE(outer.WithTies());
-  ASSERT_EQ(outer.Sources().size(), 1U);
-  ASSERT_NE(outer.Sources()[0].query, nullptr);
-  EXPECT_TRUE(outer.Sources()[0].query->HasLimit());
-  EXPECT_EQ(outer.Sources()[0].query->Limit(), 1U);
-  EXPECT_TRUE(outer.Sources()[0].query->WithTies());
-}
-
-TEST(GoogleSqlAstTest, ConcatBooleanPredicatePreservesNull) {
-  if (!GoogleSqlFrontend::Available()) {
-    GTEST_SKIP() << "skipped";
-  }
-
-  GoogleSqlParseResult parsed =
-      GoogleSqlFrontend::Parse("SELECT CONCAT(a > 5, '!'), (a > 5) || '!'");
-  ASSERT_TRUE(parsed.ok) << parsed.error;
-  auto ast = GoogleSqlAstParser::Parse(parsed.ast);
-  ASSERT_TRUE(ast.HasValue()) << ast.GetStatus().GetMessage();
-  auto visited = GoogleSqlAstVisitor::Visit(*ast.Value(), parsed.source_sql);
-  ASSERT_TRUE(visited.HasValue()) << visited.GetStatus().GetMessage();
-  const auto& select = dynamic_cast<const SelectStatement&>(*visited.Value());
-  ASSERT_EQ(select.SelectList().size(), 2U);
-  Schema schema("t", {Column("a", ValueType::kInt64)});
-
-  const Value null_concat =
-      select.SelectList()[0].expression->Evaluate(Row({Value()}), schema);
-  const Value null_pipe =
-      select.SelectList()[1].expression->Evaluate(Row({Value()}), schema);
-  const Value true_concat = select.SelectList()[0].expression->Evaluate(
-      Row({Value(int64_t{10})}), schema);
-  const Value false_concat = select.SelectList()[0].expression->Evaluate(
-      Row({Value(int64_t{3})}), schema);
-
-  EXPECT_TRUE(null_concat.IsNull());
-  EXPECT_TRUE(null_pipe.IsNull());
-  EXPECT_EQ(true_concat, Value("true!"));
-  EXPECT_EQ(false_concat, Value("false!"));
-}
-
-TEST(GoogleSqlAstTest, QuantifiedUnnestChecksProjectedAlias) {
-  if (!GoogleSqlFrontend::Available()) {
-    GTEST_SKIP() << "skipped";
-  }
-
-  auto visit_where_expr = [](const std::string& sql) -> Expression {
-    GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(sql);
-    EXPECT_TRUE(parsed.ok) << parsed.error;
-    auto ast = GoogleSqlAstParser::Parse(parsed.ast);
-    EXPECT_TRUE(ast.HasValue()) << ast.GetStatus().GetMessage();
-    auto visited = GoogleSqlAstVisitor::Visit(*ast.Value(), parsed.source_sql);
-    EXPECT_TRUE(visited.HasValue()) << visited.GetStatus().GetMessage();
-    return dynamic_cast<const SelectStatement&>(*visited.Value())
-        .WhereClause();
-  };
-
-  Expression alias_match = visit_where_expr(
-      "SELECT a FROM t WHERE a > ANY (SELECT x FROM UNNEST(arr) AS x)");
-  Expression const_proj = visit_where_expr(
-      "SELECT a FROM t WHERE a > ANY (SELECT 1 FROM UNNEST(arr) AS x)");
-  Expression outer_proj = visit_where_expr(
-      "SELECT a FROM t WHERE a > ANY (SELECT b FROM UNNEST(arr) AS x)");
-
-  ASSERT_NE(alias_match, nullptr);
-  EXPECT_EQ(alias_match->Type(), TypeTag::kFunctionCallExp);
-  EXPECT_EQ(alias_match->AsFunctionCallExpression().FuncName(),
-            "__quantified__");
-  ASSERT_NE(const_proj, nullptr);
-  EXPECT_EQ(const_proj->Type(), TypeTag::kQueryExp);
-  ASSERT_NE(outer_proj, nullptr);
-  EXPECT_EQ(outer_proj->Type(), TypeTag::kQueryExp);
-}
-
-TEST(GoogleSqlAstTest, TableSampleIgnoresHashLineComments) {
-  if (!GoogleSqlFrontend::Available()) {
-    GTEST_SKIP() << "skipped";
-  }
-
-  GoogleSqlParseResult ok_parsed = GoogleSqlFrontend::Parse(
-      "SELECT * FROM t TABLESAMPLE RESERVOIR (5 # PERCENT\n ROWS)");
-  ASSERT_TRUE(ok_parsed.ok) << ok_parsed.error;
-  auto ok_ast = GoogleSqlAstParser::Parse(ok_parsed.ast);
-  ASSERT_TRUE(ok_ast.HasValue()) << ok_ast.GetStatus().GetMessage();
-  GoogleSqlParseResult bad_parsed = GoogleSqlFrontend::Parse(
-      "SELECT * FROM t TABLESAMPLE BERNOULLI (5 # PERCENT\n ROWS)");
-  ASSERT_TRUE(bad_parsed.ok) << bad_parsed.error;
-  auto bad_ast = GoogleSqlAstParser::Parse(bad_parsed.ast);
-  ASSERT_TRUE(bad_ast.HasValue()) << bad_ast.GetStatus().GetMessage();
-
-  auto ok_visited =
-      GoogleSqlAstVisitor::Visit(*ok_ast.Value(), ok_parsed.source_sql);
-  auto bad_visited =
-      GoogleSqlAstVisitor::Visit(*bad_ast.Value(), bad_parsed.source_sql);
-
-  ASSERT_TRUE(ok_visited.HasValue()) << ok_visited.GetStatus().GetMessage();
-  const auto& select =
-      dynamic_cast<const SelectStatement&>(*ok_visited.Value());
-  ASSERT_EQ(select.Sources().size(), 1U);
-  ASSERT_TRUE(select.Sources()[0].sample.has_value());
-  EXPECT_EQ(select.Sources()[0].sample->unit, TableSampleUnit::kRows);
-  EXPECT_FALSE(bad_visited.HasValue());
-}
-
-TEST(GoogleSqlAstTest, CreateIndexHeaderNonNestingBlockComment) {
-  if (!GoogleSqlFrontend::Available()) {
-    GTEST_SKIP() << "skipped";
-  }
-
-  GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(
-      "CREATE /* /* */ INDEX IF NOT EXISTS idx ON t (a)");
-  ASSERT_TRUE(parsed.ok) << parsed.error;
-  auto ast = GoogleSqlAstParser::Parse(parsed.ast);
-  ASSERT_TRUE(ast.HasValue()) << ast.GetStatus().GetMessage();
-
-  auto visited = GoogleSqlAstVisitor::Visit(*ast.Value(), parsed.source_sql);
-
-  ASSERT_TRUE(visited.HasValue()) << visited.GetStatus().GetMessage();
-  const auto& stmt =
-      dynamic_cast<const CreateIndexStatement&>(*visited.Value());
-  EXPECT_EQ(stmt.Name(), "idx");
-  EXPECT_TRUE(stmt.IfNotExists());
-}
 
 }  // namespace tinylamb

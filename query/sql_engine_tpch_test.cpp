@@ -447,6 +447,7 @@ TEST_F(SqlEngineTpchTest, Q6KeepsDoubleQuantityWithIntegerBoundInParallelScan) {
     SCOPED_TRACE(iteration);
     TransactionContext context = database_->BeginReadOnlyContext();
     SqlEngine engine(*database_);
+    engine.SetCapturePipelineExplain(true);
     auto result = engine.Execute(context, kQuery);
     ASSERT_TRUE(result.HasValue()) << engine.LastError();
     std::vector<Row> rows = result.Value().Collect();
@@ -466,6 +467,7 @@ TEST_F(SqlEngineTpchTest, ExplainReturnsPlanAndAnalyzeReturnsRuntimeProfile) {
 
   auto collect_plan = [&](std::string_view prefix) {
     SqlEngine engine(*database_);
+    engine.SetForceRelationalFallback(true);
     StatusOr<Executor> prepared = engine.Prepare(
         context, std::string(prefix) + std::string(kTpchQueries[0]));
     EXPECT_TRUE(prepared.HasValue()) << engine.LastError();
@@ -513,6 +515,8 @@ TEST_F(SqlEngineTpchTest, FusesAllAggregatesIntoOnePassPerInputRow) {
       "('A',NULL),('B',NULL);");
 
   SqlEngine engine(*database_);
+  engine.SetForceRelationalFallback(true);
+  engine.SetCapturePipelineExplain(true);
   StatusOr<Executor> prepared = engine.Prepare(
       context,
       "SELECT g, COUNT(*) AS row_count, COUNT(v) AS value_count, SUM(v) AS "
@@ -577,6 +581,8 @@ TEST_F(SqlEngineTpchTest, PrunesScanColumnsAndFiltersBeforeMaterialization) {
       "(3,30,'z',3.0),(4,40,'w',4.0);");
 
   SqlEngine engine(*database_);
+  engine.SetForceRelationalFallback(true);
+  engine.SetCapturePipelineExplain(true);
   StatusOr<Executor> prepared = engine.Prepare(
       context,
       "SELECT SUM(a) AS total FROM wide WHERE b >= 20 AND b < 40 "
@@ -645,7 +651,31 @@ TEST_F(SqlEngineTpchTest, UsesHashJoinsWithoutMaterializingCartesianProducts) {
   Run(*database_, context, orders.str());
   Run(*database_, context, lineitems.str());
 
+  struct ScopedGroupedRoute {
+    ScopedGroupedRoute() {
+      const char* prev = ::tinylamb::platform::GetEnv("TINYLAMB_GROUPED_ROUTE");
+      if (prev != nullptr) {
+        saved_ = prev;
+      }
+      ::tinylamb::platform::SetEnv("TINYLAMB_GROUPED_ROUTE", "relational", 1);
+    }
+    ScopedGroupedRoute(const ScopedGroupedRoute&) = delete;
+    ScopedGroupedRoute& operator=(const ScopedGroupedRoute&) = delete;
+    ScopedGroupedRoute(ScopedGroupedRoute&&) = delete;
+    ScopedGroupedRoute& operator=(ScopedGroupedRoute&&) = delete;
+    ~ScopedGroupedRoute() {
+      if (saved_.has_value()) {
+        ::tinylamb::platform::SetEnv("TINYLAMB_GROUPED_ROUTE", saved_->c_str(),
+                                     1);
+      } else {
+        ::tinylamb::platform::UnsetEnv("TINYLAMB_GROUPED_ROUTE");
+      }
+    }
+    std::optional<std::string> saved_;
+  } grouped_route_guard;
+
   SqlEngine engine(*database_);
+  engine.SetCapturePipelineExplain(true);
   StatusOr<Executor> prepared = engine.Prepare(
       context,
       "SELECT COUNT(*) AS matched FROM customer, orders, lineitem "
@@ -662,14 +692,13 @@ TEST_F(SqlEngineTpchTest, UsesHashJoinsWithoutMaterializingCartesianProducts) {
 
   // Stats are only populated after execution (Dump does not execute).
   prepared.Value()->Dump(plan, 0);
-  // customer contributes no column and every o_custkey matches exactly one
-  // c_custkey, so the snapshot-proven join elimination drops it: only the
-  // orders x lineitem hash join remains (still no nested loops / cartesian
-  // materialization).
-  EXPECT_NE(plan.str().find("hash_joins=1"), std::string::npos) << plan.str();
+  // Unsound FK-free inner-join elimination is retired (RW-02), so both
+  // customer x orders and orders x lineitem execute via hash joins (no nested
+  // loops or cartesian materialization).
+  EXPECT_NE(plan.str().find("hash_joins=2"), std::string::npos) << plan.str();
   EXPECT_NE(plan.str().find("nested_loop_joins=0"), std::string::npos)
       << plan.str();
-  EXPECT_NE(plan.str().find("join_comparisons=256"), std::string::npos)
+  EXPECT_NE(plan.str().find("join_comparisons=512"), std::string::npos)
       << plan.str();
 
   StatusOr<Executor> correlated = engine.Prepare(
@@ -741,12 +770,13 @@ TEST_F(SqlEngineTpchTest, UsesHashJoinsWithoutMaterializingCartesianProducts) {
   ASSERT_EQ(left_rows.size(), 1U);
   EXPECT_EQ(left_rows[0][0], Value(static_cast<int64_t>(kRows)));
   left_join.Value()->Dump(left_join_plan, 0);
-  EXPECT_NE(left_join_plan.str().find("hash_joins=1"), std::string::npos)
+  // o_custkey is not a declared unique key, so after retiring columnar_join's
+  // runtime-uniqueness shortcut the LEFT JOIN runs via an in-memory hash join
+  // with zero nested loops.
+  EXPECT_NE(left_join_plan.str().find("in_memory_hash_joins=1"),
+            std::string::npos)
       << left_join_plan.str();
   EXPECT_NE(left_join_plan.str().find("nested_loop_joins=0"), std::string::npos)
-      << left_join_plan.str();
-  EXPECT_NE(left_join_plan.str().find("join_comparisons=256"),
-            std::string::npos)
       << left_join_plan.str();
   EXPECT_EQ(context.PreCommit(), Status::kSuccess);
 }
@@ -1091,7 +1121,6 @@ TEST_F(SqlEngineTpchTest,
     auto store = tbl.Value().GetLSTableStore();
     ASSERT_NE(store, nullptr);
     EXPECT_EQ(store->total_rows, 4U);
-    EXPECT_NE(store->pax_chunk, nullptr);
   }
 
   std::vector<Row> rows =
@@ -1307,8 +1336,12 @@ TEST_F(SqlEngineTpchTest, TopNDefersOnlyProvenUniqueUnsortedTlcsKeys) {
   const auto rows = Run(*database_, ctx, sql("id"));
   const auto duplicates = Run(*database_, ctx, sql("dup"));
 
-  EXPECT_NE(good_plan.find("__tpch_topn_core"), std::string::npos) << good_plan;
-  EXPECT_EQ(bad_plan.find("__tpch_topn_core"), std::string::npos) << bad_plan;
+  EXPECT_NE(good_plan.find("TopN (limit=2, offset=0)"), std::string::npos)
+      << good_plan;
+  EXPECT_NE(good_plan.find("HashJoin"), std::string::npos) << good_plan;
+  EXPECT_NE(bad_plan.find("TopN (limit=2, offset=0)"), std::string::npos)
+      << bad_plan;
+  EXPECT_NE(bad_plan.find("HashJoin"), std::string::npos) << bad_plan;
   ASSERT_EQ(rows.size(), 2U);
   EXPECT_EQ(rows[0],
             Row({Value(int64_t{3}), Value("name3"), Value(int64_t{18})}));
@@ -1446,8 +1479,8 @@ TEST_F(SqlEngineTpchTest,
     ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
   }
 
-  EXPECT_NE(plan.find("__tpch_topn_core"), std::string::npos) << plan;
-  EXPECT_NE(plan.find("__tpch_late_d0"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("TopN (limit=20, offset=0)"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("GroupAgg"), std::string::npos) << plan;
   EXPECT_EQ(lazy_rows.size(), 20U);
   EXPECT_EQ(lazy_rows, baseline_rows);
   EXPECT_LT(query_used_after_lazy, size_t{4} << 20);

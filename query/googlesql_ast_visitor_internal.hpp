@@ -3,12 +3,11 @@
 #define TINYLAMB_GOOGLESQL_AST_VISITOR_INTERNAL_HPP
 
 #include <algorithm>
-#include <cctype>
+#include <array>
 #include <cstdint>
-#include <deque>
+#include <initializer_list>
 #include <memory>
 #include <optional>
-#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -18,10 +17,13 @@
 
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
+#include "expression/binary_expression.hpp"
+#include "expression/column_value.hpp"
+#include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
+#include "expression/statement.hpp"
 #include "expression/window_function_expression.hpp"
 #include "query/googlesql_ast.hpp"
-#include "query/statement.hpp"
 
 namespace tinylamb::ast_visitor_detail {
 
@@ -29,26 +31,94 @@ namespace tinylamb::ast_visitor_detail {
 // unescaping and multi-component concatenation).
 StatusOr<std::string> DecodeString(const GoogleSqlAstNode& node);
 
-template <typename T>
-[[nodiscard]] inline StatusOr<T> AstError(std::string message) {
-  return StatusError(StatusCode::kInvalidArgument, std::move(message));
+inline Status AstStatus(std::string msg) {
+  return StatusError(StatusCode::kInvalidArgument, std::move(msg));
+}
+inline Status AstErr(std::string_view msg) {
+  return AstStatus("GoogleSQL AST: " + std::string(msg));
+}
+inline std::string Lower(std::string_view v) { return AsciiToLower(v); }
+inline std::string UpperCopy(std::string_view t) { return AsciiToUpper(t); }
+[[nodiscard]] inline bool Contains(std::string_view s, std::string_view n) {
+  return s.find(n) != std::string_view::npos;
+}
+[[nodiscard]] inline bool In(std::string_view key,
+                             std::initializer_list<std::string_view> list) {
+  return std::ranges::find(list, key) != list.end();
+}
+[[nodiscard]] inline bool HasDetail(const GoogleSqlAstNode& n,
+                                    std::string_view needle) {
+  return Contains(n.detail, needle);
+}
+[[nodiscard]] inline const GoogleSqlAstNode* ChildAny(
+    const GoogleSqlAstNode& node,
+    std::initializer_list<std::string_view> kinds) {
+  for (const auto& c : node.children) {
+    if (In(c->kind, kinds)) {
+      return c.get();
+    }
+  }
+  return nullptr;
+}
+template <typename T, size_t N>
+constexpr std::optional<T> Lookup(
+    const std::array<std::pair<std::string_view, T>, N>& table,
+    std::string_view key) {
+  for (const auto& [k, v] : table) {
+    if (k == key) {
+      return v;
+    }
+  }
+  return std::nullopt;
+}
+inline Expression StrConst(std::string s) {
+  return ConstantValueExp(Value(std::move(s)));
+}
+inline Expression NullConst() { return ConstantValueExp(Value()); }
+inline Expression IntConst(int64_t v) { return ConstantValueExp(Value(v)); }
+inline const Value* ConstOf(const Expression& e, ValueType t) {
+  if (!e || e->Type() != TypeTag::kConstantValue) {
+    return nullptr;
+  }
+  const Value& v = e->AsConstantValue().GetValue();
+  return v.type == t ? &v : nullptr;
+}
+inline std::string ProjectionOutputName(const NamedExpression& item) {
+  if (!item.name.empty()) {
+    return item.name;
+  }
+  return (item.expression && item.expression->Type() == TypeTag::kColumnValue)
+             ? item.expression->AsColumnValue().GetColumnName().name
+             : std::string{};
 }
 
-inline Status AstStatus(std::string message) {
-  return StatusError(StatusCode::kInvalidArgument, std::move(message));
-}
+class ScopedDepthGuard {
+ public:
+  ScopedDepthGuard(size_t& counter, size_t limit) noexcept
+      : counter_(counter), failed_(counter >= limit) {
+    if (!failed_) {
+      ++counter_;
+    }
+  }
+  ~ScopedDepthGuard() {
+    if (!failed_) {
+      --counter_;
+    }
+  }
+  ScopedDepthGuard(const ScopedDepthGuard&) = delete;
+  ScopedDepthGuard& operator=(const ScopedDepthGuard&) = delete;
+  ScopedDepthGuard(ScopedDepthGuard&&) = delete;
+  ScopedDepthGuard& operator=(ScopedDepthGuard&&) = delete;
+  [[nodiscard]] bool failed() const noexcept { return failed_; }
 
-inline std::string Lower(std::string value) {
-  std::ranges::transform(value, value.begin(),
-                         [](char c) { return AsciiToLower(c); });
-  return value;
-}
+ private:
+  size_t& counter_;
+  bool failed_;
+};
 
-inline std::string UpperCopy(std::string text) {
-  std::ranges::transform(text, text.begin(),
-                         [](char c) { return AsciiToUpper(c); });
-  return text;
-}
+StatusOr<std::vector<std::string>> CollectIdentifiers(
+    const GoogleSqlAstNode& list);
+bool ContainsNonImmutableCall(const Expression& expr);
 
 // UDF types and registries
 struct SqlUdf {
@@ -59,7 +129,7 @@ struct SqlUdf {
   bool is_aggregate{false};
   std::shared_ptr<GoogleSqlAstNode> root;  // owns the AST copy
   const GoogleSqlAstNode* body{nullptr};
-  std::string source_sql;
+  std::string table_function_source;
   // Body analysis: how often each parameter occurs, and whether the body is
   // too complex (subqueries, aggregates) for argument-once binding.
   std::vector<size_t> parameter_counts;
@@ -69,44 +139,26 @@ struct SqlUdf {
   uint64_t owner_session{0};
 };
 
-// CREATE [TEMP] FUNCTION definitions live in a thread-local registry. Each
-// server connection scopes lookups to its own id so a function never resolves
-// in another session that happens to share the event-loop thread; 0 is the
-// unscoped default used by the CLI and the single-connection test harness.
+// Session-scoped UDF registry (0 = unscoped thread-local CLI/test default).
 void SetUdfSessionScope(uint64_t session_id);
 uint64_t UdfSessionScope();
-// Registers `udf` (lowered name) for the current scope, replacing only that
-// scope's definition of the name.
 void RegisterUdf(SqlUdf udf);
-// Definition visible to the current scope, or nullptr.
 SqlUdf* FindUdf(const std::string& name);
-// Issue 2553: lowered name of the first scalar-function or TVF reference in
-// `root` that resolves to a session-local UDF for the current scope, or
-// nullopt.  CREATE VIEW rejects a persistent definition that would capture a
-// thread_local UDF (cataloged view, un-cataloged dependency: every other
-// session / read worker fails to expand it with "unknown function").
+// Issue 2553: first session-local UDF/TVF or unshadowed TEMP view/table ref,
+// so persistent CREATE VIEW rejects un-cataloged session-local dependencies.
 std::optional<std::string> FirstSessionLocalUdfReference(
     const GoogleSqlAstNode& node);
-// Lowered name of the first unshadowed table reference in `node` that resolves
-// to a session-local TEMP view in the current ViewRegistry(), or nullopt.
 std::optional<std::string> FirstSessionTempViewReference(
     const GoogleSqlAstNode& node);
-// Lowered name of the first unshadowed table reference in `node` that resolves
-// to a session-local TEMP table in the current TempTableRegistry(), or nullopt.
 std::optional<std::string> FirstSessionTempTableReference(
     const GoogleSqlAstNode& node, uint64_t db_instance_id);
-// True when `node` contains an unshadowed table reference matching
-// `lowered_table` (used by ALTER TABLE RENAME to check session TEMP views).
 bool AstReferencesTable(const GoogleSqlAstNode& node,
                         std::string_view lowered_table);
-// Drops every definition owned by `session_id` (server disconnect).
 void PurgeUdfSessionDefinitions(uint64_t session_id);
-// True when the current session scope owns any registered UDF/TVF.
 bool HasUdfDefinitionsForCurrentScope();
 
 std::unordered_map<std::string, Expression>& SessionConstantExpressions();
-// Read-only lookup for the current session's constant expressions; returns
-// nullptr without inserting an empty outer-map entry.
+// Read-only lookup; returns nullptr without inserting an empty outer-map entry.
 const std::unordered_map<std::string, Expression>*
 FindSessionConstantExpressions();
 void ClearSessionConstantExpressionsForScope(uint64_t session_id);
@@ -140,39 +192,21 @@ void CollectFromBoundNames(const GoogleSqlAstNode& node,
                            std::unordered_set<std::string>* names);
 
 extern thread_local const std::string* t_visit_source;
-
-class VisitSourceScope {
- public:
-  explicit VisitSourceScope(std::string source)
-      : previous_(t_visit_source), owned_source_(std::move(source)) {
-    t_visit_source = &owned_source_;
-  }
-  ~VisitSourceScope() { t_visit_source = previous_; }
-
-  VisitSourceScope(const VisitSourceScope&) = delete;
-  VisitSourceScope& operator=(const VisitSourceScope&) = delete;
-  VisitSourceScope(VisitSourceScope&&) = delete;
-  VisitSourceScope& operator=(VisitSourceScope&&) = delete;
-
- private:
-  const std::string* previous_;
-  std::string owned_source_;
-};
-
 void SkipSqlTrivia(std::string_view text, size_t* position);
 inline bool IsLateralIdentifierChar(char c) {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
          (c >= '0' && c <= '9') || c == '_';
 }
 inline bool IsAstTrivia(std::string_view kind) { return kind == "Location"; }
+inline bool IsTriviaOrHint(std::string_view kind) {
+  return kind == "Location" || kind == "Hint";
+}
 
-// Source slicing
 std::string SliceSource(const GoogleSqlAstNode* node);
 
-// Literal and type helpers
 StatusOr<int64_t> ParseIntLiteral(const GoogleSqlAstNode& node);
 StatusOr<uint64_t> ParseUnsignedLiteral(const GoogleSqlAstNode& node);
-StatusOr<std::string> DecodeSingleComponent(std::string_view value_view);
+StatusOr<std::string> DecodeSingleComponent(std::string_view value);
 
 StatusOr<std::string> SqlTypeFromAst(const GoogleSqlAstNode& node);
 StatusOr<std::string> Identifier(const GoogleSqlAstNode& node);
@@ -194,6 +228,98 @@ std::optional<std::vector<std::string>> StructProjectionFields(
 StatusOr<Expression> VisitExpression(const GoogleSqlAstNode& node);
 StatusOr<std::shared_ptr<SelectStatement>> VisitQuery(
     const GoogleSqlAstNode& query);
+
+inline StatusOr<const GoogleSqlAstNode*> ReqChild(const GoogleSqlAstNode& n,
+                                                  std::string_view kind,
+                                                  std::string_view err) {
+  const GoogleSqlAstNode* c = n.Child(kind);
+  return c != nullptr ? StatusOr<const GoogleSqlAstNode*>(c)
+                      : AstStatus(std::string(err));
+}
+inline StatusOr<const GoogleSqlAstNode*> ReqChildAst(const GoogleSqlAstNode& n,
+                                                     std::string_view kind,
+                                                     std::string_view err) {
+  const GoogleSqlAstNode* c = n.Child(kind);
+  return c != nullptr ? StatusOr<const GoogleSqlAstNode*>(c) : AstErr(err);
+}
+inline StatusOr<std::string> ReqPath(const GoogleSqlAstNode& n,
+                                     std::string_view err,
+                                     bool ast_prefix = false) {
+  ASSIGN_OR_RETURN(const GoogleSqlAstNode*, p,
+                   ast_prefix ? ReqChildAst(n, "PathExpression", err)
+                              : ReqChild(n, "PathExpression", err));
+  return Path(*p);
+}
+inline StatusOr<std::string> ReqIdent(const GoogleSqlAstNode& n,
+                                      std::string_view err,
+                                      bool ast_prefix = false) {
+  ASSIGN_OR_RETURN(const GoogleSqlAstNode*, id,
+                   ast_prefix ? ReqChildAst(n, "Identifier", err)
+                              : ReqChild(n, "Identifier", err));
+  return Identifier(*id);
+}
+inline StatusOr<std::string> ReqPathAst(const GoogleSqlAstNode& n,
+                                        std::string_view err) {
+  return ReqPath(n, err, true);
+}
+inline StatusOr<std::string> ReqIdentAst(const GoogleSqlAstNode& n,
+                                         std::string_view err) {
+  return ReqIdent(n, err, true);
+}
+template <typename T, typename Dst>
+inline Status SetFrom(StatusOr<T> r, Dst* out) {
+  if (!r.HasValue()) {
+    return r.GetStatus();
+  }
+  *out = r.MoveValue();
+  return Status::kSuccess;
+}
+template <typename T>
+inline Status PushFrom(StatusOr<T> r, std::vector<T>* out) {
+  if (!r.HasValue()) {
+    return r.GetStatus();
+  }
+  out->push_back(r.MoveValue());
+  return Status::kSuccess;
+}
+[[nodiscard]] inline const GoogleSqlAstNode* FirstChildExcept(
+    const GoogleSqlAstNode& node,
+    std::initializer_list<std::string_view> skip) {
+  for (const auto& child : node.children) {
+    if (!In(child->kind, skip)) {
+      return child.get();
+    }
+  }
+  return nullptr;
+}
+
+std::vector<const GoogleSqlAstNode*> NonTrivia(const GoogleSqlAstNode& node,
+                                               size_t start = 0);
+StatusOr<std::vector<Expression>> VisitChildren(const GoogleSqlAstNode& node,
+                                                bool skip_trivia = true);
+std::string JoinParts(const std::vector<std::string>& parts, size_t start = 0);
+
+inline Status VisitInto(const GoogleSqlAstNode& n, Expression* out) {
+  return SetFrom(VisitExpression(n), out);
+}
+inline Status VisitPush(const GoogleSqlAstNode& n,
+                        std::vector<Expression>* out) {
+  return PushFrom(VisitExpression(n), out);
+}
+inline Status VisitFirstChild(const GoogleSqlAstNode* clause, Expression* out) {
+  return (clause != nullptr && !clause->children.empty())
+             ? VisitInto(*clause->children[0], out)
+             : Status::kSuccess;
+}
+inline Expression FoldBinary(std::vector<Expression> parts,
+                             BinaryOperation op) {
+  Expression out;
+  for (Expression& p : parts) {
+    out = out ? BinaryExpressionExp(std::move(out), op, std::move(p))
+              : std::move(p);
+  }
+  return out;
+}
 
 struct GroupingSetBranchContext {
   const std::unordered_set<std::string_view>& all_key_texts;
@@ -223,10 +349,10 @@ class
 bool ContainsAggregate(const Expression& expression);
 bool ContainsGroupingCall(const Expression& expression);
 StatusOr<Expression> RewriteGroupingSetBranch(
-    const Expression& expression, const GroupingSetBranchContext& context);
-StatusOr<std::shared_ptr<SelectStatement>> ExpandGroupingSetsWithWindows(
-    std::shared_ptr<SelectStatement> statement,
-    const std::vector<std::vector<Expression>>& pending_grouping_sets);
+    const Expression& e, const GroupingSetBranchContext& ctx);
+StatusOr<std::shared_ptr<SelectStatement>> ExpandGroupingSets(
+    std::shared_ptr<SelectStatement> stmt,
+    const std::vector<std::vector<Expression>>& sets);
 StatusOr<SelectSource> ExpandPivotSource(SelectSource base,
                                          const GoogleSqlAstNode& pivot);
 StatusOr<SelectSource> ExpandUnpivotSource(const SelectSource& base,

@@ -1,18 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_COMMON_PLATFORM_RANDOM_HPP
 #define TINYLAMB_COMMON_PLATFORM_RANDOM_HPP
@@ -24,39 +10,23 @@
 
 namespace tinylamb::platform {
 
-// Reproducible random draws. The engines (std::mt19937, std::mt19937_64) are
-// fully specified by the standard, but std::uniform_int_distribution and
-// std::shuffle are not: libstdc++ and libc++ turn the same engine output into
-// different values. Seeded fuzzers, pinned regression traces and workload
-// generators must produce the same cases on every platform, so they draw
-// through these functions, which reproduce libstdc++ (GCC >= 11) bit for bit;
-// Linux sequences are therefore unchanged.
+// Reproducible libstdc++ (GCC >= 11) UniformInt and Shuffle across stdlibs.
 
 namespace random_detail {
 
-// Lemire's nearly-divisionless reduction, as libstdc++'s _S_nd: `Wide` is
-// twice as wide as `Narrow`. Returns a value in [0, range).
-template <typename Wide, typename Narrow, typename Engine>
-Narrow NearlyDivisionless(Engine& engine, Narrow range) {
-  constexpr int kDigits = static_cast<int>(sizeof(Narrow) * 8);
-  Wide product = Wide(Narrow(engine())) * Wide(range);
-  auto low = Narrow(product);
-  if (low < range) {
-    const Narrow threshold = Narrow(-range) % range;
-    while (low < threshold) {
-      product = Wide(Narrow(engine())) * Wide(range);
-      low = Narrow(product);
-    }
-  }
-  return Narrow(product >> kDigits);
-}
-
-struct Uint128 {
-  uint64_t hi;
-  uint64_t lo;
+// Lemire's nearly-divisionless reduction, as libstdc++'s _S_nd.
+template <typename Narrow>
+struct WideProduct {
+  Narrow hi;
+  Narrow lo;
 };
 
-constexpr Uint128 Mul64x64(uint64_t a, uint64_t b) noexcept {
+constexpr WideProduct<uint32_t> MulWide(uint32_t a, uint32_t b) noexcept {
+  const uint64_t p = static_cast<uint64_t>(a) * static_cast<uint64_t>(b);
+  return {.hi = static_cast<uint32_t>(p >> 32), .lo = static_cast<uint32_t>(p)};
+}
+
+constexpr WideProduct<uint64_t> MulWide(uint64_t a, uint64_t b) noexcept {
 #ifdef __SIZEOF_INT128__
   __extension__ using uint128_t = unsigned __int128;
   const uint128_t product =
@@ -68,27 +38,24 @@ constexpr Uint128 Mul64x64(uint64_t a, uint64_t b) noexcept {
   const uint64_t a_hi = a >> 32;
   const uint64_t b_lo = static_cast<uint32_t>(b);
   const uint64_t b_hi = b >> 32;
-
   const uint64_t p0 = a_lo * b_lo;
   const uint64_t p1 = a_lo * b_hi;
   const uint64_t p2 = a_hi * b_lo;
   const uint64_t p3 = a_hi * b_hi;
-
   const uint64_t mid =
       (p0 >> 32) + static_cast<uint32_t>(p1) + static_cast<uint32_t>(p2);
-  const uint64_t hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
-  const uint64_t lo = (mid << 32) | static_cast<uint32_t>(p0);
-  return {.hi = hi, .lo = lo};
+  return {.hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32),
+          .lo = (mid << 32) | static_cast<uint32_t>(p0)};
 #endif
 }
 
-template <typename Engine>
-uint64_t NearlyDivisionless64(Engine& engine, uint64_t range) {
-  Uint128 product = Mul64x64(static_cast<uint64_t>(engine()), range);
+template <typename Narrow, typename Engine>
+Narrow NearlyDivisionless(Engine& engine, Narrow range) {
+  auto product = MulWide(static_cast<Narrow>(engine()), range);
   if (product.lo < range) {
-    const uint64_t threshold = (-range) % range;
+    const Narrow threshold = static_cast<Narrow>(-range) % range;
     while (product.lo < threshold) {
-      product = Mul64x64(static_cast<uint64_t>(engine()), range);
+      product = MulWide(static_cast<Narrow>(engine()), range);
     }
   }
   return product.hi;
@@ -110,10 +77,10 @@ uint64_t UniformOffset(Engine& engine, uint64_t urange) {
     }
     const uint64_t uerange = urange + 1;
     if constexpr (kEngineRange == UINT64_MAX) {
-      return NearlyDivisionless64(engine, uerange);
+      return NearlyDivisionless<uint64_t>(engine, uerange);
     } else if constexpr (kEngineRange == UINT32_MAX) {
-      return NearlyDivisionless<uint64_t, uint32_t>(
-          engine, static_cast<uint32_t>(uerange));
+      return NearlyDivisionless<uint32_t>(engine,
+                                          static_cast<uint32_t>(uerange));
     } else {
       const uint64_t scaling = kEngineRange / uerange;
       const uint64_t past = uerange * scaling;
@@ -142,8 +109,7 @@ uint64_t UniformOffset(Engine& engine, uint64_t urange) {
 
 }  // namespace random_detail
 
-// Equivalent to std::uniform_int_distribution<Int>(lo, hi)(engine) under
-// libstdc++. Requires lo <= hi.
+// Equivalent to std::uniform_int_distribution<Int>(lo, hi)(engine) (lo <= hi).
 template <typename Int, typename Engine>
 Int UniformInt(Engine& engine, Int lo, Int hi) {
   static_assert(std::is_integral_v<Int> && sizeof(Int) <= sizeof(uint64_t));
@@ -155,8 +121,7 @@ Int UniformInt(Engine& engine, Int lo, Int hi) {
                                                 static_cast<Unsigned>(lo)));
 }
 
-// Equivalent to std::shuffle(first, last, engine) under libstdc++, including
-// its "two positions per draw" optimization.
+// Equivalent to std::shuffle(first, last, engine) under libstdc++.
 template <typename RandomIt, typename Engine>
 void Shuffle(RandomIt first, RandomIt last, Engine& engine) {
   if (first == last) {

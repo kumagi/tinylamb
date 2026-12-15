@@ -458,9 +458,9 @@
 ### [SQL-005] GoogleSQL 準拠スイートで struct_equality_different_field_names 等の一部クエリがスキップ・特殊扱い
 - **深刻度**: Low
 - **カテゴリ**: SQL 標準 / GoogleSQL 準拠ギャップ (Compliance Gap)
-- **対象ファイル**: `query/googlesql_compliance_file.cpp:188`, `query/googlesql_compliance_file.cpp:723`
+- **対象ファイル**: `query/googlesql_compliance_file_test_util.cpp:188`, `query/googlesql_compliance_file_test_util.cpp:723`
 - **技術的詳細**:
-  - `googlesql_compliance_file.cpp:723` にて `struct_equality_different_field_names` のような構造体等価比較の準拠ケースをスキップしており（また `TODO.md` `#37674` の通り解析関数準拠テストのスキップも存在）、`ValueType::kStruct` 導入後のフィールド名非依存比較・型厳密性との整合検証が未完了である。
+  - `googlesql_compliance_file_test_util.cpp:723` にて `struct_equality_different_field_names` のような構造体等価比較の準拠ケースをスキップしており（また `TODO.md` `#37674` の通り解析関数準拠テストのスキップも存在）、`ValueType::kStruct` 導入後のフィールド名非依存比較・型厳密性との整合検証が未完了である。
 - **修正案**: `ValueType::kStruct` 完全移行と合わせて、スキップ中の準拠ケースを段階的に有効化し CI で回帰監視する。
 
 ## 6. プランナ・オプティマイザ (`plan/`)

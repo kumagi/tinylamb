@@ -19,9 +19,9 @@ DuckDB 2.0.0、SF 1、DOUBLEを使用する既存の比較条件であり、コ�
 Q81で見つかった、列形式の結合集約におけるNULL／大きな整数キーの
 フォールバックと文字列辞書の参照寿命も修正した。
 
-[最終結果](../../build/benchmarks/tpcds-sf1-sequential-20261117/gate08/summary.json)・
-[クエリ別の時間](../../build/benchmarks/tpcds-sf1-sequential-20261117/gate08/latency.png)・
-[再測定結果](../../build/benchmarks/tpcds-sf1-sequential-20261117/gate07/summary.json)（本文書内の `build/` 配下リンクは `.gitignore` 対象のローカル測定成果物であり、fresh clone には含まれない）。
+最終結果（`build/benchmarks/tpcds-sf1-sequential-20261117/gate08/summary.json`）・
+クエリ別の時間（`build/benchmarks/tpcds-sf1-sequential-20261117/gate08/latency.png`）・
+再測定結果（`build/benchmarks/tpcds-sf1-sequential-20261117/gate07/summary.json`）（本文書内の `build/` 配下パスは `.gitignore` 対象のローカル測定成果物であり、fresh clone には含まれない）。
 各実行ディレクトリにバイナリ、ソース差分、入力ハッシュ、全サンプルと回答を保存した。
 関連CTest 351件、Python 9件、layering / OOC invariantsのチェックは通過。
 10分のOOCファズ（1,311セッション、157,604チェック）では21種類の失敗を検出した。
@@ -30,7 +30,7 @@ Q81で見つかった、列形式の結合集約におけるNULL／大きな整�
 `query/testdata/ooc_regressions/20261117_*.test` の回帰テストで確認した。
 回帰テストは16シャードに分け、各CTestの60秒制限を維持している。
 保存済み40トレースと関連948テストが通過。追加ファズ760セッション・96,862チェックで
-新規失敗0件（無視した失敗0件）。[OOC修正の検証記録](../../build/quality/ooc-fixes-20261117/verification.json)。
+新規失敗0件（無視した失敗0件）。OOC修正の検証記録: `build/quality/ooc-fixes-20261117/verification.json`。
 OOC修正後の性能再測定でQ28が2倍を超えたため、範囲条件の選択を分岐なしで
 圧縮し、OR内のBETWEENの値・NULL読取りを一回にまとめた。再測定で超過したQ82も、
 少数のランタイム結合キーをバッチ比較し、一致行だけを後続の条件評価へ渡すようにした。
@@ -45,13 +45,13 @@ OOC修正後の性能再測定でQ28が2倍を超えたため、範囲条件の�
 | gate03 | 20.00 / 17.05 ms（1.174倍） | 4.66 / 2.96 ms（1.576倍） | 1.894（Q2） |
 | gate04 | 20.33 / 19.96 ms（1.018倍） | 4.78 / 3.26 ms（1.465倍） | 1.716（Q76） |
 
-[性能修正の検証記録](../../build/quality/tpcds-performance-20261117/verification.json)・
-[gate03](../../build/quality/tpcds-performance-20261117/gate03/summary.json)・
-[gate04](../../build/quality/tpcds-performance-20261117/gate04/summary.json)。
+性能修正の検証記録（`build/quality/tpcds-performance-20261117/verification.json`）・
+gate03（`build/quality/tpcds-performance-20261117/gate03/summary.json`）・
+gate04（`build/quality/tpcds-performance-20261117/gate04/summary.json`）。
 関連CTest 305件とlayering / OOC invariantsのチェックも通過。
 最終バイナリの10分OOCファズは1,285セッション・158,616チェック、失敗0件
 （無視した検出0件）。
-[検証記録](../../build/benchmarks/tpcds-sf1-sequential-20261117/validation/verification.json)。
+検証記録: `build/benchmarks/tpcds-sf1-sequential-20261117/validation/verification.json`。
 
 ```sh
 /var/tmp/tinylamb-tpcds-venv/bin/python benchmark/comparison/tpcds.py \
@@ -78,7 +78,7 @@ SF 0.1（約118万行）とSF 1（約1,956万行）を2・8・16物理コアで�
 
 SF 1・8コアのTinylambはDuckDBの約6.55倍、ClickHouseの約1.77倍の時間。2→8コアの高速化はTinylamb約1.23倍、他2製品約1.9倍。16コアは全製品で8コアより遅かった。
 測定中に発見したQ39の統合未対応集約を並列化するバグを修正し、ClickHouse比較SQLのROUNDの同率丸めも補正した。上表は修正後の同一バイナリで全条件を取り直したもの。
-[レポートと再現条件](../../build/benchmarks/tpcds-scaling-final-20261111/REPORT.md)、[比較画像](../../build/benchmarks/tpcds-scaling-final-20261111/comparison.png)。SF 10以上は未測定。
+レポートと再現条件（`build/benchmarks/tpcds-scaling-final-20261111/REPORT.md`）、比較画像（`build/benchmarks/tpcds-scaling-final-20261111/comparison.png`）。SF 10以上は未測定。
 
 
 2026-11-10: ユーザーの指示により、DuckDB合計時間の20%短縮作業を中断し、

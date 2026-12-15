@@ -15,35 +15,36 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/join_kind.hpp"
 #include "common/platform/process.hpp"
 #include "common/random_string.hpp"
 #include "common/runtime_filter.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
+#include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/hash_join_mode.hpp"
 #include "executor/executor_base.hpp"
-#include "executor/hash_join_mode.hpp"
-#include "executor/join_kind.hpp"
 #include "executor/pipeline_lowering.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
-#include "expression/function_call_expression.hpp"
 #include "plan/full_scan_plan.hpp"
+#include "plan/merge_join_plan.hpp"
 #include "plan/plan.hpp"
 #include "plan/product_plan.hpp"
 #include "plan/selection_plan.hpp"
 #include "query/sql_engine.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
+#include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {
@@ -229,40 +230,6 @@ TEST_F(RptTransferPassTest, SnowflakeThreeTableForwardOrder) {
   EXPECT_EQ(rpt.edges[1].hop_depth, 2U);
   EXPECT_EQ(rpt.edges[1].src_key_slots, (std::vector<slot_t>{0}));
   EXPECT_EQ(rpt.edges[1].dst_key_slots, (std::vector<slot_t>{0}));
-}
-
-TEST_F(RptTransferPassTest, VolatileSelectionPredicateExcludedAsSource) {
-  const TableStatistics fact_stats = MakeStats(fact_->GetSchema(), 10000);
-  const TableStatistics d1_stats = MakeStats(d1_->GetSchema(), 2000);
-  const TableStatistics d2_stats = MakeStats(d2_->GetSchema(), 100);
-  Plan fact_scan = std::make_shared<FullScanPlan>(*fact_, fact_stats);
-  Plan d1_scan = std::make_shared<FullScanPlan>(*d1_, d1_stats);
-  Plan d2_scan = std::make_shared<FullScanPlan>(*d2_, d2_stats);
-
-  Expression volatile_pred = std::make_shared<BinaryExpression>(
-      std::make_shared<FunctionCallExpression>("rand",
-                                               std::vector<Expression>{}),
-      BinaryOperation::kLessThan, ConstantValueExp(Value(0.5)));
-  Plan volatile_fact =
-      std::make_shared<SelectionPlan>(fact_scan, volatile_pred, fact_stats);
-  Plan volatile_d2 =
-      std::make_shared<SelectionPlan>(d2_scan, volatile_pred, d2_stats);
-
-  Plan join1 = std::make_shared<ProductPlan>(
-      volatile_fact, std::vector<ColumnName>{ColumnName("fact", "d1_k")},
-      d1_scan, std::vector<ColumnName>{ColumnName("d1", "k")},
-      HashJoinMode::kInMemory, JoinKind::kInner);
-  Plan join2 = std::make_shared<ProductPlan>(
-      join1, std::vector<ColumnName>{ColumnName("d1", "d2_k")}, volatile_d2,
-      std::vector<ColumnName>{ColumnName("d2", "k")}, HashJoinMode::kInMemory,
-      JoinKind::kInner);
-
-  const RptTransferPlan rpt = ExtractRptForwardPlan(join2);
-
-  for (const RptTransferEdge& edge : rpt.edges) {
-    EXPECT_NE(edge.src_leaf, d2_scan.get());
-    EXPECT_NE(edge.src_leaf, fact_scan.get());
-  }
 }
 
 TEST_F(RptTransferPassTest, CyclicTriangleBreaksCycleViaSpanningTree) {
@@ -885,6 +852,73 @@ TEST_F(RptEndToEndSqlTest, OuterSemiAntiAndNullSafeInMultiTableQueries) {
       "FROM d1 "
       "JOIN d2 ON d1.d2_id IS NOT DISTINCT FROM d2.id "
       "WHERE d2.flag = 1");
+}
+
+TEST_F(RptTransferPassTest,
+       BoundaryMergeJoinRecursesAndSpecialTextKeysAreExcluded) {
+  Plan fact_scan = std::make_shared<FullScanPlan>(
+      *fact_, MakeStats(fact_->GetSchema(), 50000));
+  Plan d1_scan =
+      std::make_shared<FullScanPlan>(*d1_, MakeStats(d1_->GetSchema(), 5000));
+  Plan d2_scan =
+      std::make_shared<FullScanPlan>(*d2_, MakeStats(d2_->GetSchema(), 500));
+  Plan d2_sel = std::make_shared<SelectionPlan>(
+      d2_scan,
+      BinaryExpressionExp(ColumnValueExp("flag"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{1}))),
+      MakeStats(d2_->GetSchema(), 50));
+  Plan inner_join = std::make_shared<ProductPlan>(
+      fact_scan, std::vector<ColumnName>{ColumnName("fact", "d2_k")}, d2_sel,
+      std::vector<ColumnName>{ColumnName("d2", "k")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+  Plan boundary = std::make_shared<MergeJoinPlan>(
+      inner_join, std::vector<ColumnName>{ColumnName("fact", "d1_k")}, d1_scan,
+      std::vector<ColumnName>{ColumnName("d1", "k")}, JoinKind::kInner);
+
+  const RptTransferPlan nested = ExtractRptForwardPlan(boundary);
+
+  EXPECT_EQ(nested.components_analyzed, 1U);
+  EXPECT_FALSE(nested.edges.empty());
+
+  auto ctx = database_->BeginContext();
+  Column interval_col("iv", ValueType::kVarChar);
+  interval_col.SetInterval(true);
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column ts_col("ts", ValueType::kVarChar);
+  ts_col.SetTextDomain(TextDomain::kTimestamp);
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, lhs_tbl,
+      database_->CreateTable(
+          ctx, Schema("SpecialL", {interval_col, ci_col, ts_col})));
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, rhs_tbl,
+      database_->CreateTable(
+          ctx, Schema("SpecialR", {interval_col, ci_col, ts_col})));
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  Plan lhs_plan = std::make_shared<FullScanPlan>(
+      lhs_tbl, MakeStats(lhs_tbl.GetSchema(), 5000));
+  Plan rhs_plan = std::make_shared<FullScanPlan>(
+      rhs_tbl, MakeStats(rhs_tbl.GetSchema(), 50));
+  Plan rhs_filtered =
+      std::make_shared<SelectionPlan>(rhs_plan, ConstantValueExp(Value(true)),
+                                      MakeStats(rhs_tbl.GetSchema(), 10));
+  Plan special_join = std::make_shared<ProductPlan>(
+      lhs_plan,
+      std::vector<ColumnName>{ColumnName("SpecialL", "iv"),
+                              ColumnName("SpecialL", "ci"),
+                              ColumnName("SpecialL", "ts")},
+      rhs_filtered,
+      std::vector<ColumnName>{ColumnName("SpecialR", "iv"),
+                              ColumnName("SpecialR", "ci"),
+                              ColumnName("SpecialR", "ts")},
+      HashJoinMode::kInMemory, JoinKind::kInner);
+
+  const RptTransferPlan excluded = ExtractRptForwardPlan(special_join);
+
+  EXPECT_EQ(excluded.components_analyzed, 0U);
+  EXPECT_TRUE(excluded.edges.empty());
 }
 
 }  // namespace

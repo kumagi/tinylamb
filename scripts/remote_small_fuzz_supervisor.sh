@@ -76,20 +76,11 @@ ROTATION=(
   "row_codec_fuzzer:180"
   "value_fuzzer:180"
   "date_interval_fuzzer:180"
-  "encode_agree_fuzzer:180"
   "memcmp_fuzzer:180"
-  "schema_fuzzer:180"
-  "lsm_merge_fuzzer:180"
-  "memtable_model_fuzzer:180"
-  "nullmap_varchar_fuzzer:180"
-  "region_scheme_fuzzer:180"
   "expression_fuzzer:180"
   "cast_fuzzer:180"
   "function_fuzzer:180"
-  "pax_mutate_fuzzer:180"
   "data_chunk_fuzzer:180"
-  "chunk_footer_fuzzer:180"
-  "footer_sections_fuzzer:180"
   "logger_fuzzer:180"
   "tlcs_compression_fuzzer:180"
   "zone_map_scan_filter_fuzzer:180"
@@ -104,7 +95,6 @@ ROTATION=(
   "ooc_pipeline_sinks_fuzzer:180"
   "window_eval_fuzzer:180"
   "table_fuzzer:180"
-  "plan_quality_fuzzer_libfuzzer:180"
 )
 
 sync_corpus_to_tmpfs() {

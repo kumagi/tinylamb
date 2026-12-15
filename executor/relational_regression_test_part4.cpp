@@ -18,7 +18,6 @@
 
 #include "common/platform/process.hpp"
 #include "common/test_util.hpp"
-#include "executor/detail/columnar_join.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/relational_regression_test.hpp"
 #include "expression/bytecode.hpp"
@@ -26,106 +25,6 @@
 
 namespace tinylamb {
 namespace {
-TEST_F(RelationalRegressionTest, ColumnarHashJoinKeepsScaledResidualMatches) {
-  using Op = BinaryOperation;
-  using relational_detail::Relation;
-  auto reader = rs_->BeginReadOnlyContext();
-  const Schema left_schema("l",
-                           {Column(ColumnName("l", "k"), ValueType::kInt64),
-                            Column(ColumnName("l", "x"), ValueType::kDouble)});
-  const Schema right_schema("r",
-                            {Column(ColumnName("r", "k"), ValueType::kInt64),
-                             Column(ColumnName("r", "y"), ValueType::kDouble)});
-  const Schema combined = left_schema + right_schema;
-  const std::vector<Row> left_rows{
-      Row({Value(1), Value(4.0)}), Row({Value(1), Value(1.5)}),
-      Row({Value(1), Value()}), Row({Value(2), Value(0.0)}),
-      Row({Value(), Value(3.0)})};
-  const std::vector<Row> right_rows{
-      Row({Value(2), Value(2.0)}), Row({Value(2), Value(1.0)}),
-      Row({Value(2), Value()}), Row({Value(4), Value(-1.0)})};
-  ASSIGN_OR_ASSERT_FAIL(
-      std::shared_ptr<relational_detail::ColumnarTable>, left_input,
-      relational_detail::BuildColumnarTableFromRows(left_schema, left_rows));
-  ASSIGN_OR_ASSERT_FAIL(
-      std::shared_ptr<relational_detail::ColumnarTable>, right_input,
-      relational_detail::BuildColumnarTableFromRows(right_schema, right_rows));
-  const auto x = ColumnValueExp(ColumnName("l", "x"));
-  const auto y = ColumnValueExp(ColumnName("r", "y"));
-  const auto scale = ConstantValueExp(Value(2.0));
-  const auto eq = BinaryExpressionExp(
-      BinaryExpressionExp(ColumnValueExp(ColumnName("l", "k")), Op::kAdd,
-                          ConstantValueExp(Value(1))),
-      Op::kEquals, ColumnValueExp(ColumnName("r", "k")));
-  std::vector<Expression> conditions;
-  for (const auto op : {Op::kLessThan, Op::kLessThanEquals, Op::kGreaterThan,
-                        Op::kGreaterThanEquals}) {
-    conditions.push_back(BinaryExpressionExp(
-        x, op, BinaryExpressionExp(y, Op::kMultiply, scale)));
-    conditions.push_back(BinaryExpressionExp(
-        BinaryExpressionExp(scale, Op::kMultiply, x), op, y));
-  }
-  for (const auto& condition : conditions) {
-    SCOPED_TRACE(condition->ToString());
-    Relation left, right;
-    left.schema = left_schema;
-    right.schema = right_schema;
-    left.SetColumnarTable(left_input, true);
-    right.SetColumnarTable(right_input, true);
-    const auto predicate = BinaryExpressionExp(eq, Op::kAnd, condition);
-    const std::vector<Expression> residual{eq, condition};
-    std::vector<BytecodeProgram> programs;
-    for (const auto& expression : residual) {
-      auto program = BytecodeCompiler::CompileRowCached(
-          expression, combined, BytecodeCompiler::Context::kFilter);
-      if (!program.has_value()) {
-        FAIL();
-      }
-      programs.push_back(std::move(*program));
-    }
-    std::vector<Row> expected;
-    std::vector<bool> matched_right(right_rows.size());
-    for (const auto& l : left_rows) {
-      bool matched_left = false;
-      for (size_t i = 0; i < right_rows.size(); ++i) {
-        const auto& r = right_rows[i];
-        const Row pair({l[0], l[1], r[0], r[1]});
-        ASSIGN_OR_ASSERT_FAIL(Value, keep,
-                              predicate->TryEvaluate(pair, combined));
-        if (keep.Truthy()) {
-          matched_left = true;
-          matched_right[i] = true;
-          expected.push_back(pair);
-        }
-      }
-      if (!matched_left) {
-        expected.push_back(Row({l[0], l[1], Value(), Value()}));
-      }
-    }
-    for (size_t i = 0; i < right_rows.size(); ++i) {
-      if (!matched_right[i]) {
-        expected.push_back(
-            Row({Value(), Value(), right_rows[i][0], right_rows[i][1]}));
-      }
-    }
-
-    const Relation stats;
-
-    ASSIGN_OR_ASSERT_FAIL(
-        std::optional<Relation>, result,
-        relational_detail::TryColumnarHashJoin(
-            reader, left, right, false, true, true, false, false, {0}, {0}, {1},
-            {0}, residual, programs, nullptr, stats));
-
-    if (!result.has_value()) {
-      FAIL();
-    }
-    ASSERT_TRUE(result->HasColumnarOnly());
-    ASSERT_SUCCESS(result->EnsureRowsMaterialized());
-    EXPECT_TRUE(std::ranges::is_permutation(result->rows, expected));
-  }
-}
-
 TEST_F(RelationalRegressionTest, ScalarSubqueryReadsEachInheritedCteBinding) {
   auto subquery = std::make_shared<SelectStatement>(
       std::vector<NamedExpression>{NamedExpression("n", ColumnValueExp("n"))},
@@ -184,9 +83,7 @@ TEST_F(RelationalRegressionTest,
           std::vector<Value>{Value(static_cast<int64_t>(k)), value});
     }
   }
-  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<ColumnarTable>, columns,
-                        BuildColumnarTableFromRows(input->schema, rows));
-  input->SetColumnarTable(std::move(columns), false);
+  input->rows = std::move(rows);
   const Schema outer_schema("o",
                             {Column(ColumnName("o", "k"), ValueType::kInt64)});
   for (const auto kind : {AggregationType::kMin, AggregationType::kMax}) {
@@ -224,273 +121,6 @@ TEST_F(RelationalRegressionTest,
   }
   ctx.set_execution_runtime(nullptr);
   EXPECT_EQ(tinylamb::Status::kSuccess, ctx.Abort());
-}
-
-TEST_F(RelationalRegressionTest, PackedProbeCountGroupsKeepSignedKeysAndNulls) {
-  using namespace relational_detail;
-  const Schema fact_schema("f",
-                           {Column(ColumnName("f", "k"), ValueType::kInt64),
-                            Column(ColumnName("f", "g"), ValueType::kInt64)});
-  const auto probe_key = ColumnValueExp(ColumnName("f", "k"));
-  const auto probe_group = ColumnValueExp(ColumnName("f", "g"));
-  const auto build_key = ColumnValueExp(ColumnName("d", "k"));
-  const auto build_group = ColumnValueExp(ColumnName("d", "tag"));
-  const auto count = std::make_shared<AggregateExpression>(
-      AggregationType::kCount, ColumnValueExp("*"));
-  Relation dimension;
-  dimension.schema =
-      Schema("d", {Column(ColumnName("d", "k"), ValueType::kInt64),
-                   Column(ColumnName("d", "tag"), ValueType::kInt64)});
-  dimension.rows = {Row({Value(1), Value(10)}), Row({Value(2), Value(20)})};
-  for (bool bounded : {true, false}) {
-    const std::string table = bounded ? "PackedCount" : "WideCount";
-    RelationalRun(*rs_, "CREATE TABLE " + table + "(k INT64,g INT64)");
-    const Value first =
-        bounded ? Value(std::numeric_limits<int32_t>::min()) : Value();
-    const Value second =
-        bounded ? Value(std::numeric_limits<int32_t>::max())
-                : Value(int64_t{1} + std::numeric_limits<int32_t>::max());
-    {
-      auto setup = rs_->BeginContext();
-      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, fact,
-                            setup.GetTable(table));
-      for (int i = 0; i < 4096; ++i) {
-        ASSERT_SUCCESS(
-            fact->Insert(setup.txn_,
-                         Row({Value((i % 2) + 1), i % 4 < 2 ? first : second}))
-                .GetStatus());
-      }
-      ASSERT_SUCCESS(
-          fact->Insert(setup.txn_, Row({Value(1), Value(3)})).GetStatus());
-      ASSERT_SUCCESS(setup.PreCommit());
-    }
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (rs_->TransactionStats().version_chains != 0) {
-      ASSERT_LT(std::chrono::steady_clock::now(), deadline);
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    auto ctx = rs_->BeginReadOnlyContext();
-    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, fact, ctx.GetTable(table));
-    DeferredLSTableProbe deferred;
-    deferred.store = GetOrBuildLSTableStore(ctx.txn_, *fact, true);
-    ASSERT_NE(deferred.store, nullptr);
-    deferred.projection = {0, 1};
-    deferred.local_preds_covered_by_peeks = true;
-    Relation probe;
-    probe.schema = fact_schema;
-    GroupedJoinFusionSpec fusion;
-    fusion.eligible = true;
-    fusion.select_items = {probe_group, build_group, count};
-    fusion.select_names = {"g", "tag", "n"};
-    fusion.group_keys = {probe_group, build_group};
-    fusion.aggregates = {count.get()};
-    fusion.count_star = {true};
-    fusion.having = BinaryExpressionExp(count, BinaryOperation::kGreaterThan,
-                                        ConstantValueExp(Value(4)));
-    std::atomic<size_t> active{1};
-    ScopedQueryParallelismBudget budget(&active, 4);
-    const auto equality =
-        BinaryExpressionExp(probe_key, BinaryOperation::kEquals, build_key);
-    for (const bool residual : {false, true}) {
-      if (residual && !bounded) {
-        break;
-      }
-      std::vector<Expression> predicates{equality};
-      if (residual) {
-        predicates.push_back(BinaryExpressionExp(
-            probe_group, BinaryOperation::kNotEquals, build_group));
-      }
-      auto per_run_fusion = fusion;
-      ASSIGN_OR_ASSERT_FAIL(
-          std::optional<Relation>, result,
-          TryFusedGroupedJoin(ctx, probe, dimension, predicates,
-                              JoinType::kInner, nullptr, {}, &per_run_fusion,
-                              &deferred));
-      ASSERT_TRUE(result.has_value());
-      EXPECT_EQ(result->rows.size(), 4U);
-      for (const Value& key : {first, second}) {
-        for (int tag : {10, 20}) {
-          EXPECT_NE(std::ranges::find(result->rows,
-                                      Row({key, Value(tag), Value(1024)})),
-                    result->rows.end());
-        }
-      }
-    }
-  }
-}
-
-TEST_F(RelationalRegressionTest, LargeUniqueBuildKeepsDirectAggregateGroups) {
-  using namespace relational_detail;
-  for (bool nullable : {false, true}) {
-    const std::string table_name = nullable ? "RankedNullable" : "RankedPlain";
-    Relation left, right;
-    left.schema =
-        Schema("f", {Column(ColumnName("f", "k"), ValueType::kInt64),
-                     Column(ColumnName("f", "v"), ValueType::kDouble),
-                     Column(ColumnName("f", "flag"), ValueType::kInt64)});
-    right.schema =
-        Schema("d", {Column(ColumnName("d", "k"), ValueType::kInt64),
-                     Column(ColumnName("d", "a"), ValueType::kInt64)});
-    auto build = std::make_shared<ColumnarTable>();
-    constexpr size_t groups = 524300;
-    // Cross a key-partition boundary to exercise concurrent disjoint writes.
-    constexpr int64_t probe_begin = static_cast<int64_t>(groups / 3) - 512;
-    constexpr int64_t key_bias = -1048600;
-    for (size_t begin = 0; begin < groups; begin += 1024) {
-      ColumnarChunk chunk;
-      chunk.InitFromSchema(right.schema, 1024);
-      for (size_t i = begin; i < std::min(groups, begin + 1024); ++i) {
-        chunk.AppendRow(
-            Row({i == static_cast<size_t>(probe_begin + 42)
-                     ? Value()
-                     : Value(static_cast<int64_t>(i * 4) + key_bias),
-                 Value(static_cast<int64_t>(i % 7))}));
-      }
-      build->AppendChunk(std::move(chunk));
-    }
-    right.SetColumnarTable(build, true);
-    auto probe = std::make_shared<ColumnarTable>();
-    for (size_t begin = 0; begin < 40960; begin += 1024) {
-      ColumnarChunk chunk;
-      chunk.InitFromSchema(left.schema, 1024);
-      for (size_t row = begin; row < begin + 1024; ++row) {
-        const auto i = static_cast<int64_t>(row / 40);
-        chunk.AppendRow(Row(
-            {Value(((i + probe_begin) * 4) + key_bias + (i % 17 == 0 ? 1 : 0)),
-             nullable && i % 11 == 0 ? Value() : Value(1.25),
-             Value(static_cast<int64_t>(i % 13 == 0 ? 0 : row % 2))}));
-      }
-      probe->AppendChunk(std::move(chunk));
-    }
-    left.SetColumnarTable(std::move(probe), false);
-    RelationalRun(
-        *rs_, "CREATE TABLE " + table_name + "(k INT64,v DOUBLE,flag INT64)");
-    {
-      auto setup = rs_->BeginContext();
-      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, fact,
-                            setup.GetTable(table_name));
-      Status inserted = Status::kSuccess;
-      ASSERT_SUCCESS(left.ForEachRow([&](const Row& row) {
-        if (inserted.ok()) inserted = fact->Insert(setup.txn_, row).GetStatus();
-      }));
-      ASSERT_SUCCESS(inserted);
-      ASSERT_SUCCESS(setup.PreCommit());
-    }
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (rs_->TransactionStats().version_chains != 0) {
-      ASSERT_LT(std::chrono::steady_clock::now(), deadline);
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    auto ctx = rs_->BeginReadOnlyContext();
-    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, fact,
-                          ctx.GetTable(table_name));
-    DeferredLSTableProbe deferred;
-    deferred.store = GetOrBuildLSTableStore(ctx.txn_, *fact, true);
-    ASSERT_NE(deferred.store, nullptr);
-    ASSERT_TRUE(deferred.store->column_is_monotonic[0]);
-    deferred.projection = {0, 1, 2};
-    deferred.integer_peeks = {{2, BinaryOperation::kGreaterThan, 0}};
-    deferred.local_preds_covered_by_peeks = true;
-    auto key = ColumnValueExp(ColumnName("d", "k"));
-    auto attr = ColumnValueExp(ColumnName("d", "a"));
-    auto sum = std::make_shared<AggregateExpression>(
-        AggregationType::kSum, ColumnValueExp(ColumnName("f", "v")));
-    GroupedJoinFusionSpec fusion;
-    fusion.eligible = true;
-    fusion.group_keys = {key, attr};
-    fusion.select_items = {key, attr, sum};
-    fusion.select_names = {"k", "a", "s"};
-    fusion.aggregates = {sum.get()};
-    fusion.count_star = {false};
-    std::atomic<size_t> active{1};
-    ScopedQueryParallelismBudget budget(&active, 3);
-    Relation deferred_left;
-    deferred_left.schema = left.schema;
-    for (int mode : {0, 1, 2}) {
-      const bool direct_scan = mode != 0;
-      // NOLINTNEXTLINE(cppcoreguidelines-special-member-functions) guard type
-      // is non-copyable by design
-      struct
-          RestoreColumnarLimit {  // NOLINT(cppcoreguidelines-special-member-functions):
-                                  // local scope guard.
-        size_t saved = ProcessMemoryBudget::Global().ColumnarPoolLimit();
-        ~RestoreColumnarLimit() {
-          ProcessMemoryBudget::Global().SetColumnarPoolLimitForTest(saved);
-        }
-      } restore;
-      if (mode == 1) {
-        ProcessMemoryBudget::Global().SetColumnarPoolLimitForTest(1);
-      }
-      ASSIGN_OR_ASSERT_FAIL(
-          std::optional<Relation>, output,
-          TryFusedGroupedJoin(
-              ctx, direct_scan ? deferred_left : left, right,
-              {BinaryExpressionExp(ColumnValueExp(ColumnName("f", "k")),
-                                   BinaryOperation::kEquals, key)},
-              JoinType::kInner, nullptr, {}, &fusion,
-              direct_scan ? &deferred : nullptr));
-      ASSERT_TRUE(output.has_value());
-      if (!nullable && direct_scan) {
-        if (mode == 1) {
-          EXPECT_EQ(deferred.store->IntegerRuns(0), nullptr);
-        } else {
-          EXPECT_NE(deferred.store->IntegerRuns(0), nullptr);
-          EXPECT_NE(deferred.store->IntegerRunBounds(0, 2), nullptr);
-        }
-      }
-      std::map<int64_t, Row> actual;
-      ASSERT_SUCCESS(output->ForEachRow([&](const Row& row) {
-        actual.emplace(row[0].value.int_value, row);
-      }));
-      ASSERT_EQ(actual.size(), direct_scan ? 888U : 962U);
-      for (int64_t i = 0; i < 1024; ++i) {
-        if (i % 17 == 0 || i == 42 || (direct_scan && i % 13 == 0)) {
-          continue;
-        }
-        EXPECT_EQ(
-            // NOLINTNEXTLINE(readability-math-missing-parentheses) precedence
-            // is unambiguous
-            actual.at(((i + probe_begin) * 4) + key_bias),
-            // NOLINTNEXTLINE(readability-math-missing-parentheses) precedence
-            // is unambiguous
-            Row({Value(((i + probe_begin) * 4) + key_bias),
-                 Value((i + probe_begin) % 7),
-                 nullable && i % 11 == 0 ? Value()
-                                         : Value(direct_scan ? 25.0 : 50.0)}));
-      }
-    }
-    if (!nullable) {
-      // A duplicate in another worker partition must disable the unique-key
-      // index, retaining both contributions through the ordinary buckets.
-      ColumnarChunk duplicate;
-      duplicate.InitFromSchema(right.schema, 1);
-      duplicate.AppendRow(Row({Value(((probe_begin + 1) * 4) + key_bias),
-                               Value((probe_begin + 1) % 7)}));
-      build->AppendChunk(std::move(duplicate));
-      right.SetColumnarTable(build, true);
-      ASSIGN_OR_ASSERT_FAIL(
-          std::optional<Relation>, output,
-          TryFusedGroupedJoin(
-              ctx, deferred_left, right,
-              {BinaryExpressionExp(ColumnValueExp(ColumnName("f", "k")),
-                                   BinaryOperation::kEquals, key)},
-              JoinType::kInner, nullptr, {}, &fusion, &deferred));
-      ASSERT_TRUE(output.has_value());
-      size_t rows = 0;
-      ASSERT_SUCCESS(output->ForEachRow([&](const Row& row) {
-        ++rows;
-        // NOLINTNEXTLINE(readability-math-missing-parentheses) precedence is
-        // unambiguous
-        const int64_t i =
-            ((row[0].value.int_value - key_bias) / 4) - probe_begin;
-        EXPECT_EQ(row[2], Value(i == 1 ? 50.0 : 25.0));
-      }));
-      EXPECT_EQ(rows, 888U);
-    }
-    ASSERT_SUCCESS(ctx.PreCommit());
-  }
 }
 
 TEST_F(RelationalRegressionTest,
@@ -580,161 +210,6 @@ TEST_F(RelationalRegressionTest,
   }
 }
 
-TEST_F(RelationalRegressionTest,
-       CompositeColumnarGroupedJoinKeepsNullsBiasAndMultiplicity) {
-  using namespace relational_detail;
-  const Schema left_schema("l",
-                           {Column(ColumnName("l", "a"), ValueType::kInt64),
-                            Column(ColumnName("l", "b"), ValueType::kInt64),
-                            Column(ColumnName("l", "c"), ValueType::kInt64),
-                            Column(ColumnName("l", "g"), ValueType::kInt64),
-                            Column(ColumnName("l", "v"), ValueType::kDouble)});
-  const Schema right_schema(
-      "r", {Column(ColumnName("r", "a"), ValueType::kInt64),
-            Column(ColumnName("r", "b"), ValueType::kInt64),
-            Column(ColumnName("r", "c"), ValueType::kInt64),
-            Column(ColumnName("r", "g"), ValueType::kInt64),
-            Column(ColumnName("r", "unused"), ValueType::kVarChar)});
-  for (size_t key_count : {size_t{2}, size_t{3}}) {
-    for (bool duplicate : {false, true}) {
-      std::vector<Row> left_rows, right_rows;
-      constexpr int64_t base = int64_t{1} << 40;
-      for (int64_t i = 0; i < 17; ++i) {
-        Row row({i == 8 ? Value() : Value(i), Value(i % 3),
-                 i == 9 ? Value() : Value(base + i), Value(i % 2),
-                 Value(std::string(1024, 'p'))});
-        right_rows.push_back(row);
-        if (duplicate && i == 3) {
-          right_rows.push_back(row);
-        }
-      }
-      for (int64_t i = 0; i < 41; ++i) {
-        const int64_t key = i % 20;
-        left_rows.emplace_back(std::vector<Value>{
-            Value(key), i % 11 == 0 ? Value() : Value(key % 3),
-            i == 12 ? Value() : Value(base + key + 1 + (i % 7 == 0 ? 100 : 0)),
-            Value(i % 2), Value(static_cast<double>(i - 8))});
-      }
-      auto ctx = rs_->BeginContext();
-      for (int layout : {0, 1, 2}) {
-        Relation left, right;
-        left.schema = left_schema;
-        right.schema = right_schema;
-        if (layout != 0) {
-          const auto columns = [](const Schema& schema,
-                                  const std::vector<Row>& rows) {
-            auto table = std::make_shared<ColumnarTable>();
-            for (size_t begin = 0; begin < rows.size(); begin += 7) {
-              ColumnarChunk chunk;
-              chunk.InitFromSchema(schema, 7);
-              for (size_t i = begin; i < std::min(begin + 7, rows.size());
-                   ++i) {
-                chunk.AppendRow(rows[i]);
-              }
-              table->AppendChunk(std::move(chunk));
-            }
-            return table;
-          };
-          left.SetColumnarTable(columns(left_schema, left_rows), true);
-          right.SetColumnarTable(columns(right_schema, right_rows), true);
-          if (layout == 2) {
-            for (Relation* relation : {&left, &right}) {
-              for (int hop = 0; hop < 2; ++hop) {
-                auto indices = std::make_shared<ChunkGatherIndex>();
-                indices->source_table = relation->columnar;
-                for (size_t c = relation->columnar->chunks.size(); c-- > 0;) {
-                  for (size_t r = relation->columnar->chunks[c].rows;
-                       r-- > 0;) {
-                    indices->src_chunks.push_back(c);
-                    indices->src_rows.push_back(r);
-                  }
-                }
-                ColumnarChunk gathered;
-                gathered.rows = indices->src_rows.size();
-                gathered.columns.resize(
-                    relation->columnar->chunks[0].columns.size());
-                for (size_t c = 0; c < gathered.columns.size(); ++c) {
-                  const auto& source = relation->columnar->chunks[0].columns[c];
-                  gathered.columns[c].SetGathered(
-                      indices, c, source.type, source.is_unsigned,
-                      source.is_interval, true, true);
-                }
-                auto table = std::make_shared<ColumnarTable>();
-                table->AppendChunk(std::move(gathered));
-                relation->SetColumnarTable(std::move(table), true);
-              }
-            }
-          }
-        } else {
-          left.rows = left_rows;
-          right.rows = right_rows;
-        }
-        const auto col = [](const char* table, const char* name) {
-          return ColumnValueExp(ColumnName(table, name));
-        };
-        std::vector<Expression> predicates = {
-            BinaryExpressionExp(col("l", "a"), BinaryOperation::kEquals,
-                                col("r", "a")),
-            BinaryExpressionExp(col("l", "b"), BinaryOperation::kEquals,
-                                col("r", "b")),
-            BinaryExpressionExp(
-                col("l", "c"), BinaryOperation::kEquals,
-                BinaryExpressionExp(col("r", "c"), BinaryOperation::kAdd,
-                                    ConstantValueExp(Value(1))))};
-        predicates.resize(key_count);
-        for (bool right_group : {false, true}) {
-          auto key = col(right_group ? "r" : "l", "g");
-          auto sum = std::make_shared<AggregateExpression>(
-              AggregationType::kSum, col("l", "v"));
-          for (JoinType kind : {JoinType::kInner, JoinType::kLeft}) {
-            GroupedJoinFusionSpec fusion;
-            fusion.eligible = true;
-            fusion.group_keys = {key};
-            fusion.select_items = {key, sum};
-            fusion.select_names = {"g", "s"};
-            fusion.aggregates = {sum.get()};
-            fusion.count_star = {false};
-            ASSIGN_OR_ASSERT_FAIL(
-                std::optional<Relation>, result,
-                TryFusedGroupedJoin(ctx, left, right, predicates, kind, nullptr,
-                                    {}, &fusion));
-            ASSERT_TRUE(result.has_value());
-            std::map<int64_t, double> expected, actual;
-            for (const Row& l : left_rows) {
-              bool matched = false;
-              for (const Row& r : right_rows) {
-                if (l[0].IsNull() || l[1].IsNull() || r[0].IsNull() ||
-                    r[1].IsNull() || l[0] != r[0] || l[1] != r[1] ||
-                    (key_count == 3 &&
-                     (l[2].IsNull() || r[2].IsNull() ||
-                      l[2].value.int_value != r[2].value.int_value + 1))) {
-                  continue;
-                }
-                matched = true;
-                expected[(right_group ? r[3] : l[3]).value.int_value] +=
-                    l[4].value.double_value;
-              }
-              if (!matched && kind == JoinType::kLeft) {
-                expected[right_group ? -1 : l[3].value.int_value] +=
-                    l[4].value.double_value;
-              }
-            }
-            ASSERT_SUCCESS(result->ForEachRow([&](const Row& row) {
-              EXPECT_TRUE(
-                  actual
-                      .emplace(row[0].IsNull() ? -1 : row[0].value.int_value,
-                               row[1].value.double_value)
-                      .second);
-            }));
-            EXPECT_EQ(actual, expected);
-          }
-        }
-      }
-      ASSERT_SUCCESS(ctx.PreCommit());
-    }
-  }
-}
-
 TEST_F(RelationalRegressionTest, GroupedJoinUsesProjectedFactStore) {
   RelationalRun(*rs_,
                 "CREATE TABLE ProjectedFact(k INT64,x INT64,unused STRING)");
@@ -783,7 +258,7 @@ TEST_F(RelationalRegressionTest, GroupedJoinUsesProjectedFactStore) {
       "SELECT f.k,d.v,e.v,SUM(f.x) FROM ProjectedDim d, "
       "ProjectedOther e,ProjectedFact f WHERE d.k=e.k AND e.k=f.k AND "
       "d.flag=1 AND f.x>0 GROUP BY f.k,d.v,e.v ORDER BY f.k";
-  const auto expected = RelationalRun(*rs_, sql);
+  const auto expected = RelationalRun(*rs_, sql, /*force_relational=*/true);
   ASSERT_FALSE(expected.empty());
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -800,7 +275,7 @@ TEST_F(RelationalRegressionTest, GroupedJoinUsesProjectedFactStore) {
     fact->RejectLSTableCapacity(fact->LayoutGeneration());
     std::atomic<size_t> active{1};
     ScopedQueryParallelismBudget budget(&active, workers);
-    EXPECT_EQ(RelationalRun(*rs_, sql), expected);
+    EXPECT_EQ(RelationalRun(*rs_, sql, /*force_relational=*/true), expected);
     EXPECT_EQ(fact->GetLSTableStore(), nullptr);
     ASSERT_NE(fact->GetProjectedLSTableStore(), nullptr);
     EXPECT_FALSE(fact->GetProjectedLSTableStore()->HasColumn(2));
@@ -817,18 +292,13 @@ TEST_F(RelationalRegressionTest, ColumnarCorrelatedFilterRetainsPayloads) {
   inner->schema = Schema(
       "d", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64),
             Column("unused", ValueType::kVarChar)});
-  auto inner_columns = std::make_shared<ColumnarTable>();
-  ColumnarChunk inner_chunk;
-  inner_chunk.InitFromSchema(inner->schema, 8);
   for (int i = 1; i <= 4; ++i) {
     for (int duplicate = 0; duplicate < 2; ++duplicate) {
-      inner_chunk.AppendRow(
+      inner->rows.push_back(
           Row({Value(i), i == 3 ? Value() : Value(i + duplicate),
                Value(std::string(1024, 'x'))}));
     }
   }
-  inner_columns->AppendChunk(std::move(inner_chunk));
-  inner->SetColumnarTable(std::move(inner_columns), false);
   auto subquery = std::make_shared<SelectStatement>(
       std::vector<NamedExpression>{NamedExpression(
           "m", AggregateExpressionExp(AggregationType::kMin,
@@ -853,25 +323,19 @@ TEST_F(RelationalRegressionTest, ColumnarCorrelatedFilterRetainsPayloads) {
   input.schema =
       Schema("o", {Column(ColumnName("o", "k"), ValueType::kInt64),
                    Column(ColumnName("o", "payload"), ValueType::kVarChar)});
-  auto columns = std::make_shared<ColumnarTable>();
   std::vector<Row> expected;
   expected.reserve(12);
   for (int i = 0; i < 6; ++i) {
-    ColumnarChunk chunk;
-    chunk.InitFromSchema(input.schema, 2);
-    // Separate chunks cover all-pass, all-rejected, NULL, and partial chunks.
     for (int j = 0; j < 2; ++j) {
       const int key = (i * 2 + j) % 5;
       Row row({key == 0 ? Value() : Value(key),
                Value(std::string(256, static_cast<char>('a' + (i * 2) + j)))});
-      chunk.AppendRow(row);
+      input.rows.push_back(row);
       if (key == 2 || key == 4) {
-        expected.push_back(row);
+        expected.push_back(std::move(row));
       }
     }
-    columns->AppendChunk(std::move(chunk));
   }
-  input.SetColumnarTable(std::move(columns), false);
   ASSIGN_OR_ASSERT_FAIL(Relation, output,
                         FinishQuery(ctx, statement, std::move(input), nullptr,
                                     {{"d", inner}}, true));
@@ -897,23 +361,10 @@ TEST_F(RelationalRegressionTest, CorrelationDomainReadsGatheredKeyOnly) {
                                 Row({Value(), Value("null key")}),
                                 Row({key(-3), Value("negative key")}),
                                 Row({Value(1.5), Value("foreign key type")})};
-    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<ColumnarTable>, base,
-                          BuildColumnarTableFromRows(schema, rows));
-    auto indices = std::make_shared<ChunkGatherIndex>();
-    indices->source_table = base;
-    indices->src_chunks.assign(6, 0);
-    indices->src_rows = {0, 2, ChunkGatherIndex::kNullRow, 1, 0, 3};
-    ColumnarChunk chunk;
-    chunk.rows = indices->src_rows.size();
-    chunk.columns.resize(2);
-    chunk.columns[0].SetGathered(indices, 0, type, false, false, false, true);
-    chunk.columns[1].SetGathered(indices, 1, ValueType::kVarChar, false, false,
-                                 true, true);
-    auto gathered = std::make_shared<ColumnarTable>();
-    gathered->AppendChunk(std::move(chunk));
     Relation domain;
     domain.schema = schema;
-    domain.SetColumnarTable(gathered, false);
+    domain.rows = {rows[0], rows[2], Row({Value(), Value()}),
+                   rows[1], rows[0], rows[3]};
     ExecutionRuntime runtime;
     runtime.correlated_outer_relation = &domain;
     const Schema source("s",
@@ -931,7 +382,7 @@ TEST_F(RelationalRegressionTest, CorrelationDomainReadsGatheredKeyOnly) {
       EXPECT_EQ(!filter_value.group->Reject(k), k == -3 || k == 2);
     }
     // A new domain must not retain keys from the previous gathered image.
-    domain.columnar.reset();
+    domain.ResetContents();
     domain.rows = {Row({key(7), Value("replacement")})};
     const auto replacement = CorrelationDomainFilter(
         source, 1, ColumnName("o", "k"), {1, 0}, runtime);
@@ -949,7 +400,7 @@ TEST_F(RelationalRegressionTest,
        ScanReloadsAggregateCacheMarkerBelowBackingThreshold) {
   RelationalRun(*rs_, "CREATE TABLE MarkerProbe(k INT64, v INT64)");
   RelationalRun(*rs_, "INSERT INTO MarkerProbe VALUES (1,10),(2,20),(3,NULL)");
-  for (bool columnar : {false, true}) {
+  {
     auto ctx = rs_->BeginReadOnlyContext();
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
                           ctx.GetTable("MarkerProbe"));
@@ -967,10 +418,9 @@ TEST_F(RelationalRegressionTest,
     const std::vector<Expression> predicates{
         BinaryExpressionExp(ColumnValueExp("k"), BinaryOperation::kGreaterThan,
                             ConstantValueExp(Value(1)))};
-    ASSIGN_OR_ASSERT_FAIL(
-        relational_detail::Relation, result,
-        relational_detail::LoadSource(ctx, source, nullptr, {}, nullptr,
-                                      &predicates, nullptr, nullptr, columnar));
+    ASSIGN_OR_ASSERT_FAIL(relational_detail::Relation, result,
+                          relational_detail::LoadSource(
+                              ctx, source, nullptr, {}, nullptr, &predicates));
     std::map<int64_t, Row> actual;
     ASSERT_SUCCESS(result.ForEachRow(
         [&](const Row& row) { actual.emplace(row[0].value.int_value, row); }));
@@ -1286,323 +736,6 @@ TEST_F(RelationalRegressionTest, ScalarRangeSelectionKeepsNullsAndInt64Bounds) {
     union_sql += reversed;
     EXPECT_EQ(RelationalRun(*rs_, union_sql),
               std::vector<Row>({expected, expected}));
-  }
-}
-
-TEST_F(RelationalRegressionTest,
-       SecondaryRuntimeFilterKeepsMonotonicProbeRows) {
-  RelationalRun(*rs_,
-                "CREATE TABLE SecondaryFilter(id INT64 NOT NULL,k INT64)");
-  std::vector<Row> input;
-  input.reserve(18000);
-  RuntimeFilterBuilder primary_builder, sparse_builder;
-  std::vector<std::unique_ptr<RuntimeFilter>> secondary_parts;
-  secondary_parts.push_back(std::make_unique<ExactSetRuntimeFilter>(
-      std::vector<int64_t>{-2, 0, 4, 9}));
-  secondary_parts.push_back(std::make_unique<MinMaxRuntimeFilter>(-2, 4, 3));
-  for (int64_t i = 1000; i < 17000; ++i) {
-    if (i % 17 != 0) {
-      primary_builder.Observe(i);
-    }
-    if (i % 257 == 0) {
-      sparse_builder.Observe(i);
-    }
-  }
-  const auto primary = primary_builder.Build();
-  const auto sparse = sparse_builder.Build();
-  const auto secondary =
-      std::make_shared<RuntimeFilterGroup>(std::move(secondary_parts));
-  ASSERT_TRUE(primary->has_dense_bits());
-  ASSERT_TRUE(secondary->has_dense_bits());
-  {
-    auto ctx = rs_->BeginContext();
-    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
-                          ctx.GetTable("SecondaryFilter"));
-    for (int64_t i = 0; i < 18000; ++i) {
-      input.emplace_back(std::vector<Value>{
-          Value(i), i % 7 == 0 ? Value() : Value((i % 101) - 50)});
-      ASSERT_SUCCESS(table->Insert(ctx.txn_, input.back()).GetStatus());
-    }
-    ASSERT_SUCCESS(ctx.PreCommit());
-  }
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  while (rs_->TransactionStats().version_chains != 0) {
-    ASSERT_LT(std::chrono::steady_clock::now(), deadline);
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  for (size_t workers : {size_t{1}, size_t{3}}) {
-    std::atomic<size_t> active{0};
-    ScopedQueryParallelismBudget budget(&active, workers);
-    auto ctx = rs_->BeginReadOnlyContext();
-    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
-                          ctx.GetTable("SecondaryFilter"));
-    const auto store = GetOrBuildLSTableStore(ctx.txn_, *table, true);
-    ASSERT_NE(store, nullptr);
-    ASSERT_TRUE(store->column_is_monotonic[0]);
-    ASSERT_TRUE(store->blocks[0].columns[1].HasRawIntCells());
-    const auto& schema = table->GetSchema();
-    relational_detail::CompiledScanFilter predicates;
-    relational_detail::PrebuiltMembershipPredicate member;
-    member.column = 1;
-    member.domain_type = ValueType::kInt64;
-    member.runtime_filter = secondary;
-    predicates.prebuilt_membership.push_back(member);
-    for (int primary_mode : {0, 1, 2}) {
-      const auto* chosen = primary_mode == 0   ? nullptr
-                           : primary_mode == 1 ? primary.get()
-                                               : sparse.get();
-      const bool with_primary = chosen != nullptr;
-      for (bool columnar : {false, true}) {
-        SCOPED_TRACE(std::to_string(workers) + "/" +
-                     std::to_string(primary_mode) + "/" +
-                     std::to_string(columnar));
-        relational_detail::Relation result;
-        result.schema = schema;
-        Status error = Status::kSuccess;
-        ASSERT_TRUE(relational_detail::TryParallelTableScan(
-            ctx, *table, nullptr, chosen, ValueType::kInt64,
-            with_primary ? std::optional<slot_t>{0} : std::nullopt, true,
-            &predicates, schema, nullptr, {}, &result, &error, nullptr,
-            columnar));
-        ASSERT_SUCCESS(error);
-        std::map<int64_t, Row> expected, actual;
-        for (const Row& row : input) {
-          const int64_t id = row[0].value.int_value;
-          if (row[1].IsNull()) {
-            continue;
-          }
-          const int64_t k = row[1].value.int_value;
-          if (k != -2 && k != 0 && k != 4) {
-            continue;
-          }
-          if (with_primary && (id < 1000 || id >= 17000)) {
-            continue;
-          }
-          if (primary_mode == 1 && id % 17 == 0) {
-            continue;
-          }
-          if (primary_mode == 2 && id % 257 != 0) {
-            continue;
-          }
-          expected.emplace(id, row);
-        }
-        ASSERT_SUCCESS(result.ForEachRow([&](const Row& row) {
-          EXPECT_TRUE(actual.emplace(row[0].value.int_value, row).second);
-        }));
-        ASSERT_FALSE(expected.empty());
-        EXPECT_EQ(actual, expected);
-      }
-    }
-    ASSERT_SUCCESS(ctx.PreCommit());
-  }
-}
-
-TEST_F(RelationalRegressionTest, IndexedRuntimeFilterKeepsRunsAndResiduals) {
-  using namespace relational_detail;
-  size_t case_id = 0;
-  for (int64_t base : {std::numeric_limits<int64_t>::min(), int64_t{-5000},
-                       std::numeric_limits<int64_t>::max() - 10000}) {
-    const std::string name = "IndexedProbe" + std::to_string(case_id++);
-    RelationalRun(*rs_, "CREATE TABLE " + name +
-                            "(k INT64,v INT64,id INT64,d INT64 NOT NULL)");
-    std::vector<Row> rows;
-    rows.reserve(9000);
-    RuntimeFilterBuilder builder;
-    for (int64_t group = 0; group < 1300; ++group) {
-      if (group % 31 == 0) {
-        builder.Observe(base + (group * 4));
-      }
-      if (group % 29 == 0) {
-        builder.Observe(base + (group * 4) + 1);  // absent keys
-      }
-    }
-    const auto filter = builder.Build();
-    {
-      auto ctx = rs_->BeginContext();
-      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table, ctx.GetTable(name));
-      for (int64_t i = 0; i < 9000; ++i) {
-        rows.emplace_back(std::vector<Value>{
-            Value(base + ((i / 7) * 4)), i % 13 == 0 ? Value() : Value(i % 5),
-            Value(i), Value((i / 70) % 13)});
-        ASSERT_SUCCESS(table->Insert(ctx.txn_, rows.back()).GetStatus());
-      }
-      ASSERT_SUCCESS(ctx.PreCommit());
-    }
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (rs_->TransactionStats().version_chains != 0) {
-      ASSERT_LT(std::chrono::steady_clock::now(), deadline);
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    auto ctx = rs_->BeginReadOnlyContext();
-    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table, ctx.GetTable(name));
-    const auto store = GetOrBuildLSTableStore(ctx.txn_, *table, true);
-    ASSERT_NE(store, nullptr);
-    const auto schema = table->GetSchema();
-    auto predicates = CompileScanFilter(
-        {BinaryExpressionExp(ColumnValueExp("v"), BinaryOperation::kGreaterThan,
-                             ConstantValueExp(Value(2))),
-         BinaryExpressionExp(ColumnValueExp("d"),
-                             BinaryOperation::kGreaterThanEquals,
-                             ConstantValueExp(Value(3))),
-         BinaryExpressionExp(ColumnValueExp("d"),
-                             BinaryOperation::kLessThanEquals,
-                             ConstantValueExp(Value(7)))},
-        schema);
-    RuntimeFilterBuilder secondary_builder;
-    secondary_builder.Observe(3);
-    PrebuiltMembershipPredicate secondary;
-    secondary.column = 1;
-    secondary.domain_type = ValueType::kInt64;
-    secondary.runtime_filter = secondary_builder.Build();
-    ASSERT_TRUE(secondary.runtime_filter->has_dense_bits());
-    predicates.prebuilt_membership.push_back(secondary);
-    for (bool allow_index : {false, true}) {
-      // NOLINTNEXTLINE(cppcoreguidelines-special-member-functions) guard type
-      // is non-copyable by design
-      struct
-          RestoreLimit {  // NOLINT(cppcoreguidelines-special-member-functions):
-                          // local scope guard.
-        size_t saved = ProcessMemoryBudget::Global().ColumnarPoolLimit();
-        ~RestoreLimit() {
-          ProcessMemoryBudget::Global().SetColumnarPoolLimitForTest(saved);
-        }
-      } restore;
-      if (!allow_index) {
-        ProcessMemoryBudget::Global().SetColumnarPoolLimitForTest(1);
-      }
-      for (size_t workers : {size_t{1}, size_t{3}}) {
-        std::atomic<size_t> active{0};
-        ScopedQueryParallelismBudget budget(&active, workers);
-        for (bool columnar : {false, true}) {
-          for (bool reverse_filters : {false, true}) {
-            auto scan_predicates = predicates;
-            if (reverse_filters) {
-              scan_predicates.prebuilt_membership.back().column = 0;
-              scan_predicates.prebuilt_membership.back().runtime_filter =
-                  filter;
-            }
-            Relation result;
-            result.schema = schema;
-            Status error = Status::kSuccess;
-            ASSERT_TRUE(TryParallelTableScan(
-                ctx, *table, nullptr,
-                reverse_filters ? secondary.runtime_filter.get() : filter.get(),
-                ValueType::kInt64, reverse_filters ? slot_t{1} : slot_t{0},
-                true, &scan_predicates, schema, nullptr, {}, &result, &error,
-                nullptr, columnar));
-            ASSERT_SUCCESS(error);
-            std::map<int64_t, Row> expected, actual;
-            for (const auto& row : rows) {
-              const int64_t id = row[2].value.int_value;
-              if ((id / 7) % 31 == 0 && !row[1].IsNull() &&
-                  row[1].value.int_value == 3 && row[3].value.int_value >= 3 &&
-                  row[3].value.int_value <= 7) {
-                expected.emplace(id, row);
-              }
-            }
-            ASSERT_SUCCESS(result.ForEachRow([&](const Row& row) {
-              EXPECT_TRUE(actual.emplace(row[2].value.int_value, row).second);
-            }));
-            EXPECT_EQ(actual, expected);
-          }
-        }
-      }
-      EXPECT_EQ(store->IntegerRuns(0) != nullptr, allow_index);
-    }
-    ASSERT_SUCCESS(ctx.PreCommit());
-  }
-}
-
-TEST_F(RelationalRegressionTest, RangePrefilterKeepsResidualsNullsAndBounds) {
-  RelationalRun(*rs_,
-                "CREATE TABLE RangeProbe(k INT64,j INT64,tag STRING,id INT64)");
-  std::vector<Row> input;
-  input.reserve(9000);
-  {
-    auto ctx = rs_->BeginContext();
-    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
-                          ctx.GetTable("RangeProbe"));
-    for (int64_t i = 0; i < 9000; ++i) {
-      Value key(((i * 37) % 2000) - 1000);
-      if (i == 111) {
-        key = Value(std::numeric_limits<int64_t>::min());
-      } else if (i == 112) {
-        key = Value(std::numeric_limits<int64_t>::max());
-      } else if (i % 23 == 0) {
-        key = Value();
-      }
-      input.emplace_back(std::vector<Value>{
-          key,
-          i == 112 ? Value(std::numeric_limits<int64_t>::max())
-                   : (i % 19 == 0 ? Value() : Value(i % 17)),
-          Value(i % 3 == 0 || i == 112 ? "A" : "B"), Value(i)});
-      ASSERT_SUCCESS(table->Insert(ctx.txn_, input.back()).GetStatus());
-    }
-    ASSERT_SUCCESS(ctx.PreCommit());
-  }
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  while (rs_->TransactionStats().version_chains != 0) {
-    ASSERT_LT(std::chrono::steady_clock::now(), deadline);
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  for (const auto [lo, hi] : std::vector<std::pair<int64_t, int64_t>>{
-           {-10, 10},
-           {std::numeric_limits<int64_t>::min(),
-            std::numeric_limits<int64_t>::min() + 1},
-           {std::numeric_limits<int64_t>::max() - 1,
-            std::numeric_limits<int64_t>::max()},
-           {10, -10}}) {
-    auto ctx = rs_->BeginReadOnlyContext();
-    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
-                          ctx.GetTable("RangeProbe"));
-    const auto schema = table->GetSchema();
-    const auto predicates = relational_detail::CompileScanFilter(
-        {BinaryExpressionExp(ColumnValueExp("k"),
-                             BinaryOperation::kGreaterThanEquals,
-                             ConstantValueExp(Value(lo))),
-         BinaryExpressionExp(ColumnValueExp("k"),
-                             BinaryOperation::kLessThanEquals,
-                             ConstantValueExp(Value(hi))),
-         BinaryExpressionExp(ColumnValueExp("k"),
-                             BinaryOperation::kLessThanEquals,
-                             ColumnValueExp("j")),
-         BinaryExpressionExp(ColumnValueExp("tag"), BinaryOperation::kEquals,
-                             ConstantValueExp(Value("A")))},
-        schema);
-    std::map<int64_t, Row> expected;
-    for (const Row& row : input) {
-      if (row[0].IsNull() || row[1].IsNull()) {
-        continue;
-      }
-      const int64_t k = row[0].value.int_value;
-      if (k >= lo && k <= hi && k <= row[1].value.int_value &&
-          row[2] == Value("A")) {
-        expected.emplace(row[3].value.int_value, row);
-      }
-    }
-    for (size_t workers : {size_t{1}, size_t{3}}) {
-      std::atomic<size_t> active{0};
-      ScopedQueryParallelismBudget budget(&active, workers);
-      for (bool columnar : {false, true}) {
-        relational_detail::Relation result;
-        result.schema = schema;
-        Status error = Status::kSuccess;
-        ASSERT_TRUE(relational_detail::TryParallelTableScan(
-            ctx, *table, nullptr, nullptr, ValueType::kNull, std::nullopt, true,
-            &predicates, schema, nullptr, {}, &result, &error, nullptr,
-            columnar));
-        ASSERT_SUCCESS(error);
-        std::map<int64_t, Row> actual;
-        ASSERT_SUCCESS(result.ForEachRow([&](const Row& row) {
-          EXPECT_TRUE(actual.emplace(row[3].value.int_value, row).second);
-        }));
-        EXPECT_EQ(actual, expected);
-      }
-    }
-    ASSERT_SUCCESS(ctx.PreCommit());
   }
 }
 

@@ -9,8 +9,8 @@
 #include <vector>
 
 #include "common/status_or.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "executor/executor_base.hpp"
-#include "executor/query_memory.hpp"
 #include "expression/expression.hpp"
 #include "page/row_position.hpp"
 #include "type/row.hpp"

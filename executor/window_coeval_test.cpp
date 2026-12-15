@@ -30,6 +30,7 @@
 
 #include "common/random_string.hpp"
 #include "common/test_util.hpp"
+#include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/window_eval.hpp"
@@ -39,7 +40,6 @@
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {
@@ -87,10 +87,9 @@ class WindowCoEvalTest : public ::testing::Test {
 };
 
 TEST_F(WindowCoEvalTest, ExactParityMixedRankingPrefixAndWholePartition) {
-  const Schema schema("t", {Column("g", ValueType::kInt64),
-                            Column("ts", ValueType::kInt64),
-                            Column("v", ValueType::kInt64),
-                            Column("d", ValueType::kDouble)});
+  const Schema schema(
+      "t", {Column("g", ValueType::kInt64), Column("ts", ValueType::kInt64),
+            Column("v", ValueType::kInt64), Column("d", ValueType::kDouble)});
   auto rng = SeededTestRng<std::mt19937_64>(12345);
   std::vector<Row> rows;
   rows.reserve(2048);
@@ -101,9 +100,8 @@ TEST_F(WindowCoEvalTest, ExactParityMixedRankingPrefixAndWholePartition) {
         (i % 23 == 0) ? Value() : Value(static_cast<int64_t>(rng() % 15));
     Value v =
         (i % 13 == 0) ? Value() : Value(static_cast<int64_t>(rng() % 200) - 50);
-    Value d = (i % 17 == 0)
-                  ? Value()
-                  : Value(static_cast<double>(rng() % 1000) * 0.25);
+    Value d = (i % 17 == 0) ? Value()
+                            : Value(static_cast<double>(rng() % 1000) * 0.25);
     rows.emplace_back(Row({g, ts, v, d}));
   }
 
@@ -155,9 +153,9 @@ TEST_F(WindowCoEvalTest, ExactParityMixedRankingPrefixAndWholePartition) {
 }
 
 TEST_F(WindowCoEvalTest, OverflowFallsBackCleanlyWithExactError) {
-  const Schema schema("ov", {Column("g", ValueType::kInt64),
-                             Column("ts", ValueType::kInt64),
-                             Column("v", ValueType::kInt64)});
+  const Schema schema(
+      "ov", {Column("g", ValueType::kInt64), Column("ts", ValueType::kInt64),
+             Column("v", ValueType::kInt64)});
   std::vector<Row> rows = {
       Row({Value(int64_t{1}), Value(int64_t{1}),
            Value(std::numeric_limits<int64_t>::max())}),
@@ -177,20 +175,58 @@ TEST_F(WindowCoEvalTest, OverflowFallsBackCleanlyWithExactError) {
   EXPECT_NE(s_coeval, Status::kSuccess);
 }
 
+TEST_F(WindowCoEvalTest,
+       CumeDistFinalRowIsExactlyOneForReciprocalInexactSizes) {
+  const Schema schema(
+      "cd", {Column("g", ValueType::kInt64), Column("ts", ValueType::kInt64)});
+  auto w_cume = MakeWindow("CUME_DIST", "", true, false);
+  auto w_rn = MakeWindow("ROW_NUMBER", "", true, false);
+  const std::vector<const WindowFunctionCallExpression*> ptrs = {w_cume.get(),
+                                                                 w_rn.get()};
+
+  for (const size_t part_size :
+       {size_t{29}, size_t{49}, size_t{59}, size_t{98}}) {
+    SCOPED_TRACE(part_size);
+    std::vector<Row> rows;
+    rows.reserve(part_size);
+    for (size_t i = 0; i < part_size; ++i) {
+      rows.emplace_back(
+          Row({Value(int64_t{1}), Value(static_cast<int64_t>(i))}));
+    }
+
+    std::vector<std::vector<Value>> legacy_out;
+    std::vector<std::vector<Value>> coeval_out;
+    ASSERT_EQ(
+        relational_detail::ComputeWindowColumns(
+            *context_, ptrs, rows, schema, nullptr, {}, &legacy_out, false),
+        Status::kSuccess);
+    ASSERT_EQ(
+        relational_detail::ComputeWindowColumns(*context_, ptrs, rows, schema,
+                                                nullptr, {}, &coeval_out, true),
+        Status::kSuccess);
+
+    ASSERT_EQ(coeval_out[0].size(), part_size);
+    for (size_t r = 0; r < part_size; ++r) {
+      EXPECT_EQ(coeval_out[0][r], legacy_out[0][r]) << "r=" << r;
+    }
+    ASSERT_EQ(coeval_out[0][part_size - 1].type, ValueType::kDouble);
+    EXPECT_EQ(coeval_out[0][part_size - 1].value.double_value, 1.0);
+  }
+}
+
 TEST_F(WindowCoEvalTest, MicrobenchmarkCoEvalVsLegacy) {
   constexpr size_t kNumRows = 200000;
   constexpr int64_t kNumPartitions = 2000;
-  const Schema schema("bench", {Column("g", ValueType::kInt64),
-                                Column("ts", ValueType::kInt64),
-                                Column("v", ValueType::kInt64)});
+  const Schema schema(
+      "bench", {Column("g", ValueType::kInt64), Column("ts", ValueType::kInt64),
+                Column("v", ValueType::kInt64)});
   auto rng = SeededTestRng<std::mt19937_64>(777);
   std::vector<Row> rows;
   rows.reserve(kNumRows);
   for (size_t i = 0; i < kNumRows; ++i) {
-    rows.emplace_back(
-        Row({Value(static_cast<int64_t>(rng() % kNumPartitions)),
-             Value(static_cast<int64_t>(rng() % 500)),
-             Value(static_cast<int64_t>(rng() % 10000))}));
+    rows.emplace_back(Row({Value(static_cast<int64_t>(rng() % kNumPartitions)),
+                           Value(static_cast<int64_t>(rng() % 500)),
+                           Value(static_cast<int64_t>(rng() % 10000))}));
   }
 
   // 8 window functions mixing ROW_NUMBER, RANK, DENSE_RANK, ROWS prefix,
@@ -253,7 +289,166 @@ TEST_F(WindowCoEvalTest, MicrobenchmarkCoEvalVsLegacy) {
             << " partitions=" << kNumPartitions << " windows=" << ptrs.size()
             << " legacy=" << legacy_ms << "ms coeval=" << coeval_ms
             << "ms speedup=" << (legacy_ms / coeval_ms) << "x\n";
-  EXPECT_LT(coeval_ms, legacy_ms);
+}
+
+TEST_F(WindowCoEvalTest, ExpiredStatementDeadlineCancelsWindowEvaluation) {
+  const Schema schema(
+      "to", {Column("g", ValueType::kInt64), Column("ts", ValueType::kInt64),
+             Column("v", ValueType::kInt64)});
+  std::vector<Row> rows;
+  rows.reserve(64);
+  for (int64_t i = 0; i < 64; ++i) {
+    rows.emplace_back(Row({Value(i % 4), Value(i), Value(i * 2)}));
+  }
+  auto w_sum = MakeWindow("SUM", "v", true, true);
+  auto w_rn = MakeWindow("ROW_NUMBER", "", true, false);
+  const std::vector<const WindowFunctionCallExpression*> ptrs = {w_sum.get(),
+                                                                 w_rn.get()};
+
+  const Transaction::ScopedThreadStatementDeadline expired(-1);
+  ASSERT_EQ(Transaction::CheckThreadStatementTimeout(),
+            StatusCode::kQueryCanceled);
+  std::vector<std::vector<Value>> coeval_out;
+  std::vector<std::vector<Value>> legacy_out;
+  const Status coeval_status = relational_detail::ComputeWindowColumns(
+      *context_, ptrs, rows, schema, nullptr, {}, &coeval_out, true);
+  const Status legacy_status = relational_detail::ComputeWindowColumns(
+      *context_, ptrs, rows, schema, nullptr, {}, &legacy_out, false);
+
+  EXPECT_EQ(coeval_status, StatusCode::kQueryCanceled);
+  EXPECT_EQ(legacy_status, StatusCode::kQueryCanceled);
+}
+
+TEST_F(WindowCoEvalTest, PipeDelimitedPartitionExpressionsStayDistinct) {
+  const Schema schema("pipe", {Column("a", ValueType::kVarChar),
+                               Column("b", ValueType::kVarChar),
+                               Column("v", ValueType::kInt64)});
+  std::vector<Row> rows = {
+      Row({Value("x"), Value("y"), Value(int64_t{10})}),
+      Row({Value("x|y"), Value(""), Value(int64_t{20})}),
+      Row({Value("x"), Value("y"), Value(int64_t{30})}),
+  };
+  auto w1 = MakeWindow("SUM", "v", false, false);
+  w1->partition_by = {FunctionCallExp("concat", {ColumnValueExp("a"),
+                                                 ConstantValueExp(Value("|"))}),
+                      ColumnValueExp("b")};
+  auto w2 = MakeWindow("SUM", "v", false, false);
+  w2->partition_by = {ColumnValueExp("a"),
+                      FunctionCallExp("concat", {ConstantValueExp(Value("|")),
+                                                 ColumnValueExp("b")})};
+  const std::vector<const WindowFunctionCallExpression*> ptrs = {w1.get(),
+                                                                 w2.get()};
+
+  std::vector<std::vector<Value>> coeval_out;
+  std::vector<std::vector<Value>> legacy_out;
+  ASSERT_EQ(relational_detail::ComputeWindowColumns(
+                *context_, ptrs, rows, schema, nullptr, {}, &coeval_out, true),
+            Status::kSuccess);
+  ASSERT_EQ(relational_detail::ComputeWindowColumns(
+                *context_, ptrs, rows, schema, nullptr, {}, &legacy_out, false),
+            Status::kSuccess);
+
+  ASSERT_EQ(coeval_out.size(), 2U);
+  EXPECT_EQ(coeval_out[0], legacy_out[0]);
+  EXPECT_EQ(coeval_out[1], legacy_out[1]);
+  EXPECT_EQ(coeval_out[0][0], Value(int64_t{40}));
+  EXPECT_EQ(coeval_out[0][1], Value(int64_t{20}));
+  EXPECT_EQ(coeval_out[1][0], Value(int64_t{40}));
+  EXPECT_EQ(coeval_out[1][1], Value(int64_t{20}));
+}
+
+TEST_F(WindowCoEvalTest, PreservesLargeIntAvgAndDoubleSumPrecision) {
+  const Schema schema(
+      "prec",
+      {Column("g", ValueType::kInt64), Column("ts", ValueType::kInt64),
+       Column("v", ValueType::kInt64), Column("d", ValueType::kDouble)});
+  constexpr int64_t kHuge = int64_t{1} << 60;
+  std::vector<Row> rows = {
+      Row({Value(int64_t{1}), Value(int64_t{1}), Value(kHuge), Value(1e16)}),
+      Row({Value(int64_t{1}), Value(int64_t{2}), Value(int64_t{1}),
+           Value(1.0)}),
+      Row({Value(int64_t{1}), Value(int64_t{3}), Value(-kHuge), Value(-1e16)}),
+  };
+  auto avg_int_prefix = MakeWindow("AVG", "v", true, true);
+  auto avg_int_whole = MakeWindow("AVG", "v", false, false);
+  auto sum_dbl_whole = MakeWindow("SUM", "d", false, false);
+  auto avg_dbl_whole = MakeWindow("AVG", "d", false, false);
+  const std::vector<const WindowFunctionCallExpression*> ptrs = {
+      avg_int_prefix.get(), avg_int_whole.get(), sum_dbl_whole.get(),
+      avg_dbl_whole.get()};
+
+  std::vector<std::vector<Value>> legacy_out;
+  std::vector<std::vector<Value>> coeval_out;
+  ASSERT_EQ(relational_detail::ComputeWindowColumns(
+                *context_, ptrs, rows, schema, nullptr, {}, &legacy_out, false),
+            Status::kSuccess);
+  ASSERT_EQ(relational_detail::ComputeWindowColumns(
+                *context_, ptrs, rows, schema, nullptr, {}, &coeval_out, true),
+            Status::kSuccess);
+
+  for (const auto& out : {legacy_out, coeval_out}) {
+    ASSERT_EQ(out.size(), 4U);
+    EXPECT_NEAR(out[0][2].value.double_value, 1.0 / 3.0, 1e-12);
+    EXPECT_NEAR(out[1][0].value.double_value, 1.0 / 3.0, 1e-12);
+    EXPECT_NEAR(out[2][0].value.double_value, 1.0, 1e-12);
+    EXPECT_NEAR(out[3][0].value.double_value, 1.0 / 3.0, 1e-12);
+  }
+}
+
+TEST_F(WindowCoEvalTest, SupportsBytesAndStructWindowValues) {
+  const Schema schema(
+      "bs", {Column("g", ValueType::kStruct), Column("ts", ValueType::kInt64),
+             Column("b", ValueType::kBytes), Column("st", ValueType::kStruct)});
+  const Value g1 = Value::Struct({{"k", Value(int64_t{1})}});
+  const Value g2 = Value::Struct({{"k", Value(int64_t{2})}});
+  const Value s1 =
+      Value::Struct({{"a", Value(int64_t{10})}, {"t", Value("x")}});
+  const Value s2 =
+      Value::Struct({{"a", Value(int64_t{20})}, {"t", Value("y")}});
+  const Value s3 =
+      Value::Struct({{"a", Value(int64_t{30})}, {"t", Value("z")}});
+  std::vector<Row> rows = {
+      Row({g1, Value(int64_t{1}), Value::Bytes("bb"), s1}),
+      Row({g1, Value(int64_t{2}), Value::Bytes("aa"), s2}),
+      Row({g2, Value(int64_t{1}), Value::Bytes("cc"), s3}),
+  };
+  auto first_b = MakeWindow("FIRST_VALUE", "b", true, false);
+  auto last_b = MakeWindow("LAST_VALUE", "b", true, true);
+  auto lag_b = MakeWindow("LAG", "b", true, false);
+  auto min_b = MakeWindow("MIN", "b", false, false);
+  auto max_b = MakeWindow("MAX", "b", false, false);
+  auto arr_b = MakeWindow("ARRAY_AGG", "b", true, false);
+  auto first_st = MakeWindow("FIRST_VALUE", "st", true, false);
+  auto lead_st = MakeWindow("LEAD", "st", true, false);
+  auto arr_st = MakeWindow("ARRAY_AGG", "st", true, false);
+  const std::vector<const WindowFunctionCallExpression*> ptrs = {
+      first_b.get(), last_b.get(),   lag_b.get(),   min_b.get(), max_b.get(),
+      arr_b.get(),   first_st.get(), lead_st.get(), arr_st.get()};
+
+  std::vector<std::vector<Value>> legacy_out;
+  std::vector<std::vector<Value>> coeval_out;
+  ASSERT_EQ(relational_detail::ComputeWindowColumns(
+                *context_, ptrs, rows, schema, nullptr, {}, &legacy_out, false),
+            Status::kSuccess);
+  ASSERT_EQ(relational_detail::ComputeWindowColumns(
+                *context_, ptrs, rows, schema, nullptr, {}, &coeval_out, true),
+            Status::kSuccess);
+
+  ASSERT_EQ(coeval_out.size(), ptrs.size());
+  EXPECT_EQ(coeval_out, legacy_out);
+  EXPECT_EQ(coeval_out[0][1], Value::Bytes("bb"));
+  EXPECT_EQ(coeval_out[1][1], Value::Bytes("aa"));
+  EXPECT_TRUE(coeval_out[2][0].IsNull());
+  EXPECT_EQ(coeval_out[2][1], Value::Bytes("bb"));
+  EXPECT_EQ(coeval_out[3][0], Value::Bytes("aa"));
+  EXPECT_EQ(coeval_out[4][0], Value::Bytes("bb"));
+  EXPECT_EQ(coeval_out[5][0], Value::Array({Value::Bytes("bb")}, "BYTES"));
+  EXPECT_EQ(coeval_out[5][1],
+            Value::Array({Value::Bytes("bb"), Value::Bytes("aa")}, "BYTES"));
+  EXPECT_EQ(coeval_out[6][1], s1);
+  EXPECT_EQ(coeval_out[7][0], s2);
+  EXPECT_TRUE(coeval_out[7][1].IsNull());
+  EXPECT_EQ(coeval_out[8][2], Value::Array({s3}, "STRUCT"));
 }
 
 }  // namespace

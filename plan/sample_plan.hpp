@@ -1,3 +1,4 @@
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #ifndef TINYLAMB_PLAN_SAMPLE_PLAN_HPP
 #define TINYLAMB_PLAN_SAMPLE_PLAN_HPP
 
@@ -24,6 +25,9 @@ class SamplePlan final : public PlanBase {
   SamplePlan& operator=(SamplePlan&&) = delete;
   ~SamplePlan() override = default;
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kSample;
+  }
   Executor EmitExecutor(TransactionContext& ctx) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override;
   bool InstallParameterSlots(const std::vector<Value>& parameters,
@@ -76,15 +80,14 @@ class SamplePlan final : public PlanBase {
            spec_.method != TableSampleMethod::kSystem &&
            child_->OrderIsMeasured();
   }
-  // Sampling only ever shrinks the child's row stream, so a zero-offset limit
-  // the child already enforces still bounds this node's output; a non-zero
-  // offset is applied before sampling and does not enforce an outer offset.
   [[nodiscard]] bool EnforcesLimit(size_t limit_count,
                                    size_t limit_offset) const override {
     return limit_offset == 0 && child_->EnforcesLimit(limit_count, 0);
   }
   void Dump(std::ostream& o, int indent) const override;
   [[nodiscard]] std::string ToString() const override;
+  [[nodiscard]] const Plan& Child() const { return child_; }
+  [[nodiscard]] const TableSampleSpec& Spec() const noexcept { return spec_; }
 
  private:
   static Schema BuildSchema(const Schema& child, const TableSampleSpec& spec);

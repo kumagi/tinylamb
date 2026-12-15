@@ -1,24 +1,11 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_TABLE_TLCS_FILE_HPP
 #define TINYLAMB_TABLE_TLCS_FILE_HPP
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -26,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -38,36 +26,21 @@
 #include "common/memory_budget.hpp"
 #include "common/platform/file_io.hpp"
 #include "common/status_or.hpp"
+#include "common/value_type.hpp"
 #include "table/lstable_bridge.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 
 struct TlcsImportSource;
-class GrafiteFilter;
 class RuntimeFilterGroup;
 class Table;
 class Transaction;
 struct IntegerPeekCompare;
 struct VarcharPeekCompare;
 
-// On-disk v3 TLCS column encoding tags (stable wire format — do not renumber).
-// Default writer reachability (with PaxNative enabled, the default):
-//   - Active default writer tags: kNarrowDict (1), kFor (2, all-NULL /
-//     fallback), and kPaxNativeNumeric (12). VARCHAR/BYTES compression
-//     prefers kTemporalText (5) or its kZstdVarChar (10) wrapper if smaller
-//     than raw. Other candidates include kVarCharFrontDict (6), kZstdVarChar,
-//     kPaxNativeVarChar (13), kVarCharPhraseTable (9, non-Zstd builds),
-//     and raw kVarChar (4).
-//   - Legacy / fallback numeric writer tags (emitted when
-//     TINYLAMB_DISABLE_PAX_NATIVE_ENCODING=1,
-//     TINYLAMB_DISABLE_TLCS_COMPRESSION=1, or PaxNative serialization fails):
-//     kRawDouble (3), kBitPackedFor (7), kXorDouble (8), kZstdNumeric (11).
-//   - kConstNull (0): legacy v3 reader-compatible tag and default ColumnMeta
-//     sentinel; the writer encodes all-NULL INT64/DATE blocks as kFor with
-//     for_width=0, while the v3 reader retains full kConstNull decoding.
+// On-disk v3 TLCS column encoding tags (stable wire format; do not renumber).
 enum class TlcsColumnEncoding : uint8_t {
   kConstNull = 0,
   kNarrowDict = 1,
@@ -90,25 +63,8 @@ enum class TlcsColumnEncoding : uint8_t {
   kZstdVarChar = 10,
   // Lean: Compression/Container.lean (CRC32C-verified Zstd numeric frame).
   kZstdNumeric = 11,
-  // LSTable-native 67-scheme adaptive PAX block (INT64/DATE/DOUBLE).
   kPaxNativeNumeric = 12,
-  // LSTable-native 67-scheme adaptive PAX block (VARCHAR).
   kPaxNativeVarChar = 13,
-  // ALP lossless floating-point compression on FastLanes 1024-value tiles
-  // (Afroozeh et al., SIGMOD 2024 / FastLanes PVLDB 2025).
-  kAlpDouble = 14,
-  // OnPair16 dictionary string compression with 16B SIMD decode and O(1)
-  // random access (arXiv 2025).
-  kOnPair16 = 15,
-  // FastLanes 16-lane interleaved bit-packed FOR (1024-value SIMD tiles,
-  // Afroozeh & Boncz, PVLDB 2025).
-  kFastLanesFor = 16,
-  // FastLanes two-vector bit-packed RLE (1024-value tiles with O(1) gather,
-  // Afroozeh & Boncz, PVLDB 2023/2025).
-  kFastLanesRle = 17,
-  // ADMS@VLDB'24 / FastLanes 16-lane transposed parallel delta encoding
-  // (1024-value SIMD tiles with O(1)-lane-bounded gather).
-  kFastLanesDelta = 18,
 };
 
 enum class TlcsDictKind : uint8_t {
@@ -118,29 +74,8 @@ enum class TlcsDictKind : uint8_t {
 };
 
 // Persistent columnar file reader/directory (`<db>.tlcs.<first_pid>`).
-// Keeps resident metadata and independently budgeted bounded caches in memory:
-// block zone maps, small (<=254 entry) dictionaries, directory groups
-// (`DirCacheLimitBytes()`), point-read decoded/encoded caches
-// (`PointReadCacheLimitBytes()`), varchar bounds cache, and per-column integer
-// frequency histograms. Memory-mapping uses three tiers governed by
-// `mmap_cap = min(EffectiveColumnarPoolMaxBytes() / 2,
-// env_limit.value_or(kDefaultResidentMmapLimitBytes))` where
-// `EffectiveColumnarPoolMaxBytes() = min(ColumnarPoolLimit(),
-// EffectivePoolMaxBytes(kColumnar))` and `env_limit` is parsed on each `Open`
-// from `TINYLAMB_TLCS_MMAP_LIMIT_BYTES`:
-//   1. Eager resident (`fsize <= min(mmap_cap, kEagerResidentFileBytes)`, 64
-//   MiB
-//      by default; `mmap_cap` when `TINYLAMB_TLCS_MMAP_LIMIT_BYTES` is set):
-//      maps the file and exposes a resident `LSTableStore`
-//      (`is_persistent_tlcs = true`).
-//   2. Mmap-only paged (`resident_cap < fsize <= map_only_cap`, where
-//      `map_only_cap = min(kEagerResidentFileBytes, max(mmap_cap,
-//      budget.Limit() / 2))` when no env override is set): maps the file
-//      read-only (`resident_mmap_`) while keeping `IsPaged() == true` and
-//      serving column reads through the paged caches.
-//   3. Pure paged (`fsize > map_only_cap` or `AlwaysSpill` enabled): uses
-//      projected `platform::Pread` calls with bounded LRU caches for directory
-//      groups and point lookups.
+// Keeps metadata + bounded caches in memory with three mmap tiers (eager
+// resident <=64 MiB default, mmap-only paged <=map_only_cap, or Pread paged).
 class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
  public:
   static constexpr uint64_t kDefaultResidentMmapLimitBytes = uint64_t{1}
@@ -232,6 +167,20 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
       return has_null && row < nulls.size() && nulls[row] != 0;
     }
 
+    // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
+    [[nodiscard]] bool HasRawIntCells() const noexcept { return true; }
+
+    [[nodiscard]] int64_t IntAt(size_t row) const noexcept {
+      return int_cells[row];
+    }
+
+    void MaterializeIntSlice(size_t r0, size_t count,
+                             int64_t* __restrict dst) const noexcept {
+      if (count > 0) {
+        std::memcpy(dst, int_cells.data() + r0, count * sizeof(int64_t));
+      }
+    }
+
     [[nodiscard]] std::string_view VarcharAt(size_t row) const noexcept {
       if (dict_encoded && dict != nullptr) {
         if (row >= dict_codes.size()) {
@@ -310,7 +259,7 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   }
   void BindLayoutGeneration(uint64_t generation) noexcept {
     layout_generation_.store(generation, std::memory_order_release);
-    std::scoped_lock lk(resident_mu_);
+    std::shared_lock lk(resident_mu_);
     if (resident_store_ != nullptr) {
       resident_store_->layout_generation.store(generation,
                                                std::memory_order_release);
@@ -346,29 +295,37 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
     // Aggregated counters for columns with index >= kTelemetryMaxColumns.
     ColumnAccessCounters overflow{};
   };
+  static void SetColumnAccessTelemetryEnabled(bool enabled) noexcept;
   static void ResetColumnAccessTelemetry() noexcept;
   [[nodiscard]] static ColumnAccessTelemetry
   GetColumnAccessTelemetry() noexcept;
+  [[nodiscard]] static uint64_t ComputeMapOnlyCapForTest(
+      uint64_t budget_limit, uint64_t effective_col_max,
+      std::optional<uint64_t> env_limit) noexcept;
+  [[nodiscard]] size_t StreamCacheBytesForTest() const noexcept {
+    return stream_cache_bytes_.load(std::memory_order_relaxed);
+  }
   [[nodiscard]] uint64_t CachedEncodedBlocksForTest() const;
   size_t EvictDecodedCacheForTest(size_t target_bytes) const noexcept {
     return EvictDecodedCacheForReclaim(target_bytes);
   }
   [[nodiscard]] bool HasResidentMmapForTest() const noexcept {
-    std::scoped_lock lk(resident_mu_);
+    std::shared_lock lk(resident_mu_);
     return resident_mmap_ != nullptr && resident_mmap_->IsValid();
   }
   [[nodiscard]] slot_t ColumnCount() const noexcept { return column_count_; }
   [[nodiscard]] bool IsPaged() const noexcept {
-    std::scoped_lock lk(resident_mu_);
+    std::shared_lock lk(resident_mu_);
     return resident_store_ == nullptr;
   }
   [[nodiscard]] bool IsPagedDirectory() const noexcept {
-    std::scoped_lock lk(dir_cache_mu_);
-    return block_count_ > 0 && eager_dir_groups_.empty();
+    return block_count_ > 0 &&
+           (eager_dir_group_count_ == 0 ||
+            eager_dir_evicted_.load(std::memory_order_acquire));
   }
   [[nodiscard]] std::shared_ptr<const LSTableStore> ResidentStore()
       const noexcept {
-    std::scoped_lock lk(resident_mu_);
+    std::shared_lock lk(resident_mu_);
     return resident_store_;
   }
   [[nodiscard]] std::string_view SerializedColumnStats() const noexcept {
@@ -384,7 +341,20 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   [[nodiscard]] uint32_t FormatVersion() const noexcept {
     return format_version_;
   }
-  [[nodiscard]] StatusOr<uint32_t> BlockRowCount(uint32_t idx) const;
+  struct DirGroup;
+
+  // Per-worker lockless read context caching the pinned read-only mmap and
+  // current DirGroup across consecutive blocks (eliminates per-block
+  // `resident_mu_` / `dir_cache_mu_` mutex contention across parallel workers).
+  struct MmapReadContext {
+    std::shared_ptr<const platform::MemoryMap> mmap_pin;
+    std::shared_ptr<const DirGroup> cached_dg;
+    uint32_t cached_dg_idx{std::numeric_limits<uint32_t>::max()};
+    bool mmap_checked{false};
+  };
+
+  [[nodiscard]] StatusOr<uint32_t> BlockRowCount(
+      uint32_t idx, MmapReadContext* read_ctx = nullptr) const;
   [[nodiscard]] bool BlockAllRowsMatchPeek(
       uint32_t block_idx,
       const std::vector<IntegerPeekCompare>& peek_compares) const noexcept;
@@ -396,19 +366,6 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   [[nodiscard]] TlcsDictKind DictionaryKind(slot_t col) const noexcept {
     return col < dict_kinds_.size() ? dict_kinds_[col] : TlcsDictKind::kNone;
   }
-  // Optional exact proof over this immutable file. False means inconclusive.
-  [[nodiscard]] bool VerifyDenseIntKey(slot_t col, const Schema& schema,
-                                       const Transaction& txn) const;
-
-  struct IntFrequencies {
-    std::optional<int64_t> first_value;
-    std::vector<uint64_t> counts;
-  };
-  // Exact non-NULL counts indexed by dictionary code or by value minus
-  // first_value. The summary belongs to this immutable file.
-  [[nodiscard]] StatusOr<std::shared_ptr<const IntFrequencies>>
-  GetOrComputeIntFrequencies(slot_t col, const Schema& schema,
-                             bool allow_dense_range) const;
 
   [[nodiscard]] uint32_t FindBlockIndex(page_id_t pid) const noexcept;
 
@@ -427,13 +384,6 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   [[nodiscard]] bool BlockIntBounds(uint32_t block_idx, slot_t col,
                                     int64_t* min_out,
                                     int64_t* max_out) const noexcept;
-
-  // SIGMOD'24 Grafite optimal range filter cache for sparse integer/date
-  // blocks (lazy-built on first full column decode, bounded at 16 MiB).
-  [[nodiscard]] std::shared_ptr<const GrafiteFilter> GetCachedGrafiteFilter(
-      uint32_t block_idx, slot_t col_idx) const noexcept;
-  void CacheGrafiteFilter(uint32_t block_idx, slot_t col_idx,
-                          std::shared_ptr<const GrafiteFilter> filter) const;
 
   // Streaming decode of only `column_ids` for `block_idx` into caller-owned
   // reusable buffers (`out`, optional `io_scratch`). Safe to call concurrently
@@ -456,67 +406,8 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
       std::span<const uint8_t> varchar_lengths_only,
       bool read_projected_streams_directly = false,
       std::span<const uint32_t> varchar_rows = {},
-      bool allow_zero_copy_cache = false) const;
-
-  // Sparse O(|rows|) direct gather from resident mmap for fixed-width numeric
-  // encodings (kFor, kRawDouble, non-varchar kNarrowDict). Returns true on
-  // success (populating `out->columns[i]` with `rows.size()` dense entries),
-  // or false if mmap is unavailable or any requested column requires full
-  // block decode.
-  // Lean proof: lean/TinylambOpt/VectorizedJoinAndPruning.lean
-  //   (gather_decode_commutes)
-  [[nodiscard]] bool TryGatherMmapFixedColumns(
-      uint32_t block_idx, std::span<const slot_t> column_ids,
-      std::span<const uint32_t> rows, const Schema& schema, DecodedBlock* out,
-      std::vector<uint8_t>* io_scratch = nullptr) const;
-
-  // Zero-copy mmap (or scratch-backed Pread for >64 MiB paged files) view over
-  // a `kPaxNativeNumeric` or `kFor` column block so `PaxCompressedJit` can
-  // evaluate predicates directly on compressed bytes without full column
-  // decoding.
-  struct MmapPaxNativeColumn {
-    std::shared_ptr<const platform::MemoryMap> mmap_pin;
-    std::span<const uint8_t> raw_bytes;
-    std::span<const uint8_t> nulls_bytes;
-    const LSTableColumnDictionary* dict{nullptr};
-    uint32_t row_count{0};
-    ValueType type{ValueType::kNull};
-    TlcsColumnEncoding encoding{TlcsColumnEncoding::kPaxNativeNumeric};
-    int64_t for_base{0};
-    uint8_t for_width{0};
-    uint8_t const_code{0};
-    bool is_const_code{false};
-    bool is_unsigned{false};
-    bool has_null{false};
-  };
-
-  struct DirGroup;
-
-  // Per-worker lockless read context caching the pinned read-only mmap and
-  // current DirGroup across consecutive blocks (eliminates per-block
-  // `resident_mu_` / `dir_cache_mu_` mutex contention across parallel workers).
-  struct MmapReadContext {
-    std::shared_ptr<const platform::MemoryMap> mmap_pin;
-    std::shared_ptr<const DirGroup> cached_dg;
-    uint32_t cached_dg_idx{std::numeric_limits<uint32_t>::max()};
-    bool mmap_checked{false};
-  };
-
-  [[nodiscard]] bool TryGetMmapPaxNativeColumn(
-      uint32_t block_idx, slot_t col_id, MmapPaxNativeColumn* out,
-      std::vector<uint8_t>* data_scratch = nullptr,
-      std::vector<uint8_t>* nulls_scratch = nullptr,
+      bool allow_zero_copy_cache = true,
       MmapReadContext* read_ctx = nullptr) const;
-
-  // Evaluates `col contains needle` directly over a compressed VARCHAR block
-  // (`kVarCharFrontDict` or `kZstdVarChar` wrapping FrontDict/plain) without
-  // expanding row bytes. Returns true if handled (writing exact ascending
-  // matching row ordinals into `matching_rows_out` and block row count into
-  // `row_count_out`), or false if the encoding is not handled by this fast
-  // path (caller falls back to `DecodeBlockColumnsWithOptions`).
-  [[nodiscard]] StatusOr<bool> TryMatchCompressedVarCharContains(
-      uint32_t block_idx, slot_t col_id, std::string_view needle,
-      uint32_t* row_count_out, std::vector<uint32_t>* matching_rows_out) const;
 
   [[nodiscard]] uint32_t DirGroupCount() const noexcept {
     return static_cast<uint32_t>(dir_groups_.size());
@@ -558,20 +449,10 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   GetCachedVarcharBlockBounds(slot_t col_idx) const noexcept;
   [[nodiscard]] StatusOr<std::shared_ptr<const std::vector<VarcharBlockBound>>>
   GetOrComputeVarcharBlockBounds(slot_t col_idx, const Schema& schema) const;
-  // Sound byte-order zone-map pruning over a single block's VarcharBlockBound
-  // for binary-collated, non-interval, non-timestamp VARCHAR comparisons
-  // (`=`, `!=`, `<`, `<=`, `>`, `>=`) and literal-prefix `LIKE`.
-  // Returns false only when NO row in the block can satisfy `col <op>
-  // constant`.
   [[nodiscard]] static bool VarcharBoundMayMatch(
       const VarcharBlockBound& bound, BinaryOperation op,
       std::string_view constant) noexcept;
 
-  // Bounded-cache lookup helpers for stub RowPage point reads, stub full scans,
-  // and lazy page hydration on UPDATE/DELETE.
-  // Point-read a single row without unpacking the whole block. Only the bytes
-  // for the requested row are fetched from each column segment; block row
-  // counts are variable up to the format limit.
   [[nodiscard]] Status DecodeSingleRowByBlockIndex(uint32_t block_idx,
                                                    uint32_t row_idx,
                                                    const Schema& schema,
@@ -581,9 +462,8 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
                                            Row* out) const;
   [[nodiscard]] Status ReadRowByPid(page_id_t pid, slot_t slot,
                                     const Schema& schema, Row* out) const;
-  // #1111: resolves a stub row's encoded image from TlcsFile's cached
-  // per-block images without copying the whole block's rows per call.
-  // Returns kNotExists when the pid has no block or the slot is out of range.
+  // Resolves a stub row's encoded image via cached per-block images; returns
+  // kNotExists when pid/slot is out of range.
   [[nodiscard]] StatusOr<std::shared_ptr<const std::vector<std::string>>>
   GetCachedEncodedBlockByPid(page_id_t pid, const Schema& schema) const;
 
@@ -596,16 +476,10 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
       const Schema& schema,
       const std::function<Status(page_id_t pid, slot_t slot, const Row& row)>&
           fn) const;
-  // Single-block variant of ForEachBlockRow used by whole-block consumers
-  // like tlcs compaction: fills each Row straight from the decoded block
-  // instead of round-tripping through the encoded-image cache
-  // (DecodeBlockEncodedRowsByPid + Row::TryDeserialize).
   [[nodiscard]] Status ForEachBlockRowByPid(
       page_id_t pid, const Schema& schema,
       const std::function<Status(slot_t slot, const Row& row)>& fn) const;
 
-  // Attempts to build a partial projected resident LSTableStore from this file
-  // when `effective_max_bytes` permits (or returns nullptr when too large).
   [[nodiscard]] std::shared_ptr<const LSTableStore> BuildProjectedResidentStore(
       const Schema& schema, const std::vector<slot_t>* projection,
       uint64_t effective_max_bytes, bool* capacity_rejected = nullptr) const;
@@ -651,9 +525,20 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
       Schema* schema_out);
 
   struct CachedDirGroup {
+    CachedDirGroup(std::shared_ptr<const DirGroup> g, size_t b,
+                   std::list<uint32_t>::iterator it)
+        : group(std::move(g)), bytes(b), lru_it(it), referenced(true) {}
     std::shared_ptr<const DirGroup> group;
     size_t bytes{0};
     std::list<uint32_t>::iterator lru_it;
+    mutable std::atomic<bool> referenced{false};
+  };
+
+  struct InflightDirLoad {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done{false};
+    StatusOr<std::shared_ptr<const DirGroup>> result{Status::kSuccess};
   };
 
   struct CachedBlock {
@@ -701,13 +586,9 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
       const std::shared_ptr<const platform::MemoryMap>& mmap,
       bool* capacity_rejected = nullptr) const;
 
-  [[nodiscard]] bool MmapMatchesOpenedFile(
-      const platform::MemoryMap& mmap) const noexcept;
-
   std::string path_;
   int fd_{-1};
   uint64_t file_size_{0};
-  std::array<uint8_t, 72> header_bytes_{};
   uint32_t format_version_{kFormatVersion};
   std::atomic<uint64_t> layout_generation_{0};
   page_id_t first_pid_{0};
@@ -721,10 +602,28 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   std::vector<LSTableColumnDictionary> dicts_;
   std::vector<TlcsDictKind> dict_kinds_;
   std::vector<DirGroupMeta> dir_groups_;
+  // Lock-free per-group eager directory table populated once in OpenInternal
+  // and optionally cleared once by EvictDecodedCacheForReclaim.
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+  struct alignas(64) EagerDirSlot {
+    mutable std::atomic<std::shared_ptr<const DirGroup>> group;
+  };
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays)
+  mutable std::unique_ptr<EagerDirSlot[]> eager_dir_groups_;
+#else
+  mutable std::shared_mutex eager_dir_mu_;
   mutable std::vector<std::shared_ptr<const DirGroup>> eager_dir_groups_;
+#endif
+  size_t eager_dir_group_count_{0};
+  mutable std::atomic<bool> eager_dir_evicted_{false};
   mutable std::vector<uint32_t> flat_page_to_block_;
   mutable std::unordered_map<page_id_t, uint32_t> page_to_block_;
   mutable size_t eager_dir_reserved_bytes_{0};
+  // Env-derived stream cache settings snapshotted once in OpenInternal so
+  // DecodeBlockColumnsWithOptions never calls GetEnv/PhysicalMemoryBytes.
+  bool stream_cache_disabled_from_env_{false};
+  std::optional<uint64_t> stream_cache_env_bytes_;
   std::string serialized_column_stats_;
   uint64_t stats_file_offset_{0};
   uint64_t stats_file_size_{0};
@@ -736,7 +635,7 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   // locks: each critical section is separate and sequential, never nested.
   // Multiple lock sites in one function are not an ABBA hazard and need no
   // combined std::scoped_lock — see table/AGENTS.md.
-  mutable std::mutex resident_mu_;
+  mutable std::shared_mutex resident_mu_;
   mutable std::shared_ptr<const platform::MemoryMap> resident_mmap_;
   mutable std::shared_ptr<LSTableStore> resident_store_;
   size_t meta_reserved_bytes_{0};
@@ -750,10 +649,13 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   ScopedReclaimHook cache_reclaim_hook_;
   size_t EvictDecodedCacheForReclaim(size_t target_bytes) const noexcept;
 
-  mutable std::mutex dir_cache_mu_;
+  mutable std::shared_mutex dir_cache_mu_;
   mutable std::list<uint32_t> dir_cache_lru_;
   mutable std::unordered_map<uint32_t, CachedDirGroup> dir_cache_map_;
   mutable size_t dir_cache_bytes_{0};
+  mutable std::mutex dir_inflight_mu_;
+  mutable std::unordered_map<uint32_t, std::shared_ptr<InflightDirLoad>>
+      dir_inflight_;
 
   mutable std::mutex cache_mu_;
   mutable std::list<uint32_t> cache_lru_;
@@ -764,21 +666,12 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   mutable std::list<uint32_t> encoded_cache_lru_;
   mutable std::unordered_map<uint32_t, CachedEncodedBlock> encoded_cache_map_;
   mutable size_t encoded_cache_bytes_{0};
-  mutable std::unordered_map<slot_t, std::shared_ptr<const IntFrequencies>>
-      int_frequencies_;
-  mutable std::unordered_set<slot_t> verified_dense_keys_;
 
   mutable std::mutex varchar_bounds_mu_;
   mutable std::unordered_map<
       slot_t, std::shared_ptr<const std::vector<VarcharBlockBound>>>
       varchar_bounds_cache_;
   mutable size_t varchar_bounds_bytes_{0};
-
-  static constexpr size_t kMaxGrafiteCacheBytes = size_t{16} << 20;
-  mutable std::mutex grafite_mu_;
-  mutable std::unordered_map<uint64_t, std::shared_ptr<const GrafiteFilter>>
-      grafite_cache_;
-  mutable size_t grafite_cache_bytes_{0};
 
   // 2-hit admission-filtered sharded decoded-column-block cache for warm
   // streaming scans: 1st decode of `(block_idx, cid)` only flips a bit in
@@ -792,22 +685,31 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
     size_t bytes{0};
     std::list<uint64_t>::iterator lru_it;
   };
-  struct StreamCacheShard {
+  struct alignas(64) StreamCacheShard {
     mutable std::mutex mu;
     mutable std::array<uint64_t, 64> seen_once{};
+    mutable uint32_t seen_once_inserts{0};
     mutable std::list<uint64_t> lru;
     mutable std::unordered_map<uint64_t, StreamCacheEntry> map;
     mutable size_t bytes{0};
   };
   mutable std::array<StreamCacheShard, kStreamCacheShards> stream_cache_shards_;
-  mutable std::atomic<size_t> stream_cache_bytes_{0};
+  alignas(64) mutable std::atomic<size_t> stream_cache_bytes_{0};
 
  public:
   [[nodiscard]] static size_t StreamBlockCacheLimitBytes() noexcept;
 
  private:
+  [[nodiscard]] std::shared_ptr<const platform::MemoryMap>
+  SnapshotResidentMmap() const noexcept;
+  [[nodiscard]] const platform::MemoryMap* ResolveMmap(
+      MmapReadContext* read_ctx,
+      std::shared_ptr<const platform::MemoryMap>* owned_pin) const noexcept;
+  [[nodiscard]] size_t EffectiveStreamBlockCacheLimitBytes() const noexcept;
+  void SubStreamCacheBytes(size_t delta) const noexcept;
   [[nodiscard]] static size_t EstimateDecodedChunkBytes(
       const DecodedColumnChunk& chunk) noexcept;
+  struct Helper;
 };
 
 // Staged streaming `.tlcs` write state returned by `WriteTlcsTempFile` so the
@@ -865,16 +767,6 @@ struct PendingTlcsCommit {
                                       const std::vector<page_id_t>& stub_pids,
                                       uint64_t final_layout_generation,
                                       const std::string& final_path);
-
-// Convenience helper for tests/callers: streams `table` into `final_path`
-// without touching `PageManager`, borrowing a unique prefix of `old_pids` as
-// synthetic block ids. Because blocks pack up to `kMaxColumnarRows` across
-// chain pages (and pages are not stub-replaced), block ids are unique keys
-// only, not a 1:1 page-to-block content mapping.
-[[nodiscard]] Status WriteTableToTlcsReadOnly(Transaction& txn,
-                                              const Table& table,
-                                              const TlcsFile* existing_tlcs,
-                                              const std::string& final_path);
 
 // Parses TINYLAMB_TLCS_ZSTD_LEVEL ("1".."19"); returns the default (3) for
 // null, empty, signed, whitespace-padded, non-numeric, or out-of-range strings.

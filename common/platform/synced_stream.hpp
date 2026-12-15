@@ -1,18 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_COMMON_PLATFORM_SYNCED_STREAM_HPP
 #define TINYLAMB_COMMON_PLATFORM_SYNCED_STREAM_HPP
@@ -30,17 +16,9 @@
 namespace tinylamb::platform {
 
 #ifdef __cpp_lib_syncbuf
-
-// C++20 std::osyncstream where the standard library provides it.
 using SyncedOStream = std::osyncstream;
-
 #else
-
-// Fallback for standard libraries without <syncstream> (Apple libc++):
-// buffers everything written through it and emits the whole buffer to the
-// wrapped stream under one process-wide lock on destruction, so lines from
-// concurrent threads do not interleave. Same usage as std::osyncstream:
-//   SyncedOStream(std::cerr) << "a=" << a << '\n';
+// Fallback for stdlibs without <syncstream> (e.g. Apple libc++).
 class SyncedOStream : public std::ostream {
  public:
   explicit SyncedOStream(std::ostream& target)
@@ -53,12 +31,9 @@ class SyncedOStream : public std::ostream {
     try {
       emit();
     } catch (...) {
-      // Destruction cannot throw if the wrapped stream enables exceptions.
     }
   }
 
-  // Like std::osyncstream, submit the current buffer on demand. Each
-  // SyncedOStream instance belongs to the thread that writes to it.
   void emit() {
     const std::string pending = buffer_.str();
     if (pending.empty()) {
@@ -78,11 +53,9 @@ class SyncedOStream : public std::ostream {
     static std::mutex mu;
     return mu;
   }
-
   std::ostream& target_;
   std::stringbuf buffer_;
 };
-
 #endif
 
 }  // namespace tinylamb::platform

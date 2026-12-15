@@ -92,7 +92,7 @@
 ### その他 (27 件)
 - #10401 [high] [RACE] LabelContinues が完全な4連クォートの文字列リテラル '''' を「未閉のトリプルクォート」と誤判定し、ダンプ残り全行
 - #11762 [normal] common/status_or.hpp:67 ライブラリコードで abort/LOG(FATAL)
-- #11813 [normal] query/googlesql_compliance_file.cpp:2217 stoi/stoull の例外未処理
+- #11813 [normal] query/googlesql_compliance_file_test_util.cpp:2217 stoi/stoull の例外未処理
 - #12619 [normal] relational.cpp: radix join の高速 NULL スキップで null ビットマップの長さを検証していない
 - #13279 [normal] query/googlesql_ast.cpp:128 引用スパン走査がバッククォート内でもバックスラッシュをエスケープとみなす
 - #13545 [normal] table/full_scan_iterator.cpp:2240-2248, 2283-2290 stub 一致計算が int_cells 

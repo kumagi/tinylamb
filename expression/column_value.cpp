@@ -1,18 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #include "expression/column_value.hpp"
 
@@ -24,13 +10,13 @@
 #include <string_view>
 #include <unordered_set>
 
+#include "common/value_type.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/type.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 
@@ -95,6 +81,14 @@ Type ColumnType(const Column& column) {
   return {TypeTag::kInvalid};
 }
 
+StatusOr<Value> ReadAt(const Row& row, int offset, const ColumnName& name) {
+  if (static_cast<size_t>(offset) >= row.Count()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "column " + name.ToString() + " out of row range");
+  }
+  return row[static_cast<size_t>(offset)];
+}
+
 }  // namespace
 
 std::unordered_set<ColumnName> ColumnValue::TouchedColumns() const {
@@ -102,17 +96,7 @@ std::unordered_set<ColumnName> ColumnValue::TouchedColumns() const {
 }
 StatusOr<Value> ColumnValue::TryEvaluate(const Row& row,
                                          const Schema& schema) const {
-  const int offset = ResolveOffset(schema, col_name_);
-  if (offset >= 0) {
-    if (static_cast<size_t>(offset) >= row.Count()) {
-      return StatusError(
-          StatusCode::kInvalidArgument,
-          "column " + col_name_.ToString() + " out of row range");
-    }
-    return row[static_cast<size_t>(offset)];
-  }
-  return StatusError(StatusCode::kInvalidArgument,
-                     "column " + col_name_.ToString() + " not found");
+  return TryEvaluate(&row, schema, nullptr, schema);
 }
 
 Value ColumnValue::Evaluate(const Row& row, const Schema& schema) const {
@@ -124,25 +108,13 @@ StatusOr<Value> ColumnValue::TryEvaluate(const Row* left,
                                          const Row* right,
                                          const Schema& right_schema) const {
   if (left != nullptr) {
-    const int left_offset = ResolveOffset(left_schema, col_name_);
-    if (left_offset >= 0) {
-      if (static_cast<size_t>(left_offset) >= left->Count()) {
-        return StatusError(
-            StatusCode::kInvalidArgument,
-            "column " + col_name_.ToString() + " out of row range");
-      }
-      return (*left)[static_cast<size_t>(left_offset)];
+    if (const int off = ResolveOffset(left_schema, col_name_); off >= 0) {
+      return ReadAt(*left, off, col_name_);
     }
   }
   if (right != nullptr) {
-    const int right_offset = ResolveOffset(right_schema, col_name_);
-    if (right_offset >= 0) {
-      if (static_cast<size_t>(right_offset) >= right->Count()) {
-        return StatusError(
-            StatusCode::kInvalidArgument,
-            "column " + col_name_.ToString() + " out of row range");
-      }
-      return (*right)[static_cast<size_t>(right_offset)];
+    if (const int off = ResolveOffset(right_schema, col_name_); off >= 0) {
+      return ReadAt(*right, off, col_name_);
     }
   }
   return StatusError(StatusCode::kInvalidArgument,
@@ -166,17 +138,9 @@ Type ColumnValue::ResultType(const Schema& schema) const {
 }
 
 Type ColumnValue::ResultType(const Schema& left, const Schema& right) const {
-  const int left_offset = ResolveOffset(left, col_name_);
-  const int right_offset = ResolveOffset(right, col_name_);
-  // The two-schema overload must consider both sides: a join output may
-  // carry the same column name with different types, in which case the
-  // left schema (the canonical evaluation row) decides, but we still
-  // resolve right so a left-only miss falls back correctly.
-  if (left_offset >= 0) {
+  if (const int left_offset = ResolveOffset(left, col_name_);
+      left_offset >= 0) {
     return ColumnType(left.GetColumn(static_cast<size_t>(left_offset)));
-  }
-  if (right_offset >= 0) {
-    return ColumnType(right.GetColumn(static_cast<size_t>(right_offset)));
   }
   return ResultType(right);
 }

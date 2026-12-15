@@ -18,8 +18,8 @@
 #include <string>
 #include <vector>
 
-#include "executor/data_chunk.hpp"
-#include "executor/zone_map.hpp"
+#include "expression/data_chunk.hpp"
+#include "expression/zone_map.hpp"
 #include "type/column.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"

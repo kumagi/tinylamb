@@ -460,13 +460,18 @@ TEST_F(TpcdsQueryTest, Q13OrBranchesInferAllEquijoins) {
   // Route-agnostic: the Cascades memo tree prints "Product: Hash Join", the
   // relational heuristic tree prints "HashJoin type=".  The guarded property
   // is the same — every OR branch's equijoin is inferred as a hash-join key,
-  // so the plan carries no cross product and at least five hash joins.
+  // so the plan carries no cross product and reduces every OR branch to hash
+  // joins (5 hash joins when store is scanned, or 4 when sound PK-FK join
+  // elimination drops unreferenced store into a dense ss_store_sk range).
   const auto* const found = std::ranges::find_if(
       tpcds::kQueries,
       [](const tpcds::TpcdsQuery& query) { return query.name == "q13"; });
   ASSERT_NE(found, tpcds::kQueries.end());
   const std::string plan = ExplainSql("EXPLAIN " + std::string(found->sql));
   EXPECT_EQ(plan.find("Cross Join"), std::string::npos) << plan;
+  const bool store_eliminated =
+      plan.find("FullScan: store(") == std::string::npos &&
+      plan.find("ss_store_sk >=") != std::string::npos;
   // The Cascades shape must reduce every OR branch to hash joins.  The
   // relational route (TINYLAMB_GROUPED_ROUTE=relational) prints a heuristic
   // tree whose nested-loop fallbacks are a known degradation for q13 and is
@@ -479,12 +484,19 @@ TEST_F(TpcdsQueryTest, Q13OrBranchesInferAllEquijoins) {
       ++hash_joins;
       position += std::string_view("Product: Hash Join").size();
     }
-    EXPECT_GE(hash_joins, 5U) << plan;
+    EXPECT_GE(hash_joins, store_eliminated ? 4U : 5U) << plan;
+  }
+  for (const std::string_view key :
+       {"d_date_sk", "ss_hdemo_sk", "cd_demo_sk", "ss_addr_sk"}) {
+    EXPECT_NE(plan.find(key), std::string::npos) << key << "\n" << plan;
   }
   for (const std::string_view table :
-       {"store_sales", "store", "customer_demographics",
-        "household_demographics", "customer_address", "date_dim"}) {
+       {"store_sales", "customer_demographics", "household_demographics",
+        "customer_address", "date_dim"}) {
     EXPECT_NE(plan.find(table), std::string::npos) << table << "\n" << plan;
+  }
+  if (!store_eliminated) {
+    EXPECT_NE(plan.find("store"), std::string::npos) << "store\n" << plan;
   }
 }
 

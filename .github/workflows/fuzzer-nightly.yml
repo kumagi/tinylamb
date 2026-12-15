@@ -3,65 +3,100 @@ on:
   schedule:
     - cron: '0 3 * * *'
   workflow_dispatch:
+    inputs:
+      seconds_per_fuzzer:
+        description: 'Time budget in seconds per fuzzer binary'
+        required: false
+        default: '180'
 permissions:
   contents: read
 jobs:
-  fuzz-smoke:
+  fuzz-nightly:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     steps:
       - uses: actions/checkout@v4
 
-      - name: build fuzzers
+      - name: discover all CMake fuzzer targets for shard ${{ matrix.shard }}
+        id: discover
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os, pathlib, re
+
+          cmake_text = pathlib.Path("CMakeLists.txt").read_text(encoding="utf-8")
+          targets = sorted({
+              pathlib.Path(m.group(1)).stem
+              for m in re.finditer(r"add_fuzzer_test\(\s*([^\s)]+\.cpp)", cmake_text)
+          })
+          assert len(targets) >= 44, f"expected >=44 fuzzers in CMakeLists.txt, found {len(targets)}"
+          shard = int(os.environ["MATRIX_SHARD"])
+          total_shards = 4
+          mine = targets[shard::total_shards]
+          print(f"total={len(targets)}")
+          print(f"count={len(mine)}")
+          print(f"targets={' '.join(mine)}")
+          PY
+        env:
+          MATRIX_SHARD: ${{ matrix.shard }}
+
+      - name: restore persistent corpus cache
+        uses: actions/cache@v4
+        with:
+          path: fuzz-corpus
+          key: fuzzer-corpus-v1-shard-${{ matrix.shard }}-${{ github.run_id }}
+          restore-keys: |
+            fuzzer-corpus-v1-shard-${{ matrix.shard }}-
+
+      - name: build shard fuzzers (RelWithDebInfo + ASan/UBSan + libFuzzer)
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake clang libicu-dev
-          # libFuzzer needs clang: GCC 15 dropped -fsanitize=fuzzer, and the
-          # runner's default c++ is GCC.
-          CC=clang CXX=clang++ cmake -S . -B build-fuzz \
-            -DCMAKE_BUILD_TYPE=Debug \
+          sudo apt-get install -y cmake ninja-build clang libicu-dev libzstd-dev libre2-dev
+          # libFuzzer requires Clang; GCC does not ship libFuzzer / PC-guard
+          # coverage instrumentation, and the runner's default C++ compiler is GCC.
+          # add_fuzzer_test passes -UNDEBUG so assertions stay active under RelWithDebInfo.
+          CC=clang CXX=clang++ cmake -S . -B build-fuzz -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DTINYLAMB_ENABLE_SANITIZERS=ON \
             -DTINYLAMB_ENABLE_FUZZ=ON \
             -DTINYLAMB_ENABLE_GOOGLESQL=ON
-          cmake --build build-fuzz -j"$(nproc)" --target \
-            table_fuzzer value_fuzzer date_interval_fuzzer cast_fuzzer \
-            function_fuzzer data_chunk_fuzzer expression_fuzzer \
-            googlesql_ast_fuzzer sql_oracle_fuzzer_libfuzzer \
-            sql_session_fuzzer_libfuzzer sql_ooc_fuzzer_libfuzzer \
-            expr_oracle_fuzzer_libfuzzer griffin_fuzzer_libfuzzer \
-            sql_join_fuzzer_libfuzzer sql_aggregate_fuzzer_libfuzzer \
-            sql_plan_cache_fuzzer_libfuzzer sql_diff_oracle_fuzzer_libfuzzer
+          cmake --build build-fuzz -j"$(nproc)" --target ${{ steps.discover.outputs.targets }}
 
-      - name: short fuzz run
+      - name: run shard fuzzers (${{ steps.discover.outputs.count }}/${{ steps.discover.outputs.total }})
         env:
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+          FUZZ_SECONDS: ${{ inputs.seconds_per_fuzzer || '180' }}
         run: |
-          mkdir -p fuzz-artifacts
+          mkdir -p fuzz-artifacts fuzz-corpus
           failed=0
-          for f in table_fuzzer value_fuzzer date_interval_fuzzer \
-                   cast_fuzzer function_fuzzer data_chunk_fuzzer \
-                   expression_fuzzer googlesql_ast_fuzzer \
-                   sql_oracle_fuzzer_libfuzzer sql_session_fuzzer_libfuzzer \
-                   sql_ooc_fuzzer_libfuzzer expr_oracle_fuzzer_libfuzzer \
-                   griffin_fuzzer_libfuzzer sql_join_fuzzer_libfuzzer \
-                   sql_aggregate_fuzzer_libfuzzer sql_plan_cache_fuzzer_libfuzzer \
-                   sql_diff_oracle_fuzzer_libfuzzer; do
-            if ! ./build-fuzz/$f -runs=1000 -max_total_time=60 -artifact_prefix=fuzz-artifacts/${f}-; then
+          for f in ${{ steps.discover.outputs.targets }}; do
+            cdir="fuzz-corpus/${f}"
+            mkdir -p "${cdir}"
+            echo "=== Fuzzing ${f} (${FUZZ_SECONDS}s) ==="
+            if ! ./build-fuzz/"${f}" "${cdir}" \
+              -max_total_time="${FUZZ_SECONDS}" \
+              -max_len=65536 \
+              -rss_limit_mb=4096 \
+              -print_final_stats=1 \
+              -artifact_prefix="fuzz-artifacts/${f}-"; then
               echo "::error::Fuzzer ${f} failed"
               failed=1
             fi
           done
-          cp -f *_fuzz-repro-*.test fuzz-artifacts/ 2>/dev/null || true
+          cp -f ./*_fuzz-repro-*.test fuzz-artifacts/ 2>/dev/null || true
           exit "${failed}"
 
       - name: upload crash artifacts
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: fuzzer-nightly-artifacts
+          name: fuzzer-nightly-artifacts-shard-${{ matrix.shard }}
           path: fuzz-artifacts/
           if-no-files-found: ignore
 
       - name: sweep fuzz database artifacts
         if: always()
-        run: python3 scripts/clean_root_artifacts.py
+        run: python3 scripts/clean_root_artifacts.py --fuzz-artifacts

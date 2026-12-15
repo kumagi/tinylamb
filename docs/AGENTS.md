@@ -20,7 +20,7 @@ Read before designing, cite when changing behavior. Most binding first:
 - `jit_profile.md` — JIT measurements. `distributed*.md` (+
   `distributed.md` at root) — unimplemented distributed Raft/membership/migration design archive (`review/` holds its reviews).
 - `design.md` — historical baseline design notes (D1–D11; storage/txn/WAL/optimizer).
-- Root planning/backlog baselines: `../TODO.md` (pipeline execution & roadmap) and `../ooca-v2.md` (Out-of-Core architecture & phases P0–P6b).
+- Root planning/backlog baselines: `../TODO.md` (active roadmap & open design backlog) and `../ooca-v2.md` (Out-of-Core architecture & phases P0–P6b).
 
 Rule: a behavior change that contradicts a normative doc (`lock_order`,
 `recovery_invariants`, `wal_format`, `expression_evaluation`) must update the

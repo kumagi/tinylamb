@@ -3,104 +3,42 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstddef>
-#include <optional>
+#include <numeric>
 #include <ostream>
-#include <string>
-#include <utility>
-#include <vector>
 
-#include "common/constants.hpp"
 #include "expression/column_value.hpp"
-#include "expression/expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/parameter_slot.hpp"
-#include "plan/plan.hpp"
 #include "plan/skip_scan_distinct_plan.hpp"
 #include "table/table.hpp"
-#include "table/table_statistics.hpp"
-#include "type/schema.hpp"
 
 namespace tinylamb {
 namespace {
 
-size_t ClampEstimatedRows(double estimated, size_t max_rows) {
-  const double rounded = std::ceil(estimated);
-  if (!std::isfinite(rounded) || rounded <= 0.0) {
-    return 0;
-  }
-  // Near SIZE_MAX, the floating-point representation of the input bound
-  // can round up beyond the range of size_t. Saturate before converting.
-  return rounded >= static_cast<double>(max_rows)
-             ? max_rows
-             : static_cast<size_t>(rounded);
+using Exprs = std::vector<Expression>;
+using Bools = std::vector<bool>;
+using OptBools = std::vector<std::optional<bool>>;
+using VT = ValueType;
+
+bool IsComp(VT t) { return t == VT::kArray || t == VT::kStruct; }
+size_t ClampRows(double est, size_t max_rows) {
+  const double r = std::ceil(est);
+  return (!std::isfinite(r) || r <= 0.0)
+             ? 0
+             : (r >= static_cast<double>(max_rows) ? max_rows
+                                                   : static_cast<size_t>(r));
 }
-
-size_t EstimateDistinctRowCount(const TableStatistics& stats,
-                                size_t column_count) {
-  std::vector<size_t> columns;
-  columns.reserve(column_count);
-  for (size_t i = 0; i < column_count; ++i) {
-    columns.push_back(i);
-  }
-  return ClampEstimatedRows(stats.EstimateDistinctRows(columns), stats.Rows());
+size_t EstimateDistinctRowCount(const TableStatistics& st, size_t n) {
+  std::vector<size_t> cols(n);
+  std::iota(cols.begin(), cols.end(), size_t{0});
+  return ClampRows(st.EstimateDistinctRows(cols), st.Rows());
 }
-
-}  // namespace
-
-TableStatistics EstimateDistinctPlanStats(
-    const Plan& child, const std::vector<Expression>& distinct_on) {
-  TableStatistics stats = child->GetStats();
-  const Schema& schema = child->GetSchema();
-  const size_t columns = schema.ColumnCount();
-  if (stats.Rows() == 0 || columns == 0) {
-    return stats;
-  }
-  if (!distinct_on.empty()) {
-    std::vector<size_t> key_columns;
-    key_columns.reserve(distinct_on.size());
-    bool all_resolved = true;
-    for (const Expression& expr : distinct_on) {
-      if (!expr || expr->Type() != TypeTag::kColumnValue) {
-        all_resolved = false;
-        break;
-      }
-      const int offset = schema.Offset(expr->AsColumnValue().GetColumnName());
-      if (offset < 0) {
-        all_resolved = false;
-        break;
-      }
-      key_columns.push_back(static_cast<size_t>(offset));
-    }
-    if (all_resolved && !key_columns.empty()) {
-      return stats.ScaleToRows(ClampEstimatedRows(
-          stats.EstimateDistinctRows(key_columns), stats.Rows()));
-    }
-  }
-  return stats.ScaleToRows(EstimateDistinctRowCount(stats, columns));
-}
-
-DistinctPlan::DistinctPlan(Plan child, std::vector<Expression> distinct_on)
-    : child_(std::move(child)),
-      distinct_on_(std::move(distinct_on)),
-      stats_(EstimateDistinctPlanStats(child_, distinct_on_)) {}
-
-namespace {
-
-// Pipeline lowering's OocDistinctSink only preserves input sequence across
-// spills when `ChildHasAnyOrder(child)` detects a single-column ordering on an
-// output column. Mirror that probe so DistinctPlan never claims an ordering
-// (such as a computed expression `a + b` or non-default NULLS placement) that
-// a spilled hash-distinct would scramble.
+// Mirrors OocDistinctSink's ChildHasAnyOrder probe.
 bool ChildOrderSurvivesSpill(const Plan& child) {
-  if (!child) {
-    return false;
-  }
-  const Schema& schema = child->GetSchema();
-  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
-    Expression col = ColumnValueExp(schema.GetColumn(i).Name());
-    if (child->IsOrderedBy({col}, {true}) ||
-        child->IsOrderedBy({col}, {false})) {
+  const size_t n = child ? child->GetSchema().ColumnCount() : 0;
+  for (size_t i = 0; i < n; ++i) {
+    Expression c = ColumnValueExp(child->GetSchema().GetColumn(i).Name());
+    if (child->IsOrderedBy({c}, {true}) || child->IsOrderedBy({c}, {false})) {
       return true;
     }
   }
@@ -109,69 +47,70 @@ bool ChildOrderSurvivesSpill(const Plan& child) {
 
 }  // namespace
 
-bool DistinctPlan::IsOrderedBy(const std::vector<Expression>& expressions,
-                               const std::vector<bool>& ascending) const {
-  if (expressions.empty()) {
-    return true;
+TableStatistics EstimateDistinctPlanStats(const Plan& child,
+                                          const Exprs& distinct_on) {
+  TableStatistics st = child->GetStats();
+  const Schema& sc = child->GetSchema();
+  if (st.Rows() == 0 || sc.ColumnCount() == 0) {
+    return st;
   }
-  return ChildOrderSurvivesSpill(child_) &&
-         child_->IsOrderedBy(expressions, ascending);
+  std::vector<size_t> keys;
+  keys.reserve(distinct_on.size());
+  for (const Expression& e : distinct_on) {
+    const int off = (e && e->Type() == TypeTag::kColumnValue)
+                        ? sc.Offset(e->AsColumnValue().GetColumnName())
+                        : -1;
+    if (off < 0) {
+      keys.clear();
+      break;
+    }
+    keys.push_back(static_cast<size_t>(off));
+  }
+  return st.ScaleToRows(
+      keys.empty() ? EstimateDistinctRowCount(st, sc.ColumnCount())
+                   : ClampRows(st.EstimateDistinctRows(keys), st.Rows()));
 }
 
-bool DistinctPlan::IsOrderedBy(
-    const std::vector<Expression>& expressions,
-    const std::vector<bool>& ascending,
-    const std::vector<std::optional<bool>>& nulls_first) const {
-  if (expressions.empty()) {
-    return true;
-  }
-  return ChildOrderSurvivesSpill(child_) &&
-         child_->IsOrderedBy(expressions, ascending, nulls_first);
+DistinctPlan::DistinctPlan(Plan child, Exprs distinct_on)
+    : child_(std::move(child)),
+      distinct_on_(std::move(distinct_on)),
+      stats_(EstimateDistinctPlanStats(child_, distinct_on_)) {}
+bool DistinctPlan::IsOrderedBy(const Exprs& e, const Bools& a) const {
+  return e.empty() ||
+         (ChildOrderSurvivesSpill(child_) && child_->IsOrderedBy(e, a));
 }
-
-void DistinctPlan::Dump(std::ostream& output, int indent) const {
-  output << Indent(static_cast<size_t>(indent)) << "HashDistinct";
+bool DistinctPlan::IsOrderedBy(const Exprs& e, const Bools& a,
+                               const OptBools& nf) const {
+  return e.empty() ||
+         (ChildOrderSurvivesSpill(child_) && child_->IsOrderedBy(e, a, nf));
+}
+void DistinctPlan::Dump(std::ostream& out, int indent) const {
+  out << Indent(static_cast<size_t>(indent)) << "HashDistinct";
   if (!distinct_on_.empty()) {
-    output << " (on=[";
+    out << " (on=[";
     for (size_t i = 0; i < distinct_on_.size(); ++i) {
-      if (i > 0) {
-        output << ", ";
-      }
-      output << (distinct_on_[i] ? distinct_on_[i]->ToString()
-                                 : std::string("?"));
+      out << (i > 0 ? ", " : "")
+          << (distinct_on_[i] ? distinct_on_[i]->ToString() : "?");
     }
-    output << "])";
+    out << "])";
   }
-  output << "\n";
-  DumpChild(output, *child_, indent + 2);
+  out << "\n";
+  DumpChild(out, *child_, indent + 2);
 }
-
 std::string DistinctPlan::ToString() const { return "HashDistinct"; }
-
 bool DistinctPlan::ContainsParameterSlots() const {
-  if (child_->ContainsParameterSlots()) {
-    return true;
-  }
-  return std::ranges::any_of(distinct_on_, [](const Expression& expr) {
-    return ContainsParameterSlot(expr);
-  });
+  return child_->ContainsParameterSlots() ||
+         std::ranges::any_of(distinct_on_, [](const auto& e) {
+           return ContainsParameterSlot(e);
+         });
 }
-
-bool DistinctPlan::InstallParameterSlots(const std::vector<Value>& parameters,
-                                         size_t* cursor,
-                                         std::vector<Expression>* slots) {
-  if (!child_->InstallParameterSlots(parameters, cursor, slots)) {
-    return false;
-  }
-  for (Expression& expr : distinct_on_) {
-    if (!CollectParameterSlots(&expr, slots)) {
-      return false;
-    }
-  }
-  return true;
+bool DistinctPlan::InstallParameterSlots(const std::vector<Value>& params,
+                                         size_t* cursor, Exprs* slots) {
+  return child_->InstallParameterSlots(params, cursor, slots) &&
+         std::ranges::all_of(distinct_on_, [&](auto& e) {
+           return CollectParameterSlots(&e, slots);
+         });
 }
-
-// ===== SkipScanDistinctPlan =====
 
 SkipScanDistinctPlan::SkipScanDistinctPlan(
     const Table& table, const Index& index, TableStatistics stats,
@@ -183,108 +122,55 @@ SkipScanDistinctPlan::SkipScanDistinctPlan(
       ascending_(ascending),
       select_items_(std::move(select_items)),
       output_schema_(std::move(output_schema)) {}
-
 size_t SkipScanDistinctPlan::AccessRowCount() const { return stats_.Rows(); }
-
 size_t SkipScanDistinctPlan::EmitRowCount() const {
-  // Estimate DISTINCT over every output column, not only the first one.
   return EstimateDistinctRowCount(stats_, select_items_.size());
 }
-
-bool SkipScanDistinctPlan::IsOrderedBy(
-    const std::vector<Expression>& expressions,
-    const std::vector<bool>& ascending) const {
-  return IsOrderedBy(expressions, ascending, {});
+bool SkipScanDistinctPlan::IsOrderedBy(const Exprs& e, const Bools& a) const {
+  return IsOrderedBy(e, a, {});
 }
-
-bool SkipScanDistinctPlan::IsOrderedBy(
-    const std::vector<Expression>& expressions,
-    const std::vector<bool>& ascending,
-    const std::vector<std::optional<bool>>& nulls_first) const {
-  if (!ascending_ || expressions.size() != select_items_.size() ||
-      ascending.size() != expressions.size()) {
+bool SkipScanDistinctPlan::IsOrderedBy(const Exprs& exprs, const Bools& asc,
+                                       const OptBools& nf) const {
+  const Schema& sc = table_.GetSchema();
+  const auto& ks = index_.sc_.key_;
+  const Column* k0 =
+      (!ks.empty() && static_cast<size_t>(ks[0]) < sc.ColumnCount())
+          ? &sc.GetColumn(ks[0])
+          : nullptr;
+  const bool enum_risk =
+      k0 != nullptr && HasComplianceEnumRanks() && k0->Type() == VT::kVarChar &&
+      !k0->IsInterval() &&
+      k0->GetCollation() != static_cast<uint8_t>(Collation::kCaseInsensitive) &&
+      index_.sc_.KeyCollation(0) != Collation::kCaseInsensitive;
+  const auto* s0 = stats_.Columns() > 0 ? &stats_.Column(0) : nullptr;
+  const bool is_dbl =
+      (k0 && k0->Type() == VT::kDouble) || (s0 && s0->Type() == VT::kDouble);
+  if (!ascending_ || exprs.size() != select_items_.size() ||
+      asc.size() != exprs.size() || enum_risk ||
+      (is_dbl &&
+       (!s0 || s0->Unmeasured() ||
+        (s0->NonNullCount() > 0 &&
+         (s0->LowestValues().empty() ||
+          s0->LowestValues().front().value.type != VT::kDouble ||
+          std::isnan(s0->LowestValues().front().value.value.double_value)))))) {
     return false;
   }
-  // ARRAY/STRUCT memcomparable keys are count/name-first whereas ORDER BY is
-  // lexicographic.
-  for (size_t i = 0; i < expressions.size(); ++i) {
-    if (i < index_.sc_.key_.size() && static_cast<size_t>(index_.sc_.key_[i]) <
-                                          table_.GetSchema().ColumnCount()) {
-      const ValueType col_type =
-          table_.GetSchema().GetColumn(index_.sc_.key_[i]).Type();
-      if (col_type == ValueType::kArray || col_type == ValueType::kStruct) {
-        return false;
-      }
-    }
-    if (i < stats_.Columns()) {
-      const ValueType stat_type = stats_.Column(i).Type();
-      if (stat_type == ValueType::kArray || stat_type == ValueType::kStruct) {
-        return false;
-      }
-    }
-  }
-  if (!index_.sc_.key_.empty() && static_cast<size_t>(index_.sc_.key_[0]) <
-                                      table_.GetSchema().ColumnCount()) {
-    const Column& key_col = table_.GetSchema().GetColumn(index_.sc_.key_[0]);
-    if (key_col.Type() == ValueType::kVarChar && !key_col.IsInterval() &&
-        key_col.GetCollation() !=
-            static_cast<uint8_t>(Collation::kCaseInsensitive) &&
-        index_.sc_.KeyCollation(0) != Collation::kCaseInsensitive) {
-      // Binary VARCHAR ORDER BY ranks synthetic ENUM spellings ("TESTENUM*")
-      // by EnumRank while index keys store raw bytes; an unbounded skip scan
-      // cannot prove the ENUM band is absent.
-      return false;
-    }
-  }
-  // memcomparable NaN sorts above every DOUBLE, while ORDER BY sorts it
-  // first. If the key column contains NaN, the skip-scan byte order cannot
-  // prove the requested ascending order (mirrors DoubleKeyOrderIsSound).
-  const bool base_is_double =
-      !index_.sc_.key_.empty() &&
-      static_cast<size_t>(index_.sc_.key_[0]) <
-          table_.GetSchema().ColumnCount() &&
-      table_.GetSchema().GetColumn(index_.sc_.key_[0]).Type() ==
-          ValueType::kDouble;
-  const bool stats_is_double =
-      stats_.Columns() > 0 && stats_.Column(0).Type() == ValueType::kDouble;
-  if (base_is_double || stats_is_double) {
-    // Statistics are projected into index output order; the key is slot 0,
-    // regardless of its original position in the base table.
-    if (stats_.Columns() == 0) {
-      return false;
-    }
-    const ColumnStats& col = stats_.Column(0);
-    if (col.Unmeasured()) {
-      return false;
-    }
-    if (col.NonNullCount() > 0) {
-      const auto& lowest = col.LowestValues();
-      if (lowest.empty() || lowest.front().value.type != ValueType::kDouble ||
-          std::isnan(lowest.front().value.value.double_value)) {
-        return false;
-      }
-    }
-  }
-  for (size_t i = 0; i < expressions.size(); ++i) {
-    if (!ascending[i] || !expressions[i] || !select_items_[i].expression) {
-      return false;
-    }
-    const bool requested =
-        i < nulls_first.size() ? nulls_first[i].value_or(true) : true;
-    if (!requested) {
-      return false;
-    }
-    if (expressions[i]->ToString() != select_items_[i].expression->ToString()) {
+  for (size_t i = 0; i < exprs.size(); ++i) {
+    const bool bad_k = i < ks.size() &&
+                       static_cast<size_t>(ks[i]) < sc.ColumnCount() &&
+                       IsComp(sc.GetColumn(ks[i]).Type());
+    const bool bad_s = i < stats_.Columns() && IsComp(stats_.Column(i).Type());
+    if (bad_k || bad_s || !asc[i] || (i < nf.size() && !nf[i].value_or(true)) ||
+        !exprs[i] || !select_items_[i].expression ||
+        exprs[i]->ToString() != select_items_[i].expression->ToString()) {
       return false;
     }
   }
   return true;
 }
-
 void SkipScanDistinctPlan::Dump(std::ostream& o, int indent) const {
   o << Indent(static_cast<size_t>(indent)) << ToString() << "\n";
 }
-
 std::string SkipScanDistinctPlan::ToString() const {
   return "SkipScanDistinct";
 }

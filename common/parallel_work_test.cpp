@@ -3,14 +3,19 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <thread>
 #include <unordered_set>
 #include <vector>
 
 #include "common/platform/cpu_affinity.hpp"
+#include "common/platform/process.hpp"
 #include "common/query_parallelism.hpp"
+#include "common/statement_deadline.hpp"
 #include "gtest/gtest.h"
 
 namespace tinylamb {
@@ -41,7 +46,8 @@ TEST(ParallelWorkTest, ReusesHelpersAndExecutesEveryIndex) {
     seen.insert(ids.begin(), ids.end());
   }
   const size_t max_expected_threads =
-      std::min<size_t>(64U, std::max(1U, std::thread::hardware_concurrency())) +
+      std::min<size_t>(256U,
+                       std::max(1U, std::thread::hardware_concurrency())) +
       1U;
   EXPECT_GE(seen.size(), 2U);
   EXPECT_LE(seen.size(), max_expected_threads);
@@ -154,6 +160,298 @@ TEST(ParallelWorkTest, ConcurrentSubmissionsCompleteCleanly) {
   }
 
   EXPECT_EQ(total.load(std::memory_order_relaxed), kThreads * kTasksPerThread);
+}
+
+TEST(ParallelWorkTest, MaxThreadsEnvClampsWorkerCountAndPoolHelpers) {
+  const auto saved = platform::GetEnvString("TINYLAMB_MAX_THREADS");
+  struct RestoreEnv {  // NOLINT(cppcoreguidelines-special-member-functions)
+    std::optional<std::string> prev;
+    ~RestoreEnv() {
+      if (prev.has_value()) {
+        (void)platform::SetEnv("TINYLAMB_MAX_THREADS", prev->c_str(), 1);
+      } else {
+        (void)platform::UnsetEnv("TINYLAMB_MAX_THREADS");
+      }
+    }
+  } restore{saved};
+
+  ASSERT_EQ(platform::SetEnv("TINYLAMB_MAX_THREADS", "1", 1), 0);
+  EXPECT_EQ(ParallelWorkerCount(64), 1U);
+  const std::thread::id main_tid = std::this_thread::get_id();
+  std::atomic<size_t> ran{0};
+  ASSERT_TRUE(RunParallelTasks(8, [&](size_t) {
+                EXPECT_EQ(std::this_thread::get_id(), main_tid);
+                ran.fetch_add(1, std::memory_order_relaxed);
+              }).ok());
+  EXPECT_EQ(ran.load(), 8U);
+
+  ASSERT_EQ(platform::SetEnv("TINYLAMB_MAX_THREADS", "2", 1), 0);
+  EXPECT_LE(ParallelWorkerCount(64), 2U);
+  const auto cpus = platform::CpuSet::CurrentThread();
+  if (std::thread::hardware_concurrency() >= 2 &&
+      (!cpus || cpus->Count() >= 2)) {
+    EXPECT_EQ(ParallelWorkerCount(64), 2U);
+  }
+  std::atomic<size_t> ran_two{0};
+  ASSERT_TRUE(RunParallelTasks(16, [&](size_t) {
+                ran_two.fetch_add(1, std::memory_order_relaxed);
+              }).ok());
+  EXPECT_EQ(ran_two.load(), 16U);
+
+  ASSERT_EQ(platform::SetEnv("TINYLAMB_MAX_THREADS", "invalid", 1), 0);
+  EXPECT_GE(ParallelWorkerCount(64), 1U);
+  EXPECT_LE(ParallelWorkerCount(64), 256U);
+}
+
+TEST(ParallelWorkTest, CallerParticipatesInRemainingTasksWhenHelpersAreBusy) {
+  constexpr size_t kTasks = 256;
+  const std::thread::id caller_tid = std::this_thread::get_id();
+  std::array<std::atomic<int>, kTasks> executed{};
+  std::atomic<size_t> caller_count{0};
+  const auto safety_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+
+  const Status st = RunParallelTasks(kTasks, [&](size_t idx) {
+    executed[idx].fetch_add(1, std::memory_order_relaxed);
+    if (std::this_thread::get_id() == caller_tid) {
+      caller_count.fetch_add(1, std::memory_order_release);
+    } else {
+      // Hold helpers until the caller proves it participates beyond index 0.
+      while (caller_count.load(std::memory_order_acquire) < 16 &&
+             std::chrono::steady_clock::now() < safety_deadline) {
+        std::this_thread::yield();
+      }
+    }
+  });
+
+  ASSERT_TRUE(st.ok());
+  EXPECT_GE(caller_count.load(std::memory_order_acquire), 16U);
+  for (const auto& c : executed) {
+    EXPECT_EQ(c.load(std::memory_order_relaxed), 1);
+  }
+}
+
+TEST(ParallelWorkTest,
+     ConcurrentBatchCompletesViaWorkHelpingWhileHelpersBlocked) {
+  std::atomic<bool> release_blockers{false};
+  std::atomic<size_t> blockers_entered{0};
+  const auto safety_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+
+  std::jthread blocker([&] {
+    const std::thread::id blocker_tid = std::this_thread::get_id();
+    const Status st = RunParallelTasks(8, [&](size_t) {
+      if (std::this_thread::get_id() != blocker_tid) {
+        blockers_entered.fetch_add(1, std::memory_order_release);
+        while (!release_blockers.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < safety_deadline) {
+          std::this_thread::yield();
+        }
+      }
+    });
+    EXPECT_TRUE(st.ok());
+  });
+
+  constexpr size_t kSecondaryTasks = 64;
+  std::array<std::atomic<int>, kSecondaryTasks> secondary_counts{};
+  const Status secondary_st =
+      RunParallelTasks(kSecondaryTasks, [&](size_t idx) {
+        secondary_counts[idx].fetch_add(1, std::memory_order_relaxed);
+      });
+  release_blockers.store(true, std::memory_order_release);
+  blocker.join();
+
+  ASSERT_TRUE(secondary_st.ok());
+  for (const auto& c : secondary_counts) {
+    EXPECT_EQ(c.load(std::memory_order_relaxed), 1);
+  }
+}
+
+TEST(ParallelWorkTest, HelpersInheritStatementDeadlineAndRestoreAfterBatch) {
+  ASSERT_EQ(ThreadStatementDeadlineNs(), 0);
+  constexpr int64_t kOuterDeadline = 9'000'000'000LL;
+  constexpr int64_t kInnerTighter = 5'000'000'000LL;
+  constexpr int64_t kInnerLooser = 12'000'000'000LL;
+
+  {
+    ScopedStatementDeadline outer(kOuterDeadline);
+    EXPECT_EQ(ThreadStatementDeadlineNs(), kOuterDeadline);
+    {
+      ScopedStatementDeadline looser(kInnerLooser);
+      EXPECT_EQ(ThreadStatementDeadlineNs(), kOuterDeadline);
+      ScopedStatementDeadline zero_keeps_outer(0);
+      EXPECT_EQ(ThreadStatementDeadlineNs(), kOuterDeadline);
+      ScopedStatementDeadline tighter(kInnerTighter);
+      EXPECT_EQ(ThreadStatementDeadlineNs(), kInnerTighter);
+
+      std::atomic<size_t> matched{0};
+      const Status st = RunParallelTasks(32, [&](size_t) {
+        EXPECT_EQ(ThreadStatementDeadlineNs(), kInnerTighter);
+        matched.fetch_add(1, std::memory_order_relaxed);
+      });
+      ASSERT_TRUE(st.ok());
+      EXPECT_EQ(matched.load(std::memory_order_relaxed), 32U);
+    }
+    EXPECT_EQ(ThreadStatementDeadlineNs(), kOuterDeadline);
+  }
+
+  EXPECT_EQ(ThreadStatementDeadlineNs(), 0);
+  const Status after_st = RunParallelTasks(
+      32, [](size_t) { EXPECT_EQ(ThreadStatementDeadlineNs(), 0); });
+  ASSERT_TRUE(after_st.ok());
+}
+
+TEST(ParallelWorkTest, CgroupCpuQuotaParserHandlesV2AndV1EdgeCases) {
+  using parallel_work_detail::ParseCgroupV1CpuQuota;
+  using parallel_work_detail::ParseCgroupV2CpuMax;
+
+  EXPECT_EQ(ParseCgroupV2CpuMax("max 100000\n"), 0U);
+  EXPECT_EQ(ParseCgroupV2CpuMax("max 100000"), 0U);
+  EXPECT_EQ(ParseCgroupV2CpuMax("200000 100000\n"), 2U);
+  EXPECT_EQ(ParseCgroupV2CpuMax("150000 100000\n"), 2U);
+  EXPECT_EQ(ParseCgroupV2CpuMax("50000 100000\n"), 1U);
+  EXPECT_EQ(ParseCgroupV2CpuMax("   400000\t100000 \r\n"), 4U);
+  EXPECT_EQ(ParseCgroupV2CpuMax("0 100000\n"), 0U);
+  EXPECT_EQ(ParseCgroupV2CpuMax("100000 0\n"), 0U);
+  EXPECT_EQ(ParseCgroupV2CpuMax("-1 100000\n"), 0U);
+  EXPECT_EQ(ParseCgroupV2CpuMax("100000\n"), 0U);
+  EXPECT_EQ(ParseCgroupV2CpuMax("100000 100000 trailing\n"), 0U);
+  EXPECT_EQ(ParseCgroupV2CpuMax(""), 0U);
+  EXPECT_EQ(ParseCgroupV2CpuMax("18446744073709551615 1000000000000000000\n"),
+            19U);
+
+  EXPECT_EQ(ParseCgroupV1CpuQuota("-1\n", "100000\n"), 0U);
+  EXPECT_EQ(ParseCgroupV1CpuQuota("0\n", "100000\n"), 0U);
+  EXPECT_EQ(ParseCgroupV1CpuQuota("100000\n", "0\n"), 0U);
+  EXPECT_EQ(ParseCgroupV1CpuQuota("100000\n", "-100\n"), 0U);
+  EXPECT_EQ(ParseCgroupV1CpuQuota("200000\n", "100000\n"), 2U);
+  EXPECT_EQ(ParseCgroupV1CpuQuota("250000\n", "100000\n"), 3U);
+  EXPECT_EQ(ParseCgroupV1CpuQuota("1\n", "100000\n"), 1U);
+  EXPECT_EQ(ParseCgroupV1CpuQuota("  350000 \r\n", "\t100000\n"), 4U);
+  EXPECT_EQ(ParseCgroupV1CpuQuota("abc", "100000"), 0U);
+  EXPECT_EQ(ParseCgroupV1CpuQuota("100000", ""), 0U);
+}
+
+TEST(ParallelWorkTest, SoloSmallBatchesReuseWarmestWorkersAfterPoolGrowth) {
+  const size_t available = ParallelWorkerCount(64);
+  if (available < 4) {
+    GTEST_SKIP() << "requires at least 4 parallel workers";
+  }
+
+  constexpr size_t kSmallTeam = 3;
+  constexpr int kWarmup = 16;
+  constexpr int kMeasured = 64;
+  ASSERT_TRUE(RunParallelTasks(available + 1, [](size_t) {}).ok());
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+  const std::thread::id caller_tid = std::this_thread::get_id();
+  std::unordered_set<std::thread::id> seen_helpers;
+  for (int iter = 0; iter < kWarmup + kMeasured; ++iter) {
+    std::array<std::thread::id, kSmallTeam> tids{};
+    std::array<std::atomic<int>, kSmallTeam> counts{};
+    std::atomic<size_t> entered{0};
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
+
+    const Status st = RunParallelTasks(kSmallTeam, [&](size_t idx) {
+      counts[idx].fetch_add(1, std::memory_order_relaxed);
+      tids[idx] = std::this_thread::get_id();
+      entered.fetch_add(1, std::memory_order_release);
+      while (entered.load(std::memory_order_acquire) < kSmallTeam &&
+             std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+      }
+    });
+
+    ASSERT_TRUE(st.ok());
+    for (const auto& c : counts) {
+      EXPECT_EQ(c.load(std::memory_order_relaxed), 1);
+    }
+    if (iter >= kWarmup) {
+      for (const auto& tid : tids) {
+        if (tid != caller_tid) {
+          seen_helpers.insert(tid);
+        }
+      }
+    }
+  }
+
+  EXPECT_GE(seen_helpers.size(), 1U);
+  EXPECT_LE(seen_helpers.size(), kSmallTeam - 1U);
+}
+
+TEST(ParallelWorkTest, ConcurrentBatchesSpreadAcrossDistinctHelpers) {
+  const size_t available = ParallelWorkerCount(64);
+  if (available < 4) {
+    GTEST_SKIP() << "requires at least 4 parallel workers";
+  }
+
+  ASSERT_TRUE(RunParallelTasks(available + 1, [](size_t) {}).ok());
+
+  constexpr size_t kSmallTeam = 3;
+  constexpr size_t kHelpers = kSmallTeam - 1;
+  const auto safety_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  std::atomic<bool> release_blocker{false};
+  std::atomic<size_t> blocker_slot{0};
+  std::atomic<size_t> blocker_entered{0};
+  std::array<std::thread::id, kHelpers> blocker_helpers{};
+  Status blocker_status = Status::kSuccess;
+
+  std::jthread blocker([&] {
+    const std::thread::id blocker_tid = std::this_thread::get_id();
+    blocker_status = RunParallelTasks(kSmallTeam, [&](size_t) {
+      if (std::this_thread::get_id() != blocker_tid) {
+        const size_t slot =
+            blocker_slot.fetch_add(1, std::memory_order_relaxed);
+        if (slot < kHelpers) {
+          blocker_helpers[slot] = std::this_thread::get_id();
+        }
+        blocker_entered.fetch_add(1, std::memory_order_release);
+      }
+      while (!release_blocker.load(std::memory_order_acquire) &&
+             std::chrono::steady_clock::now() < safety_deadline) {
+        std::this_thread::yield();
+      }
+    });
+  });
+
+  while (blocker_entered.load(std::memory_order_acquire) < kHelpers &&
+         std::chrono::steady_clock::now() < safety_deadline) {
+    std::this_thread::yield();
+  }
+
+  const std::thread::id main_tid = std::this_thread::get_id();
+  std::atomic<size_t> secondary_slot{0};
+  std::atomic<size_t> secondary_entered{0};
+  std::array<std::thread::id, kHelpers> secondary_helpers{};
+  const Status secondary_status = RunParallelTasks(kSmallTeam, [&](size_t) {
+    if (std::this_thread::get_id() != main_tid) {
+      const size_t slot =
+          secondary_slot.fetch_add(1, std::memory_order_relaxed);
+      if (slot < kHelpers) {
+        secondary_helpers[slot] = std::this_thread::get_id();
+      }
+      secondary_entered.fetch_add(1, std::memory_order_release);
+    }
+    while (secondary_entered.load(std::memory_order_acquire) < kHelpers &&
+           std::chrono::steady_clock::now() < safety_deadline) {
+      std::this_thread::yield();
+    }
+  });
+
+  release_blocker.store(true, std::memory_order_release);
+  blocker.join();
+
+  ASSERT_TRUE(blocker_status.ok());
+  ASSERT_TRUE(secondary_status.ok());
+  ASSERT_EQ(blocker_entered.load(std::memory_order_acquire), kHelpers);
+  ASSERT_EQ(secondary_entered.load(std::memory_order_acquire), kHelpers);
+
+  std::unordered_set<std::thread::id> distinct;
+  distinct.insert(blocker_helpers.begin(), blocker_helpers.end());
+  distinct.insert(secondary_helpers.begin(), secondary_helpers.end());
+  EXPECT_EQ(distinct.size(), 2U * kHelpers);
 }
 
 }  // namespace tinylamb

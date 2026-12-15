@@ -23,7 +23,7 @@
 3. **検証ゲートをフェーズごとに測れる形にした。** 元文書の「各 Phase 完了時に RSS が N に依存しない」は、ストレージ層が残っている Phase 1 完了時には原理的に通らない。本書はプール別の追跡バイト数で判定し、RSS での判定は最後に置く。
 4. **Executor 全面刷新（[`TODO.md`](TODO.md) S0〜S10）に乗せた。** 外部ソート・再帰分割・スピル可能ストアを演算子に依存しない部品として作り、新しいシンク契約からだけ使う。旧 `ExecutorBase` の演算子は改修せず、シンクへの置き換えで順に消す（2026-11-16 決定、§8）。
 5. **トランザクション設計をリカバリの不変条件に合わせた。** 元文書の「Steal / No-Force ＋ CLR による Undo」は [`docs/recovery_invariants.md`](docs/recovery_invariants.md)（コミット済みレコードだけを再生し、再起動時の undo は無い）と両立しない。本書は現行のリカバリ方式を保ったまま大規模 Tx を扱う案にした。
-6. **コードと合わない記述を直した。** `StatusCode::kResourceExhausted` は存在しない。`QueryMemoryBudget`（`executor/query_memory.hpp`）が既にある。`staged_records_` は「コミット時に一括フラッシュするバッファ」ではない。TLCS の辞書は 254 エントリで既に上限がある。詳細は付録 A。
+6. **コードと合わない記述を直した。** `StatusCode::kResourceExhausted` は存在しない。`QueryMemoryBudget`（`executor/detail/query_memory.hpp`）が既にある。`staged_records_` は「コミット時に一括フラッシュするバッファ」ではない。TLCS の辞書は 254 エントリで既に上限がある。詳細は付録 A。
 7. **棚卸しの漏れを足した。** MergeJoin、BandJoin、CrossJoin、BatchNestedLoopJoin、IncrementalSort、BitmapScan、外部キー検査、未コミット変更を持つページが退避できない点など（§5.3、§5.5）。
 8. **元文書に無かった項目を足した。** 性能の非退行ゲート、切り替えフラグ、観測、障害注入、スピル用ディスクの上限と後始末、オンディスク形式の移行方針、同時実行クエリの入場制御。
 
@@ -97,7 +97,7 @@
 
 **メモリ予算**
 - `ProcessMemoryBudget`（`common/memory_budget.*`）の既定は上限 16 GiB、追跡量のソフト上限 80%、RSS の打ち切り 87.5%。`kStorage` の上限は `min(4 GiB, 上限/4)`、`kColumnar` は `min(8 GiB, 上限/2)`。`kQuery` にはこのクラス上の上限が無い。
-- それとは別に `QueryMemoryBudget`（`executor/query_memory.hpp`）がプロセス全体のシングルトンとして存在する（`TINYLAMB_QUERY_MEMORY_BYTES`、コメント上の既定は 8 GiB）。元文書はこのクラスに触れず、新しく `QueryMemoryContext` を足す案になっている。
+- それとは別に `QueryMemoryBudget`（`executor/detail/query_memory.hpp`）がプロセス全体のシングルトンとして存在する（`TINYLAMB_QUERY_MEMORY_BYTES`、コメント上の既定は 8 GiB）。元文書はこのクラスに触れず、新しく `QueryMemoryContext` を足す案になっている。
 - 当時、強制予約の呼び出しは非テストコードに 7 箇所（`tlcs_file.cpp`、`page_manager.cpp`、`relation.cpp`、`parallel_aggregation.cpp` ×2、`aggregation.cpp`、`window_eval.cpp`）。現行の許可箇所は `scripts/check_ooc_invariants.py` を参照する。確保後に加算する `Add` / `Adopt` は executor 配下に約 35 箇所だった。
 - `TINYLAMB_MEMORY_LIMIT_BYTES`、`TINYLAMB_BUFFER_POOL_BYTES`、`TINYLAMB_COLUMNAR_CACHE_BYTES` は `docs/environment_variables.md` の Memory / temp 表に掲載済み。
 - `StatusCode`（`common/constants.hpp`）に `kResourceExhausted` は無い。近いのは `kNoSpace` と `kTooBigData`。

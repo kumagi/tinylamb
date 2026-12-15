@@ -32,12 +32,12 @@
 #include <vector>
 
 #include "common/status_or.hpp"
-#include "table/fuzz/fuzz_helpers.hpp"
+#include "common/value_type.hpp"
+#include "table/fuzz/helpers_fuzzer_util.hpp"
 #include "type/column.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb::fuzz {
 namespace {
@@ -196,8 +196,9 @@ int FuzzRowCodecOneInput(const uint8_t* data, size_t size) {
       // NULL), so the schema's column count is no oracle here. What must hold
       // is that every decoded value consumed at least one input byte.
       if (out.Count() > src.size()) {
-        CodecFail("DecodeMemcomparableFormatBounded produced more values "
-                  "than input bytes");
+        CodecFail(
+            "DecodeMemcomparableFormatBounded produced more values "
+            "than input bytes");
       }
     } catch (const std::runtime_error&) {
       ++rejections;

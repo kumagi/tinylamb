@@ -2,16 +2,21 @@
 #ifndef TINYLAMB_EXECUTOR_DETAIL_RELATION_HPP
 #define TINYLAMB_EXECUTOR_DETAIL_RELATION_HPP
 
+#include <algorithm>
 #include <cstddef>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <span>
+#include <string>
 #include <type_traits>
 #include <vector>
 
 #include "common/exc_shim.hpp"
-#include "executor/detail/columnar_table.hpp"
-#include "executor/query_memory.hpp"
-#include "executor/spill_file.hpp"
+#include "common/status_or.hpp"
+#include "executor/detail/query_memory.hpp"
+#include "executor/detail/spill_file.hpp"
+#include "type/column_name.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 
@@ -21,12 +26,15 @@ class QueryMemoryCharge;
 
 namespace tinylamb::relational_detail {
 
-// A shared lifetime for auxiliary relational state which cannot spill. A
-// failed reservation leaves the caller on its ordinary spill-capable route.
-std::shared_ptr<QueryMemoryCharge> TryReserveQueryMemory(size_t bytes);
-
 constexpr size_t kSpillPartitions = 32;
 struct ExecutionRuntime;
+
+// Shared lifetime for non-spillable auxiliary state; nullptr keeps caller on
+// its ordinary spill-capable route.
+std::shared_ptr<QueryMemoryCharge> TryReserveQueryMemory(size_t bytes);
+
+[[nodiscard]] std::optional<size_t> LocalColumnOffset(const Schema& schema,
+                                                      const ColumnName& name);
 
 struct SharedRowBuffer {
   std::vector<Row> rows;
@@ -44,22 +52,13 @@ struct SharedRowBuffer {
 struct Relation {
   Schema schema;
   std::vector<Row> rows;
-  // Immutable shared row buffer for zero-copy MaterializeRelation / CTE / cache
-  // replay. Detached via Copy-on-Write in EnsureRowsMaterializedChecked() on
-  // mutation.
-  std::shared_ptr<const SharedRowBuffer> shared_rows;
-  // Structure-of-Arrays columnar batches. Producers may leave `rows` empty and
-  // populate `columnar` instead; legacy consumers materialize `rows` via
-  // EnsureRowsMaterialized() when needed, while columnar operators consume
-  // `columnar` directly with zero Row/Value boxing.
-  std::shared_ptr<const ColumnarTable> columnar;
-  // Spill generations are stored oldest first; any remaining in-memory rows
-  // form a newer suffix after these files.
+  // Immutable shared row buffer (CoW-detached in
+  // EnsureRowsMaterializedChecked).
+  std::shared_ptr<SharedRowBuffer> shared_rows;
+  // Spill generations oldest-first; `rows` holds any newer in-memory suffix.
   std::shared_ptr<SpillFile> spill;
   std::vector<std::shared_ptr<SpillFile>> extra_spills;
   std::shared_ptr<SpillFile> spill_tail_;
-  // USING join merge metadata: names whose duplicates across the joined
-  // sides coalesce for bare references and star expansion.  Set by Join().
   std::shared_ptr<const std::vector<std::string>> using_columns;
   size_t charged_bytes_{0};
   size_t hash_joins{0};
@@ -69,10 +68,12 @@ struct Relation {
   size_t join_comparisons{0};
   size_t peak_intermediate_rows{0};
   size_t spilled_rows_{0};
-  // True only when !HasSpill(), every row has schema.ColumnCount() cells,
-  // and every non-NULL cell matches its declared schema column ValueType
-  // (never kArray, never IsCaseInsensitive()).
+  // True only when !HasSpill(), every row matches schema.ColumnCount(), and
+  // every non-NULL cell matches its declared ValueType (no array/struct/
+  // numeric/CI).
   bool uniform_cell_types{false};
+
+  static constexpr size_t kMaxResidentRelationBytes = size_t{64} << 20;
 
   explicit Relation(ExecutionRuntime* runtime = nullptr) : runtime_(runtime) {}
   Relation(const Relation&) = delete;
@@ -81,59 +82,35 @@ struct Relation {
   Relation& operator=(Relation&& other) noexcept;
   ~Relation();
 
+  [[nodiscard]] bool HasSpill() const noexcept {
+    return spill != nullptr || !extra_spills.empty() || spill_tail_ != nullptr;
+  }
   [[nodiscard]] bool HasSharedRows() const noexcept {
     return !HasSpill() && shared_rows != nullptr;
   }
-
   [[nodiscard]] bool HasSharedRowsOnly() const noexcept {
     return !HasSpill() && rows.empty() && shared_rows != nullptr &&
            !shared_rows->rows.empty();
   }
-
   [[nodiscard]] std::span<const Row> InMemoryRows() const noexcept {
-    if (HasSharedRowsOnly()) {
-      return shared_rows->rows;
-    }
-    return rows;
+    return HasSharedRowsOnly() ? std::span<const Row>(shared_rows->rows)
+                               : std::span<const Row>(rows);
   }
 
   void FreezeSharedRows();
-  void SetSharedRows(std::shared_ptr<const SharedRowBuffer> buf,
-                     bool uniform_types);
-
-  [[nodiscard]] bool HasColumnar() const noexcept {
-    return !HasSpill() && columnar != nullptr;
-  }
-
-  [[nodiscard]] bool HasColumnarOnly() const noexcept {
-    return !HasSpill() && rows.empty() && columnar != nullptr &&
-           columnar->total_rows > 0;
-  }
-
-  void SetColumnarTable(std::shared_ptr<const ColumnarTable> table,
-                        bool uniform_types);
+  void SetSharedRows(std::shared_ptr<SharedRowBuffer> buf, bool uniform_types);
   [[nodiscard]] Status EnsureRowsMaterializedChecked();
-  // T4539: used to be `void` and discard EnsureRowsMaterializedChecked()'s
-  // Status, so a failed columnar->rows materialization let callers walk an
-  // EMPTY rows vector as if it were the real data. It now forwards the
-  // Status and is [[nodiscard]]: every call site must propagate or handle.
   [[nodiscard]] Status EnsureRowsMaterialized();
 
   void ReleaseCharge();
-  void ReleaseBytes(size_t bytes);
   [[nodiscard]] static bool HasAmpleMemoryBudget();
-  void EnsureSpill();
-  // Floor cap (64 MiB) for a single Relation's unspilled resident buffer when
-  // QueryMemoryBudget::Global().Remaining() <= 256 MiB. Otherwise
-  // MaxResidentRelationBytes() returns clamp(Remaining() / 2, 64 MiB, 4 GiB),
-  // or 2 GiB when the query memory budget is unlimited.
-  static constexpr size_t kMaxResidentRelationBytes = size_t{64} << 20;
   [[nodiscard]] static size_t MaxResidentRelationBytes() noexcept;
+  [[nodiscard]] static size_t ChargeFlushGranularity();
+  void EnsureSpill();
 
   void AddRow(Row row);
   void AddRowWithKnownBytes(Row row, size_t bytes, size_t flush_granularity) {
-    if (columnar == nullptr && shared_rows == nullptr && !spill &&
-        !spill_tail_ && extra_spills.empty() &&
+    if (spill_error_.ok() && shared_rows == nullptr && !HasSpill() &&
         (charged_bytes_ + bytes <= kMaxResidentRelationBytes ||
          charged_bytes_ + bytes <= MaxResidentRelationBytes()) &&
         QueryMemoryBudget::Global().CanReserve(bytes + pending_charge_) &&
@@ -154,27 +131,17 @@ struct Relation {
   Status TakeRowAndSpillBacking(
       std::vector<Row>* out_rows,
       std::vector<std::shared_ptr<SpillFile>>* out_spills);
-  [[nodiscard]] static size_t ChargeFlushGranularity();
-  // Drop every buffered or spilled row (and its memory charge). Callers must
-  // have copied the contents out beforehand (e.g. via ForEachRow); re-adding
-  // rows afterwards starts a fresh spill cycle instead of appending to the
-  // finished spill files.
   void ResetContents();
-  void set_runtime(ExecutionRuntime* runtime) { runtime_ = runtime; }
-  [[nodiscard]] ExecutionRuntime* runtime() const { return runtime_; }
-  // Sticky first-error for spill-write failures on the void AddRow() path
-  // (the degraded in-memory fallback and the dropped-row branch).  Callers
-  // with an error channel can surface the truncation instead of reporting
-  // success over a partial result.
-  [[nodiscard]] Status GetStatus() const { return spill_error_; }
 
-  // Mutable iteration over the in-memory rows only; returns false when the
-  // relation has columnar/spill payloads (callers must fall back to the
-  // read-only ForEachRow path there).
+  void set_runtime(ExecutionRuntime* runtime) noexcept { runtime_ = runtime; }
+  [[nodiscard]] ExecutionRuntime* runtime() const noexcept { return runtime_; }
+  [[nodiscard]] size_t LocalSpills() const noexcept { return local_spills_; }
+  [[nodiscard]] Status GetStatus() const { return spill_error_; }
+  [[nodiscard]] size_t ChargedBytes() const noexcept { return charged_bytes_; }
+
   template <typename Fn>
   bool ForEachMutableRow(Fn&& fn) {
-    if ((columnar != nullptr && columnar->total_rows > 0) ||
-        HasSharedRowsOnly() || spill || spill_tail_ || !extra_spills.empty()) {
+    if (HasSharedRowsOnly() || HasSpill()) {
       return false;
     }
     for (Row& row : rows) {
@@ -184,136 +151,11 @@ struct Relation {
   }
 
   template <typename Fn>
-  Status ForEachRow(Fn&& fn) {
-    Status first{Status::kSuccess};
-    if (HasColumnarOnly()) {
-      Row scratch;
-      for (const ColumnarChunk& chunk : columnar->chunks) {
-        for (size_t r = 0; r < chunk.rows; ++r) {
-          chunk.MaterializeRowInto(r, &scratch);
-          fn(scratch);
-        }
-      }
-      if (spill_error_ != Status::kSuccess) {
-        first = spill_error_;
-      }
-      return first;
-    }
-    if (HasSharedRowsOnly()) {
-      for (const Row& row : shared_rows->rows) {
-        fn(row);
-      }
-      if (spill_error_ != Status::kSuccess) {
-        first = spill_error_;
-      }
-      return first;
-    }
-    if (spill) {
-      const Status st = spill->ForEachRow(fn);
-      if (st != Status::kSuccess) {
-        first = st;
-      }
-    }
-    for (const auto& extra : extra_spills) {
-      if (extra) {
-        const Status st = extra->ForEachRow(fn);
-        if (st != Status::kSuccess && first == Status::kSuccess) {
-          first = st;
-        }
-      }
-    }
-    if (spill_tail_) {
-      // SpillFile stores its count only after FinishWriting; flush the tail
-      // before reading or appended-but-unfinished rows are silently lost.
-      const Status fs = FinishSpill();
-      if (fs != Status::kSuccess && first == Status::kSuccess) {
-        first = fs;
-      }
-      if (spill_tail_) {
-        const Status st = spill_tail_->ForEachRow(fn);
-        if (st != Status::kSuccess && first == Status::kSuccess) {
-          first = st;
-        }
-      }
-    }
-    for (const Row& row : rows) {
-      fn(row);
-    }
-    if (first == Status::kSuccess && spill_error_ != Status::kSuccess) {
-      first = spill_error_;
-    }
-    return first;
+  Status ForEachRow(Fn&& fn) const {
+    return ForEachRowBounded(std::numeric_limits<size_t>::max(),
+                             std::forward<Fn>(fn));
   }
 
-  // NOTE: SpillFile::ForEachRow advances a single internal read cursor and is
-  // non-const; the const_cast calls below mean a shared spilled Relation must
-  // not be traversed concurrently without external synchronization.
-  template <typename Fn>
-  [[nodiscard]] Status ForEachRow(Fn&& fn) const {
-    Status first{Status::kSuccess};
-    if (HasColumnarOnly()) {
-      Row scratch;
-      for (const ColumnarChunk& chunk : columnar->chunks) {
-        for (size_t r = 0; r < chunk.rows; ++r) {
-          chunk.MaterializeRowInto(r, &scratch);
-          fn(scratch);
-        }
-      }
-      if (spill_error_ != Status::kSuccess) {
-        first = spill_error_;
-      }
-      return first;
-    }
-    if (HasSharedRowsOnly()) {
-      for (const Row& row : shared_rows->rows) {
-        fn(row);
-      }
-      if (spill_error_ != Status::kSuccess) {
-        first = spill_error_;
-      }
-      return first;
-    }
-    if (spill) {
-      const Status st = const_cast<SpillFile*>(spill.get())->ForEachRow(fn);
-      if (st != Status::kSuccess) {
-        first = st;
-      }
-    }
-    for (const auto& extra : extra_spills) {
-      if (extra) {
-        const Status st = const_cast<SpillFile*>(extra.get())->ForEachRow(fn);
-        if (st != Status::kSuccess && first == Status::kSuccess) {
-          first = st;
-        }
-      }
-    }
-    if (spill_tail_) {
-      // FinishSpill finalizes the tail spill file (a one-way state change);
-      // the only mutation in this const path. Callers sharing a spilled
-      // Relation across threads must provide external synchronization.
-      const Status fs = const_cast<Relation*>(this)->FinishSpill();
-      if (fs != Status::kSuccess && first == Status::kSuccess) {
-        first = fs;
-      }
-      const Status st =
-          const_cast<SpillFile*>(spill_tail_.get())->ForEachRow(fn);
-      if (st != Status::kSuccess && first == Status::kSuccess) {
-        first = st;
-      }
-    }
-    for (const Row& row : rows) {
-      fn(row);
-    }
-    if (first == Status::kSuccess && spill_error_ != Status::kSuccess) {
-      first = spill_error_;
-    }
-    return first;
-  }
-
-  // Visit rows in ForEachRow() order. Stop after `max_rows` rows or when
-  // a visitor returning bool returns false.
-  // Spilled parts stream through independent buffered RowReaders so a
-  // sampling caller bounds the decode instead of paying a full pass.
   template <typename Fn>
   [[nodiscard]] Status ForEachRowBounded(size_t max_rows, Fn&& fn) const {
     Status first{Status::kSuccess};
@@ -329,6 +171,24 @@ struct Relation {
         fn(row);
       }
     };
+    const auto visit_span = [&](std::span<const Row> src) {
+      for (const Row& row : src) {
+        if (seen >= max_rows) {
+          break;
+        }
+        visit(row);
+      }
+    };
+    const auto latch = [&](Status st) {
+      if (!st.ok() && first.ok()) {
+        first = std::move(st);
+      }
+    };
+    if (HasSharedRowsOnly()) {
+      visit_span(shared_rows->rows);
+      latch(spill_error_);
+      return first;
+    }
     const auto drain = [&](const std::shared_ptr<SpillFile>& file) -> Status {
       if (file == nullptr || seen >= max_rows) {
         return Status::kSuccess;
@@ -345,80 +205,21 @@ struct Relation {
       }
       return Status::kSuccess;
     };
-    if (HasColumnarOnly()) {
-      Row scratch;
-      for (const ColumnarChunk& chunk : columnar->chunks) {
-        for (size_t r = 0; r < chunk.rows && seen < max_rows; ++r) {
-          chunk.MaterializeRowInto(r, &scratch);
-          visit(scratch);
-        }
-      }
-      if (spill_error_ != Status::kSuccess) {
-        first = spill_error_;
-      }
-      return first;
-    }
-    if (HasSharedRowsOnly()) {
-      for (const Row& row : shared_rows->rows) {
-        if (seen >= max_rows) {
-          break;
-        }
-        visit(row);
-      }
-      if (spill_error_ != Status::kSuccess) {
-        first = spill_error_;
-      }
-      return first;
-    }
-    if (const Status st = drain(spill); st != Status::kSuccess) {
-      first = st;
-    }
+    latch(drain(spill));
     for (const auto& extra : extra_spills) {
-      if (const Status st = drain(extra);
-          st != Status::kSuccess && first == Status::kSuccess) {
-        first = st;
-      }
+      latch(drain(extra));
     }
     if (spill_tail_ && seen < max_rows) {
-      // FinishSpill finalises the tail spill file (a one-way state change);
-      // the only mutation in this const path. Only do it when the tail is
-      // actually about to be read: finalising on an early exit (caller stopped
-      // before max_rows, or an earlier spill already filled the budget) would
-      // make any later Append fail with "Append after FinishWriting".
-      // Callers sharing a spilled Relation across threads must provide external
-      // synchronization.
-      const Status fs = const_cast<Relation*>(this)->FinishSpill();
-      if (fs != Status::kSuccess && first == Status::kSuccess) {
-        first = fs;
-      }
-      if (const Status st = drain(spill_tail_);
-          st != Status::kSuccess && first == Status::kSuccess) {
-        first = st;
-      }
+      // Seal lazily on read so an early exit does not block future appends.
+      latch(const_cast<Relation*>(this)->FinishSpill());
+      latch(drain(spill_tail_));
     }
-    for (const Row& row : rows) {
-      if (seen >= max_rows) {
-        break;
-      }
-      visit(row);
-    }
-    if (first == Status::kSuccess && spill_error_ != Status::kSuccess) {
-      first = spill_error_;
-    }
+    visit_span(rows);
+    latch(spill_error_);
     return first;
   }
 
-  [[nodiscard]] bool HasSpill() const {
-    return spill != nullptr || !extra_spills.empty() || spill_tail_ != nullptr;
-  }
-
-  // Bytes charged by AddRow-style paths; 0 when rows were assigned directly.
-  [[nodiscard]] size_t ChargedBytes() const noexcept { return charged_bytes_; }
-
   [[nodiscard]] size_t EstimatedMemoryBytes() const noexcept {
-    if (HasColumnarOnly()) {
-      return columnar->EstimatedBytes();
-    }
     if (HasSharedRowsOnly()) {
       return std::max(shared_rows->reserved_bytes,
                       shared_rows->rows.size() * 64);
@@ -427,56 +228,30 @@ struct Relation {
   }
 
   [[nodiscard]] size_t TotalRows() const {
-    // Row, shared-row, and columnar storage are disjoint: SetColumnarTable /
-    // SetSharedRows / FreezeSharedRows clear rows and a full materialization
-    // resets columnar / shared_rows. During a partial materialization both can
-    // hold rows, so count all instead of skipping whenever HasColumnarOnly() is
-    // false (which would under-report the row count).
-    size_t total = rows.size();
-    if (shared_rows) {
-      total += shared_rows->rows.size();
-    }
-    if (columnar) {
-      total += columnar->total_rows;
-    }
-    if (spill) {
-      total += spill->Count();
-    }
+    size_t total = rows.size() + (shared_rows ? shared_rows->rows.size() : 0) +
+                   (spill ? spill->Count() : 0) +
+                   (spill_tail_ ? spill_tail_->Count() : 0);
     for (const auto& extra : extra_spills) {
       if (extra) {
         total += extra->Count();
       }
     }
-    if (spill_tail_) {
-      total += spill_tail_->Count();
-    }
     return total;
   }
 
-  void TransferChargeFrom(Relation& other) {
-    charged_bytes_ += other.charged_bytes_;
-    pending_charge_ += other.pending_charge_;
-    other.charged_bytes_ = 0;
-    other.pending_charge_ = 0;
-    if (pending_charge_ >= ChargeFlushGranularity()) {
-      FlushPendingCharge();
-    }
-  }
-
  private:
-  // Apply the per-relation pending charge to the global budget.  AddRow
-  // charges in bounded batches (never concurrently: parallel operators merge
-  // separately built Relations) so the shared atomic stops being the
-  // serialization point of every parallel scan/join row append.
-  void FlushPendingCharge();
+  [[nodiscard]] bool FlushPendingCharge();
   Status SealSpillTail();
   void AddRowSlowWithBytes(Row row, size_t bytes, size_t flush_granularity);
+  void MoveScalarStateFrom(Relation& other) noexcept;
+  void LatchSpillError(const Status& st);
+  Status MaterializeIfBacked();
+  void ClearRowBuffer() noexcept;
 
   ExecutionRuntime* runtime_{nullptr};
   Status spill_error_{Status::kSuccess};
-  // charged_bytes_ = total estimate owned by this Relation; pending_charge_
-  // is the not-yet-applied suffix of it.
   size_t pending_charge_{0};
+  size_t local_spills_{0};
 };
 
 struct ColumnTypeTracker {
@@ -487,47 +262,34 @@ struct ColumnTypeTracker {
   bool is_unsigned{false};
   bool is_interval{false};
 
-  void Observe(const Value& cell) {
+  void Record(ValueType t, bool u, bool iv) noexcept {
+    if (!seen_non_null) {
+      seen_non_null = true;
+      type = t;
+      is_unsigned = u;
+      is_interval = iv;
+    } else if (type != t || is_unsigned != u || is_interval != iv) {
+      mixed = true;
+    }
+  }
+  void Observe(const Value& cell) noexcept {
     if (cell.type == ValueType::kArray || cell.type == ValueType::kStruct ||
         cell.type == ValueType::kNumeric || cell.IsCaseInsensitive()) {
       saw_unsafe = true;
     }
-    if (cell.IsNull()) {
-      return;
-    }
-    if (!seen_non_null) {
-      seen_non_null = true;
-      type = cell.type;
-      is_unsigned = cell.IsUnsigned();
-      is_interval = cell.IsInterval();
-    } else if (type != cell.type || is_unsigned != cell.IsUnsigned() ||
-               is_interval != cell.IsInterval()) {
-      mixed = true;
+    if (!cell.IsNull()) {
+      Record(cell.type, cell.IsUnsigned(), cell.IsInterval());
     }
   }
-
-  void MergeFrom(const ColumnTypeTracker& other) {
+  void MergeFrom(const ColumnTypeTracker& other) noexcept {
     saw_unsafe |= other.saw_unsafe;
     if (other.mixed) {
       mixed = true;
-      return;
-    }
-    if (!other.seen_non_null) {
-      return;
-    }
-    if (!seen_non_null) {
-      seen_non_null = true;
-      type = other.type;
-      is_unsigned = other.is_unsigned;
-      is_interval = other.is_interval;
-    } else if (type != other.type || is_unsigned != other.is_unsigned ||
-               is_interval != other.is_interval) {
-      mixed = true;
+    } else if (other.seen_non_null) {
+      Record(other.type, other.is_unsigned, other.is_interval);
     }
   }
 
-  // Applies merged per-column type observations to `columns` and returns
-  // whether every column satisfies Relation::uniform_cell_types.
   [[nodiscard]] static bool FinalizeColumns(
       std::span<const std::vector<ColumnTypeTracker>> per_worker,
       std::vector<Column>& columns);
@@ -536,9 +298,7 @@ struct ColumnTypeTracker {
 using RelationPtr = std::shared_ptr<Relation>;
 
 StatusOr<Relation> MaterializeRelation(const Relation& source);
-
 void CopyExecutionStats(Relation* destination, const Relation& source);
-
 void NoteRelationSpill(ExecutionRuntime* runtime);
 
 }  // namespace tinylamb::relational_detail

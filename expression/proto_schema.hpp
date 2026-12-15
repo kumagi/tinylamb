@@ -1,16 +1,17 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #ifndef TINYLAMB_EXPRESSION_PROTO_SCHEMA_HPP
 #define TINYLAMB_EXPRESSION_PROTO_SCHEMA_HPP
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace tinylamb {
+
+class ScopedComplianceEnumRanks;
 
 // Static schema knowledge for the GoogleSQL compliance protos. The engine
 // represents protos as text-format strings and enums as member-name strings;
@@ -71,6 +72,23 @@ struct EnumSchema {
 // Resolves "googlesql_test.KitchenSinkPB" / "googlesql_test.TestEnum" to
 // their short names for registry lookups.
 [[nodiscard]] std::string_view ShortTypeName(std::string_view full_name);
+
+// Opt-in registration helpers that populate `type/collation.hpp` synthetic
+// ENUM ordering from the compliance proto schema (`TestEnum`), keeping
+// production string ordering free of compliance enum literals.
+void RegisterComplianceEnumOrdering();
+
+class ScopedComplianceEnumOrdering {
+ public:
+  ScopedComplianceEnumOrdering();
+  ~ScopedComplianceEnumOrdering();
+  ScopedComplianceEnumOrdering(const ScopedComplianceEnumOrdering&) = delete;
+  ScopedComplianceEnumOrdering& operator=(const ScopedComplianceEnumOrdering&) =
+      delete;
+
+ private:
+  std::unique_ptr<ScopedComplianceEnumRanks> scope_;
+};
 
 }  // namespace tinylamb
 

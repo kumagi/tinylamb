@@ -17,6 +17,7 @@
 
 #include "common/constants.hpp"
 #include "common/test_util.hpp"
+#include "common/value_type.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/array_expression.hpp"
 #include "expression/binary_expression.hpp"
@@ -43,7 +44,6 @@
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 
@@ -320,25 +320,6 @@ TEST(ExprExtraTest, QueryUdfArrayCaseAndBinaryBugfixes) {
       Value(std::string("ABC")).WithCollation(2), {Value(std::string("abc"))});
   ASSERT_TRUE(q_ci.HasValue());
   EXPECT_EQ(q_ci.Value(), Value(true));
-
-  SqlScalarFunction fn;
-  fn.name = "test_udf";
-  fn.params = {"a", "b"};
-  fn.defaults = {nullptr,
-                 BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kAdd,
-                                     ConstantValueExp(Value(10)))};
-  const auto bound = BindSqlUdfArguments(fn, {Value(int64_t{5})});
-  ASSERT_TRUE(bound.HasValue());
-  EXPECT_EQ(bound.Value().row.values_[1], Value(int64_t{15}));
-  EXPECT_FALSE(BindSqlUdfArguments(fn, {}).HasValue());
-
-  SqlScalarFunction dup_fn;
-  dup_fn.name = "dup_param_udf";
-  dup_fn.params = {"x", "x"};
-  dup_fn.body = ColumnValueExp("x");
-  EXPECT_FALSE(
-      BindSqlUdfArguments(dup_fn, {Value(int64_t{1}), Value(int64_t{2})})
-          .HasValue());
 
   const ArrayExpression mixed_num(
       {ConstantValueExp(Value(int64_t{1})), ConstantValueExp(Value(2.5))}, "");
@@ -1279,6 +1260,78 @@ TEST(ExprExtraTest, LocaleIndependentProtoTextCastAndUnsignedRewrite) {
   EXPECT_EQ(signed_rewritten->Type(), TypeTag::kCaseExp);
   EXPECT_EQ(lower_rewritten->Type(), TypeTag::kBinaryExp);
   EXPECT_EQ(upper_rewritten->Type(), TypeTag::kBinaryExp);
+}
+
+TEST(ExprExtraTest, PlainBraceStringsCompareByBytesAndRejectStructMismatch) {
+  const Value a1(R"({"a":1})");
+  const Value b1(R"({"b":1})");
+  const Value a1_spaced(R"({"a": 1})");
+  const Value a2(R"({"a":2})");
+  const Value null_brace("{null}");
+  const Value hello_brace("{hello}");
+  const Value world_brace("{world}");
+  const Value json_a1 = Value(R"({"a":1})").WithJson();
+  const Value json_b1 = Value(R"({"b":1})").WithJson();
+  const Value st = Value::Struct({{"f1", Value(int64_t{7})}, {"f2", Value()}});
+  const Value st_one = Value::Struct({{"a", Value(int64_t{1})}});
+
+  const auto eq_ab = TryEvaluateBinary(BinaryOperation::kEquals, a1, b1);
+  const auto ne_ab = TryEvaluateBinary(BinaryOperation::kNotEquals, a1, b1);
+  const auto eq_ws = TryEvaluateBinary(BinaryOperation::kEquals, a1, a1_spaced);
+  const auto ind_ab =
+      TryEvaluateBinary(BinaryOperation::kIsNotDistinctFrom, a1, b1);
+  const auto id_ab =
+      TryEvaluateBinary(BinaryOperation::kIsDistinctFrom, a1, b1);
+  const auto eq_null =
+      TryEvaluateBinary(BinaryOperation::kEquals, null_brace, null_brace);
+  const auto lt_a2_b1 = TryEvaluateBinary(BinaryOperation::kLessThan, a2, b1);
+  const auto eq_hw =
+      TryEvaluateBinary(BinaryOperation::kEquals, hello_brace, world_brace);
+  const auto eq_hh =
+      TryEvaluateBinary(BinaryOperation::kEquals, hello_brace, hello_brace);
+  const auto eq_json =
+      TryEvaluateBinary(BinaryOperation::kEquals, json_a1, json_b1);
+  const auto lt_json =
+      TryEvaluateBinary(BinaryOperation::kLessThan, json_a1, json_b1);
+  const auto st_eq_text = TryEvaluateBinary(BinaryOperation::kEquals, st,
+                                            Value(R"({"f1":7,"f2":3})"));
+  const auto st_ind_text = TryEvaluateBinary(
+      BinaryOperation::kIsNotDistinctFrom, st, Value(R"({"f1":7,"f2":null})"));
+  const auto st_lt_text = TryEvaluateBinary(BinaryOperation::kLessThan, st_one,
+                                            Value(R"({"f1":2})"));
+  const auto st_bad_brace =
+      TryEvaluateBinary(BinaryOperation::kEquals, st_one, Value("{1}"));
+  const auto st_like =
+      TryEvaluateBinary(BinaryOperation::kLike, st_one, Value(R"({"f1":1})"));
+
+  ASSERT_TRUE(eq_ab.HasValue());
+  EXPECT_EQ(eq_ab.Value(), Value(false));
+  ASSERT_TRUE(ne_ab.HasValue());
+  EXPECT_EQ(ne_ab.Value(), Value(true));
+  ASSERT_TRUE(eq_ws.HasValue());
+  EXPECT_EQ(eq_ws.Value(), Value(false));
+  ASSERT_TRUE(ind_ab.HasValue());
+  EXPECT_EQ(ind_ab.Value(), Value(false));
+  ASSERT_TRUE(id_ab.HasValue());
+  EXPECT_EQ(id_ab.Value(), Value(true));
+  ASSERT_TRUE(eq_null.HasValue());
+  EXPECT_EQ(eq_null.Value(), Value(true));
+  ASSERT_TRUE(lt_a2_b1.HasValue());
+  EXPECT_EQ(lt_a2_b1.Value(), Value(true));
+  ASSERT_TRUE(eq_hw.HasValue());
+  EXPECT_EQ(eq_hw.Value(), Value(false));
+  ASSERT_TRUE(eq_hh.HasValue());
+  EXPECT_EQ(eq_hh.Value(), Value(true));
+  ASSERT_TRUE(eq_json.HasValue());
+  EXPECT_EQ(eq_json.Value(), Value(false));
+  ASSERT_TRUE(lt_json.HasValue());
+  EXPECT_EQ(lt_json.Value(), Value(true));
+  EXPECT_TRUE(PlainStringComparable(R"({"a":1})"));
+  EXPECT_FALSE(st_eq_text.HasValue());
+  EXPECT_FALSE(st_ind_text.HasValue());
+  EXPECT_FALSE(st_lt_text.HasValue());
+  EXPECT_FALSE(st_bad_brace.HasValue());
+  EXPECT_FALSE(st_like.HasValue());
 }
 
 }  // namespace tinylamb

@@ -3,47 +3,37 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstddef>
-#include <cstdint>
 #include <iterator>
-#include <limits>
-#include <memory>
-#include <optional>
 #include <ranges>
 #include <set>
 #include <sstream>
-#include <string>
-#include <string_view>
-#include <unordered_map>
-#include <unordered_set>
-#include <utility>
-#include <vector>
+#include <tuple>
 
 #include "aggregation_plan.hpp"
 #include "apply_plan.hpp"
 #include "band_join_plan.hpp"
 #include "bitmap_scan_plan.hpp"
-#include "common/constants.hpp"
 #include "common/join_kind.hpp"
 #include "common/log_message.hpp"
+#include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/set_operation.hpp"
-#include "common/status_or.hpp"
+#include "common/string_util.hpp"
 #include "distinct_plan.hpp"
 #include "empty_plan.hpp"
+#include "executor/detail/hash_join_mode.hpp"
 #include "executor/detail/scan_filter.hpp"
-#include "executor/hash_join_mode.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/cast_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
-#include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
-#include "expression/named_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/statement.hpp"
 #include "expression/unary_expression.hpp"
 #include "full_scan_plan.hpp"
 #include "incremental_sort_plan.hpp"
@@ -56,14 +46,11 @@
 #include "merge_join_plan.hpp"
 #include "minmax_index_plan.hpp"
 #include "multi_index_covering_scan_plan.hpp"
-#include "plan/cascades.hpp"
-#include "plan/plan.hpp"
 #include "plan/product_plan.hpp"
+#include "plan/query_data.hpp"
 #include "plan/relation_rename_plan.hpp"
 #include "plan/relational_plan.hpp"
 #include "projection_plan.hpp"
-#include "query/query_data.hpp"
-#include "query/statement.hpp"
 #include "recursive_cte_plan.hpp"
 #include "sample_plan.hpp"
 #include "selection_plan.hpp"
@@ -71,16 +58,8 @@
 #include "skip_scan_distinct_plan.hpp"
 #include "sort_distinct_plan.hpp"
 #include "sort_plan.hpp"
-#include "table/full_scan_iterator.hpp"
-#include "table/table.hpp"
-#include "table/table_statistics.hpp"
+#include "table/tlcs_file.hpp"
 #include "topn_plan.hpp"
-#include "type/collation.hpp"
-#include "type/column_name.hpp"
-#include "type/schema.hpp"
-#include "type/type.hpp"
-#include "type/value.hpp"
-#include "type/value_type.hpp"
 #include "unnest_plan.hpp"
 #include "values_plan.hpp"
 #include "window_plan.hpp"
@@ -89,4376 +68,2091 @@
 namespace tinylamb {
 namespace {
 
-// Narrow full scans to the required columns at the iterator. Default ON;
-// set TINYLAMB_SCAN_PROJECTION=0 / false / off to disable (A/B hatch).
+namespace c = cascades;
+namespace rg = std::ranges;
+using std::make_shared;
+using Alt = c::PlanAlternative;
+using Alts = std::vector<Alt>;
+using BO = BinaryOperation;
+using BP = c::BestPlan;
+using BPs = std::vector<BP>;
+using Bools = std::vector<bool>;
+using CN = ColumnName;
+using ColPair = std::pair<CN, CN>;
+using ColPairs = std::vector<ColPair>;
+using Cols = std::vector<CN>;
+using Expr = Expression;
+using Exprs = std::vector<Expr>;
+using GroupId = c::GroupId;
+using JK = JoinKind;
+using KeyRange = std::pair<std::vector<Value>, std::vector<Value>>;
+using LE = c::LogicalExpression;
+using LO = c::LogicalOperator;
+using Memo = c::Memo;
+using NE = NamedExpression;
+using NEs = std::vector<NE>;
+using OptBools = std::vector<std::optional<bool>>;
+using OptExpr = std::optional<Expr>;
+using PP = c::PhysicalProperties;
+using RC = c::RuleContext;
+using SlotSet = std::unordered_set<slot_t>;
+using StrSet = std::unordered_set<std::string>;
+using TS = TableStatistics;
+using TT = TypeTag;
+using Vals = std::vector<Value>;
+using VT = ValueType;
+
+constexpr size_t kNoLimit = std::numeric_limits<size_t>::max();
+constexpr double kIndexRangeClusteringPenalty = 2.0;
+constexpr double kCoveringIndexCostFactor = 0.5;
+constexpr double kIndexHeapFetchCost = 4.0;
+constexpr double kOrderedLookupProbeFactor = 0.75;
+constexpr double kDynamicFilterBuildRowCost = 0.5;
+constexpr double kDynamicFilterProbeMembershipCost = 0.25;
+constexpr double kDynamicFilterPrunedRowSaving = 0.75;
+constexpr auto kCiByte = static_cast<uint8_t>(Collation::kCaseInsensitive);
+constexpr auto kBinByte = static_cast<uint8_t>(Collation::kBinary);
+
+double ToD(auto x) { return static_cast<double>(x); }
+size_t ToSz(auto x) { return static_cast<size_t>(x); }
+slot_t ToSlot(auto x) { return static_cast<slot_t>(x); }
+
+Alt MkAlt(Plan p, double cost, double rows, std::optional<double> cc = {}) {
+  return {.plan = std::move(p),
+          .local_cost = cost,
+          .estimated_rows = rows,
+          .child_cost_override = cc};
+}
+Alts One(Plan p, double cost, double rows, std::optional<double> cc = {}) {
+  return {MkAlt(std::move(p), cost, rows, cc)};
+}
+Plan WrapSel(Plan p, const Expr& pred) {
+  const TS st = p->GetStats();
+  return make_shared<SelectionPlan>(std::move(p), pred, st);
+}
+bool IsCi(const Column& col) { return col.GetCollation() == kCiByte; }
+bool IsCol(const Expr& e) { return e && e->Type() == TT::kColumnValue; }
+bool IsConst(const Expr& e) { return e && e->Type() == TT::kConstantValue; }
+bool IsBin(const Expr& e) { return e && e->Type() == TT::kBinaryExp; }
+const CN& AsCol(const Expr& e) { return e->AsColumnValue().GetColumnName(); }
+const Value& AsConst(const Expr& e) { return e->AsConstantValue().GetValue(); }
+bool IsConstTrue(const Expr& e) { return IsConst(e) && AsConst(e).Truthy(); }
+bool IsConstFalseOrNull(const Expr& e) {
+  if (IsConst(e)) {
+    return AsConst(e).IsNull() || !AsConst(e).Truthy();
+  }
+  return e && e->Type() == TT::kCastExp &&
+         IsConst(e->AsCastExpression().Child()) &&
+         AsConst(e->AsCastExpression().Child()).IsNull();
+}
+int ColOff(const Expr& e, const Schema& sc) {
+  return IsCol(e) ? sc.Offset(AsCol(e)) : -1;
+}
+const Column* FindCol(const Schema& sc, const CN& name) {
+  const int off = sc.Offset(name);
+  return off >= 0 ? &sc.GetColumn(ToSz(off)) : nullptr;
+}
+const ColumnStats* FindColStats(const Plan& p, const CN& name) {
+  const int off = p->GetSchema().Offset(name);
+  const auto& st = p->GetStats();
+  return (off >= 0 && ToSz(off) < st.Columns()) ? &st.Column(ToSz(off))
+                                                : nullptr;
+}
+StrSet ExprTextSet(const Exprs& es) {
+  StrSet out;
+  out.reserve(es.size());
+  for (const Expr& e : es) {
+    out.insert(e->ToString());
+  }
+  return out;
+}
+void DedupAppend(Exprs* dst, StrSet* seen, const Exprs& src) {
+  for (const Expr& e : src) {
+    if (e && seen->insert(e->ToString()).second) {
+      dst->push_back(e);
+    }
+  }
+}
+size_t RowEstimate(double r) {
+  return std::isnan(r) ? 0
+                       : ((!std::isfinite(r) || r >= ToD(kNoLimit))
+                              ? kNoLimit
+                              : (r <= 0.0 ? 0 : ToSz(std::ceil(r))));
+}
+double Selectivity(const TS& st, const Schema& sc, const Expr& pred) {
+  return pred ? std::clamp(st.EstimateSelectivity(sc, pred), 0.0, 1.0) : 1.0;
+}
+Expr CombineOrNull(const Exprs& es) {
+  return es.empty() ? nullptr : CombineConjuncts(es);
+}
+
+double ComputeFullScanLocalCost(const Table& tbl, const TS& st,
+                                const FullScanPlan& base, size_t access_rows,
+                                bool narrow, const PP& req, size_t scan_limit) {
+  const size_t tb =
+      std::max<size_t>(1, c::EstimateSchemaRowBytes(tbl.GetSchema(), 0));
+  const size_t rb =
+      narrow ? std::min(tb, std::max<size_t>(1, c::EstimateSchemaRowBytes(
+                                                    base.GetSchema(), 0)))
+             : tb;
+  const double wscale = std::clamp(std::sqrt(ToD(tb) / 32.0), 1.0, 4.0);
+  const double ratio = std::clamp(ToD(rb) / ToD(tb), 0.1, 1.0);
+  const auto tlcs = tbl.GetBackingTlcsStore();
+  const double pfac = tlcs ? (0.15 + 0.85 * ratio) : (0.4 + 0.6 * ratio);
+  double tfac = tlcs ? 0.5 : 1.0;
+  const uint32_t blks = tlcs ? tlcs->BlockCount() : 0;
+  if (const auto& peeks = base.PeekCompares(); blks > 0 && !peeks.empty()) {
+    const uint32_t step = blks <= 64 ? 1 : (blks + 63) / 64;
+    uint32_t sampled = 0, matched = 0;
+    for (uint32_t b = 0; b < blks; b += step, ++sampled) {
+      matched += tlcs->BlockMatchesZoneMaps(b, &peeks, nullptr, std::nullopt,
+                                            nullptr, &tbl.GetSchema())
+                     ? 1U
+                     : 0U;
+    }
+    tfac *= sampled > 0 ? std::max(0.05, ToD(matched) / ToD(sampled)) : 1.0;
+  }
+  size_t dop = 1;
+  if (!req.require_row_position && scan_limit == kNoLimit &&
+      st.Rows() >= kParallelScanMinRows &&
+      platform::GetEnv("TINYLAMB_DISABLE_PARALLEL_SCAN") == nullptr) {
+    dop = ParallelWorkerCount(
+        std::max({size_t{1}, (st.Rows() + 16383) / 16384, ToSz(blks)}));
+  }
+  const double dfac =
+      dop <= 1 ? 1.0 : std::max(0.75, 1.0 / (1.0 + 0.08 * ToD(dop - 1)));
+  return 16.0 + ToD(access_rows) * wscale * pfac * tfac * dfac;
+}
+
 bool ScanProjectionEnabled() {
-  const char* raw = ::tinylamb::platform::GetEnv("TINYLAMB_SCAN_PROJECTION");
-  if (raw == nullptr) {
-    return true;
-  }
-  const std::string_view value(raw);
-  if (value == "0") {
-    return false;
-  }
-  if (value.size() == 5 && (value[0] == 'f' || value[0] == 'F') &&
-      (value[1] == 'a' || value[1] == 'A') &&
-      (value[2] == 'l' || value[2] == 'L') &&
-      (value[3] == 's' || value[3] == 'S') &&
-      (value[4] == 'e' || value[4] == 'E')) {
-    return false;
-  }
-  if (value.size() == 3 && (value[0] == 'o' || value[0] == 'O') &&
-      (value[1] == 'f' || value[1] == 'F') &&
-      (value[2] == 'f' || value[2] == 'F')) {
-    return false;
-  }
-  return true;
+  const char* raw = platform::GetEnv("TINYLAMB_SCAN_PROJECTION");
+  const std::string_view v(raw ? raw : "");
+  return !raw || (v != "0" && !IdentifierEquals(v, "false") &&
+                  !IdentifierEquals(v, "off"));
 }
-
-// Diagnostic gate for join-order quality investigations (zero cost when
-// unset): prints per-key selectivity inputs and hash-join orientation
-// candidates so a collapsed estimate or a wrong build side is visible.
 bool JoinCardinalityDebug() {
-  static const bool join_card_debug =
-      ::tinylamb::platform::GetEnv("TINYLAMB_JOIN_CARD_DEBUG") != nullptr;
-  return join_card_debug;
+  static const bool on =
+      platform::GetEnv("TINYLAMB_JOIN_CARD_DEBUG") != nullptr;
+  return on;
+}
+bool ContainsExprKind(const Expr& e, TT kind) {
+  return e && (e->Type() == kind ||
+               rg::any_of(ExpressionChildren(e), [&](const Expr& ch) {
+                 return ContainsExprKind(ch, kind);
+               }));
+}
+bool HasQuery(const Expr& e) { return ContainsExprKind(e, TT::kQueryExp); }
+bool HasAgg(const Expr& e) { return ContainsExprKind(e, TT::kAggregateExp); }
+bool IsHolistic(const Expr& e) {
+  return HasAgg(e) || ContainsExprKind(e, TT::kWindowFunctionExp);
+}
+bool DeterministicForPushdown(const Expr& e) {
+  return ExpressionCannotThrowForPlanner(e) &&
+         (e->Type() != TT::kFunctionCallExp ||
+          GetFunctionVolatility(e->AsFunctionCallExpression().FuncName()) ==
+              Volatility::kImmutable) &&
+         rg::all_of(ExpressionChildren(e), DeterministicForPushdown);
+}
+bool CanShortCircuitUnorderedLimit(const QueryData& q, const PP& req) {
+  return q.limit_count_ != 0 && !q.distinct_ && q.grouping_keys_.empty() &&
+         q.order_expressions_.empty() && q.samples_.empty() &&
+         req.limit_hint != kNoLimit && req.limit_hint != 0 &&
+         !IsHolistic(q.qualify_) && !rg::any_of(q.select_, [](const auto& o) {
+           return IsHolistic(o.expression);
+         });
 }
 
-using cascades::BestPlan;
-using cascades::PhysicalProperties;
-using cascades::PlanAlternative;
+using FilterRange = plan_detail::FilterRange;
+using FilterRangeMap = plan_detail::FilterRangeMap;
 
-// True when any subexpression is a subquery: join residuals must stay
-// side-effect free scalar comparisons because the merge executor evaluates
-// them through the plain AST path.
-bool ResidualContainsQuery(const Expression& expression) {
-  if (!expression) {
-    return false;
-  }
-  if (expression->Type() == TypeTag::kQueryExp) {
-    return true;
-  }
-  return std::ranges::any_of(
-      ExpressionChildren(expression),
-      [](const Expression& child) { return ResidualContainsQuery(child); });
+bool Covered(const SlotSet& avail, const SlotSet& req) {
+  return rg::all_of(req, [&](slot_t s) { return avail.contains(s); });
 }
-
-// Pushdown safety: moving a conjunct below a join changes how often it
-// evaluates (once per child row instead of once per candidate pair). That is
-// observable for volatile functions like RANDOM(), and also for deterministic
-// but throwing expressions (CAST of non-numeric text, division by zero,
-// overflow): below the join they are evaluated for child rows that have no
-// matching pair, so an error appears that the original plan never raised.
-// "immutable" is not synonymous with "cannot throw".
-bool DeterministicForPushdown(const Expression& expression) {
-  if (!ExpressionCannotThrowForPlanner(expression)) {
-    return false;
+template <typename Set>
+void AddTouchedSlots(const Expr& e, const Schema& sc, Set* out) {
+  if (!e) {
+    return;
   }
-  if (expression->Type() == TypeTag::kFunctionCallExp &&
-      GetFunctionVolatility(
-          expression->AsFunctionCallExpression().FuncName()) !=
-          Volatility::kImmutable) {
-    return false;
-  }
-  return std::ranges::all_of(
-      ExpressionChildren(expression),
-      [](const Expression& child) { return DeterministicForPushdown(child); });
-}
-
-size_t RowEstimate(double rows);
-
-struct Range {
-  std::optional<Value> min;
-  std::optional<Value> max;
-  // Bounds are only index seek keys (always inclusive); the scan rechecks the
-  // original predicate, so the planner deliberately does not distinguish open
-  // from closed endpoints. `<` and `<=` therefore share one estimate and no
-  // inclusivity state needs to be carried here.
-  enum class Direction : bool { kRight, kLeft };
-
-  void Update(BinaryOperation operation, const Value& value,
-              Direction direction) {
-    // A comparison against a literal NULL constant evaluates to UNKNOWN for
-    // every row, so it proves nothing about the column's range: leave the
-    // envelope unconstrained (the Selection above the scan drops the rows).
-    // Without this guard the min/max narrowing below runs Value::operator<
-    // (ExcShim) with a NULL bound and planning aborts with
-    // "Different type cannot be compared." on e.g. `WHERE a > NULL`.
-    if (value.IsNull() || value.IsCaseInsensitive() ||
-        value.type == ValueType::kArray) {
-      return;
-    }
-    switch (operation) {
-      case BinaryOperation::kEquals:
-        min = max = value;
-        return;
-      case BinaryOperation::kNotEquals:
-        // `a != v` removes a point, not a prefix: one inclusive [min,max] seek
-        // envelope cannot express both remaining sides. Widening one side to
-        // cover the hole would change the rows actually visited, so leave the
-        // bounds alone and let the residual recheck drop v. The row estimate
-        // is NOT taken from this seek envelope: ScanAlternatives prices an
-        // unconstrained scan with statistics.Rows() * filter_selectivity,
-        // which already discounts the != predicate, so a selective != does
-        // not force a full-cardinality estimate or an unbounded seek cost.
-        return;
-      case BinaryOperation::kLessThan:
-      case BinaryOperation::kGreaterThan: {
-        const bool upper = (direction == Direction::kRight &&
-                            operation == BinaryOperation::kLessThan) ||
-                           (direction == Direction::kLeft &&
-                            operation == BinaryOperation::kGreaterThan);
-        if (upper) {
-          if (!max || value < *max) {
-            max = value;
-          }
-        } else {
-          if (!min || *min < value) {
-            min = value;
-          }
-        }
-        return;
-      }
-      case BinaryOperation::kLessThanEquals:
-      case BinaryOperation::kGreaterThanEquals: {
-        const bool upper = (direction == Direction::kRight &&
-                            operation == BinaryOperation::kLessThanEquals) ||
-                           (direction == Direction::kLeft &&
-                            operation == BinaryOperation::kGreaterThanEquals);
-        // Same bounds as the strict form: endpoint inclusivity is enforced by
-        // the residual predicate, not by the seek key.
-        if (upper) {
-          if (!max || value < *max) {
-            max = value;
-          }
-        } else {
-          if (!min || *min < value) {
-            min = value;
-          }
-        }
-        return;
-      }
-      default:
-        return;
+  for (const CN& col : e->TouchedColumns()) {
+    if (const int off = sc.Offset(col); off >= 0) {
+      out->insert(ToSlot(off));
     }
   }
-};
-
-enum class JoinAlternativeKind : uint8_t {
-  kInner,
-  kSemi,
-  kAnti,
-  kLeftOuter,
-  kRightOuter,
-  kFullOuter,
-};
-
-template <typename T>
-bool Covered(const std::unordered_set<T>& available,
-             const std::unordered_set<T>& required) {
-  return std::ranges::all_of(
-      required, [&](const T& value) { return available.contains(value); });
+}
+SlotSet CollectTouchedSlots(const Expr& pred, const NEs& sel,
+                            const Schema& sc) {
+  SlotSet out;
+  AddTouchedSlots(pred, sc, &out);
+  for (const auto& item : sel) {
+    AddTouchedSlots(item.expression, sc, &out);
+  }
+  return out;
 }
 
-// Selectivity of a (possibly null) predicate; 1.0 when absent. Estimator
-// limitation: equality/range heuristics from per-column NDV, no histograms.
-double Selectivity(const TableStatistics& stats, const Schema& schema,
-                   const Expression& predicate) {
-  if (!predicate) {
-    return 1.0;
-  }
-  return std::clamp(stats.EstimateSelectivity(schema, predicate), 0.0, 1.0);
-}
-
-bool ContainsAggregateExpression(const Expression& expression) {
-  if (!expression) {
-    return false;
-  }
-  if (expression->Type() == TypeTag::kAggregateExp) {
-    return true;
-  }
-  return std::ranges::any_of(ExpressionChildren(expression),
-                             ContainsAggregateExpression);
-}
-
-bool ContainsWindowFunctionExpression(const Expression& expression) {
-  if (!expression) {
-    return false;
-  }
-  if (expression->Type() == TypeTag::kWindowFunctionExp) {
-    return true;
-  }
-  return std::ranges::any_of(ExpressionChildren(expression),
-                             ContainsWindowFunctionExpression);
-}
-
-bool CanPushLimitIntoFullScan(const Expression& filter,
-                              const PhysicalProperties& required,
-                              const cascades::RuleContext& context) {
-  if (filter || context.query == nullptr || context.query->limit_count_ == 0 ||
-      context.query->distinct_ || !context.query->grouping_keys_.empty() ||
-      !context.query->order_expressions_.empty() ||
-      // TABLESAMPLE is applied AFTER the scan, so truncating the scan input
-      // changes which rows are even eligible for sampling (REPEATABLE draws
-      // from a different population). The statement-level LimitPlan applies
-      // LIMIT to the sampled output instead.
-      !context.query->samples_.empty() ||
-      required.limit_hint == std::numeric_limits<size_t>::max() ||
-      required.limit_hint == 0) {
-    return false;
-  }
-  // Aggregation must see every input row even when its result has a LIMIT.
-  // Window functions are equally input-holistic: the default frame is the
-  // whole partition, and any frame reaching past the current row
-  // (UNBOUNDED FOLLOWING, LEAD, NTILE, CUME_DIST, ...) reads rows the
-  // limit prefix would truncate away.
-  return !std::ranges::any_of(
-             context.query->select_,
-             [](const auto& output) {
-               return ContainsAggregateExpression(output.expression) ||
-                      ContainsWindowFunctionExpression(output.expression);
-             }) &&
-         !ContainsAggregateExpression(context.query->qualify_) &&
-         !ContainsWindowFunctionExpression(context.query->qualify_);
-}
-
-std::optional<Value> IndexBoundConstantForColumn(const Column& col,
-                                                 const Value& constant) {
-  if (constant.IsNull() || constant.type != col.Type() ||
-      constant.IsUnsigned() != col.IsUnsigned() ||
-      col.Type() == ValueType::kArray) {
-    return std::nullopt;
-  }
-  if (col.GetCollation() == static_cast<uint8_t>(Collation::kCaseInsensitive)) {
-    if (constant.Collation() == static_cast<uint8_t>(Collation::kBinary)) {
-      return std::nullopt;
-    }
-    if (constant.type == ValueType::kVarChar && !constant.IsInterval()) {
-      return Value(FoldCaseForCollation(constant.value.varchar_value));
-    }
-    return constant;
-  }
-  if (constant.IsCaseInsensitive()) {
-    return std::nullopt;
-  }
-  return constant;
-}
-
-std::optional<std::pair<std::string, std::string>> LikePrefixBounds(
-    std::string_view pattern, bool case_insensitive = false) {
-  if (pattern.empty()) {
-    return std::nullopt;
-  }
-  // Any non-empty literal ASCII prefix before the first wildcard ('%', '_', or
-  // escape '\') bounds the index seek to [prefix, next_prefix), while the
-  // full LIKE predicate remains as a residual filter.
-  const size_t first_wildcard = pattern.find_first_of("%_\\");
-  const std::string_view raw_prefix = first_wildcard == std::string_view::npos
-                                          ? pattern
-                                          : pattern.substr(0, first_wildcard);
-  if (raw_prefix.empty()) {
-    return std::nullopt;
-  }
-  for (const char byte : raw_prefix) {
-    // The storage comparison currently has no collation contract. Restrict
-    // the rewrite to byte-stable ASCII so a locale/UTF-8 collation cannot
-    // turn the computed half-open range into a different language predicate.
-    if (static_cast<unsigned char>(byte) >= 0x80) {
-      return std::nullopt;
-    }
-  }
-  std::string lower = case_insensitive ? FoldCaseForCollation(raw_prefix)
-                                       : std::string(raw_prefix);
-  // All bytes are ASCII (< 0x80) by the check above, so incrementing the last
-  // byte can never carry. A trailing DEL (0x7f) is the exception: incrementing
-  // it crosses 0x80, leaving the ASCII domain the caller relies on, and this
-  // Range is an inclusive seek key, so UTF-8 lead/continuation bytes would be
-  // pulled into the seek range (the residual would drop them, but the cost
-  // would be skewed). Decline the rewrite and let the residual decide.
-  if (static_cast<unsigned char>(lower.back()) == 0x7f) {
-    return std::nullopt;
-  }
-  std::string upper = lower;
-  ++upper.back();
-  return std::pair{std::move(lower), std::move(upper)};
-}
-
-// Smallest non-NULL value in memcomparable index key order for `col`.
-// Because memcomparable NULL encodes as tag 0 (strictly below every typed
-// value) while IndexScanIterator::EncodeParts stops at Value::IsNull(), an
-// upper-only seek bound [..MinNonNullValueForColumn(col)] covers all NULL
-// entries (and at most that single boundary value, which the residual IS NULL
-// predicate rejects) while skipping the rest of the index.
-std::optional<Value> MinNonNullValueForColumn(const Column& col) {
-  switch (col.Type()) {
-    case ValueType::kInt64:
-      if (col.IsUnsigned()) {
-        return Value(int64_t{0}).WithUnsigned();
-      }
-      return Value(std::numeric_limits<int64_t>::min());
-    case ValueType::kDate:
-      return Value::DateFromDays(std::numeric_limits<int64_t>::min());
-    case ValueType::kVarChar:
-      return Value(std::string());
-    case ValueType::kBytes:
-      return Value::Bytes(std::string());
-    case ValueType::kDouble:
-      return Value(-std::numeric_limits<double>::infinity());
-    case ValueType::kNull:
-    case ValueType::kArray:
-    case ValueType::kStruct:
-    case ValueType::kNumeric:
-      return std::nullopt;
-  }
-  return std::nullopt;
-}
-
-// Memo expressions may be deeper than the original parser-bounded AST after
-// CTE inline / derived flattening, so guard these walks explicitly.
-constexpr size_t kMaxImplementationRuleDepth = 512;
 thread_local size_t tls_impl_rule_depth = 0;
-struct
-    ImplementationRuleDepthGuard {  // NOLINT(cppcoreguidelines-special-member-functions)
-  bool entered{false};
-  ImplementationRuleDepthGuard() {
-    if (tls_impl_rule_depth < kMaxImplementationRuleDepth) {
-      ++tls_impl_rule_depth;
-      entered = true;
-    }
-  }
-  ~ImplementationRuleDepthGuard() {
-    if (entered) {
-      --tls_impl_rule_depth;
-    }
-  }
+struct DepthGuard {  // NOLINT(cppcoreguidelines-special-member-functions)
+  bool entered{tls_impl_rule_depth < 512};
+  DepthGuard() { tls_impl_rule_depth += entered ? 1 : 0; }
+  ~DepthGuard() { tls_impl_rule_depth -= entered ? 1 : 0; }
 };
 
-// Rewrites column qualifiers equal to `relation` into `physical`. Scan-level
-// machinery (range extraction, executor evaluation) speaks physical table
-// names while memo conjuncts speak relation identities (Phase 8).
-Expression QualifyDown(
-    const Expression& expression,  // NOLINT(misc-no-recursion) // AST rewrite
-                                   // recursion mirrors expression tree depth;
-                                   // bounded by parser depth guard.
-    const std::string& relation, std::string_view physical) {
-  ImplementationRuleDepthGuard depth_guard;
-  if (!expression || relation == physical || !depth_guard.entered) {
-    return expression;
+template <typename Fn>
+Expr RewriteColumns(const Expr& e, Fn&& fn) {
+  DepthGuard guard;
+  if (!e || !guard.entered) {
+    return e;
   }
-  if (expression->Type() == TypeTag::kColumnValue) {
-    ColumnName column = expression->AsColumnValue().GetColumnName();
-    if (column.schema == relation) {
-      column.schema = physical;
-      return ColumnValueExp(column);
-    }
-    return expression;
+  if (e->Type() == TT::kColumnValue) {
+    return fn(e, AsCol(e));
   }
-  std::vector<Expression> children;
-  children.reserve(ExpressionChildren(expression).size());
-  for (const Expression& child : ExpressionChildren(expression)) {
-    children.push_back(QualifyDown(child, relation, physical));
-  }
-  return WithExpressionChildren(expression, std::move(children));
-}
-
-// Rewrites every column reference to its ordinal ("#<offset>") in `schema`,
-// so two spellings of the same conjunct — physical table name vs query
-// alias — canonicalize identically while predicates over different columns
-// can never collide the way qualifier-stripping allowed (t1.a = t1.b and
-// x.a = y.b both used to collapse to "a = b").  References that do not
-// resolve keep a "?"-marked spelling: distinct unresolved names still
-// compare unequal and identical ones still match.  Used by the "selection"
-// rule to recognize that the child plan already applies exactly this filter.
-Expression CanonicalizeFilterColumns(
-    const Expression& expression,
-    const Schema& schema) {  // NOLINT(misc-no-recursion) // AST rewrite
-                             // recursion mirrors expression tree depth;
-                             // bounded by parser depth guard.
-  ImplementationRuleDepthGuard depth_guard;
-  if (!expression || !depth_guard.entered) {
-    return expression;
-  }
-  if (expression->Type() == TypeTag::kColumnValue) {
-    const ColumnName column = expression->AsColumnValue().GetColumnName();
-    const int offset = schema.Offset(column);
-    return ColumnValueExp(ColumnName("", offset >= 0
-                                             ? "#" + std::to_string(offset)
-                                             : "?" + column.ToString()));
-  }
-  std::vector<Expression> children;
-  const std::vector<Expression> original = ExpressionChildren(expression);
-  children.reserve(original.size());
+  const Exprs orig = ExpressionChildren(e);
+  Exprs out;
+  out.reserve(orig.size());
   bool changed = false;
-  for (const Expression& child : original) {
-    Expression canonical = CanonicalizeFilterColumns(child, schema);
-    changed |= canonical.get() != child.get();
-    children.push_back(std::move(canonical));
+  for (const Expr& ch : orig) {
+    Expr next = RewriteColumns(ch, fn);
+    changed |= next.get() != ch.get();
+    out.push_back(std::move(next));
   }
-  return changed ? WithExpressionChildren(expression, std::move(children))
-                 : expression;
+  return changed ? WithExpressionChildren(e, std::move(out)) : e;
 }
 
-// True when both predicates select the same rows of the same child output.
-// Each side is canonicalized against the schema its columns actually
-// resolve against — the pushed filter sees the physical schema below any
-// renames, the logical predicate sees the child plan's (possibly renamed)
-// schema — so alias-vs-physical spellings of one conjunct still match while
-// different column pairs can no longer collide.
-bool SameFilterIgnoringQualifier(const Expression& left,
-                                 const Expression& right,
-                                 const Schema& left_schema,
-                                 const Schema& right_schema) {
-  if (!left || !right) {
-    return !left && !right;
+Expr RewriteQualifiers(const Expr& e, std::string_view from,
+                       std::string_view to) {
+  if (!e || from == to) {
+    return e;
   }
-  if (left->ToString() == right->ToString()) {
-    return true;
-  }
-  return CanonicalizeFilterColumns(left, left_schema)->ToString() ==
-         CanonicalizeFilterColumns(right, right_schema)->ToString();
-}
-
-// Wraps a scan-level candidate so its output schema is named by the relation
-// identity instead of the physical table (self-join support): rows stream
-// through unchanged while downstream operators resolve `alias.column`
-// references against the renamed schema.
-Plan RenameToRelation(Plan candidate, const std::string& relation,
-                      std::string_view physical) {
-  if (relation == physical) {
-    return candidate;
-  }
-  // Positional pass-through rename; IsOrderedBy translates requests back to
-  // physical names so index-provided order stays visible above the rename.
-  return std::make_shared<RelationRenamePlan>(std::move(candidate), relation,
-                                              std::string(physical));
-}
-
-bool SameColumnLayout(const Schema& left, const Schema& right) {
-  if (left.ColumnCount() != right.ColumnCount()) {
-    return false;
-  }
-  for (size_t i = 0; i < left.ColumnCount(); ++i) {
-    if (left.GetColumn(i).Name() != right.GetColumn(i).Name()) {
-      return false;
+  return RewriteColumns(e, [&](const Expr& cur, CN col) {
+    if (col.schema != from) {
+      return cur;
     }
-  }
-  return true;
+    col.schema = to;
+    return ColumnValueExp(col);
+  });
 }
 
-bool IsIdentityProjection(const Schema& child_schema,
-                          const std::vector<NamedExpression>& columns) {
-  if (columns.size() != child_schema.ColumnCount()) {
-    return false;
-  }
-  for (size_t i = 0; i < columns.size(); ++i) {
-    const Expression& expr = columns[i].expression;
-    if (!expr || expr->Type() != TypeTag::kColumnValue) {
-      return false;
-    }
-    const ColumnName& ref = expr->AsColumnValue().GetColumnName();
-    if (child_schema.Offset(ref) != static_cast<int>(i)) {
-      return false;
-    }
-  }
-  return true;
+Expr CanonicalizeFilterColumns(const Expr& e, const Schema& sc) {
+  return RewriteColumns(e, [&](const Expr&, const CN& col) {
+    const int off = sc.Offset(col);
+    return ColumnValueExp(
+        CN("", off >= 0 ? "#" + std::to_string(off) : "?" + col.ToString()));
+  });
 }
 
-Plan RemoveIdentityProjection(Plan child,
-                              const std::vector<NamedExpression>& columns) {
-  Plan projection = std::make_shared<ProjectionPlan>(child, columns);
-  return IsIdentityProjection(child->GetSchema(), columns) &&
-                 SameColumnLayout(projection->GetSchema(), child->GetSchema())
-             ? std::move(child)
-             : std::move(projection);
+bool SameFilterIgnoringQualifier(const Expr& l, const Expr& r,
+                                 const Schema& lsc, const Schema& rsc) {
+  return (!l || !r) ? (!l && !r)
+                    : (l->ToString() == r->ToString() ||
+                       CanonicalizeFilterColumns(l, lsc)->ToString() ==
+                           CanonicalizeFilterColumns(r, rsc)->ToString());
 }
 
-double EstimateDistinctRows(const Plan& input,
-                            const std::vector<Expression>& columns) {
-  const auto rows = static_cast<double>(input->GetStats().Rows());
-  if (rows <= 0.0) {
-    return 0.0;
+Plan RenameToRelation(Plan p, const std::string& rel, std::string_view phys) {
+  return rel == phys ? std::move(p)
+                     : make_shared<RelationRenamePlan>(std::move(p), rel,
+                                                       std::string(phys));
+}
+
+bool IsIdentityProjection(const Schema& sc, const NEs& cols) {
+  return cols.size() == sc.ColumnCount() &&
+         rg::all_of(std::views::iota(size_t{0}, cols.size()), [&](size_t i) {
+           return ColOff(cols[i].expression, sc) == static_cast<int>(i);
+         });
+}
+
+Plan RemoveIdentityProjection(Plan child, const NEs& cols) {
+  Plan proj = make_shared<ProjectionPlan>(child, cols);
+  const Schema& csc = child->GetSchema();
+  const Schema& psc = proj->GetSchema();
+  const bool same_layout =
+      psc.ColumnCount() == csc.ColumnCount() &&
+      rg::all_of(std::views::iota(size_t{0}, csc.ColumnCount()), [&](size_t i) {
+        return psc.GetColumn(i).Name() == csc.GetColumn(i).Name();
+      });
+  return (IsIdentityProjection(csc, cols) && same_layout) ? std::move(child)
+                                                          : std::move(proj);
+}
+
+Cols IndexKeyNames(const Index& idx, const Schema& sc, size_t start = 0) {
+  Cols out;
+  out.reserve(idx.sc_.key_.size() - start);
+  for (size_t k = start; k < idx.sc_.key_.size(); ++k) {
+    out.push_back(sc.GetColumn(idx.sc_.key_[k]).Name());
   }
-  if (columns.empty()) {
-    return rows;
+  return out;
+}
+Exprs ToColumnExprs(const Cols& cols) {
+  Exprs out;
+  out.reserve(cols.size());
+  for (const CN& col : cols) {
+    out.push_back(ColumnValueExp(col));
   }
-  const Schema& schema = input->GetSchema();
-  const TableStatistics& statistics = input->GetStats();
-  std::vector<size_t> offsets;
-  offsets.reserve(columns.size());
-  for (const Expression& column : columns) {
-    // NDV(DISTINCT(a, expr)) >= NDV(DISTINCT(a)): dropping an unresolvable
-    // key would only lower the estimate and bias aggregation/spill decisions
-    // towards the unsafe side. Fall back to the full row count as soon as any
-    // key cannot be resolved instead of estimating a partial key.
-    if (!column || column->Type() != TypeTag::kColumnValue) {
+  return out;
+}
+
+double EstimateDistinctRows(const Plan& input, const Exprs& cols) {
+  const double rows = ToD(input->GetStats().Rows());
+  if (rows <= 0.0 || cols.empty()) {
+    return rows <= 0.0 ? 0.0 : rows;
+  }
+  const Schema& sc = input->GetSchema();
+  std::vector<size_t> offs;
+  offs.reserve(cols.size());
+  for (const Expr& col : cols) {
+    const int off = ColOff(col, sc);
+    if (off < 0) {
       return rows;
     }
-    const int offset = schema.Offset(column->AsColumnValue().GetColumnName());
-    if (offset < 0) {
-      return rows;
-    }
-    offsets.push_back(static_cast<size_t>(offset));
+    offs.push_back(ToSz(off));
   }
-  if (offsets.empty()) {
-    return rows;
-  }
-  return statistics.EstimateDistinctRows(offsets);
+  return input->GetStats().EstimateDistinctRows(offs);
 }
 
-double LimitOutputRows(double input, size_t limit, size_t offset) {
-  if (input <= static_cast<double>(offset)) {
+double LimitOutputRows(double in, size_t lim, size_t off) {
+  const double rem = in - ToD(off);
+  return in <= ToD(off) ? 0 : (lim == 0 ? rem : std::min(rem, ToD(lim)));
+}
+double LimitReadRows(double in, size_t lim, size_t off) {
+  return lim == 0 ? in : std::min(in, ToD(off) + ToD(lim));
+}
+
+Plan BuildIndexScan(const Table& tbl, const Index& idx, const TS& st, Vals beg,
+                    Vals end, bool asc, const Expr& pred, const NEs& sel,
+                    const PP& req, Cols order, size_t limit_hint = kNoLimit) {
+  if (!req.require_row_position && !idx.RetainsDeletedEntries() &&
+      !idx.sc_.HasCaseInsensitiveKey() &&
+      Covered(idx.CoveredColumns(),
+              CollectTouchedSlots(pred, sel, tbl.GetSchema()))) {
+    return make_shared<IndexOnlyScanPlan>(tbl, idx, st, std::move(beg),
+                                          std::move(end), asc, pred,
+                                          std::move(order));
+  }
+  Plan scan = make_shared<IndexScanPlan>(
+      tbl, idx, st, std::move(beg), std::move(end), asc, pred, std::move(order),
+      req.require_row_position, req.wait_for_write_intent, limit_hint);
+  return idx.IsUnique() ? std::move(scan)
+                        : make_shared<IndexSkipScanPlan>(std::move(scan));
+}
+
+void ApplyLimitHint(const Plan& plan, const PP& req, const RC& ctx, double sel,
+                    double* cost, double* est_rows) {
+  if (req.limit_hint == kNoLimit || ctx.query == nullptr) {
+    return;
+  }
+  const QueryData& q = *ctx.query;
+  const double rows = ToD(req.limit_hint);
+  const double fsel = std::isfinite(sel) ? std::clamp(sel, 0.0, 1.0) : 0.01;
+  if (q.order_expressions_.empty()) {
+    if (!req.require_row_position && CanShortCircuitUnorderedLimit(q, req)) {
+      *cost = std::min(*cost, 16.0 + (rows / std::max(fsel, 1e-6)));
+      *est_rows = std::min(*est_rows, rows);
+    }
+    return;
+  }
+  if (plan->IsOrderedBy(q.order_expressions_, q.order_ascending_,
+                        q.order_nulls_first_) &&
+      c::SatisfiesOrderingCollation(plan, req) && !plan->OrderIsMeasured()) {
+    *cost = std::min(*cost, rows / std::max(fsel, 0.01));
+    *est_rows = std::min(*est_rows, rows);
+  }
+}
+
+double RangeClusteringPenalty(const TS& st, slot_t s) {
+  const double corr =
+      s < st.Columns() ? st.Column(s).ClusteringStrength() : 1.0;
+  return 1.0 + (kIndexRangeClusteringPenalty * (1.0 - corr));
+}
+bool DeliversProbeOrder(const Plan& p, const Cols& cols) {
+  return !cols.empty() &&
+         p->IsOrderedBy(ToColumnExprs(cols), Bools(cols.size(), true));
+}
+
+double EqualityPrefixRows(const TS& st, const Index& idx, const Vals& eq_vals) {
+  if (st.Rows() == 0) {
     return 0;
   }
-  const double remaining = input - static_cast<double>(offset);
-  return limit == 0 ? remaining
-                    : std::min(remaining, static_cast<double>(limit));
-}
-
-double LimitReadRows(double input, size_t limit, size_t offset) {
-  if (limit == 0) {
-    return input;
-  }
-  return std::min(input,
-                  static_cast<double>(offset) + static_cast<double>(limit));
-}
-
-Plan BuildIndexScan(const Table& table, const Index& index,
-                    const TableStatistics& statistics,
-                    std::vector<Value> begin_key, std::vector<Value> end_key,
-                    bool ascending, const Expression& predicate,
-                    const std::vector<NamedExpression>& select,
-                    bool require_row_position, bool wait_for_write_intent,
-                    std::vector<ColumnName> provided_order,
-                    size_t limit_hint = std::numeric_limits<size_t>::max()) {
-  // A caller may pass no residual predicate; match Selectivity()'s
-  // null-tolerant contract instead of dereferencing it unconditionally.
-  std::unordered_set<ColumnName> touched;
-  if (predicate) {
-    touched = predicate->TouchedColumns();
-  }
-  for (const NamedExpression& item : select) {
-    if (item.expression) {
-      touched.merge(item.expression->TouchedColumns());
-    }
-  }
-  std::unordered_set<slot_t> touched_offsets;
-  touched_offsets.reserve(touched.size());
-  for (const ColumnName& column : touched) {
-    const int offset = table.GetSchema().Offset(column);
-    if (offset >= 0) {
-      touched_offsets.insert(static_cast<slot_t>(offset));
-    }
-  }
-  if (!require_row_position && !index.RetainsDeletedEntries() &&
-      !index.sc_.HasCaseInsensitiveKey() &&
-      Covered(index.CoveredColumns(), touched_offsets)) {
-    return std::make_shared<IndexOnlyScanPlan>(
-        table, index, statistics, std::move(begin_key), std::move(end_key),
-        ascending, predicate, std::move(provided_order));
-  }
-  Plan scan = std::make_shared<IndexScanPlan>(
-      table, index, statistics, std::move(begin_key), std::move(end_key),
-      ascending, predicate, std::move(provided_order), require_row_position,
-      wait_for_write_intent, limit_hint);
-  // A range over a secondary index belongs to the skip-scan access family:
-  // the executor seeks range boundaries in the index instead of reading the
-  // table.  Covering (index-only) scans keep their dedicated node because
-  // DISTINCT planning pattern-matches on it.
-  if (!index.IsUnique()) {
-    return std::make_shared<IndexSkipScanPlan>(std::move(scan));
-  }
-  return scan;
-}
-
-// Top-K costing: an alternative that already delivers the required
-// ordering only streams limit-hint rows because the executor stack is lazy.
-void ApplyLimitHint(const Plan& plan, const PhysicalProperties& required,
-                    const cascades::RuleContext& context, double selectivity,
-                    double* local_cost, double* estimated_rows) {
-  if (required.limit_hint == std::numeric_limits<size_t>::max() ||
-      context.query == nullptr) {
-    return;
-  }
-  const auto rows = static_cast<double>(required.limit_hint);
-  const double finite_selectivity =
-      std::isfinite(selectivity) ? std::clamp(selectivity, 0.0, 1.0) : 0.01;
-  // Unordered LIMIT n: a streaming scan/filter stops as soon as `limit_hint`
-  // surviving rows are produced, so cost reflects the expected prefix read
-  // (`limit_hint / selectivity`) rather than a full table scan.
-  if (context.query->order_expressions_.empty()) {
-    if (context.query->limit_count_ == 0 || context.query->distinct_ ||
-        !context.query->grouping_keys_.empty() ||
-        !context.query->samples_.empty() || required.require_row_position ||
-        required.limit_hint == 0) {
-      return;
-    }
-    const bool holistic =
-        std::ranges::any_of(
-            context.query->select_,
-            [](const auto& output) {
-              return ContainsAggregateExpression(output.expression) ||
-                     ContainsWindowFunctionExpression(output.expression);
-            }) ||
-        ContainsAggregateExpression(context.query->qualify_) ||
-        ContainsWindowFunctionExpression(context.query->qualify_);
-    if (holistic) {
-      return;
-    }
-    *local_cost = std::min(*local_cost,
-                           16.0 + (rows / std::max(finite_selectivity, 1e-6)));
-    *estimated_rows = std::min(*estimated_rows, rows);
-    return;
-  }
-  if (!plan->IsOrderedBy(context.query->order_expressions_,
-                         context.query->order_ascending_,
-                         context.query->order_nulls_first_)) {
-    return;
-  }
-  // A matching key list produced under another collation is not the required
-  // order, so it cannot justify the early-stop discount either.
-  if (!cascades::SatisfiesOrderingCollation(plan, required)) {
-    return;
-  }
-  // The discount models "stop the scan after the requested prefix". Only a
-  // structurally ordered scan can: a measured clustered order saves a sort, but
-  // the LIMIT stays above a scan that still walks the whole chain, so
-  // discounting it would price a full read as a prefix read.
-  if (plan->OrderIsMeasured()) {
-    return;
-  }
-  // Even a contradictory filter may need to inspect the complete ordered
-  // input before proving that it yields no rows; retain a small floor instead
-  // of treating it as a zero-cost access path.
-  *local_cost =
-      std::min(*local_cost, rows / std::max(finite_selectivity, 0.01));
-  *estimated_rows = std::min(*estimated_rows, rows);
-}
-
-// Clustering penalty for range index scans. A range scan
-// over a physically clustered column reads heap rows mostly sequentially,
-// while the same range over randomly ordered rows pays a seek per row.
-// Point lookups (full equality prefix) are excluded by the caller: they
-// fetch scattered rows either way, so correlation carries no signal there.
-// The penalty is multiplicative on the heap-fetch portion and bounded at
-// 1+k for a fully uncorrelated column.
-inline constexpr double kIndexRangeClusteringPenalty = 2.0;
-
-// Covering (index-only) scans read the index alone: no heap fetch per row,
-// and the executor skips version resolution entirely on chain-free pages
-// (the index-only visibility map).  Price them as a fraction of a heap row
-// touch so they win against a non-covering alternative of the same range and
-// stay competitive with the sequential full scan.
-inline constexpr double kCoveringIndexCostFactor = 0.5;
-// A non-covering index row also pays a heap lookup, visibility resolution and
-// row reconstruction. PAX full scans amortize those costs over whole batches.
-inline constexpr double kIndexHeapFetchCost = 4.0;
-
-double RangeClusteringPenalty(const TableStatistics& statistics, slot_t slot) {
-  double correlation = 1.0;
-  if (slot < statistics.Columns()) {
-    correlation = statistics.Column(slot).ClusteringStrength();
-  }
-  return 1.0 + (kIndexRangeClusteringPenalty * (1.0 - correlation));
-}
-
-// Lookup locality (Phase 2 "ソート済み外側からのlookup locality").  When the
-// outer side already arrives in the probe key order, consecutive probes either
-// land on the leaf the previous one used or on the one next to it, so the
-// looked-up run position stays hot in the index scan instead
-// of being re-read per row.  True when `plan` delivers `columns` ascending; the
-// probe's own left-column names are handed over unchanged because every
-// IsOrderedBy implementation resolves the qualified and unqualified spellings.
-//
-// A measured order (the clustered-scan claim) counts here.  The reason costing
-// keeps measured orders out of the LIMIT early-stop discount -- "the scan
-// already walked a whole chain to obtain the order" -- says the ORDER was not
-// earned; it does not say the order is absent.  The probe really does receive
-// sorted keys, so the locality is real, and a statement that folded such a
-// claim is kept out of the compiled-plan cache anyway.
-bool DeliversProbeOrder(const Plan& plan,
-                        const std::vector<ColumnName>& columns) {
-  if (columns.empty()) {
-    return false;
-  }
-  std::vector<Expression> order;
-  order.reserve(columns.size());
-  for (const ColumnName& column : columns) {
-    order.push_back(ColumnValueExp(column));
-  }
-  return plan->IsOrderedBy(order, std::vector<bool>(columns.size(), true));
-}
-
-// Multiplier on the per-probe half of an index nested-loop join's cost when
-// the outer side delivers the probe order.  Only the probe is discounted: the
-// rows the probe hands back and their assembly cost the same either way.
-inline constexpr double kOrderedLookupProbeFactor = 0.75;
-
-// Independent-column statistics are sufficient to distinguish two common
-// composite-index choices even without multi-column histograms.  In
-// particular, (warehouse,district,customer,order) is far narrower for three
-// equality predicates than (warehouse,district,order).  Costing only the
-// first key made both look identical and a LIMIT 1 tie selected the latter,
-// scanning and sorting an entire TPC-C district.
-double EqualityPrefixRows(const TableStatistics& statistics, const Index& index,
-                          const std::vector<Value>& equality_values) {
-  if (statistics.Rows() == 0) {
-    return 0;
-  }
-  auto rows = static_cast<double>(statistics.Rows());
-  for (size_t key = 0;
-       key < equality_values.size() && key < index.sc_.key_.size(); ++key) {
-    const slot_t column = index.sc_.key_[key];
-    if (column >= statistics.Columns()) {
-      break;
-    }
-    const ColumnStats& stats = statistics.Column(column);
-    double selectivity = 1.0;
-    if (!stats.Unmeasured()) {
-      const double frequency = stats.EstimateEqual(equality_values[key]);
-      // EstimateEqual is a row count among non-NULL values, while the prefix
-      // starts from the table's total row count. Divide by that same total so
-      // NULL mass reduces the equality selectivity (and an all-NULL measured
-      // column estimates zero matches).
-      selectivity = frequency / static_cast<double>(statistics.Rows());
-    }
-    rows *= std::clamp(selectivity, 0.0, 1.0);
+  double rows = ToD(st.Rows());
+  const size_t n = std::min(eq_vals.size(), idx.sc_.key_.size());
+  for (size_t k = 0; k < n && idx.sc_.key_[k] < st.Columns(); ++k) {
+    const ColumnStats& cs = st.Column(idx.sc_.key_[k]);
+    const double sel =
+        cs.Unmeasured() ? 1.0 : cs.EstimateEqual(eq_vals[k]) / ToD(st.Rows());
+    rows *= std::clamp(sel, 0.0, 1.0);
   }
   return rows;
 }
 
-std::optional<std::vector<std::vector<Value>>> DisjunctiveIndexPrefixes(
-    const Expression& filter, const Schema& schema, const Index& index) {
-  const std::vector<Expression> disjuncts =
-      relational_detail::SplitDisjuncts(filter);
-  if (disjuncts.size() < 2) {
-    return std::nullopt;
-  }
-  std::vector<std::vector<Value>> prefixes;
-  prefixes.reserve(disjuncts.size());
-  size_t common_size = 0;
-  for (const Expression& disjunct : disjuncts) {
-    std::unordered_map<slot_t, Value> equalities;
-    for (const Expression& conjunct : SplitConjuncts(disjunct)) {
-      if (!conjunct || conjunct->Type() != TypeTag::kBinaryExp) {
-        continue;
-      }
-      const auto& binary = conjunct->AsBinaryExpression();
-      if (binary.Op() != BinaryOperation::kEquals || !binary.Left() ||
-          !binary.Right()) {
-        continue;
-      }
-      const ColumnValue* column = nullptr;
-      const ConstantValue* constant = nullptr;
-      if (binary.Left()->Type() == TypeTag::kColumnValue &&
-          binary.Right()->Type() == TypeTag::kConstantValue) {
-        column = &binary.Left()->AsColumnValue();
-        constant = &binary.Right()->AsConstantValue();
-      } else if (binary.Right()->Type() == TypeTag::kColumnValue &&
-                 binary.Left()->Type() == TypeTag::kConstantValue) {
-        column = &binary.Right()->AsColumnValue();
-        constant = &binary.Left()->AsConstantValue();
-      }
-      if (column == nullptr || constant == nullptr) {
-        continue;
-      }
-      const int offset = schema.Offset(column->GetColumnName());
-      if (offset >= 0) {
-        const Column& col = schema.GetColumn(static_cast<size_t>(offset));
-        if (auto bound =
-                IndexBoundConstantForColumn(col, constant->GetValue())) {
-          equalities.insert_or_assign(static_cast<slot_t>(offset),
-                                      std::move(*bound));
-        }
-      }
-    }
-    std::vector<Value> prefix;
-    prefix.reserve(index.sc_.key_.size());
-    for (slot_t slot : index.sc_.key_) {
-      const auto value = equalities.find(slot);
-      if (value == equalities.end()) {
-        break;
-      }
-      prefix.push_back(value->second);
-    }
-    if (prefix.empty()) {
-      return std::nullopt;
-    }
-    if (common_size == 0) {
-      common_size = prefix.size();
-    } else if (prefix.size() != common_size) {
-      return std::nullopt;
-    }
-    prefixes.push_back(std::move(prefix));
-  }
-  std::ranges::sort(prefixes);
-  prefixes.erase(std::ranges::unique(prefixes).begin(), prefixes.end());
-  if (prefixes.size() != disjuncts.size()) {
-    // Overlapping prefixes could emit a physical row more than once.
-    return std::nullopt;
-  }
-  return prefixes;
-}
-
-std::unordered_map<slot_t, Range> ComparisonRanges(const Expression& predicate,
-                                                   const Schema& schema) {
-  std::unordered_map<slot_t, Range> result;
-  for (const Expression& conjunct : SplitConjuncts(predicate)) {
-    if (!conjunct) {
-      continue;
-    }
-    if (conjunct->Type() == TypeTag::kUnaryExp) {
-      const auto& unary = conjunct->AsUnaryExpression();
-      if (unary.Op() == UnaryOperation::kIsNull && unary.Child() &&
-          unary.Child()->Type() == TypeTag::kColumnValue) {
-        const int offset =
-            schema.Offset(unary.Child()->AsColumnValue().GetColumnName());
-        if (offset >= 0) {
-          const Column& col = schema.GetColumn(static_cast<size_t>(offset));
-          if (const auto bound = MinNonNullValueForColumn(col)) {
-            Range& range = result[static_cast<slot_t>(offset)];
-            if (!range.max || *bound < *range.max) {
-              range.max = *bound;
-            }
-          }
-        }
-      }
-      continue;
-    }
-    if (conjunct->Type() != TypeTag::kBinaryExp) {
-      continue;
-    }
-    const auto& binary = conjunct->AsBinaryExpression();
-    if (binary.Op() == BinaryOperation::kLike && binary.Left() &&
-        binary.Right() && binary.Left()->Type() == TypeTag::kColumnValue &&
-        binary.Right()->Type() == TypeTag::kConstantValue) {
-      const Value& pattern = binary.Right()->AsConstantValue().GetValue();
-      const int offset =
-          schema.Offset(binary.Left()->AsColumnValue().GetColumnName());
-      if (offset >= 0 && !pattern.IsNull() &&
-          pattern.type == ValueType::kVarChar) {
-        const Column& col = schema.GetColumn(static_cast<size_t>(offset));
-        const bool col_ci = col.GetCollation() ==
-                            static_cast<uint8_t>(Collation::kCaseInsensitive);
-        const bool pattern_ok =
-            col_ci ? pattern.Collation() !=
-                         static_cast<uint8_t>(Collation::kBinary)
-                   : !pattern.IsCaseInsensitive();
-        if (col.Type() == ValueType::kVarChar && pattern_ok) {
-          if (const auto bounds =
-                  LikePrefixBounds(pattern.value.varchar_value, col_ci)) {
-            Range& range = result[static_cast<slot_t>(offset)];
-            const Value lower(std::string(bounds->first));
-            const Value upper(std::string(bounds->second));
-            if (!range.min || *range.min < lower) {
-              range.min = lower;
-            }
-            if (!range.max || upper < *range.max) {
-              range.max = upper;
-            }
-          }
-        }
-      }
-      continue;
-    }
-    if (!IsComparison(binary.Op()) || !binary.Left() || !binary.Right()) {
-      continue;
-    }
-    const ColumnValue* column = nullptr;
-    const ConstantValue* constant = nullptr;
-    Range::Direction direction = Range::Direction::kRight;
-    if (binary.Left()->Type() == TypeTag::kColumnValue &&
-        binary.Right()->Type() == TypeTag::kConstantValue) {
-      column = &binary.Left()->AsColumnValue();
-      constant = &binary.Right()->AsConstantValue();
-    } else if (binary.Left()->Type() == TypeTag::kConstantValue &&
-               binary.Right()->Type() == TypeTag::kColumnValue) {
-      column = &binary.Right()->AsColumnValue();
-      constant = &binary.Left()->AsConstantValue();
-      direction = Range::Direction::kLeft;
-    }
-    if (column == nullptr || constant == nullptr) {
-      continue;
-    }
-    const int offset = schema.Offset(column->GetColumnName());
-    if (offset < 0) {
-      continue;
-    }
-    const Column& col = schema.GetColumn(static_cast<size_t>(offset));
-    const auto bound = IndexBoundConstantForColumn(col, constant->GetValue());
-    if (!bound) {
-      continue;
-    }
-    result[static_cast<slot_t>(offset)].Update(binary.Op(), *bound, direction);
-  }
-  return result;
-}
-
-std::vector<PlanAlternative> ScanAlternatives(
-    const cascades::Memo& memo, cascades::GroupId group,
-    const cascades::LogicalExpression& logical,
-    const PhysicalProperties& required, const cascades::RuleContext& context,
-    bool include_indexes, bool include_full_scan) {
-  if (memo.Get(group).sample_barrier) {
-    return {};
-  }
-  // Materialized CTE singletons (M4) carry a stray kScan alongside their
-  // kValues leaf; with no catalog objects the scan offers no alternative
-  // (the kValues implementation wins by default).
-  std::string relation = logical.table;
-  if (const auto& tag = memo.Get(group).tag;
-      tag.starts_with("self_join_win_base:")) {
-    constexpr std::string_view kPrefix = "self_join_win_base:";
-    const size_t colon1 = tag.find(':', kPrefix.size());
-    if (colon1 != std::string::npos) {
-      size_t rel_len = 0;
-      bool valid_len = colon1 > kPrefix.size();
-      for (size_t i = kPrefix.size(); i < colon1 && valid_len; ++i) {
-        if (tag[i] < '0' || tag[i] > '9') {
-          valid_len = false;
-        } else {
-          rel_len = (rel_len * 10) + static_cast<size_t>(tag[i] - '0');
-        }
-      }
-      if (valid_len && colon1 + 1 + rel_len <= tag.size()) {
-        relation = tag.substr(colon1 + 1, rel_len);
-      }
-    }
-  }
-  auto table_it = context.tables.find(relation);
-  auto statistics_it = context.statistics.find(relation);
-  if (table_it == context.tables.end() ||
-      statistics_it == context.statistics.end()) {
-    for (const std::string& rel : memo.Get(group).relations) {
-      const auto cand_tbl = context.tables.find(rel);
-      const auto cand_stats = context.statistics.find(rel);
-      if (cand_tbl != context.tables.end() &&
-          cand_stats != context.statistics.end() &&
-          cand_tbl->second->GetSchema().Name() == logical.table) {
-        relation = rel;
-        table_it = cand_tbl;
-        statistics_it = cand_stats;
-        break;
-      }
-    }
-  }
-  if (table_it == context.tables.end() ||
-      statistics_it == context.statistics.end()) {
-    return {};
-  }
-  const Table& table = *table_it->second;
-  const TableStatistics& statistics = *statistics_it->second;
-  const Schema& schema = table.GetSchema();
-  const std::string_view physical = schema.Name();
-  // The group filter carries the single-relation conjuncts of the WHERE
-  // clause; it must be applied in full because the root
-  // SelectionPlan wrap no longer exists. Conjuncts speak relation identities
-  // while scan machinery speaks physical table names, so translate down.
-  Expression filter = QualifyDown(memo.Get(group).filter, relation, physical);
-  // Canonicalize the neutral predicate before access-path costing. Keeping a
-  // literal TRUE as a non-null filter would disable safe unordered LIMIT
-  // pushdown into FullScan even though it cannot reject a row.
-  if (filter && filter->Type() == TypeTag::kConstantValue &&
-      filter->AsConstantValue().GetValue().Truthy()) {
-    filter = nullptr;
-  }
-  // The scan predicate handed to the executor: the group filter, or the
-  // neutral `true` constant when the group has none.
-  const Expression scan_predicate =
-      filter ? filter : ConstantValueExp(Value(true));
-  const bool no_filter =
-      !filter || (filter->Type() == TypeTag::kConstantValue &&
-                  filter->AsConstantValue().GetValue().Truthy());
-  std::vector<NamedExpression> fallback_select;
-  fallback_select.reserve(schema.ColumnCount());
-  if (const auto found = context.scan_projections.find(relation);
-      found != context.scan_projections.end()) {
-    // An empty required-column list is meaningful: queries such as
-    // COUNT(*) do not need heap payload columns at all. Keep it empty so a
-    // covering index can be selected instead of expanding it back to every
-    // table column.
-    fallback_select = found->second;
-  } else {
-    for (size_t i = 0; i < schema.ColumnCount(); ++i) {
-      fallback_select.emplace_back(schema.GetColumn(i).Name());
-    }
-  }
-  // Exposes the candidate under the relation identity so self-joins of one
-  // physical table stay distinguishable downstream (no-op when unaliased).
-  const auto finalize = [&relation, &physical](const Plan& plan) {
-    return RenameToRelation(plan, relation, physical);
-  };
-
-  const double filter_selectivity = Selectivity(statistics, schema, filter);
-
-  // A descending leading ORDER BY key is deliverable natively: the LSM index
-  // iterator walks the range backwards with a stable leaf cache.  Offer a
-  // reverse twin only when the root ordering actually asks for it so unordered
-  // queries keep a stable candidate set (the forward twin is always emitted
-  // first).
-  const bool wants_descending = [&] {
-    if (required.ordering.empty()) {
-      return false;
-    }
-    if (!required.sort_ascending.empty()) {
-      return !required.sort_ascending.front();
-    }
-    if (context.query == nullptr) {
-      return false;
-    }
-    const std::vector<bool>& ascending = context.query->order_ascending_;
-    if (ascending.empty() || ascending.size() < required.ordering.size()) {
-      return false;
-    }
-    return !ascending.front();
-  }();
-
-  std::vector<PlanAlternative> candidates;
-  if (include_indexes) {
-    std::unordered_map<slot_t, Range> ranges;
-    // Constant IN lists per column (post-Phase 8 follow-up #3): each distinct
-    // value becomes one point-lookup range on a leading index key.
-    std::unordered_map<slot_t, std::vector<Value>> point_sets;
-    const std::vector<Expression> filter_conjuncts = SplitConjuncts(filter);
-    std::vector<Expression> disjunctions;
-    disjunctions.reserve(filter_conjuncts.size());
-    std::vector<Expression> range_predicates;
-    range_predicates.reserve(filter_conjuncts.size());
-    for (const Expression& conjunct : filter_conjuncts) {
-      if (conjunct->Type() == TypeTag::kBinaryExp &&
-          conjunct->AsBinaryExpression().Op() == BinaryOperation::kOr) {
-        disjunctions.push_back(conjunct);
-      }
-      if (conjunct->Type() == TypeTag::kInExp) {
-        const auto& in = conjunct->AsInExpression();
-        if (in.child_ == nullptr ||
-            in.child_->Type() != TypeTag::kColumnValue || in.list_.empty()) {
-          continue;
-        }
-        bool all_constant = true;
-        for (const Expression& item : in.list_) {
-          if (item->Type() != TypeTag::kConstantValue) {
-            all_constant = false;
-            break;
-          }
-        }
-        if (!all_constant) {
-          continue;
-        }
-        const int offset =
-            schema.Offset(in.child_->AsColumnValue().GetColumnName());
-        if (offset < 0) {
-          continue;
-        }
-        const Column& col = schema.GetColumn(static_cast<size_t>(offset));
-        std::vector<Value> points;
-        points.reserve(in.list_.size());
-        bool indexable = true;
-        for (const Expression& item : in.list_) {
-          const Value& point = item->AsConstantValue().GetValue();
-          // A NULL point can never satisfy an equality seek; keeping it
-          // would also break the sort below (NULL is not ordered against
-          // typed values).
-          if (point.IsNull()) {
-            continue;
-          }
-          const auto bound = IndexBoundConstantForColumn(col, point);
-          if (!bound) {
-            indexable = false;
-            break;
-          }
-          points.push_back(*bound);
-        }
-        if (indexable && !points.empty()) {
-          auto& bucket = point_sets[static_cast<slot_t>(offset)];
-          bucket.insert(bucket.end(), std::make_move_iterator(points.begin()),
-                        std::make_move_iterator(points.end()));
-        }
-        continue;
-      }
-      if (conjunct->Type() == TypeTag::kUnaryExp) {
-        const auto& unary = conjunct->AsUnaryExpression();
-        if (unary.Op() == UnaryOperation::kIsNull && unary.Child() &&
-            unary.Child()->Type() == TypeTag::kColumnValue) {
-          const int offset =
-              schema.Offset(unary.Child()->AsColumnValue().GetColumnName());
-          if (offset >= 0) {
-            const Column& col = schema.GetColumn(static_cast<size_t>(offset));
-            if (const auto bound = MinNonNullValueForColumn(col)) {
-              Range& range = ranges[static_cast<slot_t>(offset)];
-              if (!range.max || *bound < *range.max) {
-                range.max = *bound;
-              }
-              range_predicates.push_back(conjunct);
-            }
-          }
-        }
-        continue;
-      }
-      if (conjunct->Type() != TypeTag::kBinaryExp) {
-        continue;
-      }
-      const auto& binary = conjunct->AsBinaryExpression();
-      if (binary.Op() == BinaryOperation::kLike && binary.Left() &&
-          binary.Right() && binary.Left()->Type() == TypeTag::kColumnValue &&
-          binary.Right()->Type() == TypeTag::kConstantValue) {
-        const Value& pattern = binary.Right()->AsConstantValue().GetValue();
-        const int offset =
-            schema.Offset(binary.Left()->AsColumnValue().GetColumnName());
-        if (offset >= 0 && !pattern.IsNull() &&
-            pattern.type == ValueType::kVarChar) {
-          const Column& col = schema.GetColumn(static_cast<size_t>(offset));
-          const bool col_ci = col.GetCollation() ==
-                              static_cast<uint8_t>(Collation::kCaseInsensitive);
-          const bool pattern_ok =
-              col_ci ? pattern.Collation() !=
-                           static_cast<uint8_t>(Collation::kBinary)
-                     : !pattern.IsCaseInsensitive();
-          // LIKE bounds are VARCHAR-encoded; they can only probe a
-          // VARCHAR column's index.  On any other column the seek would
-          // silently return nothing where the residual predicate should
-          // have raised a type error.
-          if (col.Type() == ValueType::kVarChar && pattern_ok) {
-            if (const auto bounds =
-                    LikePrefixBounds(pattern.value.varchar_value, col_ci)) {
-              Range& range = ranges[static_cast<slot_t>(offset)];
-              const Value lower(std::string(bounds->first));
-              const Value upper(std::string(bounds->second));
-              if (!range.min || *range.min < lower) {
-                range.min = lower;
-              }
-              if (!range.max || upper < *range.max) {
-                range.max = upper;
-              }
-              range_predicates.push_back(conjunct);
-            }
-          }
-        }
-        continue;
-      }
-      if (!IsComparison(binary.Op()) || !binary.Left() || !binary.Right()) {
-        continue;
-      }
-
-      const ColumnValue* column = nullptr;
-      const ConstantValue* constant = nullptr;
-      Range::Direction direction = Range::Direction::kRight;
-      if (binary.Left()->Type() == TypeTag::kColumnValue &&
-          binary.Right()->Type() == TypeTag::kConstantValue) {
-        column = &binary.Left()->AsColumnValue();
-        constant = &binary.Right()->AsConstantValue();
-      } else if (binary.Left()->Type() == TypeTag::kConstantValue &&
-                 binary.Right()->Type() == TypeTag::kColumnValue) {
-        column = &binary.Right()->AsColumnValue();
-        constant = &binary.Left()->AsConstantValue();
-        direction = Range::Direction::kLeft;
-      }
-      if (column == nullptr || constant == nullptr) {
-        continue;
-      }
-      const int offset = schema.Offset(column->GetColumnName());
-      if (offset < 0) {
-        continue;
-      }
-      const Column& col = schema.GetColumn(static_cast<size_t>(offset));
-      const auto bound = IndexBoundConstantForColumn(col, constant->GetValue());
-      if (!bound) {
-        continue;
-      }
-      ranges[static_cast<slot_t>(offset)].Update(binary.Op(), *bound,
-                                                 direction);
-      range_predicates.push_back(conjunct);
-    }
-
-    // The AND bitmap below scans every index for a leading-key range, so its
-    // candidate does not depend on the loop's current index: build it once
-    // instead of once per qualifying index (k identical alternatives would
-    // multiply rule time and eat the memo's expression cap).
-    const bool can_prefilter_conjunction =
-        !ranges.empty() && (!disjunctions.empty() || !point_sets.empty()) &&
-        SafeToReduceEvaluationCountWithSchema(filter, schema);
-    bool and_bitmap_built = false;
-    for (size_t index_offset = 0; index_offset < table.IndexCount();
-         ++index_offset) {
-      const Index& index = table.GetIndex(index_offset);
-
-      // An unconstrained covering index is a valid access path as well.  It
-      // is especially important for COUNT(*) and for ORDER BY/LIMIT shapes:
-      // the index can provide the required order and the lazy executor can
-      // stop after the requested prefix without touching the heap.  A
-      // filtered ordered LIMIT can also stop early after checking residual
-      // predicates. Its cost must account for rejected heap rows.
-      const bool ordered_limit =
-          !required.ordering.empty() &&
-          required.limit_hint != std::numeric_limits<size_t>::max();
-      if (no_filter || ordered_limit) {
-        std::vector<ColumnName> full_index_order;
-        full_index_order.reserve(index.sc_.key_.size());
-        for (const slot_t slot : index.sc_.key_) {
-          full_index_order.push_back(schema.GetColumn(slot).Name());
-        }
-        for (const bool scan_ascending : {true, false}) {
-          // The forward twin is unconditional; the reverse twin appears only
-          // when the query ordering is descending, keeping unordered
-          // candidate sets unchanged.
-          if (!scan_ascending && !wants_descending) {
-            break;
-          }
-          Plan unconstrained = BuildIndexScan(
-              table, index, statistics, {}, {}, scan_ascending, scan_predicate,
-              fallback_select, required.require_row_position,
-              required.wait_for_write_intent, full_index_order,
-              required.limit_hint);
-          // Detect covering before finalize wraps the node (aliased
-          // relations get a rename node that hides the scan type).
-          const bool covering = std::dynamic_pointer_cast<IndexOnlyScanPlan>(
-                                    unconstrained) != nullptr;
-          unconstrained = finalize(unconstrained);
-          double unconstrained_cost =
-              static_cast<double>(statistics.Rows()) *
-              (covering ? kCoveringIndexCostFactor : kIndexHeapFetchCost);
-          if (covering && !index.sc_.key_.empty()) {
-            const std::vector<size_t> key_slots(index.sc_.key_.begin(),
-                                                index.sc_.key_.end());
-            // Key transitions pay for cursor navigation and list decoding;
-            // duplicate entries amortize that work until the next key.
-            unconstrained_cost +=
-                4.0 * statistics.EstimateDistinctRows(key_slots);
-          }
-          double output_rows =
-              static_cast<double>(statistics.Rows()) * filter_selectivity;
-          ApplyLimitHint(unconstrained, required, context, filter_selectivity,
-                         &unconstrained_cost, &output_rows);
-          candidates.push_back(PlanAlternative{.plan = std::move(unconstrained),
-                                               .local_cost = unconstrained_cost,
-                                               .estimated_rows = output_rows});
-        }
-      }
-
-      // Combine independent bitmap index scans before fetching heap rows.
-      // The final predicate is still rechecked by BitmapHeapScan, so the
-      // bitmap is only an access-path optimization and never a semantic
-      // shortcut.  Each participating index needs its range on the leading
-      // key: single-key indexes qualify directly, composite indexes when the
-      // leading column carries the bound (a leading-prefix range scan is
-      // well defined; deeper-key bounds need a prefix equality proof and are
-      // left to the regular range scan).  At most one index per leading key
-      // slot participates: two indexes sharing the leading column produce
-      // near-identical bitmaps whose AND cannot beat the regular composite
-      // range scan (e.g. TPC-C customer lookups hit the (w,d,id) primary
-      // index, not two overlapping w-prefix bitmaps).
-      auto leading_key_range =
-          [&](const Index& candidate) -> const std::pair<const slot_t, Range>* {
-        if (candidate.sc_.key_.empty()) {
-          return nullptr;
-        }
-        const auto found = ranges.find(candidate.sc_.key_.front());
-        if (found == ranges.end() ||
-            (!found->second.min && !found->second.max)) {
-          return nullptr;
-        }
-        return &*found;
-      };
-      // Bitmap heap scans fetch rows by position through the snapshot read
-      // path with no write-intent acquisition, so they cannot serve a DML
-      // source that must lock and re-resolve each row's committed head
-      // (same restriction as index-only scans).
-      if (!and_bitmap_built && !required.require_row_position && filter &&
-          leading_key_range(index) != nullptr) {
-        and_bitmap_built = true;
-        // AND: every independent indexed predicate contributes one bitmap.
-        std::vector<BitmapIndexRange> and_ranges;
-        and_ranges.reserve(table.IndexCount());
-        std::unordered_set<slot_t> seen_leading_slots;
-        seen_leading_slots.reserve(table.IndexCount());
-        for (size_t other_offset = 0; other_offset < table.IndexCount();
-             ++other_offset) {
-          const Index& other = table.GetIndex(other_offset);
-          const auto* const other_range = leading_key_range(other);
-          if (other_range == nullptr ||
-              !seen_leading_slots.insert(other.sc_.key_.front()).second) {
-            continue;
-          }
-          BitmapIndexRange range;
-          range.index = &other;
-          if (other_range->second.min) {
-            range.begin_key.push_back(*other_range->second.min);
-          }
-          if (other_range->second.max) {
-            range.end_key.push_back(*other_range->second.max);
-          }
-          and_ranges.push_back(std::move(range));
-        }
-        if (and_ranges.size() >= 2 &&
-            relational_detail::SplitDisjuncts(filter).size() == 1) {
-          std::vector<Expression> index_predicates;
-          for (const Expression& conjunct : range_predicates) {
-            std::optional<slot_t> constrained_slot;
-            bool only_one_slot = true;
-            for (const ColumnName& column : conjunct->TouchedColumns()) {
-              const int offset = schema.Offset(column);
-              if (offset < 0) {
-                only_one_slot = false;
-                break;
-              }
-              const auto slot = static_cast<slot_t>(offset);
-              if (constrained_slot && *constrained_slot != slot) {
-                only_one_slot = false;
-                break;
-              }
-              constrained_slot = slot;
-            }
-            if (only_one_slot && constrained_slot &&
-                seen_leading_slots.contains(*constrained_slot)) {
-              index_predicates.push_back(conjunct);
-            }
-          }
-          const double index_selectivity = Selectivity(
-              statistics, schema, CombineConjuncts(index_predicates));
-          const double bitmap_rows = std::max(
-              1.0, static_cast<double>(statistics.Rows()) * index_selectivity);
-          const double index_access = std::max(
-              1.0, bitmap_rows * static_cast<double>(and_ranges.size()));
-          Plan bitmap = std::make_shared<BitmapScanPlan>(
-              table, statistics, std::move(and_ranges), BitmapCombine::kAnd,
-              scan_predicate, RowEstimate(bitmap_rows),
-              RowEstimate(index_access + bitmap_rows));
-          if (fallback_select.size() != bitmap->GetSchema().ColumnCount()) {
-            bitmap = std::make_shared<ProjectionPlan>(bitmap, fallback_select);
-          }
-          bitmap = finalize(bitmap);
-          candidates.push_back(PlanAlternative{
-              .plan = std::move(bitmap),
-              .local_cost =
-                  std::max(1.0, index_access * 0.25 + bitmap_rows * 0.25),
-              .estimated_rows = bitmap_rows});
-        }
-      }
-
-      // Each top-level OR conjunct can supply bitmap ranges, even when a
-      // rewrite has added an enclosing range. Recheck the full predicate.
-      if (!required.require_row_position && index.sc_.key_.size() == 1) {
-        for (const Expression& disjunction : disjunctions) {
-          if (disjunction != filter && !can_prefilter_conjunction) {
-            continue;
-          }
-          const auto disjuncts = relational_detail::SplitDisjuncts(disjunction);
-          std::vector<BitmapIndexRange> or_ranges;
-          or_ranges.reserve(disjuncts.size());
-          for (const Expression& disjunct : disjuncts) {
-            const auto disjunct_ranges = ComparisonRanges(disjunct, schema);
-            const auto found = disjunct_ranges.find(index.sc_.key_.front());
-            if (found == disjunct_ranges.end() ||
-                (!found->second.min && !found->second.max)) {
-              or_ranges.clear();
-              break;
-            }
-            BitmapIndexRange range;
-            range.index = &index;
-            if (found->second.min) {
-              range.begin_key.push_back(*found->second.min);
-            }
-            if (found->second.max) {
-              range.end_key.push_back(*found->second.max);
-            }
-            or_ranges.push_back(std::move(range));
-          }
-          if (or_ranges.size() == disjuncts.size()) {
-            const double bitmap_rows =
-                std::max(1.0, filter_selectivity *
-                                  static_cast<double>(statistics.Rows()));
-            const double index_access =
-                std::max(1.0, static_cast<double>(statistics.Rows()));
-            Plan bitmap = std::make_shared<BitmapScanPlan>(
-                table, statistics, std::move(or_ranges), BitmapCombine::kOr,
-                scan_predicate, RowEstimate(bitmap_rows),
-                RowEstimate(index_access + bitmap_rows));
-            if (fallback_select.size() != bitmap->GetSchema().ColumnCount()) {
-              bitmap =
-                  std::make_shared<ProjectionPlan>(bitmap, fallback_select);
-            }
-            bitmap = finalize(bitmap);
-            candidates.push_back(PlanAlternative{
-                .plan = std::move(bitmap),
-                .local_cost =
-                    std::max(1.0, index_access * 0.25 + bitmap_rows * 0.25),
-                .estimated_rows = bitmap_rows});
-          }
-        }
-      }
-
-      // OR-of-conjunctions over distinct composite-key prefixes is a union
-      // of disjoint index ranges.  This keeps batched OLTP DML on its indexes
-      // instead of turning `(...pk...) OR (...pk...)` into a table scan.
-      if (const auto prefixes =
-              DisjunctiveIndexPrefixes(filter, schema, index)) {
-        std::vector<std::pair<std::vector<Value>, std::vector<Value>>>
-            scan_ranges;
-        scan_ranges.reserve(prefixes->size());
-        double access_rows = 0;
-        for (const std::vector<Value>& prefix : *prefixes) {
-          scan_ranges.emplace_back(prefix, prefix);
-          access_rows += EqualityPrefixRows(statistics, index, prefix);
-        }
-        // The prefixes are sorted, disjoint and of equal size, so every
-        // entry of one range precedes every entry of the next: scanning the
-        // ranges in sequence delivers the index key order.  Advertise the
-        // full key list so an ORDER BY on the key (or any prefix) needs no
-        // Sort.
-        std::vector<ColumnName> prefix_order;
-        prefix_order.reserve(index.sc_.key_.size());
-        for (const slot_t slot : index.sc_.key_) {
-          prefix_order.push_back(schema.GetColumn(slot).Name());
-        }
-        Plan disjunctive = std::make_shared<IndexScanPlan>(
-            table, index, statistics, std::move(scan_ranges), true,
-            scan_predicate, std::move(prefix_order),
-            required.require_row_position, required.wait_for_write_intent);
-        if (fallback_select.size() != disjunctive->GetSchema().ColumnCount()) {
-          disjunctive =
-              std::make_shared<ProjectionPlan>(disjunctive, fallback_select);
-        }
-        disjunctive = finalize(disjunctive);
-        double disjunctive_cost = access_rows;
-        double disjunctive_rows = access_rows;
-        // Like the point-union sibling, this scan advertises the full key
-        // order (sorted, disjoint ranges), so an ORDER BY key LIMIT n can
-        // stop after the requested prefix.  Without the hint the candidate
-        // is priced as a full walk and loses the cost race to point-union /
-        // full-scan alternatives that take the discount.
-        ApplyLimitHint(disjunctive, required, context, filter_selectivity,
-                       &disjunctive_cost, &disjunctive_rows);
-        candidates.push_back(
-            PlanAlternative{.plan = std::move(disjunctive),
-                            .local_cost = disjunctive_cost,
-                            .estimated_rows = disjunctive_rows});
-      }
-
-      // Point-union alternative for a constant IN list after an equality
-      // prefix. Examples: `id IN (...)` and a composite `(warehouse,item)`
-      // index queried by `warehouse = ? AND item IN (...)`. Each point is a
-      // complete seek key through the IN column; the residual predicate keeps
-      // correctness independent of bound construction.
-      size_t point_key_offset = 0;
-      std::vector<Value> equality_prefix_values;
-      equality_prefix_values.reserve(index.sc_.key_.size());
-      while (point_key_offset < index.sc_.key_.size()) {
-        const slot_t slot = index.sc_.key_[point_key_offset];
-        if (point_sets.contains(slot)) {
-          break;
-        }
-        const auto range = ranges.find(slot);
-        if (range == ranges.end() || !range->second.min || !range->second.max ||
-            *range->second.min != *range->second.max) {
-          point_key_offset = index.sc_.key_.size();
-          break;
-        }
-        equality_prefix_values.push_back(*range->second.min);
-        ++point_key_offset;
-      }
-      const bool has_point_column = point_key_offset < index.sc_.key_.size();
-      const slot_t point_key_slot =
-          has_point_column ? index.sc_.key_[point_key_offset] : slot_t{0};
-      const auto points =
-          has_point_column ? point_sets.find(point_key_slot) : point_sets.end();
-      if (points != point_sets.end() &&
-          (!ranges.contains(point_key_slot) || can_prefilter_conjunction)) {
-        std::vector<Value> values = points->second;
-        std::ranges::sort(values, [](const Value& a, const Value& b) {
-          return CompareForOrderBy(a, b) < 0;
-        });
-        values.erase(std::ranges::unique(values,
-                                         [](const Value& a, const Value& b) {
-                                           return CompareForOrderBy(a, b) == 0;
-                                         })
-                         .begin(),
-                     values.end());
-        if (!values.empty()) {
-          std::vector<std::pair<std::vector<Value>, std::vector<Value>>>
-              scan_ranges;
-          scan_ranges.reserve(values.size());
-          for (const Value& value : values) {
-            // Build into a reserved vector: copying first and then appending
-            // reallocates once per IN value (the prefix size is already known).
-            std::vector<Value> key;
-            key.reserve(equality_prefix_values.size() + 1);
-            key.insert(key.end(), equality_prefix_values.begin(),
-                       equality_prefix_values.end());
-            key.push_back(value);
-            std::vector<Value> end_key = key;
-            scan_ranges.emplace_back(std::move(key), std::move(end_key));
-          }
-          // The point ranges are sorted and disjoint, so scanning them in
-          // sequence preserves the index key order: the equality prefix is
-          // constant across ranges and the IN column ascends, so every entry
-          // of one point precedes every entry of the next.  Advertise the
-          // full key list so an ORDER BY on the key (or any prefix) needs no
-          // Sort.
-          std::vector<ColumnName> point_order;
-          point_order.reserve(index.sc_.key_.size());
-          for (const slot_t slot : index.sc_.key_) {
-            point_order.push_back(schema.GetColumn(slot).Name());
-          }
-          Plan point_candidate = std::make_shared<IndexScanPlan>(
-              table, index, statistics, std::move(scan_ranges), true,
-              scan_predicate, std::move(point_order),
-              required.require_row_position, required.wait_for_write_intent);
-          if (fallback_select.size() !=
-              point_candidate->GetSchema().ColumnCount()) {
-            point_candidate = std::make_shared<ProjectionPlan>(point_candidate,
-                                                               fallback_select);
-          }
-          point_candidate = finalize(point_candidate);
-          auto point_cost =
-              static_cast<double>(point_candidate->AccessRowCount());
-          auto point_rows =
-              static_cast<double>(point_candidate->EmitRowCount());
-          ApplyLimitHint(point_candidate, required, context, filter_selectivity,
-                         &point_cost, &point_rows);
-          candidates.push_back(
-              PlanAlternative{.plan = std::move(point_candidate),
-                              .local_cost = point_cost,
-                              .estimated_rows = point_rows});
-        }
-      }
-
-      std::vector<Value> begin_key;
-      begin_key.reserve(index.sc_.key_.size());
-      std::vector<Value> end_key;
-      end_key.reserve(index.sc_.key_.size());
-      std::unordered_set<slot_t> consumed;
-      consumed.reserve(index.sc_.key_.size());
-      // Slots fully pinned by equality. Only these are provably exact in the
-      // scan output. Range-bound slots still need the scan's residual check
-      // and contribute the range I/O penalty below.
-      std::unordered_set<slot_t> equality_slots;
-      equality_slots.reserve(index.sc_.key_.size());
-      size_t equality_prefix = 0;
-      // Key construction contract: begin/end vectors may differ in length
-      // beyond an equality prefix. EncodeParts encodes begin verbatim while
-      // EncodeEndParts appends 0xff to a SHORT end vector, turning it into a
-      // prefix ceiling; the scan predicate re-checks every conjunct either
-      // way, so boundary inclusivity is always corrected per row.
-      for (slot_t slot : index.sc_.key_) {
-        const auto range = ranges.find(slot);
-        if (range == ranges.end()) {
-          break;
-        }
-        const bool equality = range->second.min && range->second.max &&
-                              *range->second.min == *range->second.max;
-        if (equality) {
-          begin_key.push_back(*range->second.min);
-          end_key.push_back(*range->second.max);
-          consumed.insert(slot);
-          equality_slots.insert(slot);
-          ++equality_prefix;
-          continue;
-        }
-        if (range->second.min) {
-          // Lower bound: seek starts at this key.
-          begin_key.push_back(*range->second.min);
-          // A two-sided range on the current key can carry both bounds.  The
-          // residual predicate remains authoritative for inclusive/exclusive
-          // edges, while the iterator avoids scanning the entire suffix.
-          if (range->second.max) {
-            end_key.push_back(*range->second.max);
-          }
-        } else if (!begin_key.empty()) {
-          // Upper bound only after an equality prefix: end keeps the prefix,
-          // relying on the short-end ceiling described above.
-          if (range->second.max) {
-            end_key.push_back(*range->second.max);
-          }
-        } else if (range->second.max) {
-          // An empty begin is the index's unbounded lower endpoint. A
-          // first-column upper bound is useful too; the residual preserves
-          // strictness and rejects NULL keys in both scan directions.
-          end_key.push_back(*range->second.max);
-        } else {
-          break;
-        }
-        consumed.insert(slot);
-        break;
-      }
-      if (begin_key.empty() && end_key.empty()) {
-        continue;
-      }
-
-      std::vector<ColumnName> provided_order;
-      provided_order.reserve(index.sc_.key_.size() - equality_prefix);
-      for (size_t key = equality_prefix; key < index.sc_.key_.size(); ++key) {
-        provided_order.push_back(schema.GetColumn(index.sc_.key_[key]).Name());
-      }
-      // Prefix encoding serves both directions: EncodeParts gives the verbatim
-      // begin (the reverse scan's stop condition) while EncodeEndParts turns a
-      // short end into a prefix ceiling (the reverse scan's start position,
-      // resolved by the index scan bounds). The residual predicate stays
-      // authoritative for inclusive/exclusive edges in either direction.
-      const bool reverse_twin = wants_descending && !provided_order.empty();
-      for (const bool scan_ascending : {true, false}) {
-        if (!scan_ascending && !reverse_twin) {
-          break;
-        }
-        Plan candidate = BuildIndexScan(
-            table, index, statistics, begin_key, end_key, scan_ascending,
-            scan_predicate, fallback_select, required.require_row_position,
-            required.wait_for_write_intent, provided_order,
-            required.limit_hint);
-        // Covering-ness is a property of the scan BuildIndexScan picked; the
-        // Selection/Projection/Rename wrappers below hide the node type, so
-        // capture it before wrapping.
-        const bool covering =
-            std::dynamic_pointer_cast<IndexOnlyScanPlan>(candidate) != nullptr;
-        // Keep the residual's logical selectivity and EXPLAIN node. The scan
-        // holds this same expression, so SelectionPlan emits only the child
-        // without evaluating the shared predicate twice.
-        const bool covered =
-            !filter ||
-            std::ranges::all_of(
-                filter->TouchedColumns(), [&](const ColumnName& column) {
-                  const int offset = schema.Offset(column);
-                  return offset >= 0 &&
-                         equality_slots.contains(static_cast<slot_t>(offset));
-                });
-        if (!covered) {
-          candidate =
-              std::make_shared<SelectionPlan>(candidate, filter, statistics);
-        }
-        if (fallback_select.size() != candidate->GetSchema().ColumnCount()) {
-          candidate =
-              std::make_shared<ProjectionPlan>(candidate, fallback_select);
-        }
-        candidate = finalize(candidate);
-        auto local_cost =
-            std::max(1.0, static_cast<double>(candidate->AccessRowCount()));
-        local_cost = std::min(
-            local_cost,
-            EqualityPrefixRows(statistics, index, equality_prefix_values));
-        // Random heap I/O for range scans: a range over a
-        // clustered column reads mostly sequentially, while the same range
-        // over randomly ordered rows seeks per matching row and can cost
-        // more than a full sequential scan. Model it as
-        // matched-rows x clustering penalty. Equality-pinned slots are
-        // exact point lookups with no clustering signal, so a pure point
-        // scan keeps the base cost above. Statistics-free tables keep the
-        // old cost exactly (no datapoint to penalize with).
-        //
-        // A covering (index-only) candidate reads only the index, whose
-        // entries arrive in key order: it has no scattered heap seek to
-        // penalize, and its cost is the index traversal times the covering
-        // factor.  This is what lets a covering index win over a
-        // non-covering index with the same range and over a full scan on an
-        // unclustered column.
-        bool has_range_slot = false;
-        double range_penalty = 1.0;
-        for (const slot_t slot : consumed) {
-          if (!equality_slots.contains(slot)) {
-            has_range_slot = true;
-            range_penalty *= RangeClusteringPenalty(statistics, slot);
-          }
-        }
-        if (has_range_slot && candidate->AccessRowCount() > 0) {
-          local_cost = static_cast<double>(candidate->AccessRowCount()) *
-                       (covering ? 1.0 : range_penalty * kIndexHeapFetchCost);
-        }
-        if (covering) {
-          local_cost *= kCoveringIndexCostFactor;
-        }
-        auto estimated_rows = static_cast<double>(candidate->GetStats().Rows());
-        ApplyLimitHint(candidate, required, context, filter_selectivity,
-                       &local_cost, &estimated_rows);
-        candidates.push_back(PlanAlternative{.plan = std::move(candidate),
-                                             .local_cost = local_cost,
-                                             .estimated_rows = estimated_rows});
-      }
-    }
-
-    // Multi-index covering: two or more indexes whose stored columns together
-    // cover every column the predicate and the output list touch, while no
-    // single index covers them alone (that case is the index-only path
-    // above).  Each participant contributes a leading-key range from the
-    // filter, so the intersection of their entries is a superset of the
-    // matching rows and the recheck on the covered columns decides.  A
-    // participant without a range would force a full index walk per position
-    // and stays with the bitmap / single-index paths.
-    if (!required.require_row_position && filter &&
-        relational_detail::SplitDisjuncts(filter).size() == 1) {
-      std::unordered_set<slot_t> touched;
-      for (const ColumnName& column : filter->TouchedColumns()) {
-        const int offset = schema.Offset(column);
-        if (offset >= 0) {
-          touched.insert(static_cast<slot_t>(offset));
-        }
-      }
-      for (const NamedExpression& item : fallback_select) {
-        if (!item.expression) {
-          continue;
-        }
-        for (const ColumnName& column : item.expression->TouchedColumns()) {
-          const int offset = schema.Offset(column);
-          if (offset >= 0) {
-            touched.insert(static_cast<slot_t>(offset));
-          }
-        }
-      }
-      // Participants: one per distinct leading key slot, each with a usable
-      // range on a non-retained index (a retained entry is not the committed
-      // image the covering read serves).
-      std::vector<BitmapIndexRange> participants;
-      participants.reserve(table.IndexCount());
-      std::unordered_set<slot_t> seen_leading;
-      seen_leading.reserve(table.IndexCount());
-      for (size_t index_offset = 0; index_offset < table.IndexCount();
-           ++index_offset) {
-        const Index& candidate = table.GetIndex(index_offset);
-        if (candidate.RetainsDeletedEntries() ||
-            candidate.sc_.HasCaseInsensitiveKey()) {
-          continue;
-        }
-        // A covering participant must contribute a leading-key range; an
-        // index with no key columns has no leading key to look up.  The
-        // bitmap-AND path above applies the same guard before key_.front().
-        if (candidate.sc_.key_.empty()) {
-          continue;
-        }
-        const auto bound = ranges.find(candidate.sc_.key_.front());
-        if (bound == ranges.end() ||
-            (!bound->second.min && !bound->second.max)) {
-          continue;
-        }
-        if (!seen_leading.insert(candidate.sc_.key_.front()).second) {
-          continue;
-        }
-        BitmapIndexRange range;
-        range.index = &candidate;
-        if (bound->second.min) {
-          range.begin_key.push_back(*bound->second.min);
-        }
-        if (bound->second.max) {
-          range.end_key.push_back(*bound->second.max);
-        }
-        participants.push_back(std::move(range));
-      }
-      // Greedy minimal cover over the touched columns.
-      std::vector<BitmapIndexRange> chosen;
-      chosen.reserve(participants.size());
-      {
-        std::unordered_set<slot_t> covered;
-        covered.reserve(touched.size());
-        std::vector<bool> used(participants.size(), false);
-        while (!Covered(covered, touched)) {
-          size_t best = participants.size();
-          size_t best_gain = 0;
-          for (size_t i = 0; i < participants.size(); ++i) {
-            if (used[i]) {
-              continue;
-            }
-            size_t gain = 0;
-            for (const slot_t slot : participants[i].index->CoveredColumns()) {
-              if (touched.contains(slot) && !covered.contains(slot)) {
-                ++gain;
-              }
-            }
-            if (gain > best_gain) {
-              best_gain = gain;
-              best = i;
-            }
-          }
-          if (best == participants.size()) {
-            break;
-          }
-          used[best] = true;
-          for (const slot_t slot : participants[best].index->CoveredColumns()) {
-            if (touched.contains(slot)) {
-              covered.insert(slot);
-            }
-          }
-          chosen.push_back(std::move(participants[best]));
-        }
-        if (!Covered(covered, touched)) {
-          chosen.clear();
-        }
-      }
-      // Drop participants whose touched columns the rest already provide:
-      // they would only widen the intersection work.  At least two stay -- a
-      // single covering index is the index-only path's job.
-      bool pruned = true;
-      while (pruned && chosen.size() > 2) {
-        pruned = false;
-        for (size_t i = 0; i < chosen.size() && !pruned; ++i) {
-          std::unordered_set<slot_t> others;
-          others.reserve(touched.size());
-          for (size_t j = 0; j < chosen.size(); ++j) {
-            if (i == j) {
-              continue;
-            }
-            for (const slot_t slot : chosen[j].index->CoveredColumns()) {
-              if (touched.contains(slot)) {
-                others.insert(slot);
-              }
-            }
-          }
-          const bool redundant = std::ranges::all_of(
-              chosen[i].index->CoveredColumns(), [&](const slot_t slot) {
-                return !touched.contains(slot) || others.contains(slot);
-              });
-          if (redundant) {
-            chosen.erase(chosen.begin() + static_cast<std::ptrdiff_t>(i));
-            pruned = true;
-          }
-        }
-      }
-      if (chosen.size() >= 2) {
-        // The narrowest range is materialized first: the executor seeds its
-        // intersection table from the first participant.
-        const auto range_rows = [&](const BitmapIndexRange& range) {
-          if (!range.begin_key.empty() && range.begin_key == range.end_key) {
-            return EqualityPrefixRows(statistics, *range.index,
-                                      range.begin_key);
-          }
-          return static_cast<double>(statistics.Rows()) * filter_selectivity;
-        };
-        // Stable, so two participants with the same estimated width keep
-        // their catalog (creation) order: the participant order is visible in
-        // EXPLAIN and must not wobble between runs of the same statement.
-        std::ranges::stable_sort(
-            chosen, [&](const BitmapIndexRange& a, const BitmapIndexRange& b) {
-              return range_rows(a) < range_rows(b);
-            });
-        const double covering_rows = std::max(
-            1.0, static_cast<double>(statistics.Rows()) * filter_selectivity);
-        const double index_access =
-            std::max(1.0, covering_rows * static_cast<double>(chosen.size()));
-        Plan covering = std::make_shared<MultiIndexCoveringScanPlan>(
-            table, statistics, std::move(chosen), scan_predicate,
-            RowEstimate(covering_rows),
-            RowEstimate(index_access + covering_rows));
-        covering =
-            RemoveIdentityProjection(std::move(covering), fallback_select);
-        covering = finalize(covering);
-        // The same shape as the bitmap AND price, discounted like every
-        // covering (index-only) read: the intersection costs one index walk
-        // per participant but saves every heap fetch the recheck would need.
-        candidates.push_back(PlanAlternative{
-            .plan = std::move(covering),
-            .local_cost =
-                std::max(1.0, (index_access * 0.25 + covering_rows * 0.25) *
-                                  kCoveringIndexCostFactor),
-            .estimated_rows = covering_rows});
-      }
-    }
-  }
-
-  if (include_full_scan) {
-    const size_t scan_limit =
-        CanPushLimitIntoFullScan(filter, required, context)
-            ? required.limit_hint
-            : std::numeric_limits<size_t>::max();
-    // Extract integer peek-compare predicates from the filter so the scan
-    // iterator can reject rows at the raw-byte level before full
-    // deserialization.
-    relational_detail::CompiledScanFilter peek_filter;
-    if (filter) {
-      const std::vector<Expression> conjuncts = SplitConjuncts(filter);
-      for (const Expression& conjunct : conjuncts) {
-        // A ParameterSlot's peeked integer would stay sniffed after rebind
-        // and drop rows the residual predicate would have kept.
-        if (ContainsParameterSlot(conjunct)) {
-          continue;
-        }
-        if (auto simple =
-                relational_detail::TryCompileSimpleCompare(conjunct, schema)) {
-          peek_filter.simple.push_back(std::move(*simple));
-        }
-      }
-    }
-    // An integer constant does not prove the stored column is signed INT64
-    // (Q6 compares a DOUBLE quantity with 25). Reuse the schema-aware gate:
-    // interpreting DOUBLE bits or unsigned payloads as signed integers can
-    // reject rows before the exact residual gets a chance to evaluate them.
-    std::vector<IntegerPeekCompare> scan_peeks =
-        relational_detail::BuildIntegerPeeks(peek_filter, nullptr, schema);
-    // Required-column narrowing (decode floor): when the required
-    // list is a strict subset of plain table columns, emit only those
-    // columns from the scan itself (the iterator skips the others before
-    // deserialize). A ProjectionPlan wrapper would decode every column of
-    // every row first, which dominates wide-table scans. The narrowed scan
-    // keeps table-column order so its statistics subset stays positionally
-    // aligned; DML sources (require_row_position maps to lock_rows) and
-    // peek-compare scans keep the previous shapes.
-    std::vector<slot_t> scan_slots;
-    scan_slots.reserve(fallback_select.size());
-    // Narrow full scans to the required columns at the iterator by default
-    // (disable via TINYLAMB_SCAN_PROJECTION=0 / false / off).
-    bool narrow_scan = ScanProjectionEnabled() &&
-                       !required.require_row_position && scan_peeks.empty() &&
-                       fallback_select.size() < schema.ColumnCount();
-    if (narrow_scan) {
-      for (const auto& named : fallback_select) {
-        const int offset =
-            named.expression &&
-                    named.expression->Type() == TypeTag::kColumnValue
-                ? schema.Offset(
-                      named.expression->AsColumnValue().GetColumnName())
-                : -1;
-        if (offset < 0) {
-          narrow_scan = false;
-          break;
-        }
-        scan_slots.push_back(static_cast<slot_t>(offset));
-      }
-    }
-    Plan full_scan;
-    if (narrow_scan) {
-      const FullScanPlan base(table, statistics, scan_limit,
-                              required.require_row_position,
-                              required.wait_for_write_intent);
-      full_scan = std::make_shared<FullScanPlan>(base, std::move(scan_slots));
-    } else {
-      full_scan = scan_peeks.empty()
-                      ? static_cast<Plan>(std::make_shared<FullScanPlan>(
-                            table, statistics, scan_limit,
-                            required.require_row_position,
-                            required.wait_for_write_intent))
-                      : static_cast<Plan>(std::make_shared<FullScanPlan>(
-                            table, statistics, std::move(scan_peeks),
-                            scan_limit, required.require_row_position,
-                            required.wait_for_write_intent));
-    }
-    if (filter) {
-      full_scan = std::make_shared<SelectionPlan>(full_scan, filter,
-                                                  full_scan->GetStats());
-    }
-    if (fallback_select.size() != full_scan->GetSchema().ColumnCount()) {
-      full_scan = std::make_shared<ProjectionPlan>(full_scan, fallback_select);
-    }
-    full_scan = finalize(full_scan);
-    // A table scan initializes its page cursor and filter/batch machinery.
-    // Keep that fixed startup separate from per-row work: tiny selective
-    // index walks should not lose merely because heap accesses cost more.
-    auto local_cost = 16.0 + static_cast<double>(full_scan->AccessRowCount());
-    if (required.require_row_position) {
-      // DML locks every visited head before checking the residual predicate.
-      // Charge for that admission, including a startup cost when statistics
-      // still say an initially empty table has zero rows. A zero-cost cached
-      // full scan otherwise beats a unique point seek forever and conflicts
-      // with unrelated, newly inserted keys in other open transactions.
-      local_cost = 2.0 * std::max(1.0, local_cost);
-    }
-    // access_method hint: a soft preference against full scans.
-    if (required.access_method == cascades::AccessMethod::kPreferIndex &&
-        table.IndexCount() > 0) {
-      local_cost *= 2.0;
-    }
-    auto estimated_rows = static_cast<double>(full_scan->GetStats().Rows());
-    ApplyLimitHint(full_scan, required, context, filter_selectivity,
-                   &local_cost, &estimated_rows);
-    candidates.push_back(PlanAlternative{.plan = std::move(full_scan),
-                                         .local_cost = local_cost,
-                                         .estimated_rows = estimated_rows});
-  }
-  return candidates;
-}
-
-// A residual conjunct can carry a query alias (`FROM t a` -> `a.val`) while
-// the child plan's schema speaks physical names. Honour an explicit qualifier
-// when it resolves, then fall back to a name-only match (the same rule as
-// product_plan.cpp's ResolveUnqualified), so a single-side residual keeps its
-// selectivity instead of being dropped as unresolved.
-int ResolveResidualColumn(const Schema& schema, const ColumnName& column) {
-  if (!column.schema.empty()) {
-    const int offset = schema.Offset(column);
-    if (offset >= 0) {
-      return offset;
-    }
-  }
-  return schema.Offset(ColumnName("", column.name));
-}
-
-// D3 join cardinality: |L|*|R| times EstimateEquijoinSelectivity of the
-// per-key 1/max(NDV) values, capped by the cross product. A single equality
-// is the historical |L|*|R|/max(NDV) model. Missing stats fall back to the
-// cross product.
-struct JoinCardinalityEstimate {
-  double point_rows{0.0};
-  double low_rows{0.0};
-  double high_rows{0.0};
-  std::string provenance{"heuristic"};
-};
-
-JoinCardinalityEstimate JoinCardinalityDetailed(
-    const BestPlan& left, const BestPlan& right,
-    const std::vector<std::pair<ColumnName, ColumnName>>& equalities,
-    const Expression& residual = nullptr,
-    const std::vector<bool>* null_safe = nullptr) {
-  std::vector<double> key_selectivities;
-  key_selectivities.reserve(equalities.size());
-  for (size_t key = 0; key < equalities.size(); ++key) {
-    const auto& [left_column, right_column] = equalities[key];
-    const bool matches_null =
-        null_safe != nullptr && key < null_safe->size() && (*null_safe)[key];
-    const int lo = left.plan->GetSchema().Offset(left_column);
-    const int ro = right.plan->GetSchema().Offset(right_column);
-    const auto& left_stats = left.plan->GetStats();
-    const auto& right_stats = right.plan->GetStats();
-    if (lo >= 0 && ro >= 0 && static_cast<size_t>(lo) < left_stats.Columns() &&
-        static_cast<size_t>(ro) < right_stats.Columns()) {
-      const auto& l = left_stats.Column(static_cast<size_t>(lo));
-      const auto& r = right_stats.Column(static_cast<size_t>(ro));
-      const double population =
-          (static_cast<double>(l.NonNullCount() + l.NullCount())) *
-          (static_cast<double>(r.NonNullCount() + r.NullCount()));
-      if (population > 0.0) {
-        key_selectivities.push_back(std::clamp(
-            l.EstimateJoinMatches(r, matches_null) / population, 0.0, 1.0));
-      }
-    }
-  }
-  const double cross = left.estimated_rows * right.estimated_rows;
-  double estimate = cross;
-  double independent_est = cross;
-  double correlated_est = cross;
-  std::string provenance = "heuristic";
-
-  if (!key_selectivities.empty()) {
-    double ind_sel = 1.0;
-    for (double s : key_selectivities) {
-      ind_sel *= std::clamp(s, 0.0, 1.0);
-    }
-    independent_est = std::min(cross, cross * ind_sel);
-    const double backoff =
-        cascades::EstimateEquijoinSelectivity(key_selectivities);
-    const double min_key = *std::ranges::min_element(key_selectivities);
-    correlated_est = std::min(cross, cross * std::max(backoff, min_key));
-    estimate = correlated_est;
-    provenance =
-        key_selectivities.size() >= 2 ? "marginal_backoff" : "single_key_stats";
-  }
-
-  // Use measured composite column-pair statistics when ANALYZE (or explicit
-  // stats assignment) has recorded the joint distribution for the leading pair.
-  if (equalities.size() >= 2) {
-    const bool null_safe_0 =
-        null_safe != nullptr && !null_safe->empty() && (*null_safe)[0];
-    const bool null_safe_1 =
-        null_safe != nullptr && null_safe->size() > 1 && (*null_safe)[1];
-    if (!null_safe_0 && !null_safe_1) {
-      const int lo0 = left.plan->GetSchema().Offset(equalities[0].first);
-      const int lo1 = left.plan->GetSchema().Offset(equalities[1].first);
-      const int ro0 = right.plan->GetSchema().Offset(equalities[0].second);
-      const int ro1 = right.plan->GetSchema().Offset(equalities[1].second);
-      if (lo0 >= 0 && lo1 >= 0 && ro0 >= 0 && ro1 >= 0) {
-        bool swap_l = false;
-        bool swap_r = false;
-        const CompositeColumnStats* comp_l =
-            left.plan->GetStats().FindCompositeStats(
-                static_cast<size_t>(lo0), static_cast<size_t>(lo1), &swap_l);
-        const CompositeColumnStats* comp_r =
-            right.plan->GetStats().FindCompositeStats(
-                static_cast<size_t>(ro0), static_cast<size_t>(ro1), &swap_r);
-        if (comp_l != nullptr && comp_r != nullptr) {
-          const double pop_l =
-              static_cast<double>(comp_l->non_null_pairs + comp_l->null_pairs);
-          const double pop_r =
-              static_cast<double>(comp_r->non_null_pairs + comp_r->null_pairs);
-          if (pop_l > 0.0 && pop_r > 0.0) {
-            double pair_sel = std::clamp(
-                comp_l->EstimateJoinMatches(*comp_r, swap_l != swap_r) /
-                    (pop_l * pop_r),
-                0.0, 1.0);
-            if (key_selectivities.size() > 2) {
-              std::vector<double> tail(key_selectivities.begin() + 2,
-                                       key_selectivities.end());
-              pair_sel *=
-                  std::sqrt(cascades::EstimateEquijoinSelectivity(tail));
-            }
-            estimate = std::min(cross, cross * pair_sel);
-            provenance = "composite_stats";
-          }
-        }
-      }
-    }
-  }
-
-  // LpBound / CorrBound (SIGMOD 2025/2026): cap the join cardinality estimate
-  // with the tightest per-key Holder-inequality upper bound across all equality
-  // keys: min(L1_L * Linf_R, Linf_L * L1_R, L2_L * L2_R) + null_pairs.
-  const char* lp_disable_env = platform::GetEnv("TINYLAMB_DISABLE_LPBOUND");
-  const bool lp_bound_enabled = lp_disable_env == nullptr ||
-                                lp_disable_env[0] == '\0' ||
-                                std::string_view(lp_disable_env) == "0" ||
-                                std::string_view(lp_disable_env) == "false";
-  double lp_upper = cross;
-  if (lp_bound_enabled && !equalities.empty()) {
-    for (size_t key = 0; key < equalities.size(); ++key) {
-      const auto& [left_column, right_column] = equalities[key];
-      const bool matches_null =
-          null_safe != nullptr && key < null_safe->size() && (*null_safe)[key];
-      const int lo = left.plan->GetSchema().Offset(left_column);
-      const int ro = right.plan->GetSchema().Offset(right_column);
-      const auto& left_stats = left.plan->GetStats();
-      const auto& right_stats = right.plan->GetStats();
-      if (lo >= 0 && ro >= 0 &&
-          static_cast<size_t>(lo) < left_stats.Columns() &&
-          static_cast<size_t>(ro) < right_stats.Columns()) {
-        const auto& l = left_stats.Column(static_cast<size_t>(lo));
-        const auto& r = right_stats.Column(static_cast<size_t>(ro));
-        if (l.Unmeasured() || r.Unmeasured()) {
-          continue;
-        }
-        const auto l_tot =
-            static_cast<double>(l.NonNullCount() + l.NullCount());
-        const auto r_tot =
-            static_cast<double>(r.NonNullCount() + r.NullCount());
-        if (l_tot <= 0.0 || r_tot <= 0.0) {
-          continue;
-        }
-        const double l_scale = left.estimated_rows / l_tot;
-        const double r_scale = right.estimated_rows / r_tot;
-        const double eff_l1_l = static_cast<double>(l.NonNullCount()) * l_scale;
-        const double eff_l1_r = static_cast<double>(r.NonNullCount()) * r_scale;
-        const double null_pairs =
-            matches_null ? (static_cast<double>(l.NullCount()) * l_scale) *
-                               (static_cast<double>(r.NullCount()) * r_scale)
-                         : 0.0;
-        double key_bound = eff_l1_l * eff_l1_r;
-        const double linf_l = l.DegreeLinfNorm();
-        const double linf_r = r.DegreeLinfNorm();
-        const double l2_l = l.DegreeL2Norm();
-        const double l2_r = r.DegreeL2Norm();
-        if (linf_r > 0.0) {
-          const double eff_linf_r =
-              std::min(linf_r * std::max(1.0, r_scale), eff_l1_r);
-          key_bound = std::min(key_bound, eff_l1_l * eff_linf_r);
-        }
-        if (linf_l > 0.0) {
-          const double eff_linf_l =
-              std::min(linf_l * std::max(1.0, l_scale), eff_l1_l);
-          key_bound = std::min(key_bound, eff_linf_l * eff_l1_r);
-        }
-        if (l2_l > 0.0 && l2_r > 0.0) {
-          const double eff_l2_l =
-              std::min(l2_l * std::max(1.0, l_scale), eff_l1_l);
-          const double eff_l2_r =
-              std::min(l2_r * std::max(1.0, r_scale), eff_l1_r);
-          key_bound = std::min(key_bound, eff_l2_l * eff_l2_r);
-        }
-        lp_upper = std::min(lp_upper, key_bound + null_pairs);
-      }
-    }
-    estimate = std::min(estimate, lp_upper);
-    independent_est = std::min(independent_est, lp_upper);
-    correlated_est = std::min(correlated_est, lp_upper);
-  }
-  if (JoinCardinalityDebug()) {
-    std::string keys;
-    for (size_t key = 0; key < equalities.size(); ++key) {
-      const auto& [left_column, right_column] = equalities[key];
-      const auto& left_stats = left.plan->GetStats();
-      const auto& right_stats = right.plan->GetStats();
-      const int lo = left.plan->GetSchema().Offset(left_column);
-      const int ro = right.plan->GetSchema().Offset(right_column);
-      keys += " [";
-      keys += left_column.ToString();
-      if (lo >= 0 && static_cast<size_t>(lo) < left_stats.Columns()) {
-        const auto& l = left_stats.Column(static_cast<size_t>(lo));
-        keys += " nn=" + std::to_string(l.NonNullCount()) +
-                " ndv=" + std::to_string(l.Distinct()) +
-                (l.Unmeasured() ? " UNMEASURED" : "");
-      } else {
-        keys += " no-stats";
-      }
-      keys += "=";
-      keys += right_column.ToString();
-      if (ro >= 0 && static_cast<size_t>(ro) < right_stats.Columns()) {
-        const auto& r = right_stats.Column(static_cast<size_t>(ro));
-        keys += " nn=" + std::to_string(r.NonNullCount()) +
-                " ndv=" + std::to_string(r.Distinct()) +
-                (r.Unmeasured() ? " UNMEASURED" : "");
-      } else {
-        keys += " no-stats";
-      }
-      keys += " sel=";
-      keys += key < key_selectivities.size()
-                  ? std::to_string(key_selectivities[key])
-                  : std::string("dropped");
-      keys += "]";
-    }
-    LOG(INFO) << "join-card l_rows=" << left.estimated_rows
-              << " r_rows=" << right.estimated_rows << " est=" << estimate
-              << " prov=" << provenance << keys;
-  }
-
-  double low_rows = estimate;
-  double high_rows = estimate;
-  if (provenance == "marginal_backoff") {
-    low_rows = std::min(independent_est, estimate);
-    high_rows = std::max(correlated_est, estimate);
-  } else if (provenance == "composite_stats" ||
-             provenance == "single_key_stats") {
-    low_rows = std::max(0.0, estimate * 0.5);
-    high_rows = std::min(lp_upper, std::max(estimate, estimate * 2.0));
-  }
-
-  double residual_factor = 1.0;
-  if (residual) {
-    for (const Expression& conjunct : SplitConjuncts(residual)) {
-      if (!conjunct) {
-        break;
-      }
-      // Guard against double-counting an equality conjunct already consumed in
-      // `equalities` (e.g. when a caller passes the unsplit join predicate).
-      if (conjunct->Type() == TypeTag::kBinaryExp) {
-        const auto& bin = conjunct->AsBinaryExpression();
-        if ((bin.Op() == BinaryOperation::kEquals ||
-             bin.Op() == BinaryOperation::kIsNotDistinctFrom) &&
-            bin.Left()->Type() == TypeTag::kColumnValue &&
-            bin.Right()->Type() == TypeTag::kColumnValue) {
-          const ColumnName& a = bin.Left()->AsColumnValue().GetColumnName();
-          const ColumnName& b = bin.Right()->AsColumnValue().GetColumnName();
-          const bool already_in_equi =
-              std::ranges::any_of(equalities, [&](const auto& eq) {
-                return (eq.first == a && eq.second == b) ||
-                       (eq.first == b && eq.second == a);
-              });
-          if (already_in_equi) {
-            continue;
-          }
-        }
-      }
-      bool touches_left = false;
-      bool touches_right = false;
-      bool unresolved = false;
-      for (const ColumnName& column : conjunct->TouchedColumns()) {
-        const int lo = ResolveResidualColumn(left.plan->GetSchema(), column);
-        const int ro = ResolveResidualColumn(right.plan->GetSchema(), column);
-        if (lo < 0 && ro < 0) {
-          unresolved = true;
-          break;
-        }
-        if (lo >= 0) {
-          touches_left = true;
-        }
-        if (ro >= 0) {
-          touches_right = true;
-        }
-      }
-      if (unresolved || (touches_left && touches_right)) {
-        continue;
-      }
-      const BestPlan& side = touches_right ? right : left;
-      residual_factor *= std::clamp(side.plan->GetStats().EstimateSelectivity(
-                                        side.plan->GetSchema(), conjunct),
-                                    0.0, 1.0);
-    }
-  }
-  return JoinCardinalityEstimate{
-      .point_rows = estimate * residual_factor,
-      .low_rows = low_rows * residual_factor,
-      .high_rows = high_rows * residual_factor,
-      .provenance = std::move(provenance),
-  };
-}
-
-double JoinCardinality(
-    const BestPlan& left, const BestPlan& right,
-    const std::vector<std::pair<ColumnName, ColumnName>>& equalities,
-    const Expression& residual = nullptr,
-    const std::vector<bool>* null_safe = nullptr) {
-  return JoinCardinalityDetailed(left, right, equalities, residual, null_safe)
-      .point_rows;
-}
-
-size_t RowEstimate(double rows) {
-  // NaN is not an unbounded estimate: it means the estimator had no usable
-  // input (unmeasured statistics, a broken selectivity). Letting it flow into
-  // SIZE_MAX makes it dominate every cost comparison and silently pick an
-  // extreme plan, so fall back to an empty estimate like DistinctPlan does.
-  // A genuine infinity still means "unknown but unbounded" -> SIZE_MAX.
-  if (std::isnan(rows)) {
-    return 0;
-  }
-  if (!std::isfinite(rows) ||
-      rows >= static_cast<double>(std::numeric_limits<size_t>::max())) {
-    return std::numeric_limits<size_t>::max();
-  }
-  if (rows <= 0.0) {
-    return 0;
-  }
-  return static_cast<size_t>(std::ceil(rows));
-}
-
-bool SamePhysicalJoinType(const Schema& left_schema, const ColumnName& left,
-                          const Schema& right_schema, const ColumnName& right) {
-  const int left_offset = left_schema.Offset(left);
-  const int right_offset = right_schema.Offset(right);
-  if (left_offset < 0 || right_offset < 0) {
+bool ExtractColConst(const BinaryExpression& bin, const CN** col,
+                     const Value** val, bool* rhs_out = nullptr) {
+  const bool lr = IsCol(bin.Left()) && IsConst(bin.Right());
+  if (!lr && !(IsCol(bin.Right()) && IsConst(bin.Left()))) {
     return false;
   }
-  const Column& lcol = left_schema.GetColumn(static_cast<size_t>(left_offset));
-  const Column& rcol =
-      right_schema.GetColumn(static_cast<size_t>(right_offset));
-  if (lcol.Type() != rcol.Type() || lcol.IsUnsigned() != rcol.IsUnsigned() ||
-      lcol.IsInterval() != rcol.IsInterval()) {
-    return false;
-  }
-  if (lcol.Type() == ValueType::kVarChar) {
-    const Collation lc = CollationOf(lcol.GetCollation());
-    const Collation rc = CollationOf(rcol.GetCollation());
-    if ((lc == Collation::kCaseInsensitive) !=
-        (rc == Collation::kCaseInsensitive)) {
-      return false;
-    }
+  *col = &AsCol(lr ? bin.Left() : bin.Right());
+  *val = &AsConst(lr ? bin.Right() : bin.Left());
+  if (rhs_out != nullptr) {
+    *rhs_out = lr;
   }
   return true;
 }
 
-// MergeJoin compares keys under ResolveCollation(lhs, rhs), while each side's
-// Sort encodes keys under its own value collation. A mixed case-insensitive vs
-// plain/binary key pair sorts one side folded and the other binary, causing the
-// merge walk to skip valid matches; decline mixed pairs from merge-join keys.
-bool MergeJoinCollationCompatible(const Schema& left_schema,
-                                  const ColumnName& left,
-                                  const Schema& right_schema,
-                                  const ColumnName& right) {
-  const int left_offset = left_schema.Offset(left);
-  const int right_offset = right_schema.Offset(right);
-  if (left_offset < 0 || right_offset < 0) {
-    return false;
+std::optional<std::vector<Vals>> DisjunctiveIndexPrefixes(const Expr& filter,
+                                                          const Schema& sc,
+                                                          const Index& idx) {
+  const Exprs disjs = relational_detail::SplitDisjuncts(filter);
+  if (disjs.size() < 2) {
+    return std::nullopt;
   }
-  const Collation lcol = CollationOf(
-      left_schema.GetColumn(static_cast<size_t>(left_offset)).GetCollation());
-  const Collation rcol = CollationOf(
-      right_schema.GetColumn(static_cast<size_t>(right_offset)).GetCollation());
-  return (lcol == Collation::kCaseInsensitive) ==
-         (rcol == Collation::kCaseInsensitive);
+  std::vector<Vals> prefixes;
+  size_t common = 0;
+  for (const Expr& disj : disjs) {
+    std::unordered_map<slot_t, Value> eqs;
+    for (const Expr& conj : SplitConjuncts(disj)) {
+      const CN* col = nullptr;
+      const Value* val = nullptr;
+      if (!IsBin(conj) || conj->AsBinaryExpression().Op() != BO::kEquals ||
+          !ExtractColConst(conj->AsBinaryExpression(), &col, &val)) {
+        continue;
+      }
+      const int off = sc.Offset(*col);
+      if (const auto b =
+              off >= 0 ? plan_detail::BoundForCol(sc.GetColumn(ToSz(off)), *val)
+                       : std::nullopt) {
+        eqs.insert_or_assign(ToSlot(off), *b);
+      }
+    }
+    Vals pref;
+    for (const slot_t s : idx.sc_.key_) {
+      const auto it = eqs.find(s);
+      if (it == eqs.end()) {
+        break;
+      }
+      pref.push_back(it->second);
+    }
+    if (pref.empty() || (common != 0 && pref.size() != common)) {
+      return std::nullopt;
+    }
+    common = pref.size();
+    prefixes.push_back(std::move(pref));
+  }
+  rg::sort(prefixes);
+  prefixes.erase(rg::unique(prefixes).begin(), prefixes.end());
+  return prefixes.size() == disjs.size() ? std::optional(std::move(prefixes))
+                                         : std::nullopt;
 }
 
-bool HasNullSafeCrossJoinEquality(const Expression& predicate, const Plan& left,
-                                  const Plan& right) {
-  return std::ranges::any_of(
-      SplitConjuncts(predicate), [&](const Expression& conjunct) {
-        if (!conjunct || conjunct->Type() != TypeTag::kBinaryExp) {
-          return false;
+BitmapIndexRange MakeBitmapRange(const Index& idx, const FilterRange& r) {
+  return {&idx, r.min ? Vals{*r.min} : Vals{}, r.max ? Vals{*r.max} : Vals{}};
+}
+const FilterRange* LeadingKeyRange(const Index& idx,
+                                   const FilterRangeMap& ranges) {
+  const auto it =
+      idx.sc_.key_.empty() ? ranges.end() : ranges.find(idx.sc_.key_.front());
+  return (it != ranges.end() && (it->second.min || it->second.max))
+             ? &it->second
+             : nullptr;
+}
+std::vector<BitmapIndexRange> CollectLeadingBitmapRanges(
+    const Table& tbl, const FilterRangeMap& ranges, bool covering_only,
+    SlotSet* seen_out) {
+  std::vector<BitmapIndexRange> out;
+  SlotSet local_seen;
+  SlotSet& seen = seen_out ? *seen_out : local_seen;
+  for (size_t i = 0; i < tbl.IndexCount(); ++i) {
+    const Index& idx = tbl.GetIndex(i);
+    if (covering_only &&
+        (idx.RetainsDeletedEntries() || idx.sc_.HasCaseInsensitiveKey())) {
+      continue;
+    }
+    const FilterRange* r = LeadingKeyRange(idx, ranges);
+    if (r != nullptr && seen.insert(idx.sc_.key_.front()).second) {
+      out.push_back(MakeBitmapRange(idx, *r));
+    }
+  }
+  return out;
+}
+
+std::string ResolveScanRelation(const c::Group& grp, const std::string& base,
+                                const RC& ctx) {
+  std::string rel = base;
+  constexpr std::string_view kPref = "self_join_win_base:";
+  if (grp.tag.starts_with(kPref)) {
+    const size_t colon = grp.tag.find(':', kPref.size());
+    if (colon != std::string::npos && colon > kPref.size()) {
+      size_t len = 0;
+      bool ok = true;
+      for (size_t i = kPref.size(); i < colon && ok; ++i) {
+        ok = grp.tag[i] >= '0' && grp.tag[i] <= '9';
+        len = ok ? (len * 10) + ToSz(grp.tag[i] - '0') : len;
+      }
+      if (ok && colon + 1 + len <= grp.tag.size()) {
+        rel = grp.tag.substr(colon + 1, len);
+      }
+    }
+  }
+  if (ctx.tables.contains(rel) && ctx.statistics.contains(rel)) {
+    return rel;
+  }
+  for (const std::string& cand : grp.relations) {
+    const auto ct = ctx.tables.find(cand);
+    if (ct != ctx.tables.end() && ctx.statistics.contains(cand) &&
+        ct->second->GetSchema().Name() == base) {
+      return cand;
+    }
+  }
+  return {};
+}
+
+std::optional<Alt> BuildMultiIndexCovering(const Table& tbl, const TS& st,
+                                           const FilterRangeMap& ranges,
+                                           const Expr& filter,
+                                           const Expr& scan_pred,
+                                           const NEs& fb_sel, double fsel,
+                                           const std::string& rel) {
+  const Schema& sc = tbl.GetSchema();
+  const SlotSet touched = CollectTouchedSlots(filter, fb_sel, sc);
+  auto parts = CollectLeadingBitmapRanges(tbl, ranges, true, nullptr);
+  std::vector<BitmapIndexRange> chosen;
+  SlotSet covered;
+  Bools used(parts.size(), false);
+  const auto add_cov = [&](const Index& idx, SlotSet* dst) {
+    for (const slot_t s : idx.CoveredColumns()) {
+      if (touched.contains(s)) {
+        dst->insert(s);
+      }
+    }
+  };
+  while (!Covered(covered, touched)) {
+    size_t best = parts.size(), best_gain = 0;
+    for (size_t i = 0; i < parts.size(); ++i) {
+      const size_t gain =
+          used[i] ? 0
+                  : ToSz(rg::count_if(
+                        parts[i].index->CoveredColumns(), [&](slot_t s) {
+                          return touched.contains(s) && !covered.contains(s);
+                        }));
+      if (gain > best_gain) {
+        best_gain = gain;
+        best = i;
+      }
+    }
+    if (best == parts.size()) {
+      return std::nullopt;
+    }
+    used[best] = true;
+    add_cov(*parts[best].index, &covered);
+    chosen.push_back(std::move(parts[best]));
+  }
+  for (bool pruned = true; pruned && chosen.size() > 2;) {
+    pruned = false;
+    for (size_t i = 0; i < chosen.size(); ++i) {
+      SlotSet others;
+      for (size_t j = 0; j < chosen.size(); ++j) {
+        if (i != j) {
+          add_cov(*chosen[j].index, &others);
         }
-        const auto& binary = conjunct->AsBinaryExpression();
-        if (binary.Op() != BinaryOperation::kIsNotDistinctFrom ||
-            !binary.Left() || !binary.Right() ||
-            binary.Left()->Type() != TypeTag::kColumnValue ||
-            binary.Right()->Type() != TypeTag::kColumnValue) {
-          return false;
+      }
+      if (rg::all_of(chosen[i].index->CoveredColumns(), [&](slot_t s) {
+            return !touched.contains(s) || others.contains(s);
+          })) {
+        chosen.erase(chosen.begin() + static_cast<std::ptrdiff_t>(i));
+        pruned = true;
+        break;
+      }
+    }
+  }
+  if (chosen.size() < 2) {
+    return std::nullopt;
+  }
+  const auto rrows = [&](const BitmapIndexRange& r) {
+    return (!r.begin_key.empty() && r.begin_key == r.end_key)
+               ? EqualityPrefixRows(st, *r.index, r.begin_key)
+               : ToD(st.Rows()) * fsel;
+  };
+  rg::stable_sort(chosen, {}, rrows);
+  const double crows = std::max(1.0, ToD(st.Rows()) * fsel);
+  const double access = std::max(1.0, crows * ToD(chosen.size()));
+  Plan cov = make_shared<MultiIndexCoveringScanPlan>(
+      tbl, st, std::move(chosen), scan_pred, RowEstimate(crows),
+      RowEstimate(access + crows));
+  cov = RenameToRelation(RemoveIdentityProjection(std::move(cov), fb_sel), rel,
+                         sc.Name());
+  const double cost =
+      std::max(1.0, (access * 0.25 + crows * 0.25) * kCoveringIndexCostFactor);
+  return MkAlt(std::move(cov), cost, crows);
+}
+
+Alt BuildFullScanAlt(const Table& tbl, const TS& st, const Expr& filter,
+                     const NEs& fb_sel, double fsel, const std::string& rel,
+                     const PP& req, const RC& ctx) {
+  const Schema& sc = tbl.GetSchema();
+  const size_t lim =
+      (!filter && ctx.query && CanShortCircuitUnorderedLimit(*ctx.query, req))
+          ? req.limit_hint
+          : kNoLimit;
+  relational_detail::CompiledScanFilter pf;
+  for (const Expr& conj : filter ? SplitConjuncts(filter) : Exprs{}) {
+    if (!ContainsParameterSlot(conj)) {
+      if (auto s = relational_detail::TryCompileSimpleCompare(
+              RewriteQualifiers(conj, sc.Name(), ""), sc)) {
+        pf.simple.push_back(std::move(*s));
+      }
+    }
+  }
+  auto peeks = relational_detail::BuildIntegerPeeks(pf, nullptr, sc);
+  const bool keep_clust = !peeks.empty() && !req.ordering.empty() &&
+                          ClusteredOrderColumn(tbl, st) != kNoClusteredColumn;
+  bool narrow = ScanProjectionEnabled() && !req.require_row_position &&
+                !keep_clust && fb_sel.size() < sc.ColumnCount();
+  std::set<slot_t> needed;
+  if (narrow) {
+    const auto add = [&](int off) {
+      if (off >= 0) {
+        needed.insert(ToSlot(off));
+      }
+      return off >= 0;
+    };
+    narrow = rg::all_of(
+                 fb_sel,
+                 [&](const NE& n) { return add(ColOff(n.expression, sc)); }) &&
+             (!filter ||
+              rg::all_of(filter->TouchedColumns(),
+                         [&](const CN& col) { return add(sc.Offset(col)); })) &&
+             rg::all_of(peeks,
+                        [&](const auto& pk) {
+                          return add(pk.column < sc.ColumnCount()
+                                         ? static_cast<int>(pk.column)
+                                         : -1);
+                        }) &&
+             needed.size() < sc.ColumnCount();
+  }
+  auto base = make_shared<FullScanPlan>(tbl, st, std::move(peeks), lim,
+                                        req.require_row_position,
+                                        req.wait_for_write_intent);
+  if (narrow) {
+    base = make_shared<FullScanPlan>(
+        *base, std::vector<slot_t>(needed.begin(), needed.end()));
+  }
+  Plan fs = filter ? WrapSel(base, filter) : Plan(base);
+  if (!IsIdentityProjection(fs->GetSchema(), fb_sel)) {
+    fs = make_shared<ProjectionPlan>(std::move(fs), fb_sel);
+  }
+  fs = RenameToRelation(std::move(fs), rel, sc.Name());
+  double cost = ComputeFullScanLocalCost(tbl, st, *base, fs->AccessRowCount(),
+                                         narrow, req, lim);
+  cost = req.require_row_position ? 2.0 * std::max(1.0, cost) : cost;
+  cost *= (req.access_method == c::AccessMethod::kPreferIndex &&
+           tbl.IndexCount() > 0)
+              ? 2.0
+              : 1.0;
+  double rows = ToD(fs->GetStats().Rows());
+  ApplyLimitHint(fs, req, ctx, fsel, &cost, &rows);
+  return MkAlt(std::move(fs), cost, rows);
+}
+
+Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
+                      const PP& req, const RC& ctx, bool inc_idx, bool inc_fs) {
+  const auto& grp = memo.Get(group);
+  const std::string rel =
+      grp.sample_barrier ? "" : ResolveScanRelation(grp, logical.table, ctx);
+  if (rel.empty()) {
+    return {};
+  }
+  const Table& tbl = *ctx.tables.at(rel);
+  const TS& st = *ctx.statistics.at(rel);
+  const Schema& sc = tbl.GetSchema();
+  const std::string_view phys = sc.Name();
+  Expr raw_f = RewriteQualifiers(grp.filter, rel, phys);
+  const Expr filter = IsConstTrue(raw_f) ? nullptr : std::move(raw_f);
+  const Expr scan_pred = filter ? filter : ConstantValueExp(Value(true));
+  NEs fb_sel;
+  if (const auto it = ctx.scan_projections.find(rel);
+      it != ctx.scan_projections.end()) {
+    fb_sel = it->second;
+  } else {
+    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+      fb_sel.emplace_back(sc.GetColumn(i).Name());
+    }
+  }
+  const double fsel = Selectivity(st, sc, filter);
+  if (!inc_idx) {
+    return inc_fs ? Alts{BuildFullScanAlt(tbl, st, filter, fb_sel, fsel, rel,
+                                          req, ctx)}
+                  : Alts{};
+  }
+  Alts out;
+  const auto fin = [&](Plan p, bool proj) {
+    if (proj && fb_sel.size() != p->GetSchema().ColumnCount()) {
+      p = make_shared<ProjectionPlan>(std::move(p), fb_sel);
+    }
+    return RenameToRelation(std::move(p), rel, phys);
+  };
+  const auto push = [&](Plan p, double cost, double rows) {
+    ApplyLimitHint(p, req, ctx, fsel, &cost, &rows);
+    out.push_back(MkAlt(std::move(p), cost, rows));
+  };
+  const auto push_bm = [&](std::vector<BitmapIndexRange> br, BitmapCombine comb,
+                           double br_rows, double acc) {
+    Plan bm = make_shared<BitmapScanPlan>(tbl, st, std::move(br), comb,
+                                          scan_pred, RowEstimate(br_rows),
+                                          RowEstimate(acc + br_rows));
+    out.push_back(MkAlt(fin(std::move(bm), true),
+                        std::max(1.0, acc * 0.25 + br_rows * 0.25), br_rows));
+  };
+  const auto push_pts = [&](const Index& idx, std::vector<KeyRange> rs,
+                            std::optional<double> er) {
+    Plan p = fin(make_shared<IndexScanPlan>(tbl, idx, st, std::move(rs), true,
+                                            scan_pred, IndexKeyNames(idx, sc),
+                                            req.require_row_position,
+                                            req.wait_for_write_intent),
+                 true);
+    push(p, er.value_or(ToD(p->AccessRowCount())),
+         er.value_or(ToD(p->EmitRowCount())));
+  };
+  const bool wants_desc =
+      !req.ordering.empty() &&
+      (!req.sort_ascending.empty()
+           ? !req.sort_ascending.front()
+           : (ctx.query &&
+              ctx.query->order_ascending_.size() >= req.ordering.size() &&
+              !ctx.query->order_ascending_.front()));
+  std::unordered_map<slot_t, Vals> pt_sets;
+  Exprs disjs, rpreds;
+  const FilterRangeMap ranges =
+      plan_detail::ExtractFilterBounds(filter, sc, &pt_sets, &disjs, &rpreds);
+  const bool can_pre = !ranges.empty() &&
+                       (!disjs.empty() || !pt_sets.empty()) &&
+                       SafeToReduceEvaluationCountWithSchema(filter, sc);
+  const bool ord_lim = !req.ordering.empty() && req.limit_hint != kNoLimit;
+  const bool one_disj =
+      filter && relational_detail::SplitDisjuncts(filter).size() == 1;
+  bool and_bm_done = false;
+
+  for (size_t ioff = 0; ioff < tbl.IndexCount(); ++ioff) {
+    const Index& idx = tbl.GetIndex(ioff);
+    const auto& ks = idx.sc_.key_;
+    if (!filter || ord_lim) {
+      const Cols full_ord = IndexKeyNames(idx, sc);
+      for (const bool asc : {true, false}) {
+        if (!asc && !wants_desc) {
+          break;
         }
-        const ColumnName& lhs = binary.Left()->AsColumnValue().GetColumnName();
-        const ColumnName& rhs = binary.Right()->AsColumnValue().GetColumnName();
-        return (left->GetSchema().Offset(lhs) >= 0 &&
-                right->GetSchema().Offset(rhs) >= 0) ||
-               (left->GetSchema().Offset(rhs) >= 0 &&
-                right->GetSchema().Offset(lhs) >= 0);
+        Plan p = BuildIndexScan(tbl, idx, st, {}, {}, asc, scan_pred, fb_sel,
+                                req, full_ord, req.limit_hint);
+        const bool cov = p->NodeKind() == PlanKind::kIndexOnlyScan;
+        double cost = ToD(st.Rows()) *
+                      (cov ? kCoveringIndexCostFactor : kIndexHeapFetchCost);
+        if (cov && !ks.empty()) {
+          cost += 4.0 * st.EstimateDistinctRows({ks.begin(), ks.end()});
+        }
+        push(fin(std::move(p), false), cost, ToD(st.Rows()) * fsel);
+      }
+    }
+    if (!and_bm_done && !req.require_row_position && filter &&
+        LeadingKeyRange(idx, ranges) != nullptr) {
+      and_bm_done = true;
+      SlotSet seen;
+      auto ar = CollectLeadingBitmapRanges(tbl, ranges, false, &seen);
+      if (ar.size() >= 2 && one_disj) {
+        Exprs ipreds;
+        for (const Expr& conj : rpreds) {
+          std::optional<slot_t> only;
+          bool ok = true;
+          for (const CN& col : conj->TouchedColumns()) {
+            const int off = sc.Offset(col);
+            if (off < 0 || (only && *only != ToSlot(off))) {
+              ok = false;
+              break;
+            }
+            only = ToSlot(off);
+          }
+          if (ok && only && seen.contains(*only)) {
+            ipreds.push_back(conj);
+          }
+        }
+        const double br =
+            std::max(1.0, ToD(st.Rows()) *
+                              Selectivity(st, sc, CombineConjuncts(ipreds)));
+        const double acc = std::max(1.0, br * ToD(ar.size()));
+        push_bm(std::move(ar), BitmapCombine::kAnd, br, acc);
+      }
+    }
+    if (!req.require_row_position && ks.size() == 1) {
+      for (const Expr& disj : disjs) {
+        if (disj != filter && !can_pre) {
+          continue;
+        }
+        const auto parts = relational_detail::SplitDisjuncts(disj);
+        std::vector<BitmapIndexRange> ors;
+        for (const Expr& part : parts) {
+          const auto dr = plan_detail::ExtractFilterBounds(part, sc);
+          const FilterRange* r = LeadingKeyRange(idx, dr);
+          if (r == nullptr) {
+            ors.clear();
+            break;
+          }
+          ors.push_back(MakeBitmapRange(idx, *r));
+        }
+        if (ors.size() == parts.size()) {
+          push_bm(std::move(ors), BitmapCombine::kOr,
+                  std::max(1.0, fsel * ToD(st.Rows())),
+                  std::max(1.0, ToD(st.Rows())));
+        }
+      }
+    }
+    if (const auto prefs = DisjunctiveIndexPrefixes(filter, sc, idx)) {
+      std::vector<KeyRange> rs;
+      double acc = 0;
+      for (const Vals& p : *prefs) {
+        rs.emplace_back(p, p);
+        acc += EqualityPrefixRows(st, idx, p);
+      }
+      push_pts(idx, std::move(rs), acc);
+    }
+    Vals eq_vals;
+    if (auto rs = plan_detail::BuildIndexPointRanges(idx, ranges, pt_sets,
+                                                     can_pre, &eq_vals);
+        !rs.empty()) {
+      push_pts(idx, std::move(rs), std::nullopt);
+    }
+    Vals beg, end;
+    SlotSet consumed, eq_slots;
+    size_t eq_pref = 0;
+    for (const slot_t s : ks) {
+      const auto it = ranges.find(s);
+      if (it == ranges.end() ||
+          (!it->second.min && !it->second.max && beg.empty())) {
+        break;
+      }
+      if (it->second.min) {
+        beg.push_back(*it->second.min);
+      }
+      if (it->second.max) {
+        end.push_back(*it->second.max);
+      }
+      consumed.insert(s);
+      if (!it->second.IsEq()) {
+        break;
+      }
+      eq_slots.insert(s);
+      ++eq_pref;
+    }
+    if (beg.empty() && end.empty()) {
+      continue;
+    }
+    const Cols pord = IndexKeyNames(idx, sc, eq_pref);
+    const bool fcov =
+        !filter || rg::all_of(filter->TouchedColumns(), [&](const CN& col) {
+          const int off = sc.Offset(col);
+          return off >= 0 && eq_slots.contains(ToSlot(off));
+        });
+    bool has_rng = false;
+    double rpen = 1.0;
+    for (const slot_t s : consumed) {
+      if (!eq_slots.contains(s)) {
+        has_rng = true;
+        rpen *= RangeClusteringPenalty(st, s);
+      }
+    }
+    for (const bool asc : {true, false}) {
+      if (!asc && !(wants_desc && !pord.empty())) {
+        break;
+      }
+      Plan p = BuildIndexScan(tbl, idx, st, beg, end, asc, scan_pred, fb_sel,
+                              req, pord, req.limit_hint);
+      const bool cov = p->NodeKind() == PlanKind::kIndexOnlyScan;
+      if (!fcov) {
+        p = make_shared<SelectionPlan>(std::move(p), filter, st);
+      }
+      p = fin(std::move(p), true);
+      const size_t acc = p->AccessRowCount();
+      double cost = (has_rng && acc > 0)
+                        ? ToD(acc) * (cov ? 1.0 : rpen * kIndexHeapFetchCost)
+                        : std::min(std::max(1.0, ToD(acc)),
+                                   EqualityPrefixRows(st, idx, eq_vals));
+      cost *= cov ? kCoveringIndexCostFactor : 1.0;
+      const double rows = ToD(p->GetStats().Rows());
+      push(std::move(p), cost, rows);
+    }
+  }
+  if (!req.require_row_position && one_disj) {
+    if (auto alt = BuildMultiIndexCovering(tbl, st, ranges, filter, scan_pred,
+                                           fb_sel, fsel, rel)) {
+      out.push_back(std::move(*alt));
+    }
+  }
+  if (inc_fs) {
+    out.push_back(
+        BuildFullScanAlt(tbl, st, filter, fb_sel, fsel, rel, req, ctx));
+  }
+  return out;
+}
+
+int ResolveResidualCol(const Schema& sc, const CN& col) {
+  const int off = col.schema.empty() ? -1 : sc.Offset(col);
+  return off >= 0 ? off : sc.Offset(CN("", col.name));
+}
+
+Plan UnwrapUnaryChild(const Plan& cur, bool* filtered = nullptr) {
+  const PlanBase* b = cur.get();
+  Plan out;
+  const auto try_as = [&]<typename T>(auto get, bool mark) {
+    if (const auto* p = dynamic_cast<const T*>(b)) {
+      if (mark && filtered != nullptr) {
+        *filtered = true;
+      }
+      out = get(p);
+      return true;
+    }
+    return false;
+  };
+  const auto src = [](const auto* p) { return p->Src(); };
+  const auto gsrc = [](const auto* p) { return p->GetSource(); };
+  const auto ch = [](const auto* p) { return p->Child(); };
+  const bool hit =
+      try_as.template operator()<SelectionPlan>(src, true) ||
+      try_as.template operator()<ProjectionPlan>(gsrc, false) ||
+      try_as.template operator()<RelationRenamePlan>(gsrc, false) ||
+      try_as.template operator()<LimitPlan>(src, true) ||
+      try_as.template operator()<SortPlan>(ch, false) ||
+      try_as.template operator()<IncrementalSortPlan>(ch, false) ||
+      try_as.template operator()<TopNPlan>(ch, true) ||
+      try_as.template operator()<DistinctPlan>(ch, true) ||
+      try_as.template operator()<SortDistinctPlan>(ch, true);
+  return hit ? out : nullptr;
+}
+
+double FindCompositeUniqueBaseRows(const Plan& root, const ColPairs& eqs,
+                                   bool take_left) {
+  for (Plan cur = root; cur != nullptr; cur = UnwrapUnaryChild(cur)) {
+    const Table* tbl = cur->ScanSource();
+    if (tbl == nullptr) {
+      continue;
+    }
+    const Schema& phys = tbl->GetSchema();
+    std::set<slot_t> slots;
+    for (const auto& pr : eqs) {
+      const int off =
+          ResolveResidualCol(phys, take_left ? pr.first : pr.second);
+      if (off >= 0) {
+        slots.insert(ToSlot(off));
+      }
+    }
+    for (size_t i = 0; i < tbl->IndexCount(); ++i) {
+      const Index& idx = tbl->GetIndex(i);
+      const double rows = ToD(cur->GetStats().Rows());
+      if (rows > 0.0 && idx.IsUnique() && idx.sc_.key_.size() >= 2 &&
+          rg::all_of(idx.sc_.key_,
+                     [&](slot_t s) { return slots.contains(s); })) {
+        return rows;
+      }
+    }
+    return 0.0;
+  }
+  return 0.0;
+}
+
+struct LpShape {
+  bool unexpanded{false}, filtered{false};
+};
+
+LpShape AnalyzeLpSubtree(const Plan& root) {
+  LpShape sh{};
+  for (Plan cur = root; cur != nullptr;
+       cur = UnwrapUnaryChild(cur, &sh.filtered)) {
+    const PlanKind k = cur->NodeKind();
+    if (k == PlanKind::kFullScan || k == PlanKind::kIndexScan ||
+        k == PlanKind::kIndexOnlyScan || k == PlanKind::kBitmapScan ||
+        k == PlanKind::kMultiIndexCoveringScan) {
+      return {true, sh.filtered || k != PlanKind::kFullScan};
+    }
+  }
+  return {false, true};
+}
+
+double SoundLinfUpper(const ColumnStats& col, double l1, const LpShape& sh,
+                      double scale) {
+  if (!sh.unexpanded || scale > 1.0 + 1e-9 || l1 <= 0.0) {
+    return 0.0;
+  }
+  if (const double linf = col.DegreeLinfNorm(); linf > 0.0) {
+    return std::min(linf, l1);
+  }
+  return (!sh.filtered && scale >= 1.0 - 1e-9 && col.NonNullCount() > 0 &&
+          col.Distinct() >= col.NonNullCount())
+             ? std::min(1.0, l1)
+             : 0.0;
+}
+
+double SoundL2Upper(const ColumnStats& col, double l1, const LpShape& sh,
+                    double scale) {
+  if (!sh.unexpanded || scale > 1.0 + 1e-9 || l1 <= 0.0) {
+    return 0.0;
+  }
+  if (const double linf = col.DegreeLinfNorm();
+      (linf > 0.0 && linf <= 1.0 + 1e-9) ||
+      (!sh.filtered && scale >= 1.0 - 1e-9 && col.NonNullCount() > 0 &&
+       col.Distinct() >= col.NonNullCount())) {
+    return std::sqrt(l1);
+  }
+  const auto& mcvs = col.MostCommonValues();
+  if (sh.filtered || scale < 1.0 - 1e-9 || mcvs.empty()) {
+    return 0.0;
+  }
+  double sum_sq = 0.0, rem = ToD(col.NonNullCount());
+  double min_mcv = std::numeric_limits<double>::infinity();
+  for (const ValueFrequency& vf : mcvs) {
+    if (const double cnt = std::min(rem, ToD(vf.count)); cnt > 0.0) {
+      sum_sq += cnt * cnt;
+      rem -= cnt;
+      min_mcv = std::min(min_mcv, cnt);
+    }
+  }
+  if (rem > 0.0 && !std::isfinite(min_mcv)) {
+    return 0.0;
+  }
+  sum_sq += rem > 0.0 ? rem * min_mcv : 0.0;
+  return std::min(std::max(col.DegreeL2Norm(), std::sqrt(sum_sq)), l1);
+}
+
+bool EnvFlagEnabled(const char* name) noexcept {
+  const char* raw = platform::GetEnv(name);
+  return raw != nullptr && raw[0] != '\0' && std::string_view(raw) != "0" &&
+         std::string_view(raw) != "false";
+}
+
+double JoinCardinality(const BP& left, const BP& right, const ColPairs& eqs,
+                       const Expr& residual = nullptr,
+                       const Bools* null_safe = nullptr) {
+  const auto is_ns = [&](size_t k) {
+    return null_safe != nullptr && k < null_safe->size() && (*null_safe)[k];
+  };
+  std::vector<double> sels;
+  for (size_t k = 0; k < eqs.size(); ++k) {
+    const auto* l = FindColStats(left.plan, eqs[k].first);
+    const auto* r = FindColStats(right.plan, eqs[k].second);
+    if (!l || !r) {
+      continue;
+    }
+    const double pop = ToD(l->NonNullCount() + l->NullCount()) *
+                       ToD(r->NonNullCount() + r->NullCount());
+    if (pop > 0.0) {
+      sels.push_back(
+          std::clamp(l->EstimateJoinMatches(*r, is_ns(k)) / pop, 0.0, 1.0));
+    }
+  }
+  const double cross = left.estimated_rows * right.estimated_rows;
+  double est = cross;
+  if (!sels.empty()) {
+    double sel = c::EstimateEquijoinSelectivity(sels);
+    if (sels.size() >= 2) {
+      const double ub =
+          std::max(FindCompositeUniqueBaseRows(left.plan, eqs, true),
+                   FindCompositeUniqueBaseRows(right.plan, eqs, false));
+      if (ub > 0.0) {
+        sel = std::max(sel, std::min(*rg::min_element(sels), 1.0 / ub));
+      }
+    }
+    est = std::min(cross, cross * sel);
+  }
+  // LpBound / CorrBound: cap with sound per-key Holder upper bounds.
+  if (!EnvFlagEnabled("TINYLAMB_DISABLE_LPBOUND") && !eqs.empty()) {
+    const LpShape ls = AnalyzeLpSubtree(left.plan);
+    const LpShape rs = AnalyzeLpSubtree(right.plan);
+    double lp = cross;
+    for (size_t k = 0; k < eqs.size(); ++k) {
+      const auto* l = FindColStats(left.plan, eqs[k].first);
+      const auto* r = FindColStats(right.plan, eqs[k].second);
+      if (!l || !r || l->Unmeasured() || r->Unmeasured()) {
+        continue;
+      }
+      const double lt = ToD(l->NonNullCount() + l->NullCount());
+      const double rt = ToD(r->NonNullCount() + r->NullCount());
+      if (lt <= 0.0 || rt <= 0.0) {
+        continue;
+      }
+      const double lsc = left.estimated_rows / lt;
+      const double rsc = right.estimated_rows / rt;
+      const double l1l = ToD(l->NonNullCount()) * lsc;
+      const double l1r = ToD(r->NonNullCount()) * rsc;
+      const double np =
+          is_ns(k) ? (ToD(l->NullCount()) * lsc) * (ToD(r->NullCount()) * rsc)
+                   : 0.0;
+      const double lir = SoundLinfUpper(*r, l1r, rs, rsc);
+      const double lil = SoundLinfUpper(*l, l1l, ls, lsc);
+      const double l2l = SoundL2Upper(*l, l1l, ls, lsc);
+      const double l2r = SoundL2Upper(*r, l1r, rs, rsc);
+      double kb = l1l * l1r;
+      kb = lir > 0.0 ? std::min(kb, l1l * lir) : kb;
+      kb = lil > 0.0 ? std::min(kb, lil * l1r) : kb;
+      kb = (l2l > 0.0 && l2r > 0.0) ? std::min(kb, l2l * l2r) : kb;
+      lp = std::min(lp, kb + np);
+    }
+    est = std::min(est, lp);
+  }
+  if (JoinCardinalityDebug()) {
+    const auto fmt = [](const Plan& p, const CN& col) {
+      const auto* cs = FindColStats(p, col);
+      return col.ToString() +
+             (cs ? " nn=" + std::to_string(cs->NonNullCount()) +
+                       " ndv=" + std::to_string(cs->Distinct()) +
+                       (cs->Unmeasured() ? " UNMEASURED" : "")
+                 : " no-stats");
+    };
+    std::string keys;
+    for (size_t k = 0; k < eqs.size(); ++k) {
+      keys += " [" + fmt(left.plan, eqs[k].first) + "=" +
+              fmt(right.plan, eqs[k].second) + " sel=" +
+              (k < sels.size() ? std::to_string(sels[k]) : "dropped") + "]";
+    }
+    LOG(INFO) << "join-card l_rows=" << left.estimated_rows
+              << " r_rows=" << right.estimated_rows << " est=" << est << keys;
+  }
+  if (!residual) {
+    return est;
+  }
+  double fac = 1.0;
+  for (const Expr& conj : SplitConjuncts(residual)) {
+    if (!conj) {
+      return est;
+    }
+    bool tl = false, tr = false;
+    for (const CN& col : conj->TouchedColumns()) {
+      const int lo = ResolveResidualCol(left.plan->GetSchema(), col);
+      const int ro = ResolveResidualCol(right.plan->GetSchema(), col);
+      if (lo < 0 && ro < 0) {
+        return est;
+      }
+      tl = tl || lo >= 0;
+      tr = tr || ro >= 0;
+    }
+    if (!tl || !tr) {
+      const BP& side = tr ? right : left;
+      fac *= Selectivity(side.plan->GetStats(), side.plan->GetSchema(), conj);
+    }
+  }
+  return est * fac;
+}
+
+bool SamePhysicalJoinType(const Schema& lsc, const CN& l, const Schema& rsc,
+                          const CN& r) {
+  const Column* lc = FindCol(lsc, l);
+  const Column* rc = FindCol(rsc, r);
+  return lc && rc && lc->Type() == rc->Type() &&
+         lc->IsUnsigned() == rc->IsUnsigned() &&
+         lc->IsInterval() == rc->IsInterval() &&
+         lc->IsVector() == rc->IsVector();
+}
+bool MergeJoinCollationCompatible(const Schema& lsc, const CN& l,
+                                  const Schema& rsc, const CN& r) {
+  const Column* lc = FindCol(lsc, l);
+  const Column* rc = FindCol(rsc, r);
+  return lc && rc &&
+         (CollationOf(lc->GetCollation()) == Collation::kCaseInsensitive) ==
+             (CollationOf(rc->GetCollation()) == Collation::kCaseInsensitive);
+}
+BO MirrorOp(BO op) {
+  return op == BO::kLessThan
+             ? BO::kGreaterThan
+             : (op == BO::kLessThanEquals
+                    ? BO::kGreaterThanEquals
+                    : (op == BO::kGreaterThan
+                           ? BO::kLessThan
+                           : (op == BO::kGreaterThanEquals ? BO::kLessThanEquals
+                                                           : op)));
+}
+bool IsBandCmp(BO op) {
+  return op == BO::kLessThan || op == BO::kLessThanEquals ||
+         op == BO::kGreaterThan || op == BO::kGreaterThanEquals;
+}
+bool IsSignedIntOrDate(const Column* col) {
+  return col && !col->IsUnsigned() &&
+         (col->Type() == VT::kInt64 || col->Type() == VT::kDate);
+}
+
+bool ExtractSpanningBin(const Expr& conj, const Schema& lsc, const Schema& rsc,
+                        CN* lc, CN* rc, BO* op_out, bool mirror = true,
+                        bool disjoint = false) {
+  if (!IsBin(conj)) {
+    return false;
+  }
+  const auto& bin = conj->AsBinaryExpression();
+  if (!IsCol(bin.Left()) || !IsCol(bin.Right())) {
+    return false;
+  }
+  const CN& lhs = AsCol(bin.Left());
+  const CN& rhs = AsCol(bin.Right());
+  const bool ll = lsc.Offset(lhs) >= 0, rr = rsc.Offset(rhs) >= 0;
+  const bool lr = lsc.Offset(rhs) >= 0, rl = rsc.Offset(lhs) >= 0;
+  const bool fwd = ll && rr && (!disjoint || (!lr && !rl));
+  const bool rev = !fwd && lr && rl && (!disjoint || (!ll && !rr));
+  if (!fwd && !rev) {
+    return false;
+  }
+  *lc = fwd ? lhs : rhs;
+  *rc = fwd ? rhs : lhs;
+  *op_out = (rev && mirror) ? MirrorOp(bin.Op()) : bin.Op();
+  return true;
+}
+
+template <typename Fn>
+bool AnySpanningBin(const Expr& pred, const Plan& l, const Plan& r, Fn&& fn) {
+  const Schema& ls = l->GetSchema();
+  const Schema& rs = r->GetSchema();
+  return rg::any_of(SplitConjuncts(pred), [&](const Expr& conj) {
+    CN lc, rc;
+    BO op = BO::kEquals;
+    return ExtractSpanningBin(conj, ls, rs, &lc, &rc, &op, false) &&
+           fn(ls, lc, rs, rc, op);
+  });
+}
+bool HasCompatEquiPair(const Expr& pred, const Plan& l, const Plan& r) {
+  return AnySpanningBin(
+      pred, l, r,
+      [](const Schema& ls, const CN& lc, const Schema& rs, const CN& rc,
+         BO op) {
+        return (op == BO::kEquals || op == BO::kIsNotDistinctFrom) &&
+               SamePhysicalJoinType(ls, lc, rs, rc);
       });
 }
 
-bool SupportsLateMaterializationKeyType(ValueType type) {
-  return type == ValueType::kInt64 || type == ValueType::kDate;
+c::MemoryBudget MakeMemBudget(size_t budget_bytes, size_t row_bytes) {
+  c::MemoryBudget b;
+  b.max_memory_bytes = ToD(budget_bytes);
+  b.row_size_bytes = ToD(row_bytes);
+  return b;
+}
+template <typename Policy>
+Policy MakeMemPolicy(const Schema& sc, const RC& ctx, size_t def_b,
+                     size_t def_r) {
+  Policy m;
+  m.memory_budget_bytes = c::EffectiveOperatorMemoryBudgetBytes(ctx, def_b);
+  m.estimated_row_bytes = c::EffectiveEstimatedRowBytes(ctx, sc, def_r);
+  return m;
+}
+SortMemoryPolicy MakeSortMem(const Schema& sc, const RC& ctx) {
+  return MakeMemPolicy<SortMemoryPolicy>(sc, ctx, kSortDefaultMemoryBudgetBytes,
+                                         kSortEstimatedRowBytes);
+}
+AggregateMemoryPolicy MakeAggMem(const Schema& sc, const RC& ctx) {
+  return MakeMemPolicy<AggregateMemoryPolicy>(
+      sc, ctx, kAggregateDefaultMemoryBudgetBytes, kAggregateEstimatedRowBytes);
+}
+double SpillCost(c::OperatorCostKind k, double rows, const auto& m) {
+  return c::EstimateMemorySpillCost(
+      k, rows, MakeMemBudget(m.memory_budget_bytes, m.estimated_row_bytes));
+}
+double SortCmpCost(double r) { return r * std::log2(std::max(2.0, r)); }
+double SortSpillCost(double rows, const SortMemoryPolicy& m) {
+  return SortCmpCost(rows) + SpillCost(c::OperatorCostKind::kSort, rows, m);
 }
 
-// Dynamic ("shared information passing") join filter, Phase 2 "Dynamic
-// Filter Join / SIP / Bloom".
-//
-// The `dynamic_filter_pushdown_join` logical rule annotates a probe group with
-// the join keys a build side can publish a sound filter over. This is the
-// physical gate:
-//
-//   * the probe group must carry that annotation and it must name exactly the
-//     equi-join key -- an annotation over a different key set describes a
-//     different filter, and applying it would be a guess;
-//   * at least one equi-join key must be a same-typed signed INT64, DATE, or
-//     VARCHAR column pair (the domains the runtime filter is defined over;
-//     note that the legacy HashJoin executor only publishes for a single
-//     INT64/DATE key, whereas the default pipeline engine also handles
-//     VARCHAR and composite keys);
-//   * the join must be inner and free of null-safe keys, because a
-//     null-rejecting filter is not a membership test for `<=>`;
-//   * the build side must be materially smaller than the probe side, or
-//     building and testing the filter costs more than the rows it saves.
-constexpr double kDynamicFilterBuildRowCost = 0.5;
-constexpr double kDynamicFilterProbeMembershipCost = 0.25;
-constexpr double kDynamicFilterPrunedRowSaving = 0.75;
-
-[[nodiscard]] bool DynamicFilterBuildWouldSpill(double build_rows) {
-  const double build_bytes = build_rows * kHashJoinRowBytesEstimate;
-  constexpr auto kMaxSizeDouble =
-      static_cast<double>(std::numeric_limits<size_t>::max());
-  const size_t clamped_build_bytes =
-      (!std::isfinite(build_bytes) || build_bytes >= kMaxSizeDouble)
-          ? std::numeric_limits<size_t>::max()
-          : (build_bytes <= 0.0 ? size_t{0} : static_cast<size_t>(build_bytes));
-  return !std::isnan(build_bytes) && PreferHybridHashJoin(clamped_build_bytes);
+bool EnsureOrderedInput(Plan* plan, double rows, const Exprs& ord,
+                        const std::vector<Collation>* colls, const PP& exp,
+                        const RC& ctx, double* cost) {
+  if (c::SatisfiesOrderingCollation(*plan, exp) &&
+      (*plan)->IsOrderedBy(ord, Bools(ord.size(), true))) {
+    return true;
+  }
+  std::vector<SortKey> keys;
+  keys.reserve(ord.size());
+  for (size_t i = 0; i < ord.size(); ++i) {
+    keys.push_back(
+        {ord[i], true, std::nullopt, colls ? (*colls)[i] : Collation::kNone});
+  }
+  const SortMemoryPolicy m = MakeSortMem((*plan)->GetSchema(), ctx);
+  *plan = MakeSortPlan(std::move(*plan), std::move(keys), rows, m);
+  *cost += SortSpillCost(rows, m);
+  return false;
 }
 
-// Estimates the fraction of probe rows that survive a sound dynamic filter
-// built over the build side's join keys. Combines NDV domain ratio, key
-// min/max range overlap, and probe NULL fraction when statistics are
-// available, falling back to the build/probe row ratio otherwise.
-[[nodiscard]] double DynamicFilterSurvivalRate(
-    const Plan& build_plan, const std::vector<ColumnName>& build_columns,
-    double build_rows, const Plan& probe_plan,
-    const std::vector<ColumnName>& probe_columns, double probe_rows) {
-  if (!(build_rows >= 1.0) || !(probe_rows >= 1.0) ||
-      !std::isfinite(build_rows) || !std::isfinite(probe_rows)) {
+bool ShouldUseHybridHashJoinForPlan(double brows, const Schema& bsc,
+                                    const RC& ctx,
+                                    c::MemoryBudget* bout = nullptr) {
+  const size_t rb =
+      c::EffectiveEstimatedRowBytes(ctx, bsc, kHashJoinRowBytesEstimate);
+  const size_t bb =
+      c::EffectiveOperatorMemoryBudgetBytes(ctx, kSortDefaultMemoryBudgetBytes);
+  if (bout != nullptr) {
+    *bout = MakeMemBudget(bb, rb);
+  }
+  const double bytes = brows * ToD(rb);
+  if (std::isnan(bytes)) {
+    return false;
+  }
+  const size_t gl = ctx.operator_memory_budget_bytes == 0
+                        ? QueryMemoryBudget::Global().Limit()
+                        : 0;
+  const size_t lim = gl > 0 ? std::min(bb, gl / 4) : bb;
+  return !std::isfinite(bytes) || bytes > ToD(lim);
+}
+
+double DynamicFilterSurvivalRate(const Plan& build, const Cols& bcols,
+                                 double brows, const Plan& probe,
+                                 const Cols& pcols, double prows) {
+  if (!(brows >= 1.0) || !(prows >= 1.0) || !std::isfinite(brows) ||
+      !std::isfinite(prows)) {
     return 1.0;
   }
-  const double build_domain = JoinKeyDomainEstimate(build_plan, build_columns);
-  const double probe_domain = JoinKeyDomainEstimate(probe_plan, probe_columns);
-  const double effective_build_domain =
-      build_domain >= 1.0 ? std::min(build_domain, build_rows) : build_rows;
-  // JoinStats linearly scales non-join ColumnStats::Distinct() by the join
-  // selectivity, which underestimates the domain of an independent key column
-  // pushed through a multi-table join chain. Fall back to `probe_rows` when
-  // the probe side is itself a join so chain-join dynamic filters stay viable.
-  const bool probe_is_join =
-      dynamic_cast<const ProductPlan*>(probe_plan.get()) != nullptr;
-  double survival = 1.0;
-  if (!probe_is_join && probe_domain >= 1.0) {
-    const double effective_probe_domain = std::min(probe_domain, probe_rows);
-    survival =
-        std::clamp(effective_build_domain / effective_probe_domain, 0.0, 1.0);
-  } else {
-    survival = std::clamp(effective_build_domain / probe_rows, 0.0, 1.0);
+  const double bd = JoinKeyDomainEstimate(build, bcols);
+  const double pd = JoinKeyDomainEstimate(probe, pcols);
+  const double eb = bd >= 1.0 ? std::min(bd, brows) : brows;
+  const bool pjoin = probe && probe->NodeKind() == PlanKind::kProduct;
+  const double ep = (!pjoin && pd >= 1.0) ? std::min(pd, prows) : prows;
+  double surv = std::clamp(eb / ep, 0.0, 1.0);
+  if (!build || !probe) {
+    return surv;
   }
+  for (size_t i = 0; i < std::min(bcols.size(), pcols.size()); ++i) {
+    const auto* bc = FindColStats(build, bcols[i]);
+    const auto* pc = FindColStats(probe, pcols[i]);
+    if (!bc || !pc || pc->Unmeasured()) {
+      continue;
+    }
+    const double tot = ToD(pc->NonNullCount() + pc->NullCount());
+    double ub = tot > 0.0 ? ToD(pc->NonNullCount()) / tot : 1.0;
+    if (!bc->Unmeasured() && bc->Type() == pc->Type() &&
+        bc->Type() != VT::kArray && !bc->LowestValues().empty() &&
+        !bc->HighestValues().empty() && !pc->LowestValues().empty() &&
+        !pc->HighestValues().empty() && pc->NonNullCount() > 0) {
+      const Value& lo = bc->LowestValues().front().value;
+      const Value& hi = bc->HighestValues().back().value;
+      if (!lo.IsNull() && !hi.IsNull() && lo.type == pc->Type() &&
+          hi.type == pc->Type() &&
+          (bc->Type() != VT::kDouble ||
+           (std::isfinite(lo.value.double_value) &&
+            std::isfinite(hi.value.double_value)))) {
+        ub *= std::clamp(
+            pc->EstimateRange(lo, true, hi, true) / ToD(pc->NonNullCount()),
+            0.0, 1.0);
+      }
+    }
+    surv = std::min(surv, std::clamp(ub, 0.0, 1.0));
+  }
+  return std::clamp(surv, 0.0, 1.0);
+}
 
-  if (build_plan != nullptr && probe_plan != nullptr) {
-    const Schema& build_schema = build_plan->GetSchema();
-    const Schema& probe_schema = probe_plan->GetSchema();
-    const TableStatistics& build_stats = build_plan->GetStats();
-    const TableStatistics& probe_stats = probe_plan->GetStats();
-    const size_t key_count =
-        std::min(build_columns.size(), probe_columns.size());
-    for (size_t i = 0; i < key_count; ++i) {
-      const int build_offset = build_schema.Offset(build_columns[i]);
-      const int probe_offset = probe_schema.Offset(probe_columns[i]);
-      if (build_offset < 0 || probe_offset < 0 ||
-          static_cast<size_t>(build_offset) >= build_stats.Columns() ||
-          static_cast<size_t>(probe_offset) >= probe_stats.Columns()) {
-        continue;
-      }
-      const ColumnStats& b_col =
-          build_stats.Column(static_cast<size_t>(build_offset));
-      const ColumnStats& p_col =
-          probe_stats.Column(static_cast<size_t>(probe_offset));
-      if (p_col.Unmeasured()) {
-        continue;
-      }
-      const auto total_probe =
-          static_cast<double>(p_col.NonNullCount() + p_col.NullCount());
-      double key_upper_bound = 1.0;
-      if (total_probe > 0.0) {
-        key_upper_bound =
-            static_cast<double>(p_col.NonNullCount()) / total_probe;
-      }
-      if (!b_col.Unmeasured() && b_col.Type() == p_col.Type() &&
-          b_col.Type() != ValueType::kArray && !b_col.LowestValues().empty() &&
-          !b_col.HighestValues().empty() && !p_col.LowestValues().empty() &&
-          !p_col.HighestValues().empty() && p_col.NonNullCount() > 0) {
-        const Value& b_lo = b_col.LowestValues().front().value;
-        const Value& b_hi = b_col.HighestValues().back().value;
-        const bool safe_bounds = !b_lo.IsNull() && !b_hi.IsNull() &&
-                                 b_lo.type == p_col.Type() &&
-                                 b_hi.type == p_col.Type() &&
-                                 (b_col.Type() != ValueType::kDouble ||
-                                  (std::isfinite(b_lo.value.double_value) &&
-                                   std::isfinite(b_hi.value.double_value)));
-        if (safe_bounds) {
-          const double in_range = p_col.EstimateRange(b_lo, true, b_hi, true);
-          const double range_fraction = std::clamp(
-              in_range / static_cast<double>(p_col.NonNullCount()), 0.0, 1.0);
-          key_upper_bound *= range_fraction;
-        }
-      }
-      survival = std::min(survival, std::clamp(key_upper_bound, 0.0, 1.0));
+bool DynamicFilterIsProfitable(const Plan& build, const Cols& bcols,
+                               double brows, const Plan& probe,
+                               const Cols& pcols, double prows, const RC& ctx,
+                               double* delta_out) {
+  if (!(brows >= 1.0) || !(prows > brows) || !std::isfinite(brows) ||
+      !std::isfinite(prows) ||
+      ShouldUseHybridHashJoinForPlan(
+          brows, build ? build->GetSchema() : Schema{}, ctx)) {
+    return false;
+  }
+  const double surv =
+      DynamicFilterSurvivalRate(build, bcols, brows, probe, pcols, prows);
+  const double prunable = prows * (1.0 - std::clamp(surv, 0.0, 1.0));
+  if (surv > 0.5 || prunable <= 0.0) {
+    return false;
+  }
+  *delta_out = (brows * kDynamicFilterBuildRowCost) +
+               (prows * kDynamicFilterProbeMembershipCost) -
+               (prunable * kDynamicFilterPrunedRowSaving);
+  return *delta_out < 0.0;
+}
+
+bool KeysMatchAnnotation(const Cols& ann, const Cols& keys, bool non_empty) {
+  return (!non_empty || !ann.empty()) && ann.size() == keys.size() &&
+         rg::all_of(keys,
+                    [&](const CN& k) { return rg::find(ann, k) != ann.end(); });
+}
+
+bool IsDirectBaseScanGroup(const Memo& memo, GroupId gid, bool allow_filter) {
+  const auto& grp = memo.Get(gid);
+  return !grp.sample_barrier && rg::any_of(grp.expressions, [&](const auto& e) {
+    return e.operation == LO::kScan ||
+           (allow_filter && e.operation == LO::kSelection &&
+            e.children.size() == 1 &&
+            IsDirectBaseScanGroup(memo, e.children[0], true));
+  });
+}
+
+std::string FindTableRelation(const RC& ctx, const Table* tbl) {
+  for (const auto& [rel, t] : ctx.tables) {
+    if (t.get() == tbl) {
+      return rel;
     }
   }
-  return std::clamp(survival, 0.0, 1.0);
+  return {};
 }
 
-[[nodiscard]] double DynamicFilterPrunableRows(double probe_rows,
-                                               double survival_rate) {
-  return probe_rows * (1.0 - std::clamp(survival_rate, 0.0, 1.0));
-}
-
-[[nodiscard]] bool DynamicFilterIsProfitable(
-    const Plan& build_plan, const std::vector<ColumnName>& build_columns,
-    double build_rows, const Plan& probe_plan,
-    const std::vector<ColumnName>& probe_columns, double probe_rows,
-    double* survival_out = nullptr) {
-  if (!(build_rows >= 1.0) || !(probe_rows > build_rows) ||
-      !std::isfinite(build_rows) || !std::isfinite(probe_rows)) {
-    return false;
-  }
-  // A spilling build side cannot publish an in-memory runtime filter.
-  if (DynamicFilterBuildWouldSpill(build_rows)) {
-    return false;
-  }
-  const double survival =
-      DynamicFilterSurvivalRate(build_plan, build_columns, build_rows,
-                                probe_plan, probe_columns, probe_rows);
-  if (survival_out != nullptr) {
-    *survival_out = survival;
-  }
-  const double prunable = DynamicFilterPrunableRows(probe_rows, survival);
-  if (survival > 0.5 || prunable <= 0.0) {
-    return false;
-  }
-  const double filtered_cost =
-      (build_rows * kDynamicFilterBuildRowCost) +
-      (probe_rows * kDynamicFilterProbeMembershipCost) -
-      (prunable * kDynamicFilterPrunedRowSaving);
-  return filtered_cost < 0.0;
-}
-
-[[nodiscard]] bool DynamicFilterAnnotated(
-    const cascades::Memo& memo, const BestPlan& probe,
-    const std::vector<ColumnName>& probe_keys) {
-  // A hand-built BestPlan (unit tests calling ImplementationRule::Apply
-  // directly) carries no group; only a searched plan can be annotated.
-  if (probe.group == cascades::kInvalidGroup) {
-    return false;
-  }
-  const std::vector<ColumnName>& annotated =
-      memo.Get(probe.group).dynamic_filter_keys;
-  if (annotated.empty() || annotated.size() != probe_keys.size()) {
-    return false;
-  }
-  return std::ranges::all_of(probe_keys, [&](const ColumnName& key) {
-    return std::ranges::find(annotated, key) != annotated.end();
-  });
-}
-
-// Hash semi reduction (Phase 2 "Hash Semi Reduction"): the physical gate.
-//
-// `SemiReductionIsProfitable` / `JoinKeyDomainEstimate` live in
-// plan/product_plan.cpp because the subquery-decorrelation path builds the same
-// ProductPlan shape and has to reach the same verdict.
-//
-//   * only a semi / anti kind qualifies. Outer joins null-pad build rows that
-//     the probe never matches, so the build cannot be cut to the probe domain;
-//     inner joins emit every matching build row;
-//   * a null-safe key (IS NOT DISTINCT FROM) is left to the plain pipeline: it
-//     is a legal shape, but the reduction is not worth a second code path over
-//     a key that is rare in practice;
-//   * the probe group must carry exactly the semi-reduction key annotation the
-//     `semi_reduction_pushdown_semi_join` / `..._anti_join` rules recorded, so
-//     the domain is built over the columns that actually carry the join key;
-//   * the build side must be large enough that cutting it pays.
-[[nodiscard]] bool SemiReductionAnnotated(const cascades::Memo& memo,
-                                          const BestPlan& probe,
-                                          const std::vector<ColumnName>& keys) {
-  if (probe.group == cascades::kInvalidGroup) {
-    return false;
-  }
-  const std::vector<ColumnName>& annotated =
-      memo.Get(probe.group).semi_reduction_probe_keys;
-  if (annotated.size() != keys.size()) {
-    return false;
-  }
-  return std::ranges::all_of(keys, [&](const ColumnName& key) {
-    return std::ranges::find(annotated, key) != annotated.end();
-  });
-}
-
-[[nodiscard]] bool DynamicFilterKeyTypeSupported(
-    const Schema& build_schema, const ColumnName& build_column,
-    const Schema& probe_schema, const ColumnName& probe_column) {
-  const int build_offset = build_schema.Offset(build_column);
-  const int probe_offset = probe_schema.Offset(probe_column);
-  if (build_offset < 0 || probe_offset < 0) {
-    return false;
-  }
-  const Column& build_col =
-      build_schema.GetColumn(static_cast<size_t>(build_offset));
-  const Column& probe_col =
-      probe_schema.GetColumn(static_cast<size_t>(probe_offset));
-  if (build_col.IsUnsigned() || probe_col.IsUnsigned()) {
-    return false;
-  }
-  const ValueType build_type = build_col.Type();
-  const ValueType probe_type = probe_col.Type();
-  // Type equality is part of the filter's soundness: INT64 and DATE share the
-  // int64 bit domain but not the comparison domain.
-  return build_type == probe_type &&
-         (build_type == ValueType::kInt64 || build_type == ValueType::kDate ||
-          build_type == ValueType::kVarChar);
-}
-
-bool IsBandComparison(BinaryOperation operation) {
-  switch (operation) {
-    case BinaryOperation::kLessThan:
-    case BinaryOperation::kLessThanEquals:
-    case BinaryOperation::kGreaterThan:
-    case BinaryOperation::kGreaterThanEquals:
-      return true;
-    default:
-      return false;
-  }
-}
-
-// The index nested-loop probe always evaluates its range bound as
-// `right_index_column <op> left_bound_column`, so a predicate written the
-// other way round is mirrored here.
-BinaryOperation MirrorRangeOperation(BinaryOperation operation) {
-  switch (operation) {
-    case BinaryOperation::kLessThan:
-      return BinaryOperation::kGreaterThan;
-    case BinaryOperation::kLessThanEquals:
-      return BinaryOperation::kGreaterThanEquals;
-    case BinaryOperation::kGreaterThan:
-      return BinaryOperation::kLessThan;
-    case BinaryOperation::kGreaterThanEquals:
-      return BinaryOperation::kLessThanEquals;
-    default:
-      return operation;
-  }
-}
-
-struct LookupRangeCandidate {
-  ColumnName left_column;
-  // Relation-qualified, i.e. the name the residual predicate and the join's
-  // declared output schema use.
-  ColumnName right_column;
-  // Physical (table-qualified), i.e. the name the probe's right column list
-  // and the index key use.
-  ColumnName right_physical;
-  BinaryOperation operation = BinaryOperation::kEquals;
-  Expression conjunct;
+struct LookupRangeCand {
+  CN left_col, right_phys;
+  BO op = BO::kEquals;
+  Expr conj;
 };
 
-// Picks the range conjuncts that can narrow a probe whose equality prefix is
-// already fixed: at most one lower and one upper bound on the same key column
-// (an interval probe). Only column-vs-column comparisons qualify: a constant
-// bound belongs to the right child's scan filter, and the index join bypasses
-// the right child plan entirely. `right_key_column` is the relation-qualified
-// name of the first index key column the prefix leaves unpinned.
-std::vector<LookupRangeCandidate> FindLookupRanges(
-    const std::vector<Expression>& conjuncts, const Schema& left_schema,
-    const Schema& right_schema, const ColumnName& right_key_column,
-    const ColumnName& right_key_physical) {
-  std::vector<LookupRangeCandidate> found;
-  bool have_lower = false;
-  bool have_upper = false;
-  for (const Expression& conjunct : conjuncts) {
-    if (!conjunct || conjunct->Type() != TypeTag::kBinaryExp) {
+std::vector<LookupRangeCand> FindLookupRanges(const Exprs& conjs,
+                                              const Schema& lsc,
+                                              const Schema& rsc, const CN& rkey,
+                                              const CN& rkey_phys) {
+  std::vector<LookupRangeCand> found;
+  bool have_lo = false, have_hi = false;
+  for (const Expr& conj : conjs) {
+    CN lc, rc;
+    BO op = BO::kEquals;
+    if (!ExtractSpanningBin(conj, lsc, rsc, &lc, &rc, &op, true) ||
+        !IsBandCmp(op) || rc != rkey) {
       continue;
     }
-    const auto& binary = conjunct->AsBinaryExpression();
-    if (!IsBandComparison(binary.Op()) || !binary.Left() || !binary.Right()) {
-      continue;
-    }
-    if (binary.Left()->Type() != TypeTag::kColumnValue ||
-        binary.Right()->Type() != TypeTag::kColumnValue) {
-      continue;
-    }
-    const ColumnName& lhs = binary.Left()->AsColumnValue().GetColumnName();
-    const ColumnName& rhs = binary.Right()->AsColumnValue().GetColumnName();
-    LookupRangeCandidate candidate;
-    if (left_schema.Offset(lhs) >= 0 && right_schema.Offset(rhs) >= 0) {
-      candidate.left_column = lhs;
-      candidate.right_column = rhs;
-      candidate.operation = MirrorRangeOperation(binary.Op());
-    } else if (left_schema.Offset(rhs) >= 0 && right_schema.Offset(lhs) >= 0) {
-      candidate.left_column = rhs;
-      candidate.right_column = lhs;
-      candidate.operation = binary.Op();
-    } else {
-      continue;
-    }
-    if (candidate.right_column != right_key_column) {
-      continue;
-    }
-    // One bound per side: the first conjunct on each side wins; the rest stay
-    // with the residual predicate.
-    const bool lower = IsLowerLookupRange(candidate.operation);
-    if ((lower && have_lower) || (!lower && have_upper)) {
-      continue;
-    }
-    (lower ? have_lower : have_upper) = true;
-    candidate.right_physical = right_key_physical;
-    candidate.conjunct = conjunct;
-    found.push_back(std::move(candidate));
-    if (have_lower && have_upper) {
-      break;
+    const BO rop = MirrorOp(op);
+    bool& slot = IsLowerLookupRange(rop) ? have_lo : have_hi;
+    if (!slot) {
+      slot = true;
+      found.push_back({std::move(lc), rkey_phys, rop, conj});
+      if (have_lo && have_hi) {
+        break;
+      }
     }
   }
   return found;
 }
 
-// Returns true iff `group_id` represents a direct base table scan (or, when
-// `allow_filter` is true, a selection directly above a base table scan).
-// Lookup joins bypass the right child plan and probe the raw table via its
-// index, so groups wrapped in Sample, Aggregation, Distinct, Limit, etc. must
-// never be treated as direct base scans even though ScanSource() forwards.
-bool IsDirectBaseScanGroup(const cascades::Memo& memo,
-                           cascades::GroupId group_id, bool allow_filter) {
-  const auto& group = memo.Get(group_id);
-  if (group.sample_barrier) {
-    return false;
-  }
-  return std::ranges::any_of(group.expressions, [&](const auto& expr) {
-    if (expr.operation == cascades::LogicalOperator::kScan) {
-      return true;
+struct EquiSplit {
+  ColPairs pairs;
+  Cols lcols, rcols;
+  Bools null_safe;
+  Exprs equi, residuals;
+};
+
+EquiSplit SplitEquiJoin(const Expr& pred, const Schema& lsc, const Schema& rsc,
+                        bool allow_ns, bool check_coll) {
+  EquiSplit out;
+  const Exprs all = SplitConjuncts(pred);
+  StrSet seen;
+  for (const Expr& conj : all) {
+    CN lc, rc;
+    BO op = BO::kEquals;
+    if (!ExtractSpanningBin(conj, lsc, rsc, &lc, &rc, &op, false)) {
+      continue;
     }
-    return allow_filter &&
-           expr.operation == cascades::LogicalOperator::kSelection &&
-           expr.children.size() == 1 &&
-           IsDirectBaseScanGroup(memo, expr.children[0], true);
-  });
+    const bool ns = op == BO::kIsNotDistinctFrom;
+    if ((op != BO::kEquals && !(allow_ns && ns)) ||
+        !SamePhysicalJoinType(lsc, lc, rsc, rc) ||
+        (check_coll && !MergeJoinCollationCompatible(lsc, lc, rsc, rc))) {
+      continue;
+    }
+    out.lcols.push_back(lc);
+    out.rcols.push_back(rc);
+    out.pairs.emplace_back(std::move(lc), std::move(rc));
+    out.null_safe.push_back(ns);
+    seen.insert(conj->ToString());
+    out.equi.push_back(conj);
+  }
+  if (pred) {
+    for (const Expr& conj : all) {
+      if (!seen.contains(conj->ToString())) {
+        out.residuals.push_back(conj);
+      }
+    }
+  }
+  return out;
 }
 
-std::vector<PlanAlternative> JoinAlternatives(
-    const cascades::Memo& memo, cascades::GroupId right_group,
-    const std::optional<Expression>& condition, const BestPlan& left,
-    const BestPlan& right, const cascades::RuleContext& context, bool hash,
-    bool index, bool cross,
-    JoinAlternativeKind kind = JoinAlternativeKind::kInner,
-    bool allow_outer_residual = false) {
-  const Expression predicate = condition ? *condition : nullptr;
-  std::vector<std::pair<ColumnName, ColumnName>> equalities;
-  std::vector<bool> equality_null_safe;
-  std::vector<Expression> equi_conjuncts;
-  for (const Expression& conjunct : SplitConjuncts(predicate)) {
-    if (conjunct->Type() != TypeTag::kBinaryExp) {
-      continue;
-    }
-    const auto& binary = conjunct->AsBinaryExpression();
-    const bool null_safe = binary.Op() == BinaryOperation::kIsNotDistinctFrom;
-    if ((binary.Op() != BinaryOperation::kEquals && !null_safe) ||
-        binary.Left()->Type() != TypeTag::kColumnValue ||
-        binary.Right()->Type() != TypeTag::kColumnValue) {
-      continue;
-    }
-    const ColumnName& lhs = binary.Left()->AsColumnValue().GetColumnName();
-    const ColumnName& rhs = binary.Right()->AsColumnValue().GetColumnName();
-    ColumnName left_column;
-    ColumnName right_column;
-    if (left.plan->GetSchema().Offset(lhs) >= 0 &&
-        right.plan->GetSchema().Offset(rhs) >= 0) {
-      left_column = lhs;
-      right_column = rhs;
-    } else if (left.plan->GetSchema().Offset(rhs) >= 0 &&
-               right.plan->GetSchema().Offset(lhs) >= 0) {
-      left_column = rhs;
-      right_column = lhs;
-    } else {
-      continue;
-    }
-    if (!SamePhysicalJoinType(left.plan->GetSchema(), left_column,
-                              right.plan->GetSchema(), right_column)) {
-      continue;
-    }
-    equalities.emplace_back(left_column, right_column);
-    equality_null_safe.push_back(null_safe);
-    equi_conjuncts.push_back(conjunct);
+std::pair<std::string, const TS*> ResolveRightScanStats(
+    const RC& ctx, const Table* rtbl, const Plan& right_plan,
+    std::string_view hint = {}) {
+  if (rtbl == nullptr) {
+    return {{}, nullptr};
   }
-  std::vector<Expression> residual_conjuncts;
-  if (predicate) {
-    std::unordered_set<std::string> equi;
-    for (const Expression& conjunct : equi_conjuncts) {
-      equi.insert(conjunct->ToString());
-    }
-    const std::vector<Expression> predicate_conjuncts =
-        SplitConjuncts(predicate);
-    residual_conjuncts.reserve(predicate_conjuncts.size());
-    for (const Expression& conjunct : predicate_conjuncts) {
-      if (!equi.contains(conjunct->ToString())) {
-        residual_conjuncts.push_back(conjunct);
-      }
+  const Schema& rsc = right_plan->GetSchema();
+  std::string q{hint};
+  if (q.empty()) {
+    if (const auto* ren =
+            dynamic_cast<const RelationRenamePlan*>(right_plan.get())) {
+      q = ren->RelationName();
+    } else if (rsc.ColumnCount() > 0) {
+      q = rsc.GetColumn(0).Name().schema;
     }
   }
-  // Inner joins allow moving a single-side residual conjunct below the join:
-  // it evaluates to the same value for every candidate pair, so filtering
-  // the child first is exactly equivalent while shrinking the join input
-  // (the join executor materializes its build side and every output pair,
-  // so dropped probe/build rows save real work).  Conjuncts referencing both
-  // sides, constants only, unresolved (outer) columns, subqueries, or
-  // non-immutable functions stay at the join.
-  std::vector<Expression> join_residual_conjuncts;
-  Plan left_child = left.plan;
-  Plan right_child = right.plan;
-  std::vector<Expression> left_pushed;
-  std::vector<Expression> right_pushed;
-  // Each residual conjunct goes to exactly one of the three buckets below;
-  // reserve the known upper bound so a long residual list does not reallocate.
-  left_pushed.reserve(residual_conjuncts.size());
-  right_pushed.reserve(residual_conjuncts.size());
-  if (kind == JoinAlternativeKind::kInner) {
-    for (const Expression& conjunct : residual_conjuncts) {
-      bool left_only = false;
-      bool right_only = false;
-      bool keep_at_join = conjunct->TouchedColumns().empty();
-      if (!ResidualContainsQuery(conjunct) && !keep_at_join &&
-          DeterministicForPushdown(conjunct)) {
-        left_only = true;
-        right_only = true;
-        for (const ColumnName& column : conjunct->TouchedColumns()) {
-          const int lo = left.plan->GetSchema().Offset(column);
-          const int ro = right.plan->GetSchema().Offset(column);
-          if (lo >= 0 && ro < 0) {
-            right_only = false;
-          } else if (ro >= 0 && lo < 0) {
-            left_only = false;
-          } else {
-            left_only = false;
-            right_only = false;
-            break;
-          }
-        }
-      } else {
-        left_only = false;
-        right_only = false;
-      }
-      if (left_only) {
-        left_pushed.push_back(conjunct);
-      } else if (right_only) {
-        right_pushed.push_back(conjunct);
-      } else {
-        join_residual_conjuncts.push_back(conjunct);
-      }
-    }
-    if (!left_pushed.empty()) {
-      left_child = std::make_shared<SelectionPlan>(
-          left_child, CombineConjuncts(left_pushed), left_child->GetStats());
-    }
-    if (!right_pushed.empty()) {
-      right_child = std::make_shared<SelectionPlan>(
-          right_child, CombineConjuncts(right_pushed), right_child->GetStats());
-    }
-  } else {
-    join_residual_conjuncts = residual_conjuncts;
+  const auto qit = q.empty() ? ctx.tables.end() : ctx.tables.find(q);
+  std::string rel = (qit != ctx.tables.end() && qit->second.get() == rtbl)
+                        ? std::move(q)
+                        : FindTableRelation(ctx, rtbl);
+  const auto sit =
+      rel.empty() ? ctx.statistics.end() : ctx.statistics.find(rel);
+  if (sit == ctx.statistics.end() || !sit->second) {
+    return {{}, nullptr};
   }
-  const Expression residual = join_residual_conjuncts.empty()
-                                  ? nullptr
-                                  : CombineConjuncts(join_residual_conjuncts);
+  return {std::move(rel), sit->second.get()};
+}
 
-  // A semi/anti hash join emits only the probe side. A residual predicate
-  // mentioning the build side cannot be evaluated after that reduction. Outer
-  // joins keep the residual in the join node so failed pairs still produce
-  // their preserved-side NULL padding.
-  if (kind != JoinAlternativeKind::kInner && residual &&
-      (!allow_outer_residual ||
-       (kind != JoinAlternativeKind::kLeftOuter &&
-        kind != JoinAlternativeKind::kRightOuter &&
-        kind != JoinAlternativeKind::kFullOuter) ||
-       ResidualContainsQuery(residual))) {
+void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
+                      const BP& left, const BP& right, const Plan& lchild,
+                      const EquiSplit& eq, const Exprs& lpushed,
+                      const Exprs& rpushed, double equi_est,
+                      std::optional<size_t> equi_rows, const RC& ctx,
+                      Alts* out) {
+  const Table* rtbl = right.plan->ScanSource();
+  auto [rrel, rst] = ResolveRightScanStats(ctx, rtbl, right.plan);
+  if (rst == nullptr) {
+    return;
+  }
+  const Schema& lsc = left.plan->GetSchema();
+  const Schema& rsc = right.plan->GetSchema();
+  const Schema& phys = rtbl->GetSchema();
+  const auto to_phys = [&](const CN& col) {
+    return (col.schema == rrel && rrel != phys.Name())
+               ? CN(phys.Name(), col.name)
+               : col;
+  };
+  std::vector<Column> renamed;
+  renamed.reserve(phys.ColumnCount());
+  for (size_t i = 0; i < phys.ColumnCount(); ++i) {
+    Column col = phys.GetColumn(i);
+    col.Name() = CN(rrel, col.Name().name);
+    renamed.push_back(std::move(col));
+  }
+  const Schema decl_out = lsc + Schema("", std::move(renamed));
+  Cols rphys;
+  for (const CN& col : eq.rcols) {
+    rphys.push_back(to_phys(col));
+  }
+  const Exprs all_conj = pred ? SplitConjuncts(pred) : Exprs{};
+  const StrSet pushed = ExprTextSet(lpushed);
+  // IndexJoin bypasses the right child; retain right-pushed and inner filters.
+  Exprs pool = all_conj;
+  StrSet pooled = ExprTextSet(all_conj);
+  DedupAppend(&pool, &pooled, rpushed);
+  if (const Expr& inf = memo.Get(rgrp).filter) {
+    DedupAppend(&pool, &pooled, SplitConjuncts(inf));
+  }
+  const double l_rows = left.estimated_rows;
+  for (size_t i = 0; i < rtbl->IndexCount(); ++i) {
+    const Index& idx = rtbl->GetIndex(i);
+    auto probe = DeriveLookupSeek(idx, phys, rphys, eq.lcols);
+    if (!probe) {
+      continue;
+    }
+    const size_t plen = probe->right_columns.size();
+    if (!rg::all_of(std::views::iota(size_t{0}, plen), [&](size_t k) {
+          const Column* rc = FindCol(phys, probe->right_columns[k]);
+          const Column* lc = FindCol(lsc, probe->left_columns[k]);
+          return !rc || !lc ||
+                 (IsCi(*rc) ? lc->GetCollation() != kBinByte : !IsCi(*lc));
+        })) {
+      continue;
+    }
+    StrSet enforced;
+    for (const CN& kc : probe->right_columns) {
+      const auto it = rg::find_if(
+          eq.pairs, [&](const ColPair& p) { return to_phys(p.second) == kc; });
+      if (it != eq.pairs.end()) {
+        enforced.insert(eq.equi[ToSz(it - eq.pairs.begin())]->ToString());
+      }
+    }
+    std::vector<LookupRangeCand> lranges;
+    slot_t rslot = 0;
+    if (plen < idx.sc_.key_.size() && idx.sc_.key_[plen] < phys.ColumnCount()) {
+      rslot = idx.sc_.key_[plen];
+      const CN& kp = phys.GetColumn(rslot).Name();
+      lranges = FindLookupRanges(all_conj, lsc, rsc, CN(rrel, kp.name), kp);
+    }
+    const bool pt = lranges.empty() && plen == idx.sc_.key_.size();
+    auto irows = (pt && idx.IsUnique() && equi_rows)
+                     ? std::optional(std::min(*equi_rows, RowEstimate(l_rows)))
+                     : equi_rows;
+    auto join = make_shared<ProductPlan>(lchild, eq.lcols, *rtbl, idx, rphys,
+                                         *rst, decl_out, irows);
+    bool adopted = false;
+    for (const auto& r : lranges) {
+      if (join->SetLookupRange(plen, r.left_col, r.right_phys, r.op)) {
+        adopted = true;
+        enforced.insert(r.conj->ToString());
+      }
+    }
+    Exprs lres;
+    for (const Expr& conj : pool) {
+      const std::string txt = conj->ToString();
+      if (!enforced.contains(txt) && !pushed.contains(txt)) {
+        lres.push_back(conj);
+      }
+    }
+    Plan lp = lres.empty() ? Plan(std::move(join))
+                           : WrapSel(std::move(join), CombineConjuncts(lres));
+    const double pfac = DeliversProbeOrder(left.plan, probe->left_columns)
+                            ? kOrderedLookupProbeFactor
+                            : 1.0;
+    const std::vector<size_t> pslots(
+        idx.sc_.key_.begin(),
+        idx.sc_.key_.begin() + static_cast<ptrdiff_t>(plen));
+    const double doms = std::max(1.0, rst->EstimateDistinctRows(pslots));
+    const double per = (pt && idx.StoresSingleValue())
+                           ? 1.0
+                           : std::max(1.0, ToD(rst->Rows()) / doms);
+    const double crows = std::max(equi_est, std::max(1.0, l_rows) * per);
+    double cost = 12.0 + (l_rows * pfac) + (crows * kIndexHeapFetchCost);
+    cost = adopted ? std::max(1.0, cost * RangeClusteringPenalty(*rst, rslot))
+                   : cost;
+    const double orows = ToD(lp->EmitRowCount());
+    out->push_back(MkAlt(std::move(lp), cost, orows, left.cost));
+  }
+}
+
+Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
+                      const BP& left, const BP& right, const RC& ctx, bool hash,
+                      bool index, bool cross, JK kind = JK::kInner,
+                      bool allow_outer_res = false) {
+  const Expr pred = cond.value_or(nullptr);
+  const Schema& lsc = left.plan->GetSchema();
+  const Schema& rsc = right.plan->GetSchema();
+  const EquiSplit eq = SplitEquiJoin(pred, lsc, rsc, true, false);
+  Exprs jres, lpushed, rpushed;
+  Plan lchild = left.plan, rchild = right.plan;
+  if (kind == JK::kInner) {
+    for (const Expr& conj : eq.residuals) {
+      const auto touched = conj->TouchedColumns();
+      bool lo =
+          !touched.empty() && !HasQuery(conj) && DeterministicForPushdown(conj);
+      bool ro = lo;
+      for (const CN& col : touched) {
+        if (!lo && !ro) {
+          break;
+        }
+        const bool il = lsc.Offset(col) >= 0, ir = rsc.Offset(col) >= 0;
+        lo = lo && il && !ir;
+        ro = ro && ir && !il;
+      }
+      (lo ? lpushed : (ro ? rpushed : jres)).push_back(conj);
+    }
+    lchild =
+        lpushed.empty() ? lchild : WrapSel(lchild, CombineConjuncts(lpushed));
+    rchild =
+        rpushed.empty() ? rchild : WrapSel(rchild, CombineConjuncts(rpushed));
+  } else {
+    jres = eq.residuals;
+  }
+  const Expr residual = CombineOrNull(jres);
+  const bool is_outer = kind == JK::kLeftOuter || kind == JK::kRightOuter ||
+                        kind == JK::kFullOuter;
+  if (kind != JK::kInner && residual &&
+      (!allow_outer_res || !is_outer || HasQuery(residual))) {
     return {};
   }
+  const double lr = left.estimated_rows, rr = right.estimated_rows;
+  const double equi_est = JoinCardinality(
+      left, right, eq.pairs, CombineOrNull(eq.residuals), &eq.null_safe);
+  const std::optional<size_t> equi_rows = RowEstimate(equi_est);
+  const bool any_ns = rg::any_of(eq.null_safe, [](bool b) { return b; });
 
-  const double l_rows = left.estimated_rows;
-  const double r_rows = right.estimated_rows;
-  const bool wraps_post_selection = residual &&
-                                    kind == JoinAlternativeKind::kInner &&
-                                    !ContainsVolatileCall(residual);
-  // Avoid double-counting `residual`: when `with_residual` wraps an inner join
-  // in `SelectionPlan(plan, residual, plan->GetStats())`, that SelectionPlan
-  // applies `Filter(residual)` once, so the underlying ProductPlan must carry
-  // only the equijoin cardinality.
-  const JoinCardinalityEstimate full_card = JoinCardinalityDetailed(
-      left, right, equalities, residual, &equality_null_safe);
-  const double join_node_estimate =
-      wraps_post_selection
-          ? JoinCardinalityDetailed(left, right, equalities, nullptr,
-                                    &equality_null_safe)
-                .point_rows
-          : full_card.point_rows;
-  const double equi_estimate = full_card.point_rows;
-  const std::optional<size_t> equi_rows = RowEstimate(join_node_estimate);
-
-  const auto with_residual = [&](Plan plan) {
-    if (residual && kind == JoinAlternativeKind::kInner &&
-        !ContainsVolatileCall(residual)) {
-      plan = std::make_shared<SelectionPlan>(plan, residual, plan->GetStats());
-    }
-    const auto rows = static_cast<double>(plan->EmitRowCount());
-    return std::pair<Plan, double>{std::move(plan), rows};
-  };
-
-  std::vector<PlanAlternative> candidates;
-  // cross product + hash/index/merge join alternatives; the exact count is
-  // mode-dependent but small and known to be bounded, so reserve up front.
-  candidates.reserve(8);
+  Alts out;
   if (cross) {
-    auto product_plan = std::make_shared<ProductPlan>(left.plan, right.plan);
-    Plan product = std::move(product_plan);
-    // The cross-product executor does not consume join keys.  A nested-loop
-    // implementation must therefore evaluate the complete join predicate,
-    // including equality conjuncts; `with_residual` is only valid for hash
-    // and index joins that already enforce those equalities themselves.
-    if (predicate) {
-      // A cross product that filters every pair by the join predicate IS a
-      // nested-loop join: carry the predicate into the plan node so the
-      // executor lowers to NestedLoopJoin.
-      std::static_pointer_cast<ProductPlan>(product)->SetJoinNotes({},
-                                                                   predicate);
-      // The nested-loop executor already filters every pair by the residual
-      // note; the Selection above re-evaluates the same predicate. That is
-      // only a cost for immutable predicates, but a volatile one (RAND())
-      // would be drawn twice per pair and keep a different row set than the
-      // AST reference, so it is evaluated by the join alone.
-      if (kind == JoinAlternativeKind::kInner &&
-          !ContainsVolatileCall(predicate)) {
-        product = std::make_shared<SelectionPlan>(product, predicate,
-                                                  product->GetStats());
+    auto pp = make_shared<ProductPlan>(left.plan, right.plan);
+    Plan p = pp;
+    if (pred) {
+      pp->SetJoinNotes({}, pred);
+      if (kind == JK::kInner && !ContainsVolatileCall(pred)) {
+        p = WrapSel(std::move(p), pred);
       }
     }
-    const double local_cost = (l_rows * r_rows) + l_rows + r_rows;
-    const auto product_rows = static_cast<double>(product->EmitRowCount());
-    candidates.push_back(PlanAlternative{.plan = std::move(product),
-                                         .local_cost = local_cost,
-                                         .estimated_rows = product_rows});
+    const double rows = ToD(p->EmitRowCount());
+    out.push_back(MkAlt(std::move(p), (lr * rr) + lr + rr, rows));
   }
-  if (equi_conjuncts.empty()) {
-    return candidates;
+  if (eq.equi.empty()) {
+    return out;
   }
-
-  std::vector<ColumnName> left_columns;
-  left_columns.reserve(equalities.size());
-  std::vector<ColumnName> right_columns;
-  right_columns.reserve(equalities.size());
-  for (const auto& [left_column, right_column] : equalities) {
-    left_columns.push_back(left_column);
-    right_columns.push_back(right_column);
-  }
-
   if (hash) {
-    // Offer both physical strategies; the in-memory build is penalized when
-    // its estimated footprint exceeds the query-memory soft budget.
+    const bool df_key_ok =
+        rg::any_of(std::views::iota(size_t{0}, eq.lcols.size()), [&](size_t i) {
+          const Column* b = FindCol(lsc, eq.lcols[i]);
+          const Column* p = FindCol(rsc, eq.rcols[i]);
+          return b && p && !b->IsUnsigned() && !p->IsUnsigned() &&
+                 b->Type() == p->Type() &&
+                 (b->Type() == VT::kInt64 || b->Type() == VT::kDate ||
+                  b->Type() == VT::kVarChar);
+        });
     for (const HashJoinMode mode :
          {HashJoinMode::kInMemory, HashJoinMode::kHybrid}) {
-      Plan join;
-      if (kind == JoinAlternativeKind::kInner) {
-        join =
-            std::make_shared<ProductPlan>(left_child, left_columns, right_child,
-                                          right_columns, mode, equi_rows);
-      } else {
-        JoinKind physical_kind = AntiJoinKind();
-        if (kind == JoinAlternativeKind::kSemi) {
-          physical_kind = SemiJoinKind();
-        } else if (kind == JoinAlternativeKind::kLeftOuter) {
-          physical_kind = LeftOuterJoinKind();
-        } else if (kind == JoinAlternativeKind::kRightOuter) {
-          physical_kind = RightOuterJoinKind();
-        } else if (kind == JoinAlternativeKind::kFullOuter) {
-          physical_kind = FullOuterJoinKind();
-        }
-        join = std::make_shared<ProductPlan>(left_child, left_columns,
-                                             right_child, right_columns, mode,
-                                             physical_kind, equi_rows);
+      auto pp = make_shared<ProductPlan>(lchild, eq.lcols, rchild, eq.rcols,
+                                         mode, kind, equi_rows);
+      const bool bl = pp->BuildLeft();
+      const double br = bl ? lr : rr, pr = bl ? rr : lr;
+      const Schema& bsc = bl ? lchild->GetSchema() : rchild->GetSchema();
+      double cost = pr + (br * (br > pr * 4.0 ? 2.0 : 1.0));
+      if (kind == JK::kInner) {
+        cost += (br > pr ? (br - pr) * 0.5 : 0.0) +
+                ((bl && !pp->HasExplicitBuildSide()) ? 1e-6 : 0.0);
       }
-      // The shared-build hash join materializes its (right) build side and
-      // streams the (left) probe side, so the build orientation is not
-      // cost-symmetric.  Weigh build rows extra only when the build side
-      // dwarfs the probe side, where materializing the hash table dominates
-      // the join; this steers enumeration towards smaller build sides
-      // without reshaping plans over evenly sized inputs.
-      const double build_weight = r_rows > l_rows * 4.0 ? 2.0 : 1.0;
-      double local_cost = l_rows + (r_rows * build_weight);
-      if (kind == JoinAlternativeKind::kInner && r_rows > l_rows) {
-        local_cost += (r_rows - l_rows) * 0.5;
+      c::MemoryBudget budget;
+      const bool pref_h = ShouldUseHybridHashJoinForPlan(br, bsc, ctx, &budget);
+      double hspill = c::EstimateMemorySpillCost(c::OperatorCostKind::kHashJoin,
+                                                 br, budget);
+      if (hspill > 0.0 && br > 0.0 && std::isfinite(br)) {
+        const double cap = budget.max_memory_bytes / budget.row_size_bytes;
+        hspill += pr * std::clamp(1.0 - (cap / br), 0.0, 1.0) *
+                  budget.io_spill_cost_multiplier;
       }
-      const double build_bytes = r_rows * kHashJoinRowBytesEstimate;
-      // r_rows can be non-finite (unmeasured/divergent stats) or exceed
-      // SIZE_MAX; double->size_t on NaN/inf/>=2^64 is UB, so clamp first.
-      constexpr auto kMaxSizeDouble =
-          static_cast<double>(std::numeric_limits<size_t>::max());
-      const size_t clamped_build_bytes =
-          (!std::isfinite(build_bytes) || build_bytes >= kMaxSizeDouble)
-              ? std::numeric_limits<size_t>::max()
-              : (build_bytes <= 0.0 ? size_t{0}
-                                    : static_cast<size_t>(build_bytes));
-      if (mode == HashJoinMode::kInMemory && !std::isnan(build_bytes) &&
-          PreferHybridHashJoin(clamped_build_bytes)) {
-        local_cost += r_rows * 3;
-      }
-      if (auto* pp = dynamic_cast<ProductPlan*>(join.get())) {
-        pp->SetJoinNotes(equality_null_safe, residual);
-        // A dynamic filter requires an inner, in-memory, non-NULL-safe
-        // equi-join with at least one supported key column (INT64, DATE, or
-        // VARCHAR). Composite keys are allowed when at least one key pair is
-        // supported; the executor publishes filters for the supported keys.
-        if (kind == JoinAlternativeKind::kInner &&
-            mode == HashJoinMode::kInMemory && !right_columns.empty() &&
-            right_columns.size() == left_columns.size() &&
-            !std::ranges::any_of(equality_null_safe,
-                                 [](bool safe) { return safe; })) {
-          // The logical rule annotates children[1], so the annotated side is
-          // the probe and children[0] is the build. join_commutativity emits
-          // the mirrored expression, whose children[1] is the other side, so
-          // this single rule already offers both orientations and cost picks
-          // the one whose build side is the smaller estimate.
-          const double build_rows = l_rows;
-          const double probe_rows = r_rows;
-          bool any_key_supported = false;
-          for (size_t ki = 0; ki < left_columns.size(); ++ki) {
-            if (DynamicFilterKeyTypeSupported(
-                    left.plan->GetSchema(), left_columns[ki],
-                    right.plan->GetSchema(), right_columns[ki])) {
-              any_key_supported = true;
-              break;
-            }
+      const double hover = hspill + (br * 0.05);
+      cost += mode == HashJoinMode::kHybrid
+                  ? hover
+                  : (pref_h ? std::max(br * 3.0, hover + br) : 0.0);
+      const bool r_hyb =
+          bl ? ShouldUseHybridHashJoinForPlan(rr, rchild->GetSchema(), ctx)
+             : pref_h;
+      pp->SetJoinNotes(eq.null_safe, residual);
+      if (kind == JK::kInner && mode == HashJoinMode::kInMemory && !any_ns &&
+          df_key_ok) {
+        const auto try_df = [&](bool build_l, const Plan& bp, const Cols& bc,
+                                double b_r, const Plan& qp, const Cols& qc,
+                                double q_r) {
+          double delta = 0.0;
+          if (!DynamicFilterIsProfitable(bp, bc, b_r, qp, qc, q_r, ctx,
+                                         &delta)) {
+            return false;
           }
-          double survival_rate = 1.0;
-          if (DynamicFilterAnnotated(memo, right, right_columns) &&
-              any_key_supported &&
-              DynamicFilterIsProfitable(left.plan, left_columns, build_rows,
-                                        right.plan, right_columns, probe_rows,
-                                        &survival_rate)) {
-            pp->PreferDynamicFilter(/*build_left=*/true);
-            const double prunable =
-                DynamicFilterPrunableRows(probe_rows, survival_rate);
-            // Cost model, on a SYMMETRIC base. The plain hash join's local cost
-            // presumes the right side builds, so it is orientation-asymmetric
-            // (l + r*weight + (r-l)/2); a dynamic filter makes the build side
-            // a free choice, because the executor publishes the filter from
-            // whichever side it drains first. `l + r` is a lower bound on the
-            // plain cost (weight >= 1 and (r-l)/2 >= 0), so the decision is
-            // made purely by the filter's own terms: build one filter row,
-            // one membership test per probe row, and one saved hash lookup plus
-            // output row per rejected probe row. A build domain that barely
-            // narrows the probe side loses to the plain hash join on cost, not
-            // on a flag.
-            const double filtered_cost =
-                (build_rows * kDynamicFilterBuildRowCost) +
-                (probe_rows * kDynamicFilterProbeMembershipCost) -
-                (prunable * kDynamicFilterPrunedRowSaving);
-            local_cost = l_rows + r_rows + filtered_cost;
-          } else if ((DynamicFilterAnnotated(memo, left, left_columns) ||
-                      dynamic_cast<const ProductPlan*>(left.plan.get()) !=
-                          nullptr) &&
-                     any_key_supported &&
-                     DynamicFilterIsProfitable(right.plan, right_columns,
-                                               r_rows, left.plan, left_columns,
-                                               l_rows, &survival_rate)) {
-            pp->PreferDynamicFilter(/*build_left=*/false);
-            const double prunable =
-                DynamicFilterPrunableRows(l_rows, survival_rate);
-            const double filtered_cost =
-                (r_rows * kDynamicFilterBuildRowCost) +
-                (l_rows * kDynamicFilterProbeMembershipCost) -
-                (prunable * kDynamicFilterPrunedRowSaving);
-            local_cost = l_rows + r_rows + filtered_cost;
-          }
-        }
-        // Hash semi reduction (Phase 2 "Hash Semi Reduction"). Only an
-        // existence-only kind qualifies: semi / anti emit the probe side only,
-        // so the build rows exist to answer "is this key present?" and can be
-        // cut to the probe side's key domain (and to one row per distinct key)
-        // without changing an output row. Outer / inner / mark / single kinds
-        // null-pad or emit build columns, so they are structurally excluded --
-        // and JoinAlternatives already refuses a semi/anti join that carries a
-        // residual, because a residual needs the build row it would discard.
-        if ((kind == JoinAlternativeKind::kSemi ||
-             kind == JoinAlternativeKind::kAnti) &&
-            !std::ranges::any_of(equality_null_safe,
-                                 [](bool safe) { return safe; }) &&
-            SemiReductionAnnotated(memo, left, left_columns) &&
-            SemiReductionProfitable(left.plan, left_columns, right.plan,
-                                    right_columns)) {
-          const double kept = SemiReductionKeptRows(
-              l_rows, r_rows, JoinKeyDomainEstimate(left.plan, left_columns),
-              JoinKeyDomainEstimate(right.plan, right_columns));
-          pp->PreferSemiReduction();
-          // Cost model. The plain semi/anti hash cost is `l + r*weight`; the
-          // reduction adds one domain insert per probe row and one membership
-          // test per build row, and saves the row handling (hash insert, chain
-          // walk, resident memory) of every build row the domain removes.
-          constexpr double kDomainInsertCost = 0.25;
-          constexpr double kBuildMembershipCost = 0.25;
-          constexpr double kPrunedRowSaving = 1.0;
-          const double reduced_cost = (l_rows * kDomainInsertCost) +
-                                      (r_rows * kBuildMembershipCost) -
-                                      ((r_rows - kept) * kPrunedRowSaving);
-          local_cost += reduced_cost;
+          pp->PreferDynamicFilter(build_l);
+          cost = std::max(0.0, lr + rr + delta);
+          return true;
+        };
+        const bool r_ann =
+            right.group != c::kInvalidGroup &&
+            KeysMatchAnnotation(memo.Get(right.group).dynamic_filter_keys,
+                                eq.rcols, true);
+        if (!(r_ann && try_df(true, left.plan, eq.lcols, lr, right.plan,
+                              eq.rcols, rr)) &&
+            !r_hyb && left.plan->NodeKind() == PlanKind::kProduct) {
+          try_df(false, right.plan, eq.rcols, rr, left.plan, eq.lcols, lr);
         }
       }
-      auto [plan, est] = with_residual(std::move(join));
+      if ((kind == JK::kSemi || kind == JK::kAnti) && !any_ns &&
+          left.group != c::kInvalidGroup &&
+          KeysMatchAnnotation(memo.Get(left.group).semi_reduction_probe_keys,
+                              eq.lcols, false) &&
+          SemiReductionProfitable(left.plan, eq.lcols, right.plan, eq.rcols)) {
+        const double kept = SemiReductionKeptRows(
+            lr, rr, JoinKeyDomainEstimate(left.plan, eq.lcols),
+            JoinKeyDomainEstimate(right.plan, eq.rcols));
+        pp->PreferSemiReduction();
+        cost = std::max(0.0, cost + ((lr * 0.25) + (rr * 0.25) - (rr - kept)));
+      }
+      Plan p =
+          (residual && kind == JK::kInner && !ContainsVolatileCall(residual))
+              ? WrapSel(std::move(pp), residual)
+              : Plan(std::move(pp));
+      const double est = ToD(p->EmitRowCount());
       if (JoinCardinalityDebug()) {
-        std::ostringstream left_dump;
-        std::ostringstream right_dump;
-        left_child->Dump(left_dump, 0);
-        right_child->Dump(right_dump, 0);
+        std::ostringstream ld, rd;
+        lchild->Dump(ld, 0);
+        rchild->Dump(rd, 0);
         LOG(INFO) << "join-alt kind=" << static_cast<int>(kind)
-                  << " mode=" << static_cast<int>(mode) << " l_rows=" << l_rows
-                  << " r_rows=" << r_rows << " local_cost=" << local_cost
-                  << " est=" << est << " left=[" << left_dump.str()
-                  << "] right=[" << right_dump.str() << "]";
+                  << " mode=" << static_cast<int>(mode) << " l_rows=" << lr
+                  << " r_rows=" << rr << " local_cost=" << cost
+                  << " est=" << est << " left=[" << ld.str() << "] right=["
+                  << rd.str() << "]";
       }
-      candidates.push_back(
-          PlanAlternative{.plan = std::move(plan),
-                          .local_cost = local_cost,
-                          .estimated_rows = est,
-                          .cardinality_provenance = full_card.provenance,
-                          .scenario_low_rows = full_card.low_rows,
-                          .scenario_high_rows = full_card.high_rows,
-                          .variable_cost_per_output_row = 0.05});
+      out.push_back(MkAlt(std::move(p), cost, est));
     }
   }
-
-  if (index &&
-      IsDirectBaseScanGroup(memo, right_group, /*allow_filter=*/true) &&
-      !std::ranges::any_of(equality_null_safe,
-                           [](bool safe) { return safe; })) {
-    const Table* right_table = right.plan->ScanSource();
-    if (right_table != nullptr) {
-      // The index nested-loop executor bypasses the right child plan entirely
-      // and probes the raw table through its index, so anything that child
-      // plan would have filtered has to be enforced HERE instead.  That is the
-      // contract: an inner filter the index probe cannot express is not a
-      // reason to refuse the shape, it is a conjunct the residual carries.
-      //
-      // Locate the relation key owning this physical table: aliased
-      // self-joins rename scan schemas, and statistics are keyed by the
-      // relation identity.  Prefer the qualifier the right child's own
-      // schema carries — in `FROM t a JOIN t b` several relation keys map
-      // to the same Table*, so the first Table* match can pick the sibling
-      // alias and mislabel the declared output columns.
-      std::string right_relation;
-      const Schema& right_child_schema = right.plan->GetSchema();
-      if (right_child_schema.ColumnCount() > 0) {
-        const std::string& qualifier =
-            right_child_schema.GetColumn(0).Name().schema;
-        const auto by_qualifier = context.tables.find(qualifier);
-        if (by_qualifier != context.tables.end() &&
-            by_qualifier->second.get() == right_table) {
-          right_relation = qualifier;
-        }
-      }
-      if (right_relation.empty()) {
-        for (const auto& [relation, table] : context.tables) {
-          if (table.get() == right_table) {
-            right_relation = relation;
-            break;
-          }
-        }
-      }
-      const auto stats_it = right_relation.empty()
-                                ? context.statistics.end()
-                                : context.statistics.find(right_relation);
-      if (stats_it != context.statistics.end()) {
-        const Schema& physical_schema = right_table->GetSchema();
-        const auto to_physical = [&](const ColumnName& column) {
-          if (column.schema == right_relation &&
-              right_relation != std::string(physical_schema.Name())) {
-            return ColumnName(physical_schema.Name(), column.name);
-          }
-          return column;
-        };
-        // Declared output renames the full-width right side so the raw
-        // rows emitted by the executor stay positionally aligned with the
-        // schema consumed above us.
-        std::vector<Column> renamed_columns;
-        renamed_columns.reserve(physical_schema.ColumnCount());
-        for (size_t i = 0; i < physical_schema.ColumnCount(); ++i) {
-          Column col = physical_schema.GetColumn(i);
-          col.Name() = ColumnName(right_relation, col.Name().name);
-          renamed_columns.push_back(std::move(col));
-        }
-        const Schema declared_output =
-            left.plan->GetSchema() + Schema("", std::move(renamed_columns));
-        std::vector<ColumnName> right_physical;
-        right_physical.reserve(right_columns.size());
-        for (const ColumnName& c : right_columns) {
-          right_physical.push_back(to_physical(c));
-        }
-        // Every conjunct of the join predicate. The probe decides only a
-        // prefix of them, so this is also the source of the residual that
-        // restores the rest.
-        const std::vector<Expression> all_conjuncts =
-            predicate ? SplitConjuncts(predicate) : std::vector<Expression>{};
-        // Only the LEFT child is consumed by this executor, so only its
-        // pushed conjuncts are genuinely already applied.  A conjunct
-        // pushed into the RIGHT child plan is NOT: the probe bypasses that
-        // plan, so skipping it here would silently answer a different
-        // query.
-        std::unordered_set<std::string> pushed;
-        for (const Expression& conjunct : left_pushed) {
-          pushed.insert(conjunct->ToString());
-        }
-        // Everything this executor still has to enforce itself, from three
-        // sources: the join predicate's own conjuncts, the conjuncts pushed
-        // into the bypassed right child plan, and the inner relation's
-        // scan-group filter.  The joined row carries every right column
-        // (declared_output renames them under the right relation), so an
-        // inner conjunct evaluates on it exactly as it would on the child.
-        // Deduplicated because the same conjunct commonly arrives by two
-        // of these routes.
-        std::vector<Expression> residual_pool = all_conjuncts;
-        // pool() may append right-pushed, scan-group and index-derived
-        // conjuncts; reserve the known part so those appends do not reallocate.
-        residual_pool.reserve(all_conjuncts.size() + right_pushed.size() + 4);
-        std::unordered_set<std::string> pooled;
-        pooled.reserve(all_conjuncts.size());
-        for (const Expression& conjunct : all_conjuncts) {
-          pooled.insert(conjunct->ToString());
-        }
-        const auto pool = [&residual_pool,
-                           &pooled](const Expression& conjunct) {
-          if (!conjunct) {
-            return;
-          }
-          if (pooled.insert(conjunct->ToString()).second) {
-            residual_pool.push_back(conjunct);
-          }
-        };
-        for (const Expression& conjunct : right_pushed) {
-          pool(conjunct);
-        }
-        if (const Expression& inner_filter = memo.Get(right_group).filter;
-            inner_filter) {
-          for (const Expression& conjunct : SplitConjuncts(inner_filter)) {
-            pool(conjunct);
-          }
-        }
-        for (size_t i = 0; i < right_table->IndexCount(); ++i) {
-          const Index& index_handle = right_table->GetIndex(i);
-          // Equality prefix in the index's own key order. Deriving it (rather
-          // than reusing the equi-join's key order) is what makes a
-          // composite index usable when only some of its key columns are
-          // join keys: the seek key has to be a prefix of the stored key
-          // image, not an unrelated byte range.
-          std::optional<LookupSeek> probe = DeriveLookupSeek(
-              index_handle, physical_schema, right_physical, left_columns);
-          if (!probe) {
-            continue;
-          }
-          bool collation_compatible = true;
-          for (size_t k = 0; k < probe->right_columns.size(); ++k) {
-            const int roff = physical_schema.Offset(probe->right_columns[k]);
-            const int loff =
-                left.plan->GetSchema().Offset(probe->left_columns[k]);
-            if (roff < 0 || loff < 0) {
-              continue;
-            }
-            const uint8_t rcol =
-                physical_schema.GetColumn(static_cast<size_t>(roff))
-                    .GetCollation();
-            const uint8_t lcol = left.plan->GetSchema()
-                                     .GetColumn(static_cast<size_t>(loff))
-                                     .GetCollation();
-            if (rcol == static_cast<uint8_t>(Collation::kCaseInsensitive)) {
-              if (lcol == static_cast<uint8_t>(Collation::kBinary)) {
-                collation_compatible = false;
-                break;
-              }
-            } else if (lcol ==
-                       static_cast<uint8_t>(Collation::kCaseInsensitive)) {
-              collation_compatible = false;
-              break;
-            }
-          }
-          if (!collation_compatible) {
-            continue;
-          }
-          // Conjuncts this probe decides by itself: the pinned prefix
-          // equalities, plus the range bound below when it is admissible.
-          std::unordered_set<std::string> enforced;
-          for (const ColumnName& key_column : probe->right_columns) {
-            const auto equality = std::ranges::find_if(
-                equalities,
-                [&](const std::pair<ColumnName, ColumnName>& entry) {
-                  return to_physical(entry.second) == key_column;
-                });
-            if (equality != equalities.end()) {
-              enforced.insert(equi_conjuncts[static_cast<size_t>(
-                                                 equality - equalities.begin())]
-                                  ->ToString());
-            }
-          }
-          // Range bounds on the first index key column the equality prefix
-          // leaves open: at most one lower and one upper conjunct (an
-          // interval probe). SetLookupRange rejects the shapes that cannot
-          // be probed safely (a later key column, mismatched operand types,
-          // a type outside the range allowlist) and the conjunct then simply
-          // stays in the residual predicate below: an explicit fallback,
-          // never a silently dropped one.
-          std::vector<LookupRangeCandidate> ranges;
-          auto range_key_slot = slot_t{0};
-          const size_t prefix_len = probe->right_columns.size();
-          if (prefix_len < index_handle.sc_.key_.size()) {
-            const slot_t next_key = index_handle.sc_.key_[prefix_len];
-            if (next_key < physical_schema.ColumnCount()) {
-              const ColumnName& key_physical =
-                  physical_schema.GetColumn(next_key).Name();
-              ranges = FindLookupRanges(
-                  all_conjuncts, left.plan->GetSchema(),
-                  right.plan->GetSchema(),
-                  ColumnName(right_relation, key_physical.name), key_physical);
-              range_key_slot = next_key;
-            }
-          }
-          const bool point_probe =
-              ranges.empty() && prefix_len == index_handle.sc_.key_.size();
-          // A unique index caps the output at the left row count only for a
-          // point probe on the complete key; with a range bound (or a prefix
-          // shorter than the key) one left row can still match several right
-          // rows.
-          std::optional<size_t> index_rows = equi_rows;
-          if (point_probe && index_handle.IsUnique() &&
-              index_rows.has_value()) {
-            index_rows = std::min(*index_rows, RowEstimate(l_rows));
-          }
-          Plan join = std::make_shared<ProductPlan>(
-              left_child, left_columns, *right_table, index_handle,
-              right_physical, *stats_it->second, declared_output, index_rows);
-          bool range_adopted = false;
-          for (const LookupRangeCandidate& range : ranges) {
-            if (dynamic_cast<ProductPlan&>(*join)
-                    .SetLookupRange(  // NOLINT(cppcoreguidelines-pro-type-static-cast-downcast)
-                        prefix_len, range.left_column, range.right_physical,
-                        range.operation)) {
-              range_adopted = true;
-              enforced.insert(range.conjunct->ToString());
-            }
-          }
-          // Everything the probe does not decide, and that this
-          // executor is not already applying through a child it consumes,
-          // becomes the residual predicate. This is where a second range
-          // column, an equality on a non-key column, a range the allowlist
-          // rejected and the inner relation's whole filter all end up: the
-          // probe over-fetches and the predicate decides the rows.
-          std::vector<Expression> lookup_residual;
-          lookup_residual.reserve(residual_pool.size());
-          for (const Expression& conjunct : residual_pool) {
-            const std::string printed = conjunct->ToString();
-            if (enforced.contains(printed) || pushed.contains(printed)) {
-              continue;
-            }
-            lookup_residual.push_back(conjunct);
-          }
-          Plan lookup_plan = std::move(join);
-          if (!lookup_residual.empty()) {
-            lookup_plan = std::make_shared<SelectionPlan>(
-                lookup_plan, CombineConjuncts(lookup_residual),
-                lookup_plan->GetStats());
-          }
-          // One index probe plus row assembly per left row, plus the rows
-          // the probe is expected to hand back. The probe half is discounted
-          // when the outer side already arrives in the probe key order: the
-          // descent then amortizes into a left-to-right leaf walk, so the
-          // pages it touches stay resident. A range bound turns the point
-          // probe into a range walk over the heap, so it pays the same
-          // clustering penalty the range-sliced index scan applies
-          // (see RangeClusteringPenalty).
-          const double probe_factor =
-              DeliversProbeOrder(left.plan, probe->left_columns)
-                  ? kOrderedLookupProbeFactor
-                  : 1.0;
-          // The lookup bypasses the filtered right plan. Charge for all
-          // candidates read from the index before applying its residuals,
-          // rather than only the much smaller final join result.
-          std::vector<size_t> probe_slots(
-              index_handle.sc_.key_.begin(),
-              index_handle.sc_.key_.begin() +
-                  static_cast<ptrdiff_t>(prefix_len));
-          const double domains = std::max(
-              1.0, stats_it->second->EstimateDistinctRows(probe_slots));
-          const double candidates_per_probe =
-              point_probe && index_handle.StoresSingleValue()
-                  ? 1.0
-                  : std::max(1.0,
-                             static_cast<double>(stats_it->second->Rows()) /
-                                 domains);
-          const double candidate_rows = std::max(
-              equi_estimate, std::max(1.0, l_rows) * candidates_per_probe);
-          double local_cost = (l_rows * probe_factor) + l_rows + candidate_rows;
-          if (range_adopted) {
-            local_cost = std::max(
-                1.0, local_cost * RangeClusteringPenalty(*stats_it->second,
-                                                         range_key_slot));
-          }
-          // Read the estimate before the move: designated initializers are
-          // evaluated in declaration order, so `.plan = std::move(...)` runs
-          // before a later member's initializer would touch the plan.
-          const auto lookup_rows =
-              static_cast<double>(lookup_plan->EmitRowCount());
-          candidates.push_back(
-              PlanAlternative{.plan = std::move(lookup_plan),
-                              .local_cost = local_cost,
-                              .estimated_rows = lookup_rows,
-                              .cardinality_provenance = full_card.provenance,
-                              .scenario_low_rows = full_card.low_rows,
-                              .scenario_high_rows = full_card.high_rows,
-                              .variable_cost_per_output_row = 1.0});
-        }
-      }
-    }
+  if (index && !any_ns && IsDirectBaseScanGroup(memo, rgrp, true)) {
+    AddIndexJoinAlts(memo, rgrp, pred, left, right, lchild, eq, lpushed,
+                     rpushed, equi_est, equi_rows, ctx, &out);
   }
-  return candidates;
+  return out;
 }
 
-std::vector<PlanAlternative> LateMaterializationAlternative(
-    const cascades::Memo& memo, cascades::GroupId right_group,
-    const std::optional<Expression>& condition, const BestPlan& left,
-    const BestPlan& right, const cascades::PhysicalProperties& required,
-    const cascades::RuleContext& context) {
-  if (!condition || !*condition || required.require_row_position ||
-      !IsDirectBaseScanGroup(memo, right_group, /*allow_filter=*/false)) {
+Alts LateMaterializationAlternative(const Memo& memo, GroupId rgrp,
+                                    const OptExpr& cond, const BP& left,
+                                    const BP& right, const PP& req,
+                                    const RC& ctx) {
+  const Table* rtbl = right.plan ? right.plan->ScanSource() : nullptr;
+  if (!cond || !*cond || req.require_row_position || !left.plan || !rtbl ||
+      !IsDirectBaseScanGroup(memo, rgrp, false)) {
     return {};
   }
-  const Table* right_table = right.plan->ScanSource();
-  if (right_table == nullptr || left.plan == nullptr || right.plan == nullptr) {
-    return {};
-  }
-  const Schema& left_schema = left.plan->GetSchema();
-  const Schema& right_schema = right.plan->GetSchema();
-  const Schema& physical_schema = right_table->GetSchema();
-  const Expression& inner_filter = memo.Get(right_group).filter;
-  Expression effective_predicate = *condition;
-  if (inner_filter) {
-    if (ResidualContainsQuery(inner_filter) ||
-        !DeterministicForPushdown(inner_filter)) {
-      return {};
-    }
-    for (const ColumnName& column : inner_filter->TouchedColumns()) {
-      if (right_schema.Offset(column) < 0 || left_schema.Offset(column) >= 0) {
-        return {};
-      }
-    }
-    std::vector<Expression> combined = SplitConjuncts(*condition);
-    std::unordered_set<std::string> seen;
-    seen.reserve(combined.size());
-    for (const Expression& c : combined) {
-      seen.insert(c->ToString());
-    }
-    for (const Expression& c : SplitConjuncts(inner_filter)) {
-      if (c && seen.insert(c->ToString()).second) {
-        combined.push_back(c);
-      }
-    }
-    effective_predicate = CombineConjuncts(combined);
-  }
-  const auto has_array = [](const Schema& schema) {
-    return std::ranges::any_of(
-        std::views::iota(size_t{0}, schema.ColumnCount()),
-        [&schema](size_t index) {
-          return schema.GetColumn(index).Type() == ValueType::kArray;
-        });
-  };
-  if (has_array(left_schema) || has_array(right_schema) ||
-      has_array(physical_schema)) {
-    return {};
-  }
-  std::vector<std::pair<ColumnName, ColumnName>> equalities;
-  for (const Expression& conjunct : SplitConjuncts(*condition)) {
-    if (!conjunct || conjunct->Type() != TypeTag::kBinaryExp) {
-      continue;
-    }
-    const auto& binary = conjunct->AsBinaryExpression();
-    if (binary.Op() == BinaryOperation::kIsNotDistinctFrom) {
-      return {};
-    }
-    if (binary.Op() != BinaryOperation::kEquals ||
-        binary.Left()->Type() != TypeTag::kColumnValue ||
-        binary.Right()->Type() != TypeTag::kColumnValue) {
-      continue;
-    }
-    const ColumnName& lhs = binary.Left()->AsColumnValue().GetColumnName();
-    const ColumnName& rhs = binary.Right()->AsColumnValue().GetColumnName();
-    ColumnName left_column;
-    ColumnName right_column;
-    if (left_schema.Offset(lhs) >= 0 && right_schema.Offset(rhs) >= 0) {
-      left_column = lhs;
-      right_column = rhs;
-    } else if (left_schema.Offset(rhs) >= 0 && right_schema.Offset(lhs) >= 0) {
-      left_column = rhs;
-      right_column = lhs;
-    } else {
-      continue;
-    }
-    if (!SamePhysicalJoinType(left_schema, left_column, right_schema,
-                              right_column)) {
-      return {};
-    }
-    equalities.emplace_back(std::move(left_column), std::move(right_column));
-  }
-  if (equalities.empty() || ResidualContainsQuery(*condition) ||
-      !DeterministicForPushdown(*condition)) {
-    return {};
-  }
-  for (const ColumnName& column : (*condition)->TouchedColumns()) {
-    if (left_schema.Offset(column) < 0 && right_schema.Offset(column) < 0) {
-      return {};
-    }
-  }
-  std::string right_relation;
-  if (const auto* rename =
-          dynamic_cast<const RelationRenamePlan*>(right.plan.get())) {
-    right_relation = rename->RelationName();
-  } else if (!equalities.empty() && !equalities.front().second.schema.empty()) {
-    right_relation = equalities.front().second.schema;
-  }
-  if (right_relation.empty() || !context.statistics.contains(right_relation)) {
-    right_relation.clear();
-    for (const auto& [relation, table] : context.tables) {
-      if (table.get() == right_table) {
-        right_relation = relation;
-        break;
-      }
-    }
-  }
-  const auto statistics = context.statistics.find(right_relation);
-  if (statistics == context.statistics.end()) {
-    return {};
-  }
-  // LateMaterializationJoin probes the full right-table index and evaluates
-  // `inner_filter` only after materializing the payload; using the post-filter
-  // `right.estimated_rows` would make a selective inner filter look like a
-  // small build side even though HashJoin can filter right before building.
-  const double left_rows = left.estimated_rows;
-  const double right_rows =
-      inner_filter ? std::max(right.estimated_rows,
-                              static_cast<double>(statistics->second->Rows()))
-                   : right.estimated_rows;
-  const bool small_build_side =
-      right_rows <= 0.0 || left_rows >= right_rows * 4.0;
-  if (!small_build_side && right_schema.ColumnCount() < 6) {
-    return {};
-  }
-  std::vector<ColumnName> left_columns;
-  left_columns.reserve(equalities.size());
-  std::vector<ColumnName> right_columns;
-  right_columns.reserve(equalities.size());
-  for (const auto& [left_column, right_column] : equalities) {
-    left_columns.push_back(left_column);
-    right_columns.push_back(right_column);
-  }
-  const auto to_physical = [&](const ColumnName& column) {
-    const int offset = physical_schema.Offset(ColumnName("", column.name));
-    return offset < 0
-               ? ColumnName("", column.name)
-               : physical_schema.GetColumn(static_cast<size_t>(offset)).Name();
-  };
-  std::vector<ColumnName> physical_right_columns;
-  physical_right_columns.reserve(right_columns.size());
-  for (const ColumnName& column : right_columns) {
-    physical_right_columns.push_back(to_physical(column));
-  }
-  std::vector<PlanAlternative> alternatives;
-  for (size_t index_offset = 0; index_offset < right_table->IndexCount();
-       ++index_offset) {
-    const Index& index = right_table->GetIndex(index_offset);
-    if (index.RetainsDeletedEntries() || index.sc_.HasCaseInsensitiveKey()) {
-      continue;
-    }
-    const std::optional<LookupSeek> probe = DeriveLookupSeek(
-        index, physical_schema, physical_right_columns, left_columns);
-    if (!probe || probe->right_columns.empty() ||
-        right_schema.ColumnCount() <= probe->right_columns.size()) {
-      continue;
-    }
-    bool supported = true;
-    for (size_t i = 0; i < probe->right_columns.size(); ++i) {
-      const int offset = physical_schema.Offset(probe->right_columns[i]);
-      const int left_offset = left_schema.Offset(probe->left_columns[i]);
-      if (offset < 0 || left_offset < 0 ||
-          !SupportsLateMaterializationKeyType(
-              physical_schema.GetColumn(static_cast<size_t>(offset)).Type()) ||
-          !SupportsLateMaterializationKeyType(
-              left_schema.GetColumn(static_cast<size_t>(left_offset)).Type()) ||
-          physical_schema.GetColumn(static_cast<size_t>(offset)).IsUnsigned() ||
-          left_schema.GetColumn(static_cast<size_t>(left_offset))
-              .IsUnsigned()) {
-        supported = false;
-        break;
-      }
-    }
-    if (!supported) {
-      continue;
-    }
-    std::vector<slot_t> right_projection;
-    right_projection.reserve(right_schema.ColumnCount());
-    for (size_t i = 0; i < right_schema.ColumnCount(); ++i) {
-      const int offset = physical_schema.Offset(
-          ColumnName("", right_schema.GetColumn(i).Name().name));
-      if (offset < 0) {
-        supported = false;
-        break;
-      }
-      right_projection.push_back(static_cast<slot_t>(offset));
-    }
-    if (!supported) {
-      continue;
-    }
-    double equi_estimate =
-        JoinCardinality(left, right, equalities, effective_predicate);
-    const size_t estimated_rows = RowEstimate(equi_estimate);
-    const bool unique_winner =
-        index.StoresSingleValue() &&
-        probe->right_columns.size() == index.sc_.key_.size();
-    const Schema declared_output = left_schema + right_schema;
-    Plan late = std::make_shared<LateMaterializationJoinPlan>(
-        left.plan, probe->left_columns, *right_table, index,
-        probe->right_columns, *statistics->second, effective_predicate,
-        declared_output, std::move(right_projection), unique_winner,
-        estimated_rows);
-    double local_cost = (left_rows * 0.5) + (equi_estimate * 0.5);
-    ApplyLimitHint(late, required, context, 1.0, &local_cost, &equi_estimate);
-    alternatives.push_back(PlanAlternative{.plan = std::move(late),
-                                           .local_cost = local_cost,
-                                           .estimated_rows = equi_estimate});
-  }
-  return alternatives;
-}
-
-struct ZigZagJoinSpec {
-  ColumnName left;
-  ColumnName right;
-  BinaryOperation operation;
-  Expression comparison;
-};
-
-bool IsZigZagComparison(BinaryOperation operation) {
-  return operation == BinaryOperation::kEquals || IsBandComparison(operation);
-}
-
-bool IsZigZagKeyNotNull(const Expression& conjunct, const ColumnName& left,
-                        const ColumnName& right) {
-  if (!conjunct || conjunct->Type() != TypeTag::kUnaryExp) {
-    return false;
-  }
-  const auto& unary = conjunct->AsUnaryExpression();
-  if (unary.Op() != UnaryOperation::kIsNotNull || !unary.Child() ||
-      unary.Child()->Type() != TypeTag::kColumnValue) {
-    return false;
-  }
-  const ColumnName& column = unary.Child()->AsColumnValue().GetColumnName();
-  return column == left || column == right;
-}
-
-std::optional<ZigZagJoinSpec> TryZigZagJoinSpec(const Expression& predicate,
-                                                const Plan& left,
-                                                const Plan& right) {
-  const std::vector<Expression> conjuncts = SplitConjuncts(predicate);
-  std::optional<ZigZagJoinSpec> spec;
-  for (const Expression& conjunct : conjuncts) {
-    if (!conjunct) {
-      return std::nullopt;
-    }
-    if (conjunct->Type() == TypeTag::kUnaryExp) {
-      continue;
-    }
-    if (conjunct->Type() != TypeTag::kBinaryExp || spec) {
-      return std::nullopt;
-    }
-    const auto& binary = conjunct->AsBinaryExpression();
-    if (!IsZigZagComparison(binary.Op()) || !binary.Left() || !binary.Right() ||
-        binary.Left()->Type() != TypeTag::kColumnValue ||
-        binary.Right()->Type() != TypeTag::kColumnValue) {
-      return std::nullopt;
-    }
-    const ColumnName& lhs = binary.Left()->AsColumnValue().GetColumnName();
-    const ColumnName& rhs = binary.Right()->AsColumnValue().GetColumnName();
-    const int left_lhs = left->GetSchema().Offset(lhs);
-    const int left_rhs = left->GetSchema().Offset(rhs);
-    const int right_lhs = right->GetSchema().Offset(lhs);
-    const int right_rhs = right->GetSchema().Offset(rhs);
-    if (left_lhs >= 0 && right_rhs >= 0 && left_rhs < 0 && right_lhs < 0) {
-      spec = ZigZagJoinSpec{.left = lhs,
-                            .right = rhs,
-                            .operation = binary.Op(),
-                            .comparison = conjunct};
-    } else if (left_rhs >= 0 && right_lhs >= 0 && left_lhs < 0 &&
-               right_rhs < 0) {
-      spec = ZigZagJoinSpec{.left = rhs,
-                            .right = lhs,
-                            .operation = MirrorRangeOperation(binary.Op()),
-                            .comparison = conjunct};
-    } else {
-      return std::nullopt;
-    }
-  }
-  if (!spec) {
-    return std::nullopt;
-  }
-  for (const Expression& conjunct : conjuncts) {
-    if (conjunct == spec->comparison ||
-        IsZigZagKeyNotNull(conjunct, spec->left, spec->right)) {
-      continue;
-    }
-    return std::nullopt;
-  }
-  const int left_offset = left->GetSchema().Offset(spec->left);
-  const int right_offset = right->GetSchema().Offset(spec->right);
-  if (left_offset < 0 || right_offset < 0) {
-    return std::nullopt;
-  }
-  const Column& left_column =
-      left->GetSchema().GetColumn(static_cast<size_t>(left_offset));
-  const Column& right_column =
-      right->GetSchema().GetColumn(static_cast<size_t>(right_offset));
-  if (left_column.Type() != ValueType::kInt64 ||
-      right_column.Type() != ValueType::kInt64 || left_column.IsUnsigned() ||
-      right_column.IsUnsigned()) {
-    return std::nullopt;
-  }
-  return spec;
-}
-
-bool IsOrderedIndexPlan(const Plan& plan, const ColumnName& key) {
-  const bool index_access =
-      dynamic_cast<const IndexScanPlan*>(plan.get()) != nullptr ||
-      dynamic_cast<const IndexOnlyScanPlan*>(plan.get()) != nullptr ||
-      dynamic_cast<const IndexSkipScanPlan*>(plan.get()) != nullptr;
-  return index_access && plan->IsOrderedBy({ColumnValueExp(key)}, {true});
-}
-
-std::vector<PlanAlternative> ZigZagJoinAlternative(
-    const std::optional<Expression>& condition, const BestPlan& left,
-    const BestPlan& right) {
-  if (!condition || !*condition) {
-    return {};
-  }
-  const auto spec = TryZigZagJoinSpec(*condition, left.plan, right.plan);
-  if (!spec || !IsOrderedIndexPlan(left.plan, spec->left) ||
-      !IsOrderedIndexPlan(right.plan, spec->right)) {
-    return {};
-  }
-
-  double estimated_rows = 0.0;
-  if (spec->operation == BinaryOperation::kEquals) {
-    estimated_rows =
-        JoinCardinality(left, right,
-                        std::vector<std::pair<ColumnName, ColumnName>>{
-                            {spec->left, spec->right}});
-  } else {
-    estimated_rows = left.estimated_rows * right.estimated_rows * 0.5;
-  }
-  const size_t output_rows = RowEstimate(estimated_rows);
-  Plan plan = std::make_shared<ZigZagJoinPlan>(
-      left.plan, spec->left, right.plan, spec->right, spec->operation,
-      *condition, output_rows);
-  const double local_cost = 0.8 * (left.estimated_rows + right.estimated_rows);
-  return {PlanAlternative{.plan = std::move(plan),
-                          .local_cost = local_cost,
-                          .estimated_rows = static_cast<double>(output_rows)}};
-}
-
-struct BandJoinSpec {
-  ColumnName left;
-  ColumnName right;
-  BinaryOperation comparison;
-};
-
-std::optional<BandJoinSpec> TryBandJoinSpec(const Expression& predicate,
-                                            const Plan& left,
-                                            const Plan& right) {
-  const std::vector<Expression> conjuncts = SplitConjuncts(predicate);
-  if (conjuncts.size() != 1 || !conjuncts.front() ||
-      conjuncts.front()->Type() != TypeTag::kBinaryExp) {
-    return std::nullopt;
-  }
-  const auto& binary = conjuncts.front()->AsBinaryExpression();
-  if (!IsBandComparison(binary.Op()) || !binary.Left() || !binary.Right() ||
-      binary.Left()->Type() != TypeTag::kColumnValue ||
-      binary.Right()->Type() != TypeTag::kColumnValue) {
-    return std::nullopt;
-  }
-  const ColumnName& lhs = binary.Left()->AsColumnValue().GetColumnName();
-  const ColumnName& rhs = binary.Right()->AsColumnValue().GetColumnName();
-  const int left_lhs = left->GetSchema().Offset(lhs);
-  const int left_rhs = left->GetSchema().Offset(rhs);
-  const int right_lhs = right->GetSchema().Offset(lhs);
-  const int right_rhs = right->GetSchema().Offset(rhs);
-
-  ColumnName left_column;
-  ColumnName right_column;
-  BinaryOperation comparison = binary.Op();
-  if (left_lhs >= 0 && right_rhs >= 0 && left_rhs < 0 && right_lhs < 0) {
-    left_column = lhs;
-    right_column = rhs;
-  } else if (left_rhs >= 0 && right_lhs >= 0 && left_lhs < 0 && right_rhs < 0) {
-    left_column = rhs;
-    right_column = lhs;
-    // The predicate reads `lhs <op> rhs` but this join's children are in the
-    // opposite order, so the spec must describe `left_column <comparison>
-    // right_column` -- the form the executor's candidate range is computed
-    // from. Keeping the written operator here would make the range enumerate
-    // the mirrored condition (e.g. treat `f.a <= d.k` as `d.k <= f.a` after
-    // join_commutativity swapped the children), so the range and the residual
-    // re-check would disagree and the join would silently drop rows.
-    comparison = MirrorRangeOperation(binary.Op());
-  } else {
-    return std::nullopt;
-  }
-
-  const int left_offset = left->GetSchema().Offset(left_column);
-  const int right_offset = right->GetSchema().Offset(right_column);
-  if (left_offset < 0 || right_offset < 0 ||
-      left->GetSchema().GetColumn(static_cast<size_t>(left_offset)).Type() !=
-          right->GetSchema()
-              .GetColumn(static_cast<size_t>(right_offset))
-              .Type()) {
-    return std::nullopt;
-  }
-  const ValueType type =
-      left->GetSchema().GetColumn(static_cast<size_t>(left_offset)).Type();
-  if ((type != ValueType::kInt64 && type != ValueType::kDate) ||
-      left->GetSchema()
-          .GetColumn(static_cast<size_t>(left_offset))
-          .IsUnsigned() ||
-      right->GetSchema()
-          .GetColumn(static_cast<size_t>(right_offset))
-          .IsUnsigned()) {
-    return std::nullopt;
-  }
-  return BandJoinSpec{.left = std::move(left_column),
-                      .right = std::move(right_column),
-                      .comparison = comparison};
-}
-
-std::vector<PlanAlternative> BandJoinAlternative(
-    const cascades::Memo& memo, cascades::GroupId right_group,
-    const std::optional<Expression>& condition, const BestPlan& left,
-    const BestPlan& right, JoinKind kind) {
-  if (!condition || !*condition) {
-    return {};
-  }
-  const auto spec = TryBandJoinSpec(*condition, left.plan, right.plan);
-  if (!spec) {
-    return {};
-  }
-
-  const Expression left_order = ColumnValueExp(spec->left);
-  const Expression right_order = ColumnValueExp(spec->right);
-  const std::vector<bool> ascending{true};
-  const cascades::PhysicalProperties binary_order{};
-  const bool left_ordered =
-      cascades::SatisfiesOrderingCollation(left.plan, binary_order) &&
-      left.plan->IsOrderedBy({left_order}, ascending);
-  const bool right_ordered =
-      cascades::SatisfiesOrderingCollation(right.plan, binary_order) &&
-      right.plan->IsOrderedBy({right_order}, ascending);
-  const auto sort_cost = [](double rows) {
-    return rows * std::log2(std::max(2.0, rows));
-  };
-
-  Plan left_plan = left.plan;
-  Plan right_plan = right.plan;
-  double local_cost = left.estimated_rows + right.estimated_rows;
-  if (!left_ordered) {
-    left_plan =
-        MakeSortPlan(std::move(left_plan),
-                     std::vector<SortKey>{SortKey{.expression = left_order,
-                                                  .ascending = true,
-                                                  .nulls_first = std::nullopt}},
-                     left.estimated_rows);
-    local_cost += sort_cost(left.estimated_rows);
-  }
-  if (!right_ordered) {
-    right_plan =
-        MakeSortPlan(std::move(right_plan),
-                     std::vector<SortKey>{SortKey{.expression = right_order,
-                                                  .ascending = true,
-                                                  .nulls_first = std::nullopt}},
-                     right.estimated_rows);
-    local_cost += sort_cost(right.estimated_rows);
-  }
-
-  const double match_estimate =
-      left.estimated_rows * right.estimated_rows * 0.5;
-  const size_t match_rows = RowEstimate(match_estimate);
-  const size_t output_rows =
-      EstimatedJoinRowCount(kind, RowEstimate(left.estimated_rows),
-                            RowEstimate(right.estimated_rows), match_rows);
-  local_cost += static_cast<double>(output_rows);
-  if (left_ordered && right_ordered) {
-    local_cost *= 0.8;
-  }
-  Plan band = std::make_shared<BandJoinPlan>(
-      std::move(left_plan), std::vector<ColumnName>{spec->left},
-      std::move(right_plan), std::vector<ColumnName>{spec->right}, kind,
-      spec->comparison, *condition, output_rows);
-  (void)memo;
-  (void)right_group;
-  return {PlanAlternative{.plan = std::move(band),
-                          .local_cost = local_cost,
-                          .estimated_rows = static_cast<double>(output_rows)}};
-}
-
-// A merge join is only sound when both children deliver the equality keys in
-// the same ascending order.  Existing ordering is reused; an unordered child
-// is made sound by inserting a local SortPlan below the merge join.  The
-// alternative's cost includes that sort, so a cheaper hash/index alternative
-// can still win the Cascades search.
-std::vector<PlanAlternative> MergeJoinAlternative(
-    const cascades::Memo& memo, cascades::GroupId right_group,
-    const std::optional<Expression>& condition, const BestPlan& left,
-    const BestPlan& right, const cascades::PhysicalProperties& required,
-    const cascades::RuleContext& context,
-    JoinAlternativeKind kind = JoinAlternativeKind::kInner) {
-  const Expression predicate = condition ? *condition : nullptr;
-  if (HasNullSafeCrossJoinEquality(predicate, left.plan, right.plan)) {
-    return {};
-  }
-  struct MergeKeyPair {
-    ColumnName left;
-    ColumnName right;
-    int left_offset{-1};
-    int right_offset{-1};
-  };
-  std::vector<MergeKeyPair> base_pairs;
-  std::vector<Expression> equality_expressions;
-  const Schema& left_schema = left.plan->GetSchema();
-  const Schema& right_schema = right.plan->GetSchema();
-  for (const Expression& conjunct : SplitConjuncts(predicate)) {
-    if (!conjunct || conjunct->Type() != TypeTag::kBinaryExp) {
-      continue;
-    }
-    const auto& binary = conjunct->AsBinaryExpression();
-    if (binary.Op() != BinaryOperation::kEquals ||
-        binary.Left()->Type() != TypeTag::kColumnValue ||
-        binary.Right()->Type() != TypeTag::kColumnValue) {
-      continue;
-    }
-    const ColumnName& lhs = binary.Left()->AsColumnValue().GetColumnName();
-    const ColumnName& rhs = binary.Right()->AsColumnValue().GetColumnName();
-    ColumnName left_column;
-    ColumnName right_column;
-    int left_offset = left_schema.Offset(lhs);
-    int right_offset = right_schema.Offset(rhs);
-    if (left_offset >= 0 && right_offset >= 0) {
-      left_column = lhs;
-      right_column = rhs;
-    } else {
-      left_offset = left_schema.Offset(rhs);
-      right_offset = right_schema.Offset(lhs);
-      if (left_offset >= 0 && right_offset >= 0) {
-        left_column = rhs;
-        right_column = lhs;
-      } else {
-        continue;
-      }
-    }
-    if (!SamePhysicalJoinType(left_schema, left_column, right_schema,
-                              right_column) ||
-        !MergeJoinCollationCompatible(left_schema, left_column, right_schema,
-                                      right_column)) {
-      continue;
-    }
-    equality_expressions.push_back(conjunct);
-    const bool duplicate_slot =
-        std::ranges::any_of(base_pairs, [&](const MergeKeyPair& existing) {
-          return existing.left_offset == left_offset &&
-                 existing.right_offset == right_offset;
-        });
-    if (!duplicate_slot) {
-      base_pairs.push_back(MergeKeyPair{.left = left_column,
-                                        .right = right_column,
-                                        .left_offset = left_offset,
-                                        .right_offset = right_offset});
-    }
-  }
-  if (base_pairs.empty()) {
-    return {};
-  }
-  // Canonicalize key pairs by resolved child schema slot offsets rather than
-  // predicate text or identifier length/spelling so renaming tables/columns or
-  // permuting conjuncts never perturbs the baseline key order.
-  std::ranges::sort(base_pairs,
-                    [](const MergeKeyPair& a, const MergeKeyPair& b) {
-                      return std::tie(a.left_offset, a.right_offset) <
-                             std::tie(b.left_offset, b.right_offset);
-                    });
-  std::unordered_set<std::string> equalities;
-  equalities.reserve(equality_expressions.size());
-  for (const Expression& expression : equality_expressions) {
-    equalities.insert(expression->ToString());
-  }
-  std::vector<Expression> residual_conjuncts = SplitConjuncts(predicate);
-  std::erase_if(residual_conjuncts, [&](const Expression& conjunct) {
-    return equalities.contains(conjunct->ToString());
-  });
-  // Non-inner merge joins carry the residual inside the plan node so the
-  // executor can apply it while pairing (outer NULL-padding and semi/anti
-  // matching respect it). Inner keeps the plain merge + Selection shape.
-  Expression merge_residual;
-  if (kind != JoinAlternativeKind::kInner && !residual_conjuncts.empty()) {
-    if (std::ranges::any_of(residual_conjuncts, [](const Expression& conjunct) {
-          return ResidualContainsQuery(conjunct);
+  const Schema& lsc = left.plan->GetSchema();
+  const Schema& rsc = right.plan->GetSchema();
+  const Schema& phys = rtbl->GetSchema();
+  const Expr& inf = memo.Get(rgrp).filter;
+  Expr eff = *cond;
+  if (inf) {
+    if (HasQuery(inf) || !DeterministicForPushdown(inf) ||
+        rg::any_of(inf->TouchedColumns(), [&](const CN& col) {
+          return rsc.Offset(col) < 0 || lsc.Offset(col) >= 0;
         })) {
       return {};
     }
-    merge_residual = CombineConjuncts(residual_conjuncts);
-    residual_conjuncts.clear();
+    Exprs comb = SplitConjuncts(*cond);
+    StrSet seen = ExprTextSet(comb);
+    DedupAppend(&comb, &seen, SplitConjuncts(inf));
+    eff = CombineConjuncts(comb);
   }
-
-  const size_t key_count = base_pairs.size();
-  const cascades::PhysicalProperties binary_order{};
-  std::vector<std::vector<size_t>> candidate_orders;
-  const auto add_candidate_order = [&](std::vector<size_t> order) {
-    if (order.size() != key_count) {
-      return;
-    }
-    if (std::ranges::find(candidate_orders, order) == candidate_orders.end()) {
-      candidate_orders.push_back(std::move(order));
-    }
+  const auto has_arr = [](const Schema& sc) {
+    return rg::any_of(
+        std::views::iota(size_t{0}, sc.ColumnCount()),
+        [&](size_t i) { return sc.GetColumn(i).Type() == VT::kArray; });
   };
-
-  std::vector<size_t> canonical_order(key_count);
-  for (size_t i = 0; i < key_count; ++i) {
-    canonical_order[i] = i;
-  }
-  add_candidate_order(canonical_order);
-
-  // Candidate aligned to the required output ordering prefix (when binary
-  // ascending NULLS FIRST can be delivered by MergeJoinPlan::IsOrderedBy).
-  if (key_count > 1 && !required.ordering.empty() &&
-      required.collation.empty() && kind != JoinAlternativeKind::kRightOuter &&
-      kind != JoinAlternativeKind::kFullOuter) {
-    std::vector<size_t> req_order;
-    req_order.reserve(key_count);
-    std::vector<bool> used(key_count, false);
-    for (size_t r = 0; r < required.ordering.size(); ++r) {
-      const bool asc =
-          r >= required.sort_ascending.size() || required.sort_ascending[r];
-      const bool nulls_first = r < required.sort_nulls_first.size()
-                                   ? required.sort_nulls_first[r].value_or(asc)
-                                   : asc;
-      if (!asc || !nulls_first) {
-        break;
-      }
-      const ColumnName& wanted = required.ordering[r];
-      std::optional<size_t> matched;
-      for (size_t i = 0; i < key_count; ++i) {
-        if (used[i]) {
-          continue;
-        }
-        if (base_pairs[i].left == wanted) {
-          matched = i;
-          break;
-        }
-        if (wanted.schema.empty() && base_pairs[i].left.name == wanted.name) {
-          if (matched.has_value()) {
-            matched.reset();
-            break;
-          }
-          matched = i;
-        }
-      }
-      if (!matched.has_value()) {
-        break;
-      }
-      used[*matched] = true;
-      req_order.push_back(*matched);
-    }
-    if (!req_order.empty()) {
-      for (size_t i = 0; i < key_count; ++i) {
-        if (!used[i]) {
-          req_order.push_back(i);
-        }
-      }
-      add_candidate_order(std::move(req_order));
-    }
-  }
-
-  // Candidates reusing an existing child-delivered ascending binary order over
-  // all equality keys, avoiding k! enumeration via greedy prefix extension.
-  if (key_count > 1) {
-    const auto detect_child_order = [&](const Plan& child_plan,
-                                        bool left_side) -> std::vector<size_t> {
-      if (!cascades::SatisfiesOrderingCollation(child_plan, binary_order)) {
-        return {};
-      }
-      std::vector<size_t> order;
-      order.reserve(key_count);
-      std::vector<bool> used(key_count, false);
-      std::vector<Expression> prefix;
-      std::vector<bool> asc_prefix;
-      prefix.reserve(key_count);
-      asc_prefix.reserve(key_count);
-      for (size_t step = 0; step < key_count; ++step) {
-        asc_prefix.push_back(true);
-        std::optional<size_t> next_idx;
-        for (size_t i = 0; i < key_count; ++i) {
-          if (used[i]) {
-            continue;
-          }
-          const ColumnName& col =
-              left_side ? base_pairs[i].left : base_pairs[i].right;
-          prefix.push_back(ColumnValueExp(col));
-          if (child_plan->IsOrderedBy(prefix, asc_prefix)) {
-            next_idx = i;
-            break;
-          }
-          prefix.pop_back();
-        }
-        if (!next_idx.has_value()) {
-          return {};
-        }
-        used[*next_idx] = true;
-        order.push_back(*next_idx);
-      }
-      return order;
-    };
-    add_candidate_order(detect_child_order(left.plan, true));
-    add_candidate_order(detect_child_order(right.plan, false));
-  }
-
-  auto physical_kind = JoinKind{};
-  if (kind == JoinAlternativeKind::kSemi) {
-    physical_kind = SemiJoinKind();
-  } else if (kind == JoinAlternativeKind::kAnti) {
-    physical_kind = AntiJoinKind();
-  } else if (kind == JoinAlternativeKind::kLeftOuter) {
-    physical_kind = LeftOuterJoinKind();
-  } else if (kind == JoinAlternativeKind::kRightOuter) {
-    physical_kind = RightOuterJoinKind();
-  } else if (kind == JoinAlternativeKind::kFullOuter) {
-    physical_kind = FullOuterJoinKind();
-  }
-
-  std::vector<std::pair<ColumnName, ColumnName>> canonical_equality_pairs;
-  canonical_equality_pairs.reserve(key_count);
-  for (const MergeKeyPair& pair : base_pairs) {
-    canonical_equality_pairs.emplace_back(pair.left, pair.right);
-  }
-  const Expression post_selection = residual_conjuncts.empty()
-                                        ? nullptr
-                                        : CombineConjuncts(residual_conjuncts);
-  const Expression estimate_residual =
-      kind == JoinAlternativeKind::kInner ? post_selection : merge_residual;
-  const JoinCardinalityEstimate full_card = JoinCardinalityDetailed(
-      left, right, canonical_equality_pairs, estimate_residual);
-  // When `post_selection` wraps the inner MergeJoinPlan below, SelectionPlan
-  // applies `Filter(post_selection)` once, so MergeJoinPlan itself receives
-  // the equijoin-only row estimate to avoid squaring residual selectivity.
-  double join_node_estimate =
-      (kind == JoinAlternativeKind::kInner && post_selection != nullptr)
-          ? JoinCardinalityDetailed(left, right, canonical_equality_pairs,
-                                    nullptr)
-                .point_rows
-          : full_card.point_rows;
-  double low_est = full_card.low_rows;
-  double high_est = full_card.high_rows;
-  if (kind == JoinAlternativeKind::kSemi ||
-      kind == JoinAlternativeKind::kAnti) {
-    join_node_estimate = std::isfinite(join_node_estimate)
-                             ? std::min(join_node_estimate, left.estimated_rows)
-                             : left.estimated_rows;
-    low_est = std::min(low_est, left.estimated_rows);
-    high_est = std::min(high_est, left.estimated_rows);
-  }
-  const std::optional<size_t> row_estimate = RowEstimate(join_node_estimate);
-  const auto sort_cost = [](double rows) {
-    return rows * std::log2(std::max(2.0, rows));
-  };
-  constexpr double kOrderedMergeJoinRowsThreshold = 1024.0;
-  const std::vector<bool> ascending(key_count, true);
-
-  std::vector<PlanAlternative> results;
-  results.reserve(candidate_orders.size());
-  for (const std::vector<size_t>& order : candidate_orders) {
-    std::vector<ColumnName> left_columns;
-    std::vector<ColumnName> right_columns;
-    std::vector<Expression> ordering_left;
-    std::vector<Expression> ordering_right;
-    left_columns.reserve(key_count);
-    right_columns.reserve(key_count);
-    ordering_left.reserve(key_count);
-    ordering_right.reserve(key_count);
-    for (size_t idx : order) {
-      left_columns.push_back(base_pairs[idx].left);
-      right_columns.push_back(base_pairs[idx].right);
-      ordering_left.push_back(ColumnValueExp(base_pairs[idx].left));
-      ordering_right.push_back(ColumnValueExp(base_pairs[idx].right));
-    }
-    const bool left_ordered =
-        cascades::SatisfiesOrderingCollation(left.plan, binary_order) &&
-        left.plan->IsOrderedBy(ordering_left, ascending);
-    const bool right_ordered =
-        cascades::SatisfiesOrderingCollation(right.plan, binary_order) &&
-        right.plan->IsOrderedBy(ordering_right, ascending);
-
-    Plan left_plan = left.plan;
-    Plan right_plan = right.plan;
-    double local_cost = left.estimated_rows + right.estimated_rows;
-    if (left_ordered && right_ordered &&
-        std::max(left.estimated_rows, right.estimated_rows) >=
-            kOrderedMergeJoinRowsThreshold) {
-      local_cost *= 0.8;
-    }
-    if (!left_ordered) {
-      std::vector<SortKey> keys;
-      keys.reserve(key_count);
-      for (const ColumnName& column : left_columns) {
-        keys.push_back(SortKey{.expression = ColumnValueExp(column),
-                               .ascending = true,
-                               .nulls_first = std::nullopt});
-      }
-      left_plan = MakeSortPlan(std::move(left_plan), std::move(keys),
-                               left.estimated_rows);
-      local_cost += sort_cost(left.estimated_rows);
-    }
-    if (!right_ordered) {
-      std::vector<SortKey> keys;
-      keys.reserve(key_count);
-      for (const ColumnName& column : right_columns) {
-        keys.push_back(SortKey{.expression = ColumnValueExp(column),
-                               .ascending = true,
-                               .nulls_first = std::nullopt});
-      }
-      right_plan = MakeSortPlan(std::move(right_plan), std::move(keys),
-                                right.estimated_rows);
-      local_cost += sort_cost(right.estimated_rows);
-    }
-    Plan merge = std::make_shared<MergeJoinPlan>(
-        std::move(left_plan), std::move(left_columns), std::move(right_plan),
-        std::move(right_columns), physical_kind, merge_residual, row_estimate);
-    if (post_selection) {
-      const TableStatistics merge_stats = merge->GetStats();
-      merge = std::make_shared<SelectionPlan>(std::move(merge), post_selection,
-                                              merge_stats);
-    }
-    const auto estimated_rows = static_cast<double>(merge->EmitRowCount());
-    results.push_back(
-        PlanAlternative{.plan = std::move(merge),
-                        .local_cost = local_cost,
-                        .estimated_rows = estimated_rows,
-                        .cardinality_provenance = full_card.provenance,
-                        .scenario_low_rows = low_est,
-                        .scenario_high_rows = high_est,
-                        .variable_cost_per_output_row = 0.05});
-  }
-  (void)memo;
-  (void)right_group;
-  (void)context;
-  return results;
-}
-
-// True when the predicate holds at least one equi column-pair spanning the
-// two children (mirrors the equi detection in JoinAlternatives, including
-// IS NOT DISTINCT FROM). Hash/merge implementations own those shapes; the
-// blocked nested loop only competes where no equi pair exists.
-bool HasEquiColumnPair(const Expression& predicate, const Plan& left,
-                       const Plan& right) {
-  return std::ranges::any_of(
-      SplitConjuncts(predicate), [&left, &right](const Expression& conjunct) {
-        if (!conjunct || conjunct->Type() != TypeTag::kBinaryExp) {
-          return false;
-        }
-        const auto& binary = conjunct->AsBinaryExpression();
-        const bool null_safe =
-            binary.Op() == BinaryOperation::kIsNotDistinctFrom;
-        if ((binary.Op() != BinaryOperation::kEquals && !null_safe) ||
-            binary.Left()->Type() != TypeTag::kColumnValue ||
-            binary.Right()->Type() != TypeTag::kColumnValue) {
-          return false;
-        }
-        const ColumnName& lhs = binary.Left()->AsColumnValue().GetColumnName();
-        const ColumnName& rhs = binary.Right()->AsColumnValue().GetColumnName();
-        return (left->GetSchema().Offset(lhs) >= 0 &&
-                right->GetSchema().Offset(rhs) >= 0) ||
-               (left->GetSchema().Offset(rhs) >= 0 &&
-                right->GetSchema().Offset(lhs) >= 0);
-      });
-}
-
-bool HasCatalogTypeCompatibleEqui(const cascades::Memo& memo,
-                                  const Expression& predicate) {
-  const auto column_type =
-      [&](const ColumnName& column) -> std::optional<ValueType> {
-    if (column.schema.empty()) {
-      return std::nullopt;
-    }
-    const auto found = memo.GetTableSchemas().find(column.schema);
-    if (found == memo.GetTableSchemas().end()) {
-      return std::nullopt;
-    }
-    const int offset = found->second.Offset(ColumnName("", column.name));
-    if (offset < 0) {
-      return std::nullopt;
-    }
-    return found->second.GetColumn(static_cast<size_t>(offset)).Type();
-  };
-  return std::ranges::any_of(
-      SplitConjuncts(predicate), [&](const Expression& conjunct) {
-        if (!conjunct || conjunct->Type() != TypeTag::kBinaryExp) {
-          return false;
-        }
-        const auto& binary = conjunct->AsBinaryExpression();
-        if ((binary.Op() != BinaryOperation::kEquals &&
-             binary.Op() != BinaryOperation::kIsNotDistinctFrom) ||
-            binary.Left()->Type() != TypeTag::kColumnValue ||
-            binary.Right()->Type() != TypeTag::kColumnValue) {
-          return false;
-        }
-        const auto left =
-            column_type(binary.Left()->AsColumnValue().GetColumnName());
-        const auto right =
-            column_type(binary.Right()->AsColumnValue().GetColumnName());
-        return left && right && *left == *right;
-      });
-}
-
-// Shared builder for the batch_nested_loop family: a cross-shaped
-// ProductPlan carrying the full predicate, marked for the blocked executor.
-// The gate (usable predicate, no equi pair) keeps hash/merge shapes — and
-// single-key equi NOT IN, the only source of null-aware anti joins — out of
-// reach, so the rule only fires where hash/merge offer nothing:
-// - inner: the blocked kernel has a lower per-pair cost than the tuple
-//   nested loop, so ordinary SQL can select it.
-// - semi/anti/full/right-outer: no tuple implementation exists, so the
-//   blocked form is new capability (previously relational fallback).
-// Semi/anti/outer carry no Selection wrapper: the executor null-pads
-// unmatched rows (outer) and reduces to the probe side (semi/anti) while
-// pairing, and a Selection above would filter those rows back out.
-std::vector<PlanAlternative> BatchNestedLoopFor(
-    const std::optional<Expression>& condition, const BestPlan& left,
-    const BestPlan& right, const std::optional<JoinKind>& kind,
-    bool wrap_selection) {
-  if (!condition.has_value() || !*condition) {
+  if (has_arr(lsc) || has_arr(rsc) || has_arr(phys)) {
     return {};
   }
-  const Expression& predicate = *condition;
-  if (!wrap_selection && predicate->Type() == TypeTag::kConstantValue) {
-    // ON FALSE/NULL over an outer/semi/anti shape is short-circuited by the
-    // logical layer; like outer_nested_loop, leave those shapes out. (ON
-    // TRUE stays: the blocked executor pads correctly around it.)
-    const Value constant = predicate->AsConstantValue().GetValue();
-    if (constant.IsNull() || !constant.Truthy()) {
+  ColPairs eqs;
+  Cols lcols, prcols;
+  for (const Expr& conj : SplitConjuncts(*cond)) {
+    if (IsBin(conj) &&
+        conj->AsBinaryExpression().Op() == BO::kIsNotDistinctFrom) {
       return {};
     }
+    CN lc, rc;
+    BO op = BO::kEquals;
+    if (!ExtractSpanningBin(conj, lsc, rsc, &lc, &rc, &op, false) ||
+        op != BO::kEquals) {
+      continue;
+    }
+    if (!SamePhysicalJoinType(lsc, lc, rsc, rc)) {
+      return {};
+    }
+    const int poff = phys.Offset(CN("", rc.name));
+    prcols.push_back(poff < 0 ? CN("", rc.name)
+                              : phys.GetColumn(ToSz(poff)).Name());
+    lcols.push_back(lc);
+    eqs.emplace_back(std::move(lc), std::move(rc));
   }
-  if (HasEquiColumnPair(predicate, left.plan, right.plan)) {
+  if (eqs.empty() || HasQuery(*cond) || !DeterministicForPushdown(*cond) ||
+      rg::any_of((*cond)->TouchedColumns(), [&](const CN& col) {
+        return lsc.Offset(col) < 0 && rsc.Offset(col) < 0;
+      })) {
     return {};
   }
-  const double l_rows = left.estimated_rows;
-  const double r_rows = right.estimated_rows;
-  Plan join;
-  if (!kind.has_value()) {
-    join = std::make_shared<ProductPlan>(left.plan, right.plan);
-  } else if (IsSemiJoinKind(*kind) || IsAntiJoinKind(*kind) ||
-             IsNullAwareAntiJoinKind(*kind)) {
-    join = std::make_shared<ProductPlan>(left.plan, std::vector<ColumnName>{},
-                                         right.plan, std::vector<ColumnName>{},
-                                         HashJoinMode::kInMemory, *kind);
-  } else {
-    join = std::make_shared<ProductPlan>(left.plan, right.plan, *kind,
-                                         RowEstimate(l_rows * r_rows));
+  auto [rrel, rst] =
+      ResolveRightScanStats(ctx, rtbl, right.plan, eqs.front().second.schema);
+  if (rst == nullptr) {
+    return {};
   }
-  std::static_pointer_cast<ProductPlan>(join)->SetJoinNotes({}, predicate);
-  std::static_pointer_cast<ProductPlan>(join)->PreferBatchNestedLoop();
-  // See JoinAlternatives: never evaluate a volatile predicate twice.
-  if (wrap_selection && !ContainsVolatileCall(predicate)) {
-    join = std::make_shared<SelectionPlan>(join, predicate, join->GetStats());
+  const double lr = left.estimated_rows;
+  const double rr = inf ? std::max(right.estimated_rows, ToD(rst->Rows()))
+                        : right.estimated_rows;
+  if (!(rr <= 0.0 || lr >= rr * 4.0) && rsc.ColumnCount() < 6) {
+    return {};
   }
-  const auto estimated_rows = static_cast<double>(join->EmitRowCount());
-  return {
-      PlanAlternative{.plan = std::move(join),
-                      .local_cost = (l_rows * r_rows * 0.8) + l_rows + r_rows,
-                      .estimated_rows = estimated_rows}};
+  std::vector<slot_t> rproj;
+  for (size_t i = 0; i < rsc.ColumnCount(); ++i) {
+    const int off = phys.Offset(CN("", rsc.GetColumn(i).Name().name));
+    if (off < 0) {
+      return {};
+    }
+    rproj.push_back(ToSlot(off));
+  }
+  Alts alts;
+  const Schema decl = lsc + rsc;
+  for (size_t i = 0; i < rtbl->IndexCount(); ++i) {
+    const Index& idx = rtbl->GetIndex(i);
+    if (idx.RetainsDeletedEntries() || idx.sc_.HasCaseInsensitiveKey()) {
+      continue;
+    }
+    const auto probe = DeriveLookupSeek(idx, phys, prcols, lcols);
+    if (!probe || probe->right_columns.empty() ||
+        rsc.ColumnCount() <= probe->right_columns.size() ||
+        !rg::all_of(std::views::iota(size_t{0}, probe->right_columns.size()),
+                    [&](size_t k) {
+                      return IsSignedIntOrDate(
+                                 FindCol(phys, probe->right_columns[k])) &&
+                             IsSignedIntOrDate(
+                                 FindCol(lsc, probe->left_columns[k]));
+                    })) {
+      continue;
+    }
+    double est = JoinCardinality(left, right, eqs, eff);
+    const bool uniq = idx.StoresSingleValue() &&
+                      probe->right_columns.size() == idx.sc_.key_.size();
+    Plan late = make_shared<LateMaterializationJoinPlan>(
+        left.plan, probe->left_columns, *rtbl, idx, probe->right_columns, *rst,
+        eff, decl, rproj, uniq, RowEstimate(est));
+    double cost = (lr * 0.5) + (est * 0.5);
+    ApplyLimitHint(late, req, ctx, 1.0, &cost, &est);
+    alts.push_back(MkAlt(std::move(late), cost, est, left.cost));
+  }
+  return alts;
 }
 
-// What the two sort shapes agree on, so the rules that pick between them differ
-// only in the memory decision. The ORDER BY contract (keys, directions, NULL
-// placement, collation) and the elision check are shared verbatim: eliding a
-// sort is only sound when the child delivers the order under the collation the
-// parent asked for, because a case-insensitive ORDER BY is not a binary order.
+bool IsOrderedIndexPlan(const Plan& p, const CN& key) {
+  const PlanKind k = p->NodeKind();
+  return (k == PlanKind::kIndexScan || k == PlanKind::kIndexOnlyScan ||
+          k == PlanKind::kIndexSkipScan) &&
+         p->IsOrderedBy({ColumnValueExp(key)}, {true});
+}
+
+Alts ZigZagJoinAlternative(const OptExpr& cond, const BP& left,
+                           const BP& right) {
+  if (!cond || !*cond) {
+    return {};
+  }
+  const Schema& lsc = left.plan->GetSchema();
+  const Schema& rsc = right.plan->GetSchema();
+  const Exprs conjs = SplitConjuncts(*cond);
+  CN lc, rc;
+  BO op = BO::kEquals;
+  Expr cmp;
+  for (const Expr& conj : conjs) {
+    if (!conj) {
+      return {};
+    }
+    if (conj->Type() == TT::kUnaryExp) {
+      continue;
+    }
+    if (cmp || !ExtractSpanningBin(conj, lsc, rsc, &lc, &rc, &op, true, true) ||
+        (op != BO::kEquals && !IsBandCmp(op))) {
+      return {};
+    }
+    cmp = conj;
+  }
+  if (!cmp || !rg::all_of(conjs, [&](const Expr& conj) {
+        if (conj == cmp) {
+          return true;
+        }
+        const auto& u = conj->AsUnaryExpression();
+        return u.Op() == UnaryOperation::kIsNotNull && IsCol(u.Child()) &&
+               (AsCol(u.Child()) == lc || AsCol(u.Child()) == rc);
+      })) {
+    return {};
+  }
+  const Column* lcol = FindCol(lsc, lc);
+  const Column* rcol = FindCol(rsc, rc);
+  if (!lcol || !rcol || lcol->Type() != VT::kInt64 ||
+      rcol->Type() != VT::kInt64 || lcol->IsUnsigned() || rcol->IsUnsigned() ||
+      !IsOrderedIndexPlan(left.plan, lc) ||
+      !IsOrderedIndexPlan(right.plan, rc)) {
+    return {};
+  }
+  const size_t out = RowEstimate(
+      op == BO::kEquals ? JoinCardinality(left, right, {{lc, rc}})
+                        : left.estimated_rows * right.estimated_rows * 0.5);
+  return One(make_shared<ZigZagJoinPlan>(left.plan, lc, right.plan, rc, op,
+                                         *cond, out),
+             0.8 * (left.estimated_rows + right.estimated_rows), ToD(out));
+}
+
+Alts BandJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
+                         JK kind, const RC& ctx) {
+  if (!cond || !*cond) {
+    return {};
+  }
+  const Exprs conjs = SplitConjuncts(*cond);
+  const Schema& lsc = left.plan->GetSchema();
+  const Schema& rsc = right.plan->GetSchema();
+  CN lc, rc;
+  BO cmp = BO::kEquals;
+  if (conjs.size() != 1 ||
+      !ExtractSpanningBin(conjs.front(), lsc, rsc, &lc, &rc, &cmp, true,
+                          true) ||
+      !IsBandCmp(cmp)) {
+    return {};
+  }
+  const Column* lcol = FindCol(lsc, lc);
+  const Column* rcol = FindCol(rsc, rc);
+  if (!IsSignedIntOrDate(lcol) || !IsSignedIntOrDate(rcol) ||
+      lcol->Type() != rcol->Type()) {
+    return {};
+  }
+  Plan lp = left.plan, rp = right.plan;
+  double cost = left.estimated_rows + right.estimated_rows;
+  const PP bin_ord{};
+  const bool lo =
+      EnsureOrderedInput(&lp, left.estimated_rows, {ColumnValueExp(lc)},
+                         nullptr, bin_ord, ctx, &cost);
+  const bool ro =
+      EnsureOrderedInput(&rp, right.estimated_rows, {ColumnValueExp(rc)},
+                         nullptr, bin_ord, ctx, &cost);
+  const size_t out = EstimatedJoinRowCount(
+      kind, RowEstimate(left.estimated_rows), RowEstimate(right.estimated_rows),
+      RowEstimate(left.estimated_rows * right.estimated_rows * 0.5));
+  cost = (cost + ToD(out)) * ((lo && ro) ? 0.8 : 1.0);
+  return One(make_shared<BandJoinPlan>(std::move(lp), Cols{lc}, std::move(rp),
+                                       Cols{rc}, kind, cmp, *cond, out),
+             cost, ToD(out));
+}
+
+Alts MergeJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
+                          const RC& ctx, JK kind = JK::kInner) {
+  const Expr pred = cond.value_or(nullptr);
+  if (AnySpanningBin(pred, left.plan, right.plan,
+                     [](const Schema&, const CN&, const Schema&, const CN&,
+                        BO op) { return op == BO::kIsNotDistinctFrom; })) {
+    return {};
+  }
+  EquiSplit eq = SplitEquiJoin(pred, left.plan->GetSchema(),
+                               right.plan->GetSchema(), false, true);
+  if (eq.equi.empty()) {
+    return {};
+  }
+  Expr mres;
+  if (kind != JK::kInner && !eq.residuals.empty()) {
+    if (rg::any_of(eq.residuals, HasQuery)) {
+      return {};
+    }
+    mres = CombineConjuncts(eq.residuals);
+    eq.residuals.clear();
+  }
+  const Exprs ord_l = ToColumnExprs(eq.lcols), ord_r = ToColumnExprs(eq.rcols);
+  std::vector<Collation> colls;
+  Collation ocoll = Collation::kNone;
+  for (size_t i = 0; i < eq.lcols.size(); ++i) {
+    const Collation kc = ResolveCollation(
+        CollationOfExpression(ord_l[i], left.plan->GetSchema()),
+        CollationOfExpression(ord_r[i], right.plan->GetSchema()));
+    colls.push_back(kc);
+    ocoll = ResolveCollation(ocoll, kc);
+  }
+  PP exp;
+  exp.collation = std::string(CollationName(ocoll));
+  Plan lp = left.plan, rp = right.plan;
+  double cost = left.estimated_rows + right.estimated_rows;
+  const bool lo = EnsureOrderedInput(&lp, left.estimated_rows, ord_l, &colls,
+                                     exp, ctx, &cost);
+  const bool ro = EnsureOrderedInput(&rp, right.estimated_rows, ord_r, &colls,
+                                     exp, ctx, &cost);
+  if (lo && ro &&
+      std::max(left.estimated_rows, right.estimated_rows) >= 1024.0) {
+    cost *= 0.8;
+  }
+  double est =
+      JoinCardinality(left, right, eq.pairs,
+                      kind == JK::kInner ? CombineOrNull(eq.residuals) : mres);
+  if (kind == JK::kSemi || kind == JK::kAnti) {
+    est = std::isfinite(est) ? std::min(est, left.estimated_rows)
+                             : left.estimated_rows;
+  }
+  Plan m = make_shared<MergeJoinPlan>(std::move(lp), eq.lcols, std::move(rp),
+                                      eq.rcols, kind, std::move(mres),
+                                      RowEstimate(est));
+  if (!eq.residuals.empty()) {
+    m = WrapSel(std::move(m), CombineConjuncts(eq.residuals));
+  }
+  const double out = ToD(m->EmitRowCount());
+  return One(std::move(m), cost, out);
+}
+
+Alts BatchNestedLoopFor(const OptExpr& cond, const BP& left, const BP& right,
+                        std::optional<JK> kind, bool wrap_sel) {
+  if (!cond || !*cond) {
+    return {};
+  }
+  const Expr& pred = *cond;
+  if ((!wrap_sel && IsConst(pred) &&
+       (AsConst(pred).IsNull() || !AsConst(pred).Truthy())) ||
+      HasCompatEquiPair(pred, left.plan, right.plan)) {
+    return {};
+  }
+  const double lr = left.estimated_rows, rr = right.estimated_rows;
+  auto pp =
+      !kind ? make_shared<ProductPlan>(left.plan, right.plan)
+            : ((IsSemiJoinKind(*kind) || IsAntiJoinKind(*kind) ||
+                IsNullAwareAntiJoinKind(*kind))
+                   ? make_shared<ProductPlan>(left.plan, Cols{}, right.plan,
+                                              Cols{}, HashJoinMode::kInMemory,
+                                              *kind)
+                   : make_shared<ProductPlan>(left.plan, right.plan, *kind,
+                                              RowEstimate(lr * rr)));
+  pp->SetJoinNotes({}, pred);
+  pp->PreferBatchNestedLoop();
+  Plan p = (wrap_sel && !ContainsVolatileCall(pred))
+               ? WrapSel(std::move(pp), pred)
+               : Plan(std::move(pp));
+  const double out = ToD(p->EmitRowCount());
+  return One(std::move(p), (lr * rr * 0.8) + lr + rr, out);
+}
+
 struct SortShapeInput {
   Plan child;
   std::vector<SortKey> keys;
@@ -4466,218 +2160,140 @@ struct SortShapeInput {
   bool elided{false};
 };
 
-// Nullopt when the shape does not apply to this node at all.
-std::optional<SortShapeInput> PrepareSortShape(
-    const cascades::LogicalExpression& logical,
-    const PhysicalProperties& required, const std::vector<BestPlan>& children) {
-  if (children.size() != 1 ||
-      logical.target_list.size() != logical.sort_ascending.size()) {
+std::optional<SortShapeInput> PrepareSortShape(const LE& le, const PP& req,
+                                               const BPs& ch) {
+  if (ch.size() != 1 || le.target_list.size() != le.sort_ascending.size()) {
     return std::nullopt;
   }
-  SortShapeInput input;
-  input.rows = children[0].estimated_rows;
-  input.keys.reserve(logical.target_list.size());
-  std::vector<Expression> expressions;
-  expressions.reserve(logical.target_list.size());
-  for (size_t i = 0; i < logical.target_list.size(); ++i) {
-    expressions.push_back(logical.target_list[i].expression);
-    input.keys.push_back(SortKey{
-        .expression = logical.target_list[i].expression,
-        .ascending = logical.sort_ascending[i],
-        .nulls_first = i < logical.sort_nulls_first.size()
-                           ? logical.sort_nulls_first[i]
-                           : std::nullopt,
-        .collation = CollationOfExpression(logical.target_list[i].expression,
-                                           children[0].plan->GetSchema())});
+  SortShapeInput in{ch[0].plan, {}, ch[0].estimated_rows, false};
+  const Schema& sc = in.child->GetSchema();
+  Exprs exprs;
+  for (size_t i = 0; i < le.target_list.size(); ++i) {
+    const Expr& e = le.target_list[i].expression;
+    exprs.push_back(e);
+    in.keys.push_back(
+        {e, le.sort_ascending[i],
+         i < le.sort_nulls_first.size() ? le.sort_nulls_first[i] : std::nullopt,
+         CollationOfExpression(e, sc)});
   }
-  if (cascades::SatisfiesOrderingCollation(children[0].plan, required) &&
-      children[0].plan->IsOrderedBy(expressions, logical.sort_ascending,
-                                    logical.sort_nulls_first)) {
-    input.child = children[0].plan;
-    input.elided = true;
-    return input;
-  }
-  input.child = children[0].plan;
-  return input;
+  in.elided =
+      c::SatisfiesOrderingCollation(in.child, req) &&
+      in.child->IsOrderedBy(exprs, le.sort_ascending, le.sort_nulls_first);
+  return in;
 }
 
-// In-memory comparison cost, shared by both shapes.
-double SortComparisonCost(double rows) {
-  return rows * std::log2(std::max(2.0, rows));
+bool TryBuildIncrementalSort(const Plan& child,
+                             const std::vector<SortKey>& keys, Plan* out,
+                             double* groups) {
+  for (size_t cnt = keys.size() - 1; cnt > 0; --cnt) {
+    Exprs pe;
+    Bools dirs;
+    OptBools nf;
+    for (size_t i = 0; i < cnt; ++i) {
+      pe.push_back(keys[i].expression);
+      dirs.push_back(keys[i].ascending);
+      nf.push_back(keys[i].nulls_first);
+    }
+    if (child->IsOrderedBy(pe, dirs, nf)) {
+      const auto mid = keys.begin() + static_cast<std::ptrdiff_t>(cnt);
+      *groups = std::max(1.0, EstimateDistinctRows(child, pe));
+      *out = make_shared<IncrementalSortPlan>(
+          child, std::vector<SortKey>(keys.begin(), mid),
+          std::vector<SortKey>(mid, keys.end()));
+      return true;
+    }
+  }
+  return false;
 }
 
-// The two shapes are the same ORDER BY, so the choice between them is a
-// memory one: the buffered sort while the estimated input fits the memory
-// budget, the external merge sort above it. Each of those two rules owns one
-// side of that split, so exactly one of THEM applies to a node and the
-// selection is a deterministic function of the estimate (which the contract
-// tests pin down). They are not exclusive with the third sort rule:
-// sort_incremental also matches kSort and can add an alternative when the
-// child already delivers a key prefix. Both shapes keep the operator's own
-// spill selection as the last resort, so a mis-estimated shape still returns
-// identical rows in identical order.
-std::vector<PlanAlternative> ImplementBufferedSort(
-    cascades::GroupId /*group*/, const cascades::Memo& /*memo*/,
-    const cascades::Bindings& /*bindings*/,
-    const cascades::LogicalExpression& logical,
-    const std::vector<BestPlan>& children, const PhysicalProperties& required,
-    const cascades::RuleContext& /*context*/) {
-  const std::optional<SortShapeInput> prepared =
-      PrepareSortShape(logical, required, children);
-  if (!prepared) {
+Alts ImplementSortStrategy(SortStrategy target, const LE& le, const BPs& ch,
+                           const PP& req, const RC& ctx) {
+  const auto prep = PrepareSortShape(le, req, ch);
+  const bool buf = target == SortStrategy::kBuffered;
+  if (!prep || prep->elided) {
+    return (prep && buf) ? One(prep->child, 0, prep->rows) : Alts{};
+  }
+  const SortMemoryPolicy m = MakeSortMem(prep->child->GetSchema(), ctx);
+  if (SortStrategyForRows(prep->rows, m) != target) {
     return {};
   }
-  if (prepared->elided) {
-    return {PlanAlternative{.plan = prepared->child,
-                            .local_cost = 0,
-                            .estimated_rows = prepared->rows}};
-  }
-  // Only the buffered side of the split: above the row capacity the estimate
-  // belongs to the external merge shape, which offers the alternative instead.
-  const SortMemoryPolicy memory;
-  if (SortStrategyForRows(prepared->rows, memory) != SortStrategy::kBuffered) {
-    return {};
-  }
-  Plan sort =
-      MakeSortPlan(prepared->child, prepared->keys, prepared->rows, memory);
-  return {PlanAlternative{.plan = std::move(sort),
-                          .local_cost = SortComparisonCost(prepared->rows),
-                          .estimated_rows = prepared->rows}};
-}
-
-std::vector<PlanAlternative> ImplementExternalMergeSort(
-    cascades::GroupId /*group*/, const cascades::Memo& /*memo*/,
-    const cascades::Bindings& /*bindings*/,
-    const cascades::LogicalExpression& logical,
-    const std::vector<BestPlan>& children, const PhysicalProperties& required,
-    const cascades::RuleContext& /*context*/) {
-  const std::optional<SortShapeInput> prepared =
-      PrepareSortShape(logical, required, children);
-  if (!prepared || prepared->elided) {
-    return {};
-  }
-  // Only the spill side of the split, and never a second copy of the elision
-  // the buffered rule already offered.
-  const SortMemoryPolicy memory;
-  if (SortStrategyForRows(prepared->rows, memory) !=
-      SortStrategy::kExternalMerge) {
-    return {};
-  }
-  Plan sort =
-      MakeSortPlan(prepared->child, prepared->keys, prepared->rows, memory);
-  // Writing and re-merging the runs is what the buffered shape avoids, so the
-  // shape is priced with the same n log n term plus the spill the estimate
-  // says is unavoidable (MemoryBudget in the same unit as the policy).
-  cascades::MemoryBudget budget;
-  budget.max_memory_bytes = static_cast<double>(memory.memory_budget_bytes);
-  budget.row_size_bytes = static_cast<double>(kSortEstimatedRowBytes);
   const double cost =
-      SortComparisonCost(prepared->rows) +
-      cascades::EstimateMemorySpillCost(cascades::OperatorCostKind::kSort,
-                                        prepared->rows, budget);
-  return {PlanAlternative{.plan = std::move(sort),
-                          .local_cost = cost,
-                          .estimated_rows = prepared->rows}};
+      buf ? SortCmpCost(prep->rows) : SortSpillCost(prep->rows, m);
+  return One(MakeSortPlan(prep->child, prep->keys, prep->rows, m), cost,
+             prep->rows);
 }
 
-// The optimizer's memory model in the unit the aggregate policy counts in
-// (bytes over groups of the estimated row width), so the rule's spill decision
-// and the operator's accounting speak the same language.
-cascades::MemoryBudget AggregateMemoryBudget(
-    const AggregateMemoryPolicy& memory = AggregateMemoryPolicy{}) {
-  cascades::MemoryBudget budget;
-  budget.max_memory_bytes = static_cast<double>(memory.memory_budget_bytes);
-  budget.row_size_bytes = static_cast<double>(kAggregateEstimatedRowBytes);
-  return budget;
-}
-
-// Whether a child already delivers the group-key order the stream shape
-// requires: the keys ascending with NULLs first, which is the engine default
-// for an ascending key. Anything else (a different direction, a different key
-// list, a missing order) leaves the shape unusable, because folding an
-// unordered input would silently produce an order it never had.
-bool ChildDeliversGroupKeyOrder(const BestPlan& child,
-                                const std::vector<Expression>& keys) {
-  if (child.plan == nullptr || keys.empty()) {
-    return false;
+Alts MakeTopNAlt(Plan child, const std::vector<SortKey>& skeys, const LE& le,
+                 double in_rows, std::optional<double> cc = {}) {
+  std::vector<TopNKey> keys;
+  keys.reserve(skeys.size());
+  for (const SortKey& k : skeys) {
+    keys.push_back({k.expression, k.ascending, k.nulls_first, k.collation});
   }
-  std::vector<bool> ascending(keys.size(), true);
-  std::vector<std::optional<bool>> nulls_first(keys.size(), true);
-  return child.plan->OrderCollation() ==
+  const double cap =
+      std::min(in_rows, ToD(le.limit_count) + ToD(le.limit_offset));
+  // Lean proof: lean/TinylambOpt/OuterFetchTies.lean
+  // (sql_outer_fetch_ties_sound)
+  const double cost =
+      in_rows * std::log2(std::max(2.0, cap)) * (le.with_ties ? 1.05 : 1.0);
+  return One(make_shared<TopNPlan>(std::move(child), std::move(keys),
+                                   le.limit_count, le.limit_offset,
+                                   le.with_ties, le.prior_limit_offset),
+             cost, LimitOutputRows(in_rows, le.limit_count, le.limit_offset),
+             cc);
+}
+
+bool ChildDeliversGroupKeyOrder(const BP& child, const Exprs& keys) {
+  return child.plan && !keys.empty() &&
+         child.plan->OrderCollation() ==
              CollationOfOrdering(keys, child.plan->GetSchema()) &&
-         child.plan->IsOrderedBy(keys, ascending, nulls_first);
+         child.plan->IsOrderedBy(keys, Bools(keys.size(), true),
+                                 OptBools(keys.size(), true));
 }
 
 }  // namespace
 
-StatusOr<Plan> OptimizeMinMaxIndex(
-    const QueryData& query, const Expression& predicate,
-    const std::vector<NamedExpression>& projection_items,
-    const cascades::RuleContext& context) {
+StatusOr<Plan> OptimizeMinMaxIndex(const QueryData& query,
+                                   const Expression& predicate,
+                                   const NEs& projection_items,
+                                   const cascades::RuleContext& context) {
   if (query.from_.size() != 1 || projection_items.size() != 1 ||
       query.distinct_ || query.require_row_position_ ||
-      (predicate && (predicate->Type() != TypeTag::kConstantValue ||
-                     !predicate->AsConstantValue().GetValue().Truthy()))) {
+      (predicate && !IsConstTrue(predicate))) {
     return Status::kNotImplemented;
   }
-  const std::string& relation = query.from_.front();
-  if (!context.tables.contains(relation) ||
-      !context.statistics.contains(relation)) {
+  const std::string& rel = query.from_.front();
+  const auto ti = context.tables.find(rel);
+  const auto si = context.statistics.find(rel);
+  const NE& out = projection_items.front();
+  if (ti == context.tables.end() || si == context.statistics.end() ||
+      !out.expression || out.expression->Type() != TT::kAggregateExp) {
     return Status::kNotImplemented;
   }
-  const NamedExpression& output = projection_items.front();
-  if (output.expression &&
-      output.expression->Type() == TypeTag::kAggregateExp) {
-    const auto& aggregate = output.expression->AsAggregateExpression();
-    const bool is_min = aggregate.GetType() == AggregationType::kMin;
-    const bool is_max = aggregate.GetType() == AggregationType::kMax;
-    const Expression& child = aggregate.Child();
-    if ((is_min || is_max) && !aggregate.Distinct() &&
-        !aggregate.NeedsGroupContext() && !aggregate.HasWhereFilter() &&
-        !aggregate.HasInnerGroupBy() && !aggregate.IgnoreNulls() && child &&
-        child->Type() == TypeTag::kColumnValue) {
-      const ColumnName target = child->AsColumnValue().GetColumnName();
-      const Table& table = *context.tables.at(relation);
-      const Schema& schema = table.GetSchema();
-      const int target_slot = schema.Offset(target);
-      if (target_slot >= 0) {
-        const Column& target_column =
-            schema.GetColumn(static_cast<size_t>(target_slot));
-        // Index keys are stored in raw memcomparable byte order, which agrees
-        // with MIN/MAX's Value::TryLess comparator for DATE and uniform INT64
-        // columns (Table::Insert/Update canonicalize INT64 signedness to match
-        // Column::IsUnsigned()):
-        // - VARCHAR columns may carry per-value COLLATE('und:ci') or ENUM tags
-        //   whose comparator order differs from raw byte order.
-        // - DOUBLE columns poison both MIN and MAX on NaN, which an endpoint
-        //   scan on one end of the index cannot observe.
-        // - ARRAY columns can carry NULL elements / non-total order.
-        const bool index_order_matches_minmax =
-            target_column.Type() == ValueType::kDate ||
-            target_column.Type() == ValueType::kInt64;
-        const bool non_null = target_column.IsNotNull();
-        if (non_null && index_order_matches_minmax) {
-          const TableStatistics& statistics = *context.statistics.at(relation);
-          for (size_t index_offset = 0; index_offset < table.IndexCount();
-               ++index_offset) {
-            const Index& index = table.GetIndex(index_offset);
-            if (index.sc_.key_.size() != 1 ||
-                index.sc_.key_.front() != static_cast<slot_t>(target_slot) ||
-                index.RetainsDeletedEntries()) {
-              continue;
-            }
-            const ColumnName provided =
-                schema.GetColumn(static_cast<size_t>(target_slot)).Name();
-            Plan scan = std::make_shared<IndexOnlyScanPlan>(
-                table, index, statistics, std::vector<Value>{},
-                std::vector<Value>{}, is_min, ConstantValueExp(Value(true)),
-                std::vector<ColumnName>{provided});
-            Plan minmax = std::make_shared<MinMaxIndexPlan>(std::move(scan),
-                                                            output, 0, is_max);
-            return minmax;
-          }
-        }
-      }
+  const auto& agg = out.expression->AsAggregateExpression();
+  const bool is_min = agg.GetType() == AggregationType::kMin;
+  const bool is_max = agg.GetType() == AggregationType::kMax;
+  if ((!is_min && !is_max) || agg.Distinct() || agg.NeedsGroupContext() ||
+      agg.HasWhereFilter() || agg.HasInnerGroupBy() || agg.IgnoreNulls()) {
+    return Status::kNotImplemented;
+  }
+  const Table& tbl = *ti->second;
+  const int slot = ColOff(agg.Child(), tbl.GetSchema());
+  const Column* tc =
+      slot >= 0 ? &tbl.GetSchema().GetColumn(ToSz(slot)) : nullptr;
+  if (!tc || !tc->IsNotNull() ||
+      (tc->Type() != VT::kDate && tc->Type() != VT::kInt64)) {
+    return Status::kNotImplemented;
+  }
+  for (size_t i = 0; i < tbl.IndexCount(); ++i) {
+    const Index& idx = tbl.GetIndex(i);
+    if (idx.sc_.key_.size() == 1 && idx.sc_.key_.front() == ToSlot(slot) &&
+        !idx.RetainsDeletedEntries()) {
+      Plan scan = make_shared<IndexOnlyScanPlan>(
+          tbl, idx, *si->second, Vals{}, Vals{}, is_min,
+          ConstantValueExp(Value(true)), Cols{tc->Name()});
+      return Plan(
+          make_shared<MinMaxIndexPlan>(std::move(scan), out, 0, is_max));
     }
   }
   return Status::kNotImplemented;
@@ -4685,1942 +2301,913 @@ StatusOr<Plan> OptimizeMinMaxIndex(
 
 namespace {
 
-std::string SqlTypeNameForNullCast(ValueType type) {
-  switch (type) {
-    case ValueType::kInt64:
-      return "INT64";
-    case ValueType::kDouble:
-      return "FLOAT64";
-    case ValueType::kVarChar:
-      return "STRING";
-    case ValueType::kDate:
-      return "DATE";
-    default:
-      return "";
-  }
+std::string SqlTypeNameForNullCast(VT t) {
+  return t == VT::kInt64
+             ? "INT64"
+             : (t == VT::kDouble
+                    ? "FLOAT64"
+                    : (t == VT::kVarChar ? "STRING"
+                                         : (t == VT::kDate ? "DATE" : "")));
 }
 
 struct AntiJoinRightInfo {
-  std::unordered_set<std::string> relations;
-  // Relation/alias name -> base table name discovered from kScan expressions in
-  // the anti-join right subgraph.
+  StrSet relations;
   std::unordered_map<std::string, std::string> relation_tables;
-  // Published output schemas discovered in the anti-join right subgraph.
-  // Empty relation name means a multi-relation schema that must match by
-  // qualified ColumnName.
   std::vector<std::pair<std::string, Schema>> relation_schemas;
 };
 
-void CollectAntiJoinRightSubgraph(
-    const cascades::Memo& memo, cascades::GroupId group_id,
-    AntiJoinRightInfo* out, std::unordered_set<cascades::GroupId>* visited) {
-  if (!visited->insert(group_id).second || group_id >= memo.GroupCount()) {
+void CollectAntiSubgraph(const Memo& memo, GroupId gid, AntiJoinRightInfo* out,
+                         std::unordered_set<GroupId>* vis) {
+  if (!vis->insert(gid).second || gid >= memo.GroupCount()) {
     return;
   }
-  const auto& group = memo.Get(group_id);
-  const std::string single_rel =
-      group.relations.size() == 1 ? group.relations.front() : std::string();
-  for (const auto& expr : group.expressions) {
-    if (!single_rel.empty() &&
-        expr.operation == cascades::LogicalOperator::kScan &&
-        !expr.table.empty()) {
-      out->relation_tables.emplace(single_rel, expr.table);
+  const auto& grp = memo.Get(gid);
+  const std::string rel =
+      grp.relations.size() == 1 ? grp.relations.front() : "";
+  for (const auto& e : grp.expressions) {
+    if (!rel.empty() && e.operation == LO::kScan && !e.table.empty()) {
+      out->relation_tables.emplace(rel, e.table);
     }
-    if (expr.output_schema.ColumnCount() > 0) {
-      out->relation_schemas.emplace_back(single_rel, expr.output_schema);
+    if (e.output_schema.ColumnCount() > 0) {
+      out->relation_schemas.emplace_back(rel, e.output_schema);
     }
-    for (const cascades::GroupId child : expr.children) {
-      CollectAntiJoinRightSubgraph(memo, child, out, visited);
+    for (const GroupId ch : e.children) {
+      CollectAntiSubgraph(memo, ch, out, vis);
     }
   }
 }
 
-void CollectAntiJoinRightRelations(
-    const cascades::Memo& memo, cascades::GroupId group_id,
-    AntiJoinRightInfo* out, std::unordered_set<cascades::GroupId>* visited) {
-  if (!visited->insert(group_id).second || group_id >= memo.GroupCount()) {
+void CollectAntiRelations(const Memo& memo, GroupId gid, AntiJoinRightInfo* out,
+                          std::unordered_set<GroupId>* vis) {
+  if (!vis->insert(gid).second || gid >= memo.GroupCount()) {
     return;
   }
-  for (const auto& expr : memo.Get(group_id).expressions) {
-    if (expr.operation == cascades::LogicalOperator::kAntiJoin &&
-        expr.children.size() == 2) {
-      for (const std::string& rel : memo.Get(expr.children[1]).relations) {
+  for (const auto& e : memo.Get(gid).expressions) {
+    if (e.operation == LO::kAntiJoin && e.children.size() == 2) {
+      for (const std::string& rel : memo.Get(e.children[1]).relations) {
         out->relations.insert(rel);
       }
-      std::unordered_set<cascades::GroupId> right_visited;
-      CollectAntiJoinRightSubgraph(memo, expr.children[1], out, &right_visited);
-    } else if (expr.operation == cascades::LogicalOperator::kSelection &&
-               expr.children.size() == 1) {
-      CollectAntiJoinRightRelations(memo, expr.children[0], out, visited);
+      std::unordered_set<GroupId> rv;
+      CollectAntiSubgraph(memo, e.children[1], out, &rv);
+    } else if (e.operation == LO::kSelection && e.children.size() == 1) {
+      CollectAntiRelations(memo, e.children[0], out, vis);
     }
   }
+}
+
+bool HasUnresolvedCol(const Expr& e, const Schema& sc, bool ignore_star) {
+  return e && rg::any_of(e->TouchedColumns(), [&](const CN& col) {
+           return (!ignore_star || col.name != "*") && sc.Offset(col) < 0;
+         });
+}
+
+std::optional<VT> ResolveAntiColType(const CN& col,
+                                     const AntiJoinRightInfo& info,
+                                     const Memo& memo, const RC& ctx) {
+  std::optional<VT> res;
+  const auto try_sc = [&](const Schema& sc, bool bare) {
+    const int off =
+        res ? -1 : (bare ? ResolveResidualCol(sc, col) : sc.Offset(col));
+    if (off >= 0) {
+      res = sc.GetColumn(ToSz(off)).Type();
+    }
+  };
+  const auto& mscs = memo.GetTableSchemas();
+  const auto try_name = [&](const std::string& name) {
+    if (const auto it = mscs.find(name); !res && it != mscs.end()) {
+      try_sc(it->second, true);
+    }
+    if (const auto it = ctx.tables.find(name);
+        !res && it != ctx.tables.end() && it->second) {
+      try_sc(it->second->GetSchema(), true);
+    }
+  };
+  for (const auto& [rel, sc] : info.relation_schemas) {
+    if (!res && (rel == col.schema || rel.empty())) {
+      try_sc(sc, !rel.empty());
+    }
+  }
+  try_name(col.schema);
+  if (!res && ctx.query) {
+    const QueryData& q = *ctx.query;
+    if (const auto it = q.aliases_.find(col.schema); it != q.aliases_.end()) {
+      try_name(it->second);
+    }
+    if (const auto it = q.lifted_ctes_.cells.find(col.schema);
+        it != q.lifted_ctes_.cells.end() && it->second) {
+      try_sc(it->second->schema, true);
+    }
+    if (const auto it = q.lifted_ctes_.recursive.find(col.schema);
+        it != q.lifted_ctes_.recursive.end()) {
+      try_sc(it->second.output_schema, true);
+    }
+    if (const auto it = q.derived_plans_.find(col.schema);
+        it != q.derived_plans_.end() && it->second) {
+      try_sc(it->second->GetSchema(), true);
+    }
+  }
+  if (const auto it = info.relation_tables.find(col.schema);
+      !res && it != info.relation_tables.end()) {
+    try_name(it->second);
+  }
+  return res;
 }
 
 // Lean proof: lean/TinylambOpt/OuterJoinToAntiJoin.lean
 // (outer_to_anti_join_aggressive)
-Expression FoldAntiJoinColumnsToNull(const Expression& expr,
-                                     const Schema& child_schema,
-                                     const AntiJoinRightInfo& anti_right,
-                                     const cascades::Memo& memo,
-                                     const cascades::RuleContext& context,
-                                     bool* ok) {
-  if (!expr || !*ok) {
-    return expr;
+Expr FoldAntiColsToNull(const Expr& e, const Schema& csc,
+                        const AntiJoinRightInfo& info, const Memo& memo,
+                        const RC& ctx, bool* ok) {
+  if (!e || !*ok) {
+    return e;
   }
-  if (expr->Type() == TypeTag::kColumnValue) {
-    const ColumnName& col = expr->AsColumnValue().GetColumnName();
-    if (col.name == "*" || child_schema.Offset(col) >= 0) {
-      return expr;
+  if (e->Type() == TT::kColumnValue) {
+    const CN& col = AsCol(e);
+    if (col.name == "*" || csc.Offset(col) >= 0) {
+      return e;
     }
-    if (col.schema.empty() || !anti_right.relations.contains(col.schema)) {
-      if (child_schema.Offset(ColumnName("", col.name)) >= 0) {
-        return expr;
-      }
+    if (col.schema.empty() || !info.relations.contains(col.schema)) {
+      *ok = csc.Offset(CN("", col.name)) >= 0;
+      return e;
+    }
+    const auto t = ResolveAntiColType(col, info, memo, ctx);
+    if (!t) {
       *ok = false;
-      return expr;
+      return e;
     }
-    const auto resolve_in_schema =
-        [&](const Schema& schema, bool allow_bare) -> std::optional<ValueType> {
-      int off = schema.Offset(col);
-      if (off < 0 && allow_bare) {
-        off = schema.Offset(ColumnName("", col.name));
-      }
-      if (off >= 0) {
-        return schema.GetColumn(static_cast<size_t>(off)).Type();
-      }
-      return std::nullopt;
-    };
-    const auto& memo_schemas = memo.GetTableSchemas();
-    const auto lookup_by_name =
-        [&](const std::string& rel_name) -> std::optional<ValueType> {
-      if (const auto found = memo_schemas.find(rel_name);
-          found != memo_schemas.end()) {
-        if (const auto type = resolve_in_schema(found->second, true);
-            type.has_value()) {
-          return type;
-        }
-      }
-      if (const auto found = context.tables.find(rel_name);
-          found != context.tables.end() && found->second != nullptr) {
-        if (const auto type =
-                resolve_in_schema(found->second->GetSchema(), true);
-            type.has_value()) {
-          return type;
-        }
-      }
-      return std::nullopt;
-    };
-
-    std::optional<ValueType> resolved_type;
-    // 1. Published schemas collected directly from the anti-join right child.
-    for (const auto& [rel, schema] : anti_right.relation_schemas) {
-      if (rel == col.schema) {
-        resolved_type = resolve_in_schema(schema, true);
-      } else if (rel.empty()) {
-        resolved_type = resolve_in_schema(schema, false);
-      }
-      if (resolved_type.has_value()) {
-        break;
-      }
-    }
-    // 2. Direct relation lookup by col.schema (never scanning unrelated
-    // tables).
-    if (!resolved_type.has_value()) {
-      resolved_type = lookup_by_name(col.schema);
-    }
-    // 3. Query alias -> base table or lifted CTE schema lookup.
-    if (!resolved_type.has_value() && context.query != nullptr) {
-      if (const auto aliased = context.query->aliases_.find(col.schema);
-          aliased != context.query->aliases_.end()) {
-        resolved_type = lookup_by_name(aliased->second);
-      }
-      if (!resolved_type.has_value()) {
-        if (const auto cell =
-                context.query->lifted_ctes_.cells.find(col.schema);
-            cell != context.query->lifted_ctes_.cells.end() &&
-            cell->second != nullptr) {
-          resolved_type = resolve_in_schema(cell->second->schema, true);
-        }
-      }
-      if (!resolved_type.has_value()) {
-        if (const auto rec =
-                context.query->lifted_ctes_.recursive.find(col.schema);
-            rec != context.query->lifted_ctes_.recursive.end()) {
-          resolved_type = resolve_in_schema(rec->second.output_schema, true);
-        }
-      }
-    }
-    // 4. Alias -> base table mapping from kScan nodes in the anti-join right
-    // subgraph (covers memo-only callers without context.query).
-    if (!resolved_type.has_value()) {
-      if (const auto mapped = anti_right.relation_tables.find(col.schema);
-          mapped != anti_right.relation_tables.end()) {
-        resolved_type = lookup_by_name(mapped->second);
-      }
-    }
-    // Refuse to fold if the column type cannot be uniquely resolved from its
-    // own anti-join right relation.
-    if (!resolved_type.has_value()) {
-      *ok = false;
-      return expr;
-    }
-    const std::string type_name = SqlTypeNameForNullCast(*resolved_type);
-    if (!type_name.empty()) {
-      return std::make_shared<CastExpression>(ConstantValueExp(Value()),
-                                              type_name);
-    }
-    return ConstantValueExp(Value());
+    const std::string tn = SqlTypeNameForNullCast(*t);
+    return tn.empty()
+               ? ConstantValueExp(Value())
+               : make_shared<CastExpression>(ConstantValueExp(Value()), tn);
   }
-  if (expr->Type() == TypeTag::kAggregateExp) {
-    const auto& agg = expr->AsAggregateExpression();
+  if (e->Type() == TT::kAggregateExp) {
+    const auto& agg = e->AsAggregateExpression();
     if (!agg.Child() || agg.NeedsGroupContext() || agg.HasWhereFilter() ||
         !agg.InnerGroupBy().empty()) {
-      for (const ColumnName& col : expr->TouchedColumns()) {
-        if (col.name != "*" && child_schema.Offset(col) < 0) {
-          *ok = false;
-          return expr;
-        }
-      }
-      return expr;
+      *ok = !HasUnresolvedCol(e, csc, true);
+      return e;
     }
-    Expression folded_child = FoldAntiJoinColumnsToNull(
-        agg.Child(), child_schema, anti_right, memo, context, ok);
-    if (!*ok || folded_child.get() == agg.Child().get()) {
-      return expr;
+    Expr ch = FoldAntiColsToNull(agg.Child(), csc, info, memo, ctx, ok);
+    if (!*ok || ch.get() == agg.Child().get()) {
+      return e;
     }
-    auto copy = std::make_shared<AggregateExpression>(
-        agg.GetType(), std::move(folded_child), agg.Distinct());
-    copy->SetNullHandling(agg.GetNullHandling());
-    copy->SetArrayElementSqlType(agg.ArrayElementSqlType());
-    return copy;
+    auto cp = make_shared<AggregateExpression>(agg.GetType(), std::move(ch),
+                                               agg.Distinct());
+    cp->SetNullHandling(agg.GetNullHandling());
+    cp->SetArrayElementSqlType(agg.ArrayElementSqlType());
+    return cp;
   }
-  if (expr->Type() == TypeTag::kWindowFunctionExp ||
-      expr->Type() == TypeTag::kQueryExp) {
-    for (const ColumnName& col : expr->TouchedColumns()) {
-      if (col.name != "*" && child_schema.Offset(col) < 0) {
-        *ok = false;
-        return expr;
-      }
-    }
-    return expr;
+  if (e->Type() == TT::kWindowFunctionExp || e->Type() == TT::kQueryExp) {
+    *ok = !HasUnresolvedCol(e, csc, true);
+    return e;
   }
-  const std::vector<Expression> children = ExpressionChildren(expr);
-  if (children.empty()) {
-    return expr;
-  }
+  const Exprs children = ExpressionChildren(e);
   bool changed = false;
-  std::vector<Expression> folded_children;
-  folded_children.reserve(children.size());
-  for (const Expression& child : children) {
-    Expression folded = FoldAntiJoinColumnsToNull(
-        child, child_schema, anti_right, memo, context, ok);
+  Exprs out;
+  out.reserve(children.size());
+  for (const Expr& ch : children) {
+    Expr f = FoldAntiColsToNull(ch, csc, info, memo, ctx, ok);
     if (!*ok) {
-      return expr;
+      return e;
     }
-    if (folded.get() != child.get()) {
-      changed = true;
-    }
-    folded_children.push_back(std::move(folded));
+    changed = changed || f.get() != ch.get();
+    out.push_back(std::move(f));
   }
-  return changed ? WithExpressionChildren(expr, std::move(folded_children))
-                 : expr;
+  return changed ? WithExpressionChildren(e, std::move(out)) : e;
+}
+
+bool TryFoldAntiTargets(const Memo& memo, const LE& le, const Schema& csc,
+                        const RC& ctx, bool req_anti, Exprs* keys,
+                        NEs* targets) {
+  AntiJoinRightInfo info;
+  std::unordered_set<GroupId> vis;
+  if (!le.children.empty()) {
+    CollectAntiRelations(memo, le.children[0], &info, &vis);
+  }
+  if (info.relations.empty()) {
+    return !req_anti;
+  }
+  bool ok = true;
+  if (keys && !rg::all_of(*keys, [&](Expr& k) {
+        k = FoldAntiColsToNull(k, csc, info, memo, ctx, &ok);
+        return ok;
+      })) {
+    return false;
+  }
+  for (NE& t : *targets) {
+    if (t.name.empty() && IsCol(t.expression)) {
+      const CN& col = AsCol(t.expression);
+      if (csc.Offset(col) < 0 &&
+          (req_anti || info.relations.contains(col.schema))) {
+        t.name = col.ToString();
+      }
+    }
+    t.expression = FoldAntiColsToNull(t.expression, csc, info, memo, ctx, &ok);
+    if (!ok) {
+      return false;
+    }
+  }
+  return true;
+}
+
+Plan TryNarrowScanForProjection(const Plan& root, const NEs& targets) {
+  std::vector<const ProjectionPlan*> projs;
+  std::vector<const SelectionPlan*> filters;
+  const FullScanPlan* scan = nullptr;
+  for (Plan cur = root; cur != nullptr;) {
+    if (const auto* p = dynamic_cast<const ProjectionPlan*>(cur.get())) {
+      projs.push_back(p);
+      cur = p->GetSource();
+    } else if (const auto* s = dynamic_cast<const SelectionPlan*>(cur.get())) {
+      filters.push_back(s);
+      cur = s->Src();
+    } else {
+      scan = dynamic_cast<const FullScanPlan*>(cur.get());
+      break;
+    }
+  }
+  if (!scan || !scan->CanNarrowForProjection() || !ScanProjectionEnabled()) {
+    return root;
+  }
+  const Schema& sc = scan->GetSchema();
+  std::set<slot_t> needed;
+  for (const auto* p : projs) {
+    for (const auto& n : p->Columns()) {
+      AddTouchedSlots(n.expression, sc, &needed);
+    }
+  }
+  for (const auto* f : filters) {
+    AddTouchedSlots(f->Predicate(), sc, &needed);
+  }
+  for (const auto& t : targets) {
+    AddTouchedSlots(t.expression, sc, &needed);
+  }
+  for (const auto& pk : scan->PeekCompares()) {
+    if (pk.column < sc.ColumnCount()) {
+      needed.insert(pk.column);
+    }
+  }
+  if (needed.empty() || needed.size() >= sc.ColumnCount()) {
+    return root;
+  }
+  Plan p = make_shared<FullScanPlan>(
+      *scan, std::vector<slot_t>(needed.begin(), needed.end()));
+  for (const auto* f : std::ranges::reverse_view(filters)) {
+    p = WrapSel(std::move(p), f->Predicate());
+  }
+  for (const auto* pr : std::ranges::reverse_view(projs)) {
+    p = make_shared<ProjectionPlan>(std::move(p), pr->Columns());
+  }
+  return p;
+}
+
+Plan MaybeCountStarHeapScan(Plan in, const NEs& aggs, const RC& ctx) {
+  if (!rg::all_of(aggs, [](const NE& it) {
+        if (!it.expression || it.expression->Type() != TT::kAggregateExp) {
+          return false;
+        }
+        const auto& a = it.expression->AsAggregateExpression();
+        return a.GetType() == AggregationType::kCount && !a.Distinct() &&
+               !a.HasWhereFilter() && !a.NeedsGroupContext() &&
+               (!a.Child() ||
+                (IsCol(a.Child()) && AsCol(a.Child()).name == "*"));
+      })) {
+    return in;
+  }
+  const auto* pr = dynamic_cast<const ProjectionPlan*>(in.get());
+  const bool unwrap =
+      pr && rg::all_of(pr->Columns(), [&](const NE& it) {
+        return ColOff(it.expression, pr->GetSource()->GetSchema()) >= 0;
+      });
+  const Plan sp = unwrap ? pr->GetSource() : in;
+  const auto* cov = dynamic_cast<const IndexOnlyScanPlan*>(sp.get());
+  if (!cov || !cov->BeginKey().empty() || !cov->EndKey().empty() ||
+      !IsConstTrue(cov->ScanPredicate())) {
+    return in;
+  }
+  const std::string rel = FindTableRelation(ctx, cov->ScanSource());
+  const auto si = rel.empty() ? ctx.statistics.end() : ctx.statistics.find(rel);
+  if (si == ctx.statistics.end() || !si->second) {
+    return in;
+  }
+  const Table& tbl = *ctx.tables.at(rel);
+  const Schema& sc = tbl.GetSchema();
+  if (sc.ColumnCount() == 0 || si->second->Columns() < sc.ColumnCount()) {
+    return in;
+  }
+  const size_t n = sc.ColumnCount();
+  size_t i = 0;
+  while (i < n && sc.GetColumn(i).Type() != VT::kInt64) {
+    ++i;
+  }
+  return make_shared<FullScanPlan>(
+      FullScanPlan(tbl, *si->second),
+      std::vector<slot_t>{i < n ? ToSlot(i) : slot_t{0}});
+}
+
+struct RuleArgs {
+  GroupId g;
+  const Memo& m;
+  const LE& le;
+  const BPs& ch;
+  const PP& req;
+  const RC& ctx;
+};
+
+Alts ImplSelection(const RuleArgs& a) {
+  if (!a.le.predicate) {
+    return {};
+  }
+  const BP& ch = a.ch[0];
+  const Expr& pred = *a.le.predicate;
+  if (IsConstFalseOrNull(pred)) {
+    return One(make_shared<EmptyPlan>(ch.plan), 0, 0);
+  }
+  Plan ip = ch.plan;
+  while (const auto* ren = dynamic_cast<const RelationRenamePlan*>(ip.get())) {
+    ip = ren->GetSource();
+  }
+  if (const auto* sel = dynamic_cast<const SelectionPlan*>(ip.get());
+      sel && !ContainsVolatileCall(pred) &&
+      !ContainsVolatileCall(sel->Predicate()) &&
+      SameFilterIgnoringQualifier(sel->Predicate(), pred, ip->GetSchema(),
+                                  ch.plan->GetSchema())) {
+    return One(ch.plan, 0, ch.estimated_rows);
+  }
+  Plan s = WrapSel(ch.plan, pred);
+  const double out = ToD(s->EmitRowCount());
+  return One(std::move(s), ch.estimated_rows, out);
+}
+Alts ImplProjection(const RuleArgs& a) {
+  const BP& ch = a.ch[0];
+  const Schema& csc = ch.plan->GetSchema();
+  bool fold = false;
+  for (const auto& t : a.le.target_list) {
+    if (!t.expression) {
+      return {};
+    }
+    fold = fold || HasUnresolvedCol(t.expression, csc, false);
+  }
+  NEs targets = a.le.target_list;
+  if (fold &&
+      !TryFoldAntiTargets(a.m, a.le, csc, a.ctx, true, nullptr, &targets)) {
+    return {};
+  }
+  Plan in = TryNarrowScanForProjection(ch.plan, targets);
+  return One(RemoveIdentityProjection(std::move(in), targets),
+             ch.estimated_rows, ch.estimated_rows);
+}
+Alts ImplAggregation(const RuleArgs& a) {
+  if (a.req.require_row_position) {
+    return {};
+  }
+  const BP& ch = a.ch[0];
+  const Schema& csc = ch.plan->GetSchema();
+  Exprs gkeys =
+      a.le.grouping_sets.empty() ? a.le.partition_by : a.le.grouping_sets;
+  NEs targets = a.le.target_list;
+  const auto unres = [&](const Expr& e) {
+    return HasUnresolvedCol(e, csc, true);
+  };
+  const bool fold =
+      rg::any_of(gkeys, unres) ||
+      rg::any_of(targets, [&](const NE& t) { return unres(t.expression); });
+  if (fold &&
+      !TryFoldAntiTargets(a.m, a.le, csc, a.ctx, false, &gkeys, &targets)) {
+    return {};
+  }
+  const double rows = ch.estimated_rows;
+  if (!rg::any_of(targets, [](const NE& t) { return HasAgg(t.expression); })) {
+    if (gkeys.empty() || a.le.predicate ||
+        rg::any_of(gkeys, [](const Expr& k) { return !k; }) ||
+        rg::any_of(targets, [](const NE& t) { return !t.expression; })) {
+      return {};
+    }
+    StrSet tset;
+    for (const NE& t : targets) {
+      tset.insert(t.expression->ToString());
+    }
+    if (ExprTextSet(gkeys) != tset) {
+      return {};
+    }
+    return One(
+        make_shared<DistinctPlan>(RemoveIdentityProjection(ch.plan, targets)),
+        rows * 2.0, EstimateDistinctRows(ch.plan, gkeys));
+  }
+  const double orows =
+      gkeys.empty() ? 1.0 : EstimateDistinctRows(ch.plan, gkeys);
+  AggregatePayload pl;
+  for (size_t i = 0; i < gkeys.size(); ++i) {
+    const Expr& k = gkeys[i];
+    pl.group_keys.emplace_back(
+        IsCol(k) ? AsCol(k).name : "group_key_" + std::to_string(i), k);
+  }
+  pl.aggregates = targets;
+  pl.having = (a.le.predicate && *a.le.predicate) ? *a.le.predicate : nullptr;
+  pl.estimated_groups = orows;
+  pl.memory = MakeAggMem(csc, a.ctx);
+  double carg = 0.0;
+  for (const auto& t : targets) {
+    if (t.expression && t.expression->Type() == TT::kAggregateExp) {
+      const auto& ag = t.expression->AsAggregateExpression();
+      carg += (ag.GetType() == AggregationType::kCount && ag.Child())
+                  ? rows * 0.1
+                  : 0.0;
+    }
+  }
+  Plan in = (gkeys.empty() && rows >= kParallelScanMinRows &&
+             a.req.access_method == c::AccessMethod::kAny)
+                ? MaybeCountStarHeapScan(ch.plan, pl.aggregates, a.ctx)
+                : ch.plan;
+  const double hcost =
+      rows + SpillCost(c::OperatorCostKind::kHashJoin, orows, pl.memory);
+  const double scost = SortCmpCost(rows) + rows +
+                       SpillCost(c::OperatorCostKind::kSort, rows, pl.memory);
+  Alts alts{
+      MkAlt(make_shared<HashAggregatePlan>(in, pl), hcost + carg, orows),
+      MkAlt(make_shared<SortAggregatePlan>(in, pl), scost + carg, orows),
+  };
+  if (gkeys.empty() || ChildDeliversGroupKeyOrder(ch, gkeys)) {
+    alts.push_back(MkAlt(make_shared<StreamAggregatePlan>(in, pl),
+                         (rows * 0.8) + carg, orows));
+  }
+  return alts;
+}
+Alts ImplTopN(const RuleArgs& a) {
+  const auto prep = a.le.limit_count != 0 ? PrepareSortShape(a.le, a.req, a.ch)
+                                          : std::nullopt;
+  if (!prep) {
+    return {};
+  }
+  const double out =
+      LimitOutputRows(prep->rows, a.le.limit_count, a.le.limit_offset);
+  const auto mk_lim = [&](Plan p, double cost) {
+    return One(
+        make_shared<LimitPlan>(std::move(p), a.le.limit_count,
+                               a.le.limit_offset, a.le.prior_limit_offset),
+        cost, out);
+  };
+  if (!a.le.with_ties && prep->elided) {
+    return mk_lim(prep->child, 0.0);
+  }
+  Plan sorted;
+  double groups = 1.0;
+  if (!a.le.with_ties && prep->keys.size() >= 2 &&
+      c::SatisfiesOrderingCollation(prep->child, a.req) &&
+      TryBuildIncrementalSort(prep->child, prep->keys, &sorted, &groups)) {
+    const double gr = std::max(1.0, prep->rows / groups);
+    const double read = std::min(
+        prep->rows, ToD(a.le.limit_count) + ToD(a.le.limit_offset) + gr);
+    return mk_lim(std::move(sorted), read * std::log2(std::max(2.0, gr)));
+  }
+  return MakeTopNAlt(prep->child, prep->keys, a.le, prep->rows);
+}
+Alts ImplSkipScanDistinct(const RuleArgs& a) {
+  const auto* proj = dynamic_cast<const ProjectionPlan*>(a.ch[0].plan.get());
+  const Plan sp = proj ? proj->GetSource() : a.ch[0].plan;
+  const auto* ios = dynamic_cast<const IndexOnlyScanPlan*>(sp.get());
+  if (a.req.require_row_position || !ios) {
+    return {};
+  }
+  const Index& idx = ios->GetIndex();
+  const Schema& sc = ios->GetSchema();
+  if (idx.RetainsDeletedEntries() || idx.sc_.HasCaseInsensitiveKey() ||
+      idx.sc_.key_.size() != 1 || !ios->BeginKey().empty() ||
+      !ios->EndKey().empty() || sc.ColumnCount() != 1 ||
+      (ios->ScanPredicate() && !IsConstTrue(ios->ScanPredicate())) ||
+      (proj && (proj->Columns().size() != 1 ||
+                ColOff(proj->Columns()[0].expression, sc) != 0))) {
+    return {};
+  }
+  const CN dcol = sc.GetColumn(0).Name();
+  const Table* tbl = ios->ScanSource();
+  const int off = tbl->GetSchema().Offset(dcol);
+  if (off < 0 || idx.sc_.key_.front() != ToSlot(off)) {
+    return {};
+  }
+  const std::string name = (proj && !proj->Columns()[0].name.empty())
+                               ? proj->Columns()[0].name
+                               : dcol.name;
+  NEs items{NE(name, ColumnValueExp(dcol))};
+  double rows = ios->GetStats().EstimateDistinctRows({0});
+  rows = (!std::isfinite(rows) || rows < 0.0) ? 0.0 : rows;
+  return One(make_shared<SkipScanDistinctPlan>(
+                 *tbl, idx, ios->GetStats(), ios->IsAscending(),
+                 std::move(items), proj ? proj->GetSchema() : sc),
+             rows, rows);
+}
+Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
+  if (a.ch.size() < 2) {
+    return {};
+  }
+  std::vector<SortKey> okeys;
+  Exprs oexprs;
+  Bools asc;
+  if (op == SetOperationKind::kUnionAll && !a.req.ordering.empty()) {
+    oexprs = ToColumnExprs(a.req.ordering);
+    asc.assign(a.req.ordering.size(), true);
+    if (a.req.sort_ascending.size() == asc.size()) {
+      asc = a.req.sort_ascending;
+    } else if (const auto* q = a.ctx.query;
+               q && q->order_ascending_.size() == asc.size() &&
+               q->order_expressions_.size() == oexprs.size() &&
+               rg::all_of(std::views::iota(size_t{0}, oexprs.size()),
+                          [&](size_t i) {
+                            return q->order_expressions_[i] &&
+                                   q->order_expressions_[i]->ToString() ==
+                                       oexprs[i]->ToString();
+                          })) {
+      asc = q->order_ascending_;
+    }
+    const Collation coll = CollationFromName(a.req.collation);
+    const auto& nf = a.req.sort_nulls_first;
+    for (size_t i = 0; i < oexprs.size(); ++i) {
+      okeys.push_back(
+          {oexprs[i], asc[i], i < nf.size() ? nf[i] : std::nullopt, coll});
+    }
+  }
+  std::vector<Plan> plans;
+  double in_rows = 0, min_rows = a.ch.front().estimated_rows;
+  for (const BP& ch : a.ch) {
+    Plan p = ch.plan;
+    if (!oexprs.empty() &&
+        (!c::SatisfiesOrderingCollation(p, a.req) ||
+         !p->IsOrderedBy(oexprs, asc, a.req.sort_nulls_first))) {
+      p = MakeSortPlan(std::move(p), okeys, ch.estimated_rows);
+    }
+    plans.push_back(std::move(p));
+    in_rows += ch.estimated_rows;
+    min_rows = std::min(min_rows, ch.estimated_rows);
+  }
+  using SO = SetOperationKind;
+  const bool is_u = op == SO::kUnionAll || op == SO::kUnion;
+  const bool is_i = op == SO::kIntersect || op == SO::kIntersectAll;
+  const double out =
+      is_u ? in_rows : (is_i ? min_rows : a.ch.front().estimated_rows);
+  return One(
+      make_shared<SetOperationPlan>(std::move(plans), op, std::move(okeys)),
+      in_rows, out);
+}
+Alts ImplLimit(const RuleArgs& a) {
+  const BP& ch = a.ch[0];
+  const LE& le = a.le;
+  const auto sort = std::dynamic_pointer_cast<SortPlan>(ch.plan);
+  if (le.limit_count != 0 && sort) {
+    return MakeTopNAlt(sort->Child(), sort->Keys(), le, ch.estimated_rows,
+                       ch.children_cost);
+  }
+  if (le.with_ties && le.limit_count != 0) {
+    return {};
+  }
+  if (const auto* q = a.ctx.query;
+      q && !q->order_expressions_.empty() && !sort) {
+    PP exp;
+    exp.collation = std::string(CollationName(
+        CollationOfOrdering(q->order_expressions_, ch.plan->GetSchema())));
+    if (!c::SatisfiesOrderingCollation(ch.plan, exp) ||
+        !ch.plan->IsOrderedBy(q->order_expressions_, q->order_ascending_,
+                              q->order_nulls_first_)) {
+      return One(ch.plan, 0, ch.estimated_rows);
+    }
+  }
+  return One(
+      make_shared<LimitPlan>(ch.plan, le.limit_count, le.limit_offset,
+                             le.prior_limit_offset),
+      LimitReadRows(ch.estimated_rows, le.limit_count, le.limit_offset),
+      LimitOutputRows(ch.estimated_rows, le.limit_count, le.limit_offset));
+}
+
+Alts ImplValues(const RuleArgs& a) {
+  if (!a.ch.empty()) {
+    return {};
+  }
+  const LE& le = a.le;
+  const double n = ToD(le.ValuesRows().size());
+  Plan p = le.shared_values
+               ? make_shared<ValuesPlan>(le.output_schema, le.shared_values)
+               : make_shared<ValuesPlan>(le.output_schema, le.values);
+  return One(std::move(p), n, n);
+}
+Alts ImplApply(const RuleArgs& a) {
+  if (a.ch.size() != 1 && a.ch.size() != 2) {
+    return {};
+  }
+  const LE& le = a.le;
+  const auto k = static_cast<JK>(le.join_type);
+  Expr pred = le.predicate.value_or(nullptr);
+  Plan p = a.ch.size() == 1
+               ? make_shared<ApplyPlan>(a.ch[0].plan, le.relational_statement,
+                                        le.table, std::move(pred), k,
+                                        le.output_schema)
+               : make_shared<ApplyPlan>(a.ch[0].plan, a.ch[1].plan,
+                                        le.relational_statement, le.table,
+                                        std::move(pred), k, le.output_schema);
+  const double r = a.ch[0].estimated_rows;
+  return One(std::move(p), r * 2.0,
+             r * ToD(ApplyPlan::RowsPerOuterRowEstimate(k)));
+}
+Alts ImplRecCte(const RuleArgs& a) {
+  if (a.ch.size() > 2) {
+    return {};
+  }
+  const LE& le = a.le;
+  auto ds = le.depth_spec;
+  if (!ds && le.depth_limit > 0) {
+    ds = RecursiveDepthSpec{"depth", 0, static_cast<int64_t>(le.depth_limit)};
+  }
+  Plan p = a.ch.size() == 2
+               ? make_shared<RecursiveCtePlan>(
+                     a.ch[0].plan, a.ch[1].plan, le.cte_name,
+                     le.relational_statement, std::move(ds), le.output_schema)
+               : make_shared<RecursiveCtePlan>(
+                     a.ch.empty() ? nullptr : a.ch[0].plan, le.cte_name,
+                     le.relational_statement, std::move(ds), le.output_schema);
+  const double r = a.ch.empty() ? 10.0 : a.ch[0].estimated_rows * 10.0;
+  return One(std::move(p), a.ch.empty() ? 10.0 : a.ch[0].estimated_rows * 2.0,
+             r);
+}
+Alts ImplWindow(const RuleArgs& a) {
+  if (a.req.require_row_position || a.le.target_list.empty() ||
+      rg::any_of(a.le.target_list, [](const NE& it) {
+        return !it.expression ||
+               it.expression->Type() != TT::kWindowFunctionExp;
+      })) {
+    return {};
+  }
+  const double rows = a.ch[0].estimated_rows;
+  const auto pol = WindowPolicyForRows(
+      rows,
+      c::EffectiveOperatorMemoryBudgetBytes(a.ctx,
+                                            kWindowDefaultMemoryBudgetBytes),
+      c::EffectiveEstimatedRowBytes(a.ctx, a.ch[0].plan->GetSchema(),
+                                    kWindowEstimatedRowBytes));
+  return One(
+      make_shared<WindowPlan>(a.ch[0].plan, a.le.target_list, pol),
+      SortCmpCost(rows) + SpillCost(c::OperatorCostKind::kSort, rows, pol),
+      rows);
+}
+Alts ImplDistinct(const RuleArgs& a) {
+  const Schema& sc = a.ch[0].plan->GetSchema();
+  Exprs cols;
+  for (const auto& it : a.le.target_list) {
+    cols.push_back(it.expression);
+  }
+  if (cols.empty()) {
+    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+      cols.push_back(ColumnValueExp(sc.GetColumn(i).Name()));
+    }
+  }
+  const double out = EstimateDistinctRows(a.ch[0].plan, cols);
+  return One(make_shared<DistinctPlan>(a.ch[0].plan),
+             a.ch[0].estimated_rows + SpillCost(c::OperatorCostKind::kHashJoin,
+                                                out, MakeAggMem(sc, a.ctx)),
+             out);
+}
+Alts ImplSortDistinct(const RuleArgs& a) {
+  const Schema& sc = a.ch[0].plan->GetSchema();
+  Exprs ord;
+  std::vector<SortKey> keys;
+  for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+    Expr e = ColumnValueExp(sc.GetColumn(i).Name());
+    keys.push_back({e, true, std::nullopt, CollationOfExpression(e, sc)});
+    ord.push_back(std::move(e));
+  }
+  Plan in = a.ch[0].plan;
+  const double rows = a.ch[0].estimated_rows;
+  double cost = rows * 0.8;
+  if (in->OrderCollation() != CollationOfOrdering(ord, sc) ||
+      !in->IsOrderedBy(ord, Bools(ord.size(), true))) {
+    const auto m = MakeSortMem(sc, a.ctx);
+    cost += SortSpillCost(rows, m);
+    in = MakeSortPlan(std::move(in), std::move(keys), rows, m);
+  }
+  return One(make_shared<SortDistinctPlan>(std::move(in)), cost,
+             EstimateDistinctRows(a.ch[0].plan, ord));
 }
 
 }  // namespace
 
 const cascades::ImplementationRuleSet& DefaultImplementationRules() {
-  using cascades::dsl::Any;
-  using cascades::dsl::Join;
-  using cascades::dsl::OuterJoin;
-  using cascades::dsl::Scan;
-  using cascades::dsl::Selection;
-  namespace c = cascades;
+  namespace d = c::dsl;
+  using RA = RuleArgs;
+  using Pat = c::Pattern;
+  using SS = SortStrategy;
   static const c::ImplementationRuleSet rules = [] {
     c::ImplementationRuleSet built;
-    built.Add(c::ImplementationRule(
-        "relational_ir", c::Pattern::Op(c::LogicalOperator::kRelational, {}),
-        [](c::GroupId, const c::Memo&, const c::Bindings&,
-           const c::LogicalExpression& logical, const std::vector<BestPlan>&,
-           const PhysicalProperties&, const c::RuleContext&) {
-          if (!logical.relational_statement) {
-            return std::vector<PlanAlternative>{};
-          }
-          Plan plan = std::make_shared<RelationalPlan>(
-              logical.relational_statement, logical.output_schema);
-          // Opaque undecomposed relational IR leaf: avoid poisoning parent
-          // join/sort/aggregate costing with a 1-row / 1-cost placeholder.
-          constexpr double kOpaqueRelationalEstimatedRows = 1000.0;
-          constexpr double kOpaqueRelationalLocalCost = 10000.0;
-          return std::vector<PlanAlternative>{PlanAlternative{
-              .plan = std::move(plan),
-              .local_cost = kOpaqueRelationalLocalCost,
-              .estimated_rows = kOpaqueRelationalEstimatedRows}};
-        },
-        c::LogicalOperator::kRelational));
-    built.Add(c::ImplementationRule(
-        "dummy_scan", c::dsl::DummyScan(),
-        [](c::GroupId, const c::Memo&, const c::Bindings&,
-           const c::LogicalExpression&, const std::vector<BestPlan>& children,
-           const PhysicalProperties&, const c::RuleContext&) {
-          if (!children.empty()) {
-            return std::vector<PlanAlternative>{};
-          }
-          Plan plan = std::make_shared<DummyScanPlan>();
-          return std::vector<PlanAlternative>{PlanAlternative{
-              .plan = std::move(plan), .local_cost = 0, .estimated_rows = 1}};
-        },
-        c::LogicalOperator::kDummyScan));
-    built.Add(c::ImplementationRule(
-        "values", c::dsl::Values(),
-        [](c::GroupId, const c::Memo&, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<BestPlan>& children, const PhysicalProperties&,
-           const c::RuleContext&) {
-          if (!children.empty()) {
-            return std::vector<PlanAlternative>{};
-          }
-          Plan plan = std::make_shared<ValuesPlan>(logical.output_schema,
-                                                   logical.values);
-          return std::vector<PlanAlternative>{PlanAlternative{
-              .plan = std::move(plan),
-              .local_cost = static_cast<double>(logical.values.size()),
-              .estimated_rows = static_cast<double>(logical.values.size())}};
-        },
-        c::LogicalOperator::kValues));
-    built.Add(c::ImplementationRule(
-        "unnest", c::dsl::Unnest(),
-        [](c::GroupId, const c::Memo&, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<BestPlan>& children, const PhysicalProperties&,
-           const c::RuleContext&) {
-          if (children.size() != 1) {
-            return std::vector<PlanAlternative>{};
-          }
-          Expression unnest_expr =
-              logical.predicate ? *logical.predicate : nullptr;
-          Plan plan = std::make_shared<UnnestPlan>(
-              children[0].plan, std::move(unnest_expr), logical.unnest_alias,
-              logical.offset_alias, logical.output_schema);
-          const double rows = children[0].estimated_rows * 10.0;
-          return std::vector<PlanAlternative>{
-              PlanAlternative{.plan = std::move(plan),
-                              .local_cost = rows,
-                              .estimated_rows = rows}};
-        },
-        c::LogicalOperator::kUnnest));
-    built.Add(c::ImplementationRule(
-        "apply", c::Pattern::Op(c::LogicalOperator::kApply, {}),
-        [](c::GroupId, const c::Memo&, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<BestPlan>& children, const PhysicalProperties&,
-           const c::RuleContext&) {
-          if (children.empty()) {
-            return std::vector<PlanAlternative>{};
-          }
-          auto kind = static_cast<JoinKind>(logical.join_type);
-          Expression predicate =
-              logical.predicate ? *logical.predicate : nullptr;
-          Plan plan;
-          if (children.size() == 1) {
-            plan = std::make_shared<ApplyPlan>(
-                children[0].plan, logical.relational_statement, logical.table,
-                std::move(predicate), kind, logical.output_schema);
-          } else if (children.size() == 2) {
-            plan = std::make_shared<ApplyPlan>(
-                children[0].plan, children[1].plan,
-                logical.relational_statement, logical.table,
-                std::move(predicate), kind, logical.output_schema);
-          } else {
-            return std::vector<PlanAlternative>{};
-          }
-          const double rows =
-              children[0].estimated_rows *
-              static_cast<double>(ApplyPlan::RowsPerOuterRowEstimate(kind));
-          return std::vector<PlanAlternative>{
-              PlanAlternative{.plan = std::move(plan),
-                              .local_cost = children[0].estimated_rows * 2.0,
-                              .estimated_rows = rows}};
-        },
-        c::LogicalOperator::kApply));
-    built.Add(c::ImplementationRule(
-        "recursive_cte", c::Pattern::Op(c::LogicalOperator::kRecursiveCte, {}),
-        [](c::GroupId, const c::Memo&, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<BestPlan>& children, const PhysicalProperties&,
-           const c::RuleContext&) {
-          Plan plan;
-          std::optional<RecursiveDepthSpec> depth_spec;
-          if (logical.depth_spec.has_value()) {
-            depth_spec = logical.depth_spec;
-          } else if (logical.depth_limit > 0) {
-            depth_spec = RecursiveDepthSpec{
-                .column = "depth",
-                .lower = 0,
-                .upper = static_cast<int64_t>(logical.depth_limit),
-            };
-          }
-          if (children.empty()) {
-            plan = std::make_shared<RecursiveCtePlan>(
-                nullptr, logical.cte_name, logical.relational_statement,
-                std::move(depth_spec), logical.output_schema);
-          } else if (children.size() == 1) {
-            plan = std::make_shared<RecursiveCtePlan>(
-                children[0].plan, logical.cte_name,
-                logical.relational_statement, std::move(depth_spec),
-                logical.output_schema);
-          } else if (children.size() == 2) {
-            plan = std::make_shared<RecursiveCtePlan>(
-                children[0].plan, children[1].plan, logical.cte_name,
-                logical.relational_statement, std::move(depth_spec),
-                logical.output_schema);
-          } else {
-            return std::vector<PlanAlternative>{};
-          }
-          const double rows =
-              children.empty() ? 10.0 : children[0].estimated_rows * 10.0;
-          return std::vector<PlanAlternative>{PlanAlternative{
-              .plan = std::move(plan),
-              .local_cost =
-                  children.empty() ? 10.0 : children[0].estimated_rows * 2.0,
-              .estimated_rows = rows}};
-        },
-        c::LogicalOperator::kRecursiveCte));
-    built.Add(c::ImplementationRule(
-        "index_scan", Scan(),
-        [](c::GroupId group, const c::Memo& memo, const c::Bindings&,
-           const c::LogicalExpression& logical, const std::vector<BestPlan>&,
-           const PhysicalProperties& required, const c::RuleContext& context) {
-          return ScanAlternatives(memo, group, logical, required, context, true,
-                                  false);
-        },
-        c::LogicalOperator::kScan));
-    built.Add(c::ImplementationRule(
-        "full_scan", Scan(),
-        [](c::GroupId group, const c::Memo& memo, const c::Bindings&,
-           const c::LogicalExpression& logical, const std::vector<BestPlan>&,
-           const PhysicalProperties& required, const c::RuleContext& context) {
-          return ScanAlternatives(memo, group, logical, required, context,
-                                  false, true);
-        },
-        c::LogicalOperator::kScan));
-    built.Add(c::ImplementationRule(
-        "selection", Selection(),
-        [](c::GroupId, const c::Memo&, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<BestPlan>& children, const PhysicalProperties&,
-           const c::RuleContext&) {
-          if (children.size() != 1 || !logical.predicate) {
-            return std::vector<PlanAlternative>{};
-          }
-          auto is_constant_false_or_null = [](const Expression& expr) {
-            if (!expr) {
-              return false;
-            }
-            if (expr->Type() == TypeTag::kConstantValue) {
-              const Value value = expr->AsConstantValue().GetValue();
-              return value.IsNull() || !value.Truthy();
-            }
-            if (expr->Type() == TypeTag::kCastExp) {
-              const Expression& inner = expr->AsCastExpression().Child();
-              if (inner && inner->Type() == TypeTag::kConstantValue &&
-                  inner->AsConstantValue().GetValue().IsNull()) {
-                return true;
-              }
-            }
-            return false;
-          };
-          if (is_constant_false_or_null(*logical.predicate)) {
-            Plan empty = std::make_shared<EmptyPlan>(children[0].plan);
-            return std::vector<PlanAlternative>{
-                PlanAlternative{.plan = std::move(empty),
-                                .local_cost = 0,
-                                .estimated_rows = 0}};
-          }
-          // Calc merge: a scan implementation already wraps the group filter in
-          // a SelectionPlan ("The group filter carries the single-relation
-          // conjuncts ... it must be applied in full"), and the selection node
-          // that produced it can still be the logical parent.  Stacking a
-          // second SelectionPlan with the same predicate evaluates the filter
-          // twice per row and copies every surviving row across an extra batch
-          // boundary, so keep the inner node (its statistics already fold the
-          // predicate) and treat the outer selection as the identity.  The
-          // comparison ignores relation qualifiers: the pushed filter speaks
-          // physical table names, the logical one keeps the query's alias.
-          // A relation-rename wrapper (`Rename: t AS x`) only relabels the
-          // schema: the rows the filter keeps are identical, so look through it
-          // before deciding the filter is already applied.  The wrapper stays
-          // in place (the consumer still resolves `x.*` against it).
-          Plan already_filtered = children[0].plan;
-          while (const auto* rename = dynamic_cast<const RelationRenamePlan*>(
-                     already_filtered.get())) {
-            already_filtered = rename->GetSource();
-          }
-          if (const auto* inner =
-                  dynamic_cast<const SelectionPlan*>(already_filtered.get());
-              inner != nullptr && !ContainsVolatileCall(*logical.predicate) &&
-              !ContainsVolatileCall(inner->Predicate()) &&
-              SameFilterIgnoringQualifier(inner->Predicate(),
-                                          *logical.predicate,
-                                          already_filtered->GetSchema(),
-                                          children[0].plan->GetSchema())) {
-            Plan merged = children[0].plan;
-            return std::vector<PlanAlternative>{
-                PlanAlternative{.plan = std::move(merged),
-                                .local_cost = 0,
-                                .estimated_rows = children[0].estimated_rows}};
-          }
-          Plan selection = std::make_shared<SelectionPlan>(
-              children[0].plan, *logical.predicate,
-              children[0].plan->GetStats());
-          const double input = children[0].estimated_rows;
-          const auto emitted = static_cast<double>(selection->EmitRowCount());
-          return std::vector<PlanAlternative>{
-              PlanAlternative{.plan = std::move(selection),
-                              .local_cost = input,
-                              .estimated_rows = emitted}};
-        },
-        c::LogicalOperator::kSelection));
-    built.Add(c::ImplementationRule(
-        "sample", cascades::dsl::Sample(),
-        [](c::GroupId, const c::Memo&, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<BestPlan>& children, const PhysicalProperties&,
-           const c::RuleContext&) {
-          if (children.size() != 1 || !logical.sample_size) {
-            return std::vector<PlanAlternative>{};
-          }
-          TableSampleSpec spec;
-          spec.method = logical.sample_method;
-          spec.unit = logical.sample_unit;
-          spec.size = logical.sample_size;
-          spec.repeatable_seed = logical.sample_seed;
-          spec.partition_by = logical.partition_by;
-          spec.with_weight = logical.sample_with_weight;
-          spec.weight_alias = logical.sample_weight_alias;
-          Plan sample =
-              std::make_shared<SamplePlan>(children[0].plan, std::move(spec));
-          const auto rows = static_cast<double>(sample->EmitRowCount());
-          return std::vector<PlanAlternative>{
-              PlanAlternative{.plan = std::move(sample),
-                              .local_cost = children[0].estimated_rows,
-                              .estimated_rows = rows}};
-        },
-        c::LogicalOperator::kSample));
-    built.Add(c::ImplementationRule(
-        "projection", cascades::dsl::Projection(),
-        [](c::GroupId, const c::Memo& memo, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<BestPlan>& children, const PhysicalProperties&,
-           const c::RuleContext& context) {
-          if (children.size() != 1) {
-            return std::vector<PlanAlternative>{};
-          }
-          const Schema& child_schema = children[0].plan->GetSchema();
-          bool needs_anti_null_fold = false;
-          for (const auto& target : logical.target_list) {
-            if (!target.expression) {
-              return std::vector<PlanAlternative>{};
-            }
-            for (const auto& column : target.expression->TouchedColumns()) {
-              if (child_schema.Offset(column) < 0) {
-                needs_anti_null_fold = true;
-              }
-            }
-          }
-          std::vector<NamedExpression> effective_targets = logical.target_list;
-          if (needs_anti_null_fold) {
-            AntiJoinRightInfo anti_right;
-            std::unordered_set<c::GroupId> visited;
-            if (!logical.children.empty()) {
-              CollectAntiJoinRightRelations(memo, logical.children[0],
-                                            &anti_right, &visited);
-            }
-            if (anti_right.relations.empty()) {
-              return std::vector<PlanAlternative>{};
-            }
-            bool ok = true;
-            for (auto& target : effective_targets) {
-              if (target.name.empty() &&
-                  target.expression->Type() == TypeTag::kColumnValue) {
-                const ColumnName& col =
-                    target.expression->AsColumnValue().GetColumnName();
-                if (child_schema.Offset(col) < 0) {
-                  target.name = col.ToString();
-                }
-              }
-              target.expression =
-                  FoldAntiJoinColumnsToNull(target.expression, child_schema,
-                                            anti_right, memo, context, &ok);
-              if (!ok) {
-                return std::vector<PlanAlternative>{};
-              }
-            }
-          }
-          // Scan projection: when the child chain is a stack of row-shaping
-          // wrappers (projections, filters) over a plain full scan, narrow
-          // the scan to the columns the chain actually reads. Full-row decode
-          // is the scan's dominant cost on wide tables and the relational
-          // route has always decoded only the required columns; this carries
-          // the same win into Cascades plans. Gates: no DML source
-          // (head-image reads need every column), no peek compares or
-          // max-rows (other scan shapes), no clustered-order claim (the
-          // claiming column may not be emitted), and the scan must not
-          // already be narrowed. The wrapper stack is rebuilt over the
-          // narrowed scan because each wrapper caches its child-schema
-          // derived output.
-          Plan scan_input = children[0].plan;
-          {
-            std::vector<const ProjectionPlan*> projections;
-            std::vector<const SelectionPlan*> filters;
-            // A short wrapper stack is the common case; reserve enough that
-            // walking it does not grow either vector one level at a time.
-            projections.reserve(4);
-            filters.reserve(4);
-            const FullScanPlan* scan = nullptr;
-            std::set<slot_t> needed;
-            const Schema* scan_schema = nullptr;
-            const auto collect = [&](const Expression& expression) {
-              if (!expression || scan_schema == nullptr) {
-                return;
-              }
-              for (const ColumnName& column : expression->TouchedColumns()) {
-                const int offset = scan_schema->Offset(column);
-                if (offset >= 0) {
-                  needed.insert(static_cast<slot_t>(offset));
-                }
-              }
-            };
-            Plan holder = children[0].plan;
-            while (holder != nullptr) {
-              if (const auto* projection =
-                      dynamic_cast<const ProjectionPlan*>(holder.get())) {
-                for (const auto& named : projection->Columns()) {
-                  collect(named.expression);
-                }
-                projections.push_back(projection);
-                holder = projection->GetSource();
-              } else if (const auto* selection =
-                             dynamic_cast<const SelectionPlan*>(holder.get())) {
-                collect(selection->Predicate());
-                filters.push_back(selection);
-                holder = selection->Src();
-              } else {
-                scan = dynamic_cast<const FullScanPlan*>(holder.get());
-                break;
-              }
-            }
-            if (scan != nullptr && scan->CanNarrow() &&
-                ScanProjectionEnabled()) {
-              scan_schema = &scan->GetSchema();
-              needed.clear();
-              for (const auto* projection : projections) {
-                for (const auto& named : projection->Columns()) {
-                  collect(named.expression);
-                }
-              }
-              for (const auto* selection : filters) {
-                collect(selection->Predicate());
-              }
-              for (const auto& target : effective_targets) {
-                collect(target.expression);
-              }
-              if (!needed.empty() &&
-                  needed.size() < scan->GetSchema().ColumnCount()) {
-                Plan rebuilt = std::make_shared<FullScanPlan>(
-                    *scan, std::vector<slot_t>(needed.begin(), needed.end()));
-                // Rebuild the wrapper stack bottom-up over the narrowed scan.
-                for (const auto& filter : std::ranges::reverse_view(filters)) {
-                  rebuilt = std::make_shared<SelectionPlan>(
-                      rebuilt, filter->Predicate(), rebuilt->GetStats());
-                }
-                for (const auto& projection :
-                     std::ranges::reverse_view(projections)) {
-                  rebuilt = std::make_shared<ProjectionPlan>(
-                      rebuilt, projection->Columns());
-                }
-                scan_input = std::move(rebuilt);
-              }
-            }
-          }
-          Plan projection =
-              RemoveIdentityProjection(scan_input, effective_targets);
-          return std::vector<PlanAlternative>{
-              PlanAlternative{.plan = std::move(projection),
-                              .local_cost = children[0].estimated_rows,
-                              .estimated_rows = children[0].estimated_rows}};
-        },
-        c::LogicalOperator::kProjection));
-    built.Add(c::ImplementationRule(
-        "aggregation", cascades::dsl::Aggregation(),
-        [](c::GroupId, const c::Memo& memo, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<BestPlan>& children,
-           const PhysicalProperties& required, const c::RuleContext& context) {
-          // Aggregated output carries no row positions.
-          if (children.size() != 1 || required.require_row_position) {
-            return std::vector<PlanAlternative>{};
-          }
-          const Schema& child_schema = children[0].plan->GetSchema();
-          std::vector<Expression> effective_grouping_keys =
-              logical.grouping_sets.empty() ? logical.partition_by
-                                            : logical.grouping_sets;
-          std::vector<NamedExpression> effective_targets = logical.target_list;
-          bool needs_anti_null_fold = false;
-          for (const Expression& key : effective_grouping_keys) {
-            if (!key) {
-              continue;
-            }
-            for (const ColumnName& col : key->TouchedColumns()) {
-              if (col.name != "*" && child_schema.Offset(col) < 0) {
-                needs_anti_null_fold = true;
-              }
-            }
-          }
-          for (const NamedExpression& target : effective_targets) {
-            if (!target.expression) {
-              continue;
-            }
-            for (const ColumnName& col : target.expression->TouchedColumns()) {
-              if (col.name != "*" && child_schema.Offset(col) < 0) {
-                needs_anti_null_fold = true;
-              }
-            }
-          }
-          if (needs_anti_null_fold) {
-            AntiJoinRightInfo anti_right;
-            std::unordered_set<c::GroupId> visited;
-            if (!logical.children.empty()) {
-              CollectAntiJoinRightRelations(memo, logical.children[0],
-                                            &anti_right, &visited);
-            }
-            if (!anti_right.relations.empty()) {
-              bool ok = true;
-              for (Expression& key : effective_grouping_keys) {
-                key = FoldAntiJoinColumnsToNull(key, child_schema, anti_right,
-                                                memo, context, &ok);
-                if (!ok) {
-                  return std::vector<PlanAlternative>{};
-                }
-              }
-              for (NamedExpression& target : effective_targets) {
-                if (target.name.empty() && target.expression &&
-                    target.expression->Type() == TypeTag::kColumnValue) {
-                  const ColumnName& col =
-                      target.expression->AsColumnValue().GetColumnName();
-                  if (child_schema.Offset(col) < 0 &&
-                      anti_right.relations.contains(col.schema)) {
-                    target.name = col.ToString();
-                  }
-                }
-                target.expression =
-                    FoldAntiJoinColumnsToNull(target.expression, child_schema,
-                                              anti_right, memo, context, &ok);
-                if (!ok) {
-                  return std::vector<PlanAlternative>{};
-                }
-              }
-            }
-          }
-          const double rows = children[0].estimated_rows;
-          const std::vector<Expression>& grouping_keys =
-              effective_grouping_keys;
-          const bool has_aggregate =
-              std::ranges::any_of(effective_targets, [](const auto& item) {
-                return ContainsAggregateExpression(item.expression);
-              });
-          if (!has_aggregate) {
-            // A grouping-only alternative is executable as projected DISTINCT
-            // when every grouping key survives, and every output is a key.
-            if (grouping_keys.empty() || logical.predicate) {
-              return std::vector<PlanAlternative>{};
-            }
-            const auto same = [](const Expression& l, const Expression& r) {
-              return l && r && l->ToString() == r->ToString();
-            };
-            if (!std::ranges::all_of(
-                    grouping_keys,
-                    [&](const auto& key) {
-                      return std::ranges::any_of(
-                          effective_targets, [&](const auto& target) {
-                            return same(key, target.expression);
-                          });
-                    }) ||
-                !std::ranges::all_of(
-                    effective_targets, [&](const auto& target) {
-                      return std::ranges::any_of(
-                          grouping_keys, [&](const auto& key) {
-                            return same(key, target.expression);
-                          });
-                    })) {
-              return std::vector<PlanAlternative>{};
-            }
-            Plan projection =
-                RemoveIdentityProjection(children[0].plan, effective_targets);
-            Plan distinct = std::make_shared<DistinctPlan>(projection);
-            return std::vector<PlanAlternative>{PlanAlternative{
-                .plan = std::move(distinct),
-                .local_cost = rows * 2.0,
-                .estimated_rows =
-                    EstimateDistinctRows(children[0].plan, grouping_keys)}};
-          }
-          const double output_rows =
-              grouping_keys.empty()
-                  ? 1.0
-                  : EstimateDistinctRows(children[0].plan, grouping_keys);
-          // The GROUP BY payload every shape receives: the keys (named after
-          // the column they reference, so the projection above resolves them by
-          // the name it asked for), the aggregate target list, the estimated
-          // group count and the memory contract. Nothing here names an
-          // algorithm.
-          AggregatePayload payload;
-          payload.group_keys.reserve(grouping_keys.size());
-          for (size_t i = 0; i < grouping_keys.size(); ++i) {
-            const Expression& key = grouping_keys[i];
-            std::string name = "group_key_" + std::to_string(i);
-            if (key && key->Type() == TypeTag::kColumnValue) {
-              name = key->AsColumnValue().GetColumnName().name;
-            }
-            payload.group_keys.emplace_back(name, key);
-          }
-          payload.aggregates = effective_targets;
-          // A HAVING on the aggregation node itself is a predicate over the
-          // group's output row (keys then aggregates), which is the scope every
-          // shape filters in. A HAVING that survived the rewrite as a
-          // kSelection above the node keeps that shape instead -- the two never
-          // overlap.
-          if (logical.predicate && *logical.predicate) {
-            payload.having = *logical.predicate;
-          }
-          payload.estimated_groups = output_rows;
-          payload.memory = AggregateMemoryPolicy{};
-
-          // COUNT(column) evaluates an argument and checks NULL per row;
-          // COUNT(*) only increments the accumulator. Without this work in
-          // all three shape costs, the not-null rewrite always ties its
-          // original and can never be selected by the memo.
-          double count_argument_cost = 0.0;
-          for (const auto& target : effective_targets) {
-            if (target.expression &&
-                target.expression->Type() == TypeTag::kAggregateExp) {
-              const auto& aggregate =
-                  target.expression->AsAggregateExpression();
-              if (aggregate.GetType() == AggregationType::kCount &&
-                  aggregate.Child()) {
-                count_argument_cost += rows * 0.1;
-              }
-            }
-          }
-
-          Plan aggregate_input = children[0].plan;
-          // An unbounded COUNT(*) can fold the heap's typed visible batches
-          // directly. Walking a covering index still expands every duplicate
-          // row position; retain that access path for bounded predicates,
-          // ordered/grouped consumers and explicit index preferences.
-          if (grouping_keys.empty() && rows >= kParallelScanMinRows &&
-              required.access_method == c::AccessMethod::kAny &&
-              std::ranges::all_of(payload.aggregates, [](const auto& item) {
-                if (!item.expression ||
-                    item.expression->Type() != TypeTag::kAggregateExp) {
-                  return false;
-                }
-                const auto& aggregate =
-                    item.expression->AsAggregateExpression();
-                return aggregate.GetType() == AggregationType::kCount &&
-                       !aggregate.Distinct() && !aggregate.HasWhereFilter() &&
-                       !aggregate.NeedsGroupContext() &&
-                       (!aggregate.Child() ||
-                        (aggregate.Child()->Type() == TypeTag::kColumnValue &&
-                         aggregate.Child()
-                                 ->AsColumnValue()
-                                 .GetColumnName()
-                                 .name == "*"));
-              })) {
-            Plan scan_input = aggregate_input;
-            if (const auto* projection =
-                    dynamic_cast<const ProjectionPlan*>(scan_input.get())) {
-              if (std::ranges::all_of(
-                      projection->Columns(), [&](const auto& item) {
-                        return item.expression &&
-                               item.expression->Type() ==
-                                   TypeTag::kColumnValue &&
-                               projection->GetSource()->GetSchema().Offset(
-                                   item.expression->AsColumnValue()
-                                       .GetColumnName()) >= 0;
-                      })) {
-                scan_input = projection->GetSource();
-              }
-            }
-            if (const auto* covering =
-                    dynamic_cast<const IndexOnlyScanPlan*>(scan_input.get());
-                covering && covering->BeginKey().empty() &&
-                covering->EndKey().empty() && covering->ScanPredicate() &&
-                covering->ScanPredicate()->Type() == TypeTag::kConstantValue &&
-                covering->ScanPredicate()
-                    ->AsConstantValue()
-                    .GetValue()
-                    .Truthy()) {
-              for (const auto& [relation, table] : context.tables) {
-                if (table.get() != covering->ScanSource()) {
-                  continue;
-                }
-                const auto found = context.statistics.find(relation);
-                if (found == context.statistics.end() || !found->second ||
-                    table->GetSchema().ColumnCount() == 0 ||
-                    found->second->Columns() <
-                        table->GetSchema().ColumnCount()) {
-                  break;
-                }
-                slot_t cheapest = 0;
-                for (size_t i = 0; i < table->GetSchema().ColumnCount(); ++i) {
-                  if (table->GetSchema().GetColumn(i).Type() ==
-                      ValueType::kInt64) {
-                    cheapest = static_cast<slot_t>(i);
-                    break;
-                  }
-                }
-                FullScanPlan heap(*table, *found->second);
-                aggregate_input = std::make_shared<FullScanPlan>(
-                    heap, std::vector<slot_t>{cheapest});
-                break;
-              }
-            }
-          }
-
-          // HashAgg: one hash table over the group keys, valid over any input
-          // order and the cheapest single pass. Above the group capacity the
-          // table partitions its input and re-groups it per partition, so the
-          // cost carries that spill exactly where the estimate says it happens.
-          Plan hash =
-              std::make_shared<HashAggregatePlan>(aggregate_input, payload);
-          const double hash_cost =
-              rows + cascades::EstimateMemorySpillCost(
-                         cascades::OperatorCostKind::kHashJoin, output_rows,
-                         AggregateMemoryBudget());
-          // SortAgg: sorted runs over the group keys, then one pass over the
-          // equal runs. It materializes an ordering the hash shape does not, so
-          // it is priced as a sort plus the accumulator pass and stays
-          // selectable by rule disabling or a hint.
-          Plan sort =
-              std::make_shared<SortAggregatePlan>(aggregate_input, payload);
-          const double sort_cost =
-              (rows * std::log2(std::max(2.0, rows))) + rows;
-          std::vector<PlanAlternative> agg_alternatives{
-              PlanAlternative{.plan = std::move(hash),
-                              .local_cost = hash_cost + count_argument_cost,
-                              .estimated_rows = output_rows},
-              PlanAlternative{.plan = std::move(sort),
-                              .local_cost = sort_cost + count_argument_cost,
-                              .estimated_rows = output_rows}};
-          // stream_aggregate_if_sorted: the streaming shape needs no hash table
-          // and no sort, so it is offered at a single-pass cost — but ONLY when
-          // the input already arrives in group-key order, which is the order
-          // contract it promises. Without keys there is exactly one group,
-          // which makes the shape valid over any input order.
-          if (grouping_keys.empty() ||
-              ChildDeliversGroupKeyOrder(children[0], grouping_keys)) {
-            Plan stream =
-                std::make_shared<StreamAggregatePlan>(aggregate_input, payload);
-            agg_alternatives.push_back(PlanAlternative{
-                .plan = std::move(stream),
-                .local_cost = (rows * 0.8) + count_argument_cost,
-                .estimated_rows = output_rows});
-          }
-          return agg_alternatives;
-        },
-        c::LogicalOperator::kAggregation));
-    // sort / sort_external_merge: the same logical ORDER BY, planned as one of
-    // two memory shapes (see PrepareSortShape). Those two rules are exclusive
-    // halves of one decision — buffered at or below the policy's row capacity,
-    // spill runs above it — so exactly one of THEM offers an alternative. The
-    // sort_incremental rule below also matches the same kSort node and may
-    // add a further alternative for a partially ordered child, so a kSort
-    // node is not limited to a single alternative.
-    built.Add(c::ImplementationRule(
-        "sort_incremental", cascades::dsl::Sort(),
-        [](c::GroupId, const c::Memo&, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<BestPlan>& children,
-           const PhysicalProperties& required, const c::RuleContext&) {
-          const auto prepared = PrepareSortShape(logical, required, children);
-          if (!prepared || prepared->elided || prepared->keys.size() < 2 ||
-              !c::SatisfiesOrderingCollation(prepared->child, required)) {
-            return std::vector<PlanAlternative>{};
-          }
-          for (size_t count = prepared->keys.size() - 1; count > 0; --count) {
-            std::vector<Expression> expressions;
-            expressions.reserve(count);
-            std::vector<bool> directions;
-            directions.reserve(count);
-            std::vector<std::optional<bool>> nulls;
-            nulls.reserve(count);
-            for (size_t i = 0; i < count; ++i) {
-              expressions.push_back(prepared->keys[i].expression);
-              directions.push_back(prepared->keys[i].ascending);
-              nulls.push_back(prepared->keys[i].nulls_first);
-            }
-            if (!prepared->child->IsOrderedBy(expressions, directions, nulls)) {
-              continue;
-            }
-            std::vector<SortKey> prefix(
-                prepared->keys.begin(),
-                prepared->keys.begin() + static_cast<std::ptrdiff_t>(count));
-            std::vector<SortKey> suffix(
-                prepared->keys.begin() + static_cast<std::ptrdiff_t>(count),
-                prepared->keys.end());
-            const double groups = std::max(
-                1.0, EstimateDistinctRows(prepared->child, expressions));
-            Plan plan = std::make_shared<IncrementalSortPlan>(
-                prepared->child, std::move(prefix), std::move(suffix));
-            return std::vector<PlanAlternative>{PlanAlternative{
-                .plan = std::move(plan),
-                .local_cost = prepared->rows *
-                              std::log2(std::max(2.0, prepared->rows / groups)),
-                .estimated_rows = prepared->rows}};
-          }
-          return std::vector<PlanAlternative>{};
-        },
-        c::LogicalOperator::kSort));
-    built.Add(c::ImplementationRule("sort", cascades::dsl::Sort(),
-                                    ImplementBufferedSort,
-                                    c::LogicalOperator::kSort));
-    built.Add(c::ImplementationRule(
-        "sort_external_merge", cascades::dsl::Sort(),
-        ImplementExternalMergeSort, c::LogicalOperator::kSort));
-    // window: one WindowPlan per kWindow node. Window evaluation preserves
-    // the row count; the local cost prices the internal partition ordering
-    // like a sort (the executor delegates to the canonical evaluator, so
-    // framing and NULL placement agree with the relational path by
-    // construction). The memory policy is decided here from the child's row
-    // estimate: a shape that may spill gives up the child's ordering claim
-    // (see WindowPlan), and one that fits keeps the buffered shape, whose
-    // cost is unchanged.
-    built.Add(c::ImplementationRule(
-        "window", cascades::dsl::Window(),
-        [](c::GroupId, const c::Memo&, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<BestPlan>& children,
-           const PhysicalProperties& required, const c::RuleContext&) {
-          if (children.size() != 1 || required.require_row_position ||
-              logical.target_list.empty()) {
-            return std::vector<PlanAlternative>{};
-          }
-          for (const NamedExpression& item : logical.target_list) {
-            if (!item.expression ||
-                item.expression->Type() != TypeTag::kWindowFunctionExp) {
-              return std::vector<PlanAlternative>{};
-            }
-          }
-          const double rows = children[0].estimated_rows;
-          Plan window = std::make_shared<WindowPlan>(
-              children[0].plan, logical.target_list, WindowPolicyForRows(rows));
-          const double cost = rows * std::log2(std::max(2.0, rows));
-          return std::vector<PlanAlternative>{
-              PlanAlternative{.plan = std::move(window),
-                              .local_cost = cost,
-                              .estimated_rows = rows}};
-        },
-        c::LogicalOperator::kWindow));
-    built.Add(c::ImplementationRule(
-        "topn", cascades::dsl::TopN(),
-        [](c::GroupId, const c::Memo&, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<BestPlan>& children,
-           const PhysicalProperties& required, const c::RuleContext&) {
-          if (children.size() != 1 ||
-              logical.target_list.size() != logical.sort_ascending.size() ||
-              logical.limit_count == 0) {
-            return std::vector<PlanAlternative>{};
-          }
-          std::vector<TopNKey> keys;
-          keys.reserve(logical.target_list.size());
-          for (size_t i = 0; i < logical.target_list.size(); ++i) {
-            keys.push_back(TopNKey{
-                .expression = logical.target_list[i].expression,
-                .ascending = logical.sort_ascending[i],
-                .nulls_first = i < logical.sort_nulls_first.size()
-                                   ? logical.sort_nulls_first[i]
-                                   : std::nullopt,
-                .collation =
-                    CollationOfExpression(logical.target_list[i].expression,
-                                          children[0].plan->GetSchema())});
-          }
-          std::vector<Expression> ordering;
-          ordering.reserve(logical.target_list.size());
-          for (const auto& key : logical.target_list) {
-            ordering.push_back(key.expression);
-          }
-          // Both halves of the contract matter: with_ties must be false (a
-          // plain Limit would discard tied rows), and the child's order must
-          // satisfy the required collation before IsOrderedBy is trusted as
-          // proof that no sort is needed.
-          if (!logical.with_ties &&
-              c::SatisfiesOrderingCollation(children[0].plan, required) &&
-              children[0].plan->IsOrderedBy(ordering, logical.sort_ascending,
-                                            logical.sort_nulls_first)) {
-            Plan limit = std::make_shared<LimitPlan>(
-                children[0].plan, logical.limit_count, logical.limit_offset,
-                logical.prior_limit_offset);
-            return std::vector<PlanAlternative>{PlanAlternative{
-                .plan = std::move(limit),
-                .local_cost = 0.0,
-                .estimated_rows = LimitOutputRows(children[0].estimated_rows,
-                                                  logical.limit_count,
-                                                  logical.limit_offset)}};
-          }
-          if (!logical.with_ties &&
-              c::SatisfiesOrderingCollation(children[0].plan, required)) {
-            for (size_t count = keys.size(); count > 1;) {
-              // Defensive re-check: this branch lowers to a plain Limit, so a
-              // with_ties TopN must never reach it even if the outer guard is
-              // later refactored; keep the tie rows for TopN instead.
-              if (logical.with_ties) {
-                break;
-              }
-              --count;
-              std::vector<Expression> prefix_expressions(
-                  ordering.begin(),
-                  ordering.begin() + static_cast<std::ptrdiff_t>(count));
-              std::vector<bool> directions(
-                  logical.sort_ascending.begin(),
-                  logical.sort_ascending.begin() +
-                      static_cast<std::ptrdiff_t>(count));
-              std::vector<std::optional<bool>> nulls;
-              nulls.reserve(count);
-              for (size_t i = 0; i < count; ++i) {
-                nulls.push_back(keys[i].nulls_first);
-              }
-              if (!children[0].plan->IsOrderedBy(prefix_expressions, directions,
-                                                 nulls)) {
-                continue;
-              }
-              std::vector<SortKey> prefix, suffix;
-              for (size_t i = 0; i < keys.size(); ++i) {
-                SortKey key{.expression = keys[i].expression,
-                            .ascending = keys[i].ascending,
-                            .nulls_first = keys[i].nulls_first,
-                            .collation = keys[i].collation};
-                (i < count ? prefix : suffix).push_back(std::move(key));
-              }
-              const double rows = children[0].estimated_rows;
-              const double groups = std::max(
-                  1.0,
-                  EstimateDistinctRows(children[0].plan, prefix_expressions));
-              const double group_rows = std::max(1.0, rows / groups);
-              const double wanted = static_cast<double>(logical.limit_count) +
-                                    static_cast<double>(logical.limit_offset);
-              const double read_rows = std::min(rows, wanted + group_rows);
-              Plan sorted = std::make_shared<IncrementalSortPlan>(
-                  children[0].plan, std::move(prefix), std::move(suffix));
-              Plan limit = std::make_shared<LimitPlan>(
-                  std::move(sorted), logical.limit_count, logical.limit_offset,
-                  logical.prior_limit_offset);
-              return std::vector<PlanAlternative>{PlanAlternative{
-                  .plan = std::move(limit),
-                  .local_cost =
-                      read_rows * std::log2(std::max(2.0, group_rows)),
-                  .estimated_rows = LimitOutputRows(rows, logical.limit_count,
-                                                    logical.limit_offset)}};
-            }
-          }
-          Plan topn = std::make_shared<TopNPlan>(
-              children[0].plan, std::move(keys), logical.limit_count,
-              logical.limit_offset, logical.with_ties,
-              logical.prior_limit_offset);
-          const double rows = children[0].estimated_rows;
-          const double capacity =
-              std::min(rows, static_cast<double>(logical.limit_count) +
-                                 static_cast<double>(logical.limit_offset));
-          // Lean proof: lean/TinylambOpt/OuterFetchTies.lean
-          //   (sql_outer_fetch_ties_sound)
-          // Streaming heap + boundary ties runs in O(N log capacity), just
-          // slightly above plain TopN when capacity < rows.
-          const double cost =
-              logical.with_ties
-                  ? rows * std::log2(std::max(2.0, capacity)) * 1.05
-                  : rows * std::log2(std::max(2.0, capacity));
-          return std::vector<PlanAlternative>{PlanAlternative{
-              .plan = std::move(topn),
-              .local_cost = cost,
-              .estimated_rows = LimitOutputRows(rows, logical.limit_count,
-                                                logical.limit_offset)}};
-        },
-        c::LogicalOperator::kTopN));
-    built.Add(c::ImplementationRule(
-        "empty", cascades::dsl::Empty(),
-        [](c::GroupId, const c::Memo&, const c::Bindings&,
-           const c::LogicalExpression&, const std::vector<BestPlan>& children,
-           const PhysicalProperties&, const c::RuleContext&) {
-          if (children.size() != 1) {
-            return std::vector<PlanAlternative>{};
-          }
-          Plan empty = std::make_shared<EmptyPlan>(children[0].plan);
-          return std::vector<PlanAlternative>{PlanAlternative{
-              .plan = std::move(empty), .local_cost = 0, .estimated_rows = 0}};
-        },
-        c::LogicalOperator::kEmpty));
-    built.Add(c::ImplementationRule(
-        "distinct", cascades::dsl::Distinct(),
-        [](c::GroupId, const c::Memo&, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<BestPlan>& children, const PhysicalProperties&,
-           const c::RuleContext&) {
-          if (children.size() != 1) {
-            return std::vector<PlanAlternative>{};
-          }
-          std::vector<Expression> columns;
-          columns.reserve(logical.target_list.empty()
-                              ? children[0].plan->GetSchema().ColumnCount()
-                              : logical.target_list.size());
-          if (logical.target_list.empty()) {
-            for (size_t i = 0; i < children[0].plan->GetSchema().ColumnCount();
-                 ++i) {
-              columns.push_back(ColumnValueExp(
-                  children[0].plan->GetSchema().GetColumn(i).Name()));
-            }
-          } else {
-            for (const NamedExpression& item : logical.target_list) {
-              columns.push_back(item.expression);
-            }
-          }
-          const double output_rows =
-              EstimateDistinctRows(children[0].plan, columns);
-          Plan distinct = std::make_shared<DistinctPlan>(children[0].plan);
-          return std::vector<PlanAlternative>{
-              PlanAlternative{.plan = std::move(distinct),
-                              .local_cost = children[0].estimated_rows,
-                              .estimated_rows = output_rows}};
-        },
-        c::LogicalOperator::kDistinct));
-    built.Add(c::ImplementationRule(
-        "sort_distinct", cascades::dsl::Distinct(),
-        [](c::GroupId, const c::Memo&, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<BestPlan>& children, const PhysicalProperties&,
-           const c::RuleContext&) {
-          (void)logical;
-          if (children.size() != 1) {
-            return std::vector<PlanAlternative>{};
-          }
-          const Schema& schema = children[0].plan->GetSchema();
-          std::vector<Expression> ordering;
-          std::vector<SortKey> keys;
-          ordering.reserve(schema.ColumnCount());
-          keys.reserve(schema.ColumnCount());
-          for (size_t i = 0; i < schema.ColumnCount(); ++i) {
-            const ColumnName column = schema.GetColumn(i).Name();
-            ordering.push_back(ColumnValueExp(column));
-            keys.push_back(SortKey{.expression = ColumnValueExp(column),
-                                   .ascending = true,
-                                   .nulls_first = std::nullopt,
-                                   .collation = CollationOfExpression(
-                                       ColumnValueExp(column), schema)});
-          }
-          Plan input = children[0].plan;
-          // Adjacent-row comparison avoids building a hash set. Include this
-          // advantage even when sorting is needed, so the ordered parent can
-          // compare sort+dedup against hash+sort without an artificial tie.
-          double cost = children[0].estimated_rows * 0.8;
-          const std::vector<bool> ascending(ordering.size(), true);
-          if (input->OrderCollation() !=
-                  CollationOfOrdering(ordering, schema) ||
-              !input->IsOrderedBy(ordering, ascending)) {
-            const double rows = children[0].estimated_rows;
-            cost += rows * std::log2(std::max(2.0, rows));
-            input = MakeSortPlan(std::move(input), std::move(keys), rows);
-          }
-          const double output_rows =
-              EstimateDistinctRows(children[0].plan, ordering);
-          Plan distinct = std::make_shared<SortDistinctPlan>(std::move(input));
-          return std::vector<PlanAlternative>{
-              PlanAlternative{.plan = std::move(distinct),
-                              .local_cost = cost,
-                              .estimated_rows = output_rows}};
-        },
-        c::LogicalOperator::kDistinct));
-    // DISTINCT over a single-column covering index becomes a skip scan: the
-    // executor jumps past duplicate index keys instead of hashing every row,
-    // and the index order satisfies an ascending ORDER BY on that column.
-    built.Add(c::ImplementationRule(
-        "skip_scan_distinct", cascades::dsl::Distinct(),
-        [](c::GroupId, const c::Memo&, const c::Bindings&,
-           const c::LogicalExpression&, const std::vector<BestPlan>& children,
-           const PhysicalProperties& required, const c::RuleContext&) {
-          std::vector<PlanAlternative> alternatives;
-          if (children.size() != 1 || required.require_row_position) {
-            return alternatives;
-          }
-          // Accept both a bare index-only scan and a pure projection of the
-          // distinct column over it (DISTINCT is planned above a projection
-          // group).
-          Plan scan_plan = children[0].plan;
-          const ProjectionPlan* stripped_projection = nullptr;
-          if (const auto* projection =
-                  dynamic_cast<const ProjectionPlan*>(scan_plan.get())) {
-            stripped_projection = projection;
-            scan_plan = projection->GetSource();
-          }
-          const auto* index_only =
-              dynamic_cast<const IndexOnlyScanPlan*>(scan_plan.get());
-          if (index_only == nullptr) {
-            return alternatives;
-          }
-          const Index& index = index_only->GetIndex();
-          if (index.RetainsDeletedEntries() ||
-              index.sc_.HasCaseInsensitiveKey() || index.sc_.key_.size() != 1 ||
-              !index_only->BeginKey().empty() ||
-              !index_only->EndKey().empty()) {
-            return alternatives;
-          }
-          // SkipScanDistinctPlan carries no filter and walks the whole index;
-          // reject any child IndexOnlyScanPlan that still has a residual
-          // predicate (anything other than null or a constant truthy value).
-          const Expression& scan_predicate = index_only->ScanPredicate();
-          if (scan_predicate &&
-              (scan_predicate->Type() != TypeTag::kConstantValue ||
-               !scan_predicate->AsConstantValue().GetValue().Truthy())) {
-            return alternatives;
-          }
-          const Schema& scan_schema = index_only->GetSchema();
-          if (scan_schema.ColumnCount() != 1) {
-            return alternatives;
-          }
-          const ColumnName distinct_column = scan_schema.GetColumn(0).Name();
-          if (stripped_projection != nullptr) {
-            const auto& proj_cols = stripped_projection->Columns();
-            if (proj_cols.size() != 1 || !proj_cols[0].expression ||
-                proj_cols[0].expression->Type() != TypeTag::kColumnValue ||
-                scan_schema.Offset(
-                    proj_cols[0].expression->AsColumnValue().GetColumnName()) !=
-                    0) {
-              return alternatives;
-            }
-          }
-          const Table* table = index_only->ScanSource();
-          const int offset = table->GetSchema().Offset(distinct_column);
-          if (offset < 0 ||
-              index.sc_.key_.front() != static_cast<slot_t>(offset)) {
-            return alternatives;
-          }
-          // IndexOnlyScanPlan carries no projection of its own; synthesize the
-          // distinct key as the skip-scan output item.
-          std::vector<NamedExpression> select_items;
-          select_items.reserve(1);
-          const std::string output_name =
-              (stripped_projection != nullptr &&
-               !stripped_projection->Columns()[0].name.empty())
-                  ? stripped_projection->Columns()[0].name
-                  : distinct_column.name;
-          select_items.emplace_back(output_name,
-                                    ColumnValueExp(distinct_column));
-          const Schema output_schema = stripped_projection != nullptr
-                                           ? stripped_projection->GetSchema()
-                                           : scan_schema;
-          Plan skip_scan = std::make_shared<SkipScanDistinctPlan>(
-              *table, index, index_only->GetStats(), index_only->IsAscending(),
-              std::move(select_items), output_schema);
-          // IndexOnlyScan statistics are already projected: the base-table
-          // slot is not a statistics offset. Include NULL as one distinct key.
-          double rows = index_only->GetStats().EstimateDistinctRows({0});
-          // A NaN/infinite NDV cannot be a cost or a row count: NaN makes
-          // score comparisons always false and inf behaves like SIZE_MAX.
-          // Match DistinctPlan's guard and fall back to an empty estimate.
-          if (!std::isfinite(rows) || rows < 0.0) {
-            rows = 0.0;
-          }
-          return std::vector<PlanAlternative>{
-              PlanAlternative{.plan = std::move(skip_scan),
-                              .local_cost = rows,
-                              .estimated_rows = rows}};
-        },
-        c::LogicalOperator::kDistinct));
-
-    const auto implement_set_operation =
-        [](c::GroupId, const c::Memo&, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<BestPlan>& children,
-           const PhysicalProperties& required, const c::RuleContext& context) {
-          if (children.size() < 2) {
-            return std::vector<PlanAlternative>{};
-          }
-          SetOperationKind operation{};
-          switch (logical.operation) {
-            case c::LogicalOperator::kUnion:
-              operation = SetOperationKind::kUnion;
-              break;
-            case c::LogicalOperator::kUnionAll:
-              operation = SetOperationKind::kUnionAll;
-              break;
-            case c::LogicalOperator::kIntersect:
-              operation = SetOperationKind::kIntersect;
-              break;
-            case c::LogicalOperator::kIntersectAll:
-              operation = SetOperationKind::kIntersectAll;
-              break;
-            case c::LogicalOperator::kExcept:
-              operation = SetOperationKind::kExcept;
-              break;
-            case c::LogicalOperator::kExceptAll:
-              operation = SetOperationKind::kExceptAll;
-              break;
-            default:
-              return std::vector<PlanAlternative>{};
-          }
-          std::vector<Plan> plans;
-          plans.reserve(children.size());
-          double input_rows = 0;
-          std::vector<SortKey> order_keys;
-          std::vector<Expression> order_expressions;
-          std::vector<bool> ascending;
-          if (operation == SetOperationKind::kUnionAll &&
-              !required.ordering.empty()) {
-            order_expressions.reserve(required.ordering.size());
-            ascending.assign(required.ordering.size(), true);
-            for (const ColumnName& column : required.ordering) {
-              order_expressions.push_back(ColumnValueExp(column));
-            }
-            if (required.sort_ascending.size() == ascending.size()) {
-              ascending = required.sort_ascending;
-            } else if (context.query != nullptr &&
-                       context.query->order_ascending_.size() ==
-                           ascending.size() &&
-                       context.query->order_expressions_.size() ==
-                           order_expressions.size()) {
-              bool keys_match = true;
-              for (size_t i = 0; i < order_expressions.size(); ++i) {
-                if (!context.query->order_expressions_[i] ||
-                    context.query->order_expressions_[i]->ToString() !=
-                        order_expressions[i]->ToString()) {
-                  keys_match = false;
-                  break;
-                }
-              }
-              if (keys_match) {
-                ascending = context.query->order_ascending_;
-              }
-            }
-            const Collation required_collation =
-                CollationFromName(required.collation);
-            order_keys.reserve(order_expressions.size());
-            for (size_t i = 0; i < order_expressions.size(); ++i) {
-              const std::optional<bool> nulls_first =
-                  i < required.sort_nulls_first.size()
-                      ? required.sort_nulls_first[i]
-                      : std::nullopt;
-              order_keys.push_back(SortKey{.expression = order_expressions[i],
-                                           .ascending = ascending[i],
-                                           .nulls_first = nulls_first,
-                                           .collation = required_collation});
-            }
-          }
-          for (const BestPlan& child : children) {
-            Plan plan = child.plan;
-            if (!order_expressions.empty() &&
-                (!cascades::SatisfiesOrderingCollation(plan, required) ||
-                 !plan->IsOrderedBy(order_expressions, ascending,
-                                    required.sort_nulls_first))) {
-              std::vector<SortKey> child_keys;
-              child_keys.reserve(order_keys.size());
-              for (const SortKey& key : order_keys) {
-                child_keys.push_back(key);
-              }
-              plan = MakeSortPlan(std::move(plan), std::move(child_keys),
-                                  child.estimated_rows);
-            }
-            plans.push_back(std::move(plan));
-            input_rows += child.estimated_rows;
-          }
-          Plan set_operation = std::make_shared<SetOperationPlan>(
-              std::move(plans), operation, std::move(order_keys));
-          double output_rows = children.front().estimated_rows;
-          if (operation == SetOperationKind::kUnionAll ||
-              operation == SetOperationKind::kUnion) {
-            // Without cross-branch overlap statistics, use the sum as a
-            // conservative estimate instead of the first branch's cardinality.
-            output_rows = input_rows;
-          } else if (operation == SetOperationKind::kIntersect ||
-                     operation == SetOperationKind::kIntersectAll) {
-            for (const BestPlan& child : children) {
-              output_rows = std::min(output_rows, child.estimated_rows);
-            }
-          }
-          return std::vector<PlanAlternative>{
-              PlanAlternative{.plan = std::move(set_operation),
-                              .local_cost = input_rows,
-                              .estimated_rows = output_rows}};
-        };
-    // The rule name names the DSL pattern it matches, not the physical
-    // operator: every set-operation DSL node below shares
-    // implement_set_operation, so EXPLAIN's applied_rules names do not map
-    // 1:1 to the SetOperationPlan variants they produce.
-    built.Add(c::ImplementationRule("union", cascades::dsl::Union(),
-                                    implement_set_operation,
-                                    c::LogicalOperator::kUnion));
-    built.Add(c::ImplementationRule("union_all", cascades::dsl::UnionAll(),
-                                    implement_set_operation,
-                                    c::LogicalOperator::kUnionAll));
-    built.Add(c::ImplementationRule("intersect", cascades::dsl::Intersect(),
-                                    implement_set_operation,
-                                    c::LogicalOperator::kIntersect));
-    built.Add(c::ImplementationRule(
-        "intersect_all", cascades::dsl::IntersectAll(), implement_set_operation,
-        c::LogicalOperator::kIntersectAll));
-    built.Add(c::ImplementationRule("except", cascades::dsl::Except(),
-                                    implement_set_operation,
-                                    c::LogicalOperator::kExcept));
-    built.Add(c::ImplementationRule("except_all", cascades::dsl::ExceptAll(),
-                                    implement_set_operation,
-                                    c::LogicalOperator::kExceptAll));
-    built.Add(c::ImplementationRule(
-        "limit", cascades::dsl::Limit(),
-        [](c::GroupId, const c::Memo&, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<BestPlan>& children, const PhysicalProperties&,
-           const c::RuleContext& context) {
-          if (children.size() != 1) {
-            return std::vector<PlanAlternative>{};
-          }
-          // Soundness guard: folding LIMIT below an engine-side sort would
-          // truncate before ordering, yielding wrong top-N rows. When a
-          // required ordering is not delivered by the child, pass the child
-          // through unchanged; the engine's LimitExecutor above its
-          // SortExecutor remains responsible (D6).
-          const bool needs_ordering =
-              context.query != nullptr &&
-              !context.query->order_expressions_.empty();
-          if (logical.limit_count != 0) {
-            if (const auto sort =
-                    std::dynamic_pointer_cast<SortPlan>(children[0].plan)) {
-              std::vector<TopNKey> keys;
-              keys.reserve(sort->Keys().size());
-              for (const SortKey& key : sort->Keys()) {
-                keys.push_back(TopNKey{.expression = key.expression,
-                                       .ascending = key.ascending,
-                                       .nulls_first = key.nulls_first,
-                                       .collation = key.collation});
-              }
-              Plan topn = std::make_shared<TopNPlan>(
-                  sort->Child(), std::move(keys), logical.limit_count,
-                  logical.limit_offset, logical.with_ties,
-                  logical.prior_limit_offset);
-              const double rows =
-                  LimitReadRows(children[0].estimated_rows, logical.limit_count,
-                                logical.limit_offset);
-              const double emitted =
-                  LimitOutputRows(children[0].estimated_rows,
-                                  logical.limit_count, logical.limit_offset);
-              return std::vector<PlanAlternative>{
-                  PlanAlternative{.plan = std::move(topn),
-                                  .local_cost = rows,
-                                  .estimated_rows = emitted}};
-            }
-          }
-          if (logical.with_ties && logical.limit_count != 0) {
-            return std::vector<PlanAlternative>{};
-          }
-          const bool explicit_sort =
-              std::dynamic_pointer_cast<SortPlan>(children[0].plan) != nullptr;
-          if (needs_ordering && !explicit_sort) {
-            PhysicalProperties expected_order;
-            expected_order.collation = std::string(CollationName(
-                CollationOfOrdering(context.query->order_expressions_,
-                                    children[0].plan->GetSchema())));
-            if (!cascades::SatisfiesOrderingCollation(children[0].plan,
-                                                      expected_order) ||
-                !children[0].plan->IsOrderedBy(
-                    context.query->order_expressions_,
-                    context.query->order_ascending_,
-                    context.query->order_nulls_first_)) {
-              return std::vector<PlanAlternative>{PlanAlternative{
-                  .plan = children[0].plan,
-                  .local_cost = 0,
-                  .estimated_rows = children[0].estimated_rows}};
-            }
-          }
-          const double rows =
-              LimitReadRows(children[0].estimated_rows, logical.limit_count,
-                            logical.limit_offset);
-          const double emitted =
-              LimitOutputRows(children[0].estimated_rows, logical.limit_count,
-                              logical.limit_offset);
-          Plan limit = std::make_shared<LimitPlan>(
-              children[0].plan, logical.limit_count, logical.limit_offset,
-              logical.prior_limit_offset);
-          return std::vector<PlanAlternative>{
-              PlanAlternative{.plan = std::move(limit),
-                              .local_cost = rows,
-                              .estimated_rows = emitted}};
-        },
-        c::LogicalOperator::kLimit));
-    built.Add(c::ImplementationRule(
-        "hash_join", Join(),
-        [](c::GroupId, const c::Memo& memo, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<BestPlan>& children,
-           const PhysicalProperties& required, const c::RuleContext& context) {
-          if (children.size() != 2 || required.require_row_position) {
-            return std::vector<PlanAlternative>{};
-          }
-          return JoinAlternatives(memo, logical.children[1], logical.predicate,
-                                  children[0], children[1], context, true,
-                                  false, false);
-        },
-        c::LogicalOperator::kJoin));
-    built.Add(c::ImplementationRule(
-        "merge_join", Join(),
-        [](c::GroupId, const c::Memo& memo, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<BestPlan>& children,
-           const PhysicalProperties& required, const c::RuleContext& context) {
-          if (children.size() != 2 || required.require_row_position) {
-            return std::vector<PlanAlternative>{};
-          }
-          return MergeJoinAlternative(memo, logical.children[1],
-                                      logical.predicate, children[0],
-                                      children[1], required, context);
-        },
-        c::LogicalOperator::kJoin));
-    built.Add(c::ImplementationRule(
-        "band_join", Join(),
-        [](c::GroupId, const c::Memo& memo, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<c::BestPlan>& children,
-           const c::PhysicalProperties& required, const c::RuleContext&) {
-          if (children.size() != 2 || required.require_row_position) {
-            return std::vector<PlanAlternative>{};
-          }
-          return BandJoinAlternative(memo, logical.children[1],
-                                     logical.predicate, children[0],
-                                     children[1], JoinKind::kInner);
-        },
-        c::LogicalOperator::kJoin));
-    built.Add(c::ImplementationRule(
-        "zigzag_join", Join(),
-        [](c::GroupId, const c::Memo&, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<c::BestPlan>& children,
-           const c::PhysicalProperties& required, const c::RuleContext&) {
-          if (children.size() != 2 || required.require_row_position) {
-            return std::vector<PlanAlternative>{};
-          }
-          return ZigZagJoinAlternative(logical.predicate, children[0],
-                                       children[1]);
-        },
-        c::LogicalOperator::kJoin));
-    built.Add(c::ImplementationRule(
-        "outer_hash_join", OuterJoin(),
-        [](c::GroupId, const c::Memo& memo, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<BestPlan>& children,
-           const PhysicalProperties& required, const c::RuleContext& context) {
-          if (children.size() != 2 || required.require_row_position) {
-            return std::vector<PlanAlternative>{};
-          }
-          JoinAlternativeKind kind = JoinAlternativeKind::kLeftOuter;
-          if (logical.join_type == 1) {
-            kind = JoinAlternativeKind::kRightOuter;
-          } else if (logical.join_type == 2) {
-            kind = JoinAlternativeKind::kFullOuter;
-          }
-          std::vector<PlanAlternative> alternatives = JoinAlternatives(
-              memo, logical.children[1], logical.predicate, children[0],
-              children[1], context, true, false, false, kind, true);
-          std::vector<PlanAlternative> merge = MergeJoinAlternative(
-              memo, logical.children[1], logical.predicate, children[0],
-              children[1], required, context, kind);
-          alternatives.insert(alternatives.end(),
-                              std::make_move_iterator(merge.begin()),
-                              std::make_move_iterator(merge.end()));
-          return alternatives;
-        },
-        c::LogicalOperator::kOuterJoin));
-    built.Add(c::ImplementationRule(
-        "cross_join", c::dsl::CrossJoin(),
-        [](c::GroupId, const c::Memo& memo, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<BestPlan>& children,
-           const c::PhysicalProperties& required,
-           const c::RuleContext& context) {
-          if (children.size() != 2 || required.require_row_position ||
-              (memo.JoinGraphConnected() && memo.HasColumnEqualityConjunct())) {
-            return std::vector<PlanAlternative>{};
-          }
-          return JoinAlternatives(memo, logical.children[1], std::nullopt,
-                                  children[0], children[1], context, false,
-                                  false, true);
-        },
-        c::LogicalOperator::kCrossJoin));
-    built.Add(c::ImplementationRule(
-        "semi_hash_join", c::dsl::SemiJoin(),
-        [](c::GroupId, const c::Memo& memo, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<BestPlan>& children,
-           const PhysicalProperties& required, const c::RuleContext& context) {
-          if (children.size() != 2 || required.require_row_position) {
-            return std::vector<PlanAlternative>{};
-          }
-          return JoinAlternatives(memo, logical.children[1], logical.predicate,
-                                  children[0], children[1], context, true,
-                                  false, false, JoinAlternativeKind::kSemi);
-        },
-        c::LogicalOperator::kSemiJoin));
-    built.Add(c::ImplementationRule(
-        "anti_hash_join", c::dsl::AntiJoin(),
-        [](c::GroupId, const c::Memo& memo, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<BestPlan>& children,
-           const PhysicalProperties& required, const c::RuleContext& context) {
-          if (children.size() != 2 || required.require_row_position) {
-            return std::vector<PlanAlternative>{};
-          }
-          return JoinAlternatives(memo, logical.children[1], logical.predicate,
-                                  children[0], children[1], context, true,
-                                  false, false, JoinAlternativeKind::kAnti);
-        },
-        c::LogicalOperator::kAntiJoin));
-    built.Add(c::ImplementationRule(
-        "semi_merge_join", c::dsl::SemiJoin(),
-        [](c::GroupId, const c::Memo& memo, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<BestPlan>& children,
-           const c::PhysicalProperties& required,
-           const c::RuleContext& context) {
-          if (children.size() != 2 || required.require_row_position) {
-            return std::vector<PlanAlternative>{};
-          }
-          return MergeJoinAlternative(
-              memo, logical.children[1], logical.predicate, children[0],
-              children[1], required, context, JoinAlternativeKind::kSemi);
-        },
-        c::LogicalOperator::kSemiJoin));
-    built.Add(c::ImplementationRule(
-        "anti_merge_join", c::dsl::AntiJoin(),
-        [](c::GroupId, const c::Memo& memo, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<BestPlan>& children,
-           const c::PhysicalProperties& required,
-           const c::RuleContext& context) {
-          if (children.size() != 2 || required.require_row_position) {
-            return std::vector<PlanAlternative>{};
-          }
-          return MergeJoinAlternative(
-              memo, logical.children[1], logical.predicate, children[0],
-              children[1], required, context, JoinAlternativeKind::kAnti);
-        },
-        c::LogicalOperator::kAntiJoin));
-    built.Add(c::ImplementationRule(
-        "index_join", Join(),
-        [](c::GroupId, const c::Memo& memo, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<BestPlan>& children,
-           const PhysicalProperties& required, const c::RuleContext& context) {
-          if (children.size() != 2 || required.require_row_position) {
-            return std::vector<PlanAlternative>{};
-          }
-          return JoinAlternatives(memo, logical.children[1], logical.predicate,
-                                  children[0], children[1], context, false,
-                                  true, false);
-        },
-        c::LogicalOperator::kJoin));
-    built.Add(c::ImplementationRule(
-        "late_materialization_join", Join(),
-        [](c::GroupId, const c::Memo& memo, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<c::BestPlan>& children,
-           const c::PhysicalProperties& required,
-           const c::RuleContext& context) {
-          if (children.size() != 2) {
-            return std::vector<PlanAlternative>{};
-          }
-          return LateMaterializationAlternative(memo, logical.children[1],
-                                                logical.predicate, children[0],
-                                                children[1], required, context);
-        },
-        c::LogicalOperator::kJoin));
-    built.Add(c::ImplementationRule(
-        "nested_loop_join", Join(),
-        [](c::GroupId, const c::Memo& memo, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<BestPlan>& children,
-           const c::PhysicalProperties& required,
-           const c::RuleContext& context) {
-          if (children.size() != 2 || required.require_row_position ||
-              (logical.predicate && *logical.predicate &&
-               HasEquiColumnPair(*logical.predicate, children[0].plan,
-                                 children[1].plan) &&
-               HasCatalogTypeCompatibleEqui(memo, *logical.predicate))) {
-            return std::vector<PlanAlternative>{};
-          }
-          return JoinAlternatives(memo, logical.children[1], logical.predicate,
-                                  children[0], children[1], context, false,
-                                  false, true);
-        },
-        c::LogicalOperator::kJoin));
-
-    // outer_nested_loop: LEFT OUTER join via block nested loop. Hash/merge
-    // cover equi-outer joins; this rule carries non-equi (and small) outer
-    // joins into cost-based planning instead of the heuristic fallback. The
-    // full predicate rides in the plan node (evaluated per pair) and the
-    // executor null-pads unmatched outer rows. RIGHT arrives normalized to
-    // LEFT (right_to_left_outer_join); FULL stays on hash/merge/fallback
-    // because the executor has no full-outer nested loop.
-    built.Add(c::ImplementationRule(
-        "outer_nested_loop", c::dsl::LeftOuterJoin(),
-        [](c::GroupId, const c::Memo&, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<BestPlan>& children,
-           const PhysicalProperties& required, const c::RuleContext& context) {
-          if (children.size() != 2 || required.require_row_position ||
-              logical.operation != c::LogicalOperator::kOuterJoin ||
-              logical.join_type != 0 || !logical.predicate ||
-              !*logical.predicate) {
-            return std::vector<PlanAlternative>{};
-          }
-          // When outer_hash_join is enabled and can evaluate this LEFT OUTER
-          // JOIN via a type-compatible equi-join key (and no subquery
-          // residual), decline the O(N*M) nested loop so stale/small row
-          // estimates never pick it over an O(N+M) hash join.
-          const bool outer_hash_join_enabled =
-              context.implementation_rules == nullptr ||
-              context.implementation_rules->Contains("outer_hash_join");
-          if (outer_hash_join_enabled &&
-              !ResidualContainsQuery(*logical.predicate) &&
-              std::ranges::any_of(
-                  SplitConjuncts(*logical.predicate),
-                  [&](const Expression& conjunct) {
-                    if (!conjunct || conjunct->Type() != TypeTag::kBinaryExp) {
-                      return false;
-                    }
-                    const auto& binary = conjunct->AsBinaryExpression();
-                    const bool null_safe =
-                        binary.Op() == BinaryOperation::kIsNotDistinctFrom;
-                    if ((binary.Op() != BinaryOperation::kEquals &&
-                         !null_safe) ||
-                        !binary.Left() || !binary.Right() ||
-                        binary.Left()->Type() != TypeTag::kColumnValue ||
-                        binary.Right()->Type() != TypeTag::kColumnValue) {
-                      return false;
-                    }
-                    const ColumnName& lhs =
-                        binary.Left()->AsColumnValue().GetColumnName();
-                    const ColumnName& rhs =
-                        binary.Right()->AsColumnValue().GetColumnName();
-                    const Schema& ls = children[0].plan->GetSchema();
-                    const Schema& rs = children[1].plan->GetSchema();
-                    if (ls.Offset(lhs) >= 0 && rs.Offset(rhs) >= 0) {
-                      return SamePhysicalJoinType(ls, lhs, rs, rhs);
-                    }
-                    if (ls.Offset(rhs) >= 0 && rs.Offset(lhs) >= 0) {
-                      return SamePhysicalJoinType(ls, rhs, rs, lhs);
-                    }
-                    return false;
-                  })) {
-            return std::vector<PlanAlternative>{};
-          }
-          if ((*logical.predicate)->Type() == TypeTag::kConstantValue) {
-            const Value constant =
-                (*logical.predicate)->AsConstantValue().GetValue();
-            if (!constant.IsNull() && constant.Truthy()) {
-              // ON TRUE over an empty inner side must still pad; the plain
-              // cross shape cannot prove non-emptiness, so leave it out.
-              return std::vector<PlanAlternative>{};
-            }
-            if (constant.IsNull() ||
-                (!constant.IsNull() && !constant.Truthy())) {
-              // ON FALSE / NULL never matches: every outer row pads. That is
-              // a scan-wide projection, not a join worth nesting; the logical
-              // layer already short-circuits it.
-              return std::vector<PlanAlternative>{};
-            }
-          }
-          Plan join = std::make_shared<ProductPlan>(
-              children[0].plan, children[1].plan, LeftOuterJoinKind(),
-              RowEstimate(children[0].estimated_rows *
-                          children[1].estimated_rows));
-          // The executor evaluates the full predicate while pairing and
-          // null-pads unmatched outer rows, so unlike the inner nested loop
-          // no Selection wrapper may be added: it would filter the padded
-          // rows back out (same reason JoinAlternatives refuses residuals
-          // for non-inner hash joins).
-          std::static_pointer_cast<ProductPlan>(join)->SetJoinNotes(
-              {}, *logical.predicate);
-          const auto estimate = static_cast<double>(join->EmitRowCount());
-          const double local_cost =
-              children[0].estimated_rows * children[1].estimated_rows;
-          return std::vector<PlanAlternative>{
-              PlanAlternative{.plan = std::move(join),
-                              .local_cost = local_cost,
-                              .estimated_rows = estimate}};
-        },
-        c::LogicalOperator::kOuterJoin));
-    // batch_nested_loop family: non-equi joins for the blocked executor.
-    // The gate (no equi column-pair) means hash/merge offer nothing here, so
-    // these alternatives only compete with the tuple nested loop (inner,
-    // exact tie broken by registration order) or fill shapes with no tuple
-    // implementation at all (semi/anti/full/right-outer, previously
-    // relational fallback). LEFT stays with outer_nested_loop to avoid a
-    // second tie; null-aware anti never reaches the gate (single-key equi
-    // NOT IN always carries an equi pair).
-    built.Add(c::ImplementationRule(
-        "batch_nested_loop", Join(),
-        [](c::GroupId, const c::Memo&, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<BestPlan>& children,
-           const PhysicalProperties& required, const c::RuleContext&) {
-          if (children.size() != 2 || required.require_row_position) {
-            return std::vector<PlanAlternative>{};
-          }
-          return BatchNestedLoopFor(logical.predicate, children[0], children[1],
-                                    std::nullopt,
-                                    /*wrap_selection=*/true);
-        },
-        c::LogicalOperator::kJoin));
-    built.Add(c::ImplementationRule(
-        "batch_nested_loop_semi", c::dsl::SemiJoin(),
-        [](c::GroupId, const c::Memo&, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<BestPlan>& children,
-           const PhysicalProperties& required, const c::RuleContext&) {
-          if (children.size() != 2 || required.require_row_position) {
-            return std::vector<PlanAlternative>{};
-          }
-          return BatchNestedLoopFor(logical.predicate, children[0], children[1],
-                                    SemiJoinKind(),
-                                    /*wrap_selection=*/false);
-        },
-        c::LogicalOperator::kSemiJoin));
-    built.Add(c::ImplementationRule(
-        "batch_nested_loop_anti", c::dsl::AntiJoin(),
-        [](c::GroupId, const c::Memo&, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<BestPlan>& children,
-           const PhysicalProperties& required, const c::RuleContext&) {
-          if (children.size() != 2 || required.require_row_position) {
-            return std::vector<PlanAlternative>{};
-          }
-          return BatchNestedLoopFor(logical.predicate, children[0], children[1],
-                                    AntiJoinKind(),
-                                    /*wrap_selection=*/false);
-        },
-        c::LogicalOperator::kAntiJoin));
-    built.Add(c::ImplementationRule(
-        "batch_nested_loop_outer", OuterJoin(),
-        [](c::GroupId, const c::Memo&, const c::Bindings&,
-           const c::LogicalExpression& logical,
-           const std::vector<BestPlan>& children,
-           const PhysicalProperties& required, const c::RuleContext&) {
-          if (children.size() != 2 || required.require_row_position ||
-              logical.operation != c::LogicalOperator::kOuterJoin ||
-              (logical.join_type != 1 && logical.join_type != 2) ||
-              !logical.predicate || !*logical.predicate) {
-            return std::vector<PlanAlternative>{};
-          }
-          const JoinKind kind = logical.join_type == 1 ? RightOuterJoinKind()
-                                                       : FullOuterJoinKind();
-          return BatchNestedLoopFor(logical.predicate, children[0], children[1],
-                                    kind,
-                                    /*wrap_selection=*/false);
-        },
-        c::LogicalOperator::kOuterJoin));
+    const auto add = [&](const char* n, Pat p, auto fn,
+                         std::optional<LO> op = std::nullopt) {
+      if (!op) {
+        op = p.RootOperation();
+      }
+      built.Add(c::ImplementationRule(
+          n, std::move(p),
+          [fn](GroupId g, const Memo& m, const c::Bindings&, const LE& le,
+               const BPs& ch, const PP& req, const RC& ctx) -> Alts {
+            return fn(RA{g, m, le, ch, req, ctx});
+          },
+          op));
+    };
+    const auto add0 = [&](const char* n, LO op, auto fn) {
+      add(n, Pat::Op(op, {}), fn, op);
+    };
+    const auto add1 = [&](const char* n, Pat p, auto fn) {
+      add(n, std::move(p), [fn](const RA& a) -> Alts {
+        return a.ch.size() == 1 ? fn(a) : Alts{};
+      });
+    };
+    const auto addj = [&](const char* n, Pat p, auto fn) {
+      add(n, std::move(p), [fn](const RA& a) -> Alts {
+        return (a.ch.size() == 2 && !a.req.require_row_position) ? fn(a)
+                                                                 : Alts{};
+      });
+    };
+    const auto ja = [&](const char* n, Pat p, bool h, bool idx, JK k) {
+      addj(n, std::move(p), [=](const RA& a) {
+        return JoinAlternatives(a.m, a.le.children[1], a.le.predicate, a.ch[0],
+                                a.ch[1], a.ctx, h, idx, false, k);
+      });
+    };
+    const auto mj = [&](const char* n, Pat p, JK k) {
+      addj(n, std::move(p), [k](const RA& a) {
+        return MergeJoinAlternative(a.le.predicate, a.ch[0], a.ch[1], a.ctx, k);
+      });
+    };
+    const auto bnl = [&](const char* n, Pat p, std::optional<JK> k, bool wrap) {
+      addj(n, std::move(p), [=](const RA& a) {
+        return BatchNestedLoopFor(a.le.predicate, a.ch[0], a.ch[1], k, wrap);
+      });
+    };
+    add0("relational_ir", LO::kRelational, [](const RA& a) -> Alts {
+      return a.le.relational_statement
+                 ? One(make_shared<RelationalPlan>(a.le.relational_statement,
+                                                   a.le.output_schema),
+                       10000.0, 1000.0)
+                 : Alts{};
+    });
+    add("dummy_scan", d::DummyScan(), [](const RA& a) -> Alts {
+      return a.ch.empty() ? One(make_shared<DummyScanPlan>(), 0, 1) : Alts{};
+    });
+    add("values", d::Values(), ImplValues);
+    add0("derived_plan", LO::kDerivedPlan, [](const RA& a) -> Alts {
+      const Plan& dp = a.le.derived_plan;
+      return (a.ch.empty() && dp)
+                 ? One(dp, ToD(std::max<size_t>(1, dp->AccessRowCount())),
+                       ToD(dp->EmitRowCount()))
+                 : Alts{};
+    });
+    add1("unnest", d::Unnest(), [](const RA& a) {
+      const double rows = a.ch[0].estimated_rows * 10.0;
+      return One(make_shared<UnnestPlan>(
+                     a.ch[0].plan, a.le.predicate.value_or(nullptr),
+                     a.le.unnest_alias, a.le.offset_alias, a.le.output_schema),
+                 rows, rows);
+    });
+    add0("apply", LO::kApply, ImplApply);
+    add0("recursive_cte", LO::kRecursiveCte, ImplRecCte);
+    add("index_scan", d::Scan(), [](const RA& a) {
+      return ScanAlternatives(a.m, a.g, a.le, a.req, a.ctx, true, false);
+    });
+    add("full_scan", d::Scan(), [](const RA& a) {
+      return ScanAlternatives(a.m, a.g, a.le, a.req, a.ctx, false, true);
+    });
+    add1("selection", d::Selection(), ImplSelection);
+    add1("sample", d::Sample(), [](const RA& a) -> Alts {
+      const LE& le = a.le;
+      if (!le.sample_size) {
+        return {};
+      }
+      Plan s = make_shared<SamplePlan>(
+          a.ch[0].plan,
+          TableSampleSpec{le.sample_method, le.sample_unit, le.sample_size,
+                          le.sample_seed, le.partition_by,
+                          le.sample_with_weight, le.sample_weight_alias});
+      const double out = ToD(s->EmitRowCount());
+      return One(std::move(s), a.ch[0].estimated_rows, out);
+    });
+    add1("projection", d::Projection(), ImplProjection);
+    add1("aggregation", d::Aggregation(), ImplAggregation);
+    add("sort_incremental", d::Sort(), [](const RA& a) -> Alts {
+      const auto prep = PrepareSortShape(a.le, a.req, a.ch);
+      Plan inc;
+      double groups = 1.0;
+      if (!prep || prep->elided || prep->keys.size() < 2 ||
+          !c::SatisfiesOrderingCollation(prep->child, a.req) ||
+          !TryBuildIncrementalSort(prep->child, prep->keys, &inc, &groups)) {
+        return {};
+      }
+      return One(std::move(inc),
+                 prep->rows * std::log2(std::max(2.0, prep->rows / groups)),
+                 prep->rows);
+    });
+    add("sort", d::Sort(), [](const RA& a) {
+      return ImplementSortStrategy(SS::kBuffered, a.le, a.ch, a.req, a.ctx);
+    });
+    add("sort_external_merge", d::Sort(), [](const RA& a) {
+      return ImplementSortStrategy(SS::kExternalMerge, a.le, a.ch, a.req,
+                                   a.ctx);
+    });
+    add1("window", d::Window(), ImplWindow);
+    add("topn", d::TopN(), ImplTopN);
+    add1("empty", d::Empty(), [](const RA& a) {
+      return One(make_shared<EmptyPlan>(a.ch[0].plan), 0, 0);
+    });
+    add1("distinct", d::Distinct(), ImplDistinct);
+    add1("sort_distinct", d::Distinct(), ImplSortDistinct);
+    add1("skip_scan_distinct", d::Distinct(), ImplSkipScanDistinct);
+    using SO = SetOperationKind;
+    for (const auto& [name, lo, so] :
+         std::to_array<std::tuple<const char*, LO, SO>>({
+             {"union", LO::kUnion, SO::kUnion},
+             {"union_all", LO::kUnionAll, SO::kUnionAll},
+             {"intersect", LO::kIntersect, SO::kIntersect},
+             {"intersect_all", LO::kIntersectAll, SO::kIntersectAll},
+             {"except", LO::kExcept, SO::kExcept},
+             {"except_all", LO::kExceptAll, SO::kExceptAll},
+         })) {
+      add(
+          name, Pat::Op(lo, {d::Any(), d::Any()}),
+          [lo, so](const RA& a) {
+            return a.le.operation == lo ? ImplSetOp(so, a) : Alts{};
+          },
+          lo);
+    }
+    add1("limit", d::Limit(), ImplLimit);
+    ja("hash_join", d::Join(), true, false, JK::kInner);
+    mj("merge_join", d::Join(), JK::kInner);
+    addj("band_join", d::Join(), [](const RA& a) {
+      return BandJoinAlternative(a.le.predicate, a.ch[0], a.ch[1], JK::kInner,
+                                 a.ctx);
+    });
+    addj("zigzag_join", d::Join(), [](const RA& a) {
+      return ZigZagJoinAlternative(a.le.predicate, a.ch[0], a.ch[1]);
+    });
+    addj("outer_hash_join", d::OuterJoin(), [](const RA& a) {
+      const JK k = a.le.join_type == 1 ? JK::kRightOuter
+                                       : (a.le.join_type == 2 ? JK::kFullOuter
+                                                              : JK::kLeftOuter);
+      auto alts =
+          JoinAlternatives(a.m, a.le.children[1], a.le.predicate, a.ch[0],
+                           a.ch[1], a.ctx, true, false, false, k, true);
+      auto mg =
+          MergeJoinAlternative(a.le.predicate, a.ch[0], a.ch[1], a.ctx, k);
+      alts.insert(alts.end(), std::make_move_iterator(mg.begin()),
+                  std::make_move_iterator(mg.end()));
+      return alts;
+    });
+    addj("cross_join", d::CrossJoin(), [](const RA& a) {
+      return (a.m.JoinGraphConnected() && a.m.HasColumnEqualityConjunct())
+                 ? Alts{}
+                 : JoinAlternatives(a.m, a.le.children[1], std::nullopt,
+                                    a.ch[0], a.ch[1], a.ctx, false, false,
+                                    true);
+    });
+    ja("semi_hash_join", d::SemiJoin(), true, false, JK::kSemi);
+    ja("anti_hash_join", d::AntiJoin(), true, false, JK::kAnti);
+    mj("semi_merge_join", d::SemiJoin(), JK::kSemi);
+    mj("anti_merge_join", d::AntiJoin(), JK::kAnti);
+    ja("index_join", d::Join(), false, true, JK::kInner);
+    addj("late_materialization_join", d::Join(), [](const RA& a) {
+      return LateMaterializationAlternative(a.m, a.le.children[1],
+                                            a.le.predicate, a.ch[0], a.ch[1],
+                                            a.req, a.ctx);
+    });
+    addj("nested_loop_join", d::Join(), [](const RA& a) -> Alts {
+      if (a.le.predicate && *a.le.predicate &&
+          HasCompatEquiPair(*a.le.predicate, a.ch[0].plan, a.ch[1].plan)) {
+        return {};
+      }
+      return JoinAlternatives(a.m, a.le.children[1], a.le.predicate, a.ch[0],
+                              a.ch[1], a.ctx, false, false, true);
+    });
+    addj("outer_nested_loop", d::LeftOuterJoin(), [](const RA& a) -> Alts {
+      const Expr pred = a.le.predicate.value_or(nullptr);
+      const auto* ir = a.ctx.implementation_rules;
+      if (a.le.operation != LO::kOuterJoin || a.le.join_type != 0 || !pred ||
+          IsConst(pred) ||
+          ((!ir || ir->Contains("outer_hash_join")) && !HasQuery(pred) &&
+           HasCompatEquiPair(pred, a.ch[0].plan, a.ch[1].plan))) {
+        return {};
+      }
+      const double prod = a.ch[0].estimated_rows * a.ch[1].estimated_rows;
+      auto pp = make_shared<ProductPlan>(a.ch[0].plan, a.ch[1].plan,
+                                         JK::kLeftOuter, RowEstimate(prod));
+      pp->SetJoinNotes({}, pred);
+      const double est = ToD(pp->EmitRowCount());
+      return One(std::move(pp), prod, est);
+    });
+    bnl("batch_nested_loop", d::Join(), std::nullopt, true);
+    bnl("batch_nested_loop_semi", d::SemiJoin(), JK::kSemi, false);
+    bnl("batch_nested_loop_anti", d::AntiJoin(), JK::kAnti, false);
+    addj("batch_nested_loop_outer", d::OuterJoin(), [](const RA& a) -> Alts {
+      const auto jt = a.le.join_type;
+      if (a.le.operation != LO::kOuterJoin || (jt != 1 && jt != 2) ||
+          !a.le.predicate || !*a.le.predicate) {
+        return {};
+      }
+      return BatchNestedLoopFor(a.le.predicate, a.ch[0], a.ch[1],
+                                jt == 1 ? JK::kRightOuter : JK::kFullOuter,
+                                false);
+    });
     return built;
   }();
   return rules;

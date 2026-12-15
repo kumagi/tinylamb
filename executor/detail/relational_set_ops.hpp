@@ -17,10 +17,6 @@ std::optional<QueryMemoryCharge> ResidentSetCharge(const Relation& left,
 Status DistinctResidentRows(Relation& relation);
 Status ReduceResidentRows(Relation& left, const Relation& right,
                           SetOperationKind operation);
-bool TryConcatenateColumnarUnionAll(Relation& left, Relation& right);
-bool TryColumnarSetOperation(Relation& left, Relation& right,
-                             SetOperationKind operation);
-bool TryColumnarMultiUnion(std::span<Relation*> inputs);
 
 inline bool IsPresenceOnlySetOperation(SetOperationKind kind) {
   return kind == SetOperationKind::kIntersect ||

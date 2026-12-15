@@ -252,6 +252,16 @@ std::string RunOracleIteration(std::mt19937& rng, bool verbose,
                                OracleTrace* trace = nullptr,
                                OracleSession* session = nullptr);
 
+// Populates `trace` cleanly from `rng` without executing any SQL. Used by
+// `RunOracleIteration` and targeted oracle shape sweeps.
+void GenerateOracleTrace(std::mt19937& rng, bool is_fuzz_run, int flavour,
+                         OracleTrace* trace);
+
+// Replays only the `ordinal_order` arm from `trace` on a fresh database.
+std::string ReplayOrdinalOrderTrace(const OracleTrace& trace,
+                                    bool verbose = false,
+                                    bool* skipped = nullptr);
+
 // Replays a trace on a fresh throwaway database and returns "" when all
 // recorded oracles hold, or the mismatch diagnostic.  `skipped`, when
 // non-null, is set when no query ran because the database could not be

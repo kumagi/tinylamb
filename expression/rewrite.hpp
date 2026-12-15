@@ -84,11 +84,7 @@ class ExpressionRule {
         pattern_(std::move(pattern)),
         rewrite_(std::move(rewrite)) {}
 
-  // D6 (docs/design.md): a predicate-ADDING rule applies to the ROOT
-  // conjunct set only.  Firing on inner AND subtrees made such a rule
-  // re-append the same predicate at every level, and the copies re-fed each
-  // other until the pass cap (the "expression rewrite did not converge"
-  // failure on legitimate 3-table joins).
+  // D6: root_only applies to the root conjunct set only (prevents divergence).
   ExpressionRule(std::string name, ExpressionPattern pattern, Rewrite rewrite,
                  bool root_only)
       : name_(std::move(name)),
@@ -122,15 +118,9 @@ class ExpressionRuleSet {
   std::vector<ExpressionRule> rules_;
 };
 
-// True when the tree contains NOT(ordered-comparison) whose schema-typed
-// operands can be IEEE NaN.  NOT(x < y) only equals x >= y when NaN cannot
-// occur: the AST reference evaluates every ordered NaN comparison to FALSE,
-// so NOT(NaN < x) is TRUE while the negated form is FALSE.  The rewrite
-// rules are type-blind, so callers (BytecodeCompiler, scan pre-filtering)
-// use this check to swap in NotComparisonFreeRules().
+// True when tree contains NOT(ordered-cmp) over columns that may be IEEE NaN.
 bool ContainsNotOfOrderedDoubleComparison(const Expression& expression,
                                           const Schema& schema);
-// Default() minus the NaN-unsound not_comparison rule.
 const ExpressionRuleSet& NotComparisonFreeRules();
 
 class ExpressionRewriter {
@@ -138,15 +128,7 @@ class ExpressionRewriter {
   explicit ExpressionRewriter(const ExpressionRuleSet& rules)
       : rules_(&rules) {}
 
-  // D6 (docs/design.md): the pass cap is a safety net.  Tests may shrink it
-  // to exercise the "cap reached -> return last stable form" path without
-  // paying 32 full passes; 0 restores the default.
   void set_pass_limit(size_t passes) { pass_limit_ = passes; }
-
-  // Optional schema context. While a rewrite runs, type-blind rules that
-  // carry documented soundness assumptions (not_comparison's IEEE-NaN gap)
-  // resolve column types against this schema and refuse the rewrite when it
-  // would be unsound. Without a schema the rules behave exactly as before.
   void set_schema(const Schema* schema) { schema_ = schema; }
 
   // Core rewriting with StatusOr propagation. Rewrite/RewriteOnce are the
@@ -198,22 +180,12 @@ class ExpressionRewriter {
     const std::function<bool(const ColumnName&)>& match_column,
     bool bare_column_rejects_null = false);
 
-// A window-function call extracted from a projection, with its assigned
-// hidden output column. Window calls need whole-partition context, so
-// planning hoists each call into a kWindow node emitting this column and
-// rewrites the original site to reference it.
 struct ExtractedWindow {
   Expression call;
   ColumnName output;
 };
-// Replaces every WindowFunctionCallExpression in `expression` with a
-// reference to a fresh `$winN` output column (counter threaded by the
-// caller across items so names stay unique), appending one ExtractedWindow
-// per call in encounter order. Calls shared by structure (identical
-// ToString) map to the same output through `dedup`. Subquery boundaries
-// are never crossed: kQueryExp subtrees are left intact (their windows
-// belong to another scope). Returns nullopt on nested window calls, which
-// no valid query produces.
+// Hoists window calls out into `$winN` references, deduplicated by structure
+// (leaving `kQueryExp` subtrees intact; nullopt on nested window calls).
 [[nodiscard]] std::optional<std::pair<Expression, std::vector<ExtractedWindow>>>
 ExtractWindowCalls(const Expression& expression, size_t* counter,
                    std::unordered_map<std::string, size_t>* dedup);
@@ -240,29 +212,15 @@ class ScopedActiveRewriteSchema {
   const Schema* saved_;
 };
 
-// True when the expression can be evaluated more times without changing
-// results: immutable, non-throwing scalar tree, no volatile functions, and no
-// subquery or aggregate subtrees. A deterministic expression that can still
-// raise (1/0, CAST('abc' AS INT64)) is NOT safe: duplicating or fanning it out
-// changes which branch raises first. Rewrites that duplicate an expression
-// (x + x -> x * 2, predicate fan-out into several FILTER clauses) must gate
-// on this.
+// True when deterministic and cannot raise (safe to duplicate/fan-out).
 [[nodiscard]] bool SafeToReduceEvaluationCount(const Expression& expression);
 [[nodiscard]] bool SafeToReduceEvaluationCountWithSchema(
     const Expression& expression, const Schema& schema);
-// True when any reachable function call is volatile (rand / random / uuid /
-// generate_uuid / newid): a rewrite that changes how often such a call runs
-// also changes its result.  Stable calls (now / current_timestamp / ...) are
-// NOT counted: their within-statement value is fixed once execution starts.
 [[nodiscard]] bool ContainsVolatileCall(const Expression& expression);
 [[nodiscard]] bool ExpressionCannotThrowForPlanner(
     const Expression& expression);
 
-// Executes the JSON_EXTRACT / JSON_QUERY / JSON_VALUE / JSON_EXTRACT_SCALAR /
-// JSON_EXTRACT_ARRAY / JSON_QUERY_ARRAY / JSON_VALUE_ARRAY /
-// JSON_EXTRACT_STRING_ARRAY family on raw JSON text.  Shared by the
-// json_path_constant_fold rule (compile-time fold) and the AST evaluator
-// (row-wise execution) so both paths produce identical results.
+// Shared by compile-time json_path_constant_fold and row-wise AST evaluator.
 StatusOr<Value> EvaluateJsonFunctionCall(std::string_view func_name,
                                          std::string_view json_str,
                                          std::string_view path_str,

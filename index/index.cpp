@@ -1,18 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #include "index.hpp"
 
@@ -32,25 +18,16 @@ std::string Index::GenerateKey(const Row& row) const {
 }
 
 std::unordered_set<slot_t> Index::CoveredColumns() const {
-  std::unordered_set<slot_t> ret;
-  for (const auto& k : sc_.key_) {
-    ret.emplace(k);
-  }
-  for (const auto& k : sc_.include_) {
-    ret.emplace(k);
-  }
+  std::unordered_set<slot_t> ret(sc_.key_.begin(), sc_.key_.end());
+  ret.insert(sc_.include_.begin(), sc_.include_.end());
   return ret;
 }
 
 Encoder& operator<<(Encoder& a, const Index& idx) {
-  a << idx.sc_ << idx.pid_;
-  return a;
+  return a << idx.sc_ << idx.pid_;
 }
 
-Decoder& operator>>(Decoder& e, Index& idx) {
-  e >> idx.sc_ >> idx.pid_;
-  return e;
-}
+Decoder& operator>>(Decoder& e, Index& idx) { return e >> idx.sc_ >> idx.pid_; }
 
 void Index::Dump(std::ostream& o) const {
   o << "Index: " << sc_ << " Root: " << pid_;

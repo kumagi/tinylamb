@@ -1,64 +1,24 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- * Licensed under the Apache License, Version 2.0.
- */
-
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #ifndef TINYLAMB_PLAN_CACHE_HPP
 #define TINYLAMB_PLAN_CACHE_HPP
 
-// Phase 2-1: compiled-plan cache ("prepared plans"), the compiled-plan cache
-// design notes.
-//
-// Key:    SQL fingerprint, database and schema/statistics epoch, optimizer
-//         toggles, and memory settings used to select the physical plan.
-// Value:  a CompiledPlan, one of
-//           (a) kSelect/kUpdate/kDelete: a plan whose bindable literals are
-//               ParameterSlots. Replay binds the incoming values into those
-//               slots and rebuilds index seek keys from the predicate, so a
-//               repeated shape hits regardless of its literals. A SELECT whose
-//               later execution is both slower than 50ms and at least 8x its
-//               first replay is dropped and planned again (parameter sniffing).
-//               Shapes that cannot keep the slots fall back to an
-//               identical-parameter replay and are never permanently retired.
-//           (b) kInsert: a parametric artifact whose bindable literals were
-//               replaced by ParameterSlot placeholders; runtime values are
-//               injected per execution ("prepared" style), so every repeated
-//               INSERT shape hits regardless of its literal values.
-//
-// Invalidation: Database::BumpSchemaEpoch() advances on CREATE TABLE / DROP
-// TABLE / CREATE INDEX / statistics refresh (ANALYZE). Entries whose epoch no
-// longer matches are dropped lazily on lookup and recompiled through the
-// legacy path. Row-count drift between ANALYZEs only skews cost estimates,
-// never results, so it does not need its own invalidation trigger -- with one
-// exception: a *clustered index order* a full scan reports is a measured,
-// revocable proof (plan/full_scan_plan.hpp). A statement planned while such a
-// proof was live may have baked an order assumption into its tree (a folded
-// LIMIT, an incremental sort over the clustered prefix), which a later
-// execution of the cached plan would take at face value. SqlEngine therefore
-// keeps such statements out of this cache: it samples
-// AnyResolvedTableHasClusteredOrder() before optimizing and again before
-// storing, and skips the fill if either sample was true.
-//
-// External retention policy matches the existing sql_template AST cache:
-// entries are advisory process-global state; nothing outside the cache pins
-// them, and eviction simply drops them.
-//
-// Safety valve: any shape the fast path cannot represent (DDL, EXPLAIN,
-// non-deterministic functions like CURRENT_TIMESTAMP, subqueries in INSERT
-// VALUES, relational-route SELECTs) is never stored; lookups miss and the
-// legacy Prepare path runs verbatim.
+// Compiled-plan cache keyed by (fingerprint, database, epoch, opt_bits,
+// memory_settings). Mutable-slot plans stay thread/session-local; INSERT and
+// PreparedValues-backed plans share the 16-shard byte-budgeted global cache.
+// Plans relying on clustered scan order are never cached by SqlEngine.
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
 #include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -76,11 +36,14 @@
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/interval_expression.hpp"
+#include "expression/lambda_expression.hpp"
 #include "expression/parameter_slot.hpp"
+#include "expression/query_expression.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/statement.hpp"
 #include "expression/unary_expression.hpp"
+#include "expression/window_function_expression.hpp"
 #include "plan/plan.hpp"
-#include "query/statement.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
 
@@ -90,239 +53,307 @@ class Table;
 class TableStatistics;
 class Database;
 
-// ---------------------------------------------------------------------------
-// Observability: process-global counters. Tests read deltas; benchmarks can
-// log PlanCacheStats() snapshots to expose hit rates.
-// ---------------------------------------------------------------------------
 struct PlanCacheCounters {
-  std::atomic<uint64_t> hits{0};
-  // A lookup hit is not necessarily executable: specialized OLTP plans bake
-  // constants into their index bounds.  Keep replay and literal-mismatch
-  // counts separate so a busy fingerprint cannot masquerade as a useful
-  // cache hit merely because its last artifact was found.
-  std::atomic<uint64_t> replays{0};
-  std::atomic<uint64_t> parameter_mismatches{0};
-  std::atomic<uint64_t> misses{0};
-  std::atomic<uint64_t> fills{0};
-  std::atomic<uint64_t> evictions{0};
-  std::atomic<uint64_t> epoch_invalidations{0};
-  // The parsed-tree cache (`FindTemplate`/`RememberTemplate` in sql_engine) is
-  // separate from compiled plans and is keyed by the literal-free fingerprint.
-  // `template_fills` counts a stored tree; `template_hits` counts a lookup
-  // whose literals rebound successfully (a failed rebind parses the SQL
-  // verbatim, so it is neither a hit nor a fill).
-  std::atomic<uint64_t> template_fills{0};
-  std::atomic<uint64_t> template_hits{0};
-  // Shard-capacity evictions from the parsed-tree cache (distinct from the
-  // compiled-plan `evictions` above).
-  std::atomic<uint64_t> template_evictions{0};
+  alignas(64) std::atomic<uint64_t> hits{0};
+  alignas(64) std::atomic<uint64_t> replays{0};
+  alignas(64) std::atomic<uint64_t> parameter_mismatches{0};
+  alignas(64) std::atomic<uint64_t> misses{0};
+  alignas(64) std::atomic<uint64_t> fills{0};
+  alignas(64) std::atomic<uint64_t> evictions{0};
+  alignas(64) std::atomic<uint64_t> epoch_invalidations{0};
+  alignas(64) std::atomic<uint64_t> template_fills{0};
+  alignas(64) std::atomic<uint64_t> template_hits{0};
+  alignas(64) std::atomic<uint64_t> template_evictions{0};
 };
 
 inline PlanCacheCounters& PlanCacheStats() {
-  // Function-local statics are initialized thread-safely, and every field of
-  // PlanCacheCounters is std::atomic, so concurrent callers need no extra lock.
   static PlanCacheCounters counters;
   return counters;
 }
 
-// Rebuilds `expression` so every ParameterSlot reads from `values`. Slot-free
-// subtrees are shared under the compiled-plan cache's immutable-tree
-// convention; only nodes on paths carrying slots are copied.
+namespace plan_cache_detail {
+
+inline void Bump(std::atomic<uint64_t>& c) noexcept {
+  c.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Copy-on-write vector transform: allocates only when at least one item
+// reports `diff(orig[i], mapped)` == true.
+template <typename Vec, typename MapFn, typename DiffFn>
+inline bool CowMap(const Vec& orig, Vec* out, MapFn&& map, DiffFn&& diff) {
+  for (size_t i = 0; i < orig.size(); ++i) {
+    auto mapped = map(orig[i]);
+    if (!out->empty()) {
+      out->push_back(std::move(mapped));
+    } else if (diff(orig[i], mapped)) {
+      out->reserve(orig.size());
+      out->insert(out->end(), orig.begin(),
+                  orig.begin() + static_cast<std::ptrdiff_t>(i));
+      out->push_back(std::move(mapped));
+    }
+  }
+  return !out->empty();
+}
+
+}  // namespace plan_cache_detail
+
+// Single-pass bottom-up rebuild so every ParameterSlot reads from `values`;
+// slot-free subtrees are shared by pointer identity.
 inline Expression CloneWithPreparedValues(  // NOLINT(misc-no-recursion)
     const Expression& expression,
     const std::shared_ptr<const PreparedValues>& values) {
-  if (!expression || !ContainsParameterSlot(expression)) {
+  if (!expression) {
     return expression;
   }
+  auto clone = [&](const Expression& e) {
+    return CloneWithPreparedValues(e, values);
+  };
+  auto expr_diff = [](const Expression& a, const Expression& b) {
+    return a.get() != b.get();
+  };
   switch (expression->Type()) {
     case TypeTag::kConstantValue: {
       const auto* slot = dynamic_cast<const ParameterSlot*>(expression.get());
       return slot == nullptr ? expression : slot->Rebind(values);
     }
+    case TypeTag::kColumnValue:
+    case TypeTag::kIntervalExp:
+      return expression;
     case TypeTag::kBinaryExp: {
-      const auto& binary = expression->AsBinaryExpression();
-      return BinaryExpressionExp(
-          CloneWithPreparedValues(binary.Left(), values), binary.Op(),
-          CloneWithPreparedValues(binary.Right(), values));
+      const auto& b = expression->AsBinaryExpression();
+      Expression l = clone(b.Left());
+      Expression r = clone(b.Right());
+      return l.get() == b.Left().get() && r.get() == b.Right().get()
+                 ? expression
+                 : BinaryExpressionExp(std::move(l), b.Op(), std::move(r));
     }
     case TypeTag::kUnaryExp: {
-      const auto& unary = expression->AsUnaryExpression();
-      return UnaryExpressionExp(CloneWithPreparedValues(unary.Child(), values),
-                                unary.Op());
+      const auto& u = expression->AsUnaryExpression();
+      Expression c = clone(u.Child());
+      return c.get() == u.Child().get()
+                 ? expression
+                 : UnaryExpressionExp(std::move(c), u.Op());
     }
     case TypeTag::kAggregateExp: {
-      // P295: rebuild every attribute ContainsParameterSlot descends into
-      // (WHERE filter, HAVING, inner ORDER BY / GROUP BY, secondary and
-      // trailing args), not just (type, child, distinct).
-      return RebuildAggregateAttributes(
+      bool changed = false;
+      Expression rebuilt = RebuildAggregateAttributes(
           expression,
           [&](const Expression& inner) {
-            return CloneWithPreparedValues(inner, values);
+            Expression r = clone(inner);
+            changed = changed || r.get() != inner.get();
+            return r;
           },
           /*ok=*/nullptr);
+      return changed ? rebuilt : expression;
     }
     case TypeTag::kCaseExp: {
-      const auto& searched = expression->AsCaseExpression();
+      const auto& cs = expression->AsCaseExpression();
       std::vector<std::pair<Expression, Expression>> clauses;
-      clauses.reserve(searched.when_clauses_.size());
-      for (const auto& clause : searched.when_clauses_) {
-        clauses.emplace_back(CloneWithPreparedValues(clause.first, values),
-                             CloneWithPreparedValues(clause.second, values));
+      const bool ch = plan_cache_detail::CowMap(
+          cs.when_clauses_, &clauses,
+          [&](const auto& p) {
+            return std::pair{clone(p.first), clone(p.second)};
+          },
+          [](const auto& a, const auto& b) {
+            return a.first.get() != b.first.get() ||
+                   a.second.get() != b.second.get();
+          });
+      Expression els = clone(cs.else_clause_);
+      if (!ch && els.get() == cs.else_clause_.get()) {
+        return expression;
       }
-      return CaseExpressionExp(
-          std::move(clauses),
-          CloneWithPreparedValues(searched.else_clause_, values));
+      if (!ch) {
+        clauses = cs.when_clauses_;
+      }
+      return CaseExpressionExp(std::move(clauses), std::move(els));
     }
     case TypeTag::kInExp: {
       const auto& in = expression->AsInExpression();
+      Expression c = clone(in.child_);
       std::vector<Expression> list;
-      list.reserve(in.list_.size());
-      for (const Expression& item : in.list_) {
-        list.push_back(CloneWithPreparedValues(item, values));
+      const bool ch =
+          plan_cache_detail::CowMap(in.list_, &list, clone, expr_diff);
+      if (!ch && c.get() == in.child_.get()) {
+        return expression;
       }
-      return InExpressionExp(CloneWithPreparedValues(in.child_, values),
-                             std::move(list));
+      if (!ch) {
+        list = in.list_;
+      }
+      return InExpressionExp(std::move(c), std::move(list));
     }
     case TypeTag::kFunctionCallExp: {
       const auto& call = expression->AsFunctionCallExpression();
       std::vector<Expression> args;
-      args.reserve(call.Args().size());
-      for (const Expression& arg : call.Args()) {
-        args.push_back(CloneWithPreparedValues(arg, values));
-      }
-      // FunctionCallExpression is already fully desugared by the frontend:
-      // named arguments (`name => value`) are resolved to positional order,
-      // and `SAFE.<fn>` is represented by a nulliferror(<fn>) expression.
-      // There is no separate SAFE/error-mode metadata to copy. If unrelated
-      // metadata is added to this node later, preserve it in this rebuild (and
-      // the parallel one in expression/parameter_slot.hpp) as well.
-      return FunctionCallExp(call.FuncName(), std::move(args));
+      return plan_cache_detail::CowMap(call.Args(), &args, clone, expr_diff)
+                 ? FunctionCallExp(call.FuncName(), std::move(args))
+                 : expression;
     }
     case TypeTag::kArrayExp: {
-      const auto& array = expression->AsArrayExpression();
-      std::vector<Expression> elements;
-      elements.reserve(array.Elements().size());
-      for (const Expression& element : array.Elements()) {
-        elements.push_back(CloneWithPreparedValues(element, values));
-      }
-      return ArrayExpressionExp(std::move(elements), array.ElementSqlType());
+      const auto& arr = expression->AsArrayExpression();
+      std::vector<Expression> elems;
+      return plan_cache_detail::CowMap(arr.Elements(), &elems, clone, expr_diff)
+                 ? ArrayExpressionExp(std::move(elems), arr.ElementSqlType())
+                 : expression;
     }
     case TypeTag::kCastExp: {
-      const auto& cast = expression->AsCastExpression();
-      return CastExpressionExp(CloneWithPreparedValues(cast.Child(), values),
-                               cast.TargetTypeName(), cast.ReturnNullOnError());
+      const auto& ca = expression->AsCastExpression();
+      Expression c = clone(ca.Child());
+      return c.get() == ca.Child().get()
+                 ? expression
+                 : CastExpressionExp(std::move(c), ca.TargetTypeName(),
+                                     ca.ReturnNullOnError());
+    }
+    case TypeTag::kLambdaExp: {
+      const auto& lam = expression->AsLambdaExpression();
+      Expression b = clone(lam.Body());
+      return b.get() == lam.Body().get() ? expression
+                                         : std::make_shared<LambdaExpression>(
+                                               lam.Parameters(), std::move(b));
+    }
+    case TypeTag::kQueryExp: {
+      const auto& q = expression->AsQueryExpression();
+      Expression t = clone(q.Test());
+      if (t.get() == q.Test().get()) {
+        return expression;
+      }
+      auto r = std::make_shared<QueryExpression>(
+          q.Query(), std::move(t), q.Exists(), q.Negated(), q.Op(), q.Mode());
+      r->SetArrayResult(q.ArrayResult());
+      r->SetArrayElementSqlType(q.ArrayElementSqlType());
+      return Expression{std::move(r)};
+    }
+    case TypeTag::kWindowFunctionExp: {
+      const auto& w = expression->AsWindowFunctionCallExpression();
+      auto map_term = [&](const WindowOrderTerm& t) {
+        WindowOrderTerm cp = t;
+        cp.expression = clone(t.expression);
+        return cp;
+      };
+      auto term_diff = [](const WindowOrderTerm& a, const WindowOrderTerm& b) {
+        return a.expression.get() != b.expression.get();
+      };
+      std::vector<Expression> args, part;
+      std::vector<WindowOrderTerm> iord, ord;
+      const bool ca =
+          plan_cache_detail::CowMap(w.args, &args, clone, expr_diff);
+      const bool cp =
+          plan_cache_detail::CowMap(w.partition_by, &part, clone, expr_diff);
+      const bool ci = plan_cache_detail::CowMap(w.inner_order_by, &iord,
+                                                map_term, term_diff);
+      const bool co =
+          plan_cache_detail::CowMap(w.order_by, &ord, map_term, term_diff);
+      Expression wf = clone(w.where_filter);
+      Expression fs = clone(w.frame_start.offset);
+      Expression fe = clone(w.frame_end.offset);
+      if (!ca && !cp && !ci && !co && wf.get() == w.where_filter.get() &&
+          fs.get() == w.frame_start.offset.get() &&
+          fe.get() == w.frame_end.offset.get()) {
+        return expression;
+      }
+      auto r = std::make_shared<WindowFunctionCallExpression>();
+      auto set_or_copy = [](auto& dst, bool ch, auto& mv, const auto& orig) {
+        if (ch) {
+          dst = std::move(mv);
+        } else {
+          dst = orig;
+        }
+      };
+      r->function = w.function;
+      set_or_copy(r->args, ca, args, w.args);
+      r->where_filter = std::move(wf);
+      r->distinct = w.distinct;
+      set_or_copy(r->inner_order_by, ci, iord, w.inner_order_by);
+      r->inner_limit = w.inner_limit;
+      set_or_copy(r->partition_by, cp, part, w.partition_by);
+      set_or_copy(r->order_by, co, ord, w.order_by);
+      r->frame_unit = w.frame_unit;
+      r->frame_start = {.type = w.frame_start.type, .offset = std::move(fs)};
+      r->frame_end = {.type = w.frame_end.type, .offset = std::move(fe)};
+      r->has_frame = w.has_frame;
+      r->exclusion = w.exclusion;
+      r->respect_nulls = w.respect_nulls;
+      r->ignore_nulls = w.ignore_nulls;
+      return Expression{std::move(r)};
     }
     default:
       return expression;
   }
 }
 
-// True when evaluating `expression` per row could yield different results
-// between executions of the same cached artifact (e.g. CURRENT_TIMESTAMP).
+// Fails closed (`return true`) on subqueries and unknown node kinds.
 inline bool ContainsNonDeterministicCall(  // NOLINT(misc-no-recursion)
     const Expression& expression) {
   if (!expression) {
     return false;
   }
+  auto nd = [](const Expression& e) { return ContainsNonDeterministicCall(e); };
+  auto any_e = [&](const auto& r) { return std::ranges::any_of(r, nd); };
+  auto any_t = [&](const auto& r) {
+    return std::ranges::any_of(
+        r, [&](const WindowOrderTerm& t) { return nd(t.expression); });
+  };
   switch (expression->Type()) {
+    case TypeTag::kConstantValue:
+    case TypeTag::kColumnValue:
+    case TypeTag::kIntervalExp:
+      return false;
     case TypeTag::kFunctionCallExp: {
-      const auto& call = expression->AsFunctionCallExpression();
-      if (GetFunctionVolatility(call.FuncName()) != Volatility::kImmutable) {
-        return true;
-      }
-      return std::ranges::any_of(call.Args(), [](const Expression& arg) {
-        return ContainsNonDeterministicCall(arg);
-      });
+      const auto& c = expression->AsFunctionCallExpression();
+      return GetFunctionVolatility(c.FuncName()) != Volatility::kImmutable ||
+             any_e(c.Args());
     }
     case TypeTag::kBinaryExp: {
-      const auto& binary = expression->AsBinaryExpression();
-      return ContainsNonDeterministicCall(binary.Left()) ||
-             ContainsNonDeterministicCall(binary.Right());
+      const auto& b = expression->AsBinaryExpression();
+      return nd(b.Left()) || nd(b.Right());
     }
     case TypeTag::kUnaryExp:
-      return ContainsNonDeterministicCall(
-          expression->AsUnaryExpression().Child());
+      return nd(expression->AsUnaryExpression().Child());
     case TypeTag::kAggregateExp: {
-      // A non-deterministic call can hide in any of the aggregate's modifiers,
-      // not just its child (cf. the parallel deep scan in ContainsParameterSlot
-      // in expression/parameter_slot.hpp). Missing one here would let a plan
-      // filled with, say, ARRAY_AGG(x ORDER BY RAND()) or SUM(x WHERE f()),
-      // be replayed with the fill-time value.
-      const auto& aggregate = expression->AsAggregateExpression();
-      if (ContainsNonDeterministicCall(aggregate.Child()) ||
-          ContainsNonDeterministicCall(aggregate.SecondaryArg()) ||
-          ContainsNonDeterministicCall(aggregate.WhereFilter()) ||
-          ContainsNonDeterministicCall(aggregate.HavingCondition())) {
-        return true;
-      }
-      for (const Expression& extra : aggregate.TrailingArgs()) {
-        if (ContainsNonDeterministicCall(extra)) {
-          return true;
-        }
-      }
-      return std::ranges::any_of(
-                 aggregate.InnerOrderBy(),
-                 [](const WindowOrderTerm& term) {
-                   return ContainsNonDeterministicCall(term.expression);
-                 }) ||
-             std::ranges::any_of(aggregate.InnerGroupBy(),
-                                 [](const Expression& key) {
-                                   return ContainsNonDeterministicCall(key);
-                                 });
+      const auto& a = expression->AsAggregateExpression();
+      return nd(a.Child()) || nd(a.SecondaryArg()) || nd(a.WhereFilter()) ||
+             nd(a.HavingCondition()) || any_e(a.TrailingArgs()) ||
+             any_t(a.InnerOrderBy()) || any_e(a.InnerGroupBy());
     }
     case TypeTag::kCaseExp: {
-      const auto& searched = expression->AsCaseExpression();
-      for (const auto& clause : searched.when_clauses_) {
-        if (ContainsNonDeterministicCall(clause.first) ||
-            ContainsNonDeterministicCall(clause.second)) {
-          return true;
-        }
-      }
-      return ContainsNonDeterministicCall(searched.else_clause_);
+      const auto& c = expression->AsCaseExpression();
+      return std::ranges::any_of(
+                 c.when_clauses_,
+                 [&](const auto& p) { return nd(p.first) || nd(p.second); }) ||
+             nd(c.else_clause_);
     }
     case TypeTag::kInExp: {
-      const auto& in = expression->AsInExpression();
-      if (ContainsNonDeterministicCall(in.child_)) {
-        return true;
-      }
-      if (std::ranges::any_of(in.list_, [](const Expression& item) {
-            return ContainsNonDeterministicCall(item);
-          })) {
-        return true;
-      }
-      return false;
+      const auto& i = expression->AsInExpression();
+      return nd(i.child_) || any_e(i.list_);
     }
     case TypeTag::kArrayExp:
-      for (const Expression& element :
-           expression->AsArrayExpression().Elements()) {
-        if (ContainsNonDeterministicCall(element)) {
-          return true;
-        }
-      }
-      return false;
+      return any_e(expression->AsArrayExpression().Elements());
     case TypeTag::kCastExp:
-      // A nondeterministic call hidden under a cast must still disqualify
-      // the artifact, or a replay would serve the fill-time value.
-      return ContainsNonDeterministicCall(
-          expression->AsCastExpression().Child());
+      return nd(expression->AsCastExpression().Child());
+    case TypeTag::kLambdaExp:
+      return nd(expression->AsLambdaExpression().Body());
+    case TypeTag::kWindowFunctionExp: {
+      const auto& w = expression->AsWindowFunctionCallExpression();
+      return GetFunctionVolatility(w.function) != Volatility::kImmutable ||
+             nd(w.where_filter) || nd(w.frame_start.offset) ||
+             nd(w.frame_end.offset) || any_e(w.args) || any_e(w.partition_by) ||
+             any_t(w.inner_order_by) || any_t(w.order_by);
+    }
+    case TypeTag::kQueryExp:
     default:
-      return false;
+      return true;
   }
 }
 
-// ---------------------------------------------------------------------------
-// Cached artifact.
-// ---------------------------------------------------------------------------
 struct PlanMemorySettings {
   size_t process_limit;
   size_t operator_limit;
   bool always_spill;
 
   static PlanMemorySettings Current() noexcept {
-    const auto& budget = ProcessMemoryBudget::Global();
-    return {.process_limit = budget.Limit(),
-            .operator_limit = budget.OpMemoryOverrideBytes(),
-            .always_spill = budget.AlwaysSpillEnabled()};
+    const auto& b = ProcessMemoryBudget::Global();
+    return {.process_limit = b.Limit(),
+            .operator_limit = b.OpMemoryOverrideBytes(),
+            .always_spill = b.AlwaysSpillEnabled()};
   }
   bool operator==(const PlanMemorySettings&) const = default;
 };
@@ -330,80 +361,32 @@ struct PlanMemorySettings {
 struct CompiledPlan {
   enum class Kind : uint8_t { kSelect, kInsert, kUpdate, kDelete };
 
-  // Defaulted so the implicit default constructor cannot leave it
-  // uninitialized (every caller overwrites it immediately after).
   Kind kind{Kind::kSelect};
-  // Plans retain Table/Index objects from the database that produced them.
-  // Schema epochs are local to a Database, so an epoch alone cannot prevent a
-  // plan compiled for another database instance from being replayed here.
   const Database* database{nullptr};
   uint64_t epoch{0};
-  // Optimizer/bytecode toggle bitmask active at compile time
-  // (PlanCacheToggleInvalidation.lean).
   uint64_t opt_bits{0};
   PlanMemorySettings memory_settings = PlanMemorySettings::Current();
-  // Fill-time parameter values. When `parameter_slots` is non-empty the plan
-  // is parametric and these values are only the sniffed bindings from the
-  // fill. When it is empty, a non-INSERT hit still requires exact equality.
   std::vector<Value> parameters;
-  // Optimizer-resident slots shared with the plan tree, in parameter order.
-  // Empty when the shape could not be slotized; replay then requires equal
-  // parameters and a miss recompiles without retiring the fingerprint.
   std::vector<Expression> parameter_slots;
-  // First successful SELECT replay's elapsed time. Later replays that are
-  // both above the floor and several times this baseline drop the entry.
   mutable std::atomic<uint64_t> reuse_baseline_ns{0};
-  // A replay that ends in error is not a timing sample, but repeated errors
-  // (spill/OOM under memory pressure) still signal a plan that must be
-  // replanned instead of being replayed forever. A successful replay clears it.
   mutable std::atomic<uint32_t> reuse_error_streak{0};
-  // An immutable SELECT artifact can be shared across workers. Retiring the
-  // artifact itself also prevents another worker from reviving a slow plan.
   mutable std::atomic<bool> retired{false};
-  // Count of live executors currently borrowing this plan (and its mutable
-  // parameter slots). ParameterSlot::Bind() refuses to mutate in place while
-  // any borrowing executor is still alive.
   mutable std::atomic<uint32_t> active_executors{0};
-  // Audited slot-free bounded column read or scalar aggregate. Replay by exact
-  // SQL even when there are no expression literals for the template binder.
   bool immutable_exact_read{false};
-
-  // Specialized tiers: the compiled physical plan.
   std::shared_ptr<PlanBase> plan;
-  // kUpdate/kDelete target table image captured at fill time; DDL is guarded
-  // by the epoch check.
   std::shared_ptr<Table> table;
-
-  // kSelect: every fill-time Table the compiled plan tree borrows. Scan and
-  // join plans embed `const Table&` / `const Index&` captured while optimizing
-  // (indexes live inside their Table), and each referenced Table is owned only
-  // by the fill-time TransactionContext (Database::GetTable deserializes a
-  // fresh instance per call; ctx.tables_ holds its sole shared_ptr). Without
-  // this retention, replaying a hit after the fill transaction ends walks
-  // freed memory -- e.g. IndexScanPlan::EmitExecutor copying the dead Schema.
-  // Planning resolves every relation through TransactionContext::GetTable, so
-  // the snapshot taken after Optimize is a superset of what the plan touches.
+  // Keeps Table/TableStatistics alive beyond the fill transaction (scan plans
+  // embed raw `const Table&` / `const TableStatistics&`).
   std::vector<std::shared_ptr<Table>> retained_tables;
-  // Same story for TableStatistics: scan plans embed `const TableStatistics&`
-  // (e.g. FullScanPlan::stats_), whose shared_ptr lives only in the fill-time
-  // ctx.stats_ cache. ANALYZE/DROP erase that cache, so a replay without
-  // retention reads freed memory (ASan: heap-use-after-free in
-  // TableStatistics::Rows).
   std::vector<std::shared_ptr<TableStatistics>> retained_stats;
 
-  // kSelect: everything the executor-construction tail needs, captured from
-  // the fill-time bound statement so hits replay it without re-binding.
   struct SelectShape {
     std::vector<std::string> column_names;
-    // Parallel to column_names: non-null for unnamed SELECT-list items whose
-    // expression contains ParameterSlots, so replay re-derives the column name
-    // via ToString() after rebinding slots.
     std::vector<Expression> column_name_expressions;
     std::vector<ValueType> column_types;
     std::vector<Column> columns;
     std::vector<Expression> order_expressions;
     std::vector<bool> order_ascending;
-    // Parallels order_expressions; absent entries mean the engine default.
     std::vector<std::optional<bool>> order_nulls_first;
     std::vector<std::pair<Expression, bool>> sort_keys;
     bool distinct{false};
@@ -416,14 +399,11 @@ struct CompiledPlan {
   };
   std::shared_ptr<const SelectShape> select_shape;
 
-  // kInsert: parametric artifact (prepared style). Cells carry ParameterSlot
-  // placeholders in SQL-text order; `reorder` maps provided-cell index to
-  // destination offset when the statement named explicit columns.
   struct InsertShape {
     std::shared_ptr<Table> table;
     Schema schema;
     std::vector<std::vector<Expression>> cells;
-    std::vector<size_t> reorder;  // empty when columns were not named
+    std::vector<size_t> reorder;
     bool has_named_columns{false};
   };
   std::shared_ptr<const InsertShape> insert_shape;
@@ -431,32 +411,404 @@ struct CompiledPlan {
 
 using CompiledPlanPtr = std::shared_ptr<const CompiledPlan>;
 
-// Bindable SELECT/UPDATE/DELETE plans are thread-local: Bind() mutates their
-// slots. INSERT clones its slots per execution. A slot-free bounded ordered
-// column read may also use the global cache; replay requires exact parameters.
+[[nodiscard]] inline size_t EstimateCompiledPlanBytes(
+    std::string_view fingerprint, const CompiledPlan& plan) noexcept {
+  size_t bytes =
+      sizeof(CompiledPlan) + fingerprint.size() + 128U +
+      (plan.plan != nullptr ? 1024U : 0U) +
+      (plan.parameters.size() * sizeof(Value)) +
+      (plan.parameter_slots.size() * (sizeof(Expression) + 96U)) +
+      (plan.retained_tables.size() * (sizeof(std::shared_ptr<Table>) + 512U)) +
+      (plan.retained_stats.size() *
+       (sizeof(std::shared_ptr<TableStatistics>) + 512U));
+  for (const Value& v : plan.parameters) {
+    if (v.type == ValueType::kVarChar || v.type == ValueType::kBytes) {
+      bytes += v.value.varchar_value.size();
+    }
+  }
+  if (plan.select_shape != nullptr) {
+    const auto& s = *plan.select_shape;
+    bytes += sizeof(CompiledPlan::SelectShape) +
+             ((s.column_name_expressions.size() + s.order_expressions.size()) *
+              (sizeof(Expression) + 64U)) +
+             (s.column_types.size() * sizeof(ValueType)) +
+             (s.columns.size() * sizeof(Column)) +
+             (s.order_ascending.size() / 8U) + 8U +
+             (s.order_nulls_first.size() * sizeof(std::optional<bool>)) +
+             (s.sort_keys.size() * (sizeof(std::pair<Expression, bool>) + 64U));
+    for (const std::string& name : s.column_names) {
+      bytes += sizeof(std::string) + name.size();
+    }
+  }
+  if (plan.insert_shape != nullptr) {
+    const auto& ins = *plan.insert_shape;
+    bytes += sizeof(CompiledPlan::InsertShape) +
+             (ins.reorder.size() * sizeof(size_t));
+    for (const auto& row : ins.cells) {
+      bytes += sizeof(std::vector<Expression>) +
+               (row.size() * (sizeof(Expression) + 96U));
+    }
+  }
+  return bytes;
+}
+
+[[nodiscard]] inline bool AreParameterSlotsImmutable(
+    const CompiledPlan& plan) noexcept {
+  return std::ranges::all_of(plan.parameter_slots, [](const Expression& e) {
+    const auto* slot = dynamic_cast<const ParameterSlot*>(e.get());
+    return slot != nullptr && slot->UsesPreparedValues();
+  });
+}
+
+namespace plan_cache_detail {
+
+[[nodiscard]] inline bool ValidateSlotBinding(const ParameterSlot* slot,
+                                              const CompiledPlan& plan,
+                                              const std::vector<Value>& params,
+                                              bool require_mutable) noexcept {
+  if (slot == nullptr || (require_mutable && slot->UsesPreparedValues()) ||
+      slot->Index() >= params.size() ||
+      slot->ExpectedType() != params[slot->Index()].type) {
+    Bump(PlanCacheStats().parameter_mismatches);
+    return false;
+  }
+  if (slot->Index() < plan.parameters.size()) {
+    const Value& fill = plan.parameters[slot->Index()];
+    const Value& in = params[slot->Index()];
+    if (in.IsUnsigned() != fill.IsUnsigned() ||
+        in.IsInterval() != fill.IsInterval() ||
+        in.Collation() != fill.Collation()) {
+      Bump(PlanCacheStats().parameter_mismatches);
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] inline bool MatchesEntry(const CompiledPlanPtr& plan,
+                                       const Database* db, uint64_t epoch,
+                                       uint64_t opt_bits,
+                                       const PlanMemorySettings& mem) noexcept {
+  return plan != nullptr && plan->database == db && plan->epoch == epoch &&
+         plan->opt_bits == opt_bits && plan->memory_settings == mem;
+}
+
+}  // namespace plan_cache_detail
+
+// All-or-nothing validation and in-place rebind of mutable ParameterSlots.
+[[nodiscard]] inline bool RebindPlanParameters(
+    const CompiledPlan& plan, const std::vector<Value>& parameters) noexcept {
+  const size_t n = plan.parameter_slots.size();
+  constexpr size_t kInlineSlots = 16;
+  std::array<ParameterSlot*, kInlineSlots> inline_slots{};
+  std::vector<ParameterSlot*> heap_slots;
+  ParameterSlot** slots = inline_slots.data();
+  if (n > kInlineSlots) {
+    try {
+      heap_slots.resize(n);
+    } catch (...) {
+      return false;
+    }
+    slots = heap_slots.data();
+  }
+  for (size_t i = 0; i < n; ++i) {
+    auto* slot = dynamic_cast<ParameterSlot*>(plan.parameter_slots[i].get());
+    if (!plan_cache_detail::ValidateSlotBinding(slot, plan, parameters, true)) {
+      return false;
+    }
+    slots[i] = slot;
+  }
+  for (size_t i = 0; i < n; ++i) {
+    slots[i]->Bind(parameters[slots[i]->Index()]);
+  }
+  return true;
+}
+
+[[nodiscard]] inline std::shared_ptr<const CompiledPlan::SelectShape>
+CloneSelectShapeForExecution(
+    const CompiledPlan::SelectShape& shape,
+    const std::shared_ptr<const PreparedValues>& values) {
+  auto cloned = std::make_shared<CompiledPlan::SelectShape>(shape);
+  for (Expression& e : cloned->column_name_expressions) {
+    e = CloneWithPreparedValues(e, values);
+  }
+  for (Expression& e : cloned->order_expressions) {
+    e = CloneWithPreparedValues(e, values);
+  }
+  for (auto& [e, asc] : cloned->sort_keys) {
+    (void)asc;
+    e = CloneWithPreparedValues(e, values);
+  }
+  return cloned;
+}
+
+[[nodiscard]] inline CompiledPlanPtr CloneCompiledPlanForExecution(
+    const CompiledPlan& plan, const std::vector<Value>& parameters) {
+  if (plan.kind != CompiledPlan::Kind::kInsert &&
+      !AreParameterSlotsImmutable(plan)) {
+    return nullptr;
+  }
+  for (const Expression& expr : plan.parameter_slots) {
+    if (!plan_cache_detail::ValidateSlotBinding(
+            dynamic_cast<const ParameterSlot*>(expr.get()), plan, parameters,
+            false)) {
+      return nullptr;
+    }
+  }
+  auto values = std::make_shared<const PreparedValues>(parameters);
+  auto copy = std::make_shared<CompiledPlan>();
+  copy->kind = plan.kind;
+  copy->database = plan.database;
+  copy->epoch = plan.epoch;
+  copy->opt_bits = plan.opt_bits;
+  copy->memory_settings = plan.memory_settings;
+  copy->parameters = parameters;
+  copy->parameter_slots.reserve(plan.parameter_slots.size());
+  for (const Expression& s : plan.parameter_slots) {
+    copy->parameter_slots.push_back(CloneWithPreparedValues(s, values));
+  }
+  copy->immutable_exact_read = plan.immutable_exact_read;
+  copy->plan = plan.plan;
+  copy->table = plan.table;
+  copy->retained_tables = plan.retained_tables;
+  copy->retained_stats = plan.retained_stats;
+  if (plan.select_shape != nullptr) {
+    copy->select_shape =
+        CloneSelectShapeForExecution(*plan.select_shape, values);
+  }
+  if (plan.insert_shape != nullptr) {
+    auto ins = std::make_shared<CompiledPlan::InsertShape>(*plan.insert_shape);
+    for (auto& row : ins->cells) {
+      for (Expression& cell : row) {
+        cell = CloneWithPreparedValues(cell, values);
+      }
+    }
+    copy->insert_shape = std::move(ins);
+  }
+  return copy;
+}
+
 extern thread_local std::unordered_map<std::string, CompiledPlanPtr>
     thread_compiled_plans;
-extern thread_local std::unordered_set<std::string>
-    thread_volatile_specialized_plans;
 inline constexpr size_t kThreadCompiledPlanCapacity = 256;
+inline constexpr size_t kSessionCompiledPlanMaxBytes = size_t{16} << 20;
 inline constexpr size_t kVolatileFingerprintCapacity = 1024;
-inline thread_local bool thread_volatile_fingerprints_saturated = false;
 
-// A migrating SQL session exclusively owns its mutable parameter slots.
-// The scheduler must allow at most one active scope per session; unrelated
-// sessions never share these entries, even when their worker changes.
+namespace plan_cache_detail {
+
+template <typename List, typename Index, typename KeyFn>
+inline void RebuildViewIndex(List& lru, Index& index, KeyFn&& key_of) {
+  index.clear();
+  index.reserve(lru.size());
+  for (auto it = lru.begin(); it != lru.end(); ++it) {
+    index.emplace(std::string_view(key_of(*it)), it);
+  }
+}
+
+class VolatileFingerprintLru {
+ public:
+  VolatileFingerprintLru() = default;
+  VolatileFingerprintLru(const VolatileFingerprintLru& o) : lru_(o.lru_) {
+    Rebuild();
+  }
+  VolatileFingerprintLru& operator=(const VolatileFingerprintLru& o) {
+    if (this != &o) {
+      index_.clear();
+      lru_ = o.lru_;
+      Rebuild();
+    }
+    return *this;
+  }
+  VolatileFingerprintLru(VolatileFingerprintLru&&) noexcept = default;
+  VolatileFingerprintLru& operator=(VolatileFingerprintLru&&) noexcept =
+      default;
+  ~VolatileFingerprintLru() = default;
+
+  [[nodiscard]] bool TouchAndContains(std::string_view fp) noexcept {
+    const auto it = index_.find(fp);
+    if (it == index_.end()) {
+      return false;
+    }
+    lru_.splice(lru_.begin(), lru_, it->second);
+    return true;
+  }
+  bool InsertBounded(const std::string& fp, size_t capacity) {
+    if (capacity == 0 || TouchAndContains(fp)) {
+      return false;
+    }
+    while (lru_.size() >= capacity) {
+      const auto victim = std::prev(lru_.end());
+      index_.erase(std::string_view(*victim));
+      lru_.erase(victim);
+    }
+    lru_.push_front(fp);
+    try {
+      index_.emplace(std::string_view(lru_.front()), lru_.begin());
+    } catch (...) {
+      lru_.pop_front();
+      throw;
+    }
+    return true;
+  }
+  bool Erase(std::string_view fp) noexcept {
+    const auto it = index_.find(fp);
+    if (it == index_.end()) {
+      return false;
+    }
+    const auto node = it->second;
+    index_.erase(it);
+    lru_.erase(node);
+    return true;
+  }
+  void Clear() noexcept {
+    index_.clear();
+    lru_.clear();
+  }
+  [[nodiscard]] bool empty() const noexcept { return lru_.empty(); }
+  [[nodiscard]] size_t size() const noexcept { return lru_.size(); }
+  [[nodiscard]] bool contains(std::string_view fp) const noexcept {
+    return index_.contains(fp);
+  }
+  void clear() noexcept { Clear(); }
+  size_t erase(std::string_view fp) noexcept { return Erase(fp) ? 1U : 0U; }
+
+ private:
+  void Rebuild() {
+    RebuildViewIndex(lru_, index_,
+                     [](const std::string& s) -> const auto& { return s; });
+  }
+  std::list<std::string> lru_;
+  std::unordered_map<std::string_view, std::list<std::string>::iterator> index_;
+};
+
+struct SessionLruEntry {
+  std::string key;
+  size_t estimated_bytes{0};
+};
+
+struct SessionPlanLruState {
+  std::list<SessionLruEntry> lru;
+  std::unordered_map<std::string_view, std::list<SessionLruEntry>::iterator>
+      index;
+  size_t cached_bytes{0};
+  size_t max_bytes{kSessionCompiledPlanMaxBytes};
+
+  SessionPlanLruState() = default;
+  SessionPlanLruState(const SessionPlanLruState& o)
+      : lru(o.lru), cached_bytes(o.cached_bytes), max_bytes(o.max_bytes) {
+    Rebuild();
+  }
+  SessionPlanLruState& operator=(const SessionPlanLruState& o) {
+    if (this != &o) {
+      index.clear();
+      lru = o.lru;
+      cached_bytes = o.cached_bytes;
+      max_bytes = o.max_bytes;
+      Rebuild();
+    }
+    return *this;
+  }
+  SessionPlanLruState(SessionPlanLruState&& o) noexcept
+      : lru(std::move(o.lru)),
+        index(std::move(o.index)),
+        cached_bytes(std::exchange(o.cached_bytes, 0)),
+        max_bytes(o.max_bytes) {}
+  SessionPlanLruState& operator=(SessionPlanLruState&& o) noexcept {
+    if (this != &o) {
+      index.clear();
+      lru = std::move(o.lru);
+      index = std::move(o.index);
+      cached_bytes = std::exchange(o.cached_bytes, 0);
+      max_bytes = o.max_bytes;
+    }
+    return *this;
+  }
+  ~SessionPlanLruState() = default;
+
+  void Clear() noexcept {
+    index.clear();
+    lru.clear();
+    cached_bytes = 0;
+  }
+  void SyncIfMapCleared(
+      const std::unordered_map<std::string, CompiledPlanPtr>& plans) noexcept {
+    if (plans.empty() && (!lru.empty() || cached_bytes != 0)) {
+      Clear();
+    }
+  }
+  void Touch(std::string_view key) noexcept {
+    if (const auto it = index.find(key); it != index.end()) {
+      lru.splice(lru.begin(), lru, it->second);
+    }
+  }
+  void Erase(std::string_view key) noexcept {
+    const auto it = index.find(key);
+    if (it == index.end()) {
+      return;
+    }
+    const auto node = it->second;
+    const size_t bytes = node->estimated_bytes;
+    index.erase(it);
+    lru.erase(node);
+    cached_bytes -= std::min(cached_bytes, bytes);
+  }
+  bool EvictLruVictim(
+      std::unordered_map<std::string, CompiledPlanPtr>& plans) noexcept {
+    while (!lru.empty()) {
+      auto victim = std::prev(lru.end());
+      const size_t bytes = victim->estimated_bytes;
+      if (auto idx = index.find(std::string_view(victim->key));
+          idx != index.end()) {
+        index.erase(idx);
+      }
+      const std::string key = std::move(victim->key);
+      lru.erase(victim);
+      cached_bytes -= std::min(cached_bytes, bytes);
+      if (plans.erase(key) > 0) {
+        Bump(PlanCacheStats().evictions);
+        return true;
+      }
+    }
+    if (!plans.empty()) {
+      plans.erase(plans.begin());
+      Bump(PlanCacheStats().evictions);
+      return true;
+    }
+    return false;
+  }
+
+ private:
+  void Rebuild() {
+    RebuildViewIndex(lru, index, [](const SessionLruEntry& e) -> const auto& {
+      return e.key;
+    });
+  }
+};
+
+}  // namespace plan_cache_detail
+
+inline thread_local plan_cache_detail::SessionPlanLruState
+    thread_compiled_plans_lru;
+inline thread_local plan_cache_detail::VolatileFingerprintLru
+    thread_volatile_specialized_plans;
+
 struct PreparedPlanSessionCache {
   std::unordered_map<std::string, CompiledPlanPtr> plans;
-  std::unordered_set<std::string> volatile_fingerprints;
-  bool volatile_fingerprints_saturated = false;
+  plan_cache_detail::SessionPlanLruState lru_state;
+  plan_cache_detail::VolatileFingerprintLru volatile_fingerprints;
+
+  void SetMaxBytesForTest(size_t max_bytes) noexcept {
+    lru_state.max_bytes =
+        max_bytes == 0 ? kSessionCompiledPlanMaxBytes : max_bytes;
+  }
 };
+
 inline thread_local PreparedPlanSessionCache* active_plan_session = nullptr;
+
 class ScopedPreparedPlanSession {
  public:
   explicit ScopedPreparedPlanSession(PreparedPlanSessionCache* session)
-      : previous_(active_plan_session) {
-    active_plan_session = session;
-  }
+      : previous_(std::exchange(active_plan_session, session)) {}
   ~ScopedPreparedPlanSession() { active_plan_session = previous_; }
   ScopedPreparedPlanSession(const ScopedPreparedPlanSession&) = delete;
   ScopedPreparedPlanSession& operator=(const ScopedPreparedPlanSession&) =
@@ -467,84 +819,47 @@ class ScopedPreparedPlanSession {
  private:
   PreparedPlanSessionCache* previous_;
 };
+
 inline auto& CurrentCompiledPlans() {
-  return (active_plan_session != nullptr) ? active_plan_session->plans
-                                          : thread_compiled_plans;
+  return active_plan_session != nullptr ? active_plan_session->plans
+                                        : thread_compiled_plans;
+}
+inline auto& CurrentCompiledPlansLru() {
+  return active_plan_session != nullptr ? active_plan_session->lru_state
+                                        : thread_compiled_plans_lru;
 }
 inline auto& CurrentVolatileFingerprints() {
-  return (active_plan_session != nullptr)
+  return active_plan_session != nullptr
              ? active_plan_session->volatile_fingerprints
              : thread_volatile_specialized_plans;
 }
 
-inline bool& CurrentVolatileFingerprintsSaturated() {
-  return active_plan_session != nullptr
-             ? active_plan_session->volatile_fingerprints_saturated
-             : thread_volatile_fingerprints_saturated;
-}
-
-// A reused SELECT is planned again when a later execution is slower than
-// 50ms and more than 8x the first replay. Point lookups stay cached. A plan
-// that becomes pathologically slow for a new literal is dropped.
 inline constexpr uint64_t kSelectReuseLatencyFloorNs = 50'000'000ULL;
 inline constexpr uint64_t kSelectReuseLatencyFactor = 8;
 
 inline bool SelectReuseExceededThreshold(uint64_t elapsed_ns,
                                          uint64_t baseline_ns) {
-  if (baseline_ns == 0 || elapsed_ns <= kSelectReuseLatencyFloorNs) {
-    return false;
-  }
-  // Guard the product against wraparound: a corrupted/overflowed baseline can
-  // be larger than UINT64_MAX / factor, in which case no measurable elapsed_ns
-  // could ever exceed the true threshold. Letting it wrap would make the
-  // safety valve fire on a tiny bogus threshold instead.
-  if (baseline_ns >
-      std::numeric_limits<uint64_t>::max() / kSelectReuseLatencyFactor) {
-    return false;
-  }
-  return elapsed_ns > baseline_ns * kSelectReuseLatencyFactor;
+  return baseline_ns != 0 && elapsed_ns > kSelectReuseLatencyFloorNs &&
+         baseline_ns <=
+             std::numeric_limits<uint64_t>::max() / kSelectReuseLatencyFactor &&
+         elapsed_ns > baseline_ns * kSelectReuseLatencyFactor;
 }
 
 inline bool IsVolatileSpecializedPlan(const std::string& fingerprint) {
-  return CurrentVolatileFingerprintsSaturated() ||
-         CurrentVolatileFingerprints().contains(fingerprint);
+  return CurrentVolatileFingerprints().TouchAndContains(fingerprint);
 }
-
-// Prepends a fingerprint to the volatile set for the duration of one
-// statement compile (used by the DML subquery fold path), returning true
-// when the entry was freshly added so the caller can demote it later.
 inline bool MarkFingerprintVolatile(const std::string& fingerprint) {
-  if (CurrentVolatileFingerprintsSaturated()) {
-    return false;
-  }
-  auto& fingerprints = CurrentVolatileFingerprints();
-  if (fingerprints.contains(fingerprint)) {
-    return false;
-  }
-  if (fingerprints.size() >= kVolatileFingerprintCapacity) {
-    // Forgetting one mark could resurrect a stale globally cached DML fold.
-    // Saturation therefore disables compiled-plan reuse for this session.
-    // The flag costs constant space and survives every temporary demotion.
-    CurrentVolatileFingerprintsSaturated() = true;
-    fingerprints.clear();
-    return false;
-  }
-  return fingerprints.insert(fingerprint).second;
+  return CurrentVolatileFingerprints().InsertBounded(
+      fingerprint, kVolatileFingerprintCapacity);
 }
-
 inline void DemoteVolatileFingerprint(const std::string& fingerprint,
                                       bool was_fresh) {
   if (was_fresh) {
-    CurrentVolatileFingerprints().erase(fingerprint);
+    CurrentVolatileFingerprints().Erase(fingerprint);
   }
 }
 
-// A compile that folds session data permanently excludes this fingerprint
-// from reuse, including when compilation exits by throwing.
-class
-    ScopedFoldFingerprint {  // NOLINT(cppcoreguidelines-special-member-functions):
-                             // scope-owned cleanup.
-
+class ScopedFoldFingerprint {
  public:
   ScopedFoldFingerprint(const std::string& fingerprint, const bool& folded)
       : fingerprint_(fingerprint),
@@ -555,6 +870,8 @@ class
   }
   ScopedFoldFingerprint(const ScopedFoldFingerprint&) = delete;
   ScopedFoldFingerprint& operator=(const ScopedFoldFingerprint&) = delete;
+  ScopedFoldFingerprint(ScopedFoldFingerprint&&) = delete;
+  ScopedFoldFingerprint& operator=(ScopedFoldFingerprint&&) = delete;
 
  private:
   const std::string& fingerprint_;
@@ -562,278 +879,502 @@ class
   const bool fresh_;
 };
 
-// Lean proof: lean/TinylambOpt/ResearchProofs/PlanCacheToggleInvalidation.lean
-//   (sound)
-[[nodiscard]] inline uint64_t CurrentPlanOptToggleBits() noexcept {
+namespace plan_cache_detail {
+
+[[nodiscard]] inline uint64_t ComputePlanOptToggleBits(
+    bool bytecode_enabled) noexcept {
   auto bits = static_cast<uint64_t>(BytecodeOptToggleBits());
-  if (!BytecodeEnabled()) {
+  if (!bytecode_enabled) {
     bits |= uint64_t{1} << 8U;
   }
-  const auto env_on = [](const char* name) noexcept {
-    const char* v = ::tinylamb::platform::GetEnv(name);
-    return v != nullptr && v[0] != '\0' && v[0] != '0';
+  enum class M : uint8_t { kOn, kStarts1, kSet, kEq0, kTruthy, kEq1 };
+  struct Entry {
+    constexpr Entry(const char* n, uint8_t b, M m) : name(n), bit(b), mode(m) {}
+    const char* name;
+    uint8_t bit;
+    M mode;
   };
-  const auto env_starts_with_1 = [](const char* name) noexcept {
-    const char* v = ::tinylamb::platform::GetEnv(name);
-    return v != nullptr && v[0] == '1';
-  };
-  if (env_on("TINYLAMB_DISABLE_QUALIFY_PUSHDOWN")) {
-    bits |= uint64_t{1} << 9U;
+  static constexpr std::array<Entry, 11> kToggles = {{
+      {"TINYLAMB_DISABLE_QUALIFY_PUSHDOWN", 9, M::kOn},
+      {"TINYLAMB_DISABLE_DISTINCT_ON_TOP1", 10, M::kStarts1},
+      {"TINYLAMB_DISABLE_OUTER_OR_BRANCHES", 11, M::kStarts1},
+      {"TINYLAMB_DISABLE_OUTER_FETCH_TIES", 12, M::kOn},
+      {"TINYLAMB_DISABLE_PACKED_ORDER_KEY", 21, M::kOn},
+      {"TINYLAMB_DISABLE_WINDOW_HALO", 22, M::kOn},
+      {"TINYLAMB_FUSE_SIBLING_AGG", 26, M::kEq0},
+      {"TINYLAMB_DISABLE_LPBOUND", 30, M::kTruthy},
+      {"TINYLAMB_SCALAR_FN_CASCADES", 32, M::kEq1},
+      {"TINYLAMB_DISABLE_EAGER_CTE_COST_GUARD", 33, M::kSet},
+      {"TINYLAMB_DISABLE_GROUPED_PIPELINE", 34, M::kOn},
+  }};
+  for (const Entry& e : kToggles) {
+    bool hit = false;
+    if (e.mode == M::kTruthy) {
+      hit = ::tinylamb::platform::EnvTruthy(e.name);
+    } else if (const char* v = ::tinylamb::platform::GetEnv(e.name);
+               v != nullptr) {
+      hit = (e.mode == M::kSet) ||
+            (e.mode == M::kOn && v[0] != '\0' && v[0] != '0') ||
+            (e.mode == M::kStarts1 && v[0] == '1') ||
+            (e.mode == M::kEq0 && std::string_view(v) == "0") ||
+            (e.mode == M::kEq1 && std::string_view(v) == "1");
+    }
+    if (hit) {
+      bits |= uint64_t{1} << e.bit;
+    }
   }
-  if (env_starts_with_1("TINYLAMB_DISABLE_DISTINCT_ON_TOP1")) {
-    bits |= uint64_t{1} << 10U;
-  }
-  if (env_starts_with_1("TINYLAMB_DISABLE_OUTER_OR_BRANCHES")) {
-    bits |= uint64_t{1} << 11U;
-  }
-  if (env_on("TINYLAMB_DISABLE_OUTER_FETCH_TIES")) {
-    bits |= uint64_t{1} << 12U;
-  }
-  if (env_on("TINYLAMB_DISABLE_OUTER_JOIN_COUNTS")) {
-    bits |= uint64_t{1} << 13U;
-  }
-  if (env_starts_with_1("TINYLAMB_DISABLE_WINDOW_DISTINCT_INVERSE")) {
-    bits |= uint64_t{1} << 14U;
-  }
-  if (env_on("TINYLAMB_DISABLE_NTH_NON_NULL_FRAME")) {
-    bits |= uint64_t{1} << 15U;
-  }
-  if (env_on("TINYLAMB_DISABLE_RANGE_DISTINCT_INDEX")) {
-    bits |= uint64_t{1} << 16U;
-  }
-  if (env_on("TINYLAMB_DISABLE_QUANTIFIED_RANGE_SUMMARY")) {
-    bits |= uint64_t{1} << 17U;
-  }
-  if (env_on("TINYLAMB_DISABLE_DEMAND_SCALAR")) {
-    bits |= uint64_t{1} << 18U;
-  }
-  if (env_on("TINYLAMB_DISABLE_SKYLINE_ANTIJOIN")) {
-    bits |= uint64_t{1} << 19U;
-  }
-  if (env_on("TINYLAMB_DISABLE_INTERVAL_COUNT_SWEEP")) {
-    bits |= uint64_t{1} << 20U;
-  }
-  if (env_on("TINYLAMB_DISABLE_PACKED_ORDER_KEY")) {
-    bits |= uint64_t{1} << 21U;
-  }
-  if (env_on("TINYLAMB_DISABLE_WINDOW_HALO")) {
-    bits |= uint64_t{1} << 22U;
-  }
-  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_GROUPED_JOIN_FUSION") !=
-      nullptr) {
-    bits |= uint64_t{1} << 23U;
-  }
-  if (const char* v =
-          ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_BLOCK_KLEENE");
-      v != nullptr && v[0] == '1') {
-    bits |= uint64_t{1} << 24U;
-  }
-  if (const char* v = ::tinylamb::platform::GetEnv("TINYLAMB_EXEC_ENGINE");
-      v != nullptr && std::string_view(v) == "legacy") {
-    bits |= uint64_t{1} << 25U;
-  }
-  if (const char* v = ::tinylamb::platform::GetEnv("TINYLAMB_FUSE_SIBLING_AGG");
-      v != nullptr && std::string_view(v) == "0") {
-    bits |= uint64_t{1} << 26U;
+  if (const char* v = ::tinylamb::platform::GetEnv("TINYLAMB_GROUPED_ROUTE");
+      v != nullptr && v[0] != '\0') {
+    const std::string_view r(v);
+    bits |= (r == "cascades" ? uint64_t{1} : (r == "relational" ? 2U : 3U))
+            << 36U;
   }
   return bits;
 }
 
+struct CachedPlanOptToggleBits {
+  bool valid{false};
+  uint64_t env_gen{0};
+  bool bytecode_enabled{true};
+  uint64_t bits{0};
+};
+
+[[nodiscard]] inline uint64_t LookupOrComputePlanOptToggleBits(
+    CachedPlanOptToggleBits* cache, std::optional<uint64_t> env_gen,
+    bool bytecode_enabled) noexcept {
+  if (env_gen.has_value() && cache->valid && cache->env_gen == *env_gen &&
+      cache->bytecode_enabled == bytecode_enabled) {
+    return cache->bits;
+  }
+  const uint64_t bits = ComputePlanOptToggleBits(bytecode_enabled);
+  if (env_gen.has_value()) {
+    *cache = {.valid = true,
+              .env_gen = *env_gen,
+              .bytecode_enabled = bytecode_enabled,
+              .bits = bits};
+  }
+  return bits;
+}
+
+}  // namespace plan_cache_detail
+
+// Lean proof: lean/TinylambOpt/ResearchProofs/PlanCacheToggleInvalidation.lean
+[[nodiscard]] inline uint64_t CurrentPlanOptToggleBits() noexcept {
+  thread_local plan_cache_detail::CachedPlanOptToggleBits tl_cache;
+  return plan_cache_detail::LookupOrComputePlanOptToggleBits(
+      &tl_cache, ::tinylamb::platform::EnvGeneration(), BytecodeEnabled());
+}
+
 [[nodiscard]] inline std::string PlanCacheKeyWithOptBits(
     const std::string& fingerprint, uint64_t opt_bits) {
-  if (opt_bits == 0) {
-    return fingerprint;
-  }
-  return fingerprint + "\x1fopt:" + std::to_string(opt_bits);
+  return opt_bits == 0 ? fingerprint
+                       : fingerprint + "\x1fopt:" + std::to_string(opt_bits);
 }
 
 [[nodiscard]] inline std::string PlanCacheKeyWithSettings(
     const std::string& fingerprint, uint64_t opt_bits,
-    const PlanMemorySettings& memory_settings) {
-  std::string key = PlanCacheKeyWithOptBits(fingerprint, opt_bits);
-  key += "\x1fmem:";
-  key += std::to_string(memory_settings.process_limit);
-  key.push_back(',');
-  key += std::to_string(memory_settings.operator_limit);
-  key.push_back(',');
-  key.push_back(memory_settings.always_spill ? '1' : '0');
-  return key;
+    const PlanMemorySettings& mem) {
+  return PlanCacheKeyWithOptBits(fingerprint, opt_bits) +
+         "\x1fmem:" + std::to_string(mem.process_limit) + ',' +
+         std::to_string(mem.operator_limit) + ',' +
+         (mem.always_spill ? '1' : '0');
 }
 
 inline CompiledPlanPtr FindThreadCompiledPlan(
     const std::string& fingerprint, const Database* database, uint64_t epoch,
     uint64_t opt_bits = CurrentPlanOptToggleBits(),
     PlanMemorySettings memory_settings = PlanMemorySettings::Current()) {
-  const std::string key =
-      PlanCacheKeyWithSettings(fingerprint, opt_bits, memory_settings);
-  const auto found = CurrentCompiledPlans().find(key);
-  if (found == CurrentCompiledPlans().end()) {
+  auto& plans = CurrentCompiledPlans();
+  auto& lru = CurrentCompiledPlansLru();
+  lru.SyncIfMapCleared(plans);
+  const auto found = plans.find(
+      PlanCacheKeyWithSettings(fingerprint, opt_bits, memory_settings));
+  if (found == plans.end()) {
     return nullptr;
   }
-  if (found->second->database != database || found->second->epoch != epoch ||
-      found->second->opt_bits != opt_bits ||
-      found->second->memory_settings != memory_settings) {
-    CurrentCompiledPlans().erase(found);
-    PlanCacheStats().epoch_invalidations.fetch_add(1,
-                                                   std::memory_order_relaxed);
-    PlanCacheStats().misses.fetch_add(1, std::memory_order_relaxed);
+  if (!plan_cache_detail::MatchesEntry(found->second, database, epoch, opt_bits,
+                                       memory_settings)) {
+    lru.Erase(found->first);
+    plans.erase(found);
+    plan_cache_detail::Bump(PlanCacheStats().epoch_invalidations);
+    plan_cache_detail::Bump(PlanCacheStats().misses);
     return nullptr;
   }
-  PlanCacheStats().hits.fetch_add(1, std::memory_order_relaxed);
+  lru.Touch(found->first);
+  plan_cache_detail::Bump(PlanCacheStats().hits);
   return found->second;
 }
 
 inline void RememberThreadCompiledPlan(const std::string& fingerprint,
                                        CompiledPlanPtr plan) {
-  const uint64_t opt_bits = plan ? plan->opt_bits : CurrentPlanOptToggleBits();
-  const PlanMemorySettings memory_settings =
-      plan ? plan->memory_settings : PlanMemorySettings::Current();
-  const std::string key =
-      PlanCacheKeyWithSettings(fingerprint, opt_bits, memory_settings);
-  const size_t capacity = kThreadCompiledPlanCapacity;
   auto& plans = CurrentCompiledPlans();
-  if (plans.size() >= capacity && !plans.contains(key)) {
-    // Evict a single entry instead of clearing the entire cache so a burst of
-    // variable-length IN-list shapes (e.g. TPC-C Stock-Level) does not thrash
-    // hot OLTP plans.
-    plans.erase(plans.begin());
+  auto& lru = CurrentCompiledPlansLru();
+  lru.SyncIfMapCleared(plans);
+  const uint64_t opt_bits = plan ? plan->opt_bits : CurrentPlanOptToggleBits();
+  const PlanMemorySettings mem =
+      plan ? plan->memory_settings : PlanMemorySettings::Current();
+  const std::string key = PlanCacheKeyWithSettings(fingerprint, opt_bits, mem);
+  if (plan == nullptr) {
+    lru.Erase(key);
+    plans.erase(key);
+    return;
   }
-  plans.insert_or_assign(key, std::move(plan));
+  const size_t entry_bytes = EstimateCompiledPlanBytes(fingerprint, *plan);
+  if (entry_bytes > lru.max_bytes) {
+    lru.Erase(key);
+    plans.erase(key);
+    return;
+  }
+  if (const auto existing = lru.index.find(key); existing != lru.index.end()) {
+    const auto node = existing->second;
+    lru.cached_bytes = lru.cached_bytes -
+                       std::min(lru.cached_bytes, node->estimated_bytes) +
+                       entry_bytes;
+    node->estimated_bytes = entry_bytes;
+    lru.lru.splice(lru.lru.begin(), lru.lru, node);
+    plans.insert_or_assign(key, std::move(plan));
+    while (lru.cached_bytes > lru.max_bytes && lru.lru.size() > 1 &&
+           lru.EvictLruVictim(plans)) {
+    }
+    return;
+  }
+  const size_t spare = lru.max_bytes - entry_bytes;
+  while ((plans.size() >= kThreadCompiledPlanCapacity ||
+          lru.cached_bytes > spare) &&
+         !plans.empty() && lru.EvictLruVictim(plans)) {
+  }
+  lru.lru.push_front({.key = key, .estimated_bytes = entry_bytes});
+  const auto node = lru.lru.begin();
+  try {
+    lru.index.emplace(std::string_view(node->key), node);
+    plans.insert_or_assign(key, std::move(plan));
+  } catch (...) {
+    if (auto idx = lru.index.find(std::string_view(node->key));
+        idx != lru.index.end()) {
+      lru.index.erase(idx);
+    }
+    lru.lru.pop_front();
+    throw;
+  }
+  lru.cached_bytes += entry_bytes;
 }
 
 inline void StoreThreadCompiledPlan(const std::string& fingerprint,
                                     CompiledPlanPtr plan) {
   RememberThreadCompiledPlan(fingerprint, std::move(plan));
-  PlanCacheStats().fills.fetch_add(1, std::memory_order_relaxed);
+  plan_cache_detail::Bump(PlanCacheStats().fills);
 }
 
 inline void ForgetThreadCompiledPlan(
     const std::string& fingerprint,
     uint64_t opt_bits = CurrentPlanOptToggleBits(),
     PlanMemorySettings memory_settings = PlanMemorySettings::Current()) {
-  CurrentCompiledPlans().erase(
-      PlanCacheKeyWithSettings(fingerprint, opt_bits, memory_settings));
+  auto& plans = CurrentCompiledPlans();
+  auto& lru = CurrentCompiledPlansLru();
+  lru.SyncIfMapCleared(plans);
+  const std::string key =
+      PlanCacheKeyWithSettings(fingerprint, opt_bits, memory_settings);
+  lru.Erase(key);
+  plans.erase(key);
 }
 
-// ---------------------------------------------------------------------------
-// Process-global sharded LRU cache (mirrors the sql_template shard layout).
-// ---------------------------------------------------------------------------
+namespace plan_cache_detail {
+
+template <typename Str>
+struct PlanCacheKeyT {
+  Str fingerprint;
+  uint64_t opt_bits{0};
+  PlanMemorySettings memory_settings{};
+  bool operator==(const PlanCacheKeyT&) const = default;
+};
+using PlanCacheKey = PlanCacheKeyT<std::string>;
+using PlanCacheKeyView = PlanCacheKeyT<std::string_view>;
+
+struct PlanCacheKeyHash {
+  using is_transparent = void;
+  template <typename K>
+  size_t operator()(const K& k) const noexcept {
+    size_t h = std::hash<std::string_view>{}(k.fingerprint);
+    auto mix = [&h](uint64_t v) noexcept {
+      h ^= std::hash<uint64_t>{}(v) + 0x9e3779b97f4a7c15ULL + (h << 6U) +
+           (h >> 2U);
+    };
+    mix(k.opt_bits);
+    mix(static_cast<uint64_t>(k.memory_settings.process_limit));
+    mix(static_cast<uint64_t>(k.memory_settings.operator_limit));
+    mix(k.memory_settings.always_spill ? 1U : 0U);
+    return h;
+  }
+};
+
+struct PlanCacheKeyEqual {
+  using is_transparent = void;
+  template <typename A, typename B>
+  bool operator()(const A& a, const B& b) const noexcept {
+    return a.opt_bits == b.opt_bits && a.memory_settings == b.memory_settings &&
+           a.fingerprint == b.fingerprint;
+  }
+};
+
+}  // namespace plan_cache_detail
+
 class PreparedPlanCache {
  public:
   static constexpr size_t kShards = 16;
-  static constexpr size_t kCapacity = 256;
+  static constexpr size_t kCapacity = 1024;
   static constexpr size_t kCapacityPerShard = kCapacity / kShards;
+  static constexpr size_t kMaxBytes = size_t{64} << 20;
+  static constexpr size_t kMaxBytesPerShard = kMaxBytes / kShards;
 
   static PreparedPlanCache& Instance() {
-    // The function-local static is initialized thread-safely and every access
-    // to its contents goes through a per-shard mutex (Find/Store/Clear), so it
-    // is safe to share across threads without thread_local or an outer lock.
     static PreparedPlanCache cache;
     return cache;
   }
+  PreparedPlanCache(const PreparedPlanCache&) = delete;
+  PreparedPlanCache& operator=(const PreparedPlanCache&) = delete;
+  PreparedPlanCache(PreparedPlanCache&&) = delete;
+  PreparedPlanCache& operator=(PreparedPlanCache&&) = delete;
 
-  // Returns the entry for `fingerprint` when present AND stamped with
-  // `epoch` and `opt_bits`; stale entries are dropped here.
   // Lean proof:
   // lean/TinylambOpt/ResearchProofs/PlanCacheToggleInvalidation.lean
-  //   (sound)
-  CompiledPlanPtr Find(
-      const std::string& fingerprint, const Database* database, uint64_t epoch,
-      uint64_t opt_bits = CurrentPlanOptToggleBits(),
-      PlanMemorySettings memory_settings = PlanMemorySettings::Current()) {
-    const std::string key =
-        PlanCacheKeyWithSettings(fingerprint, opt_bits, memory_settings);
-    Shard& shard = shard_for(key);
+  CompiledPlanPtr Find(std::string_view fingerprint, const Database* database,
+                       uint64_t epoch,
+                       uint64_t opt_bits = CurrentPlanOptToggleBits(),
+                       PlanMemorySettings mem = PlanMemorySettings::Current()) {
+    const KeyView kv{fingerprint, opt_bits, mem};
+    Shard& shard = shard_for(kv);
     std::scoped_lock lock(shard.mutex);
-    const auto found = shard.index.find(key);
+    const auto found = shard.index.find(kv);
     if (found == shard.index.end()) {
-      PlanCacheStats().misses.fetch_add(1, std::memory_order_relaxed);
+      plan_cache_detail::Bump(PlanCacheStats().misses);
       return nullptr;
     }
-    if (found->second->plan == nullptr ||
-        found->second->plan->database != database ||
-        found->second->plan->epoch != epoch ||
-        found->second->plan->opt_bits != opt_bits ||
-        found->second->plan->memory_settings != memory_settings) {
-      shard.lru.erase(found->second);
-      shard.index.erase(found);
-      PlanCacheStats().epoch_invalidations.fetch_add(1,
-                                                     std::memory_order_relaxed);
-      PlanCacheStats().misses.fetch_add(1, std::memory_order_relaxed);
+    const auto it = found->second;
+    if (!plan_cache_detail::MatchesEntry(it->plan, database, epoch, opt_bits,
+                                         mem)) {
+      EraseEntryLocked(shard, it);
+      plan_cache_detail::Bump(PlanCacheStats().epoch_invalidations);
+      plan_cache_detail::Bump(PlanCacheStats().misses);
       return nullptr;
     }
-    shard.lru.splice(shard.lru.begin(), shard.lru, found->second);
-    PlanCacheStats().hits.fetch_add(1, std::memory_order_relaxed);
-    return found->second->plan;
+    shard.lru.splice(shard.lru.begin(), shard.lru, it);
+    plan_cache_detail::Bump(PlanCacheStats().hits);
+    return it->plan;
   }
 
-  void Store(const std::string& fingerprint, CompiledPlanPtr plan) {
-    if (plan == nullptr) {
+  void Store(std::string_view fingerprint, CompiledPlanPtr plan) {
+    if (plan == nullptr || (plan->kind != CompiledPlan::Kind::kInsert &&
+                            !AreParameterSlotsImmutable(*plan))) {
       return;
     }
-    if (plan->kind != CompiledPlan::Kind::kInsert &&
-        !plan->parameter_slots.empty()) {
-      // Mutable ParameterSlot plans must stay thread-/session-local.
-      return;
-    }
-    const uint64_t opt_bits =
-        plan ? plan->opt_bits : CurrentPlanOptToggleBits();
-    const PlanMemorySettings memory_settings =
-        plan ? plan->memory_settings : PlanMemorySettings::Current();
-    const std::string key =
-        PlanCacheKeyWithSettings(fingerprint, opt_bits, memory_settings);
-    Shard& shard = shard_for(key);
+    const size_t entry_bytes = EstimateCompiledPlanBytes(fingerprint, *plan);
+    const size_t cap = max_bytes_per_shard_.load(std::memory_order_acquire);
+    const KeyView kv{fingerprint, plan->opt_bits, plan->memory_settings};
+    Shard& shard = shard_for(kv);
     std::scoped_lock lock(shard.mutex);
-    const auto found = shard.index.find(key);
-    if (found != shard.index.end()) {
-      found->second->plan = std::move(plan);
-      shard.lru.splice(shard.lru.begin(), shard.lru, found->second);
-      PlanCacheStats().fills.fetch_add(1, std::memory_order_relaxed);
+    const auto found = shard.index.find(kv);
+    if (entry_bytes > cap) {
+      if (found != shard.index.end()) {
+        EraseEntryLocked(shard, found->second);
+      }
       return;
     }
-    shard.lru.push_front(
-        CacheEntry{.fingerprint = key, .plan = std::move(plan)});
+    auto evict_until = [&](auto&& cond) {
+      while (cond()) {
+        EraseEntryLocked(shard, std::prev(shard.lru.end()));
+        plan_cache_detail::Bump(PlanCacheStats().evictions);
+      }
+    };
+    if (found != shard.index.end()) {
+      const auto it = found->second;
+      const size_t old_bytes = it->charged_bytes;
+      shard.lru.splice(shard.lru.begin(), shard.lru, it);
+      if (entry_bytes > old_bytes) {
+        const size_t delta = entry_bytes - old_bytes;
+        evict_until([&] {
+          return shard.cached_bytes > cap - delta && shard.lru.size() > 1;
+        });
+        if (!ProcessMemoryBudget::Global().TryReserveNoFault(
+                MemoryPoolKind::kColumnar, delta)) {
+          EraseEntryLocked(shard, it);
+          return;
+        }
+        shard.cached_bytes += delta;
+      } else {
+        const size_t refund = old_bytes - entry_bytes;
+        shard.cached_bytes -= std::min(shard.cached_bytes, refund);
+        ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
+                                              refund);
+      }
+      it->plan = std::move(plan);
+      it->charged_bytes = entry_bytes;
+      plan_cache_detail::Bump(PlanCacheStats().fills);
+      return;
+    }
+    evict_until([&] {
+      return !shard.lru.empty() && (shard.lru.size() >= kCapacityPerShard ||
+                                    shard.cached_bytes > cap - entry_bytes);
+    });
+    if (!ProcessMemoryBudget::Global().TryReserveNoFault(
+            MemoryPoolKind::kColumnar, entry_bytes)) {
+      return;
+    }
+    bool pushed = false;
     try {
-      shard.index.emplace(key, shard.lru.begin());
+      shard.lru.push_front(
+          {.key = {std::string(fingerprint), kv.opt_bits, kv.memory_settings},
+           .plan = std::move(plan),
+           .charged_bytes = entry_bytes});
+      pushed = true;
+      const auto it = shard.lru.begin();
+      shard.index.emplace(KeyView{it->key.fingerprint, it->key.opt_bits,
+                                  it->key.memory_settings},
+                          it);
     } catch (...) {
-      shard.lru.pop_front();
+      if (pushed) {
+        shard.lru.pop_front();
+      }
+      ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
+                                            entry_bytes);
       throw;
     }
-    if (shard.lru.size() > kCapacityPerShard) {
-      shard.index.erase(shard.lru.back().fingerprint);
-      shard.lru.pop_back();
-      PlanCacheStats().evictions.fetch_add(1, std::memory_order_relaxed);
+    shard.cached_bytes += entry_bytes;
+    plan_cache_detail::Bump(PlanCacheStats().fills);
+  }
+
+  bool Erase(std::string_view fingerprint,
+             uint64_t opt_bits = CurrentPlanOptToggleBits(),
+             PlanMemorySettings mem = PlanMemorySettings::Current()) {
+    const KeyView kv{fingerprint, opt_bits, mem};
+    Shard& shard = shard_for(kv);
+    std::scoped_lock lock(shard.mutex);
+    const auto found = shard.index.find(kv);
+    if (found == shard.index.end()) {
+      return false;
     }
-    PlanCacheStats().fills.fetch_add(1, std::memory_order_relaxed);
+    EraseEntryLocked(shard, found->second);
+    return true;
+  }
+
+  size_t EvictDatabase(const Database* db) {
+    if (db == nullptr) {
+      return 0;
+    }
+    size_t evicted = 0;
+    for (Shard& shard : shards_) {
+      std::scoped_lock lock(shard.mutex);
+      for (auto it = shard.lru.begin(); it != shard.lru.end();) {
+        auto cur = it++;
+        if (cur->plan == nullptr || cur->plan->database == db) {
+          EraseEntryLocked(shard, cur);
+          ++evicted;
+        }
+      }
+    }
+    return evicted;
   }
 
   void Clear() {
     for (Shard& shard : shards_) {
       std::scoped_lock lock(shard.mutex);
-      shard.lru.clear();
+      const size_t bytes = std::exchange(shard.cached_bytes, 0);
       shard.index.clear();
+      shard.lru.clear();
+      ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar, bytes);
     }
   }
 
+  size_t Reclaim(size_t target_bytes) noexcept {
+    if (target_bytes == 0) {
+      return 0;
+    }
+    size_t freed = 0;
+    const size_t start =
+        reclaim_cursor_.fetch_add(1, std::memory_order_relaxed) % kShards;
+    for (size_t i = 0; i < kShards && freed < target_bytes; ++i) {
+      Shard& shard = shards_[(start + i) % kShards];
+      std::unique_lock<std::mutex> lock(shard.mutex, std::try_to_lock);
+      while (lock.owns_lock() && !shard.lru.empty() && freed < target_bytes) {
+        auto victim = std::prev(shard.lru.end());
+        freed += victim->charged_bytes;
+        EraseEntryLocked(shard, victim);
+        plan_cache_detail::Bump(PlanCacheStats().evictions);
+      }
+    }
+    return freed;
+  }
+
+  [[nodiscard]] size_t CachedBytes() const {
+    return SumShards([](const Shard& s) { return s.cached_bytes; });
+  }
+  [[nodiscard]] size_t CachedCount() const {
+    return SumShards([](const Shard& s) { return s.lru.size(); });
+  }
+  void SetMaxBytesForTest(size_t total_bytes) noexcept {
+    max_bytes_per_shard_.store(total_bytes == 0
+                                   ? kMaxBytesPerShard
+                                   : std::max<size_t>(1, total_bytes / kShards),
+                               std::memory_order_release);
+  }
+
  private:
+  using KeyView = plan_cache_detail::PlanCacheKeyView;
   struct CacheEntry {
-    std::string fingerprint;
+    plan_cache_detail::PlanCacheKey key;
     CompiledPlanPtr plan;
+    size_t charged_bytes{0};
   };
-  struct Shard {
-    std::mutex mutex;
-    std::list<CacheEntry> lru;  // front = most recently used
-    std::unordered_map<std::string, std::list<CacheEntry>::iterator> index;
+  struct alignas(64) Shard {
+    mutable std::mutex mutex;
+    std::list<CacheEntry> lru;
+    std::unordered_map<KeyView, std::list<CacheEntry>::iterator,
+                       plan_cache_detail::PlanCacheKeyHash,
+                       plan_cache_detail::PlanCacheKeyEqual>
+        index;
+    size_t cached_bytes{0};
   };
 
-  Shard& shard_for(const std::string& fingerprint) {
-    return shards_[std::hash<std::string>{}(fingerprint) % kShards];
+  PreparedPlanCache()
+      : reclaim_hook_(ReclaimStage::kColumnar,
+                      [this](size_t n) { return Reclaim(n); }) {}
+  ~PreparedPlanCache() {
+    reclaim_hook_.Reset();
+    Clear();
+  }
+
+  size_t SumShards(auto&& fn) const {
+    size_t total = 0;
+    for (const Shard& shard : shards_) {
+      std::scoped_lock lock(shard.mutex);
+      total += fn(shard);
+    }
+    return total;
+  }
+
+  static void EraseEntryLocked(Shard& shard,
+                               std::list<CacheEntry>::iterator it) noexcept {
+    const KeyView view{it->key.fingerprint, it->key.opt_bits,
+                       it->key.memory_settings};
+    if (auto idx = shard.index.find(view); idx != shard.index.end()) {
+      shard.index.erase(idx);
+    }
+    const size_t bytes = it->charged_bytes;
+    shard.lru.erase(it);
+    shard.cached_bytes -= std::min(shard.cached_bytes, bytes);
+    ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar, bytes);
+  }
+
+  Shard& shard_for(const KeyView& key) {
+    return shards_[plan_cache_detail::PlanCacheKeyHash{}(key) % kShards];
   }
 
   std::array<Shard, kShards> shards_{};
+  std::atomic<size_t> max_bytes_per_shard_{kMaxBytesPerShard};
+  std::atomic<size_t> reclaim_cursor_{0};
+  ScopedReclaimHook reclaim_hook_;
 };
 
-inline void StoreCompiledPlan(const std::string& fingerprint,
+inline void StoreCompiledPlan(std::string_view fingerprint,
                               CompiledPlanPtr plan) {
   PreparedPlanCache::Instance().Store(fingerprint, std::move(plan));
 }

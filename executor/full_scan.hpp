@@ -1,18 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_FULL_SCAN_HPP
 #define TINYLAMB_FULL_SCAN_HPP
@@ -25,10 +11,10 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/runtime_filter.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/executor_base.hpp"
 #include "expression/expression.hpp"
-#include "table/fragment/fragment.hpp"
 #include "table/iterator.hpp"
 #include "type/column_name.hpp"
 #include "type/row.hpp"
@@ -36,7 +22,6 @@
 namespace tinylamb {
 class Table;
 class Transaction;
-struct TypedCellBatch;
 struct Row;
 struct RowPosition;
 
@@ -63,12 +48,7 @@ class FullScan : public ExecutorBase {
   size_t NextBatch(DataChunk* destination,
                    size_t max_rows = kDefaultVectorSize) override;
   void Dump(std::ostream& o, int indent) const override;
-  StatusOr<bool> TryFoldTypedBatches(
-      const std::function<Status(size_t, const TypedCellBatch&)>& consume);
-  [[nodiscard]] StatusOr<ExecResult> ExecuteLSTableFragment(
-      const Fragment& fragment, Runtime runtime = Runtime::kNative) const;
   [[nodiscard]] const Schema& OutputSchema() const { return output_schema_; }
-  [[nodiscard]] bool WasTypedFolded() const { return typed_folded_; }
   // Accepts a dynamic join filter published by the hash join this scan probes
   // for. `column` is an output-schema slot (translated through `projection_`
   // to a table-schema slot when projected) and the rejection happens inside
@@ -90,6 +70,7 @@ class FullScan : public ExecutorBase {
                             double threshold, bool strict_less);
 
  private:
+  [[nodiscard]] std::optional<slot_t> ResolveTableColumn(slot_t out_col) const;
   void UseRowIterator();
   size_t NextTypedBatch(DataChunk* destination, size_t max_rows);
   Transaction* txn_;
@@ -104,22 +85,11 @@ class FullScan : public ExecutorBase {
   // consumed rows, and installing a filter could only prune them retroactively.
   mutable std::mutex state_mutex_;
   bool started_{false};
-  bool typed_folded_{false};
   // Owns the group so the iterator's raw pointer stays valid for its lifetime.
   std::shared_ptr<const RuntimeFilterGroup> runtime_filter_;
   slot_t runtime_filter_column_{0};
   std::vector<std::shared_ptr<const RuntimeFilterGroup>> extra_runtime_filters_;
-  struct VarcharRuntimeFilterEntry {
-    std::shared_ptr<const RuntimeFilterGroup> group;
-    slot_t output_col{0};
-  };
   std::vector<VarcharRuntimeFilterEntry> varchar_runtime_filters_;
-  struct CompositeRuntimeFilterEntry {
-    std::shared_ptr<const RuntimeFilterGroup> group;
-    std::vector<slot_t> output_cols;
-    std::vector<ValueType> types;
-    std::vector<bool> case_insensitive;
-  };
   std::vector<CompositeRuntimeFilterEntry> composite_runtime_filters_;
   // Owned copy of the schema the projected iterator yields (the table schema
   // when no projection was requested); NextBatch resets chunks to this width.

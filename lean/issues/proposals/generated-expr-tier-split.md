@@ -4,7 +4,7 @@
 
 VARCHAR / JSON / UDF など生成エンジンが直接扱えない式をホスト呼び出しへ逃がしてステージ分割しても、値・NULL・最初のエラーが AST 評価と一致する。
 
-[ProposedGoals/GeneratedExprTierSplit.Goal](../../TinylambOpt/ProposedGoals/GeneratedExprTierSplit.lean) は AST を単純なバイトコード（`push/load/add/host`）へコンパイルしたスタック評価が、木 walker の参照評価と全入力で一致することを要求する。
+[ProposedGoals/GeneratedExprTierSplit.Goal](../../TinylambOpt/JitSimd/GeneratedExprTierSplit.lean) は AST を単純なバイトコード（`push/load/add/host`）へコンパイルしたスタック評価が、木 walker の参照評価と全入力で一致することを要求する。
 
 ## モデルと適用条件
 

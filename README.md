@@ -18,14 +18,39 @@ produces its parser AST, a visitor converts that tree directly to tinylamb
 expressions and relational query nodes, and the resulting plan is executed by
 tinylamb.
 
-Install the ICU development libraries for `uc` and `i18n` before configuring
-(e.g. `libicu-dev` on Ubuntu or Debian).
+Install the required ICU development libraries (`uc` and `i18n`) and the
+recommended performance/compression/JIT dependencies before configuring
+(Ubuntu/Debian):
 
 ```console
-cmake -S . -B build
-cmake --build build -j
-printf 'CREATE TABLE t (k INT64, v VARCHAR); INSERT INTO t VALUES (1, %s);\nSELECT * FROM t WHERE k = 1;\n' "'hello'" | ./build/tinylamb /tmp/demo.db
+sudo apt-get install -y cmake ninja-build clang libicu-dev libzstd-dev libre2-dev llvm-19-dev libjemalloc-dev
 ```
+
+- **Required**: `libicu-dev` (Unicode collation and case folding).
+- **Recommended**: `libzstd-dev` (TLCS Zstandard compression), `libre2-dev`
+  (linear-time regex engine), `llvm-19-dev` (LLVM ORC / PAX compressed JIT
+  kernels), and `libjemalloc-dev` (per-thread allocator caches used by the
+  performance presets).
+
+Standard CMake presets are provided in [`CMakePresets.json`](CMakePresets.json):
+
+| Preset | Build type & key flags | Purpose |
+| --- | --- | --- |
+| `release-perf` | `Release` (`-O3`), `LTO=ON`, `jemalloc`, `ARCH=native`, `LLVM_JIT=ON` | Production / benchmark throughput |
+| `relwithdebinfo-prof` | `RelWithDebInfo`, `-fno-omit-frame-pointer`, `jemalloc`, `ARCH=native`, `LLVM_JIT=ON` | `perf` / flamegraph profiling & daily dev |
+| `debug-asan` | `Debug`, ASan + UBSan (`system` allocator) | Memory/UB safety verification |
+| `debug-tsan` | `Debug`, TSan + `detect_deadlocks=1` (`system` allocator) | Concurrency & lock-order verification |
+
+```console
+cmake --list-presets
+cmake --preset release-perf
+cmake --build --preset release-perf -j
+printf 'CREATE TABLE t (k INT64, v VARCHAR); INSERT INTO t VALUES (1, %s);\nSELECT * FROM t WHERE k = 1;\n' "'hello'" | ./build-release-perf/tinylamb /tmp/demo.db
+```
+
+A plain default build (`cmake -S . -B build && cmake --build build -j`) also
+works and leaves `TINYLAMB_ALLOCATOR=system`, `TINYLAMB_ENABLE_LTO=OFF`, and
+`TINYLAMB_ARCH=""` for portable builds.
 
 `tinylamb` creates the database file on first use; it bootstraps only the
 catalog, so create your tables with DDL before querying.
@@ -232,23 +257,26 @@ and extension examples.
 predicates, constructs a Cascades `SearchEngine`, and delegates join/order
 enumeration to `plan/cascades.cpp` via `RuleSet` / `ImplementationRuleSet`.
 There is no second standalone DP optimizer; `optimizer.cpp` is the façade and
-post-processing layer (aggregates, residual predicates). By default (`TINYLAMB_EXEC_ENGINE`
-unset or `!= legacy`), `SqlEngine` lowers physical plans into a DAG of
-Out-of-Core spillable pipeline stages via `PipelineLowering`
-(`executor/pipeline_lowering.hpp`, sinks in `executor/detail/pipeline/`) or the
-direct `ColumnarTlcsScanExecutor` fast path; grouped queries also route through
+post-processing layer (aggregates, residual predicates). `SqlEngine` lowers
+physical plans into a DAG of Out-of-Core spillable pipeline stages via
+`PipelineLowering` (`executor/pipeline_lowering.hpp`, sinks in
+`executor/detail/pipeline/`); grouped queries also route through
 `TryLowerGroupedStatementToPipeline` (`query/grouped_pipeline_lowering.hpp`). See
 [`ooca-v2.md`](ooca-v2.md) and
 [`docs/environment_variables.md`](docs/environment_variables.md).
 
-**Statement AST:** SQL DML/SELECT shapes live in `query/statement.hpp`
-(executor-side code includes it directly).
+**Statement AST:** SQL DML/SELECT shapes live in `expression/statement.hpp`
+(moved from `query/` in Wave 10 so planner and executor layers depend downward).
 
 **Layer libraries:** `tinylamb_core` is an INTERFACE aggregate over
-`tinylamb_common` → … → `tinylamb_executor` (see `CMakeLists.txt`). The
-layer map, ownership table, and include rules are documented in
-[`ARCHITECTURE.md`](ARCHITECTURE.md); dependency direction is enforced by
-`python3 scripts/check_layering.py`.
+`tinylamb_common` → … → `tinylamb_executor` (see `CMakeLists.txt`). Production
+`tinylamb_sql` excludes the 11 SQL fuzzer harnesses, which live in
+`tinylamb_fuzz_lib` (`tinylamb::fuzz_lib`, `EXCLUDE_FROM_ALL`) and link only
+into fuzzer and replay targets. The layer map, ownership table, include rules,
+and 8 governance merge gates are documented in
+[`ARCHITECTURE.md`](ARCHITECTURE.md); static gates are enforced by
+`check_layering.py`, `check_ooc_invariants.py`, `check_perf_antipatterns.py`,
+`check_code_budget.py`, `check_docs_links.py`, and `check_tlaplus.py`.
 
 **Docs index:** WAL/page format, lock order, recovery, checksum, durability, and
 Value storage notes are under `docs/`. See [`CONTRIBUTING.md`](CONTRIBUTING.md)

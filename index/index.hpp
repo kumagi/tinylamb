@@ -1,18 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_INDEX_HPP
 #define TINYLAMB_INDEX_HPP
@@ -34,10 +20,11 @@ class Decoder;
 class Index {
  public:
   Index() = default;
-  [[nodiscard]] std::string GenerateKey(const Row& row) const;
   Index(std::string_view name, std::vector<slot_t> key, page_id_t pid,
         std::vector<slot_t> include = {}, IndexMode mode = IndexMode::kUnique)
       : sc_(name, std::move(key), std::move(include), mode), pid_(pid) {}
+
+  [[nodiscard]] std::string GenerateKey(const Row& row) const;
   [[nodiscard]] bool IsUnique() const { return sc_.IsUnique(); }
   [[nodiscard]] bool StoresSingleValue() const {
     return sc_.StoresSingleValue();

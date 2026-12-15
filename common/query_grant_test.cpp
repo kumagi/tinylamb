@@ -254,4 +254,223 @@ TEST(QueryGrantTest, SpillableQueryReclaimHookSignalsAndReturnsUnusedGrant) {
   b.ResetForTest(0);
 }
 
+TEST(QueryGrantTest, ActiveWaitersStayZeroOnFastPathAndWakeUnderContention) {
+  auto& b = ProcessMemoryBudget::Global();
+  struct ResetGuard {  // NOLINT(cppcoreguidelines-special-member-functions)
+    ProcessMemoryBudget& budget;
+    ~ResetGuard() { budget.ResetForTest(0); }
+  } reset_guard{b};
+  b.ResetForTest(/*limit_bytes=*/1000, /*storage_limit_bytes=*/0,
+                 /*columnar_limit_bytes=*/0, /*check_rss_pressure=*/false);
+  QueryMemoryCoordinator coord(&b);
+
+  auto fast = coord.AcquireGrant(600, 600, /*wait_timeout_ms=*/50);
+  ASSERT_TRUE(fast.HasValue());
+  EXPECT_EQ(b.ActiveReleaseWaiters(), 0U);
+
+  auto zero_timeout = coord.AcquireGrant(500, 500, /*wait_timeout_ms=*/0);
+  EXPECT_FALSE(zero_timeout.HasValue());
+  EXPECT_EQ(b.ActiveReleaseWaiters(), 0U);
+
+  std::atomic<bool> acquired{false};
+  std::thread waiter([&] {
+    auto g = coord.AcquireGrant(500, 500, /*wait_timeout_ms=*/5000);
+    if (g.HasValue()) {
+      acquired.store(true, std::memory_order_release);
+      g.Value().ReleaseGrant();
+    }
+  });
+  for (int i = 0; i < 200 && b.ActiveReleaseWaiters() == 0U; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  fast.Value().ReleaseGrant();
+  waiter.join();
+
+  EXPECT_TRUE(acquired.load(std::memory_order_acquire));
+  EXPECT_EQ(b.ActiveReleaseWaiters(), 0U);
+}
+
+TEST(QueryGrantTest,
+     ReclaimPreservesTargetWhenGrantIsFullAndEnforcesZeroLimit) {
+  auto& b = ProcessMemoryBudget::Global();
+  struct ResetGuard {  // NOLINT(cppcoreguidelines-special-member-functions)
+    ProcessMemoryBudget& budget;
+    ~ResetGuard() { budget.ResetForTest(0); }
+  } reset_guard{b};
+  b.ResetForTest(/*limit_bytes=*/size_t{4} << 20, /*storage_limit_bytes=*/0,
+                 /*columnar_limit_bytes=*/0, /*check_rss_pressure=*/false);
+  QueryMemoryCoordinator coord(&b);
+  auto g_or = coord.AcquireGrant(size_t{1} << 20, size_t{1} << 20, 50);
+  ASSERT_TRUE(g_or.HasValue());
+  QueryMemoryGrant grant = g_or.MoveValue();
+  const size_t full = grant.GrantedBytes();
+  const size_t first_release = full / 2;
+  const size_t second_release = full - first_release;
+  ASSERT_TRUE(grant.TryConsume(full));
+  Status oom;
+  EXPECT_FALSE(b.TryReserveWithReclaim(
+      MemoryPoolKind::kQuery, b.EffectivePoolMaxBytes(MemoryPoolKind::kQuery),
+      &oom));
+  ASSERT_TRUE(grant.SpillRequested());
+
+  EXPECT_EQ(grant.ReleaseUnusedGrantForReclaim(0), 0U);
+  EXPECT_EQ(grant.GrantedBytes(), full);
+
+  grant.ReleaseConsumed(first_release);
+  EXPECT_EQ(grant.ReleaseUnusedGrantForReclaim(0), first_release);
+  EXPECT_EQ(grant.GrantedBytes(), second_release);
+
+  grant.ReleaseConsumed(second_release);
+  EXPECT_EQ(grant.ReleaseUnusedGrantForReclaim(0), second_release);
+  EXPECT_EQ(grant.GrantedBytes(), 0U);
+  EXPECT_FALSE(grant.Unlimited());
+  EXPECT_FALSE(grant.TryConsume(1));
+
+  grant.ReleaseGrant();
+  EXPECT_FALSE(grant.TryConsume(1));
+}
+
+TEST(QueryGrantTest, ConcurrentTryConsumeAndReclaimNeverExceedGrant) {
+  auto& b = ProcessMemoryBudget::Global();
+  struct ResetGuard {  // NOLINT(cppcoreguidelines-special-member-functions)
+    ProcessMemoryBudget& budget;
+    ~ResetGuard() { budget.ResetForTest(0); }
+  } reset_guard{b};
+  b.ResetForTest(/*limit_bytes=*/size_t{4} << 20, /*storage_limit_bytes=*/0,
+                 /*columnar_limit_bytes=*/0, /*check_rss_pressure=*/false);
+  QueryMemoryCoordinator coord(&b);
+  constexpr size_t kChunk = size_t{64} << 10;
+
+  for (int iter = 0; iter < 64; ++iter) {
+    auto g_or = coord.AcquireGrant(size_t{1} << 20, size_t{1} << 20, 50);
+    ASSERT_TRUE(g_or.HasValue());
+    QueryMemoryGrant grant = g_or.MoveValue();
+    Status oom;
+    EXPECT_FALSE(b.TryReserveWithReclaim(
+        MemoryPoolKind::kQuery, b.EffectivePoolMaxBytes(MemoryPoolKind::kQuery),
+        &oom));
+    std::atomic<size_t> held{0};
+    std::atomic<bool> start{false};
+
+    std::thread c1([&] {
+      while (!start.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      for (int i = 0; i < 8; ++i) {
+        if (grant.TryConsume(kChunk)) {
+          held.fetch_add(kChunk, std::memory_order_relaxed);
+        }
+      }
+    });
+    std::thread c2([&] {
+      while (!start.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      for (int i = 0; i < 8; ++i) {
+        if (grant.TryConsume(kChunk)) {
+          held.fetch_add(kChunk, std::memory_order_relaxed);
+        }
+      }
+    });
+    std::thread reclaimer([&] {
+      while (!start.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      for (int i = 0; i < 8; ++i) {
+        (void)grant.ReleaseUnusedGrantForReclaim(0);
+      }
+    });
+    start.store(true, std::memory_order_release);
+    c1.join();
+    c2.join();
+    reclaimer.join();
+
+    EXPECT_EQ(grant.UsedBytes(), held.load(std::memory_order_relaxed));
+    EXPECT_LE(grant.UsedBytes(), grant.GrantedBytes());
+    EXPECT_EQ(b.QueryUsed(), grant.GrantedBytes());
+
+    grant.ReleaseConsumed(held.load(std::memory_order_relaxed));
+    grant.ReleaseGrant();
+    EXPECT_EQ(b.QueryUsed(), 0U);
+  }
+}
+
+TEST(QueryGrantTest,
+     SpillRequestedResetsAfterReclaimSatisfiedAndPressureSubsides) {
+  auto& b = ProcessMemoryBudget::Global();
+  struct ResetGuard {  // NOLINT(cppcoreguidelines-special-member-functions)
+    ProcessMemoryBudget& budget;
+    ~ResetGuard() { budget.ResetForTest(0); }
+  } reset_guard{b};
+  b.ResetForTest(/*limit_bytes=*/size_t{4} << 20, /*storage_limit_bytes=*/0,
+                 /*columnar_limit_bytes=*/0, /*check_rss_pressure=*/false);
+  QueryMemoryCoordinator coord(&b);
+
+  auto g1_or = coord.AcquireGrant(size_t{2} << 20, size_t{2} << 20, 50);
+  ASSERT_TRUE(g1_or.HasValue());
+  QueryMemoryGrant g1 = g1_or.MoveValue();
+
+  // Push total_used past SoftLimit (3.2 MiB) so UnderMemoryPressure() is true
+  // and a small reservation fails cleanly with a reclaim target within g1's
+  // releasable headroom.
+  const size_t g2_bytes = b.SoftLimit() - (size_t{2} << 20);
+  auto g2_or = coord.AcquireGrant(g2_bytes, g2_bytes, 50);
+  ASSERT_TRUE(g2_or.HasValue());
+  QueryMemoryGrant g2 = g2_or.MoveValue();
+  ASSERT_TRUE(b.UnderMemoryPressure());
+
+  Status oom;
+  EXPECT_FALSE(
+      b.TryReserveWithReclaim(MemoryPoolKind::kQuery, size_t{512} << 10, &oom));
+  EXPECT_TRUE(g1.SpillRequested());
+
+  const size_t reclaimed = g1.ReleaseUnusedGrantForReclaim(size_t{64} << 10);
+  EXPECT_GT(reclaimed, 0U);
+  // Once pressure drops below SoftLimit and g1's reclaim target is met,
+  // spill_requested clears. If pressure was still active when ReleaseUnused
+  // ran, releasing g2 lowers pressure and clears it on the next query check.
+  g2.ReleaseGrant();
+  EXPECT_FALSE(b.UnderMemoryPressure());
+  EXPECT_FALSE(g1.SpillRequested());
+
+  g1.ReleaseGrant();
+}
+
+TEST(QueryGrantTest,
+     LifetimeAnchorSynchronizesDestructionWithConcurrentBatchCache) {
+  auto& b = ProcessMemoryBudget::Global();
+  struct ResetGuard {  // NOLINT(cppcoreguidelines-special-member-functions)
+    ProcessMemoryBudget& budget;
+    ~ResetGuard() { budget.ResetForTest(0); }
+  } reset_guard{b};
+  b.ResetForTest(/*limit_bytes=*/size_t{4} << 20, /*storage_limit_bytes=*/0,
+                 /*columnar_limit_bytes=*/0, /*check_rss_pressure=*/false);
+  QueryMemoryCoordinator coord(&b);
+
+  for (int iter = 0; iter < 64; ++iter) {
+    auto g_or = coord.AcquireGrant(size_t{1} << 20, size_t{512} << 10, 50);
+    ASSERT_TRUE(g_or.HasValue());
+    auto grant = std::make_unique<QueryMemoryGrant>(g_or.MoveValue());
+    QueryMemoryGrant::LocalBatchCache cache(grant.get(), size_t{4} << 10);
+    ASSERT_TRUE(cache.Reserve(size_t{4} << 10));
+    std::atomic<bool> start{false};
+
+    std::thread releaser([&] {
+      while (!start.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      cache.ReleaseAll();
+    });
+    std::thread destroyer([&] {
+      while (!start.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      grant.reset();
+    });
+    start.store(true, std::memory_order_release);
+    releaser.join();
+    destroyer.join();
+  }
+}
+
 }  // namespace tinylamb

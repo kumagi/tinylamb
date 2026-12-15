@@ -6,7 +6,7 @@ Status: accepted（2026-11-16 決定、2026-11-17 P2 実装済み: `common/spill
 
 ## 背景
 
-- 現行の `SpillFile`（`executor/spill_file.hpp`）は 1 インスタンスにつき 1 ファイルを開き、
+- 現行の `SpillFile`（`executor/detail/spill_file.hpp`）は 1 インスタンスにつき 1 ファイルを開き、
   行（`Row`）単位で読み書きする。ランやパーティションが増えるとファイル記述子が足りなくなる。
 - 元の設計（`ooca.md`）はスピル管理を `executor/detail/` に置いたが、同じ設計で
   `transaction/`（書き込みセット、未コミットページ）、`table/`、`page/`（LSM のコンパクション）
@@ -32,12 +32,12 @@ Status: accepted（2026-11-16 決定、2026-11-17 P2 実装済み: `common/spill
 3. 一時ファイルは、作成した直後に名前を消す。プロセスが落ちれば OS が回収するので、
    起動時の残骸掃除が要らない。名前を消したファイルを扱えない環境（Windows）では、
    閉じたときに削除される指定で開く。この差は `common/platform/file_io` に閉じ込める。
-4. 置き場は `SpillStore` 専用の `TINYLAMB_TEMP_DIR`（`common/spill/spill_store.cpp` 匿名名前空間の自由関数 `ResolveTempDir(const SpillStoreOptions&)`）を使う。共通の `ProcessMemoryBudget::ResolveTempDirectory()` は別の目的の解決器であり、`SpillStore` は経由しない。この ADR の Status 行・`docs/environment_variables.md` の記載と一致させる。
+4. 置き場は `ResolveTempDir(const SpillStoreOptions&)`（`common/spill/spill_store.cpp`）で決定する。明示指定された `options.temp_dir` があればそれを優先し、未指定時は `TINYLAMB_TEMP_DIR` を確認したうえで、共通の `ProcessMemoryBudget::ResolveTempDirectory()`（`TINYLAMB_TEMP`・既定 temp ディレクトリ・OS 一時領域）へ委譲する。この ADR の Status 行・`docs/environment_variables.md` の記載と一致させる。
 5. ディスク使用量の上限 `TINYLAMB_TEMP_LIMIT_BYTES` を新設する。超えたら `kNoSpace`。
 6. I/O バッファのメモリは、使う側の予約から払う（[ADR 0003](0003-memory-budget-thresholds.md)）。
 7. 書き終えたブロックは `AdviseDontNeed` でページキャッシュから外す。
 8. ストレージのページプールは通さない。ページ層の作り直しが終わるまで依存させない。
-9. 圧縮、`O_DIRECT`、非同期 I/O は入れない。必要になってから別の ADR にする。
+9. `SpillStore` 層自体は圧縮、`O_DIRECT`、非同期 I/O を持たない（`O_DIRECT` や非同期 I/O が必要になった場合は別 ADR とする。なお上位実行層の `executor/detail/ooc/chunk_codec.cpp` はチャンク直列化時に Constant / Dictionary / RLE / FOR+BitPacking 圧縮を行う）。
 
 ## 検討した案
 

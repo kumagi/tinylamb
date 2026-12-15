@@ -8,7 +8,7 @@
 
 #include "common/spill/spill_store.hpp"
 #include "common/status_or.hpp"
-#include "executor/data_chunk.hpp"
+#include "expression/data_chunk.hpp"
 
 namespace tinylamb {
 

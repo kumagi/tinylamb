@@ -68,6 +68,18 @@ void TestProtocolU64RoundTrip() {
   std::string truncated(7, '\0');
   const auto* tp = reinterpret_cast<const uint8_t*>(truncated.data());
   CHECK(!distcomp::ReadU64(tp, tp + truncated.size(), extra));
+
+  // RecvFrame enforces custom / pre-auth frame byte limits before allocating.
+  int sp[2] = {-1, -1};
+  CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+  distcomp::ScopedFd read_fd(sp[0]);
+  distcomp::ScopedFd write_fd(sp[1]);
+  const uint32_t oversized_net = htonl(distcomp::kMaxPreAuthFrameBytes + 1U);
+  CHECK(distcomp::WriteAll(write_fd.fd, &oversized_net, sizeof(oversized_net)));
+  write_fd.Reset();
+  std::string recv_buf;
+  CHECK(!distcomp::RecvFrame(read_fd.fd, recv_buf, std::nullopt, nullptr,
+                             distcomp::kMaxPreAuthFrameBytes));
 }
 
 void TestCompletedReplayDeduplicates() {
@@ -531,6 +543,17 @@ void TestWorkerEndToEndDeduplication(const std::string& worker_bin) {
   DecodedResponse d_fifo = DecodeWorkerResponse(fifo_resp);
   CHECK(d_fifo.exit_code != 0);
   CHECK(d_fifo.err.find("non-regular") != std::string::npos);
+
+  // 8. Oversized pre-auth frame header is rejected before reading payload.
+  {
+    const int fd10 = ConnectLocalhost(port);
+    CHECK(fd10 >= 0);
+    const distcomp::ScopedFd fd10_guard(fd10);
+    const uint32_t big_len = htonl(distcomp::kMaxPreAuthFrameBytes + 1U);
+    CHECK(distcomp::WriteAll(fd10, &big_len, sizeof(big_len)));
+    std::string dropped;
+    CHECK(!distcomp::RecvFrame(fd10, dropped));
+  }
 
   // 7. Mid-frame partial header + SIGTERM (#39687): worker must shut down
   // cleanly within 2 seconds instead of hanging in RecvFrame.

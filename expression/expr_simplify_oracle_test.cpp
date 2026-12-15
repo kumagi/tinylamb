@@ -1,6 +1,4 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#include "expression/expr_simplify_oracle.hpp"
-
 #include <cstdint>
 #include <limits>
 #include <random>
@@ -8,6 +6,7 @@
 #include <string>
 
 #include "common/constants.hpp"
+#include "expression/expr_simplify_fuzzer_oracle.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/rewrite.hpp"

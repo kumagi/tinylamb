@@ -11,7 +11,7 @@
 - 第2部のファイルパスは `part2-rules/<種別>/<rule-name>.md`(表では種別列で省略)。
 - 分類(A〜K など)は暫定。執筆時に前後してもよい(AGENTS.md §11)。
 
-進捗サマリ: 全 182 ファイル（基礎編 7、第 2 部 173 [論理解説 91・実装解説 46・式個別 36]、管理文書 2。2026-12-12 照合）の原稿を作成済み。現行コードの登録数は 95 論理・46 物理ルールで、解説ファイル数とは一致しない。
+進捗サマリ: 全 189 ファイル（基礎編 7、第 2 部 180 [論理解説 98（現行 95 本 + 統合済み旧解説 3 本）・実装解説 46・式個別 36]、管理文書 2。2026-12-14 照合）の原稿を作成済み。現行コードの登録数は 95 論理・46 物理ルールで、全 95 本の論理ルールに個別章が存在します。
 2026-09-20 に全原稿の日本語を再点検し、敬体の統一、重複の削除、直訳調・冗長表現の修正を実施した。内容とコード引用のレビュー状況は、以下の表にある各章の状態で管理する。
 
 ## 第1部 基礎編(`part1-foundations/`)
@@ -70,7 +70,7 @@
 | `push_filter_through_left_join_left_side` | B フィルタ | draft |
 | `push_selection_through_projection` | B フィルタ | draft |
 | `push_selection_through_aggregation` | B フィルタ | draft |
-| `infer_join_predicates` | B フィルタ | [等式](part2-rules/logical/infer_join_predicates.md)・[範囲ほか](part2-rules/logical/inferred_inequality_pushdown.md) |
+| `infer_join_predicates` | B フィルタ | [統合後](part2-rules/logical/infer_join_predicates.md)（旧: [範囲ほか](part2-rules/logical/inferred_inequality_pushdown.md)） |
 | `infer_filter_from_equivalence_class` | B フィルタ | draft |
 | `join_predicate_transitivity` | B フィルタ | draft |
 | `dynamic_filter_pushdown_join` | B フィルタ | draft |
@@ -119,7 +119,7 @@
 | `full_outer_join_decomposition` | H 結合種別 | draft |
 | `outer_to_inner_join_on_null_rejecting_filter` | H 結合種別 | draft |
 | `in_list_to_semi_join` | H 結合種別 | draft |
-| `setop_to_existence_join` | H 結合種別 | [INTERSECT](part2-rules/logical/intersect_to_semijoin.md)・[EXCEPT](part2-rules/logical/except_to_antijoin.md) |
+| `setop_to_existence_join` | H 結合種別 | [統合後](part2-rules/logical/setop_to_existence_join.md)（旧: [INTERSECT](part2-rules/logical/intersect_to_semijoin.md)・[EXCEPT](part2-rules/logical/except_to_antijoin.md)） |
 | `push_semi_join_through_inner_join` | H 結合種別 | draft |
 | `push_filter_past_setop` | J 集合演算 | draft |
 | `union_to_union_all_plus_distinct` | J 集合演算 | draft |
@@ -142,12 +142,12 @@
 | `constant_unnest_to_values` | 現行登録 | draft |
 | `limit_prefix_ordered_window` | 現行登録 | draft |
 | `limit_prefix_unordered_window` | 現行登録 | draft |
-| `disjoint_union_group_by_bypass` | 現行登録 | 未執筆 |
-| `outer_to_anti_join_through_inner_join` | 現行登録 | 未執筆 |
-| `self_join_agg_to_window` | 現行登録 | 未執筆 |
-| `eager_distinct_fact_keys_before_join` | 現行登録 | 未執筆 |
-| `limit_push_through_proven_one_to_one_join` | 現行登録 | 未執筆 |
-| `push_extended_selection_through_aggregation` | 現行登録 | 未執筆 |
+| `disjoint_union_group_by_bypass` | F 集約 | [draft](part2-rules/logical/disjoint_union_group_by_bypass.md) |
+| `outer_to_anti_join_through_inner_join` | H 結合種別 | [draft](part2-rules/logical/outer_to_anti_join_through_inner_join.md) |
+| `self_join_agg_to_window` | G ウィンドウ | [draft](part2-rules/logical/self_join_agg_to_window.md) |
+| `eager_distinct_fact_keys_before_join` | F 集約 | [draft](part2-rules/logical/eager_distinct_fact_keys_before_join.md) |
+| `limit_push_through_proven_one_to_one_join` | E LIMIT/SORT | [draft](part2-rules/logical/limit_push_through_proven_one_to_one_join.md) |
+| `push_extended_selection_through_aggregation` | B フィルタ | [draft](part2-rules/logical/push_extended_selection_through_aggregation.md) |
 
 ### 実装 Rule(46 本)
 

@@ -5,10 +5,15 @@
 // rows print only after the durability barrier.
 
 #ifndef _WIN32
+#include <fcntl.h>
+#include <signal.h>
+#include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
+extern char** environ;
 #endif
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <filesystem>
@@ -194,7 +199,6 @@ class CliMainTest : public ::testing::Test {
  protected:  // NOLINT(readability-redundant-access-specifiers)
   std::filesystem::path dir_;
 
- private:
   static std::filesystem::path BinaryPath(std::string_view name) {
     const std::filesystem::path self =
         tinylamb::platform::CurrentExecutablePath();
@@ -502,6 +506,169 @@ TEST_F(CliMainTest, UsageMentionsDatabaseNamePrefixAndStripsDotDbSuffix) {
 
   EXPECT_EQ(read_code, 0) << err;
   EXPECT_NE(out.find("[42]"), std::string::npos) << out;
+}
+
+TEST_F(CliMainTest, DoubleDashAllowsLeadingDashDatabaseName) {
+  std::string out;
+  std::string err;
+  const std::filesystem::path dash_db = dir_ / "-leading-dash";
+
+  const int code = RunCliRaw(
+      "CREATE TABLE t (k INT64); INSERT INTO t VALUES (7); "
+      "SELECT k FROM t;",
+      "-- " + ShellQuote(dash_db.string()), dir_ / "stdout", &out, &err);
+
+  EXPECT_EQ(code, 0) << err;
+  EXPECT_NE(out.find("[7]"), std::string::npos) << out;
+  EXPECT_TRUE(std::filesystem::exists(dir_ / "-leading-dash.db")) << err;
+}
+
+TEST_F(CliMainTest, ZeroArgcExitsCleanlyWithoutUnderflow) {
+#ifdef _WIN32
+  GTEST_SKIP() << "POSIX posix_spawn with empty argv is unavailable on Windows";
+#else
+  const std::filesystem::path exe = BinaryPath("tinylamb");
+  ASSERT_FALSE(exe.empty());
+  ASSERT_TRUE(std::filesystem::exists(exe));
+
+  int devnull = ::open("/dev/null", O_RDWR);
+  ASSERT_GE(devnull, 0);
+  posix_spawn_file_actions_t actions;
+  ASSERT_EQ(::posix_spawn_file_actions_init(&actions), 0);
+  ASSERT_EQ(::posix_spawn_file_actions_adddup2(&actions, devnull, STDIN_FILENO),
+            0);
+  ASSERT_EQ(
+      ::posix_spawn_file_actions_adddup2(&actions, devnull, STDOUT_FILENO), 0);
+  ASSERT_EQ(
+      ::posix_spawn_file_actions_adddup2(&actions, devnull, STDERR_FILENO), 0);
+  char* empty_argv[] = {nullptr};
+  pid_t pid = -1;
+  const int rc =
+      ::posix_spawn(&pid, exe.c_str(), &actions, nullptr, empty_argv, environ);
+  ::posix_spawn_file_actions_destroy(&actions);
+  ::close(devnull);
+  ASSERT_EQ(rc, 0);
+  int status = 0;
+  ASSERT_EQ(::waitpid(pid, &status, 0), pid);
+
+  ASSERT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(WEXITSTATUS(status), 2);
+#endif
+}
+
+TEST_F(CliMainTest, LargeReadOnlySelectStreamsOutputAcrossChunkBoundaries) {
+  std::string out;
+  std::string err;
+  // Seed 20,000 rows with ~20-byte text payload (> 400 KiB output, crossing
+  // the 256 KiB direct streaming chunk threshold).
+  ASSERT_EQ(
+      RunCli("CREATE TABLE big (k INT64, v VARCHAR);"
+             "INSERT INTO big "
+             "WITH RECURSIVE seq AS ("
+             "  SELECT 1 AS n UNION ALL SELECT n + 1 FROM seq WHERE n < 200"
+             ") SELECT (a.n - 1) * 100 + b.n, 'row_payload_value' "
+             "FROM seq a, seq b WHERE b.n <= 100;",
+             &out, &err),
+      0)
+      << err;
+
+  const int read_code = RunCli("SELECT k, v FROM big ORDER BY k;", &out, &err);
+
+  ASSERT_EQ(read_code, 0) << err;
+  const size_t line_count =
+      static_cast<size_t>(std::count(out.begin(), out.end(), '\n'));
+  EXPECT_EQ(line_count, 20000U);
+  EXPECT_NE(out.find("[1, \"row_payload_value\"]\n"), std::string::npos);
+  EXPECT_NE(out.find("[20000, \"row_payload_value\"]\n"), std::string::npos);
+}
+
+TEST_F(CliMainTest, SigintCancelsStreamingQueryInFlight) {
+#ifdef _WIN32
+  GTEST_SKIP() << "POSIX SIGINT test is unavailable on Windows";
+#else
+  std::string out;
+  std::string err;
+  ASSERT_EQ(
+      RunCli("CREATE TABLE s (k INT64, v VARCHAR);"
+             "INSERT INTO s "
+             "WITH RECURSIVE seq AS ("
+             "  SELECT 1 AS n UNION ALL SELECT n + 1 FROM seq WHERE n < 400"
+             ") SELECT n, 'streaming_payload_0123456789' FROM seq;",
+             &out, &err),
+      0)
+      << err;
+
+  const std::filesystem::path exe = BinaryPath("tinylamb");
+  ASSERT_FALSE(exe.empty());
+  const std::filesystem::path input = dir_ / "stream_sigint.sql";
+  const std::filesystem::path stderr_path = dir_ / "stream_sigint.err";
+  {
+    std::ofstream in(input, std::ios::binary);
+    ASSERT_TRUE(in.is_open());
+    // 400^3 = 64M rows: streams immediately across 256 KiB chunks so the first
+    // chunk arrives while NextBatch is still in flight.
+    in << "SELECT a.k, b.k, c.v FROM s a, s b, s c;\n";
+  }
+  int out_pipe[2]{-1, -1};
+  ASSERT_EQ(::pipe(out_pipe), 0);
+  int in_fd = ::open(input.c_str(), O_RDONLY);
+  ASSERT_GE(in_fd, 0);
+  int err_fd = ::open(stderr_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  ASSERT_GE(err_fd, 0);
+  posix_spawn_file_actions_t actions;
+  ASSERT_EQ(::posix_spawn_file_actions_init(&actions), 0);
+  ASSERT_EQ(::posix_spawn_file_actions_adddup2(&actions, in_fd, STDIN_FILENO),
+            0);
+  ASSERT_EQ(
+      ::posix_spawn_file_actions_adddup2(&actions, out_pipe[1], STDOUT_FILENO),
+      0);
+  ASSERT_EQ(::posix_spawn_file_actions_adddup2(&actions, err_fd, STDERR_FILENO),
+            0);
+  ASSERT_EQ(::posix_spawn_file_actions_addclose(&actions, out_pipe[0]), 0);
+  ASSERT_EQ(::posix_spawn_file_actions_addclose(&actions, out_pipe[1]), 0);
+  ASSERT_EQ(::posix_spawn_file_actions_addclose(&actions, in_fd), 0);
+  ASSERT_EQ(::posix_spawn_file_actions_addclose(&actions, err_fd), 0);
+
+  std::string exe_str = exe.string();
+  std::string db_str = (dir_ / "db").string();
+  char* argv_exec[] = {exe_str.data(), db_str.data(), nullptr};
+  pid_t pid = -1;
+  const int rc = ::posix_spawn(&pid, exe_str.c_str(), &actions, nullptr,
+                               argv_exec, environ);
+  ::posix_spawn_file_actions_destroy(&actions);
+  ::close(out_pipe[1]);
+  ::close(in_fd);
+  ::close(err_fd);
+  ASSERT_EQ(rc, 0);
+
+  // Wait for the first streamed chunk to prove the query is executing and
+  // streaming live (CLI-01), then interrupt it in flight with SIGINT (CLI-02).
+  std::array<char, 4096> buf{};
+  ssize_t first_read = -1;
+  do {
+    first_read = ::read(out_pipe[0], buf.data(), buf.size());
+  } while (first_read < 0 && errno == EINTR);
+  ASSERT_GT(first_read, 0);
+  ASSERT_EQ(::kill(pid, SIGINT), 0);
+  // Drain remaining bytes so the child never blocks on a full pipe before
+  // observing the interrupt flag.
+  for (;;) {
+    const ssize_t n = ::read(out_pipe[0], buf.data(), buf.size());
+    if (n == 0 || (n < 0 && errno != EINTR)) {
+      break;
+    }
+  }
+  ::close(out_pipe[0]);
+  int status = 0;
+  ASSERT_EQ(::waitpid(pid, &status, 0), pid);
+
+  std::ifstream err_in(stderr_path, std::ios::binary);
+  const std::string err_text((std::istreambuf_iterator<char>(err_in)),
+                             std::istreambuf_iterator<char>());
+  ASSERT_TRUE(WIFEXITED(status)) << err_text;
+  EXPECT_EQ(WEXITSTATUS(status), 128 + SIGINT) << err_text;
+  EXPECT_NE(err_text.find("interrupted"), std::string::npos) << err_text;
+#endif
 }
 
 }  // namespace

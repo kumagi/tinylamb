@@ -28,8 +28,6 @@ struct LoweredStream {
   Schema schema;
 
   // Dynamic runtime-filter tracing back to each leaf scan's physical columns.
-  // Supports multi-table inner-join outputs where different columns originate
-  // from different leaf scans (both inner-probe and inner-build leaves).
   struct LeafRef {
     std::shared_ptr<PipelineSource> leaf_source;
     Schema leaf_schema;
@@ -48,10 +46,7 @@ using CustomPlanLowerer =
 
 struct PipelineLoweringOptions {
   bool apply_post_distinct{false};
-  // Positional columns forming the post-distinct duplicate key. Empty means
-  // the whole row is the key; a non-empty prefix (e.g. the visible select
-  // list when hidden ORDER BY carriers trail it) dedupes on those columns
-  // only while the full row still flows to the sort/limit stages.
+  // Positional key columns for post-distinct; empty means the whole row.
   std::vector<slot_t> post_distinct_key_cols;
   std::vector<OocSortSink::KeySpec> post_sort_keys;
   std::optional<size_t> post_limit;
@@ -59,23 +54,15 @@ struct PipelineLoweringOptions {
   std::vector<NamedExpression> post_projection;
   Schema post_projection_schema;
   bool keep_plan_explain_text{false};
+  // True for EXPLAIN/Dump callers so blocking stages snapshot explain text.
+  bool capture_explain{false};
   size_t requested_dop{1};
   CustomPlanLowerer custom_plan_lowerer{};
+  PipelineContext::SubqueryExecuteFn subquery_executor{};
 };
 
 // Recursively lowers a physical Plan into a topological DAG of PipelineStages
 // feeding a pullable root `PipelineExecutor`.
-//
-// - O(1)-streaming leaves (`FullScan`, `IndexScan`, `IndexOnlyScan`, `Values`,
-//   `Empty`, `DummyScan`, `SkipScanDistinct`) wrap into
-//   `StreamingExecutorSource` (zero buffering, zero legacy telemetry).
-// - Pipeline breakers (`Sort`, `TopN`, `Distinct`,
-//   `Aggregation`/`HashAggregate`/`SortAggregate`/`StreamAggregate`, `Window`,
-//   `SetOperation`, `IncrementalSort`, `ProductPlan`, `MergeJoin`, `BandJoin`,
-//   `RecursiveCte`, `Apply`, `LateMaterializationJoin`, `ZigZagJoin`) lower to
-//   OOC spillable/streaming sinks and sources under
-//   `executor/detail/pipeline/`, yielding zero legacy fallbacks on supported
-//   SQL.
 class PipelineLowering {
  public:
   [[nodiscard]] static StatusOr<PipelineGraph> Lower(
@@ -92,11 +79,24 @@ class PipelineLowering {
                                         PipelineGraph* graph,
                                         LoweredStream* out);
 
+  [[nodiscard]] static Status LowerRootStream(
+      const Plan& plan, TransactionContext& ctx,
+      const CustomPlanLowerer& custom_hook, PipelineGraph* graph,
+      LoweredStream* out);
+
+  static void FinalizeGraphPasses(const Plan& plan, PipelineGraph* graph,
+                                  size_t extra_est_bytes = 0,
+                                  size_t min_grant_bytes = size_t{64} << 10,
+                                  bool force_blocking_grant = false);
+
   static Status BreakWithSink(PipelineGraph* graph, LoweredStream* stream,
                               std::shared_ptr<PipelineSink> sink,
                               const std::string& stage_name,
                               const Schema& out_schema,
                               bool preserve_scan_origin = false);
+
+  static void SetSemiReductionMaxDomainKeysForTest(size_t keys);
+  [[nodiscard]] static size_t SemiReductionMaxDomainKeysForTest();
 };
 
 }  // namespace tinylamb

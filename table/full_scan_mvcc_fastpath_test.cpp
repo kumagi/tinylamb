@@ -36,6 +36,7 @@
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
+#include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "gtest/gtest.h"
@@ -45,7 +46,6 @@
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 
@@ -824,153 +824,6 @@ TEST_F(FullScanMvccFastPathTest,
       }
     }
   }
-}
-
-TEST_F(FullScanMvccFastPathTest,
-       IntegerKeyCountsValidatePagesAndRetainSnapshotFallback) {
-  auto setup = db_->BeginContext();
-  ASSERT_TRUE(
-      db_->CreateTable(
-             setup, Schema("CountedKeys", {Column("k", ValueType::kInt64),
-                                           Column("p", ValueType::kVarChar)}))
-          .HasValue());
-  ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(setup, "CountedKeys"));
-  std::vector<RowPosition> positions;
-  std::vector<uint64_t> expected(7);
-  for (int64_t i = 0; i < 1201; ++i) {
-    const Value key = i % 11 == 0 ? Value() : Value((i % 7) - 3);
-    ASSIGN_OR_ASSERT_FAIL(
-        RowPosition, pos,
-        table.Insert(setup.txn_, Row({key, Value(std::string(128, 'p'))})));
-    positions.push_back(pos);
-    if (!key.IsNull()) {
-      ++expected[static_cast<size_t>(i % 7)];
-    }
-  }
-  ASSERT_SUCCESS(setup.PreCommit());
-  auto old = db_->BeginReadOnlyContext();
-  auto pages = table.BuildScanMorsels(old.txn_, 2);
-  ASSERT_GT(pages.size(), 1U);
-  const auto await_counts = [&](Transaction& txn) {
-    std::shared_ptr<const Table::IntegerKeyCounts> counts;
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(15);
-    do {
-      counts = table.TryReadIntegerKeyCounts(txn, pages, 0, -3, 7);
-      if (counts) {
-        break;
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    } while (std::chrono::steady_clock::now() < deadline);
-    return counts;
-  };
-  EXPECT_EQ(table.FindCachedIntegerKeyCounts(old.txn_, 0, -3, 7), nullptr);
-  auto first = await_counts(old.txn_);
-  ASSERT_NE(first, nullptr);
-  EXPECT_EQ(first->rows, 1201U);
-  EXPECT_EQ(first->counts, expected);
-  EXPECT_EQ(table.FindCachedIntegerKeyCounts(old.txn_, 0, -3, 7), first);
-  EXPECT_EQ(table.FindCachedIntegerKeyCounts(old.txn_, 0, -2, 7), nullptr);
-  EXPECT_EQ(table.TryReadIntegerKeyCounts(old.txn_, pages, 0, -3, 7), first);
-  Table copy = table;
-  EXPECT_EQ(copy.TryReadIntegerKeyCounts(old.txn_, pages, 0, -3, 7), first);
-  EXPECT_EQ(table.TryReadIntegerKeyCounts(old.txn_, pages, 1, -3, 7), nullptr);
-  EXPECT_EQ(table.TryReadIntegerKeyCounts(old.txn_, pages, 0, 0, 65537),
-            nullptr);
-  EXPECT_EQ(table.TryReadIntegerKeyCounts(
-                old.txn_, pages, 0, std::numeric_limits<int64_t>::max(), 2),
-            nullptr);
-  auto shifted = table.TryReadIntegerKeyCounts(old.txn_, pages, 0, -1, 3);
-  ASSERT_NE(shifted, nullptr);
-  EXPECT_EQ(shifted->counts,
-            std::vector<uint64_t>({expected[2], expected[3], expected[4]}));
-  auto incomplete = pages;
-  incomplete.pop_back();
-  EXPECT_EQ(table.TryReadIntegerKeyCounts(old.txn_, incomplete, 0, -3, 7),
-            nullptr);
-  auto writer = db_->BeginContext();
-  EXPECT_EQ(table.TryReadIntegerKeyCounts(writer.txn_, pages, 0, -3, 7),
-            nullptr);
-  ASSERT_TRUE(table
-                  .Update(writer.txn_, positions[2],
-                          Row({Value(3), Value(std::string(128, 'p'))}))
-                  .HasValue());
-  EXPECT_EQ(table.TryReadIntegerKeyCounts(old.txn_, pages, 0, -3, 7), nullptr);
-  EXPECT_EQ(table.FindCachedIntegerKeyCounts(old.txn_, 0, -3, 7), nullptr);
-  ASSERT_SUCCESS(writer.PreCommit());
-  EXPECT_EQ(table.TryReadIntegerKeyCounts(old.txn_, pages, 0, -3, 7), nullptr);
-  // The canonical fallback still resolves the old image; a fresh snapshot
-  // must not reuse a count produced for that old image.
-  std::vector<uint64_t> old_counts(7);
-  for (auto it = table.BeginFullScan(old.txn_); it.IsValid(); ++it) {
-    const auto& row = *it;
-    if (!row[0].IsNull()) {
-      ++old_counts[static_cast<size_t>(row[0].value.int_value + 3)];
-    }
-  }
-  EXPECT_EQ(old_counts, expected);
-  auto fresh = db_->BeginReadOnlyContext();
-  EXPECT_EQ(table.TryReadIntegerKeyCounts(fresh.txn_, pages, 0, -3, 7),
-            nullptr);
-  ASSERT_SUCCESS(old.Abort());
-  --expected[2];
-  ++expected[6];
-  auto changed = await_counts(fresh.txn_);
-  ASSERT_NE(changed, nullptr);
-  EXPECT_EQ(changed->counts, expected);
-  EXPECT_EQ(table.FindCachedIntegerKeyCounts(fresh.txn_, 0, -3, 7), changed);
-  EXPECT_NE(changed, first);
-  // Abort rewrites the physical page through CLR without another Table DML
-  // call. A previously cached histogram must be invalidated by page LSN.
-  auto aborted = db_->BeginContext();
-  ASSERT_TRUE(table
-                  .Update(aborted.txn_, positions[2],
-                          Row({Value(-3), Value(std::string(128, 'p'))}))
-                  .HasValue());
-  EXPECT_EQ(table.TryReadIntegerKeyCounts(fresh.txn_, pages, 0, -3, 7),
-            nullptr);
-  ASSERT_SUCCESS(aborted.Abort());
-  auto restored = await_counts(fresh.txn_);
-  ASSERT_NE(restored, nullptr);
-  EXPECT_EQ(restored->counts, expected);
-  ASSERT_SUCCESS(fresh.Abort());
-  auto deleter = db_->BeginContext();
-  ASSERT_SUCCESS(table.Delete(deleter.txn_, positions[1]));
-  ASSERT_SUCCESS(deleter.PreCommit());
-  auto after_delete = db_->BeginReadOnlyContext();
-  --expected[1];
-  auto holes = await_counts(after_delete.txn_);
-  ASSERT_NE(holes, nullptr);
-  EXPECT_EQ(holes->rows, 1200U);
-  EXPECT_EQ(holes->counts, expected);
-  EXPECT_EQ(table.FindCachedIntegerKeyCounts(after_delete.txn_, 0, -3, 7),
-            holes);
-  ASSERT_SUCCESS(after_delete.Abort());
-}
-
-TEST_F(FullScanMvccFastPathTest,
-       IntegerKeyCountsRejectAnUnpublishedTailOutsideSavedMorsels) {
-  auto setup = db_->BeginContext();
-  ASSERT_TRUE(
-      db_->CreateTable(
-             setup, Schema("CountedTail", {Column("k", ValueType::kInt64),
-                                           Column("p", ValueType::kVarChar)}))
-          .HasValue());
-  ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(setup, "CountedTail"));
-  ASSERT_TRUE(
-      table.Insert(setup.txn_, Row({Value(1), Value(std::string(30000, 'x'))}))
-          .HasValue());
-  ASSERT_SUCCESS(setup.PreCommit());
-  auto reader = db_->BeginReadOnlyContext();
-  const auto pages = table.BuildScanMorsels(reader.txn_);
-  auto writer = db_->BeginContext();
-  ASSERT_TRUE(
-      table.Insert(writer.txn_, Row({Value(1), Value(std::string(30000, 'y'))}))
-          .HasValue());
-  EXPECT_EQ(table.TryReadIntegerKeyCounts(reader.txn_, pages, 0, 1, 1),
-            nullptr);
-  ASSERT_SUCCESS(writer.Abort());
-  ASSERT_SUCCESS(reader.Abort());
 }
 
 }  // namespace tinylamb

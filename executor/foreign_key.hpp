@@ -2,10 +2,12 @@
 #ifndef TINYLAMB_FOREIGN_KEY_HPP
 #define TINYLAMB_FOREIGN_KEY_HPP
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -20,6 +22,7 @@
 #include "type/row.hpp"
 
 namespace tinylamb {
+class Index;
 class SpillStore;
 class SpillSegmentWriter;
 class Table;
@@ -63,20 +66,63 @@ class ForeignKeyCounts {
   [[nodiscard]] Status DecrementKey(const Value& key);
   [[nodiscard]] StatusOr<bool> Contains(const Value& key) const;
   [[nodiscard]] bool Spilled() const noexcept { return spilled_; }
+  [[nodiscard]] bool IndexBacked() const noexcept { return index_backed_; }
+  [[nodiscard]] bool IsThreadSafeReadOnly() const noexcept {
+    return !spilled_ && !index_backed_;
+  }
+  [[nodiscard]] size_t IndexProbeCountForTest() const noexcept {
+    return index_probe_count_;
+  }
   [[nodiscard]] size_t InMemoryEntries() const noexcept {
-    return counts_.size() + delta_counts_.size();
+    return counts_.size() + delta_counts_.size() + index_probe_cache_.size();
+  }
+  void ClearSpillBlockCachesForTest() const noexcept {
+    ClearSpillBlockCaches();
   }
 
  private:
   friend StatusOr<ForeignKeyCounts> BuildForeignKeyCounts(Table& parent,
                                                           Transaction& txn,
                                                           size_t parent_offset);
+  friend StatusOr<ForeignKeyCounts> BuildForeignKeyLookup(
+      Table& parent, Transaction& txn, size_t parent_offset,
+      bool allow_index_lookup);
   struct LeafMeta {
     std::string first_key;
     uint64_t offset{0};
     uint32_t length{0};
   };
+  struct DecodedDirBlock {
+    uint64_t offset{std::numeric_limits<uint64_t>::max()};
+    uint32_t length{0};
+    std::vector<LeafMeta> entries;
+    void Clear() noexcept {
+      offset = std::numeric_limits<uint64_t>::max();
+      length = 0;
+      entries.clear();
+    }
+  };
+  struct LeafEntry {
+    std::string_view key;
+    int64_t count{0};
+  };
+  struct DecodedLeafBlock {
+    uint64_t offset{std::numeric_limits<uint64_t>::max()};
+    uint32_t length{0};
+    uint64_t stamp{0};
+    std::string raw_buf;
+    std::vector<LeafEntry> entries;
+    void Clear() noexcept {
+      offset = std::numeric_limits<uint64_t>::max();
+      length = 0;
+      stamp = 0;
+      entries.clear();
+      raw_buf.clear();
+    }
+  };
+  static constexpr size_t kLeafBlockCacheSlots = 4;
 
+  [[nodiscard]] Status MaterializeFromParent() const;
   [[nodiscard]] Status SpillInMemoryToSortedSegment();
   [[nodiscard]] Status RebuildWithDeltas();
   [[nodiscard]] Status ApplySpilledDelta(std::string encoded, int64_t delta);
@@ -85,19 +131,37 @@ class ForeignKeyCounts {
           const std::function<Status(std::string_view, int64_t)>&)>& producer);
   [[nodiscard]] StatusOr<int64_t> LookupSpilledCount(
       std::string_view key) const;
+  void ClearSpillBlockCaches() const noexcept;
   void ReleaseSpillSegment() noexcept;
+  void MoveFrom(ForeignKeyCounts&& other) noexcept;
 
   size_t budget_bytes_{0};
-  bool spilled_{false};
-  std::unordered_map<std::string, int64_t> counts_;
-  size_t in_mem_bytes_{0};
+  mutable bool spilled_{false};
+  mutable std::unordered_map<std::string, int64_t> counts_;
+  mutable size_t in_mem_bytes_{0};
   std::unordered_map<std::string, int64_t> delta_counts_;
   size_t delta_bytes_{0};
-  ProcessMemoryCharge mem_charge_{MemoryPoolKind::kQuery, 0, false};
-  std::shared_ptr<SpillStore> store_;
-  uint64_t segment_id_{0};
-  bool two_level_{false};
-  std::vector<LeafMeta> top_metas_;
+  mutable ProcessMemoryCharge mem_charge_{MemoryPoolKind::kQuery, 0, false};
+  mutable std::shared_ptr<SpillStore> store_;
+  mutable uint64_t segment_id_{0};
+  mutable bool two_level_{false};
+  mutable std::vector<LeafMeta> top_metas_;
+  // Reusable decoded spill-block caches (cleared on move / segment release so
+  // string_views in LeafEntry::key never dangle).
+  mutable DecodedDirBlock cached_dir_;
+  mutable std::string dir_read_buf_;
+  mutable std::array<DecodedLeafBlock, kLeafBlockCacheSlots> cached_leaves_;
+  mutable uint64_t leaf_cache_clock_{0};
+  // Optional lazy parent-index lookup backing (avoids full parent table scan
+  // for small-batch / point DML when parent has a clean single-column index).
+  Table* parent_table_{nullptr};
+  Transaction* parent_txn_{nullptr};
+  const Index* parent_index_{nullptr};
+  size_t parent_offset_{0};
+  mutable bool index_backed_{false};
+  mutable std::unordered_map<std::string, bool> index_probe_cache_;
+  mutable size_t index_cache_bytes_{0};
+  mutable size_t index_probe_count_{0};
 };
 
 // Bounded-memory buffer for DML RowPositions (DELETE / MERGE / FK ignore sets):
@@ -180,6 +244,14 @@ StatusOr<ForeignKeyCounts> BuildForeignKeyCounts(Table& parent,
                                                  Transaction& txn,
                                                  size_t parent_offset);
 
+// Creates a parent-key lookup structure for child-side FK checks. When
+// `allow_index_lookup` is true and the parent table exposes a clean single-
+// column index on `parent_offset`, probes execute via O(log N) index point
+// lookups with a bounded memo cache instead of scanning the full parent table.
+StatusOr<ForeignKeyCounts> BuildForeignKeyLookup(
+    Table& parent, Transaction& txn, size_t parent_offset,
+    bool allow_index_lookup = true);
+
 // True when a non-null child key has no match in the parent multiset.
 StatusOr<bool> IsForeignKeyViolation(const ForeignKeyCounts& counts,
                                      const Value& key);
@@ -197,15 +269,11 @@ StatusOr<std::optional<std::string>> FindReferencedParentKey(
         Status(const std::function<Status(const RowPosition& pos)>& emit)>&
         for_each_ignore_pos);
 
-// True when a non-null parent key is still referenced by a row of the child
-// table.  `ignore` holds positions already removed by the running statement
-// (NO ACTION is statement-end semantics: rows the statement itself deletes
-// do not keep the parent alive).  A failed child scan is an error, never a
-// "not referenced" verdict.
-StatusOr<bool> IsParentKeyReferenced(Table& child, Transaction& txn,
-                                     size_t child_offset,
-                                     const Value& parent_key,
-                                     const std::vector<RowPosition>& ignore);
+// Removes keys from `vacated_counts` that still exist in surviving rows of
+// `target` beyond the count being vacated (for non-unique referenced columns).
+Status CancelVacatedKeysByTableScan(
+    Table& target, Transaction& txn, size_t parent_offset,
+    std::unordered_map<std::string, int64_t>* vacated_counts);
 
 }  // namespace tinylamb
 

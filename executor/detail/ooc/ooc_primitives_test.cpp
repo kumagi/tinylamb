@@ -16,13 +16,15 @@
 #include "common/memory_budget.hpp"
 #include "common/query_grant.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "common/spill/spill_store.hpp"
 #include "common/test_util.hpp"
-#include "executor/data_chunk.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
 #include "executor/detail/ooc/external_sorter.hpp"
 #include "executor/detail/ooc/recursive_partitioner.hpp"
 #include "executor/detail/ooc/spillable_store.hpp"
+#include "expression/data_chunk.hpp"
+#include "transaction/transaction.hpp"
 
 namespace tinylamb {
 namespace {
@@ -44,6 +46,27 @@ struct TempDirGuard {
     std::filesystem::remove_all(path, ec);
   }
 };
+
+Status DrainStoreRows(SpillableStore& store, std::vector<Row>* rows,
+                      std::vector<RowPosition>* positions = nullptr) {
+  rows->clear();
+  if (positions != nullptr) {
+    positions->clear();
+  }
+  DataChunk chunk;
+  while (true) {
+    ASSIGN_OR_RETURN(bool, has, store.NextChunk(&chunk));
+    if (!has) {
+      return Status::kSuccess;
+    }
+    for (size_t i = 0; i < chunk.Size(); ++i) {
+      rows->push_back(chunk.RowAt(i));
+      if (positions != nullptr) {
+        positions->push_back(chunk.PositionAt(i));
+      }
+    }
+  }
+}
 
 TEST(ChunkCodecTest, RoundTripsTypedNullHeteroPositionsAndLargeStrings) {
   TempDirGuard dir("ooc_chunk_codec");
@@ -329,19 +352,16 @@ TEST(SpillableStoreTest, RowLargerThanBudgetSpillsWithoutFullFrameDup) {
   ASSERT_EQ(sstore.Seal(), Status::kSuccess);
   EXPECT_TRUE(sstore.Spilled());
   ASSERT_EQ(sstore.ResetCursor(), Status::kSuccess);
+  std::vector<Row> drained_rows;
+  std::vector<RowPosition> drained_pos;
+  ASSERT_EQ(DrainStoreRows(sstore, &drained_rows, &drained_pos),
+            Status::kSuccess);
+  ASSERT_EQ(drained_rows.size(), 8U);
   for (int64_t i = 0; i < 8; ++i) {
-    Row row;
-    RowPosition pos;
-    auto has = sstore.NextRow(&row, &pos);
-    ASSERT_EQ(has.GetStatus().GetCode(), StatusCode::kSuccess);
-    ASSERT_TRUE(has.Value());
-    EXPECT_EQ(row, (Row{Value(i), Value(std::string(big))})) << "row=" << i;
-    EXPECT_EQ(pos, (RowPosition(2, static_cast<slot_t>(i))));
+    EXPECT_EQ(drained_rows[i], (Row{Value(i), Value(std::string(big))}))
+        << "row=" << i;
+    EXPECT_EQ(drained_pos[i], (RowPosition(2, static_cast<slot_t>(i))));
   }
-  Row row;
-  auto has = sstore.NextRow(&row);
-  ASSERT_EQ(has.GetStatus().GetCode(), StatusCode::kSuccess);
-  EXPECT_FALSE(has.Value());
 }
 
 TEST(SpillableStoreTest, InMemoryFastPathAvoidsDiskIo) {
@@ -363,20 +383,14 @@ TEST(SpillableStoreTest, InMemoryFastPathAvoidsDiskIo) {
 
   for (int pass = 0; pass < 2; ++pass) {
     ASSERT_EQ(sstore.ResetCursor(), Status::kSuccess);
-    int64_t idx = 0;
-    Row row;
-    RowPosition pos;
-    while (true) {
-      auto has = sstore.NextRow(&row, &pos);
-      ASSERT_EQ(has.GetStatus().GetCode(), StatusCode::kSuccess);
-      if (!has.Value()) {
-        break;
-      }
-      EXPECT_EQ(row[0].AsInt64(), idx);
-      EXPECT_EQ(pos, RowPosition(1, static_cast<slot_t>(idx)));
-      ++idx;
+    std::vector<Row> rows;
+    std::vector<RowPosition> positions;
+    ASSERT_EQ(DrainStoreRows(sstore, &rows, &positions), Status::kSuccess);
+    ASSERT_EQ(rows.size(), 500U);
+    for (int64_t idx = 0; idx < 500; ++idx) {
+      EXPECT_EQ(rows[idx][0].AsInt64(), idx);
+      EXPECT_EQ(positions[idx], RowPosition(1, static_cast<slot_t>(idx)));
     }
-    EXPECT_EQ(idx, 500);
   }
 }
 
@@ -405,20 +419,12 @@ TEST(SpillableStoreTest, FailedTransitionPreservesBufferedChunks) {
   ASSERT_EQ(sstore.AppendChunk(std::move(large_retry)), Status::kSuccess);
   ASSERT_TRUE(sstore.Spilled());
   ASSERT_EQ(sstore.Seal(), Status::kSuccess);
-  Row row;
-  for (int value : {1, 2}) {
-    const auto found = sstore.NextRow(&row);
-    ASSERT_TRUE(found.HasValue());
-    ASSERT_TRUE(found.Value());
-    EXPECT_EQ(row, Row({Value(value)}));
-  }
-  const auto retried = sstore.NextRow(&row);
-  ASSERT_TRUE(retried.HasValue());
-  ASSERT_TRUE(retried.Value());
-  EXPECT_EQ(row, Row({Value(std::string(8192, 'x'))}));
-  const auto ended = sstore.NextRow(&row);
-  ASSERT_TRUE(ended.HasValue());
-  EXPECT_FALSE(ended.Value());
+  std::vector<Row> rows;
+  ASSERT_EQ(DrainStoreRows(sstore, &rows), Status::kSuccess);
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(rows[0], Row({Value(1)}));
+  EXPECT_EQ(rows[1], Row({Value(2)}));
+  EXPECT_EQ(rows[2], Row({Value(std::string(8192, 'x'))}));
 }
 
 TEST(SpillableStoreTest, SpillsOverBudgetAndCleansUpOnReset) {
@@ -463,18 +469,12 @@ TEST(SpillableStoreTest, SpillsOverBudgetAndCleansUpOnReset) {
     // Multi-pass cursor over spilled stream.
     for (int pass = 0; pass < 2; ++pass) {
       ASSERT_EQ(sstore.ResetCursor(), Status::kSuccess);
-      int64_t count = 0;
-      Row r;
-      while (true) {
-        auto has = sstore.NextRow(&r);
-        ASSERT_EQ(has.GetStatus().GetCode(), StatusCode::kSuccess);
-        if (!has.Value()) {
-          break;
-        }
-        EXPECT_EQ(r[0].AsInt64(), count);
-        ++count;
+      std::vector<Row> rows;
+      ASSERT_EQ(DrainStoreRows(sstore, &rows), Status::kSuccess);
+      ASSERT_EQ(rows.size(), 2500U);
+      for (int64_t count = 0; count < 2500; ++count) {
+        EXPECT_EQ(rows[count][0].AsInt64(), count);
       }
-      EXPECT_EQ(count, 2500);
     }
   }
 
@@ -492,15 +492,14 @@ TEST(OocPrimitivesSorterTest, InMemoryFastPathAndTopNBoundedHeap) {
   ExternalSorter sorter(ExternalSorter::Options{
       .spill_store = &store,
       .memory_budget_bytes = 4ULL << 20,
-      .keys =
-          {
-              OocSortKey{.column_index = 0,
-                         .ascending = true,
-                         .nulls_first = false,
-                         .collation = Collation::kCaseInsensitive},
-              OocSortKey{
-                  .column_index = 1, .ascending = false, .nulls_first = true},
-          },
+      .keys = {
+          OocSortKey{.column_index = 0,
+                     .ascending = true,
+                     .nulls_first = false,
+                     .collation = Collation::kCaseInsensitive},
+          OocSortKey{
+              .column_index = 1, .ascending = false, .nulls_first = true},
+      },
       .limit = std::nullopt,
   });
 
@@ -582,17 +581,15 @@ TEST(OocPrimitivesSorterTest, MultiPassExternalMergeUnderTightBudget) {
   EXPECT_GE(sorter.MergePasses(), 2U);
   EXPECT_LE(sorter.PeakMemoryBytes(), 280ULL << 10);
 
-  DataChunk chunk;
+  Row r;
   int64_t next_expected = 0;
   while (true) {
-    auto has = sorter.NextChunk(&chunk, 512);
+    auto has = sorter.NextRow(&r);
     ASSERT_EQ(has.GetStatus().GetCode(), StatusCode::kSuccess);
     if (!has.Value()) {
       break;
     }
-    for (size_t r = 0; r < chunk.Size(); ++r) {
-      EXPECT_EQ(chunk.RowAt(r)[0].AsInt64(), next_expected++);
-    }
+    EXPECT_EQ(r[0].AsInt64(), next_expected++);
   }
   EXPECT_EQ(next_expected, kRows);
   EXPECT_EQ(store.Stats().live_segments, 0U);
@@ -1177,15 +1174,9 @@ TEST(SpillableStoreTest, AppendRowStagingRespectsTightGrantAndMoveAppendWorks) {
     EXPECT_TRUE(sstore.Spilled());
 
     ASSERT_EQ(sstore.ResetCursor(), Status::kSuccess);
-    int64_t count = 0;
-    Row out;
-    StatusOr<bool> has = sstore.NextRow(&out);
-    while (has.HasValue() && has.Value()) {
-      ++count;
-      has = sstore.NextRow(&out);
-    }
-    ASSERT_EQ(has.GetStatus(), Status::kSuccess);
-    EXPECT_EQ(count, 17);
+    std::vector<Row> drained;
+    ASSERT_EQ(DrainStoreRows(sstore, &drained), Status::kSuccess);
+    EXPECT_EQ(drained.size(), 17U);
   }
   grant.ReleaseConsumed(60ULL << 10);
   EXPECT_EQ(grant.UsedBytes(), 0U);
@@ -1214,13 +1205,10 @@ TEST(SpillableStoreTest, FailedStagingFlushRetainsChargeAndRows) {
   ASSERT_EQ(st, Status::kIOError);
   EXPECT_EQ(grant.UsedBytes(), before);
   ASSERT_EQ(rows.Seal(), Status::kSuccess);
-  Row row;
-  const auto first = rows.NextRow(&row);
-  ASSERT_TRUE(first.HasValue() && first.Value());
-  EXPECT_EQ(row, expected);
-  const auto end = rows.NextRow(&row);
-  ASSERT_TRUE(end.HasValue());
-  EXPECT_FALSE(end.Value());
+  std::vector<Row> drained;
+  ASSERT_EQ(DrainStoreRows(rows, &drained), Status::kSuccess);
+  ASSERT_EQ(drained.size(), 1U);
+  EXPECT_EQ(drained[0], expected);
 }
 
 TEST(SpillableStoreTest, SpilledRowsChargeGrantOrFlushImmediately) {
@@ -1255,20 +1243,10 @@ TEST(SpillableStoreTest, SpilledRowsChargeGrantOrFlushImmediately) {
               Status::kSuccess);
     ASSERT_EQ(sstore.Seal(), Status::kSuccess);
     ASSERT_EQ(sstore.ResetCursor(), Status::kSuccess);
-    Row out;
-    auto row1 = sstore.NextRow(&out);
-    ASSERT_EQ(row1.GetStatus(), Status::kSuccess);
-    ASSERT_TRUE(row1.Value());
-    auto row2 = sstore.NextRow(&out);
-    ASSERT_EQ(row2.GetStatus(), Status::kSuccess);
-    ASSERT_TRUE(row2.Value());
-    auto row3 = sstore.NextRow(&out);
-    ASSERT_EQ(row3.GetStatus(), Status::kSuccess);
-    ASSERT_TRUE(row3.Value());
-    EXPECT_TRUE(out[0].AsStringView() == large);
-    auto end = sstore.NextRow(&out);
-    ASSERT_EQ(end.GetStatus(), Status::kSuccess);
-    EXPECT_FALSE(end.Value());
+    std::vector<Row> drained;
+    ASSERT_EQ(DrainStoreRows(sstore, &drained), Status::kSuccess);
+    ASSERT_EQ(drained.size(), 3U);
+    EXPECT_TRUE(drained[2][0].AsStringView() == large);
   }
   EXPECT_EQ(grant.UsedBytes(), 0U);
 }
@@ -1435,12 +1413,10 @@ TEST(OocPrimitivesSorterTest, MissingColumnAndPresentNullCompareAsEqualPeers) {
   ExternalSorter sorter(ExternalSorter::Options{
       .spill_store = &store,
       .memory_budget_bytes = 256ULL,
-      .keys =
-          {
-              OocSortKey{
-                  .column_index = 1, .ascending = true, .nulls_first = true},
-              OocSortKey{.column_index = 0, .ascending = true},
-          },
+      .keys = {
+          OocSortKey{.column_index = 1, .ascending = true, .nulls_first = true},
+          OocSortKey{.column_index = 0, .ascending = true},
+      },
       .limit = std::nullopt,
       .force_spill = true,
   });
@@ -1852,7 +1828,14 @@ TEST(OocPrimitivesSorterTest,
   });
   constexpr int64_t kRows = 160;
   for (int64_t i = kRows - 1; i >= 0; --i) {
-    ASSERT_EQ(sorter.AddRow(Row({Value(i), Value(std::string(512, 'x'))})),
+    // Distinct per-row payload so columnar spill compression keeps multi-block
+    // spill reads active across NextRow().
+    std::string payload(512, static_cast<char>('a' + (i % 26)));
+    for (size_t j = 0; j < payload.size(); j += 17) {
+      payload[j] =
+          static_cast<char>('A' + ((i * 7 + static_cast<int64_t>(j)) % 26));
+    }
+    ASSERT_EQ(sorter.AddRow(Row({Value(i), Value(std::move(payload))})),
               Status::kSuccess);
   }
   ASSERT_EQ(sorter.Finish(), Status::kSuccess);
@@ -1874,56 +1857,6 @@ TEST(OocPrimitivesSorterTest,
       break;
     }
     emitted.push_back(row[0].AsInt64());
-  }
-  budget.SetTestSpillIoFailCountdown(0);
-
-  EXPECT_TRUE(injected_hit);
-  ASSERT_EQ(emitted.size(), static_cast<size_t>(kRows));
-  for (int64_t i = 0; i < kRows; ++i) {
-    EXPECT_EQ(emitted[static_cast<size_t>(i)], i);
-  }
-}
-
-TEST(OocPrimitivesTest,
-     ExternalSorterNextChunkMidBatchErrorRetryPreservesRows) {
-  TempDirGuard dir("ooc_sorter_nextchunk_retry");
-  SpillStore store(SpillStoreOptions{.temp_dir = dir.path});
-  auto& budget = ProcessMemoryBudget::Global();
-  budget.ResetTestKnobs();
-
-  ExternalSorter sorter(ExternalSorter::Options{
-      .spill_store = &store,
-      .memory_budget_bytes = 24ULL << 10,
-      .keys = {OocSortKey{.column_index = 0, .ascending = true}},
-      .limit = std::nullopt,
-      .force_spill = true,
-  });
-  constexpr int64_t kRows = 160;
-  for (int64_t i = kRows - 1; i >= 0; --i) {
-    ASSERT_EQ(sorter.AddRow(Row({Value(i), Value(std::string(512, 'x'))})),
-              Status::kSuccess);
-  }
-  ASSERT_EQ(sorter.Finish(), Status::kSuccess);
-  ASSERT_TRUE(sorter.Spilled());
-
-  std::vector<int64_t> emitted;
-  bool injected_hit = false;
-  budget.SetTestSpillIoFailCountdown(2);
-  while (true) {
-    DataChunk chunk;
-    StatusOr<bool> st = sorter.NextChunk(&chunk, 32);
-    if (!st.HasValue()) {
-      ASSERT_EQ(st.GetStatus().GetCode(), StatusCode::kIOError);
-      injected_hit = true;
-      budget.SetTestSpillIoFailCountdown(0);
-      continue;
-    }
-    if (!st.Value()) {
-      break;
-    }
-    for (size_t i = 0; i < chunk.Size(); ++i) {
-      emitted.push_back(chunk.RowAt(i)[0].AsInt64());
-    }
   }
   budget.SetTestSpillIoFailCountdown(0);
 
@@ -1998,13 +1931,14 @@ TEST(ChunkCodecTest, ForBitPackSpillCompressionAndRoundTrip) {
   constexpr size_t kRows = 8192;
   for (size_t i = 0; i < kRows; ++i) {
     // High-cardinality join keys (>256 distinct) where dict/RLE both miss.
-    const int64_t customer_sk = 100000 + static_cast<int64_t>((i * 7919) % 50000);
+    const int64_t customer_sk =
+        100000 + static_cast<int64_t>((i * 7919) % 50000);
     const int64_t item_sk = 5000 + static_cast<int64_t>((i * 104729) % 12000);
     const int64_t date_sk = 2451000 + static_cast<int64_t>((i * 13) % 1825);
     const Value nullable_key =
         (i % 17 == 0) ? Value() : Value(static_cast<int64_t>(i * 3));
-    chunk.Append(Row({Value(customer_sk), Value(item_sk), Value(date_sk),
-                      nullable_key}));
+    chunk.Append(Row(
+        {Value(customer_sk), Value(item_sk), Value(date_sk), nullable_key}));
   }
 
   // Baseline without FOR+BitPack.
@@ -2038,11 +1972,607 @@ TEST(ChunkCodecTest, ForBitPackSpillCompressionAndRoundTrip) {
   }
 
   std::cout << "OOC_FOR_BP_BENCH base_bytes=" << base_buf.size()
-            << " opt_bytes=" << opt_buf.size()
-            << " ratio=" << (static_cast<double>(base_buf.size()) /
-                             static_cast<double>(opt_buf.size()))
+            << " opt_bytes=" << opt_buf.size() << " ratio="
+            << (static_cast<double>(base_buf.size()) /
+                static_cast<double>(opt_buf.size()))
             << "x base_ms=" << base_ms << " opt_ms=" << opt_ms << "\n";
   EXPECT_LT(opt_buf.size() * 2, base_buf.size());
+}
+
+TEST(ChunkCodecTest, DisableForBpParsesZeroAndFalseAsEnabled) {
+  DataChunk chunk;
+  for (int64_t i = 0; i < 4096; ++i) {
+    chunk.Append(Row({Value(100000 + ((i * 7919) % 50000))}));
+  }
+
+  std::string disabled_buf;
+  {
+    const ScopedEnvVar env("TINYLAMB_DISABLE_OOC_FOR_BP", "1");
+    ASSERT_EQ(EncodeDataChunk(chunk, &disabled_buf), Status::kSuccess);
+  }
+  std::string zero_buf;
+  {
+    const ScopedEnvVar env("TINYLAMB_DISABLE_OOC_FOR_BP", "0");
+    ASSERT_EQ(EncodeDataChunk(chunk, &zero_buf), Status::kSuccess);
+  }
+  std::string false_buf;
+  {
+    const ScopedEnvVar env("TINYLAMB_DISABLE_OOC_FOR_BP", "false");
+    ASSERT_EQ(EncodeDataChunk(chunk, &false_buf), Status::kSuccess);
+  }
+
+  EXPECT_LT(zero_buf.size() * 2, disabled_buf.size());
+  EXPECT_EQ(zero_buf.size(), false_buf.size());
+}
+
+TEST(ChunkCodecTest, DecodeBytesPopulatesZoneMap) {
+  const std::string lo("\x00\x01", 2);
+  const std::string mid("\x01\x05", 2);
+  const std::string hi("\xff\x02", 2);
+  DataChunk chunk;
+  chunk.Append(Row({Value::Bytes(mid)}));
+  chunk.Append(Row({Value()}));
+  chunk.Append(Row({Value::Bytes(lo)}));
+  chunk.Append(Row({Value::Bytes(hi)}));
+
+  std::string encoded;
+  ASSERT_EQ(EncodeDataChunk(chunk, &encoded), Status::kSuccess);
+  std::string_view sv(encoded);
+  DataChunk decoded;
+  ASSERT_EQ(DecodeDataChunk(&sv, &decoded), Status::kSuccess);
+
+  EXPECT_TRUE(sv.empty());
+  ASSERT_EQ(decoded.Size(), 4U);
+  EXPECT_EQ(decoded.ColumnAt(0).Type(), ValueType::kBytes);
+  const ZoneMap& zm = decoded.ZoneMapAt(0);
+  EXPECT_TRUE(zm.Initialized());
+  EXPECT_EQ(zm.NullCount(), 1U);
+  EXPECT_EQ(zm.ValueCount(), 3U);
+  EXPECT_EQ(zm.Minimum(), Value::Bytes(lo));
+  EXPECT_EQ(zm.Maximum(), Value::Bytes(hi));
+  EXPECT_TRUE(zm.MayMatch(BinaryOperation::kEquals, Value::Bytes(mid)));
+  EXPECT_FALSE(zm.MayMatch(BinaryOperation::kGreaterThan, Value::Bytes(hi)));
+}
+
+TEST(ChunkCodecTest, UnsignedForBitPackHandlesSignBitBoundary) {
+  constexpr size_t kRows = 1024;
+  constexpr uint64_t kBase = (uint64_t{1} << 63) - 200ULL;
+  DataChunk chunk;
+  for (size_t i = 0; i < kRows; ++i) {
+    const uint64_t val = kBase + ((static_cast<uint64_t>(i) * 37ULL) % 400ULL);
+    chunk.Append(Row({Value(static_cast<int64_t>(val)).WithUnsigned()}));
+  }
+
+  std::string baseline;
+  {
+    const ScopedEnvVar env("TINYLAMB_DISABLE_OOC_FOR_BP", "1");
+    ASSERT_EQ(EncodeDataChunk(chunk, &baseline), Status::kSuccess);
+  }
+  std::string encoded;
+  ASSERT_EQ(EncodeDataChunk(chunk, &encoded), Status::kSuccess);
+  std::string_view sv(encoded);
+  DataChunk decoded;
+  ASSERT_EQ(DecodeDataChunk(&sv, &decoded), Status::kSuccess);
+
+  EXPECT_TRUE(sv.empty());
+  EXPECT_LT(encoded.size() * 2, baseline.size());
+  ASSERT_EQ(decoded.Size(), kRows);
+  EXPECT_TRUE(decoded.ColumnAt(0).IsUnsigned());
+  for (size_t i = 0; i < kRows; ++i) {
+    EXPECT_EQ(decoded.RowAt(i), chunk.RowAt(i)) << "row=" << i;
+  }
+  const Value min_v = Value(static_cast<int64_t>(kBase)).WithUnsigned();
+  const Value max_v =
+      Value(static_cast<int64_t>(kBase + 399ULL)).WithUnsigned();
+  const Value mid_v =
+      Value(static_cast<int64_t>(kBase + 100ULL)).WithUnsigned();
+  const ZoneMap& zm = decoded.ZoneMapAt(0);
+  EXPECT_EQ(zm.Minimum(), min_v);
+  EXPECT_EQ(zm.Maximum(), max_v);
+  EXPECT_TRUE(zm.MayMatch(BinaryOperation::kEquals, mid_v));
+  EXPECT_FALSE(zm.MayMatch(BinaryOperation::kLessThan, min_v));
+}
+
+TEST(ExternalSorterTest, MultiPassMergePreservesMultiKeyOrderAndHonorsTimeout) {
+  TempDirGuard dir("ooc_sorter_multipass");
+  SpillStoreOptions store_opts;
+  store_opts.temp_dir = dir.path;
+  store_opts.temp_dir_set = true;
+  SpillStore store(store_opts);
+  ExternalSorter::Options opts;
+  opts.spill_store = &store;
+  opts.memory_budget_bytes = 32768;
+  opts.keys = {OocSortKey{.column_index = 0, .ascending = true},
+               OocSortKey{.column_index = 1, .ascending = false}};
+  opts.force_spill = true;
+  ExternalSorter sorter(opts);
+
+  for (int64_t i = 0; i < 3000; ++i) {
+    const int64_t k0 = (i * 37) % 100;
+    const Value k1 = (i % 13 == 0)
+                         ? Value()
+                         : Value("val_" + std::to_string((i * 19) % 500));
+    ASSERT_EQ(sorter.AddRow(Row({Value(k0), k1, Value(i)})), Status::kSuccess);
+  }
+  ASSERT_EQ(sorter.Finish(), Status::kSuccess);
+
+  std::vector<Row> out;
+  Row r;
+  while (true) {
+    ASSIGN_OR_ASSERT_FAIL(bool, has, sorter.NextRow(&r));
+    if (!has) {
+      break;
+    }
+    out.push_back(std::move(r));
+  }
+
+  EXPECT_GE(sorter.RunCount(), 2U);
+  ASSERT_EQ(out.size(), 3000U);
+  for (size_t i = 1; i < out.size(); ++i) {
+    EXPECT_LE(out[i - 1][0].AsInt64(), out[i][0].AsInt64());
+  }
+
+  ExternalSorter timeout_sorter(opts);
+  for (int64_t i = 0; i < 200; ++i) {
+    ASSERT_EQ(timeout_sorter.AddRow(Row({Value(i), Value("x"), Value(i)})),
+              Status::kSuccess);
+  }
+  Transaction::ScopedThreadStatementDeadline expired_deadline(1);
+  const Status st = timeout_sorter.Finish();
+
+  EXPECT_EQ(st.GetCode(), StatusCode::kQueryCanceled);
+}
+
+TEST(RecursivePartitionerTest, FinalizeCancelsOnExpiredThreadDeadline) {
+  TempDirGuard dir("ooc_part_timeout");
+  SpillStoreOptions store_opts;
+  store_opts.temp_dir = dir.path;
+  store_opts.temp_dir_set = true;
+  SpillStore store(store_opts);
+  RecursivePartitioner::Options opts;
+  opts.spill_store = &store;
+  opts.memory_budget_bytes = 16384;
+  opts.force_spill = true;
+  RecursivePartitioner part(opts, [](const Row& r) -> uint64_t {
+    return static_cast<uint64_t>(r[0].AsInt64()) * 0x9e3779b97f4a7c15ULL;
+  });
+
+  for (int64_t i = 0; i < 500; ++i) {
+    ASSERT_EQ(part.AddRow(Row({Value(i), Value(std::string(64, 'a'))})),
+              Status::kSuccess);
+  }
+  PartitionLeafSet leaves;
+  Transaction::ScopedThreadStatementDeadline expired_deadline(1);
+  const Status st = part.Finalize(&leaves);
+
+  EXPECT_EQ(st.GetCode(), StatusCode::kQueryCanceled);
+}
+
+TEST(RecursivePartitionerTest,
+     InMemoryFinalizeTransfersGrantChargeUntilDropLeaf) {
+  TempDirGuard dir("ooc_part_inmem_grant");
+  SpillStoreOptions store_opts;
+  store_opts.temp_dir = dir.path;
+  store_opts.temp_dir_set = true;
+  SpillStore store(store_opts);
+  ProcessMemoryBudget& mb = ProcessMemoryBudget::Global();
+  struct ResetGuard {
+    explicit ResetGuard(ProcessMemoryBudget* b) : budget(b) {}
+    ResetGuard(const ResetGuard&) = delete;
+    ResetGuard& operator=(const ResetGuard&) = delete;
+    ResetGuard(ResetGuard&&) = delete;
+    ResetGuard& operator=(ResetGuard&&) = delete;
+    ~ResetGuard() { budget->ResetForTest(0); }
+    ProcessMemoryBudget* budget;
+  } guard(&mb);
+  constexpr size_t kBudget = 256ULL << 10;
+  mb.ResetForTest(64ULL << 20, 64ULL << 20, 64ULL << 20, false);
+  QueryMemoryCoordinator coord(&mb);
+  auto grant_or = coord.AcquireGrant(kBudget, kBudget);
+  ASSERT_TRUE(grant_or.HasValue()) << grant_or.GetStatus();
+  auto grant = grant_or.MoveValue();
+
+  PartitionLeafSet leaves;
+  uint64_t expected_bytes = 0;
+  {
+    RecursivePartitioner part(
+        RecursivePartitioner::Options{
+            .spill_store = &store,
+            .memory_budget_bytes = kBudget,
+            .grant = &grant,
+        },
+        [](const Row& r) { return static_cast<uint64_t>(r[0].AsInt64()); });
+    for (int64_t i = 0; i < 8; ++i) {
+      ASSERT_EQ(part.AddRow(Row({Value(i), Value(std::string(512, 'M'))})),
+                Status::kSuccess);
+    }
+    ASSERT_FALSE(part.Spilled());
+    EXPECT_GT(grant.UsedBytes(), 0U);
+
+    ASSERT_EQ(part.Finalize(&leaves), Status::kSuccess);
+    ASSERT_EQ(leaves.leaves.size(), 1U);
+    EXPECT_TRUE(leaves.leaves[0].in_memory);
+    expected_bytes = leaves.leaves[0].estimated_bytes;
+    EXPECT_GT(expected_bytes, 0U);
+    EXPECT_EQ(grant.UsedBytes(), expected_bytes);
+  }
+  EXPECT_EQ(grant.UsedBytes(), expected_bytes);
+
+  leaves.DropLeaf(0);
+
+  EXPECT_TRUE(leaves.leaves[0].memory_rows.empty());
+  EXPECT_EQ(leaves.leaves[0].memory_rows.capacity(), 0U);
+  EXPECT_FALSE(leaves.leaves[0].in_memory);
+  EXPECT_EQ(leaves.leaves[0].row_count, 0U);
+  EXPECT_EQ(leaves.leaves[0].estimated_bytes, 0U);
+  EXPECT_EQ(grant.UsedBytes(), 0U);
+
+  leaves.DropLeaf(0);
+  EXPECT_EQ(grant.UsedBytes(), 0U);
+
+  PartitionLeafSet leaves2;
+  RecursivePartitioner part2(
+      RecursivePartitioner::Options{
+          .spill_store = &store,
+          .memory_budget_bytes = kBudget,
+          .grant = &grant,
+      },
+      [](const Row& r) { return static_cast<uint64_t>(r[0].AsInt64()); });
+  for (int64_t i = 0; i < 4; ++i) {
+    ASSERT_EQ(part2.AddRow(Row({Value(i), Value(std::string(512, 'N'))})),
+              Status::kSuccess);
+  }
+  ASSERT_EQ(part2.Finalize(&leaves2), Status::kSuccess);
+  ASSERT_EQ(leaves2.leaves.size(), 1U);
+  const uint64_t expected_bytes2 = leaves2.leaves[0].estimated_bytes;
+  part2.Reset();
+  EXPECT_EQ(grant.UsedBytes(), expected_bytes2);
+
+  leaves2.DropAll();
+  EXPECT_EQ(leaves2.leaves.capacity(), 0U);
+  EXPECT_EQ(grant.UsedBytes(), 0U);
+
+  ASSERT_EQ(
+      part2.AddRow(Row({Value(int64_t{9}), Value(std::string(512, 'R'))})),
+      Status::kSuccess);
+  EXPECT_GT(grant.UsedBytes(), 0U);
+  part2.Reset();
+  EXPECT_EQ(grant.UsedBytes(), 0U);
+}
+
+TEST(RecursivePartitionerTest,
+     TransitionToSpillReleasesRowsAndChargesWriterBuffers) {
+  TempDirGuard dir("ooc_part_spill_grant");
+  SpillStoreOptions store_opts;
+  store_opts.temp_dir = dir.path;
+  store_opts.temp_dir_set = true;
+  SpillStore store(store_opts);
+  ProcessMemoryBudget& mb = ProcessMemoryBudget::Global();
+  struct ResetGuard {
+    explicit ResetGuard(ProcessMemoryBudget* b) : budget(b) {}
+    ResetGuard(const ResetGuard&) = delete;
+    ResetGuard& operator=(const ResetGuard&) = delete;
+    ResetGuard(ResetGuard&&) = delete;
+    ResetGuard& operator=(ResetGuard&&) = delete;
+    ~ResetGuard() { budget->ResetForTest(0); }
+    ProcessMemoryBudget* budget;
+  } guard(&mb);
+  constexpr size_t kBudget = 64ULL << 10;
+  mb.ResetForTest(64ULL << 20, 64ULL << 20, 64ULL << 20, false);
+  QueryMemoryCoordinator coord(&mb);
+  auto grant_or = coord.AcquireGrant(kBudget, kBudget);
+  ASSERT_TRUE(grant_or.HasValue()) << grant_or.GetStatus();
+  auto grant = grant_or.MoveValue();
+
+  size_t writer_buf = 0;
+  const uint32_t fanout_bits =
+      RecursivePartitioner::ComputeFanoutBits(kBudget, &writer_buf);
+  const size_t expected_writer_bytes = (size_t{1} << fanout_bits) * writer_buf;
+  ASSERT_GT(expected_writer_bytes, 0U);
+
+  RecursivePartitioner part(
+      RecursivePartitioner::Options{
+          .spill_store = &store,
+          .memory_budget_bytes = kBudget,
+          .grant = &grant,
+      },
+      [](const Row& r) { return static_cast<uint64_t>(r[0].AsInt64()) << 62; });
+  for (int64_t i = 0; i < 8; ++i) {
+    ASSERT_EQ(part.AddRow(Row({Value(i), Value(std::string(5000, 'A'))})),
+              Status::kSuccess);
+  }
+  ASSERT_FALSE(part.Spilled());
+
+  ASSERT_EQ(
+      part.AddRow(Row({Value(int64_t{8}), Value(std::string(30000, 'B'))})),
+      Status::kSuccess);
+  ASSERT_TRUE(part.Spilled());
+  EXPECT_GE(grant.UsedBytes(), expected_writer_bytes);
+  EXPECT_LE(grant.UsedBytes(), kBudget);
+
+  PartitionLeafSet leaves;
+  ASSERT_EQ(part.Finalize(&leaves), Status::kSuccess);
+  EXPECT_EQ(grant.UsedBytes(), 0U);
+
+  std::vector<int64_t> ids;
+  for (const PartitionLeaf& leaf : leaves.leaves) {
+    ASSERT_EQ(
+        RecursivePartitioner::ReadLeafRows(&store, leaf,
+                                           [&](Row&& row) {
+                                             ids.push_back(row[0].AsInt64());
+                                             return Status::kSuccess;
+                                           }),
+        Status::kSuccess);
+  }
+  std::ranges::sort(ids);
+  EXPECT_EQ(ids, (std::vector<int64_t>{0, 1, 2, 3, 4, 5, 6, 7, 8}));
+  leaves.DropAll();
+  EXPECT_EQ(store.Stats().live_segments, 0U);
+}
+
+TEST(RecursivePartitionerTest, SpillWithTightSharedGrantBoundsWriterBuffers) {
+  TempDirGuard dir("ooc_part_tight_shared_grant");
+  SpillStoreOptions store_opts;
+  store_opts.temp_dir = dir.path;
+  store_opts.temp_dir_set = true;
+  SpillStore store(store_opts);
+  ProcessMemoryBudget& mb = ProcessMemoryBudget::Global();
+  struct ResetGuard {
+    explicit ResetGuard(ProcessMemoryBudget* b) : budget(b) {}
+    ResetGuard(const ResetGuard&) = delete;
+    ResetGuard& operator=(const ResetGuard&) = delete;
+    ResetGuard(ResetGuard&&) = delete;
+    ResetGuard& operator=(ResetGuard&&) = delete;
+    ~ResetGuard() { budget->ResetForTest(0); }
+    ProcessMemoryBudget* budget;
+  } guard(&mb);
+  constexpr size_t kBudget = 64ULL << 10;
+  constexpr size_t kSiblingHeld = 56ULL << 10;
+  mb.ResetForTest(64ULL << 20, 64ULL << 20, 64ULL << 20, false);
+  QueryMemoryCoordinator coord(&mb);
+  auto grant_or = coord.AcquireGrant(kBudget, kBudget);
+  ASSERT_TRUE(grant_or.HasValue()) << grant_or.GetStatus();
+  auto grant = grant_or.MoveValue();
+  ASSERT_TRUE(grant.TryConsume(kSiblingHeld));
+
+  RecursivePartitioner part(
+      RecursivePartitioner::Options{
+          .spill_store = &store,
+          .memory_budget_bytes = kBudget,
+          .grant = &grant,
+          .force_spill = true,
+      },
+      [](const Row& r) {
+        const uint64_t v = static_cast<uint64_t>(r[0].AsInt64());
+        return ((v & 0x3ULL) << 62) | (((v >> 2) & 0x3ULL) << 60);
+      });
+  constexpr int64_t kRows = 160;
+  const std::string payload(2048, 'S');
+  for (int64_t i = 0; i < kRows; ++i) {
+    ASSERT_EQ(part.AddRow(Row({Value(i), Value(std::string(payload))})),
+              Status::kSuccess);
+    EXPECT_LE(grant.UsedBytes(), grant.GrantedBytes());
+  }
+
+  PartitionLeafSet leaves;
+  ASSERT_EQ(part.Finalize(&leaves), Status::kSuccess);
+  EXPECT_EQ(part.MaxObservedDepth(), 1U);
+  EXPECT_EQ(part.SkewFallbackCount(), 0U);
+  EXPECT_EQ(grant.UsedBytes(), kSiblingHeld);
+
+  uint64_t seen = 0;
+  for (const PartitionLeaf& leaf : leaves.leaves) {
+    ASSERT_EQ(RecursivePartitioner::ReadLeafRows(
+                  &store, leaf,
+                  [&](Row&& row) {
+                    EXPECT_EQ(row[1].AsStringView(), payload);
+                    ++seen;
+                    return Status::kSuccess;
+                  }),
+              Status::kSuccess);
+  }
+  EXPECT_EQ(seen, static_cast<uint64_t>(kRows));
+  leaves.DropAll();
+  EXPECT_EQ(store.Stats().live_segments, 0U);
+  grant.ReleaseConsumed(kSiblingHeld);
+  EXPECT_EQ(grant.UsedBytes(), 0U);
+}
+
+TEST(ExternalSorterTest,
+     NormalizedKeyPreviewPreservesExactOrderAcrossTypesAndDirections) {
+  TempDirGuard dir("ooc_sorter_preview");
+  SpillStoreOptions store_opts;
+  store_opts.temp_dir = dir.path;
+  store_opts.temp_dir_set = true;
+  SpillStore store(store_opts);
+
+  auto verify_sort = [&](const std::vector<Row>& input,
+                         std::vector<OocSortKey> keys) {
+    ExternalSorter::Options opts;
+    opts.spill_store = &store;
+    opts.memory_budget_bytes = 4096;
+    opts.keys = keys;
+    opts.force_spill = true;
+    ExternalSorter sorter(opts);
+    for (const Row& r : input) {
+      ASSERT_EQ(sorter.AddRow(r), Status::kSuccess);
+    }
+    ASSERT_EQ(sorter.Finish(), Status::kSuccess);
+    ASSERT_TRUE(sorter.Spilled());
+
+    std::vector<Row> actual;
+    Row r;
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, has, sorter.NextRow(&r));
+      if (!has) {
+        break;
+      }
+      actual.push_back(std::move(r));
+    }
+
+    std::vector<Row> expected = input;
+    std::vector<SortKeyOrder> orders;
+    for (const OocSortKey& k : keys) {
+      orders.push_back(MakeSortKeyOrder(k));
+    }
+    std::stable_sort(expected.begin(), expected.end(),
+                     [&](const Row& a, const Row& b) {
+                       for (size_t i = 0; i < orders.size(); ++i) {
+                         const int c = orders[i].Compare(
+                             a[keys[i].column_index], b[keys[i].column_index]);
+                         if (c != 0) {
+                           return c < 0;
+                         }
+                       }
+                       return false;
+                     });
+
+    ASSERT_EQ(actual.size(), expected.size());
+    for (size_t i = 0; i < actual.size(); ++i) {
+      for (size_t k = 0; k < keys.size(); ++k) {
+        EXPECT_EQ(orders[k].Compare(actual[i][keys[k].column_index],
+                                    expected[i][keys[k].column_index]),
+                  0)
+            << "mismatch at row " << i << " key " << k;
+      }
+    }
+  };
+
+  std::vector<Row> dbl_rows;
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  const std::vector<double> special_dbls = {nan, -inf, -100.5, -0.0,
+                                            0.0, 1.25, inf};
+  for (int i = 0; i < 200; ++i) {
+    Value v =
+        (i % 11 == 0)
+            ? Value()
+            : Value(special_dbls[static_cast<size_t>(i) % special_dbls.size()]);
+    dbl_rows.push_back(Row({v, Value(int64_t{i})}));
+  }
+
+  verify_sort(
+      dbl_rows,
+      {OocSortKey{.column_index = 0, .ascending = true, .nulls_first = true},
+       OocSortKey{.column_index = 1, .ascending = true}});
+  verify_sort(
+      dbl_rows,
+      {OocSortKey{.column_index = 0, .ascending = false, .nulls_first = false},
+       OocSortKey{.column_index = 1, .ascending = true}});
+
+  std::vector<Row> str_rows;
+  const std::vector<std::string> base_strs = {"prefix_01_alpha",
+                                              "prefix_01_BETA",
+                                              "prefix_01_gamma",
+                                              std::string("a\0b", 3),
+                                              "a",
+                                              "a\0",
+                                              "short",
+                                              "zzzzzzzz_long_suffix"};
+  for (int i = 0; i < 200; ++i) {
+    const std::string& s = base_strs[static_cast<size_t>(i) % base_strs.size()];
+    Value v = (i % 13 == 0) ? Value() : Value(std::string(s));
+    str_rows.push_back(Row({v, Value(int64_t{i})}));
+  }
+
+  verify_sort(str_rows, {OocSortKey{.column_index = 0, .ascending = true},
+                         OocSortKey{.column_index = 1, .ascending = true}});
+  verify_sort(str_rows, {OocSortKey{.column_index = 0,
+                                    .ascending = false,
+                                    .collation = Collation::kCaseInsensitive},
+                         OocSortKey{.column_index = 1, .ascending = true}});
+}
+
+TEST(ExternalSorterTest, ForceSpillCurrentRunFlushesBufferAndReleasesGrant) {
+  TempDirGuard dir("ooc_sorter_force_spill");
+  SpillStoreOptions store_opts;
+  store_opts.temp_dir = dir.path;
+  store_opts.temp_dir_set = true;
+  SpillStore store(store_opts);
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryMemoryGrant, grant,
+      QueryMemoryCoordinator::Global().AcquireGrant(4ULL << 20, 256ULL << 10));
+  ExternalSorter::Options opts;
+  opts.spill_store = &store;
+  opts.memory_budget_bytes = 2ULL << 20;
+  opts.grant = &grant;
+  opts.keys = {OocSortKey{.column_index = 0, .ascending = true}};
+  ExternalSorter sorter(opts);
+
+  for (int64_t i = 400; i > 0; --i) {
+    ASSERT_EQ(sorter.AddRow(Row({Value(i), Value(std::string(256, 'p'))})),
+              Status::kSuccess);
+  }
+  const size_t used_before = grant.UsedBytes();
+  ASSERT_FALSE(sorter.Spilled());
+
+  ASSERT_EQ(sorter.ForceSpillCurrentRun(), Status::kSuccess);
+  const size_t used_after = grant.UsedBytes();
+
+  EXPECT_TRUE(sorter.Spilled());
+  EXPECT_GE(sorter.RunCount(), 1U);
+  EXPECT_LT(used_after, used_before);
+
+  ASSERT_EQ(sorter.Finish(), Status::kSuccess);
+  int64_t expected = 1;
+  Row row;
+  while (true) {
+    ASSIGN_OR_ASSERT_FAIL(bool, has, sorter.NextRow(&row));
+    if (!has) {
+      break;
+    }
+    EXPECT_EQ(row[0].AsInt64(), expected++);
+  }
+  EXPECT_EQ(expected, 401);
+}
+
+TEST(SpillableStoreTest, NextChunkViewManagesGrantCharge) {
+  TempDirGuard dir("ooc_store_move_view");
+  SpillStoreOptions store_opts;
+  store_opts.temp_dir = dir.path;
+  store_opts.temp_dir_set = true;
+  SpillStore spill_store(store_opts);
+  ProcessMemoryBudget& mb = ProcessMemoryBudget::Global();
+  mb.ResetForTest(16ULL << 20, 16ULL << 20, 16ULL << 20, false);
+  const ScopeExit mb_guard([&mb] { mb.ResetForTest(0); });
+  QueryMemoryCoordinator coord(&mb);
+
+  auto verify_mode = [&](bool force_spill) {
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(4ULL << 20, 256ULL << 10));
+    SpillableStore::Options opts;
+    opts.spill_store = &spill_store;
+    opts.grant = &grant;
+    opts.force_spill = force_spill;
+    opts.memory_budget_bytes = force_spill ? (16ULL << 10) : (2ULL << 20);
+    SpillableStore store(opts);
+
+    for (int64_t i = 0; i < 64; ++i) {
+      ASSERT_EQ(store.AppendRow(Row({Value(i), Value(std::string(64, 'm'))})),
+                Status::kSuccess);
+    }
+    ASSERT_EQ(store.Seal(), Status::kSuccess);
+
+    size_t view_rows = 0;
+    const DataChunk* view_ptr = nullptr;
+    DataChunk scratch;
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, has,
+                            store.NextChunkView(&view_ptr, &scratch));
+      if (!has) {
+        break;
+      }
+      ASSERT_NE(view_ptr, nullptr);
+      view_rows += view_ptr->Size();
+    }
+    EXPECT_EQ(view_rows, 64U);
+    EXPECT_EQ(store.ResetCursor(), Status::kSuccess);
+    store.Reset();
+    EXPECT_EQ(grant.UsedBytes(), 0U);
+  };
+
+  verify_mode(/*force_spill=*/false);
+  verify_mode(/*force_spill=*/true);
 }
 
 }  // namespace

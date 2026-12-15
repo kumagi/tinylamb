@@ -3,9 +3,8 @@
 #include "common/memory_budget.hpp"
 
 #include <algorithm>
-#include <cerrno>
+#include <array>
 #include <chrono>
-#include <cstdlib>
 #include <filesystem>
 #include <limits>
 #include <mutex>
@@ -18,111 +17,161 @@
 #include "common/unwind_guard.hpp"
 
 namespace tinylamb {
-
 namespace {
 
-// floor(x * pct / 100) without premature truncation or size_t overflow.
-constexpr size_t PercentOf(size_t x, size_t pct) {
-  return (x / 100) * pct +    // NOLINT(readability-math-missing-parentheses)
-         ((x % 100) * pct) /  // NOLINT(readability-math-missing-parentheses)
-             100;             // NOLINT(readability-math-missing-parentheses)
+inline constexpr auto kAcq = std::memory_order_acquire;
+inline constexpr auto kRel = std::memory_order_release;
+inline constexpr auto kAcqRel = std::memory_order_acq_rel;
+inline constexpr auto kRlx = std::memory_order_relaxed;
+inline constexpr auto kSeq = std::memory_order_seq_cst;
+
+inline constexpr std::array<MemoryPoolKind, 4> kAllPools = {
+    MemoryPoolKind::kStorage, MemoryPoolKind::kColumnar, MemoryPoolKind::kQuery,
+    MemoryPoolKind::kTx};
+
+constexpr size_t PercentOf(size_t x, size_t pct) noexcept {
+  return ((x / 100) * pct) + (((x % 100) * pct) / 100);
 }
 
-// Saturating addition for atomic pool floors/limits: a floor can be set near
-// SIZE_MAX by tests, and a wrapped sum would silently drop reserved bytes.
-constexpr size_t SaturatingAdd(size_t a, size_t b) noexcept {
+constexpr size_t SatAdd(size_t a, size_t b) noexcept {
   return a > std::numeric_limits<size_t>::max() - b
              ? std::numeric_limits<size_t>::max()
              : a + b;
 }
 
+constexpr size_t SatSub(size_t a, size_t b) noexcept {
+  return a > b ? a - b : 0;
+}
+
+constexpr size_t DefaultEmergencyLimit(size_t lim) noexcept {
+  return lim == 0 ? (size_t{64} << 20)
+                  : std::min<size_t>(size_t{64} << 20, lim / 20);
+}
+
+constexpr size_t DefaultPoolCap(size_t idx, size_t lim) noexcept {
+  return lim == 0 ? (size_t{4} << (30 + idx)) : lim / (idx == 0 ? 4 : 2);
+}
+
+constexpr bool ExceedsBudget(size_t cur, size_t bytes, size_t cap,
+                             size_t extra = 0) noexcept {
+  return (cap > 0 &&
+          (cur > cap || bytes > cap - cur || extra > cap - cur - bytes)) ||
+         bytes > std::numeric_limits<size_t>::max() - cur;
+}
+
 thread_local bool tl_in_reclaim_hook = false;
-
-size_t ReadEnvBytes(const char* name, size_t fallback) noexcept {
-  const char* raw = ::tinylamb::platform::GetEnv(name);
-  if (raw == nullptr || raw[0] == '\0') {
-    return fallback;
-  }
-  // strtoull skips leading whitespace and accepts a leading '-', wrapping
-  // negative values to ULLONG_MAX. Reject a sign after those spaces too.
-  const char* first = raw;
-  while (*first == ' ' || *first == '\t' || *first == '\n' || *first == '\r' ||
-         *first == '\f' || *first == '\v') {
-    ++first;
-  }
-  if (*first == '-' || *first == '+') {
-    return fallback;  // signs are rejected: '-' wraps via strtoull, '+' is
-                      // inconsistent
-  }
-  char* end = nullptr;
-  errno = 0;
-  const unsigned long long parsed = std::strtoull(raw, &end, 10);
-  if (errno == ERANGE || end == raw || *end != '\0' ||
-      parsed > std::numeric_limits<size_t>::max()) {
-    return fallback;  // overflow: do not silently turn a bad value into a limit
-  }
-  return static_cast<size_t>(parsed);
-}
-
-bool ReadEnvBool(const char* name) noexcept {
-  const char* raw = ::tinylamb::platform::GetEnv(name);
-  return raw != nullptr && raw[0] != '\0' && std::string_view(raw) != "0";
-}
-
+thread_local size_t g_thread_columnar_released_bytes = 0;
 std::mutex g_temp_dir_mu;
 std::filesystem::path g_default_temp_dir;
 thread_local OocQueryScope* tl_ooc_query_scope = nullptr;
 
 template <typename Fn>
-void ForEachActiveQueryMetrics(Fn&& fn) noexcept {
-  // The scope chain can revisit the same metrics non-contiguously (M1->M2->M1).
-  // Look back through the scopes already visited instead of keeping a fixed
-  // array: unbounded depth, no allocation, still noexcept.
+void NotifyTelemetry(OocQueryMetrics& global, Fn&& fn) noexcept {
+  fn(global);
   for (OocQueryScope* s = tl_ooc_query_scope; s != nullptr;
        s = s->PrevScope()) {
     OocQueryMetrics* m = s->Metrics();
     if (m == nullptr) {
       continue;
     }
-    bool duplicate = false;
+    bool dup = false;
     for (OocQueryScope* p = tl_ooc_query_scope; p != s; p = p->PrevScope()) {
       if (p->Metrics() == m) {
-        duplicate = true;
+        dup = true;
         break;
       }
     }
-    if (duplicate) {
-      continue;
+    if (!dup) {
+      fn(*m);
     }
-    fn(*m);
   }
 }
 
 template <typename T>
 void UpdateMaxAtomic(std::atomic<T>& target, T val) noexcept {
-  T cur = target.load(std::memory_order_relaxed);
-  while (val > cur &&
-         !target.compare_exchange_weak(cur, val, std::memory_order_relaxed,
-                                       std::memory_order_relaxed)) {
+  T cur = target.load(kRlx);
+  while (val > cur && !target.compare_exchange_weak(cur, val, kRlx, kRlx)) {
   }
+}
+
+bool TryAddCappedAtomic(std::atomic<size_t>& counter, size_t bytes,
+                        size_t cap = 0, size_t* next_out = nullptr) noexcept {
+  size_t cur = counter.load(kAcq);
+  while (true) {
+    if (ExceedsBudget(cur, bytes, cap)) {
+      return false;
+    }
+    if (counter.compare_exchange_weak(cur, cur + bytes, kAcqRel, kAcq)) {
+      if (next_out != nullptr) {
+        *next_out = cur + bytes;
+      }
+      return true;
+    }
+  }
+}
+
+size_t SubSaturatingAtomic(std::atomic<size_t>& counter, size_t bytes,
+                           std::memory_order order = kAcqRel) noexcept {
+  if (bytes == 0) {
+    return 0;
+  }
+  size_t cur = counter.load(kAcq);
+  while (cur != 0) {
+    const size_t next = SatSub(cur, bytes);
+    if (counter.compare_exchange_weak(cur, next, order, kAcq)) {
+      return cur - next;
+    }
+  }
+  return 0;
+}
+
+bool ConsumeInjectedCountdown(std::atomic<uint64_t>& countdown) noexcept {
+  uint64_t cur = countdown.load(kRlx);
+  while (cur > 0) {
+    if (countdown.compare_exchange_weak(cur, cur - 1, kAcqRel, kRlx)) {
+      return cur == 1;
+    }
+  }
+  return false;
+}
+
+template <typename Vec>
+size_t EraseEntryById(std::mutex& mu, Vec& vec, uint64_t id) {
+  if (id == 0) {
+    return 0;
+  }
+  std::scoped_lock lk(mu);
+  return std::erase_if(vec, [id](const auto& e) { return e.id == id; });
+}
+
+template <typename Fn>
+size_t RunReclaimHookScope(Fn&& fn, ProcessMemoryBudget& budget) noexcept {
+  if (tl_in_reclaim_hook) {
+    return 0;
+  }
+  tl_in_reclaim_hook = true;
+  UnwindGuard clear_reclaim_flag([] { tl_in_reclaim_hook = false; });
+  const size_t reclaimed = fn();
+  tl_in_reclaim_hook = false;
+  clear_reclaim_flag.Disarm();
+  if (reclaimed > 0) {
+    budget.RecordReclaim(reclaimed);
+  }
+  return reclaimed;
 }
 
 }  // namespace
 
 void OocQueryMetrics::RecordOperatorPeakBytes(size_t bytes) noexcept {
-  // Hot path: OOC sinks report their monotonically growing resident bytes
-  // once per input row. A relaxed load keeps that a plain shared read and
-  // only pays for the CAS when a new peak is actually reached.
-  if (bytes <= op_peak_bytes.load(std::memory_order_relaxed)) {
-    return;
+  if (bytes > op_peak_bytes.load(kRlx)) {
+    UpdateMaxAtomic(op_peak_bytes, bytes);
   }
-  UpdateMaxAtomic(op_peak_bytes, bytes);
 }
 
 void OocQueryMetrics::RecordSpillBytes(size_t bytes) noexcept {
-  spill_ops.fetch_add(1, std::memory_order_relaxed);
+  spill_ops.fetch_add(1, kRlx);
   if (bytes > 0) {
-    spill_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    spill_bytes.fetch_add(bytes, kRlx);
   }
 }
 
@@ -131,41 +180,32 @@ void OocQueryMetrics::RecordPartitionDepth(uint32_t depth) noexcept {
 }
 
 void OocQueryMetrics::RecordSkewFallback() noexcept {
-  skew_fallbacks.fetch_add(1, std::memory_order_relaxed);
+  skew_fallbacks.fetch_add(1, kRlx);
 }
 
 void OocQueryMetrics::RecordReclaim(size_t bytes) noexcept {
-  reclaim_calls.fetch_add(1, std::memory_order_relaxed);
+  reclaim_calls.fetch_add(1, kRlx);
   if (bytes > 0) {
-    reclaim_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    reclaim_bytes.fetch_add(bytes, kRlx);
   }
 }
 
 OocTelemetrySnapshot OocQueryMetrics::Snapshot() const noexcept {
-  return OocTelemetrySnapshot{
-      .op_peak_bytes = op_peak_bytes.load(std::memory_order_acquire),
-      .spill_bytes = spill_bytes.load(std::memory_order_acquire),
-      .spill_ops = spill_ops.load(std::memory_order_acquire),
-      .max_partition_depth =
-          max_partition_depth.load(std::memory_order_acquire),
-      .skew_fallbacks = skew_fallbacks.load(std::memory_order_acquire),
-      .reclaim_calls = reclaim_calls.load(std::memory_order_acquire),
-      .reclaim_bytes = reclaim_bytes.load(std::memory_order_acquire),
-  };
+  return {op_peak_bytes.load(kAcq),  spill_bytes.load(kAcq),
+          spill_ops.load(kAcq),      max_partition_depth.load(kAcq),
+          skew_fallbacks.load(kAcq), reclaim_calls.load(kAcq),
+          reclaim_bytes.load(kAcq)};
 }
 
 OocQueryScope::OocQueryScope(OocQueryMetrics* metrics) noexcept
     : metrics_(metrics), prev_scope_(tl_ooc_query_scope) {
   tl_ooc_query_scope = this;
 }
-
 OocQueryScope::~OocQueryScope() { tl_ooc_query_scope = prev_scope_; }
-
 OocQueryMetrics* OocQueryScope::Current() noexcept {
   return tl_ooc_query_scope != nullptr ? tl_ooc_query_scope->Metrics()
                                        : nullptr;
 }
-
 OocQueryScope* OocQueryScope::CurrentScope() noexcept {
   return tl_ooc_query_scope;
 }
@@ -175,7 +215,6 @@ InheritedOocQueryScope::InheritedOocQueryScope(
     : prev_scope_(tl_ooc_query_scope) {
   tl_ooc_query_scope = parent_head;
 }
-
 InheritedOocQueryScope::~InheritedOocQueryScope() {
   tl_ooc_query_scope = prev_scope_;
 }
@@ -184,104 +223,91 @@ size_t ProcessMemoryBudget::ParseTempLimitBytes(const char* raw) noexcept {
   if (raw == nullptr || raw[0] == '\0') {
     return 0;
   }
-  const char* first = raw;
-  while (*first == ' ' || *first == '\t' || *first == '\n' || *first == '\r' ||
-         *first == '\f' || *first == '\v') {
-    ++first;
-  }
-  if (*first == '-' || *first == '+') {
+  const auto parsed = platform::ParseUnsignedSizeEnv(raw);
+  if (!parsed.has_value()) {
     LOG(LogLevel::kWarn) << "Malformed TINYLAMB_TEMP_LIMIT_BYTES=\"" << raw
                          << "\"; falling back to "
                          << kMalformedTempLimitFallbackBytes << " bytes";
     return kMalformedTempLimitFallbackBytes;
   }
-  char* end = nullptr;
-  errno = 0;
-  const unsigned long long parsed = std::strtoull(raw, &end, 10);
-  if (errno == ERANGE || end == raw || *end != '\0' ||
-      parsed > std::numeric_limits<size_t>::max()) {
-    LOG(LogLevel::kWarn) << "Malformed TINYLAMB_TEMP_LIMIT_BYTES=\"" << raw
-                         << "\"; falling back to "
-                         << kMalformedTempLimitFallbackBytes << " bytes";
-    return kMalformedTempLimitFallbackBytes;
-  }
-  return static_cast<size_t>(parsed);
+  return *parsed;
 }
 
-ProcessMemoryBudget::ProcessMemoryBudget() {
-  // `TINYLAMB_MEMORY_LIMIT_BYTES=auto` opts into scaling with the host: half
-  // of physical memory (never below the 16 GiB default).  The storage and
-  // columnar pools then scale with the limit instead of keeping their fixed
-  // 4 GiB / 8 GiB caps, so a large machine can keep a multi-GiB working set
-  // of column projections resident.  Any other value keeps the fixed caps.
+ProcessMemoryBudget::PoolBudgetConfig
+ProcessMemoryBudget::ComputeConfigFromEnv() noexcept {
   size_t default_limit = kDefaultLimitBytes;
-  bool auto_scaled = false;
-  if (const char* env =
-          ::tinylamb::platform::GetEnv("TINYLAMB_MEMORY_LIMIT_BYTES");
+  if (const char* env = platform::GetEnv("TINYLAMB_MEMORY_LIMIT_BYTES");
       env != nullptr && std::string_view(env) == "auto") {
     if (const uint64_t phys = platform::PhysicalMemoryBytes(); phys > 0) {
       default_limit =
           std::max<size_t>(kDefaultLimitBytes, static_cast<size_t>(phys / 2));
-      auto_scaled = default_limit > kDefaultLimitBytes;
     }
   }
-  size_t lim = ReadEnvBytes("TINYLAMB_MEMORY_LIMIT_BYTES", default_limit);
+  size_t lim = platform::ReadEnvUnsignedSize("TINYLAMB_MEMORY_LIMIT_BYTES",
+                                             default_limit);
   if (lim != 0 && lim < (size_t{1} << 30)) {
     LOG(LogLevel::kWarn) << "TINYLAMB_MEMORY_LIMIT_BYTES=" << lim
                          << " below documented 1 GiB minimum; clamping";
     lim = size_t{1} << 30;
   }
-  limit_.store(lim, std::memory_order_relaxed);
-  const size_t default_storage =
-      lim == 0 ? (size_t{4} << 30)
-               : (auto_scaled ? lim / 4
-                              : std::min<size_t>(size_t{4} << 30, lim / 4));
-  // Let reusable column projections use the shared headroom. Reservation
-  // still enforces the process soft limit and every other pool's floor; a
-  // fixed 8 GiB cap otherwise rebuilds projections on every large scan.
-  const size_t default_columnar =
-      lim == 0 ? (size_t{8} << 30)
-               : (auto_scaled ? lim / 2
-                              : std::min<size_t>(size_t{8} << 30, lim / 2));
-  storage_limit_.store(
-      ReadEnvBytes("TINYLAMB_BUFFER_POOL_BYTES", default_storage),
-      std::memory_order_relaxed);
-  columnar_limit_.store(
-      ReadEnvBytes("TINYLAMB_COLUMNAR_CACHE_BYTES", default_columnar),
-      std::memory_order_relaxed);
+  const size_t storage_lim = platform::ReadEnvUnsignedSize(
+      "TINYLAMB_BUFFER_POOL_BYTES", DefaultPoolCap(0, lim));
+  const size_t columnar_lim = platform::ReadEnvUnsignedSize(
+      "TINYLAMB_COLUMNAR_CACHE_BYTES", DefaultPoolCap(1, lim));
   const size_t soft = lim == 0 ? 0 : ComputeSoftLimit(lim);
-  size_t s_pct = ReadEnvBytes("TINYLAMB_STORAGE_FLOOR_PCT", 25);
-  size_t q_pct = ReadEnvBytes("TINYLAMB_QUERY_FLOOR_PCT", 25);
-  size_t t_pct = ReadEnvBytes("TINYLAMB_TX_FLOOR_PCT", 5);
-  size_t c_pct = ReadEnvBytes("TINYLAMB_COLUMNAR_FLOOR_PCT", 0);
-  if (std::max({s_pct, q_pct, t_pct, c_pct}) > 100 ||
-      s_pct + q_pct + t_pct + c_pct > 100) {
-    s_pct = 25;
-    q_pct = 25;
-    t_pct = 5;
-    c_pct = 0;
+
+  static constexpr std::array<const char*, 4> kPctEnvs = {
+      "TINYLAMB_STORAGE_FLOOR_PCT", "TINYLAMB_COLUMNAR_FLOOR_PCT",
+      "TINYLAMB_QUERY_FLOOR_PCT", "TINYLAMB_TX_FLOOR_PCT"};
+  static constexpr std::array<size_t, 4> kDefPcts = {25, 0, 25, 5};
+  std::array<size_t, 4> pcts{};
+  size_t sum = 0;
+  bool bad = false;
+  for (size_t i = 0; i < 4; ++i) {
+    pcts[i] = platform::ReadEnvUnsignedSize(kPctEnvs[i], kDefPcts[i]);
+    bad = bad || pcts[i] > 100 || pcts[i] > 100 - sum;
+    sum += pcts[i];
   }
-  storage_floor_.store(PercentOf(soft, s_pct), std::memory_order_relaxed);
-  query_floor_.store(PercentOf(soft, q_pct), std::memory_order_relaxed);
-  tx_floor_.store(PercentOf(soft, t_pct), std::memory_order_relaxed);
-  columnar_floor_.store(PercentOf(soft, c_pct), std::memory_order_relaxed);
-  emergency_limit_.store(lim == 0
-                             ? (size_t{64} << 20)
-                             : std::min<size_t>(size_t{64} << 20, lim / 20),
-                         std::memory_order_relaxed);
-  op_memory_override_bytes_.store(ReadEnvBytes("TINYLAMB_OP_MEMORY_BYTES", 0),
-                                  std::memory_order_relaxed);
-  always_spill_enabled_.store(ReadEnvBool("TINYLAMB_ALWAYS_SPILL"),
-                              std::memory_order_relaxed);
-  temp_limit_bytes_.store(ParseTempLimitBytes(::tinylamb::platform::GetEnv(
-                              "TINYLAMB_TEMP_LIMIT_BYTES")),
-                          std::memory_order_relaxed);
+  if (bad) {
+    pcts = kDefPcts;
+  }
+  auto cap_floor = [soft](size_t pct, size_t cap) {
+    const size_t fl = PercentOf(soft, pct);
+    return cap > 0 ? std::min(fl, cap) : fl;
+  };
+  return {
+      lim,
+      storage_lim,
+      columnar_lim,
+      cap_floor(pcts[0], storage_lim),
+      cap_floor(pcts[1], columnar_lim),
+      PercentOf(soft, pcts[2]),
+      PercentOf(soft, pcts[3]),
+      DefaultEmergencyLimit(lim),
+  };
+}
+
+ProcessMemoryBudget::ProcessMemoryBudget() {
+  const PoolBudgetConfig cfg = ComputeConfigFromEnv();
+  limit_.store(cfg.limit, kRlx);
+  pool_cap_[0].store(cfg.storage_limit, kRlx);
+  pool_cap_[1].store(cfg.columnar_limit, kRlx);
+  const std::array<size_t, 4> floors = {cfg.storage_floor, cfg.columnar_floor,
+                                        cfg.query_floor, cfg.tx_floor};
+  for (size_t i = 0; i < 4; ++i) {
+    pool_floor_[i].store(floors[i], kRlx);
+  }
+  emergency_limit_.store(cfg.emergency_limit, kRlx);
+  op_memory_override_bytes_.store(
+      platform::ReadEnvUnsignedSize("TINYLAMB_OP_MEMORY_BYTES", 0), kRlx);
+  always_spill_enabled_.store(platform::EnvTruthy("TINYLAMB_ALWAYS_SPILL"),
+                              kRlx);
+  temp_limit_bytes_.store(
+      ParseTempLimitBytes(platform::GetEnv("TINYLAMB_TEMP_LIMIT_BYTES")), kRlx);
   inject_memory_fail_countdown_.store(
-      ReadEnvBytes("TINYLAMB_INJECT_MEMORY_FAIL", 0),
-      std::memory_order_relaxed);
+      platform::ReadEnvUnsignedSize("TINYLAMB_INJECT_MEMORY_FAIL", 0), kRlx);
   inject_spill_io_fail_countdown_.store(
-      ReadEnvBytes("TINYLAMB_INJECT_SPILL_IO_FAIL", 0),
-      std::memory_order_relaxed);
+      platform::ReadEnvUnsignedSize("TINYLAMB_INJECT_SPILL_IO_FAIL", 0), kRlx);
 }
 
 ProcessMemoryBudget& ProcessMemoryBudget::Global() {
@@ -289,169 +315,73 @@ ProcessMemoryBudget& ProcessMemoryBudget::Global() {
   return instance;
 }
 
-void ProcessMemoryBudget::UpdatePeak(std::atomic<size_t>& peak,
-                                     size_t val) noexcept {
-  size_t cur = peak.load(std::memory_order_relaxed);
-  while (val > cur &&
-         !peak.compare_exchange_weak(cur, val, std::memory_order_relaxed,
-                                     std::memory_order_relaxed)) {
-  }
-}
-
-std::atomic<size_t>& ProcessMemoryBudget::PoolCounter(
-    MemoryPoolKind pool) noexcept {
-  switch (pool) {
-    case MemoryPoolKind::kStorage:
-      return storage_used_;
-    case MemoryPoolKind::kColumnar:
-      return columnar_used_;
-    case MemoryPoolKind::kTx:
-      return tx_used_;
-    case MemoryPoolKind::kQuery:
-    default:
-      return query_used_;
-  }
-}
-
-const std::atomic<size_t>& ProcessMemoryBudget::PoolCounter(
-    MemoryPoolKind pool) const noexcept {
-  switch (pool) {
-    case MemoryPoolKind::kStorage:
-      return storage_used_;
-    case MemoryPoolKind::kColumnar:
-      return columnar_used_;
-    case MemoryPoolKind::kTx:
-      return tx_used_;
-    case MemoryPoolKind::kQuery:
-    default:
-      return query_used_;
-  }
-}
-
-std::atomic<size_t>& ProcessMemoryBudget::PoolPeakCounter(
-    MemoryPoolKind pool) noexcept {
-  switch (pool) {
-    case MemoryPoolKind::kStorage:
-      return storage_peak_;
-    case MemoryPoolKind::kColumnar:
-      return columnar_peak_;
-    case MemoryPoolKind::kTx:
-      return tx_peak_;
-    case MemoryPoolKind::kQuery:
-    default:
-      return query_peak_;
-  }
-}
-
-size_t ProcessMemoryBudget::StoragePoolLimit() const noexcept {
-  return storage_limit_.load(std::memory_order_acquire);
-}
-
-size_t ProcessMemoryBudget::ColumnarPoolLimit() const noexcept {
-  return columnar_limit_.load(std::memory_order_acquire);
-}
-
 size_t ProcessMemoryBudget::PoolFloorBytes(MemoryPoolKind pool) const noexcept {
-  switch (pool) {
-    case MemoryPoolKind::kStorage:
-      return storage_floor_.load(std::memory_order_acquire);
-    case MemoryPoolKind::kColumnar:
-      return columnar_floor_.load(std::memory_order_acquire);
-    case MemoryPoolKind::kTx: {
-      const size_t base = tx_floor_.load(std::memory_order_acquire);
-      const size_t srv = server_tx_floor_.load(std::memory_order_acquire);
-      const size_t lim = limit_.load(std::memory_order_acquire);
-      const size_t wanted = srv > std::numeric_limits<size_t>::max() - base
-                                ? std::numeric_limits<size_t>::max()
-                                : base + srv;
-      if (lim == 0) {
-        return wanted;
-      }
-      const size_t soft = ComputeSoftLimit(lim);
-      // Saturate: individually large floors must not wrap the sum into a
-      // small value that would let tx claim the whole soft limit.
-      const size_t other = SaturatingAdd(
-          SaturatingAdd(storage_floor_.load(std::memory_order_acquire),
-                        columnar_floor_.load(std::memory_order_acquire)),
-          query_floor_.load(std::memory_order_acquire));
-      const size_t max_tx = soft > other ? soft - other : base;
-      const size_t granted = std::min(wanted, std::max(base, max_tx));
-      // T1845: with a limit set, other pools' floors can clamp the server
-      // tx floor (max_connections x per-connection send floor) away --
-      // ooca-v2.md SS5.6 says that product must ride in D1's tx floor, so
-      // say out loud when it gets squeezed instead of dropping it in
-      // silence. Once per process: PoolFloorBytes is on query hot paths.
-      if (srv > 0 && granted < wanted &&
-          !tx_floor_clamp_warned_.exchange(true, std::memory_order_relaxed)) {
-        LOG(LogLevel::kWarn)
-            << "tx pool floor clamped to " << granted << " of " << wanted
-            << " bytes (" << srv
-            << " server send floor bytes squeezed by other pool floors)";
-      }
-      return granted;
-    }
-    case MemoryPoolKind::kQuery:
-    default:
-      return query_floor_.load(std::memory_order_acquire);
+  const size_t idx = PoolIdx(pool);
+  if (idx < pool_cap_.size()) {
+    const size_t fl = pool_floor_[idx].load(kAcq);
+    const size_t cap = pool_cap_[idx].load(kAcq);
+    return (cap > 0 && fl > cap) ? cap : fl;
   }
+  if (pool != MemoryPoolKind::kTx) {
+    return pool_floor_[2].load(kAcq);
+  }
+  const size_t base = pool_floor_[3].load(kAcq);
+  const size_t srv = server_tx_floor_.load(kAcq);
+  const size_t lim = limit_.load(kAcq);
+  const size_t wanted = SatAdd(base, srv);
+  if (lim == 0) {
+    return wanted;
+  }
+  const size_t max_tx =
+      std::max(base, SatSub(ComputeSoftLimit(lim),
+                            SumOtherPoolFloors(MemoryPoolKind::kTx, false)));
+  const size_t granted = std::min(wanted, max_tx);
+  // T1845: warn once if the server send floor gets squeezed by other floors.
+  if (srv > 0 && granted < wanted &&
+      !tx_floor_clamp_warned_.exchange(true, kRlx)) {
+    LOG(LogLevel::kWarn)
+        << "tx pool floor clamped to " << granted << " of " << wanted
+        << " bytes (" << srv
+        << " server send floor bytes squeezed by other pool floors)";
+  }
+  return granted;
 }
 
-size_t ProcessMemoryBudget::ProtectedFloorForOthers(
-    MemoryPoolKind pool) const noexcept {
-  size_t reserved_for_others = 0;
-  for (MemoryPoolKind k : {MemoryPoolKind::kStorage, MemoryPoolKind::kColumnar,
-                           MemoryPoolKind::kQuery, MemoryPoolKind::kTx}) {
-    if (k == pool) {
-      continue;
-    }
-    const size_t fl = PoolFloorBytes(k);
-    if (fl == 0) {
-      continue;
-    }
-    const size_t used = PoolCounter(k).load(std::memory_order_acquire);
-    if (fl > used) {
-      reserved_for_others = SaturatingAdd(reserved_for_others, fl - used);
+bool ProcessMemoryBudget::TryAddServerBufferFloorBytes(size_t bytes) noexcept {
+  return TryAddCappedAtomic(server_tx_floor_, bytes);
+}
+
+void ProcessMemoryBudget::SubServerBufferFloorBytes(size_t bytes) noexcept {
+  (void)SubSaturatingAtomic(server_tx_floor_, bytes, kRel);
+}
+
+size_t ProcessMemoryBudget::SumOtherPoolFloors(
+    MemoryPoolKind pool, bool only_unused) const noexcept {
+  size_t sum = 0;
+  for (MemoryPoolKind k : kAllPools) {
+    if (k != pool) {
+      const size_t fl = PoolFloorBytes(k);
+      sum = SatAdd(sum, only_unused ? SatSub(fl, PoolUsed(k)) : fl);
     }
   }
-  return reserved_for_others;
+  return sum;
 }
 
 size_t ProcessMemoryBudget::EffectivePoolMaxBytes(
     MemoryPoolKind pool) const noexcept {
-  const size_t l = limit_.load(std::memory_order_acquire);
-  const size_t pool_cap = PoolLimitFor(pool);
+  const size_t l = limit_.load(kAcq);
+  const size_t cap = PoolLimitFor(pool);
   if (l == 0) {
-    return pool_cap == 0 ? std::numeric_limits<size_t>::max() : pool_cap;
+    return cap == 0 ? std::numeric_limits<size_t>::max() : cap;
   }
-  // Same soft limit the public SoftLimit() reports; the old `l - l / 5`
-  // spelling exceeded (l / 5) * 4 by up to 4 bytes, so a pool could be
-  // granted past the limit callers observe.
-  const size_t soft = SoftLimit();
-  size_t other_floors = 0;
-  for (MemoryPoolKind k : {MemoryPoolKind::kStorage, MemoryPoolKind::kColumnar,
-                           MemoryPoolKind::kQuery, MemoryPoolKind::kTx}) {
-    if (k != pool) {
-      other_floors = SaturatingAdd(other_floors, PoolFloorBytes(k));
-    }
-  }
-  size_t max_bytes = soft > other_floors ? soft - other_floors : 0;
-  if (pool_cap > 0) {
-    max_bytes = std::min(max_bytes, pool_cap);
-  }
-  return max_bytes;
+  const size_t max_bytes = SatSub(SoftLimit(), SumOtherPoolFloors(pool, false));
+  return cap > 0 ? std::min(max_bytes, cap) : max_bytes;
 }
 
-size_t ProcessMemoryBudget::PoolLimitFor(MemoryPoolKind pool) const noexcept {
-  switch (pool) {
-    case MemoryPoolKind::kStorage:
-      return storage_limit_.load(std::memory_order_acquire);
-    case MemoryPoolKind::kColumnar:
-      return columnar_limit_.load(std::memory_order_acquire);
-    case MemoryPoolKind::kTx:
-    case MemoryPoolKind::kQuery:
-    default:
-      return 0;
-  }
+size_t ProcessMemoryBudget::RssHeadroom(bool respect_soft) const noexcept {
+  const uint64_t rss = CachedRssBytes();
+  const size_t cap = respect_soft ? RssWarnLimit() : RssHardLimit();
+  return rss >= cap ? 0 : static_cast<size_t>(cap - rss);
 }
 
 void ProcessMemoryBudget::RecordRssObservation(
@@ -459,77 +389,42 @@ void ProcessMemoryBudget::RecordRssObservation(
   if (rss_bytes == 0) {
     return;
   }
-  uint64_t cur_peak_rss = peak_rss_bytes_.load(std::memory_order_relaxed);
-  while (rss_bytes > cur_peak_rss &&
-         !peak_rss_bytes_.compare_exchange_weak(cur_peak_rss, rss_bytes,
-                                                std::memory_order_relaxed,
-                                                std::memory_order_relaxed)) {
-  }
-  const uint64_t tracked = total_used_.load(std::memory_order_acquire);
-  const uint64_t unaccounted = rss_bytes > tracked ? rss_bytes - tracked : 0;
-  uint64_t cur_peak_unacc =
-      peak_unaccounted_rss_bytes_.load(std::memory_order_relaxed);
-  while (unaccounted > cur_peak_unacc &&
-         !peak_unaccounted_rss_bytes_.compare_exchange_weak(
-             cur_peak_unacc, unaccounted, std::memory_order_relaxed,
-             std::memory_order_relaxed)) {
-  }
+  UpdateMaxAtomic(peak_rss_bytes_, rss_bytes);
+  UpdateMaxAtomic(peak_unaccounted_rss_bytes_,
+                  SatSub(rss_bytes, total_used_.load(kAcq)));
 }
 
 uint64_t ProcessMemoryBudget::CurrentUnaccountedRssBytes() const noexcept {
   const uint64_t rss = platform::CurrentProcessRssBytes();
   RecordRssObservation(rss);
-  const uint64_t tracked = total_used_.load(std::memory_order_acquire);
-  return rss > tracked ? rss - tracked : 0;
+  return SatSub(rss, total_used_.load(kAcq));
 }
 
 void ProcessMemoryBudget::ResetPeaks() noexcept {
-  storage_peak_.store(storage_used_.load(std::memory_order_acquire),
-                      std::memory_order_release);
-  columnar_peak_.store(columnar_used_.load(std::memory_order_acquire),
-                       std::memory_order_release);
-  query_peak_.store(query_used_.load(std::memory_order_acquire),
-                    std::memory_order_release);
-  tx_peak_.store(tx_used_.load(std::memory_order_acquire),
-                 std::memory_order_release);
-  total_peak_.store(total_used_.load(std::memory_order_acquire),
-                    std::memory_order_release);
-  peak_rss_bytes_.store(0, std::memory_order_release);
-  peak_unaccounted_rss_bytes_.store(0, std::memory_order_release);
+  for (size_t i = 0; i < 4; ++i) {
+    pool_peak_[i].val.store(pool_used_[i].val.load(kAcq), kRel);
+  }
+  total_peak_.store(total_used_.load(kAcq), kRel);
+  peak_rss_bytes_.store(0, kRel);
+  peak_unaccounted_rss_bytes_.store(0, kRel);
 }
 
 void ProcessMemoryBudget::RecordOperatorPeakBytes(size_t bytes) noexcept {
-  // Called from per-row OOC sink hot paths. telemetry_ is one process-global
-  // cache line: avoid the CAS unless the global peak actually moves. Query
-  // metrics are still notified on every call (they early-out themselves).
-  if (bytes > telemetry_.op_peak_bytes.load(std::memory_order_relaxed)) {
-    telemetry_.RecordOperatorPeakBytes(bytes);
-  }
-  ForEachActiveQueryMetrics(
-      [&](OocQueryMetrics& m) { m.RecordOperatorPeakBytes(bytes); });
+  NotifyTelemetry(telemetry_,
+                  [bytes](auto& m) { m.RecordOperatorPeakBytes(bytes); });
 }
-
 void ProcessMemoryBudget::RecordSpillBytes(size_t bytes) noexcept {
-  telemetry_.RecordSpillBytes(bytes);
-  ForEachActiveQueryMetrics(
-      [&](OocQueryMetrics& m) { m.RecordSpillBytes(bytes); });
+  NotifyTelemetry(telemetry_, [bytes](auto& m) { m.RecordSpillBytes(bytes); });
 }
-
 void ProcessMemoryBudget::RecordPartitionDepth(uint32_t depth) noexcept {
-  telemetry_.RecordPartitionDepth(depth);
-  ForEachActiveQueryMetrics(
-      [&](OocQueryMetrics& m) { m.RecordPartitionDepth(depth); });
+  NotifyTelemetry(telemetry_,
+                  [depth](auto& m) { m.RecordPartitionDepth(depth); });
 }
-
 void ProcessMemoryBudget::RecordSkewFallback() noexcept {
-  telemetry_.RecordSkewFallback();
-  ForEachActiveQueryMetrics([](OocQueryMetrics& m) { m.RecordSkewFallback(); });
+  NotifyTelemetry(telemetry_, [](auto& m) { m.RecordSkewFallback(); });
 }
-
 void ProcessMemoryBudget::RecordReclaim(size_t bytes) noexcept {
-  telemetry_.RecordReclaim(bytes);
-  ForEachActiveQueryMetrics(
-      [&](OocQueryMetrics& m) { m.RecordReclaim(bytes); });
+  NotifyTelemetry(telemetry_, [bytes](auto& m) { m.RecordReclaim(bytes); });
 }
 
 OocTelemetrySnapshot ProcessMemoryBudget::TelemetrySnapshot() const noexcept {
@@ -538,73 +433,58 @@ OocTelemetrySnapshot ProcessMemoryBudget::TelemetrySnapshot() const noexcept {
 
 uint64_t ProcessMemoryBudget::SampledRssBytes(
     bool force_refresh) const noexcept {
-  if (!check_rss_pressure_.load(std::memory_order_acquire)) {
+  if (!check_rss_pressure_.load(kAcq)) {
     return 0;
   }
-  const uint64_t tick =
-      rss_sample_tick_.fetch_add(1, std::memory_order_relaxed);
-  const int64_t now_ns =
-      std::chrono::duration_cast<std::chrono::nanoseconds>(
-          std::chrono::steady_clock::now().time_since_epoch())
-          .count();
-  const int64_t prev_ns = last_rss_ns_.load(std::memory_order_relaxed);
-  if (force_refresh || last_rss_bytes_.load(std::memory_order_relaxed) == 0 ||
-      (tick & 255ULL) == 0 || (now_ns - prev_ns) >= 2'000'000LL) {
-    last_rss_ns_.store(now_ns, std::memory_order_relaxed);
-    const uint64_t rss = platform::CurrentProcessRssBytes();
-    if (rss > 0) {
-      last_rss_bytes_.store(rss, std::memory_order_release);
-      RecordRssObservation(rss);
+  static thread_local uint64_t tl_epoch = 0, tl_tick = 0;
+  const uint64_t epoch = rss_sample_epoch_.load(kAcq);
+  if (tl_epoch != epoch) [[unlikely]] {
+    tl_epoch = epoch;
+    tl_tick = 0;
+  }
+  const uint64_t tick = tl_tick++;
+  const uint64_t cached = last_rss_bytes_.load(kAcq);
+  auto read_ns = [] {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  };
+  int64_t now_ns = 0;
+  bool need_refresh = force_refresh || cached == 0 || (tick & 255ULL) == 0;
+  if (!need_refresh) {
+    now_ns = read_ns();
+    need_refresh = (now_ns - last_rss_ns_.load(kRlx)) >= 2'000'000LL;
+  }
+  if (need_refresh) {
+    const bool acquired = !rss_sampling_.exchange(true, kAcqRel);
+    if (acquired || force_refresh || cached == 0) {
+      last_rss_ns_.store(now_ns == 0 ? read_ns() : now_ns, kRlx);
+      if (const uint64_t rss = platform::CurrentProcessRssBytes(); rss > 0) {
+        last_rss_bytes_.store(rss, kRel);
+        RecordRssObservation(rss);
+      }
+      if (acquired) {
+        rss_sampling_.store(false, kRel);
+      }
     }
   }
-  return last_rss_bytes_.load(std::memory_order_acquire);
+  return last_rss_bytes_.load(kAcq);
 }
 
 size_t ProcessMemoryBudget::Available() const noexcept {
-  const size_t l = limit_.load(std::memory_order_acquire);
+  const size_t l = limit_.load(kAcq);
   if (l == 0) {
     return std::numeric_limits<size_t>::max();
   }
-  const size_t u = total_used_.load(std::memory_order_acquire);
-  size_t avail = u < l ? l - u : 0;
-  if (check_rss_pressure_.load(std::memory_order_acquire)) {
-    // T1965: consult the cached sample instead of driving the sampler —
-    // asking "how much is available" must not itself advance the tick,
-    // hit /proc, or move peak RSS telemetry.
-    const uint64_t rss = CachedRssBytes();
-    // Reserve ~12.5% headroom for allocator metadata, thread stacks, and
-    // unbudgeted containers so RSS stays safely below Limit().
-    const size_t rss_cap = RssWarnLimit();
-    if (rss >= rss_cap) {
-      return 0;
-    }
-    const auto rss_avail = static_cast<size_t>(rss_cap - rss);
-    avail = std::min(avail, rss_avail);
-  }
-  return avail;
+  const size_t avail = SatSub(l, total_used_.load(kAcq));
+  return check_rss_pressure_.load(kAcq) ? std::min(avail, RssHeadroom(true))
+                                        : avail;
 }
 
 bool ProcessMemoryBudget::UnderMemoryPressure() const noexcept {
-  const size_t l = limit_.load(std::memory_order_acquire);
-  if (l == 0) {
-    return false;
-  }
-  const size_t u = total_used_.load(std::memory_order_acquire);
-  if (u >= SoftLimit()) {
-    return true;
-  }
-  if (check_rss_pressure_.load(std::memory_order_acquire)) {
-    // UnderMemoryPressure() is the designated sampler-driven probe (T1965):
-    // it intentionally refreshes the sample that the pure getters
-    // (Available()/CanReserve()) read via CachedRssBytes().
-    const uint64_t rss = SampledRssBytes(false);
-    // T1836: RSS pressure is defined by ADR 0003 as the 87.5% warn line
-    // (RssWarnLimit), the same cap Available()/CanReserve()/TryReserve()
-    // enforce — not the 80% reservation SoftLimit, which would call
-    // "pressure" at 82% while still approving new reservations.
-    return rss >= RssWarnLimit();
-  }
-  return false;
+  return limit_.load(kAcq) != 0 && (total_used_.load(kAcq) >= SoftLimit() ||
+                                    (check_rss_pressure_.load(kAcq) &&
+                                     SampledRssBytes(false) >= RssWarnLimit()));
 }
 
 bool ProcessMemoryBudget::CanReserve(MemoryPoolKind pool,
@@ -612,39 +492,18 @@ bool ProcessMemoryBudget::CanReserve(MemoryPoolKind pool,
   if (bytes == 0) {
     return true;
   }
-  const size_t pool_cap = PoolLimitFor(pool);
-  if (pool_cap > 0) {
-    const size_t pu = PoolCounter(pool).load(std::memory_order_acquire);
-    if (pu > pool_cap || bytes > pool_cap - pu) {
-      return false;
-    }
-  }
-  const size_t l = limit_.load(std::memory_order_acquire);
-  if (l == 0) {
-    return true;
-  }
-  // Same soft limit the public SoftLimit() reports; the old `l - l / 5`
-  // spelling exceeded (l / 5) * 4 by up to 4 bytes, so a pool could be
-  // granted past the limit callers observe.
-  const size_t soft = SoftLimit();
-  const size_t u = total_used_.load(std::memory_order_acquire);
-  const size_t protected_other = ProtectedFloorForOthers(pool);
-  if (u > soft || bytes > soft - u || protected_other > soft - u - bytes) {
+  if (const size_t cap = PoolLimitFor(pool);
+      cap > 0 && ExceedsBudget(PoolUsed(pool), bytes, cap)) {
     return false;
   }
-  if (check_rss_pressure_.load(std::memory_order_acquire)) {
-    const uint64_t rss = CachedRssBytes();  // T1965: see Available().
-    const size_t rss_soft = RssWarnLimit();
-    if (rss >= rss_soft) {
-      return false;
-    }
-    // Check cached RSS headroom when the request itself could breach the RSS
-    // cap.
-    if (bytes > (rss_soft - static_cast<size_t>(rss))) {
-      return false;
-    }
+  if (limit_.load(kAcq) == 0) {
+    return true;
   }
-  return true;
+  if (ExceedsBudget(total_used_.load(kAcq), bytes, SoftLimit(),
+                    SumOtherPoolFloors(pool, true))) {
+    return false;
+  }
+  return !check_rss_pressure_.load(kAcq) || bytes <= RssHeadroom(true);
 }
 
 bool ProcessMemoryBudget::TryReserveNoFault(MemoryPoolKind pool, size_t bytes,
@@ -652,72 +511,55 @@ bool ProcessMemoryBudget::TryReserveNoFault(MemoryPoolKind pool, size_t bytes,
   if (bytes == 0) {
     return true;
   }
-  const size_t pool_cap = PoolLimitFor(pool);
-  const size_t l = limit_.load(std::memory_order_acquire);
-  if (l > 0 && check_rss_pressure_.load(std::memory_order_acquire)) {
+  const size_t l = limit_.load(kAcq);
+  if (l > 0 && check_rss_pressure_.load(kAcq)) {
     const size_t rss_cap = respect_soft_limit ? RssWarnLimit() : RssHardLimit();
     const uint64_t rss = SampledRssBytes(bytes >= (size_t{16} << 20));
     if (rss >= rss_cap || bytes > (rss_cap - static_cast<size_t>(rss))) {
       return false;
     }
   }
-  const size_t effective_total_cap =
-      l == 0 ? 0
-             : (respect_soft_limit
-                    ? SoftLimit()
-                    : l);  // NOLINT(readability-math-missing-parentheses)
-  size_t cur_total = total_used_.load(std::memory_order_acquire);
+  const size_t cap = l == 0 ? 0 : (respect_soft_limit ? SoftLimit() : l);
+  size_t cur_total = total_used_.load(kAcq);
   while (true) {
-    const size_t protected_other =
-        respect_soft_limit ? ProtectedFloorForOthers(pool) : 0;
-    if (effective_total_cap > 0 &&
-        (cur_total > effective_total_cap ||
-         bytes > effective_total_cap - cur_total ||
-         protected_other > effective_total_cap - cur_total - bytes)) {
+    const size_t prot = respect_soft_limit ? SumOtherPoolFloors(pool, true) : 0;
+    if (ExceedsBudget(cur_total, bytes, cap, prot)) {
       return false;
     }
-    // With no cap the subtraction above is skipped, so guard the addition
-    // itself: a wrapped total_used_ breaks peak telemetry and every later
-    // limit check.
-    if (bytes > std::numeric_limits<size_t>::max() - cur_total) {
-      return false;
-    }
-    if (total_used_.compare_exchange_weak(cur_total, cur_total + bytes,
-                                          std::memory_order_acq_rel,
-                                          std::memory_order_acquire)) {
+    if (total_used_.compare_exchange_weak(cur_total, cur_total + bytes, kAcqRel,
+                                          kAcq)) {
       break;
     }
   }
-  if (pool_cap > 0) {
-    auto& pc = PoolCounter(pool);
-    size_t cur_pool = pc.load(std::memory_order_acquire);
-    while (true) {
-      if (cur_pool > pool_cap || bytes > pool_cap - cur_pool) {
-        total_used_.fetch_sub(bytes, std::memory_order_acq_rel);
-        return false;
-      }
-      if (pc.compare_exchange_weak(cur_pool, cur_pool + bytes,
-                                   std::memory_order_acq_rel,
-                                   std::memory_order_acquire)) {
-        UpdatePeak(PoolPeakCounter(pool), cur_pool + bytes);
-        break;
-      }
+  if (const size_t p_cap = PoolLimitFor(pool); p_cap > 0) {
+    size_t next_pool = 0;
+    if (!TryAddCappedAtomic(pool_used_[PoolIdx(pool)].val, bytes, p_cap,
+                            &next_pool)) {
+      total_used_.fetch_sub(bytes, kAcqRel);
+      return false;
     }
-  } else {
-    const size_t next_pool =
-        PoolCounter(pool).fetch_add(bytes, std::memory_order_acq_rel) + bytes;
-    UpdatePeak(PoolPeakCounter(pool), next_pool);
+    UpdateMaxAtomic(pool_peak_[PoolIdx(pool)].val, next_pool);
+    UpdateMaxAtomic(total_peak_, cur_total + bytes);
+    return true;
   }
-  UpdatePeak(total_peak_, cur_total + bytes);
+  AddPoolBytesAndTrackPeak(pool, bytes, cur_total + bytes);
   return true;
 }
 
 bool ProcessMemoryBudget::TryReserve(MemoryPoolKind pool, size_t bytes,
                                      bool respect_soft_limit) noexcept {
-  if (bytes > 0 && ConsumeInjectedMemoryFailure()) {
-    return false;
-  }
-  return TryReserveNoFault(pool, bytes, respect_soft_limit);
+  return (bytes == 0 || !ConsumeInjectedMemoryFailure()) &&
+         TryReserveNoFault(pool, bytes, respect_soft_limit);
+}
+
+void ProcessMemoryBudget::AddPoolBytesAndTrackPeak(MemoryPoolKind pool,
+                                                   size_t bytes,
+                                                   size_t next_total) noexcept {
+  const size_t idx = PoolIdx(pool);
+  const size_t next_pool =
+      pool_used_[idx].val.fetch_add(bytes, kAcqRel) + bytes;
+  UpdateMaxAtomic(pool_peak_[idx].val, next_pool);
+  UpdateMaxAtomic(total_peak_, next_total);
 }
 
 uint64_t ProcessMemoryBudget::RegisterReclaimHook(ReclaimStage stage,
@@ -725,71 +567,49 @@ uint64_t ProcessMemoryBudget::RegisterReclaimHook(ReclaimStage stage,
                                                   ReclaimRecency recency) {
   std::scoped_lock lk(hooks_mu_);
   const uint64_t id = next_hook_id_++;
-  reclaim_hooks_.push_back(ReclaimHookEntry{.id = id,
-                                            .stage = stage,
-                                            .cb = std::move(cb),
-                                            .recency = std::move(recency)});
+  reclaim_hooks_.push_back({id, stage, std::move(cb), std::move(recency)});
   return id;
 }
 
 void ProcessMemoryBudget::UnregisterReclaimHook(uint64_t hook_id) {
-  if (hook_id == 0) {
-    return;
-  }
-  std::scoped_lock lk(hooks_mu_);
-  std::erase_if(reclaim_hooks_, [hook_id](const ReclaimHookEntry& e) {
-    return e.id == hook_id;
-  });
+  (void)EraseEntryById(hooks_mu_, reclaim_hooks_, hook_id);
 }
 
 uint64_t ProcessMemoryBudget::RegisterReleaseListener(
-    ReleaseNotifyCallback cb) {
+    ReleaseNotifyCallback cb, bool only_when_waiters_active) {
   std::scoped_lock lk(hooks_mu_);
   const uint64_t id = next_hook_id_++;
-  release_listeners_.push_back(
-      ReleaseListenerEntry{.id = id, .cb = std::move(cb)});
+  release_listeners_.push_back({id, std::move(cb), only_when_waiters_active});
   PublishReleaseListenerView();
   return id;
 }
 
 void ProcessMemoryBudget::UnregisterReleaseListener(uint64_t listener_id) {
-  if (listener_id == 0) {
-    return;
+  if (EraseEntryById(hooks_mu_, release_listeners_, listener_id) > 0) {
+    PublishReleaseListenerView();
   }
-  std::scoped_lock lk(hooks_mu_);
-  if (std::erase_if(release_listeners_,
-                    [listener_id](const ReleaseListenerEntry& e) {
-                      return e.id == listener_id;
-                    }) == 0) {
-    return;
-  }
-  PublishReleaseListenerView();
 }
 
 void ProcessMemoryBudget::PublishReleaseListenerView() {
   auto snapshot = std::make_shared<std::vector<ReleaseListenerEntry>>();
   snapshot->reserve(release_listeners_.size());
+  size_t unconditional = 0;
   for (const ReleaseListenerEntry& e : release_listeners_) {
     if (e.cb) {
+      unconditional += e.only_when_waiters_active ? 0 : 1;
       snapshot->push_back(e);
     }
   }
-  // Count exactly the listeners published in the view (empty callables were
-  // skipped above) before the snapshot is moved into the shared_ptr slot.
-  const size_t published_count = snapshot->size();
-  // Publish the view first, then open the fast-path gate, so a reader that
-  // sees count > 0 always loads a view at least as new as that count.
+  const size_t count = snapshot->size();
 #if defined(__cpp_lib_atomic_shared_ptr) && \
     __cpp_lib_atomic_shared_ptr >= 201711L
-  release_view_.store(std::move(snapshot), std::memory_order_release);
+  release_view_.store(std::move(snapshot), kRel);
 #else
-  std::atomic_store_explicit(
-      &release_view_,
-      std::shared_ptr<const std::vector<ReleaseListenerEntry>>(
-          std::move(snapshot)),
-      std::memory_order_release);
+  std::atomic_store_explicit(&release_view_,
+                             ReleaseViewPtr(std::move(snapshot)), kRel);
 #endif
-  release_listener_count_.store(published_count, std::memory_order_release);
+  release_listener_count_.store(count, kRel);
+  unconditional_release_listener_count_.store(unconditional, kRel);
 }
 
 size_t ProcessMemoryBudget::InvokeReclaimStageUnlocked(
@@ -806,8 +626,7 @@ size_t ProcessMemoryBudget::InvokeReclaimStageUnlocked(
       }
       for (const ReclaimHookEntry& e : reclaim_hooks_) {
         if (e.stage == stage && e.cb) {
-          cbs.emplace_back(
-              e.recency ? e.recency->load(std::memory_order_relaxed) : 0, e.cb);
+          cbs.emplace_back(e.recency ? e.recency->load(kRlx) : 0, e.cb);
         }
       }
     }
@@ -815,29 +634,22 @@ size_t ProcessMemoryBudget::InvokeReclaimStageUnlocked(
       return a.first < b.first;
     });
   } catch (...) {
-    // T1844: this function is noexcept and runs precisely under memory
-    // pressure; staging/sorting the hook list can itself throw (bad_alloc,
-    // or std::function copy allocation). Same contract as the hook bodies
-    // below: count the suppressed throw and move on instead of turning
-    // OOM relief into std::terminate.
+    // T1844: staging/sorting under OOM pressure must remain noexcept.
     static std::atomic<uint64_t> suppressed_reclaim_staging{0};
-    suppressed_reclaim_staging.fetch_add(1, std::memory_order_relaxed);
+    suppressed_reclaim_staging.fetch_add(1, kRlx);
     return 0;
   }
   size_t reclaimed_stage = 0;
   for (const auto& [recency, cb] : cbs) {
-    const size_t need =
-        reclaimed_stage < target_bytes ? target_bytes - reclaimed_stage : 0;
-    if (need == 0) {
+    if (reclaimed_stage >= target_bytes) {
       break;
     }
     try {
-      reclaimed_stage = SaturatingAdd(reclaimed_stage, cb(need));
+      reclaimed_stage =
+          SatAdd(reclaimed_stage, cb(target_bytes - reclaimed_stage));
     } catch (...) {
-      // Reclaim hooks run inside memory-pressure paths marked noexcept;
-      // count suppressed throws rather than crashing recovery paths.
       static std::atomic<uint64_t> suppressed_reclaim_throws{0};
-      suppressed_reclaim_throws.fetch_add(1, std::memory_order_relaxed);
+      suppressed_reclaim_throws.fetch_add(1, kRlx);
     }
   }
   return reclaimed_stage;
@@ -845,71 +657,57 @@ size_t ProcessMemoryBudget::InvokeReclaimStageUnlocked(
 
 size_t ProcessMemoryBudget::InvokeReclaimStage(ReclaimStage stage,
                                                size_t target_bytes) noexcept {
-  if (tl_in_reclaim_hook || target_bytes == 0) {
-    return 0;
-  }
-  tl_in_reclaim_hook = true;
-  UnwindGuard clear_reclaim_flag([] { tl_in_reclaim_hook = false; });
-  const size_t reclaimed = InvokeReclaimStageUnlocked(stage, target_bytes);
-  tl_in_reclaim_hook = false;
-  clear_reclaim_flag.Disarm();
-  if (reclaimed > 0) {
-    RecordReclaim(reclaimed);
-  }
-  return reclaimed;
+  return target_bytes == 0
+             ? 0
+             : RunReclaimHookScope(
+                   [&] {
+                     return InvokeReclaimStageUnlocked(stage, target_bytes);
+                   },
+                   *this);
 }
 
 size_t ProcessMemoryBudget::InvokeReclaimHooks(size_t target_bytes) noexcept {
-  if (tl_in_reclaim_hook) {
-    return 0;
-  }
-  tl_in_reclaim_hook = true;
-  UnwindGuard clear_reclaim_flag([] { tl_in_reclaim_hook = false; });
-  size_t reclaimed_total = 0;
-  for (ReclaimStage stage :
-       {ReclaimStage::kColumnar, ReclaimStage::kCleanStorage,
-        ReclaimStage::kSpillableQuery}) {
-    if (reclaimed_total >= target_bytes) {
-      break;
-    }
-    reclaimed_total = SaturatingAdd(
-        reclaimed_total,
-        InvokeReclaimStageUnlocked(stage, target_bytes - reclaimed_total));
-    if (reclaimed_total >= target_bytes) {
-      break;
-    }
-  }
-  tl_in_reclaim_hook = false;
-  clear_reclaim_flag.Disarm();
-  if (reclaimed_total > 0) {
-    RecordReclaim(reclaimed_total);
-  }
-  return reclaimed_total;
+  return RunReclaimHookScope(
+      [&] {
+        size_t reclaimed = 0;
+        for (ReclaimStage stage :
+             {ReclaimStage::kColumnar, ReclaimStage::kCleanStorage,
+              ReclaimStage::kSpillableQuery}) {
+          if (reclaimed >= target_bytes) {
+            break;
+          }
+          reclaimed = SatAdd(reclaimed, InvokeReclaimStageUnlocked(
+                                            stage, target_bytes - reclaimed));
+        }
+        return reclaimed;
+      },
+      *this);
 }
 
 void ProcessMemoryBudget::NotifyReleaseListeners() {
-  // Hot path: Release() runs on every spill-chunk free across all workers.
-  // Stay entirely off hooks_mu_ — read the published count, then the
-  // copy-on-write snapshot; the callback list itself is immutable, so no
-  // local vector copy or heap allocation is needed here.
-  if (release_listener_count_.load(std::memory_order_acquire) == 0) {
+  if ((unconditional_release_listener_count_.load(kAcq) == 0 &&
+       active_waiters_.load(kSeq) == 0) ||
+      release_listener_count_.load(kAcq) == 0) {
     return;
   }
 #if defined(__cpp_lib_atomic_shared_ptr) && \
     __cpp_lib_atomic_shared_ptr >= 201711L
-  const auto view = release_view_.load(std::memory_order_acquire);
+  const auto view = release_view_.load(kAcq);
 #else
-  const auto view =
-      std::atomic_load_explicit(&release_view_, std::memory_order_acquire);
+  const auto view = std::atomic_load_explicit(&release_view_, kAcq);
 #endif
+  if (!view) {
+    return;
+  }
   for (const ReleaseListenerEntry& e : *view) {
+    if (e.only_when_waiters_active && active_waiters_.load(kAcq) == 0) {
+      continue;
+    }
     try {
       e.cb();
     } catch (...) {
-      // Waiter notifications best-effort; count rather than aborting other
-      // listeners if a registered callback throws.
       static std::atomic<uint64_t> suppressed_listener_throws{0};
-      suppressed_listener_throws.fetch_add(1, std::memory_order_relaxed);
+      suppressed_listener_throws.fetch_add(1, kRlx);
     }
   }
 }
@@ -917,7 +715,7 @@ void ProcessMemoryBudget::NotifyReleaseListeners() {
 bool ProcessMemoryBudget::TryReserveWithReclaim(MemoryPoolKind pool,
                                                 size_t bytes,
                                                 Status* status_out) {
-  auto set_oom_status = [&] {
+  auto fail = [&] {
     if (status_out != nullptr) {
       *status_out = StatusError(
           StatusCode::kMemoryLimitExceeded,
@@ -926,90 +724,60 @@ bool ProcessMemoryBudget::TryReserveWithReclaim(MemoryPoolKind pool,
               "' (pool_max=" + std::to_string(EffectivePoolMaxBytes(pool)) +
               ", total_soft_limit=" + std::to_string(SoftLimit()) + ")");
     }
-  };
-  // Check fault injection once at entry so single-shot countdown faults are
-  // not silently retried away after running reclaim hooks.
-  if (bytes > 0 && ConsumeInjectedMemoryFailure()) {
-    set_oom_status();
     return false;
+  };
+  if (bytes > 0 && ConsumeInjectedMemoryFailure()) {
+    return fail();
   }
-  if (TryReserveNoFault(pool, bytes, /*respect_soft_limit=*/true)) {
+  if (TryReserveNoFault(pool, bytes, true)) {
     return true;
   }
-  if (!tl_in_reclaim_hook) {
-    const size_t pool_cap = PoolLimitFor(pool);
-    const auto compute_pool_need = [&]() -> size_t {
-      if (pool_cap == 0) {
-        return 0;
-      }
-      const size_t pu = PoolCounter(pool).load(std::memory_order_acquire);
-      if (pu > pool_cap) {
-        return SaturatingAdd(pu - pool_cap, bytes);
-      }
-      return bytes > pool_cap - pu ? bytes - (pool_cap - pu) : 0;
-    };
-    size_t pool_need = compute_pool_need();
-    bool blocked_by_storage_cap = false;
-    // When blocked by kStorage's own per-pool cap, columnar reclaim cannot
-    // decrement storage_used_; target clean storage pages directly first.
-    if (pool == MemoryPoolKind::kStorage && pool_need > 0) {
-      (void)InvokeReclaimStage(ReclaimStage::kCleanStorage, pool_need);
-      if (TryReserveNoFault(pool, bytes, /*respect_soft_limit=*/true)) {
-        return true;
-      }
-      pool_need = compute_pool_need();
-      blocked_by_storage_cap = (pool_need > 0);
+  if (tl_in_reclaim_hook) {
+    return fail();
+  }
+  const size_t cap = PoolLimitFor(pool);
+  auto pool_need = [&]() -> size_t {
+    if (cap == 0) {
+      return 0;
     }
-    if (!blocked_by_storage_cap) {
-      size_t reclaim_target = std::max(bytes, pool_need);
-      const size_t soft = SoftLimit();
-      if (soft > 0) {
-        const size_t u = total_used_.load(std::memory_order_acquire);
-        const size_t protected_other = ProtectedFloorForOthers(pool);
-        const size_t avail_after_u = soft > u ? soft - u : 0;
-        const size_t overshoot =
-            (u > soft ? u - soft : 0) + (protected_other > avail_after_u
-                                             ? protected_other - avail_after_u
-                                             : 0);
-        const size_t need =
-            overshoot > std::numeric_limits<size_t>::max() - bytes
-                ? std::numeric_limits<size_t>::max()
-                : overshoot + bytes;
-        reclaim_target = std::max(reclaim_target, need);
-      }
-      if (check_rss_pressure_.load(std::memory_order_acquire)) {
-        const uint64_t rss = CachedRssBytes();
-        const size_t rss_soft = RssWarnLimit();
-        if (rss_soft > 0 && rss > rss_soft) {
-          const auto rss_over = static_cast<size_t>(rss - rss_soft);
-          const size_t need =
-              rss_over > std::numeric_limits<size_t>::max() - bytes
-                  ? std::numeric_limits<size_t>::max()
-                  : rss_over + bytes;
-          reclaim_target = std::max(reclaim_target, need);
-        }
-      }
-      (void)InvokeReclaimHooks(reclaim_target);
-      if (TryReserveNoFault(pool, bytes, /*respect_soft_limit=*/true)) {
-        return true;
-      }
-      // RSS-gated refusals count memory the allocator still retains after
-      // free().  Hand it back to the OS and re-sample before giving up, or a
-      // retaining allocator can starve every later reservation indefinitely.
-      if (check_rss_pressure_.load(std::memory_order_acquire) &&
-          platform::ReleaseFreeHeapToOs()) {
-        // Only re-sample when the trim actually released heap back to the OS;
-        // otherwise the forced refresh just adds another /proc read on an
-        // already-failing hot path.
-        (void)SampledRssBytes(/*force_refresh=*/true);
-      }
-      if (TryReserveNoFault(pool, bytes, /*respect_soft_limit=*/true)) {
-        return true;
-      }
+    const size_t pu = PoolUsed(pool);
+    return pu > cap ? SatAdd(pu - cap, bytes) : SatSub(bytes, cap - pu);
+  };
+  size_t p_need = pool_need();
+  if (pool == MemoryPoolKind::kStorage && p_need > 0) {
+    (void)InvokeReclaimStage(ReclaimStage::kCleanStorage, p_need);
+    if (TryReserveNoFault(pool, bytes, true)) {
+      return true;
+    }
+    if (pool_need() > 0) {
+      return fail();
+    }
+    p_need = 0;
+  }
+  size_t target = std::max(bytes, p_need);
+  if (const size_t soft = SoftLimit(); soft > 0) {
+    const size_t u = total_used_.load(kAcq);
+    target = std::max(
+        target, SatAdd(SatSub(u, soft) + SatSub(SumOtherPoolFloors(pool, true),
+                                                SatSub(soft, u)),
+                       bytes));
+  }
+  if (check_rss_pressure_.load(kAcq)) {
+    const size_t rss_soft = RssWarnLimit();
+    if (const uint64_t rss = rss_soft > 0 ? CachedRssBytes() : 0;
+        rss > rss_soft) {
+      target =
+          std::max(target, SatAdd(static_cast<size_t>(rss - rss_soft), bytes));
     }
   }
-  set_oom_status();
-  return false;
+  (void)InvokeReclaimHooks(target);
+  if (TryReserveNoFault(pool, bytes, true)) {
+    return true;
+  }
+  if (check_rss_pressure_.load(kAcq) && platform::ReleaseFreeHeapToOs()) {
+    (void)SampledRssBytes(true);
+  }
+  return TryReserveNoFault(pool, bytes, true) || fail();
 }
 
 bool ProcessMemoryBudget::ReserveEmergency(MemoryPoolKind pool,
@@ -1017,74 +785,31 @@ bool ProcessMemoryBudget::ReserveEmergency(MemoryPoolKind pool,
   if (bytes == 0) {
     return true;
   }
-  // T1835: aggregate cap check before any counter moves. The ledger
-  // invariant `emergency_used_ <= emergency_limit_` holds whenever the CAS
-  // below accepts, so `limit - cur` cannot underflow; a limit lowered
-  // mid-flight (tests) is handled by the cur >= limit short-circuit.
-  const size_t limit = emergency_limit_.load(std::memory_order_acquire);
-  size_t cur = emergency_used_.load(std::memory_order_acquire);
-  while (true) {
-    if (limit != 0 && (cur >= limit || bytes > limit - cur)) {
-      return false;
-    }
-    if (emergency_used_.compare_exchange_weak(cur, cur + bytes,
-                                              std::memory_order_acq_rel,
-                                              std::memory_order_acquire)) {
-      break;
-    }
+  if (!TryAddCappedAtomic(emergency_used_, bytes,
+                          emergency_limit_.load(kAcq))) {
+    return false;
   }
-  const size_t next_pool =
-      PoolCounter(pool).fetch_add(bytes, std::memory_order_acq_rel) + bytes;
-  UpdatePeak(PoolPeakCounter(pool), next_pool);
-  const size_t next_total =
-      total_used_.fetch_add(bytes, std::memory_order_acq_rel) + bytes;
-  UpdatePeak(total_peak_, next_total);
+  size_t next_total = 0;
+  if (!TryAddCappedAtomic(total_used_, bytes, 0, &next_total)) {
+    emergency_used_.fetch_sub(bytes, kAcqRel);
+    return false;
+  }
+  AddPoolBytesAndTrackPeak(pool, bytes, next_total);
   return true;
 }
 
 void ProcessMemoryBudget::ReleaseEmergency(MemoryPoolKind pool,
                                            size_t bytes) noexcept {
-  if (bytes == 0) {
-    return;
-  }
-  size_t cur = emergency_used_.load(std::memory_order_acquire);
-  size_t released = 0;
-  while (cur != 0) {
-    const size_t next = cur > bytes ? cur - bytes : 0;
-    if (emergency_used_.compare_exchange_weak(
-            cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
-      // compare_exchange_weak leaves `cur` at the observed value only on
-      // success.  On failure it overwrites `cur` with the new ledger value
-      // and this iteration removed nothing; crediting `cur - next` then
-      // would hand back bytes this thread never took from the ledger.
-      released = cur - next;
-      break;
-    }
-  }
-  // Only give back what the emergency ledger actually lost; releasing the
-  // full argument when another thread already consumed part of it would
-  // over-credit the pool and drift the budget.
-  Release(pool, released);
+  Release(pool, SubSaturatingAtomic(emergency_used_, bytes));
 }
 
 void ProcessMemoryBudget::ReserveForced(MemoryPoolKind pool,
                                         size_t bytes) noexcept {
-  if (bytes == 0) {
-    return;
+  if (bytes > 0) {
+    AddPoolBytesAndTrackPeak(pool, bytes,
+                             total_used_.fetch_add(bytes, kAcqRel) + bytes);
   }
-  const size_t next_pool =
-      PoolCounter(pool).fetch_add(bytes, std::memory_order_acq_rel) + bytes;
-  UpdatePeak(PoolPeakCounter(pool), next_pool);
-  const size_t next_total =
-      total_used_.fetch_add(bytes, std::memory_order_acq_rel) + bytes;
-  UpdatePeak(total_peak_, next_total);
 }
-
-namespace {
-
-thread_local size_t g_thread_columnar_released_bytes = 0;
-
-}  // namespace
 
 size_t ProcessMemoryBudget::ThreadColumnarReleasedBytes() noexcept {
   return g_thread_columnar_released_bytes;
@@ -1094,22 +819,12 @@ void ProcessMemoryBudget::Release(MemoryPoolKind pool, size_t bytes) noexcept {
   if (bytes == 0) {
     return;
   }
-  auto sub_saturating = [](std::atomic<size_t>& counter, size_t amount) {
-    size_t cur = counter.load(std::memory_order_acquire);
-    while (cur != 0) {
-      const size_t next = cur > amount ? cur - amount : 0;
-      if (counter.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
-                                        std::memory_order_acquire)) {
-        return cur - next;
-      }
-    }
-    return size_t{0};
-  };
-  const size_t pool_released = sub_saturating(PoolCounter(pool), bytes);
-  if (pool_released > 0) {
-    sub_saturating(total_used_, pool_released);
+  if (const size_t released =
+          SubSaturatingAtomic(pool_used_[PoolIdx(pool)].val, bytes);
+      released > 0) {
+    (void)SubSaturatingAtomic(total_used_, released, kSeq);
     if (pool == MemoryPoolKind::kColumnar && this == &Global()) {
-      g_thread_columnar_released_bytes += pool_released;
+      g_thread_columnar_released_bytes += released;
     }
   }
   NotifyReleaseListeners();
@@ -1119,134 +834,85 @@ void ProcessMemoryBudget::SetPoolFloorsForTest(size_t storage_floor,
                                                size_t columnar_floor,
                                                size_t query_floor,
                                                size_t tx_floor) noexcept {
-  storage_floor_.store(storage_floor, std::memory_order_release);
-  columnar_floor_.store(columnar_floor, std::memory_order_release);
-  query_floor_.store(query_floor, std::memory_order_release);
-  tx_floor_.store(tx_floor, std::memory_order_release);
+  const std::array<size_t, 4> req = {storage_floor, columnar_floor, query_floor,
+                                     tx_floor};
+  for (size_t i = 0; i < 4; ++i) {
+    const size_t cap = i < pool_cap_.size() ? pool_cap_[i].load(kAcq) : 0;
+    pool_floor_[i].store(cap > 0 ? std::min(req[i], cap) : req[i], kRel);
+  }
 }
 
 void ProcessMemoryBudget::ResetForTest(size_t limit_bytes,
                                        size_t storage_limit_bytes,
                                        size_t columnar_limit_bytes,
                                        bool check_rss_pressure) noexcept {
-  limit_.store(limit_bytes, std::memory_order_release);
-  storage_limit_.store(storage_limit_bytes, std::memory_order_release);
-  columnar_limit_.store(columnar_limit_bytes, std::memory_order_release);
-  storage_floor_.store(0, std::memory_order_release);
-  columnar_floor_.store(0, std::memory_order_release);
-  query_floor_.store(0, std::memory_order_release);
-  tx_floor_.store(0, std::memory_order_release);
-  server_tx_floor_.store(0, std::memory_order_release);
-  emergency_limit_.store(
-      limit_bytes == 0 ? (size_t{64} << 20)
-                       : std::min<size_t>(size_t{64} << 20, limit_bytes / 20),
-      std::memory_order_release);
-  tx_floor_clamp_warned_.store(false, std::memory_order_release);
-  emergency_used_.store(0, std::memory_order_release);
-  storage_used_.store(0, std::memory_order_release);
-  columnar_used_.store(0, std::memory_order_release);
-  query_used_.store(0, std::memory_order_release);
-  tx_used_.store(0, std::memory_order_release);
-  total_used_.store(0, std::memory_order_release);
-  storage_peak_.store(0, std::memory_order_release);
-  columnar_peak_.store(0, std::memory_order_release);
-  query_peak_.store(0, std::memory_order_release);
-  tx_peak_.store(0, std::memory_order_release);
-  total_peak_.store(0, std::memory_order_release);
-  check_rss_pressure_.store(check_rss_pressure, std::memory_order_release);
-  last_rss_bytes_.store(0, std::memory_order_release);
-  peak_rss_bytes_.store(0, std::memory_order_release);
-  peak_unaccounted_rss_bytes_.store(0, std::memory_order_release);
-  last_rss_ns_.store(0, std::memory_order_release);
-  // Reset the sampling phase too: `(tick & 255) == 0` otherwise carries over
-  // between tests and makes RSS-pressure checks order-dependent.
-  rss_sample_tick_.store(0, std::memory_order_release);
+  limit_.store(limit_bytes, kRel);
+  pool_cap_[0].store(storage_limit_bytes, kRel);
+  pool_cap_[1].store(columnar_limit_bytes, kRel);
+  for (size_t i = 0; i < 4; ++i) {
+    pool_floor_[i].store(0, kRel);
+    pool_used_[i].val.store(0, kRel);
+    pool_peak_[i].val.store(0, kRel);
+  }
+  server_tx_floor_.store(0, kRel);
+  emergency_limit_.store(DefaultEmergencyLimit(limit_bytes), kRel);
+  tx_floor_clamp_warned_.store(false, kRel);
+  emergency_used_.store(0, kRel);
+  total_used_.store(0, kRel);
+  total_peak_.store(0, kRel);
+  check_rss_pressure_.store(check_rss_pressure, kRel);
+  last_rss_bytes_.store(0, kRel);
+  peak_rss_bytes_.store(0, kRel);
+  peak_unaccounted_rss_bytes_.store(0, kRel);
+  last_rss_ns_.store(0, kRel);
+  rss_sample_epoch_.fetch_add(1, kAcqRel);
+}
+
+void ProcessMemoryBudget::ApplyConfigForTest(const PoolBudgetConfig& cfg,
+                                             bool check_rss_pressure) noexcept {
+  ResetForTest(cfg.limit, cfg.storage_limit, cfg.columnar_limit,
+               check_rss_pressure);
+  SetPoolFloorsForTest(cfg.storage_floor, cfg.columnar_floor, cfg.query_floor,
+                       cfg.tx_floor);
+  emergency_limit_.store(cfg.emergency_limit, kRel);
 }
 
 bool ProcessMemoryBudget::ConsumeInjectedMemoryFailure() noexcept {
-  uint64_t cur = inject_memory_fail_countdown_.load(std::memory_order_relaxed);
-  while (cur > 0) {
-    if (inject_memory_fail_countdown_.compare_exchange_weak(
-            cur, cur - 1, std::memory_order_acq_rel,
-            std::memory_order_relaxed)) {
-      return cur == 1;
-    }
-  }
-  return false;
+  return ConsumeInjectedCountdown(inject_memory_fail_countdown_);
 }
 
 bool ProcessMemoryBudget::ConsumeInjectedSpillIoFailure() noexcept {
-  uint64_t cur =
-      inject_spill_io_fail_countdown_.load(std::memory_order_relaxed);
-  while (cur > 0) {
-    if (inject_spill_io_fail_countdown_.compare_exchange_weak(
-            cur, cur - 1, std::memory_order_acq_rel,
-            std::memory_order_relaxed)) {
-      return cur == 1;
-    }
-  }
-  return false;
+  return ConsumeInjectedCountdown(inject_spill_io_fail_countdown_);
+}
+
+void ProcessMemoryBudget::SetPoolCapForTest(size_t idx, size_t bytes) noexcept {
+  pool_cap_[idx].store(
+      bytes == 0 ? DefaultPoolCap(idx, limit_.load(kAcq)) : bytes, kRel);
 }
 
 void ProcessMemoryBudget::SetStoragePoolLimitForTest(size_t bytes) noexcept {
-  if (bytes == 0) {
-    const size_t lim = limit_.load(std::memory_order_acquire);
-    bytes = lim == 0 ? (size_t{4} << 30)
-                     : std::min<size_t>(size_t{4} << 30, lim / 4);
-  }
-  storage_limit_.store(bytes, std::memory_order_release);
+  SetPoolCapForTest(0, bytes);
 }
 
 void ProcessMemoryBudget::SetColumnarPoolLimitForTest(size_t bytes) noexcept {
-  if (bytes == 0) {
-    const size_t lim = limit_.load(std::memory_order_acquire);
-    bytes = lim == 0 ? (size_t{8} << 30)
-                     : std::min<size_t>(size_t{8} << 30, lim / 2);
-  }
-  columnar_limit_.store(bytes, std::memory_order_release);
+  SetPoolCapForTest(1, bytes);
 }
 
 void ProcessMemoryBudget::ResetTestKnobs() noexcept {
-  op_memory_override_bytes_.store(0, std::memory_order_release);
-  always_spill_enabled_.store(false, std::memory_order_release);
-  temp_limit_bytes_.store(0, std::memory_order_release);
-  inject_memory_fail_countdown_.store(0, std::memory_order_release);
-  inject_spill_io_fail_countdown_.store(0, std::memory_order_release);
+  op_memory_override_bytes_.store(0, kRel);
+  always_spill_enabled_.store(false, kRel);
+  temp_limit_bytes_.store(0, kRel);
+  inject_memory_fail_countdown_.store(0, kRel);
+  inject_spill_io_fail_countdown_.store(0, kRel);
 }
 
 bool ProcessMemoryBudget::TryReserveTempBytes(size_t bytes,
                                               size_t limit_bytes) noexcept {
-  if (bytes == 0) {
-    return true;
-  }
-  size_t cur = temp_bytes_used_.load(std::memory_order_acquire);
-  while (true) {
-    if (limit_bytes > 0 && (cur > limit_bytes || bytes > limit_bytes - cur)) {
-      return false;
-    }
-    if (bytes > std::numeric_limits<size_t>::max() - cur) {
-      return false;
-    }
-    if (temp_bytes_used_.compare_exchange_weak(cur, cur + bytes,
-                                               std::memory_order_acq_rel,
-                                               std::memory_order_acquire)) {
-      return true;
-    }
-  }
+  return bytes == 0 || TryAddCappedAtomic(temp_bytes_used_, bytes, limit_bytes);
 }
 
 void ProcessMemoryBudget::ReleaseTempBytes(size_t bytes) noexcept {
-  if (bytes == 0) {
-    return;
-  }
-  size_t cur = temp_bytes_used_.load(std::memory_order_acquire);
-  while (cur != 0) {
-    const size_t next = cur > bytes ? cur - bytes : 0;
-    if (temp_bytes_used_.compare_exchange_weak(
-            cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
-      break;
-    }
-  }
+  (void)SubSaturatingAtomic(temp_bytes_used_, bytes);
 }
 
 void ProcessMemoryBudget::SetDefaultTempDirectory(
@@ -1256,34 +922,31 @@ void ProcessMemoryBudget::SetDefaultTempDirectory(
 }
 
 std::filesystem::path ProcessMemoryBudget::ResolveTempDirectory() {
-  if (const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_TEMP");
-      env != nullptr && env[0] != '\0') {
-    std::filesystem::path dir(env);
-    std::error_code ec;
+  const char* env = platform::GetEnv("TINYLAMB_TEMP_DIR");
+  if (env == nullptr || env[0] == '\0') {
+    env = platform::GetEnv("TINYLAMB_TEMP");
+  }
+  std::filesystem::path dir;
+  if (env != nullptr && env[0] != '\0') {
+    dir = env;
+  } else {
+    std::scoped_lock lk(g_temp_dir_mu);
+    dir = g_default_temp_dir;
+  }
+  std::error_code ec;
+  if (!dir.empty()) {
     std::filesystem::create_directories(dir, ec);
     return dir;
   }
-  {
-    std::scoped_lock lk(g_temp_dir_mu);
-    if (!g_default_temp_dir.empty()) {
-      std::error_code ec;
-      std::filesystem::create_directories(g_default_temp_dir, ec);
-      return g_default_temp_dir;
-    }
-  }
-  return std::filesystem::temp_directory_path();
+  std::filesystem::path os_tmp = std::filesystem::temp_directory_path(ec);
+  return ec ? std::filesystem::path{} : os_tmp;
 }
 
 ProcessMemoryCharge::ProcessMemoryCharge(MemoryPoolKind pool, size_t bytes,
                                          bool forced) noexcept
     : pool_(pool) {
-  if (bytes == 0) {
-    return;
-  }
-  if (forced) {
-    AddForced(bytes);
-  } else {
-    valid_ = TryAdd(bytes, /*respect_soft_limit=*/true);
+  if (bytes > 0) {
+    forced ? AddForced(bytes) : (void)TryAdd(bytes, true);
   }
 }
 
@@ -1292,66 +955,46 @@ ProcessMemoryCharge& ProcessMemoryCharge::operator=(
   if (this != &other) {
     ReleaseAll();
     pool_ = other.pool_;
-    bytes_ = other.bytes_;
-    valid_ = other.valid_;
-    other.bytes_ = 0;
-    other.valid_ = false;
+    bytes_ = std::exchange(other.bytes_, 0);
+    valid_ = std::exchange(other.valid_, false);
   }
   return *this;
 }
 
+bool ProcessMemoryCharge::RecordAttempt(size_t bytes, bool ok) noexcept {
+  valid_ = ok;
+  if (ok) {
+    bytes_ += bytes;
+  }
+  return valid_;
+}
+
 bool ProcessMemoryCharge::TryAdd(size_t bytes,
                                  bool respect_soft_limit) noexcept {
-  if (bytes == 0) {
-    valid_ = true;  // a no-op reservation still succeeds; keep APIs consistent
-    return true;
-  }
-  if (!ProcessMemoryBudget::Global().TryReserve(pool_, bytes,
-                                                respect_soft_limit)) {
-    // T1838: keep Ok() honest — any failed reservation on this handle flips
-    // it, so callers checking the RAII charge after the fact (not just after
-    // the ctor) see the failure instead of a silently-ignored short reserve.
-    valid_ = false;
-    return false;
-  }
-  bytes_ += bytes;
-  // Recovering from a transient failure must restore Ok() (T1838).
-  valid_ = true;
-  return true;
+  return RecordAttempt(bytes,
+                       bytes == 0 || ProcessMemoryBudget::Global().TryReserve(
+                                         pool_, bytes, respect_soft_limit));
 }
 
 bool ProcessMemoryCharge::TryAddWithReclaim(size_t bytes) {
-  if (bytes == 0) {
-    valid_ = true;  // same recovery semantics as TryAdd(0)
-    return true;
-  }
-  if (!ProcessMemoryBudget::Global().TryReserveWithReclaim(pool_, bytes)) {
-    valid_ = false;  // T1838: see TryAdd.
-    return false;
-  }
-  bytes_ += bytes;
-  valid_ = true;  // T1838: a later success clears a transient failure.
-  return true;
+  return RecordAttempt(
+      bytes, bytes == 0 || ProcessMemoryBudget::Global().TryReserveWithReclaim(
+                               pool_, bytes));
 }
 
 void ProcessMemoryCharge::AddForced(size_t bytes) noexcept {
-  if (bytes == 0) {
-    return;
+  if (bytes > 0) {
+    ProcessMemoryBudget::Global().ReserveForced(pool_, bytes);
+    bytes_ += bytes;
+    valid_ = true;
   }
-  ProcessMemoryBudget::Global().ReserveForced(pool_, bytes);
-  bytes_ += bytes;
-  // Forced reservation cannot fail, so it is a successful reservation and
-  // restores Ok() after a transient normal-reservation failure.
-  valid_ = true;
 }
 
 void ProcessMemoryCharge::Release(size_t bytes) noexcept {
-  const size_t n = std::min(bytes, bytes_);
-  if (n == 0) {
-    return;
+  if (const size_t n = std::min(bytes, bytes_); n > 0) {
+    ProcessMemoryBudget::Global().Release(pool_, n);
+    bytes_ -= n;
   }
-  ProcessMemoryBudget::Global().Release(pool_, n);
-  bytes_ -= n;
 }
 
 void ProcessMemoryCharge::ReleaseAll() noexcept {
@@ -1361,10 +1004,31 @@ void ProcessMemoryCharge::ReleaseAll() noexcept {
   }
 }
 
+size_t ProcessMemoryCharge::TransferTo(ProcessMemoryCharge& dst,
+                                       size_t bytes) noexcept {
+  if (this == &dst || pool_ != dst.pool_) {
+    return 0;
+  }
+  const size_t xfer = std::min(
+      {bytes, bytes_, std::numeric_limits<size_t>::max() - dst.bytes_});
+  bytes_ -= xfer;
+  dst.bytes_ += xfer;
+  return xfer;
+}
+
 ScopedReclaimHook::ScopedReclaimHook(ReclaimStage stage, ReclaimCallback cb,
                                      ReclaimRecency recency)
     : id_(ProcessMemoryBudget::Global().RegisterReclaimHook(
           stage, std::move(cb), std::move(recency))) {}
+
+ScopedReclaimHook& ScopedReclaimHook::operator=(
+    ScopedReclaimHook&& other) noexcept {
+  if (this != &other) {
+    Reset();
+    id_ = std::exchange(other.id_, 0);
+  }
+  return *this;
+}
 
 void ScopedReclaimHook::Reset() {
   if (id_ != 0) {

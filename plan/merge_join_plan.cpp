@@ -56,11 +56,7 @@ MergeJoinPlan::MergeJoinPlan(Plan left, std::vector<ColumnName> left_keys,
 }
 
 size_t MergeJoinPlan::AccessRowCount() const {
-  const size_t l = left_->AccessRowCount();
-  const size_t r = right_->AccessRowCount();
-  return l > std::numeric_limits<size_t>::max() - r
-             ? std::numeric_limits<size_t>::max()
-             : l + r;
+  return plan_detail::SatAdd(left_->AccessRowCount(), right_->AccessRowCount());
 }
 
 size_t MergeJoinPlan::EmitRowCount() const { return stats_.Rows(); }

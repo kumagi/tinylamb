@@ -29,11 +29,11 @@
 #include <vector>
 
 #include "common/status_or.hpp"
+#include "common/value_type.hpp"
 #include "type/collation.hpp"
 #include "type/row.hpp"
 #include "type/row_block_codec.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb::fuzz {
 namespace {
@@ -313,11 +313,24 @@ void FuzzRowBlockCodecRoundTrip(Cursor& c) {
   // Framed RowBlock round-trip
   std::string block_buf;
   if (EncodeRowBlock(rows, &block_buf) == Status::kSuccess) {
-    std::string_view view(block_buf);
+    RowBlockCursor cursor;
     std::vector<Row> decoded;
-    if (DecodeRowBlock(&view, &decoded) != Status::kSuccess || !view.empty() ||
-        decoded.size() != rows.size()) {
-      Fail("RowBlock", "EncodeRowBlock/DecodeRowBlock failed");
+    if (cursor.Open(block_buf) != Status::kSuccess) {
+      Fail("RowBlock", "EncodeRowBlock/RowBlockCursor::Open failed");
+    }
+    while (true) {
+      Row row;
+      auto has = cursor.Next(row);
+      if (!has.HasValue()) {
+        Fail("RowBlock", "EncodeRowBlock/RowBlockCursor::Next failed");
+      }
+      if (!has.Value()) {
+        break;
+      }
+      decoded.push_back(std::move(row));
+    }
+    if (decoded.size() != rows.size()) {
+      Fail("RowBlock", "EncodeRowBlock/RowBlockCursor count mismatch");
     }
     for (size_t r = 0; r < rows.size(); ++r) {
       if (decoded[r].values_.size() != rows[r].values_.size()) {
@@ -334,9 +347,23 @@ void FuzzRowBlockCodecRoundTrip(Cursor& c) {
     if (block_buf.size() > 1) {
       const size_t cut = c.NextU8() % block_buf.size();
       std::string_view trunc(block_buf.data(), cut);
-      std::vector<Row> out;
-      if (DecodeRowBlock(&trunc, &out) == Status::kSuccess) {
-        Fail("RowBlock", "truncated block decoded as success");
+      RowBlockCursor trunc_cur;
+      if (trunc_cur.Open(trunc) == Status::kSuccess) {
+        bool ok = true;
+        while (ok) {
+          Row tmp;
+          auto has = trunc_cur.Next(tmp);
+          if (!has.HasValue()) {
+            ok = false;
+            break;
+          }
+          if (!has.Value()) {
+            break;
+          }
+        }
+        if (ok) {
+          Fail("RowBlock", "truncated block decoded as success");
+        }
       }
     }
   }
@@ -348,8 +375,16 @@ void FuzzCorruptRowBlockDecode(const uint8_t* data, size_t size) {
   std::string_view sv2(reinterpret_cast<const char*>(data), size);
   (void)DecodeSpillRow(&sv2);
   std::string_view sv3(reinterpret_cast<const char*>(data), size);
-  std::vector<Row> rows;
-  std::ignore = DecodeRowBlock(&sv3, &rows);
+  RowBlockCursor cursor;
+  if (cursor.Open(sv3) == Status::kSuccess) {
+    Row tmp;
+    while (true) {
+      auto has = cursor.Next(tmp);
+      if (!has.HasValue() || !has.Value()) {
+        break;
+      }
+    }
+  }
 }
 
 }  // namespace
@@ -359,6 +394,18 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   if (size < 2 || size > 4096) {
     return 0;
   }
+  static const bool kRegisteredEnums = [] {
+    constexpr std::array<std::pair<std::string_view, int>, 5> kTestEnums{{
+        {"TESTENUMNEGATIVE", 0},
+        {"TESTENUM0", 1},
+        {"TESTENUM1", 2},
+        {"TESTENUM2", 3},
+        {"TESTENUM2147483647", 4},
+    }};
+    tinylamb::RegisterComplianceEnumRanks(kTestEnums);
+    return true;
+  }();
+  (void)kRegisteredEnums;
   tinylamb::fuzz::Cursor c{.data = data, .size = size, .pos = 0};
   switch (c.NextU8() % 3U) {
     case 0:

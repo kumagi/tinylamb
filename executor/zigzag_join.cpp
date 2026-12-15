@@ -11,6 +11,7 @@
 
 #include "common/constants.hpp"
 #include "common/status_or.hpp"
+#include "common/value_type.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "expression/expression.hpp"
 #include "expression/rewrite.hpp"
@@ -18,7 +19,6 @@
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {
@@ -39,6 +39,37 @@ bool SupportedOperation(BinaryOperation operation) {
     default:
       return false;
   }
+}
+
+StatusOr<std::optional<int64_t>> ValidateAndExtractKey(
+    const Row& row, slot_t key_col, const char* side,
+    std::optional<int64_t>* prev) {
+  if (!row.IsValid()) {
+    return StatusError(
+        StatusCode::kCorrupt,
+        std::string("ZigZagJoin ") + side + " input returned an invalid row");
+  }
+  if (key_col >= row.values_.size()) {
+    return StatusError(
+        StatusCode::kCorrupt,
+        std::string("ZigZagJoin ") + side + " key column is outside the row");
+  }
+  const Value& value = row[key_col];
+  if (value.IsNull()) {
+    return std::optional<int64_t>{std::nullopt};
+  }
+  if (value.type != ValueType::kInt64 || value.IsUnsigned()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "ZigZagJoin supports only signed INT64 keys");
+  }
+  const int64_t key = value.value.int_value;
+  if (prev->has_value() && key < **prev) {
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        std::string("ZigZagJoin ") + side + " input is not ordered");
+  }
+  *prev = key;
+  return std::optional<int64_t>{key};
 }
 
 }  // namespace
@@ -91,33 +122,15 @@ bool ZigZagJoin::LoadLeft() {
         .row = left_batch_.RowAt(left_batch_pos_),
         .position = left_batch_.PositionAt(left_batch_pos_)};
     ++left_batch_pos_;
-    if (!candidate.row.IsValid()) {
-      return FailWith(
-          StatusError(StatusCode::kCorrupt,
-                      "ZigZagJoin left input returned an invalid row"));
+    auto key_or = ValidateAndExtractKey(candidate.row, left_key_, "left",
+                                        &left_order_.previous);
+    if (!key_or.HasValue()) {
+      return FailWith(key_or.GetStatus());
     }
-    if (left_key_ >= candidate.row.values_.size()) {
-      return FailWith(
-          StatusError(StatusCode::kCorrupt,
-                      "ZigZagJoin left key column is outside the row"));
-    }
-    const Value& value = candidate.row[left_key_];
-    if (value.IsNull()) {
-      // NULL keys never participate in the merge. Ignore them for monotonic
-      // validation so either NULLS FIRST or NULLS LAST input is accepted.
+    const std::optional<int64_t> key = key_or.Value();
+    if (!key.has_value()) {
       continue;
     }
-    if (value.type != ValueType::kInt64 || value.IsUnsigned()) {
-      return FailWith(
-          StatusError(StatusCode::kInvalidArgument,
-                      "ZigZagJoin supports only signed INT64 keys"));
-    }
-    const int64_t key = value.value.int_value;
-    if (left_order_.previous.has_value() && key < *left_order_.previous) {
-      return FailWith(StatusError(StatusCode::kInvalidArgument,
-                                  "ZigZagJoin left input is not ordered"));
-    }
-    left_order_.previous = key;
     current_left_ = std::move(candidate);
     left_value_ = key;
     have_left_ = true;
@@ -141,37 +154,14 @@ bool ZigZagJoin::LoadRight() {
     for (size_t i = 0; i < batch.Size(); ++i) {
       PositionedRow candidate{.row = batch.RowAt(i),
                               .position = batch.PositionAt(i)};
-      if (!candidate.row.IsValid()) {
-        return FailWith(
-            StatusError(StatusCode::kCorrupt,
-                        "ZigZagJoin right input returned an invalid row"));
+      auto key_or = ValidateAndExtractKey(candidate.row, right_key_, "right",
+                                          &right_order_.previous);
+      if (!key_or.HasValue()) {
+        return FailWith(key_or.GetStatus());
       }
-      if (right_key_ >= candidate.row.values_.size()) {
-        return FailWith(
-            StatusError(StatusCode::kCorrupt,
-                        "ZigZagJoin right key column is outside the row"));
-      }
-      const Value& value = candidate.row[right_key_];
-      if (value.IsNull()) {
-        // NULL keys are never materialized into the searchable right side.
-        // Their placement must not affect ordering of non-NULL keys.
+      if (!key_or.Value().has_value()) {
         continue;
       }
-      if (value.type != ValueType::kInt64 || value.IsUnsigned()) {
-        return FailWith(
-            StatusError(StatusCode::kInvalidArgument,
-                        "ZigZagJoin supports only signed INT64 keys"));
-      }
-      const int64_t key = value.value.int_value;
-      if (right_order_.previous.has_value() && key < *right_order_.previous) {
-        return FailWith(StatusError(StatusCode::kInvalidArgument,
-                                    "ZigZagJoin right input is not ordered"));
-      }
-      right_order_.previous = key;
-      // The whole ordered right side stays resident for binary search, so it
-      // must be budget-charged like BandJoin's materialization: force-charging
-      // with Add() used to let a huge right input grow until the process OOMed
-      // instead of failing cleanly at the query memory limit.
       if (!right_charge_.TryAdd(EstimateRowBytes(candidate.row) +
                                 sizeof(RowPosition))) {
         return FailWith(

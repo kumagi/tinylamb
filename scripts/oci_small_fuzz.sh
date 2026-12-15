@@ -53,19 +53,10 @@ SMALL_FUZZ_TARGETS=(
   row_codec_fuzzer
   value_fuzzer
   date_interval_fuzzer
-  encode_agree_fuzzer
-  schema_fuzzer
-  lsm_merge_fuzzer
-  memtable_model_fuzzer
-  nullmap_varchar_fuzzer
-  region_scheme_fuzzer
   expression_fuzzer
   cast_fuzzer
   function_fuzzer
-  pax_mutate_fuzzer
   data_chunk_fuzzer
-  chunk_footer_fuzzer
-  footer_sections_fuzzer
   logger_fuzzer
   tlcs_compression_fuzzer
   zone_map_scan_filter_fuzzer
@@ -80,7 +71,6 @@ SMALL_FUZZ_TARGETS=(
   ooc_pipeline_sinks_fuzzer
   window_eval_fuzzer
   table_fuzzer
-  plan_quality_fuzzer_libfuzzer
 )
 
 RSYNC_RSH="ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3"

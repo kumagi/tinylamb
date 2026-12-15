@@ -1,65 +1,35 @@
 # tinylamb の未決事項と判断材料
 
-2026-12-07 時点（`master` `61f3ddfd`）のローカル Tracker における非アーカイブ票（`needs decision` 3 件、`started` 12 件、`open` 57 件）を現行コードと照合し、完了済みの項目を削って整理した。番号はローカル Tracker へのリンク。アーカイブ済みで状態のみ open の票は集計対象外。
+2026-12-14 時点（`roadmap-p0-p3` / `phase3-complete` `a7d53cc0` 以降）における未解決の設計判断・構造課題・横断負債の整理。2026-12-07 時点（`master` `61f3ddfd`）の旧 Tracker 票のうち、Phase 0〜3 で修正・収束済みの項目は末尾に記録して整理した。
 
-**優先して決めたい軸は 3 つ**: (1) オンディスク互換性と ADR 不変条件の厳守範囲、(2) BYTES・collation・STRUCT 型の表現境界、(3) 並列 OOC / パイプライン融合 / 列刈り込みの設計投資順。
+**優先して決めたい軸は 3 つ**: (1) オンディスク互換性と ADR 不変条件の厳守範囲、(2) BYTES・STRUCT・NUMERIC・collation の全レイヤ一貫性、(3) 3 系統実行スタック／3 系統オプティマイザの統合と並列 OOC の仕上げ順。
 
-## Tracker で明示的に判断待ちの 3 件
+## 判断・方針整理が必要な項目
 
-| 票 | 現状 | 決めること・判断方法 |
+| 項目 / 票 | 現状 | 決めること・確認方法 |
 | --- | --- | --- |
-| [#15057](http://127.0.0.1:3000/#15057) JSON と不正 UTF-8 | `ToJsonText` が VARCHAR を検証せずに `EncodeJsonString` へ渡し、BYTES 由来の値も同経路に入り `TO_JSON(FROM_HEX('ff'))` が不正 JSON を返す報告がある。 | STRING と BYTES の識別境界、不正 UTF-8 を拒否する位置、BYTES の JSON 表現を決める。GoogleSQL を基準にリテラル・列・`FROM_HEX` の結果一致を確認する。 |
-| [#9238](http://127.0.0.1:3000/#9238) spill 行のデコード | `type/row_block_codec.cpp` の列数・配列要素数の初期 reserve は 4,096 まで制限済み。 | 初期 reserve 制限で閉じるか、正当な巨大 payload 展開にも予算を課すかを決める。破損入力と予算超過の `Status` を分け、直接呼び出しでも例外が境界を越えないことを確認する。 |
-| [#15392](http://127.0.0.1:3000/#15392) Lean の監査対象 | `lean/TinylambOpt.lean` は該当 `ProposedProofs` 8 件を import し、`CheckProofs.lean` はそのルートを読む状態に更新済み。 | 8 件の `sound` が監査環境に載ることを確認して閉じるか判断する。今後 goal のみ追加して通るのを防ぐビルド入口検査も決める。 |
+| `#15057` JSON と不正 UTF-8 | `ToJsonText` の VARCHAR/BYTES 境界と不正 UTF-8 検証の厳格化。 | STRING と BYTES の識別境界、不正 UTF-8 を拒否する位置を決め、GoogleSQL とリテラル・列・`FROM_HEX` 一致を確認する。 |
+| `#9238` spill 行のデコード | `type/row_block_codec.cpp` の初期 reserve 上限は 4,096 済み。 | 巨大 payload 展開に予算課金（`ProcessMemoryBudget`）を課すかを決め、破損入力と予算超過の `Status` 分離を確認する。 |
+| `#15392` Lean 監査・TCB 整理 | `CheckProofs.lean` は `TinylambOpt` + `flock` を監査（`check_unimported_proofs.py` 導入済）。一方 `ResearchProofs/` の肥大化・`native_decide` が残存。 | 未接続モデルと本番 C++ の検証接続方針、`native_decide` / `maxHeartbeats 0` の許容上限を決める。 |
+| `EvictedPageTable` Stage 2（`#38637` 残余） | `checkpoint_disk_fixups` の `SpillStore` 退避は完了済み。一方 `EvictedPageTable` 自体は `std::map` で ADR-0009 Stage 2（外部化）が未実装。 | 1 TiB 級の常駐メモリ上限に備え Stage 2 を実装するか、ADR-0009 の対象範囲を改定するかを決める。 |
+| ADR-0004 / 0005 / 0007 残余 | シンク無し 0 B 付与・`kSpillableQuery` 登録・`ProcessMemoryBudget::ResolveTempDirectory()` 委譲は完了。一方 `Sink::MinWorkerBudgetBytes()` と 1 セグメント/ページ `'TUPO'`・圧縮 ADR 整理が残存。 | `plan/*_plan.hpp` の固定 64 MiB 定数撤廃と、チャンク圧縮（`chunk_codec.cpp`）の ADR 整備を行う。 |
+| `#38569` 一時表予約 prefix | 一時表キャッシュ分離（`SQL-001`）とセッション管理（`TXN-004`）は整備途上。 | DDL での予約済み temp prefix 拒否とキャッシュ消去キー統一を確認する。 |
+| `#38623` クエリキャンセル伝播 | `SRV-002` で `committed && cancelled` 誤応答は抑止済みだが、1 ms タイムアウト流用と一部葉・OOC ループの `CheckCancelled` 漏れが残存。 | 直接キャンセルフラグの伝播へ置換し、全葉・OOC ループに展開する。 |
 
-## オンディスク互換・ADR 不変条件
+## 残存する性能・構造課題
 
-| 票 | 現状の違反・懸念 | 決めること・確認方法 |
-| --- | --- | --- |
-| [#38518](http://127.0.0.1:3000/#38518) `Column` オンディスク互換 | `Column` レイアウト変更を format-version bump 無しで行っており、旧 v4 DB の誤解析リスクがある（`high`）。 | format-version を上げるか後方互換デコード経路を設けるか決め、旧フォーマット fixture からの reopen テストを追加する。 |
-| [#38637](http://127.0.0.1:3000/#38637) ADR-0009 stage-1 | `checkpoint_disk_fixups` がバッチを跨いで蓄積し、「全ページベクタを作らない」契約に抵触する。 | fixup のバッチ単位フラッシュ／ストリーミング化方針を決め、大量ページ時のメモリ上限を確認する。 |
-| [#38638](http://127.0.0.1:3000/#38638)、[#38639](http://127.0.0.1:3000/#38639)、[#38640](http://127.0.0.1:3000/#38640) ADR-0003/0004/0007 | シンク無しクエリへの無条件 64 KiB 付与、`kSpillableQuery` 未登録、`SpillStore` 単位の上限（合算でない）。 | ADR 側を現行実装に合わせて改定するか、合算予算・調停登録を実装するかを整理する。 |
-| [#38769](http://127.0.0.1:3000/#38769) ADR-0011 規則 4 | バージョン不一致の TLCS が再構築も明示拒否もされず黙って未アタッチになる。 | 破棄して再構築するか、エラーで拒否するかを決め、不一致 TLCS ファイルの reopen テストで固定する。 |
-
-## SQL 型・意味論・準拠・高速経路の穴
-
-| 票 | 内容 | 決めること・確認方法 |
-| --- | --- | --- |
-| [#34028](http://127.0.0.1:3000/#34028) STRUCT 内の ARRAY 型 | `STRUCT(ARRAY_AGG(CAST(e AS DATE))).*` が JSON round-trip で `ARRAY<DATE>` の要素型を失う。 | STRUCT の型付き保持か JSON 内要素型メタデータ付与を選び、DATE/STRING/空配列/NULL で衝突しないことを確認する。 |
-| [#37674](http://127.0.0.1:3000/#37674) analytic compliance | `ANALYTIC_FUNCTIONS` ホワイトリストが通過可能な compliance ケースを skip してカバレッジ欠落を隠している。 | 一括解禁か段階的対応表かを選び、対象 44 ファイルの通過・期待失敗・他 feature skip を可視化する。 |
-| [#38502](http://127.0.0.1:3000/#38502)、[#38503](http://127.0.0.1:3000/#38503)、[#38547](http://127.0.0.1:3000/#38547)、[#38583](http://127.0.0.1:3000/#38583)、[#38584](http://127.0.0.1:3000/#38584) BYTES 一貫性 | `SupportsSchema` ゲート・`MemTable::Put`・Window `ElementSqlTypeOf` で BYTES が欠落／誤扱いされ、`CONCAT`/`TRIM` が STRING/BYTES 混在を受理する。 | BYTES を全レイヤ（TLCS/LSTable/MemTable/Window/式）で一貫対応し、混在引数は GoogleSQL 通り拒否するか整理する。 |
-| [#38542](http://127.0.0.1:3000/#38542)、[#38543](http://127.0.0.1:3000/#38543)、[#38544](http://127.0.0.1:3000/#38544)、[#38545](http://127.0.0.1:3000/#38545) TLCS 高速経路の端ケース | 直接 TLCS scan/TopN のスキーマ collation 無視、dict-grouped `COUNT(DISTINCT)` の CI 分割、`LIMIT 0` mono-trunc `front()` 読み、star-TLCS 単一 VARCHAR group key の `INTERVAL` 欠落。 | 高速経路の適用条件を厳密化（非対応時はフォールバック）し、それぞれ単体テストで固定する。 |
-| [#38616](http://127.0.0.1:3000/#38616)、[#38659](http://127.0.0.1:3000/#38659)、[#38675](http://127.0.0.1:3000/#38675)、[#38431](http://127.0.0.1:3000/#38431)、[#38581](http://127.0.0.1:3000/#38581)、[#38632](http://127.0.0.1:3000/#38632) | grouped set-op の `BY NAME`/`CORRESPONDING` 無視、scalar-agg UNION pushdown の collation 無視、`WITH TIES` 式キー、`GROUPS` オフセット skew、`SGROUP/EGROUP` protobuf、DOUBLE block-sum の浮動小数結合順序。 | 正確性バグ（`#38616`, `#38659`, `#38675`）を優先修正し、`#38632`（IEEE 結合順序の許容方針）や `#38431`/`#38581` は仕様優先度を決める。 |
-
-## セッション・プロトコル・DML・EXPLAIN 計測
-
-| 票 | 内容 | 決めること・確認方法 |
-| --- | --- | --- |
-| [#38592](http://127.0.0.1:3000/#38592) lazy DML の部分書込み | 多行 INSERT 等で途中失敗した際に `MarkFailed` されず接頭辞が commit されうる。 | 部分書込み時のトランザクション失敗マークまたはステートメントロールバック規約を定め、fault injection で検証する。 |
-| [#38623](http://127.0.0.1:3000/#38623) クエリキャンセル | キャンセルが executor に届かず、コミット済み文にも `57014` を返す。 | キャンセルフラグの executor 伝播とコミット確定後のキャンセル応答規約を決める。 |
-| [#38506](http://127.0.0.1:3000/#38506)、[#38569](http://127.0.0.1:3000/#38569) 一時表の命名とキャッシュ | 一時表キャッシュキー（論理名 vs 物理名）の不整合、予約済み temp prefix 名の `CreateTable`/`RenameTable` 受理。 | 予約 prefix を DDL で拒否し、キャッシュ消去キーを統一する。 |
-| [#38536](http://127.0.0.1:3000/#38536)、[#38586](http://127.0.0.1:3000/#38586)、[#38589](http://127.0.0.1:3000/#38589) サーバ境界 | Extended Query `Parse`/`Describe` での集合演算実行、pre-auth 絶対デッドライン欠如、未知 startup GUC の黙殺。 | 各境界でのエラー応答・タイムアウト規約を決める（CLI 未閉鎖 `BEGIN` の [#38771](http://127.0.0.1:3000/#38771) は rollback + exit 1 で実装済み）。 |
-| [#38617](http://127.0.0.1:3000/#38617)、[#38619](http://127.0.0.1:3000/#38619)、[#38620](http://127.0.0.1:3000/#38620) EXPLAIN 計測整合 | derived-boundary ミラーと実行の乖離、`Planning Time` に parse 時間を含めない点、set-op/materialized-CTE の eager 実行が `Planning Time` に計上される点。 | `Planning Time` / `Execution Time` の定義と EXPLAIN パスの単一化方針を決める。 |
-
-## 並列実行・性能アーキテクチャ
-
-同じ中間結果を扱う改善が多いため、個別の短縮見込みは単純加算せず、実測ベースで投資順を決める。
-
-| 票 | 設計の選択と検証 |
+| 項目 | 内容・次の一手 |
 | --- | --- |
-| [#38374](http://127.0.0.1:3000/#38374)、[#38376](http://127.0.0.1:3000/#38376) 中間結果の materialize / コピー | 既定 grouped 経路の `LegacySource` 全件 materialize からの脱却と、`MaterializeRelation` の cache/replay hit ごとの行 deep-copy 削減（列専用源との所有権・変更規約の統一）。 |
+| 3 系統オプティマイザ統合（`OPT-01`, `OPT-03`） | `query/*_rewrites.cpp` / `plan/` Cascades / `executor/detail/{build_input,planning_heuristics}` の 3 分割と `HashJoin` 構築側判定の統合。`multi_relation && has_aggregate` の Cascades バイパス縮小と `ProductPlan::BuildLeft()` 共通化を進める。 |
+| 3 系統実行スタック・二重演算子整理 | Legacy Volcano / `relational*.cpp` / Pipeline (`executor/detail/pipeline/`) の統合推進、`typed_stream_aggregate*.cpp` と `window_eval*.cpp` の重複集約・コード予算超過抑制、`MaterializeRelation` の不要コピー削減（`#38374`, `#38376`）。 |
+| `#38382` BandJoin / Cross / BNL | `OocCrossJoinProbeSource` の真の BNLJ 化と `BandJoin` 右側保持範囲の整理。 |
+| `#38401` スキャン列刈り込み既定 ON | `TINYLAMB_SCAN_PROJECTION` 既定 OFF の原因となった回帰（TPC-H Q19 等）を切り分け、既定 ON 条件を確定する。 |
+| 並列 OOC・コールド I/O・ファザー基盤 | 残りシンクの並列 `Combine()`/`Finalize()`・並列プル対応、32+ コア/マルチスレッド並行 DB ファザー追加、`BenchmarkHistory.md` への SF=100 最新実測反映（[既存の測定記録](benchmark/comparison/reports/sf100/measurements.jsonl)）。 |
 
-> 2026-12-07 スナップショット以降に着地済みの項目: [#1847](http://127.0.0.1:3000/#1847)（`SupportsParallelConsume` による並列 OOC sink）、[#38382](http://127.0.0.1:3000/#38382)（BandJoin pair-sorter 排除と `OocLazyCrossJoinSource`）、[#38352](http://127.0.0.1:3000/#38352)/[#38389](http://127.0.0.1:3000/#38389)/[#38390](http://127.0.0.1:3000/#38390)（`JitBranchlessProgram`/`JitStageProgram`・`OocFusedHashProbeAggSink`）、[#38401](http://127.0.0.1:3000/#38401)（`TINYLAMB_SCAN_PROJECTION` 既定 ON）。
+## 2026-12-07 時点からの完了・収束済み項目
 
-## ベンチマーク・ファザー・テスト・運用基盤
-
-- **ベンチマーク結果検証・計測整合**: [#38740](http://127.0.0.1:3000/#38740)（`high` — 12-suite ランナーが誤答・空応答を成功扱いする）、[#38750](http://127.0.0.1:3000/#38750)（`gap_results` の protocol-blind 照合）、[#38499](http://127.0.0.1:3000/#38499)（`expression_jit_benchmark` の未知フラグ黙殺）、[#38603](http://127.0.0.1:3000/#38603)（TPC-H manifest 指紋）。
-- **ファザー・テスト品質**: [#38523](http://127.0.0.1:3000/#38523)（`EXPECT` 後の無検査 `Value()`）、[#38562](http://127.0.0.1:3000/#38562)（ファザー行正規化での型情報喪失）、[#38783](http://127.0.0.1:3000/#38783)（expression ファザー bytecode 許容条件の拡散）、[#38784](http://127.0.0.1:3000/#38784)（OOC pipeline-sinks ファザーの独立意味モデル欠如）、[#38788](http://127.0.0.1:3000/#38788)（存在しない環境変数名）、[#38790](http://127.0.0.1:3000/#38790)（`TINYLAMB_DISABLE_INDEX_RESERVATION=5` がモード 0 と同一）。
-- **CI・ツール・ビルド**: [#38500](http://127.0.0.1:3000/#38500)（`oci_small_fuzz.sh deploy` の未追跡 supervisor 依存）、[#38612](http://127.0.0.1:3000/#38612)（`build_tracker_coverage.py` の dup 抽出 `pairs=0`）、[#38613](http://127.0.0.1:3000/#38613)（flock `lean_lib` が defaultTargets/CI/監査に含まれない）、[#38651](http://127.0.0.1:3000/#38651)（CI の comparison テスト常時 skip）、[#38754](http://127.0.0.1:3000/#38754)（distcomp コーディネータの曖昧失敗後再送による二重コンパイル）。
-
-## 着手済みの横断作業（Tracker `started` 12 件）
-
-- **Lean の共通補題**（[#26995](http://127.0.0.1:3000/#26995)、[#32596](http://127.0.0.1:3000/#32596)、[#32600](http://127.0.0.1:3000/#32600)、[#32603](http://127.0.0.1:3000/#32603)、[#32606](http://127.0.0.1:3000/#32606)、[#32612](http://127.0.0.1:3000/#32612)、[#32785](http://127.0.0.1:3000/#32785)、[#32794](http://127.0.0.1:3000/#32794)、[#32796](http://127.0.0.1:3000/#32796)、[#32797](http://127.0.0.1:3000/#32797)、[#32799](http://127.0.0.1:3000/#32799)）。重複 private 宣言を共通モジュールへ集約し、個別 goal の import と全体監査（`CheckProofs`）の両通過を確認して閉じる。
-- **TPC-DS の日付 fixture**（[#4294](http://127.0.0.1:3000/#4294)）。曜日式 `(sk + 1) % 7` の適用済み差分に対し、1998-01-01（`2450815`・木曜）および Q8/Q35 基準の更新要否を判定して閉じる。
-
-性能案件の比較には、既存の SF=100 記録から該当クエリを選び、同一ロード形式・実行レーンで結果一致を確認したうえで、行数・メモリ・I/O・実行時間を比較する。[既存の測定記録](benchmark/comparison/reports/sf100/measurements.jsonl)
+Phase 0〜3（`f9fa74e2`..`a7d53cc0`）までに以下は実装・修正済み（一部ハードニングは継続タスクへ移行）：
+- オンディスク安全化・TLCS: `#38518`（旧チェックポイント明示拒否）、`#38769`（stub 化済み `.tlcs` 保護と fail-closed）、`#38637` 前半（`checkpoint_disk_fixups` の `SpillStore` 退避）、`#38542`–`#38545`（TLCS 高速経路端ケース）。
+- 型・SQL 意味論・準拠: `#34028`（STRUCT 内 ARRAY 型保持）、`#37674`（analytic compliance 有効化）、`#38502`/`#38503`/`#38547`/`#38583`/`#38584`（BYTES 一貫性）、`#38616`/`#38659`/`#38675`（set-op/agg/WITH TIES 修正）、`#38431`/`#38581`/`#38632`（`GROUPS`・`SGROUP/EGROUP`・DOUBLE 結合順）。
+- セッション・DML・サーバ・EXPLAIN: `#38592`（部分書込み時 `MarkFailed`）、`#38506`（一時表プランキャッシュ分離）、`#38536`/`#38586`/`#38589`/`#38771`（PGWire Parse/Describe・pre-auth・起動 GUC・CLI EOF exit 1）、`#38617`/`#38619`/`#38620`（EXPLAIN 時間計測分離・パイプライン低下表示）。
+- 並列実行・JIT・CI・テスト: `#1847`（`effective_dop` 配線）、`#38352`/`#38389`/`#38390`（`JitBranchlessProgram`・`JitStageProgram`・`OocFusedHashProbeAggSink`）、`#38740`/`#38750`/`#38499`/`#38603`（ベンチマーク照合・指紋）、`#38500`/`#38562`/`#38612`/`#38613`/`#38651`/`#38783`/`#38784`/`#38790`/`#38754`（ファザー・Lean `flock` 監査・distcomp）、`#4294`（TPC-DS 日付検証）。

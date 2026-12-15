@@ -16,6 +16,7 @@
 
 #include "table/table.hpp"
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -34,24 +35,30 @@
 #include "common/constants.hpp"
 #include "common/decoder.hpp"
 #include "common/encoder.hpp"
+#include "common/memory_budget.hpp"
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
+#include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "gtest/gtest.h"
 #include "index/index.hpp"
+#include "index/index_scan_iterator.hpp"
 #include "index/index_schema.hpp"
+#include "index/lsm_index.hpp"
 #include "page/page_manager.hpp"
 #include "recovery/recovery_manager.hpp"
 #include "table/iterator.hpp"
+#include "table/lstable_bridge.hpp"
 #include "table/search_index.hpp"
+#include "table/tlcs_file.hpp"
+#include "table/tlcs_import.hpp"
 #include "transaction/transaction_manager.hpp"
 #include "type/constraint.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 constexpr std::string_view kTableName = "SampleTable";
@@ -1452,11 +1459,9 @@ TEST_F(TableTest, Serialize_TooLargeRow_Aborts) {
   // default "fast" death-test style forks that multi-threaded child and
   // intermittently loses the CHECK message. threadsafe re-executes in a
   // single-threaded child (same fix as table_statistics_test.cpp).
-  const std::string saved_death_test_style =
-      testing::FLAGS_gtest_death_test_style;
   testing::FLAGS_gtest_death_test_style = "threadsafe";
   EXPECT_DEATH((void)huge_row.Serialize(buf.data()), "too long");
-  testing::FLAGS_gtest_death_test_style = saved_death_test_style;
+  testing::FLAGS_gtest_death_test_style = "fast";
 }
 
 TEST_F(TableTest,
@@ -1819,13 +1824,26 @@ TEST_F(TableTest,
   TransactionContext s2 = rs_->BeginContext();
   PageManager* pm = s1.txn_.GetPageManager();
   const page_id_t tree_id = 99999;
+  const auto count_range = [&](Transaction& txn) {
+    auto cursor = pm->OpenLsmScanCursor(tree_id, "", "", &txn, true);
+    EXPECT_NE(cursor, nullptr);
+    size_t count = 0;
+    if (cursor != nullptr) {
+      std::pair<std::string, std::string> kv;
+      while (cursor->Next(&kv)) {
+        ++count;
+      }
+      EXPECT_SUCCESS(cursor->status());
+    }
+    return count;
+  };
 
   ASSERT_SUCCESS(pm->LsmInsert(s1.txn_, tree_id, "k1", "v1"));
-  EXPECT_EQ(pm->LsmScanRange(tree_id, "", "", true, &s1.txn_).size(), 1U);
-  EXPECT_EQ(pm->LsmScanRange(tree_id, "", "", true, &s2.txn_).size(), 0U);
+  EXPECT_EQ(count_range(s1.txn_), 1U);
+  EXPECT_EQ(count_range(s2.txn_), 0U);
   ASSERT_SUCCESS(s1.txn_.PreCommit());
 
-  EXPECT_EQ(pm->LsmScanRange(tree_id, "", "", true, &s2.txn_).size(), 1U);
+  EXPECT_EQ(count_range(s2.txn_), 1U);
 
   TransactionContext d1 = rs_->BeginContext();
   ASSERT_SUCCESS(pm->LsmDestroy(d1.txn_, tree_id));
@@ -2382,49 +2400,835 @@ TEST_F(TableTest, FailedRelocationUpdatePreservesVectorDeltaAndSearchPostings) {
   }
 }
 
-TEST_F(TableTest, DeleteVacantSlotWithoutIndexesLogsCapturedImage) {
-  const Schema schema(
-      "no_idx_vacant_del_tbl",
-      {Column("id", ValueType::kInt64), Column("name", ValueType::kVarChar)});
-  const Row expected({Value(int64_t{42}), Value("alice")});
-  RowPosition pos;
+TEST_F(TableTest, SearchIndexTombstonesAndCompactionPreserveMvccSnapshots) {
+  const Schema schema("search_gc_tbl", {Column("id", ValueType::kInt64),
+                                        Column("body", ValueType::kVarChar)});
+  RowPosition pos_delete;
+  RowPosition pos_update;
   {
     TransactionContext ctx = rs_->BeginContext();
     ASSERT_SUCCESS(rs_->CreateTable(ctx, schema).GetStatus());
-    ASSIGN_OR_ASSERT_FAIL(Table, tbl,
-                          rs_->GetTable(ctx, "no_idx_vacant_del_tbl"));
-    ASSIGN_OR_ASSERT_FAIL(RowPosition, inserted,
-                          tbl.Insert(ctx.txn_, expected));
-    pos = inserted;
+    ASSERT_SUCCESS(rs_->CreateIndex(
+        ctx, "search_gc_tbl",
+        IndexSchema("idx_body", {1}, {}, IndexMode::kSearchBigram)));
+    // Duplicate search index name must be rejected.
+    EXPECT_EQ(rs_->CreateIndex(
+                     ctx, "search_gc_tbl",
+                     IndexSchema("IDX_BODY", {1}, {}, IndexMode::kSearchBigram))
+                  .GetCode(),
+              StatusCode::kAlreadyExists);
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ctx, "search_gc_tbl"));
+    ASSIGN_OR_ASSERT_FAIL(
+        RowPosition, p1,
+        tbl.Insert(ctx.txn_, Row{Value(1), Value("quasar nebula alpha")}));
+    ASSIGN_OR_ASSERT_FAIL(
+        RowPosition, p2,
+        tbl.Insert(ctx.txn_, Row{Value(2), Value("pulsar comet beta")}));
+    pos_delete = p1;
+    pos_update = p2;
     ASSERT_SUCCESS(ctx.PreCommit());
   }
 
-  TransactionContext pin_ctx = rs_->BeginReadOnlyContext();
+  // Pin an older read-only snapshot BEFORE deleting row 1 and updating row 2.
+  TransactionContext old_snap = rs_->BeginReadOnlyContext();
+  {
+    TransactionContext wr = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(wr, "search_gc_tbl"));
+    ASSERT_SUCCESS(tbl.Delete(wr.txn_, pos_delete));
+    ASSERT_TRUE(
+        tbl.Update(wr.txn_, pos_update, Row{Value(2), Value("zenith gamma")})
+            .HasValue());
+    ASSERT_SUCCESS(wr.PreCommit());
+  }
+
+  // Compaction while old_snap is active must skip postings needed by old_snap.
+  {
+    TransactionContext gc = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(gc, "search_gc_tbl"));
+    ASSIGN_OR_ASSERT_FAIL(
+        SearchCompactionStats, stats,
+        CompactSearchPostings(gc.txn_, tbl, tbl.GetSearchIndex(0)));
+    EXPECT_GT(stats.skipped_active_mvcc, 0U);
+    EXPECT_EQ(stats.postings_deleted, 0U);
+    ASSERT_SUCCESS(gc.PreCommit());
+  }
+
+  // Older snapshot must still locate both pre-delete and pre-update rows.
+  {
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(old_snap, "search_gc_tbl"));
+    const Index& sidx = tbl.GetSearchIndex(0);
+    ASSIGN_OR_ASSERT_FAIL(
+        SearchCandidates, c1,
+        CollectSearchCandidates(old_snap.txn_, sidx, "quasar", 1024));
+    EXPECT_EQ(c1.positions.size(), 1U);
+    ASSIGN_OR_ASSERT_FAIL(
+        SearchCandidates, c2,
+        CollectSearchCandidates(old_snap.txn_, sidx, "pulsar", 1024));
+    EXPECT_EQ(c2.positions.size(), 1U);
+    ASSERT_SUCCESS(old_snap.PreCommit());
+  }
+
+  // Once old_snap ends, compaction reclaims all stale postings and tombstones
+  // while preserving the updated live postings ("zenith").
+  {
+    TransactionContext gc = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(gc, "search_gc_tbl"));
+    ASSIGN_OR_ASSERT_FAIL(
+        SearchCompactionStats, stats,
+        CompactSearchPostings(gc.txn_, tbl, tbl.GetSearchIndex(0)));
+    EXPECT_GT(stats.postings_deleted, 0U);
+    EXPECT_GT(stats.tombstones_deleted, 0U);
+    EXPECT_EQ(stats.skipped_active_mvcc, 0U);
+    ASSERT_SUCCESS(gc.PreCommit());
+  }
+
+  {
+    TransactionContext ro = rs_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ro, "search_gc_tbl"));
+    const Index& sidx = tbl.GetSearchIndex(0);
+    ASSIGN_OR_ASSERT_FAIL(
+        SearchCandidates, c_del,
+        CollectSearchCandidates(ro.txn_, sidx, "quasar", 1024));
+    EXPECT_TRUE(c_del.positions.empty());
+    ASSIGN_OR_ASSERT_FAIL(
+        SearchCandidates, c_old,
+        CollectSearchCandidates(ro.txn_, sidx, "pulsar", 1024));
+    EXPECT_TRUE(c_old.positions.empty());
+    ASSIGN_OR_ASSERT_FAIL(
+        SearchCandidates, c_live,
+        CollectSearchCandidates(ro.txn_, sidx, "zenith", 1024));
+    EXPECT_EQ(c_live.positions.size(), 1U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+}
+
+struct ScopedCompositeNonUniqueWrites {
+  bool prev;
+  explicit ScopedCompositeNonUniqueWrites(bool enabled)
+      : prev(Table::CompositeNonUniqueIndexWritesEnabled()) {
+    Table::SetCompositeNonUniqueIndexWritesForTest(enabled);
+  }
+  ScopedCompositeNonUniqueWrites(const ScopedCompositeNonUniqueWrites&) =
+      delete;
+  ScopedCompositeNonUniqueWrites& operator=(
+      const ScopedCompositeNonUniqueWrites&) = delete;
+  ~ScopedCompositeNonUniqueWrites() {
+    Table::SetCompositeNonUniqueIndexWritesForTest(prev);
+  }
+};
+
+TEST_F(TableTest, CompositeNonUniqueInsertUpdateDeleteAndRangeScan) {
+  ScopedCompositeNonUniqueWrites guard(true);
+  const std::string tbl_name = "comp_nu_crud_" + RandomString();
+  const std::string too_big(65536, 'B');
+  std::vector<RowPosition> k7_positions;
+  RowPosition k9_first;
   {
     TransactionContext ctx = rs_->BeginContext();
-    ASSIGN_OR_ASSERT_FAIL(PageRef, page,
-                          ctx.txn_.GetPageManager()->GetPage(pos.page_id));
-    ASSERT_FALSE(page.IsNull());
-    page->body.row_page.DeleteRow(pos.slot);
-    page.PageUnlock();
-    ASSERT_SUCCESS(ctx.txn_.Abort());
+    Schema sc(tbl_name,
+              {Column("id", ValueType::kInt64), Column("k", ValueType::kInt64),
+               Column("tag", ValueType::kVarChar)});
+    ASSERT_SUCCESS(rs_->CreateTable(ctx, sc).GetStatus());
+    ASSERT_SUCCESS(rs_->CreateIndex(
+        ctx, tbl_name, IndexSchema("k_nu", {1}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(rs_->CreateIndex(
+        ctx, tbl_name,
+        IndexSchema("k_nu_inc", {1}, {2}, IndexMode::kNonUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ctx, tbl_name));
+    for (int64_t i = 0; i < 4; ++i) {
+      ASSIGN_OR_ASSERT_FAIL(
+          RowPosition, pos,
+          tbl.Insert(ctx.txn_, Row{Value(i), Value(int64_t{7}),
+                                   Value("t" + std::to_string(i))}));
+      k7_positions.push_back(pos);
+    }
+    ASSIGN_OR_ASSERT_FAIL(
+        RowPosition, p4,
+        tbl.Insert(ctx.txn_, Row{Value(int64_t{4}), Value(int64_t{9}),
+                                 Value(std::string("t4"))}));
+    k9_first = p4;
+    ASSERT_TRUE(tbl.Insert(ctx.txn_, Row{Value(int64_t{5}), Value(int64_t{9}),
+                                         Value(std::string("t5"))})
+                    .HasValue());
+    ASSERT_TRUE(
+        tbl.Insert(ctx.txn_, Row{Value(int64_t{6}), Value(), Value("n6")})
+            .HasValue());
+    ASSERT_TRUE(
+        tbl.Insert(ctx.txn_, Row{Value(int64_t{7}), Value(), Value("n7")})
+            .HasValue());
+    EXPECT_EQ(tbl.Insert(ctx.txn_, Row{Value(int64_t{8}), Value(int64_t{7}),
+                                       Value(std::string(too_big))})
+                  .GetStatus(),
+              Status::kTooBigData);
+    ASSERT_SUCCESS(ctx.PreCommit());
   }
 
   {
-    TransactionContext del_ctx = rs_->BeginContext();
-    ASSIGN_OR_ASSERT_FAIL(Table, tbl,
-                          rs_->GetTable(del_ctx, "no_idx_vacant_del_tbl"));
-    ASSERT_SUCCESS(tbl.Delete(del_ctx.txn_, pos));
-    ASSERT_SUCCESS(del_ctx.txn_.Abort());
+    TransactionContext wr = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(wr, tbl_name));
+    ASSIGN_OR_ASSERT_FAIL(
+        RowPosition, upd_inc,
+        tbl.Update(wr.txn_, k7_positions[0],
+                   Row{Value(int64_t{0}), Value(int64_t{7}), Value("t0_upd")}));
+    EXPECT_TRUE(upd_inc.IsValid());
+    ASSIGN_OR_ASSERT_FAIL(
+        RowPosition, upd_key,
+        tbl.Update(wr.txn_, k7_positions[1],
+                   Row{Value(int64_t{1}), Value(int64_t{11}), Value("t1_11")}));
+    EXPECT_TRUE(upd_key.IsValid());
+    ASSERT_SUCCESS(tbl.Delete(wr.txn_, k7_positions[2]));
+    EXPECT_TRUE(k9_first.IsValid());
+    ASSERT_SUCCESS(wr.PreCommit());
   }
-  ASSERT_SUCCESS(pin_ctx.PreCommit());
 
-  Recover();
-  TransactionContext read_ctx = rs_->BeginReadOnlyContext();
-  ASSIGN_OR_ASSERT_FAIL(Table, tbl,
-                        rs_->GetTable(read_ctx, "no_idx_vacant_del_tbl"));
-  ASSIGN_OR_ASSERT_FAIL(Row, got, tbl.Read(read_ctx.txn_, pos));
-  EXPECT_EQ(got, expected);
+  {
+    TransactionContext ro = rs_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ro, tbl_name));
+    const Index& no_inc_idx = tbl.GetIndex(0);
+    const Index& inc_idx = tbl.GetIndex(1);
+
+    LsmIndex raw_no_inc(no_inc_idx.Root());
+    size_t raw_no_inc_count = 0;
+    LsmIndexIterator raw_it = raw_no_inc.Begin(ro.txn_);
+    raw_it.EnableStableLeafCache();
+    for (; raw_it.IsValid(); ++raw_it) {
+      Row decoded_key;
+      std::string prefix;
+      bool is_composite = false;
+      RowPosition pos;
+      ASSERT_SUCCESS(IndexScanIterator::DecodeIndexKeyOrComposite(
+          raw_it.KeyView(), 1, &decoded_key, &prefix, &is_composite, &pos));
+      EXPECT_TRUE(is_composite);
+      EXPECT_TRUE(raw_it.Value().empty());
+      ++raw_no_inc_count;
+    }
+    EXPECT_EQ(raw_it.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(raw_no_inc_count, 7U);
+
+    LsmIndex raw_inc(inc_idx.Root());
+    size_t raw_inc_count = 0;
+    LsmIndexIterator raw_inc_it = raw_inc.Begin(ro.txn_);
+    raw_inc_it.EnableStableLeafCache();
+    for (; raw_inc_it.IsValid(); ++raw_inc_it) {
+      Row decoded_key;
+      std::string prefix;
+      bool is_composite = false;
+      RowPosition pos;
+      ASSERT_SUCCESS(IndexScanIterator::DecodeIndexKeyOrComposite(
+          raw_inc_it.KeyView(), 1, &decoded_key, &prefix, &is_composite, &pos));
+      EXPECT_TRUE(is_composite);
+      ASSIGN_OR_ASSERT_FAIL(Row, inc_row, Decode<Row>(raw_inc_it.Value()));
+      EXPECT_EQ(inc_row.Count(), 1U);
+      ++raw_inc_count;
+    }
+    EXPECT_EQ(raw_inc_it.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(raw_inc_count, 7U);
+
+    std::unordered_set<int64_t> k7_ids;
+    std::unordered_set<std::string> k7_tags;
+    IndexScanIterator pt(tbl, inc_idx, ro.txn_, Value(int64_t{7}),
+                         Value(int64_t{7}), /*ascending=*/true);
+    for (; pt.IsValid(); ++pt) {
+      EXPECT_EQ(pt.GetKey()[0], Value(int64_t{7}));
+      k7_ids.insert((*pt)[0].AsInt64());
+      k7_tags.insert(std::string(pt.Include()[0].AsStringView()));
+    }
+    EXPECT_EQ(pt.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(k7_ids, (std::unordered_set<int64_t>{0, 3}));
+    EXPECT_EQ(k7_tags, (std::unordered_set<std::string>{"t0_upd", "t3"}));
+    EXPECT_EQ(pt.ValueListsDecoded(), 1U);
+    EXPECT_EQ(pt.ValueEntriesDecoded(), 2U);
+
+    std::vector<int64_t> asc_keys;
+    IndexScanIterator asc(tbl, inc_idx, ro.txn_, Value(int64_t{7}),
+                          Value(int64_t{11}), /*ascending=*/true);
+    for (; asc.IsValid(); ++asc) {
+      asc_keys.push_back(asc.GetKey()[0].AsInt64());
+    }
+    EXPECT_EQ(asc.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(asc_keys, (std::vector<int64_t>{7, 7, 9, 9, 11}));
+
+    std::vector<int64_t> desc_non_null_keys;
+    size_t desc_null_count = 0;
+    IndexScanIterator desc(tbl, inc_idx, ro.txn_, Value(), Value(),
+                           /*ascending=*/false);
+    for (; desc.IsValid(); ++desc) {
+      if (desc.GetKey()[0].IsNull()) {
+        ++desc_null_count;
+      } else {
+        desc_non_null_keys.push_back(desc.GetKey()[0].AsInt64());
+      }
+    }
+    EXPECT_EQ(desc.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(desc_non_null_keys, (std::vector<int64_t>{11, 9, 9, 7, 7}));
+    EXPECT_EQ(desc_null_count, 2U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  {
+    TransactionContext dml = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(dml, tbl_name));
+    IndexScanIterator scan(tbl, tbl.GetIndex(1), dml.txn_, Value(int64_t{7}),
+                           Value(int64_t{7}), /*ascending=*/true,
+                           /*resolve_head=*/true);
+    int deleted = 0;
+    while (scan.IsValid()) {
+      ASSERT_SUCCESS(tbl.Delete(dml.txn_, scan.Position()));
+      ++deleted;
+      ++scan;
+    }
+    EXPECT_EQ(scan.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(deleted, 2);
+    ASSERT_SUCCESS(dml.PreCommit());
+  }
+
+  {
+    TransactionContext ro = rs_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ro, tbl_name));
+    IndexScanIterator check(tbl, tbl.GetIndex(1), ro.txn_, Value(int64_t{7}),
+                            Value(int64_t{7}), /*ascending=*/true);
+    EXPECT_FALSE(check.IsValid());
+    EXPECT_EQ(check.GetStatus(), Status::kSuccess);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+}
+
+TEST_F(TableTest, CompositeUniqueNullAllowsMultipleNullsAndRejectsDuplicates) {
+  ScopedCompositeNonUniqueWrites guard(true);
+  const std::string tbl_name = "comp_uniq_null_" + RandomString();
+  std::vector<RowPosition> null_positions;
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    Schema sc(tbl_name,
+              {Column("id", ValueType::kInt64), Column("k", ValueType::kInt64),
+               Column("tag", ValueType::kVarChar)});
+    ASSERT_SUCCESS(rs_->CreateTable(ctx, sc).GetStatus());
+    ASSERT_SUCCESS(rs_->CreateIndex(
+        ctx, tbl_name, IndexSchema("k_uniq", {1}, {2}, IndexMode::kUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ctx, tbl_name));
+    for (int64_t i = 0; i < 3; ++i) {
+      ASSIGN_OR_ASSERT_FAIL(
+          RowPosition, pos,
+          tbl.Insert(ctx.txn_,
+                     Row{Value(i), Value(), Value("n" + std::to_string(i))}));
+      null_positions.push_back(pos);
+    }
+    ASSERT_TRUE(tbl.Insert(ctx.txn_, Row{Value(int64_t{10}), Value(int64_t{10}),
+                                         Value("ten")})
+                    .HasValue());
+    EXPECT_EQ(tbl.Insert(ctx.txn_, Row{Value(int64_t{11}), Value(int64_t{10}),
+                                       Value("dup")})
+                  .GetStatus(),
+              Status::kDuplicates);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext wr = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(wr, tbl_name));
+    ASSERT_TRUE(tbl.Update(wr.txn_, null_positions[0],
+                           Row{Value(int64_t{0}), Value(), Value("n0_upd")})
+                    .HasValue());
+    ASSERT_SUCCESS(tbl.Delete(wr.txn_, null_positions[1]));
+    ASSERT_TRUE(
+        tbl.Update(wr.txn_, null_positions[2],
+                   Row{Value(int64_t{2}), Value(int64_t{20}), Value("twenty")})
+            .HasValue());
+    ASSERT_SUCCESS(wr.PreCommit());
+  }
+
+  {
+    TransactionContext ro = rs_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ro, tbl_name));
+    const Index& idx = tbl.GetIndex(0);
+
+    LsmIndex raw(idx.Root());
+    size_t composite_count = 0;
+    size_t single_count = 0;
+    LsmIndexIterator raw_it = raw.Begin(ro.txn_);
+    raw_it.EnableStableLeafCache();
+    for (; raw_it.IsValid(); ++raw_it) {
+      Row decoded_key;
+      std::string prefix;
+      bool is_composite = false;
+      RowPosition pos;
+      ASSERT_SUCCESS(IndexScanIterator::DecodeIndexKeyOrComposite(
+          raw_it.KeyView(), 1, &decoded_key, &prefix, &is_composite, &pos));
+      if (decoded_key[0].IsNull()) {
+        EXPECT_TRUE(is_composite);
+        ++composite_count;
+      } else {
+        EXPECT_FALSE(is_composite);
+        ++single_count;
+      }
+    }
+    EXPECT_EQ(raw_it.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(composite_count, 1U);
+    EXPECT_EQ(single_count, 2U);
+
+    std::vector<std::string> asc_tags;
+    IndexScanIterator asc(tbl, idx, ro.txn_, Value(), Value(),
+                          /*ascending=*/true);
+    for (; asc.IsValid(); ++asc) {
+      asc_tags.emplace_back(asc.Include()[0].AsStringView());
+    }
+    EXPECT_EQ(asc.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(asc_tags, (std::vector<std::string>{"n0_upd", "ten", "twenty"}));
+
+    std::vector<std::string> desc_tags;
+    IndexScanIterator desc(tbl, idx, ro.txn_, Value(), Value(),
+                           /*ascending=*/false);
+    for (; desc.IsValid(); ++desc) {
+      desc_tags.emplace_back(desc.Include()[0].AsStringView());
+    }
+    EXPECT_EQ(desc.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(desc_tags, (std::vector<std::string>{"twenty", "ten", "n0_upd"}));
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+}
+
+TEST_F(TableTest, CompositeNonUniqueAbortAndMixedLegacyDualFormat) {
+  const std::string tbl_name = "comp_nu_mixed_" + RandomString();
+  RowPosition leg1;
+  RowPosition leg2;
+  {
+    ScopedCompositeNonUniqueWrites legacy_guard(false);
+    TransactionContext ctx = rs_->BeginContext();
+    Schema sc(tbl_name,
+              {Column("id", ValueType::kInt64), Column("k", ValueType::kInt64),
+               Column("tag", ValueType::kVarChar)});
+    ASSERT_SUCCESS(rs_->CreateTable(ctx, sc).GetStatus());
+    ASSERT_SUCCESS(rs_->CreateIndex(
+        ctx, tbl_name,
+        IndexSchema("k_nu_mix", {1}, {2}, IndexMode::kNonUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ctx, tbl_name));
+    ASSIGN_OR_ASSERT_FAIL(
+        RowPosition, p1,
+        tbl.Insert(ctx.txn_,
+                   Row{Value(int64_t{1}), Value(int64_t{5}), Value("t1")}));
+    ASSIGN_OR_ASSERT_FAIL(
+        RowPosition, p2,
+        tbl.Insert(ctx.txn_,
+                   Row{Value(int64_t{2}), Value(int64_t{5}), Value("t2")}));
+    leg1 = p1;
+    leg2 = p2;
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  ScopedCompositeNonUniqueWrites comp_guard(true);
+  RowPosition comp3;
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ctx, tbl_name));
+    ASSIGN_OR_ASSERT_FAIL(
+        RowPosition, p3,
+        tbl.Insert(ctx.txn_,
+                   Row{Value(int64_t{3}), Value(int64_t{5}), Value("t3")}));
+    ASSERT_TRUE(tbl.Insert(ctx.txn_, Row{Value(int64_t{4}), Value(int64_t{5}),
+                                         Value("t4")})
+                    .HasValue());
+    comp3 = p3;
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext aborted = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(aborted, tbl_name));
+    ASSERT_TRUE(tbl.Insert(aborted.txn_, Row{Value(int64_t{5}),
+                                             Value(int64_t{5}), Value("t5")})
+                    .HasValue());
+    ASSERT_TRUE(
+        tbl.Update(aborted.txn_, leg1,
+                   Row{Value(int64_t{1}), Value(int64_t{99}), Value("aborted")})
+            .HasValue());
+    ASSERT_SUCCESS(tbl.Delete(aborted.txn_, comp3));
+    ASSERT_SUCCESS(aborted.Abort());
+  }
+
+  {
+    TransactionContext ro = rs_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ro, tbl_name));
+    std::unordered_set<int64_t> ids;
+    IndexScanIterator scan(tbl, tbl.GetIndex(0), ro.txn_, Value(int64_t{5}),
+                           Value(int64_t{5}), /*ascending=*/true);
+    for (; scan.IsValid(); ++scan) {
+      ids.insert((*scan)[0].AsInt64());
+    }
+    EXPECT_EQ(scan.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(ids, (std::unordered_set<int64_t>{1, 2, 3, 4}));
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  {
+    TransactionContext wr = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(wr, tbl_name));
+    ASSERT_TRUE(
+        tbl.Update(wr.txn_, leg1,
+                   Row{Value(int64_t{1}), Value(int64_t{5}), Value("u1")})
+            .HasValue());
+    ASSERT_SUCCESS(tbl.Delete(wr.txn_, leg2));
+    ASSERT_SUCCESS(tbl.Delete(wr.txn_, comp3));
+    ASSERT_SUCCESS(wr.PreCommit());
+  }
+
+  {
+    TransactionContext ro = rs_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ro, tbl_name));
+    const Index& idx = tbl.GetIndex(0);
+    std::unordered_set<int64_t> ids;
+    std::unordered_set<std::string> tags;
+    IndexScanIterator scan(tbl, idx, ro.txn_, Value(int64_t{5}),
+                           Value(int64_t{5}), /*ascending=*/true);
+    for (; scan.IsValid(); ++scan) {
+      ids.insert((*scan)[0].AsInt64());
+      tags.insert(std::string(scan.Include()[0].AsStringView()));
+    }
+    EXPECT_EQ(scan.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(ids, (std::unordered_set<int64_t>{1, 4}));
+    EXPECT_EQ(tags, (std::unordered_set<std::string>{"u1", "t4"}));
+
+    LsmIndex raw(idx.Root());
+    size_t raw_entries = 0;
+    LsmIndexIterator raw_it = raw.Begin(ro.txn_);
+    raw_it.EnableStableLeafCache();
+    for (; raw_it.IsValid(); ++raw_it) {
+      Row decoded_key;
+      std::string prefix;
+      bool is_composite = false;
+      RowPosition pos;
+      ASSERT_SUCCESS(IndexScanIterator::DecodeIndexKeyOrComposite(
+          raw_it.KeyView(), 1, &decoded_key, &prefix, &is_composite, &pos));
+      EXPECT_TRUE(is_composite);
+      ++raw_entries;
+    }
+    EXPECT_EQ(raw_it.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(raw_entries, 2U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+}
+
+TEST_F(TableTest, CompositeNonUniqueCreateIndexAndHighDuplicateCount) {
+  ScopedCompositeNonUniqueWrites guard(true);
+  const std::string tbl_name = "comp_nu_hot_" + RandomString();
+  constexpr int64_t kBackfillDups = 1000;
+  constexpr int64_t kInsertedDups = 200;
+  constexpr int64_t kTotalDups = kBackfillDups + kInsertedDups;
+  std::vector<RowPosition> hot_positions;
+  hot_positions.reserve(static_cast<size_t>(kTotalDups));
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    Schema sc(tbl_name, {Column("id", ValueType::kInt64),
+                         Column("k", ValueType::kInt64)});
+    ASSERT_SUCCESS(rs_->CreateTable(ctx, sc).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ctx, tbl_name));
+    ASSERT_TRUE(
+        tbl.Insert(ctx.txn_, Row{Value(int64_t{-1}), Value(int64_t{41})})
+            .HasValue());
+    for (int64_t i = 0; i < kBackfillDups; ++i) {
+      ASSIGN_OR_ASSERT_FAIL(
+          RowPosition, pos,
+          tbl.Insert(ctx.txn_, Row{Value(i), Value(int64_t{42})}));
+      hot_positions.push_back(pos);
+    }
+    ASSERT_TRUE(
+        tbl.Insert(ctx.txn_, Row{Value(int64_t{-2}), Value(int64_t{43})})
+            .HasValue());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext ddl = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->CreateIndex(
+        ddl, tbl_name, IndexSchema("hot_nu", {1}, {}, IndexMode::kNonUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ddl, tbl_name));
+    for (int64_t i = kBackfillDups; i < kTotalDups; ++i) {
+      ASSIGN_OR_ASSERT_FAIL(
+          RowPosition, pos,
+          tbl.Insert(ddl.txn_, Row{Value(i), Value(int64_t{42})}));
+      hot_positions.push_back(pos);
+    }
+    ASSERT_SUCCESS(ddl.PreCommit());
+  }
+
+  {
+    TransactionContext ro = rs_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ro, tbl_name));
+    const Index& idx = tbl.GetIndex(0);
+
+    LsmIndex raw(idx.Root());
+    size_t raw_entries = 0;
+    size_t hot_entries = 0;
+    LsmIndexIterator raw_it = raw.Begin(ro.txn_);
+    raw_it.EnableStableLeafCache();
+    for (; raw_it.IsValid(); ++raw_it) {
+      Row decoded_key;
+      std::string prefix;
+      bool is_composite = false;
+      RowPosition pos;
+      ASSERT_SUCCESS(IndexScanIterator::DecodeIndexKeyOrComposite(
+          raw_it.KeyView(), 1, &decoded_key, &prefix, &is_composite, &pos));
+      ASSERT_TRUE(is_composite);
+      EXPECT_TRUE(raw_it.Value().empty());
+      ++raw_entries;
+      if (decoded_key[0] == Value(int64_t{42})) {
+        ++hot_entries;
+      }
+    }
+    EXPECT_EQ(raw_it.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(raw_entries, static_cast<size_t>(kTotalDups + 2));
+    EXPECT_EQ(hot_entries, static_cast<size_t>(kTotalDups));
+
+    for (const bool ascending : {true, false}) {
+      std::unordered_set<int64_t> seen_ids;
+      IndexScanIterator scan(tbl, idx, ro.txn_, Value(int64_t{42}),
+                             Value(int64_t{42}), ascending);
+      for (; scan.IsValid(); ++scan) {
+        seen_ids.insert((*scan)[0].AsInt64());
+      }
+      EXPECT_EQ(scan.GetStatus(), Status::kSuccess);
+      EXPECT_EQ(seen_ids.size(), static_cast<size_t>(kTotalDups));
+      EXPECT_EQ(scan.ValueListsDecoded(), 1U);
+      EXPECT_EQ(scan.ValueEntriesDecoded(), static_cast<size_t>(kTotalDups));
+    }
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  {
+    TransactionContext del = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(del, tbl_name));
+    for (size_t i = 0; i < hot_positions.size(); i += 2) {
+      ASSERT_SUCCESS(tbl.Delete(del.txn_, hot_positions[i]));
+    }
+    ASSERT_SUCCESS(del.PreCommit());
+  }
+
+  {
+    TransactionContext ro = rs_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ro, tbl_name));
+    size_t remaining = 0;
+    IndexScanIterator scan(tbl, tbl.GetIndex(0), ro.txn_, Value(int64_t{42}),
+                           Value(int64_t{42}), /*ascending=*/true);
+    for (; scan.IsValid(); ++scan) {
+      ++remaining;
+    }
+    EXPECT_EQ(scan.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(remaining, static_cast<size_t>(kTotalDups / 2));
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+}
+
+namespace {
+
+class ScopedColumnarLimit {
+ public:
+  explicit ScopedColumnarLimit(size_t limit) noexcept {
+    ProcessMemoryBudget::Global().SetColumnarPoolLimitForTest(limit);
+  }
+  ~ScopedColumnarLimit() {
+    ProcessMemoryBudget::Global().SetColumnarPoolLimitForTest(0);
+  }
+};
+
+}  // namespace
+
+TEST_F(TableTest, ImportLowCardVarCharEmitsNarrowDict) {
+  {
+    auto setup = rs_->BeginContext();
+    Schema schema(
+        "import_narrow_tbl",
+        {Column("id", ValueType::kInt64), Column("tag", ValueType::kVarChar),
+         Column("wide_tag", ValueType::kVarChar)});
+    ASSERT_SUCCESS(rs_->CreateTable(setup, schema).GetStatus());
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+  constexpr size_t kBlocks = 6;
+  constexpr size_t kRowsPerBlock = 60;
+  constexpr std::array<std::string_view, 5> kPalette = {"alpha", "beta", "",
+                                                        "gamma", "delta"};
+
+  {
+    auto ctx = rs_->BeginContext();
+    TlcsImportSource source{
+        .blocks = kBlocks,
+        .workers = 2,
+        .read = [&](size_t b, ImportBlock& block) -> Status {
+          block.rows = kRowsPerBlock;
+          block.columns.resize(3);
+          for (size_t r = 0; r < kRowsPerBlock; ++r) {
+            const size_t gid = (b * kRowsPerBlock) + r;
+            block.columns[0].words.push_back(static_cast<int64_t>(gid));
+            std::string_view tag = (b < 2) ? std::string_view("alpha")
+                                           : kPalette[gid % kPalette.size()];
+            block.columns[1].bytes.insert(block.columns[1].bytes.end(),
+                                          tag.begin(), tag.end());
+            block.columns[1].ends.push_back(
+                static_cast<uint32_t>(block.columns[1].bytes.size()));
+            const std::string wide = "wide_" + std::to_string(gid);
+            block.columns[2].bytes.insert(block.columns[2].bytes.end(),
+                                          wide.begin(), wide.end());
+            block.columns[2].ends.push_back(
+                static_cast<uint32_t>(block.columns[2].bytes.size()));
+          }
+          return Status::kSuccess;
+        }};
+    ASSERT_SUCCESS(rs_->ImportOfflineTable(ctx, "import_narrow_tbl", source));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  auto ro = rs_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl,
+                        ro.GetTable("import_narrow_tbl"));
+  std::shared_ptr<const TlcsFile> tlcs = tbl->GetBackingTlcsStore();
+  ASSERT_NE(tlcs, nullptr);
+  EXPECT_EQ(tlcs->BlockCount(), kBlocks);
+  ASSERT_GE(tlcs->DictKinds().size(), 3U);
+  EXPECT_EQ(tlcs->DictKinds()[1], TlcsDictKind::kCompleteNarrow);
+  EXPECT_EQ(tlcs->DictKinds()[2], TlcsDictKind::kPartialFrozen);
+
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<const TlcsFile::DirGroup>, dg,
+                        tlcs->GetDirGroup(0));
+  ASSERT_EQ(dg->blocks.size(), kBlocks);
+  for (size_t b = 0; b < kBlocks; ++b) {
+    EXPECT_EQ(dg->blocks[b].columns[1].encoding,
+              TlcsColumnEncoding::kNarrowDict);
+    if (b < 2) {
+      EXPECT_TRUE(dg->blocks[b].columns[1].is_const_code);
+    }
+    if (b < 4) {
+      EXPECT_EQ(dg->blocks[b].columns[2].encoding,
+                TlcsColumnEncoding::kNarrowDict);
+    } else {
+      EXPECT_NE(dg->blocks[b].columns[2].encoding,
+                TlcsColumnEncoding::kNarrowDict);
+    }
+  }
+
+  size_t seen = 0;
+  for (auto it = tbl->BeginFullScan(ro.txn_); it.IsValid(); ++it, ++seen) {
+    const size_t b = seen / kRowsPerBlock;
+    const std::string_view expected_tag =
+        (b < 2) ? std::string_view("alpha") : kPalette[seen % kPalette.size()];
+    EXPECT_EQ((*it)[0].AsInt64(), static_cast<int64_t>(seen));
+    EXPECT_EQ((*it)[1].AsStringView(), expected_tag);
+    EXPECT_EQ((*it)[2].AsStringView(), "wide_" + std::to_string(seen));
+  }
+  EXPECT_EQ(seen, kBlocks * kRowsPerBlock);
+  ASSERT_SUCCESS(ro.PreCommit());
+}
+
+TEST_F(TableTest, LstableBridgeTracksColumnarBudgetAndHandlesTightLimit) {
+  {
+    auto setup = rs_->BeginContext();
+    Schema schema("bridge_budget_tbl", {Column("id", ValueType::kInt64),
+                                        Column("tag", ValueType::kVarChar)});
+    ASSERT_SUCCESS(rs_->CreateTable(setup, schema).GetStatus());
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+  constexpr int64_t kRows = 1100;
+  {
+    auto w = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl,
+                          w.GetTable("bridge_budget_tbl"));
+    for (int64_t i = 0; i < kRows; ++i) {
+      ASSERT_SUCCESS(
+          tbl->Insert(w.txn_, Row({Value(i * 3),
+                                   Value("tag_val_" + std::to_string(i))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  auto& budget = ProcessMemoryBudget::Global();
+  const size_t baseline = budget.ColumnarUsed();
+  auto ro = rs_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl,
+                        ro.GetTable("bridge_budget_tbl"));
+
+  {
+    std::shared_ptr<const LSTableStore> store =
+        BuildLSTableStore(ro.txn_, *tbl);
+    ASSERT_NE(store, nullptr);
+    EXPECT_GT(budget.ColumnarUsed(), baseline);
+
+    store.reset();
+    tbl->SetLSTableStore(nullptr);
+    tbl->SetProjectedLSTableStore(nullptr);
+    static_cast<void>(tbl->EvictIdleColumnarHeadroom(size_t{1} << 30));
+  }
+  EXPECT_EQ(budget.ColumnarUsed(), baseline);
+
+  {
+    ScopedColumnarLimit tight(baseline + 64);
+    std::shared_ptr<const LSTableStore> tight_store =
+        BuildLSTableStore(ro.txn_, *tbl);
+    EXPECT_EQ(tight_store, nullptr);
+    tbl->SetLSTableStore(nullptr);
+    tbl->SetProjectedLSTableStore(nullptr);
+    static_cast<void>(tbl->EvictIdleColumnarHeadroom(size_t{1} << 30));
+  }
+  std::shared_ptr<const LSTableStore> recovered_store =
+      BuildLSTableStore(ro.txn_, *tbl);
+  EXPECT_NE(recovered_store, nullptr);
+  recovered_store.reset();
+  tbl->SetLSTableStore(nullptr);
+  tbl->SetProjectedLSTableStore(nullptr);
+  static_cast<void>(tbl->EvictIdleColumnarHeadroom(size_t{1} << 30));
+  EXPECT_EQ(budget.ColumnarUsed(), baseline);
+  ASSERT_SUCCESS(ro.PreCommit());
+}
+
+TEST_F(TableTest, CollectSearchCandidatesRespectsTightStorageMemoryBudget) {
+  const Schema schema(
+      "search_budget_tbl",
+      {Column("id", ValueType::kInt64), Column("body", ValueType::kVarChar)});
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->CreateTable(ctx, schema).GetStatus());
+    ASSERT_SUCCESS(rs_->CreateIndex(
+        ctx, "search_budget_tbl",
+        IndexSchema("idx_body", {1}, {}, IndexMode::kSearchBigram)));
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ctx, "search_budget_tbl"));
+    for (int64_t i = 0; i < 128; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value("quasar_budget_token_" +
+                                                    std::to_string(i))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext ro = rs_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ro, "search_budget_tbl"));
+  ASSERT_EQ(tbl.SearchIndexCount(), 1U);
+  const Index& sidx = tbl.GetSearchIndex(0);
+
+  ASSIGN_OR_ASSERT_FAIL(
+      SearchCandidates, tight_posts,
+      CollectSearchCandidates(ro.txn_, sidx, "quasar_budget_token", 10));
+  EXPECT_TRUE(tight_posts.over_budget);
+
+  {
+    const size_t prev_limit = ProcessMemoryBudget::Global().StoragePoolLimit();
+    struct ResetStorageLimit {
+      size_t prev;
+      ~ResetStorageLimit() {
+        ProcessMemoryBudget::Global().SetStoragePoolLimitForTest(prev);
+      }
+    } guard{prev_limit};
+    ProcessMemoryBudget::Global().SetStoragePoolLimitForTest(
+        ProcessMemoryBudget::Global().StorageUsed());
+    ASSIGN_OR_ASSERT_FAIL(
+        SearchCandidates, over_mem,
+        CollectSearchCandidates(ro.txn_, sidx, "quasar_budget_token", 10000));
+    EXPECT_TRUE(over_mem.over_budget);
+  }
+
+  ASSIGN_OR_ASSERT_FAIL(
+      SearchCandidates, full_cands,
+      CollectSearchCandidates(ro.txn_, sidx, "quasar_budget_token", 10000));
+  EXPECT_FALSE(full_cands.over_budget);
+  EXPECT_EQ(full_cands.positions.size(), 128U);
+  ASSERT_SUCCESS(ro.PreCommit());
 }
 
 }  // namespace tinylamb

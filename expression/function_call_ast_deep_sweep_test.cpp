@@ -124,7 +124,8 @@ std::vector<DeepCase> DeepCases() {
       // Arrays: slices, safe accessors, dedup, conversions.
       {"array_slice", {kArrInt, Value(2)}, -1},
       {"array_slice", {kArrInt, Value(2), Value(3), Value(1)}, -1},
-      {"array_slice", {kArrInt, Value(-2)}, 0},
+      {"array_slice", {kArrInt, Value(-2)}, 1},
+      {"array_slice", {kArrInt, Value(0)}, 0},
       {"array_first", {kArrEmpty}, -1},
       {"array_last", {kArrInt}, -1},  // AST side lacks it; relational has it.
       {"array_last", {kArrEmpty}, -1},

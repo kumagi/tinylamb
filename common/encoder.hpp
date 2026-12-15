@@ -1,19 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #ifndef TINYLAMB_ENCODER_HPP
 #define TINYLAMB_ENCODER_HPP
 
@@ -21,7 +6,6 @@
 #include <cstdint>
 #include <new>
 #include <ostream>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -30,16 +14,13 @@
 
 #include "common/constants.hpp"
 #include "common/status_or.hpp"
-#include "type/value_type.hpp"
+#include "common/value_type.hpp"
 
 namespace tinylamb {
 
 class Encoder {
  public:
   explicit Encoder(std::ostream& os) : os_(&os) {}
-  // Appends the same binary representation without the per-field ostream
-  // sentry/virtual stream-buffer dispatch. Aliased string views are copied
-  // before appending their length prefix.
   explicit Encoder(std::string& bytes) : bytes_(&bytes) {}
   Encoder& operator<<(std::string_view sv);
   Encoder& operator<<(uint8_t u8);
@@ -51,8 +32,6 @@ class Encoder {
   Encoder& operator<<(ValueType v);
   Encoder& operator<<(bool v);
 
-  // A format error or output stream failure stops further writes. The record
-  // must be discarded on failure.
   void SetFormatError(const char* msg) noexcept {
     if (format_error_ == nullptr) {
       format_error_ = msg;
@@ -90,28 +69,25 @@ class Encoder {
 
   template <typename T, typename U>
   Encoder& operator<<(const std::pair<T, U>& p) {
-    *this << p.first << p.second;
-    return *this;
+    return *this << p.first << p.second;
   }
 
  private:
+  template <typename T, size_t (*Fn)(char*, T)>
+  Encoder& WriteScalar(T val);
+
   void Write(const char* data, size_t size) {
     if (format_error_ != nullptr || stream_failed_) {
       return;
     }
     if (bytes_ != nullptr) {
       bytes_->append(data, size);
-    } else {
-      if (os_->fail()) {
-        stream_failed_ = true;
-        return;
-      }
-      os_->write(data, static_cast<std::streamsize>(size));
-      if (os_->fail()) {
-        stream_failed_ = true;
-      }
+    } else if (os_->fail() ||
+               !os_->write(data, static_cast<std::streamsize>(size))) {
+      stream_failed_ = true;
     }
   }
+
   std::ostream* os_{nullptr};
   std::string* bytes_{nullptr};
   const char* format_error_{nullptr};
@@ -135,8 +111,6 @@ StatusOr<std::string> TryEncode(const T& src) {
   }
 }
 
-// For values that are known to fit, e.g. values already checked on insert.
-// Callers encoding arbitrary input use TryEncode to keep failures recoverable.
 template <typename T>
 std::string Encode(const T& src) {
   return TryEncode(src).MoveValue();

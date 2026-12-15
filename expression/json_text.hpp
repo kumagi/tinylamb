@@ -2,43 +2,54 @@
 #ifndef TINYLAMB_JSON_TEXT_HPP
 #define TINYLAMB_JSON_TEXT_HPP
 
-// Shared strict-JSON (RFC 8259) validation.  Used by PARSE_JSON and by the
-// JSON accessor argument checks that must reject malformed documents before
-// navigating them; the JSON document family itself parses through the
-// lenient json_doc parser instead.  Both function evaluators (the AST
-// ground-truth evaluator in expression/ and the relational evaluator in
-// executor/detail/) include this header so a text accepted by one route is
-// accepted by the other.
+// Shared strict-JSON (RFC 8259) validation and rendering used by PARSE_JSON,
+// TO_JSON, and JSON accessor argument checks across expression/ and
+// executor/detail/.
 
+#include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 #include "common/json_string.hpp"
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
+#include "common/value_type.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 #include "type/vector.hpp"
 
 namespace tinylamb::json_text {
 
-// Recursive-descent validator over RFC 8259 JSON. Trailing whitespace is
-// allowed; trailing garbage is not. Nesting depth is bounded: the validator
-// runs on untrusted SQL argument text, and an unbounded `[[[[...` descent
-// would exhaust the stack (a crash) where a bounded one just reports invalid.
+[[nodiscard]] constexpr bool IsJsonSpace(char c) noexcept {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+inline bool ConsumeHex(std::string_view& s, size_t count, uint32_t* out) {
+  if (s.size() < count) {
+    return false;
+  }
+  uint32_t val = 0;
+  const std::string_view pfx = s.substr(0, count);
+  const auto [p, ec] =
+      std::from_chars(pfx.data(), pfx.data() + pfx.size(), val, 16);
+  if (ec != std::errc{} || p != pfx.data() + pfx.size()) {
+    return false;
+  }
+  s.remove_prefix(count);
+  *out = val;
+  return true;
+}
+
+// Recursive-descent validator over RFC 8259 JSON with bounded depth (256).
 class Validator {
  public:
   explicit Validator(std::string_view text) : text_(text) {}
 
-  // Resets the parse cursor first, so calling `Valid()` twice on the same
-  // object returns the same answer instead of failing on the second pass
-  // (the descent below consumes `pos_`).
   [[nodiscard]] bool Valid() {
     pos_ = 0;
     depth_ = 0;
@@ -51,8 +62,6 @@ class Validator {
   }
 
  private:
-  // Deep enough for any real document; shallow enough that the per-level
-  // frame (Value -> Object/Array -> Value) cannot exhaust an 8 MiB stack.
   static constexpr int kMaxDepth = 256;
 
   [[nodiscard]] bool Value() {
@@ -69,22 +78,22 @@ class Validator {
     if (pos_ >= text_.size()) {
       return false;
     }
-    switch (text_[pos_]) {
-      case '{':
-        return Object();
-      case '[':
-        return Array();
-      case '"':
-        return String();
-      case 't':
-        return Literal("true");
-      case 'f':
-        return Literal("false");
-      case 'n':
-        return Literal("null");
-      default:
-        return Number();
+    const char c = text_[pos_];
+    return c == '{'   ? Container('}', true)
+           : c == '[' ? Container(']', false)
+           : c == '"' ? String()
+           : c == 't' ? Literal("true")
+           : c == 'f' ? Literal("false")
+           : c == 'n' ? Literal("null")
+                      : Number();
+  }
+
+  [[nodiscard]] bool Take(char c) {
+    if (pos_ < text_.size() && text_[pos_] == c) {
+      ++pos_;
+      return true;
     }
+    return false;
   }
 
   [[nodiscard]] bool Literal(std::string_view word) {
@@ -95,84 +104,43 @@ class Validator {
     return true;
   }
 
-  // -1 when `hex` is not a hexadecimal digit.
-  [[nodiscard]] static int HexDigit(char hex) {
-    if (hex >= '0' && hex <= '9') {
-      return hex - '0';
+  [[nodiscard]] bool ConsumeHex4(uint32_t* out) {
+    std::string_view tail = text_.substr(pos_);
+    if (!ConsumeHex(tail, 4, out)) {
+      return false;
     }
-    if (hex >= 'a' && hex <= 'f') {
-      return hex - 'a' + 10;
-    }
-    if (hex >= 'A' && hex <= 'F') {
-      return hex - 'A' + 10;
-    }
-    return -1;
+    pos_ += 4;
+    return true;
   }
 
-  [[nodiscard]] bool Object() {
-    ++pos_;  // '{'
+  [[nodiscard]] bool Container(char close, bool expect_keys) {
+    ++pos_;
     SkipSpace();
-    if (pos_ < text_.size() && text_[pos_] == '}') {
-      ++pos_;
+    if (Take(close)) {
       return true;
     }
     while (pos_ < text_.size()) {
       SkipSpace();
-      if (pos_ >= text_.size() || text_[pos_] != '"') {
-        return false;
+      if (expect_keys) {
+        if (pos_ >= text_.size() || text_[pos_] != '"' || !String()) {
+          return false;
+        }
+        SkipSpace();
+        if (!Take(':')) {
+          return false;
+        }
+        SkipSpace();
       }
-      if (!String()) {
-        return false;
-      }
-      SkipSpace();
-      if (pos_ >= text_.size() || text_[pos_] != ':') {
-        return false;
-      }
-      ++pos_;
-      SkipSpace();
       if (!Value()) {
         return false;
       }
       SkipSpace();
-      if (pos_ >= text_.size()) {
-        return false;
-      }
-      if (text_[pos_] == '}') {
-        ++pos_;
+      if (Take(close)) {
         return true;
       }
-      if (text_[pos_] != ',') {
+      if (!Take(',')) {
         return false;
       }
-      ++pos_;
-    }
-    return false;
-  }
-
-  [[nodiscard]] bool Array() {
-    ++pos_;  // '['
-    SkipSpace();
-    if (pos_ < text_.size() && text_[pos_] == ']') {
-      ++pos_;
-      return true;
-    }
-    while (pos_ < text_.size()) {
-      SkipSpace();
-      if (!Value()) {
-        return false;
-      }
-      SkipSpace();
-      if (pos_ >= text_.size()) {
-        return false;
-      }
-      if (text_[pos_] == ']') {
-        ++pos_;
-        return true;
-      }
-      if (text_[pos_] != ',') {
-        return false;
-      }
-      ++pos_;
     }
     return false;
   }
@@ -188,122 +156,72 @@ class Validator {
       if (static_cast<unsigned char>(c) < 0x20) {
         return false;
       }
-      if (c == '\\') {
+      if (c != '\\') {
         ++pos_;
-        if (pos_ >= text_.size()) {
+        continue;
+      }
+      if (++pos_ >= text_.size()) {
+        return false;
+      }
+      const char esc = text_[pos_++];
+      if (std::string_view("\"\\/bfnrt").find(esc) != std::string_view::npos) {
+        continue;
+      }
+      if (esc != 'u') {
+        return false;
+      }
+      uint32_t code = 0;
+      if (!ConsumeHex4(&code)) {
+        return false;
+      }
+      // Surrogate pairs: a high surrogate must pair with a low surrogate.
+      if (code >= 0xD800 && code <= 0xDBFF) {
+        uint32_t low = 0;
+        if (!Literal("\\u") || !ConsumeHex4(&low) || low < 0xDC00 ||
+            low > 0xDFFF) {
           return false;
         }
-        switch (text_[pos_]) {
-          case '"':
-          case '\\':
-          case '/':
-          case 'b':
-          case 'f':
-          case 'n':
-          case 'r':
-          case 't':
-            ++pos_;
-            continue;
-          case 'u': {
-            if (pos_ + 4 >= text_.size()) {
-              return false;
-            }
-            uint32_t code = 0;
-            for (size_t i = 1; i <= 4; ++i) {
-              const int digit = HexDigit(text_[pos_ + i]);
-              if (digit < 0) {
-                return false;
-              }
-              code = (code << 4) | static_cast<uint32_t>(digit);
-            }
-            pos_ += 5;
-            // Surrogate pairs: a high surrogate must be followed by a low
-            // one; a lone low surrogate is invalid.
-            if (code >= 0xD800 && code <= 0xDBFF) {
-              if (pos_ + 6 > text_.size() || text_[pos_] != '\\' ||
-                  text_[pos_ + 1] != 'u') {
-                return false;
-              }
-              uint32_t low = 0;
-              for (size_t i = 2; i <= 5; ++i) {
-                const int digit = HexDigit(text_[pos_ + i]);
-                if (digit < 0) {
-                  return false;
-                }
-                low = (low << 4) | static_cast<uint32_t>(digit);
-              }
-              if (low < 0xDC00 || low > 0xDFFF) {
-                return false;
-              }
-              pos_ += 6;
-            } else if (code >= 0xDC00 && code <= 0xDFFF) {
-              return false;
-            }
-            continue;
-          }
-          default:
-            return false;
-        }
+      } else if (code >= 0xDC00 && code <= 0xDFFF) {
+        return false;
       }
-      ++pos_;
     }
     return false;
   }
 
-  [[nodiscard]] bool Number() {
+  [[nodiscard]] bool ConsumeDigits() {
     const size_t start = pos_;
-    if (pos_ < text_.size() && text_[pos_] == '-') {
+    while (pos_ < text_.size() &&
+           std::isdigit(static_cast<unsigned char>(text_[pos_])) != 0) {
       ++pos_;
     }
-    // int part: either "0" or [1-9][0-9]*
+    return pos_ > start;
+  }
+
+  [[nodiscard]] bool Number() {
+    const size_t start = pos_;
+    (void)Take('-');
     if (pos_ >= text_.size() ||
         std::isdigit(static_cast<unsigned char>(text_[pos_])) == 0) {
       return false;
     }
-    if (text_[pos_] == '0') {
-      ++pos_;
-    } else {
-      while (pos_ < text_.size() &&
-             std::isdigit(static_cast<unsigned char>(text_[pos_])) != 0) {
-        ++pos_;
-      }
+    if (!Take('0') && !ConsumeDigits()) {
+      return false;
     }
-    if (pos_ < text_.size() && text_[pos_] == '.') {
-      ++pos_;
-      if (pos_ >= text_.size() ||
-          std::isdigit(static_cast<unsigned char>(text_[pos_])) == 0) {
-        return false;
-      }
-      while (pos_ < text_.size() &&
-             std::isdigit(static_cast<unsigned char>(text_[pos_])) != 0) {
-        ++pos_;
-      }
+    if (Take('.') && !ConsumeDigits()) {
+      return false;
     }
-    if (pos_ < text_.size() && (text_[pos_] == 'e' || text_[pos_] == 'E')) {
-      ++pos_;
-      if (pos_ < text_.size() && (text_[pos_] == '+' || text_[pos_] == '-')) {
-        ++pos_;
-      }
-      if (pos_ >= text_.size() ||
-          std::isdigit(static_cast<unsigned char>(text_[pos_])) == 0) {
+    if (Take('e') || Take('E')) {
+      (void)(Take('+') || Take('-'));
+      if (!ConsumeDigits()) {
         return false;
-      }
-      while (pos_ < text_.size() &&
-             std::isdigit(static_cast<unsigned char>(text_[pos_])) != 0) {
-        ++pos_;
       }
     }
     return pos_ > start;
   }
 
   void SkipSpace() {
-    while (pos_ < text_.size()) {
-      const char c = text_[pos_];
-      if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
-        ++pos_;
-      } else {
-        break;
-      }
+    while (pos_ < text_.size() && IsJsonSpace(text_[pos_])) {
+      ++pos_;
     }
   }
 
@@ -315,51 +233,25 @@ class Validator {
 inline bool IsValid(std::string_view text) {
   return IsValidUtf8Text(text) && Validator(text).Valid();
 }
-
 inline std::string EncodeBase64(std::string_view input) {
   static constexpr std::string_view kAlphabet =
       "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   std::string out;
   out.reserve((input.size() + 2) / 3 * 4);
-  size_t i = 0;
-  while (i + 3 <= input.size()) {
-    const auto triple =
-        static_cast<uint32_t>((static_cast<unsigned char>(input[i]) << 16) |
-                              (static_cast<unsigned char>(input[i + 1]) << 8) |
-                              static_cast<unsigned char>(input[i + 2]));
+  for (size_t i = 0; i < input.size(); i += 3) {
+    const size_t rem = input.size() - i;
+    const auto byte = [&](size_t off) -> uint32_t {
+      return rem > off ? static_cast<unsigned char>(input[i + off]) : 0U;
+    };
+    const uint32_t triple = (byte(0) << 16) | (byte(1) << 8) | byte(2);
     out.push_back(kAlphabet[(triple >> 18) & 0x3F]);
     out.push_back(kAlphabet[(triple >> 12) & 0x3F]);
-    out.push_back(kAlphabet[(triple >> 6) & 0x3F]);
-    out.push_back(kAlphabet[triple & 0x3F]);
-    i += 3;
-  }
-  const size_t remainder = input.size() - i;
-  if (remainder == 1) {
-    const auto b0 = static_cast<uint32_t>(static_cast<unsigned char>(input[i]));
-    out.push_back(kAlphabet[(b0 >> 2) & 0x3F]);
-    out.push_back(kAlphabet[(b0 & 0x03) << 4]);
-    out.push_back('=');
-    out.push_back('=');
-  } else if (remainder == 2) {
-    const auto b0 = static_cast<uint32_t>(static_cast<unsigned char>(input[i]));
-    const auto b1 =
-        static_cast<uint32_t>(static_cast<unsigned char>(input[i + 1]));
-    out.push_back(kAlphabet[(b0 >> 2) & 0x3F]);
-    out.push_back(kAlphabet[((b0 & 0x03) << 4) | ((b1 >> 4) & 0x0F)]);
-    out.push_back(kAlphabet[(b1 & 0x0F) << 2]);
-    out.push_back('=');
+    out.push_back(rem > 1 ? kAlphabet[(triple >> 6) & 0x3F] : '=');
+    out.push_back(rem > 2 ? kAlphabet[triple & 0x3F] : '=');
   }
   return out;
 }
 
-// Renders a Value in JSON text form (GoogleSQL TO_JSON semantics):
-// - JSON (kVarChar with IsJson()): validated UTF-8, passes through verbatim.
-// - STRING (plain kVarChar): validated UTF-8, always JSON-quoted (even if the
-//   text happens to look like "{...}"). Invalid UTF-8 is rejected with
-//   kInvalidArgument.
-// - BYTES (kBytes): RFC 4648 Base64-encoded JSON string.
-// - Numerics render bare (non-finite doubles quoted); arrays & structs recurse;
-//   NULL -> null.
 inline StatusOr<std::string> TryToJsonText(
     const Value& value, bool stringify_wide_numbers = false,
     bool reject_non_finite_doubles = false) {
@@ -370,10 +262,7 @@ inline StatusOr<std::string> TryToJsonText(
         return StatusError(StatusCode::kInvalidArgument,
                            "TO_JSON: invalid UTF-8 string");
       }
-      if (value.IsJson()) {
-        return std::string(text);
-      }
-      return EncodeJsonString(text);
+      return value.IsJson() ? std::string(text) : EncodeJsonString(text);
     }
     case ValueType::kBytes:
       if (value.IsVector()) {
@@ -383,48 +272,31 @@ inline StatusOr<std::string> TryToJsonText(
       }
       return EncodeJsonString(EncodeBase64(value.value.varchar_value));
     case ValueType::kInt64: {
-      // BOOL literals inside STRUCTs carry collation tag 4 on their kInt64
-      // payload so TO_JSON / TO_JSON_STRING render true/false instead of 1/0
-      // without altering INT64 comparison or arithmetic semantics.
+      // BOOL literals inside STRUCTs carry collation tag 4 on kInt64.
       if (value.Collation() == 4) {
-        return value.value.int_value != 0 ? std::string("true")
-                                          : std::string("false");
+        return std::string(value.value.int_value != 0 ? "true" : "false");
       }
-      constexpr int64_t kMaxSafeJsonInt = int64_t{1} << 53;
-      constexpr int64_t kMinSafeJsonInt = -kMaxSafeJsonInt;
-      constexpr uint64_t kMaxSafeJsonUint = uint64_t{1} << 53;
-      if (value.IsUnsigned()) {
-        const auto magnitude = static_cast<uint64_t>(value.value.int_value);
-        std::string digits = std::to_string(magnitude);
-        if (stringify_wide_numbers && magnitude > kMaxSafeJsonUint) {
-          return "\"" + digits + "\"";
-        }
-        return digits;
-      }
+      constexpr int64_t kMaxSafe = int64_t{1} << 53;
       const int64_t v = value.value.int_value;
-      std::string digits = value.AsString();
-      if (stringify_wide_numbers &&
-          (v > kMaxSafeJsonInt || v < kMinSafeJsonInt)) {
-        return "\"" + digits + "\"";
-      }
-      return digits;
+      const bool wide = value.IsUnsigned() ? static_cast<uint64_t>(v) >
+                                                 static_cast<uint64_t>(kMaxSafe)
+                                           : (v > kMaxSafe || v < -kMaxSafe);
+      std::string digits = value.IsUnsigned()
+                               ? std::to_string(static_cast<uint64_t>(v))
+                               : value.AsString();
+      return (stringify_wide_numbers && wide) ? ("\"" + digits + "\"") : digits;
     }
     case ValueType::kDouble: {
       const double d = value.value.double_value;
-      if (std::isnan(d)) {
+      if (std::isnan(d) || std::isinf(d)) {
+        const char* label =
+            std::isnan(d) ? "NaN" : (d > 0 ? "Infinity" : "-Infinity");
         if (reject_non_finite_doubles) {
-          return StatusError(StatusCode::kIsInfinity,
-                             "NaN is not a valid JSON number");
+          return StatusError(
+              StatusCode::kIsInfinity,
+              std::string(label) + " is not a valid JSON number");
         }
-        return std::string("\"NaN\"");
-      }
-      if (std::isinf(d)) {
-        if (reject_non_finite_doubles) {
-          return StatusError(StatusCode::kIsInfinity,
-                             d > 0 ? "Infinity is not a valid JSON number"
-                                   : "-Infinity is not a valid JSON number");
-        }
-        return std::string(d > 0 ? "\"Infinity\"" : "\"-Infinity\"");
+        return "\"" + std::string(label) + "\"";
       }
       return FormatDoubleShortest(d == 0.0 ? 0.0 : d);
     }
@@ -437,34 +309,20 @@ inline StatusOr<std::string> TryToJsonText(
       const std::string_view elem_sql_type = value.ArrayElementSqlType();
       const bool bool_elements =
           elem_sql_type == "BOOL" || elem_sql_type == "BOOLEAN";
-      std::vector<std::string> rendered;
-      rendered.reserve(elements.size());
-      size_t estimated = 2;
-      for (const Value& element : elements) {
-        if (bool_elements && element.type == ValueType::kInt64) {
-          std::string elem_json =
-              element.value.int_value != 0 ? "true" : "false";
-          estimated += elem_json.size();
-          rendered.push_back(std::move(elem_json));
-          continue;
-        }
-        ASSIGN_OR_RETURN(std::string, elem_json,
-                         TryToJsonText(element, stringify_wide_numbers,
-                                       reject_non_finite_doubles));
-        estimated += elem_json.size();
-        rendered.push_back(std::move(elem_json));
-      }
-      if (!elements.empty()) {
-        estimated += elements.size() - 1;
-      }
-      std::string out;
-      out.reserve(estimated);
-      out += '[';
-      for (size_t i = 0; i < rendered.size(); ++i) {
+      std::string out = "[";
+      out.reserve((elements.size() * 4) + 2);
+      for (size_t i = 0; i < elements.size(); ++i) {
         if (i != 0U) {
           out += ',';
         }
-        out += rendered[i];
+        if (bool_elements && elements[i].type == ValueType::kInt64) {
+          out += elements[i].value.int_value != 0 ? "true" : "false";
+        } else {
+          ASSIGN_OR_RETURN(std::string, elem_json,
+                           TryToJsonText(elements[i], stringify_wide_numbers,
+                                         reject_non_finite_doubles));
+          out += elem_json;
+        }
       }
       out += ']';
       return out;
@@ -497,14 +355,16 @@ inline StatusOr<std::string> TryToJsonText(
                      "TO_JSON: unsupported value type");
 }
 
-// Formats a valid compact JSON document with 2-space indentation for
-// TO_JSON_STRING(value, true).
 inline std::string PrettyPrintJson(std::string_view compact) {
   std::string out;
   out.reserve(compact.size() + 32);
   int indent = 0;
   bool in_string = false;
   bool escaped = false;
+  auto append_nl = [&] {
+    out.push_back('\n');
+    out.append(static_cast<size_t>(indent), ' ');
+  };
   for (size_t i = 0; i < compact.size(); ++i) {
     const char c = compact[i];
     if (in_string) {
@@ -525,8 +385,7 @@ inline std::string PrettyPrintJson(std::string_view compact) {
       out.push_back(c);
       const char close = (c == '{') ? '}' : ']';
       size_t j = i + 1;
-      while (j < compact.size() && (compact[j] == ' ' || compact[j] == '\t' ||
-                                    compact[j] == '\n' || compact[j] == '\r')) {
+      while (j < compact.size() && IsJsonSpace(compact[j])) {
         ++j;
       }
       if (j < compact.size() && compact[j] == close) {
@@ -534,34 +393,27 @@ inline std::string PrettyPrintJson(std::string_view compact) {
         i = j;
       } else {
         indent += 2;
-        out.push_back('\n');
-        out.append(static_cast<size_t>(indent), ' ');
+        append_nl();
       }
     } else if (c == '}' || c == ']') {
       indent = std::max(0, indent - 2);
-      out.push_back('\n');
-      out.append(static_cast<size_t>(indent), ' ');
+      append_nl();
       out.push_back(c);
     } else if (c == ',') {
       out.push_back(c);
-      out.push_back('\n');
-      out.append(static_cast<size_t>(indent), ' ');
+      append_nl();
     } else if (c == ':') {
       out.append(": ");
-    } else if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
+    } else if (!IsJsonSpace(c)) {
       out.push_back(c);
     }
   }
   return out;
 }
-
 inline std::string ToJsonText(const Value& value,
                               bool stringify_wide_numbers = false) {
   auto res = TryToJsonText(value, stringify_wide_numbers);
-  if (res.HasValue()) {
-    return res.MoveValue();
-  }
-  return EncodeJsonString(value.AsString());
+  return res.HasValue() ? res.MoveValue() : EncodeJsonString(value.AsString());
 }
 
 }  // namespace tinylamb::json_text

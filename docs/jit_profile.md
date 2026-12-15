@@ -50,10 +50,9 @@ Q23 は全件測定で 332 ms から 1,145 ms に変動し、交互測定では 
 - 検証済みの UTC タイムスタンプでは、時・分の桁を読み、整数キーとのハッシュを同じ SIMD ループで計算する。文字列の Top-N 件数集計は三つの窓からフィンガープリントを作り、候補の等価性を元の文字列で確認する。
 - AVX-512BW の短いリテラル検索では、各バイトの比較マスクを文字位置だけシフトして交差させ、64バイトのロードから完全一致位置を得る。
 
-Lean で検証した変換は [正規表現キャプチャ](../lean/TinylambOpt/DelimitedCaptureJit.lean)、
-[SIMD ハッシュとリプレイ](../lean/TinylambOpt/SimdGroupHash.lean)、
-[集約候補の件数上界](../lean/TinylambOpt/QuotientFusion.lean)、
-[リテラルマスク](../lean/TinylambOpt/PhysicalJitFusion.lean) に収録した。
+Lean で検証した変換は [正規表現キャプチャ](../lean/TinylambOpt/TextMatch/RegexCapturePriority.lean)、
+[集約候補の件数上界](../lean/TinylambOpt/Execution/CountBoundsAndBlockAggregates.lean)、
+[リテラルマスク](../lean/TinylambOpt/TextMatch/PhysicalJitFusion.lean) に収録した（旧 `DelimitedCaptureJit` / `SimdGroupHash` / `QuotientFusion` は整理時に統合・削減済み）。
 
 ## 2026-11-20 — 標準規模の ClickBench と DuckDB
 
@@ -89,9 +88,8 @@ Q22、Q24、Q40 は両順で差が残り、Q32 は順によって勝敗が入れ
 - 件数降順 Top-N では、ゾーン範囲と上位キーの照合でペイロードの読み出しを絞る。先頭の数値キーがほぼ一意なら、繰り返したキー候補のみを厳密に数え、一度得たフィルタ結果も再利用する。数値キーのペアに頻出グループがある場合は、バケット上界と候補グループの正確な件数を同じループで集計する。サンプルは実行方式と候補の選択に用いる。
 - 文字列 JIT の末尾は、バッファ内に収まるベクトルロードとマスクで検索する。選択率の低い文字列フィルタは、候補行を得てから長さ比較や後続列の読み出しを行う。
 
-変換の正当性は [TLCS 集約](../lean/TinylambOpt/TlcsBoundaryAggregate.lean) と
-[文字列 JIT](../lean/TinylambOpt/PhysicalJitFusion.lean) と
-[バケット集計](../lean/TinylambOpt/QuotientFusion.lean) に収録した。
+変換の正当性は [ブロック境界・件数集約](../lean/TinylambOpt/Execution/CountBoundsAndBlockAggregates.lean) と
+[文字列 JIT](../lean/TinylambOpt/TextMatch/PhysicalJitFusion.lean) に収録した（旧 `TlcsBoundaryAggregate` / `QuotientFusion` を整理・統合）。
 
 Q10 の交互測定は 337.2 ms から 201.7 ms。Q31 は同じバイナリでバケット集計を切り替えた
 交互測定で、297.5 ms から 185.9 ms になった。Q23 でフィルタとすべての集約を一度の走査にまとめた試作は、
@@ -119,9 +117,11 @@ selectivity. Otherwise the policy uses compact probing. Runtime filters
 published to the scan run upstream. A join-local exact set shares the
 index's domain, so its rejection counts come from the same probe. NULL
 inputs, spill and unsupported shapes use the ordinary pipeline.
-[`FilterHashProbe.lean`](../lean/TinylambOpt/FilterHashProbe.lean) proves
-the equality of the ordered streams, including duplicate chains and
-projection at the hit, and checks the hash and lane-mask arithmetic.
+The historical `FilterHashProbe.lean` model (pruned during the `lean/`
+reorganization; superseded by the core vectorized filter/join proofs in
+[`VectorizedJoinAndPruning.lean`](../lean/TinylambOpt/Execution/VectorizedJoinAndPruning.lean))
+checked the equality of the ordered streams, including duplicate chains and
+projection at the hit, and the hash and lane-mask arithmetic.
 
 The historical `tinylamb_expression_jit_benchmark --hash-probe` harness (flag removed from current `benchmark/expression_jit_benchmark.cpp`, which now only accepts `--rebuild`, `--cache-dir`, `--data-dir`, and a positional data directory) used 1,048,576 input
 rows in tiles of 1,024 on a Ryzen 9 9950X3D. The medians below exclude
@@ -172,7 +172,8 @@ preserves SQL's NULL result when no rows contribute. Zone maps bound the
 multiply, the add and every prefix of the running sum. NULLs and batches
 that fail the guard use the ordinary filter and projection operators.
 The Lean model is in
-[`FusedAggregateJit.lean`](../lean/TinylambOpt/FusedAggregateJit.lean).
+[`BranchlessJitCodegen.lean`](../lean/TinylambOpt/JitSimd/BranchlessJitCodegen.lean)
+(namespace `TinylambOpt.FusedAggregateJit`).
 
 The historical `tinylamb_expression_jit_benchmark --fusion` harness (flag removed from current `benchmark/expression_jit_benchmark.cpp`) compares two generated fused
 loops with three split baselines. Both fused loops vectorized to eight
@@ -222,8 +223,8 @@ Unfiltered quotient scans with up to four projected columns can read just
 those TLCS streams into the decode buffers. This avoids a coalesced file
 window spanning unrelated columns and an intermediate copy. Q17 and Q19
 still replay but use projected reads in both passes. Q34 and Q35 use both
-projected reads and the single full sweep. See
-[`QuotientFusion.lean`](../lean/TinylambOpt/QuotientFusion.lean).
+projected reads and the single full sweep. See [`CountBoundsAndBlockAggregates.lean`](../lean/TinylambOpt/Execution/CountBoundsAndBlockAggregates.lean)
+(namespace `TinylambOpt.QuotientFusion`).
 
 | Query | Replay and coalesced reads (ms) | Enabled (ms) | Speedup |
 |---|---:|---:|---:|
@@ -265,7 +266,7 @@ selection loop accumulates all hit rows without a `> 64` hit-row fallback gate.
 Payloads with inconsistent offsets fall back to the native path. Set
 `TINYLAMB_DISABLE_LITERAL_SEARCH_JIT=1` for the
 native comparison with the same binary. The Lean model is in
-[`PhysicalJitFusion.lean`](../lean/TinylambOpt/PhysicalJitFusion.lean).
+[`PhysicalJitFusion.lean`](../lean/TinylambOpt/TextMatch/PhysicalJitFusion.lean).
 
 The standard 99,997,497-row ClickBench TLCS snapshot ran on CPUs 0–7 with
 eight workers, one warmup and seven measured repetitions per mode. The two

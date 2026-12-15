@@ -1,6 +1,6 @@
 # inferred_inequality_pushdown
 
-> 2026-12-12 時点では `infer_join_predicates` に統合されています。以下のコードと登録名は執筆時点のものです。
+> 注: 2026-12-12 以降は [infer_join_predicates](infer_join_predicates.md)（`InferJoinPredicates`）に統合されています。以下のコードと登録名は統合前の解説記録です。
 
 
 - 状態: draft / 執筆基準リビジョン: `3880673` (2026-09-12)

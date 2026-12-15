@@ -1,18 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_OUT_OF_LINE_STORE_HPP
 #define TINYLAMB_OUT_OF_LINE_STORE_HPP
@@ -21,8 +7,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <list>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -30,6 +18,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/flat_hash_map.hpp"
 #include "common/memory_budget.hpp"
 #include "common/status_or.hpp"
 #include "type/out_of_line_ref.hpp"
@@ -85,6 +74,7 @@ class OutOfLineStore {
   static constexpr uint32_t kDirectoryVersion = 1;
   static constexpr size_t kDefaultSegmentCapacity = size_t{128} << 20;  // 128M
   static constexpr size_t kDefaultGcMoveBudget = size_t{256} << 20;     // 256M
+  static constexpr size_t kDefaultMaxCachedSegmentFds = 64;
 
   explicit OutOfLineStore(std::string db_name);
   OutOfLineStore(const OutOfLineStore&) = delete;
@@ -108,61 +98,48 @@ class OutOfLineStore {
   [[nodiscard]] uint32_t ChunkTargetBytes() const noexcept {
     return chunk_target_bytes_.load(std::memory_order_relaxed);
   }
+  void SetMaxCachedSegmentFds(size_t max_fds);
+  [[nodiscard]] size_t MaxCachedSegmentFds() const noexcept {
+    return max_cached_fds_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] size_t CachedSegmentFdCount() const;
+  [[nodiscard]] uint64_t FdCacheHits() const noexcept {
+    return fd_cache_hits_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] uint64_t FdCacheMisses() const noexcept {
+    return fd_cache_misses_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] uint64_t DirSyncCount() const noexcept {
+    return dir_sync_count_.load(std::memory_order_relaxed);
+  }
 
-  // Computes effective chunk size clamped to logger record/segment limits.
   [[nodiscard]] uint32_t EffectiveChunkSize(size_t max_wal_payload) const;
 
   // --- Transaction lifecycle (pending -> committed -> packed) ---
 
-  // Generates a unique 128-bit ID (re-rolling on collision) and stores the
-  // chunked payload as unpublished pending state owned by `txn_id`.
-  // Outputs the chunk_size, chunk_count, and whole_crc32c for WAL emission.
   [[nodiscard]] StatusOr<OutOfLineValueId> StagePendingValue(
       txn_id_t txn_id, std::string_view payload, uint32_t chunk_size,
       uint32_t* out_chunk_count, uint32_t* out_whole_crc32c);
-
-  // Records WAL payload bytes written for a value (I/O accounting).
   void RecordWalPayloadBytes(uint64_t bytes) noexcept {
     wal_payload_bytes_.fetch_add(bytes, std::memory_order_relaxed);
   }
-
-  // Promotes all unpublished values of `txn_id` to committed visibility.
-  // Called during PreCommit BEFORE row versions become visible to other txns.
   void CommitTxn(txn_id_t txn_id);
-
-  // Discards all unpublished values of `txn_id` after row rollback.
   void AbortTxn(txn_id_t txn_id);
 
-  // --- Read API (storage-layer entry points) ---
+  // --- Read API ---
 
-  // Pins the current committed disk generation so its segments cannot be
-  // unlinked while the pin is held.
   [[nodiscard]] std::shared_ptr<const OutOfLineGenerationPin> AcquirePin();
-
-  // Returns logical byte length of `id` visible to `txn_id` (0 = committed
-  // only).
   [[nodiscard]] StatusOr<uint64_t> LogicalLength(
       txn_id_t txn_id, const OutOfLineValueId& id) const;
-
-  // Reads `[offset, offset + count)` of `id`, verifying only overlapping
-  // chunks. Validates `offset <= length` and `count <= length - offset`.
   [[nodiscard]] StatusOr<std::string> ReadRange(txn_id_t txn_id,
                                                 const OutOfLineValueId& id,
                                                 uint64_t offset,
                                                 uint64_t count) const;
-
-  // Reads the entire logical value and verifies its length matches
-  // `expected_length`.
   [[nodiscard]] StatusOr<std::string> ReadFull(txn_id_t txn_id,
                                                const OutOfLineValueId& id,
                                                uint64_t expected_length) const;
-
-  // Returns true if `id` is currently committed (disk or memory) with matching
-  // logical length.
   [[nodiscard]] bool HasCommittedValue(const OutOfLineValueId& id,
                                        uint64_t expected_length) const;
-
-  // Full integrity verification of all committed values and chunks.
   [[nodiscard]] Status VerifyAll() const;
 
   // --- Recovery staging (single-threaded Pass 2) ---
@@ -178,43 +155,20 @@ class OutOfLineStore {
 
   // --- Checkpoint pack & directory persistence ---
 
-  // Packs all committed-in-memory values into append-only `<db>.blob.<seg>`
-  // segments and DataSyncs every modified segment. Safe to call during fuzzy
-  // checkpoint after WAL durability is confirmed.
   [[nodiscard]] Status PackCommittedToSegments();
-
-  // Serializes the persisted segment manifest + value directory for embedding
-  // in `<db>.db`.
   [[nodiscard]] Status SerializeDirectory(std::string* out) const;
-
-  // Loads the persisted segment manifest + value directory from `<db>.db` and
-  // validates that every referenced segment exists with at least its committed
-  // prefix length. Sweeps unreferenced, unpinned `<db>.blob.<id>` files.
   [[nodiscard]] Status LoadDirectory(std::string_view data);
-
-  // Unlinks `<db>.blob.<id>` files on disk that are neither referenced by the
-  // current directory manifest nor pinned by any active reader. Safe to call
-  // during single-threaded startup/open (including when no checkpoint exists).
   void SweepOrphanSegments();
-
-  // Drops all in-memory state (used by crash emulation / DiscardAllUpdates).
   void ResetInMemory();
 
   // --- Quiescent Mark & Selective Segment Compaction GC ---
 
-  // Returns the monotonic commit epoch counter. Callers running a mark scan
-  // capture this watermark BEFORE scanning so values committed during the scan
-  // (commit_epoch > gc_cutoff_epoch) are never erased by CompactForGc.
+  // Callers running a mark scan capture this before scanning so values with
+  // commit_epoch > gc_cutoff_epoch are never erased by CompactForGc.
   [[nodiscard]] uint64_t CurrentCommitEpoch() const;
 
-  // Marks `live_ids`, drops dead entries from the directory (preserving entries
-  // with `commit_epoch > gc_cutoff_epoch` or chunks residing in pinned
-  // segments), drops empty sealed unpinned segments (L == 0), selectively
-  // compacts low-liveness sealed unpinned segments (0 < L <= S/4, ascending
-  // L/(S-L)) up to `move_budget_bytes`, and inherits high-liveness segments
-  // (L > S/4).
-  // Caller MUST publish a full checkpoint before calling
-  // `UnlinkReclaimableSegments(result.reclaimable_segment_ids)`.
+  // Caller must publish a full checkpoint before calling
+  // UnlinkReclaimableSegments(result.reclaimable_segment_ids).
   [[nodiscard]] StatusOr<OutOfLineGcResult> CompactForGc(
       const std::unordered_set<OutOfLineValueId, OutOfLineValueIdHash>&
           live_ids,
@@ -222,8 +176,6 @@ class OutOfLineStore {
       const std::unordered_set<uint64_t>& extra_pinned_segments = {},
       uint64_t gc_cutoff_epoch = std::numeric_limits<uint64_t>::max());
 
-  // Unlinks segments that are no longer referenced by the current directory
-  // or any live generation pin.
   void UnlinkReclaimableSegments(const std::vector<uint64_t>& segment_ids);
 
   // --- Inspection & stats ---
@@ -253,6 +205,12 @@ class OutOfLineStore {
   };
 
   struct PendingSpillFile;
+  struct CachedSegmentFd;
+
+  struct FdCacheEntry {
+    std::shared_ptr<CachedSegmentFd> handle;
+    std::list<uint64_t>::iterator lru_it;
+  };
 
   struct MemChunk {
     std::string data;
@@ -295,6 +253,11 @@ class OutOfLineStore {
 
   [[nodiscard]] StatusOr<std::shared_ptr<PendingSpillFile>>
   OpenPendingSpillFile() const;
+  [[nodiscard]] StatusOr<std::shared_ptr<CachedSegmentFd>> GetOrOpenSegmentFd(
+      uint64_t segment_id, bool writable) const;
+  void InvalidateSegmentFd(uint64_t segment_id) const noexcept;
+  void ClearFdCache() const noexcept;
+  [[nodiscard]] Status SyncParentDirectory() const;
   [[nodiscard]] OutOfLineValueId GenerateUniqueIdLocked();
   [[nodiscard]] Status ReadChunkFromDisk(const OutOfLineValueId& id,
                                          uint32_t chunk_no, const ChunkLoc& loc,
@@ -310,6 +273,8 @@ class OutOfLineStore {
       uint32_t* out_frame_len) const;
   [[nodiscard]] std::unordered_set<uint64_t> CollectPinnedSegmentsLocked()
       const;
+  [[nodiscard]] Status SyncDirtySegmentsAndDir(
+      const std::unordered_set<uint64_t>& dirty_segments) const;
 
   std::string db_name_;
   std::atomic<size_t> segment_capacity_{kDefaultSegmentCapacity};
@@ -319,7 +284,16 @@ class OutOfLineStore {
   // active segments at a time (never held simultaneously with page latches).
   mutable std::mutex pack_mu_;
   // Leaf lock protecting directory maps, pending maps, and pin registry.
-  mutable std::mutex dir_mu_;
+  mutable std::shared_mutex dir_mu_;
+  // Leaf lock protecting the bounded LRU open segment-FD cache. Never held
+  // across file open/close/read/write/fsync syscalls or alongside `dir_mu_`.
+  mutable std::mutex fd_cache_mu_;
+  mutable std::list<uint64_t> fd_lru_;
+  mutable FlatHashMap<uint64_t, FdCacheEntry> fd_cache_;
+  std::atomic<size_t> max_cached_fds_{kDefaultMaxCachedSegmentFds};
+  mutable std::atomic<uint64_t> fd_cache_hits_{0};
+  mutable std::atomic<uint64_t> fd_cache_misses_{0};
+  mutable std::atomic<uint64_t> dir_sync_count_{0};
 
   uint64_t next_segment_id_{1};
   uint64_t active_segment_id_{0};
@@ -344,6 +318,10 @@ class OutOfLineStore {
                      std::unordered_map<OutOfLineValueId, RecoveryPending,
                                         OutOfLineValueIdHash>>
       recovery_staging_;
+  void DrainMutableMapsOutsideLock(
+      decltype(committed_mem_)* cm_out, decltype(pending_by_txn_)* pt_out,
+      decltype(pending_spill_by_txn_)* ps_out,
+      decltype(recovery_staging_)* rs_out) noexcept;
   mutable std::vector<std::weak_ptr<const OutOfLineGenerationPin>> active_pins_;
 
   // I/O accounting counters.

@@ -19,14 +19,11 @@ struct PhysicalProperties {
   std::vector<bool> sort_ascending{};
   std::vector<std::optional<bool>> sort_nulls_first{};
   std::string collation{};
+  // Upper bound on interesting output rows (OFFSET + LIMIT) when the required
+  // ordering is delivered; enables Top-K costing on ordered scans.
   size_t limit_hint{std::numeric_limits<size_t>::max()};
   AccessMethod access_method{AccessMethod::kAny};
-  Distribution distribution{Distribution::kAny};
   bool distinct{false};
-  std::vector<ColumnName> partition_by{};
-  std::vector<ColumnName> bloom_filter_keys{};
-  bool is_unique{false};
-  JoinMultiplicity join_multiplicity{JoinMultiplicity::kUnknown};
 
   [[nodiscard]] std::string Key() const;
   bool operator==(const PhysicalProperties&) const = default;
@@ -37,13 +34,12 @@ struct PhysicalProperties {
 
 - **`require_row_position`**: ページ内における物理行位置（RID）を保持して出力することを要求する真偽値。`UPDATE` や `DELETE` 文の対象走査で、更新・削除する行を特定するために使います。ハッシュ結合など、行位置を保持できない演算子はこの要求を満たせません。
 - **`wait_for_write_intent`**: MVCC における書き込み意図（write-intent）の解消を待機するかどうかを指定します。スキャン時の同時実行制御動作を決定します。
-- **`ordering`、`sort_ascending`、`sort_nulls_first`、`collation`**: 出力行に求められるソート順序を指定します。列名の配列、昇順/降順のフラグ列、NULL の配置規則、および文字列照合順序（collation）で構成されます。
+- **`ordering`、`sort_ascending`、`sort_nulls_first`、`collation`**: 出力行に求められるソート順序を指定します。列名の配列、昇順/降順のフラグ列、NULL の配置規則、および文字列照合順序（collation、空文字列はエンジン既定のバイナリ順）で構成されます。
 - **`limit_hint`**: 必要な最大行数の上限値（OFFSET ＋ LIMIT）。要求されたソート順序を提供する走査において、Top-K 探索によるコスト削減を見積もるために用いられます。上限がない場合は `size_t` の最大値が設定されます。
 - **`access_method`**: 利用可能なアクセスパスに対する選好ヒント（全表走査かインデックス走査の優先か）を示します。
-- **`distribution`**: 分散実行環境におけるデータ配置（パーティショニング）の要求を表現するための予約フィールドです。
-- **その他の属性**: `distinct`、`partition_by`、`is_unique`、`bloom_filter_keys`、`join_multiplicity` などはプラン探索の共通判定基準ではありません。個別の変換・物理化経路で参照される属性と、現在は予約・記録用途にとどまる属性があります。
+- **`distinct`**: 出力行が一意（重複なし）であることを要求する属性です（`Distinct` 実装や一意性伝播で使用されます）。
 
-`Key()` メソッドは、これらの属性を結合した文字列を生成します（`plan/cascades.cpp`）。前章で説明した `(Group, 物理要求)` のキャッシュキーとして、要求を一意に識別するために使います。
+`Key()` メソッドは、これら 9 フィールドのみをエスケープ付きで連結した文字列を生成します（`plan/cascades_search.cpp` の `PhysicalProperties::Key()`）。未使用の予約フィールドは撤去されており、`(Group, 物理要求)` のキャッシュキーとして一意に識別されます。
 
 ## 50-2. 初期要求の生成 — クエリ根ノードの物理特性
 
@@ -157,11 +153,14 @@ RequiredChildProperties は順序・行位置などの親要求を子へ渡さ�
     case LogicalOperator::kSort: {
       PhysicalProperties child = required;
       child.ordering.clear();
+      child.sort_ascending.clear();
+      child.sort_nulls_first.clear();
+      child.collation.clear();
       child.limit_hint = std::numeric_limits<size_t>::max();
       return {child};
     }
 ```
-ソート演算子自身が出力行の整列順を確立するため、入力側に対する順序要求および `limit_hint` は解除されます。ただし、行位置の保持要求（`require_row_position`）はそのまま子ノードへ伝播します。
+ソート演算子自身が出力行の整列順を確立するため、入力側に対する順序要求（`ordering`・`sort_ascending`・`sort_nulls_first`・`collation`）および `limit_hint` は解除されます。ただし、行位置の保持要求（`require_row_position`）はそのまま子ノードへ伝播します。
 
 **7. Top-N 演算子（`kTopN`）**:
 ```cpp
@@ -170,17 +169,20 @@ RequiredChildProperties は順序・行位置などの親要求を子へ渡さ�
       child.require_row_position = required.require_row_position;
       child.wait_for_write_intent = required.wait_for_write_intent;
       child.access_method = required.access_method;
-      // ...(ソートキーに基づく child.ordering の設定)...
-      const size_t needed =
+      // ...(ソートキー列と CollationOfExpression から child.ordering /
+      //    child.collation を設定; 明示 collation が無ければ OptimizeGroupImpl で
+      //    CollationOfColumnsInMemo により列定義の collation を補完)...
+      const size_t effective_count =
+          std::min(expression.limit_count, required.limit_hint);
+      child.limit_hint =
           expression.limit_offset >
-                  std::numeric_limits<size_t>::max() - expression.limit_count
+                  std::numeric_limits<size_t>::max() - effective_count
               ? std::numeric_limits<size_t>::max()
-              : expression.limit_count + expression.limit_offset;
-      child.limit_hint = std::min(required.limit_hint, needed);
+              : expression.limit_offset + effective_count;
       return {child};
     }
 ```
-Top-N 演算子は、自身の整列キーを子ノードに対する順序要求として提示します。下位のインデックス走査がその順序を自律的に満たせる場合、上位ヒープの構築が不要となり、推定コストが大幅に低減されます。
+Top-N 演算子は、自身の整列キーと照合順序を子ノードに対する順序要求として提示します（`CollationOfExpression`、またはスキーマ定義側の `CollationOfColumnsInMemo` で補完）。さらに `OptimizeGroupImpl` は混合向き等のため全キーより短い先頭プレフィックス要求も候補に加え、`sort_incremental` が利用できるようにします。下位のインデックス走査がその順序を自律的に満たせる場合、上位ヒープの構築が不要となり、推定コストが大幅に低減されます。
 
 **8. 射影演算子（`kProjection`）**:
 ```cpp

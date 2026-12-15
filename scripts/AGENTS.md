@@ -10,27 +10,43 @@ Not C++ layers; ignored by `check_layering.py` (`IGNORED_PREFIXES`).
   `FORBIDDEN_PATTERNS` edges (currently `expression/* -> database/*`)
   regardless of rank or allowlist. Exempts `build*`, `benchmark/`,
   `main.cpp`, `*_test*`/`*_fuzzer*`/`*_benchmark.*` — except the nine fuzzer
-  harnesses in `PRODUCTION_FUZZERS`, which CMake builds into `tinylamb_sql`.
-  Accepted debt lives in
-  `DEFAULT_ALLOWLIST` (V3'/V4 markers + structural edges) — **pay it down
-  by deleting lines, never extend it without rethinking placement**.
+  harnesses in `PRODUCTION_FUZZERS` (built into `tinylamb_fuzz_lib` in
+  `CMakeLists.txt`). Accepted debt lives in
+  `DEFAULT_ALLOWLIST` (13 remaining structural edges; V3'/V4 debt resolved in
+  Wave 10) — **pay it down by deleting lines, never extend it without
+  rethinking placement**.
   Options: `--root DIR`, `--allowlist FILE`.
 - `check_ooc_invariants.py` — OOC static invariant lint. Enforces allowlists on
-  forced memory reservations (`ReserveForced`/`AddForced`), full result
-  materialization (`Collect`), and eager row reads (`ReadAllRows` /
-  `ReadAllPositioned`); `python3 scripts/check_ooc_invariants.py` must exit 0.
-- `check_overfit_invariants.py` — overfit ratchet lint (`overfit.md` §8.4).
-  Freezes per-file upper bounds across `plan/`, `executor/`, and `query/` on
-  sequential `TryExecute*` fast paths, benchmark vocabulary/magic prefixes in
-  string literals (`__tpcds_`, `store_sales`, `lineitem`, …), exact whole-query
-  shape arity checks (`Sources().size() == 11`, …), and inline row-count magic
-  thresholds (`>= 10000`); `python3 scripts/check_overfit_invariants.py` must
-  exit 0.
+  forced memory reservations (`ReserveForced`/`AddForced`), unconditional
+  `QueryMemoryCharge::Add(` calls, full result materialization (`Collect`),
+  eager row reads (`ReadAllRows` / `ReadAllPositioned`), and `grant_blind_rows`
+  with strict case-sensitive budget API vocabulary; `python3 scripts/check_ooc_invariants.py`
+  must exit 0.
+- `check_perf_antipatterns.py` — governance/hot-path antipattern lint. Enforces
+  allowlist upper bounds on self-referential `O(N²)` `X.reserve(X.size() + ...)`,
+  raw `std::getenv(` outside `common/platform/process.cpp`, raw `std::thread`/
+  `std::jthread`/`std::thread::hardware_concurrency()` outside permitted files,
+  test-only literals (`"TESTENUM"`, etc.) in production C++, and undocumented
+  `TINYLAMB_*` runtime env vars missing from `docs/environment_variables.md`;
+  `python3 scripts/check_perf_antipatterns.py` must exit 0 (`--strict-stale` /
+  `--print-allowlist` assist debt paydown).
+- `check_docs_links.py` — Markdown relative-link, loopback-URL, and `docs/`
+  path-reference lint across tracked non-`lean/` `.md` files (with
+  `--include-lean` opt-in); `python3 scripts/check_docs_links.py` must exit 0.
+- `check_tlaplus.py` — static integrity lint + optional `--sany`/`--tlc`
+  (`--fast`) runner for `tlaplus/` specs, `cfg/*.cfg`, and `tlaplus/run.sh`;
+  `python3 scripts/check_tlaplus.py` must exit 0.
+- `check_code_budget.py` — ADR-0006 frozen legacy LOC ceiling guard over
+  `executor/detail/fused_*.cpp`, `executor/detail/typed_stream_aggregate*.cpp`,
+  `executor/relational_*.cpp`, and `query/*_rewrites.cpp` (baseline pinned to
+  `phase2-complete`); `python3 scripts/check_code_budget.py` must exit 0
+  (`--strict-stale` / `--print-baseline` assist paydown).
 - `run_clang_tidy.py` — runs `clang-tidy` across translation units in
   parallel locally (`--jobs`; no remote/distributed mode).
 - `verify_all.sh` — configures and builds the verification build directory
   (`cmake -S ... -B ... -G Ninja`, `cmake --build`), then runs `ctest`,
-  `check_layering.py`, and `check_ooc_invariants.py`.
+  `check_layering.py`, `check_ooc_invariants.py`, `check_perf_antipatterns.py`,
+  `check_docs_links.py`, `check_tlaplus.py`, and `check_code_budget.py`.
 - `clean_root_artifacts.py` — sweeps leftover `.db`/`.log`/benchmark
   artifacts (`--dry-run` supported); fuzzer crash/timeout inputs and
   `*-repro-*.test` files are removed only with `--fuzz-artifacts`; stale
@@ -39,6 +55,18 @@ Not C++ layers; ignored by `check_layering.py` (`IGNORED_PREFIXES`).
   `--temp-min-age`, default `3600` seconds).
 - `bench_gate.py` — compares benchmark JSON/TSV against the
   `BenchmarkHistory.md` baseline section; exits 1 past threshold.
+- `roadmap_bench.py` — fast reproducible Phase 0–3 A/B benchmark harness
+  (`run` / `compare` / `list-lanes`) over built C++ binaries (`tinylamb`,
+  `tinylamb_tpcds_compare`, `tinylamb_tpcds_benchmark`,
+  `tinylamb_tpcc_benchmark`, `tinylamb_ooc_baseline_measure`,
+  `tinylamb_expression_jit_benchmark`) for warm in-process SQL sessions
+  (`sql_session`, 500k rows default, pure execution latency without per-query
+  parser startup), 1T–32T multicore scaling, OOC memory budgets
+  (`ooc_sql`: `512M`/`1G`/`always-spill`; `ooc_spill`: tight `32M/8M` &
+  `64M/8M` budgets on 500k rows verifying real `spill_bytes > 0`, latency, and
+  Peak RSS), high-cardinality GROUP BY, multi-table JOIN, and OLTP; emits JSON
+  and Markdown tables with geomean, median, p90, win rate, and drop-best-1
+  metrics.
 - `compliance_summary.py` — runs the `googlesql_compliance_test` binary and
   aggregates results. Default is `build/googlesql_compliance_test`; pass
   `--binary PATH` to use a custom build directory (e.g. `build-fuzz/`).

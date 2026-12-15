@@ -1,19 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #ifndef TINYLAMB_LOG_MESSAGE_HPP
 #define TINYLAMB_LOG_MESSAGE_HPP
 
@@ -25,10 +10,6 @@
 #include <unordered_set>
 #include <vector>
 
-// LOG() filters by the process minimum level (see TINYLAMB_LOG_LEVEL). A
-// filtered message is a no-op: no timestamp, no stringstream formatting and
-// no cerr lock. LOG(FATAL) is never filtered -- it flushes to stderr and then
-// aborts; callers wanting a survivable diagnostic must use LOG(ERROR) or below.
 #define LOG(level)                                       \
   LogMessage(level, __FILE__, __LINE__, __func__,        \
              ::tinylamb::detail::LogLevelEnabled(level)) \
@@ -41,14 +22,6 @@
     }                                         \
   } while (0)
 
-// Google-style assertion for invariant violations (programmer errors):
-// logs FATAL and aborts instead of throwing. DB logic propagates runtime
-// errors as Status/StatusOr; only "this branch must be unreachable" and
-// "the caller violated a precondition" belong here.
-// LOG(FATAL)'s LogStream destructor already aborts (fatal_ flag), so the
-// LogFatalAbort() below is normally unreachable. It is kept deliberately as a
-// belt-and-suspenders [[noreturn]] hint for the compiler: without it, the macro
-// loses its noreturn guarantee if the destructor's abort behavior ever changes.
 #define CHECK(condition)                            \
   do {                                              \
     if (!(condition)) {                             \
@@ -80,7 +53,7 @@ enum class LogLevel : uint16_t {
   kNotice = 2500,
   kWarn = 3000,
   kError = 4000,
-  kAlert = 5000,  // more severe than ERROR (syslog ALERT < ERR is inverted)
+  kAlert = 5000,
   kFatal = 9000,
 };
 
@@ -93,12 +66,9 @@ enum class LogLevel : uint16_t {
 #define USER LogLevel::kUser
 #define DEBUG LogLevel::kDebug
 #define TRACE LogLevel::kTrace
-#endif  // ERROR_CODE_DEFINE
+#endif  // ERROR_CODES_DEFINE
 
 namespace tinylamb::detail {
-// The minimum level that is emitted. Set from TINYLAMB_LOG_LEVEL at startup;
-// defaults to kTrace (no filtering) so observable behavior is unchanged
-// unless a deployment opts in. FATAL always emits regardless of the threshold.
 void SetMinLogLevel(LogLevel level) noexcept;
 [[nodiscard]] LogLevel MinLogLevel() noexcept;
 [[nodiscard]] bool LogLevelEnabled(LogLevel level) noexcept;
@@ -108,7 +78,7 @@ void SetMinLogLevel(LogLevel level) noexcept;
 class LogMessage;
 class LogStream {
   friend class LogMessage;
-  LogStream() = default;  // Only LogMessage can construct it.
+  LogStream() = default;
 
  public:
   LogStream(const LogStream&) = delete;
@@ -118,83 +88,58 @@ class LogStream {
 
   template <size_t N>
   LogStream& operator<<(const std::array<char, N>& rhs) {
-    if (!enabled_) {
-      return *this;  // NOLINT(readability-braces-around-statements)
+    if (enabled_) {
+      message_ << std::string_view(rhs.data(), N);
     }
-    // Route through string_view with the explicit array extent: streaming the
-    // raw array pointer would make the ostream call strlen(), reading past the
-    // array when it is not NUL-terminated and truncating embedded NUL bytes.
-    message_ << std::string_view(rhs.data(), N);
     return *this;
   }
 
   template <typename T>
   LogStream& operator<<(const std::unordered_set<T>& rhs) {
-    if (!enabled_) {
-      return *this;  // NOLINT(readability-braces-around-statements)
-    }
-    message_ << "{";
-    bool first = true;
-    for (const auto& r : rhs) {
-      if (!first) {
-        message_ << ", ";
-      }
-      message_ << r;
-      first = false;
-    }
-    message_ << "}";
-    return *this;
+    return StreamRange(rhs, '{', '}', [&](const T& v) { message_ << v; });
   }
 
   template <typename K, typename V>
   LogStream& operator<<(const std::unordered_map<K, V>& rhs) {
-    if (!enabled_) {
-      return *this;  // NOLINT(readability-braces-around-statements)
-    }
-    message_ << "{";
-    bool first = true;
-    for (const auto& r : rhs) {
-      if (!first) {
-        message_ << ", ";
-      }
-      message_ << r.first << " => " << r.second;
-      first = false;
-    }
-    message_ << "}";
-    return *this;
+    return StreamRange(rhs, '{', '}', [&](const auto& kv) {
+      message_ << kv.first << " => " << kv.second;
+    });
   }
 
   template <typename T>
   LogStream& operator<<(const std::vector<T>& rhs) {
-    if (!enabled_) {
-      return *this;  // NOLINT(readability-braces-around-statements)
-    }
-    message_ << "[";
-    bool first = true;
-    for (const auto& r : rhs) {
-      if (!first) {
-        message_ << ", ";
-      }
-      message_ << r;
-      first = false;
-    }
-    message_ << "]";
-    return *this;
+    return StreamRange(rhs, '[', ']', [&](const T& v) { message_ << v; });
   }
 
   template <typename T>
   LogStream& operator<<(const T& rhs) {
-    if (!enabled_) {
-      return *this;  // NOLINT(readability-braces-around-statements)
+    if (enabled_) {
+      message_ << rhs;
     }
-    message_ << rhs;
     return *this;
   }
 
   ~LogStream() noexcept;
 
  private:
-  friend class LogMessage;
+  template <typename Range, typename Emit>
+  LogStream& StreamRange(const Range& rhs, char open, char close, Emit&& emit) {
+    if (!enabled_) {
+      return *this;
+    }
+    message_ << open;
+    bool first = true;
+    for (const auto& elem : rhs) {
+      if (!first) {
+        message_ << ", ";
+      }
+      emit(elem);
+      first = false;
+    }
+    message_ << close;
+    return *this;
+  }
+
   std::stringstream message_;
   bool fatal_{false};
   bool enabled_{true};

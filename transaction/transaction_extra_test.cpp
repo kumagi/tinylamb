@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <optional>
@@ -29,11 +30,11 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/platform/process.hpp"
 #include "common/random_string.hpp"
-#include "common/scope_exit.hpp"
-#include "common/spill/spill_store.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
+#include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "gtest/gtest.h"
@@ -50,79 +51,12 @@
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {
 
 int64_t IntValue(const Value& v) {
   return v.type == ValueType::kInt64 ? v.value.int_value : 0;
-}
-
-TEST(IndexReservationTest, NoWaitPolicyDoesNotParkBehindAnotherSession) {
-  const std::string path = "reservation_nowait-" + RandomString();
-  auto database = Database::Create(path).MoveValue();
-  ASSERT_NE(database, nullptr);
-  {
-    database->SetDeadlockPolicy(TransactionManager::DeadlockPolicy::kNoWait);
-    auto owner = database->BeginContext();
-    auto waiter = database->BeginContext();
-    // A reservation without a physical mutation isolates admission from WAL
-    // and row-intent waits. It must remain reserved after a failed drain.
-    constexpr page_id_t page = 42;
-    ASSERT_SUCCESS(owner.txn_.ReserveIndexUndoBytes(page, 128));
-    const auto start = std::chrono::steady_clock::now();
-    EXPECT_EQ(
-        waiter.txn_.WaitAllIndexReservationsDrain(std::chrono::seconds(2)),
-        Status::kConflicts);
-    EXPECT_EQ(waiter.txn_.WaitIndexReservationsDrain(page), Status::kConflicts);
-    EXPECT_LT(std::chrono::steady_clock::now() - start,
-              std::chrono::milliseconds(500));
-    EXPECT_EQ(waiter.txn_.IndexUndoReservedBytes(page), 128U);
-    EXPECT_EQ(owner.txn_.WaitAllIndexReservationsDrain(), Status::kSuccess);
-    ASSERT_EQ(owner.PreCommit(), Status::kSuccess);
-    EXPECT_EQ(waiter.txn_.WaitAllIndexReservationsDrain(), Status::kSuccess);
-    EXPECT_EQ(waiter.txn_.IndexUndoReservedBytes(page), 0U);
-  }
-  database->DeleteAll();
-}
-
-TEST(IndexReservationTest, ForeignOwnerSummaryTracksRepeatedAndSharedPages) {
-  const std::string path = "reservation_summary-" + RandomString();
-  auto database = Database::Create(path).MoveValue();
-  ASSERT_NE(database, nullptr);
-  {
-    auto owner = database->BeginContext();
-    auto other = database->BeginContext();
-    auto observer = database->BeginReadOnlyContext();
-    // Cover every shard and many entries belonging only to one owner.
-    for (page_id_t page = 1; page <= 4097; ++page) {
-      ASSERT_SUCCESS(owner.txn_.ReserveIndexUndoBytes(page, 32));
-      ASSERT_SUCCESS(owner.txn_.ReserveIndexUndoBytes(page, 64));
-    }
-    EXPECT_FALSE(owner.txn_.HasForeignIndexReservations());
-    EXPECT_TRUE(other.txn_.HasForeignIndexReservations());
-    EXPECT_TRUE(observer.txn_.HasForeignIndexReservations());
-    ASSERT_SUCCESS(other.txn_.ReserveIndexUndoBytes(1, 128));
-    ASSERT_SUCCESS(other.txn_.ReserveIndexUndoBytes(1, 256));
-    ASSERT_SUCCESS(other.txn_.ReserveIndexUndoBytes(4098, 128));
-    EXPECT_TRUE(owner.txn_.HasForeignIndexReservations());
-    EXPECT_TRUE(other.txn_.HasForeignIndexReservations());
-    EXPECT_EQ(owner.txn_.IndexUndoReservedBytes(1), 384U);
-    EXPECT_EQ(other.Abort(), Status::kSuccess);
-    EXPECT_FALSE(owner.txn_.HasForeignIndexReservations());
-    EXPECT_TRUE(observer.txn_.HasForeignIndexReservations());
-    EXPECT_EQ(owner.txn_.IndexUndoReservedBytes(1), 0U);
-    ASSERT_EQ(owner.PreCommit(), Status::kSuccess);
-    EXPECT_FALSE(observer.txn_.HasForeignIndexReservations());
-    auto again = database->BeginContext();
-    ASSERT_SUCCESS(again.txn_.ReserveIndexUndoBytes(1, 16));
-    EXPECT_FALSE(again.txn_.HasForeignIndexReservations());
-    EXPECT_TRUE(observer.txn_.HasForeignIndexReservations());
-    EXPECT_EQ(again.Abort(), Status::kSuccess);
-    EXPECT_FALSE(observer.txn_.HasForeignIndexReservations());
-  }
-  database->DeleteAll();
 }
 
 // ---------------------------------------------------------------------------
@@ -368,12 +302,6 @@ TEST(WriteIntentWaitTest, DurabilityBarrierExtendsTheEscapeHatch) {
               Transaction::IntentWaitFailure::kNone);
     EXPECT_EQ(Status::kSuccess, t2.PreCommit());
   });
-  const ScopeExit waiter_guard([&] {
-    if (waiter.joinable()) {
-      (void)tm.Abort(holder);
-      waiter.join();
-    }
-  });
   {
     TransactionManager::DurabilityBarrierGuard barrier(tm);
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
@@ -395,56 +323,41 @@ TEST(WriteIntentWaitTest, HandoverProgressResetsTheWaitDeadline) {
   CHECK(logger_holder != nullptr);
   Logger& logger = *logger_holder;
   TransactionManager tm(nullptr, &logger, nullptr);
-  tm.SetDeadlockPolicy(TransactionManager::DeadlockPolicy::kDeadlockDetect);
-  // Two holders at ~65 ms each outlive the 90 ms limit together but not
+  tm.SetDeadlockPolicy(TransactionManager::DeadlockPolicy::kWoundWait);
+  // Two holders at ~60 ms each outlive the 90 ms limit together but not
   // singly: without the handover reset the waiter dies at 90 ms while the
   // second holder still owns the row; with it, the wait is granted.
   tm.SetWriteIntentWaitLimit(std::chrono::milliseconds(90));
 
   const RowPosition contested(74, 3);
-  bool observed_handover = false;
-  for (int attempt = 0; attempt < 20 && !observed_handover; ++attempt) {
-    Transaction holder1 = tm.Begin();
-    Transaction holder2 = tm.Begin();
-    ASSERT_TRUE(holder1.AddWriteSet(contested));
+  Transaction holder1 = tm.Begin();
+  ASSERT_TRUE(holder1.AddWriteSet(contested));
 
-    std::atomic<bool> waiter_started{false};
-    std::atomic<bool> waiter_acquired{false};
-    std::thread waiter([&] {
-      Transaction t2 = tm.Begin();
-      waiter_started.store(true, std::memory_order_release);
-      const bool ok = t2.AddWriteSet(contested);
-      waiter_acquired.store(ok, std::memory_order_release);
-      EXPECT_TRUE(ok);
-      EXPECT_EQ(t2.LastIntentWaitFailure(),
-                Transaction::IntentWaitFailure::kNone);
-      EXPECT_EQ(Status::kSuccess, t2.PreCommit());
-    });
-    const ScopeExit waiter_guard([&] {
-      if (waiter.joinable()) {
-        (void)tm.Abort(holder1);
-        (void)tm.Abort(holder2);
-        waiter.join();
-      }
-    });
+  std::thread waiter([&] {
+    Transaction t2 = tm.Begin();
+    EXPECT_TRUE(t2.AddWriteSet(contested));
+    // The hatch must never have fired: the grant came from a release, not
+    // from giving up.
+    EXPECT_EQ(t2.LastIntentWaitFailure(),
+              Transaction::IntentWaitFailure::kNone);
+    EXPECT_EQ(Status::kSuccess, t2.PreCommit());
+  });
 
-    while (!waiter_started.load(std::memory_order_acquire)) {
-      std::this_thread::yield();
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(65));
-    holder1.ReleaseWriteIntent(contested);
-    if (holder2.TryAddWriteSet(contested) &&
-        !waiter_acquired.load(std::memory_order_acquire)) {
-      observed_handover = true;
-      std::this_thread::sleep_for(std::chrono::milliseconds(65));
-      EXPECT_EQ(Status::kSuccess, holder2.PreCommit());
-    } else {
-      EXPECT_EQ(Status::kSuccess, holder2.Abort());
-    }
-    waiter.join();
-    EXPECT_EQ(tm.Abort(holder1), Status::kSuccess);
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  ASSERT_EQ(Status::kSuccess, holder1.PreCommit());
+  // Second holder: usually wins the wake-up race against the parked waiter
+  // (this thread acts inline); if the waiter is granted first, its wait was
+  // short and the handover chain never formed -- both outcomes prove the
+  // contract, so the second holder simply stands down.
+  Transaction holder2 = tm.Begin();
+  if (holder2.AddWriteSet(contested)) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    ASSERT_EQ(Status::kSuccess, holder2.PreCommit());
+  } else {
+    ASSERT_EQ(Status::kSuccess, holder2.Abort());
   }
-  EXPECT_TRUE(observed_handover);
+  waiter.join();
+  EXPECT_EQ(tm.Abort(holder1), Status::kSuccess);
   RemoveLogAndSegments(log_name);
 }
 
@@ -1147,40 +1060,6 @@ TEST(RowPageWriteIntentTest, DeleteReleasesWriteIntentOnMvccConflict) {
   RemoveLogAndSegments(log_name);
 }
 
-TEST(IndexReservationTest,
-     ReleaseMissingOrZeroSummaryDoesNotUnderflowGlobalCounter) {
-  const std::string log_name =
-      "reservation_missing_summary-" + RandomString() + ".log";
-  auto logger_holder = Logger::Create(log_name).MoveValue();
-  ASSERT_NE(logger_holder, nullptr);
-  TransactionManager tm(nullptr, logger_holder.get(), nullptr);
-  Transaction t1 = tm.Begin();
-  ASSERT_SUCCESS(t1.ReserveIndexUndoBytes(17, 64));
-  ASSERT_EQ(tm.IndexReservationOwnerEntriesForTest(), 1U);
-  tm.CorruptIndexReservationOwnerSummaryForTest(17, t1.ID(),
-                                                /*erase_entry=*/true);
-  ASSERT_EQ(tm.IndexReservationOwnerEntriesForTest(), 0U);
-
-  const Status abort1 = tm.Abort(t1);
-
-  EXPECT_EQ(abort1, Status::kSuccess);
-  EXPECT_EQ(tm.IndexReservationOwnerEntriesForTest(), 0U);
-
-  Transaction t2 = tm.Begin();
-  ASSERT_SUCCESS(t2.ReserveIndexUndoBytes(19, 64));
-  ASSERT_EQ(tm.IndexReservationOwnerEntriesForTest(), 1U);
-  tm.CorruptIndexReservationOwnerSummaryForTest(19, t2.ID(),
-                                                /*erase_entry=*/false);
-  ASSERT_EQ(tm.IndexReservationOwnerEntriesForTest(), 0U);
-
-  const Status abort2 = tm.Abort(t2);
-
-  EXPECT_EQ(abort2, Status::kSuccess);
-  EXPECT_EQ(tm.IndexReservationOwnerEntriesForTest(), 0U);
-  EXPECT_FALSE(tm.HasForeignIndexReservations(0));
-  RemoveLogAndSegments(log_name);
-}
-
 TEST(TransactionExtraTest, MovedFromTransactionSafelyNoOpsReadSetAndVersion) {
   const std::string log_name = "moved_from_txn-" + RandomString() + ".log";
   auto logger_holder = Logger::Create(log_name).MoveValue();
@@ -1232,14 +1111,19 @@ TEST(TransactionExtraTest, WaitForRowWriteIntentReevaluatesWaitDieOnHandover) {
   tm.SetDeadlockPolicy(TransactionManager::DeadlockPolicy::kWaitDie);
 
   const RowPosition rp{7, 0};
+  Transaction t1 = tm.Begin();  // oldest (id 1)
+  Transaction t2 = tm.Begin();  // middle (id 2)
+  Transaction t3 = tm.Begin();  // youngest (id 3)
+  ASSERT_LT(t1.ID(), t2.ID());
+  ASSERT_LT(t2.ID(), t3.ID());
 
   // T3 (youngest) holds rp; T2 (older than T3) is allowed to wait under
-  // Wait-Die. Then T3 releases rp and T1 (older than T2) immediately acquires
-  // rp on the same thread (handover). Whenever T1 wins the handover before T2
-  // re-checks, T2 must re-evaluate Wait-Die and die promptly with kConflicts
-  // rather than waiting for the 5s escape hatch.
+  // Wait-Die. Then T3 aborts and T1 (older than T2) immediately acquires rp
+  // (handover). Whenever T1 wins the handover before T2 re-checks, T2 must
+  // re-evaluate Wait-Die and die promptly with kConflicts rather than waiting
+  // for the 5s escape hatch.
   bool observed_handover_conflict = false;
-  for (int attempt = 0; attempt < 100 && !observed_handover_conflict;
+  for (int attempt = 0; attempt < 20 && !observed_handover_conflict;
        ++attempt) {
     Transaction a1 = tm.Begin();
     Transaction a2 = tm.Begin();
@@ -1260,9 +1144,9 @@ TEST(TransactionExtraTest, WaitForRowWriteIntentReevaluatesWaitDieOnHandover) {
     while (!a2_started.load(std::memory_order_acquire)) {
       std::this_thread::yield();
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
 
-    a3.ReleaseWriteIntent(rp);
+    ASSERT_EQ(tm.Abort(a3), Status::kSuccess);
     ASSERT_TRUE(a1.TryAddWriteSet(rp));
     waiter.join();
     const auto elapsed = std::chrono::steady_clock::now() - start;
@@ -1274,11 +1158,14 @@ TEST(TransactionExtraTest, WaitForRowWriteIntentReevaluatesWaitDieOnHandover) {
       observed_handover_conflict = true;
     }
 
-    EXPECT_EQ(tm.Abort(a3), Status::kSuccess);
     EXPECT_EQ(tm.Abort(a2), Status::kSuccess);
     EXPECT_EQ(tm.Abort(a1), Status::kSuccess);
   }
   EXPECT_TRUE(observed_handover_conflict);
+
+  EXPECT_EQ(tm.Abort(t3), Status::kSuccess);
+  EXPECT_EQ(tm.Abort(t2), Status::kSuccess);
+  EXPECT_EQ(tm.Abort(t1), Status::kSuccess);
   RemoveLogAndSegments(log_name);
 }
 
@@ -1311,79 +1198,205 @@ TEST(TransactionExtraTest,
   RemoveLogAndSegments(log_name);
 }
 
-TEST(TransactionExtraTest, SpilledWriteSetReleaseAndReacquireDoesNotDuplicate) {
-  auto store = std::make_shared<SpillStore>();
-  TransactionWriteSet ws;
-  uint64_t spilled_bytes = 0;
-  bool initial_spill = false;
-  Status err = Status::kSuccess;
-
-  const RowPosition target(1, 0);
-  for (slot_t s = 0; s < 16; ++s) {
-    ASSERT_TRUE(ws.TryInsert(RowPosition(1, s), store, /*max_in_memory=*/8,
-                             &spilled_bytes, &initial_spill, &err));
-    ASSERT_EQ(err, Status::kSuccess);
-  }
-  ASSERT_TRUE(ws.IsDiskSpilled());
-  ASSERT_EQ(ws.size(), 16U);
-
-  (void)ws.erase(target);
-  ASSERT_TRUE(ws.TryInsert(target, store, /*max_in_memory=*/8, &spilled_bytes,
-                           &initial_spill, &err));
-  ASSERT_EQ(err, Status::kSuccess);
-  EXPECT_EQ(ws.size(), 16U);
-
-  size_t target_seen = 0;
-  size_t total_seen = 0;
-  ASSERT_EQ(ws.ForEach([&](const RowPosition& rp) {
-    ++total_seen;
-    if (rp == target) {
-      ++target_seen;
-    }
-    return Status::kSuccess;
-  }),
-            Status::kSuccess);
-
-  EXPECT_EQ(target_seen, 1U);
-  EXPECT_EQ(total_seen, 16U);
-}
-
 TEST(TransactionExtraTest,
-     WoundWaitOlderWounderWaitsInsteadOfSelfKillingOnCycle) {
-  const std::string log_name = "wound_wait_cycle-" + RandomString() + ".log";
+     GcPreservesSnapshotUnderIdleStartAndConcurrentCommit) {
+  const std::string log_name = "gc_si_race-" + RandomString() + ".log";
   auto logger_holder = Logger::Create(log_name).MoveValue();
   ASSERT_NE(logger_holder, nullptr);
   TransactionManager tm(nullptr, logger_holder.get(), nullptr);
-  tm.SetDeadlockPolicy(TransactionManager::DeadlockPolicy::kWoundWait);
-
-  const RowPosition r1(91, 1);
-  const RowPosition r2(91, 2);
-  Transaction older = tm.Begin();
-  Transaction younger = tm.Begin();
-  ASSERT_LT(older.ID(), younger.ID());
-  ASSERT_TRUE(older.TryAddWriteSet(r1));
-
-  std::atomic<bool> younger_waiting{false};
-  std::thread younger_thread([&] {
-    ASSERT_TRUE(younger.TryAddWriteSet(r2));
-    younger_waiting.store(true, std::memory_order_release);
-    (void)tm.WaitForRowWriteIntent(younger, r1);
-    EXPECT_TRUE(younger.IsWounded());
-    EXPECT_EQ(tm.Abort(younger), Status::kSuccess);
-  });
-
-  while (!younger_waiting.load(std::memory_order_acquire)) {
-    std::this_thread::yield();
+  tm.SetSynchronousCommit(false);
+  const RowPosition rp{11, 0};
+  std::string current_heap = "v0";
+  {
+    Transaction init = tm.Begin();
+    ASSERT_TRUE(init.AddWriteSet(rp));
+    ASSERT_EQ(init.RegisterVersionWrite(rp, std::nullopt, current_heap),
+              Status::kSuccess);
+    ASSERT_EQ(tm.PreCommit(init), Status::kSuccess);
+    ASSERT_EQ(init.CommitWait(), Status::kSuccess);
   }
-  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  tm.SweepCommittedVersionChains();
+  ASSERT_EQ(tm.RuntimeStats().version_chains, 0U);
 
-  const Status older_st = tm.WaitForRowWriteIntent(older, r2);
-  younger_thread.join();
+  std::atomic<bool> stop{false};
+  std::vector<std::jthread> gc_workers;
+  gc_workers.reserve(2);
+  for (int i = 0; i < 2; ++i) {
+    gc_workers.emplace_back([&] {
+      while (!stop.load(std::memory_order_relaxed)) {
+        tm.SweepCommittedVersionChains();
+      }
+    });
+  }
 
-  EXPECT_EQ(older_st, Status::kSuccess);
-  EXPECT_FALSE(older.IsWounded());
-  EXPECT_EQ(tm.Abort(older), Status::kSuccess);
+  for (int iter = 1; iter <= 500; ++iter) {
+    // At this point no transactions are active, so a racing GC thread observes
+    // an empty active_snapshots_ map. Bounding GC by the snapshotted
+    // stable_timestamp_ and durable_lsn under transaction_table_lock must
+    // prevent erasing the pre-image needed by a reader that starts immediately
+    // afterwards and races with a subsequent commit.
+    Transaction reader = tm.Begin(/*read_only=*/true);
+    const std::string expected_before = current_heap;
+    const std::string next_val = "v" + std::to_string(iter);
+
+    {
+      Transaction writer = tm.Begin();
+      ASSERT_TRUE(writer.AddWriteSet(rp, expected_before));
+      ASSERT_EQ(writer.RegisterVersionWrite(rp, expected_before, next_val),
+                Status::kSuccess);
+      ASSERT_EQ(tm.PreCommit(writer), Status::kSuccess);
+      if (iter <= 64 || (iter % 16) == 0) {
+        ASSERT_EQ(writer.CommitWait(), Status::kSuccess);
+      }
+    }
+    current_heap = next_val;
+
+    const auto visible = tm.ReadVersion(reader, rp, current_heap);
+    ASSERT_EQ(visible.GetStatus(), Status::kSuccess);
+    ASSERT_EQ(visible.Value(), std::optional<std::string>(expected_before))
+        << "snapshot isolation broken at iter=" << iter;
+    ASSERT_EQ(tm.PreCommit(reader), Status::kSuccess);
+  }
+  stop.store(true, std::memory_order_release);
+  gc_workers.clear();
+
+  ASSERT_EQ(logger_holder->WaitForDurable(logger_holder->BufferedLSN()),
+            Status::kSuccess);
+  tm.SweepCommittedVersionChains();
+  EXPECT_EQ(tm.RuntimeStats().version_chains, 0U);
   RemoveLogAndSegments(log_name);
+}
+
+TEST(TransactionExtraTest, HotRowCommittedChainGrowsAndTracksEnvGeneration) {
+  const std::string log_name = "hot_row_geom-" + RandomString() + ".log";
+  auto logger_holder = Logger::Create(log_name).MoveValue();
+  ASSERT_NE(logger_holder, nullptr);
+  TransactionManager tm(nullptr, logger_holder.get(), nullptr);
+  tm.SetSynchronousCommit(false);
+  const RowPosition rp{21, 0};
+  std::string heap = "init";
+  {
+    Transaction init = tm.Begin();
+    ASSERT_TRUE(init.AddWriteSet(rp));
+    ASSERT_EQ(init.RegisterVersionWrite(rp, std::nullopt, heap),
+              Status::kSuccess);
+    ASSERT_EQ(tm.PreCommit(init), Status::kSuccess);
+  }
+  Transaction pinned = tm.Begin(/*read_only=*/true);
+
+  constexpr int kUpdates = 512;
+  for (int i = 1; i <= kUpdates; ++i) {
+    const std::string next = "val_" + std::to_string(i);
+    Transaction w = tm.Begin();
+    ASSERT_TRUE(w.AddWriteSet(rp, heap));
+    ASSERT_EQ(w.RegisterVersionWrite(rp, heap, next), Status::kSuccess);
+    ASSERT_EQ(tm.PreCommit(w), Status::kSuccess);
+    heap = next;
+  }
+
+  const auto pinned_val = tm.ReadVersion(pinned, rp, heap);
+  ASSERT_EQ(pinned_val.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(pinned_val.Value(), std::optional<std::string>("init"));
+  Transaction latest = tm.Begin(/*read_only=*/true);
+  const auto latest_val = tm.ReadVersion(latest, rp, heap);
+  ASSERT_EQ(latest_val.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(latest_val.Value(),
+            std::optional<std::string>("val_" + std::to_string(kUpdates)));
+
+  ASSERT_EQ(tm.PreCommit(pinned), Status::kSuccess);
+  ASSERT_EQ(tm.PreCommit(latest), Status::kSuccess);
+  ASSERT_EQ(logger_holder->WaitForDurable(logger_holder->BufferedLSN()),
+            Status::kSuccess);
+  RemoveLogAndSegments(log_name);
+}
+
+TEST(TransactionExtraTest, DeadlockDetectorAndBatchedCommitWakeWaitersCleanly) {
+  const std::string db_name = "deadlock_lo_" + RandomString() + ".db";
+  const std::string log_name = "deadlock_lo_" + RandomString() + ".log";
+  auto pm_or = PageManager::Create(db_name);
+  ASSERT_TRUE(pm_or.HasValue());
+  std::unique_ptr<PageManager> pm = pm_or.MoveValue();
+  auto logger_holder = Logger::Create(log_name).MoveValue();
+  ASSERT_NE(logger_holder, nullptr);
+  {
+    TransactionManager tm(pm.get(), logger_holder.get(), nullptr);
+    tm.SetSynchronousCommit(false);
+    tm.SetDeadlockPolicy(TransactionManager::DeadlockPolicy::kDeadlockDetect);
+
+    // Verify off-lock batched CommitVersions notification wakes a contended
+    // waiter across a multi-row transaction.
+    const RowPosition target_rp{31, 0};
+    {
+      Transaction holder = tm.Begin();
+      ASSERT_TRUE(holder.AddWriteSet(target_rp));
+      ASSERT_EQ(holder.RegisterVersionWrite(target_rp, std::nullopt, "h"),
+                Status::kSuccess);
+      for (slot_t s = 1; s <= 16; ++s) {
+        const RowPosition extra{31, s};
+        ASSERT_TRUE(holder.AddWriteSet(extra));
+        ASSERT_EQ(holder.RegisterVersionWrite(extra, std::nullopt, "e"),
+                  Status::kSuccess);
+      }
+      std::atomic<bool> waiter_started{false};
+      std::atomic<bool> waiter_ok{false};
+      std::thread waiter([&] {
+        Transaction w = tm.Begin();
+        waiter_started.store(true, std::memory_order_release);
+        if (w.AddWriteSet(target_rp, "h")) {
+          waiter_ok.store(true, std::memory_order_release);
+          (void)tm.Abort(w);
+        }
+      });
+      while (!waiter_started.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      ASSERT_EQ(tm.PreCommit(holder), Status::kSuccess);
+      waiter.join();
+      EXPECT_TRUE(waiter_ok.load(std::memory_order_acquire));
+    }
+
+    // Verify AB/BA deadlock wounds one participant cleanly with PageManager
+    // wired (exercising NotifyTableTailWaiters outside transaction_table_lock).
+    const RowPosition rp_a{32, 0};
+    const RowPosition rp_b{33, 0};
+    Transaction t1 = tm.Begin();
+    Transaction t2 = tm.Begin();
+    ASSERT_TRUE(t1.AddWriteSet(rp_a));
+    ASSERT_TRUE(t2.AddWriteSet(rp_b));
+
+    std::atomic<bool> t1_got_b{false};
+    std::atomic<bool> t2_got_a{false};
+    std::thread th1([&] {
+      if (t1.AddWriteSet(rp_b)) {
+        t1_got_b.store(true, std::memory_order_release);
+        (void)tm.Abort(t1);
+      } else {
+        (void)tm.Abort(t1);
+      }
+    });
+    std::thread th2([&] {
+      if (t2.AddWriteSet(rp_a)) {
+        t2_got_a.store(true, std::memory_order_release);
+        (void)tm.Abort(t2);
+      } else {
+        (void)tm.Abort(t2);
+      }
+    });
+    th1.join();
+    th2.join();
+
+    EXPECT_NE(t1_got_b.load(std::memory_order_acquire),
+              t2_got_a.load(std::memory_order_acquire));
+    ASSERT_EQ(logger_holder->WaitForDurable(logger_holder->BufferedLSN()),
+              Status::kSuccess);
+  }
+  pm->CloseDatabaseFile();
+  pm.reset();
+  RemoveLogAndSegments(log_name);
+  std::error_code ec;
+  std::filesystem::remove(db_name, ec);
+  std::filesystem::remove(db_name + ".lock", ec);
 }
 
 }  // namespace

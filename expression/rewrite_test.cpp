@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/value_type.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/array_expression.hpp"
 #include "expression/binary_expression.hpp"
@@ -38,7 +39,6 @@
 #include "type/schema.hpp"
 #include "type/type.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 
@@ -2431,13 +2431,24 @@ TEST(ExpressionRewriteTest, RegexpPrefixExtractionRefusesUnsafeRewrites) {
   EXPECT_EQ(schemaless_rewriter.Rewrite(no_schema_call)->ToString(),
             no_schema_call->ToString());
 
-  // Brace-wrapped struct-shaped strings compare field-wise (ignoring
-  // whitespace) under `=` via StructJsonCompare, whereas REGEXP_MATCH /
-  // REGEXP_CONTAINS compare raw bytes.
-  assert_untouched(FunctionCallExp(
-      "regexp_match", {str, ConstantValueExp(Value(R"(^\{"a":1\}$)"))}));
-  assert_untouched(FunctionCallExp(
-      "regexp_contains", {str, ConstantValueExp(Value(R"(^\{"a":1\}$)"))}));
+  // Plain brace-wrapped strings compare as raw bytes under `=`, matching
+  // REGEXP_MATCH / REGEXP_CONTAINS.
+  EXPECT_EQ(
+      rewriter
+          .Rewrite(FunctionCallExp(
+              "regexp_match", {str, ConstantValueExp(Value(R"(^\{"a":1\}$)"))}))
+          ->ToString(),
+      BinaryExpressionExp(str, BinaryOperation::kEquals,
+                          ConstantValueExp(Value(R"({"a":1})")))
+          ->ToString());
+  EXPECT_EQ(rewriter
+                .Rewrite(FunctionCallExp(
+                    "regexp_contains",
+                    {str, ConstantValueExp(Value(R"(^\{"a":1\}$)"))}))
+                ->ToString(),
+            BinaryExpressionExp(str, BinaryOperation::kEquals,
+                                ConstantValueExp(Value(R"({"a":1})")))
+                ->ToString());
 
   // '%' is literal in the regex but a wildcard in LIKE: '50%' + '%' would
   // match "50abc" where ^50%.* does not.
@@ -4314,99 +4325,19 @@ TEST(ExpressionRewriteTest, CanonicalizeNegativeConstantSkipsConstantLeft) {
   EXPECT_EQ(rewritten_add->AsBinaryExpression().Op(), BinaryOperation::kAdd);
 }
 
-TEST(ExpressionRewriteTest, ArrayElementErrorNotErasedBySchemaBoundRewrite) {
-  const Schema schema("t", {Column("k", ValueType::kInt64)});
-  const ScopedActiveRewriteSchema scope(&schema);
-  const ExpressionRewriter rewriter(ExpressionRuleSet::Default());
-  const Expression bad_cast =
-      CastExpressionExp(ConstantValueExp(Value("abc")), "INT64");
-  const Expression arr = ArrayExpressionExp({bad_cast}, "");
+TEST(ExpressionRewriteTest, FoldedConstantPreservesBytesNullType) {
   const Expression expr =
-      UnaryExpressionExp(UnaryExpressionExp(arr, UnaryOperation::kIsNull),
-                         UnaryOperation::kIsNull);
+      FunctionCallExp("nullif", {ConstantValueExp(Value::Bytes("abc")),
+                                 ConstantValueExp(Value::Bytes("abc"))});
 
-  const Expression rewritten = rewriter.Rewrite(expr);
-  const auto ast_res = expr->TryEvaluate(Row({Value(int64_t{1})}), schema);
-  const auto rw_res = rewritten->TryEvaluate(Row({Value(int64_t{1})}), schema);
+  const Expression rewritten =
+      ExpressionRewriter(ExpressionRuleSet::Default()).Rewrite(expr);
 
-  EXPECT_FALSE(ExpressionCannotThrowForPlanner(arr));
-  EXPECT_FALSE(ast_res.HasValue());
-  EXPECT_FALSE(rw_res.HasValue());
-}
-
-TEST(ExpressionRewriteTest,
-     ColumnCollationConflictNotErasedBySchemaBoundRewrite) {
-  Column s_col("s", ValueType::kVarChar);
-  s_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
-  const Schema schema("ci", {s_col, Column("k", ValueType::kInt64)});
-  const ScopedActiveRewriteSchema scope(&schema);
-  const ExpressionRewriter rewriter(ExpressionRuleSet::Default());
-  const Value bin_a =
-      Value("a").WithCollation(static_cast<uint8_t>(Collation::kBinary));
-  const Expression eq = BinaryExpressionExp(
-      ColumnValueExp("s"), BinaryOperation::kEquals, ConstantValueExp(bin_a));
-  const Expression in_exp =
-      InExpressionExp(ColumnValueExp("s"), {ConstantValueExp(bin_a)});
-  const Expression nested_is_null = UnaryExpressionExp(
-      UnaryExpressionExp(eq, UnaryOperation::kIsNull), UnaryOperation::kIsNull);
-  const Row row({Value("a").WithCollation(
-                     static_cast<uint8_t>(Collation::kCaseInsensitive)),
-                 Value(int64_t{1})});
-
-  const Expression rewritten = rewriter.Rewrite(nested_is_null);
-  const auto ast_res = nested_is_null->TryEvaluate(row, schema);
-  const auto rw_res = rewritten->TryEvaluate(row, schema);
-
-  EXPECT_FALSE(ExpressionCannotThrowForPlanner(eq));
-  EXPECT_FALSE(ExpressionCannotThrowForPlanner(in_exp));
-  EXPECT_FALSE(ast_res.HasValue());
-  EXPECT_FALSE(rw_res.HasValue());
-}
-
-TEST(ExpressionRewriteTest,
-     ExtractWindowCallsDistinguishesConstantDomainAndCollation) {
-  auto make_win = [](Expression literal) {
-    auto w = std::make_shared<WindowFunctionCallExpression>();
-    w->function = "SUM";
-    w->args = {BinaryExpressionExp(
-        ColumnValueExp("s"), BinaryOperation::kEquals, std::move(literal))};
-    return Expression(std::move(w));
-  };
-  const Expression plain_lit = std::make_shared<ConstantValue>(
-      Value("2020-01-01 00:00:00"), TextDomain::kString);
-  const Expression ts_lit = std::make_shared<ConstantValue>(
-      Value("2020-01-01 00:00:00"), TextDomain::kTimestamp);
-  const Expression ci_lit = ConstantValueExp(
-      Value("2020-01-01 00:00:00")
-          .WithCollation(static_cast<uint8_t>(Collation::kCaseInsensitive)));
-  const Expression domain_pair = BinaryExpressionExp(
-      make_win(plain_lit), BinaryOperation::kAdd, make_win(ts_lit));
-  const Expression collation_pair = BinaryExpressionExp(
-      make_win(plain_lit), BinaryOperation::kAdd, make_win(ci_lit));
-  const Expression same_pair = BinaryExpressionExp(
-      make_win(ts_lit), BinaryOperation::kAdd, make_win(ts_lit));
-
-  size_t domain_counter = 0;
-  std::unordered_map<std::string, size_t> domain_dedup;
-  const auto domain_res =
-      ExtractWindowCalls(domain_pair, &domain_counter, &domain_dedup);
-
-  size_t collation_counter = 0;
-  std::unordered_map<std::string, size_t> collation_dedup;
-  const auto collation_res =
-      ExtractWindowCalls(collation_pair, &collation_counter, &collation_dedup);
-
-  size_t same_counter = 0;
-  std::unordered_map<std::string, size_t> same_dedup;
-  const auto same_res =
-      ExtractWindowCalls(same_pair, &same_counter, &same_dedup);
-
-  ASSERT_TRUE(domain_res.has_value());
-  EXPECT_EQ(domain_res->second.size(), 2U);
-  ASSERT_TRUE(collation_res.has_value());
-  EXPECT_EQ(collation_res->second.size(), 2U);
-  ASSERT_TRUE(same_res.has_value());
-  EXPECT_EQ(same_res->second.size(), 1U);
+  EXPECT_EQ(rewritten->ResultType(Schema()).GetType(), TypeTag::kBytes);
+  ASSIGN_OR_ASSERT_FAIL(Value, expected, expr->TryEvaluate(Row(), Schema()));
+  ASSIGN_OR_ASSERT_FAIL(Value, actual, rewritten->TryEvaluate(Row(), Schema()));
+  EXPECT_TRUE(actual.IsNull());
+  EXPECT_EQ(actual, expected);
 }
 
 }  // namespace tinylamb

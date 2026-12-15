@@ -17,6 +17,9 @@ class MinMaxIndexPlan final : public PlanBase {
   MinMaxIndexPlan(Plan child, NamedExpression aggregate, size_t value_slot,
                   bool reverse);
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kMinMaxIndex;
+  }
   Executor EmitExecutor(TransactionContext& ctx) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override {
     return child_ && child_->ContainsParameterSlots();

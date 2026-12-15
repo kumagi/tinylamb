@@ -2,7 +2,9 @@
 
 `tinylamb` keeps table rows in variable-capacity in-memory `RowPage` blocks
 (`page/row_page.hpp`) and secondary/catalog indexes in `LsmIndex` trees
-(`index/lsm_index.hpp`) managed by `PageManager` (`page/page_manager.hpp`).
+(`index/lsm_index.hpp`) managed by `PageManager` (`page/page_manager.hpp`,
+partitioned across 64 cache-line-aligned block-table shards indexed by
+`SplitMix64(pid) & 63` under ascending shard lock order; see [lock order](lock_order.md)).
 
 ## `PageType` (`page/page_type.hpp`)
 
@@ -28,7 +30,7 @@ temporary file + `fsync` + `rename` with the following layout:
 |---------|--------|---------|
 | Header | In order: `magic` (8 bytes, `TLSMCKP1`), `version` (u32, 5), `replay_start_lsn` (u64), `max_committed_txn_id` (u64), `has_blocks_flag` (u32), `target_blocks_gen` (u64), `has_lsm_flag` (u32), `target_lsm_gen` (u64) | Snapshot identity, WAL replay anchor, transaction-ID high-water mark, and presence/generation of the blocks and LSM sidecar files (v5 appends the out-of-line blob store directory string before the trailing CRC32C; `<db>.blob.<segment_id>` stores 16 KiB-target chunk frames with native-endian magic `0x46424C54` / `"TLBF"` v1, native-endian header fields, and per-frame CRC32C) |
 | Pages | `max_pid`, `free_range_count` followed by coalesced `[lo, hi]` free ID ranges, then `[chunk_count > 0 ... 0]` streaming page batches encoding `kDiskBackedSlotTag` (referencing `<dbname>.blocks` for gen 0 or `<dbname>.blocks.<gen>` for `gen > 0` via `{disk_offset (u64), disk_length (u32)}`), `kColumnarStubSlotTag`, or inline row-page state | Committed state of all live and evicted `RowPage` blocks bounded by chunk batching without holding a full-DB snapshot vector in RAM |
-| Trees | `num_trees` followed by per-tree `(tree_id, storage_mode)` switching between one compacted `<dbname>.lsm` (gen 0) / `<dbname>.lsm.<gen>` (`gen > 0`) disk run (`kLsmTreeStorageDisk = 1`: `entry_count`, `blk_count`, `LsmRunBlockMeta[]`) and inline entries (`kLsmTreeStorageInline = 0`: `nentries`, `(lsn, key, val)[]`) | Compacted committed state of all LSM-Tree indexes and catalog trees |
+| Trees | `num_trees` followed by per-tree `(tree_id, storage_mode)` switching between one compacted `<dbname>.lsm` (gen 0) / `<dbname>.lsm.<gen>` (`gen > 0`) disk run (`kLsmTreeStorageDisk = 1`: `entry_count`, `blk_count`, `LsmRunBlockMeta[]`) and inline entries (`kLsmTreeStorageInline = 0`: `nentries`, `(lsn, key, val)[]`) | Compacted committed state of all LSM-Tree indexes and catalog trees (incremental checkpointing tracks per-tree dirty state since the previous checkpoint and skips re-merging unmodified disk runs) |
 | Footer | `crc32c` | Whole-payload standard CRC-32C (`Crc32C`: initial and final XOR `0xffffffff`) |
 
 The header is 52 bytes; integers are written in native byte order. Older
@@ -63,8 +65,11 @@ exception to [ADR 0011](adr/0011-no-on-disk-compatibility.md)):
   varint value_len | value | varint (zigzag(lsn − previous lsn) << 1 |
   deleted)`. `shared` counts the leading key bytes equal to the previous
   entry's key in the same block (0 for the first entry, whose LSN deltas
-  from 0). The decoder rejects a shared length beyond the previous key, any
-  overrun, a negative LSN, descending keys and trailing bytes. Search-index
+  from 0). When a block encounters an LSN `> INT64_MAX` or a delta where
+  `ZigZag(delta)` sets bit 63, the writer falls back per block to v1 (`TLRB`) so
+  encoding remains lossless. The decoder rejects a shared length beyond the
+  previous key, any overrun, a negative LSN, descending keys and trailing bytes.
+  Search-index
   postings, whose sorted keys share the gram and the high bytes of the row
   position, shrink from ~37 to ~12 bytes on disk (docs/FulltextSearch.md);
   the per-entry LSN delta (typically 2–4 bytes) is now about as large as the
@@ -79,18 +84,11 @@ checkpoint is loaded, the anchor is `checkpoint_lsn`. Before scanning,
 `anchor_lsn < log_start`, or `anchor_lsn > on_disk` with `Status::kCorrupt`,
 and then starts WAL replay at `scan_start = std::max(anchor_lsn, log_start)`.
 
-## PAX chunk checksums
+## PAX chunk checksums（`table/pax_chunk/pax_chunk_scan.cpp` は Wave 9c で削除済み）
 
-PAX chunks (`table/pax_chunk/pax_chunk_scan.cpp`) write `format_version = 2` by
-default, which appends `crc_data` and `crc_footer` (8 bytes total) to the
-footer before `footer_size`. These use `Crc32cOf`, whose result is the raw
-Castagnoli register (initial `0xffffffff`, **no final XOR**), the complement
-of standard CRC-32C. Do not use the snapshot's `Crc32C` convention for these
-fields. When `TINYLAMB_NO_CRC` is set in the environment, the writer emits
-`format_version = 1`, which omits both CRC fields from the footer (8 bytes
-shorter); readers handle both `format_version = 1` and `2`.
-`Crc32CTest.AuditPaxChecksumUsesRawRegisterConvention` pins the known vector
-and incremental update behavior.
+旧 PAX チャンクコンテナ（`table/pax_chunk/pax_chunk_scan.cpp`、Wave 9c で削除済み）は既定で `format_version = 2` を書き出し、
+`crc_data` と `crc_footer`（計 8 バイト）を `footer_size` の直前に付与していた（英語原文: historical PAX chunks wrote `format_version = 2` by default, appending `crc_data` and `crc_footer`）。
+これらは `Crc32cOf`（初期値 `0xffffffff`、**最終 XOR なし**の生の Castagnoli レジスタ値、標準 CRC-32C のビット反転）を使っていた。スナップショット側の `Crc32C` 規約とは異なる点に注意（`TINYLAMB_NO_CRC` 設定時は `format_version = 1`）。`Crc32CTest.AuditPaxChecksumUsesRawRegisterConvention` が生のレジスタ規約を固定している。
 
 ## TLCS v3 columnar table file format (`table/tlcs_file.{hpp,cpp}`)
 
@@ -104,16 +102,19 @@ rejects older versions, including v2, per ADR 0011:
   `column_count`, `meta_dir_offset`, `meta_dir_length`, `meta_dir_crc32c`,
   and `hdr_crc32c`.
 - **Interleaved Column Data & Paged Directory Groups**: every up-to-128 block
-  batch writes column streams using `TlcsColumnEncoding` tags 0–13: active
+  batch writes column streams using `TlcsColumnEncoding` tags 0–16: active
   default writer tags `kNarrowDict` (1), `kFor` (2, all-NULL / fallback),
-  `kPaxNativeNumeric` (12), and `kPaxNativeVarChar` (13); legacy/fallback
-  writer tags `kRawDouble` (3), `kVarChar` (4), `kTemporalText` (5),
-  `kVarCharFrontDict` (6), `kBitPackedFor` (7), `kXorDouble` (8),
-  `kVarCharPhraseTable` (9), `kZstdVarChar` (10), and `kZstdNumeric` (11);
-  plus `kConstNull` (0), which the writer never emits (all-NULL INT64/DATE
-  blocks use `kFor` with `for_width = 0`) and is retained as a default
-  `ColumnMeta` sentinel and v3 reader-compatible tag. Each batch is followed by
-  an aligned `DirGroup` containing
+  `kPaxNativeNumeric` (12), and `kPaxNativeVarChar` (13); reserved/retired
+  tags 14 (`kAlpDouble`), 15 (`kOnPair16`), and 16 (`kFastLanesFor`), whose
+  encoders/decoders were removed (rejected as `kCorrupt` on decode and never
+  reused for future tags);
+  legacy/fallback writer tags `kRawDouble` (3), `kVarChar` (4),
+  `kTemporalText` (5), `kVarCharFrontDict` (6), `kBitPackedFor` (7),
+  `kXorDouble` (8), `kVarCharPhraseTable` (9), `kZstdVarChar` (10), and
+  `kZstdNumeric` (11); plus `kConstNull` (0), which the writer never emits
+  (all-NULL INT64/DATE blocks use `kFor` with `for_width = 0`) and is retained
+  as a default `ColumnMeta` sentinel and v3 reader-compatible tag. Each batch
+  is followed by an aligned `DirGroup` containing
   `[block_count * uint64_t stub_pids]` (patched during `FinalizeTlcsFile`)
   and `block_count` serialized `BlockDirEntry` payloads (`row_count`,
   `has_any_null`, per-column `ColumnMeta`).

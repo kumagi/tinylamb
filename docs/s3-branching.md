@@ -530,7 +530,7 @@ GC は、別々の S3 キー（`project.json`、各ブランチの `writer.json`
 
 ### 11.2 Lean
 
-[`lean/TinylambOpt/ResearchProofs/S3Durability/ParallelReplay.lean`](../lean/TinylambOpt/ResearchProofs/S3Durability/ParallelReplay.lean) に、次の 2 つを示した。どちらも標準の公理だけに依存し、`sorry` を使わない。
+[`lean/TinylambOpt/Transactions/S3Durability/ParallelReplay.lean`](../lean/TinylambOpt/Transactions/S3Durability/ParallelReplay.lean) に、次の 2 つを示した。どちらも標準の公理だけに依存し、`sorry` を使わない。
 
 | 定理 | 内容 |
 |---|---|
@@ -539,7 +539,7 @@ GC は、別々の S3 キー（`project.json`、各ブランチの `writer.json`
 
 状態は「区画 → 値」の関数、レコードは「区画と、その値の変換」の組として表す。区画の数、レコードの数、値の型を限らない。**定理は「各レコードの適用が自分の区画だけを読み書きする」という仮定の下で成り立つ。** 現行の `ReplayCommittedRecord` はこの仮定を満たさないので（§7.6）、定理は並列の適用を有効にする条件を述べたもので、現行のコードの正しさを示したものではない。
 
-[`SegmentedReplay.lean`](../lean/TinylambOpt/ResearchProofs/S3Durability/SegmentedReplay.lean) には、時間で区切る再生（§7.9）について次を示した。これも標準の公理（`propext`、`Quot.sound`）だけに依存し、`sorry` を使わない。
+[`SegmentedReplay.lean`](../lean/TinylambOpt/Transactions/S3Durability/SegmentedReplay.lean) には、時間で区切る再生（§7.9）について次を示した。これも標準の公理（`propext`、`Quot.sound`）だけに依存し、`sorry` を使わない。
 
 | 定理 | 内容 |
 |---|---|

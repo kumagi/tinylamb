@@ -26,6 +26,9 @@ class UnnestPlan final : public PlanBase {
   UnnestPlan& operator=(UnnestPlan&&) = delete;
   ~UnnestPlan() override = default;
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kUnnest;
+  }
   Executor EmitExecutor(TransactionContext& ctx) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override {
     return (child_ && child_->ContainsParameterSlots()) ||
@@ -52,16 +55,18 @@ class UnnestPlan final : public PlanBase {
   }
   [[nodiscard]] size_t EmitRowCount() const override {
     const size_t child_rows = child_ ? child_->EmitRowCount() : 1;
-    // Saturate exactly like the constructor's stats_ estimate, so cost and
-    // spill decisions never see a wrapped-around row count.
     return child_rows > std::numeric_limits<size_t>::max() / 10
                ? std::numeric_limits<size_t>::max()
                : child_rows * 10;
   }
   [[nodiscard]] const Plan& Child() const { return child_; }
+  [[nodiscard]] const Expression& UnnestExpr() const noexcept {
+    return unnest_expr_;
+  }
   [[nodiscard]] const std::string& Alias() const { return alias_; }
-  // The unnest-produced columns of schema_ (without any prepended child
-  // relation columns); what the UnnestExecutor must emit per row.
+  [[nodiscard]] const std::string& OffsetAlias() const noexcept {
+    return offset_alias_;
+  }
   [[nodiscard]] const Schema& UnnestSection() const { return unnest_section_; }
 
   void Dump(std::ostream& output, int indent) const override;

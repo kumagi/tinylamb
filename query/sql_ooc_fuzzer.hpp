@@ -11,13 +11,13 @@
 #include <string_view>
 #include <vector>
 
-#include "query/fuzz_flaky_marker.hpp"
+#include "query/flaky_marker_fuzzer_util.hpp"
 
 namespace tinylamb {
 
 // Verify marker for a finding whose serialized trace replays clean. It must
 // embed the dedicated sentinel recognized by EmitFuzzFinding
-// (kFlakyVerifyMarker in fuzz_flaky_marker.hpp), otherwise a non-reproducing
+// (kFlakyVerifyMarker in flaky_marker_fuzzer_util.hpp), otherwise a non-reproducing
 // failure is persisted as a permanently green regression and aborts the fuzzer
 // worker.
 inline constexpr std::string_view kOocNonReproducingVerify =

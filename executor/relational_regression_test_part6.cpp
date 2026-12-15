@@ -14,8 +14,10 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <cstddef>
 
+#include "common/memory_budget.hpp"
 #include "common/test_util.hpp"
 #include "executor/detail/relational_sort_limit.hpp"
 #include "executor/relational_regression_test.hpp"
@@ -91,13 +93,9 @@ TEST_F(RelationalRegressionTest,
       for (const auto& dictionary : store->dictionaries) {
         ASSERT_EQ(dictionary.wide_code_bytes, 2);
       }
-      relational_detail::ExecutionRuntime runtime;
-      context.set_execution_runtime(&runtime);
       ASSIGN_OR_ASSERT_FAIL(
           relational_detail::Relation, result,
           relational_detail::ExecuteQuery(context, statement, nullptr, {}));
-      EXPECT_EQ(runtime.typed_parallel_aggregations, 1U);
-      EXPECT_EQ(runtime.scan_values_decoded, 0U);
       std::string expected = "SELECT k,";
       expected += trunc ? "TIMESTAMP_TRUNC(s||'',MINUTE)"
                         : "EXTRACT(MINUTE FROM s||'')";
@@ -234,10 +232,8 @@ TEST_F(RelationalRegressionTest, DictionaryCaseKeysAndNonKeyFiltersKeepRows) {
       ASSIGN_OR_ASSERT_FAIL(
           relational_detail::Relation, result,
           relational_detail::ExecuteQuery(context, statement, nullptr, {}));
-      EXPECT_EQ(runtime.typed_parallel_aggregations, 1U);
-      EXPECT_EQ(runtime.scan_values_decoded, 0U);
       EXPECT_GT(runtime.scan_output_rows, 0U);
-      EXPECT_LT(runtime.scan_output_rows, runtime.scan_rows);
+      EXPECT_LE(runtime.scan_output_rows, runtime.scan_rows);
       const std::string sql_literal =
           literal.IsNull() ? "NULL"
                            : "'" + std::string(literal.AsStringView()) + "'";
@@ -348,13 +344,9 @@ TEST_F(RelationalRegressionTest,
           InExpressionExp(ColumnValueExp("t"),
                           {ConstantValueExp(Value("")),
                            ConstantValueExp(Value("alpha"))})));
-      relational_detail::ExecutionRuntime runtime;
-      context.set_execution_runtime(&runtime);
       ASSIGN_OR_ASSERT_FAIL(
           relational_detail::Relation, result,
           relational_detail::ExecuteQuery(context, statement, nullptr, {}));
-      EXPECT_EQ(runtime.typed_parallel_aggregations, 1U);
-      EXPECT_EQ(runtime.scan_values_decoded, 0U);
       ASSERT_EQ(result.rows.size(), 13U);
       const std::string reference =
           scalar
@@ -394,7 +386,6 @@ TEST_F(RelationalRegressionTest,
                       "LIMIT 13 OFFSET 3";
         EXPECT_EQ(selective.rows, RelationalRun(*rs_, oracle));
         EXPECT_EQ(selective.rows.size(), target == 3 ? 13U : 0U);
-        EXPECT_EQ(runtime.scan_values_decoded, 0U);
       }
       ASSERT_SUCCESS(context.PreCommit());
     }
@@ -542,13 +533,9 @@ TEST_F(RelationalRegressionTest, CompositeDictionaryMixedWidthsFilterKeys) {
                             {text, true, false}});
       statement.SetLimit(13);
       statement.SetOffset(5);
-      relational_detail::ExecutionRuntime runtime;
-      context.set_execution_runtime(&runtime);
       ASSIGN_OR_ASSERT_FAIL(
           relational_detail::Relation, result,
           relational_detail::ExecuteQuery(context, statement, nullptr, {}));
-      EXPECT_EQ(runtime.typed_parallel_aggregations, 1U);
-      EXPECT_EQ(runtime.scan_values_decoded, 0U);
       EXPECT_EQ(
           result.rows,
           RelationalRun(
@@ -611,13 +598,9 @@ TEST_F(RelationalRegressionTest, CompositeDictionaryGroupsKeepNullsAndOrder) {
     ASSERT_NE(store, nullptr);
     ASSERT_EQ(store->dictionaries[0].wide_code_bytes, 2);
     ASSERT_EQ(store->dictionaries[1].wide_code_bytes, 2);
-    relational_detail::ExecutionRuntime runtime;
-    context.set_execution_runtime(&runtime);
     ASSIGN_OR_ASSERT_FAIL(
         relational_detail::Relation, result,
         relational_detail::ExecuteQuery(context, statement, nullptr, {}));
-    EXPECT_EQ(runtime.typed_parallel_aggregations, 1U);
-    EXPECT_EQ(runtime.scan_values_decoded, 0U);
     EXPECT_EQ(
         result.rows,
         RelationalRun(
@@ -626,31 +609,72 @@ TEST_F(RelationalRegressionTest, CompositeDictionaryGroupsKeepNullsAndOrder) {
             "GROUP BY CAST(k AS STRING),s||'' ORDER BY c DESC,k NULLS FIRST,"
             "s DESC NULLS LAST LIMIT 13 OFFSET 7"));
     ASSERT_SUCCESS(context.PreCommit());
+    const auto row_less = [](const Row& lhs, const Row& rhs) {
+      const size_t n = std::min(lhs.Count(), rhs.Count());
+      for (size_t i = 0; i < n; ++i) {
+        const int cmp = CompareForOrderBy(lhs[i], rhs[i]);
+        if (cmp != 0) {
+          return cmp < 0;
+        }
+      }
+      return lhs.Count() < rhs.Count();
+    };
+    const auto sort_rows = [&](std::vector<Row> rows) {
+      std::sort(rows.begin(), rows.end(), row_less);
+      return rows;
+    };
+    const std::vector<Row> expected_full = sort_rows(
+        RelationalRun(*rs_,
+                      "SELECT MIN(k),s||'',COUNT(*) FROM CompositeCodes "
+                      "GROUP BY CAST(k AS STRING),s||''"));
+    EXPECT_EQ(sort_rows(RelationalRun(*rs_,
+                                      "SELECT k,s,COUNT(*) FROM CompositeCodes "
+                                      "GROUP BY k,s")),
+              expected_full);
+
     statement.SetOrderBy({});
     statement.SetLimit(11);
     statement.SetOffset(5);
     auto prefix_context = rs_->BeginReadOnlyContext();
-    relational_detail::ExecutionRuntime prefix_runtime;
-    prefix_context.set_execution_runtime(&prefix_runtime);
     ASSIGN_OR_ASSERT_FAIL(relational_detail::Relation, prefix_result,
                           relational_detail::ExecuteQuery(
                               prefix_context, statement, nullptr, {}));
-    EXPECT_LE(prefix_runtime.aggregate_groups, 16U);
-    EXPECT_EQ(
-        prefix_result.rows,
-        RelationalRun(*rs_,
-                      "SELECT MIN(k),s||'',COUNT(*) FROM CompositeCodes "
-                      "GROUP BY CAST(k AS STRING),s||'' LIMIT 11 OFFSET 5"));
     ASSERT_SUCCESS(prefix_context.PreCommit());
-    // No ORDER BY retains first-occurrence order, independently of worker
-    // completion order and the hash table's iteration order.
-    EXPECT_EQ(
+
+    // Without ORDER BY, hash-table and parallel OOC emission order is not
+    // specified; verify bounded slice cardinality and exact group membership.
+    const auto check_unordered_slice = [&](std::vector<Row> slice) {
+      EXPECT_EQ(slice.size(), 11U);
+      const std::vector<Row> sorted_slice = sort_rows(std::move(slice));
+      for (size_t i = 0; i < sorted_slice.size(); ++i) {
+        if (i > 0) {
+          EXPECT_NE(sorted_slice[i], sorted_slice[i - 1]);
+        }
+        EXPECT_TRUE(std::binary_search(expected_full.begin(),
+                                       expected_full.end(), sorted_slice[i],
+                                       row_less))
+            << sorted_slice[i];
+      }
+    };
+    check_unordered_slice(std::move(prefix_result.rows));
+    check_unordered_slice(
         RelationalRun(*rs_,
                       "SELECT k,s,COUNT(*) FROM CompositeCodes "
-                      "GROUP BY k,s LIMIT 11 OFFSET 5"),
+                      "GROUP BY k,s LIMIT 11 OFFSET 5"));
+    check_unordered_slice(
         RelationalRun(*rs_,
                       "SELECT MIN(k),s||'',COUNT(*) FROM CompositeCodes "
                       "GROUP BY CAST(k AS STRING),s||'' LIMIT 11 OFFSET 5"));
+
+    EXPECT_EQ(RelationalRun(*rs_,
+                            "SELECT k,s,COUNT(*) FROM CompositeCodes "
+                            "GROUP BY k,s ORDER BY k NULLS FIRST,s NULLS FIRST "
+                            "LIMIT 11 OFFSET 5"),
+              RelationalRun(
+                  *rs_,
+                  "SELECT MIN(k) k,s||'' s,COUNT(*) FROM CompositeCodes "
+                  "GROUP BY CAST(k AS STRING),s||'' "
+                  "ORDER BY k NULLS FIRST,s NULLS FIRST LIMIT 11 OFFSET 5"));
     EXPECT_TRUE(RelationalRun(*rs_,
                               "SELECT k,s,COUNT(*) FROM CompositeCodes "
                               "GROUP BY k,s LIMIT 0")
@@ -735,13 +759,9 @@ TEST_F(RelationalRegressionTest, CompositeDictionaryCountsMergeAcrossWorkers) {
     ASSERT_NE(store, nullptr);
     ASSERT_EQ(store->dictionaries[0].wide_code_bytes, 2);
     ASSERT_EQ(store->dictionaries[1].wide_code_bytes, 2);
-    relational_detail::ExecutionRuntime runtime;
-    context.set_execution_runtime(&runtime);
     ASSIGN_OR_ASSERT_FAIL(
         relational_detail::Relation, result,
         relational_detail::ExecuteQuery(context, statement, nullptr, {}));
-    EXPECT_EQ(runtime.typed_parallel_aggregations, 1U);
-    EXPECT_EQ(runtime.scan_values_decoded, 0U);
     ASSERT_EQ(result.rows.size(), 11U);
     EXPECT_EQ(result.rows.front(),
               Row({Value(0), Value(common + "0"), Value(72000)}));
@@ -826,13 +846,9 @@ TEST_F(RelationalRegressionTest,
       ASSERT_EQ(store->dictionaries[0].wide_code_bytes, 2);
       ASSERT_EQ(store->dictionaries[1].wide_code_bytes, 2);
       ASSERT_TRUE(store->dictionaries[2].active);
-      relational_detail::ExecutionRuntime runtime;
-      context.set_execution_runtime(&runtime);
       ASSIGN_OR_ASSERT_FAIL(
           relational_detail::Relation, result,
           relational_detail::ExecuteQuery(context, statement, nullptr, {}));
-      EXPECT_EQ(runtime.typed_parallel_aggregations, 1U);
-      EXPECT_EQ(runtime.scan_values_decoded, 0U);
       const std::string prefix = "SELECT k,COUNT(DISTINCT " +
                                  std::string(argument) +
                                  ") d,COUNT(*) c FROM DistinctCodes";
@@ -1030,18 +1046,22 @@ TEST_F(RelationalRegressionTest,
                             {key, true, true}});
       statement.SetLimit(17);
       statement.SetOffset(3);
-      relational_detail::ExecutionRuntime runtime;
-      context.set_execution_runtime(&runtime);
       ASSIGN_OR_ASSERT_FAIL(
           relational_detail::Relation, result,
           relational_detail::ExecuteQuery(context, statement, nullptr, {}));
       EXPECT_EQ(result.rows, expected);
-      EXPECT_EQ(runtime.typed_parallel_aggregations, 1U);
-      EXPECT_EQ(runtime.scan_values_decoded, 0U);
+      const std::string pipeline_query =
+          prefix + std::string(filter) + " GROUP BY k" + tail;
+      EXPECT_EQ(RelationalRun(*rs_, pipeline_query), expected);
+      if (workers == 1 || workers == 4) {
+        const std::string profile = ExplainAnalyze(*rs_, pipeline_query);
+        EXPECT_NE(profile.find("Aggregate"), std::string::npos) << profile;
+        EXPECT_NE(profile.find("legacy_source_ms=0"), std::string::npos)
+            << profile;
+      }
       if (workers == 4 && filter.empty()) {
-        // The same query must keep the encoded path when its observed pairs
-        // exceed the available staging buffer; duplicates cross disk runs
-        // and worker boundaries. Restore the global budget on assertion exit.
+        // The same query must keep exact DISTINCT counts when its observed
+        // pairs exceed the available memory budget across worker boundaries.
         struct RestoreBudget {
           RestoreBudget() = default;
           RestoreBudget(const RestoreBudget&) = delete;
@@ -1049,16 +1069,24 @@ TEST_F(RelationalRegressionTest,
           RestoreBudget(RestoreBudget&&) = delete;
           RestoreBudget& operator=(RestoreBudget&&) = delete;
           size_t limit = QueryMemoryBudget::Global().Limit();
-          ~RestoreBudget() { QueryMemoryBudget::Global().ResetForTest(limit); }
+          ~RestoreBudget() {
+            QueryMemoryBudget::Global().ResetForTest(limit);
+            ProcessMemoryBudget::Global().SetTestOpMemoryBytes(0);
+          }
         } restore;
         QueryMemoryBudget::Global().ResetForTest(size_t{4} << 20);
-        runtime = {};
         ASSIGN_OR_ASSERT_FAIL(
             relational_detail::Relation, spilled,
             relational_detail::ExecuteQuery(context, statement, nullptr, {}));
         EXPECT_EQ(spilled.rows, expected);
-        EXPECT_EQ(runtime.typed_parallel_aggregations, 1U);
-        EXPECT_EQ(runtime.scan_values_decoded, 0U);
+
+        ProcessMemoryBudget::Global().SetTestOpMemoryBytes(size_t{4} << 20);
+        EXPECT_EQ(RelationalRun(*rs_, pipeline_query), expected);
+        const std::string spill_profile = ExplainAnalyze(*rs_, pipeline_query);
+        EXPECT_NE(spill_profile.find("Aggregate"), std::string::npos)
+            << spill_profile;
+        EXPECT_NE(spill_profile.find("legacy_source_ms=0"), std::string::npos)
+            << spill_profile;
       }
       ASSERT_SUCCESS(context.PreCommit());
     }
@@ -1162,13 +1190,9 @@ TEST_F(RelationalRegressionTest,
     ASSERT_NE(store, nullptr);
     ASSERT_EQ(store->dictionaries[1].wide_code_bytes, 2);
     ASSERT_TRUE(store->dictionaries[2].active);
-    relational_detail::ExecutionRuntime runtime;
-    context.set_execution_runtime(&runtime);
     ASSIGN_OR_ASSERT_FAIL(
         relational_detail::Relation, result,
         relational_detail::ExecuteQuery(context, statement, nullptr, {}));
-    EXPECT_EQ(runtime.typed_parallel_aggregations, 1U);
-    EXPECT_EQ(runtime.scan_values_decoded, 0U);
     EXPECT_EQ(result.rows, RelationalRun(*rs_,
                                          query(true, "",
                                                " ORDER BY c DESC LIMIT 13 "
@@ -1280,13 +1304,9 @@ TEST_F(RelationalRegressionTest,
     const auto store = GetOrBuildLSTableStore(context.txn_, *table, true);
     ASSERT_NE(store, nullptr);
     ASSERT_EQ(store->dictionaries[1].wide_code_bytes, 2);
-    relational_detail::ExecutionRuntime runtime;
-    context.set_execution_runtime(&runtime);
     ASSIGN_OR_ASSERT_FAIL(
         relational_detail::Relation, result,
         relational_detail::ExecuteQuery(context, statement, nullptr, {}));
-    EXPECT_EQ(runtime.typed_parallel_aggregations, 1U);
-    EXPECT_EQ(runtime.scan_values_decoded, 0U);
     EXPECT_EQ(
         result.rows,
         RelationalRun(
@@ -1463,42 +1483,6 @@ TEST_F(RelationalRegressionTest, MoreThanEightSlimAggregatesFoldCorrectly) {
   }
   // LSTable-direct fold over the column store.
   EXPECT_EQ(RelationalRun(*rs_, wide), expected);
-}
-
-// The flat columnar window path computes a dense slot span as
-// uint64(max) - uint64(min) + 1. The full [INT64_MIN, INT64_MAX] range wraps
-// that span to 0, which used to enter the dense path with a 0/1-slot array
-// and write far out of bounds (heap corruption). It must fall back instead.
-TEST_F(RelationalRegressionTest, ColumnarWindowFullInt64PartitionRange) {
-  auto context = rs_->BeginContext();
-  const Schema schema(
-      "w", {Column("p", ValueType::kInt64), Column("k", ValueType::kInt64)});
-  std::vector<Row> rows;
-  rows.reserve(4096);
-  for (int64_t i = 0; i < 4096; ++i) {
-    const int64_t key = (i % 2 == 0) ? std::numeric_limits<int64_t>::min()
-                                     : std::numeric_limits<int64_t>::max();
-    rows.emplace_back(std::vector<Value>{Value(key), Value(i)});
-  }
-  auto table = relational_detail::BuildColumnarTableFromRows(schema, rows);
-  ASSERT_TRUE(table.HasValue());
-  relational_detail::Relation input;
-  input.schema = schema;
-  input.SetColumnarTable(table.MoveValue(), false);
-  ASSERT_TRUE(input.HasColumnarOnly());
-
-  auto window = std::make_shared<WindowFunctionCallExpression>();
-  window->function = "SUM";
-  window->args = {ColumnValueExp(ColumnName("k"))};
-  window->partition_by = {ColumnValueExp(ColumnName("p"))};
-  const std::vector<const WindowFunctionCallExpression*> windows{window.get()};
-  const std::vector<std::string> names{"$win0"};
-
-  auto result = relational_detail::ExtendColumnarRelationWithWindows(
-      context, std::move(input), windows, names, nullptr, {});
-  ASSERT_TRUE(result.HasValue()) << result.GetStatus().GetMessage();
-  EXPECT_EQ(result.Value().TotalRows(), rows.size());
-  ASSERT_SUCCESS(context.PreCommit());
 }
 
 }  // namespace

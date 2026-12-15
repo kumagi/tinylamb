@@ -3,15 +3,14 @@
 #define TINYLAMB_WINDOW_EVAL_HPP
 
 #include <cstddef>
-#include <optional>
+#include <memory>
 #include <span>
-#include <string>
 #include <vector>
 
 #include "executor/detail/relation.hpp"
 #include "executor/detail/subquery_runtime.hpp"
+#include "expression/statement.hpp"
 #include "expression/window_function_expression.hpp"
-#include "query/statement.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -25,6 +24,11 @@ bool HasWindowFunctions(const SelectStatement& statement);
 // Validates window function semantics (frame bound ordering, ORDER BY
 // requirement for ranking/navigation functions, constant NTILE bucket count).
 Status ValidateWindowFunctionCall(const WindowFunctionCallExpression& window);
+
+// Returns the shared PARTITION BY list when every call in `calls` agrees on
+// the exact sequence of partition expressions, or nullptr otherwise.
+const std::vector<Expression>* FindSharedPartitionKey(
+    std::span<const WindowFunctionCallExpression* const> calls);
 
 // Hash of a PARTITION BY key tuple, consistent with the partition equality in
 // the safe direction: equal tuples hash equally. All VARCHAR components are
@@ -49,9 +53,6 @@ struct WindowedInput {
 // `$winN` columns appended to the input rows, and rewrites the statement so
 // those calls become plain column references.  Must run after WHERE filtering
 // and before projection (SQL: WHERE -> window -> QUALIFY -> ORDER BY).
-// `allow_window_halo` enables bounded input trimming for compatible TopN and
-// ROWS-window shapes; pass true only when WHERE has already been applied to
-// the input. The default false keeps the complete input.
 StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
                                      const SelectStatement& statement,
                                      Relation&& input, const Scope* outer,
@@ -86,18 +87,6 @@ Status ComputeWindowColumns(
     std::vector<Row>& rows, const Schema& schema, const Scope* outer,
     const CteMap& ctes, std::vector<std::vector<Value>>* outputs,
     bool enable_coeval = true);
-
-// Evaluates `win_nodes` directly over a `HasColumnarOnly()` relation without
-// full row materialization, emitting a `HasColumnarOnly()` relation (or empty
-// Relation when input has 0 rows) whose columns are `keep_base_slots` (or all
-// base columns when `keep_base_slots` is `std::nullopt`) followed by `$win`
-// columns named `win_names`.
-StatusOr<Relation> ExtendColumnarRelationWithWindows(
-    TransactionContext& context, Relation&& input,
-    std::span<const WindowFunctionCallExpression* const> win_nodes,
-    std::span<const std::string> win_names, const Scope* outer,
-    const CteMap& ctes,
-    std::optional<std::span<const size_t>> keep_base_slots = std::nullopt);
 
 }  // namespace tinylamb::relational_detail
 

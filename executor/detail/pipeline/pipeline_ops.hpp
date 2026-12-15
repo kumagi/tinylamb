@@ -2,6 +2,7 @@
 #ifndef TINYLAMB_EXECUTOR_DETAIL_PIPELINE_PIPELINE_OPS_HPP
 #define TINYLAMB_EXECUTOR_DETAIL_PIPELINE_PIPELINE_OPS_HPP
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -9,15 +10,20 @@
 #include <string>
 #include <vector>
 
+#include "common/runtime_filter.hpp"
 #include "executor/detail/ooc/spillable_store.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
-#include "executor/distinct.hpp"
+#include "executor/detail/scan_filter.hpp"
 #include "executor/projection.hpp"
 #include "executor/selection.hpp"
 #include "expression/bytecode.hpp"
 #include "expression/expression.hpp"
 #include "expression/jit.hpp"
 #include "expression/named_expression.hpp"
+#include "table/full_scan_iterator.hpp"
+#include "table/iterator.hpp"
+#include "table/lstable_bridge.hpp"
+#include "table/table.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 
@@ -25,10 +31,8 @@ namespace tinylamb {
 
 class EmptyPipelineSource final : public PipelineSource {
  public:
-  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows) override {
-    (void)ctx;
-    (void)max_rows;
+  StatusOr<bool> NextBatch(PipelineContext* /*ctx*/, DataChunk* out,
+                           size_t /*max_rows*/) override {
     out->Reset();
     return false;
   }
@@ -37,19 +41,50 @@ class EmptyPipelineSource final : public PipelineSource {
 
 class ChunkVectorSource final : public PipelineSource {
  public:
-  explicit ChunkVectorSource(std::vector<DataChunk> chunks,
-                             std::string label = "ChunkVector")
-      : chunks_(std::move(chunks)), label_(std::move(label)) {}
+  explicit ChunkVectorSource(
+      std::vector<DataChunk> chunks, std::string label = "ChunkVector",
+      std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard = std::nullopt,
+      std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache =
+          std::nullopt);
 
   StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
                            size_t max_rows) override;
+  [[nodiscard]] bool SupportsParallelPull() const noexcept override {
+    return true;
+  }
+  Status OpenParallel(PipelineContext* ctx, size_t worker_count) override;
+  StatusOr<bool> NextBatchParallel(PipelineContext* ctx, size_t worker_id,
+                                   DataChunk* out, size_t max_rows) override;
+  [[nodiscard]] std::optional<uint64_t> EstimatedRowCount()
+      const noexcept override {
+    return total_rows_;
+  }
+  [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
+      PipelineContext* /*ctx*/) override {
+    return total_rows_ == 0 ? size_t{1} : std::max<size_t>(1, chunks_.size());
+  }
   [[nodiscard]] std::string Describe() const override { return label_; }
 
  private:
+  struct alignas(64) WorkerCursor {
+    size_t next_chunk{0};
+    size_t chunk_idx{std::numeric_limits<size_t>::max()};
+    size_t row_in_chunk{0};
+    bool finished{false};
+  };
+
+  void ReleaseResources();
+
   std::vector<DataChunk> chunks_;
+  uint64_t total_rows_{0};
   size_t idx_{0};
   size_t row_in_chunk_{0};
+  size_t parallel_worker_count_{1};
+  std::atomic<size_t> finished_workers_{0};
+  std::vector<WorkerCursor> worker_cursors_;
   std::string label_;
+  std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard_;
+  std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
 };
 
 class RowVectorSource final : public PipelineSource {
@@ -66,14 +101,218 @@ class RowVectorSource final : public PipelineSource {
 
   StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
                            size_t max_rows) override;
+  [[nodiscard]] bool SupportsParallelPull() const noexcept override {
+    return true;
+  }
+  Status OpenParallel(PipelineContext* ctx, size_t worker_count) override;
+  StatusOr<bool> NextBatchParallel(PipelineContext* ctx, size_t worker_id,
+                                   DataChunk* out, size_t max_rows) override;
+  [[nodiscard]] std::optional<uint64_t> EstimatedRowCount()
+      const noexcept override {
+    return static_cast<uint64_t>(rows_.size());
+  }
   [[nodiscard]] std::string Describe() const override { return label_; }
 
  private:
+  struct alignas(64) WorkerCursor {
+    size_t next_row{0};
+    size_t end_row{0};
+    bool finished{false};
+  };
+
+  void ReleaseResources();
+
   std::vector<Row> rows_;
   size_t idx_{0};
+  size_t parallel_worker_count_{1};
+  std::atomic<size_t> finished_workers_{0};
+  std::vector<WorkerCursor> worker_cursors_;
   std::string label_;
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard_;
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
+};
+
+// Lock-free morsel-driven parallel table scan source (`PIPE-02`).
+class ParallelTableScanSource final : public PipelineSource {
+ public:
+  ParallelTableScanSource(
+      const Table* table, Schema output_schema,
+      std::optional<std::vector<slot_t>> projection = std::nullopt,
+      std::vector<IntegerPeekCompare> peek_compares = {},
+      size_t pages_per_morsel = 8, bool explain_as_parallel = true,
+      std::optional<uint64_t> estimated_rows = std::nullopt,
+      std::string label = "FullScan");
+  ParallelTableScanSource(const ParallelTableScanSource&) = delete;
+  ParallelTableScanSource& operator=(const ParallelTableScanSource&) = delete;
+  ParallelTableScanSource(ParallelTableScanSource&&) = delete;
+  ParallelTableScanSource& operator=(ParallelTableScanSource&&) = delete;
+  ~ParallelTableScanSource() override = default;
+
+  [[nodiscard]] bool SupportsParallelPull() const noexcept override {
+    return true;
+  }
+  Status Open(PipelineContext* ctx) override;
+  Status OpenParallel(PipelineContext* ctx, size_t worker_count) override;
+  [[nodiscard]] bool CanReset() const noexcept override { return true; }
+  Status Reset(PipelineContext* ctx) override;
+  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
+                           size_t max_rows) override;
+  StatusOr<bool> NextBatchParallel(PipelineContext* ctx, size_t worker_id,
+                                   DataChunk* out, size_t max_rows) override;
+
+  bool AttachRuntimeFilter(
+      const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
+      ValueType type) override;
+  bool AttachCompositeRuntimeFilter(
+      const std::shared_ptr<const RuntimeFilterGroup>& group,
+      const std::vector<slot_t>& columns, const std::vector<ValueType>& types,
+      const std::vector<bool>& case_insensitive) override;
+  [[nodiscard]] std::optional<uint64_t> TryExactUnfilteredRowCount(
+      PipelineContext* ctx) const override;
+  [[nodiscard]] std::optional<uint64_t> EstimatedRowCount()
+      const noexcept override {
+    return estimated_rows_;
+  }
+  [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
+      PipelineContext* ctx) override;
+  [[nodiscard]] std::string Describe() const override { return label_; }
+  void DumpExplain(std::ostream& out, int indent) const override;
+  void Explain(std::ostream& out, int indent) const override;
+
+  // Attaches a compiled worker-safe row filter (same contract as
+  // ParallelScan::SetRowFilter). Must be called before Open/OpenParallel.
+  void SetRowFilter(std::vector<Expression> conjuncts,
+                    relational_detail::CompiledScanFilter filter,
+                    relational_detail::WorkerScanFilterPrograms programs);
+  void ClearRowFilter() noexcept;
+  [[nodiscard]] bool HasRowFilter() const noexcept {
+    return row_filter_ != nullptr;
+  }
+  [[nodiscard]] const std::vector<Expression>& RowFilterConjuncts()
+      const noexcept {
+    return row_filter_conjuncts_;
+  }
+  [[nodiscard]] bool ExplainAsParallel() const noexcept {
+    return explain_as_parallel_;
+  }
+  void SetCapturePositions(bool capture) noexcept {
+    capture_positions_ = capture;
+  }
+
+ private:
+  struct IntRuntimeFilterEntry {
+    std::shared_ptr<const RuntimeFilterGroup> group;
+    slot_t table_col{0};
+    slot_t output_col{0};
+    ValueType type{ValueType::kNull};
+  };
+  struct alignas(64) WorkerState {
+    size_t next_morsel{0};
+    size_t lstable_block_idx{0};
+    size_t lstable_block_next{0};
+    size_t lstable_block_end{0};
+    uint32_t lstable_row_cursor{0};
+    bool has_lstable_block{false};
+    bool lstable_started{false};
+    bool lstable_mvcc_fallback{false};
+    std::optional<Iterator> iter;
+    TypedCellBatch typed_batch;
+    DataChunk typed_chunk;
+    std::vector<uint32_t> filter_sel;
+    std::string tuple_buf;
+    bool eof{false};
+  };
+
+  [[nodiscard]] size_t OutputColumnCount() const noexcept {
+    return projection_.has_value() ? projection_->size()
+                                   : table_->GetSchema().ColumnCount();
+  }
+  [[nodiscard]] slot_t TableColumnSlot(size_t output_col) const noexcept {
+    return projection_.has_value() ? (*projection_)[output_col]
+                                   : static_cast<slot_t>(output_col);
+  }
+  [[nodiscard]] bool HasRuntimeFilters() const noexcept {
+    return !runtime_filters_.empty() || !varchar_runtime_filters_.empty() ||
+           !composite_runtime_filters_.empty();
+  }
+  [[nodiscard]] bool RejectedByIntegerMembership(
+      const Transaction& txn) const noexcept;
+  [[nodiscard]] Status PrepareMorsels(PipelineContext* ctx);
+  void PrepareLSTableStore(Transaction& txn);
+  [[nodiscard]] bool CanUseLSTableFastPath(
+      const Transaction& txn) const noexcept;
+  [[nodiscard]] Status FilterChunkRows(const DataChunk& chunk,
+                                       WorkerState* w) const;
+  [[nodiscard]] Status AppendLSTableBlockSlice(const LSTablePageBlock& block,
+                                               uint32_t r0, size_t take,
+                                               DataChunk* dst) const;
+  [[nodiscard]] Status AppendLSTableBlockGather(
+      const LSTablePageBlock& block, uint32_t r0,
+      const std::vector<uint32_t>& rel_sel, DataChunk* dst) const;
+  template <bool IsGather>
+  [[nodiscard]] Status AppendLSTableBlockRows(const LSTablePageBlock& block,
+                                              uint32_t r0, size_t count,
+                                              const uint32_t* rel_sel,
+                                              DataChunk* dst) const;
+  [[nodiscard]] bool TryFilterLSTableBlockSimple(
+      const LSTablePageBlock& block, uint32_t r0, size_t take,
+      std::vector<uint32_t>* out_sel) const;
+  [[nodiscard]] std::optional<size_t> NextLSTableBlockForWorker(
+      WorkerState* w, size_t total_blocks) const noexcept;
+  [[nodiscard]] bool AdvanceToNextLSTableBlock(WorkerState* w,
+                                               size_t total_blocks) const;
+  [[nodiscard]] bool ResolveFilterSlot(slot_t out_col,
+                                       slot_t* tcol) const noexcept;
+  void AttachFiltersToIterator(Iterator* iter) const;
+  [[nodiscard]] Status EmitFilteredTypedChunk(WorkerState* w, DataChunk* out,
+                                              bool* full_swap) const;
+  [[nodiscard]] Status OpenNextMorselIter(Transaction& txn, WorkerState* w);
+  [[nodiscard]] StatusOr<bool> NextBatchLSTableFast(PipelineContext* ctx,
+                                                    size_t worker_id,
+                                                    DataChunk* out,
+                                                    size_t max_rows);
+  [[nodiscard]] StatusOr<bool> NextBatchWorker(PipelineContext* ctx,
+                                               size_t worker_id, DataChunk* out,
+                                               size_t max_rows);
+  [[nodiscard]] Status FillTypedBatch(Iterator* iter, TypedCellBatch* batch,
+                                      DataChunk* out, size_t max_rows) const;
+
+  const Table* table_{nullptr};
+  Schema output_schema_;
+  std::optional<std::vector<slot_t>> projection_;
+  std::vector<IntegerPeekCompare> peek_compares_;
+  size_t base_peek_compare_count_{0};
+  size_t pages_per_morsel_{8};
+  bool explain_as_parallel_{true};
+  bool typed_decode_ok_{false};
+  bool capture_positions_{true};
+  std::optional<uint64_t> estimated_rows_;
+  std::string label_;
+
+  std::vector<IntRuntimeFilterEntry> runtime_filters_;
+  std::vector<VarcharRuntimeFilterEntry> varchar_runtime_filters_;
+  std::vector<CompositeRuntimeFilterEntry> composite_runtime_filters_;
+
+  std::vector<Expression> row_filter_conjuncts_;
+  std::optional<BytecodeProgram> row_filter_bytecode_;
+  std::unique_ptr<relational_detail::CompiledScanFilter> row_filter_;
+  std::unique_ptr<relational_detail::WorkerScanFilterPrograms>
+      row_filter_programs_;
+
+  std::optional<TableLease> table_lease_;
+  std::shared_ptr<const LSTableStore> lstable_store_;
+  std::vector<Table::ScanMorsel> morsels_;
+  Status morsel_status_{Status::kSuccess};
+  bool morsels_built_{false};
+  bool rejected_by_membership_{false};
+  bool use_full_scan_tlcs_{false};
+  bool lstable_fast_path_{false};
+  std::atomic<size_t> next_lstable_block_{0};
+  uint64_t lstable_fast_generation_{0};
+  page_id_t lstable_fast_first_pid_{0};
+  bool opened_{false};
+  size_t active_workers_{1};
+  std::vector<WorkerState> workers_;
 };
 
 class SpillableStoreSource final : public PipelineSource {
@@ -82,28 +321,17 @@ class SpillableStoreSource final : public PipelineSource {
                                 std::string label = "SpillableStore")
       : store_(std::move(store)), label_(std::move(label)) {}
 
-  Status Open(PipelineContext* ctx) override {
-    (void)ctx;
-    active_chunk_.Reset();
-    active_row_ = 0;
-    // T3511: a null store used to report success while NextBatch() then
-    // treated it as "input exhausted" (false), so a mis-wired OOC source
-    // silently ended the branch with zero rows. Misconfiguration must fail
-    // loudly at the Status boundary.
-    if (store_ == nullptr) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "SpillableStoreSource opened without a spill store");
-    }
-    return store_->ResetCursor();
-  }
+  Status Open(PipelineContext* ctx) override;
   StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
                            size_t max_rows) override;
   [[nodiscard]] std::string Describe() const override { return label_; }
 
  private:
+  const DataChunk* active_view_{nullptr};
   std::unique_ptr<SpillableStore> store_;
   DataChunk active_chunk_;
   size_t active_row_{0};
+  bool eof_{false};
   std::string label_;
 };
 
@@ -115,6 +343,14 @@ class FilterOp final : public PipelineOperator {
 
   Status Process(PipelineContext* ctx, const DataChunk& input,
                  DataChunk* output, bool* exhausted) override;
+  Status ProcessPassThrough(PipelineContext* ctx, const DataChunk& input,
+                            DataChunk* output, bool* exhausted,
+                            bool* passed_through) override;
+  [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
+    return true;
+  }
+  Status ProcessInPlaceSelection(PipelineContext* ctx, DataChunk* chunk,
+                                 bool* exhausted, bool* handled) override;
   [[nodiscard]] std::string Describe() const override { return "Selection"; }
   [[nodiscard]] const Expression& Predicate() const noexcept {
     return predicate_;
@@ -123,16 +359,17 @@ class FilterOp final : public PipelineOperator {
     return input_schema_;
   }
   [[nodiscard]] bool IsPassThrough() const noexcept override {
-    return always_true_;
+    return compiled_ != nullptr && compiled_->always_true;
   }
   [[nodiscard]] bool IsRowPreserving() const noexcept override {
-    return always_true_;
+    return compiled_ != nullptr && compiled_->always_true;
   }
   [[nodiscard]] bool IsParallelSafe() const noexcept override { return true; }
-  [[nodiscard]] std::unique_ptr<PipelineOperator> CloneForWorker()
-      const override {
-    return std::make_unique<FilterOp>(predicate_, input_schema_);
+  [[nodiscard]] bool BlocksRuntimeFilterPushdown() const noexcept override {
+    return false;
   }
+  [[nodiscard]] std::unique_ptr<PipelineOperator> CloneForWorker()
+      const override;
   [[nodiscard]] size_t AllPassBatches() const noexcept {
     return all_pass_batches_;
   }
@@ -140,12 +377,39 @@ class FilterOp final : public PipelineOperator {
   void DumpExplain(std::ostream& out, int indent) const override;
 
  private:
+  struct SharedCompiledFilter {
+    bool always_true{false};
+    bool always_false{false};
+    std::optional<BytecodeProgram> bytecode;
+    std::vector<uint16_t> referenced_cols;
+  };
+
+  enum class QuickEval { kFallback, kBytecode, kEmpty, kAllPass };
+
+  FilterOp(Expression predicate, Schema input_schema,
+           std::shared_ptr<const SharedCompiledFilter> compiled);
+  Selection* EnsureSelection();
+  QuickEval ClassifyBatch(size_t n, size_t col_count);
+  bool EvalBytecodeUnselected(const DataChunk& input, bool* empty,
+                              bool* all_pass);
+  bool BuildSelectedColumnViews(const DataChunk& chunk,
+                                std::span<const uint32_t> sel);
+  void CollectSinkSelection(const BytecodeColumnSink& sink,
+                            std::span<const uint32_t> sel, size_t n);
+  void CommitSelectionResult(DataChunk* chunk, bool* handled);
+
   Expression predicate_;
   Schema input_schema_;
+  std::shared_ptr<const SharedCompiledFilter> compiled_;
   std::unique_ptr<Selection> selection_;
-  bool always_true_{false};
-  bool always_false_{false};
-  std::optional<BytecodeProgram> bytecode_;
+  std::vector<BytecodeColumnView> sel_col_views_;
+  std::vector<std::vector<uint8_t>> sel_null_bufs_;
+  std::vector<std::vector<std::string_view>> sel_sv_bufs_;
+  std::vector<uint8_t> sel_sink_nulls_;
+  std::vector<int64_t> sel_sink_ints_;
+  std::vector<double> sel_sink_doubles_;
+  std::vector<std::string_view> sel_sink_strings_;
+  std::vector<Value> sel_sink_fallback_;
   std::vector<uint32_t> selection_vector_;
   size_t all_pass_batches_{0};
   size_t empty_batches_{0};
@@ -170,24 +434,34 @@ class ProjectOp final : public PipelineOperator {
   void DumpExplain(std::ostream& out, int indent) const override;
   [[nodiscard]] bool IsRowPreserving() const noexcept override { return true; }
   [[nodiscard]] bool IsParallelSafe() const noexcept override { return true; }
-  [[nodiscard]] std::unique_ptr<PipelineOperator> CloneForWorker()
-      const override {
-    return std::make_unique<ProjectOp>(expressions_, input_schema_);
+  [[nodiscard]] bool BlocksRuntimeFilterPushdown() const noexcept override {
+    return true;
   }
+  [[nodiscard]] std::unique_ptr<PipelineOperator> CloneForWorker()
+      const override;
 
  private:
+  struct SharedCompiledProject {
+    bool is_direct{false};
+    std::vector<size_t> direct_cols;
+    std::vector<std::optional<BytecodeProgram>> bytecodes;
+    bool all_bytecode_direct{false};
+    std::shared_ptr<const Projection> explain_projection;
+  };
+
+  ProjectOp(std::vector<NamedExpression> expressions, Schema input_schema,
+            std::shared_ptr<const SharedCompiledProject> compiled);
+  Projection* EnsureProjection();
+
   std::vector<NamedExpression> expressions_;
   Schema input_schema_;
+  std::shared_ptr<const SharedCompiledProject> compiled_;
+  std::vector<uint32_t> direct_selection_;
   std::unique_ptr<Projection> projection_;
 };
 
-// Fused Selection + Projection operator:
-// - Pure-column mode (`evaluate_expressions == false`): evaluates the predicate
-//   and gathers only `projected_cols` directly into `output`.
-// - Expression mode (`evaluate_expressions == true`): evaluates the predicate,
-//   gathers only the columns referenced by `expressions` (`projected_cols` /
-//   `narrow_schema`) for surviving rows, and evaluates `expressions` strictly
-//   on those surviving rows (preserving SQL error semantics for rejected rows).
+// Fused Selection + Projection operator (pure-column gather or narrow-row
+// eval).
 class FusedFilterProjectOp final : public PipelineOperator {
  public:
   FusedFilterProjectOp(Expression predicate,
@@ -223,19 +497,27 @@ class FusedFilterProjectOp final : public PipelineOperator {
     return evaluate_expressions_;
   }
   [[nodiscard]] bool HasStageJit() const noexcept {
-    return stage_jit_.has_value();
+    return stage_jit_ != nullptr;
   }
-  [[nodiscard]] uint64_t JitBatches() const noexcept { return jit_batches_; }
+  [[nodiscard]] const JitStageProgram* StageJitForTest() const noexcept {
+    return stage_jit_.get();
+  }
   void DumpExplain(std::ostream& out, int indent) const override;
   [[nodiscard]] bool IsParallelSafe() const noexcept override { return true; }
-  [[nodiscard]] std::unique_ptr<PipelineOperator> CloneForWorker()
-      const override {
-    return std::make_unique<FusedFilterProjectOp>(
-        predicate_, expressions_, projected_cols_, input_schema_,
-        narrow_schema_, output_schema_, evaluate_expressions_);
+  [[nodiscard]] bool BlocksRuntimeFilterPushdown() const noexcept override {
+    return true;
   }
+  [[nodiscard]] std::unique_ptr<PipelineOperator> CloneForWorker()
+      const override;
 
  private:
+  FusedFilterProjectOp(Expression predicate,
+                       std::vector<NamedExpression> expressions,
+                       std::vector<size_t> needed_cols, Schema input_schema,
+                       Schema narrow_schema, Schema output_schema,
+                       bool evaluate_expressions,
+                       std::shared_ptr<const JitStageProgram> shared_jit,
+                       Schema jit_output_schema);
   [[nodiscard]] bool TryProcessJit(const DataChunk& input, DataChunk* output);
 
   Expression predicate_;
@@ -247,19 +529,20 @@ class FusedFilterProjectOp final : public PipelineOperator {
   bool evaluate_expressions_{false};
   std::unique_ptr<Selection> selection_;
   std::unique_ptr<Projection> projection_;
-  std::optional<JitStageProgram> stage_jit_;
+  std::shared_ptr<const JitStageProgram> stage_jit_;
   Schema jit_output_schema_;
+  DataChunk narrow_scratch_;
+  std::vector<JitColumnInput> jit_col_inputs_;
+  std::vector<int64_t*> jit_out_val_ptrs_;
+  std::vector<uint8_t*> jit_out_null_ptrs_;
+  std::vector<uint32_t> jit_selected_indices_;
   std::vector<std::vector<uint8_t>> jit_in_nulls_;
   std::vector<std::vector<int64_t>> jit_out_values_;
   std::vector<std::vector<uint8_t>> jit_out_nulls_;
   std::vector<uint8_t> jit_any_nulls_;
-  uint64_t jit_batches_{0};
 };
 
 // Metadata-only pass-through preserving alias boundaries in EXPLAIN trees.
-// PipelineExecutor::ApplyOperators skips IsPassThrough() operators without
-// copying the DataChunk or disturbing scratch_chunk_ buffer reuse; Process()
-// retains the copy fallback for any direct caller.
 class RenameOp final : public PipelineOperator {
  public:
   RenameOp(std::string physical, std::string relation)
@@ -270,10 +553,23 @@ class RenameOp final : public PipelineOperator {
     *output = input;
     return Status::kSuccess;
   }
+  Status ProcessPassThrough(PipelineContext* /*ctx*/,
+                            const DataChunk& /*input*/, DataChunk* /*output*/,
+                            bool* /*exhausted*/,
+                            bool* passed_through) override {
+    *passed_through = true;
+    return Status::kSuccess;
+  }
   [[nodiscard]] std::string Describe() const override { return "Rename"; }
   [[nodiscard]] bool IsRowPreserving() const noexcept override { return true; }
   [[nodiscard]] bool IsPassThrough() const noexcept override { return true; }
+  [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
+    return true;
+  }
   [[nodiscard]] bool IsParallelSafe() const noexcept override { return true; }
+  [[nodiscard]] bool BlocksRuntimeFilterPushdown() const noexcept override {
+    return false;
+  }
   void DumpExplain(std::ostream& out, int indent) const override;
 
  private:
@@ -281,8 +577,8 @@ class RenameOp final : public PipelineOperator {
   std::string relation_;
 };
 
-// Stateful LIMIT + OFFSET operator that signals `*exhausted = true` as soon as
-// the limit is satisfied so scans short-circuit cleanly.
+// Stateless pass-through LIMIT + OFFSET tracker that signals `*exhausted =
+// true` as soon as the limit is satisfied so scans short-circuit cleanly.
 class LimitOp final : public PipelineOperator {
  public:
   LimitOp(size_t limit, size_t offset = 0, bool has_limit = true)
@@ -291,25 +587,26 @@ class LimitOp final : public PipelineOperator {
   Status Open(PipelineContext* ctx) override;
   Status Process(PipelineContext* ctx, const DataChunk& input,
                  DataChunk* output, bool* exhausted) override;
-  [[nodiscard]] std::string Describe() const override;
-  [[nodiscard]] std::optional<size_t> MaxInputDemand() const noexcept override {
-    if (!has_limit_) {
-      return std::nullopt;
-    }
-    const size_t rem_skip = offset_ > skipped_ ? offset_ - skipped_ : 0;
-    const size_t rem_emit = limit_ > emitted_ ? limit_ - emitted_ : 0;
-    if (rem_emit == 0) {
-      return size_t{0};
-    }
-    if (rem_skip > std::numeric_limits<size_t>::max() - rem_emit) {
-      return std::nullopt;
-    }
-    return rem_skip + rem_emit;
+  Status ProcessPassThrough(PipelineContext* ctx, const DataChunk& input,
+                            DataChunk* output, bool* exhausted,
+                            bool* passed_through) override;
+  [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
+    return true;
   }
+  Status ProcessInPlaceSelection(PipelineContext* ctx, DataChunk* chunk,
+                                 bool* exhausted, bool* handled) override;
+  [[nodiscard]] std::string Describe() const override;
+  [[nodiscard]] bool BlocksRuntimeFilterPushdown() const noexcept override {
+    return true;
+  }
+  [[nodiscard]] std::optional<size_t> MaxInputDemand() const noexcept override;
   void DumpExplain(std::ostream& out, int indent) const override;
   void Explain(std::ostream& out, int indent) const override;
 
  private:
+  bool ComputeSliceWindow(size_t in_rows, size_t* start, size_t* take,
+                          bool* exhausted);
+
   size_t limit_{0};
   size_t offset_{0};
   bool has_limit_{true};
@@ -326,6 +623,9 @@ class AdjacentDistinctOp final : public PipelineOperator {
   Status Process(PipelineContext* ctx, const DataChunk& input,
                  DataChunk* output, bool* exhausted) override;
   [[nodiscard]] std::string Describe() const override { return "SortDistinct"; }
+  [[nodiscard]] bool BlocksRuntimeFilterPushdown() const noexcept override {
+    return true;
+  }
 
  private:
   bool have_prev_{false};

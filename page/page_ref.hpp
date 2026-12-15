@@ -1,18 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_PAGE_REF_HPP
 #define TINYLAMB_PAGE_REF_HPP
@@ -30,12 +16,6 @@ class Page;
 class RowPage;
 class PageManager;
 
-// Move-only RAII page latch and ownership guard.
-// Thread-affinity contract: a latched PageRef (shared or exclusive) MUST be
-// unlocked/destroyed on the same thread that acquired its latch. Shared latches
-// are reference-counted in thread-local storage to support re-entrant shared
-// PageRefs on the same thread, and std::shared_mutex requires unlocking on the
-// acquiring thread. Do not transfer a latched PageRef across threads.
 class PageRef final {
  private:
   PageRef(Page* page, std::shared_mutex* page_lock, bool shared);
@@ -63,13 +43,7 @@ class PageRef final {
   }
 
   void PageUnlock();
-  // Drop the content latch but keep the owning shared_ptr and the page
-  // pointer alive. Use when a callee must receive the raw Page* after the
-  // latch is released (e.g. DestroyPage takes blocks_mu_ and must not run
-  // under a page latch): PageUnlock() drops the owner and would leave the
-  // pointer dangling. IsNull() and get() still report the page after this
-  // call; they do not indicate whether its content latch is held. Use
-  // PageUnlock() when the PageRef should also stop retaining the page.
+  // Drops content latch while retaining Page ownership (IsNull() stays false).
   void PageReleaseLatch();
   RowPage& GetRowPage();
   [[nodiscard]] bool IsNull() const { return page_ == nullptr; }

@@ -4,18 +4,19 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <ranges>
-#include <stdexcept>
+#include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -24,6 +25,7 @@
 #include "common/literal_like_pattern.hpp"
 #include "common/log_message.hpp"
 #include "common/string_util.hpp"
+#include "common/value_type.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/array_expression.hpp"
 #include "expression/binary_expression.hpp"
@@ -49,4952 +51,2286 @@
 #include "type/schema.hpp"
 #include "type/type.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 
-Volatility GetFunctionVolatility(std::string_view func_name) {
-  // Allocation-free case-insensitive lookup.  This runs per function-call
-  // node on every StatementContainsVolatileFunction walk, which the executor
-  // probes once per outer row of correlated subqueries; the lowered copy and
-  // double hash of a temporary std::string dominated that walk.
+namespace {
+
+using BO = BinaryOperation;
+using UO = UnaryOperation;
+using TT = TypeTag;
+using VT = ValueType;
+using E = Expression;
+using EB = ExpressionBindings;
+using VE = std::vector<E>;
+using SV = std::string_view;
+using SOV = StatusOr<Value>;
+constexpr size_t kNpos = SV::npos;
+constexpr int64_t kI64Min = std::numeric_limits<int64_t>::min();
+const auto& AsBin(const E& e) { return e->AsBinaryExpression(); }
+const auto& AsUn(const E& e) { return e->AsUnaryExpression(); }
+const auto& AsFn(const E& e) { return e->AsFunctionCallExpression(); }
+const auto& AsCase(const E& e) { return e->AsCaseExpression(); }
+const auto& AsCast(const E& e) { return e->AsCastExpression(); }
+const auto& AsIn(const E& e) { return e->AsInExpression(); }
+const auto& AsAgg(const E& e) { return e->AsAggregateExpression(); }
+const auto& AsArr(const E& e) { return e->AsArrayExpression(); }
+const auto& AsQry(const E& e) { return e->AsQueryExpression(); }
+const auto& AsWin(const E& e) { return e->AsWindowFunctionCallExpression(); }
+const auto& AsIv(const E& e) { return e->AsIntervalExpression(); }
+const auto& AsCol(const E& e) { return e->AsColumnValue(); }
+const Value& CVal(const E& e) { return e->AsConstantValue().GetValue(); }
+bool HasType(const E& e, TT t) { return e && e->Type() == t; }
+bool IsBinOp(const E& e, BO op) {
+  return HasType(e, TT::kBinaryExp) && AsBin(e).Op() == op;
+}
+bool IdEq(SV a, SV b) { return IdentifierEquals(a, b); }
+template <class R, class P>
+bool AllOf(const R& r, P&& p) {
+  return std::ranges::all_of(r, std::forward<P>(p));
+}
+template <class R, class P>
+bool AnyOf(const R& r, P&& p) {
+  return std::ranges::any_of(r, std::forward<P>(p));
+}
+template <class It>
+auto MvIt(It it) {
+  return std::make_move_iterator(it);
+}
+bool IsCmpOrDistinct(BO op) {
+  return IsComparison(op) || op == BO::kIsDistinctFrom ||
+         op == BO::kIsNotDistinctFrom;
+}
+bool IsBoolBin(BO op) {
+  return op == BO::kAnd || op == BO::kOr || op == BO::kXor;
+}
+bool IsArithOrShift(BO op) {
+  return op == BO::kAdd || op == BO::kSubtract || op == BO::kMultiply ||
+         op == BO::kDivide || op == BO::kModulo || op == BO::kShiftLeft ||
+         op == BO::kShiftRight;
+}
+bool IsBoolUnary(UO op) {
+  return op == UO::kNot || op == UO::kIsTrue || op == UO::kIsNotTrue ||
+         op == UO::kIsFalse || op == UO::kIsNotFalse;
+}
+E Bin(E l, BO op, E r) {
+  return BinaryExpressionExp(std::move(l), op, std::move(r));
+}
+E Un(E c, UO op) { return UnaryExpressionExp(std::move(c), op); }
+E Lit(const Value& v = Value{}) { return ConstantValueExp(v); }
+E CastExp(E c, std::string t, bool safe = false) {
+  return CastExpressionExp(std::move(c), std::move(t), safe);
+}
+E CaseExp(std::vector<std::pair<E, E>> w, E e) {
+  return CaseExpressionExp(std::move(w), std::move(e));
+}
+E InExp(E c, VE l) { return InExpressionExp(std::move(c), std::move(l)); }
+E FnExp(std::string n, VE a) {
+  return FunctionCallExp(std::move(n), std::move(a));
+}
+E ArrExp(VE e, std::string t = "") {
+  return ArrayExpressionExp(std::move(e), std::move(t));
+}
+E IvExp(int64_t a, std::string u, std::string r = "") {
+  return IntervalExpressionExp(a, std::move(u), std::move(r));
+}
+const E& BL(const EB& b) { return b.at("left"); }
+const E& BR(const EB& b) { return b.at("right"); }
+const E& BC(const EB& b) { return b.at("child"); }
+SOV Eval0(const E& e) { return e->TryEvaluate(Row{}, Schema{}); }
+E FoldLit(const E& e) {
+  SOV f = Eval0(e);
+  return f.HasValue() ? Lit(f.MoveValue()) : E{};
+}
+template <typename Pred>
+std::pair<const E*, const E*> MatchPair(const E& l, const E& r, Pred&& pred) {
+  return pred(l, r)   ? std::pair<const E*, const E*>{&l, &r}
+         : pred(r, l) ? std::pair<const E*, const E*>{&r, &l}
+                      : std::pair<const E*, const E*>{nullptr, nullptr};
+}
+bool WordIn(SV space_padded, SV lower_word) {
+  if (lower_word.empty() || lower_word.find(' ') != kNpos ||
+      lower_word.size() + 2 > 64) {
+    return false;
+  }
+  std::array<char, 64> needle{};
+  needle[0] = ' ';
+  std::copy(lower_word.begin(), lower_word.end(), needle.data() + 1);
+  needle[lower_word.size() + 1] = ' ';
+  return space_padded.find(SV(needle.data(), lower_word.size() + 2)) != kNpos;
+}
+
+}  // namespace
+
+Volatility GetFunctionVolatility(SV func_name) {
   static constexpr size_t kMaxLowered = 64;
+  if (func_name.size() > kMaxLowered) {
+    return Volatility::kImmutable;
+  }
   std::array<char, kMaxLowered> lowered{};
-  const size_t n = func_name.size();
-  if (n > kMaxLowered) {
-    return Volatility::kImmutable;  // no known volatile/stable name is longer
+  for (size_t i = 0; i < func_name.size(); ++i) {
+    lowered[i] = AsciiToLower(func_name[i]);
   }
-  for (size_t i = 0; i < n; ++i) {
-    lowered[i] = static_cast<char>(
-        std::tolower(static_cast<unsigned char>(func_name[i])));
-  }
-  const std::string_view name(lowered.data(), n);
-  static const std::unordered_set<std::string_view> volatile_funcs = {
-      "rand", "random", "uuid", "generate_uuid", "newid"};
-  if (volatile_funcs.contains(name)) {
-    return Volatility::kVolatile;
-  }
-  static const std::unordered_set<std::string_view> stable_funcs = {
-      "now",          "current_timestamp", "current_date",
-      "current_time", "current_datetime",  "localtimestamp",
-      "localtime",    "utc_timestamp"};
-  if (stable_funcs.contains(name)) {
-    return Volatility::kStable;
-  }
-  return Volatility::kImmutable;
+  const SV name(lowered.data(), func_name.size());
+  return WordIn(" rand random uuid generate_uuid newid ", name)
+             ? Volatility::kVolatile
+         : WordIn(
+               " now current_timestamp current_date current_time "
+               "current_datetime localtimestamp localtime utc_timestamp ",
+               name)
+             ? Volatility::kStable
+             : Volatility::kImmutable;
 }
 
 namespace {
-// Defined with the ScopedActiveRewriteSchema guard below.
-const Schema* ActiveRewriteSchema();
+
+thread_local const Schema* g_active_rewrite_schema = nullptr;
+const Schema* ActS() { return g_active_rewrite_schema; }
+const Schema* NEmpS() {
+  return (g_active_rewrite_schema != nullptr &&
+          g_active_rewrite_schema->ColumnCount() > 0)
+             ? g_active_rewrite_schema
+             : nullptr;
+}
+const Schema& CurS() {
+  static const Schema kEmpty;
+  return g_active_rewrite_schema != nullptr ? *g_active_rewrite_schema : kEmpty;
+}
+TT ResType(const E& expr, const Schema& schema) {
+  try {
+    return expr ? expr->ResultType(schema).GetType() : TT::kInvalid;
+  } catch (const std::exception&) {
+    return TT::kInvalid;
+  }
+}
+[[nodiscard]] size_t KidCount(const E& expr) {
+  if (!expr) {
+    return 0;
+  }
+  switch (expr->Type()) {
+    case TT::kBinaryExp:
+      return 2;
+    case TT::kUnaryExp:
+    case TT::kAggregateExp:
+    case TT::kCastExp:
+      return 1;
+    case TT::kCaseExp: {
+      const auto& c = AsCase(expr);
+      return (c.when_clauses_.size() * 2) + (c.else_clause_ ? 1U : 0U);
+    }
+    case TT::kInExp:
+      return 1U + AsIn(expr).list_.size();
+    case TT::kFunctionCallExp:
+      return AsFn(expr).Args().size();
+    case TT::kArrayExp:
+      return AsArr(expr).Elements().size();
+    case TT::kQueryExp:
+      return AsQry(expr).Test() ? 1U : 0U;
+    case TT::kWindowFunctionExp: {
+      const auto& w = AsWin(expr);
+      return w.args.size() + w.inner_order_by.size() + w.partition_by.size() +
+             w.order_by.size() + (w.where_filter ? 1U : 0U) +
+             (w.frame_start.offset ? 1U : 0U) + (w.frame_end.offset ? 1U : 0U);
+    }
+    default:
+      return 0;
+  }
+}
+
+template <typename Fn>
+bool EachKid(const E& expr, Fn&& fn) {  // NOLINT(misc-no-recursion)
+  if (!expr) {
+    return true;
+  }
+  const auto all = [&fn](const VE& v) { return AllOf(v, fn); };
+  switch (expr->Type()) {
+    case TT::kBinaryExp:
+      return fn(AsBin(expr).Left()) && fn(AsBin(expr).Right());
+    case TT::kUnaryExp:
+      return fn(AsUn(expr).Child());
+    case TT::kAggregateExp:
+      return fn(AsAgg(expr).Child());
+    case TT::kCaseExp: {
+      const auto& c = AsCase(expr);
+      return AllOf(
+                 c.when_clauses_,
+                 [&](const auto& w) { return fn(w.first) && fn(w.second); }) &&
+             (!c.else_clause_ || fn(c.else_clause_));
+    }
+    case TT::kInExp:
+      return fn(AsIn(expr).child_) && all(AsIn(expr).list_);
+    case TT::kFunctionCallExp:
+      return all(AsFn(expr).Args());
+    case TT::kArrayExp:
+      return all(AsArr(expr).Elements());
+    case TT::kCastExp:
+      return fn(AsCast(expr).Child());
+    case TT::kQueryExp:
+      return !AsQry(expr).Test() || fn(AsQry(expr).Test());
+    case TT::kWindowFunctionExp: {
+      const auto& w = AsWin(expr);
+      const auto terms = [&](const std::vector<WindowOrderTerm>& ts) {
+        return AllOf(ts, [&](const auto& t) { return fn(t.expression); });
+      };
+      return all(w.args) && (!w.where_filter || fn(w.where_filter)) &&
+             terms(w.inner_order_by) && all(w.partition_by) &&
+             terms(w.order_by) &&
+             (!w.frame_start.offset || fn(w.frame_start.offset)) &&
+             (!w.frame_end.offset || fn(w.frame_end.offset));
+    }
+    default:  // kLambdaExp stays opaque to generic child walkers.
+      return true;
+  }
+}
+
+template <typename Fn>
+bool EachAggSlot(const AggregateExpression& a, Fn&& fn) {
+  return fn(a.Child()) && (!a.HasWhereFilter() || fn(a.WhereFilter())) &&
+         (!a.HavingCondition() || fn(a.HavingCondition())) &&
+         AllOf(a.InnerOrderBy(),
+               [&fn](const auto& t) {
+                 return !t.expression || fn(t.expression);
+               }) &&
+         (!a.SecondaryArg() || fn(a.SecondaryArg())) &&
+         AllOf(a.TrailingArgs(), fn) && AllOf(a.InnerGroupBy(), fn);
+}
+template <typename Pred>
+bool AllKids(const E& e, Pred&& p) {
+  return EachKid(e, std::forward<Pred>(p));
+}
+template <typename Pred>
+bool AnyKid(const E& e, Pred&& p) {
+  return !EachKid(e, [&p](const E& c) { return !p(c); });
+}
+E WithKidsSpan(const E& expr, std::span<E> children, VE* owned_vec = nullptr);
+
+template <typename MapFn>
+std::optional<E> MapKids(const E& expr, MapFn&& map_fn) {
+  const size_t n = KidCount(expr);
+  if (n == 0) {
+    return expr;
+  }
+  std::array<E, 4> buf{};
+  VE heap(n > buf.size() ? n : 0);
+  std::span<E> out =
+      heap.empty() ? std::span<E>(buf.data(), n) : std::span<E>(heap);
+  size_t idx = 0;
+  EachKid(expr, [&](const E& c) {
+    out[idx++] = c;
+    return true;
+  });
+  bool changed = false;
+  for (E& ch : out) {
+    std::optional<E> mapped = map_fn(ch);
+    if (!mapped) {
+      return std::nullopt;
+    }
+    changed |= mapped->get() != ch.get();
+    ch = std::move(*mapped);
+  }
+  return changed ? WithKidsSpan(expr, out) : expr;
+}
+bool HasNestedWindowCall(const E& node) {  // NOLINT(misc-no-recursion)
+  return node && !HasType(node, TT::kQueryExp) &&
+         (HasType(node, TT::kWindowFunctionExp) ||
+          AnyKid(node, HasNestedWindowCall));
+}
+
 }  // namespace
 
-// Despite its historical name, this guard applies whenever a rewrite changes
-// evaluation count, including duplication. For example, x + x -> x * 2
-// reduces two evaluations to one, while XOR expansion can evaluate each
-// operand twice instead of once; either is unsafe for volatile expressions
-// or subqueries. An immutable expression can still raise an evaluation error
-// (e.g. `1/0`,
-// `CAST('abc' AS INT64)`); duplicating or fanning it out changes which branch
-// raises first.  That error-freedom proof needs column types, so it is applied
-// when a schema is in scope (SafeToReduceEvaluationCountWithSchema).  Without
-// one, every column comparison would count as "may throw" and the schema-free
-// Cascades rules (filter pushdown through unnest/window/aggregate/semi join,
-// ...) could never fire; those rules carry their own error-freedom guards where
-// it matters.
 bool SafeToReduceEvaluationCount(  // NOLINT(misc-no-recursion)
-    const Expression& expression) {
-  if (!expression) {
-    return false;
-  }
-  if (ActiveRewriteSchema() != nullptr &&
-      !ExpressionCannotThrowForPlanner(expression)) {
-    return false;
-  }
-  if (expression->Type() == TypeTag::kQueryExp ||
-      expression->Type() == TypeTag::kAggregateExp) {
-    return false;
-  }
-  if (expression->Type() == TypeTag::kFunctionCallExp &&
-      GetFunctionVolatility(
-          expression->AsFunctionCallExpression().FuncName()) !=
-          Volatility::kImmutable) {
-    return false;
-  }
-  return std::ranges::all_of(ExpressionChildren(expression),
-                             SafeToReduceEvaluationCount);
+    const E& expr) {
+  return expr && (ActS() == nullptr || ExpressionCannotThrowForPlanner(expr)) &&
+         !HasType(expr, TT::kQueryExp) && !HasType(expr, TT::kAggregateExp) &&
+         (!HasType(expr, TT::kFunctionCallExp) ||
+          GetFunctionVolatility(AsFn(expr).FuncName()) ==
+              Volatility::kImmutable) &&
+         AllKids(expr, SafeToReduceEvaluationCount);
 }
 
 bool ContainsVolatileCall(  // NOLINT(misc-no-recursion)
-    const Expression& expression) {
-  if (!expression) {
-    return false;
-  }
-  if (expression->Type() == TypeTag::kFunctionCallExp &&
-      GetFunctionVolatility(
-          expression->AsFunctionCallExpression().FuncName()) ==
-          Volatility::kVolatile) {
-    return true;
-  }
-  if (expression->Type() == TypeTag::kAggregateExp) {
-    const auto& aggregate = expression->AsAggregateExpression();
-    if (ContainsVolatileCall(aggregate.Child())) {
-      return true;
-    }
-    if (aggregate.HasWhereFilter() &&
-        ContainsVolatileCall(aggregate.WhereFilter())) {
-      return true;
-    }
-    if (aggregate.HavingCondition() &&
-        ContainsVolatileCall(aggregate.HavingCondition())) {
-      return true;
-    }
-    for (const auto& term : aggregate.InnerOrderBy()) {
-      if (term.expression && ContainsVolatileCall(term.expression)) {
-        return true;
-      }
-    }
-    if (aggregate.SecondaryArg() &&
-        ContainsVolatileCall(aggregate.SecondaryArg())) {
-      return true;
-    }
-    for (const Expression& arg : aggregate.TrailingArgs()) {
-      if (ContainsVolatileCall(arg)) {
-        return true;
-      }
-    }
-    return std::ranges::any_of(aggregate.InnerGroupBy(), ContainsVolatileCall);
-  }
-  return std::ranges::any_of(ExpressionChildren(expression),
-                             ContainsVolatileCall);
+    const E& expr) {
+  return expr && ((HasType(expr, TT::kFunctionCallExp) &&
+                   GetFunctionVolatility(AsFn(expr).FuncName()) ==
+                       Volatility::kVolatile) ||
+                  (HasType(expr, TT::kAggregateExp)
+                       ? !EachAggSlot(AsAgg(expr),
+                                      [](const E& s) {
+                                        return !ContainsVolatileCall(s);
+                                      })
+                       : AnyKid(expr, ContainsVolatileCall)));
 }
 
 namespace {
 
-// Mirrors the timestamp-shape detection in EvaluateBinary: `=` on two
-// timestamp-shaped varchars coerces both sides to epoch seconds, while
-// LIKE/NOT LIKE/REGEXP compare bytes.  Rules that replace byte-wise
-// matching with `=` must refuse timestamp-shaped constants or they change
-// results ('2020-01-01T12:00:00' = '2020-01-01 12:00:00' is true under the
-// coercion, but LIKE on the raw bytes is false).
-bool TimestampShapedConstant(std::string_view text) {
-  return text.size() >= 19 && text[4] == '-' && text[7] == '-' &&
-         (text[10] == ' ' || text[10] == 'T') && text[13] == ':' &&
-         text[16] == ':';
+bool TimestampShapedConstant(SV s) {
+  return s.size() >= 19 && s[4] == '-' && s[7] == '-' &&
+         (s[10] == ' ' || s[10] == 'T') && s[13] == ':' && s[16] == ':';
 }
-
-// `=` / `!=` on two brace-wrapped VARCHARs compare field-wise through
-// StructJsonCompare (ignoring whitespace differences), whereas LIKE /
-// REGEXP_* compare raw bytes. Refuse byte-match -> equality rewrites for
-// struct-shaped constants.
-bool IsStructJson(std::string_view text) {
-  return text.size() >= 2 && text.front() == '{' && text.back() == '}';
-}
-
-std::string ToUpper(std::string_view s) {
-  std::string result;
-  result.reserve(s.size());
-  for (char c : s) {
-    result.push_back(
-        static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
-  }
-  return result;
-}
-
-// The JSON document model (JVal, the tolerant parser, and the path
-// navigator) lives in expression/json_doc.hpp so both function
-// evaluators and the constant-fold rewrite share one implementation.
-
-// Checks whether raw JSON text exceeds the maximum container nesting depth
-// (matching json_text::Validator::kMaxDepth = 256), ignoring braces/brackets
-// inside JSON string literals.
-bool JsonNestingExceedsDepth(std::string_view text, int max_depth) {
+bool JsonNestingExceedsDepth(SV text, int max_depth) {
   int depth = 0;
-  bool in_string = false;
-  bool escaped = false;
+  bool in_str = false, esc = false;
   for (const char c : text) {
-    if (in_string) {
-      if (escaped) {
-        escaped = false;
-      } else if (c == '\\') {
-        escaped = true;
-      } else if (c == '"') {
-        in_string = false;
-      }
-      continue;
-    }
-    if (c == '"') {
-      in_string = true;
+    if (in_str) {
+      in_str = esc || c != '"';
+      esc = in_str && !esc && c == '\\';
+    } else if (c == '"') {
+      in_str = true;
     } else if (c == '[' || c == '{') {
-      ++depth;
-      if (depth >= max_depth) {
+      if (++depth >= max_depth) {
         return true;
       }
-    } else if (c == ']' || c == '}') {
-      if (depth > 0) {
-        --depth;
-      }
+    } else if ((c == ']' || c == '}') && depth > 0) {
+      --depth;
     }
   }
   return false;
 }
 
-StatusOr<Value> EvaluateJsonFunction(std::string_view func_name,
-                                     std::string_view json_str,
-                                     std::string_view path_str,
-                                     bool is_json_input = false) {
-  std::string name(func_name);
-  for (char& c : name) {
-    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  }
-  const auto segments = json_doc::ParsePathSegments(path_str);
-  if (!segments.has_value()) {
+}  // namespace
+
+SOV EvaluateJsonFunctionCall(SV func_name, SV json_str, SV path_str,
+                             bool is_json_input) {
+  using JV = json_doc::JVal;
+  const std::string name = AsciiToLower(func_name);
+  if (!json_doc::ParsePathSegments(path_str)) {
     return StatusError(StatusCode::kInvalidArgument,
                        "Invalid JSONPath: " + std::string(path_str));
   }
-  // Per GoogleSQL semantics, JSON accessors on STRING input return NULL on
-  // malformed JSON syntax, but surface an error when container nesting exceeds
-  // the maximum depth (matching json_text::Validator::kMaxDepth = 256).
   if (!json_text::IsValid(json_str)) {
-    constexpr int kMaxJsonDepth = 256;
-    if (JsonNestingExceedsDepth(json_str, kMaxJsonDepth)) {
-      return StatusError(
-          StatusCode::kInvalidArgument,
-          "JSON parsing failed due to deeply nested array/object");
-    }
-    return Value{};
+    return JsonNestingExceedsDepth(json_str, 256)
+               ? SOV(StatusError(
+                     StatusCode::kInvalidArgument,
+                     "JSON parsing failed due to deeply nested array/object"))
+               : SOV(Value{});
   }
-  std::string_view s = json_str;
-  // ParseJsonSimple is a tolerant parser that returns a JVal (it has no Status
-  // result to check); strict malformed-JSON rejection is performed by the
-  // json_text::IsValid gate above. A failed navigation below yields NULL.
-  const json_doc::JVal root = json_doc::ParseJsonSimple(s);
-  const json_doc::JVal* cur = json_doc::NavigateJsonPath(root, path_str);
+  const JV root = json_doc::ParseJsonSimple(json_str);
+  const JV* cur = json_doc::NavigateJsonPath(root, path_str);
   if (name == "json_exists") {
-    // Per GoogleSQL spec, JSON_EXISTS returns true even when the value at the
-    // path is JSON null, and false only when the path does not exist.
     return Value(cur != nullptr);
   }
   if (cur == nullptr) {
     return Value{};
   }
-
-  if (name == "json_extract_array" || name == "json_query_array" ||
-      name == "json_value_array" || name == "json_extract_string_array") {
-    if (cur->type != json_doc::JVal::kArr) {
+  const auto jstr = [](const JV* v) {
+    return std::string(v->type == JV::kStr ? v->str : v->raw);
+  };
+  if (WordIn(" json_extract_array json_query_array json_value_array "
+             "json_extract_string_array ",
+             name)) {
+    if (cur->type != JV::kArr) {
       return Value{};
     }
+    const bool scalar =
+        name == "json_value_array" || name == "json_extract_string_array";
     std::vector<Value> elems;
     elems.reserve(cur->arr.size());
-    for (const auto& item : cur->arr) {
-      if (item) {
-        if (name == "json_value_array" || name == "json_extract_string_array") {
-          if (item->type == json_doc::JVal::kNull) {
-            elems.emplace_back();
-          } else {
-            elems.emplace_back(std::string(
-                item->type == json_doc::JVal::kStr ? item->str : item->raw));
-          }
-        } else {
-          elems.emplace_back(std::string(item->canonical()));
-        }
+    for (const auto& it : cur->arr) {
+      if (it) {
+        elems.push_back(!scalar ? Value(std::string(it->canonical()))
+                        : it->type == JV::kNull ? Value{}
+                                                : Value(jstr(it.get())));
       }
     }
     return Value::Array(std::move(elems), "STRING");
   }
   if (name == "json_value" || name == "json_extract_scalar") {
-    if (cur->type == json_doc::JVal::kNull ||
-        cur->type == json_doc::JVal::kArr ||
-        cur->type == json_doc::JVal::kObj) {
-      return Value{};
-    }
-    return Value(
-        std::string(cur->type == json_doc::JVal::kStr ? cur->str : cur->raw));
+    return (cur->type == JV::kNull || cur->type == JV::kArr ||
+            cur->type == JV::kObj)
+               ? Value{}
+               : Value(jstr(cur));
   }
-  if (!is_json_input && cur->type == json_doc::JVal::kNull) {
+  if (!is_json_input && cur->type == JV::kNull) {
     return Value{};
   }
   Value out(std::string(cur->canonical()));
-  if (is_json_input) {
-    out = out.WithJson();
-  }
-  return out;
+  return is_json_input ? out.WithJson() : out;
 }
 
-std::vector<Expression> SplitDisjuncts(const Expression& expression) {
-  // T2405: iterative flattening.  The old left/right recursion made stack
-  // use proportional to the OR-chain length -- and rewrite.cpp's 512-level
-  // kMaxRewriteDepth guards TryRewriteOnce only, not this helper (which
-  // scan_filter.cpp also mirrors and calls directly).  CombineDisjuncts
-  // below rebuilds a left-deep chain of exactly the length Split consumes,
-  // so Split->Combine->Split round-trips grew the stack every pass.
-  // Right is pushed before Left, so the stack pops Left first and `parts`
-  // keeps the left-to-right leaf order the recursion produced.
-  std::vector<Expression> parts;
-  std::vector<Expression> pending{expression};
+namespace {
+
+VE SplitBinaryChain(const E& expr, BO op) {
+  VE parts, pending{expr};
   while (!pending.empty()) {
-    const Expression node = std::move(pending.back());
+    const E node = std::move(pending.back());
     pending.pop_back();
     if (!node) {
       continue;
     }
-    if (node->Type() == TypeTag::kBinaryExp &&
-        node->AsBinaryExpression().Op() == BinaryOperation::kOr) {
-      pending.push_back(node->AsBinaryExpression().Right());
-      pending.push_back(node->AsBinaryExpression().Left());
+    if (IsBinOp(node, op)) {
+      pending.push_back(AsBin(node).Right());
+      pending.push_back(AsBin(node).Left());
     } else {
       parts.push_back(node);
     }
   }
   return parts;
 }
-
-Expression CombineDisjuncts(const std::vector<Expression>& expressions) {
-  if (expressions.empty()) {
-    return ConstantValueExp(Value(false));
+E CombineBinaryChain(const VE& exprs, BO op, bool empty_default) {
+  if (exprs.empty()) {
+    return Lit(Value(empty_default));
   }
-  Expression result = expressions.front();
-  for (size_t i = 1; i < expressions.size(); ++i) {
-    result = BinaryExpressionExp(std::move(result), BinaryOperation::kOr,
-                                 expressions[i]);
+  E res = exprs.front();
+  for (size_t i = 1; i < exprs.size(); ++i) {
+    res = Bin(std::move(res), op, exprs[i]);
   }
-  return result;
+  return res;
 }
-
-bool ExtractRegexPrefix(std::string_view pattern, std::string& prefix,
-                        std::string& remainder) {
-  if (pattern.empty() || pattern.front() != '^') {
+VE SplitDisjuncts(const E& expr) { return SplitBinaryChain(expr, BO::kOr); }
+E CombineDisjuncts(const VE& exprs) {
+  return CombineBinaryChain(exprs, BO::kOr, false);
+}
+bool ExtractRegexPrefix(SV pat, std::string& prefix, std::string& rem) {
+  if (pat.empty() || pat.front() != '^') {
     return false;
   }
+  constexpr SV kMeta = ".*+?^$[](){}|\\";
   prefix.clear();
   size_t i = 1;
-  while (i < pattern.size()) {
-    if (pattern[i] == '\\' && i + 1 < pattern.size()) {
-      char c = pattern[i + 1];
-      if (c == '.' || c == '*' || c == '+' || c == '?' || c == '^' ||
-          c == '$' || c == '[' || c == ']' || c == '(' || c == ')' ||
-          c == '{' || c == '}' || c == '|' || c == '\\') {
-        prefix.push_back(c);
-        i += 2;
-      } else {
-        break;
-      }
-    } else if (pattern[i] == '.' || pattern[i] == '*' || pattern[i] == '+' ||
-               pattern[i] == '?' || pattern[i] == '^' || pattern[i] == '$' ||
-               pattern[i] == '[' || pattern[i] == ']' || pattern[i] == '(' ||
-               pattern[i] == ')' || pattern[i] == '{' || pattern[i] == '}' ||
-               pattern[i] == '|' || pattern[i] == '\\') {
+  while (i < pat.size()) {
+    if (pat[i] == '\\' && i + 1 < pat.size() &&
+        kMeta.find(pat[i + 1]) != kNpos) {
+      prefix.push_back(pat[i + 1]);
+      i += 2;
+    } else if (kMeta.find(pat[i]) != kNpos) {
       break;
     } else {
-      prefix.push_back(pattern[i]);
-      ++i;
+      prefix.push_back(pat[i++]);
     }
   }
-  remainder = std::string(pattern.substr(i));
+  rem = std::string(pat.substr(i));
   return true;
 }
-
-bool Same(const Expression& left, const Expression& right) {
-  if (!SamePrintedExpression(left, right)) {
+bool Same(const E& l, const E& r) {
+  return SamePrintedExpression(l, r) &&
+         (!HasType(l, TT::kConstantValue) || !HasType(r, TT::kConstantValue) ||
+          (CVal(l).type == CVal(r).type &&
+           CVal(l).Collation() == CVal(r).Collation()));
+}
+bool HasParam(const E& e) { return ContainsParameterSlot(e); }
+bool IsConst(const E& e) {
+  return HasType(e, TT::kConstantValue) && !HasParam(e);
+}
+bool IsNullC(const E& e) { return IsConst(e) && CVal(e).IsNull(); }
+bool IsBoolInt64(const Value& v) {
+  return !v.IsNull() && v.type == VT::kInt64 && !v.IsUnsigned() &&
+         (v.value.int_value == 0 || v.value.int_value == 1);
+}
+bool IsSBBaseType(VT t) {
+  return t == VT::kInt64 || t == VT::kDouble || t == VT::kDate ||
+         t == VT::kVarChar;
+}
+bool AsI64C(const E& expr, int64_t* out = nullptr) {
+  if (!IsConst(expr) || CVal(expr).IsNull() || CVal(expr).type != VT::kInt64 ||
+      CVal(expr).IsUnsigned()) {
     return false;
   }
-  if (left && right && left->Type() == TypeTag::kConstantValue &&
-      right->Type() == TypeTag::kConstantValue) {
-    const Value& lv = left->AsConstantValue().GetValue();
-    const Value& rv = right->AsConstantValue().GetValue();
-    if (lv.type != rv.type || lv.Collation() != rv.Collation()) {
-      return false;
-    }
+  if (out != nullptr) {
+    *out = CVal(expr).value.int_value;
   }
   return true;
 }
-
-bool IsConstant(const Expression& expression) {
-  return expression && expression->Type() == TypeTag::kConstantValue &&
-         !ContainsParameterSlot(expression);
-}
-
 struct SchemaBoundExprType {
-  ValueType type{ValueType::kNull};
-  bool is_unsigned{false};
-  bool is_interval{false};
-  bool is_boolean{false};
+  VT type{VT::kNull};
+  bool is_unsigned{false}, is_interval{false}, is_boolean{false};
   Collation collation{Collation::kNone};
   bool is_constant{false};
   Value const_val{};
 };
+using SB = SchemaBoundExprType;
+using OSB = std::optional<SB>;
 
-bool SchemaExprNameEquals(std::string_view a, std::string_view b) {
-  if (a.size() != b.size()) {
+SB MakeSB(VT vt, bool b = false, bool u = false, bool iv = false,
+          Collation col = Collation::kNone) {
+  return {.type = vt,
+          .is_unsigned = u,
+          .is_interval = iv,
+          .is_boolean = b,
+          .collation = col};
+}
+SB StrSB(Collation col) {
+  return MakeSB(VT::kVarChar, false, false, false, col);
+}
+SB BoolSB() { return MakeSB(VT::kInt64, true); }
+SB NullBoolSB() { return MakeSB(VT::kNull, true); }
+
+bool SBComparable(const SB& a, const SB& b) {
+  if (a.is_interval || b.is_interval ||
+      (a.collation != Collation::kNone && b.collation != Collation::kNone &&
+       a.collation != b.collation)) {
     return false;
   }
-  for (size_t i = 0; i < a.size(); ++i) {
-    if (AsciiToLower(a[i]) != AsciiToLower(b[i])) {
-      return false;
-    }
+  const auto num = [](VT t) { return t == VT::kInt64 || t == VT::kDouble; };
+  const auto date_str = [](const SB& d, const SB& s) {
+    return d.type == VT::kDate && !d.is_unsigned && s.is_constant &&
+           s.type == VT::kVarChar &&
+           TryEvaluateBinary(BO::kEquals, Value::DateFromDays(0), s.const_val)
+               .HasValue();
+  };
+  return a.type == VT::kNull || b.type == VT::kNull ||
+         (num(a.type) && num(b.type)) ||
+         (a.type == VT::kDate && b.type == VT::kDate && !a.is_unsigned &&
+          !b.is_unsigned) ||
+         (a.type == VT::kVarChar && b.type == VT::kVarChar) || date_str(a, b) ||
+         date_str(b, a);
+}
+OSB ConstSB(const Value& val) {
+  const bool n = val.IsNull();
+  if (!n && !IsSBBaseType(val.type)) {
+    return std::nullopt;
   }
+  SB r = MakeSB(
+      n ? VT::kNull : val.type, n || IsBoolInt64(val), !n && val.IsUnsigned(),
+      !n && val.IsInterval(),
+      (!n && val.type == VT::kVarChar) ? CollationOf(val) : Collation::kNone);
+  r.is_constant = true;
+  r.const_val = val;
+  return r;
+}
+OSB FoldSB(SOV ev) {
+  return ev.HasValue() ? ConstSB(ev.Value()) : std::nullopt;
+}
+OSB EvalConstSB(const E& expr) {
+  return (HasParam(expr) || !expr->TouchedColumns().empty())
+             ? std::nullopt
+             : FoldSB(Eval0(expr));
+}
+bool MergeSB(OSB& res, const SB& bt) {
+  if (bt.type == VT::kNull) {
+    return true;
+  }
+  if (!res) {
+    res = MakeSB(bt.type, bt.is_boolean, bt.is_unsigned, bt.is_interval,
+                 bt.collation);
+    return true;
+  }
+  if (res->type != bt.type || res->is_unsigned != bt.is_unsigned ||
+      res->is_interval != bt.is_interval || res->collation != bt.collation) {
+    return false;
+  }
+  res->is_boolean &= bt.is_boolean;
   return true;
 }
 
-bool SchemaTypesComparableNonThrowing(const SchemaBoundExprType& a,
-                                      const SchemaBoundExprType& b) {
-  if (a.is_interval || b.is_interval) {
-    return false;
-  }
-  if (a.collation != Collation::kNone && b.collation != Collation::kNone &&
-      a.collation != b.collation) {
-    return false;
-  }
-  if (a.type == ValueType::kNull || b.type == ValueType::kNull) {
-    return true;
-  }
-  if ((a.type == ValueType::kInt64 || a.type == ValueType::kDouble) &&
-      (b.type == ValueType::kInt64 || b.type == ValueType::kDouble)) {
-    return true;
-  }
-  if (a.type == ValueType::kDate && b.type == ValueType::kDate &&
-      !a.is_unsigned && !b.is_unsigned) {
-    return true;
-  }
-  if (a.type == ValueType::kDate && !a.is_unsigned && b.is_constant &&
-      b.type == ValueType::kVarChar) {
-    return TryEvaluateBinary(BinaryOperation::kEquals, Value::DateFromDays(0),
-                             b.const_val)
-        .HasValue();
-  }
-  if (b.type == ValueType::kDate && !b.is_unsigned && a.is_constant &&
-      a.type == ValueType::kVarChar) {
-    return TryEvaluateBinary(BinaryOperation::kEquals, a.const_val,
-                             Value::DateFromDays(0))
-        .HasValue();
-  }
-  if (a.type == ValueType::kVarChar && b.type == ValueType::kVarChar) {
-    return true;
-  }
-  return false;
+bool IsStrSB(const SB& t) {
+  return !t.is_interval && (t.type == VT::kVarChar || t.type == VT::kNull);
 }
-
-std::optional<SchemaBoundExprType> MakeConstantSchemaBoundType(
-    const Value& val) {
-  if (val.IsNull()) {
-    return SchemaBoundExprType{
-        .type = ValueType::kNull,
-        .is_boolean = true,
-        .is_constant = true,
-        .const_val = val,
-    };
+bool NoCISB(const SB& t) { return t.collation != Collation::kCaseInsensitive; }
+bool ValidLikePat(const Value& p) {
+  return p.IsNull() || (p.type == VT::kVarChar &&
+                        !HasTrailingUnescapedBackslash(p.value.varchar_value));
+}
+const Column* FindUniqueCol(const Schema& schema, const ColumnName& col) {
+  if (col.name.empty() || col.name == "*") {
+    return nullptr;
   }
-  if (val.type == ValueType::kInt64 || val.type == ValueType::kDouble ||
-      val.type == ValueType::kDate || val.type == ValueType::kVarChar) {
-    const bool is_bool = val.type == ValueType::kInt64 && !val.IsUnsigned() &&
-                         (val.value.int_value == 0 || val.value.int_value == 1);
-    return SchemaBoundExprType{
-        .type = val.type,
-        .is_unsigned = val.IsUnsigned(),
-        .is_interval = val.IsInterval(),
-        .is_boolean = is_bool,
-        .collation = val.type == ValueType::kVarChar ? CollationOf(val)
-                                                     : Collation::kNone,
-        .is_constant = true,
-        .const_val = val,
-    };
+  const Column* hit = nullptr;
+  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+    const Column& c = schema.GetColumn(i);
+    if (!IdEq(c.Name().name, col.name) ||
+        (!col.schema.empty() && !IdEq(c.Name().schema, col.schema))) {
+      continue;
+    }
+    if (hit != nullptr) {
+      return nullptr;
+    }
+    hit = &c;
   }
-  return std::nullopt;
+  return hit;
+}
+OSB ResolveUnSB(const UnaryExpression& un, const SB& ct) {
+  const UO op = un.Op();
+  if (ct.is_constant) {
+    return FoldSB(TryEvaluateUnary(op, ct.const_val));
+  }
+  return (op == UO::kIsNull || op == UO::kIsNotNull) ? OSB(BoolSB())
+         : IsBoolUnary(op)
+             ? ((ct.is_boolean || ct.type == VT::kNull) ? OSB(BoolSB())
+                                                        : std::nullopt)
+         : op == UO::kMinus ? ((ct.type == VT::kDouble || ct.type == VT::kNull)
+                                   ? OSB(MakeSB(ct.type))
+                                   : std::nullopt)
+         : (op == UO::kBitwiseNot &&
+            (ct.type == VT::kInt64 || ct.type == VT::kNull))
+             ? OSB(MakeSB(ct.type, false, ct.is_unsigned))
+             : std::nullopt;
+}
+OSB ResolveBinSB(const BinaryExpression& bin, const SB& lt, const SB& rt) {
+  const BO op = bin.Op();
+  if (lt.is_constant && rt.is_constant) {
+    return FoldSB(TryEvaluateBinary(op, lt.const_val, rt.const_val));
+  }
+  if (IsBoolBin(op)) {
+    return (lt.is_boolean && rt.is_boolean) ? OSB(BoolSB()) : std::nullopt;
+  }
+  if (IsCmpOrDistinct(op)) {
+    return SBComparable(lt, rt) ? OSB(BoolSB()) : std::nullopt;
+  }
+  return (op == BO::kLike || op == BO::kNotLike)
+             ? ((IsStrSB(lt) && NoCISB(lt) && IsStrSB(rt) && NoCISB(rt) &&
+                 (HasType(bin.Right(), TT::kConstantValue)
+                      ? ValidLikePat(CVal(bin.Right()))
+                      : rt.type == VT::kNull))
+                    ? OSB(BoolSB())
+                    : std::nullopt)
+         : (op == BO::kSubtract && lt.type == VT::kDate &&
+            rt.type == VT::kDate && !lt.is_unsigned && !rt.is_unsigned)
+             ? OSB(MakeSB(VT::kInt64))
+             : std::nullopt;
+}
+OSB ResolveFnSB(const E& expr, const FunctionCallExpression& fn,
+                const std::vector<SB>& ats) {
+  const std::string name = AsciiToLower(fn.FuncName());
+  if ((name == "coalesce" && !ats.empty()) ||
+      (name == "ifnull" && ats.size() == 2)) {
+    OSB res;
+    return AllOf(ats, [&](const SB& a) { return MergeSB(res, a); })
+               ? OSB(res.value_or(NullBoolSB()))
+               : std::nullopt;
+  }
+  if (name == "nullif" && ats.size() == 2) {
+    return SBComparable(ats[0], ats[1])
+               ? OSB(MakeSB(ats[0].type, ats[0].is_boolean, ats[0].is_unsigned,
+                            ats[0].is_interval, ats[0].collation))
+               : std::nullopt;
+  }
+  if ((name == "substr" || name == "substring") &&
+      (ats.size() == 2 || ats.size() == 3)) {
+    int64_t len = 0;
+    return (IsStrSB(ats[0]) && !ats[1].is_unsigned &&
+            (ats[1].type == VT::kInt64 || ats[1].type == VT::kNull) &&
+            (ats.size() == 2 || ats[2].type == VT::kNull ||
+             (!ats[2].is_unsigned && ats[2].type == VT::kInt64 &&
+              HasType(fn.Args()[2], TT::kConstantValue) &&
+              AsI64C(fn.Args()[2], &len) && len >= 0)))
+               ? OSB(StrSB(ats[0].collation))
+               : std::nullopt;
+  }
+  if (ats.size() == 1 && IsStrSB(ats[0])) {
+    if (WordIn(" lower upper trim ltrim rtrim ", name)) {
+      return StrSB(ats[0].collation);
+    }
+    if (WordIn(" length char_length character_length byte_length octet_length ",
+               name)) {
+      return MakeSB(VT::kInt64);
+    }
+  }
+  if ((name == "starts_with" || name == "ends_with") && ats.size() == 2 &&
+      IsStrSB(ats[0]) && IsStrSB(ats[1]) && NoCISB(ats[0]) && NoCISB(ats[1])) {
+    return BoolSB();
+  }
+  if (ats.size() == 1 &&
+      (ats[0].type == VT::kDate || ats[0].type == VT::kNull) &&
+      WordIn(" extract_year extract_month extract_day extract_quarter "
+             "extract_dayofweek extract_dayofyear ",
+             name)) {
+    return (ats[0].is_constant ? EvalConstSB(expr) : std::nullopt)
+        .value_or(MakeSB(VT::kInt64));
+  }
+  return AllOf(ats, &SB::is_constant) ? EvalConstSB(expr) : std::nullopt;
 }
 
 // Lean proof: lean/TinylambOpt/PredicateAndRelationalLowering.lean
-//   (closed_const_non_throwing_eval_independent_of_row,
-//    trap_throwing_closed_const_not_droppable)
-std::optional<SchemaBoundExprType>
-TryResolveSchemaBoundNonThrowingType(  // NOLINT(misc-no-recursion)
-    const Expression& expr, const Schema& schema, size_t depth = 0) {
+
+OSB ResolveSBType(const E& expr, const Schema& schema,  // NOLINT
+                  size_t depth = 0) {
   if (!expr || depth > 128) {
     return std::nullopt;
   }
+  const auto rec = [&](const E& x) {
+    return ResolveSBType(x, schema, depth + 1);
+  };
   switch (expr->Type()) {
-    case TypeTag::kConstantValue: {
-      if (ContainsParameterSlot(expr)) {
-        return std::nullopt;
-      }
-      // MakeConstantSchemaBoundType takes a const Value& and stores it in the
-      // returned struct; this is one necessary copy into the result, not a
-      // per-lookup copy of the constant node.
-      return MakeConstantSchemaBoundType(expr->AsConstantValue().GetValue());
+    case TT::kConstantValue:
+      return HasParam(expr) ? std::nullopt : ConstSB(CVal(expr));
+    case TT::kColumnValue: {
+      const Column* hit = FindUniqueCol(schema, AsCol(expr).GetColumnName());
+      return (hit != nullptr && !hit->IsInterval() &&
+              (IsSBBaseType(hit->Type()) || hit->Type() == VT::kArray))
+                 ? OSB(MakeSB(hit->Type(), false, hit->IsUnsigned()))
+                 : std::nullopt;
     }
-    case TypeTag::kColumnValue: {
-      const ColumnName& col = expr->AsColumnValue().GetColumnName();
-      if (col.name.empty() || col.name == "*") {
-        return std::nullopt;
-      }
-      size_t hits = 0;
-      size_t matched = 0;
-      for (size_t i = 0; i < schema.ColumnCount(); ++i) {
-        const Column& c = schema.GetColumn(i);
-        if (!SchemaExprNameEquals(c.Name().name, col.name)) {
-          continue;
-        }
-        if (!col.schema.empty() &&
-            !SchemaExprNameEquals(c.Name().schema, col.schema)) {
-          continue;
-        }
-        matched = i;
-        ++hits;
-        if (hits > 1) {
-          return std::nullopt;
-        }
-      }
-      if (hits != 1) {
-        return std::nullopt;
-      }
-      const Column& c = schema.GetColumn(matched);
-      if (c.IsInterval()) {
-        return std::nullopt;
-      }
-      if (c.Type() == ValueType::kInt64 || c.Type() == ValueType::kDouble ||
-          c.Type() == ValueType::kDate || c.Type() == ValueType::kVarChar ||
-          c.Type() == ValueType::kArray) {
-        return SchemaBoundExprType{
-            .type = c.Type(),
-            .is_unsigned = c.IsUnsigned(),
-            .collation = c.Type() == ValueType::kVarChar
-                             ? CollationOf(c.GetCollation())
-                             : Collation::kNone,
-        };
-      }
-      return std::nullopt;
+    case TT::kUnaryExp: {
+      const auto ct = rec(AsUn(expr).Child());
+      return ct ? ResolveUnSB(AsUn(expr), *ct) : std::nullopt;
     }
-    case TypeTag::kUnaryExp: {
-      const auto& unary = expr->AsUnaryExpression();
-      const auto ct = TryResolveSchemaBoundNonThrowingType(unary.Child(),
-                                                           schema, depth + 1);
-      if (!ct.has_value()) {
-        return std::nullopt;
-      }
-      if (ct->is_constant) {
-        StatusOr<Value> ev = TryEvaluateUnary(unary.Op(), ct->const_val);
-        if (ev.HasValue()) {
-          return MakeConstantSchemaBoundType(ev.Value());
-        }
-        return std::nullopt;
-      }
-      switch (unary.Op()) {
-        case UnaryOperation::kIsNull:
-        case UnaryOperation::kIsNotNull:
-          return SchemaBoundExprType{.type = ValueType::kInt64,
-                                     .is_boolean = true};
-        case UnaryOperation::kNot:
-        case UnaryOperation::kIsTrue:
-        case UnaryOperation::kIsNotTrue:
-        case UnaryOperation::kIsFalse:
-        case UnaryOperation::kIsNotFalse:
-          // T3698 / #38076: TryEvaluateUnary rejects any INT64 outside {0, 1}
-          // (and any non-INT64) for NOT and IS [NOT] TRUE/FALSE. Because the
-          // engine carries BOOL as kInt64 without a distinct schema ValueType,
-          // only a statically boolean/NULL operand is guaranteed not to throw.
-          if (ct->is_boolean || ct->type == ValueType::kNull) {
-            return SchemaBoundExprType{.type = ValueType::kInt64,
-                                       .is_boolean = true};
-          }
-          return std::nullopt;
-        case UnaryOperation::kMinus:
-          if (ct->type == ValueType::kDouble || ct->type == ValueType::kNull) {
-            return SchemaBoundExprType{.type = ct->type};
-          }
-          return std::nullopt;
-        case UnaryOperation::kBitwiseNot:
-          if (ct->type == ValueType::kInt64 || ct->type == ValueType::kNull) {
-            return SchemaBoundExprType{.type = ct->type,
-                                       .is_unsigned = ct->is_unsigned};
-          }
-          return std::nullopt;
-      }
-      return std::nullopt;
+    case TT::kBinaryExp: {
+      const auto& bin = AsBin(expr);
+      const auto lt = rec(bin.Left());
+      const auto rt = rec(bin.Right());
+      return (lt && rt) ? ResolveBinSB(bin, *lt, *rt) : std::nullopt;
     }
-    case TypeTag::kBinaryExp: {
-      const auto& bin = expr->AsBinaryExpression();
-      const auto lt =
-          TryResolveSchemaBoundNonThrowingType(bin.Left(), schema, depth + 1);
-      const auto rt =
-          TryResolveSchemaBoundNonThrowingType(bin.Right(), schema, depth + 1);
-      if (!lt.has_value() || !rt.has_value()) {
-        return std::nullopt;
-      }
-      if (lt->is_constant && rt->is_constant) {
-        StatusOr<Value> ev =
-            TryEvaluateBinary(bin.Op(), lt->const_val, rt->const_val);
-        if (ev.HasValue()) {
-          return MakeConstantSchemaBoundType(ev.Value());
-        }
-        return std::nullopt;
-      }
-      switch (bin.Op()) {
-        case BinaryOperation::kAnd:
-        case BinaryOperation::kOr:
-        case BinaryOperation::kXor:
-          if (lt->is_boolean && rt->is_boolean) {
-            return SchemaBoundExprType{.type = ValueType::kInt64,
-                                       .is_boolean = true};
-          }
-          return std::nullopt;
-        case BinaryOperation::kEquals:
-        case BinaryOperation::kNotEquals:
-        case BinaryOperation::kLessThan:
-        case BinaryOperation::kLessThanEquals:
-        case BinaryOperation::kGreaterThan:
-        case BinaryOperation::kGreaterThanEquals:
-        case BinaryOperation::kIsDistinctFrom:
-        case BinaryOperation::kIsNotDistinctFrom:
-          if (SchemaTypesComparableNonThrowing(*lt, *rt)) {
-            return SchemaBoundExprType{.type = ValueType::kInt64,
-                                       .is_boolean = true};
-          }
-          return std::nullopt;
-        case BinaryOperation::kLike:
-        case BinaryOperation::kNotLike: {
-          if (!lt->is_interval && !rt->is_interval &&
-              (lt->type == ValueType::kVarChar ||
-               lt->type == ValueType::kNull) &&
-              (rt->type == ValueType::kVarChar ||
-               rt->type == ValueType::kNull) &&
-              lt->collation != Collation::kCaseInsensitive &&
-              rt->collation != Collation::kCaseInsensitive) {
-            if (bin.Right() && bin.Right()->Type() == TypeTag::kConstantValue) {
-              const Value& pat = bin.Right()->AsConstantValue().GetValue();
-              if (pat.IsNull() ||
-                  (pat.type == ValueType::kVarChar &&
-                   !HasTrailingUnescapedBackslash(pat.value.varchar_value))) {
-                return SchemaBoundExprType{.type = ValueType::kInt64,
-                                           .is_boolean = true};
-              }
-            } else if (rt->type == ValueType::kNull) {
-              return SchemaBoundExprType{.type = ValueType::kInt64,
-                                         .is_boolean = true};
-            }
-          }
-          return std::nullopt;
-        }
-        case BinaryOperation::kSubtract:
-          if (lt->type == ValueType::kDate && rt->type == ValueType::kDate &&
-              !lt->is_unsigned && !rt->is_unsigned) {
-            return SchemaBoundExprType{.type = ValueType::kInt64};
-          }
-          return std::nullopt;
-        default:
-          return std::nullopt;
-      }
+    case TT::kInExp: {
+      const auto& in = AsIn(expr);
+      const auto ct = rec(in.child_);
+      return (ct && AllOf(in.list_,
+                          [&](const E& x) {
+                            const auto it = rec(x);
+                            return it && SBComparable(*ct, *it);
+                          }))
+                 ? OSB(BoolSB())
+                 : std::nullopt;
     }
-    case TypeTag::kInExp: {
-      const auto& in = expr->AsInExpression();
-      const auto ct =
-          TryResolveSchemaBoundNonThrowingType(in.child_, schema, depth + 1);
-      if (!ct.has_value()) {
-        return std::nullopt;
-      }
-      for (const Expression& item : in.list_) {
-        const auto it =
-            TryResolveSchemaBoundNonThrowingType(item, schema, depth + 1);
-        if (!it.has_value() || !SchemaTypesComparableNonThrowing(*ct, *it)) {
-          return std::nullopt;
-        }
-      }
-      return SchemaBoundExprType{.type = ValueType::kInt64, .is_boolean = true};
-    }
-    case TypeTag::kCaseExp: {
-      const auto& c = expr->AsCaseExpression();
-      std::optional<SchemaBoundExprType> result_type;
-      auto merge_branch = [&](const SchemaBoundExprType& bt) -> bool {
-        if (bt.type == ValueType::kNull) {
-          return true;
-        }
-        if (!result_type.has_value()) {
-          result_type = SchemaBoundExprType{
-              .type = bt.type,
-              .is_unsigned = bt.is_unsigned,
-              .is_interval = bt.is_interval,
-              .is_boolean = bt.is_boolean,
-              .collation = bt.collation,
-          };
-          return true;
-        }
-        if (result_type->type == bt.type &&
-            result_type->is_unsigned == bt.is_unsigned &&
-            result_type->is_interval == bt.is_interval &&
-            result_type->collation == bt.collation) {
-          result_type->is_boolean = result_type->is_boolean && bt.is_boolean;
-          return true;
-        }
-        return false;
+    case TT::kCaseExp: {
+      const auto& c = AsCase(expr);
+      OSB res;
+      const auto add_b = [&](const E& v) {
+        const auto vt = rec(v);
+        return vt && MergeSB(res, *vt);
       };
-      for (const auto& [cond, val] : c.when_clauses_) {
-        if (!TryResolveSchemaBoundNonThrowingType(cond, schema, depth + 1)
-                 .has_value()) {
-          return std::nullopt;
-        }
-        const auto vt =
-            TryResolveSchemaBoundNonThrowingType(val, schema, depth + 1);
-        if (!vt.has_value() || !merge_branch(*vt)) {
-          return std::nullopt;
-        }
-      }
-      if (c.else_clause_) {
-        const auto et = TryResolveSchemaBoundNonThrowingType(c.else_clause_,
-                                                             schema, depth + 1);
-        if (!et.has_value() || !merge_branch(*et)) {
-          return std::nullopt;
-        }
-      }
-      return result_type.value_or(
-          SchemaBoundExprType{.type = ValueType::kNull, .is_boolean = true});
+      return (AllOf(c.when_clauses_,
+                    [&](const auto& w) {
+                      return rec(w.first) && add_b(w.second);
+                    }) &&
+              (!c.else_clause_ || add_b(c.else_clause_)))
+                 ? OSB(res.value_or(NullBoolSB()))
+                 : std::nullopt;
     }
-    case TypeTag::kFunctionCallExp: {
-      const auto& fn = expr->AsFunctionCallExpression();
+    case TT::kFunctionCallExp: {
+      const auto& fn = AsFn(expr);
       if (GetFunctionVolatility(fn.FuncName()) != Volatility::kImmutable) {
         return std::nullopt;
       }
-      std::string name = fn.FuncName();
-      for (char& ch : name) {
-        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-      }
-      std::vector<SchemaBoundExprType> arg_types;
-      arg_types.reserve(fn.Args().size());
-      for (const Expression& arg : fn.Args()) {
-        const auto at =
-            TryResolveSchemaBoundNonThrowingType(arg, schema, depth + 1);
-        if (!at.has_value()) {
+      std::vector<SB> ats;
+      ats.reserve(fn.Args().size());
+      for (const E& arg : fn.Args()) {
+        const auto at = rec(arg);
+        if (!at) {
           return std::nullopt;
         }
-        arg_types.push_back(*at);
+        ats.push_back(*at);
       }
-      if ((name == "coalesce" || name == "ifnull") && !arg_types.empty()) {
-        if (name == "ifnull" && arg_types.size() != 2) {
-          return std::nullopt;
-        }
-        std::optional<SchemaBoundExprType> res;
-        for (const auto& at : arg_types) {
-          if (at.type == ValueType::kNull) {
-            continue;
-          }
-          if (!res.has_value()) {
-            res = SchemaBoundExprType{.type = at.type,
-                                      .is_unsigned = at.is_unsigned,
-                                      .is_interval = at.is_interval,
-                                      .is_boolean = at.is_boolean,
-                                      .collation = at.collation};
-          } else if (res->type != at.type ||
-                     res->is_unsigned != at.is_unsigned ||
-                     res->is_interval != at.is_interval ||
-                     res->collation != at.collation) {
-            return std::nullopt;
-          } else {
-            res->is_boolean = res->is_boolean && at.is_boolean;
-          }
-        }
-        return res.value_or(
-            SchemaBoundExprType{.type = ValueType::kNull, .is_boolean = true});
-      }
-      if (name == "nullif" && arg_types.size() == 2) {
-        if (SchemaTypesComparableNonThrowing(arg_types[0], arg_types[1])) {
-          return SchemaBoundExprType{.type = arg_types[0].type,
-                                     .is_unsigned = arg_types[0].is_unsigned,
-                                     .is_interval = arg_types[0].is_interval,
-                                     .is_boolean = arg_types[0].is_boolean,
-                                     .collation = arg_types[0].collation};
-        }
-        return std::nullopt;
-      }
-      if ((name == "substr" || name == "substring") &&
-          (arg_types.size() == 2 || arg_types.size() == 3)) {
-        // 3-arg SUBSTR raises "SUBSTR length cannot be negative" at runtime
-        // when the length is < 0, so only prove non-throwing when the length
-        // is statically NULL or a non-negative signed INT64 constant.
-        bool len_safe = (arg_types.size() == 2);
-        if (!len_safe) {
-          if (arg_types[2].type == ValueType::kNull) {
-            len_safe = true;
-          } else if (!arg_types[2].is_unsigned &&
-                     arg_types[2].type == ValueType::kInt64 &&
-                     fn.Args()[2]->Type() == TypeTag::kConstantValue) {
-            const Value& v = fn.Args()[2]->AsConstantValue().GetValue();
-            len_safe =
-                v.IsNull() || (v.type == ValueType::kInt64 && !v.IsUnsigned() &&
-                               v.value.int_value >= 0);
-          }
-        }
-        if (!arg_types[0].is_interval &&
-            (arg_types[0].type == ValueType::kVarChar ||
-             arg_types[0].type == ValueType::kNull) &&
-            !arg_types[1].is_unsigned &&
-            (arg_types[1].type == ValueType::kInt64 ||
-             arg_types[1].type == ValueType::kNull) &&
-            len_safe) {
-          return SchemaBoundExprType{.type = ValueType::kVarChar,
-                                     .collation = arg_types[0].collation};
-        }
-        return std::nullopt;
-      }
-      if ((name == "lower" || name == "upper" || name == "trim" ||
-           name == "ltrim" || name == "rtrim") &&
-          arg_types.size() == 1 && !arg_types[0].is_interval &&
-          (arg_types[0].type == ValueType::kVarChar ||
-           arg_types[0].type == ValueType::kNull)) {
-        return SchemaBoundExprType{.type = ValueType::kVarChar,
-                                   .collation = arg_types[0].collation};
-      }
-      if ((name == "length" || name == "char_length" ||
-           name == "character_length" || name == "byte_length" ||
-           name == "octet_length") &&
-          arg_types.size() == 1 && !arg_types[0].is_interval &&
-          (arg_types[0].type == ValueType::kVarChar ||
-           arg_types[0].type == ValueType::kNull)) {
-        return SchemaBoundExprType{.type = ValueType::kInt64};
-      }
-      if ((name == "starts_with" || name == "ends_with") &&
-          arg_types.size() == 2 && !arg_types[0].is_interval &&
-          !arg_types[1].is_interval &&
-          (arg_types[0].type == ValueType::kVarChar ||
-           arg_types[0].type == ValueType::kNull) &&
-          (arg_types[1].type == ValueType::kVarChar ||
-           arg_types[1].type == ValueType::kNull) &&
-          arg_types[0].collation != Collation::kCaseInsensitive &&
-          arg_types[1].collation != Collation::kCaseInsensitive) {
-        return SchemaBoundExprType{.type = ValueType::kInt64,
-                                   .is_boolean = true};
-      }
-      if ((name == "extract_year" || name == "extract_month" ||
-           name == "extract_day" || name == "extract_quarter" ||
-           name == "extract_dayofweek" || name == "extract_dayofyear") &&
-          arg_types.size() == 1 &&
-          (arg_types[0].type == ValueType::kDate ||
-           arg_types[0].type == ValueType::kNull)) {
-        if (arg_types[0].is_constant && !ContainsParameterSlot(expr) &&
-            expr->TouchedColumns().empty()) {
-          StatusOr<Value> ev = expr->TryEvaluate(Row{}, Schema{});
-          if (ev.HasValue()) {
-            return MakeConstantSchemaBoundType(ev.Value());
-          }
-        }
-        return SchemaBoundExprType{.type = ValueType::kInt64};
-      }
-      if (std::ranges::all_of(
-              arg_types,
-              [](const SchemaBoundExprType& a) { return a.is_constant; }) &&
-          !ContainsParameterSlot(expr) && expr->TouchedColumns().empty()) {
-        StatusOr<Value> ev = expr->TryEvaluate(Row{}, Schema{});
-        if (ev.HasValue()) {
-          return MakeConstantSchemaBoundType(ev.Value());
-        }
-      }
-      return std::nullopt;
+      return ResolveFnSB(expr, fn, ats);
     }
-    case TypeTag::kCastExp: {
-      const auto ct = TryResolveSchemaBoundNonThrowingType(
-          expr->AsCastExpression().Child(), schema, depth + 1);
-      if (ct.has_value() && ct->is_constant && !ContainsParameterSlot(expr) &&
-          expr->TouchedColumns().empty()) {
-        StatusOr<Value> ev = expr->TryEvaluate(Row{}, Schema{});
-        if (ev.HasValue()) {
-          return MakeConstantSchemaBoundType(ev.Value());
-        }
-      }
-      return std::nullopt;
-    }
-    case TypeTag::kIntervalExp: {
-      const auto children = ExpressionChildren(expr);
-      const bool all_const =
-          std::ranges::all_of(children, [&](const Expression& ch) {
-            const auto cht =
-                TryResolveSchemaBoundNonThrowingType(ch, schema, depth + 1);
-            return cht.has_value() && cht->is_constant;
-          });
-      if (all_const && !ContainsParameterSlot(expr) &&
-          expr->TouchedColumns().empty()) {
-        StatusOr<Value> ev = expr->TryEvaluate(Row{}, Schema{});
-        if (ev.HasValue()) {
-          return MakeConstantSchemaBoundType(ev.Value());
-        }
-      }
-      return std::nullopt;
-    }
-    case TypeTag::kArrayExp: {
-      const auto& arr = expr->AsArrayExpression();
-      if (arr.Elements().empty()) {
-        return SchemaBoundExprType{.type = ValueType::kArray};
-      }
-      if (!arr.ElementSqlType().empty()) {
-        return std::nullopt;
-      }
-      std::optional<ValueType> elem_type;
-      bool elem_unsigned = false;
-      for (const Expression& elem : arr.Elements()) {
-        const auto et =
-            TryResolveSchemaBoundNonThrowingType(elem, schema, depth + 1);
-        if (!et.has_value() || et->is_interval) {
-          return std::nullopt;
-        }
-        if (et->type == ValueType::kNull) {
-          continue;
-        }
-        if (et->type != ValueType::kInt64 && et->type != ValueType::kDouble &&
-            et->type != ValueType::kDate && et->type != ValueType::kVarChar) {
-          return std::nullopt;
-        }
-        if (!elem_type.has_value()) {
-          elem_type = et->type;
-          elem_unsigned = et->is_unsigned;
-        } else if (*elem_type != et->type || elem_unsigned != et->is_unsigned) {
-          return std::nullopt;
-        }
-      }
-      return SchemaBoundExprType{.type = ValueType::kArray};
-    }
+    case TT::kCastExp:
+    case TT::kIntervalExp:
+      return AllKids(expr,
+                     [&](const E& ch) {
+                       const auto cht = rec(ch);
+                       return cht && cht->is_constant;
+                     })
+                 ? EvalConstSB(expr)
+                 : std::nullopt;
+    case TT::kArrayExp:
+      return MakeSB(VT::kArray);
     default:
       return std::nullopt;
   }
 }
 
-// Conservative error-freedom test: true only when evaluating `expression`
-// can never raise, whatever the row contains.  Rewrites that drop subtrees
-// must not erase an error the AST interpreter (the semantic reference) would
-// have raised, so they consult this before discarding an operand.
-bool ExpressionCannotThrow(const Expression& expression) {  // NOLINT
-  if (!expression) {
+bool NoThrow(const E& expr) {  // NOLINT(misc-no-recursion)
+  if (!expr) {
     return false;
   }
-  if (const Schema* active_schema = ActiveRewriteSchema();
-      active_schema != nullptr && active_schema->ColumnCount() > 0) {
-    if (TryResolveSchemaBoundNonThrowingType(expression, *active_schema)
-            .has_value()) {
-      return true;
-    }
+  if (const Schema* s = NEmpS(); s != nullptr && ResolveSBType(expr, *s)) {
+    return true;
   }
-  switch (expression->Type()) {
-    case TypeTag::kConstantValue:
-    case TypeTag::kColumnValue:
+  switch (expr->Type()) {
+    case TT::kConstantValue:
+    case TT::kColumnValue:
       return true;
-    case TypeTag::kBinaryExp: {
-      const auto& binary = expression->AsBinaryExpression();
-      switch (binary.Op()) {
-        case BinaryOperation::kEquals:
-        case BinaryOperation::kNotEquals:
-        case BinaryOperation::kLessThan:
-        case BinaryOperation::kLessThanEquals:
-        case BinaryOperation::kGreaterThan:
-        case BinaryOperation::kGreaterThanEquals:
-        case BinaryOperation::kIsDistinctFrom:
-        case BinaryOperation::kIsNotDistinctFrom:
-        case BinaryOperation::kAnd:
-        case BinaryOperation::kOr:
-        case BinaryOperation::kXor: {
-          const bool children_total = ExpressionCannotThrow(binary.Left()) &&
-                                      ExpressionCannotThrow(binary.Right());
-          if (!children_total) {
-            return false;
-          }
-          if (binary.Op() == BinaryOperation::kAnd ||
-              binary.Op() == BinaryOperation::kOr ||
-              binary.Op() == BinaryOperation::kXor) {
-            // Logical AND/OR/XOR reject non-BOOL operands; only constants
-            // already validated by TryEvaluateBinary are proven non-throwing
-            // without a schema proof above.
-            if (IsConstant(binary.Left()) && IsConstant(binary.Right())) {
-              return TryEvaluateBinary(
-                         binary.Op(),
-                         binary.Left()->AsConstantValue().GetValue(),
-                         binary.Right()->AsConstantValue().GetValue())
-                  .HasValue();
-            }
-            return false;
-          }
-          if (IsConstant(binary.Left()) && IsConstant(binary.Right())) {
-            return TryEvaluateBinary(
-                       binary.Op(), binary.Left()->AsConstantValue().GetValue(),
-                       binary.Right()->AsConstantValue().GetValue())
-                .HasValue();
-          }
-          // A schema-free comparison of columns is not proven compatible.
-          // IN can be rewritten to equality before this proof runs.
-          return false;
-        }
-        default:
-          return false;  // arithmetic, shifts, LIKE
-      }
+    case TT::kBinaryExp: {
+      const auto& b = AsBin(expr);
+      return (IsCmpOrDistinct(b.Op()) || IsBoolBin(b.Op())) &&
+             NoThrow(b.Left()) && NoThrow(b.Right()) && IsConst(b.Left()) &&
+             IsConst(b.Right()) &&
+             TryEvaluateBinary(b.Op(), CVal(b.Left()), CVal(b.Right()))
+                 .HasValue();
     }
-    case TypeTag::kUnaryExp: {
-      const auto& unary = expression->AsUnaryExpression();
-      switch (unary.Op()) {
-        case UnaryOperation::kIsNull:
-        case UnaryOperation::kIsNotNull:
-          return ExpressionCannotThrow(unary.Child());
-        default:
-          return false;  // NOT, IS TRUE family, unary minus, bitwise not
+    case TT::kUnaryExp:
+      return (AsUn(expr).Op() == UO::kIsNull ||
+              AsUn(expr).Op() == UO::kIsNotNull) &&
+             NoThrow(AsUn(expr).Child());
+    case TT::kInExp: {
+      const auto& in = AsIn(expr);
+      if (!NoThrow(in.child_) || !IsConst(in.child_)) {
+        return NoThrow(in.child_) && in.list_.empty();
       }
-    }
-    case TypeTag::kInExp: {
-      const auto& in = expression->AsInExpression();
-      if (!ExpressionCannotThrow(in.child_)) {
-        return false;
-      }
-      // Without a bound schema a column/list comparison may raise a type
-      // error. Prove constant comparisons instead of assuming compatible types.
-      if (!IsConstant(in.child_)) {
-        return in.list_.empty();
-      }
-      const Value child = in.child_->AsConstantValue().GetValue();
-      return std::ranges::all_of(in.list_, [&](const Expression& item) {
-        if (!IsConstant(item)) {
-          return false;
-        }
-        const Value candidate = item->AsConstantValue().GetValue();
-        if (HaveConflictingCollations(child, candidate)) {
-          return false;
-        }
-        return child.IsNull() || candidate.IsNull() ||
-               TryEvaluateBinary(BinaryOperation::kEquals, child, candidate)
-                   .HasValue();
+      const Value& ch = CVal(in.child_);
+      return AllOf(in.list_, [&](const E& item) {
+        return IsConst(item) && !HaveConflictingCollations(ch, CVal(item)) &&
+               (ch.IsNull() || CVal(item).IsNull() ||
+                TryEvaluateBinary(BO::kEquals, ch, CVal(item)).HasValue());
       });
     }
     default:
-      return false;  // casts, CASE, functions, subqueries, ...
-  }
-}
-
-bool ConstantBool(const Expression& expression, bool* value) {
-  if (!IsConstant(expression)) {
-    return false;
-  }
-  const Value constant = expression->AsConstantValue().GetValue();
-  if (constant.IsNull()) {
-    return false;
-  }
-  if (constant.type != ValueType::kInt64 || constant.IsUnsigned() ||
-      (constant.value.int_value != 0 && constant.value.int_value != 1)) {
-    return false;
-  }
-  *value = constant.value.int_value != 0;
-  return true;
-}
-
-BinaryOperation FlipComparison(BinaryOperation operation) {
-  switch (operation) {
-    case BinaryOperation::kLessThan:
-      return BinaryOperation::kGreaterThan;
-    case BinaryOperation::kLessThanEquals:
-      return BinaryOperation::kGreaterThanEquals;
-    case BinaryOperation::kGreaterThan:
-      return BinaryOperation::kLessThan;
-    case BinaryOperation::kGreaterThanEquals:
-      return BinaryOperation::kLessThanEquals;
-    default:
-      return operation;
-  }
-}
-
-BinaryOperation NegateComparison(BinaryOperation operation) {
-  switch (operation) {
-    case BinaryOperation::kEquals:
-      return BinaryOperation::kNotEquals;
-    case BinaryOperation::kNotEquals:
-      return BinaryOperation::kEquals;
-    case BinaryOperation::kLessThan:
-      return BinaryOperation::kGreaterThanEquals;
-    case BinaryOperation::kLessThanEquals:
-      return BinaryOperation::kGreaterThan;
-    case BinaryOperation::kGreaterThan:
-      return BinaryOperation::kLessThanEquals;
-    case BinaryOperation::kGreaterThanEquals:
-      return BinaryOperation::kLessThan;
-    default:
-      return operation;
-  }
-}
-
-// True when the subtree contains a DOUBLE-valued constant: its comparisons
-// can be IEEE-unordered (NaN) regardless of the static schema type.
-bool SubtreeHasDoubleLiteral(const Expression& expression) {
-  if (!expression) {
-    return false;
-  }
-  if (expression->Type() == TypeTag::kConstantValue &&
-      expression->AsConstantValue().GetValue().type == ValueType::kDouble) {
-    return true;
-  }
-  return std::ranges::any_of(ExpressionChildren(expression),
-                             SubtreeHasDoubleLiteral);
-}
-
-bool IsZero(const Expression& expression) {
-  if (!IsConstant(expression)) {
-    return false;
-  }
-  const Value constant = expression->AsConstantValue().GetValue();
-  if (constant.IsNull()) {
-    return false;
-  }
-  if (constant.type == ValueType::kInt64) {
-    // UINT64(0) shares the raw bit pattern but is a different number; folding
-    // it as a signed identity would lose unsigned type/overflow semantics.
-    return !constant.IsUnsigned() && constant.value.int_value == 0;
-  }
-  if (constant.type == ValueType::kDouble) {
-    // IEEE: x - (-0.0) == x + 0.0, which differs from x when x is -0.0.
-    // Treat only positive zero as a candidate. Addition separately checks
-    // whether the value being added to can itself be negative zero.
-    return constant.value.double_value == 0.0 &&
-           !std::signbit(constant.value.double_value);
-  }
-  return false;
-}
-
-bool IsOne(const Expression& expression) {
-  if (!IsConstant(expression)) {
-    return false;
-  }
-  const Value constant = expression->AsConstantValue().GetValue();
-  if (constant.IsNull()) {
-    return false;
-  }
-  if (constant.type == ValueType::kInt64) {
-    // UINT64(1) is not the signed integer identity literal 1 (see IsZero).
-    return !constant.IsUnsigned() && constant.value.int_value == 1;
-  }
-  if (constant.type == ValueType::kDouble) {
-    return constant.value.double_value == 1.0;
-  }
-  return false;
-}
-
-bool IsInt64Constant(const Expression& expression) {
-  if (!IsConstant(expression)) {
-    return false;
-  }
-  const Value constant = expression->AsConstantValue().GetValue();
-  // UINT64 shares the kInt64 bit pattern; the int64_t* overload below rejects
-  // it explicitly, so this overload must do the same.
-  return !constant.IsNull() && constant.type == ValueType::kInt64 &&
-         !constant.IsUnsigned();
-}
-
-std::optional<int64_t> NegativeInt64Constant(const Expression& expression) {
-  if (!IsInt64Constant(expression)) {
-    return std::nullopt;
-  }
-  const Value value = expression->AsConstantValue().GetValue();
-  if (value.IsUnsigned() || value.value.int_value >= 0 ||
-      value.value.int_value == std::numeric_limits<int64_t>::min()) {
-    return std::nullopt;
-  }
-  return value.value.int_value;
-}
-
-bool HasLikeWildcard(std::string_view pattern) {
-  return pattern.find('%') != std::string_view::npos ||
-         pattern.find('_') != std::string_view::npos;
-}
-
-bool HasLikeEscape(std::string_view pattern) {
-  return pattern.find('\\') != std::string_view::npos;
-}
-
-// Recursing per child without a bound lets attacker-controlled deeply nested
-// SQL overflow the stack and kill the whole process.
-constexpr size_t kMaxRewriteDepth = 512;
-
-// True when the expression produces an int64 regardless of input rows. Only
-// integer expressions may be reassociated: reordering floating point adds
-// changes IEEE rounding and thus the low bits of the result.
-bool StaticallyInt64(const Expression& expression) {
-  if (!expression) {
-    return false;
-  }
-  try {
-    // Resolve against the active rewrite schema like the sibling probes
-    // (StaticallyNumeric / StaticallyDouble / StaticallyNonNumeric): with
-    // an empty Schema() every column reference throws and the INT64-only
-    // guards below (reassociate_* / double_bitwise_negation) could never
-    // fire on the column chains they exist for.
-    const Schema* schema = ActiveRewriteSchema();
-    return expression->ResultType(schema != nullptr ? *schema : Schema())
-               .GetType() == TypeTag::kBigInt;
-  } catch (const std::exception&) {
-    return false;
-  }
-}
-
-bool StaticallyNonNumeric(  // NOLINT(misc-no-recursion)
-    const Expression& expression) {
-  if (!expression) {
-    return false;
-  }
-  if (expression->Type() == TypeTag::kConstantValue) {
-    const Value& val = expression->AsConstantValue().GetValue();
-    return !val.IsNull() && val.type != ValueType::kInt64 &&
-           val.type != ValueType::kDouble;
-  }
-  // Mixed-type CASE or conditional wrappers can return TypeTag::kInvalid when
-  // one branch is non-numeric (e.g. DATE or VARCHAR) and another is INT64.
-  // Inspect their value branches so numeric-only rewrites never drop the
-  // runtime type error on the non-numeric branch.
-  if (expression->Type() == TypeTag::kCaseExp) {
-    const auto& c = expression->AsCaseExpression();
-    for (const auto& [cond, result] : c.when_clauses_) {
-      (void)cond;
-      if (StaticallyNonNumeric(result)) {
-        return true;
-      }
-    }
-    if (c.else_clause_ && StaticallyNonNumeric(c.else_clause_)) {
-      return true;
-    }
-  }
-  if (expression->Type() == TypeTag::kFunctionCallExp) {
-    const auto& fn = expression->AsFunctionCallExpression();
-    const std::string& name = fn.FuncName();
-    if (name == "coalesce" || name == "ifnull" || name == "greatest" ||
-        name == "least" || name == "iferror") {
-      if (std::ranges::any_of(fn.Args(), [](const Expression& arg) {
-            return StaticallyNonNumeric(arg);
-          })) {
-        return true;
-      }
-    } else if ((name == "nullif" || name == "nulliferror") &&
-               !fn.Args().empty()) {
-      if (StaticallyNonNumeric(fn.Args()[0])) {
-        return true;
-      }
-    } else if (name == "if" && fn.Args().size() >= 3) {
-      if (StaticallyNonNumeric(fn.Args()[1]) ||
-          StaticallyNonNumeric(fn.Args()[2])) {
-        return true;
-      }
-    }
-  }
-  try {
-    const Schema* schema = ActiveRewriteSchema();
-    const TypeTag type =
-        expression->ResultType(schema != nullptr ? *schema : Schema())
-            .GetType();
-    return type != TypeTag::kBigInt && type != TypeTag::kDouble &&
-           type != TypeTag::kNumeric && type != TypeTag::kInvalid;
-  } catch (const std::exception&) {
-    // Unknown type (rewrite-time probe schema is empty): assume the
-    // expression may be numeric.  Identity rules firing on bare columns is
-    // pinned by ArithmeticIdentitiesAndDoubleNegation; the catch keeps the
-    // boolean heuristics permissive for the same reason.
-    return false;
-  }
-}
-
-bool ContainsUnsignedOperand(  // NOLINT(misc-no-recursion)
-    const Expression& expression, const Schema& schema) {
-  if (!expression) {
-    return false;
-  }
-  switch (expression->Type()) {
-    case TypeTag::kColumnValue: {
-      const int offset =
-          schema.Offset(expression->AsColumnValue().GetColumnName());
-      return offset >= 0 && schema.GetColumn(offset).IsUnsigned();
-    }
-    case TypeTag::kConstantValue:
-      return expression->AsConstantValue().GetValue().IsUnsigned();
-    case TypeTag::kCastExp: {
-      const std::string upper =
-          AsciiToUpper(expression->AsCastExpression().TargetTypeName());
-      return upper.starts_with("UINT");
-    }
-    default:
-      for (const Expression& ch : ExpressionChildren(expression)) {
-        if (ContainsUnsignedOperand(ch, schema)) {
-          return true;
-        }
-      }
       return false;
   }
 }
+bool ConstantBool(const E& expr, bool* value) {
+  if (!IsConst(expr) || !IsBoolInt64(CVal(expr))) {
+    return false;
+  }
+  *value = CVal(expr).value.int_value != 0;
+  return true;
+}
+BO FlipComparison(BO op) {
+  return op == BO::kLessThan            ? BO::kGreaterThan
+         : op == BO::kLessThanEquals    ? BO::kGreaterThanEquals
+         : op == BO::kGreaterThan       ? BO::kLessThan
+         : op == BO::kGreaterThanEquals ? BO::kLessThanEquals
+                                        : op;
+}
+BO NegateComparison(BO op) {
+  return op == BO::kEquals              ? BO::kNotEquals
+         : op == BO::kNotEquals         ? BO::kEquals
+         : op == BO::kLessThan          ? BO::kGreaterThanEquals
+         : op == BO::kLessThanEquals    ? BO::kGreaterThan
+         : op == BO::kGreaterThan       ? BO::kLessThanEquals
+         : op == BO::kGreaterThanEquals ? BO::kLessThan
+                                        : op;
+}
+bool IsNumConst(const E& e, int64_t iv, double dv) {
+  int64_t v = 0;
+  return AsI64C(e, &v) ? v == iv
+                       : (IsConst(e) && CVal(e).type == VT::kDouble &&
+                          CVal(e).value.double_value == dv);
+}
+bool IsZero(const E& e) {
+  return IsNumConst(e, 0, 0.0) && (CVal(e).type != VT::kDouble ||
+                                   !std::signbit(CVal(e).value.double_value));
+}
+bool IsOne(const E& e) { return IsNumConst(e, 1, 1.0); }
 
-bool MayBeUnsigned(const Expression& expression) {
-  const Schema empty_schema;
-  const Schema* schema = ActiveRewriteSchema();
-  return ContainsUnsignedOperand(expression,
-                                 schema != nullptr ? *schema : empty_schema);
+std::optional<int64_t> NegativeInt64Constant(const E& expr) {
+  int64_t v = 0;
+  return (AsI64C(expr, &v) && v < 0 && v != kI64Min) ? std::optional<int64_t>(v)
+                                                     : std::nullopt;
+}
+bool HasLikeWildcard(SV p) {
+  return p.find('%') != kNpos || p.find('_') != kNpos;
+}
+bool HasLikeEscape(SV p) { return p.find('\\') != kNpos; }
+
+constexpr size_t kMaxRewriteDepth = 512;
+
+TT ActType(const E& e) { return ResType(e, CurS()); }
+bool IsI64(const E& e) { return ActType(e) == TT::kBigInt; }
+bool IsDbl(const E& e) { return ActType(e) == TT::kDouble; }
+bool IsNum(const E& e) {
+  const TT t = ActType(e);
+  return t == TT::kBigInt || t == TT::kDouble || t == TT::kNumeric;
+}
+bool NotDbl(const E& e) {
+  const TT t = ActType(e);
+  return e && t != TT::kDouble && t != TT::kInvalid;
+}
+template <typename Fn>
+bool AnyWrapperBranch(const E& expr, Fn&& pred) {
+  if (HasType(expr, TT::kCaseExp)) {
+    const auto& c = AsCase(expr);
+    return AnyOf(c.when_clauses_,
+                 [&](const auto& w) { return pred(w.second); }) ||
+           (c.else_clause_ && pred(c.else_clause_));
+  }
+  if (!HasType(expr, TT::kFunctionCallExp)) {
+    return false;
+  }
+  const auto& fn = AsFn(expr);
+  const std::string& nm = fn.FuncName();
+  const auto& args = fn.Args();
+  return WordIn(" coalesce ifnull greatest least iferror ", nm)
+             ? AnyOf(args, pred)
+         : ((nm == "nullif" || nm == "nulliferror") && !args.empty())
+             ? pred(args[0])
+             : (nm == "if" && args.size() >= 3 &&
+                (pred(args[1]) || pred(args[2])));
 }
 
-bool StaticallyNumeric(const Expression& expression) {
-  if (!expression) {
+bool NonNum(const E& expr) {  // NOLINT(misc-no-recursion)
+  if (!expr) {
     return false;
   }
-  try {
-    const Schema* schema = ActiveRewriteSchema();
-    const TypeTag type =
-        expression->ResultType(schema != nullptr ? *schema : Schema())
-            .GetType();
-    return type == TypeTag::kBigInt || type == TypeTag::kDouble ||
-           type == TypeTag::kNumeric;
-  } catch (const std::exception&) {
-    return false;
+  if (HasType(expr, TT::kConstantValue)) {
+    const Value& v = CVal(expr);
+    return !v.IsNull() && v.type != VT::kInt64 && v.type != VT::kDouble;
   }
+  const TT t = ActType(expr);
+  return AnyWrapperBranch(expr, NonNum) ||
+         (t != TT::kBigInt && t != TT::kDouble && t != TT::kNumeric &&
+          t != TT::kInvalid);
 }
 
-// Division promotes to DOUBLE unconditionally, so an identity rewrite of
-// `x / 1` must only fire when the surviving side is already double-typed.
-// With no active schema, a column reference cannot be resolved and this
-// deliberately returns false ("not proven DOUBLE") rather than folding;
-// that is the contract of this guard.
-bool StaticallyDouble(const Expression& expression) {
-  if (!expression) {
+bool HasUnsigned(const E& expr, const Schema& schema) {  // NOLINT
+  if (!expr) {
     return false;
   }
-  try {
-    const Schema* schema = ActiveRewriteSchema();
-    return expression->ResultType(schema != nullptr ? *schema : Schema())
-               .GetType() == TypeTag::kDouble;
-  } catch (const std::exception&) {
-    return false;
+  switch (expr->Type()) {
+    case TT::kColumnValue: {
+      const int off = schema.Offset(AsCol(expr).GetColumnName());
+      return off >= 0 && schema.GetColumn(off).IsUnsigned();
+    }
+    case TT::kConstantValue:
+      return CVal(expr).IsUnsigned();
+    case TT::kCastExp:
+      return AsciiToUpper(AsCast(expr).TargetTypeName()).starts_with("UINT");
+    default:
+      return AnyKid(expr, [&](const E& ch) { return HasUnsigned(ch, schema); });
   }
 }
-
-// Opposite-direction guard for rewrites that must abort when the operand
-// *could* be DOUBLE (e.g. `nullif(a, a) -> NULL`, unsound for NaN). Type
-// resolution is schema-free here, so a column reference throws and must be
-// treated as "not proven non-double" rather than "not double" -- otherwise
-// the guard fails open and folds a DOUBLE column's NaN row into NULL.
-bool StaticallyProvesNonDouble(const Expression& expression);
-
-Expression PreserveNumericIdentity(const Expression& input,
-                                   const Expression& identity,
-                                   BinaryOperation operation) {
-  if (!StaticallyNumeric(input)) {
+bool MayUnsigned(const E& e) { return HasUnsigned(e, CurS()); }
+E KeepNumId(const E& input, const E& identity, BO op) {
+  if (!IsNum(input)) {
     return {};
   }
-  const bool addition = operation == BinaryOperation::kAdd;
-  if (IsInt64Constant(identity)) {
-    return addition && !StaticallyProvesNonDouble(input) ? Expression{} : input;
-  }
-  if (StaticallyInt64(input)) {
-    return CastExpressionExp(input, "FLOAT64");
-  }
-  // Adding positive zero to negative zero produces positive zero, so keep
-  // addition when the survivor may already be floating point. Subtracting
-  // positive zero preserves signed zero; INT64 inputs were cast above to keep
-  // the FLOAT64 result type of mixed INT64/DOUBLE arithmetic.
-  return !addition && StaticallyDouble(input) ? input : Expression{};
+  const bool add = op == BO::kAdd;
+  return AsI64C(identity)         ? ((add && !NotDbl(input)) ? E{} : input)
+         : IsI64(input)           ? CastExp(input, "FLOAT64")
+         : (!add && IsDbl(input)) ? input
+                                  : E{};
 }
-
-// Opposite-direction guard for rewrites that must abort when the operand
-// *could* be DOUBLE (e.g. `nullif(a, a) -> NULL`, unsound for NaN). Type
-// resolution is schema-free here, so a column reference throws and must be
-// treated as "not proven non-double" rather than "not double" -- otherwise
-// the guard fails open and folds a DOUBLE column's NaN row into NULL.
-bool StaticallyProvesNonDouble(const Expression& expression) {
-  if (!expression) {
+bool NonBool(const E& expr) {  // NOLINT(misc-no-recursion)
+  if (!expr) {
     return false;
   }
-  const Schema empty_schema;
-  const Schema* schema = ActiveRewriteSchema();
-  const Schema& active = schema != nullptr ? *schema : empty_schema;
-  try {
-    const TypeTag tag = expression->ResultType(active).GetType();
-    return tag != TypeTag::kDouble && tag != TypeTag::kInvalid;
-  } catch (const std::exception&) {
-    return false;
-  }
-}
-
-bool StaticallyNumericDecimal(const Expression& expression) {
-  if (!expression) {
-    return false;
-  }
-  try {
-    const Schema* schema = ActiveRewriteSchema();
-    return expression->ResultType(schema != nullptr ? *schema : Schema())
-               .GetType() == TypeTag::kNumeric;
-  } catch (const std::exception&) {
-    return false;
-  }
-}
-
-// True when an expression is statically known NOT to produce a boolean result
-// (0, 1, or NULL). Boolean simplification rules (AND, OR, NOT NOT, XOR) must
-// never collapse into an expression of non-boolean type (such as VARCHAR,
-// DOUBLE, or NUMERIC) or non-boolean values (e.g. 2).
-bool StaticallyNonBoolean(const Expression& expression) {
-  if (!expression) {
-    return false;
-  }
-  if (StaticallyNonNumeric(expression) || StaticallyDouble(expression) ||
-      StaticallyNumericDecimal(expression)) {
+  if (NonNum(expr) || IsDbl(expr) || ActType(expr) == TT::kNumeric) {
     return true;
   }
-  if (expression->Type() == TypeTag::kColumnValue) {
-    const Schema* schema = ActiveRewriteSchema();
-    if (schema == nullptr) {
-      return true;
+  switch (expr->Type()) {
+    case TT::kColumnValue: {
+      const Schema* s = ActS();
+      const int off =
+          s != nullptr ? s->Offset(AsCol(expr).GetColumnName()) : -1;
+      return off < 0 || !s->GetColumn(static_cast<size_t>(off)).IsBool();
     }
-    const int offset =
-        schema->Offset(expression->AsColumnValue().GetColumnName());
-    return offset < 0 ||
-           !schema->GetColumn(static_cast<size_t>(offset)).IsBool();
-  }
-  if (IsConstant(expression)) {
-    const Value& val = expression->AsConstantValue().GetValue();
-    if (!val.IsNull() && val.type == ValueType::kInt64) {
-      return val.IsUnsigned() ||
-             (val.value.int_value != 0 && val.value.int_value != 1);
-    }
-  }
-  if (expression->Type() == TypeTag::kBinaryExp) {
-    const auto op = expression->AsBinaryExpression().Op();
-    switch (op) {
-      case BinaryOperation::kAdd:
-      case BinaryOperation::kSubtract:
-      case BinaryOperation::kMultiply:
-      case BinaryOperation::kDivide:
-      case BinaryOperation::kModulo:
-      case BinaryOperation::kShiftLeft:
-      case BinaryOperation::kShiftRight:
-        return true;
-      default:
-        break;
-    }
-  }
-  if (expression->Type() == TypeTag::kUnaryExp) {
-    const UnaryOperation op = expression->AsUnaryExpression().Op();
-    if (op == UnaryOperation::kMinus || op == UnaryOperation::kBitwiseNot) {
-      return true;
-    }
-  }
-  if (expression->Type() == TypeTag::kFunctionCallExp) {
-    const std::string& name = expression->AsFunctionCallExpression().FuncName();
-    if (name == "coalesce" || name == "ifnull" || name == "greatest" ||
-        name == "least" || name == "iferror") {
-      const auto& args = expression->AsFunctionCallExpression().Args();
-      return args.empty() ||
-             std::ranges::any_of(args, [](const Expression& arg) {
-               return StaticallyNonBoolean(arg);
-             });
-    }
-    if ((name == "nullif" || name == "nulliferror") &&
-        !expression->AsFunctionCallExpression().Args().empty()) {
-      return StaticallyNonBoolean(
-          expression->AsFunctionCallExpression().Args()[0]);
-    }
-    if (name == "if" &&
-        expression->AsFunctionCallExpression().Args().size() >= 3) {
-      const auto& args = expression->AsFunctionCallExpression().Args();
-      return StaticallyNonBoolean(args[1]) || StaticallyNonBoolean(args[2]);
-    }
-    static const std::unordered_set<std::string> kBooleanFuncs = {
-        "regexp_contains",
-        "starts_with",
-        "ends_with",
-        "contains_substr",
-        "is_nan",
-        "is_inf",
-        "like",
-        "ilike",
-        "bool",
-        "lax_bool"};
-    return !kBooleanFuncs.contains(name);
-  }
-  if (expression->Type() == TypeTag::kCastExp) {
-    const std::string& target = expression->AsCastExpression().TargetTypeName();
-    std::string upper;
-    upper.reserve(target.size());
-    for (unsigned char ch : target) {
-      upper.push_back(static_cast<char>(std::toupper(ch)));
-    }
-    if (upper != "BOOL" && upper != "BOOLEAN") {
-      return true;
-    }
-  }
-  if (expression->Type() == TypeTag::kCaseExp) {
-    const auto& c = expression->AsCaseExpression();
-    for (const auto& [cond, result] : c.when_clauses_) {
-      (void)cond;
-      if (StaticallyNonBoolean(result)) {
-        return true;
+    case TT::kConstantValue:
+      return IsConst(expr) && !CVal(expr).IsNull() &&
+             CVal(expr).type == VT::kInt64 && !IsBoolInt64(CVal(expr));
+    case TT::kBinaryExp:
+      return IsArithOrShift(AsBin(expr).Op());
+    case TT::kUnaryExp:
+      return AsUn(expr).Op() == UO::kMinus ||
+             AsUn(expr).Op() == UO::kBitwiseNot;
+    case TT::kFunctionCallExp: {
+      const auto& fn = AsFn(expr);
+      const std::string& nm = fn.FuncName();
+      if (WordIn(" coalesce ifnull greatest least iferror ", nm) ||
+          ((nm == "nullif" || nm == "nulliferror") && !fn.Args().empty()) ||
+          (nm == "if" && fn.Args().size() >= 3)) {
+        return fn.Args().empty() || AnyWrapperBranch(expr, NonBool);
       }
+      return !WordIn(
+          " regexp_contains starts_with ends_with contains_substr "
+          "is_nan is_inf like ilike bool lax_bool ",
+          nm);
     }
-    if (c.else_clause_ && StaticallyNonBoolean(c.else_clause_)) {
-      return true;
+    case TT::kCastExp: {
+      const std::string u = AsciiToUpper(AsCast(expr).TargetTypeName());
+      return u != "BOOL" && u != "BOOLEAN";
     }
+    case TT::kCaseExp:
+      return AnyWrapperBranch(expr, NonBool);
+    default:
+      return false;
   }
-  return false;
 }
 
 }  // namespace
 
-bool ExpressionCannotThrowForPlanner(const Expression& expression) {
-  return ExpressionCannotThrow(expression);
-}
-
-StatusOr<Value> EvaluateJsonFunctionCall(std::string_view func_name,
-                                         std::string_view json_str,
-                                         std::string_view path_str,
-                                         bool is_json_input) {
-  // Thin forwarder to the fold-side JSON evaluator so the constant-fold rule
-  // and row-wise AST execution share one implementation (no divergence).
-  return EvaluateJsonFunction(func_name, json_str, path_str, is_json_input);
-}
-
+bool ExpressionCannotThrowForPlanner(const E& expr) { return NoThrow(expr); }
 ExpressionPattern ExpressionPattern::Any(std::string capture) {
-  ExpressionPattern pattern;
-  pattern.capture_ = std::move(capture);
-  return pattern;
+  ExpressionPattern p;
+  p.capture_ = std::move(capture);
+  return p;
 }
-
 ExpressionPattern ExpressionPattern::Type(TypeTag type, std::string capture) {
-  ExpressionPattern pattern;
-  pattern.type_ = type;
-  pattern.capture_ = std::move(capture);
-  return pattern;
+  ExpressionPattern p;
+  p.type_ = type;
+  p.capture_ = std::move(capture);
+  return p;
 }
-
 ExpressionPattern ExpressionPattern::Binary(
     std::optional<BinaryOperation> operation, ExpressionPattern left,
     ExpressionPattern right, std::string capture) {
-  ExpressionPattern pattern;
-  pattern.type_ = TypeTag::kBinaryExp;
-  pattern.binary_operation_ = operation;
-  pattern.children_.push_back(std::move(left));
-  pattern.children_.push_back(std::move(right));
-  pattern.capture_ = std::move(capture);
-  return pattern;
+  ExpressionPattern p;
+  p.type_ = TT::kBinaryExp;
+  p.binary_operation_ = operation;
+  p.children_.push_back(std::move(left));
+  p.children_.push_back(std::move(right));
+  p.capture_ = std::move(capture);
+  return p;
 }
-
 ExpressionPattern ExpressionPattern::Unary(
     std::optional<UnaryOperation> operation, ExpressionPattern child,
     std::string capture) {
-  ExpressionPattern pattern;
-  pattern.type_ = TypeTag::kUnaryExp;
-  pattern.unary_operation_ = operation;
-  pattern.children_.push_back(std::move(child));
-  pattern.capture_ = std::move(capture);
-  return pattern;
+  ExpressionPattern p;
+  p.type_ = TT::kUnaryExp;
+  p.unary_operation_ = operation;
+  p.children_.push_back(std::move(child));
+  p.capture_ = std::move(capture);
+  return p;
 }
-
 bool ExpressionPattern::Match(  // NOLINT(misc-no-recursion)
-    const Expression& expression, ExpressionBindings* bindings) const {
-  if (!expression) {
+    const E& expr, ExpressionBindings* bindings) const {
+  if (!expr || (type_ && expr->Type() != *type_) ||
+      (binary_operation_ && AsBin(expr).Op() != *binary_operation_) ||
+      (unary_operation_ && AsUn(expr).Op() != *unary_operation_)) {
     return false;
   }
-  if (type_ && expression->Type() != *type_) {
-    return false;
-  }
-  if (binary_operation_ &&
-      expression->AsBinaryExpression().Op() != *binary_operation_) {
-    return false;
-  }
-  if (unary_operation_ &&
-      expression->AsUnaryExpression().Op() != *unary_operation_) {
-    return false;
-  }
-  if (children_.empty()) {
+  const auto bind = [&](EB& dst) {
     if (capture_.empty()) {
       return true;
     }
-    const auto found = bindings->find(capture_);
-    if (found == bindings->end()) {
-      bindings->emplace(capture_, expression);
-      return true;
-    }
-    return Same(found->second, expression);
+    const auto [it, inserted] = dst.emplace(capture_, expr);
+    return inserted || Same(it->second, expr);
+  };
+  if (children_.empty()) {
+    return bind(*bindings);
   }
-
-  const std::vector<Expression> children = ExpressionChildren(expression);
-  if (children.size() != children_.size()) {
+  if (KidCount(expr) != children_.size()) {
     return false;
   }
-
-  ExpressionBindings local = *bindings;
-  if (!capture_.empty()) {
-    auto [iter, inserted] = local.emplace(capture_, expression);
-    if (!inserted && !Same(iter->second, expression)) {
-      return false;
-    }
+  EB local = *bindings;
+  if (!bind(local)) {
+    return false;
   }
-  for (size_t i = 0; i < children_.size(); ++i) {
-    if (!children_[i].Match(children[i], &local)) {
-      return false;
-    }
+  size_t idx = 0;
+  if (!EachKid(expr, [&](const E& ch) {
+        return children_[idx++].Match(ch, &local);
+      })) {
+    return false;
   }
   *bindings = std::move(local);
   return true;
 }
-
-Expression ExpressionRule::Apply(const Expression& expression) const {
+Expression ExpressionRule::Apply(const E& expr) const {
   ExpressionBindings bindings;
-  if (!pattern_.Match(expression, &bindings)) {
-    return nullptr;
-  }
-  return rewrite_(expression, bindings);
+  return pattern_.Match(expr, &bindings) ? rewrite_(expr, bindings) : nullptr;
 }
-
 ExpressionRuleSet& ExpressionRuleSet::Add(ExpressionRule rule) {
   Remove(rule.Name());
   rules_.push_back(std::move(rule));
   return *this;
 }
-
-bool ExpressionRuleSet::Remove(std::string_view name) {
-  const auto old_size = rules_.size();
-  std::erase_if(
-      rules_, [&](const ExpressionRule& rule) { return rule.Name() == name; });
-  return rules_.size() != old_size;
+bool ExpressionRuleSet::Remove(SV name) {
+  const auto old = rules_.size();
+  std::erase_if(rules_,
+                [&](const ExpressionRule& r) { return r.Name() == name; });
+  return rules_.size() != old;
 }
-
-bool ExpressionRuleSet::Contains(std::string_view name) const {
+bool ExpressionRuleSet::Contains(SV name) const {
   return std::ranges::any_of(
-      rules_, [&](const ExpressionRule& rule) { return rule.Name() == name; });
+      rules_, [&](const ExpressionRule& r) { return r.Name() == name; });
 }
-
-namespace {
-Expression FactorCommonAndImpl(const Expression& expression) {
-  if (!expression || expression->Type() != TypeTag::kBinaryExp) {
-    return Expression{};
-  }
-  const auto& binary = expression->AsBinaryExpression();
-  if (binary.Op() != BinaryOperation::kOr) {
-    return Expression{};
-  }
-  const std::vector<Expression> left = SplitConjuncts(binary.Left());
-  const std::vector<Expression> right = SplitConjuncts(binary.Right());
-  if (left.empty() || right.empty()) {
-    return Expression{};
-  }
-
-  // Identify common conjuncts that can safely be factored out.
-  // Safety requirements:
-  // 1. SafeToReduceEvaluationCount: volatile functions (e.g. RAND()) must not
-  //    have their evaluation count collapsed.
-  // 2. Short-circuit order preservation: any conjunct in `left` (or `right`)
-  //    that appeared before a factored conjunct must be guaranteed not to
-  //    throw (ExpressionCannotThrow). Otherwise, moving the common conjunct
-  //    ahead of it could evaluate to FALSE and skip evaluating the throwing
-  //    preceding conjunct, silently erasing an error.
-  std::vector<Expression> common;
-  common.reserve(left.size());
-  std::vector<Expression> left_rest;
-  left_rest.reserve(left.size());
-  std::vector<Expression> right_rest;
-  right_rest.reserve(right.size());
-
-  std::vector<size_t> matched_right_indices;
-  matched_right_indices.reserve(right.size());
-  bool left_saw_throwing = false;
-
-  for (const Expression& l : left) {
-    if (!left_saw_throwing && SafeToReduceEvaluationCount(l)) {
-      bool found = false;
-      bool right_saw_throwing = false;
-      for (size_t r_idx = 0; r_idx < right.size(); ++r_idx) {
-        if (!right_saw_throwing &&
-            std::ranges::find(matched_right_indices, r_idx) ==
-                matched_right_indices.end() &&
-            Same(l, right[r_idx])) {
-          matched_right_indices.push_back(r_idx);
-          common.push_back(l);
-          found = true;
-          break;
-        }
-        if (!ExpressionCannotThrow(right[r_idx])) {
-          right_saw_throwing = true;
-        }
-      }
-      if (!found) {
-        left_rest.push_back(l);
-      }
-    } else {
-      left_rest.push_back(l);
-    }
-    if (!ExpressionCannotThrow(l)) {
-      left_saw_throwing = true;
-    }
-  }
-
-  if (common.empty()) {
-    return Expression{};
-  }
-
-  for (size_t r_idx = 0; r_idx < right.size(); ++r_idx) {
-    if (std::ranges::find(matched_right_indices, r_idx) ==
-        matched_right_indices.end()) {
-      right_rest.push_back(right[r_idx]);
-    }
-  }
-
-  if (left_rest.empty() || right_rest.empty()) {
-    const std::vector<Expression>& dropped =
-        left_rest.empty() ? right_rest : left_rest;
-    if (!std::ranges::all_of(dropped, [](const Expression& e) {
-          return ExpressionCannotThrow(e);
-        })) {
-      return Expression{};
-    }
-    if (common.size() == 1 && StaticallyNonBoolean(common[0])) {
-      return Expression{};
-    }
-    return CombineConjuncts(common);
-  }
-
-  return BinaryExpressionExp(
-      CombineConjuncts(common), BinaryOperation::kAnd,
-      BinaryExpressionExp(CombineConjuncts(left_rest), BinaryOperation::kOr,
-                          CombineConjuncts(right_rest)));
-}
-}  // namespace
-
-namespace {
-
-// Schema published by ExpressionRewriter::TryRewrite for rules that want to
-// resolve column types (see set_schema). Null outside a rewrite.
-thread_local const Schema* g_active_rewrite_schema = nullptr;
-
-const Schema* ActiveRewriteSchema() { return g_active_rewrite_schema; }
-
-}  // namespace
-
 ScopedActiveRewriteSchema::ScopedActiveRewriteSchema(const Schema* schema)
     : saved_(g_active_rewrite_schema) {
   g_active_rewrite_schema = schema;
 }
-
 ScopedActiveRewriteSchema::~ScopedActiveRewriteSchema() {
   g_active_rewrite_schema = saved_;
 }
-
-bool SafeToReduceEvaluationCountWithSchema(const Expression& expression,
+bool SafeToReduceEvaluationCountWithSchema(const E& expr,
                                            const Schema& schema) {
-  const ScopedActiveRewriteSchema schema_guard(&schema);
-  return SafeToReduceEvaluationCount(expression);
+  const ScopedActiveRewriteSchema scope(&schema);
+  return SafeToReduceEvaluationCount(expr);
 }
 
 namespace {
 
-bool SideCanBeDouble(const Expression& side, const Schema& schema);
+bool SafeDup(const E& e) { return SafeToReduceEvaluationCount(e); }
 
-bool SideCanBeDouble(const Expression& side, const Schema& schema) {
-  if (!side) {
+bool SideCanBeDouble(const E& side, const Schema& schema) {  // NOLINT
+  return side &&
+         ((HasType(side, TT::kConstantValue) &&
+           CVal(side).type == VT::kDouble) ||
+          AnyKid(side,
+                 [&](const E& ch) { return SideCanBeDouble(ch, schema); }) ||
+          ResType(side, schema) == TT::kDouble);
+}
+E TypedNullCast(TT tag, E expr) {
+  const char* name = (tag == TT::kBigInt || tag == TT::kInteger) ? "INT64"
+                     : tag == TT::kDouble                        ? "FLOAT64"
+                     : tag == TT::kNumeric                       ? "NUMERIC"
+                     : tag == TT::kDate                          ? "DATE"
+                     : tag == TT::kVarChar                       ? "VARCHAR"
+                     : tag == TT::kBytes                         ? "BYTES"
+                                                                 : nullptr;
+  return name != nullptr ? CastExp(std::move(expr), name) : E{};
+}
+E FoldedConstant(const E& expr, const Value& value) {
+  if (value.IsNull() && expr) {
+    const TT t = ActType(expr);
+    if (t == TT::kArray) {
+      return {};
+    }
+    if (E typed = TypedNullCast(t, Lit())) {
+      return typed;
+    }
+  }
+  return (!value.IsNull() && value.IsInterval() &&
+          IntervalValue::TryParse(value.value.varchar_value).HasValue())
+             ? IvExp(0, "", std::string(value.value.varchar_value))
+             : Lit(value);
+}
+
+bool IsPlainStr(const E& input) {
+  if (!input) {
     return false;
   }
-  // A DOUBLE literal anywhere in the subtree makes the expression's runtime
-  // value potentially NaN even when the schema-typed ResultType cannot be
-  // resolved (unknown columns throw).  Check this BEFORE the schema lookup.
-  if (side->Type() == TypeTag::kConstantValue &&
-      side->AsConstantValue().GetValue().type == ValueType::kDouble) {
+  if (HasType(input, TT::kConstantValue)) {
+    return !HasParam(input) &&
+           (CVal(input).IsNull() ||
+            (CVal(input).type == VT::kVarChar && !CVal(input).IsInterval()));
+  }
+  const Schema* s = NEmpS();
+  const auto r = s != nullptr ? ResolveSBType(input, *s) : OSB{};
+  return r && r->type == VT::kVarChar && !r->is_interval;
+}
+
+bool IsConstOrIv(const E& a) {
+  return HasType(a, TT::kConstantValue) || HasType(a, TT::kIntervalExp);
+}
+template <typename Fn>
+bool CaseAllBranches(const CaseExpression& c, Fn&& pred) {
+  return AllOf(c.when_clauses_,
+               [&](const auto& w) { return pred(w.second); }) &&
+         (!c.else_clause_ || pred(c.else_clause_));
+}
+template <typename Fn>
+E CaseMapBranches(const CaseExpression& c, Fn&& wrap) {
+  std::vector<std::pair<E, E>> w;
+  w.reserve(c.when_clauses_.size());
+  for (const auto& [cond, res] : c.when_clauses_) {
+    w.emplace_back(cond, wrap(res));
+  }
+  return CaseExp(std::move(w), wrap(c.else_clause_ ? c.else_clause_ : Lit()));
+}
+bool CaseMatchesElse(const CaseExpression& c) {
+  return c.else_clause_ && AllOf(c.when_clauses_, [&](const auto& w) {
+           const bool cm = HasType(w.second, TT::kConstantValue) &&
+                           HasType(c.else_clause_, TT::kConstantValue) &&
+                           (CVal(w.second).IsUnsigned() !=
+                                CVal(c.else_clause_).IsUnsigned() ||
+                            CVal(w.second).IsInterval() !=
+                                CVal(c.else_clause_).IsInterval());
+           return !cm && Same(w.second, c.else_clause_) && NoThrow(w.first) &&
+                  SafeDup(w.first);
+         });
+}
+
+E R_FoldClosed(const E& expr) {
+  if (HasParam(expr)) {
+    return {};
+  }
+  SOV folded = Eval0(expr);
+  return folded.HasValue() ? FoldedConstant(expr, folded.MoveValue()) : E{};
+}
+E R_FoldIn(const E& e) {
+  return (!HasParam(e) && AllKids(e, IsConst)) ? FoldLit(e) : E{};
+}
+E R_FoldFn(const E& e) {
+  const auto& fn = AsFn(e);
+  if (GetFunctionVolatility(fn.FuncName()) != Volatility::kImmutable) {
+    return {};
+  }
+  const bool vc =
+      fn.FuncName() == "__cast_vector" || fn.FuncName() == "__safe_cast_vector";
+  const bool ok = AllKids(e, [&](const E& a) {
+    return IsConstOrIv(a) || (vc && HasType(a, TT::kArrayExp) &&
+                              AllOf(AsArr(a).Elements(), IsConst));
+  });
+  return ok ? R_FoldClosed(e) : E{};
+}
+E R_SingIn(const E& e) {
+  const auto& in = AsIn(e);
+  const auto nsc = [](const E& op) {
+    return IsConst(op) && CVal(op).type != VT::kVarChar;
+  };
+  return (in.list_.size() == 1 && !IsNullC(in.list_.front()) &&
+          (nsc(in.child_) || nsc(in.list_.front())))
+             ? Bin(in.child_, BO::kEquals, in.list_.front())
+             : E{};
+}
+E R_BoolId(const E& expr, const EB& b) {
+  const BO op = AsBin(expr).Op();
+  if (op != BO::kAnd && op != BO::kOr) {
+    return {};
+  }
+  const bool absorb = op == BO::kOr;
+  const E& l = BL(b);
+  const E& r = BR(b);
+  bool lv = false, rv = false;
+  if (ConstantBool(l, &lv)) {
+    return lv == absorb ? Lit(Value(absorb)) : (NonBool(r) ? E{} : r);
+  }
+  if (ConstantBool(r, &rv)) {
+    return rv != absorb                  ? (NonBool(l) ? E{} : l)
+           : (!NonBool(l) && NoThrow(l)) ? Lit(Value(absorb))
+                                         : E{};
+  }
+  return {};
+}
+
+bool AllBranchesNumOrNull(const E& node, const Schema& ts) {  // NOLINT
+  if (!node) {
     return true;
   }
-  for (const Expression& child : ExpressionChildren(side)) {
-    if (SideCanBeDouble(child, schema)) {
-      return true;
+  const auto rec = [&](const E& x) { return AllBranchesNumOrNull(x, ts); };
+  if (HasType(node, TT::kCaseExp) ||
+      (HasType(node, TT::kFunctionCallExp) &&
+       WordIn(" coalesce ifnull greatest least iferror nullif nulliferror if ",
+              AsFn(node).FuncName()))) {
+    return !AnyWrapperBranch(node, [&](const E& s) { return !rec(s); });
+  }
+  return HasType(node, TT::kBinaryExp) && IsArithOrShift(AsBin(node).Op())
+             ? (rec(AsBin(node).Left()) && rec(AsBin(node).Right()))
+         : (HasType(node, TT::kUnaryExp) &&
+            (AsUn(node).Op() == UO::kMinus ||
+             AsUn(node).Op() == UO::kBitwiseNot))
+             ? rec(AsUn(node).Child())
+             : ([&] {
+                 const TT t = ResType(node, ts);
+                 return t == TT::kBigInt || t == TT::kInteger ||
+                        t == TT::kDouble || t == TT::kNumeric ||
+                        (t == TT::kInvalid && IsNullC(node));
+               }());
+}
+
+// Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
+E R_SimpCase(const E& expr) {
+  const auto& src = AsCase(expr);
+  std::vector<std::pair<E, E>> clauses;
+  clauses.reserve(src.when_clauses_.size());
+  E otherwise = src.else_clause_;
+  bool changed = false;
+  for (const auto& [cond, res] : src.when_clauses_) {
+    if (!IsConst(cond)) {
+      clauses.emplace_back(cond, res);
+      continue;
+    }
+    changed = true;
+    if (!CVal(cond).IsNull() && CVal(cond).Truthy()) {
+      otherwise = res;
+      break;
     }
   }
+  if (!changed) {
+    return {};
+  }
+  const Schema& ts = CurS();
+  const TT ot = ResType(expr, ts);
+  E simp = clauses.empty() ? (otherwise ? otherwise : Lit())
+                           : CaseExp(std::move(clauses), std::move(otherwise));
+  const TT st = ResType(simp, ts);
+  const bool null_c = IsNullC(simp);
+  if ((ot == TT::kDouble || ot == TT::kNumeric) && st != ot) {
+    return ((st == TT::kBigInt || st == TT::kInteger || null_c ||
+             (ot == TT::kDouble && st == TT::kNumeric)) &&
+            AllBranchesNumOrNull(simp, ts))
+               ? CastExp(std::move(simp),
+                         ot == TT::kDouble ? "FLOAT64" : "NUMERIC")
+               : E{};
+  }
+  if ((ot != TT::kDouble && st == TT::kDouble) ||
+      (ot != TT::kNumeric && st == TT::kNumeric) ||
+      (ot == TT::kInvalid && st != TT::kInvalid) ||
+      (ot != TT::kInvalid && st == TT::kInvalid && !null_c)) {
+    return {};
+  }
+  return (null_c && ot != TT::kInvalid)
+             ? ((ot == TT::kBigInt || ot == TT::kInteger ||
+                 ot == TT::kVarChar || ot == TT::kDate)
+                    ? TypedNullCast(ot, std::move(simp))
+                    : E{})
+             : simp;
+}
+
+E R_NotCmp(const EB& b) {
+  const auto& bin = AsBin(b.at("binary"));
+  const BO op = bin.Op();
+  if (!IsComparison(op)) {
+    return {};
+  }
+  const Schema* s = ActS();
+  if (op != BO::kEquals && op != BO::kNotEquals &&
+      (s == nullptr || SideCanBeDouble(bin.Left(), *s) ||
+       SideCanBeDouble(bin.Right(), *s) ||
+       ResType(bin.Left(), *s) == TT::kArray ||
+       ResType(bin.Right(), *s) == TT::kArray)) {
+    return {};
+  }
+  return Bin(BL(b), NegateComparison(op), BR(b));
+}
+E R_MulNeg1(const EB& b) {
+  const auto [m1, o] = MatchPair(BL(b), BR(b), [](const E& a, const E& x) {
+    int64_t v = 0;
+    return AsI64C(a, &v) && v == -1 && !IsConst(x) && IsNum(x) &&
+           !MayUnsigned(x);
+  });
+  return m1 != nullptr ? Un(*o, UO::kMinus) : E{};
+}
+E R_DblNeg(const EB& b) {
+  const E& c = b.at("child");
+  return (!NonNum(c) && IsDbl(c)) ? c : E{};
+}
+E R_DedupeIn(const E& e) {
+  const auto& in = AsIn(e);
+  VE items;
+  items.reserve(in.list_.size());
+  bool changed = false;
+  for (const E& item : in.list_) {
+    if (SafeDup(item) &&
+        AnyOf(items, [&](const E& k) { return Same(k, item); })) {
+      changed = true;
+    } else {
+      items.push_back(item);
+    }
+  }
+  return changed ? InExp(in.child_, std::move(items)) : E{};
+}
+E R_UnifCase(const E& e) {
+  return CaseMatchesElse(AsCase(e)) ? AsCase(e).else_clause_ : E{};
+}
+E LikeToCmp(const E& l, const E& pat_exp, BO target_op) {
+  if (!l || !HasType(pat_exp, TT::kConstantValue) || HasParam(pat_exp) ||
+      !IsPlainStr(l)) {
+    return {};
+  }
+  const Value& p = CVal(pat_exp);
+  return (!p.IsNull() && p.type == VT::kVarChar && !p.IsInterval() &&
+          !HasLikeWildcard(p.value.varchar_value) &&
+          !HasLikeEscape(p.value.varchar_value) &&
+          !TimestampShapedConstant(p.value.varchar_value))
+             ? Bin(l, target_op, pat_exp)
+             : E{};
+}
+E R_NotInNull(const EB& b) {
+  const auto& in = AsIn(b.at("in"));
+  VE nn;
+  nn.reserve(in.list_.size());
+  for (const E& item : in.list_) {
+    if (!IsNullC(item)) {
+      nn.push_back(item);
+    }
+  }
+  return nn.size() == in.list_.size() ? E{}
+         : nn.empty()
+             ? (NoThrow(in.child_) ? Lit() : E{})
+             : CaseExp({{nn.size() == 1 ? Bin(in.child_, BO::kEquals, nn[0])
+                                        : InExp(in.child_, std::move(nn)),
+                         Lit(Value(false))}},
+                       Lit());
+}
+E R_BoolEq(const E& e, const EB& b) {
+  const E& l = BL(b);
+  const E& r = BR(b);
+  if (AsBin(e).Op() != BO::kEquals || !IsConst(r) ||
+      !HasType(l, TT::kUnaryExp)) {
+    return {};
+  }
+  const Value& v = CVal(r);
+  const UO op = AsUn(l).Op();
+  if (v.IsNull() || v.type != VT::kInt64 ||
+      (v.value.int_value != 0 && v.value.int_value != 1) || !IsBoolUnary(op) ||
+      op == UO::kNot) {
+    return {};
+  }
+  return v.value.int_value == 1
+             ? l
+             : Un(AsUn(l).Child(), op == UO::kIsTrue      ? UO::kIsNotTrue
+                                   : op == UO::kIsNotTrue ? UO::kIsTrue
+                                   : op == UO::kIsFalse   ? UO::kIsNotFalse
+                                                          : UO::kIsFalse);
+}
+
+E SimpNullif(const E& expr, const E& a, const E& b, bool to_case) {
+  if (IsConst(a) && IsConst(b)) {
+    if (CVal(a).IsNull()) {
+      return FoldedConstant(expr, Value());
+    }
+    if (CVal(b).IsNull()) {
+      return a;
+    }
+    SOV eq = TryEvaluateBinary(BO::kEquals, CVal(a), CVal(b));
+    return eq.HasValue()
+               ? (eq.Value().Truthy() ? FoldedConstant(expr, Value()) : a)
+               : E{};
+  }
+  return Same(a, b)   ? ((NotDbl(a) && NoThrow(a) && SafeDup(a)) ? Lit() : E{})
+         : IsNullC(a) ? (IsConst(b) ? Lit() : E{})
+         : IsNullC(b) ? a
+         : (to_case && SafeDup(a))
+             ? CaseExp({{Bin(a, BO::kEquals, b), Lit()}}, a)
+             : E{};
+}
+E R_CoalNullif(const E& e) {
+  const auto& fn = AsFn(e);
+  if (IdEq(fn.FuncName(), "coalesce")) {
+    if (fn.Args().empty()) {
+      return {};
+    }
+    VE args;
+    for (const E& a : fn.Args()) {
+      if (!IsNullC(a) || a->ResultType(Schema{}).IsValid()) {
+        args.push_back(a);
+      }
+    }
+    return args.size() <= 1 ? (args.empty() ? Lit() : args[0])
+           : args.size() != fn.Args().size()
+               ? FnExp("coalesce", std::move(args))
+               : E{};
+  }
+  return (IdEq(fn.FuncName(), "nullif") && fn.Args().size() == 2)
+             ? SimpNullif(e, fn.Args()[0], fn.Args()[1], false)
+             : E{};
+}
+E R_JsonPath(const E& e) {
+  const auto& fn = AsFn(e);
+  const std::string name = AsciiToLower(fn.FuncName());
+  if (!WordIn(" json_extract json_query json_value json_extract_scalar "
+              "json_extract_array json_query_array json_value_array "
+              "json_extract_string_array json_exists ",
+              name) ||
+      fn.Args().empty() || fn.Args().size() > 2 ||
+      (name == "json_exists" && fn.Args().size() != 2)) {
+    return {};
+  }
+  const auto str_arg = [&](size_t i) -> const Value* {
+    const E& a = fn.Args()[i];
+    return (HasType(a, TT::kConstantValue) && !CVal(a).IsNull() &&
+            CVal(a).type == VT::kVarChar)
+               ? &CVal(a)
+               : nullptr;
+  };
+  const Value* jv = str_arg(0);
+  const Value* pv = fn.Args().size() == 2 ? str_arg(1) : nullptr;
+  if (jv == nullptr || (fn.Args().size() == 2 && pv == nullptr)) {
+    return {};
+  }
+  SOV res = EvaluateJsonFunctionCall(
+      fn.FuncName(), jv->value.varchar_value,
+      pv != nullptr ? SV(pv->value.varchar_value) : "$", jv->IsJson());
+  return res.HasValue() ? Lit(res.MoveValue()) : E{};
+}
+E R_JsonFam(const E& e) {
+  const auto& fn = AsFn(e);
+  if (!json_doc::family::IsJsonFamilyFunction(fn.FuncName())) {
+    return {};
+  }
+  std::vector<Value> args;
+  args.reserve(fn.Args().size());
+  for (const E& a : fn.Args()) {
+    if (!HasType(a, TT::kConstantValue)) {
+      return {};
+    }
+    args.push_back(CVal(a));
+  }
+  SOV f = json_doc::family::Evaluate(fn.FuncName(), args);
+  return f.HasValue() ? Lit(f.MoveValue()) : E{};
+}
+E FlattenFn(const FunctionCallExpression& fn, size_t min_n) {
+  if (fn.Args().size() < min_n) {
+    return {};
+  }
+  bool changed = false;
+  VE args;
+  for (const E& a : fn.Args()) {
+    if (HasType(a, TT::kFunctionCallExp) &&
+        AsFn(a).FuncName() == fn.FuncName() && !AsFn(a).Args().empty()) {
+      const auto& in = AsFn(a).Args();
+      args.insert(args.end(), in.begin(), in.end());
+      changed = true;
+    } else {
+      args.push_back(a);
+    }
+  }
+  return (changed && args.size() >= 2) ? FnExp(fn.FuncName(), std::move(args))
+                                       : E{};
+}
+E R_FactorAnd(const E& expr) {
+  const auto& bin = AsBin(expr);
+  const VE left = SplitConjuncts(bin.Left());
+  const VE right = SplitConjuncts(bin.Right());
+  if (left.empty() || right.empty()) {
+    return {};
+  }
+  VE common, l_rest, r_rest;
+  std::vector<bool> used_r(right.size(), false);
+  bool l_throw = false;
+  for (const E& l : left) {
+    bool found = false;
+    if (!l_throw && SafeDup(l)) {
+      bool r_throw = false;
+      for (size_t ri = 0; ri < right.size(); ++ri) {
+        if (!r_throw && !used_r[ri] && Same(l, right[ri])) {
+          used_r[ri] = true;
+          common.push_back(l);
+          found = true;
+          break;
+        }
+        r_throw |= !NoThrow(right[ri]);
+      }
+    }
+    if (!found) {
+      l_rest.push_back(l);
+    }
+    l_throw |= !NoThrow(l);
+  }
+  if (common.empty()) {
+    return {};
+  }
+  for (size_t ri = 0; ri < right.size(); ++ri) {
+    if (!used_r[ri]) {
+      r_rest.push_back(right[ri]);
+    }
+  }
+  if (l_rest.empty() || r_rest.empty()) {
+    return (AllOf(l_rest.empty() ? r_rest : l_rest, NoThrow) &&
+            (common.size() != 1 || !NonBool(common[0])))
+               ? CombineConjuncts(common)
+               : E{};
+  }
+  return Bin(CombineConjuncts(common), BO::kAnd,
+             Bin(CombineConjuncts(l_rest), BO::kOr, CombineConjuncts(r_rest)));
+}
+E MergeArrays(const VE& arrays) {
+  std::string et;
+  VE merged;
+  for (const E& el : arrays) {
+    if (!HasType(el, TT::kArrayExp)) {
+      return {};
+    }
+    const auto& arr = AsArr(el);
+    if (!arr.ElementSqlType().empty()) {
+      if (!et.empty() && et != arr.ElementSqlType()) {
+        return {};
+      }
+      et = arr.ElementSqlType();
+    }
+    merged.insert(merged.end(), arr.Elements().begin(), arr.Elements().end());
+  }
+  return ArrExp(std::move(merged), et);
+}
+E R_ArrFlat(const E& expr) {
+  const auto& fn = AsFn(expr);
+  if (IdEq(fn.FuncName(), "array_flatten") && fn.Args().size() == 1 &&
+      HasType(fn.Args()[0], TT::kArrayExp)) {
+    const auto& outer = AsArr(fn.Args()[0]);
+    return outer.Elements().empty() ? ArrExp({}, outer.ElementSqlType())
+                                    : MergeArrays(outer.Elements());
+  }
+  if (!IdEq(fn.FuncName(), "array_concat") || fn.Args().empty()) {
+    return {};
+  }
+  bool changed = false;
+  VE flat;
+  for (const E& arg : fn.Args()) {
+    if (HasType(arg, TT::kFunctionCallExp) &&
+        IdEq(AsFn(arg).FuncName(), "array_concat")) {
+      const auto& in = AsFn(arg).Args();
+      flat.insert(flat.end(), in.begin(), in.end());
+      changed = true;
+    } else {
+      flat.push_back(arg);
+    }
+  }
+  if (E m = MergeArrays(flat)) {
+    return m;
+  }
+  const auto is_arr = [](const E& a) { return HasType(a, TT::kArrayExp); };
+  if (flat.size() >= 2 && !AllOf(flat, is_arr)) {
+    VE ne;
+    for (const E& a : flat) {
+      if (!is_arr(a) || !AsArr(a).Elements().empty()) {
+        ne.push_back(a);
+      }
+    }
+    if (ne.size() != flat.size()) {
+      if (ne.size() != 1) {
+        return ne.empty() ? ArrExp({}) : FnExp("array_concat", std::move(ne));
+      }
+      const Schema* s = ActS();
+      const auto r = s != nullptr ? ResolveSBType(ne[0], *s) : OSB{};
+      if (is_arr(ne[0]) || (r && r->type == VT::kArray)) {
+        return ne[0];
+      }
+    }
+  }
+  return changed ? FnExp("array_concat", std::move(flat)) : E{};
+}
+bool MatchOrTerm(const E& d, E* tgt, VE* items) {
+  if (IsBinOp(d, BO::kEquals)) {
+    const auto [t, v] = MatchPair(
+        AsBin(d).Left(), AsBin(d).Right(),
+        [](const E& a, const E& c) { return !IsConst(a) && IsConst(c); });
+    if (t != nullptr && SafeDup(*t)) {
+      *tgt = *t;
+      *items = {*v};
+      return true;
+    }
+    return false;
+  }
+  if (HasType(d, TT::kInExp) && !IsConst(AsIn(d).child_) &&
+      !AsIn(d).list_.empty() && AllOf(AsIn(d).list_, IsConst) &&
+      SafeDup(AsIn(d).child_)) {
+    *tgt = AsIn(d).child_;
+    *items = AsIn(d).list_;
+    return true;
+  }
+  return false;
+}
+E R_OrToIn(const E& expr) {
+  const VE disj = SplitDisjuncts(expr);
+  if (disj.size() < 2) {
+    return {};
+  }
+  VE kept;
+  bool changed = false;
+  for (size_t i = 0; i < disj.size();) {
+    E tgt, t2;
+    VE items, more;
+    if (!MatchOrTerm(disj[i], &tgt, &items)) {
+      kept.push_back(disj[i++]);
+      continue;
+    }
+    size_t j = i + 1;
+    for (; j < disj.size() && MatchOrTerm(disj[j], &t2, &more) && Same(tgt, t2);
+         ++j) {
+      for (const E& it : more) {
+        if (!AnyOf(items, [&](const E& k) { return Same(k, it); })) {
+          items.push_back(it);
+        }
+      }
+    }
+    changed |= j > i + 1;
+    kept.push_back(j == i + 1         ? disj[i]
+                   : items.size() > 1 ? InExp(tgt, items)
+                                      : Bin(tgt, BO::kEquals, items[0]));
+    i = j;
+  }
+  return changed ? CombineDisjuncts(kept) : E{};
+}
+E ToIvExpr(StatusOr<IntervalValue> iv) {
+  StatusOr<std::string> t = iv.HasValue()
+                                ? iv.Value().TryToString()
+                                : StatusOr<std::string>(iv.GetStatus());
+  return t.HasValue() ? IvExp(0, "", t.MoveValue()) : E{};
+}
+E R_IvNorm(const E& expr) {
+  if (HasType(expr, TT::kFunctionCallExp)) {
+    const auto& fn = AsFn(expr);
+    if (fn.Args().size() != 1 || !HasType(fn.Args()[0], TT::kIntervalExp)) {
+      return {};
+    }
+    const auto& iv = AsIv(fn.Args()[0]).GetIntervalValue();
+    const auto& nm = fn.FuncName();
+    return nm == "justify_hours"      ? ToIvExpr(iv.TryJustifyHours())
+           : nm == "justify_days"     ? ToIvExpr(iv.TryJustifyDays())
+           : nm == "justify_interval" ? ToIvExpr(iv.TryJustifyInterval())
+                                      : E{};
+  }
+  if (!HasType(expr, TT::kBinaryExp)) {
+    return {};
+  }
+  const auto& bin = AsBin(expr);
+  const E& l = bin.Left();
+  const E& r = bin.Right();
+  int64_t k = 0;
+  if (bin.Op() == BO::kMultiply) {
+    const E* iv_e = MatchPair(l, r, [&](const E& a, const E& b) {
+                      return HasType(a, TT::kIntervalExp) && AsI64C(b, &k);
+                    }).first;
+    if (iv_e == nullptr) {
+      return {};
+    }
+    const auto& iv = AsIv(*iv_e);
+    int64_t sc = 0;
+    return !iv.RawAmount().empty()
+               ? ToIvExpr(iv.GetIntervalValue().TryMultiply(k))
+           : __builtin_mul_overflow(iv.Amount(), k, &sc)
+               ? E{}
+               : ToIvExpr(
+                     IntervalValue::TryParse(std::to_string(sc), iv.Unit()));
+  }
+  const bool add = bin.Op() == BO::kAdd;
+  if ((!add && bin.Op() != BO::kSubtract) || !HasType(l, TT::kIntervalExp) ||
+      !HasType(r, TT::kIntervalExp)) {
+    return {};
+  }
+  const auto& li = AsIv(l);
+  const auto& ri = AsIv(r);
+  if (li.RawAmount().empty() && ri.RawAmount().empty() &&
+      li.Unit() == ri.Unit()) {
+    int64_t folded = 0;
+    const std::string lu = AsciiToLower(li.Unit());
+    if ((add ? __builtin_add_overflow(li.Amount(), ri.Amount(), &folded)
+             : __builtin_sub_overflow(li.Amount(), ri.Amount(), &folded)) ||
+        !WordIn(" day hour minute second month year ", lu)) {
+      return {};
+    }
+    const auto p = IntervalValue::TryFromInteger(folded, lu);
+    return (p.HasValue() && p.Value().TryTotalNanos().HasValue())
+               ? IvExp(folded, li.Unit())
+               : E{};
+  }
+  return ToIvExpr(add ? li.GetIntervalValue().TryPlus(ri.GetIntervalValue())
+                      : li.GetIntervalValue().TryMinus(ri.GetIntervalValue()));
+}
+
+bool CaseSameConstType(const CaseExpression& c, bool no_param) {
+  std::optional<VT> seen;
+  return CaseAllBranches(c, [&](const E& b) {
+    if (!HasType(b, TT::kConstantValue) || (no_param && HasParam(b))) {
+      return false;
+    }
+    const Value& v = CVal(b);
+    if (!v.IsNull() && !seen) {
+      seen = v.type;
+    }
+    return v.IsNull() || *seen == v.type;
+  });
+}
+bool SafePushCase(const CaseExpression& c, const E& other, bool is_like) {
+  const auto inv_const = [&] {
+    if (is_like || !IsConst(other)) {
+      return false;
+    }
+    const Value& v = CVal(other);
+    constexpr int64_t kE = int64_t{1} << 53;
+    return v.IsNull() || v.type == VT::kDouble ||
+           (v.type == VT::kInt64 &&
+            (v.IsUnsigned()
+                 ? static_cast<uint64_t>(v.value.int_value) < uint64_t{kE}
+                 : (v.value.int_value > -kE && v.value.int_value < kE)));
+  };
+  const Schema* s = NEmpS();
+  if (s == nullptr) {
+    return inv_const() || CaseSameConstType(c, true);
+  }
   try {
-    return side->ResultType(schema).GetType() == TypeTag::kDouble;
-  } catch (const std::exception&) {
+    const TT ct = c.ResultType(*s).GetType();
+    return ct != TT::kInvalid && ct != TT::kNumeric &&
+           (ct != TT::kDouble || inv_const() ||
+            (!is_like && ResType(other, *s) == TT::kDouble) ||
+            CaseAllBranches(c, [&](const E& b) {
+              return !b || IsNullC(b) || ResType(b, *s) == TT::kDouble;
+            }));
+  } catch (...) {
     return false;
   }
 }
-
-Expression FoldedConstant(const Expression& expression, const Value& value) {
-  if (value.IsNull() && expression) {
-    try {
-      const Schema empty;
-      const Schema& schema =
-          ActiveRewriteSchema() != nullptr ? *ActiveRewriteSchema() : empty;
-      switch (expression->ResultType(schema).GetType()) {
-        case TypeTag::kBigInt:
-        case TypeTag::kInteger:
-          return CastExpressionExp(ConstantValueExp(Value()), "INT64");
-        case TypeTag::kDouble:
-          return CastExpressionExp(ConstantValueExp(Value()), "FLOAT64");
-        case TypeTag::kNumeric:
-          return CastExpressionExp(ConstantValueExp(Value()), "NUMERIC");
-        case TypeTag::kDate:
-          return CastExpressionExp(ConstantValueExp(Value()), "DATE");
-        case TypeTag::kVarChar:
-          return CastExpressionExp(ConstantValueExp(Value()), "VARCHAR");
-        case TypeTag::kArray:
-          // Folding a typed ARRAY expression to an untyped NULL loses its
-          // static TypeTag::kArray, which lets an enclosing CASE with a
-          // FLOAT64 sibling widen from kInvalid to kDouble.
-          return {};
-        default:
-          break;
+E R_PushCase(const E& expr) {
+  if (HasType(expr, TT::kUnaryExp)) {
+    const auto& u = AsUn(expr);
+    return (HasType(u.Child(), TT::kCaseExp) &&
+            (u.Op() == UO::kIsNull || u.Op() == UO::kIsNotNull))
+               ? CaseMapBranches(
+                     AsCase(u.Child()),
+                     [op = u.Op()](const E& b) { return Un(b, op); })
+               : E{};
+  }
+  if (HasType(expr, TT::kBinaryExp)) {
+    const auto& bin = AsBin(expr);
+    const BO op = bin.Op();
+    const bool is_like = op == BO::kLike || op == BO::kNotLike;
+    if (!IsCmpOrDistinct(op) && !is_like) {
+      return {};
+    }
+    const auto try_bin = [&](const E& ce, const E& o, bool lhs) -> E {
+      return (HasType(ce, TT::kCaseExp) && o && !HasType(o, TT::kCaseExp) &&
+              SafeDup(o) && (lhs || NoThrow(o)) &&
+              SafePushCase(AsCase(ce), o, is_like))
+                 ? CaseMapBranches(AsCase(ce),
+                                   [&](const E& b) {
+                                     return lhs ? Bin(b, op, o) : Bin(o, op, b);
+                                   })
+                 : E{};
+    };
+    E r = try_bin(bin.Left(), bin.Right(), true);
+    return r ? r : try_bin(bin.Right(), bin.Left(), false);
+  }
+  if (HasType(expr, TT::kInExp)) {
+    const auto& in = AsIn(expr);
+    return (HasType(in.child_, TT::kCaseExp) &&
+            AllOf(in.list_,
+                  [&](const E& it) {
+                    return SafeDup(it) &&
+                           SafePushCase(AsCase(in.child_), it, false);
+                  }))
+               ? CaseMapBranches(AsCase(in.child_),
+                                 [&](const E& b) { return InExp(b, in.list_); })
+               : E{};
+  }
+  if (!HasType(expr, TT::kCastExp)) {
+    return {};
+  }
+  const auto& c = AsCast(expr);
+  const std::string t = AsciiToLower(c.TargetTypeName());
+  return (HasType(c.Child(), TT::kCaseExp) &&
+          (t == "double" || t == "float64" ||
+           CaseSameConstType(AsCase(c.Child()), false)))
+             ? CaseMapBranches(AsCase(c.Child()),
+                               [&](const E& b) {
+                                 return CastExp(b, c.TargetTypeName(),
+                                                c.ReturnNullOnError());
+                               })
+             : E{};
+}
+E R_InnerJoinNN(const E& expr) {
+  const VE conjuncts = SplitConjuncts(expr);
+  bool changed = false;
+  VE result;
+  result.reserve(conjuncts.size());
+  const auto has = [](const VE& list, const E& cand) {
+    return AnyOf(list, [&](const E& e) {
+      return Same(e, cand) || AnyOf(SplitConjuncts(e),
+                                    [&](const E& s) { return Same(s, cand); });
+    });
+  };
+  for (const E& c : conjuncts) {
+    if (IsBinOp(c, BO::kEquals)) {
+      const E& l = AsBin(c).Left();
+      const E& r = AsBin(c).Right();
+      if (l && r && !IsConst(l) && !IsConst(r) && SafeDup(l) && SafeDup(r)) {
+        E lnn = Un(l, UO::kIsNotNull);
+        E rnn = Un(r, UO::kIsNotNull);
+        const bool nl = !has(conjuncts, lnn) && !has(result, lnn);
+        const bool nr = !has(conjuncts, rnn) && !has(result, rnn);
+        if (nl || nr) {
+          result.push_back(
+              Bin(c, BO::kAnd,
+                  (nl && nr) ? Bin(std::move(lnn), BO::kAnd, std::move(rnn))
+                             : std::move(nl ? lnn : rnn)));
+          changed = true;
+          continue;
+        }
       }
-    } catch (const std::exception& e) {
-      // Unresolved column references have no static type; fall back to plain
-      // NULL constant below.
-      (void)e;
+    }
+    result.push_back(c);
+  }
+  return changed ? CombineConjuncts(result) : E{};
+}
+E R_RegexPrefix(const E& expr) {
+  const auto& fn = AsFn(expr);
+  const std::string& name = fn.FuncName();
+  const bool full = name == "regexp_match";
+  if ((!full && name != "regexp_contains" && name != "regexp_like") ||
+      fn.Args().size() != 2 || !fn.Args()[0] || !IsConst(fn.Args()[1])) {
+    return {};
+  }
+  const Value& pat = CVal(fn.Args()[1]);
+  const E& in = fn.Args()[0];
+  std::string prefix, rem;
+  if (pat.type != VT::kVarChar || !IsPlainStr(in) || pat.IsCaseInsensitive() ||
+      CollationOfExpression(in) == Collation::kCaseInsensitive ||
+      (IsConst(in) && CVal(in).IsCaseInsensitive()) ||
+      !ExtractRegexPrefix(pat.value.varchar_value, prefix, rem)) {
+    return {};
+  }
+  if ((rem == "$" || (full && rem.empty())) &&
+      !TimestampShapedConstant(prefix)) {
+    return Bin(in, BO::kEquals, Lit(Value(std::string(prefix))));
+  }
+  return (!full && (rem == ".*" || rem.empty()) && !HasLikeWildcard(prefix) &&
+          !HasLikeEscape(prefix))
+             ? Bin(in, BO::kLike, Lit(Value(prefix + "%")))
+             : E{};
+}
+E R_DetCse(const E& expr) {
+  if (HasType(expr, TT::kFunctionCallExp)) {
+    const auto& fn = AsFn(expr);
+    const auto& a = fn.Args();
+    const std::string low = AsciiToLower(fn.FuncName());
+    if (GetFunctionVolatility(low) == Volatility::kImmutable && a.size() >= 2) {
+      if ((low == "coalesce" || low == "greatest" || low == "least" ||
+           (low == "ifnull" && a.size() == 2)) &&
+          AllOf(a, [&](const E& x) { return Same(a[0], x); }) &&
+          SafeDup(a[0])) {
+        return a[0];
+      }
+      if (low == "nullif" && a.size() == 2 && !IsConst(a[0]) &&
+          Same(a[0], a[1])) {
+        return SimpNullif(expr, a[0], a[1], false);
+      }
     }
   }
-  return ConstantValueExp(value);
+  if (HasType(expr, TT::kCaseExp)) {
+    const auto& c = AsCase(expr);
+    return (HasType(c.else_clause_, TT::kFunctionCallExp) &&
+            !c.when_clauses_.empty() &&
+            GetFunctionVolatility(AsFn(c.else_clause_).FuncName()) ==
+                Volatility::kImmutable &&
+            CaseMatchesElse(c))
+               ? c.else_clause_
+               : E{};
+  }
+  return {};
 }
+E R_CanonBool(const E& expr) {
+  const auto& bin = AsBin(expr);
+  if ((bin.Op() != BO::kEquals && bin.Op() != BO::kNotEquals) || !bin.Left() ||
+      !bin.Right()) {
+    return {};
+  }
+  const auto [sp, cp] = MatchPair(
+      bin.Left(), bin.Right(),
+      [](const E&, const E& x) { return HasType(x, TT::kConstantValue); });
+  if (sp == nullptr) {
+    return {};
+  }
+  const Value& c = CVal(*cp);
+  if (c.IsNull() || c.type != VT::kInt64 ||
+      (c.value.int_value != 0 && c.value.int_value != 1)) {
+    return {};
+  }
+  const E& s = *sp;
+  const bool bv =
+      HasType(s, TT::kInExp) ||
+      (HasType(s, TT::kBinaryExp) &&
+       (AsBin(s).Op() == BO::kAnd || AsBin(s).Op() == BO::kOr ||
+        IsComparison(AsBin(s).Op()))) ||
+      (HasType(s, TT::kUnaryExp) &&
+       (AsUn(s).Op() == UO::kIsNull || AsUn(s).Op() == UO::kIsNotNull ||
+        IsBoolUnary(AsUn(s).Op())));
+  return bv ? (((bin.Op() == BO::kEquals) == (c.value.int_value == 1))
+                   ? s
+                   : Un(s, UO::kNot))
+            : E{};
+}
+E R_DistOrAnd(const E& expr) {
+  const auto& bin = AsBin(expr);
+  const VE l = SplitConjuncts(bin.Left()), r = SplitConjuncts(bin.Right());
+  const bool la = l.size() > 1 && r.size() == 1;
+  const bool ra = r.size() > 1 && l.size() == 1;
+  if (!la && !ra) {
+    return {};
+  }
+  const VE& and_s = la ? l : r;
+  const E& o = la ? bin.Right() : bin.Left();
+  if (and_s.size() > 4 || !NoThrow(o) || !SafeDup(o) ||
+      !AllOf(and_s, NoThrow)) {
+    return {};
+  }
+  VE dist;
+  dist.reserve(and_s.size());
+  for (const E& c : and_s) {
+    dist.push_back(Bin(c, BO::kOr, o));
+  }
+  return CombineConjuncts(dist);
+}
+
+template <BO Op, bool (*IsId)(const E&)>
+E Id2(const EB& b) {
+  const auto [id, o] =
+      MatchPair(BL(b), BR(b), [](const E& a, const E&) { return IsId(a); });
+  return id != nullptr ? KeepNumId(*o, *id, Op) : E{};
+}
+template <BO T>
+E NotBin(const EB& b) {
+  return Bin(BL(b), T, BR(b));
+}
+template <UO T>
+E NotUn(const EB& b) {
+  return Un(BC(b), T);
+}
+template <BO T>
+E LkEq(const EB& b) {
+  return LikeToCmp(BL(b), b.at("pattern"), T);
+}
+template <bool R>
+E NestNull(const EB& b) {
+  const E& in = b.at("inner");
+  const UO op = AsUn(in).Op();
+  return ((op == UO::kIsNull || op == UO::kIsNotNull) && NoThrow(in))
+             ? Lit(Value(R))
+             : E{};
+}
+E Re(const EB& b, bool isub, bool osub) {
+  const E& in = b.at("inner");
+  int64_t av = 0, bv = 0;
+  if (!IsI64(in) || !AsI64C(b.at("first"), &av) ||
+      !AsI64C(b.at("second"), &bv)) {
+    return {};
+  }
+  const bool same = (isub == osub) ? ((av >= 0) == (bv >= 0))
+                    : isub         ? ((av <= 0) == (bv >= 0))
+                                   : ((av >= 0) == (bv <= 0));
+  const bool swap = isub && !osub;
+  const Value& va = CVal(b.at("first"));
+  const Value& vb = CVal(b.at("second"));
+  if (!same) {
+    return {};
+  }
+  SOV f = TryEvaluateBinary(isub == osub ? BO::kAdd : BO::kSubtract,
+                            swap ? vb : va, swap ? va : vb);
+  return f.HasValue() ? Bin(in, (isub && osub) ? BO::kSubtract : BO::kAdd,
+                            Lit(f.MoveValue()))
+                      : E{};
+}
+E R_Idemp(const EB& b) {
+  const E& x = b.at("x");
+  return (NonBool(x) || !SafeDup(x)) ? E{} : x;
+}
+E R_Absorb(const EB& b) {
+  const E& x = b.at("x");
+  return (!NoThrow(b.at("y")) || NonBool(x) || !SafeDup(x)) ? E{} : x;
+}
+E R_CanonCmp(const E& e, const EB& b) {
+  const BO op = AsBin(e).Op();
+  return (IsComparison(op) && IsConst(BL(b)) && !IsConst(BR(b)))
+             ? Bin(BR(b), FlipComparison(op), BL(b))
+             : E{};
+}
+E R_DblNot(const EB& b) { return NonBool(BC(b)) ? E{} : BC(b); }
+E R_DeMorgan(const EB& b) {
+  const BO op = AsBin(b.at("binary")).Op();
+  const E& l = BL(b);
+  const E& r = BR(b);
+  return ((op == BO::kAnd || op == BO::kOr) && !NonBool(l) && !NonBool(r))
+             ? Bin(Un(l, UO::kNot), op == BO::kAnd ? BO::kOr : BO::kAnd,
+                   Un(r, UO::kNot))
+             : E{};
+}
+E R_XorId(const EB& b) {
+  bool v = false;
+  const auto [c, o] = MatchPair(
+      BL(b), BR(b), [&](const E& x, const E&) { return ConstantBool(x, &v); });
+  return (c == nullptr || NonBool(*o)) ? E{} : (v ? Un(*o, UO::kNot) : *o);
+}
+E R_SubZero(const EB& b) {
+  return IsZero(BR(b)) ? KeepNumId(BL(b), BR(b), BO::kSubtract) : E{};
+}
+E R_DivOne(const EB& b) { return (IsOne(BR(b)) && IsDbl(BL(b))) ? BL(b) : E{}; }
+E R_CombAdd(const EB& b) {
+  const E& l = BL(b);
+  return (Same(l, BR(b)) && IsNum(l) && SafeDup(l) && (IsDbl(l) || AsI64C(l)))
+             ? Bin(l, BO::kMultiply, Lit(Value(2)))
+             : E{};
+}
+E R_DblBitNot(const EB& b) {
+  const E& ch = BC(b);
+  return (!NonNum(ch) && !IsDbl(ch) && (AsI64C(ch) || IsI64(ch))) ? ch : E{};
+}
+template <bool Widen>
+E ColCast(const E& e) {
+  const auto& o = AsCast(e);
+  const E& ch = o.Child();
+  if (!ch) {
+    return {};
+  }
+  if (Widen && HasType(ch, TT::kConstantValue)) {
+    SOV f = Eval0(e);
+    return (f.HasValue() && !f.Value().IsNull()) ? Lit(f.MoveValue()) : E{};
+  }
+  if (!HasType(ch, TT::kCastExp)) {
+    return {};
+  }
+  const auto& in = AsCast(ch);
+  const bool eq = Widen ? AsciiToUpper(in.TargetTypeName()) ==
+                              AsciiToUpper(o.TargetTypeName())
+                        : in.TargetTypeName() == o.TargetTypeName();
+  return (eq && in.ReturnNullOnError() == o.ReturnNullOnError())
+             ? (Widen ? CastExp(in.Child(), o.TargetTypeName(),
+                                o.ReturnNullOnError())
+                      : ch)
+             : E{};
+}
+E R_NullifCase(const E& e) {
+  const auto& f = AsFn(e);
+  return (f.FuncName() == "nullif" && f.Args().size() == 2)
+             ? SimpNullif(e, f.Args()[0], f.Args()[1], true)
+             : E{};
+}
+E R_NullEq(const E& e, const EB& b) {
+  const BO op = AsBin(e).Op();
+  return ((op == BO::kEquals || op == BO::kNotEquals) && IsNullC(BR(b)) &&
+          NoThrow(BL(b)))
+             ? Lit()
+             : E{};
+}
+template <bool IsGL>
+E R_FlatFn(const E& e) {
+  const auto& fn = AsFn(e);
+  return (IsGL ? (fn.FuncName() == "greatest" || fn.FuncName() == "least")
+               : (fn.FuncName() == "concat"))
+             ? FlattenFn(fn, IsGL ? 1 : 2)
+             : E{};
+}
+E R_InNull(const E& e) {
+  const auto& in = AsIn(e);
+  return (in.list_.size() == 1 && IsNullC(in.list_[0]) && NoThrow(in.child_))
+             ? Lit()
+             : E{};
+}
+E R_XorExp(const EB& b) {
+  const E& l = BL(b);
+  const E& r = BR(b);
+  return (SafeDup(l) && SafeDup(r) && !NonBool(l) && !NonBool(r))
+             ? Bin(Bin(l, BO::kOr, r), BO::kAnd,
+                   Un(Bin(l, BO::kAnd, r), UO::kNot))
+             : E{};
+}
+E R_StrFold(const E& e) {
+  const auto& f = AsFn(e);
+  return (WordIn(" substring substr instr strpos lpad rpad concat length "
+                 "char_length character_length octet_length byte_length ",
+                 AsciiToLower(f.FuncName())) &&
+          AllOf(f.Args(), IsConstOrIv))
+             ? FoldLit(e)
+             : E{};
+}
+E R_EmptyIn(const E& e) {
+  const auto& in = AsIn(e);
+  return (in.list_.empty() && IsConst(in.child_)) ? Lit(Value(false)) : E{};
+}
+E R_AbsAbs(const E& e) {
+  const auto& a = AsFn(e).Args();
+  return (AsFn(e).FuncName() == "abs" && a.size() == 1 &&
+          HasType(a[0], TT::kFunctionCallExp) && AsFn(a[0]).FuncName() == "abs")
+             ? a[0]
+             : E{};
+}
+E R_PowId(const E& e) {
+  const auto& f = AsFn(e);
+  return ((f.FuncName() == "pow" || f.FuncName() == "power") &&
+          f.Args().size() == 2 && f.Args()[0] && IsOne(f.Args()[1]) &&
+          IsNum(f.Args()[0]))
+             ? CastExp(f.Args()[0], "FLOAT64")
+             : E{};
+}
+template <bool I, bool O>
+E Re_(const EB& b) {
+  return Re(b, I, O);
+}
+
 }  // namespace
 
 const ExpressionRuleSet& ExpressionRuleSet::Default() {
   static const ExpressionRuleSet rules = [] {
     using namespace expression_dsl;
     ExpressionRuleSet built;
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (boolean_identity_short_circuit_sound)
-    built.Add(ExpressionRule(
-        "fold_binary",
-        AnyBinary(Is(TypeTag::kConstantValue, "left"),
-                  Is(TypeTag::kConstantValue, "right")),
-        [](const Expression& expression, const ExpressionBindings&) {
-          // Parameter slots share Type() with constants. Folding them to a
-          // value would freeze the fill-time literal.
-          if (ContainsParameterSlot(expression)) {
-            return Expression{};
-          }
-          if (StatusOr<Value> folded = expression->TryEvaluate(Row(), Schema());
-
-              folded.HasValue()) {
-            return FoldedConstant(expression, folded.MoveValue());
-          }
-
-          return Expression{};
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (boolean_identity_short_circuit_sound)
-    built.Add(ExpressionRule(
-        "fold_unary", AnyUnary(Is(TypeTag::kConstantValue, "child")),
-        [](const Expression& expression, const ExpressionBindings&) {
-          if (ContainsParameterSlot(expression)) {
-            return Expression{};
-          }
-          if (StatusOr<Value> folded = expression->TryEvaluate(Row(), Schema());
-
-              folded.HasValue()) {
-            return FoldedConstant(expression, folded.MoveValue());
-          }
-
-          return Expression{};
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (in_and_join_notnull_rules_sound)
-    built.Add(ExpressionRule(
-        "fold_in", Is(TypeTag::kInExp),
-        [](const Expression& expression, const ExpressionBindings&) {
-          const std::vector<Expression> children =
-              ExpressionChildren(expression);
-          if (!std::ranges::all_of(children, IsConstant)) {
-            return Expression{};
-          }
-          if (ContainsParameterSlot(expression)) {
-            return Expression{};
-          }
-          if (StatusOr<Value> folded = expression->TryEvaluate(Row(), Schema());
-
-              folded.HasValue()) {
-            return ConstantValueExp(folded.MoveValue());
-          }
-
-          return Expression{};
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (greatest_concat_array_cast_cse_sound)
-    built.Add(ExpressionRule(
-        "fold_function", Is(TypeTag::kFunctionCallExp),
-        [](const Expression& expression, const ExpressionBindings&) {
-          const auto& fn = expression->AsFunctionCallExpression();
-          if (GetFunctionVolatility(fn.FuncName()) != Volatility::kImmutable) {
-            return Expression{};
-          }
-          const auto is_literal = [](const Expression& arg) {
-            return arg && (arg->Type() == TypeTag::kConstantValue ||
-                           arg->Type() == TypeTag::kIntervalExp);
-          };
-          const bool is_vector_cast = fn.FuncName() == "__cast_vector" ||
-                                      fn.FuncName() == "__safe_cast_vector";
-          const auto is_foldable_arg = [&](const Expression& arg) {
-            if (is_literal(arg)) {
-              return true;
-            }
-            if (is_vector_cast && arg && arg->Type() == TypeTag::kArrayExp) {
-              return std::ranges::all_of(arg->AsArrayExpression().Elements(),
-                                         IsConstant);
-            }
-            return false;
-          };
-          if (!std::ranges::all_of(ExpressionChildren(expression),
-                                   is_foldable_arg)) {
-            return Expression{};
-          }
-          if (ContainsParameterSlot(expression)) {
-            return Expression{};
-          }
-          if (StatusOr<Value> folded = expression->TryEvaluate(Row(), Schema());
-
-              folded.HasValue()) {
-            return FoldedConstant(expression, folded.MoveValue());
-          }
-
-          return Expression{};
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (in_and_join_notnull_rules_sound)
-    built.Add(ExpressionRule(
-        "singleton_in", Is(TypeTag::kInExp),
-        [](const Expression& expression, const ExpressionBindings&) {
-          const auto& in = expression->AsInExpression();
-          if (in.list_.size() != 1) {
-            return Expression{};
-          }
-          if (IsConstant(in.list_.front()) &&
-              in.list_.front()->AsConstantValue().GetValue().IsNull()) {
-            return Expression{};
-          }
-          const auto non_string_constant = [](const Expression& operand) {
-            return IsConstant(operand) &&
-                   operand->AsConstantValue().GetValue().type !=
-                       ValueType::kVarChar;
-          };
-          if (!non_string_constant(in.child_) &&
-              !non_string_constant(in.list_.front())) {
-            return Expression{};
-          }
-          return BinaryExpressionExp(in.child_, BinaryOperation::kEquals,
-                                     in.list_.front());
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (canonicalize_comparison_and_boolean_sound)
-    built.Add(ExpressionRule(
-        "canonicalize_comparison", AnyBinary(Any("left"), Any("right")),
-        [](const Expression& expression, const ExpressionBindings& bindings) {
-          const auto& binary = expression->AsBinaryExpression();
-          if (!IsComparison(binary.Op()) || !IsConstant(bindings.at("left")) ||
-              IsConstant(bindings.at("right"))) {
-            return Expression{};
-          }
-          return BinaryExpressionExp(bindings.at("right"),
-                                     FlipComparison(binary.Op()),
-                                     bindings.at("left"));
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (boolean_identity_short_circuit_sound)
-    built.Add(ExpressionRule(
-        "boolean_identity", AnyBinary(Any("left"), Any("right")),
-        [](const Expression& expression, const ExpressionBindings& bindings) {
-          const auto operation = expression->AsBinaryExpression().Op();
-          bool left = false;
-          bool right = false;
-          const bool has_left = ConstantBool(bindings.at("left"), &left);
-          const bool has_right = ConstantBool(bindings.at("right"), &right);
-          // The AST reference short-circuits only when the LEFT operand
-          // already decides the result.  Folding decided-by-left to a
-          // constant is always safe; folding `x AND FALSE` / `x OR TRUE`
-          // drops x and must not erase a throw it could raise
-          // (oracle-found: `CAST(NaN AS INT64) != -inf OR TRUE`).
-          if (operation == BinaryOperation::kAnd) {
-            if (has_left && left) {
-              if (StaticallyNonBoolean(bindings.at("right"))) {
-                return Expression{};
-              }
-              return bindings.at("right");
-            }
-            if (has_right && right) {
-              if (StaticallyNonBoolean(bindings.at("left"))) {
-                return Expression{};
-              }
-              return bindings.at("left");
-            }
-            if (has_left && !left) {
-              return ConstantValueExp(Value(false));
-            }
-            if (has_right && !right &&
-                !StaticallyNonBoolean(bindings.at("left")) &&
-                ExpressionCannotThrow(bindings.at("left"))) {
-              return ConstantValueExp(Value(false));
-            }
-          }
-          if (operation == BinaryOperation::kOr) {
-            if (has_left && !left) {
-              if (StaticallyNonBoolean(bindings.at("right"))) {
-                return Expression{};
-              }
-              return bindings.at("right");
-            }
-            if (has_right && !right) {
-              if (StaticallyNonBoolean(bindings.at("left"))) {
-                return Expression{};
-              }
-              return bindings.at("left");
-            }
-            if (has_left && left) {
-              return ConstantValueExp(Value(true));
-            }
-            if (has_right && right &&
-                !StaticallyNonBoolean(bindings.at("left")) &&
-                ExpressionCannotThrow(bindings.at("left"))) {
-              return ConstantValueExp(Value(true));
-            }
-          }
-          return Expression{};
-        }));
-    // Lean proof: lean/TinylambOpt/ThreeValued.lean (double_negation_sound)
-    built.Add(ExpressionRule(
-        "double_negation",
-        Unary(UnaryOperation::kNot, Unary(UnaryOperation::kNot, Any("child"))),
-        [](const Expression&, const ExpressionBindings& bindings) {
-          const Expression& child = bindings.at("child");
-          if (StaticallyNonBoolean(child)) {
-            return Expression{};
-          }
-          return child;
-        }));
-    // Lean proof: lean/TinylambOpt/ThreeValued.lean
-    //   (de_morgan_and_sound, de_morgan_or_sound)
-    built.Add(ExpressionRule(
-        "de_morgan",
-        Unary(UnaryOperation::kNot,
-              AnyBinary(Any("left"), Any("right"), "binary")),
-        [](const Expression&, const ExpressionBindings& bindings) {
-          const auto operation =
-              bindings.at("binary")->AsBinaryExpression().Op();
-          if (operation != BinaryOperation::kAnd &&
-              operation != BinaryOperation::kOr) {
-            return Expression{};
-          }
-          const Expression& left = bindings.at("left");
-          const Expression& right = bindings.at("right");
-          // Pushing NOT onto statically non-BOOL operands of AND/OR would
-          // introduce "NOT requires a BOOL operand" errors not present in the
-          // original expression.
-          if (StaticallyNonBoolean(left) || StaticallyNonBoolean(right)) {
-            return Expression{};
-          }
-          return BinaryExpressionExp(
-              UnaryExpressionExp(left, UnaryOperation::kNot),
-              operation == BinaryOperation::kAnd ? BinaryOperation::kOr
-                                                 : BinaryOperation::kAnd,
-              UnaryExpressionExp(right, UnaryOperation::kNot));
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (case_and_if_pushdown_rules_sound)
-    built.Add(ExpressionRule(
-        "simplify_case", Is(TypeTag::kCaseExp),
-        [](const Expression& expression, const ExpressionBindings&) {
-          const auto& source = expression->AsCaseExpression();
-          std::vector<std::pair<Expression, Expression>> clauses;
-          clauses.reserve(source.when_clauses_.size());
-          Expression otherwise = source.else_clause_;
-          bool changed = false;
-          for (const auto& [condition, result] : source.when_clauses_) {
-            if (!IsConstant(condition)) {
-              clauses.emplace_back(condition, result);
-              continue;
-            }
-            changed = true;
-            const Value value = condition->AsConstantValue().GetValue();
-            if (value.IsNull() || !value.Truthy()) {
-              continue;
-            }
-            otherwise = result;
-            break;
-          }
-          if (!changed) {
-            return Expression{};
-          }
-          const Schema empty_schema;
-          const Schema& type_schema = ActiveRewriteSchema() != nullptr
-                                          ? *ActiveRewriteSchema()
-                                          : empty_schema;
-          auto safe_type = [&](const Expression& e) -> TypeTag {
-            if (!e) {
-              return TypeTag::kInvalid;
-            }
-            try {
-              return e->ResultType(type_schema).GetType();
-            } catch (...) {
-              return TypeTag::kInvalid;
-            }
-          };
-          const TypeTag orig_type = safe_type(expression);
-          const bool orig_is_double = (orig_type == TypeTag::kDouble);
-          const bool orig_is_numeric = (orig_type == TypeTag::kNumeric);
-          Expression simplified =
-              clauses.empty()
-                  ? (otherwise ? otherwise : ConstantValueExp(Value()))
-                  : CaseExpressionExp(std::move(clauses), std::move(otherwise));
-          const TypeTag simp_type = safe_type(simplified);
-          const bool simp_is_double = (simp_type == TypeTag::kDouble);
-          const bool simp_is_numeric = (simp_type == TypeTag::kNumeric);
-          const bool simp_is_null_const =
-              IsConstant(simplified) &&
-              simplified->AsConstantValue().GetValue().IsNull();
-          const bool simp_is_int =
-              simp_type == TypeTag::kBigInt || simp_type == TypeTag::kInteger;
-          auto all_branches_numeric_or_null =
-              [&](const auto& self, const Expression& node) -> bool {
-            if (!node) {
-              return true;
-            }
-            if (node->Type() == TypeTag::kCaseExp) {
-              const auto& inner = node->AsCaseExpression();
-              for (const auto& w : inner.when_clauses_) {
-                if (!self(self, w.second)) {
-                  return false;
-                }
-              }
-              return self(self, inner.else_clause_);
-            }
-            if (node->Type() == TypeTag::kBinaryExp) {
-              const auto& bin = node->AsBinaryExpression();
-              switch (bin.Op()) {
-                case BinaryOperation::kAdd:
-                case BinaryOperation::kSubtract:
-                case BinaryOperation::kMultiply:
-                case BinaryOperation::kDivide:
-                case BinaryOperation::kModulo:
-                case BinaryOperation::kShiftLeft:
-                case BinaryOperation::kShiftRight:
-                  return self(self, bin.Left()) && self(self, bin.Right());
-                default:
-                  break;
-              }
-            }
-            if (node->Type() == TypeTag::kUnaryExp) {
-              const auto& un = node->AsUnaryExpression();
-              if (un.Op() == UnaryOperation::kMinus ||
-                  un.Op() == UnaryOperation::kBitwiseNot) {
-                return self(self, un.Child());
-              }
-            }
-            if (node->Type() == TypeTag::kFunctionCallExp) {
-              const auto& fn = node->AsFunctionCallExpression();
-              const std::string& fn_name = fn.FuncName();
-              if (fn_name == "coalesce" || fn_name == "ifnull" ||
-                  fn_name == "greatest" || fn_name == "least" ||
-                  fn_name == "iferror") {
-                return std::ranges::all_of(
-                    fn.Args(),
-                    [&](const Expression& arg) { return self(self, arg); });
-              }
-              if ((fn_name == "nullif" || fn_name == "nulliferror") &&
-                  !fn.Args().empty()) {
-                return self(self, fn.Args()[0]);
-              }
-              if (fn_name == "if" && fn.Args().size() >= 3) {
-                return self(self, fn.Args()[1]) && self(self, fn.Args()[2]);
-              }
-            }
-            const TypeTag t = safe_type(node);
-            if (t == TypeTag::kBigInt || t == TypeTag::kInteger ||
-                t == TypeTag::kDouble || t == TypeTag::kNumeric) {
-              return true;
-            }
-            return t == TypeTag::kInvalid && IsConstant(node) &&
-                   node->AsConstantValue().GetValue().IsNull();
-          };
-          if (orig_is_double && !simp_is_double) {
-            if ((!simp_is_int && !simp_is_numeric && !simp_is_null_const) ||
-                !all_branches_numeric_or_null(all_branches_numeric_or_null,
-                                              simplified)) {
-              return Expression{};
-            }
-            simplified = CastExpressionExp(std::move(simplified), "FLOAT64");
-          } else if (orig_is_numeric && !simp_is_numeric) {
-            if ((!simp_is_int && !simp_is_null_const) ||
-                !all_branches_numeric_or_null(all_branches_numeric_or_null,
-                                              simplified)) {
-              return Expression{};
-            }
-            simplified = CastExpressionExp(std::move(simplified), "NUMERIC");
-          } else if ((!orig_is_double && simp_is_double) ||
-                     (!orig_is_numeric && simp_is_numeric) ||
-                     (orig_type == TypeTag::kInvalid &&
-                      simp_type != TypeTag::kInvalid) ||
-                     (orig_type != TypeTag::kInvalid &&
-                      simp_type == TypeTag::kInvalid && !simp_is_null_const)) {
-            return Expression{};
-          } else if (simp_is_null_const && orig_type != TypeTag::kInvalid) {
-            // Folding a typed CASE (e.g. CASE WHEN FALSE THEN x ELSE NULL END)
-            // to an untyped NULL loses its static type, which can cause an
-            // enclosing CASE/NULLIF with a FLOAT64 sibling to widen to FLOAT64.
-            switch (orig_type) {
-              case TypeTag::kBigInt:
-              case TypeTag::kInteger:
-                simplified = CastExpressionExp(std::move(simplified), "INT64");
-                break;
-              case TypeTag::kVarChar:
-                simplified =
-                    CastExpressionExp(std::move(simplified), "VARCHAR");
-                break;
-              case TypeTag::kDate:
-                simplified = CastExpressionExp(std::move(simplified), "DATE");
-                break;
-              default:
-                return Expression{};
-            }
-          }
-          return simplified;
-        }));
-    // Lean proof: lean/TinylambOpt/ThreeValued.lean
-    //   (not_comparison_unsound_on_nan)
-    built.Add(ExpressionRule(
-        "not_comparison",
-        Unary(UnaryOperation::kNot,
-              AnyBinary(Any("left"), Any("right"), "binary")),
-        [](const Expression&, const ExpressionBindings& bindings) {
-          const auto operation =
-              bindings.at("binary")->AsBinaryExpression().Op();
-          if (!IsComparison(operation)) {
-            return Expression{};
-          }
-          // Ordered comparisons on doubles are IEEE-unordered against NaN:
-          // the AST reference evaluates every ordered NaN comparison to
-          // FALSE, so NOT(x < y) is TRUE where x >= y would be FALSE.
-          // Negation of ordered comparisons is therefore skipped unless a
-          // rewrite schema is in scope (`ActiveRewriteSchema() != nullptr`)
-          // and neither operand can evaluate to DOUBLE or ARRAY.
-          switch (operation) {
-            case BinaryOperation::kEquals:
-            case BinaryOperation::kNotEquals:
-              break;
-            default: {
-              if (ActiveRewriteSchema() == nullptr) {
-                return Expression{};
-              }
-              // StaticallyDouble() cannot see DOUBLE literals buried under a
-              // column-typed expression (unknown columns throw out of
-              // ResultType), so probe the operand subtrees for anything that
-              // can evaluate to a double / NaN (oracle-found: NOT(NaN > 0)
-              // became NaN <= 0, flipping TRUE to FALSE).
-              const Expression& bin = bindings.at("binary");
-              const Expression& left = bin->AsBinaryExpression().Left();
-              const Expression& right = bin->AsBinaryExpression().Right();
-              const auto side_is_array = [&](const Expression& side) {
-                if (!side) {
-                  return false;
-                }
-                try {
-                  return side->ResultType(*ActiveRewriteSchema()).GetType() ==
-                         TypeTag::kArray;
-                } catch (const std::exception&) {
-                  return false;
-                }
-              };
-              if (StaticallyDouble(bindings.at("left")) ||
-                  StaticallyDouble(bindings.at("right")) ||
-                  SubtreeHasDoubleLiteral(left) ||
-                  SubtreeHasDoubleLiteral(right) ||
-                  (ActiveRewriteSchema() != nullptr &&
-                   (SideCanBeDouble(left, *ActiveRewriteSchema()) ||
-                    SideCanBeDouble(right, *ActiveRewriteSchema()) ||
-                    side_is_array(left) || side_is_array(right)))) {
-                return Expression{};
-              }
-              break;
-            }
-          }
-          return BinaryExpressionExp(bindings.at("left"),
-                                     NegateComparison(operation),
-                                     bindings.at("right"));
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (null_and_like_rules_sound)
-    built.Add(ExpressionRule(
-        "not_like",
-        Unary(UnaryOperation::kNot,
-              Binary(BinaryOperation::kLike, Any("left"), Any("right"))),
-        [](const Expression&, const ExpressionBindings& bindings) {
-          return BinaryExpressionExp(bindings.at("left"),
-                                     BinaryOperation::kNotLike,
-                                     bindings.at("right"));
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (null_and_like_rules_sound)
-    built.Add(ExpressionRule(
-        "not_not_like",
-        Unary(UnaryOperation::kNot,
-              Binary(BinaryOperation::kNotLike, Any("left"), Any("right"))),
-        [](const Expression&, const ExpressionBindings& bindings) {
-          return BinaryExpressionExp(bindings.at("left"),
-                                     BinaryOperation::kLike,
-                                     bindings.at("right"));
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (null_and_like_rules_sound)
-    built.Add(ExpressionRule(
-        "not_is_null",
-        Unary(UnaryOperation::kNot,
-              Unary(UnaryOperation::kIsNull, Any("child"))),
-        [](const Expression&, const ExpressionBindings& bindings) {
-          return UnaryExpressionExp(bindings.at("child"),
-                                    UnaryOperation::kIsNotNull);
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (null_and_like_rules_sound)
-    built.Add(ExpressionRule(
-        "not_is_not_null",
-        Unary(UnaryOperation::kNot,
-              Unary(UnaryOperation::kIsNotNull, Any("child"))),
-        [](const Expression&, const ExpressionBindings& bindings) {
-          return UnaryExpressionExp(bindings.at("child"),
-                                    UnaryOperation::kIsNull);
-        }));
-    // Lean proof: lean/TinylambOpt/SetJoinAndScalarRewrites.lean
-    //   (xor_rules_three_valued_sound)
-    built.Add(ExpressionRule(
-        "xor_boolean_identity",
-        Binary(BinaryOperation::kXor, Any("left"), Any("right")),
-        [](const Expression&, const ExpressionBindings& bindings) {
-          bool left = false;
-          bool right = false;
-          const bool has_left = ConstantBool(bindings.at("left"), &left);
-          const bool has_right = ConstantBool(bindings.at("right"), &right);
-          if (has_right) {
-            // x XOR TRUE -> NOT x and x XOR FALSE -> x both presume the
-            // surviving side is boolean-valued; a statically non-boolean
-            // operand (e.g. an INT64 literal) keeps its XOR error semantics.
-            if (StaticallyNonBoolean(bindings.at("left"))) {
-              return Expression{};
-            }
-            if (right) {
-              return UnaryExpressionExp(bindings.at("left"),
-                                        UnaryOperation::kNot);
-            }
-            return bindings.at("left");
-          }
-          if (has_left) {
-            if (StaticallyNonBoolean(bindings.at("right"))) {
-              return Expression{};
-            }
-            if (left) {
-              return UnaryExpressionExp(bindings.at("right"),
-                                        UnaryOperation::kNot);
-            }
-            return bindings.at("right");
-          }
-          return Expression{};
-        }));
-    // Lean proof: lean/TinylambOpt/ThreeValued.lean (and_idempotent_sound)
-    built.Add(ExpressionRule(
-        "and_idempotent", Binary(BinaryOperation::kAnd, Any("x"), Any("x")),
-        [](const Expression&, const ExpressionBindings& bindings) {
-          const Expression& x = bindings.at("x");
-          if (StaticallyNonBoolean(x) || !SafeToReduceEvaluationCount(x)) {
-            return Expression{};
-          }
-          return x;
-        }));
-    // Lean proof: lean/TinylambOpt/ThreeValued.lean (or_idempotent_sound)
-    built.Add(ExpressionRule(
-        "or_idempotent", Binary(BinaryOperation::kOr, Any("x"), Any("x")),
-        [](const Expression&, const ExpressionBindings& bindings) {
-          const Expression& x = bindings.at("x");
-          if (StaticallyNonBoolean(x) || !SafeToReduceEvaluationCount(x)) {
-            return Expression{};
-          }
-          return x;
-        }));
-    // Absorption laws (x AND (x OR y) -> x, etc.).  Value-identical under
-    // Kleene 3-valued logic, but they DROP y: the AST short-circuits only
-    // when x decides, so when x is UNKNOWN/FALSE-but-undecided it still
-    // evaluates y, and a raising y (oracle-found: `(NULL AND CAST(-inf AS
-    // INT64) <= c) OR NULL`) must not be erased.  Fire only if y is total.
-    // Furthermore, x must be safe to reduce evaluations and cannot be
-    // non-boolean.
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (guarded_short_circuit_absorption)
-    built.Add(ExpressionRule(
-        "absorption_and",
-        Binary(BinaryOperation::kAnd, Any("x"),
-               Binary(BinaryOperation::kOr, Any("x"), Any("y"))),
-        [](const Expression&, const ExpressionBindings& bindings) {
-          const Expression& x = bindings.at("x");
-          if (!ExpressionCannotThrow(bindings.at("y")) ||
-              StaticallyNonBoolean(x) || !SafeToReduceEvaluationCount(x)) {
-            return Expression{};
-          }
-          return x;
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (guarded_short_circuit_absorption)
-    built.Add(ExpressionRule(
-        "absorption_and_reversed",
-        Binary(BinaryOperation::kAnd,
-               Binary(BinaryOperation::kOr, Any("x"), Any("y")), Any("x")),
-        [](const Expression&, const ExpressionBindings& bindings) {
-          const Expression& x = bindings.at("x");
-          if (!ExpressionCannotThrow(bindings.at("y")) ||
-              StaticallyNonBoolean(x) || !SafeToReduceEvaluationCount(x)) {
-            return Expression{};
-          }
-          return x;
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (guarded_short_circuit_absorption)
-    built.Add(ExpressionRule(
-        "absorption_or",
-        Binary(BinaryOperation::kOr, Any("x"),
-               Binary(BinaryOperation::kAnd, Any("x"), Any("y"))),
-        [](const Expression&, const ExpressionBindings& bindings) {
-          const Expression& x = bindings.at("x");
-          if (!ExpressionCannotThrow(bindings.at("y")) ||
-              StaticallyNonBoolean(x) || !SafeToReduceEvaluationCount(x)) {
-            return Expression{};
-          }
-          return x;
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (guarded_short_circuit_absorption)
-    built.Add(ExpressionRule(
-        "absorption_or_reversed",
-        Binary(BinaryOperation::kOr,
-               Binary(BinaryOperation::kAnd, Any("x"), Any("y")), Any("x")),
-        [](const Expression&, const ExpressionBindings& bindings) {
-          const Expression& x = bindings.at("x");
-          if (!ExpressionCannotThrow(bindings.at("y")) ||
-              StaticallyNonBoolean(x) || !SafeToReduceEvaluationCount(x)) {
-            return Expression{};
-          }
-          return x;
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (int64_identities_negation_and_abs_sound)
-    built.Add(ExpressionRule(
-        "identity_add_zero",
-        Binary(BinaryOperation::kAdd, Any("left"), Any("right")),
-        [](const Expression&, const ExpressionBindings& bindings) {
-          const Expression& left = bindings.at("left");
-          const Expression& right = bindings.at("right");
-          if (IsZero(left)) {
-            return PreserveNumericIdentity(right, left, BinaryOperation::kAdd);
-          }
-          if (IsZero(right)) {
-            return PreserveNumericIdentity(left, right, BinaryOperation::kAdd);
-          }
-          return Expression{};
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (int64_identities_negation_and_abs_sound)
-    built.Add(ExpressionRule(
-        "identity_subtract_zero",
-        Binary(BinaryOperation::kSubtract, Any("left"), Any("right")),
-        [](const Expression&, const ExpressionBindings& bindings) {
-          const Expression& left = bindings.at("left");
-          const Expression& right = bindings.at("right");
-          // A negative-zero subtrahend is rejected by IsZero: x - (-0.0)
-          // equals x + 0.0, which flips a -0.0 survivor to +0.0.
-          if (!IsZero(right)) {
-            return Expression{};
-          }
-          return PreserveNumericIdentity(left, right,
-                                         BinaryOperation::kSubtract);
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (int64_identities_negation_and_abs_sound)
-    built.Add(ExpressionRule(
-        "identity_multiply_one",
-        Binary(BinaryOperation::kMultiply, Any("left"), Any("right")),
-        [](const Expression&, const ExpressionBindings& bindings) {
-          const Expression& left = bindings.at("left");
-          const Expression& right = bindings.at("right");
-          if (IsOne(left)) {
-            return PreserveNumericIdentity(right, left,
-                                           BinaryOperation::kMultiply);
-          }
-          if (IsOne(right)) {
-            return PreserveNumericIdentity(left, right,
-                                           BinaryOperation::kMultiply);
-          }
-          return Expression{};
-        }));
-    // Lean proof: lean/TinylambOpt/FloatIdentities.lean
-    // (identity_divide_one_sound)
-    built.Add(ExpressionRule(
-        "identity_divide_one",
-        Binary(BinaryOperation::kDivide, Any("left"), Any("right")),
-        [](const Expression&, const ExpressionBindings& bindings) {
-          if (!IsOne(bindings.at("right"))) {
-            return Expression{};
-          }
-          // Unknown columns may be text, and INT64 division promotes to
-          // DOUBLE. Only a proven DOUBLE result can keep its type and errors.
-          if (!StaticallyDouble(bindings.at("left"))) {
-            return Expression{};
-          }
-          return bindings.at("left");
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (int64_identities_negation_and_abs_sound)
-    built.Add(ExpressionRule(
-        "canonicalize_add_negative_constant",
-        Binary(BinaryOperation::kAdd, Any("left"),
-               Is(TypeTag::kConstantValue, "right")),
-        [](const Expression&, const ExpressionBindings& bindings) {
-          if (IsConstant(bindings.at("left")) ||
-              StaticallyNonNumeric(bindings.at("left")) ||
-              MayBeUnsigned(bindings.at("left"))) {
-            return Expression{};
-          }
-          const std::optional<int64_t> value =
-              NegativeInt64Constant(bindings.at("right"));
-          if (!value) {
-            return Expression{};
-          }
-          return BinaryExpressionExp(bindings.at("left"),
-                                     BinaryOperation::kSubtract,
-                                     ConstantValueExp(Value(-*value)));
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (int64_identities_negation_and_abs_sound)
-    built.Add(ExpressionRule(
-        "canonicalize_subtract_negative_constant",
-        Binary(BinaryOperation::kSubtract, Any("left"),
-               Is(TypeTag::kConstantValue, "right")),
-        [](const Expression&, const ExpressionBindings& bindings) {
-          if (IsConstant(bindings.at("left")) ||
-              StaticallyNonNumeric(bindings.at("left")) ||
-              MayBeUnsigned(bindings.at("left"))) {
-            return Expression{};
-          }
-          const std::optional<int64_t> value =
-              NegativeInt64Constant(bindings.at("right"));
-          if (!value) {
-            return Expression{};
-          }
-          return BinaryExpressionExp(bindings.at("left"), BinaryOperation::kAdd,
-                                     ConstantValueExp(Value(-*value)));
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (int64_identities_negation_and_abs_sound)
-    built.Add(ExpressionRule(
-        "multiply_by_negative_one",
-        Binary(BinaryOperation::kMultiply, Any("left"), Any("right")),
-        [](const Expression&, const ExpressionBindings& bindings) {
-          const Expression& left = bindings.at("left");
-          const Expression& right = bindings.at("right");
-          const auto is_negative_one = [](const Expression& candidate) {
-            if (!IsInt64Constant(candidate)) {
-              return false;
-            }
-            const Value value = candidate->AsConstantValue().GetValue();
-            return !value.IsUnsigned() && value.value.int_value == -1;
-          };
-          if (is_negative_one(left) && !IsConstant(right) &&
-              StaticallyNumeric(right) && !MayBeUnsigned(right)) {
-            return UnaryExpressionExp(right, UnaryOperation::kMinus);
-          }
-          if (is_negative_one(right) && !IsConstant(left) &&
-              StaticallyNumeric(left) && !MayBeUnsigned(left)) {
-            return UnaryExpressionExp(left, UnaryOperation::kMinus);
-          }
-          return Expression{};
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (int64_identities_negation_and_abs_sound)
-    built.Add(ExpressionRule(
-        "combine_repeated_addend",
-        Binary(BinaryOperation::kAdd, Any("left"), Any("right")),
-        [](const Expression&, const ExpressionBindings& bindings) {
-          const Expression& left = bindings.at("left");
-          if (!Same(left, bindings.at("right")) || !StaticallyNumeric(left) ||
-              !SafeToReduceEvaluationCount(left)) {
-            return Expression{};
-          }
-          // This guard is conservative: the rule also sees untyped and
-          // scalar shapes where `x + x` and `x * 2` can end in different
-          // overflow diagnostics (the operator symbol differs even when both
-          // raise). RewriteTypedArithmetic applies the same rewrite only to
-          // statically numeric COLUMN operands, for which the current binary
-          // evaluator treats doubling identically under either spelling; that
-          // narrower rule is intentional, not a bypass of this one.
-          if (!StaticallyDouble(left) && !IsInt64Constant(left)) {
-            return Expression{};
-          }
-          return BinaryExpressionExp(left, BinaryOperation::kMultiply,
-                                     ConstantValueExp(Value(2)));
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (int64_identities_negation_and_abs_sound)
-    built.Add(ExpressionRule(
-        "double_negation_arithmetic",
-        Unary(UnaryOperation::kMinus,
-              Unary(UnaryOperation::kMinus, Any("child"))),
-        [](const Expression&, const ExpressionBindings& bindings) {
-          // -INT64_MIN raises "integer overflow in unary minus" at runtime,
-          // so eliminating the negation around that constant would turn a
-          // throwing tree into a value. Foldable siblings below produce the
-          // constant before this rule fires (bottom-up), which is exactly
-          // how the constant reaches here.
-          // Likewise, unary minus requires a numeric operand, so non-numeric
-          // inputs raise invalid argument and must not be erased.
-          const Expression& child = bindings.at("child");
-          if (StaticallyNonNumeric(child)) {
-            return Expression{};
-          }
-          if (IsInt64Constant(child)) {
-            const Value val = child->AsConstantValue().GetValue();
-            if (val.IsUnsigned()) {
-              if (static_cast<uint64_t>(val.value.int_value) > 0) {
-                return Expression{};
-              }
-            } else if (val.value.int_value ==
-                       std::numeric_limits<int64_t>::min()) {
-              return Expression{};
-            }
-          }
-          // The constant check above only sees literals.  A DYNAMIC INT64
-          // child can hold INT64_MIN at runtime, so dropping the negations
-          // would erase a throwing evaluation (oracle-found: `-(-col_i)`
-          // with col_i = INT64_MIN throws in the AST but not folded).
-          // Double negation is exact and total, so it stays foldable.
-          if (!StaticallyDouble(child)) {
-            return Expression{};
-          }
-          return child;
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (int64_identities_negation_and_abs_sound)
-    built.Add(ExpressionRule(
-        "double_bitwise_negation",
-        Unary(UnaryOperation::kBitwiseNot,
-              Unary(UnaryOperation::kBitwiseNot, Any("child"))),
-        [](const Expression&, const ExpressionBindings& bindings) {
-          const Expression& child = bindings.at("child");
-          if (StaticallyNonNumeric(child) || StaticallyDouble(child)) {
-            return Expression{};
-          }
-          if (IsInt64Constant(child) || StaticallyInt64(child)) {
-            return child;
-          }
-          return Expression{};
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (int64_reassociate_all_four_rules_sound,
-    //    int64_reassoc_opposite_sign_overflow_bug)
-    built.Add(ExpressionRule(
-        "reassociate_add_constants",
-        Binary(BinaryOperation::kAdd,
-               Binary(BinaryOperation::kAdd, Any("inner"),
-                      Is(TypeTag::kConstantValue, "first")),
-               Is(TypeTag::kConstantValue, "second")),
-        [](const Expression&, const ExpressionBindings& bindings) {
-          if (!StaticallyInt64(bindings.at("inner")) ||
-              !IsInt64Constant(bindings.at("first")) ||
-              !IsInt64Constant(bindings.at("second")) ||
-              ContainsParameterSlot(bindings.at("first")) ||
-              ContainsParameterSlot(bindings.at("second"))) {
-            return Expression{};
-          }
-          // INT64 add/sub is not associative around overflow. Reassociating
-          // `(x + a) + b -> x + (a + b)` (or the subtract twin) can elide the
-          // intermediate `x + a` overflow, changing throw-vs-value (oracle-
-          // found: `(-1 + INT64_MIN)` folded away its "integer overflow").
-          // That is sound only when a and b share a sign, so overflow is
-          // monotone and both associations raise on exactly the same rows.
-          const int64_t a = bindings.at("first")
-                                ->AsConstantValue()
-                                .GetValue()
-                                .value.int_value;
-          const int64_t b = bindings.at("second")
-                                ->AsConstantValue()
-                                .GetValue()
-                                .value.int_value;
-          if ((a >= 0) != (b >= 0)) {
-            return Expression{};
-          }
-          StatusOr<Value> folded = TryEvaluateBinary(
-              BinaryOperation::kAdd,
-              bindings.at("first")->AsConstantValue().GetValue(),
-              bindings.at("second")->AsConstantValue().GetValue());
-          if (!folded.HasValue()) {
-            return Expression{};
-          }
-          return BinaryExpressionExp(bindings.at("inner"),
-                                     BinaryOperation::kAdd,
-                                     ConstantValueExp(folded.MoveValue()));
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (int64_reassociate_all_four_rules_sound)
-    built.Add(ExpressionRule(
-        "reassociate_subtract_constants",
-        Binary(BinaryOperation::kSubtract,
-               Binary(BinaryOperation::kSubtract, Any("inner"),
-                      Is(TypeTag::kConstantValue, "first")),
-               Is(TypeTag::kConstantValue, "second")),
-        [](const Expression&, const ExpressionBindings& bindings) {
-          if (!StaticallyInt64(bindings.at("inner")) ||
-              !IsInt64Constant(bindings.at("first")) ||
-              !IsInt64Constant(bindings.at("second")) ||
-              ContainsParameterSlot(bindings.at("first")) ||
-              ContainsParameterSlot(bindings.at("second"))) {
-            return Expression{};
-          }
-          // See reassociate_add_constants: `(x - a) - b -> x - (a + b)` is
-          // overflow-safe only when a and b share a sign.
-          const int64_t a = bindings.at("first")
-                                ->AsConstantValue()
-                                .GetValue()
-                                .value.int_value;
-          const int64_t b = bindings.at("second")
-                                ->AsConstantValue()
-                                .GetValue()
-                                .value.int_value;
-          if ((a >= 0) != (b >= 0)) {
-            return Expression{};
-          }
-          StatusOr<Value> folded = TryEvaluateBinary(
-              BinaryOperation::kAdd,
-              bindings.at("first")->AsConstantValue().GetValue(),
-              bindings.at("second")->AsConstantValue().GetValue());
-          if (!folded.HasValue()) {
-            return Expression{};
-          }
-          return BinaryExpressionExp(bindings.at("inner"),
-                                     BinaryOperation::kSubtract,
-                                     ConstantValueExp(folded.MoveValue()));
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (in_and_join_notnull_rules_sound)
-    built.Add(ExpressionRule(
-        "dedupe_in_list", Is(TypeTag::kInExp),
-        [](const Expression& expression, const ExpressionBindings&) {
-          const auto& in = expression->AsInExpression();
-          std::vector<Expression> items;
-          items.reserve(in.list_.size());
-          bool changed = false;
-          for (const Expression& item : in.list_) {
-            // Dropping a duplicate removes one evaluation of the item; for a
-            // volatile term (RAND/UUID/...) that changes the result
-            // distribution, so unsafe terms are never deduplicated.  Same()
-            // implies identical safety, so checking the incoming item covers
-            // every pair this rule could merge.
-            if (!SafeToReduceEvaluationCount(item)) {
-              items.push_back(item);
-              continue;
-            }
-            if (std::ranges::any_of(items, [&](const Expression& kept) {
-                  if (IsConstant(kept) && IsConstant(item) &&
-                      kept->AsConstantValue().GetValue().Collation() !=
-                          item->AsConstantValue().GetValue().Collation()) {
-                    return false;
-                  }
-                  return Same(kept, item);
-                })) {
-              changed = true;
-              continue;
-            }
-            items.push_back(item);
-          }
-          if (!changed) {
-            return Expression{};
-          }
-          return InExpressionExp(in.child_, std::move(items));
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (case_and_if_pushdown_rules_sound)
-    built.Add(ExpressionRule(
-        "uniform_case_result", Is(TypeTag::kCaseExp),
-        [](const Expression& expression, const ExpressionBindings&) {
-          const auto& source = expression->AsCaseExpression();
-          if (!source.else_clause_) {
-            return Expression{};
-          }
-          for (const auto& [condition, result] : source.when_clauses_) {
-            if (!Same(result, source.else_clause_)) {
-              return Expression{};
-            }
-            // ToString equality alone would fold `THEN 1.0 ELSE 1` or
-            // `THEN 0 ELSE CAST(0 AS UINT64)` and hand back the ELSE's
-            // ValueType/tag; the taken branch's runtime type and signedness/
-            // collation tag drive numeric promotion and operator semantics
-            // upstream, so constants must agree in type and tag as well as
-            // text.
-            if (result->Type() == TypeTag::kConstantValue &&
-                source.else_clause_->Type() == TypeTag::kConstantValue) {
-              const Value& lhs_val = result->AsConstantValue().GetValue();
-              const Value& rhs_val =
-                  source.else_clause_->AsConstantValue().GetValue();
-              if (lhs_val.type != rhs_val.type ||
-                  lhs_val.IsUnsigned() != rhs_val.IsUnsigned() ||
-                  lhs_val.IsInterval() != rhs_val.IsInterval() ||
-                  lhs_val.Collation() != rhs_val.Collation()) {
-                return Expression{};
-              }
-            }
-            // Collapsing drops every condition evaluation; a throwing
-            // condition (oracle-found: CAST(NaN AS INT64) = 0) or volatile
-            // condition must survive or the rewrite erases an error or
-            // side-effect.
-            if (!ExpressionCannotThrow(condition) ||
-                !SafeToReduceEvaluationCount(condition)) {
-              return Expression{};
-            }
-          }
-          return source.else_clause_;
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (null_and_like_rules_sound)
-    auto like_to_comparison = [](const Expression& left,
-                                 const Expression& pattern_expr,
-                                 BinaryOperation target_op) -> Expression {
-      if (!left || !pattern_expr ||
-          pattern_expr->Type() != TypeTag::kConstantValue ||
-          ContainsParameterSlot(pattern_expr)) {
-        return Expression{};
-      }
-      if (left->Type() == TypeTag::kConstantValue) {
-        if (ContainsParameterSlot(left)) {
-          return Expression{};
-        }
-        const Value& lv = left->AsConstantValue().GetValue();
-        if (!lv.IsNull() &&
-            (lv.type != ValueType::kVarChar || lv.IsInterval())) {
-          return Expression{};
-        }
-      } else {
-        const Schema* active_schema = ActiveRewriteSchema();
-        if (active_schema == nullptr || active_schema->ColumnCount() == 0) {
-          return Expression{};
-        }
-        const auto resolved =
-            TryResolveSchemaBoundNonThrowingType(left, *active_schema);
-        if (!resolved || resolved->type != ValueType::kVarChar ||
-            resolved->is_interval) {
-          return Expression{};
-        }
-      }
-      const Value pattern = pattern_expr->AsConstantValue().GetValue();
-      if (pattern.IsNull() || pattern.type != ValueType::kVarChar ||
-          pattern.IsInterval()) {
-        return Expression{};
-      }
-      if (HasLikeWildcard(pattern.value.varchar_value) ||
-          HasLikeEscape(pattern.value.varchar_value) ||
-          TimestampShapedConstant(pattern.value.varchar_value) ||
-          IsStructJson(pattern.value.varchar_value)) {
-        return Expression{};
-      }
-      return BinaryExpressionExp(left, target_op, pattern_expr);
+    using Rw = ExpressionRule::Rewrite;
+    const auto add = [&](const char* n, ExpressionPattern p, Rw fn,
+                         bool root = false) {
+      built.Add(ExpressionRule(n, std::move(p), std::move(fn), root));
     };
-    built.Add(ExpressionRule(
-        "like_equality",
-        Binary(BinaryOperation::kLike, Any("left"),
-               Is(TypeTag::kConstantValue, "pattern")),
-        [like_to_comparison](const Expression&,
-                             const ExpressionBindings& bindings) {
-          return like_to_comparison(bindings.at("left"), bindings.at("pattern"),
-                                    BinaryOperation::kEquals);
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (null_and_like_rules_sound)
-    built.Add(ExpressionRule(
-        "not_like_equality",
-        Binary(BinaryOperation::kNotLike, Any("left"),
-               Is(TypeTag::kConstantValue, "pattern")),
-        [like_to_comparison](const Expression&,
-                             const ExpressionBindings& bindings) {
-          return like_to_comparison(bindings.at("left"), bindings.at("pattern"),
-                                    BinaryOperation::kNotEquals);
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (null_and_like_rules_sound)
-    built.Add(ExpressionRule(
-        "is_null_of_null_check",
-        Unary(UnaryOperation::kIsNull, Is(TypeTag::kUnaryExp, "inner")),
-        [](const Expression&, const ExpressionBindings& bindings) {
-          const auto inner_op = bindings.at("inner")->AsUnaryExpression().Op();
-          if (inner_op != UnaryOperation::kIsNull &&
-              inner_op != UnaryOperation::kIsNotNull) {
-            return Expression{};
-          }
-          // `(x IS NULL) IS NULL -> FALSE` drops x; only sound when x cannot
-          // raise (mirror of is_not_null_of_null_check).
-          if (!ExpressionCannotThrow(bindings.at("inner"))) {
-            return Expression{};
-          }
-          return ConstantValueExp(Value(false));
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (null_and_like_rules_sound)
-    built.Add(ExpressionRule(
-        "is_not_null_of_null_check",
-        Unary(UnaryOperation::kIsNotNull, Is(TypeTag::kUnaryExp, "inner")),
-        [](const Expression&, const ExpressionBindings& bindings) {
-          const auto inner_op = bindings.at("inner")->AsUnaryExpression().Op();
-          if (inner_op != UnaryOperation::kIsNull &&
-              inner_op != UnaryOperation::kIsNotNull) {
-            return Expression{};
-          }
-          // `(x IS NULL) IS NOT NULL -> TRUE` drops x: only sound when x
-          // cannot raise (oracle-found: CAST(-inf AS INT64) erased).
-          if (!ExpressionCannotThrow(bindings.at("inner"))) {
-            return Expression{};
-          }
-          return ConstantValueExp(Value(true));
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (int64_reassociate_all_four_rules_sound)
-    built.Add(ExpressionRule(
-        "reassociate_subtract_add_constants",
-        Binary(BinaryOperation::kAdd,
-               Binary(BinaryOperation::kSubtract, Any("inner"),
-                      Is(TypeTag::kConstantValue, "first")),
-               Is(TypeTag::kConstantValue, "second")),
-        [](const Expression&, const ExpressionBindings& bindings) {
-          if (!StaticallyInt64(bindings.at("inner")) ||
-              !IsInt64Constant(bindings.at("first")) ||
-              !IsInt64Constant(bindings.at("second")) ||
-              ContainsParameterSlot(bindings.at("first")) ||
-              ContainsParameterSlot(bindings.at("second"))) {
-            return Expression{};
-          }
-          // `(x - a) + b -> x + (b - a)`: the two addends applied to x are
-          // -a and +b, so overflow is monotone (and the intermediate
-          // `x - a` cannot be the sole raiser) only when they share a sign.
-          // Opposite signs let it elide `INT64_MIN - 1` (oracle-found).
-          const int64_t a = bindings.at("first")
-                                ->AsConstantValue()
-                                .GetValue()
-                                .value.int_value;
-          const int64_t b = bindings.at("second")
-                                ->AsConstantValue()
-                                .GetValue()
-                                .value.int_value;
-          if (!((a <= 0) == (b >= 0))) {
-            return Expression{};
-          }
-          StatusOr<Value> folded = TryEvaluateBinary(
-              BinaryOperation::kSubtract,
-              bindings.at("second")->AsConstantValue().GetValue(),
-              bindings.at("first")->AsConstantValue().GetValue());
-          if (!folded.HasValue()) {
-            return Expression{};
-          }
-          return BinaryExpressionExp(bindings.at("inner"),
-                                     BinaryOperation::kAdd,
-                                     ConstantValueExp(folded.MoveValue()));
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (greatest_concat_array_cast_cse_sound)
-    built.Add(ExpressionRule(
-        "collapse_nested_identical_cast", Is(TypeTag::kCastExp),
-        [](const Expression& expression, const ExpressionBindings&) {
-          const auto& outer = expression->AsCastExpression();
-          if (!outer.Child() || outer.Child()->Type() != TypeTag::kCastExp) {
-            return Expression{};
-          }
-          const auto& inner = outer.Child()->AsCastExpression();
-          if (inner.TargetTypeName() != outer.TargetTypeName() ||
-              inner.ReturnNullOnError() != outer.ReturnNullOnError()) {
-            return Expression{};
-          }
-          return outer.Child();
-        }));
-    // Lean proof: lean/TinylambOpt/SetJoinAndScalarRewrites.lean
-    //   (three_valued_distributive_and_absorption_sound)
-    built.Add(ExpressionRule(
-        "factor_or_common_and", AnyBinary(Any("left"), Any("right")),
-        [](const Expression& expression, const ExpressionBindings&) {
-          return FactorCommonAndImpl(expression);
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (int64_reassociate_all_four_rules_sound)
-    built.Add(ExpressionRule(
-        "reassociate_add_subtract_constants",
-        Binary(BinaryOperation::kSubtract,
-               Binary(BinaryOperation::kAdd, Any("inner"),
-                      Is(TypeTag::kConstantValue, "first")),
-               Is(TypeTag::kConstantValue, "second")),
-        [](const Expression&, const ExpressionBindings& bindings) {
-          if (!StaticallyInt64(bindings.at("inner")) ||
-              !IsInt64Constant(bindings.at("first")) ||
-              !IsInt64Constant(bindings.at("second")) ||
-              ContainsParameterSlot(bindings.at("first")) ||
-              ContainsParameterSlot(bindings.at("second"))) {
-            return Expression{};
-          }
-          // `(x + a) - b -> x + (a - b)`: addends +a and -b share a sign only
-          // when (a >= 0) == (b <= 0); otherwise the intermediate `x + a`
-          // overflow can be elided (see reassociate_add_constants).
-          const int64_t a = bindings.at("first")
-                                ->AsConstantValue()
-                                .GetValue()
-                                .value.int_value;
-          const int64_t b = bindings.at("second")
-                                ->AsConstantValue()
-                                .GetValue()
-                                .value.int_value;
-          if (!((a >= 0) == (b <= 0))) {
-            return Expression{};
-          }
-          StatusOr<Value> folded = TryEvaluateBinary(
-              BinaryOperation::kSubtract,
-              bindings.at("first")->AsConstantValue().GetValue(),
-              bindings.at("second")->AsConstantValue().GetValue());
-          if (!folded.HasValue()) {
-            return Expression{};
-          }
-          return BinaryExpressionExp(bindings.at("inner"),
-                                     BinaryOperation::kAdd,
-                                     ConstantValueExp(folded.MoveValue()));
-        }));
-    // NOTE: "complementary_absorption" rules (x AND (NOT x OR y) -> x AND y)
-    // were removed: they are valid only in two-valued logic and produce wrong
-    // results under SQL three-valued logic (x = NULL, y = FALSE gives
-    // UNKNOWN on the left side but FALSE on the right).
-
-    // nullif(a, b) -> CASE WHEN a = b THEN NULL ELSE a END
-    // Lean proof: lean/TinylambOpt/SetJoinAndScalarRewrites.lean
-    //   (coalesce_and_nullif_rules_sound)
-    built.Add(ExpressionRule(
-        "nullif_to_case", Is(TypeTag::kFunctionCallExp, "expr"),
-        [](const Expression& expression, const ExpressionBindings&) {
-          const auto& fn = expression->AsFunctionCallExpression();
-          if (fn.FuncName() != "nullif" || fn.Args().size() != 2) {
-            return Expression{};
-          }
-          if (IsConstant(fn.Args()[0]) && IsConstant(fn.Args()[1])) {
-            const Value& val_a = fn.Args()[0]->AsConstantValue().GetValue();
-            const Value& val_b = fn.Args()[1]->AsConstantValue().GetValue();
-            if (val_a.IsNull()) {
-              return FoldedConstant(expression, Value());
-            }
-            if (val_b.IsNull()) {
-              return fn.Args()[0];
-            }
-            auto eq = TryEvaluateBinary(BinaryOperation::kEquals, val_a, val_b);
-            if (eq.HasValue()) {
-              if (eq.Value().Truthy()) {
-                return FoldedConstant(expression, Value());
-              }
-              return fn.Args()[0];
-            }
-            return Expression{};
-          }
-          if (Same(fn.Args()[0], fn.Args()[1])) {
-            // nullif(a, a) -> NULL drops a; only sound when a cannot raise,
-            // is not volatile, and cannot evaluate to NaN (NaN = NaN is false
-            // in SQL).
-            if (!StaticallyProvesNonDouble(fn.Args()[0]) ||
-                !ExpressionCannotThrow(fn.Args()[0]) ||
-                !SafeToReduceEvaluationCount(fn.Args()[0])) {
-              return Expression{};
-            }
-            return ConstantValueExp(Value());
-          }
-          if (IsConstant(fn.Args()[0]) &&
-              fn.Args()[0]->AsConstantValue().GetValue().IsNull()) {
-            // Dropping the second argument must not remove a throwing
-            // evaluation (oracle-found: nullif(NULL, 2971756592411605 % 0)
-            // folded to NULL instead of raising "modulo by zero").
-            if (!IsConstant(fn.Args()[1])) {
-              return Expression{};
-            }
-            return ConstantValueExp(Value());
-          }
-          if (IsConstant(fn.Args()[1]) &&
-              fn.Args()[1]->AsConstantValue().GetValue().IsNull()) {
-            return fn.Args()[0];
-          }
-          if (!SafeToReduceEvaluationCount(fn.Args()[0])) {
-            return Expression{};
-          }
-          return CaseExpressionExp(
-              {{BinaryExpressionExp(fn.Args()[0], BinaryOperation::kEquals,
-                                    fn.Args()[1]),
-                ConstantValueExp(Value())}},
-              fn.Args()[0]);
-        }));
-
-    // x = NULL -> NULL (removed: rewriting this to `x IS NULL` destroyed
-    // three-valued logic.  `x = NULL` is UNKNOWN for every row, so the
-    // honest constant result is the NULL (unknown) value; the old rewrite
-    // made `WHERE x = NULL` return exactly the rows with x IS NULL.)
-    // Lean proof: lean/TinylambOpt/SetJoinAndScalarRewrites.lean
-    //   (not_in_null_semantics_sound)
-    built.Add(ExpressionRule(
-        "contradiction_from_null_eq", AnyBinary(Any("left"), Any("right")),
-        [](const Expression& expression, const ExpressionBindings& bindings) {
-          const auto& binary = expression->AsBinaryExpression();
-          if (binary.Op() != BinaryOperation::kEquals &&
-              binary.Op() != BinaryOperation::kNotEquals) {
-            return Expression{};
-          }
-          if (!IsConstant(bindings.at("right"))) {
-            return Expression{};
-          }
-          const Value right_val =
-              bindings.at("right")->AsConstantValue().GetValue();
-          if (!right_val.IsNull()) {
-            return Expression{};
-          }
-          // The result is UNKNOWN regardless of left, but the AST still
-          // evaluates left first, so a raising left (oracle-found:
-          // `CAST(Inf AS INT64) = NULL`) must not be dropped.
-          if (!ExpressionCannotThrow(bindings.at("left"))) {
-            return Expression{};
-          }
-          return ConstantValueExp(Value());
-        }));
-
-    // greatest(greatest(a, b), c) -> greatest(a, b, c)
-    // least(least(a, b), c) -> least(a, b, c)
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (greatest_concat_array_cast_cse_sound)
-    built.Add(ExpressionRule(
-        "greatest_least_fold", Is(TypeTag::kFunctionCallExp, "expr"),
-        [](const Expression& expression, const ExpressionBindings&) {
-          const auto& fn = expression->AsFunctionCallExpression();
-          if (fn.FuncName() != "greatest" && fn.FuncName() != "least") {
-            return Expression{};
-          }
-          if (fn.Args().empty()) {
-            return Expression{};
-          }
-          // Check if any argument is the same function (flatten nesting).
-          bool changed = false;
-          std::vector<Expression> new_args;
-          for (const Expression& arg : fn.Args()) {
-            if (arg && arg->Type() == TypeTag::kFunctionCallExp) {
-              const auto& inner = arg->AsFunctionCallExpression();
-              if (inner.FuncName() == fn.FuncName() && !inner.Args().empty()) {
-                for (const Expression& inner_arg : inner.Args()) {
-                  new_args.push_back(inner_arg);
-                }
-                changed = true;
-                continue;
-              }
-            }
-            new_args.push_back(arg);
-          }
-          if (!changed || new_args.size() < 2) {
-            return Expression{};
-          }
-          return FunctionCallExp(fn.FuncName(), std::move(new_args));
-        }));
-
-    // x IN (NULL) -> NULL, but only when x cannot raise: evaluating the
-    // left operand precedes the NULL comparison in the AST reference
-    // (oracle-found: `(INT64_MIN / 0) IN (NULL)` folded to NULL).
-    // Lean proof: lean/TinylambOpt/SetJoinAndScalarRewrites.lean
-    //   (not_in_null_semantics_sound)
-    built.Add(ExpressionRule(
-        "in_single_null", Is(TypeTag::kInExp),
-        [](const Expression& expression, const ExpressionBindings&) {
-          const auto& in = expression->AsInExpression();
-          if (in.list_.size() != 1) {
-            return Expression{};
-          }
-          if (!IsConstant(in.list_.front())) {
-            return Expression{};
-          }
-          const Value val = in.list_.front()->AsConstantValue().GetValue();
-          if (!val.IsNull()) {
-            return Expression{};
-          }
-          if (!ExpressionCannotThrow(in.child_)) {
-            return Expression{};
-          }
-          return ConstantValueExp(Value());
-        }));
-
-    // not_in_null_semantics: x NOT IN (c1, ..., NULL) -> CASE WHEN x IN (c1,
-    // ...) THEN FALSE ELSE NULL END
-    // Lean proof: lean/TinylambOpt/SetJoinAndScalarRewrites.lean
-    //   (not_in_null_semantics_sound)
-    built.Add(ExpressionRule(
-        "not_in_null_semantics",
-        Unary(UnaryOperation::kNot, Is(TypeTag::kInExp, "in")),
-        [](const Expression& expression,
-           const ExpressionBindings& bindings) -> Expression {
-          (void)expression;
-          const auto& in = bindings.at("in")->AsInExpression();
-          bool has_null = false;
-          std::vector<Expression> non_null_items;
-          non_null_items.reserve(in.list_.size());
-          for (const auto& item : in.list_) {
-            if (IsConstant(item) &&
-                item->AsConstantValue().GetValue().IsNull()) {
-              has_null = true;
-            } else {
-              non_null_items.push_back(item);
-            }
-          }
-          if (!has_null) {
-            return Expression{};
-          }
-          if (non_null_items.empty()) {
-            // Same drop-as-if-unevaluated hazard as in_single_null.
-            if (!ExpressionCannotThrow(in.child_)) {
-              return Expression{};
-            }
-            return ConstantValueExp(Value());
-          }
-          Expression in_check =
-              non_null_items.size() == 1
-                  ? BinaryExpressionExp(in.child_, BinaryOperation::kEquals,
-                                        non_null_items[0])
-                  : InExpressionExp(in.child_, std::move(non_null_items));
-          return CaseExpressionExp(
-              {{std::move(in_check), ConstantValueExp(Value(false))}},
-              ConstantValueExp(Value()));
-        }));
-
-    // concat(concat(a, b), c) -> concat(a, b, c)
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (greatest_concat_array_cast_cse_sound)
-    built.Add(ExpressionRule(
-        "concat_flatten", Is(TypeTag::kFunctionCallExp, "expr"),
-        [](const Expression& expression, const ExpressionBindings&) {
-          const auto& fn = expression->AsFunctionCallExpression();
-          if (fn.FuncName() != "concat") {
-            return Expression{};
-          }
-          if (fn.Args().size() < 2) {
-            return Expression{};
-          }
-          bool changed = false;
-          std::vector<Expression> new_args;
-          for (const Expression& arg : fn.Args()) {
-            if (arg && arg->Type() == TypeTag::kFunctionCallExp) {
-              const auto& inner = arg->AsFunctionCallExpression();
-              if (inner.FuncName() == "concat" && !inner.Args().empty()) {
-                for (const Expression& inner_arg : inner.Args()) {
-                  new_args.push_back(inner_arg);
-                }
-                changed = true;
-                continue;
-              }
-            }
-            new_args.push_back(arg);
-          }
-          if (!changed || new_args.size() < 2) {
-            return Expression{};
-          }
-          return FunctionCallExp("concat", std::move(new_args));
-        }));
-
-    // array_flatten_optimization: Optimize ARRAY_CONCAT, ARRAY_FLATTEN, and
-    // nested array construction.
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (greatest_concat_array_cast_cse_sound)
-    built.Add(ExpressionRule(
-        "array_flatten_optimization", Is(TypeTag::kFunctionCallExp, "expr"),
-        [](const Expression& expression,
-           const ExpressionBindings&) -> Expression {
-          const auto& fn = expression->AsFunctionCallExpression();
-          std::string func_lower = fn.FuncName();
-          std::ranges::transform(func_lower, func_lower.begin(),
-                                 [](unsigned char c) {
-                                   return static_cast<char>(std::tolower(c));
-                                 });
-          if (func_lower == "array_concat") {
-            if (fn.Args().empty()) {
-              return Expression{};
-            }
-            bool changed = false;
-            std::vector<Expression> flattened_args;
-            for (const Expression& arg : fn.Args()) {
-              if (arg && arg->Type() == TypeTag::kFunctionCallExp) {
-                const auto& inner = arg->AsFunctionCallExpression();
-                std::string inner_lower = inner.FuncName();
-                std::ranges::transform(
-                    inner_lower, inner_lower.begin(), [](unsigned char c) {
-                      return static_cast<char>(std::tolower(c));
-                    });
-                if (inner_lower == "array_concat") {
-                  for (const Expression& inner_arg : inner.Args()) {
-                    flattened_args.push_back(inner_arg);
-                  }
-                  changed = true;
-                  continue;
-                }
-              }
-              flattened_args.push_back(arg);
-            }
-
-            // Check if all args are ArrayExpression literals -> merge into a
-            // single ArrayExpression
-            bool all_arrays = true;
-            for (const auto& arg : flattened_args) {
-              if (!arg || arg->Type() != TypeTag::kArrayExp) {
-                all_arrays = false;
-                break;
-              }
-            }
-            if (all_arrays && !flattened_args.empty()) {
-              // A single ArrayExpression carries one declared element type.
-              // Only merge when every contributor agrees on it; mixing e.g.
-              // INT64 and STRING literals would silently re-label the result
-              // and change equality/casting behavior. On a conflict keep the
-              // original function call so the evaluator applies its own rules.
-              std::string elem_type;
-              bool type_conflict = false;
-              for (const auto& arg : flattened_args) {
-                const std::string& declared =
-                    arg->AsArrayExpression().ElementSqlType();
-                if (declared.empty()) {
-                  continue;
-                }
-                if (elem_type.empty()) {
-                  elem_type = declared;
-                } else if (elem_type != declared) {
-                  type_conflict = true;
-                  break;
-                }
-              }
-              if (type_conflict) {
-                return Expression{};
-              }
-              std::vector<Expression> merged;
-              for (const auto& arg : flattened_args) {
-                const auto& arr = arg->AsArrayExpression();
-                for (const auto& el : arr.Elements()) {
-                  merged.push_back(el);
-                }
-              }
-              return ArrayExpressionExp(std::move(merged), elem_type);
-            }
-
-            // Strip empty array literals only when the surviving operand is
-            // proven to be an ARRAY so `ARRAY_CONCAT(non_array, [])` keeps
-            // its type mismatch error instead of collapsing to `non_array`.
-            if (flattened_args.size() >= 2) {
-              const auto known_array_expr = [](const Expression& arg) {
-                if (!arg) {
-                  return false;
-                }
-                if (arg->Type() == TypeTag::kArrayExp) {
-                  return true;
-                }
-                if (const Schema* active_schema = ActiveRewriteSchema();
-                    active_schema != nullptr) {
-                  const auto resolved =
-                      TryResolveSchemaBoundNonThrowingType(arg, *active_schema);
-                  return resolved.has_value() &&
-                         resolved->type == ValueType::kArray;
-                }
-                return false;
-              };
-              std::vector<Expression> non_empty;
-              non_empty.reserve(flattened_args.size());
-              bool dropped_empty = false;
-              for (const auto& arg : flattened_args) {
-                if (arg && arg->Type() == TypeTag::kArrayExp &&
-                    arg->AsArrayExpression().Elements().empty()) {
-                  dropped_empty = true;
-                  continue;
-                }
-                non_empty.push_back(arg);
-              }
-              if (dropped_empty) {
-                if (non_empty.empty()) {
-                  return ArrayExpressionExp({}, "");
-                }
-                if (non_empty.size() == 1) {
-                  if (known_array_expr(non_empty.front())) {
-                    return non_empty.front();
-                  }
-                } else {
-                  return FunctionCallExp("array_concat", std::move(non_empty));
-                }
-              }
-            }
-            if (changed) {
-              return FunctionCallExp("array_concat", std::move(flattened_args));
-            }
-            return Expression{};
-          }
-
-          if (func_lower == "array_flatten") {
-            if (fn.Args().size() != 1 || !fn.Args()[0]) {
-              return Expression{};
-            }
-            const Expression& arg = fn.Args()[0];
-            if (arg->Type() == TypeTag::kArrayExp) {
-              const auto& outer = arg->AsArrayExpression();
-              if (outer.Elements().empty()) {
-                return ArrayExpressionExp({}, outer.ElementSqlType());
-              }
-              bool all_inners = true;
-              for (const auto& elem : outer.Elements()) {
-                if (!elem || elem->Type() != TypeTag::kArrayExp) {
-                  all_inners = false;
-                  break;
-                }
-              }
-              if (all_inners) {
-                // Same contract as array_concat: one merged array can only
-                // carry one declared element type. Bail out on a mismatch so
-                // the evaluator keeps the original ARRAY_FLATTEN semantics.
-                std::string elem_type;
-                bool type_conflict = false;
-                for (const auto& elem : outer.Elements()) {
-                  const std::string& declared =
-                      elem->AsArrayExpression().ElementSqlType();
-                  if (declared.empty()) {
-                    continue;
-                  }
-                  if (elem_type.empty()) {
-                    elem_type = declared;
-                  } else if (elem_type != declared) {
-                    type_conflict = true;
-                    break;
-                  }
-                }
-                if (type_conflict) {
-                  return Expression{};
-                }
-                std::vector<Expression> flattened;
-                for (const auto& elem : outer.Elements()) {
-                  const auto& inner = elem->AsArrayExpression();
-                  for (const auto& el : inner.Elements()) {
-                    flattened.push_back(el);
-                  }
-                }
-                return ArrayExpressionExp(std::move(flattened), elem_type);
-              }
-            }
-            return Expression{};
-          }
-          return Expression{};
-        }));
-
-    // a XOR b -> (a OR b) AND NOT(a AND b)
-    // Safe under SQL three-valued logic.
-    // Lean proof: lean/TinylambOpt/SetJoinAndScalarRewrites.lean
-    //   (xor_rules_three_valued_sound)
-    built.Add(ExpressionRule(
-        "xor_to_or_and_not",
-        Binary(BinaryOperation::kXor, Any("left"), Any("right")),
-        [](const Expression&, const ExpressionBindings& bindings) {
-          const Expression a = bindings.at("left");
-          const Expression b = bindings.at("right");
-          // The expansion evaluates a and b up to two times; a volatile
-          // expression or a subquery would change meaning under the rewrite.
-          if (!SafeToReduceEvaluationCount(a) ||
-              !SafeToReduceEvaluationCount(b)) {
-            return Expression{};
-          }
-          // A statically non-boolean operand must keep the XOR's type-error
-          // semantics: the boolean OR/AND expansion (and downstream folds
-          // like `x OR TRUE -> TRUE`) would silently erase it.
-          if (StaticallyNonBoolean(a) || StaticallyNonBoolean(b)) {
-            return Expression{};
-          }
-          return BinaryExpressionExp(
-              BinaryExpressionExp(a, BinaryOperation::kOr, b),
-              BinaryOperation::kAnd,
-              UnaryExpressionExp(
-                  BinaryExpressionExp(a, BinaryOperation::kAnd, b),
-                  UnaryOperation::kNot));
-        }));
-
-    // NOTE: the former `is_distinct_from_rewrite` rule was removed: no
-    // producer ever creates a `__is_distinct_from` call, and the rewrite it
-    // performed (`a <> b OR (a IS NULL AND b IS NULL)`) is not IS DISTINCT
-    // FROM semantics anyway -- it returns TRUE for (NULL, NULL) and NULL for
-    // (1, NULL), exactly inverted.  Reintroduce only with correct
-    // three-valued logic and an actual producer.
-
-    // (x IS TRUE) = 1 -> (x IS TRUE),  (x IS TRUE) = 0 -> (x IS NOT TRUE):
-    // fold an equality against a boolean 0/1 literal into the IS-predicate.
-    // The IS TRUE / IS FALSE check is on the left; the right side must be a
-    // literal 1/0 that came from a boolean context.
-    // Lean proof: lean/TinylambOpt/SetJoinAndScalarRewrites.lean
-    //   (boolean_eq_true_false_three_valued_sound)
-    built.Add(ExpressionRule(
-        "boolean_eq_true_false_three_valued",
-        AnyBinary(Any("left"), Any("right")),
-        [](const Expression& expression, const ExpressionBindings& bindings) {
-          const auto& binary = expression->AsBinaryExpression();
-          if (!IsConstant(bindings.at("right"))) {
-            return Expression{};
-          }
-          const Value val = bindings.at("right")->AsConstantValue().GetValue();
-          if (val.IsNull() || val.type != ValueType::kInt64) {
-            return Expression{};
-          }
-          // Only rewrite comparisons with explicit IS TRUE / IS NOT TRUE
-          // check pattern or when the left side is known boolean.
-          // For safety, restrict to x = 1 -> x, x = 0 -> NOT x only when
-          // left side is a unary IS TRUE/IS FALSE/IS NOT TRUE/IS NOT FALSE.
-          if (binary.Op() != BinaryOperation::kEquals) {
-            return Expression{};
-          }
-          if (!bindings.at("left")) {
-            return Expression{};
-          }
-          const auto left_type = bindings.at("left")->Type();
-          if (left_type != TypeTag::kUnaryExp) {
-            return Expression{};
-          }
-          const auto left_op = bindings.at("left")->AsUnaryExpression().Op();
-          if (left_op != UnaryOperation::kIsTrue &&
-              left_op != UnaryOperation::kIsNotTrue &&
-              left_op != UnaryOperation::kIsFalse &&
-              left_op != UnaryOperation::kIsNotFalse) {
-            return Expression{};
-          }
-          const Expression child =
-              bindings.at("left")->AsUnaryExpression().Child();
-          if (val.value.int_value == 1) {
-            // IS predicates always return 1/0 (never NULL), so pred = 1 is
-            // the IS-predicate node itself: IS TRUE -> (child IS TRUE).
-            return bindings.at("left");
-          }
-          if (val.value.int_value != 0) {
-            // Only 0/1 can invert a boolean predicate; comparing an
-            // IS-predicate (1/0) against e.g. 5 must not invert the
-            // predicate.
-            return Expression{};
-          }
-          // (pred) = 0 -> NOT pred.  Map each predicate to its exact
-          // complement; the old code always produced `child IS NOT TRUE`,
-          // which inverts `x IS FALSE` into the wrong predicate.
-          UnaryOperation complement = UnaryOperation::kIsNotTrue;
-          switch (left_op) {
-            case UnaryOperation::kIsTrue:
-              complement = UnaryOperation::kIsNotTrue;
-              break;
-            case UnaryOperation::kIsNotTrue:
-              complement = UnaryOperation::kIsTrue;
-              break;
-            case UnaryOperation::kIsFalse:
-              complement = UnaryOperation::kIsNotFalse;
-              break;
-            case UnaryOperation::kIsNotFalse:
-              complement = UnaryOperation::kIsFalse;
-              break;
-            default:
-              return Expression{};
-          }
-          return UnaryExpressionExp(child, complement);
-        }));
-
-    // coalesce_and_nullif_simplification: Simplify COALESCE when leading
-    // arguments are non-null constants, eliminate trailing and redundant NULL
-    // literals, and simplify NULLIF.
-    // Lean proof: lean/TinylambOpt/SetJoinAndScalarRewrites.lean
-    //   (coalesce_and_nullif_rules_sound)
-    built.Add(ExpressionRule(
-        "coalesce_and_nullif_simplification",
-        Is(TypeTag::kFunctionCallExp, "expr"),
-        [](const Expression& expression,
-           const ExpressionBindings&) -> Expression {
-          const auto& fn = expression->AsFunctionCallExpression();
-          std::string name(fn.FuncName());
-          for (char& c : name) {
-            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-          }
-          if (name == "coalesce") {
-            if (fn.Args().empty()) {
-              // Degenerate zero-argument COALESCE evaluates to NULL in the AST
-              // reference; leave the call intact rather than rewriting it.
-              return Expression{};
-            }
-            // A later argument can determine the common type even when an
-            // earlier constant determines the value. Drop only untyped NULLs.
-            std::vector<Expression> new_args;
-            for (const auto& arg : fn.Args()) {
-              if (arg && IsConstant(arg) &&
-                  arg->AsConstantValue().GetValue().IsNull() &&
-                  !arg->ResultType(Schema{}).IsValid()) {
-                continue;
-              }
-              new_args.push_back(arg);
-            }
-            const bool changed = new_args.size() != fn.Args().size();
-            if (new_args.empty()) {
-              return ConstantValueExp(Value());
-            }
-            if (new_args.size() == 1) {
-              return new_args.front();
-            }
-            if (changed) {
-              return FunctionCallExp("coalesce", std::move(new_args));
-            }
-          } else if (name == "nullif" && fn.Args().size() == 2) {
-            const auto& a = fn.Args()[0];
-            const auto& b = fn.Args()[1];
-            if (IsConstant(a) && IsConstant(b)) {
-              const Value& val_a = a->AsConstantValue().GetValue();
-              const Value& val_b = b->AsConstantValue().GetValue();
-              if (val_a.IsNull()) {
-                return FoldedConstant(expression, Value());
-              }
-              if (val_b.IsNull()) {
-                return a;
-              }
-              auto eq =
-                  TryEvaluateBinary(BinaryOperation::kEquals, val_a, val_b);
-              if (eq.HasValue()) {
-                if (eq.Value().Truthy()) {
-                  return FoldedConstant(expression, Value());
-                }
-                return a;
-              }
-              return Expression{};
-            }
-            if (Same(a, b)) {
-              // nullif(a, a) -> NULL drops a; only sound when a cannot raise,
-              // is not volatile, and cannot evaluate to NaN (NaN = NaN is false
-              // in SQL).
-              if (!StaticallyProvesNonDouble(a) || !ExpressionCannotThrow(a) ||
-                  !SafeToReduceEvaluationCount(a)) {
-                return Expression{};
-              }
-              return ConstantValueExp(Value());
-            }
-            if (IsConstant(a) && a->AsConstantValue().GetValue().IsNull()) {
-              // Dropping b must not remove a throwing evaluation
-              // (oracle-found: nullif(NULL, x % 0) folded to NULL instead
-              // of raising "modulo by zero").
-              if (!IsConstant(b)) {
-                return Expression{};
-              }
-              return ConstantValueExp(Value());
-            }
-            if (IsConstant(b) && b->AsConstantValue().GetValue().IsNull()) {
-              return a;
-            }
-          }
-          return Expression{};
-        }));
-
-    // datetime_and_string_fold_extent: Solidify constant folding rules for
-    // SUBSTRING, INSTR, LPAD, RPAD, CONCAT, LENGTH and related string builtins
-    // (DATE_ADD/DATE_SUB are folded by the generic fold_function rule).
-    built.Add(ExpressionRule(
-        "datetime_and_string_fold_extent",
-        Is(TypeTag::kFunctionCallExp, "expr"),
-        [](const Expression& expression,
-           const ExpressionBindings&) -> Expression {
-          const auto& fn = expression->AsFunctionCallExpression();
-          std::string name(fn.FuncName());
-          for (char& c : name) {
-            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-          }
-          static const std::unordered_set<std::string> target_funcs = {
-              "substring",        "substr",       "instr",
-              "strpos",           "lpad",         "rpad",
-              "concat",           "length",       "char_length",
-              "character_length", "octet_length", "byte_length"};
-          if (!target_funcs.contains(name)) {
-            return Expression{};
-          }
-          const auto is_literal = [](const Expression& arg) {
-            return arg && (arg->Type() == TypeTag::kConstantValue ||
-                           arg->Type() == TypeTag::kIntervalExp);
-          };
-          if (!std::ranges::all_of(fn.Args(), is_literal)) {
-            return Expression{};
-          }
-          if (StatusOr<Value> folded = expression->TryEvaluate(Row(), Schema());
-
-              folded.HasValue()) {
-            return ConstantValueExp(folded.MoveValue());
-          }
-
-          return Expression{};
-        }));
-
-    // empty IN list -> FALSE
-    // Lean proof: lean/TinylambOpt/NullRejectionAndGroupRewrites.lean
-    // (cpp_empty_in_isFalse_bug)
-    built.Add(ExpressionRule(
-        "empty_in_list", Is(TypeTag::kInExp),
-        [](const Expression& expression, const ExpressionBindings&) {
-          const auto& in = expression->AsInExpression();
-          if (!in.list_.empty()) {
-            return Expression{};
-          }
-          // The AST still evaluates the probe. Folding a literal preserves
-          // probe errors and observable evaluations of nonconstant expressions.
-          if (!IsConstant(in.child_)) {
-            return Expression{};
-          }
-          return ConstantValueExp(Value(false));
-        }));
-
-    // json_path_constant_fold: JSON_EXTRACT / JSON_QUERY / JSON_VALUE /
-    // JSON_EXTRACT_SCALAR with constant JSON string and constant JSON path
-    // folds to the extracted constant value.
-    built.Add(ExpressionRule(
-        "json_path_constant_fold", Is(TypeTag::kFunctionCallExp),
-        [](const Expression& expression,
-           const ExpressionBindings&) -> Expression {
-          const auto& fn = expression->AsFunctionCallExpression();
-          const std::string name = ToUpper(fn.FuncName());
-          if (name == "JSON_EXTRACT" || name == "JSON_QUERY" ||
-              name == "JSON_VALUE" || name == "JSON_EXTRACT_SCALAR" ||
-              name == "JSON_EXTRACT_ARRAY" || name == "JSON_QUERY_ARRAY" ||
-              name == "JSON_VALUE_ARRAY" ||
-              name == "JSON_EXTRACT_STRING_ARRAY" || name == "JSON_EXISTS") {
-            // The evaluator accepts only 1 or 2 arguments (JSON_EXISTS requires
-            // exactly 2); folding a wider call would silently erase its arity
-            // error.
-            if (fn.Args().empty() || fn.Args().size() > 2 ||
-                (name == "JSON_EXISTS" && fn.Args().size() != 2) ||
-                !fn.Args()[0] ||
-                fn.Args()[0]->Type() != TypeTag::kConstantValue) {
-              return Expression{};
-            }
-            const Value json_val = fn.Args()[0]->AsConstantValue().GetValue();
-            if (json_val.IsNull() || json_val.type != ValueType::kVarChar) {
-              return Expression{};
-            }
-            std::string path = "$";
-            if (fn.Args().size() >= 2) {
-              if (!fn.Args()[1] ||
-                  fn.Args()[1]->Type() != TypeTag::kConstantValue) {
-                return Expression{};
-              }
-              const Value path_val = fn.Args()[1]->AsConstantValue().GetValue();
-              if (path_val.IsNull() || path_val.type != ValueType::kVarChar) {
-                return Expression{};
-              }
-              path = path_val.value.varchar_value;
-            }
-            auto res = EvaluateJsonFunction(fn.FuncName(),
-                                            json_val.value.varchar_value, path,
-                                            json_val.IsJson());
-            if (!res.HasValue()) {
-              return Expression{};
-            }
-            return ConstantValueExp(res.MoveValue());
-          }
-          return Expression{};
-        }));
-
-    // json_family_constant_fold: every JSON document family function with
-    // all-constant arguments folds at rewrite time through the same shared
-    // implementation both evaluators use, so a folded result cannot diverge
-    // from row-wise evaluation.
-    built.Add(ExpressionRule(
-        "json_family_constant_fold", Is(TypeTag::kFunctionCallExp),
-        [](const Expression& expression,
-           const ExpressionBindings&) -> Expression {
-          const auto& fn = expression->AsFunctionCallExpression();
-          if (!json_doc::family::IsJsonFamilyFunction(fn.FuncName())) {
-            return Expression{};
-          }
-          std::vector<Value> arguments;
-          arguments.reserve(fn.Args().size());
-          for (const Expression& argument : fn.Args()) {
-            if (!argument || argument->Type() != TypeTag::kConstantValue) {
-              return Expression{};
-            }
-            arguments.push_back(argument->AsConstantValue().GetValue());
-          }
-          StatusOr<Value> folded =
-              json_doc::family::Evaluate(fn.FuncName(), arguments);
-          if (!folded.HasValue()) {
-            return Expression{};
-          }
-          return ConstantValueExp(folded.MoveValue());
-        }));
-
-    // numeric_widening_cast: Nested widening numeric casts like CAST(CAST(x AS
-    // INT32) AS INT64) -> CAST(x AS INT64) or CAST(constant AS type) folded.
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (greatest_concat_array_cast_cse_sound)
-    built.Add(ExpressionRule(
-        "numeric_widening_cast", Is(TypeTag::kCastExp),
-        [](const Expression& expression,
-           const ExpressionBindings&) -> Expression {
-          const auto& cast = expression->AsCastExpression();
-          if (!cast.Child()) {
-            return Expression{};
-          }
-          if (cast.Child()->Type() == TypeTag::kConstantValue) {
-            if (StatusOr<Value> folded =
-                    expression->TryEvaluate(Row(), Schema());
-                folded.HasValue() && !folded.Value().IsNull()) {
-              return ConstantValueExp(folded.MoveValue());
-            }
-            return Expression{};
-          }
-          if (cast.Child()->Type() == TypeTag::kCastExp) {
-            const auto& inner = cast.Child()->AsCastExpression();
-            // Dropping the inner cast is sound only when it is redundant:
-            // same target, same SAFE_CAST semantics.  Cross-domain casts are
-            // lossy or partial and must survive (oracle-found:
-            // CAST(CAST(-inf AS INT64) AS FLOAT64) folded to
-            // CAST(-inf AS FLOAT64), erasing the NaN/Inf throw; FLOAT64 ->
-            // INT64 also truncates, INT64 -> FLOAT64 loses precision).
-            if (ToUpper(inner.TargetTypeName()) ==
-                    ToUpper(cast.TargetTypeName()) &&
-                inner.ReturnNullOnError() == cast.ReturnNullOnError()) {
-              return CastExpressionExp(inner.Child(), cast.TargetTypeName(),
-                                       cast.ReturnNullOnError());
-            }
-          }
-          return Expression{};
-        }));
-
-    // or_of_ranges_to_in: (x = 1 OR x = 2 OR x = 3) -> x IN (1, 2, 3)
-    // and combining multiple equality OR conjuncts into a single IN list.
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (in_and_join_notnull_rules_sound)
-    built.Add(ExpressionRule(
-        "or_of_ranges_to_in",
-        Binary(BinaryOperation::kOr, Any("left"), Any("right")),
-        [](const Expression& expression,
-           const ExpressionBindings&) -> Expression {
-          std::vector<Expression> disjuncts = SplitDisjuncts(expression);
-          if (disjuncts.size() < 2) {
-            return Expression{};
-          }
-          // Order-preserving grouping: `(x = 1 OR x = 2 OR y) -> x IN (1, 2)
-          // OR y`, keeping each disjunct's original slot.
-          // Safety rules:
-          // 1. Target expression must be safe to reduce evaluation count
-          //    (volatiles like RAND() must not collapse evaluations).
-          // 2. Merge only consecutive alternatives of the same target.
-          //    Their comparisons retain order even when a type error is
-          //    possible; never move one across another target or predicate.
-          // 3. Only mark `changed = true` when multiple disjuncts actually
-          //    merge into a single slot.
-          // 4. Empty IN lists (x IN ()) are not equality ranges and must
-          //    never be grouped or dereferenced via front().
-          struct Group {
-            Expression target;
-            Expression original_expr;
-            std::vector<Expression> items;
-            size_t merge_count{1};
-            size_t slot{0};
-          };
-          std::vector<Expression> kept;
-          std::vector<Group> active_groups;
-          bool changed = false;
-
-          auto find_group = [&](const Expression& target) -> Group* {
-            for (Group& g : active_groups) {
-              if (Same(g.target, target)) {
-                return &g;
-              }
-            }
-            return nullptr;
-          };
-
-          auto seal_groups = [&]() {
-            for (const Group& g : active_groups) {
-              if (g.merge_count > 1) {
-                if (g.items.size() >= 2) {
-                  kept[g.slot] = InExpressionExp(g.target, g.items);
-                  changed = true;
-                } else if (g.items.size() == 1) {
-                  kept[g.slot] = BinaryExpressionExp(
-                      g.target, BinaryOperation::kEquals, g.items.front());
-                  changed = true;
-                } else {
-                  kept[g.slot] = g.original_expr;
-                }
-              } else {
-                kept[g.slot] = g.original_expr;
-              }
-            }
-            active_groups.clear();
-          };
-
-          for (const Expression& d : disjuncts) {
-            if (d->Type() == TypeTag::kBinaryExp &&
-                d->AsBinaryExpression().Op() == BinaryOperation::kEquals) {
-              const auto& bin = d->AsBinaryExpression();
-              const bool right_const =
-                  IsConstant(bin.Right()) && !IsConstant(bin.Left());
-              const bool left_const =
-                  IsConstant(bin.Left()) && !IsConstant(bin.Right());
-              if (right_const || left_const) {
-                const Expression& target =
-                    right_const ? bin.Left() : bin.Right();
-                const Expression& value =
-                    right_const ? bin.Right() : bin.Left();
-                if (SafeToReduceEvaluationCount(target)) {
-                  Group* g = find_group(target);
-                  if (g == nullptr) {
-                    seal_groups();
-                    const size_t slot = kept.size();
-                    kept.push_back(Expression{});
-                    active_groups.push_back(Group{
-                        .target = target,
-                        .original_expr = d,
-                        .items = {value},
-                        .merge_count = 1,
-                        .slot = slot,
-                    });
-                  } else {
-                    g->merge_count++;
-                    if (std::ranges::none_of(g->items,
-                                             [&](const Expression& e) {
-                                               return Same(e, value);
-                                             })) {
-                      g->items.push_back(value);
-                    }
-                  }
-                  continue;
-                }
-              }
-            } else if (d->Type() == TypeTag::kInExp) {
-              const auto& in = d->AsInExpression();
-              if (!IsConstant(in.child_) && !in.list_.empty() &&
-                  std::ranges::all_of(in.list_, IsConstant) &&
-                  SafeToReduceEvaluationCount(in.child_)) {
-                Group* g = find_group(in.child_);
-                if (g == nullptr) {
-                  seal_groups();
-                  const size_t slot = kept.size();
-                  kept.push_back(Expression{});
-                  active_groups.push_back(Group{
-                      .target = in.child_,
-                      .original_expr = d,
-                      .items = in.list_,
-                      .merge_count = 1,
-                      .slot = slot,
-                  });
-                } else {
-                  g->merge_count++;
-                  for (const auto& item : in.list_) {
-                    if (std::ranges::none_of(g->items,
-                                             [&](const Expression& e) {
-                                               return Same(e, item);
-                                             })) {
-                      g->items.push_back(item);
-                    }
-                  }
-                }
-                continue;
-              }
-            }
-
-            // Non-grouped disjunct is an evaluation-order barrier.
-            seal_groups();
-            kept.push_back(d);
-          }
-
-          seal_groups();
-
-          if (!changed) {
-            return Expression{};
-          }
-          return CombineDisjuncts(kept);
-        }));
-
-    // interval_normalize: Function calls on INTERVAL like INTERVAL '1' DAY +
-    // INTERVAL '2' DAY -> INTERVAL '3' DAY constant folding.
-    built.Add(ExpressionRule(
-        "interval_normalize", Any(),
-        [](const Expression& expression,
-           const ExpressionBindings&) -> Expression {
-          if (!expression) {
-            return Expression{};
-          }
-          if (expression->Type() == TypeTag::kBinaryExp) {
-            const auto& binary = expression->AsBinaryExpression();
-            const Expression& left = binary.Left();
-            const Expression& right = binary.Right();
-            if (left && right) {
-              if (left->Type() == TypeTag::kIntervalExp &&
-                  right->Type() == TypeTag::kIntervalExp) {
-                const auto& l_iv = left->AsIntervalExpression();
-                const auto& r_iv = right->AsIntervalExpression();
-                // Fast paths must respect the same overflow contract as the
-                // runtime IntervalValue arithmetic (throw); a silent int64
-                // wrap would make the rewrite change the observable result.
-                int64_t folded = 0;
-                if (l_iv.RawAmount().empty() && r_iv.RawAmount().empty() &&
-                    l_iv.Unit() == r_iv.Unit()) {
-                  bool overflowed = false;
-                  if (binary.Op() == BinaryOperation::kAdd) {
-                    overflowed = __builtin_add_overflow(l_iv.Amount(),
-                                                        r_iv.Amount(), &folded);
-                  } else if (binary.Op() == BinaryOperation::kSubtract) {
-                    overflowed = __builtin_sub_overflow(l_iv.Amount(),
-                                                        r_iv.Amount(), &folded);
-                  }
-                  if (!overflowed && binary.Op() != BinaryOperation::kAdd &&
-                      binary.Op() != BinaryOperation::kSubtract) {
-                    overflowed = true;
-                  }
-                  if (!overflowed) {
-                    // The raw fast path must respect the interval domain
-                    // (~ +/-106751 days / +/-3558 years) that the Try* paths
-                    // enforce via TryTotalNanos; otherwise a folded literal
-                    // becomes a value the runtime evaluator rejects.
-                    IntervalValue probe{};
-                    const std::string& unit = l_iv.Unit();
-                    if (unit == "DAY" || unit == "day") {
-                      probe.days = folded;
-                    } else if (unit == "HOUR" || unit == "hour") {
-                      if (__builtin_mul_overflow(folded, 3600LL * 1000000000LL,
-                                                 &probe.nanos)) {
-                        return Expression{};
-                      }
-                    } else if (unit == "MINUTE" || unit == "minute") {
-                      if (__builtin_mul_overflow(folded, 60LL * 1000000000LL,
-                                                 &probe.nanos)) {
-                        return Expression{};
-                      }
-                    } else if (unit == "SECOND" || unit == "second") {
-                      if (__builtin_mul_overflow(folded, 1000000000LL,
-                                                 &probe.nanos)) {
-                        return Expression{};
-                      }
-                    } else if (unit == "MONTH" || unit == "month") {
-                      probe.months = folded;
-                    } else if (unit == "YEAR" || unit == "year") {
-                      if (__builtin_mul_overflow(folded, int64_t{12},
-                                                 &probe.months)) {
-                        return Expression{};
-                      }
-                    } else {
-                      return Expression{};  // unknown unit: stay unfolded
-                    }
-                    if (!probe.TryTotalNanos().HasValue()) {
-                      return Expression{};
-                    }
-                    return IntervalExpressionExp(folded, l_iv.Unit());
-                  }
-                  return Expression{};
-                }
-                const auto& iv1 = l_iv.GetIntervalValue();
-                const auto& iv2 = r_iv.GetIntervalValue();
-                // Status-returning arithmetic: an overflow leaves the node
-                // unfolded so the runtime raises it as a Status (the
-                // throwing operators escaped TryRewrite's StatusOr contract).
-                if (binary.Op() == BinaryOperation::kAdd ||
-                    binary.Op() == BinaryOperation::kSubtract) {
-                  StatusOr<IntervalValue> folded_iv =
-                      binary.Op() == BinaryOperation::kAdd ? iv1.TryPlus(iv2)
-                                                           : iv1.TryMinus(iv2);
-                  if (!folded_iv.HasValue()) {
-                    return Expression{};
-                  }
-                  StatusOr<std::string> text = folded_iv.Value().TryToString();
-                  if (!text.HasValue()) {
-                    return Expression{};
-                  }
-                  return IntervalExpressionExp(0, "", text.MoveValue());
-                }
-              }
-              if (left->Type() == TypeTag::kIntervalExp &&
-                  IsInt64Constant(right) &&
-                  binary.Op() == BinaryOperation::kMultiply) {
-                const int64_t k =
-                    right->AsConstantValue().GetValue().value.int_value;
-                if (left->AsIntervalExpression().RawAmount().empty()) {
-                  int64_t scaled = 0;
-                  if (__builtin_mul_overflow(
-                          left->AsIntervalExpression().Amount(), k, &scaled)) {
-                    return Expression{};
-                  }
-                  // The (scaled, unit) ctor runs the throwing
-                  // IntervalValue::Parse; validate first so a product that
-                  // fits INT64 but is not a valid interval (e.g. a YEAR
-                  // amount whose x12 month conversion overflows) bails to
-                  // the runtime instead of escaping TryRewrite's contract.
-                  StatusOr<IntervalValue> prod = IntervalValue::TryParse(
-                      std::to_string(scaled),
-                      left->AsIntervalExpression().Unit());
-                  if (!prod.HasValue()) {
-                    return Expression{};
-                  }
-                  StatusOr<std::string> text = prod.Value().TryToString();
-                  if (!text.HasValue()) {
-                    return Expression{};
-                  }
-                  return IntervalExpressionExp(0, "", text.MoveValue());
-                }
-                StatusOr<IntervalValue> prod =
-                    left->AsIntervalExpression().GetIntervalValue().TryMultiply(
-                        k);
-                if (!prod.HasValue()) {
-                  return Expression{};
-                }
-                StatusOr<std::string> text = prod.Value().TryToString();
-                if (!text.HasValue()) {
-                  return Expression{};
-                }
-                return IntervalExpressionExp(0, "", text.MoveValue());
-              }
-              if (IsInt64Constant(left) &&
-                  right->Type() == TypeTag::kIntervalExp &&
-                  binary.Op() == BinaryOperation::kMultiply) {
-                const int64_t k =
-                    left->AsConstantValue().GetValue().value.int_value;
-                if (right->AsIntervalExpression().RawAmount().empty()) {
-                  int64_t scaled = 0;
-                  if (__builtin_mul_overflow(
-                          right->AsIntervalExpression().Amount(), k, &scaled)) {
-                    return Expression{};
-                  }
-                  // See the mirror arm above (T637): validate the scaled
-                  // amount against the interval domain before constructing.
-                  StatusOr<IntervalValue> prod = IntervalValue::TryParse(
-                      std::to_string(scaled),
-                      right->AsIntervalExpression().Unit());
-                  if (!prod.HasValue()) {
-                    return Expression{};
-                  }
-                  StatusOr<std::string> text = prod.Value().TryToString();
-                  if (!text.HasValue()) {
-                    return Expression{};
-                  }
-                  return IntervalExpressionExp(0, "", text.MoveValue());
-                }
-                StatusOr<IntervalValue> prod = right->AsIntervalExpression()
-                                                   .GetIntervalValue()
-                                                   .TryMultiply(k);
-                if (!prod.HasValue()) {
-                  return Expression{};
-                }
-                StatusOr<std::string> text = prod.Value().TryToString();
-                if (!text.HasValue()) {
-                  return Expression{};
-                }
-                return IntervalExpressionExp(0, "", text.MoveValue());
-              }
-            }
-          }
-          // `-INTERVAL ...` is rejected by the canonical AST evaluator
-          // (UnaryExpression::Evaluate kMinus accepts only numbers). Do not
-          // fold it into a value: leaving it unfolded lets the runtime raise
-          // the same error the AST ground truth does.
-          if (expression->Type() == TypeTag::kFunctionCallExp) {
-            const auto& fn = expression->AsFunctionCallExpression();
-            if (fn.Args().size() == 1 && fn.Args()[0] &&
-                fn.Args()[0]->Type() == TypeTag::kIntervalExp) {
-              const auto& iv =
-                  fn.Args()[0]->AsIntervalExpression().GetIntervalValue();
-              // Use the Status-returning variants: the throwing wrappers
-              // would escape TryRewrite's StatusOr boundary on overflow.
-              std::optional<IntervalValue> justified;
-              if (fn.FuncName() == "justify_hours") {
-                auto r = iv.TryJustifyHours();
-                if (r.HasValue()) {
-                  justified =
-                      r.MoveValue();  // NOLINT(readability-braces-around-statements)
-                }
-              } else if (fn.FuncName() == "justify_days") {
-                auto r = iv.TryJustifyDays();
-                if (r.HasValue()) {
-                  justified =
-                      r.MoveValue();  // NOLINT(readability-braces-around-statements)
-                }
-              } else if (fn.FuncName() == "justify_interval") {
-                auto r = iv.TryJustifyInterval();
-                if (r.HasValue()) {
-                  justified =
-                      r.MoveValue();  // NOLINT(readability-braces-around-statements)
-                }
-              } else {
-                return Expression{};
-              }
-              if (!justified.has_value()) {
-                return Expression{};
-              }
-              StatusOr<std::string> text = justified->TryToString();
-              if (!text.HasValue()) {
-                return Expression{};
-              }
-              return IntervalExpressionExp(0, "", text.MoveValue());
-            }
-          }
-          return Expression{};
-        }));
-
-    // predicate_pushdown_case: Safely push predicates into CASE branches
-    // (p(CASE WHEN c1 THEN v1 ELSE v2 END) -> CASE WHEN c1 THEN p(v1) ELSE
-    // p(v2) END).
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (case_and_if_pushdown_rules_sound)
-    built.Add(ExpressionRule(
-        "predicate_pushdown_case", Any(),
-        [](const Expression& expression,
-           const ExpressionBindings&) -> Expression {
-          if (!expression) {
-            return Expression{};
-          }
-          // Unary expression over CASE.
-          // CaseExpression::TryEvaluate coerces INT64 branches to DOUBLE when
-          // another branch is DOUBLE (CoerceCaseBranch). Pushing type-sensitive
-          // unary ops (-, ~, NOT, IS [NOT] TRUE/FALSE) inside CASE bypasses
-          // that promotion (e.g. `IS NOT FALSE (-CASE WHEN i THEN i ELSE d
-          // END)` turns a throwing DOUBLE into a valid BOOL INT64 1, and
-          // `-INT64_MIN` overflows where `-(double)INT64_MIN` does not). Only
-          // IS NULL and IS NOT NULL are invariant under INT64 -> DOUBLE
-          // coercion.
-          if (expression->Type() == TypeTag::kUnaryExp) {
-            const auto& unary = expression->AsUnaryExpression();
-            if (unary.Child() && unary.Child()->Type() == TypeTag::kCaseExp &&
-                (unary.Op() == UnaryOperation::kIsNull ||
-                 unary.Op() == UnaryOperation::kIsNotNull)) {
-              const auto& c = unary.Child()->AsCaseExpression();
-              std::vector<std::pair<Expression, Expression>> new_whens;
-              new_whens.reserve(c.when_clauses_.size());
-              for (const auto& w : c.when_clauses_) {
-                new_whens.emplace_back(
-                    w.first, UnaryExpressionExp(w.second, unary.Op()));
-              }
-              Expression new_else =
-                  c.else_clause_
-                      ? UnaryExpressionExp(c.else_clause_, unary.Op())
-                      : UnaryExpressionExp(ConstantValueExp(Value()),
-                                           unary.Op());
-              return CaseExpressionExp(std::move(new_whens),
-                                       std::move(new_else));
-            }
-          }
-          auto safe_case_comparison_pushdown = [&](const CaseExpression& c,
-                                                   const Expression& other,
-                                                   bool is_like) {
-            auto other_is_coercion_invariant_const = [&]() {
-              if (is_like || !other ||
-                  other->Type() != TypeTag::kConstantValue ||
-                  dynamic_cast<const ParameterSlot*>(other.get()) != nullptr) {
-                return false;
-              }
-              const Value& v = other->AsConstantValue().GetValue();
-              if (v.IsNull() || v.type == ValueType::kDouble) {
-                return true;
-              }
-              if (v.type == ValueType::kInt64) {
-                constexpr int64_t kExactDoubleLimit = int64_t{1} << 53;
-                if (v.IsUnsigned()) {
-                  return static_cast<uint64_t>(v.value.int_value) <
-                         static_cast<uint64_t>(kExactDoubleLimit);
-                }
-                return v.value.int_value > -kExactDoubleLimit &&
-                       v.value.int_value < kExactDoubleLimit;
-              }
-              return false;
-            };
-            if (const Schema* schema = ActiveRewriteSchema();
-                schema != nullptr && schema->ColumnCount() > 0) {
-              try {
-                const Type case_type = c.ResultType(*schema);
-                if (case_type.GetType() == TypeTag::kInvalid) {
-                  return false;
-                }
-                if (case_type.GetType() != TypeTag::kDouble &&
-                    case_type.GetType() != TypeTag::kNumeric) {
-                  return true;
-                }
-                if (case_type.GetType() == TypeTag::kNumeric) {
-                  return false;
-                }
-                bool all_double_or_null = true;
-                auto check_branch = [&](const Expression& b) {
-                  if (!b) {
-                    return;
-                  }
-                  if (b->Type() == TypeTag::kConstantValue &&
-                      dynamic_cast<const ParameterSlot*>(b.get()) == nullptr &&
-                      b->AsConstantValue().GetValue().IsNull()) {
-                    return;
-                  }
-                  if (b->ResultType(*schema).GetType() != TypeTag::kDouble) {
-                    all_double_or_null = false;
-                  }
-                };
-                for (const auto& w : c.when_clauses_) {
-                  check_branch(w.second);
-                }
-                if (c.else_clause_) {
-                  check_branch(c.else_clause_);
-                }
-                if (all_double_or_null) {
-                  return true;
-                }
-                if (!is_like && other &&
-                    other->ResultType(*schema).GetType() == TypeTag::kDouble) {
-                  return true;
-                }
-                return other_is_coercion_invariant_const();
-              } catch (...) {
-                return false;
-              }
-            }
-            if (other_is_coercion_invariant_const()) {
-              return true;
-            }
-            bool all_const_same_type = true;
-            std::optional<ValueType> seen_type;
-            auto check_const_branch = [&](const Expression& b) {
-              if (!b || b->Type() != TypeTag::kConstantValue ||
-                  dynamic_cast<const ParameterSlot*>(b.get()) != nullptr) {
-                all_const_same_type = false;
-                return;
-              }
-              const Value& v = b->AsConstantValue().GetValue();
-              if (v.IsNull()) {
-                return;
-              }
-              if (!seen_type.has_value()) {
-                seen_type = v.type;
-              } else if (*seen_type != v.type) {
-                all_const_same_type = false;
-              }
-            };
-            for (const auto& w : c.when_clauses_) {
-              check_const_branch(w.second);
-            }
-            if (c.else_clause_) {
-              check_const_branch(c.else_clause_);
-            }
-            return all_const_same_type;
-          };
-          // Binary expression where Left or Right is CASE
-          if (expression->Type() == TypeTag::kBinaryExp) {
-            const auto& binary = expression->AsBinaryExpression();
-            const auto op = binary.Op();
-            if (!IsComparison(op) && op != BinaryOperation::kLike &&
-                op != BinaryOperation::kNotLike &&
-                op != BinaryOperation::kIsDistinctFrom &&
-                op != BinaryOperation::kIsNotDistinctFrom) {
-              return Expression{};
-            }
-            const bool is_like = (op == BinaryOperation::kLike ||
-                                  op == BinaryOperation::kNotLike);
-            const Expression& left = binary.Left();
-            const Expression& right = binary.Right();
-            if (left && left->Type() == TypeTag::kCaseExp && right &&
-                right->Type() != TypeTag::kCaseExp &&
-                SafeToReduceEvaluationCount(right) &&
-                safe_case_comparison_pushdown(left->AsCaseExpression(), right,
-                                              is_like)) {
-              const auto& c = left->AsCaseExpression();
-              std::vector<std::pair<Expression, Expression>> new_whens;
-              new_whens.reserve(c.when_clauses_.size());
-              for (const auto& w : c.when_clauses_) {
-                new_whens.emplace_back(
-                    w.first, BinaryExpressionExp(w.second, op, right));
-              }
-              Expression new_else =
-                  c.else_clause_
-                      ? BinaryExpressionExp(c.else_clause_, op, right)
-                      : BinaryExpressionExp(ConstantValueExp(Value()), op,
-                                            right);
-              return CaseExpressionExp(std::move(new_whens),
-                                       std::move(new_else));
-            }
-            if (right && right->Type() == TypeTag::kCaseExp && left &&
-                left->Type() != TypeTag::kCaseExp &&
-                SafeToReduceEvaluationCount(left) &&
-                ExpressionCannotThrow(left) &&
-                safe_case_comparison_pushdown(right->AsCaseExpression(), left,
-                                              is_like)) {
-              const auto& c = right->AsCaseExpression();
-              std::vector<std::pair<Expression, Expression>> new_whens;
-              new_whens.reserve(c.when_clauses_.size());
-              for (const auto& w : c.when_clauses_) {
-                new_whens.emplace_back(w.first,
-                                       BinaryExpressionExp(left, op, w.second));
-              }
-              Expression new_else =
-                  c.else_clause_ ? BinaryExpressionExp(left, op, c.else_clause_)
-                                 : BinaryExpressionExp(
-                                       left, op, ConstantValueExp(Value()));
-              return CaseExpressionExp(std::move(new_whens),
-                                       std::move(new_else));
-            }
-          }
-          // IN expression where child is CASE
-          if (expression->Type() == TypeTag::kInExp) {
-            const auto& in = expression->AsInExpression();
-            if (in.child_ && in.child_->Type() == TypeTag::kCaseExp) {
-              const auto& c = in.child_->AsCaseExpression();
-              if (!std::ranges::all_of(in.list_, [&](const Expression& item) {
-                    return SafeToReduceEvaluationCount(item) &&
-                           safe_case_comparison_pushdown(c, item,
-                                                         /*is_like=*/false);
-                  })) {
-                return Expression{};
-              }
-              std::vector<std::pair<Expression, Expression>> new_whens;
-              new_whens.reserve(c.when_clauses_.size());
-              for (const auto& w : c.when_clauses_) {
-                new_whens.emplace_back(w.first,
-                                       InExpressionExp(w.second, in.list_));
-              }
-              Expression new_else =
-                  c.else_clause_
-                      ? InExpressionExp(c.else_clause_, in.list_)
-                      : InExpressionExp(ConstantValueExp(Value()), in.list_);
-              return CaseExpressionExp(std::move(new_whens),
-                                       std::move(new_else));
-            }
-          }
-          // CAST expression where child is CASE.
-          // CaseExpression::TryEvaluate coerces INT64 branches to DOUBLE when
-          // another branch is DOUBLE (CoerceCaseBranch). Pushing CAST(... AS
-          // INT64 / STRING / BOOL / ...) inside CASE bypasses that promotion
-          // (e.g. CAST(CASE WHEN NULL THEN (i + d) WHEN i THEN i END AS INT64)
-          // for i = INT64_MAX promotes INT64_MAX -> 9223372036854775808.0 and
-          // overflows INT64, whereas pushing CAST inside yields INT64_MAX
-          // without error). Only DOUBLE/FLOAT64 is invariant under INT64 ->
-          // DOUBLE coercion.
-          if (expression->Type() == TypeTag::kCastExp) {
-            const auto& cast = expression->AsCastExpression();
-            std::string target_lower = cast.TargetTypeName();
-            for (char& ch : target_lower) {
-              if (ch >= 'A' && ch <= 'Z') {
-                ch = static_cast<char>(ch - 'A' + 'a');
-              }
-            }
-            if (cast.Child() && cast.Child()->Type() == TypeTag::kCaseExp) {
-              const auto& c = cast.Child()->AsCaseExpression();
-              bool safe_cast_pushdown =
-                  (target_lower == "double" || target_lower == "float64");
-              if (!safe_cast_pushdown) {
-                // Without a schema, we can still prove no INT64 -> DOUBLE
-                // CoerceCaseBranch promotion happens when every branch is a
-                // constant sharing one non-NULL ValueType.
-                bool all_const_same_type = true;
-                std::optional<ValueType> seen_type;
-                auto check_branch = [&](const Expression& b) {
-                  if (!b || b->Type() != TypeTag::kConstantValue) {
-                    all_const_same_type = false;
-                    return;
-                  }
-                  const Value& v = b->AsConstantValue().GetValue();
-                  if (v.IsNull()) {
-                    return;
-                  }
-                  if (!seen_type.has_value()) {
-                    seen_type = v.type;
-                  } else if (*seen_type != v.type) {
-                    all_const_same_type = false;
-                  }
-                };
-                for (const auto& w : c.when_clauses_) {
-                  check_branch(w.second);
-                }
-                if (c.else_clause_) {
-                  check_branch(c.else_clause_);
-                }
-                safe_cast_pushdown = all_const_same_type;
-              }
-              if (safe_cast_pushdown) {
-                std::vector<std::pair<Expression, Expression>> new_whens;
-                new_whens.reserve(c.when_clauses_.size());
-                for (const auto& w : c.when_clauses_) {
-                  new_whens.emplace_back(
-                      w.first,
-                      CastExpressionExp(w.second, cast.TargetTypeName(),
-                                        cast.ReturnNullOnError()));
-                }
-                Expression new_else =
-                    c.else_clause_
-                        ? CastExpressionExp(c.else_clause_,
-                                            cast.TargetTypeName(),
-                                            cast.ReturnNullOnError())
-                        : CastExpressionExp(ConstantValueExp(Value()),
-                                            cast.TargetTypeName(),
-                                            cast.ReturnNullOnError());
-                return CaseExpressionExp(std::move(new_whens),
-                                         std::move(new_else));
-              }
-            }
-          }
-          return Expression{};
-        }));
-
-    // inner_join_not_null_inference: Infer x IS NOT NULL and y IS NOT NULL
-    // from inner join equality condition x = y in conjunctions.
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (in_and_join_notnull_rules_sound)
-    built.Add(ExpressionRule(
-        "inner_join_not_null_inference",
-        Binary(BinaryOperation::kAnd, Any("left"), Any("right")),
-        [](const Expression& expression,
-           const ExpressionBindings&) -> Expression {
-          if (!expression) {
-            return Expression{};
-          }
-          const std::vector<Expression> conjuncts = SplitConjuncts(expression);
-          bool changed = false;
-          std::vector<Expression> result_conjuncts;
-          result_conjuncts.reserve(conjuncts.size());
-
-          // D6 (docs/design.md): a shared operand (x = y AND y = z) must
-          // infer y IS NOT NULL exactly once.  Deduplicate by content
-          // against the input conjuncts AND everything already appended
-          // this pass, so an equal predicate is never re-added because of
-          // its position in the AND tree.
-          auto already_present = [&](const Expression& candidate) {
-            auto in_list = [&](const std::vector<Expression>& list) {
-              return std::ranges::any_of(list, [&](const Expression& e) {
-                if (Same(e, candidate)) {
-                  return true;
-                }
-                return std::ranges::any_of(SplitConjuncts(e),
-                                           [&](const Expression& sub) {
-                                             return Same(sub, candidate);
-                                           });
-              });
-            };
-            return in_list(conjuncts) || in_list(result_conjuncts);
-          };
-
-          for (const auto& c : conjuncts) {
-            if (c->Type() == TypeTag::kBinaryExp &&
-                c->AsBinaryExpression().Op() == BinaryOperation::kEquals) {
-              const Expression& l = c->AsBinaryExpression().Left();
-              const Expression& r = c->AsBinaryExpression().Right();
-              if (l && r && !IsConstant(l) && !IsConstant(r) &&
-                  SafeToReduceEvaluationCount(l) &&
-                  SafeToReduceEvaluationCount(r)) {
-                Expression l_not_null =
-                    UnaryExpressionExp(l, UnaryOperation::kIsNotNull);
-                Expression r_not_null =
-                    UnaryExpressionExp(r, UnaryOperation::kIsNotNull);
-                bool has_l = already_present(l_not_null);
-                bool has_r = already_present(r_not_null);
-                if (!has_l && !has_r) {
-                  Expression not_null_pair = BinaryExpressionExp(
-                      std::move(l_not_null), BinaryOperation::kAnd,
-                      std::move(r_not_null));
-                  result_conjuncts.push_back(BinaryExpressionExp(
-                      c, BinaryOperation::kAnd, std::move(not_null_pair)));
-                  changed = true;
-                  continue;
-                }
-                if (!has_l) {
-                  result_conjuncts.push_back(BinaryExpressionExp(
-                      c, BinaryOperation::kAnd, std::move(l_not_null)));
-                  changed = true;
-                  continue;
-                }
-                if (!has_r) {
-                  result_conjuncts.push_back(BinaryExpressionExp(
-                      c, BinaryOperation::kAnd, std::move(r_not_null)));
-                  changed = true;
-                  continue;
-                }
-              }
-            }
-            result_conjuncts.push_back(c);
-          }
-          if (!changed) {
-            return Expression{};
-          }
-          return CombineConjuncts(result_conjuncts);
-        },
-        /*root_only=*/true));
-
-    // regexp_prefix_extraction: Extract literal prefix from regular expression
-    // patterns (e.g. ^abc.* -> prefix 'abc' for LIKE/range scan candidate).
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (null_and_like_rules_sound)
-    built.Add(ExpressionRule(
-        "regexp_prefix_extraction", Any(),
-        [](const Expression& expression,
-           const ExpressionBindings&) -> Expression {
-          if (!expression) {
-            return Expression{};
-          }
-          if (expression->Type() == TypeTag::kFunctionCallExp) {
-            const auto& fn = expression->AsFunctionCallExpression();
-            const std::string& name = fn.FuncName();
-            // REGEXP_MATCH is anchored at both ends (std::regex_match), so
-            // an empty remainder means literal equality, not a prefix.
-            const bool full_match = name == "regexp_match";
-            if ((name == "regexp_contains" || name == "regexp_like" ||
-                 full_match) &&
-                fn.Args().size() == 2 && fn.Args()[0] &&
-                IsConstant(fn.Args()[1])) {
-              const Value pat_val = fn.Args()[1]->AsConstantValue().GetValue();
-              const Expression& input = fn.Args()[0];
-              // `=` and LIKE fold operands under a case-insensitive
-              // collation tag while REGEXP_* compares AsString() bytes;
-              // LIKE also rejects and `=` coerces non-varchar operands.
-              // Refuse inputs whose static form proves either hazard: an
-              // explicit COLLATE() argument or a constant that is
-              // CI-tagged or a non-null non-varchar.
-              bool non_varchar_schema_input = false;
-              if (!IsConstant(input)) {
-                const Schema* active_schema = ActiveRewriteSchema();
-                if (active_schema == nullptr ||
-                    active_schema->ColumnCount() == 0) {
-                  non_varchar_schema_input = true;
-                } else {
-                  const auto resolved = TryResolveSchemaBoundNonThrowingType(
-                      input, *active_schema);
-                  if (!resolved.has_value() ||
-                      resolved->type != ValueType::kVarChar ||
-                      resolved->is_interval) {
-                    non_varchar_schema_input = true;
-                  }
-                }
-              }
-              const bool unsafe_input =
-                  non_varchar_schema_input || pat_val.IsCaseInsensitive() ||
-                  CollationOfExpression(input) == Collation::kCaseInsensitive ||
-                  (IsConstant(input) &&
-                   (input->AsConstantValue().GetValue().IsCaseInsensitive() ||
-                    (!input->AsConstantValue().GetValue().IsNull() &&
-                     input->AsConstantValue().GetValue().type !=
-                         ValueType::kVarChar)));
-              if (pat_val.type == ValueType::kVarChar && !unsafe_input) {
-                std::string prefix;
-                std::string remainder;
-                if (ExtractRegexPrefix(pat_val.value.varchar_value, prefix,
-                                       remainder)) {
-                  if ((remainder == "$" || (full_match && remainder.empty())) &&
-                      // `=` coerces timestamp-shaped varchars to epoch
-                      // comparison and compares brace-wrapped varchars via
-                      // StructJsonCompare (ignoring whitespace); REGEXP_*
-                      // compares raw bytes.  Refuse the rewrite for either.
-                      !TimestampShapedConstant(prefix) &&
-                      !IsStructJson(prefix)) {
-                    return BinaryExpressionExp(
-                        input, BinaryOperation::kEquals,
-                        ConstantValueExp(Value(std::string(prefix))));
-                  }
-                  // '%', '_', and '\' are literal in the regex prefix but
-                  // wildcards/escape in the emitted LIKE — refuse prefixes
-                  // containing them.
-                  if (((!full_match &&
-                        (remainder == ".*" || remainder.empty()))) &&
-                      !HasLikeWildcard(prefix) && !HasLikeEscape(prefix)) {
-                    return BinaryExpressionExp(
-                        input, BinaryOperation::kLike,
-                        ConstantValueExp(Value(std::string(prefix + "%"))));
-                  }
-                }
-              }
-            }
-          }
-          return Expression{};
-        }));
-
-    // cast_pushdown_comparison is intentionally absent: pushing `CAST(x AS
-    // T) cmp constant` through to `x cmp constant` is only sound when the
-    // child's type is known (DOUBLE truncation breaks INT64 pushdown; a
-    // VARCHAR/DATE child changes parse errors and cross-type comparisons;
-    // folding a fractional equality to FALSE loses the UNKNOWN result for a
-    // NULL child).  ExpressionRules run without a schema, so the rule cannot
-    // verify the child type and must not fire.  Casts stay runtime work.
-
-    // deterministic_function_cse: Detect identical deterministic function calls
-    // within the same expression tree and eliminate redundant computations.
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (greatest_concat_array_cast_cse_sound)
-    built.Add(ExpressionRule(
-        "deterministic_function_cse", Any(),
-        [](const Expression& expression,
-           const ExpressionBindings&) -> Expression {
-          if (!expression) {
-            return Expression{};
-          }
-          // Binary expression self-simplification with identical deterministic
-          // functions
-          if (expression->Type() == TypeTag::kBinaryExp) {
-            const auto& binary = expression->AsBinaryExpression();
-            const Expression& left = binary.Left();
-            const Expression& right = binary.Right();
-            if (left && right && left->Type() == TypeTag::kFunctionCallExp &&
-                right->Type() == TypeTag::kFunctionCallExp &&
-                Same(left, right)) {
-              // PRODUCTION FIX: self-identities (f-f -> 0, f/f -> 1,
-              // f = f -> IS NOT NULL, f < f -> FALSE) were only valid for
-              // non-NULL operands.  An immutable function may return NULL,
-              // so folding changed UNKNOWN into concrete values (and f/f
-              // hid the division by zero when f(x) == 0).  The unsafe fold
-              // was removed; expressions stay as written.
-            }
-          }
-          // Function calls with duplicate deterministic arguments (e.g.
-          // coalesce, greatest, least)
-          if (expression->Type() == TypeTag::kFunctionCallExp) {
-            const auto& fn = expression->AsFunctionCallExpression();
-            std::string name(fn.FuncName());
-            for (char& c : name) {
-              c = static_cast<char>(
-                  std::tolower(static_cast<unsigned char>(c)));
-            }
-            if (GetFunctionVolatility(name) == Volatility::kImmutable &&
-                fn.Args().size() >= 2) {
-              if (name == "coalesce" || name == "greatest" || name == "least") {
-                bool all_same = true;
-                for (size_t i = 1; i < fn.Args().size(); ++i) {
-                  if (!Same(fn.Args()[0], fn.Args()[i])) {
-                    all_same = false;
-                    break;
-                  }
-                }
-                if (all_same && SafeToReduceEvaluationCount(fn.Args()[0])) {
-                  return fn.Args()[0];
-                }
-              } else if (name == "ifnull" && fn.Args().size() == 2) {
-                if (Same(fn.Args()[0], fn.Args()[1]) &&
-                    SafeToReduceEvaluationCount(fn.Args()[0])) {
-                  return fn.Args()[0];
-                }
-              } else if (name == "nullif" && fn.Args().size() == 2) {
-                if (IsConstant(fn.Args()[0])) {
-                  // Constant folding handles constant cases.
-                } else if (Same(fn.Args()[0], fn.Args()[1]) &&
-                           StaticallyProvesNonDouble(fn.Args()[0]) &&
-                           ExpressionCannotThrow(fn.Args()[0]) &&
-                           SafeToReduceEvaluationCount(fn.Args()[0])) {
-                  return ConstantValueExp(Value());
-                }
-              }
-            }
-          }
-          // Case expression where all branches evaluate the same deterministic
-          // function
-          if (expression->Type() == TypeTag::kCaseExp) {
-            const auto& c = expression->AsCaseExpression();
-            if (c.else_clause_ &&
-                c.else_clause_->Type() == TypeTag::kFunctionCallExp &&
-                !c.when_clauses_.empty()) {
-              const auto& fn = c.else_clause_->AsFunctionCallExpression();
-              if (GetFunctionVolatility(fn.FuncName()) ==
-                  Volatility::kImmutable) {
-                bool all_same = true;
-                for (const auto& w : c.when_clauses_) {
-                  if (!Same(w.second, c.else_clause_)) {
-                    all_same = false;
-                    break;
-                  }
-                }
-                if (all_same) {
-                  // Returning the else drops all WHEN-condition evaluations;
-                  // only sound when none of them can raise or are volatile (cf.
-                  // uniform_case_result).
-                  const bool conditions_total =
-                      std::ranges::all_of(c.when_clauses_, [](const auto& w) {
-                        return ExpressionCannotThrow(w.first) &&
-                               SafeToReduceEvaluationCount(w.first);
-                      });
-                  if (!conditions_total) {
-                    return Expression{};
-                  }
-                  return c.else_clause_;
-                }
-              }
-            }
-          }
-          return Expression{};
-        }));
-
-    // boolean_filter_pullup: Pull up common conditions out of disjunctions
-    // (A AND B) OR (A AND C) -> A AND (B OR C).
-    // Lean proof: lean/TinylambOpt/SetJoinAndScalarRewrites.lean
-    //   (three_valued_distributive_and_absorption_sound)
-    built.Add(ExpressionRule(
-        "boolean_filter_pullup", AnyBinary(Any("left"), Any("right")),
-        [](const Expression& expression, const ExpressionBindings&) {
-          return FactorCommonAndImpl(expression);
-        }));
-
-    // ---- ours (master) rules re-added after soundness review ----
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (int64_identities_negation_and_abs_sound)
-    built.Add(ExpressionRule(
-        "abs_of_abs", Is(TypeTag::kFunctionCallExp, "expr"),
-        [](const Expression& expression, const ExpressionBindings&) {
-          const auto& fn = expression->AsFunctionCallExpression();
-          if (fn.FuncName() != "abs" || fn.Args().size() != 1) {
-            return Expression{};
-          }
-          if (!fn.Args()[0] ||
-              fn.Args()[0]->Type() != TypeTag::kFunctionCallExp) {
-            return Expression{};
-          }
-          const auto& inner = fn.Args()[0]->AsFunctionCallExpression();
-          if (inner.FuncName() != "abs") {
-            return Expression{};
-          }
-          return fn.Args()[0];
-        }));
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (canonicalize_comparison_and_boolean_sound)
-    built.Add(ExpressionRule(
-        "canonicalize_boolean", Any(),
-        [](const Expression& expression,
-           const ExpressionBindings&) -> Expression {
-          if (!expression || expression->Type() != TypeTag::kBinaryExp) {
-            return Expression{};
-          }
-          const auto& binary = expression->AsBinaryExpression();
-          if (binary.Op() != BinaryOperation::kEquals &&
-              binary.Op() != BinaryOperation::kNotEquals) {
-            return Expression{};
-          }
-          if (!binary.Left() || !binary.Right()) {
-            return Expression{};
-          }
-          const bool is_equals = binary.Op() == BinaryOperation::kEquals;
-          const Expression* boolean_side = nullptr;
-          const Expression* const_side = nullptr;
-          if (binary.Right()->Type() == TypeTag::kConstantValue) {
-            boolean_side = &binary.Left();
-            const_side = &binary.Right();
-          } else if (binary.Left()->Type() == TypeTag::kConstantValue) {
-            boolean_side = &binary.Right();
-            const_side = &binary.Left();
-          } else {
-            return Expression{};
-          }
-          const Value constant = (*const_side)->AsConstantValue().GetValue();
-          if (constant.IsNull() || constant.type != ValueType::kInt64 ||
-              (constant.value.int_value != 0 &&
-               constant.value.int_value != 1)) {
-            // TRUE/FALSE surface as 1/0; any other constant (including 2,
-            // which a boolean never equals) keeps its comparison semantics.
-            return Expression{};
-          }
-          if (!*boolean_side) {
-            return Expression{};
-          }
-          bool boolean_valued = false;
-          switch ((*boolean_side)->Type()) {
-            case TypeTag::kBinaryExp: {
-              const auto op = (*boolean_side)->AsBinaryExpression().Op();
-              boolean_valued = op == BinaryOperation::kAnd ||
-                               op == BinaryOperation::kOr ||
-                               op == BinaryOperation::kEquals ||
-                               op == BinaryOperation::kNotEquals ||
-                               op == BinaryOperation::kLessThan ||
-                               op == BinaryOperation::kLessThanEquals ||
-                               op == BinaryOperation::kGreaterThan ||
-                               op == BinaryOperation::kGreaterThanEquals;
-              break;
-            }
-            case TypeTag::kUnaryExp: {
-              const auto op = (*boolean_side)->AsUnaryExpression().Op();
-              boolean_valued = op == UnaryOperation::kNot ||
-                               op == UnaryOperation::kIsNull ||
-                               op == UnaryOperation::kIsNotNull ||
-                               op == UnaryOperation::kIsTrue ||
-                               op == UnaryOperation::kIsNotTrue ||
-                               op == UnaryOperation::kIsFalse ||
-                               op == UnaryOperation::kIsNotFalse;
-              break;
-            }
-            case TypeTag::kInExp:
-              boolean_valued = true;
-              break;
-            default:
-              break;
-          }
-          if (!boolean_valued) {
-            return Expression{};
-          }
-          const bool const_true = constant.value.int_value == 1;
-          // = TRUE / != FALSE keep x; = FALSE / != TRUE complement it.
-          const bool keep = (is_equals == const_true);
-          if (keep) {
-            return *boolean_side;
-          }
-          return UnaryExpressionExp(*boolean_side, UnaryOperation::kNot);
-        }));
-    // Lean proof: lean/TinylambOpt/SetJoinAndScalarRewrites.lean
-    //   (three_valued_distributive_and_absorption_sound)
-    built.Add(ExpressionRule(
-        "distribute_or_over_and_budgeted",
-        Binary(BinaryOperation::kOr, Any("left"), Any("right")),
-        [](const Expression& expression,
-           const ExpressionBindings&) -> Expression {
-          if (expression->Type() != TypeTag::kBinaryExp ||
-              expression->AsBinaryExpression().Op() != BinaryOperation::kOr) {
-            return Expression{};
-          }
-          const auto& binary = expression->AsBinaryExpression();
-          const std::vector<Expression> left = SplitConjuncts(binary.Left());
-          const std::vector<Expression> right = SplitConjuncts(binary.Right());
-          const std::vector<Expression>* and_side = nullptr;
-          const Expression* other = nullptr;
-          if (left.size() > 1 && right.size() == 1) {
-            and_side = &left;
-            other = &binary.Right();
-          } else if (right.size() > 1 && left.size() == 1) {
-            and_side = &right;
-            other = &binary.Left();
-          } else {
-            return Expression{};
-          }
-          if (and_side->size() > 4) {
-            return Expression{};
-          }
-          // Distribution duplicates `other` into one disjunct per conjunct:
-          // a volatile (RAND()) or potentially-raising (1/0) operand would
-          // then evaluate (or raise) several times where the original
-          // short-circuits after the first TRUE disjunct. Sibling rules
-          // gate on the same two predicates.
-          if (!ExpressionCannotThrow(*other) ||
-              !SafeToReduceEvaluationCount(*other)) {
-            return Expression{};
-          }
-          // The conjuncts move from a position the original expression may
-          // SKIP (AND short-circuits on a FALSE sibling) into one that the
-          // distributed form always evaluates: a raising conjunct would
-          // gain a spurious error (oracle-found: `(FALSE AND (ci + ci)) OR
-          // ci` at INT64_MAX raised only after the rewrite).
-          for (const Expression& conjunct : *and_side) {
-            if (!ExpressionCannotThrow(conjunct)) {
-              return Expression{};
-            }
-          }
-          std::vector<Expression> distributed;
-          distributed.reserve(and_side->size());
-          for (const Expression& conjunct : *and_side) {
-            distributed.push_back(
-                BinaryExpressionExp(conjunct, BinaryOperation::kOr, *other));
-          }
-          return CombineConjuncts(distributed);
-        }));
-    // Lean proof: lean/TinylambOpt/FloatIdentities.lean
-    // (pow_one_after_promotion_sound)
-    built.Add(ExpressionRule(
-        "pow_identities", Any(),
-        [](const Expression& expression,
-           const ExpressionBindings&) -> Expression {
-          if (!expression || expression->Type() != TypeTag::kFunctionCallExp) {
-            return Expression{};
-          }
-          const auto& fn = expression->AsFunctionCallExpression();
-          if ((fn.FuncName() != "pow" && fn.FuncName() != "power") ||
-              fn.Args().size() != 2 || !fn.Args()[0] || !fn.Args()[1] ||
-              fn.Args()[1]->Type() != TypeTag::kConstantValue) {
-            return Expression{};
-          }
-          const Value exponent = fn.Args()[1]->AsConstantValue().GetValue();
-          if (exponent.IsNull()) {
-            return Expression{};
-          }
-          bool is_one = false;
-          if (exponent.type == ValueType::kInt64) {
-            is_one = exponent.value.int_value == 1;
-          } else if (exponent.type == ValueType::kDouble) {
-            is_one = exponent.value.double_value == 1.0;
-          }
-          if (is_one && StaticallyNumeric(fn.Args()[0])) {
-            // POW on a non-numeric base is an error in the AST evaluator.
-            // CAST would silently accept strings, so only fold bases whose
-            // numeric type is already proven at rewrite time (a schema-free
-            // column cannot be proven here — leave the call intact for it).
-            return CastExpressionExp(fn.Args()[0], "FLOAT64");
-          }
-          return Expression{};
-        }));
+    const auto a1 = [&](const char* n, ExpressionPattern p, E (*fn)(const E&),
+                        bool root = false) {
+      add(n, std::move(p), [fn](const E& e, const EB&) { return fn(e); }, root);
+    };
+    const auto ab_f = [&](const char* n, ExpressionPattern p,
+                          E (*fn)(const EB&)) {
+      add(n, std::move(p), [fn](const E&, const EB& b) { return fn(b); });
+    };
+    const auto ab = [&](const char* c = "") {
+      return AnyBinary(Any("left"), Any("right"), c);
+    };
+    const auto lr = [](BO op) { return Binary(op, Any("left"), Any("right")); };
+    const auto ic = [](const char* k) { return Is(TT::kConstantValue, k); };
+    const auto lc = [&](BO op, const char* k) {
+      return Binary(op, Any("left"), ic(k));
+    };
+    const auto un = [](UO op) { return Unary(op, Any("child")); };
+    const auto ui = [](UO op) { return Unary(op, Is(TT::kUnaryExp, "inner")); };
+    const auto u2 = [](UO op) { return Unary(op, Unary(op, Any("child"))); };
+    const auto n_ = [](ExpressionPattern p) {
+      return Unary(UO::kNot, std::move(p));
+    };
+    const auto fn = [&] { return Is(TT::kFunctionCallExp); };
+    const auto in0 = [&] { return Is(TT::kInExp); };
+    const auto cneg = [&](const char* nm, BO f, BO t) {
+      add(nm, lc(f, "right"), [t](const E&, const EB& b) {
+        const E& l = BL(b);
+        const auto v = (!IsConst(l) && !NonNum(l) && !MayUnsigned(l))
+                           ? NegativeInt64Constant(BR(b))
+                           : std::nullopt;
+        return v ? Bin(l, t, Lit(Value(-*v))) : E{};
+      });
+    };
+    const auto re = [&](bool i, bool o) {
+      return Binary(
+          o ? BO::kSubtract : BO::kAdd,
+          Binary(i ? BO::kSubtract : BO::kAdd, Any("inner"), ic("first")),
+          ic("second"));
+    };
+    const auto absorb = [&](const char* nm, BO o, BO i, bool rev) {
+      auto in = Binary(i, Any("x"), Any("y"));
+      ab_f(nm,
+           rev ? Binary(o, std::move(in), Any("x"))
+               : Binary(o, Any("x"), std::move(in)),
+           R_Absorb);
+    };
+    a1("fold_binary", AnyBinary(ic("left"), ic("right")), R_FoldClosed);
+    a1("fold_unary", AnyUnary(ic("child")), R_FoldClosed);
+    a1("fold_in", in0(), R_FoldIn);
+    a1("fold_function", fn(), R_FoldFn);
+    a1("singleton_in", in0(), R_SingIn);
+    add("canonicalize_comparison", ab(), R_CanonCmp);
+    add("boolean_identity", ab(), R_BoolId);
+    ab_f("double_negation", u2(UO::kNot), R_DblNot);
+    ab_f("de_morgan", n_(ab("binary")), R_DeMorgan);
+    a1("simplify_case", Is(TT::kCaseExp), R_SimpCase);
+    ab_f("not_comparison", n_(ab("binary")), R_NotCmp);
+    ab_f("not_like", n_(lr(BO::kLike)), NotBin<BO::kNotLike>);
+    ab_f("not_not_like", n_(lr(BO::kNotLike)), NotBin<BO::kLike>);
+    ab_f("not_is_null", n_(un(UO::kIsNull)), NotUn<UO::kIsNotNull>);
+    ab_f("not_is_not_null", n_(un(UO::kIsNotNull)), NotUn<UO::kIsNull>);
+    ab_f("xor_boolean_identity", lr(BO::kXor), R_XorId);
+    ab_f("and_idempotent", Binary(BO::kAnd, Any("x"), Any("x")), R_Idemp);
+    ab_f("or_idempotent", Binary(BO::kOr, Any("x"), Any("x")), R_Idemp);
+    absorb("absorption_and", BO::kAnd, BO::kOr, false);
+    absorb("absorption_and_reversed", BO::kAnd, BO::kOr, true);
+    absorb("absorption_or", BO::kOr, BO::kAnd, false);
+    absorb("absorption_or_reversed", BO::kOr, BO::kAnd, true);
+    ab_f("identity_add_zero", lr(BO::kAdd), Id2<BO::kAdd, IsZero>);
+    ab_f("identity_subtract_zero", lr(BO::kSubtract), R_SubZero);
+    ab_f("identity_multiply_one", lr(BO::kMultiply), Id2<BO::kMultiply, IsOne>);
+    ab_f("identity_divide_one", lr(BO::kDivide), R_DivOne);
+    cneg("canonicalize_add_negative_constant", BO::kAdd, BO::kSubtract);
+    cneg("canonicalize_subtract_negative_constant", BO::kSubtract, BO::kAdd);
+    ab_f("multiply_by_negative_one", lr(BO::kMultiply), R_MulNeg1);
+    ab_f("combine_repeated_addend", lr(BO::kAdd), R_CombAdd);
+    ab_f("double_negation_arithmetic", u2(UO::kMinus), R_DblNeg);
+    ab_f("double_bitwise_negation", u2(UO::kBitwiseNot), R_DblBitNot);
+    ab_f("reassociate_add_constants", re(false, false), Re_<false, false>);
+    ab_f("reassociate_subtract_constants", re(true, true), Re_<true, true>);
+    a1("dedupe_in_list", in0(), R_DedupeIn);
+    a1("uniform_case_result", Is(TT::kCaseExp), R_UnifCase);
+    ab_f("like_equality", lc(BO::kLike, "pattern"), LkEq<BO::kEquals>);
+    ab_f("not_like_equality", lc(BO::kNotLike, "pattern"),
+         LkEq<BO::kNotEquals>);
+    ab_f("is_null_of_null_check", ui(UO::kIsNull), NestNull<false>);
+    ab_f("is_not_null_of_null_check", ui(UO::kIsNotNull), NestNull<true>);
+    ab_f("reassociate_subtract_add_constants", re(true, false),
+         Re_<true, false>);
+    a1("collapse_nested_identical_cast", Is(TT::kCastExp), ColCast<false>);
+    a1("factor_or_common_and", lr(BO::kOr), R_FactorAnd);
+    ab_f("reassociate_add_subtract_constants", re(false, true),
+         Re_<false, true>);
+    a1("nullif_to_case", fn(), R_NullifCase);
+    add("contradiction_from_null_eq", ab(), R_NullEq);
+    a1("greatest_least_fold", fn(), R_FlatFn<true>);
+    a1("in_single_null", in0(), R_InNull);
+    ab_f("not_in_null_semantics", n_(Is(TT::kInExp, "in")), R_NotInNull);
+    a1("concat_flatten", fn(), R_FlatFn<false>);
+    a1("array_flatten_optimization", fn(), R_ArrFlat);
+    ab_f("xor_to_or_and_not", lr(BO::kXor), R_XorExp);
+    add("boolean_eq_true_false_three_valued", ab(), R_BoolEq);
+    a1("coalesce_and_nullif_simplification", fn(), R_CoalNullif);
+    a1("datetime_and_string_fold_extent", fn(), R_StrFold);
+    a1("empty_in_list", in0(), R_EmptyIn);
+    a1("json_path_constant_fold", fn(), R_JsonPath);
+    a1("json_family_constant_fold", fn(), R_JsonFam);
+    a1("numeric_widening_cast", Is(TT::kCastExp), ColCast<true>);
+    a1("or_of_ranges_to_in", lr(BO::kOr), R_OrToIn);
+    a1("interval_normalize", Any(), R_IvNorm);
+    a1("predicate_pushdown_case", Any(), R_PushCase);
+    a1("inner_join_not_null_inference", lr(BO::kAnd), R_InnerJoinNN, true);
+    a1("regexp_prefix_extraction", fn(), R_RegexPrefix);
+    a1("deterministic_function_cse", Any(), R_DetCse);
+    a1("boolean_filter_pullup", lr(BO::kOr), R_FactorAnd);
+    a1("abs_of_abs", fn(), R_AbsAbs);
+    a1("canonicalize_boolean", ab(), R_CanonBool);
+    a1("distribute_or_over_and_budgeted", lr(BO::kOr), R_DistOrAnd);
+    a1("pow_identities", fn(), R_PowId);
     return built;
   }();
   return rules;
 }
 
-StatusOr<Expression> ExpressionRewriter::TryRewrite(
-    const Expression& expression) const {
+StatusOr<Expression> ExpressionRewriter::TryRewrite(const E& expression) const {
   const ScopedActiveRewriteSchema schema_scope(schema_);
-
   Expression current = expression;
-  // D6 (docs/design.md): the pass cap is a safety net, not a rejection
-  // mechanism.  When a rule set oscillates past the cap, returning the last
-  // produced form keeps a valid query runnable: the result still preserves
-  // the input's semantics (every accepted rewrite is meaning-preserving),
-  // while throwing here turned "optimizer did not reach a fixed point" into
-  // a runtime failure for the whole statement.
   const size_t pass_limit = pass_limit_ == 0 ? 32 : pass_limit_;
   for (size_t pass = 0; pass < pass_limit; ++pass) {
     ASSIGN_OR_RETURN(Expression, next, TryRewriteOnce(current, 0));
@@ -5003,8 +2339,6 @@ StatusOr<Expression> ExpressionRewriter::TryRewrite(
     }
     current = std::move(next);
   }
-  // Intentionally process-wide diagnostic rate-limiter (logs the 1st and
-  // every 1000th non-converging rewrite); does not affect rewrite results.
   static std::atomic<uint64_t> occurrences{0};
   const uint64_t nth = occurrences.fetch_add(1, std::memory_order_relaxed) + 1;
   if (nth == 1 || nth % 1000 == 0) {
@@ -5015,881 +2349,328 @@ StatusOr<Expression> ExpressionRewriter::TryRewrite(
   }
   return current;
 }
-
-Expression ExpressionRewriter::Rewrite(const Expression& expression) const {
+Expression ExpressionRewriter::Rewrite(const E& expression) const {
   return ExcShimUnwrap(TryRewrite(expression), "ExpressionRewriter::Rewrite");
 }
-
-Expression ExpressionRewriter::RewriteOnce(const Expression& expression,
+Expression ExpressionRewriter::RewriteOnce(const E& expression,
                                            size_t depth) const {
   return ExcShimUnwrap(TryRewriteOnce(expression, depth),
                        "ExpressionRewriter::RewriteOnce");
 }
-
 StatusOr<Expression> ExpressionRewriter::TryRewriteOnce(
-    const Expression& expression, size_t depth) const {  // NOLINT
+    const E& expression, size_t depth) const {  // NOLINT
   if (!expression) {
     return Expression{nullptr};
   }
   if (depth >= kMaxRewriteDepth) {
     return StatusError(StatusCode::kInvalidArgument, "expression too deep");
   }
-  std::vector<Expression> children = ExpressionChildren(expression);
-  bool children_changed = false;
-  for (Expression& child : children) {
-    ASSIGN_OR_RETURN(Expression, rewritten, TryRewriteOnce(child, depth + 1));
-    // P186: "changed" only gates rebuilding the parent node; rules return the
-    // input pointer when they do not fire, so pointer identity answers in
-    // O(1).  The old Same() call paid a full ToString() of both subtrees for
-    // every rewritten child on every pass.
-    children_changed |= rewritten.get() != child.get();
-    child = std::move(rewritten);
+  Status err = Status::kSuccess;
+  std::optional<E> mapped = MapKids(expression, [&](const E& ch) {
+    auto r = TryRewriteOnce(ch, depth + 1);
+    if (!r.HasValue()) {
+      err = r.GetStatus();
+      return std::optional<E>{};
+    }
+    return std::optional<E>(r.MoveValue());
+  });
+  if (!mapped) {
+    return err;
   }
-  Expression current =
-      children_changed ? WithExpressionChildren(expression, std::move(children))
-                       : expression;
-  // Hand-built or rewrite-damaged nodes can carry null children; the rules
-  // assume complete nodes and dereference operands freely, so treat a
-  // damaged node as opaque (its children were still visited above).
-  if (std::ranges::any_of(ExpressionChildren(current),
-                          [](const Expression& child) { return !child; })) {
-    return current;
-  }
-  if (ContainsParameterSlot(current)) {
+  E current = std::move(*mapped);
+  if (AnyKid(current, [](const E& ch) { return !ch; }) || HasParam(current)) {
     return current;
   }
   for (const ExpressionRule& rule : rules_->Rules()) {
-    // D6 (docs/design.md): predicate-adding rules fire only at the root so
-    // their inferred conjuncts cannot be re-appended inside nested ANDs and
-    // cycle back (the non-convergence root cause).
     if (rule.root_only() && depth != 0) {
       continue;
     }
-    if (Expression replacement = rule.Apply(current)) {
+    if (E replacement = rule.Apply(current)) {
       return replacement;
     }
   }
   return current;
 }
-
-std::vector<Expression> ExpressionChildren(const Expression& expression) {
-  if (!expression) {
+VE ExpressionChildren(const E& expression) {
+  const size_t n = KidCount(expression);
+  if (n == 0) {
     return {};
   }
-  switch (expression->Type()) {
-    case TypeTag::kBinaryExp: {
-      const auto& binary = expression->AsBinaryExpression();
-      return {binary.Left(), binary.Right()};
-    }
-    case TypeTag::kUnaryExp:
-      return {expression->AsUnaryExpression().Child()};
-    case TypeTag::kAggregateExp:
-      return {expression->AsAggregateExpression().Child()};
-    case TypeTag::kCaseExp: {
-      const auto& case_expression = expression->AsCaseExpression();
-      std::vector<Expression> children;
-      children.reserve((case_expression.when_clauses_.size() * 2) + 1);
-      for (const auto& [condition, result] : case_expression.when_clauses_) {
-        children.push_back(condition);
-        children.push_back(result);
-      }
-      if (case_expression.else_clause_) {
-        children.push_back(case_expression.else_clause_);
-      }
-      return children;
-    }
-    case TypeTag::kInExp: {
-      const auto& in = expression->AsInExpression();
-      std::vector<Expression> children{in.child_};
-      children.insert(children.end(), in.list_.begin(), in.list_.end());
-      return children;
-    }
-    case TypeTag::kFunctionCallExp:
-      return expression->AsFunctionCallExpression().Args();
-    case TypeTag::kArrayExp:
-      return expression->AsArrayExpression().Elements();
-    case TypeTag::kCastExp:
-      return {expression->AsCastExpression().Child()};
-    case TypeTag::kQueryExp: {
-      const auto& test = expression->AsQueryExpression().Test();
-      return test ? std::vector<Expression>{test} : std::vector<Expression>{};
-    }
-    case TypeTag::kWindowFunctionExp: {
-      const auto& window = expression->AsWindowFunctionCallExpression();
-      std::vector<Expression> children = window.args;
-      children.reserve(window.args.size() + window.inner_order_by.size() +
-                       window.partition_by.size() + window.order_by.size() + 3);
-      if (window.where_filter) {
-        children.push_back(window.where_filter);
-      }
-      for (const auto& term : window.inner_order_by) {
-        children.push_back(term.expression);
-      }
-      children.insert(children.end(), window.partition_by.begin(),
-                      window.partition_by.end());
-      for (const auto& term : window.order_by) {
-        children.push_back(term.expression);
-      }
-      if (window.frame_start.offset) {
-        children.push_back(window.frame_start.offset);
-      }
-      if (window.frame_end.offset) {
-        children.push_back(window.frame_end.offset);
-      }
-      return children;
-    }
-    // kLambdaExp stays opaque here (see lambda_expression.hpp): generic
-    // walkers that rebuild through WithExpressionChildren have no lambda
-    // case, and exposing children would turn every traversal into a
-    // "leaf has children" CHECK failure.
-    default:
-      return {};
-  }
+  VE children;
+  children.reserve(n);
+  EachKid(expression, [&children](const E& ch) {
+    children.push_back(ch);
+    return true;
+  });
+  return children;
 }
 
-Expression WithExpressionChildren(const Expression& expression,
-                                  std::vector<Expression> children) {
-  switch (expression->Type()) {
-    case TypeTag::kBinaryExp: {
-      if (children.size() != 2) {
-        CHECK_MSG(false, "binary arity");
-        return nullptr;
-      }
-      return BinaryExpressionExp(std::move(children[0]),
-                                 expression->AsBinaryExpression().Op(),
-                                 std::move(children[1]));
+namespace {
+E WithKidsSpan(const E& expr, std::span<E> children, VE* owned_vec) {
+  const auto mv_all = [&] {
+    return owned_vec != nullptr
+               ? std::move(*owned_vec)
+               : VE(MvIt(children.begin()), MvIt(children.end()));
+  };
+  switch (expr->Type()) {
+    case TT::kBinaryExp:
+      CHECK_MSG(children.size() == 2, "binary arity");
+      return Bin(std::move(children[0]), AsBin(expr).Op(),
+                 std::move(children[1]));
+    case TT::kUnaryExp:
+      CHECK_MSG(children.size() == 1, "unary arity");
+      return Un(std::move(children[0]), AsUn(expr).Op());
+    case TT::kAggregateExp: {
+      CHECK_MSG(children.size() == 1, "aggregate arity");
+      const auto& a = AsAgg(expr);
+      auto r = std::make_shared<AggregateExpression>(
+          a.GetType(), std::move(children[0]), a.Distinct());
+      r->SetNullHandling(a.GetNullHandling());
+      r->SetHaving(a.Having(), a.HavingCondition());
+      r->SetInnerOrderBy(a.InnerOrderBy());
+      r->SetInnerLimit(a.InnerLimit());
+      r->SetSecondaryArg(a.SecondaryArg());
+      r->SetTrailingArgs(a.TrailingArgs());
+      r->SetWhereFilter(a.WhereFilter());
+      r->SetArrayElementSqlType(a.ArrayElementSqlType());
+      r->SetInnerGroupBy(a.InnerGroupBy());
+      return r;
     }
-    case TypeTag::kUnaryExp:
-      if (children.size() != 1) {
-        CHECK_MSG(false, "unary arity");
-
-        return nullptr;
+    case TT::kCaseExp: {
+      const auto& s = AsCase(expr);
+      CHECK_MSG(children.size() == KidCount(expr), "case arity");
+      std::vector<std::pair<E, E>> clauses;
+      clauses.reserve(s.when_clauses_.size());
+      for (size_t i = 0; i < s.when_clauses_.size(); ++i) {
+        clauses.emplace_back(std::move(children[i * 2]),
+                             std::move(children[(i * 2) + 1]));
       }
-      return UnaryExpressionExp(std::move(children[0]),
-                                expression->AsUnaryExpression().Op());
-    case TypeTag::kAggregateExp: {
-      if (children.size() != 1) {
-        CHECK_MSG(false, "aggregate arity");
-
-        return nullptr;
-      }
-      // Rebuild losslessly: a child rewrite must not silently drop FILTER
-      // (WHERE), HAVING MAX/MIN, inner ORDER BY/LIMIT, the STRING_AGG
-      // delimiter, trailing args, ARRAY_AGG's element type, or inner
-      // GROUP BY keys.
-      const auto& aggregate = expression->AsAggregateExpression();
-      auto rebuilt = std::make_shared<AggregateExpression>(
-          aggregate.GetType(), std::move(children[0]), aggregate.Distinct());
-      rebuilt->SetNullHandling(aggregate.GetNullHandling());
-      if (aggregate.Having() != AggregateHavingModifier::kNone ||
-          aggregate.HavingCondition()) {
-        rebuilt->SetHaving(aggregate.Having(), aggregate.HavingCondition());
-      }
-      if (!aggregate.InnerOrderBy().empty()) {
-        rebuilt->SetInnerOrderBy(aggregate.InnerOrderBy());
-      }
-      if (aggregate.InnerLimit().has_value()) {
-        rebuilt->SetInnerLimit(aggregate.InnerLimit());
-      }
-      if (aggregate.SecondaryArg()) {
-        rebuilt->SetSecondaryArg(aggregate.SecondaryArg());
-      }
-      if (!aggregate.TrailingArgs().empty()) {
-        rebuilt->SetTrailingArgs(aggregate.TrailingArgs());
-      }
-      if (aggregate.WhereFilter()) {
-        rebuilt->SetWhereFilter(aggregate.WhereFilter());
-      }
-      if (!aggregate.ArrayElementSqlType().empty()) {
-        rebuilt->SetArrayElementSqlType(aggregate.ArrayElementSqlType());
-      }
-      if (aggregate.HasInnerGroupBy()) {
-        rebuilt->SetInnerGroupBy(aggregate.InnerGroupBy());
-      }
-      return rebuilt;
+      return CaseExp(std::move(clauses),
+                     s.else_clause_ ? std::move(children.back()) : E{});
     }
-    case TypeTag::kCaseExp: {
-      const auto& source = expression->AsCaseExpression();
-      const size_t required =
-          (source.when_clauses_.size() * 2) + (source.else_clause_ ? 1 : 0);
-      if (children.size() != required) {
-        CHECK_MSG(false, "case arity");
-
-        return nullptr;
-      }
-      std::vector<std::pair<Expression, Expression>> clauses;
-      clauses.reserve(source.when_clauses_.size());
-      size_t offset = 0;
-      for (size_t i = 0; i < source.when_clauses_.size(); ++i) {
-        clauses.emplace_back(std::move(children[offset]),
-                             std::move(children[offset + 1]));
-        offset += 2;
-      }
-      Expression otherwise =
-          source.else_clause_ ? std::move(children[offset]) : Expression{};
-      return CaseExpressionExp(std::move(clauses), std::move(otherwise));
+    case TT::kInExp:
+      CHECK_MSG(!children.empty(), "in arity");
+      return InExp(std::move(children[0]),
+                   VE(MvIt(children.begin() + 1), MvIt(children.end())));
+    case TT::kFunctionCallExp:
+      return FnExp(AsFn(expr).FuncName(), mv_all());
+    case TT::kArrayExp:
+      return ArrExp(mv_all(), AsArr(expr).ElementSqlType());
+    case TT::kCastExp:
+      CHECK_MSG(children.size() == 1, "cast arity");
+      return CastExp(std::move(children[0]), AsCast(expr).TargetTypeName(),
+                     AsCast(expr).ReturnNullOnError());
+    case TT::kQueryExp: {
+      CHECK_MSG(children.size() <= 1, "query arity");
+      const auto& q = AsQry(expr);
+      auto r = std::make_shared<QueryExpression>(
+          q.Query(), children.empty() ? nullptr : children.front(), q.Exists(),
+          q.Negated(), q.Op(), q.Mode());
+      r->SetArrayResult(q.ArrayResult());
+      r->SetArrayElementSqlType(q.ArrayElementSqlType());
+      return r;
     }
-    case TypeTag::kInExp: {
-      if (children.empty()) {
-        CHECK_MSG(false, "in arity");
-
-        return nullptr;
-      }
-      Expression child = std::move(children.front());
-      children.erase(children.begin());
-      return InExpressionExp(std::move(child), std::move(children));
-    }
-    case TypeTag::kFunctionCallExp:
-      return FunctionCallExp(expression->AsFunctionCallExpression().FuncName(),
-                             std::move(children));
-    case TypeTag::kArrayExp:
-      return ArrayExpressionExp(
-          std::move(children),
-          expression->AsArrayExpression().ElementSqlType());
-    case TypeTag::kCastExp: {
-      if (children.size() != 1) {
-        CHECK_MSG(false, "cast arity");
-
-        return nullptr;
-      }
-      const auto& cast = expression->AsCastExpression();
-      return CastExpressionExp(std::move(children[0]), cast.TargetTypeName(),
-                               cast.ReturnNullOnError());
-    }
-    case TypeTag::kQueryExp: {
-      const auto& query = expression->AsQueryExpression();
-      if (children.size() > 1) {
-        CHECK_MSG(false, "query arity");
-
-        return nullptr;
-      }
-      // Preserve every discriminator of the quantified/ARRAY form: dropping
-      // op_/mode_ would silently turn "x > ANY(...)" into "x IN (...)", and
-      // the ARRAY(SELECT ...) markers change evaluation outright.
-      auto rebuilt = std::make_shared<QueryExpression>(
-          query.Query(), children.empty() ? nullptr : children.front(),
-          query.Exists(), query.Negated(), query.Op(), query.Mode());
-      rebuilt->SetArrayResult(query.ArrayResult());
-      rebuilt->SetArrayElementSqlType(query.ArrayElementSqlType());
-      return rebuilt;
-    }
-    case TypeTag::kWindowFunctionExp: {
-      // Mirror ExpressionChildren's enumeration exactly: args, where_filter,
-      // inner_order_by, partition_by, order_by, then both frame offsets.
-      // Every other field (frame unit/bounds, exclusion, NULL modifiers,
-      // inner limit, distinct) copies verbatim so a child rewrite cannot
-      // silently change the window specification.
-      const auto& window = expression->AsWindowFunctionCallExpression();
-      size_t expected = window.args.size() + window.inner_order_by.size() +
-                        window.partition_by.size() + window.order_by.size() +
-                        (window.where_filter ? 1U : 0U) +
-                        (window.frame_start.offset ? 1U : 0U) +
-                        (window.frame_end.offset ? 1U : 0U);
-      if (children.size() != expected) {
-        CHECK_MSG(false, "window arity");
-
-        return nullptr;
-      }
-      // ExpressionBase deletes copy/move, so clone field by field (the
-      // class is a plain aggregate of specification fields).
-      auto rebuilt = std::make_shared<WindowFunctionCallExpression>();
-      rebuilt->function = window.function;
-      rebuilt->args = window.args;
-      rebuilt->where_filter = window.where_filter;
-      rebuilt->distinct = window.distinct;
-      rebuilt->inner_order_by = window.inner_order_by;
-      rebuilt->inner_limit = window.inner_limit;
-      rebuilt->partition_by = window.partition_by;
-      rebuilt->order_by = window.order_by;
-      rebuilt->frame_unit = window.frame_unit;
-      rebuilt->frame_start = window.frame_start;
-      rebuilt->frame_end = window.frame_end;
-      rebuilt->has_frame = window.has_frame;
-      rebuilt->exclusion = window.exclusion;
-      rebuilt->respect_nulls = window.respect_nulls;
-      rebuilt->ignore_nulls = window.ignore_nulls;
-      size_t next = 0;
-      for (Expression& arg : rebuilt->args) {
-        arg = std::move(children[next]);
-        ++next;
-      }
-      if (rebuilt->where_filter) {
-        rebuilt->where_filter = std::move(children[next]);
-        ++next;
-      }
-      for (WindowOrderTerm& term : rebuilt->inner_order_by) {
-        term.expression = std::move(children[next]);
-        ++next;
-      }
-      for (Expression& partition : rebuilt->partition_by) {
-        partition = std::move(children[next]);
-        ++next;
-      }
-      for (WindowOrderTerm& term : rebuilt->order_by) {
-        term.expression = std::move(children[next]);
-        ++next;
-      }
-      if (rebuilt->frame_start.offset) {
-        rebuilt->frame_start.offset = std::move(children[next]);
-        ++next;
-      }
-      if (rebuilt->frame_end.offset) {
-        rebuilt->frame_end.offset = std::move(children[next]);
-        ++next;
-      }
-      return rebuilt;
+    case TT::kWindowFunctionExp: {
+      const auto& w = AsWin(expr);
+      CHECK_MSG(children.size() == KidCount(expr), "window arity");
+      auto r = std::make_shared<WindowFunctionCallExpression>();
+      std::tie(r->function, r->distinct, r->inner_limit, r->frame_unit,
+               r->frame_start, r->frame_end, r->has_frame, r->exclusion,
+               r->respect_nulls, r->ignore_nulls) =
+          std::tie(w.function, w.distinct, w.inner_limit, w.frame_unit,
+                   w.frame_start, w.frame_end, w.has_frame, w.exclusion,
+                   w.respect_nulls, w.ignore_nulls);
+      auto it = children.begin();
+      auto mv = [&](size_t n) {
+        VE v(MvIt(it), MvIt(it + static_cast<ptrdiff_t>(n)));
+        it += static_cast<ptrdiff_t>(n);
+        return v;
+      };
+      auto terms = [&](const std::vector<WindowOrderTerm>& src) {
+        auto dst = src;
+        for (WindowOrderTerm& t : dst) {
+          t.expression = std::move(*it++);
+        }
+        return dst;
+      };
+      auto opt = [&](const E& src, E& dst) {
+        if (src) {
+          dst = std::move(*it++);
+        }
+      };
+      r->args = mv(w.args.size());
+      opt(w.where_filter, r->where_filter);
+      r->inner_order_by = terms(w.inner_order_by);
+      r->partition_by = mv(w.partition_by.size());
+      r->order_by = terms(w.order_by);
+      opt(w.frame_start.offset, r->frame_start.offset);
+      opt(w.frame_end.offset, r->frame_end.offset);
+      return r;
     }
     default:
-      if (!children.empty()) {
-        CHECK_MSG(false, "leaf has children");
-
-        return nullptr;
-      }
-      return expression;
+      CHECK_MSG(children.empty(), "leaf has children");
+      return expr;
   }
+}
+}  // namespace
+
+E WithExpressionChildren(const E& expression, VE children) {
+  return WithKidsSpan(expression, children, &children);
 }
 
 namespace {
 
-bool IsMinusOne(const Expression& expression) {
-  if (!IsConstant(expression)) {
-    return false;
-  }
-  const Value constant = expression->AsConstantValue().GetValue();
-  if (constant.IsNull()) {
-    return false;
-  }
-  if (constant.type == ValueType::kInt64) {
-    // UINT64_MAX shares the raw -1 bit pattern but is a different number;
-    // treating it as -1 would rewrite `x * UINT64_MAX` into `-x`.
-    return !constant.IsUnsigned() && constant.value.int_value == -1;
-  }
-  if (constant.type == ValueType::kDouble) {
-    return constant.value.double_value == -1.0;
-  }
-  return false;
+bool IsMinusOne(const E& e) { return IsNumConst(e, -1, -1.0); }
+bool IsI64Col(const E& e, const Schema& s) {
+  return HasType(e, TT::kColumnValue) && ResType(e, s) == TT::kBigInt &&
+         !HasUnsigned(e, s);
 }
-
-bool IsInt64Constant(const Expression& expression, int64_t* value) {
-  if (!IsConstant(expression)) {
+bool IsNumOp(const E& e, const Schema& s) {
+  const TT t = ResType(e, s);
+  return (t == TT::kBigInt || t == TT::kDouble) && !HasUnsigned(e, s);
+}
+bool AccInt64Step(BO iop, int64_t ic, BO oop, int64_t oc, int64_t* acc) {
+  if ((iop == BO::kSubtract && ic == kI64Min) ||
+      (oop == BO::kSubtract && oc == kI64Min)) {
     return false;
   }
-  const Value constant = expression->AsConstantValue().GetValue();
-  // UINT64 shares the raw kInt64 bit pattern; reassociating it as signed would
-  // change the value (and overflow semantics). Only true signed constants.
-  if (constant.type != ValueType::kInt64 || constant.IsNull() ||
-      constant.IsUnsigned()) {
+  const int64_t is = iop == BO::kAdd ? ic : -ic;
+  const int64_t os = oop == BO::kAdd ? oc : -oc;
+  return (is >= 0) == (os >= 0) && !__builtin_add_overflow(is, os, acc);
+}
+bool ColPlusConstChain(const E& tree, const Schema& s,  // NOLINT
+                       BO* rop, E* col, int64_t* k) {
+  if (!HasType(tree, TT::kBinaryExp)) {
     return false;
   }
-  *value = constant.value.int_value;
+  const auto& b = AsBin(tree);
+  const BO op = b.Op();
+  int64_t rc = 0;
+  if ((op != BO::kAdd && op != BO::kSubtract) || AsI64C(b.Left()) ||
+      !AsI64C(b.Right(), &rc)) {
+    return false;
+  }
+  if (IsI64Col(b.Left(), s)) {
+    *rop = op;
+    *col = b.Left();
+    *k = rc;
+    return true;
+  }
+  BO iop = BO::kAdd;
+  int64_t ic = 0;
+  if (!ColPlusConstChain(b.Left(), s, &iop, col, &ic) ||
+      !AccInt64Step(iop, ic, op, rc, k)) {
+    return false;
+  }
+  *rop = BO::kAdd;
   return true;
 }
 
-// Reassociation only fires on operands the input schema types as plain INT64:
-// floating-point addition/multiplication is neither associative nor
-// distributive (rounding), so folding it would change results. Sign absorption
-// and repeated-addend doubling, by contrast, are exact for doubles too and
-// are allowed there (IsNumericOperand below accepts kBigInt or kDouble).
-bool IsInt64Column(const Expression& expression, const Schema& schema) {
-  if (!expression || expression->Type() != TypeTag::kColumnValue) {
-    return false;
-  }
-  try {
-    return expression->ResultType(schema).GetType() == TypeTag::kBigInt &&
-           !ContainsUnsignedOperand(expression, schema);
-  } catch (const std::exception&) {
-    return false;
-  }
-}
-
-bool IsNumericOperand(const Expression& expression, const Schema& schema) {
-  try {
-    const TypeTag tag = expression->ResultType(schema).GetType();
-    return (tag == TypeTag::kBigInt || tag == TypeTag::kDouble) &&
-           !ContainsUnsignedOperand(expression, schema);
-  } catch (const std::exception&) {
-    return false;
-  }
-}
-
-// Splits `tree` (whose root must be kBinaryExp) into a column leaf and an
-// accumulated INT64 constant when it is a +-chain of one column and integer
-// constants. Returns false for anything else, including trees whose
-// constant accumulation overflows INT64 and chains whose steps do not all
-// share a sign (a mixed-sign chain has an intermediate operation that can
-// raise on its own, so collapsing it would elide an AST-evaluator overflow).
-bool ColumnPlusConstantChain(const Expression& tree, const Schema& schema,
-                             BinaryOperation* root_op, Expression* column,
-                             int64_t* constant) {
-  if (!tree || tree->Type() != TypeTag::kBinaryExp) {
-    return false;
-  }
-  const auto& binary = tree->AsBinaryExpression();
-  const BinaryOperation op = binary.Op();
-  if (op != BinaryOperation::kAdd && op != BinaryOperation::kSubtract) {
-    return false;
-  }
-  int64_t left_constant = 0;
-  if (IsInt64Constant(binary.Left(), &left_constant)) {
-    // Constants on the left (5 + a) are not canonical here.
-    return false;
-  }
-  int64_t right_constant = 0;
-  if (IsInt64Constant(binary.Right(), &right_constant)) {
-    if (!IsInt64Column(binary.Left(), schema)) {
-      return false;
-    }
-    *root_op = op;
-    *column = binary.Left();
-    *constant = right_constant;
-    return true;
-  }
-  // Nested chain: (x ± c1) ± c2. Only accept an inner tree that itself
-  // resolved to a column-plus-constant form so recursion terminates in
-  // column-depth steps.
-  BinaryOperation inner_op = BinaryOperation::kAdd;
-  Expression inner_column;
-  int64_t inner_constant = 0;
-  if (!ColumnPlusConstantChain(binary.Left(), schema, &inner_op, &inner_column,
-                               &inner_constant) ||
-      !IsInt64Constant(binary.Right(), &right_constant)) {
-    return false;
-  }
-  // Accumulate the inner chain's constant toward the column. Negative steps
-  // fold through subtraction: (x - c1) + c2 keeps c1 in the accumulator.
-  if (inner_op == BinaryOperation::kSubtract &&
-      inner_constant == std::numeric_limits<int64_t>::min()) {
-    return false;
-  }
-  if (op == BinaryOperation::kSubtract &&
-      right_constant == std::numeric_limits<int64_t>::min()) {
-    return false;
-  }
-  const int64_t inner_step =
-      inner_op == BinaryOperation::kAdd ? inner_constant : -inner_constant;
-  const int64_t outer_step =
-      op == BinaryOperation::kAdd ? right_constant : -right_constant;
-  // Overflow monotonicity: the chain may only resolve into one accumulated
-  // constant when every step applied to the column shares a sign (the inner
-  // chain's own mixed pairs were refused by the recursion, so `inner_step`
-  // carries the common sign here). A mixed-sign chain such as
-  // `((x - 5) + 3) - 2` underflows on its `x - 5` intermediate for
-  // x = INT64_MIN + 4 where the collapsed `x - 4` would not, so resolving it
-  // as a whole would silently elide an AST-evaluator error (invariant 3).
-  if ((inner_step >= 0) != (outer_step >= 0)) {
-    return false;
-  }
-  int64_t accumulated = 0;
-  if (__builtin_add_overflow(inner_step, outer_step, &accumulated)) {
-    return false;
-  }
-  *root_op = BinaryOperation::kAdd;
-  *column = inner_column;
-  *constant = accumulated;
-  // inner_column must still be a typed INT64 column (checked on recursion).
-  return IsInt64Column(*column, schema);
-}
-
 }  // namespace
 
-Expression RewriteTypedArithmetic(  // NOLINT(misc-no-recursion)
-    const Expression& expression, const Schema& input_schema) {
+E RewriteTypedArithmetic(const E& expression,  // NOLINT(misc-no-recursion)
+                         const Schema& schema) {
   if (!expression) {
     return nullptr;
   }
-
-  std::vector<Expression> children = ExpressionChildren(expression);
-  bool children_changed = false;
-  for (Expression& child : children) {
-    Expression rewritten = RewriteTypedArithmetic(child, input_schema);
-    // P186: O(1) pointer-identity "changed" check (see TryRewriteOnce).
-    children_changed |= rewritten.get() != child.get();
-    child = std::move(rewritten);
+  E cur = MapKids(expression, [&](const E& ch) {
+            return std::optional<E>(RewriteTypedArithmetic(ch, schema));
+          }).value_or(expression);
+  if (AnyKid(cur, [](const E& ch) { return !ch; }) || HasParam(cur) ||
+      !HasType(cur, TT::kBinaryExp)) {
+    return cur;
   }
-  Expression current =
-      children_changed ? WithExpressionChildren(expression, std::move(children))
-                       : expression;
-  // Same damaged-node treatment as TryRewriteOnce: rules below dereference
-  // operands freely and must not meet null children.
-  if (std::ranges::any_of(ExpressionChildren(current),
-                          [](const Expression& child) { return !child; })) {
-    return current;
-  }
-  if (ContainsParameterSlot(current)) {
-    return current;
-  }
-  if (current->Type() != TypeTag::kBinaryExp) {
-    return current;
-  }
-  const auto& binary = current->AsBinaryExpression();
-
-  if (binary.Op() == BinaryOperation::kMultiply) {
-    // Sign absorption: (-1 * x) and (x * -1) become (-x). Exact for
-    // integers and for IEEE doubles (a pure sign flip). Constant-constant
-    // products are left to the folding rules.
-    const Expression* minus_one = nullptr;
-    const Expression* value = nullptr;
-    if (!IsConstant(binary.Left()) && IsMinusOne(binary.Right())) {
-      minus_one = &binary.Right();
-      value = &binary.Left();
-    } else if (!IsConstant(binary.Right()) && IsMinusOne(binary.Left())) {
-      minus_one = &binary.Left();
-      value = &binary.Right();
+  const auto& bin = AsBin(cur);
+  const BO op = bin.Op();
+  const E& l = bin.Left();
+  const E& r = bin.Right();
+  if (op == BO::kMultiply) {
+    const auto [m1, val] = MatchPair(l, r, [](const E& a, const E& b) {
+      return IsMinusOne(a) && !IsConst(b);
+    });
+    if (m1 != nullptr && IsNumOp(*val, schema) &&
+        (CVal(*m1).type != VT::kDouble || IsDbl(*val) || [&] {
+          const auto sb = ResolveSBType(*val, schema);
+          return sb && sb->type == VT::kDouble;
+        }())) {
+      return Un(*val, UO::kMinus);
     }
-    const auto is_guaranteed_double = [&](const Expression& expr) -> bool {
-      if (StaticallyDouble(expr)) {
-        return true;
-      }
-      const auto resolved =
-          TryResolveSchemaBoundNonThrowingType(expr, input_schema);
-      return resolved.has_value() && resolved->type == ValueType::kDouble;
-    };
-    if (minus_one != nullptr && IsNumericOperand(*value, input_schema) &&
-        ((*minus_one)->AsConstantValue().GetValue().type !=
-             ValueType::kDouble ||
-         is_guaranteed_double(*value))) {
-      return UnaryExpressionExp(*value, UnaryOperation::kMinus);
-    }
-
-    // (x * c1) * c2 -> x * (c1 * c2) for non-negative integer constants.
-    // Checked combines skip the rewrite instead of folding into an
-    // overflow the original tree would not have evaluated.  c2 == 0 also
-    // refuses: the original still evaluates x * c1 (which may raise), while
-    // the folded x * 0 would silently return 0.
-    int64_t inner_constant = 0;
-    if (IsInt64Constant(binary.Right(), &inner_constant) &&
-        inner_constant > 0 && binary.Left()->Type() == TypeTag::kBinaryExp &&
-        binary.Left()->AsBinaryExpression().Op() ==
-            BinaryOperation::kMultiply) {
-      const auto& inner = binary.Left()->AsBinaryExpression();
-      int64_t leaf_constant = 0;
-      if (IsInt64Constant(inner.Right(), &leaf_constant) &&
-          leaf_constant >= 0 && IsInt64Column(inner.Left(), input_schema)) {
-        int64_t combined = 0;
-        if (!__builtin_mul_overflow(leaf_constant, inner_constant, &combined)) {
-          return BinaryExpressionExp(inner.Left(), BinaryOperation::kMultiply,
-                                     ConstantValueExp(Value(combined)));
-        }
+    int64_t c2 = 0;
+    if (AsI64C(r, &c2) && c2 > 0 && IsBinOp(l, BO::kMultiply)) {
+      const auto& in = AsBin(l);
+      int64_t c1 = 0, comb = 0;
+      if (AsI64C(in.Right(), &c1) && c1 >= 0 && IsI64Col(in.Left(), schema) &&
+          !__builtin_mul_overflow(c1, c2, &comb)) {
+        return Bin(in.Left(), BO::kMultiply, Lit(Value(comb)));
       }
     }
-  }
-
-  if (binary.Op() == BinaryOperation::kAdd &&
-      Same(binary.Left(), binary.Right()) &&
-      binary.Left()->Type() == TypeTag::kColumnValue &&
-      IsNumericOperand(binary.Left(), input_schema)) {
-    // x + x -> x * 2. Exact doubling for integers and IEEE doubles. Unlike
-    // the schema-free combine_repeated_addend rule, this typed form
-    // deliberately includes dynamic INT64 columns: for a statically numeric
-    // column the current evaluator gives both spellings the same result
-    // (including the wraparound at the overflow boundary), so only the operator
-    // name in a hypothetical overflow diagnostic could differ. Test
-    // ExpressionRewriteTest.TypedSignAbsorptionAndRepeatedAddend pins this.
-    return BinaryExpressionExp(
-        binary.Left(), BinaryOperation::kMultiply,
-        ConstantValueExp(Value(static_cast<int64_t>(2))));
-  }
-
-  // Integer add/subtract constant reassociation:
-  //   (x + c1) + c2 -> x + (c1 + c2)      (x - c1) - c2 -> x - (c1 + c2)
-  //   (x + c1) - c2 -> x +/- (c1 - c2)    (x - c1) + c2 -> x +/- (c2 - c1)
-  // Only column-plus-constant chains over INT64 take part, and constant
-  // combines use checked arithmetic. Like the schema-free rule, only
-  // reassociate steps that share a sign: with opposite signs the original
-  // intermediate operation can overflow (x = INT64_MAX in `(x + 5) - 8`
-  // raises on `x + 5`) while the folded `x - 3` would not, silently eliding
-  // an AST-evaluator error (invariant 3). ColumnPlusConstantChain applies
-  // the same sign discipline inside multi-level chains, so `inner_step`
-  // carries the chain's common sign and the check below compares it with
-  // the outer step.
-  const BinaryOperation op = binary.Op();
-  if (op == BinaryOperation::kAdd || op == BinaryOperation::kSubtract) {
-    int64_t outer_constant = 0;
-    const Expression* chain = nullptr;
-    if (IsInt64Constant(binary.Right(), &outer_constant)) {
-      chain = &binary.Left();
-    } else if (op == BinaryOperation::kAdd &&
-               IsInt64Constant(binary.Left(), &outer_constant)) {
-      chain = &binary.Right();
+    const auto [zero, zval] =
+        MatchPair(l, r, [](const E& a, const E&) { return IsZero(a); });
+    if (zero != nullptr && ResType(cur, schema) == TT::kBigInt &&
+        ResType(*zval, schema) == TT::kBigInt && !HasUnsigned(*zval, schema) &&
+        !HasUnsigned(*zero, schema)) {
+      return CaseExp({{Un(*zval, UO::kIsNull), CastExp(Lit(), "INT64")}},
+                     CastExp(*zero, "INT64"));
     }
-    if (chain != nullptr) {
-      BinaryOperation inner_op = BinaryOperation::kAdd;
-      Expression column;
-      int64_t inner_constant = 0;
-      if (ColumnPlusConstantChain(*chain, input_schema, &inner_op, &column,
-                                  &inner_constant)) {
-        if (inner_op == BinaryOperation::kSubtract &&
-            inner_constant == std::numeric_limits<int64_t>::min()) {
-          return current;
-        }
-        if (op == BinaryOperation::kSubtract &&
-            outer_constant == std::numeric_limits<int64_t>::min()) {
-          return current;
-        }
-        const int64_t inner_step = inner_op == BinaryOperation::kAdd
-                                       ? inner_constant
-                                       : -inner_constant;
-        const int64_t outer_step =
-            op == BinaryOperation::kAdd ? outer_constant : -outer_constant;
-        // INT64 add/sub is not associative around overflow: with opposite
-        // signs the intermediate result can overflow even though the folded
-        // total does not. Keep the original shape so the AST's raise is
-        // preserved (mirrors reassociate_add_constants above).
-        if ((inner_step >= 0) != (outer_step >= 0)) {
-          return current;
-        }
-        int64_t accumulated = 0;
-        if (__builtin_add_overflow(inner_step, outer_step, &accumulated) ||
-            accumulated == std::numeric_limits<int64_t>::min()) {
-          return current;
-        }
-        if (accumulated >= 0) {
-          return BinaryExpressionExp(column, BinaryOperation::kAdd,
-                                     ConstantValueExp(Value(accumulated)));
-        }
-        return BinaryExpressionExp(column, BinaryOperation::kSubtract,
-                                   ConstantValueExp(Value((-accumulated))));
-      }
+    return cur;
+  }
+  if (op == BO::kAdd && Same(l, r) && HasType(l, TT::kColumnValue) &&
+      IsNumOp(l, schema)) {
+    return Bin(l, BO::kMultiply, Lit(Value(int64_t{2})));
+  }
+  if (op == BO::kAdd || op == BO::kSubtract) {
+    int64_t oc = 0, ic = 0, acc = 0;
+    const E* ch =
+        AsI64C(r, &oc) ? &l : (op == BO::kAdd && AsI64C(l, &oc) ? &r : nullptr);
+    BO iop = BO::kAdd;
+    E col;
+    if (ch != nullptr && ColPlusConstChain(*ch, schema, &iop, &col, &ic) &&
+        AccInt64Step(iop, ic, op, oc, &acc) && acc != kI64Min) {
+      return Bin(col, acc >= 0 ? BO::kAdd : BO::kSubtract,
+                 Lit(Value(acc >= 0 ? acc : -acc)));
     }
   }
-
-  const Expression* zero = nullptr;
-  const Expression* value = nullptr;
-  if (binary.Op() == BinaryOperation::kMultiply) {
-    if (IsZero(binary.Left())) {
-      zero = &binary.Left();
-      value = &binary.Right();
-    } else if (IsZero(binary.Right())) {
-      zero = &binary.Right();
-      value = &binary.Left();
-    }
-  }
-  if (zero == nullptr) {
-    return current;
-  }
-
-  try {
-    // Floating-point x * 0 is not generally zero: NaN and infinities must
-    // be preserved. Restrict this rewrite to resolved integer arithmetic.
-    if (current->ResultType(input_schema).GetType() != TypeTag::kBigInt ||
-        (*value)->ResultType(input_schema).GetType() != TypeTag::kBigInt ||
-        ContainsUnsignedOperand(*value, input_schema) ||
-        ContainsUnsignedOperand(*zero, input_schema)) {
-      return current;
-    }
-  } catch (const std::exception&) {
-    return current;
-  }
-
-  // SQL arithmetic is NULL-propagating. CASE preserves that behavior while
-  // removing the multiplication, and the casts keep both branches INT64.
-  Expression typed_null =
-      CastExpressionExp(ConstantValueExp(Value()), "INT64", false);
-  Expression typed_zero = CastExpressionExp(*zero, "INT64", false);
-  return CaseExpressionExp(
-      {{UnaryExpressionExp(*value, UnaryOperation::kIsNull),
-        std::move(typed_null)}},
-      std::move(typed_zero));
+  return cur;
 }
-
-std::vector<Expression> SplitConjuncts(const Expression& expression) {
-  // T2405: iterative flattening, see SplitDisjuncts above for the rationale.
-  std::vector<Expression> parts;
-  std::vector<Expression> pending{expression};
-  while (!pending.empty()) {
-    const Expression node = std::move(pending.back());
-    pending.pop_back();
-    if (!node) {
-      continue;
-    }
-    if (node->Type() == TypeTag::kBinaryExp &&
-        node->AsBinaryExpression().Op() == BinaryOperation::kAnd) {
-      pending.push_back(node->AsBinaryExpression().Right());
-      pending.push_back(node->AsBinaryExpression().Left());
-    } else {
-      parts.push_back(node);
-    }
-  }
-  return parts;
+VE SplitConjuncts(const E& expr) { return SplitBinaryChain(expr, BO::kAnd); }
+E CombineConjuncts(const VE& expressions) {
+  return CombineBinaryChain(expressions, BO::kAnd, true);
 }
-
-Expression CombineConjuncts(const std::vector<Expression>& expressions) {
-  if (expressions.empty()) {
-    return ConstantValueExp(Value(true));
-  }
-  Expression result = expressions.front();
-  for (size_t i = 1; i < expressions.size(); ++i) {
-    result = BinaryExpressionExp(std::move(result), BinaryOperation::kAnd,
-                                 expressions[i]);
-  }
-  return result;
-}
-
-bool ReferencesOnly(const Expression& expression,
+bool ReferencesOnly(const E& expression,
                     const std::unordered_set<std::string>& relation_names) {
-  if (!expression) {
-    return true;
-  }
-  return std::ranges::all_of(
-      expression->TouchedColumns(), [&](const ColumnName& column) {
-        return !column.schema.empty() && relation_names.contains(column.schema);
-      });
+  return !expression ||
+         AllOf(expression->TouchedColumns(), [&](const ColumnName& col) {
+           return !col.schema.empty() && relation_names.contains(col.schema);
+         });
 }
-
-namespace {
-
-bool IsOrderedComparison(BinaryOperation operation) {
-  switch (operation) {
-    case BinaryOperation::kLessThan:
-    case BinaryOperation::kLessThanEquals:
-    case BinaryOperation::kGreaterThan:
-    case BinaryOperation::kGreaterThanEquals:
-      return true;
-    default:
-      return false;
-  }
-}
-
-}  // namespace
-
-bool ContainsNotOfOrderedDoubleComparison(  // NOLINT(misc-no-recursion)
-    const Expression& expression, const Schema& schema) {
-  if (!expression) {
+bool ContainsNotOfOrderedDoubleComparison(const E& expr,  // NOLINT
+                                          const Schema& schema) {
+  if (!expr) {
     return false;
   }
-  switch (expression->Type()) {
-    case TypeTag::kUnaryExp: {
-      const auto& unary = expression->AsUnaryExpression();
-      if (unary.Op() == UnaryOperation::kNot && unary.Child() != nullptr &&
-          unary.Child()->Type() == TypeTag::kBinaryExp) {
-        const auto& binary = unary.Child()->AsBinaryExpression();
-        if (IsOrderedComparison(binary.Op()) &&
-            (SideCanBeDouble(binary.Left(), schema) ||
-             SideCanBeDouble(binary.Right(), schema))) {
-          return true;
-        }
-      }
-      return ContainsNotOfOrderedDoubleComparison(unary.Child(), schema);
-    }
-    case TypeTag::kBinaryExp: {
-      const auto& binary = expression->AsBinaryExpression();
-      // XOR expands into `(a OR b) AND (NOT a OR NOT b)` during rewriting,
-      // so an ordered DOUBLE comparison under a XOR becomes a
-      // NOT(ordered-comparison) that not_comparison would then negate
-      // unsoundly for IEEE NaN (oracle-found: `(NaN >= -3) XOR col_i`
-      // evaluated TRUE pre-fold and FALSE post-fold).
-      if (binary.Op() == BinaryOperation::kXor) {
-        const auto negatable = [](const Expression& e, const Schema& sch) {
-          return e && e->Type() == TypeTag::kBinaryExp &&
-                 IsOrderedComparison(e->AsBinaryExpression().Op()) &&
-                 (SideCanBeDouble(e->AsBinaryExpression().Left(), sch) ||
-                  SideCanBeDouble(e->AsBinaryExpression().Right(), sch));
-        };
-        if (negatable(binary.Left(), schema) ||
-            negatable(binary.Right(), schema)) {
-          return true;
-        }
-      }
-      return ContainsNotOfOrderedDoubleComparison(binary.Left(), schema) ||
-             ContainsNotOfOrderedDoubleComparison(binary.Right(), schema);
-    }
-    case TypeTag::kCaseExp: {
-      const auto& searched = expression->AsCaseExpression();
-      for (const auto& [condition, result] : searched.when_clauses_) {
-        if (ContainsNotOfOrderedDoubleComparison(condition, schema) ||
-            ContainsNotOfOrderedDoubleComparison(result, schema)) {
-          return true;
-        }
-      }
-      return ContainsNotOfOrderedDoubleComparison(searched.else_clause_,
-                                                  schema);
-    }
-    case TypeTag::kInExp: {
-      const auto& in = expression->AsInExpression();
-      if (ContainsNotOfOrderedDoubleComparison(in.child_, schema)) {
-        return true;
-      }
-      return std::ranges::any_of(in.list_, [&schema](const Expression& item) {
-        return ContainsNotOfOrderedDoubleComparison(item, schema);
-      });
-    }
-    case TypeTag::kFunctionCallExp: {
-      const auto& call = expression->AsFunctionCallExpression();
-      return std::ranges::any_of(call.Args(), [&schema](const Expression& arg) {
-        return ContainsNotOfOrderedDoubleComparison(arg, schema);
-      });
-    }
-    case TypeTag::kArrayExp:
-      return std::ranges::any_of(expression->AsArrayExpression().Elements(),
-                                 [&schema](const Expression& element) {
-                                   return ContainsNotOfOrderedDoubleComparison(
-                                       element, schema);
-                                 });
-    case TypeTag::kAggregateExp: {
-      const auto& aggregate = expression->AsAggregateExpression();
-      if (ContainsNotOfOrderedDoubleComparison(aggregate.Child(), schema)) {
-        return true;
-      }
-      // Aggregates carry per-row sub-expressions beyond Child() — the FILTER
-      // (WHERE) clause, HAVING MAX/MIN condition, inner ORDER BY keys,
-      // STRING_AGG delimiter, trailing args and inner GROUP BY keys can each
-      // hide a NOT(ordered double comparison), exactly like the window arm
-      // below. ExpressionChildren deliberately enumerates only Child() for
-      // aggregates (WithExpressionChildren's arity contract), so walk the
-      // extra slots explicitly.
-      if (aggregate.HasWhereFilter() && ContainsNotOfOrderedDoubleComparison(
-                                            aggregate.WhereFilter(), schema)) {
-        return true;
-      }
-      if (aggregate.HavingCondition() &&
-          ContainsNotOfOrderedDoubleComparison(aggregate.HavingCondition(),
-                                               schema)) {
-        return true;
-      }
-      for (const auto& term : aggregate.InnerOrderBy()) {
-        if (term.expression &&
-            ContainsNotOfOrderedDoubleComparison(term.expression, schema)) {
-          return true;
-        }
-      }
-      if (aggregate.SecondaryArg() && ContainsNotOfOrderedDoubleComparison(
-                                          aggregate.SecondaryArg(), schema)) {
-        return true;
-      }
-      for (const Expression& arg : aggregate.TrailingArgs()) {
-        if (ContainsNotOfOrderedDoubleComparison(arg, schema)) {
-          return true;
-        }
-      }
-      return std::ranges::any_of(
-          aggregate.InnerGroupBy(), [&](const Expression& key) {
-            return ContainsNotOfOrderedDoubleComparison(key, schema);
-          });
-    }
-    case TypeTag::kCastExp:
-      return ContainsNotOfOrderedDoubleComparison(
-          expression->AsCastExpression().Child(), schema);
-    case TypeTag::kWindowFunctionExp:
-      // Window partition/order keys, arguments and frame offsets can all
-      // hide a NOT(ordered double comparison). Unlike the aggregate arm (which
-      // inspects its single Child()), window functions carry partition/order/
-      // frame expressions, so inspect every child here.
-      return std::ranges::any_of(
-          ExpressionChildren(expression), [&schema](const Expression& child) {
-            return ContainsNotOfOrderedDoubleComparison(child, schema);
-          });
-    case TypeTag::kLambdaExp:
-      // ExpressionChildren deliberately treats a lambda as opaque (generic
-      // rebuilders have no lambda arm), so walk its body explicitly: a
-      // NOT(ordered double comparison) inside a window function's lambda
-      // argument must still suppress not_comparison rewrites.
-      return ContainsNotOfOrderedDoubleComparison(
-          expression->AsLambdaExpression().Body(), schema);
-    default:
+  const auto ord_dbl = [&](const E& e) {
+    if (!HasType(e, TT::kBinaryExp)) {
       return false;
-  }
+    }
+    const auto& b = AsBin(e);
+    return (b.Op() == BO::kLessThan || b.Op() == BO::kLessThanEquals ||
+            b.Op() == BO::kGreaterThan || b.Op() == BO::kGreaterThanEquals) &&
+           (SideCanBeDouble(b.Left(), schema) ||
+            SideCanBeDouble(b.Right(), schema));
+  };
+  const auto rec = [&](const E& x) {
+    return ContainsNotOfOrderedDoubleComparison(x, schema);
+  };
+  return (HasType(expr, TT::kUnaryExp) && AsUn(expr).Op() == UO::kNot &&
+          ord_dbl(AsUn(expr).Child())) ||
+         (IsBinOp(expr, BO::kXor) &&
+          (ord_dbl(AsBin(expr).Left()) || ord_dbl(AsBin(expr).Right()))) ||
+         (HasType(expr, TT::kAggregateExp)
+              ? !EachAggSlot(AsAgg(expr), [&](const E& s) { return !rec(s); })
+          : HasType(expr, TT::kLambdaExp)
+              ? rec(expr->AsLambdaExpression().Body())
+              : AnyKid(expr, rec));
 }
-
 const ExpressionRuleSet& NotComparisonFreeRules() {
   static const ExpressionRuleSet rules = [] {
     ExpressionRuleSet copy = ExpressionRuleSet::Default();
@@ -5900,286 +2681,135 @@ const ExpressionRuleSet& NotComparisonFreeRules() {
 }
 
 namespace {
-// Recursive worker for ExtractWindowCalls; see the header for the contract.
-std::optional<Expression> ExtractWindowCallsIn(
-    const Expression& expression, size_t* counter,
+std::optional<E> ExtractWindowCallsIn(  // NOLINT(misc-no-recursion)
+    const E& expr, size_t* counter,
     std::unordered_map<std::string, size_t>* dedup,
     std::vector<ExtractedWindow>* specs) {
-  if (!expression) {
-    return expression;
+  if (!expr || HasType(expr, TT::kQueryExp)) {
+    return expr;
   }
-  if (expression->Type() == TypeTag::kQueryExp) {
-    return expression;
-  }
-  if (expression->Type() == TypeTag::kWindowFunctionExp) {
-    // Nested window calls (even inside compound expressions) are invalid SQL.
-    std::function<bool(const Expression&)> has_nested_window =
-        [&](const Expression& node) -> bool {
-      if (!node) {
-        return false;
-      }
-      if (node->Type() == TypeTag::kWindowFunctionExp) {
-        return true;
-      }
-      if (node->Type() == TypeTag::kQueryExp) {
-        return false;
-      }
-      return std::ranges::any_of(ExpressionChildren(node), has_nested_window);
-    };
-    for (const Expression& child : ExpressionChildren(expression)) {
-      if (has_nested_window(child)) {
-        return std::nullopt;
-      }
-    }
-    const auto& window = expression->AsWindowFunctionCallExpression();
-    std::string key = expression->ToString();
-    if (window.where_filter) {
-      key += " WHERE ";
-      key += window.where_filter->ToString();
-    }
-    if (window.respect_nulls) {
-      key += " RESPECT NULLS";
-    }
-    if (window.ignore_nulls) {
-      key += " IGNORE NULLS";
-    }
-    // Disambiguate constant metadata that ToString() intentionally elides
-    // (text_domain, value type, unsigned/interval flags, collation) so window
-    // calls differing only in literal domain or collation never share a $winN.
-    {
-      std::vector<Expression> stack = ExpressionChildren(expression);
-      std::reverse(stack.begin(), stack.end());
-      while (!stack.empty()) {
-        Expression cur = std::move(stack.back());
-        stack.pop_back();
-        if (!cur) {
-          continue;
-        }
-        if (cur->Type() == TypeTag::kConstantValue) {
-          const auto& cv = cur->AsConstantValue();
-          const Value& v = cv.GetValue();
-          key += "|C:";
-          key += std::to_string(static_cast<int>(cv.GetTextDomain()));
-          key.push_back(',');
-          key += std::to_string(static_cast<int>(v.type));
-          key.push_back(',');
-          key.push_back(v.IsUnsigned() ? 'U' : 'S');
-          key.push_back(v.IsInterval() ? 'I' : 'N');
-          key.push_back(',');
-          key += std::to_string(static_cast<int>(v.Collation()));
-        } else if (cur->Type() != TypeTag::kQueryExp) {
-          std::vector<Expression> kids = ExpressionChildren(cur);
-          for (auto it = kids.rbegin(); it != kids.rend(); ++it) {
-            stack.push_back(*it);
-          }
-        }
-      }
-    }
-    const bool safe_to_dedup =
-        !ContainsParameterSlot(expression) &&
-        key.find("SCALAR_SUBQUERY") == std::string::npos &&
-        key.find("ARRAY_SUBQUERY") == std::string::npos &&
-        key.find("EXISTS(") == std::string::npos &&
-        key.find("IN(") == std::string::npos &&
-        key.find("ANY(") == std::string::npos &&
-        key.find("ALL(") == std::string::npos;
-    size_t index = 0;
-    if (safe_to_dedup) {
-      const auto found = dedup->find(key);
-      if (found != dedup->end()) {
-        index = found->second;
-      } else {
-        index = (*counter)++;
-        dedup->emplace(key, index);
-        ColumnName output("", "$win" + std::to_string(index));
-        specs->push_back({expression, output});
-      }
-    } else {
-      index = (*counter)++;
-      ColumnName output("", "$win" + std::to_string(index));
-      specs->push_back({expression, output});
-    }
-    // The output name derives from the global index, never from the
-    // per-invocation specs vector (the dedup map is shared across items
-    // while each call returns only its own new specs).
-    return ColumnValueExp(ColumnName("", "$win" + std::to_string(index)));
-  }
-  std::vector<Expression> children = ExpressionChildren(expression);
-  std::vector<Expression> rewritten;
-  rewritten.reserve(children.size());
-  for (const Expression& child : children) {
-    std::optional<Expression> mapped =
-        ExtractWindowCallsIn(child, counter, dedup, specs);
-    if (!mapped.has_value()) {
+  if (HasType(expr, TT::kWindowFunctionExp)) {
+    if (AnyKid(expr, HasNestedWindowCall)) {
       return std::nullopt;
     }
-    rewritten.push_back(std::move(*mapped));
+    const auto& w = AsWin(expr);
+    const std::string key =
+        expr->ToString() +
+        (w.where_filter ? " WHERE " + w.where_filter->ToString() : "") +
+        (w.respect_nulls ? " RESPECT NULLS" : "") +
+        (w.ignore_nulls ? " IGNORE NULLS" : "");
+    constexpr std::array<SV, 6> kSubq = {
+        "SCALAR_SUBQUERY", "ARRAY_SUBQUERY", "EXISTS(", "IN(", "ANY(", "ALL("};
+    const bool safe_dedup = !HasParam(expr) && !AnyOf(kSubq, [&](SV t) {
+      return key.find(t) != kNpos;
+    });
+    const bool hit = safe_dedup && dedup->contains(key);
+    const size_t idx = hit ? dedup->at(key) : (*counter)++;
+    ColumnName col("", "$win" + std::to_string(idx));
+    if (!hit) {
+      if (safe_dedup) {
+        dedup->emplace(key, idx);
+      }
+      specs->push_back({expr, col});
+    }
+    return ColumnValueExp(col);
   }
-  return WithExpressionChildren(expression, std::move(rewritten));
+  return MapKids(expr, [&](const E& ch) {
+    return ExtractWindowCallsIn(ch, counter, dedup, specs);
+  });
 }
 }  // namespace
 
 std::optional<std::pair<Expression, std::vector<ExtractedWindow>>>
-ExtractWindowCalls(const Expression& expression, size_t* counter,
+ExtractWindowCalls(const E& expression, size_t* counter,
                    std::unordered_map<std::string, size_t>* dedup) {
   if (counter == nullptr || dedup == nullptr) {
     return std::nullopt;
   }
   std::vector<ExtractedWindow> specs;
-  std::optional<Expression> rewritten =
-      ExtractWindowCallsIn(expression, counter, dedup, &specs);
-  if (!rewritten.has_value()) {
-    return std::nullopt;
-  }
-  return std::make_pair(std::move(*rewritten), std::move(specs));
+  auto rw = ExtractWindowCallsIn(expression, counter, dedup, &specs);
+  return rw ? std::make_optional(
+                  std::make_pair(std::move(*rw), std::move(specs)))
+            : std::nullopt;
 }
 
 // Lean proof: lean/TinylambOpt/NullRejectionAndGroupRewrites.lean
-//   (repairedIsStrict_sound, cpp_empty_in_isFalse_bug)
 bool IsNullStrictWhere(
-    const Expression& expression,  // NOLINT(misc-no-recursion)
+    const E& expr,  // NOLINT(misc-no-recursion)
     const std::function<bool(const ColumnName&)>& match_column,
     bool in_exp_is_strict) {
-  if (!expression) {
+  if (!expr) {
     return false;
   }
-  switch (expression->Type()) {
-    case TypeTag::kColumnValue:
-      return match_column(expression->AsColumnValue().GetColumnName());
-    case TypeTag::kBinaryExp: {
-      const auto& binary = expression->AsBinaryExpression();
-      switch (binary.Op()) {
-        case BinaryOperation::kAdd:
-        case BinaryOperation::kSubtract:
-        case BinaryOperation::kMultiply:
-        case BinaryOperation::kDivide:
-        case BinaryOperation::kModulo:
-        case BinaryOperation::kShiftLeft:
-        case BinaryOperation::kShiftRight:
-        case BinaryOperation::kXor:
-          return IsNullStrictWhere(binary.Left(), match_column,
-                                   in_exp_is_strict) ||
-                 IsNullStrictWhere(binary.Right(), match_column,
-                                   in_exp_is_strict);
-        default:
-          return false;
-      }
+  const auto rec = [&](const E& x) {
+    return IsNullStrictWhere(x, match_column, in_exp_is_strict);
+  };
+  switch (expr->Type()) {
+    case TT::kColumnValue:
+      return match_column(AsCol(expr).GetColumnName());
+    case TT::kBinaryExp: {
+      const auto& b = AsBin(expr);
+      return (IsArithOrShift(b.Op()) || b.Op() == BO::kXor) &&
+             (rec(b.Left()) || rec(b.Right()));
     }
-    case TypeTag::kCastExp:
-      return IsNullStrictWhere(expression->AsCastExpression().Child(),
-                               match_column, in_exp_is_strict);
-    case TypeTag::kUnaryExp: {
-      const auto& unary = expression->AsUnaryExpression();
-      if (unary.Op() == UnaryOperation::kNot ||
-          unary.Op() == UnaryOperation::kMinus ||
-          unary.Op() == UnaryOperation::kBitwiseNot) {
-        return IsNullStrictWhere(unary.Child(), match_column, in_exp_is_strict);
-      }
-      return false;
+    case TT::kCastExp:
+      return rec(AsCast(expr).Child());
+    case TT::kUnaryExp: {
+      const UO op = AsUn(expr).Op();
+      return (op == UO::kNot || op == UO::kMinus || op == UO::kBitwiseNot) &&
+             rec(AsUn(expr).Child());
     }
-    case TypeTag::kInExp: {
-      const auto& in = expression->AsInExpression();
-      return in_exp_is_strict && !in.list_.empty() &&
-             IsNullStrictWhere(in.child_, match_column, in_exp_is_strict);
-    }
-    case TypeTag::kFunctionCallExp: {
-      const auto& function = expression->AsFunctionCallExpression();
-      const std::string& name = function.FuncName();
-      if (name != "abs" && name != "lower" && name != "upper" &&
-          name != "length" && name != "trim") {
-        return false;
-      }
-      return std::ranges::any_of(function.Args(), [&](const Expression& arg) {
-        return IsNullStrictWhere(arg, match_column, in_exp_is_strict);
-      });
-    }
+    case TT::kInExp:
+      return in_exp_is_strict && !AsIn(expr).list_.empty() &&
+             rec(AsIn(expr).child_);
+    case TT::kFunctionCallExp:
+      return WordIn(" abs lower upper length trim ", AsFn(expr).FuncName()) &&
+             AnyOf(AsFn(expr).Args(), rec);
     default:
       return false;
   }
 }
 
 bool ExpressionRejectsNullsWhere(
-    const Expression& expression,  // NOLINT(misc-no-recursion)
+    const E& expr,  // NOLINT(misc-no-recursion)
     const std::function<bool(const ColumnName&)>& match_column,
     bool bare_column_rejects_null) {
-  if (!expression) {
+  if (!expr) {
     return false;
   }
-  const bool in_exp_is_strict = bare_column_rejects_null;
-  switch (expression->Type()) {
-    case TypeTag::kColumnValue:
+  const auto rej = [&](const E& x) {
+    return ExpressionRejectsNullsWhere(x, match_column,
+                                       bare_column_rejects_null);
+  };
+  const auto strict = [&](const E& x) {
+    return IsNullStrictWhere(x, match_column, bare_column_rejects_null);
+  };
+  switch (expr->Type()) {
+    case TT::kColumnValue:
       return bare_column_rejects_null &&
-             match_column(expression->AsColumnValue().GetColumnName());
-    case TypeTag::kBinaryExp: {
-      const auto& binary = expression->AsBinaryExpression();
-      switch (binary.Op()) {
-        case BinaryOperation::kAnd:
-          return ExpressionRejectsNullsWhere(binary.Left(), match_column,
-                                             bare_column_rejects_null) ||
-                 ExpressionRejectsNullsWhere(binary.Right(), match_column,
-                                             bare_column_rejects_null);
-        case BinaryOperation::kOr:
-          return ExpressionRejectsNullsWhere(binary.Left(), match_column,
-                                             bare_column_rejects_null) &&
-                 ExpressionRejectsNullsWhere(binary.Right(), match_column,
-                                             bare_column_rejects_null);
-        case BinaryOperation::kXor:
-          if (bare_column_rejects_null) {
-            return ExpressionRejectsNullsWhere(binary.Left(), match_column,
-                                               bare_column_rejects_null) &&
-                   ExpressionRejectsNullsWhere(binary.Right(), match_column,
-                                               bare_column_rejects_null);
-          }
-          return IsNullStrictWhere(binary.Left(), match_column,
-                                   in_exp_is_strict) ||
-                 IsNullStrictWhere(binary.Right(), match_column,
-                                   in_exp_is_strict);
-        case BinaryOperation::kEquals:
-        case BinaryOperation::kNotEquals:
-        case BinaryOperation::kLessThan:
-        case BinaryOperation::kLessThanEquals:
-        case BinaryOperation::kGreaterThan:
-        case BinaryOperation::kGreaterThanEquals:
-        case BinaryOperation::kLike:
-        case BinaryOperation::kNotLike:
-        case BinaryOperation::kAdd:
-        case BinaryOperation::kSubtract:
-        case BinaryOperation::kMultiply:
-        case BinaryOperation::kDivide:
-        case BinaryOperation::kModulo:
-        case BinaryOperation::kShiftLeft:
-        case BinaryOperation::kShiftRight:
-          return IsNullStrictWhere(binary.Left(), match_column,
-                                   in_exp_is_strict) ||
-                 IsNullStrictWhere(binary.Right(), match_column,
-                                   in_exp_is_strict);
-        case BinaryOperation::kIsDistinctFrom:
-        case BinaryOperation::kIsNotDistinctFrom:
-          return false;
+             match_column(AsCol(expr).GetColumnName());
+    case TT::kBinaryExp: {
+      const auto& b = AsBin(expr);
+      const BO op = b.Op();
+      if (op == BO::kIsDistinctFrom || op == BO::kIsNotDistinctFrom) {
+        return false;
       }
-      return false;
-    }
-    case TypeTag::kUnaryExp: {
-      const auto& unary = expression->AsUnaryExpression();
-      switch (unary.Op()) {
-        case UnaryOperation::kIsNotNull:
-        case UnaryOperation::kIsTrue:
-        case UnaryOperation::kIsFalse:
-        case UnaryOperation::kMinus:
-        case UnaryOperation::kBitwiseNot:
-          return IsNullStrictWhere(unary.Child(), match_column,
-                                   in_exp_is_strict);
-        case UnaryOperation::kNot:
-        case UnaryOperation::kIsNull:
-        case UnaryOperation::kIsNotTrue:
-        case UnaryOperation::kIsNotFalse:
-          return false;
+      if (op == BO::kAnd) {
+        return rej(b.Left()) || rej(b.Right());
       }
-      return false;
+      if (op == BO::kOr || (op == BO::kXor && bare_column_rejects_null)) {
+        return rej(b.Left()) && rej(b.Right());
+      }
+      return strict(b.Left()) || strict(b.Right());
     }
-    case TypeTag::kInExp:
-      return IsNullStrictWhere(expression->AsInExpression().child_,
-                               match_column, in_exp_is_strict);
+    case TT::kUnaryExp: {
+      const UO op = AsUn(expr).Op();
+      return (op == UO::kIsNotNull || op == UO::kIsTrue || op == UO::kIsFalse ||
+              op == UO::kMinus || op == UO::kBitwiseNot) &&
+             strict(AsUn(expr).Child());
+    }
+    case TT::kInExp:
+      return strict(AsIn(expr).child_);
     default:
       return false;
   }

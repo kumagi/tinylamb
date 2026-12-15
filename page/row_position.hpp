@@ -1,18 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_ROW_POSITION_HPP
 #define TINYLAMB_ROW_POSITION_HPP
@@ -23,6 +9,7 @@
 #include "common/constants.hpp"
 #include "common/decoder.hpp"
 #include "common/encoder.hpp"
+#include "common/hash.hpp"
 #include "common/serdes.hpp"
 
 namespace tinylamb {
@@ -32,13 +19,9 @@ struct RowPosition {
   RowPosition() = default;
   RowPosition(page_id_t pid, slot_t sl) : page_id(pid), slot(sl) {}
 
-  // The page where the row exists.
   page_id_t page_id = ~0LLU;
-
-  // n-th row in the page.  Written via static_cast: the naive `~slot_t{0}`
-  // promotes to int and every TU including this header warned about the
-  // narrowing conversion back to slot_t under -Wsign-conversion.
-  slot_t slot = static_cast<slot_t>(~0);
+  slot_t slot =
+      static_cast<slot_t>(~0);  // Avoids int-narrowing under -Wsign-conversion.
 
   [[nodiscard]] bool IsValid() const {
     return page_id != ~0LLU && slot != static_cast<slot_t>(~0);
@@ -83,15 +66,8 @@ template <>
 class hash<tinylamb::RowPosition> {
  public:
   uint64_t operator()(const tinylamb::RowPosition& target) const {
-    uint64_t h = target.page_id * 0x9e3779b97f4a7c15ULL;
-    h ^= static_cast<uint64_t>(target.slot) + 0x517cc1b727220a95ULL + (h << 6) +
-         (h >> 2);
-    h ^= h >> 30;
-    h *= 0xbf58476d1ce4e5b9ULL;
-    h ^= h >> 27;
-    h *= 0x94d049bb133111ebULL;
-    h ^= h >> 31;
-    return h;
+    return tinylamb::SplitMix64Finalizer(tinylamb::HashCombine64(
+        target.page_id, static_cast<uint64_t>(target.slot)));
   }
 };
 

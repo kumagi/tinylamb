@@ -1,113 +1,90 @@
 // Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0.
 #pragma once
 
+#include <string>
+#include <vector>
+
+#include "common/constants.hpp"
 #include "common/join_hash.hpp"
 #include "common/platform/hash.hpp"
+#include "common/status_or.hpp"
 #include "database/database.hpp"
-#include "query/sql_engine.hpp"
-#include "type/row_block_codec.hpp"
 
 namespace tinylamb::flock {
 
-inline void Check(const Status& status) {
-  if (!status.ok()) {
-    throw std::runtime_error(ToString(status));
+inline StatusOr<size_t> GroupOwner(const Value& key, size_t partitions) {
+  if (partitions == 0) {
+    return StatusError(StatusCode::kInvalidArgument, "partitions==0");
   }
-}
-
-template <class T>
-T Take(StatusOr<T> result) {
-  Check(result.GetStatus());
-  return result.MoveValue();
-}
-
-inline void CreateInput(Database& db, const Schema& schema) {
-  auto ctx = db.BeginContext();
-  Take(db.CreateTable(ctx, schema));
-  Check(ctx.PreCommit());
-}
-
-template <class Next>
-inline void LoadRows(Database& db, const std::string& name, Next next) {
-  auto ctx = db.BeginContext();
-  auto target = Take(db.GetTable(ctx, name));
-  Row row;
-  size_t count = 0;
-  while (Take(next(row))) {
-    Take(target.Insert(ctx.txn_, row));
-    if (++count % 10000 == 0) {
-      Check(ctx.PreCommit());
-      ctx = db.BeginContext();
-      target = Take(db.GetTable(ctx, name));
-    }
-  }
-  Check(ctx.PreCommit());
-  auto compact = db.BeginContext();
-  Check(db.CompactTableToTlcs(compact, name, false, true));
-  Check(compact.PreCommit());
-}
-
-inline size_t GroupOwner(const Value& key, size_t partitions) {
   if (key.IsNull()) {
-    return 0;
+    return size_t{0};
   }
   if (key.type == ValueType::kInt64) {
     return MixJoinHash(static_cast<uint64_t>(key.value.int_value)) % partitions;
   }
-  if (key.type == ValueType::kVarChar && (key.Collation() == 0U) &&
+  if (key.type == ValueType::kVarChar && key.Collation() == 0U &&
       !key.IsInterval()) {
     return platform::StableHashBytes(key.AsStringView()) % partitions;
   }
-  throw std::runtime_error("unsupported shuffle grouping key");
+  return StatusError(StatusCode::kInvalidArgument, "unsupported shuffle key");
 }
 
-// Each image is a private clone of one quiescent snapshot. Partition the
-// stable base scan before applying any predicates or duplicating join rows.
-inline void AddShard(Database& db, Database& source, const std::string& name,
-                     size_t rank, size_t peers, const std::string& key = {}) {
+inline Status AddShard(Database& db, Database& source, const std::string& name,
+                       size_t rank, size_t peers, const std::string& key = {}) {
   if (peers == 0 || rank >= peers) {
-    throw std::runtime_error("invalid rank");
+    return StatusError(StatusCode::kInvalidArgument, "bad rank");
   }
   auto read = source.BeginReadOnlyContext();
-  auto table = Take(source.GetTable(read, name));
+  ASSIGN_OR_RETURN(Table, table, source.GetTable(read, name));
+  const auto& sc = table.GetSchema();
   std::vector<Column> cols;
-  cols.reserve(table.GetSchema().ColumnCount());
-  for (size_t i = 0; i < table.GetSchema().ColumnCount(); ++i) {
-    cols.push_back(table.GetSchema().GetColumn(i).WithConstraint({}));
-  }
-  size_t key_slot = 0;
-  auto target = "tlflock_shard_" + name;
-  if (!key.empty()) {
-    while (key_slot < cols.size() && cols[key_slot].Name().name != key) {
-      ++key_slot;
+  cols.reserve(sc.ColumnCount());
+  size_t key_slot = sc.ColumnCount();
+  for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+    cols.push_back(sc.GetColumn(i).WithConstraint({}));
+    if (!key.empty() && cols.back().Name().name == key) {
+      key_slot = i;
     }
-    if (key_slot == cols.size() || cols[key_slot].Type() != ValueType::kInt64 ||
-        cols[key_slot].IsUnsigned()) {
-      throw std::runtime_error("expected signed integer partition key");
-    }
-    target =
-        "tlflock_owned_" + std::to_string(name.size()) + "_" + name + "_" + key;
   }
-  CreateInput(db, Schema(name, std::move(cols)).WithName(target));
+  if (!key.empty() &&
+      (key_slot == cols.size() || cols[key_slot].Type() != ValueType::kInt64 ||
+       cols[key_slot].IsUnsigned())) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "expected signed INT64 key");
+  }
+  const std::string target = key.empty() ? "tlflock_shard_" + name
+                                         : "tlflock_owned_" +
+                                               std::to_string(name.size()) +
+                                               "_" + name + "_" + key;
+  auto ctx = db.BeginContext();
+  RETURN_IF_FAIL(
+      db.CreateTable(ctx, Schema(name, std::move(cols)).WithName(target))
+          .GetStatus());
+  ASSIGN_OR_RETURN(Table, dst, db.GetTable(ctx, target));
   auto it = table.BeginFullScan(read.txn_);
-  uint64_t ordinal = 0;
-  LoadRows(db, target, [&](Row& row) -> StatusOr<bool> {
-    while (it.IsValid()) {
-      const size_t owner =
-          key.empty() ? ordinal++ % peers : GroupOwner((*it)[key_slot], peers);
-      const bool owns = owner == rank;
-      if (owns) {
-        row = *it;
-      }
-      ++it;
-      if (owns) {
-        return true;
+  size_t ord = 0, inserted = 0;
+  for (; it.IsValid(); ++it) {
+    size_t owner = ord++ % peers;
+    if (!key.empty()) {
+      ASSIGN_OR_RETURN(size_t, c, GroupOwner((*it)[key_slot], peers));
+      owner = c;
+    }
+    if (owner == rank) {
+      RETURN_IF_FAIL(dst.Insert(ctx.txn_, *it).GetStatus());
+      if (++inserted % 10000 == 0) {
+        RETURN_IF_FAIL(ctx.PreCommit());
+        ctx = db.BeginContext();
+        ASSIGN_OR_RETURN(Table, nt, db.GetTable(ctx, target));
+        dst = std::move(nt);
       }
     }
-    RETURN_IF_FAIL(it.GetStatus());
-    return false;
-  });
-  Check(read.PreCommit());
+  }
+  RETURN_IF_FAIL(it.GetStatus());
+  RETURN_IF_FAIL(ctx.PreCommit());
+  auto compact = db.BeginContext();
+  RETURN_IF_FAIL(db.CompactTableToTlcs(compact, target, false, true));
+  RETURN_IF_FAIL(compact.PreCommit());
+  return read.PreCommit();
 }
 
 }  // namespace tinylamb::flock

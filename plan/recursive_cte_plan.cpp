@@ -12,36 +12,19 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/value_type.hpp"
 #include "expression/named_expression.hpp"
+#include "expression/statement.hpp"
 #include "plan/plan.hpp"
-#include "query/statement.hpp"
 #include "table/table_statistics.hpp"
 #include "type/column_name.hpp"
 #include "type/schema.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {
 
-TableStatistics MakeStats(const Schema& schema, size_t rows) {
-  std::vector<ColumnStats> columns;
-  columns.reserve(schema.ColumnCount());
-  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
-    columns.emplace_back(schema.GetColumn(i).Type());
-  }
-  TableStatistics stats(schema);
-  stats.Assign(rows, std::move(columns));
-  return stats;
-}
-
-// Mirror EmitRowCount() so stats_ agrees with the saturated row estimate.
 size_t EstimatedRows(const Plan& child) {
-  constexpr size_t kMaxRows = std::numeric_limits<size_t>::max();
-  constexpr size_t kRecursionEstimate = 10;
-  const size_t anchor_rows = child ? child->EmitRowCount() : 1;
-  return anchor_rows > kMaxRows / kRecursionEstimate
-             ? kMaxRows
-             : anchor_rows * kRecursionEstimate;
+  return plan_detail::SatMul(child ? child->EmitRowCount() : 1, 10);
 }
 
 Schema BuildRecursiveCteSchema(
@@ -82,7 +65,7 @@ RecursiveCtePlan::RecursiveCtePlan(Plan child, std::string cte_name,
       depth_spec_(std::move(depth_spec)),
       schema_(BuildRecursiveCteSchema(child_, cte_name_, body_, depth_spec_,
                                       std::move(schema))),
-      stats_(MakeStats(schema_, EstimatedRows(child_))) {}
+      stats_(plan_detail::MakeSchemaStats(schema_, EstimatedRows(child_))) {}
 
 RecursiveCtePlan::RecursiveCtePlan(Plan child, Plan recursive_child,
                                    std::string cte_name,
@@ -96,7 +79,7 @@ RecursiveCtePlan::RecursiveCtePlan(Plan child, Plan recursive_child,
       depth_spec_(std::move(depth_spec)),
       schema_(BuildRecursiveCteSchema(child_, cte_name_, body_, depth_spec_,
                                       std::move(schema))),
-      stats_(MakeStats(schema_, EstimatedRows(child_))) {}
+      stats_(plan_detail::MakeSchemaStats(schema_, EstimatedRows(child_))) {}
 
 void RecursiveCtePlan::Dump(std::ostream& output, int indent) const {
   output << Indent(static_cast<size_t>(indent)) << "RecursiveCtePlan: ["

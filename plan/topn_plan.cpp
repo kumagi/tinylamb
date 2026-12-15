@@ -17,47 +17,16 @@
 
 namespace tinylamb {
 
-namespace {
-
-// Collation compatibility is checked separately via OrderCollation() /
-// SatisfiesOrderingCollation(); unwrap an outer COLLATE(expr, spec) so a
-// collated TopNKey matches a bare column ordering request (mirrors SortPlan).
-const ExpressionBase* UnwrapCollateKey(const Expression& expr) {
-  if (expr && expr->Type() == TypeTag::kFunctionCallExp) {
-    const auto& fn = expr->AsFunctionCallExpression();
-    if (fn.FuncName() == "collate" && !fn.Args().empty() && fn.Args()[0]) {
-      return fn.Args()[0].get();
-    }
-  }
-  return expr.get();
-}
-
-}  // namespace
-
 size_t TopNPlan::EmitRowCount() const {
-  // LIMIT 0 yields zero rows: TopNExecutor never emits for an empty bound,
-  // so the estimate must agree (the engine reads limit==0 as a real bound
-  // here, unlike the unordered-limit paths that treat 0 as "unbounded").
-  // WITH TIES cannot rescue an empty bound either: ties extend only the
-  // rows inside the bound, and with 0 rows there is no boundary row to tie
-  // against (TopNExecutor::Materialize returns before any tie logic).
   if (limit_ == 0) {
     return 0;
   }
-  // `prior_offset_` counts prefix rows already skipped by a lower operator
-  // (e.g. window_halo_topn's inner TopN offset), so those rows are already
-  // excluded from `child_->EmitRowCount()`. Only this node's own `offset_`
-  // skips rows from `child_`, matching LimitPlan::EmitRowCount and
-  // TopNExecutor.
   const size_t input = child_->EmitRowCount();
   if (input <= offset_) {
     return 0;
   }
   const size_t remaining = input - offset_;
-  if (with_ties_) {
-    return remaining;
-  }
-  return std::min(remaining, limit_);
+  return with_ties_ ? remaining : std::min(remaining, limit_);
 }
 
 bool TopNPlan::IsOrderedBy(const std::vector<Expression>& expressions,
@@ -69,34 +38,12 @@ bool TopNPlan::IsOrderedBy(
     const std::vector<Expression>& expressions,
     const std::vector<bool>& ascending,
     const std::vector<std::optional<bool>>& nulls_first) const {
-  if (expressions.size() > keys_.size() ||
-      ascending.size() != expressions.size()) {
-    return false;
-  }
-  for (size_t i = 0; i < expressions.size(); ++i) {
-    if (keys_[i].ascending != ascending[i] || !keys_[i].expression ||
-        !expressions[i] ||
-        UnwrapCollateKey(keys_[i].expression)->ToString() !=
-            UnwrapCollateKey(expressions[i])->ToString()) {
-      return false;
-    }
-    const bool provided = keys_[i].nulls_first.value_or(keys_[i].ascending);
-    const bool requested = i < nulls_first.size()
-                               ? nulls_first[i].value_or(ascending[i])
-                               : ascending[i];
-    if (provided != requested) {
-      return false;
-    }
-  }
-  return true;
+  return plan_detail::OrderedKeysMatch(keys_, expressions, ascending,
+                                       nulls_first);
 }
 
 Collation TopNPlan::OrderCollation() const {
-  Collation resolved = Collation::kNone;
-  for (const TopNKey& key : keys_) {
-    resolved = ResolveCollation(resolved, key.collation);
-  }
-  return resolved;
+  return plan_detail::OrderedKeysCollation(keys_);
 }
 
 void TopNPlan::Dump(std::ostream& output, int indent) const {
@@ -106,26 +53,10 @@ void TopNPlan::Dump(std::ostream& output, int indent) const {
 }
 
 std::string TopNPlan::ToString() const {
-  std::ostringstream output;
-  output << "TopN (limit=" << limit_ << ", offset=" << offset_
-         << (with_ties_ ? ", with ties" : "") << ") [";
-  for (size_t i = 0; i < keys_.size(); ++i) {
-    if (i > 0) {
-      output << ", ";
-    }
-    output << (keys_[i].expression ? keys_[i].expression->ToString()
-                                   : "<missing expression>")
-           << (keys_[i].ascending ? " ASC" : " DESC");
-    // T2668: mirror SortPlan::KeysToString -- explicit NULLS placement is
-    // part of the order contract IsOrderedBy checks, so it belongs in the
-    // render too.
-    const auto nulls_first = keys_[i].nulls_first;
-    if (nulls_first.has_value()) {
-      output << (*nulls_first ? " NULLS FIRST" : " NULLS LAST");
-    }
-  }
-  output << "]";
-  return output.str();
+  return "TopN (limit=" + std::to_string(limit_) +
+         ", offset=" + std::to_string(offset_) +
+         (with_ties_ ? ", with ties" : "") + ") [" +
+         plan_detail::FormatOrderKeys(keys_) + "]";
 }
 
 bool TopNPlan::ContainsParameterSlots() const {

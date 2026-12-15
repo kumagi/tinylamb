@@ -20,6 +20,9 @@ class BandJoinPlan final : public PlanBase {
                BinaryOperation comparison, Expression predicate,
                std::optional<size_t> estimated_rows = std::nullopt);
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kBandJoin;
+  }
   Executor EmitExecutor(TransactionContext& ctx) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override;
   bool InstallParameterSlots(const std::vector<Value>& parameters,

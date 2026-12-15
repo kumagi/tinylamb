@@ -12,9 +12,6 @@ namespace tinylamb {
 
 class SelectStatement;
 
-// Physical implementation for relational IR shapes that are not yet lowered
-// into the scalar scan/join operators. It is nevertheless selected through
-// the Cascades memo, so every SELECT now has one optimizer entry point.
 class RelationalPlan final : public PlanBase {
  public:
   RelationalPlan(std::shared_ptr<const SelectStatement> statement,
@@ -24,6 +21,9 @@ class RelationalPlan final : public PlanBase {
         // NOLINTNEXTLINE(clang-analyzer-optin.cplusplus.UninitializedObject)
         statistics_(output_schema_) {}
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kRelational;
+  }
   Executor EmitExecutor(TransactionContext& context) const override;
   [[nodiscard]] const Table* ScanSource() const override { return nullptr; }
   [[nodiscard]] const TableStatistics& GetStats() const override {

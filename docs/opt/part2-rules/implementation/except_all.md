@@ -39,7 +39,7 @@ if (children.size() < 2) {
 
 本規則の意味論保存の核心は、マルチセット差における行多重度の保持です。
 
-`SetOperationPlan::EnforcesDistinct()` は `kExceptAll` に対して偽を返します。`plan/set_operation_plan.hpp` において重複排除フラグを偽と定義することにより、親演算子に対して重複排除保証を提供しないことが明示されます。物理実行器 `SetOperationExecutor::AppendExcept(rows, /*all=*/true)`（`executor/set_operation.cpp`）は、右入力の各行の出現頻度マップを構築し、左入力の行を走査しながら残余多重度分だけ出力行を蓄積します。
+`SetOperationPlan::EnforcesDistinct()` は `kExceptAll` に対して偽を返します。`plan/set_operation_plan.hpp` において重複排除フラグを偽と定義することにより、親演算子に対して重複排除保証を提供しないことが明示されます。`SetOperationPlan` は `PipelineLowering`（`executor/relational_factory.cpp` の `SetOperationPlan::EmitExecutor` も `EmitViaPipeline` 経由で同経路に合流）によって `OocSetOpCoordinator` / `OocSetOpInputSink`（`executor/detail/pipeline/ooc_setop_incsort_sink.cpp`）へ低下され、`ComputeSetOpEmitCount` が左入力の出現回数 `first` から残りの入力の出現回数和 `sub` を差し引いた `first - sub`（下限 0）回だけ行を出力します。
 
 `kExceptAll` に重複排除を行う `kExcept` の物理実行器を割り当てると、左入力の重複行が失われ、結果の行数と多重度が変わります。例えば左 `{1, 1, 2}` と右 `{1}` の差は `{1, 2}` ですが、`kExcept` では `{2}` になります。そのため、多重度を保存する演算と重複を排除する演算には、別の実装 Rule を割り当てます。
 

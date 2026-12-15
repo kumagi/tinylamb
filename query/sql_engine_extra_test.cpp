@@ -7,6 +7,7 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <sstream>
@@ -14,6 +15,7 @@
 #include <thread>
 #include <vector>
 
+#include "common/memory_budget.hpp"
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
@@ -21,22 +23,19 @@
 #include "database/transaction_context.hpp"
 #include "executor/executor_base.hpp"
 #include "executor/relational.hpp"
-#include "expression/aggregate_expression.hpp"
-#include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
-#include "expression/constant_value.hpp"
-#include "expression/window_function_expression.hpp"
+#include "expression/statement.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/plan_cache.hpp"
-#include "query/query_data.hpp"
 #include "query/sql_engine.hpp"
 #include "query/sql_template.hpp"
-#include "query/statement.hpp"
 #include "table/table.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
 
 namespace tinylamb {
+
+size_t ActiveTempTableUndoHookCountForTest();
 
 namespace {
 
@@ -808,6 +807,10 @@ TEST_F(SqlEngineExtraTest, StructProtoTemplateGateIsWordAndQuoteAware) {
 }
 
 TEST_F(SqlEngineExtraTest, TemplateCacheRetainsARecentlyUsedLocalEntry) {
+  struct TemplateCleanup {
+    ~TemplateCleanup() { SqlEngine::ClearTemplateCacheForTest(); }
+  } cleanup;
+  SqlEngine::ClearTemplateCacheForTest();
   ASSERT_SUCCESS(context_->PreCommit());
   context_ =
       std::make_unique<TransactionContext>(database_->BeginReadOnlyContext());
@@ -816,6 +819,7 @@ TEST_F(SqlEngineExtraTest, TemplateCacheRetainsARecentlyUsedLocalEntry) {
     return std::hash<std::string>{}(ExtractSqlTemplate(sql).fingerprint) % 16;
   };
   const size_t hot_shard = shard(hot);
+  const std::string padding(65000, 'x');
   const uint64_t fills_before = PlanCacheStats().template_fills.load();
   const auto prepare_only = [&](const std::string& sql) {
     auto prepared = engine_->Prepare(*context_, sql);
@@ -824,13 +828,18 @@ TEST_F(SqlEngineExtraTest, TemplateCacheRetainsARecentlyUsedLocalEntry) {
     executor.reset();
   };
   prepare_only(hot);
-  for (size_t cold = 0, candidate = 0; cold < 1024; ++candidate) {
+  // Fill 64 entries in hot_shard (evicting `hot` from the 64-entry shared
+  // shard while keeping local.map under its 4 MiB byte cap), touch `hot` via
+  // local.map before the 65th cold entry exceeds 4 MiB, and verify `hot` stays
+  // in local.map rather than being evicted.
+  for (size_t cold = 0, candidate = 0; cold < 65; ++candidate) {
     const std::string sql = "SELECT k AS cold_alias_" +
-                            std::to_string(candidate) + " FROM t WHERE k = 1";
+                            std::to_string(candidate) + " /* " + padding +
+                            " */ FROM t WHERE k = 1";
     if (shard(sql) != hot_shard) {
       continue;
     }
-    if (cold == 1023) {
+    if (cold == 64) {
       // Force the template lookup even if the compiled-plan cache can serve
       // an identical execution. The shared template has already been evicted.
       engine_->SetForceRelationalFallback(true);
@@ -842,7 +851,7 @@ TEST_F(SqlEngineExtraTest, TemplateCacheRetainsARecentlyUsedLocalEntry) {
     prepare_only(sql);
     ++cold;
   }
-  ASSERT_EQ(PlanCacheStats().template_fills.load(), fills_before + 1025);
+  ASSERT_EQ(PlanCacheStats().template_fills.load(), fills_before + 66);
   engine_->SetForceRelationalFallback(true);
   const uint64_t hits = PlanCacheStats().template_hits.load();
   ExpectQuery(hot, {Row({Value(1)})});
@@ -1327,7 +1336,7 @@ TEST_F(SqlEngineExtraTest, AlterTableRenameColumnIfExists) {
 
 TEST_F(SqlEngineExtraTest, AnalyzeMissingTableReportsTableName) {
   const auto res = engine_->Execute(*context_, "ANALYZE nope");
-  const std::string err = std::string(res.GetStatus().GetMessage());
+  const std::string err = engine_->LastError();
 
   EXPECT_FALSE(res.HasValue());
   EXPECT_EQ(res.GetStatus(), Status::kNotExists);
@@ -1657,17 +1666,22 @@ TEST_F(SqlEngineExtraTest, UpdateFromMultiMatchReportsUpdateNotMerge) {
 TEST_F(SqlEngineExtraTest, PlanOptToggleBitsTrackExecEngineAndSiblingFusion) {
   ScopedEnvVar restore_engine("TINYLAMB_EXEC_ENGINE", nullptr);
   ScopedEnvVar restore_fuse("TINYLAMB_FUSE_SIBLING_AGG", nullptr);
+  ScopedEnvVar restore_split("TINYLAMB_DISABLE_SPLIT_JOIN", nullptr);
   const uint64_t baseline = CurrentPlanOptToggleBits();
 
+  // TINYLAMB_EXEC_ENGINE=legacy and TINYLAMB_DISABLE_SPLIT_JOIN are retired.
   ::tinylamb::platform::SetEnv("TINYLAMB_EXEC_ENGINE", "legacy", 1);
   const uint64_t with_legacy = CurrentPlanOptToggleBits();
   ::tinylamb::platform::UnsetEnv("TINYLAMB_EXEC_ENGINE");
   ::tinylamb::platform::SetEnv("TINYLAMB_FUSE_SIBLING_AGG", "0", 1);
   const uint64_t with_no_fuse = CurrentPlanOptToggleBits();
+  ::tinylamb::platform::UnsetEnv("TINYLAMB_FUSE_SIBLING_AGG");
+  ::tinylamb::platform::SetEnv("TINYLAMB_DISABLE_SPLIT_JOIN", "1", 1);
+  const uint64_t with_no_split = CurrentPlanOptToggleBits();
 
-  EXPECT_NE(with_legacy, baseline);
+  EXPECT_EQ(with_legacy, baseline);
+  EXPECT_EQ(with_no_split, baseline);
   EXPECT_NE(with_no_fuse, baseline);
-  EXPECT_NE(with_legacy, with_no_fuse);
 }
 
 TEST_F(SqlEngineExtraTest, SessionLocalDefinitionsBypassPlanAndTemplateCaches) {
@@ -2990,241 +3004,494 @@ TEST_F(SqlEngineExtraTest, GroupedStarDeferredOrderByOrdinalAndCollate) {
   EXPECT_EQ(collated[3][2], Value("d"));
 }
 
-TEST_F(SqlEngineExtraTest, VectorSearchOrderByAliasInsideCompoundExpressions) {
+TEST_F(SqlEngineExtraTest, PerSplitThreeWayChainIsOptInByDefault) {
   RunSql(engine_.get(), context_.get(),
-         "CREATE TABLE vs_40031 (id INT64, s STRING, v VECTOR(2))");
+         "CREATE TABLE ps_r (a INT64, rv INT64)");
   RunSql(engine_.get(), context_.get(),
-         "INSERT INTO vs_40031 VALUES "
-         "(1, 'b', CAST('[1,0]' AS VECTOR(2))), "
-         "(2, 'a', CAST('[0,1]' AS VECTOR(2)))");
+         "CREATE TABLE ps_s (a INT64, b INT64, sv INT64)");
   RunSql(engine_.get(), context_.get(),
-         "CREATE VECTOR INDEX vs_40031_idx ON vs_40031 (v)");
-  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
-
-  TransactionContext ro = database_->BeginReadOnlyContext();
-  const auto binary_rows =
-      RunSql(engine_.get(), &ro,
-             "SELECT id AS x, s FROM VECTOR_SEARCH(TABLE vs_40031, 'v', "
-             "CAST('[1,0]' AS VECTOR(2)), top_k => 2) ORDER BY x + 1 DESC");
-  const auto unary_rows =
-      RunSql(engine_.get(), &ro,
-             "SELECT id AS x, s FROM VECTOR_SEARCH(TABLE vs_40031, 'v', "
-             "CAST('[1,0]' AS VECTOR(2)), top_k => 2) ORDER BY -x ASC");
-
-  ASSERT_EQ(binary_rows.size(), 2U);
-  EXPECT_EQ(binary_rows[0][0], Value(int64_t{2}));
-  EXPECT_EQ(binary_rows[1][0], Value(int64_t{1}));
-  ASSERT_EQ(unary_rows.size(), 2U);
-  EXPECT_EQ(unary_rows[0][0], Value(int64_t{2}));
-  EXPECT_EQ(unary_rows[1][0], Value(int64_t{1}));
-  EXPECT_EQ(ro.Abort(), Status::kSuccess);
-}
-
-TEST_F(SqlEngineExtraTest,
-       ForUpdateNoWaitDetectsClauseAfterTripleQuotedStringWithOddQuotes) {
-  RunSql(engine_.get(), context_.get(),
-         "CREATE TABLE fu_40090 (k INT64, s STRING)");
-  RunSql(engine_.get(), context_.get(),
-         "INSERT INTO fu_40090 VALUES (1, '''p'q'''), (2, 'other')");
-  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+         "CREATE TABLE ps_t (b INT64, tv INT64)");
+  std::string r_ins = "INSERT INTO ps_r VALUES ";
+  std::string s_ins = "INSERT INTO ps_s VALUES ";
+  std::string t_ins = "INSERT INTO ps_t VALUES ";
+  for (int i = 1; i <= 40; ++i) {
+    if (i > 1) {
+      r_ins += ", ";
+      s_ins += ", ";
+      t_ins += ", ";
+    }
+    r_ins += "(" + std::to_string(i) + ", " + std::to_string(i * 10) + ")";
+    s_ins += "(" + std::to_string(i) + ", " + std::to_string(i) + ", 1)";
+    t_ins += "(" + std::to_string(i) + ", " + std::to_string(i * 100) + ")";
+  }
+  RunSql(engine_.get(), context_.get(), r_ins);
+  RunSql(engine_.get(), context_.get(), s_ins);
+  RunSql(engine_.get(), context_.get(), t_ins);
 
   const std::string sql =
-      "SELECT k FROM fu_40090 WHERE s = '''p'q''' FOR UPDATE;";
-  TransactionContext holder = database_->BeginContext();
-  SqlEngine holder_engine(*database_);
-  {
-    StatusOr<Executor> held = holder_engine.Prepare(holder, sql);
-    ASSERT_TRUE(held.HasValue()) << holder_engine.LastError();
-    Row row;
-    size_t rows = 0;
-    while (held.Value()->Next(&row, nullptr)) {
-      ++rows;
+      "SELECT ps_r.a, ps_r.rv, ps_t.tv "
+      "FROM ps_r JOIN ps_s ON ps_r.a = ps_s.a "
+      "JOIN ps_t ON ps_s.b = ps_t.b "
+      "ORDER BY ps_r.a";
+
+  std::vector<Row> rows = RunSql(engine_.get(), context_.get(), sql);
+
+  ASSERT_EQ(rows.size(), 40U);
+  EXPECT_EQ(rows.front()[0], Value(int64_t{1}));
+  EXPECT_EQ(rows.front()[1], Value(int64_t{10}));
+  EXPECT_EQ(rows.front()[2], Value(int64_t{100}));
+  EXPECT_EQ(rows.back()[0], Value(int64_t{40}));
+  EXPECT_EQ(rows.back()[1], Value(int64_t{400}));
+  EXPECT_EQ(rows.back()[2], Value(int64_t{4000}));
+}
+
+TEST_F(SqlEngineExtraTest, MultiBatchUnionAllGeometricGrowthPreservesAllRows) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE mb_u (id INT64)");
+  std::string ins = "INSERT INTO mb_u VALUES ";
+  for (int i = 1; i <= 5000; ++i) {
+    if (i > 1) {
+      ins += ", ";
     }
-    EXPECT_EQ(held.Value()->GetStatus(), Status::kSuccess);
-    EXPECT_EQ(rows, 1U);
+    ins += "(" + std::to_string(i) + ")";
   }
+  RunSql(engine_.get(), context_.get(), ins);
 
-  SqlEngine nowait_engine(*database_);
-  nowait_engine.SetForUpdateWaitMode(SqlEngine::ForUpdateWaitMode::kNoWait);
-  TransactionContext other = database_->BeginContext();
-  StatusOr<Executor> prepared = nowait_engine.Prepare(other, sql);
-  ASSERT_TRUE(prepared.HasValue()) << nowait_engine.LastError();
-  Row row;
-  const bool got_row = prepared.Value()->Next(&row, nullptr);
+  const auto rows = RunSql(engine_.get(), context_.get(),
+                           "SELECT id FROM mb_u UNION ALL SELECT id FROM mb_u");
 
-  EXPECT_FALSE(got_row);
-  EXPECT_NE(prepared.Value()->GetStatus(), Status::kSuccess);
-  EXPECT_EQ(other.txn_.LastIntentWaitFailure(),
-            Transaction::IntentWaitFailure::kConflict);
-  EXPECT_EQ(other.txn_.Abort(), Status::kSuccess);
-  EXPECT_EQ(holder.txn_.Abort(), Status::kSuccess);
+  ASSERT_EQ(rows.size(), 10000U);
+  int64_t sum = 0;
+  for (const Row& row : rows) {
+    sum += row[0].AsInt64();
+  }
+  EXPECT_EQ(sum, int64_t{25005000});
 }
 
 TEST_F(SqlEngineExtraTest,
-       PersistentCreateViewRejectsSessionConstantReference) {
+       DisjointUnionAllLimitShortCircuitsUnderDefaultPipelineEngine) {
+  ScopedEnvVar restore_engine("TINYLAMB_EXEC_ENGINE", nullptr);
+  ::tinylamb::platform::UnsetEnv("TINYLAMB_EXEC_ENGINE");
   RunSql(engine_.get(), context_.get(),
-         "CREATE CONSTANT greeting_40091 = 'hi'");
+         "CREATE TABLE dj_sc_c (k INT64, v INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE dj_sc_s (k INT64, v INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE dj_sc_w (k INT64, v INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO dj_sc_c VALUES (1, 2), (1, 2), (2, 5), (3, 10)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO dj_sc_s VALUES (1, 0)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO dj_sc_w VALUES (1, 0)");
+  // Branch order is intentionally unsorted (`store`, `web`, `catalog`) so
+  // `BypassDisjointUnionGroupBy` reorders `catalog` first for ASC order.
+  // `store` and `web` carry `v = 0`, so executing either branch triggers
+  // division by zero.
+  const std::string limit_sql =
+      "SELECT ch, k, COUNT(*) AS cnt, SUM(v) AS total FROM ("
+      "  SELECT 'store' AS ch, k, 10 / v AS v FROM dj_sc_s "
+      "  UNION ALL "
+      "  SELECT 'web' AS ch, k, 10 / v AS v FROM dj_sc_w "
+      "  UNION ALL "
+      "  SELECT 'catalog' AS ch, k, 10 / v AS v FROM dj_sc_c"
+      ") foo GROUP BY ch, k ORDER BY ch, k LIMIT 2";
+  const std::string offset_sql =
+      "SELECT ch, k, COUNT(*) AS cnt, SUM(v) AS total FROM ("
+      "  SELECT 'store' AS ch, k, 10 / v AS v FROM dj_sc_s "
+      "  UNION ALL "
+      "  SELECT 'web' AS ch, k, 10 / v AS v FROM dj_sc_w "
+      "  UNION ALL "
+      "  SELECT 'catalog' AS ch, k, 10 / v AS v FROM dj_sc_c"
+      ") foo GROUP BY ch, k ORDER BY ch, k LIMIT 1 OFFSET 2";
+  const std::string spillover_sql =
+      "SELECT ch, k, COUNT(*) AS cnt, SUM(v) AS total FROM ("
+      "  SELECT 'store' AS ch, k, 10 / v AS v FROM dj_sc_s "
+      "  UNION ALL "
+      "  SELECT 'web' AS ch, k, 10 / v AS v FROM dj_sc_w "
+      "  UNION ALL "
+      "  SELECT 'catalog' AS ch, k, 10 / v AS v FROM dj_sc_c"
+      ") foo GROUP BY ch, k ORDER BY ch, k LIMIT 4";
 
-  auto persistent = engine_->Execute(
-      *context_, "CREATE VIEW v_40091 AS SELECT greeting_40091 AS g");
-  auto temp_view = engine_->Execute(
-      *context_, "CREATE TEMP VIEW tv_40091 AS SELECT greeting_40091 AS g");
-  auto alias_only = engine_->Execute(
-      *context_, "CREATE VIEW v_40091_alias AS SELECT 1 AS greeting_40091");
+  const auto rows = RunSql(engine_.get(), context_.get(), limit_sql);
+  const auto offset_rows = RunSql(engine_.get(), context_.get(), offset_sql);
+  auto spillover = engine_->Execute(*context_, spillover_sql);
 
-  EXPECT_FALSE(persistent.HasValue());
-  EXPECT_EQ(persistent.GetStatus().GetCode(), StatusCode::kInvalidArgument);
-  ASSERT_TRUE(temp_view.HasValue()) << engine_->LastError();
-  temp_view.Value().Drain();
-  EXPECT_EQ(temp_view.Value().GetStatus(), Status::kSuccess);
-  ASSERT_TRUE(alias_only.HasValue()) << engine_->LastError();
-  alias_only.Value().Drain();
-  EXPECT_EQ(alias_only.Value().GetStatus(), Status::kSuccess);
-}
-
-TEST_F(SqlEngineExtraTest, ForUpdateNoWaitDetectsClauseWithHashLineComments) {
-  RunSql(engine_.get(), context_.get(), "CREATE TABLE fu_40117 (k INT64)");
-  RunSql(engine_.get(), context_.get(), "INSERT INTO fu_40117 VALUES (1), (2)");
-  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
-
-  const std::vector<std::string> queries = {
-      "SELECT k FROM fu_40117 WHERE k >= 1 FOR #x\n UPDATE;",
-      "# don't\n SELECT k FROM fu_40117 WHERE k >= 1 FOR UPDATE;",
-  };
-  for (const std::string& sql : queries) {
-    TransactionContext holder = database_->BeginContext();
-    SqlEngine holder_engine(*database_);
-    {
-      StatusOr<Executor> held = holder_engine.Prepare(holder, sql);
-      ASSERT_TRUE(held.HasValue()) << holder_engine.LastError();
-      Row row;
-      size_t rows = 0;
-      while (held.Value()->Next(&row, nullptr)) {
-        ++rows;
-      }
-      EXPECT_EQ(held.Value()->GetStatus(), Status::kSuccess);
-      EXPECT_EQ(rows, 2U);
-    }
-
-    SqlEngine nowait_engine(*database_);
-    nowait_engine.SetForUpdateWaitMode(SqlEngine::ForUpdateWaitMode::kNoWait);
-    TransactionContext other = database_->BeginContext();
-    StatusOr<Executor> prepared = nowait_engine.Prepare(other, sql);
-    ASSERT_TRUE(prepared.HasValue()) << nowait_engine.LastError();
-    Row row;
-    const bool got_row = prepared.Value()->Next(&row, nullptr);
-
-    EXPECT_FALSE(got_row);
-    EXPECT_NE(prepared.Value()->GetStatus(), Status::kSuccess);
-    EXPECT_EQ(other.txn_.LastIntentWaitFailure(),
-              Transaction::IntentWaitFailure::kConflict);
-    EXPECT_EQ(other.txn_.Abort(), Status::kSuccess);
-    EXPECT_EQ(holder.txn_.Abort(), Status::kSuccess);
+  EXPECT_EQ(rows, (std::vector<Row>{
+                      Row({Value("catalog"), Value(1), Value(2), Value(10.0)}),
+                      Row({Value("catalog"), Value(2), Value(1), Value(2.0)}),
+                  }));
+  EXPECT_EQ(offset_rows,
+            (std::vector<Row>{
+                Row({Value("catalog"), Value(3), Value(1), Value(1.0)}),
+            }));
+  if (spillover.HasValue()) {
+    spillover.Value().Drain();
+    EXPECT_FALSE(spillover.Value().GetStatus().ok());
   }
 }
 
 TEST_F(SqlEngineExtraTest,
-       QueryDataRewriteDiagnosesAmbiguousWindowAndStarAggFilterColumns) {
-  RunSql(engine_.get(), context_.get(), "CREATE TABLE qd_39815_a (x INT64)");
-  RunSql(engine_.get(), context_.get(), "CREATE TABLE qd_39815_b (x INT64)");
-
-  auto win = std::make_shared<WindowFunctionCallExpression>();
-  win->function = "ROW_NUMBER";
-  win->order_by.push_back(
-      WindowOrderTerm{.expression = ColumnValueExp(ColumnName("", "x"))});
-  QueryData win_qd;
-  win_qd.from_ = {"qd_39815_a", "qd_39815_b"};
-  win_qd.select_.emplace_back("rn", win);
-
-  auto count_star = std::make_shared<AggregateExpression>(
-      AggregationType::kCount, ColumnValueExp(ColumnName("", "*")));
-  count_star->SetWhereFilter(BinaryExpressionExp(
-      ColumnValueExp(ColumnName("", "x")), BinaryOperation::kEquals,
-      ConstantValueExp(Value(int64_t{1}))));
-  QueryData agg_qd;
-  agg_qd.from_ = {"qd_39815_a", "qd_39815_b"};
-  agg_qd.select_.emplace_back("c", count_star);
-
-  const Status win_st = win_qd.Rewrite(*context_);
-  const Status agg_st = agg_qd.Rewrite(*context_);
-
-  EXPECT_EQ(win_st, Status::kAmbiguousQuery);
-  EXPECT_EQ(agg_st, Status::kAmbiguousQuery);
-}
-
-TEST_F(SqlEngineExtraTest, AlterTableMissingTableRenameColumnIfExistsNoOp) {
-  const auto res = engine_->Execute(
-      *context_, "ALTER TABLE ghost_39820 RENAME COLUMN IF EXISTS a TO b");
-
-  ASSERT_TRUE(res.HasValue()) << engine_->LastError();
-}
-
-TEST_F(SqlEngineExtraTest, RecursiveCteRenamedAliasRejectsUngroupedColumn) {
-  const auto res = engine_->Execute(
-      *context_,
-      "WITH RECURSIVE r(k, m) AS ("
-      "  SELECT 1, 10 UNION ALL SELECT k + 1, m + 1 FROM r WHERE k < 3"
-      ") SELECT x.m, COUNT(*) FROM r AS x GROUP BY x.k");
-
-  EXPECT_FALSE(res.HasValue());
-}
-
-TEST_F(SqlEngineExtraTest, UpdateSetBogusQualifierNamesOriginalTarget) {
-  RunSql(engine_.get(), context_.get(), "CREATE TABLE u_39885 (a INT64)");
-  RunSql(engine_.get(), context_.get(), "INSERT INTO u_39885 VALUES (1)");
-
-  const auto res =
-      engine_->Execute(*context_, "UPDATE u_39885 SET bogus.a = 1");
-  const std::string err = std::string(res.GetStatus().GetMessage());
-
-  EXPECT_FALSE(res.HasValue());
-  EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kInvalidArgument);
-  EXPECT_NE(err.find("bogus.a"), std::string::npos) << err;
-  EXPECT_EQ(err.find("u_39885.a"), std::string::npos) << err;
-}
-
-TEST_F(SqlEngineExtraTest, DisableGroupedPipelineHonoredUnderCascadesRoute) {
-  RunSql(engine_.get(), context_.get(), "CREATE TABLE gp_40032_a (k INT64)");
-  RunSql(engine_.get(), context_.get(), "CREATE TABLE gp_40032_b (k INT64)");
-  RunSql(engine_.get(), context_.get(), "INSERT INTO gp_40032_a VALUES (1)");
-  RunSql(engine_.get(), context_.get(), "INSERT INTO gp_40032_b VALUES (1)");
-
-  const char* prev_route =
-      ::tinylamb::platform::GetEnv("TINYLAMB_GROUPED_ROUTE");
-  const std::string saved_route = prev_route != nullptr ? prev_route : "";
-  const char* prev_disable =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_GROUPED_PIPELINE");
-  const std::string saved_disable = prev_disable != nullptr ? prev_disable : "";
-  ::tinylamb::platform::SetEnv("TINYLAMB_GROUPED_ROUTE", "cascades");
-  ::tinylamb::platform::SetEnv("TINYLAMB_DISABLE_GROUPED_PIPELINE", "1");
-
-  auto explain =
-      engine_->Execute(*context_,
-                       "EXPLAIN SELECT a.k, COUNT(*) FROM gp_40032_a a "
-                       "JOIN gp_40032_b b ON a.k = b.k GROUP BY a.k");
-
-  if (prev_route != nullptr) {
-    ::tinylamb::platform::SetEnv("TINYLAMB_GROUPED_ROUTE", saved_route.c_str());
-  } else {
-    ::tinylamb::platform::UnsetEnv("TINYLAMB_GROUPED_ROUTE");
-  }
-  if (prev_disable != nullptr) {
-    ::tinylamb::platform::SetEnv("TINYLAMB_DISABLE_GROUPED_PIPELINE",
-                                 saved_disable.c_str());
-  } else {
-    ::tinylamb::platform::UnsetEnv("TINYLAMB_DISABLE_GROUPED_PIPELINE");
-  }
-
-  ASSERT_TRUE(explain.HasValue()) << engine_->LastError();
-  std::string plan_text;
-  for (const Row& row : explain.Value().Collect()) {
-    if (row.Size() > 0 && row[0].type == ValueType::kVarChar) {
-      plan_text += row[0].AsString();
-      plan_text += '\n';
+       TempTableCrossThreadAbortRestoresZeroAndExplicitScopeWithoutHookLeak) {
+  struct ScopeGuard {
+    uint64_t prev_scope{TempTableSessionScope()};
+    ScopeGuard() = default;
+    ScopeGuard(const ScopeGuard&) = delete;
+    ScopeGuard& operator=(const ScopeGuard&) = delete;
+    ScopeGuard(ScopeGuard&&) = delete;
+    ScopeGuard& operator=(ScopeGuard&&) = delete;
+    ~ScopeGuard() {
+      ClearSessionTempTables();
+      SetTempTableSessionScope(prev_scope);
+      ClearSessionTempTables();
     }
+  } scope_guard;
+
+  ASSERT_SUCCESS(context_->PreCommit());
+  const size_t hooks_before = ActiveTempTableUndoHookCountForTest();
+
+  {
+    auto txn = database_->BeginContext();
+    RunSql(engine_.get(), &txn, "CREATE TEMP TABLE keep_zero(a INT64)");
+    RunSql(engine_.get(), &txn, "INSERT INTO keep_zero VALUES (11)");
+    ASSERT_SUCCESS(txn.PreCommit());
   }
-  EXPECT_EQ(plan_text.find("Stage 1 (GroupAgg):"), std::string::npos)
-      << plan_text;
+  EXPECT_EQ(ActiveTempTableUndoHookCountForTest(), hooks_before);
+
+  {
+    auto txn = database_->BeginContext();
+    RunSql(engine_.get(), &txn, "DROP TABLE keep_zero");
+    RunSql(engine_.get(), &txn, "CREATE TEMP TABLE transient_zero(b INT64)");
+    std::thread worker([moved = std::move(txn)]() mutable {
+      EXPECT_EQ(TempTableSessionScope(), 0U);
+      ASSERT_SUCCESS(moved.Abort());
+    });
+    worker.join();
+  }
+  EXPECT_EQ(ActiveTempTableUndoHookCountForTest(), hooks_before);
+
+  {
+    auto txn = database_->BeginContext();
+    EXPECT_EQ(RunSql(engine_.get(), &txn, "SELECT a FROM keep_zero"),
+              (std::vector<Row>{Row({Value(int64_t{11})})}));
+    EXPECT_FALSE(
+        engine_->Execute(txn, "SELECT * FROM transient_zero").HasValue());
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+
+  for (int i = 0; i < 20; ++i) {
+    auto txn = database_->BeginContext();
+    const std::string tname = "tmp_cycle_" + std::to_string(i);
+    RunSql(engine_.get(), &txn, "CREATE TEMP TABLE " + tname + "(v INT64)");
+    const bool do_commit = (i % 2 == 0);
+    std::thread worker([moved = std::move(txn), do_commit]() mutable {
+      if (do_commit) {
+        ASSERT_SUCCESS(moved.PreCommit());
+      } else {
+        ASSERT_SUCCESS(moved.Abort());
+      }
+    });
+    worker.join();
+    EXPECT_EQ(ActiveTempTableUndoHookCountForTest(), hooks_before);
+    auto verify_txn = database_->BeginReadOnlyContext();
+    if (do_commit) {
+      EXPECT_TRUE(
+          engine_->Execute(verify_txn, "SELECT * FROM " + tname).HasValue());
+    } else {
+      EXPECT_FALSE(
+          engine_->Execute(verify_txn, "SELECT * FROM " + tname).HasValue());
+    }
+    ASSERT_SUCCESS(verify_txn.PreCommit());
+  }
+  EXPECT_EQ(ActiveTempTableUndoHookCountForTest(), hooks_before);
+
+  constexpr uint64_t kExplicitScope = 42001;
+  SetTempTableSessionScope(kExplicitScope);
+  {
+    auto txn = database_->BeginContext();
+    RunSql(engine_.get(), &txn, "CREATE TEMP TABLE keep_sess(a INT64)");
+    RunSql(engine_.get(), &txn, "INSERT INTO keep_sess VALUES (22)");
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+  EXPECT_EQ(ActiveTempTableUndoHookCountForTest(), hooks_before);
+
+  {
+    auto txn = database_->BeginContext();
+    RunSql(engine_.get(), &txn, "ALTER TABLE keep_sess RENAME TO moved_sess");
+    RunSql(engine_.get(), &txn, "CREATE TEMP TABLE new_sess(b INT64)");
+    std::thread worker([moved = std::move(txn)]() mutable {
+      EXPECT_EQ(TempTableSessionScope(), 0U);
+      EXPECT_FALSE(HasAnySessionTempTables());
+      ASSERT_SUCCESS(moved.Abort());
+    });
+    worker.join();
+  }
+  EXPECT_EQ(ActiveTempTableUndoHookCountForTest(), hooks_before);
+
+  {
+    auto txn = database_->BeginContext();
+    EXPECT_EQ(RunSql(engine_.get(), &txn, "SELECT a FROM keep_sess"),
+              (std::vector<Row>{Row({Value(int64_t{22})})}));
+    EXPECT_FALSE(engine_->Execute(txn, "SELECT * FROM moved_sess").HasValue());
+    EXPECT_FALSE(engine_->Execute(txn, "SELECT * FROM new_sess").HasValue());
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+}
+
+TEST_F(SqlEngineExtraTest, ConcurrentSessionTempTableResolutionAndSnapshot) {
+  struct ScopeGuard {
+    uint64_t prev_scope{TempTableSessionScope()};
+    ScopeGuard() = default;
+    ScopeGuard(const ScopeGuard&) = delete;
+    ScopeGuard& operator=(const ScopeGuard&) = delete;
+    ScopeGuard(ScopeGuard&&) = delete;
+    ScopeGuard& operator=(ScopeGuard&&) = delete;
+    ~ScopeGuard() {
+      ClearSessionTempTables();
+      SetTempTableSessionScope(prev_scope);
+      ClearSessionTempTables();
+    }
+  } scope_guard;
+
+  ASSERT_SUCCESS(context_->PreCommit());
+  {
+    auto txn = database_->BeginContext();
+    RunSql(engine_.get(), &txn, "CREATE TEMP TABLE zero_vis(id INT64)");
+    RunSql(engine_.get(), &txn, "INSERT INTO zero_vis VALUES (77)");
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+
+  {
+    TransactionContext ro_ctx = database_->BeginReadOnlyContext();
+    std::atomic<bool> worker_ok{false};
+    std::thread worker([&]() {
+      EXPECT_EQ(TempTableSessionScope(), 0U);
+      const StatusOr<bool> exists = ro_ctx.TableExists("zero_vis");
+      const StatusOr<std::shared_ptr<Table>> tbl = ro_ctx.GetTable("zero_vis");
+      const StatusOr<std::shared_ptr<TableStatistics>> stats =
+          ro_ctx.GetStats("zero_vis");
+      const auto rows =
+          RunSql(engine_.get(), &ro_ctx, "SELECT id FROM zero_vis");
+      worker_ok.store(exists.HasValue() && exists.Value() && tbl.HasValue() &&
+                      stats.HasValue() &&
+                      rows == (std::vector<Row>{Row({Value(int64_t{77})})}));
+    });
+    worker.join();
+    EXPECT_TRUE(worker_ok.load());
+    ASSERT_SUCCESS(ro_ctx.PreCommit());
+  }
+
+  constexpr uint64_t kSessionScope = 42002;
+  const uint64_t db_id = database_->CatalogInstanceId();
+  SetTempTableSessionScope(kSessionScope);
+  const std::string stable_phys =
+      MakeTempTablePhysicalName(kSessionScope, "stable_t");
+  SetSessionTempTable(kSessionScope, db_id, "stable_t", stable_phys);
+
+  std::atomic<bool> stop{false};
+  std::atomic<bool> failed{false};
+  std::vector<std::thread> readers;
+  readers.reserve(4);
+  for (int t = 0; t < 4; ++t) {
+    readers.emplace_back([&]() {
+      SetTempTableSessionScope(kSessionScope);
+      while (!stop.load(std::memory_order_acquire)) {
+        const TempTableRegistryMap snap = SnapshotSessionTempTables(db_id);
+        const auto it = snap.find("stable_t");
+        if (it == snap.end() || it->second != stable_phys) {
+          failed.store(true, std::memory_order_release);
+        }
+        const auto resolved = ResolveSessionTempTable(db_id, "stable_t");
+        if (!resolved.has_value() || *resolved != stable_phys) {
+          failed.store(true, std::memory_order_release);
+        }
+        const auto ephemeral =
+            ResolveSessionTempTable(kSessionScope, db_id, "ephemeral_t");
+        if (ephemeral.has_value() && !IsTempTablePhysicalName(*ephemeral)) {
+          failed.store(true, std::memory_order_release);
+        }
+      }
+      SetTempTableSessionScope(0);
+    });
+  }
+
+  for (int i = 0; i < 400; ++i) {
+    const std::string phys =
+        MakeTempTablePhysicalName(kSessionScope, "ephemeral_t");
+    SetSessionTempTable(kSessionScope, db_id, "ephemeral_t", phys);
+    EXPECT_TRUE(EraseSessionTempTable(kSessionScope, db_id, "ephemeral_t"));
+  }
+  stop.store(true, std::memory_order_release);
+  for (auto& reader : readers) {
+    reader.join();
+  }
+  EXPECT_FALSE(failed.load());
+  EXPECT_TRUE(EraseSessionTempTable(kSessionScope, db_id, "stable_t"));
+}
+
+TEST_F(SqlEngineExtraTest,
+       TemplateCacheChargesColumnarBudgetAndReclaimsWithZeroDrift) {
+  auto& budget = ProcessMemoryBudget::Global();
+  const size_t saved_columnar_limit = budget.ColumnarPoolLimit();
+  struct Cleanup {
+    ProcessMemoryBudget& budget;
+    size_t saved_limit;
+    ~Cleanup() {
+      SqlEngine::ClearTemplateCacheForTest();
+      PreparedPlanCache::Instance().Clear();
+      budget.SetColumnarPoolLimitForTest(saved_limit);
+    }
+  } cleanup{budget, saved_columnar_limit};
+
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  SqlEngine::ClearTemplateCacheForTest();
+  PreparedPlanCache::Instance().Clear();
+  GoogleSqlFrontend::ClearParseCacheForTest();
+  const size_t baseline_columnar = budget.ColumnarUsed();
+
+  for (int i = 0; i < 6; ++i) {
+    const std::string sql =
+        "SELECT k AS col_" + std::to_string(i) + " FROM t WHERE k > 0";
+    EXPECT_EQ(RunSql(engine_.get(), context_.get(), sql).size(), 3U);
+  }
+  const size_t cached_before_reclaim = SqlEngine::TemplateCacheBytesForTest();
+  const size_t columnar_after_fill = budget.ColumnarUsed();
+  EXPECT_GT(cached_before_reclaim, 0U);
+  EXPECT_GE(columnar_after_fill, baseline_columnar + cached_before_reclaim);
+
+  const size_t added_columnar = columnar_after_fill - baseline_columnar;
+  budget.SetColumnarPoolLimitForTest(columnar_after_fill + 64U);
+  const bool reclaimed_ok =
+      budget.TryReserveWithReclaim(MemoryPoolKind::kColumnar, added_columnar);
+  if (reclaimed_ok) {
+    budget.Release(MemoryPoolKind::kColumnar, added_columnar);
+  }
+  EXPECT_TRUE(reclaimed_ok);
+  EXPECT_LT(SqlEngine::TemplateCacheBytesForTest(), cached_before_reclaim);
+
+  SqlEngine::ClearTemplateCacheForTest();
+  EXPECT_EQ(SqlEngine::TemplateCacheBytesForTest(), 0U);
+  EXPECT_EQ(SqlEngine::TemplateCacheCountForTest(), 0U);
+
+  const size_t tight_baseline = budget.ColumnarUsed();
+  budget.SetColumnarPoolLimitForTest(tight_baseline + 16U);
+  EXPECT_EQ(RunSql(engine_.get(), context_.get(), "SELECT k AS tight_c FROM t")
+                .size(),
+            3U);
+  EXPECT_EQ(SqlEngine::TemplateCacheCountForTest(), 0U);
+  EXPECT_EQ(SqlEngine::TemplateCacheBytesForTest(), 0U);
+
+  budget.SetColumnarPoolLimitForTest(saved_columnar_limit);
+  EXPECT_EQ(RunSql(engine_.get(), context_.get(), "SELECT k AS shared_w FROM t")
+                .size(),
+            3U);
+  const size_t before_worker_used = budget.ColumnarUsed();
+  std::thread worker([&] {
+    TransactionContext worker_tx = database_->BeginContext();
+    SqlEngine worker_engine(*database_);
+    EXPECT_EQ(RunSql(&worker_engine, &worker_tx, "SELECT k AS shared_w FROM t")
+                  .size(),
+              3U);
+  });
+  worker.join();
+  EXPECT_EQ(budget.ColumnarUsed(), before_worker_used);
+}
+
+TEST_F(SqlEngineExtraTest,
+       DefaultSelectSkipsPipelineExplainWhileExplainStillCapturesIt) {
+  EXPECT_FALSE(engine_->CapturePipelineExplain());
+
+  const std::vector<Row> select_rows =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT k, s FROM t WHERE k >= 2 ORDER BY k");
+  EXPECT_EQ(select_rows.size(), 2U);
+  EXPECT_FALSE(engine_->CapturePipelineExplain());
+
+  const std::vector<Row> explain_rows =
+      RunSql(engine_.get(), context_.get(),
+             "EXPLAIN SELECT k, s FROM t WHERE k >= 2 ORDER BY k");
+  ASSERT_FALSE(explain_rows.empty());
+  EXPECT_FALSE(explain_rows.front()[0].AsString().empty());
+  EXPECT_FALSE(engine_->CapturePipelineExplain());
+}
+
+TEST_F(SqlEngineExtraTest,
+       PrepareAndExecuteParameterizedHandlesRepeatNegativesAndNullProbes) {
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  {
+    auto first = engine_->ExecuteParameterized(
+        *context_, "SELECT k, s FROM t WHERE k >= $1 AND s = $2 ORDER BY k",
+        {Value(int64_t{-5}), Value("a")});
+    ASSERT_TRUE(first.HasValue())
+        << first.GetStatus() << " " << engine_->LastError();
+    const auto first_rows = first.Value().Collect();
+    ASSERT_EQ(first_rows.size(), 2U);
+    EXPECT_EQ(first_rows[0][0].value.int_value, 1);
+    EXPECT_EQ(first_rows[1][0].value.int_value, 3);
+  }
+
+  const uint64_t cache_replays_before = PlanCacheStats().replays.load();
+  auto second = engine_->ExecuteParameterized(
+      *context_, "SELECT k, s FROM t WHERE k >= $1 AND s = $2 ORDER BY k",
+      {Value(int64_t{2}), Value("a")});
+  ASSERT_TRUE(second.HasValue())
+      << second.GetStatus() << " " << engine_->LastError();
+  const auto second_rows = second.Value().Collect();
+  ASSERT_EQ(second_rows.size(), 1U);
+  EXPECT_EQ(second_rows[0][0].value.int_value, 3);
+  EXPECT_GT(PlanCacheStats().replays.load(), cache_replays_before);
+
+  const auto null_probe = engine_->PrepareParameterized(
+      *context_, "SELECT k, s FROM t WHERE k = $1", {Value()});
+  ASSERT_TRUE(null_probe.HasValue())
+      << null_probe.GetStatus() << " " << engine_->LastError();
+  EXPECT_EQ(engine_->ResultColumnNames(), (std::vector<std::string>{"k", "s"}));
+
+  auto dml = engine_->ExecuteParameterized(
+      *context_, "INSERT INTO t (k, s, f) VALUES ($1, $2, $3)",
+      {Value(int64_t{9}), Value("z'w"), Value(-4.5)});
+  ASSERT_TRUE(dml.HasValue()) << dml.GetStatus() << " " << engine_->LastError();
+  EXPECT_EQ(dml.Value().Drain(), 1U);
+  ASSERT_SUCCESS(dml.Value().GetStatus());
+  const auto inserted_rows =
+      RunSql(engine_.get(), context_.get(), "SELECT s, f FROM t WHERE k = 9");
+  ASSERT_EQ(inserted_rows.size(), 1U);
+  EXPECT_EQ(inserted_rows.front()[0].AsStringView(), "z'w");
+}
+
+TEST_F(SqlEngineExtraTest,
+       DefaultGroupedRouteUsesCascadesAndDecorrelatesMultiRelationSubquery) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE t2(k INT64, tag STRING(MAX))");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO t2 (k, tag) VALUES (1, 'x'), (2, 'y'), (3, 'x')");
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE sub_k(k INT64)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO sub_k VALUES (1), (3)");
+
+  const std::vector<Row> explain = RunSql(engine_.get(), context_.get(),
+                                          "EXPLAIN SELECT t.s, COUNT(*) AS cnt "
+                                          "FROM t JOIN t2 ON t.k = t2.k "
+                                          "WHERE t.k IN (SELECT k FROM sub_k) "
+                                          "GROUP BY t.s ORDER BY t.s");
+  ASSERT_FALSE(explain.empty());
+  std::string plan;
+  for (const Row& row : explain) {
+    if (!plan.empty()) {
+      plan.push_back('\n');
+    }
+    plan.append(row[0].AsStringView());
+  }
+  EXPECT_EQ(plan.find("(heuristic estimate; selected route)"),
+            std::string::npos)
+      << plan;
+
+  const std::vector<Row> rows = RunSql(engine_.get(), context_.get(),
+                                       "SELECT t.s, COUNT(*) AS cnt "
+                                       "FROM t JOIN t2 ON t.k = t2.k "
+                                       "WHERE t.k IN (SELECT k FROM sub_k) "
+                                       "GROUP BY t.s ORDER BY t.s");
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0].AsStringView(), "a");
+  EXPECT_EQ(rows[0][1].value.int_value, 2);
 }
 
 }  // namespace tinylamb

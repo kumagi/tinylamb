@@ -37,9 +37,9 @@
 #include <thread>
 #include <vector>
 
-#include "common/byte_stream.hpp"
+#include "common/byte_stream_fuzzer_util.hpp"
 #include "common/platform/socket.hpp"
-#include "query/fuzz_scoped_db.hpp"
+#include "query/scoped_db_fuzzer_util.hpp"
 #include "server/postgres_protocol.hpp"
 #include "server/postgres_server.hpp"
 

@@ -3,19 +3,22 @@
 #ifndef TINYLAMB_POSTGRES_PROTOCOL_HPP
 #define TINYLAMB_POSTGRES_PROTOCOL_HPP
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
 
 #include "common/status_or.hpp"
-#include "executor/data_chunk.hpp"
+#include "common/value_type.hpp"
+#include "expression/data_chunk.hpp"
 #include "type/row.hpp"
-#include "type/value_type.hpp"
+#include "type/value.hpp"
 
 namespace tinylamb::pgwire {
 
@@ -89,13 +92,17 @@ StatusOr<BindMessage> ParseBindMessage(std::string_view payload);
 StatusOr<DescribeMessage> ParseDescribeMessage(std::string_view payload);
 StatusOr<ExecuteMessage> ParseExecuteMessage(std::string_view payload);
 StatusOr<CloseMessage> ParseCloseMessage(std::string_view payload);
-// Cap on the expanded SQL string produced by BindSqlParameters, preventing
-// multiplicative amplification when a single Bind parameter is referenced many
-// times (e.g. `SELECT $1,$1,...` with a large parameter). Passing
-// max_output_bytes = 0 disables the cap (unlimited).
+// Cap on the expanded SQL size validated by
+// DecodeAndValidateBoundSqlParameters, preventing multiplicative amplification
+// when a single Bind parameter is referenced many times (e.g. `SELECT
+// $1,$1,...` with a large parameter). Passing max_output_bytes = 0 disables the
+// cap (unlimited).
 inline constexpr size_t kMaxBoundSqlBytes = size_t{32} * 1024 * 1024;
 
-StatusOr<std::string> BindSqlParameters(
+// Decodes Bind parameters into `Value` slots while verifying unquoted `$N`
+// parameter bounds and enforcing `max_output_bytes` against expansion
+// amplification without constructing a rewritten SQL string.
+StatusOr<std::vector<Value>> DecodeAndValidateBoundSqlParameters(
     std::string_view sql, const std::vector<uint32_t>& param_types,
     const std::vector<uint16_t>& param_formats,
     const std::vector<std::optional<std::string>>& params,
@@ -131,6 +138,60 @@ void DiscardQueuedReply(std::string& output, size_t sent_prefix,
                         size_t earlier_pending_bytes);
 std::string AuthenticationOk();
 std::string AuthenticationCleartextPassword();
+std::string AuthenticationSASL(const std::vector<std::string>& mechanisms);
+std::string AuthenticationSASLContinue(std::string_view data);
+std::string AuthenticationSASLFinal(std::string_view data);
+
+// Pure-C++ RFC 6234 / 2104 / 8018 / 4648 / 7677 cryptographic and SCRAM-SHA-256
+// primitives (unconditional, zero external dependency).
+[[nodiscard]] std::array<uint8_t, 32> Sha256(std::string_view data) noexcept;
+[[nodiscard]] std::array<uint8_t, 32> HmacSha256(
+    std::string_view key, std::string_view data) noexcept;
+[[nodiscard]] std::array<uint8_t, 32> Pbkdf2HmacSha256(
+    std::string_view password, std::span<const uint8_t> salt,
+    uint32_t iterations) noexcept;
+[[nodiscard]] std::string Base64Encode(std::span<const uint8_t> data);
+[[nodiscard]] std::optional<std::vector<uint8_t>> Base64Decode(
+    std::string_view encoded);
+[[nodiscard]] bool ConstantTimeBytesEqual(std::string_view a,
+                                          std::string_view b) noexcept;
+
+class ScramSha256Session {
+ public:
+  // Processes a PostgreSQL SASLInitialResponse ('p') payload (`mechanism\0` +
+  // int32 length + client-first-message). Returns the server-first-message to
+  // wrap in AuthenticationSASLContinue, or an error Status (kInvalidArgument
+  // for malformed SASL frames -> 08P01, kNotImplemented for unsupported
+  // mechanism -> 28P01).
+  StatusOr<std::string> HandleClientFirst(std::string_view sasl_initial_payload,
+                                          std::string_view server_nonce_b64,
+                                          std::span<const uint8_t> salt,
+                                          uint32_t iterations = 4096);
+
+  enum class VerifyStatus {
+    kOk,
+    kProtocolError,
+    kAuthFailed,
+  };
+  struct VerifyResult {
+    VerifyStatus status{VerifyStatus::kProtocolError};
+    std::string payload;  // server-final-message ("v=...") on kOk, else error.
+  };
+
+  // Processes a PostgreSQL SASLResponse ('p') client-final-message payload and
+  // verifies it against `expected_password`.
+  VerifyResult VerifyClientFinal(std::string_view client_final_message,
+                                 std::string_view expected_password);
+
+ private:
+  std::string gs2_header_;
+  std::string client_first_bare_;
+  std::string server_first_message_;
+  std::string combined_nonce_;
+  std::vector<uint8_t> salt_;
+  uint32_t iterations_{4096};
+  bool initialized_{false};
+};
 std::string ParameterStatus(std::string_view name, std::string_view value);
 // Appends one ParameterStatus frame directly into `output` (no temporary
 // string), so a batch of frames can be built in a single buffer.

@@ -29,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/value_type.hpp"
 #include "expression/expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/window_function_expression.hpp"
@@ -39,7 +40,6 @@
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {

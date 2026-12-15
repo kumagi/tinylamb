@@ -1,24 +1,10 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #ifndef TINYLAMB_TABLE_HPP
 #define TINYLAMB_TABLE_HPP
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -26,6 +12,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -70,22 +57,6 @@ struct TablePageDirectory {
   uint64_t layout_generation{0};
   page_id_t first_pid{0};
   std::vector<page_id_t> page_ids;
-  using IntBoundsVec = std::vector<std::pair<int64_t, int64_t>>;
-  mutable std::mutex zone_mu;
-  mutable std::unordered_map<slot_t, std::shared_ptr<const IntBoundsVec>>
-      col_int_bounds;
-
-  [[nodiscard]] std::shared_ptr<const IntBoundsVec> GetColIntBounds(
-      slot_t col) const {
-    std::scoped_lock lk(zone_mu);
-    auto it = col_int_bounds.find(col);
-    return it == col_int_bounds.end() ? nullptr : it->second;
-  }
-  void SetColIntBounds(slot_t col,
-                       std::shared_ptr<const IntBoundsVec> bounds) const {
-    std::scoped_lock lk(zone_mu);
-    col_int_bounds[col] = std::move(bounds);
-  }
 };
 
 struct VectorIndexEntry {
@@ -107,10 +78,7 @@ struct VectorIndexEntry {
 class Table {
  public:
   using ScanMorsel = std::vector<page_id_t>;
-  // IndexValueType moved to index/index_schema.hpp.  The
-  // using-declaration is a compatibility bridge for TUs that still spell
-  // Table::IndexValueType (table.cpp, executor/skip_scan_distinct.cpp); it adds
-  // no second definition and the disk encoding is unchanged.
+  // Compatibility alias for IndexValueType in index/index_schema.hpp.
   using IndexValueType = tinylamb::IndexValueType;
 
   Table() : incarnation_state_(std::make_shared<TableIncarnation>()) {}
@@ -127,14 +95,7 @@ class Table {
   ~Table() = default;
 
   Status CreateIndex(Transaction& txn, const IndexSchema& idx);
-  // CREATE SEARCH INDEX: a bigram posting index over one STRING column
-  // (table/search_index.hpp). Kept apart from indexes_ so no ordinary access
-  // path (equality/range/index-only scans, unique checks) ever sees it.
   Status CreateSearchIndex(Transaction& txn, const IndexSchema& idx);
-  // CREATE VECTOR INDEX: an HNSW cosine-distance index over one VECTOR(n)
-  // column (index/hnsw_index.hpp). Metadata persists in catalog; the in-memory
-  // graph generation is shared via TableIncarnation and rebuilt lazily after
-  // reopen.
   Status CreateVectorIndex(Transaction& txn, const IndexSchema& idx,
                            const HnswParams& params = {});
   [[nodiscard]] StatusOr<std::vector<std::pair<Row, double>>> VectorSearch(
@@ -142,26 +103,41 @@ class Table {
       std::string_view query_payload, size_t k, size_t ef_search = 0,
       const std::function<bool(const Row&)>& predicate = nullptr,
       HnswSearchStats* stats = nullptr) const;
+  // Persistence helpers for `.hnsw.<first_pid>.<hex_name>` sidecar files
+  // keyed to WAL LSN & table incarnation layout generation.
+  static void RegisterPersistedHnswAnchor(
+      const std::shared_ptr<TableIncarnation>& inc, std::string db_prefix,
+      uint64_t expected_wal_lsn, uint64_t initial_gen);
+  static void ClearPersistedHnswAnchor(const TableIncarnation* inc);
+  static std::string HnswSidecarPath(std::string_view db_prefix,
+                                     page_id_t first_pid,
+                                     std::string_view index_name);
+  static Status WriteHnswSidecar(const std::string& path,
+                                 const HnswIndex& graph, uint16_t dim,
+                                 const HnswParams& params, uint64_t wal_lsn);
+  static StatusOr<std::shared_ptr<HnswIndex>> TryReadHnswSidecar(
+      const std::string& path, uint16_t expected_dim,
+      const HnswParams& expected_params, uint64_t expected_wal_lsn);
+  static void RemoveTableHnswSidecars(std::string_view db_prefix,
+                                      page_id_t first_pid);
   [[nodiscard]] StatusOr<bool> TrySplitVectorRangeScan(
       Transaction& txn, slot_t col_idx, std::span<const float> query,
       double threshold, bool strict_less, std::vector<Row>* matched_rows,
       SplitVectorScanStats* stats = nullptr) const;
   static SplitVectorScanStats LastSplitVectorScanStats();
   static void ResetLastSplitVectorScanStats();
+  // Switch for IDX-02 SQL composite non-unique / UNIQUE-NULL index writes
+  // (`memcomparable_key || 0xFE || BE64(page_id) || BE16(slot)`). Defaults to
+  // true; tests may disable it to exercise legacy list-blob compatibility.
+  static bool CompositeNonUniqueIndexWritesEnabled();
+  static void SetCompositeNonUniqueIndexWritesForTest(bool enabled);
 
   StatusOr<RowPosition> Insert(Transaction& txn, const Row& row);
 
   StatusOr<RowPosition> Update(Transaction& txn, const RowPosition& pos,
                                const Row& row);
 
-  // P652/689: variant accepting a before-image the caller already read, so
-  // the executor's UPDATE apply phase does not pay a second per-row decode
-  // roundtrip.  An empty `original_row` (zero columns; a real slot never
-  // deserializes to zero columns, `Table::Read` errors instead) means "the
-  // caller does not have one" and falls back to the regular before-image
-  // read.  Freshness contract equals the internal read's: it is advisory
-  // for index maintenance / failure restore, and the write-intent
-  // reservation still enforces first-updater-wins.
+  // Variant accepting a pre-read before-image (`original_row` empty => read).
   StatusOr<RowPosition> Update(Transaction& txn, const RowPosition& pos,
                                const Row& row, Row original_row);
 
@@ -169,11 +145,8 @@ class Table {
 
   StatusOr<Row> Read(Transaction& txn, RowPosition pos) const;
 
-  // Probes unique index `idx` at the latest committed head (bypassing `txn`'s
-  // snapshot) for a live row whose key matches `probe_row`. When a foreign
-  // transaction holds a write intent on a candidate row, releases the index
-  // read guard, waits for that intent to resolve, and re-probes. Returns the
-  // conflicting row's position, or std::nullopt if no live row owns the key.
+  // Probes unique index `idx` at latest committed head, waiting if needed on
+  // foreign write intents.
   [[nodiscard]] StatusOr<std::optional<RowPosition>> FindLatestUniqueConflict(
       Transaction& txn, const Index& idx, const Row& probe_row) const;
 
@@ -186,42 +159,33 @@ class Table {
 
   Iterator BeginFullScan(Transaction& txn,
                          const TableScanOptions& options = {}) const;
-  // Backward-compatible overloads forwarding to TableScanOptions.
   Iterator BeginFullScan(
       Transaction& txn,
       const std::vector<IntegerPeekCompare>* peek_compares) const {
-    TableScanOptions options;
-    options.peek_compares = peek_compares;
-    return BeginFullScan(txn, options);
+    return BeginFullScan(txn, {.peek_compares = peek_compares});
   }
   Iterator BeginFullScan(
       Transaction& txn, const std::vector<slot_t>& projection,
       const std::vector<IntegerPeekCompare>* peek_compares = nullptr) const {
-    TableScanOptions options;
-    options.projection = projection;
-    options.peek_compares = peek_compares;
-    return BeginFullScan(txn, options);
+    return BeginFullScan(
+        txn, {.projection = projection, .peek_compares = peek_compares});
   }
   Iterator BeginFullScan(
       Transaction& txn, const std::vector<slot_t>& projection,
       const std::unordered_set<int64_t>* key_filter, slot_t key_column,
       const std::vector<IntegerPeekCompare>* peek_compares = nullptr) const {
-    TableScanOptions options;
-    options.projection = projection;
-    options.key_filter = key_filter;
-    options.key_column = key_column;
-    options.peek_compares = peek_compares;
-    return BeginFullScan(txn, options);
+    return BeginFullScan(txn, {.projection = projection,
+                               .key_filter = key_filter,
+                               .key_column = key_column,
+                               .peek_compares = peek_compares});
   }
   Iterator BeginFullScan(
       Transaction& txn, const std::unordered_set<int64_t>* key_filter,
       slot_t key_column,
       const std::vector<IntegerPeekCompare>* peek_compares = nullptr) const {
-    TableScanOptions options;
-    options.key_filter = key_filter;
-    options.key_column = key_column;
-    options.peek_compares = peek_compares;
-    return BeginFullScan(txn, options);
+    return BeginFullScan(txn, {.key_filter = key_filter,
+                               .key_column = key_column,
+                               .peek_compares = peek_compares});
   }
   Iterator BeginMorselScan(
       Transaction& txn, const ScanMorsel& pages,
@@ -243,20 +207,6 @@ class Table {
   [[nodiscard]] std::vector<ScanMorsel> BuildScanMorsels(
       Transaction& txn, size_t pages_per_morsel = 8,
       Status* status_out = nullptr) const;
-  struct IntegerKeyCounts {
-    std::vector<uint64_t> counts;
-    uint64_t rows{0};
-  };
-  // Exact bounded integer-domain counts over unfiltered row pages. Returns
-  // null when MVCC/page freshness cannot be proved; callers then scan normally.
-  [[nodiscard]] std::shared_ptr<const IntegerKeyCounts> TryReadIntegerKeyCounts(
-      Transaction& txn, const std::vector<ScanMorsel>& morsels, slot_t column,
-      int64_t minimum, size_t span) const;
-  // Revalidate an existing histogram using its saved complete page chain;
-  // never builds a new one and never skips the page/MVCC freshness checks.
-  [[nodiscard]] std::shared_ptr<const IntegerKeyCounts>
-  FindCachedIntegerKeyCounts(Transaction& txn, slot_t column, int64_t minimum,
-                             size_t span) const;
   Iterator BeginIndexScan(Transaction& txn, const Index& index,
                           const Value& begin = Value(),
                           const Value& end = Value(),
@@ -269,12 +219,7 @@ class Table {
   [[nodiscard]] std::unordered_map<slot_t, size_t> AvailableKeyIndex() const;
 
   [[nodiscard]] const Schema& GetSchema() const { return schema_; }
-  // P1311: the `Set*`/`Reject*` mutators are non-const -- they reconfigure
-  // the shared incarnation state (every Table view of the same incarnation
-  // observes the change), so the cv-qualifier must not claim otherwise.
-  // Logically const cache warmers (lazy LSTable/TLCS builds on a
-  // `const Table&`) use the `Refill*`/`Note*` variants, which name the
-  // shared-state write instead of hiding it behind `const`.
+  // Set*/Reject* mutate explicit handle config; Refill*/Note* populate caches.
   [[nodiscard]] std::shared_ptr<const LSTableStore> GetLSTableStore() const;
   void SetLSTableStore(std::shared_ptr<const LSTableStore> store);
   void RefillLSTableStore(std::shared_ptr<const LSTableStore> store) const;
@@ -386,9 +331,6 @@ class Table {
                                            std::string* out) const;
 
  private:
-  [[nodiscard]] std::shared_ptr<const IntegerKeyCounts> ReadIntegerKeyCounts(
-      Transaction& txn, const std::vector<ScanMorsel>& morsels, slot_t column,
-      int64_t minimum, size_t span, bool cached_pages_only) const;
   [[nodiscard]] Status CheckRowConstraints(const Row& row) const;
   // Update() minus search-index maintenance, which Update() applies to the
   // row's final position afterwards.
@@ -399,37 +341,38 @@ class Table {
   Status LinkReservedTableTail(Transaction& txn, page_id_t predecessor_pid,
                                PageRef& successor,
                                bool best_effort = false) const;
+  [[nodiscard]] Status CheckIndexNameAvailable(std::string_view name) const;
+  [[nodiscard]] Status ValidateSingleColIndex(const IndexSchema& idx,
+                                              ValueType req_type,
+                                              bool require_vector,
+                                              std::string_view label,
+                                              std::string_view type_err) const;
+  [[nodiscard]] Status AcquireReadableRowPage(
+      Transaction& txn, RowPosition pos, std::optional<TableLease>* lease_out,
+      std::optional<PageRef>* page_out, std::optional<Row>* stub_row_out) const;
   [[nodiscard]] StatusOr<Row> ReadLatest(Transaction& txn,
                                          RowPosition pos) const;
   [[nodiscard]] StatusOr<Row> ReadFromStub(Transaction& txn,
                                            RowPosition pos) const;
-  // |hint_leaf| threads a legacy cursor parameter through consecutive index
-  // operations (e.g. the delete+insert pair of one UPDATE). LsmIndex records
-  // the index root on Read/Insert/Update and ignores it on Delete; single-value
-  // deletes preserve the incoming hint rather than resetting it to 0. nullptr
-  // disables hint threading.
   Status IndexInsert(Transaction& txn, const Index& idx, const Row& new_row,
-                     const RowPosition& pos,
-                     page_id_t* hint_leaf = nullptr) const;
+                     const RowPosition& pos) const;
   // Gate-held RMW bodies; see the escalation loops in IndexInsert/IndexDelete
   // (table.cpp). Callers must hold the index write gate for idx.Root().
   Status IndexInsertGuarded(Transaction& txn, const Index& idx,
                             const Row& new_row, const RowPosition& pos,
-                            page_id_t* hint_leaf,
                             RowPosition* wait_pos = nullptr) const;
   Status IndexDelete(Transaction& txn, const Index& idx,
                      const RowPosition& pos) const;
   static Status IndexDelete(Transaction& txn, const Index& idx,
-                            const RowPosition& pos, const Row& original_row,
-                            page_id_t* hint_leaf = nullptr);
+                            const RowPosition& pos, const Row& original_row);
   static Status IndexDeleteGuarded(Transaction& txn, const Index& idx,
                                    const RowPosition& pos,
-                                   const Row& original_row,
-                                   page_id_t* hint_leaf);
+                                   const Row& original_row);
 
   friend class Database;
   friend class FullScanIterator;
   friend class IndexScanIterator;
+  friend struct TableInternal;
   friend struct TableTestPeer;
 
   void SetIncarnationState(std::shared_ptr<TableIncarnation> state) {

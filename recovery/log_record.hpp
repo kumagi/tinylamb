@@ -1,18 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_LOG_RECORD_HPP
 #define TINYLAMB_LOG_RECORD_HPP
@@ -48,22 +34,15 @@ enum class LogType : uint8_t {
   kAbort,
   kBeginCheckpoint,
   kEndCheckpoint,
-  // One row's new, empty-valued LSM keys (search-index postings), all with
-  // the record's LSN. Equivalent to one kLsmPut per key with had_prev=false;
-  // every consumer expands it (LogRecord::ExpandLsmPutBatch).
+  // One row's empty-valued LSM keys (search postings) expanded via
+  // ExpandLsmPutBatch.
   kLsmPutBatch,
-  // Out-of-line BYTES/VARCHAR value chunk (key=16B value_id, pid=chunk_no,
-  // redo_data=chunk payload).
-  kValueChunk,
-  // Out-of-line BYTES/VARCHAR value seal (key=16B value_id, redo_data=20B
-  // packed {total_length:u64, chunk_size:u32, chunk_count:u32, crc32c:u32}).
-  kValueSeal,
+  kValueChunk,  // key=16B value_id, pid=chunk_no, redo_data=chunk payload
+  kValueSeal,   // key=16B value_id, redo_data=20B {len:u64, csz:u32, cnt:u32,
+                // crc:u32}
 };
 
-// T2115: symbolic name for dumps / DEBUG logs.  A raw uint8 left every
-// `type:13` in a WAL trace dependent on the enum ordering above; an
-// out-of-range value (corrupt record) renders "kInvalid" instead of
-// silently aliasing some name (the numeric type value is not included).
+// Corrupt values render "kInvalid" (never the numeric value).
 [[nodiscard]] const char* LogTypeName(LogType type);
 
 // Logical LSM & block mutation record for WAL persistence and fuzzy recovery.

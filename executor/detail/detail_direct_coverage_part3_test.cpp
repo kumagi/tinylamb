@@ -17,12 +17,9 @@
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
+#include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/detail/columnar_join.hpp"
-#include "executor/detail/columnar_table.hpp"
-#include "executor/detail/columnar_tlcs_fast_path.hpp"
-#include "executor/detail/columnar_tlcs_internal.hpp"
 #include "executor/detail/explain_format.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/planning_heuristics.hpp"
@@ -30,16 +27,15 @@
 #include "executor/detail/window_eval.hpp"
 #include "executor/relational.hpp"
 #include "expression/expression.hpp"
+#include "expression/statement.hpp"
 #include "query/googlesql_ast.hpp"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/sql_engine.hpp"
-#include "query/statement.hpp"
 #include "type/column.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {
@@ -92,94 +88,11 @@ std::vector<Row> RunRelationalSql(TransactionContext& ctx,
 
 TEST(ExecutorDetailDirectPart3Test, ColumnarJoinAndWindowFallbackCoverage) {
   using relational_detail::ApplyWindows;
-  using relational_detail::BuildColumnarTableFromRows;
-  using relational_detail::ColumnarTable;
   using relational_detail::Relation;
-  using relational_detail::TryColumnarCrossOrNullJoin;
-  using relational_detail::TryColumnarHashJoin;
 
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("p3_cw_" + RandomString()));
   TransactionContext ctx = db->BeginContext();
-
-  const Schema ls(
-      "l", {Column("a", ValueType::kInt64), Column("s", ValueType::kVarChar)});
-  const Schema rs(
-      "r", {Column("b", ValueType::kInt64), Column("t", ValueType::kVarChar)});
-  const Schema js = ls + rs;
-  std::vector<Row> one_row{Row({Value(int64_t{7}), Value("only")})};
-  std::vector<Row> many_rows;
-  many_rows.reserve(64);
-  for (int64_t i = 0; i < 64; ++i) {
-    many_rows.push_back(Row({Value(i), Value("val_" + std::to_string(i % 9))}));
-  }
-  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<ColumnarTable>, col_one,
-                        BuildColumnarTableFromRows(ls, one_row));
-  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<ColumnarTable>, col_many_r,
-                        BuildColumnarTableFromRows(rs, many_rows));
-  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<ColumnarTable>, col_many_l,
-                        BuildColumnarTableFromRows(ls, many_rows));
-
-  auto make_col_rel = [&](const Schema& sc,
-                          std::shared_ptr<const ColumnarTable> tbl) {
-    Relation r(ctx.execution_runtime());
-    r.schema = sc;
-    if (tbl != nullptr) {
-      r.SetColumnarTable(std::move(tbl), true);
-    }
-    return r;
-  };
-
-  {
-    Relation l_empty(ctx.execution_runtime());
-    l_empty.schema = ls;
-    Relation r_full = make_col_rel(rs, col_many_r);
-    Relation seed(ctx.execution_runtime());
-    auto res = TryColumnarCrossOrNullJoin(ctx, l_empty, r_full, false, true, js,
-                                          {}, nullptr, seed);
-    ASSERT_TRUE(res.HasValue());
-    const auto& opt = res.Value();
-    if (!opt.has_value()) {
-      FAIL();
-    }
-    EXPECT_EQ(opt->TotalRows(), 64U);
-  }
-  {
-    Relation l_full = make_col_rel(ls, col_many_l);
-    Relation r_empty(ctx.execution_runtime());
-    r_empty.schema = rs;
-    Relation seed(ctx.execution_runtime());
-    auto res = TryColumnarCrossOrNullJoin(ctx, l_full, r_empty, true, false, js,
-                                          {}, nullptr, seed);
-    ASSERT_TRUE(res.HasValue());
-    const auto& opt = res.Value();
-    if (!opt.has_value()) {
-      FAIL();
-    }
-    EXPECT_EQ(opt->TotalRows(), 64U);
-  }
-  {
-    Relation l_single = make_col_rel(ls, col_one);
-    Relation r_full = make_col_rel(rs, col_many_r);
-    Relation seed(ctx.execution_runtime());
-    auto res = TryColumnarCrossOrNullJoin(ctx, l_single, r_full, false, false,
-                                          js, {}, nullptr, seed);
-    ASSERT_TRUE(res.HasValue());
-    const auto& opt = res.Value();
-    if (!opt.has_value()) {
-      FAIL();
-    }
-    EXPECT_EQ(opt->TotalRows(), 64U);
-  }
-  {
-    Relation l_full = make_col_rel(ls, col_many_l);
-    Relation r_full = make_col_rel(rs, col_many_r);
-    Relation seed(ctx.execution_runtime());
-    auto res = TryColumnarHashJoin(ctx, l_full, r_full, false, true, true,
-                                   false, false, {0}, {0}, {0}, {0}, {},
-                                   std::nullopt, nullptr, seed);
-    ASSERT_TRUE(res.HasValue());
-  }
 
   const Schema ws(
       "w", {Column("id", ValueType::kInt64), Column("p", ValueType::kInt64),
@@ -794,124 +707,6 @@ TEST(ExecutorDetailDirectPart3Test, DirectFunctionEvalEdgeAndErrorPaths) {
       call_fn("bit_cast_to_int64", {Value::DateFromDays(19000)}).GetStatus(),
       Status::kInvalidArgument);
   ASSERT_SUCCESS(ctx.PreCommit());
-}
-
-TEST(ExecutorDetailDirectPart3Test, DirectDecodeAndFilterBlockAndFastNumeric) {
-  using relational_detail::BlockDecodeScratch;
-  using relational_detail::BuildColumnarStageSchedule;
-  using relational_detail::ColGroupKeySpec;
-  using relational_detail::ColKeyKind;
-  using relational_detail::ColumnarPredicateSet;
-  using relational_detail::ColumnarStageSchedule;
-  using relational_detail::CompilePredicatesFromExpressions;
-  using relational_detail::DecodeAndFilterBlock;
-  using relational_detail::TypedFilterCompare;
-
-  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
-                        Database::Create("p3_blk_" + RandomString()));
-  const Schema schema(
-      "blk", {Column("an", ValueType::kInt64), Column("dn", ValueType::kDouble),
-              Column("sn", ValueType::kVarChar),
-              Column("extra", ValueType::kVarChar)});
-  {
-    TransactionContext w = db->BeginContext();
-    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(w, schema));
-    for (int64_t i = 0; i < 4096; ++i) {
-      std::string sn = (i % 10 == 0) ? "" : "s_" + std::to_string(i % 20);
-      std::string ex = "e_" + std::to_string(i % 7);
-      ASSERT_SUCCESS(
-          tbl.Insert(w.txn_,
-                     Row({Value(i % 200), Value(static_cast<double>(i % 100)),
-                          Value(std::move(sn)), Value(std::move(ex))}))
-              .GetStatus());
-    }
-    ASSERT_SUCCESS(w.PreCommit());
-  }
-  {
-    TransactionContext c = db->BeginContext();
-    ASSERT_SUCCESS(db->CompactTableToTlcs(c, "blk", false, false));
-    ASSERT_SUCCESS(c.PreCommit());
-  }
-
-  TransactionContext ro = db->BeginReadOnlyContext();
-  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "blk"));
-  const auto tlcs = tbl.GetBackingTlcsStore();
-  ASSERT_NE(tlcs, nullptr);
-  ASSERT_GE(tlcs->BlockCount(), 1U);
-
-  const std::array<slot_t, 4> slots{0, 1, 2, 3};
-  ColGroupKeySpec cond_spec;
-  cond_spec.kind = ColKeyKind::kCaseWhenVarChar;
-  cond_spec.full_col = 3;
-  cond_spec.case_else_str = "else";
-  TypedFilterCompare cond_tc;
-  cond_tc.left = 0;
-  cond_tc.op = BinaryOperation::kEquals;
-  cond_tc.int_constant = 1;
-  cond_tc.constant_payload = true;
-  cond_spec.case_conditions.push_back(std::move(cond_tc));
-
-  const std::array<std::vector<Expression>, 8> filter_sets = {{
-      // Int IN small (<64 span) + Double closed range [10, 50]
-      {InExpressionExp(ColumnValueExp("an"), {ConstantValueExp(Value(15)),
-                                              ConstantValueExp(Value(25)),
-                                              ConstantValueExp(Value(35))}),
-       BinaryExpressionExp(ColumnValueExp("dn"),
-                           BinaryOperation::kGreaterThanEquals,
-                           ConstantValueExp(Value(10.0))),
-       BinaryExpressionExp(ColumnValueExp("dn"),
-                           BinaryOperation::kLessThanEquals,
-                           ConstantValueExp(Value(50.0)))},
-      // Int IN wide (>=64 span) + Double [10, 50)
-      {InExpressionExp(ColumnValueExp("an"), {ConstantValueExp(Value(15)),
-                                              ConstantValueExp(Value(25)),
-                                              ConstantValueExp(Value(120))}),
-       BinaryExpressionExp(ColumnValueExp("dn"),
-                           BinaryOperation::kGreaterThanEquals,
-                           ConstantValueExp(Value(10.0))),
-       BinaryExpressionExp(ColumnValueExp("dn"), BinaryOperation::kLessThan,
-                           ConstantValueExp(Value(50.0)))},
-      // Double (10, 50]
-      {BinaryExpressionExp(ColumnValueExp("dn"), BinaryOperation::kGreaterThan,
-                           ConstantValueExp(Value(10.0))),
-       BinaryExpressionExp(ColumnValueExp("dn"),
-                           BinaryOperation::kLessThanEquals,
-                           ConstantValueExp(Value(50.0)))},
-      // Double (10, 50)
-      {BinaryExpressionExp(ColumnValueExp("dn"), BinaryOperation::kGreaterThan,
-                           ConstantValueExp(Value(10.0))),
-       BinaryExpressionExp(ColumnValueExp("dn"), BinaryOperation::kLessThan,
-                           ConstantValueExp(Value(50.0)))},
-      // Double single compares + non-empty string fastpath
-      {BinaryExpressionExp(ColumnValueExp("dn"), BinaryOperation::kEquals,
-                           ConstantValueExp(Value(25.0)))},
-      {BinaryExpressionExp(ColumnValueExp("dn"), BinaryOperation::kNotEquals,
-                           ConstantValueExp(Value(25.0)))},
-      {BinaryExpressionExp(ColumnValueExp("sn"), BinaryOperation::kNotEquals,
-                           ConstantValueExp(Value("")))},
-      // Stage1a + Stage1b LIKE/CONTAINS split
-      {BinaryExpressionExp(ColumnValueExp("an"), BinaryOperation::kEquals,
-                           ConstantValueExp(Value(1))),
-       BinaryExpressionExp(ColumnValueExp("sn"), BinaryOperation::kEquals,
-                           ConstantValueExp(Value("s_1")))},
-  }};
-
-  for (const auto& fexprs : filter_sets) {
-    ColumnarPredicateSet preds;
-    ASSERT_TRUE(CompilePredicatesFromExpressions(fexprs, {}, *tlcs, schema,
-                                                 slots, schema, &preds));
-    const ColumnarStageSchedule sched =
-        BuildColumnarStageSchedule(schema, preds, {cond_spec}, {});
-    BlockDecodeScratch scratch;
-    std::vector<const TlcsFile::DecodedColumnChunk*> col_ptrs(4, nullptr);
-    std::vector<uint32_t> cand_rows;
-    uint64_t scanned = 0;
-    auto ok = DecodeAndFilterBlock(*tlcs, 0, schema, preds, sched, &scratch,
-                                   &col_ptrs, &cand_rows, &scanned);
-    ASSERT_TRUE(ok.HasValue());
-    EXPECT_TRUE(ok.Value());
-  }
-  ASSERT_SUCCESS(ro.PreCommit());
 }
 
 TEST(ExecutorDetailDirectPart3Test, RowJoinStreamIsRightAndResidualsCoverage) {

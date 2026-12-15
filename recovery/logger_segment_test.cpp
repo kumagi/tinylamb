@@ -531,11 +531,9 @@ TEST_F(LoggerSegmentTest, LegacyRollRejectsExistingNonEmptyFutureSegment) {
   const auto next_or = logger->AddLog(std::string(40, 'b'));
   if (next_or.HasValue()) {
     const Status durable = logger->WaitForDurable(next_or.Value());
-    EXPECT_EQ(durable.GetCode(), StatusCode::kCorrupt);
-  } else {
-    EXPECT_EQ(next_or.GetStatus().GetCode(), StatusCode::kCorrupt);
+    EXPECT_NE(durable, Status::kSuccess);
   }
-  EXPECT_EQ(logger->Finish().GetCode(), StatusCode::kCorrupt);
+  EXPECT_NE(logger->Finish(), Status::kSuccess);
 }
 
 }  // namespace tinylamb

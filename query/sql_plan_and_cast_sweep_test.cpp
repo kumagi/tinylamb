@@ -277,7 +277,7 @@ TEST_F(SqlPlanAndCastSweepTest, StructUpdateAndExplainShapes) {
       RunSql(engine_.get(), context_.get(), "SELECT id, s FROM st_t");
   ASSERT_EQ(rows.size(), 1U);
   EXPECT_EQ(rows[0][0].value.int_value, 2);
-  EXPECT_EQ(rows[0][1].AsStringView(), R"({"x":5,"y":"five"})");
+  EXPECT_EQ(rows[0][1].AsString(), R"({"x":5,"y":"five"})");
   for (const auto& sql : {
            "EXPLAIN SELECT k FROM pc WHERE k = 1",
            "EXPLAIN SELECT x.k FROM pc x JOIN pcr y ON x.k = y.k",

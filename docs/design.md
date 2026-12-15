@@ -305,7 +305,7 @@ join実行基盤、D5〜D7は最適化経路の意味論、D9〜D11は形式・�
   を追加し、AND/ORを短絡評価する。NULLを含む三値論理の分岐表をASTと一致させる。
 - 理由: AST、Bytecode、JITでエラー発生条件と結果を一致させ、評価不要な右辺の
   除算ゼロやvolatile処理を実行しない。
-- 実装範囲: `expression/bytecode.cpp/.hpp`、bytecode serialization、batch evaluator、
+- 実装範囲: `expression/bytecode.cpp` / `expression/bytecode.hpp`、bytecode serialization、batch evaluator、
   JITとの境界、differential test。
 
 ### 守る不変条件
@@ -334,8 +334,7 @@ join実行基盤、D5〜D7は最適化経路の意味論、D9〜D11は形式・�
   spillした入力をresident部分だけで処理せず、すべてのpartitionを再処理する。
 - 理由: 大規模入力を強制的にメモリへ戻して失敗させるのではなく、メモリ予算内で
   正しい結果を返す。現在のin-memory fallbackによる静かな行欠落を許さない。
-- 実装範囲: `executor/hash_join.cpp`、`executor/detail/planning_heuristics.cpp`、
-  `executor/spill_file.cpp`、join kindごとのpartition状態と回帰テスト。
+- 実装範囲: `executor/detail/pipeline/ooc_hash_join_sink.cpp`（旧 `executor/hash_join.cpp` は Wave 9a で廃止済み）、`executor/detail/planning_heuristics.cpp`、`executor/detail/spill_file.cpp`、join kindごとのpartition状態と回帰テスト。
 
 ### 守る不変条件
 
@@ -367,7 +366,7 @@ join実行基盤、D5〜D7は最適化経路の意味論、D9〜D11は形式・�
   `kValueChunk` / `kValueSeal` 追加で現行 version 9 へ更新、`docs/wal_format.md`）。
 - 理由: レコード内部のビット劣化をtail以外でも検出し、破損したレコード以降を
   検出した時点で再生を停止する。旧形式（CRC のない v1〜v6 および v7〜v8）は拒否する。
-- 実装範囲: `recovery/log_record.cpp/.hpp`、`recovery/logger.cpp`、
+- 実装範囲: `recovery/log_record.cpp` / `recovery/log_record.hpp`、`recovery/logger.cpp`、
   `recovery/recovery_manager.cpp`、`docs/wal_format.md`、形式互換テスト。
 
 ### 守る不変条件
@@ -400,7 +399,7 @@ join実行基盤、D5〜D7は最適化経路の意味論、D9〜D11は形式・�
   数値generation順に`index_`と`files_`を復元する。MANIFESTなしの現行形式を維持する。
 - 理由: flush済みデータを再起動後にも返し、既存のgenerationとBlobFileを真実の源
   として最小変更で永続性を完成させる。
-- 実装範囲: `index/lsm_tree.cpp`、run/blob fileの命名・重複検証、起動時復元、
+- 実装範囲（撤去済み）: `index/lsm_tree.cpp`、run/blob fileの命名・重複検証、起動時復元、
   syncと再オープンの回帰テスト。
 
 ### 守る不変条件

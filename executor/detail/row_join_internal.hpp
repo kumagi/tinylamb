@@ -1,509 +1,615 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #pragma once
+
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
-#include <cctype>
 #include <chrono>
-#include <cmath>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <deque>
 #include <functional>
 #include <iterator>
 #include <limits>
-#include <memory>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
-#include <thread>
-#include <unordered_map>
-#include <unordered_set>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
-#include "common/constants.hpp"
+#include "common/container_util.hpp"
+#include "common/hash.hpp"
 #include "common/parallel_work.hpp"
-#include "common/platform/endian.hpp"
-#include "common/platform/hash.hpp"
-#include "common/platform/int128_conversion.hpp"
 #include "common/platform/process.hpp"
-#include "common/query_parallelism.hpp"
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
+#include "common/value_type.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/detail/columnar_join.hpp"
-#include "executor/detail/columnar_table.hpp"
 #include "executor/detail/expression_eval.hpp"
-#include "executor/detail/flat_int_key_map.hpp"
-#include "executor/detail/fused_grouped_join.hpp"
-#include "executor/detail/planning_columnar_keys.hpp"
 #include "executor/detail/planning_heuristics.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/subquery_runtime.hpp"
-#include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/bytecode.hpp"
-#include "expression/case_expression.hpp"
-#include "expression/cast_expression.hpp"
 #include "expression/column_value.hpp"
-#include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
-#include "expression/function_call_expression.hpp"
-#include "expression/in_expression.hpp"
-#include "expression/jit.hpp"
-#include "expression/named_expression.hpp"
 #include "expression/parameter_slot.hpp"
-#include "expression/query_expression.hpp"
-#include "expression/rewrite.hpp"
-#include "expression/unary_expression.hpp"
-#include "table/lstable_bridge.hpp"
-#include "table/table.hpp"
-#include "table/table_statistics.hpp"
-#include "type/collation.hpp"
-#include "type/column_name.hpp"
-#include "type/date.hpp"
+#include "type/row.hpp"
 #include "type/schema.hpp"
-#include "type/type.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
-namespace tinylamb::relational_detail::row_join_detail {
-// Parallel probe for large in-memory hash joins. Workers own statically
-// interleaved chunks and accumulate private Relations; worker-order merging is
-// deterministic for a fixed worker count, but differs from serial probe order.
-// Each Relation observes the query memory budget and can spill. Build buckets
-// are read-only; RIGHT/FULL match tracking uses private worker bitmaps merged
-// after the probe. Residuals must be pure positional programs; callers exclude
-// null-safe keys.
-constexpr size_t kParallelProbeMinLeftRows = 16384;
-constexpr size_t kParallelProbeChunk = 8192;
+namespace tinylamb::relational_detail {
 
-// A row-only residual can run on probe workers without entering the shared
-// transaction/evaluator context. Preserve conjunct order and short circuiting.
-inline std::vector<size_t> MatchingColumnOffsets(const Schema& schema,
-                                                 const std::string& name) {
-  std::vector<size_t> offsets;
-  offsets.reserve(schema.ColumnCount());
-  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
-    if (IdentifierEquals(schema.GetColumn(i).Name().name, name)) {
-      offsets.push_back(i);
+template <typename Key, typename Hash = std::hash<Key>,
+          typename Equal = std::equal_to<Key>>
+class FlatJoinBuckets {
+  struct Entry {
+    Key first;
+    const Row* second;
+    uint32_t duplicate_next;
+    uint32_t collision_next;
+  };
+  static constexpr uint32_t kNoEntry = std::numeric_limits<uint32_t>::max();
+
+ public:
+  class const_iterator {
+   public:
+    const_iterator() = default;
+    const_iterator(const FlatJoinBuckets* b, uint32_t i) : b_(b), i_(i) {}
+    const Entry& operator*() const { return b_->entries_[i_]; }
+    const Entry* operator->() const { return &b_->entries_[i_]; }
+    const_iterator& operator++() {
+      i_ = b_->entries_[i_].duplicate_next;
+      return *this;
+    }
+    bool operator==(const const_iterator&) const = default;
+
+   private:
+    const FlatJoinBuckets* b_{nullptr};
+    uint32_t i_{kNoEntry};
+  };
+
+  using It = const_iterator;
+  void reserve(size_t n) {
+    if (n >= kNoEntry ||
+        (sizeof(size_t) <= sizeof(uint32_t) &&
+         n > (std::numeric_limits<size_t>::max() - 1) / 2) ||
+        n + (n / 2) + 1 > std::numeric_limits<size_t>::max() / 2) {
+      throw std::length_error("join bucket capacity overflow");
+    }
+    entries_.reserve(n);
+    buckets_.assign(std::bit_ceil(std::max<size_t>(8, n + (n / 2) + 1)),
+                    kNoEntry);
+  }
+  template <typename K>
+  bool emplace(K&& key, const Row* val) {
+    EnsureBuckets();
+    return EmplaceAt(std::forward<K>(key), val, BucketIndex(key));
+  }
+  template <typename K>
+  bool emplace_hashed(K&& key, const Row* val, uint64_t hash) {
+    EnsureBuckets();
+    return EmplaceAt(std::forward<K>(key), val, HashBucket(hash));
+  }
+  [[nodiscard]] std::pair<It, It> equal_range(const Key& key) const {
+    return buckets_.empty() ? Range(kNoEntry)
+                            : Range(FindHead(key, BucketIndex(key)));
+  }
+  [[nodiscard]] std::pair<It, It> equal_range_hashed(const Key& key,
+                                                     uint64_t hash) const {
+    return buckets_.empty() ? Range(kNoEntry)
+                            : Range(FindHead(key, HashBucket(hash)));
+  }
+  void PrefetchBucket(const Key& key) const {
+    if (!buckets_.empty()) {
+      __builtin_prefetch(&buckets_[BucketIndex(key)]);
     }
   }
-  return offsets;
+  void PrefetchBucketHashed(uint64_t hash) const {
+    if (!buckets_.empty()) {
+      __builtin_prefetch(&buckets_[HashBucket(hash)]);
+    }
+  }
+
+ private:
+  [[nodiscard]] std::pair<It, It> Range(uint32_t head) const {
+    return {It(this, head), It(this, kNoEntry)};
+  }
+  void EnsureBuckets() {
+    if (buckets_.empty()) {
+      buckets_.assign(8, kNoEntry);
+    }
+  }
+  [[nodiscard]] size_t HashBucket(uint64_t h) const {
+    return static_cast<size_t>(h) & (buckets_.size() - 1);
+  }
+  template <typename K>
+  bool EmplaceAt(K&& key, const Row* val, size_t b) {
+    const uint32_t head = FindHead(key, b);
+    const auto idx = static_cast<uint32_t>(entries_.size());
+    entries_.push_back(Entry{std::forward<K>(key), val, head, buckets_[b]});
+    buckets_[b] = idx;
+    return head == kNoEntry;
+  }
+  [[nodiscard]] size_t BucketIndex(const Key& key) const {
+    if constexpr (std::is_same_v<Key, int64_t>) {
+      return HashBucket(SplitMix64Finalizer(static_cast<uint64_t>(key)));
+    } else {
+      return HashBucket(hash_(key));
+    }
+  }
+  [[nodiscard]] uint32_t FindHead(const Key& key, size_t b) const {
+    for (uint32_t i = buckets_[b]; i != kNoEntry;
+         i = entries_[i].collision_next) {
+      if (equal_(entries_[i].first, key)) {
+        return i;
+      }
+    }
+    return kNoEntry;
+  }
+
+  Hash hash_{};
+  Equal equal_{};
+  std::vector<uint32_t> buckets_;
+  std::vector<Entry> entries_;
+};
+
+template <typename Key, typename Hash = std::hash<Key>,
+          typename Equal = std::equal_to<Key>>
+class ShardedFlatJoinBuckets {
+ public:
+  static constexpr size_t kShards = 64;
+  using BucketType = FlatJoinBuckets<Key, Hash, Equal>;
+  using const_iterator = typename BucketType::const_iterator;
+
+  template <typename KeyOf, typename SkipFn>
+  Status BuildParallel(std::span<const Row> rows, KeyOf key_of, SkipFn skip,
+                       size_t workers) {
+    struct Item {
+      Key k;
+      const Row* v;
+      uint64_t h;
+    };
+    const size_t tot = rows.size();
+    workers = std::max<size_t>(1, std::min(workers, tot));
+    std::vector<std::array<std::vector<Item>, kShards>> parts(workers);
+    const size_t approx = std::max<size_t>(4, ((tot / workers) / kShards) + 4);
+    RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
+      auto& loc = parts[w];
+      for (auto& v : loc) {
+        v.reserve(approx);
+      }
+      for (size_t i = (tot * w) / workers, end = (tot * (w + 1)) / workers;
+           i < end; ++i) {
+        const Row& r = rows[i];
+        if (!skip(r)) {
+          Key k = key_of(r);
+          const uint64_t h = HashKey(k);
+          loc[static_cast<size_t>(h >> 58)].push_back({std::move(k), &r, h});
+        }
+      }
+    }));
+    const size_t mw = std::min(workers, kShards);
+    std::mutex mu;
+    Status err = Status::kSuccess;
+    RETURN_IF_FAIL(RunParallelTasks(mw, [&](size_t w) {
+      try {
+        for (size_t s = w; s < kShards; s += mw) {
+          size_t cnt = 0;
+          for (size_t t = 0; t < workers; ++t) {
+            cnt += parts[t][s].size();
+          }
+          shards_[s].reserve(cnt);
+          for (size_t t = 0; t < workers; ++t) {
+            for (Item& it : parts[t][s]) {
+              shards_[s].emplace_hashed(std::move(it.k), it.v, it.h);
+            }
+            std::vector<Item>().swap(parts[t][s]);
+          }
+        }
+      } catch (const std::exception& e) {
+        std::scoped_lock lock(mu);
+        if (err.ok()) {
+          err = StatusError(StatusCode::kRuntimeError, e.what());
+        }
+      }
+    }));
+    return err;
+  }
+
+  [[nodiscard]] uint64_t HashKey(const Key& key) const {
+    if constexpr (std::is_same_v<Key, int64_t>) {
+      return Fmix64(static_cast<uint64_t>(key));
+    } else {
+      return Fmix64(static_cast<uint64_t>(hash_(key)));
+    }
+  }
+  [[nodiscard]] std::pair<const_iterator, const_iterator> equal_range(
+      const Key& key) const {
+    return equal_range_hashed(key, HashKey(key));
+  }
+  [[nodiscard]] std::pair<const_iterator, const_iterator> equal_range_hashed(
+      const Key& key, uint64_t h) const {
+    return shards_[static_cast<size_t>(h >> 58)].equal_range_hashed(key, h);
+  }
+  void PrefetchBucket(const Key& key) const {
+    PrefetchBucketHashed(HashKey(key));
+  }
+  void PrefetchBucketHashed(uint64_t h) const {
+    shards_[static_cast<size_t>(h >> 58)].PrefetchBucketHashed(h);
+  }
+
+ private:
+  Hash hash_{};
+  std::array<BucketType, kShards> shards_;
+};
+
+}  // namespace tinylamb::relational_detail
+
+namespace tinylamb::relational_detail::row_join_detail {
+
+constexpr size_t kParallelProbeMinLeftRows = 16384;
+constexpr size_t kParallelProbeChunk = 512;
+
+inline std::vector<size_t> MatchingColumnOffsets(const Schema& schema,
+                                                 const std::string& name) {
+  std::vector<size_t> out;
+  out.reserve(schema.ColumnCount());
+  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+    if (IdentifierEquals(schema.GetColumn(i).Name().name, name)) {
+      out.push_back(i);
+    }
+  }
+  return out;
 }
 
 inline bool IsDeclaredUsingEquality(
-    const Expression& expression,
-    const std::vector<std::string>& using_columns) {
-  if (!expression || expression->Type() != TypeTag::kBinaryExp ||
-      using_columns.empty()) {
+    const Expression& expr, const std::vector<std::string>& using_cols) {
+  if (!expr || expr->Type() != TypeTag::kBinaryExp || using_cols.empty()) {
     return false;
   }
-  const auto& binary = expression->AsBinaryExpression();
-  if (binary.Op() != BinaryOperation::kEquals ||
-      binary.Left()->Type() != TypeTag::kColumnValue ||
-      binary.Right()->Type() != TypeTag::kColumnValue) {
+  const auto& b = expr->AsBinaryExpression();
+  if (b.Op() != BinaryOperation::kEquals ||
+      b.Left()->Type() != TypeTag::kColumnValue ||
+      b.Right()->Type() != TypeTag::kColumnValue) {
     return false;
   }
-  const ColumnName& lhs = binary.Left()->AsColumnValue().GetColumnName();
-  const ColumnName& rhs = binary.Right()->AsColumnValue().GetColumnName();
-  return lhs.schema.empty() && rhs.schema.empty() &&
-         IdentifierEquals(lhs.name, rhs.name) &&
-         ContainsIdentifier(using_columns, lhs.name);
+  const ColumnName& l = b.Left()->AsColumnValue().GetColumnName();
+  const ColumnName& r = b.Right()->AsColumnValue().GetColumnName();
+  return l.schema.empty() && r.schema.empty() &&
+         IdentifierEquals(l.name, r.name) &&
+         ContainsIdentifier(using_cols, l.name);
 }
 
 inline std::optional<std::vector<BytecodeProgram>> CompileProbeResiduals(
-    const std::vector<Expression>& predicates, const Schema& schema) {
-  const bool disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PARALLEL_JOIN_RESIDUAL") !=
-      nullptr;
-  if (predicates.empty() || disabled || !BytecodeEnabled()) {
+    const std::vector<Expression>& preds, const Schema& schema) {
+  if (preds.empty() || !BytecodeEnabled() ||
+      ::tinylamb::platform::EnvTruthy(
+          "TINYLAMB_DISABLE_PARALLEL_JOIN_RESIDUAL")) {
     return std::nullopt;
   }
-  std::vector<BytecodeProgram> programs;
-  programs.reserve(predicates.size());
-  for (const auto& predicate : predicates) {
-    if (!predicate || ContainsQuery(predicate) ||
-        ContainsParameterSlot(predicate) ||
-        !SafeToReduceEvaluationCountWithSchema(predicate, schema)) {
+  std::vector<BytecodeProgram> progs;
+  progs.reserve(preds.size());
+  for (const auto& p : preds) {
+    if (!p || ContainsQuery(p) || ContainsParameterSlot(p) ||
+        !SafeToReduceEvaluationCountWithSchema(p, schema)) {
       return std::nullopt;
     }
-    auto program = BytecodeCompiler::CompileRowCached(
-        predicate, schema, BytecodeCompiler::Context::kFilter);
-    if (!program || program->ResultType() == ValueType::kNull) {
+    auto prog = BytecodeCompiler::CompileRowCached(
+        p, schema, BytecodeCompiler::Context::kFilter);
+    if (!prog || prog->ResultType() == ValueType::kNull) {
       return std::nullopt;
     }
-    programs.push_back(std::move(*program));
+    progs.push_back(std::move(*prog));
   }
-  return programs;
+  return progs;
 }
 
-template <typename Buckets, typename KeyOfRow>
-Status ParallelHashProbe(  // NOLINT(misc-use-anonymous-namespace)
-    Buckets& buckets, Relation& left, const std::vector<slot_t>& left_columns,
-    KeyOfRow key_of_row, bool left_outer_emit, size_t right_width,
-    size_t worker_count, Relation* result, size_t* join_comparisons,
-    bool stream_is_left = true, const Row* build_base = nullptr,
-    std::vector<char>* build_matched = nullptr,
-    const std::vector<BytecodeProgram>* residuals = nullptr,
-    std::vector<uint64_t>* build_matched_bits = nullptr,
-    size_t fixed_row_bytes = 0) {
-  const std::span<const Row> left_rows = left.InMemoryRows();
-  const bool can_move_left = !left.HasSharedRowsOnly();
-  const size_t total = left_rows.size();
-  const bool release_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PARALLEL_PROBE_RELEASE") !=
-      nullptr;
-  const size_t num_chunks =
-      (total + kParallelProbeChunk - 1) / kParallelProbeChunk;
-  worker_count = std::min({worker_count, num_chunks, total});
-  std::vector<Relation> shards(worker_count);
-  std::vector<ExecutionRuntime> shard_runtimes(worker_count);
-  for (size_t w = 0; w < worker_count; ++w) {
-    shards[w].set_runtime(&shard_runtimes[w]);
-    shards[w].schema = result->schema;
+inline void AppendRowWithFixedHint(Relation& target, Row&& row,
+                                   size_t fixed_row_bytes,
+                                   size_t flush_granularity) {
+  if (fixed_row_bytes != 0) {
+    target.AddRowWithKnownBytes(std::move(row), fixed_row_bytes,
+                                flush_granularity);
+  } else {
+    target.AddRow(std::move(row));
   }
-  // Cache-line padded: every worker bumps its own counter once per emitted
-  // match, so adjacent unpadded slots would false-share on the hot line.
-  struct alignas(64) PaddedComparison {
-    size_t value{0};
-  };
-  std::vector<PaddedComparison> comparisons(worker_count);
-  const bool use_private_bits = build_matched != nullptr &&
-                                build_base != nullptr && worker_count > 1 &&
-                                worker_count <= 8;
-  const size_t bitset_words =
-      use_private_bits ? (build_matched->size() + 63) / 64 : 0;
-  std::vector<std::vector<uint64_t>> worker_bits;
-  if (use_private_bits && bitset_words > 0) {
-    worker_bits.resize(worker_count);
-    for (size_t w = 0; w < worker_count; ++w) {
-      worker_bits[w].assign(bitset_words, 0);
-    }
-  }
-  const size_t flush_granularity = Relation::ChargeFlushGranularity();
-  const auto emit_local_row = [&](Relation& local, Row&& out_row) {
-    if (fixed_row_bytes != 0) {
-      local.AddRowWithKnownBytes(std::move(out_row), fixed_row_bytes,
-                                 flush_granularity);
-    } else {
-      local.AddRow(std::move(out_row));
-    }
-  };
-  if (left_outer_emit && Relation::HasAmpleMemoryBudget() && worker_count > 0) {
-    const size_t est_per_shard =
-        std::min<size_t>((total + worker_count - 1) / worker_count, 65536);
-    for (Relation& shard : shards) {
-      shard.rows.reserve(est_per_shard);
-    }
-  }
-  std::mutex error_mutex;
-  Status first_error{Status::kSuccess};
+}
 
-  constexpr bool kHasHashedLookup =
-      requires(const Buckets& b, const decltype(key_of_row(left_rows[0]))& k) {
+inline Row CombineOrPadMutableRow(Row& mut, std::span<const Value> extra,
+                                  size_t null_count, bool mut_on_left) {
+  auto& v = mut.values_;
+  const size_t add = extra.empty() ? null_count : extra.size();
+  if (mut_on_left) {
+    if (extra.empty()) {
+      v.resize(v.size() + add);
+    } else {
+      ::tinylamb::ReserveGeometric(v, add);
+      v.insert(v.end(), extra.begin(), extra.end());
+    }
+    return std::move(mut);
+  }
+  const size_t w = v.size();
+  if (v.capacity() >= add + w) {
+    v.resize(add + w);
+    std::move_backward(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(w),
+                       v.end());
+    if (extra.empty()) {
+      std::fill_n(v.begin(), add, Value());
+    } else {
+      std::copy(extra.begin(), extra.end(), v.begin());
+    }
+    return std::move(mut);
+  }
+  std::vector<Value> out;
+  out.reserve(add + w);
+  if (extra.empty()) {
+    out.resize(add);
+  } else {
+    out.insert(out.end(), extra.begin(), extra.end());
+  }
+  out.insert(out.end(), std::make_move_iterator(v.begin()),
+             std::make_move_iterator(v.end()));
+  std::vector<Value>().swap(v);
+  return Row(std::move(out));
+}
+
+inline Row PadMutableRowNulls(Row& src, size_t pad_cols, bool src_on_left) {
+  return CombineOrPadMutableRow(src, {}, pad_cols, src_on_left);
+}
+
+inline Row CombineMutableWithBuildRow(Row& mut_probe, const Row& build_row,
+                                      bool stream_is_left) {
+  return CombineOrPadMutableRow(mut_probe, build_row.values_, 0,
+                                stream_is_left);
+}
+
+template <typename Buckets, typename KeyOf>
+Status ParallelHashProbe(  // NOLINT(misc-use-anonymous-namespace)
+    Buckets& buckets, Relation& left, const std::vector<slot_t>& lcols,
+    KeyOf key_of, bool lo_emit, size_t rwidth, size_t wcnt, Relation* result,
+    size_t* jcmps, bool s_left = true, const Row* bbase = nullptr,
+    std::vector<char>* bm = nullptr,
+    const std::vector<BytecodeProgram>* res = nullptr,
+    std::vector<uint64_t>* bmb = nullptr, size_t fbytes = 0) {
+  const auto lrows = left.InMemoryRows();
+  const bool can_mv = !left.HasSharedRowsOnly();
+  const size_t tot = lrows.size(), fg = Relation::ChargeFlushGranularity();
+  const bool no_rel = ::tinylamb::platform::EnvTruthy(
+      "TINYLAMB_DISABLE_PARALLEL_PROBE_RELEASE");
+  const size_t nw = std::min(
+      {wcnt, (tot + kParallelProbeChunk - 1) / kParallelProbeChunk, tot});
+  std::vector<Relation> shards(nw);
+  std::vector<ExecutionRuntime> rts(nw);
+  const bool ample = Relation::HasAmpleMemoryBudget();
+  const size_t res_est =
+      std::min<size_t>((tot + nw - 1) / nw, lo_emit ? 65536 : 2048);
+  for (size_t w = 0; w < nw; ++w) {
+    shards[w].set_runtime(&rts[w]);
+    shards[w].schema = result->schema;
+    if (ample) {
+      shards[w].rows.reserve(res_est);
+    }
+  }
+  struct alignas(64) PadCnt {
+    size_t v{0};
+  };
+  std::vector<PadCnt> cmps(nw);
+  const size_t bwords = (bm != nullptr && bbase != nullptr && nw > 1)
+                            ? (bm->size() + 63) / 64
+                            : 0;
+  QueryMemoryCharge bchg;
+  std::vector<std::vector<uint64_t>> wbits;
+  if (bwords > 0 && bchg.TryAdd(nw * bwords * sizeof(uint64_t))) {
+    wbits.assign(nw, std::vector<uint64_t>(bwords, 0));
+  }
+  std::mutex mu;
+  Status err{Status::kSuccess};
+  auto set_err = [&](const Status& st) {
+    std::scoped_lock lock(mu);
+    if (err.ok()) {
+      err = st;
+    }
+  };
+  constexpr bool kHashed =
+      requires(const Buckets& b, const decltype(key_of(lrows[0]))& k) {
         b.HashKey(k);
         b.equal_range_hashed(k, uint64_t{0});
         b.PrefetchBucketHashed(uint64_t{0});
       };
 
-  auto run_worker = [&](size_t worker_id) {
-    Relation& local = shards[worker_id];
-    uint64_t* local_bits =
-        !worker_bits.empty() ? worker_bits[worker_id].data() : nullptr;
-    const auto mark_build_match = [&](const Row* build_row) {
-      if (build_matched == nullptr) {
+  auto worker = [&](size_t wid) {
+    Relation& loc = shards[wid];
+    uint64_t* lbits = !wbits.empty() ? wbits[wid].data() : nullptr;
+    auto mark = [&](const Row* br) {
+      if (bm == nullptr) {
         return;
       }
-      const auto idx = static_cast<size_t>(build_row - build_base);
-      if (local_bits != nullptr) {
-        local_bits[idx >> 6] |= (uint64_t{1} << (idx & 63));
-        return;
-      }
-      if (worker_count <= 1) {
-        (*build_matched)[idx] = 1;
-        return;
-      }
-      std::atomic_ref<char> flag((*build_matched)[idx]);
-      if (flag.load(std::memory_order_relaxed) == 0) {
-        flag.store(1, std::memory_order_relaxed);
+      const auto idx = static_cast<size_t>(br - bbase);
+      if (lbits != nullptr) {
+        lbits[idx >> 6] |= (uint64_t{1} << (idx & 63));
+      } else if (nw <= 1) {
+        (*bm)[idx] = 1;
+      } else {
+        std::atomic_ref<char> f((*bm)[idx]);
+        if (f.load(std::memory_order_relaxed) == 0) {
+          f.store(1, std::memory_order_relaxed);
+        }
       }
     };
-    const size_t begin = (total * worker_id) / worker_count;
-    const size_t end = (total * (worker_id + 1)) / worker_count;
-    if (begin >= end) {
+    const size_t beg = (tot * wid) / nw, end = (tot * (wid + 1)) / nw;
+    if (beg >= end) {
       return;
     }
+    auto pair_row = [&](const Row& l, const Row& r) {
+      return s_left ? ConcatRows(l, r) : ConcatRows(r, l);
+    };
+    auto emit = [&](Row&& r) {
+      AppendRowWithFixedHint(loc, std::move(r), fbytes, fg);
+    };
+    auto emit_unm = [&](size_t ri) {
+      if (can_mv) {
+        emit(PadMutableRowNulls(left.rows[ri], rwidth, s_left));
+        return;
+      }
+      Row nulls{std::vector<Value>(rwidth)};
+      emit(pair_row(lrows[ri], nulls));
+    };
     try {
-      const auto emit_unmatched_probe = [&](size_t row_idx) {
-        if (!can_move_left) {
-          const Row& probe_row = left_rows[row_idx];
-          if (stream_is_left) {
-            std::vector<Value> padded;
-            padded.reserve(probe_row.Count() + right_width);
-            padded.insert(padded.end(), probe_row.values_.begin(),
-                          probe_row.values_.end());
-            padded.resize(probe_row.Count() + right_width);
-            emit_local_row(local, Row(std::move(padded)));
-          } else {
-            std::vector<Value> padded(right_width + probe_row.Count());
-            std::copy(
-                probe_row.values_.begin(), probe_row.values_.end(),
-                padded.begin() + static_cast<std::ptrdiff_t>(right_width));
-            emit_local_row(local, Row(std::move(padded)));
-          }
-          return;
-        }
-        Row& probe_row = left.rows[row_idx];
-        if (stream_is_left) {
-          probe_row.values_.resize(probe_row.Count() + right_width);
-          emit_local_row(local, std::move(probe_row));
-        } else if (probe_row.values_.capacity() >=
-                   right_width + probe_row.Count()) {
-          const size_t probe_width = probe_row.Count();
-          probe_row.values_.resize(right_width + probe_width);
-          std::move_backward(probe_row.values_.begin(),
-                             probe_row.values_.begin() +
-                                 static_cast<std::ptrdiff_t>(probe_width),
-                             probe_row.values_.end());
-          std::fill_n(probe_row.values_.begin(), right_width, Value());
-          emit_local_row(local, std::move(probe_row));
-        } else {
-          std::vector<Value> padded(right_width + probe_row.Count());
-          std::move(probe_row.values_.begin(), probe_row.values_.end(),
-                    padded.begin() + static_cast<std::ptrdiff_t>(right_width));
-          std::vector<Value>().swap(probe_row.values_);
-          emit_local_row(local, Row(std::move(padded)));
-        }
-      };
       constexpr size_t kBatch = 16;
-      using KeyType = std::decay_t<decltype(key_of_row(left_rows[begin]))>;
-      struct ProbeSlot {
-        KeyType key{};
-        uint64_t hash{0};
-        bool has_null{false};
+      using KT = std::decay_t<decltype(key_of(lrows[beg]))>;
+      struct Slot {
+        KT key{};
+        uint64_t h{0};
+        bool is_null{false};
       };
-      std::array<ProbeSlot, kBatch> batch{};
-      for (size_t chunk = begin; chunk < end; chunk += kBatch) {
-        const size_t count = std::min(kBatch, end - chunk);
-        for (size_t j = 0; j < count; ++j) {
-          const Row& probe_row = left_rows[chunk + j];
-          const bool null_key = HasNullKey(probe_row, left_columns);
-          batch[j].has_null = null_key;
-          if (!null_key) {
-            batch[j].key = key_of_row(probe_row);
-            if constexpr (kHasHashedLookup) {
-              batch[j].hash = buckets.HashKey(batch[j].key);
-              buckets.PrefetchBucketHashed(batch[j].hash);
+      std::array<Slot, kBatch> batch{};
+      for (size_t c = beg; c < end; c += kBatch) {
+        const size_t cnt = std::min(kBatch, end - c);
+        for (size_t j = 0; j < cnt; ++j) {
+          const Row& pr = lrows[c + j];
+          batch[j].is_null = HasNullKey(pr, lcols);
+          if (!batch[j].is_null) {
+            batch[j].key = key_of(pr);
+            if constexpr (kHashed) {
+              batch[j].h = buckets.HashKey(batch[j].key);
+              buckets.PrefetchBucketHashed(batch[j].h);
             } else {
               buckets.PrefetchBucket(batch[j].key);
             }
           }
         }
-        for (size_t j = 0; j < count; ++j) {
-          const Row& left_row = left_rows[chunk + j];
-          if (batch[j].has_null) {
-            if (left_outer_emit) {
-              emit_unmatched_probe(chunk + j);
+        for (size_t j = 0; j < cnt; ++j) {
+          const Row& lr = lrows[c + j];
+          if (batch[j].is_null) {
+            if (lo_emit) {
+              emit_unm(c + j);
             }
             continue;
           }
-          const auto [eq_begin, eq_end] = [&]() {
-            if constexpr (kHasHashedLookup) {
-              return buckets.equal_range_hashed(batch[j].key, batch[j].hash);
+          const auto [eb, ee] = [&]() {
+            if constexpr (kHashed) {
+              return buckets.equal_range_hashed(batch[j].key, batch[j].h);
             } else {
               return buckets.equal_range(batch[j].key);
             }
           }();
-          if (eq_begin == eq_end) {
-            if (left_outer_emit) {
-              emit_unmatched_probe(chunk + j);
+          if (eb == ee) {
+            if (lo_emit) {
+              emit_unm(c + j);
             }
             continue;
           }
-          if (residuals != nullptr) {
-            bool matched = false;
-            for (auto iter = eq_begin; iter != eq_end; ++iter) {
-              ++comparisons[worker_id].value;
-              const Row* build_row = iter->second;
-              Row combined = stream_is_left ? ConcatRows(left_row, *build_row)
-                                            : ConcatRows(*build_row, left_row);
-              bool accepted = true;
-              for (const auto& program : *residuals) {
-                auto value = TryEvaluateRowAuto(program, combined);
-                if (!value.HasValue()) {
-                  std::scoped_lock error_lock(error_mutex);
-                  if (first_error.ok()) {
-                    first_error = value.GetStatus();
-                  }
+          bool hit = false;
+          for (auto it = eb; it != ee;) {
+            const Row* br = it->second;
+            ++it;
+            ++cmps[wid].v;
+            if (res != nullptr) {
+              Row comb = pair_row(lr, *br);
+              bool ok = true;
+              for (const auto& prog : *res) {
+                auto val = TryEvaluateRowAuto(prog, comb);
+                if (!val.HasValue()) {
+                  set_err(val.GetStatus());
                   return;
                 }
-                if (!Truthy(value.Value())) {
-                  accepted = false;
+                if (!Truthy(val.Value())) {
+                  ok = false;
                   break;
                 }
               }
-              if (!accepted) {
-                continue;
+              if (ok) {
+                hit = true;
+                mark(br);
+                emit(std::move(comb));
               }
-              matched = true;
-              mark_build_match(build_row);
-              emit_local_row(local, std::move(combined));
+              continue;
             }
-            if (!matched && left_outer_emit) {
-              emit_unmatched_probe(chunk + j);
-            }
-            continue;
+            mark(br);
+            emit((it == ee && can_mv)
+                     ? CombineMutableWithBuildRow(left.rows[c + j], *br, s_left)
+                     : pair_row(lr, *br));
           }
-          for (auto iter = eq_begin; iter != eq_end;) {
-            const Row* build_row = iter->second;
-            // Advance while a borrowed probe key still has its original row.
-            // Only the last match may consume the input buffer.
-            ++iter;
-            ++comparisons[worker_id].value;
-            mark_build_match(build_row);
-            if (iter == eq_end && can_move_left) {
-              Row& mut_left = left.rows[chunk + j];
-              auto& values = mut_left.values_;
-              if (stream_is_left) {
-                values.reserve(values.size() + build_row->values_.size());
-                values.insert(values.end(), build_row->values_.begin(),
-                              build_row->values_.end());
-                emit_local_row(local, std::move(mut_left));
-              } else if (values.capacity() >=
-                         build_row->values_.size() + values.size()) {
-                const size_t probe_width = values.size();
-                const size_t build_w = build_row->values_.size();
-                values.resize(build_w + probe_width);
-                std::move_backward(
-                    values.begin(),
-                    values.begin() + static_cast<std::ptrdiff_t>(probe_width),
-                    values.end());
-                std::copy(build_row->values_.begin(), build_row->values_.end(),
-                          values.begin());
-                emit_local_row(local, std::move(mut_left));
-              } else {
-                std::vector<Value> combined;
-                combined.reserve(build_row->values_.size() + values.size());
-                combined.insert(combined.end(), build_row->values_.begin(),
-                                build_row->values_.end());
-                combined.insert(combined.end(),
-                                std::make_move_iterator(values.begin()),
-                                std::make_move_iterator(values.end()));
-                std::vector<Value>().swap(values);
-                emit_local_row(local, Row(std::move(combined)));
-              }
-              break;
-            }
-            emit_local_row(local, stream_is_left
-                                      ? ConcatRows(left_row, *build_row)
-                                      : ConcatRows(*build_row, left_row));
+          if (res != nullptr && !hit && lo_emit) {
+            emit_unm(c + j);
           }
         }
       }
-      if (!release_disabled && can_move_left) {
-        // Every probe key in this chunk has been consumed. Accepted rows
-        // own their cells; rejected/copy-only rows no longer feed a probe.
-        // Release those buffers on their current workers while still hot,
-        // avoiding a serial coordinator pass over the rejected payloads.
-        for (size_t i = begin; i < end; ++i) {
+      if (!no_rel && can_mv) {
+        for (size_t i = beg; i < end; ++i) {
           if (!left.rows[i].values_.empty()) {
             std::vector<Value>().swap(left.rows[i].values_);
           }
         }
       }
-    } catch (const std::exception& error) {
-      std::scoped_lock error_lock(error_mutex);
-      if (first_error.ok()) {
-        first_error = StatusError(StatusCode::kRuntimeError, error.what());
-      }
-      return;
+    } catch (const std::exception& e) {
+      set_err(StatusError(StatusCode::kRuntimeError, e.what()));
     } catch (...) {
-      std::scoped_lock error_lock(error_mutex);
-      if (first_error.ok()) {
-        first_error =
-            StatusError(StatusCode::kRuntimeError, "parallel probe failed");
-      }
-      return;
+      set_err(StatusError(StatusCode::kRuntimeError, "parallel probe failed"));
     }
   };
 
-  RETURN_IF_FAIL(RunParallelTasks(worker_count, run_worker));
-  if (!worker_bits.empty() && bitset_words > 0) {
-    if (build_matched_bits != nullptr) {
-      build_matched_bits->assign(bitset_words, 0);
-      for (size_t w = 0; w < worker_count; ++w) {
-        const uint64_t* src = worker_bits[w].data();
-        uint64_t* dst = build_matched_bits->data();
-        for (size_t k = 0; k < bitset_words; ++k) {
-          dst[k] |= src[k];
-        }
+  RETURN_IF_FAIL(RunParallelTasks(nw, worker));
+  if (!wbits.empty() && bwords > 0) {
+    if (bmb != nullptr) {
+      bmb->assign(bwords, 0);
+    }
+    for (size_t k = 0; k < bwords; ++k) {
+      uint64_t w = 0;
+      for (const auto& wb : wbits) {
+        w |= wb[k];
       }
-    } else {
-      for (size_t k = 0; k < bitset_words; ++k) {
-        uint64_t word = 0;
-        for (size_t w = 0; w < worker_count; ++w) {
-          word |= worker_bits[w][k];
-        }
-        if (word == 0) {
-          continue;
-        }
-        const size_t base_idx = k * 64;
-        while (word != 0) {
-          const auto bit = static_cast<size_t>(std::countr_zero(word));
-          if (base_idx + bit < build_matched->size()) {
-            (*build_matched)[base_idx + bit] = 1;
+      if (bmb != nullptr) {
+        (*bmb)[k] = w;
+      } else {
+        for (const size_t bi = k * 64; w != 0; w &= (w - 1)) {
+          const auto bit = static_cast<size_t>(std::countr_zero(w));
+          if (bi + bit < bm->size()) {
+            (*bm)[bi + bit] = 1;
           }
-          word &= (word - 1);
         }
       }
     }
   }
   if (result->runtime() != nullptr) {
-    for (const auto& runtime : shard_runtimes) {
-      result->runtime()->relation_spills += runtime.relation_spills;
+    for (const auto& rt : rts) {
+      result->runtime()->relation_spills += rt.relation_spills;
     }
   }
-  const Status merge_status = Relation::MergeShardsInto(shards, result);
-  if (first_error.ok() && merge_status != Status::kSuccess) {
-    first_error = merge_status;
+  const Status mst = Relation::MergeShardsInto(shards, result);
+  if (err.ok() && mst != Status::kSuccess) {
+    err = mst;
   }
-  for (const PaddedComparison& count : comparisons) {
-    *join_comparisons += count.value;
+  for (const auto& c : cmps) {
+    *jcmps += c.v;
   }
-  return first_error;
+  return err;
 }
 
-inline size_t FixedJoinRowBytes(const Relation& left, const Relation& right,
-                                const Schema& result_schema) {
-  if (!left.uniform_cell_types || !right.uniform_cell_types ||
+inline size_t FixedJoinRowBytes(const Relation& l, const Relation& r,
+                                const Schema& out_schema) {
+  if (!l.uniform_cell_types || !r.uniform_cell_types ||
       !Relation::HasAmpleMemoryBudget()) {
     return 0;
   }
-  for (size_t col = 0; col < result_schema.ColumnCount(); ++col) {
-    const ValueType vt = result_schema.GetColumn(col).Type();
+  for (size_t c = 0; c < out_schema.ColumnCount(); ++c) {
+    const ValueType vt = out_schema.GetColumn(c).Type();
     if (vt != ValueType::kInt64 && vt != ValueType::kDate &&
         vt != ValueType::kDouble && vt != ValueType::kNull) {
       return 0;
     }
   }
-  return static_cast<size_t>(result_schema.ColumnCount()) * 40;
+  return static_cast<size_t>(out_schema.ColumnCount()) * 40;
 }
 
 template <typename Key, typename Hash = std::hash<Key>, typename SkipBuild,
           typename BuildKey, typename SkipProbe, typename ProbeKey,
-          typename MatchFn, typename MarkBuildFn,
-          typename UnmatchedProbeFn>
+          typename MatchFn, typename MarkBuildFn, typename UnmatchedProbeFn>
 Status ExecuteFlatBucketJoin(  // NOLINT(misc-use-anonymous-namespace)
     const Relation& build_side, Relation& probe_side,
     const std::vector<slot_t>& probe_columns, bool probe_outer_emit,
@@ -514,7 +620,7 @@ Status ExecuteFlatBucketJoin(  // NOLINT(misc-use-anonymous-namespace)
     Status* residual_error, SkipBuild skip_build, BuildKey build_key,
     SkipProbe skip_probe, ProbeKey probe_key, MatchFn matches,
     MarkBuildFn mark_build, UnmatchedProbeFn emit_unmatched_probe) {
-  const auto probe_with = [&](const auto& buckets) -> Status {
+  auto probe_with = [&](const auto& buckets) -> Status {
     if (can_parallelize) {
       RETURN_IF_FAIL(ParallelHashProbe(
           buckets, probe_side, probe_columns, probe_key, probe_outer_emit,
@@ -523,36 +629,36 @@ Status ExecuteFlatBucketJoin(  // NOLINT(misc-use-anonymous-namespace)
           residuals, build_matched_bits, fixed_row_bytes));
       return *residual_error;
     }
-    return probe_side.ForEachRow([&](const Row& probe_row) {
+    const size_t flush_g = Relation::ChargeFlushGranularity();
+    return probe_side.ForEachRow([&](const Row& pr) {
       bool matched = false;
-      if (!skip_probe(probe_row)) {
-        const auto key = probe_key(probe_row);
-        const auto [begin, end] = buckets.equal_range(key);
-        for (auto iter = begin; iter != end; ++iter) {
+      if (!skip_probe(pr)) {
+        const auto [b, e] = buckets.equal_range(probe_key(pr));
+        for (auto it = b; it != e; ++it) {
           ++result->join_comparisons;
-          Row combined = stream_is_left ? ConcatRows(probe_row, *iter->second)
-                                        : ConcatRows(*iter->second, probe_row);
-          if (matches(combined)) {
-            mark_build(*iter->second);
-            result->AddRow(std::move(combined));
+          Row comb = stream_is_left ? ConcatRows(pr, *it->second)
+                                    : ConcatRows(*it->second, pr);
+          if (matches(comb)) {
+            mark_build(*it->second);
+            AppendRowWithFixedHint(*result, std::move(comb), fixed_row_bytes,
+                                   flush_g);
             matched = true;
           }
         }
       }
       if (!matched) {
-        emit_unmatched_probe(probe_row);
+        emit_unmatched_probe(pr);
       }
     });
   };
-  const std::span<const Row> build_rows = build_side.InMemoryRows();
-  const size_t build_workers =
-      !build_side.HasSpill() && build_rows.size() >= 8192
-          ? ParallelWorkerCount(build_rows.size() / 4096)
-          : 1;
-  if (build_workers > 1) {
+  const auto build_rows = build_side.InMemoryRows();
+  const size_t bw = !build_side.HasSpill() && build_rows.size() >= 8192
+                        ? ParallelWorkerCount(build_rows.size() / 4096)
+                        : 1;
+  if (bw > 1) {
     ShardedFlatJoinBuckets<Key, Hash> buckets;
-    RETURN_IF_FAIL(buckets.BuildParallel(build_rows, build_key, skip_build,
-                                         build_workers));
+    RETURN_IF_FAIL(
+        buckets.BuildParallel(build_rows, build_key, skip_build, bw));
     return probe_with(buckets);
   }
   FlatJoinBuckets<Key, Hash> buckets;
@@ -565,24 +671,154 @@ Status ExecuteFlatBucketJoin(  // NOLINT(misc-use-anonymous-namespace)
   return probe_with(buckets);
 }
 
-// Bytes of inner rows one nested-loop chunk may hold: a bounded share of
-// the query memory budget, mirroring partition_budget_bytes() in
-// planning_heuristics.cpp.
-inline size_t NestedLoopInnerChunkBytes() {
-  const QueryMemoryBudget& budget = QueryMemoryBudget::Global();
-  if (budget.Unlimited()) {
-    return size_t{1} << 30;
+inline Status ValidateResidualIfUnevaluated(const Relation& target,
+                                            size_t init_cmps,
+                                            const std::vector<Expression>& res,
+                                            const Status& res_err,
+                                            const Scope* outer,
+                                            bool skip = false) {
+  RETURN_IF_FAIL(res_err);
+  if (skip || target.join_comparisons != init_cmps || res.empty()) {
+    return Status::kSuccess;
   }
-  const size_t min_floor = std::min<size_t>(
-      size_t{16} << 20, std::max<size_t>(size_t{4096}, budget.Limit() / 4));
-  return std::max<size_t>(min_floor,
-                          std::min(budget.Remaining() / 2, budget.Limit() / 4));
+  Row dummy(std::vector<Value>(target.schema.ColumnCount()));
+  Scope sc{.row = &dummy, .schema = &target.schema, .outer = outer};
+  sc.using_columns = target.using_columns.get();
+  auto check = [&](const auto& self, const Expression& e) -> Status {
+    if (!e || e->Type() == TypeTag::kQueryExp) {
+      return Status::kSuccess;
+    }
+    if (e->Type() == TypeTag::kColumnValue) {
+      const ColumnName& col = e->AsColumnValue().GetColumnName();
+      return col.name == "*" ? Status::kSuccess
+                             : TryLookup(col, sc).GetStatus();
+    }
+    for (const Expression& c : ExpressionChildren(e)) {
+      RETURN_IF_FAIL(self(self, c));
+    }
+    return Status::kSuccess;
+  };
+  for (const Expression& p : res) {
+    RETURN_IF_FAIL(check(check, p));
+  }
+  return Status::kSuccess;
 }
 
-// Streams `rel` exactly once, invoking `fn(chunk, first_row_index)` per
-// `chunk_bytes`-bounded run of rows.  A nested-loop join over a spilled
-// inner uses it to re-scan the outer side per chunk instead of re-reading
-// the inner's spill files once per outer row.
+inline void RecordJoinStatsAndTime(
+    const Relation& src, Relation& dst, TransactionContext& ctx,
+    std::chrono::steady_clock::time_point begin) {
+  dst.hash_joins = src.hash_joins;
+  dst.hybrid_hash_joins = src.hybrid_hash_joins;
+  dst.in_memory_hash_joins = src.in_memory_hash_joins;
+  dst.nested_loop_joins = src.nested_loop_joins;
+  dst.join_comparisons = src.join_comparisons;
+  if (ctx.execution_runtime() != nullptr) {
+    ctx.execution_runtime()->join_ms += ElapsedMs(begin);
+  }
+}
+
+template <typename MatchFn, typename MarkBuildFn, typename UnmatchedProbeFn>
+Status DispatchInMemoryHashJoin(  // NOLINT(misc-use-anonymous-namespace)
+    const Relation& left, const Relation& right, const Relation& build_side,
+    Relation& probe_side, const std::vector<slot_t>& lc,
+    const std::vector<slot_t>& rc, const std::vector<slot_t>& bc,
+    const std::vector<slot_t>& pc, const std::vector<int64_t>& bo,
+    const std::vector<int64_t>& po, bool nsk, bool po_emit, bool s_left,
+    const Row* bbase, std::vector<char>* bm, std::vector<uint64_t>* bmb,
+    size_t fbytes, bool can_par, size_t pw,
+    const std::vector<BytecodeProgram>* res, Relation* result, Status* rerr,
+    bool allow_packed, MatchFn matches, MarkBuildFn mark_build,
+    UnmatchedProbeFn unmatched) {
+  auto run = [&]<typename Key, typename Hash = std::hash<Key>>(auto kfn,
+                                                               auto sfn) {
+    return ExecuteFlatBucketJoin<Key, Hash>(
+        build_side, probe_side, pc, po_emit, s_left, bbase, bm, bmb, fbytes,
+        can_par, pw, res, result, rerr,
+        [&](const Row& r) { return sfn(r, bc); },
+        [&](const Row& r) { return kfn(r, bc, bo); },
+        [&](const Row& r) { return sfn(r, pc); },
+        [&](const Row& r) { return kfn(r, pc, po); }, matches, mark_build,
+        unmatched);
+  };
+  auto nskip = [](const Row& r, const auto& c) { return HasNullKey(r, c); };
+  if (!nsk && SingleIntegerJoinKey(left.schema, lc) &&
+      SingleIntegerJoinKey(right.schema, rc)) {
+    return run.template operator()<int64_t>(
+        [](const Row& r, const auto& c, const auto& o) {
+          return AddJoinKeyBias(IntegerJoinKey(r, c[0]), o[0]);
+        },
+        nskip);
+  }
+  if (!nsk && CompositeIntJoinKey(left.schema, lc, right.schema, rc)) {
+    if (allow_packed) {
+      if (const auto pk = BuildPackedJoinRanges(build_side, bc, bo)) {
+        return run.template operator()<int64_t>(
+            [&pk](const Row& r, const auto& c, const auto& o) {
+              return pk->Encode(r, c, o);
+            },
+            nskip);
+      }
+    }
+    constexpr auto kBadPack = static_cast<int64_t>(
+        (static_cast<uint64_t>(0x80000000ULL) << 32) | 0x80000000ULL);
+    auto fits = [](int64_t v) noexcept {
+      return v >= std::numeric_limits<int32_t>::min() &&
+             v <= std::numeric_limits<int32_t>::max();
+    };
+    auto pack2 = [](int64_t k0, int64_t k1) noexcept {
+      return static_cast<int64_t>(
+          (uint64_t{static_cast<uint32_t>(static_cast<int32_t>(k0))} << 32) |
+          uint64_t{static_cast<uint32_t>(static_cast<int32_t>(k1))});
+    };
+    auto bias2 = [](const Row& r, const auto& c, const auto& o) {
+      return std::pair{AddJoinKeyBias(IntegerJoinKey(r, c[0]), o[0]),
+                       AddJoinKeyBias(IntegerJoinKey(r, c[1]), o[1])};
+    };
+    if (bc.size() == 2 &&
+        std::ranges::all_of(build_side.InMemoryRows(), [&](const Row& row) {
+          if (HasNullKey(row, bc)) {
+            return true;
+          }
+          const auto [k0, k1] = bias2(row, bc, bo);
+          return fits(k0) && fits(k1) && pack2(k0, k1) != kBadPack;
+        })) {
+      return run.template operator()<int64_t>(
+          [&](const Row& r, const auto& c, const auto& o) noexcept {
+            const auto [k0, k1] = bias2(r, c, o);
+            return (!fits(k0) || !fits(k1)) ? kBadPack : pack2(k0, k1);
+          },
+          nskip);
+    }
+    return run.template operator()<CompositeIntKey, CompositeIntKeyHash>(
+        [](const Row& r, const auto& c, const auto& o) {
+          return EncodeCompositeIntKey(r, c, &o);
+        },
+        nskip);
+  }
+  if (!nsk && CanBorrowJoinKeys(build_side, probe_side, bc, pc, bo, po)) {
+    return run.template operator()<BorrowedJoinKey, BorrowedJoinKeyHash>(
+        [](const Row& r, const auto& c, const auto& o) {
+          return BorrowedJoinKey{.row = &r, .columns = &c, .biases = &o};
+        },
+        nskip);
+  }
+  return run.template operator()<std::string>(
+      [nsk](const Row& r, const auto& c, const auto& o) {
+        return nsk ? EncodeNullSafeJoinKey(r, c) : EncodeJoinKey(r, c, &o);
+      },
+      [nsk](const Row& r, const auto& c) { return !nsk && HasNullKey(r, c); });
+}
+
+inline size_t NestedLoopInnerChunkBytes() {
+  const auto& b = QueryMemoryBudget::Global();
+  if (b.Unlimited()) {
+    return size_t{1} << 30;
+  }
+  const size_t floor = std::min<size_t>(
+      size_t{16} << 20, std::max<size_t>(size_t{4096}, b.Limit() / 4));
+  return std::max<size_t>(floor, std::min(b.Remaining() / 2, b.Limit() / 4));
+}
+
 template <typename Fn>
 Status ForEachRowChunk(Relation& rel, size_t chunk_bytes, Fn&& fn) {
   std::vector<Row> chunk;
@@ -590,29 +826,39 @@ Status ForEachRowChunk(Relation& rel, size_t chunk_bytes, Fn&& fn) {
   size_t base = 0;
   Status first{Status::kSuccess};
   auto flush = [&] {
-    if (chunk.empty() || first != Status::kSuccess) {
+    if (chunk.empty() || !first.ok()) {
       return;
     }
     const Status st = fn(chunk, base);
     base += chunk.size();
     chunk.clear();
     charge.ReleaseAll();
-    if (st != Status::kSuccess) {
+    if (!st.ok()) {
       first = st;
     }
   };
   const Status stream = rel.ForEachRow([&](const Row& row) {
-    if (first != Status::kSuccess) {
+    if (!first.ok()) {
       return;
     }
     const size_t bytes = EstimateRowBytes(row) + 64;
     if (!chunk.empty() && charge.Bytes() + bytes > chunk_bytes) {
       flush();
     }
-    charge.Add(bytes);
+    if (!charge.TryAdd(bytes)) {
+      flush();
+      if (!first.ok()) {
+        return;
+      }
+      if (!charge.TryAdd(bytes)) {
+        chunk.push_back(row);
+        flush();
+        return;
+      }
+    }
     chunk.push_back(row);
   });
-  if (first == Status::kSuccess) {
+  if (first.ok()) {
     first = stream;
   }
   flush();

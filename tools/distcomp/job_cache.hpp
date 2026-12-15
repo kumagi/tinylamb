@@ -14,149 +14,107 @@
 #include "common/scope_exit.hpp"
 
 namespace distcomp {
-
 struct JobResult {
   std::string response;
   bool cacheable = true;
 };
-
 // Bounded LRU + in-flight deduplication cache keyed by 64-bit job_id.
-//
-// When a coordinator retries an ambiguous send/recv failure over a fresh TCP
-// connection with the same job_id:
-// - If the job is still running, the retry waits for the in-flight execution
-//   and receives its response once it finishes.
-// - If the job already completed and is still in the bounded LRU cache, the
-//   cached response is replayed immediately without re-executing the compiler.
 class JobDedupCache {
  public:
   static constexpr size_t kDefaultMaxEntries = 256;
-  static constexpr size_t kDefaultMaxBytes = size_t{256} << 20;  // 256 MiB
-
+  static constexpr size_t kDefaultMaxBytes = size_t{256} << 20;
   explicit JobDedupCache(size_t max_entries = kDefaultMaxEntries,
                          size_t max_bytes = kDefaultMaxBytes)
       : max_entries_(max_entries), max_bytes_(max_bytes) {}
-
   template <typename Fn>
   std::optional<std::string> ExecuteOrJoin(uint64_t job_id, Fn&& execute_fn) {
-    std::shared_ptr<InFlightEntry> entry;
-    bool is_leader = false;
+    std::shared_ptr<InFlight> entry;
+    bool leader = false;
     {
-      std::scoped_lock lk(mu_);
-      auto cit = completed_map_.find(job_id);
-      if (cit != completed_map_.end()) {
-        lru_list_.splice(lru_list_.begin(), lru_list_, cit->second);
-        return cit->second->response;
+      std::scoped_lock l(m_);
+      if (auto it = completed_.find(job_id); it != completed_.end()) {
+        lru_.splice(lru_.begin(), lru_, it->second);
+        return it->second->second;
       }
-      auto iit = in_flight_.find(job_id);
-      if (iit != in_flight_.end()) {
-        entry = iit->second;
-      } else {
-        entry = std::make_shared<InFlightEntry>();
-        in_flight_.emplace(job_id, entry);
-        is_leader = true;
+      auto& slot = in_flight_[job_id];
+      if (!slot) {
+        slot = std::make_shared<InFlight>();
+        leader = true;
       }
+      entry = slot;
     }
-
-    if (!is_leader) {
-      std::unique_lock lk(mu_);
-      entry->cv.wait(lk, [&] { return entry->done; });
-      if (!entry->has_response) {
-        return std::nullopt;
-      }
-      return entry->response;
+    if (!leader) {
+      std::unique_lock l(m_);
+      entry->cv.wait(l, [&] { return entry->done; });
+      return entry->ok ? std::optional(entry->response) : std::nullopt;
     }
-
-    tinylamb::ScopeExit cleanup([&] {
+    tinylamb::ScopeExit finish([&] {
       {
-        std::scoped_lock lk(mu_);
-        entry->has_response = false;
+        std::scoped_lock l(m_);
         entry->done = true;
         in_flight_.erase(job_id);
       }
       entry->cv.notify_all();
     });
-
-    std::optional<JobResult> result = execute_fn();
-    if (!result.has_value()) {
+    std::optional<JobResult> res = execute_fn();
+    if (!res) {
       return std::nullopt;
     }
-
     {
-      std::scoped_lock lk(mu_);
-      entry->response = result->response;
-      entry->has_response = true;
-      entry->done = true;
-      in_flight_.erase(job_id);
-      if (result->cacheable) {
-        InsertCompletedLocked(job_id, result->response);
+      std::scoped_lock l(m_);
+      if (res->cacheable) {
+        InsertLocked(job_id, res->response);
       }
-      cleanup.Release();
+      entry->response = res->response;
+      entry->ok = true;
     }
-    entry->cv.notify_all();
-    return std::move(result->response);
+    return std::move(res->response);
   }
-
-  [[nodiscard]] size_t CachedCount() const {
-    std::scoped_lock lk(mu_);
-    return completed_map_.size();
+  size_t CachedCount() const {
+    std::scoped_lock l(m_);
+    return completed_.size();
   }
-
-  [[nodiscard]] size_t CachedBytes() const {
-    std::scoped_lock lk(mu_);
-    return current_bytes_;
+  size_t CachedBytes() const {
+    std::scoped_lock l(m_);
+    return bytes_;
   }
-
-  [[nodiscard]] size_t InFlightCount() const {
-    std::scoped_lock lk(mu_);
+  size_t InFlightCount() const {
+    std::scoped_lock l(m_);
     return in_flight_.size();
   }
 
  private:
-  struct InFlightEntry {
+  using Entry = std::pair<uint64_t, std::string>;
+  struct InFlight {
     std::condition_variable cv;
-    bool done = false;
-    bool has_response = false;
+    bool done = false, ok = false;
     std::string response;
   };
 
-  struct CompletedEntry {
-    uint64_t job_id = 0;
-    std::string response;
-  };
-
-  void InsertCompletedLocked(uint64_t job_id, const std::string& response) {
-    if (max_entries_ == 0 || response.size() > max_bytes_) {
+  void InsertLocked(uint64_t job_id, const std::string& resp) {
+    if (max_entries_ == 0 || resp.size() > max_bytes_) {
       return;
     }
-    auto existing = completed_map_.find(job_id);
-    if (existing != completed_map_.end()) {
-      current_bytes_ -= existing->second->response.size();
-      lru_list_.erase(existing->second);
-      completed_map_.erase(existing);
+    auto drop = [&](std::list<Entry>::iterator it) {
+      bytes_ -= it->second.size();
+      completed_.erase(it->first);
+      lru_.erase(it);
+    };
+    if (auto it = completed_.find(job_id); it != completed_.end()) {
+      drop(it->second);
     }
-    while (!lru_list_.empty() &&
-           (completed_map_.size() >= max_entries_ ||
-            current_bytes_ > max_bytes_ - response.size())) {
-      const auto& back = lru_list_.back();
-      current_bytes_ -= back.response.size();
-      completed_map_.erase(back.job_id);
-      lru_list_.pop_back();
+    while (!lru_.empty() && (completed_.size() >= max_entries_ ||
+                             bytes_ > max_bytes_ - resp.size())) {
+      drop(std::prev(lru_.end()));
     }
-    lru_list_.push_front(
-        CompletedEntry{.job_id = job_id, .response = response});
-    completed_map_.emplace(job_id, lru_list_.begin());
-    current_bytes_ += response.size();
+    lru_.emplace_front(job_id, resp);
+    completed_.emplace(job_id, lru_.begin());
+    bytes_ += resp.size();
   }
-
-  size_t max_entries_;
-  size_t max_bytes_;
-  mutable std::mutex mu_;
-  std::unordered_map<uint64_t, std::shared_ptr<InFlightEntry>> in_flight_;
-  std::list<CompletedEntry> lru_list_;
-  std::unordered_map<uint64_t, std::list<CompletedEntry>::iterator>
-      completed_map_;
-  size_t current_bytes_ = 0;
+  size_t max_entries_, max_bytes_, bytes_ = 0;
+  mutable std::mutex m_;
+  std::unordered_map<uint64_t, std::shared_ptr<InFlight>> in_flight_;
+  std::list<Entry> lru_;
+  std::unordered_map<uint64_t, std::list<Entry>::iterator> completed_;
 };
-
 }  // namespace distcomp

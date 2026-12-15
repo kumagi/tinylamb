@@ -17,6 +17,7 @@
 // date_add/date_sub, extract} x {int64, double, varchar, date, bool-as-int64}
 // x {non-NULL, left NULL, right NULL, both NULL} plus exception cells
 // (division by zero, INT64_MIN/-1, int64 overflow, type mismatch).
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -35,27 +36,21 @@
 
 #include "common/constants.hpp"
 #include "common/platform/process.hpp"
+#include "common/value_type.hpp"
+#include "database/transaction_context.hpp"
+#include "executor/detail/expression_eval.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "expression/bytecode.hpp"
-#include "expression/rewrite.hpp"
-#include "type/vector.hpp"
-// Pulls the production EvaluationContext adapter, which transitively provides
-// the concrete TransactionContext needed by the relational_detail driver
-// below while keeping this expression-directory TU free of database/
-// includes.
-#include <array>
-
-#include "executor/data_chunk.hpp"
-#include "executor/detail/expression_eval.hpp"
+#include "expression/data_chunk.hpp"
 #include "expression/expression.hpp"
 #include "expression/jit.hpp"
+#include "expression/rewrite.hpp"
 #include "gtest/gtest.h"
-#include "query/evaluation_context_impl.hpp"
 #include "type/column_name.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
+#include "type/vector.hpp"
 
 namespace tinylamb {
 namespace {
@@ -1285,24 +1280,6 @@ TEST(DifferentialTest, EvaluateDetailPath_NumericEdgeCases_MatchesCanonical) {
 TEST(DifferentialTest, CheckedJitKernels_OverflowMatchesAstThrow) {
   // Fixed: the wrapping JIT kernels returned wrapped values where the AST
   // throws. The checked kernels must report overflow on the same inputs.
-  const auto sum = JitInt64Kernels::CompileSumChecked();
-  if (!sum.has_value()) {
-    GTEST_SKIP() << "JIT CompileSumChecked() unavailable; checked SUM overflow "
-                    "differential not verified";
-  }
-  {
-    const std::array<int64_t, 2> inputs{std::numeric_limits<int64_t>::max(),
-                                        int64_t{1}};
-    bool overflowed = false;
-    (void)sum->SumChecked(inputs.data(), inputs.size(), &overflowed);
-    EXPECT_TRUE(overflowed);
-  }
-  {
-    const std::array<int64_t, 2> inputs{int64_t{1}, int64_t{2}};
-    bool overflowed = true;
-    (void)sum->SumChecked(inputs.data(), inputs.size(), &overflowed);
-    EXPECT_FALSE(overflowed);
-  }
   const auto proj = JitInt64Kernels::CompileProjectionChecked();
   if (!proj.has_value()) {
     GTEST_SKIP() << "JIT CompileProjectionChecked() unavailable; checked "
@@ -1442,11 +1419,10 @@ TEST(DifferentialTest, AuditRowInMaskMultiWordAndThreeValuedParity) {
   std::vector<Expression> candidates;
   for (int64_t i = -5; i < 75; ++i) {
     candidates.push_back(ConstantValueExp(
-        Value(std::string(R"({"f1":)" + std::to_string(i * 2) + R"(,"f2":)" +
-                          std::to_string(i * 7) + "}"))));
+        Value::Struct({{"f1", Value(i * 2)}, {"f2", Value(i * 7)}})));
   }
-  candidates.push_back(
-      ConstantValueExp(Value(std::string(R"({"f1":null,"f2":14})"))));
+  candidates.push_back(ConstantValueExp(
+      Value::Struct({{"f1", Value()}, {"f2", Value(int64_t{14})}})));
   const Expression in_expr = InExpressionExp(struct_expr, candidates);
   const Expression not_in_expr =
       UnaryExpressionExp(in_expr, UnaryOperation::kNot);

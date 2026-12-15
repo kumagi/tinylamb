@@ -12,6 +12,7 @@
 #include "common/status_or.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "executor/executor_base.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/sql_engine.hpp"
@@ -703,6 +704,83 @@ TEST_F(MergeTest, MergeAndUpdateFromRejectDuplicateSetTargets) {
 
   EXPECT_FALSE(merge_res.HasValue());
   EXPECT_FALSE(upd_from_res.HasValue());
+}
+
+TEST_F(MergeTest, SelfMergeWithAliasesUpdatesAndInsertsWithoutFeedback) {
+  RunSql(engine_.get(), context_.get(),
+         "MERGE INTO tgt AS t USING tgt AS s ON t.k = s.k + 1 "
+         "WHEN MATCHED THEN UPDATE SET v = s.v;");
+
+  EXPECT_EQ((TargetRows()), (std::vector<std::string>{
+                                "1:\"old1\"", "2:\"old1\"", "3:\"old2\""}));
+
+  RunSql(engine_.get(), context_.get(),
+         "MERGE INTO tgt AS t USING (SELECT k + 10 AS k, v FROM tgt) AS s "
+         "ON t.k = s.k "
+         "WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.k, s.v);");
+
+  EXPECT_EQ((TargetRows()), (std::vector<std::string>{
+                                "1:\"old1\"", "2:\"old1\"", "3:\"old2\"",
+                                "11:\"old1\"", "12:\"old1\"", "13:\"old2\""}));
+}
+
+TEST_F(MergeTest, UnaliasedSelfMergeRejectsAmbiguousQualifierAndBareColumns) {
+  const StatusOr<QueryResult> self_qualified = engine_->Execute(
+      *context_,
+      "MERGE INTO tgt USING tgt ON tgt.k = tgt.k WHEN MATCHED THEN DELETE;");
+  const StatusOr<QueryResult> same_subquery_alias = engine_->Execute(
+      *context_,
+      "MERGE INTO tgt USING (SELECT 2 AS k) AS tgt ON tgt.k = 2 "
+      "WHEN MATCHED THEN DELETE;");
+  const StatusOr<QueryResult> bare_ambiguous = engine_->Execute(
+      *context_, "MERGE INTO tgt USING tgt ON k = k WHEN MATCHED THEN DELETE;");
+
+  ASSERT_FALSE(self_qualified.HasValue());
+  EXPECT_EQ(self_qualified.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_NE(self_qualified.GetStatus().GetMessage().find("ambiguous"),
+            std::string::npos);
+  ASSERT_FALSE(same_subquery_alias.HasValue());
+  EXPECT_EQ(same_subquery_alias.GetStatus().GetCode(),
+            StatusCode::kInvalidArgument);
+  EXPECT_NE(same_subquery_alias.GetStatus().GetMessage().find("ambiguous"),
+            std::string::npos);
+  ASSERT_FALSE(bare_ambiguous.HasValue());
+  EXPECT_EQ(bare_ambiguous.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_EQ(TargetRows(), (std::vector<std::string>{"1:\"old1\"", "2:\"old2\"",
+                                                    "3:\"old3\""}));
+}
+
+TEST_F(MergeTest, SourceMaterializationRejectsQueryMemoryBudgetExhaustion) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE big_src (k INT64, v STRING);");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE big_tgt (k INT64, v STRING);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO big_src SELECT x, REPEAT('a', 64) "
+         "FROM UNNEST(GENERATE_ARRAY(1, 64)) AS x;");
+  struct BudgetGuard {
+    size_t prev_limit;
+    explicit BudgetGuard(size_t new_limit)
+        : prev_limit(QueryMemoryBudget::Global().Limit()) {
+      QueryMemoryBudget::Global().ResetForTest(new_limit);
+    }
+    BudgetGuard(const BudgetGuard&) = delete;
+    BudgetGuard& operator=(const BudgetGuard&) = delete;
+    BudgetGuard(BudgetGuard&&) = delete;
+    BudgetGuard& operator=(BudgetGuard&&) = delete;
+    ~BudgetGuard() { QueryMemoryBudget::Global().ResetForTest(prev_limit); }
+  } budget_guard(/*new_limit=*/512);
+
+  const StatusOr<QueryResult> res = engine_->Execute(
+      *context_,
+      "MERGE INTO big_tgt USING big_src ON big_tgt.k = big_src.k "
+      "WHEN NOT MATCHED THEN INSERT (k, v) VALUES (big_src.k, big_src.v);");
+
+  ASSERT_FALSE(res.HasValue());
+  EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+  EXPECT_EQ(QueryMemoryBudget::Global().Used(), 0U);
+  EXPECT_TRUE(
+      RunSql(engine_.get(), context_.get(), "SELECT k FROM big_tgt;").empty());
 }
 
 }  // namespace tinylamb

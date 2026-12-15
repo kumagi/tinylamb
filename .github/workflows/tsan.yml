@@ -5,62 +5,57 @@ permissions:
 jobs:
   concurrency:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
-      - name: build and test concurrency subset
+      - name: build and test storage/txn/parallel-executor concurrency suites (detect_deadlocks=1)
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake clang libicu-dev
-          CC=clang CXX=clang++ cmake -S . -B build \
+          sudo apt-get install -y cmake ninja-build clang libicu-dev libzstd-dev libre2-dev
+          CC=clang CXX=clang++ cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Debug \
             -DTINYLAMB_ENABLE_TSAN=ON \
+            -DTINYLAMB_TSAN_DETECT_DEADLOCKS=ON \
             -DTINYLAMB_ENABLE_GOOGLESQL=OFF
           cmake --build build -j"$(nproc)"
-          # CamelCase gtest suite names; the old lowercase regex matched zero
-          # tests, so the job vacuously passed. Anchored to the suite start:
-          # unanchored "Transaction" also pulled in PostgresServerTest
-          # TCP-protocol tests, which are not part of the concurrency subset.
-          # Every alternative must name a suite that exists today (the old
-          # LockManager/LockWaitProgress/CacheConcurrent/PagePool/
-          # RowPageConcurrent/BPlusTreeConcurrent suites were deleted, so six
-          # of seven alternatives silently matched nothing). These are the
-          # suites whose tests spawn threads or exercise latch/MVCC/WAL/
-          # budget concurrency.
+          # Expanded concurrency & parallel execution test coverage (TST-01):
+          # covers storage, MVCC, WAL, checkpoint/recovery, LSM/HNSW indexes,
+          # memory budget/grants, SpillStore, RuntimeFilter, ParallelPool,
+          # parallel scans/joins/aggregations, and OOC pipeline suites under
+          # TSan with lock-order inversion detection enabled by default.
           ctest --test-dir build \
-            -R '^(Transaction|WriteIntentWait|CommitPublication|DurabilityBarrier|IndexReservation|QueueTable|FullScanMvccFastPath|PageManager|ParallelWork|SpillStore|Logger|TableTest|MemoryBudget|QueryGrant|QueryParallelismBudget)' \
+            -R '^(Transaction|WriteIntentWait|CommitPublication|DurabilityBarrier|QueueTable|FullScanMvccFastPath|PageManager|EvictedPageTable|RowPageWriteIntent|RowPageReservation|CheckpointManager|RecoveryManager|Logger|LsmIndex|IndexKeyHistory|IndexScanIterator|TableTest|TableIterator|MemoryBudget|ProcessMemoryAudit|QueryGrant|QueryMemory|QueryParallelismBudget|SpillStore|RuntimeFilter|ParallelWork|PlatformEnv|PlatformCpuAffinity|PlatformEventPoller|PlatformFileIo|PlatformSocket|ProcessAudit|HnswIndexTest|PipelineP3aTest|PipelineLoweringExtraTest)' \
             -j"$(nproc)" --output-on-failure --no-tests=error
 
       - name: clean root artifacts
         if: always()
         run: python3 scripts/clean_root_artifacts.py
 
-  # Lock-order (ABBA) detection needs TSan's deadlock detector, which the job
-  # above disables.  Advisory until the baseline reports are triaged.
+  # SQL, PGWire server, and database-level concurrency suites (require GoogleSQL
+  # frontend) also run under Clang TSan with detect_deadlocks=1.
   lock-order:
     timeout-minutes: 120
     runs-on: ubuntu-24.04
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
 
-      - name: build and test with detect_deadlocks=1
+      - name: build and test SQL/server/database concurrency suites with detect_deadlocks=1
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake clang libicu-dev
-          cmake -S . -B build \
+          sudo apt-get install -y cmake ninja-build clang libicu-dev libzstd-dev libre2-dev
+          CC=clang CXX=clang++ cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Debug \
             -DTINYLAMB_ENABLE_TSAN=ON \
             -DTINYLAMB_TSAN_DETECT_DEADLOCKS=ON \
-            -DTINYLAMB_ENABLE_GOOGLESQL=OFF
-          cmake --build build -j"$(nproc)"
-          # Keep this subset in sync with the concurrency job above: the
-          # QueueTable/FullScanMvccFastPath/MemoryBudget/QueryGrant/
-          # QueryParallelismBudget suites take the same latch/budget paths
-          # and run here under the deadlock detector as well.
+            -DTINYLAMB_ENABLE_GOOGLESQL=ON
+          cmake --build build -j"$(nproc)" --target \
+            postgres_server_test postgres_server_extra_test \
+            out_of_line_storage_test database_extra_test \
+            pipeline_p3a_sql_test dynamic_filter_join_test \
+            vector_test googlesql_ast_test
           ctest --test-dir build \
-            -R '^(Transaction|WriteIntentWait|CommitPublication|DurabilityBarrier|IndexReservation|QueueTable|FullScanMvccFastPath|PageManager|ParallelWork|SpillStore|Logger|TableTest|MemoryBudget|QueryGrant|QueryParallelismBudget)' \
+            -R '^(PostgresServerTest|PostgresServerExtraTest|OutOfLineStorageTest|DatabaseExtraTest|TableIncarnationTest|PipelineContextDopTest|PipelineP3aSqlTest|DynamicFilterJoinTest|HnswIndexRegressionTest|GooglesqlSessionRegistryTest)' \
             -j"$(nproc)" --output-on-failure --no-tests=error
 
       - name: Clean test database artifacts

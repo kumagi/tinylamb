@@ -1,18 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 // Contract tests for common/platform: expectations apply on Linux (epoll,
 // eventfd, accept4, tzdb), macOS (kqueue, pipe, fcntl, CFTimeZone) and
@@ -54,7 +40,6 @@
 #include "common/platform/time_format.hpp"
 #include "common/platform/time_zone.hpp"
 #include "common/random_string.hpp"
-#include "common/scope_exit.hpp"
 #include "gtest/gtest.h"
 
 #ifndef TINYLAMB_OS_WINDOWS
@@ -1058,17 +1043,15 @@ TEST(PlatformFileIoTest, UnlinkedTempFdIsCloseOnExec) {
        std::to_string(
            std::chrono::steady_clock::now().time_since_epoch().count()));
   ASSERT_TRUE(std::filesystem::create_directories(dir, ec)) << ec.message();
-  const ScopeExit remove_dir([&] {
-    std::error_code clean_ec;
-    std::filesystem::remove_all(dir, clean_ec);
-    EXPECT_FALSE(clean_ec) << clean_ec.message();
-  });
   const int fd = OpenUnlinkedTempFile(dir);
   ASSERT_GE(fd, 0) << "errno=" << errno;
-  const ScopeExit close_fd([fd] { (void)::close(fd); });
   const int flags = ::fcntl(fd, F_GETFD);
   ASSERT_GE(flags, 0);
   EXPECT_NE(flags & FD_CLOEXEC, 0);
+  (void)::close(fd);
+  std::error_code clean_ec;
+  std::filesystem::remove_all(dir, clean_ec);
+  EXPECT_FALSE(clean_ec) << clean_ec.message();
 }
 #endif
 
@@ -1089,17 +1072,12 @@ TEST(PlatformTimeFormatTest, FormatTimeIsIndependentOfAmbientLcTime) {
     }
   } restore{saved};
 
-  bool applied = false;
   for (const char* loc : {"ja_JP.utf8", "ja_JP.UTF-8", "fr_FR.utf8",
                           "fr_FR.UTF-8", "de_DE.utf8", "de_DE.UTF-8"}) {
     // NOLINTNEXTLINE(concurrency-mt-unsafe)
     if (std::setlocale(LC_TIME, loc) != nullptr) {
-      applied = true;
       break;
     }
-  }
-  if (!applied) {
-    GTEST_SKIP() << "no non-English LC_TIME locale installed";
   }
   struct tm tm{};
   GmTime(0, &tm);
@@ -1245,11 +1223,6 @@ TEST(PlatformFileIoExtraTest, MemoryMapMoveFdOpenAndDupPaths) {
       std::filesystem::temp_directory_path() / ("tl_mmap_empty_" + tag);
   const std::filesystem::path data_path =
       std::filesystem::temp_directory_path() / ("tl_mmap_data_" + tag);
-  const ScopeExit cleanup_files([&] {
-    std::error_code ec;
-    std::filesystem::remove(empty_path, ec);
-    std::filesystem::remove(data_path, ec);
-  });
   const int empty_fd = OpenFile(
       empty_path,
       {.mode = OpenMode::kReadWrite, .create = true, .truncate = true});
@@ -1259,12 +1232,8 @@ TEST(PlatformFileIoExtraTest, MemoryMapMoveFdOpenAndDupPaths) {
       data_path,
       {.mode = OpenMode::kReadWrite, .create = true, .truncate = true});
   ASSERT_GE(data_fd, 0);
-  {
-    ScopeExit close_data_fd([data_fd] { (void)CloseFile(data_fd); });
-    ASSERT_EQ(Write(data_fd, "hello", 5), 5);
-    close_data_fd.Release();
-    EXPECT_EQ(CloseFile(data_fd), 0);
-  }
+  ASSERT_EQ(Write(data_fd, "hello", 5), 5);
+  EXPECT_EQ(CloseFile(data_fd), 0);
 
   MemoryMap m_missing;
   EXPECT_NE(m_missing.Open(std::filesystem::temp_directory_path() /
@@ -1291,18 +1260,18 @@ TEST(PlatformFileIoExtraTest, MemoryMapMoveFdOpenAndDupPaths) {
   EXPECT_EQ(FdOpenStream(-1, "r"), nullptr);
   const int tmp_fd = OpenUnlinkedTempFile("");
   ASSERT_GE(tmp_fd, 0);
-  ScopeExit release_tmp([tmp_fd] { ReleaseFile(tmp_fd); });
   const int dup_fd = Dup(tmp_fd);
   ASSERT_GE(dup_fd, 0);
-  ScopeExit close_dup([dup_fd] { (void)CloseFile(dup_fd); });
   std::FILE* stream = FdOpenStream(dup_fd, "r+");
   ASSERT_NE(stream, nullptr);
-  close_dup.Release();
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
   EXPECT_EQ(std::fclose(stream), 0);
-  release_tmp.Release();
   ReleaseFile(tmp_fd);
   ReleaseFile(-1);
+
+  std::error_code ec;
+  std::filesystem::remove(empty_path, ec);
+  std::filesystem::remove(data_path, ec);
 }
 
 TEST(PlatformEnvTest, GetEnvPointerSurvivesConcurrentSetEnv) {
@@ -1326,6 +1295,79 @@ TEST(PlatformEnvTest, GetEnvPointerSurvivesConcurrentSetEnv) {
   // thread mutated and unset the variable.
   EXPECT_STREQ(ptr, "initial_value_for_thread_safety_check");
   EXPECT_FALSE(GetEnvString(kVar).has_value());
+}
+
+TEST(PlatformEnvTest, GenerationCacheTracksMutationsAndPreservesOtherPointers) {
+  const std::string suffix = tinylamb::RandomString(8);
+  const std::string var_a = "TINYLAMB_ENV_GEN_A_" + suffix;
+  const std::string var_b = "TINYLAMB_ENV_GEN_B_" + suffix;
+  const uint64_t g0 = EnvGeneration();
+
+  EXPECT_EQ(GetEnv(var_a.c_str()), nullptr);
+  EXPECT_FALSE(GetEnvString(var_a.c_str()).has_value());
+  EXPECT_EQ(EnvGeneration(), g0);
+
+  ASSERT_EQ(SetEnv(var_a.c_str(), "alpha", 1), 0);
+  const uint64_t g1 = EnvGeneration();
+  EXPECT_GT(g1, g0);
+  const char* ptr_a = GetEnv(var_a.c_str());
+  ASSERT_NE(ptr_a, nullptr);
+  EXPECT_STREQ(ptr_a, "alpha");
+  EXPECT_EQ(GetEnvString(var_a.c_str()), std::optional<std::string>("alpha"));
+  EXPECT_EQ(EnvGeneration(), g1);
+
+  std::thread mutator([&] { ASSERT_EQ(SetEnv(var_b.c_str(), "beta", 1), 0); });
+  mutator.join();
+  const uint64_t g2 = EnvGeneration();
+  EXPECT_GT(g2, g1);
+
+  const char* ptr_b = GetEnv(var_b.c_str());
+  ASSERT_NE(ptr_b, nullptr);
+  EXPECT_STREQ(ptr_b, "beta");
+  EXPECT_STREQ(ptr_a, "alpha");
+
+  ASSERT_EQ(UnsetEnv(var_a.c_str()), 0);
+  ASSERT_EQ(UnsetEnv(var_b.c_str()), 0);
+  EXPECT_GT(EnvGeneration(), g2);
+  EXPECT_EQ(GetEnv(var_a.c_str()), nullptr);
+  EXPECT_EQ(GetEnv(var_b.c_str()), nullptr);
+}
+
+TEST(PlatformProcessTest, PhysicalMemoryAndRssStayConsistentAcrossCalls) {
+  const uint64_t phys1 = PhysicalMemoryBytes();
+  const uint64_t phys2 = PhysicalMemoryBytes();
+  const uint64_t rss1 = CurrentProcessRssBytes();
+  const uint64_t rss2 = CurrentProcessRssBytes();
+
+  EXPECT_EQ(phys1, phys2);
+#if defined(__linux__) || defined(__APPLE__)
+  EXPECT_GT(phys1, 0U);
+#endif
+  if (rss1 > 0) {
+    EXPECT_GT(rss2, 0U);
+  }
+}
+
+TEST(PlatformProcessTest, EnvTruthyParsesFalseValuesCaseInsensitively) {
+  const std::string name = "TINYLAMB_ENV_TRUTHY_TEST_" +
+                           std::to_string(GetPid()) + "_" + RandomString();
+  struct Cleanup {
+    const std::string& key;
+    ~Cleanup() { (void)UnsetEnv(key.c_str()); }
+  } cleanup{name};
+
+  EXPECT_FALSE(EnvTruthy(name.c_str()));
+
+  for (const char* falsy : {"", "0", "false", "False", "FALSE", "off", "Off",
+                            "OFF", "no", "No", "NO"}) {
+    ASSERT_EQ(SetEnv(name.c_str(), falsy, 1), 0);
+    EXPECT_FALSE(EnvTruthy(name.c_str())) << "value='" << falsy << "'";
+  }
+
+  for (const char* truthy : {"1", "true", "TRUE", "on", "yes", "anything"}) {
+    ASSERT_EQ(SetEnv(name.c_str(), truthy, 1), 0);
+    EXPECT_TRUE(EnvTruthy(name.c_str())) << "value='" << truthy << "'";
+  }
 }
 
 }  // namespace

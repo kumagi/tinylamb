@@ -16,13 +16,10 @@
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
+#include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/executor_base.hpp"
-#include "executor/full_scan.hpp"
-#include "executor/projection.hpp"
-#include "executor/selection.hpp"
-#include "executor/sort.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
@@ -30,9 +27,13 @@
 #include "expression/named_expression.hpp"
 #include "gtest/gtest.h"
 #include "plan/cascades.hpp"
+#include "plan/full_scan_plan.hpp"
 #include "plan/optimizer.hpp"
+#include "plan/projection_plan.hpp"
+#include "plan/query_data.hpp"
+#include "plan/selection_plan.hpp"
+#include "plan/sort_plan.hpp"
 #include "query/googlesql_frontend.hpp"
-#include "query/query_data.hpp"
 #include "query/sql_engine.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
@@ -41,7 +42,6 @@
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {
@@ -302,20 +302,19 @@ class Phase0ContractTest : public ::testing::Test {
     return Collect(plan.Value()->EmitExecutor(*context_));
   }
   std::vector<Row> RunDirect(const Expression& predicate) {
-    Executor scan = std::make_shared<FullScan>(context_->txn_, *table_);
-    Executor filtered = std::make_shared<Selection>(
-        predicate, table_->GetSchema(), std::move(scan));
-    Executor projected = std::make_shared<Projection>(
+    Plan scan = std::make_shared<FullScanPlan>(*table_, *statistics_);
+    Plan filtered = std::make_shared<SelectionPlan>(std::move(scan), predicate,
+                                                    *statistics_);
+    Plan projected = std::make_shared<ProjectionPlan>(
+        std::move(filtered),
         std::vector<NamedExpression>{
             NamedExpression("id", ColumnValueExp("id")),
             NamedExpression("grp", ColumnValueExp("grp")),
-            NamedExpression("label", ColumnValueExp("label"))},
-        table_->GetSchema(), std::move(filtered));
-    Executor sorted = std::make_shared<SortExecutor>(
-        std::move(projected), table_->GetSchema(),
-        std::vector<SortExecutor::Key>{
-            {ColumnValueExp("id"), true, std::nullopt}});
-    return Collect(std::move(sorted));
+            NamedExpression("label", ColumnValueExp("label"))});
+    Plan sorted = std::make_shared<SortPlan>(
+        std::move(projected),
+        std::vector<SortKey>{{ColumnValueExp("id"), true, std::nullopt}});
+    return Collect(sorted->EmitExecutor(*context_));
   }
 
   std::string Explain(std::string_view sql) {

@@ -12,10 +12,12 @@
 #include <vector>
 
 #include "common/memory_budget.hpp"
+#include "common/platform/process.hpp"
 #include "common/random_string.hpp"
 #include "common/set_operation.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
+#include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "expression/aggregate_expression.hpp"
@@ -26,26 +28,25 @@
 #include "expression/function_call_expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/query_expression.hpp"
+#include "expression/statement.hpp"
 #include "expression/table_sample_spec.hpp"
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
-#include "query/fuzz_scoped_db.hpp"
 #include "query/googlesql_ast.hpp"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/join_reduction.hpp"
 #include "query/plan_cache.hpp"
-#include "query/select_rewrites.hpp"
+#include "query/scoped_db_fuzzer_util.hpp"
 #include "query/sql_engine.hpp"
-#include "query/sql_oracle_checks.hpp"
+#include "query/sql_normalizer.hpp"
+#include "query/sql_oracle_fuzzer_checks.hpp"
 #include "query/sql_session_fuzzer.hpp"
-#include "query/statement.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {
@@ -378,21 +379,17 @@ namespace {
 class ScopedEnvOverride {
  public:
   ScopedEnvOverride(const char* name, const char* value) : name_(name) {
-    // NOLINTNEXTLINE(concurrency-mt-unsafe)
-    if (const char* old = std::getenv(name)) {
+    if (const auto old = platform::GetEnvString(name); old.has_value()) {
       had_old_ = true;
-      old_ = old;
+      old_ = *old;
     }
-    // NOLINTNEXTLINE(concurrency-mt-unsafe)
-    ::setenv(name_, value, 1);
+    platform::SetEnv(name_, value, 1);
   }
   ~ScopedEnvOverride() {
     if (had_old_) {
-      // NOLINTNEXTLINE(concurrency-mt-unsafe)
-      ::setenv(name_, old_.c_str(), 1);
+      platform::SetEnv(name_, old_.c_str(), 1);
     } else {
-      // NOLINTNEXTLINE(concurrency-mt-unsafe)
-      ::unsetenv(name_);
+      platform::UnsetEnv(name_);
     }
   }
   ScopedEnvOverride(const ScopedEnvOverride&) = delete;
@@ -924,18 +921,8 @@ TEST(QueryDirectCoverageTest,
              "TINYLAMB_DISABLE_DISTINCT_ON_TOP1",
              "TINYLAMB_DISABLE_OUTER_OR_BRANCHES",
              "TINYLAMB_DISABLE_OUTER_FETCH_TIES",
-             "TINYLAMB_DISABLE_OUTER_JOIN_COUNTS",
-             "TINYLAMB_DISABLE_WINDOW_DISTINCT_INVERSE",
-             "TINYLAMB_DISABLE_NTH_NON_NULL_FRAME",
-             "TINYLAMB_DISABLE_RANGE_DISTINCT_INDEX",
-             "TINYLAMB_DISABLE_QUANTIFIED_RANGE_SUMMARY",
-             "TINYLAMB_DISABLE_DEMAND_SCALAR",
-             "TINYLAMB_DISABLE_SKYLINE_ANTIJOIN",
-             "TINYLAMB_DISABLE_INTERVAL_COUNT_SWEEP",
              "TINYLAMB_DISABLE_PACKED_ORDER_KEY",
              "TINYLAMB_DISABLE_WINDOW_HALO",
-             "TINYLAMB_DISABLE_GROUPED_JOIN_FUSION",
-             "TINYLAMB_DISABLE_BLOCK_KLEENE",
          }) {
       guards.push_back(std::make_unique<ScopedEnvOverride>(name, "1"));
     }
@@ -1000,23 +987,6 @@ TEST(QueryDirectCoverageTest,
   }
 
   TransactionContext ro = db->BeginReadOnlyContext();
-  {
-    auto inner = std::make_shared<SelectStatement>();
-    inner->SetSources({SelectSource("gp_t", "g")});
-    inner->SetSelectList({
-        NamedExpression(
-            "c1", BinaryExpressionExp(Col("g", "k"), BinaryOperation::kAdd,
-                                      ConstantValueExp(Value(1)))),
-        NamedExpression("", ColumnValueExp("*")),
-    });
-    SelectStatement outer;
-    outer.SetSources(
-        {SelectSource("", "sq1", inner, JoinType::kCross, nullptr)});
-    outer.SetSelectList({NamedExpression("c1", Col("sq1", "c1")),
-                         NamedExpression("id", Col("sq1", "id"))});
-    (void)DeferUniqueDimJoinPastGroupBy(&outer, ro);
-  }
-
   {
     auto& budget = ProcessMemoryBudget::Global();
     const size_t prev_op = budget.OpMemoryOverrideBytes();

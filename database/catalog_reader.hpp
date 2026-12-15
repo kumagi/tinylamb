@@ -16,10 +16,7 @@ namespace tinylamb {
 
 class TransactionContext;
 
-// Catalog operations available through TransactionContext: table and
-// statistics lookup, function registration, and cache invalidation. Table
-// DDL, recovery, filesystem access, and database lifecycle live on Database.
-// This interface owns no resources.
+// Non-owning catalog lookup interface exposed through TransactionContext.
 class CatalogReader {
  public:
   CatalogReader() noexcept : instance_id_(NextInstanceId()) {}
@@ -29,20 +26,20 @@ class CatalogReader {
   CatalogReader(CatalogReader&&) = delete;
   CatalogReader& operator=(CatalogReader&&) = delete;
 
-  // Monotonic per-instance identity used to key caches alongside raw
-  // CatalogReader* pointers so address reuse across destroyed catalogs cannot
-  // serve stale entries.
+  // Monotonic identity paired with raw CatalogReader* to defeat pointer reuse.
   [[nodiscard]] uint64_t CatalogInstanceId() const noexcept {
     return instance_id_;
   }
   [[nodiscard]] std::weak_ptr<const uint8_t> AliveToken() const noexcept {
     return alive_token_;
   }
-
   [[nodiscard]] virtual uint64_t CatalogEpoch() const noexcept = 0;
-
-  // Invalidates caches stamped at the current schema epoch (T485). Only
-  // readers that own a schema epoch implement this; the default is a no-op.
+  [[nodiscard]] virtual uint64_t LastCatalogCommitTimestamp() const noexcept {
+    return 0;
+  }
+  [[nodiscard]] virtual bool TracksCatalogCommitTimestamp() const noexcept {
+    return false;
+  }
   virtual void BumpCatalogEpoch() noexcept {}
 
   virtual StatusOr<bool> TableExists(TransactionContext& context,
@@ -51,10 +48,8 @@ class CatalogReader {
     if (table.HasValue()) {
       return true;
     }
-    if (table.GetStatus() == Status::kNotExists) {
-      return false;
-    }
-    return table.GetStatus();
+    return table.GetStatus() == Status::kNotExists ? StatusOr<bool>(false)
+                                                   : table.GetStatus();
   }
   virtual StatusOr<Table> GetTable(TransactionContext& context,
                                    std::string_view name) = 0;

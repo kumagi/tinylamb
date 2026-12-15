@@ -270,6 +270,7 @@ class TpcdsQueryTest : public ::testing::Test {
   std::string DumpSql(std::string_view sql) {
     TransactionContext context = database_->BeginReadOnlyContext();
     SqlEngine engine(*database_);
+    engine.SetCapturePipelineExplain(true);
     StatusOr<Executor> prepared = engine.Prepare(context, sql);
     if (!prepared.HasValue()) {
       ADD_FAILURE() << sql << " -> " << engine.LastError();

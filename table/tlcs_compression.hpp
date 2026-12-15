@@ -2,15 +2,12 @@
 #ifndef TINYLAMB_TABLE_TLCS_COMPRESSION_HPP
 #define TINYLAMB_TABLE_TLCS_COMPRESSION_HPP
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
-#include <utility>
 #include <vector>
 
 #include "common/memory_budget.hpp"
@@ -108,13 +105,6 @@ inline constexpr size_t kTemporalTextPackedBytes = 6;
     std::vector<uint8_t>* bytes_out, std::vector<uint32_t>* ends_out,
     bool lengths_only = false, std::span<const uint32_t> selected_rows = {});
 
-// Evaluates `row contains needle` directly over a front-coded dictionary block
-// without expanding row strings. Writes ascending matching row ordinals into
-// `matching_rows_out`. Returns false only on corrupt input.
-[[nodiscard]] bool MatchVarCharFrontDictContains(
-    std::span<const uint8_t> encoded, const uint8_t* nulls, uint32_t n,
-    std::string_view needle, std::vector<uint32_t>* matching_rows_out);
-
 // ============================================================================
 // 4. Bit-Packed Strided Frame-of-Reference
 //    (Compression/IntegerFrames.lean: sound_ForEnvelope, sound_StrideFactor,
@@ -205,65 +195,24 @@ inline constexpr size_t kTemporalTextPackedBytes = 6;
 // kColumnar-budgeted buffer instead of retaining a thread-local scratch.
 inline constexpr size_t kMaxRetainedZstdScratchBytes = 1U << 20U;
 
-// Owns exclusive access to the decoded Zstd payload until destroyed or
-// overwritten: either via an owned kColumnar-charged buffer or via an
-// exclusive lease on the thread-local scratch (when uncontested and
-// <= kMaxRetainedZstdScratchBytes). Holding two live frames on the same thread
-// falls back to an owned buffer for the second frame so the first frame's
-// payload is never overwritten.
+// Owns the backing buffer (and its kColumnar memory charge) when a decoded
+// Zstd frame exceeds kMaxRetainedZstdScratchBytes, or borrows a bounded
+// thread-local scratch for smaller frames.
 struct ZstdDecodedFrame {
   std::span<const uint8_t> payload;
   // NOLINTNEXTLINE(modernize-avoid-c-arrays): runtime-sized uninitialized buf.
   std::unique_ptr<uint8_t[]> owned_buf;
   ProcessMemoryCharge memory_charge{MemoryPoolKind::kColumnar};
-
-  struct BorrowedLease {
-    std::shared_ptr<void> owner;
-    std::atomic<bool>* in_use{nullptr};
-
-    BorrowedLease() = default;
-    BorrowedLease(const BorrowedLease&) = delete;
-    BorrowedLease& operator=(const BorrowedLease&) = delete;
-    BorrowedLease(BorrowedLease&& other) noexcept
-        : owner(std::move(other.owner)),
-          in_use(std::exchange(other.in_use, nullptr)) {}
-    BorrowedLease& operator=(BorrowedLease&& other) noexcept {
-      if (this != &other) {
-        Release();
-        owner = std::move(other.owner);
-        in_use = std::exchange(other.in_use, nullptr);
-      }
-      return *this;
-    }
-    ~BorrowedLease() { Release(); }
-
-    void Release() noexcept {
-      if (in_use != nullptr) {
-        in_use->store(false, std::memory_order_release);
-        in_use = nullptr;
-      }
-      owner.reset();
-    }
-  };
-  BorrowedLease scratch_lease;
 };
 
 // Scoped zero-copy variant: small frames (<= kMaxRetainedZstdScratchBytes)
-// lease the bounded thread-local scratch exclusively when uncontested, while
-// concurrent frames on the same thread and larger frames allocate a kColumnar-
-// charged owned buffer that is freed as soon as `frame_out` is destroyed.
+// reuse a bounded thread-local scratch, while larger frames reserve from
+// kColumnar and free their buffer and charge as soon as `frame_out` is
+// destroyed.
 [[nodiscard]] bool DecompressZstdFrameScoped(std::span<const uint8_t> encoded,
                                              uint8_t* inner_tag_out,
                                              uint8_t* inner_subtag_out,
                                              ZstdDecodedFrame* frame_out);
-
-// Zero-copy variant backed by a thread-local uninitialized scratch buffer
-// (avoids per-call allocation and zero-initialization; bytes are overwritten by
-// Zstd decompression). The returned span in `payload_out` remains valid until
-// the next call to `DecompressZstdFrameRaw` on the same thread.
-[[nodiscard]] bool DecompressZstdFrameRaw(
-    std::span<const uint8_t> encoded, uint8_t* inner_tag_out,
-    uint8_t* inner_subtag_out, std::span<const uint8_t>* payload_out);
 
 // Packs VARCHAR rows as `(ULEB128 len, bytes)` and compresses with Zstd.
 // Returns true iff Zstd is available and strictly smaller than `max_bytes`.
@@ -284,57 +233,6 @@ struct ZstdDecodedFrame {
     std::span<const uint8_t> packed, const uint8_t* nulls, uint32_t n,
     std::vector<uint8_t>* bytes_out, std::vector<uint32_t>* ends_out,
     bool lengths_only = false, std::span<const uint32_t> selected_rows = {});
-
-// Evaluates `row contains needle` directly over an unpacked `(len, bytes)`
-// payload without copying row strings. Returns false only on corrupt input.
-[[nodiscard]] bool MatchZstdVarCharUnpackedContains(
-    std::span<const uint8_t> packed, const uint8_t* nulls, uint32_t n,
-    std::string_view needle, std::vector<uint32_t>* matching_rows_out);
-
-// ============================================================================
-// 8. ClickstreamLayout.Storage: TieOrientation, ClockWindow, HashExceptions
-// Lean proofs:
-//   lean/TinylambOpt/ResearchProofs/ClickstreamLayout/OptimalEqualKeyOrientation.lean
-//   lean/TinylambOpt/ResearchProofs/ClickstreamLayout/ClockResidualWindow.lean
-//   lean/TinylambOpt/ResearchProofs/ClickstreamLayout/ModalHashExceptions.lean
-// ============================================================================
-struct TieOrientationPlan {
-  size_t min_bytes{0};
-  // Per-group orientation: false = forward, true = reversed.
-  std::vector<uint8_t> reversed;
-};
-
-// Two-state DP minimizing exact front-coded payload bytes (including varint
-// LCP/suffix lengths) across all tie-group forward/reverse orientations.
-[[nodiscard]] TieOrientationPlan ChooseOptimalTieOrientations(
-    std::span<const std::vector<std::string_view>> groups);
-
-struct ClockWindowPlan {
-  int64_t base{0};
-  size_t total_bytes{0};
-  size_t exception_count{0};
-};
-
-// Finds the globally optimal residual window base for fixed `bit_width`
-// (0 < bit_width < 63) by testing only `0` and `{d, d - span}` anchors,
-// pricing exact zigzag-varint base + packed slots + exception bytes.
-[[nodiscard]] ClockWindowPlan ChooseOptimalClockWindow(
-    std::span<const int64_t> deltas, unsigned bit_width,
-    size_t exception_bytes);
-
-struct HashExceptionsTable {
-  std::vector<uint64_t> mode_hash_by_code;
-  // Used when codes are sparse (max_code >> n) to keep memory O(n).
-  std::unordered_map<uint32_t, uint64_t> sparse_mode_hash_by_code;
-  // Sorted by row_id ascending: (row_id, actual_hash) for non-mode rows.
-  std::vector<std::pair<uint32_t, uint64_t>> exceptions;
-
-  [[nodiscard]] uint64_t HashAt(uint32_t row, uint32_t code) const noexcept;
-};
-
-// Builds per-code mode hash predictor and minimal exception list.
-[[nodiscard]] HashExceptionsTable EncodeHashExceptions(
-    std::span<const uint32_t> codes, std::span<const uint64_t> hashes);
 
 }  // namespace tinylamb::tlcs_compression
 

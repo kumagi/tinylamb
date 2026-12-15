@@ -125,13 +125,13 @@ SQL のフィルタでは `TRUE` だけが選択される。`FALSE` と `NULL` �
 
 ここで $G_q$ は QueryMemoryCoordinator が管理するクエリ単位の入場 grant、$B_{op}$ は QueryMemoryGrant から個々の演算子へ分配されるバイト予算を表す。既定のパイプライン／OOC 実行では `ProcessMemoryBudget`（`common/memory_budget.hpp`：`kStorage`/`kColumnar`/`kQuery`/`kTx` プール）と `QueryMemoryCoordinator` / `QueryMemoryGrant`（`common/query_grant.hpp`）がクエリごとの入場制御（$G_q$）と演算子予算配分（$B_{op}$、メモリ不足時の `ReclaimStage` 回収および `kMemoryLimitExceeded` 返却）を担う（[ADR 0003](../adr/0003-memory-budget-thresholds.md)、[ADR 0004](../adr/0004-query-memory-grants.md)）。
 
-旧経路向けには `QueryMemoryBudget`（`executor/query_memory.hpp`）も `kQuery` プールの窓口として残る。行の概算サイズは、固定長値、文字列の内容、配列要素などを合計して求める。メモリアロケータが実際に確保した量とは一致しないが、すべての演算子が同じ尺度で判断するための近似値になる。
+旧経路向けには `QueryMemoryBudget`（`executor/detail/query_memory.hpp`）も `kQuery` プールの窓口として残る。行の概算サイズは、固定長値、文字列の内容、配列要素などを合計して求める。メモリアロケータが実際に確保した量とは一致しないが、すべての演算子が同じ尺度で判断するための近似値になる。
 
 `QueryMemoryCharge` は、予約済みのバイト数を RAII で管理する。オブジェクトの破棄、ムーブ、明示的な解放のいずれでも二重計上を避ける。問い合わせが失敗または早期終了した場合も、予約量を全量返却する。
 
 ## 8. 演算子単位のメモリ予約
 
-`OperatorMemoryReservation` は現行コードに存在しない。既定経路の作業メモリ予算は `common/memory_budget.hpp`、`common/query_grant.hpp` と各演算子のメモリ方針を参照する。旧経路については `executor/query_memory.hpp` も参照する。
+`OperatorMemoryReservation` は現行コードに存在しない。既定経路の作業メモリ予算は `common/memory_budget.hpp`、`common/query_grant.hpp` と各演算子のメモリ方針を参照する。旧経路については `executor/detail/query_memory.hpp` も参照する。
 
 ## 9. `SpillStore` / OOC 部品 と旧 `SpillFile`
 

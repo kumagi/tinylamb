@@ -32,12 +32,13 @@
 #include "common/digest.hpp"
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
+#include "common/spill/spill_store.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "page/page_manager.hpp"
-#include "query/fuzz_scoped_db.hpp"
+#include "query/scoped_db_fuzzer_util.hpp"
 #include "query/sql_engine.hpp"
-#include "query/sql_ooc_query_gen.hpp"
+#include "query/sql_ooc_fuzzer_query_gen.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
 
@@ -1416,8 +1417,7 @@ class OocSession {
   std::string OpCommit() {
     const Status st = ActiveContext().PreCommit();
     if (st != Status::kSuccess) {
-      if ((injecting_ || TempCapped()) &&
-          TolerableUnderInjection(st.GetCode())) {
+      if (injecting_ && TolerableUnderInjection(st.GetCode())) {
         return ResolveAmbiguousCommit(st);
       }
       return "PreCommit failed: " + ToString(st) + "\n";
@@ -1604,9 +1604,8 @@ class OocSession {
     }
     const Status st = db_->CompactTableToTlcs(ActiveContext(), t->name);
     if (st != Status::kSuccess) {
-      if (st.GetCode() == StatusCode::kNotImplemented ||
-          ((injecting_ || TempCapped()) &&
-           TolerableUnderInjection(st.GetCode()))) {
+      if ((injecting_ || TempCapped()) &&
+          TolerableUnderInjection(st.GetCode())) {
         Bump(&OocStats::tolerated_failures);
         DisarmAndDetect();
         return OpAbort("post-compact-failure abort");
@@ -2813,10 +2812,12 @@ class OocSession {
     if (stats_ != nullptr) {
       stats_->max_deleted_fds = std::max(stats_->max_deleted_fds, fds);
     }
-    // The database itself owns a few unlinked files (private spill of
-    // uncommitted pages, replaced TLCS images); statement-scoped ones must
-    // not pile up on top of them.
-    constexpr int kFdSlack = 12;
+    // The database itself owns up to 3 long-lived multi-stripe SpillStores
+    // (PageManager uncommitted spill, TransactionManager write-set and version
+    // spill, each up to SpillStore::kDefaultStripeCount stripes) plus replaced
+    // TLCS images; statement-scoped spill stores must not pile up on top.
+    constexpr int kFdSlack =
+        static_cast<int>(SpillStore::kDefaultStripeCount) * 3 + 12;
     if (fds > fd_baseline_ + kFdSlack) {
       return "unlinked temp files pile up: " + std::to_string(fds) +
              " descriptors of deleted files are open after op `" +
@@ -4022,13 +4023,54 @@ struct PoolUsage {
   }
 };
 
+// Reclaim process-global kColumnar caches (parse cache, prepared plan cache,
+// JIT/compiled-expression caches, shared dense payloads) before snapshotting
+// pool usage for DriftReport so benign cross-session cache residency does not
+// look like a session leak while genuine un-reclaimable leaks still surface.
+void ReclaimProcessCachesBeforeDriftCheck() {
+  ProcessMemoryBudget& b = ProcessMemoryBudget::Global();
+  if (b.ColumnarUsed() == 0) {
+    return;
+  }
+  const size_t soft = b.SoftLimit();
+  if (b.Unlimited() || soft == 0 ||
+      soft >= std::numeric_limits<size_t>::max()) {
+    return;
+  }
+  const size_t probe = soft + 1;
+  if (b.TryReserveWithReclaim(MemoryPoolKind::kQuery, probe, nullptr)) {
+    b.Release(MemoryPoolKind::kQuery, probe);
+  }
+}
+
 std::string DriftReport(const PoolUsage& before) {
   if (EnvU64("TINYLAMB_OOC_FUZZ_NO_LEAK_CHECK", 0) != 0) {
     return "";
   }
-  const PoolUsage after = PoolUsage::Now();
+  PoolUsage after = PoolUsage::Now();
   if (after == before) {
     return "";
+  }
+  const auto non_columnar_equal = [](const PoolUsage& a, const PoolUsage& b) {
+    return a.storage == b.storage && a.query == b.query && a.tx == b.tx &&
+           a.emergency == b.emergency;
+  };
+  // Process-global ReclaimStage::kColumnar caches (parse cache, prepared plan
+  // cache, JIT/expression cache, shared dense payloads) may shrink under OOC
+  // pressure or grow with reclaimable entries across a session. Only invoke
+  // reclaim when columnar usage grew above `before` so warm caches stay hot
+  // across repeated minimizer replays, while un-reclaimable columnar leaks and
+  // any drift in storage/query/tx/emergency pools still fail strictly.
+  if (non_columnar_equal(after, before)) {
+    if (after.columnar <= before.columnar) {
+      return "";
+    }
+    ReclaimProcessCachesBeforeDriftCheck();
+    after = PoolUsage::Now();
+    if (non_columnar_equal(after, before) &&
+        after.columnar <= before.columnar) {
+      return "";
+    }
   }
   std::string report =
       "memory pool accounting drifted across the session: before {" +

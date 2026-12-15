@@ -2,18 +2,22 @@
 
 Memo + transformation/implementation rules. `plan/` holds logical plan info;
 concrete `EmitExecutor` bodies live in `executor/relational_factory.cpp`
-(V4 split — see `executor/AGENTS.md`).
+(see `executor/AGENTS.md`; `hash_join_mode.hpp` moved to `executor/detail/` in
+Wave 10, resolving V4 layering debt).
 
 ## Key files
 
-- `plan.hpp` (`PlanBase`: `EmitExecutor/ScanSource/GetStats/GetSchema/
-  AccessRowCount/EmitRowCount/IsOrderedBy/OrderIsMeasured/EnforcesLimit/Dump`
-  and parameter-slot / distinct / collation / EXPLAIN metadata) + one
-  `*_plan.{hpp,cpp}` per operator (full/index/index-only/bitmap/minmax scan,
-  projection, selection, product, merge-join, sort, topn, limit, aggregation,
-  distinct, set-op, values, unnest, apply, recursive-cte, …) +
-  `relational_plan.hpp` (`RelationalPlan{SelectStatement + output_schema}` —
-  the un-lowered physical shape chosen through the memo).
+- `plan.hpp` (`PlanBase`: `NodeKind` (`enum class PlanKind : uint8_t`),
+  `EmitExecutor/ScanSource/GetStats/GetSchema/AccessRowCount/EmitRowCount/
+  IsOrderedBy/OrderIsMeasured/EnforcesLimit/Dump` and parameter-slot /
+  distinct / collation / EXPLAIN metadata) + one `*_plan.{hpp,cpp}` per operator
+  (full/index/index-only/bitmap/minmax/multi-index-covering scan, projection,
+  selection, product, merge-join, sort, topn, limit, aggregation, distinct,
+  set-op, values, unnest, apply, recursive-cte, …) + `relational_plan.hpp`
+  (`RelationalPlan{SelectStatement + output_schema}` — the un-lowered physical
+  shape chosen through the memo). Every `PlanBase` subclass overrides
+  `NodeKind()` so callers (`pipeline_lowering`, `rpt_transfer_pass`) dispatch
+  via `PlanKind` without RTTI `dynamic_cast`s.
 - `full_scan_plan.{hpp,cpp}` — `FullScanPlan` plus the **clustered index
   order** claim: `ClusteredOrderColumn(table, stats)` returns the single column
   whose stored ascending order a plain scan can *prove* (unique single-column
@@ -29,12 +33,16 @@ concrete `EmitExecutor` bodies live in `executor/relational_factory.cpp`
   discount (projection/selection/limit forward it).
 - `collation_property` contract: `SortKey`/`TopNKey` carry the collation
   their expression resolves to (`expression/collation.hpp`) and override
-  `PlanBase::OrderCollation()`; `PhysicalProperties::collation` (empty = the
-  engine default, i.e. binary) travels in `Key()` and EXPLAIN, and
-  `SatisfiesOrderingCollation(plan, required)` decides whether a delivered
-  order may serve a requirement — a case-insensitive order is *not* a binary
-  order, so `ORDER BY x COLLATE 'und:ci'` never folds into a scan/index order.
-  The row-shaping wrappers (projection/selection/limit) forward the claim.
+  `PlanBase::OrderCollation()` (`MergeJoinPlan` propagates `OrderCollation()`
+  and `MergeJoinAlternative` assigns per-key `SortKey::collation`);
+  `PhysicalProperties::collation` (empty = the engine default, i.e. binary)
+  travels in `Key()` and EXPLAIN, and `SatisfiesOrderingCollation(plan,
+  required)` decides whether a delivered order may serve a requirement — a
+  case-insensitive order is *not* a binary order, so `ORDER BY x COLLATE
+  'und:ci'` never folds into a scan/index order. The row-shaping wrappers
+  (projection/selection/limit) forward the claim. Dead `PhysicalProperties`
+  fields (`distribution`, `partition_by`, `bloom_filter_keys`, `is_unique`,
+  `join_multiplicity`) have been removed from both the struct and `Key()`.
   Test: `./build/collation_property_test`.
 - `sort_plan.{hpp,cpp}` — one logical ORDER BY, two memory shapes:
   `BufferedSortPlan` (in memory) and `ExternalMergeSortPlan` (sorted runs +
@@ -72,11 +80,12 @@ concrete `EmitExecutor` bodies live in `executor/relational_factory.cpp`
   The `aggregation` implementation rule builds the payload from the node's
   `grouping_sets`/`partition_by` and offers hash + sort always, and the stream
   shape only when the child already delivers the group-key order
-  (`ChildDeliversGroupKeyOrder`). The choice between the two grouped shapes is
-  that memory contract priced as a cost: the hash alternative is one pass plus
-  the spill its own group table would need (`EstimateMemorySpillCost` over
-  `AggregateMemoryBudget()`), so it wins while the estimated groups fit
-  `AggregateGroupCapacity()` and the sort runs win once they do not. Each plan
+  (`ChildDeliversGroupKeyOrder`). Both grouped shapes price their spill
+  symmetrically with `EstimateMemorySpillCost` (`O(N * log_F(N / M))` over
+  `AggregateMemoryBudget()`): neither pays spill while estimated groups fit
+  `AggregateGroupCapacity()`, partitioned hash stays cheaper when unordered
+  output is requested, and sort runs win when group-key order avoids a
+  downstream `Sort` enforcer. Each plan
   type owns one half of the policy (`HashAggregatePlan::SpillPartitionCount`,
   `SortAggregatePlan::SpillThresholdRows` / `MergeWindowRows`) and the factory
   hands each half to its own operator.
@@ -85,7 +94,24 @@ concrete `EmitExecutor` bodies live in `executor/relational_factory.cpp`
   SearchEngine/PhysicalProperties/ImplementationRule/BestPlan`. Groups are
   keyed by relation-set + tag; each `Group` owns its scan filter so
   alternatives stay semantically identical; expression cap 4096 degrades
-  gracefully (`Degraded`).
+  gracefully (`Degraded`). `Memo::CutConnected(left_mask, within_mask)` rejects
+  hyperedges spanning outside `within_mask` (`(mask & ~within_mask) == 0`);
+  `cascades.cpp` and `cascades_predicate_rules.cpp` support `ValueType::kBytes`
+  constant/predicate rules and propagate errors cleanly via `StatusOr` (no
+  `CHECK_MSG` abort). `PlanAlternative::child_cost_override` +
+  `BestPlan::children_cost` allow `IndexJoin`, `LateMaterializationJoin`, and
+  `Limit(Sort->TopN)` to price local work without double-counting child costs.
+- `product_plan.{hpp,cpp}` — `ProductPlan::HasExplicitBuildSide()` and
+  `ProductPlan::BuildLeft()` are the single source of truth for HashJoin
+  build-side orientation shared across `ProductPlan`, `implementation_rules.cpp`,
+  `rpt_transfer_pass.cpp`, and `pipeline_lowering.cpp`. HashJoin hybrid spill
+  thresholding uses `QueryMemoryBudget::Global().Limit()` and
+  `RuleContext::operator_memory_budget_bytes` (`ShouldUseHybridHashJoinForPlan`),
+  avoiding non-deterministic `Used()` heuristics while retaining only the
+  `HashJoinMode` enum from `executor/detail/hash_join_mode.hpp`.
+- `rpt_transfer_pass.{hpp,cpp}` — RPT semi-join transfer pass dispatches over
+  `PlanBase::NodeKind()` across all 35 `PlanKind`s, guards `Interval` /
+  `Collation` / `TextDomain` compatibility, and uses `ProductPlan::BuildLeft()`.
 - `window_plan.{hpp,cpp}` — one kWindow node, two memory shapes.
   `WindowMemoryPolicy{memory_budget_bytes, spill_partition_count}` is the only
   per-shape logical information: `WindowRowCapacity` turns the budget into a row
@@ -147,26 +173,26 @@ concrete `EmitExecutor` bodies live in `executor/relational_factory.cpp`
   `product_plan.cpp`, so both never disagree). Neither layer names a filter or
   reduction shape — that is an executor decision.
 - `optimizer.{hpp,cpp}` (`Optimizer/OptimizerOptions`) — entry point; reads
-  `query/query_data` and (read-only, allowlisted V3') `query/statement.hpp`
-  for decorrelation analysis. Execution stays in `subquery_runtime`.
+  `plan/query_data.{hpp,cpp}` (moved from `query/` in Wave 10) and
+  `expression/statement.hpp` for decorrelation analysis. Execution stays in
+  `subquery_runtime`.
 
 ## Normative doc
 
 `docs/cascades_optimizer.md` (+ `docs/optimizer_improvements.md`,
 `docs/optimizer_rule_audit.md`; open items tracked in `TODO.md` and `ooca-v2.md`).
 
-Execution note: by default (`TINYLAMB_EXEC_ENGINE != legacy`), `SqlEngine`
-lowers the chosen `Plan` via `executor/pipeline_lowering.hpp` (or
-`query/grouped_pipeline_lowering.hpp` for grouped routes) rather than calling
-`PlanBase::EmitExecutor` directly.
+Execution note: `SqlEngine` lowers non-grouped physical `Plan`s via
+`executor/pipeline_lowering.hpp` (and uses
+`query/grouped_pipeline_lowering.hpp` or the relational path for grouped
+routes); retired physical `Plan` nodes calling `PlanBase::EmitExecutor` in
+`executor/relational_factory.cpp` likewise delegate through `EmitViaPipeline`.
 
-Remaining allowlisted edges: `plan/* -> query/query_data.hpp` (same CMake
-target), `plan/{product_plan,implementation_rules}.cpp ->
-executor/hash_join_mode.hpp` (cost-estimation helper location debt, V4),
-`plan/implementation_rules.cpp -> executor/detail/scan_filter.hpp` is a legal
-downward plan-to-relational dependency, not an allowlisted violation.
-`JoinKind` itself lives in `common/join_kind.hpp`; `executor/join_kind.hpp`
-is a compat include.
+Layering status (Wave 10): **zero** allowlisted upward edges remain from
+`plan/`. `plan/query_data.hpp` (same layer), `executor/detail/hash_join_mode.hpp`
+(`HashJoinMode` enum), `expression/statement.hpp`, and
+`executor/detail/scan_filter.hpp` are all intra-layer or downward dependencies.
+`JoinKind` lives in `common/join_kind.hpp`.
 
 Test: `./build/plan_test`, `optimizer_test` (`optimizer_test_part*.cpp`),
 `cascades_test` (`cascades_test_part*.cpp`),

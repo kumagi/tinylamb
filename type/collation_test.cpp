@@ -4,15 +4,17 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cmath>
 #include <limits>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/status_or.hpp"
+#include "common/value_type.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {
@@ -186,10 +188,18 @@ TEST(CollationTest, NonAsciiAndIntervalTextKeepTheirExistingOrder) {
 }
 
 TEST(CollationTest, CollatedEnumStringsFallBackToByteOrder) {
-  // The compliance catalog ranks TestEnum members by a fixed table. That
-  // ranking is byte-based, so it survives the binary collation and is
-  // deliberately bypassed once the text is folded (folding would miss every
-  // literal).
+  EXPECT_LT(CompareWithCollation(Value("TESTENUM0"), Value("TESTENUMNEGATIVE")),
+            0);
+
+  constexpr std::array<std::pair<std::string_view, int>, 5> kTestEnums{{
+      {"TESTENUMNEGATIVE", 0},
+      {"TESTENUM0", 1},
+      {"TESTENUM1", 2},
+      {"TESTENUM2", 3},
+      {"TESTENUM2147483647", 4},
+  }};
+  const ScopedComplianceEnumRanks enum_scope(kTestEnums);
+
   EXPECT_LT(CompareWithCollation(Value("TESTENUMNEGATIVE"), Value("TESTENUM0")),
             0);
   // Once folded, the same member in another case is a peer: the fixed
@@ -359,6 +369,27 @@ TEST(CollationTest, IntervalIgnoresCaseInsensitiveCollationFolding) {
   EXPECT_FALSE(equal_diff_case_plain);
   EXPECT_TRUE(EqualUnderCollation(interval, interval));
   EXPECT_NE(interval.AsStringView(), interval_same_eq.AsStringView());
+}
+
+TEST(CollationTest, JsonIgnoresCaseInsensitiveCollationFolding) {
+  const Value json_upper = Value(R"({"Key":"Val"})").WithJson();
+  const Value json_lower = Value(R"({"key":"val"})").WithJson();
+
+  const Value applied = ApplyCollation(json_upper, Collation::kCaseInsensitive);
+  const int cmp_ci = CompareUnderCollation(json_upper, json_lower,
+                                           Collation::kCaseInsensitive);
+  const bool eq_ci_vs_ci_plain =
+      EqualUnderCollation(json_upper, Ci(R"({"key":"val"})"));
+  SortKeyOrder order(true, true, Collation::kCaseInsensitive);
+  const Status obs_st = order.Observe(json_upper);
+
+  EXPECT_TRUE(applied.IsJson());
+  EXPECT_EQ(applied.AsStringView(), R"({"Key":"Val"})");
+  EXPECT_EQ(cmp_ci, CompareForOrderBy(json_upper, json_lower));
+  EXPECT_NE(cmp_ci, 0);
+  EXPECT_FALSE(eq_ci_vs_ci_plain);
+  EXPECT_TRUE(EqualUnderCollation(json_upper, json_upper));
+  EXPECT_EQ(obs_st, Status::kSuccess);
 }
 
 }  // namespace tinylamb

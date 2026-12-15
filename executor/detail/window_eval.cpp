@@ -5,32 +5,26 @@
 #include <array>
 #include <atomic>
 #include <bit>
-#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
-#include <exception>
-#include <functional>
-#include <iomanip>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <ranges>
 #include <span>
-#include <sstream>
 #include <stdexcept>
 #include <string>
-#include <thread>
-#include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
-#include "common/constants.hpp"
+#include "common/hash.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/extended_float.hpp"
 #include "common/platform/int128_conversion.hpp"
@@ -38,34 +32,29 @@
 #include "common/query_parallelism.hpp"
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
+#include "common/value_type.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/detail/columnar_table.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/flat_int_key_map.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/relational_sort_limit.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/window_eval_internal.hpp"
-#include "executor/query_memory.hpp"
 #include "expression/aggregate_expression.hpp"
-#include "expression/array_expression.hpp"
 #include "expression/binary_expression.hpp"
-#include "expression/case_expression.hpp"
 #include "expression/cast_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
-#include "expression/function_call_expression.hpp"
-#include "expression/in_expression.hpp"
 #include "expression/interval_expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
-#include "expression/unary_expression.hpp"
+#include "expression/statement.hpp"
 #include "expression/window_function_expression.hpp"
-#include "query/statement.hpp"
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/date.hpp"
@@ -74,9 +63,54 @@
 #include "type/schema.hpp"
 #include "type/type.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb::relational_detail {
+
+namespace {
+
+namespace R = std::ranges;
+using VT = ValueType;
+using WFBT = WindowFrameBoundType;
+using WFE = WindowFrameExclusion;
+using WFU = WindowFrameUnit;
+using WExpr = WindowFunctionCallExpression;
+using I128 = platform::Int128;
+using ExtF = platform::ExtendedFloat;
+using WLayout = WindowOrderLayout;
+using WPart = WindowPartitionLayout;
+using std::optional;
+using std::span;
+using std::string;
+using std::vector;
+
+enum class PrefixFrameMode { kWholePartition, kRows, kPeer };
+enum class PrefixOp { kCount, kSum, kAvg, kMin, kMax };
+
+constexpr auto kRelaxed = std::memory_order_relaxed;
+constexpr int64_t kMaxI64 = std::numeric_limits<int64_t>::max();
+constexpr int64_t kMinI64 = std::numeric_limits<int64_t>::min();
+
+inline Status CheckTimeout() {
+  return Transaction::CheckThreadStatementTimeout();
+}
+inline uint64_t U64(int64_t v) { return static_cast<uint64_t>(v); }
+inline bool TimedOut() { return CheckTimeout() != Status::kSuccess; }
+
+inline WindowRuntime MakeRuntime(TransactionContext& ctx, const Scope* outer,
+                                 const CteMap& ctes, const Schema& schema,
+                                 bool uniform = false) {
+  return {.context = ctx,
+          .outer = outer,
+          .ctes = &ctes,
+          .schema = &schema,
+          .uniform_cell_types = uniform};
+}
+
+inline size_t RowWorkers(size_t n) {
+  return n >= 4096 ? ParallelWorkerCount(n / 2048) : 1;
+}
+
+}  // namespace
 
 // Hash of a PARTITION BY key tuple. It only has to agree with the partition
 // equality in the safe direction -- equal tuples must hash equally. Every
@@ -87,201 +121,125 @@ namespace tinylamb::relational_detail {
 // (which canonicalizes NULL, NaN, and interval values). A collision (e.g. a
 // case-sensitive VARCHAR pair, or an INT64 and a UINT64 sharing bits) is
 // harmless because PartitionKeyEq still decides.
-size_t WindowPartitionKeyHash(const std::vector<Value>& key) {
+size_t WindowPartitionKeyHash(const vector<Value>& key) {
   uint64_t hash = 0x9e3779b97f4a7c15ULL;
   // EqualUnderCollation folds BOTH sides when either operand is CI, and
   // ignores collation tags when comparing binary vs untagged strings. Hash
-  // every non-interval VARCHAR with HashFoldedForCollation directly so equal
-  // tuples always land in the same bucket.
+  // every non-interval VARCHAR (including nested STRUCT/ARRAY fields) with
+  // HashWindowValue so equal tuples always land in the same bucket.
   for (const Value& value : key) {
-    const uint64_t h = (value.type == ValueType::kVarChar && !value.IsNull() &&
-                        !value.IsInterval())
-                           ? HashFoldedForCollation(value.value.varchar_value)
-                           : static_cast<uint64_t>(std::hash<Value>()(value));
-    hash ^= h + 0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2);
+    hash = HashCombine64(hash, HashWindowValue(value));
   }
   return static_cast<size_t>(hash);
 }
 
+const vector<Expression>* FindSharedPartitionKey(
+    span<const WindowFunctionCallExpression* const> calls) {
+  const vector<Expression>* shared = nullptr;
+  for (const WindowFunctionCallExpression* call : calls) {
+    if (call == nullptr) {
+      return nullptr;
+    }
+    const vector<Expression>& partition_by = call->partition_by;
+    if (shared == nullptr) {
+      shared = &partition_by;
+      continue;
+    }
+    if (partition_by.size() != shared->size()) {
+      return nullptr;
+    }
+    for (size_t i = 0; i < partition_by.size(); ++i) {
+      const string left =
+          partition_by[i] == nullptr ? string() : partition_by[i]->ToString();
+      const string right =
+          (*shared)[i] == nullptr ? string() : (*shared)[i]->ToString();
+      if (left != right) {
+        return nullptr;
+      }
+    }
+  }
+  return shared;
+}
+
 namespace {
+
 using FrameBounds = std::pair<size_t, size_t>;
-}  // namespace
-namespace {
+using WindowNodeMap = std::map<const WExpr*, size_t>;
+using ReplacementMap = std::unordered_map<const WExpr*, Expression>;
 
-using WindowNodeMap = std::map<const WindowFunctionCallExpression*,
-                               size_t>;  // sorted: stable $win naming
-
-const WindowFunctionCallExpression* AsWindow(const Expression& expression) {
-  if (expression && expression->Type() == TypeTag::kWindowFunctionExp) {
-    return dynamic_cast<const WindowFunctionCallExpression*>(
-        expression
-            .get());  // NOLINT(cppcoreguidelines-pro-type-static-cast-downcast)
-  }
-  return nullptr;
+Status InvalidArg(const string& msg) {
+  return StatusError(StatusCode::kInvalidArgument, msg);
 }
 
-void CollectWindows(const Expression& expression, WindowNodeMap* found) {
-  if (!expression) {
-    return;
-  }
-  if (const auto* window = AsWindow(expression)) {
-    if (!found->contains(window)) {
-      (*found)[window] = found->size();
-    }
-    return;  // nested OVER calls are invalid SQL; do not descend
-  }
-  switch (expression->Type()) {
-    case TypeTag::kBinaryExp:
-      CollectWindows(expression->AsBinaryExpression().Left(), found);
-      CollectWindows(expression->AsBinaryExpression().Right(), found);
-      break;
-    case TypeTag::kUnaryExp:
-      CollectWindows(expression->AsUnaryExpression().Child(), found);
-      break;
-    case TypeTag::kCaseExp: {
-      const auto& value = expression->AsCaseExpression();
-      for (const auto& [condition, result] : value.when_clauses_) {
-        CollectWindows(condition, found);
-        CollectWindows(result, found);
-      }
-      CollectWindows(value.else_clause_, found);
-      break;
-    }
-    case TypeTag::kInExp: {
-      const auto& value = expression->AsInExpression();
-      CollectWindows(value.child_, found);
-      for (const Expression& item : value.list_) {
-        CollectWindows(item, found);
-      }
-      break;
-    }
-    case TypeTag::kFunctionCallExp:
-      for (const Expression& argument :
-           expression->AsFunctionCallExpression().Args()) {
-        CollectWindows(argument, found);
-      }
-      break;
-    case TypeTag::kArrayExp:
-      for (const Expression& element :
-           expression->AsArrayExpression().Elements()) {
-        CollectWindows(element, found);
-      }
-      break;
-    case TypeTag::kCastExp:
-      CollectWindows(expression->AsCastExpression().Child(), found);
-      break;
-    default:
-      break;
-  }
+Status InfError(const string& msg) {
+  return StatusError(StatusCode::kIsInfinity, msg);
 }
 
-bool ContainsWindow(const Expression& expression) {
+Expression WalkWindowExpr(const Expression& expr, const ReplacementMap* map,
+                          WindowNodeMap* found) {
+  if (!expr) {
+    return expr;
+  }
+  if (expr->Type() == TypeTag::kWindowFunctionExp) {
+    const auto* w =
+        dynamic_cast<const WindowFunctionCallExpression*>(expr.get());
+    if (found != nullptr && w != nullptr) {
+      found->try_emplace(w, found->size());
+    }
+    if (map != nullptr && w != nullptr) {
+      if (const auto it = map->find(w); it != map->end()) {
+        return it->second;
+      }
+    }
+    return expr;
+  }
+  const TypeTag tag = expr->Type();
+  if (tag != TypeTag::kBinaryExp && tag != TypeTag::kUnaryExp &&
+      tag != TypeTag::kCaseExp && tag != TypeTag::kInExp &&
+      tag != TypeTag::kFunctionCallExp && tag != TypeTag::kArrayExp &&
+      tag != TypeTag::kCastExp) {
+    return expr;
+  }
+  vector<Expression> ch = ExpressionChildren(expr);
+  bool changed = false;
+  for (Expression& c : ch) {
+    Expression m = WalkWindowExpr(c, map, found);
+    if (m != c) {
+      changed = true;
+      c = std::move(m);
+    }
+  }
+  return (map != nullptr && changed)
+             ? WithExpressionChildren(expr, std::move(ch))
+             : expr;
+}
+
+void CollectWindows(const Expression& e, WindowNodeMap* out) {
+  WalkWindowExpr(e, nullptr, out);
+}
+bool ContainsWindow(const Expression& e) {
   WindowNodeMap found;
-  CollectWindows(expression, &found);
+  CollectWindows(e, &found);
   return !found.empty();
 }
-
-using ReplacementMap =
-    std::unordered_map<const WindowFunctionCallExpression*, Expression>;
-
-Expression Rebuild(const Expression& expression, const ReplacementMap& map);
-
-std::vector<Expression> RebuildAll(const std::vector<Expression>& items,
-                                   const ReplacementMap& map) {
-  std::vector<Expression> out;
-  out.reserve(items.size());
-  for (const Expression& item : items) {
-    out.push_back(Rebuild(item, map));
-  }
-  return out;
+Expression Rebuild(const Expression& e, const ReplacementMap& map) {
+  return WalkWindowExpr(e, &map, nullptr);
 }
 
-Expression Rebuild(const Expression& expression, const ReplacementMap& map) {
-  if (!expression) {
-    return expression;
-  }
-  if (const auto* window = AsWindow(expression)) {
-    const auto found = map.find(window);
-    return found != map.end() ? found->second : expression;
-  }
-  switch (expression->Type()) {
-    case TypeTag::kBinaryExp:
-      return BinaryExpressionExp(
-          Rebuild(expression->AsBinaryExpression().Left(), map),
-          expression->AsBinaryExpression().Op(),
-          Rebuild(expression->AsBinaryExpression().Right(), map));
-    case TypeTag::kUnaryExp:
-      return UnaryExpressionExp(
-          Rebuild(expression->AsUnaryExpression().Child(), map),
-          expression->AsUnaryExpression().Op());
-    case TypeTag::kCaseExp: {
-      const auto& value = expression->AsCaseExpression();
-      std::vector<std::pair<Expression, Expression>> clauses;
-      clauses.reserve(value.when_clauses_.size());
-      for (const auto& [condition, result] : value.when_clauses_) {
-        clauses.emplace_back(Rebuild(condition, map), Rebuild(result, map));
-      }
-      return CaseExpressionExp(std::move(clauses),
-                               Rebuild(value.else_clause_, map));
-    }
-    case TypeTag::kInExp: {
-      const auto& value = expression->AsInExpression();
-      std::vector<Expression> items;
-      items.reserve(value.list_.size());
-      for (const Expression& item : value.list_) {
-        items.push_back(Rebuild(item, map));
-      }
-      return InExpressionExp(Rebuild(value.child_, map), std::move(items));
-    }
-    case TypeTag::kFunctionCallExp:
-      return FunctionCallExp(
-          expression->AsFunctionCallExpression().FuncName(),
-          RebuildAll(expression->AsFunctionCallExpression().Args(), map));
-    case TypeTag::kArrayExp:
-      return ArrayExpressionExp(
-          RebuildAll(expression->AsArrayExpression().Elements(), map),
-          expression->AsArrayExpression().ElementSqlType());
-    case TypeTag::kCastExp:
-      return CastExpressionExp(
-          Rebuild(expression->AsCastExpression().Child(), map),
-          expression->AsCastExpression().TargetTypeName(),
-          expression->AsCastExpression().ReturnNullOnError());
-    default:
-      return expression;
-  }
-}
-
-// NULLS FIRST on ASC / NULLS LAST on DESC by default, matching ApplyOrderBy;
-// an explicit NULLS FIRST/LAST overrides the default.
 bool ValueLess(const Value& a, const Value& b, bool ascending,
-               const std::optional<bool>& nulls_first = std::nullopt) {
-  const bool nulls_first_value = nulls_first.value_or(ascending);
-  if (a.IsNull() && b.IsNull()) {
-    return false;
+               const optional<bool>& nulls_first = std::nullopt) {
+  const bool nf = nulls_first.value_or(ascending);
+  if (a.IsNull() || b.IsNull()) {
+    return a.IsNull() && !b.IsNull() ? nf : (!a.IsNull() && b.IsNull() && !nf);
   }
-  if (a.IsNull()) {
-    return nulls_first_value;
-  }
-  if (b.IsNull()) {
-    return !nulls_first_value;
-  }
-  const bool a_nan =
-      a.type == ValueType::kDouble && std::isnan(a.value.double_value);
-  const bool b_nan =
-      b.type == ValueType::kDouble && std::isnan(b.value.double_value);
-  if (a_nan && b_nan) {
-    return false;
-  }
+  const bool a_nan = a.type == VT::kDouble && std::isnan(a.value.double_value);
+  const bool b_nan = b.type == VT::kDouble && std::isnan(b.value.double_value);
   if (a_nan || b_nan) {
-    return ascending ? a_nan : b_nan;
+    return (a_nan != b_nan) && (ascending ? a_nan : b_nan);
   }
   try {
     return ascending ? a < b : b < a;
   } catch (...) {
-    // Heterogeneous keys have no operator<; falling back to false collapsed
-    // them into one comparator equivalence class (stable_sort then kept
-    // physical order, contradicting ORDER BY). Use the ORDER BY total order
-    // instead, which ranks cross-type keys deterministically.
     const int c = CompareForOrderBy(a, b);
     return ascending ? c < 0 : c > 0;
   }
@@ -289,8 +247,8 @@ bool ValueLess(const Value& a, const Value& b, bool ascending,
 
 bool WindowOrderLess(const Value& a, const Value& b,
                      const WindowOrderTerm& term) {
-  if (a.type == ValueType::kVarChar && b.type == ValueType::kVarChar &&
-      !a.IsInterval() && !b.IsInterval()) {
+  if (a.type == VT::kVarChar && b.type == VT::kVarChar && !a.IsInterval() &&
+      !b.IsInterval()) {
     const int cmp = CompareWithCollation(a, b);
     return term.ascending ? cmp < 0 : cmp > 0;
   }
@@ -301,9 +259,9 @@ bool ValuesEqual(const Value& a, const Value& b) {
   if (a.IsNull() || b.IsNull()) {
     return a.IsNull() && b.IsNull();
   }
-  if (a.type == ValueType::kDouble && b.type == ValueType::kDouble &&
+  if (a.type == VT::kDouble && b.type == VT::kDouble &&
       std::isnan(a.value.double_value) && std::isnan(b.value.double_value)) {
-    return true;  // all NaNs are one peer group
+    return true;
   }
   try {
     return a == b;
@@ -312,80 +270,72 @@ bool ValuesEqual(const Value& a, const Value& b) {
   }
 }
 
-// Hash of a PARTITION BY key tuple; see WindowPartitionKeyHash for the
-// contract. Kept as a functor so the grouping table can name it.
 struct PartitionKeyHash {
-  size_t operator()(const std::vector<Value>& key) const {
+  size_t operator()(const vector<Value>& key) const {
     return WindowPartitionKeyHash(key);
   }
 };
 
 struct PartitionKeyEq {
-  bool operator()(const std::vector<Value>& a,
-                  const std::vector<Value>& b) const {
-    if (a.size() != b.size()) {
-      return false;
-    }
-    for (size_t i = 0; i < a.size(); ++i) {
-      if (!EqualUnderCollation(a[i], b[i])) {
-        return false;
-      }
-    }
-    return true;
+  bool operator()(const vector<Value>& a, const vector<Value>& b) const {
+    return a.size() == b.size() &&
+           std::equal(a.begin(), a.end(), b.begin(), EqualUnderCollation);
   }
 };
 
 double NumericOf(const Value& value) {
-  if (value.type == ValueType::kDouble) {
+  if (value.type == VT::kDouble) {
     return value.value.double_value;
   }
-  if (value.type == ValueType::kNumeric) {
+  if (value.type == VT::kNumeric) {
     return value.value.numeric_value.ToDouble();
   }
-  if (value.type == ValueType::kInt64) {
-    return static_cast<double>(value.value.int_value);
-  }
-  return std::numeric_limits<double>::quiet_NaN();
+  return value.type == VT::kInt64 ? static_cast<double>(value.value.int_value)
+                                  : std::numeric_limits<double>::quiet_NaN();
 }
 
-// RANGE frame arithmetic widens INT64 and DOUBLE keys to ExtendedFloat so
-// differences near 2^63 stay exact and DOUBLE keys never reinterpret raw bits
-// as integers. A UINT64 cell stores raw bits in `int_value` with an
-// `IsUnsigned()` tag, so reinterpret those bits as uint64 first.
-platform::ExtendedFloat FrameNumericOf(const Value& value) {
-  if (value.type == ValueType::kDouble) {
-    return static_cast<platform::ExtendedFloat>(NumericOf(value));
-  }
-  if (value.type == ValueType::kInt64) {
+ExtF ExtFloatOf(const Value& value) {
+  if (value.type == VT::kInt64) {
     return value.IsUnsigned()
-               ? static_cast<platform::ExtendedFloat>(
-                     static_cast<uint64_t>(value.value.int_value))
-               : static_cast<platform::ExtendedFloat>(value.value.int_value);
+               ? static_cast<ExtF>(static_cast<uint64_t>(value.value.int_value))
+               : static_cast<ExtF>(value.value.int_value);
   }
-  return static_cast<platform::ExtendedFloat>(NumericOf(value));
+  return static_cast<ExtF>(NumericOf(value));
 }
 
-std::string ElementSqlTypeOf(const Value& value) {
+size_t ParallelPartitionWorkers(size_t n, size_t parts) {
+  return (n < 1024 || parts <= 1) ? 1
+                                  : ParallelWorkerCount(std::min(
+                                        parts, std::max<size_t>(2, n / 1024)));
+}
+
+string ElementSqlTypeOf(const Value& value) {
   switch (value.type) {
-    case ValueType::kInt64:
+    case VT::kInt64:
       return value.IsUnsigned() ? "UINT64" : "INT64";
-    case ValueType::kVarChar:
+    case VT::kVarChar:
       return value.IsInterval() ? "INTERVAL" : "STRING";
-    case ValueType::kArray:
+    case VT::kArray:
       return "ARRAY<" + value.ArrayElementSqlType() + ">";
     default:
-      return std::string(ElementSqlTypeName(value.type));
+      return string(ElementSqlTypeName(value.type));
   }
 }
 
-std::string CanonicalWindowArrayElementType(std::string_view type) {
-  std::string upper(type);
-  for (char& c : upper) {
-    c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+string FirstNonNullSqlType(span<const Value> vals, std::string_view fallback) {
+  for (const Value& v : vals) {
+    if (!v.IsNull()) {
+      return ElementSqlTypeOf(v);
+    }
   }
+  return string(fallback);
+}
+
+string CanonicalWindowArrayElementType(std::string_view type) {
+  string upper = AsciiToUpper(type);
   const size_t paren = upper.find('(');
   const std::string_view bare = paren == std::string_view::npos
-                                    ? std::string_view(upper)
+                                    ? upper
                                     : std::string_view(upper).substr(0, paren);
   if (bare == "DOUBLE" || bare == "FLOAT" || bare == "FLOAT32" ||
       bare == "FLOAT64" || bare == "REAL") {
@@ -400,14 +350,9 @@ std::string CanonicalWindowArrayElementType(std::string_view type) {
       bare == "STRING") {
     return "STRING";
   }
-  if (bare == "BOOLEAN" || bare == "BOOL") {
-    return "BOOL";
-  }
-  return upper;
+  return (bare == "BOOLEAN" || bare == "BOOL") ? "BOOL" : upper;
 }
 
-// Returns true when `expr` contains only constant-evaluable subexpressions
-// (no column references, subqueries, aggregates, or window calls).
 bool IsConstantOffsetExpr(const Expression& expr) {
   if (!expr) {
     return false;
@@ -417,31 +362,17 @@ bool IsConstantOffsetExpr(const Expression& expr) {
     case TypeTag::kIntervalExp:
       return true;
     case TypeTag::kUnaryExp:
-      return IsConstantOffsetExpr(expr->AsUnaryExpression().Child());
     case TypeTag::kBinaryExp:
-      return IsConstantOffsetExpr(expr->AsBinaryExpression().Left()) &&
-             IsConstantOffsetExpr(expr->AsBinaryExpression().Right());
     case TypeTag::kCastExp:
-      return IsConstantOffsetExpr(expr->AsCastExpression().Child());
     case TypeTag::kFunctionCallExp:
-      return std::ranges::all_of(
-          expr->AsFunctionCallExpression().Args(),
-          [](const Expression& arg) { return IsConstantOffsetExpr(arg); });
-    case TypeTag::kCaseExp: {
-      const auto& ce = expr->AsCaseExpression();
-      for (const auto& [cond, res] : ce.when_clauses_) {
-        if (!IsConstantOffsetExpr(cond) || !IsConstantOffsetExpr(res)) {
-          return false;
-        }
-      }
-      return !ce.else_clause_ || IsConstantOffsetExpr(ce.else_clause_);
-    }
+    case TypeTag::kCaseExp:
+      return R::all_of(ExpressionChildren(expr), IsConstantOffsetExpr);
     default:
       return false;
   }
 }
 
-std::optional<Value> TryEvaluateConstantOffset(const Expression& expr) {
+optional<Value> TryEvaluateConstantOffset(const Expression& expr) {
   if (!expr) {
     return std::nullopt;
   }
@@ -458,815 +389,933 @@ std::optional<Value> TryEvaluateConstantOffset(const Expression& expr) {
   }
 }
 
-}  // namespace
+Status ValidateFrameOffsetValue(const Value& val, const char* type_msg,
+                                bool allow_numeric, bool allow_unsigned,
+                                bool unsigned_nonneg = false) {
+  if (val.IsNull()) {
+    return InvalidArg(
+        "Window frame offset for PRECEDING or FOLLOWING cannot be NULL");
+  }
+  if (val.type != VT::kInt64 && (!allow_numeric || val.type != VT::kDouble)) {
+    return InvalidArg(type_msg);
+  }
+  if (!allow_unsigned && val.type == VT::kInt64 && val.IsUnsigned()) {
+    return InvalidArg(type_msg);
+  }
+  if (val.type == VT::kDouble && std::isnan(val.value.double_value)) {
+    return InvalidArg(
+        "Window frame offset for PRECEDING or FOLLOWING cannot be NaN");
+  }
+  const bool neg =
+      val.type == VT::kInt64
+          ? ((!unsigned_nonneg || !val.IsUnsigned()) && val.value.int_value < 0)
+          : (val.value.double_value < 0.0);
+  if (neg) {
+    return InvalidArg(
+        "Window frame offset for PRECEDING or FOLLOWING must be non-negative");
+  }
+  return Status::kSuccess;
+}
 
-// Resolves [lo, hi] (inclusive) frame bounds within the ordered partition.
-StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
-    const WindowFunctionCallExpression& window,
-    const std::vector<Row>& /*rows*/, std::span<const size_t> ordered,
-    const WindowOrderValues& order_values, size_t position,
-    const std::vector<size_t>& peer_end,
-    const std::vector<size_t>& group_ends) {
-  const size_t m = ordered.size();
-  // Error bridge: the nested bound
-  // lambdas below record validation failures here and return a sentinel;
-  // each branch checks frame_error after computing the bounds.
-  Status frame_error = Status::kSuccess;
-  if (!window.has_frame) {
-    if (window.order_by.empty()) {
-      return std::pair<size_t, size_t>{0, m - 1};
-    }
-    // Default frame: RANGE UNBOUNDED PRECEDING .. CURRENT ROW.
-    return std::pair<size_t, size_t>{0, peer_end[position]};
+int64_t ParseRowsOffset(const WindowFrameBound& bound, Status* err,
+                        bool allow_unsigned = true) {
+  if (!bound.offset || bound.offset->Type() != TypeTag::kConstantValue) {
+    *err = InvalidArg("ROWS offset must be a constant integer");
+    return 0;
   }
-  if (window.frame_unit == WindowFrameUnit::kRows) {
-    // Physical row offsets: CURRENT ROW excludes peers.
-    auto rows_offset = [&](const WindowFrameBound& bound) -> int64_t {
-      if (!bound.offset || bound.offset->Type() != TypeTag::kConstantValue) {
-        frame_error = StatusError(StatusCode::kInvalidArgument,
-                                  "ROWS offset must be a constant integer");
-        return 0;
-      }
-      const Value& val = bound.offset->AsConstantValue().GetValue();
-      if (val.IsNull()) {
-        frame_error = StatusError(
-            StatusCode::kInvalidArgument,
-            "Window frame offset for PRECEDING or FOLLOWING cannot be NULL");
-        return 0;
-      }
-      if (val.type != ValueType::kInt64) {
-        frame_error = StatusError(StatusCode::kInvalidArgument,
-                                  "ROWS offset must be a constant integer");
-        return 0;
-      }
-      const int64_t off = val.value.int_value;
-      if (off < 0) {
-        frame_error = StatusError(StatusCode::kInvalidArgument,
-                                  "Window frame offset for PRECEDING or "
-                                  "FOLLOWING must be non-negative");
-        return 0;
-      }
-      return off;
-    };
-    auto rows_start =
-        [&](const WindowFrameBound& bound) -> std::optional<size_t> {
-      switch (bound.type) {
-        case WindowFrameBoundType::kUnboundedPreceding:
-          return 0;
-        case WindowFrameBoundType::kCurrentRow:
-          return position;
-        case WindowFrameBoundType::kOffsetPreceding: {
-          const int64_t off = rows_offset(bound);
-          // A start bound reaching past the partition start clamps to it;
-          // emptiness is decided by lo > hi afterwards.
-          const auto uoff = static_cast<size_t>(off);
-          return uoff <= position ? std::optional<size_t>(position - uoff)
-                                  : std::optional<size_t>(size_t{0});
-        }
-        case WindowFrameBoundType::kOffsetFollowing: {
-          const int64_t off = rows_offset(bound);
-          // A start bound past the partition end leaves an empty frame.
-          const size_t max_forward = (m - 1) - position;
-          const auto uoff = static_cast<size_t>(off);
-          if (uoff > max_forward) {
-            return std::nullopt;
-          }
-          return position + uoff;
-        }
-        case WindowFrameBoundType::kUnboundedFollowing:
-          return m - 1;
-      }
-      return std::nullopt;
-    };
-    auto rows_end =
-        [&](const WindowFrameBound& bound) -> std::optional<size_t> {
-      switch (bound.type) {
-        case WindowFrameBoundType::kUnboundedFollowing:
-          return m - 1;
-        case WindowFrameBoundType::kCurrentRow:
-          return position;
-        case WindowFrameBoundType::kOffsetFollowing: {
-          const int64_t off = rows_offset(bound);
-          const size_t max_forward = (m - 1) - position;
-          const auto uoff = static_cast<size_t>(off);
-          return uoff <= max_forward ? std::optional<size_t>(position + uoff)
-                                     : std::optional<size_t>(m - 1);
-        }
-        case WindowFrameBoundType::kOffsetPreceding: {
-          const int64_t off = rows_offset(bound);
-          const auto uoff = static_cast<size_t>(off);
-          return uoff <= position ? std::optional<size_t>(position - uoff)
-                                  : std::nullopt;
-        }
-        case WindowFrameBoundType::kUnboundedPreceding:
-          return size_t{0};
-      }
-      return std::nullopt;
-    };
-    const auto lo = rows_start(window.frame_start);
-    const auto hi = rows_end(window.frame_end);
-    if (frame_error != Status::kSuccess) {
-      return frame_error;
-    }
-    if (!lo.has_value() || !hi.has_value() || *lo > *hi) {
-      return std::pair<size_t, size_t>{1, 0};  // empty frame
-    }
-    return std::pair<size_t, size_t>{*lo, *hi};
+  const Value& val = bound.offset->AsConstantValue().GetValue();
+  const Status st = ValidateFrameOffsetValue(
+      val, "ROWS offset must be a constant integer", false, allow_unsigned);
+  if (!st.ok()) {
+    *err = st;
+    return 0;
   }
-  if (window.frame_unit == WindowFrameUnit::kGroups) {
-    if (window.order_by.empty()) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "GROUPS frame requires an ORDER BY key");
-    }
-    // The partition layout already holds one end position per peer group.
-    // Locate the current group by binary search instead of rebuilding the
-    // group table and scanning it from row zero on every call.
-    std::vector<size_t> fallback_ends;
-    const std::vector<size_t>* ends = &group_ends;
-    if (ends->empty()) {
-      fallback_ends.reserve(m);
-      for (size_t i = 0; i < m;) {
-        const size_t end = peer_end[i];
-        fallback_ends.push_back(end);
-        i = end + 1;
-      }
-      ends = &fallback_ends;
-    }
-    const auto group_first = [&](const size_t group) {
-      return group == 0 ? size_t{0} : (*ends)[group - 1] + 1;
-    };
-    const size_t current_group = static_cast<size_t>(
-        std::lower_bound(ends->begin(), ends->end(), position) - ends->begin());
-    const size_t group_count = ends->size();
-    auto offset_of = [&](const WindowFrameBound& bound) -> size_t {
-      if (!bound.offset || bound.offset->Type() != TypeTag::kConstantValue) {
-        frame_error = StatusError(StatusCode::kInvalidArgument,
-                                  "GROUPS offset requires a constant value");
-        return 0;
-      }
-      const Value& val = bound.offset->AsConstantValue().GetValue();
-      if (val.IsNull()) {
-        frame_error = StatusError(
-            StatusCode::kInvalidArgument,
-            "Window frame offset for PRECEDING or FOLLOWING cannot be NULL");
-        return 0;
-      }
-      if (val.type != ValueType::kInt64 && val.type != ValueType::kDouble) {
-        frame_error = StatusError(StatusCode::kInvalidArgument,
-                                  "GROUPS offset must be numeric");
-        return 0;
-      }
-      if (val.type == ValueType::kInt64) {
-        if (!val.IsUnsigned() && val.value.int_value < 0) {
-          frame_error = StatusError(StatusCode::kInvalidArgument,
-                                    "Window frame offset for PRECEDING or "
-                                    "FOLLOWING must be non-negative");
-          return 0;
-        }
-        return static_cast<size_t>(std::min<uint64_t>(
-            static_cast<uint64_t>(val.value.int_value), group_count));
-      }
-      const double value = NumericOf(val);
-      // NaN and negativity are reported before integrality: NaN is not an
-      // integer either, and "-1.5" is primarily a negative offset.
-      if (std::isnan(value)) {
-        frame_error = StatusError(
-            StatusCode::kInvalidArgument,
-            "Window frame offset for PRECEDING or FOLLOWING cannot be NaN");
-        return 0;
-      }
-      if (value < 0) {
-        frame_error = StatusError(StatusCode::kInvalidArgument,
-                                  "Window frame offset for PRECEDING or "
-                                  "FOLLOWING must be non-negative");
-        return 0;
-      }
-      if (!std::isfinite(value) || value != std::floor(value)) {
-        frame_error = StatusError(StatusCode::kInvalidArgument,
-                                  "GROUPS offset must be an integer");
-        return 0;
-      }
-      // Offsets beyond the partition are equivalent to its group count.
-      // Clamp before converting because a finite DOUBLE can exceed SIZE_MAX.
-      return value >= static_cast<double>(group_count)
-                 ? group_count
-                 : static_cast<size_t>(value);
-    };
-    // Start bounds clamp at the partition head and end bounds at the
-    // partition tail, but a start bound past the last peer group or an end
-    // bound before the first one leaves an empty frame (nullopt), matching
-    // the ROWS/RANGE branches instead of clamping onto an edge group.
-    auto groups_start =
-        [&](const WindowFrameBound& bound) -> std::optional<size_t> {
-      switch (bound.type) {
-        case WindowFrameBoundType::kUnboundedPreceding:
-          return size_t{0};
-        case WindowFrameBoundType::kOffsetPreceding: {
-          const size_t offset = offset_of(bound);
-          const size_t group =
-              offset > current_group ? size_t{0} : current_group - offset;
-          return group_first(group);
-        }
-        case WindowFrameBoundType::kCurrentRow:
-          return group_first(current_group);
-        case WindowFrameBoundType::kOffsetFollowing: {
-          const size_t offset = offset_of(bound);
-          // A start bound past the partition end leaves an empty frame.
-          if (offset >= group_count - current_group) {
-            return std::nullopt;
-          }
-          return group_first(current_group + offset);
-        }
-        case WindowFrameBoundType::kUnboundedFollowing:
-          // GoogleSQL forbids UNBOUNDED FOLLOWING as a frame start bound.
-          frame_error =
-              StatusError(StatusCode::kInvalidArgument,
-                          "Window frame start cannot be UNBOUNDED FOLLOWING");
-          return std::nullopt;
-      }
-      return std::nullopt;
-    };
-    auto groups_end =
-        [&](const WindowFrameBound& bound) -> std::optional<size_t> {
-      switch (bound.type) {
-        case WindowFrameBoundType::kUnboundedPreceding:
-          // GoogleSQL forbids UNBOUNDED PRECEDING as a frame end bound.
-          frame_error =
-              StatusError(StatusCode::kInvalidArgument,
-                          "Window frame end cannot be UNBOUNDED PRECEDING");
-          return std::nullopt;
-        case WindowFrameBoundType::kOffsetPreceding: {
-          const size_t offset = offset_of(bound);
-          // An end bound before the partition start leaves an empty frame.
-          if (offset > current_group) {
-            return std::nullopt;
-          }
-          return (*ends)[current_group - offset];
-        }
-        case WindowFrameBoundType::kCurrentRow:
-          return (*ends)[current_group];
-        case WindowFrameBoundType::kOffsetFollowing: {
-          const size_t offset = offset_of(bound);
-          const size_t group = offset >= group_count - current_group
-                                   ? group_count - 1
-                                   : current_group + offset;
-          return (*ends)[group];
-        }
-        case WindowFrameBoundType::kUnboundedFollowing:
-          return m - 1;
-      }
-      return std::nullopt;
-    };
-    const auto lo = groups_start(window.frame_start);
-    const auto hi = groups_end(window.frame_end);
-    if (frame_error != Status::kSuccess) {
-      return frame_error;
-    }
-    if (!lo.has_value() || !hi.has_value() || *lo > *hi) {
-      return std::pair<size_t, size_t>{1, 0};  // empty frame
-    }
-    return std::pair<size_t, size_t>{*lo, *hi};
+  return val.value.int_value;
+}
+
+optional<size_t> ResolvePhysicalRowsBound(size_t pos, size_t m,
+                                          WindowFrameBoundType type,
+                                          int64_t off, bool is_start) {
+  const auto uoff = static_cast<size_t>(off);
+  switch (type) {
+    case WFBT::kUnboundedPreceding:
+      return size_t{0};
+    case WFBT::kUnboundedFollowing:
+      return m - 1;
+    case WFBT::kCurrentRow:
+      return pos;
+    case WFBT::kOffsetPreceding:
+      return uoff <= pos
+                 ? optional<size_t>(pos - uoff)
+                 : (is_start ? optional<size_t>(size_t{0}) : std::nullopt);
+    case WFBT::kOffsetFollowing:
+      return uoff <= (m - 1) - pos
+                 ? optional<size_t>(pos + uoff)
+                 : (is_start ? std::nullopt : optional<size_t>(m - 1));
   }
-  // First row of the current row's peer group; RANGE `CURRENT ROW` start
-  // bounds open at the group head (the end bound already closes on
-  // peer_end), matching the aggregate-with-peers default frame.
-  auto first_peer = [&](size_t idx) {
-    size_t j = idx;
-    while (j > 0) {
-      const auto above = order_values[j - 1];
-      const auto mine = order_values[idx];
-      bool peer = above.size() == mine.size();
-      for (size_t t = 0; peer && t < mine.size(); ++t) {
-        peer = ValuesEqual(above[t], mine[t]);
+  return std::nullopt;
+}
+
+FrameBounds ComputePhysicalRowsBounds(size_t pos, size_t m,
+                                      WindowFrameBoundType start_type,
+                                      int64_t start_off,
+                                      WindowFrameBoundType end_type,
+                                      int64_t end_off) {
+  const auto lo = ResolvePhysicalRowsBound(pos, m, start_type, start_off, true);
+  const auto hi = ResolvePhysicalRowsBound(pos, m, end_type, end_off, false);
+  return (!lo || !hi || *lo > *hi) ? FrameBounds{1, 0} : FrameBounds{*lo, *hi};
+}
+
+size_t ParseGroupsOffset(const WindowFrameBound& bound, size_t group_count,
+                         Status* err) {
+  if (!bound.offset || bound.offset->Type() != TypeTag::kConstantValue) {
+    *err = InvalidArg("GROUPS offset requires a constant value");
+    return 0;
+  }
+  const Value& val = bound.offset->AsConstantValue().GetValue();
+  const Status st = ValidateFrameOffsetValue(
+      val, "GROUPS offset must be numeric", true, true);
+  if (!st.ok()) {
+    *err = st;
+    return 0;
+  }
+  if (val.type == VT::kInt64) {
+    return static_cast<size_t>(std::min<uint64_t>(
+        static_cast<uint64_t>(val.value.int_value), group_count));
+  }
+  const double value = val.value.double_value;
+  if (!std::isfinite(value) || value != std::floor(value)) {
+    *err = InvalidArg("GROUPS offset must be an integer");
+    return 0;
+  }
+  return value >= static_cast<double>(group_count) ? group_count
+                                                   : static_cast<size_t>(value);
+}
+
+struct RangeBoundSpec {
+  ExtF numeric{0};
+  bool is_interval{false};
+  IntervalValue interval;
+};
+
+optional<RangeBoundSpec> ParseRangeBound(const WindowFrameBound& bound,
+                                         size_t order_cols, Status* err) {
+  if (order_cols != 1 || !bound.offset) {
+    *err = InvalidArg("RANGE offset requires one constant key");
+    return std::nullopt;
+  }
+  auto check_interval =
+      [&](const IntervalValue& iv) -> optional<RangeBoundSpec> {
+    if (iv.months < 0 || iv.days < 0 || iv.nanos < 0) {
+      *err = InvalidArg(
+          "Window frame interval offset for PRECEDING or "
+          "FOLLOWING must be non-negative");
+      return std::nullopt;
+    }
+    return RangeBoundSpec{.is_interval = true, .interval = iv};
+  };
+  if (bound.offset->Type() == TypeTag::kIntervalExp) {
+    return check_interval(
+        bound.offset->AsIntervalExpression().GetIntervalValue());
+  }
+  const optional<Value> evaluated = TryEvaluateConstantOffset(bound.offset);
+  if (!evaluated) {
+    *err = InvalidArg("RANGE offset requires one constant key");
+    return std::nullopt;
+  }
+  const Value& off_val = *evaluated;
+  if (off_val.type == VT::kVarChar) {
+    if (auto iv = IntervalValue::TryParse(off_val.value.varchar_value);
+        iv.HasValue()) {
+      return check_interval(iv.MoveValue());
+    }
+  }
+  const Status st = ValidateFrameOffsetValue(
+      off_val, "RANGE offset must be numeric", true, true,
+      /*unsigned_nonneg=*/true);
+  if (!st.ok()) {
+    *err = st;
+    return std::nullopt;
+  }
+  return RangeBoundSpec{.numeric = ExtFloatOf(off_val), .interval = {}};
+}
+
+optional<int64_t> IntervalBoundaryDays(const Value& key, int sign,
+                                       const IntervalValue& interval,
+                                       Status* err) {
+  if (key.type != VT::kDate) {
+    *err = InvalidArg("RANGE INTERVAL offset requires a DATE order key");
+    return std::nullopt;
+  }
+  if (interval.nanos != 0) {
+    *err =
+        InvalidArg("RANGE INTERVAL offset must be day-aligned for DATE keys");
+    return std::nullopt;
+  }
+  int64_t days = key.value.int_value;
+  for (const auto& [amount, unit] :
+       {std::pair{interval.months, "month"}, std::pair{interval.days, "day"}}) {
+    if (amount == 0) {
+      continue;
+    }
+    StatusOr<int64_t> shifted =
+        TryAddDateIntervalDays(days, sign * amount, unit);
+    if (!shifted.HasValue()) {
+      *err = shifted.GetStatus();
+      return std::nullopt;
+    }
+    days = shifted.MoveValue();
+  }
+  return days;
+}
+
+StatusOr<int64_t> ParsePositiveIntArg(const Expression& expr, const Row& row,
+                                      const WindowRuntime& runtime,
+                                      bool allow_dbl, int64_t max_val,
+                                      const char* null_msg,
+                                      const char* type_msg,
+                                      const string& range_msg) {
+  ASSIGN_OR_RETURN(
+      Value, av,
+      (TryEvaluate(
+          expr, {.row = &row, .schema = runtime.schema, .outer = runtime.outer},
+          nullptr, runtime.context, *runtime.ctes)));
+  if (av.IsNull()) {
+    return InvalidArg(null_msg);
+  }
+  int64_t val = -1;
+  if (av.type == VT::kInt64) {
+    val = av.value.int_value;
+  } else if (allow_dbl && av.type == VT::kDouble) {
+    const double d = av.value.double_value;
+    if (std::isnan(d) || d < 1.0 || d > static_cast<double>(max_val)) {
+      return InvalidArg(range_msg);
+    }
+    val = static_cast<int64_t>(d);
+  } else {
+    return InvalidArg(type_msg);
+  }
+  if (val <= 0 || val > max_val) {
+    return InvalidArg(range_msg);
+  }
+  return val;
+}
+
+void DeduplicateDistinctValues(vector<Value>& values,
+                               vector<vector<Value>>* order_keys) {
+  vector<Value> unique;
+  vector<Value> unique_canonical;
+  vector<vector<Value>> unique_keys;
+  unique.reserve(values.size());
+  unique_canonical.reserve(values.size());
+  if (order_keys != nullptr && !order_keys->empty()) {
+    unique_keys.reserve(values.size());
+  }
+  for (size_t i = 0; i < values.size(); ++i) {
+    Value canonical = CanonicalDistinctValue(values[i]);
+    if (!R::any_of(unique_canonical, [&](const Value& kept) {
+          return DistinctValueEqual{}(kept, canonical);
+        })) {
+      unique.push_back(std::move(values[i]));
+      unique_canonical.push_back(std::move(canonical));
+      if (order_keys != nullptr && !order_keys->empty()) {
+        unique_keys.push_back(std::move((*order_keys)[i]));
       }
-      if (!peer) {
+    }
+  }
+  values = std::move(unique);
+  if (order_keys != nullptr) {
+    *order_keys = std::move(unique_keys);
+  }
+}
+
+string InferWindowColumnSqlType(const Column& col) {
+  switch (col.Type()) {
+    case VT::kInt64:
+      return col.IsUnsigned() ? "UINT64" : "INT64";
+    case VT::kDouble:
+      return "FLOAT64";
+    case VT::kVarChar:
+      if (col.IsInterval()) {
+        return "INTERVAL";
+      }
+      return col.GetTextDomain() == TextDomain::kTimestamp ? "TIMESTAMP"
+                                                           : "STRING";
+    case VT::kDate:
+      return "DATE";
+    default:
+      return string(ElementSqlTypeName(col.Type()));
+  }
+}
+
+Status NumericAddValue(Numeric128& acc, const Value& value) {
+  const Numeric128 input_num =
+      value.type == VT::kNumeric
+          ? value.value.numeric_value
+          : (value.IsUnsigned()
+                 ? Numeric128::FromUint64(
+                       static_cast<uint64_t>(value.value.int_value), 0)
+                 : Numeric128::FromInt64(value.value.int_value, 0));
+  ASSIGN_OR_RETURN(Numeric128, updated, Numeric128::Add(acc, input_num));
+  acc = updated;
+  return Status::kSuccess;
+}
+
+optional<double> ParseExactDoubleString(std::string_view sv) {
+  try {
+    const string text(sv);
+    size_t consumed = 0;
+    const double candidate = std::stod(text, &consumed);
+    return consumed == text.size() ? optional<double>(candidate) : std::nullopt;
+  } catch (const std::invalid_argument&) {
+    return std::nullopt;
+  } catch (const std::out_of_range&) {
+    return std::nullopt;
+  }
+}
+
+StatusOr<Value> ComputeWindowNumericSumOrAvg(const string& fn,
+                                             const vector<Value>& non_null) {
+  const bool is_avg = fn == "AVG";
+  NeumaierSum dacc;
+  Numeric128 num = Numeric128::Zero(0);
+  I128 i128 = 0;
+  uint64_t u_tot = 0;
+  int64_t i_tot = 0;
+  bool sum_u64 = false, is_dbl = false, is_num = false, all_int = true;
+  size_t seen = 0;
+  auto as_i128 = [](const Value& v) {
+    return v.IsUnsigned() ? static_cast<I128>(U64(v.value.int_value))
+                          : static_cast<I128>(v.value.int_value);
+  };
+  for (const Value& v : non_null) {
+    if (v.type != VT::kInt64 && v.type != VT::kDouble &&
+        v.type != VT::kNumeric) {
+      return InvalidArg(fn + " requires a numeric argument");
+    }
+    if (v.type == VT::kNumeric) {
+      if (is_dbl) {
+        dacc.Add(v.value.numeric_value.ToDouble());
+      } else {
+        if (!is_num) {
+          all_int = false;
+          if (seen > 0 && is_avg) {
+            if (auto prior = WindowInt128ToNumeric(i128); prior.HasValue()) {
+              num = prior.Value();
+              is_num = true;
+            } else {
+              dacc.Add(static_cast<double>(i128));
+              dacc.Add(v.value.numeric_value.ToDouble());
+              is_dbl = true;
+            }
+          } else {
+            if (seen > 0) {
+              num = sum_u64 ? Numeric128::FromUint64(u_tot, 0)
+                            : Numeric128::FromInt64(i_tot, 0);
+              i_tot = 0;
+              u_tot = 0;
+              sum_u64 = false;
+            }
+            is_num = true;
+          }
+        }
+        if (is_num) {
+          RETURN_IF_FAIL(NumericAddValue(num, v));
+        }
+      }
+    } else if (v.type == VT::kDouble) {
+      if (is_num) {
+        dacc.Add(num.ToDouble());
+        num = Numeric128::Zero(0);
+        is_num = false;
+      } else if (is_avg && all_int && seen > 0) {
+        const auto hi = static_cast<double>(i128);
+        dacc.sum = hi;
+        dacc.comp = static_cast<double>(static_cast<ExtF>(i128) -
+                                        static_cast<ExtF>(hi));
+      }
+      all_int = false;
+      dacc.Add(v.value.double_value);
+      is_dbl = true;
+    } else if (is_num) {
+      RETURN_IF_FAIL(NumericAddValue(num, v));
+    } else if (is_dbl) {
+      dacc.Add(static_cast<double>(ExtFloatOf(v)));
+    } else if (is_avg) {
+      i128 += as_i128(v);
+    } else if (sum_u64 || v.IsUnsigned()) {
+      const I128 next =
+          (sum_u64 ? static_cast<I128>(u_tot) : static_cast<I128>(i_tot)) +
+          as_i128(v);
+      if (next < 0 || next > std::numeric_limits<uint64_t>::max()) {
+        return InfError("uint64 overflow in SUM");
+      }
+      sum_u64 = true;
+      u_tot = static_cast<uint64_t>(next);
+      i_tot = 0;
+    } else if (__builtin_add_overflow(i_tot, v.value.int_value, &i_tot)) {
+      return InfError("integer overflow in SUM");
+    }
+    ++seen;
+  }
+  const auto n = static_cast<int64_t>(non_null.size());
+  if (is_num) {
+    if (!is_avg) {
+      return Value::Numeric(num);
+    }
+    ASSIGN_OR_RETURN(Numeric128, avg,
+                     Numeric128::Divide(num, Numeric128::FromInt64(n, 0)));
+    return Value::Numeric(avg);
+  }
+  if (is_avg) {
+    return all_int ? Value(FinalizeWindowInt128Avg(i128, n))
+                   : Value(dacc.Result() / static_cast<double>(n));
+  }
+  if (!is_dbl) {
+    return sum_u64 ? Value(static_cast<int64_t>(u_tot)).WithUnsigned()
+                   : Value(i_tot);
+  }
+  dacc.Add(sum_u64 ? static_cast<double>(u_tot) : static_cast<double>(i_tot));
+  return Value(dacc.Result());
+}
+
+StatusOr<Value> ComputeWindowPairAggregate(const string& fn, const WExpr& win,
+                                           const vector<Row>& rows,
+                                           span<const size_t> ordered,
+                                           const vector<size_t>& survivors,
+                                           const WindowRuntime& runtime) {
+  auto num = [&](const Value& v) -> StatusOr<double> {
+    if (v.type != VT::kDouble && v.type != VT::kInt64) {
+      return InvalidArg(fn + " requires numeric arguments");
+    }
+    return static_cast<double>(ExtFloatOf(v));
+  };
+  vector<std::pair<double, double>> pairs;
+  vector<Value> seen_distinct;
+  pairs.reserve(survivors.size());
+  for (const size_t r : survivors) {
+    const size_t row = ordered[r];
+    ASSIGN_OR_RETURN(Value, x, runtime.EvalAt(win.args[0], rows, row));
+    if (x.IsNull()) {
+      continue;
+    }
+    ASSIGN_OR_RETURN(double, xv, num(x));
+    double yv = xv;
+    if (win.args.size() > 1) {
+      ASSIGN_OR_RETURN(Value, y, runtime.EvalAt(win.args[1], rows, row));
+      if (y.IsNull()) {
+        continue;
+      }
+      ASSIGN_OR_RETURN(double, py, num(y));
+      yv = py;
+    }
+    if (win.distinct) {
+      Value canon = CanonicalDistinctValue(x);
+      if (R::any_of(seen_distinct, [&](const Value& k) {
+            return DistinctValueEqual{}(k, canon);
+          })) {
+        continue;
+      }
+      seen_distinct.push_back(std::move(canon));
+    }
+    pairs.emplace_back(xv, yv);
+  }
+  const size_t n = pairs.size();
+  if (fn == "REGR_COUNT") {
+    return Value(static_cast<int64_t>(n));
+  }
+  if (n == 0 || (n < 2 && fn != "COVAR_POP")) {
+    return Value();
+  }
+  ExtF sx = 0, sy = 0, cxy = 0, cxx = 0, cyy = 0;
+  for (const auto& [xv, yv] : pairs) {
+    sx += static_cast<ExtF>(xv);
+    sy += static_cast<ExtF>(yv);
+  }
+  const auto nf = static_cast<ExtF>(n);
+  const ExtF mx = sx / nf, my = sy / nf;
+  for (const auto& [xv, yv] : pairs) {
+    const auto dx = static_cast<ExtF>(xv) - mx;
+    const auto dy = static_cast<ExtF>(yv) - my;
+    cxy += dx * dy;
+    cxx += dx * dx;
+    cyy += dy * dy;
+  }
+  const auto cov_p = static_cast<double>(cxy / nf),
+             vy = static_cast<double>(cxx / nf),
+             vx = static_cast<double>(cyy / nf), sxy = static_cast<double>(cxy),
+             sxx = static_cast<double>(cyy), syy = static_cast<double>(cxx);
+  const std::array<std::pair<const char*, double>, 8> kDirect{{
+      {"COVAR_POP", cov_p},
+      {"COVAR_SAMP",
+       cov_p * static_cast<double>(n) / static_cast<double>(n - 1)},
+      {"CORR", (vy <= 0.0 || vx <= 0.0)
+                   ? std::numeric_limits<double>::quiet_NaN()
+                   : (cov_p / std::sqrt(vy * vx))},
+      {"REGR_SXX", sxx},
+      {"REGR_SYY", syy},
+      {"REGR_SXY", sxy},
+      {"REGR_AVGX", static_cast<double>(my)},
+      {"REGR_AVGY", static_cast<double>(mx)},
+  }};
+  for (const auto& [name, val] : kDirect) {
+    if (fn == name) {
+      return Value(val);
+    }
+  }
+  if (vx <= 0.0) {
+    return Value();
+  }
+  const double slope = sxy / sxx;
+  if (fn == "REGR_SLOPE") {
+    return Value(slope);
+  }
+  if (fn == "REGR_INTERCEPT") {
+    return Value(static_cast<double>(mx) - (slope * static_cast<double>(my)));
+  }
+  return vy <= 0.0 ? Value() : Value((sxy * sxy) / (sxx * syy));
+}
+
+bool OrderRowEqual(span<const Value> a, span<const Value> b) {
+  return a.size() == b.size() && R::equal(a, b, ValuesEqual);
+}
+
+bool IsFrameRowExcluded(WFE exclusion, bool has_order_by,
+                        const WindowOrderValues& order_values, size_t current,
+                        size_t candidate) {
+  if (exclusion == WFE::kNone) {
+    return false;
+  }
+  if (exclusion == WFE::kCurrentRow) {
+    return candidate == current;
+  }
+  const bool is_group = exclusion == WFE::kGroup;
+  if (!has_order_by) {
+    return is_group ? true : candidate != current;
+  }
+  if (order_values.empty() || current >= order_values.row_count ||
+      candidate >= order_values.row_count || order_values[current].empty()) {
+    return is_group ? candidate == current : false;
+  }
+  const bool peer =
+      OrderRowEqual(order_values[candidate], order_values[current]);
+  return is_group ? peer : (peer && candidate != current);
+}
+
+StatusOr<int64_t> ParsePositiveNthArg(const Expression& expr,
+                                      const vector<Row>& rows, size_t row_idx,
+                                      const WindowRuntime& runtime) {
+  return ParsePositiveIntArg(
+      expr, rows[row_idx], runtime, false, std::numeric_limits<int64_t>::max(),
+      "The N value for the NthValue function must not be NULL",
+      "The N value for the NthValue function must be an integer",
+      "The N value for the NthValue function must be positive");
+}
+
+template <typename Fn>
+Status ForEachPartitionParallel(size_t workers, size_t partition_count,
+                                Fn&& fn) {
+  if (workers <= 1) {
+    for (size_t p = 0; p < partition_count; ++p) {
+      RETURN_IF_FAIL(CheckTimeout());
+      if (!fn(size_t{0}, p)) {
+        return CheckTimeout();
+      }
+    }
+    return Status::kSuccess;
+  }
+  const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+  alignas(64) std::atomic<bool> timed_out{false};
+  alignas(64) std::atomic<size_t> next_p{0};
+  RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
+    Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
+    while (!timed_out.load(std::memory_order_relaxed)) {
+      if (CheckTimeout() != Status::kSuccess) {
+        timed_out.store(true, std::memory_order_relaxed);
+        return;
+      }
+      const size_t p = next_p.fetch_add(1, std::memory_order_relaxed);
+      if (p >= partition_count) {
         break;
       }
+      if (!fn(worker, p)) {
+        timed_out.store(true, std::memory_order_relaxed);
+        return;
+      }
+    }
+  }));
+  return timed_out.load(std::memory_order_relaxed) ? CheckTimeout()
+                                                   : Status::kSuccess;
+}
+
+StatusOr<Value> EvalWindowPercentile(const string& fn, const WExpr& win,
+                                     const vector<Row>& rows,
+                                     span<const size_t> ordered, size_t lo,
+                                     vector<Value>&& non_null, size_t total,
+                                     const WindowRuntime& runtime) {
+  vector<Value> fv = std::move(non_null);
+  if (win.respect_nulls) {
+    fv.resize(total);
+  }
+  if (fv.empty() || win.args.size() < 2) {
+    return Value();
+  }
+  ASSIGN_OR_RETURN(Value, pv, runtime.EvalAt(win.args[1], rows, ordered[lo]));
+  if (pv.IsNull()) {
+    return Value();
+  }
+  double p = 0.0;
+  if (pv.type == VT::kVarChar) {
+    const auto parsed = ParseExactDoubleString(pv.AsStringView());
+    if (!parsed) {
+      return Value();
+    }
+    p = *parsed;
+  } else if (pv.type == VT::kInt64 || pv.type == VT::kDouble ||
+             pv.type == VT::kNumeric) {
+    p = NumericOf(pv);
+  } else {
+    return InvalidArg("PERCENTILE argument must be numeric");
+  }
+  if (!std::isfinite(p) || p < 0.0 || p > 1.0) {
+    return InvalidArg("PERCENTILE argument must be between 0 and 1");
+  }
+  struct Entry {
+    Value value;
+    optional<double> parsed;
+  };
+  vector<Entry> sorted;
+  sorted.reserve(fv.size());
+  for (Value& v : fv) {
+    optional<double> parsed;
+    if (v.type == VT::kVarChar && !v.IsInterval()) {
+      parsed = ParseExactDoubleString(v.AsStringView());
+    }
+    if (fn == "PERCENTILE_CONT" && !v.IsNull() && v.type != VT::kInt64 &&
+        v.type != VT::kDouble && v.type != VT::kNumeric && !parsed) {
+      return InvalidArg("numeric value required");
+    }
+    sorted.push_back({std::move(v), parsed});
+  }
+  R::sort(sorted, [](const Entry& a, const Entry& b) {
+    const Value ak = a.parsed ? Value(*a.parsed) : a.value;
+    const Value bk = b.parsed ? Value(*b.parsed) : b.value;
+    if (ak.IsNull() || bk.IsNull()) {
+      return ak.IsNull() && !bk.IsNull();
+    }
+    const bool an = ak.type == VT::kDouble && std::isnan(ak.value.double_value);
+    const bool bn = bk.type == VT::kDouble && std::isnan(bk.value.double_value);
+    return (an || bn) ? (an && !bn) : (CompareForOrderBy(ak, bk) < 0);
+  });
+  if (fn == "PERCENTILE_DISC") {
+    const double dpos = std::ceil(p * static_cast<double>(sorted.size()));
+    const size_t pick = dpos <= 1.0 ? 0
+                                    : std::min(static_cast<size_t>(dpos) - 1,
+                                               sorted.size() - 1);
+    return sorted[pick].value;
+  }
+  const double rank = p * static_cast<double>(sorted.size() - 1);
+  const auto lo_idx = static_cast<size_t>(std::floor(rank)),
+             hi_idx = static_cast<size_t>(std::ceil(rank));
+  auto val_at = [&](size_t idx) {
+    return sorted[idx].parsed.value_or(NumericOf(sorted[idx].value));
+  };
+  if (lo_idx == hi_idx) {
+    const Value& hit = sorted[lo_idx].value;
+    if (hit.IsNull()) {
+      return Value();
+    }
+    return (hit.type == VT::kInt64 || hit.type == VT::kDouble ||
+            hit.type == VT::kNumeric)
+               ? Value(NumericOf(hit))
+               : hit;
+  }
+  const bool ln = sorted[lo_idx].value.IsNull(),
+             hn = sorted[hi_idx].value.IsNull();
+  if (ln && hn) {
+    return Value();
+  }
+  if (ln || hn) {
+    return Value(val_at(ln ? hi_idx : lo_idx));
+  }
+  const double frac = rank - static_cast<double>(lo_idx);
+  return Value((val_at(lo_idx) * (1.0 - frac)) + (val_at(hi_idx) * frac));
+}
+
+StatusOr<Value> EvalElementwiseArrayWindow(const string& fn,
+                                           const vector<Value>& non_null) {
+  const bool is_avg = fn == "ELEMENTWISE_AVG";
+  bool saw_array = false, any_pos_dbl = false;
+  size_t width = 0;
+  string input_elem_type;
+  for (const Value& v : non_null) {
+    if (!v.IsNull() && v.IsArray()) {
+      saw_array = true;
+      if (input_elem_type.empty()) {
+        input_elem_type = v.ArrayElementSqlType();
+      }
+      width = std::max(width, v.ArrayElements().size());
+    }
+  }
+  if (!saw_array) {
+    return Value();
+  }
+  vector<Value> out;
+  out.reserve(width);
+  for (size_t pos = 0; pos < width; ++pos) {
+    bool any_dbl = false;
+    int64_t int_sum = 0, seen = 0;
+    I128 avg_i128 = 0;
+    NeumaierSum dacc;
+    for (const Value& v : non_null) {
+      if (v.IsNull() || !v.IsArray() || pos >= v.ArrayElements().size() ||
+          v.ArrayElements()[pos].IsNull()) {
+        continue;
+      }
+      const Value& el = v.ArrayElements()[pos];
+      ++seen;
+      if (el.type == VT::kDouble) {
+        any_dbl = true;
+        dacc.Add(el.value.double_value);
+      } else if (el.type == VT::kInt64 || el.type == VT::kDate) {
+        if (is_avg) {
+          avg_i128 += static_cast<I128>(el.value.int_value);
+        } else if (__builtin_add_overflow(int_sum, el.value.int_value,
+                                          &int_sum)) {
+          if (!any_dbl) {
+            return InfError("integer overflow in ELEMENTWISE_SUM");
+          }
+          dacc.Add(static_cast<double>(el.value.int_value));
+        }
+      } else {
+        return InvalidArg("numeric value required");
+      }
+    }
+    any_pos_dbl |= any_dbl;
+    if (seen == 0) {
+      out.emplace_back();
+    } else if (is_avg) {
+      if (!any_dbl) {
+        out.emplace_back(FinalizeWindowInt128Avg(avg_i128, seen));
+      } else {
+        dacc.Add(static_cast<double>(avg_i128));
+        out.emplace_back(dacc.Result() / static_cast<double>(seen));
+      }
+    } else if (any_dbl) {
+      dacc.Add(static_cast<double>(int_sum));
+      out.emplace_back(dacc.Result());
+    } else {
+      out.emplace_back(Value(int_sum));  // NOLINT(modernize-use-emplace)
+    }
+  }
+  const string upper = AsciiToUpper(input_elem_type);
+  const string etype =
+      (is_avg || any_pos_dbl || upper.find("DOUBLE") != string::npos ||
+       upper.find("FLOAT") != string::npos)
+          ? "DOUBLE"
+          : (upper.find("UINT") != string::npos ? "UINT64" : "INT64");
+  return Value::Array(std::move(out), etype);
+}
+
+optional<size_t> ResolveGroupsFrameBound(const WindowFrameBound& bound,
+                                         span<const size_t> ends,
+                                         size_t current_group, size_t m,
+                                         bool is_start, Status* err) {
+  auto gfirst = [&](size_t g) { return g == 0 ? size_t{0} : ends[g - 1] + 1; };
+  const size_t ngrp = ends.size();
+  switch (bound.type) {
+    case WFBT::kUnboundedPreceding:
+      if (!is_start) {
+        *err = InvalidArg("Window frame end cannot be UNBOUNDED PRECEDING");
+        return std::nullopt;
+      }
+      return size_t{0};
+    case WFBT::kUnboundedFollowing:
+      if (is_start) {
+        *err = InvalidArg("Window frame start cannot be UNBOUNDED FOLLOWING");
+        return std::nullopt;
+      }
+      return m - 1;
+    case WFBT::kCurrentRow:
+      return is_start ? gfirst(current_group) : ends[current_group];
+    case WFBT::kOffsetPreceding: {
+      const size_t off = ParseGroupsOffset(bound, ngrp, err);
+      if (!is_start && off > current_group) {
+        return std::nullopt;
+      }
+      const size_t g = off > current_group ? size_t{0} : current_group - off;
+      return is_start ? gfirst(g) : ends[g];
+    }
+    case WFBT::kOffsetFollowing: {
+      const size_t off = ParseGroupsOffset(bound, ngrp, err);
+      if (is_start && off >= ngrp - current_group) {
+        return std::nullopt;
+      }
+      const size_t g =
+          off >= ngrp - current_group ? ngrp - 1 : current_group + off;
+      return is_start ? gfirst(g) : ends[g];
+    }
+  }
+  return std::nullopt;
+}
+
+optional<size_t> ResolveRangeFrameBound(
+    const WindowFunctionCallExpression& window, const WindowFrameBound& bound,
+    const WindowOrderValues& order_values, const vector<size_t>& peer_end,
+    size_t pos, size_t m, bool is_start, Status* err) {
+  auto first_peer = [&](size_t idx) {
+    size_t j = idx;
+    while (j > 0 && OrderRowEqual(order_values[j - 1], order_values[idx])) {
       --j;
     }
     return j;
   };
-  // A RANGE frame boundary: a plain numeric offset, or a calendar-aware
-  // interval for DATE keys (`RANGE BETWEEN INTERVAL 7 DAY PRECEDING AND
-  // CURRENT ROW` spells rolling time-series windows directly).  Interval
-  // boundaries apply the engine's DATE + INTERVAL arithmetic (month-end
-  // clamping included), so a DATE key at a month boundary keeps the same
-  // window the scalar arithmetic produces.
-  struct RangeBound {
-    platform::ExtendedFloat numeric{0};
-    bool is_interval{false};
-    IntervalValue interval;
-  };
-  auto range_bound =
-      [&](const WindowFrameBound& bound) -> std::optional<RangeBound> {
-    if (window.order_by.size() != 1 || !bound.offset) {
-      frame_error = StatusError(StatusCode::kInvalidArgument,
-                                "RANGE offset requires one constant key");
-      return std::nullopt;
-    }
-    if (bound.offset->Type() == TypeTag::kIntervalExp) {
-      RangeBound parsed;
-      parsed.is_interval = true;
-      parsed.interval = bound.offset->AsIntervalExpression().GetIntervalValue();
-      const IntervalValue& iv = parsed.interval;
-      if (iv.months < 0 || iv.days < 0 || iv.nanos < 0) {
-        frame_error = StatusError(StatusCode::kInvalidArgument,
-                                  "Window frame interval offset for PRECEDING "
-                                  "or FOLLOWING must be non-negative");
-        return std::nullopt;
-      }
-      return parsed;
-    }
-    const std::optional<Value> evaluated =
-        TryEvaluateConstantOffset(bound.offset);
-    if (!evaluated.has_value()) {
-      frame_error = StatusError(StatusCode::kInvalidArgument,
-                                "RANGE offset requires one constant key");
-      return std::nullopt;
-    }
-    const Value& off_val = *evaluated;
-    if (off_val.IsNull()) {
-      frame_error = StatusError(
-          StatusCode::kInvalidArgument,
-          "Window frame offset for PRECEDING or FOLLOWING cannot be NULL");
-      return std::nullopt;
-    }
-    if (off_val.type == ValueType::kVarChar) {
-      // A constant-folded interval literal evaluates to its text form; a
-      // non-interval string here was never a valid numeric offset anyway.
-      if (StatusOr<IntervalValue> interval =
-              IntervalValue::TryParse(off_val.value.varchar_value);
-          interval.HasValue()) {
-        RangeBound parsed;
-        parsed.is_interval = true;
-        parsed.interval = interval.MoveValue();
-        if (parsed.interval.months < 0 || parsed.interval.days < 0 ||
-            parsed.interval.nanos < 0) {
-          frame_error =
-              StatusError(StatusCode::kInvalidArgument,
-                          "Window frame interval offset for PRECEDING "
-                          "or FOLLOWING must be non-negative");
-          return std::nullopt;
-        }
-        return parsed;
-      }
-    }
-    if (off_val.type != ValueType::kInt64 &&
-        off_val.type != ValueType::kDouble) {
-      frame_error = StatusError(StatusCode::kInvalidArgument,
-                                "RANGE offset must be numeric");
-      return std::nullopt;
-    }
-    const platform::ExtendedFloat off = FrameNumericOf(off_val);
-    if (platform::IsNaN(off)) {
-      frame_error = StatusError(
-          StatusCode::kInvalidArgument,
-          "Window frame offset for PRECEDING or FOLLOWING cannot be NaN");
-      return std::nullopt;
-    }
-    if (off < static_cast<platform::ExtendedFloat>(0)) {
-      frame_error = StatusError(StatusCode::kInvalidArgument,
-                                "Window frame offset for PRECEDING or "
-                                "FOLLOWING must be non-negative");
-      return std::nullopt;
-    }
-    RangeBound parsed;
-    parsed.numeric = off;
-    return parsed;
-  };
-  // Boundary day count for an interval bound over a DATE key:
-  // `key + sign * interval`.  Sub-day components carry no DATE meaning and
-  // are rejected so the window cannot silently widen or narrow.
-  auto interval_boundary_days =
-      [&](const Value& key, int sign,
-          const IntervalValue& interval) -> std::optional<int64_t> {
-    if (key.type != ValueType::kDate) {
-      frame_error =
-          StatusError(StatusCode::kInvalidArgument,
-                      "RANGE INTERVAL offset requires a DATE order key");
-      return std::nullopt;
-    }
-    if (interval.nanos != 0) {
-      frame_error = StatusError(
-          StatusCode::kInvalidArgument,
-          "RANGE INTERVAL offset must be day-aligned for DATE keys");
-      return std::nullopt;
-    }
-    int64_t days = key.value.int_value;
-    if (interval.months != 0) {
-      StatusOr<int64_t> shifted =
-          TryAddDateIntervalDays(days, sign * interval.months, "month");
-      if (!shifted.HasValue()) {
-        frame_error = shifted.GetStatus();
-        return std::nullopt;
-      }
-      days = shifted.MoveValue();
-    }
-    if (interval.days != 0) {
-      StatusOr<int64_t> shifted =
-          TryAddDateIntervalDays(days, sign * interval.days, "day");
-      if (!shifted.HasValue()) {
-        frame_error = shifted.GetStatus();
-        return std::nullopt;
-      }
-      days = shifted.MoveValue();
-    }
-    return days;
-  };
-  // Partition-order predicates against a numeric RANGE boundary `limit`.
-  // In ASC order: (NULL if nulls_first) < NaN < -inf < finite < +inf < (NULL if
-  // !nulls_first). In DESC order: (NULL if nulls_first) > +inf > finite > -inf
-  // > NaN > (NULL if !nulls_first).
-  auto at_or_after_limit = [&](const Value& candidate,
-                               platform::ExtendedFloat limit) -> bool {
-    const bool asc = window.order_by[0].ascending;
-    const bool nulls_first = window.order_by[0].nulls_first.value_or(asc);
-    if (candidate.IsNull()) {
-      return !nulls_first;
-    }
-    if (candidate.type == ValueType::kDouble &&
-        std::isnan(candidate.value.double_value)) {
-      return !asc;
-    }
-    const platform::ExtendedFloat cand = FrameNumericOf(candidate);
-    return asc ? cand >= limit : cand <= limit;
-  };
-  auto at_or_before_limit = [&](const Value& candidate,
-                                platform::ExtendedFloat limit) -> bool {
-    const bool asc = window.order_by[0].ascending;
-    const bool nulls_first = window.order_by[0].nulls_first.value_or(asc);
-    if (candidate.IsNull()) {
-      return nulls_first;
-    }
-    if (candidate.type == ValueType::kDouble &&
-        std::isnan(candidate.value.double_value)) {
-      return asc;
-    }
-    const platform::ExtendedFloat cand = FrameNumericOf(candidate);
-    return asc ? cand <= limit : cand >= limit;
-  };
-  auto date_at_or_after_limit = [&](const Value& candidate,
-                                    int64_t boundary) -> bool {
-    const bool asc = window.order_by[0].ascending;
-    const bool nulls_first = window.order_by[0].nulls_first.value_or(asc);
-    if (candidate.IsNull()) {
-      return !nulls_first;
-    }
-    return asc ? candidate.value.int_value >= boundary
-               : candidate.value.int_value <= boundary;
-  };
-  auto date_at_or_before_limit = [&](const Value& candidate,
-                                     int64_t boundary) -> bool {
-    const bool asc = window.order_by[0].ascending;
-    const bool nulls_first = window.order_by[0].nulls_first.value_or(asc);
-    if (candidate.IsNull()) {
-      return nulls_first;
-    }
-    return asc ? candidate.value.int_value <= boundary
-               : candidate.value.int_value >= boundary;
-  };
-  auto start_of = [&](const WindowFrameBound& bound) -> std::optional<size_t> {
-    switch (bound.type) {
-      case WindowFrameBoundType::kUnboundedPreceding:
-        return 0;
-      case WindowFrameBoundType::kCurrentRow:
-        return first_peer(position);
-      case WindowFrameBoundType::kOffsetPreceding: {
-        const auto opt_bound = range_bound(bound);
-        if (!opt_bound.has_value()) {
-          return std::nullopt;
-        }
-        const Value& key = order_values[position][0];
-        if (key.IsNull()) {
-          // NULLs are peers of each other: the offset bound collapses to
-          // the peer group, so the frame opens at the group head.
-          return first_peer(position);
-        }
-        if (key.type == ValueType::kDouble &&
-            std::isnan(key.value.double_value)) {
-          // NaNs form one peer group: the offset bound cannot distinguish
-          // them from each other, so it collapses to the peer group head.
-          return first_peer(position);
-        }
-        // ASC: first row with candidate >= key - off.  DESC mirrors the
-        // band around the current key: first row with candidate <=
-        // key + off.
-        const bool asc = window.order_by[0].ascending;
-        if (opt_bound->is_interval) {
-          const auto boundary =
-              interval_boundary_days(key, asc ? -1 : 1, opt_bound->interval);
-          if (!boundary.has_value()) {
-            return std::nullopt;
-          }
-          for (size_t j = 0; j < m; ++j) {
-            if (date_at_or_after_limit(order_values[j][0], *boundary)) {
-              return j;
-            }
-          }
-          return std::nullopt;
-        }
-        const platform::ExtendedFloat off = opt_bound->numeric;
-        // A numeric RANGE offset only makes sense over a numeric key.  A DATE
-        // key falls into NumericOf's NaN path, which makes every comparison
-        // silently false (empty frame / NULL SUM) instead of an error.
-        if (key.type != ValueType::kInt64 && key.type != ValueType::kDouble) {
-          frame_error =
-              StatusError(StatusCode::kInvalidArgument,
-                          "RANGE numeric offset requires a numeric order key");
-          return std::nullopt;
-        }
-        const platform::ExtendedFloat limit =
-            asc ? FrameNumericOf(key) - off : FrameNumericOf(key) + off;
-        if (platform::IsNaN(limit)) {
-          frame_error = StatusError(StatusCode::kInvalidArgument,
-                                    "RANGE offset arithmetic resulted in NaN");
-          return std::nullopt;
-        }
-        for (size_t j = 0; j < m; ++j) {
-          if (at_or_after_limit(order_values[j][0], limit)) {
-            return j;
-          }
-        }
-        return std::nullopt;
-      }
-      case WindowFrameBoundType::kOffsetFollowing: {
-        // Start bound `N FOLLOWING`: the FIRST row whose key is >=
-        // `key + off` (ASC) / <= `key - off` (DESC).
-        const auto opt_bound = range_bound(bound);
-        if (!opt_bound.has_value()) {
-          return std::nullopt;
-        }
-        const Value& key = order_values[position][0];
-        if (key.IsNull()) {
-          // NULLs are peers of each other: the offset bound collapses to
-          // the peer group, so the frame opens at the group head.
-          return first_peer(position);
-        }
-        if (key.type == ValueType::kDouble &&
-            std::isnan(key.value.double_value)) {
-          // NaNs form one peer group: the offset bound cannot distinguish
-          // them from each other, so it collapses to the peer group head.
-          return first_peer(position);
-        }
-        const bool asc = window.order_by[0].ascending;
-        if (opt_bound->is_interval) {
-          const auto boundary =
-              interval_boundary_days(key, asc ? 1 : -1, opt_bound->interval);
-          if (!boundary.has_value()) {
-            return std::nullopt;
-          }
-          for (size_t j = 0; j < m; ++j) {
-            if (date_at_or_after_limit(order_values[j][0], *boundary)) {
-              return j;
-            }
-          }
-          // No row satisfies the bound: the frame is empty.
-          return std::nullopt;
-        }
-        const platform::ExtendedFloat off = opt_bound->numeric;
-        // A numeric RANGE offset only makes sense over a numeric key.  A DATE
-        // key falls into NumericOf's NaN path, which makes every comparison
-        // silently false (empty frame / NULL SUM) instead of an error.
-        if (key.type != ValueType::kInt64 && key.type != ValueType::kDouble) {
-          frame_error =
-              StatusError(StatusCode::kInvalidArgument,
-                          "RANGE numeric offset requires a numeric order key");
-          return std::nullopt;
-        }
-        const platform::ExtendedFloat limit =
-            asc ? FrameNumericOf(key) + off : FrameNumericOf(key) - off;
-        if (platform::IsNaN(limit)) {
-          frame_error = StatusError(StatusCode::kInvalidArgument,
-                                    "RANGE offset arithmetic resulted in NaN");
-          return std::nullopt;
-        }
-        for (size_t j = 0; j < m; ++j) {
-          if (at_or_after_limit(order_values[j][0], limit)) {
-            return j;
-          }
-        }
-        // No row satisfies the bound: the frame is empty.
-        return std::nullopt;
-      }
-      case WindowFrameBoundType::kUnboundedFollowing:
-        return m - 1;
-    }
+  if (bound.type == WFBT::kUnboundedPreceding) {
+    return size_t{0};
+  }
+  if (bound.type == WFBT::kUnboundedFollowing) {
     return m - 1;
-  };
-  auto end_of = [&](const WindowFrameBound& bound) -> std::optional<size_t> {
-    switch (bound.type) {
-      case WindowFrameBoundType::kUnboundedFollowing:
-        return m - 1;
-      case WindowFrameBoundType::kCurrentRow:
-        return peer_end[position];
-      case WindowFrameBoundType::kOffsetFollowing: {
-        const auto opt_bound = range_bound(bound);
-        if (!opt_bound.has_value()) {
-          return std::nullopt;
+  }
+  if (bound.type == WFBT::kCurrentRow) {
+    return is_start ? first_peer(pos) : peer_end[pos];
+  }
+  const auto spec = ParseRangeBound(bound, window.order_by.size(), err);
+  if (!spec) {
+    return std::nullopt;
+  }
+  const Value& key = order_values[pos][0];
+  if (key.IsNull() ||
+      (key.type == VT::kDouble && std::isnan(key.value.double_value))) {
+    return is_start ? first_peer(pos) : peer_end[pos];
+  }
+  const bool asc = window.order_by[0].ascending;
+  const bool nf = window.order_by[0].nulls_first.value_or(asc);
+  const bool is_prec = bound.type == WFBT::kOffsetPreceding;
+  const int sign = (is_prec == asc) ? -1 : 1;
+  auto scan_match = [&](auto&& pred) -> optional<size_t> {
+    optional<size_t> reached;
+    for (size_t j = 0; j < m; ++j) {
+      if (pred(order_values[j][0])) {
+        if (is_start) {
+          return j;
         }
-        const Value& key = order_values[position][0];
-        if (key.IsNull()) {
-          return peer_end[position];
-        }
-        if (key.type == ValueType::kDouble &&
-            std::isnan(key.value.double_value)) {
-          // NaNs form one peer group: the offset bound collapses to the
-          // peer group tail, matching NULL and GoogleSQL RANGE semantics.
-          return peer_end[position];
-        }
-        // ASC: last row with candidate <= key + off.  DESC: last row with
-        // candidate >= key - off.
-        const bool asc = window.order_by[0].ascending;
-        std::optional<size_t> reached;
-        if (opt_bound->is_interval) {
-          const auto boundary =
-              interval_boundary_days(key, asc ? 1 : -1, opt_bound->interval);
-          if (!boundary.has_value()) {
-            return std::nullopt;
-          }
-          for (size_t j = 0; j < m; ++j) {
-            if (date_at_or_before_limit(order_values[j][0], *boundary)) {
-              reached = j;
-            }
-          }
-          return reached;
-        }
-        const platform::ExtendedFloat off = opt_bound->numeric;
-        // A numeric RANGE offset only makes sense over a numeric key.  A DATE
-        // key falls into NumericOf's NaN path, which makes every comparison
-        // silently false (empty frame / NULL SUM) instead of an error.
-        if (key.type != ValueType::kInt64 && key.type != ValueType::kDouble) {
-          frame_error =
-              StatusError(StatusCode::kInvalidArgument,
-                          "RANGE numeric offset requires a numeric order key");
-          return std::nullopt;
-        }
-        const platform::ExtendedFloat limit =
-            asc ? FrameNumericOf(key) + off : FrameNumericOf(key) - off;
-        if (platform::IsNaN(limit)) {
-          frame_error = StatusError(StatusCode::kInvalidArgument,
-                                    "RANGE offset arithmetic resulted in NaN");
-          return std::nullopt;
-        }
-        for (size_t j = 0; j < m; ++j) {
-          if (at_or_before_limit(order_values[j][0], limit)) {
-            reached = j;
-          }
-        }
-        return reached;
-      }
-      case WindowFrameBoundType::kUnboundedPreceding:
-        // As a frame END bound this is the first row of the partition,
-        // so any CURRENT/FOLLOWING start bound produces an empty frame.
-        return size_t{0};
-      case WindowFrameBoundType::kOffsetPreceding: {
-        const auto opt_bound = range_bound(bound);
-        if (!opt_bound.has_value()) {
-          return std::nullopt;
-        }
-        const Value& key = order_values[position][0];
-        if (key.IsNull()) {
-          return peer_end[position];
-        }
-        if (key.type == ValueType::kDouble &&
-            std::isnan(key.value.double_value)) {
-          // NaNs form one peer group: the offset bound collapses to the
-          // peer group tail, matching NULL and GoogleSQL RANGE semantics
-          // (analytic_window_frames.test:2435-2449).
-          return peer_end[position];
-        }
-        // End bound "off PRECEDING": ASC keeps candidates <= key - off,
-        // DESC keeps candidates >= key + off, computed exactly (key -/+ off
-        // may underflow int64).  NULL keys sort lowest and stay inside an
-        // unbounded-start frame.
-        const bool asc = window.order_by[0].ascending;
-        std::optional<size_t> reached;
-        if (opt_bound->is_interval) {
-          const auto boundary =
-              interval_boundary_days(key, asc ? -1 : 1, opt_bound->interval);
-          if (!boundary.has_value()) {
-            return std::nullopt;
-          }
-          // RANGE `0 PRECEDING` is defined as CURRENT ROW, i.e. the bound is
-          // the last row of the current row's peer group. The value scan below
-          // is capped at `position`, which would truncate a peer group to its
-          // first row.
-          if (opt_bound->interval.months == 0 &&
-              opt_bound->interval.days == 0 && opt_bound->interval.nanos == 0) {
-            return peer_end[position];
-          }
-          for (size_t j = 0; j < m; ++j) {
-            if (date_at_or_before_limit(order_values[j][0], *boundary)) {
-              reached = j;
-            }
-          }
-          return reached;
-        }
-        const platform::ExtendedFloat off = opt_bound->numeric;
-        // A numeric RANGE offset only makes sense over a numeric key.  A DATE
-        // key falls into NumericOf's NaN path, which makes every comparison
-        // silently false (empty frame / NULL SUM) instead of an error.
-        if (key.type != ValueType::kInt64 && key.type != ValueType::kDouble) {
-          frame_error =
-              StatusError(StatusCode::kInvalidArgument,
-                          "RANGE numeric offset requires a numeric order key");
-          return std::nullopt;
-        }
-        if (off == static_cast<platform::ExtendedFloat>(0)) {
-          return peer_end[position];
-        }
-        const platform::ExtendedFloat limit =
-            asc ? FrameNumericOf(key) - off : FrameNumericOf(key) + off;
-        if (platform::IsNaN(limit)) {
-          frame_error = StatusError(StatusCode::kInvalidArgument,
-                                    "RANGE offset arithmetic resulted in NaN");
-          return std::nullopt;
-        }
-        for (size_t j = 0; j < m; ++j) {
-          if (at_or_before_limit(order_values[j][0], limit)) {
-            reached = j;
-          }
-        }
-        return reached;
+        reached = j;
       }
     }
-    return peer_end[position];
+    return reached;
   };
+  if (spec->is_interval) {
+    const auto bdays = IntervalBoundaryDays(key, sign, spec->interval, err);
+    if (!bdays) {
+      return std::nullopt;
+    }
+    if (!is_start && is_prec && spec->interval.months == 0 &&
+        spec->interval.days == 0 && spec->interval.nanos == 0) {
+      return peer_end[pos];
+    }
+    return scan_match([&](const Value& c) {
+      return c.IsNull() ? (is_start ? !nf : nf)
+                        : ((is_start == asc) ? (c.value.int_value >= *bdays)
+                                             : (c.value.int_value <= *bdays));
+    });
+  }
+  const ExtF off = spec->numeric;
+  if (key.type != VT::kInt64 && key.type != VT::kDouble) {
+    *err = InvalidArg("RANGE numeric offset requires a numeric order key");
+    return std::nullopt;
+  }
+  if (!is_start && is_prec && off == static_cast<ExtF>(0)) {
+    return peer_end[pos];
+  }
+  const ExtF limit = sign < 0 ? ExtFloatOf(key) - off : ExtFloatOf(key) + off;
+  if (platform::IsNaN(limit)) {
+    *err = InvalidArg("RANGE offset arithmetic resulted in NaN");
+    return std::nullopt;
+  }
+  return scan_match([&](const Value& c) {
+    if (c.IsNull()) {
+      return is_start ? !nf : nf;
+    }
+    if (c.type == VT::kDouble && std::isnan(c.value.double_value)) {
+      return is_start ? !asc : asc;
+    }
+    const ExtF cv = ExtFloatOf(c);
+    return (is_start == asc) ? (cv >= limit) : (cv <= limit);
+  });
+}
 
-  const auto lo = start_of(window.frame_start);
-  const auto hi = end_of(window.frame_end);
-  if (frame_error != Status::kSuccess) {
-    return frame_error;
+}  // namespace
+
+// Resolves [lo, hi] (inclusive) frame bounds within the ordered partition.
+StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
+    const WindowFunctionCallExpression& window, const vector<Row>& /*rows*/,
+    span<const size_t> ordered, const WindowOrderValues& order_values,
+    size_t position, const vector<size_t>& peer_end,
+    const vector<size_t>& group_ends) {
+  const size_t m = ordered.size();
+  if (!window.has_frame) {
+    return std::pair<size_t, size_t>{
+        0, window.order_by.empty() ? (m - 1) : peer_end[position]};
   }
-  if (!lo.has_value() || !hi.has_value() || *lo > *hi) {
-    return std::pair<size_t, size_t>{1, 0};  // empty frame
+  Status err = Status::kSuccess;
+  optional<size_t> lo, hi;
+  if (window.frame_unit == WFU::kRows) {
+    auto res = [&](const WindowFrameBound& b, bool is_start) {
+      const int64_t off =
+          (b.type == WFBT::kOffsetPreceding || b.type == WFBT::kOffsetFollowing)
+              ? ParseRowsOffset(b, &err)
+              : 0;
+      return ResolvePhysicalRowsBound(position, m, b.type, off, is_start);
+    };
+    lo = res(window.frame_start, true);
+    hi = res(window.frame_end, false);
+  } else if (window.frame_unit == WFU::kGroups) {
+    if (window.order_by.empty()) {
+      return InvalidArg("GROUPS frame requires an ORDER BY key");
+    }
+    vector<size_t> fallback_ends;
+    const vector<size_t>* ends = &group_ends;
+    if (ends->empty()) {
+      fallback_ends.reserve(m);
+      for (size_t i = 0; i < m; i = peer_end[i] + 1) {
+        fallback_ends.push_back(peer_end[i]);
+      }
+      ends = &fallback_ends;
+    }
+    const size_t cur_grp = static_cast<size_t>(
+        std::lower_bound(ends->begin(), ends->end(), position) - ends->begin());
+    lo = ResolveGroupsFrameBound(window.frame_start, *ends, cur_grp, m, true,
+                                 &err);
+    hi = ResolveGroupsFrameBound(window.frame_end, *ends, cur_grp, m, false,
+                                 &err);
+  } else {
+    lo = ResolveRangeFrameBound(window, window.frame_start, order_values,
+                                peer_end, position, m, true, &err);
+    hi = ResolveRangeFrameBound(window, window.frame_end, order_values,
+                                peer_end, position, m, false, &err);
   }
-  return std::pair<size_t, size_t>{*lo, *hi};
+  RETURN_IF_FAIL(err);
+  return (!lo || !hi || *lo > *hi) ? std::pair<size_t, size_t>{1, 0}
+                                   : std::pair<size_t, size_t>{*lo, *hi};
 }
 
 // Frame rows (positions within [lo, hi] of the ordered partition) that
 // survive the frame EXCLUDE clause and the aggregate WHERE filter, in
-// frame order.  Shared by the single-argument aggregate path, the
-// two-argument COVAR/CORR collector, and APPROX_TOP_* so all of them
-// honor identical frame semantics.
-StatusOr<std::vector<size_t>> WindowRuntime::FrameSurvivors(
-    const WindowFunctionCallExpression& window, const std::vector<Row>& rows,
-    std::span<const size_t> ordered, const WindowOrderValues& order_values,
+// frame order.
+StatusOr<vector<size_t>> WindowRuntime::FrameSurvivors(
+    const WindowFunctionCallExpression& window, const vector<Row>& rows,
+    span<const size_t> ordered, const WindowOrderValues& order_values,
     size_t current, size_t lo, size_t hi) const {
-  std::vector<size_t> survivors;
+  vector<size_t> survivors;
   survivors.reserve(hi - lo + 1);
   for (size_t p = lo; p <= hi; ++p) {
-    bool excluded = false;
-    switch (window.exclusion) {
-      case WindowFrameExclusion::kCurrentRow:
-        excluded = p == current;
-        break;
-      case WindowFrameExclusion::kGroup: {
-        if (window.order_by.empty()) {
-          excluded = true;
-        } else if (order_values.empty() || order_values[current].empty()) {
-          excluded = p == current;
-        } else {
-          excluded = order_values[p].size() == order_values[current].size();
-          for (size_t t = 0; excluded && t < order_values[current].size();
-               ++t) {
-            excluded =
-                ValuesEqual(order_values[p][t], order_values[current][t]);
-          }
-        }
-        break;
-      }
-      case WindowFrameExclusion::kTies: {
-        if (window.order_by.empty()) {
-          excluded = p != current;
-        } else if (order_values.empty() || order_values[current].empty()) {
-          excluded = false;
-        } else {
-          excluded = p != current &&
-                     order_values[p].size() == order_values[current].size();
-          for (size_t t = 0; excluded && t < order_values[current].size();
-               ++t) {
-            excluded =
-                ValuesEqual(order_values[p][t], order_values[current][t]);
-          }
-        }
-        break;
-      }
-      case WindowFrameExclusion::kNone:
-        break;
-    }
-    if (excluded) {
+    if (IsFrameRowExcluded(window.exclusion, !window.order_by.empty(),
+                           order_values, current, p)) {
       continue;
     }
-    const Row& row = rows[ordered[p]];
-    Scope scope{.row = &row, .schema = schema, .outer = outer};
-    // AGG(x WHERE cond) OVER (...): skip rows failing the filter.
     if (window.where_filter) {
-      // A raising filter is a query error, exactly as for the grouped
-      // AGG(x WHERE cond) path; it must not silently shrink the frame.
-      ASSIGN_OR_RETURN(
-          Value, keep,
-          (TryEvaluate(window.where_filter, scope, nullptr, context, *ctes)));
+      ASSIGN_OR_RETURN(Value, keep,
+                       (EvalAt(window.where_filter, rows, ordered[p])));
       if (!Truthy(keep)) {
         continue;
       }
@@ -1277,2406 +1326,1174 @@ StatusOr<std::vector<size_t>> WindowRuntime::FrameSurvivors(
 }
 
 StatusOr<Value> WindowRuntime::AggregateOverFrame(
-    const WindowFunctionCallExpression& window, const std::vector<Row>& rows,
-    std::span<const size_t> ordered, const WindowOrderValues& order_values,
-    size_t current, size_t lo, size_t hi) const {
-  const std::string& fn = window.function;
+    const WExpr& window, const vector<Row>& rows, span<const size_t> ordered,
+    const WindowOrderValues& order_values, size_t current, size_t lo,
+    size_t hi) const {
+  const string& fn = window.function;
   if (hi < lo || ordered.empty() || hi >= ordered.size()) {
-    if (fn == "COUNT" || fn == "COUNTIF") {
-      return Value(static_cast<int64_t>(0));
-    }
-    return Value();
+    return (fn == "COUNT" || fn == "COUNTIF") ? Value(int64_t{0}) : Value();
   }
-  // The window expression carries an optional row-level WHERE filter.
-  int64_t row_count = 0;
-  bool count_star =
+  const bool count_star =
       fn == "COUNT" &&
       (window.args.empty() ||
        (window.args.size() == 1 &&
         window.args[0]->Type() == TypeTag::kColumnValue &&
         window.args[0]->AsColumnValue().GetColumnName().name == "*"));
-  std::vector<Value> values;
-  // ARRAY_AGG(x ORDER BY k LIMIT n) keeps each row's key tuple until
-  // the values have been ordered and the inner limit applied.
-  const bool need_order_keys =
-      fn == "ARRAY_AGG" && !window.inner_order_by.empty();
-  std::vector<std::vector<Value>> order_keys;
   ASSIGN_OR_RETURN(
-      std::vector<size_t>, frame_survivors,
-      (FrameSurvivors(window, rows, ordered, order_values, current, lo, hi)));
+      vector<size_t>, survivors,
+      FrameSurvivors(window, rows, ordered, order_values, current, lo, hi));
+  auto eval_inner = [&](size_t p, vector<Value>& ks) -> Status {
+    ks.reserve(window.inner_order_by.size());
+    for (const WindowOrderTerm& term : window.inner_order_by) {
+      ASSIGN_OR_RETURN(Value, k, EvalAt(term.expression, rows, ordered[p]));
+      ks.push_back(std::move(k));
+    }
+    return Status::kSuccess;
+  };
   if (fn == "STRING_AGG") {
     if (window.args.empty()) {
       return Value();
     }
-    AggregateExpression aggregate(AggregationType::kStringAgg, window.args[0],
-                                  window.distinct);
+    AggregateExpression agg(AggregationType::kStringAgg, window.args[0],
+                            window.distinct);
     if (window.args.size() > 1) {
-      aggregate.SetSecondaryArg(window.args[1]);
+      agg.SetSecondaryArg(window.args[1]);
     }
-    aggregate.SetInnerOrderBy(window.inner_order_by);
-    aggregate.SetInnerLimit(window.inner_limit);
-    AggregateAccumulator accumulator(&aggregate);
-    for (const size_t p : frame_survivors) {
-      const Scope scope{
-          .row = &rows[ordered[p]], .schema = schema, .outer = outer};
-      AggregateInput input;
-      ASSIGN_OR_RETURN(
-          Value, value,
-          (TryEvaluate(aggregate.Child(), scope, nullptr, context, *ctes)));
-      input.value = std::move(value);
-      if (aggregate.SecondaryArg()) {
-        ASSIGN_OR_RETURN(Value, delimiter,
-                         (TryEvaluate(aggregate.SecondaryArg(), scope, nullptr,
-                                      context, *ctes)));
-        input.auxiliary = std::move(delimiter);
+    agg.SetInnerOrderBy(window.inner_order_by);
+    agg.SetInnerLimit(window.inner_limit);
+    AggregateAccumulator acc(&agg);
+    for (const size_t p : survivors) {
+      AggregateInput in;
+      ASSIGN_OR_RETURN(Value, v, EvalAt(agg.Child(), rows, ordered[p]));
+      in.value = std::move(v);
+      if (agg.SecondaryArg()) {
+        ASSIGN_OR_RETURN(Value, d,
+                         EvalAt(agg.SecondaryArg(), rows, ordered[p]));
+        in.auxiliary = std::move(d);
       }
-      input.order_keys.reserve(window.inner_order_by.size());
-      for (const WindowOrderTerm& term : window.inner_order_by) {
-        ASSIGN_OR_RETURN(
-            Value, key,
-            (TryEvaluate(term.expression, scope, nullptr, context, *ctes)));
-        input.order_keys.push_back(std::move(key));
-      }
-      RETURN_IF_FAIL(accumulator.Add(std::move(input)));
+      RETURN_IF_FAIL(eval_inner(p, in.order_keys));
+      RETURN_IF_FAIL(acc.Add(std::move(in)));
     }
-    return accumulator.TryFinish();
+    return acc.TryFinish();
   }
   if (fn == "APPROX_TOP_COUNT" || fn == "APPROX_TOP_SUM") {
     const bool top_sum = fn == "APPROX_TOP_SUM";
-    if (frame_survivors.empty() || window.args.empty()) {
+    if (survivors.empty() || window.args.empty()) {
       return Value();
     }
     int64_t k = 1;
-    const size_t n_arg = top_sum ? 2 : 1;
-    if (window.args.size() > n_arg) {
-      ASSIGN_OR_RETURN(Value, n_value,
-                       (TryEvaluate(window.args[n_arg],
-                                    (Scope{.row = &rows[ordered[lo]],
-                                           .schema = schema,
-                                           .outer = outer}),
-                                    nullptr, context, *ctes)));
-      if (n_value.IsNull()) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "Null top-k count is not supported");
-      }
-      if (n_value.type == ValueType::kInt64) {
-        k = n_value.value.int_value;
-      } else if (n_value.type == ValueType::kDouble) {
-        const double d = n_value.value.double_value;
-        if (std::isnan(d) || d < 1.0 || d > 100000.0) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "Invalid top-k count");
-        }
-        k = static_cast<int64_t>(d);
-      } else {
-        return StatusError(StatusCode::kInvalidArgument,
-                           fn + " requires an integer count");
-      }
-      if (k <= 0 || k > 100000) {
-        return StatusError(StatusCode::kInvalidArgument, "Invalid top-k count");
-      }
-    }
-    const AggregateExpression aggregate(top_sum
-                                            ? AggregationType::kApproxTopSum
-                                            : AggregationType::kApproxTopCount,
-                                        window.args[0]);
-    AggregateAccumulator accumulator(&aggregate);
-    std::string element_type;
-    bool floating_weight = false;
-    for (const size_t p : frame_survivors) {
-      const Scope scope{
-          .row = &rows[ordered[p]], .schema = schema, .outer = outer};
+    if (const size_t n_arg = top_sum ? 2 : 1; window.args.size() > n_arg) {
       ASSIGN_OR_RETURN(
-          Value, value,
-          (TryEvaluate(window.args[0], scope, nullptr, context, *ctes)));
-      if (element_type.empty()) {
-        element_type = ElementSqlTypeOf(value);
-      }
-      AggregateInput input;
-      input.value = std::move(value);
-      if (top_sum) {
-        Value weight(1);
-        if (window.args.size() > 1) {
-          ASSIGN_OR_RETURN(
-              Value, supplied_weight,
-              (TryEvaluate(window.args[1], scope, nullptr, context, *ctes)));
-          weight = std::move(supplied_weight);
-        }
-        if (weight.IsUnsigned() && weight.value.int_value < 0) {
-          weight = Value(static_cast<double>(
-              static_cast<uint64_t>(weight.value.int_value)));
-        }
-        floating_weight |= weight.type == ValueType::kDouble;
-        input.trailing_values.push_back(std::move(weight));
-      }
-      input.trailing_values.emplace_back(k);
-      RETURN_IF_FAIL(accumulator.Add(std::move(input)));
+          int64_t, pk,
+          ParsePositiveIntArg(window.args[n_arg], rows[ordered[lo]], *this,
+                              true, 100000, "Null top-k count is not supported",
+                              (fn + " requires an integer count").c_str(),
+                              "Invalid top-k count"));
+      k = pk;
     }
-    ASSIGN_OR_RETURN(Value, result, accumulator.TryFinish());
+    const AggregateExpression agg(top_sum ? AggregationType::kApproxTopSum
+                                          : AggregationType::kApproxTopCount,
+                                  window.args[0]);
+    AggregateAccumulator acc(&agg);
+    string elem_type;
+    bool floating_w = false;
+    for (const size_t p : survivors) {
+      ASSIGN_OR_RETURN(Value, val, EvalAt(window.args[0], rows, ordered[p]));
+      if (elem_type.empty()) {
+        elem_type = ElementSqlTypeOf(val);
+      }
+      AggregateInput in;
+      in.value = std::move(val);
+      if (top_sum) {
+        Value w(1);
+        if (window.args.size() > 1) {
+          ASSIGN_OR_RETURN(Value, wv, EvalAt(window.args[1], rows, ordered[p]));
+          w = std::move(wv);
+        }
+        if (w.IsUnsigned() && w.value.int_value < 0) {
+          w = Value(
+              static_cast<double>(static_cast<uint64_t>(w.value.int_value)));
+        }
+        floating_w |= w.type == VT::kDouble;
+        in.trailing_values.push_back(std::move(w));
+      }
+      in.trailing_values.emplace_back(k);
+      RETURN_IF_FAIL(acc.Add(std::move(in)));
+    }
+    ASSIGN_OR_RETURN(Value, result, acc.TryFinish());
     if (!result.IsArray()) {
       return result;
     }
-    if (element_type.empty()) {
-      element_type = "STRING";
-    }
-    const std::string_view metric =
-        top_sum ? (floating_weight ? "sum FLOAT64" : "sum INT64")
-                : "count INT64";
     return Value::Array(
         result.ArrayElements(),
-        "STRUCT<value " + element_type + ", " + std::string(metric) + ">");
-  }
-  values.reserve(frame_survivors.size());
-  if (need_order_keys) {
-    order_keys.reserve(frame_survivors.size());
-  }
-  for (const size_t p : frame_survivors) {
-    const Row& row = rows[ordered[p]];
-    Scope scope{.row = &row, .schema = schema, .outer = outer};
-    ++row_count;
-    if (count_star) {
-      continue;
-    }
-    if (!window.args.empty()) {
-      ASSIGN_OR_RETURN(
-          Value, arg_value,
-          (TryEvaluate(window.args[0], scope, nullptr, context, *ctes)));
-      values.push_back(std::move(arg_value));
-      if (need_order_keys) {
-        std::vector<Value> keys;
-        keys.reserve(window.inner_order_by.size());
-        for (const WindowOrderTerm& term : window.inner_order_by) {
-          ASSIGN_OR_RETURN(
-              Value, key,
-              (TryEvaluate(term.expression, scope, nullptr, context, *ctes)));
-          keys.push_back(std::move(key));
-        }
-        order_keys.push_back(std::move(keys));
-      }
-    }
+        "STRUCT<value " + (elem_type.empty() ? string("STRING") : elem_type) +
+            ", " +
+            (top_sum ? (floating_w ? "sum FLOAT64" : "sum INT64")
+                     : "count INT64") +
+            ">");
   }
 
+  const auto row_count = static_cast<int64_t>(survivors.size());
+  const bool need_keys = fn == "ARRAY_AGG" && !window.inner_order_by.empty();
+  vector<Value> values;
+  vector<vector<Value>> order_keys;
+  if (!count_star && !window.args.empty()) {
+    values.reserve(survivors.size());
+    if (need_keys) {
+      order_keys.reserve(survivors.size());
+    }
+    for (const size_t p : survivors) {
+      ASSIGN_OR_RETURN(Value, v, EvalAt(window.args[0], rows, ordered[p]));
+      values.push_back(std::move(v));
+      if (need_keys) {
+        RETURN_IF_FAIL(eval_inner(p, order_keys.emplace_back()));
+      }
+    }
+  }
   if (window.distinct) {
-    // Dedup on the same canonical form the grouped accumulator's DISTINCT
-    // mode uses (CanonicalDistinctValue + DistinctValueEqual), so a
-    // case-insensitive pair folds here exactly like COUNT(DISTINCT ...).
-    // The first-seen original value is kept for the aggregate input.
-    std::vector<Value> unique;
-    std::vector<Value> unique_canonical;
-    std::vector<std::vector<Value>> unique_keys;
-    unique.reserve(values.size());
-    unique_canonical.reserve(values.size());
-    if (!order_keys.empty()) {
-      unique_keys.reserve(values.size());
-    }
-    for (size_t i = 0; i < values.size(); ++i) {
-      Value& candidate = values[i];
-      Value canonical = CanonicalDistinctValue(candidate);
-      bool duplicate = false;
-      for (const Value& kept : unique_canonical) {
-        if (DistinctValueEqual{}(kept, canonical)) {
-          duplicate = true;
-          break;
-        }
-      }
-      if (!duplicate) {
-        unique.push_back(std::move(candidate));
-        unique_canonical.push_back(std::move(canonical));
-        if (!order_keys.empty()) {
-          unique_keys.push_back(std::move(order_keys[i]));
-        }
-      }
-    }
-    values = std::move(unique);
-    order_keys = std::move(unique_keys);
+    DeduplicateDistinctValues(values, &order_keys);
   }
   if (!order_keys.empty()) {
-    std::vector<size_t> perm(values.size());
+    vector<size_t> perm(values.size());
     std::iota(perm.begin(), perm.end(), 0);
     std::stable_sort(perm.begin(), perm.end(), [&](size_t a, size_t b) {
-      const std::vector<Value>& keys_a = order_keys[a];
-      const std::vector<Value>& keys_b = order_keys[b];
       for (size_t t = 0; t < window.inner_order_by.size(); ++t) {
-        const WindowOrderTerm& term = window.inner_order_by[t];
-        if (ValuesEqual(keys_a[t], keys_b[t])) {
-          continue;
+        const auto& term = window.inner_order_by[t];
+        if (!ValuesEqual(order_keys[a][t], order_keys[b][t])) {
+          return ValueLess(order_keys[a][t], order_keys[b][t], term.ascending,
+                           term.nulls_first);
         }
-        return ValueLess(keys_a[t], keys_b[t], term.ascending,
-                         term.nulls_first);
       }
       return false;
     });
-    std::vector<Value> sorted;
+    vector<Value> sorted;
     sorted.reserve(values.size());
     for (const size_t i : perm) {
       sorted.push_back(std::move(values[i]));
     }
     values = std::move(sorted);
   }
-
-  std::vector<Value> non_null;
+  vector<Value> non_null;
   non_null.reserve(values.size());
-  for (Value& value : values) {
-    if ((fn == "APPROX_QUANTILES" && window.respect_nulls) ||
-        ((fn != "ARRAY_AGG" || window.ignore_nulls) && !value.IsNull())) {
-      non_null.push_back(std::move(value));
+  const bool keep_all_nn = fn == "APPROX_QUANTILES" && window.respect_nulls;
+  const bool filter_nn = fn != "ARRAY_AGG" || window.ignore_nulls;
+  for (Value& v : values) {
+    if (keep_all_nn || (filter_nn && !v.IsNull())) {
+      non_null.push_back(std::move(v));
     }
   }
-
   if (fn == "COUNT") {
     return Value(count_star ? row_count
                             : static_cast<int64_t>(non_null.size()));
   }
   if (fn == "APPROX_COUNT_DISTINCT") {
-    std::vector<Value> unique;
-    unique.reserve(non_null.size());
-    for (const Value& candidate : non_null) {
-      Value canonical = CanonicalDistinctValue(candidate);
-      bool duplicate = false;
-      for (const Value& kept : unique) {
-        if (DistinctValueEqual{}(kept, canonical)) {
-          duplicate = true;
-          break;
-        }
-      }
-      if (!duplicate) {
-        unique.push_back(std::move(canonical));
-      }
-    }
+    vector<Value> unique = non_null;
+    DeduplicateDistinctValues(unique, nullptr);
     return Value(static_cast<int64_t>(unique.size()));
   }
   if (fn == "ARRAY_CONCAT_AGG") {
-    // Concatenates ARRAY elements across the frame rows.
-    // GoogleSQL: LIMIT counts non-NULL input arrays (an empty array counts as
-    // 1), not flattened output elements.
-    std::vector<Value> merged;
-    std::string element_type;
-    std::string canonical_type;
-    bool has_non_empty_type = false;
-    size_t consumed_arrays = 0;
-    const bool limited = window.inner_limit.has_value();
-    const size_t limit = limited ? *window.inner_limit : 0;
-    for (const Value& array : non_null) {
-      if (array.IsNull()) {
+    vector<Value> merged;
+    string elem_type, canon_type;
+    bool has_type = false;
+    size_t consumed = 0;
+    for (const Value& arr : non_null) {
+      if (arr.IsNull()) {
         continue;
       }
-      if (limited && consumed_arrays >= limit) {
+      if (window.inner_limit && consumed >= *window.inner_limit) {
         break;
       }
-      if (!array.IsArray()) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "ARRAY_CONCAT_AGG requires an ARRAY argument");
+      if (!arr.IsArray()) {
+        return InvalidArg("ARRAY_CONCAT_AGG requires an ARRAY argument");
       }
-      const auto& elements = array.ArrayElements();
-      std::string arr_type = array.ArrayElementSqlType();
-      if (arr_type.empty() && !elements.empty()) {
-        for (const Value& element : elements) {
-          if (!element.IsNull()) {
-            arr_type = ElementSqlTypeOf(element);
-            break;
-          }
+      const auto& els = arr.ArrayElements();
+      string at = arr.ArrayElementSqlType();
+      if (at.empty()) {
+        at = FirstNonNullSqlType(els, "");
+      }
+      if (!els.empty() && !at.empty()) {
+        string ac = CanonicalWindowArrayElementType(at);
+        if (!has_type) {
+          elem_type = at;
+          canon_type = std::move(ac);
+          has_type = true;
+        } else if (canon_type != ac) {
+          return InvalidArg(
+              "ARRAY_CONCAT_AGG arguments must have matching element types");
         }
+      } else if (!has_type && elem_type.empty() && !at.empty()) {
+        elem_type = at;
       }
-      if (!elements.empty()) {
-        if (!arr_type.empty()) {
-          std::string arr_canon = CanonicalWindowArrayElementType(arr_type);
-          if (!has_non_empty_type) {
-            element_type = arr_type;
-            canonical_type = std::move(arr_canon);
-            has_non_empty_type = true;
-          } else if (canonical_type != arr_canon) {
-            return StatusError(
-                StatusCode::kInvalidArgument,
-                "ARRAY_CONCAT_AGG arguments must have matching element types");
-          }
-        }
-      } else if (!has_non_empty_type && element_type.empty() &&
-                 !arr_type.empty()) {
-        element_type = arr_type;
-      }
-      for (const Value& element : elements) {
-        merged.push_back(element);
-      }
-      ++consumed_arrays;
+      merged.insert(merged.end(), els.begin(), els.end());
+      ++consumed;
     }
-    if (consumed_arrays == 0) {
-      return Value();
-    }
-    if (element_type.empty()) {
-      element_type = "INT64";
-    }
-    return Value::Array(std::move(merged), std::move(element_type));
+    return consumed == 0
+               ? Value()
+               : Value::Array(std::move(merged),
+                              elem_type.empty() ? "INT64" : elem_type);
   }
   if (fn == "APPROX_QUANTILES") {
-    // Exact percentile interpolation over the frame; returns NUM quantiles
-    // including both endpoints.
     if (non_null.empty() || window.args.size() < 2) {
       return Value();
     }
-    ASSIGN_OR_RETURN(Value, n_value,
-                     (TryEvaluate(window.args[1],
-                                  (Scope{.row = &rows[ordered[lo]],
-                                         .schema = schema,
-                                         .outer = outer}),
-                                  nullptr, context, *ctes)));
-    if (n_value.IsNull()) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "Null number of quantiles is not supported");
-    }
-    int64_t num = -1;
-    if (n_value.type == ValueType::kInt64) {
-      num = n_value.value.int_value;
-    } else if (n_value.type == ValueType::kDouble) {
-      const double d = n_value.value.double_value;
-      if (std::isnan(d) || d < 1.0 || d > 100000.0) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "Invalid number of quantiles");
-      }
-      num = static_cast<int64_t>(d);
-    } else {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "APPROX_QUANTILES requires an integer count");
-    }
-    if (num <= 0 || num > 100000) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "Invalid number of quantiles");
-    }
-    // `non_null` is this frame's temporary; sort it in place instead of
-    // deep-copying every Value (including VARCHAR payloads) per row.
-    std::vector<Value> sorted = std::move(non_null);
-    std::sort(sorted.begin(), sorted.end(), [](const Value& a, const Value& b) {
+    ASSIGN_OR_RETURN(
+        int64_t, num,
+        ParsePositiveIntArg(window.args[1], rows[ordered[lo]], *this, true,
+                            100000, "Null number of quantiles is not supported",
+                            "APPROX_QUANTILES requires an integer count",
+                            "Invalid number of quantiles"));
+    R::sort(non_null, [](const Value& a, const Value& b) {
       return CompareForOrderBy(a, b) < 0;
     });
-    // APPROX_QUANTILES returns NUM+1 percentiles including both endpoints.
-    std::vector<Value> quantiles;
-    quantiles.reserve(static_cast<size_t>(num) + 1);
+    vector<Value> q;
+    q.reserve(static_cast<size_t>(num) + 1);
     for (int64_t i = 0; i <= num; ++i) {
-      // Compute in Int128: i * (n-1) can overflow int64 for very large frames
-      // even though i and num are bounded.
-      const platform::Int128 idx128 =
-          static_cast<platform::Int128>(i) *
-          static_cast<platform::Int128>(sorted.size() - 1) /
-          static_cast<platform::Int128>(num);
-      const auto idx =
-          static_cast<int64_t>(idx128);  // NOLINT(modernize-use-auto)
-      quantiles.push_back(sorted[static_cast<size_t>(idx)]);
+      q.push_back(non_null[static_cast<size_t>(
+          static_cast<I128>(i) * static_cast<I128>(non_null.size() - 1) /
+          static_cast<I128>(num))]);
     }
-    std::string elem_type = "INT64";
-    for (const Value& v : sorted) {
-      if (!v.IsNull()) {
-        elem_type = ElementSqlTypeOf(v);
-        break;
-      }
-    }
-    return Value::Array(std::move(quantiles), std::move(elem_type));
+    return Value::Array(std::move(q), FirstNonNullSqlType(non_null, "INT64"));
   }
   if (fn == "COUNTIF") {
-    int64_t trues = 0;
-    for (const Value& value : non_null) {
-      if (Truthy(value)) {
-        ++trues;
-      }
-    }
-    return Value(trues);
+    return Value(static_cast<int64_t>(R::count_if(non_null, Truthy)));
   }
   if (non_null.empty() && fn != "ARRAY_AGG") {
     return Value();
   }
-
   if (fn == "SUM" || fn == "AVG") {
-    for (const Value& value : non_null) {
-      if (value.type != ValueType::kInt64 && value.type != ValueType::kDouble &&
-          value.type != ValueType::kNumeric) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           fn + " requires a numeric argument");
-      }
-    }
-    if (fn == "AVG") {
-      // AVG mirrors AggregateAccumulator: NUMERIC accumulates exactly via
-      // Numeric128 unless a DOUBLE is present; INT64/DOUBLE sums through a
-      // double intermediate with tag-respecting casts (never an overflow
-      // error).
-      double total = 0.0;
-      Numeric128 numeric_total = Numeric128::Zero(0);
-      bool total_is_double = false;
-      bool total_is_numeric = false;
-      size_t seen = 0;
-      for (const Value& value : non_null) {
-        if (value.type == ValueType::kNumeric) {
-          if (total_is_double || (seen > 0 && !total_is_numeric)) {
-            total += value.value.numeric_value.ToDouble();
-            total_is_double = true;
-          } else if (!total_is_numeric) {
-            numeric_total = value.value.numeric_value;
-            total_is_numeric = true;
-          } else {
-            ASSIGN_OR_RETURN(
-                Numeric128, updated,
-                Numeric128::Add(numeric_total, value.value.numeric_value));
-            numeric_total = updated;
-          }
-        } else if (value.type == ValueType::kDouble) {
-          if (total_is_numeric) {
-            total += numeric_total.ToDouble();
-            numeric_total = Numeric128::Zero(0);
-            total_is_numeric = false;
-          }
-          total += value.value.double_value;
-          total_is_double = true;
-        } else if (total_is_numeric) {
-          const Numeric128 input_num =
-              value.IsUnsigned()
-                  ? Numeric128::FromUint64(
-                        static_cast<uint64_t>(value.value.int_value), 0)
-                  : Numeric128::FromInt64(value.value.int_value, 0);
-          ASSIGN_OR_RETURN(Numeric128, updated,
-                           Numeric128::Add(numeric_total, input_num));
-          numeric_total = updated;
-        } else {
-          total += value.IsUnsigned()
-                       ? static_cast<double>(
-                             static_cast<uint64_t>(value.value.int_value))
-                       : static_cast<double>(value.value.int_value);
-        }
-        ++seen;
-      }
-      if (total_is_numeric) {
-        ASSIGN_OR_RETURN(
-            Numeric128, avg,
-            Numeric128::Divide(numeric_total,
-                               Numeric128::FromInt64(
-                                   static_cast<int64_t>(non_null.size()), 0)));
-        return Value::Numeric(avg);
-      }
-      return Value(total / static_cast<double>(non_null.size()));
-    }
-    // SUM mirrors AggregateAccumulator: doubles keep a separate running
-    // total, NUMERIC accumulates exactly via Numeric128 unless a DOUBLE is
-    // present, and integer inputs stay exact in the signed or uint64 domain;
-    // any UINT64 input switches the integer total to an exact Int128
-    // accumulation bounded to the uint64 range and the result carries the
-    // UINT64 tag. A plain signed wrap would make SUM(u) OVER () disagree
-    // with SUM(u) over the same rows in the same statement.
-    double double_total = 0.0;
-    Numeric128 numeric_total = Numeric128::Zero(0);
-    uint64_t uint_total = 0;
-    int64_t int_total = 0;
-    bool sum_is_uint64 = false;
-    bool saw_double = false;
-    bool total_is_numeric = false;
-    size_t seen = 0;
-    for (const Value& value : non_null) {
-      if (value.type == ValueType::kNumeric) {
-        if (saw_double) {
-          double_total += value.value.numeric_value.ToDouble();
-        } else {
-          if (!total_is_numeric) {
-            if (seen > 0) {
-              numeric_total = sum_is_uint64
-                                  ? Numeric128::FromUint64(uint_total, 0)
-                                  : Numeric128::FromInt64(int_total, 0);
-              int_total = 0;
-              uint_total = 0;
-              sum_is_uint64 = false;
-            }
-            total_is_numeric = true;
-          }
-          ASSIGN_OR_RETURN(
-              Numeric128, updated,
-              Numeric128::Add(numeric_total, value.value.numeric_value));
-          numeric_total = updated;
-        }
-      } else if (value.type == ValueType::kDouble) {
-        if (total_is_numeric) {
-          double_total += numeric_total.ToDouble();
-          numeric_total = Numeric128::Zero(0);
-          total_is_numeric = false;
-        }
-        saw_double = true;
-        double_total += value.value.double_value;
-      } else if (total_is_numeric) {
-        const Numeric128 input_num =
-            value.IsUnsigned()
-                ? Numeric128::FromUint64(
-                      static_cast<uint64_t>(value.value.int_value), 0)
-                : Numeric128::FromInt64(value.value.int_value, 0);
-        ASSIGN_OR_RETURN(Numeric128, updated,
-                         Numeric128::Add(numeric_total, input_num));
-        numeric_total = updated;
-      } else if (sum_is_uint64 || value.IsUnsigned()) {
-        const platform::Int128 prior =
-            sum_is_uint64 ? static_cast<platform::Int128>(uint_total)
-                          : static_cast<platform::Int128>(int_total);
-        const platform::Int128 input =
-            value.IsUnsigned()
-                ? static_cast<platform::Int128>(
-                      static_cast<uint64_t>(value.value.int_value))
-                : static_cast<platform::Int128>(value.value.int_value);
-        const platform::Int128 next = prior + input;
-        constexpr platform::Int128 max_uint64 =
-            std::numeric_limits<uint64_t>::max();
-        if (next < 0 || next > max_uint64) {
-          return StatusError(StatusCode::kIsInfinity, "uint64 overflow in SUM");
-        }
-        sum_is_uint64 = true;
-        uint_total = static_cast<uint64_t>(next);
-        int_total = 0;
-      } else if (__builtin_add_overflow(int_total, value.value.int_value,
-                                        &int_total)) {
-        return StatusError(StatusCode::kIsInfinity, "integer overflow in SUM");
-      }
-      ++seen;
-    }
-    if (total_is_numeric) {
-      return Value::Numeric(numeric_total);
-    }
-    if (!saw_double) {
-      return sum_is_uint64
-                 ? Value(static_cast<int64_t>(uint_total)).WithUnsigned()
-                 : Value(int_total);
-    }
-    return Value(double_total + (sum_is_uint64
-                                     ? static_cast<double>(uint_total)
-                                     : static_cast<double>(int_total)));
+    return ComputeWindowNumericSumOrAvg(fn, non_null);
   }
   if (fn == "MIN" || fn == "MAX") {
-    for (const Value& value : non_null) {
-      if (value.IsArray()) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           fn + " does not support ARRAY arguments");
-      }
-    }
-    for (const Value& value : non_null) {
-      if (value.type == ValueType::kDouble &&
-          std::isnan(value.value.double_value)) {
-        return value;
-      }
-    }
     const Value* best = non_null.data();
-    for (const Value& value : non_null) {
-      if (fn == "MIN" ? ValueLess(value, *best, true)
-                      : ValueLess(*best, value, true)) {
-        best = &value;
+    const bool is_min = fn == "MIN";
+    for (const Value& v : non_null) {
+      if (v.IsArray()) {
+        return InvalidArg(fn + " does not support ARRAY arguments");
+      }
+      if (v.type == VT::kDouble && std::isnan(v.value.double_value)) {
+        return v;
+      }
+      if (is_min ? ValueLess(v, *best, true) : ValueLess(*best, v, true)) {
+        best = &v;
       }
     }
     return *best;
   }
   if (fn == "ARRAY_AGG") {
-    std::vector<Value> final_values =
+    vector<Value> fv =
         window.ignore_nulls ? std::move(non_null) : std::move(values);
-    if (window.inner_limit.has_value() &&
-        final_values.size() > *window.inner_limit) {
-      final_values.resize(*window.inner_limit);
+    if (window.inner_limit && fv.size() > *window.inner_limit) {
+      fv.resize(*window.inner_limit);
     }
-    if (final_values.empty()) {
+    if (fv.empty()) {
       return Value();
     }
-    std::string element_type;
-    for (const Value& value : final_values) {
-      if (!value.IsNull()) {
-        element_type = ElementSqlTypeOf(value);
-        break;
-      }
-    }
-    if (element_type.empty() && !window.args.empty() && window.args[0]) {
+    string elem_type = FirstNonNullSqlType(fv, "");
+    if (elem_type.empty() && !window.args.empty() && window.args[0]) {
       if (window.args[0]->Type() == TypeTag::kCastExp) {
-        element_type = window.args[0]->AsCastExpression().TargetTypeName();
+        elem_type = window.args[0]->AsCastExpression().TargetTypeName();
       } else {
-        static const Schema empty_schema;
-        const Column col = ProjectionExpressionColumn(
-            "", window.args[0], schema != nullptr ? *schema : empty_schema);
-        switch (col.Type()) {
-          case ValueType::kInt64:
-            element_type = col.IsUnsigned() ? "UINT64" : "INT64";
-            break;
-          case ValueType::kDouble:
-            element_type = "FLOAT64";
-            break;
-          case ValueType::kVarChar:
-            if (col.IsInterval()) {
-              element_type = "INTERVAL";
-            } else if (col.GetTextDomain() == TextDomain::kTimestamp) {
-              element_type = "TIMESTAMP";
-            } else {
-              element_type = "STRING";
-            }
-            break;
-          case ValueType::kDate:
-            element_type = "DATE";
-            break;
-          default:
-            break;
-        }
+        static const Schema kEmpty;
+        elem_type = InferWindowColumnSqlType(ProjectionExpressionColumn(
+            "", window.args[0], schema != nullptr ? *schema : kEmpty));
       }
     }
-    if (element_type.empty()) {
-      element_type = "INT64";
-    }
-    return Value::Array(std::move(final_values), std::move(element_type));
+    return Value::Array(std::move(fv), elem_type.empty() ? "INT64" : elem_type);
   }
   if (fn == "LOGICAL_AND" || fn == "LOGICAL_OR") {
-    bool saw_true = false;
-    bool saw_false = false;
-    for (const Value& value : non_null) {
-      if (Truthy(value)) {
-        saw_true = true;
-      } else {
-        saw_false = true;
-      }
-    }
-    if (fn == "LOGICAL_AND") {
-      if (saw_false) {
-        return Value(static_cast<int64_t>(0));
-      }
-      return Value(static_cast<int64_t>(1));
-    }
-    if (saw_true) {
-      return Value(static_cast<int64_t>(1));
-    }
-    return Value(static_cast<int64_t>(0));
+    const bool ok = fn == "LOGICAL_AND" ? R::all_of(non_null, Truthy)
+                                        : R::any_of(non_null, Truthy);
+    return Value(static_cast<int64_t>(ok ? 1 : 0));
   }
   if (fn == "BIT_AND" || fn == "BIT_OR" || fn == "BIT_XOR") {
-    for (const Value& value : non_null) {
-      if (value.type != ValueType::kInt64) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           fn + " requires an integer argument");
-      }
-    }
-    bool bit_is_uint64 = false;
-    for (const Value& value : non_null) {
-      bit_is_uint64 = bit_is_uint64 || value.IsUnsigned();
-    }
+    bool is_u64 = false;
     int64_t acc = non_null[0].value.int_value;
-    for (size_t i = 1; i < non_null.size(); ++i) {
-      const int64_t next = non_null[i].value.int_value;
-      if (fn == "BIT_AND") {
-        acc &= next;
-      } else if (fn == "BIT_OR") {
-        acc |= next;
-      } else {
-        acc ^= next;
+    for (size_t i = 0; i < non_null.size(); ++i) {
+      if (non_null[i].type != VT::kInt64) {
+        return InvalidArg(fn + " requires an integer argument");
+      }
+      is_u64 |= non_null[i].IsUnsigned();
+      if (i > 0) {
+        const int64_t nx = non_null[i].value.int_value;
+        acc = fn == "BIT_AND" ? (acc & nx)
+                              : (fn == "BIT_OR" ? (acc | nx) : (acc ^ nx));
       }
     }
-    // Match the grouped accumulator: a UINT64-tagged input keeps the result
-    // in the unsigned domain instead of reinterpreting bit 63 as a sign.
-    return bit_is_uint64 ? Value(acc).WithUnsigned() : Value(acc);
+    return is_u64 ? Value(acc).WithUnsigned() : Value(acc);
   }
-  const auto numeric_of = [&](const Value& v) -> StatusOr<double> {
-    if (v.type == ValueType::kDouble) {
-      return v.value.double_value;
-    }
-    if (v.type == ValueType::kInt64) {
-      return v.IsUnsigned()
-                 ? static_cast<double>(static_cast<uint64_t>(v.value.int_value))
-                 : static_cast<double>(v.value.int_value);
-    }
-    return StatusError(StatusCode::kInvalidArgument,
-                       fn + " requires numeric arguments");
-  };
-  Status pairs_error{Status::kSuccess};
-  struct FramePairStats {
-    double covar_pop = 0;  // population covariance of (arg0, arg1)
-    double var_arg0 = 0;   // population variance of the first argument
-    double var_arg1 = 0;   // population variance of the second argument
-    double mean_arg0 = 0;
-    double mean_arg1 = 0;
-    size_t n = 0;  // aligned non-NULL pair count
-  };
-  auto frame_pairs = [&]() -> std::optional<FramePairStats> {
-    // Evaluates both arguments per aligned row (NULL on either side skips
-    // the pair), over the frame rows that survive EXCLUDE and the WHERE
-    // filter.  The pair count is exact even below 2; REGR_COUNT uses it.
-    std::vector<std::pair<double, double>> pairs;
-    std::vector<Value> seen_distinct;
-    StatusOr<std::vector<size_t>> survivors_or =
-        FrameSurvivors(window, rows, ordered, order_values, current, lo, hi);
-    if (!survivors_or.HasValue()) {
-      pairs_error = survivors_or.GetStatus();
-      return std::nullopt;
-    }
-    pairs.reserve(survivors_or.Value().size());
-    if (window.distinct) {
-      seen_distinct.reserve(survivors_or.Value().size());
-    }
-    for (const size_t r : survivors_or.Value()) {
-      const size_t row = ordered[r];
-      const Scope pair_scope{
-          .row = &rows[row], .schema = schema, .outer = outer};
-      StatusOr<Value> x_or =
-          TryEvaluate(window.args[0], pair_scope, nullptr, context, *ctes);
-      if (!x_or.HasValue()) {
-        pairs_error = x_or.GetStatus();
-        return std::nullopt;
-      }
-      Value x = x_or.MoveValue();
-      if (x.IsNull()) {
-        continue;
-      }
-      auto x_numeric = numeric_of(x);
-      if (!x_numeric.HasValue()) {
-        pairs_error = x_numeric.GetStatus();
-        return std::nullopt;
-      }
-      const double xv = x_numeric.Value();
-      double yv = xv;
-      if (window.args.size() > 1) {
-        StatusOr<Value> y_or =
-            TryEvaluate(window.args[1], pair_scope, nullptr, context, *ctes);
-        if (!y_or.HasValue()) {
-          pairs_error = y_or.GetStatus();
-          return std::nullopt;
-        }
-        Value y = y_or.MoveValue();
-        if (y.IsNull()) {
-          continue;
-        }
-        auto y_numeric = numeric_of(y);
-        if (!y_numeric.HasValue()) {
-          pairs_error = y_numeric.GetStatus();
-          return std::nullopt;
-        }
-        yv = y_numeric.Value();
-      }
-      if (window.distinct) {
-        Value canonical = CanonicalDistinctValue(x);
-        bool duplicate = false;
-        for (const Value& kept : seen_distinct) {
-          if (DistinctValueEqual{}(kept, canonical)) {
-            duplicate = true;
-            break;
-          }
-        }
-        if (duplicate) {
-          continue;
-        }
-        seen_distinct.push_back(std::move(canonical));
-      }
-      pairs.emplace_back(xv, yv);
-    }
-    const size_t n = pairs.size();
-    FramePairStats stats;
-    stats.n = n;
-    if (n == 0) {
-      return stats;
-    }
-    platform::ExtendedFloat sx = 0, sy = 0;
-    for (const auto& [xv, yv] : pairs) {
-      sx += static_cast<platform::ExtendedFloat>(xv);
-      sy += static_cast<platform::ExtendedFloat>(yv);
-    }
-    const platform::ExtendedFloat mx =
-        sx / static_cast<platform::ExtendedFloat>(n);
-    const platform::ExtendedFloat my =
-        sy / static_cast<platform::ExtendedFloat>(n);
-    platform::ExtendedFloat cxy = 0, cxx = 0, cyy = 0;
-    for (const auto& [xv, yv] : pairs) {
-      const platform::ExtendedFloat dx =
-          static_cast<platform::ExtendedFloat>(xv) - mx;
-      const platform::ExtendedFloat dy =
-          static_cast<platform::ExtendedFloat>(yv) - my;
-      cxy += dx * dy;
-      cxx += dx * dx;
-      cyy += dy * dy;
-    }
-    stats.mean_arg0 = static_cast<double>(mx);
-    stats.mean_arg1 = static_cast<double>(my);
-    stats.covar_pop =
-        static_cast<double>(cxy / static_cast<platform::ExtendedFloat>(n));
-    stats.var_arg0 =
-        static_cast<double>(cxx / static_cast<platform::ExtendedFloat>(n));
-    stats.var_arg1 =
-        static_cast<double>(cyy / static_cast<platform::ExtendedFloat>(n));
-    return stats;
-  };
-  auto frame_variance = [&](bool samp, bool take_sqrt) -> StatusOr<Value> {
-    if (non_null.empty()) {
-      return Value();
-    }
+  if (fn == "VAR_POP" || fn == "VAR_SAMP" || fn == "VARIANCE" ||
+      fn == "STDDEV_POP" || fn == "STDDEV_SAMP" || fn == "STDDEV") {
+    const bool samp = fn != "VAR_POP" && fn != "STDDEV_POP";
     const size_t n = non_null.size();
     if (samp && n < 2) {
       return Value();
     }
-    platform::ExtendedFloat mean = 0;
-    for (const Value& value : non_null) {
-      ASSIGN_OR_RETURN(double, number, numeric_of(value));
-      mean += static_cast<platform::ExtendedFloat>(number);
+    ExtF mean = 0, ss = 0;
+    for (const Value& v : non_null) {
+      if (v.type != VT::kDouble && v.type != VT::kInt64) {
+        return InvalidArg(fn + " requires numeric arguments");
+      }
+      mean += ExtFloatOf(v);
     }
-    mean /= static_cast<platform::ExtendedFloat>(n);
-    platform::ExtendedFloat ss = 0;
-    for (const Value& value : non_null) {
-      ASSIGN_OR_RETURN(double, number, numeric_of(value));
-      const platform::ExtendedFloat d =
-          static_cast<platform::ExtendedFloat>(number) - mean;
+    mean /= static_cast<ExtF>(n);
+    for (const Value& v : non_null) {
+      const ExtF d = ExtFloatOf(v) - mean;
       ss += d * d;
     }
-    const auto denom = static_cast<platform::ExtendedFloat>(samp ? (n - 1) : n);
-    const platform::ExtendedFloat variance = ss / denom;
-    return Value(
-        static_cast<double>(take_sqrt ? platform::Sqrt(variance) : variance));
-  };
-  if (fn == "VAR_POP" || fn == "VAR_SAMP" || fn == "VARIANCE") {
-    return frame_variance(fn != "VAR_POP", /*take_sqrt=*/false);
-  }
-  if (fn == "STDDEV_POP" || fn == "STDDEV_SAMP" || fn == "STDDEV") {
-    return frame_variance(fn != "STDDEV_POP", /*take_sqrt=*/true);
+    const ExtF var = ss / static_cast<ExtF>(samp ? (n - 1) : n);
+    return Value(static_cast<double>(
+        fn.starts_with("STDDEV") ? platform::Sqrt(var) : var));
   }
   if (fn == "ANY_VALUE") {
     return non_null[0];
   }
-  if (fn == "COVAR_POP" || fn == "COVAR_SAMP" || fn == "CORR") {
-    auto stats = frame_pairs();
-    if (pairs_error != Status::kSuccess) {
-      return pairs_error;
-    }
-    if (!stats.has_value() || stats->n == 0) {
-      return Value();
-    }
-    const auto& [covar_pop, var_x, var_y, mean_x, mean_y, n] = *stats;
-    (void)mean_x;
-    (void)mean_y;
-    if (fn == "COVAR_POP") {
-      return Value(covar_pop);
-    }
-    if (n < 2) {
-      return Value();
-    }
-    if (fn == "COVAR_SAMP") {
-      return Value(covar_pop * static_cast<double>(n) /
-                   static_cast<double>(n - 1));
-    }
-    // CORR: mirror AggregateAccumulator (CorrZeroOverZeroIsNaN) — zero
-    // variance in either input yields NaN (0/0), not NULL.
-    if (var_x <= 0.0 || var_y <= 0.0) {
-      return Value(std::numeric_limits<double>::quiet_NaN());
-    }
-    return Value(covar_pop / std::sqrt(var_x * var_y));
-  }
-  if (fn == "REGR_SLOPE" || fn == "REGR_INTERCEPT" || fn == "REGR_COUNT" ||
-      fn == "REGR_R2" || fn == "REGR_AVGX" || fn == "REGR_AVGY" ||
-      fn == "REGR_SXX" || fn == "REGR_SYY" || fn == "REGR_SXY") {
-    // REGR_*(y, x): y is the first argument, x the second; all statistics
-    // mirror the grouped accumulator (population sums scaled by n).
-    auto stats = frame_pairs();
-    if (pairs_error != Status::kSuccess) {
-      return pairs_error;
-    }
-    if (!stats.has_value()) {
-      return Value();
-    }
-    // arg0 = y (first argument), arg1 = x (second argument).
-    const double covar_pop = stats->covar_pop;
-    const double var_x = stats->var_arg1;
-    const double var_y = stats->var_arg0;
-    const double mean_x = stats->mean_arg1;
-    const double mean_y = stats->mean_arg0;
-    const size_t n = stats->n;
-    if (fn == "REGR_COUNT") {
-      return Value(static_cast<int64_t>(n));
-    }
-    if (n < 2) {
-      return Value();
-    }
-    const double sxy_total = covar_pop * static_cast<double>(n);
-    const double sxx_total = var_x * static_cast<double>(n);
-    const double syy_total = var_y * static_cast<double>(n);
-    if (fn == "REGR_SXX") {
-      return Value(sxx_total);
-    }
-    if (fn == "REGR_SYY") {
-      return Value(syy_total);
-    }
-    if (fn == "REGR_SXY") {
-      return Value(sxy_total);
-    }
-    if (fn == "REGR_AVGX") {
-      return Value(mean_x);
-    }
-    if (fn == "REGR_AVGY") {
-      return Value(mean_y);
-    }
-    if (var_x <= 0.0) {
-      return Value();
-    }
-    const double slope = sxy_total / sxx_total;
-    if (fn == "REGR_SLOPE") {
-      return Value(slope);
-    }
-    if (fn == "REGR_INTERCEPT") {
-      return Value(mean_y - (slope * mean_x));
-    }
-    // REGR_R2: undefined when either side is constant.
-    if (var_y <= 0.0) {
-      return Value();
-    }
-    return Value((sxy_total * sxy_total) / (sxx_total * syy_total));
+  if (fn.starts_with("COVAR_") || fn == "CORR" || fn.starts_with("REGR_")) {
+    return ComputeWindowPairAggregate(fn, window, rows, ordered, survivors,
+                                      *this);
   }
   if (fn == "MODE") {
-    // Most frequent non-NULL frame value; ties keep the first value to
-    // reach the maximum count (same deterministic choice as the grouped
-    // accumulator).
-    std::vector<Value> canonical;
-    canonical.reserve(non_null.size());
-    for (const Value& v : non_null) {
-      canonical.push_back(CanonicalDistinctValue(v));
-    }
+    std::unordered_map<Value, int64_t, DistinctValueHash, DistinctValueEqual>
+        counts;
+    counts.reserve(non_null.size());
     Value best;
     int64_t best_count = -1;
-    for (size_t i = 0; i < non_null.size(); ++i) {
-      int64_t seen = 0;
-      for (size_t j = 0; j <= i; ++j) {
-        if (DistinctValueEqual{}(canonical[j], canonical[i])) {
-          ++seen;
-        }
-      }
-      if (seen > best_count) {
-        best_count = seen;
-        best = non_null[i];
+    for (const Value& v : non_null) {
+      if (const int64_t s = ++counts[CanonicalDistinctValue(v)];
+          s > best_count) {
+        best_count = s;
+        best = v;
       }
     }
     return best;
   }
   if (fn == "PERCENTILE_CONT" || fn == "PERCENTILE_DISC") {
-    // PERCENTILE_CONT(value, p) OVER (ORDER BY ...): p in [0,1] constant.
-    std::vector<Value> frame_values = non_null;
-    if (window.respect_nulls) {
-      // NULLs join the frame and sort before every value. `values` cannot be
-      // reused here: the non-NULL entries were moved into `non_null` above,
-      // leaving moved-from NULL shells. Rebuild from the intact values plus
-      // the original NULL slots instead.
-      frame_values = non_null;
-      frame_values.insert(frame_values.end(), values.size() - non_null.size(),
-                          Value());
-    }
-    if (frame_values.empty() || window.args.size() < 2) {
-      return Value();
-    }
-    ASSIGN_OR_RETURN(Value, p_value,
-                     (TryEvaluate(window.args[1],
-                                  (Scope{.row = &rows[ordered[lo]],
-                                         .schema = schema,
-                                         .outer = outer}),
-                                  nullptr, context, *ctes)));
-    if (p_value.IsNull()) {
-      return Value();
-    }
-    double p = 0.0;
-    if (p_value.type == ValueType::kDouble) {
-      p = p_value.value.double_value;
-    } else if (p_value.type == ValueType::kNumeric) {
-      p = p_value.value.numeric_value.ToDouble();
-    } else if (p_value.type == ValueType::kInt64) {
-      p = static_cast<double>(p_value.value.int_value);
-    } else if (p_value.type == ValueType::kVarChar) {
-      // std::stod silently ignores trailing garbage unless the consumed-byte
-      // count is checked; '0.5junk' must not be accepted as a valid p.
-      const std::string text(p_value.value.varchar_value);
-      try {
-        size_t consumed = 0;
-        p = std::stod(text, &consumed);
-        if (consumed != text.size()) {
-          return Value();
-        }
-      } catch (...) {
-        return Value();
-      }
-    } else {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "PERCENTILE argument must be numeric");
-    }
-    if (!std::isfinite(p) || p < 0.0 || p > 1.0) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "PERCENTILE argument must be between 0 and 1");
-    }
-    struct PercentileValue {
-      Value value;
-      std::optional<double> parsed;
-    };
-    std::vector<PercentileValue> sorted;
-    sorted.reserve(frame_values.size());
-    for (Value& value : frame_values) {
-      std::optional<double> parsed;
-      if (value.type == ValueType::kVarChar && !value.IsInterval()) {
-        try {
-          const std::string text(value.AsStringView());
-          size_t consumed = 0;
-          const double candidate = std::stod(text, &consumed);
-          if (consumed == text.size()) {
-            parsed = candidate;
-          }
-          // NOLINTBEGIN(bugprone-empty-catch)
-        } catch (const std::invalid_argument&) {
-          // Nonnumeric text keeps its text sort key.
-        } catch (const std::out_of_range&) {
-          // An unrepresentable number also keeps its text sort key.
-        }
-        // NOLINTEND(bugprone-empty-catch)
-      }
-      if (fn == "PERCENTILE_CONT" && !value.IsNull() &&
-          value.type != ValueType::kInt64 && value.type != ValueType::kDouble &&
-          value.type != ValueType::kNumeric && !parsed.has_value()) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "numeric value required");
-      }
-      sorted.push_back({std::move(value), parsed});
-    }
-    // Give every value one fixed sort key. Pairwise parsing with a text
-    // fallback can order the same value differently in different comparisons.
-    std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
-      const Value a_key = a.parsed ? Value(*a.parsed) : a.value;
-      const Value b_key = b.parsed ? Value(*b.parsed) : b.value;
-      if (a_key.IsNull() || b_key.IsNull()) {
-        return a_key.IsNull() && !b_key.IsNull();
-      }
-      const bool a_nan = a_key.type == ValueType::kDouble &&
-                         std::isnan(a_key.value.double_value);
-      const bool b_nan = b_key.type == ValueType::kDouble &&
-                         std::isnan(b_key.value.double_value);
-      if (a_nan || b_nan) {
-        return a_nan && !b_nan;
-      }
-      return CompareForOrderBy(a_key, b_key) < 0;
-    });
-    if (fn == "PERCENTILE_DISC") {
-      // GoogleSQL PERCENTILE_DISC returns the first value with cume_dist >= p,
-      // i.e. 0-based index max(1, ceil(p * n)) - 1 (0 when p == 0).
-      const double disc_pos = std::ceil(p * static_cast<double>(sorted.size()));
-      const size_t pick =
-          disc_pos <= 1.0
-              ? 0
-              : std::min(static_cast<size_t>(disc_pos) - 1, sorted.size() - 1);
-      return sorted[pick].value;
-    }
-    const double rank = p * static_cast<double>(sorted.size() - 1);
-    const auto lo_idx = static_cast<size_t>(std::floor(rank));
-    const auto hi_idx = static_cast<size_t>(std::ceil(rank));
-    if (lo_idx == hi_idx) {
-      const Value& hit = sorted[lo_idx].value;
-      if (hit.IsNull()) {
-        return Value();
-      }
-      // PERCENTILE_CONT interpolates in double space, so numeric input
-      // always yields FLOAT64 even when the rank lands exactly on an
-      // element.  Non-numeric elements (e.g. numeric strings) keep their
-      // own type.
-      if (hit.type == ValueType::kInt64 || hit.type == ValueType::kDouble ||
-          hit.type == ValueType::kNumeric) {
-        return Value(NumericOf(hit));
-      }
-      return hit;
-    }
-    // GoogleSQL PERCENTILE_CONT with RESPECT NULLS: interpolating between two
-    // NULLs yields NULL, while interpolating between NULL and a non-NULL value
-    // yields the non-NULL value.
-    const bool lo_null = sorted[lo_idx].value.IsNull();
-    const bool hi_null = sorted[hi_idx].value.IsNull();
-    if (lo_null && hi_null) {
-      return Value();
-    }
-    if (lo_null) {
-      return Value(
-          sorted[hi_idx].parsed.value_or(NumericOf(sorted[hi_idx].value)));
-    }
-    if (hi_null) {
-      return Value(
-          sorted[lo_idx].parsed.value_or(NumericOf(sorted[lo_idx].value)));
-    }
-    const double a =
-        sorted[lo_idx].parsed.value_or(NumericOf(sorted[lo_idx].value));
-    const double b =
-        sorted[hi_idx].parsed.value_or(NumericOf(sorted[hi_idx].value));
-    const double frac = rank - static_cast<double>(lo_idx);
-    // a*(1-frac) + b*frac (NOT a + (b-a)*frac): the former keeps infinite
-    // endpoints as-is instead of collapsing to NaN.
-    return Value((a * (1.0 - frac)) + (b * frac));
+    return EvalWindowPercentile(fn, window, rows, ordered, lo,
+                                std::move(non_null), values.size(), *this);
   }
   if (fn == "ELEMENTWISE_SUM" || fn == "ELEMENTWISE_AVG") {
-    const bool is_avg = fn == "ELEMENTWISE_AVG";
-    bool saw_array = false;
-    size_t width = 0;
-    std::string input_elem_type;
-    for (const Value& value : non_null) {
-      if (!value.IsNull() && value.IsArray()) {
-        saw_array = true;
-        if (input_elem_type.empty()) {
-          input_elem_type = value.ArrayElementSqlType();
-        }
-        width = std::max(width, value.ArrayElements().size());
-      }
-    }
-    if (!saw_array) {
-      return Value();
-    }
-    // The grouped accumulator labels the result from the first input
-    // array's declared element type; keep the same mapping so both paths
-    // agree on ARRAY<UINT64>/ARRAY<DOUBLE>/ARRAY<INT64>.
-    auto mapped_elem_type = [](const std::string& input) -> const char* {
-      std::string upper;
-      upper.reserve(input.size());
-      for (char c : input) {
-        upper.push_back(
-            static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
-      }
-      if (upper.find("UINT") != std::string::npos) {
-        return "UINT64";
-      }
-      if (upper.find("DOUBLE") != std::string::npos ||
-          upper.find("FLOAT") != std::string::npos) {
-        return "DOUBLE";
-      }
-      return "INT64";
-    };
-    std::vector<Value> out;
-    out.reserve(width);
-    bool any_position_double = false;
-    for (size_t pos = 0; pos < width; ++pos) {
-      bool any_double = false;
-      int64_t int_sum = 0;
-      double double_sum = 0.0;
-      int64_t seen = 0;
-      for (const Value& value : non_null) {
-        if (value.IsNull() || !value.IsArray()) {
-          continue;
-        }
-        const auto& elements = value.ArrayElements();
-        if (pos >= elements.size() || elements[pos].IsNull()) {
-          continue;
-        }
-        const Value& element = elements[pos];
-        ++seen;
-        if (element.type == ValueType::kDouble) {
-          any_double = true;
-          double_sum += element.value.double_value;
-        } else if (element.type == ValueType::kInt64 ||
-                   element.type == ValueType::kDate) {
-          // Same contract as the grouped accumulator: an INT64 lane raises
-          // on overflow for SUM until a DOUBLE sibling widens it (AVG always
-          // finishes in double, so it spills the addend instead).
-          int64_t updated = 0;
-          if (__builtin_add_overflow(int_sum, element.value.int_value,
-                                     &updated)) {
-            if (!is_avg && !any_double) {
-              return StatusError(StatusCode::kIsInfinity,
-                                 "integer overflow in ELEMENTWISE_SUM");
-            }
-            double_sum += static_cast<double>(element.value.int_value);
-          } else {
-            int_sum = updated;
-          }
-        } else {
-          // VARCHAR/ARRAY/other payloads have no int_value to sum; reading
-          // the union member anyway produced meaningless totals.
-          return StatusError(StatusCode::kInvalidArgument,
-                             "numeric value required");
-        }
-      }
-      any_position_double = any_position_double || any_double;
-      if (seen == 0) {
-        out.emplace_back();
-        continue;
-      }
-      if (is_avg) {
-        out.emplace_back(
-            (double_sum +
-             static_cast<double>(int_sum)) /  // NOLINT(modernize-use-emplace)
-            static_cast<double>(seen));
-      } else if (any_double) {
-        out.emplace_back(
-            double_sum +
-            static_cast<double>(int_sum));  // NOLINT(modernize-use-emplace)
-      } else {
-        out.emplace_back(Value(int_sum));  // NOLINT(modernize-use-emplace)
-      }
-    }
-    // The label must cover every emitted element: a position that saw a
-    // DOUBLE emits kDouble even when earlier positions stayed INT64, and AVG
-    // is always DOUBLE -- matching the grouped accumulator's Finish.
-    const std::string element_type =
-        is_avg ? "DOUBLE"
-               : (any_position_double ? "DOUBLE"
-                                      : mapped_elem_type(input_elem_type));
-    return Value::Array(std::move(out), element_type);
+    return EvalElementwiseArrayWindow(fn, non_null);
   }
-  return StatusError(StatusCode::kInvalidArgument,
-                     "unsupported window aggregate " + fn);
+  return InvalidArg("unsupported window aggregate " + fn);
 }
 
-std::string WindowLayoutKey(const WindowFunctionCallExpression& window) {
-  std::string key;
+namespace {
+
+string WindowLayoutKey(const WExpr& window) {
+  string key = "P:";
   key.reserve(128);
-  key.append("P");
-  key.append(std::to_string(window.partition_by.size()));
-  key.push_back(':');
-  for (const Expression& expression : window.partition_by) {
-    if (expression) {
-      const std::string s = expression->ToString();
-      key.append(std::to_string(s.size()));
-      key.push_back(':');
-      key.append(s);
-    } else {
-      key.push_back('N');
-    }
-    key.push_back(';');
+  for (const Expression& e : window.partition_by) {
+    key.append(e ? e->ToString() : "(null)").push_back('|');
   }
-  key.append("O");
-  key.append(std::to_string(window.order_by.size()));
-  key.push_back(':');
+  key.append("O:");
   for (const WindowOrderTerm& term : window.order_by) {
-    if (term.expression) {
-      const std::string s = term.expression->ToString();
-      key.append(std::to_string(s.size()));
-      key.push_back(':');
-      key.append(s);
-    } else {
-      key.push_back('N');
-    }
+    key.append(term.expression ? term.expression->ToString() : "(null)");
     key.push_back(term.ascending ? 'A' : 'D');
-    if (term.nulls_first.has_value()) {
-      key.push_back(*term.nulls_first ? 'F' : 'L');
-    } else {
-      key.push_back('D');
-    }
-    key.push_back(';');
+    key.push_back(term.nulls_first ? (*term.nulls_first ? 'F' : 'L') : 'D');
+    key.push_back('|');
   }
   return key;
 }
 
-bool WindowLayoutNeedsOrderValues(const WindowFunctionCallExpression& window,
-                                  bool* need_peer_end) {
+bool WindowLayoutNeedsOrderValues(const WExpr& window, bool* need_peer_end) {
   if (window.function == "ROW_NUMBER") {
     *need_peer_end = false;
     return false;
   }
-  // The rank family is defined by peer groups, not by the frame: the general
-  // evaluator indexes peer_end unconditionally, so even a pure ROWS frame
-  // (which needs no peer boundaries for aggregates) must keep them here.
   if (window.function == "RANK" || window.function == "DENSE_RANK" ||
       window.function == "PERCENT_RANK" || window.function == "CUME_DIST") {
     *need_peer_end = true;
     return true;
   }
-  const bool pure_rows_frame =
-      window.has_frame && window.frame_unit == WindowFrameUnit::kRows &&
-      !window.distinct && !window.where_filter &&
-      window.inner_order_by.empty() && !window.inner_limit &&
-      window.exclusion == WindowFrameExclusion::kNone &&
-      !window.frame_start.offset && !window.frame_end.offset;
-  if (pure_rows_frame) {
-    *need_peer_end = false;
-    return false;
-  }
-  *need_peer_end = true;
-  return true;
+  const bool pure_rows = window.has_frame && window.frame_unit == WFU::kRows &&
+                         !window.distinct && !window.where_filter &&
+                         window.inner_order_by.empty() && !window.inner_limit &&
+                         window.exclusion == WFE::kNone &&
+                         !window.frame_start.offset && !window.frame_end.offset;
+  *need_peer_end = !pure_rows;
+  return !pure_rows;
 }
 
-StatusOr<WindowOrderLayout> BuildWindowOrderLayout(
-    const WindowFunctionCallExpression& window, std::vector<Row>& rows,
-    const WindowRuntime& runtime, std::optional<size_t> rank_bound,
-    bool need_order_values, bool need_peer_end) {
-  double* layout_ms = nullptr;
-  if (auto* runtime_stats = runtime.context.execution_runtime()) {
-    layout_ms = &runtime_stats->window_layout_ms;
+template <bool kHasNull>
+void SortEncodedNumericPartition(WLayout& layout, WPart& part,
+                                 vector<Row>& rows,
+                                 const vector<uint64_t>& keys,
+                                 const vector<uint8_t>& nulls, size_t slot,
+                                 bool asc, bool nf, bool need_ov,
+                                 bool need_peer) {
+  span<size_t> ordered = layout.MutableOrdered(part);
+  const size_t n = ordered.size();
+  if (n <= 1) {
+    if (need_ov && n == 1) {
+      part.order_values = WindowOrderValues(rows, ordered, slot);
+    }
+    if (need_peer && n == 1) {
+      part.peer_end.assign(1, 0);
+    }
+    return;
   }
-  PhaseTimer layout_timer(layout_ms);
-  WindowOrderLayout layout;
-  const auto column_offset =
-      [&](const Expression& expression) -> std::optional<size_t> {
-    if (!expression || expression->Type() != TypeTag::kColumnValue) {
-      return std::nullopt;
-    }
-    const auto& name = expression->AsColumnValue().GetColumnName();
-    if (name.name.find('.') != std::string::npos ||
-        name.schema.find('.') != std::string::npos) {
-      return std::nullopt;
-    }
-    auto offset = LocalColumnOffset(*runtime.schema, name);
-    // Do not turn a row alias or a nested field into a scalar column.
-    if (offset && runtime.schema->GetColumn(*offset).Name().name == name.name) {
-      return offset;
-    }
-    return std::nullopt;
+  struct PlainItem {
+    uint64_t key;
+    size_t row;
   };
-  std::vector<std::optional<size_t>> partition_offsets;
-  partition_offsets.reserve(window.partition_by.size());
-  for (const auto& key : window.partition_by) {
-    partition_offsets.push_back(column_offset(key));
-  }
-  std::vector<std::optional<size_t>> order_offsets;
-  order_offsets.reserve(window.order_by.size());
-  for (const auto& term : window.order_by) {
-    order_offsets.push_back(column_offset(term.expression));
-  }
-  // Group the rows by their PARTITION BY tuple through a hash table. The
-  // groups are appended in first-seen order, so the layout (and therefore every
-  // output position) is the same as a scan that searched the groups found so
-  // far; only the search is O(1) instead of O(partitions). A window over many
-  // small partitions -- a per-customer rank over a whole sales table -- made
-  // that linear search the dominant term.
-  //
-  // Equality stays EqualUnderCollation (see PartitionKeyEq): CI-tagged
-  // VARCHARs fold like the direct-partition fast path and the OOC path, so
-  // 'A'/'a' under COLLATE(s,'und:ci') land in the same partition everywhere.
-  std::unordered_map<std::vector<Value>, size_t, PartitionKeyHash,
-                     PartitionKeyEq>
-      groups;
-  bool integer_partition = false;
-  size_t integer_column = 0;
-  const auto single_partition =
-      partition_offsets.size() == 1 ? partition_offsets.front() : std::nullopt;
-  bool prove_integer_partition = false;
-  ValueType partition_type = ValueType::kNull;
-  if (single_partition) {
-    integer_column = *single_partition;
-    const auto& column = runtime.schema->GetColumn(integer_column);
-    partition_type = column.Type();
-    prove_integer_partition =
-        !column.IsUnsigned() && (partition_type == ValueType::kInt64 ||
-                                 partition_type == ValueType::kDate);
-  }
-  bool prove_direct_order =
-      !order_offsets.empty() &&
-      std::ranges::all_of(
-          order_offsets, [](const auto& offset) { return offset.has_value(); });
-  const auto integer_order_slot =
-      prove_direct_order && order_offsets.size() == 1 ? order_offsets.front()
-                                                      : std::nullopt;
-  bool prove_integer_order = false;
-  bool prove_double_order = false;
-  ValueType order_type = ValueType::kNull;
-  if (integer_order_slot) {
-    const auto& column = runtime.schema->GetColumn(*integer_order_slot);
-    order_type = column.Type();
-    prove_integer_order =
-        !column.IsUnsigned() &&
-        (order_type == ValueType::kInt64 || order_type == ValueType::kDate);
-    // A schema/runtime mismatch can still be an all-double column. Prove both
-    // and keep double only when the integer proof fails, matching the old
-    // separate scans.
-    prove_double_order = true;
-  }
-  if (prove_integer_order || prove_double_order || prove_direct_order) {
-    if (runtime.uniform_cell_types) {
-      if (prove_direct_order) {
-        for (const auto& offset : order_offsets) {
-          const ValueType vt = runtime.schema->GetColumn(*offset).Type();
-          if (vt != ValueType::kNull && vt != ValueType::kInt64 &&
-              vt != ValueType::kDate && vt != ValueType::kDouble) {
-            prove_direct_order = false;
-            break;
-          }
-        }
-      }
-      if (integer_order_slot) {
-        const auto& column = runtime.schema->GetColumn(*integer_order_slot);
-        prove_integer_order = prove_direct_order && !column.IsUnsigned() &&
-                              (column.Type() == ValueType::kInt64 ||
-                               column.Type() == ValueType::kDate);
-        prove_double_order = prove_direct_order && !prove_integer_order &&
-                             (column.Type() == ValueType::kDouble ||
-                              column.Type() == ValueType::kNull);
-      }
-    }
-  }
-  const bool need_order_scan =
-      !runtime.uniform_cell_types &&
-      (prove_direct_order || prove_integer_order || prove_double_order);
-  // One pass proves every numeric fast path. Separate scans reread the same
-  // rows once per flag; a window over hundreds of thousands of groups was
-  // spending the layout on those proofs. The same pass records the integer
-  // partition domain so a compact key can use an array instead of a hash.
-  int64_t partition_min = 0;
-  int64_t partition_max = 0;
-  bool saw_partition_key = false;
-  if (prove_integer_partition || need_order_scan) {
-    const size_t prove_workers =
-        rows.size() >= 16384
-            ? std::min<size_t>({8, rows.size() / 4096,
-                                QueryParallelWorkerLimit(
-                                    std::thread::hardware_concurrency())})
-            : 1;
-    if (prove_workers > 1) {
-      struct ProveState {
-        bool int_part{false};
-        bool direct_ord{false};
-        bool int_ord{false};
-        bool dbl_ord{false};
-        bool saw{false};
-        int64_t min_k{std::numeric_limits<int64_t>::max()};
-        int64_t max_k{std::numeric_limits<int64_t>::min()};
-      };
-      std::vector<ProveState> states(prove_workers);
-      RETURN_IF_FAIL(RunParallelTasks(prove_workers, [&](size_t w) {
-        const size_t begin = (rows.size() * w) / prove_workers;
-        const size_t end = (rows.size() * (w + 1)) / prove_workers;
-        ProveState s;
-        s.int_part = prove_integer_partition;
-        s.direct_ord = need_order_scan && prove_direct_order;
-        s.int_ord = need_order_scan && prove_integer_order;
-        s.dbl_ord = need_order_scan && prove_double_order;
-        for (size_t idx = begin; idx < end; ++idx) {
-          const Row& row = rows[idx];
-          if (s.int_part) {
-            const Value& value = row[integer_column];
-            if (!value.IsNull() && !runtime.uniform_cell_types &&
-                (value.type != partition_type || value.IsUnsigned())) {
-              s.int_part = false;
-            } else if (!value.IsNull()) {
-              if (!s.saw) {
-                s.min_k = value.value.int_value;
-                s.max_k = value.value.int_value;
-                s.saw = true;
-              } else {
-                s.min_k = std::min(s.min_k, value.value.int_value);
-                s.max_k = std::max(s.max_k, value.value.int_value);
-              }
-            }
-          }
-          if (s.direct_ord) {
-            for (const auto& offset : order_offsets) {
-              const auto type = row[*offset].type;
-              if (type != ValueType::kNull && type != ValueType::kInt64 &&
-                  type != ValueType::kDate && type != ValueType::kDouble) {
-                s.direct_ord = false;
-                s.int_ord = false;
-                s.dbl_ord = false;
-                break;
-              }
-            }
-          }
-          if (s.int_ord) {
-            const Value& value = row[*integer_order_slot];
-            if (!value.IsNull() &&
-                (value.type != order_type || value.IsUnsigned())) {
-              s.int_ord = false;
-            }
-          }
-          if (s.dbl_ord) {
-            const Value& value = row[*integer_order_slot];
-            if (!value.IsNull() && value.type != ValueType::kDouble) {
-              s.dbl_ord = false;
-            }
-          }
-          if (!s.int_part && !s.direct_ord && !s.int_ord && !s.dbl_ord) {
-            break;
-          }
-        }
-        states[w] = s;
-      }));
-      for (const ProveState& s : states) {
-        prove_integer_partition &= s.int_part;
-        if (need_order_scan) {
-          prove_direct_order &= s.direct_ord;
-          prove_integer_order &= s.int_ord;
-          prove_double_order &= s.dbl_ord;
-        }
-        if (s.saw) {
-          if (!saw_partition_key) {
-            partition_min = s.min_k;
-            partition_max = s.max_k;
-            saw_partition_key = true;
-          } else {
-            partition_min = std::min(partition_min, s.min_k);
-            partition_max = std::max(partition_max, s.max_k);
-          }
-        }
-      }
+  struct NullItem {
+    uint64_t key;
+    size_t row;
+    uint8_t nr;
+  };
+  using Item = std::conditional_t<kHasNull, NullItem, PlainItem>;
+  vector<Item> items(n);
+  const uint8_t npos = nf ? 0 : 1, vpos = nf ? 1 : 0;
+  for (size_t k = 0; k < n; ++k) {
+    const size_t r = ordered[k];
+    const uint64_t key = asc ? keys[r] : ~keys[r];
+    if constexpr (kHasNull) {
+      items[k] = {key, r, nulls[r] != 0 ? npos : vpos};
     } else {
-      for (const Row& row : rows) {
-        if (prove_integer_partition) {
-          const Value& value = row[integer_column];
-          if (!value.IsNull() && !runtime.uniform_cell_types &&
-              (value.type != partition_type || value.IsUnsigned())) {
-            prove_integer_partition = false;
-          } else if (!value.IsNull()) {
-            if (!saw_partition_key) {
-              partition_min = value.value.int_value;
-              partition_max = value.value.int_value;
-              saw_partition_key = true;
-            } else {
-              partition_min = std::min(partition_min, value.value.int_value);
-              partition_max = std::max(partition_max, value.value.int_value);
-            }
-          }
-        }
-        if (need_order_scan && prove_direct_order) {
-          for (const auto& offset : order_offsets) {
-            const auto type = row[*offset].type;
-            if (type != ValueType::kNull && type != ValueType::kInt64 &&
-                type != ValueType::kDate && type != ValueType::kDouble) {
-              prove_direct_order = false;
-              prove_integer_order = false;
-              prove_double_order = false;
-              break;
-            }
-          }
-        }
-        if (need_order_scan && prove_integer_order) {
-          const Value& value = row[*integer_order_slot];
-          if (!value.IsNull() &&
-              (value.type != order_type || value.IsUnsigned())) {
-            prove_integer_order = false;
-          }
-        }
-        if (need_order_scan && prove_double_order) {
-          const Value& value = row[*integer_order_slot];
-          if (!value.IsNull() && value.type != ValueType::kDouble) {
-            prove_double_order = false;
-          }
-        }
-        if (!prove_integer_partition &&
-            (!need_order_scan || (!prove_direct_order && !prove_integer_order &&
-                                  !prove_double_order))) {
-          break;
-        }
+      items[k] = {key, r};
+    }
+  }
+  auto same_rank = [](const Item& a, const Item& b) {
+    if constexpr (kHasNull) {
+      if (a.nr != b.nr) {
+        return false;
       }
     }
-  }
-  integer_partition = prove_integer_partition;
-  int64_t dense_partition_lo = 0;
-  bool use_dense_partition = false;
-  if (integer_partition && saw_partition_key &&
-      partition_max >= partition_min) {
-    const uint64_t span = static_cast<uint64_t>(partition_max) -
-                          static_cast<uint64_t>(partition_min);
-    if (span <= 1000000 &&
-        (rows.empty() || span <= rows.size() * 4 || span <= 65536)) {
-      dense_partition_lo = partition_min;
-      use_dense_partition = true;
-    }
-  }
-  const bool direct_order = prove_direct_order;
-  const bool integer_order = prove_integer_order && direct_order;
-  const bool double_order =
-      prove_double_order && direct_order && !integer_order;
-  const bool direct_partition = std::ranges::all_of(
-      partition_offsets, [](const auto& offset) { return offset.has_value(); });
-  std::vector<size_t> direct_partition_columns;
-  std::vector<Collation> partition_collations;
-  partition_collations.reserve(window.partition_by.size());
-  for (const auto& pexpr : window.partition_by) {
-    partition_collations.push_back(CollationOfExpression(pexpr));
-  }
-  for (const auto& offset : partition_offsets) {
-    if (offset) {
-      direct_partition_columns.push_back(*offset);
-    }
-  }
-  // Input rows remain immutable while the partition layout is built. Store a
-  // representative row index, and compare its values, instead of allocating
-  // and copying a key tuple for every input row (including duplicate keys).
-  // Hash and equality apply the *same* per-value transform
-  // `ApplyKeyCollation(v, col)`: a value's own COLLATE tag folds it, and an
-  // untagged value stays byte-identical (the branch below only skips that
-  // identity call). The two can therefore never disagree about a pair even
-  // when tagged and untagged rows are mixed in one column -- mixing splits the
-  // pair exactly as the generic path's pre-folded keys do, so the radix
-  // scatter cannot place one partition in two buckets.
-  const auto hash_direct_partition = [&](size_t row) {
-    uint64_t hash = 0x9e3779b97f4a7c15ULL;
-    for (size_t idx = 0; idx < direct_partition_columns.size(); ++idx) {
-      const Value& raw = rows[row][direct_partition_columns[idx]];
-      const Collation col = partition_collations[idx];
-      if (col != Collation::kNone || raw.Collation() != 0) {
-        const Value folded = ApplyKeyCollation(raw, col);
-        hash ^= std::hash<Value>{}(folded) + 0x9e3779b97f4a7c15ULL +
-                (hash << 6) + (hash >> 2);
-      } else {
-        hash ^= std::hash<Value>{}(raw) + 0x9e3779b97f4a7c15ULL + (hash << 6) +
-                (hash >> 2);
-      }
-    }
-    return static_cast<size_t>(hash);
+    return a.key == b.key;
   };
-  const auto equal_direct_partition = [&](size_t a, size_t b) {
-    for (size_t idx = 0; idx < direct_partition_columns.size(); ++idx) {
-      const size_t column = direct_partition_columns[idx];
-      const Collation col = partition_collations[idx];
-      const Value& va = rows[a][column];
-      const Value& vb = rows[b][column];
-      if (col != Collation::kNone || va.Collation() != 0 ||
-          vb.Collation() != 0) {
-        if (!ValuesEqual(ApplyKeyCollation(va, col),
-                         ApplyKeyCollation(vb, col))) {
-          return false;
+  auto less = [](const Item& a, const Item& b) {
+    if constexpr (kHasNull) {
+      if (a.nr != b.nr) {
+        return a.nr < b.nr;
+      }
+    }
+    return a.key != b.key ? a.key < b.key : a.row < b.row;
+  };
+  R::sort(items, less);
+  for (size_t k = 0; k < items.size(); ++k) {
+    ordered[k] = items[k].row;
+  }
+  if (need_ov) {
+    part.order_values = WindowOrderValues(rows, ordered, slot);
+  }
+  if (need_peer) {
+    part.peer_end.resize(items.size());
+    for (size_t first = 0, sz = items.size(); first < sz;) {
+      size_t end = first + 1;
+      while (end < sz && same_rank(items[end], items[first])) {
+        ++end;
+      }
+      std::fill(part.peer_end.begin() + static_cast<std::ptrdiff_t>(first),
+                part.peer_end.begin() + static_cast<std::ptrdiff_t>(end),
+                end - 1);
+      first = end;
+    }
+  }
+}
+
+void ComputePartitionPeerEnd(WPart& partition, size_t m) {
+  partition.peer_end.resize(m);
+  for (size_t a = 0; a < m;) {
+    size_t end = a;
+    while (end + 1 < m && OrderRowEqual(partition.order_values[a],
+                                        partition.order_values[end + 1])) {
+      ++end;
+    }
+    std::fill(partition.peer_end.begin() + static_cast<std::ptrdiff_t>(a),
+              partition.peer_end.begin() + static_cast<std::ptrdiff_t>(end + 1),
+              end);
+    a = end + 1;
+  }
+}
+
+optional<size_t> ResolveSimpleColOffset(const Schema& schema,
+                                        const Expression& expr) {
+  if (!expr || expr->Type() != TypeTag::kColumnValue) {
+    return std::nullopt;
+  }
+  const auto& name = expr->AsColumnValue().GetColumnName();
+  if (name.name.find('.') != string::npos ||
+      name.schema.find('.') != string::npos) {
+    return std::nullopt;
+  }
+  auto offset = LocalColumnOffset(schema, name);
+  return (offset && schema.GetColumn(*offset).Name().name == name.name)
+             ? offset
+             : std::nullopt;
+}
+
+bool IsSignedIntOrDate(const Column& col) {
+  return !col.IsUnsigned() &&
+         (col.Type() == VT::kInt64 || col.Type() == VT::kDate);
+}
+
+bool IsDirectOrderValueType(ValueType vt) {
+  return vt == VT::kNull || vt == VT::kInt64 || vt == VT::kDate ||
+         vt == VT::kDouble;
+}
+
+struct WindowLayoutProof {
+  vector<optional<size_t>> partition_offsets, order_offsets;
+  vector<size_t> direct_partition_columns;
+  vector<Collation> partition_collations;
+  bool integer_partition{false}, use_dense_partition{false},
+      direct_partition{false}, direct_order{false}, integer_order{false},
+      double_order{false};
+  size_t integer_column{0};
+  int64_t dense_partition_lo{0}, partition_max{0};
+  optional<size_t> integer_order_slot;
+};
+
+StatusOr<WindowLayoutProof> AnalyzeWindowLayout(const WExpr& window,
+                                                const vector<Row>& rows,
+                                                const Schema& schema,
+                                                bool uniform_cell_types) {
+  WindowLayoutProof p;
+  p.direct_partition = true;
+  for (const auto& key : window.partition_by) {
+    const auto off = ResolveSimpleColOffset(schema, key);
+    p.partition_offsets.push_back(off);
+    p.partition_collations.push_back(CollationOfExpression(key));
+    if (off) {
+      p.direct_partition_columns.push_back(*off);
+    } else {
+      p.direct_partition = false;
+    }
+  }
+  bool prove_do = !window.order_by.empty();
+  for (const auto& term : window.order_by) {
+    const auto off = ResolveSimpleColOffset(schema, term.expression);
+    p.order_offsets.push_back(off);
+    prove_do &= off.has_value();
+  }
+  const auto single_part = p.partition_offsets.size() == 1
+                               ? p.partition_offsets.front()
+                               : std::nullopt;
+  p.integer_column = single_part.value_or(0);
+  const VT part_type =
+      single_part ? schema.GetColumn(p.integer_column).Type() : VT::kNull;
+  bool prove_ip =
+      single_part && IsSignedIntOrDate(schema.GetColumn(p.integer_column));
+  p.integer_order_slot = prove_do && p.order_offsets.size() == 1
+                             ? p.order_offsets.front()
+                             : std::nullopt;
+  const VT ord_type = p.integer_order_slot
+                          ? schema.GetColumn(*p.integer_order_slot).Type()
+                          : VT::kNull;
+  bool prove_io = p.integer_order_slot &&
+                  IsSignedIntOrDate(schema.GetColumn(*p.integer_order_slot));
+  bool prove_dbl = p.integer_order_slot.has_value();
+  if ((prove_io || prove_dbl || prove_do) && uniform_cell_types) {
+    prove_do = R::all_of(p.order_offsets, [&](const auto& o) {
+      return o && IsDirectOrderValueType(schema.GetColumn(*o).Type());
+    });
+    if (p.integer_order_slot) {
+      const auto& col = schema.GetColumn(*p.integer_order_slot);
+      prove_io = prove_do && IsSignedIntOrDate(col);
+      prove_dbl = prove_do && !prove_io &&
+                  (col.Type() == VT::kDouble || col.Type() == VT::kNull);
+    }
+  }
+  const bool scan_ord = !uniform_cell_types && prove_do;
+  int64_t pmin = 0, pmax = 0;
+  bool saw_part = false;
+  if (prove_ip || scan_ord) {
+    struct State {
+      bool ip{false}, do_{false}, io{false}, dbl{false}, saw{false};
+      int64_t lo{kMaxI64}, hi{kMinI64};
+    };
+    auto prove_range = [&](size_t begin, size_t end) {
+      State s{.ip = prove_ip,
+              .do_ = scan_ord,
+              .io = scan_ord && prove_io,
+              .dbl = scan_ord && prove_dbl};
+      for (size_t idx = begin; idx < end && (s.ip || s.do_ || s.io || s.dbl);
+           ++idx) {
+        const Row& row = rows[idx];
+        if (s.ip) {
+          if (const Value& v = row[p.integer_column]; !v.IsNull()) {
+            if (!uniform_cell_types &&
+                (v.type != part_type || v.IsUnsigned())) {
+              s.ip = false;
+            } else {
+              s.lo =
+                  s.saw ? std::min(s.lo, v.value.int_value) : v.value.int_value;
+              s.hi =
+                  s.saw ? std::max(s.hi, v.value.int_value) : v.value.int_value;
+              s.saw = true;
+            }
+          }
         }
-      } else if (!ValuesEqual(va, vb)) {
+        if (s.do_ && !R::all_of(p.order_offsets, [&](const auto& o) {
+              return IsDirectOrderValueType(row[*o].type);
+            })) {
+          s.do_ = s.io = s.dbl = false;
+        }
+        if (s.io) {
+          const Value& v = row[*p.integer_order_slot];
+          s.io = v.IsNull() || (v.type == ord_type && !v.IsUnsigned());
+        }
+        if (s.dbl) {
+          const Value& v = row[*p.integer_order_slot];
+          s.dbl = v.IsNull() || v.type == VT::kDouble;
+        }
+      }
+      return s;
+    };
+    const size_t workers = RowWorkers(rows.size());
+    vector<State> states(workers);
+    if (workers > 1) {
+      RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
+        states[w] = prove_range((rows.size() * w) / workers,
+                                (rows.size() * (w + 1)) / workers);
+      }));
+    } else {
+      states[0] = prove_range(0, rows.size());
+    }
+    for (const State& s : states) {
+      prove_ip &= s.ip;
+      if (scan_ord) {
+        prove_do &= s.do_;
+        prove_io &= s.io;
+        prove_dbl &= s.dbl;
+      }
+      if (s.saw) {
+        pmin = saw_part ? std::min(pmin, s.lo) : s.lo;
+        pmax = saw_part ? std::max(pmax, s.hi) : s.hi;
+        saw_part = true;
+      }
+    }
+  }
+  p.integer_partition = prove_ip;
+  p.dense_partition_lo = pmin;
+  p.partition_max = pmax;
+  if (p.integer_partition && saw_part && pmax >= pmin) {
+    const uint64_t span = U64(pmax) - U64(pmin);
+    p.use_dense_partition =
+        span <= 1000000 &&
+        (rows.empty() || span <= rows.size() * 4 || span <= 65536);
+  }
+  p.direct_order = prove_do;
+  p.integer_order = prove_io && p.direct_order;
+  p.double_order = prove_dbl && p.direct_order && !p.integer_order;
+  return p;
+}
+
+template <typename TouchNewFn>
+uint32_t AssignIntegerPartitionSlot(const Row& row, const WindowLayoutProof& p,
+                                    uint32_t& null_slot,
+                                    vector<uint32_t>& dense_slots,
+                                    FlatIntKeyMap<uint32_t>& int_map,
+                                    size_t dense_shift, TouchNewFn&& touch) {
+  const Value& v = row[p.integer_column];
+  if (v.IsNull()) {
+    return null_slot != UINT32_MAX ? null_slot : (null_slot = touch());
+  }
+  if (p.use_dense_partition) {
+    const auto idx = static_cast<size_t>(
+        (U64(v.value.int_value) - U64(p.dense_partition_lo)) >> dense_shift);
+    uint32_t& slot = dense_slots[idx];
+    return slot != UINT32_MAX ? slot : (slot = touch());
+  }
+  bool ins = false;
+  auto* slot = int_map.TryEmplace(v.value.int_value, &ins);
+  if (ins) {
+    *slot = touch();
+  }
+  return *slot;
+}
+
+template <typename HashDirect, typename EqDirect>
+Status RunParallelBucketPartition(const vector<Row>& rows,
+                                  const WindowLayoutProof& p, size_t workers,
+                                  const HashDirect& hash_direct,
+                                  const EqDirect& eq_direct, WLayout& layout) {
+  constexpr size_t kBuckets = 64;
+  vector<std::array<vector<size_t>, kBuckets>> worker_buckets(workers);
+  const size_t approx =
+      std::max<size_t>(4, ((rows.size() / workers) / kBuckets) + 4);
+  for (auto& buckets : worker_buckets) {
+    for (auto& vec : buckets) {
+      vec.reserve(approx);
+    }
+  }
+  RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
+    const size_t begin = (rows.size() * w) / workers;
+    const size_t end = (rows.size() * (w + 1)) / workers;
+    for (size_t i = begin; i < end; ++i) {
+      size_t b = 0;
+      if (p.integer_partition) {
+        if (const Value& v = rows[i][p.integer_column]; !v.IsNull()) {
+          const uint64_t uv = U64(v.value.int_value);
+          b = p.use_dense_partition
+                  ? static_cast<size_t>((uv - U64(p.dense_partition_lo)) &
+                                        63ULL)
+                  : static_cast<size_t>(SplitMix64(uv) >> 58);
+        }
+      } else {
+        b = static_cast<size_t>(
+            SplitMix64(static_cast<uint64_t>(hash_direct(i))) >> 58);
+      }
+      worker_buckets[w][b].push_back(i);
+    }
+  }));
+
+  std::array<size_t, kBuckets> bucket_base{};
+  size_t total_flat = 0;
+  for (size_t b = 0; b < kBuckets; ++b) {
+    bucket_base[b] = total_flat;
+    for (size_t tw = 0; tw < workers; ++tw) {
+      total_flat += worker_buckets[tw][b].size();
+    }
+  }
+  layout.flat_ordered.resize(total_flat);
+
+  std::array<vector<WPart>, kBuckets> bucket_parts;
+  struct LocalGrp {
+    size_t count{0}, cursor{0}, first_row{0};
+  };
+  const size_t dense_slots =
+      p.use_dense_partition
+          ? static_cast<size_t>(
+                (U64(p.partition_max) - U64(p.dense_partition_lo)) >> 6) +
+                1
+          : 0;
+  RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
+    vector<LocalGrp> lgroups;
+    vector<uint32_t> elem_group, slot_of(dense_slots, UINT32_MAX);
+    FlatIntKeyMap<uint32_t> local_int;
+    std::unordered_map<size_t, uint32_t, HashDirect, EqDirect> local_direct(
+        0, hash_direct, eq_direct);
+    for (size_t b = w; b < kBuckets; b += workers) {
+      size_t total_b = 0;
+      for (size_t tw = 0; tw < workers; ++tw) {
+        total_b += worker_buckets[tw][b].size();
+      }
+      if (total_b == 0) {
+        continue;
+      }
+      lgroups.clear();
+      elem_group.clear();
+      elem_group.reserve(total_b);
+      R::fill(slot_of, UINT32_MAX);
+      local_int.Clear();
+      local_direct.clear();
+      uint32_t null_slot = UINT32_MAX;
+      for (size_t tw = 0; tw < workers; ++tw) {
+        for (size_t i : worker_buckets[tw][b]) {
+          uint32_t g = 0;
+          if (p.integer_partition) {
+            g = AssignIntegerPartitionSlot(
+                rows[i], p, null_slot, slot_of, local_int, 6, [&]() {
+                  const auto s = static_cast<uint32_t>(lgroups.size());
+                  lgroups.push_back({0, 0, i});
+                  return s;
+                });
+          } else {
+            const auto [entry, ins] = local_direct.try_emplace(
+                i, static_cast<uint32_t>(lgroups.size()));
+            if (ins) {
+              lgroups.push_back({0, 0, i});
+            }
+            g = entry->second;
+          }
+          ++lgroups[g].count;
+          elem_group.push_back(g);
+        }
+      }
+      auto& out = bucket_parts[b];
+      out.reserve(lgroups.size());
+      size_t pos = bucket_base[b];
+      for (auto& grp : lgroups) {
+        WPart part;
+        part.flat_begin = pos;
+        part.flat_end = pos + grp.count;
+        part.first_row = grp.first_row;
+        out.push_back(std::move(part));
+        grp.cursor = pos;
+        pos += grp.count;
+      }
+      size_t e = 0;
+      for (size_t tw = 0; tw < workers; ++tw) {
+        for (size_t i : worker_buckets[tw][b]) {
+          layout.flat_ordered[lgroups[elem_group[e++]].cursor++] = i;
+        }
+        vector<size_t>().swap(worker_buckets[tw][b]);
+      }
+    }
+  }));
+
+  size_t total_parts = 0;
+  for (const auto& parts : bucket_parts) {
+    total_parts += parts.size();
+  }
+  layout.partitions.reserve(total_parts);
+  for (auto& parts : bucket_parts) {
+    layout.partitions.insert(layout.partitions.end(),
+                             std::make_move_iterator(parts.begin()),
+                             std::make_move_iterator(parts.end()));
+  }
+  if (layout.partitions.size() > 1) {
+    R::sort(layout.partitions, [](const WPart& a, const WPart& b) {
+      return a.first_row < b.first_row;
+    });
+  }
+  return Status::kSuccess;
+}
+
+Status PartitionWindowRows(const WExpr& window, const vector<Row>& rows,
+                           const WindowRuntime& runtime,
+                           const WindowLayoutProof& p, WLayout& layout) {
+  if (p.partition_offsets.empty()) {
+    layout.partitions.resize(1);
+    layout.partitions[0].ordered.resize(rows.size());
+    std::iota(layout.partitions[0].ordered.begin(),
+              layout.partitions[0].ordered.end(), 0);
+    return Status::kSuccess;
+  }
+
+  const auto hash_direct = [&](size_t row) {
+    uint64_t h = 0x9e3779b97f4a7c15ULL;
+    for (size_t idx = 0; idx < p.direct_partition_columns.size(); ++idx) {
+      const Value& raw = rows[row][p.direct_partition_columns[idx]];
+      const Collation col = p.partition_collations[idx];
+      h = HashCombine64(
+          h, HashWindowValue((col != Collation::kNone || raw.Collation() != 0)
+                                 ? ApplyKeyCollation(raw, col)
+                                 : raw));
+    }
+    return static_cast<size_t>(h);
+  };
+  const auto eq_direct = [&](size_t a, size_t b) {
+    for (size_t idx = 0; idx < p.direct_partition_columns.size(); ++idx) {
+      const size_t col_idx = p.direct_partition_columns[idx];
+      const Collation col = p.partition_collations[idx];
+      const Value &va = rows[a][col_idx], &vb = rows[b][col_idx];
+      const bool hc =
+          col != Collation::kNone || va.Collation() != 0 || vb.Collation() != 0;
+      if (hc ? !ValuesEqual(ApplyKeyCollation(va, col),
+                            ApplyKeyCollation(vb, col))
+             : !ValuesEqual(va, vb)) {
         return false;
       }
     }
     return true;
   };
-  std::unordered_map<size_t, size_t, decltype(hash_direct_partition),
-                     decltype(equal_direct_partition)>
-      direct_groups(0, hash_direct_partition, equal_direct_partition);
-  FlatIntKeyMap<size_t> integer_groups;
-  std::optional<size_t> null_partition;
-  const auto partition_started = std::chrono::steady_clock::now();
+
   const size_t part_workers =
-      rows.size() >= 16384 && (integer_partition || direct_partition)
-          ? std::min<size_t>(
-                {8, rows.size() / 4096,
-                 QueryParallelWorkerLimit(std::thread::hardware_concurrency())})
-          : 1;
-  std::vector<uint32_t> dense_partition;
-  if (use_dense_partition && part_workers <= 1) {
-    const uint64_t span = static_cast<uint64_t>(partition_max) -
-                          static_cast<uint64_t>(partition_min);
-    dense_partition.assign(static_cast<size_t>(span) + 1, UINT32_MAX);
+      (p.integer_partition || p.direct_partition) ? RowWorkers(rows.size()) : 1;
+  if (part_workers > 1) {
+    return RunParallelBucketPartition(rows, p, part_workers, hash_direct,
+                                      eq_direct, layout);
   }
-  if (partition_offsets.empty()) {
-    layout.partitions.resize(1);
-    layout.partitions[0].ordered.resize(rows.size());
-    std::iota(layout.partitions[0].ordered.begin(),
-              layout.partitions[0].ordered.end(), 0);
-  } else if (part_workers > 1) {
-    // Scatter rows into 64 hash/radix buckets in parallel, assign per-partition
-    // counts inside each bucket cleanly, then scatter directly into a single
-    // contiguous flat_ordered arena (eliminating thousands of per-partition
-    // vector allocations and serial destructor loops).
-    constexpr size_t kPartitionBuckets = 64;
-    std::vector<std::array<std::vector<size_t>, kPartitionBuckets>>
-        worker_buckets(part_workers);
-    const size_t approx_per_bucket = std::max<size_t>(
-        4, ((rows.size() / part_workers) / kPartitionBuckets) + 4);
-    for (auto& buckets : worker_buckets) {
-      for (auto& vec : buckets) {
-        vec.reserve(approx_per_bucket);
-      }
-    }
-    RETURN_IF_FAIL(RunParallelTasks(part_workers, [&](size_t w) {
-      const size_t begin = (rows.size() * w) / part_workers;
-      const size_t end = (rows.size() * (w + 1)) / part_workers;
-      auto& buckets = worker_buckets[w];
-      if (use_dense_partition) {
-        for (size_t i = begin; i < end; ++i) {
-          const Value& value = rows[i][integer_column];
-          const size_t b =
-              value.IsNull()
-                  ? 0
-                  : static_cast<size_t>(
-                        (static_cast<uint64_t>(value.value.int_value) -
-                         static_cast<uint64_t>(dense_partition_lo)) &
-                        63ULL);
-          buckets[b].push_back(i);
-        }
-      } else if (integer_partition) {
-        for (size_t i = begin; i < end; ++i) {
-          const Value& value = rows[i][integer_column];
-          const size_t b =
-              value.IsNull()
-                  ? 0
-                  : static_cast<size_t>(
-                        (static_cast<uint64_t>(value.value.int_value) *
-                         0x9e3779b97f4a7c15ULL) >>
-                        58);
-          buckets[b].push_back(i);
-        }
-      } else {
-        for (size_t i = begin; i < end; ++i) {
-          const uint64_t h = static_cast<uint64_t>(hash_direct_partition(i)) *
-                             0x9e3779b97f4a7c15ULL;
-          buckets[static_cast<size_t>(h >> 58)].push_back(i);
-        }
-      }
-    }));
-    std::array<size_t, kPartitionBuckets> bucket_base{};
-    size_t total_flat = 0;
-    for (size_t b = 0; b < kPartitionBuckets; ++b) {
-      bucket_base[b] = total_flat;
-      for (size_t tw = 0; tw < part_workers; ++tw) {
-        total_flat += worker_buckets[tw][b].size();
-      }
-    }
-    layout.flat_ordered.resize(total_flat);
-    std::array<std::vector<WindowPartitionLayout>, kPartitionBuckets>
-        bucket_parts;
-    struct LocalBucketGroup {
-      size_t count{0};
-      size_t cursor{0};
-      size_t first_row{0};
-    };
-    const size_t dense_bucket_slots =
-        use_dense_partition
-            ? static_cast<size_t>((static_cast<uint64_t>(partition_max) -
-                                   static_cast<uint64_t>(dense_partition_lo)) >>
-                                  6) +
-                  1
-            : 0;
-    RETURN_IF_FAIL(RunParallelTasks(part_workers, [&](size_t w) {
-      for (size_t b = w; b < kPartitionBuckets; b += part_workers) {
-        size_t total_b = 0;
-        for (size_t tw = 0; tw < part_workers; ++tw) {
-          total_b += worker_buckets[tw][b].size();
-        }
-        if (total_b == 0) {
-          continue;
-        }
-        std::vector<LocalBucketGroup> local_groups;
-        std::vector<uint32_t> elem_group;
-        elem_group.reserve(total_b);
-        auto scatter_into_flat = [&](auto&& resolve_group) {
-          for (size_t tw = 0; tw < part_workers; ++tw) {
-            for (size_t i : worker_buckets[tw][b]) {
-              const uint32_t g = resolve_group(i);
-              ++local_groups[g].count;
-              elem_group.push_back(g);
-            }
-          }
-          auto& out = bucket_parts[b];
-          out.reserve(local_groups.size());
-          size_t pos = bucket_base[b];
-          for (auto& grp : local_groups) {
-            WindowPartitionLayout part;
-            part.flat_begin = pos;
-            part.flat_end = pos + grp.count;
-            part.first_row = grp.first_row;
-            out.push_back(std::move(part));
-            grp.cursor = pos;
-            pos += grp.count;
-          }
-          size_t e = 0;
-          for (size_t tw = 0; tw < part_workers; ++tw) {
-            for (size_t i : worker_buckets[tw][b]) {
-              layout.flat_ordered[local_groups[elem_group[e++]].cursor++] = i;
-            }
-            std::vector<size_t>().swap(worker_buckets[tw][b]);
-          }
-        };
-        if (use_dense_partition) {
-          std::vector<uint32_t> slot_of(dense_bucket_slots, UINT32_MAX);
-          uint32_t null_slot = UINT32_MAX;
-          scatter_into_flat([&](size_t i) -> uint32_t {
-            const auto& value = rows[i][integer_column];
-            if (value.IsNull()) {
-              if (null_slot == UINT32_MAX) {
-                null_slot = static_cast<uint32_t>(local_groups.size());
-                local_groups.push_back({0, 0, i});
-              }
-              return null_slot;
-            }
-            const auto local_idx = static_cast<size_t>(
-                (static_cast<uint64_t>(value.value.int_value) -
-                 static_cast<uint64_t>(dense_partition_lo)) >>
-                6);
-            uint32_t& slot = slot_of[local_idx];
-            if (slot == UINT32_MAX) {
-              slot = static_cast<uint32_t>(local_groups.size());
-              local_groups.push_back({0, 0, i});
-            }
-            return slot;
-          });
-        } else if (integer_partition) {
-          FlatIntKeyMap<uint32_t> local_int_groups;
-          uint32_t local_null = UINT32_MAX;
-          scatter_into_flat([&](size_t i) -> uint32_t {
-            const auto& value = rows[i][integer_column];
-            if (value.IsNull()) {
-              if (local_null == UINT32_MAX) {
-                local_null = static_cast<uint32_t>(local_groups.size());
-                local_groups.push_back({0, 0, i});
-              }
-              return local_null;
-            }
-            bool inserted = false;
-            auto* slot =
-                local_int_groups.TryEmplace(value.value.int_value, &inserted);
-            if (inserted) {
-              *slot = static_cast<uint32_t>(local_groups.size());
-              local_groups.push_back({0, 0, i});
-            }
-            return *slot;
-          });
-        } else {
-          std::unordered_map<size_t, uint32_t, decltype(hash_direct_partition),
-                             decltype(equal_direct_partition)>
-              local_direct(0, hash_direct_partition, equal_direct_partition);
-          scatter_into_flat([&](size_t i) -> uint32_t {
-            const auto [entry, inserted] = local_direct.try_emplace(
-                i, static_cast<uint32_t>(local_groups.size()));
-            if (inserted) {
-              local_groups.push_back({0, 0, i});
-            }
-            return entry->second;
-          });
-        }
-      }
-    }));
-    size_t total_parts = 0;
-    for (const auto& parts : bucket_parts) {
-      total_parts += parts.size();
-    }
-    layout.partitions.reserve(total_parts);
-    for (auto& parts : bucket_parts) {
-      for (auto& p : parts) {
-        layout.partitions.push_back(std::move(p));
-      }
-    }
-    if (layout.partitions.size() > 1) {
-      std::sort(
-          layout.partitions.begin(), layout.partitions.end(),
-          [](const WindowPartitionLayout& a, const WindowPartitionLayout& b) {
-            return a.first_row < b.first_row;
-          });
-    }
-  } else {
-    for (size_t i = 0; i < rows.size(); ++i) {
-      if (integer_partition) {
-        const auto& value = rows[i][integer_column];
-        size_t group = 0;
-        if (value.IsNull()) {
-          if (!null_partition) {
-            null_partition = layout.partitions.size();
+
+  std::unordered_map<vector<Value>, size_t, PartitionKeyHash, PartitionKeyEq>
+      groups;
+  std::unordered_map<size_t, size_t, decltype(hash_direct), decltype(eq_direct)>
+      direct_groups(0, hash_direct, eq_direct);
+  FlatIntKeyMap<uint32_t> integer_groups;
+  uint32_t null_part = UINT32_MAX;
+  const uint64_t dense_span =
+      p.use_dense_partition ? (U64(p.partition_max) - U64(p.dense_partition_lo))
+                            : 0;
+  vector<uint32_t> dense_part(
+      p.use_dense_partition ? static_cast<size_t>(dense_span) + 1 : 0,
+      UINT32_MAX);
+  for (size_t i = 0; i < rows.size(); ++i) {
+    size_t group = 0;
+    if (p.integer_partition) {
+      group = AssignIntegerPartitionSlot(
+          rows[i], p, null_part, dense_part, integer_groups, 0, [&]() {
+            const auto s = static_cast<uint32_t>(layout.partitions.size());
             layout.partitions.emplace_back();
-          }
-          group = *null_partition;
-        } else if (use_dense_partition) {
-          uint32_t& slot = dense_partition[static_cast<size_t>(
-              value.value.int_value - dense_partition_lo)];
-          if (slot == UINT32_MAX) {
-            slot = static_cast<uint32_t>(layout.partitions.size());
-            layout.partitions.emplace_back();
-          }
-          group = slot;
-        } else {
-          bool inserted = false;
-          auto* slot =
-              integer_groups.TryEmplace(value.value.int_value, &inserted);
-          if (inserted) {
-            *slot = layout.partitions.size();
-            layout.partitions.emplace_back();
-          }
-          group = *slot;
-        }
-        layout.partitions[group].ordered.push_back(i);
-        continue;
-      }
-      if (direct_partition) {
-        const auto [entry, inserted] =
-            direct_groups.try_emplace(i, layout.partitions.size());
-        if (inserted) {
-          layout.partitions.emplace_back();
-        }
-        layout.partitions[entry->second].ordered.push_back(i);
-        continue;
-      }
-      std::vector<Value> keys;
-      keys.reserve(window.partition_by.size());
-      for (size_t k = 0; k < window.partition_by.size(); ++k) {
-        if (const auto offset = partition_offsets[k]) {
-          keys.push_back(
-              ApplyKeyCollation(rows[i][*offset], partition_collations[k]));
-        } else {
-          ASSIGN_OR_RETURN(Value, partition_key,
-                           runtime.EvalAt(window.partition_by[k], rows, i));
-          keys.push_back(
-              ApplyKeyCollation(partition_key, partition_collations[k]));
-        }
-      }
-      const auto [entry, inserted] =
-          groups.try_emplace(std::move(keys), layout.partitions.size());
-      if (inserted) {
+            return s;
+          });
+    } else if (p.direct_partition) {
+      const auto [entry, ins] =
+          direct_groups.try_emplace(i, layout.partitions.size());
+      if (ins) {
         layout.partitions.emplace_back();
       }
-      layout.partitions[entry->second].ordered.push_back(i);
+      group = entry->second;
+    } else {
+      vector<Value> keys;
+      keys.reserve(window.partition_by.size());
+      for (size_t k = 0; k < window.partition_by.size(); ++k) {
+        if (const auto off = p.partition_offsets[k]) {
+          keys.push_back(
+              ApplyKeyCollation(rows[i][*off], p.partition_collations[k]));
+        } else {
+          ASSIGN_OR_RETURN(Value, pk,
+                           runtime.EvalAt(window.partition_by[k], rows, i));
+          keys.push_back(ApplyKeyCollation(pk, p.partition_collations[k]));
+        }
+      }
+      const auto [entry, ins] =
+          groups.try_emplace(std::move(keys), layout.partitions.size());
+      if (ins) {
+        layout.partitions.emplace_back();
+      }
+      group = entry->second;
+    }
+    layout.partitions[group].ordered.push_back(i);
+  }
+  return Status::kSuccess;
+}
+
+StatusOr<bool> TrySortNumericEncodedOrder(const WExpr& window,
+                                          vector<Row>& rows,
+                                          const WindowLayoutProof& p,
+                                          bool need_ov, bool need_peer,
+                                          WLayout& layout) {
+  if ((!p.integer_order && !p.double_order) ||
+      rows.size() > SIZE_MAX / (sizeof(uint64_t) + sizeof(uint8_t))) {
+    return false;
+  }
+  auto charge =
+      TryReserveQueryMemory(rows.size() * (sizeof(uint64_t) + sizeof(uint8_t)));
+  if (!charge) {
+    return false;
+  }
+  vector<uint64_t> num_keys(rows.size());
+  vector<uint8_t> num_nulls(rows.size());
+  constexpr uint64_t kSign = uint64_t{1} << 63;
+  const size_t enc_workers = RowWorkers(rows.size());
+  auto encode_range = [&](size_t begin, size_t end, bool* hn_out) {
+    bool local_null = false;
+    for (size_t r = begin; r < end; ++r) {
+      const auto& v = rows[r][*p.integer_order_slot];
+      if (v.IsNull()) {
+        num_nulls[r] = 1;
+        local_null = true;
+      } else if (p.integer_order) {
+        num_keys[r] = std::bit_cast<uint64_t>(v.value.int_value) ^ kSign;
+      } else if (std::isnan(v.value.double_value)) {
+        num_keys[r] = 0;
+      } else {
+        const auto bits = std::bit_cast<uint64_t>(
+            v.value.double_value == 0.0 ? 0.0 : v.value.double_value);
+        num_keys[r] = (bits & kSign) != 0 ? ~bits : (bits ^ kSign);
+      }
+    }
+    *hn_out = local_null;
+  };
+  std::atomic<bool> has_null{false};
+  if (enc_workers > 1) {
+    RETURN_IF_FAIL(RunParallelTasks(enc_workers, [&](size_t w) {
+      bool hn = false;
+      encode_range((rows.size() * w) / enc_workers,
+                   (rows.size() * (w + 1)) / enc_workers, &hn);
+      if (hn) {
+        has_null.store(true, kRelaxed);
+      }
+    }));
+  } else {
+    bool hn = false;
+    encode_range(0, rows.size(), &hn);
+    has_null.store(hn, kRelaxed);
+  }
+  const bool asc = window.order_by[0].ascending;
+  const bool nf = window.order_by[0].nulls_first.value_or(asc);
+  const size_t workers =
+      ParallelPartitionWorkers(rows.size(), layout.partitions.size());
+  auto sorter = has_null.load(kRelaxed) ? &SortEncodedNumericPartition<true>
+                                        : &SortEncodedNumericPartition<false>;
+  RETURN_IF_FAIL(ForEachPartitionParallel(
+      workers, layout.partitions.size(), [&](size_t /*w*/, size_t part_i) {
+        sorter(layout, layout.partitions[part_i], rows, num_keys, num_nulls,
+               *p.integer_order_slot, asc, nf, need_ov, need_peer);
+        return true;
+      }));
+  return true;
+}
+
+void FillPartitionOrderValues(const WExpr& window, const vector<Row>& rows,
+                              span<const size_t> ordered,
+                              const vector<optional<size_t>>& offsets,
+                              WPart& part) {
+  part.order_values = WindowOrderValues(ordered.size(), window.order_by.size());
+  for (size_t k = 0; k < ordered.size(); ++k) {
+    auto values = part.order_values[k];
+    for (size_t t = 0; t < window.order_by.size(); ++t) {
+      values[t] = ApplyKeyCollation(
+          rows[ordered[k]][offsets[t].value_or(0)],
+          CollationOfExpression(window.order_by[t].expression));
     }
   }
-  if (::tinylamb::platform::GetEnv("TINYLAMB_GROUP_PHASES") != nullptr &&
-      rows.size() >= 100000) {
+}
+
+StatusOr<WLayout> BuildWindowOrderLayout(const WExpr& window, vector<Row>& rows,
+                                         const WindowRuntime& runtime,
+                                         bool need_order_values,
+                                         bool need_peer_end) {
+  double* layout_ms =
+      runtime.context.execution_runtime() != nullptr
+          ? &runtime.context.execution_runtime()->window_layout_ms
+          : nullptr;
+  PhaseTimer layout_timer(layout_ms);
+  WLayout layout;
+  ASSIGN_OR_RETURN(WindowLayoutProof, p,
+                   AnalyzeWindowLayout(window, rows, *runtime.schema,
+                                       runtime.uniform_cell_types));
+
+  const auto part_started = std::chrono::steady_clock::now();
+  RETURN_IF_FAIL(PartitionWindowRows(window, rows, runtime, p, layout));
+  if (platform::EnvTruthy("TINYLAMB_GROUP_PHASES") && rows.size() >= 100000) {
     const double ms = std::chrono::duration<double, std::milli>(
-                          std::chrono::steady_clock::now() - partition_started)
+                          std::chrono::steady_clock::now() - part_started)
                           .count();
     std::cerr << "[window] partition rows=" << rows.size()
               << " parts=" << layout.partitions.size() << " ms=" << ms << "\n";
   }
 
-  // Sorting row indices otherwise follows two pointers to a tagged Value
-  // at every comparison. Encode a proven numeric column once into compact
-  // sortable keys; original row indices break ties in encounter order.
-  std::shared_ptr<QueryMemoryCharge> numeric_order_charge;
-  std::vector<uint64_t> numeric_keys;
-  std::vector<uint8_t> numeric_nulls;
-  bool numeric_has_null = false;
-  if ((integer_order || double_order) &&
-      rows.size() <= SIZE_MAX / (sizeof(uint64_t) + sizeof(uint8_t))) {
-    numeric_order_charge = TryReserveQueryMemory(
-        rows.size() * (sizeof(uint64_t) + sizeof(uint8_t)));
-    if (numeric_order_charge) {
-      numeric_keys.resize(rows.size());
-      numeric_nulls.resize(rows.size());
-      constexpr uint64_t sign = uint64_t{1} << 63;
-      const size_t encode_workers =
-          rows.size() >= 16384
-              ? std::min<size_t>({8, rows.size() / 4096,
-                                  QueryParallelWorkerLimit(
-                                      std::thread::hardware_concurrency())})
-              : 1;
-      auto encode_range = [&](size_t begin, size_t end, bool* has_null_out) {
-        bool local_null = false;
-        if (integer_order) {
-          for (size_t r = begin; r < end; ++r) {
-            const auto& value = rows[r][*integer_order_slot];
-            if (value.IsNull()) {
-              numeric_nulls[r] = 1;
-              local_null = true;
-            } else {
-              numeric_keys[r] =
-                  std::bit_cast<uint64_t>(value.value.int_value) ^ sign;
-            }
-          }
-        } else {
-          for (size_t r = begin; r < end; ++r) {
-            const auto& value = rows[r][*integer_order_slot];
-            if (value.IsNull()) {
-              numeric_nulls[r] = 1;
-              local_null = true;
-            } else {
-              const double number = value.value.double_value;
-              if (std::isnan(number)) {
-                numeric_keys[r] =
-                    0;  // NaN sorts before every finite value/-inf.
-              } else {
-                const auto bits =
-                    std::bit_cast<uint64_t>(number == 0.0 ? 0.0 : number);
-                numeric_keys[r] = (bits & sign) != 0 ? ~bits : (bits ^ sign);
-              }
-            }
-          }
-        }
-        *has_null_out = local_null;
-      };
-      if (encode_workers > 1) {
-        std::vector<uint8_t> worker_nulls(encode_workers, 0);
-        RETURN_IF_FAIL(RunParallelTasks(encode_workers, [&](size_t w) {
-          bool hn = false;
-          encode_range((rows.size() * w) / encode_workers,
-                       (rows.size() * (w + 1)) / encode_workers, &hn);
-          worker_nulls[w] = hn ? 1 : 0;
-        }));
-        for (uint8_t hn : worker_nulls) {
-          numeric_has_null |= (hn != 0);
-        }
-      } else {
-        encode_range(0, rows.size(), &numeric_has_null);
-      }
-    }
+  ASSIGN_OR_RETURN(
+      bool, encoded_done,
+      TrySortNumericEncodedOrder(window, rows, p, need_order_values,
+                                 need_peer_end, layout));
+  if (encoded_done) {
+    return layout;
   }
-  if (numeric_order_charge) {
-    struct NumericSortItem {
-      uint64_t key;
-      size_t row;
-    };
-    struct NumericNullSortItem {
-      uint64_t key;
-      size_t row;
-      uint8_t null_rank;
-    };
-    const bool ascending = window.order_by[0].ascending;
-    const bool nulls_first = window.order_by[0].nulls_first.value_or(ascending);
+
+  auto finish_peers = [&](WPart& part, size_t m, bool built_ov) {
+    if (need_peer_end) {
+      ComputePartitionPeerEnd(part, m);
+    }
+    if (built_ov && !need_order_values) {
+      part.order_values = WindowOrderValues{};
+    }
+  };
+  if (p.direct_order || window.order_by.empty()) {
     const size_t workers =
-        rows.size() < 16384
-            ? 1
-            : std::min<size_t>({8, layout.partitions.size(),
-                                QueryParallelWorkerLimit(
-                                    std::thread::hardware_concurrency())});
-    RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
-      std::vector<NumericSortItem> items;
-      std::vector<NumericNullSortItem> null_items;
-      for (size_t p = worker; p < layout.partitions.size(); p += workers) {
-        auto& partition = layout.partitions[p];
-        std::span<size_t> ordered = layout.MutableOrdered(partition);
-        const size_t n = ordered.size();
-        if (n <= 1) {
-          if (need_order_values && n == 1) {
-            partition.order_values =
-                WindowOrderValues(rows, ordered, *integer_order_slot);
-          }
-          if (need_peer_end && n == 1) {
-            partition.peer_end.assign(1, 0);
-          }
-          continue;
-        }
-        if (!numeric_has_null) {
-          items.resize(n);
-          for (size_t k = 0; k < n; ++k) {
-            const size_t r = ordered[k];
-            const uint64_t raw = numeric_keys[r];
-            items[k] = {ascending ? raw : ~raw, r};
-          }
-          constexpr auto ordered_less = [](const NumericSortItem& a,
-                                           const NumericSortItem& b) {
-            return a.key != b.key ? a.key < b.key : a.row < b.row;
-          };
-          if (rank_bound && *rank_bound < n) {
-            // Rank counts rows before a peer group. The Kth row identifies the
-            // final required peer; retain every tie, even beyond K, before the
-            // stable-by-input-position sort. No floating arithmetic is changed.
-            auto nth =
-                items.begin() + static_cast<std::ptrdiff_t>(*rank_bound - 1);
-            std::nth_element(items.begin(), nth, items.end(), ordered_less);
-            const uint64_t boundary_key = nth->key;
-            const auto end =
-                std::partition(items.begin(), items.end(),
-                               [boundary_key](const NumericSortItem& item) {
-                                 return item.key <= boundary_key;
-                               });
-            const size_t kept = static_cast<size_t>(end - items.begin());
-            items.resize(kept);
-            if (!layout.flat_ordered.empty()) {
-              partition.flat_end = partition.flat_begin + kept;
-            } else {
-              partition.ordered.resize(kept);
-            }
-            ordered = layout.MutableOrdered(partition);
-          }
-          std::sort(items.begin(), items.end(), ordered_less);
-          for (size_t k = 0; k < items.size(); ++k) {
-            ordered[k] = items[k].row;
-          }
-          if (need_order_values) {
-            partition.order_values =
-                WindowOrderValues(rows, ordered, *integer_order_slot);
-          }
-          if (need_peer_end) {
-            const size_t size = items.size();
-            partition.peer_end.resize(size);
-            // The encoded domain has exactly the same peers: NULL is separate,
-            // NaNs share one key, and signed zero was normalized before
-            // sorting.
-            for (size_t first = 0; first < size;) {
-              const uint64_t first_key = items[first].key;
-              size_t end = first + 1;
-              while (end < size && items[end].key == first_key) {
-                ++end;
+        ParallelPartitionWorkers(rows.size(), layout.partitions.size());
+    RETURN_IF_FAIL(ForEachPartitionParallel(
+        workers, layout.partitions.size(), [&](size_t /*w*/, size_t part_i) {
+          auto& part = layout.partitions[part_i];
+          span<size_t> ordered = layout.MutableOrdered(part);
+          if (p.direct_order) {
+            R::sort(ordered, [&](size_t a, size_t b) {
+              for (size_t t = 0; t < p.order_offsets.size(); ++t) {
+                const auto &lhs = rows[a][*p.order_offsets[t]],
+                           &rhs = rows[b][*p.order_offsets[t]];
+                if (!ValuesEqual(lhs, rhs)) {
+                  return WindowOrderLess(lhs, rhs, window.order_by[t]);
+                }
               }
-              std::fill(
-                  partition.peer_end.begin() +
-                      static_cast<std::ptrdiff_t>(first),
-                  partition.peer_end.begin() + static_cast<std::ptrdiff_t>(end),
-                  end - 1);
-              first = end;
-            }
+              return a < b;
+            });
           }
-        } else {
-          null_items.resize(n);
-          const uint8_t null_pos = nulls_first ? 0 : 1;
-          const uint8_t non_null_pos = nulls_first ? 1 : 0;
-          for (size_t k = 0; k < n; ++k) {
-            const size_t r = ordered[k];
-            const uint64_t raw = numeric_keys[r];
-            null_items[k] = {ascending ? raw : ~raw, r,
-                             numeric_nulls[r] != 0 ? null_pos : non_null_pos};
-          }
-          constexpr auto ordered_less = [](const NumericNullSortItem& a,
-                                           const NumericNullSortItem& b) {
-            if (a.null_rank != b.null_rank) {
-              return a.null_rank < b.null_rank;
-            }
-            return a.key != b.key ? a.key < b.key : a.row < b.row;
-          };
-          if (rank_bound && *rank_bound < n) {
-            auto nth = null_items.begin() +
-                       static_cast<std::ptrdiff_t>(*rank_bound - 1);
-            std::nth_element(null_items.begin(), nth, null_items.end(),
-                             ordered_less);
-            const uint8_t boundary_null = nth->null_rank;
-            const uint64_t boundary_key = nth->key;
-            const auto end = std::partition(
-                null_items.begin(), null_items.end(),
-                [boundary_null, boundary_key](const NumericNullSortItem& item) {
-                  if (item.null_rank != boundary_null) {
-                    return item.null_rank < boundary_null;
-                  }
-                  return item.key <= boundary_key;
-                });
-            const size_t kept = static_cast<size_t>(end - null_items.begin());
-            null_items.resize(kept);
-            if (!layout.flat_ordered.empty()) {
-              partition.flat_end = partition.flat_begin + kept;
+          const bool build_ov =
+              need_order_values || (need_peer_end && !window.order_by.empty());
+          if (build_ov) {
+            if (p.integer_order || p.double_order) {
+              part.order_values =
+                  WindowOrderValues(rows, ordered, *p.integer_order_slot);
             } else {
-              partition.ordered.resize(kept);
-            }
-            ordered = layout.MutableOrdered(partition);
-          }
-          std::sort(null_items.begin(), null_items.end(), ordered_less);
-          for (size_t k = 0; k < null_items.size(); ++k) {
-            ordered[k] = null_items[k].row;
-          }
-          if (need_order_values) {
-            partition.order_values =
-                WindowOrderValues(rows, ordered, *integer_order_slot);
-          }
-          if (need_peer_end) {
-            const size_t size = null_items.size();
-            partition.peer_end.resize(size);
-            for (size_t first = 0; first < size;) {
-              const uint8_t first_null = null_items[first].null_rank;
-              const uint64_t first_key = null_items[first].key;
-              size_t end = first + 1;
-              while (end < size && null_items[end].null_rank == first_null &&
-                     null_items[end].key == first_key) {
-                ++end;
-              }
-              std::fill(
-                  partition.peer_end.begin() +
-                      static_cast<std::ptrdiff_t>(first),
-                  partition.peer_end.begin() + static_cast<std::ptrdiff_t>(end),
-                  end - 1);
-              first = end;
+              FillPartitionOrderValues(window, rows, ordered, p.order_offsets,
+                                       part);
             }
           }
-        }
-      }
-    }));
+          finish_peers(part, ordered.size(), build_ov);
+          return true;
+        }));
     return layout;
   }
-  const auto sort_direct_partition = [&](std::span<size_t> ordered) {
-    if (double_order) {
-      const auto slot = *integer_order_slot;
-      const bool ascending = window.order_by[0].ascending;
-      const bool nulls_first =
-          window.order_by[0].nulls_first.value_or(ascending);
-      std::stable_sort(ordered.begin(), ordered.end(), [&](size_t a, size_t b) {
-        const auto& lhs = rows[a][slot];
-        const auto& rhs = rows[b][slot];
-        if (lhs.IsNull() || rhs.IsNull()) {
-          return lhs.IsNull() != rhs.IsNull() && (lhs.IsNull() == nulls_first);
-        }
-        const double l = lhs.value.double_value;
-        const double r = rhs.value.double_value;
-        if (std::isnan(l) || std::isnan(r)) {
-          return std::isnan(l) != std::isnan(r) &&
-                 (ascending ? std::isnan(l) : std::isnan(r));
-        }
-        return ascending ? l < r : l > r;
-      });
-    } else if (integer_order) {
-      const auto slot = *integer_order_slot;
-      const bool ascending = window.order_by[0].ascending;
-      const bool nulls_first =
-          window.order_by[0].nulls_first.value_or(ascending);
-      std::stable_sort(ordered.begin(), ordered.end(), [&](size_t a, size_t b) {
-        const auto& lhs = rows[a][slot];
-        const auto& rhs = rows[b][slot];
-        if (lhs.IsNull() || rhs.IsNull()) {
-          return lhs.IsNull() != rhs.IsNull() && (lhs.IsNull() == nulls_first);
-        }
-        return ascending ? lhs.value.int_value < rhs.value.int_value
-                         : lhs.value.int_value > rhs.value.int_value;
-      });
-    } else if (direct_order) {
-      std::stable_sort(ordered.begin(), ordered.end(), [&](size_t a, size_t b) {
-        for (size_t t = 0; t < order_offsets.size(); ++t) {
-          const auto& lhs = rows[a][*order_offsets[t]];
-          const auto& rhs = rows[b][*order_offsets[t]];
-          if (ValuesEqual(lhs, rhs)) {
-            continue;
-          }
-          const auto& term = window.order_by[t];
-          return WindowOrderLess(lhs, rhs, term);
-        }
-        return false;
-      });
-    }
-  };
-  const auto compute_peer_end = [&](WindowPartitionLayout& partition,
-                                    size_t m) {
-    partition.peer_end.resize(m);
-    // Discover each peer run once. Re-scanning its suffix for every row is
-    // quadratic for constant ORDER BY keys (including an unordered window).
-    for (size_t a = 0; a < m;) {
-      size_t end = a;
-      while (end + 1 < m) {
-        bool equal = true;
-        for (size_t t = 0; t < partition.order_values[a].size(); ++t) {
-          if (!ValuesEqual(partition.order_values[a][t],
-                           partition.order_values[end + 1][t])) {
-            equal = false;
-            break;
-          }
-        }
-        if (!equal) {
-          break;
-        }
-        ++end;
-      }
-      std::fill(
-          partition.peer_end.begin() + static_cast<std::ptrdiff_t>(a),
-          partition.peer_end.begin() + static_cast<std::ptrdiff_t>(end + 1),
-          end);
-      a = end + 1;
-    }
-  };
-  if (direct_order || window.order_by.empty()) {
-    const auto finish_general_pure = [&](WindowPartitionLayout& partition) {
-      std::span<size_t> ordered = layout.MutableOrdered(partition);
-      sort_direct_partition(ordered);
-      const bool build_order_values =
-          need_order_values || (need_peer_end && !window.order_by.empty());
-      if (build_order_values) {
-        if (integer_order || double_order) {
-          partition.order_values =
-              WindowOrderValues(rows, ordered, *integer_order_slot);
-        } else {
-          partition.order_values =
-              WindowOrderValues(ordered.size(), window.order_by.size());
-        }
-        if (!window.order_by.empty() && !integer_order && !double_order) {
-          for (size_t k = 0; k < ordered.size(); ++k) {
-            auto values = partition.order_values[k];
-            for (size_t t = 0; t < window.order_by.size(); ++t) {
-              const auto& term = window.order_by[t];
-              Value key =
-                  ApplyKeyCollation(rows[ordered[k]][*order_offsets[t]],
-                                    CollationOfExpression(term.expression));
-              values[t] = std::move(key);
-            }
-          }
-        }
-      }
-      if (need_peer_end) {
-        compute_peer_end(partition, ordered.size());
-      }
-      if (build_order_values && !need_order_values) {
-        partition.order_values = WindowOrderValues{};
-      }
-    };
-    const size_t general_workers =
-        rows.size() >= 16384 && layout.partitions.size() > 1
-            ? std::min<size_t>({8, layout.partitions.size(),
-                                QueryParallelWorkerLimit(
-                                    std::thread::hardware_concurrency())})
-            : 1;
-    if (general_workers > 1) {
-      RETURN_IF_FAIL(RunParallelTasks(general_workers, [&](size_t worker) {
-        for (size_t p = worker; p < layout.partitions.size();
-             p += general_workers) {
-          finish_general_pure(layout.partitions[p]);
-        }
-      }));
-    } else {
-      for (WindowPartitionLayout& partition : layout.partitions) {
-        finish_general_pure(partition);
-      }
-    }
-    return layout;
-  }
-  std::vector<SortKeyOrder> order_domains;
+
+  vector<SortKeyOrder> order_domains;
   order_domains.reserve(window.order_by.size());
   for (const auto& term : window.order_by) {
     order_domains.emplace_back(term.ascending, std::nullopt,
                                CollationOfExpression(term.expression));
   }
-  for (WindowPartitionLayout& partition : layout.partitions) {
-    std::span<size_t> ordered = layout.MutableOrdered(partition);
-    const bool build_order_values =
-        need_order_values || (need_peer_end && !window.order_by.empty()) ||
-        (!window.order_by.empty() && !integer_order && !double_order &&
-         !direct_order);
-    if (build_order_values) {
-      partition.order_values =
-          WindowOrderValues(ordered.size(), window.order_by.size());
-      for (size_t k = 0; k < ordered.size(); ++k) {
-        auto values = partition.order_values[k];
-        for (size_t t = 0; t < window.order_by.size(); ++t) {
-          const auto& term = window.order_by[t];
-          Value key;
-          if (const auto offset = order_offsets[t]) {
-            key = rows[ordered[k]][*offset];
-          } else {
-            ASSIGN_OR_RETURN(Value, evaluated,
-                             runtime.EvalAt(term.expression, rows, ordered[k]));
-            key = std::move(evaluated);
-          }
-          RETURN_IF_FAIL(order_domains[t].Observe(key));
-          // COLLATE-wrapped keys sort case-insensitively ('und:ci'); folding
-          // the hidden sort key is sufficient because ValueLess then only
-          // sees the folded text. The collation comes from the value's tag
-          // (the shared type/collation.hpp contract) rather than from the
-          // expression shape, so a collator that is not a literal COLLATE
-          // call — a parameter, a subquery output — folds too, and non-ASCII
-          // bytes keep byte order instead of passing through std::tolower.
-          key = ApplyKeyCollation(key, CollationOfExpression(term.expression));
-          values[t] = std::move(key);
+  for (WPart& part : layout.partitions) {
+    RETURN_IF_FAIL(CheckTimeout());
+    span<size_t> ordered = layout.MutableOrdered(part);
+    part.order_values =
+        WindowOrderValues(ordered.size(), window.order_by.size());
+    for (size_t k = 0; k < ordered.size(); ++k) {
+      auto values = part.order_values[k];
+      for (size_t t = 0; t < window.order_by.size(); ++t) {
+        const auto& term = window.order_by[t];
+        Value key;
+        if (const auto off = p.order_offsets[t]) {
+          key = rows[ordered[k]][*off];
+        } else {
+          ASSIGN_OR_RETURN(Value, ev,
+                           runtime.EvalAt(term.expression, rows, ordered[k]));
+          key = std::move(ev);
+        }
+        RETURN_IF_FAIL(order_domains[t].Observe(key));
+        values[t] =
+            ApplyKeyCollation(key, CollationOfExpression(term.expression));
+      }
+    }
+    vector<size_t> pos(ordered.size());
+    std::iota(pos.begin(), pos.end(), 0);
+    std::stable_sort(pos.begin(), pos.end(), [&](size_t a, size_t b) {
+      for (size_t t = 0; t < window.order_by.size(); ++t) {
+        if (!ValuesEqual(part.order_values[a][t], part.order_values[b][t])) {
+          return WindowOrderLess(part.order_values[a][t],
+                                 part.order_values[b][t], window.order_by[t]);
         }
       }
-      std::vector<size_t> positions(ordered.size());
-      std::iota(positions.begin(), positions.end(), 0);
-      std::stable_sort(
-          positions.begin(), positions.end(), [&](size_t a, size_t b) {
-            for (size_t t = 0; t < window.order_by.size(); ++t) {
-              const WindowOrderTerm& term = window.order_by[t];
-              if (ValuesEqual(partition.order_values[a][t],
-                              partition.order_values[b][t])) {
-                continue;
-              }
-              return WindowOrderLess(partition.order_values[a][t],
-                                     partition.order_values[b][t], term);
-            }
-            return false;
-          });
-      std::vector<size_t> sorted_members(ordered.size());
-      WindowOrderValues sorted_values(ordered.size(), window.order_by.size());
-      for (size_t k = 0; k < positions.size(); ++k) {
-        sorted_members[k] = ordered[positions[k]];
-        auto destination = sorted_values[k];
-        auto source = partition.order_values[positions[k]];
-        std::ranges::move(source, destination.begin());
-      }
-      std::ranges::copy(sorted_members, ordered.begin());
-      partition.order_values = std::move(sorted_values);
+      return false;
+    });
+    vector<size_t> sorted_members(ordered.size());
+    WindowOrderValues sorted_values(ordered.size(), window.order_by.size());
+    for (size_t k = 0; k < pos.size(); ++k) {
+      sorted_members[k] = ordered[pos[k]];
+      R::move(part.order_values[pos[k]], sorted_values[k].begin());
     }
-
-    if (need_peer_end) {
-      compute_peer_end(partition, ordered.size());
-    }
-    if (build_order_values && !need_order_values) {
-      partition.order_values = WindowOrderValues{};
-    }
+    R::copy(sorted_members, ordered.begin());
+    part.order_values = std::move(sorted_values);
+    finish_peers(part, ordered.size(), /*built_ov=*/true);
   }
   return layout;
 }
 
-bool IsPrefixWindowEligible(const WindowFunctionCallExpression& window,
-                            const Schema& schema,
-                            std::optional<size_t>* slot_out) {
-  const std::string& fn = window.function;
-  const bool is_op =
-      fn == "SUM" || fn == "AVG" || fn == "MIN" || fn == "MAX" || fn == "COUNT";
-  if (!is_op) {
+bool IsPlainPrefixOp(std::string_view fn) {
+  return fn == "SUM" || fn == "AVG" || fn == "MIN" || fn == "MAX" ||
+         fn == "COUNT";
+}
+
+bool HasNoInnerModifiers(const WExpr& w) {
+  return !w.where_filter && w.inner_order_by.empty() && !w.inner_limit;
+}
+
+bool IsPlainWindowMeta(const WExpr& w) {
+  return HasNoInnerModifiers(w) && !w.distinct && w.exclusion == WFE::kNone;
+}
+
+bool HasPrefixWindowShape(const WExpr& w) {
+  if (!IsPlainWindowMeta(w) ||
+      (w.frame_unit == WFU::kGroups && w.order_by.empty())) {
     return false;
   }
-  const bool whole_partition = !window.has_frame && window.order_by.empty();
-  const bool prefix_frame =
-      !window.has_frame ||
-      (window.frame_start.type == WindowFrameBoundType::kUnboundedPreceding &&
-       window.frame_end.type == WindowFrameBoundType::kCurrentRow &&
-       !window.frame_start.offset && !window.frame_end.offset);
-  if (!(whole_partition || prefix_frame) ||
-      (window.frame_unit == WindowFrameUnit::kGroups &&
-       window.order_by.empty()) ||
-      window.distinct || window.where_filter ||
-      !window.inner_order_by.empty() || window.inner_limit ||
-      window.exclusion != WindowFrameExclusion::kNone ||
-      window.args.size() != 1 || !window.args[0] ||
-      window.args[0]->Type() != TypeTag::kColumnValue) {
+  return (!w.has_frame && w.order_by.empty()) || !w.has_frame ||
+         (w.frame_start.type == WFBT::kUnboundedPreceding &&
+          w.frame_end.type == WFBT::kCurrentRow && !w.frame_start.offset &&
+          !w.frame_end.offset);
+}
+
+bool IsPrefixWindowEligible(const WExpr& w, const Schema& schema,
+                            optional<size_t>* slot_out) {
+  if (!IsPlainPrefixOp(w.function) || !HasPrefixWindowShape(w) ||
+      w.args.size() != 1 || !w.args[0] ||
+      w.args[0]->Type() != TypeTag::kColumnValue) {
     return false;
   }
-  *slot_out = LocalColumnOffset(
-      schema, window.args[0]->AsColumnValue().GetColumnName());
+  *slot_out =
+      LocalColumnOffset(schema, w.args[0]->AsColumnValue().GetColumnName());
   return slot_out->has_value();
 }
 
-PrefixFrameMode ClassifyPrefixFrame(
-    const WindowFunctionCallExpression& window) {
-  if (!window.has_frame && window.order_by.empty()) {
+PrefixFrameMode ClassifyPrefixFrame(const WExpr& w) {
+  if (!w.has_frame && w.order_by.empty()) {
     return PrefixFrameMode::kWholePartition;
   }
-  if (window.has_frame && window.frame_unit == WindowFrameUnit::kRows) {
-    return PrefixFrameMode::kRows;
-  }
-  return PrefixFrameMode::kPeer;
+  return (w.has_frame && w.frame_unit == WFU::kRows) ? PrefixFrameMode::kRows
+                                                     : PrefixFrameMode::kPeer;
 }
 
-PrefixOp ClassifyPrefixOp(const std::string& fn) {
+PrefixOp ClassifyPrefixOp(const string& fn) {
   if (fn == "COUNT") {
     return PrefixOp::kCount;
   }
@@ -3686,60 +2503,90 @@ PrefixOp ClassifyPrefixOp(const std::string& fn) {
   if (fn == "AVG") {
     return PrefixOp::kAvg;
   }
-  if (fn == "MIN") {
-    return PrefixOp::kMin;
-  }
-  return PrefixOp::kMax;
+  return fn == "MIN" ? PrefixOp::kMin : PrefixOp::kMax;
 }
 
-namespace {
+void UpdateDoubleExtreme(bool is_min, bool& has_best, bool& best_nan,
+                         double& best, double cur) {
+  const bool cur_nan = std::isnan(cur);
+  if (!has_best) {
+    has_best = true;
+    best = cur;
+    best_nan = cur_nan;
+  } else if (!best_nan && (cur_nan || (is_min ? (cur < best) : (cur > best)))) {
+    best = cur;
+    best_nan = cur_nan;
+  }
+}
+
+bool IsColumnOrLiteralWindowArg(const Expression& arg, const Schema* schema) {
+  if (!arg) {
+    return false;
+  }
+  if (arg->Type() == TypeTag::kConstantValue &&
+      dynamic_cast<const ParameterSlot*>(arg.get()) == nullptr) {
+    return true;
+  }
+  if (arg->Type() != TypeTag::kColumnValue) {
+    return false;
+  }
+  const auto& cname = arg->AsColumnValue().GetColumnName();
+  return cname.name != "*" && LocalColumnOffset(*schema, cname).has_value();
+}
+
+bool ParseSlidingRowsBounds(const WindowFunctionCallExpression& window,
+                            int64_t* start_off, int64_t* end_off) {
+  auto parse_side = [&](const WindowFrameBound& bound, int64_t* out) {
+    if (bound.type == WFBT::kUnboundedPreceding ||
+        bound.type == WFBT::kUnboundedFollowing ||
+        bound.type == WFBT::kCurrentRow) {
+      *out = 0;
+      return true;
+    }
+    Status err = Status::kSuccess;
+    *out = ParseRowsOffset(bound, &err, /*allow_unsigned=*/false);
+    return err == Status::kSuccess;
+  };
+  return parse_side(window.frame_start, start_off) &&
+         parse_side(window.frame_end, end_off);
+}
 
 template <typename AdvanceFn, typename ResultFn, typename EmitFn>
-StatusOr<bool> RunPrefixFrameLoop(std::span<const size_t> ordered,
-                                  const std::vector<size_t>& peer_end,
+StatusOr<bool> RunPrefixFrameLoop(span<const size_t> ordered,
+                                  const vector<size_t>& peer_end,
                                   PrefixFrameMode mode, AdvanceFn&& advance,
                                   ResultFn&& result, EmitFn&& emit) {
   const size_t m = ordered.size();
   Status error = Status::kSuccess;
   switch (mode) {
-    case PrefixFrameMode::kWholePartition: {
+    case PrefixFrameMode::kWholePartition:
       for (size_t k = 0; k < m; ++k) {
         if (!advance(ordered[k], k + 1, &error)) {
-          if (!error.ok()) {
-            return error;
-          }
-          return false;
+          return !error.ok() ? StatusOr<bool>(error) : StatusOr<bool>(false);
         }
       }
-      const Value total = result();
-      for (size_t k = 0; k < m; ++k) {
-        emit(ordered[k], Value(total));
-      }
-      return true;
-    }
-    case PrefixFrameMode::kRows: {
-      for (size_t k = 0; k < m; ++k) {
-        const size_t row_idx = ordered[k];
-        if (!advance(row_idx, k + 1, &error)) {
-          if (!error.ok()) {
-            return error;
-          }
-          return false;
+      {
+        const Value total = result();
+        for (size_t k = 0; k < m; ++k) {
+          emit(ordered[k], Value(total));
         }
-        emit(row_idx, result());
       }
       return true;
-    }
+    case PrefixFrameMode::kRows:
+      for (size_t k = 0; k < m; ++k) {
+        if (!advance(ordered[k], k + 1, &error)) {
+          return !error.ok() ? StatusOr<bool>(error) : StatusOr<bool>(false);
+        }
+        emit(ordered[k], result());
+      }
+      return true;
     case PrefixFrameMode::kPeer: {
       size_t consumed = 0;
       for (size_t k = 0; k < m;) {
         const size_t end = peer_end[k];
         while (consumed <= end) {
           if (!advance(ordered[consumed], consumed + 1, &error)) {
-            if (!error.ok()) {
-              return error;
-            }
-            return false;
+            return !error.ok() ? StatusOr<bool>(error) : StatusOr<bool>(false);
           }
           ++consumed;
         }
@@ -3754,156 +2601,133 @@ StatusOr<bool> RunPrefixFrameLoop(std::span<const size_t> ordered,
   return false;
 }
 
-template <PrefixOp kOp, bool kUniform, typename EmitFn>
-StatusOr<bool> ComputeDoublePrefix(const std::vector<Row>& rows, size_t slot,
-                                   std::span<const size_t> ordered,
-                                   const std::vector<size_t>& peer_end,
-                                   PrefixFrameMode mode, EmitFn&& emit) {
-  if constexpr (kOp == PrefixOp::kSum || kOp == PrefixOp::kAvg) {
-    double total = 0.0;
-    int64_t count = 0;
-    auto advance = [&](size_t row_idx, size_t /*next_k*/, Status* /*err*/) {
-      const Value& v = rows[row_idx][slot];
-      if (v.IsNull()) {
-        return true;
-      }
-      if constexpr (!kUniform) {
-        if (v.type != ValueType::kDouble || v.IsUnsigned()) {
-          return false;
-        }
-      }
-      total += v.value.double_value;
-      ++count;
-      return true;
-    };
-    auto result = [&]() {
-      if (count == 0) {
-        return Value();
-      }
-      if constexpr (kOp == PrefixOp::kAvg) {
-        return Value(total / static_cast<double>(count));
-      } else {
-        return Value(total);
-      }
-    };
-    return RunPrefixFrameLoop(ordered, peer_end, mode, advance, result, emit);
-  } else {
-    bool has_best = false;
-    bool best_nan = false;
-    double best = 0.0;
-    auto advance = [&](size_t row_idx, size_t /*next_k*/, Status* /*err*/) {
-      const Value& v = rows[row_idx][slot];
-      if (v.IsNull()) {
-        return true;
-      }
-      if constexpr (!kUniform) {
-        if (v.type != ValueType::kDouble) {
-          return false;
-        }
-      }
-      const double cur = v.value.double_value;
-      const bool cur_nan = std::isnan(cur);
-      if (!has_best) {
-        has_best = true;
-        best = cur;
-        best_nan = cur_nan;
-      } else if (!best_nan &&
-                 (cur_nan ||
-                  (kOp == PrefixOp::kMin ? (cur < best) : (cur > best)))) {
-        best = cur;
-        best_nan = cur_nan;
-      }
-      return true;
-    };
-    auto result = [&]() { return has_best ? Value(best) : Value(); };
-    return RunPrefixFrameLoop(ordered, peer_end, mode, advance, result, emit);
-  }
+bool IsCountStarWindow(const WindowFunctionCallExpression& window) {
+  return window.function == "COUNT" &&
+         (window.args.empty() ||
+          (window.args.size() == 1 && window.args[0] &&
+           window.args[0]->Type() == TypeTag::kColumnValue &&
+           window.args[0]->AsColumnValue().GetColumnName().name == "*"));
 }
 
-template <PrefixOp kOp, bool kUniform, typename EmitFn>
-StatusOr<bool> ComputeInt64Prefix(const std::string& fn,
-                                  const std::vector<Row>& rows, size_t slot,
-                                  std::span<const size_t> ordered,
-                                  const std::vector<size_t>& peer_end,
-                                  PrefixFrameMode mode, EmitFn&& emit) {
-  if constexpr (kOp == PrefixOp::kSum || kOp == PrefixOp::kAvg) {
-    int64_t total = 0;
-    double avg_total = 0.0;
-    int64_t count = 0;
-    const size_t m = ordered.size();
-    auto advance = [&](size_t row_idx, size_t next_k, Status* err) {
-      const Value& v = rows[row_idx][slot];
-      if (v.IsNull()) {
-        return true;
+template <typename ResetFn, typename AddFn, typename RemFn>
+bool SlideFrameRange(size_t lo, size_t hi, bool& valid, size_t& sl_lo,
+                     size_t& sl_hi, ResetFn&& reset_fn, AddFn&& add_fn,
+                     RemFn&& rem_fn) {
+  if (lo > hi) {
+    if (valid) {
+      reset_fn();
+      valid = false;
+    }
+    return true;
+  }
+  if (!valid || lo > sl_hi || hi < sl_lo) {
+    if (valid) {
+      reset_fn();
+    }
+    for (size_t p = lo; p <= hi; ++p) {
+      add_fn(p);
+    }
+    sl_lo = lo;
+    sl_hi = hi;
+    valid = true;
+    return true;
+  }
+  while (sl_lo < lo) {
+    if (!rem_fn(sl_lo++)) {
+      return false;
+    }
+  }
+  while (sl_hi > hi) {
+    if (!rem_fn(sl_hi--)) {
+      return false;
+    }
+  }
+  while (sl_lo > lo) {
+    add_fn(--sl_lo);
+  }
+  while (sl_hi < hi) {
+    add_fn(++sl_hi);
+  }
+  return true;
+}
+
+template <typename ValueT, PrefixOp kOp, bool kUniform, typename EmitFn>
+StatusOr<bool> ComputeTypedScalarPrefix(const string& fn,
+                                        const vector<Row>& rows, size_t slot,
+                                        span<const size_t> ordered,
+                                        const vector<size_t>& peer_end,
+                                        PrefixFrameMode mode, EmitFn&& emit) {
+  constexpr bool kIsDbl = std::is_same_v<ValueT, double>;
+  constexpr VT kExp = kIsDbl ? VT::kDouble : VT::kInt64;
+  constexpr bool kSumAvg = kOp == PrefixOp::kSum || kOp == PrefixOp::kAvg;
+  NeumaierSum dsum;
+  int64_t isum = 0, count = 0;
+  I128 avg_i128 = 0;
+  ValueT best{};
+  bool has_best = false, best_nan = false;
+  const size_t m = ordered.size();
+  auto adv = [&](size_t row_idx, size_t next_k, Status* err) {
+    const Value& v = rows[row_idx][slot];
+    if (v.IsNull()) {
+      return true;
+    }
+    if constexpr (!kUniform) {
+      if (v.type != kExp || ((kSumAvg || !kIsDbl) && v.IsUnsigned())) {
+        return false;
       }
-      if constexpr (!kUniform) {
-        if (v.type != ValueType::kInt64 || v.IsUnsigned()) {
-          return false;
-        }
-      }
-      if constexpr (kOp == PrefixOp::kAvg) {
-        avg_total += static_cast<double>(v.value.int_value);
-      } else if (__builtin_add_overflow(total, v.value.int_value, &total)) {
+    }
+    if constexpr (kSumAvg) {
+      if constexpr (kIsDbl) {
+        dsum.Add(v.value.double_value);
+      } else if constexpr (kOp == PrefixOp::kAvg) {
+        avg_i128 += static_cast<I128>(v.value.int_value);
+      } else if (__builtin_add_overflow(isum, v.value.int_value, &isum)) {
         if constexpr (!kUniform) {
-          for (size_t rem_k = next_k; rem_k < m; ++rem_k) {
-            const Value& rem = rows[ordered[rem_k]][slot];
-            if (!rem.IsNull() &&
-                (rem.type != ValueType::kInt64 || rem.IsUnsigned())) {
+          for (size_t rk = next_k; rk < m; ++rk) {
+            const Value& rem = rows[ordered[rk]][slot];
+            if (!rem.IsNull() && (rem.type != kExp || rem.IsUnsigned())) {
               return false;
             }
           }
         }
-        *err =
-            StatusError(StatusCode::kIsInfinity, "integer overflow in " + fn);
+        *err = InfError("integer overflow in " + fn);
         return false;
       }
       ++count;
-      return true;
-    };
-    auto result = [&]() {
-      if (count == 0) {
-        return Value();
-      }
-      if constexpr (kOp == PrefixOp::kAvg) {
-        return Value(avg_total / static_cast<double>(count));
-      } else {
-        return Value(total);
-      }
-    };
-    return RunPrefixFrameLoop(ordered, peer_end, mode, advance, result, emit);
-  } else {
-    bool has_best = false;
-    int64_t best = 0;
-    auto advance = [&](size_t row_idx, size_t /*next_k*/, Status* /*err*/) {
-      const Value& v = rows[row_idx][slot];
-      if (v.IsNull()) {
-        return true;
-      }
-      if constexpr (!kUniform) {
-        if (v.type != ValueType::kInt64 || v.IsUnsigned()) {
-          return false;
-        }
-      }
-      const int64_t cur = v.value.int_value;
-      if (!has_best) {
-        has_best = true;
-        best = cur;
-      } else if (kOp == PrefixOp::kMin ? (cur < best) : (cur > best)) {
-        best = cur;
-      }
-      return true;
-    };
-    auto result = [&]() { return has_best ? Value(best) : Value(); };
-    return RunPrefixFrameLoop(ordered, peer_end, mode, advance, result, emit);
-  }
+    } else if constexpr (kIsDbl) {
+      UpdateDoubleExtreme(kOp == PrefixOp::kMin, has_best, best_nan, best,
+                          v.value.double_value);
+    } else if (const int64_t cur = v.value.int_value;
+               !has_best ||
+               (kOp == PrefixOp::kMin ? (cur < best) : (cur > best))) {
+      has_best = true;
+      best = cur;
+    }
+    return true;
+  };
+  auto res = [&]() -> Value {
+    if constexpr (!kSumAvg) {
+      return has_best ? Value(best) : Value();
+    } else if (count == 0) {
+      return {};
+    } else if constexpr (kIsDbl) {
+      return Value(kOp == PrefixOp::kAvg
+                       ? dsum.Result() / static_cast<double>(count)
+                       : dsum.Result());
+    } else {
+      return kOp == PrefixOp::kAvg
+                 ? Value(FinalizeWindowInt128Avg(avg_i128, count))
+                 : Value(isum);
+    }
+  };
+  return RunPrefixFrameLoop(ordered, peer_end, mode, adv, res, emit);
 }
 
 template <typename EmitFn>
 StatusOr<bool> TryComputeColumnPrefixImpl(
-    const WindowFunctionCallExpression& window, const std::vector<Row>& rows,
-    size_t slot, std::span<const size_t> ordered,
-    const std::vector<size_t>& peer_end, const Schema& schema,
-    bool uniform_cell_types, EmitFn&& emit) {
+    const WExpr& window, const vector<Row>& rows, size_t slot,
+    span<const size_t> ordered, const vector<size_t>& peer_end,
+    const Schema& schema, bool uniform_cell_types, EmitFn&& emit) {
   const size_t m = ordered.size();
   if (m == 0) {
     return true;
@@ -3912,1298 +2736,328 @@ StatusOr<bool> TryComputeColumnPrefixImpl(
   const PrefixFrameMode mode = ClassifyPrefixFrame(window);
   if (op == PrefixOp::kCount) {
     int64_t count = 0;
-    auto advance = [&](size_t row_idx, size_t /*next_k*/, Status* /*err*/) {
-      count += !rows[row_idx][slot].IsNull();
-      return true;
-    };
-    auto result = [&]() { return Value(count); };
-    return RunPrefixFrameLoop(ordered, peer_end, mode, advance, result, emit);
+    return RunPrefixFrameLoop(
+        ordered, peer_end, mode,
+        [&](size_t r, size_t /*nk*/, Status* /*err*/) {
+          count += !rows[r][slot].IsNull();
+          return true;
+        },
+        [&]() { return Value(count); }, emit);
   }
-
   const Column& col = schema.GetColumn(slot);
-  const ValueType col_type = col.Type();
-  const bool col_unsigned = col.IsUnsigned();
-
-  const auto dispatch_double = [&]<bool kUniform>() -> StatusOr<bool> {
-    switch (op) {
-      case PrefixOp::kSum:
-        return ComputeDoublePrefix<PrefixOp::kSum, kUniform>(
-            rows, slot, ordered, peer_end, mode, emit);
-      case PrefixOp::kAvg:
-        return ComputeDoublePrefix<PrefixOp::kAvg, kUniform>(
-            rows, slot, ordered, peer_end, mode, emit);
-      case PrefixOp::kMin:
-        return ComputeDoublePrefix<PrefixOp::kMin, kUniform>(
-            rows, slot, ordered, peer_end, mode, emit);
-      case PrefixOp::kMax:
-        return ComputeDoublePrefix<PrefixOp::kMax, kUniform>(
-            rows, slot, ordered, peer_end, mode, emit);
-      default:
-        return false;
-    }
-  };
-  const auto dispatch_int64 = [&]<bool kUniform>() -> StatusOr<bool> {
-    switch (op) {
-      case PrefixOp::kSum:
-        return ComputeInt64Prefix<PrefixOp::kSum, kUniform>(
-            window.function, rows, slot, ordered, peer_end, mode, emit);
-      case PrefixOp::kAvg:
-        return ComputeInt64Prefix<PrefixOp::kAvg, kUniform>(
-            window.function, rows, slot, ordered, peer_end, mode, emit);
-      case PrefixOp::kMin:
-        return ComputeInt64Prefix<PrefixOp::kMin, kUniform>(
-            window.function, rows, slot, ordered, peer_end, mode, emit);
-      case PrefixOp::kMax:
-        return ComputeInt64Prefix<PrefixOp::kMax, kUniform>(
-            window.function, rows, slot, ordered, peer_end, mode, emit);
-      default:
-        return false;
-    }
-  };
-  if (col_type == ValueType::kDouble && !col_unsigned) {
-    return uniform_cell_types ? dispatch_double.template operator()<true>()
-                              : dispatch_double.template operator()<false>();
-  }
-  if (col_type == ValueType::kInt64 && !col_unsigned) {
-    return uniform_cell_types ? dispatch_int64.template operator()<true>()
-                              : dispatch_int64.template operator()<false>();
-  }
-
-  // Fallback for DATE/STRING MIN/MAX or schemas whose column type is untyped.
+  VT col_type = col.Type();
   const bool numeric = op == PrefixOp::kSum || op == PrefixOp::kAvg;
-  const bool is_min = op == PrefixOp::kMin;
-  const bool is_max = op == PrefixOp::kMax;
-  ValueType numeric_type = ValueType::kNull;
-  size_t consumed = 0;
-  int64_t count = 0;
-  int64_t int_total = 0;
-  double double_total = 0;
-  bool has_best_double = false;
-  bool best_double_nan = false;
-  double best_double = 0.0;
-  bool has_best_int = false;
-  int64_t best_int = 0;
-  Value best;
-  const auto is_supported_value = [&](const Value& value) {
-    return (value.type == ValueType::kInt64 ||
-            value.type == ValueType::kDouble ||
-            (!numeric && (value.type == ValueType::kDate ||
-                          value.type == ValueType::kVarChar))) &&
-           (!numeric || !value.IsUnsigned()) &&
-           (numeric_type == ValueType::kNull || numeric_type == value.type);
-  };
-  for (size_t k = 0; k < m; ++k) {
-    const size_t end = mode == PrefixFrameMode::kWholePartition ? m - 1
-                       : mode == PrefixFrameMode::kRows         ? k
-                                                                : peer_end[k];
-    while (consumed <= end) {
-      const auto& value = rows[ordered[consumed++]][slot];
-      if (value.IsNull()) {
-        continue;
-      }
-      if (!is_supported_value(value)) {
-        return false;
-      }
-      numeric_type = value.type;
-      ++count;
-      if (numeric) {
-        if (numeric_type == ValueType::kDouble) {
-          double_total += value.value.double_value;
-        } else if (op == PrefixOp::kAvg) {
-          double_total += static_cast<double>(value.value.int_value);
-        } else if (__builtin_add_overflow(int_total, value.value.int_value,
-                                          &int_total)) {
-          while (consumed < m) {
-            const auto& rem = rows[ordered[consumed++]][slot];
-            if (!rem.IsNull() && !is_supported_value(rem)) {
-              return false;
-            }
-          }
-          return StatusError(StatusCode::kIsInfinity,
-                             "integer overflow in " + window.function);
+  if (numeric && col_type == VT::kNull) {
+    for (size_t k = 0; k < m; ++k) {
+      if (const Value& v = rows[ordered[k]][slot]; !v.IsNull()) {
+        if (v.IsUnsigned() || (v.type != VT::kInt64 && v.type != VT::kDouble)) {
+          return false;
         }
-      } else if (is_min || is_max) {
-        if (numeric_type == ValueType::kDouble) {
-          const double cur = value.value.double_value;
-          const bool cur_nan = std::isnan(cur);
-          if (!has_best_double) {
-            has_best_double = true;
-            best_double = cur;
-            best_double_nan = cur_nan;
-          } else if (!best_double_nan &&
-                     (cur_nan ||
-                      (is_min ? (cur < best_double) : (cur > best_double)))) {
-            best_double = cur;
-            best_double_nan = cur_nan;
-          }
-        } else if (numeric_type == ValueType::kInt64 && !value.IsUnsigned() &&
-                   best.IsNull()) {
-          if (!has_best_int) {
-            has_best_int = true;
-            best_int = value.value.int_value;
-          } else if (is_min ? (value.value.int_value < best_int)
-                            : (value.value.int_value > best_int)) {
-            best_int = value.value.int_value;
-          }
-        } else {
-          if (has_best_int) {
-            best = Value(best_int);
-            has_best_int = false;
-          }
-          if (best.IsNull()) {
-            best = value;
-          } else if ((numeric_type == ValueType::kInt64 ||
-                      numeric_type == ValueType::kDate) &&
-                     !value.IsUnsigned() && !best.IsUnsigned()) {
-            if (is_min ? (value.value.int_value < best.value.int_value)
-                       : (value.value.int_value > best.value.int_value)) {
-              best = value;
-            }
-          } else {
-            const bool value_nan = value.type == ValueType::kDouble &&
-                                   std::isnan(value.value.double_value);
-            const bool best_nan = best.type == ValueType::kDouble &&
-                                  std::isnan(best.value.double_value);
-            if (!best_nan &&
-                (value_nan || (is_min ? ValueLess(value, best, true)
-                                      : ValueLess(best, value, true)))) {
-              best = value;
-            }
-          }
-        }
+        col_type = v.type;
+        break;
       }
     }
-    if (is_min || is_max) {
-      if (has_best_double) {
-        emit(ordered[k], Value(best_double));
-      } else if (has_best_int) {
-        emit(ordered[k], Value(best_int));
-      } else {
-        emit(ordered[k], Value(best));
+    if (col_type == VT::kNull) {
+      for (size_t k = 0; k < m; ++k) {
+        emit(ordered[k], Value());
       }
-    } else if (count != 0) {
-      if (op == PrefixOp::kAvg) {
-        emit(ordered[k], Value(double_total / static_cast<double>(count)));
-      } else {
-        emit(ordered[k], numeric_type == ValueType::kDouble
-                             ? Value(double_total)
-                             : Value(int_total));
-      }
-    } else {
-      emit(ordered[k], Value());
+      return true;
     }
   }
-  return true;
+  auto dispatch = [&]<typename ValueT>(bool uni) -> StatusOr<bool> {
+    auto call = [&]<PrefixOp kOp>() {
+      return uni ? ComputeTypedScalarPrefix<ValueT, kOp, true>(
+                       window.function, rows, slot, ordered, peer_end, mode,
+                       emit)
+                 : ComputeTypedScalarPrefix<ValueT, kOp, false>(
+                       window.function, rows, slot, ordered, peer_end, mode,
+                       emit);
+    };
+    switch (op) {
+      case PrefixOp::kSum:
+        return call.template operator()<PrefixOp::kSum>();
+      case PrefixOp::kAvg:
+        return call.template operator()<PrefixOp::kAvg>();
+      case PrefixOp::kMin:
+        return call.template operator()<PrefixOp::kMin>();
+      case PrefixOp::kMax:
+        return call.template operator()<PrefixOp::kMax>();
+      default:
+        return false;
+    }
+  };
+  if (!col.IsUnsigned() &&
+      (col_type == VT::kDouble || col_type == VT::kInt64)) {
+    const bool uni = uniform_cell_types && col.Type() != VT::kNull;
+    return col_type == VT::kDouble ? dispatch.template operator()<double>(uni)
+                                   : dispatch.template operator()<int64_t>(uni);
+  }
+  if (numeric) {
+    return false;
+  }
+  const bool is_min = op == PrefixOp::kMin;
+  VT seen_type = VT::kNull;
+  bool has_best_dbl = false, best_dbl_nan = false;
+  double best_dbl = 0.0;
+  Value best;
+  auto advance = [&](size_t r, size_t /*nk*/, Status* /*err*/) {
+    const Value& v = rows[r][slot];
+    if (v.IsNull()) {
+      return true;
+    }
+    if ((v.type != VT::kInt64 && v.type != VT::kDouble && v.type != VT::kDate &&
+         v.type != VT::kVarChar) ||
+        (seen_type != VT::kNull && seen_type != v.type)) {
+      return false;
+    }
+    seen_type = v.type;
+    if (seen_type == VT::kDouble) {
+      UpdateDoubleExtreme(is_min, has_best_dbl, best_dbl_nan, best_dbl,
+                          v.value.double_value);
+    } else if (best.IsNull() ||
+               (((seen_type == VT::kInt64 || seen_type == VT::kDate) &&
+                 !v.IsUnsigned() && !best.IsUnsigned())
+                    ? (is_min ? (v.value.int_value < best.value.int_value)
+                              : (v.value.int_value > best.value.int_value))
+                    : (is_min ? ValueLess(v, best, true)
+                              : ValueLess(best, v, true)))) {
+      best = v;
+    }
+    return true;
+  };
+  return RunPrefixFrameLoop(
+      ordered, peer_end, mode, advance,
+      [&]() { return has_best_dbl ? Value(best_dbl) : Value(best); }, emit);
 }
 
 StatusOr<bool> TryComputeColumnPrefix(
-    const WindowFunctionCallExpression& window, const std::vector<Row>& rows,
-    std::optional<size_t> prefix_slot, std::span<const size_t> ordered,
-    const std::vector<size_t>& peer_end, const Schema& schema,
-    bool uniform_cell_types, std::vector<Value>* out) {
-  std::optional<size_t> checked_slot;
+    const WExpr& window, const vector<Row>& rows, optional<size_t> prefix_slot,
+    span<const size_t> ordered, const vector<size_t>& peer_end,
+    const Schema& schema, bool uniform_cell_types, vector<Value>* out) {
+  optional<size_t> checked_slot;
   if (!prefix_slot || !IsPrefixWindowEligible(window, schema, &checked_slot)) {
     return false;
   }
   return TryComputeColumnPrefixImpl(
       window, rows, *prefix_slot, ordered, peer_end, schema, uniform_cell_types,
-      [out](size_t row_idx, Value&& val) { (*out)[row_idx] = std::move(val); });
+      [out](size_t r, Value&& val) { (*out)[r] = std::move(val); });
 }
 
-}  // namespace
-
-StatusOr<bool> TryComputeColumnPrefixWithSummary(
-    const WindowFunctionCallExpression& window, const std::vector<Row>& rows,
-    size_t slot, std::span<const size_t> ordered,
-    const std::vector<size_t>& peer_end, const Schema& schema,
-    bool uniform_cell_types, std::vector<Value>& computed,
-    WindowColTypeSummary& summary) {
-  return TryComputeColumnPrefixImpl(window, rows, slot, ordered, peer_end,
-                                    schema, uniform_cell_types,
-                                    [&](size_t row_idx, Value&& val) {
-                                      summary.Observe(val);
-                                      computed[row_idx] = std::move(val);
-                                    });
-}
-
-// NOLINTNEXTLINE(misc-use-anonymous-namespace)
-static StatusOr<bool> TryComputeSlidingDistinctRows(
-    const WindowFunctionCallExpression& window, const std::vector<Row>& rows,
-    std::span<const size_t> ordered, const std::vector<size_t>& peer_end,
-    const WindowRuntime& runtime, std::vector<Value>* out) {
-  const char* disable_env =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_WINDOW_DISTINCT_INVERSE");
-  if (disable_env != nullptr && disable_env[0] == '1') {
-    return false;
-  }
-  const bool is_exclude_ties = window.exclusion == WindowFrameExclusion::kTies;
-  if (!window.distinct || window.args.size() != 1 || window.where_filter ||
-      !window.inner_order_by.empty() || window.inner_limit.has_value() ||
-      !window.has_frame || window.frame_unit != WindowFrameUnit::kRows ||
-      (window.exclusion != WindowFrameExclusion::kNone &&
-       window.exclusion != WindowFrameExclusion::kCurrentRow &&
-       !is_exclude_ties)) {
-    return false;
-  }
-  if (window.function != "COUNT" && window.function != "SUM") {
-    return false;
-  }
-  if (is_exclude_ties && window.function != "COUNT") {
-    return false;
-  }
-  const Expression& arg = window.args[0];
-  if (!arg) {
-    return false;
-  }
-  const bool arg_is_col = arg->Type() == TypeTag::kColumnValue;
-  const bool arg_is_const =
-      arg->Type() == TypeTag::kConstantValue &&
-      dynamic_cast<const ParameterSlot*>(arg.get()) == nullptr;
-  if (!arg_is_col && !arg_is_const) {
-    return false;
-  }
-  if (arg_is_col) {
-    const auto& cname = arg->AsColumnValue().GetColumnName();
-    if (cname.name == "*" ||
-        !LocalColumnOffset(*runtime.schema, cname).has_value()) {
+template <typename CheckFn>
+StatusOr<bool> EvalSingleWindowArg(const WindowFunctionCallExpression& window,
+                                   const vector<Row>& rows,
+                                   span<const size_t> ordered,
+                                   const WindowRuntime& runtime,
+                                   vector<Value>* out_vals, CheckFn&& check) {
+  out_vals->reserve(ordered.size());
+  for (size_t row_idx : ordered) {
+    ASSIGN_OR_RETURN(Value, v, (runtime.EvalAt(window.args[0], rows, row_idx)));
+    if (!check(v)) {
       return false;
     }
+    out_vals->push_back(std::move(v));
   }
+  return true;
+}
 
-  auto parse_const_offset = [](const WindowFrameBound& bound,
-                               bool* ok) -> int64_t {
-    if (bound.type == WindowFrameBoundType::kUnboundedPreceding ||
-        bound.type == WindowFrameBoundType::kUnboundedFollowing ||
-        bound.type == WindowFrameBoundType::kCurrentRow) {
-      return 0;
-    }
-    if (!bound.offset || bound.offset->Type() != TypeTag::kConstantValue) {
-      *ok = false;
-      return 0;
-    }
-    const Value& val = bound.offset->AsConstantValue().GetValue();
-    if (val.IsNull() || val.type != ValueType::kInt64 || val.IsUnsigned() ||
-        val.value.int_value < 0) {
-      *ok = false;
-      return 0;
-    }
-    return val.value.int_value;
-  };
-  bool bounds_ok = true;
-  const int64_t start_off = parse_const_offset(window.frame_start, &bounds_ok);
-  const int64_t end_off = parse_const_offset(window.frame_end, &bounds_ok);
-  if (!bounds_ok) {
+StatusOr<bool> TryComputeSlidingRetractableRows(const WExpr& window,
+                                                const vector<Row>& rows,
+                                                span<const size_t> ordered,
+                                                const WindowRuntime& runtime,
+                                                vector<Value>* out) {
+  if (!IsPlainPrefixOp(window.function) || !IsPlainWindowMeta(window) ||
+      !window.has_frame || window.frame_unit != WFU::kRows) {
     return false;
   }
-
+  const PrefixOp op = ClassifyPrefixOp(window.function);
+  const bool is_cnt = op == PrefixOp::kCount, is_sum = op == PrefixOp::kSum,
+             is_avg = op == PrefixOp::kAvg,
+             is_ext = op == PrefixOp::kMin || op == PrefixOp::kMax;
+  const bool is_cnt_star = IsCountStarWindow(window);
+  if (!is_cnt_star &&
+      (window.args.size() != 1 ||
+       !IsColumnOrLiteralWindowArg(window.args[0], runtime.schema))) {
+    return false;
+  }
+  int64_t soff = 0, eoff = 0;
+  if (!ParseSlidingRowsBounds(window, &soff, &eoff)) {
+    return false;
+  }
   const size_t m = ordered.size();
   if (m == 0) {
     return true;
   }
-
-  // Lean proof:
-  //   lean/TinylambOpt/Research/WindowDistinctInverse.lean
-  //     (window_distinct_inverse_sound, update_count_bound)
-  //   lean/TinylambOpt/ResearchProofs/EngineDecisions/Goal_Exec_DistinctExcludeTies.lean
-  //     (DistinctExcludeTies.Goal)
-  std::vector<size_t> peer_lo;
-  std::vector<size_t> peer_hi;
-  if (is_exclude_ties) {
-    if (!window.order_by.empty() && peer_end.size() != m) {
-      return false;
+  if (is_cnt_star) {
+    for (size_t k = 0; k < m; ++k) {
+      const auto [lo, hi] = ComputePhysicalRowsBounds(
+          k, m, window.frame_start.type, soff, window.frame_end.type, eoff);
+      (*out)[ordered[k]] =
+          Value((lo > hi) ? int64_t{0} : static_cast<int64_t>(hi - lo + 1));
     }
-    peer_lo.resize(m);
-    peer_hi.resize(m);
-    if (window.order_by.empty()) {
-      std::fill(peer_lo.begin(), peer_lo.end(), size_t{0});
-      std::fill(peer_hi.begin(), peer_hi.end(), m - 1);
-    } else {
-      for (size_t i = 0; i < m;) {
-        const size_t e = peer_end[i];
-        if (e < i || e >= m) {
-          return false;
-        }
-        for (size_t j = i; j <= e; ++j) {
-          peer_lo[j] = i;
-          peer_hi[j] = e;
-        }
-        i = e + 1;
-      }
-    }
+    return true;
   }
-  const bool is_sum = window.function == "SUM";
-  // COUNT(DISTINCT) accepts general Value types, so normalize peer equality
-  // with CanonicalDistinctValue. SUM(DISTINCT) takes the arithmetic path only
-  // for signed INT64 values (checked below); their raw values are already the
-  // canonical keys used by the set and by the exact sum accumulator.
-  std::vector<Value> vals;
-  vals.reserve(m);
-  for (size_t k = 0; k < m; ++k) {
-    ASSIGN_OR_RETURN(Value, v, (runtime.EvalAt(arg, rows, ordered[k])));
-    if (is_sum && !v.IsNull() &&
-        (v.type != ValueType::kInt64 || v.IsUnsigned())) {
-      return false;
-    }
-    vals.push_back(is_sum ? v : CanonicalDistinctValue(v));
+  vector<Value> vals;
+  VT etype = VT::kNull;
+  int64_t max_abs = 0;
+  ASSIGN_OR_RETURN(
+      bool, ok_vals,
+      (EvalSingleWindowArg(
+          window, rows, ordered, runtime, &vals, [&](const Value& v) {
+            if (v.IsNull()) {
+              return true;
+            }
+            if (is_sum || is_avg) {
+              if (v.type != VT::kInt64 || v.IsUnsigned() ||
+                  v.value.int_value == std::numeric_limits<int64_t>::min()) {
+                return false;
+              }
+              max_abs = std::max(max_abs, std::abs(v.value.int_value));
+            } else if (is_ext && (v.IsUnsigned() || (v.type != VT::kInt64 &&
+                                                     v.type != VT::kDate))) {
+              return false;
+            }
+            if (etype == VT::kNull) {
+              etype = v.type;
+            } else if (etype != v.type && !is_cnt) {
+              return false;
+            }
+            return true;
+          })));
+  if (!ok_vals ||
+      (is_sum && etype == VT::kInt64 &&
+       static_cast<I128>(max_abs) * static_cast<I128>(m) >
+           static_cast<I128>(std::numeric_limits<int64_t>::max()))) {
+    return false;
   }
 
-  auto compute_bounds = [&](size_t pos) -> std::pair<size_t, size_t> {
-    std::optional<size_t> lo;
-    switch (window.frame_start.type) {
-      case WindowFrameBoundType::kUnboundedPreceding:
-        lo = size_t{0};
-        break;
-      case WindowFrameBoundType::kCurrentRow:
-        lo = pos;
-        break;
-      case WindowFrameBoundType::kOffsetPreceding: {
-        const auto off = static_cast<uint64_t>(start_off);
-        lo = (off <= pos) ? (pos - static_cast<size_t>(off)) : size_t{0};
-        break;
-      }
-      case WindowFrameBoundType::kOffsetFollowing: {
-        const auto off = static_cast<uint64_t>(start_off);
-        if (off <= m - 1 - pos) {
-          lo = pos + static_cast<size_t>(off);
-        }
-        break;
-      }
-      case WindowFrameBoundType::kUnboundedFollowing:
-        lo = m - 1;
-        break;
-    }
-    std::optional<size_t> hi;
-    switch (window.frame_end.type) {
-      case WindowFrameBoundType::kUnboundedFollowing:
-        hi = m - 1;
-        break;
-      case WindowFrameBoundType::kCurrentRow:
-        hi = pos;
-        break;
-      case WindowFrameBoundType::kOffsetFollowing: {
-        const auto off = static_cast<uint64_t>(end_off);
-        hi = (off <= m - 1 - pos) ? (pos + static_cast<size_t>(off)) : (m - 1);
-        break;
-      }
-      case WindowFrameBoundType::kOffsetPreceding: {
-        const auto off = static_cast<uint64_t>(end_off);
-        if (off <= pos) {
-          hi = pos - static_cast<size_t>(off);
-        }
-        break;
-      }
-      case WindowFrameBoundType::kUnboundedPreceding:
-        hi = size_t{0};
-        break;
-    }
-    if (!lo.has_value() || !hi.has_value() || *lo > *hi) {
-      return {1, 0};
-    }
-    return {*lo, *hi};
-  };
-
-  std::unordered_map<Value, size_t, DistinctValueHash, DistinctValueEqual> mult;
-  mult.reserve(std::min<size_t>(m, 256));
-  size_t distinct_non_null = 0;
-  platform::Int128 distinct_sum = 0;
-  platform::Int128 abs_distinct_sum = 0;
-  constexpr platform::Int128 kMaxInt64 = std::numeric_limits<int64_t>::max();
-  constexpr platform::Int128 kMinInt64 = std::numeric_limits<int64_t>::min();
-
-  auto add_pos = [&](size_t pos) {
-    const Value& v = vals[pos];
-    if (v.IsNull()) {
-      return;
-    }
-    auto [it, inserted] = mult.emplace(v, 0);
-    if (inserted || it->second == 0) {
-      it->second = 1;
-      ++distinct_non_null;
-      if (is_sum) {
-        const auto x = static_cast<platform::Int128>(v.value.int_value);
-        distinct_sum += x;
-        abs_distinct_sum += (x < 0 ? -x : x);
-      }
-    } else {
-      ++(it->second);
+  bool cur_ok = false, ext_ok = false, need_rescan = false;
+  size_t clo = 1, chi = 0;
+  int64_t nn = 0, ext = 0;
+  I128 sum = 0;
+  auto upd_ext = [&](int64_t iv) {
+    if (!ext_ok || (op == PrefixOp::kMin ? (iv < ext) : (iv > ext))) {
+      ext = iv;
+      ext_ok = true;
     }
   };
-  auto rem_pos = [&](size_t pos) -> bool {
-    const Value& v = vals[pos];
+  auto step = [&](size_t idx, int d) {
+    const Value& v = vals[idx];
     if (v.IsNull()) {
       return true;
     }
-    auto it = mult.find(v);
-    if (it == mult.end()) {
-      // The slide/rebuild logic keeps mult == the frame multiset, so this is
-      // unreachable; bail to the generic path rather than dereference end().
-      return false;
-    }
-    if (--(it->second) == 0) {
-      if (is_sum) {
-        const auto x = static_cast<platform::Int128>(v.value.int_value);
-        distinct_sum -= x;
-        abs_distinct_sum -= (x < 0 ? -x : x);
-      }
-      mult.erase(it);
-      --distinct_non_null;
-    }
-    return true;
-  };
-
-  bool cur_valid = false;
-  size_t cur_lo = 1;
-  size_t cur_hi = 0;
-  // Peer-group frequency map for COUNT(DISTINCT) EXCLUDE TIES
-  // (EngineDecisions.Executor.DistinctExcludeTies).
-  std::unordered_map<Value, size_t, DistinctValueHash, DistinctValueEqual>
-      peer_mult;
-  size_t active_peer_lo = m;
-  bool peer_valid = false;
-  size_t peer_cur_lo = 1;
-  size_t peer_cur_hi = 0;
-  auto add_peer_pos = [&](size_t pos) {
-    const Value& v = vals[pos];
-    if (!v.IsNull()) {
-      ++peer_mult[v];
-    }
-  };
-  auto rem_peer_pos = [&](size_t pos) {
-    const Value& v = vals[pos];
-    if (v.IsNull()) {
-      return;
-    }
-    auto it = peer_mult.find(v);
-    if (it != peer_mult.end()) {
-      if (it->second > 1) {
-        --(it->second);
-      } else {
-        peer_mult.erase(it);
-      }
-    }
-  };
-  for (size_t k = 0; k < m; ++k) {
-    const auto [lo, hi] = compute_bounds(k);
-    if (lo > hi) {
-      if (cur_valid) {
-        mult.clear();
-        distinct_non_null = 0;
-        distinct_sum = 0;
-        abs_distinct_sum = 0;
-        cur_valid = false;
-      }
-    } else if (!cur_valid || lo > cur_hi || lo < cur_lo || hi < cur_hi) {
-      if (cur_valid) {
-        mult.clear();
-        distinct_non_null = 0;
-        distinct_sum = 0;
-        abs_distinct_sum = 0;
-      }
-      for (size_t p = lo; p <= hi; ++p) {
-        add_pos(p);
-      }
-      cur_lo = lo;
-      cur_hi = hi;
-      cur_valid = true;
-    } else {
-      while (cur_lo < lo) {
-        if (!rem_pos(cur_lo++)) {
-          return false;
-        }
-      }
-      while (cur_hi < hi) {
-        add_pos(++cur_hi);
-      }
-    }
-
-    if (is_exclude_ties) {
-      if (!cur_valid) {
-        (*out)[ordered[k]] = Value(int64_t{0});
-        continue;
-      }
-      const size_t p_lo = peer_lo[k];
-      const size_t p_hi = peer_hi[k];
-      if (p_lo != active_peer_lo) {
-        peer_mult.clear();
-        peer_valid = false;
-        active_peer_lo = p_lo;
-      }
-      const size_t ilo = std::max(lo, p_lo);
-      const size_t ihi = std::min(hi, p_hi);
-      if (ilo > ihi) {
-        if (peer_valid) {
-          peer_mult.clear();
-          peer_valid = false;
-        }
-        (*out)[ordered[k]] = Value(static_cast<int64_t>(distinct_non_null));
-        continue;
-      }
-      if (!peer_valid || ilo > peer_cur_hi || ilo < peer_cur_lo ||
-          ihi < peer_cur_hi) {
-        peer_mult.clear();
-        for (size_t p = ilo; p <= ihi; ++p) {
-          add_peer_pos(p);
-        }
-        peer_cur_lo = ilo;
-        peer_cur_hi = ihi;
-        peer_valid = true;
-      } else {
-        while (peer_cur_lo < ilo) {
-          rem_peer_pos(peer_cur_lo++);
-        }
-        while (peer_cur_hi < ihi) {
-          add_peer_pos(++peer_cur_hi);
-        }
-      }
-      size_t exclusive_cnt = 0;
-      for (const auto& [pv, pcnt] : peer_mult) {
-        const auto mit = mult.find(pv);
-        if (mit != mult.end() && mit->second == pcnt) {
-          ++exclusive_cnt;
-        }
-      }
-      bool keep_current = false;
-      if (lo <= k && k <= hi && !vals[k].IsNull()) {
-        const auto pit = peer_mult.find(vals[k]);
-        const auto mit = mult.find(vals[k]);
-        if (pit != peer_mult.end() && mit != mult.end() &&
-            pit->second == mit->second) {
-          keep_current = true;
-        }
-      }
-      const size_t ans =
-          distinct_non_null - exclusive_cnt + (keep_current ? 1U : 0U);
-      (*out)[ordered[k]] = Value(static_cast<int64_t>(ans));
-      continue;
-    }
-
-    // EXCLUDE CURRENT ROW removes the current row only when it belongs to
-    // this frame. If an offset frame excludes k, there is nothing to remove
-    // or restore in the frame multiset.
-    const bool exclude_k =
-        (window.exclusion == WindowFrameExclusion::kCurrentRow) && cur_valid &&
-        lo <= k && k <= hi;
-    if (exclude_k) {
-      if (!rem_pos(k)) {
-        return false;
-      }
-    }
-
-    if (!is_sum) {
-      (*out)[ordered[k]] = Value(static_cast<int64_t>(distinct_non_null));
-    } else if (distinct_non_null == 0) {
-      (*out)[ordered[k]] = Value();
-    } else if (abs_distinct_sum > kMaxInt64 || distinct_sum < kMinInt64 ||
-               distinct_sum > kMaxInt64) {
-      return false;
-    } else {
-      (*out)[ordered[k]] = Value(static_cast<int64_t>(distinct_sum));
-    }
-
-    if (exclude_k) {
-      add_pos(k);
-    }
-  }
-  return true;
-}
-
-// Lean proof: lean/TinylambOpt/ResearchProofs/NthNonNullFrame.lean (sound)
-// NOLINTNEXTLINE(misc-use-anonymous-namespace)
-static StatusOr<bool> TryComputeNthNonNullFrame(
-    const WindowFunctionCallExpression& window, const std::vector<Row>& rows,
-    std::span<const size_t> ordered, const WindowOrderValues& order_values,
-    const std::vector<size_t>& peer_end, const std::vector<size_t>& group_ends,
-    const WindowRuntime& runtime, std::vector<Value>* out) {
-  const char* disable_env =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_NTH_NON_NULL_FRAME");
-  if (disable_env != nullptr && disable_env[0] != '\0' &&
-      disable_env[0] != '0') {
-    return false;
-  }
-  if (!window.ignore_nulls || window.where_filter ||
-      (window.exclusion != WindowFrameExclusion::kNone &&
-       window.exclusion != WindowFrameExclusion::kCurrentRow) ||
-      window.args.empty()) {
-    return false;
-  }
-  if (window.function != "FIRST_VALUE" && window.function != "LAST_VALUE" &&
-      window.function != "NTH_VALUE") {
-    return false;
-  }
-  if (window.function == "NTH_VALUE" && window.args.size() < 2) {
-    return false;
-  }
-  const Expression& arg = window.args[0];
-  if (!arg) {
-    return false;
-  }
-  const bool arg_is_col = arg->Type() == TypeTag::kColumnValue;
-  const bool arg_is_const =
-      arg->Type() == TypeTag::kConstantValue &&
-      dynamic_cast<const ParameterSlot*>(arg.get()) == nullptr;
-  if (!arg_is_col && !arg_is_const) {
-    return false;
-  }
-  if (arg_is_col) {
-    const auto& cname = arg->AsColumnValue().GetColumnName();
-    if (cname.name == "*" ||
-        !LocalColumnOffset(*runtime.schema, cname).has_value()) {
-      return false;
-    }
-  }
-  const size_t m = ordered.size();
-  if (m == 0) {
-    return true;
-  }
-
-  std::vector<size_t> ranks(m + 1, 0);
-  std::vector<Value> non_null_values;
-  non_null_values.reserve(m);
-  for (size_t i = 0; i < m; ++i) {
-    ASSIGN_OR_RETURN(Value, v, (runtime.EvalAt(arg, rows, ordered[i])));
-    if (!v.IsNull()) {
-      non_null_values.push_back(std::move(v));
-    }
-    ranks[i + 1] = non_null_values.size();
-  }
-
-  for (size_t k = 0; k < m; ++k) {
-    ASSIGN_OR_RETURN(
-        FrameBounds, frame_bounds,
-        (WindowRuntime::ResolveFrame(window, rows, ordered, order_values, k,
-                                     peer_end, group_ends)));
-    const size_t lo = frame_bounds.first;
-    const size_t hi = frame_bounds.second;
-    if (hi < lo || lo >= m) {
-      continue;
-    }
-    const size_t hi_excl = std::min(hi + 1, m);
-    const size_t a = ranks[lo];
-    const size_t b = ranks[hi_excl];
-    const size_t cut = ranks[k];
-    const bool remove =
-        (window.exclusion == WindowFrameExclusion::kCurrentRow) && lo <= k &&
-        k < hi_excl && cut < ranks[k + 1];
-    const size_t avail = (b - a) - (remove ? size_t{1} : size_t{0});
-    uint64_t nth_u64 = 1;
-    if (window.function == "LAST_VALUE") {
-      if (avail == 0) {
-        continue;
-      }
-      nth_u64 = avail;
-    } else if (window.function == "NTH_VALUE") {
-      ASSIGN_OR_RETURN(Value, nth_value,
-                       (runtime.EvalAt(window.args[1], rows, ordered[k])));
-      if (nth_value.IsNull()) {
-        return StatusError(
-            StatusCode::kInvalidArgument,
-            "The N value for the NthValue function must not be NULL");
-      }
-      if (nth_value.type != ValueType::kInt64) {
-        return StatusError(
-            StatusCode::kInvalidArgument,
-            "The N value for the NthValue function must be an integer");
-      }
-      const int64_t nth = nth_value.value.int_value;
-      if (nth <= 0) {
-        return StatusError(
-            StatusCode::kInvalidArgument,
-            "The N value for the NthValue function must be positive");
-      }
-      nth_u64 = static_cast<uint64_t>(nth);
-    }
-    if (nth_u64 > avail) {
-      continue;
-    }
-    const size_t pos = a + static_cast<size_t>(nth_u64 - 1);
-    const size_t target = (remove && cut <= pos) ? (pos + 1) : pos;
-    if (target < b) {
-      (*out)[ordered[k]] = non_null_values[target];
-    }
-  }
-  return true;
-}
-
-// Lean proof:
-//   lean/TinylambOpt/ResearchProofs/LayerContracts/FrameRetractions_All.lean
-//     (Sum.FastRetraction, Sum.PhysicalCount, Minimum.FastRetraction,
-//      Minimum.FallbackNecessary, Maximum.FastRetraction,
-//      Maximum.FallbackNecessary, Sum.TwoEvictions)
-// O(m) sliding-frame evaluation for non-DISTINCT COUNT/SUM/AVG/MIN/MAX over
-// `ROWS BETWEEN ... AND ...` frames. Retracts outgoing rows in O(1) for
-// COUNT/SUM/AVG and skips rescans for MIN/MAX whenever the expired value is
-// strictly non-extremal.
-// NOLINTNEXTLINE(misc-use-anonymous-namespace)
-static StatusOr<bool> TryComputeSlidingRetractableRows(
-    const WindowFunctionCallExpression& window, const std::vector<Row>& rows,
-    std::span<const size_t> ordered, const WindowRuntime& runtime,
-    std::vector<Value>* out) {
-  if (window.distinct || window.where_filter ||
-      !window.inner_order_by.empty() || window.inner_limit.has_value() ||
-      !window.has_frame || window.frame_unit != WindowFrameUnit::kRows ||
-      window.exclusion != WindowFrameExclusion::kNone) {
-    return false;
-  }
-  const bool is_count = (window.function == "COUNT");
-  const bool is_sum = (window.function == "SUM");
-  const bool is_avg = (window.function == "AVG");
-  const bool is_min = (window.function == "MIN");
-  const bool is_max = (window.function == "MAX");
-  if (!is_count && !is_sum && !is_avg && !is_min && !is_max) {
-    return false;
-  }
-  const bool is_count_star =
-      is_count &&
-      (window.args.empty() ||
-       (window.args.size() == 1 && window.args[0] &&
-        window.args[0]->Type() == TypeTag::kColumnValue &&
-        window.args[0]->AsColumnValue().GetColumnName().name == "*"));
-  if (!is_count_star) {
-    if (window.args.size() != 1 || !window.args[0]) {
-      return false;
-    }
-    const Expression& arg = window.args[0];
-    const bool arg_is_col = arg->Type() == TypeTag::kColumnValue;
-    const bool arg_is_const =
-        arg->Type() == TypeTag::kConstantValue &&
-        dynamic_cast<const ParameterSlot*>(arg.get()) == nullptr;
-    if (!arg_is_col && !arg_is_const) {
-      return false;
-    }
-    if (arg_is_col && !LocalColumnOffset(*runtime.schema,
-                                         arg->AsColumnValue().GetColumnName())
-                           .has_value()) {
-      return false;
-    }
-  }
-
-  auto parse_const_offset = [](const WindowFrameBound& bound,
-                               bool* ok) -> int64_t {
-    if (bound.type == WindowFrameBoundType::kUnboundedPreceding ||
-        bound.type == WindowFrameBoundType::kUnboundedFollowing ||
-        bound.type == WindowFrameBoundType::kCurrentRow) {
-      return 0;
-    }
-    if (!bound.offset || bound.offset->Type() != TypeTag::kConstantValue) {
-      *ok = false;
-      return 0;
-    }
-    const Value& val = bound.offset->AsConstantValue().GetValue();
-    if (val.IsNull() || val.type != ValueType::kInt64 || val.IsUnsigned() ||
-        val.value.int_value < 0) {
-      *ok = false;
-      return 0;
-    }
-    return val.value.int_value;
-  };
-  bool bounds_ok = true;
-  const int64_t start_off = parse_const_offset(window.frame_start, &bounds_ok);
-  const int64_t end_off = parse_const_offset(window.frame_end, &bounds_ok);
-  if (!bounds_ok) {
-    return false;
-  }
-
-  const size_t m = ordered.size();
-  if (m == 0) {
-    return true;
-  }
-
-  auto compute_bounds = [&](size_t pos) -> std::pair<size_t, size_t> {
-    std::optional<size_t> lo;
-    switch (window.frame_start.type) {
-      case WindowFrameBoundType::kUnboundedPreceding:
-        lo = size_t{0};
-        break;
-      case WindowFrameBoundType::kCurrentRow:
-        lo = pos;
-        break;
-      case WindowFrameBoundType::kOffsetPreceding: {
-        const auto off = static_cast<uint64_t>(start_off);
-        lo = (off <= pos) ? (pos - static_cast<size_t>(off)) : size_t{0};
-        break;
-      }
-      case WindowFrameBoundType::kOffsetFollowing: {
-        const auto off = static_cast<uint64_t>(start_off);
-        if (off <= m - 1 - pos) {
-          lo = pos + static_cast<size_t>(off);
-        }
-        break;
-      }
-      case WindowFrameBoundType::kUnboundedFollowing:
-        lo = m - 1;
-        break;
-    }
-    std::optional<size_t> hi;
-    switch (window.frame_end.type) {
-      case WindowFrameBoundType::kUnboundedFollowing:
-        hi = m - 1;
-        break;
-      case WindowFrameBoundType::kCurrentRow:
-        hi = pos;
-        break;
-      case WindowFrameBoundType::kOffsetFollowing: {
-        const auto off = static_cast<uint64_t>(end_off);
-        hi = (off <= m - 1 - pos) ? (pos + static_cast<size_t>(off)) : (m - 1);
-        break;
-      }
-      case WindowFrameBoundType::kOffsetPreceding: {
-        const auto off = static_cast<uint64_t>(end_off);
-        if (off <= pos) {
-          hi = pos - static_cast<size_t>(off);
-        }
-        break;
-      }
-      case WindowFrameBoundType::kUnboundedPreceding:
-        hi = size_t{0};
-        break;
-    }
-    if (!lo.has_value() || !hi.has_value() || *lo > *hi) {
-      return {1, 0};
-    }
-    return {*lo, *hi};
-  };
-
-  if (is_count_star) {
-    for (size_t k = 0; k < m; ++k) {
-      const auto [lo, hi] = compute_bounds(k);
-      const int64_t cnt = (lo > hi) ? 0 : static_cast<int64_t>(hi - lo + 1);
-      (*out)[ordered[k]] = Value(cnt);
-    }
-    return true;
-  }
-
-  std::vector<Value> vals;
-  vals.reserve(m);
-  ValueType elem_type = ValueType::kNull;
-  int64_t max_abs_int = 0;
-  for (size_t k = 0; k < m; ++k) {
-    ASSIGN_OR_RETURN(Value, v,
-                     (runtime.EvalAt(window.args[0], rows, ordered[k])));
-    if (!v.IsNull()) {
-      if (is_sum || is_avg) {
-        if (v.type != ValueType::kInt64 || v.IsUnsigned()) {
-          return false;
-        }
-        const int64_t raw = v.value.int_value;
-        if (raw == std::numeric_limits<int64_t>::min()) {
-          return false;
-        }
-        max_abs_int = std::max(max_abs_int, raw < 0 ? -raw : raw);
-      } else if (is_min || is_max) {
-        if (v.IsUnsigned() ||
-            (v.type != ValueType::kInt64 && v.type != ValueType::kDate)) {
-          return false;
-        }
-      }
-      if (elem_type == ValueType::kNull) {
-        elem_type = v.type;
-      } else if (elem_type != v.type && !is_count) {
-        return false;
-      }
-    }
-    vals.push_back(std::move(v));
-  }
-
-  if (is_sum && elem_type == ValueType::kInt64) {
-    const platform::Int128 worst = static_cast<platform::Int128>(max_abs_int) *
-                                   static_cast<platform::Int128>(m);
-    if (worst >
-        static_cast<platform::Int128>(std::numeric_limits<int64_t>::max())) {
-      return false;
-    }
-  }
-
-  size_t cur_lo = 1;
-  size_t cur_hi = 0;
-  int64_t non_null_cnt = 0;
-  platform::Int128 sum_acc = 0;
-  int64_t ext_val = 0;
-  bool ext_valid = false;
-
-  auto reset_state = [&]() {
-    cur_lo = 1;
-    cur_hi = 0;
-    non_null_cnt = 0;
-    sum_acc = 0;
-    ext_val = 0;
-    ext_valid = false;
-  };
-  auto add_idx = [&](size_t idx) {
-    const Value& v = vals[idx];
-    if (v.IsNull()) {
-      return;
-    }
-    ++non_null_cnt;
+    nn += d;
     if (is_sum || is_avg) {
-      sum_acc += static_cast<platform::Int128>(v.value.int_value);
-    } else if (is_min || is_max) {
-      const int64_t iv = v.value.int_value;
-      if (!ext_valid) {
-        ext_val = iv;
-        ext_valid = true;
-      } else if (is_min ? (iv < ext_val) : (iv > ext_val)) {
-        ext_val = iv;
+      sum += d * static_cast<I128>(v.value.int_value);
+    } else if (is_ext) {
+      if (d > 0) {
+        upd_ext(v.value.int_value);
+      } else if (nn == 0) {
+        ext_ok = false;
+      } else if (v.value.int_value == ext) {
+        need_rescan = true;
       }
     }
+    return true;
   };
-  auto remove_idx = [&](size_t idx, bool* need_rescan) {
-    const Value& v = vals[idx];
-    if (v.IsNull()) {
-      return;
-    }
-    --non_null_cnt;
-    if (is_sum || is_avg) {
-      sum_acc -= static_cast<platform::Int128>(v.value.int_value);
-    } else if (is_min || is_max) {
-      // FrameRetractions.Minimum/Maximum.FastRetraction:
-      // keep ext_val in O(1) whenever expired value is strictly non-extremal.
-      if (non_null_cnt == 0) {
-        ext_valid = false;
-      } else if (v.value.int_value == ext_val) {
-        *need_rescan = true;
-      }
-    }
-  };
-
   for (size_t k = 0; k < m; ++k) {
-    const auto [lo, hi] = compute_bounds(k);
-    if (lo > hi) {
-      reset_state();
-    } else if (cur_lo > cur_hi || lo > cur_hi || hi < cur_lo) {
-      reset_state();
-      for (size_t i = lo; i <= hi; ++i) {
-        add_idx(i);
-      }
-      cur_lo = lo;
-      cur_hi = hi;
-    } else {
-      bool need_rescan = false;
-      while (cur_lo < lo) {
-        remove_idx(cur_lo++, &need_rescan);
-      }
-      while (cur_hi > hi) {
-        remove_idx(cur_hi--, &need_rescan);
-      }
-      while (cur_lo > lo) {
-        add_idx(--cur_lo);
-      }
-      while (cur_hi < hi) {
-        add_idx(++cur_hi);
-      }
-      if (need_rescan && non_null_cnt > 0) {
-        ext_valid = false;
-        for (size_t i = cur_lo; i <= cur_hi; ++i) {
-          const Value& v = vals[i];
-          if (v.IsNull()) {
-            continue;
-          }
-          const int64_t iv = v.value.int_value;
-          if (!ext_valid || (is_min ? (iv < ext_val) : (iv > ext_val))) {
-            ext_val = iv;
-            ext_valid = true;
-          }
+    need_rescan = false;
+    const auto [lo, hi] = ComputePhysicalRowsBounds(
+        k, m, window.frame_start.type, soff, window.frame_end.type, eoff);
+    SlideFrameRange(
+        lo, hi, cur_ok, clo, chi,
+        [&]() {
+          nn = 0;
+          sum = 0;
+          ext = 0;
+          ext_ok = need_rescan = false;
+        },
+        [&](size_t idx) { step(idx, 1); },
+        [&](size_t idx) { return step(idx, -1); });
+    if (need_rescan && nn > 0) {
+      ext_ok = false;
+      for (size_t i = clo; i <= chi; ++i) {
+        if (!vals[i].IsNull()) {
+          upd_ext(vals[i].value.int_value);
         }
       }
     }
-
-    if (is_count) {
-      (*out)[ordered[k]] = Value(non_null_cnt);
-    } else if (non_null_cnt == 0) {
-      (*out)[ordered[k]] = Value();
-    } else if (is_sum) {
-      (*out)[ordered[k]] = Value(static_cast<int64_t>(sum_acc));
-    } else if (is_avg) {
-      (*out)[ordered[k]] = Value(static_cast<double>(sum_acc) /
-                                 static_cast<double>(non_null_cnt));
-    } else if (elem_type == ValueType::kDate) {
-      (*out)[ordered[k]] = Value::DateFromDays(ext_val);
-    } else {
-      (*out)[ordered[k]] = Value(ext_val);
-    }
+    (*out)[ordered[k]] =
+        is_cnt ? Value(nn)
+               : (nn == 0 ? Value()
+                          : (is_sum ? Value(static_cast<int64_t>(sum))
+                                    : (is_avg ? Value(static_cast<double>(sum) /
+                                                      static_cast<double>(nn))
+                                              : (etype == VT::kDate
+                                                     ? Value::DateFromDays(ext)
+                                                     : Value(ext)))));
   }
   return true;
 }
 
-// Lean proof: lean/TinylambOpt/ResearchProofs/RangeDistinctIndex.lean (sound)
-// NOLINTNEXTLINE(misc-use-anonymous-namespace)
-static StatusOr<bool> TryComputeRangeDistinctIndex(
-    const WindowFunctionCallExpression& window, const std::vector<Row>& rows,
-    std::span<const size_t> ordered, const WindowOrderValues& order_values,
-    const std::vector<size_t>& peer_end, const std::vector<size_t>& group_ends,
-    const WindowRuntime& runtime, std::vector<Value>* out) {
-  const char* disable_env =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RANGE_DISTINCT_INDEX");
-  if (disable_env != nullptr && disable_env[0] != '\0' &&
-      disable_env[0] != '0') {
-    return false;
-  }
-  if (!window.distinct || window.function != "COUNT" ||
-      window.args.size() != 1 || window.where_filter ||
-      !window.inner_order_by.empty() || window.inner_limit.has_value() ||
-      window.exclusion != WindowFrameExclusion::kNone) {
-    return false;
-  }
-  const Expression& arg = window.args[0];
-  if (!arg) {
-    return false;
-  }
-  const bool arg_is_col = arg->Type() == TypeTag::kColumnValue;
-  const bool arg_is_const =
-      arg->Type() == TypeTag::kConstantValue &&
-      dynamic_cast<const ParameterSlot*>(arg.get()) == nullptr;
-  if (!arg_is_col && !arg_is_const) {
-    return false;
-  }
-  if (arg_is_col) {
-    const auto& cname = arg->AsColumnValue().GetColumnName();
-    if (cname.name == "*" ||
-        !LocalColumnOffset(*runtime.schema, cname).has_value()) {
-      return false;
-    }
-  }
-  const size_t m = ordered.size();
-  if (m == 0) {
-    return true;
-  }
-
-  struct MarksNode {
-    uint32_t count{0};
-    uint32_t left{0};
-    uint32_t right{0};
-  };
-  uint32_t depth = 1;
-  while ((size_t{1} << depth) < m) {
-    ++depth;
-  }
-  std::vector<MarksNode> nodes;
-  nodes.reserve(1 + (2 * m * (depth + 1)));
-  nodes.push_back(MarksNode{});  // node 0 = empty
-
-  auto update_mark = [&](auto&& self, uint32_t node_idx, size_t pos, bool on,
-                         uint32_t d) -> uint32_t {
-    if (d == 0) {
-      if (!on) {
-        return 0;
-      }
-      const auto idx = static_cast<uint32_t>(nodes.size());
-      nodes.push_back(MarksNode{.count = 1, .left = 0, .right = 0});
-      return idx;
-    }
-    const uint32_t cur_left = nodes[node_idx].left;
-    const uint32_t cur_right = nodes[node_idx].right;
-    const size_t half = size_t{1} << (d - 1);
-    uint32_t u = cur_left;
-    uint32_t v = cur_right;
-    if (pos < half) {
-      u = self(self, cur_left, pos, on, d - 1);
-    } else {
-      v = self(self, cur_right, pos - half, on, d - 1);
-    }
-    const uint32_t total = nodes[u].count + nodes[v].count;
-    if (total == 0) {
-      return 0;
-    }
-    const auto idx = static_cast<uint32_t>(nodes.size());
-    nodes.push_back(MarksNode{.count = total, .left = u, .right = v});
-    return idx;
-  };
-
-  auto query_suffix = [&](auto&& self, uint32_t node_idx, size_t lo,
-                          uint32_t d) -> uint32_t {
-    if (node_idx == 0) {
-      return 0;
-    }
-    if (lo == 0 || d == 0) {
-      return lo == 0 ? nodes[node_idx].count : 0;
-    }
-    const size_t half = size_t{1} << (d - 1);
-    if (lo < half) {
-      return self(self, nodes[node_idx].left, lo, d - 1) +
-             nodes[nodes[node_idx].right].count;
-    }
-    return self(self, nodes[node_idx].right, lo - half, d - 1);
-  };
-
-  std::vector<uint32_t> roots;
-  roots.reserve(m + 1);
-  uint32_t tree = 0;
-  roots.push_back(tree);
-  std::unordered_map<Value, size_t> previous;
-  previous.reserve(std::min<size_t>(m, 4096));
-  for (size_t i = 0; i < m; ++i) {
-    ASSIGN_OR_RETURN(Value, v, (runtime.EvalAt(arg, rows, ordered[i])));
-    if (!v.IsNull()) {
-      Value key = CanonicalDistinctValue(v);
-      auto [it, inserted] = previous.emplace(std::move(key), i);
-      if (!inserted) {
-        tree = update_mark(update_mark, tree, it->second, false, depth);
-        it->second = i;
-      }
-      tree = update_mark(update_mark, tree, i, true, depth);
-    }
-    roots.push_back(tree);
-  }
-
-  for (size_t k = 0; k < m; ++k) {
-    ASSIGN_OR_RETURN(
-        FrameBounds, frame_bounds,
-        (WindowRuntime::ResolveFrame(window, rows, ordered, order_values, k,
-                                     peer_end, group_ends)));
-    const size_t lo = frame_bounds.first;
-    const size_t hi = frame_bounds.second;
-    if (hi < lo || lo >= m) {
-      (*out)[ordered[k]] = Value(int64_t{0});
-      continue;
-    }
-    const size_t hi_excl = std::min(hi + 1, m);
-    const uint32_t distinct_cnt =
-        query_suffix(query_suffix, roots[hi_excl], lo, depth);
-    (*out)[ordered[k]] = Value(static_cast<int64_t>(distinct_cnt));
-  }
-  return true;
-}
-
-namespace {
-
-StatusOr<Value> EvalFrameNavigationAt(
-    const WindowFunctionCallExpression& window, const std::vector<Row>& rows,
-    std::span<const size_t> ordered, const WindowOrderValues& order_values,
-    WindowRuntime& runtime, size_t k, size_t lo, size_t hi) {
+StatusOr<Value> EvalFrameNavigationAt(const WExpr& window,
+                                      const vector<Row>& rows,
+                                      span<const size_t> ordered,
+                                      const WindowOrderValues& order_values,
+                                      const WindowRuntime& runtime, size_t k,
+                                      size_t lo, size_t hi) {
   if (hi < lo || lo >= ordered.size()) {
     return Value();
   }
   const size_t safe_hi = std::min(hi, ordered.size() - 1);
-  auto excluded = [&](size_t candidate) {
-    if (window.exclusion == WindowFrameExclusion::kCurrentRow) {
-      return candidate == k;
-    }
-    if (window.exclusion == WindowFrameExclusion::kNone) {
-      return false;
-    }
-    if (window.order_by.empty()) {
-      return window.exclusion == WindowFrameExclusion::kGroup || candidate != k;
-    }
-    if (k >= order_values.row_count || candidate >= order_values.row_count ||
-        order_values[k].empty()) {
-      return window.exclusion == WindowFrameExclusion::kGroup ? candidate == k
-                                                              : false;
-    }
-    bool peer = order_values[candidate].size() == order_values[k].size();
-    for (size_t t = 0; peer && t < order_values[k].size(); ++t) {
-      peer = ValuesEqual(order_values[candidate][t], order_values[k][t]);
-    }
-    return window.exclusion == WindowFrameExclusion::kGroup
-               ? peer
-               : (peer && candidate != k);
-  };
-  auto passes_filter = [&](size_t candidate) -> StatusOr<bool> {
-    if (!window.where_filter) {
-      return true;
-    }
-    ASSIGN_OR_RETURN(
-        Value, keep,
-        (runtime.EvalAt(window.where_filter, rows, ordered[candidate])));
-    return Truthy(keep);
-  };
-  const std::string& fn = window.function;
+  const string& fn = window.function;
   size_t target = lo;
   bool found = false;
   Value selected;
-  if (fn == "FIRST_VALUE") {
-    for (size_t candidate = lo; candidate <= safe_hi; ++candidate) {
-      if (excluded(candidate)) {
-        continue;
-      }
-      ASSIGN_OR_RETURN(bool, keep, passes_filter(candidate));
-      if (!keep) {
-        continue;
-      }
-      if (window.ignore_nulls) {
-        ASSIGN_OR_RETURN(
-            Value, candidate_value,
-            (runtime.EvalAt(window.args[0], rows, ordered[candidate])));
-        if (candidate_value.IsNull()) {
-          continue;
-        }
-        selected = std::move(candidate_value);
-      }
-      target = candidate;
-      found = true;
-      break;
+  auto try_accept = [&](size_t c) -> StatusOr<bool> {
+    if (IsFrameRowExcluded(window.exclusion, !window.order_by.empty(),
+                           order_values, k, c)) {
+      return false;
     }
-  } else if (fn == "LAST_VALUE") {
-    size_t candidate = safe_hi;
-    for (;;) {
-      if (!excluded(candidate)) {
-        ASSIGN_OR_RETURN(bool, keep, passes_filter(candidate));
-        if (keep) {
-          if (window.ignore_nulls) {
-            ASSIGN_OR_RETURN(
-                Value, candidate_value,
-                (runtime.EvalAt(window.args[0], rows, ordered[candidate])));
-            if (candidate_value.IsNull()) {
-              if (candidate == lo) {
-                break;
-              }
-              --candidate;
-              continue;
-            }
-            selected = std::move(candidate_value);
-          }
-          target = candidate;
-          found = true;
-          break;
-        }
+    if (window.where_filter) {
+      ASSIGN_OR_RETURN(Value, keep,
+                       (runtime.EvalAt(window.where_filter, rows, ordered[c])));
+      if (!Truthy(keep)) {
+        return false;
       }
-      if (candidate == lo) {
+    }
+    if (window.ignore_nulls) {
+      ASSIGN_OR_RETURN(Value, val,
+                       (runtime.EvalAt(window.args[0], rows, ordered[c])));
+      if (val.IsNull()) {
+        return false;
+      }
+      selected = std::move(val);
+    }
+    return true;
+  };
+  if (fn == "LAST_VALUE") {
+    for (size_t c = safe_hi;; --c) {
+      ASSIGN_OR_RETURN(bool, ok, try_accept(c));
+      if (ok) {
+        target = c;
+        found = true;
         break;
       }
-      --candidate;
+      if (c == lo) {
+        break;
+      }
     }
   } else {
-    if (window.args.size() < 2) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "NTH_VALUE requires two arguments");
-    }
-    ASSIGN_OR_RETURN(Value, nth_value,
-                     (runtime.EvalAt(window.args[1], rows, ordered[k])));
-    if (nth_value.IsNull()) {
-      return StatusError(
-          StatusCode::kInvalidArgument,
-          "The N value for the NthValue function must not be NULL");
-    }
-    if (nth_value.type != ValueType::kInt64) {
-      return StatusError(
-          StatusCode::kInvalidArgument,
-          "The N value for the NthValue function must be an integer");
-    }
-    const int64_t nth = nth_value.value.int_value;
-    if (nth <= 0) {
-      return StatusError(
-          StatusCode::kInvalidArgument,
-          "The N value for the NthValue function must be positive");
+    int64_t nth = 1;
+    if (fn == "NTH_VALUE") {
+      if (window.args.size() < 2) {
+        return InvalidArg("NTH_VALUE requires two arguments");
+      }
+      ASSIGN_OR_RETURN(
+          int64_t, parsed,
+          (ParsePositiveNthArg(window.args[1], rows, ordered[k], runtime)));
+      nth = parsed;
     }
     size_t seen = 0;
-    for (size_t candidate = lo; candidate <= safe_hi; ++candidate) {
-      if (excluded(candidate)) {
-        continue;
-      }
-      ASSIGN_OR_RETURN(bool, keep, passes_filter(candidate));
-      if (!keep) {
-        continue;
-      }
-      if (window.ignore_nulls) {
-        ASSIGN_OR_RETURN(
-            Value, candidate_value,
-            (runtime.EvalAt(window.args[0], rows, ordered[candidate])));
-        if (candidate_value.IsNull()) {
-          continue;
-        }
-        selected = std::move(candidate_value);
-      }
-      ++seen;
-      if (std::cmp_equal(seen, nth)) {
-        target = candidate;
+    for (size_t c = lo; c <= safe_hi; ++c) {
+      ASSIGN_OR_RETURN(bool, ok, try_accept(c));
+      if (ok && std::cmp_equal(++seen, nth)) {
+        target = c;
         found = true;
         break;
       }
@@ -5213,66 +3067,222 @@ StatusOr<Value> EvalFrameNavigationAt(
     return Value();
   }
   if (!window.ignore_nulls) {
-    ASSIGN_OR_RETURN(Value, selected_value,
+    ASSIGN_OR_RETURN(Value, sv,
                      (runtime.EvalAt(window.args[0], rows, ordered[target])));
-    selected = std::move(selected_value);
+    selected = std::move(sv);
   }
   return selected;
+}
+
+Status EvalNtilePartition(const WExpr& window, const vector<Row>& rows,
+                          span<const size_t> ordered,
+                          const WindowRuntime& runtime, vector<Value>* out) {
+  if (window.args.empty()) {
+    return InvalidArg("NTILE requires an argument");
+  }
+  ASSIGN_OR_RETURN(
+      int64_t, buckets,
+      ParsePositiveIntArg(window.args[0], rows[ordered[0]], runtime, false,
+                          kMaxI64,
+                          "The N value (number of buckets) for the NTILE "
+                          "function must not be NULL",
+                          "NTILE requires an integer bucket count",
+                          "The N value (number of buckets) for the NTILE "
+                          "function must be positive"));
+  const size_t m = ordered.size();
+  const int64_t base = static_cast<int64_t>(m) / buckets,
+                extra = static_cast<int64_t>(m) % buckets;
+  size_t cursor = 0;
+  for (int64_t b = 0; b < buckets && cursor < m; ++b) {
+    if ((b & 4095) == 0) {
+      RETURN_IF_FAIL(CheckTimeout());
+    }
+    const int64_t sz = base + (b < extra ? 1 : 0);
+    for (int64_t r = 0; r < sz && cursor < m; ++r) {
+      if ((cursor & 4095U) == 0) {
+        RETURN_IF_FAIL(CheckTimeout());
+      }
+      (*out)[ordered[cursor++]] = Value(b + 1);
+    }
+  }
+  return Status::kSuccess;
+}
+
+Status EvalLagLeadPartition(const WExpr& window, const vector<Row>& rows,
+                            span<const size_t> ordered,
+                            const WindowRuntime& runtime, vector<Value>* out) {
+  const string& fn = window.function;
+  if (window.args.empty()) {
+    return InvalidArg(fn + " requires at least one argument");
+  }
+  const size_t m = ordered.size();
+  for (size_t k = 0; k < m; ++k) {
+    if ((k & 4095U) == 0) {
+      RETURN_IF_FAIL(CheckTimeout());
+    }
+    int64_t offset = 1;
+    if (window.args.size() > 1) {
+      ASSIGN_OR_RETURN(Value, ov,
+                       runtime.EvalAt(window.args[1], rows, ordered[k]));
+      const string pfx = "The offset to the function " + fn;
+      if (ov.IsNull()) {
+        return InvalidArg(pfx + " must not be NULL");
+      }
+      if (ov.type != VT::kInt64) {
+        return InvalidArg(pfx + " must be an integer");
+      }
+      offset = ov.value.int_value;
+      if (offset < 0) {
+        return InvalidArg(pfx + " must not be negative");
+      }
+    }
+    auto target = static_cast<int64_t>(k);
+    if (fn == "LAG") {
+      target -= offset;
+    } else if (__builtin_add_overflow(target, offset, &target)) {
+      target = kMaxI64;
+    }
+    if (target < 0 || std::cmp_greater_equal(target, m)) {
+      if (window.args.size() > 2) {
+        ASSIGN_OR_RETURN(Value, dv,
+                         runtime.EvalAt(window.args[2], rows, ordered[k]));
+        (*out)[ordered[k]] = std::move(dv);
+      }
+      continue;
+    }
+    ASSIGN_OR_RETURN(Value, lv,
+                     runtime.EvalAt(window.args[0], rows,
+                                    ordered[static_cast<size_t>(target)]));
+    (*out)[ordered[k]] = std::move(lv);
+  }
+  return Status::kSuccess;
+}
+
+Status EvalRankFamilyPartition(const string& fn, span<const size_t> peer_end,
+                               span<const size_t> ordered, vector<Value>* out) {
+  const size_t m = ordered.size();
+  int64_t dense = 0;
+  const double denom = m > 1 ? static_cast<double>(m - 1) : 1.0;
+  for (size_t k = 0; k < m;) {
+    const size_t end = peer_end[k];
+    ++dense;
+    const auto rank = static_cast<int64_t>(k + 1);
+    const Value val =
+        fn == "RANK" ? Value(rank)
+        : fn == "DENSE_RANK"
+            ? Value(dense)
+            : (fn == "PERCENT_RANK"
+                   ? Value((static_cast<double>(rank) - 1.0) / denom)
+                   : Value(static_cast<double>(end + 1) /
+                           static_cast<double>(m)));
+    for (size_t p = k; p <= end; ++p) {
+      if ((p & 4095U) == 0) {
+        RETURN_IF_FAIL(CheckTimeout());
+      }
+      (*out)[ordered[p]] = val;
+    }
+    k = end + 1;
+  }
+  return Status::kSuccess;
 }
 
 }  // namespace
 
 Status ValidateWindowFunctionCall(const WindowFunctionCallExpression& window) {
   if (window.has_frame) {
-    if (window.frame_start.type == WindowFrameBoundType::kUnboundedFollowing) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "Window frame start cannot be UNBOUNDED FOLLOWING");
+    if (window.frame_start.type == WFBT::kUnboundedFollowing) {
+      return InvalidArg("Window frame start cannot be UNBOUNDED FOLLOWING");
     }
-    if (window.frame_end.type == WindowFrameBoundType::kUnboundedPreceding) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "Window frame end cannot be UNBOUNDED PRECEDING");
+    if (window.frame_end.type == WFBT::kUnboundedPreceding) {
+      return InvalidArg("Window frame end cannot be UNBOUNDED PRECEDING");
     }
-    if (window.frame_start.type == WindowFrameBoundType::kCurrentRow &&
-        window.frame_end.type == WindowFrameBoundType::kOffsetPreceding) {
-      return StatusError(
-          StatusCode::kInvalidArgument,
+    if (window.frame_start.type == WFBT::kCurrentRow &&
+        window.frame_end.type == WFBT::kOffsetPreceding) {
+      return InvalidArg(
           "Window frame start CURRENT ROW cannot precede PRECEDING end bound");
     }
-    if (window.frame_start.type == WindowFrameBoundType::kOffsetFollowing &&
-        (window.frame_end.type == WindowFrameBoundType::kOffsetPreceding ||
-         window.frame_end.type == WindowFrameBoundType::kCurrentRow)) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "Window frame start FOLLOWING cannot precede "
-                         "PRECEDING or CURRENT ROW end bound");
+    if (window.frame_start.type == WFBT::kOffsetFollowing &&
+        (window.frame_end.type == WFBT::kOffsetPreceding ||
+         window.frame_end.type == WFBT::kCurrentRow)) {
+      return InvalidArg(
+          "Window frame start FOLLOWING cannot precede PRECEDING or CURRENT "
+          "ROW end bound");
     }
   }
-  const std::string& fn = window.function;
+  const string& fn = window.function;
   if ((fn == "RANK" || fn == "DENSE_RANK" || fn == "PERCENT_RANK" ||
        fn == "CUME_DIST" || fn == "NTILE" || fn == "LAG" || fn == "LEAD") &&
       window.order_by.empty()) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       fn + " requires an ORDER BY clause");
+    return InvalidArg(fn + " requires an ORDER BY clause");
   }
   if (fn == "NTILE") {
     if (window.args.empty()) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "NTILE requires an argument");
+      return InvalidArg("NTILE requires an argument");
     }
     if (!window.args[0] || !window.args[0]->TouchedColumns().empty()) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "The N value (number of buckets) for the NTILE "
-                         "function must be a constant expression");
+      return InvalidArg(
+          "The N value (number of buckets) for the NTILE function must be a "
+          "constant expression");
     }
   }
   return Status::kSuccess;
 }
 
-Status ComputeOneWindowImpl(TransactionContext& context,
-                            const WindowFunctionCallExpression& window,
-                            std::vector<Row>& rows, const Schema& schema,
+namespace {
+
+template <typename EmitFn>
+Status RunParallelPrefixWindows(span<const WExpr* const> win_nodes,
+                                span<const size_t> prefix_slots,
+                                const WLayout& layout, const vector<Row>& rows,
+                                const Schema& schema, bool uniform_cell_types,
+                                size_t workers, EmitFn&& emit_at,
+                                bool* all_handled) {
+  *all_handled = false;
+  const size_t wc = win_nodes.size();
+  vector<vector<Status>> errors(wc, vector<Status>(workers, Status::kSuccess));
+  vector<vector<size_t>> err_parts(wc, vector<size_t>(workers, SIZE_MAX));
+  alignas(64) std::atomic<bool> unhandled{false};
+  RETURN_IF_FAIL(ForEachPartitionParallel(
+      workers, layout.partitions.size(), [&](size_t worker, size_t p) {
+        const auto& part = layout.partitions[p];
+        const span<const size_t> ordered = layout.Ordered(part);
+        for (size_t w = 0; w < wc; ++w) {
+          const auto res = TryComputeColumnPrefixImpl(
+              *win_nodes[w], rows, prefix_slots[w], ordered, part.peer_end,
+              schema, uniform_cell_types, [&](size_t r, Value&& val) {
+                emit_at(worker, w, r, std::move(val));
+              });
+          if (!res.HasValue()) {
+            if (p < err_parts[w][worker]) {
+              errors[w][worker] = res.GetStatus();
+              err_parts[w][worker] = p;
+            }
+            break;
+          }
+          if (!res.Value()) {
+            unhandled.store(true, kRelaxed);
+            break;
+          }
+        }
+        return true;
+      }));
+  if (unhandled.load(kRelaxed)) {
+    return Status::kSuccess;
+  }
+  for (size_t w = 0; w < wc; ++w) {
+    const auto first = R::min_element(err_parts[w]);
+    if (*first != SIZE_MAX) {
+      return errors[w][static_cast<size_t>(first - err_parts[w].begin())];
+    }
+  }
+  *all_handled = true;
+  return Status::kSuccess;
+}
+
+Status ComputeOneWindowImpl(TransactionContext& context, const WExpr& window,
+                            vector<Row>& rows, const Schema& schema,
                             const Scope* outer, const CteMap& ctes,
-                            std::vector<Value>* out,
-                            const WindowOrderLayout* cached_layout,
+                            vector<Value>* out, const WLayout* cached_layout,
                             bool uniform_cell_types) {
   RETURN_IF_FAIL(ValidateWindowFunctionCall(window));
   const size_t n = rows.size();
@@ -5280,309 +3290,116 @@ Status ComputeOneWindowImpl(TransactionContext& context,
   if (n == 0) {
     return Status::kSuccess;
   }
-
-  WindowRuntime runtime{.context = context,
-                        .outer = outer,
-                        .ctes = &ctes,
-                        .schema = &schema,
-                        .uniform_cell_types = uniform_cell_types};
-
-  WindowOrderLayout local_layout;
-  const WindowOrderLayout* layout = cached_layout;
+  const WindowRuntime runtime =
+      MakeRuntime(context, outer, ctes, schema, uniform_cell_types);
+  WLayout local_layout;
+  const WLayout* layout = cached_layout;
   if (layout == nullptr) {
-    bool need_peer_end = true;
-    const bool need_order_values =
-        WindowLayoutNeedsOrderValues(window, &need_peer_end);
+    bool need_peer = true;
+    const bool need_ov = WindowLayoutNeedsOrderValues(window, &need_peer);
     ASSIGN_OR_RETURN(
-        WindowOrderLayout, built_layout,
-        (BuildWindowOrderLayout(window, rows, runtime, std::nullopt,
-                                need_order_values, need_peer_end)));
-    local_layout = std::move(built_layout);
+        WLayout, built,
+        BuildWindowOrderLayout(window, rows, runtime, need_ov, need_peer));
+    local_layout = std::move(built);
     layout = &local_layout;
   }
-
-  const std::string& fn = window.function;
-  std::optional<size_t> prefix_slot;
-  const bool prefix_eligible =
-      IsPrefixWindowEligible(window, schema, &prefix_slot);
-  if (prefix_eligible && n >= 16384 && layout->partitions.size() > 1) {
-    const auto workers = std::min<size_t>(
-        {8, layout->partitions.size(),
-         QueryParallelWorkerLimit(std::thread::hardware_concurrency())});
-    if (workers > 1) {
-      // Each partition owns disjoint output positions. This helper only reads
-      // column values; contextual expressions stay on the serial evaluator.
-      // Prefix arithmetic retains its exact original order within each
-      // partition.
-      std::vector<Status> errors(workers, Status::kSuccess);
-      std::vector<size_t> error_partitions(workers, SIZE_MAX);
-      std::atomic<bool> unhandled{false};
-      RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
-        for (size_t p = worker; p < layout->partitions.size(); p += workers) {
-          const auto& partition = layout->partitions[p];
-          const auto result = TryComputeColumnPrefix(
-              window, rows, prefix_slot, layout->Ordered(partition),
-              partition.peer_end, schema, uniform_cell_types, out);
-          if (!result.HasValue()) {
-            if (errors[worker].ok()) {
-              errors[worker] = result.GetStatus();
-              error_partitions[worker] = p;
-            }
-          } else if (!result.Value()) {
-            unhandled.store(true, std::memory_order_relaxed);
-          }
-        }
-      }));
-      if (!unhandled.load(std::memory_order_relaxed)) {
-        const auto first = std::ranges::min_element(error_partitions);
-        return *first == SIZE_MAX ? Status::kSuccess
-                                  : errors[static_cast<size_t>(
-                                        first - error_partitions.begin())];
+  const string& fn = window.function;
+  optional<size_t> prefix_slot;
+  if (IsPrefixWindowEligible(window, schema, &prefix_slot) &&
+      prefix_slot.has_value()) {
+    if (const size_t workers =
+            ParallelPartitionWorkers(n, layout->partitions.size());
+        workers > 1) {
+      bool handled = false;
+      const WExpr* wptr = &window;
+      RETURN_IF_FAIL(RunParallelPrefixWindows(
+          span(&wptr, 1), span(&*prefix_slot, 1), *layout, rows, schema,
+          uniform_cell_types, workers,
+          [out](size_t /*w*/, size_t /*i*/, size_t r, Value&& val) {
+            (*out)[r] = std::move(val);
+          },
+          &handled));
+      if (handled) {
+        return Status::kSuccess;
       }
-      // A mixed/unsupported partition needs the general evaluator. Recompute
-      // in partition order so its errors retain the serial precedence, too.
     }
   }
-  for (const WindowPartitionLayout& partition : layout->partitions) {
-    std::span<const size_t> ordered = layout->Ordered(partition);
-    const WindowOrderValues& order_values = partition.order_values;
-    const std::vector<size_t>& peer_end = partition.peer_end;
-    const size_t m = ordered.size();
-    // ResolveFrame's GROUPS branch wants the inclusive end position of every
-    // peer group in this partition (it binary-searches the current row's
-    // group).  Build it once per partition from peer_end.
-    std::vector<size_t> group_ends;
-    for (size_t i = 0; i < m && i < peer_end.size();) {
-      group_ends.push_back(peer_end[i]);
-      i = peer_end[i] + 1;
-    }
+  const bool frame_ignoring =
+      fn == "PERCENTILE_CONT" || fn == "PERCENTILE_DISC";
+  const bool whole_fast_ok =
+      !window.where_filter && window.exclusion == WFE::kNone &&
+      R::all_of(window.args,
+                [](const Expression& arg) {
+                  return arg && (arg->Type() == TypeTag::kColumnValue ||
+                                 arg->Type() == TypeTag::kConstantValue);
+                }) &&
+      (frame_ignoring ||
+       (window.order_by.empty() && window.frame_unit != WFU::kRows &&
+        window.frame_unit != WFU::kGroups &&
+        window.frame_start.type == WFBT::kUnboundedPreceding &&
+        !window.frame_start.offset &&
+        window.frame_end.type == WFBT::kCurrentRow &&
+        !window.frame_end.offset));
 
+  for (const WPart& part : layout->partitions) {
+    RETURN_IF_FAIL(CheckTimeout());
+    span<const size_t> ordered = layout->Ordered(part);
+    const auto& ov = part.order_values;
+    const auto& peer_end = part.peer_end;
+    const size_t m = ordered.size();
+    vector<size_t> group_ends;
+    if (window.frame_unit == WFU::kGroups) {
+      group_ends.reserve(m);
+      for (size_t i = 0; i < m && i < peer_end.size(); i = peer_end[i] + 1) {
+        group_ends.push_back(peer_end[i]);
+      }
+    }
     if (fn == "ROW_NUMBER") {
       for (size_t k = 0; k < m; ++k) {
+        if ((k & 4095U) == 0) {
+          RETURN_IF_FAIL(CheckTimeout());
+        }
         (*out)[ordered[k]] = Value(static_cast<int64_t>(k + 1));
       }
       continue;
     }
     if (fn == "RANK" || fn == "DENSE_RANK" || fn == "PERCENT_RANK" ||
         fn == "CUME_DIST") {
-      int64_t dense = 0;
-      size_t k = 0;
-      while (k < m) {
-        const size_t end = peer_end[k];
-        ++dense;
-        const auto rank = static_cast<int64_t>(k + 1);
-        for (size_t p = k; p <= end; ++p) {
-          if (fn == "RANK") {
-            (*out)[ordered[p]] = Value(rank);
-          } else if (fn == "DENSE_RANK") {
-            (*out)[ordered[p]] = Value(dense);
-          } else if (fn == "PERCENT_RANK") {
-            const double denominator = m > 1 ? static_cast<double>(m - 1) : 1.0;
-            (*out)[ordered[p]] =
-                Value((static_cast<double>(rank) - 1.0) / denominator);
-          } else {
-            (*out)[ordered[p]] =
-                Value(static_cast<double>(end + 1) / static_cast<double>(m));
-          }
-        }
-        k = end + 1;
-      }
+      RETURN_IF_FAIL(EvalRankFamilyPartition(fn, peer_end, ordered, out));
       continue;
     }
     if (fn == "NTILE") {
-      if (window.args.empty()) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "NTILE requires an argument");
-      }
-      ASSIGN_OR_RETURN(Value, buckets_value,
-                       (runtime.EvalAt(window.args[0], rows, ordered[0])));
-      if (buckets_value.IsNull()) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "The N value (number of buckets) for the NTILE "
-                           "function must not be NULL");
-      }
-      if (buckets_value.type != ValueType::kInt64) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "NTILE requires an integer bucket count");
-      }
-      const int64_t buckets = buckets_value.value.int_value;
-      if (buckets <= 0) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "The N value (number of buckets) for the NTILE "
-                           "function must be positive");
-      }
-      const int64_t base = static_cast<int64_t>(m) / buckets;
-      const int64_t extra = static_cast<int64_t>(m) % buckets;
-      size_t cursor = 0;
-      for (int64_t b = 0; b < buckets && cursor < m; ++b) {
-        const int64_t size = base + (b < extra ? 1 : 0);
-        for (int64_t r = 0; r < size && cursor < m; ++r) {
-          (*out)[ordered[cursor++]] = Value(b + 1);
-        }
-      }
+      RETURN_IF_FAIL(EvalNtilePartition(window, rows, ordered, runtime, out));
       continue;
     }
     if (fn == "LAG" || fn == "LEAD") {
-      if (window.args.empty()) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           fn + " requires at least one argument");
-      }
-      for (size_t k = 0; k < m; ++k) {
-        int64_t offset = 1;
-        if (window.args.size() > 1) {
-          ASSIGN_OR_RETURN(Value, offset_value,
-                           (runtime.EvalAt(window.args[1], rows, ordered[k])));
-          if (offset_value.IsNull()) {
-            return StatusError(
-                StatusCode::kInvalidArgument,
-                fn == "LAG"
-                    ? "The offset to the function LAG must not be NULL"
-                    : "The offset to the function LEAD must not be NULL");
-          }
-          if (offset_value.type != ValueType::kInt64) {
-            return StatusError(
-                StatusCode::kInvalidArgument,
-                fn == "LAG"
-                    ? "The offset to the function LAG must be an integer"
-                    : "The offset to the function LEAD must be an integer");
-          }
-          offset = offset_value.value.int_value;
-          if (offset < 0) {
-            return StatusError(
-                StatusCode::kInvalidArgument,
-                fn == "LAG"
-                    ? "The offset to the function LAG must not be negative"
-                    : "The offset to the function LEAD must not be negative");
-          }
-        }
-        // offset >= 0.  LAG's subtraction cannot underflow (k >= 0 keeps the
-        // result >= -INT64_MAX); LEAD's addition can overflow for offsets
-        // near INT64_MAX, so saturate -- any out-of-range target takes the
-        // default-value branch below either way.
-        auto target = static_cast<int64_t>(k);
-        if (fn == "LAG") {
-          target -= offset;
-        } else if (__builtin_add_overflow(target, offset, &target)) {
-          target = std::numeric_limits<int64_t>::max();
-        }
-        if (target < 0 || std::cmp_greater_equal(target, m)) {
-          if (window.args.size() > 2) {
-            ASSIGN_OR_RETURN(
-                Value, default_value,
-                (runtime.EvalAt(window.args[2], rows, ordered[k])));
-            (*out)[ordered[k]] = std::move(default_value);
-          }
-          continue;
-        }
-        ASSIGN_OR_RETURN(
-            Value, lag_value,
-            (runtime.EvalAt(window.args[0], rows,
-                            ordered[static_cast<size_t>(target)])));
-        (*out)[ordered[k]] = std::move(lag_value);
-      }
+      RETURN_IF_FAIL(EvalLagLeadPartition(window, rows, ordered, runtime, out));
       continue;
     }
-    if (fn == "FIRST_VALUE" || fn == "LAST_VALUE" || fn == "NTH_VALUE") {
+    const bool is_nav =
+        fn == "FIRST_VALUE" || fn == "LAST_VALUE" || fn == "NTH_VALUE";
+    if (is_nav) {
       if (window.args.empty()) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           fn + " requires at least one argument");
+        return InvalidArg(fn + " requires at least one argument");
       }
+    } else {
       ASSIGN_OR_RETURN(
-          bool, nth_non_null_done,
-          (TryComputeNthNonNullFrame(window, rows, ordered, order_values,
-                                     peer_end, group_ends, runtime, out)));
-      if (nth_non_null_done) {
+          bool, prefix_done,
+          TryComputeColumnPrefix(window, rows, prefix_slot, ordered, peer_end,
+                                 schema, uniform_cell_types, out));
+      if (prefix_done) {
         continue;
       }
-      for (size_t k = 0; k < m; ++k) {
-        ASSIGN_OR_RETURN(
-            FrameBounds, frame_bounds,
-            (WindowRuntime::ResolveFrame(window, rows, ordered, order_values, k,
-                                         peer_end, group_ends)));
-        ASSIGN_OR_RETURN(Value, selected,
-                         (EvalFrameNavigationAt(
-                             window, rows, ordered, order_values, runtime, k,
-                             frame_bounds.first, frame_bounds.second)));
-        (*out)[ordered[k]] = std::move(selected);
+      ASSIGN_OR_RETURN(bool, sliding_done,
+                       TryComputeSlidingRetractableRows(window, rows, ordered,
+                                                        runtime, out));
+      if (sliding_done) {
+        continue;
       }
-      continue;
-    }
-
-    ASSIGN_OR_RETURN(bool, prefix_done,
-                     TryComputeColumnPrefix(window, rows, prefix_slot, ordered,
-                                            partition.peer_end, schema,
-                                            uniform_cell_types, out));
-    if (prefix_done) {
-      continue;
-    }
-
-    ASSIGN_OR_RETURN(bool, sliding_done,
-                     (TryComputeSlidingRetractableRows(window, rows, ordered,
-                                                       runtime, out)));
-    if (sliding_done) {
-      continue;
-    }
-
-    ASSIGN_OR_RETURN(bool, distinct_done,
-                     (TryComputeSlidingDistinctRows(window, rows, ordered,
-                                                    peer_end, runtime, out)));
-    if (distinct_done) {
-      continue;
-    }
-
-    ASSIGN_OR_RETURN(
-        bool, range_distinct_done,
-        (TryComputeRangeDistinctIndex(window, rows, ordered, order_values,
-                                      peer_end, group_ends, runtime, out)));
-    if (range_distinct_done) {
-      continue;
-    }
-
-    // Everything else is treated as an aggregate over the frame.
-    // PERCENTILE_CONT/DISC are analytic functions: they ignore the window
-    // frame and always see the whole partition.
-    const bool frame_ignoring =
-        fn == "PERCENTILE_CONT" || fn == "PERCENTILE_DISC";
-    // P349: when every row of the partition resolves to the same frame, the
-    // aggregate is a per-partition constant — evaluate it once and broadcast
-    // instead of re-running the argument evaluation, survivor filter, sort /
-    // frequency scan m times per partition (PERCENTILE was O(m² log m),
-    // frame-less MODE() OVER (PARTITION BY k) even O(m³), results identical
-    // on every row).  Frame-ignoring functions always qualify; ordinary
-    // aggregates qualify with the default (or explicit UNBOUNDED PRECEDING
-    // .. CURRENT ROW) RANGE frame and no ORDER BY, where every row is a
-    // peer of every other.  EXCLUDE clauses and ROWS/GROUPS-bounded frames
-    // keep per-row resolution because their bounds depend on the current
-    // row.  The hoist only fires for column/constant arguments and no
-    // per-row filter, mirroring IsPrefixWindowEligible's determinism gate so
-    // volatile arguments keep their per-row (re-)evaluation semantics.
-    {
-      const bool deterministic_inputs =
-          !window.where_filter &&
-          std::all_of(window.args.begin(), window.args.end(),
-                      [](const Expression& arg) {
-                        return arg && (arg->Type() == TypeTag::kColumnValue ||
-                                       arg->Type() == TypeTag::kConstantValue);
-                      });
-      const bool default_whole_frame =
-          window.order_by.empty() &&
-          window.frame_unit != WindowFrameUnit::kRows &&
-          // GROUPS frames keep per-row resolution: ResolveFrame raises
-          // diagnostics (e.g. "GROUPS frame requires an ORDER BY key") that
-          // the broadcast path would bypass.
-          window.frame_unit != WindowFrameUnit::kGroups &&
-          window.frame_start.type ==
-              WindowFrameBoundType::kUnboundedPreceding &&
-          !window.frame_start.offset &&
-          window.frame_end.type == WindowFrameBoundType::kCurrentRow &&
-          !window.frame_end.offset;
-      if (deterministic_inputs &&
-          window.exclusion == WindowFrameExclusion::kNone &&
-          (frame_ignoring || default_whole_frame)) {
+      if (whole_fast_ok) {
         ASSIGN_OR_RETURN(
             Value, agg_value,
-            (runtime.AggregateOverFrame(window, rows, ordered, order_values, 0,
-                                        0, m - 1)));
+            runtime.AggregateOverFrame(window, rows, ordered, ov, 0, 0, m - 1));
         for (size_t k = 0; k < m; ++k) {
           (*out)[ordered[k]] = agg_value;
         }
@@ -5590,23 +3407,29 @@ Status ComputeOneWindowImpl(TransactionContext& context,
       }
     }
     for (size_t k = 0; k < m; ++k) {
-      FrameBounds frame_bounds{0, m - 1};
-      if (!frame_ignoring) {
-        ASSIGN_OR_RETURN(
-            FrameBounds, resolved,
-            (WindowRuntime::ResolveFrame(window, rows, ordered, order_values, k,
-                                         peer_end, group_ends)));
-        frame_bounds = resolved;
+      if ((k & 1023U) == 0) {
+        RETURN_IF_FAIL(CheckTimeout());
       }
-      ASSIGN_OR_RETURN(Value, agg_value,
-                       (runtime.AggregateOverFrame(
-                           window, rows, ordered, order_values, k,
-                           frame_bounds.first, frame_bounds.second)));
-      (*out)[ordered[k]] = std::move(agg_value);
+      FrameBounds fb{0, m - 1};
+      if (is_nav || !frame_ignoring) {
+        ASSIGN_OR_RETURN(FrameBounds, rfb,
+                         WindowRuntime::ResolveFrame(window, rows, ordered, ov,
+                                                     k, peer_end, group_ends));
+        fb = rfb;
+      }
+      ASSIGN_OR_RETURN(
+          Value, val,
+          is_nav ? EvalFrameNavigationAt(window, rows, ordered, ov, runtime, k,
+                                         fb.first, fb.second)
+                 : runtime.AggregateOverFrame(window, rows, ordered, ov, k,
+                                              fb.first, fb.second));
+      (*out)[ordered[k]] = std::move(val);
     }
   }
   return Status::kSuccess;
 }
+
+}  // namespace
 
 bool HasWindowFunctions(const SelectStatement& statement) {
   if (statement.Qualify() != nullptr) {
@@ -5617,110 +3440,96 @@ bool HasWindowFunctions(const SelectStatement& statement) {
       return true;
     }
   }
-  return std::ranges::any_of(statement.OrderBy(),
-                             [](const SelectStatement::OrderByTerm& term) {
-                               return ContainsWindow(term.expression);
-                             });
+  return R::any_of(statement.OrderBy(),
+                   [](const SelectStatement::OrderByTerm& term) {
+                     return ContainsWindow(term.expression);
+                   });
 }
 
 namespace {
 
 struct QualifyAliasMap {
-  std::unordered_map<std::string, Expression> entries;
-  std::unordered_set<std::string> ambiguous;
-
-  void Add(const std::string& name, const Expression& expr) {
+  std::unordered_map<string, Expression> entries;
+  std::unordered_set<string> ambiguous;
+  void Add(const string& name, const Expression& expr) {
     if (name.empty()) {
       return;
     }
-    auto [it, inserted] = entries.emplace(name, expr);
-    if (!inserted && ((it->second == nullptr) != (expr == nullptr) ||
-                      (it->second != nullptr && expr != nullptr &&
-                       it->second->ToString() != expr->ToString()))) {
+    auto [it, ins] = entries.emplace(name, expr);
+    if (!ins && ((it->second == nullptr) != (expr == nullptr) ||
+                 (it->second != nullptr && expr != nullptr &&
+                  it->second->ToString() != expr->ToString()))) {
       ambiguous.insert(name);
     }
   }
 };
 
 // QUALIFY may reference select-list aliases; inline them so filtering works
-// against pre-projection rows.  Real FROM columns win over aliases.
-Expression InlineAliases(const Expression& expression,
-                         const QualifyAliasMap& aliases, const Schema& schema,
-                         Status* error = nullptr) {
-  if (!expression) {
-    return expression;
+// against pre-projection rows. Real FROM columns win over aliases.
+Expression InlineAliases(const Expression& expr, const QualifyAliasMap& aliases,
+                         const Schema& schema, Status* error) {
+  if (!expr) {
+    return expr;
   }
-  switch (expression->Type()) {
-    case TypeTag::kColumnValue: {
-      const ColumnName& name = expression->AsColumnValue().GetColumnName();
-      if (!name.schema.empty() || schema.Offset(name) >= 0) {
-        return expression;
-      }
-      if (aliases.ambiguous.contains(name.name)) {
-        if (error != nullptr && error->ok()) {
-          *error = StatusError(StatusCode::kInvalidArgument,
-                               "ambiguous column " + name.name);
-        }
-        return expression;
-      }
-      const auto found = aliases.entries.find(name.name);
-      return found != aliases.entries.end() ? found->second : expression;
+  if (expr->Type() == TypeTag::kColumnValue) {
+    const ColumnName& name = expr->AsColumnValue().GetColumnName();
+    if (!name.schema.empty() || schema.Offset(name) >= 0) {
+      return expr;
     }
-    case TypeTag::kBinaryExp:
-      return BinaryExpressionExp(
-          InlineAliases(expression->AsBinaryExpression().Left(), aliases,
-                        schema, error),
-          expression->AsBinaryExpression().Op(),
-          InlineAliases(expression->AsBinaryExpression().Right(), aliases,
-                        schema, error));
-    case TypeTag::kUnaryExp:
-      return UnaryExpressionExp(
-          InlineAliases(expression->AsUnaryExpression().Child(), aliases,
-                        schema, error),
-          expression->AsUnaryExpression().Op());
-    case TypeTag::kCaseExp: {
-      const auto& value = expression->AsCaseExpression();
-      std::vector<std::pair<Expression, Expression>> clauses;
-      clauses.reserve(value.when_clauses_.size());
-      for (const auto& [condition, result] : value.when_clauses_) {
-        clauses.emplace_back(InlineAliases(condition, aliases, schema, error),
-                             InlineAliases(result, aliases, schema, error));
+    if (aliases.ambiguous.contains(name.name)) {
+      if (error != nullptr && error->ok()) {
+        *error = InvalidArg("ambiguous column " + name.name);
       }
-      return CaseExpressionExp(
-          std::move(clauses),
-          InlineAliases(value.else_clause_, aliases, schema, error));
+      return expr;
     }
-    case TypeTag::kFunctionCallExp:
-      return FunctionCallExp(
-          expression->AsFunctionCallExpression().FuncName(), [&] {
-            std::vector<Expression> out;
-            for (const Expression& argument :
-                 expression->AsFunctionCallExpression().Args()) {
-              out.push_back(InlineAliases(argument, aliases, schema, error));
-            }
-            return out;
-          }());
-    case TypeTag::kQueryExp:
-      // A subquery has its own scope; outer SELECT aliases do not apply.
-      return expression;
-    default: {
-      // Every other composite node (IN lists, casts, array literals, ...)
-      // is rebuilt through the shared children helper so aliases inside
-      // them inline as well.
-      std::vector<Expression> children = ExpressionChildren(expression);
-      bool changed = false;
-      for (Expression& child : children) {
-        if (!child) {
-          continue;
-        }
-        Expression mapped = InlineAliases(child, aliases, schema, error);
-        if (mapped != child) {
-          changed = true;
-          child = std::move(mapped);
-        }
-      }
-      return changed ? WithExpressionChildren(expression, std::move(children))
-                     : expression;
+    const auto found = aliases.entries.find(name.name);
+    return found != aliases.entries.end() ? found->second : expr;
+  }
+  if (expr->Type() == TypeTag::kQueryExp) {
+    return expr;
+  }
+  vector<Expression> children = ExpressionChildren(expr);
+  bool changed = false;
+  for (Expression& child : children) {
+    if (!child) {
+      continue;
+    }
+    if (Expression mapped = InlineAliases(child, aliases, schema, error);
+        mapped != child) {
+      changed = true;
+      child = std::move(mapped);
+    }
+  }
+  return changed ? WithExpressionChildren(expr, std::move(children)) : expr;
+}
+
+StatusOr<Expression> ResolveQualifyExpr(const SelectStatement& stmt,
+                                        const ReplacementMap* replacements,
+                                        const Schema& schema) {
+  QualifyAliasMap aliases;
+  aliases.entries.reserve(stmt.SelectList().size());
+  for (const NamedExpression& proj : stmt.SelectList()) {
+    aliases.Add(proj.name, replacements != nullptr
+                               ? Rebuild(proj.expression, *replacements)
+                               : proj.expression);
+  }
+  Status err = Status::kSuccess;
+  Expression q = InlineAliases(replacements != nullptr
+                                   ? Rebuild(stmt.Qualify(), *replacements)
+                                   : stmt.Qualify(),
+                               aliases, schema, &err);
+  RETURN_IF_FAIL(err);
+  return q;
+}
+
+template <typename Range>
+void CollectLayoutRequirements(const Range& windows, std::string_view key,
+                               bool* need_ov, bool* need_peer) {
+  for (const auto* w : windows) {
+    if (WindowLayoutKey(*w) == key) {
+      bool wp = true;
+      *need_ov |= WindowLayoutNeedsOrderValues(*w, &wp);
+      *need_peer |= wp;
     }
   }
 }
@@ -5732,18 +3541,18 @@ Expression InlineAliases(const Expression& expression,
 // above. Layout caching stays internal (pass-through null).
 Status ComputeOneWindow(TransactionContext& context,
                         const WindowFunctionCallExpression& window,
-                        std::vector<Row>& rows, const Schema& schema,
+                        vector<Row>& rows, const Schema& schema,
                         const Scope* outer, const CteMap& ctes,
-                        std::vector<Value>* out) {
+                        vector<Value>* out) {
   return ComputeOneWindowImpl(context, window, rows, schema, outer, ctes, out,
-                              nullptr);
+                              nullptr, false);
 }
 
 StatusOr<Value> ComputeWindowSingleRowFrame(
     TransactionContext& context, const WindowFunctionCallExpression& window,
-    const std::vector<Row>& rows, const Schema& schema, size_t lo, size_t hi,
+    const vector<Row>& rows, const Schema& schema, size_t lo, size_t hi,
     size_t current_rel) {
-  const std::string& fn = window.function;
+  const string& fn = window.function;
   if (rows.empty() || hi < lo || hi >= rows.size() ||
       current_rel >= rows.size()) {
     if (fn == "COUNT" || fn == "COUNTIF") {
@@ -5752,18 +3561,14 @@ StatusOr<Value> ComputeWindowSingleRowFrame(
     return Value();
   }
   static const CteMap kEmptyCtes;
-  WindowRuntime runtime{.context = context,
-                        .outer = nullptr,
-                        .ctes = &kEmptyCtes,
-                        .schema = &schema,
-                        .uniform_cell_types = false};
-  std::vector<size_t> ordered(rows.size());
+  const WindowRuntime runtime =
+      MakeRuntime(context, nullptr, kEmptyCtes, schema);
+  vector<size_t> ordered(rows.size());
   for (size_t i = 0; i < rows.size(); ++i) {
     ordered[i] = i;
   }
   WindowOrderValues order_values;
-  if ((window.exclusion == WindowFrameExclusion::kGroup ||
-       window.exclusion == WindowFrameExclusion::kTies) &&
+  if ((window.exclusion == WFE::kGroup || window.exclusion == WFE::kTies) &&
       !window.order_by.empty()) {
     order_values = WindowOrderValues(rows.size(), window.order_by.size());
     for (size_t i = 0; i < rows.size(); ++i) {
@@ -5789,29 +3594,23 @@ StatusOr<Value> ComputeWindowSingleRowFrame(
 
 namespace {
 
-std::string WindowPartitionOnlyKey(const WindowFunctionCallExpression& window) {
-  std::string key;
+string WindowPartitionOnlyKey(const WExpr& window) {
+  string key = "P:";
   key.reserve(64);
-  key.append("P:");
-  for (const Expression& expression : window.partition_by) {
-    key.append(expression ? expression->ToString() : "(null)");
-    key.push_back('|');
+  for (const Expression& expr : window.partition_by) {
+    const string s = expr ? expr->ToString() : "(null)";
+    key.append(std::to_string(s.size())).push_back(':');
+    key.append(s).push_back('|');
   }
   return key;
 }
 
-bool IsFoldableWholePartitionAgg(const WindowFunctionCallExpression& window) {
-  if (!window.order_by.empty() || window.has_frame || window.distinct ||
-      window.where_filter || !window.inner_order_by.empty() ||
-      window.inner_limit || window.exclusion != WindowFrameExclusion::kNone) {
-    return false;
-  }
-  const std::string& fn = window.function;
-  return fn == "SUM" || fn == "AVG" || fn == "MIN" || fn == "MAX" ||
-         fn == "COUNT";
+bool IsFoldableWholePartitionAgg(const WExpr& window) {
+  return window.order_by.empty() && !window.has_frame &&
+         IsPlainWindowMeta(window) && IsPlainPrefixOp(window.function);
 }
 
-enum class CoEvalKind : uint8_t {
+enum class CoEvalOp : uint8_t {
   kRowNumber,
   kRank,
   kDenseRank,
@@ -5819,505 +3618,197 @@ enum class CoEvalKind : uint8_t {
   kCumeDist,
   kCountStar,
   kCountCol,
-  kSumInt64,
-  kAvgInt64,
-  kMinInt64,
-  kMaxInt64,
-  kSumDouble,
-  kAvgDouble,
-  kMinDouble,
-  kMaxDouble,
+  kSum,
+  kAvg,
+  kMin,
+  kMax,
 };
 
 struct CoEvalTask {
   size_t output_idx{0};
-  CoEvalKind kind{CoEvalKind::kRowNumber};
+  CoEvalOp op{CoEvalOp::kRowNumber};
   PrefixFrameMode mode{PrefixFrameMode::kRows};
+  bool is_double{false};
   size_t col_slot{0};
+  CoEvalTask(size_t oi, CoEvalOp o, PrefixFrameMode m, bool d, size_t c)
+      : output_idx(oi), op(o), mode(m), is_double(d), col_slot(c) {}
 };
 
 struct CoEvalState {
-  int64_t count{0};
-  int64_t int_acc{0};
-  double dbl_acc{0.0};
-  bool has_best{false};
-  bool best_nan{false};
-
-  void Reset() {
-    count = 0;
-    int_acc = 0;
-    dbl_acc = 0.0;
-    has_best = false;
-    best_nan = false;
-  }
+  int64_t count{0}, int_acc{0};
+  I128 int128_acc{0};
+  NeumaierSum dbl_acc;
+  bool has_best{false}, best_nan{false};
 };
 
-std::optional<CoEvalTask> TryClassifyCoEvalTask(
-    const WindowFunctionCallExpression& window, const Schema& schema,
-    size_t output_idx, bool folded_unordered) {
-  const std::string& fn = window.function;
-  if (!folded_unordered && !window.where_filter && !window.distinct &&
-      window.inner_order_by.empty() && !window.inner_limit &&
-      window.exclusion == WindowFrameExclusion::kNone) {
-    if (fn == "ROW_NUMBER") {
-      return CoEvalTask{.output_idx = output_idx,
-                        .kind = CoEvalKind::kRowNumber,
-                        .mode = PrefixFrameMode::kRows,
-                        .col_slot = 0};
-    }
-    if (fn == "RANK") {
-      return CoEvalTask{.output_idx = output_idx,
-                        .kind = CoEvalKind::kRank,
-                        .mode = PrefixFrameMode::kPeer,
-                        .col_slot = 0};
-    }
-    if (fn == "DENSE_RANK") {
-      return CoEvalTask{.output_idx = output_idx,
-                        .kind = CoEvalKind::kDenseRank,
-                        .mode = PrefixFrameMode::kPeer,
-                        .col_slot = 0};
-    }
-    if (fn == "PERCENT_RANK") {
-      return CoEvalTask{.output_idx = output_idx,
-                        .kind = CoEvalKind::kPercentRank,
-                        .mode = PrefixFrameMode::kPeer,
-                        .col_slot = 0};
-    }
-    if (fn == "CUME_DIST") {
-      return CoEvalTask{.output_idx = output_idx,
-                        .kind = CoEvalKind::kCumeDist,
-                        .mode = PrefixFrameMode::kPeer,
-                        .col_slot = 0};
+optional<CoEvalTask> TryClassifyCoEvalTask(const WExpr& window,
+                                           const Schema& schema,
+                                           size_t output_idx,
+                                           bool folded_unordered) {
+  const string& fn = window.function;
+  if (!folded_unordered && IsPlainWindowMeta(window)) {
+    static constexpr std::array<
+        std::tuple<const char*, CoEvalOp, PrefixFrameMode>, 5>
+        kRanks{
+            {{"ROW_NUMBER", CoEvalOp::kRowNumber, PrefixFrameMode::kRows},
+             {"RANK", CoEvalOp::kRank, PrefixFrameMode::kPeer},
+             {"DENSE_RANK", CoEvalOp::kDenseRank, PrefixFrameMode::kPeer},
+             {"PERCENT_RANK", CoEvalOp::kPercentRank, PrefixFrameMode::kPeer},
+             {"CUME_DIST", CoEvalOp::kCumeDist, PrefixFrameMode::kPeer}}};
+    for (const auto& [name, op, mode] : kRanks) {
+      if (fn == name) {
+        return CoEvalTask{output_idx, op, mode, false, 0};
+      }
     }
   }
-
-  // COUNT(*) with prefix or whole-partition frame.
-  const bool is_count_star =
-      fn == "COUNT" && !window.distinct && !window.where_filter &&
-      window.inner_order_by.empty() && !window.inner_limit &&
-      window.exclusion == WindowFrameExclusion::kNone &&
-      (window.args.empty() ||
-       (window.args.size() == 1 && window.args[0] &&
-        window.args[0]->Type() == TypeTag::kColumnValue &&
-        window.args[0]->AsColumnValue().GetColumnName().name == "*"));
-  if (is_count_star) {
-    const bool whole_partition = !window.has_frame && window.order_by.empty();
-    const bool prefix_frame =
-        !window.has_frame ||
-        (window.frame_start.type == WindowFrameBoundType::kUnboundedPreceding &&
-         window.frame_end.type == WindowFrameBoundType::kCurrentRow &&
-         !window.frame_start.offset && !window.frame_end.offset);
-    if ((whole_partition || prefix_frame) &&
-        (window.frame_unit != WindowFrameUnit::kGroups ||
-         !window.order_by.empty())) {
-      return CoEvalTask{.output_idx = output_idx,
-                        .kind = CoEvalKind::kCountStar,
-                        .mode = ClassifyPrefixFrame(window),
-                        .col_slot = 0};
-    }
+  if (IsCountStarWindow(window) && HasPrefixWindowShape(window)) {
+    return CoEvalTask{output_idx, CoEvalOp::kCountStar,
+                      ClassifyPrefixFrame(window), false, 0};
   }
-
-  std::optional<size_t> slot;
-  if (!IsPrefixWindowEligible(window, schema, &slot) || !slot.has_value()) {
+  optional<size_t> slot;
+  if (!IsPrefixWindowEligible(window, schema, &slot) || !slot) {
     return std::nullopt;
   }
   const PrefixFrameMode mode = ClassifyPrefixFrame(window);
   const PrefixOp op = ClassifyPrefixOp(fn);
   if (op == PrefixOp::kCount) {
-    return CoEvalTask{.output_idx = output_idx,
-                      .kind = CoEvalKind::kCountCol,
-                      .mode = mode,
-                      .col_slot = *slot};
+    return CoEvalTask{output_idx, CoEvalOp::kCountCol, mode, false, *slot};
   }
   const Column& col = schema.GetColumn(*slot);
-  if (col.IsUnsigned()) {
+  if (col.IsUnsigned() ||
+      (col.Type() != VT::kInt64 && col.Type() != VT::kDouble)) {
     return std::nullopt;
   }
-  if (col.Type() == ValueType::kInt64) {
-    switch (op) {
-      case PrefixOp::kSum:
-        return CoEvalTask{.output_idx = output_idx,
-                          .kind = CoEvalKind::kSumInt64,
-                          .mode = mode,
-                          .col_slot = *slot};
-      case PrefixOp::kAvg:
-        return CoEvalTask{.output_idx = output_idx,
-                          .kind = CoEvalKind::kAvgInt64,
-                          .mode = mode,
-                          .col_slot = *slot};
-      case PrefixOp::kMin:
-        return CoEvalTask{.output_idx = output_idx,
-                          .kind = CoEvalKind::kMinInt64,
-                          .mode = mode,
-                          .col_slot = *slot};
-      case PrefixOp::kMax:
-        return CoEvalTask{.output_idx = output_idx,
-                          .kind = CoEvalKind::kMaxInt64,
-                          .mode = mode,
-                          .col_slot = *slot};
-      default:
-        return std::nullopt;
-    }
-  }
-  if (col.Type() == ValueType::kDouble) {
-    switch (op) {
-      case PrefixOp::kSum:
-        return CoEvalTask{.output_idx = output_idx,
-                          .kind = CoEvalKind::kSumDouble,
-                          .mode = mode,
-                          .col_slot = *slot};
-      case PrefixOp::kAvg:
-        return CoEvalTask{.output_idx = output_idx,
-                          .kind = CoEvalKind::kAvgDouble,
-                          .mode = mode,
-                          .col_slot = *slot};
-      case PrefixOp::kMin:
-        return CoEvalTask{.output_idx = output_idx,
-                          .kind = CoEvalKind::kMinDouble,
-                          .mode = mode,
-                          .col_slot = *slot};
-      case PrefixOp::kMax:
-        return CoEvalTask{.output_idx = output_idx,
-                          .kind = CoEvalKind::kMaxDouble,
-                          .mode = mode,
-                          .col_slot = *slot};
-      default:
-        return std::nullopt;
-    }
-  }
-  return std::nullopt;
+  static constexpr std::array<CoEvalOp, 5> kOps{CoEvalOp::kCountCol,
+                                                CoEvalOp::kSum, CoEvalOp::kAvg,
+                                                CoEvalOp::kMin, CoEvalOp::kMax};
+  return CoEvalTask{output_idx, kOps[static_cast<size_t>(op)], mode,
+                    col.Type() == VT::kDouble, *slot};
 }
 
 inline bool AdvanceCoEvalAgg(const CoEvalTask& task, CoEvalState& st,
                              const Row& row) {
-  switch (task.kind) {
-    case CoEvalKind::kCountStar:
-      ++st.count;
-      return true;
-    case CoEvalKind::kCountCol:
-      st.count += static_cast<int64_t>(!row[task.col_slot].IsNull());
-      return true;
-    case CoEvalKind::kSumInt64: {
-      const Value& v = row[task.col_slot];
-      if (v.IsNull()) {
-        return true;
-      }
-      if (v.type != ValueType::kInt64 || v.IsUnsigned()) {
-        return false;
-      }
-      if (__builtin_add_overflow(st.int_acc, v.value.int_value, &st.int_acc)) {
-        return false;
-      }
-      ++st.count;
-      return true;
-    }
-    case CoEvalKind::kAvgInt64: {
-      const Value& v = row[task.col_slot];
-      if (v.IsNull()) {
-        return true;
-      }
-      if (v.type != ValueType::kInt64 || v.IsUnsigned()) {
-        return false;
-      }
-      st.dbl_acc += static_cast<double>(v.value.int_value);
-      ++st.count;
-      return true;
-    }
-    case CoEvalKind::kMinInt64:
-    case CoEvalKind::kMaxInt64: {
-      const Value& v = row[task.col_slot];
-      if (v.IsNull()) {
-        return true;
-      }
-      if (v.type != ValueType::kInt64 || v.IsUnsigned()) {
-        return false;
-      }
-      const int64_t cur = v.value.int_value;
-      if (!st.has_best) {
-        st.has_best = true;
-        st.int_acc = cur;
-      } else if (task.kind == CoEvalKind::kMinInt64 ? (cur < st.int_acc)
-                                                    : (cur > st.int_acc)) {
-        st.int_acc = cur;
-      }
-      return true;
-    }
-    case CoEvalKind::kSumDouble:
-    case CoEvalKind::kAvgDouble: {
-      const Value& v = row[task.col_slot];
-      if (v.IsNull()) {
-        return true;
-      }
-      if (v.type != ValueType::kDouble || v.IsUnsigned()) {
-        return false;
-      }
-      st.dbl_acc += v.value.double_value;
-      ++st.count;
-      return true;
-    }
-    case CoEvalKind::kMinDouble:
-    case CoEvalKind::kMaxDouble: {
-      const Value& v = row[task.col_slot];
-      if (v.IsNull()) {
-        return true;
-      }
-      if (v.type != ValueType::kDouble) {
-        return false;
-      }
-      const double cur = v.value.double_value;
-      const bool cur_nan = std::isnan(cur);
-      if (!st.has_best) {
-        st.has_best = true;
-        st.dbl_acc = cur;
-        st.best_nan = cur_nan;
-      } else if (!st.best_nan &&
-                 (cur_nan ||
-                  (task.kind == CoEvalKind::kMinDouble ? (cur < st.dbl_acc)
-                                                       : (cur > st.dbl_acc)))) {
-        st.dbl_acc = cur;
-        st.best_nan = cur_nan;
-      }
-      return true;
-    }
-    default:
-      return true;
+  if (task.op == CoEvalOp::kCountStar) {
+    ++st.count;
+    return true;
   }
+  const Value& v = row[task.col_slot];
+  if (task.op == CoEvalOp::kCountCol) {
+    st.count += static_cast<int64_t>(!v.IsNull());
+    return true;
+  }
+  if (v.IsNull()) {
+    return true;
+  }
+  if (!task.is_double) {
+    if (v.type != VT::kInt64 || v.IsUnsigned()) {
+      return false;
+    }
+    const int64_t iv = v.value.int_value;
+    if (task.op == CoEvalOp::kSum) {
+      if (__builtin_add_overflow(st.int_acc, iv, &st.int_acc)) {
+        return false;
+      }
+      ++st.count;
+    } else if (task.op == CoEvalOp::kAvg) {
+      st.int128_acc += static_cast<I128>(iv);
+      ++st.count;
+    } else if (!st.has_best || (task.op == CoEvalOp::kMin ? iv < st.int_acc
+                                                          : iv > st.int_acc)) {
+      st.has_best = true;
+      st.int_acc = iv;
+    }
+    return true;
+  }
+  if (v.type != VT::kDouble) {
+    return false;
+  }
+  if (task.op == CoEvalOp::kSum || task.op == CoEvalOp::kAvg) {
+    if (v.IsUnsigned()) {
+      return false;
+    }
+    st.dbl_acc.Add(v.value.double_value);
+    ++st.count;
+  } else {
+    UpdateDoubleExtreme(task.op == CoEvalOp::kMin, st.has_best, st.best_nan,
+                        st.dbl_acc.sum, v.value.double_value);
+  }
+  return true;
 }
 
 inline Value FinalizeCoEvalAgg(const CoEvalTask& task, const CoEvalState& st) {
-  switch (task.kind) {
-    case CoEvalKind::kCountStar:
-    case CoEvalKind::kCountCol:
-      return Value(st.count);
-    case CoEvalKind::kSumInt64:
-      return st.count == 0 ? Value() : Value(st.int_acc);
-    case CoEvalKind::kAvgInt64:
-    case CoEvalKind::kAvgDouble:
-      return st.count == 0 ? Value()
-                           : Value(st.dbl_acc / static_cast<double>(st.count));
-    case CoEvalKind::kSumDouble:
-      return st.count == 0 ? Value() : Value(st.dbl_acc);
-    case CoEvalKind::kMinInt64:
-    case CoEvalKind::kMaxInt64:
-      return st.has_best ? Value(st.int_acc) : Value();
-    case CoEvalKind::kMinDouble:
-    case CoEvalKind::kMaxDouble:
-      return st.has_best ? Value(st.dbl_acc) : Value();
-    default:
-      return {};
+  if (task.op == CoEvalOp::kCountStar || task.op == CoEvalOp::kCountCol) {
+    return Value(st.count);
   }
+  if (task.op == CoEvalOp::kMin || task.op == CoEvalOp::kMax) {
+    return !st.has_best
+               ? Value()
+               : (task.is_double ? Value(st.dbl_acc.sum) : Value(st.int_acc));
+  }
+  if (st.count == 0) {
+    return {};
+  }
+  if (!task.is_double) {
+    return task.op == CoEvalOp::kAvg
+               ? Value(FinalizeWindowInt128Avg(st.int128_acc, st.count))
+               : Value(st.int_acc);
+  }
+  return Value(task.op == CoEvalOp::kAvg
+                   ? st.dbl_acc.Result() / static_cast<double>(st.count)
+                   : st.dbl_acc.Result());
 }
 
-}  // namespace
+struct CoEvalGroup {
+  const WExpr* representative{nullptr};
+  bool need_order_values{false}, need_peer_end{false};
+  vector<size_t> member_indices;
+  vector<bool> folded_unordered;
+  explicit CoEvalGroup(const WExpr* r) : representative(r) {}
+};
 
-Status ComputeWindowColumns(
-    TransactionContext& context,
-    const std::vector<const WindowFunctionCallExpression*>& windows,
-    std::vector<Row>& rows, const Schema& schema, const Scope* outer,
-    const CteMap& ctes, std::vector<std::vector<Value>>* outputs,
-    bool enable_coeval) {
-  outputs->assign(windows.size(), {});
-  if (windows.empty() || rows.empty()) {
-    return Status::kSuccess;
+Status RunCoEvalGroupTasks(const WLayout& layout, span<const CoEvalTask> tasks,
+                           const vector<Row>& rows,
+                           vector<vector<Value>>* outputs,
+                           vector<size_t>& fallback_indices) {
+  const size_t n = rows.size(), num_tasks = tasks.size();
+  bool any_whole = false, any_peer = false;
+  for (const CoEvalTask& task : tasks) {
+    (*outputs)[task.output_idx].assign(n, Value());
+    any_whole |= (task.mode == PrefixFrameMode::kWholePartition);
+    any_peer |= (task.mode == PrefixFrameMode::kPeer);
   }
+  vector<PaddedAtomicBool> task_failed(num_tasks);
+  const size_t workers = ParallelPartitionWorkers(n, layout.partitions.size());
+  vector<vector<CoEvalState>> worker_states(workers,
+                                            vector<CoEvalState>(num_tasks));
+  vector<vector<uint8_t>> worker_failed(workers, vector<uint8_t>(num_tasks, 0));
 
-  if (!enable_coeval) {
-    // Legacy per-window path (retained for A/B benchmarking).
-    const auto cache_key = [](const WindowFunctionCallExpression& window) {
-      bool need_peer_end = true;
-      const bool need_order_values =
-          WindowLayoutNeedsOrderValues(window, &need_peer_end);
-      std::string key = WindowLayoutKey(window);
-      key.append(need_order_values ? "|V" : "|v");
-      key.append(need_peer_end ? "|P" : "|p");
-      return key;
-    };
-    struct Requirement {
-      bool order_values{false};
-      bool peer_end{false};
-    };
-    std::unordered_map<std::string, Requirement> requirements;
-    for (const WindowFunctionCallExpression* window : windows) {
-      Requirement& req = requirements[cache_key(*window)];
-      bool need_peer_end = true;
-      req.order_values |= WindowLayoutNeedsOrderValues(*window, &need_peer_end);
-      req.peer_end |= need_peer_end;
-    }
-    WindowRuntime runtime{.context = context,
-                          .outer = outer,
-                          .ctes = &ctes,
-                          .schema = &schema,
-                          .uniform_cell_types = false};
-    std::unordered_map<std::string, WindowOrderLayout> layouts;
-    for (size_t i = 0; i < windows.size(); ++i) {
-      const std::string key = cache_key(*windows[i]);
-      auto it = layouts.find(key);
-      if (it == layouts.end()) {
-        const Requirement req = requirements.at(key);
-        ASSIGN_OR_RETURN(
-            WindowOrderLayout, built,
-            (BuildWindowOrderLayout(*windows[i], rows, runtime, std::nullopt,
-                                    req.order_values, req.peer_end)));
-        it = layouts.emplace(key, std::move(built)).first;
-      }
-      RETURN_IF_FAIL(ComputeOneWindowImpl(context, *windows[i], rows, schema,
-                                          outer, ctes, &(*outputs)[i],
-                                          &it->second, false));
-    }
-    return Status::kSuccess;
-  }
-
-  // PVLDB'26 Window Function Co-Evaluation (Lindner, Naumann, Lerner):
-  // 1. Validate all calls upfront in deterministic call order.
-  for (const WindowFunctionCallExpression* window : windows) {
-    RETURN_IF_FAIL(ValidateWindowFunctionCall(*window));
-  }
-
-  // 2. Group calls by exact PARTITION BY / ORDER BY key (taking the union of
-  //    order_values and peer_end requirements without splitting by flags), and
-  //    fold compatible unordered whole-partition aggregates OVER (PARTITION BY
-  //    k) into an existing ordered group sharing the same PARTITION BY key.
-  struct CoEvalGroup {
-    const WindowFunctionCallExpression* representative{nullptr};
-    bool need_order_values{false};
-    bool need_peer_end{false};
-    std::vector<size_t> member_indices{};
-    std::vector<bool> folded_unordered{};
-  };
-  std::vector<CoEvalGroup> groups;
-  std::unordered_map<std::string, size_t> layout_key_to_group;
-  std::unordered_map<std::string, size_t> part_key_to_ordered_group;
-
-  // Pass A: place all ordered calls first so unordered calls can fold into
-  // them.
-  for (size_t i = 0; i < windows.size(); ++i) {
-    const WindowFunctionCallExpression* w = windows[i];
-    if (w->order_by.empty()) {
-      continue;
-    }
-    const std::string lkey = WindowLayoutKey(*w);
-    auto [it, inserted] = layout_key_to_group.emplace(lkey, groups.size());
-    if (inserted) {
-      groups.push_back(CoEvalGroup{.representative = w});
-      part_key_to_ordered_group.try_emplace(WindowPartitionOnlyKey(*w),
-                                            it->second);
-    }
-    CoEvalGroup& grp = groups[it->second];
-    bool win_peer = true;
-    const bool win_vals = WindowLayoutNeedsOrderValues(*w, &win_peer);
-    grp.need_order_values |= win_vals;
-    grp.need_peer_end |= win_peer;
-    grp.member_indices.push_back(i);
-    grp.folded_unordered.push_back(false);
-  }
-
-  // Pass B: place unordered calls, folding whole-partition aggregates into a
-  // compatible ordered group whenever one shares the exact PARTITION BY key.
-  for (size_t i = 0; i < windows.size(); ++i) {
-    const WindowFunctionCallExpression* w = windows[i];
-    if (!w->order_by.empty()) {
-      continue;
-    }
-    if (IsFoldableWholePartitionAgg(*w)) {
-      const auto pit =
-          part_key_to_ordered_group.find(WindowPartitionOnlyKey(*w));
-      if (pit != part_key_to_ordered_group.end()) {
-        CoEvalGroup& grp = groups[pit->second];
-        grp.member_indices.push_back(i);
-        grp.folded_unordered.push_back(true);
-        continue;
-      }
-    }
-    const std::string lkey = WindowLayoutKey(*w);
-    auto [it, inserted] = layout_key_to_group.emplace(lkey, groups.size());
-    if (inserted) {
-      groups.push_back(CoEvalGroup{.representative = w});
-    }
-    CoEvalGroup& grp = groups[it->second];
-    bool win_peer = true;
-    const bool win_vals = WindowLayoutNeedsOrderValues(*w, &win_peer);
-    grp.need_order_values |= win_vals;
-    grp.need_peer_end |= win_peer;
-    grp.member_indices.push_back(i);
-    grp.folded_unordered.push_back(false);
-  }
-
-  WindowRuntime runtime{.context = context,
-                        .outer = outer,
-                        .ctes = &ctes,
-                        .schema = &schema,
-                        .uniform_cell_types = false};
-  const size_t n = rows.size();
-
-  // 3. Build one layout per co-evaluation group and run a single fused
-  //    partition-parallel pass over all co-evaluable tasks in that group.
-  for (const CoEvalGroup& grp : groups) {
-    ASSIGN_OR_RETURN(WindowOrderLayout, layout,
-                     (BuildWindowOrderLayout(
-                         *grp.representative, rows, runtime, std::nullopt,
-                         grp.need_order_values, grp.need_peer_end)));
-
-    std::vector<CoEvalTask> tasks;
-    std::vector<size_t> fallback_indices;
-    tasks.reserve(grp.member_indices.size());
-    for (size_t j = 0; j < grp.member_indices.size(); ++j) {
-      const size_t idx = grp.member_indices[j];
-      if (auto task = TryClassifyCoEvalTask(*windows[idx], schema, idx,
-                                            grp.folded_unordered[j])) {
-        tasks.push_back(*task);
-      } else {
-        fallback_indices.push_back(idx);
-      }
-    }
-
-    if (!tasks.empty()) {
-      for (const CoEvalTask& task : tasks) {
-        (*outputs)[task.output_idx].assign(n, Value());
-      }
-      bool any_whole = false;
-      bool any_peer_task = false;
-      for (const CoEvalTask& task : tasks) {
-        if (task.mode == PrefixFrameMode::kWholePartition) {
-          any_whole = true;
-        } else if (task.mode == PrefixFrameMode::kPeer) {
-          any_peer_task = true;
-        }
-      }
-
-      const size_t num_tasks = tasks.size();
-      std::vector<std::atomic<bool>> task_failed(num_tasks);
-      for (auto& flag : task_failed) {
-        flag.store(false, std::memory_order_relaxed);
-      }
-
-      const size_t workers =
-          (n >= 16384 && layout.partitions.size() > 1)
-              ? std::min<size_t>({8, layout.partitions.size(),
-                                  QueryParallelWorkerLimit(
-                                      std::thread::hardware_concurrency())})
-              : 1;
-
-      auto eval_partition = [&](size_t p, std::vector<CoEvalState>& states) {
-        const auto& partition = layout.partitions[p];
-        const std::span<const size_t> ordered = layout.Ordered(partition);
+  RETURN_IF_FAIL(ForEachPartitionParallel(
+      workers, layout.partitions.size(), [&](size_t worker, size_t p) -> bool {
+        auto& states = worker_states[worker];
+        auto& lfailed = worker_failed[worker];
+        const auto& part = layout.partitions[p];
+        const span<const size_t> ordered = layout.Ordered(part);
         const size_t m = ordered.size();
         if (m == 0) {
-          return;
+          return true;
         }
-        const auto& peer_end = partition.peer_end;
-        const bool has_peers = any_peer_task && peer_end.size() == m;
-        for (CoEvalState& st : states) {
-          st.Reset();
+        const auto& peer_end = part.peer_end;
+        const bool has_peers = any_peer && peer_end.size() == m;
+        for (size_t t = 0; t < num_tasks; ++t) {
+          states[t] = CoEvalState{};
+          if (lfailed[t] == 0 && task_failed[t].value.load(kRelaxed)) {
+            lfailed[t] = 1;
+          }
         }
-
-        size_t peer_start = 0;
-        size_t cur_peer_end = 0;
+        size_t peer_start = 0, cur_peer_end = 0;
         int64_t dense_rank = 0;
         const double denom = m > 1 ? static_cast<double>(m - 1) : 1.0;
-        // Match the scalar CUME_DIST division exactly (e.g. 3/5).
-        const auto partition_size = static_cast<double>(m);
-
+        const auto psize = static_cast<double>(m);
         for (size_t k = 0; k < m; ++k) {
+          if ((k & 4095U) == 0 && TimedOut()) {
+            return false;
+          }
           const size_t row_idx = ordered[k];
           const Row& row = rows[row_idx];
           if (has_peers && (k == 0 || k > cur_peer_end)) {
@@ -6326,35 +3817,35 @@ Status ComputeWindowColumns(
             ++dense_rank;
           }
           const bool at_peer_end = has_peers && (k == cur_peer_end);
-
           for (size_t t = 0; t < num_tasks; ++t) {
-            if (task_failed[t].load(std::memory_order_relaxed)) {
+            if (lfailed[t] != 0) {
               continue;
             }
             const CoEvalTask& task = tasks[t];
-            switch (task.kind) {
-              case CoEvalKind::kRowNumber:
+            switch (task.op) {
+              case CoEvalOp::kRowNumber:
                 (*outputs)[task.output_idx][row_idx] =
                     Value(static_cast<int64_t>(k + 1));
                 break;
-              case CoEvalKind::kRank:
+              case CoEvalOp::kRank:
                 (*outputs)[task.output_idx][row_idx] =
                     Value(static_cast<int64_t>(peer_start + 1));
                 break;
-              case CoEvalKind::kDenseRank:
+              case CoEvalOp::kDenseRank:
                 (*outputs)[task.output_idx][row_idx] = Value(dense_rank);
                 break;
-              case CoEvalKind::kPercentRank:
+              case CoEvalOp::kPercentRank:
                 (*outputs)[task.output_idx][row_idx] =
                     Value(static_cast<double>(peer_start) / denom);
                 break;
-              case CoEvalKind::kCumeDist:
-                (*outputs)[task.output_idx][row_idx] = Value(
-                    static_cast<double>(cur_peer_end + 1) / partition_size);
+              case CoEvalOp::kCumeDist:
+                (*outputs)[task.output_idx][row_idx] =
+                    Value(static_cast<double>(cur_peer_end + 1) / psize);
                 break;
-              default: {
+              default:
                 if (!AdvanceCoEvalAgg(task, states[t], row)) {
-                  task_failed[t].store(true, std::memory_order_relaxed);
+                  lfailed[t] = 1;
+                  task_failed[t].value.store(true, kRelaxed);
                   break;
                 }
                 if (task.mode == PrefixFrameMode::kRows) {
@@ -6368,51 +3859,154 @@ Status ComputeWindowColumns(
                   }
                 }
                 break;
-              }
             }
           }
         }
-
         if (any_whole) {
           for (size_t t = 0; t < num_tasks; ++t) {
             const CoEvalTask& task = tasks[t];
             if (task.mode != PrefixFrameMode::kWholePartition ||
-                task_failed[t].load(std::memory_order_relaxed)) {
+                lfailed[t] != 0 || task_failed[t].value.load(kRelaxed)) {
               continue;
             }
             const Value val = FinalizeCoEvalAgg(task, states[t]);
             auto& out_col = (*outputs)[task.output_idx];
             for (size_t k = 0; k < m; ++k) {
+              if ((k & 4095U) == 0 && TimedOut()) {
+                return false;
+              }
               out_col[ordered[k]] = val;
             }
           }
         }
-      };
+        return true;
+      }));
+  for (size_t t = 0; t < num_tasks; ++t) {
+    if (task_failed[t].value.load(kRelaxed)) {
+      fallback_indices.push_back(tasks[t].output_idx);
+    }
+  }
+  return Status::kSuccess;
+}
 
-      if (workers > 1) {
-        RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
-          std::vector<CoEvalState> states(num_tasks);
-          for (size_t p = worker; p < layout.partitions.size(); p += workers) {
-            eval_partition(p, states);
-          }
-        }));
-      } else {
-        std::vector<CoEvalState> states(num_tasks);
-        for (size_t p = 0; p < layout.partitions.size(); ++p) {
-          eval_partition(p, states);
-        }
+Status RunLayoutCachedFallbackWindows(
+    TransactionContext& context, span<const WExpr* const> win_nodes,
+    vector<Row>& rows, const Schema& base_schema, const Scope* outer,
+    const CteMap& ctes, bool uniform_cell_types,
+    std::unordered_map<string, WLayout>& layouts,
+    vector<vector<Value>>* computed, bool split_by_reqs = false) {
+  computed->resize(win_nodes.size());
+  const WindowRuntime runtime =
+      MakeRuntime(context, outer, ctes, base_schema, uniform_cell_types);
+  for (size_t w = 0; w < win_nodes.size(); ++w) {
+    const WExpr* wn = win_nodes[w];
+    bool need_peer = split_by_reqs;
+    const bool split_vals =
+        split_by_reqs ? WindowLayoutNeedsOrderValues(*wn, &need_peer) : false;
+    const string base_key = WindowLayoutKey(*wn);
+    const string lkey = split_by_reqs ? (base_key + (split_vals ? "|V" : "|v") +
+                                         (need_peer ? "|P" : "|p"))
+                                      : base_key;
+    auto [lit, ins] = layouts.try_emplace(lkey);
+    if (ins) {
+      bool need_vals = split_vals;
+      if (!split_by_reqs) {
+        need_peer = false;
+        CollectLayoutRequirements(win_nodes, base_key, &need_vals, &need_peer);
       }
+      ASSIGN_OR_RETURN(
+          WLayout, built,
+          BuildWindowOrderLayout(*wn, rows, runtime, need_vals, need_peer));
+      lit->second = std::move(built);
+    }
+    RETURN_IF_FAIL(ComputeOneWindowImpl(context, *wn, rows, base_schema, outer,
+                                        ctes, &(*computed)[w], &lit->second,
+                                        uniform_cell_types));
+  }
+  return Status::kSuccess;
+}
 
-      for (size_t t = 0; t < num_tasks; ++t) {
-        if (task_failed[t].load(std::memory_order_relaxed)) {
-          fallback_indices.push_back(tasks[t].output_idx);
-        }
+}  // namespace
+
+Status ComputeWindowColumns(
+    TransactionContext& context,
+    const vector<const WindowFunctionCallExpression*>& windows,
+    vector<Row>& rows, const Schema& schema, const Scope* outer,
+    const CteMap& ctes, vector<vector<Value>>* outputs, bool enable_coeval) {
+  outputs->assign(windows.size(), {});
+  if (windows.empty() || rows.empty()) {
+    return Status::kSuccess;
+  }
+  if (!enable_coeval) {
+    std::unordered_map<string, WLayout> layouts;
+    return RunLayoutCachedFallbackWindows(context, windows, rows, schema, outer,
+                                          ctes, false, layouts, outputs,
+                                          /*split_by_reqs=*/true);
+  }
+  const WindowRuntime runtime = MakeRuntime(context, outer, ctes, schema);
+  for (const auto* w : windows) {
+    RETURN_IF_FAIL(ValidateWindowFunctionCall(*w));
+  }
+  vector<CoEvalGroup> groups;
+  std::unordered_map<string, size_t> lkey_map, pkey_map;
+  auto add_to_grp = [&](size_t idx, size_t gi, bool folded, bool upd_flags) {
+    CoEvalGroup& grp = groups[gi];
+    if (upd_flags) {
+      bool wp = true;
+      grp.need_order_values |= WindowLayoutNeedsOrderValues(*windows[idx], &wp);
+      grp.need_peer_end |= wp;
+    }
+    grp.member_indices.push_back(idx);
+    grp.folded_unordered.push_back(folded);
+  };
+  auto assign_group = [&](size_t i, const WExpr* w, bool record_pkey) {
+    auto [it, ins] = lkey_map.emplace(WindowLayoutKey(*w), groups.size());
+    if (ins) {
+      groups.emplace_back(w);
+      if (record_pkey) {
+        pkey_map.try_emplace(WindowPartitionOnlyKey(*w), it->second);
       }
     }
-
-    // Evaluate any non-co-evaluable or overflowed/mixed-type calls in
-    // deterministic call order, still reusing the shared layout.
-    std::sort(fallback_indices.begin(), fallback_indices.end());
+    add_to_grp(i, it->second, false, true);
+  };
+  for (bool pass_ordered : {true, false}) {
+    for (size_t i = 0; i < windows.size(); ++i) {
+      const auto* w = windows[i];
+      if (w->order_by.empty() == pass_ordered) {
+        continue;
+      }
+      if (!pass_ordered && IsFoldableWholePartitionAgg(*w)) {
+        if (const auto pit = pkey_map.find(WindowPartitionOnlyKey(*w));
+            pit != pkey_map.end()) {
+          add_to_grp(i, pit->second, true, false);
+          continue;
+        }
+      }
+      assign_group(i, w, pass_ordered);
+    }
+  }
+  for (const CoEvalGroup& grp : groups) {
+    ASSIGN_OR_RETURN(
+        WLayout, layout,
+        BuildWindowOrderLayout(*grp.representative, rows, runtime,
+                               grp.need_order_values, grp.need_peer_end));
+    vector<CoEvalTask> tasks;
+    vector<size_t> fallback_indices;
+    tasks.reserve(grp.member_indices.size());
+    for (size_t j = 0; j < grp.member_indices.size(); ++j) {
+      const size_t idx = grp.member_indices[j];
+      if (auto task = TryClassifyCoEvalTask(*windows[idx], schema, idx,
+                                            grp.folded_unordered[j])) {
+        tasks.push_back(*task);
+      } else {
+        fallback_indices.push_back(idx);
+      }
+    }
+    if (!tasks.empty()) {
+      RETURN_IF_FAIL(
+          RunCoEvalGroupTasks(layout, tasks, rows, outputs, fallback_indices));
+    }
+    R::sort(fallback_indices);
     for (size_t idx : fallback_indices) {
       RETURN_IF_FAIL(ComputeOneWindowImpl(context, *windows[idx], rows, schema,
                                           outer, ctes, &(*outputs)[idx],
@@ -6430,30 +4024,23 @@ Status FinalizeWindowedStatement(TransactionContext& context,
                                  const ReplacementMap& replacements,
                                  size_t hidden_count, Relation&& window_output,
                                  WindowedInput* result) {
-  std::vector<NamedExpression> rewritten_select;
-  rewritten_select.reserve(statement.SelectList().size());
-  QualifyAliasMap aliases;
-  aliases.entries.reserve(statement.SelectList().size());
-  for (const NamedExpression& projection : statement.SelectList()) {
-    Expression rebuilt = Rebuild(projection.expression, replacements);
-    rewritten_select.emplace_back(projection.name, rebuilt);
-    aliases.Add(projection.name, rebuilt);
+  vector<NamedExpression> sel;
+  sel.reserve(statement.SelectList().size());
+  for (const NamedExpression& proj : statement.SelectList()) {
+    sel.emplace_back(proj.name, Rebuild(proj.expression, replacements));
   }
-  std::vector<SelectStatement::OrderByTerm> rewritten_order;
-  rewritten_order.reserve(statement.OrderBy().size());
-  for (const SelectStatement::OrderByTerm& term : statement.OrderBy()) {
-    rewritten_order.push_back({Rebuild(term.expression, replacements),
-                               term.ascending, term.nulls_first});
+  vector<SelectStatement::OrderByTerm> ord;
+  ord.reserve(statement.OrderBy().size());
+  for (const auto& term : statement.OrderBy()) {
+    ord.push_back({Rebuild(term.expression, replacements), term.ascending,
+                   term.nulls_first});
   }
-  result->statement->SetSelectList(std::move(rewritten_select));
-  result->statement->SetOrderBy(std::move(rewritten_order));
-
+  result->statement->SetSelectList(std::move(sel));
+  result->statement->SetOrderBy(std::move(ord));
   if (statement.Qualify()) {
-    Status alias_error{Status::kSuccess};
-    Expression qualify =
-        InlineAliases(Rebuild(statement.Qualify(), replacements), aliases,
-                      window_output.schema, &alias_error);
-    RETURN_IF_FAIL(alias_error);
+    ASSIGN_OR_RETURN(
+        Expression, qualify,
+        ResolveQualifyExpr(statement, &replacements, window_output.schema));
     RETURN_IF_FAIL(
         FilterRelation(context, &window_output, {qualify}, outer, ctes));
   }
@@ -6462,713 +4049,240 @@ Status FinalizeWindowedStatement(TransactionContext& context,
   return Status::kSuccess;
 }
 
+template <typename Fn>
+Status ForEachRowWithTimeout(Relation& rel, Fn&& fn) {
+  Status err = Status::kSuccess;
+  size_t row_iter = 0;
+  RETURN_IF_FAIL(rel.ForEachRow([&](const Row& row) {
+    if (!err.ok()) {
+      return;
+    }
+    if ((row_iter++ & 4095U) == 0 && TimedOut()) {
+      err = CheckTimeout();
+      return;
+    }
+    if constexpr (std::is_same_v<std::invoke_result_t<Fn&, const Row&>,
+                                 Status>) {
+      err = fn(row);
+    } else {
+      fn(row);
+    }
+  }));
+  return err;
+}
+
+Status AppendComputedWindowsAndSummarize(
+    span<const WExpr* const> win_nodes, vector<Row>& rows,
+    const vector<vector<Value>>& computed, size_t base_width,
+    size_t append_workers, vector<WindowColTypeSummary>& final_types) {
+  const size_t wc = win_nodes.size();
+  vector<vector<WindowColTypeSummary>> wtypes(append_workers,
+                                              vector<WindowColTypeSummary>(wc));
+  RETURN_IF_FAIL(RunParallelTasks(append_workers, [&](size_t worker) {
+    const size_t begin = rows.size() * worker / append_workers;
+    const size_t end = rows.size() * (worker + 1) / append_workers;
+    for (size_t r = begin; r < end; ++r) {
+      rows[r].values_.reserve(base_width + wc);
+      for (size_t w = 0; w < wc; ++w) {
+        wtypes[worker][w].Observe(computed[w][r]);
+        rows[r].values_.push_back(computed[w][r]);
+      }
+    }
+  }));
+  for (size_t w = 0; w < final_types.size(); ++w) {
+    for (const auto& wt : wtypes) {
+      final_types[w].MergeFrom(wt[w]);
+    }
+  }
+  return Status::kSuccess;
+}
+
+Status FinishAndFinalizeWindowOutput(
+    TransactionContext& context, const SelectStatement& statement,
+    const Scope* outer, const CteMap& ctes, const ReplacementMap& replacements,
+    size_t win_count, size_t base_width, bool input_uniform,
+    vector<Column>& extended_columns,
+    const vector<WindowColTypeSummary>& final_types, Relation& wout,
+    WindowedInput* result) {
+  bool propagated_uniform = input_uniform;
+  const auto win_cols = span<Column>(extended_columns).subspan(base_width);
+  for (size_t w = 0; w < final_types.size(); ++w) {
+    final_types[w].ApplyToColumn(&win_cols[w], &propagated_uniform);
+  }
+  wout.schema = Schema("", std::move(extended_columns));
+  wout.uniform_cell_types = propagated_uniform;
+  RETURN_IF_FAIL(wout.FinishSpill());
+  RETURN_IF_FAIL(wout.GetStatus());
+  return FinalizeWindowedStatement(context, statement, outer, ctes,
+                                   replacements, win_count, std::move(wout),
+                                   result);
+}
+
+StatusOr<WindowedInput> RunPartitionedSpilledWindows(
+    TransactionContext& context, const SelectStatement& statement,
+    Relation&& input, const Scope* outer, const CteMap& ctes,
+    const vector<Expression>& shared_part, span<const WExpr* const> win_nodes,
+    const ReplacementMap& replacements, const Schema& base_schema,
+    vector<Column>& extended_columns,
+    vector<WindowColTypeSummary>& final_types) {
+  constexpr size_t kSpillBuckets = 16;
+  vector<SpillFile> buckets(kSpillBuckets);
+  RETURN_IF_FAIL(ForEachRowWithTimeout(input, [&](const Row& row) -> Status {
+    vector<Value> key;
+    key.reserve(shared_part.size());
+    Scope scope{.row = &row, .schema = &base_schema, .outer = outer};
+    for (const Expression& term : shared_part) {
+      ASSIGN_OR_RETURN(Value, v,
+                       TryEvaluate(term, scope, nullptr, context, ctes));
+      key.push_back(std::move(v));
+    }
+    return buckets[WindowPartitionKeyHash(key) % kSpillBuckets].Append(row);
+  }));
+  for (SpillFile& b : buckets) {
+    RETURN_IF_FAIL(b.FinishWriting());
+  }
+  const size_t base_width = base_schema.ColumnCount(),
+               win_count = win_nodes.size();
+  const bool input_uniform = input.uniform_cell_types;
+  Relation extended(context.execution_runtime());
+  extended.schema = Schema("", extended_columns);
+  CopyExecutionStats(&extended, input);
+  input.ResetContents();
+
+  for (size_t b = 0; b < kSpillBuckets; ++b) {
+    RETURN_IF_FAIL(CheckTimeout());
+    if (buckets[b].Empty()) {
+      buckets[b] = SpillFile{};
+      continue;
+    }
+    ASSIGN_OR_RETURN(SpillFile::RowReader, reader, buckets[b].OpenRowReader());
+    vector<Row> brows;
+    Row row;
+    bool has_row = false;
+    for (size_t iter = 0;; ++iter) {
+      if ((iter & 4095U) == 0) {
+        RETURN_IF_FAIL(CheckTimeout());
+      }
+      RETURN_IF_FAIL(reader.Next(&row, &has_row));
+      if (!has_row) {
+        break;
+      }
+      brows.push_back(std::move(row));
+    }
+    buckets[b] = SpillFile{};
+    if (brows.empty()) {
+      continue;
+    }
+    if (auto* stats = context.execution_runtime()) {
+      stats->window_input_rows += brows.size();
+    }
+    vector<vector<Value>> computed;
+    vector<const WExpr*> wvec(win_nodes.begin(), win_nodes.end());
+    RETURN_IF_FAIL(ComputeWindowColumns(context, wvec, brows, base_schema,
+                                        outer, ctes, &computed));
+    RETURN_IF_FAIL(AppendComputedWindowsAndSummarize(
+        win_nodes, brows, computed, base_width, 1, final_types));
+    for (Row& brow : brows) {
+      extended.AddRow(std::move(brow));
+    }
+  }
+  WindowedInput result;
+  result.statement = std::make_shared<SelectStatement>(statement);
+  RETURN_IF_FAIL(FinishAndFinalizeWindowOutput(
+      context, statement, outer, ctes, replacements, win_count, base_width,
+      input_uniform, extended_columns, final_types, extended, &result));
+  return result;
+}
+
 }  // namespace
 
 StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
                                      const SelectStatement& statement,
                                      Relation&& input, const Scope* outer,
                                      const CteMap& ctes,
-                                     bool allow_window_halo) {
-  double* window_ms = nullptr;
-  if (auto* runtime_stats = context.execution_runtime()) {
-    window_ms = &runtime_stats->window_ms;
-  }
+                                     bool /*allow_window_halo*/) {
+  double* window_ms = context.execution_runtime() != nullptr
+                          ? &context.execution_runtime()->window_ms
+                          : nullptr;
   PhaseTimer window_timer(window_ms);
   WindowedInput result;
   result.statement = std::make_shared<SelectStatement>(statement);
 
   WindowNodeMap windows;
-  for (const NamedExpression& projection : statement.SelectList()) {
-    CollectWindows(projection.expression, &windows);
+  for (const NamedExpression& proj : statement.SelectList()) {
+    CollectWindows(proj.expression, &windows);
   }
-  for (const SelectStatement::OrderByTerm& term : statement.OrderBy()) {
+  for (const auto& term : statement.OrderBy()) {
     CollectWindows(term.expression, &windows);
   }
   CollectWindows(statement.Qualify(), &windows);
   if (windows.empty()) {
     if (statement.Qualify()) {
-      QualifyAliasMap aliases;
-      aliases.entries.reserve(statement.SelectList().size());
-      for (const NamedExpression& projection : statement.SelectList()) {
-        aliases.Add(projection.name, projection.expression);
-      }
-      Status alias_error{Status::kSuccess};
-      Expression qualify = InlineAliases(statement.Qualify(), aliases,
-                                         input.schema, &alias_error);
-      RETURN_IF_FAIL(alias_error);
+      ASSIGN_OR_RETURN(Expression, qualify,
+                       ResolveQualifyExpr(statement, nullptr, input.schema));
       RETURN_IF_FAIL(FilterRelation(context, &input, {qualify}, outer, ctes));
     }
     result.input = std::move(input);
     return result;
   }
-  for (const auto& [window_node, index] : windows) {
-    (void)index;
-    RETURN_IF_FAIL(ValidateWindowFunctionCall(*window_node));
+  for (const auto& [wn, idx] : windows) {
+    (void)idx;
+    RETURN_IF_FAIL(ValidateWindowFunctionCall(*wn));
   }
-
-  std::optional<size_t> rank_bound;
-  static const bool rank_bound_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RANK_BOUND") != nullptr;
-  if (!rank_bound_disabled && windows.size() == 1 && statement.Qualify()) {
-    const auto* window = windows.begin()->first;
-    QualifyAliasMap aliases;
-    for (const auto& projection : statement.SelectList()) {
-      aliases.Add(projection.name, projection.expression);
-    }
-    Status alias_error{Status::kSuccess};
-    const auto qualify =
-        InlineAliases(statement.Qualify(), aliases, input.schema, &alias_error);
-    RETURN_IF_FAIL(alias_error);
-    if (window->function == "RANK" && window->args.empty() &&
-        !window->where_filter && !window->distinct &&
-        window->inner_order_by.empty() && !window->inner_limit &&
-        !window->has_frame && !window->order_by.empty() &&
-        qualify->Type() == TypeTag::kBinaryExp) {
-      const auto& predicate = qualify->AsBinaryExpression();
-      if (AsWindow(predicate.Left()) == window && predicate.Right() &&
-          predicate.Right()->Type() == TypeTag::kConstantValue &&
-          (predicate.Op() == BinaryOperation::kLessThanEquals ||
-           predicate.Op() == BinaryOperation::kLessThan)) {
-        const auto& value = predicate.Right()->AsConstantValue().GetValue();
-        if (value.type == ValueType::kInt64 && !value.IsUnsigned() &&
-            value.value.int_value > 0) {
-          const int64_t bound =
-              value.value.int_value -
-              (predicate.Op() == BinaryOperation::kLessThan ? 1 : 0);
-          if (bound > 0 && std::in_range<size_t>(bound)) {
-            rank_bound = static_cast<size_t>(bound);
-            if (auto* runtime_stats = context.execution_runtime()) {
-              ++runtime_stats->rank_bounds;
-            }
-          }
-        }
-      }
-    }
-  }
-
   RETURN_IF_FAIL(input.FinishSpill());
   RETURN_IF_FAIL(input.GetStatus());
 
-  // Lean proof: lean/TinylambOpt/WindowHalo.lean (window_halo_sound)
-  // When unpartitioned bounded-ROWS window calls share the outer ORDER BY
-  // under a deterministic LIMIT/OFFSET, extract only the sorted halo slice
-  // `[offset - max_preceding, min(n, offset + limit + max_following))` before
-  // running window evaluation.
-  const char* disable_halo_env =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_WINDOW_HALO");
-  if ((disable_halo_env == nullptr || disable_halo_env[0] == '\0' ||
-       disable_halo_env[0] == '0') &&
-      allow_window_halo && !rank_bound && !input.HasSpill() &&
-      statement.HasLimit() && statement.Limit() > 0 && !statement.WithTies() &&
-      !statement.Qualify() && !statement.Distinct() &&
-      !statement.HasDistinctOn() && statement.GroupBy().empty() &&
-      !statement.Having() && !statement.OrderBy().empty() &&
-      statement.Offset() <=
-          std::numeric_limits<size_t>::max() - statement.Limit()) {
-    WindowNodeMap order_windows;
-    for (const SelectStatement::OrderByTerm& term : statement.OrderBy()) {
-      CollectWindows(term.expression, &order_windows);
-    }
-    std::vector<slot_t> order_slots;
-    std::vector<SortKeyOrder> order_specs;
-    // WindowHalo trims input only to supply frame halos for window calls in
-    // the outer ORDER BY. Ordinary ORDER BY/LIMIT belongs to the normal
-    // sort-limit path and must never enter this rewrite.
-    bool order_ok = !order_windows.empty();
-    if (order_ok) {
-      order_slots.reserve(statement.OrderBy().size());
-      order_specs.reserve(statement.OrderBy().size());
-      for (const SelectStatement::OrderByTerm& term : statement.OrderBy()) {
-        if (!term.expression ||
-            term.expression->Type() != TypeTag::kColumnValue) {
-          order_ok = false;
-          break;
-        }
-        const ColumnName& cn = term.expression->AsColumnValue().GetColumnName();
-        if (cn.name == "*") {
-          order_ok = false;
-          break;
-        }
-        const auto off = LocalColumnOffset(input.schema, cn);
-        if (!off.has_value()) {
-          order_ok = false;
-          break;
-        }
-        if (cn.schema.empty()) {
-          for (const NamedExpression& proj : statement.SelectList()) {
-            if (!proj.name.empty() && IdentifierEquals(proj.name, cn.name)) {
-              std::optional<slot_t> proj_off;
-              if (proj.expression &&
-                  proj.expression->Type() == TypeTag::kColumnValue) {
-                proj_off = LocalColumnOffset(
-                    input.schema,
-                    proj.expression->AsColumnValue().GetColumnName());
-              }
-              if (proj_off != off) {
-                order_ok = false;
-                break;
-              }
-            }
-          }
-          if (!order_ok) {
-            break;
-          }
-        }
-        order_slots.push_back(*off);
-        order_specs.emplace_back(term.ascending, term.nulls_first,
-                                 CollationOfExpression(term.expression));
-      }
-    }
-
-    auto halo_expr_safe = [&](auto&& self, const Expression& expr) -> bool {
-      if (!expr) {
-        return false;
-      }
-      switch (expr->Type()) {
-        case TypeTag::kWindowFunctionExp:
-          return true;
-        case TypeTag::kColumnValue: {
-          const ColumnName& cn = expr->AsColumnValue().GetColumnName();
-          return cn.name != "*" &&
-                 LocalColumnOffset(input.schema, cn).has_value();
-        }
-        case TypeTag::kConstantValue:
-          return dynamic_cast<const ParameterSlot*>(expr.get()) == nullptr;
-        case TypeTag::kBinaryExp: {
-          const auto op = expr->AsBinaryExpression().Op();
-          if (op == BinaryOperation::kDivide ||
-              op == BinaryOperation::kModulo || op == BinaryOperation::kAdd ||
-              op == BinaryOperation::kSubtract ||
-              op == BinaryOperation::kMultiply ||
-              op == BinaryOperation::kShiftLeft ||
-              op == BinaryOperation::kShiftRight) {
-            return false;
-          }
-          return self(self, expr->AsBinaryExpression().Left()) &&
-                 self(self, expr->AsBinaryExpression().Right());
-        }
-        default:
-          return false;
-      }
-    };
-    if (order_ok) {
-      for (const NamedExpression& item : statement.SelectList()) {
-        if (!halo_expr_safe(halo_expr_safe, item.expression)) {
-          order_ok = false;
-          break;
-        }
-      }
-    }
-
-    size_t max_preceding = 0;
-    size_t max_following = 0;
-    auto parse_nonneg_rows_off = [](const WindowFrameBound& b,
-                                    bool* ok) -> size_t {
-      if (!b.offset || b.offset->Type() != TypeTag::kConstantValue) {
-        *ok = false;
-        return 0;
-      }
-      const Value& val = b.offset->AsConstantValue().GetValue();
-      if (val.IsNull() || val.type != ValueType::kInt64 || val.IsUnsigned() ||
-          val.value.int_value < 0) {
-        *ok = false;
-        return 0;
-      }
-      return static_cast<size_t>(val.value.int_value);
-    };
-    if (order_ok) {
-      for (const auto& [win_ptr, win_idx] : windows) {
-        (void)win_idx;
-        if (win_ptr == nullptr || !win_ptr->partition_by.empty() ||
-            !win_ptr->has_frame ||
-            win_ptr->frame_unit != WindowFrameUnit::kRows ||
-            win_ptr->exclusion != WindowFrameExclusion::kNone ||
-            win_ptr->where_filter || !win_ptr->inner_order_by.empty() ||
-            win_ptr->inner_limit.has_value() ||
-            (win_ptr->function != "SUM" && win_ptr->function != "COUNT" &&
-             win_ptr->function != "AVG" && win_ptr->function != "MIN" &&
-             win_ptr->function != "MAX")) {
-          order_ok = false;
-          break;
-        }
-        for (const Expression& arg : win_ptr->args) {
-          if (!arg ||
-              (arg->Type() != TypeTag::kColumnValue &&
-               (arg->Type() != TypeTag::kConstantValue ||
-                dynamic_cast<const ParameterSlot*>(arg.get()) != nullptr))) {
-            order_ok = false;
-            break;
-          }
-          if (arg->Type() == TypeTag::kColumnValue) {
-            const ColumnName& cn = arg->AsColumnValue().GetColumnName();
-            if (cn.name != "*" &&
-                !LocalColumnOffset(input.schema, cn).has_value()) {
-              order_ok = false;
-              break;
-            }
-          }
-        }
-        if (!order_ok || win_ptr->order_by.size() != order_slots.size()) {
-          order_ok = false;
-          break;
-        }
-        for (size_t j = 0; j < order_slots.size(); ++j) {
-          const WindowOrderTerm& wt = win_ptr->order_by[j];
-          const SelectStatement::OrderByTerm& ot = statement.OrderBy()[j];
-          if (!wt.expression ||
-              wt.expression->Type() != TypeTag::kColumnValue) {
-            order_ok = false;
-            break;
-          }
-          const auto wslot = LocalColumnOffset(
-              input.schema, wt.expression->AsColumnValue().GetColumnName());
-          if (!wslot.has_value() || *wslot != order_slots[j] ||
-              wt.ascending != ot.ascending ||
-              wt.nulls_first.value_or(wt.ascending) !=
-                  ot.nulls_first.value_or(ot.ascending) ||
-              CollationOfExpression(wt.expression) !=
-                  CollationOfExpression(ot.expression)) {
-            order_ok = false;
-            break;
-          }
-        }
-        if (!order_ok) {
-          break;
-        }
-        bool bounds_ok = true;
-        switch (win_ptr->frame_start.type) {
-          case WindowFrameBoundType::kOffsetPreceding:
-            max_preceding = std::max(
-                max_preceding,
-                parse_nonneg_rows_off(win_ptr->frame_start, &bounds_ok));
-            break;
-          case WindowFrameBoundType::kCurrentRow:
-            break;
-          case WindowFrameBoundType::kOffsetFollowing:
-            // A FOLLOWING lower bound does not require any input before the
-            // current row; parse only to reject invalid offsets.
-            (void)parse_nonneg_rows_off(win_ptr->frame_start, &bounds_ok);
-            break;
-          case WindowFrameBoundType::kUnboundedPreceding:
-          case WindowFrameBoundType::kUnboundedFollowing:
-            bounds_ok = false;
-            break;
-        }
-        switch (win_ptr->frame_end.type) {
-          case WindowFrameBoundType::kOffsetFollowing:
-            max_following =
-                std::max(max_following,
-                         parse_nonneg_rows_off(win_ptr->frame_end, &bounds_ok));
-            break;
-          case WindowFrameBoundType::kCurrentRow:
-            break;
-          case WindowFrameBoundType::kOffsetPreceding:
-            // A PRECEDING upper bound does not require any input after the
-            // current row; parse only to reject invalid offsets.
-            (void)parse_nonneg_rows_off(win_ptr->frame_end, &bounds_ok);
-            break;
-          case WindowFrameBoundType::kUnboundedPreceding:
-          case WindowFrameBoundType::kUnboundedFollowing:
-            bounds_ok = false;
-            break;
-        }
-        if (!bounds_ok) {
-          order_ok = false;
-          break;
-        }
-      }
-    }
-
-    const size_t total_n = input.HasColumnarOnly()
-                               ? input.columnar->total_rows
-                               : input.InMemoryRows().size();
-    if (order_ok && total_n > 0 && statement.Offset() < total_n) {
-      const size_t halo_lo = statement.Offset() > max_preceding
-                                 ? (statement.Offset() - max_preceding)
-                                 : 0;
-      const size_t out_end = statement.Offset() + statement.Limit();
-      const size_t raw_halo_hi =
-          out_end <= std::numeric_limits<size_t>::max() - max_following
-              ? (out_end + max_following)
-              : std::numeric_limits<size_t>::max();
-      const size_t halo_hi = std::min(total_n, raw_halo_hi);
-      if (halo_hi > halo_lo && (halo_hi - halo_lo) < total_n) {
-        std::vector<size_t> idx(total_n);
-        std::iota(idx.begin(), idx.end(), 0);
-        const auto order_halo_indices = [&](const auto& compare) {
-          // Partition off the rows before the requested halo, then sort only
-          // the halo-sized prefix of the remainder. Sorting [0, halo_hi)
-          // would spend O(halo_hi log halo_hi) work on rows we discard.
-          if (halo_lo != 0) {
-            std::nth_element(idx.begin(),
-                             idx.begin() + static_cast<std::ptrdiff_t>(halo_lo),
-                             idx.end(), compare);
-          }
-          std::partial_sort(idx.begin() + static_cast<std::ptrdiff_t>(halo_lo),
-                            idx.begin() + static_cast<std::ptrdiff_t>(halo_hi),
-                            idx.end(), compare);
-        };
-        Relation halo_input(context.execution_runtime());
-        halo_input.schema = input.schema;
-        halo_input.uniform_cell_types = input.uniform_cell_types;
-        CopyExecutionStats(&halo_input, input);
-
-        if (input.HasColumnarOnly()) {
-          const auto& col_tbl = *input.columnar;
-          std::vector<size_t> chunk_offsets;
-          chunk_offsets.reserve(col_tbl.chunks.size() + 1);
-          chunk_offsets.push_back(0);
-          for (const auto& ch : col_tbl.chunks) {
-            if (ch.columns.size() != halo_input.schema.ColumnCount()) {
-              return StatusError(
-                  StatusCode::kCorrupt,
-                  "window halo columnar chunk does not match input schema");
-            }
-            chunk_offsets.push_back(chunk_offsets.back() + ch.rows);
-          }
-          std::vector<std::vector<Value>> sort_cols(
-              order_slots.size(), std::vector<Value>(total_n));
-          size_t base_r = 0;
-          for (const auto& ch : col_tbl.chunks) {
-            for (size_t j = 0; j < order_slots.size(); ++j) {
-              const ColumnarColumn& ccol = ch.columns[order_slots[j]];
-              for (size_t r = 0; r < ch.rows; ++r) {
-                sort_cols[j][base_r + r] = ccol.ValueAt(r);
-              }
-            }
-            base_r += ch.rows;
-          }
-          auto cmp_col = [&](size_t a, size_t b) {
-            for (size_t j = 0; j < order_specs.size(); ++j) {
-              const int c =
-                  order_specs[j].Compare(sort_cols[j][a], sort_cols[j][b]);
-              if (c != 0) {
-                return c < 0;
-              }
-            }
-            return a < b;
-          };
-          order_halo_indices(cmp_col);
-          halo_input.rows.reserve(halo_hi - halo_lo);
-          for (size_t pos = halo_lo; pos < halo_hi; ++pos) {
-            const size_t global_r = idx[pos];
-            const auto it = std::upper_bound(chunk_offsets.begin(),
-                                             chunk_offsets.end(), global_r);
-            const size_t ci =
-                static_cast<size_t>(it - chunk_offsets.begin()) - 1;
-            const size_t local_r = global_r - chunk_offsets[ci];
-            Row row = col_tbl.chunks[ci].MaterializeRow(local_r);
-            if (row.values_.size() != halo_input.schema.ColumnCount()) {
-              return StatusError(
-                  StatusCode::kCorrupt,
-                  "window halo materialized row does not match input schema");
-            }
-            halo_input.AddRow(std::move(row));
-          }
-        } else {
-          const std::span<const Row> in_rows = input.InMemoryRows();
-          auto cmp_row = [&](size_t a, size_t b) {
-            for (size_t j = 0; j < order_specs.size(); ++j) {
-              const int c = order_specs[j].Compare(in_rows[a][order_slots[j]],
-                                                   in_rows[b][order_slots[j]]);
-              if (c != 0) {
-                return c < 0;
-              }
-            }
-            return a < b;
-          };
-          order_halo_indices(cmp_row);
-          halo_input.rows.reserve(halo_hi - halo_lo);
-          if (input.HasSharedRowsOnly()) {
-            for (size_t pos = halo_lo; pos < halo_hi; ++pos) {
-              halo_input.AddRow(in_rows[idx[pos]]);
-            }
-          } else {
-            for (size_t pos = halo_lo; pos < halo_hi; ++pos) {
-              halo_input.AddRow(std::move(input.rows[idx[pos]]));
-            }
-          }
-        }
-        RETURN_IF_FAIL(halo_input.FinishSpill());
-        input = std::move(halo_input);
-        // Keep LIMIT unchanged: the halo contains the requested output slice
-        // plus following rows used only to evaluate its window frames. Shifting
-        // OFFSET by halo_lo keeps the post-window slice at the same rows.
-        result.statement->SetOffset(statement.Offset() - halo_lo);
-      }
-    }
-  }
-
-  if (!rank_bound && input.HasColumnarOnly()) {
-    if (auto* runtime_stats = context.execution_runtime()) {
-      runtime_stats->window_input_rows += input.columnar->total_rows;
-    }
-    ReplacementMap replacements;
-    std::vector<const WindowFunctionCallExpression*> win_nodes;
-    std::vector<std::string> win_names;
-    win_nodes.reserve(windows.size());
-    win_names.reserve(windows.size());
-    for (const auto& [window_node, index] : windows) {
-      std::string name = "$win" + std::to_string(index);
-      replacements.emplace(window_node, ColumnValueExp(ColumnName(name)));
-      win_nodes.push_back(window_node);
-      win_names.push_back(std::move(name));
-    }
-    ASSIGN_OR_RETURN(Relation, window_output,
-                     (ExtendColumnarRelationWithWindowsImpl(
-                         context, std::move(input), win_nodes, win_names, outer,
-                         ctes, std::nullopt, /*record_window_timer=*/false)));
-    RETURN_IF_FAIL(FinalizeWindowedStatement(
-        context, statement, outer, ctes, replacements, windows.size(),
-        std::move(window_output), &result));
-    return result;
-  }
-
-  RETURN_IF_FAIL(input.EnsureRowsMaterializedChecked());
-  const bool input_had_spill = input.HasSpill();
-  const bool input_uniform_cell_types = input.uniform_cell_types;
-  std::vector<Row> rows;
-  QueryMemoryCharge spilled_rows_charge;
-  if (!input_had_spill) {
-    // Keep the input's charge alive while the windows borrow these rows.
-    // Moving the resident rows avoids copying every string and Value twice.
-    rows = std::move(input.rows);
-  } else {
-    rows.reserve(input.TotalRows());
-    size_t materialized_bytes = 0;
-    RETURN_IF_FAIL(
-        input.ForEachRow([&rows, &materialized_bytes](const Row& row) {
-          materialized_bytes += EstimateRowBytes(row);
-          rows.push_back(row);
-        }));
-    spilled_rows_charge.Add(materialized_bytes);
-    // Drop the spilled input's resident prefix and spill files now that
-    // `rows` owns the materialized copy under `spilled_rows_charge`.
-    input.ResetContents();
-  }
-  if (auto* runtime_stats = context.execution_runtime()) {
-    runtime_stats->window_input_rows += rows.size();
-  }
-  const Schema base_schema = input.schema;
-
   ReplacementMap replacements;
-  std::vector<Column> extended_columns;
+  vector<const WExpr*> win_nodes;
+  const Schema base_schema = input.schema;
+  const bool input_uniform = input.uniform_cell_types;
   const size_t base_width = base_schema.ColumnCount();
+  vector<Column> extended_columns;
   extended_columns.reserve(base_width + windows.size());
   for (size_t i = 0; i < base_width; ++i) {
     extended_columns.push_back(base_schema.GetColumn(i));
   }
-  for (const auto& [window_node, index] : windows) {
-    const std::string name = "$win" + std::to_string(index);
-    replacements.emplace(window_node, ColumnValueExp(ColumnName(name)));
-    extended_columns.emplace_back(name, ValueType::kNull);
-  }
-
-  // Compute every hidden column.
-  std::vector<const WindowFunctionCallExpression*> win_nodes;
   win_nodes.reserve(windows.size());
-  for (const auto& [window_node, index] : windows) {
-    (void)index;
-    win_nodes.push_back(window_node);
+  for (const auto& [wn, index] : windows) {
+    string name = "$win" + std::to_string(index);
+    replacements.emplace(wn, ColumnValueExp(ColumnName(name)));
+    win_nodes.push_back(wn);
+    extended_columns.emplace_back(std::move(name), VT::kNull);
   }
   const size_t win_count = win_nodes.size();
-  std::unordered_map<std::string, WindowOrderLayout> layouts;
-  std::vector<WindowColTypeSummary> final_types(win_count);
-  bool fused_direct_done = false;
-  const size_t append_workers =
-      rows.size() < 16384
-          ? 1
-          : std::min<size_t>({8, rows.size() / 8192,
-                              QueryParallelWorkerLimit(
-                                  std::thread::hardware_concurrency())});
+  vector<WindowColTypeSummary> final_types(win_count);
 
-  if (!rank_bound && !input_had_spill && !rows.empty() && win_count > 0) {
-    const std::string first_layout_key = WindowLayoutKey(*win_nodes[0]);
-    bool single_layout = true;
-    std::vector<std::optional<size_t>> prefix_slots(win_count);
-    bool all_prefix_eligible = true;
-    for (size_t w = 0; w < win_count; ++w) {
-      if (WindowLayoutKey(*win_nodes[w]) != first_layout_key) {
-        single_layout = false;
-      }
-      if (!IsPrefixWindowEligible(*win_nodes[w], base_schema,
-                                  &prefix_slots[w])) {
-        all_prefix_eligible = false;
-      }
-    }
-    if (single_layout && all_prefix_eligible) {
-      bool need_peer_end = false;
-      bool need_order_values = false;
-      for (const auto* window_node : win_nodes) {
-        bool win_peer = true;
-        const bool win_vals =
-            WindowLayoutNeedsOrderValues(*window_node, &win_peer);
-        need_order_values = need_order_values || win_vals;
-        need_peer_end = need_peer_end || win_peer;
-      }
-      WindowRuntime runtime{.context = context,
-                            .outer = outer,
-                            .ctes = &ctes,
-                            .schema = &base_schema,
-                            .uniform_cell_types = input_uniform_cell_types};
-      ASSIGN_OR_RETURN(
-          WindowOrderLayout, built_layout,
-          (BuildWindowOrderLayout(*win_nodes[0], rows, runtime, std::nullopt,
-                                  need_order_values, need_peer_end)));
-      const size_t fused_workers =
-          rows.size() < 16384 || built_layout.partitions.size() <= 1
-              ? 1
-              : std::min<size_t>({8, built_layout.partitions.size(),
-                                  QueryParallelWorkerLimit(
-                                      std::thread::hardware_concurrency())});
-      std::vector<std::vector<Status>> errors(
-          win_count, std::vector<Status>(fused_workers, Status::kSuccess));
-      std::vector<std::vector<size_t>> error_partitions(
-          win_count, std::vector<size_t>(fused_workers, SIZE_MAX));
-      std::vector<std::vector<WindowColTypeSummary>> worker_types(
-          fused_workers, std::vector<WindowColTypeSummary>(win_count));
-      std::atomic<bool> any_unhandled{false};
-      RETURN_IF_FAIL(RunParallelTasks(fused_workers, [&](size_t worker) {
-        auto& local_types = worker_types[worker];
-        for (size_t p = worker; p < built_layout.partitions.size();
-             p += fused_workers) {
-          const auto& partition = built_layout.partitions[p];
-          std::span<const size_t> ordered = built_layout.Ordered(partition);
-          for (size_t w = 0; w < win_count; ++w) {
-            WindowColTypeSummary& summary = local_types[w];
-            const auto eval_result = TryComputeColumnPrefixImpl(
-                *win_nodes[w], rows, *prefix_slots[w], ordered,
-                partition.peer_end, base_schema, input_uniform_cell_types,
-                [&](size_t row_idx, Value&& val) {
-                  summary.Observe(val);
-                  auto& vals = rows[row_idx].values_;
-                  if (w == 0) {
-                    vals.reserve(base_width + win_count);
-                  }
-                  vals.push_back(std::move(val));
-                });
-            if (!eval_result.HasValue()) {
-              if (errors[w][worker].ok()) {
-                errors[w][worker] = eval_result.GetStatus();
-                error_partitions[w][worker] = p;
-              }
-              break;
-            }
-            if (!eval_result.Value()) {
-              any_unhandled.store(true, std::memory_order_relaxed);
-              break;
-            }
-          }
-        }
-      }));
-      if (any_unhandled.load(std::memory_order_relaxed)) {
-        RETURN_IF_FAIL(RunParallelTasks(append_workers, [&](size_t worker) {
-          const size_t begin = rows.size() * worker / append_workers;
-          const size_t end = rows.size() * (worker + 1) / append_workers;
-          for (size_t r = begin; r < end; ++r) {
-            if (rows[r].values_.size() > base_width) {
-              rows[r].values_.resize(base_width);
-            }
-          }
-        }));
-        layouts.emplace(first_layout_key, std::move(built_layout));
-      } else {
-        for (size_t w = 0; w < win_count; ++w) {
-          const auto first = std::ranges::min_element(error_partitions[w]);
-          if (*first != SIZE_MAX) {
-            return errors[w][static_cast<size_t>(first -
-                                                 error_partitions[w].begin())];
-          }
-          for (size_t worker = 0; worker < fused_workers; ++worker) {
-            final_types[w].MergeFrom(worker_types[worker][w]);
-          }
-        }
-        fused_direct_done = true;
-      }
-    }
+  const vector<Expression>* shared_part = FindSharedPartitionKey(win_nodes);
+  if (input.HasSpill() && shared_part != nullptr && !shared_part->empty()) {
+    return RunPartitionedSpilledWindows(
+        context, statement, std::move(input), outer, ctes, *shared_part,
+        win_nodes, replacements, base_schema, extended_columns, final_types);
   }
 
-  std::vector<uint8_t> retained;
-  if (!fused_direct_done) {
-    std::vector<std::vector<Value>> computed;
-    computed.reserve(win_count);
-    for (const auto& [window_node, index] : windows) {
-      (void)index;
-      const std::string layout_key = WindowLayoutKey(*window_node);
-      auto [layout_it, inserted] = layouts.try_emplace(layout_key);
-      if (inserted) {
-        bool need_peer_end = false;
-        bool need_order_values = false;
-        for (const auto& [other_node, other_idx] : windows) {
-          (void)other_idx;
-          if (WindowLayoutKey(*other_node) == layout_key) {
-            bool win_peer = true;
-            const bool win_vals =
-                WindowLayoutNeedsOrderValues(*other_node, &win_peer);
-            need_order_values = need_order_values || win_vals;
-            need_peer_end = need_peer_end || win_peer;
-          }
-        }
-        WindowRuntime runtime{.context = context,
-                              .outer = outer,
-                              .ctes = &ctes,
-                              .schema = &base_schema,
-                              .uniform_cell_types = input_uniform_cell_types};
-        ASSIGN_OR_RETURN(
-            WindowOrderLayout, built_layout,
-            (BuildWindowOrderLayout(*window_node, rows, runtime, rank_bound,
-                                    need_order_values, need_peer_end)));
-        layout_it->second = std::move(built_layout);
-      }
-      computed.emplace_back();
-      RETURN_IF_FAIL(ComputeOneWindowImpl(
-          context, *window_node, rows, base_schema, outer, ctes,
-          &computed.back(), &layout_it->second, input_uniform_cell_types));
-    }
-    if (rank_bound) {
-      retained.resize(rows.size());
-      for (size_t r = 0; r < rows.size(); ++r) {
-        const auto& rank = computed.front()[r];
-        retained[r] = static_cast<uint8_t>(
-            !rank.IsNull() &&
-            std::cmp_less_equal(rank.value.int_value, *rank_bound));
-      }
-    }
-    std::vector<std::vector<WindowColTypeSummary>> worker_types(
-        append_workers, std::vector<WindowColTypeSummary>(win_count));
-    RETURN_IF_FAIL(RunParallelTasks(append_workers, [&](size_t worker) {
-      const size_t begin = rows.size() * worker / append_workers;
-      const size_t end = rows.size() * (worker + 1) / append_workers;
-      auto& local_types = worker_types[worker];
-      for (size_t r = begin; r < end; ++r) {
-        if (rank_bound && retained[r] == 0) {
-          continue;
-        }
-        rows[r].values_.reserve(base_width + win_count);
-        for (size_t w = 0; w < win_count; ++w) {
-          local_types[w].Observe(computed[w][r]);
-          rows[r].values_.push_back(std::move(computed[w][r]));
-        }
-      }
-    }));
-    for (size_t w = 0; w < win_count; ++w) {
-      for (size_t worker = 0; worker < append_workers; ++worker) {
-        final_types[w].MergeFrom(worker_types[worker][w]);
-      }
-    }
+  const bool input_had_spill = input.HasSpill();
+  vector<Row> rows;
+  if (!input_had_spill) {
+    RETURN_IF_FAIL(input.EnsureRowsMaterializedChecked());
+    rows = std::move(input.rows);
+  } else {
+    RETURN_IF_FAIL(ForEachRowWithTimeout(
+        input, [&](const Row& row) { rows.push_back(row); }));
+    input.ResetContents();
   }
-  bool propagated_uniform = input_uniform_cell_types;
-  // Fix hidden column types from the computed values.
-  for (size_t w = 0; w < win_count; ++w) {
-    final_types[w].ApplyToColumn(&extended_columns[base_width + w],
-                                 &propagated_uniform);
+  if (auto* stats = context.execution_runtime()) {
+    stats->window_input_rows += rows.size();
   }
 
-  // The window columns were appended to the input rows. Rebuilding the
-  // relation one AddRow at a time recharges and recopies every survivor.
-  // Keep the existing charge when every row survives and nothing spilled.
+  std::unordered_map<string, WLayout> layouts;
+  vector<vector<Value>> computed;
+  RETURN_IF_FAIL(RunLayoutCachedFallbackWindows(
+      context, win_nodes, rows, base_schema, outer, ctes, input_uniform,
+      layouts, &computed));
+  RETURN_IF_FAIL(
+      AppendComputedWindowsAndSummarize(win_nodes, rows, computed, base_width,
+                                        RowWorkers(rows.size()), final_types));
   size_t extra_charge = 0;
-  if (!rank_bound && !input_had_spill) {
+  if (!input_had_spill) {
     for (const Row& row : rows) {
       for (size_t w = base_width; w < row.values_.size(); ++w) {
         extra_charge += EstimateValueBytes(row.values_[w]);
@@ -7176,38 +4290,27 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
     }
   }
   const bool reuse_input =
-      !rank_bound && !input_had_spill &&
+      !input_had_spill &&
       (extra_charge == 0 ||
-       QueryMemoryBudget::Global().CanReserve(extra_charge));
+       QueryMemoryBudget::Global().TryReserve(extra_charge));
   Relation extended(context.execution_runtime());
   if (reuse_input) {
-    if (extra_charge != 0) {
-      QueryMemoryBudget::Global().ReserveForced(extra_charge);
-      input.charged_bytes_ += extra_charge;
-    }
+    input.charged_bytes_ += extra_charge;
     input.rows = std::move(rows);
-    input.schema = Schema("", std::move(extended_columns));
-    input.uniform_cell_types = propagated_uniform;
   } else {
-    extended.schema = Schema("", std::move(extended_columns));
+    extended.schema = Schema("", extended_columns);
     CopyExecutionStats(&extended, input);
     input.ResetContents();
-    for (size_t r = 0; r < rows.size(); ++r) {
-      if (!rank_bound || retained[r] != 0) {
-        extended.AddRow(std::move(rows[r]));
-      }
+    for (Row& row : rows) {
+      extended.AddRow(std::move(row));
     }
     rows.clear();
     rows.shrink_to_fit();
-    spilled_rows_charge.ReleaseAll();
   }
-  Relation& window_output = reuse_input ? input : extended;
-  RETURN_IF_FAIL(window_output.FinishSpill());
-  RETURN_IF_FAIL(window_output.GetStatus());
-
-  RETURN_IF_FAIL(FinalizeWindowedStatement(context, statement, outer, ctes,
-                                           replacements, windows.size(),
-                                           std::move(window_output), &result));
+  Relation& wout = reuse_input ? input : extended;
+  RETURN_IF_FAIL(FinishAndFinalizeWindowOutput(
+      context, statement, outer, ctes, replacements, win_count, base_width,
+      input_uniform, extended_columns, final_types, wout, &result));
   return result;
 }
 

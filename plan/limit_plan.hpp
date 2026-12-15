@@ -9,10 +9,6 @@
 
 namespace tinylamb {
 
-// Physical LIMIT/OFFSET: keeps LIMIT ownership inside the optimizer while the
-// query engine's LimitExecutor wrapper remains as the safety net (D6). Above
-// an order-delivering scan it degenerates into a Top-K pipeline because the
-// executor stack is lazy.
 class LimitPlan final : public PlanBase {
  public:
   LimitPlan(Plan src, size_t limit_count, size_t limit_offset,
@@ -27,6 +23,9 @@ class LimitPlan final : public PlanBase {
   LimitPlan& operator=(LimitPlan&&) = delete;
   ~LimitPlan() override = default;
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kLimit;
+  }
   Executor EmitExecutor(TransactionContext& ctx) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override {
     return src_->ContainsParameterSlots();
@@ -57,14 +56,9 @@ class LimitPlan final : public PlanBase {
       const std::vector<std::optional<bool>>& nulls_first) const override {
     return src_->IsOrderedBy(expressions, ascending, nulls_first);
   }
-  // A prefix of an ordered stream stays ordered, so the child's order
-  // provenance carries through the limit.
   [[nodiscard]] bool OrderIsMeasured() const override {
     return src_->OrderIsMeasured();
   }
-  // Row-shaping wrappers preserve the child's order, so they also preserve the
-  // collation that order was produced under (a case-insensitive sort under a
-  // projection is still a case-insensitive order).
   [[nodiscard]] Collation OrderCollation() const override {
     return src_->OrderCollation();
   }
@@ -74,8 +68,6 @@ class LimitPlan final : public PlanBase {
            limit_offset - prior_offset_ == limit_offset_;
   }
   [[nodiscard]] bool EnforcesDistinct() const override {
-    // A limit of exactly one row is trivially distinct; zero (unbounded /
-    // OFFSET-only) is not a distinct proof and is handled by the source.
     return limit_count_ == 1;
   }
   [[nodiscard]] const Plan& Src() const { return src_; }

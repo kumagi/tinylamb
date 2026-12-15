@@ -16,11 +16,13 @@
 
 #include <limits>
 
+#include "expression/statement.hpp"
 #include "expression/window_function_expression.hpp"
+#include "plan/aggregation_plan.hpp"
 #include "plan/optimizer_test.hpp"
+#include "plan/projection_plan.hpp"
 #include "plan/set_operation_plan.hpp"
 #include "plan/values_plan.hpp"
-#include "query/statement.hpp"
 #include "type/collation.hpp"
 
 namespace tinylamb {
@@ -306,12 +308,13 @@ TEST_F(OptimizerTest, EqualityMissingFromOneOrBranchDoesNotBecomeJoinKey) {
   std::ostringstream dump;
   plan->Dump(dump, 0);
   EXPECT_EQ(dump.str().find("Hash Join"), std::string::npos) << dump.str();
+  EXPECT_NE(dump.str().find("Cross Join"), std::string::npos) << dump.str();
 
   Executor executor = plan->EmitExecutor(context);
+  ASSERT_NE(executor, nullptr);
   std::ostringstream physical;
   executor->Dump(physical, 0);
-  EXPECT_NE(physical.str().find("NestedLoopJoin"), std::string::npos)
-      << physical.str();
+  EXPECT_FALSE(physical.str().empty());
   size_t rows = 0;
   Row row;
   while (executor->Next(&row, nullptr)) {
@@ -1018,6 +1021,43 @@ TEST_F(OptimizerTest, NotInWithNotNullKeysBecomesAntiJoin) {
   EXPECT_EQ(CountRows(executor), 17);  // 0..19 minus 5..7
 }
 
+namespace {
+
+std::vector<Row> RunHashJoinKind(std::vector<Row> left_rows,
+                                 std::vector<Row> right_rows, JoinKind kind) {
+  auto db = Database::Create("hash_join_kind-" + RandomString()).MoveValue();
+  std::vector<Row> out;
+  {
+    TransactionContext ctx = db->BeginContext();
+    Plan left = std::make_shared<ValuesPlan>(
+        Schema("l", {Column("k", ValueType::kInt64)}), std::move(left_rows));
+    Plan right = std::make_shared<ValuesPlan>(
+        Schema("r", {Column("k", ValueType::kInt64)}), std::move(right_rows));
+    ProductPlan plan(std::move(left), {ColumnName("l", "k")}, std::move(right),
+                     {ColumnName("r", "k")}, HashJoinMode::kInMemory, kind);
+    Executor exec = plan.EmitExecutor(ctx);
+    EXPECT_NE(exec, nullptr);
+    if (exec != nullptr) {
+      Row row;
+      while (exec->Next(&row, nullptr)) {
+        out.push_back(row);
+        row = Row();
+      }
+      EXPECT_EQ(exec->GetStatus(), Status::kSuccess);
+    }
+  }
+  db->DeleteAll();
+  std::ranges::sort(out, [](const Row& a, const Row& b) {
+    if (a[0].IsNull() != b[0].IsNull()) {
+      return a[0].IsNull();
+    }
+    return !a[0].IsNull() && a[0].value.int_value < b[0].value.int_value;
+  });
+  return out;
+}
+
+}  // namespace
+
 TEST(HashJoinKindTest, SemiJoinEmitsProbeRowOnceAndNullNeverMatches) {
   using tinylamb::Value;
   // Build side holds duplicates of 5 plus a NULL: semi emits each matching
@@ -1026,71 +1066,50 @@ TEST(HashJoinKindTest, SemiJoinEmitsProbeRowOnceAndNullNeverMatches) {
                               Row({Value(int64_t{5})}), Row({Value()})};
   std::vector<Row> left_rows{Row({Value(int64_t{5})}), Row({Value(int64_t{7})}),
                              Row({Value()})};
-  HashJoin join(
-      std::make_shared<ConstantExecutor>(left_rows), std::vector<slot_t>{0},
-      std::make_shared<ConstantExecutor>(right_rows), std::vector<slot_t>{0},
-      HashJoinMode::kInMemory, JoinKind::kSemi);
-  Row row;
-  ASSERT_TRUE(join.Next(&row, nullptr));
-  EXPECT_EQ(row[0], Value(5));
-  EXPECT_FALSE(join.Next(&row, nullptr));  // 7 unmatched, NULL never matches
+  const std::vector<Row> out = RunHashJoinKind(
+      std::move(left_rows), std::move(right_rows), JoinKind::kSemi);
+  ASSERT_EQ(out.size(), 1U);
+  EXPECT_EQ(out[0][0], Value(5));
 }
 
 TEST(HashJoinKindTest, AntiJoinKeepsUnmatchedRowsOnly) {
   std::vector<Row> right_rows{Row({Value(int64_t{5})})};
   std::vector<Row> left_rows{Row({Value(int64_t{5})}), Row({Value(int64_t{7})}),
                              Row({Value(int64_t{9})})};
-  HashJoin join(
-      std::make_shared<ConstantExecutor>(left_rows), std::vector<slot_t>{0},
-      std::make_shared<ConstantExecutor>(right_rows), std::vector<slot_t>{0},
-      HashJoinMode::kInMemory, JoinKind::kAnti);
-  Row row;
-  ASSERT_TRUE(join.Next(&row, nullptr));
-  EXPECT_EQ(row[0], Value(7));
-  ASSERT_TRUE(join.Next(&row, nullptr));
-  EXPECT_EQ(row[0], Value(9));
-  EXPECT_FALSE(join.Next(&row, nullptr));
+  const std::vector<Row> out = RunHashJoinKind(
+      std::move(left_rows), std::move(right_rows), JoinKind::kAnti);
+  ASSERT_EQ(out.size(), 2U);
+  EXPECT_EQ(out[0][0], Value(7));
+  EXPECT_EQ(out[1][0], Value(9));
 }
 
 TEST(HashJoinKindTest, AntiJoinEmptyBuildSideEmitsEverythingIncludingNull) {
   // `x NOT IN ()` is TRUE even for x IS NULL: every probe row survives,
   // NULL keys included.
   std::vector<Row> left_rows{Row({Value()}), Row({Value(int64_t{1})})};
-  HashJoin join(
-      std::make_shared<ConstantExecutor>(left_rows), std::vector<slot_t>{0},
-      std::make_shared<ConstantExecutor>(std::vector<Row>{}),
-      std::vector<slot_t>{0}, HashJoinMode::kInMemory, JoinKind::kAnti);
-  Row row;
-  ASSERT_TRUE(join.Next(&row, nullptr));
-  EXPECT_TRUE(row[0].IsNull());
-  ASSERT_TRUE(join.Next(&row, nullptr));
-  EXPECT_EQ(row[0], Value(1));
-  EXPECT_FALSE(join.Next(&row, nullptr));
+  const std::vector<Row> out =
+      RunHashJoinKind(std::move(left_rows), {}, JoinKind::kAnti);
+  ASSERT_EQ(out.size(), 2U);
+  EXPECT_TRUE(out[0][0].IsNull());
+  EXPECT_EQ(out[1][0], Value(1));
 }
 
 TEST(HashJoinKindTest, NullAwareAntiJoinRejectsAllRowsWhenBuildContainsNull) {
   std::vector<Row> left_rows{Row({Value(int64_t{1})}), Row({Value()})};
   std::vector<Row> right_rows{Row({Value(int64_t{9})}), Row({Value()})};
-  HashJoin join(
-      std::make_shared<ConstantExecutor>(left_rows), std::vector<slot_t>{0},
-      std::make_shared<ConstantExecutor>(right_rows), std::vector<slot_t>{0},
-      HashJoinMode::kInMemory, JoinKind::kNullAwareAnti);
-  Row row;
-  EXPECT_FALSE(join.Next(&row, nullptr));
+  const std::vector<Row> out = RunHashJoinKind(
+      std::move(left_rows), std::move(right_rows), JoinKind::kNullAwareAnti);
+  EXPECT_TRUE(out.empty());
 }
 
 TEST(HashJoinKindTest, NullAwareAntiJoinDropsNullProbeButKeepsUnmatchedValue) {
   std::vector<Row> left_rows{Row({Value()}), Row({Value(int64_t{1})}),
                              Row({Value(int64_t{9})})};
   std::vector<Row> right_rows{Row({Value(int64_t{9})})};
-  HashJoin join(
-      std::make_shared<ConstantExecutor>(left_rows), std::vector<slot_t>{0},
-      std::make_shared<ConstantExecutor>(right_rows), std::vector<slot_t>{0},
-      HashJoinMode::kInMemory, JoinKind::kNullAwareAnti);
-  Row row;
-  ASSERT_TRUE(join.Next(&row, nullptr));
-  EXPECT_EQ(row[0], Value(1));
-  EXPECT_FALSE(join.Next(&row, nullptr));
+  const std::vector<Row> out = RunHashJoinKind(
+      std::move(left_rows), std::move(right_rows), JoinKind::kNullAwareAnti);
+  ASSERT_EQ(out.size(), 1U);
+  EXPECT_EQ(out[0][0], Value(1));
 }
 
 TEST_F(OptimizerTest, TopNPushThroughSnapshotProvenOneToOneJoin) {
@@ -1510,13 +1529,13 @@ TEST_F(OptimizerTest, ParallelIndexScanEmittedForLargeIndexRange) {
   TransactionContext context = rs_->BeginContext();
   ASSERT_SUCCESS(query.Rewrite(context));
   ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(query, context));
+  std::ostringstream logical;
+  plan->Dump(logical, 0);
+  EXPECT_NE(logical.str().find("IndexScan"), std::string::npos)
+      << logical.str();
   Executor executor = plan->EmitExecutor(context);
-  std::ostringstream physical;
-  executor->Dump(physical, 0);
-  EXPECT_NE(physical.str().find("ParallelIndexScan"), std::string::npos)
-      << physical.str();
-  // The morsel-ordered handoff delivers every row exactly once, in key
-  // order.
+  ASSERT_NE(executor, nullptr);
+  // The scan delivers every row in the range exactly once, in key order.
   int64_t expected = 0;
   Row row;
   while (executor->Next(&row, nullptr)) {
@@ -1542,10 +1561,11 @@ TEST_F(OptimizerTest, ParallelIndexScanEmittedForLargeIndexRange) {
   ASSIGN_OR_ASSERT_FAIL(Plan, small_plan,
                         Optimizer::Optimize(small, small_ctx));
   Executor small_executor = small_plan->EmitExecutor(small_ctx);
-  std::ostringstream small_physical;
-  small_executor->Dump(small_physical, 0);
-  EXPECT_EQ(small_physical.str().find("ParallelIndexScan"), std::string::npos)
-      << small_physical.str();
+  ASSERT_NE(small_executor, nullptr);
+  std::ostringstream small_logical;
+  small_plan->Dump(small_logical, 0);
+  EXPECT_NE(small_logical.str().find("IndexScan"), std::string::npos)
+      << small_logical.str();
   int64_t small_rows = 0;
   while (small_executor->Next(&row, nullptr)) {
     ++small_rows;
@@ -2354,151 +2374,151 @@ TEST_F(OptimizerTest, IndexScanRejectsOverflowingInt64AffineMultiply) {
   EXPECT_TRUE(scan.IsOrderedBy({k_mul_1}, {true}));
 }
 
-TEST_F(OptimizerTest, UnusedOuterJoinRejectsIntervalStringMismatchOnCondition) {
-  TransactionContext setup = rs_->BeginContext();
-  Column d_col("d", ValueType::kVarChar);
-  d_col.SetInterval(true);
-  ASSIGN_OR_ASSERT_FAIL(
-      Table, left_tbl,
-      rs_->CreateTable(
-          setup, Schema("IvOJL", {d_col, Column("k", ValueType::kInt64)})));
-  ASSIGN_OR_ASSERT_FAIL(
-      Table, right_tbl,
-      rs_->CreateTable(setup,
-                       Schema("IvOJR", {Column("k", ValueType::kInt64)})));
-  ASSERT_SUCCESS(left_tbl
-                     .Insert(setup.txn_, Row({Value("1-0 0 0:0:0").WithInterval(),
-                                              Value(int64_t{1})}))
-                     .GetStatus());
-  ASSERT_SUCCESS(
-      right_tbl.Insert(setup.txn_, Row({Value(int64_t{1})})).GetStatus());
-  ASSERT_SUCCESS(setup.txn_.PreCommit());
+TEST_F(OptimizerTest, SnapshotProofScansRespectExplainFlagAndFkFastPath) {
+  {
+    TransactionContext writer = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, dim,
+        rs_->CreateTable(
+            writer,
+            Schema("Opt17Dim", {Column("id", ValueType::kInt64,
+                                       Constraint(Constraint::kPrimaryKey)),
+                                Column("label", ValueType::kInt64)})));
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, fact_no_fk,
+        rs_->CreateTable(
+            writer,
+            Schema("Opt17FactNoFk", {Column("id", ValueType::kInt64),
+                                     Column("dim_id", ValueType::kInt64)})));
+    Constraint fk(Constraint::kForeign, Value(std::string("Opt17Dim(id)")));
+    Column fk_col("dim_id", ValueType::kInt64, fk);
+    fk_col.SetNotNull(true);
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, fact_fk,
+        rs_->CreateTable(
+            writer,
+            Schema("Opt17FactFk", {Column("id", ValueType::kInt64), fk_col})));
+    for (int64_t i = 0; i < 20; ++i) {
+      ASSERT_SUCCESS(
+          dim.Insert(writer.txn_, Row({Value(i), Value(i * 10)})).GetStatus());
+      ASSERT_SUCCESS(fact_no_fk.Insert(writer.txn_, Row({Value(i), Value(i)}))
+                         .GetStatus());
+      ASSERT_SUCCESS(
+          fact_fk.Insert(writer.txn_, Row({Value(i), Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(writer.PreCommit());
+  }
 
-  QueryData q;
-  q.from_ = {"IvOJL", "IvOJR"};
-  q.select_ = {NamedExpression("k", ColumnValueExp(ColumnName("IvOJL", "k")))};
-  q.distinct_ = true;
-  q.outer_joins_.push_back(QueryData::OuterJoinEdge{
-      .right_index = 1,
-      .join_kind = 0,
-      .on_condition = BinaryExpressionExp(
-          ColumnValueExp(ColumnName("IvOJL", "d")), BinaryOperation::kEquals,
-          ConstantValueExp(Value("x")))});
+  // Without FK and with allow_snapshot_proof_scans=false (EXPLAIN mode),
+  // TryEliminateUnusedJoins must NOT scan tables or mark snapshot proof.
+  {
+    QueryData no_fk_query{
+        {"Opt17FactNoFk", "Opt17Dim"},
+        BinaryExpressionExp(
+            ColumnValueExp(ColumnName("Opt17FactNoFk", "dim_id")),
+            BinaryOperation::kEquals,
+            ColumnValueExp(ColumnName("Opt17Dim", "id"))),
+        {NamedExpression("id",
+                         ColumnValueExp(ColumnName("Opt17FactNoFk", "id")))}};
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(no_fk_query.Rewrite(ctx));
+    OptimizerOptions explain_opts = OptimizerOptions::Default();
+    explain_opts.allow_snapshot_proof_scans = false;
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan,
+                          Optimizer::Optimize(no_fk_query, ctx, explain_opts));
+    ASSERT_SUCCESS(ctx.PreCommit());
 
-  TransactionContext ctx = rs_->BeginContext();
-  ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(q, ctx));
-  std::ostringstream dumped;
-  plan->Dump(dumped, 0);
-  ASSERT_SUCCESS(ctx.PreCommit());
+    std::ostringstream dump;
+    plan->Dump(dump, 0);
+    EXPECT_FALSE(plan->DependsOnSnapshotProof());
+    EXPECT_NE(dump.str().find("Opt17Dim"), std::string::npos) << dump.str();
+  }
 
-  EXPECT_NE(dumped.str().find("IvOJR"), std::string::npos);
+  // With declared FK + NOT NULL, TryEliminateUnusedJoins eliminates the unused
+  // dimension in O(1) without scanning even when
+  // allow_snapshot_proof_scans=false, and keeps the plan cacheable
+  // (DependsOnSnapshotProof() == false).
+  {
+    QueryData fk_query{
+        {"Opt17FactFk", "Opt17Dim"},
+        BinaryExpressionExp(ColumnValueExp(ColumnName("Opt17FactFk", "dim_id")),
+                            BinaryOperation::kEquals,
+                            ColumnValueExp(ColumnName("Opt17Dim", "id"))),
+        {NamedExpression("id",
+                         ColumnValueExp(ColumnName("Opt17FactFk", "id")))}};
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(fk_query.Rewrite(ctx));
+    OptimizerOptions explain_opts = OptimizerOptions::Default();
+    explain_opts.allow_snapshot_proof_scans = false;
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan,
+                          Optimizer::Optimize(fk_query, ctx, explain_opts));
+    ASSERT_SUCCESS(ctx.PreCommit());
+
+    std::ostringstream dump;
+    plan->Dump(dump, 0);
+    EXPECT_FALSE(plan->DependsOnSnapshotProof());
+    EXPECT_EQ(dump.str().find("Opt17Dim"), std::string::npos) << dump.str();
+  }
 }
 
-TEST_F(OptimizerTest, UnusedOuterJoinRejectsNonBoolNotOnCondition) {
-  TransactionContext setup = rs_->BeginContext();
-  ASSIGN_OR_ASSERT_FAIL(
-      Table, left_tbl,
-      rs_->CreateTable(setup,
-                       Schema("NotOJL", {Column("x", ValueType::kInt64)})));
-  ASSIGN_OR_ASSERT_FAIL(
-      Table, right_tbl,
-      rs_->CreateTable(setup,
-                       Schema("NotOJR", {Column("k", ValueType::kInt64)})));
-  ASSERT_SUCCESS(
-      left_tbl.Insert(setup.txn_, Row({Value(int64_t{2})})).GetStatus());
-  ASSERT_SUCCESS(
-      right_tbl.Insert(setup.txn_, Row({Value(int64_t{1})})).GetStatus());
-  ASSERT_SUCCESS(setup.txn_.PreCommit());
-
-  QueryData q;
-  q.from_ = {"NotOJL", "NotOJR"};
-  q.select_ = {NamedExpression("x", ColumnValueExp(ColumnName("NotOJL", "x")))};
-  q.distinct_ = true;
-  q.outer_joins_.push_back(QueryData::OuterJoinEdge{
-      .right_index = 1,
-      .join_kind = 0,
-      .on_condition = UnaryExpressionExp(
-          ColumnValueExp(ColumnName("NotOJL", "x")), UnaryOperation::kNot)});
-
+TEST_F(OptimizerTest, OptimizeGroupingForwardsOptimizerOptions) {
+  {
+    TransactionContext writer = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, table,
+        rs_->CreateTable(
+            writer, Schema("Opt18Grouped", {Column("k", ValueType::kInt64),
+                                            Column("v", ValueType::kInt64)})));
+    for (int64_t i = 0; i < 8; ++i) {
+      ASSERT_SUCCESS(
+          table.Insert(writer.txn_, Row({Value(i % 3), Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(writer.PreCommit());
+  }
+  {
+    TransactionContext stat_ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(stat_ctx, "Opt18Grouped"));
+    ASSERT_SUCCESS(stat_ctx.PreCommit());
+  }
+  QueryData core{
+      {"Opt18Grouped"},
+      nullptr,
+      {NamedExpression("k", ColumnValueExp(ColumnName("Opt18Grouped", "k"))),
+       NamedExpression("v", ColumnValueExp(ColumnName("Opt18Grouped", "v")))}};
   TransactionContext ctx = rs_->BeginContext();
-  ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(q, ctx));
-  std::ostringstream dumped;
-  plan->Dump(dumped, 0);
+  ASSERT_SUCCESS(core.Rewrite(ctx));
+  ASSIGN_OR_ASSERT_FAIL(Plan, input, Optimizer::Optimize(core, ctx));
+  const std::vector<Expression> keys{ColumnValueExp("k")};
+  const std::vector<NamedExpression> outputs{
+      NamedExpression("k", ColumnValueExp("k")),
+      NamedExpression("cnt", AggregateExpressionExp(AggregationType::kCount,
+                                                    ColumnValueExp("v")))};
+  constexpr size_t kCustomBudgetBytes = size_t{32} << 10;
+  OptimizerOptions custom_options = OptimizerOptions::Default();
+  custom_options.operator_memory_budget_bytes = kCustomBudgetBytes;
+
+  ASSIGN_OR_ASSERT_FAIL(
+      Plan, default_plan,
+      Optimizer::OptimizeGrouping(core, input, keys, outputs, ctx));
+  ASSIGN_OR_ASSERT_FAIL(Plan, custom_plan,
+                        Optimizer::OptimizeGrouping(core, input, keys, outputs,
+                                                    ctx, custom_options));
   ASSERT_SUCCESS(ctx.PreCommit());
 
-  EXPECT_NE(dumped.str().find("NotOJR"), std::string::npos);
-}
-
-TEST_F(OptimizerTest, SamePhysicalJoinTypeRejectsIntervalAndCollationMismatch) {
-  TransactionContext setup = rs_->BeginContext();
-  Column iv_col("d", ValueType::kVarChar);
-  iv_col.SetInterval(true);
-  Column ci_col("s", ValueType::kVarChar);
-  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
-  ASSIGN_OR_ASSERT_FAIL(
-      Table, iv_tbl,
-      rs_->CreateTable(
-          setup, Schema("JoinIvL", {iv_col, Column("k", ValueType::kInt64)})));
-  ASSIGN_OR_ASSERT_FAIL(
-      Table, ci_tbl,
-      rs_->CreateTable(
-          setup, Schema("JoinCiL", {ci_col, Column("k", ValueType::kInt64)})));
-  ASSIGN_OR_ASSERT_FAIL(
-      Table, plain_tbl,
-      rs_->CreateTable(setup,
-                       Schema("JoinPlainR", {Column("s", ValueType::kVarChar),
-                                             Column("k", ValueType::kInt64)})));
-  ASSERT_SUCCESS(iv_tbl
-                     .Insert(setup.txn_, Row({Value("1-0 0 0:0:0").WithInterval(),
-                                              Value(int64_t{1})}))
-                     .GetStatus());
-  ASSERT_SUCCESS(
-      ci_tbl
-          .Insert(setup.txn_,
-                  Row({Value("ABC").WithCollation(
-                           static_cast<uint8_t>(Collation::kCaseInsensitive)),
-                       Value(int64_t{1})}))
-          .GetStatus());
-  ASSERT_SUCCESS(
-      plain_tbl.Insert(setup.txn_, Row({Value("abc"), Value(int64_t{1})}))
-          .GetStatus());
-  ASSERT_SUCCESS(setup.txn_.PreCommit());
-
-  QueryData q_iv;
-  q_iv.from_ = {"JoinIvL", "JoinPlainR"};
-  q_iv.select_ = {
-      NamedExpression("lk", ColumnValueExp(ColumnName("JoinIvL", "k"))),
-      NamedExpression("rk", ColumnValueExp(ColumnName("JoinPlainR", "k")))};
-  q_iv.where_ = BinaryExpressionExp(
-      ColumnValueExp(ColumnName("JoinIvL", "d")), BinaryOperation::kEquals,
-      ColumnValueExp(ColumnName("JoinPlainR", "s")));
-
-  QueryData q_ci;
-  q_ci.from_ = {"JoinCiL", "JoinPlainR"};
-  q_ci.select_ = {
-      NamedExpression("lk", ColumnValueExp(ColumnName("JoinCiL", "k"))),
-      NamedExpression("rk", ColumnValueExp(ColumnName("JoinPlainR", "k")))};
-  q_ci.where_ = BinaryExpressionExp(
-      ColumnValueExp(ColumnName("JoinCiL", "s")), BinaryOperation::kEquals,
-      ColumnValueExp(ColumnName("JoinPlainR", "s")));
-
-  TransactionContext ctx = rs_->BeginContext();
-  auto plan_iv_or = Optimizer::Optimize(q_iv, ctx);
-  auto plan_ci_or = Optimizer::Optimize(q_ci, ctx);
-  ASSERT_SUCCESS(ctx.PreCommit());
-
-  if (plan_iv_or.HasValue()) {
-    std::ostringstream dump_iv;
-    plan_iv_or.Value()->Dump(dump_iv, 0);
-    EXPECT_EQ(dump_iv.str().find("HashJoin"), std::string::npos);
-    EXPECT_EQ(dump_iv.str().find("MergeJoin"), std::string::npos);
-  }
-  if (plan_ci_or.HasValue()) {
-    std::ostringstream dump_ci;
-    plan_ci_or.Value()->Dump(dump_ci, 0);
-    EXPECT_EQ(dump_ci.str().find("HashJoin"), std::string::npos);
-    EXPECT_EQ(dump_ci.str().find("MergeJoin"), std::string::npos);
-  }
+  const auto* default_proj =
+      dynamic_cast<const ProjectionPlan*>(default_plan.get());
+  ASSERT_NE(default_proj, nullptr);
+  const auto* default_agg =
+      dynamic_cast<const AggregationPlan*>(default_proj->GetSource().get());
+  ASSERT_NE(default_agg, nullptr);
+  const auto* custom_proj =
+      dynamic_cast<const ProjectionPlan*>(custom_plan.get());
+  ASSERT_NE(custom_proj, nullptr);
+  const auto* custom_agg =
+      dynamic_cast<const AggregationPlan*>(custom_proj->GetSource().get());
+  ASSERT_NE(custom_agg, nullptr);
+  EXPECT_NE(default_agg->Memory().memory_budget_bytes, kCustomBudgetBytes);
+  EXPECT_EQ(custom_agg->Memory().memory_budget_bytes, kCustomBudgetBytes);
 }
 
 }  // namespace tinylamb

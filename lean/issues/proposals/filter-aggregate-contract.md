@@ -4,7 +4,7 @@
 
 `SUM(x) FILTER (WHERE p)` を、述語を全行まとめて評価する段階経路と、行順の参照経路で比べる。さらに部分チャンクの状態を結合しても、最初のエラー位置（絶対 ordinal）と値が変わらないことを要求する。
 
-[ProposedGoals/FilterAggregateContract.Goal](../../TinylambOpt/ProposedGoals/FilterAggregateContract.lean) は `staged = scan` と `merged(prefix,suffix) = scan(prefix++suffix)` を固定する。述語は三値 `TRUE/FALSE/UNKNOWN` を返し、`none` は SQL エラーを表す。`UNKNOWN` は通過させない。
+[ProposedGoals/FilterAggregateContract.Goal](../../TinylambOpt/Execution/FilterAggregateContract.lean) は `staged = scan` と `merged(prefix,suffix) = scan(prefix++suffix)` を固定する。述語は三値 `TRUE/FALSE/UNKNOWN` を返し、`none` は SQL エラーを表す。`UNKNOWN` は通過させない。
 
 ## モデルと適用条件
 

@@ -44,6 +44,7 @@
 #include "common/query_grant.hpp"
 #include "common/spill/spill_store.hpp"
 #include "common/status_or.hpp"
+#include "common/value_type.hpp"
 #include "executor/detail/ooc/external_sorter.hpp"
 #include "executor/detail/ooc/recursive_partitioner.hpp"
 #include "executor/detail/ooc/spillable_store.hpp"
@@ -51,7 +52,6 @@
 #include "type/row.hpp"
 #include "type/row_block_codec.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb::fuzz {
 namespace {
@@ -464,17 +464,19 @@ void FuzzSpillableStore(Cursor& c, SpillStore& spill_store) {
       }
       uint64_t count = 0;
       uint64_t sum = 0;
-      Row row;
+      DataChunk chunk;
       while (true) {
-        StatusOr<bool> has = store.NextRow(&row);
+        StatusOr<bool> has = store.NextChunk(&chunk);
         if (!has.HasValue()) {
-          Fail("SpillableStore", "NextRow failed");
+          Fail("SpillableStore", "NextChunk failed");
         }
         if (!has.Value()) {
           break;
         }
-        sum += FingerprintRow(row);
-        ++count;
+        for (size_t i = 0; i < chunk.Size(); ++i) {
+          sum += FingerprintRow(chunk.RowAt(i));
+          ++count;
+        }
       }
       if (count != row_count || sum != expected_sum) {
         Fail("SpillableStore", "scan row count or multiset mismatch");

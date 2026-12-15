@@ -19,18 +19,19 @@
 Scans production *.hpp/*.cpp files (outside build*/, scripts/, docs/, benchmark/,
 tools/, and excluding *_test*, *_fuzzer*, *_benchmark*, main.cpp) for:
   - forced_reserve: ReserveForced( / AddForced( (definition + legacy sites)
+  - charge_add:     QueryMemoryCharge::Add( / <charge>.Add( (internally calls
+                    ReserveForced; existing sites are allowlisted, new calls
+                    must use TryAdd / TryReserve)
   - collect:        QueryResult::Collect( / .Collect( / ->Collect(
   - read_all_rows:  ReadAllRows( / ReadAllPositioned(
   - grant_blind_rows: (T36) inside executor/detail/ooc/ and
     executor/detail/pipeline/ only: std::vector<Row>/std::vector<DataChunk>/
-    DataChunk member declarations in files that carry NO budget vocabulary
-    (QueryMemoryGrant / LocalBatchCache / TryConsume / Reserve / memory_budget
-    / "budget").  The OOC layer consumes its budget through the grant APIs,
-    which the three legacy patterns above never match, so before this
-    category the lint checked literally nothing about OOC sinks/sources:
-    a new sink could materialise its whole input into a member vector and
-    stay green.  This is the static approximation of ooca-v2.md §2
-    "charge for everything you hold" that regex scanning can express.
+    DataChunk member declarations in files that carry NO case-sensitive
+    budget API vocabulary (QueryMemoryGrant / QueryMemoryBudget /
+    QueryMemoryCharge / ProcessMemoryBudget / ScopedMemoryReservation /
+    LocalBatchCache / TryConsume / TryReserve / ReserveForced).  Generic
+    std::vector::reserve() and DataChunk::Reserve() do NOT count as budget
+    accounting.
 
 Per ooca-v2.md (P0 / ADR 0003 / ADR 0006), new production code must use
 pre-reservation and chunk streaming. Existing legacy calls live in
@@ -55,9 +56,14 @@ TEST_PATTERN = re.compile(r"_test[\._]|_fuzzer|_benchmark\.")
 
 PATTERNS = {
     "forced_reserve": re.compile(r"\b(?:ReserveForced|AddForced)\s*\("),
+    "charge_add": re.compile(
+        r"\b(?:[A-Za-z0-9_]*[Cc]harge\w*\s*(?:\.|->)\s*Add|"
+        r"QueryMemoryCharge::Add)\s*\("),
     "collect": re.compile(r"(?:->|\.|::)Collect\s*\("),
     "read_all_rows": re.compile(r"\bReadAll(?:Rows|Positioned)\s*\("),
 }
+
+CHARGE_VAR_DECL = re.compile(r"\bQueryMemoryCharge\s*(?:[*&]\s*)?([A-Za-z_]\w*)")
 
 # grant_blind_rows (bug 36): applies only under these prefixes.
 GRANT_BLIND_DIRS = ("executor/detail/ooc/", "executor/detail/pipeline/")
@@ -68,27 +74,21 @@ ROW_ACCUMULATOR = re.compile(
 ROW_ALIAS = re.compile(
     r"\busing\s+([A-Za-z_]\w*)\s*=\s*"
     r"std::(?:vector|deque)<\s*(?:std::(?:vector|deque)<\s*)?(?:Row|DataChunk)\s*>")
+# Case-sensitive budget API vocabulary only (BLD-08): std::vector::reserve()
+# and DataChunk::Reserve() must NOT exempt a file from grant_blind_rows.
 BUDGET_VOCAB = re.compile(
-    r"TryConsume|LocalBatchCache|QueryMemoryGrant|QueryMemoryBudget|"
-    r"memory_budget|ReserveForced|\bReserve\s*\(", re.IGNORECASE)
+    r"\b(?:TryConsume|LocalBatchCache|TryReserve|TryReserveWithReclaim|"
+    r"ReserveForced|QueryMemoryGrant|QueryMemoryBudget|QueryMemoryCharge|"
+    r"ProcessMemoryBudget|ScopedMemoryReservation)\b")
 
-# Exact per-(relative_path, category) upper bounds for existing P0 legacy/infra
-# occurrences. Shrink these numbers toward zero as P1-P6 migrate callers.
+# Exact per-(relative_path, category) upper bounds for existing legacy/infra
+# occurrences. Shrink these numbers toward zero as callers migrate.
 DEFAULT_ALLOWLIST = {
     ("common/memory_budget.hpp", "forced_reserve"): 2,
     ("common/memory_budget.cpp", "forced_reserve"): 4,
-    ("executor/query_memory.hpp", "forced_reserve"): 1,
-    ("executor/query_memory.cpp", "forced_reserve"): 4,
-    ("executor/aggregation.cpp", "forced_reserve"): 1,
-    ("executor/detail/relation.cpp", "forced_reserve"): 1,
-    ("executor/detail/window_eval.cpp", "forced_reserve"): 1,
+    ("executor/detail/query_memory.cpp", "charge_add"): 1,
     ("query/sql_engine.hpp", "collect"): 1,  # declaration: std::vector<Row> Collect();
     ("query/sql_engine.cpp", "collect"): 1,  # definition: QueryResult::Collect()
-    ("query/sql_oracle_checks.cpp", "collect"): 1,
-    ("executor/spill_file.hpp", "read_all_rows"): 2,
-    ("executor/spill_file.cpp", "read_all_rows"): 2,
-    ("executor/hash_join.cpp", "read_all_rows"): 17,
-    ("executor/window.cpp", "read_all_rows"): 1,
     ("executor/detail/ooc/chunk_codec.cpp", "grant_blind_rows"): 1,  # local DataChunk sub in codec splitter
 }
 
@@ -231,6 +231,12 @@ def scan_repo(root: Path) -> Counter:
       matches = pat.findall(content)
       if matches:
         counts[(rel_s, cat)] += len(matches)
+    # Catch QueryMemoryCharge variables whose name does not contain "charge".
+    for var in set(CHARGE_VAR_DECL.findall(content)):
+      if "charge" not in var.lower() and var != "QueryMemoryCharge":
+        extra = re.findall(rf"\b{re.escape(var)}\s*(?:\.|->)\s*Add\s*\(", content)
+        if extra:
+          counts[(rel_s, "charge_add")] += len(extra)
     if rel_s == "query/sql_engine.hpp":
       # The generic PATTERNS['collect'] only sees qualified calls
       # (`x.Collect(`, `Foo::Collect(`); this header also declares an
@@ -253,18 +259,23 @@ def scan_repo(root: Path) -> Counter:
 
 
 def check_repo(root: Path, allowlist: dict | None = None,
-               counts=None) -> list[str]:
+               counts=None, *, strict_stale: bool = False) -> list[str]:
   if allowlist is None:
     allowlist = DEFAULT_ALLOWLIST
   if counts is None:
     counts = scan_repo(root)
   errors: list[str] = []
   for (rel_s, cat), limit in sorted(allowlist.items()):
+    actual = counts.get((rel_s, cat), 0)
     if not (root / rel_s).is_file():
       errors.append(f"{rel_s}: stale allowlist entry for {cat}; file is missing")
-    elif counts.get((rel_s, cat), 0) == 0:
+    elif actual == 0:
       errors.append(
           f"{rel_s}: stale allowlist entry for {cat} (limit {limit}, actual 0)")
+    elif strict_stale and actual < limit:
+      errors.append(
+          f"{rel_s}: allowlist entry for {cat} can be tightened "
+          f"(limit {limit}, actual {actual})")
   for (rel_s, cat), count in sorted(counts.items()):
     allowed = allowlist.get((rel_s, cat), 0)
     if count > allowed:
@@ -276,6 +287,16 @@ def check_repo(root: Path, allowlist: dict | None = None,
 def main() -> int:
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("--root", type=Path, default=ROOT)
+  parser.add_argument(
+      "--strict-stale",
+      action="store_true",
+      help="Fail if any allowlist entry has slack (actual < limit)",
+  )
+  parser.add_argument(
+      "--print-allowlist",
+      action="store_true",
+      help="Print regenerated DEFAULT_ALLOWLIST entries for current repo state",
+  )
   args = parser.parse_args()
   # One scan serves both the lint and the summary (T4628: the old code
   # walked the whole tree a second time just for the totals line).
@@ -286,7 +307,11 @@ def main() -> int:
     print(f"OOC lint could not scan repository: {location}{exc}",
           file=sys.stderr)
     return 1
-  errors = check_repo(args.root, counts=counts)
+  if args.print_allowlist:
+    for (rel_s, cat), count in sorted(counts.items()):
+      print(f"    ({rel_s!r}, {cat!r}): {count},")
+    return 0
+  errors = check_repo(args.root, counts=counts, strict_stale=args.strict_stale)
   if errors:
     for err in errors:
       print(f"OOC lint violation: {err}", file=sys.stderr)

@@ -158,11 +158,11 @@ SUM の状態併合は共通集約器の検査を通し、整数範囲や有限�
 
 ## 9. `DictionaryBatchAggregation`
 
-`DictionaryBatchAggregation` というクラスは現行コードに存在しない。辞書符号を使う型付き集約は `executor/detail/typed_stream_aggregate_dict.cpp` の `TryDictionaryAggregate` / `TryCompositeDictionaryAggregate` / `TryFoldDictionaryAggregateRows` が実装する（汎用の型付き集約本体は `executor/detail/typed_stream_aggregate.cpp`）。
+`DictionaryBatchAggregation` というクラスは現行コードに存在しない（旧 `executor/detail/typed_stream_aggregate*.cpp` 系も Waves 7–8 で、旧 `executor/grouped_aggregate.cpp` も Wave 9a で廃止済み）。現在は統合パイプライン側の `OocGroupAggSink`（`executor/detail/pipeline/ooc_group_agg_sink.cpp`）がグループ集約を実装する。
 
 ## 10. `GroupedAggregate` の三方式
 
-`executor/grouped_aggregate.cpp` は、グループ集約を三つの物理方式で実装する。三方式は一つのグループ表 `AggregateGroupTable`（正規化済みグループキー → グループ番号、集約ごとの累算器）と共通の出力カーソルを共有し、グループキーの正規化規則（`NULL` は一グループ、`NaN` は一peer、-0 は +0 へ折り畳み、大文字小文字を区別しないキーは折り畳み）をすべての方式で一致させる。
+旧 `executor/grouped_aggregate.cpp` は Wave 9a で廃止され、現在は統合パイプライン側の `OocGroupAggSink`（`executor/detail/pipeline/ooc_group_agg_sink.cpp`、`executor/pipeline_lowering.cpp` および `executor/relational_factory.cpp` から接続）が三つの論理戦略（ハッシュ集約・整列集約・ストリーム集約）とグループキー正規化規則（`NULL` は一グループ、`NaN` は一peer、-0 は +0 へ折り畳み、大文字小文字を区別しないキーは折り畳み）を担う。
 
 - **HashAggregate**（`HashAggregateExecutor`）: 一つのハッシュ表に全グループを畳み込む。出力順の保証はない。グループ表がメモリ予算（計画の `AggregateMemoryPolicy` から受ける）に達すると、それまでに読んだ入力行をキーハッシュでスピル区分に振り分け、区分ごとに再集約する。この再分割スピルにより、どのグループも必ず一つの区分に留まる。位置 fast path（列キー + `COUNT(*)` / 列引数のみ）が成立するときは、ワーカー並列の turn-taking ビルドに入る。ワーカーごとの部分表をワーカー番号順に併合するため、結果は入力の決定論的関数になる（浮動小数点の加算順もワーカー競合に依存しない）。
 - **SortAggregate**（`SortAggregateExecutor`）: 入力をグループキー順に整列し（必要なら `SortExecutor` が外部マージスピルを担う）、同値キーの連続を一回の走査で畳み込む。常駐状態は読み出し中の一群だけなので、グループ数に依存しないメモリで完了する。出力はグループキー昇順（`NULLS FIRST`）。
@@ -170,7 +170,7 @@ SUM の状態併合は共通集約器の検査を通し、整数範囲や有限�
 
 出力行は「グループキー列、集約結果列」の順で、`HAVING` はグループ行に対する三値述語としてこの境界で評価される。空入力に対するスカラー集約（グループキーなし）は 1 行を出すが、行を消費した後 `HAVING` がその一群を拒否した場合は補完しない。子・整列器・`HAVING` 評価のエラーは sticky status になり、部分的な結果は出さない。
 
-回帰は `executor/grouped_aggregate_test.cpp`（三方式の同値性、スピル、並列決定論、順序検証）と `plan/aggregate_shape_test.cpp`（方式選択の契約）にある。
+回帰は `executor/detail/pipeline/pipeline_p3b_test_part2.cpp`（および `plan/aggregate_shape_test.cpp` の方式選択契約；旧 `executor/grouped_aggregate_test.cpp` は Wave 9a で廃止済み）にある。
 
 ## 11. 集約方式を選ぶ条件
 

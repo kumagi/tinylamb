@@ -33,7 +33,7 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "index/index_schema.hpp"
-#include "query/fuzz_scoped_db.hpp"
+#include "query/scoped_db_fuzzer_util.hpp"
 #include "table/iterator.hpp"
 #include "table/table.hpp"
 #include "type/column.hpp"
@@ -179,7 +179,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     assert(ctx.PreCommit() == Status::kSuccess);
   };
 
-  const bool trace = platform::GetEnv("TINYLAMB_FUZZ_TRACE") != nullptr;
+  const bool trace = platform::EnvTruthy("TINYLAMB_FUZZ_TRACE");
   const int max_ops = fdp.ConsumeIntegralInRange<int>(1, 24);
   for (int i = 0; i < max_ops && fdp.remaining_bytes() > 0; ++i) {
     const int op = fdp.ConsumeIntegralInRange<int>(0, 6);

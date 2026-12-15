@@ -22,6 +22,9 @@ DD_OUT = OUT_ROOT / "duckdb"
 
 PY_BIN = Path(sys.executable)
 COMPARISON_DIR = Path(os.environ.get("COMPARISON_DIR", str(Path(__file__).resolve().parents[2])))
+if str(COMPARISON_DIR) not in sys.path:
+    sys.path.insert(0, str(COMPARISON_DIR))
+import suite_metrics
 TL_CMP = Path(os.environ.get("TINYLAMB_TPCDS_COMPARE", str(BASE / "bin/v4/tinylamb_tpcds_compare")))
 TL_SRV = Path(os.environ.get("TINYLAMB_SERVER", str(BASE / "bin/v4/tinylamb_server")))
 TMP_DIR = BASE / "sf_scaling_12/tmp"
@@ -62,6 +65,7 @@ def _init_runtime(threads: int, out_dir: Path | None = None):
     os.environ["TINYLAMB_COLUMNAR_CACHE_BYTES"] = "25769803776"
     TMP_DIR.mkdir(parents=True, exist_ok=True)
     os.environ["TINYLAMB_TEMP"] = str(TMP_DIR)
+    os.environ["TINYLAMB_TEMP_DIR"] = str(TMP_DIR)
     os.environ["TMPDIR"] = str(TMP_DIR)
     for p in (COMPARISON_DIR, BASE, BASE / "comparison"):
         if str(p) not in sys.path:
@@ -119,30 +123,11 @@ def duck_cb_db(sf: float) -> Path:
 
 
 def _normalize_value(value):
-    if isinstance(value, float) and not math.isfinite(value):
-        return {"nonfinite": "nan" if math.isnan(value) else "inf" if value > 0 else "-inf"}
-    if isinstance(value, (datetime.date, datetime.datetime)):
-        return value.isoformat()
-    if isinstance(value, (tuple, list)):
-        return [_normalize_value(v) for v in value]
-    return value
+    return suite_metrics.normalize_cell(value)
 
 
-def _summarize_rows(rows: list) -> dict:
-    norm_rows = [_normalize_value(r) for r in rows]
-    canonical = sorted(
-        json.dumps(r, sort_keys=True, separators=(",", ":"), default=str)
-        for r in norm_rows
-    )
-    h = hashlib.sha256()
-    for line in canonical:
-        h.update(line.encode("utf-8"))
-        h.update(b"\n")
-    return {
-        "row_count": len(norm_rows),
-        "checksum": h.hexdigest(),
-        "sample": norm_rows[:3],
-    }
+def _summarize_rows(rows: list, *, ordered: bool = False) -> dict:
+    return suite_metrics.summarize_rows(rows, ordered=ordered)
 
 
 def _cache_meta(threads: int, binary_path: Path | None, db_path: Path, q_dir: Path, n_q: int) -> dict:
@@ -151,7 +136,7 @@ def _cache_meta(threads: int, binary_path: Path | None, db_path: Path, q_dir: Pa
         "db": str(db_path.resolve()),
         "q_dir": str(q_dir.resolve()),
         "n_q": n_q,
-        "validation_version": 1,
+        "validation_version": 2,
     }
     if binary_path is not None and binary_path.exists():
         st = binary_path.stat()
@@ -161,23 +146,42 @@ def _cache_meta(threads: int, binary_path: Path | None, db_path: Path, q_dir: Pa
     return meta
 
 
-def _load_valid_cache(cache_path: Path, expected_meta: dict):
+def _load_valid_cache(cache_path: Path, expected_meta: dict, *, require_rows: bool = False):
     meta_path = cache_path.with_suffix(".meta.json")
     results_path = cache_path.with_suffix(".results.json")
+    rows_path = cache_path.with_suffix(".rows.json")
     if not cache_path.exists() or not meta_path.exists() or not results_path.exists():
+        return None
+    if require_rows and not rows_path.exists():
         return None
     try:
         if json.loads(meta_path.read_text()) != expected_meta:
             return None
-        return json.loads(cache_path.read_text()), json.loads(results_path.read_text())
+        rows_data = json.loads(rows_path.read_text()) if rows_path.exists() else {}
+        return json.loads(cache_path.read_text()), json.loads(results_path.read_text()), rows_data
     except (OSError, ValueError):
         return None
 
 
-def _save_cache(cache_path: Path, data: dict, meta: dict, results_data: dict):
+def _save_cache(cache_path: Path, data: dict, meta: dict, results_data: dict, rows_data: dict | None = None):
     cache_path.write_text(json.dumps(data, indent=2))
     cache_path.with_suffix(".meta.json").write_text(json.dumps(meta, indent=2))
     cache_path.with_suffix(".results.json").write_text(json.dumps(results_data, indent=2))
+    if rows_data is not None:
+        cache_path.with_suffix(".rows.json").write_text(json.dumps(rows_data))
+
+
+def _query_is_ordered(q_dir: Path, q: int) -> bool:
+    sql_path = q_dir / f"q{q}.sql"
+    if not sql_path.is_file():
+        return False
+    return suite_metrics.has_top_level_order_by(sql_path.read_text())
+
+
+def _fmt_engine_total(agg: dict) -> str:
+    if agg["total_s"] is not None:
+        return f"{agg['total_s']:7.3f}s"
+    return f"INC({agg['partial_total_s']:.3f}s)"
 
 
 def bench_tl_worker(
@@ -198,7 +202,7 @@ def bench_tl_worker(
         command = tpcds.embedded_worker(driver, tl_db, q_dir, THREADS)
     cached = _load_valid_cache(cache_path, meta)
     if cached is not None:
-        res, res_meta = cached
+        res, res_meta, _ = cached
         return res, res_meta.get("results", {}), res_meta.get("errors", {})
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     log_f = cache_path.with_suffix(".log").open("w")
@@ -209,6 +213,7 @@ def bench_tl_worker(
     try:
         for q in range(1, n_q + 1):
             q_key = str(q)
+            ordered = _query_is_ordered(q_dir, q)
             samples = []
             first_rows = None
             first_summary = None
@@ -224,7 +229,7 @@ def bench_tl_worker(
                     samples = []
                     break
                 rows = r["rows"]
-                summary = _summarize_rows(rows)
+                summary = _summarize_rows(rows, ordered=ordered)
                 if first_summary is None:
                     first_rows = rows
                     first_summary = summary
@@ -244,13 +249,20 @@ def bench_tl_worker(
 
             if q_err is None and len(samples) == 3 and first_summary is not None:
                 if ref_rows is not None and q_key in ref_rows:
-                    mismatch = tpcds.compare(first_rows, ref_rows[q_key])
+                    mismatch = tpcds.compare(first_rows, ref_rows[q_key], ordered=ordered)
                     if mismatch is not None:
                         q_err = f"DuckDB oracle mismatch: {mismatch}"
                 elif ref_summaries is not None and q_key in ref_summaries and ref_summaries[q_key] is not None:
-                    ref_rc = ref_summaries[q_key].get("row_count")
+                    ref_sum = ref_summaries[q_key]
+                    ref_rc = ref_sum.get("row_count")
+                    ref_chk = ref_sum.get("ordered_checksum" if ordered else "checksum") or ref_sum.get("checksum")
                     if ref_rc is not None and first_summary["row_count"] != ref_rc:
                         q_err = f"DuckDB oracle row count mismatch: TL={first_summary['row_count']} != DD={ref_rc}"
+                    elif ref_chk is not None and first_summary["checksum"] != ref_chk:
+                        q_err = (
+                            f"DuckDB oracle checksum mismatch: "
+                            f"TL={first_summary['checksum'][:12]} != DD={ref_chk[:12]}"
+                        )
 
             if q_err is not None or len(samples) != 3:
                 res[q_key] = None
@@ -274,12 +286,12 @@ def bench_dd_db(cache_path: Path, db_path: Path, q_dir: Path, n_q: int):
     arrow = adbc_support.duckdb(db_path, threads=THREADS, read_only=True)
     if arrow is not None:
         meta["transport"] = arrow.transport
-    cached = _load_valid_cache(cache_path, meta)
+    cached = _load_valid_cache(cache_path, meta, require_rows=True)
     if cached is not None:
         if arrow is not None:
             arrow.close()
-        res, res_meta = cached
-        return res, res_meta.get("results", {}), {}
+        res, res_meta, rows_data = cached
+        return res, res_meta.get("results", {}), rows_data
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     connection = arrow if arrow is not None else duckdb.connect(str(db_path), read_only=True)
     res = {}
@@ -312,7 +324,8 @@ def bench_dd_db(cache_path: Path, db_path: Path, q_dir: Path, n_q: int):
                         rows = connection.execute(sql).fetchall()
                         ms = (time.perf_counter() - t0) * 1000.0
                     norm_rows = tpcds.normalize(rows) if tpcds is not None else _normalize_value(rows)
-                    summary = _summarize_rows(norm_rows)
+                    ordered = suite_metrics.has_top_level_order_by(sql)
+                    summary = _summarize_rows(norm_rows, ordered=ordered)
                     if first_summary is None:
                         first_rows = norm_rows
                         first_summary = summary
@@ -336,7 +349,7 @@ def bench_dd_db(cache_path: Path, db_path: Path, q_dir: Path, n_q: int):
                 errors[q_key] = str(e)[:300]
     finally:
         connection.close()
-    _save_cache(cache_path, res, meta, {"results": q_summaries, "errors": errors})
+    _save_cache(cache_path, res, meta, {"results": q_summaries, "errors": errors}, rows_data=norm_rows_by_q)
     return res, q_summaries, norm_rows_by_q
 
 
@@ -361,8 +374,7 @@ def main():
             tag = sf_tag(sf)
             dd_db = duck_cb_db(sf) if suite == "clickbench" else duck_tpc_db(suite, sf)
             dd_res, dd_summaries, dd_rows = bench_dd_db(DD_OUT / suite / f"{tag}.json", dd_db, dd_qdir, n_q)
-            dd_tot = sum(v for v in dd_res.values() if v is not None) / 1000.0
-            dd_ok = sum(1 for v in dd_res.values() if v is not None)
+            dd_agg = suite_metrics.summarize_engine_timings(dd_res, total_q=n_q)
 
             tl_db = (BASE / "fixtures/clickbench/tlcs/native" if sf == 100.0 else BASE / "sf_scaling_12/clickbench" / tag / "tlcs/tinylamb") if suite == "clickbench" else tl_tpc_db(suite, sf)
             tl_res, _tl_summaries, tl_errors = bench_tl_worker(
@@ -374,12 +386,27 @@ def main():
                 ref_rows=dd_rows,
                 ref_summaries=dd_summaries,
             )
-            tl_tot = sum(v for v in tl_res.values() if v is not None) / 1000.0
-            tl_ok = sum(1 for v in tl_res.values() if v is not None)
+            tl_agg = suite_metrics.summarize_engine_timings(tl_res, total_q=n_q)
+            cmp = suite_metrics.compare_suite_timings(
+                tl_res, dd_res, candidate_name="tinylamb", baseline_name="duckdb"
+            )
+            cmp_path = OUT_ROOT / "comparisons" / suite / f"{tag}.json"
+            cmp_path.parent.mkdir(parents=True, exist_ok=True)
+            cmp_path.write_text(json.dumps({"tinylamb": tl_agg, "duckdb": dd_agg, "comparison": cmp}, indent=2))
             err_note = f" ({len(tl_errors)} errs)" if tl_errors else ""
-            print(f"[{THREADS}T:{suite:10s}] SF={sf_label(sf):4s} | TL={tl_tot:7.3f}s ({tl_ok}/{n_q}){err_note} | DD={dd_tot:7.3f}s ({dd_ok}/{n_q})", flush=True)
+            gm = f"{cmp['geomean_ratio']:.2f}x" if cmp["geomean_ratio"] is not None else "n/a"
+            med = f"{cmp['median_ratio']:.2f}x" if cmp["median_ratio"] is not None else "n/a"
+            wr = f"{cmp['wins']}/{cmp['common_queries']}"
+            db1 = f"{cmp['drop_best_1_sum_ratio']:.2f}x" if cmp["drop_best_1_sum_ratio"] is not None else "n/a"
+            print(
+                f"[{THREADS}T:{suite:10s}] SF={sf_label(sf):4s} | "
+                f"TL={_fmt_engine_total(tl_agg)} ({tl_agg['ok']}/{n_q}){err_note} | "
+                f"DD={_fmt_engine_total(dd_agg)} ({dd_agg['ok']}/{n_q}) | "
+                f"gm={gm} med={med} win={wr} drop1={db1}",
+                flush=True,
+            )
 
-    # 2. Analytics 5 suites (SF=0.1..100) for TinyLamb + DuckDB at 32T
+    # 2. Analytics 5 suites (SF=0.1..100) for TinyLamb + DuckDB at THREADS
     for sf in SFS:
         tag = sf_tag(sf)
         jsonl_path = OUT_ROOT / "analytics" / f"{tag}.jsonl"
@@ -388,30 +415,43 @@ def main():
             tmp_out = OUT_ROOT / "analytics" / f"tmp_{tag}"
             if tmp_out.exists():
                 shutil.rmtree(tmp_out)
-            combined_lines = []
-            for eng in ("tinylamb", "duckdb"):
-                if tmp_out.exists():
-                    shutil.rmtree(tmp_out)
-                cmd = [
-                    str(PY_BIN), str(COMPARISON_DIR / "analytics_bench.py"),
-                    "--output", str(tmp_out), "--scale", str(sf),
-                    "--engines", eng,
-                    "--threads", str(THREADS), "--read-workers", str(THREADS),
-                    "--repeats", "3", "--warmup", "1", "--timeout", "180",
-                    "--server", str(TL_SRV), "--tinylamb-port", "55447",
-                ]
-                print(f"[32T:analytics] Running {eng} SF={sf_label(sf)}...", flush=True)
-                subprocess.run(cmd, check=True, env=os.environ)
-                combined_lines.extend((tmp_out / "results.jsonl").read_text().splitlines())
-                shutil.rmtree(tmp_out, ignore_errors=True)
-            jsonl_path.write_text("\n".join(combined_lines) + "\n")
+            cmd = [
+                str(PY_BIN), str(COMPARISON_DIR / "analytics_bench.py"),
+                "--output", str(tmp_out), "--scale", str(sf),
+                "--engines", "tinylamb", "duckdb",
+                "--threads", str(THREADS), "--read-workers", str(THREADS),
+                "--repeats", "3", "--warmup", "1", "--timeout", "180",
+                "--server", str(TL_SRV), "--tinylamb-port", "55447",
+            ]
+            print(f"[{THREADS}T:analytics] Running tinylamb+duckdb SF={sf_label(sf)}...", flush=True)
+            subprocess.run(cmd, check=True, env=os.environ)
+            jsonl_path.write_text((tmp_out / "results.jsonl").read_text())
+            shutil.rmtree(tmp_out, ignore_errors=True)
         rows = [json.loads(l) for l in jsonl_path.read_text().splitlines() if l.strip()]
+        fam_by_eng = {eng: {f: {} for f in FAMS} for eng in ("tinylamb", "duckdb")}
+        for r in rows:
+            eng = r.get("engine")
+            fam = r.get("family")
+            if eng in fam_by_eng and fam in fam_by_eng[eng]:
+                ok = r.get("status") == "ok" and r.get("median_ms") is not None
+                fam_by_eng[eng][fam][r["query"]] = r["median_ms"] if ok else None
         for eng in ("tinylamb", "duckdb"):
-            ft = {f: 0.0 for f in FAMS}
-            for r in rows:
-                if r.get("engine") == eng and r.get("status") == "ok" and r.get("median_ms") is not None:
-                    ft[r["family"]] += r["median_ms"] / 1000.0
-            print(f"[32T:analytics:{eng:8s}] SF={sf_label(sf):4s}: " + " | ".join(f"{f}={ft[f]:.3f}s" for f in FAMS), flush=True)
+            parts = []
+            for f in FAMS:
+                total_q = len(ab.FAMILY_BY_KEY[f].queries) if ab is not None and f in ab.FAMILY_BY_KEY else len(fam_by_eng[eng][f])
+                agg = suite_metrics.summarize_engine_timings(fam_by_eng[eng][f], total_q=total_q)
+                parts.append(f"{f}={_fmt_engine_total(agg).strip()}({agg['ok']}/{agg['total_q']})")
+            print(f"[{THREADS}T:analytics:{eng:8s}] SF={sf_label(sf):4s}: " + " | ".join(parts), flush=True)
+        fam_cmps = {
+            f: suite_metrics.compare_suite_timings(
+                fam_by_eng["tinylamb"][f],
+                fam_by_eng["duckdb"][f],
+                candidate_name="tinylamb",
+                baseline_name="duckdb",
+            )
+            for f in FAMS
+        }
+        (OUT_ROOT / "analytics" / f"{tag}.comparison.json").write_text(json.dumps(fam_cmps, indent=2))
 
     # 3. Cloud BI 4 fixed suites for TinyLamb + DuckDB at THREADS
     cbi_meas = OUT_ROOT / "cloud_bi" / "measurements.json"

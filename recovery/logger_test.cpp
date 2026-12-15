@@ -45,6 +45,7 @@
 #include "gtest/gtest.h"
 #include "recovery/log_record.hpp"
 #include "recovery/logger_fuzzer.hpp"
+#include "recovery/recovery_manager.hpp"
 
 namespace tinylamb {
 class LoggerTest : public ::testing::Test {
@@ -1054,13 +1055,82 @@ TEST_F(LoggerTest, WaitForDurableWakesOnFinishWithoutHanging) {
     while (!waiter_started.load(std::memory_order_acquire)) {
       std::this_thread::yield();
     }
-    const Status finish_status = logger->Finish();
+    ASSERT_SUCCESS(logger->Finish());
     waiter.join();
-    ASSERT_SUCCESS(finish_status);
 
     EXPECT_NE(wait_status, Status::kSuccess);
     RemoveLogAndSegments(iter_name);
   }
+}
+
+TEST_F(LoggerTest, ReadFdCacheExceedsEightSegmentsAndFdLogicalSizeMatches) {
+  l_.reset();
+  RemoveLogAndSegments(log_name_);
+  constexpr size_t kSeg = 256;
+  constexpr size_t kSegments = 20;
+  std::vector<lsn_t> lsns;
+  lsns.reserve(kSegments);
+  const std::string rec_bytes =
+      LogRecord::InsertingLogRecord(0, 1, 1, 0, std::string(150, 'a'))
+          .Serialize();
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Logger>, fixed,
+                        Logger::Create(log_name_, 4096, 1, kSeg, true));
+  for (size_t i = 0; i < kSegments; ++i) {
+    ASSIGN_OR_ASSERT_FAIL(lsn_t, lsn, fixed->AddLog(rec_bytes));
+    lsns.push_back(lsn);
+  }
+  ASSERT_SUCCESS(fixed->WaitForDurable(fixed->BufferedLSN()));
+
+  // Detach from the live logger ring buffer so all 20 segments are served from
+  // disk through RecoveryManager's read-FD LRU cache.
+  RecoveryManager rm(log_name_, nullptr, kSeg);
+  LogRecord decoded;
+  for (int round = 0; round < 3; ++round) {
+    for (const lsn_t lsn : lsns) {
+      ASSERT_TRUE(rm.ReadLog(lsn, &decoded));
+    }
+  }
+
+  EXPECT_EQ(rm.CachedReadFdCountForTest(), kSegments);
+  EXPECT_EQ(rm.ReadFdOpenCountForTest(), kSegments);
+
+  const int seg0_fd =
+      platform::OpenFile(Logger::SegmentPath(log_name_, 0),
+                         {.mode = platform::OpenMode::kReadOnly});
+  ASSERT_GE(seg0_fd, 0);
+  const auto from_fd = fixed->ReadSegmentLogicalSizeFromFd(seg0_fd, 0, false);
+  platform::CloseFile(seg0_fd);
+  ASSERT_TRUE(from_fd.HasValue());
+  EXPECT_EQ(from_fd.Value(), rec_bytes.size());
+
+  ASSERT_SUCCESS(fixed->Finish());
+  RemoveLogAndSegments(log_name_);
+}
+
+TEST_F(LoggerTest, WaitForDurableFastPathAndAdviseEarlyExit) {
+  l_.reset();
+  RemoveLogAndSegments(log_name_);
+  constexpr size_t kSeg = 256;
+  const std::string rec_bytes =
+      LogRecord::InsertingLogRecord(0, 1, 1, 0, std::string(150, 'w'))
+          .Serialize();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Logger>, fixed,
+                        Logger::Create(log_name_, 4096, 1, kSeg, true));
+  for (size_t i = 0; i < 6; ++i) {
+    ASSERT_TRUE(fixed->AddLog(rec_bytes).HasValue());
+  }
+  const lsn_t end = fixed->BufferedLSN();
+
+  ASSERT_SUCCESS(fixed->WaitForDurable(end));
+  ASSERT_SUCCESS(fixed->WaitForDurable(end));
+  ASSERT_SUCCESS(fixed->WaitForDurable(0));
+  fixed->AdviseOldBytesDurable(kSeg);
+  fixed->AdviseOldBytesDurable(end);
+
+  EXPECT_GE(fixed->DurableLSN(), end);
+  ASSERT_SUCCESS(fixed->Finish());
+  RemoveLogAndSegments(log_name_);
 }
 
 }  // namespace tinylamb

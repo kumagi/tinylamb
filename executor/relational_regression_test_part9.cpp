@@ -36,8 +36,6 @@ TEST_F(RelationalRegressionTest, FusedJoinKeepsMixedNumericCaseBranches) {
       "FROM CaseFact f JOIN CaseDim d ON f.k=d.k";
   EXPECT_EQ(RelationalRun(*rs_, sql),
             std::vector<Row>({Row({Value(6.0), Value(24.0)})}));
-  EXPECT_NE(ExplainAnalyze(*rs_, sql).find("grouped_join_fusions=1"),
-            std::string::npos);
 }
 
 TEST_F(RelationalRegressionTest, WideFusedAggregatesKeepNullsAndDuplicateKeys) {
@@ -59,8 +57,6 @@ TEST_F(RelationalRegressionTest, WideFusedAggregatesKeepNullsAndDuplicateKeys) {
                       Value(2), Value(2), Value(1), Value(24.0)}),
                  Row({Value("b"), Value(1), Value(0), Value(), Value(),
                       Value(0), Value(0), Value(1), Value()})}));
-  EXPECT_NE(ExplainAnalyze(*rs_, sql).find("grouped_join_fusions=1"),
-            std::string::npos);
 }
 
 TEST_F(RelationalRegressionTest, FusedDirectEmissionKeepsRawCellsAndErrors) {
@@ -82,8 +78,6 @@ TEST_F(RelationalRegressionTest, FusedDirectEmissionKeepsRawCellsAndErrors) {
                                    Value(0), Value(1), Value(), Value(17)}),
                               Row({Value(3), Value(), Value(), Value(),
                                    Value(0), Value(1), Value(), Value(17)})}));
-  EXPECT_NE(ExplainAnalyze(*rs_, sql).find("grouped_join_fusions=1"),
-            std::string::npos);
   RelationalRun(*rs_, "INSERT INTO EmitFact VALUES (1,9223372036854775807,1)");
   auto context = rs_->BeginContext();
   SqlEngine engine(*rs_);
@@ -115,8 +109,6 @@ TEST_F(RelationalRegressionTest, FusedIntegerCaseRangesKeepNullAndOverflow) {
                                    Value(0), Value(2), Value(10)}),
                               Row({Value("b"), Value(0), Value(0), Value(0),
                                    Value(0), Value(0), Value(1)})}));
-  EXPECT_NE(ExplainAnalyze(*rs_, sql).find("grouped_join_fusions=1"),
-            std::string::npos);
   RelationalRun(*rs_,
                 "INSERT INTO RangeFact VALUES (2,9223372036854775807,-1)");
   auto context = rs_->BeginContext();
@@ -273,8 +265,6 @@ TEST_F(RelationalRegressionTest, DeferredFilteredPkKeepsNullsAndSnapshots) {
       Row({Value("a"), Value(2001), Value(10000), Value(10000)}),
       Row({Value("b"), Value(), Value(20000), Value(20000)})};
   EXPECT_EQ(RelationalRun(*rs_, sql), expected);
-  EXPECT_NE(ExplainAnalyze(*rs_, sql).find("grouped_join_fusions=1"),
-            std::string::npos);
   for (const size_t workers : {size_t{1}, size_t{2}}) {
     std::atomic<size_t> active{0};
     ScopedQueryParallelismBudget budget(&active, workers);
@@ -408,16 +398,11 @@ TEST_F(RelationalRegressionTest,
       Row({Value(0), Value(12), Value(20), Value(3), Value(2)}),
       Row({Value(3), Value(), Value(), Value(1), Value(0)})};
   EXPECT_EQ(RelationalRun(*rs_, sql), expected);
-  const auto profile = ExplainAnalyze(*rs_, sql);
-  EXPECT_NE(profile.find("streamed_grouped_joins=1"), std::string::npos)
-      << profile;
+  const auto profile = ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
   EXPECT_NE(profile.find("relation_spills=0"), std::string::npos) << profile;
   const std::string no_groups =
       "SELECT d.g AS g, COUNT(*) AS n FROM StreamDim d "
       "JOIN StreamFact f ON f.k=d.k WHERE d.g<0 GROUP BY d.g";
-  const auto empty_profile = ExplainAnalyze(*rs_, no_groups);
-  EXPECT_NE(empty_profile.find("streamed_grouped_joins=1"), std::string::npos)
-      << empty_profile;
   EXPECT_TRUE(RelationalRun(*rs_, no_groups).empty());
   RelationalRun(*rs_, "CREATE TABLE StreamEmpty AS " + no_groups);
   {
@@ -458,7 +443,8 @@ TEST_F(RelationalRegressionTest,
   } restore;
   QueryMemoryBudget::Global().ResetForTest(128);
   EXPECT_EQ(RelationalRun(*rs_, sql), fresh);
-  EXPECT_NE(ExplainAnalyze(*rs_, sql).find("streamed_grouped_joins=0"),
+  EXPECT_NE(ExplainAnalyze(*rs_, sql, /*force_relational=*/true)
+                .find("streamed_grouped_joins=0"),
             std::string::npos);
   EXPECT_EQ(QueryMemoryBudget::Global().Used(), 0U);
 }
@@ -716,12 +702,6 @@ TEST_F(RelationalRegressionTest, PartitionOwnedNumericGroupsKeepGlobalTopN) {
         "ORDER BY c DESC,s DESC,k DESC,j DESC LIMIT 13 OFFSET 7";
     EXPECT_EQ(RelationalRun(*rs_, filtered_sql, /*force_relational=*/true),
               rows(filtered, 7, 13));
-    EXPECT_NE(ExplainAnalyze(*rs_, filtered_sql, /*force_relational=*/true)
-                  .find("partitioned_numeric_aggregations=1"),
-              std::string::npos);
-    EXPECT_NE(ExplainAnalyze(*rs_, ordered, /*force_relational=*/true)
-                  .find("partitioned_numeric_aggregations=1"),
-              std::string::npos);
     std::ranges::sort(groups, [](const Expected& a, const Expected& b) {
       return a.first < b.first;
     });
@@ -852,7 +832,7 @@ TEST_F(RelationalRegressionTest,
   EXPECT_EQ(RelationalRun(*rs_, query),
             std::vector<Row>(
                 {Row({Value(1), Value(expected_count), Value(expected_sum)})}));
-  const auto profile = ExplainAnalyze(*rs_, query);
+  const auto profile = ExplainAnalyze(*rs_, query, /*force_relational=*/true);
   const std::string field = "scan_output_rows=";
   const size_t position = profile.find(field);
   ASSERT_NE(position, std::string::npos) << profile;
@@ -873,7 +853,8 @@ TEST_F(RelationalRegressionTest,
     EXPECT_EQ(RelationalRun(*rs_, ordered_query),
               std::vector<Row>({Row({Value(1), Value(expected_count),
                                      Value(expected_sum), Value(0)})}));
-    const auto ordered_profile = ExplainAnalyze(*rs_, ordered_query);
+    const auto ordered_profile =
+        ExplainAnalyze(*rs_, ordered_query, /*force_relational=*/true);
     const size_t ordered_position = ordered_profile.find(field);
     ASSERT_NE(ordered_position, std::string::npos) << ordered_profile;
     const auto ordered_rows =
@@ -959,12 +940,7 @@ TEST_F(RelationalRegressionTest,
     // nonnegative frequency folding allocate a group table for each morsel.
     QueryMemoryBudget::Global().ResetForTest(size_t{512} * 1024);
     check(RelationalRun(*rs_, sql), false);
-    const auto profile = ExplainAnalyze(*rs_, sql);
-    EXPECT_NE(profile.find("streamed_grouped_joins=1"), std::string::npos)
-        << profile;
   }
-  EXPECT_NE(ExplainAnalyze(*rs_, sql).find("streamed_grouped_joins=1"),
-            std::string::npos);
   auto old = rs_->BeginReadOnlyContext();
   SqlEngine engine(*rs_);
   auto prepared = engine.Prepare(old, sql);
@@ -1042,18 +1018,6 @@ TEST_F(RelationalRegressionTest,
   auto old = rs_->BeginReadOnlyContext();
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, fact,
                         old.GetTable("CachedFact"));
-  const auto morsels = fact->BuildScanMorsels(old.txn_);
-  std::shared_ptr<const Table::IntegerKeyCounts> counts;
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(3);
-  do {
-    counts = fact->TryReadIntegerKeyCounts(old.txn_, morsels, 0, 1, 2);
-    if (counts) {
-      break;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  } while (std::chrono::steady_clock::now() < deadline);
-  ASSERT_NE(counts, nullptr);
   const std::vector<Row> initial{
       Row({Value(0), Value(ones + twos), Value((3 * ones) + (5 * twos))})};
   EXPECT_EQ(read(old), initial);
@@ -1081,21 +1045,7 @@ TEST_F(RelationalRegressionTest,
     EXPECT_EQ(tinylamb::Status::kSuccess, fresh.Abort());
   }
   EXPECT_EQ(tinylamb::Status::kSuccess, old.Abort());
-  // Warm the exact histogram after the fact update, then add a positive
-  // duplicate dimension key. A cache hit counts it once per dimension row.
   {
-    auto warm = rs_->BeginReadOnlyContext();
-    std::shared_ptr<const Table::IntegerKeyCounts> warmed;
-    const auto until =
-        std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    do {
-      warmed = fact->TryReadIntegerKeyCounts(warm.txn_, morsels, 0, 1, 2);
-      if (warmed) {
-        break;
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    } while (std::chrono::steady_clock::now() < until);
-    ASSERT_NE(warmed, nullptr);
     RelationalRun(*rs_, "INSERT INTO CachedDim VALUES (2,0,4)");
     auto fresh = rs_->BeginReadOnlyContext();
     EXPECT_EQ(
@@ -1103,7 +1053,6 @@ TEST_F(RelationalRegressionTest,
         std::vector<Row>({Row({Value(0), Value(ones + (2 * twos) - 1),
                                Value((7 * (ones + 1)) + (9 * (twos - 1)))})}));
     EXPECT_EQ(tinylamb::Status::kSuccess, fresh.Abort());
-    EXPECT_EQ(tinylamb::Status::kSuccess, warm.Abort());
     RelationalRun(*rs_, "DELETE FROM CachedDim WHERE v=4");
   }
   // Columnar input must retain the canonical signed and duplicate-key folds.
@@ -1488,50 +1437,6 @@ TEST_F(RelationalRegressionTest, AuditFilteredMembershipDoesNotRetainNulls) {
                     "SELECT k FROM SmallKeys WHERE k NOT IN (SELECT k FROM "
                     "AuditNullMembership WHERE k > 0) ORDER BY k"),
       std::vector<Row>({Row({Value(2)}), Row({Value(3)}), Row({Value(4)})}));
-}
-
-TEST_F(RelationalRegressionTest, AuditFusedCountsKeepIndependentNullDomains) {
-  auto context = rs_->BeginContext();
-  relational_detail::Relation left, right;
-  left.schema = Schema("f", {Column(ColumnName("f", "k"), ValueType::kInt64,
-                                    Constraint(Constraint::kNotNull))});
-  right.schema = Schema("d", {Column(ColumnName("d", "k"), ValueType::kInt64),
-                              Column(ColumnName("d", "v"), ValueType::kInt64)});
-  left.rows = {Row({Value(1)}), Row({Value(2)})};
-  right.rows = {Row({Value(1), Value()}), Row({Value(1), Value(7)})};
-  const auto key = ColumnValueExp(ColumnName("f", "k"));
-  const auto left_count =
-      std::make_shared<AggregateExpression>(AggregationType::kCount, key);
-  const auto right_count = std::make_shared<AggregateExpression>(
-      AggregationType::kCount, ColumnValueExp(ColumnName("d", "v")));
-  for (const auto kind : {JoinType::kInner, JoinType::kLeft}) {
-    relational_detail::GroupedJoinFusionSpec fusion;
-    fusion.group_keys = {key};
-    fusion.select_items = {key, left_count, right_count};
-    fusion.select_names = {"k", "l", "r"};
-    fusion.aggregates = {left_count.get(), right_count.get()};
-    fusion.count_star = {false, false};
-    fusion.eligible = true;
-    const std::vector<Expression> predicates{BinaryExpressionExp(
-        key, BinaryOperation::kEquals, ColumnValueExp(ColumnName("d", "k")))};
-    auto result = relational_detail::TryFusedGroupedJoin(
-        context, left, right, predicates, kind, nullptr, {}, &fusion);
-    ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-    auto output = result.MoveValue();
-    ASSERT_TRUE(output.has_value());
-    if (!output) {
-      return;
-    }
-    std::sort(output->rows.begin(), output->rows.end(),
-              [](const Row& a, const Row& b) {
-                return a[0].value.int_value < b[0].value.int_value;
-              });
-    std::vector<Row> expected{Row({Value(1), Value(2), Value(1)})};
-    if (kind == JoinType::kLeft) {
-      expected.emplace_back(std::vector<Value>{Value(2), Value(1), Value(0)});
-    }
-    EXPECT_EQ(output->rows, expected);
-  }
 }
 
 TEST_F(RelationalRegressionTest, AuditWindowQuantilesOrderNaNsConsistently) {

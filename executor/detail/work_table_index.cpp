@@ -30,12 +30,7 @@ size_t WorkTableRowHash::operator()(const Row& row) const {
     uint64_t h = 0;
     if (value.type == ValueType::kVarChar && !value.IsNull() &&
         !value.IsInterval()) {
-      // EqualUnderCollation folds a VARCHAR pair when EITHER side carries a
-      // case-insensitive tag, so hash every text cell folded (tagged or not)
-      // so CI-tagged and untagged peers land in the same bucket (mirrors
-      // executor/distinct.cpp DistinctRowHash).  T3752: fold-and-hash
-      // streams the bytes instead of materializing FoldCaseForCollation's
-      // scratch string per cell.
+      // Fold all text cells so CI-tagged and untagged peers land in one bucket.
       h = HashFoldedForCollation(value.value.varchar_value);
     } else {
       h = std::hash<Value>()(CanonicalDistinctValue(value));
@@ -51,16 +46,48 @@ WorkTableIndexCounters& WorkTableIndexStats() {
   return counters;
 }
 
-bool WorkTableIndex::Insert(const Row& row) {
-  WorkTableIndexCounters* counters =
-      count_stats_ ? &WorkTableIndexStats() : nullptr;
-  if (counters != nullptr) {
-    counters->inserts.fetch_add(1, std::memory_order_relaxed);
+WorkTableIndex::WorkTableIndex(WorkTableIndex&& other) noexcept
+    : count_stats_(other.count_stats_),
+      local_inserts_(std::exchange(other.local_inserts_, 0)),
+      local_duplicates_(std::exchange(other.local_duplicates_, 0)),
+      rows_(std::move(other.rows_)) {}
+
+WorkTableIndex& WorkTableIndex::operator=(WorkTableIndex&& other) noexcept {
+  if (this != &other) {
+    FlushStats();
+    count_stats_ = other.count_stats_;
+    local_inserts_ = std::exchange(other.local_inserts_, 0);
+    local_duplicates_ = std::exchange(other.local_duplicates_, 0);
+    rows_ = std::move(other.rows_);
   }
+  return *this;
+}
+
+WorkTableIndex::~WorkTableIndex() noexcept { FlushStats(); }
+
+void WorkTableIndex::FlushStats() noexcept {
+  if (!count_stats_ || (local_inserts_ == 0 && local_duplicates_ == 0)) {
+    return;
+  }
+  WorkTableIndexCounters& counters = WorkTableIndexStats();
+  if (local_inserts_ != 0) {
+    counters.inserts.fetch_add(std::exchange(local_inserts_, 0),
+                               std::memory_order_relaxed);
+  }
+  if (local_duplicates_ != 0) {
+    counters.duplicates.fetch_add(std::exchange(local_duplicates_, 0),
+                                  std::memory_order_relaxed);
+  }
+}
+
+bool WorkTableIndex::Insert(const Row& row) {
   const auto [it, inserted] = rows_.insert(row);
   (void)it;
-  if (!inserted && counters != nullptr) {
-    counters->duplicates.fetch_add(1, std::memory_order_relaxed);
+  if (count_stats_) {
+    ++local_inserts_;
+    if (!inserted) {
+      ++local_duplicates_;
+    }
   }
   return inserted;
 }

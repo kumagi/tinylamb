@@ -7,8 +7,6 @@
 
 namespace tinylamb {
 
-// A zero-row alternative that preserves the child's output schema. The child
-// is retained for metadata but is never opened by EmitExecutor.
 class EmptyPlan final : public PlanBase {
  public:
   explicit EmptyPlan(Plan child);
@@ -18,6 +16,9 @@ class EmptyPlan final : public PlanBase {
   EmptyPlan& operator=(EmptyPlan&&) = delete;
   ~EmptyPlan() override = default;
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kEmpty;
+  }
   Executor EmitExecutor(TransactionContext& ctx) const override;
 
   [[nodiscard]] const Table* ScanSource() const override {

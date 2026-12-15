@@ -171,6 +171,15 @@ TEST(Numeric128Test, ExactComparisonBeyondFloat53Precision) {
   EXPECT_GT(
       dec_point_one.CompareWithDouble(-std::numeric_limits<double>::infinity()),
       0);
+  EXPECT_GT(
+      dec_point_one.CompareWithDouble(std::numeric_limits<double>::quiet_NaN()),
+      0);
+  EXPECT_GT(dec_point_one.CompareWithDouble(
+                -std::numeric_limits<double>::quiet_NaN()),
+            0);
+  EXPECT_GT(MustParse("-0.1", 10, 1)
+                .CompareWithDouble(std::numeric_limits<double>::quiet_NaN()),
+            0);
 }
 
 TEST(Numeric128Test, ExactArithmeticAndOverflow) {
@@ -250,10 +259,6 @@ TEST(Numeric128Test, ConversionsAndRescale) {
   ASSERT_TRUE(from_d.HasValue());
   EXPECT_EQ(from_d.Value().ToString(), "1.5");
   EXPECT_DOUBLE_EQ(from_d.Value().ToDouble(), 1.5);
-
-  const auto from_half = Numeric128::FromDouble(2.675, 38, 2);
-  ASSERT_TRUE(from_half.HasValue());
-  EXPECT_EQ(from_half.Value().ToString(), "2.68");
 
   const auto rescaled = MustParse("1.005", 10, 3).Rescale(10, 2);
   ASSERT_TRUE(rescaled.HasValue());

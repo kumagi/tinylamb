@@ -10,10 +10,7 @@ Strict-2PL + MVCC version chains + write intents. Normative doc:
   `SetRowPageNextLog`/`SetRowPagePrevLog`), LSM index (`LsmPutLog`/
   `LsmDeleteLog`/`LsmDestroyLog`), page allocation (`AllocatePageLog`/
   `DestroyPageLog`), and CLR log records; visibility and durability are
-  separate (dependent durable-LSN barrier before commit). `ReserveIndexUndoBytes`
-  tracks per-page index-undo byte reservations across 64 shards (counted per
-  `(page, owner)` under each shard's mutex so coarse foreign-owner checks stay
-  O(1) per shard).
+  separate (dependent durable-LSN barrier before commit).
 - `transaction_manager.{hpp,cpp}` — `Begin(read_only)` / `PreCommit` /
   commit (`COMMIT` record → publish versions/release intents → durability
   barrier → reply) / abort (reverse staged in-memory records, discard pending

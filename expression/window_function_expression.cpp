@@ -4,7 +4,6 @@
 #include <cstddef>
 #include <memory>
 #include <sstream>
-#include <stdexcept>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -58,26 +57,23 @@ Type WindowResultType(std::string_view function,
                       ResultTypeOf&& result_type_of) {
   const std::string fn = AsciiToUpper(function);
   if (fn == "ROW_NUMBER" || fn == "RANK" || fn == "DENSE_RANK" ||
-      fn == "NTILE" || fn == "COUNT" || fn == "COUNTIF") {
+      fn == "NTILE" || fn == "COUNT" || fn == "COUNTIF" ||
+      fn == "APPROX_COUNT_DISTINCT" || fn == "REGR_COUNT" ||
+      fn == "LOGICAL_AND" || fn == "LOGICAL_OR") {
     return {TypeTag::kBigInt};
   }
   if (fn == "AVG") {
-    if (!args.empty() && args.front() &&
-        result_type_of(args.front()).GetType() == TypeTag::kNumeric) {
-      return {TypeTag::kNumeric};
-    }
-    return {TypeTag::kDouble};
+    return (!args.empty() && args.front() &&
+            result_type_of(args.front()).GetType() == TypeTag::kNumeric)
+               ? Type{TypeTag::kNumeric}
+               : Type{TypeTag::kDouble};
   }
   if (fn == "PERCENT_RANK" || fn == "CUME_DIST" || fn == "PERCENTILE_CONT" ||
       fn == "STDDEV_SAMP" || fn == "STDDEV_POP" || fn == "VAR_SAMP" ||
       fn == "VAR_POP" || fn == "STDDEV" || fn == "VARIANCE" ||
       fn == "COVAR_SAMP" || fn == "COVAR_POP" || fn == "CORR" ||
-      (fn.starts_with("REGR_") && fn != "REGR_COUNT")) {
+      fn.starts_with("REGR_")) {
     return {TypeTag::kDouble};
-  }
-  if (fn == "APPROX_COUNT_DISTINCT" || fn == "REGR_COUNT" ||
-      fn == "LOGICAL_AND" || fn == "LOGICAL_OR") {
-    return {TypeTag::kBigInt};
   }
   if (fn == "ARRAY_AGG" || fn == "ARRAY_CONCAT_AGG" ||
       fn == "APPROX_TOP_COUNT" || fn == "APPROX_TOP_SUM" ||
@@ -133,17 +129,13 @@ std::unordered_set<ColumnName> WindowFunctionCallExpression::TouchedColumns()
   std::unordered_set<ColumnName> columns;
   auto collect = [&columns](const Expression& expression) {
     if (expression) {
-      for (const auto& column : expression->TouchedColumns()) {
-        columns.insert(column);
-      }
+      columns.merge(expression->TouchedColumns());
     }
   };
   for (const Expression& argument : args) {
     collect(argument);
   }
-  if (where_filter) {
-    collect(where_filter);
-  }
+  collect(where_filter);
   for (const auto& term : inner_order_by) {
     collect(term.expression);
   }
@@ -153,12 +145,8 @@ std::unordered_set<ColumnName> WindowFunctionCallExpression::TouchedColumns()
   for (const auto& term : order_by) {
     collect(term.expression);
   }
-  if (frame_start.offset) {
-    collect(frame_start.offset);
-  }
-  if (frame_end.offset) {
-    collect(frame_end.offset);
-  }
+  collect(frame_start.offset);
+  collect(frame_end.offset);
   return columns;
 }
 
@@ -168,15 +156,13 @@ std::string WindowFunctionCallExpression::ToString() const {
   if (distinct) {
     out << "DISTINCT ";
   }
-  for (size_t i = 0; i < args.size(); ++i) {
-    if (i != 0U) {
-      out << ", ";
+  auto append_exprs = [&](const std::vector<Expression>& list) {
+    for (size_t i = 0; i < list.size(); ++i) {
+      out << (i != 0U ? ", " : "")
+          << (list[i] ? list[i]->ToString() : std::string("?"));
     }
-    // Hand-built / degenerate nodes may carry a null argument; TouchedColumns
-    // already skips those. Render a placeholder instead of dereferencing it
-    // so EXPLAIN / dump / rewrite identity keys cannot segfault.
-    out << (args[i] ? args[i]->ToString() : std::string("?"));
-  }
+  };
+  append_exprs(args);
   if (!inner_order_by.empty()) {
     out << " ORDER BY " << OrderTermsToString(inner_order_by);
   }
@@ -186,12 +172,7 @@ std::string WindowFunctionCallExpression::ToString() const {
   out << ") OVER (";
   if (!partition_by.empty()) {
     out << "PARTITION BY ";
-    for (size_t i = 0; i < partition_by.size(); ++i) {
-      if (i != 0U) {
-        out << ", ";
-      }
-      out << (partition_by[i] ? partition_by[i]->ToString() : std::string("?"));
-    }
+    append_exprs(partition_by);
     out << " ";
   }
   if (!order_by.empty()) {

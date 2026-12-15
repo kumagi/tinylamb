@@ -293,8 +293,7 @@ unsigned は拒否）を持つ区間結合を、右キーの整列済み配列�
   `RowPosition` を引き継ぎ、right/full outer の非一致右行（右埋め行）では
   右側の `RowPosition` を引き継ぐ。
 
-実装規則は `plan/band_join_plan.cpp`、実行器は
-`executor/band_join.cpp`、回帰は `executor/band_join_test.cpp` にある。
+実装規則は `plan/band_join_plan.cpp`、実行器は `executor/detail/pipeline/ooc_join_cte_sources.cpp`（`OocBandJoinSource`；旧 `executor/band_join.cpp` は Wave 9a で廃止）、回帰は `executor/band_join_test.cpp` と `executor/detail/pipeline/pipeline_p3b_test_part2.cpp` にある。
 索引の stale read を検出した場合の fallback は factory 側で決める。
 
 ## 13. `ZigZagJoin`
@@ -398,4 +397,4 @@ unique、error、batch、rowid、row position、stale index）、
 
 ## 集約との融合経路
 
-`executor/detail/fused_grouped_join.cpp` の `TryFusedGroupedJoin` は、対応する結合と集約を融合して中間行の生成を減らす。関数の戻り値は成功・エラーと適用可否を区別し、適用条件を満たさなければ通常の関係実行へ戻る。NULL の集約対象、符号付き整数の範囲、HAVING、残余条件を省略してよいという意味ではない。各関数の型・式・結合形状ゲートが契約となる。
+旧 `executor/detail/fused_grouped_join.cpp`（`TryFusedGroupedJoin`）のレガシー融合経路は Wave 7 で廃止され、現在はパイプライン実行基盤（`executor/pipeline_lowering.cpp`、`executor/detail/pipeline/ooc_hash_join_sink.cpp` の `OocFusedHashProbeAggSink` / `OocGroupAggSink`）が対応するハッシュプローブとグループ集約を融合して中間行の生成と不必要なスピルを減らす。NULL の集約対象、符号付き整数の範囲、HAVING、残余条件、OOC スピル規約を省略してよいという意味ではなく、パイプライン降格側の適用条件とフォールバック経路が契約となる。

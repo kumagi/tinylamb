@@ -6,7 +6,7 @@
 #include <cstddef>
 #include <ostream>
 
-#include "query/statement.hpp"
+#include "expression/statement.hpp"
 
 namespace tinylamb {
 

@@ -48,7 +48,8 @@
 
 #include "common/platform/endian.hpp"
 #include "common/status_or.hpp"
-#include "table/fuzz/fuzz_helpers.hpp"
+#include "common/value_type.hpp"
+#include "table/fuzz/helpers_fuzzer_util.hpp"
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
@@ -56,7 +57,6 @@
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb::fuzz {
 namespace {

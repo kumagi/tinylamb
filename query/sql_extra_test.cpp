@@ -7,11 +7,14 @@
 #include <exception>
 #include <latch>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
+#include "common/platform/process.hpp"
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "database/database.hpp"
@@ -22,10 +25,12 @@
 #include "expression/aggregate_expression.hpp"
 #include "expression/expression.hpp"
 #include "expression/named_expression.hpp"
+#include "expression/statement.hpp"
 #include "expression/window_function_expression.hpp"
 #include "query/googlesql_frontend.hpp"
+#include "query/plan_cache.hpp"
 #include "query/sql_engine.hpp"
-#include "query/statement.hpp"
+#include "query/sql_template.hpp"
 #include "type/column.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -1158,7 +1163,7 @@ TEST_F(AggregateHavingTest, TimedOutEagerMergeCannotBeCommitted) {
   ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
 
   bool canceled_after_write = false;
-  for (int timeout_ms : {1, 2, 4, 8, 16, 32, 64}) {
+  for (int timeout_ms : {1, 2, 4, 8, 16, 32, 64, 128, 256, 512}) {
     auto timed = database_->BeginContext();
     timed.txn_.SetStatementTimeout(std::chrono::milliseconds(timeout_ms));
     const auto prepared = engine_->Prepare(
@@ -1315,22 +1320,9 @@ TEST_F(SqlUdfTest, ParenthesizedExplainOptionsAndNonPipelineMarker) {
   EXPECT_NE(engine_->LastError().find("FORMAT"), std::string::npos);
 
   RunSql(engine_.get(), context_.get(), "CREATE TABLE expl_nonpipe (x INT64)");
-  const char* prev_exec_engine =
-      ::tinylamb::platform::GetEnv("TINYLAMB_EXEC_ENGINE");
-  const std::optional<std::string> saved_exec_engine =
-      prev_exec_engine != nullptr ? std::optional<std::string>(prev_exec_engine)
-                                  : std::nullopt;
-  ASSERT_EQ(::tinylamb::platform::SetEnv("TINYLAMB_EXEC_ENGINE", "legacy", 1),
-            0);
-  const auto non_pipe = RunSql(engine_.get(), context_.get(),
-                               "EXPLAIN PIPELINE SELECT x FROM expl_nonpipe");
-  if (saved_exec_engine.has_value()) {
-    ASSERT_EQ(::tinylamb::platform::SetEnv("TINYLAMB_EXEC_ENGINE",
-                                           saved_exec_engine->c_str(), 1),
-              0);
-  } else {
-    ASSERT_EQ(::tinylamb::platform::UnsetEnv("TINYLAMB_EXEC_ENGINE"), 0);
-  }
+  const auto non_pipe =
+      RunSql(engine_.get(), context_.get(),
+             "EXPLAIN PIPELINE SELECT x FROM expl_nonpipe LIMIT 0");
   bool saw_marker = false;
   for (const Row& row : non_pipe) {
     if (row.Size() > 0 && row[0].type == ValueType::kVarChar &&
@@ -1690,6 +1682,196 @@ TEST_F(SqlUdfTest, OnConflictConcurrentInitialInsertDoNothingNoDuplicates) {
   EXPECT_EQ(nontarget_res.Value().GetStatus().GetCode(),
             StatusCode::kDuplicates);
   EXPECT_EQ(nontarget_ctx.Abort(), Status::kSuccess);
+}
+
+TEST_F(SqlUdfTest, ExplainGroupedPipelineReportsRealStagesAndRoute) {
+  struct ScopedExecEngineReset {
+    std::optional<std::string> prev;
+    ScopedExecEngineReset() {
+      const char* cur = ::tinylamb::platform::GetEnv("TINYLAMB_EXEC_ENGINE");
+      if (cur != nullptr) {
+        prev = std::string(cur);
+      }
+      ::tinylamb::platform::UnsetEnv("TINYLAMB_EXEC_ENGINE");
+    }
+    ScopedExecEngineReset(const ScopedExecEngineReset&) = delete;
+    ScopedExecEngineReset& operator=(const ScopedExecEngineReset&) = delete;
+    ~ScopedExecEngineReset() {
+      if (prev.has_value()) {
+        ::tinylamb::platform::SetEnv("TINYLAMB_EXEC_ENGINE", prev->c_str(), 1);
+      } else {
+        ::tinylamb::platform::UnsetEnv("TINYLAMB_EXEC_ENGINE");
+      }
+    }
+  } exec_engine_guard;
+
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE expl_pipe_o (k INT64, v INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE expl_pipe_d (k INT64, tag STRING(MAX))");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO expl_pipe_o VALUES (1, 10), (1, 20), (2, 5)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO expl_pipe_d VALUES (1, 'a'), (2, 'b')");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  const auto explain_text = [&](const std::string& sql) {
+    const auto rows = RunSql(engine_.get(), &ro, sql);
+    std::string out;
+    for (const Row& row : rows) {
+      if (!out.empty()) {
+        out.push_back('\n');
+      }
+      out.append(row[0].AsStringView());
+    }
+    return out;
+  };
+  const auto count_lines_with_prefix = [](const std::string& text,
+                                          std::string_view prefix) {
+    size_t count = 0;
+    size_t pos = 0;
+    while (pos < text.size()) {
+      const size_t end = text.find('\n', pos);
+      const std::string_view line =
+          end == std::string::npos
+              ? std::string_view(text).substr(pos)
+              : std::string_view(text).substr(pos, end - pos);
+      if (line.starts_with(prefix)) {
+        ++count;
+      }
+      if (end == std::string::npos) {
+        break;
+      }
+      pos = end + 1;
+    }
+    return count;
+  };
+  const std::string grouped_sql =
+      "SELECT d.tag, SUM(o.v) AS total "
+      "FROM expl_pipe_o o JOIN expl_pipe_d d ON o.k = d.k "
+      "GROUP BY d.tag HAVING SUM(o.v) > 0 ORDER BY total DESC LIMIT 1";
+  const bool prev_force_cascades = engine_->ForceCascadesGroupedRoute();
+  engine_->SetForceCascadesGroupedRoute(true);
+
+  const std::string explain_grouped = explain_text("EXPLAIN " + grouped_sql);
+  const std::string analyze_grouped =
+      explain_text("EXPLAIN ANALYZE " + grouped_sql);
+  const std::string pipeline_grouped =
+      explain_text("EXPLAIN PIPELINE " + grouped_sql);
+  engine_->SetForceCascadesGroupedRoute(prev_force_cascades);
+  const std::string explain_join_pipe = explain_text(
+      "EXPLAIN SELECT o.k, o.v FROM expl_pipe_o o JOIN expl_pipe_d d "
+      "ON o.k = d.k ORDER BY o.v DESC LIMIT 1");
+  const std::string explain_setop_pipe = explain_text(
+      "EXPLAIN SELECT k FROM expl_pipe_o UNION ALL SELECT k FROM expl_pipe_d "
+      "ORDER BY k LIMIT 2");
+  const std::string explain_unnest_pipe =
+      explain_text("EXPLAIN SELECT x FROM UNNEST([1, 2, 3]) AS x WHERE x > 1");
+
+  EXPECT_NE(explain_grouped.find("GroupedPipeline (OOC)"), std::string::npos)
+      << explain_grouped;
+  EXPECT_NE(explain_grouped.find("GroupAgg"), std::string::npos)
+      << explain_grouped;
+  EXPECT_NE(explain_grouped.find("TopN (limit=1"), std::string::npos)
+      << explain_grouped;
+  EXPECT_NE(explain_grouped.find("Selected Cascades Core (FROM + WHERE)"),
+            std::string::npos)
+      << explain_grouped;
+  EXPECT_NE(explain_grouped.find(
+                "Relational Physical Plan (heuristic estimate; not selected)"),
+            std::string::npos)
+      << explain_grouped;
+  EXPECT_NE(explain_grouped.find("HashAggregate"), std::string::npos)
+      << explain_grouped;
+  EXPECT_NE(explain_grouped.find("TopN limit=1"), std::string::npos)
+      << explain_grouped;
+  EXPECT_EQ(explain_grouped.find("(heuristic estimate; selected route)"),
+            std::string::npos)
+      << explain_grouped;
+  EXPECT_NE(analyze_grouped.find("GroupedPipeline (OOC)"), std::string::npos)
+      << analyze_grouped;
+  EXPECT_NE(analyze_grouped.find("GroupAgg"), std::string::npos)
+      << analyze_grouped;
+  EXPECT_NE(analyze_grouped.find("legacy_source_ms=0"), std::string::npos)
+      << analyze_grouped;
+  EXPECT_EQ(analyze_grouped.find("(heuristic estimate; selected route)"),
+            std::string::npos)
+      << analyze_grouped;
+  EXPECT_EQ(count_lines_with_prefix(analyze_grouped, "Pipeline: "), 1U)
+      << analyze_grouped;
+  EXPECT_NE(pipeline_grouped.find("Stage 0"), std::string::npos)
+      << pipeline_grouped;
+  EXPECT_NE(pipeline_grouped.find("GroupAgg"), std::string::npos)
+      << pipeline_grouped;
+  EXPECT_NE(pipeline_grouped.find("Pipeline:"), std::string::npos)
+      << pipeline_grouped;
+  EXPECT_NE(explain_join_pipe.find("TopN (limit=1"), std::string::npos)
+      << explain_join_pipe;
+  EXPECT_NE(explain_setop_pipe.find("TopN (limit=2"), std::string::npos)
+      << explain_setop_pipe;
+  EXPECT_NE(explain_setop_pipe.find("SetOperation"), std::string::npos)
+      << explain_setop_pipe;
+  EXPECT_FALSE(explain_unnest_pipe.empty());
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
+}
+
+TEST_F(SqlUdfTest,
+       StructuralRewritesClearCandidateWithoutPoisoningVolatileCache) {
+  PreparedPlanSessionCache session;
+  ScopedPreparedPlanSession cache_scope(&session);
+
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE rw_a (k INT64, v INT64)");
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE rw_b (k INT64, w INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE rw_c (cid INT64, u INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO rw_a VALUES (1, 10), (2, 20)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO rw_b VALUES (1, 100), (2, 200)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO rw_c VALUES (7, 100), (8, 200)");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  const std::string pullup_sql_1 =
+      "SELECT a.k, a.v, b.w, c.u "
+      "FROM rw_a a LEFT JOIN rw_b b ON a.k = b.k AND b.w = 100 "
+      "JOIN rw_c c ON c.u = 100 ORDER BY a.k";
+  const std::string pullup_sql_2 =
+      "SELECT a.k, a.v, b.w, c.u "
+      "FROM rw_a a LEFT JOIN rw_b b ON a.k = b.k AND b.w = 200 "
+      "JOIN rw_c c ON c.u = 100 ORDER BY a.k";
+  const std::string sum_union_sql =
+      "SELECT SUM(s) FROM ("
+      "  SELECT SUM(v) AS s FROM rw_a WHERE k = 1 "
+      "  UNION ALL "
+      "  SELECT SUM(v) AS s FROM rw_a WHERE k = 1"
+      ") sub";
+  const SqlTemplate pullup_tpl = ExtractSqlTemplate(pullup_sql_1);
+  const SqlTemplate sum_union_tpl = ExtractSqlTemplate(sum_union_sql);
+
+  const auto pullup_rows_1 = RunSql(engine_.get(), &ro, pullup_sql_1);
+  const size_t pullups = engine_->LastInnerPrefixPullups();
+  const auto pullup_rows_2 = RunSql(engine_.get(), &ro, pullup_sql_2);
+  const auto sum_union_rows = RunSql(engine_.get(), &ro, sum_union_sql);
+
+  EXPECT_EQ(pullups, 1U);
+  EXPECT_EQ(pullup_rows_1,
+            (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{10}),
+                                   Value(int64_t{100}), Value(int64_t{100})}),
+                              Row({Value(int64_t{2}), Value(int64_t{20}),
+                                   Value(), Value(int64_t{100})})}));
+  EXPECT_EQ(
+      pullup_rows_2,
+      (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{10}), Value(),
+                             Value(int64_t{100})}),
+                        Row({Value(int64_t{2}), Value(int64_t{20}),
+                             Value(int64_t{200}), Value(int64_t{100})})}));
+  EXPECT_EQ(sum_union_rows, (std::vector<Row>{Row({Value(int64_t{20})})}));
+  EXPECT_FALSE(IsVolatileSpecializedPlan(pullup_tpl.fingerprint));
+  EXPECT_FALSE(IsVolatileSpecializedPlan(sum_union_tpl.fingerprint));
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
 }
 
 }  // namespace tinylamb

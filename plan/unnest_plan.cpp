@@ -9,33 +9,17 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/value_type.hpp"
 #include "expression/expression.hpp"
 #include "plan/plan.hpp"
 #include "table/table_statistics.hpp"
 #include "type/column_name.hpp"
 #include "type/schema.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {
 
-TableStatistics MakeStats(const Schema& schema, size_t rows) {
-  std::vector<ColumnStats> columns;
-  columns.reserve(schema.ColumnCount());
-  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
-    columns.emplace_back(schema.GetColumn(i).Type());
-  }
-  TableStatistics stats(schema);
-  stats.Assign(rows, std::move(columns));
-  return stats;
-}
-
-// Returns the pair (full output schema, unnest-produced section): the section
-// is what UnnestExecutor emits per row, while the full schema additionally
-// carries the driving child's columns.  A caller-supplied schema is always
-// the section (the executor prepends the child row), so it is concatenated
-// unconditionally; duplicate names between child and section (two unaliased
-// UNNESTs) must not collapse the join.
+// Returns (full output schema, unnest-produced section).
 std::pair<Schema, Schema> BuildUnnestSchema(const Plan& child,
                                             const std::string& alias,
                                             const std::string& offset_alias,
@@ -79,11 +63,8 @@ UnnestPlan::UnnestPlan(
   auto built = BuildUnnestSchema(child_, alias_, offset_alias_, schema);
   unnest_section_ = std::move(built.second);
   schema_ = std::move(built.first);
-  const size_t child_rows = child_ ? child_->EmitRowCount() : 1;
-  const size_t estimated = child_rows > std::numeric_limits<size_t>::max() / 10
-                               ? std::numeric_limits<size_t>::max()
-                               : child_rows * 10;
-  stats_ = MakeStats(schema_, estimated);
+  stats_ = plan_detail::MakeSchemaStats(
+      schema_, plan_detail::SatMul(child_ ? child_->EmitRowCount() : 1, 10));
 }
 
 void UnnestPlan::Dump(std::ostream& output, int indent) const {

@@ -9,21 +9,26 @@ permissions:
 jobs:
   proofs:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y elan
-      - run: lake build
-        working-directory: lean
-      - run: lake build flock
-        working-directory: lean
-      - run: lake exe demo
-        working-directory: lean
-      - run: lake env lean CheckProofs.lean
-        working-directory: lean
-      - run: lake build TinylambOpt.ResearchProofs.JitKernels.AllGoalProofs
-        working-directory: lean
-      - run: bash scripts/verify_lean_goals.sh
-        working-directory: lean
-      - run: python3 -m unittest discover -s scripts -p 'test_*.py'
+      - name: Cache Elan toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-${{ runner.os }}-${{ hashFiles('lean/lean-toolchain') }}
+      - name: Cache Lake build artifacts
+        uses: actions/cache@v4
+        with:
+          path: lean/.lake/build
+          key: lake-build-${{ runner.os }}-${{ hashFiles('lean/lean-toolchain', 'lean/lakefile.toml', 'lean/lake-manifest.json', 'lean/**/*.lean') }}
+          restore-keys: |
+            lake-build-${{ runner.os }}-${{ hashFiles('lean/lean-toolchain', 'lean/lakefile.toml', 'lean/lake-manifest.json') }}-
+      - name: Install Elan
+        run: |
+          if ! command -v elan >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y elan
+          fi
+      - name: Verify Lean proofs, demo, axioms, and hygiene
+        run: bash scripts/verify_lean_goals.sh
         working-directory: lean

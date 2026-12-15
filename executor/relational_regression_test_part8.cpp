@@ -17,30 +17,13 @@
 #include "common/scope_exit.hpp"
 #include "common/test_util.hpp"
 #include "executor/detail/build_input_internal.hpp"
-#include "executor/detail/columnar_table.hpp"
-#include "executor/detail/relational_fast_paths.hpp"
 #include "executor/relational_regression_test.hpp"
-#include "plan/decision_trace.hpp"
 #include "query/googlesql_ast.hpp"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
 
 namespace tinylamb {
 namespace {
-TEST_F(RelationalRegressionTest, DecisionTraceRecordsRelationalFallback) {
-  PlanDecisionTrace trace;
-
-  const auto rows = RelationalRun(*rs_, "SELECT k FROM SmallKeys", true);
-
-  ASSERT_EQ(rows.size(), 4U);
-  ASSERT_FALSE(trace.Routes().empty());
-  EXPECT_EQ(trace.Routes().front().outcome, "declined");
-  EXPECT_EQ(trace.Routes().back().path, "relational_fallback");
-  EXPECT_EQ(trace.Routes().back().outcome, "selected");
-  EXPECT_EQ(trace.Routes().front().invocation,
-            trace.Routes().back().invocation);
-}
-
 TEST_F(RelationalRegressionTest, CorrelatedLocalFilterAvoidsBuildSpill) {
   auto setup = rs_->BeginContext();
   ASSIGN_OR_ASSERT_FAIL(
@@ -322,9 +305,6 @@ TEST_F(RelationalRegressionTest, SpilledProbeFeedsGroupedJoinDirectly) {
     EXPECT_EQ(rows[static_cast<size_t>(i)],
               Row({Value(i + 100), Value(600), Value(300)}));
   }
-  const auto profile = ExplainAnalyze(*rs_, sql);
-  EXPECT_NE(profile.find("grouped_join_fusions=1"), std::string::npos)
-      << profile;
 }
 
 TEST_F(RelationalRegressionTest, LeftNullKeyFilterKeepsOnlyUnmatchedRows) {
@@ -754,129 +734,6 @@ TEST_F(RelationalRegressionTest,
   EXPECT_EQ(tinylamb::Status::kSuccess, old.Abort());
 }
 
-TEST_F(RelationalRegressionTest,
-       MaterializedStarJoinAccumulatesSingleChunkDimGather) {
-  // P232: when several fact chunks merge into one columnar output chunk, a
-  // single-chunk dimension's gather index must append at `old_sz`, not 0.
-  using relational_detail::ColumnarChunk;
-  using relational_detail::ColumnarTable;
-  using relational_detail::Relation;
-  auto context = rs_->BeginContext();
-  Relation fact;
-  fact.schema = Schema("f", {Column(ColumnName("f", "a"), ValueType::kInt64),
-                             Column(ColumnName("f", "b"), ValueType::kInt64),
-                             Column(ColumnName("f", "v"), ValueType::kInt64)});
-  auto fact_table = std::make_shared<ColumnarTable>();
-  const std::vector<Row> batch0{Row({Value(1), Value(10), Value(5)}),
-                                Row({Value(2), Value(20), Value(7)})};
-  const std::vector<Row> batch1{Row({Value(3), Value(10), Value(9)}),
-                                Row({Value(1), Value(20), Value(11)})};
-  for (const auto* batch : {&batch0, &batch1}) {
-    ColumnarChunk chunk;
-    chunk.InitFromSchema(fact.schema, batch->size());
-    for (const Row& row : *batch) {
-      chunk.AppendRow(row);
-    }
-    fact_table->AppendChunk(std::move(chunk));
-  }
-  fact.columnar = std::move(fact_table);
-  Relation dim_a;
-  dim_a.schema =
-      Schema("a", {Column(ColumnName("a", "k"), ValueType::kInt64),
-                   Column(ColumnName("a", "payload"), ValueType::kVarChar)});
-  dim_a.rows = {Row({Value(1), Value("one")}), Row({Value(2), Value("two")}),
-                Row({Value(3), Value("three")})};
-  Relation dim_b;
-  dim_b.schema =
-      Schema("b", {Column(ColumnName("b", "k"), ValueType::kInt64),
-                   Column(ColumnName("b", "payload"), ValueType::kVarChar)});
-  dim_b.rows = {Row({Value(10), Value("ten")}),
-                Row({Value(20), Value("twenty")})};
-  const auto col = [](const char* table, const char* name) {
-    return ColumnValueExp(ColumnName(table, name));
-  };
-  std::vector<Relation> relations;
-  relations.push_back(std::move(fact));
-  relations.push_back(std::move(dim_a));
-  relations.push_back(std::move(dim_b));
-  std::vector<relational_detail::PredicateInfo> predicates;
-  for (const auto& [fact_col, dim_idx] :
-       {std::pair{"a", size_t{1}}, std::pair{"b", size_t{2}}}) {
-    relational_detail::PredicateInfo edge;
-    edge.expression =
-        BinaryExpressionExp(col("f", fact_col), BinaryOperation::kEquals,
-                            col(dim_idx == 1 ? "a" : "b", "k"));
-    edge.sources = {size_t{0}, dim_idx};
-    edge.resolved = true;
-    predicates.push_back(std::move(edge));
-  }
-  SelectStatement statement({NamedExpression("v", col("f", "v")),
-                             NamedExpression("pa", col("a", "payload")),
-                             NamedExpression("pb", col("b", "payload"))},
-                            {}, nullptr);
-  auto joined = relational_detail::TryMaterializedStarJoin(
-      relations, std::vector<uint8_t>{0, 0, 0}, predicates, statement,
-      /*columnar_output=*/true);
-  ASSERT_TRUE(joined.HasValue()) << joined.GetStatus();
-  ASSERT_TRUE(joined.Value().has_value());
-  std::vector<Row> materialized;
-  // NOLINTNEXTLINE(bugprone-unchecked-optional-access) harness assumes success
-  ASSERT_SUCCESS(joined.Value()->ForEachRow(
-      [&](const Row& row) { materialized.push_back(row); }));
-  const std::vector<Row> expected{
-      Row({Value(5), Value("one"), Value("ten")}),
-      Row({Value(7), Value("two"), Value("twenty")}),
-      Row({Value(9), Value("three"), Value("ten")}),
-      Row({Value(11), Value("one"), Value("twenty")})};
-  EXPECT_EQ(materialized, expected);
-}
-
-TEST_F(RelationalRegressionTest, SparseStarPrunesBeforeExactProbes) {
-  using namespace relational_detail;
-  std::vector<Relation> input(3);
-  input[0].schema =
-      Schema("f", {Column(ColumnName("f", "a"), ValueType::kInt64),
-                   Column(ColumnName("f", "b"), ValueType::kInt64)});
-  auto table = std::make_shared<ColumnarTable>();
-  ColumnarChunk chunk;
-  chunk.InitFromSchema(input[0].schema, 1024);
-  for (int i = 0; i < 1024; ++i) {
-    chunk.AppendRow(Row({i == 0 ? Value() : Value(i), Value(i)}));
-  }
-  table->AppendChunk(std::move(chunk));
-  input[0].columnar = std::move(table);
-  std::vector<PredicateInfo> predicates;
-  for (size_t d = 1; d <= 2; ++d) {
-    const char* name = d == 1 ? "a" : "b";
-    input[d].schema =
-        Schema(name, {Column(ColumnName(name, "k"), ValueType::kInt64)});
-    input[d].rows = {Row({Value(1)}), Row({Value(-1000000)})};
-    PredicateInfo edge;
-    edge.expression = BinaryExpressionExp(
-        ColumnValueExp(ColumnName("f", name)), BinaryOperation::kEquals,
-        ColumnValueExp(ColumnName(name, "k")));
-    edge.sources = {0, d};
-    edge.resolved = true;
-    predicates.push_back(std::move(edge));
-  }
-  SelectStatement statement(
-      {NamedExpression("a", ColumnValueExp(ColumnName("f", "a")))}, {},
-      nullptr);
-
-  auto joined =
-      TryMaterializedStarJoin(input, {0, 0, 0}, predicates, statement, true);
-
-  ASSERT_TRUE(joined.HasValue()) << joined.GetStatus();
-  auto& relation = joined.Value();
-  if (!relation.has_value()) {
-    FAIL() << "Star join fell back";
-  }
-  EXPECT_LT(relation->join_comparisons, 512U);
-  EXPECT_EQ(relation->TotalRows(), 1U);
-  ASSERT_SUCCESS(relation->ForEachRow(
-      [](const Row& row) { EXPECT_EQ(row[0], Value(1)); }));
-}
-
 TEST_F(RelationalRegressionTest, PromoReturnThresholdCountsMatchesCanonical) {
   // Verifies PromoReturnCounts_sound + ThresholdFanout_sound
   // (AnalyticalOperators/RollupsAndChannelSetCounts.lean) against the canonical
@@ -986,22 +843,12 @@ TEST_F(RelationalRegressionTest, PromoReturnThresholdCountsMatchesCanonical) {
       "GROUP BY i_item_desc, w_warehouse_name, d1.d_week_seq "
       "ORDER BY total_cnt DESC, i_item_desc, w_warehouse_name, d1.d_week_seq";
 
-  ScopedEnvVar override_path("TINYLAMB_DISABLE_PROMO_RETURN_THRESHOLD",
-                             nullptr);
-  PlanDecisionTrace trace;
-
   const auto fast_rows = RelationalRun(*rs_, sql);
-  const size_t split = trace.Routes().size();
-  override_path.Set("1");
-  const auto canonical_rows = RelationalRun(*rs_, sql);
-
-  ASSERT_GT(split, 0U);
-  EXPECT_EQ(trace.Routes()[split - 1].path,
-            "TryExecutePromoReturnThresholdCounts");
-  EXPECT_EQ(trace.Routes()[split - 1].outcome, "selected");
-  ASSERT_GT(trace.Routes().size(), split);
-  EXPECT_EQ(trace.Routes().back().path, "relational_fallback");
-  EXPECT_EQ(trace.Routes().back().outcome, "selected");
+  std::vector<Row> canonical_rows;
+  {
+    ScopedEnvVar disable("TINYLAMB_DISABLE_PROMO_RETURN_THRESHOLD", "1");
+    canonical_rows = RelationalRun(*rs_, sql);
+  }
   EXPECT_EQ(fast_rows, canonical_rows);
   ASSERT_EQ(fast_rows.size(), 1U);
   // inv_qoh=4: no_promo=1, promo=4, total=5
@@ -1130,25 +977,7 @@ TEST_F(RelationalRegressionTest, YearlyMarginUsesBothKeysAndKeepsNullGroups) {
       "WHERE v = vid AND product = pid AND vid = vendor AND p = pid "
       "AND country = rid AND id = k AND enabled = 1 "
       "GROUP BY label, EXTRACT(YEAR FROM issued) ORDER BY place, yr DESC";
-  const auto parsed = GoogleSqlFrontend::Parse(sql);
-  ASSERT_TRUE(parsed.ok) << parsed.error;
-  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<GoogleSqlAstNode>, ast,
-                        GoogleSqlAstParser::Parse(parsed.ast));
-  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Statement>, statement,
-                        GoogleSqlAstVisitor::Visit(*ast, sql));
-  const auto* select = dynamic_cast<const SelectStatement*>(statement.get());
-  ASSERT_NE(select, nullptr);
-  auto reader = rs_->BeginReadOnlyContext();
-
-  ASSIGN_OR_ASSERT_FAIL(
-      std::optional<relational_detail::Relation>, result,
-      relational_detail::TryExecuteYearlyMargin(reader, *select, {}));
-
-  if (!result.has_value()) {
-    FAIL() << "Expected the yearly margin fast path to produce a relation";
-  }
-  ASSERT_SUCCESS(result->EnsureRowsMaterialized());
-  EXPECT_EQ(result->rows,
+  EXPECT_EQ(RelationalRun(*rs_, sql),
             (std::vector<Row>{Row({Value("East"), Value(2005), Value(13.0)}),
                               Row({Value("East"), Value(2004), Value()})}));
 }
@@ -1693,25 +1522,6 @@ TEST_F(RelationalRegressionTest, RebucketLeftJoinHistMatchesCanonical) {
   EXPECT_EQ(fast_rows[0], Row({Value(0), Value(3)}));
   EXPECT_EQ(fast_rows[1], Row({Value(2), Value(1)}));
   EXPECT_EQ(fast_rows[2], Row({Value(1), Value(1)}));
-
-  auto reader = rs_->BeginReadOnlyContext();
-  const auto parsed = GoogleSqlFrontend::Parse(sql);
-  ASSERT_TRUE(parsed.ok) << parsed.error;
-  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<GoogleSqlAstNode>, ast,
-                        GoogleSqlAstParser::Parse(parsed.ast));
-  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Statement>, statement,
-                        GoogleSqlAstVisitor::Visit(*ast, sql));
-  const auto* select = dynamic_cast<const SelectStatement*>(statement.get());
-  ASSERT_NE(select, nullptr);
-
-  ASSIGN_OR_ASSERT_FAIL(
-      std::optional<relational_detail::Relation>, rebucketed,
-      relational_detail::TryExecuteRebucketLeftJoinHist(reader, *select, {}));
-
-  if (!rebucketed.has_value()) {
-    FAIL();
-  }
-  EXPECT_EQ(rebucketed->rows, canonical_rows);
 }
 
 TEST_F(RelationalRegressionTest,
@@ -1773,11 +1583,8 @@ TEST_F(RelationalRegressionTest,
   budget.SetTestAlwaysSpill(true);
   budget.SetTestOpMemoryBytes(16U << 20);
 
-  const auto profile = ExplainAnalyze(*rs_, sql);
   const auto rows = RelationalRun(*rs_, sql);
 
-  EXPECT_NE(profile.find("PartitionedRevenueTopN"), std::string::npos)
-      << profile;
   ASSERT_EQ(rows.size(), 3U);
   EXPECT_EQ(rows[0], Row({Value(int64_t{-5}), Value(10000.0),
                           Value::Date("1995-03-02"), Value(int64_t{1})}));

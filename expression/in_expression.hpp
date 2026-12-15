@@ -1,18 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_IN_EXPRESSION_HPP
 #define TINYLAMB_IN_EXPRESSION_HPP
@@ -78,6 +64,10 @@ struct CompiledInConstantSet {
   [[nodiscard]] bool ValidForSize(size_t list_size) const noexcept {
     return kind != Kind::kNone && compiled_list_size == list_size;
   }
+  [[nodiscard]] int8_t ProbeInt64(int64_t v) const noexcept;
+  [[nodiscard]] StatusOr<Value> LinearFallbackForIntSet(
+      const Value& test) const;
+  [[nodiscard]] size_t EstimatedBytes() const noexcept;
   [[nodiscard]] std::optional<Value> Probe(const Value& test) const noexcept;
 };
 
@@ -120,14 +110,23 @@ class InExpression : public ExpressionBase {
   [[nodiscard]] std::optional<Value> TryFastProbe(
       const Value& test) const noexcept;
 
-  // Test/benchmark toggle (also honors TINYLAMB_DISABLE_FAST_IN=1).
+  [[nodiscard]] const std::vector<Expression>& List() const noexcept {
+    return list_;
+  }
+  [[nodiscard]] const std::shared_ptr<const CompiledInConstantSet>&
+  CompiledSetPtr() const noexcept {
+    return compiled_;
+  }
+
+  // Test/benchmark toggle (also honors truthy TINYLAMB_DISABLE_FAST_IN).
+  [[nodiscard]] static bool FastInDisabled() noexcept;
   static void SetFastInDisabledForTest(bool disabled) noexcept;
 
   Expression child_;
   std::vector<Expression> list_;
 
  private:
-  CompiledInConstantSet compiled_;
+  std::shared_ptr<const CompiledInConstantSet> compiled_;
 };
 
 }  // namespace tinylamb

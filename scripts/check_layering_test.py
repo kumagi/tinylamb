@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """Regression checks for selecting an independent include-lint root."""
+import contextlib
+import io
 import pathlib
 import subprocess
 import sys
 import tempfile
 import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import check_layering  # noqa: E402
 
 SCRIPT = pathlib.Path(__file__).with_name("check_layering.py")
 
@@ -12,6 +17,13 @@ SCRIPT = pathlib.Path(__file__).with_name("check_layering.py")
 # parallel `ctest -j` run never shares a scratch path between cases (AGENTS.md
 # "tests must be safe to run concurrently" contract). Do not replace these
 # with fixed-name directories.
+
+
+def _run_in_process(*args: str) -> tuple[int, str]:
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = check_layering.main(list(args))
+    return rc, buf.getvalue()
 
 
 class LayeringRootTest(unittest.TestCase):
@@ -35,16 +47,12 @@ class LayeringRootTest(unittest.TestCase):
             (root / "common").mkdir()
             source = root / "common" / "only_in_selected_tree.cpp"
             source.write_text('#include "server/only_in_selected_tree.hpp"\n')
-            result = subprocess.run(
-                [sys.executable, str(SCRIPT), "--root", directory],
-                capture_output=True, text=True, check=False)
-            self.assertEqual(result.returncode, 1, result.stderr)
-            self.assertIn("common/only_in_selected_tree.cpp", result.stdout)
+            rc, out = _run_in_process("--root", directory)
+            self.assertEqual(rc, 1)
+            self.assertIn("common/only_in_selected_tree.cpp", out)
             source.write_text('#include "common/status_or.hpp"\n')
-            result = subprocess.run(
-                [sys.executable, str(SCRIPT), "--root", directory],
-                capture_output=True, text=True, check=False)
-            self.assertEqual(result.returncode, 0, result.stderr)
+            rc, _ = _run_in_process("--root", directory)
+            self.assertEqual(rc, 0)
 
     def test_split_test_parts_classified_as_top(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -54,10 +62,8 @@ class LayeringRootTest(unittest.TestCase):
             source.write_text('#include "query/sql_engine.hpp"\n')
             header = root / "executor" / "relational_regression_test.hpp"
             header.write_text('#include "query/sql_engine.hpp"\n')
-            result = subprocess.run(
-                [sys.executable, str(SCRIPT), "--root", directory],
-                capture_output=True, text=True, check=False)
-            self.assertEqual(result.returncode, 0, result.stderr)
+            rc, out = _run_in_process("--root", directory)
+            self.assertEqual(rc, 0, out)
 
     def test_forbidden_pattern_cannot_be_allowlisted(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -69,12 +75,9 @@ class LayeringRootTest(unittest.TestCase):
                 '#include "database/db.hpp"\n')
             allow = root / "allow.txt"
             allow.write_text("expression/expr.cpp -> database/db.hpp\n")
-            result = subprocess.run(
-                [sys.executable, str(SCRIPT), "--root", directory,
-                 "--allowlist", str(allow)],
-                capture_output=True, text=True, check=False)
-            self.assertEqual(result.returncode, 1)
-            self.assertIn("VIOLATION expression/expr.cpp", result.stdout)
+            rc, out = _run_in_process("--root", directory, "--allowlist", str(allow))
+            self.assertEqual(rc, 1)
+            self.assertIn("VIOLATION expression/expr.cpp", out)
 
     def test_stale_allowlist_entry_fails(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -83,12 +86,9 @@ class LayeringRootTest(unittest.TestCase):
             (root / "common" / "a.cpp").write_text("")
             allow = root / "allow.txt"
             allow.write_text("common/a.cpp -> server/missing.hpp\n")
-            result = subprocess.run(
-                [sys.executable, str(SCRIPT), "--root", directory,
-                 "--allowlist", str(allow)],
-                capture_output=True, text=True, check=False)
-            self.assertEqual(result.returncode, 1)
-            self.assertIn("STALE ALLOWLIST", result.stdout)
+            rc, out = _run_in_process("--root", directory, "--allowlist", str(allow))
+            self.assertEqual(rc, 1)
+            self.assertIn("STALE ALLOWLIST", out)
 
     def test_lexical_includes_computed_ambiguous_and_fuzzer_header(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -107,14 +107,36 @@ class LayeringRootTest(unittest.TestCase):
             )
             (root / "query" / "sql_oracle_fuzzer.hpp").write_text(
                 '#include "server/x.hpp"\n')
-            result = subprocess.run(
-                [sys.executable, str(SCRIPT), "--root", directory],
-                capture_output=True, text=True, check=False)
-            self.assertEqual(result.returncode, 1)
-            self.assertIn("common/lex.cpp [common] -> query/dup.hpp", result.stdout)
-            self.assertIn("common/lex.cpp [common] -> server/x.hpp", result.stdout)
-            self.assertIn("<computed-include:H>", result.stdout)
-            self.assertIn("query/sql_oracle_fuzzer.hpp [sql] -> server/x.hpp", result.stdout)
+            rc, out = _run_in_process("--root", directory)
+            self.assertEqual(rc, 1)
+            self.assertIn("common/lex.cpp [common] -> query/dup.hpp", out)
+            self.assertIn("common/lex.cpp [common] -> server/x.hpp", out)
+            self.assertIn("<computed-include:H>", out)
+            self.assertIn("query/sql_oracle_fuzzer.hpp [sql] -> server/x.hpp", out)
+
+    def test_cloud_and_tools_registered_above_server(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            for d in ("common", "server", "cloud", "tools", "lean", "tlaplus"):
+                (root / d).mkdir()
+            (root / "common" / "ok.hpp").write_text("")
+            (root / "server" / "srv.hpp").write_text("")
+            (root / "cloud" / "node.hpp").write_text('#include "server/srv.hpp"\n')
+            (root / "tools" / "util.hpp").write_text('#include "cloud/node.hpp"\n')
+            # Ignored formal-verification trees do not pollute layering checks.
+            (root / "lean" / "ignored.cpp").write_text('#include "tools/util.hpp"\n')
+            (root / "tlaplus" / "ignored.cpp").write_text('#include "tools/util.hpp"\n')
+
+            rc, out = _run_in_process("--root", directory)
+            self.assertEqual(rc, 0, out)
+
+            (root / "server" / "bad.cpp").write_text('#include "cloud/node.hpp"\n')
+            (root / "cloud" / "bad.cpp").write_text('#include "tools/util.hpp"\n')
+
+            rc, out = _run_in_process("--root", directory)
+            self.assertEqual(rc, 1)
+            self.assertIn("server/bad.cpp [server] -> cloud/node.hpp [cloud]", out)
+            self.assertIn("cloud/bad.cpp [cloud] -> tools/util.hpp [tools]", out)
 
 
 if __name__ == "__main__":

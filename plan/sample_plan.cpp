@@ -1,3 +1,4 @@
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "plan/sample_plan.hpp"
 
 #include <algorithm>
@@ -13,48 +14,47 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/value_type.hpp"
 #include "expression/expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {
 
-std::optional<double> ConstantNumber(const Expression& expression) {
+const Value* NonNullConst(const Expression& expression) {
   if (!expression || expression->Type() != TypeTag::kConstantValue) {
-    return std::nullopt;
+    return nullptr;
   }
   const Value& value = expression->AsConstantValue().GetValue();
-  if (value.IsNull()) {
+  return value.IsNull() ? nullptr : &value;
+}
+
+std::optional<double> ConstantNumber(const Expression& expression) {
+  const Value* value = NonNullConst(expression);
+  if (value == nullptr) {
     return std::nullopt;
   }
-  if (value.type == ValueType::kInt64) {
-    return value.IsUnsigned() ? static_cast<double>(static_cast<uint64_t>(
-                                    value.value.int_value))
-                              : static_cast<double>(value.value.int_value);
+  if (value->type == ValueType::kInt64) {
+    return value->IsUnsigned() ? static_cast<double>(static_cast<uint64_t>(
+                                     value->value.int_value))
+                               : static_cast<double>(value->value.int_value);
   }
-  if (value.type == ValueType::kDouble) {
-    return value.value.double_value;
-  }
-  return std::nullopt;
+  return value->type == ValueType::kDouble
+             ? std::optional<double>(value->value.double_value)
+             : std::nullopt;
 }
 
 std::optional<uint64_t> ConstantRows(const Expression& expression) {
-  if (!expression || expression->Type() != TypeTag::kConstantValue) {
+  const Value* value = NonNullConst(expression);
+  if (value == nullptr || value->type != ValueType::kInt64 ||
+      (!value->IsUnsigned() && value->value.int_value < 0)) {
     return std::nullopt;
   }
-  const Value& value = expression->AsConstantValue().GetValue();
-  if (value.type != ValueType::kInt64 || value.IsNull()) {
-    return std::nullopt;
-  }
-  if (!value.IsUnsigned() && value.value.int_value < 0) {
-    return std::nullopt;
-  }
-  return static_cast<uint64_t>(value.value.int_value);
+  return static_cast<uint64_t>(value->value.int_value);
 }
 
 TableStatistics SampleStatistics(const TableStatistics& input,
@@ -83,32 +83,26 @@ SamplePlan::SamplePlan(Plan child, TableSampleSpec spec)
                               EmitRowCount())) {}
 
 size_t SamplePlan::EmitRowCount() const {
-  const auto input = static_cast<double>(child_->EmitRowCount());
+  const size_t child_rows = child_->EmitRowCount();
   if (spec_.method == TableSampleMethod::kReservoir) {
-    if (!spec_.partition_by.empty()) {
-      return child_->EmitRowCount();
-    }
-    const std::optional<uint64_t> rows = ConstantRows(spec_.size);
+    const std::optional<uint64_t> rows =
+        spec_.partition_by.empty() ? ConstantRows(spec_.size) : std::nullopt;
     if (!rows.has_value()) {
-      return child_->EmitRowCount();
+      return child_rows;
     }
+    // Compare in the integer domain so SIZE_MAX cannot round up to 2^64.
     const uint64_t limit = std::min<uint64_t>(
         *rows, static_cast<uint64_t>(std::numeric_limits<size_t>::max()));
-    // Compare in the integer domain: double(limit) can round a SIZE_MAX-sized
-    // limit up to 2^64, which is outside the size_t range for a narrowing cast.
-    return std::min(child_->EmitRowCount(), static_cast<size_t>(limit));
+    return std::min(child_rows, static_cast<size_t>(limit));
   }
   const std::optional<double> percent = ConstantNumber(spec_.size);
   if (!percent.has_value() || !std::isfinite(*percent) || *percent < 0.0 ||
       *percent > 100.0) {
-    return child_->EmitRowCount();
+    return child_rows;
   }
+  const auto input = static_cast<double>(child_rows);
   const double scaled = std::ceil(input * (*percent / 100.0));
-  // A saturated child estimate (SIZE_MAX) converts to the double 2^64,
-  // outside the size_t range; a sample never emits more rows than its input,
-  // so clamp at the child's own count before the narrowing cast.
-  return !(scaled < input) ? child_->EmitRowCount()
-                           : static_cast<size_t>(scaled);
+  return !(scaled < input) ? child_rows : static_cast<size_t>(scaled);
 }
 
 bool SamplePlan::ContainsParameterSlots() const {
@@ -133,9 +127,7 @@ bool SamplePlan::InstallParameterSlots(const std::vector<Value>& parameters,
 }
 
 void SamplePlan::Dump(std::ostream& o, int indent) const {
-  o << Indent(static_cast<size_t>(std::max(indent, 0))) << "Sample: ";
-  spec_.Dump(o);
-  o << " (estimated rows: " << EmitRowCount() << ")\n";
+  o << Indent(static_cast<size_t>(std::max(indent, 0))) << ToString() << "\n";
   DumpChild(o, *child_, indent + 2);
 }
 

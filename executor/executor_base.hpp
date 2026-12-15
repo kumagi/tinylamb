@@ -25,8 +25,8 @@
 
 #include "common/constants.hpp"
 #include "common/runtime_filter.hpp"
-#include "executor/data_chunk.hpp"
-#include "type/value_type.hpp"
+#include "common/value_type.hpp"
+#include "expression/data_chunk.hpp"
 
 namespace tinylamb {
 struct Row;

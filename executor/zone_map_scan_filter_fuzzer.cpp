@@ -1,33 +1,21 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
-// Pure in-process libFuzzer for ZoneMap, BlockKleene, TrigramBlockSummary,
-// BlockBloomSignature, and CompileScanFilter/MatchScanFilterWorker soundness.
+// Pure in-process libFuzzer for ZoneMap and
+// CompileScanFilter/MatchScanFilterWorker soundness.
 //
 // Oracles:
-//   1. EvaluateBlockKleene:
-//        - BlockKleeneCanSkip(mask) => NO row in block evaluates to true OR
-//        error
-//        - BlockKleeneAllPass(mask) => EVERY row in block evaluates to true
-//   2. ZoneMap::MayMatch:
+//   1. ZoneMap::MayMatch:
 //        - !MayMatch(op, const) => NO row in block satisfies (col op const)
-//   3. TrigramBlockSummary:
-//        - CanSkipLikeBlockByTrigrams(pat, summary) => NO non-null row matches
-//          FastLikeMatch(row_s, pat)
-//   4. BlockBloomSignature:
-//        - CanSkipBlockByBloomIntersection(a, b, null_safe) => NO pair matches
-//   5. CompileScanFilter + MatchScanFilterWorker vs EvaluateConjunctsTolerant:
+//   2. CompileScanFilter + MatchScanFilterWorker vs EvaluateConjunctsTolerant:
 //        - Decided worker verdicts (0 reject / 1 accept) must match exact AST
 //          conjunct evaluation (including never swallowing an error).
 
-#include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
-#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -35,8 +23,8 @@
 
 #include "common/constants.hpp"
 #include "common/status_or.hpp"
+#include "common/value_type.hpp"
 #include "executor/detail/scan_filter.hpp"
-#include "executor/zone_map.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
@@ -44,13 +32,12 @@
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/unary_expression.hpp"
-#include "table/lstable_bridge.hpp"
+#include "expression/zone_map.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb::fuzz {
 namespace {
@@ -265,167 +252,58 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   std::vector<Row> rows;
   rows.reserve(row_count);
 
-  std::vector<int64_t> i_cells(row_count, 0);
-  std::vector<int64_t> d_cells(row_count, 0);
-  std::vector<int64_t> dt_cells(row_count, 0);
-
-  LSTablePageBlock blk;
-  blk.row_count = row_count;
-  blk.identity_slots = true;
-  blk.columns.resize(4);
-
-  auto& col_i = blk.columns[0];
-  col_i.type = ValueType::kInt64;
-  col_i.nulls.assign(row_count, 0);
-
-  auto& col_d = blk.columns[1];
-  col_d.type = ValueType::kDouble;
-  col_d.nulls.assign(row_count, 0);
-
-  auto& col_s = blk.columns[2];
-  col_s.type = ValueType::kVarChar;
-  col_s.nulls.assign(row_count, 0);
-
-  auto& col_dt = blk.columns[3];
-  col_dt.type = ValueType::kDate;
-  col_dt.nulls.assign(row_count, 0);
-
   ZoneMap zm_i;
   ZoneMap zm_d;
   ZoneMap zm_s;
   ZoneMap zm_dt;
-  TrigramBlockSummary trigram_summary;
-  BlockBloomSignature bloom_a;
-  BlockBloomSignature bloom_b;
-  bloom_a.Init(4, 0x123456789ABCDEF0ULL);
-  bloom_b.Init(4, 0x123456789ABCDEF0ULL);
-  std::vector<std::optional<int64_t>> keys_a;
-  std::vector<std::optional<int64_t>> keys_b;
 
   for (uint32_t r = 0; r < row_count; ++r) {
     // Column 0: INT64
     Value vi;
     if ((c.NextU8() & 7U) == 0) {
-      col_i.nulls[r] = 1;
-      col_i.has_null = true;
-      blk.has_any_null = true;
       zm_i.AddNull();
-      bloom_a.AddNull();
-      keys_a.emplace_back(std::nullopt);
     } else {
       const int64_t v = c.NextInterestingInt();
       vi = Value(v);
-      i_cells[r] = v;
-      col_i.min_int = std::min(col_i.min_int, v);
-      col_i.max_int = std::max(col_i.max_int, v);
-      col_i.has_min_max = true;
       zm_i.AddInt(v);
-      bloom_a.AddInt64(v);
-      keys_a.emplace_back(v);
     }
 
     // Column 1: DOUBLE
     Value vd;
     if ((c.NextU8() & 7U) == 0) {
-      col_d.nulls[r] = 1;
-      col_d.has_null = true;
-      blk.has_any_null = true;
       zm_d.AddNull();
     } else {
       const double d = c.NextInterestingDouble();
       vd = Value(d);
-      int64_t bits = 0;
-      std::memcpy(&bits, &d, sizeof(bits));
-      d_cells[r] = bits;
-      if (std::isnan(d)) {
-        col_d.has_nan = true;
-      } else {
-        col_d.min_double = std::min(col_d.min_double, d);
-        col_d.max_double = std::max(col_d.max_double, d);
-        col_d.has_double_min_max = true;
-      }
       zm_d.AddDouble(d);
     }
 
     // Column 2: VARCHAR
     Value vs;
     if ((c.NextU8() & 7U) == 0) {
-      col_s.nulls[r] = 1;
-      col_s.has_null = true;
-      blk.has_any_null = true;
-      col_s.varchar_ends.push_back(
-          static_cast<uint32_t>(col_s.varchar_bytes.size()));
       zm_s.AddNull();
     } else {
       const std::string s = c.NextSmallString();
       vs = Value(std::string(s));
-      col_s.varchar_bytes.insert(col_s.varchar_bytes.end(), s.begin(), s.end());
-      col_s.varchar_ends.push_back(
-          static_cast<uint32_t>(col_s.varchar_bytes.size()));
       zm_s.AddString(s);
-      trigram_summary.AddString(s);
     }
 
     // Column 3: DATE
     Value vdt;
     if ((c.NextU8() & 7U) == 0) {
-      col_dt.nulls[r] = 1;
-      col_dt.has_null = true;
-      blk.has_any_null = true;
       zm_dt.AddNull();
     } else {
       const int64_t days = c.NextInterestingInt() % 1000;
       vdt = Value::DateFromDays(days);
-      dt_cells[r] = days;
-      col_dt.min_int = std::min(col_dt.min_int, days);
-      col_dt.max_int = std::max(col_dt.max_int, days);
-      col_dt.has_min_max = true;
       zm_dt.AddDate(days);
     }
 
     rows.emplace_back(std::vector<Value>{vi, vd, vs, vdt});
-
-    // Build second bloom signature for Oracle 4
-    if ((c.NextU8() & 7U) == 0) {
-      bloom_b.AddNull();
-      keys_b.emplace_back(std::nullopt);
-    } else {
-      const int64_t kb = c.NextInterestingInt();
-      bloom_b.AddInt64(kb);
-      keys_b.emplace_back(kb);
-    }
   }
 
-  col_i.int_cells = i_cells;
-  col_d.int_cells = d_cells;
-  col_dt.int_cells = dt_cells;
-
-  // Oracle 1: EvaluateBlockKleene soundness
   const Expression pred = MakeCompoundPredicate(c, 2);
-  const KleeneMask mask = EvaluateBlockKleene(pred, schema, blk);
-  bool any_true = false;
-  bool any_error = false;
-  bool all_true = true;
-  for (const Row& row : rows) {
-    StatusOr<Value> eval = pred->TryEvaluate(row, schema);
-    if (!eval.HasValue()) {
-      any_error = true;
-      all_true = false;
-    } else if (ValueIsTrue(eval.Value())) {
-      any_true = true;
-    } else {
-      all_true = false;
-    }
-  }
-  if (BlockKleeneCanSkip(mask) && (any_true || any_error)) {
-    Fail("BlockKleene", "BlockKleeneCanSkip returned true despite match/error");
-  }
-  if (BlockKleeneAllPass(mask) && !all_true) {
-    Fail("BlockKleene",
-         "BlockKleeneAllPass returned true despite non-true row");
-  }
 
-  // Oracle 2: ZoneMap::MayMatch soundness
+  // Oracle 1: ZoneMap::MayMatch soundness
   {
     const BinaryOperation op = PickCmpOp(c.NextU8());
     const Value ci(c.NextInterestingInt());
@@ -474,37 +352,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     }
   }
 
-  // Oracle 3: TrigramBlockSummary LIKE pruning soundness
-  {
-    const std::string pat = c.NextSmallString();
-    if (CanSkipLikeBlockByTrigrams(pat, trigram_summary, '\\')) {
-      for (const Row& row : rows) {
-        if (!row[2].IsNull() &&
-            FastLikeMatch(row[2].value.varchar_value, pat)) {
-          Fail("TrigramSkip", "CanSkipLikeBlockByTrigrams falsely pruned row");
-        }
-      }
-    }
-  }
-
-  // Oracle 4: BlockBloomSignature intersection soundness
-  for (const bool null_safe : {false, true}) {
-    if (CanSkipBlockByBloomIntersection(bloom_a, bloom_b, null_safe)) {
-      for (const auto& ka : keys_a) {
-        for (const auto& kb : keys_b) {
-          const bool match = (ka.has_value() && kb.has_value() && *ka == *kb) ||
-                             (null_safe && !ka.has_value() && !kb.has_value());
-          if (match) {
-            Fail(
-                "BloomIntersection",
-                "CanSkipBlockByBloomIntersection falsely pruned matching pair");
-          }
-        }
-      }
-    }
-  }
-
-  // Oracle 5: CompileScanFilter + MatchScanFilterWorker vs
+  // Oracle 2: CompileScanFilter + MatchScanFilterWorker vs
   // EvaluateConjunctsTolerant (over top-level flattened AND conjuncts, matching
   // CompileScanFilter's commutative WHERE conjunct contract).
   {

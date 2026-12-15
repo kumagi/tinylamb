@@ -1,19 +1,26 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
+#include "common/query_parallelism.hpp"
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "query/googlesql_frontend.hpp"
 #include "query/sql_engine.hpp"
 #include "table/table.hpp"
 #include "type/row.hpp"
@@ -332,6 +339,326 @@ TEST(DetailDirectCoverageTest,
          }) {
       ExecExpectError(engine, ro, err_sql);
     }
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+}
+
+std::vector<Row> RunCollectRows(SqlEngine& engine, TransactionContext& ctx,
+                                std::string_view sql) {
+  auto res = engine.Execute(ctx, std::string(sql));
+  EXPECT_TRUE(res.HasValue()) << sql << " (" << res.GetStatus() << ")";
+  if (!res.HasValue()) {
+    return {};
+  }
+  std::vector<Row> rows = res.Value().Collect();
+  EXPECT_SUCCESS(res.Value().GetStatus()) << sql;
+  return rows;
+}
+
+TEST(DetailDirectCoverageTest, GroupedLowCardOrderedAggregateScalesWorkers) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "execute_query binary unavailable";
+  }
+
+  const std::string db_name = "det_lo_card_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  constexpr size_t kFactRows = 70000;
+  constexpr size_t kNullRows = 10000;
+  std::map<int64_t, std::pair<int64_t, int64_t>> expected_cnt_sum;
+  std::map<int64_t, double> expected_dbl_sum;
+  std::map<std::optional<int64_t>, std::pair<int64_t, int64_t>>
+      expected_null_cnt_sum;
+  {
+    TransactionContext ctx = db->BeginContext();
+    SqlEngine engine(*db);
+    ExecOk(engine, ctx,
+           "CREATE TABLE fact (lo_key INT64, val1 INT64, val2 FLOAT64) "
+           "USING LSTABLE");
+    ExecOk(engine, ctx,
+           "CREATE TABLE fact_null (lo_key INT64, val1 INT64) USING LSTABLE");
+    ASSIGN_OR_ASSERT_FAIL(Table, ft, db->GetTable(ctx, "fact"));
+    for (size_t i = 0; i < kFactRows; ++i) {
+      const int64_t k = static_cast<int64_t>((i * 7 + (i / 1024)) % 16);
+      const int64_t v1 = 900 + static_cast<int64_t>(i % 500);
+      const double v2 = static_cast<double>((i % 251) + 1) * 0.125 + 1e-7;
+      ASSERT_SUCCESS(ft.Insert(ctx.txn_, Row({Value(k), Value(v1), Value(v2)}))
+                         .GetStatus());
+      if (v1 >= 1000) {
+        auto& entry = expected_cnt_sum[k];
+        ++entry.first;
+        entry.second += v1;
+        expected_dbl_sum[k] += v2;
+      }
+    }
+    ASSIGN_OR_ASSERT_FAIL(Table, nt, db->GetTable(ctx, "fact_null"));
+    for (size_t i = 0; i < kNullRows; ++i) {
+      const std::optional<int64_t> k =
+          (i % 7 == 0)
+              ? std::nullopt
+              : std::optional<int64_t>(static_cast<int64_t>(i % 9) - 3);
+      const int64_t v1 = static_cast<int64_t>((i % 100) + 1);
+      ASSERT_SUCCESS(
+          nt.Insert(ctx.txn_, Row({k ? Value(*k) : Value(), Value(v1)}))
+              .GetStatus());
+      auto& entry = expected_null_cnt_sum[k];
+      ++entry.first;
+      entry.second += v1;
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+    for (std::string_view tbl : {"fact", "fact_null"}) {
+      TransactionContext compact_ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->CompactTableToTlcs(compact_ctx, tbl));
+      ASSERT_SUCCESS(compact_ctx.PreCommit());
+    }
+  }
+
+  constexpr std::string_view kSqlAsc =
+      "SELECT lo_key, COUNT(*) AS c, SUM(val1) AS s1, AVG(val2) AS a2 "
+      "FROM fact WHERE val1 >= 1000 GROUP BY lo_key ORDER BY lo_key ASC";
+  constexpr std::string_view kSqlDesc =
+      "SELECT lo_key, COUNT(*) AS c, SUM(val1) AS s1, AVG(val2) AS a2 "
+      "FROM fact WHERE val1 >= 1000 GROUP BY lo_key ORDER BY lo_key DESC";
+  constexpr std::string_view kSqlLimit =
+      "SELECT lo_key, COUNT(*) AS c, SUM(val1) AS s1, AVG(val2) AS a2 "
+      "FROM fact WHERE val1 >= 1000 GROUP BY lo_key "
+      "HAVING SUM(val1) > 0 ORDER BY lo_key ASC LIMIT 12";
+  std::atomic<size_t> active{1};
+  std::vector<Row> rows_1t;
+  std::vector<Row> rows_4t_a;
+  std::vector<Row> rows_4t_b;
+  std::vector<Row> rows_strict;
+  std::vector<Row> rows_desc_4t;
+  std::vector<Row> rows_limit_4t;
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    SqlEngine engine(*db);
+    {
+      ScopedQueryParallelismBudget budget(&active, 1);
+      rows_1t = RunCollectRows(engine, ro, kSqlAsc);
+    }
+    {
+      ScopedQueryParallelismBudget budget(&active, 4);
+      rows_4t_a = RunCollectRows(engine, ro, kSqlAsc);
+      rows_4t_b = RunCollectRows(engine, ro, kSqlAsc);
+      rows_desc_4t = RunCollectRows(engine, ro, kSqlDesc);
+      rows_limit_4t = RunCollectRows(engine, ro, kSqlLimit);
+      ScopedEnvVar strict("TINYLAMB_STRICT_SERIAL_DOUBLE_AGG", "1");
+      rows_strict = RunCollectRows(engine, ro, kSqlAsc);
+    }
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  ASSERT_EQ(rows_1t.size(), expected_cnt_sum.size());
+  ASSERT_EQ(rows_4t_a.size(), expected_cnt_sum.size());
+  ASSERT_EQ(rows_4t_b.size(), expected_cnt_sum.size());
+  ASSERT_EQ(rows_strict.size(), expected_cnt_sum.size());
+  ASSERT_EQ(rows_desc_4t.size(), expected_cnt_sum.size());
+  ASSERT_EQ(rows_limit_4t.size(), 12U);
+  for (size_t idx = 0; idx < rows_4t_a.size(); ++idx) {
+    const int64_t expected_k = static_cast<int64_t>(idx);
+    const auto [exp_cnt, exp_sum] = expected_cnt_sum.at(expected_k);
+    const double exp_avg =
+        expected_dbl_sum.at(expected_k) / static_cast<double>(exp_cnt);
+    EXPECT_EQ(rows_4t_a[idx][0], Value(expected_k));
+    EXPECT_EQ(rows_4t_a[idx][1], Value(exp_cnt));
+    EXPECT_EQ(rows_4t_a[idx][2], Value(exp_sum));
+    EXPECT_EQ(rows_1t[idx][0], Value(expected_k));
+    EXPECT_EQ(rows_1t[idx][1], Value(exp_cnt));
+    EXPECT_EQ(rows_1t[idx][2], Value(exp_sum));
+    EXPECT_EQ(rows_strict[idx][2], Value(exp_sum));
+    ASSERT_EQ(rows_4t_a[idx][3].type, ValueType::kDouble);
+    ASSERT_EQ(rows_4t_b[idx][3].type, ValueType::kDouble);
+    ASSERT_EQ(rows_1t[idx][3].type, ValueType::kDouble);
+    ASSERT_EQ(rows_strict[idx][3].type, ValueType::kDouble);
+    EXPECT_EQ(rows_4t_a[idx][3].value.double_value,
+              rows_4t_b[idx][3].value.double_value);
+    EXPECT_NEAR(rows_4t_a[idx][3].value.double_value,
+                rows_1t[idx][3].value.double_value, 1e-9);
+    EXPECT_NEAR(rows_4t_a[idx][3].value.double_value,
+                rows_strict[idx][3].value.double_value, 1e-9);
+    EXPECT_NEAR(rows_4t_a[idx][3].value.double_value, exp_avg, 1e-9);
+    const size_t desc_idx = rows_desc_4t.size() - 1 - idx;
+    EXPECT_EQ(rows_desc_4t[desc_idx][0], Value(expected_k));
+    EXPECT_EQ(rows_desc_4t[desc_idx][1], Value(exp_cnt));
+    EXPECT_EQ(rows_desc_4t[desc_idx][2], Value(exp_sum));
+    ASSERT_EQ(rows_desc_4t[desc_idx][3].type, ValueType::kDouble);
+    EXPECT_NEAR(rows_desc_4t[desc_idx][3].value.double_value, exp_avg, 1e-9);
+    if (idx < rows_limit_4t.size()) {
+      EXPECT_EQ(rows_limit_4t[idx][0], Value(expected_k));
+      EXPECT_EQ(rows_limit_4t[idx][2], Value(exp_sum));
+    }
+  }
+
+  for (const auto& [sql, asc, nulls_first] :
+       std::vector<std::tuple<std::string_view, bool, bool>>{
+           {"SELECT lo_key, COUNT(*), SUM(val1) FROM fact_null "
+            "GROUP BY lo_key ORDER BY lo_key ASC",
+            true, true},
+           {"SELECT lo_key, COUNT(*), SUM(val1) FROM fact_null "
+            "GROUP BY lo_key ORDER BY lo_key ASC NULLS LAST",
+            true, false},
+           {"SELECT lo_key, COUNT(*), SUM(val1) FROM fact_null "
+            "GROUP BY lo_key ORDER BY lo_key DESC",
+            false, false},
+           {"SELECT lo_key, COUNT(*), SUM(val1) FROM fact_null "
+            "GROUP BY lo_key ORDER BY lo_key DESC NULLS FIRST",
+            false, true},
+       }) {
+    std::vector<std::optional<int64_t>> expected_order;
+    if (nulls_first) {
+      expected_order.push_back(std::nullopt);
+    }
+    if (asc) {
+      for (int64_t k = -3; k <= 5; ++k) {
+        expected_order.emplace_back(k);
+      }
+    } else {
+      for (int64_t k = 5; k >= -3; --k) {
+        expected_order.emplace_back(k);
+      }
+    }
+    if (!nulls_first) {
+      expected_order.push_back(std::nullopt);
+    }
+
+    TransactionContext ro = db->BeginReadOnlyContext();
+    SqlEngine engine(*db);
+    ScopedQueryParallelismBudget budget(&active, 4);
+    const std::vector<Row> rows = RunCollectRows(engine, ro, sql);
+    ASSERT_SUCCESS(ro.PreCommit());
+
+    ASSERT_EQ(rows.size(), expected_order.size()) << sql;
+    for (size_t i = 0; i < rows.size(); ++i) {
+      if (expected_order[i].has_value()) {
+        ASSERT_FALSE(rows[i][0].IsNull()) << sql << " row=" << i;
+        EXPECT_EQ(rows[i][0], Value(*expected_order[i]));
+      } else {
+        EXPECT_TRUE(rows[i][0].IsNull()) << sql << " row=" << i;
+      }
+      const auto [cnt, sum] = expected_null_cnt_sum.at(expected_order[i]);
+      EXPECT_EQ(rows[i][1], Value(cnt));
+      EXPECT_EQ(rows[i][2], Value(sum));
+    }
+  }
+}
+
+TEST(DetailDirectCoverageTest, ParallelSumInt64OverflowFreeVsOrderSensitive) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "execute_query binary unavailable";
+  }
+
+  const std::string db_name = "det_sum64_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  constexpr size_t kLargeRows = 70000;
+  constexpr size_t kSensitiveRows = 12000;
+  constexpr int64_t kMaxInt = std::numeric_limits<int64_t>::max();
+  std::map<int64_t, int64_t> expected_mixed_safe;
+  {
+    TransactionContext ctx = db->BeginContext();
+    SqlEngine engine(*db);
+    ExecOk(engine, ctx,
+           "CREATE TABLE t_mixed_safe (k INT64, v INT64) USING LSTABLE");
+    ExecOk(engine, ctx,
+           "CREATE TABLE t_same_sign_ov (k INT64, v INT64) USING LSTABLE");
+    ExecOk(engine, ctx,
+           "CREATE TABLE t_ov_early (k INT64, v INT64) USING LSTABLE");
+    ExecOk(engine, ctx,
+           "CREATE TABLE t_ov_recover (k INT64, v INT64) USING LSTABLE");
+    ASSIGN_OR_ASSERT_FAIL(Table, ms, db->GetTable(ctx, "t_mixed_safe"));
+    ASSIGN_OR_ASSERT_FAIL(Table, ss, db->GetTable(ctx, "t_same_sign_ov"));
+    for (size_t i = 0; i < kLargeRows; ++i) {
+      const int64_t k = static_cast<int64_t>(i % 8);
+      const int64_t v =
+          ((i % 2 == 0) ? 1 : -1) * static_cast<int64_t>(1000 + (i % 500));
+      ASSERT_SUCCESS(
+          ms.Insert(ctx.txn_, Row({Value(k), Value(v)})).GetStatus());
+      expected_mixed_safe[k] += v;
+      int64_t sv = static_cast<int64_t>(i % 100);
+      if (k == 3 && i == 3) {
+        sv = kMaxInt - 10;
+      } else if (k == 3 && i == kLargeRows - 5) {
+        sv = 20;
+      }
+      ASSERT_SUCCESS(
+          ss.Insert(ctx.txn_, Row({Value(k % 4), Value(sv)})).GetStatus());
+    }
+    ASSIGN_OR_ASSERT_FAIL(Table, oe, db->GetTable(ctx, "t_ov_early"));
+    ASSIGN_OR_ASSERT_FAIL(Table, orv, db->GetTable(ctx, "t_ov_recover"));
+    for (size_t i = 0; i < kSensitiveRows; ++i) {
+      int64_t ve = 0;
+      if (i == 0) {
+        ve = kMaxInt;
+      } else if (i == 9000) {
+        ve = 5;
+      } else if (i == kSensitiveRows - 1) {
+        ve = -10;
+      }
+      ASSERT_SUCCESS(
+          oe.Insert(ctx.txn_, Row({Value(int64_t{0}), Value(ve)})).GetStatus());
+      int64_t vr = 0;
+      if (i == 0) {
+        vr = -10;
+      } else if (i == 9000) {
+        vr = kMaxInt;
+      } else if (i == kSensitiveRows - 1) {
+        vr = 5;
+      }
+      ASSERT_SUCCESS(orv.Insert(ctx.txn_, Row({Value(int64_t{0}), Value(vr)}))
+                         .GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+    for (std::string_view tbl :
+         {"t_mixed_safe", "t_same_sign_ov", "t_ov_early", "t_ov_recover"}) {
+      TransactionContext compact_ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->CompactTableToTlcs(compact_ctx, tbl));
+      ASSERT_SUCCESS(compact_ctx.PreCommit());
+    }
+  }
+
+  std::atomic<size_t> active{1};
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    SqlEngine engine(*db);
+    ScopedQueryParallelismBudget budget(&active, 4);
+
+    for (std::string_view sql : {
+             "SELECT k, SUM(v) FROM t_mixed_safe GROUP BY k ORDER BY k ASC",
+             "SELECT k, SUM(v) FROM t_mixed_safe GROUP BY k "
+             "ORDER BY k ASC LIMIT 8",
+         }) {
+      const std::vector<Row> rows = RunCollectRows(engine, ro, sql);
+      ASSERT_EQ(rows.size(), expected_mixed_safe.size()) << sql;
+      for (size_t i = 0; i < rows.size(); ++i) {
+        EXPECT_EQ(rows[i][0], Value(static_cast<int64_t>(i)));
+        EXPECT_EQ(rows[i][1],
+                  Value(expected_mixed_safe.at(static_cast<int64_t>(i))));
+      }
+    }
+
+    for (std::string_view err_sql : {
+             "SELECT k, SUM(v) FROM t_same_sign_ov GROUP BY k ORDER BY k ASC",
+             "SELECT k, SUM(v) FROM t_same_sign_ov GROUP BY k "
+             "ORDER BY k ASC LIMIT 4",
+             "SELECT k, SUM(v) FROM t_ov_early GROUP BY k ORDER BY k ASC",
+             "SELECT k, SUM(v) FROM t_ov_early GROUP BY k "
+             "ORDER BY k ASC LIMIT 4",
+         }) {
+      ExecExpectError(engine, ro, err_sql);
+    }
+
+    for (std::string_view ok_sql : {
+             "SELECT k, SUM(v) FROM t_ov_recover GROUP BY k ORDER BY k ASC",
+             "SELECT k, SUM(v) FROM t_ov_recover GROUP BY k "
+             "ORDER BY k ASC LIMIT 4",
+         }) {
+      const std::vector<Row> rows = RunCollectRows(engine, ro, ok_sql);
+      ASSERT_EQ(rows.size(), 1U) << ok_sql;
+      EXPECT_EQ(rows[0][0], Value(int64_t{0}));
+      EXPECT_EQ(rows[0][1], Value(kMaxInt - 5));
+    }
+
     ASSERT_SUCCESS(ro.PreCommit());
   }
 }

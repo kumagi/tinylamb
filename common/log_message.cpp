@@ -1,19 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "log_message.hpp"
 
 #include <array>
@@ -24,19 +9,55 @@
 #include <iostream>
 #include <mutex>
 #include <string_view>
-#include <tuple>
 
 #include "common/platform/process.hpp"
+#include "common/platform/synced_stream.hpp"
+#include "common/platform/time_format.hpp"
 #include "common/string_util.hpp"
 
 #ifndef _WIN32
 #include <unistd.h>
 #endif
 
-#include "common/platform/synced_stream.hpp"
-#include "common/platform/time_format.hpp"
-
 namespace tinylamb::detail {
+namespace {
+
+struct LevelSpec {
+  constexpr LevelSpec(LogLevel l, std::string_view n, const char* c,
+                      const char* lbl)
+      : level(l), name(n), color(c), label(lbl) {}
+  LogLevel level;
+  std::string_view name;
+  const char* color;
+  const char* label;
+};
+
+constexpr std::array<LevelSpec, 9> kLevelSpecs = {{
+    {LogLevel::kFatal, "FATAL", "\033[1;31m", " FATAL  "},
+    {LogLevel::kError, "ERROR", "\033[4;31m", " ERROR  "},
+    {LogLevel::kAlert, "ALERT", "\033[1;5;95m", " ALERT  "},
+    {LogLevel::kWarn, "WARN", "\033[33m", " WARN   "},
+    {LogLevel::kNotice, "NOTICE", "\033[1;36m", " NOTICE "},
+    {LogLevel::kInfo, "INFO", "", " INFO   "},
+    {LogLevel::kUser, "USER", "\033[7;32m", " USER   "},
+    {LogLevel::kDebug, "DEBUG", "\033[1;34m", " DEBUG  "},
+    {LogLevel::kTrace, "TRACE", "\033[4;36m", " TRACE  "},
+}};
+
+std::atomic<int> g_min_log_level{static_cast<int>(LogLevel::kTrace)};
+std::once_flag g_log_level_env_once;
+
+void EnsureLogLevelInitialized() noexcept {
+  std::call_once(g_log_level_env_once, [] {
+    const char* env = platform::GetEnv("TINYLAMB_LOG_LEVEL");
+    const LogLevel lvl = (env != nullptr && *env != '\0') ? ParseLogLevel(env)
+                                                          : LogLevel::kTrace;
+    g_min_log_level.store(static_cast<int>(lvl), std::memory_order_relaxed);
+  });
+}
+
+}  // namespace
+
 [[noreturn]] void LogFatalAbort() { std::abort(); }
 
 LogLevel ParseLogLevel(std::string_view text) noexcept {
@@ -48,57 +69,16 @@ LogLevel ParseLogLevel(std::string_view text) noexcept {
     buf[i] = ::tinylamb::AsciiToUpper(text[i]);
   }
   const std::string_view value(buf.data(), text.size());
-  if (value == "TRACE") {
-    return LogLevel::kTrace;  // NOLINT(readability-braces-around-statements)
+  if (value == "WARNING") {
+    return LogLevel::kWarn;
   }
-  if (value == "DEBUG") {
-    return LogLevel::kDebug;  // NOLINT(readability-braces-around-statements)
-  }
-  if (value == "USER") {
-    return LogLevel::kUser;  // NOLINT(readability-braces-around-statements)
-  }
-  if (value == "INFO") {
-    return LogLevel::kInfo;  // NOLINT(readability-braces-around-statements)
-  }
-  if (value == "NOTICE") {
-    return LogLevel::kNotice;  // NOLINT(readability-braces-around-statements)
-  }
-  if (value == "WARN" || value == "WARNING") {
-    return LogLevel::kWarn;  // NOLINT(readability-braces-around-statements)
-  }
-  if (value == "ERROR") {
-    return LogLevel::kError;  // NOLINT(readability-braces-around-statements)
-  }
-  if (value == "ALERT") {
-    return LogLevel::kAlert;  // NOLINT(readability-braces-around-statements)
-  }
-  if (value == "FATAL") {
-    return LogLevel::kFatal;  // NOLINT(readability-braces-around-statements)
+  for (const auto& spec : kLevelSpecs) {
+    if (value == spec.name) {
+      return spec.level;
+    }
   }
   return LogLevel::kTrace;
 }
-
-namespace {
-// One relaxed atomic is enough: a stale read only means a few extra messages
-// around a level change at process startup.
-std::atomic<int> g_min_log_level{static_cast<int>(LogLevel::kTrace)};
-std::once_flag g_log_level_env_once;
-
-LogLevel ParseLogLevelEnv() noexcept {
-  const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_LOG_LEVEL");
-  if (env == nullptr || *env == '\0') {
-    return LogLevel::kTrace;
-  }
-  return ParseLogLevel(env);
-}
-
-void EnsureLogLevelInitialized() noexcept {
-  std::call_once(g_log_level_env_once, [] {
-    g_min_log_level.store(static_cast<int>(ParseLogLevelEnv()),
-                          std::memory_order_relaxed);
-  });
-}
-}  // namespace
 
 void SetMinLogLevel(LogLevel level) noexcept {
   EnsureLogLevelInitialized();
@@ -112,8 +92,9 @@ LogLevel MinLogLevel() noexcept {
 
 bool LogLevelEnabled(LogLevel level) noexcept {
   EnsureLogLevelInitialized();
-  const int min = g_min_log_level.load(std::memory_order_relaxed);
-  return level == LogLevel::kFatal || static_cast<int>(level) >= min;
+  return level == LogLevel::kFatal ||
+         static_cast<int>(level) >=
+             g_min_log_level.load(std::memory_order_relaxed);
 }
 
 }  // namespace tinylamb::detail
@@ -121,10 +102,10 @@ bool LogLevelEnabled(LogLevel level) noexcept {
 namespace {
 bool LogUsesColor() {
   static const bool kUseColor = [] {
-    if (::tinylamb::platform::GetEnv("NO_COLOR") != nullptr) {
+    if (tinylamb::platform::GetEnv("NO_COLOR") != nullptr) {
       return false;
     }
-    if (::tinylamb::platform::GetEnv("TINYLAMB_FORCE_COLOR") != nullptr) {
+    if (tinylamb::platform::EnvTruthy("TINYLAMB_FORCE_COLOR")) {
       return true;
     }
 #ifndef _WIN32
@@ -143,8 +124,6 @@ LogStream::~LogStream() noexcept {
       tinylamb::platform::SyncedOStream(std::cerr)
           << message_.view() << (LogUsesColor() ? "\033[0;39;49m" : "") << "\n";
     } catch (...) {
-      // Destructors must never throw: swallow stream/allocation failures so
-      // stack unwinding does not std::terminate and FATAL still aborts.
       if (!fatal_) {
         return;
       }
@@ -159,21 +138,15 @@ LogMessage::LogMessage(LogLevel log_level, const char* filename, int lineno,
                        const char* func_name, bool enabled) {
   ls.enabled_ = enabled;
   if (!enabled) {
-    // Filtered message: skip the clock read, localtime_r, strftime and all
-    // prefix formatting; operator<< and the destructor are no-ops too.
     return;
   }
-  if (log_level == LogLevel::kFatal) {
-    ls.fatal_ = true;
-  }
+  ls.fatal_ = (log_level == LogLevel::kFatal);
+
   std::array<char, 70> buff{};
-  auto now = std::chrono::system_clock::now();
-  std::time_t now_time = std::chrono::system_clock::to_time_t(now);
+  const std::time_t now_time =
+      std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
   std::tm now_tm{};
-  // localtime() is not thread-safe (shared static buffer); use the reentrant
-  // form so concurrent loggers on worker threads do not race.
-  const bool local_ok = tinylamb::platform::LocalTime(now_time, &now_tm);
-  const size_t formatted = local_ok
+  const size_t formatted = tinylamb::platform::LocalTime(now_time, &now_tm)
                                ? std::strftime(buff.data(), buff.size(),
                                                "%Y-%m-%d %H:%M:%S ", &now_tm)
                                : 0;
@@ -181,83 +154,16 @@ LogMessage::LogMessage(LogLevel log_level, const char* filename, int lineno,
       formatted == 0 ? std::string_view("<time?> ")
                      : std::string_view(buff.data(), formatted);
 
-  switch (log_level) {
-    case LogLevel::kFatal:
-      if (LogUsesColor()) {
-        ls << "\033[1;31m";
-      }
+  const tinylamb::detail::LevelSpec* spec = nullptr;
+  for (const auto& s : tinylamb::detail::kLevelSpecs) {
+    if (s.level == log_level) {
+      spec = &s;
       break;
-    case LogLevel::kError:
-      if (LogUsesColor()) {
-        ls << "\033[4;31m";
-      }
-      break;
-    case LogLevel::kAlert:
-      if (LogUsesColor()) {
-        ls << "\033[1;5;95m";
-      }
-      break;
-    case LogLevel::kWarn:
-      if (LogUsesColor()) {
-        ls << "\033[33m";
-      }
-      break;
-    case LogLevel::kNotice:
-      if (LogUsesColor()) {
-        ls << "\033[1;36m";
-      }
-      break;
-    case LogLevel::kInfo:
-      break;  // Do nothing.
-    case LogLevel::kUser:
-      if (LogUsesColor()) {
-        ls << "\033[7;32m";
-      }
-      break;
-    case LogLevel::kDebug:
-      if (LogUsesColor()) {
-        ls << "\033[1;34m";
-      }
-      break;
-    case LogLevel::kTrace:
-      if (LogUsesColor()) {
-        ls << "\033[4;36m";
-      }
-      break;
-    default:
-      break;
+    }
   }
-  ls << timestamp << filename << ":" << lineno << " " << func_name;
-  switch (log_level) {
-    case LogLevel::kFatal:
-      ls << " FATAL  ";
-      break;
-    case LogLevel::kError:
-      ls << " ERROR  ";
-      break;
-    case LogLevel::kAlert:
-      ls << " ALERT  ";
-      break;
-    case LogLevel::kWarn:
-      ls << " WARN   ";
-      break;
-    case LogLevel::kNotice:
-      ls << " NOTICE ";
-      break;
-    case LogLevel::kInfo:
-      ls << " INFO   ";
-      break;
-    case LogLevel::kUser:
-      ls << " USER   ";
-      break;
-    case LogLevel::kDebug:
-      ls << " DEBUG  ";
-      break;
-    case LogLevel::kTrace:
-      ls << " TRACE  ";
-      break;
-    default:
-      ls << "UNKNOWN LOG LEVEL ";
+  if (spec != nullptr && spec->color[0] != '\0' && LogUsesColor()) {
+    ls << spec->color;
   }
-  ls << " - ";
+  ls << timestamp << filename << ":" << lineno << " " << func_name
+     << (spec != nullptr ? spec->label : "UNKNOWN LOG LEVEL ") << " - ";
 }

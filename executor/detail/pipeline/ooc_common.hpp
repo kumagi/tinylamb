@@ -1,0 +1,240 @@
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#ifndef TINYLAMB_EXECUTOR_DETAIL_PIPELINE_OOC_COMMON_HPP
+#define TINYLAMB_EXECUTOR_DETAIL_PIPELINE_OOC_COMMON_HPP
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <ostream>
+#include <ranges>
+#include <span>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "common/memory_budget.hpp"
+#include "common/query_grant.hpp"
+#include "common/spill/spill_store.hpp"
+#include "common/status_or.hpp"
+#include "executor/detail/ooc/external_sorter.hpp"
+#include "executor/detail/pipeline/pipeline_ir.hpp"
+#include "page/row_position.hpp"
+#include "transaction/transaction.hpp"
+#include "type/row.hpp"
+#include "type/schema.hpp"
+
+namespace tinylamb {
+
+inline constexpr size_t kOocPeakReportStepBytes = size_t{64} << 10;
+
+[[nodiscard]] inline Status CheckOocCancel(
+    const PipelineContext* ctx) noexcept {
+  if (ctx != nullptr) {
+    return ctx->CheckCancelled();
+  }
+  return Transaction::CheckThreadStatementTimeout();
+}
+
+inline void ObserveOocPeakMemory(size_t current_bytes,
+                                 size_t* last_reported) noexcept {
+  if (current_bytes >= *last_reported + kOocPeakReportStepBytes) {
+    *last_reported = current_bytes;
+    ProcessMemoryBudget::Global().RecordOperatorPeakBytes(current_bytes);
+  }
+}
+
+inline void FlushOocPeakMemory(size_t current_bytes,
+                               size_t* last_reported) noexcept {
+  if (current_bytes > *last_reported) {
+    *last_reported = current_bytes;
+    ProcessMemoryBudget::Global().RecordOperatorPeakBytes(current_bytes);
+  }
+}
+
+[[nodiscard]] constexpr bool WillAddExceed(size_t cur, size_t add,
+                                           size_t cap) noexcept {
+  return cap > 0 && (cur > cap || add > cap - cur);
+}
+
+[[nodiscard]] constexpr bool WillAddExceedRaw(size_t cur, size_t add,
+                                              size_t cap) noexcept {
+  return add > cap || cur > cap - add;
+}
+
+[[nodiscard]] constexpr bool WillAdd2Exceed(size_t cur, size_t a, size_t b,
+                                            size_t cap) noexcept {
+  return a > cap || b > cap - a || cur > cap - a - b;
+}
+
+template <typename Vec>
+[[nodiscard]] inline size_t VecGrowthBytes(const Vec& v) noexcept {
+  if (v.size() < v.capacity()) {
+    return 0;
+  }
+  const size_t cur = v.capacity();
+  return (cur == 0 ? 1 : cur) * sizeof(typename Vec::value_type);
+}
+
+[[nodiscard]] inline size_t ComputeOocGrantRefillBytes(
+    size_t budget_bytes, size_t min_bytes = 65536) noexcept {
+  if (budget_bytes == 0) {
+    return QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes;
+  }
+  return std::min<size_t>(
+      QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes,
+      std::max<size_t>(min_bytes, budget_bytes / 4));
+}
+
+[[nodiscard]] inline ExternalSorter::Options MakeOocSorterOptions(
+    SpillStore* spill_store, size_t memory_budget_bytes,
+    QueryMemoryGrant* grant, std::vector<OocSortKey> keys,
+    std::optional<size_t> limit = std::nullopt,
+    bool register_consumer_guard = false) {
+  ExternalSorter::Options opts;
+  opts.spill_store = spill_store;
+  opts.memory_budget_bytes = memory_budget_bytes;
+  opts.grant = grant;
+  opts.keys = std::move(keys);
+  opts.limit = limit;
+  opts.force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+  opts.register_consumer_guard = register_consumer_guard;
+  return opts;
+}
+
+void DropSpillSegments(SpillStore* store,
+                       std::vector<SpillSegmentId>* segs) noexcept;
+
+struct ScopedSpillSegmentsGuard {
+  SpillStore* store{nullptr};
+  std::vector<SpillSegmentId>* segs{nullptr};
+  bool committed{false};
+  ScopedSpillSegmentsGuard() = default;
+  ScopedSpillSegmentsGuard(SpillStore* s,
+                           std::vector<SpillSegmentId>* g) noexcept
+      : store(s), segs(g) {}
+  ScopedSpillSegmentsGuard(const ScopedSpillSegmentsGuard&) = delete;
+  ScopedSpillSegmentsGuard& operator=(const ScopedSpillSegmentsGuard&) = delete;
+  ScopedSpillSegmentsGuard(ScopedSpillSegmentsGuard&&) = delete;
+  ScopedSpillSegmentsGuard& operator=(ScopedSpillSegmentsGuard&&) = delete;
+  ~ScopedSpillSegmentsGuard() {
+    if (!committed) {
+      DropSpillSegments(store, segs);
+    }
+  }
+};
+
+void WriteIndentedLines(std::ostream& out, int indent, std::string_view text);
+
+Status OpenStreamChain(
+    PipelineContext* ctx, const std::shared_ptr<PipelineSource>& src,
+    const std::vector<std::shared_ptr<PipelineOperator>>& ops);
+
+StatusOr<bool> PullStreamChunk(
+    PipelineContext* ctx, PipelineSource* src,
+    const std::vector<std::shared_ptr<PipelineOperator>>& ops, DataChunk* out,
+    size_t max_rows, bool* stream_eof,
+    std::optional<size_t> parallel_worker_id = std::nullopt);
+
+void DumpStreamChain(std::ostream& out, int indent, bool is_dump,
+                     const std::shared_ptr<const PipelineSource>& src,
+                     const std::vector<std::shared_ptr<PipelineOperator>>& ops);
+
+void CaptureSourceDumpSnapshot(const std::weak_ptr<PipelineSource>& weak_src,
+                               std::string* snapshot_out);
+
+void RenderSourceOrSnapshot(std::ostream& out, int indent, bool is_dump,
+                            const std::weak_ptr<PipelineSource>& weak_src,
+                            std::string_view snapshot,
+                            const std::shared_ptr<PipelineSource>& direct_src);
+
+template <typename OpRef>
+void CaptureOpRefExplain(
+    const std::vector<std::shared_ptr<PipelineOperator>>& ops,
+    std::vector<OpRef>* refs_out) {
+  refs_out->clear();
+  refs_out->reserve(ops.size());
+  for (const auto& op : ops) {
+    OpRef ref;
+    ref.op = op;
+    if (op != nullptr) {
+      std::ostringstream oss;
+      op->Explain(oss, 0);
+      ref.explain_fallback = oss.str();
+    }
+    refs_out->push_back(std::move(ref));
+  }
+}
+
+template <typename OpRef>
+void SnapshotOpRefsDumpExplain(std::vector<OpRef>* refs) {
+  if (refs == nullptr) {
+    return;
+  }
+  for (auto& ref : *refs) {
+    if (const auto locked = ref.op.lock()) {
+      std::ostringstream oss;
+      locked->DumpExplain(oss, 0);
+      ref.dump_fallback = oss.str();
+    }
+  }
+}
+
+template <typename OpRef>
+void RenderOpRefList(std::ostream& out, int indent, bool is_dump,
+                     const std::vector<OpRef>& ops, int* cur_out = nullptr) {
+  int cur = indent;
+  for (size_t i = ops.size(); i > 0; --i) {
+    const auto& ref = ops[i - 1];
+    if (const auto locked = ref.op.lock()) {
+      if (is_dump) {
+        locked->DumpExplain(out, cur);
+      } else {
+        locked->Explain(out, cur);
+      }
+    } else {
+      const std::string& fb = (is_dump && !ref.dump_fallback.empty())
+                                  ? ref.dump_fallback
+                                  : ref.explain_fallback;
+      WriteIndentedLines(out, cur, fb);
+    }
+    cur += 2;
+  }
+  if (cur_out != nullptr) {
+    *cur_out = cur;
+  }
+}
+
+template <typename OpRef>
+void RenderStreamTree(std::ostream& out, int indent, bool is_dump,
+                      const std::vector<OpRef>& ops,
+                      const std::weak_ptr<PipelineSource>& weak_src,
+                      std::string_view snapshot,
+                      const std::shared_ptr<PipelineSource>& direct_src) {
+  int cur = indent;
+  RenderOpRefList(out, indent, is_dump, ops, &cur);
+  RenderSourceOrSnapshot(out, cur, is_dump, weak_src, snapshot, direct_src);
+}
+
+void RenderStreamTreeDirect(
+    std::ostream& out, int indent, bool is_dump,
+    const std::vector<std::shared_ptr<PipelineOperator>>& ops,
+    const std::weak_ptr<PipelineSource>& weak_src, std::string_view snapshot,
+    const std::shared_ptr<PipelineSource>& direct_src);
+
+void AppendCombinedRowToChunk(DataChunk* out, const Row& left, const Row& right,
+                              const RowPosition& pos);
+
+void AppendNullPaddedRowToChunk(DataChunk* out, const Row& present,
+                                size_t null_width, bool null_on_left,
+                                const RowPosition& pos);
+
+void PackRowSpanToDataChunk(const Schema& output_schema, std::span<Row> slice,
+                            DataChunk* out);
+
+}  // namespace tinylamb
+
+#endif

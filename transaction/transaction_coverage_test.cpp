@@ -240,11 +240,11 @@ TEST_F(TransactionCoverageTest, TryAddWriteSetSucceedsOnceThenShortCircuits) {
 }
 
 TEST_F(TransactionCoverageTest, PageChainPresenceIsExactPerPage) {
-  // Pages 100 and 356 collide on PageChainShardIndex (131 * 256 ≡ 0 mod
-  // 256), so a chain on one page must not poison the shard sibling: the
+  // Pages 100 and 172 collide on PageChainShardIndex (SplitMix64(pid) & 255
+  // == 68), so a chain on one page must not poison the shard sibling: the
   // per-page answer is what gates the physical-scan fast path.
   const page_id_t poisoned = 100;
-  const page_id_t shard_sibling = 356;
+  const page_id_t shard_sibling = 172;
   const RowPosition with_chain(poisoned, 1);
   const RowPosition other_slot(poisoned, 2);
   Transaction txn = tm_->Begin();
@@ -733,26 +733,6 @@ TEST_F(TransactionCoverageTest, DebugDumpVersionChainsRendersEveryShape) {
   ASSERT_EQ(tm_->Abort(w4), Status::kSuccess);
 }
 
-// T2110: DebugDumpIndexReservations rendered a reservation-free page as
-// "(none)" while its sister DebugDumpVersionChains renders empty (pinned in
-// DebugDumpVersionChainsRendersEveryShape above).  One convention now: empty
-// means empty everywhere; a real reservation still renders txn bytes.
-TEST_F(TransactionCoverageTest,
-       DebugDumpIndexReservationsEmptyAgreesWithChains) {
-  const page_id_t pid = 42;
-  EXPECT_TRUE(tm_->DebugDumpIndexReservations(pid).empty());
-  EXPECT_TRUE(tm_->DebugDumpVersionChains(pid).empty());
-
-  Transaction t = tm_->Begin();
-  ASSERT_SUCCESS(tm_->ReserveIndexUndoBytes(t, pid, 64));
-  const std::string dump = tm_->DebugDumpIndexReservations(pid);
-  EXPECT_NE(dump.find("txn"), std::string::npos);
-  EXPECT_NE(dump.find(":64"), std::string::npos);
-  // Another page stays empty under the same convention.
-  EXPECT_TRUE(tm_->DebugDumpIndexReservations(pid + 100).empty());
-  ASSERT_EQ(tm_->Abort(t), Status::kSuccess);
-}
-
 TEST_F(TransactionCoverageTest, InvalidatePageVersionsDropsChainsAndWriteSet) {
   const page_id_t pid = 41;
   const RowPosition committed(pid, 1);
@@ -1235,49 +1215,6 @@ TEST(TransactionManagerEnvTest, WriteIntentWaitLimitEnvOverride) {
   EXPECT_EQ(WaitLimitUnderEnv("-5"), 5'000);
 }
 
-// The index-undo reservation drain backs the B+Tree's structural retries: a
-// timeout must report kConflicts only while a foreign reservation still
-// holds bytes, and a drain that observes the reservations gone -- whether by
-// waking or by expiring at the exact resolve moment -- must report success.
-// The inverted form of that ternary turned "unblocked at the deadline" into a
-// statement failure (recovery_extra_test concurrency wedge, 2026-10).
-TEST_F(TransactionCoverageTest, IndexReservationDrainSemantics) {
-  tm_->SetWriteIntentWaitLimit(std::chrono::milliseconds(5'000));
-  constexpr page_id_t kPage = 900;
-  Transaction holder = tm_->Begin();
-  Transaction waiter = tm_->Begin();
-
-  // Nothing outstanding: the drain answers immediately.
-  EXPECT_EQ(tm_->WaitForAllIndexReservationsDrain(
-                waiter.ID(), std::chrono::milliseconds(50)),
-            Status::kSuccess);
-
-  ASSERT_SUCCESS(tm_->ReserveIndexUndoBytes(holder, kPage, 128));
-  // A foreign reservation past the deadline is an honest give-up.
-  EXPECT_EQ(tm_->WaitForAllIndexReservationsDrain(
-                waiter.ID(), std::chrono::milliseconds(40)),
-            Status::kConflicts);
-  // The owner's own reservation never blocks its own drain.
-  EXPECT_EQ(tm_->WaitForAllIndexReservationsDrain(
-                holder.ID(), std::chrono::milliseconds(40)),
-            Status::kSuccess);
-
-  // A holder that resolves while the waiter waits wakes the drain via the
-  // condition variable: success, not a timeout-flavored failure. Aborting
-  // the holder runs ForgetTransaction, which drops its reservations.
-  std::thread releaser([&] {
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));
-    EXPECT_EQ(tinylamb::Status::kSuccess, holder.Abort());
-  });
-  EXPECT_EQ(tm_->WaitForAllIndexReservationsDrain(waiter.ID(),
-                                                  std::chrono::seconds(5)),
-            Status::kSuccess);
-  releaser.join();
-  EXPECT_FALSE(waiter.IsFailed());
-
-  EXPECT_EQ(tinylamb::Status::kSuccess, waiter.PreCommit());
-}
-
 TEST_F(TransactionCoverageTest, DeadlockDetectGrantsAfterHolderMovesOn) {
   tm_->SetDeadlockPolicy(TransactionManager::DeadlockPolicy::kDeadlockDetect);
   const RowPosition rp(77, 1);
@@ -1291,28 +1228,38 @@ TEST_F(TransactionCoverageTest, DeadlockDetectGrantsAfterHolderMovesOn) {
   std::atomic<bool> bystander_acquired{false};
   std::thread waiter([&] {
     Transaction t2 = tm_->Begin();
+    // Registers a wait-for edge and waits. The holder's abort arms
+    // IsAbortStarted, which lets the waiter give up instead of riding the
+    // wait limit -- but a clean abort that releases the intent within one
+    // poll tick still hands the row over, so BOTH outcomes are correct
+    // here; only the latency is bounded. (The deterministic give-up path
+    // has its own test in transaction_extra_test.)
     const auto start = std::chrono::steady_clock::now();
     acquired = t2.AddWriteSet(rp);
     EXPECT_LT(std::chrono::steady_clock::now() - start,
               std::chrono::seconds(10));
+    if (!acquired.load()) {
+      EXPECT_EQ(t2.LastIntentWaitFailure(),
+                Transaction::IntentWaitFailure::kHolderAborting);
+    }
     ASSERT_EQ(tm_->Abort(t2), Status::kSuccess);
   });
   std::thread bystander_waiter([&] {
     Transaction t3 = tm_->Begin();
-    // A second edge whose holder is NOT the committed transaction: it must
+    // A second edge whose holder is NOT the aborted transaction: it must
     // survive the holder's edge cleanup and be served when the bystander
     // releases its own row.
     bystander_acquired = t3.AddWriteSet(other);
     ASSERT_EQ(tm_->Abort(t3), Status::kSuccess);
   });
-  // Committing |holder| releases rp cleanly without setting IsAbortStarted, so
-  // the waiter must be granted rp rather than taking the holder-abort give-up
-  // path.
-  ASSERT_EQ(tm_->PreCommit(holder), Status::kSuccess);
+  // Aborting |holder| ends the waiter's wait (via the abort flag, or the
+  // intent release winning the race) while walking past the unrelated
+  // bystander edge.
+  ASSERT_EQ(tm_->Abort(holder), Status::kSuccess);
   waiter.join();
-  EXPECT_TRUE(acquired.load());
-
-  ASSERT_EQ(tm_->PreCommit(bystander), Status::kSuccess);
+  // Either outcome is valid; see the waiter thread's contract above.
+  // The bystander edge is still pending here; release it now.
+  ASSERT_EQ(tm_->Abort(bystander), Status::kSuccess);
   bystander_waiter.join();
   EXPECT_TRUE(bystander_acquired.load());
 }
@@ -1938,11 +1885,10 @@ TEST_F(TransactionCoverageRecoveryTest,
   tm_->CommitRecycledPageAllocation(recycler, recycled_pid);
   ASSERT_SUCCESS(recycler.PreCommit());
 
-  // Exercise DebugDumpAllIndexReservations during an intent wait timeout.
+  // Exercise intent wait timeout diagnostics under kLegacy.
   tm_->SetDeadlockPolicy(TransactionManager::DeadlockPolicy::kLegacy);
   tm_->SetWriteIntentWaitLimit(std::chrono::milliseconds(15));
   Transaction idx_holder = tm_->Begin();
-  ASSERT_SUCCESS(idx_holder.ReserveIndexUndoBytes(826, 64));
   ASSERT_TRUE(idx_holder.AddWriteSet(RowPosition(826, 0)));
   Transaction idx_waiter = tm_->Begin();
   EXPECT_FALSE(idx_waiter.AddWriteSet(RowPosition(826, 0)));

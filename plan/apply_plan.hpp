@@ -9,11 +9,11 @@
 #include "common/join_kind.hpp"
 #include "expression/expression.hpp"
 #include "plan/plan.hpp"
-#include "query/statement.hpp"
 #include "table/table_statistics.hpp"
 #include "type/schema.hpp"
 
 namespace tinylamb {
+class SelectStatement;
 
 class ApplyPlan final : public PlanBase {
  public:
@@ -35,11 +35,10 @@ class ApplyPlan final : public PlanBase {
   ApplyPlan& operator=(ApplyPlan&&) = delete;
   ~ApplyPlan() override = default;
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kApply;
+  }
   Executor EmitExecutor(TransactionContext& ctx) const override;
-  [[nodiscard]] bool ContainsParameterSlots() const override;
-  bool InstallParameterSlots(const std::vector<Value>& parameters,
-                             size_t* cursor,
-                             std::vector<Expression>* slots) override;
 
   [[nodiscard]] const Table* ScanSource() const override { return nullptr; }
   [[nodiscard]] const TableStatistics& GetStats() const override {

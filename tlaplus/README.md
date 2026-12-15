@@ -5,6 +5,11 @@ TLA+ による設計モデル。
 | モデル | 対象 |
 |---|---|
 | `TxSpill.tla` | 未コミットページの専用スピル（[ADR 0007](../docs/adr/0007-uncommitted-pages-private-spill.md)）と、コミット済みだけを再生するリカバリ（[recovery invariants](../docs/recovery_invariants.md)） |
+| `MvccGc.tla` | MVCC 版チェーン GC（`GarbageCollectVersions`）と読者スナップショット捕捉（TXN-002）・`durable_lsn` 保持（[lock order](../docs/lock_order.md)） |
+| `OolBlobGc.tla` | Out-of-line ブロブ GC（`CollectOutOfLineGarbage`）の heap→MVCC TOCTOU 対策・`gc_cutoff_epoch`・チェックポイント先行公開・ピン保護 |
+| `WalV9.tla` | WAL v9 の `kValueChunk` / `kValueSeal`・チェックポイントアンカー・セグメント回収・クラッシュリカバリ（[WAL format](../docs/wal_format.md)） |
+| `FlockExchange.tla` | Flock 分散シャッフルの `SetTopology` 同期・`ChannelKey{attempt, channel}` 試行フェンス・全ランク `END` 完了（`cloud/flock/`） |
+| `S3Wal.tla` 〜 `ManifestGc.tla` | Primary + S3 構成の WAL/GC/分岐/退避モデル（下の「Primary + S3 のモデル」節を参照） |
 
 ## 実行
 
@@ -189,3 +194,26 @@ snap より後に追記されたコミットがこの穴を通る。
 - WAL の GC（封印の削除だけは `s3wal_bug_sealgc` で扱う）
 - レコードの中身。レコードは一意な ID で、別の履歴が同じに見えることはない
 - 切り出しの方針。`Cut` は任意の時点・任意の範囲を選べるので、適応型の切り出しとヘッジはモデルの振る舞いに含まれる
+
+## ストレージ / MVCC / WAL v9 / 分散シャッフルのモデル（`FV-07`）
+
+ローカル永続化・GC・分散 gRPC シャッフルに関するモデルと設定（`mvccgc_*`、`oolgc_*`、`walv9_*`、`flock_*`）。
+
+| 設定 | 対象モデル | 期待 | 落ちる不変条件 |
+|---|---|---|---|
+| `mvccgc_design` | `MvccGc.tla` | 通過 | — |
+| `mvccgc_bug_empty_snap` | `MvccGc.tla` | 違反 | `SnapshotConsistent` |
+| `mvccgc_bug_undurable` | `MvccGc.tla` | 違反 | `UndurableChainRetained` |
+| `oolgc_design` | `OolBlobGc.tla` | 通過 | — |
+| `oolgc_bug_pre_scan_only` | `OolBlobGc.tla` | 違反 | `LiveBlobsExist` |
+| `oolgc_bug_no_cutoff_epoch` | `OolBlobGc.tla` | 違反 | `LiveBlobsExist` |
+| `oolgc_bug_unlink_before_ckpt` | `OolBlobGc.tla` | 違反 | `CkptBlobsExist` |
+| `oolgc_bug_ignore_pins` | `OolBlobGc.tla` | 違反 | `PinnedSegsExist` |
+| `walv9_design` | `WalV9.tla` | 通過 | — |
+| `walv9_bug_no_seal` | `WalV9.tla` | 違反 | `CommittedBlobsIntact` |
+| `walv9_bug_seal_mismatch` | `WalV9.tla` | 違反 | `CommittedBlobsIntact` |
+| `walv9_bug_recycle_early` | `WalV9.tla` | 違反 | `CommittedBlobsIntact` |
+| `flock_design` | `FlockExchange.tla` | 通過 | — |
+| `flock_bug_no_attempt_fence` | `FlockExchange.tla` | 違反 | `NoAttemptContamination` |
+| `flock_bug_stale_topology` | `FlockExchange.tla` | 違反 | `TopologyReadyBeforeQuery` |
+| `flock_bug_partial_ack` | `FlockExchange.tla` | 違反 | `ShuffleConservation` |

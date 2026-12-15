@@ -9,9 +9,9 @@ Entry points for CLI, server and benchmarks are `SqlEngine::Execute(ctx, sql)`
 - `sql_engine.{hpp,cpp}` — facade. `QueryResult` unifies `Next`, `ForEach`,
   `Drain`, `Collect`, `AffectedRows` and `Dump`. Routes set operations
   (INTERSECT binds tighter), GROUP BY/HAVING and UNNEST/lateral queries.
-  By default (`TINYLAMB_EXEC_ENGINE` unset or `!= legacy`), SELECT execution
-  lowers plans through `executor/pipeline_lowering.hpp` (or
-  `grouped_pipeline_lowering.{hpp,cpp}` / `ColumnarTlcsScanExecutor`).
+  SELECT execution lowers plans through `executor/pipeline_lowering.hpp` (and
+  `grouped_pipeline_lowering.{hpp,cpp}` or the relational path for grouped
+  queries; `TINYLAMB_EXEC_ENGINE=legacy` was retired in Wave 9b).
   Exposes `LastError`, `LastStatementType`, `LastDmlTable`,
   `ResultColumnNames`, `ThreadExecutionCount`, `RuntimeStats` and
   `CompliancePrimaryKeyMode`.
@@ -28,9 +28,11 @@ Entry points for CLI, server and benchmarks are `SqlEngine::Execute(ctx, sql)`
   `InjectWindowFrameExclusions`) syntax.
 - `googlesql_ast.{hpp,cpp}` + `googlesql_ast_visitor.{hpp,cpp}` — AST dump to
   Statement IR. Missing set-operation text is recovered from source byte ranges.
-- `statement.hpp` — statement types and `SelectStatement`, `SelectSource`,
-  `JoinType`, `SetOperationTree`. No `kExplain`: **EXPLAIN [ANALYZE] is a
-  Prepare-level string prefix for SELECT/WITH only**, rejected for other
+- `../expression/statement.hpp` — statement types and `SelectStatement`,
+  `SelectSource`, `JoinType`, `SetOperationTree` (moved from `query/` in
+  Wave 10 so `plan/` and `executor/` depend downward without layering debt). No
+  `kExplain`: **EXPLAIN [ANALYZE] is a Prepare-level string prefix for
+  SELECT/WITH and DML (INSERT/UPDATE/DELETE/MERGE)**, rejected for other
   statements without executing them.
 - `plan_cache.hpp`, `sql_template.{hpp,cpp}` — fingerprint/literal binding.
   SELECT/UPDATE/DELETE retain parameter slots and rebind on replay. A SELECT
@@ -41,8 +43,8 @@ Entry points for CLI, server and benchmarks are `SqlEngine::Execute(ctx, sql)`
   from the compiled-plan cache. Plans based on measured
   clustered order (`AnyResolvedTableHasClusteredOrder`) must not be cached:
   row mutation can invalidate the order proof and any folded LIMIT/sort.
-- `query_data.{hpp,cpp}` — optimizer input, compiled into `tinylamb_executor`
-  for the plan → query_data edge. `join_reduction.*` simplifies joins.
+- `../plan/query_data.{hpp,cpp}` — optimizer input, moved from `query/` into
+  `plan/` (`tinylamb_executor`) in Wave 10. `join_reduction.*` simplifies joins.
 - **Template-cache contract.** The parsed-tree cache (`FindTemplate` /
   `RememberTemplate` in `sql_engine.cpp`, keyed by the literal-free
   fingerprint) replays through `SqlTemplate::BindSelect`, which must rebuild
@@ -60,19 +62,24 @@ Entry points for CLI, server and benchmarks are `SqlEngine::Execute(ctx, sql)`
   Regressions: `QueryTest.TemplateCacheKeepsRecursiveCteMetadata`,
   `SqlTemplateTest.BindsRecursiveWithSetOperationOnce`,
   `SqlTemplateTest.BindsRecursiveWithDepthBounds`.
-- `testdata/googlesql_compliance/` + `googlesql_compliance_{file,test}.*` —
-  corpus-driven compliance (`[mode=explain]` / `[mode=explain_analyze]`
-  fragments). `sql_oracle_fuzzer.*`, `expr_oracle_fuzzer.*`,
+- `testdata/googlesql_compliance/` + `googlesql_compliance_file_test_util.*` +
+  `googlesql_compliance_test.cpp` — corpus-driven compliance (`[mode=explain]`
+  / `[mode=explain_analyze]` fragments). `sql_oracle_fuzzer.*`, `expr_oracle_fuzzer.*`,
   `griffin_fuzzer.*` (+ `scripts/expr_oracle.py` Python oracle),
   `sql_ooc_fuzzer.*` (+ `testdata/ooc_regressions/`), `sql_session_fuzzer.*`
   (+ `testdata/session_regressions/`).
 
 ## Before adding syntax
 
-New syntax = frontend parse + `statement.hpp` shape + engine route (+ plan
-node if it needs optimizing). Watch the V3' debt: readers of
-`query/statement.hpp` from `plan/`+`executor/` are allowlisted, not a pattern
-to copy.
+New syntax = frontend parse + `expression/statement.hpp` shape + engine route
+(+ plan node if it needs optimizing). V3' debt was resolved in Wave 10 when
+`statement.hpp` moved to `expression/statement.hpp`.
+
+Keep `sql_normalizer.{hpp,cpp}` and `join_reduction.{hpp,cpp}` restricted to
+general, semantics-preserving normalization. Do not add query-shape or
+benchmark-specific rewrites (or `*_rewrites.cpp`); put general algebraic rules
+in `expression/rewrite.cpp` or `plan/cascades*.cpp` per root
+[`AGENTS.md`](../AGENTS.md) §2.
 
 ## DML contracts
 
@@ -129,7 +136,7 @@ ordinal (`ORDER BY 1 COLLATE 'spec'`) keeps its collator across the deferred
 ordinal resolution. Without that the clause parsed but silently ordered binary,
 and an unresolved ordinal left a constant key that ordered nothing.
 
-`query/statement.hpp` records set-operation column matching per pair: the
+`expression/statement.hpp` records set-operation column matching per pair: the
 visitor turns `BY NAME` / `STRICT CORRESPONDING` into `SetOperationMatch::by_name`,
 plain `CORRESPONDING` into `corresponding`, and an `ON/BY (col_list)` into
 `columns`, then hands the match to the `AddSetOperation` that introduces the

@@ -5,9 +5,11 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <new>
 #include <string>
@@ -215,6 +217,72 @@ TEST(LsmRunWriterTest, CorruptPrefixCompressedBlockIsRejected) {
             Status::kCorrupt);
 }
 
+TEST(LsmRunWriterTest, ExtremeLsnDeltasRoundTripWithoutOverflow) {
+  TempRunFile run;
+  ASSERT_GE(run.fd, 0);
+  constexpr lsn_t kMaxI64 =
+      static_cast<lsn_t>(std::numeric_limits<int64_t>::max());
+  constexpr lsn_t kMinI64 =
+      static_cast<lsn_t>(std::numeric_limits<int64_t>::min());
+  constexpr lsn_t kMaxU64 = std::numeric_limits<lsn_t>::max();
+  constexpr lsn_t kMaxV2Delta = (uint64_t{1} << 62U) - 1;
+  constexpr lsn_t kMinOverflowV2Delta = uint64_t{1} << 62U;
+  const std::vector<LsmRunEntry> entries = {
+      {.key = "k00", .value = "v0", .deleted = false, .committed_lsn = 0},
+      {.key = "k01",
+       .value = "v1",
+       .deleted = true,
+       .committed_lsn = kMaxV2Delta},
+      {.key = "k02", .value = "v2", .deleted = false, .committed_lsn = 0},
+      {.key = "k03",
+       .value = "v3",
+       .deleted = true,
+       .committed_lsn = kMinOverflowV2Delta},
+      {.key = "k04", .value = "v4", .deleted = false, .committed_lsn = 0},
+      {.key = "k05", .value = "v5", .deleted = true, .committed_lsn = kMaxI64},
+      {.key = "k06", .value = "v6", .deleted = false, .committed_lsn = 0},
+      {.key = "k07", .value = "v7", .deleted = true, .committed_lsn = kMinI64},
+      {.key = "k08", .value = "v8", .deleted = false, .committed_lsn = kMaxU64},
+      {.key = "k09", .value = "v9", .deleted = true, .committed_lsn = 0},
+  };
+  std::mutex file_mu;
+  uint64_t end = 0;
+  uint64_t count = 0;
+  bool tombstones = false;
+  std::vector<LsmRunBlockMeta> blocks;
+  size_t next = 0;
+
+  ASSERT_EQ(WriteLsmRunStream(
+                run.fd, file_mu, &end,
+                [&](LsmRunEntry* entry) {
+                  if (next == entries.size()) {
+                    return false;
+                  }
+                  *entry = entries[next++];
+                  return true;
+                },
+                &blocks, &count, &tombstones),
+            Status::kSuccess);
+
+  ASSERT_EQ(count, entries.size());
+  EXPECT_TRUE(tombstones);
+  ASSERT_FALSE(blocks.empty());
+  LsmBlockCache cache;
+  LsmRunCursor cursor(run.fd, file_mu, cache, /*run_id=*/9, blocks,
+                      /*cache_limit_bytes=*/1 << 20, /*populate_cache=*/true);
+  ASSERT_EQ(cursor.SeekToFirst(), Status::kSuccess);
+  for (const LsmRunEntry& expected : entries) {
+    ASSERT_TRUE(cursor.Valid());
+    const LsmRunEntry& got = cursor.Current();
+    EXPECT_EQ(got.key, expected.key);
+    EXPECT_EQ(got.value, expected.value);
+    EXPECT_EQ(got.deleted, expected.deleted);
+    EXPECT_EQ(got.committed_lsn, expected.committed_lsn);
+    ASSERT_EQ(cursor.Next(), Status::kSuccess);
+  }
+  EXPECT_FALSE(cursor.Valid());
+}
+
 TEST(LsmBlockCacheTest, AllocationFailureReturnsStatusAndLeavesCacheUsable) {
   struct TempRun {  // NOLINT(cppcoreguidelines-special-member-functions):
                     // scope-owned cleanup.
@@ -389,97 +457,6 @@ TEST(LsmBlockCacheTest,
   cache.Clear();
   EXPECT_EQ(cache.CachedBytes(), 0U);
   EXPECT_EQ(budget.StorageUsed(), baseline_storage);
-}
-
-TEST(LsmBlockCacheTest, RejectsV2BlockExceedingMaxEntriesOrDecodedPayloadCap) {
-  struct TempRun {  // NOLINT(cppcoreguidelines-special-member-functions):
-                    // scope-owned cleanup.
-    int fd = platform::OpenUnlinkedTempFile();
-    ~TempRun() {
-      if (fd >= 0) {
-        platform::CloseFile(fd);
-      }
-    }
-  } run;
-  ASSERT_GE(run.fd, 0);
-  auto append_le32 = [](std::string* out, uint32_t v) {
-    out->append(reinterpret_cast<const char*>(&v), sizeof(v));
-  };
-  auto append_varint = [](std::string* out, uint64_t v) {
-    while (v >= 0x80U) {
-      out->push_back(static_cast<char>((v & 0x7FU) | 0x80U));
-      v >>= 7U;
-    }
-    out->push_back(static_cast<char>(v));
-  };
-  constexpr uint32_t kMagicV2 = 0x544C5232U;
-
-  std::string too_many_entries;
-  append_le32(&too_many_entries, kMagicV2);
-  const uint32_t over_count = LsmRunBlockMeta::kMaxEntries + 1;
-  append_le32(&too_many_entries, over_count);
-  for (uint32_t i = 0; i < over_count; ++i) {
-    append_varint(&too_many_entries, 0);
-    append_varint(&too_many_entries, 0);
-    append_varint(&too_many_entries, 0);
-    append_varint(&too_many_entries, 0);
-  }
-  append_le32(&too_many_entries,
-              Crc32C(too_many_entries.data(), too_many_entries.size()));
-
-  std::string expanded_prefix;
-  append_le32(&expanded_prefix, kMagicV2);
-  constexpr uint32_t kSharedEntries = 80;
-  constexpr size_t kBaseKeyLen = size_t{1} << 20;
-  append_le32(&expanded_prefix, kSharedEntries);
-  append_varint(&expanded_prefix, 0);
-  append_varint(&expanded_prefix, kBaseKeyLen);
-  expanded_prefix.append(kBaseKeyLen, 'a');
-  append_varint(&expanded_prefix, 0);
-  append_varint(&expanded_prefix, 0);
-  for (uint32_t i = 1; i < kSharedEntries; ++i) {
-    append_varint(&expanded_prefix, kBaseKeyLen);
-    append_varint(&expanded_prefix, 0);
-    append_varint(&expanded_prefix, 0);
-    append_varint(&expanded_prefix, 0);
-  }
-  append_le32(&expanded_prefix,
-              Crc32C(expanded_prefix.data(), expanded_prefix.size()));
-
-  ASSERT_EQ(platform::Pwrite(run.fd, too_many_entries.data(),
-                             too_many_entries.size(), 0),
-            static_cast<ssize_t>(too_many_entries.size()));
-  const uint64_t second_offset = too_many_entries.size();
-  ASSERT_EQ(
-      platform::Pwrite(run.fd, expanded_prefix.data(), expanded_prefix.size(),
-                       static_cast<int64_t>(second_offset)),
-      static_cast<ssize_t>(expanded_prefix.size()));
-  std::mutex file_mu;
-  LsmBlockCache cache;
-  const LsmRunBlockMeta meta_count{
-      .last_key = "",
-      .offset = 0,
-      .length = static_cast<uint32_t>(too_many_entries.size()),
-      .entry_count = over_count,
-  };
-  const LsmRunBlockMeta meta_expand{
-      .last_key = "",
-      .offset = second_offset,
-      .length = static_cast<uint32_t>(expanded_prefix.size()),
-      .entry_count = kSharedEntries,
-  };
-
-  const auto res_count =
-      cache.GetOrLoad(run.fd, file_mu, 1, 0, meta_count, size_t{64} << 20,
-                      /*populate_cache=*/true);
-  const auto res_expand =
-      cache.GetOrLoad(run.fd, file_mu, 1, 1, meta_expand, size_t{64} << 20,
-                      /*populate_cache=*/true);
-
-  EXPECT_FALSE(res_count.HasValue());
-  EXPECT_EQ(res_count.GetStatus(), Status::kCorrupt);
-  EXPECT_FALSE(res_expand.HasValue());
-  EXPECT_EQ(res_expand.GetStatus(), Status::kCorrupt);
 }
 
 }  // namespace

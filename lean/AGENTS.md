@@ -1,55 +1,50 @@
 # Working on Lean proofs
 
-- Write Lean module documentation, declaration docstrings, and proof comments
-  in English. Put a module doc comment (`/-! ... -/`) immediately after the
-  imports in each new or substantially updated Lean file (existing legacy and
-  generated goal/wrapper files are grandfathered — do not mass-insert comments
-  into untouched files). For a proof, state the claim, its relevant
-  assumptions, and what it allows SQL execution to change while preserving the
-  modeled result. For a helper, aggregation module, or audit, explain its role
-  and the SQL behavior it supports. Keep existing Japanese README prose in
-  Japanese.
-- Start with [the reusable lemma index](README.md#既存の補題を探す) and search
-  for lemmas about the same model before proving a new helper. First try the
-  generated index: `python3 scripts/lemma_search.py "<signature-or-name>"`
-  (it lives in gitignored `.lake/lemma_index/`; when it warns that sources are
-  newer, rebuild with `bash scripts/rebuild_lemma_index.sh`). Search by
-  statement as well as by name: an existing helper may be hidden behind a
-  different identifier (`foo2`, `gs_foo`, ...), so compare normalized
-  statements rather than only identifier strings. Fall back to `rg` over
-  `TinylambOpt/` when the index has no candidates.
-- Share lemmas through a module for the model they depend on. The proofs of
-  individual goals can import that module directly.
-- Treat declarations as the same lemma when their statements match after
-  whitespace normalization and masking of the declared name, regardless of the
-  declaration name or the `private` modifier. This covers both exact copies
-  (same statement and same proof) and same-statement/different-proof variants.
-  Do not keep a renamed or private clone in a goal file: publish one public
-  declaration in the model's common module, import it from every user, and
-  delete the local definition. Keep exactly one canonical name per statement.
-- For corpus-wide duplicate audits use `scripts/kernel_dup_scan.py` on top of
-  the lemma index: it groups declarations by canonical kernel type (plus
-  ppExpr body for defs), which absorbs notation variants, name resolution,
-  and alpha-renaming that source-text scans cannot. Before running it,
-  refresh the coverage inputs it subtracts (stale tracker data causes
-  duplicate filings): `scripts/dump_source_decls.py . /tmp/decls_all.json`,
-  then `curl -sS "$TRACKER/api/issues?status=all&archived=all&limit=all" -o
-  /tmp/all_issues.json` and `scripts/build_tracker_coverage.py
-  /tmp/all_issues.json /tmp`. See the script docstrings for caveats.
-- Prefer kernel-checked constructive proofs (e.g. `simp`, `omega`, `decide`)
-  over `native_decide` / `bv_decide` in new proofs. `CheckProofs.lean`
-  currently permits `_native.*_decide.ax_*` axioms for existing finite
-  bit-vector/enumerative proofs, so avoid introducing large new
-  `native_decide` blocks when a small constructive proof works.
-- Do not add `set_option maxHeartbeats 0` or extreme `maxRecDepth` overrides to
-  new proofs: keep the default elaborator limits, or when a proof genuinely
-  needs extra budget, scope a finite bound with `set_option maxHeartbeats <N> in`
-  (or `maxRecDepth <N> in`) on the specific declaration and comment why.
-  Existing legacy/generated research proof files that carry module-level
-  `set_option maxHeartbeats 0` / `set_option maxRecDepth 10000` are
-  grandfathered; these elaborator options do not weaken kernel soundness (every
-  proof term is still type-checked by the kernel and audited by `CheckProofs`),
-  but they suppress elaborator timeout diagnostics and should be tightened when
-  a module is refactored.
-- Run `lake build` from this directory and use `scripts/verify_lean_goals.sh`
-  to check registered proofs and counterexamples.
+- **Module placement (7 categories + `flock/`)**: Place every proof in the matching
+  domain directory so the import graph stays acyclic (base → dependent:
+  `Algebra -> Optimizer -> {Execution, JitSimd} -> Storage`, `Algebra -> Transactions`;
+  `TextMatch` and `flock` standalone):
+  - `TinylambOpt/Algebra/` — SQL 3-valued logic, IEEE-754 float identities, bag algebra,
+    aggregate monoids, key grouping, nullable sums
+  - `TinylambOpt/Optimizer/` — Logical Cascades & SQL rewrites, join preaggregation,
+    decorrelation, ROLLUP/filter pushdown, plan cache invalidation
+  - `TinylambOpt/Execution/` — Vectorized joins, aggregation, sort/radix/TopN, window
+    frames, subqueries, OOC spill/replay, PGWire framing
+  - `TinylambOpt/JitSimd/` — Branchless LLVM JIT, SSA if-conversion, SIMD kernels,
+    checked overflow guards, reciprocal div/mod, IR validation
+  - `TinylambOpt/TextMatch/` — LIKE matchers (segment-chain, Shift-And, underscore,
+    JIT literal) and Thompson/bitset/tagged regex engines
+  - `TinylambOpt/Storage/` — Zone maps, BlockKleene, RLE/Bloom skipping, TLCS
+    compression codecs (`Storage/Compression/`), PAX chunk codecs & compressed JIT
+    (`Storage/PaxChunk/`), extent coalescing, Gregorian calendars
+  - `TinylambOpt/Transactions/` — MVCC pinning & GC wakeup, deadlock detection, WAL
+    recovery, S3 durability (`Transactions/S3Durability/`), and core RDBMS correctness
+    invariants (`Transactions/Correctness/`)
+  - `flock/` — Distributed read-only MPP (`cloud/flock/`) wire & barrier protocols
+- **Documentation & comments**: Write Lean module docstrings (`/-! ... -/` immediately
+  after imports), declaration docstrings, and proof comments in English. State the
+  claim, its relevant assumptions, and what SQL/engine optimization or invariant it
+  justifies. Keep existing Japanese README prose in Japanese.
+- **Self-contained modules, zero duplicates**: Keep a specification and its proof
+  together in one module rather than splitting `Goals`/`Proofs` trees or creating
+  hash-named shared-pair shards. Before adding a helper, search existing modules in the
+  same category or `TinylambOpt/Algebra/` with `git grep` / `rg`. Do not duplicate a
+  statement across files; publish one canonical name in the common module.
+- **Kernel soundness & TCB policy**:
+  - Zero `sorry`, `admit`, user `axiom`, or `unsafe`.
+  - Zero `native_decide`: use kernel-checked constructive proofs (`simp`, `omega`,
+    `decide`). `CheckProofs.lean` audits **both** `TinylambOpt.*` and `flock.*` and
+    strictly rejects `sorryAx`, custom axioms, and `_native.native_decide.ax_*`.
+  - `bv_decide` is reserved for finite `BitVec 64` machine-arithmetic kernels and is
+    capped in `CheckProofs.lean`.
+- **Elaborator limits**: Never add `set_option maxHeartbeats 0` or blanket `maxRecDepth`
+  overrides. Every proof should build under default limits; if a specific declaration
+  genuinely needs extra budget, scope a finite bound (`set_option maxHeartbeats <N> in`)
+  to that single declaration with a brief comment.
+- **Full coverage**: Every `.lean` module under `TinylambOpt/` must be imported by
+  `TinylambOpt.lean`, and every module under `flock/` must be imported by
+  `CheckProofs.lean`.
+- **Verification**: Run `bash scripts/verify_lean_goals.sh` from `lean/` (builds
+  `TinylambOpt`, `demo`, `CheckProofs`, `flock`; runs `lake exe demo`; runs
+  `CheckProofs.lean` axiom gate; checks 100% import coverage & static hygiene; runs
+  script unit tests).

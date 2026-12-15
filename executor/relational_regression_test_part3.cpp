@@ -16,7 +16,6 @@
 
 #include "common/test_util.hpp"
 #include "executor/detail/build_input_internal.hpp"
-#include "executor/detail/columnar_table.hpp"
 #include "executor/relational_regression_test.hpp"
 
 namespace tinylamb {
@@ -176,11 +175,19 @@ TEST_F(RelationalRegressionTest, DerivedSingleColumnEquiJoinUsesHashJoin) {
   // and execution fell back to cross product + filter (800K x derived rows
   // at SF1). LoadSource now alias-qualifies derived schemas, mirroring the
   // estimate path.
-  const std::string profile = ExplainAnalyze(
-      *rs_,
+  constexpr const char* kEquiJoinSql =
       "SELECT COUNT(*) FROM AggTable, (SELECT k FROM SmallKeys) s "
-      "WHERE AggTable.k = s.k;");
-  EXPECT_NE(profile.find("nested_loop_joins=0"), std::string::npos) << profile;
+      "WHERE AggTable.k = s.k;";
+  const std::string profile = ExplainAnalyze(*rs_, kEquiJoinSql);
+  const std::string legacy_profile =
+      ExplainAnalyze(*rs_, kEquiJoinSql, /*force_relational=*/true);
+
+  EXPECT_TRUE(profile.find("PartitionedHashJoin") != std::string::npos ||
+              profile.find("MergeJoin") != std::string::npos)
+      << profile;
+  EXPECT_NE(profile.find("legacy_source_ms=0"), std::string::npos) << profile;
+  EXPECT_NE(legacy_profile.find("nested_loop_joins=0"), std::string::npos)
+      << legacy_profile;
 
   // Results are unchanged by the join shape (20 matches per key 1..4).
   const std::vector<Row> rows = RelationalRun(
@@ -197,11 +204,19 @@ TEST_F(RelationalRegressionTest, DerivedSingleColumnBareEqualityUsesHashJoin) {
   // claimed every bare predicate column against the single-column derived
   // schema, marking the equality ambiguous and forcing the same cross
   // product fallback.
-  const std::string profile = ExplainAnalyze(
-      *rs_,
+  constexpr const char* kBareEqSql =
       "SELECT COUNT(*) FROM AggTable, (SELECT k AS kk FROM SmallKeys) s "
-      "WHERE v = kk;");
-  EXPECT_NE(profile.find("nested_loop_joins=0"), std::string::npos) << profile;
+      "WHERE v = kk;";
+  const std::string profile = ExplainAnalyze(*rs_, kBareEqSql);
+  const std::string legacy_profile =
+      ExplainAnalyze(*rs_, kBareEqSql, /*force_relational=*/true);
+
+  EXPECT_TRUE(profile.find("PartitionedHashJoin") != std::string::npos ||
+              profile.find("MergeJoin") != std::string::npos)
+      << profile;
+  EXPECT_NE(profile.find("legacy_source_ms=0"), std::string::npos) << profile;
+  EXPECT_NE(legacy_profile.find("nested_loop_joins=0"), std::string::npos)
+      << legacy_profile;
 
   // v is constantly 1 while derived kk ranges over {1,2,3,4}: every one
   // of the 200 AggTable rows matches exactly the kk = 1 row.
@@ -354,9 +369,6 @@ TEST_F(RelationalRegressionTest,
   const std::string valid =
       "SELECT SUM(CASE WHEN a.k < 3 THEN a.v / 2 ELSE a.v END) "
       "FROM AggTable a JOIN SmallKeys s ON a.k = s.k";
-  EXPECT_NE(ExplainAnalyze(*rs_, valid, /*force_relational=*/true)
-                .find("grouped_join_fusions=1"),
-            std::string::npos);
   // The small join has one probe team. Its CASE and floating arithmetic
   // reuse expression scratch after a failed evaluation on the same caller.
   for (int repetition = 0; repetition < 3; ++repetition) {
@@ -552,391 +564,6 @@ TEST_F(RelationalRegressionTest,
                        Row({Value(0), Value("same"), Value("r"), Value(30)}),
                        Row({Value(std::numeric_limits<int64_t>::max()),
                             Value("same"), Value("r"), Value(6)})}));
-}
-
-TEST_F(RelationalRegressionTest,
-       CompactJoinedCountsKeepWorkerMergesAndFallback) {
-  auto context = rs_->BeginContext();
-  relational_detail::Relation left, right;
-  left.schema = Schema("f", {Column(ColumnName("f", "k"), ValueType::kInt64),
-                             Column(ColumnName("f", "p"), ValueType::kInt64)});
-  right.schema =
-      Schema("d", {Column(ColumnName("d", "k"), ValueType::kInt64),
-                   Column(ColumnName("d", "label"), ValueType::kVarChar)});
-  right.rows = {Row({Value(0), Value("a")}), Row({Value(0), Value("a")}),
-                Row({Value(1), Value("b")}), Row({Value(2), Value()})};
-  left.rows.reserve(32768);
-  for (int64_t i = 0; i < 32768; ++i) {
-    // A prime period keeps the capacity estimator's distributed sample
-    // diverse while worker-local and cross-worker duplicate groups remain.
-    left.rows.emplace_back(
-        std::vector<Value>{Value(i % 3), Value(((i * 7919) % 8009) - 4000)});
-  }
-  const auto col = [](const char* owner, const char* name) {
-    return ColumnValueExp(ColumnName(owner, name));
-  };
-  const auto count = std::make_shared<AggregateExpression>(
-      AggregationType::kCount, ColumnValueExp("*"));
-  relational_detail::GroupedJoinFusionSpec fusion;
-  fusion.group_keys = {col("f", "p"), col("d", "k"), col("d", "label")};
-  fusion.select_items = fusion.group_keys;
-  fusion.select_items.push_back(count);
-  fusion.select_names = {"p", "k", "label", "n"};
-  fusion.aggregates = {count.get()};
-  fusion.count_star = {true};
-  fusion.eligible = true;
-  fusion.post_having_agg_slot = 0;
-  fusion.post_having_op = BinaryOperation::kGreaterThan;
-  fusion.post_having_constant_or_factor = 4;
-  const std::vector<Expression> predicates{BinaryExpressionExp(
-      col("f", "k"), BinaryOperation::kEquals, col("d", "k"))};
-  for (const bool nullable : {false, true}) {
-    if (nullable) {
-      left.rows.front().values_[1] = Value();
-      left.rows.back().values_[1] = Value(std::numeric_limits<int64_t>::max());
-    }
-    for (const size_t workers : {size_t{1}, size_t{2}, size_t{4}}) {
-      std::atomic<size_t> active{0};
-      ScopedQueryParallelismBudget budget(&active, workers);
-      std::vector<Row> reference;
-      for (const int mode : {0, 1, 2, 3}) {
-        const bool early = mode != 0;
-        fusion.post_having_active = mode == 1;
-        fusion.having =
-            mode >= 2
-                ? BinaryExpressionExp(
-                      count, BinaryOperation::kGreaterThan,
-                      ConstantValueExp(Value(
-                          mode == 2 ? int64_t{4}
-                                    : std::numeric_limits<int64_t>::max())))
-                : Expression{};
-        fusion.post_having_applied = false;
-        auto result = relational_detail::TryFusedGroupedJoin(
-            context, left, right, predicates, JoinType::kInner, nullptr, {},
-            &fusion);
-        ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-        auto output = result.MoveValue();
-        if (!output) {
-          FAIL() << "counted grouped join declined";
-        }
-        if (!early) {
-          for (const auto& row : output->rows) {
-            if (row[3].value.int_value > 4) {
-              reference.push_back(row);
-            }
-          }
-        } else {
-          EXPECT_TRUE(fusion.post_having_applied);
-          if (mode == 3) {
-            EXPECT_TRUE(output->rows.empty());
-          } else {
-            EXPECT_EQ(output->rows, reference);
-          }
-        }
-      }
-    }
-  }
-}
-
-TEST_F(RelationalRegressionTest, HighCardinalityCountLogKeepsLateDuplicates) {
-  auto context = rs_->BeginContext();
-  relational_detail::Relation left, right;
-  left.schema = Schema("f", {Column(ColumnName("f", "k"), ValueType::kInt64),
-                             Column(ColumnName("f", "p"), ValueType::kInt64)});
-  right.schema =
-      Schema("d", {Column(ColumnName("d", "k"), ValueType::kInt64),
-                   Column(ColumnName("d", "label"), ValueType::kVarChar)});
-  right.rows = {Row({Value(0), Value("a")}), Row({Value(1), Value("b")})};
-  constexpr int64_t kGroups = 32771;
-  left.rows.reserve(kGroups * 3);
-  // Each worker first sees almost entirely distinct groups. Later chunks
-  // revisit them, including NULL and an INT64 key outside the packed range.
-  for (int repeat = 0; repeat < 3; ++repeat) {
-    for (int64_t key = 0; key < kGroups; ++key) {
-      left.rows.emplace_back(std::vector<Value>{
-          Value(key % 2), key == 0 ? Value()
-                          : key == 1
-                              ? Value(std::numeric_limits<int64_t>::max())
-                              : Value(key)});
-    }
-  }
-  const auto col = [](const char* owner, const char* name) {
-    return ColumnValueExp(ColumnName(owner, name));
-  };
-  const auto count = std::make_shared<AggregateExpression>(
-      AggregationType::kCount, ColumnValueExp("*"));
-  relational_detail::GroupedJoinFusionSpec fusion;
-  fusion.group_keys = {col("f", "p"), col("d", "label")};
-  fusion.select_items = {col("f", "p"), col("d", "label"), count};
-  fusion.select_names = {"p", "label", "n"};
-  fusion.aggregates = {count.get()};
-  fusion.count_star = {true};
-  fusion.eligible = true;
-  fusion.having = BinaryExpressionExp(count, BinaryOperation::kGreaterThan,
-                                      ConstantValueExp(Value(2)));
-  const std::vector<Expression> predicates{BinaryExpressionExp(
-      col("f", "k"), BinaryOperation::kEquals, col("d", "k"))};
-  for (const bool duplicate_build : {false, true}) {
-    if (duplicate_build) {
-      right.rows.emplace_back(std::vector<Value>{Value(0), Value("a")});
-    }
-    for (const size_t workers : {size_t{1}, size_t{4}}) {
-      std::atomic<size_t> active{0};
-      ScopedQueryParallelismBudget budget(&active, workers);
-      auto result = relational_detail::TryFusedGroupedJoin(
-          context, left, right, predicates, JoinType::kInner, nullptr, {},
-          &fusion);
-      ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-      auto output = result.MoveValue();
-      ASSERT_TRUE(output.has_value());
-      ASSERT_EQ(output->rows.size(), kGroups);
-      std::set<int64_t> seen;
-      for (const auto& row : output->rows) {
-        const int64_t key =
-            row[0].IsNull() ? 0
-            : row[0].value.int_value == std::numeric_limits<int64_t>::max()
-                ? 1
-                : row[0].value.int_value;
-        EXPECT_TRUE(seen.insert(key).second);
-        EXPECT_GE(key, 0);
-        EXPECT_LT(key, kGroups);
-        EXPECT_EQ(row[1], Value(key % 2 == 0 ? "a" : "b"));
-        EXPECT_EQ(row[2], Value(duplicate_build && key % 2 == 0 ? 6 : 3));
-      }
-    }
-  }
-}
-
-TEST_F(RelationalRegressionTest, CountPrefilterKeepsExactBoundaryGroups) {
-  auto context = rs_->BeginContext();
-  relational_detail::Relation left, right;
-  left.schema = Schema("f", {Column(ColumnName("f", "k"), ValueType::kInt64),
-                             Column(ColumnName("f", "p"), ValueType::kInt64)});
-  right.schema =
-      Schema("d", {Column(ColumnName("d", "k"), ValueType::kInt64),
-                   Column(ColumnName("d", "label"), ValueType::kVarChar)});
-  right.rows = {Row({Value(0), Value("a")}), Row({Value(1), Value("b")})};
-  constexpr int64_t kGroups = 65536;
-  std::vector<int64_t> counts(kGroups);
-  left.rows.reserve(kGroups * 4);
-  const auto append = [&](int64_t key) {
-    left.rows.emplace_back(
-        std::vector<Value>{Value(key % 2), key == 0   ? Value()
-                                           : key == 1 ? Value(INT64_MAX)
-                                                      : Value(key)});
-    ++counts[static_cast<size_t>(key)];
-  };
-  // A weighted local partial precedes the append-log phase. Most other
-  // groups remain below the threshold, with late duplicates at its boundary.
-  for (int i = 0; i < 6; ++i) {
-    append(0);
-  }
-  for (int repeat = 0; repeat < 6; ++repeat) {
-    for (int64_t key = 0; key < kGroups; ++key) {
-      const int64_t frequency = key % 128 == 0   ? 6
-                                : key % 128 == 1 ? 5
-                                                 : (key % 4) + 1;
-      if (repeat < frequency) {
-        append(key);
-      }
-    }
-  }
-  const auto col = [](const char* owner, const char* name) {
-    return ColumnValueExp(ColumnName(owner, name));
-  };
-  const auto count = std::make_shared<AggregateExpression>(
-      AggregationType::kCount, ColumnValueExp("*"));
-  relational_detail::GroupedJoinFusionSpec fusion;
-  fusion.group_keys = {col("f", "p"), col("d", "label")};
-  fusion.select_items = {col("f", "p"), col("d", "label"), count};
-  fusion.select_names = {"p", "label", "n"};
-  fusion.aggregates = {count.get()};
-  fusion.count_star = {true};
-  fusion.eligible = true;
-  fusion.post_having_agg_slot = 0;
-  fusion.post_having_op = BinaryOperation::kGreaterThan;
-  const std::vector<Expression> predicates{BinaryExpressionExp(
-      col("f", "k"), BinaryOperation::kEquals, col("d", "k"))};
-  for (const bool duplicates : {false, true}) {
-    if (duplicates) {
-      right.rows.emplace_back(std::vector<Value>{Value(0), Value("a")});
-    }
-    for (const auto& threshold : {Value(4), Value(4.5), Value(254)}) {
-      const bool integer = threshold.type == ValueType::kInt64;
-      const double limit = integer
-                               ? static_cast<double>(threshold.value.int_value)
-                               : threshold.value.double_value;
-      fusion.having =
-          integer ? BinaryExpressionExp(count, BinaryOperation::kGreaterThan,
-                                        ConstantValueExp(threshold))
-                  : Expression{};
-      fusion.post_having_active = !integer;
-      fusion.post_having_constant_or_factor = limit;
-      for (const size_t workers : {size_t{1}, size_t{4}}) {
-        std::atomic<size_t> active{0};
-        ScopedQueryParallelismBudget budget(&active, workers);
-        auto result = relational_detail::TryFusedGroupedJoin(
-            context, left, right, predicates, JoinType::kInner, nullptr, {},
-            &fusion);
-        ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-        auto output = result.MoveValue();
-        ASSERT_TRUE(output.has_value());
-        size_t expected_groups = 0;
-        for (int64_t key = 0; key < kGroups; ++key) {
-          const int64_t expected = counts[static_cast<size_t>(key)] *
-                                   (duplicates && key % 2 == 0 ? 2 : 1);
-          expected_groups += static_cast<double>(expected) > limit ? 1U : 0U;
-        }
-        ASSERT_EQ(output->rows.size(), expected_groups);
-        std::set<int64_t> seen;
-        for (const auto& row : output->rows) {
-          const int64_t key = row[0].IsNull() ? 0
-                              : row[0].value.int_value == INT64_MAX
-                                  ? 1
-                                  : row[0].value.int_value;
-          ASSERT_GE(key, 0);
-          ASSERT_LT(key, kGroups);
-          EXPECT_TRUE(seen.insert(key).second);
-          const int64_t expected = counts[static_cast<size_t>(key)] *
-                                   (duplicates && key % 2 == 0 ? 2 : 1);
-          EXPECT_GT(static_cast<double>(expected), limit);
-          EXPECT_EQ(row[1], Value(key % 2 == 0 ? "a" : "b"));
-          EXPECT_EQ(row[2], Value(expected));
-        }
-      }
-    }
-  }
-}
-
-TEST_F(RelationalRegressionTest, PresenceGroupingDeduplicatesWholeBuildRows) {
-  auto context = rs_->BeginContext();
-  relational_detail::Relation left, right;
-  left.schema = Schema("f", {Column(ColumnName("f", "k"), ValueType::kInt64),
-                             Column(ColumnName("f", "v"), ValueType::kInt64)});
-  right.schema = Schema("d", {Column(ColumnName("d", "k"), ValueType::kInt64),
-                              Column(ColumnName("d", "v"), ValueType::kInt64)});
-  left.rows = {Row({Value(1), Value(10)}), Row({Value(2), Value(20)}),
-               Row({Value(3), Value()}), Row({Value(4), Value(1)})};
-  for (size_t i = 0; i < 1024; ++i) {
-    for (const auto& row :
-         {Row({Value(1), Value(10)}), Row({Value(1), Value(11)}),
-          Row({Value(2), Value(20)}), Row({Value(3), Value(30)}),
-          Row({Value(4), Value()})}) {
-      right.rows.push_back(row);
-    }
-  }
-  const auto col = [](const char* alias, const char* name) {
-    return ColumnValueExp(ColumnName(alias, name));
-  };
-  relational_detail::GroupedJoinFusionSpec fusion;
-  fusion.group_keys = {col("f", "k"), col("d", "v")};
-  fusion.select_items = fusion.group_keys;
-  fusion.select_names = {"k", "v"};
-  fusion.eligible = true;
-  const std::vector<Expression> predicates{
-      BinaryExpressionExp(col("f", "k"), BinaryOperation::kEquals,
-                          col("d", "k")),
-      BinaryExpressionExp(col("f", "v"), BinaryOperation::kNotEquals,
-                          col("d", "v"))};
-  for (const auto join : {JoinType::kInner, JoinType::kLeft}) {
-    auto output = relational_detail::TryFusedGroupedJoin(
-        context, left, right, predicates, join, nullptr, {}, &fusion);
-    ASSERT_TRUE(output.HasValue()) << output.GetStatus();
-    auto relation = output.MoveValue();
-    if (!relation) {
-      FAIL() << "presence-only grouped join declined";
-    }
-    EXPECT_EQ(relation->rows.size(), join == JoinType::kInner ? 1U : 4U);
-    EXPECT_EQ(std::ranges::count(relation->rows, Row({Value(1), Value(11)})),
-              1);
-    EXPECT_LT(relation->join_comparisons, 100U);
-    if (join == JoinType::kLeft) {
-      for (const int key : {2, 3, 4}) {
-        EXPECT_EQ(
-            std::ranges::count(relation->rows, Row({Value(key), Value()})), 1);
-      }
-    }
-  }
-  const auto count = std::make_shared<AggregateExpression>(
-      AggregationType::kCount, ColumnValueExp("*"));
-  fusion.aggregates = {count.get()};
-  fusion.count_star = {true};
-  fusion.select_items.emplace_back(count);
-  fusion.select_names.emplace_back("n");
-  auto counted = relational_detail::TryFusedGroupedJoin(
-      context, left, right, predicates, JoinType::kInner, nullptr, {}, &fusion);
-  ASSERT_TRUE(counted.HasValue()) << counted.GetStatus();
-  auto counted_rows = counted.MoveValue();
-  if (!counted_rows) {
-    FAIL() << "counted grouped join declined";
-  }
-  EXPECT_EQ(counted_rows->rows,
-            std::vector<Row>({Row({Value(1), Value(11), Value(1024)})}));
-}
-
-TEST_F(RelationalRegressionTest, FusedBuildCaseCacheKeepsNullAndCollation) {
-  auto context = rs_->BeginContext();
-  relational_detail::Relation left, right;
-  left.schema = Schema("f", {Column(ColumnName("f", "k"), ValueType::kInt64),
-                             Column(ColumnName("f", "v"), ValueType::kDouble)});
-  right.schema =
-      Schema("d", {Column(ColumnName("d", "k"), ValueType::kInt64),
-                   Column(ColumnName("d", "tag"), ValueType::kVarChar)});
-  right.rows = {Row({Value(1), Value("yes")}), Row({Value(2), Value("no")}),
-                Row({Value(3), Value()}),
-                Row({Value(4), Value("YES").WithCollation(2)})};
-  const auto col = [](const char* alias, const char* name) {
-    return ColumnValueExp(ColumnName(alias, name));
-  };
-  const auto child = CaseExpressionExp(
-      {{BinaryExpressionExp(col("d", "tag"), BinaryOperation::kEquals,
-                            ConstantValueExp(Value("yes"))),
-        col("f", "v")}},
-      ConstantValueExp(Value()));
-  const auto sum =
-      std::make_shared<AggregateExpression>(AggregationType::kSum, child);
-  const auto avg =
-      std::make_shared<AggregateExpression>(AggregationType::kAvg, child);
-  const auto count =
-      std::make_shared<AggregateExpression>(AggregationType::kCount, child);
-  relational_detail::GroupedJoinFusionSpec fusion;
-  fusion.aggregates = {sum.get(), avg.get(), count.get()};
-  fusion.count_star = {false, false, false};
-  fusion.select_names = {"k", "sum", "avg", "count"};
-  fusion.eligible = true;
-  const std::vector<Expression> predicates{BinaryExpressionExp(
-      col("f", "k"), BinaryOperation::kEquals, col("d", "k"))};
-  for (const int64_t repeats : {1, 1024}) {
-    left.rows.clear();
-    for (int64_t i = 0; i < repeats; ++i) {
-      for (int key = 1; key <= 5; ++key) {
-        left.rows.emplace_back(std::vector<Value>{Value(key), Value(2.5)});
-        left.rows.emplace_back(std::vector<Value>{Value(key), Value()});
-      }
-    }
-    for (const auto* alias : {"f", "d"}) {
-      fusion.group_keys = {col(alias, "k")};
-      fusion.select_items = {fusion.group_keys[0], sum, avg, count};
-      auto result = relational_detail::TryFusedGroupedJoin(
-          context, left, right, predicates, JoinType::kLeft, nullptr, {},
-          &fusion);
-      ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-      auto output = result.MoveValue();
-      if (!output) {
-        FAIL() << "conditional grouped join declined";
-      }
-      ASSERT_EQ(output->rows.size(), 5U);
-      for (int key = 1; key <= 5; ++key) {
-        const bool accepted = key == 1 || key == 4;
-        const Row expected(
-            {key == 5 && std::string_view(alias) == "d" ? Value() : Value(key),
-             accepted ? Value(2.5 * static_cast<double>(repeats)) : Value(),
-             accepted ? Value(2.5) : Value(),
-             Value(accepted ? repeats : int64_t{0})});
-        EXPECT_EQ(std::ranges::count(output->rows, expected), 1);
-      }
-    }
-  }
 }
 
 TEST_F(RelationalRegressionTest, BorrowedJoinKeysKeepBytesBiasAndDuplicates) {
@@ -1328,10 +955,6 @@ TEST_F(RelationalRegressionTest, ExactIntegerRollupReusesWeightedFineGroups) {
           ASSERT_LT(index, expected.size()) << row;
           matched[index] = true;
         }
-        if (!wide && minimum == 0) {
-          EXPECT_NE(ExplainAnalyze(*rs_, query).find("grouped_join_fusions=1"),
-                    std::string::npos);
-        }
       }
     }
   }
@@ -1668,56 +1291,6 @@ TEST_F(RelationalRegressionTest,
   const auto rev = RelationalRun(*rs_, q_rev);
   ASSERT_FALSE(fwd.empty());
   EXPECT_EQ(fwd, rev);
-}
-
-TEST_F(RelationalRegressionTest, ExactPartialTotalsCheckActualValues) {
-  auto context = rs_->BeginContext();
-  relational_detail::Relation left, right;
-  left.schema = Schema("f", {Column(ColumnName("f", "k"), ValueType::kInt64),
-                             Column(ColumnName("f", "v"), ValueType::kInt64)});
-  right.schema = Schema("d", {Column(ColumnName("d", "k"), ValueType::kInt64)});
-  right.rows.emplace_back(std::vector<Value>{Value(1)});
-  right.rows.emplace_back(std::vector<Value>{Value(1)});
-  const auto key = ColumnValueExp(ColumnName("f", "k"));
-  const auto value = ColumnValueExp(ColumnName("f", "v"));
-  const auto sum =
-      std::make_shared<AggregateExpression>(AggregationType::kSum, value);
-  const auto count =
-      std::make_shared<AggregateExpression>(AggregationType::kCount, value);
-  relational_detail::GroupedJoinFusionSpec fusion;
-  fusion.group_keys = {key};
-  fusion.aggregates = {sum.get(), count.get()};
-  fusion.count_star = {false, false};
-  fusion.select_items = {key, sum, count};
-  fusion.select_names = {"k", "s", "n"};
-  fusion.eligible = true;
-  fusion.require_exact_integer_totals = true;
-  const std::vector<Expression> predicates{BinaryExpressionExp(
-      key, BinaryOperation::kEquals, ColumnValueExp(ColumnName("d", "k")))};
-  for (const Value& input :
-       {Value(int64_t{1} << 52), Value((int64_t{1} << 52) + 1),
-        Value(-(int64_t{1} << 52)), Value(std::numeric_limits<int64_t>::min()),
-        Value(1.0), Value(int64_t{1}).WithUnsigned(), Value()}) {
-    left.rows = {Row({Value(1), input})};
-    ASSIGN_OR_ASSERT_FAIL(std::optional<relational_detail::Relation>, output,
-                          relational_detail::TryFusedGroupedJoin(
-                              context, left, right, predicates,
-                              JoinType::kInner, nullptr, {}, &fusion));
-    const bool exact =
-        input.IsNull() ||
-        (input.type == ValueType::kInt64 && !input.IsUnsigned() &&
-         (input.value.int_value == (int64_t{1} << 52) ||
-          input.value.int_value == -(int64_t{1} << 52)));
-    ASSERT_EQ(output.has_value(), exact) << input;
-    if (output) {
-      ASSERT_EQ(output->rows.size(), 1U);
-      EXPECT_EQ(output->rows[0][1],
-                input.IsNull() ? Value() : Value(input.value.int_value * 2));
-      EXPECT_EQ(output->rows[0][2], Value(input.IsNull() ? 0 : 2));
-    }
-    EXPECT_EQ(left.rows[0][1], input);
-  }
-  EXPECT_EQ(tinylamb::Status::kSuccess, context.Abort());
 }
 
 }  // namespace

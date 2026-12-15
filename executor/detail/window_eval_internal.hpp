@@ -1,100 +1,146 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #pragma once
 
+#include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
-#include <optional>
 #include <span>
-#include <string>
 #include <vector>
 
+#include "common/hash.hpp"
+#include "common/platform/extended_float.hpp"
+#include "common/platform/int128_conversion.hpp"
 #include "common/status_or.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/subquery_runtime.hpp"
+#include "executor/detail/window_eval.hpp"
 #include "expression/window_function_expression.hpp"
+#include "type/collation.hpp"
 #include "type/column.hpp"
+#include "type/numeric.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
 
 namespace tinylamb::relational_detail {
 
+struct alignas(64) PaddedAtomicBool {
+  std::atomic<bool> value{false};
+};
+
+struct NeumaierSum {
+  double sum{0.0}, comp{0.0};
+  void Add(double v) noexcept {
+    const double next = sum + v;
+    if (!std::isfinite(next)) {
+      comp = 0.0;
+    } else if (std::fabs(sum) >= std::fabs(v)) {
+      comp += (sum - next) + v;
+    } else {
+      comp += (v - next) + sum;
+    }
+    sum = next;
+  }
+  [[nodiscard]] double Result() const noexcept {
+    return std::isfinite(sum) ? (sum + comp) : sum;
+  }
+};
+
+[[nodiscard]] inline double FinalizeWindowInt128Avg(platform::Int128 total,
+                                                    int64_t count) noexcept {
+  using EF = platform::ExtendedFloat;
+  return static_cast<double>(static_cast<EF>(total / count) +
+                             static_cast<EF>(total % count) /
+                                 static_cast<EF>(count));
+}
+
+[[nodiscard]] inline StatusOr<Numeric128> WindowInt128ToNumeric(
+    platform::Int128 total) {
+  if (total >= std::numeric_limits<int64_t>::min() &&
+      total <= std::numeric_limits<int64_t>::max()) {
+    return Numeric128::FromInt64(static_cast<int64_t>(total), 0);
+  }
+  return Numeric128::FromRaw(static_cast<int64_t>(total >> 64),
+                             static_cast<uint64_t>(total), 0)
+      .Rescale(Numeric128::kMaxPrecision, 0);
+}
+
+[[nodiscard]] inline uint64_t HashWindowValue(  // NOLINT(misc-no-recursion)
+    const Value& value, size_t depth = 0) {
+  if (depth < 64 && !value.IsNull()) {
+    if (value.type == ValueType::kVarChar && !value.IsInterval() &&
+        !value.IsJson()) {
+      return HashFoldedForCollation(value.value.varchar_value);
+    }
+    if (value.type == ValueType::kStruct) {
+      uint64_t h = 0x517cc1b727220a95ULL ^ value.StructFields().size();
+      for (const auto& [name, field] : value.StructFields()) {
+        (void)name;
+        h = HashCombine64(h, HashWindowValue(field, depth + 1));
+      }
+      return h;
+    }
+    if (value.type == ValueType::kArray) {
+      uint64_t h = value.ArrayElements().size();
+      for (const Value& elem : value.ArrayElements()) {
+        h = HashCombine64(h, HashWindowValue(elem, depth + 1));
+      }
+      return h;
+    }
+  }
+  return static_cast<uint64_t>(std::hash<Value>()(value));
+}
+
 struct PhaseTimer {
   double* slot{nullptr};
   std::chrono::steady_clock::time_point begin{std::chrono::steady_clock::now()};
   explicit PhaseTimer(double* slot_in) : slot(slot_in) {}
   ~PhaseTimer() {
-    if (slot == nullptr) {
-      return;
+    if (slot != nullptr) {
+      *slot += std::chrono::duration<double, std::milli>(
+                   std::chrono::steady_clock::now() - begin)
+                   .count();
     }
-    *slot += std::chrono::duration<double, std::milli>(
-                 std::chrono::steady_clock::now() - begin)
-                 .count();
   }
   PhaseTimer(const PhaseTimer&) = delete;
   PhaseTimer& operator=(const PhaseTimer&) = delete;
-  PhaseTimer(PhaseTimer&&) = delete;
-  PhaseTimer& operator=(PhaseTimer&&) = delete;
 };
 
 struct WindowOrderValues {
   WindowOrderValues() = default;
   WindowOrderValues(size_t rows, size_t columns)
       : row_count(rows), width(columns), values(rows * columns) {}
-  WindowOrderValues(std::vector<Row>& rows, std::span<const size_t> permutation,
-                    size_t column)
-      : row_count(permutation.size()),
+  WindowOrderValues(std::vector<Row>& rows, std::span<const size_t> perm,
+                    size_t col)
+      : row_count(perm.size()),
         width(1),
         source(&rows),
-        ordered(permutation),
-        source_column(column) {}
-  WindowOrderValues(const WindowOrderValues&) = delete;
-  WindowOrderValues& operator=(const WindowOrderValues&) = delete;
-  WindowOrderValues(WindowOrderValues&&) noexcept = default;
-  WindowOrderValues& operator=(WindowOrderValues&&) noexcept = default;
-  ~WindowOrderValues() = default;
+        ordered(perm),
+        source_column(col) {}
 
   [[nodiscard]] bool empty() const { return row_count == 0; }
   std::span<Value> operator[](size_t row) {
     if (source != nullptr) {
-      if (row >= row_count || row >= ordered.size()) {
-        return {};
-      }
-      const size_t src_row = ordered[row];
-      if (src_row >= source->size() ||
-          source_column >= (*source)[src_row].values_.size()) {
-        return {};
-      }
-      return {&(*source)[src_row].values_[source_column], 1};
+      return {&(*source)[ordered[row]].values_[source_column], 1};
     }
-    if (width == 0 || row >= row_count || row >= values.size() / width) {
-      return {};
-    }
-    return {values.data() + (row * width), width};
+    return width == 0 ? std::span<Value>{}
+                      : std::span<Value>(values.data() + (row * width), width);
   }
   std::span<const Value> operator[](size_t row) const {
     if (source != nullptr) {
-      if (row >= row_count || row >= ordered.size()) {
-        return {};
-      }
-      const size_t src_row = ordered[row];
-      if (src_row >= source->size() ||
-          source_column >= (*source)[src_row].values_.size()) {
-        return {};
-      }
-      return {&(*source)[src_row].values_[source_column], 1};
+      return {&(*source)[ordered[row]].values_[source_column], 1};
     }
-    if (width == 0 || row >= row_count || row >= values.size() / width) {
-      return {};
-    }
-    return {values.data() + (row * width), width};
+    return width == 0
+               ? std::span<const Value>{}
+               : std::span<const Value>(values.data() + (row * width), width);
   }
-  size_t row_count{0};
-  size_t width{0};
+  size_t row_count{0}, width{0};
   std::vector<Value> values;
   std::vector<Row>* source{nullptr};
   std::span<const size_t> ordered;
@@ -102,16 +148,9 @@ struct WindowOrderValues {
 };
 
 struct WindowPartitionLayout {
-  std::vector<size_t> ordered;
-  size_t flat_begin{0};
-  size_t flat_end{0};
-  size_t first_row{0};
+  std::vector<size_t> ordered, peer_end;
+  size_t flat_begin{0}, flat_end{0}, first_row{0};
   WindowOrderValues order_values;
-  std::vector<size_t> peer_end;
-  // End position of each peer group, one entry per group (ascending). Built
-  // once alongside peer_end so GROUPS frames locate a group by binary search
-  // instead of rebuilding the table for every row.
-  std::vector<size_t> group_ends;
 };
 
 struct WindowOrderLayout {
@@ -119,21 +158,17 @@ struct WindowOrderLayout {
   std::vector<WindowPartitionLayout> partitions;
 
   [[nodiscard]] std::span<const size_t> Ordered(
-      const WindowPartitionLayout& partition) const {
-    if (!flat_ordered.empty()) {
-      return {flat_ordered.data() + partition.flat_begin,
-              partition.flat_end - partition.flat_begin};
-    }
-    return {partition.ordered};
+      const WindowPartitionLayout& p) const {
+    return flat_ordered.empty()
+               ? std::span<const size_t>(p.ordered)
+               : std::span<const size_t>(flat_ordered.data() + p.flat_begin,
+                                         p.flat_end - p.flat_begin);
   }
-
-  [[nodiscard]] std::span<size_t> MutableOrdered(
-      WindowPartitionLayout& partition) {
-    if (!flat_ordered.empty()) {
-      return {flat_ordered.data() + partition.flat_begin,
-              partition.flat_end - partition.flat_begin};
-    }
-    return {partition.ordered};
+  [[nodiscard]] std::span<size_t> MutableOrdered(WindowPartitionLayout& p) {
+    return flat_ordered.empty()
+               ? std::span<size_t>(p.ordered)
+               : std::span<size_t>(flat_ordered.data() + p.flat_begin,
+                                   p.flat_end - p.flat_begin);
   }
 };
 
@@ -169,35 +204,27 @@ struct WindowRuntime {
 };
 
 struct WindowColTypeSummary {
-  bool seen_non_null{false};
-  bool mixed{false};
-  // kArray cells or IsCaseInsensitive tags break the uniform_cell_types
-  // contract ("never kArray, never IsCaseInsensitive()") even when every
-  // cell shares one ValueType — mirror ColumnTypeTracker::saw_unsafe.
-  bool saw_unsafe{false};
-  bool is_unsigned{false};
-  bool is_interval{false};
-  ValueType first_type{ValueType::kNull};
-  ValueType type{ValueType::kNull};
+  bool seen_non_null{false}, mixed{false}, saw_unsafe{false},
+      is_unsigned{false}, is_interval{false};
+  ValueType first_type{ValueType::kNull}, type{ValueType::kNull};
+
+  static bool IsComplexType(ValueType vt) {
+    return vt == ValueType::kArray || vt == ValueType::kStruct ||
+           vt == ValueType::kNumeric || vt == ValueType::kBytes;
+  }
 
   void Observe(const Value& v) {
-    if (v.type == ValueType::kArray || v.type == ValueType::kStruct ||
-        v.type == ValueType::kNumeric || v.IsCaseInsensitive()) {
+    if (IsComplexType(v.type) || v.IsCaseInsensitive()) {
       saw_unsafe = true;
     }
-    if (v.IsNull()) {
-      return;
-    }
-    const ValueType vt = ValueTypeOf(v);
+    const ValueType vt = v.IsNull() ? ValueType::kNull : ValueTypeOf(v);
     if (vt == ValueType::kNull) {
       return;
     }
-    const bool u = v.IsUnsigned();
-    const bool iv = v.IsInterval();
+    const bool u = v.IsUnsigned(), iv = v.IsInterval();
     if (!seen_non_null) {
       seen_non_null = true;
-      first_type = vt;
-      type = vt;
+      first_type = type = vt;
       is_unsigned = u;
       is_interval = iv;
     } else if (type != vt || is_unsigned != u || is_interval != iv) {
@@ -205,20 +232,20 @@ struct WindowColTypeSummary {
     }
   }
 
-  void MergeFrom(const WindowColTypeSummary& other) {
-    const bool unsafe = saw_unsafe || other.saw_unsafe;
-    if (!other.seen_non_null) {
+  void MergeFrom(const WindowColTypeSummary& o) {
+    const bool unsafe = saw_unsafe || o.saw_unsafe;
+    if (!o.seen_non_null) {
       saw_unsafe = unsafe;
       return;
     }
     if (!seen_non_null) {
-      *this = other;
+      *this = o;
       saw_unsafe = unsafe;
       return;
     }
     saw_unsafe = unsafe;
-    if (other.mixed || type != other.type || is_unsigned != other.is_unsigned ||
-        is_interval != other.is_interval) {
+    if (o.mixed || type != o.type || is_unsigned != o.is_unsigned ||
+        is_interval != o.is_interval) {
       mixed = true;
     }
   }
@@ -231,61 +258,14 @@ struct WindowColTypeSummary {
       *col = Column(col->Name(), type);
       col->SetInterval(is_interval);
       col->SetUnsigned(is_unsigned);
-      if (saw_unsafe || type == ValueType::kArray ||
-          type == ValueType::kStruct || type == ValueType::kNumeric) {
+      if (saw_unsafe || IsComplexType(type)) {
         *all_uniform = false;
       }
     } else if (saw_unsafe || col->Type() == ValueType::kNull ||
-               col->Type() == ValueType::kArray ||
-               col->Type() == ValueType::kStruct ||
-               col->Type() == ValueType::kNumeric) {
+               IsComplexType(col->Type())) {
       *all_uniform = false;
     }
   }
 };
-
-enum class PrefixFrameMode { kWholePartition, kRows, kPeer };
-enum class PrefixOp { kCount, kSum, kAvg, kMin, kMax };
-
-PrefixFrameMode ClassifyPrefixFrame(const WindowFunctionCallExpression& window);
-PrefixOp ClassifyPrefixOp(const std::string& fn);
-
-bool IsPrefixWindowEligible(const WindowFunctionCallExpression& window,
-                            const Schema& schema,
-                            std::optional<size_t>* slot_out);
-
-std::string WindowLayoutKey(const WindowFunctionCallExpression& window);
-
-bool WindowLayoutNeedsOrderValues(const WindowFunctionCallExpression& window,
-                                  bool* need_peer_end);
-
-StatusOr<WindowOrderLayout> BuildWindowOrderLayout(
-    const WindowFunctionCallExpression& window, std::vector<Row>& rows,
-    const WindowRuntime& runtime,
-    std::optional<size_t> rank_bound = std::nullopt,
-    bool need_order_values = true, bool need_peer_end = true);
-
-StatusOr<bool> TryComputeColumnPrefixWithSummary(
-    const WindowFunctionCallExpression& window, const std::vector<Row>& rows,
-    size_t slot, std::span<const size_t> ordered,
-    const std::vector<size_t>& peer_end, const Schema& schema,
-    bool uniform_cell_types, std::vector<Value>& computed,
-    WindowColTypeSummary& summary);
-
-Status ComputeOneWindowImpl(TransactionContext& context,
-                            const WindowFunctionCallExpression& window,
-                            std::vector<Row>& rows, const Schema& schema,
-                            const Scope* outer, const CteMap& ctes,
-                            std::vector<Value>* out,
-                            const WindowOrderLayout* cached_layout = nullptr,
-                            bool uniform_cell_types = false);
-
-StatusOr<Relation> ExtendColumnarRelationWithWindowsImpl(
-    TransactionContext& context, Relation&& input,
-    std::span<const WindowFunctionCallExpression* const> win_nodes,
-    std::span<const std::string> win_names, const Scope* outer,
-    const CteMap& ctes,
-    std::optional<std::span<const size_t>> keep_base_slots = std::nullopt,
-    bool record_window_timer = false);
 
 }  // namespace tinylamb::relational_detail

@@ -16,6 +16,9 @@ class IncrementalSortPlan final : public PlanBase {
   IncrementalSortPlan(Plan child, std::vector<SortKey> prefix_keys,
                       std::vector<SortKey> suffix_keys);
 
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kIncrementalSort;
+  }
   Executor EmitExecutor(TransactionContext& ctx) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override {
     return child_->ContainsParameterSlots();

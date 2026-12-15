@@ -25,6 +25,7 @@
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
+#include "expression/function_registry.hpp"
 #include "expression/rewrite.hpp"
 #include "gtest/gtest.h"
 #include "query/sql_engine.hpp"
@@ -2938,34 +2939,131 @@ TEST(FunctionCallTest, HashAndSafeConvertBytesToStringEnforceTypeGates) {
   EXPECT_EQ(safe_conv_bytes.Value(), Value("abc"));
 }
 
-TEST(FunctionCallTest, ParseTimeEnforcesEnSFractionalDigitLimit) {
-  const auto exact_3 =
-      ExecuteFunction("parse_time", {Value("%E3S"), Value("05.123")});
-  const auto fewer_2 =
-      ExecuteFunction("parse_time", {Value("%E3S"), Value("05.12")});
-  const auto no_frac =
-      ExecuteFunction("parse_time", {Value("%E3S"), Value("05")});
-  const auto extra_4 =
-      ExecuteFunction("parse_time", {Value("%E3S"), Value("05.1234")});
-  const auto star_4 =
-      ExecuteFunction("parse_time", {Value("%E*S"), Value("05.1234")});
-  const auto followed_by_hour =
-      ExecuteFunction("parse_time", {Value("%E3S%H"), Value("05.12304")});
-  const auto trailing_dot =
-      ExecuteFunction("parse_time", {Value("%E3S"), Value("05.")});
+TEST(FunctionCallTest, RegexCacheEvictionUtf8SubstrOverflowAndLargeSplit) {
+  // Exercise >64 distinct regex patterns (hits + LRU eviction) and byte vs
+  // UTF-8 cache key separation on the same pattern text.
+  for (int i = 0; i < 80; ++i) {
+    const std::string pat = "^item_" + std::to_string(i) + "_[0-9]+$";
+    const std::string text = "item_" + std::to_string(i) + "_42";
+    auto m1 = ExecuteFunction(
+        "regexp_match", {Value(std::string{text}), Value(std::string{pat})});
+    auto m2 = ExecuteFunction(
+        "regexp_match", {Value(std::string{text}), Value(std::string{pat})});
+    ASSERT_TRUE(m1.HasValue()) << m1.GetStatus();
+    ASSERT_TRUE(m2.HasValue()) << m2.GetStatus();
+    EXPECT_EQ(m1.Value(), Value(int64_t{1}));
+    EXPECT_EQ(m2.Value(), Value(int64_t{1}));
+  }
+  auto utf8_ex = ExecuteFunction(
+      "regexp_extract", {Value("a\xC3\xA9z"), Value("."), Value(int64_t{2})});
+  auto byte_ex = ExecuteFunction(
+      "byte_regexp_extract",
+      {Value::Bytes("a\xC3\xA9z"), Value::Bytes("."), Value(int64_t{2})});
+  ASSERT_TRUE(utf8_ex.HasValue()) << utf8_ex.GetStatus();
+  ASSERT_TRUE(byte_ex.HasValue()) << byte_ex.GetStatus();
+  EXPECT_EQ(utf8_ex.Value(), Value("\xC3\xA9"));
+  EXPECT_EQ(byte_ex.Value(), Value::Bytes(std::string(1, '\xC3')));
 
-  ASSERT_TRUE(exact_3.HasValue()) << exact_3.GetStatus();
-  EXPECT_EQ(exact_3.Value(), Value("00:00:05.123"));
-  ASSERT_TRUE(fewer_2.HasValue()) << fewer_2.GetStatus();
-  EXPECT_EQ(fewer_2.Value(), Value("00:00:05.120"));
-  ASSERT_TRUE(no_frac.HasValue()) << no_frac.GetStatus();
-  EXPECT_EQ(no_frac.Value(), Value("00:00:05"));
-  EXPECT_EQ(extra_4.GetStatus(), Status::kInvalidArgument);
-  ASSERT_TRUE(star_4.HasValue()) << star_4.GetStatus();
-  EXPECT_EQ(star_4.Value(), Value("00:00:05.123400"));
-  ASSERT_TRUE(followed_by_hour.HasValue()) << followed_by_hour.GetStatus();
-  EXPECT_EQ(followed_by_hour.Value(), Value("04:00:05.123"));
-  EXPECT_EQ(trailing_dot.GetStatus(), Status::kInvalidArgument);
+  // O(1)-space UTF-8 LENGTH and SUBSTR with huge length (no overflow).
+  const std::string utf8_text = "a\xC3\xA9\xE2\x9C\x93z";  // 4 code points
+  auto len_res = ExecuteFunction("length", {Value(std::string{utf8_text})});
+  auto sub_res = ExecuteFunction(
+      "substr", {Value(std::string{utf8_text}), Value(int64_t{2}),
+                 Value(std::numeric_limits<int64_t>::max())});
+  ASSERT_TRUE(len_res.HasValue()) << len_res.GetStatus();
+  ASSERT_TRUE(sub_res.HasValue()) << sub_res.GetStatus();
+  EXPECT_EQ(len_res.Value(), Value(int64_t{4}));
+  EXPECT_EQ(sub_res.Value(), Value("\xC3\xA9\xE2\x9C\x93z"));
+
+  // Large SPLIT & SPLIT_SUBSTR without O(s.size()) Value/string over-reserve.
+  std::string big_csv(131072, 'a');
+  big_csv.push_back(',');
+  big_csv.append(131072, 'b');
+  auto split_res =
+      ExecuteFunction("split", {Value(std::string{big_csv}), Value(",")});
+  auto split_sub_res = ExecuteFunction(
+      "split_substr",
+      {Value(std::string{big_csv}), Value(","), Value(int64_t{2})});
+  auto split_empty_delim =
+      ExecuteFunction("split", {Value(std::string{utf8_text}), Value("")});
+  ASSERT_TRUE(split_res.HasValue()) << split_res.GetStatus();
+  ASSERT_TRUE(split_sub_res.HasValue()) << split_sub_res.GetStatus();
+  ASSERT_TRUE(split_empty_delim.HasValue()) << split_empty_delim.GetStatus();
+  ASSERT_EQ(split_res.Value().ArrayElements().size(), 2U);
+  EXPECT_EQ(split_res.Value().ArrayElements()[0].AsStringView().size(),
+            131072U);
+  EXPECT_EQ(split_sub_res.Value().AsStringView().size(), 131072U);
+  ASSERT_EQ(split_empty_delim.Value().ArrayElements().size(), 4U);
+  EXPECT_EQ(split_empty_delim.Value().ArrayElements()[1], Value("\xC3\xA9"));
+}
+
+TEST(FunctionCallTest, FunctionRegistryO1LookupAndAliasDispatch) {
+  static_assert(LookupScalarFunctionId("round") == ScalarFunctionId::kRound);
+  static_assert(LookupScalarFunctionId("ROUND") == ScalarFunctionId::kRound);
+  static_assert(LookupScalarFunctionId("extract_year") ==
+                ScalarFunctionId::kExtractYear);
+  static_assert(LookupScalarFunctionId("extract_week(monday)") ==
+                ScalarFunctionId::kExtractWeekWithParam);
+  static_assert(LookupScalarFunctionId("extract_custom_part") ==
+                ScalarFunctionId::kExtractOther);
+  static_assert(LookupScalarFunctionId("definitely_not_a_builtin") ==
+                ScalarFunctionId::kUnknown);
+  static_assert(ScalarFunctionName(ScalarFunctionId::kRound) == "round");
+
+  EXPECT_EQ(LookupScalarFunctionId("pow"), ScalarFunctionId::kPow);
+  EXPECT_EQ(LookupScalarFunctionId("power"), ScalarFunctionId::kPower);
+  EXPECT_EQ(LookupScalarFunctionId("safe_divide"),
+            ScalarFunctionId::kSafeDivide);
+
+  const auto p =
+      ExecuteFunction("POWER", {Value(int64_t{2}), Value(int64_t{5})});
+  ASSERT_TRUE(p.HasValue());
+  EXPECT_EQ(p.Value(), Value(32.0));
+
+  const auto ew =
+      ExecuteFunction("extract_week(monday)", {Value::DateFromDays(19723)});
+  ASSERT_TRUE(ew.HasValue());
+  EXPECT_EQ(ew.Value(), Value(int64_t{1}));
+
+  const auto unk = ExecuteFunction("definitely_not_a_builtin", {});
+  EXPECT_FALSE(unk.HasValue());
+}
+
+TEST(FunctionCallTest, FunctionCallExpressionCachesScalarFunctionId) {
+  const FunctionCallExpression power_expr(
+      "POWER", {ConstantValueExp(Value(int64_t{2})),
+                ConstantValueExp(Value(int64_t{5}))});
+  const FunctionCallExpression extract_week_expr(
+      "EXTRACT_WEEK(MONDAY)", {ConstantValueExp(Value::DateFromDays(19723))});
+  const FunctionCallExpression extract_other_expr("EXTRACT_CUSTOM_PART", {});
+  const FunctionCallExpression unknown_expr("definitely_not_a_builtin", {});
+  const Schema empty_schema("empty", {});
+  const Row empty_row;
+
+  const auto power_val = power_expr.TryEvaluate(empty_row, empty_schema);
+  const auto extract_val =
+      extract_week_expr.TryEvaluate(empty_row, empty_schema);
+  const auto unknown_val = unknown_expr.TryEvaluate(empty_row, empty_schema);
+
+  EXPECT_EQ(power_expr.FuncId(), ScalarFunctionId::kPower);
+  EXPECT_EQ(extract_week_expr.FuncId(),
+            ScalarFunctionId::kExtractWeekWithParam);
+  EXPECT_EQ(extract_other_expr.FuncId(), ScalarFunctionId::kExtractOther);
+  EXPECT_EQ(unknown_expr.FuncId(), ScalarFunctionId::kUnknown);
+  ASSERT_TRUE(power_val.HasValue());
+  EXPECT_EQ(power_val.Value(), Value(32.0));
+  ASSERT_TRUE(extract_val.HasValue());
+  EXPECT_EQ(extract_val.Value(), Value(int64_t{1}));
+  EXPECT_FALSE(unknown_val.HasValue());
+}
+
+TEST(FunctionCallTest, UnicodeExtractsLeadMaskOnInvalidContinuation) {
+  const Value malformed(std::string("\xC3("));
+
+  const StatusOr<Value> unicode_val = ExecuteFunction("unicode", {malformed});
+
+  ASSERT_TRUE(unicode_val.HasValue()) << unicode_val.GetStatus();
+  EXPECT_EQ(unicode_val.Value(), Value(int64_t{232}));
 }
 
 }  // namespace

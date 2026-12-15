@@ -2,7 +2,7 @@
 """Independent Python oracle for tinylamb's scalar-expression fuzzer.
 
 Reads Lisp-style S-expressions (one per line, from files or stdin) as
-emitted by expression/expr_simplify_oracle.hpp (see ToSimplifySExpr) and
+emitted by expression/expr_simplify_fuzzer_oracle.hpp (see ToSimplifySExpr) and
 evaluates each under the *documented GoogleSQL scalar semantics* that
 tinylamb implements -- NOT raw Python semantics. Every intentional
 deviation from raw Python is marked [PY-DIFF] below.

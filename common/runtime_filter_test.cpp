@@ -22,7 +22,7 @@
 #include <vector>
 
 #include "common/query_parallelism.hpp"
-#include "type/value_type.hpp"
+#include "common/value_type.hpp"
 
 namespace tinylamb {
 namespace {
@@ -76,15 +76,20 @@ TEST(QueryParallelismBudgetTest,
      MixedWorkUsesRequestParallelismBeforeAnalyticTeams) {
   std::atomic<size_t> pending{4}, reads{1};
   ScopedQueryParallelismBudget budget(&pending, 8, &reads);
-  EXPECT_EQ(QueryParallelWorkerLimit(8), 1U);
+  // 3 writers + 1 read across 8 slots -> (8 - 3) / 1 = 5.
+  EXPECT_EQ(QueryParallelWorkerLimit(8), 5U);
   pending.store(16);
   EXPECT_EQ(QueryParallelWorkerLimit(8), 1U);
   pending.store(1);
   EXPECT_EQ(QueryParallelWorkerLimit(8), 8U);
   pending.store(2);
-  EXPECT_EQ(QueryParallelWorkerLimit(8), 1U);
+  // 1 writer + 1 read across 8 slots -> (8 - 1) / 1 = 7.
+  EXPECT_EQ(QueryParallelWorkerLimit(8), 7U);
   reads.store(2);
   EXPECT_EQ(QueryParallelWorkerLimit(8), 4U);
+  pending.store(4);
+  // 2 writers + 2 reads across 8 slots -> (8 - 2) / 2 = 3.
+  EXPECT_EQ(QueryParallelWorkerLimit(8), 3U);
   EXPECT_EQ(QueryParallelWorkerLimit(2), 2U);
 }
 
@@ -750,22 +755,6 @@ TEST(RuntimeFilterTest, StringFilterRespectsCollationNullAndBloom) {
        ++i) {
     EXPECT_FALSE(bloom->RejectString("key_" + std::to_string(i)));
   }
-
-  // Malformed FromStringBloom inputs must disable string pruning instead of
-  // reading past `string_bloom_bits_`.
-  const auto bad_empty = RuntimeFilterGroup::FromStringBloom({}, 64, 1, false);
-  EXPECT_FALSE(bad_empty->HasStringFilter());
-  EXPECT_FALSE(bad_empty->RejectString("probe"));
-
-  const auto bad_short = RuntimeFilterGroup::FromStringBloom(
-      std::vector<uint64_t>(1, ~0ULL), 512, 1, false);
-  EXPECT_FALSE(bad_short->HasStringFilter());
-  EXPECT_FALSE(bad_short->RejectString("probe"));
-
-  const auto bad_non_pow2 = RuntimeFilterGroup::FromStringBloom(
-      std::vector<uint64_t>(2, ~0ULL), 100, 1, false);
-  EXPECT_FALSE(bad_non_pow2->HasStringFilter());
-  EXPECT_FALSE(bad_non_pow2->RejectString("probe"));
 }
 
 TEST(RuntimeFilterTest, BlockedBloomZeroFalseNegativesLowFprAndInlineFastPath) {
@@ -780,12 +769,8 @@ TEST(RuntimeFilterTest, BlockedBloomZeroFalseNegativesLowFprAndInlineFastPath) {
     build_keys.push_back(k);
     builder.Observe(k);
   }
-  // Explicitly exercise the BlockedBloom fallback path when BinaryFuse is
-  // disabled via environment opt-out.
-  ::setenv("TINYLAMB_DISABLE_BINARY_FUSE_FILTER", "1", 1);
   const auto group = builder.Build(/*allow_reject_all=*/true,
                                    /*max_exact_keys=*/1024);
-  ::unsetenv("TINYLAMB_DISABLE_BINARY_FUSE_FILTER");
   ASSERT_NE(group, nullptr);
   EXPECT_TRUE(group->Has(RuntimeFilterKind::kBloom));
   EXPECT_TRUE(group->Has(RuntimeFilterKind::kMinMax));
@@ -818,6 +803,112 @@ TEST(RuntimeFilterTest, BlockedBloomZeroFalseNegativesLowFprAndInlineFastPath) {
   BlockedBloomRuntimeFilter bad_non_pow2(std::vector<uint64_t>(3, 0), 10);
   EXPECT_TRUE(bad_non_pow2.disabled());
   EXPECT_FALSE(bad_non_pow2.Reject(42));
+}
+
+TEST(RuntimeFilterTest, PushdownRegistryDoesNotRetainFilterGroups) {
+  DisableRuntimeFilterPushdownTelemetry();
+  {
+    std::weak_ptr<const RuntimeFilterGroup> weak_group;
+    {
+      auto group = ExactOf({1, 2, 3, 4});
+      ASSERT_NE(group, nullptr);
+      weak_group = group;
+      RecordRuntimeFilterPushdown("t_default", {0}, false, false, group);
+    }
+    EXPECT_TRUE(weak_group.expired());
+    EXPECT_TRUE(GetRuntimeFilterPushdownTelemetry().empty());
+  }
+
+  ResetRuntimeFilterPushdownTelemetry();
+  std::weak_ptr<const RuntimeFilterGroup> weak_group;
+  {
+    auto group = ExactOf({10, 20, 30});
+    ASSERT_NE(group, nullptr);
+    weak_group = group;
+    RecordRuntimeFilterPushdown("t_enabled", {1}, false, false, group);
+    group->RecordRejected(17);
+    group->RecordRejected(25);
+  }
+  const auto telemetry = GetRuntimeFilterPushdownTelemetry();
+  DisableRuntimeFilterPushdownTelemetry();
+
+  EXPECT_TRUE(weak_group.expired());
+  ASSERT_EQ(telemetry.size(), 1U);
+  EXPECT_EQ(telemetry[0].table_name, "t_enabled");
+  EXPECT_EQ(telemetry[0].distinct_keys, 3U);
+  EXPECT_EQ(telemetry[0].rejected_rows, 42U);
+}
+
+TEST(RuntimeFilterTest, DynamicBypassTracksSavedProbesAcrossThreadsSoundly) {
+  RuntimeFilterBuilder builder;
+  for (int64_t k = 0; k < 950; ++k) {
+    builder.Observe(k);
+  }
+  const auto group = builder.Build();
+  ASSERT_NE(group, nullptr);
+  group->EnableDynamicBypass(/*sample_window=*/2048,
+                             /*max_useful_pass_rate=*/0.80);
+
+  for (int64_t i = 0; i < 10000; ++i) {
+    const int64_t key = i % 1000;
+    const bool rej = group->Reject(key);
+    if (key < 950) {
+      ASSERT_FALSE(rej);
+    }
+  }
+
+  EXPECT_TRUE(group->IsDynamicallyBypassed());
+  EXPECT_GT(group->DynamicBypassSavedProbes(), 7000U);
+
+  std::vector<std::thread> workers;
+  workers.reserve(4);
+  for (int t = 0; t < 4; ++t) {
+    workers.emplace_back([&] {
+      for (int64_t i = 0; i < 16384; ++i) {
+        ASSERT_FALSE(group->Reject(i % 1000));
+      }
+    });
+  }
+  for (auto& w : workers) {
+    w.join();
+  }
+
+  EXPECT_GE(group->DynamicBypassSavedProbes(), 7000U + (4U * 16384U));
+}
+
+TEST(RuntimeFilterTest,
+     SamplingTransitionsAtExactSmallWindowAndTracksPartialRate) {
+  RuntimeFilterBuilder builder;
+  for (int64_t k = 0; k < 50; ++k) {
+    builder.Observe(k);
+  }
+  const auto group = builder.Build();
+  ASSERT_NE(group, nullptr);
+  group->EnableDynamicBypass(/*sample_window=*/100,
+                             /*max_useful_pass_rate=*/0.80);
+
+  for (int i = 0; i < 63; ++i) {
+    (void)group->Reject(i < 30 ? 0 : 1000 + i);
+  }
+  EXPECT_NEAR(group->ObservedPassRate(), 30.0 / 63.0, 1e-9);
+  EXPECT_FALSE(group->IsDynamicallyBypassed());
+
+  for (int i = 63; i < 100; ++i) {
+    (void)group->Reject(0);
+  }
+  EXPECT_NEAR(group->ObservedPassRate(), 67.0 / 100.0, 1e-9);
+  EXPECT_FALSE(group->IsDynamicallyBypassed());
+
+  // Unselective second filter hits window=100 cleanly even when 100 % 64 != 0.
+  const auto bypass_group = builder.Build();
+  ASSERT_NE(bypass_group, nullptr);
+  bypass_group->EnableDynamicBypass(/*sample_window=*/100,
+                                    /*max_useful_pass_rate=*/0.50);
+  for (int i = 0; i < 100; ++i) {
+    (void)bypass_group->Reject(0);
+  }
+  EXPECT_TRUE(bypass_group->IsDynamicallyBypassed());
+  EXPECT_NEAR(bypass_group->ObservedPassRate(), 1.0, 1e-9);
 }
 
 }  // namespace

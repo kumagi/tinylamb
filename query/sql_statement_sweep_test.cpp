@@ -3271,8 +3271,8 @@ TEST_F(SqlStatementSweepTest, PinnedDumpTable) {
        "8 rows | [2] | [2] | [4] | [4] | [5] | [8] | [8] | [10]"},
       {"SELECT a, MIN(b) FROM t GROUP BY a ORDER BY a",
        "5 rows | [2, 1.5] | [4, 4] | [5, 5.5] | [8, -1.25] | [10, 100.25]"},
-      {"SELECT a FROM t x JOIN g y ON x.a = y.k",
-       "5 rows | [2] | [2] | [4] | [4] | [2]"},
+      {"SELECT a FROM t x JOIN g y ON x.a = y.k ORDER BY a",
+       "5 rows | [2] | [2] | [2] | [4] | [4]"},
   };
   for (const auto& c : cases) {
     SCOPED_TRACE(c.first);

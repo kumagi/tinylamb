@@ -19,144 +19,10 @@
 
 #include "common/platform/process.hpp"
 #include "common/unwind_guard.hpp"
-#include "expression/aggregate_expression.hpp"
+#include "plan/full_scan_plan.hpp"
 #include "query/query_test.hpp"
-#include "query/select_rewrites.hpp"
 
 namespace tinylamb {
-
-TEST_F(QueryTest, GroupedUnionRewriteKeepsCteUsedInClauseSubqueries) {
-  TransactionContext ctx = db_->BeginContext();
-  RunSql(ctx, *db_, "CREATE TABLE union_left (v INT64);");
-  RunSql(ctx, *db_, "CREATE TABLE union_right (v INT64);");
-
-  enum class Clause { kNone, kGroupBy, kOrderBy, kDistinctOn };
-  for (const Clause clause : {Clause::kNone, Clause::kGroupBy, Clause::kOrderBy,
-                              Clause::kDistinctOn}) {
-    SCOPED_TRACE(static_cast<int>(clause));
-    auto make_branch = [](const std::string& table) {
-      auto branch = std::make_shared<SelectStatement>();
-      branch->SetSources({SelectSource(table, "")});
-      branch->SetSelectList({NamedExpression("v", ColumnValueExp("v"))});
-      return branch;
-    };
-    auto union_cte = make_branch("union_left");
-    union_cte->AddUnionAll(make_branch("union_right"));
-
-    auto grouped = std::make_shared<SelectStatement>();
-    grouped->SetSources(
-        {SelectSource("union_cte", "u"), SelectSource("union_right", "r")});
-    const Expression group_key = ColumnValueExp(ColumnName("u", "v"));
-    grouped->SetGroupBy({group_key});
-    grouped->SetSelectList(
-        {NamedExpression("v", group_key),
-         NamedExpression("total", AggregateExpressionExp(AggregationType::kSum,
-                                                         group_key))});
-
-    SelectStatement root;
-    root.AddWithQuery("union_cte", std::move(union_cte));
-    root.SetSources({SelectSource("", "grouped", grouped)});
-    const Expression ref = QueryExpressionExp(make_branch("union_cte"));
-    switch (clause) {
-      case Clause::kNone:
-        break;
-      case Clause::kGroupBy:
-        root.SetGroupBy({ref});
-        break;
-      case Clause::kOrderBy:
-        root.SetOrderBy(
-            {SelectStatement::OrderByTerm{.expression = ref,
-                                          .ascending = true,
-                                          .nulls_first = std::nullopt}});
-        break;
-      case Clause::kDistinctOn:
-        root.SetDistinctOn({ref});
-        break;
-    }
-
-    ASSERT_TRUE(RewriteDistributeGroupedSumOverUnionAll(&root, ctx));
-    ASSERT_EQ(grouped->Sources().size(), 1U);
-    EXPECT_EQ(root.WithQueries().contains("union_cte"),
-              clause != Clause::kNone);
-  }
-  ASSERT_SUCCESS(ctx.txn_.Abort());
-}
-
-TEST_F(QueryTest, LeftJoinKeyDomainRewriteValidatesNamesAndNullRejection) {
-  TransactionContext ctx = db_->BeginContext();
-  const Schema fact("domain_fact", {Column("k1", ValueType::kInt64),
-                                    Column("k2", ValueType::kInt64)});
-  ASSERT_SUCCESS(db_->CreateTable(ctx, fact).GetStatus());
-  TableStatistics stats(fact);
-  stats.Assign(100000, std::vector<ColumnStats>(
-                           fact.ColumnCount(), ColumnStats(ValueType::kInt64)));
-  ASSERT_SUCCESS(db_->UpdateStatistics(ctx, fact.Name(), stats));
-
-  auto make_grouped = [](bool duplicate_output) {
-    auto grouped = std::make_shared<SelectStatement>();
-    grouped->SetSources(
-        {SelectSource("domain_fact", "f"), SelectSource("domain_fact", "d")});
-    const Expression k1 = ColumnValueExp(ColumnName("f", "k1"));
-    const Expression k2 = ColumnValueExp(ColumnName("f", "k2"));
-    grouped->SetGroupBy({k1, k2});
-    std::vector<NamedExpression> output{{"k1", k1}, {"k2", k2}};
-    if (duplicate_output) {
-      output.emplace_back("K1", k2);
-    }
-    grouped->SetSelectList(std::move(output));
-    return grouped;
-  };
-  auto join_condition = [](std::string_view right) {
-    return BinaryExpressionExp(
-        BinaryExpressionExp(ColumnValueExp(ColumnName("l", "k1")),
-                            BinaryOperation::kEquals,
-                            ColumnValueExp(ColumnName(right, "k1"))),
-        BinaryOperation::kAnd,
-        BinaryExpressionExp(ColumnValueExp(ColumnName("l", "k2")),
-                            BinaryOperation::kEquals,
-                            ColumnValueExp(ColumnName(right, "k2"))));
-  };
-
-  enum class Case {
-    kAllowed,
-    kOutputCollision,
-    kCteCollision,
-    kUnsignedDefault
-  };
-  for (const Case test : {Case::kAllowed, Case::kOutputCollision,
-                          Case::kCteCollision, Case::kUnsignedDefault}) {
-    SCOPED_TRACE(static_cast<int>(test));
-    const std::string left =
-        test == Case::kCteCollision ? "__LJ_ACTIVE_KEYS" : "left_group";
-    SelectStatement root;
-    root.AddWithQuery(left, make_grouped(test == Case::kOutputCollision));
-    root.AddWithQuery("right_group1", make_grouped(false));
-    root.AddWithQuery("right_group2", make_grouped(false));
-    root.SetSources({SelectSource(left, "l"),
-                     SelectSource("right_group1", "r1", nullptr,
-                                  JoinType::kLeft, join_condition("r1")),
-                     SelectSource("right_group2", "r2", nullptr,
-                                  JoinType::kLeft, join_condition("r2"))});
-    const Value default_value =
-        test == Case::kUnsignedDefault
-            ? Value(std::numeric_limits<int64_t>::min()).WithUnsigned()
-            : Value(int64_t{0});
-    root.SetWhereClause(BinaryExpressionExp(
-        BinaryExpressionExp(
-            FunctionCallExp("coalesce", {ColumnValueExp(ColumnName("r1", "k1")),
-                                         ConstantValueExp(default_value)}),
-            BinaryOperation::kGreaterThan, ConstantValueExp(Value(1))),
-        BinaryOperation::kOr,
-        UnaryExpressionExp(ColumnValueExp(ColumnName("r2", "k1")),
-                           UnaryOperation::kIsNotNull)));
-    EXPECT_EQ(RewriteDisjunctiveLeftJoinCteKeyDomain(&root, ctx),
-              test == Case::kAllowed);
-    EXPECT_EQ(root.WithQueries().contains("__lj_active_keys"),
-              test == Case::kAllowed);
-    EXPECT_TRUE(root.WithQueries().contains(left));
-  }
-  ASSERT_SUCCESS(ctx.txn_.Abort());
-}
 
 // WITH DEPTH modifier: iteration count is bounded explicitly, every row
 // carries its depth, and the depth-0 anchor stays hidden below a non-zero
@@ -515,10 +381,16 @@ TEST_F(QueryTest, SqlEngineExplainDoesNotExecuteDdlOrDml) {
   EXPECT_FALSE(explain_create.HasValue());
   ASSERT_EQ(RunSql(ctx, *db_, "SELECT a FROM t;").size(), 1U);
 
-  // Act + Assert -- EXPLAIN INSERT neither inserts nor drains the executor.
+  // Act + Assert -- EXPLAIN INSERT plans cleanly without mutating the table.
   StatusOr<Executor> explain_insert =
       engine.Prepare(ctx, "EXPLAIN INSERT INTO t VALUES (2);");
-  EXPECT_FALSE(explain_insert.HasValue());
+  ASSERT_TRUE(explain_insert.HasValue()) << engine.LastError();
+  Row explain_row;
+  std::string explain_text;
+  while (explain_insert.Value()->Next(&explain_row, nullptr)) {
+    explain_text += explain_row[0].AsString();
+  }
+  EXPECT_NE(explain_text.find("Insert"), std::string::npos) << explain_text;
   ASSERT_EQ(RunSql(ctx, *db_, "SELECT a FROM t;").size(), 1U);
 
   // Act + Assert -- EXPLAIN over SELECT still works.
@@ -2463,11 +2335,16 @@ TEST_F(QueryTest, CancellationResourceLeakVerification) {
   TransactionContext ctx = db_->BeginContext();
   RunSql(ctx, *db_, "CREATE TABLE cancel_t (id INT64, val INT64, str STRING);");
 
-  for (int i = 0; i < 300; ++i) {
-    std::string sql = "INSERT INTO cancel_t VALUES (" + std::to_string(i) +
-                      ", " + std::to_string(300 - i) + ", '" +
-                      std::string(80, static_cast<char>('A' + (i % 26))) +
-                      "');";
+  {
+    std::string sql = "INSERT INTO cancel_t VALUES ";
+    for (int i = 0; i < 300; ++i) {
+      if (i > 0) {
+        sql += ", ";
+      }
+      sql += "(" + std::to_string(i) + ", " + std::to_string(300 - i) + ", '" +
+             std::string(80, static_cast<char>('A' + (i % 26))) + "')";
+    }
+    sql += ";";
     RunSql(ctx, *db_, sql);
   }
 
@@ -2476,17 +2353,25 @@ TEST_F(QueryTest, CancellationResourceLeakVerification) {
       << "CREATE/INSERT setup failed: " << table.GetStatus();
   Table tbl = table.Value();
 
+  TableStatistics parallel_stats(tbl.GetSchema());
+  parallel_stats.Assign(
+      std::max<size_t>(kParallelScanMinRows * 8, 65536),
+      std::vector<ColumnStats>(tbl.GetSchema().ColumnCount()));
+  auto make_parallel_scan = [&]() -> Executor {
+    return FullScanPlan(tbl, parallel_stats).EmitExecutor(ctx);
+  };
+
   // Part 1: ParallelScan early destruction and worker join.
   // 1a. ParallelScan destroyed after 0 rows read.
   {
-    auto scan = std::make_unique<ParallelScan>(ctx.txn_, tbl, 4);
+    Executor scan = make_parallel_scan();
     scan.reset();
     EXPECT_EQ(db_->PinnedPageCount(), 0U);
   }
 
   // 1b. ParallelScan destroyed after reading 1 row.
   {
-    auto scan = std::make_unique<ParallelScan>(ctx.txn_, tbl, 4);
+    Executor scan = make_parallel_scan();
     Row r;
     RowPosition p;
     EXPECT_TRUE(scan->Next(&r, &p));
@@ -2496,7 +2381,7 @@ TEST_F(QueryTest, CancellationResourceLeakVerification) {
 
   // 1c. ParallelScan destroyed after reading 1 batch.
   {
-    auto scan = std::make_unique<ParallelScan>(ctx.txn_, tbl, 4);
+    Executor scan = make_parallel_scan();
     DataChunk chunk;
     EXPECT_GT(scan->NextBatch(&chunk, 16), 0U);
     scan.reset();
@@ -2573,10 +2458,16 @@ TEST_F(QueryTest, CancellationResourceLeakVerification) {
   // destruction.
   RunSql(ctx, *db_,
          "CREATE TABLE cancel_t2 (id INT64, val INT64, info STRING);");
-  for (int i = 0; i < 200; ++i) {
-    std::string sql = "INSERT INTO cancel_t2 VALUES (" + std::to_string(i) +
-                      ", " + std::to_string(i) + ", '" + std::string(80, 'x') +
-                      "');";
+  {
+    std::string sql = "INSERT INTO cancel_t2 VALUES ";
+    for (int i = 0; i < 200; ++i) {
+      if (i > 0) {
+        sql += ", ";
+      }
+      sql += "(" + std::to_string(i) + ", " + std::to_string(i) + ", '" +
+             std::string(80, 'x') + "')";
+    }
+    sql += ";";
     RunSql(ctx, *db_, sql);
   }
 

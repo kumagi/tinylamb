@@ -13,11 +13,13 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/hash.hpp"
 #include "common/status_or.hpp"
+#include "common/value_type.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/data_chunk.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/executor_base.hpp"
+#include "expression/data_chunk.hpp"
 #include "expression/expression.hpp"
 #include "page/row_position.hpp"
 #include "transaction/transaction.hpp"
@@ -26,7 +28,6 @@
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {
@@ -59,6 +60,16 @@ StatusOr<uint64_t> NonnegativeInteger(const Value& value,
                        std::string(name) + " must be non-negative");
   }
   return static_cast<uint64_t>(value.value.int_value);
+}
+
+double ToUnit(uint64_t bits) {
+  return static_cast<double>(bits >> 11) * 0x1.0p-53;
+}
+
+Status BudgetError(const char* kind) {
+  return StatusError(
+      StatusCode::kMemoryLimitExceeded,
+      std::string(kind) + " TABLESAMPLE exceeds query memory budget");
 }
 
 }  // namespace
@@ -117,16 +128,9 @@ bool TableSampleExecutor::PartitionEqual::operator()(const Row& left,
   return true;
 }
 
-uint64_t TableSampleExecutor::Mix(uint64_t value) {
-  value += 0x9e3779b97f4a7c15ULL;
-  value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
-  return value ^ (value >> 31);
-}
+uint64_t TableSampleExecutor::Mix(uint64_t value) { return SplitMix64(value); }
 
-double TableSampleExecutor::NextUnit() {
-  return static_cast<double>(random_() >> 11) * 0x1.0p-53;
-}
+double TableSampleExecutor::NextUnit() { return ToUnit(random_()); }
 
 uint64_t TableSampleExecutor::NextPriority(const RowPosition& position,
                                            uint64_t ordinal) {
@@ -135,11 +139,9 @@ uint64_t TableSampleExecutor::NextPriority(const RowPosition& position,
   }
   uint64_t identity = ordinal;
   if (position.IsValid()) {
-    // A 16-bit shift would fold 16-bit+ slots into the page id bits and make
-    // distinct positions share a priority. Mix both components at full width.
-    identity = Mix(static_cast<uint64_t>(position.page_id)) ^
-               (static_cast<uint64_t>(position.slot) + 0x9e3779b97f4a7c15ULL +
-                (identity << 6U) + (identity >> 2U));
+    // Mix page_id and slot at full width (slots can exceed 16 bits).
+    identity = HashCombine64(Mix(static_cast<uint64_t>(position.page_id)),
+                             static_cast<uint64_t>(position.slot));
   }
   return Mix(*seed_ ^ Mix(identity));
 }
@@ -148,7 +150,7 @@ Status TableSampleExecutor::Initialize() {
   if (initialized_) {
     return initialization_status_;
   }
-  initialization_status_ = [&]() -> Status {
+  auto run = [&]() -> Status {
     if (!spec_.size) {
       return StatusError(StatusCode::kInvalidArgument,
                          "TABLESAMPLE requires a size expression");
@@ -158,29 +160,27 @@ Status TableSampleExecutor::Initialize() {
       return StatusError(StatusCode::kInvalidArgument,
                          "TABLESAMPLE method and unit are incompatible");
     }
-    ASSIGN_OR_RETURN(Value, size_value,
+    ASSIGN_OR_RETURN(Value, sv,
                      (spec_.size->TryEvaluate(Row(), child_schema_)));
     if (reservoir) {
       ASSIGN_OR_RETURN(uint64_t, rows,
-                       (NonnegativeInteger(size_value, "RESERVOIR size")));
-      if (rows > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-        rows = std::numeric_limits<size_t>::max();
-      }
-      rows_ = static_cast<size_t>(rows);
+                       (NonnegativeInteger(sv, "RESERVOIR size")));
+      rows_ = static_cast<size_t>(
+          std::min<uint64_t>(rows, std::numeric_limits<size_t>::max()));
     } else {
-      ASSIGN_OR_RETURN(double, percent, (NumericValue(size_value)));
-      if (!std::isfinite(percent) || percent < 0.0 || percent > 100.0) {
+      ASSIGN_OR_RETURN(double, pct, (NumericValue(sv)));
+      if (!std::isfinite(pct) || pct < 0.0 || pct > 100.0) {
         return StatusError(StatusCode::kInvalidArgument,
                            "PERCENT value must be in the range [0, 100]");
       }
-      probability_ = percent / 100.0;
+      probability_ = pct / 100.0;
     }
     if (spec_.repeatable_seed) {
       ASSIGN_OR_RETURN(
-          Value, seed_value,
+          Value, seed_v,
           ((*spec_.repeatable_seed)->TryEvaluate(Row(), child_schema_)));
       ASSIGN_OR_RETURN(uint64_t, parsed,
-                       (NonnegativeInteger(seed_value, "REPEATABLE")));
+                       (NonnegativeInteger(seed_v, "REPEATABLE")));
       seed_ = parsed;
       random_.seed(*seed_);
     }
@@ -189,10 +189,9 @@ Status TableSampleExecutor::Initialize() {
       partition_states_.emplace_back();
     }
     return Status::kSuccess;
-  }();
-  if (initialization_status_ == Status::kSuccess) {
-    initialized_ = true;
-  }
+  };
+  initialization_status_ = run();
+  initialized_ = (initialization_status_ == Status::kSuccess);
   return initialization_status_;
 }
 
@@ -210,15 +209,12 @@ StatusOr<size_t> TableSampleExecutor::PartitionFor(const Row& row) {
                                                      context_, {})));
     key.values_.push_back(relational_detail::CanonicalDistinctValue(value));
   }
-  const auto existing = partitions_.find(key);
-  if (existing != partitions_.end()) {
-    return existing->second;
+  if (const auto it = partitions_.find(key); it != partitions_.end()) {
+    return it->second;
   }
-  const size_t part_bytes =
-      EstimateRowBytesFast(key) + sizeof(PartitionState) + 64;
-  if (!charge_.TryAdd(part_bytes)) {
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "RESERVOIR TABLESAMPLE exceeds query memory budget");
+  if (!charge_.TryAdd(EstimateRowBytesFast(key) + sizeof(PartitionState) +
+                      64)) {
+    return BudgetError("RESERVOIR");
   }
   const size_t next_id = partition_states_.size();
   partitions_.emplace(std::move(key), next_id);
@@ -233,97 +229,74 @@ Status TableSampleExecutor::MaterializeReservoir() {
   if (reservoir_status_ != Status::kSuccess) {
     return reservoir_status_;
   }
-  reservoir_status_ = [&]() -> Status {
+  auto run = [&]() -> Status {
     if (rows_ == 0) {
       return Status::kSuccess;
     }
     DataChunk input;
     while (true) {
-      if (const Status st = Transaction::CheckThreadStatementTimeout();
-          st != Status::kSuccess) {
-        return st;
-      }
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
       const size_t count = child_->NextBatch(&input, kDefaultVectorSize);
       if (count == 0) {
-        if (child_->GetStatus() != Status::kSuccess) {
-          return child_->GetStatus();
-        }
+        RETURN_IF_FAIL(child_->GetStatus());
         break;
       }
       for (size_t i = 0; i < count; ++i) {
         const Row row = input.RowAt(i);
         ASSIGN_OR_RETURN(size_t, partition, (PartitionFor(row)));
-        const RowPosition position = input.PositionAt(i);
-        const uint64_t ordinal = ordinal_++;
-        Candidate candidate{.row = row,
-                            .position = position,
-                            .priority = NextPriority(position, ordinal),
-                            .ordinal = ordinal,
-                            .partition = partition};
-        PartitionState& state = partition_states_[partition];
-        ++state.seen;
-        if (state.candidates.size() < rows_) {
-          const size_t cand_bytes =
-              EstimateRowBytesFast(candidate.row) + sizeof(Candidate);
-          if (!charge_.TryAdd(cand_bytes)) {
-            return StatusError(
-                StatusCode::kMemoryLimitExceeded,
-                "RESERVOIR TABLESAMPLE exceeds query memory budget");
+        const RowPosition pos = input.PositionAt(i);
+        const uint64_t ord = ordinal_++;
+        Candidate cand{.row = row,
+                       .position = pos,
+                       .priority = NextPriority(pos, ord),
+                       .ordinal = ord,
+                       .partition = partition};
+        PartitionState& st = partition_states_[partition];
+        ++st.seen;
+        const size_t bytes = EstimateRowBytesFast(cand.row) + sizeof(Candidate);
+        if (st.candidates.size() < rows_) {
+          if (!charge_.TryAdd(bytes)) {
+            return BudgetError("RESERVOIR");
           }
-          candidate.charged_bytes = cand_bytes;
-          state.candidates.push(std::move(candidate));
-        } else if (!state.candidates.empty() &&
-                   candidate.priority < state.candidates.top().priority) {
-          const size_t evicted_bytes = state.candidates.top().charged_bytes;
-          const size_t cand_bytes =
-              EstimateRowBytesFast(candidate.row) + sizeof(Candidate);
-          if (cand_bytes > evicted_bytes &&
-              !charge_.TryAdd(cand_bytes - evicted_bytes)) {
-            return StatusError(
-                StatusCode::kMemoryLimitExceeded,
-                "RESERVOIR TABLESAMPLE exceeds query memory budget");
+          cand.charged_bytes = bytes;
+          st.candidates.push(std::move(cand));
+        } else if (!st.candidates.empty() &&
+                   cand.priority < st.candidates.top().priority) {
+          const size_t ev = st.candidates.top().charged_bytes;
+          if (bytes > ev && !charge_.TryAdd(bytes - ev)) {
+            return BudgetError("RESERVOIR");
           }
-          if (evicted_bytes > cand_bytes) {
-            charge_.Release(evicted_bytes - cand_bytes);
+          if (ev > bytes) {
+            charge_.Release(ev - bytes);
           }
-          state.candidates.pop();
-          candidate.charged_bytes = cand_bytes;
-          state.candidates.push(std::move(candidate));
+          st.candidates.pop();
+          cand.charged_bytes = bytes;
+          st.candidates.push(std::move(cand));
         }
       }
     }
-    for (auto& [key, partition] : partitions_) {
-      (void)key;
-      PartitionState& state = partition_states_[partition];
-      state.selected = state.candidates.size();
-      while (!state.candidates.empty()) {
-        output_rows_.push_back(state.candidates.top());
-        state.candidates.pop();
+    for (const auto& [_, partition] : partitions_) {
+      PartitionState& st = partition_states_[partition];
+      st.selected = st.candidates.size();
+      while (!st.candidates.empty()) {
+        output_rows_.push_back(st.candidates.top());
+        st.candidates.pop();
       }
     }
-    bool all_positions_valid = true;
-    for (const Candidate& candidate : output_rows_) {
-      all_positions_valid = all_positions_valid && candidate.position.IsValid();
-    }
-    if (all_positions_valid) {
-      std::ranges::stable_sort(
-          output_rows_, [](const Candidate& left, const Candidate& right) {
-            if (left.position.page_id != right.position.page_id) {
-              return left.position.page_id < right.position.page_id;
-            }
-            return left.position.slot < right.position.slot;
-          });
-    } else {
-      std::ranges::stable_sort(
-          output_rows_, [](const Candidate& left, const Candidate& right) {
-            return left.ordinal < right.ordinal;
-          });
-    }
+    const bool all_valid = std::ranges::all_of(
+        output_rows_, [](const Candidate& c) { return c.position.IsValid(); });
+    std::ranges::stable_sort(
+        output_rows_, [&](const Candidate& a, const Candidate& b) {
+          if (!all_valid) {
+            return a.ordinal < b.ordinal;
+          }
+          return std::tie(a.position.page_id, a.position.slot) <
+                 std::tie(b.position.page_id, b.position.slot);
+        });
     return Status::kSuccess;
-  }();
-  if (reservoir_status_ == Status::kSuccess) {
-    reservoir_ready_ = true;
-  }
+  };
+  reservoir_status_ = run();
+  reservoir_ready_ = (reservoir_status_ == Status::kSuccess);
   return reservoir_status_;
 }
 
@@ -331,97 +304,72 @@ size_t TableSampleExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
   if (max_rows == 0) {
     return 0;
   }
-  const Status initialized = Initialize();
-  if (initialized != Status::kSuccess) {
+  destination->Reset(output_schema_, max_rows);
+  auto fail = [&](const Status& st) -> size_t {
     destination->Reset(output_schema_, max_rows);
-    FailWith(initialized);
+    FailWith(st);
     return 0;
+  };
+  if (const Status st = Initialize(); st != Status::kSuccess) {
+    return fail(st);
   }
   if (spec_.method == TableSampleMethod::kReservoir) {
-    const Status materialized = MaterializeReservoir();
-    if (materialized != Status::kSuccess) {
-      destination->Reset(output_schema_, max_rows);
-      FailWith(materialized);
-      return 0;
+    if (const Status st = MaterializeReservoir(); st != Status::kSuccess) {
+      return fail(st);
     }
-    destination->Reset(output_schema_, max_rows);
     while (output_offset_ < output_rows_.size() &&
            destination->Size() < max_rows) {
-      Candidate& candidate = output_rows_[output_offset_++];
-      // Snapshot the fields that describe the row before moving `row` out of
-      // `candidate`: today partition/position are independent members, but if
-      // Candidate ever gains a field derived from `row` this would become a
-      // use-after-move.
-      const size_t partition = candidate.partition;
-      const RowPosition position = candidate.position;
-      Row row = std::move(candidate.row);
+      Candidate& cand = output_rows_[output_offset_++];
+      const RowPosition pos = cand.position;
+      Row row = std::move(cand.row);
       if (spec_.with_weight) {
-        const PartitionState& state = partition_states_[partition];
-        const size_t selected = state.selected;
-        const double weight = selected == 0 ? 1.0
-                                            : static_cast<double>(state.seen) /
-                                                  static_cast<double>(selected);
-        row.values_.emplace_back(weight);
+        const PartitionState& st = partition_states_[cand.partition];
+        row.values_.emplace_back(st.selected == 0
+                                     ? 1.0
+                                     : static_cast<double>(st.seen) /
+                                           static_cast<double>(st.selected));
       }
-      destination->Append(std::move(row), position);
+      destination->Append(std::move(row), pos);
     }
     return destination->Size();
   }
 
-  destination->Reset(output_schema_, max_rows);
   if (probability_ <= 0.0) {
     return 0;
   }
   const bool block_level = spec_.method == TableSampleMethod::kSystem;
   DataChunk input;
   while (destination->Size() < max_rows) {
-    const size_t requested = max_rows - destination->Size();
-    const size_t count = child_->NextBatch(&input, requested);
+    const size_t count =
+        child_->NextBatch(&input, max_rows - destination->Size());
     if (count == 0) {
       if (child_->GetStatus() != Status::kSuccess) {
-        FailWith(child_->GetStatus());
-        destination->Reset(output_schema_, max_rows);
-        return 0;
+        return fail(child_->GetStatus());
       }
       break;
     }
     for (size_t i = 0; i < count; ++i) {
-      const RowPosition position = input.PositionAt(i);
+      const RowPosition pos = input.PositionAt(i);
       double unit = 0.0;
       if (probability_ < 1.0) {
-        if (block_level && position.IsValid()) {
-          // SYSTEM sampling includes or excludes whole storage blocks: every
-          // row of an included page survives, rows of an excluded page are
-          // dropped.  The decision is a hash of the page id (mixed with the
-          // REPEATABLE seed when present), so repeated scans of the same
-          // page are cached for the duration of the scan.
-          const auto page_key = static_cast<uint64_t>(position.page_id);
-          auto iterator = page_decisions_.find(page_key);
-          if (iterator == page_decisions_.end()) {
-            constexpr size_t kPageDecisionEntryBytes = 64;
-            if (!charge_.TryAdd(kPageDecisionEntryBytes)) {
-              FailWith(StatusError(
-                  StatusCode::kMemoryLimitExceeded,
-                  "SYSTEM TABLESAMPLE exceeds query memory budget"));
-              destination->Reset(output_schema_, max_rows);
-              return 0;
+        if (block_level && pos.IsValid()) {
+          const auto page_key = static_cast<uint64_t>(pos.page_id);
+          auto it = page_decisions_.find(page_key);
+          if (it == page_decisions_.end()) {
+            if (!charge_.TryAdd(64)) {
+              return fail(BudgetError("SYSTEM"));
             }
-            const uint64_t priority =
+            const uint64_t pri =
                 seed_.has_value() ? Mix(*seed_ ^ Mix(page_key)) : random_();
-            iterator =
-                page_decisions_
-                    .emplace(page_key,
-                             static_cast<double>(priority >> 11) * 0x1.0p-53 <
-                                 probability_)
-                    .first;
+            it = page_decisions_.emplace(page_key, ToUnit(pri) < probability_)
+                     .first;
           }
-          if (!iterator->second) {
+          if (!it->second) {
             ++ordinal_;
             continue;
           }
         } else if (seed_.has_value()) {
-          unit = static_cast<double>(NextPriority(position, ordinal_++) >> 11) *
-                 0x1.0p-53;
+          unit = ToUnit(NextPriority(pos, ordinal_++));
         } else {
           unit = NextUnit();
           ++ordinal_;
@@ -432,7 +380,7 @@ size_t TableSampleExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
         if (spec_.with_weight) {
           row.values_.emplace_back(1.0 / probability_);
         }
-        destination->Append(std::move(row), position);
+        destination->Append(std::move(row), pos);
       }
     }
   }

@@ -4,7 +4,7 @@
 Tests, benchmarks, servers and fuzzers open databases through relative
 paths, so every run strands <name>.db / <name>.log / <name>.last_checkpoint
 next to wherever it was launched -- typically the project root. The gtest
-workspace-cleanup environment (database/test_workspace_cleanup_env.cpp)
+workspace-cleanup environment (database/workspace_cleanup_test_env.cpp)
 catches the test binaries; this script is the belt-and-braces sweep used
 manually and by CI after suites whose child processes (death-test probes,
 spawned servers) can outlive the parent's cleanup.

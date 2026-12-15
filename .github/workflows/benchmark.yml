@@ -10,7 +10,8 @@ permissions:
 jobs:
   tpch-sf1:
     # P3-1 benchmark regression gate. SF=1 fixed; bench_gate.py compares
-    # per-query times (and the q1..q22 sum) against BenchmarkHistory.md.
+    # per-query times (q1_ms..q22_ms), geomean_ms, and query_sum_q1_q22
+    # against BenchmarkHistory.md (BLD-10).
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -19,13 +20,13 @@ jobs:
       - name: Install toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake clang libicu-dev
+          sudo apt-get install -y cmake ninja-build clang libicu-dev libzstd-dev libre2-dev libjemalloc-dev
 
       - name: Build TPC-H driver (Release)
         run: |
-          cmake -S . -B build-rel \
+          CC=clang CXX=clang++ cmake -S . -B build-rel -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CXX_COMPILER=clang++ \
+            -DTINYLAMB_ALLOCATOR=jemalloc \
             -DTINYLAMB_ENABLE_GOOGLESQL=ON
           cmake --build build-rel --target tinylamb_tpch_benchmark -j"$(nproc)"
 
@@ -44,11 +45,11 @@ jobs:
             fi
           done
 
-      - name: Convert median-of-3 TPCH_PROFILE output to TSV
+      - name: Convert median-of-3 TPCH_PROFILE output to JSON and TSV
         working-directory: build-rel
         run: |
           python3 - <<'EOF'
-          import re, sys
+          import json, math, re, statistics, sys
           trials = []
           for t in (1, 2, 3):
               total_ms = 0.0
@@ -62,22 +63,30 @@ jobs:
               if not rows:
                   sys.exit(f"no TPCH_PROFILE lines found in trial {t}; benchmark did not run")
               trials.append((total_ms, t, rows))
-          # Match BenchmarkHistory.md: median of the three suite totals (not sum of per-query medians).
+          # Match BenchmarkHistory.md: median of the three suite totals.
           trials.sort(key=lambda x: x[0])
           med_total_ms, med_trial, med_rows = trials[1]
           print(f"Selected median trial {med_trial}: totals={[round(x[0]/1000.0, 5) for x in trials]} s")
+          pos_ms = [ms for _, ms in med_rows if ms > 0]
+          metrics = {f"q{q}_ms": ms for q, ms in sorted(med_rows)}
+          metrics["query_sum_q1_q22"] = med_total_ms / 1000.0
+          if pos_ms:
+              metrics["geomean_ms"] = math.exp(statistics.fmean(math.log(v) for v in pos_ms))
+              metrics["median_ms"] = statistics.median(pos_ms)
+          with open("results.json", "w", encoding="utf-8") as out_json:
+              json.dump(metrics, out_json, indent=2)
+              out_json.write("\n")
           with open("results.tsv", "w", encoding="utf-8") as out:
-              for q, ms in sorted(med_rows):
-                  out.write(f"q{q}_ms\t{ms}\n")
-              out.write(f"query_sum_q1_q22\t{med_total_ms / 1000.0}\n")
-          print(open("results.tsv").read())
+              for k, v in metrics.items():
+                  out.write(f"{k}\t{v}\n")
+          print(open("results.tsv", encoding="utf-8").read())
           EOF
 
       - name: Regression gate (fail on >10% slowdown vs BenchmarkHistory.md)
         run: |
           python3 scripts/bench_gate.py \
             --history BenchmarkHistory.md \
-            --results build-rel/results.tsv \
+            --results build-rel/results.json \
             --threshold-pct 10
 
       - name: Upload artifacts
@@ -87,4 +96,5 @@ jobs:
           name: tpch-sf1-results
           path: |
             build-rel/tpch-sf1-trial*.log
+            build-rel/results.json
             build-rel/results.tsv

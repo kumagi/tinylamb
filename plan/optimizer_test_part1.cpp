@@ -15,6 +15,7 @@
  */
 
 #include "expression/function_call_expression.hpp"
+#include "expression/rewrite.hpp"
 #include "plan/optimizer_test.hpp"
 
 namespace tinylamb {
@@ -2710,59 +2711,213 @@ TEST_F(OptimizerTest,
   ASSERT_SUCCESS(context.PreCommit());
 }
 
-TEST_F(OptimizerTest, DynamicFilterSupportsAnnotatedLeftProbe) {
+TEST_F(OptimizerTest, DynamicFilterHonorsActualBuildSideMemoryBudget) {
   TransactionContext context = rs_->BeginContext();
-  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sc1_stats,
-                        context.GetStats("Sc1"));
-  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sc2_stats,
-                        context.GetStats("Sc2"));
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, sc1_table,
                         context.GetTable("Sc1"));
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, sc2_table,
                         context.GetTable("Sc2"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sc1_stats,
+                        context.GetStats("Sc1"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sc2_stats,
+                        context.GetStats("Sc2"));
   Plan left = std::make_shared<FullScanPlan>(*sc1_table, *sc1_stats);
   Plan right = std::make_shared<FullScanPlan>(*sc2_table, *sc2_stats);
+  const Expression predicate = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("Sc1", "c1")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("Sc2", "d1")));
   const cascades::ImplementationRule* hash_rule = nullptr;
   for (const auto& rule : DefaultImplementationRules().Rules()) {
     if (rule.Name() == "hash_join") {
       hash_rule = &rule;
+      break;
     }
   }
   ASSERT_NE(hash_rule, nullptr);
   cascades::Memo memo;
   (void)memo.Build({"Sc1", "Sc2"});
+  const cascades::GroupId l = memo.EnsureGroup({"Sc1"});
   const cascades::GroupId r = memo.EnsureGroup({"Sc2"});
-  const cascades::GroupId annotated_left =
-      memo.EnsureDerivedGroup({"Sc1"}, "bloom_probe:left_test");
-  memo.Get(annotated_left).dynamic_filter_keys = {ColumnName("Sc1", "c1")};
   const cascades::GroupId j =
-      memo.EnsureDerivedGroup({"Sc1", "Sc2"}, "root_join_left_probe");
-  const cascades::LogicalExpression join_expr{
-      .operation = cascades::LogicalOperator::kJoin,
-      .children = {annotated_left, r},
-      .predicate = BinaryExpressionExp(
-          ColumnValueExp(ColumnName("Sc1", "c1")), BinaryOperation::kEquals,
-          ColumnValueExp(ColumnName("Sc2", "d1")))};
-  memo.AddExpression(j, join_expr);
-  const std::vector<cascades::BestPlan> children{
-      cascades::BestPlan{
-          .plan = left, .estimated_rows = 40000.0, .group = annotated_left},
-      cascades::BestPlan{.plan = right, .estimated_rows = 5.0, .group = r}};
-
-  const auto alternatives = hash_rule->Apply(memo, j, join_expr, children,
-                                             cascades::PhysicalProperties{},
-                                             cascades::RuleContext::Empty());
-
-  std::optional<bool> build_left;
-  for (const auto& alternative : alternatives) {
-    const auto* product =
-        dynamic_cast<const ProductPlan*>(alternative.plan.get());
-    if (product != nullptr && product->PrefersDynamicFilter()) {
-      build_left = product->DynamicFilterBuildsLeft();
+      memo.EnsureDerivedGroup({"Sc1", "Sc2"}, "root_join");
+  memo.AddExpression(j, cascades::LogicalExpression{
+                            .operation = cascades::LogicalOperator::kJoin,
+                            .children = {l, r},
+                            .predicate = predicate});
+  cascades::SearchEngine engine(std::move(memo), cascades::RuleSet::Default());
+  engine.Explore(j);
+  const cascades::Memo& annotated_memo = engine.GetMemo();
+  const cascades::LogicalExpression* join_expr = nullptr;
+  for (const auto& expression : annotated_memo.Get(j).expressions) {
+    if (expression.operation != cascades::LogicalOperator::kJoin ||
+        expression.children.size() != 2) {
+      continue;
+    }
+    const auto& left_rels =
+        annotated_memo.Get(expression.children[0]).relations;
+    if (left_rels.size() == 1 && left_rels.front() == "Sc1" &&
+        !annotated_memo.Get(expression.children[1])
+             .dynamic_filter_keys.empty()) {
+      join_expr = &expression;
       break;
     }
   }
-  EXPECT_EQ(build_left, std::optional<bool>(false));
+  ASSERT_NE(join_expr, nullptr);
+  const std::vector<cascades::BestPlan> children{
+      cascades::BestPlan{
+          .plan = left, .estimated_rows = 5.0, .group = join_expr->children[0]},
+      cascades::BestPlan{.plan = right,
+                         .estimated_rows = 40000.0,
+                         .group = join_expr->children[1]}};
+  auto apply_with_budget = [&](size_t budget_bytes) {
+    cascades::RuleContext rule_context;
+    rule_context.operator_memory_budget_bytes = budget_bytes;
+    return hash_rule->Apply(annotated_memo, j, *join_expr, children,
+                            cascades::PhysicalProperties{}, rule_context);
+  };
+
+  const auto probe_spills = apply_with_budget(size_t{64} << 10);
+  const auto build_spills = apply_with_budget(size_t{256});
+
+  const cascades::PlanAlternative* fit_in_memory = nullptr;
+  const cascades::PlanAlternative* fit_hybrid = nullptr;
+  for (const auto& alt : probe_spills) {
+    const auto* product = dynamic_cast<const ProductPlan*>(alt.plan.get());
+    ASSERT_NE(product, nullptr);
+    if (product->GetHashJoinMode() == HashJoinMode::kInMemory) {
+      fit_in_memory = &alt;
+    } else if (product->GetHashJoinMode() == HashJoinMode::kHybrid) {
+      fit_hybrid = &alt;
+    }
+  }
+  ASSERT_NE(fit_in_memory, nullptr);
+  ASSERT_NE(fit_hybrid, nullptr);
+  const auto* fit_product =
+      dynamic_cast<const ProductPlan*>(fit_in_memory->plan.get());
+  ASSERT_NE(fit_product, nullptr);
+  EXPECT_TRUE(fit_product->PrefersDynamicFilter());
+  EXPECT_TRUE(fit_product->DynamicFilterBuildsLeft());
+  EXPECT_LT(fit_in_memory->local_cost, 5.0 + 40000.0);
+  EXPECT_LT(fit_in_memory->local_cost, fit_hybrid->local_cost);
+
+  const cascades::PlanAlternative* spill_in_memory = nullptr;
+  const cascades::PlanAlternative* spill_hybrid = nullptr;
+  for (const auto& alt : build_spills) {
+    const auto* product = dynamic_cast<const ProductPlan*>(alt.plan.get());
+    ASSERT_NE(product, nullptr);
+    if (product->GetHashJoinMode() == HashJoinMode::kInMemory) {
+      spill_in_memory = &alt;
+    } else if (product->GetHashJoinMode() == HashJoinMode::kHybrid) {
+      spill_hybrid = &alt;
+    }
+  }
+  ASSERT_NE(spill_in_memory, nullptr);
+  ASSERT_NE(spill_hybrid, nullptr);
+  const auto* spill_product =
+      dynamic_cast<const ProductPlan*>(spill_in_memory->plan.get());
+  ASSERT_NE(spill_product, nullptr);
+  EXPECT_FALSE(spill_product->PrefersDynamicFilter());
+  EXPECT_GT(spill_in_memory->local_cost, spill_hybrid->local_cost);
+  ASSERT_SUCCESS(context.PreCommit());
+}
+
+TEST_F(OptimizerTest, HashJoinPreservesPushedSingleSideResidualSelectivity) {
+  TransactionContext context = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, sc4_table,
+                        context.GetTable("Sc4"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, sc2_table,
+                        context.GetTable("Sc2"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sc4_stats,
+                        context.GetStats("Sc4"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sc2_stats,
+                        context.GetStats("Sc2"));
+  Plan left = std::make_shared<FullScanPlan>(*sc4_table, *sc4_stats);
+  Plan right = std::make_shared<FullScanPlan>(*sc2_table, *sc2_stats);
+  cascades::Memo memo;
+  const cascades::GroupId root = memo.Build({"Sc4", "Sc2"});
+  cascades::LogicalExpression logical = memo.Get(root).expressions.front();
+  const std::vector<cascades::BestPlan> children{
+      cascades::BestPlan{
+          .plan = left,
+          .estimated_rows = static_cast<double>(left->EmitRowCount())},
+      cascades::BestPlan{
+          .plan = right,
+          .estimated_rows = static_cast<double>(right->EmitRowCount())}};
+  const cascades::ImplementationRule* hash_rule = nullptr;
+  for (const auto& rule : DefaultImplementationRules().Rules()) {
+    if (rule.Name() == "hash_join") {
+      hash_rule = &rule;
+      break;
+    }
+  }
+  ASSERT_NE(hash_rule, nullptr);
+  const Expression equi = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("Sc4", "c1")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("Sc2", "d1")));
+  const Expression left_pred = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("Sc4", "c2")), BinaryOperation::kEquals,
+      ConstantValueExp(Value(std::string("0"))));
+  const Expression right_pred = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("Sc2", "d3")), BinaryOperation::kEquals,
+      ConstantValueExp(Value(std::string("d3-0"))));
+  std::vector<Column> join_cols;
+  for (size_t i = 0; i < left->GetSchema().ColumnCount(); ++i) {
+    join_cols.push_back(left->GetSchema().GetColumn(i));
+  }
+  for (size_t i = 0; i < right->GetSchema().ColumnCount(); ++i) {
+    join_cols.push_back(right->GetSchema().GetColumn(i));
+  }
+  const Schema join_schema("", join_cols);
+  const ScopedActiveRewriteSchema schema_guard(&join_schema);
+  auto apply_in_memory = [&](const Expression& predicate)
+      -> std::optional<std::pair<std::shared_ptr<ProductPlan>, double>> {
+    logical.predicate = predicate;
+    const auto alternatives = hash_rule->Apply(memo, root, logical, children,
+                                               cascades::PhysicalProperties{},
+                                               cascades::RuleContext::Empty());
+    for (const auto& alt : alternatives) {
+      auto product = std::dynamic_pointer_cast<ProductPlan>(alt.plan);
+      if (product != nullptr &&
+          product->GetHashJoinMode() == HashJoinMode::kInMemory) {
+        return std::make_pair(std::move(product), alt.estimated_rows);
+      }
+    }
+    return std::nullopt;
+  };
+
+  const auto unfiltered = apply_in_memory(equi);
+  const auto left_only = apply_in_memory(
+      BinaryExpressionExp(equi, BinaryOperation::kAnd, left_pred));
+  const auto right_only = apply_in_memory(
+      BinaryExpressionExp(equi, BinaryOperation::kAnd, right_pred));
+  const auto both = apply_in_memory(BinaryExpressionExp(
+      BinaryExpressionExp(equi, BinaryOperation::kAnd, left_pred),
+      BinaryOperation::kAnd, right_pred));
+
+  ASSERT_TRUE(unfiltered.has_value());
+  ASSERT_TRUE(left_only.has_value());
+  ASSERT_TRUE(right_only.has_value());
+  ASSERT_TRUE(both.has_value());
+  EXPECT_NE(std::dynamic_pointer_cast<SelectionPlan>(left_only->first->Left()),
+            nullptr);
+  EXPECT_EQ(std::dynamic_pointer_cast<SelectionPlan>(left_only->first->Right()),
+            nullptr);
+  EXPECT_GT(left_only->second, 0.0);
+  EXPECT_LT(left_only->second, unfiltered->second * 0.5);
+  EXPECT_EQ(std::dynamic_pointer_cast<SelectionPlan>(right_only->first->Left()),
+            nullptr);
+  EXPECT_NE(
+      std::dynamic_pointer_cast<SelectionPlan>(right_only->first->Right()),
+      nullptr);
+  EXPECT_GT(right_only->second, 0.0);
+  EXPECT_LT(right_only->second, unfiltered->second * 0.3);
+  EXPECT_NE(std::dynamic_pointer_cast<SelectionPlan>(both->first->Left()),
+            nullptr);
+  EXPECT_NE(std::dynamic_pointer_cast<SelectionPlan>(both->first->Right()),
+            nullptr);
+  EXPECT_GT(both->second, 0.0);
+  EXPECT_LT(both->second, right_only->second);
+  EXPECT_LT(both->second, left_only->second);
   ASSERT_SUCCESS(context.PreCommit());
 }
 

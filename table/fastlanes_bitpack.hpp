@@ -47,13 +47,6 @@ void UnpackTile1024ForI64Scalar(const uint8_t* src, unsigned bw,
                                              unsigned bw,
                                              uint32_t local_idx) noexcept;
 
-// Fused SIMD range filter on a unit-stride 1024-value FastLanes tile (bw in
-// 1..32): appends `base_row + i` to `out_rows` for every i in [0, 1023] where
-// `ulo <= delta[i] <= uhi`. Returns the number of matching rows appended.
-size_t FilterRangeTile1024U32(const uint8_t* tile_src, unsigned bw,
-                              uint32_t ulo, uint32_t uhi, uint32_t base_row,
-                              uint32_t* out_rows) noexcept;
-
 }  // namespace tinylamb::fastlanes
 
 #endif  // TINYLAMB_TABLE_FASTLANES_BITPACK_HPP

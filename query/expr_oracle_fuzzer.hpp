@@ -9,14 +9,14 @@
 #include <string_view>
 #include <vector>
 
-#include "expression/expr_simplify_oracle.hpp"
+#include "expression/expr_simplify_fuzzer_oracle.hpp"
 
 namespace tinylamb {
 
 // Expression-oracle fuzzing of scalar simplification and evaluation.
 //
 // Each iteration derives a deterministic seed, generates one complex scalar
-// expression (expression/expr_simplify_oracle.hpp), and checks three
+// expression (expression/expr_simplify_fuzzer_oracle.hpp), and checks three
 // identities:
 //
 //   (a) rewrite equivalence: the Expression tree evaluates identically
@@ -129,6 +129,13 @@ std::string RunRowExprOracleIteration(std::mt19937& rng, bool verbose,
 
 std::string ReplayRowExprOracleTrace(const RowExprOracleTrace& trace,
                                      bool verbose = false);
+
+// Evaluates Oracle 1 (null-rejection soundness) for `seed` without creating a
+// database; sets `*null_reject_verified` when at least one NULL row was tested
+// under a claimed null-rejection column, and returns "" on soundness pass.
+std::string VerifyRowNullRejectionForSeed(uint32_t seed,
+                                          const ExprGenConfig& config,
+                                          bool* null_reject_verified);
 
 }  // namespace tinylamb
 

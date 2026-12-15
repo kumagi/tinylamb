@@ -6,9 +6,9 @@
 #include <utility>
 #include <vector>
 
+#include "common/value_type.hpp"
 #include "expression/expression.hpp"
 #include "type/type.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 

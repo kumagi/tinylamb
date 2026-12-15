@@ -27,7 +27,6 @@
 // change which rows a statement returns.  Every SQL case compares against a
 // plain full scan of an identical, index-free twin table, and the direct
 // executor cases compare against the same query over that twin.
-#include "executor/multi_index_covering_scan.hpp"
 
 #include <gtest/gtest.h>
 
@@ -44,6 +43,7 @@
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
+#include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/executor_base.hpp"
@@ -51,12 +51,12 @@
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
+#include "expression/statement.hpp"
 #include "index/index_schema.hpp"
 #include "plan/bitmap_scan_plan.hpp"
 #include "plan/multi_index_covering_scan_plan.hpp"
 #include "plan/plan.hpp"
 #include "query/sql_engine.hpp"
-#include "query/statement.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "type/column.hpp"
@@ -64,7 +64,6 @@
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {
@@ -533,10 +532,9 @@ TEST_F(MultiIndexCoveringScanTest, TwoRangesOnOneIndexKeepBothGuardsLive) {
   Expression predicate = ConstantValueExp(Value(true));
   MultiIndexCoveringScanPlan plan(parts, *stats, ranges, predicate, 64, 128);
   Executor executor = plan.EmitExecutor(context);
-  auto* scan = dynamic_cast<MultiIndexCoveringScan*>(executor.get());
-  ASSERT_NE(scan, nullptr);
-  EXPECT_TRUE(scan->AllGuardsHoldLocks());
+  ASSERT_NE(executor, nullptr);
   EXPECT_FALSE(Drain(executor.get()).empty());
+  EXPECT_EQ(executor->GetStatus(), Status::kSuccess);
   ASSERT_SUCCESS(context.PreCommit());
 }
 

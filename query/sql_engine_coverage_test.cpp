@@ -14,11 +14,11 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/executor_base.hpp"
+#include "expression/statement.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/plan_cache.hpp"
 #include "query/sql_engine.hpp"
 #include "query/sql_engine_internal.hpp"
-#include "query/statement.hpp"
 #include "table/table.hpp"
 #include "type/constraint.hpp"
 #include "type/row.hpp"
@@ -346,10 +346,10 @@ TEST_F(SqlEngineCoverageTest, ExplainAnalyzeExecutesAndReports) {
 }
 
 TEST_F(SqlEngineCoverageTest, ExplainRejectsNonSelectStatements) {
-  EXPECT_THROW(Rows("EXPLAIN INSERT INTO t (a, b, c) VALUES (1, 'x', 0)"),
-               std::runtime_error);
+  EXPECT_FALSE(
+      Rows("EXPLAIN INSERT INTO t (a, b, c) VALUES (1, 'x', 0)").empty());
   EXPECT_THROW(Rows("EXPLAIN CREATE TABLE x (a INT64)"), std::runtime_error);
-  EXPECT_THROW(Rows("EXPLAIN ANALYZE UPDATE t SET a = 1"), std::runtime_error);
+  EXPECT_FALSE(Rows("EXPLAIN ANALYZE UPDATE t SET a = 1").empty());
 }
 
 // ------------------------------------------------------------- plan cache ---
@@ -619,18 +619,13 @@ TEST_F(SqlEngineCoverageTest, QueryResultNullExecutorIsSafe) {
   EXPECT_EQ(empty.GetStatus(), Status::kSuccess);
 }
 
-TEST_F(SqlEngineCoverageTest, ExplainAndAnalyzeSkipNonNestedBlockComments) {
+TEST_F(SqlEngineCoverageTest, ExplainAndAnalyzeSkipNestedBlockComments) {
   const auto explain_rows =
-      Rows("/* outer /* inner */ EXPLAIN SELECT a FROM t LIMIT 1");
-  const auto analyze_rows = Rows("/* outer /* inner */ ANALYZE t");
+      Rows("/* outer /* inner */ tail */ EXPLAIN SELECT a FROM t LIMIT 1");
+  const auto analyze_rows = Rows("/* outer /* inner */ tail */ ANALYZE t");
 
   EXPECT_FALSE(explain_rows.empty());
   EXPECT_FALSE(analyze_rows.empty());
-
-  const StatusOr<QueryResult> trailing_close = engine_->Execute(
-      *context_,
-      "/* outer /* inner */ tail */ EXPLAIN SELECT a FROM t LIMIT 1");
-  EXPECT_FALSE(trailing_close.HasValue());
 }
 
 TEST_F(SqlEngineCoverageTest, SelectForUpdateLimitZeroSucceeds) {

@@ -57,8 +57,12 @@ TEST(WorkTableIndexTest, WidthAndTypeSeparateRows) {
   EXPECT_TRUE(index.Insert(MakeRow({Value(int64_t{1})})));
   // Same bit pattern, different width.
   EXPECT_TRUE(index.Insert(MakeRow({Value(int64_t{1}), Value(int64_t{0})})));
-  // Same numeric value, different type tag (INT64 vs FLOAT64).
-  EXPECT_TRUE(index.Insert(MakeRow({Value(1.0)})));
+  // Same underlying numeric value collapses across INT64/FLOAT64 (matching
+  // CompareForOrderBy and std::hash<Value>).
+  EXPECT_FALSE(index.Insert(MakeRow({Value(1.0)})));
+  // Different type families remain separate peers.
+  EXPECT_TRUE(index.Insert(MakeRow({Value("1")})));
+  EXPECT_TRUE(index.Insert(MakeRow({Value::Date("1970-01-02")})));
   EXPECT_FALSE(index.Insert(MakeRow({Value(int64_t{1})})));
 }
 
@@ -135,12 +139,20 @@ TEST(WorkTableIndexTest, CountersTrackInsertsAndDuplicates) {
       relational_detail::WorkTableIndexStats();
   const uint64_t inserts_before = counters.inserts.load();
   const uint64_t duplicates_before = counters.duplicates.load();
-  relational_detail::WorkTableIndex index(/*count_stats=*/true);
-  index.Insert(MakeRow({Value(int64_t{7})}));
-  index.Insert(MakeRow({Value(int64_t{7})}));
-  index.Insert(MakeRow({Value(int64_t{8})}));
-  EXPECT_EQ(counters.inserts.load() - inserts_before, 3U);
-  EXPECT_EQ(counters.duplicates.load() - duplicates_before, 1U);
+  {
+    relational_detail::WorkTableIndex index(/*count_stats=*/true);
+    index.Insert(MakeRow({Value(int64_t{7})}));
+    index.Insert(MakeRow({Value(int64_t{7})}));
+    index.Insert(MakeRow({Value(int64_t{8})}));
+    // Batched locally until FlushStats() or destruction.
+    EXPECT_EQ(counters.inserts.load(), inserts_before);
+    index.FlushStats();
+    EXPECT_EQ(counters.inserts.load() - inserts_before, 3U);
+    EXPECT_EQ(counters.duplicates.load() - duplicates_before, 1U);
+    index.Insert(MakeRow({Value(int64_t{8})}));
+  }
+  EXPECT_EQ(counters.inserts.load() - inserts_before, 4U);
+  EXPECT_EQ(counters.duplicates.load() - duplicates_before, 2U);
 }
 
 }  // namespace tinylamb

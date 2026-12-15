@@ -16,19 +16,23 @@
 
 #include "recovery/recovery_manager.hpp"
 
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
+#include <mutex>
+#include <span>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/crc32c.hpp"
 #include "common/memory_budget.hpp"
 #include "common/random_string.hpp"
-#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
 #include "gtest/gtest.h"
@@ -171,10 +175,6 @@ class RecoveryManagerTest : public ::testing::Test {
 // Both end queries distinguish a missing directory from an empty WAL.
 TEST(RecoveryManagerLogEndStatus, PropagatesIoFailure) {
   const std::string dir = "recovery_logend_" + RandomString();
-  const ScopeExit cleanup_dir([&] {
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
-  });
   const std::string missing = dir + "/nested/nope.log";
   {
     RecoveryManager rm(missing, nullptr);
@@ -204,6 +204,8 @@ TEST(RecoveryManagerLogEndStatus, PropagatesIoFailure) {
     ASSIGN_OR_ASSERT_FAIL(lsn_t, end, rm.LogEndStatus());
     EXPECT_EQ(end, 1234U);
   }
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
 }
 
 TEST_F(RecoveryManagerTest, TornTailWithoutLoggerIsNotReportedRepaired) {
@@ -1410,6 +1412,632 @@ TEST_F(RecoveryManagerTest, ZeroByteMiddleFixedSegmentRejectedAsCorrupt) {
 
   std::ignore = std::remove((prefix + ".db").c_str());
   RemoveLogAndSegments(log_path);
+}
+
+TEST_F(RecoveryManagerTest,
+       MultiSegmentBufferedTwoPassRecoveryWithPreRollAndTornTail) {
+  const std::string prefix = "rm_buf_2pass_" + RandomString();
+  const std::string log_path = prefix + ".log";
+  // Use 64 KiB segments so >2.5 MiB of WAL records span ~45 segments,
+  // exercising both multi-segment parallel Pass 1, pre-roll zero-padding,
+  // read-ahead refills, uncommitted losers, and torn-tail truncation.
+  constexpr size_t kSeg = size_t{64} << 10;
+  constexpr int kCommittedTxns = 40;
+  constexpr int kPagesPerTxn = 16;
+  constexpr int kRowsPerPage = 4;
+  const std::string payload_pad(800, 'p');
+  std::vector<page_id_t> committed_pids;
+  committed_pids.reserve(kCommittedTxns * kPagesPerTxn);
+  page_id_t loser_pid = 0;
+  lsn_t clean_end = 0;
+
+  {
+    auto pm = PageManager::Create(prefix + ".db", 128, false).MoveValue();
+    auto logger =
+        Logger::Create(log_path, size_t{1} << 20, 1, kSeg, false).MoveValue();
+    RecoveryManager rm(log_path, pm->GetPool(), kSeg);
+    rm.SetLogger(logger.get());
+    TransactionManager tm(pm.get(), logger.get(), &rm);
+
+    for (int t = 0; t < kCommittedTxns; ++t) {
+      Transaction tx = tm.Begin();
+      for (int p = 0; p < kPagesPerTxn; ++p) {
+        ASSIGN_OR_ASSERT_FAIL(PageRef, page,
+                              pm->AllocateNewPage(tx, PageType::kRowPage));
+        committed_pids.push_back(page->PageID());
+        for (int r = 0; r < kRowsPerPage; ++r) {
+          const std::string row = "t" + std::to_string(t) + "_p" +
+                                  std::to_string(p) + "_r" + std::to_string(r) +
+                                  "_" + payload_pad;
+          ASSERT_TRUE(page->Insert(tx, row).HasValue());
+        }
+        page.PageUnlock();
+      }
+      ASSERT_SUCCESS(tx.PreCommit());
+    }
+
+    Transaction loser = tm.Begin();
+    ASSIGN_OR_ASSERT_FAIL(PageRef, lp,
+                          pm->AllocateNewPage(loser, PageType::kRowPage));
+    loser_pid = lp->PageID();
+    ASSERT_TRUE(lp->Insert(loser, "loser_" + payload_pad).HasValue());
+    lp.PageUnlock();
+    ASSERT_SUCCESS(logger->WaitForDurable(logger->BufferedLSN()));
+    clean_end = logger->BufferedLSN();
+    // Finish the logger before `loser` goes out of scope to simulate a crash
+    // before any abort record reaches the WAL.
+    ASSERT_SUCCESS(logger->Finish());
+  }
+
+  bool any_seg = false;
+  ASSIGN_OR_ASSERT_FAIL(uint64_t, highest_seg,
+                        Logger::FindHighestSegment(log_path, &any_seg));
+  ASSERT_TRUE(any_seg);
+  ASSERT_GT(highest_seg, 20U);
+
+  const std::string torn_rec =
+      LogRecord::InsertingLogRecord(0, 999999, 1, 0, std::string(120, 'q'))
+          .Serialize();
+  {
+    std::ofstream tail_out(Logger::SegmentPath(log_path, highest_seg),
+                           std::ios::binary | std::ios::app);
+    ASSERT_TRUE(tail_out.good());
+    tail_out.write(torn_rec.data(),
+                   static_cast<std::streamsize>(torn_rec.size() / 2));
+    ASSERT_TRUE(tail_out.good());
+  }
+
+  {
+    auto pm = PageManager::Create(prefix + ".db", 128, false).MoveValue();
+    auto logger =
+        Logger::Create(log_path, size_t{1} << 20, 1, kSeg, false).MoveValue();
+    RecoveryManager rm(log_path, pm->GetPool(), kSeg);
+    rm.SetLogger(logger.get());
+    TransactionManager tm(pm.get(), logger.get(), &rm);
+
+    ASSERT_SUCCESS(rm.RecoverFrom(0, &tm));
+    EXPECT_TRUE(rm.RecoveryTornTailTruncated());
+    EXPECT_EQ(logger->BufferedLSN(), clean_end);
+
+    Transaction verify = tm.Begin();
+    for (int t = 0; t < kCommittedTxns; ++t) {
+      const page_id_t first_pid =
+          committed_pids[static_cast<size_t>(t * kPagesPerTxn)];
+      ASSIGN_OR_ASSERT_FAIL(PageRef, page, pm->GetPage(first_pid));
+      ASSIGN_OR_ASSERT_FAIL(std::string_view, first_row, page->Read(verify, 0));
+      EXPECT_TRUE(first_row.starts_with("t" + std::to_string(t) + "_p0_r0_"));
+      ASSIGN_OR_ASSERT_FAIL(std::string_view, last_row,
+                            page->Read(verify, kRowsPerPage - 1));
+      EXPECT_TRUE(last_row.starts_with("t" + std::to_string(t) + "_p0_r" +
+                                       std::to_string(kRowsPerPage - 1) + "_"));
+      page.PageUnlock();
+    }
+    EXPECT_FALSE(pm->GetPage(loser_pid).HasValue());
+    ASSERT_SUCCESS(verify.PreCommit());
+    ASSERT_SUCCESS(logger->Finish());
+  }
+
+  std::ignore = std::remove((prefix + ".db").c_str());
+  RemoveLogAndSegments(log_path);
+}
+
+TEST_F(RecoveryManagerTest, ReadFdLruCacheHoldsMoreThanEightSegmentsNoThrash) {
+  const std::string prefix = "rm_fd_lru_" + RandomString();
+  const std::string log_path = prefix + ".log";
+  constexpr size_t kSeg = 256;
+  constexpr size_t kHotSegments = 24;
+  constexpr size_t kTotalSegments = 72;
+  std::vector<lsn_t> seg_lsns;
+  seg_lsns.reserve(kTotalSegments);
+
+  {
+    auto logger = Logger::Create(log_path, 4096, 1, kSeg, false).MoveValue();
+    const std::string rec_bytes =
+        LogRecord::InsertingLogRecord(0, 1, 1, 0, std::string(150, 'x'))
+            .Serialize();
+    ASSERT_GT(rec_bytes.size(), kSeg / 2);
+    ASSERT_LT(rec_bytes.size(), kSeg);
+    for (size_t s = 0; s < kTotalSegments; ++s) {
+      ASSIGN_OR_ASSERT_FAIL(lsn_t, lsn, logger->AddLog(rec_bytes));
+      seg_lsns.push_back(lsn);
+    }
+    ASSERT_SUCCESS(logger->WaitForDurable(logger->BufferedLSN()));
+    ASSERT_SUCCESS(logger->Finish());
+  }
+
+  RecoveryManager rm(log_path, nullptr, kSeg);
+  LogRecord rec;
+  for (size_t pass = 0; pass < 3; ++pass) {
+    for (size_t s = 0; s < kHotSegments; ++s) {
+      ASSERT_TRUE(rm.ReadLog(seg_lsns[s], &rec));
+    }
+  }
+
+  EXPECT_EQ(rm.CachedReadFdCountForTest(), kHotSegments);
+  EXPECT_EQ(rm.ReadFdOpenCountForTest(), kHotSegments);
+
+  for (size_t s = 0; s < kTotalSegments; ++s) {
+    ASSERT_TRUE(rm.ReadLog(seg_lsns[s], &rec));
+  }
+
+  EXPECT_EQ(rm.CachedReadFdCountForTest(), RecoveryManager::kMaxCachedReadFds);
+  const uint64_t opens_before_mru = rm.ReadFdOpenCountForTest();
+  ASSERT_TRUE(rm.ReadLog(seg_lsns.back(), &rec));
+  EXPECT_EQ(rm.ReadFdOpenCountForTest(), opens_before_mru);
+
+  RemoveLogAndSegments(log_path);
+}
+
+class ScopedLogCleanup {
+ public:
+  explicit ScopedLogCleanup(std::string log_path) : path(std::move(log_path)) {}
+  ScopedLogCleanup(const ScopedLogCleanup&) = delete;
+  ScopedLogCleanup& operator=(const ScopedLogCleanup&) = delete;
+  ScopedLogCleanup(ScopedLogCleanup&&) = delete;
+  ScopedLogCleanup& operator=(ScopedLogCleanup&&) = delete;
+  ~ScopedLogCleanup() { RemoveLogAndSegments(path); }
+
+  std::string path;
+};
+
+TEST_F(RecoveryManagerTest,
+       ReadWalRecordsAtLsnsSkipsIntraAndCrossSegmentGapsAndCorruptSkips) {
+  ScopedLogCleanup cleanup(prefix_ + "-sparse.log");
+  const std::string& log_path = cleanup.path;
+  constexpr size_t kSeg = size_t{4} << 20;
+  constexpr txn_id_t kTargetTxn = 42;
+  constexpr txn_id_t kForeignTxn = 99;
+  const std::string foreign_payload(size_t{700} << 10, 'f');
+
+  std::vector<LogRecord> expected_records;
+  std::vector<lsn_t> target_lsns;
+  lsn_t corrupt_gap_lsn = 0;
+  lsn_t seg1_corrupt_lsn = 0;
+  lsn_t end_lsn = 0;
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(
+        std::unique_ptr<Logger>, logger,
+        Logger::Create(log_path, size_t{1} << 20, 1, kSeg, false));
+
+    const LogRecord r0 = LogRecord::BeginLogRecord(0, kTargetTxn);
+    ASSIGN_OR_ASSERT_FAIL(lsn_t, lsn0, logger->AddLog(r0.Serialize()));
+    expected_records.push_back(r0);
+    target_lsns.push_back(lsn0);
+
+    for (int i = 0; i < 4; ++i) {
+      const LogRecord foreign =
+          LogRecord::InsertingLogRecord(0, kForeignTxn, 1, i, foreign_payload);
+      ASSIGN_OR_ASSERT_FAIL(lsn_t, flsn, logger->AddLog(foreign.Serialize()));
+      if (i == 0) {
+        corrupt_gap_lsn = flsn;
+      }
+    }
+
+    const LogRecord r1 = LogRecord::InsertingLogRecord(
+        lsn0, kTargetTxn, 7, 1, "intra_seg_after_readahead_jump");
+    ASSIGN_OR_ASSERT_FAIL(lsn_t, lsn1, logger->AddLog(r1.Serialize()));
+    ASSERT_EQ(Logger::SegmentIndex(lsn1, kSeg), 0U);
+    ASSERT_GT(lsn1, size_t{2} << 20);
+    expected_records.push_back(r1);
+    target_lsns.push_back(lsn1);
+
+    const LogRecord r2 = LogRecord::UpdatingLogRecord(lsn1, kTargetTxn, 7, 2,
+                                                      "new_val", "old_val");
+    ASSIGN_OR_ASSERT_FAIL(lsn_t, lsn2, logger->AddLog(r2.Serialize()));
+    ASSERT_EQ(Logger::SegmentIndex(lsn2, kSeg), 0U);
+    expected_records.push_back(r2);
+    target_lsns.push_back(lsn2);
+
+    int foreign_seq = 10;
+    while (Logger::SegmentIndex(logger->BufferedLSN(), kSeg) < 2) {
+      const LogRecord foreign = LogRecord::InsertingLogRecord(
+          0, kForeignTxn, 1, foreign_seq++, foreign_payload);
+      ASSIGN_OR_ASSERT_FAIL(lsn_t, flsn, logger->AddLog(foreign.Serialize()));
+      if (Logger::SegmentIndex(flsn, kSeg) == 1 && seg1_corrupt_lsn == 0) {
+        seg1_corrupt_lsn = flsn;
+      }
+    }
+    ASSERT_NE(seg1_corrupt_lsn, 0U);
+
+    const LogRecord r3 = LogRecord::CommitLogRecord(lsn2, kTargetTxn);
+    ASSIGN_OR_ASSERT_FAIL(lsn_t, lsn3, logger->AddLog(r3.Serialize()));
+    ASSERT_EQ(Logger::SegmentIndex(lsn3, kSeg), 2U);
+    expected_records.push_back(r3);
+    target_lsns.push_back(lsn3);
+
+    end_lsn = logger->BufferedLSN();
+    ASSERT_SUCCESS(logger->WaitForDurable(end_lsn));
+    ASSERT_SUCCESS(logger->Finish());
+  }
+
+  {
+    std::fstream seg0(Logger::SegmentPath(log_path, 0),
+                      std::ios::in | std::ios::out | std::ios::binary);
+    ASSERT_TRUE(seg0.good());
+    seg0.seekp(static_cast<std::streamoff>(corrupt_gap_lsn));
+    const std::string junk(64, '\x5a');
+    seg0.write(junk.data(), static_cast<std::streamsize>(junk.size()));
+    ASSERT_TRUE(seg0.good());
+  }
+  {
+    std::fstream seg1(Logger::SegmentPath(log_path, 1),
+                      std::ios::in | std::ios::out | std::ios::binary);
+    ASSERT_TRUE(seg1.good());
+    seg1.seekp(static_cast<std::streamoff>(seg1_corrupt_lsn % kSeg));
+    const std::string junk(64, '\x7f');
+    seg1.write(junk.data(), static_cast<std::streamsize>(junk.size()));
+    ASSERT_TRUE(seg1.good());
+  }
+
+  RecoveryManager rm(log_path, nullptr, kSeg);
+  std::vector<lsn_t> got_lsns;
+  std::vector<LogRecord> got_records;
+  std::vector<size_t> got_sizes;
+  constexpr lsn_t kSentinelFailedLsn = std::numeric_limits<lsn_t>::max();
+  lsn_t failed_lsn = kSentinelFailedLsn;
+
+  const auto sparse_step = rm.ReadWalRecordsAtLsns(
+      target_lsns, end_lsn,
+      [&](lsn_t rec_lsn, LogRecord& rec, size_t bytes) {
+        got_lsns.push_back(rec_lsn);
+        got_records.push_back(rec);
+        got_sizes.push_back(bytes);
+        return true;
+      },
+      &failed_lsn);
+
+  EXPECT_EQ(sparse_step, RecoveryManager::WalScanStep::kRecord);
+  EXPECT_EQ(failed_lsn, kSentinelFailedLsn);
+  EXPECT_EQ(got_lsns, target_lsns);
+  EXPECT_EQ(got_records, expected_records);
+  ASSERT_EQ(got_sizes.size(), expected_records.size());
+  for (size_t i = 0; i < expected_records.size(); ++i) {
+    EXPECT_EQ(got_sizes[i], expected_records[i].Size());
+  }
+  EXPECT_EQ(rm.ReadFdOpenCountForTest(), 2U);
+
+  lsn_t walk_failed_lsn = kSentinelFailedLsn;
+  const auto full_walk_step = rm.WalkWalRecordsForward(
+      0, end_lsn, [](lsn_t, LogRecord&, size_t) {}, &walk_failed_lsn);
+
+  EXPECT_EQ(full_walk_step, RecoveryManager::WalScanStep::kCorrupt);
+  EXPECT_EQ(walk_failed_lsn, corrupt_gap_lsn);
+}
+
+TEST_F(RecoveryManagerTest, ReadWalRecordsAtLsnsReadsMixedDiskAndRingBuffer) {
+  ScopedLogCleanup cleanup(prefix_ + "-sparse-ring.log");
+  const std::string& log_path = cleanup.path;
+  constexpr size_t kSeg = size_t{64} << 10;
+  constexpr txn_id_t kTargetTxn = 11;
+  constexpr txn_id_t kForeignTxn = 22;
+
+  ASSIGN_OR_ASSERT_FAIL(
+      std::unique_ptr<Logger>, logger,
+      Logger::Create(log_path, size_t{64} << 10, 1, kSeg, false));
+  struct SyncPauseGate {
+    SyncPauseGate() = default;
+    SyncPauseGate(const SyncPauseGate&) = delete;
+    SyncPauseGate& operator=(const SyncPauseGate&) = delete;
+    SyncPauseGate(SyncPauseGate&&) = delete;
+    SyncPauseGate& operator=(SyncPauseGate&&) = delete;
+    ~SyncPauseGate() { Release(); }
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool armed = false;
+    bool entered = false;
+    bool released = false;
+
+    void Release() {
+      {
+        std::scoped_lock lk(mu);
+        armed = false;
+        released = true;
+      }
+      cv.notify_all();
+      Logger::SetBeforeSyncHookForTest({});
+    }
+  } gate;
+
+  const LogRecord r0 = LogRecord::BeginLogRecord(0, kTargetTxn);
+  ASSIGN_OR_ASSERT_FAIL(lsn_t, lsn0, logger->AddLog(r0.Serialize()));
+  const LogRecord foreign_disk = LogRecord::InsertingLogRecord(
+      0, kForeignTxn, 1, 0, std::string(120, 'd'));
+  ASSERT_TRUE(logger->AddLog(foreign_disk.Serialize()).HasValue());
+  ASSERT_SUCCESS(logger->WaitForDurable(logger->BufferedLSN()));
+
+  Logger::SetBeforeSyncHookForTest([&](int) {
+    std::unique_lock lk(gate.mu);
+    if (!gate.armed) {
+      return 0;
+    }
+    gate.armed = false;
+    gate.entered = true;
+    gate.cv.notify_all();
+    gate.cv.wait(lk, [&] { return gate.released; });
+    return 0;
+  });
+  {
+    std::scoped_lock lk(gate.mu);
+    gate.armed = true;
+  }
+  const LogRecord trigger_sync = LogRecord::BeginLogRecord(0, kForeignTxn + 1);
+  ASSERT_TRUE(logger->AddLog(trigger_sync.Serialize()).HasValue());
+  {
+    std::unique_lock lk(gate.mu);
+    gate.cv.wait(lk, [&] { return gate.entered; });
+  }
+
+  const LogRecord r1 = LogRecord::InsertingLogRecord(lsn0, kTargetTxn, 3, 0,
+                                                     "in_ring_buffer_first");
+  ASSIGN_OR_ASSERT_FAIL(lsn_t, lsn1, logger->AddLog(r1.Serialize()));
+  const LogRecord foreign_ring = LogRecord::InsertingLogRecord(
+      0, kForeignTxn, 1, 1, std::string(180, 'r'));
+  ASSERT_TRUE(logger->AddLog(foreign_ring.Serialize()).HasValue());
+  const LogRecord r2 = LogRecord::CommitLogRecord(lsn1, kTargetTxn);
+  ASSIGN_OR_ASSERT_FAIL(lsn_t, lsn2, logger->AddLog(r2.Serialize()));
+  const lsn_t end_lsn = logger->BufferedLSN();
+  // r0 is durable on disk while [lsn1, end_lsn) has not even reached pwrite yet
+  // (CommitLSN/flushed_lsn_ == lsn1 is expected when trigger_sync was written
+  // right before parking in before_sync_hook).
+  ASSERT_GE(logger->CommittedLSN(), lsn0 + r0.Serialize().size());
+  ASSERT_LE(logger->CommittedLSN(), lsn1);
+  ASSERT_LT(lsn1, end_lsn);
+  const std::vector<lsn_t> lsns{lsn0, lsn1, lsn2};
+  const std::vector<LogRecord> expected{r0, r1, r2};
+
+  RecoveryManager rm_attached(log_path, nullptr, kSeg);
+  rm_attached.SetLogger(logger.get());
+  std::vector<LogRecord> got_attached;
+  const auto step_attached = rm_attached.ReadWalRecordsAtLsns(
+      lsns, end_lsn, [&](lsn_t, LogRecord& rec, size_t) {
+        got_attached.push_back(rec);
+        return true;
+      });
+
+  RecoveryManager rm_fallback(log_path, nullptr, kSeg);
+  std::vector<LogRecord> got_fallback;
+  const auto step_fallback = rm_fallback.ReadWalRecordsAtLsns(
+      lsns, end_lsn,
+      [&](lsn_t, LogRecord& rec, size_t) {
+        got_fallback.push_back(rec);
+        return true;
+      },
+      nullptr, logger.get());
+
+  EXPECT_EQ(step_attached, RecoveryManager::WalScanStep::kRecord);
+  EXPECT_EQ(got_attached, expected);
+  EXPECT_EQ(step_fallback, RecoveryManager::WalScanStep::kRecord);
+  EXPECT_EQ(got_fallback, expected);
+
+  gate.Release();
+  ASSERT_SUCCESS(logger->Finish());
+}
+
+TEST_F(RecoveryManagerTest,
+       ReadWalRecordsAtLsnsHandlesEmptyEarlyStopAndErrors) {
+  ScopedLogCleanup cleanup(prefix_ + "-sparse-errors.log");
+  ScopedLogCleanup preroll_cleanup(prefix_ + "-sparse-preroll.log");
+  const std::string& log_path = cleanup.path;
+  constexpr size_t kSeg = 4096;
+
+  const LogRecord r0 = LogRecord::BeginLogRecord(0, 1);
+  const LogRecord r1 = LogRecord::InsertingLogRecord(0, 1, 2, 0, "payload");
+  const LogRecord r2 = LogRecord::CommitLogRecord(0, 1);
+  lsn_t lsn0 = 0;
+  lsn_t lsn1 = 0;
+  lsn_t lsn2 = 0;
+  lsn_t end_lsn = 0;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Logger>, logger,
+                          Logger::Create(log_path, 4096, 1, kSeg, false));
+    ASSIGN_OR_ASSERT_FAIL(lsn_t, p0, logger->AddLog(r0.Serialize()));
+    ASSIGN_OR_ASSERT_FAIL(lsn_t, p1, logger->AddLog(r1.Serialize()));
+    ASSIGN_OR_ASSERT_FAIL(lsn_t, p2, logger->AddLog(r2.Serialize()));
+    lsn0 = p0;
+    lsn1 = p1;
+    lsn2 = p2;
+    end_lsn = logger->BufferedLSN();
+    ASSERT_SUCCESS(logger->WaitForDurable(end_lsn));
+    ASSERT_SUCCESS(logger->Finish());
+  }
+
+  RecoveryManager rm(log_path, nullptr, kSeg);
+  constexpr lsn_t kSentinel = std::numeric_limits<lsn_t>::max();
+
+  lsn_t failed_empty = kSentinel;
+  bool empty_called = false;
+  const auto empty_step = rm.ReadWalRecordsAtLsns(
+      {}, end_lsn,
+      [&](lsn_t, LogRecord&, size_t) {
+        empty_called = true;
+        return true;
+      },
+      &failed_empty);
+
+  EXPECT_EQ(empty_step, RecoveryManager::WalScanStep::kRecord);
+  EXPECT_FALSE(empty_called);
+  EXPECT_EQ(failed_empty, kSentinel);
+
+  std::vector<lsn_t> early_lsns;
+  lsn_t failed_early = kSentinel;
+  const std::vector<lsn_t> stop_input{lsn0, lsn1, lsn2};
+  const auto early_step = rm.ReadWalRecordsAtLsns(
+      stop_input, end_lsn,
+      [&](lsn_t rec_lsn, LogRecord&, size_t) {
+        early_lsns.push_back(rec_lsn);
+        return rec_lsn != lsn1;
+      },
+      &failed_early);
+
+  EXPECT_EQ(early_step, RecoveryManager::WalScanStep::kRecord);
+  EXPECT_EQ(early_lsns, (std::vector<lsn_t>{lsn0, lsn1}));
+  EXPECT_EQ(failed_early, kSentinel);
+
+  lsn_t failed_oob_eq = kSentinel;
+  const std::vector<lsn_t> oob_eq_input{lsn0, end_lsn};
+  const auto oob_eq_step = rm.ReadWalRecordsAtLsns(
+      oob_eq_input, end_lsn, [](lsn_t, LogRecord&, size_t) { return true; },
+      &failed_oob_eq);
+
+  EXPECT_EQ(oob_eq_step, RecoveryManager::WalScanStep::kCorrupt);
+  EXPECT_EQ(failed_oob_eq, end_lsn);
+
+  lsn_t failed_oob_gt = kSentinel;
+  const std::vector<lsn_t> oob_gt_input{end_lsn + 16};
+  const auto oob_gt_step = rm.ReadWalRecordsAtLsns(
+      oob_gt_input, end_lsn, [](lsn_t, LogRecord&, size_t) { return true; },
+      &failed_oob_gt);
+
+  EXPECT_EQ(oob_gt_step, RecoveryManager::WalScanStep::kCorrupt);
+  EXPECT_EQ(failed_oob_gt, end_lsn + 16);
+
+  lsn_t failed_truncated = kSentinel;
+  const std::vector<lsn_t> truncated_input{lsn0, lsn1};
+  const auto truncated_step = rm.ReadWalRecordsAtLsns(
+      truncated_input, lsn1 + 10,
+      [](lsn_t, LogRecord&, size_t) { return true; }, &failed_truncated);
+
+  EXPECT_EQ(truncated_step, RecoveryManager::WalScanStep::kCorrupt);
+  EXPECT_EQ(failed_truncated, lsn1);
+
+  lsn_t failed_unsorted = kSentinel;
+  const std::vector<lsn_t> unsorted_input{lsn1, lsn0};
+  const auto unsorted_step = rm.ReadWalRecordsAtLsns(
+      unsorted_input, end_lsn, [](lsn_t, LogRecord&, size_t) { return true; },
+      &failed_unsorted);
+
+  EXPECT_EQ(unsorted_step, RecoveryManager::WalScanStep::kCorrupt);
+  EXPECT_EQ(failed_unsorted, lsn0);
+
+  lsn_t failed_unavail = kSentinel;
+  const std::vector<lsn_t> unavail_input{lsn0, end_lsn + 64};
+  const auto unavail_step = rm.ReadWalRecordsAtLsns(
+      unavail_input, end_lsn + 1024,
+      [](lsn_t, LogRecord&, size_t) { return true; }, &failed_unavail);
+
+  EXPECT_EQ(unavail_step, RecoveryManager::WalScanStep::kUnavailable);
+  EXPECT_EQ(failed_unavail, end_lsn + 64);
+
+  {
+    std::fstream seg0(log_path,
+                      std::ios::in | std::ios::out | std::ios::binary);
+    ASSERT_TRUE(seg0.good());
+    seg0.seekp(static_cast<std::streamoff>(lsn1));
+    const std::string corrupt(8, '\xff');
+    seg0.write(corrupt.data(), static_cast<std::streamsize>(corrupt.size()));
+    ASSERT_TRUE(seg0.good());
+  }
+  lsn_t failed_corrupt = kSentinel;
+  const std::vector<lsn_t> corrupt_input{lsn0, lsn1, lsn2};
+  const auto corrupt_step = rm.ReadWalRecordsAtLsns(
+      corrupt_input, end_lsn, [](lsn_t, LogRecord&, size_t) { return true; },
+      &failed_corrupt);
+
+  EXPECT_EQ(corrupt_step, RecoveryManager::WalScanStep::kCorrupt);
+  EXPECT_EQ(failed_corrupt, lsn1);
+
+  constexpr size_t kPrerollSeg = 128;
+  lsn_t preroll_pad_lsn = 0;
+  lsn_t preroll_end = 0;
+  {
+    ASSIGN_OR_ASSERT_FAIL(
+        std::unique_ptr<Logger>, logger,
+        Logger::Create(preroll_cleanup.path, 1024, 1, kPrerollSeg, false));
+    const std::string rec_bytes =
+        LogRecord::UpdatingLogRecord(0, 1, 0, 0, std::string(30, 'a'),
+                                     std::string(20, 'b'))
+            .Serialize();
+    ASSERT_GT(rec_bytes.size(), kPrerollSeg / 2);
+    ASSERT_LT(rec_bytes.size(), kPrerollSeg);
+    ASSERT_TRUE(logger->AddLog(rec_bytes).HasValue());
+    preroll_pad_lsn = logger->BufferedLSN();
+    ASSERT_TRUE(logger->AddLog(rec_bytes).HasValue());
+    preroll_end = logger->BufferedLSN();
+    ASSERT_SUCCESS(logger->WaitForDurable(preroll_end));
+    ASSERT_SUCCESS(logger->Finish());
+  }
+  RecoveryManager preroll_rm(preroll_cleanup.path, nullptr, kPrerollSeg);
+  lsn_t failed_pad = kSentinel;
+  const std::vector<lsn_t> pad_input{preroll_pad_lsn};
+  const auto pad_step = preroll_rm.ReadWalRecordsAtLsns(
+      pad_input, preroll_end, [](lsn_t, LogRecord&, size_t) { return true; },
+      &failed_pad);
+
+  EXPECT_EQ(pad_step, RecoveryManager::WalScanStep::kCorrupt);
+  EXPECT_EQ(failed_pad, preroll_pad_lsn);
+}
+
+TEST_F(RecoveryManagerTest,
+       ParallelMultiSegmentPass1AndPass2ReplaysOnlyCommits) {
+  ScopedLogCleanup cleanup(prefix_ + "-p2-multi.log");
+  const std::string db_path = prefix_ + "-p2-multi.db";
+  struct DbCleanup {
+    std::string path;
+    ~DbCleanup() {
+      std::error_code ec;
+      std::filesystem::remove(path, ec);
+    }
+  } db_cleanup{db_path};
+  constexpr size_t kSeg = 256;
+  constexpr page_id_t kPid = 1;
+  const std::string row_ok(40, 'k');
+  const std::string row_aborted(40, 'x');
+  lsn_t log_end = 0;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Logger>, logger,
+                          Logger::Create(cleanup.path, 4096, 1, kSeg, false));
+    for (txn_id_t txn = 1; txn <= 24; ++txn) {
+      ASSERT_TRUE(logger->AddLog(LogRecord::BeginLogRecord(0, txn).Serialize())
+                      .HasValue());
+      if (txn == 1) {
+        ASSERT_TRUE(logger
+                        ->AddLog(LogRecord::AllocatePageLogRecord(
+                                     0, txn, kPid, PageType::kRowPage)
+                                     .Serialize())
+                        .HasValue());
+      }
+      const bool commit = (txn % 3) != 0;
+      const std::string& val = commit ? row_ok : row_aborted;
+      ASSERT_TRUE(
+          logger
+              ->AddLog(LogRecord::InsertingLogRecord(
+                           0, txn, kPid, static_cast<slot_t>(txn - 1), val)
+                           .Serialize())
+              .HasValue());
+      if (commit) {
+        ASSERT_TRUE(
+            logger->AddLog(LogRecord::CommitLogRecord(0, txn).Serialize())
+                .HasValue());
+      } else {
+        ASSERT_TRUE(
+            logger->AddLog(LogRecord::AbortLogRecord(0, txn).Serialize())
+                .HasValue());
+      }
+    }
+    log_end = logger->BufferedLSN();
+    ASSERT_SUCCESS(logger->WaitForDurable(log_end));
+    ASSERT_GT(log_end, 16 * kSeg);
+    ASSERT_SUCCESS(logger->Finish());
+  }
+
+  // Use an isolated PageManager so Pass 2 replay does not inherit the fixture
+  // logger's durable waiter (bound to prefix_.log, whose LSN stops near 0).
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<PageManager>, pm,
+                        PageManager::Create(db_path, size_t{1} << 20, false));
+  RecoveryManager rm(cleanup.path, pm->GetPool(), kSeg);
+  ASSERT_SUCCESS(rm.RecoverFrom(0, nullptr));
+  EXPECT_EQ(pm->MaxCommittedTxnId(), 23U);
+  TransactionManager tm(pm.get(), nullptr, &rm);
+  Transaction verify = tm.Begin(/*read_only=*/true);
+  ASSIGN_OR_ASSERT_FAIL(PageRef, recovered_page, pm->GetPage(kPid));
+  ASSIGN_OR_ASSERT_FAIL(std::string_view, committed_row,
+                        recovered_page->Read(verify, 22));
+  EXPECT_EQ(committed_row, row_ok);
+  EXPECT_EQ(recovered_page->Read(verify, 23).GetStatus(), Status::kNotExists);
+  recovered_page.PageUnlock();
+  ASSERT_SUCCESS(verify.PreCommit());
 }
 
 }  // namespace

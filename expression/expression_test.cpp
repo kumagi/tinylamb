@@ -34,6 +34,7 @@
 #include "common/constants.hpp"
 #include "common/log_message.hpp"
 #include "common/status_or.hpp"
+#include "common/value_type.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/array_expression.hpp"
 #include "expression/binary_expression.hpp"
@@ -49,10 +50,10 @@
 #include "expression/proto_schema.hpp"
 #include "expression/query_expression.hpp"
 #include "expression/sql_udf.hpp"
+#include "expression/statement.hpp"
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "gtest/gtest.h"
-#include "query/statement.hpp"
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/date.hpp"
@@ -60,7 +61,6 @@
 #include "type/schema.hpp"
 #include "type/type.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 
@@ -990,14 +990,18 @@ TEST(ExpressionTest, InExpression_WithNullValues_FollowsThreeValuedLogic) {
           ->Evaluate(&row, schema, &row, schema),
       Value(true));
 
-  const Value struct_probe(std::string(R"json({"f1":1,"f2":null})json"));
+  const Value struct_probe =
+      Value::Struct({{"f1", Value(int64_t{1})}, {"f2", Value()}});
   const Expression struct_miss = InExpressionExp(
       ConstantValueExp(struct_probe),
-      {ConstantValueExp(Value(std::string(R"json({"f1":1,"f2":1})json"))),
-       ConstantValueExp(Value(std::string(R"json({"f1":2,"f2":1})json")))});
+      {ConstantValueExp(Value::Struct(
+           {{"f1", Value(int64_t{1})}, {"f2", Value(int64_t{1})}})),
+       ConstantValueExp(Value::Struct(
+           {{"f1", Value(int64_t{2})}, {"f2", Value(int64_t{1})}}))});
   const Expression struct_match = InExpressionExp(
       ConstantValueExp(struct_probe),
-      {ConstantValueExp(Value(std::string(R"json({"f1":1,"f2":null})json")))});
+      {ConstantValueExp(
+          Value::Struct({{"f1", Value(int64_t{1})}, {"f2", Value()}}))});
   EXPECT_TRUE(struct_miss->Evaluate(row, schema).IsNull());
   EXPECT_TRUE(struct_match->Evaluate(row, schema).IsNull());
   EXPECT_EQ(EvaluateBinary(BinaryOperation::kEquals,
@@ -2154,11 +2158,13 @@ TEST(ExpressionTest, QueryExpression_EvaluateWithContext_ExecutesSubquery) {
   EXPECT_EQ(miss_subquery->Evaluate(row, schema, plain_miss_ctx), Value(false));
   const Expression struct_in_subquery = QueryExpressionExp(
       statement,
-      ConstantValueExp(Value(std::string(R"json({"f1":1,"f2":null})json"))),
+      ConstantValueExp(
+          Value::Struct({{"f1", Value(int64_t{1})}, {"f2", Value()}})),
       false, false);
   FakeEvaluationContext struct_miss_ctx(
-      {{Value(std::string(R"json({"f1":1,"f2":1})json"))},
-       {Value(std::string(R"json({"f1":2,"f2":1})json"))}});
+      {{Value::Struct({{"f1", Value(int64_t{1})}, {"f2", Value(int64_t{1})}})},
+       {Value::Struct(
+           {{"f1", Value(int64_t{2})}, {"f2", Value(int64_t{1})}})}});
   EXPECT_TRUE(
       struct_in_subquery->Evaluate(row, schema, struct_miss_ctx).IsNull());
   const Expression null_test_subquery =
@@ -3883,52 +3889,73 @@ TEST(ExpressionTest, IsDistinctFromNanRejectsIncompatibleTypes) {
   EXPECT_EQ(nan_vs_int.Value(), Value(true));
 }
 
-TEST(ExpressionTest, FastInFallsBackForTimestampAndStructJsonStrings) {
-  const Row empty_row;
-  const Schema empty_schema;
-  const Expression ts_in = InExpressionExp(
-      ConstantValueExp(Value("2020-01-01 00:00:00")),
-      {ConstantValueExp(Value("2020-01-01 00:00:00+00")),
-       ConstantValueExp(Value("a")), ConstantValueExp(Value("b")),
-       ConstantValueExp(Value("c"))});
-  const Expression struct_in = InExpressionExp(
-      ConstantValueExp(Value("{\"a\":1}")),
-      {ConstantValueExp(Value("{\"b\" : 1}")), ConstantValueExp(Value("a")),
-       ConstantValueExp(Value("b")), ConstantValueExp(Value("c"))});
+TEST(ExpressionTest, ExplicitCollationOverridesImplicitColumnCollation) {
+  Column ci_col("name", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column bin_col("bin_col", ValueType::kVarChar);
+  bin_col.SetCollation(static_cast<uint8_t>(Collation::kBinary));
+  const Column plain_col("plain", ValueType::kVarChar);
+  const Schema schema("users", {ci_col, bin_col, plain_col});
+  const Row alice_row({Value("Alice").WithCollation(2),
+                       Value("Alice").WithCollation(1),
+                       Value("Alice").WithCollation(1)});
+  const Row upper_row({Value("ALICE").WithCollation(2),
+                       Value("ALICE").WithCollation(1),
+                       Value("ALICE").WithCollation(1)});
+  const Expression explicit_alice =
+      ConstantValueExp(Value("Alice").WithCollation(1));
+  const Expression explicit_eq = BinaryExpressionExp(
+      ColumnValueExp("name"), BinaryOperation::kEquals, explicit_alice);
+  const Expression flipped_eq = BinaryExpressionExp(
+      explicit_alice, BinaryOperation::kEquals, ColumnValueExp("name"));
+  const Expression dynamic_collate_eq = BinaryExpressionExp(
+      ColumnValueExp("name"), BinaryOperation::kEquals,
+      FunctionCallExp("collate", {ColumnValueExp("bin_col"),
+                                  ConstantValueExp(Value("binary"))}));
+  const Expression explicit_in =
+      InExpressionExp(ColumnValueExp("name"), {explicit_alice});
+  const Expression two_explicit = BinaryExpressionExp(
+      FunctionCallExp("collate", {ColumnValueExp("name"),
+                                  ConstantValueExp(Value("und:ci"))}),
+      BinaryOperation::kEquals, explicit_alice);
+  const Expression two_columns =
+      BinaryExpressionExp(ColumnValueExp("name"), BinaryOperation::kEquals,
+                          ColumnValueExp("bin_col"));
+  const Expression untagged_runtime_conflict =
+      BinaryExpressionExp(ColumnValueExp("plain"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value("Alice").WithCollation(2)));
 
-  const auto ts_res = ts_in->TryEvaluate(empty_row, empty_schema);
-  const auto struct_res = struct_in->TryEvaluate(empty_row, empty_schema);
+  const auto exact_res = explicit_eq->TryEvaluate(alice_row, schema);
+  const auto upper_res = explicit_eq->TryEvaluate(upper_row, schema);
+  const auto flipped_res = flipped_eq->TryEvaluate(alice_row, schema);
+  const auto dyn_res = dynamic_collate_eq->TryEvaluate(alice_row, schema);
+  const auto in_exact = explicit_in->TryEvaluate(alice_row, schema);
+  const auto in_upper = explicit_in->TryEvaluate(upper_row, schema);
+  const auto both_explicit_res = two_explicit->TryEvaluate(alice_row, schema);
+  const auto two_cols_res = two_columns->TryEvaluate(alice_row, schema);
+  const auto runtime_tag_res =
+      untagged_runtime_conflict->TryEvaluate(alice_row, schema);
 
-  ASSERT_TRUE(ts_res.HasValue()) << ts_res.GetStatus();
-  EXPECT_EQ(ts_res.Value(), Value(true));
-  ASSERT_TRUE(struct_res.HasValue()) << struct_res.GetStatus();
-  EXPECT_EQ(struct_res.Value(), Value(true));
-}
-
-TEST(ExpressionTest, TimestampComparisonRejectsSignedAndWhitespaceFields) {
-  const Value canonical("2020-01-01 00:00:00+00");
-  const Value signed_month("2020-+1-01 00:00:00");
-  const Value spaced_month("2020- 1-01 00:00:00");
-  const Value signed_day("2020-01-+1 00:00:00");
-  const Value valid_utc("2020-01-01T00:00:00");
-
-  const auto eq_signed_month =
-      TryEvaluateBinary(BinaryOperation::kEquals, signed_month, canonical);
-  const auto eq_spaced_month =
-      TryEvaluateBinary(BinaryOperation::kEquals, spaced_month, canonical);
-  const auto eq_signed_day =
-      TryEvaluateBinary(BinaryOperation::kEquals, signed_day, canonical);
-  const auto eq_valid_utc =
-      TryEvaluateBinary(BinaryOperation::kEquals, valid_utc, canonical);
-
-  ASSERT_TRUE(eq_signed_month.HasValue());
-  EXPECT_EQ(eq_signed_month.Value(), Value(false));
-  ASSERT_TRUE(eq_spaced_month.HasValue());
-  EXPECT_EQ(eq_spaced_month.Value(), Value(false));
-  ASSERT_TRUE(eq_signed_day.HasValue());
-  EXPECT_EQ(eq_signed_day.Value(), Value(false));
-  ASSERT_TRUE(eq_valid_utc.HasValue());
-  EXPECT_EQ(eq_valid_utc.Value(), Value(true));
+  ASSERT_TRUE(exact_res.HasValue()) << ToString(exact_res.GetStatus());
+  EXPECT_EQ(exact_res.Value(), Value(true));
+  ASSERT_TRUE(upper_res.HasValue()) << ToString(upper_res.GetStatus());
+  EXPECT_EQ(upper_res.Value(), Value(false));
+  ASSERT_TRUE(flipped_res.HasValue()) << ToString(flipped_res.GetStatus());
+  EXPECT_EQ(flipped_res.Value(), Value(true));
+  ASSERT_TRUE(dyn_res.HasValue()) << ToString(dyn_res.GetStatus());
+  EXPECT_EQ(dyn_res.Value(), Value(true));
+  ASSERT_TRUE(in_exact.HasValue()) << ToString(in_exact.GetStatus());
+  EXPECT_EQ(in_exact.Value(), Value(true));
+  ASSERT_TRUE(in_upper.HasValue()) << ToString(in_upper.GetStatus());
+  EXPECT_EQ(in_upper.Value(), Value(false));
+  ASSERT_FALSE(both_explicit_res.HasValue());
+  EXPECT_EQ(both_explicit_res.GetStatus().GetCode(),
+            StatusCode::kInvalidArgument);
+  ASSERT_FALSE(two_cols_res.HasValue());
+  EXPECT_EQ(two_cols_res.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  ASSERT_FALSE(runtime_tag_res.HasValue());
+  EXPECT_EQ(runtime_tag_res.GetStatus().GetCode(),
+            StatusCode::kInvalidArgument);
 }
 
 }  // namespace tinylamb

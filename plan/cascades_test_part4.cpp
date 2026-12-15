@@ -1,8 +1,21 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include <string_view>
 
+#include "common/random_string.hpp"
+#include "common/test_util.hpp"
+#include "database/database.hpp"
+#include "database/transaction_context.hpp"
+#include "executor/detail/hash_join_mode.hpp"
 #include "expression/parameter_slot.hpp"
+#include "index/index.hpp"
+#include "plan/cascades_rules_internal.hpp"
 #include "plan/cascades_test.hpp"
+#include "plan/full_scan_plan.hpp"
+#include "plan/product_plan.hpp"
+#include "plan/selection_plan.hpp"
+#include "plan/sort_plan.hpp"
+#include "plan/window_plan.hpp"
+#include "table/table_statistics.hpp"
 
 namespace tinylamb::cascades {
 
@@ -324,12 +337,11 @@ TEST(CascadesTest, AggregateUnionTranspose) {
       LogicalExpression{
           .operation = LogicalOperator::kAggregation,
           .children = {union_all},
-          .target_list = {NamedExpression(
-                              "min_val",
+          .target_list = {
+              NamedExpression("min_val",
                               AggregateExpressionExp(AggregationType::kMin,
                                                      ColumnValueExp("val"))),
-                          NamedExpression(
-                              "cnt_total",
+              NamedExpression("cnt_total",
                               AggregateExpressionExp(AggregationType::kCount,
                                                      ColumnValueExp("cnt")))},
           .output_schema =
@@ -693,11 +705,11 @@ TEST(CascadesTest, PushSelectionThroughAggregationFiltersGroupingKeys) {
       LogicalExpression{
           .operation = LogicalOperator::kAggregation,
           .children = {scan},
-          .target_list = {NamedExpression("k", ColumnValueExp("a.x")),
-                          NamedExpression(
-                              "s", AggregateExpressionExp(AggregationType::kSum,
-                                                          ColumnValueExp("a.y"),
-                                                          false))},
+          .target_list = {
+              NamedExpression("k", ColumnValueExp("a.x")),
+              NamedExpression(
+                  "s", AggregateExpressionExp(AggregationType::kSum,
+                                              ColumnValueExp("a.y"), false))},
           .grouping_sets = {ColumnValueExp("a.x")}}));
   const GroupId root = memo.EnsureDerivedGroup({"a"}, "filter");
   ASSERT_TRUE(memo.AddExpression(
@@ -991,16 +1003,15 @@ TEST(CascadesTest, InnerJoinToSemiJoinForIdempotentAggsAndRefusesSum) {
                               ColumnValueExp("r.id"))});
     const GroupId agg_group = memo.EnsureDerivedGroup({"l", "r"}, "agg");
     memo.AddExpression(
-        agg_group,
-        LogicalExpression{
-            .operation = LogicalOperator::kAggregation,
-            .children = {join_group},
-            .target_list = {NamedExpression("k", ColumnValueExp("l.dept")),
-                            NamedExpression(
-                                "a",
-                                AggregateExpressionExp(
-                                    type, ColumnValueExp("l.v"), distinct))},
-            .grouping_sets = {ColumnValueExp("l.dept")}});
+        agg_group, LogicalExpression{
+                       .operation = LogicalOperator::kAggregation,
+                       .children = {join_group},
+                       .target_list = {
+                           NamedExpression("k", ColumnValueExp("l.dept")),
+                           NamedExpression("a", AggregateExpressionExp(
+                                                    type, ColumnValueExp("l.v"),
+                                                    distinct))},
+                       .grouping_sets = {ColumnValueExp("l.dept")}});
     SearchEngine search(std::move(memo), RuleSet::Default());
     search.Explore(agg_group);
     return std::ranges::any_of(
@@ -1176,13 +1187,13 @@ static bool OffersEagerAggregation(AggregationType aggregate,
       LogicalExpression{
           .operation = LogicalOperator::kAggregation,
           .children = {join_root},
-          .target_list =
-              {NamedExpression("region", ColumnValueExp(grouping_column)),
-               NamedExpression("measure",
-                               AggregateExpressionExp(
-                                   aggregate, ColumnValueExp("sales.amt"))),
-               NamedExpression("n", AggregateExpressionExp(
-                                        AggregationType::kCount, nullptr))},
+          .target_list = {
+              NamedExpression("region", ColumnValueExp(grouping_column)),
+              NamedExpression("measure",
+                              AggregateExpressionExp(
+                                  aggregate, ColumnValueExp("sales.amt"))),
+              NamedExpression("n", AggregateExpressionExp(
+                                       AggregationType::kCount, nullptr))},
           .grouping_sets = {ColumnValueExp(grouping_column)}});
 
   SearchEngine search(std::move(memo), RuleSet::Default());
@@ -1826,17 +1837,16 @@ TEST(CascadesTest, PushProjectionThroughAggregationKeepsHavingColumns) {
                              ColumnValueExp(ColumnName("t", "secret")), false),
       BinaryOperation::kGreaterThan, ConstantValueExp(Value(10)));
   memo.AddExpression(
-      agg,
-      LogicalExpression{
-          .operation = LogicalOperator::kAggregation,
-          .children = {scan},
-          .predicate = having,
-          .target_list = {NamedExpression("g",
-                                          ColumnValueExp(ColumnName("t", "g"))),
-                          NamedExpression("cnt", AggregateExpressionExp(
-                                                     AggregationType::kCount,
+      agg, LogicalExpression{
+               .operation = LogicalOperator::kAggregation,
+               .children = {scan},
+               .predicate = having,
+               .target_list = {
+                   NamedExpression("g", ColumnValueExp(ColumnName("t", "g"))),
+                   NamedExpression(
+                       "cnt", AggregateExpressionExp(AggregationType::kCount,
                                                      nullptr, false))},
-          .grouping_sets = {ColumnValueExp(ColumnName("t", "g"))}});
+               .grouping_sets = {ColumnValueExp(ColumnName("t", "g"))}});
   const GroupId outer_proj = memo.EnsureDerivedGroup({"t"}, "outer_proj_g");
   memo.AddExpression(
       outer_proj,
@@ -2038,13 +2048,13 @@ TEST(CascadesTest, TpcdsDisjointUnionGroupByBypassAndNullTagGuard) {
             .predicate = BinaryExpressionExp(
                 ColumnValueExp(ColumnName("", "avg_v")),
                 BinaryOperation::kGreaterThan, ConstantValueExp(Value(10))),
-            .target_list =
-                {NamedExpression("ch", ColumnValueExp(ColumnName("", "ch"))),
-                 NamedExpression("k", ColumnValueExp(ColumnName("", "k"))),
-                 NamedExpression(
-                     "avg_v", AggregateExpressionExp(
-                                  AggregationType::kAvg,
-                                  ColumnValueExp(ColumnName("", "v")), false))},
+            .target_list = {
+                NamedExpression("ch", ColumnValueExp(ColumnName("", "ch"))),
+                NamedExpression("k", ColumnValueExp(ColumnName("", "k"))),
+                NamedExpression(
+                    "avg_v", AggregateExpressionExp(
+                                 AggregationType::kAvg,
+                                 ColumnValueExp(ColumnName("", "v")), false))},
             .grouping_sets = {ColumnValueExp(ColumnName("", "ch")),
                               ColumnValueExp(ColumnName("", "k"))}});
 
@@ -2096,12 +2106,12 @@ TEST(CascadesTest, TpcdsDisjointUnionGroupByBypassAndNullTagGuard) {
         LogicalExpression{
             .operation = LogicalOperator::kAggregation,
             .children = {u},
-            .target_list =
-                {NamedExpression("ch", ColumnValueExp(ColumnName("", "ch"))),
-                 NamedExpression(
-                     "avg_v", AggregateExpressionExp(
-                                  AggregationType::kAvg,
-                                  ColumnValueExp(ColumnName("", "v")), false))},
+            .target_list = {
+                NamedExpression("ch", ColumnValueExp(ColumnName("", "ch"))),
+                NamedExpression(
+                    "avg_v", AggregateExpressionExp(
+                                 AggregationType::kAvg,
+                                 ColumnValueExp(ColumnName("", "v")), false))},
             .grouping_sets = {ColumnValueExp(ColumnName("", "ch"))}});
 
     SearchEngine search(std::move(memo), RuleSet::Default());
@@ -2184,14 +2194,14 @@ TEST(CascadesTest,
         LogicalExpression{
             .operation = LogicalOperator::kAggregation,
             .children = {gb_scan},
-            .target_list = {NamedExpression("g", ColumnValueExp(ColumnName(
-                                                     "sales_2", "g"))),
-                            NamedExpression(
-                                "avg_v",
-                                AggregateExpressionExp(
-                                    AggregationType::kAvg,
-                                    ColumnValueExp(ColumnName("sales_2", "v")),
-                                    false))},
+            .target_list = {
+                NamedExpression("g",
+                                ColumnValueExp(ColumnName("sales_2", "g"))),
+                NamedExpression(
+                    "avg_v",
+                    AggregateExpressionExp(
+                        AggregationType::kAvg,
+                        ColumnValueExp(ColumnName("sales_2", "v")), false))},
             .grouping_sets = {ColumnValueExp(ColumnName("sales_2", "g"))}});
     const GroupId j =
         memo.EnsureDerivedGroup({"sales_1", "sales_2"}, "sb_join");
@@ -2260,14 +2270,14 @@ TEST(CascadesTest,
         LogicalExpression{
             .operation = LogicalOperator::kAggregation,
             .children = {gb_scan},
-            .target_list = {NamedExpression("g", ColumnValueExp(ColumnName(
-                                                     "orders_1", "g"))),
-                            NamedExpression(
-                                "avg_v",
-                                AggregateExpressionExp(
-                                    AggregationType::kAvg,
-                                    ColumnValueExp(ColumnName("orders_1", "v")),
-                                    false))},
+            .target_list = {
+                NamedExpression("g",
+                                ColumnValueExp(ColumnName("orders_1", "g"))),
+                NamedExpression(
+                    "avg_v",
+                    AggregateExpressionExp(
+                        AggregationType::kAvg,
+                        ColumnValueExp(ColumnName("orders_1", "v")), false))},
             .grouping_sets = {ColumnValueExp(ColumnName("orders_1", "g"))}});
     const GroupId j =
         memo.EnsureDerivedGroup({"orders", "orders_1"}, "distinct_selfjoin");
@@ -2633,6 +2643,593 @@ TEST(CascadesTest, DistinctEagerOverJoinAndFactJoinSkipCollatedColumn) {
                        .tag.starts_with("eager_distinct_fact:"));
     }
   }
+}
+
+TEST(CascadesTest, StructOrderingComparisonIsNotSafeExtendedExpr) {
+  Memo memo;
+  (void)memo.Build({"st"});
+  memo.SetTableSchemas(
+      {{"st", Schema("st", {Column("s1", ValueType::kStruct),
+                            Column("s2", ValueType::kStruct),
+                            Column("k", ValueType::kInt64)})}});
+
+  const Expression col_lt_col = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("st", "s1")), BinaryOperation::kLessThan,
+      ColumnValueExp(ColumnName("st", "s2")));
+  const Expression col_lt_const = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("st", "s1")), BinaryOperation::kLessThan,
+      ConstantValueExp(Value::Struct({{"a", Value(int64_t{1})}})));
+  const Expression col_eq_col = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("st", "s1")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("st", "s2")));
+  const Expression int_lt_const = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("st", "k")), BinaryOperation::kLessThan,
+      ConstantValueExp(Value(int64_t{5})));
+
+  EXPECT_FALSE(rule_detail::SafePlannerExpression(memo, col_lt_col));
+  EXPECT_FALSE(rule_detail::SafePlannerExpression(memo, col_lt_const));
+  EXPECT_FALSE(rule_detail::SafePlannerExpression(memo, col_eq_col));
+  EXPECT_FALSE(rule_detail::SafeExtendedScanConjunct(memo, col_lt_col));
+  EXPECT_FALSE(rule_detail::SafeExtendedScanConjunct(memo, col_lt_const));
+  EXPECT_FALSE(rule_detail::SafeExtendedScanConjunct(memo, col_eq_col));
+  EXPECT_TRUE(rule_detail::SafeExtendedScanConjunct(memo, int_lt_const));
+}
+
+TEST(CascadesTest,
+     LpBoundRespectsEnvDisableZeroAndAvoidsFalseScaledUpperBound) {
+  // Build skewed stats: 2,000 rows where hot key 1 appears 500 times and 1,500
+  // other distinct keys appear once each.
+  const Schema sa(
+      "a", {Column("k", ValueType::kInt64), Column("flag", ValueType::kInt64)});
+  const Schema sb(
+      "b", {Column("k", ValueType::kInt64), Column("flag", ValueType::kInt64)});
+  StreamingStatsCollector col_a(sa);
+  StreamingStatsCollector col_b(sb);
+  for (int i = 0; i < 500; ++i) {
+    col_a.AddRow(Row({Value(int64_t{1}), Value(int64_t{1})}));
+    col_b.AddRow(Row({Value(int64_t{1}), Value(int64_t{1})}));
+  }
+  for (int i = 2; i <= 1501; ++i) {
+    col_a.AddRow(Row({Value(int64_t{i}), Value(int64_t{0})}));
+    col_b.AddRow(Row({Value(int64_t{i}), Value(int64_t{0})}));
+  }
+  auto stats_a = std::make_shared<TableStatistics>(sa);
+  stats_a->Assign(static_cast<size_t>(col_a.RowCount()), col_a.FinishStats());
+  auto stats_b = std::make_shared<TableStatistics>(sb);
+  stats_b->Assign(static_cast<size_t>(col_b.RowCount()), col_b.FinishStats());
+
+  // ScaleCardinality(500) linearly shrinks degree_l2_norm_ from ~501 to ~125
+  // and clears MCVs, even though a correlated predicate (flag = 1) retains all
+  // 500 copies of hot key 1 (so true join cardinality is 500 * 500 = 250,000,
+  // far above the bogus 125 * 125 = 15,625 scaled-L2 bound).
+  const TableStatistics scaled_a = stats_a->ScaleCardinality(500);
+  ASSERT_LT(scaled_a.Column(0).DegreeL2Norm(), 150.0);
+
+  auto tbl_a = std::make_shared<Table>(sa, 1);
+  auto tbl_b = std::make_shared<Table>(sb, 2);
+
+  auto optimize_filtered_join =
+      [&](const std::optional<std::string>& disable_env) {
+        const ScopedEnvVar env("TINYLAMB_DISABLE_LPBOUND",
+                               disable_env ? disable_env->c_str() : nullptr);
+        Memo memo;
+        (void)memo.Build({"a", "b"});
+        memo.SetTableSchemas({{"a", sa}, {"b", sb}});
+        const GroupId scan_a = memo.EnsureGroup({"a"});
+        const GroupId scan_b = memo.EnsureGroup({"b"});
+        const GroupId sel_a = memo.EnsureDerivedGroup({"a"}, "filt_a");
+        const GroupId sel_b = memo.EnsureDerivedGroup({"b"}, "filt_b");
+        const GroupId join_g = memo.EnsureDerivedGroup({"a", "b"}, "filt_j");
+        memo.AddExpression(
+            sel_a,
+            LogicalExpression{.operation = LogicalOperator::kSelection,
+                              .children = {scan_a},
+                              .predicate = BinaryExpressionExp(
+                                  ColumnValueExp(ColumnName("a", "flag")),
+                                  BinaryOperation::kEquals,
+                                  ConstantValueExp(Value(int64_t{1})))});
+        memo.AddExpression(
+            sel_b,
+            LogicalExpression{.operation = LogicalOperator::kSelection,
+                              .children = {scan_b},
+                              .predicate = BinaryExpressionExp(
+                                  ColumnValueExp(ColumnName("b", "flag")),
+                                  BinaryOperation::kEquals,
+                                  ConstantValueExp(Value(int64_t{1})))});
+        memo.AddExpression(
+            join_g,
+            LogicalExpression{.operation = LogicalOperator::kJoin,
+                              .children = {sel_a, sel_b},
+                              .predicate = BinaryExpressionExp(
+                                  ColumnValueExp(ColumnName("a", "k")),
+                                  BinaryOperation::kEquals,
+                                  ColumnValueExp(ColumnName("b", "k")))});
+
+        RuleContext ctx;
+        ctx.tables = {{"a", tbl_a}, {"b", tbl_b}};
+        ctx.statistics = {{"a", stats_a}, {"b", stats_b}};
+        const RuleSet empty_rules;
+        SearchEngine search(std::move(memo), empty_rules);
+        return search.Optimize(join_g, PhysicalProperties{},
+                               tinylamb::DefaultImplementationRules(), ctx);
+      };
+
+  const auto best_unset = optimize_filtered_join(std::nullopt);
+  const auto best_zero = optimize_filtered_join("0");
+  const auto best_false = optimize_filtered_join("false");
+  const auto best_disabled = optimize_filtered_join("1");
+
+  ASSERT_TRUE(best_unset.has_value());
+  ASSERT_TRUE(best_zero.has_value());
+  ASSERT_TRUE(best_false.has_value());
+  ASSERT_TRUE(best_disabled.has_value());
+  EXPECT_DOUBLE_EQ(best_zero->estimated_rows, best_unset->estimated_rows);
+  EXPECT_DOUBLE_EQ(best_false->estimated_rows, best_unset->estimated_rows);
+  // Must not collapse to the false scaled-L2 bound (~15,625) when MCVs were
+  // stripped by ScaleCardinality on filtered inputs.
+  EXPECT_DOUBLE_EQ(best_unset->estimated_rows, best_disabled->estimated_rows);
+}
+
+TEST(CascadesTest, SpillCostScalesSubQuadraticallyAndIsMonotone) {
+  const MemoryBudget budget{.max_memory_bytes = 64.0 * 1024.0 * 1024.0,
+                            .row_size_bytes = 128.0};
+  const double m = budget.max_memory_bytes / budget.row_size_bytes;
+
+  for (const OperatorCostKind kind :
+       {OperatorCostKind::kHashJoin, OperatorCostKind::kSort}) {
+    const double s_below = EstimateMemorySpillCost(kind, 0.9 * m, budget);
+    const double s_exact = EstimateMemorySpillCost(kind, 1.0 * m, budget);
+    const double s_just_over = EstimateMemorySpillCost(kind, 1.01 * m, budget);
+    const double s_2x = EstimateMemorySpillCost(kind, 2.0 * m, budget);
+    const double s_10x = EstimateMemorySpillCost(kind, 10.0 * m, budget);
+    const double s_100x = EstimateMemorySpillCost(kind, 100.0 * m, budget);
+    const double s_1000x = EstimateMemorySpillCost(kind, 1000.0 * m, budget);
+
+    EXPECT_DOUBLE_EQ(s_below, 0.0);
+    EXPECT_DOUBLE_EQ(s_exact, 0.0);
+    EXPECT_GT(s_just_over, 0.0);
+    EXPECT_LT(s_just_over, s_2x);
+    EXPECT_LT(s_2x, s_10x);
+    EXPECT_LT(s_10x, s_100x);
+    EXPECT_LT(s_100x, s_1000x);
+    EXPECT_LT(s_1000x / s_100x, 20.0);
+  }
+}
+
+TEST(CascadesTest,
+     CompositeKeyEquiJoinBackoffReducesSelectivityAndRespectsUniqueIndex) {
+  const Schema sa(
+      "a", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64)});
+  const Schema sb(
+      "b", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64)});
+  StreamingStatsCollector col_a(sa);
+  StreamingStatsCollector col_b(sb);
+  for (int i = 0; i < 1000; ++i) {
+    col_a.AddRow(Row({Value(int64_t{i % 10}), Value(int64_t{(i / 10) % 10})}));
+    col_b.AddRow(Row({Value(int64_t{i % 10}), Value(int64_t{(i / 10) % 10})}));
+  }
+  auto stats_a = std::make_shared<TableStatistics>(sa);
+  stats_a->Assign(static_cast<size_t>(col_a.RowCount()), col_a.FinishStats());
+  auto stats_b = std::make_shared<TableStatistics>(sb);
+  stats_b->Assign(static_cast<size_t>(col_b.RowCount()), col_b.FinishStats());
+  auto tbl_a = std::make_shared<Table>(sa, 1);
+  auto tbl_b = std::make_shared<Table>(sb, 2);
+
+  auto optimize_join = [&](const std::shared_ptr<Table>& right_table,
+                           const std::shared_ptr<TableStatistics>& right_stats,
+                           const Expression& predicate) {
+    Memo memo;
+    (void)memo.Build({"a", "b"});
+    memo.SetTableSchemas({{"a", sa}, {"b", sb}});
+    const GroupId ga = memo.EnsureGroup({"a"});
+    const GroupId gb = memo.EnsureGroup({"b"});
+    const GroupId join_g = memo.EnsureDerivedGroup({"a", "b"}, "comp_join");
+    memo.AddExpression(join_g,
+                       LogicalExpression{.operation = LogicalOperator::kJoin,
+                                         .children = {ga, gb},
+                                         .predicate = predicate});
+    RuleContext ctx;
+    ctx.tables = {{"a", tbl_a}, {"b", right_table}};
+    ctx.statistics = {{"a", stats_a}, {"b", right_stats}};
+    const RuleSet empty_rules;
+    SearchEngine search(std::move(memo), empty_rules);
+    return search.Optimize(join_g, PhysicalProperties{},
+                           tinylamb::DefaultImplementationRules(), ctx);
+  };
+
+  const Expression eq1 = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("a", "k1")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("b", "k1")));
+  const Expression eq2 = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("a", "k2")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("b", "k2")));
+  const Expression comp_pred =
+      BinaryExpressionExp(eq1, BinaryOperation::kAnd, eq2);
+
+  const auto single_best = optimize_join(tbl_b, stats_b, eq1);
+  const auto comp_best = optimize_join(tbl_b, stats_b, comp_pred);
+
+  ASSERT_TRUE(single_best.has_value());
+  ASSERT_TRUE(comp_best.has_value());
+  EXPECT_LT(comp_best->estimated_rows, single_best->estimated_rows * 0.5);
+  EXPECT_GT(comp_best->estimated_rows, 5000.0);
+
+  const std::string db_prefix = "cascades_comp_uniq_" + RandomString();
+  auto db = Database::Create(db_prefix).MoveValue();
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, created_b, db->CreateTable(ctx, sb));
+    for (int i = 0; i < 100; ++i) {
+      ASSERT_SUCCESS(created_b
+                         .Insert(ctx.txn_, Row({Value(int64_t{i % 10}),
+                                                Value(int64_t{(i / 10) % 10})}))
+                         .GetStatus());
+    }
+    ASSERT_SUCCESS(
+        db->CreateIndex(ctx, "b", IndexSchema("uniq_b_k1k2", {0, 1}, {})));
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "b"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, uniq_b, ctx.GetTable("b"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, uniq_stats_b,
+                          ctx.GetStats("b"));
+
+    const auto uniq_best = optimize_join(uniq_b, uniq_stats_b, comp_pred);
+
+    ASSERT_TRUE(uniq_best.has_value());
+    EXPECT_GE(uniq_best->estimated_rows, 999.0);
+    EXPECT_LE(uniq_best->estimated_rows, 5000.0);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  db->DeleteAll();
+}
+
+TEST(CascadesTest,
+     EnumerateJoinGroupGeneratesBothOrientationsForThreeAndFourTables) {
+  for (const std::vector<std::string>& relations :
+       {std::vector<std::string>{"a", "b", "c"},
+        std::vector<std::string>{"a", "b", "c", "d"}}) {
+    std::vector<ConjunctInfo> conjuncts;
+    for (size_t i = 0; i + 1 < relations.size(); ++i) {
+      conjuncts.push_back(
+          {BinaryExpressionExp(ColumnValueExp(relations[i] + ".x"),
+                               BinaryOperation::kEquals,
+                               ColumnValueExp(relations[i + 1] + ".x")),
+           {relations[i], relations[i + 1]}});
+    }
+    Memo memo;
+    const GroupId root = memo.Build(relations, conjuncts);
+    RuleSet rules = RuleSet::Default();
+    ASSERT_TRUE(rules.Remove("join_associativity_left"));
+    ASSERT_TRUE(rules.Remove("join_associativity_right"));
+    SearchEngine search(std::move(memo), rules);
+
+    search.Explore(root);
+
+    const uint64_t a_mask = search.GetMemo().RelationMask({"a"});
+    bool saw_a_on_left = false;
+    bool saw_a_on_right = false;
+    for (const LogicalExpression& expr :
+         search.GetMemo().Get(root).expressions) {
+      if (expr.operation != LogicalOperator::kJoin ||
+          expr.children.size() != 2) {
+        continue;
+      }
+      if ((search.GetMemo().Get(expr.children[0]).relation_mask & a_mask) !=
+          0) {
+        saw_a_on_left = true;
+      }
+      if ((search.GetMemo().Get(expr.children[1]).relation_mask & a_mask) !=
+          0) {
+        saw_a_on_right = true;
+      }
+    }
+    EXPECT_TRUE(saw_a_on_left) << "size=" << relations.size();
+    EXPECT_TRUE(saw_a_on_right) << "size=" << relations.size();
+  }
+}
+
+TEST(CascadesTest, SignedUnsignedEquiJoinProducesValidPhysicalPlan) {
+  Column signed_k("k", ValueType::kInt64);
+  Column unsigned_k("k", ValueType::kInt64);
+  unsigned_k.SetUnsigned(true);
+  const Schema ss("s", {signed_k, Column("sv", ValueType::kInt64)});
+  const Schema su("u", {unsigned_k, Column("uv", ValueType::kInt64)});
+  auto stats_s = std::make_shared<TableStatistics>(ss);
+  stats_s->Assign(100, {ColumnStats(), ColumnStats()});
+  auto stats_u = std::make_shared<TableStatistics>(su);
+  stats_u->Assign(100, {ColumnStats(), ColumnStats()});
+  auto tbl_s = std::make_shared<Table>(ss, 1);
+  auto tbl_u = std::make_shared<Table>(su, 2);
+  const Expression pred = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("s", "k")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("u", "k")));
+
+  for (const LogicalOperator op :
+       {LogicalOperator::kJoin, LogicalOperator::kOuterJoin,
+        LogicalOperator::kSemiJoin, LogicalOperator::kAntiJoin}) {
+    Memo memo;
+    (void)memo.Build({"s", "u"});
+    memo.SetTableSchemas({{"s", ss}, {"u", su}});
+    const GroupId gs = memo.EnsureGroup({"s"});
+    const GroupId gu = memo.EnsureGroup({"u"});
+    const GroupId root = memo.EnsureDerivedGroup(
+        {"s", "u"}, "mixed_sign_" + std::to_string(static_cast<int>(op)));
+    LogicalExpression expr{.operation = op, .children = {gs, gu}};
+    expr.predicate = pred;
+    if (op == LogicalOperator::kOuterJoin) {
+      expr.join_type = 0;  // LEFT OUTER
+    }
+    memo.AddExpression(root, std::move(expr));
+    RuleContext ctx;
+    ctx.tables = {{"s", tbl_s}, {"u", tbl_u}};
+    ctx.statistics = {{"s", stats_s}, {"u", stats_u}};
+    const RuleSet empty_rules;
+    SearchEngine search(std::move(memo), empty_rules);
+
+    const auto best =
+        search.Optimize(root, PhysicalProperties{},
+                        tinylamb::DefaultImplementationRules(), ctx);
+
+    ASSERT_TRUE(best.has_value()) << "op=" << static_cast<int>(op);
+    ASSERT_NE(best->plan, nullptr) << "op=" << static_cast<int>(op);
+  }
+}
+
+TEST(CascadesTest, OperatorMemoryBudgetAndSchemaWidthSteerSortWindowAndJoin) {
+  const std::string db_name = "opt04_budget_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  TransactionContext setup = db->BeginContext();
+  Column vec_col("emb", ValueType::kBytes);
+  vec_col.SetVectorDimension(1536);  // 6160 B/row (> 90x the 64B default)
+  const Schema narrow_schema("narrow_t", {Column("id", ValueType::kInt64),
+                                          Column("v", ValueType::kInt64)});
+  const Schema wide_schema("wide_t",
+                           {Column("id", ValueType::kInt64), vec_col});
+  ASSERT_SUCCESS(db->CreateTable(setup, narrow_schema).GetStatus());
+  ASSERT_SUCCESS(db->CreateTable(setup, wide_schema).GetStatus());
+  ASSERT_SUCCESS(setup.PreCommit());
+
+  TransactionContext ctx_tx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, narrow_tbl,
+                        ctx_tx.GetTable("narrow_t"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, wide_tbl,
+                        ctx_tx.GetTable("wide_t"));
+  auto narrow_stats = std::make_shared<TableStatistics>(narrow_schema);
+  narrow_stats->Assign(
+      50000, {ColumnStats(ValueType::kInt64), ColumnStats(ValueType::kInt64)});
+  auto wide_stats = std::make_shared<TableStatistics>(wide_schema);
+  wide_stats->Assign(
+      50000, {ColumnStats(ValueType::kInt64), ColumnStats(ValueType::kBytes)});
+
+  EXPECT_EQ(EstimateSchemaRowBytes(narrow_schema, 64), 64U);
+  EXPECT_GT(EstimateSchemaRowBytes(wide_schema, 64), 6000U);
+
+  auto optimize_sort =
+      [&](const std::string& table_name, std::shared_ptr<Table> tbl,
+          std::shared_ptr<TableStatistics> st, size_t budget_bytes) -> Plan {
+    Memo memo;
+    const GroupId scan = memo.Build({table_name});
+    const GroupId sort_grp = memo.EnsureDerivedGroup({table_name}, "sort_opt4");
+    memo.AddExpression(
+        sort_grp, LogicalExpression{
+                      .operation = LogicalOperator::kSort,
+                      .children = {scan},
+                      .target_list = {NamedExpression(
+                          "id", ColumnValueExp(ColumnName(table_name, "id")))},
+                      .sort_ascending = {true}});
+    RuleContext rc;
+    rc.tables = {{table_name, std::move(tbl)}};
+    rc.statistics = {{table_name, std::move(st)}};
+    rc.operator_memory_budget_bytes = budget_bytes;
+    RuleSet empty_rules;
+    SearchEngine search(std::move(memo), empty_rules);
+    const auto best =
+        search.Optimize(sort_grp, PhysicalProperties{},
+                        tinylamb::DefaultImplementationRules(), rc);
+    return best ? best->plan : nullptr;
+  };
+
+  // 50,000 narrow rows (~3.2 MiB): external merge under 1 MiB, buffered under
+  // 16 MiB.
+  const Plan narrow_small_budget =
+      optimize_sort("narrow_t", narrow_tbl, narrow_stats, size_t{1} << 20);
+  const Plan narrow_large_budget =
+      optimize_sort("narrow_t", narrow_tbl, narrow_stats, size_t{16} << 20);
+  // 50,000 wide VECTOR(1536) rows (~308 MiB): external merge even under 16 MiB,
+  // buffered under 1 GiB.
+  const Plan wide_mid_budget =
+      optimize_sort("wide_t", wide_tbl, wide_stats, size_t{16} << 20);
+  const Plan wide_huge_budget =
+      optimize_sort("wide_t", wide_tbl, wide_stats, size_t{1} << 30);
+
+  EXPECT_NE(
+      std::dynamic_pointer_cast<ExternalMergeSortPlan>(narrow_small_budget),
+      nullptr);
+  EXPECT_NE(std::dynamic_pointer_cast<BufferedSortPlan>(narrow_large_budget),
+            nullptr);
+  EXPECT_NE(std::dynamic_pointer_cast<ExternalMergeSortPlan>(wide_mid_budget),
+            nullptr);
+  EXPECT_NE(std::dynamic_pointer_cast<BufferedSortPlan>(wide_huge_budget),
+            nullptr);
+
+  // HashJoin deterministically switches kInMemory vs kHybrid from B_op.
+  auto optimize_join_mode = [&](size_t budget_bytes) -> HashJoinMode {
+    Memo memo;
+    const Expression eq = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("narrow_t", "id")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("wide_t", "id")));
+    const GroupId root =
+        memo.Build({"narrow_t", "wide_t"}, {{eq, {"narrow_t", "wide_t"}}});
+    RuleContext rc;
+    rc.tables = {{"narrow_t", narrow_tbl}, {"wide_t", wide_tbl}};
+    rc.statistics = {{"narrow_t", narrow_stats}, {"wide_t", wide_stats}};
+    rc.operator_memory_budget_bytes = budget_bytes;
+    ImplementationRuleSet rules = tinylamb::DefaultImplementationRules();
+    rules.Remove("merge_join");
+    rules.Remove("index_join");
+    rules.Remove("nested_loop_join");
+    rules.Remove("batch_nested_loop");
+    RuleSet empty_rules;
+    SearchEngine search(std::move(memo), empty_rules);
+    const auto best = search.Optimize(root, PhysicalProperties{}, rules, rc);
+    EXPECT_TRUE(best.has_value());
+    const auto prod = std::dynamic_pointer_cast<ProductPlan>(best->plan);
+    EXPECT_NE(prod, nullptr);
+    return prod->GetHashJoinMode();
+  };
+
+  EXPECT_EQ(optimize_join_mode(size_t{1} << 20), HashJoinMode::kHybrid);
+  EXPECT_EQ(optimize_join_mode(size_t{1} << 30), HashJoinMode::kInMemory);
+  ASSERT_SUCCESS(ctx_tx.Abort());
+}
+
+TEST(CascadesTest, DphypEnumeratesTwentyTableChainAndStarWithoutCrossProducts) {
+  auto run_topology = [](bool is_star) {
+    constexpr size_t kTables = 20;
+    std::vector<std::string> relations;
+    relations.reserve(kTables);
+    std::vector<ConjunctInfo> conjuncts;
+    conjuncts.reserve(kTables - 1);
+    for (size_t i = 0; i < kTables; ++i) {
+      relations.push_back("r" + std::to_string(i));
+    }
+    for (size_t i = 1; i < kTables; ++i) {
+      const std::string& lhs = is_star ? relations[0] : relations[i - 1];
+      const std::string& rhs = relations[i];
+      conjuncts.push_back(ConjunctInfo{
+          .conjunct = BinaryExpressionExp(
+              ColumnValueExp(ColumnName(lhs, "id")), BinaryOperation::kEquals,
+              ColumnValueExp(ColumnName(rhs, "id"))),
+          .relations = {lhs, rhs}});
+    }
+    Memo memo;
+    const GroupId root = memo.Build(relations, conjuncts);
+    RuleSet rules;
+    rules.Add(RuleSet::Default().Rules().front());  // join_enumeration only
+    for (const Rule& r : RuleSet::Default().Rules()) {
+      if (r.Name() == "join_commutativity" ||
+          r.Name() == "join_associativity_left" ||
+          r.Name() == "join_associativity_right") {
+        rules.Add(r);
+      }
+    }
+    SearchEngine search(std::move(memo), rules);
+    search.Explore(root);
+
+    const Memo& explored = search.GetMemo();
+    EXPECT_TRUE(explored.JoinEnumerationClaimed(root));
+    EXPECT_EQ(explored.ExpressionCount(root), (kTables - 1) * 2U);
+    for (const LogicalExpression& expr : explored.Get(root).expressions) {
+      ASSERT_EQ(expr.operation, LogicalOperator::kJoin);
+      ASSERT_EQ(expr.children.size(), 2U);
+      const uint64_t left_mask = explored.Get(expr.children[0]).relation_mask;
+      const uint64_t right_mask = explored.Get(expr.children[1]).relation_mask;
+      EXPECT_TRUE(explored.InducedSubgraphConnected(left_mask));
+      EXPECT_TRUE(explored.InducedSubgraphConnected(right_mask));
+      EXPECT_TRUE(explored.CutConnected(left_mask, left_mask | right_mask));
+    }
+  };
+
+  run_topology(/*is_star=*/false);
+  run_topology(/*is_star=*/true);
+}
+
+TEST(CascadesTest, BranchAndBoundMatchesExhaustiveCostAndPrunesBranches) {
+  const std::string db_name = "opt15_bnb_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  constexpr size_t kTables = 6;
+  const std::array<size_t, kTables> row_counts{50000, 100,   20000,
+                                               50,    80000, 25};
+  std::vector<std::string> relations;
+  std::vector<ConjunctInfo> conjuncts;
+  TransactionContext setup = db->BeginContext();
+  for (size_t i = 0; i < kTables; ++i) {
+    const std::string name = "t" + std::to_string(i);
+    relations.push_back(name);
+    ASSERT_SUCCESS(
+        db->CreateTable(setup, Schema(name, {Column("id", ValueType::kInt64),
+                                             Column("v", ValueType::kInt64)}))
+            .GetStatus());
+    if (i > 0) {
+      const std::string prev = "t" + std::to_string(i - 1);
+      conjuncts.push_back(ConjunctInfo{
+          .conjunct = BinaryExpressionExp(
+              ColumnValueExp(ColumnName(prev, "id")), BinaryOperation::kEquals,
+              ColumnValueExp(ColumnName(name, "id"))),
+          .relations = {prev, name}});
+    }
+  }
+  ASSERT_SUCCESS(setup.PreCommit());
+
+  TransactionContext ctx_tx = db->BeginContext();
+  RuleContext rc;
+  rc.operator_memory_budget_bytes = size_t{64} << 20;
+  for (size_t i = 0; i < kTables; ++i) {
+    const std::string& name = relations[i];
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx_tx.GetTable(name));
+    auto st = std::make_shared<TableStatistics>(tbl->GetSchema());
+    st->Assign(row_counts[i], {ColumnStats(ValueType::kInt64),
+                               ColumnStats(ValueType::kInt64)});
+    rc.tables.emplace(name, std::move(tbl));
+    rc.statistics.emplace(name, std::move(st));
+  }
+
+  auto run_search = [&](bool enable_bnb, size_t* pruned_out,
+                        size_t* steps_out) -> double {
+    Memo memo;
+    const GroupId root = memo.Build(relations, conjuncts);
+    SearchEngine search(std::move(memo), RuleSet::Default());
+    search.SetBranchAndBoundForTest(enable_bnb);
+    const auto best = search.Optimize(
+        root, PhysicalProperties{}, tinylamb::DefaultImplementationRules(), rc);
+    EXPECT_TRUE(best.has_value());
+    *pruned_out = search.PrunedBranches();
+    *steps_out = search.OptimizeSteps();
+    return best ? best->cost : -1.0;
+  };
+
+  size_t bnb_pruned = 0;
+  size_t bnb_steps = 0;
+  size_t full_pruned = 0;
+  size_t full_steps = 0;
+  const double bnb_cost = run_search(true, &bnb_pruned, &bnb_steps);
+  const double full_cost = run_search(false, &full_pruned, &full_steps);
+
+  EXPECT_DOUBLE_EQ(bnb_cost, full_cost);
+  EXPECT_GT(bnb_pruned, 0U);
+  EXPECT_EQ(full_pruned, 0U);
+  EXPECT_LE(bnb_steps, full_steps);
+  ASSERT_SUCCESS(ctx_tx.Abort());
+}
+
+TEST(CascadesTest, PrefixHashDedupRejectsDuplicatesAndHonorsCap) {
+  Memo memo(/*expression_cap=*/16);
+  (void)memo.Build({"a", "b"});
+  const GroupId a = memo.EnsureGroup({"a"});
+  const GroupId b = memo.EnsureGroup({"b"});
+  const GroupId g = memo.EnsureDerivedGroup({"a", "b"}, "dedup_bucket_test");
+
+  size_t inserted = 0;
+  for (int i = 0; i < 32; ++i) {
+    const Expression pred = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("a", "id")), BinaryOperation::kEquals,
+        ConstantValueExp(Value(int64_t{i % 8})));
+    if (memo.AddExpression(
+            g, LogicalExpression{.operation = LogicalOperator::kJoin,
+                                 .children = {a, b},
+                                 .predicate = pred})) {
+      ++inserted;
+    }
+  }
+
+  EXPECT_EQ(inserted, 8U);
+  EXPECT_EQ(memo.ExpressionCount(g), 8U);
+  EXPECT_FALSE(memo.Degraded());
 }
 
 }  // namespace tinylamb::cascades

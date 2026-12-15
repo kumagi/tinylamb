@@ -1,18 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_INDEX_HNSW_INDEX_HPP
 #define TINYLAMB_INDEX_HNSW_INDEX_HPP
@@ -25,10 +11,11 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "common/flat_hash_map.hpp"
+#include "common/memory_budget.hpp"
 #include "common/status_or.hpp"
 #include "page/row_position.hpp"
 
@@ -39,7 +26,6 @@ struct HnswParams {
   uint16_t ef_construction{64};
   uint16_t ef_search{32};
   uint64_t seed{42};
-
   bool operator==(const HnswParams&) const = default;
 };
 
@@ -56,10 +42,9 @@ struct HnswSearchStats {
   bool used_full_scan_fallback{false};
 };
 
-// Immutable in-memory HNSW graph generation over exact FP32 cosine distance
-// (docs/vector.md). NULL and zero-norm vectors are excluded from the graph.
-// Invisible/deleted nodes remain traversable for graph connectivity during the
-// generation's lifetime while being filtered out from returned results.
+// Immutable in-memory HNSW graph over FP32 cosine distance (docs/vector.md).
+// Invisible/deleted nodes stay traversable for connectivity while filtered out
+// of returned results.
 class HnswIndex {
  public:
   static constexpr uint32_t kFormatMagic = 0x57534E48U;  // "HNSW"
@@ -67,14 +52,18 @@ class HnswIndex {
   static constexpr uint16_t kMaxM = 1024;
   static constexpr uint32_t kMaxLevel = 64;
 
+  HnswIndex() = default;
+  HnswIndex(const HnswIndex&) = delete;
+  HnswIndex& operator=(const HnswIndex&) = delete;
+  HnswIndex(HnswIndex&&) = delete;
+  HnswIndex& operator=(HnswIndex&&) = delete;
+  ~HnswIndex() = default;
+
   [[nodiscard]] static StatusOr<std::shared_ptr<HnswIndex>> Build(
       uint16_t dim,
       const std::vector<std::pair<RowPosition, std::string>>& rows,
       const HnswParams& params = {});
 
-  // Approximate top-k search using exact FP32 cosine distance.
-  // `is_visible(pos)` filters candidates; invisible nodes are still traversed
-  // to preserve graph reachability, and the search beam expands if needed.
   [[nodiscard]] Status Search(
       std::string_view query_payload, size_t k, size_t ef_search,
       const std::function<bool(RowPosition)>& is_visible,
@@ -88,6 +77,9 @@ class HnswIndex {
   [[nodiscard]] size_t NodeCount() const noexcept { return nodes_.size(); }
   [[nodiscard]] uint32_t MaxLevel() const noexcept { return max_level_; }
   [[nodiscard]] const HnswParams& Params() const noexcept { return params_; }
+  [[nodiscard]] size_t TrackedMemoryBytes() const noexcept {
+    return memory_charge_.Bytes();
+  }
   [[nodiscard]] bool ContainsPosition(RowPosition pos) const noexcept {
     return indexed_positions_.contains(pos);
   }
@@ -96,7 +88,7 @@ class HnswIndex {
   struct Node {
     RowPosition pos{};
     std::vector<float> vec;
-    std::vector<std::vector<uint32_t>> neighbors;  // per layer 0..level
+    std::vector<std::vector<uint32_t>> neighbors;
   };
 
   struct RowPositionHash {
@@ -119,32 +111,38 @@ class HnswIndex {
         current_stamp = 1;
       }
     }
-
-    [[nodiscard]] bool IsVisited(uint32_t node_id) const noexcept {
-      return stamps[node_id] == current_stamp;
+    [[nodiscard]] bool IsVisited(uint32_t id) const noexcept {
+      return stamps[id] == current_stamp;
     }
-
-    void MarkVisited(uint32_t node_id) noexcept {
-      stamps[node_id] = current_stamp;
-    }
+    void MarkVisited(uint32_t id) noexcept { stamps[id] = current_stamp; }
   };
 
   [[nodiscard]] double DistanceToNode(std::span<const float> query,
                                       uint32_t node_id,
                                       HnswSearchStats* stats) const;
+  void GreedyDescend(std::span<const float> query, uint32_t from_level,
+                     uint32_t to_level, uint32_t& curr, double& curr_dist,
+                     HnswSearchStats* stats) const;
   [[nodiscard]] std::vector<std::pair<double, uint32_t>> SearchLayer(
       std::span<const float> query, uint32_t entry_id, size_t ef,
       uint32_t layer, VisitedTable* visited, HnswSearchStats* stats) const;
   [[nodiscard]] std::vector<uint32_t> SelectNeighborsHeuristic(
       std::vector<std::pair<double, uint32_t>> candidates,
       size_t max_links) const;
+  [[nodiscard]] size_t ComputeGraphBytes() const noexcept;
+  [[nodiscard]] Status PrepareGraphStorage(size_t count);
+  [[nodiscard]] Status EnsureGraphBytes(size_t required_bytes);
+  [[nodiscard]] Status ReconcileMemoryCharge();
 
   uint16_t dim_{0};
   HnswParams params_{};
   uint32_t entry_point_{0};
   uint32_t max_level_{0};
+  // Declare before nodes_ and indexed_positions_ so graph heap allocations
+  // are freed before releasing the storage budget charge on destruction.
+  ProcessMemoryCharge memory_charge_{MemoryPoolKind::kStorage};
   std::vector<Node> nodes_;
-  std::unordered_set<RowPosition, RowPositionHash> indexed_positions_;
+  FlatHashMap<RowPosition, uint8_t, RowPositionHash> indexed_positions_;
 };
 
 }  // namespace tinylamb

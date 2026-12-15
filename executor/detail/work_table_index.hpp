@@ -11,11 +11,8 @@
 
 namespace tinylamb::relational_detail {
 
-// Peer rule for a working-table row: the same DISTINCT/GROUP BY rule as
-// `CanonicalDistinctValue` (every NaN is one peer, -0.0 equals +0.0, a
-// case-insensitive VARCHAR pair matches once folded, NULL equals NULL), so a
-// recursive UNION DISTINCT and a top-level DISTINCT agree on which rows are
-// duplicates.
+// Peer rule matching `CanonicalDistinctValue` / DISTINCT (NaN == NaN, -0 == +0,
+// collated CI VARCHAR folds, NULL == NULL).
 struct WorkTableRowEqual {
   bool operator()(const Row& left, const Row& right) const;
 };
@@ -25,36 +22,30 @@ struct WorkTableRowHash {
 };
 
 // Observability: tests read deltas to prove the recursive loop consults the
-// index (a linear scan would leave both counters still).
+// index (a linear scan would leave both counters still). Each counter occupies
+// its own cache line to prevent false sharing across concurrent queries.
 struct WorkTableIndexCounters {
-  std::atomic<uint64_t> inserts{0};
-  std::atomic<uint64_t> duplicates{0};
+  alignas(64) std::atomic<uint64_t> inserts{0};
+  alignas(64) std::atomic<uint64_t> duplicates{0};
 };
 WorkTableIndexCounters& WorkTableIndexStats();
 
-// Hash index over a recursive CTE's working table.
-//
-// UNION (DISTINCT) recursion drops a produced row when an earlier round
-// already produced it.  The loop used to answer that with a linear scan over
-// every row seen so far, i.e. quadratic in the working table (a 320k-row
-// recursion spent minutes there).  The index answers it with one lookup and
-// keeps the same peer rule as DISTINCT.
-//
-// This is deliberately not a join access path.  The CTE name is bound to the
-// previous round's *delta* (BigQuery's working-table contract), so each round
-// hashes that delta inside the join operator anyway, and the recursive term
-// must never read the accumulated table.  What the loop itself needs to index
-// is "which rows are new", and that is this structure.
+// Hash index over a recursive CTE's working table (not a join path: the CTE
+// binds to the previous round's delta and UNION DISTINCT deduplicates here).
 class WorkTableIndex {
  public:
-  // `count_stats` publishes every Insert to `WorkTableIndexStats()`.  The
-  // recursive loop turns it on so tests can prove the loop consults the index;
-  // a top-level DISTINCT (same class, hot path) leaves it off.
+  // `count_stats` buffers counts locally and publishes on FlushStats()/dtor.
   explicit WorkTableIndex(bool count_stats = false)
       : count_stats_(count_stats) {}
+  WorkTableIndex(const WorkTableIndex&) = delete;
+  WorkTableIndex& operator=(const WorkTableIndex&) = delete;
+  WorkTableIndex(WorkTableIndex&& other) noexcept;
+  WorkTableIndex& operator=(WorkTableIndex&& other) noexcept;
+  ~WorkTableIndex() noexcept;
 
   // Records `row`; returns true when the index did not already hold it.
   bool Insert(const Row& row);
+  void FlushStats() noexcept;
   [[nodiscard]] bool Contains(const Row& row) const;
   [[nodiscard]] size_t size() const { return rows_.size(); }
 
@@ -69,6 +60,8 @@ class WorkTableIndex {
 
  private:
   bool count_stats_{false};
+  uint64_t local_inserts_{0};
+  uint64_t local_duplicates_{0};
   std::unordered_set<Row, WorkTableRowHash, WorkTableRowEqual> rows_;
 };
 

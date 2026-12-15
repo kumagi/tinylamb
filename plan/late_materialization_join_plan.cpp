@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <ostream>
 #include <string>
@@ -25,17 +26,47 @@
 namespace tinylamb {
 namespace {
 
-size_t SaturatingAdd(size_t left, size_t right) {
-  constexpr size_t kMax = std::numeric_limits<size_t>::max();
-  return left > kMax - right ? kMax : left + right;
-}
-
-// Validate in the member initializer, before schema_/stats_ dereference the
-// child: a CHECK in the constructor body would be unreachable on a null child.
+// Validate in the member initializer before schema_/stats_ dereference left.
 Plan RequireLeft(Plan left) {
   CHECK_MSG(left != nullptr,
             "LateMaterializationJoinPlan requires a left plan");
   return left;
+}
+
+Schema ResolveSchema(const Plan& left, const Table& right, Schema declared) {
+  return declared.ColumnCount() == 0 ? left->GetSchema() + right.GetSchema()
+                                     : std::move(declared);
+}
+
+void ValidatePayload(const Schema& schema, size_t left_width,
+                     const std::vector<slot_t>& projection,
+                     size_t right_width) {
+  CHECK_MSG(schema.ColumnCount() > left_width,
+            "LateMaterializationJoinPlan requires a payload projection");
+  CHECK_MSG(projection.size() <= right_width,
+            "LateMaterializationJoinPlan payload projection is too wide");
+  for (const slot_t column : projection) {
+    CHECK_MSG(
+        column < right_width,
+        "LateMaterializationJoinPlan payload column is outside the table");
+  }
+}
+
+bool MatchesLeftKeyPrefix(const std::vector<ColumnName>& keys,
+                          const std::vector<Expression>& expressions,
+                          const std::vector<bool>& ascending) {
+  if (expressions.size() != ascending.size() ||
+      expressions.size() > keys.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < expressions.size(); ++i) {
+    if (!expressions[i] || !ascending[i] ||
+        expressions[i]->Type() != TypeTag::kColumnValue ||
+        expressions[i]->AsColumnValue().GetColumnName() != keys[i]) {
+      return false;
+    }
+  }
+  return true;
 }
 
 }  // namespace
@@ -57,25 +88,16 @@ LateMaterializationJoinPlan::LateMaterializationJoinPlan(
                               : LateMaterializationIdentity::kEquiKey),
       unique_winner_(unique_winner),
       right_row_count_(right_statistics.Rows()),
-      schema_(declared_output.ColumnCount() == 0
-                  ? left_->GetSchema() + right_table.GetSchema()
-                  : std::move(declared_output)),
+      schema_(ResolveSchema(left_, right_table, std::move(declared_output))),
       stats_(left_->GetStats().ScaleCardinality(estimated_rows.value_or(
           EstimatedJoinRowCount(JoinKind::kInner, left_->GetStats().Rows(),
                                 right_statistics.Rows())))) {
-  CHECK_MSG(schema_.ColumnCount() > left_->GetSchema().ColumnCount(),
-            "LateMaterializationJoinPlan requires a payload projection");
   const bool keys_aligned =
       left_keys_.size() == right_keys_.size() && !left_keys_.empty();
   CHECK_MSG(keys_aligned,
             "LateMaterializationJoinPlan requires aligned non-empty keys");
-  CHECK_MSG(right_projection_.size() <= right_table.GetSchema().ColumnCount(),
-            "LateMaterializationJoinPlan payload projection is too wide");
-  for (const slot_t column : right_projection_) {
-    CHECK_MSG(
-        column < right_table.GetSchema().ColumnCount(),
-        "LateMaterializationJoinPlan payload column is outside the table");
-  }
+  ValidatePayload(schema_, left_->GetSchema().ColumnCount(), right_projection_,
+                  right_table.GetSchema().ColumnCount());
   InitializeProjection(schema_);
   AppendPayloadStats(&right_statistics);
 }
@@ -90,21 +112,11 @@ LateMaterializationJoinPlan::LateMaterializationJoinPlan(
       predicate_(std::move(predicate)),
       identity_(LateMaterializationIdentity::kRowId),
       rowid_(rowid),
-
-      schema_(declared_output.ColumnCount() == 0
-                  ? left_->GetSchema() + right_table.GetSchema()
-                  : std::move(declared_output)),
+      schema_(ResolveSchema(left_, right_table, std::move(declared_output))),
       stats_(left_->GetStats().ScaleCardinality(
           estimated_rows.value_or(left_->GetStats().Rows()))) {
-  CHECK_MSG(schema_.ColumnCount() > left_->GetSchema().ColumnCount(),
-            "LateMaterializationJoinPlan requires a payload projection");
-  CHECK_MSG(right_projection_.size() <= right_table.GetSchema().ColumnCount(),
-            "LateMaterializationJoinPlan payload projection is too wide");
-  for (const slot_t column : right_projection_) {
-    CHECK_MSG(
-        column < right_table.GetSchema().ColumnCount(),
-        "LateMaterializationJoinPlan payload column is outside the table");
-  }
+  ValidatePayload(schema_, left_->GetSchema().ColumnCount(), right_projection_,
+                  right_table.GetSchema().ColumnCount());
   InitializeProjection(schema_);
   AppendPayloadStats(nullptr);
 }
@@ -145,53 +157,31 @@ void LateMaterializationJoinPlan::InitializeProjection(const Schema& declared) {
     }
   }
   if (derived.empty()) {
-    const size_t width = right_table_->GetSchema().ColumnCount();
-    derived.reserve(width);
-    for (size_t i = 0; i < width; ++i) {
-      derived.push_back(static_cast<slot_t>(i));
-    }
+    derived.resize(right_table_->GetSchema().ColumnCount());
+    std::iota(derived.begin(), derived.end(), slot_t{0});
   }
   right_projection_ = std::move(derived);
 }
 
 size_t LateMaterializationJoinPlan::AccessRowCount() const {
-  return SaturatingAdd(SaturatingAdd(left_->AccessRowCount(), right_row_count_),
-                       stats_.Rows());
+  return plan_detail::SatAdd(
+      plan_detail::SatAdd(left_->AccessRowCount(), right_row_count_),
+      stats_.Rows());
 }
 
 bool LateMaterializationJoinPlan::IsOrderedBy(
     const std::vector<Expression>& expressions,
     const std::vector<bool>& ascending) const {
-  if (expressions.size() != ascending.size() ||
-      expressions.size() > left_keys_.size()) {
-    return false;
-  }
-  for (size_t i = 0; i < expressions.size(); ++i) {
-    if (!expressions[i] || !ascending[i] ||
-        expressions[i]->Type() != TypeTag::kColumnValue ||
-        expressions[i]->AsColumnValue().GetColumnName() != left_keys_[i]) {
-      return false;
-    }
-  }
-  return left_->IsOrderedBy(expressions, ascending);
+  return MatchesLeftKeyPrefix(left_keys_, expressions, ascending) &&
+         left_->IsOrderedBy(expressions, ascending);
 }
 
 bool LateMaterializationJoinPlan::IsOrderedBy(
     const std::vector<Expression>& expressions,
     const std::vector<bool>& ascending,
     const std::vector<std::optional<bool>>& nulls_first) const {
-  if (expressions.size() != ascending.size() ||
-      expressions.size() > left_keys_.size()) {
-    return false;
-  }
-  for (size_t i = 0; i < expressions.size(); ++i) {
-    if (!expressions[i] || !ascending[i] ||
-        expressions[i]->Type() != TypeTag::kColumnValue ||
-        expressions[i]->AsColumnValue().GetColumnName() != left_keys_[i]) {
-      return false;
-    }
-  }
-  return left_->IsOrderedBy(expressions, ascending, nulls_first);
+  return MatchesLeftKeyPrefix(left_keys_, expressions, ascending) &&
+         left_->IsOrderedBy(expressions, ascending, nulls_first);
 }
 
 void LateMaterializationJoinPlan::Dump(std::ostream& output, int indent) const {
@@ -208,14 +198,11 @@ void LateMaterializationJoinPlan::Dump(std::ostream& output, int indent) const {
 }
 
 std::string LateMaterializationJoinPlan::ToString() const {
-  std::string result = "LateMaterializationJoin (identity=";
-  result += std::string(tinylamb::ToString(identity_));
-  result += ", payload=late, keys=" +
-            std::to_string(identity_ == LateMaterializationIdentity::kRowId
-                               ? size_t{1}
-                               : right_keys_.size());
-  result += ")";
-  return result;
+  const size_t keys =
+      identity_ == LateMaterializationIdentity::kRowId ? 1 : right_keys_.size();
+  return "LateMaterializationJoin (identity=" +
+         std::string(tinylamb::ToString(identity_)) +
+         ", payload=late, keys=" + std::to_string(keys) + ")";
 }
 
 bool LateMaterializationJoinPlan::ContainsParameterSlots() const {

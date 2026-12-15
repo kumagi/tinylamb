@@ -1,23 +1,13 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_PLAN_HPP
 #define TINYLAMB_PLAN_HPP
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <iosfwd>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -33,9 +23,6 @@ class Table;
 class TransactionContext;
 class TableStatistics;
 class Index;
-// The executor handle is opaque at the plan layer (V4): plans carry logical
-// information, and the relational factory in the executor layer implements
-// EmitExecutor for every concrete plan node.
 class ExecutorBase;
 using Executor = std::shared_ptr<ExecutorBase>;
 
@@ -48,6 +35,44 @@ struct PlanExplainInfo {
   std::string fallback_reason{};
 };
 
+enum class PlanKind : uint8_t {
+  kOther = 0,
+  kFullScan,
+  kIndexScan,
+  kIndexOnlyScan,
+  kIndexSkipScan,
+  kBitmapScan,
+  kMultiIndexCoveringScan,
+  kMinMaxIndex,
+  kValues,
+  kDummyScan,
+  kEmpty,
+  kSelection,
+  kProjection,
+  kRelationRename,
+  kLimit,
+  kSort,
+  kIncrementalSort,
+  kTopN,
+  kDistinct,
+  kSortDistinct,
+  kSkipScanDistinct,
+  kAggregation,
+  kWindow,
+  kProduct,
+  kMergeJoin,
+  kBandJoin,
+  kZigZagJoin,
+  kLateMaterializationJoin,
+  kSetOperation,
+  kSample,
+  kUnnest,
+  kApply,
+  kRecursiveCte,
+  kRelational,
+  kGroupBy,
+};
+
 class PlanBase {
  public:
   PlanBase() = default;
@@ -57,16 +82,16 @@ class PlanBase {
   PlanBase& operator=(PlanBase&&) = delete;
   virtual ~PlanBase() = default;
 
+  [[nodiscard]] virtual PlanKind NodeKind() const noexcept {
+    return PlanKind::kOther;
+  }
+
   virtual Executor EmitExecutor(TransactionContext& txn) const = 0;
 
-  // True when this node or a descendant still holds a ParameterSlot, so a
-  // compiled-plan replay can rebind literals. The default is false: a wrapper
-  // that forgets to forward simply disables parametric reuse, which recompiles
-  // instead of executing sniffed constants against a different literal.
+  // True when this node or a descendant still holds a ParameterSlot.
   [[nodiscard]] virtual bool ContainsParameterSlots() const { return false; }
 
-  // Collects ParameterSlots already stamped in SQL-text order. Parent
-  // expressions are visited before children. The default has no literals.
+  // Collects ParameterSlots in SQL-text order (parent expressions first).
   virtual bool InstallParameterSlots(const std::vector<Value>& /*parameters*/,
                                      size_t* /*cursor*/,
                                      std::vector<Expression>* /*slots*/) {
@@ -91,38 +116,20 @@ class PlanBase {
     static_cast<void>(ascending);
     return false;
   }
-  // The collation this plan's delivered ordering was produced under
-  // (kNone = the engine default, i.e. binary byte order). ORDER BY
-  // comparators are collation sensitive — under a case-insensitive
-  // collation 'a' sorts before 'B', under binary 'B' sorts before 'a' — so
-  // an ordering is only good for a consumer that asked for the same
-  // collation. Comparison-based operators (sort, top-n) override this;
-  // index and scan orders are storage byte orders and keep the default.
+  // Collation this plan's delivered ordering was produced under (kNone =
+  // binary).
   [[nodiscard]] virtual Collation OrderCollation() const {
     return Collation::kNone;
   }
-  // True when the ordering this plan reports was MEASURED from the stored
-  // layout (a provably clustered full scan) instead of produced by a sorted
-  // structure such as an index or a sort operator.
-  //
-  // Costing has to tell the two apart. A structural order is free for the scan
-  // that yields it, so the optimizer may prefer such a plan over a cheaper
-  // unordered one and may read a LIMIT above it as an early stop. A measured
-  // order is not: the scan already walked a whole row chain to obtain it, and
-  // the LIMIT stays above the scan, so such a plan has to win on cost alone.
-  // Transparent wrappers (projection / selection / limit) forward this to their
-  // child; every other plan keeps the default.
+  // True when ordering was measured from stored layout (clustered full scan),
+  // so costing does not treat it as a free early stop.
   [[nodiscard]] virtual bool OrderIsMeasured() const { return false; }
-  // True when the plan already caps its output to `limit_count` rows after
-  // skipping `limit_offset`, so callers must not apply the same LIMIT/OFFSET
-  // again (D6: single enforcement point).
+  // True when output is already capped to `limit_count` after `limit_offset`.
   [[nodiscard]] virtual bool EnforcesLimit(size_t /*limit_count*/,
                                            size_t /*limit_offset*/) const {
     return false;
   }
-  // True when the plan guarantees that all output rows are distinct, so callers
-  // must not apply a redundant DistinctExecutor wrapper (D6: single enforcement
-  // point).
+  // True when all output rows are guaranteed distinct.
   [[nodiscard]] virtual bool EnforcesDistinct() const { return false; }
 
   void SetExplainInfo(PlanExplainInfo info) { explain_info_ = std::move(info); }
@@ -130,12 +137,8 @@ class PlanBase {
     return explain_info_;
   }
 
-  // True when optimization relied on a revocable snapshot-level data proof
-  // (e.g. snapshot containment join elimination or snapshot-scanned 1:1 TopN
-  // pushdown) rather than a schema-level constraint such as a declared
-  // FOREIGN KEY. Callers that cache plans across transactions or statements
-  // must not reuse a plan carrying this flag, because later DML without a
-  // schema epoch bump can invalidate the proof.
+  // True when optimization relied on a revocable snapshot-level data proof;
+  // callers must not cache such plans across DML.
   void MarkDependsOnSnapshotProof() { depends_on_snapshot_proof_ = true; }
   [[nodiscard]] bool DependsOnSnapshotProof() const {
     return depends_on_snapshot_proof_;
@@ -147,22 +150,13 @@ class PlanBase {
   friend std::ostream& operator<<(std::ostream& o, const PlanBase& p);
 
  protected:
-  // T2406: every Dump implementation must route child recursion through
-  // this helper.  EXPLAIN runs unbounded-depth recursion over trees the
-  // user (or a fuzzer) can grow at will: one frame plus one Indent
-  // allocation per level used to mean a deep correlated-subquery plan
-  // crashed the observer instead of printing it.  Rendering truncates at
-  // the cap; execution is untouched.
+  // T2406: route child recursion here to bound EXPLAIN/ToString stack depth.
   static constexpr int kMaxPlanDumpDepth = 512;
   static void DumpChild(
       std::ostream& o,
       const PlanBase&
           child,  // NOLINT(readability-convert-member-functions-to-static)
       int child_indent) {
-    // `indent` alone is not a depth bound: a plan's ToString() may re-enter
-    // Dump() with indent 0 (ApplyPlan is one such shape), restarting the
-    // counter while the C++ stack keeps growing. Track active child walks as
-    // well so the cap holds for both EXPLAIN rendering and ToString calls.
     thread_local int active_depth = 0;
     if (active_depth >= kMaxPlanDumpDepth ||
         child_indent >= kMaxPlanDumpDepth) {
@@ -170,8 +164,7 @@ class PlanBase {
         << "... (truncated at depth " << kMaxPlanDumpDepth << ")\n";
       return;
     }
-    struct DepthGuard {  // NOLINT(cppcoreguidelines-special-member-functions):
-                         // scope-owned cleanup.
+    struct DepthGuard {  // NOLINT(cppcoreguidelines-special-member-functions)
       int& depth;
       explicit DepthGuard(int& d) : depth(d) { ++depth; }
       ~DepthGuard() { --depth; }
@@ -194,5 +187,82 @@ inline std::ostream& operator<<(std::ostream& o, const Plan& p) {
   }
   return o;
 }
+
+namespace plan_detail {
+[[nodiscard]] inline size_t SatAdd(size_t a, size_t b) {
+  constexpr size_t kMax = std::numeric_limits<size_t>::max();
+  return a > kMax - b ? kMax : a + b;
+}
+[[nodiscard]] inline size_t SatMul(size_t a, size_t b) {
+  constexpr size_t kMax = std::numeric_limits<size_t>::max();
+  return (a == 0 || b == 0) ? 0 : (a > kMax / b ? kMax : a * b);
+}
+[[nodiscard]] inline size_t BudgetRowCapacity(size_t budget_bytes,
+                                              size_t row_bytes) {
+  return budget_bytes == 0
+             ? std::numeric_limits<size_t>::max()
+             : std::max<size_t>(1,
+                                budget_bytes / std::max<size_t>(1, row_bytes));
+}
+[[nodiscard]] TableStatistics MakeSchemaStats(const Schema& schema,
+                                              size_t rows);
+[[nodiscard]] const ExpressionBase* UnwrapCollateKey(const Expression& expr);
+
+template <typename Key>
+bool OrderedKeyMatchesAt(const Key& key, const Expression& expr, bool asc,
+                         std::optional<bool> req_nf) {
+  if (key.ascending != asc || !key.expression || !expr ||
+      UnwrapCollateKey(key.expression)->ToString() !=
+          UnwrapCollateKey(expr)->ToString()) {
+    return false;
+  }
+  return key.nulls_first.value_or(key.ascending) == req_nf.value_or(asc);
+}
+
+template <typename Key>
+bool OrderedKeysMatch(const std::vector<Key>& keys,
+                      const std::vector<Expression>& expressions,
+                      const std::vector<bool>& ascending,
+                      const std::vector<std::optional<bool>>& nulls_first) {
+  if (expressions.size() > keys.size() ||
+      ascending.size() != expressions.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < expressions.size(); ++i) {
+    if (!OrderedKeyMatchesAt(
+            keys[i], expressions[i], ascending[i],
+            i < nulls_first.size() ? nulls_first[i] : std::nullopt)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+template <typename Key>
+std::string FormatOrderKeys(const std::vector<Key>& keys) {
+  std::string out;
+  for (size_t i = 0; i < keys.size(); ++i) {
+    if (i > 0) {
+      out += ", ";
+    }
+    out += keys[i].expression ? keys[i].expression->ToString()
+                              : "<missing expression>";
+    out += keys[i].ascending ? " ASC" : " DESC";
+    if (keys[i].nulls_first.has_value()) {
+      out += *keys[i].nulls_first ? " NULLS FIRST" : " NULLS LAST";
+    }
+  }
+  return out;
+}
+
+template <typename Key>
+Collation OrderedKeysCollation(const std::vector<Key>& keys) {
+  Collation resolved = Collation::kNone;
+  for (const Key& key : keys) {
+    resolved = ResolveCollation(resolved, key.collation);
+  }
+  return resolved;
+}
+}  // namespace plan_detail
 }  // namespace tinylamb
 #endif  // TINYLAMB_PLAN_HPP

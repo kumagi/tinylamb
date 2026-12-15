@@ -39,7 +39,7 @@ if (children.size() < 2) {
 
 本規則の意味論保存の核心は、マルチセット演算としての多重度（重複度）の厳密な保持です。
 
-`SetOperationPlan::EnforcesDistinct()` は `kIntersectAll` に対して偽を返します（`plan/set_operation_plan.hpp`）。`kUnion`, `kIntersect`, `kExcept` のみ重複排除フラグを真とし、ALL つき集合演算では重複排除を提供しないことを明示します。物理実行器 `SetOperationExecutor::AppendIntersection`（`executor/set_operation.cpp`）は、フラグ `all = true` に基づいて各行の出現頻度の最小値を算出し、その回数分だけタプルを反復出力します。
+`SetOperationPlan::EnforcesDistinct()` は `kIntersectAll` に対して偽を返します（`plan/set_operation_plan.hpp`）。`kUnion`, `kIntersect`, `kExcept` のみ重複排除フラグを真とし、ALL つき集合演算では重複排除を提供しないことを明示します。`SetOperationPlan` は `PipelineLowering`（`executor/relational_factory.cpp` の `SetOperationPlan::EmitExecutor` も `EmitViaPipeline` 経由で同経路に合流）によって `OocSetOpCoordinator` / `OocSetOpInputSink`（`executor/detail/pipeline/ooc_setop_incsort_sink.cpp`）へ低下され、`ComputeSetOpEmitCount` が全入力にわたる各行の出現回数の最小値 `m` を算出してその回数分だけタプルを反復出力します。
 
 `kIntersectAll` に重複排除を行う `kIntersect` の物理実行器を割り当てると、多重度が失われて結果の行数が減ります。例えば左 `{2, 2}` と右 `{2, 2}` の共通部分は `{2, 2}` ですが、`kIntersect` では `{2}` になります。そのため、多重度を保存する演算と重複を排除する演算には、別の実装 Rule を割り当てます。
 

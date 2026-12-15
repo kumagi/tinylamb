@@ -19,9 +19,13 @@ ironlamb-compliance-*
 googlesql_compliance-*
 *.db
 # Companion storage families produced by PageManager / SpillStore.
+*.db.lsm
 *.db.lsm.*
+*.db.blocks
 *.db.blocks.*
 *.db.tlcs*
+*.db.blob.*
+*.db.vsplit.*
 *.log
 # WAL segment metadata sidecars next to the ignored *.log files; aborted
 # fault-injection tests leave them behind (clean_root_artifacts.py sweeps CI).

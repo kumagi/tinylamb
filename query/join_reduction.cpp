@@ -1,798 +1,2085 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "query/join_reduction.hpp"
 
-#include <algorithm>
-#include <cctype>
-#include <cstddef>
-#include <cstdint>
-#include <functional>
+#include <cmath>
 #include <memory>
-#include <string>
-#include <string_view>
-#include <unordered_map>
-#include <unordered_set>
-#include <utility>
-#include <vector>
+#include <ranges>
+#include <span>
 
-#include "common/constants.hpp"
 #include "common/log_message.hpp"
-#include "database/transaction_context.hpp"
+#include "common/set_operation.hpp"
+#include "executor/detail/expression_eval.hpp"
+#include "executor/detail/scan_filter.hpp"
+#include "executor/detail/window_eval.hpp"
 #include "expression/aggregate_expression.hpp"
-#include "expression/binary_expression.hpp"
+#include "expression/bytecode.hpp"
 #include "expression/cast_expression.hpp"
-#include "expression/column_value.hpp"
-#include "expression/constant_value.hpp"
-#include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
-#include "expression/named_expression.hpp"
+#include "expression/query_expression.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/unary_expression.hpp"
-#include "query/statement.hpp"
+#include "query/sql_normalizer.hpp"
 #include "table/table.hpp"
-#include "type/column_name.hpp"
-#include "type/schema.hpp"
-#include "type/type.hpp"
-#include "type/value.hpp"
 
 namespace tinylamb {
 namespace {
+using namespace select_rewrite_detail;
+namespace rd = relational_detail;
+namespace rg = std::ranges;
+using std::nullopt, std::optional, std::to_string, std::vector;
+using AT = AggregationType;
+using BO = BinaryOperation;
+using UO = UnaryOperation;
+using TT = TypeTag;
+using VT = ValueType;
+using JT = JoinType;
+using CN = ColumnName;
+using NE = NamedExpression;
+using Expr = Expression;
+using Stmt = SelectStatement;
+using Src = SelectSource;
+using Txn = TransactionContext;
+using Str = std::string;
+using SV = std::string_view;
+using StrSet = std::unordered_set<Str>;
+using StrIdx = std::unordered_map<Str, size_t>;
+using ExprMap = std::unordered_map<Str, Expr>;
+using ExprVec = vector<Expr>;
+using StmtPtr = std::shared_ptr<Stmt>;
+using CteMap = std::unordered_map<Str, StmtPtr>;
 
-bool RejectsNulls(const Expression& expression,
-                  const std::unordered_set<std::string>& qualifiers);
-bool NeverFalse(const Expression& expression,
-                const std::unordered_set<std::string>& qualifiers);
-
-// Lean proof: lean/TinylambOpt/NullRejectionAndGroupRewrites.lean
-//   (repairedIsStrict_sound, cpp_empty_in_isFalse_bug)
-bool IsStrictOnQualifiers(const Expression& expression,
-                          const std::unordered_set<std::string>& qualifiers) {
-  if (!expression) {
+constexpr auto& IdEq = IdentifierEquals;
+constexpr auto& OutName = ExplicitOrColumnOutputName;
+constexpr auto& HasStar = SelectListHasStarOrModifiers;
+constexpr auto& BinExp = BinaryExpressionExp;
+Str Low(SV s) { return AsciiToLower(s); }
+bool In(auto v, auto... xs) { return ((v == xs) || ...); }
+bool Always(const Expr& /*unused*/) { return true; }
+bool Is(const Expr& e, TT t) { return e && e->Type() == t; }
+bool IsCol(const Expr& e) { return Is(e, TT::kColumnValue); }
+bool IsConst(const Expr& e) { return Is(e, TT::kConstantValue); }
+bool IsBin(const Expr& e) { return Is(e, TT::kBinaryExp); }
+bool IsQ(const Expr& e) { return Is(e, TT::kQueryExp); }
+const auto& Bin(const Expr& e) { return e->AsBinaryExpression(); }
+const auto& Un(const Expr& e) { return e->AsUnaryExpression(); }
+const auto& Agg(const Expr& e) { return e->AsAggregateExpression(); }
+const auto& Col(const Expr& e) { return e->AsColumnValue().GetColumnName(); }
+const auto& Val(const Expr& e) { return e->AsConstantValue().GetValue(); }
+Expr ColExp(SV s, SV n) { return ColumnValueExp({s, n}); }
+bool BadName(SV n) { return n.empty() || n == "*"; }
+bool IsInner(JT j) { return j == JT::kCross || j == JT::kInner; }
+bool IsRF(JT j) { return j == JT::kRight || j == JT::kFull; }
+bool IsSetOp(const Stmt& s) {
+  return !s.UnionAll().empty() || s.GetSetOperationTree() != nullptr;
+}
+bool AllInner(const Stmt& s) {
+  return rg::all_of(s.Sources(), [](auto& x) { return IsInner(x.join_type); });
+}
+bool IsPlainSlot(const Src& s) {
+  return !s.unnest && !s.is_lateral && !s.sample && s.using_columns.empty() &&
+         !s.from_nested_join;
+}
+bool NoGroupOrLimit(const Stmt& s) {
+  return s.GroupBy().empty() && !s.Having() && !s.Qualify() && !s.HasLimit() &&
+         s.Offset() == 0;
+}
+bool SimpleSingleSrc(const Stmt& s) {
+  return s.Sources().size() == 1 && !s.IsGroupAll() && !s.Qualify() &&
+         !s.Distinct() && !s.HasDistinctOn() && !s.ForUpdate() &&
+         !s.AsStruct() && !s.WithTies() && s.WithQueries().empty() &&
+         !IsSetOp(s) && !HasStar(s);
+}
+bool QualOk(SV s, SV a, SV b = {}) {
+  return s.empty() || (!a.empty() && IdEq(s, a)) || (!b.empty() && IdEq(s, b));
+}
+bool WinOrQ(const Expr& e) {
+  return In(e->Type(), TT::kWindowFunctionExp, TT::kQueryExp);
+}
+bool Cplx(const Expr& e) { return e->Type() == TT::kAggregateExp || WinOrQ(e); }
+bool HasCplx(const Expr& e) { return AnyExpressionNode(e, Cplx); }
+bool NonNullLit(const Expr& e) {
+  return IsNonParamConstant(e) && !Val(e).IsNull();
+}
+bool IsImpureOrAgg(const Expr& e) {
+  return !DerivedExpressionIsImmutable(e) || rd::ContainsAggregate(e) ||
+         AnyExpressionNode(e, [](const Expr& n) {
+           return dynamic_cast<const ParameterSlot*>(n.get()) != nullptr;
+         });
+}
+bool IsPlainAgg(const AggregateExpression& a) {
+  return !a.NeedsGroupContext() && !a.HasWhereFilter() && !a.HasInnerGroupBy();
+}
+bool NullOnEmpty(AT t) { return In(t, AT::kSum, AT::kAvg, AT::kMin, AT::kMax); }
+bool IsArith(BO op) {
+  return In(op, BO::kAdd, BO::kSubtract, BO::kMultiply, BO::kDivide,
+            BO::kModulo, BO::kShiftLeft, BO::kShiftRight, BO::kXor);
+}
+bool IsScalarQ(const QueryExpression& q) {
+  return !q.Exists() && !q.Negated() && !q.Test() && !q.ArrayResult() &&
+         q.Query();
+}
+bool IsPlainAggSub(const Stmt& s) {
+  return s.Sources().size() == 1 && s.WithQueries().empty() && !IsSetOp(s) &&
+         !s.Distinct() && !s.HasDistinctOn() && NoGroupOrLimit(s) &&
+         s.SelectList().size() == 1 && s.WhereClause();
+}
+const BinaryExpression* MatchColEq(const Expr& e) {
+  if (!IsBin(e)) {
+    return nullptr;
+  }
+  const auto& b = Bin(e);
+  if (b.Op() == BO::kEquals && IsCol(b.Left()) && IsCol(b.Right())) {
+    return &b;
+  }
+  return nullptr;
+}
+bool HasExpr(const ExprVec& v, const Expr& e) {
+  return rg::any_of(v, [&](const Expr& x) { return ExprAstEquals(x, e); });
+}
+bool PushUnique(ExprVec* v, Expr e) {
+  if (HasExpr(*v, e)) {
     return false;
   }
-  switch (expression->Type()) {
-    case TypeTag::kColumnValue: {
-      const ColumnName& column = expression->AsColumnValue().GetColumnName();
-      return !column.schema.empty() && qualifiers.contains(column.schema);
-    }
-    case TypeTag::kBinaryExp: {
-      const auto& binary = expression->AsBinaryExpression();
-      switch (binary.Op()) {
-        case BinaryOperation::kAdd:
-        case BinaryOperation::kSubtract:
-        case BinaryOperation::kMultiply:
-        case BinaryOperation::kDivide:
-        case BinaryOperation::kModulo:
-        case BinaryOperation::kShiftLeft:
-        case BinaryOperation::kShiftRight:
-        case BinaryOperation::kXor:
-          return IsStrictOnQualifiers(binary.Left(), qualifiers) ||
-                 IsStrictOnQualifiers(binary.Right(), qualifiers);
-        default:
-          return false;
-      }
-    }
-    case TypeTag::kCastExp:
-      return IsStrictOnQualifiers(expression->AsCastExpression().Child(),
-                                  qualifiers);
-    case TypeTag::kUnaryExp: {
-      const auto& unary = expression->AsUnaryExpression();
-      if (unary.Op() == UnaryOperation::kNot ||
-          unary.Op() == UnaryOperation::kMinus ||
-          unary.Op() == UnaryOperation::kBitwiseNot) {
-        return IsStrictOnQualifiers(unary.Child(), qualifiers);
-      }
-      return false;
-    }
-    case TypeTag::kInExp: {
-      const InExpression& in = expression->AsInExpression();
-      // `NULL IN ()` evaluates to FALSE in SQL, not NULL, so an empty IN list
-      // is NOT NULL-strict (`(r.a IN ()) IS FALSE` is TRUE on padded rows).
-      // `x IN (padded.y)` is NULL on padded rows too: when every list element
-      // is NULL the comparison set cannot produce a TRUE, so the list side
-      // proves NULL-strictness just as the child side does.
-      if (in.list_.empty()) {
-        return false;
-      }
-      return IsStrictOnQualifiers(in.child_, qualifiers) ||
-             std::ranges::all_of(in.list_, [&](const Expression& item) {
-               return IsStrictOnQualifiers(item, qualifiers);
-             });
-    }
-    case TypeTag::kFunctionCallExp: {
-      const auto& function = expression->AsFunctionCallExpression();
-      const std::string& name = function.FuncName();
-      if (name != "abs" && name != "lower" && name != "upper" &&
-          name != "length" && name != "trim") {
-        return false;
-      }
-      return std::ranges::any_of(function.Args(), [&](const Expression& arg) {
-        return IsStrictOnQualifiers(arg, qualifiers);
-      });
-    }
-    default:
-      return false;
+  v->push_back(std::move(e));
+  return true;
+}
+vector<ExprVec> SplitAll(const ExprVec& v) {
+  vector<ExprVec> out(v.size());
+  for (size_t i = 0; i < v.size(); ++i) {
+    out[i] = SplitConjuncts(v[i]);
+  }
+  return out;
+}
+void AddColsLower(const Schema& s, StrSet* out) {
+  for (size_t i = 0; i < s.ColumnCount(); ++i) {
+    out->insert(Low(s.GetColumn(i).Name().name));
   }
 }
-
-// True when evaluating `expression` with every column qualified by
-// `qualifier` bound to NULL can only yield FALSE or NULL, never TRUE.
-// NULL-padded rows of an outer join therefore never survive a WHERE conjunct
-// with this property, which makes the outer join reducible to an inner join.
-// Lean proof: lean/TinylambOpt/BagRel.lean (outer_to_inner_join_sound) &
-//   lean/TinylambOpt/NullRejectionAndGroupRewrites.lean
-//   (repairedRejectsAndNeverFalse_sound, cpp_empty_in_isFalse_bug,
-//   cpp_neverFalse_sub_and_bitNot_bug)
-bool RejectsNulls(const Expression& expression,
-                  const std::unordered_set<std::string>& qualifiers) {
-  if (!expression) {
+void AddSrcNames(const Src& s, StrSet* out) {
+  if (!s.alias.empty()) {
+    out->insert(Low(s.alias));
+  }
+  if (!s.table.empty()) {
+    out->insert(Low(s.table));
+  }
+}
+bool CollectAliases(const Stmt& s, bool no_dups, ExprMap* out) {
+  for (const auto& it : s.SelectList()) {
+    if (!it.name.empty() && it.expression &&
+        !out->emplace(it.name, it.expression).second && no_dups) {
+      return false;
+    }
+  }
+  return true;
+}
+bool BuildOutIdx(const Stmt& s, bool no_star, StrIdx* idx,
+                 vector<Str>* names = nullptr) {
+  const auto& sl = s.SelectList();
+  if (sl.empty()) {
     return false;
   }
-  switch (expression->Type()) {
-    case TypeTag::kColumnValue: {
-      const ColumnName& column = expression->AsColumnValue().GetColumnName();
-      return !column.schema.empty() && qualifiers.contains(column.schema);
-    }
-    case TypeTag::kConstantValue:
-      // Constants do not depend on the padded columns, so a constant TRUE
-      // keeps the padded rows alive.
+  for (size_t i = 0; i < sl.size(); ++i) {
+    Str nm = OutName(sl[i]);
+    if ((no_star ? BadName(nm) : nm.empty()) ||
+        !idx->emplace(Low(nm), i).second) {
       return false;
-    case TypeTag::kBinaryExp: {
-      const BinaryExpression& binary = expression->AsBinaryExpression();
-      switch (binary.Op()) {
-        case BinaryOperation::kAnd:
-          // FALSE/NULL on either side rejects the row.
-          return RejectsNulls(binary.Left(), qualifiers) ||
-                 RejectsNulls(binary.Right(), qualifiers);
-        case BinaryOperation::kOr:
-          // Both sides must independently reject NULLs: `a IS NULL OR b > 1`
-          // is satisfied by a padded row whose `b` is a real NULL.
-          return RejectsNulls(binary.Left(), qualifiers) &&
-                 RejectsNulls(binary.Right(), qualifiers);
-        case BinaryOperation::kXor:
-        case BinaryOperation::kAdd:
-        case BinaryOperation::kSubtract:
-        case BinaryOperation::kMultiply:
-        case BinaryOperation::kDivide:
-        case BinaryOperation::kModulo:
-        case BinaryOperation::kShiftLeft:
-        case BinaryOperation::kShiftRight:
-          // Non-zero integer operands can combine to zero or non-zero (`0 - 1`
-          // is truthy while `1 - 1` is falsy), so only a guaranteed NULL
-          // operand makes the arithmetic/bitwise result provably NULL.
-          return IsStrictOnQualifiers(binary.Left(), qualifiers) ||
-                 IsStrictOnQualifiers(binary.Right(), qualifiers);
-        case BinaryOperation::kEquals:
-        case BinaryOperation::kNotEquals:
-        case BinaryOperation::kLessThan:
-        case BinaryOperation::kLessThanEquals:
-        case BinaryOperation::kGreaterThan:
-        case BinaryOperation::kGreaterThanEquals:
-        case BinaryOperation::kLike:
-        case BinaryOperation::kNotLike:
-        case BinaryOperation::kIsDistinctFrom:
-        case BinaryOperation::kIsNotDistinctFrom:
-          // Any NULL operand makes the comparison NULL: one rejecting side
-          // is enough.  Null-safe comparisons are two-valued and therefore
-          // cannot prove that a NULL-padded outer row is rejected.
-          if (binary.Op() == BinaryOperation::kIsDistinctFrom ||
-              binary.Op() == BinaryOperation::kIsNotDistinctFrom) {
-            return false;
+    }
+    if (names != nullptr) {
+      names->push_back(std::move(nm));
+    }
+  }
+  return true;
+}
+StmtPtr MakeSub(Src src, SV fb, const ExprVec& preds, vector<NE> sel,
+                ExprVec gb = {}) {
+  if (src.alias.empty()) {
+    src.alias = Str(fb);
+  }
+  src.join_type = JT::kCross;
+  src.join_condition = nullptr;
+  auto s = std::make_shared<Stmt>();
+  s->SetSources({std::move(src)});
+  s->SetWhereClause(CombineConjuncts(preds));
+  if (!gb.empty()) {
+    s->SetGroupBy(std::move(gb));
+  }
+  s->SetSelectList(std::move(sel));
+  return s;
+}
+bool WalkPlain(const Expr& e, auto&& on_agg, auto&& on_col) {
+  if (!e) {
+    return true;
+  }
+  if (WinOrQ(e)) {
+    return false;
+  }
+  if (e->Type() == TT::kAggregateExp) {
+    return on_agg(Agg(e));
+  }
+  if (e->Type() == TT::kColumnValue) {
+    return on_col(Col(e));
+  }
+  return rg::all_of(ExpressionChildren(e),
+                    [&](auto& c) { return WalkPlain(c, on_agg, on_col); });
+}
+bool CheckClauses(const Stmt& s, auto&& fn) {
+  return rg::all_of(s.SelectList(),
+                    [&](const auto& it) { return fn(it.expression, false); }) &&
+         (s.IsGroupAll() ||
+          rg::all_of(s.GroupBy(),
+                     [&](const auto& gk) { return fn(gk, true); })) &&
+         rg::all_of(s.OrderBy(),
+                    [&](const auto& t) { return fn(t.expression, true); });
+}
+bool RewriteWhere(Stmt* s, auto&& emit) {
+  ExprVec out;
+  bool ch = false;
+  for (const Expr& c : SplitConjuncts(s->WhereClause())) {
+    bool r = emit(c, &out);
+    ch |= r;
+    if (!r) {
+      out.push_back(c);
+    }
+  }
+  if (ch) {
+    s->SetWhereClause(CombineConjuncts(out));
+  }
+  return ch;
+}
+
+struct Rel {
+  size_t idx{0};
+  Str name;
+  std::shared_ptr<Table> table;
+  Schema owned;
+  [[nodiscard]] const Schema& schema() const {
+    return table ? table->GetSchema() : owned;
+  }
+  [[nodiscard]] const Column& GetCol(slot_t s) const {
+    return schema().GetColumn(s);
+  }
+  [[nodiscard]] CN ColName(slot_t s) const {
+    return {name, GetCol(s).Name().name};
+  }
+  [[nodiscard]] Expr ColExpr(slot_t s) const {
+    return ColumnValueExp(ColName(s));
+  }
+};
+using RelSpan = std::span<const Rel>;
+struct ColRef {
+  size_t rel{0};
+  slot_t slot{0};
+  bool operator==(const ColRef&) const noexcept = default;
+};
+struct ResolveOpts {
+  bool derived{false}, join_cond{true}, no_rf{false};
+};
+
+optional<ColRef> ResolveCol(const CN& cn, RelSpan rels, bool unique = true) {
+  if (BadName(cn.name)) {
+    return nullopt;
+  }
+  optional<ColRef> match;
+  for (const Rel& r : rels) {
+    if (!cn.schema.empty() && !IdEq(r.name, cn.schema)) {
+      continue;
+    }
+    const Schema& sc = r.schema();
+    int off = sc.Offset({"", cn.name});
+    if (off >= 0 && unique) {
+      for (auto c = static_cast<slot_t>(off + 1); c < sc.ColumnCount(); ++c) {
+        if (IdEq(sc.GetColumn(c).Name().name, cn.name)) {
+          off = -1;
+        }
+      }
+    }
+    if (off < 0) {
+      if (!cn.schema.empty()) {
+        return nullopt;
+      }
+      continue;
+    }
+    if (match) {
+      return nullopt;
+    }
+    match = ColRef{.rel = r.idx, .slot = static_cast<slot_t>(off)};
+  }
+  return match;
+}
+bool ResolveSources(const Stmt& stmt, const StrSet* ctes, Txn& ctx,
+                    vector<Rel>* out, ResolveOpts opts = {}) {
+  out->clear();
+  const auto& srcs = stmt.Sources();
+  if (srcs.empty()) {
+    return false;
+  }
+  StrSet seen;
+  for (size_t i = 0; i < srcs.size(); ++i) {
+    const Src& src = srcs[i];
+    if (!IsPlainSlot(src) || (!opts.join_cond && src.join_condition) ||
+        (opts.no_rf && i > 0 && IsRF(src.join_type))) {
+      return false;
+    }
+    if (src.query) {
+      StrIdx di;
+      vector<Str> dn;
+      if (!opts.derived || src.alias.empty() || HasStar(*src.query) ||
+          IsSetOp(*src.query) || !seen.insert(Low(src.alias)).second ||
+          !BuildOutIdx(*src.query, false, &di, &dn)) {
+        return false;
+      }
+      vector<Rel> srels;
+      bool sok = ResolveSources(*src.query, ctes, ctx, &srels);
+      vector<Column> dcols;
+      for (size_t si = 0; si < dn.size(); ++si) {
+        Column dc(dn[si], VT::kNull);
+        const Expr& se = src.query->SelectList()[si].expression;
+        if (auto sr = sok && IsCol(se) ? ResolveCol(Col(se), srels) : nullopt) {
+          const Column& bc = srels[sr->rel].GetCol(sr->slot);
+          dc = Column(dn[si], bc.Type());
+          dc.SetUnsigned(bc.IsUnsigned());
+          dc.SetInterval(bc.IsInterval());
+        }
+        dcols.push_back(std::move(dc));
+      }
+      out->push_back({i, src.alias, nullptr, {src.alias, std::move(dcols)}});
+      continue;
+    }
+    if (src.table.empty() ||
+        ((ctes != nullptr) && (ctes->contains(Low(src.table)) ||
+                               stmt.WithQueries().contains(src.table)))) {
+      return false;
+    }
+    auto tbl = ctx.GetTable(src.table);
+    Str qual = SourceEffectiveName(src);
+    if (!tbl.HasValue() || !tbl.Value() || !seen.insert(Low(qual)).second) {
+      return false;
+    }
+    out->push_back({i, std::move(qual), tbl.MoveValue(), {}});
+  }
+  return true;
+}
+bool CollectExprRels(const Expr& e, RelSpan rels,
+                     std::unordered_set<size_t>* touched, bool unique = true) {
+  if (!e) {
+    return true;
+  }
+  for (const CN& cn : e->TouchedColumns()) {
+    auto r = ResolveCol(cn, rels, unique);
+    if (!r) {
+      return false;
+    }
+    if (touched != nullptr) {
+      touched->insert(r->rel);
+    }
+  }
+  return true;
+}
+bool ComparableEq(const Column& a, const Column& b) noexcept {
+  return !a.IsInterval() && !b.IsInterval() && a.Type() == b.Type() &&
+         a.IsUnsigned() == b.IsUnsigned() &&
+         a.GetTextDomain() == b.GetTextDomain() &&
+         a.GetCollation() == b.GetCollation() &&
+         In(a.Type(), VT::kInt64, VT::kDate, VT::kDouble, VT::kVarChar);
+}
+optional<std::pair<bool, ColRef>> ResolveScoped(const CN& cn, RelSpan in,
+                                                RelSpan out) {
+  if (auto r = ResolveCol(cn, in)) {
+    return std::pair{true, *r};
+  }
+  if (auto r = ResolveCol(cn, out)) {
+    return std::pair{false, *r};
+  }
+  return nullopt;
+}
+optional<Expr> RewriteInner(const Expr& e, RelSpan in, RelSpan out, bool qual) {
+  return TryMapExpression(e, Always, [&](auto& n, bool*) -> optional<Expr> {
+    if (!IsCol(n)) {
+      return n;
+    }
+    auto res = ResolveScoped(Col(n), in, out);
+    if (!res || !res->first) {
+      return nullopt;
+    }
+    const Str& nm = in[0].GetCol(res->second.slot).Name().name;
+    return qual ? ColExp(in[0].name, nm) : ColumnValueExp(CN(nm));
+  });
+}
+
+// Lean: NullRejectionAndGroupRewrites.lean (repairedIsStrict_sound,
+// cpp_empty_in_isFalse_bug, repairedRejectsAndNeverFalse_sound,
+// cpp_neverFalse_sub_and_bitNot_bug) & BagRel.lean (outer_to_inner_join_sound).
+bool QualBy(const Expr& e, const StrSet& q) {
+  return !Col(e).schema.empty() && q.contains(Col(e).schema);
+}
+bool IsStrictOnQualifiers(const Expr& e, const StrSet& q) {
+  if (!e) {
+    return false;
+  }
+  auto st = [&](const Expr& x) { return IsStrictOnQualifiers(x, q); };
+  const TT t = e->Type();
+  if (t == TT::kColumnValue) {
+    return QualBy(e, q);
+  }
+  if (t == TT::kCastExp) {
+    return st(e->AsCastExpression().Child());
+  }
+  if (t == TT::kBinaryExp) {
+    return IsArith(Bin(e).Op()) && (st(Bin(e).Left()) || st(Bin(e).Right()));
+  }
+  if (t == TT::kUnaryExp) {
+    return In(Un(e).Op(), UO::kNot, UO::kMinus, UO::kBitwiseNot) &&
+           st(Un(e).Child());
+  }
+  if (t == TT::kInExp) {  // `NULL IN ()` is FALSE, not NULL.
+    const auto& in = e->AsInExpression();
+    return !in.list_.empty() && (st(in.child_) || rg::all_of(in.list_, st));
+  }
+  if (t != TT::kFunctionCallExp) {
+    return false;
+  }
+  const auto& fn = e->AsFunctionCallExpression();
+  return In(SV(fn.FuncName()), "abs", "lower", "upper", "length", "trim") &&
+         rg::any_of(fn.Args(), st);
+}
+// Dual check on NULL-padded `q`: `rej` => RejectsNulls; `!rej` => NeverFalse.
+bool CheckNullPolarity(const Expr& e, const StrSet& q, bool rej) {
+  if (!e) {
+    return false;
+  }
+  const TT t = e->Type();
+  if (t == TT::kColumnValue) {
+    return QualBy(e, q);
+  }
+  if (IsConst(e)) {
+    return !rej && (Val(e).IsNull() || Val(e).Truthy());
+  }
+  if (t == TT::kInExp) {
+    return rej && IsStrictOnQualifiers(e, q);
+  }
+  if (t == TT::kBinaryExp) {
+    const auto& b = Bin(e);
+    const BO op = b.Op();
+    if (op == BO::kAnd || op == BO::kOr) {
+      bool l = CheckNullPolarity(b.Left(), q, rej);
+      return ((op == BO::kAnd) == rej)
+                 ? (l || CheckNullPolarity(b.Right(), q, rej))
+                 : (l && CheckNullPolarity(b.Right(), q, rej));
+    }
+    // Null-safe ops are two-valued; arith/bit ops can cancel (`1 - 1 = 0`).
+    return (IsArith(op) || IsComparison(op) ||
+            In(op, BO::kLike, BO::kNotLike)) &&
+           (IsStrictOnQualifiers(b.Left(), q) ||
+            IsStrictOnQualifiers(b.Right(), q));
+  }
+  if (t != TT::kUnaryExp) {
+    return false;
+  }
+  const UO op = Un(e).Op();
+  if (op == UO::kNot) {
+    return CheckNullPolarity(Un(e).Child(), q, !rej);
+  }
+  return (In(op, UO::kMinus, UO::kBitwiseNot) ||
+          (rej && In(op, UO::kIsNotNull, UO::kIsTrue, UO::kIsFalse))) &&
+         IsStrictOnQualifiers(Un(e).Child(), q);
+}
+
+bool Qualify(Expr* e, RelSpan rels) {
+  if ((e == nullptr) || !*e) {
+    return true;
+  }
+  auto m = TryMapExpression(*e, Always, [&](auto& n, bool*) -> optional<Expr> {
+    if (WinOrQ(n)) {
+      return nullopt;
+    }
+    if (n->Type() == TT::kAggregateExp) {
+      return !Agg(n).Child() || IsPlainAgg(Agg(n)) ? optional(n) : nullopt;
+    }
+    if (!IsCol(n)) {
+      return n;
+    }
+    const auto& c = Col(n);
+    if (BadName(c.name)) {
+      return nullopt;
+    }
+    if (!c.schema.empty()) {
+      return n;
+    }
+    Str hit;
+    for (const Rel& r : rels) {
+      if (r.schema().Offset({"", c.name}) < 0) {
+        continue;
+      }
+      if (!hit.empty() && hit != r.name) {
+        return nullopt;
+      }
+      hit = r.name;
+    }
+    return hit.empty() ? nullopt : optional(ColExp(hit, c.name));
+  });
+  if (!m) {
+    return false;
+  }
+  *e = std::move(*m);
+  return true;
+}
+Expr SubUnmatchedAggs(const Expr& e) {
+  if (!e) {
+    return e;
+  }
+  if (e->Type() == TT::kAggregateExp) {
+    return Agg(e).GetType() == AT::kCount
+               ? ConstantValueExp(Value(int64_t{0}))
+               : ColExp("__unmatched_having__", "val");
+  }
+  ExprVec ch = ExpressionChildren(e);
+  if (ch.empty()) {
+    return e;
+  }
+  for (Expr& c : ch) {
+    c = SubUnmatchedAggs(c);
+  }
+  Expr rb = WithExpressionChildren(e, std::move(ch));
+  if (!IsBin(rb)) {
+    return rb;
+  }
+  const auto& b = Bin(rb);
+  const BO op = b.Op();
+  if (!IsComparison(op) || !IsConst(b.Left()) || !IsConst(b.Right())) {
+    return rb;
+  }
+  const Value &lv = Val(b.Left()), &rv = Val(b.Right());
+  if (lv.IsNull() || rv.IsNull() || lv.type != rv.type ||
+      lv.type != VT::kInt64) {
+    return rb;
+  }
+  int64_t l = lv.value.int_value, r = rv.value.int_value;
+  return ConstantValueExp(Value(
+      l == r ? In(op, BO::kEquals, BO::kLessThanEquals, BO::kGreaterThanEquals)
+      : l < r
+          ? In(op, BO::kNotEquals, BO::kLessThan, BO::kLessThanEquals)
+          : In(op, BO::kNotEquals, BO::kGreaterThan, BO::kGreaterThanEquals)));
+}
+
+// Lean: AvgMinMaxHavingDistinct.lean
+// (having_null_rejecting_demotes_left_join_sound,
+// having_demote_breaks_count_star_on_coarse_group).
+bool HavingRejectsNullsOnPaddedSide(const Stmt& st, const vector<Rel>* rels,
+                                    const StrSet& qs) {
+  ExprMap als;
+  if (!st.Having() || qs.empty() || ContainsQueryExpression(st.Having()) ||
+      IsSetOp(st) || st.Qualify() || st.HasDistinctOn() ||
+      !CollectAliases(st, true, &als)) {
+    return false;
+  }
+  StrSet act;  // Breaks cycles like `SELECT x AS x`.
+  auto sub = [&](auto& self, const Expr& expr) -> Expr {
+    return MapExpression(
+        expr, [](auto& x) { return !Cplx(x); },
+        [&](const Expr& x) -> Expr {
+          if (!IsCol(x) || !Col(x).schema.empty()) {
+            return x;
           }
-          return IsStrictOnQualifiers(binary.Left(), qualifiers) ||
-                 IsStrictOnQualifiers(binary.Right(), qualifiers);
-      }
-      return false;
+          auto it = als.find(Col(x).name);
+          if (it == als.end() || !act.insert(Col(x).name).second) {
+            return x;
+          }
+          Expr out = self(self, it->second);
+          act.erase(Col(x).name);
+          return out;
+        });
+  };
+  auto norm = [&](Expr e, bool al) -> Expr {
+    if (al) {
+      e = sub(sub, e);
     }
-    case TypeTag::kUnaryExp: {
-      const UnaryExpression& unary = expression->AsUnaryExpression();
-      switch (unary.Op()) {
-        case UnaryOperation::kNot:
-          // NOT flips the property: NOT(e) is FALSE or NULL exactly when e
-          // is TRUE or NULL ("never false").  RejectsNulls(child) alone is
-          // unsound: it also allows FALSE, and NOT FALSE = TRUE keeps a
-          // padded row alive (`NOT (padded.a > 5 AND other.x > 100)`).
-          return NeverFalse(unary.Child(), qualifiers);
-        case UnaryOperation::kMinus:
-        case UnaryOperation::kBitwiseNot:
-          return IsStrictOnQualifiers(unary.Child(), qualifiers);
-        case UnaryOperation::kIsNull:
-        case UnaryOperation::kIsNotTrue:
-        case UnaryOperation::kIsNotFalse:
-          return false;
-        case UnaryOperation::kIsNotNull:
-        case UnaryOperation::kIsTrue:
-        case UnaryOperation::kIsFalse:
-          return IsStrictOnQualifiers(unary.Child(), qualifiers);
-      }
-      return false;
+    if (!e || (rels && !rels->empty() && !Qualify(&e, *rels))) {
+      return {};
     }
-    case TypeTag::kInExp: {
-      const InExpression& in = expression->AsInExpression();
-      if (!in.list_.empty()) {
-        // `padded_col IN (1, 2)` is NULL for padded rows when the operand
-        // rejects; the value list cannot resurrect a NULL operand. The dual
-        // case `real_col IN (padded_col)` is also NULL-rejecting: every list
-        // element becomes NULL, so no comparison can evaluate TRUE.
-        return IsStrictOnQualifiers(in.child_, qualifiers) ||
-               std::ranges::all_of(in.list_, [&](const Expression& item) {
-                 return IsStrictOnQualifiers(item, qualifiers);
-               });
-      }
-      return false;
-    }
-    default:
-      // CASE, function calls, subqueries: no structural proof, stay
-      // conservative and keep the outer join.
-      return false;
-  }
-}
-
-// True when evaluating `expression` with every column qualified by
-// `qualifier` bound to NULL can only yield TRUE or NULL, never FALSE.  This
-// is the dual property `NOT(...)` needs: NOT(e) is FALSE or NULL exactly
-// when e never evaluates FALSE on a padded row.
-bool NeverFalse(const Expression& expression,
-                const std::unordered_set<std::string>& qualifiers) {
-  if (!expression) {
+    return e;
+  };
+  bool saw = false;
+  auto inspect = [&](const Expr& e) {
+    return WalkPlain(
+        e,
+        [&](const AggregateExpression& a) {
+          saw = true;
+          return IsPlainAgg(a) && a.Child() &&
+                 (NullOnEmpty(a.GetType()) || a.GetType() == AT::kCount) &&
+                 ExpressionCannotThrowForPlanner(a.Child()) &&
+                 IsStrictOnQualifiers(a.Child(), qs);
+        },
+        [&](const CN& c) {
+          return !c.schema.empty() && c.name != "*" && !qs.contains(c.schema);
+        });
+  };
+  auto chk = [&](const Expr& raw, bool al) {
+    Expr n = norm(raw, al);
+    return n && inspect(n);
+  };
+  Expr nh = norm(st.Having(), true);
+  if (!nh || !inspect(nh) || !CheckClauses(st, chk) || !saw) {
     return false;
   }
-  switch (expression->Type()) {
-    case TypeTag::kColumnValue: {
-      // A padded column evaluates to NULL in filter (boolean) context.
-      const ColumnName& column = expression->AsColumnValue().GetColumnName();
-      return !column.schema.empty() && qualifiers.contains(column.schema);
-    }
-    case TypeTag::kConstantValue: {
-      // NULL is the third truth value, not FALSE, so a NULL constant never
-      // evaluates FALSE. Only an explicit FALSE constant does.
-      const Value& v = expression->AsConstantValue().GetValue();
-      return v.IsNull() || v.Truthy();
-    }
-    case TypeTag::kBinaryExp: {
-      const BinaryExpression& binary = expression->AsBinaryExpression();
-      switch (binary.Op()) {
-        case BinaryOperation::kAnd:
-          // FALSE survives AND unless every operand is TRUE/NULL.
-          return NeverFalse(binary.Left(), qualifiers) &&
-                 NeverFalse(binary.Right(), qualifiers);
-        case BinaryOperation::kOr:
-          // FALSE OR NULL is NULL: one never-false side is enough.
-          return NeverFalse(binary.Left(), qualifiers) ||
-                 NeverFalse(binary.Right(), qualifiers);
-        // NOLINTNEXTLINE(bugprone-branch-clone) distinct intent in each branch
-        case BinaryOperation::kXor:
-        case BinaryOperation::kAdd:
-        case BinaryOperation::kSubtract:
-        case BinaryOperation::kMultiply:
-        case BinaryOperation::kDivide:
-        case BinaryOperation::kModulo:
-        case BinaryOperation::kShiftLeft:
-        case BinaryOperation::kShiftRight:
-          // Non-zero operands can cancel to 0 (`1 - 1 = 0`, `1 ^ 1 = 0`,
-          // `1 / 2 = 0`), which is falsy under `NOT(...)`; only a guaranteed
-          // NULL operand keeps the result NULL (never FALSE).
-          return IsStrictOnQualifiers(binary.Left(), qualifiers) ||
-                 IsStrictOnQualifiers(binary.Right(), qualifiers);
-        case BinaryOperation::kEquals:
-        case BinaryOperation::kNotEquals:
-        case BinaryOperation::kLessThan:
-        case BinaryOperation::kLessThanEquals:
-        case BinaryOperation::kGreaterThan:
-        case BinaryOperation::kGreaterThanEquals:
-        case BinaryOperation::kLike:
-        case BinaryOperation::kNotLike:
-          // Any NULL operand makes the comparison NULL: the rejecting-side
-          // proof carries over verbatim.
-          return IsStrictOnQualifiers(binary.Left(), qualifiers) ||
-                 IsStrictOnQualifiers(binary.Right(), qualifiers);
-        case BinaryOperation::kIsDistinctFrom:
-        case BinaryOperation::kIsNotDistinctFrom:
-          // Two-valued: a padded NULL side yields a concrete FALSE too.
-          return false;
-      }
-      return false;
-    }
-    case TypeTag::kUnaryExp: {
-      const UnaryExpression& unary = expression->AsUnaryExpression();
-      switch (unary.Op()) {
-        case UnaryOperation::kNot:
-          // NOT(e) is never false exactly when e never returns TRUE, which
-          // is precisely RejectsNulls(e).
-          return RejectsNulls(unary.Child(), qualifiers);
-        case UnaryOperation::kMinus:
-        case UnaryOperation::kBitwiseNot:
-          // `~(-1) == 0` is falsy even though `-1` is truthy; require strict
-          // NULL propagation rather than truthiness preservation.
-          return IsStrictOnQualifiers(unary.Child(), qualifiers);
-        default:
-          // IS-family predicates return concrete FALSE for many padded-row
-          // shapes (`padded.a IS NOT NULL`); no structural proof.
-          return false;
-      }
-    }
-    default:
-      return false;
-  }
+  const StrSet synth{"__unmatched_having__"};
+  return rg::any_of(SplitConjuncts(nh), [&](const Expr& conj) {
+    Expr p = SubUnmatchedAggs(conj);
+    return p && (IsConst(p) ? (Val(p).IsNull() || !Val(p).Truthy())
+                            : CheckNullPolarity(p, synth, true));
+  });
 }
 
-bool ContainsQueryNode(const Expression& expression) {
-  if (!expression) {
+bool PullInnerBeforeLeftOne(Stmt* stmt, Txn& ctx, const CteMap& ctes) {
+  if ((stmt == nullptr) || stmt->Sources().size() < 3 || IsSetOp(*stmt) ||
+      HasStar(*stmt)) {
     return false;
   }
-  if (expression->Type() == TypeTag::kQueryExp) {
-    return true;
-  }
-  return std::ranges::any_of(ExpressionChildren(expression), ContainsQueryNode);
-}
-
-bool QualifyExpressionWithCatalog(  // NOLINT(misc-no-recursion)
-    Expression* expr,
-    const std::vector<std::pair<std::string, const Schema*>>& relations) {
-  if (expr == nullptr || !*expr) {
-    return true;
-  }
-  if ((*expr)->Type() == TypeTag::kWindowFunctionExp ||
-      (*expr)->Type() == TypeTag::kQueryExp) {
-    return false;
-  }
-  if ((*expr)->Type() == TypeTag::kColumnValue) {
-    const ColumnName& col = (*expr)->AsColumnValue().GetColumnName();
-    if (col.name == "*" || col.name.empty()) {
+  struct Info {
+    Str alias, table;
+    StrSet cols;
+  };
+  auto srcs = stmt->Sources();
+  vector<Info> infos;
+  for (const Src& s : srcs) {
+    if (s.is_lateral || s.unnest || s.sample || s.from_nested_join ||
+        (!IsInner(s.join_type) && s.join_type != JT::kLeft)) {
       return false;
     }
-    if (!col.schema.empty()) {
-      return true;
+    Info inf{.alias = SourceEffectiveName(s), .table = s.table, .cols = {}};
+    if (inf.alias.empty()) {
+      return false;
     }
-    std::string matched_rel;
-    for (const auto& [rel_name, schema] : relations) {
-      if (schema != nullptr && schema->Offset(ColumnName("", col.name)) >= 0) {
-        if (!matched_rel.empty() && matched_rel != rel_name) {
+    auto ci = s.query ? ctes.end() : ctes.find(s.table);
+    const Stmt* sub = s.query            ? s.query.get()
+                      : ci != ctes.end() ? ci->second.get()
+                                         : nullptr;
+    if (sub != nullptr) {
+      if (HasStar(*sub)) {
+        return false;
+      }
+      for (const auto& it : sub->SelectList()) {
+        Str nm = OutName(it);
+        if (nm.empty()) {
           return false;
         }
-        matched_rel = rel_name;
+        inf.cols.insert(Low(nm));
+      }
+    } else if (auto tbl = ctx.GetTable(s.table); tbl.HasValue()) {
+      AddColsLower(tbl.Value()->GetSchema(), &inf.cols);
+    } else {
+      return false;
+    }
+    infos.push_back(std::move(inf));
+  }
+  auto ureads = [](const vector<Str>& cols, const Info& o) {
+    return rg::any_of(cols, [&](auto& c) { return o.cols.contains(Low(c)); });
+  };
+  bool swapped = false;
+  for (bool prog = true; prog;) {
+    prog = false;
+    for (size_t i = 1; i + 1 < srcs.size(); ++i) {
+      const Src& cs = srcs[i + 1];
+      const Info& b = infos[i];
+      if (srcs[i].join_type != JT::kLeft || !IsInner(cs.join_type) ||
+          ureads(cs.using_columns, b) ||
+          ureads(srcs[i].using_columns, infos[i + 1])) {
+        continue;
+      }
+      if (cs.join_condition &&
+          (!DerivedExpressionIsImmutable(cs.join_condition) ||
+           rg::any_of(cs.join_condition->TouchedColumns(), [&](const CN& c) {
+             return c.name == "*" ||
+                    (c.schema.empty() ? b.cols.contains(Low(c.name))
+                                      : QualOk(c.schema, b.alias, b.table));
+           }))) {
+        continue;
+      }
+      std::swap(srcs[i], srcs[i + 1]);
+      std::swap(infos[i], infos[i + 1]);
+      swapped = prog = true;
+    }
+  }
+  if (swapped) {
+    stmt->SetSources(std::move(srcs));
+  }
+  return swapped;
+}
+
+bool PlainUnionHdr(const Stmt& s) {
+  return !s.UnionDistinct() && !s.UnionByName() && !s.HasLimit() &&
+         s.Offset() == 0 && s.OrderBy().empty() && s.WithQueries().empty();
+}
+bool CollectUnionAllPtrs(const Stmt& s, size_t max_extra, bool short_kinds,
+                         vector<const Stmt*>* out) {
+  out->clear();
+  if (!PlainUnionHdr(s)) {
+    return false;
+  }
+  for (const auto& m : s.Matches()) {
+    if (m.by_name || m.corresponding || !m.columns.empty()) {
+      return false;
+    }
+  }
+  const auto& tree = s.GetSetOperationTree();
+  const Stmt* first = tree ? tree->first.get() : &s;
+  const auto& rest = tree ? tree->branches : s.UnionAll();
+  const auto& kinds = tree ? tree->kinds : s.SetOperationKinds();
+  if ((first == nullptr) || rest.empty() || rest.size() > max_extra ||
+      ((tree || !short_kinds) && kinds.size() != rest.size())) {
+    return false;
+  }
+  out->push_back(first);
+  for (size_t k = 0; k < rest.size(); ++k) {
+    if (!rest[k] ||
+        (k < kinds.size() && kinds[k] != SetOperationKind::kUnionAll)) {
+      return false;
+    }
+    out->push_back(rest[k].get());
+  }
+  return out->size() >= 2;
+}
+bool ExtractPureUnionAll(const Stmt& s, vector<StmtPtr>* out) {
+  if (!PlainUnionHdr(s)) {
+    return false;
+  }
+  if (!IsSetOp(s)) {
+    if (!SimpleSingleSrc(s) || !NoGroupOrLimit(s) || s.WhereClause()) {
+      return false;
+    }
+    const Src& sq = s.Sources()[0];
+    vector<StmtPtr> inner;
+    if (!sq.query || !IsPlainSlot(sq) || sq.join_condition ||
+        !ExtractPureUnionAll(*sq.query, &inner) || inner.empty() ||
+        inner[0]->SelectList().size() != s.SelectList().size()) {
+      return false;
+    }
+    for (size_t c = 0; c < s.SelectList().size(); ++c) {
+      const auto& oi = s.SelectList()[c];
+      Str in_nm = OutName(inner[0]->SelectList()[c]), out_nm = OutName(oi);
+      if (in_nm.empty() || out_nm.empty() || !IdEq(out_nm, in_nm) ||
+          !IsCol(oi.expression) || !IdEq(Col(oi.expression).name, in_nm) ||
+          !QualOk(Col(oi.expression).schema, sq.alias)) {
+        return false;
       }
     }
-    if (matched_rel.empty()) {
-      return false;
-    }
-    *expr = ColumnValueExp(ColumnName(matched_rel, col.name));
+    *out = std::move(inner);
     return true;
   }
-  if ((*expr)->Type() == TypeTag::kAggregateExp) {
-    const auto& agg = (*expr)->AsAggregateExpression();
-    if (!agg.Child()) {
-      return true;
-    }
-    // NeedsGroupContext() already rejects every aggregate carrying a HAVING
-    // modifier, an inner ORDER BY / LIMIT, a secondary argument or trailing
-    // arguments, so the copy below only ever handles a plain per-row fold.
-    // Keep the check explicit: copying only Child/Distinct/IgnoreNulls/
-    // ArrayElementSqlType would silently drop the group-context state if this
-    // guard were ever relaxed.
-    if (agg.NeedsGroupContext() || agg.HasWhereFilter() ||
-        !agg.InnerGroupBy().empty() ||
-        agg.Having() != AggregateHavingModifier::kNone ||
-        !agg.InnerOrderBy().empty() || agg.InnerLimit().has_value() ||
-        agg.SecondaryArg() || !agg.TrailingArgs().empty()) {
+  vector<const Stmt*> ptrs;
+  if (!CollectUnionAllPtrs(s, SIZE_MAX, false, &ptrs)) {
+    return false;
+  }
+  for (const Stmt* p : ptrs) {
+    out->push_back(std::make_shared<Stmt>(*p));
+  }
+  if (!s.GetSetOperationTree()) {
+    (*out)[0]->ClearUnionAll();
+  }
+  return true;
+}
+bool CollectDistinctTags(const vector<StmtPtr>& brs, size_t ci, bool chk_param,
+                         vector<Value>* out) {
+  out->clear();
+  for (const auto& br : brs) {
+    const Expr& e = br->SelectList()[ci].expression;
+    if (!IsConst(e) || (chk_param && TpcdsExprHasParam(e))) {
       return false;
     }
-    Expression child = agg.Child();
-    if (!QualifyExpressionWithCatalog(&child, relations)) {
+    const Value& v = Val(e);
+    if (v.IsNull() || v.Collation() != 0 ||
+        !In(v.type, VT::kVarChar, VT::kInt64, VT::kDate) ||
+        (!out->empty() && v.type != out->front().type) ||
+        rg::any_of(*out, [&](const Value& p) { return p == v; })) {
       return false;
     }
-    if (child.get() != agg.Child().get()) {
-      auto copy = std::make_shared<AggregateExpression>(
-          agg.GetType(), std::move(child), agg.Distinct());
-      copy->SetNullHandling(agg.GetNullHandling());
-      copy->SetArrayElementSqlType(agg.ArrayElementSqlType());
-      *expr = std::move(copy);
-    }
-    return true;
-  }
-  const std::vector<Expression> children = ExpressionChildren(*expr);
-  if (children.empty()) {
-    return true;
-  }
-  bool changed = false;
-  std::vector<Expression> updated;
-  updated.reserve(children.size());
-  for (Expression child : children) {
-    const ExpressionBase* orig_ptr = child.get();
-    if (!QualifyExpressionWithCatalog(&child, relations)) {
-      return false;
-    }
-    if (child.get() != orig_ptr) {
-      changed = true;
-    }
-    updated.push_back(std::move(child));
-  }
-  if (changed) {
-    *expr = WithExpressionChildren(*expr, std::move(updated));
+    out->push_back(v);
   }
   return true;
 }
 
-Expression SubstituteUnmatchedAggregates(  // NOLINT(misc-no-recursion)
-    const Expression& expr) {
-  if (!expr) {
-    return expr;
-  }
-  if (expr->Type() == TypeTag::kAggregateExp) {
-    const auto& agg = expr->AsAggregateExpression();
-    if (agg.GetType() == AggregationType::kCount) {
-      return ConstantValueExp(Value(int64_t{0}));
-    }
-    return ColumnValueExp(ColumnName("__unmatched_having__", "val"));
-  }
-  const std::vector<Expression> children = ExpressionChildren(expr);
-  if (children.empty()) {
-    return expr;
-  }
-  std::vector<Expression> mapped;
-  mapped.reserve(children.size());
-  for (const Expression& child : children) {
-    mapped.push_back(SubstituteUnmatchedAggregates(child));
-  }
-  Expression rebuilt = WithExpressionChildren(expr, std::move(mapped));
-  if (rebuilt && rebuilt->Type() == TypeTag::kBinaryExp) {
-    const auto& bin = rebuilt->AsBinaryExpression();
-    if (bin.Left() && bin.Right() &&
-        bin.Left()->Type() == TypeTag::kConstantValue &&
-        bin.Right()->Type() == TypeTag::kConstantValue) {
-      const Value& lv = bin.Left()->AsConstantValue().GetValue();
-      const Value& rv = bin.Right()->AsConstantValue().GetValue();
-      if (!lv.IsNull() && !rv.IsNull() && lv.type == ValueType::kInt64 &&
-          rv.type == ValueType::kInt64) {
-        const int64_t l = lv.value.int_value;
-        const int64_t r = rv.value.int_value;
-        switch (bin.Op()) {
-          case BinaryOperation::kEquals:
-            return ConstantValueExp(Value(l == r));
-          case BinaryOperation::kNotEquals:
-            return ConstantValueExp(Value(l != r));
-          case BinaryOperation::kLessThan:
-            return ConstantValueExp(Value(l < r));
-          case BinaryOperation::kLessThanEquals:
-            return ConstantValueExp(Value(l <= r));
-          case BinaryOperation::kGreaterThan:
-            return ConstantValueExp(Value(l > r));
-          case BinaryOperation::kGreaterThanEquals:
-            return ConstantValueExp(Value(l >= r));
-          default:
-            break;
-        }
-      }
-    }
-  }
-  return rebuilt;
-}
-
-// Lean proof: lean/TinylambOpt/AvgMinMaxHavingDistinct.lean
-//   (having_null_rejecting_demotes_left_join_sound,
-//    having_demote_breaks_count_star_on_coarse_group)
-// Checks whether HAVING rejects groups whose padded-side (`qualifiers`) rows
-// are all unmatched while ensuring unmatched rows contribute nothing to mixed
-// groups (no COUNT(*), all aggregates are non-context
-// SUM/AVG/MIN/MAX/COUNT(expr) strict on qualifiers, and GROUP BY / bare columns
-// never touch qualifiers).
-bool HavingRejectsNullsOnPaddedSide(
-    const SelectStatement& statement,
-    const std::vector<std::pair<std::string, const Schema*>>* catalog_rels,
-    const std::unordered_set<std::string>& qualifiers) {
-  if (!statement.Having() || qualifiers.empty() ||
-      ContainsQueryNode(statement.Having()) || !statement.UnionAll().empty() ||
-      statement.GetSetOperationTree() != nullptr || statement.Qualify() ||
-      statement.HasDistinctOn()) {
+bool WalkCte(Stmt* st, StrSet ctes, bool setops, bool hide_self, Txn& ctx,
+             auto&& fn) {
+  if (!st) {
     return false;
   }
-
-  std::unordered_map<std::string, Expression> aliases;
-  for (const NamedExpression& item : statement.SelectList()) {
-    if (!item.name.empty() && item.expression) {
-      // A duplicate output name is invalid SQL and the executor's alias
-      // resolution falls back rather than picking one; prove nothing here
-      // instead of rewriting HAVING with an arbitrarily chosen first match.
-      if (!aliases.emplace(item.name, item.expression).second) {
-        return false;
+  const StrSet outer = ctes;
+  for (const auto& [nm, _] : st->WithQueries()) {
+    ctes.insert(Low(nm));
+  }
+  bool ch = false;
+  auto rec = [&](Stmt* s, StrSet sc) {
+    if (s) {
+      ch |= WalkCte(s, std::move(sc), setops, hide_self, ctx, fn);
+    }
+  };
+  for (const auto& [nm, body] : st->WithQueries()) {
+    if (!body || st->IsRecursiveWith(nm)) {
+      continue;
+    }
+    StrSet bc = ctes;
+    if (Str l = Low(nm); hide_self && !outer.contains(l)) {
+      bc.erase(l);
+    }
+    rec(body.get(), std::move(bc));
+  }
+  for (const Src& s : st->Sources()) {
+    if (!s.is_lateral) {
+      rec(s.query.get(), ctes);
+    }
+  }
+  if (setops) {
+    for (const auto& br : st->UnionAll()) {
+      rec(br.get(), ctes);
+    }
+    if (const auto& t = st->GetSetOperationTree()) {
+      rec(t->first.get(), ctes);
+      for (const auto& br : t->branches) {
+        rec(br.get(), ctes);
       }
     }
   }
-  // Aliases may reference other aliases (`SELECT SUM(x) AS s, s + 1 AS t ...
-  // HAVING t > 5`), so expand them transitively. The active set breaks cycles
-  // such as `SELECT x AS x` instead of recursing forever.
-  std::unordered_set<std::string> expanding_aliases;
-  const std::function<Expression(const Expression&)> substitute_aliases =
-      [&](const Expression& expr) -> Expression {
-    if (!expr) {
-      return expr;
+  ch |= fn(st, ctes, ctx);
+  return ch;
+}
+
+bool SynthesizeTransitiveOne(Stmt* st, const StrSet& ctes, Txn& ctx) {
+  vector<Rel> rels;
+  if ((st == nullptr) || st->Sources().size() < 3 || !st->WhereClause() ||
+      !AllInner(*st) || !ResolveSources(*st, &ctes, ctx, &rels)) {
+    return false;
+  }
+  ExprVec conjs = SplitConjuncts(st->WhereClause());
+  vector<ColRef> nodes;
+  vector<size_t> par;
+  auto id_of = [&](const ColRef& r) -> size_t {
+    if (auto it = rg::find(nodes, r); it != nodes.end()) {
+      return static_cast<size_t>(it - nodes.begin());
     }
-    if (expr->Type() == TypeTag::kColumnValue) {
-      const ColumnName& col = expr->AsColumnValue().GetColumnName();
-      if (col.schema.empty()) {
-        const auto found = aliases.find(col.name);
-        if (found != aliases.end() &&
-            expanding_aliases.insert(col.name).second) {
-          Expression expanded = substitute_aliases(found->second);
-          expanding_aliases.erase(col.name);
-          return expanded;
+    par.push_back(nodes.size());
+    nodes.push_back(r);
+    return nodes.size() - 1;
+  };
+  auto root = [&](size_t x) {
+    while (par[x] != x) {
+      x = par[x] = par[par[x]];
+    }
+    return x;
+  };
+  auto pack = [](size_t a, size_t b) {
+    return (uint64_t{std::min(a, b)} << 32U) | uint64_t{std::max(a, b)};
+  };
+  std::unordered_set<uint64_t> seen;
+  auto ingest = [&](const Expr& c) {
+    const auto* b = MatchColEq(c);
+    if (!b) {
+      return;
+    }
+    auto lr = ResolveCol(Col(b->Left()), rels);
+    auto rr = ResolveCol(Col(b->Right()), rels);
+    if (!lr || !rr || lr->rel == rr->rel ||
+        !ComparableEq(rels[lr->rel].GetCol(lr->slot),
+                      rels[rr->rel].GetCol(rr->slot))) {
+      return;
+    }
+    size_t na = id_of(*lr), nb = id_of(*rr);
+    seen.insert(pack(na, nb));
+    if (size_t ra = root(na), rb = root(nb); ra != rb) {
+      par[rb] = ra;
+    }
+  };
+  for (const Expr& c : conjs) {
+    ingest(c);
+  }
+  for (const Src& s : st->Sources()) {
+    for (const Expr& jc : SplitConjuncts(s.join_condition)) {
+      ingest(jc);
+    }
+  }
+  if (nodes.size() < 3) {
+    return false;
+  }
+  std::unordered_map<size_t, vector<size_t>> classes;
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    classes[root(i)].push_back(i);
+  }
+  bool added = false;
+  for (const auto& [_, ms] : classes) {
+    if (ms.size() < 3 || ms.size() > 8) {
+      continue;
+    }
+    for (size_t i = 0; i < ms.size(); ++i) {
+      for (size_t j = i + 1; j < ms.size(); ++j) {
+        ColRef a = nodes[ms[i]], b = nodes[ms[j]];
+        if (a.rel == b.rel || !seen.insert(pack(ms[i], ms[j])).second) {
+          continue;
+        }
+        conjs.push_back(BinExp(rels[a.rel].ColExpr(a.slot), BO::kEquals,
+                               rels[b.rel].ColExpr(b.slot)));
+        added = true;
+      }
+    }
+  }
+  if (added) {
+    st->SetWhereClause(CombineConjuncts(conjs));
+  }
+  return added;
+}
+
+struct Scaled {
+  Expr core, scale;
+  bool left{true};
+  [[nodiscard]] Expr Apply(Expr b) const {
+    return !scale ? b
+           : left ? BinExp(scale, BO::kMultiply, std::move(b))
+                  : BinExp(std::move(b), BO::kMultiply, scale);
+  }
+};
+optional<Scaled> MatchScaled(const Expr& e, auto&& is_core, auto&& is_const) {
+  if (!e) {
+    return nullopt;
+  }
+  if (is_core(e)) {
+    return Scaled{.core = e, .scale = nullptr, .left = true};
+  }
+  if (!IsBin(e) || Bin(e).Op() != BO::kMultiply) {
+    return nullopt;
+  }
+  const Expr &l = Bin(e).Left(), &r = Bin(e).Right();
+  if (is_const(l) && is_core(r)) {
+    return Scaled{.core = r, .scale = l, .left = true};
+  }
+  if (is_core(l) && is_const(r)) {
+    return Scaled{.core = l, .scale = r, .left = false};
+  }
+  return nullopt;
+}
+void CollectAliasesInUse(const Stmt& st, StrSet* used) {
+  for (const Src& s : st.Sources()) {
+    AddSrcNames(s, used);
+    if (s.query) {
+      CollectAliasesInUse(*s.query, used);
+    }
+  }
+  for (const auto& [nm, body] : st.WithQueries()) {
+    used->insert(Low(nm));
+    if (body) {
+      CollectAliasesInUse(*body, used);
+    }
+  }
+  for (const auto& it : st.SelectList()) {
+    if (!it.name.empty()) {
+      used->insert(Low(it.name));
+    }
+  }
+}
+struct CorrPair {
+  slot_t in_slot{0};
+  ColRef out_ref;
+  bool operator==(const CorrPair&) const noexcept = default;
+};
+bool ClassifyCorrWhere(const Expr& w, RelSpan in, RelSpan out, bool req_safe,
+                       bool dedup, vector<CorrPair>* pairs, ExprVec* locals) {
+  for (const Expr& sc : SplitConjuncts(w)) {
+    if (!sc || IsImpureOrAgg(sc)) {
+      return false;
+    }
+    bool tin = false, tout = false;
+    for (const CN& cn : sc->TouchedColumns()) {
+      auto res = ResolveScoped(cn, in, out);
+      if (!res) {
+        return false;
+      }
+      (res->first ? tin : tout) = true;
+    }
+    if (!tout && (tin || req_safe)) {
+      if (req_safe) {
+        auto u = RewriteInner(sc, in, out, false);
+        if (!u || !SafeToReduceEvaluationCountWithSchema(*u, in[0].schema())) {
+          return false;
         }
       }
-      return expr;
+      auto q = RewriteInner(sc, in, out, true);
+      if (!q) {
+        return false;
+      }
+      locals->push_back(std::move(*q));
+      continue;
     }
-    if (expr->Type() == TypeTag::kAggregateExp ||
-        expr->Type() == TypeTag::kWindowFunctionExp ||
-        expr->Type() == TypeTag::kQueryExp) {
-      return expr;
+    const auto* eq = (tin && tout) ? MatchColEq(sc) : nullptr;
+    if (eq == nullptr) {
+      return false;
     }
-    const std::vector<Expression> children = ExpressionChildren(expr);
-    if (children.empty()) {
-      return expr;
+    auto l = ResolveScoped(Col(eq->Left()), in, out);
+    auto r = ResolveScoped(Col(eq->Right()), in, out);
+    if (!l || !r || l->first == r->first) {
+      return false;
     }
-    std::vector<Expression> mapped;
-    mapped.reserve(children.size());
-    for (const Expression& child : children) {
-      mapped.push_back(substitute_aliases(child));
+    ColRef ir = l->first ? l->second : r->second;
+    ColRef orf = l->first ? r->second : l->second;
+    if (!ComparableEq(in[0].GetCol(ir.slot), out[orf.rel].GetCol(orf.slot))) {
+      return false;
     }
-    return WithExpressionChildren(expr, std::move(mapped));
-  };
+    CorrPair cp{.in_slot = ir.slot, .out_ref = orf};
+    if (!dedup || rg::find(*pairs, cp) == pairs->end()) {
+      pairs->push_back(cp);
+    }
+  }
+  return true;
+}
 
-  auto normalize = [&](Expression expr, bool apply_aliases) -> Expression {
-    if (!expr) {
-      return expr;
+bool DecorrelateSumOne(Stmt* st, const StrSet& ctes, Txn& ctx, size_t* seq,
+                       StrSet* used) {
+  vector<Rel> outer;
+  if ((st == nullptr) || st->Sources().empty() || !st->WhereClause() ||
+      st->ForUpdate() || HasStar(*st) || !AllInner(*st) ||
+      !ResolveSources(*st, &ctes, ctx, &outer,
+                      {.derived = true, .join_cond = false})) {
+    return false;
+  }
+  auto new_srcs = st->Sources();
+  for (Src& s : new_srcs) {
+    if (!s.query && s.alias.empty()) {
+      s.alias = s.table;
     }
-    if (apply_aliases) {
-      expr = substitute_aliases(expr);
+  }
+  auto is_num = [](const Expr& e) {
+    return IsConst(e) && !Val(e).IsNull() &&
+           In(Val(e).type, VT::kInt64, VT::kDouble);
+  };
+  auto is_agg = [](const Expr& e) {
+    if (!Is(e, TT::kAggregateExp)) {
+      return false;
     }
-    if (catalog_rels != nullptr && !catalog_rels->empty()) {
-      if (!QualifyExpressionWithCatalog(&expr, *catalog_rels)) {
-        return {};
+    const auto& a = Agg(e);
+    return !a.Distinct() && !a.HasWhereFilter() && !a.NeedsGroupContext() &&
+           a.Child() && NullOnEmpty(a.GetType());
+  };
+  bool ch = RewriteWhere(st, [&](const Expr& conj, ExprVec* out) {
+    if (!IsBin(conj) || !IsComparison(Bin(conj).Op())) {
+      return false;
+    }
+    const auto& cmp = Bin(conj);
+    auto rm = MatchScaled(cmp.Right(), IsQ, is_num);
+    auto lm = MatchScaled(cmp.Left(), IsQ, is_num);
+    if (rm.has_value() == lm.has_value()) {
+      return false;
+    }
+    bool rq = rm.has_value();
+    const Scaled& qm = rq ? *rm : *lm;
+    const Expr& os = rq ? cmp.Left() : cmp.Right();
+    const auto& qexp = qm.core->AsQueryExpression();
+    if (!IsScalarQ(qexp) || IsImpureOrAgg(os) ||
+        !CollectExprRels(os, outer, nullptr)) {
+      return false;
+    }
+    const Stmt& sub = *qexp.Query();
+    vector<Rel> inner;
+    if (!IsPlainAggSub(sub) || !ResolveSources(sub, &ctes, ctx, &inner) ||
+        inner.size() != 1) {
+      return false;
+    }
+    auto am = MatchScaled(sub.SelectList()[0].expression, is_agg, NonNullLit);
+    if (!am || IsImpureOrAgg(Agg(am->core).Child())) {
+      return false;
+    }
+    auto qch = RewriteInner(Agg(am->core).Child(), inner, outer, true);
+    if (!qch || (*qch)->TouchedColumns().empty()) {
+      return false;
+    }
+    vector<CorrPair> pairs;
+    ExprVec preds, gb;
+    if (!ClassifyCorrWhere(sub.WhereClause(), inner, outer, false, false,
+                           &pairs, &preds) ||
+        pairs.empty()) {
+      return false;
+    }
+    Str al;
+    do {
+      al = "__tpch_corr_sum_" + to_string((*seq)++);
+    } while (!used->insert(Low(al)).second);
+    vector<slot_t> keys;
+    vector<NE> sel;
+    for (const auto& [is, orf] : pairs) {
+      auto it = rg::find(keys, is);
+      Str kn = "__cs_k" + to_string(it - keys.begin());
+      if (it == keys.end()) {
+        keys.push_back(is);
+        gb.push_back(inner[0].ColExpr(is));
+        sel.emplace_back(kn, inner[0].ColExpr(is));
+        preds.push_back(
+            UnaryExpressionExp(inner[0].ColExpr(is), UO::kIsNotNull));
+      }
+      out->push_back(BinExp(outer[orf.rel].ColExpr(orf.slot), BO::kEquals,
+                            ColExp(al, kn)));
+    }
+    sel.emplace_back("__cs_agg",
+                     AggregateExpressionExp(Agg(am->core).GetType(),
+                                            std::move(*qch), false));
+    new_srcs.emplace_back("", al,
+                          MakeSub(sub.Sources()[0], sub.Sources()[0].table,
+                                  preds, std::move(sel), std::move(gb)));
+    Expr ref = qm.Apply(am->Apply(ColExp(al, "__cs_agg")));
+    out->push_back(rq ? BinExp(os, cmp.Op(), std::move(ref))
+                      : BinExp(std::move(ref), cmp.Op(), os));
+    return true;
+  });
+  if (ch) {
+    st->SetSources(std::move(new_srcs));
+  }
+  return ch;
+}
+
+ExprVec CommonConjuncts(const vector<ExprVec>& bcs) {
+  ExprVec out;
+  for (const Expr& c : bcs[0]) {
+    if (rg::all_of(bcs | std::views::drop(1),
+                   [&](auto& b) { return HasExpr(b, c); })) {
+      PushUnique(&out, c);
+    }
+  }
+  return out;
+}
+bool StripHoisted(const ExprVec& h, vector<ExprVec>* bcs, ExprVec* rebuilt) {
+  bool any_empty = false;
+  for (ExprVec& bc : *bcs) {
+    std::erase_if(bc, [&](const Expr& x) { return HasExpr(h, x); });
+    any_empty |= bc.empty();
+    if (!bc.empty()) {
+      PushUnique(rebuilt, CombineConjuncts(bc));
+    }
+  }
+  return any_empty;
+}
+Expr FactorOrTree(const Expr& e, size_t depth = 0) {
+  if (!e || depth > 64 || IsImpureOrAgg(e) || !IsBin(e)) {
+    return e;
+  }
+  const BO op = Bin(e).Op();
+  if (op != BO::kAnd && op != BO::kOr) {
+    return e;
+  }
+  ExprVec parts = op == BO::kAnd ? SplitConjuncts(e) : rd::SplitDisjuncts(e);
+  if (op == BO::kOr && parts.size() < 2) {
+    return e;
+  }
+  bool ch = false;
+  for (Expr& p : parts) {
+    if (Expr np = FactorOrTree(p, depth + 1); np.get() != p.get()) {
+      p = std::move(np);
+      ch = true;
+    }
+  }
+  if (op == BO::kAnd) {
+    return ch ? CombineConjuncts(parts) : e;
+  }
+  auto bcs = SplitAll(parts);
+  ExprVec hoisted = CommonConjuncts(bcs), rebuilt;
+  if (hoisted.empty()) {
+    return ch ? rd::CombineDisjuncts(parts) : e;
+  }
+  if (!StripHoisted(hoisted, &bcs, &rebuilt)) {
+    hoisted.push_back(rd::CombineDisjuncts(rebuilt));
+  }
+  return CombineConjuncts(hoisted);
+}
+
+bool RewritePosCountOne(Stmt* st, const StrSet& ctes, Txn& ctx) {
+  vector<Rel> outer;
+  if ((st == nullptr) || !st->WhereClause() || st->Sources().empty() ||
+      IsSetOp(*st) || st->ForUpdate() ||
+      !ResolveSources(*st, &ctes, ctx, &outer)) {
+    return false;
+  }
+  auto match_q = [](const Expr& e) -> const QueryExpression* {
+    if (!IsBin(e)) {
+      return nullptr;
+    }
+    const auto& b = Bin(e);
+    for (int s = 0; s < 2; ++s) {
+      const Expr &q = s ? b.Right() : b.Left(), &c = s ? b.Left() : b.Right();
+      auto op = s ? FlipComparisonOp(b.Op()) : optional(b.Op());
+      if (!IsQ(q) || !op || !IsNonParamConstant(c)) {
+        continue;
+      }
+      const Value& v = Val(c);
+      if (v.IsNull() || v.IsUnsigned() || v.type != VT::kInt64) {
+        continue;
+      }
+      int64_t k = v.value.int_value;
+      if ((*op == BO::kGreaterThan && k == 0) ||
+          (*op == BO::kGreaterThanEquals && k == 1)) {
+        return &q->AsQueryExpression();
       }
     }
-    return expr;
+    return nullptr;
   };
+  return RewriteWhere(st, [&](const Expr& conj, ExprVec* out) {
+    const auto* qp = match_q(conj);
+    if (!qp || !IsScalarQ(*qp)) {
+      return false;
+    }
+    const Stmt& sub = *qp->Query();
+    if (!IsPlainAggSub(sub) || sub.ForUpdate()) {
+      return false;
+    }
+    const Expr& sel = sub.SelectList()[0].expression;
+    if (!Is(sel, TT::kAggregateExp)) {
+      return false;
+    }
+    const auto& a = Agg(sel);
+    vector<Rel> inner;
+    if (a.GetType() != AT::kCount || a.Distinct() || a.IgnoreNulls() ||
+        !IsPlainAgg(a) || !ResolveSources(sub, &ctes, ctx, &inner) ||
+        inner.size() != 1) {
+      return false;
+    }
+    optional<slot_t> cslot;
+    const Expr& c = a.Child();
+    if (c && !(IsStarColumn(c) && Col(c).schema.empty()) && !NonNullLit(c)) {
+      auto res = IsCol(c) ? ResolveScoped(Col(c), inner, outer) : nullopt;
+      if (!res || !res->first) {
+        return false;
+      }
+      cslot = res->second.slot;
+    }
+    vector<CorrPair> eqs;
+    ExprVec preds;
+    if (!ClassifyCorrWhere(FactorOrTree(sub.WhereClause()), inner, outer, true,
+                           true, &eqs, &preds) ||
+        eqs.size() != 1 || (cslot && *cslot != eqs[0].in_slot)) {
+      return false;
+    }
+    auto [is, orf] = eqs[0];
+    preds.push_back(UnaryExpressionExp(inner[0].ColExpr(is), UO::kIsNotNull));
+    auto in_sub = MakeSub(sub.Sources()[0], inner[0].name, preds,
+                          {{"", inner[0].ColExpr(is)}});
+    out->push_back(QueryExpressionExp(
+        std::move(in_sub), outer[orf.rel].ColExpr(orf.slot), false, false));
+    return true;
+  });
+}
 
-  bool ok = true;
-  std::vector<const AggregateExpression*> aggs;
-  aggs.reserve(statement.SelectList().size());
-  const std::function<void(const Expression&)> inspect_expr =
-      [&](const Expression& expr) {
-        if (!expr || !ok) {
-          return;
+struct Bound {
+  Value v;
+  bool inc{true};
+};
+struct ColCmp {
+  ColRef ref;
+  BO op;
+  Expr rhs;
+};
+int CmpVal(const Value& a, const Value& b) {
+  return a < b ? -1 : (b < a ? 1 : 0);
+}
+optional<Value> EvalBound(const Expr& e, VT ct) {
+  if (!e || IsImpureOrAgg(e) || !e->TouchedColumns().empty()) {
+    return nullopt;
+  }
+  auto vr = e->TryEvaluate(Row(), Schema());
+  if (!vr.HasValue()) {
+    return nullopt;
+  }
+  const Value& v = vr.Value();
+  if (v.IsNull() || v.IsUnsigned()) {
+    return nullopt;
+  }
+  if (ct == VT::kDate && v.type == VT::kDate) {
+    return Value::DateFromDays(v.DateDays());
+  }
+  if (ct == VT::kInt64 && v.type == VT::kInt64) {
+    return Value(v.value.int_value);
+  }
+  if (ct == VT::kDouble && In(v.type, VT::kDouble, VT::kInt64)) {
+    double d = v.type == VT::kDouble ? v.value.double_value
+                                     : static_cast<double>(v.value.int_value);
+    if (!std::isnan(d)) {
+      return Value(d);
+    }
+  }
+  return nullopt;
+}
+optional<ColCmp> ExtractColCmp(const Expr& e, RelSpan rels) {
+  if (!IsBin(e)) {
+    return nullopt;
+  }
+  const auto& b = Bin(e);
+  bool lc = IsCol(b.Left());
+  if (!lc && !IsCol(b.Right())) {
+    return nullopt;
+  }
+  auto r = ResolveCol(Col(lc ? b.Left() : b.Right()), rels);
+  auto op = lc ? optional(b.Op()) : FlipComparisonOp(b.Op(), false);
+  if (!r || !op) {
+    return nullopt;
+  }
+  return ColCmp{.ref = *r, .op = *op, .rhs = lc ? b.Right() : b.Left()};
+}
+struct HullAcc {
+  bool all{true}, diff{false};
+  optional<Bound> val;
+  void Merge(const optional<Bound>& b, int s) {
+    all &= b.has_value();
+    if (!b) {
+      return;
+    }
+    int c = val ? CmpVal(b->v, val->v) : -s;
+    if (val) {
+      diff |= c != 0;
+    }
+    if (c * s < 0) {
+      val = *b;
+    }
+    if (val && c == 0) {
+      val->inc |= b->inc;
+    }
+  }
+};
+// Lean: JoinAndAggregatePushdown.lean (interval_hull_of_disjuncts_sound).
+void AppendHulls(const vector<ExprVec>& all, RelSpan rels, auto&& push) {
+  if (all.size() < 2 || rels.empty()) {
+    return;
+  }
+  vector<ColRef> cands;
+  for (const Expr& c : all[0]) {
+    auto m = ExtractColCmp(c, rels);
+    if (!m) {
+      continue;
+    }
+    const Column& col = rels[m->ref.rel].GetCol(m->ref.slot);
+    if (!col.IsUnsigned() && !col.IsInterval() &&
+        In(col.Type(), VT::kInt64, VT::kDouble, VT::kDate) &&
+        rg::find(cands, m->ref) == cands.end()) {
+      cands.push_back(m->ref);
+    }
+  }
+  auto tighten = [](optional<Bound>& best, Bound b, int s) {
+    int c = best ? CmpVal(b.v, best->v) * s : 1;
+    if (c > 0 || (c == 0 && !b.inc)) {
+      best = std::move(b);
+    }
+  };
+  for (const ColRef& cand : cands) {
+    VT ct = rels[cand.rel].GetCol(cand.slot).Type();
+    HullAcc lo_a, hi_a;
+    for (const ExprVec& bcs : all) {
+      optional<Bound> lo, hi;
+      for (const Expr& c : bcs) {
+        auto m = ExtractColCmp(c, rels);
+        auto v = (m && m->ref == cand) ? EvalBound(m->rhs, ct) : nullopt;
+        if (!v) {
+          continue;
         }
-        if (expr->Type() == TypeTag::kWindowFunctionExp ||
-            expr->Type() == TypeTag::kQueryExp) {
-          ok = false;
-          return;
+        if (In(m->op, BO::kEquals, BO::kGreaterThanEquals, BO::kGreaterThan)) {
+          tighten(lo, {*v, m->op != BO::kGreaterThan}, 1);
         }
-        if (expr->Type() == TypeTag::kAggregateExp) {
-          aggs.push_back(&expr->AsAggregateExpression());
-          return;
+        if (In(m->op, BO::kEquals, BO::kLessThanEquals, BO::kLessThan)) {
+          tighten(hi, {*v, m->op != BO::kLessThan}, -1);
         }
-        if (expr->Type() == TypeTag::kColumnValue) {
-          const ColumnName& col = expr->AsColumnValue().GetColumnName();
-          if (col.schema.empty() || col.name == "*" ||
-              qualifiers.contains(col.schema)) {
-            ok = false;
+      }
+      lo_a.Merge(lo, 1);
+      hi_a.Merge(hi, -1);
+    }
+    auto emit = [&](const HullAcc& a, const HullAcc& o, BO inc, BO exc) {
+      if (a.all && (a.diff || o.all)) {
+        push(BinExp(rels[cand.rel].ColExpr(cand.slot), a.val->inc ? inc : exc,
+                    ConstantValueExp(a.val->v)));
+      }
+    };
+    emit(lo_a, hi_a, BO::kGreaterThanEquals, BO::kGreaterThan);
+    emit(hi_a, lo_a, BO::kLessThanEquals, BO::kLessThan);
+  }
+}
+
+bool FactorAndEnvelopeOne(Stmt* st, const StrSet& ctes, Txn& ctx) {
+  if ((st == nullptr) || !st->WhereClause() ||
+      rg::any_of(st->Sources(), [](auto& s) { return IsRF(s.join_type); })) {
+    return false;
+  }
+  vector<Rel> rels;
+  const bool all_base = ResolveSources(*st, &ctes, ctx, &rels);
+  size_t preserved = 0;
+  Schema combined;
+  if (all_base) {
+    while (preserved < st->Sources().size() &&
+           (preserved == 0 || IsInner(st->Sources()[preserved].join_type))) {
+      ++preserved;
+    }
+    vector<Column> cols;
+    for (const Rel& r : rels) {
+      for (slot_t ci = 0; ci < r.schema().ColumnCount(); ++ci) {
+        Column col = r.GetCol(ci);
+        col.Name() = r.ColName(ci);
+        cols.push_back(std::move(col));
+      }
+    }
+    combined = Schema("", std::move(cols));
+  }
+  const ExprVec orig = SplitConjuncts(st->WhereClause());
+  ExprVec seen, out;
+  for (const Expr& c : orig) {
+    if (c) {
+      seen.push_back(c);
+    }
+  }
+  bool ch = false;
+  auto push_u = [&](Expr e) {
+    if (e && PushUnique(&seen, e)) {
+      out.push_back(std::move(e));
+      ch = true;
+    }
+  };
+  for (const Expr& conj : orig) {
+    ExprVec brs = rd::SplitDisjuncts(conj);
+    if (brs.size() < 2 || IsImpureOrAgg(conj) ||
+        !(all_base ? AuditIsErrorFreePredicateForOrdering(conj, combined)
+                   : ExpressionCannotThrowForPlanner(conj))) {
+      out.push_back(conj);
+      continue;
+    }
+    auto bcs = SplitAll(brs);
+    ExprVec hoisted = CommonConjuncts(bcs), rebuilt;
+    if (!hoisted.empty()) {
+      ch = true;
+      seen.insert(seen.end(), hoisted.begin(), hoisted.end());
+      out.insert(out.end(), hoisted.begin(), hoisted.end());
+      if (StripHoisted(hoisted, &bcs, &rebuilt)) {
+        continue;
+      }
+    } else {
+      for (const ExprVec& bc : bcs) {
+        PushUnique(&rebuilt, CombineConjuncts(bc));
+      }
+    }
+    Expr res_or = rd::CombineDisjuncts(rebuilt);
+    out.push_back(res_or);
+    if (res_or) {
+      seen.push_back(std::move(res_or));
+    }
+    if (!all_base || rebuilt.size() < 2) {
+      continue;
+    }
+    std::unordered_set<size_t> or_rels;
+    if (!rg::all_of(rebuilt, [&](auto& rb) {
+          return CollectExprRels(rb, rels, &or_rels);
+        })) {
+      continue;
+    }
+    auto res_bcs = SplitAll(rebuilt);
+    for (size_t r = 0; or_rels.size() >= 2 && r < preserved; ++r) {
+      if (!or_rels.contains(r)) {
+        continue;
+      }
+      ExprVec env;
+      bool ok = rg::all_of(res_bcs, [&](const ExprVec& bc) {
+        ExprVec ro;
+        for (const Expr& x : bc) {
+          if (std::unordered_set<size_t> xr; CollectExprRels(x, rels, &xr) &&
+                                             xr.size() == 1 && xr.contains(r)) {
+            ro.push_back(x);
           }
-          return;
         }
-        for (const Expression& child : ExpressionChildren(expr)) {
-          inspect_expr(child);
+        if (!ro.empty()) {
+          PushUnique(&env, CombineConjuncts(ro));
         }
-      };
-
-  std::vector<Expression> normalized_selects;
-  normalized_selects.reserve(statement.SelectList().size());
-  for (const NamedExpression& item : statement.SelectList()) {
-    Expression norm = normalize(item.expression, false);
-    if (!norm) {
-      return false;
-    }
-    inspect_expr(norm);
-    normalized_selects.push_back(std::move(norm));
-  }
-  std::vector<Expression> normalized_groups;
-  normalized_groups.reserve(statement.GroupBy().size());
-  if (!statement.IsGroupAll()) {
-    for (const Expression& gk : statement.GroupBy()) {
-      Expression norm = normalize(gk, true);
-      if (!norm) {
-        return false;
+        return !ro.empty();
+      });
+      if (ok && !env.empty()) {
+        push_u(rd::CombineDisjuncts(env));
       }
-      inspect_expr(norm);
-      normalized_groups.push_back(std::move(norm));
     }
+    AppendHulls(res_bcs, rels, push_u);
   }
-  Expression normalized_having = normalize(statement.Having(), true);
-  if (!normalized_having) {
-    return false;
+  if (ch) {
+    st->SetWhereClause(out.empty() ? Expr{} : CombineConjuncts(out));
   }
-  inspect_expr(normalized_having);
-
-  std::vector<Expression> normalized_orders;
-  normalized_orders.reserve(statement.OrderBy().size());
-  for (const auto& term : statement.OrderBy()) {
-    Expression norm = normalize(term.expression, true);
-    if (!norm) {
-      return false;
-    }
-    inspect_expr(norm);
-    normalized_orders.push_back(std::move(norm));
-  }
-  if (!ok || aggs.empty()) {
-    return false;
-  }
-
-  for (const AggregateExpression* agg : aggs) {
-    if (agg->NeedsGroupContext() || agg->HasWhereFilter() ||
-        !agg->InnerGroupBy().empty() || !agg->Child()) {
-      return false;
-    }
-    switch (agg->GetType()) {
-      case AggregationType::kSum:
-      case AggregationType::kAvg:
-      case AggregationType::kMin:
-      case AggregationType::kMax:
-      case AggregationType::kCount:
-        break;
-      default:
-        return false;
-    }
-    if (!ExpressionCannotThrowForPlanner(agg->Child()) ||
-        !IsStrictOnQualifiers(agg->Child(), qualifiers)) {
-      return false;
-    }
-  }
-
-  const std::unordered_set<std::string> synth_qual{"__unmatched_having__"};
-  // NOLINTNEXTLINE(readability-use-anyofallof) explicit loop is clearer here
-  for (const Expression& conj : SplitConjuncts(normalized_having)) {
-    const Expression probe = SubstituteUnmatchedAggregates(conj);
-    if (!probe) {
-      continue;
-    }
-    if (probe->Type() == TypeTag::kConstantValue) {
-      const Value& v = probe->AsConstantValue().GetValue();
-      if (v.IsNull() || !v.Truthy()) {
-        return true;
-      }
-      continue;
-    }
-    if (RejectsNulls(probe, synth_qual)) {
-      return true;
-    }
-  }
-  return false;
+  return ch;
 }
-
 }  // namespace
 
-bool ReduceOuterJoins(SelectStatement* statement, TransactionContext* ctx) {
-  if (statement == nullptr) {
+bool ReduceOuterJoins(Stmt* st, Txn* ctx) {
+  if ((st == nullptr) || st->Sources().empty()) {
     return false;
   }
-  const bool has_usable_where =
-      statement->WhereClause() && !ContainsQueryNode(statement->WhereClause());
-  const bool has_usable_having =
-      statement->Having() && !ContainsQueryNode(statement->Having());
-  if (!has_usable_where && !has_usable_having) {
-    return false;
-  }
-  std::vector<SelectSource> sources = statement->Sources();
-  if (sources.empty()) {
-    return false;
-  }
-  bool has_outer_join = false;
-  for (size_t i = 1; i < sources.size(); ++i) {
-    const SelectSource& src = sources[i];
-    if ((src.join_type == JoinType::kLeft ||
-         src.join_type == JoinType::kRight ||
-         src.join_type == JoinType::kFull) &&
-        src.query == nullptr && src.unnest == nullptr &&
-        !src.from_nested_join) {
-      has_outer_join = true;
-      break;
-    }
-  }
-  if (!has_outer_join) {
-    return false;
-  }
-
-  const auto source_name = [&](const SelectSource& source) {
-    return source.alias.empty() ? source.table : source.alias;
+  auto usable = [](const Expr& e) { return e && !ContainsQueryExpression(e); };
+  bool has_w = usable(st->WhereClause()), has_h = usable(st->Having());
+  auto is_outer = [](const Src& s) {
+    return (s.join_type == JT::kLeft || IsRF(s.join_type)) && !s.query &&
+           !s.unnest && !s.from_nested_join;
   };
-  std::vector<std::shared_ptr<Table>> table_holders;
-  table_holders.reserve(sources.size());
-  std::vector<std::pair<std::string, const Schema*>> catalog_rels;
-  catalog_rels.reserve(sources.size());
-  bool catalog_complete = ctx != nullptr;
-  if (ctx != nullptr) {
-    for (const SelectSource& src : sources) {
-      if (src.table.empty() || src.query != nullptr || src.unnest != nullptr ||
-          src.from_nested_join) {
-        catalog_complete = false;
-        break;
-      }
-      StatusOr<std::shared_ptr<Table>> tbl = ctx->GetTable(src.table);
-      if (!tbl.HasValue()) {
-        // This rewrite is best-effort (bool result), so it cannot fail the
-        // statement. Do not swallow the diagnostic, though: a corrupt catalog
-        // or an I/O error is a real failure that the later planning path must
-        // report, and the log gives the operator a reason for the fallback.
-        LOG(WARN) << "ReduceOuterJoins: GetTable(" << src.table
-                  << ") failed: " << ToString(tbl.GetStatus()) << " ("
-                  << tbl.GetStatus().GetMessage() << ")";
-        catalog_complete = false;
-        break;
-      }
-      table_holders.push_back(tbl.MoveValue());
-      catalog_rels.emplace_back(source_name(src),
-                                &table_holders.back()->GetSchema());
-    }
+  if ((!has_w && !has_h) ||
+      !rg::any_of(st->Sources() | std::views::drop(1), is_outer)) {
+    return false;
   }
-  const auto* rels_ptr = catalog_complete ? &catalog_rels : nullptr;
-  Expression qualified_where = statement->WhereClause();
-  if (has_usable_where && rels_ptr != nullptr) {
-    Expression candidate = qualified_where;
-    if (QualifyExpressionWithCatalog(&candidate, *rels_ptr)) {
-      qualified_where = std::move(candidate);
-    }
-  }
-
-  bool changed = false;
-  for (size_t i = 1; i < sources.size(); ++i) {
-    SelectSource& source = sources[i];
-    if (source.join_type != JoinType::kLeft &&
-        source.join_type != JoinType::kRight &&
-        source.join_type != JoinType::kFull) {
-      continue;
-    }
-    if (source.query != nullptr || source.unnest != nullptr ||
-        source.from_nested_join) {
-      continue;
-    }
-    std::unordered_set<std::string> prefix;
-    prefix.reserve(i);
-    for (size_t j = 0; j < i; ++j) {
-      const std::string name = source_name(sources[j]);
-      if (!name.empty()) {
-        prefix.insert(name);
-      }
-    }
-    std::unordered_set<std::string> right;
-    const std::string right_name = source_name(source);
-    if (!right_name.empty()) {
-      right.insert(right_name);
-    }
-    const auto side_rejected =
-        [&](const std::unordered_set<std::string>& quals) {
-          if (has_usable_where && RejectsNulls(qualified_where, quals)) {
-            return true;
-          }
-          if (has_usable_having &&
-              HavingRejectsNullsOnPaddedSide(*statement, rels_ptr, quals)) {
-            return true;
-          }
-          return false;
-        };
-    bool rejects = false;
-    if (source.join_type == JoinType::kLeft) {
-      rejects = side_rejected(right);
-    } else if (source.join_type == JoinType::kRight) {
-      rejects = side_rejected(prefix);
+  auto srcs = st->Sources();
+  vector<Rel> rels;
+  bool complete = ctx != nullptr;
+  for (size_t i = 0; complete && i < srcs.size(); ++i) {
+    const Src& s = srcs[i];
+    if (s.table.empty() || s.query || s.unnest || s.from_nested_join) {
+      complete = false;
+    } else if (auto tbl = ctx->GetTable(s.table); !tbl.HasValue()) {
+      LOG(WARN) << "ReduceOuterJoins: GetTable(" << s.table
+                << ") failed: " << ToString(tbl.GetStatus()) << " ("
+                << tbl.GetStatus().GetMessage() << ")";
+      complete = false;
     } else {
-      rejects = side_rejected(prefix) && side_rejected(right);
-    }
-    if (rejects) {
-      source.join_type = JoinType::kInner;
-      changed = true;
+      rels.push_back({i, SourceEffectiveName(s), tbl.MoveValue(), {}});
     }
   }
-  if (changed) {
-    statement->SetSources(std::move(sources));
+  const auto* rp = complete ? &rels : nullptr;
+  Expr qw = st->WhereClause();
+  if (has_w && (rp != nullptr)) {
+    if (Expr cand = qw; Qualify(&cand, *rp)) {
+      qw = std::move(cand);
+    }
   }
-  return changed;
+  auto rej = [&](const StrSet& q) {
+    return (has_w && CheckNullPolarity(qw, q, true)) ||
+           (has_h && HavingRejectsNullsOnPaddedSide(*st, rp, q));
+  };
+  StrSet prefix;
+  if (Str n0 = SourceEffectiveName(srcs[0]); !n0.empty()) {
+    prefix.insert(std::move(n0));
+  }
+  bool ch = false;
+  for (size_t i = 1; i < srcs.size(); ++i) {
+    Src& s = srcs[i];
+    Str rn = SourceEffectiveName(s);
+    if (is_outer(s)) {
+      StrSet right = rn.empty() ? StrSet{} : StrSet{rn};
+      if (s.join_type == JT::kLeft    ? rej(right)
+          : s.join_type == JT::kRight ? rej(prefix)
+                                      : (rej(prefix) && rej(right))) {
+        s.join_type = JT::kInner;
+        ch = true;
+      }
+    }
+    if (!rn.empty()) {
+      prefix.insert(std::move(rn));
+    }
+  }
+  if (ch) {
+    st->SetSources(std::move(srcs));
+  }
+  return ch;
 }
 
+// Lean: AvgMinMaxHavingDistinct.lean
+// (unused_left_join_elim_idempotent_aggs_sound).
+bool EliminateUnusedOuterJoinsForIdempotentResult(Stmt* select, Txn& ctx) {
+  vector<Rel> rels;
+  if ((select == nullptr) || select->Sources().size() < 2 || IsSetOp(*select) ||
+      select->Qualify() || select->ForUpdate() || select->HasDistinctOn() ||
+      !ResolveSources(*select, nullptr, ctx, &rels, {.no_rf = true})) {
+    return false;
+  }
+  ExprMap aliases;
+  CollectAliases(*select, false, &aliases);
+  bool saw_agg = false;
+  vector<bool> used(rels.size(), false);
+  auto collect = [&](auto& self, const Expr& e) -> bool {
+    return WalkPlain(
+        e,
+        [&](const AggregateExpression& a) {
+          AT t = a.GetType();
+          saw_agg = true;
+          bool ok = !a.NeedsGroupContext() && !a.HasInnerGroupBy() &&
+                    (In(t, AT::kMin, AT::kMax, AT::kLogicalAnd, AT::kLogicalOr,
+                        AT::kBitAnd, AT::kBitOr) ||
+                     (a.Distinct() && a.Child() &&
+                      In(t, AT::kCount, AT::kSum, AT::kAvg)));
+          return ok && self(self, a.Child()) && self(self, a.WhereFilter());
+        },
+        [&](const CN& c) {
+          auto r = ResolveCol(c, rels, false);
+          if (r) {
+            used[r->rel] = true;
+          }
+          return r.has_value();
+        });
+  };
+  auto chk = [&](const Expr& e, bool al) {
+    return collect(collect, al ? SubstituteSelectAliases(e, aliases, true) : e);
+  };
+  if (!CheckClauses(*select, chk) || !chk(select->Having(), true) ||
+      !chk(select->WhereClause(), false) ||
+      (!saw_agg && (!select->Distinct() || !select->GroupBy().empty() ||
+                    select->Having()))) {
+    return false;
+  }
+  auto stype = [](const Expr& e, RelSpan sc) -> optional<VT> {
+    if (IsConst(e)) {
+      return Val(e).type;
+    }
+    auto r = IsCol(e) ? ResolveCol(Col(e), sc, false) : nullopt;
+    return r ? optional(sc[r->rel].GetCol(r->slot).Type()) : nullopt;
+  };
+  auto nothrow = [&](auto& self, const Expr& e, RelSpan sc) -> bool {
+    if (!e) {
+      return false;
+    }
+    if (ExpressionCannotThrowForPlanner(e)) {
+      return true;
+    }
+    if (IsBin(e)) {
+      const auto& b = Bin(e);
+      if (!self(self, b.Left(), sc) || !self(self, b.Right(), sc)) {
+        return false;
+      }
+      BO op = b.Op();
+      if (In(op, BO::kAnd, BO::kOr, BO::kXor)) {
+        return true;
+      }
+      if (!IsComparison(op) &&
+          !In(op, BO::kIsDistinctFrom, BO::kIsNotDistinctFrom)) {
+        return false;
+      }
+      auto lt = stype(b.Left(), sc), rt = stype(b.Right(), sc);
+      if (!lt || !rt || *lt == VT::kArray || *rt == VT::kArray) {
+        return false;
+      }
+      return *lt == VT::kNull || *rt == VT::kNull || *lt == *rt ||
+             (In(*lt, VT::kInt64, VT::kDouble, VT::kNumeric) &&
+              In(*rt, VT::kInt64, VT::kDouble, VT::kNumeric));
+    }
+    return Is(e, TT::kUnaryExp) &&
+           In(Un(e).Op(), UO::kNot, UO::kIsNull, UO::kIsNotNull, UO::kIsTrue,
+              UO::kIsFalse, UO::kIsNotTrue, UO::kIsNotFalse) &&
+           self(self, Un(e).Child(), sc);
+  };
+  auto srcs = select->Sources();
+  vector<bool> keep(srcs.size(), true);
+  bool dropped = false;
+  for (size_t idx = srcs.size(); idx-- > 1;) {
+    const Src& cand = srcs[idx];
+    if (cand.join_type != JT::kLeft || !cand.join_condition || used[idx] ||
+        ContainsQueryExpression(cand.join_condition)) {
+      continue;
+    }
+    bool ref_later = false;
+    for (size_t j = idx + 1; j < srcs.size() && !ref_later; ++j) {
+      const Expr& jc = srcs[j].join_condition;
+      if (!keep[j] || !jc) {
+        continue;
+      }
+      std::unordered_set<size_t> jr;
+      // TouchedColumns() omits correlated refs inside subqueries (T4157).
+      ref_later = ContainsQueryExpression(jc) ||
+                  !CollectExprRels(jc, rels, &jr, false) || jr.contains(idx);
+    }
+    RelSpan prefix(rels.data(), idx + 1);  // <= idx remain kept (downward).
+    if (!ref_later && nothrow(nothrow, cand.join_condition, prefix) &&
+        CollectExprRels(cand.join_condition, prefix, nullptr, false)) {
+      keep[idx] = false;
+      dropped = true;
+    }
+  }
+  if (!dropped) {
+    return false;
+  }
+  vector<Src> rem;
+  for (size_t i = 0; i < srcs.size(); ++i) {
+    if (keep[i]) {
+      rem.push_back(std::move(srcs[i]));
+    }
+  }
+  select->SetSources(std::move(rem));
+  return true;
+}
+
+// Lean: UnionAndJoinRewrites.lean
+// (outer_join_intervening_inner_to_antijoin_sound,
+// inner_prefix_reorder_and_filter_under_left_joins_sound).
+bool PullInnerJoinsBeforeLeftJoins(Stmt* select, Txn& ctx) {
+  if (select == nullptr) {
+    return false;
+  }
+  const auto& ctes = select->WithQueries();
+  bool ch = false;
+  for (const auto& [nm, body] : ctes) {
+    if (body && !select->IsRecursiveWith(nm)) {
+      ch |= PullInnerBeforeLeftOne(body.get(), ctx, ctes);
+    }
+  }
+  for (const Src& s : select->Sources()) {
+    if (s.query && !s.is_lateral) {
+      ch |= PullInnerBeforeLeftOne(s.query.get(), ctx, ctes);
+    }
+  }
+  ch |= PullInnerBeforeLeftOne(select, ctx, ctes);
+  return ch;
+}
+bool FactorAndEnvelopeDisjunctiveWhere(Stmt* select, Txn& ctx) {
+  return WalkCte(select, {}, true, true, ctx, FactorAndEnvelopeOne);
+}
+bool SynthesizeTransitiveEquijoins(Stmt* select, Txn& ctx) {
+  return WalkCte(select, {}, false, false, ctx, SynthesizeTransitiveOne);
+}
+bool DecorrelateCorrelatedSumComparisons(Stmt* select, Txn& ctx) {
+  size_t seq = 0;
+  StrSet used;
+  if (select != nullptr) {
+    CollectAliasesInUse(*select, &used);
+  }
+  return WalkCte(select, {}, false, false, ctx, [&](Stmt* s, auto& c, Txn& tx) {
+    return DecorrelateSumOne(s, c, tx, &seq, &used);
+  });
+}
+bool RewriteCorrelatedPositiveCountToInSubquery(Stmt* select, Txn& ctx) {
+  return WalkCte(select, {}, true, true, ctx, RewritePosCountOne);
+}
+
+bool RewriteDistributeJoinOverUnionAll(Stmt* st, Txn& ctx) {
+  if (st == nullptr) {
+    return false;
+  }
+  bool ch = false;
+  for (const Str& wn : st->WithQueryOrder()) {
+    if (auto it = st->WithQueries().find(wn); it != st->WithQueries().end()) {
+      ch |= RewriteDistributeJoinOverUnionAll(it->second.get(), ctx);
+    }
+  }
+  for (const auto& br : st->UnionAll()) {
+    ch |= RewriteDistributeJoinOverUnionAll(br.get(), ctx);
+  }
+  for (const auto& s : st->Sources()) {
+    ch |= RewriteDistributeJoinOverUnionAll(s.query.get(), ctx);
+  }
+  const auto& srcs = st->Sources();
+  const auto& sl = st->SelectList();
+  if (srcs.size() < 2 || !NoGroupOrLimit(*st) || !st->OrderBy().empty() ||
+      IsSetOp(*st) || st->AsStruct() || st->ForUpdate() || sl.empty() ||
+      HasCplx(st->WhereClause())) {
+    return ch;
+  }
+  for (const auto& it : sl) {
+    if (!it.expression || HasCplx(it.expression) ||
+        IsStarColumn(it.expression)) {
+      return ch;
+    }
+  }
+  for (const Src& s : srcs) {
+    if (!IsInner(s.join_type) || s.unnest || s.sample ||
+        !s.using_columns.empty() || HasCplx(s.join_condition)) {
+      return ch;
+    }
+  }
+  vector<const Stmt*> branches;
+  size_t ui = 0;
+  while (ui < srcs.size() &&
+         !(srcs[ui].query &&
+           CollectUnionAllPtrs(*srcs[ui].query, 3, true, &branches))) {
+    ++ui;
+  }
+  StrIdx umap;
+  if (ui >= srcs.size() || srcs[ui].alias.empty() ||
+      !BuildOutIdx(*branches[0], true, &umap)) {
+    return ch;
+  }
+  struct BInfo {
+    Str table, alias;
+    vector<Str> cols;
+    Expr where;
+  };
+  vector<BInfo> binfos;
+  for (const Stmt* br : branches) {
+    if (br->Sources().size() != 1 || !NoGroupOrLimit(*br) ||
+        !br->WithQueries().empty() || br->Distinct() ||
+        !br->OrderBy().empty() || HasCplx(br->WhereClause()) ||
+        br->SelectList().size() != umap.size()) {
+      return ch;
+    }
+    const Src& bs = br->Sources()[0];
+    if (bs.query || bs.unnest || bs.sample || bs.table.empty()) {
+      return ch;
+    }
+    auto tbl = ctx.GetTable(bs.table);
+    if (!tbl.HasValue()) {
+      return ch;
+    }
+    BInfo inf{.table = bs.table,
+              .alias = SourceEffectiveName(bs),
+              .cols = {},
+              .where = br->WhereClause()};
+    for (const auto& it : br->SelectList()) {
+      if (!IsCol(it.expression)) {
+        return ch;
+      }
+      const auto& cn = Col(it.expression);
+      if (BadName(cn.name) || !QualOk(cn.schema, inf.alias, inf.table) ||
+          tbl.Value()->GetSchema().Offset({"", cn.name}) < 0) {
+        return ch;
+      }
+      inf.cols.push_back(cn.name);
+    }
+    binfos.push_back(std::move(inf));
+  }
+  StrSet other_cols, used;
+  for (size_t i = 0; i < srcs.size(); ++i) {
+    AddSrcNames(srcs[i], &used);
+    if (i == ui) {
+      continue;
+    }
+    if (!srcs[i].query && !srcs[i].table.empty()) {
+      if (auto ot = ctx.GetTable(srcs[i].table); ot.HasValue()) {
+        AddColsLower(ot.Value()->GetSchema(), &other_cols);
+      }
+    } else if (srcs[i].query) {
+      for (const auto& it : srcs[i].query->SelectList()) {
+        if (Str nm = OutName(it); !BadName(nm)) {
+          other_cols.insert(Low(nm));
+        }
+      }
+    }
+  }
+  if (used.contains("__du_union")) {
+    return ch;
+  }
+  for (size_t bi = 0; bi < binfos.size(); ++bi) {
+    if (used.contains("__du_b" + to_string(bi))) {
+      return ch;
+    }
+  }
+  const Str& u_alias = srcs[ui].alias;
+  bool ok = true;
+  vector<StmtPtr> built;
+  for (size_t bi = 0; bi < binfos.size(); ++bi) {
+    const BInfo& inf = binfos[bi];
+    const Str ba = "__du_b" + to_string(bi);
+    auto rw = [&](const Expr& expr) {
+      return MapExpression(expr, Always, [&](const Expr& n) {
+        if (!IsCol(n)) {
+          return n;
+        }
+        bool is_u = IdEq(Col(n).schema, u_alias);
+        if (!is_u && !Col(n).schema.empty()) {
+          return n;
+        }
+        Str nl = Low(Col(n).name);
+        auto it = umap.find(nl);
+        if (it == umap.end() || (!is_u && other_cols.contains(nl))) {
+          if (is_u || it != umap.end()) {
+            ok = false;
+          }
+          return n;
+        }
+        return ColExp(ba, inf.cols[it->second]);
+      });
+    };
+    vector<NE> bsel;
+    for (size_t si = 0; si < sl.size(); ++si) {
+      Str al = OutName(sl[si]);
+      bsel.emplace_back(al.empty() ? "__du_c" + to_string(si) : std::move(al),
+                        rw(sl[si].expression));
+    }
+    ExprVec wp;
+    if (st->WhereClause()) {
+      wp.push_back(rw(st->WhereClause()));
+    }
+    if (inf.where) {
+      wp.push_back(MapExpression(inf.where, Always, [&](const Expr& n) {
+        return IsCol(n) && QualOk(Col(n).schema, inf.alias, inf.table)
+                   ? ColExp(ba, Col(n).name)
+                   : n;
+      }));
+    }
+    auto bsrcs = srcs;
+    if (auto& jc = bsrcs[ui].join_condition) {
+      wp.push_back(rw(jc));
+    }
+    bsrcs[ui] = Src(inf.table, ba);
+    for (Src& s : bsrcs) {
+      if (s.join_condition) {
+        s.join_condition = rw(s.join_condition);
+      }
+    }
+    if (!ok) {
+      return ch;
+    }
+    auto bs = std::make_shared<Stmt>();
+    bs->SetSelectList(std::move(bsel));
+    bs->SetSources(std::move(bsrcs));
+    if (!wp.empty()) {
+      bs->SetWhereClause(CombineConjuncts(wp));
+    }
+    built.push_back(std::move(bs));
+  }
+  StmtPtr usub = built[0];
+  for (size_t bi = 1; bi < built.size(); ++bi) {
+    usub->AddUnionAll(built[bi]);
+  }
+  vector<NE> osel;
+  for (size_t si = 0; si < sl.size(); ++si) {
+    const Str& cn = built[0]->SelectList()[si].name;
+    osel.emplace_back(sl[si].name.empty() ? cn : sl[si].name,
+                      ColExp("__du_union", cn));
+  }
+  st->SetSelectList(std::move(osel));
+  st->SetSources({Src("", "__du_union", std::move(usub))});
+  st->SetWhereClause(nullptr);
+  return true;
+}
+
+bool BypassDisjointUnionGroupBy(Stmt* select) {
+  if ((select == nullptr) || !SimpleSingleSrc(*select) ||
+      select->GroupBy().empty() || rd::HasWindowFunctions(*select) ||
+      TpcdsStmtHasParam(*select)) {
+    return false;
+  }
+  const Src& foo = select->Sources()[0];
+  vector<StmtPtr> brs;
+  vector<Str> b0;
+  StrIdx col_idx;
+  if (!foo.query || foo.alias.empty() || !IsPlainSlot(foo) ||
+      foo.join_type != JT::kCross || !ExtractPureUnionAll(*foo.query, &brs) ||
+      HasStar(*brs[0]) || !BuildOutIdx(*brs[0], false, &col_idx, &b0)) {
+    return false;
+  }
+  for (size_t b = 1; b < brs.size(); ++b) {
+    if (brs[b]->SelectList().size() != b0.size() || HasStar(*brs[b])) {
+      return false;
+    }
+  }
+  vector<Value> tags;
+  if (!rg::any_of(select->GroupBy(), [&](const Expr& gk) {
+        if (!IsCol(gk) || !QualOk(Col(gk).schema, foo.alias)) {
+          return false;
+        }
+        auto it = col_idx.find(Low(Col(gk).name));
+        return it != col_idx.end() &&
+               CollectDistinctTags(brs, it->second, false, &tags);
+      })) {
+    return false;
+  }
+  const auto& sl = select->SelectList();
+  vector<Str> onames;
+  StrSet seen_o;
+  for (size_t i = 0; i < sl.size(); ++i) {
+    Str nm = InferSelectItemOutputName(sl[i], i);
+    if (!seen_o.insert(Low(nm)).second) {
+      seen_o.insert(Low(nm += "_" + to_string(i)));
+    }
+    onames.push_back(std::move(nm));
+  }
+  vector<Stmt::OrderByTerm> merged_ord;
+  for (auto mt : select->OrderBy()) {
+    const Expr& te = mt.expression;
+    if (!te) {
+      return false;
+    }
+    if (!IsConst(te)) {
+      optional<size_t> hit;
+      for (size_t i = 0; i < sl.size() && !hit; ++i) {
+        const Expr& se = sl[i].expression;
+        bool ch = IsCol(te) &&
+                  ((Col(te).schema.empty() && IdEq(onames[i], Col(te).name)) ||
+                   (IsCol(se) && QualOk(Col(te).schema, foo.alias) &&
+                    QualOk(Col(se).schema, foo.alias) &&
+                    IdEq(Col(te).name, Col(se).name)));
+        if (ch || (se && ExprAstEquals(se, te))) {
+          hit = i;
+        }
+      }
+      if (!hit) {
+        return false;
+      }
+      mt.expression = ColExp("", onames[*hit]);
+    }
+    merged_ord.push_back(std::move(mt));
+  }
+  bool has_lim = select->HasLimit();
+  size_t o_lim = select->Limit(), o_off = select->Offset();
+  if (has_lim && o_off > SIZE_MAX - o_lim) {
+    return false;
+  }
+  optional<size_t> b_lim = has_lim ? optional(o_lim + o_off) : nullopt;
+  auto clone_named = [](const Stmt& s, const vector<Str>& names) {
+    auto c = std::make_shared<Stmt>(s);
+    auto sel = c->SelectList();
+    for (size_t i = 0; i < names.size(); ++i) {
+      sel[i].name = names[i];
+    }
+    c->SetSelectList(std::move(sel));
+    return c;
+  };
+  vector<StmtPtr> flat;
+  for (const auto& br : brs) {
+    auto bo = clone_named(*select, onames);
+    if (!has_lim) {
+      bo->SetOrderBy({});
+    }
+    bo->SetLimit(b_lim);
+    bo->SetOffset(0);
+    auto bsrcs = bo->Sources();
+    bsrcs[0].query = clone_named(*br, b0);
+    bo->SetSources(std::move(bsrcs));
+    if (!FlattenGroupedDerivedJoinCore(bo.get())) {
+      return false;
+    }
+    auto gb = bo->GroupBy();
+    if (std::erase_if(gb, [](auto& g) { return !g || IsConst(g); }) != 0U &&
+        !gb.empty()) {
+      bo->SetGroupBy(std::move(gb));
+    }
+    auto ord = bo->OrderBy();
+    if (std::erase_if(ord, [](auto& t) {
+          return IsNonParamConstant(t.expression) &&
+                 (Val(t.expression).type != VT::kInt64 ||
+                  Val(t.expression).IsNull());
+        }) != 0U) {
+      bo->SetOrderBy(std::move(ord));
+    }
+    flat.push_back(std::move(bo));
+  }
+  bool disjoint_ordered_by_head = false;
+  if (has_lim && !merged_ord.empty()) {
+    const Expr& lead = merged_ord[0].expression;
+    optional<size_t> li;
+    if (IsConst(lead)) {
+      const Value& ov = Val(lead);
+      if (!ov.IsNull() && ov.type == VT::kInt64 && ov.value.int_value >= 1 &&
+          static_cast<size_t>(ov.value.int_value) <= onames.size()) {
+        li = static_cast<size_t>(ov.value.int_value) - 1;
+      }
+    } else if (IsCol(lead) && Col(lead).schema.empty()) {
+      for (size_t i = 0; i < onames.size() && !li; ++i) {
+        if (IdEq(onames[i], Col(lead).name)) {
+          li = i;
+        }
+      }
+    }
+    if (li && CollectDistinctTags(flat, *li, true, &tags)) {
+      vector<std::pair<Value, StmtPtr>> kv;
+      kv.reserve(flat.size());
+      for (size_t i = 0; i < flat.size(); ++i) {
+        kv.emplace_back(std::move(tags[i]), std::move(flat[i]));
+      }
+      bool asc = merged_ord[0].ascending;
+      rg::sort(kv, [&](auto& a, auto& b) {
+        return asc ? a.first < b.first : b.first < a.first;
+      });
+      for (size_t i = 0; i < kv.size(); ++i) {
+        flat[i] = std::move(kv[i].second);
+      }
+      disjoint_ordered_by_head = true;
+    }
+  }
+  auto tree = std::make_shared<SetOperationTree>();
+  tree->grouped = true;
+  tree->disjoint_ordered_by_head = disjoint_ordered_by_head;
+  tree->first = flat[0];
+  *select = *flat[0];
+  select->ClearUnionAll();
+  for (size_t b = 1; b < flat.size(); ++b) {
+    tree->branches.push_back(flat[b]);
+    tree->kinds.push_back(SetOperationKind::kUnionAll);
+    select->AddUnionAll(flat[b]);
+  }
+  select->SetSetOperationTree(std::move(tree));
+  select->SetOrderBy(std::move(merged_ord));
+  select->SetLimit(has_lim ? optional(o_lim) : nullopt);
+  select->SetOffset(o_off);
+  return true;
+}
 }  // namespace tinylamb

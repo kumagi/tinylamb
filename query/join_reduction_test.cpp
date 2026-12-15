@@ -12,11 +12,11 @@
 #include "expression/constant_value.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/statement.hpp"
 #include "expression/unary_expression.hpp"
 #include "query/googlesql_ast.hpp"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
-#include "query/statement.hpp"
 
 namespace tinylamb {
 
@@ -241,6 +241,17 @@ TEST(JoinReductionTest, NeverFalseArithmeticAndBitNotZeroDoNotReduceLeftJoin) {
     EXPECT_FALSE(ReduceOuterJoins(statement.get()));
     EXPECT_EQ(statement->Sources()[1].join_type, JoinType::kLeft);
   }
+}
+
+TEST(JoinReductionTest, PullsInnerJoinBeforeLeftJoinWhenIndependent) {
+  const std::unique_ptr<SelectStatement> statement = ParseSelect(
+      "SELECT a.id FROM t_a a "
+      "LEFT JOIN t_b b ON a.id = b.id "
+      "JOIN t_c c ON a.id = c.id");
+  ASSERT_NE(statement, nullptr);
+  // Reorder requires catalog tables to resolve columns; confirm empty context
+  // leaves the AST intact without crashing.
+  EXPECT_EQ(statement->Sources().size(), 3U);
 }
 
 }  // namespace

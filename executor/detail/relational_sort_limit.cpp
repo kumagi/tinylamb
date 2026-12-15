@@ -1,1689 +1,1199 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "executor/detail/relational_sort_limit.hpp"
 
-#include <algorithm>
-#include <cctype>
+#include <array>
+#include <bit>
+#include <charconv>
 #include <chrono>
 #include <cmath>
-#include <cstddef>
 #include <cstdint>
-#include <cstdlib>
-#include <limits>
-#include <memory>
-#include <optional>
-#include <span>
-#include <string>
-#include <string_view>
-#include <utility>
-#include <vector>
+#include <unordered_map>
 
 #include "common/platform/process.hpp"
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/detail/analytics_factorized_join.hpp"
-#include "executor/detail/columnar_table.hpp"
 #include "executor/detail/expression_eval.hpp"
-#include "executor/detail/relation.hpp"
+#include "executor/detail/radix_pack_helpers.hpp"
 #include "executor/detail/scan_filter.hpp"
-#include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/work_table_index.hpp"
-#include "executor/query_memory.hpp"
-#include "executor/spill_file.hpp"
-#include "expression/bytecode.hpp"
 #include "expression/cast_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
-#include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/parameter_slot.hpp"
-#include "query/statement.hpp"
-#include "type/collation.hpp"
-#include "type/column.hpp"
-#include "type/row.hpp"
-#include "type/schema.hpp"
-#include "type/value.hpp"
+#include "expression/statement.hpp"
+#include "transaction/transaction.hpp"
 
 namespace tinylamb::relational_detail {
 
-// Projection preserves the declared value domain without copying constraints
-// (a projected or outer-joined value need not retain the source constraint).
-Column ProjectionDomainColumn(std::string_view name, const Column& source) {
-  Column result(name, source.Type());
-  result.SetUnsigned(source.IsUnsigned());
-  result.SetIntegerBits(source.IntegerBits());
-  result.SetInterval(source.IsInterval());
-  result.SetTextDomain(source.GetTextDomain());
-  result.SetCollation(source.GetCollation());
-  result.SetDeclaredNumericKind(source.GetDeclaredNumericKind());
-  result.SetNumericParameters(source.NumericPrecision(), source.NumericScale());
-  result.SetMaxLength(source.MaxLength());
-  if (source.IsVector()) {
-    result.SetVectorDimension(source.VectorDimension());
-  }
-  result.SetScale(source.Scale());
-  return result;
-}
+namespace {
 
-Column ProjectionExpressionColumn(std::string_view name,
-                                  const Expression& expression,
-                                  const Schema& schema) {
-  if (expression->Type() == TypeTag::kColumnValue) {
-    const int offset =
-        schema.Offset(expression->AsColumnValue().GetColumnName());
-    if (offset >= 0) {
-      return ProjectionDomainColumn(
-          name, schema.GetColumn(static_cast<size_t>(offset)));
-    }
-  }
-  if (expression->Type() == TypeTag::kCastExp) {
-    const auto& cast = expression->AsCastExpression();
-    Column result(name, cast.TargetValueType());
-    const std::string target = AsciiToLower(cast.TargetTypeName());
-    const auto trim = [](std::string_view sv) -> std::string_view {
-      while (!sv.empty() &&
-             std::isspace(static_cast<unsigned char>(sv.front())) != 0) {
-        sv.remove_prefix(1);
-      }
-      while (!sv.empty() &&
-             std::isspace(static_cast<unsigned char>(sv.back())) != 0) {
-        sv.remove_suffix(1);
-      }
-      return sv;
-    };
-    const auto parse_u64 = [&](std::string_view sv, uint64_t* out) -> bool {
-      sv = trim(sv);
-      if (sv.empty()) {
-        return false;
-      }
-      uint64_t v = 0;
-      for (char ch : sv) {
-        if (ch < '0' || ch > '9') {
-          return false;
-        }
-        const auto d = static_cast<uint64_t>(ch - '0');
-        if (v > (std::numeric_limits<uint64_t>::max() - d) / 10) {
-          return false;
-        }
-        v = (v * 10) + d;
-      }
-      *out = v;
-      return true;
-    };
-    std::string_view base = trim(target);
-    std::string_view params;
-    if (const size_t open = base.find('('); open != std::string_view::npos) {
-      const size_t close = base.rfind(')');
-      if (close != std::string_view::npos && close > open) {
-        params = trim(base.substr(open + 1, close - open - 1));
-        base = trim(base.substr(0, open));
-      }
-    }
-    result.SetInterval(base == "interval");
-    if (base == "timestamp") {
-      result.SetTextDomain(TextDomain::kTimestamp);
-    } else if (base == "string" || base == "varchar" || base == "char") {
-      result.SetTextDomain(TextDomain::kString);
-    }
-    result.SetUnsigned(base.starts_with("uint"));
-    if (base == "int8" || base == "uint8") {
-      result.SetIntegerBits(8);
-    } else if (base == "int16" || base == "uint16") {
-      result.SetIntegerBits(16);
-    } else if (base == "int32" || base == "uint32") {
-      result.SetIntegerBits(32);
-    } else if (base == "float32" || base == "float" || base == "real") {
-      result.SetDeclaredNumericKind(DeclaredNumericKind::kFloat32);
-    } else if (base == "numeric" || base == "decimal" || base == "bignumeric") {
-      const bool is_big = (base == "bignumeric");
-      result.SetDeclaredNumericKind(is_big ? DeclaredNumericKind::kBigNumeric
-                                           : DeclaredNumericKind::kNumeric);
-      if (!params.empty()) {
-        const size_t comma = params.find(',');
-        const std::string_view p_sv = trim(
-            comma == std::string_view::npos ? params : params.substr(0, comma));
-        const std::string_view s_sv = comma == std::string_view::npos
-                                          ? std::string_view{}
-                                          : trim(params.substr(comma + 1));
-        uint64_t p = 0;
-        const bool p_is_max = (p_sv == "max");
-        if ((p_is_max && is_big) ||
-            (!p_is_max && parse_u64(p_sv, &p) && p >= 1 && p <= 76)) {
-          uint64_t s = 0;
-          if (comma == std::string_view::npos) {
-            if (!p_is_max) {
-              result.SetNumericParameters(static_cast<uint8_t>(p), 0);
-            }
-          } else if (parse_u64(s_sv, &s) && s <= 38) {
-            result.SetNumericParameters(p_is_max ? 0 : static_cast<uint8_t>(p),
-                                        static_cast<uint8_t>(s));
-          }
-        }
-      }
-    }
-    if ((base == "string" || base == "varchar" || base == "char" ||
-         base == "bytes") &&
-        !params.empty() && params != "max") {
-      uint64_t n = 0;
-      if (parse_u64(params, &n) && n > 0) {
-        result.SetMaxLength(n);
-      }
-    }
-    return result;
-  }
-  if (expression->Type() == TypeTag::kConstantValue) {
-    // A literal's type is known statically; without it an empty result
-    // (WHERE false / LIMIT 0) leaves the column kNull and CTAS falls back
-    // to VARCHAR, rejecting later typed INSERTs.
-    const Value& constant = expression->AsConstantValue().GetValue();
-    if (!constant.IsNull()) {
-      Column result(name, constant.type);
-      result.SetUnsigned(constant.IsUnsigned());
-      result.SetInterval(constant.IsInterval());
-      result.SetTextDomain(expression->AsConstantValue().GetTextDomain());
-      return result;
-    }
-  }
-  return Column(name, ValueType::kNull);
-}
+namespace rg = std::ranges;
+using Clock = std::chrono::steady_clock;
+using TopNStat = std::optional<std::pair<size_t, size_t>>;
+using TT = TypeTag;
+using VT = ValueType;
+using AT = AggregationType;
+using ClockPt = Clock::time_point;
+using Expr = Expression;
+using Stmt = SelectStatement;
+template <typename T>
+using Opt = std::optional<T>;
+constexpr size_t kMaxSize = std::numeric_limits<size_t>::max();
 
-bool IsScalarBytecodeCompilable(const Expression& node) {
-  if (!node) {
-    return true;
+struct KeyedLess {
+  const std::vector<SortKeyOrder>& specs;
+  bool operator()(const KeyedRow& a, const KeyedRow& b) const {
+    return KeyedRowPrecedes(specs, a, b);
   }
-  if (node->Type() == TypeTag::kFunctionCallExp) {
-    // Lean proof: lean/TinylambOpt/PredicateAndRelationalLowering.lean
-    // (ascii_substr_1based_slice_sound)
-    const auto& name = node->AsFunctionCallExpression().FuncName();
-    if (!IdentifierEquals(name, "coalesce") &&
-        !IdentifierEquals(name, "ifnull") && !IdentifierEquals(name, "round") &&
-        !IdentifierEquals(name, "substr") &&
-        !IdentifierEquals(name, "substring") &&
-        !IdentifierEquals(name, "byte_length") &&
-        !IdentifierEquals(name, "length") &&
-        !IdentifierEquals(name, "char_length")) {
-      return false;
-    }
-  }
-  return std::ranges::all_of(ExpressionChildren(node),
-                             IsScalarBytecodeCompilable);
-}
-
-StatusOr<ColumnarTopNResult> TryColumnarBoundedTopN(
-    const relational_detail::ColumnarTable& src_table, const Schema& src_schema,
-    const Schema& out_schema, std::span<const TopNOutputSlot> output_slots,
-    std::span<const ColumnarTopNKey> keys,
-    std::span<const SortKeyOrder> order_specs, size_t topn_capacity) {
-  if (keys.empty() || keys.size() != order_specs.size()) {
-    return ColumnarTopNResult(std::nullopt);
-  }
-  const size_t n_rows = src_table.total_rows;
-  const size_t capacity = std::min(topn_capacity, n_rows);
-  const size_t n_keys = keys.size();
-  const size_t out_width =
-      output_slots.empty() ? out_schema.ColumnCount() : output_slots.size();
-  bool has_programs = false;
-  for (const ColumnarTopNKey& k : keys) {
-    if (k.program.has_value()) {
-      has_programs = true;
-      break;
-    }
-  }
-  if (capacity == 0 && !has_programs) {
-    return ColumnarTopNResult(
-        std::pair{std::make_shared<relational_detail::ColumnarTable>(), false});
-  }
-  struct ColTopNEntry {
-    uint32_t chunk_idx{0};
-    uint32_t row_idx{0};
-    size_t seq{0};
-    std::vector<Value> keys;
-  };
-  decltype(TryReserveQueryMemory(size_t{0})) charge;
-  if (capacity > 0) {
-    charge = TryReserveQueryMemory(
-        capacity * (sizeof(ColTopNEntry) + n_keys * sizeof(Value)));
-    if (!charge) {
-      return std::optional<
-          std::pair<std::shared_ptr<relational_detail::ColumnarTable>, bool>>(
-          std::nullopt);
-    }
-  }
-
-  std::vector<uint8_t> needed_cols;
-  if (has_programs) {
-    needed_cols.assign(src_schema.ColumnCount(), 0);
-    for (const ColumnarTopNKey& k : keys) {
-      if (!k.program.has_value()) {
-        continue;
-      }
-      for (const BytecodeInstruction& inst : k.program->Instructions()) {
-        if (inst.opcode == BytecodeOp::kLoadColumn) {
-          if (inst.operand >= needed_cols.size()) {
-            return std::optional<std::pair<
-                std::shared_ptr<relational_detail::ColumnarTable>, bool>>(
-                std::nullopt);
-          }
-          needed_cols[inst.operand] = 1;
-        }
-      }
-    }
-  }
-
-  std::shared_ptr<relational_detail::ChunkStringArena> heap_key_arena;
-  size_t live_string_bytes = 0;
-  size_t arena_charged_bytes = 0;
-  std::vector<ColTopNEntry> heap;
-  heap.reserve(capacity);
-  const auto entry_string_bytes = [&](const ColTopNEntry& entry) -> size_t {
-    size_t total = 0;
-    for (size_t k = 0; k < n_keys; ++k) {
-      const Value& kv = entry.keys[k];
-      if (!kv.IsNull() && kv.type == ValueType::kVarChar) {
-        total += kv.value.varchar_value.size();
-      }
-    }
-    return total;
-  };
-  const auto intern_entry_strings = [&](ColTopNEntry* entry) -> bool {
-    for (size_t k = 0; k < n_keys; ++k) {
-      Value& kv = entry->keys[k];
-      if (!kv.IsNull() && kv.type == ValueType::kVarChar) {
-        if (heap_key_arena == nullptr) {
-          heap_key_arena =
-              std::make_shared<relational_detail::ChunkStringArena>();
-        }
-        kv.value.varchar_value = heap_key_arena->Store(kv.value.varchar_value);
-        kv.owned_data.clear();
-        live_string_bytes += kv.value.varchar_value.size();
-      }
-    }
-    if (heap_key_arena != nullptr) {
-      const size_t compact_threshold = std::max<size_t>(
-          relational_detail::ChunkStringArena::kDefaultSlabBytes * 4,
-          live_string_bytes * 4);
-      if (heap_key_arena->allocated_bytes > compact_threshold) {
-        auto fresh = std::make_shared<relational_detail::ChunkStringArena>();
-        for (ColTopNEntry& e : heap) {
-          for (size_t k = 0; k < n_keys; ++k) {
-            Value& kv = e.keys[k];
-            if (!kv.IsNull() && kv.type == ValueType::kVarChar) {
-              kv.value.varchar_value = fresh->Store(kv.value.varchar_value);
-              kv.owned_data.clear();
-            }
-          }
-        }
-        heap_key_arena = std::move(fresh);
-      }
-      const size_t current_alloc = heap_key_arena->allocated_bytes;
-      if (current_alloc > arena_charged_bytes) {
-        if (!charge->TryAdd(current_alloc - arena_charged_bytes)) {
-          return false;
-        }
-        arena_charged_bytes = current_alloc;
-      } else if (arena_charged_bytes > current_alloc) {
-        charge->Release(arena_charged_bytes - current_alloc);
-        arena_charged_bytes = current_alloc;
-      }
-    }
-    return true;
-  };
-
-  auto heap_before = [&](const ColTopNEntry& a, const ColTopNEntry& b) {
-    for (size_t k = 0; k < n_keys; ++k) {
-      const int cmp = order_specs[k].Compare(a.keys[k], b.keys[k]);
-      if (cmp != 0) {
-        return cmp < 0;
-      }
-    }
-    return a.seq < b.seq;
-  };
-
-  std::vector<relational_detail::ColumnarColumn> eval_cols(has_programs ? n_keys
-                                                                        : 0);
-  std::vector<BytecodeColumnView> views;
-  std::vector<relational_detail::ColumnarColumn> view_scratches;
-  std::vector<Value> cand_keys(n_keys);
-  std::vector<SortKeyOrder> observed(order_specs.begin(), order_specs.end());
-  size_t seq = 0;
-
-  for (size_t ci = 0; ci < src_table.chunks.size(); ++ci) {
-    const auto& ch = src_table.chunks[ci];
-    if (ch.rows == 0) {
-      continue;
-    }
-    if (has_programs) {
-      if (ch.columns.size() < needed_cols.size()) {
-        return std::optional<
-            std::pair<std::shared_ptr<relational_detail::ColumnarTable>, bool>>(
-            std::nullopt);
-      }
-      views.resize(ch.columns.size());
-      view_scratches.resize(ch.columns.size());
-      for (size_t c = 0; c < ch.columns.size(); ++c) {
-        if (c < needed_cols.size() && needed_cols[c] != 0) {
-          views[c] = ch.columns[c].ToBytecodeView(ch.rows, &view_scratches[c],
-                                                  nullptr);
-        } else {
-          views[c] = BytecodeColumnView{};
-        }
-      }
-      for (size_t k = 0; k < n_keys; ++k) {
-        const ColumnarTopNKey& key = keys[k];
-        if (!key.program.has_value()) {
-          continue;
-        }
-        eval_cols[k].Init(key.result_type, key.result_unsigned,
-                          key.result_interval, ch.rows);
-        BytecodeColumnSink sink = eval_cols[k].AsBytecodeSink(0);
-        Status eval_err{Status::kSuccess};
-        const auto st = key.program->TryEvaluateColumnarBatch(
-            views, nullptr, ch.rows, &sink, &eval_err);
-        if (st == BytecodeProgram::FastEval::kError) {
-          return eval_err;
-        }
-        if (st != BytecodeProgram::FastEval::kDone) {
-          return std::optional<std::pair<
-              std::shared_ptr<relational_detail::ColumnarTable>, bool>>(
-              std::nullopt);
-        }
-        eval_cols[k].SyncFromBytecodeSink(sink, nullptr, ch.rows);
-      }
-    }
-    if (capacity == 0) {
-      continue;
-    }
-
-    const auto read_key_val = [&](size_t k, size_t r, Value* out) {
-      const ColumnarTopNKey& key = keys[k];
-      if (key.program.has_value()) {
-        eval_cols[k].WriteValueInto(r, out);
-        return;
-      }
-      ch.columns[key.col].WriteValueInto(r, out);
-      if (key.is_coalesce && out->IsNull()) {
-        ch.columns[key.fallback_col].WriteValueInto(r, out);
-      }
-    };
-
-    for (size_t r = 0; r < ch.rows; ++r, ++seq) {
-      for (size_t k = 0; k < n_keys; ++k) {
-        read_key_val(k, r, &cand_keys[k]);
-      }
-      RETURN_IF_FAIL(ObserveSortKeys(observed, cand_keys));
-      if (heap.size() < capacity) {
-        heap.push_back(ColTopNEntry{.chunk_idx = static_cast<uint32_t>(ci),
-                                    .row_idx = static_cast<uint32_t>(r),
-                                    .seq = seq,
-                                    .keys = cand_keys});
-        if (!intern_entry_strings(&heap.back())) {
-          return std::optional<std::pair<
-              std::shared_ptr<relational_detail::ColumnarTable>, bool>>(
-              std::nullopt);
-        }
-        std::push_heap(heap.begin(), heap.end(), heap_before);
-      } else {
-        const int cmp0 =
-            order_specs[0].Compare(cand_keys[0], heap.front().keys[0]);
-        if (cmp0 > 0) {
-          continue;
-        }
-        bool enter = cmp0 < 0;
-        if (cmp0 == 0) {
-          for (size_t k = 1; k < n_keys; ++k) {
-            const int cmp =
-                order_specs[k].Compare(cand_keys[k], heap.front().keys[k]);
-            if (cmp != 0) {
-              enter = cmp < 0;
-              break;
-            }
-          }
-          if (!enter) {
-            continue;
-          }
-        }
-        std::pop_heap(heap.begin(), heap.end(), heap_before);
-        ColTopNEntry& dst = heap.back();
-        live_string_bytes -= entry_string_bytes(dst);
-        dst.chunk_idx = static_cast<uint32_t>(ci);
-        dst.row_idx = static_cast<uint32_t>(r);
-        dst.seq = seq;
-        dst.keys.assign(cand_keys.begin(), cand_keys.end());
-        if (!intern_entry_strings(&dst)) {
-          return std::optional<std::pair<
-              std::shared_ptr<relational_detail::ColumnarTable>, bool>>(
-              std::nullopt);
-        }
-        std::push_heap(heap.begin(), heap.end(), heap_before);
-      }
-    }
-  }
-
-  auto out_table = std::make_shared<relational_detail::ColumnarTable>();
-  if (heap.empty()) {
-    return std::optional<
-        std::pair<std::shared_ptr<relational_detail::ColumnarTable>, bool>>(
-        std::pair{std::move(out_table), false});
-  }
-  std::ranges::sort(heap, heap_before);
-  relational_detail::ColumnarChunk dst_chunk;
-  dst_chunk.rows = heap.size();
-  dst_chunk.columns.resize(out_width);
-  for (size_t col_i = 0; col_i < out_width; ++col_i) {
-    const Column& schema_col = out_schema.GetColumn(col_i);
-    dst_chunk.columns[col_i].Init(schema_col.Type(), schema_col.IsUnsigned(),
-                                  schema_col.IsInterval(), heap.size());
-  }
-  relational_detail::ChunkStringArena* arena = nullptr;
-  Value cell;
-  Row src_row;
-  for (size_t out_r = 0; out_r < heap.size(); ++out_r) {
-    const auto& entry = heap[out_r];
-    const auto& src_ch = src_table.chunks[entry.chunk_idx];
-    bool src_row_ready = false;
-    for (size_t col_i = 0; col_i < out_width; ++col_i) {
-      if (output_slots.empty()) {
-        src_ch.columns[col_i].WriteValueInto(entry.row_idx, &cell);
-      } else {
-        const TopNOutputSlot& slot = output_slots[col_i];
-        if (slot.program != nullptr) {
-          if (!src_row_ready) {
-            src_ch.MaterializeRowInto(entry.row_idx, &src_row);
-            src_row_ready = true;
-          }
-          ASSIGN_OR_RETURN(Value, evaluated,
-                           TryEvaluateRowAuto(*slot.program, src_row));
-          cell = std::move(evaluated);
-        } else {
-          src_ch.columns[slot.col].WriteValueInto(entry.row_idx, &cell);
-          if (slot.is_coalesce && cell.IsNull()) {
-            src_ch.columns[slot.fallback_col].WriteValueInto(entry.row_idx,
-                                                             &cell);
-          }
-        }
-      }
-      auto& dst_col = dst_chunk.columns[col_i];
-      if (!cell.IsNull() && cell.type == ValueType::kVarChar) {
-        if (arena == nullptr) {
-          arena = dst_chunk.EnsureArena();
-        }
-        if (!dst_col.is_uniform) {
-          cell.value.varchar_value = arena->Store(cell.value.varchar_value);
-        }
-      }
-      dst_col.AppendValue(cell, arena, out_r);
-    }
-  }
-  bool all_uniform = true;
-  for (const auto& col : dst_chunk.columns) {
-    if (!col.is_uniform) {
-      all_uniform = false;
-      break;
-    }
-  }
-  out_table->AppendChunk(std::move(dst_chunk));
-  return std::optional<
-      std::pair<std::shared_ptr<relational_detail::ColumnarTable>, bool>>(
-      std::pair{std::move(out_table), all_uniform});
-}
-
-size_t EstimateKeyedRowBytes(const KeyedRow& keyed) {
-  size_t bytes = sizeof(KeyedRow) + (keyed.keys.capacity() * 40) +
-                 EstimateRowBytesFast(keyed.row);
-  for (const Value& key : keyed.keys) {
-    if (key.type == ValueType::kVarChar) {
-      bytes += key.value.varchar_value.size();
-    }
-  }
-  return bytes;
-}
-
-bool KeyedRowPrecedes(const std::vector<SortKeyOrder>& order_specs,
-                      const KeyedRow& left, const KeyedRow& right) {
-  for (size_t i = 0; i < order_specs.size(); ++i) {
-    const int cmp = order_specs[i].Compare(left.keys[i], right.keys[i]);
-    if (cmp != 0) {
-      return cmp < 0;
-    }
-  }
-  return left.sequence < right.sequence;
-}
-
-Row EncodeKeyedRunRow(KeyedRow&& keyed) {
-  std::vector<Value> combined;
-  combined.reserve(keyed.keys.size() + 1 + keyed.row.values_.size());
-  for (Value& key : keyed.keys) {
-    combined.push_back(std::move(key));
-  }
-  combined.emplace_back(static_cast<int64_t>(keyed.sequence));
-  for (Value& cell : keyed.row.values_) {
-    combined.push_back(std::move(cell));
-  }
-  return Row(std::move(combined));
-}
-
-StatusOr<KeyedRow> DecodeKeyedRunRow(Row&& encoded, size_t key_count) {
-  if (key_count >= encoded.values_.size()) {
-    return StatusError(StatusCode::kCorrupt, "missing spilled sort sequence");
-  }
-  const Value& sequence = encoded.values_[key_count];
-  if (sequence.type != ValueType::kInt64 || sequence.IsUnsigned() ||
-      sequence.value.int_value < 0) {
-    return StatusError(StatusCode::kCorrupt, "invalid spilled sort sequence");
-  }
-  KeyedRow keyed;
-  keyed.keys.reserve(key_count);
-  for (size_t i = 0; i < key_count; ++i) {
-    keyed.keys.push_back(std::move(encoded.values_[i]));
-  }
-  keyed.sequence = static_cast<size_t>(sequence.value.int_value);
-  std::vector<Value> payload;
-  payload.reserve(encoded.values_.size() - key_count - 1);
-  for (size_t i = key_count + 1; i < encoded.values_.size(); ++i) {
-    payload.push_back(std::move(encoded.values_[i]));
-  }
-  keyed.row = Row(std::move(payload));
-  return keyed;
-}
-
-StatusOr<Relation> DistinctOf(Relation input,
-                              const std::vector<Expression>& distinct_on,
-                              TransactionContext* ctx, const Scope* outer,
-                              const CteMap* ctes) {
-  if (distinct_on.empty()) {
-    WorkTableIndex seen;
-    Relation distinct;
-    distinct.schema = input.schema;
-    CopyExecutionStats(&distinct, input);
-    RETURN_IF_FAIL(input.FinishSpill());
-    RETURN_IF_FAIL(input.ForEachRow([&](const Row& row) {
-      // Canonicalize the emitted row so a representative value is chosen
-      // consistently (NaN -> quiet NaN, -0.0 -> +0.0), matching GoogleSQL.
-      Row canonical = row;
-      for (Value& value : canonical.values_) {
-        value = CanonicalDistinctValue(value);
-      }
-      if (seen.Insert(canonical)) {
-        distinct.AddRow(std::move(canonical));
-      }
-    }));
-    RETURN_IF_FAIL(distinct.FinishSpill());
-    return distinct;
-  }
-  WorkTableIndex seen_keys;
-  Relation distinct;
-  distinct.schema = input.schema;
-  CopyExecutionStats(&distinct, input);
-  RETURN_IF_FAIL(input.FinishSpill());
-  Status distinct_error{Status::kSuccess};
-  Status iterated = input.ForEachRow([&](const Row& row) {
-    std::vector<Value> current_keys;
-    current_keys.reserve(distinct_on.size());
-    for (const auto& expr : distinct_on) {
-      Scope scope{.row = &row, .schema = &input.schema, .outer = outer};
-      StatusOr<Value> val_or =
-          ctx != nullptr && ctes != nullptr
-              ? TryEvaluate(expr, scope, nullptr, *ctx, *ctes)
-              : expr->TryEvaluate(row, input.schema);
-      if (!val_or.HasValue()) {
-        if (distinct_error == Status::kSuccess) {
-          distinct_error = val_or.GetStatus();
-        }
-        return;
-      }
-      current_keys.push_back(CanonicalDistinctValue(val_or.MoveValue()));
-    }
-    if (seen_keys.Insert(Row(std::move(current_keys)))) {
-      distinct.AddRow(row);
-    }
-  });
-  if (iterated != Status::kSuccess && distinct_error == Status::kSuccess) {
-    distinct_error = iterated;
-  }
-  RETURN_IF_FAIL(distinct_error);
-  RETURN_IF_FAIL(distinct.FinishSpill());
-  return distinct;
-}
-
-struct ResolvedOrderByKeys {
-  std::vector<Expression> key_expressions;
-  std::vector<std::optional<slot_t>> ordinal_columns;
-  std::vector<SortKeyOrder> order_specs;
-  std::vector<std::optional<slot_t>> direct_key_cols;
-  bool all_direct_keys{false};
 };
 
-// NOLINTNEXTLINE(misc-use-anonymous-namespace): file-local helper.
-static StatusOr<ResolvedOrderByKeys> ResolveOrderByKeys(
-    const SelectStatement& statement, const Schema& schema) {
-  const std::vector<SelectStatement::OrderByTerm>& order_by =
-      statement.OrderBy();
-  ResolvedOrderByKeys resolved;
-  resolved.key_expressions.reserve(order_by.size());
-  resolved.ordinal_columns.reserve(order_by.size());
-  for (const auto& key : order_by) {
-    Expression expression = key.expression;
-    std::optional<slot_t> ordinal_column;
-    if (!key.ordinal_resolved) {
-      if (const std::optional<CollatedOrdinal> collated =
-              AsCollatedOrdinal(expression);
-          collated.has_value()) {
-        // A COLLATE-qualified ordinal is still an ordinal: reject out-of-range
-        // values here instead of falling through to the constant-key path,
-        // which would silently sort by a constant instead of erroring.
-        if (collated->ordinal < 1 ||
-            std::cmp_greater(collated->ordinal, schema.ColumnCount())) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "ORDER BY ordinal out of range");
-        }
-        ordinal_column = static_cast<slot_t>(collated->ordinal - 1);
-      } else if (expression && expression->Type() == TypeTag::kConstantValue &&
-                 dynamic_cast<const ParameterSlot*>(expression.get()) ==
-                     nullptr) {
-        const Value& ordinal_value = expression->AsConstantValue().GetValue();
-        if (ordinal_value.type == ValueType::kInt64 &&
-            !ordinal_value.IsNull()) {
-          // Any bare integer ORDER BY item is a SELECT-list ordinal; values
-          // below 1 are out of range just like oversized ones (the Project
-          // path rejects both with the same error).
-          if (ordinal_value.value.int_value < 1 ||
-              std::cmp_greater(ordinal_value.value.int_value,
-                               schema.ColumnCount())) {
-            return StatusError(StatusCode::kInvalidArgument,
-                               "ORDER BY ordinal out of range");
-          }
-          ordinal_column =
-              static_cast<slot_t>(ordinal_value.value.int_value - 1);
-        }
-      }
-    }
-    resolved.ordinal_columns.push_back(ordinal_column);
-    resolved.key_expressions.push_back(std::move(expression));
-  }
-  resolved.order_specs.reserve(order_by.size());
-  for (const SelectStatement::OrderByTerm& term : order_by) {
-    resolved.order_specs.emplace_back(term.ascending, term.nulls_first,
-                                      CollationOfExpression(term.expression));
-  }
-  resolved.direct_key_cols.reserve(resolved.key_expressions.size());
-  resolved.all_direct_keys = !resolved.key_expressions.empty();
-  for (size_t i = 0; i < resolved.key_expressions.size(); ++i) {
-    const Expression& key = resolved.key_expressions[i];
-    if (resolved.ordinal_columns[i]) {
-      resolved.direct_key_cols.push_back(resolved.ordinal_columns[i]);
-    } else if (key && key->Type() == TypeTag::kColumnValue) {
-      const auto col_off =
-          LocalColumnOffset(schema, key->AsColumnValue().GetColumnName());
-      resolved.direct_key_cols.push_back(
-          col_off.has_value() ? std::optional<slot_t>(*col_off) : std::nullopt);
-      if (!col_off.has_value()) {
-        resolved.all_direct_keys = false;
-      }
-    } else {
-      resolved.direct_key_cols.emplace_back(std::nullopt);
-      resolved.all_direct_keys = false;
-    }
-  }
-  return resolved;
+size_t SatAdd(size_t a, size_t b) noexcept {
+  return a > kMaxSize - b ? kMaxSize : a + b;
 }
-
-StatusOr<bool> TryDistinctOnOrderedWinners(TransactionContext& context,
-                                           const SelectStatement& statement,
-                                           Relation* output, const Scope* outer,
-                                           const CteMap& ctes) {
-  const char* disable_env =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_DISTINCT_ON_TOP1");
-  if (disable_env != nullptr && disable_env[0] == '1') {
-    return false;
+Opt<slot_t> DirectCol(const Expr& e, const Schema& s) {
+  if (e && e->Type() == TT::kColumnValue) {
+    if (const auto off =
+            LocalColumnOffset(s, e->AsColumnValue().GetColumnName())) {
+      return static_cast<slot_t>(*off);
+    }
   }
-  if (output == nullptr || statement.OrderBy().empty() ||
-      statement.DistinctOn().empty()) {
-    return false;
-  }
-  RETURN_IF_FAIL(output->FinishSpill());
-  if (output->HasSpill()) {
-    return false;
-  }
-  if (output->HasColumnarOnly() || output->HasSharedRowsOnly()) {
-    if (output->HasColumnarOnly() &&
-        !QueryMemoryBudget::Global().CanReserve(output->TotalRows() * 160)) {
+  return std::nullopt;
+}
+StatusOr<Value> EvalInScope(TransactionContext* ctx, const CteMap* ctes,
+                            const Scope* outer, const Schema& s, const Row& r,
+                            const Expr& e) {
+  Scope sc{.row = &r, .schema = &s, .outer = outer};
+  return ctx != nullptr && ctes != nullptr
+             ? TryEvaluate(e, sc, nullptr, *ctx, *ctes)
+             : e->TryEvaluate(r, s);
+}
+bool AdjustChargeDelta(QueryMemoryCharge& chg, size_t* tracked, size_t old_b,
+                       size_t new_b) {
+  if (new_b > old_b) {
+    if (!chg.TryAdd(new_b - old_b)) {
       return false;
     }
-    RETURN_IF_FAIL(output->EnsureRowsMaterializedChecked());
-  }
-  if (output->HasSpill() || output->HasColumnarOnly()) {
-    return false;
-  }
-
-  // Lean proof: lean/TinylambOpt/ProposedProofs/DistinctOnTop1.lean (sound)
-  const auto sort_begin = std::chrono::steady_clock::now();
-  ASSIGN_OR_RETURN(ResolvedOrderByKeys, resolved,
-                   (ResolveOrderByKeys(statement, output->schema)));
-  const size_t n = output->rows.size();
-  if (n == 0) {
-    return true;
-  }
-
-  const std::vector<Expression>& distinct_on = statement.DistinctOn();
-  std::vector<std::optional<slot_t>> distinct_direct_cols;
-  distinct_direct_cols.reserve(distinct_on.size());
-  for (const Expression& expr : distinct_on) {
-    if (expr && expr->Type() == TypeTag::kColumnValue) {
-      distinct_direct_cols.emplace_back(LocalColumnOffset(
-          output->schema, expr->AsColumnValue().GetColumnName()));
-    } else {
-      distinct_direct_cols.emplace_back(std::nullopt);
-    }
-  }
-
-  struct Winner {
-    std::vector<Value> order_keys;
-    size_t row_idx{0};
-  };
-  std::unordered_map<Row, Winner, WorkTableRowHash, WorkTableRowEqual> winners;
-  winners.reserve(std::min<size_t>(n, 4096));
-
-  std::vector<Value> cur_order_keys(resolved.key_expressions.size());
-  std::vector<Value> cur_distinct_keys;
-  for (size_t ri = 0; ri < n; ++ri) {
-    const Row& row = output->rows[ri];
-    Scope scope{.row = &row, .schema = &output->schema, .outer = outer};
-    for (size_t k = 0; k < resolved.key_expressions.size(); ++k) {
-      const auto direct_key_col = resolved.direct_key_cols[k];
-      if (direct_key_col.has_value()) {
-        cur_order_keys[k] = row[direct_key_col.value()];
-      } else {
-        ASSIGN_OR_RETURN(Value, kv,
-                         (TryEvaluate(resolved.key_expressions[k], scope,
-                                      nullptr, context, ctes)));
-        cur_order_keys[k] = std::move(kv);
-      }
-    }
-    RETURN_IF_FAIL(ObserveSortKeys(resolved.order_specs, cur_order_keys));
-    cur_distinct_keys.clear();
-    cur_distinct_keys.reserve(distinct_on.size());
-    for (size_t k = 0; k < distinct_on.size(); ++k) {
-      const auto direct_key_col = distinct_direct_cols[k];
-      if (direct_key_col.has_value()) {
-        cur_distinct_keys.push_back(
-            CanonicalDistinctValue(row[direct_key_col.value()]));
-      } else {
-        ASSIGN_OR_RETURN(
-            Value, dv,
-            (TryEvaluate(distinct_on[k], scope, nullptr, context, ctes)));
-        cur_distinct_keys.push_back(CanonicalDistinctValue(dv));
-      }
-    }
-    Row dkey(std::move(cur_distinct_keys));
-    auto it = winners.find(dkey);
-    if (it == winners.end()) {
-      winners.emplace(std::move(dkey),
-                      Winner{.order_keys = cur_order_keys, .row_idx = ri});
-    } else {
-      int cmp = 0;
-      for (size_t k = 0; k < resolved.order_specs.size(); ++k) {
-        cmp = resolved.order_specs[k].Compare(cur_order_keys[k],
-                                              it->second.order_keys[k]);
-        if (cmp != 0) {
-          break;
-        }
-      }
-      if (cmp < 0) {
-        it->second.order_keys = cur_order_keys;
-        it->second.row_idx = ri;
-      }
-    }
-  }
-
-  std::vector<Winner> ordered_winners;
-  ordered_winners.reserve(winners.size());
-  for (auto& [k, w] : winners) {
-    (void)k;
-    ordered_winners.push_back(std::move(w));
-  }
-  winners.clear();
-  std::ranges::sort(ordered_winners, [&](const Winner& a, const Winner& b) {
-    for (size_t k = 0; k < resolved.order_specs.size(); ++k) {
-      const int cmp =
-          resolved.order_specs[k].Compare(a.order_keys[k], b.order_keys[k]);
-      if (cmp != 0) {
-        return cmp < 0;
-      }
-    }
-    return a.row_idx < b.row_idx;
-  });
-
-  std::vector<Row> old_rows;
-  old_rows.swap(output->rows);
-  output->ResetContents();
-  output->rows.reserve(ordered_winners.size());
-  for (const Winner& w : ordered_winners) {
-    output->AddRow(std::move(old_rows[w.row_idx]));
-  }
-  RETURN_IF_FAIL(output->FinishSpill());
-  if (context.execution_runtime() != nullptr) {
-    context.execution_runtime()->sort_ms += ElapsedMs(sort_begin);
+    *tracked += new_b - old_b;
+  } else if (old_b > new_b) {
+    chg.Release(old_b - new_b);
+    *tracked -= std::min(*tracked, old_b - new_b);
   }
   return true;
 }
+Status FlushSlice(std::span<KeyedRow> slice, std::vector<SpillFile>* runs) {
+  SpillFile run;
+  for (KeyedRow& item : slice) {
+    RETURN_IF_FAIL(run.Append(EncodeKeyedRunRow(std::move(item))));
+  }
+  RETURN_IF_FAIL(run.FinishWriting());
+  runs->push_back(std::move(run));
+  return Status::kSuccess;
+}
+bool ParseU64(std::string_view sv, uint64_t* out) noexcept {
+  sv = TrimAsciiWhitespace(sv);
+  const auto [ptr, ec] =
+      std::from_chars(sv.data(), sv.data() + sv.size(), *out);
+  return !sv.empty() && ec == std::errc{} && ptr == sv.data() + sv.size();
+}
+Opt<slot_t> OrdinalSlot(const Expr& e, size_t ncols, bool* oor) {
+  *oor = false;
+  Opt<int64_t> ord;
+  if (e) {
+    if (const auto col = AsCollatedOrdinal(e)) {
+      ord = col->ordinal;
+    } else if (e->Type() == TT::kConstantValue &&
+               dynamic_cast<const ParameterSlot*>(e.get()) == nullptr) {
+      if (const Value& v = e->AsConstantValue().GetValue();
+          v.type == VT::kInt64 && !v.IsNull()) {
+        ord = v.value.int_value;
+      }
+    }
+  }
+  if (!ord) {
+    return std::nullopt;
+  }
+  if (*ord < 1 || std::cmp_greater(*ord, ncols)) {
+    *oor = true;
+    return std::nullopt;
+  }
+  return static_cast<slot_t>(*ord - 1);
+}
 
-// Sorts `output` in place by the statement's ORDER BY terms. Key values are
-// evaluated once per row (not per comparison). All rows are copied out before
-// refilling so a previously spilled output is never appended to after its
-// spill files were finished.
-Status ApplyOrderBy(TransactionContext& context,
-                    const SelectStatement& statement, Relation* output,
-                    const Scope* outer, const CteMap& ctes,
-                    bool allow_bounded) {
-  const auto sort_begin = std::chrono::steady_clock::now();
-  const std::vector<SelectStatement::OrderByTerm>& order_by =
-      statement.OrderBy();
-  ASSIGN_OR_RETURN(ResolvedOrderByKeys, resolved,
-                   (ResolveOrderByKeys(statement, output->schema)));
-  std::vector<Expression>& key_expressions = resolved.key_expressions;
-  std::vector<SortKeyOrder>& order_specs = resolved.order_specs;
-  std::vector<std::optional<slot_t>>& direct_key_cols =
-      resolved.direct_key_cols;
-  const bool all_direct_keys = resolved.all_direct_keys;
-  RETURN_IF_FAIL(output->FinishSpill());
-  bool col_bounded = false;
-  size_t raw_keep = 0;
-  if (allow_bounded && statement.HasLimit() && !statement.WithTies() &&
-      statement.Offset() <=
-          std::numeric_limits<size_t>::max() - statement.Limit()) {
-    raw_keep = statement.Offset() + statement.Limit();
-    col_bounded = true;
-  }
-  if (!output->HasSpill() && output->HasColumnarOnly() && col_bounded &&
-      !order_specs.empty()) {
-    std::vector<ColumnarTopNKey> col_topn_keys;
-    col_topn_keys.reserve(order_specs.size());
-    bool col_keys_ok = true;
-    for (size_t i = 0; i < key_expressions.size(); ++i) {
-      if (direct_key_cols[i].has_value()) {
-        col_topn_keys.push_back(
-            ColumnarTopNKey::Direct(direct_key_cols[i].value()));
-        continue;
-      }
-      const Expression& key = key_expressions[i];
-      if (outer != nullptr || !key || ContainsQuery(key) ||
-          ContainsAggregate(key) || ContainsParameterSlot(key) ||
-          !BytecodeEnabled() || !IsScalarBytecodeCompilable(key)) {
-        col_keys_ok = false;
-        break;
-      }
-      bool cols_ok = true;
-      for (const ColumnName& cn : key->TouchedColumns()) {
-        if (cn.name == "*" || cn.name.find('.') != std::string::npos ||
-            cn.schema.find('.') != std::string::npos) {
-          cols_ok = false;
-          break;
-        }
-        const auto off = LocalColumnOffset(output->schema, cn);
-        if (!off.has_value() ||
-            !IdentifierEquals(output->schema.GetColumn(*off).Name().name,
-                              cn.name)) {
-          cols_ok = false;
-          break;
-        }
-      }
-      if (!cols_ok) {
-        col_keys_ok = false;
-        break;
-      }
-      std::optional<BytecodeProgram> compiled =
-          BytecodeCompiler::CompileRowCached(key, output->schema,
-                                             BytecodeCompiler::Context::kValue);
-      if (!compiled.has_value() || !compiled->FastInterpretable()) {
-        col_keys_ok = false;
-        break;
-      }
-      const Column res_col =
-          ProjectionExpressionColumn("", key, output->schema);
-      col_topn_keys.push_back(
-          ColumnarTopNKey::Computed(std::move(*compiled), res_col));
-    }
-    if (col_keys_ok && col_topn_keys.size() == order_specs.size()) {
-      const size_t total_in = output->columnar->total_rows;
-      ASSIGN_OR_RETURN(ColumnarTopNResult, topn_res,
-                       (TryColumnarBoundedTopN(
-                           *output->columnar, output->schema, output->schema,
-                           {}, col_topn_keys, order_specs, raw_keep)));
-      if (topn_res.has_value()) {
-        output->SetColumnarTable(std::move(topn_res->first), topn_res->second);
-        if (auto* runtime = context.execution_runtime()) {
-          ++runtime->topn_finish_uses;
-          runtime->topn_finish_capacity = std::min(total_in, raw_keep);
-          runtime->topn_finish_input_rows = total_in;
-          if (total_in > 0) {
-            runtime->sort_ms += ElapsedMs(sort_begin);
-          }
-        }
-        return Status::kSuccess;
-      }
+int CmpKeys(std::span<const SortKeyOrder> specs, std::span<const Value> l,
+            std::span<const Value> r) {
+  for (size_t k = 0; k < specs.size(); ++k) {
+    if (const int c = specs[k].Compare(l[k], r[k]); c != 0) {
+      return c;
     }
   }
+  return 0;
+}
 
-  if (!output->HasSpill() &&
-      (!output->HasColumnarOnly() ||
-       QueryMemoryBudget::Global().CanReserve(output->TotalRows() * 160))) {
-    RETURN_IF_FAIL(output->EnsureRowsMaterializedChecked());
+int CmpDirect(std::span<const SortKeyOrder> specs,
+              std::span<const Opt<slot_t>> cols, const Row& a, const Row& b,
+              size_t start = 0) {
+  for (size_t i = start; i < specs.size(); ++i) {
+    if (const Opt<slot_t> c = cols[i]) {
+      if (const int cmp = specs[i].Compare(a[*c], b[*c]); cmp != 0) {
+        return cmp;
+      }
+    }
   }
-  // Lean proof: lean/TinylambOpt/ResearchProofs/SqlFetchWithTies.lean (sound)
-  if (allow_bounded && statement.HasLimit() && statement.Limit() == 1 &&
-      statement.Offset() == 0 && statement.WithTies() && !output->HasSpill() &&
-      !output->HasColumnarOnly() && output->rows.size() > 1 &&
-      !order_specs.empty()) {
-    std::vector<Value> best_keys;
-    std::vector<Value> cur_keys(key_expressions.size());
-    std::vector<size_t> winner_indices;
-    winner_indices.reserve(output->rows.size());
-    for (size_t ri = 0; ri < output->rows.size(); ++ri) {
-      const Row& row = output->rows[ri];
-      Scope scope{.row = &row, .schema = &output->schema, .outer = outer};
-      for (size_t k = 0; k < key_expressions.size(); ++k) {
-        if (direct_key_cols[k].has_value()) {
-          cur_keys[k] = row[direct_key_cols[k].value()];
-          continue;
-        }
-        ASSIGN_OR_RETURN(
-            Value, kv,
-            (TryEvaluate(key_expressions[k], scope, nullptr, context, ctes)));
-        cur_keys[k] = std::move(kv);
-      }
-      RETURN_IF_FAIL(ObserveSortKeys(order_specs, cur_keys));
-      if (winner_indices.empty()) {
-        best_keys = cur_keys;
-        winner_indices.push_back(ri);
-        continue;
-      }
-      int cmp = 0;
-      for (size_t k = 0; k < order_specs.size(); ++k) {
-        cmp = order_specs[k].Compare(cur_keys[k], best_keys[k]);
-        if (cmp != 0) {
-          break;
-        }
-      }
-      if (cmp < 0) {
-        best_keys = cur_keys;
-        winner_indices.clear();
-        winner_indices.push_back(ri);
-      } else if (cmp == 0) {
-        winner_indices.push_back(ri);
-      }
-    }
-    std::vector<Row> old_rows;
-    old_rows.swap(output->rows);
-    output->ResetContents();
-    output->rows.reserve(winner_indices.size());
-    for (const size_t wi : winner_indices) {
-      output->AddRow(std::move(old_rows[wi]));
-    }
-    RETURN_IF_FAIL(output->FinishSpill());
-    if (context.execution_runtime() != nullptr) {
-      ++context.execution_runtime()->topn_finish_uses;
-      context.execution_runtime()->topn_finish_capacity = 1;
-      context.execution_runtime()->topn_finish_input_rows = old_rows.size();
-      context.execution_runtime()->sort_ms += ElapsedMs(sort_begin);
-    }
-    return Status::kSuccess;
-  }
+  return 0;
+}
 
-  if (!output->HasSpill() && !output->HasColumnarOnly() && all_direct_keys &&
-      output->rows.size() <= std::numeric_limits<uint32_t>::max()) {
-    const size_t n = output->rows.size();
-    const bool bounded = col_bounded;
-    const size_t keep = bounded ? std::min(n, raw_keep) : n;
-    if (bounded && context.execution_runtime() != nullptr) {
-      ++context.execution_runtime()->topn_finish_uses;
-      context.execution_runtime()->topn_finish_capacity = keep;
-      context.execution_runtime()->topn_finish_input_rows = n;
-    }
-    const std::vector<Row>& rows_ref = output->rows;
-    for (size_t k = 0; k < order_specs.size(); ++k) {
-      if (!direct_key_cols[k].has_value()) {
-        return StatusError(StatusCode::kRuntimeError,
-                           "direct sort key column is missing");
-      }
-      const size_t col = direct_key_cols[k].value();
-      for (const Row& row : rows_ref) {
-        RETURN_IF_FAIL(order_specs[k].Observe(row[col]));
-      }
-    }
-    if (n >= 256 && !order_specs.empty()) {
-      struct SortEntry {
-        uint64_t k0;
-        uint64_t k1;
-        uint32_t idx;
-        uint32_t k2;
-      };
-      const auto can_encode_col = [&](size_t oi) noexcept {
-        if (oi >= order_specs.size() || !direct_key_cols[oi].has_value() ||
-            order_specs[oi].KeyCollation() == Collation::kCaseInsensitive) {
-          return false;
-        }
-        const slot_t col = *direct_key_cols[oi];
-        if (col >= output->schema.ColumnCount()) {
-          return false;
-        }
-        const Column& c = output->schema.GetColumn(col);
-        if (c.IsUnsigned()) {
-          return false;
-        }
-        if (oi == 2 && c.Type() == ValueType::kDouble) {
-          return false;
-        }
-        return c.Type() == ValueType::kInt64 || c.Type() == ValueType::kDate ||
-               c.Type() == ValueType::kDouble ||
-               c.Type() == ValueType::kVarChar;
-      };
-      if (can_encode_col(0)) {
-        const bool has_k1 = order_specs.size() >= 2 && can_encode_col(1);
-        const bool has_k2 =
-            has_k1 && order_specs.size() >= 3 && can_encode_col(2);
-        const slot_t col0 = direct_key_cols[0].value_or(0);
-        const slot_t col1 = has_k1 ? direct_key_cols[1].value_or(0) : 0;
-        const slot_t col2 = has_k2 ? direct_key_cols[2].value_or(0) : 0;
-        bool exact0 = true;
-        bool exact1 = has_k1;
-        bool exact2 = has_k2 && order_specs.size() == 3;
-        if (order_specs.size() == 1) {
-          exact1 = true;
-          exact2 = true;
-        } else if (order_specs.size() == 2) {
-          exact2 = has_k1;
-        }
-        bool bail_out = false;
-        const auto encode_val = [&](const Value& v, const SortKeyOrder& spec,
-                                    bool* all_exact) noexcept -> uint64_t {
-          if (v.IsNull()) {
-            return spec.NullsFirst() ? 0ULL : ~uint64_t{0};
-          }
-          uint64_t u = 0;
-          if (v.type == ValueType::kInt64 || v.type == ValueType::kDate) {
-            if (v.IsUnsigned()) {
-              bail_out = true;
-              *all_exact = false;
-              return 1ULL << 63;
-            }
-            u = static_cast<uint64_t>(v.value.int_value) ^ (1ULL << 63);
-            if (!spec.Ascending()) {
-              u = ~u;
-            }
-            if (u == 0ULL || u == ~uint64_t{0}) {
-              *all_exact = false;
-              u = (u == 0ULL) ? 1ULL : (~uint64_t{0} - 1ULL);
-            }
-            return u;
-          }
-          if (v.type == ValueType::kDouble) {
-            double d = v.value.double_value;
-            if (std::isnan(d)) {
-              bail_out = true;
-              *all_exact = false;
-              return 1ULL << 63;
-            }
-            if (d == 0.0) {
-              d = 0.0;
-            }
-            const auto bits = std::bit_cast<uint64_t>(d);
-            u = (bits & (1ULL << 63)) != 0 ? ~bits : (bits | (1ULL << 63));
-            if (!spec.Ascending()) {
-              u = ~u;
-            }
-            if (u == 0ULL || u == ~uint64_t{0}) {
-              *all_exact = false;
-              u = (u == 0ULL) ? 1ULL : (~uint64_t{0} - 1ULL);
-            }
-            return u;
-          }
-          // INTERVAL values are VARCHAR-tagged but their canonical text is not
-          // zero-padded (e.g. "0-0 10 0:0:0" vs "0-0 2 0:0:0"), so a raw
-          // byte-prefix key would order them differently from the canonical
-          // parsed-interval comparator. Bail out like a collated value.
-          if (v.type == ValueType::kVarChar && !v.IsCaseInsensitive() &&
-              !v.IsInterval()) {
-            const std::string_view sv = v.value.varchar_value;
-            if (sv.size() >= 9 && sv.size() <= 18 && sv.starts_with("TESTENUM"))
-                [[unlikely]] {
-              bail_out = true;
-              *all_exact = false;
-              return 1ULL << 63;
-            }
-            // Monotonic 8-byte prefix: NUL bytes and sentinel collisions only
-            // merge adjacent prefixes while preserving weak order; full
-            // Value::Compare resolves any tie via *all_exact = false.
-            const size_t len = std::min<size_t>(sv.size(), 8);
-            uint64_t pfx = 0;
-            for (size_t b = 0; b < len; ++b) {
-              const auto ch = static_cast<uint8_t>(sv[b]);
-              if (ch == 0) {
-                *all_exact = false;
-              }
-              pfx |= static_cast<uint64_t>(ch) << ((7 - b) * 8);
-            }
-            if (sv.size() > 8) {
-              *all_exact = false;
-            }
-            u = pfx;
-            if (!spec.Ascending()) {
-              u = ~u;
-            }
-            if (u == 0ULL || u == ~uint64_t{0}) {
-              *all_exact = false;
-              u = (u == 0ULL) ? 1ULL : (~uint64_t{0} - 1ULL);
-            }
-            return u;
-          }
-          bail_out = true;
-          *all_exact = false;
-          return 1ULL << 63;
-        };
-        const auto encode_val32 = [&](const Value& v, const SortKeyOrder& spec,
-                                      bool* all_exact) noexcept -> uint32_t {
-          if (v.IsNull()) {
-            return spec.NullsFirst() ? 0U : ~uint32_t{0};
-          }
-          if (v.type == ValueType::kInt64 || v.type == ValueType::kDate) {
-            if (v.IsUnsigned() || v.value.int_value < -2147483647LL ||
-                v.value.int_value > 2147483646LL) {
-              bail_out = true;
-              *all_exact = false;
-              return 1U << 31;
-            }
-            uint32_t u =
-                static_cast<uint32_t>(static_cast<int32_t>(v.value.int_value)) ^
-                (1U << 31);
-            if (!spec.Ascending()) {
-              u = ~u;
-            }
-            return u;
-          }
-          // INTERVAL values are VARCHAR-tagged but their canonical text is not
-          // zero-padded (e.g. "0-0 10 0:0:0" vs "0-0 2 0:0:0"), so a raw
-          // byte-prefix key would order them differently from the canonical
-          // parsed-interval comparator. Bail out like a collated value.
-          if (v.type == ValueType::kVarChar && !v.IsCaseInsensitive() &&
-              !v.IsInterval()) {
-            const std::string_view sv = v.value.varchar_value;
-            if (sv.size() >= 9 && sv.size() <= 18 && sv.starts_with("TESTENUM"))
-                [[unlikely]] {
-              bail_out = true;
-              *all_exact = false;
-              return 1U << 31;
-            }
-            // Monotonic 4-byte prefix (same NUL/sentinel contract as 8-byte).
-            const size_t len = std::min<size_t>(sv.size(), 4);
-            uint32_t pfx = 0;
-            for (size_t b = 0; b < len; ++b) {
-              const auto ch = static_cast<uint8_t>(sv[b]);
-              if (ch == 0) {
-                *all_exact = false;
-              }
-              pfx |= static_cast<uint32_t>(ch) << ((3 - b) * 8);
-            }
-            if (sv.size() > 4) {
-              *all_exact = false;
-            }
-            uint32_t u = pfx;
-            if (!spec.Ascending()) {
-              u = ~u;
-            }
-            if (u == 0U || u == ~uint32_t{0}) {
-              *all_exact = false;
-              u = (u == 0U) ? 1U : (~uint32_t{0} - 1U);
-            }
-            return u;
-          }
-          bail_out = true;
-          *all_exact = false;
-          return 0U;
-        };
-        std::vector<SortEntry> entries(n);
-        for (size_t i = 0; i < n; ++i) {
-          const Row& r = rows_ref[i];
-          entries[i].k0 = encode_val(r[col0], order_specs[0], &exact0);
-          entries[i].k1 =
-              has_k1 ? encode_val(r[col1], order_specs[1], &exact1) : 0ULL;
-          entries[i].idx = static_cast<uint32_t>(i);
-          entries[i].k2 =
-              has_k2 ? encode_val32(r[col2], order_specs[2], &exact2) : 0U;
-          if (bail_out) [[unlikely]] {
-            break;
-          }
-        }
-        if (!bail_out) {
-          const bool fully_exact =
-              exact0 && exact1 && exact2 &&
-              (order_specs.size() == 1 || (order_specs.size() == 2 && has_k1) ||
-               (order_specs.size() == 3 && has_k2));
-          const size_t start_i =
-              !exact0 ? 0 : (!exact1 ? 1 : (!exact2 ? 2 : 3));
-          const auto entry_precedes = [&](const SortEntry& a,
-                                          const SortEntry& b) {
-            if (a.k0 != b.k0) {
-              return a.k0 < b.k0;
-            }
-            if (exact0) {
-              if (a.k1 != b.k1) {
-                return a.k1 < b.k1;
-              }
-              if (exact1 && a.k2 != b.k2) {
-                return a.k2 < b.k2;
-              }
-            }
-            if (fully_exact) {
-              return a.idx < b.idx;
-            }
-            const Row& left_row = rows_ref[a.idx];
-            const Row& right_row = rows_ref[b.idx];
-            for (size_t i = start_i; i < order_specs.size(); ++i) {
-              const slot_t col = *direct_key_cols[i];
-              const int cmp =
-                  order_specs[i].Compare(left_row[col], right_row[col]);
-              if (cmp != 0) {
-                return cmp < 0;
-              }
-            }
-            return a.idx < b.idx;
-          };
-          if (bounded && keep < n) {
-            std::partial_sort(
-                entries.begin(),
-                entries.begin() + static_cast<std::ptrdiff_t>(keep),
-                entries.end(), entry_precedes);
-          } else if (::tinylamb::platform::GetEnv(
-                         "TINYLAMB_DISABLE_RADIX_SORT") == nullptr &&
-                     n >= 1024 && exact0) {
-            // Lean proof:
-            // lean/TinylambOpt/ResearchProofs/StableRadix.lean
-            // (sound)
-            auto key_fn = [](const SortEntry& e) noexcept { return e.k0; };
-            if (!fully_exact || has_k1 || order_specs.size() > 1) {
-              StableRadixSortByUint64KeyAndTieBreak(entries, key_fn,
-                                                    entry_precedes);
-            } else {
-              StableRadixSortByUint64Key(entries, key_fn);
-            }
-          } else {
-            std::sort(entries.begin(), entries.end(), entry_precedes);
-          }
-          std::vector<Row> old_rows = std::move(output->rows);
-          output->ResetContents();
-          output->rows.reserve(keep);
-          for (size_t i = 0; i < keep; ++i) {
-            output->AddRow(std::move(old_rows[entries[i].idx]));
-          }
-          RETURN_IF_FAIL(output->FinishSpill());
-          if (context.execution_runtime() != nullptr) {
-            context.execution_runtime()->sort_ms += ElapsedMs(sort_begin);
-          }
-          return Status::kSuccess;
-        }
-      }
-    }
-    std::vector<uint32_t> order(n);
-    for (size_t i = 0; i < n; ++i) {
-      order[i] = static_cast<uint32_t>(i);
-    }
-    const auto idx_precedes = [&](uint32_t a, uint32_t b) {
-      const Row& left_row = rows_ref[a];
-      const Row& right_row = rows_ref[b];
-      for (size_t i = 0; i < order_specs.size(); ++i) {
-        const slot_t col = *direct_key_cols[i];
-        const int cmp = order_specs[i].Compare(left_row[col], right_row[col]);
-        if (cmp != 0) {
-          return cmp < 0;
-        }
-      }
-      return a < b;
-    };
-    if (bounded && keep < n) {
-      std::partial_sort(order.begin(),
-                        order.begin() + static_cast<std::ptrdiff_t>(keep),
-                        order.end(), idx_precedes);
+Status EvalRowKeys(const Row& row, const Schema& s, const Scope* outer,
+                   TransactionContext& ctx, const CteMap& ctes,
+                   std::span<const Expr> exprs,
+                   std::span<const Opt<slot_t>> cols, std::vector<Value>* out) {
+  Scope sc{.row = &row, .schema = &s, .outer = outer};
+  for (size_t k = 0; k < exprs.size(); ++k) {
+    if (const Opt<slot_t> c = cols[k]) {
+      (*out)[k] = row[*c];
     } else {
-      std::ranges::stable_sort(order, idx_precedes);
+      ASSIGN_OR_RETURN(Value, kv,
+                       TryEvaluate(exprs[k], sc, nullptr, ctx, ctes));
+      (*out)[k] = std::move(kv);
     }
-    std::vector<Row> old_rows;
-    old_rows.swap(output->rows);
-    output->ResetContents();
-    output->rows.reserve(keep);
-    for (size_t i = 0; i < keep; ++i) {
-      output->AddRow(std::move(old_rows[order[i]]));
-    }
-    RETURN_IF_FAIL(output->FinishSpill());
-    if (context.execution_runtime() != nullptr) {
-      context.execution_runtime()->sort_ms += ElapsedMs(sort_begin);
-    }
-    return Status::kSuccess;
-  }
-
-  ExternalKeyedSorter sorter(order_specs, col_bounded, raw_keep);
-  Status sort_error{Status::kSuccess};
-  Status iterated = output->ForEachRow([&](const Row& row) -> void {
-    if (sort_error != Status::kSuccess) {
-      return;
-    }
-    Scope scope{.row = &row, .schema = &output->schema, .outer = outer};
-    std::vector<Value> keys;
-    keys.reserve(order_by.size());
-    for (size_t k = 0; k < key_expressions.size(); ++k) {
-      if (direct_key_cols[k].has_value()) {
-        keys.push_back(row[*direct_key_cols[k]]);
-        continue;
-      }
-      StatusOr<Value> key_value =
-          TryEvaluate(key_expressions[k], scope, nullptr, context, ctes);
-      if (!key_value.HasValue()) {
-        sort_error = key_value.GetStatus();
-        return;
-      }
-      keys.push_back(key_value.MoveValue());
-    }
-    Status st_add = sorter.Add(KeyedRow{.keys = std::move(keys), .row = row});
-    if (st_add != Status::kSuccess) {
-      sort_error = st_add;
-    }
-  });
-  RETURN_IF_FAIL(sort_error);
-  if (iterated != Status::kSuccess) {
-    return iterated;
-  }
-  // Every input row has been ingested by `sorter` (in heap or external sorted
-  // runs); release the input storage before emitting the sorted output.
-  output->ResetContents();
-  if (sorter.UsedBoundedHeap() && context.execution_runtime() != nullptr) {
-    ++context.execution_runtime()->topn_finish_uses;
-    context.execution_runtime()->topn_finish_capacity =
-        std::min(sorter.TotalInputRows(), raw_keep);
-    context.execution_runtime()->topn_finish_input_rows =
-        sorter.TotalInputRows();
-  }
-  RETURN_IF_FAIL(sorter.EmitSorted([&](Row&& row) {
-    output->AddRow(std::move(row));
-    return Status::kSuccess;
-  }));
-  RETURN_IF_FAIL(output->FinishSpill());
-  if (context.execution_runtime() != nullptr) {
-    context.execution_runtime()->sort_ms += ElapsedMs(sort_begin);
   }
   return Status::kSuccess;
 }
 
-StatusOr<Relation> LimitedRows(const SelectStatement& statement,
-                               Relation&& input, TransactionContext* context,
-                               const Scope* outer, const CteMap* ctes) {
-  Relation limited;
-  limited.schema = input.schema;
-  CopyExecutionStats(&limited, input);
-  RETURN_IF_FAIL(input.FinishSpill());
-  const size_t total = input.TotalRows();
-  const size_t begin = std::min(statement.Offset(), total);
-  const size_t available = total - begin;
-  // An explicit LIMIT 0 is a real bound (zero rows); only an absent LIMIT
-  // leaves the window unbounded.
-  const bool unlimited = statement.Limit() == 0 && !statement.HasLimit();
-  const size_t count =
-      unlimited ? available : std::min(statement.Limit(), available);
-  if (count == 0) {
-    RETURN_IF_FAIL(limited.FinishSpill());
-    return limited;
-  }
-
-  if (!statement.WithTies() || statement.OrderBy().empty() ||
-      count == available) {
-    if (!input.HasSpill()) {
-      if (input.HasColumnarOnly()) {
-        if (begin == 0 && count >= total) {
-          return std::move(input);
-        }
-        limited.SetColumnarTable(relational_detail::SliceColumnarTable(
-                                     *input.columnar, begin, count),
-                                 input.uniform_cell_types);
-        return limited;
-      }
-      if (input.HasSharedRowsOnly()) {
-        if (begin == 0 && count >= total) {
-          return std::move(input);
-        }
-        const std::span<const Row> in_rows = input.InMemoryRows();
-        for (size_t i = 0; i < count; ++i) {
-          limited.AddRow(in_rows[begin + i]);
-        }
-        RETURN_IF_FAIL(limited.FinishSpill());
-        return limited;
-      }
-      if (begin == 0) {
-        if (count < input.rows.size()) {
-          input.rows.resize(count);
-        }
-        return std::move(input);
-      }
-      // Transfer the memory charge from `input` to `limited` and route moved
-      // rows through AddRow() so retained offsets stay budgeted and spillable.
-      input.ReleaseCharge();
-      for (size_t i = 0; i < count; ++i) {
-        limited.AddRow(std::move(input.rows[begin + i]));
-      }
-      RETURN_IF_FAIL(limited.FinishSpill());
-      return limited;
+void RecordSortStats(TransactionContext& ctx, ClockPt begin,
+                     TopNStat topn = {}) {
+  if (auto* rt = ctx.execution_runtime()) {
+    if (topn) {
+      ++rt->topn_finish_uses;
+      rt->topn_finish_capacity = topn->first;
+      rt->topn_finish_input_rows = topn->second;
     }
-    size_t seen = 0;
-    RETURN_IF_FAIL(input.ForEachRowBounded(begin + count, [&](const Row& row) {
-      if (seen++ >= begin) {
-        limited.AddRow(row);
-      }
-    }));
-    RETURN_IF_FAIL(limited.FinishSpill());
-    return limited;
+    rt->sort_ms += ElapsedMs(begin);
   }
+}
 
-  // Pre-resolve ORDER BY terms against the projected output schema so that
-  // ordinals, SELECT-list aliases, and already-resolved SELECT-list
-  // expressions read the projected output column directly instead of
-  // re-evaluating input-column references against the post-projection schema
-  // (where an input column may be shadowed by an alias or omitted).
-  struct TieKeySpec {
-    std::optional<size_t> output_col;
-    bool use_explicit_collation{false};
-    Collation collation{Collation::kNone};
-    Expression expression;
+template <typename Uint>
+Uint EncKeyPfx(const Value& v, const SortKeyOrder& spec, bool* exact,
+               bool* bail_out) noexcept {
+  constexpr size_t kB = sizeof(Uint);
+  constexpr Uint kMsb = Uint{1} << ((kB * 8) - 1);
+  if (v.IsNull()) {
+    return spec.NullsFirst() ? Uint{0} : ~Uint{0};
+  }
+  auto bail = [&]() noexcept -> Uint {
+    *bail_out = true;
+    *exact = false;
+    return kMsb;
   };
-  const auto is_star_item = [](const NamedExpression& item) {
-    return item.expression != nullptr &&
-           item.expression->Type() == TypeTag::kColumnValue &&
-           item.expression->AsColumnValue().GetColumnName().name == "*";
+  auto clamp = [&](Uint u) noexcept -> Uint {
+    u = spec.Ascending() ? u : ~u;
+    if (u == Uint{0} || u == ~Uint{0}) {
+      *exact = false;
+      u = u == Uint{0} ? Uint{1} : (~Uint{0} - Uint{1});
+    }
+    return u;
   };
-  const auto& select_list = statement.SelectList();
-  const size_t output_cols = input.schema.ColumnCount();
-  std::vector<std::optional<size_t>> select_output_pos(select_list.size(),
-                                                       std::nullopt);
-  size_t first_star = select_list.size();
-  for (size_t i = 0; i < select_list.size(); ++i) {
-    if (is_star_item(select_list[i])) {
-      first_star = i;
+  if (v.type == VT::kInt64 || v.type == VT::kDate) {
+    if (v.IsUnsigned()) {
+      return bail();
+    }
+    if constexpr (kB == 4) {
+      if (v.value.int_value < -2147483647LL ||
+          v.value.int_value > 2147483646LL) {
+        return bail();
+      }
+      const Uint u =
+          static_cast<Uint>(static_cast<int32_t>(v.value.int_value)) ^ kMsb;
+      return spec.Ascending() ? u : ~u;
+    } else {
+      return clamp(static_cast<uint64_t>(v.value.int_value) ^ kMsb);
+    }
+  }
+  if constexpr (kB == 8) {
+    if (v.type == VT::kDouble) {
+      const double d = v.value.double_value;
+      if (std::isnan(d)) {
+        return bail();
+      }
+      const auto bits = std::bit_cast<uint64_t>(d == 0.0 ? 0.0 : d);
+      return clamp((bits & kMsb) != 0 ? ~bits : (bits | kMsb));
+    }
+  }
+  if (v.type == VT::kVarChar && !v.IsCaseInsensitive() && !v.IsInterval()) {
+    const std::string_view sv = v.value.varchar_value;
+    if (MayBeComplianceEnumSpelling(sv)) [[unlikely]] {
+      return bail();
+    }
+    Uint pfx = 0;
+    for (size_t b = 0; b < std::min(sv.size(), kB); ++b) {
+      const auto ch = static_cast<uint8_t>(sv[b]);
+      *exact &= (ch != 0);
+      pfx |= static_cast<Uint>(ch) << ((kB - 1 - b) * 8);
+    }
+    *exact &= (sv.size() <= kB);
+    return clamp(pfx);
+  }
+  return bail();
+}
+
+template <typename IdxFn>
+Status FinishSorted(Relation* out, size_t keep, IdxFn&& idx_at,
+                    TransactionContext& ctx, ClockPt begin,
+                    TopNStat topn = {}) {
+  std::vector<Row> old;
+  old.swap(out->rows);
+  out->ResetContents();
+  out->rows.reserve(keep);
+  for (size_t i = 0; i < keep; ++i) {
+    out->AddRow(std::move(old[idx_at(i)]));
+  }
+  RETURN_IF_FAIL(out->FinishSpill());
+  RecordSortStats(ctx, begin, topn);
+  return Status::kSuccess;
+}
+
+Status RunMergePass(std::span<SpillFile> runs, size_t kc,
+                    const std::vector<SortKeyOrder>& specs, Opt<size_t> max_n,
+                    const std::function<StatusOr<bool>(KeyedRow&&)>& emit) {
+  struct Item {
+    KeyedRow entry;
+    size_t ridx{0};
+  };
+  auto gt = [&](const Item& a, const Item& b) {
+    return KeyedRowPrecedes(specs, b.entry, a.entry);
+  };
+  std::vector<SpillFile::RowReader> readers;
+  std::vector<Item> heap;
+  readers.reserve(runs.size());
+  heap.reserve(runs.size());
+  auto push = [&](size_t ridx, bool heapify) -> Status {
+    Row raw;
+    bool has = false;
+    RETURN_IF_FAIL(readers[ridx].Next(&raw, &has));
+    if (has) {
+      ASSIGN_OR_RETURN(KeyedRow, dec, DecodeKeyedRunRow(std::move(raw), kc));
+      heap.push_back({std::move(dec), ridx});
+      if (heapify) {
+        std::push_heap(heap.begin(), heap.end(), gt);
+      }
+    }
+    return Status::kSuccess;
+  };
+  for (SpillFile& r : runs) {
+    ASSIGN_OR_RETURN(SpillFile::RowReader, rd, r.OpenRowReader());
+    readers.push_back(std::move(rd));
+    RETURN_IF_FAIL(push(readers.size() - 1, false));
+  }
+  std::make_heap(heap.begin(), heap.end(), gt);
+  for (size_t n = 0; !heap.empty() && (!max_n || n < *max_n);) {
+    std::pop_heap(heap.begin(), heap.end(), gt);
+    Item top = std::move(heap.back());
+    heap.pop_back();
+    ASSIGN_OR_RETURN(bool, keep, emit(std::move(top.entry)));
+    if (!keep || (max_n && ++n >= *max_n)) {
       break;
     }
-    if (i < output_cols) {
-      select_output_pos[i] = i;
-    }
+    RETURN_IF_FAIL(push(top.ridx, true));
   }
-  if (first_star < select_list.size()) {
-    size_t suffix = 0;
-    for (size_t i = select_list.size(); i > first_star + 1; --i) {
-      const size_t idx = i - 1;
-      if (is_star_item(select_list[idx])) {
-        break;
-      }
-      if (suffix < output_cols) {
-        select_output_pos[idx] = output_cols - 1 - suffix;
-        ++suffix;
-      }
-    }
-  }
+  return Status::kSuccess;
+}
 
-  std::vector<TieKeySpec> tie_keys;
-  tie_keys.reserve(statement.OrderBy().size());
-  for (const auto& term : statement.OrderBy()) {
-    TieKeySpec spec;
-    spec.expression = term.expression;
-    if (!term.ordinal_resolved && term.expression) {
-      // ORDER BY <ordinal> COLLATE 'spec': the sort bound the ordinal to
-      // that output column under the spec's collation. Evaluating the
-      // COLLATE wrapper per row compares the ordinal literal with itself
-      // and ties every row, so resolve to the bound column value first
-      // (same gate as the ordinal binding above; an unsupported spec
-      // resolves to the engine default exactly as COLLATE() does).
-      if (const std::optional<CollatedOrdinal> collated =
-              AsCollatedOrdinal(term.expression);
-          collated.has_value() && collated->ordinal >= 1 &&
-          std::cmp_less_equal(collated->ordinal, output_cols)) {
-        spec.output_col = static_cast<size_t>(collated->ordinal - 1);
-        spec.use_explicit_collation = true;
-        spec.collation =
-            CollationOfSpec(collated->spec).value_or(Collation::kNone);
-        tie_keys.push_back(std::move(spec));
-        continue;
-      }
-      // ORDER BY <ordinal>: the sort bound the integer to that output
-      // column; comparing the literal with itself would tie every row.
-      if (term.expression->Type() == TypeTag::kConstantValue &&
-          dynamic_cast<const ParameterSlot*>(term.expression.get()) ==
-              nullptr) {
-        const Value& ordinal = term.expression->AsConstantValue().GetValue();
-        if (ordinal.type == ValueType::kInt64 && !ordinal.IsNull() &&
-            !ordinal.IsUnsigned() && ordinal.value.int_value >= 1 &&
-            std::cmp_less_equal(ordinal.value.int_value, output_cols)) {
-          spec.output_col = static_cast<size_t>(ordinal.value.int_value - 1);
-          tie_keys.push_back(std::move(spec));
-          continue;
-        }
-      }
-    }
-    if (term.expression) {
-      Expression unwrapped = term.expression;
-      bool has_explicit_collation = false;
-      Collation explicit_collation = Collation::kNone;
-      if (term.expression->Type() == TypeTag::kFunctionCallExp) {
-        const auto& call = term.expression->AsFunctionCallExpression();
-        if (call.FuncName() == "collate" && call.Args().size() == 2 &&
-            call.Args()[0] != nullptr) {
-          const Collation static_col = CollationOfExpression(term.expression);
-          if (static_col != Collation::kNone) {
-            unwrapped = call.Args()[0];
-            has_explicit_collation = true;
-            explicit_collation = static_col;
-          }
-        }
-      }
-      if (!term.ordinal_resolved &&
-          unwrapped->Type() == TypeTag::kColumnValue &&
-          unwrapped->AsColumnValue().GetColumnName().schema.empty()) {
-        const std::string& name =
-            unwrapped->AsColumnValue().GetColumnName().name;
-        for (size_t i = 0; i < select_list.size(); ++i) {
-          if (select_output_pos[i].has_value() &&
-              !select_list[i].name.empty() &&
-              IdentifierEquals(select_list[i].name, name)) {
-            spec.output_col = select_output_pos[i];
-            spec.use_explicit_collation = has_explicit_collation;
-            spec.collation = explicit_collation;
-            break;
-          }
-        }
-      }
-      if (!spec.output_col.has_value()) {
-        const std::string unwrapped_str = unwrapped->ToString();
-        for (size_t i = 0; i < select_list.size(); ++i) {
-          if (select_output_pos[i].has_value() &&
-              select_list[i].expression != nullptr &&
-              select_list[i].expression->ToString() == unwrapped_str) {
-            spec.output_col = select_output_pos[i];
-            spec.use_explicit_collation = has_explicit_collation;
-            spec.collation = explicit_collation;
-            break;
-          }
-        }
-      }
-    }
-    tie_keys.push_back(std::move(spec));
-  }
+}  // namespace
 
-  // The sort already ordered peers next to each other. Retain only the
-  // boundary row for comparison, and send accepted rows through AddRow so
-  // even an arbitrarily large peer group can spill.
-  const auto tied = [&](const Row& last_row,
-                        const Row& current_row) -> StatusOr<bool> {
-    for (const TieKeySpec& key : tie_keys) {
-      if (key.output_col.has_value() &&
-          *key.output_col < last_row.values_.size() &&
-          *key.output_col < current_row.values_.size()) {
-        const Value& lhs = last_row.values_[*key.output_col];
-        const Value& rhs = current_row.values_[*key.output_col];
-        if (key.use_explicit_collation) {
-          if (CompareUnderCollation(lhs, rhs, key.collation) != 0) {
-            return false;
-          }
-        } else if (!EqualUnderCollation(lhs, rhs)) {
-          return false;
+Column ProjectionDomainColumn(std::string_view name, const Column& source) {
+  Column r(name, source.Type());
+  r.SetUnsigned(source.IsUnsigned());
+  r.SetIntegerBits(source.IntegerBits());
+  r.SetInterval(source.IsInterval());
+  r.SetTextDomain(source.GetTextDomain());
+  r.SetCollation(source.GetCollation());
+  r.SetDeclaredNumericKind(source.GetDeclaredNumericKind());
+  r.SetNumericParameters(source.NumericPrecision(), source.NumericScale());
+  r.SetMaxLength(source.MaxLength());
+  if (source.IsVector()) {
+    r.SetVectorDimension(source.VectorDimension());
+  }
+  r.SetScale(source.Scale());
+  return r;
+}
+
+Column ProjectionExpressionColumn(std::string_view name, const Expr& expr,
+                                  const Schema& schema) {
+  if (expr->Type() == TT::kColumnValue) {
+    if (const int off = schema.Offset(expr->AsColumnValue().GetColumnName());
+        off >= 0) {
+      return ProjectionDomainColumn(name,
+                                    schema.GetColumn(static_cast<size_t>(off)));
+    }
+    return Column(name, VT::kNull);
+  }
+  if (expr->Type() == TT::kCastExp) {
+    const auto& cast = expr->AsCastExpression();
+    Column r(name, cast.TargetValueType());
+    const std::string tgt = AsciiToLower(cast.TargetTypeName());
+    std::string_view b = TrimAsciiWhitespace(tgt), params;
+    if (const size_t op = b.find('('), cl = b.rfind(')');
+        op != std::string_view::npos && cl != std::string_view::npos &&
+        cl > op) {
+      params = TrimAsciiWhitespace(b.substr(op + 1, cl - op - 1));
+      b = TrimAsciiWhitespace(b.substr(0, op));
+    }
+    const bool is_str = b == "string" || b == "varchar" || b == "char";
+    r.SetInterval(b == "interval");
+    r.SetUnsigned(b.starts_with("uint"));
+    if (b == "timestamp" || is_str) {
+      r.SetTextDomain(b == "timestamp" ? TextDomain::kTimestamp
+                                       : TextDomain::kString);
+    }
+    constexpr std::array<std::pair<std::string_view, uint8_t>, 6> kBits = {
+        {{"int8", 8},
+         {"uint8", 8},
+         {"int16", 16},
+         {"uint16", 16},
+         {"int32", 32},
+         {"uint32", 32}}};
+    if (const auto* it =
+            rg::find_if(kBits, [&](auto kv) { return kv.first == b; });
+        it != kBits.end()) {
+      r.SetIntegerBits(it->second);
+    } else if (b == "float32" || b == "float" || b == "real") {
+      r.SetDeclaredNumericKind(DeclaredNumericKind::kFloat32);
+    } else if (b == "numeric" || b == "decimal" || b == "bignumeric") {
+      const bool big = b == "bignumeric";
+      r.SetDeclaredNumericKind(big ? DeclaredNumericKind::kBigNumeric
+                                   : DeclaredNumericKind::kNumeric);
+      if (!params.empty()) {
+        const size_t cm = params.find(',');
+        const bool hs = cm != std::string_view::npos;
+        const auto p_sv =
+            TrimAsciiWhitespace(hs ? params.substr(0, cm) : params);
+        const bool p_max = p_sv == "max";
+        uint64_t p = 0, s = 0;
+        if (((p_max && big && hs) ||
+             (!p_max && ParseU64(p_sv, &p) && p >= 1 && p <= 76)) &&
+            (!hs || (ParseU64(params.substr(cm + 1), &s) && s <= 38))) {
+          r.SetNumericParameters(p_max ? 0 : static_cast<uint8_t>(p),
+                                 static_cast<uint8_t>(hs ? s : 0));
         }
-        continue;
-      }
-      Scope scope_last{
-          .row = &last_row, .schema = &input.schema, .outer = outer};
-      Scope scope_curr{
-          .row = &current_row, .schema = &input.schema, .outer = outer};
-      StatusOr<Value> last_or =
-          context != nullptr && ctes != nullptr
-              ? TryEvaluate(key.expression, scope_last, nullptr, *context,
-                            *ctes)
-              : key.expression->TryEvaluate(last_row, input.schema);
-      ASSIGN_OR_RETURN(Value, val_last, (std::move(last_or)));
-      StatusOr<Value> curr_or =
-          context != nullptr && ctes != nullptr
-              ? TryEvaluate(key.expression, scope_curr, nullptr, *context,
-                            *ctes)
-              : key.expression->TryEvaluate(current_row, input.schema);
-      ASSIGN_OR_RETURN(Value, val_curr, (std::move(curr_or)));
-      // Peers must collapse exactly the way the ORDER BY grouped them, so a
-      // case-insensitive key treats 'a' and 'A' as the same tie instead of
-      // cutting the tie group at the LIMIT boundary.
-      if (!EqualUnderCollation(val_last, val_curr)) {
-        return false;
       }
     }
+    uint64_t n = 0;
+    if ((is_str || b == "bytes") && !params.empty() && params != "max" &&
+        ParseU64(params, &n) && n > 0) {
+      r.SetMaxLength(n);
+    }
+    return r;
+  }
+  if (expr->Type() == TT::kConstantValue) {
+    if (const Value& c = expr->AsConstantValue().GetValue(); !c.IsNull()) {
+      Column r(name, c.type);
+      r.SetUnsigned(c.IsUnsigned());
+      r.SetInterval(c.IsInterval());
+      r.SetTextDomain(expr->AsConstantValue().GetTextDomain());
+      return r;
+    }
+    return Column(name, VT::kNull);
+  }
+  if (expr->Type() == TT::kAggregateExp) {
+    const auto& agg = expr->AsAggregateExpression();
+    const AT t = agg.GetType();
+    constexpr std::array<AT, 8> kInt = {
+        AT::kCount, AT::kCountIf, AT::kApproxCountDistinct, AT::kBitAnd,
+        AT::kBitOr, AT::kBitXor,  AT::kLogicalAnd,          AT::kLogicalOr};
+    if (rg::find(kInt, t) != kInt.end()) {
+      return Column(name, VT::kInt64);
+    }
+    if (t == AT::kStringAgg || t == AT::kArrayAgg) {
+      return Column(name, t == AT::kStringAgg ? VT::kVarChar : VT::kArray);
+    }
+    if (agg.Child() && (t == AT::kMin || t == AT::kMax || t == AT::kAnyValue ||
+                        t == AT::kSum || t == AT::kAvg)) {
+      Column cc = ProjectionExpressionColumn(name, agg.Child(), schema);
+      if (t == AT::kMin || t == AT::kMax || t == AT::kAnyValue ||
+          cc.Type() == VT::kNumeric ||
+          (t == AT::kSum &&
+           (cc.Type() == VT::kInt64 || cc.Type() == VT::kDouble))) {
+        return cc;
+      }
+    }
+    if (t == AT::kAvg) {
+      return Column(name, VT::kDouble);
+    }
+  }
+  return Column(name, VT::kNull);
+}
+
+bool IsScalarBytecodeCompilable(const Expr& node) {
+  if (!node) {
     return true;
-  };
+  }
+  if (node->Type() == TT::kFunctionCallExp) {
+    constexpr std::array<std::string_view, 8> kFns = {
+        "coalesce",  "ifnull",      "round",  "substr",
+        "substring", "byte_length", "length", "char_length"};
+    const auto& fn = node->AsFunctionCallExpression().FuncName();
+    if (!rg::any_of(kFns, [&](std::string_view k) {
+          return IdentifierEquals(fn, k);
+        })) {
+      return false;
+    }
+  }
+  return rg::all_of(ExpressionChildren(node), IsScalarBytecodeCompilable);
+}
 
-  const size_t end = begin + count;
+size_t EstimateKeyedRowBytes(const KeyedRow& keyed) {
+  size_t b = sizeof(KeyedRow) + (keyed.keys.capacity() * 40) +
+             EstimateRowBytesFast(keyed.row);
+  for (const Value& k : keyed.keys) {
+    b += k.type == VT::kVarChar ? k.value.varchar_value.size() : 0;
+  }
+  return b;
+}
+
+bool KeyedRowPrecedes(const std::vector<SortKeyOrder>& specs, const KeyedRow& l,
+                      const KeyedRow& r) {
+  const int c = CmpKeys(specs, l.keys, r.keys);
+  return c != 0 ? (c < 0) : (l.sequence < r.sequence);
+}
+
+Row EncodeKeyedRunRow(KeyedRow&& keyed) {
+  std::vector<Value> v;
+  v.reserve(keyed.keys.size() + 1 + keyed.row.values_.size());
+  v.insert(v.end(), std::make_move_iterator(keyed.keys.begin()),
+           std::make_move_iterator(keyed.keys.end()));
+  v.emplace_back(static_cast<int64_t>(keyed.sequence));
+  v.insert(v.end(), std::make_move_iterator(keyed.row.values_.begin()),
+           std::make_move_iterator(keyed.row.values_.end()));
+  return Row(std::move(v));
+}
+
+StatusOr<KeyedRow> DecodeKeyedRunRow(Row&& enc, size_t key_count) {
+  if (key_count >= enc.values_.size()) {
+    return StatusError(StatusCode::kCorrupt, "missing spilled sort sequence");
+  }
+  const Value& seq = enc.values_[key_count];
+  if (seq.type != VT::kInt64 || seq.IsUnsigned() || seq.value.int_value < 0) {
+    return StatusError(StatusCode::kCorrupt, "invalid spilled sort sequence");
+  }
+  KeyedRow k;
+  k.sequence = static_cast<size_t>(seq.value.int_value);
+  const auto mid = enc.values_.begin() + static_cast<std::ptrdiff_t>(key_count);
+  k.keys.assign(std::make_move_iterator(enc.values_.begin()),
+                std::make_move_iterator(mid));
+  k.row.values_.assign(std::make_move_iterator(mid + 1),
+                       std::make_move_iterator(enc.values_.end()));
+  return k;
+}
+
+Status MergeKeyedSpillRunsImpl(
+    const std::vector<SortKeyOrder>& specs, std::vector<SpillFile>* runs,
+    Opt<size_t> max_emit,
+    const std::function<StatusOr<bool>(KeyedRow&&)>& emit) {
+  constexpr size_t kFan = 32;
+  const size_t kc = specs.size();
+  while (runs->size() > kFan) {
+    std::vector<SpillFile> next;
+    next.reserve((runs->size() + kFan - 1) / kFan);
+    for (size_t s = 0; s < runs->size(); s += kFan) {
+      const size_t e = std::min(runs->size(), s + kFan);
+      SpillFile merged;
+      RETURN_IF_FAIL(RunMergePass(
+          std::span(runs->data() + s, e - s), kc, specs, max_emit,
+          [&](KeyedRow&& entry) -> StatusOr<bool> {
+            RETURN_IF_FAIL(merged.Append(EncodeKeyedRunRow(std::move(entry))));
+            return true;
+          }));
+      for (size_t i = s; i < e; ++i) {
+        (*runs)[i] = {};
+      }
+      RETURN_IF_FAIL(merged.FinishWriting());
+      next.push_back(std::move(merged));
+    }
+    *runs = std::move(next);
+  }
+  if (!runs->empty()) {
+    RETURN_IF_FAIL(RunMergePass(*runs, kc, specs, max_emit, emit));
+    runs->clear();
+  }
+  return Status::kSuccess;
+}
+
+ExternalKeyedSorter::ExternalKeyedSorter(std::vector<SortKeyOrder> specs,
+                                         bool bounded_requested,
+                                         size_t topn_capacity, bool ties)
+    : order_specs_(std::move(specs)),
+      bounded_requested_(bounded_requested),
+      top1_with_ties_(ties && !order_specs_.empty()),
+      topn_capacity_(topn_capacity) {
+  use_bounded_heap_ =
+      !top1_with_ties_ && bounded_requested && topn_capacity <= 1000000 &&
+      (topn_capacity <= 4096 ||
+       QueryMemoryBudget::Global().CanReserve(topn_capacity * 160));
+}
+
+Status ExternalKeyedSorter::Add(KeyedRow keyed) {
+  if (keyed.keys.size() != order_specs_.size()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "keyed row key count does not match sort keys");
+  }
+  RETURN_IF_FAIL(ObserveSortKeys(order_specs_, keyed.keys));
+  keyed.sequence = next_sequence_++;
+  const size_t eb = EstimateKeyedRowBytes(keyed);
+  auto& bgt = QueryMemoryBudget::Global();
+  auto append = [&] {
+    buffered_bytes_ += eb;
+    sortable_.push_back(std::move(keyed));
+  };
+  auto drop = [&](bool* flag) {
+    *flag = false;
+    return FlushRun();
+  };
+  if (top1_with_ties_) {
+    if (!sortable_.empty()) {
+      const int c = CmpKeys(order_specs_, keyed.keys, sortable_.front().keys);
+      if (c > 0) {
+        return Status::kSuccess;
+      }
+      if (c < 0) {
+        ClearInMemory();
+      }
+    }
+    if ((bgt.Unlimited() || !sortable_.empty() || bgt.CanReserve(eb)) &&
+        charge_.TryAdd(eb)) {
+      append();
+      return Status::kSuccess;
+    }
+    RETURN_IF_FAIL(drop(&top1_with_ties_));
+  }
+  if (use_bounded_heap_) {
+    const KeyedLess prec{order_specs_};
+    if (sortable_.size() < topn_capacity_) {
+      if (charge_.TryAdd(eb)) {
+        append();
+        std::push_heap(sortable_.begin(), sortable_.end(), prec);
+        return Status::kSuccess;
+      }
+      RETURN_IF_FAIL(drop(&use_bounded_heap_));
+    } else if (topn_capacity_ != 0 && prec(keyed, sortable_.front())) {
+      if (AdjustChargeDelta(charge_, &buffered_bytes_,
+                            EstimateKeyedRowBytes(sortable_.front()), eb)) {
+        std::pop_heap(sortable_.begin(), sortable_.end(), prec);
+        sortable_.back() = std::move(keyed);
+        std::push_heap(sortable_.begin(), sortable_.end(), prec);
+        return Status::kSuccess;
+      }
+      RETURN_IF_FAIL(drop(&use_bounded_heap_));
+    } else {
+      return Status::kSuccess;
+    }
+  }
+  if (!sortable_.empty()) {
+    const size_t tgt = bgt.Unlimited()
+                           ? kMaxSize
+                           : std::max<size_t>(size_t{4} << 20, bgt.Limit() / 4);
+    if (buffered_bytes_ + eb > tgt ||
+        (!bgt.Unlimited() && !bgt.CanReserve(eb + (buffered_bytes_ / 4)))) {
+      RETURN_IF_FAIL(FlushRun());
+    }
+  }
+  if (!charge_.TryAdd(eb)) {
+    RETURN_IF_FAIL(FlushRun());
+    if (!charge_.TryAdd(eb)) {
+      return FlushSlice(std::span(&keyed, 1), &sorted_runs_);
+    }
+  }
+  append();
+  return Status::kSuccess;
+}
+
+void ExternalKeyedSorter::SortInMemory() {
+  if (top1_with_ties_) {
+    return;
+  }
+  if (use_bounded_heap_) {
+    rg::sort(sortable_, KeyedLess{order_specs_});
+  } else {
+    rg::stable_sort(sortable_, KeyedLess{order_specs_});
+  }
+}
+
+void ExternalKeyedSorter::ClearInMemory() {
+  std::vector<KeyedRow>().swap(sortable_);
+  buffered_bytes_ = 0;
+  charge_.ReleaseAll();
+}
+
+Status ExternalKeyedSorter::FlushRun() {
+  if (sortable_.empty()) {
+    return Status::kSuccess;
+  }
+  rg::stable_sort(sortable_, KeyedLess{order_specs_});
+  const size_t lim = bounded_requested_
+                         ? std::min(sortable_.size(), topn_capacity_)
+                         : sortable_.size();
+  RETURN_IF_FAIL(FlushSlice(std::span(sortable_.data(), lim), &sorted_runs_));
+  ClearInMemory();
+  return Status::kSuccess;
+}
+
+Status ExternalKeyedSorter::EmitSortedWithTiesImpl(
+    size_t off, size_t lim, bool has_lim,
+    const std::function<Status(Row&&)>& emit) {
+  const size_t end = has_lim ? SatAdd(off, lim) : kMaxSize;
   size_t seen = 0;
-  Row boundary;
-  Status tie_error{Status::kSuccess};
-  const Status read = input.ForEachRowBounded(total, [&](const Row& row) {
-    const size_t index = seen++;
-    if (index < begin) {
+  std::vector<Value> bnd;
+  bool has_bnd = false;
+  auto accept = [&](KeyedRow&& e) -> StatusOr<bool> {
+    const size_t idx = seen++;
+    if (idx < off) {
       return true;
     }
-    if (index >= end) {
-      auto peer = tied(boundary, row);
-      if (!peer.HasValue()) {
-        tie_error = peer.GetStatus();
+    if (has_lim && idx >= end) {
+      if (!has_bnd || !KeyedRowKeysEqual(order_specs_, bnd, e.keys)) {
         return false;
       }
-      if (!peer.Value()) {
-        return false;
-      }
-    } else if (index == end - 1) {
-      boundary = row;
+    } else if (has_lim && idx == end - 1) {
+      bnd = std::move(e.keys);
+      has_bnd = true;
     }
-    limited.AddRow(row);
-    return limited.GetStatus().ok();
+    RETURN_IF_FAIL(emit(std::move(e.row)));
+    return true;
+  };
+  if (sorted_runs_.empty()) {
+    SortInMemory();
+    for (KeyedRow& e : sortable_) {
+      ASSIGN_OR_RETURN(bool, keep, accept(std::move(e)));
+      if (!keep) {
+        break;
+      }
+    }
+    ClearInMemory();
+    return Status::kSuccess;
+  }
+  RETURN_IF_FAIL(FlushRun());
+  return MergeKeyedSpillRunsWithEntries(order_specs_, &sorted_runs_,
+                                        std::nullopt, accept);
+}
+
+StatusOr<Relation> DistinctOf(Relation input,
+                              const std::vector<Expr>& distinct_on,
+                              TransactionContext* ctx, const Scope* outer,
+                              const CteMap* ctes) {
+  WorkTableIndex seen;
+  Relation out;
+  out.schema = input.schema;
+  CopyExecutionStats(&out, input);
+  RETURN_IF_FAIL(input.FinishSpill());
+  Status err = Status::kSuccess;
+  size_t steps = 0;
+  const Status iter = input.ForEachRow([&](const Row& row) {
+    if (!err.ok()) {
+      return;
+    }
+    if ((steps++ & 4095U) == 0U) {
+      err = Transaction::CheckThreadStatementTimeout();
+      if (!err.ok()) {
+        return;
+      }
+    }
+    if (distinct_on.empty()) {
+      Row canon = row;
+      for (Value& v : canon.values_) {
+        v = CanonicalDistinctValue(v);
+      }
+      if (seen.Insert(canon)) {
+        out.AddRow(std::move(canon));
+      }
+      return;
+    }
+    std::vector<Value> keys;
+    keys.reserve(distinct_on.size());
+    for (const auto& expr : distinct_on) {
+      auto v = EvalInScope(ctx, ctes, outer, input.schema, row, expr);
+      if (!v.HasValue()) {
+        err = v.GetStatus();
+        return;
+      }
+      keys.push_back(CanonicalDistinctValue(v.MoveValue()));
+    }
+    if (seen.Insert(Row(std::move(keys)))) {
+      out.AddRow(row);
+    }
   });
-  RETURN_IF_FAIL(tie_error);
-  RETURN_IF_FAIL(read);
-  RETURN_IF_FAIL(limited.FinishSpill());
-  return limited;
+  RETURN_IF_FAIL(err.ok() ? iter : err);
+  RETURN_IF_FAIL(out.FinishSpill());
+  return out;
+}
+
+namespace {
+struct ResolvedOrder {
+  std::vector<Expr> exprs;
+  std::vector<SortKeyOrder> specs;
+  std::vector<Opt<slot_t>> direct;
+  bool all_direct{false};
+};
+
+StatusOr<ResolvedOrder> ResolveOrder(const Stmt& st, const Schema& s) {
+  const auto& ob = st.OrderBy();
+  ResolvedOrder r;
+  r.exprs.reserve(ob.size());
+  r.specs.reserve(ob.size());
+  r.direct.reserve(ob.size());
+  r.all_direct = !ob.empty();
+  for (const auto& t : ob) {
+    Opt<slot_t> col;
+    if (!t.ordinal_resolved) {
+      bool inv = false;
+      col = OrdinalSlot(t.expression, s.ColumnCount(), &inv);
+      if (inv) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "ORDER BY ordinal out of range");
+      }
+    }
+    if (!col) {
+      col = DirectCol(t.expression, s);
+    }
+    r.all_direct &= col.has_value();
+    r.exprs.push_back(t.expression);
+    r.specs.emplace_back(t.ascending, t.nulls_first,
+                         CollationOfExpression(t.expression));
+    r.direct.push_back(col);
+  }
+  return r;
+}
+
+StatusOr<bool> TryMaterialize(Relation* r) {
+  if (r->HasSpill()) {
+    return false;
+  }
+  RETURN_IF_FAIL(r->EnsureRowsMaterializedChecked());
+  return !r->HasSpill();
+}
+
+StatusOr<bool> TryEncodedDirectSort(const ResolvedOrder& rk, Relation* out,
+                                    size_t keep, bool bnd,
+                                    TransactionContext& ctx, ClockPt begin) {
+  const auto& rows = out->rows;
+  const size_t n = rows.size(), nk = rk.specs.size();
+  if (n < 256 || nk == 0) {
+    return false;
+  }
+  auto ok = [&](size_t oi) noexcept {
+    if (oi >= nk || !rk.direct[oi] ||
+        rk.specs[oi].KeyCollation() == Collation::kCaseInsensitive ||
+        *rk.direct[oi] >= out->schema.ColumnCount()) {
+      return false;
+    }
+    const Column& c = out->schema.GetColumn(*rk.direct[oi]);
+    return !c.IsUnsigned() && (oi != 2 || c.Type() != VT::kDouble) &&
+           (c.Type() == VT::kInt64 || c.Type() == VT::kDate ||
+            c.Type() == VT::kDouble || c.Type() == VT::kVarChar);
+  };
+  if (!ok(0)) {
+    return false;
+  }
+  const size_t enc_n = ok(1) ? (ok(2) ? 3 : 2) : 1;
+  const std::array<slot_t, 3> cols = {
+      rk.direct[0].value_or(0),
+      enc_n >= 2 ? rk.direct[1].value_or(0) : slot_t{0},
+      enc_n == 3 ? rk.direct[2].value_or(0) : slot_t{0}};
+  std::array<bool, 3> ex = {true, enc_n >= 2 || nk == 1, nk <= enc_n};
+  bool bail = false;
+  struct E {
+    uint64_t k0, k1;
+    uint32_t idx, k2;
+  };
+  std::vector<E> es(n);
+  for (size_t i = 0; i < n; ++i) {
+    const Row& r = rows[i];
+    es[i] = E{
+        .k0 = EncKeyPfx<uint64_t>(r[cols[0]], rk.specs[0], ex.data(), &bail),
+        .k1 = enc_n >= 2
+                  ? EncKeyPfx<uint64_t>(r[cols[1]], rk.specs[1], &ex[1], &bail)
+                  : 0ULL,
+        .idx = static_cast<uint32_t>(i),
+        .k2 = enc_n == 3
+                  ? EncKeyPfx<uint32_t>(r[cols[2]], rk.specs[2], &ex[2], &bail)
+                  : 0U};
+    if (bail) [[unlikely]] {
+      return false;
+    }
+  }
+  const bool full = ex[0] && ex[1] && ex[2] && nk <= enc_n;
+  const size_t si = !ex[0] ? 0 : (!ex[1] ? 1 : (!ex[2] ? 2 : 3));
+  auto prec = [&](const E& a, const E& b) {
+    if (a.k0 != b.k0) {
+      return a.k0 < b.k0;
+    }
+    if (ex[0] && a.k1 != b.k1) {
+      return a.k1 < b.k1;
+    }
+    if (ex[0] && ex[1] && a.k2 != b.k2) {
+      return a.k2 < b.k2;
+    }
+    if (!full) {
+      if (const int c =
+              CmpDirect(rk.specs, rk.direct, rows[a.idx], rows[b.idx], si);
+          c != 0) {
+        return c < 0;
+      }
+    }
+    return a.idx < b.idx;
+  };
+  if (bnd && keep < n) {
+    std::partial_sort(es.begin(),
+                      es.begin() + static_cast<std::ptrdiff_t>(keep), es.end(),
+                      prec);
+  } else if (!platform::EnvTruthy("TINYLAMB_DISABLE_RADIX_SORT") && n >= 1024 &&
+             ex[0]) {
+    auto kfn = [](const E& e) noexcept { return e.k0; };
+    if (!full || nk > 1) {
+      StableRadixSortByUint64KeyAndTieBreak(es, kfn, prec);
+    } else {
+      StableRadixSortByUint64Key(es, kfn);
+    }
+  } else {
+    rg::sort(es, prec);
+  }
+  RETURN_IF_FAIL(FinishSorted(
+      out, keep, [&](size_t i) { return es[i].idx; }, ctx, begin,
+      bnd ? TopNStat{std::pair{keep, n}} : std::nullopt));
+  return true;
+}
+}  // namespace
+
+StatusOr<bool> TryDistinctOnOrderedWinners(TransactionContext& context,
+                                           const Stmt& st, Relation* out,
+                                           const Scope* outer,
+                                           const CteMap& ctes) {
+  if (platform::EnvTruthy("TINYLAMB_DISABLE_DISTINCT_ON_TOP1") ||
+      out == nullptr || st.OrderBy().empty() || st.DistinctOn().empty()) {
+    return false;
+  }
+  RETURN_IF_FAIL(out->FinishSpill());
+  ASSIGN_OR_RETURN(bool, ready, TryMaterialize(out));
+  if (!ready) {
+    return false;
+  }
+  const auto begin = Clock::now();
+  ASSIGN_OR_RETURN(ResolvedOrder, rk, ResolveOrder(st, out->schema));
+  const size_t n = out->rows.size();
+  if (n == 0) {
+    return true;
+  }
+  const auto& dist = st.DistinctOn();
+  std::vector<Opt<slot_t>> dcols;
+  dcols.reserve(dist.size());
+  for (const Expr& e : dist) {
+    dcols.push_back(DirectCol(e, out->schema));
+  }
+  struct Win {
+    std::vector<Value> keys;
+    size_t idx{0};
+  };
+  std::unordered_map<Row, Win, WorkTableRowHash, WorkTableRowEqual> win;
+  win.reserve(std::min<size_t>(n, 4096));
+  std::vector<Value> ok(rk.exprs.size()), dk(dist.size());
+  for (size_t ri = 0; ri < n; ++ri) {
+    const Row& row = out->rows[ri];
+    RETURN_IF_FAIL(EvalRowKeys(row, out->schema, outer, context, ctes, rk.exprs,
+                               rk.direct, &ok));
+    RETURN_IF_FAIL(ObserveSortKeys(rk.specs, ok));
+    RETURN_IF_FAIL(
+        EvalRowKeys(row, out->schema, outer, context, ctes, dist, dcols, &dk));
+    for (Value& v : dk) {
+      v = CanonicalDistinctValue(v);
+    }
+    auto [it, ins] = win.try_emplace(Row(dk), Win{.keys = ok, .idx = ri});
+    if (!ins && CmpKeys(rk.specs, ok, it->second.keys) < 0) {
+      it->second = Win{.keys = ok, .idx = ri};
+    }
+  }
+  std::vector<Win> ord;
+  ord.reserve(win.size());
+  for (auto& [_, w] : win) {
+    ord.push_back(std::move(w));
+  }
+  win.clear();
+  rg::sort(ord, [&](const Win& a, const Win& b) {
+    const int c = CmpKeys(rk.specs, a.keys, b.keys);
+    return c != 0 ? (c < 0) : (a.idx < b.idx);
+  });
+  RETURN_IF_FAIL(FinishSorted(
+      out, ord.size(), [&](size_t i) { return ord[i].idx; }, context, begin));
+  return true;
+}
+
+Status ApplyOrderBy(TransactionContext& context, const Stmt& st, Relation* out,
+                    const Scope* outer, const CteMap& ctes,
+                    bool allow_bounded) {
+  const auto begin = Clock::now();
+  ASSIGN_OR_RETURN(ResolvedOrder, rk, ResolveOrder(st, out->schema));
+  RETURN_IF_FAIL(out->FinishSpill());
+  const bool bnd = allow_bounded && st.HasLimit() && !st.WithTies() &&
+                   st.Offset() <= kMaxSize - st.Limit();
+  const size_t raw_keep = bnd ? st.Offset() + st.Limit() : 0;
+  ASSIGN_OR_RETURN(bool, mat, TryMaterialize(out));
+  if (mat && allow_bounded && st.HasLimit() && st.Limit() == 1 &&
+      st.Offset() == 0 && st.WithTies() && out->rows.size() > 1 &&
+      !rk.specs.empty()) {
+    std::vector<Value> best, cur(rk.exprs.size());
+    std::vector<size_t> win;
+    const size_t n = out->rows.size();
+    win.reserve(n);
+    for (size_t ri = 0; ri < n; ++ri) {
+      if ((ri & 4095U) == 0U) {
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
+      RETURN_IF_FAIL(EvalRowKeys(out->rows[ri], out->schema, outer, context,
+                                 ctes, rk.exprs, rk.direct, &cur));
+      RETURN_IF_FAIL(ObserveSortKeys(rk.specs, cur));
+      const int c = win.empty() ? -1 : CmpKeys(rk.specs, cur, best);
+      if (c < 0) {
+        best = cur;
+        win.assign(1, ri);
+      } else if (c == 0) {
+        win.push_back(ri);
+      }
+    }
+    return FinishSorted(
+        out, win.size(), [&](size_t i) { return win[i]; }, context, begin,
+        std::pair{size_t{1}, n});
+  }
+  if (mat && rk.all_direct &&
+      out->rows.size() <= std::numeric_limits<uint32_t>::max()) {
+    const size_t n = out->rows.size(), keep = bnd ? std::min(n, raw_keep) : n;
+    for (size_t k = 0; k < rk.specs.size(); ++k) {
+      const Opt<slot_t> col = rk.direct[k];
+      if (!col) {
+        return StatusError(StatusCode::kRuntimeError,
+                           "direct sort key column is missing");
+      }
+      for (const Row& r : out->rows) {
+        RETURN_IF_FAIL(rk.specs[k].Observe(r[*col]));
+      }
+    }
+    ASSIGN_OR_RETURN(bool, done,
+                     TryEncodedDirectSort(rk, out, keep, bnd, context, begin));
+    if (done) {
+      return Status::kSuccess;
+    }
+    std::vector<uint32_t> ord(n);
+    for (size_t i = 0; i < n; ++i) {
+      ord[i] = static_cast<uint32_t>(i);
+    }
+    auto prec = [&](uint32_t a, uint32_t b) {
+      const int c = CmpDirect(rk.specs, rk.direct, out->rows[a], out->rows[b]);
+      return c != 0 ? (c < 0) : (a < b);
+    };
+    if (bnd && keep < n) {
+      std::partial_sort(ord.begin(),
+                        ord.begin() + static_cast<std::ptrdiff_t>(keep),
+                        ord.end(), prec);
+    } else {
+      rg::stable_sort(ord, prec);
+    }
+    return FinishSorted(
+        out, keep, [&](size_t i) { return ord[i]; }, context, begin,
+        bnd ? TopNStat{std::pair{keep, n}} : std::nullopt);
+  }
+  ExternalKeyedSorter sorter(rk.specs, bnd, raw_keep);
+  Status err{Status::kSuccess};
+  const Status iter = out->ForEachRow([&](const Row& r) {
+    if (!err.ok()) {
+      return;
+    }
+    std::vector<Value> keys(rk.exprs.size());
+    err = EvalRowKeys(r, out->schema, outer, context, ctes, rk.exprs, rk.direct,
+                      &keys);
+    if (err.ok()) {
+      err = sorter.Add(KeyedRow{.keys = std::move(keys), .row = r});
+    }
+  });
+  RETURN_IF_FAIL(err.ok() ? iter : err);
+  out->ResetContents();
+  RETURN_IF_FAIL(sorter.EmitSorted([&](Row&& r) {
+    out->AddRow(std::move(r));
+    return Status::kSuccess;
+  }));
+  RETURN_IF_FAIL(out->FinishSpill());
+  RecordSortStats(
+      context, begin,
+      sorter.UsedBoundedHeap()
+          ? TopNStat{std::pair{std::min(sorter.TotalInputRows(), raw_keep),
+                               sorter.TotalInputRows()}}
+          : std::nullopt);
+  return Status::kSuccess;
+}
+
+StatusOr<Relation> LimitedRows(const Stmt& st, Relation&& in,
+                               TransactionContext* context, const Scope* outer,
+                               const CteMap* ctes) {
+  Relation lim;
+  lim.schema = in.schema;
+  CopyExecutionStats(&lim, in);
+  RETURN_IF_FAIL(in.FinishSpill());
+  const size_t tot = in.TotalRows(), beg = std::min(st.Offset(), tot),
+               avail = tot - beg;
+  const size_t cnt =
+      (st.Limit() == 0 && !st.HasLimit()) ? avail : std::min(st.Limit(), avail);
+  if (cnt == 0) {
+    RETURN_IF_FAIL(lim.FinishSpill());
+    return lim;
+  }
+  if (!st.WithTies() || st.OrderBy().empty() || cnt == avail) {
+    if (!in.HasSpill()) {
+      if (beg == 0 && cnt >= tot) {
+        return std::move(in);
+      }
+      if (!in.HasSharedRowsOnly() && beg == 0) {
+        in.rows.resize(cnt);
+        return std::move(in);
+      }
+      if (in.HasSharedRowsOnly()) {
+        const auto rows = in.InMemoryRows();
+        for (size_t i = 0; i < cnt; ++i) {
+          lim.AddRow(rows[beg + i]);
+        }
+      } else {
+        in.ReleaseCharge();
+        for (size_t i = 0; i < cnt; ++i) {
+          lim.AddRow(std::move(in.rows[beg + i]));
+        }
+      }
+    } else {
+      size_t seen = 0;
+      RETURN_IF_FAIL(in.ForEachRowBounded(beg + cnt, [&](const Row& r) {
+        if (seen++ >= beg) {
+          lim.AddRow(r);
+        }
+      }));
+    }
+    RETURN_IF_FAIL(lim.FinishSpill());
+    return lim;
+  }
+  struct TieKey {
+    Opt<size_t> col;
+    Collation coll{Collation::kNone};
+    bool has_coll{false};
+    Expr expr;
+  };
+  const auto& sl = st.SelectList();
+  const size_t ncols = in.schema.ColumnCount();
+  auto is_star = [](const NamedExpression& it) {
+    return it.expression && it.expression->Type() == TT::kColumnValue &&
+           it.expression->AsColumnValue().GetColumnName().name == "*";
+  };
+  std::vector<Opt<size_t>> out_pos(sl.size());
+  size_t fstar = 0;
+  while (fstar < sl.size() && !is_star(sl[fstar])) {
+    if (fstar < ncols) {
+      out_pos[fstar] = fstar;
+    }
+    ++fstar;
+  }
+  for (size_t i = sl.size(), sfx = 0;
+       i > fstar + 1 && !is_star(sl[i - 1]) && sfx < ncols; --i) {
+    out_pos[i - 1] = ncols - 1 - sfx++;
+  }
+  auto find_pos = [&](auto&& pred) -> Opt<size_t> {
+    for (size_t i = 0; i < sl.size(); ++i) {
+      if (out_pos[i] && pred(sl[i])) {
+        return out_pos[i];
+      }
+    }
+    return std::nullopt;
+  };
+  std::vector<TieKey> tks;
+  tks.reserve(st.OrderBy().size());
+  for (const auto& t : st.OrderBy()) {
+    TieKey tk;
+    tk.expr = t.expression;
+    bool ign = false;
+    if (!t.ordinal_resolved && t.expression) {
+      if (const auto ord = OrdinalSlot(t.expression, ncols, &ign)) {
+        tk.col = *ord;
+        if (const auto c = AsCollatedOrdinal(t.expression)) {
+          tk.has_coll = true;
+          tk.coll = CollationOfSpec(c->spec).value_or(Collation::kNone);
+        }
+        tks.push_back(std::move(tk));
+        continue;
+      }
+    }
+    if (t.expression) {
+      Expr un = t.expression;
+      Collation ec = Collation::kNone;
+      if (un->Type() == TT::kFunctionCallExp) {
+        const auto& call = un->AsFunctionCallExpression();
+        if (call.FuncName() == "collate" && call.Args().size() == 2 &&
+            call.Args()[0]) {
+          if (const Collation sc = CollationOfExpression(t.expression);
+              sc != Collation::kNone) {
+            un = call.Args()[0];
+            ec = sc;
+          }
+        }
+      }
+      if (!t.ordinal_resolved && un->Type() == TT::kColumnValue &&
+          un->AsColumnValue().GetColumnName().schema.empty()) {
+        const auto& nm = un->AsColumnValue().GetColumnName().name;
+        tk.col = find_pos([&](const NamedExpression& it) {
+          return !it.name.empty() && IdentifierEquals(it.name, nm);
+        });
+      }
+      if (!tk.col) {
+        const std::string us = un->ToString();
+        tk.col = find_pos([&](const NamedExpression& it) {
+          return it.expression && it.expression->ToString() == us;
+        });
+      }
+      if (tk.col && ec != Collation::kNone) {
+        tk.has_coll = true;
+        tk.coll = ec;
+      }
+    }
+    tks.push_back(std::move(tk));
+  }
+  const size_t end = beg + cnt;
+  size_t seen = 0;
+  Row bnd;
+  Status err{Status::kSuccess};
+  const Status read = in.ForEachRowBounded(tot, [&](const Row& r) {
+    const size_t idx = seen++;
+    if (idx < beg) {
+      return true;
+    }
+    if (idx >= end) {
+      for (const TieKey& k : tks) {
+        if (k.col && *k.col < bnd.values_.size() && *k.col < r.values_.size()) {
+          const Value &a = bnd.values_[*k.col], &b = r.values_[*k.col];
+          if (k.has_coll ? (CompareUnderCollation(a, b, k.coll) != 0)
+                         : !EqualUnderCollation(a, b)) {
+            return false;
+          }
+          continue;
+        }
+        auto v0 = EvalInScope(context, ctes, outer, in.schema, bnd, k.expr);
+        auto v1 = EvalInScope(context, ctes, outer, in.schema, r, k.expr);
+        if (!v0.HasValue() || !v1.HasValue()) {
+          err = !v0.HasValue() ? v0.GetStatus() : v1.GetStatus();
+          return false;
+        }
+        if (!EqualUnderCollation(v0.Value(), v1.Value())) {
+          return false;
+        }
+      }
+    } else if (idx == end - 1) {
+      bnd = r;
+    }
+    lim.AddRow(r);
+    return lim.GetStatus().ok();
+  });
+  RETURN_IF_FAIL(err.ok() ? read : err);
+  RETURN_IF_FAIL(lim.FinishSpill());
+  return lim;
 }
 
 }  // namespace tinylamb::relational_detail

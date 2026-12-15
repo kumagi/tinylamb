@@ -14,6 +14,7 @@
 #include "common/set_operation.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
+#include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "expression/aggregate_expression.hpp"
@@ -67,7 +68,6 @@
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {
@@ -629,6 +629,8 @@ TEST(PlanExtraTest, UnnestAndRecursiveCtePlanForwardParamsAndSchemas) {
       explicit_unnest.InstallParameterSlots({Value(9)}, &cursor, &slots));
   EXPECT_EQ(slots.size(), 1U);
   EXPECT_EQ(explicit_unnest.Alias(), "arr");
+  EXPECT_EQ(explicit_unnest.OffsetAlias(), "pos");
+  EXPECT_EQ(explicit_unnest.UnnestExpr().get(), param_expr.get());
   EXPECT_EQ(explicit_unnest.Child().get(), child.get());
   EXPECT_EQ(explicit_unnest.UnnestSection().ColumnCount(), 1U);
   EXPECT_EQ(explicit_unnest.GetSchema().ColumnCount(), 2U);
@@ -709,6 +711,10 @@ TEST(PlanExtraTest, MinMaxSampleApplyAndSortAccessorsCoverage) {
   res_spec.weight_alias = "w";
   res_spec.with_weight = true;
   SamplePlan res_sample(child, res_spec);
+  EXPECT_EQ(res_sample.Child().get(), child.get());
+  EXPECT_EQ(res_sample.Spec().method, TableSampleMethod::kReservoir);
+  EXPECT_EQ(res_sample.Spec().weight_alias, "w");
+  EXPECT_TRUE(res_sample.Spec().with_weight);
   EXPECT_EQ(res_sample.ScanSource(), nullptr);
   EXPECT_EQ(res_sample.AccessRowCount(), 0U);
   EXPECT_EQ(res_sample.OrderCollation(), Collation::kNone);
@@ -1330,44 +1336,6 @@ TEST(PlanExtraTest, DistinctPlanOnlyForwardsSpillPreservedChildOrdering) {
   EXPECT_TRUE(expr_sorted->IsOrderedBy({expr_key}, {true}));
   EXPECT_FALSE(distinct_over_expr.IsOrderedBy({expr_key}, {true}));
   EXPECT_TRUE(distinct_over_col.IsOrderedBy({col_a}, {true}));
-}
-
-TEST(PlanExtraTest, ApplyPlanTraversesParameterSlots) {
-  Schema schema("t", {Column("x", ValueType::kInt64)});
-  Plan leaf = std::make_shared<ValuesPlan>(schema, std::vector<Row>{});
-  Expression outer_pred = BinaryExpressionExp(
-      ColumnValueExp("x"), BinaryOperation::kEquals,
-      std::make_shared<ParameterSlot>(0, Value(int64_t{1})));
-  Expression inner_pred = BinaryExpressionExp(
-      ColumnValueExp("x"), BinaryOperation::kEquals,
-      std::make_shared<ParameterSlot>(1, Value(int64_t{2})));
-  Expression join_pred = BinaryExpressionExp(
-      ColumnValueExp("x"), BinaryOperation::kEquals,
-      std::make_shared<ParameterSlot>(2, Value(int64_t{3})));
-  Plan outer =
-      std::make_shared<SelectionPlan>(leaf, outer_pred, leaf->GetStats());
-  Plan inner =
-      std::make_shared<SelectionPlan>(leaf, inner_pred, leaf->GetStats());
-  ApplyPlan apply(outer, inner, join_pred, JoinKind::kInner);
-  ApplyPlan plain(leaf, leaf, Expression{}, JoinKind::kInner);
-  ApplyPlan with_query(outer, std::make_shared<SelectStatement>(), "sub",
-                       Expression{}, JoinKind::kInner);
-
-  std::vector<Expression> slots;
-  size_t cursor = 0;
-  const bool installed = apply.InstallParameterSlots(
-      {Value(int64_t{1}), Value(int64_t{2}), Value(int64_t{3})}, &cursor,
-      &slots);
-  std::vector<Expression> query_slots;
-  size_t query_cursor = 0;
-  const bool query_installed = with_query.InstallParameterSlots(
-      {Value(int64_t{1})}, &query_cursor, &query_slots);
-
-  EXPECT_TRUE(apply.ContainsParameterSlots());
-  EXPECT_TRUE(installed);
-  EXPECT_EQ(slots.size(), 3U);
-  EXPECT_FALSE(plain.ContainsParameterSlots());
-  EXPECT_FALSE(query_installed);
 }
 
 }  // namespace tinylamb

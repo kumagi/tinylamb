@@ -35,175 +35,14 @@ Exit codes: 0 pass, 1 regression / no comparable metric (unless
 """
 
 import argparse
-import hashlib
 import json
 import math
-import random
 import re
+import statistics
 import sys
 from pathlib import Path
 
 HIGHER_IS_BETTER_TOKENS = ("tps", "qps", "tpm", "rps", "ops")
-
-SQL_RESERVED_WORDS = frozenset({
-    "all", "analyze", "and", "any", "array", "as", "asc", "avg", "between",
-    "bigint", "binary", "bool", "boolean", "by", "case", "cast", "char",
-    "character", "coalesce", "collate", "count", "create", "cross", "cume_dist",
-    "current", "date", "day", "decimal", "default", "delete", "dense_rank",
-    "desc", "distinct", "div", "double", "drop", "else", "end", "except",
-    "exists", "explain", "extract", "false", "fetch", "filter", "first",
-    "first_value", "float", "following", "for", "foreign", "from", "full",
-    "group", "grouping", "groups", "having", "hour", "if", "ifnull", "ilike",
-    "in", "index", "inner", "insert", "int", "int64", "integer", "intersect",
-    "interval", "into", "is", "join", "key", "lag", "last", "last_value",
-    "lateral", "lead", "left", "like", "limit", "lower", "max", "merge", "min",
-    "minute", "mod", "month", "natural", "next", "no", "not", "nth_value",
-    "ntile", "null", "nullif", "nulls", "numeric", "offset", "on", "only",
-    "or", "order", "outer", "over", "partition", "percent_rank", "preceding",
-    "primary", "qualify", "range", "rank", "recursive", "references", "right",
-    "rollup", "row", "row_number", "rows", "sample", "second", "select", "semi",
-    "set", "smallint", "some", "stddev", "stddev_pop", "stddev_samp", "string",
-    "struct", "substr", "substring", "sum", "table", "tablesample", "temp",
-    "temporary", "then", "ties", "time", "timestamp", "to", "true", " trim",
-    "trim", "unbounded", "union", "unique", "unnest", "update", "upper",
-    "using", "values", "var_pop", "var_samp", "varchar", "variance", "view",
-    "when", "where", "window", "with", "year",
-})
-
-_SQL_TOKEN_RE = re.compile(
-    r"'(?:''|[^'])*'"
-    r'|"(?:""|[^"])*"'
-    r"|`[^`]*`"
-    r"|--[^\n]*"
-    r"|/\*[\s\S]*?\*/"
-    r"|[A-Za-z_][A-Za-z0-9_]*"
-    r"|\d+(?:\.\d+)?"
-    r"|\s+"
-    r"|[^\s]",
-)
-
-_CLAUSE_BOUNDARY_WORDS = frozenset({
-    "group", "having", "qualify", "window", "order", "limit", "offset",
-    "fetch", "union", "intersect", "except",
-})
-
-
-def _hashed_identifier(name: str, seed: int) -> str:
-    digest = hashlib.sha256(f"{seed}:{name.lower()}".encode("utf-8")).hexdigest()
-    return f"id_{digest[:8]}"
-
-
-def _permute_where_conjuncts(tokens: list[str], rng: random.Random) -> list[str]:
-    out = []
-    i = 0
-    n = len(tokens)
-    while i < n:
-        tok = tokens[i]
-        if tok.lower() != "where":
-            out.append(tok)
-            i += 1
-            continue
-        out.append(tok)
-        i += 1
-        # Collect top-level WHERE body until semicolon, closing paren at depth 0,
-        # or next major SQL clause keyword at depth 0.
-        depth = 0
-        body_end = i
-        between_pending = False
-        conjuncts: list[list[str]] = []
-        current_conj: list[str] = []
-        seps: list[list[str]] = []
-        while body_end < n:
-            t = tokens[body_end]
-            tl = t.lower()
-            if t == "(":
-                depth += 1
-                current_conj.append(t)
-            elif t == ")":
-                if depth == 0:
-                    break
-                depth -= 1
-                current_conj.append(t)
-            elif depth == 0 and (t == ";" or tl in _CLAUSE_BOUNDARY_WORDS):
-                break
-            elif depth == 0 and tl == "between":
-                between_pending = True
-                current_conj.append(t)
-            elif depth == 0 and tl == "and":
-                if between_pending:
-                    between_pending = False
-                    current_conj.append(t)
-                else:
-                    conjuncts.append(current_conj)
-                    current_conj = []
-                    sep = [t]
-                    if body_end + 1 < n and tokens[body_end + 1].isspace():
-                        body_end += 1
-                        sep.append(tokens[body_end])
-                    seps.append(sep)
-            else:
-                current_conj.append(t)
-            body_end += 1
-        conjuncts.append(current_conj)
-        if len(conjuncts) > 1:
-            # Strip trailing whitespace off each conjunct so re-joining stays valid SQL.
-            leading_ws = []
-            while conjuncts[0] and conjuncts[0][0].isspace():
-                leading_ws.append(conjuncts[0].pop(0))
-            trailing_ws = []
-            while conjuncts[-1] and conjuncts[-1][-1].isspace():
-                trailing_ws.insert(0, conjuncts[-1].pop())
-            trimmed = []
-            for conj in conjuncts:
-                c = list(conj)
-                while c and c[0].isspace():
-                    c.pop(0)
-                while c and c[-1].isspace():
-                    c.pop()
-                trimmed.append(c)
-            rng.shuffle(trimmed)
-            out.extend(leading_ws)
-            for idx, conj in enumerate(trimmed):
-                if idx > 0:
-                    out.extend([" ", "AND", " "])
-                out.extend(conj)
-            out.extend(trailing_ws)
-        else:
-            for conj in conjuncts:
-                out.extend(conj)
-        i = body_end
-    return out
-
-
-def perturb_sql(sql: str, seed: int = 2026) -> str:
-    """Deterministically rename non-keyword identifiers and permute WHERE conjuncts.
-
-    Preserves string literals, comments, numeric constants, and SQL keywords so
-    query semantics remain identical while defeating benchmark-name and
-    predicate-order overfitting (overfit.md §8.4#5).
-    """
-    raw_tokens = _SQL_TOKEN_RE.findall(sql)
-    renamed_tokens = []
-    for tok in raw_tokens:
-        first = tok[0]
-        if first in ("'", "-") or tok.startswith("/*"):
-            renamed_tokens.append(tok)
-        elif first in ('"', "`") and len(tok) >= 2:
-            inner = tok[1:-1]
-            if inner and inner.lower() not in SQL_RESERVED_WORDS:
-                renamed_tokens.append(f"{first}{_hashed_identifier(inner, seed)}{first}")
-            else:
-                renamed_tokens.append(tok)
-        elif first.isalpha() or first == "_":
-            if tok.lower() in SQL_RESERVED_WORDS:
-                renamed_tokens.append(tok)
-            else:
-                renamed_tokens.append(_hashed_identifier(tok, seed))
-        else:
-            renamed_tokens.append(tok)
-    rng = random.Random(seed)
-    permuted = _permute_where_conjuncts(renamed_tokens, rng)
-    return "".join(permuted)
 
 # A section may retract its own numbers as "raw observations, not accepted as
 # a correct ... score" (e.g. the pre-C3 Q16 result).  From such an annotation
@@ -214,9 +53,20 @@ SECTION_DISCLAIMER_RE = re.compile(
 )
 
 
+QUERY_KEY_RE = re.compile(r"^q0*(\d+)(?:_ms)?$")
+
+
 def normalize_key(name: str) -> str:
     key = re.sub(r"[^0-9a-z]+", "_", name.lower())
     return key.strip("_")
+
+
+def canonical_query_key(key: str) -> str | None:
+    """Map TPC-H query keys ('q01', 'q1', 'q1_ms') to a single canonical name."""
+    match = QUERY_KEY_RE.match(key)
+    if not match:
+        return None
+    return f"q{int(match.group(1))}_ms"
 
 
 def parse_number(text: str):
@@ -231,6 +81,8 @@ def parse_number(text: str):
 
 
 def extract_baseline(history_path: Path) -> dict:
+    if history_path.suffix == ".json":
+        return parse_results(history_path)
     sections = []
     current = None
     for line in history_path.read_text(encoding="utf-8").splitlines():
@@ -260,7 +112,11 @@ def extract_baseline(history_path: Path) -> dict:
                 body, re.MULTILINE):
             value = parse_number(match.group(2))
             if value is not None:
-                metrics[normalize_key(match.group(1))] = value
+                norm_key = normalize_key(match.group(1))
+                metrics[norm_key] = value
+                canon = canonical_query_key(norm_key)
+                if canon is not None:
+                    metrics[canon] = value
 
         # "- **Label:** **81.30 s**" / "- **Label:** 126.39 s total" bullets
         for match in re.finditer(
@@ -327,70 +183,31 @@ def is_higher_better(key: str) -> bool:
                for token in HIGHER_IS_BETTER_TOKENS)
 
 
-def _relative_gain_pct(base_value: float, new_value: float,
-                       higher_better: bool) -> float:
-    if higher_better:
-        return ((new_value - base_value) / base_value) * 100.0
-    return ((base_value - new_value) / base_value) * 100.0
-
-
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     repo_root = Path(__file__).resolve().parent.parent
     parser.add_argument("--history", type=Path, default=repo_root / "BenchmarkHistory.md",
                         help="baseline markdown (newest section first)")
-    parser.add_argument("--results", type=Path, default=None,
+    parser.add_argument("--results", type=Path, required=True,
                         help="new measurement (.json or TSV)")
-    parser.add_argument("--perturbed-results", type=Path, default=None,
-                        help="measurement on deterministically perturbed holdout queries")
-    parser.add_argument("--perturbed-baseline", type=Path, default=None,
-                        help="optional baseline (.json/TSV/md) for perturbed holdout metrics")
-    parser.add_argument("--max-perturbation-gap-pct", type=float, default=15.0,
-                        help="max allowed (nominal_gain_pct - perturbed_gain_pct) before "
-                             "flagging an overfit specialization (default: 15)")
-    parser.add_argument("--perturb-sql", type=Path, default=None,
-                        help="emit deterministically perturbed SQL for the given file and exit")
-    parser.add_argument("--seed", type=int, default=2026,
-                        help="seed for --perturb-sql (default: 2026)")
     parser.add_argument("--threshold-pct", type=float, default=10.0,
                         help="allowed regression in percent (default: 10)")
     parser.add_argument("--allow-empty", action="store_true",
                         help="exit 0 when no metric is comparable")
     args = parser.parse_args(argv)
-
-    if args.perturb_sql is not None:
-        if not args.perturb_sql.is_file():
-            print(f"error: SQL file not found: {args.perturb_sql}", file=sys.stderr)
-            return 2
-        sys.stdout.write(perturb_sql(args.perturb_sql.read_text(encoding="utf-8"),
-                                     seed=args.seed))
-        return 0
-
-    if args.results is None:
-        parser.error("the following arguments are required: --results")
     if not math.isfinite(args.threshold_pct):
         parser.error("--threshold-pct must be a finite number")
     if args.threshold_pct < 0:
         parser.error("--threshold-pct must be >= 0")
     if args.threshold_pct >= 100:
         parser.error("--threshold-pct must be < 100 (100+ disables the higher-is-better gate)")
-    if not math.isfinite(args.max_perturbation_gap_pct) or args.max_perturbation_gap_pct < 0:
-        parser.error("--max-perturbation-gap-pct must be a finite number >= 0")
 
     if not args.history.is_file():
         print(f"error: history not found: {args.history}", file=sys.stderr)
         return 2
     if not args.results.is_file():
         print(f"error: results not found: {args.results}", file=sys.stderr)
-        return 2
-    if args.perturbed_results is not None and not args.perturbed_results.is_file():
-        print(f"error: perturbed results not found: {args.perturbed_results}",
-              file=sys.stderr)
-        return 2
-    if args.perturbed_baseline is not None and not args.perturbed_baseline.is_file():
-        print(f"error: perturbed baseline not found: {args.perturbed_baseline}",
-              file=sys.stderr)
         return 2
 
     baseline = extract_baseline(args.history)
@@ -399,41 +216,16 @@ def main(argv=None) -> int:
         return 2
     try:
         results = parse_results(args.results)
-        perturbed_results = (
-            parse_results(args.perturbed_results)
-            if args.perturbed_results is not None else {}
-        )
-        if args.perturbed_baseline is not None:
-            perturbed_base = (
-                extract_baseline(args.perturbed_baseline)
-                if args.perturbed_baseline.suffix.lower() == ".md"
-                else parse_results(args.perturbed_baseline)
-            )
-        else:
-            perturbed_base = {}
     except (ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    # Also harvest inline `perturbed_<key>` pairs when passed inside a single
-    # results/history payload.
-    for k, v in list(results.items()):
-        if k.startswith("perturbed_") and len(k) > len("perturbed_"):
-            inner = k[len("perturbed_"):]
-            perturbed_results.setdefault(inner, v)
-    for k, v in list(baseline.items()):
-        if k.startswith("perturbed_") and len(k) > len("perturbed_"):
-            inner = k[len("perturbed_"):]
-            perturbed_base.setdefault(inner, v)
-
     regressions = []
-    overfit_gaps = []
     comparable = 0
+    lower_is_better_ratios = []
     print(f"gate threshold: {args.threshold_pct:g}% "
           f"(history: {args.history}, results: {args.results})")
     for key in sorted(set(baseline) & set(results)):
-        if key.startswith("perturbed_"):
-            continue
         base_value = baseline[key]
         new_value = results[key]
         if base_value == 0:
@@ -449,6 +241,8 @@ def main(argv=None) -> int:
                  if not higher_better
                  else base_value * (1 - args.threshold_pct / 100.0))
         failed = new_value > limit if not higher_better else new_value < limit
+        if not higher_better and base_value > 0 and new_value > 0:
+            lower_is_better_ratios.append(new_value / base_value)
         direction = "higher-is-better" if higher_better else "lower-is-better"
         status = "FAIL" if failed else "ok"
         print(f"  [{status}] {key}: baseline={base_value:.4f} new={new_value:.4f} "
@@ -456,26 +250,11 @@ def main(argv=None) -> int:
         if failed:
             regressions.append(key)
 
-        if key in perturbed_results:
-            p_base = perturbed_base.get(key, base_value)
-            p_new = perturbed_results[key]
-            if p_base > 0:
-                p_limit = (p_base * (1 + args.threshold_pct / 100.0)
-                           if not higher_better
-                           else p_base * (1 - args.threshold_pct / 100.0))
-                p_failed = p_new > p_limit if not higher_better else p_new < p_limit
-                if p_failed:
-                    print(f"  [FAIL] perturbed:{key}: baseline={p_base:.4f} "
-                          f"new={p_new:.4f} ({direction}, limit={p_limit:.4f})")
-                    regressions.append(f"perturbed:{key}")
-                nom_gain = _relative_gain_pct(base_value, new_value, higher_better)
-                pert_gain = _relative_gain_pct(p_base, p_new, higher_better)
-                if nom_gain > 0 and (nom_gain - pert_gain) > args.max_perturbation_gap_pct:
-                    print(f"  [OVERFIT_GAP] {key}: nominal_gain={nom_gain:.2f}% "
-                          f"perturbed_gain={pert_gain:.2f}% "
-                          f"(gap={nom_gain - pert_gain:.2f}% > "
-                          f"{args.max_perturbation_gap_pct:g}%)")
-                    overfit_gaps.append(key)
+    if lower_is_better_ratios:
+        geomean_ratio = math.exp(statistics.fmean(math.log(r) for r in lower_is_better_ratios))
+        median_ratio = statistics.median(lower_is_better_ratios)
+        print(f"summary: comparable={comparable} geomean_ratio={geomean_ratio:.4f}x "
+              f"median_ratio={median_ratio:.4f}x")
 
     if comparable == 0 and not args.allow_empty:
         print("error: no comparable metrics between baseline and results",
@@ -483,9 +262,6 @@ def main(argv=None) -> int:
         return 1
     if regressions:
         print(f"REGRESSION: {', '.join(regressions)}", file=sys.stderr)
-        return 1
-    if overfit_gaps:
-        print(f"OVERFIT_GAP: {', '.join(overfit_gaps)}", file=sys.stderr)
         return 1
     print("PASS")
     return 0

@@ -4,180 +4,227 @@
 #include <algorithm>
 #include <cstddef>
 #include <exception>
+#include <limits>
 #include <memory>
+#include <optional>
+#include <span>
 #include <utility>
 
+#include "common/container_util.hpp"
 #include "common/parallel_work.hpp"
 #include "common/query_parallelism.hpp"
+#include "common/string_util.hpp"
+#include "executor/detail/query_memory.hpp"
+#include "executor/detail/spill_file.hpp"
 #include "executor/detail/subquery_runtime.hpp"
-#include "executor/query_memory.hpp"
-#include "executor/spill_file.hpp"
-#include "type/row.hpp"
 
 namespace tinylamb::relational_detail {
 namespace {
-// Large intermediates are built by workers, but their destruction used to
-// return every row allocation from the coordinator. Reclaim disjoint ranges
-// while the query admission scope is alive. Outside a query (including static
-// teardown), and during exception unwinding, retain ordinary serial cleanup.
+
+using SpillPtr = std::shared_ptr<SpillFile>;
+
+QueryMemoryBudget& Budget() noexcept { return QueryMemoryBudget::Global(); }
+void LatchErr(Status& dst, const Status& st) { dst = dst.ok() ? st : dst; }
+void DropPending(size_t& c, size_t& p) noexcept {
+  c -= std::min(c, std::exchange(p, 0));
+}
+
+template <typename Fn>
+Status RunRanges(size_t workers, size_t n, Fn&& fn) {
+  if (workers <= 1) {
+    fn(0, n);
+    return Status::kSuccess;
+  }
+  return RunParallelTasks(
+      workers, [&](size_t w) { fn(n * w / workers, n * (w + 1) / workers); });
+}
+
 void ClearRelationRows(std::vector<Row>& rows) noexcept {
   if (rows.size() >= 16384 && query_parallelism_budget.outstanding != nullptr &&
       query_parallelism_budget.cpu_slots > 1 &&
       std::uncaught_exceptions() == 0) {
     try {
-      const size_t workers = ParallelWorkerCount(rows.size() / 4096);
-      if (workers > 1) {
-        if (RunParallelTasks(workers, [&](size_t w) {
-              const size_t begin = rows.size() * w / workers;
-              const size_t end = rows.size() * (w + 1) / workers;
-              // Canonical counted loop.
-              // NOLINTNEXTLINE(bugprone-inc-dec-in-conditions)
-              for (size_t r = begin; r < end; ++r) {
-                // swap is noexcept and leaves an empty, valid row. The ordinary
-                // clear below also handles any work not started on a failure.
-                std::vector<Value>().swap(rows[r].values_);
-              }
-            }) != Status::kSuccess) {
-          // The serial clear below completes any ranges left by a scheduler
-          // failure.
-        }
+      const size_t nw = ParallelWorkerCount(rows.size() / 4096);
+      if (nw > 1) {
+        // Serial clear below finishes any unstarted range on failure.
+        const Status st = RunRanges(nw, rows.size(), [&](size_t lo, size_t hi) {
+          for (size_t r = lo; r < hi; ++r) {
+            std::vector<Value>().swap(rows[r].values_);
+          }
+        });
+        (void)st;
       }
     } catch (...) {  // NOLINT(bugprone-empty-catch)
-      // Destruction must remain noexcept even if scheduling cannot allocate.
     }
   }
   rows.clear();
 }
+
+void ClearResident(Relation& r) noexcept {
+  ClearRelationRows(r.rows);
+  r.shared_rows.reset();
+  r.ReleaseCharge();
+}
+
+void AttachSpill(Relation& r, SpillPtr f, size_t* count) {
+  if (!f || f->Count() == 0) {
+    return;
+  }
+  if (count != nullptr) {
+    *count += f->Count();
+  }
+  if (!r.spill && r.extra_spills.empty()) {
+    r.spill = std::move(f);
+  } else {
+    r.extra_spills.push_back(std::move(f));
+  }
+}
+
+template <typename WriteFn>
+StatusOr<SpillPtr> WriteSpill(WriteFn&& write) {
+  auto f = std::make_shared<SpillFile>();
+  RETURN_IF_FAIL(write(*f));
+  RETURN_IF_FAIL(f->FinishWriting());
+  return f;
+}
+
+void CopyRowsInto(Relation& dst, std::span<const Row> src, bool uniform) {
+  dst.rows.reserve(src.size());
+  for (const Row& row : src) {
+    dst.AddRow(row);
+  }
+  dst.uniform_cell_types |= uniform && !dst.HasSpill();
+}
+
 }  // namespace
 
 std::shared_ptr<QueryMemoryCharge> TryReserveQueryMemory(size_t bytes) {
-  // T3724: reserve atomically.  The previous CanReserve() pre-check plus a
-  // QueryMemoryCharge constructor that forced the charge (ReserveForced)
-  // let concurrent callers all pass the check and then each overshoot the
-  // soft query budget.  QueryMemoryBudget::TryReserve CAS-updates the used
-  // counter (and the process pool) and fails exactly the losers.
-  if (!QueryMemoryBudget::Global().TryReserve(bytes)) {
+  if (!Budget().TryReserve(bytes)) {
     return nullptr;
   }
   try {
     return std::make_shared<QueryMemoryCharge>(
         QueryMemoryCharge::kAlreadyReserved{}, bytes);
   } catch (...) {
-    QueryMemoryBudget::Global().Release(bytes);
+    Budget().Release(bytes);
     throw;
   }
 }
 
+std::optional<size_t> LocalColumnOffset(const Schema& schema,
+                                        const ColumnName& name) {
+  auto scan = [&](auto pred) -> std::optional<size_t> {
+    std::optional<size_t> match;
+    for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+      if (!pred(schema.GetColumn(i).Name())) {
+        continue;
+      }
+      if (match) {
+        return std::nullopt;
+      }
+      match = i;
+    }
+    return match;
+  };
+  if (auto hit = scan([&](const ColumnName& c) {
+        return IdentifierEquals(c.name, name.name) &&
+               (name.schema.empty() || IdentifierEquals(c.schema, name.schema));
+      })) {
+    return hit;
+  }
+  if (name.schema.empty()) {
+    return scan([&](const ColumnName& c) {
+      return IdentifierEquals(c.schema, name.name);
+    });
+  }
+  return std::nullopt;
+}
+
 SharedRowBuffer::~SharedRowBuffer() noexcept {
   ClearRelationRows(rows);
-  if (reserved_bytes != 0) {
-    QueryMemoryBudget::Global().Release(reserved_bytes);
-    reserved_bytes = 0;
+  if (const size_t b = std::exchange(reserved_bytes, 0); b != 0) {
+    Budget().Release(b);
   }
 }
 
-Relation::Relation(Relation&& other) noexcept
-    : schema(std::move(other.schema)),
-      rows(std::move(other.rows)),
-      shared_rows(std::move(other.shared_rows)),
-      columnar(std::move(other.columnar)),
-      spill(std::move(other.spill)),
-      extra_spills(std::move(other.extra_spills)),
-      spill_tail_(std::move(other.spill_tail_)),
-      using_columns(std::move(other.using_columns)),
-      charged_bytes_(other.charged_bytes_),
-      hash_joins(other.hash_joins),
-      hybrid_hash_joins(other.hybrid_hash_joins),
-      in_memory_hash_joins(other.in_memory_hash_joins),
-      nested_loop_joins(other.nested_loop_joins),
-      join_comparisons(other.join_comparisons),
-      peak_intermediate_rows(other.peak_intermediate_rows),
-      spilled_rows_(other.spilled_rows_),
-      uniform_cell_types(other.uniform_cell_types),
-      runtime_(other.runtime_),
-      spill_error_(std::move(other.spill_error_)),
-      pending_charge_(other.pending_charge_) {
-  other.charged_bytes_ = 0;
-  other.pending_charge_ = 0;
-  other.hash_joins = 0;
-  other.hybrid_hash_joins = 0;
-  other.in_memory_hash_joins = 0;
-  other.nested_loop_joins = 0;
-  other.join_comparisons = 0;
-  other.peak_intermediate_rows = 0;
-  other.spilled_rows_ = 0;
-  other.uniform_cell_types = false;
+void Relation::MoveScalarStateFrom(Relation& o) noexcept {
+  charged_bytes_ = std::exchange(o.charged_bytes_, 0);
+  pending_charge_ = std::exchange(o.pending_charge_, 0);
+  local_spills_ = std::exchange(o.local_spills_, 0);
+  hash_joins = std::exchange(o.hash_joins, 0);
+  hybrid_hash_joins = std::exchange(o.hybrid_hash_joins, 0);
+  in_memory_hash_joins = std::exchange(o.in_memory_hash_joins, 0);
+  nested_loop_joins = std::exchange(o.nested_loop_joins, 0);
+  join_comparisons = std::exchange(o.join_comparisons, 0);
+  peak_intermediate_rows = std::exchange(o.peak_intermediate_rows, 0);
+  spilled_rows_ = std::exchange(o.spilled_rows_, 0);
+  uniform_cell_types = std::exchange(o.uniform_cell_types, false);
+  spill_error_ = std::move(o.spill_error_);
+  runtime_ = o.runtime_;
 }
 
-Relation& Relation::operator=(Relation&& other) noexcept {
-  if (this != &other) {
-    ClearRelationRows(rows);
-    shared_rows.reset();
-    columnar.reset();
-    ReleaseCharge();
-    schema = std::move(other.schema);
-    rows = std::move(other.rows);
-    shared_rows = std::move(other.shared_rows);
-    columnar = std::move(other.columnar);
-    spill = std::move(other.spill);
-    extra_spills = std::move(other.extra_spills);
-    spill_tail_ = std::move(other.spill_tail_);
-    using_columns = std::move(other.using_columns);
-    charged_bytes_ = other.charged_bytes_;
-    pending_charge_ = other.pending_charge_;
-    other.charged_bytes_ = 0;
-    other.pending_charge_ = 0;
-    hash_joins = other.hash_joins;
-    hybrid_hash_joins = other.hybrid_hash_joins;
-    in_memory_hash_joins = other.in_memory_hash_joins;
-    nested_loop_joins = other.nested_loop_joins;
-    join_comparisons = other.join_comparisons;
-    peak_intermediate_rows = other.peak_intermediate_rows;
-    spilled_rows_ = other.spilled_rows_;
-    uniform_cell_types = other.uniform_cell_types;
-    spill_error_ = std::move(other.spill_error_);
-    runtime_ = other.runtime_;
-    other.hash_joins = 0;
-    other.hybrid_hash_joins = 0;
-    other.in_memory_hash_joins = 0;
-    other.nested_loop_joins = 0;
-    other.join_comparisons = 0;
-    other.peak_intermediate_rows = 0;
-    other.spilled_rows_ = 0;
-    other.uniform_cell_types = false;
+void Relation::LatchSpillError(const Status& st) { LatchErr(spill_error_, st); }
+
+Status Relation::MaterializeIfBacked() {
+  if (!HasSharedRowsOnly()) {
+    return Status::kSuccess;
+  }
+  const Status ms = EnsureRowsMaterializedChecked();
+  shared_rows.reset();
+  return ms;
+}
+
+void Relation::ClearRowBuffer() noexcept {
+  ClearRelationRows(rows);
+  std::vector<Row>().swap(rows);
+}
+
+Relation::Relation(Relation&& o) noexcept
+    : schema(std::move(o.schema)),
+      rows(std::move(o.rows)),
+      shared_rows(std::move(o.shared_rows)),
+      spill(std::move(o.spill)),
+      extra_spills(std::move(o.extra_spills)),
+      spill_tail_(std::move(o.spill_tail_)),
+      using_columns(std::move(o.using_columns)) {
+  MoveScalarStateFrom(o);
+}
+
+Relation& Relation::operator=(Relation&& o) noexcept {
+  if (this != &o) {
+    ClearResident(*this);
+    schema = std::move(o.schema);
+    rows = std::move(o.rows);
+    shared_rows = std::move(o.shared_rows);
+    spill = std::move(o.spill);
+    extra_spills = std::move(o.extra_spills);
+    spill_tail_ = std::move(o.spill_tail_);
+    using_columns = std::move(o.using_columns);
+    MoveScalarStateFrom(o);
   }
   return *this;
 }
 
-Relation::~Relation() {
-  ClearRelationRows(rows);
-  shared_rows.reset();
-  columnar.reset();
-  ReleaseCharge();
-}
+Relation::~Relation() { ClearResident(*this); }
 
 void Relation::FreezeSharedRows() {
-  if (HasSpill() || HasColumnarOnly() || rows.empty() ||
-      shared_rows != nullptr) {
+  if (HasSpill() || rows.empty() || shared_rows != nullptr) {
     return;
   }
-  columnar.reset();
-  FlushPendingCharge();
-  const size_t bytes = charged_bytes_;
-  std::vector<Row> moved_rows = std::move(rows);
+  if (!FlushPendingCharge()) {
+    DropPending(charged_bytes_, pending_charge_);
+  }
+  auto created =
+      std::make_shared<SharedRowBuffer>(std::vector<Row>{}, charged_bytes_);
+  created->rows = std::move(rows);
   rows.clear();
-  charged_bytes_ = 0;
-  pending_charge_ = 0;
-  shared_rows =
-      std::make_shared<const SharedRowBuffer>(std::move(moved_rows), bytes);
+  charged_bytes_ = pending_charge_ = 0;
+  shared_rows = std::move(created);
 }
 
-void Relation::SetSharedRows(std::shared_ptr<const SharedRowBuffer> buf,
+void Relation::SetSharedRows(std::shared_ptr<SharedRowBuffer> buf,
                              bool uniform_types) {
-  ClearRelationRows(rows);
-  shared_rows.reset();
-  columnar.reset();
-  ReleaseCharge();
+  ClearResident(*this);
   shared_rows = std::move(buf);
   uniform_cell_types = uniform_types;
   if (shared_rows != nullptr) {
@@ -186,291 +233,95 @@ void Relation::SetSharedRows(std::shared_ptr<const SharedRowBuffer> buf,
   }
 }
 
-void Relation::SetColumnarTable(std::shared_ptr<const ColumnarTable> table,
-                                bool uniform_types) {
-  ClearRelationRows(rows);
-  shared_rows.reset();
-  columnar.reset();
-  ReleaseCharge();
-  columnar = std::move(table);
-  uniform_cell_types = uniform_types;
-  if (columnar != nullptr) {
-    peak_intermediate_rows =
-        std::max(peak_intermediate_rows, columnar->total_rows);
-    if (columnar->memory_charge == nullptr) {
-      const size_t bytes = columnar->EstimatedBytes();
-      charged_bytes_ = bytes;
-      pending_charge_ = bytes;
-      if (pending_charge_ >= ChargeFlushGranularity()) {
-        FlushPendingCharge();
-      }
-    }
-  }
-}
-
 Status Relation::EnsureRowsMaterializedChecked() {
   if (HasSharedRowsOnly()) {
     auto buf = std::move(shared_rows);
-    const bool was_uniform = uniform_cell_types;
-    rows.reserve(buf->rows.size());
-    for (const Row& row : buf->rows) {
-      AddRow(row);
-    }
-    if (was_uniform && !HasSpill()) {
-      uniform_cell_types = true;
+    if (buf.use_count() == 1) {
+      rows = std::move(buf->rows);
+      charged_bytes_ += std::exchange(buf->reserved_bytes, 0);
+      peak_intermediate_rows = std::max(peak_intermediate_rows, rows.size());
+    } else {
+      CopyRowsInto(*this, buf->rows, uniform_cell_types);
     }
     return spill_error_;
   }
   if (shared_rows != nullptr && shared_rows->rows.empty()) {
     shared_rows.reset();
   }
-  if (!HasColumnarOnly()) {
-    return spill_error_;
-  }
-  // Sample expanded row bytes before allocating a full std::vector<Row>. A
-  // compact gathered ColumnarTable can expand into hundreds of MiB of wide
-  // strings; if the expanded rows would exceed the resident cap (or the 64 MiB
-  // wide-row floor when avg_row > 512), stream directly into a SpillFile in
-  // O(1) RAM instead of materializing all rows first and spilling afterward.
-  size_t sampled_rows = 0;
-  size_t sampled_bytes = 0;
-  Row scratch;
-  for (const ColumnarChunk& ch : columnar->chunks) {
-    if (ch.rows == 0) {
-      continue;
-    }
-    const size_t step = std::max<size_t>(1, ch.rows / 4);
-    for (size_t r = 0; r < ch.rows && sampled_rows < 8; r += step) {
-      ch.MaterializeRowInto(r, &scratch);
-      sampled_bytes += EstimateRowBytes(scratch) + sizeof(RowPosition);
-      ++sampled_rows;
-    }
-    if (sampled_rows >= 8) {
-      break;
-    }
-  }
-  const size_t avg_row = sampled_rows > 0 ? (sampled_bytes / sampled_rows) : 0;
-  const size_t budget_cap = (avg_row > 512 && !HasAmpleMemoryBudget())
-                                ? kMaxResidentRelationBytes
-                                : MaxResidentRelationBytes();
-  const size_t effective_cap =
-      std::min(budget_cap, QueryMemoryBudget::Global().Remaining());
-  if (avg_row > 0 && columnar->total_rows > effective_cap / avg_row) {
-    NoteRelationSpill(runtime_);
-    auto direct_spill = std::make_shared<SpillFile>();
-    size_t written = 0;
-    for (const ColumnarChunk& ch : columnar->chunks) {
-      for (size_t r = 0; r < ch.rows; ++r) {
-        ch.MaterializeRowInto(r, &scratch);
-        const Status append_st = direct_spill->Append(scratch);
-        if (append_st != Status::kSuccess) {
-          if (spill_error_ == Status::kSuccess) {
-            spill_error_ = append_st;
-          }
-          // NOLINTNEXTLINE(performance-no-automatic-move) move not beneficial
-          return append_st;
-        }
-        ++written;
-      }
-    }
-    const Status finish_st = direct_spill->FinishWriting();
-    if (finish_st != Status::kSuccess) {
-      if (spill_error_ == Status::kSuccess) {
-        spill_error_ = finish_st;
-      }
-      // NOLINTNEXTLINE(performance-no-automatic-move) move not beneficial
-      return finish_st;
-    }
-    uniform_cell_types = false;
-    peak_intermediate_rows = std::max(peak_intermediate_rows, written);
-    columnar.reset();
-    ReleaseCharge();
-    spill = std::move(direct_spill);
-    spilled_rows_ += written;
-    spill_tail_ = std::make_shared<SpillFile>();
-    return Status::kSuccess;
-  }
-  bool uniform_ok = false;
-  const Status st =
-      MaterializeColumnarTableToRows(*columnar, schema, &rows, &uniform_ok);
-  if (st != Status::kSuccess) {
-    if (spill_error_ == Status::kSuccess) {
-      spill_error_ = st;
-    }
-    uniform_cell_types = false;
-    ClearRelationRows(rows);
-    // NOLINTNEXTLINE(performance-no-automatic-move) move not beneficial for
-    // this type
-    return st;  // NOLINT(performance-no-automatic-move)
-  }
-  uniform_cell_types = uniform_ok;
-  peak_intermediate_rows = std::max(peak_intermediate_rows, rows.size());
-  columnar.reset();
-  // Re-account resident bytes for the materialized Row vector: the prior
-  // columnar charge only counted compressed/gather-index storage, not the
-  // expanded rows now resident in `rows`.
-  size_t materialized_bytes = 0;
-  for (const Row& row : rows) {
-    materialized_bytes += EstimateRowBytes(row) + sizeof(RowPosition);
-  }
-  ReleaseCharge();
-  charged_bytes_ = materialized_bytes;
-  pending_charge_ = materialized_bytes;
-  if (pending_charge_ >= ChargeFlushGranularity()) {
-    FlushPendingCharge();
-  }
-  if (!HasSpill() && charged_bytes_ > MaxResidentRelationBytes()) {
-    EnsureSpill();
-    if (spill_error_ != Status::kSuccess) {
-      return spill_error_;
-    }
-  }
-  return Status::kSuccess;
+  return spill_error_;
 }
 
 Status Relation::EnsureRowsMaterialized() {
   return EnsureRowsMaterializedChecked();
 }
-
 size_t Relation::ChargeFlushGranularity() {
-  // Scale the batching window to the budget so tiny test budgets keep
-  // near-exact accounting (overshoot <= 1/64 of the limit, min 4 KiB) while
-  // production-size budgets amortize the shared atomic over megabytes.
-  const size_t limit = QueryMemoryBudget::Global().Limit();
-  if (QueryMemoryBudget::Global().Unlimited()) {
-    return size_t{4} << 20;
-  }
-  return std::clamp(limit / 64, size_t{4096}, size_t{262144});
+  return Budget().Unlimited()
+             ? (size_t{4} << 20)
+             : std::clamp(Budget().Limit() / 64, size_t{4096}, size_t{262144});
 }
-
 bool Relation::HasAmpleMemoryBudget() {
-  return QueryMemoryBudget::Global().Remaining() >= (size_t{512} << 20);
+  return Budget().Remaining() >= (size_t{512} << 20);
 }
-
 size_t Relation::MaxResidentRelationBytes() noexcept {
-  const size_t rem = QueryMemoryBudget::Global().Remaining();
-  if (rem == std::numeric_limits<size_t>::max()) {
-    return size_t{2} << 30;
-  }
-  if (rem <= (size_t{256} << 20)) {
-    return kMaxResidentRelationBytes;
-  }
-  return std::clamp<size_t>(rem / 2, kMaxResidentRelationBytes,
-                            size_t{4} << 30);
+  const size_t rem = Budget().Remaining();
+  return rem == std::numeric_limits<size_t>::max()
+             ? (size_t{2} << 30)
+             : (rem <= (size_t{256} << 20)
+                    ? kMaxResidentRelationBytes
+                    : std::clamp<size_t>(rem / 2, kMaxResidentRelationBytes,
+                                         size_t{4} << 30));
 }
-
-void Relation::FlushPendingCharge() {
-  if (pending_charge_ != 0) {
-    QueryMemoryBudget::Global().ReserveForced(pending_charge_);
-    pending_charge_ = 0;
+bool Relation::FlushPendingCharge() {
+  if (pending_charge_ != 0 && !Budget().TryReserve(pending_charge_)) {
+    return false;
   }
-}
-
-void Relation::ReleaseCharge() {
-  // Charges never applied to the global counter simply evaporate. Clamp the
-  // subtraction: if the pending portion ever exceeds the recorded charge, an
-  // unguarded size_t subtraction would wrap and release a huge value into the
-  // query pool instead of just dropping the pending bookkeeping.
-  if (pending_charge_ != 0) {
-    charged_bytes_ -= std::min(charged_bytes_, pending_charge_);
-    pending_charge_ = 0;
-  }
-  if (charged_bytes_ != 0) {
-    QueryMemoryBudget::Global().Release(charged_bytes_);
-    charged_bytes_ = 0;
-  }
-}
-
-void Relation::ReleaseBytes(size_t bytes) {
-  if (bytes == 0 || charged_bytes_ == 0) {
-    return;
-  }
-  const size_t drop = std::min(bytes, charged_bytes_);
-  charged_bytes_ -= drop;
-  if (pending_charge_ >= drop) {
-    pending_charge_ -= drop;
-    return;
-  }
-  const size_t global_release = drop - pending_charge_;
   pending_charge_ = 0;
-  if (global_release != 0) {
-    QueryMemoryBudget::Global().Release(global_release);
+  return true;
+}
+void Relation::ReleaseCharge() {
+  DropPending(charged_bytes_, pending_charge_);
+  if (const size_t b = std::exchange(charged_bytes_, 0); b != 0) {
+    Budget().Release(b);
   }
 }
 
 void Relation::EnsureSpill() {
-  if (columnar != nullptr || shared_rows != nullptr) {
-    if (EnsureRowsMaterializedChecked() != Status::kSuccess) {
-      return;
-    }
-    columnar.reset();
-    shared_rows.reset();
-  }
-  if (HasSpill() && !rows.empty()) {
-    if (SealSpillTail() != Status::kSuccess) {
-      return;
-    }
-    auto generation = std::make_shared<SpillFile>();
-    Status st = Status::kSuccess;
-    for (const Row& row : rows) {
-      st = generation->Append(row);
-      if (st != Status::kSuccess) {
-        break;
-      }
-    }
-    if (st == Status::kSuccess) {
-      st = generation->FinishWriting();
-    }
-    if (st != Status::kSuccess) {
-      if (spill_error_ == Status::kSuccess) {
-        spill_error_ = st;
-      }
-      return;
-    }
-    // These rows follow the earlier files and the tail just sealed above.
-    // relation_spills counts relations that spill, not spill-file generations.
-    extra_spills.push_back(std::move(generation));
-    spilled_rows_ += rows.size();
-    ClearRelationRows(rows);
-    decltype(rows){}.swap(rows);
-    ReleaseCharge();
-  }
-  if (spill && spill_tail_) {
+  if (!spill_error_.ok() || !MaterializeIfBacked().ok()) {
     return;
+  }
+  auto flush_rows = [&](SpillPtr* out) {
+    auto f = WriteSpill([&](SpillFile& sf) -> Status {
+      for (const Row& row : rows) {
+        RETURN_IF_FAIL(sf.Append(row));
+      }
+      return Status::kSuccess;
+    });
+    if (!f.HasValue()) {
+      LatchSpillError(f.GetStatus());
+      return false;
+    }
+    *out = f.MoveValue();
+    spilled_rows_ += rows.size();
+    ClearRowBuffer();
+    ReleaseCharge();
+    return true;
+  };
+  if (HasSpill() && !rows.empty()) {
+    SpillPtr gen;
+    if (!SealSpillTail().ok() || !flush_rows(&gen)) {
+      return;
+    }
+    extra_spills.push_back(std::move(gen));
   }
   if (spill || !extra_spills.empty()) {
-    if (!spill_tail_) {
-      spill_tail_ = std::make_shared<SpillFile>();
-    }
+    spill_tail_ = spill_tail_ ? spill_tail_ : std::make_shared<SpillFile>();
     return;
   }
+  ++local_spills_;
   NoteRelationSpill(runtime_);
-  spill = std::make_shared<SpillFile>();
-  for (const Row& row : rows) {
-    // Spill failure (e.g. disk quota exceeded) keeps the rows in memory
-    // rather than crashing; record the sticky error and fall back cleanly.
-    const Status st = spill->Append(row);
-    if (st != Status::kSuccess) {
-      if (spill_error_ == Status::kSuccess) {
-        spill_error_ = st;
-      }
-      spill.reset();
-      return;
-    }
+  if (flush_rows(&spill)) {
+    spill_tail_ = std::make_shared<SpillFile>();
   }
-  const Status finish_st = spill->FinishWriting();
-  if (finish_st != Status::kSuccess) {
-    if (spill_error_ == Status::kSuccess) {
-      spill_error_ = finish_st;
-    }
-    spill.reset();
-    return;
-  }
-  spilled_rows_ += rows.size();
-  ClearRelationRows(rows);
-  decltype(rows){}.swap(rows);
-  ReleaseCharge();
-  spill_tail_ = std::make_shared<SpillFile>();
 }
 
 void Relation::AddRow(Row row) {
@@ -480,385 +331,178 @@ void Relation::AddRow(Row row) {
 
 void Relation::AddRowSlowWithBytes(Row row, size_t bytes,
                                    size_t flush_granularity) {
-  if (columnar != nullptr || shared_rows != nullptr) {
-    // T4539: on materialization failure keep the columnar/shared side intact
-    // and drop the incoming row: the failure is latched in spill_error_, so
-    // every subsequent ForEachRow()/GetStatus() on this relation surfaces
-    // the error instead of silently seeing an empty row set.
-    if (EnsureRowsMaterialized() != Status::kSuccess) {
+  if (!spill_error_.ok()) {
+    return;
+  }
+  if (shared_rows != nullptr) {
+    if (!EnsureRowsMaterialized().ok()) {
       return;
     }
-    columnar.reset();
     shared_rows.reset();
   }
   uniform_cell_types = false;
-  // The pending (not yet applied) charge joins the soft-limit check so spill
-  // decisions see the same total usage the immediate-charge version tracked.
-  if (spill || spill_tail_ || !extra_spills.empty() ||
-      charged_bytes_ + bytes > MaxResidentRelationBytes() ||
-      !QueryMemoryBudget::Global().CanReserve(bytes + pending_charge_)) {
-    FlushPendingCharge();
+  if (HasSpill() || charged_bytes_ + bytes > MaxResidentRelationBytes() ||
+      !Budget().CanReserve(bytes + pending_charge_)) {
     if (!spill_tail_) {
       EnsureSpill();
     }
     if (!spill_tail_) {
-      // EnsureSpill failed (e.g. disk quota).  Keep rows in memory.
-      if (spill_error_ == Status::kSuccess) {
-        spill_error_ = StatusError(StatusCode::kNoSpace,
-                                   "relation spill failed; keeping rows in "
-                                   "memory");
-      }
-      charged_bytes_ += bytes;
-      pending_charge_ += bytes;
-      FlushPendingCharge();
-      rows.push_back(std::move(row));
-      peak_intermediate_rows = std::max(peak_intermediate_rows, rows.size());
+      LatchSpillError(
+          StatusError(StatusCode::kNoSpace, "relation spill failed"));
       return;
     }
-    if (Status append = spill_tail_->Append(row); append != Status::kSuccess) {
-      // Preserve previously appended rows and their count. The failed row
-      // is not part of the spill; the sticky error prevents success over a
-      // partial result.
-      if (spill_error_ == Status::kSuccess) {
-        spill_error_ = append;
-      }
+    if (const Status a = spill_tail_->Append(row); !a.ok()) {
+      LatchSpillError(a);
       return;
     }
-    peak_intermediate_rows =
-        std::max(peak_intermediate_rows, rows.size() + spilled_rows_ + 1);
     ++spilled_rows_;
+    peak_intermediate_rows =
+        std::max(peak_intermediate_rows, rows.size() + spilled_rows_);
     return;
   }
   charged_bytes_ += bytes;
   pending_charge_ += bytes;
-  if (pending_charge_ >= flush_granularity) {
-    FlushPendingCharge();
-  }
   rows.push_back(std::move(row));
   peak_intermediate_rows = std::max(peak_intermediate_rows, rows.size());
+  if (pending_charge_ >= flush_granularity && !FlushPendingCharge()) {
+    EnsureSpill();
+  }
 }
 
 Status Relation::MergeShardsInto(std::vector<Relation>& shards, Relation* out) {
-  Status first_error{Status::kSuccess};
-  size_t total_in_memory = 0;
-  size_t total_pending_charge = 0;
+  Status first{Status::kSuccess};
   bool any_spilled = out->HasSpill();
-  for (Relation& shard : shards) {
-    const Status fs = shard.FinishSpill();
-    if (first_error.ok() && fs != Status::kSuccess) {
-      first_error = fs;
-    }
-    const Status gs = shard.GetStatus();
-    if (first_error.ok() && gs != Status::kSuccess) {
-      first_error = gs;
-    }
-    if (shard.spill_error_ != Status::kSuccess &&
-        out->spill_error_ == Status::kSuccess) {
-      out->spill_error_ = shard.spill_error_;
-    }
-    if (shard.HasSpill()) {
-      any_spilled = true;
-    } else {
-      total_in_memory += shard.rows.size();
-      total_pending_charge += shard.pending_charge_;
-    }
+  size_t in_mem = 0;
+  for (Relation& s : shards) {
+    LatchErr(first, s.FinishSpill());
+    LatchErr(first, s.GetStatus());
+    out->LatchSpillError(s.spill_error_);
+    any_spilled |= s.HasSpill();
+    in_mem += s.HasSpill() ? 0 : s.rows.size();
   }
-  bool any_shared = out->HasSharedRowsOnly();
-  for (const Relation& shard : shards) {
-    if (shard.HasSharedRowsOnly()) {
-      any_shared = true;
-    }
+  LatchErr(first, out->MaterializeIfBacked());
+  any_spilled |= out->HasSpill();
+  size_t total_charged = out->charged_bytes_,
+         flush_total = out->pending_charge_;
+  in_mem = 0;
+  for (Relation& s : shards) {
+    LatchErr(first, s.MaterializeIfBacked());
+    any_spilled |= s.HasSpill();
+    total_charged += s.charged_bytes_;
+    flush_total += s.pending_charge_;
+    in_mem += s.HasSpill() ? 0 : s.rows.size();
   }
-  if (!any_spilled && !any_shared && total_in_memory == 0 &&
-      out->rows.empty()) {
-    bool any_columnar = out->HasColumnarOnly();
-    for (const Relation& shard : shards) {
-      if (shard.HasColumnarOnly()) {
-        any_columnar = true;
-      }
-    }
-    if (any_columnar) {
-      auto merged = std::make_shared<ColumnarTable>();
-      if (out->columnar != nullptr) {
-        for (const auto& owner : out->columnar->keepalives) {
-          merged->AppendKeepalive(owner);
-        }
-        for (const ColumnarChunk& chunk : out->columnar->chunks) {
-          merged->total_rows += chunk.rows;
-          merged->chunks.push_back(chunk);
-        }
-      }
-      bool keep_uniform = (out->columnar == nullptr || out->uniform_cell_types);
-      for (Relation& shard : shards) {
-        if (shard.columnar != nullptr) {
-          if (!shard.uniform_cell_types) {
-            keep_uniform = false;
-          }
-          for (const auto& owner : shard.columnar->keepalives) {
-            merged->AppendKeepalive(owner);
-          }
-          for (const ColumnarChunk& chunk : shard.columnar->chunks) {
-            merged->total_rows += chunk.rows;
-            merged->chunks.push_back(chunk);
-          }
-        }
-        shard.ResetContents();
-      }
-      out->SetColumnarTable(std::move(merged), keep_uniform);
-      return first_error;
-    }
-  }
-  if (out->HasColumnarOnly() || out->HasSharedRowsOnly()) {
-    const Status ms = out->EnsureRowsMaterializedChecked();
-    if (first_error.ok() && ms != Status::kSuccess) {
-      first_error = ms;
-    }
-    if (out->HasSpill()) {
-      any_spilled = true;
-    }
-    out->columnar.reset();
-    out->shared_rows.reset();
-  }
-  for (Relation& shard : shards) {
-    if (shard.HasColumnarOnly() || shard.HasSharedRowsOnly()) {
-      const Status ms = shard.EnsureRowsMaterializedChecked();
-      if (first_error.ok() && ms != Status::kSuccess) {
-        first_error = ms;
-      }
-      if (shard.HasSpill()) {
-        any_spilled = true;
-      }
-      shard.columnar.reset();
-      shard.shared_rows.reset();
-    }
-  }
-  size_t total_charged_bytes = out->charged_bytes_;
-  total_in_memory = 0;
-  total_pending_charge = 0;
-  for (const Relation& shard : shards) {
-    total_charged_bytes += shard.charged_bytes_;
-    if (!shard.HasSpill()) {
-      total_in_memory += shard.rows.size();
-    }
-    total_pending_charge += shard.pending_charge_;
-  }
-  const bool over_resident_cap =
-      total_charged_bytes > MaxResidentRelationBytes();
-  if (!any_spilled && !over_resident_cap && total_in_memory > 0 &&
-      QueryMemoryBudget::Global().CanReserve(total_pending_charge +
-                                             out->pending_charge_)) {
-    const bool initial_empty = out->rows.empty();
-    bool all_shards_uniform = true;
-    for (const Relation& shard : shards) {
-      if (!shard.rows.empty() && !shard.uniform_cell_types) {
-        all_shards_uniform = false;
-        break;
-      }
-    }
-    const bool keep_uniform =
-        (initial_empty || out->uniform_cell_types) && all_shards_uniform;
-    for (Relation& shard : shards) {
-      out->charged_bytes_ += shard.charged_bytes_;
-      out->pending_charge_ += shard.pending_charge_;
-      shard.charged_bytes_ = 0;
-      shard.pending_charge_ = 0;
-    }
-    if (out->pending_charge_ >= ChargeFlushGranularity()) {
-      out->FlushPendingCharge();
-    }
-    const size_t base = out->rows.size();
-    std::vector<size_t> shard_offsets(shards.size(), base);
-    size_t cursor = base;
+  const bool over_cap = total_charged > MaxResidentRelationBytes();
+  if (!any_spilled && !over_cap && in_mem > 0 &&
+      (flush_total == 0 || Budget().TryReserve(flush_total))) {
+    bool keep_uniform = out->rows.empty() || out->uniform_cell_types;
+    size_t cursor = out->rows.size();
+    std::vector<size_t> offsets(shards.size());
     for (size_t w = 0; w < shards.size(); ++w) {
-      shard_offsets[w] = cursor;
-      cursor += shards[w].rows.size();
+      Relation& s = shards[w];
+      keep_uniform &= s.rows.empty() || s.uniform_cell_types;
+      out->charged_bytes_ += std::exchange(s.charged_bytes_, 0);
+      s.pending_charge_ = 0;
+      offsets[w] = std::exchange(cursor, cursor + s.rows.size());
     }
+    out->pending_charge_ = 0;
     out->rows.resize(cursor);
-    const size_t merge_workers =
-        total_in_memory >= 16384
-            ? std::min(ParallelWorkerCount(total_in_memory / 8192),
-                       shards.size())
+    const size_t nw =
+        in_mem >= 16384
+            ? std::min(ParallelWorkerCount(in_mem / 8192), shards.size())
             : 1;
-    if (merge_workers > 1) {
-      const Status merge_status =
-          RunParallelTasks(merge_workers, [&](size_t worker) {
-            for (size_t w = worker; w < shards.size(); w += merge_workers) {
-              auto& src = shards[w].rows;
-              if (!src.empty()) {
-                std::move(src.begin(), src.end(),
-                          out->rows.begin() +
-                              static_cast<std::ptrdiff_t>(shard_offsets[w]));
-                std::vector<Row>().swap(src);
-              }
-            }
-          });
-      if (first_error.ok() && merge_status != Status::kSuccess) {
-        first_error = merge_status;
-      }
-    } else {
-      for (size_t w = 0; w < shards.size(); ++w) {
-        auto& src = shards[w].rows;
-        if (!src.empty()) {
-          std::move(src.begin(), src.end(),
-                    out->rows.begin() +
-                        static_cast<std::ptrdiff_t>(shard_offsets[w]));
-          std::vector<Row>().swap(src);
-        }
-      }
-    }
+    LatchErr(first, RunRanges(nw, shards.size(), [&](size_t lo, size_t hi) {
+               for (size_t w = lo; w < hi; ++w) {
+                 auto& src = shards[w].rows;
+                 if (!src.empty()) {
+                   std::move(src.begin(), src.end(),
+                             out->rows.begin() +
+                                 static_cast<std::ptrdiff_t>(offsets[w]));
+                   std::vector<Row>().swap(src);
+                 }
+               }
+             }));
     out->uniform_cell_types = keep_uniform;
     out->peak_intermediate_rows =
         std::max(out->peak_intermediate_rows, out->rows.size());
-    for (Relation& shard : shards) {
-      shard.ResetContents();
+    for (Relation& s : shards) {
+      s.ResetContents();
     }
-    return first_error;
+    return first;
   }
-  if (over_resident_cap) {
-    if (!out->rows.empty()) {
-      out->EnsureSpill();
-      if (first_error.ok() && out->GetStatus() != Status::kSuccess) {
-        first_error = out->GetStatus();
-      }
+  auto spill_if_over = [&](Relation& r) {
+    if (over_cap && !r.rows.empty()) {
+      r.EnsureSpill();
+      LatchErr(first, r.GetStatus());
     }
-    for (Relation& shard : shards) {
-      if (!shard.rows.empty()) {
-        shard.EnsureSpill();
-        if (first_error.ok() && shard.GetStatus() != Status::kSuccess) {
-          first_error = shard.GetStatus();
-        }
-      }
-      if (shard.HasSpill()) {
-        const Status it = out->AdoptSpilledShard(std::move(shard));
-        if (first_error.ok() && it != Status::kSuccess) {
-          first_error = it;
-        }
-      } else {
-        out->MergeInMemoryShard(std::move(shard));
-        if (first_error.ok() && out->GetStatus() != Status::kSuccess) {
-          first_error = out->GetStatus();
-        }
-        shard.ResetContents();  // NOLINT(bugprone-use-after-move)
-      }
-    }
-    if (first_error.ok() && out->GetStatus() != Status::kSuccess) {
-      first_error = out->GetStatus();
-    }
-    return first_error;
+  };
+  spill_if_over(*out);
+  if (!over_cap && !any_spilled && !out->HasSpill() && in_mem > 0) {
+    ReserveGeometric(out->rows, in_mem);
   }
-  if (!any_spilled && !out->HasSpill() && total_in_memory > 0) {
-    out->rows.reserve(out->rows.size() + total_in_memory);
-  }
-  for (Relation& shard : shards) {
-    if (shard.HasSpill()) {
-      const Status it = out->AdoptSpilledShard(std::move(shard));
-      if (first_error.ok() && it != Status::kSuccess) {
-        first_error = it;
-      }
+  for (Relation& s : shards) {
+    spill_if_over(s);
+    if (s.HasSpill()) {
+      LatchErr(first, out->AdoptSpilledShard(std::move(s)));
     } else {
-      out->MergeInMemoryShard(std::move(shard));
-      shard.ResetContents();  // NOLINT(bugprone-use-after-move)
+      out->MergeInMemoryShard(std::move(s));
+      LatchErr(first, out->GetStatus());
+      s.ResetContents();  // NOLINT(bugprone-use-after-move)
     }
   }
-  return first_error;
+  LatchErr(first, out->GetStatus());
+  return first;
 }
 
 Status Relation::AdoptSpilledShard(Relation&& shard) {
   Status first{Status::kSuccess};
-  if (shard.spill_error_ != Status::kSuccess) {
-    if (spill_error_ == Status::kSuccess) {
-      spill_error_ = shard.spill_error_;
-    }
-    first = shard.spill_error_;
-  }
-  const Status fs = shard.FinishSpill();
-  if (fs != Status::kSuccess) {
-    if (spill_error_ == Status::kSuccess) {
-      spill_error_ = fs;
-    }
-    if (first == Status::kSuccess) {
-      first = fs;
-    }
-  }
-  if (HasColumnarOnly() || HasSharedRowsOnly()) {
-    const Status ms = EnsureRowsMaterializedChecked();
-    if (first == Status::kSuccess && ms != Status::kSuccess) {
-      first = ms;
-    }
-    columnar.reset();
-    shared_rows.reset();
-  }
+  auto latch = [&](const Status& st) {
+    LatchSpillError(st);
+    LatchErr(first, st);
+  };
+  latch(shard.spill_error_);
+  latch(shard.FinishSpill());
+  latch(MaterializeIfBacked());
   if (!shard.HasSpill()) {
     MergeInMemoryShard(std::move(shard));
-    if (first == Status::kSuccess && spill_error_ != Status::kSuccess) {
-      first = spill_error_;
-    }
+    latch(spill_error_);
     return first;
   }
   uniform_cell_types = false;
-  // Existing buffered rows precede the incoming shard. Persist that prefix
-  // before linking the shard's files into the append sequence.
   if (!rows.empty()) {
     EnsureSpill();
     if (!rows.empty()) {
       return spill_error_;
     }
   }
-  if (const Status sealed = SealSpillTail(); sealed != Status::kSuccess) {
-    return first == Status::kSuccess ? sealed : first;
+  if (const Status sealed = SealSpillTail(); !sealed.ok()) {
+    return first.ok() ? sealed : first;
   }
-  auto adopt_file = [&](std::shared_ptr<SpillFile> f) {
-    if (!f || f->Count() == 0) {
-      return;
-    }
-    spilled_rows_ += f->Count();
-    if (!spill && extra_spills.empty()) {
-      spill = std::move(f);
-    } else {
-      extra_spills.push_back(std::move(f));
-    }
-  };
-  adopt_file(std::move(shard.spill));
+  AttachSpill(*this, std::move(shard.spill), &spilled_rows_);
   for (auto& extra : shard.extra_spills) {
-    adopt_file(std::move(extra));
+    AttachSpill(*this, std::move(extra), &spilled_rows_);
   }
-  adopt_file(std::move(shard.spill_tail_));
+  AttachSpill(*this, std::move(shard.spill_tail_), &spilled_rows_);
   for (Row& row : shard.rows) {
     AddRow(std::move(row));
   }
   peak_intermediate_rows = std::max(peak_intermediate_rows, TotalRows());
   shard.ResetContents();
-  if (first == Status::kSuccess && spill_error_ != Status::kSuccess) {
-    first = spill_error_;
-  }
+  latch(spill_error_);
   return first;
 }
 
 void Relation::MergeInMemoryShard(Relation&& shard) {
-  if (shard.spill_error_ != Status::kSuccess &&
-      spill_error_ == Status::kSuccess) {
-    spill_error_ = shard.spill_error_;
-  }
+  LatchSpillError(shard.spill_error_);
   if (shard.HasSharedRowsOnly()) {
-    if (!HasSpill() && rows.empty() && !HasColumnarOnly() &&
-        !HasSharedRowsOnly()) {
+    if (!HasSpill() && rows.empty() && !HasSharedRowsOnly()) {
       SetSharedRows(std::move(shard.shared_rows), shard.uniform_cell_types);
-      shard.ResetContents();
-      return;
-    }
-    if (HasColumnarOnly() || HasSharedRowsOnly()) {
-      const Status ms = EnsureRowsMaterializedChecked();
-      if (ms != Status::kSuccess && spill_error_ == Status::kSuccess) {
-        spill_error_ = ms;
+    } else {
+      LatchSpillError(MaterializeIfBacked());
+      uniform_cell_types &= !HasSpill() && shard.uniform_cell_types;
+      for (const Row& row : shard.shared_rows->rows) {
+        AddRow(row);
       }
-      columnar.reset();
-      shared_rows.reset();
-    }
-    if (HasSpill() || !shard.uniform_cell_types) {
-      uniform_cell_types = false;
-    }
-    for (const Row& row : shard.shared_rows->rows) {
-      AddRow(row);
     }
     shard.ResetContents();
     return;
@@ -867,35 +511,18 @@ void Relation::MergeInMemoryShard(Relation&& shard) {
     shard.ReleaseCharge();
     return;
   }
-  if (HasColumnarOnly() || HasSharedRowsOnly()) {
-    const Status ms = EnsureRowsMaterializedChecked();
-    if (ms != Status::kSuccess && spill_error_ == Status::kSuccess) {
-      spill_error_ = ms;
-    }
-    columnar.reset();
-    shared_rows.reset();
-  }
+  LatchSpillError(MaterializeIfBacked());
   if (shard.HasSpill()) {
-    const Status adopt_status = AdoptSpilledShard(std::move(shard));
-    if (adopt_status != Status::kSuccess && spill_error_ == Status::kSuccess) {
-      spill_error_ = adopt_status;
-    }
+    LatchSpillError(AdoptSpilledShard(std::move(shard)));
     return;
   }
-  if (HasSpill() || !shard.uniform_cell_types) {
-    uniform_cell_types = false;
-  }
+  uniform_cell_types &= !HasSpill() && shard.uniform_cell_types;
+  const size_t flush = shard.pending_charge_ + pending_charge_;
   if (!HasSpill() &&
       charged_bytes_ + shard.charged_bytes_ <= MaxResidentRelationBytes() &&
-      QueryMemoryBudget::Global().CanReserve(shard.pending_charge_ +
-                                             pending_charge_)) {
-    charged_bytes_ += shard.charged_bytes_;
-    pending_charge_ += shard.pending_charge_;
-    shard.charged_bytes_ = 0;
-    shard.pending_charge_ = 0;
-    if (pending_charge_ >= ChargeFlushGranularity()) {
-      FlushPendingCharge();
-    }
+      (flush == 0 || Budget().TryReserve(flush))) {
+    charged_bytes_ += std::exchange(shard.charged_bytes_, 0);
+    pending_charge_ = shard.pending_charge_ = 0;
     if (rows.empty() && rows.capacity() <= shard.rows.capacity()) {
       rows = std::move(shard.rows);
     } else {
@@ -917,30 +544,17 @@ Status Relation::SealSpillTail() {
   if (!spill_tail_) {
     return Status::kSuccess;
   }
-  Status status = spill_tail_->FinishWriting();
-  if (status != Status::kSuccess) {
-    if (spill_error_ == Status::kSuccess) {
-      spill_error_ = status;
-    }
-    return status;
+  if (const Status st = spill_tail_->FinishWriting(); !st.ok()) {
+    LatchSpillError(st);
+    return st;
   }
-  if (spill_tail_->Count() == 0) {
-    spill_tail_.reset();
-  } else if (!spill && extra_spills.empty()) {
-    spill = std::move(spill_tail_);
-  } else {
-    extra_spills.push_back(std::move(spill_tail_));
-  }
+  AttachSpill(*this, std::move(spill_tail_), nullptr);
   return Status::kSuccess;
 }
 
 Status Relation::FinishSpill() {
   if (spill_tail_) {
-    const Status status = spill_tail_->FinishWriting();
-    if (status != Status::kSuccess && spill_error_ == Status::kSuccess) {
-      spill_error_ = status;
-    }
-    return spill_error_;
+    LatchSpillError(spill_tail_->FinishWriting());
   }
   return spill_error_;
 }
@@ -948,32 +562,27 @@ Status Relation::FinishSpill() {
 Status Relation::TakeRowAndSpillBacking(
     std::vector<Row>* out_rows,
     std::vector<std::shared_ptr<SpillFile>>* out_spills) {
-  if (HasColumnarOnly() || HasSharedRowsOnly()) {
-    RETURN_IF_FAIL(EnsureRowsMaterializedChecked());
-    columnar.reset();
-    shared_rows.reset();
-  }
+  RETURN_IF_FAIL(MaterializeIfBacked());
   if (HasSpill() && !rows.empty()) {
     EnsureSpill();
   }
   RETURN_IF_FAIL(FinishSpill());
   out_rows->swap(rows);
-  ClearRelationRows(rows);
-  decltype(rows){}.swap(rows);
+  ClearRowBuffer();
   out_spills->clear();
-  auto append_spill = [&](std::shared_ptr<SpillFile>& f) {
+  auto take = [&](SpillPtr& f) {
     if (f && f->Count() > 0) {
       out_spills->push_back(std::move(f));
     } else {
       f.reset();
     }
   };
-  append_spill(spill);
+  take(spill);
   for (auto& extra : extra_spills) {
-    append_spill(extra);
+    take(extra);
   }
   extra_spills.clear();
-  append_spill(spill_tail_);
+  take(spill_tail_);
   spilled_rows_ = 0;
   uniform_cell_types = false;
   ReleaseCharge();
@@ -982,16 +591,12 @@ Status Relation::TakeRowAndSpillBacking(
 
 void Relation::ResetContents() {
   uniform_cell_types = false;
-  ClearRelationRows(rows);
-  decltype(rows){}.swap(rows);
-  shared_rows.reset();
-  columnar.reset();
+  ClearResident(*this);
+  std::vector<Row>().swap(rows);
   spill.reset();
   extra_spills.clear();
   spill_tail_.reset();
   spilled_rows_ = 0;
-  spill_error_ = Status::kSuccess;
-  ReleaseCharge();
 }
 
 void NoteRelationSpill(ExecutionRuntime* runtime) {
@@ -1001,72 +606,46 @@ void NoteRelationSpill(ExecutionRuntime* runtime) {
 }
 
 StatusOr<Relation> MaterializeRelation(const Relation& source) {
+  RETURN_IF_FAIL(source.GetStatus());
   Relation out(source.runtime());
   out.schema = source.schema;
   out.using_columns = source.using_columns;
-  Status copied = source.GetStatus();
-  if (copied == Status::kSuccess && source.HasColumnarOnly()) {
-    out.SetColumnarTable(source.columnar, source.uniform_cell_types);
-  } else if (copied == Status::kSuccess && source.HasSharedRowsOnly()) {
+  if (source.HasSharedRowsOnly()) {
     out.SetSharedRows(source.shared_rows, source.uniform_cell_types);
-  } else if (copied == Status::kSuccess && !source.HasSpill() &&
-             !source.rows.empty()) {
-    const size_t workers = ParallelWorkerCount(source.rows.size() / 4096);
-    if (workers > 1) {
-      std::vector<ExecutionRuntime> runtimes(workers);
-      std::vector<Relation> shards(workers);
-      for (size_t w = 0; w < workers; ++w) {
-        shards[w].set_runtime(&runtimes[w]);
-      }
-      copied = RunParallelTasks(workers, [&](size_t w) {
-        const size_t begin = source.rows.size() * w / workers;
-        const size_t end = source.rows.size() * (w + 1) / workers;
-        shards[w].rows.reserve(end - begin);
-        for (size_t r = begin; r < end; ++r) {
-          shards[w].AddRow(source.rows[r]);
-        }
-        if (source.uniform_cell_types && !shards[w].HasSpill()) {
-          shards[w].uniform_cell_types = true;
-        }
+    return out;
+  }
+  Status st = Status::kSuccess;
+  if (!source.HasSpill() && !source.rows.empty()) {
+    const size_t n = source.rows.size();
+    const size_t nw = ParallelWorkerCount(n / 4096);
+    if (nw > 1) {
+      std::vector<Relation> shards(nw);
+      st = RunParallelTasks(nw, [&](size_t w) {
+        const size_t lo = n * w / nw;
+        CopyRowsInto(
+            shards[w],
+            std::span(source.rows).subspan(lo, (n * (w + 1) / nw) - lo),
+            source.uniform_cell_types);
       });
-      if (copied == Status::kSuccess) {
-        for (size_t w = 0; w < workers; ++w) {
-          if (out.runtime() != nullptr) {
-            out.runtime()->relation_spills += runtimes[w].relation_spills;
+      if (st.ok()) {
+        if (out.runtime() != nullptr) {
+          for (const Relation& s : shards) {
+            out.runtime()->relation_spills += s.LocalSpills();
           }
         }
-        const Status merged = Relation::MergeShardsInto(shards, &out);
-        if (copied == Status::kSuccess) {
-          copied = merged;
-        }
-        if (source.uniform_cell_types && !out.HasSpill()) {
-          out.uniform_cell_types = true;
-        }
+        st = Relation::MergeShardsInto(shards, &out);
+        out.uniform_cell_types |= source.uniform_cell_types && !out.HasSpill();
       }
     } else {
-      out.rows.reserve(source.rows.size());
-      for (const Row& row : source.rows) {
-        out.AddRow(row);
-      }
-      if (source.uniform_cell_types && !out.HasSpill()) {
-        out.uniform_cell_types = true;
-      }
+      CopyRowsInto(out, source.rows, source.uniform_cell_types);
     }
-  } else if (copied == Status::kSuccess) {
-    copied = source.ForEachRow([&](const Row& row) { out.AddRow(row); });
+  } else {
+    st = source.ForEachRow([&](const Row& row) { out.AddRow(row); });
   }
-  if (copied == Status::kSuccess) {
-    copied = source.GetStatus();
-  }
-  if (copied == Status::kSuccess) {
-    copied = out.FinishSpill();
-  }
-  if (copied == Status::kSuccess) {
-    copied = out.GetStatus();
-  }
-  if (copied != Status::kSuccess) {
-    return copied;
-  }
+  LatchErr(st, source.GetStatus());
+  LatchErr(st, out.FinishSpill());
+  LatchErr(st, out.GetStatus());
+  RETURN_IF_FAIL(st);
   return out;
 }
 
@@ -1095,22 +674,17 @@ bool ColumnTypeTracker::FinalizeColumns(
     if (merged.mixed) {
       columns[i] = Column(columns[i].Name(), ValueType::kNull);
       all_uniform = false;
-    } else if (merged.seen_non_null) {
+      continue;
+    }
+    if (merged.seen_non_null) {
       columns[i].SetType(merged.type);
       columns[i].SetInterval(merged.is_interval);
       columns[i].SetUnsigned(merged.is_unsigned);
-      if (merged.saw_unsafe || merged.type == ValueType::kNull ||
-          merged.type == ValueType::kArray ||
-          merged.type == ValueType::kStruct ||
-          merged.type == ValueType::kNumeric) {
-        all_uniform = false;
-      }
-    } else if (merged.saw_unsafe || columns[i].Type() == ValueType::kNull ||
-               columns[i].Type() == ValueType::kArray ||
-               columns[i].Type() == ValueType::kStruct ||
-               columns[i].Type() == ValueType::kNumeric) {
-      all_uniform = false;
     }
+    const ValueType t = columns[i].Type();
+    all_uniform &= !merged.saw_unsafe && t != ValueType::kNull &&
+                   t != ValueType::kArray && t != ValueType::kStruct &&
+                   t != ValueType::kNumeric;
   }
   return all_uniform;
 }

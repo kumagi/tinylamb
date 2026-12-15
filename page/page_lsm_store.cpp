@@ -1,18 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #include "page/page_lsm_store.hpp"
 
@@ -31,562 +17,385 @@
 #include "common/platform/process.hpp"
 
 namespace tinylamb {
-
-bool LsmRunBlockMeta::MayContain(std::string_view key) const {
-  return !filter || filter->MayContain(key);
+using SC = StatusCode;
+using std::string;
+using std::string_view;
+constexpr auto kOk = Status::kSuccess;
+bool LsmRunBlockMeta::MayContain(string_view k) const {
+  return !filter || filter->MayContain(k);
 }
-bool LsmRunBlockMeta::MayContainRange(std::string_view lo,
-                                      std::string_view hi) const {
+bool LsmRunBlockMeta::MayContainRange(string_view lo, string_view hi) const {
   return !filter || filter->MayContainRange(lo, hi);
 }
 size_t LsmRunBlockMeta::FilterBytes() const {
   return filter ? sizeof(DivaRangeFilter) + filter->MemoryBytes() : 0;
 }
+namespace page_detail {
+namespace {
+Status PioAll(bool wr, int fd, void* buf, size_t len, uint64_t off,
+              const char* ctx, Status eof, SC enospc) {
+  auto* p = static_cast<char*>(buf);
+  for (size_t d = 0; d < len;) {
+    const auto o = static_cast<int64_t>(off + d);
+    const ssize_t n = wr ? platform::Pwrite(fd, p + d, len - d, o)
+                         : platform::Pread(fd, p + d, len - d, o);
+    if (n == 0) {
+      return eof;
+    }
+    if (n > 0) {
+      d += static_cast<size_t>(n);
+    } else if (errno != EINTR) {
+      const bool ns = wr && errno == ENOSPC && enospc != SC::kIOError;
+      return StatusError(
+          ns ? enospc : SC::kIOError,
+          string(ctx) + ": " + (ns ? "no space" : platform::StrError(errno)));
+    }
+  }
+  return kOk;
+}
+}  // namespace
+void UniqueFd::Reset(int next) noexcept {
+  if (fd >= 0) {
+    platform::CloseFile(fd);
+  }
+  fd = next;
+}
+Status PwriteAllFd(int fd, const void* data, size_t len, uint64_t off,
+                   const char* ctx, SC enospc) {
+  return PioAll(true, fd, const_cast<void*>(data), len, off, ctx,
+                StatusError(SC::kIOError, string(ctx) + ": no progress"),
+                enospc);
+}
+Status PreadAllFd(int fd, void* dst, size_t len, uint64_t off, const char* ctx,
+                  Status eof) {
+  return PioAll(false, fd, dst, len, off, ctx, std::move(eof), SC::kIOError);
+}
+}  // namespace page_detail
 
 namespace {
+using Budget = ProcessMemoryBudget;
+using BlockPtr = std::shared_ptr<const DecodedLsmBlock>;
+using MetaVec = std::vector<LsmRunBlockMeta>;
+using MetaSpan = std::span<const LsmRunBlockMeta>;
+using S = Status;
+constexpr auto kRel = std::memory_order_relaxed;
+constexpr auto kStorage = MemoryPoolKind::kStorage;
+constexpr page_id_t kMaxPid = std::numeric_limits<page_id_t>::max();
+constexpr uint64_t kNoDisk = RowPage::kInvalidDiskOffset;
+// v1 'TLRB': u64 lsn, u8 del, u32+key, u32+val.
+// v2 'TLR2': varints shared, suf_len, suf, val_len, val, (zz(dlsn)<<1|del).
+constexpr uint32_t kMagicV1 = 0x544C5242U, kMagicV2 = 0x544C5232U,
+                   kBlockMaxEntries = 1024;
+constexpr size_t kBlockTarget = 32U << 10, kMaxBlockBytes = 64U << 20,
+                 kWriteBatch = 512U << 10, kV1EntryMin = 17;
 
-// v1 ('TLRB'): fixed-width entries (u64 lsn, u8 deleted, u32+key, u32+value).
-// v2 ('TLR2', written since docs/FulltextSearch.md step 3): every entry is
-//   varint shared  -- bytes of the key shared with the previous entry's key
-//   varint suffix_len, suffix bytes
-//   varint value_len, value bytes
-//   varint (zigzag(lsn - previous lsn) << 1 | deleted)
-// The first entry of a block shares nothing and deltas from LSN 0. Sorted
-// runs keep keys adjacent, so search-index postings (gram + row position)
-// shrink from ~37 to a handful of bytes. Both decode to the same
-// DecodedLsmBlock, so readers are unaffected.
-constexpr uint32_t kLsmDataBlockMagic = 0x544C5242U;    // 'TLRB'
-constexpr uint32_t kLsmDataBlockMagicV2 = 0x544C5232U;  // 'TLR2'
-constexpr size_t kLsmBlockTargetBytes = 32U << 10;      // 32 KiB
-// v2 packs small entries densely; cap the entry count so a decoded block
-// (one std::string pair per entry) stays near the v1 footprint.
-constexpr uint32_t kLsmBlockMaxEntries = LsmRunBlockMeta::kMaxEntries;
-constexpr size_t kMaxDecodedBlockBytes = LsmRunBlockMeta::kMaxDecodedBytes;
-constexpr size_t kWriteBatchBytes = 512U << 10;  // 512 KiB
-
-Status PwriteAllFd(int fd, const void* data, size_t len, uint64_t offset) {
-  const auto* ptr = static_cast<const char*>(data);
-  size_t done = 0;
-  while (done < len) {
-    const ssize_t n = platform::Pwrite(fd, ptr + done, len - done,
-                                       static_cast<int64_t>(offset + done));
-    if (n <= 0) {
-      if (n < 0 && errno == EINTR) {
-        continue;
-      }
-      // errno is not guaranteed to be updated when pwrite returns 0
-      // (disk full / file-size limit / invalid fd); never print "Success".
-      const std::string reason =
-          n == 0 ? "no progress (disk full or invalid fd)"
-                 : std::string(::tinylamb::platform::StrError(errno));
-      return StatusError(StatusCode::kIOError, "LSM pwrite failed: " + reason);
+Status Ok(bool c, SC err = SC::kCorrupt) {
+  return c ? Status(kOk) : Status(err);
+}
+template <typename... Ts>
+void PutLe(string* dst, const Ts&... vs) {
+  (page_detail::AppendLe(dst, vs), ...);
+}
+template <typename... Ts>
+bool GetLe(string_view* sv, Ts*... vs) noexcept {
+  return (page_detail::ConsumeViewLe(sv, vs) && ...);
+}
+void PutVar(string* d, std::initializer_list<uint64_t> vs) {
+  for (uint64_t v : vs) {
+    for (; v >= 0x80; v >>= 7U) {
+      d->push_back(static_cast<char>((v & 0x7FU) | 0x80U));
     }
-    done += static_cast<size_t>(n);
+    d->push_back(static_cast<char>(v));
   }
-  return Status::kSuccess;
 }
-
-Status PreadAllFd(int fd, void* dst, size_t len, uint64_t offset) {
-  auto* ptr = static_cast<char*>(dst);
-  size_t done = 0;
-  while (done < len) {
-    const ssize_t n = platform::Pread(fd, ptr + done, len - done,
-                                      static_cast<int64_t>(offset + done));
-    if (n == 0) {
-      return Status::kCorrupt;
-    }
-    if (n < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      return StatusError(
-          StatusCode::kIOError,
-          "LSM pread failed: " +
-              std::string(::tinylamb::platform::StrError(errno)));
-    }
-    done += static_cast<size_t>(n);
-  }
-  return Status::kSuccess;
-}
-
-template <typename T>
-void AppendLe(std::string* dst, const T& v) {
-  dst->append(reinterpret_cast<const char*>(&v), sizeof(T));
-}
-
-template <typename T>
-bool ConsumeLe(const char* data, size_t size, size_t* off, T* out) {
-  if (*off + sizeof(T) > size) {
-    return false;
-  }
-  std::memcpy(out, data + *off, sizeof(T));
-  *off += sizeof(T);
-  return true;
-}
-
-void AppendVarint(std::string* dst, uint64_t v) {
-  while (v >= 0x80) {
-    dst->push_back(static_cast<char>((v & 0x7FU) | 0x80U));
-    v >>= 7U;
-  }
-  dst->push_back(static_cast<char>(v));
-}
-
-bool ConsumeVarint(const char* data, size_t size, size_t* off, uint64_t* out) {
-  uint64_t v = 0;
-  for (unsigned shift = 0; shift < 64; shift += 7) {
-    if (*off >= size) {
-      return false;
-    }
-    const auto byte = static_cast<unsigned char>(data[(*off)++]);
-    v |= static_cast<uint64_t>(byte & 0x7FU) << shift;
-    if ((byte & 0x80U) == 0) {
-      // The tenth byte may only carry the top bit of a 64-bit value.
-      if (shift == 63 && byte > 1) {
+bool GetVar(string_view* s, std::initializer_list<uint64_t*> out) noexcept {
+  for (uint64_t* o : out) {
+    uint64_t v = 0;
+    for (unsigned sh = 0;; sh += 7) {
+      if (sh >= 64 || s->empty()) {
         return false;
       }
-      *out = v;
-      return true;
+      const auto b = static_cast<unsigned char>(s->front());
+      s->remove_prefix(1);
+      v |= static_cast<uint64_t>(b & 0x7FU) << sh;
+      if ((b & 0x80U) == 0) {
+        if (sh >= 63 && b > 1) {
+          return false;
+        }
+        *o = v;
+        break;
+      }
     }
   }
-  return false;
-}
-
-uint64_t ZigZag(int64_t v) {
-  return (static_cast<uint64_t>(v) << 1U) ^ static_cast<uint64_t>(v >> 63);
-}
-
-int64_t UnZigZag(uint64_t v) {
-  return static_cast<int64_t>(v >> 1U) ^ -static_cast<int64_t>(v & 1U);
-}
-
-bool ConsumeString(const char* data, size_t size, size_t* off,
-                   std::string* out) {
-  uint32_t len = 0;
-  if (!ConsumeLe(data, size, off, &len) || len > size - *off) {
-    return false;
-  }
-  out->assign(data + *off, len);
-  *off += len;
   return true;
 }
-
-class LsmRunStreamWriter {
- public:
-  LsmRunStreamWriter(int fd, std::mutex& file_mu, uint64_t* append_offset,
-                     std::vector<LsmRunBlockMeta>* blocks_out)
-      : fd_(fd),
-        file_mu_(file_mu),
-        append_offset_(append_offset),
-        blocks_out_(blocks_out) {
-    ResetBlock();
+void PutStr(string* dst, string_view s) {
+  PutLe(dst, static_cast<uint32_t>(s.size()));
+  dst->append(s);
+}
+bool GetSlice(string_view* sv, uint64_t len, string* out) {
+  if (len > sv->size()) {
+    return false;
   }
-
-  Status Add(const LsmRunEntry& e) {
-    // T2377: both lengths encode as uint32. An entry above 4 GiB would wrap
-    // the length field silently -- LoadAndDecodeLsmBlock's ConsumeString
-    // then truncates (kCorrupt) or, worse, misaligns every following entry
-    // and decodes one key's value as another's. Fail loudly at the primitive
-    // boundary instead. (lsm_index.hpp's "no key/value size limits" holds
-    // for MemTable intake; the run block format enforces this bound here.)
-    if (e.key.size() > std::numeric_limits<uint32_t>::max() ||
-        e.value.size() > std::numeric_limits<uint32_t>::max()) {
-      return Status::kInvalidArgument;
+  out->assign(sv->substr(0, static_cast<size_t>(len)));
+  sv->remove_prefix(static_cast<size_t>(len));
+  return true;
+}
+bool GetStr(string_view* sv, string* out) {
+  uint32_t len = 0;
+  return GetLe(sv, &len) && GetSlice(sv, len, out);
+}
+size_t FindBlock(MetaSpan blocks, string_view k) {
+  return static_cast<size_t>(
+      std::ranges::lower_bound(blocks, k, {}, &LsmRunBlockMeta::last_key) -
+      blocks.begin());
+}
+void TrimRanges(std::map<page_id_t, page_id_t>& m) {
+  if (m.size() > BoundedFreeIdSet::kMaxRanges) {
+    m.erase(m.begin());
+  }
+}
+auto FindCovering(auto& m, page_id_t pid) noexcept {
+  auto it = m.upper_bound(pid);
+  if (it != m.begin()) {
+    --it;
+    if (pid <= it->second) {
+      return it;
     }
-    // Header (magic/count), entry fields, and trailing CRC all occupy space
-    // in the reader's bounded block. Avoid overflow while checking lengths.
-    constexpr size_t kBlockOverhead = (2 * sizeof(uint32_t)) + sizeof(uint32_t);
-    constexpr size_t kEntryOverhead =
-        sizeof(uint64_t) + sizeof(uint8_t) + (2 * sizeof(uint32_t));
-    constexpr size_t kMaxPayload =
-        kMaxDecodedBlockBytes - kBlockOverhead - kEntryOverhead;
-    if (e.key.size() > kMaxPayload ||
-        e.value.size() > kMaxPayload - e.key.size()) {
-      return Status::kTooBigData;
+  }
+  return m.end();
+}
+Status WriteRunLoop(int fd, std::mutex& file_mu, uint64_t* append_offset,
+                    MetaVec* blocks_out, uint64_t* count_out, bool* tomb_out,
+                    auto&& pull) {
+  blocks_out->clear();
+  *count_out = 0;
+  *tomb_out = false;
+  std::vector<string> fkeys;
+  MetaVec pending;
+  string buf, io_buf, last_key;
+  lsn_t last_lsn = 0;
+  uint64_t total = 0;
+  uint32_t cnt = 0;
+  const bool v2 = !platform::EnvTruthy("TINYLAMB_LSM_RUN_FORMAT_V1");
+  bool bv2 = v2, has_prev = false, has_tomb = false;
+  auto reset = [&](bool u) {
+    bv2 = u;
+    buf.clear();
+    PutLe(&buf, u ? kMagicV2 : kMagicV1, uint32_t{0});
+    cnt = 0;
+    last_lsn = 0;
+  };
+  auto flush = [&](bool force) -> Status {
+    if (cnt > 0) {
+      std::memcpy(buf.data() + 4, &cnt, 4);
+      PutLe(&buf, Crc32C(buf.data(), buf.size()));
+      std::shared_ptr<DivaRangeFilter> f;
+      if (cnt >= 64 && fkeys.size() == cnt) {
+        (f = std::make_shared<DivaRangeFilter>())->BuildFromSorted(fkeys);
+      }
+      fkeys.clear();
+      pending.push_back({.last_key = last_key,
+                         .offset = io_buf.size(),
+                         .length = static_cast<uint32_t>(buf.size()),
+                         .entry_count = cnt,
+                         .filter = std::move(f)});
+      io_buf.append(buf);
+      reset(v2);
     }
-    // Upper bound of the v2 encoding (four maximal varints + bytes).
-    const size_t entry_bytes =
-        kEntryOverhead + (size_t{3} * 10) + e.key.size() + e.value.size();
-    // Readers use lower_bound on block last_keys; an unsorted producer would
-    // silently break Find/Seek. Catch it at the primitive boundary.
-    if (has_prev_key_ && e.key < prev_key_) {
-      return StatusError(StatusCode::kInvalidArgument,
+    if (pending.empty() || (!force && io_buf.size() < kWriteBatch)) {
+      return kOk;
+    }
+    uint64_t base = 0;
+    {
+      std::scoped_lock lk(file_mu);
+      RETURN_IF_FAIL(Ok(fd >= 0, SC::kIOError));
+      base = *append_offset;
+      RETURN_IF_FAIL(page_detail::PwriteAllFd(fd, io_buf.data(), io_buf.size(),
+                                              base, "LSM pwrite failed"));
+      *append_offset = base + io_buf.size();
+    }
+    for (auto& m : pending) {
+      m.offset += base;
+      blocks_out->push_back(std::move(m));
+    }
+    io_buf.clear();
+    pending.clear();
+    return kOk;
+  };
+  reset(v2);
+  LsmRunEntry e;
+  constexpr size_t kU32 = std::numeric_limits<uint32_t>::max(),
+                   kPay = kMaxBlockBytes - 12 - kV1EntryMin;
+  constexpr auto kMaxI64 =
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+  for (bool more = false;; has_prev = true, last_key = e.key, ++cnt, ++total) {
+    RETURN_IF_FAIL(pull(&e, &more));
+    if (!more) {
+      break;
+    }
+    const size_t kl = e.key.size(), vl = e.value.size();
+    RETURN_IF_FAIL(Ok(kl <= kU32 && vl <= kU32, SC::kInvalidArgument));
+    RETURN_IF_FAIL(Ok(kl <= kPay && vl <= kPay - kl, SC::kTooBigData));
+    if (has_prev && e.key < last_key) {
+      return StatusError(SC::kInvalidArgument,
                          "LsmRunStreamWriter requires sorted keys");
     }
-    prev_key_ = e.key;
-    has_prev_key_ = true;
-    if (block_count_ > 0 &&
-        (block_buf_.size() >= kLsmBlockTargetBytes ||
-         block_count_ >= kLsmBlockMaxEntries ||
-         entry_bytes >
-             kMaxDecodedBlockBytes - sizeof(uint32_t) - block_buf_.size())) {
-      RETURN_IF_FAIL(FlushCurrentBlock());
+    if (cnt > 0 &&
+        (buf.size() >= kBlockTarget || cnt >= kBlockMaxEntries ||
+         kV1EntryMin + 30 + kl + vl > kMaxBlockBytes - 4 - buf.size())) {
+      RETURN_IF_FAIL(flush(false));
     }
-    if (e.deleted) {
-      has_tombstones_ = true;
+    const uint64_t d = e.committed_lsn - last_lsn,
+                   zz = (d << 1U) ^ (uint64_t{0} - (d >> 63U));
+    if (bv2 && (e.committed_lsn > kMaxI64 || (zz >> 63U) != 0)) {
+      RETURN_IF_FAIL(flush(false));
+      reset(false);
     }
-    // Include tombstones: missing one could resurrect an older run's value.
-    // Bound scratch space even for very large, prefix-compressed keys.
-    if (filter_keys_.size() == block_count_ && e.key.size() <= 128) {
-      filter_keys_.push_back(e.key);
+    has_tomb = has_tomb || e.deleted;
+    // Include tombstones so range filters never mask deletes of older runs.
+    if (fkeys.size() == cnt && kl <= 128) {
+      fkeys.push_back(e.key);
     }
-    ++total_entries_;
-    if (!v2_) {
-      AppendLe(&block_buf_, static_cast<uint64_t>(e.committed_lsn));
-      AppendLe(&block_buf_, static_cast<uint8_t>(e.deleted ? 1U : 0U));
-      AppendLe(&block_buf_, static_cast<uint32_t>(e.key.size()));
-      block_buf_.append(e.key);
-      AppendLe(&block_buf_, static_cast<uint32_t>(e.value.size()));
-      block_buf_.append(e.value);
-      block_last_key_ = e.key;
-      ++block_count_;
-      return Status::kSuccess;
-    }
-    size_t shared = 0;
-    if (block_count_ > 0) {
-      const size_t limit = std::min(block_last_key_.size(), e.key.size());
-      while (shared < limit && block_last_key_[shared] == e.key[shared]) {
-        ++shared;
+    if (!bv2) {
+      PutLe(&buf, static_cast<uint64_t>(e.committed_lsn),
+            static_cast<uint8_t>(e.deleted ? 1U : 0U));
+      PutStr(&buf, e.key);
+      PutStr(&buf, e.value);
+    } else {
+      size_t sh = 0;
+      const size_t lim = cnt == 0 ? 0 : std::min(last_key.size(), kl);
+      while (sh < lim && last_key[sh] == e.key[sh]) {
+        ++sh;
       }
+      PutVar(&buf, {sh, kl - sh});
+      buf.append(e.key, sh);
+      PutVar(&buf, {vl});
+      buf.append(e.value);
+      PutVar(&buf, {(zz << 1U) | (e.deleted ? 1U : 0U)});
+      last_lsn = e.committed_lsn;
     }
-    AppendVarint(&block_buf_, shared);
-    AppendVarint(&block_buf_, e.key.size() - shared);
-    block_buf_.append(e.key, shared);
-    AppendVarint(&block_buf_, e.value.size());
-    block_buf_.append(e.value);
-    const auto lsn = static_cast<int64_t>(e.committed_lsn);
-    AppendVarint(&block_buf_,
-                 (ZigZag(lsn - block_last_lsn_) << 1U) | (e.deleted ? 1U : 0U));
-    block_last_lsn_ = lsn;
-    block_last_key_ = e.key;
-    ++block_count_;
-    return Status::kSuccess;
   }
-
-  Status Finish(uint64_t* entry_count_out, bool* has_tombstones_out) {
-    if (block_count_ > 0) {
-      RETURN_IF_FAIL(FlushCurrentBlock());
-    }
-    RETURN_IF_FAIL(FlushIoBuffer());
-    *entry_count_out = total_entries_;
-    *has_tombstones_out = has_tombstones_;
-    return Status::kSuccess;
-  }
-
- private:
-  void ResetBlock() {
-    block_buf_.clear();
-    AppendLe(&block_buf_, v2_ ? kLsmDataBlockMagicV2 : kLsmDataBlockMagic);
-    AppendLe(&block_buf_, uint32_t{0});  // placeholder for entry_count
-    block_count_ = 0;
-    block_last_lsn_ = 0;
-  }
-
-  Status FlushCurrentBlock() {
-    if (block_count_ == 0) {
-      return Status::kSuccess;
-    }
-    std::memcpy(block_buf_.data() + sizeof(uint32_t), &block_count_,
-                sizeof(block_count_));
-    const uint32_t crc = Crc32C(block_buf_.data(), block_buf_.size());
-    AppendLe(&block_buf_, crc);
-    std::shared_ptr<DivaRangeFilter> filter;
-    if (block_count_ >= 64 && filter_keys_.size() == block_count_) {
-      filter = std::make_shared<DivaRangeFilter>();
-      filter->BuildFromSorted(filter_keys_);
-    }
-    filter_keys_.clear();
-    pending_metas_.push_back(PendingBlock{
-        .filter = std::move(filter),
-        .last_key = block_last_key_,
-        .rel_offset = io_buf_.size(),
-        .length = static_cast<uint32_t>(block_buf_.size()),
-        .entry_count = block_count_,
-    });
-    io_buf_.append(block_buf_);
-    ResetBlock();
-    if (io_buf_.size() >= kWriteBatchBytes) {
-      RETURN_IF_FAIL(FlushIoBuffer());
-    }
-    return Status::kSuccess;
-  }
-
-  Status FlushIoBuffer() {
-    if (pending_metas_.empty()) {
-      return Status::kSuccess;
-    }
-    uint64_t write_base = 0;
-    {
-      std::scoped_lock lk(file_mu_);
-      if (fd_ < 0) {
-        return Status::kIOError;
-      }
-      write_base = *append_offset_;
-      RETURN_IF_FAIL(
-          PwriteAllFd(fd_, io_buf_.data(), io_buf_.size(), write_base));
-      *append_offset_ = write_base + io_buf_.size();
-    }
-    for (PendingBlock& pb : pending_metas_) {
-      blocks_out_->push_back(LsmRunBlockMeta{
-          .last_key = std::move(pb.last_key),
-          .offset = write_base + pb.rel_offset,
-          .length = pb.length,
-          .entry_count = pb.entry_count,
-          .filter = std::move(pb.filter),
-      });
-    }
-    io_buf_.clear();
-    pending_metas_.clear();
-    return Status::kSuccess;
-  }
-
-  std::vector<std::string> filter_keys_;
-  struct PendingBlock {
-    std::shared_ptr<const DivaRangeFilter> filter;
-    std::string last_key;
-    uint64_t rel_offset{0};
-    uint32_t length{0};
-    uint32_t entry_count{0};
-  };
-
-  int fd_;
-  std::mutex& file_mu_;
-  uint64_t* append_offset_{nullptr};
-  std::vector<LsmRunBlockMeta>* blocks_out_{nullptr};
-  std::string block_buf_;
-  std::string prev_key_;  // last key seen across all blocks (sortedness guard)
-  bool has_prev_key_{false};
-  // TINYLAMB_LSM_RUN_FORMAT_V1=1 writes v1 blocks (A/B measurements).
-  const bool v2_ =
-      ::tinylamb::platform::GetEnv("TINYLAMB_LSM_RUN_FORMAT_V1") == nullptr;
-  std::string block_last_key_;  // key of the block's latest entry
-  int64_t block_last_lsn_{0};
-  uint32_t block_count_{0};
-  uint64_t total_entries_{0};
-  bool has_tombstones_{false};
-  std::string io_buf_;
-  std::vector<PendingBlock> pending_metas_;
-};
-
-StatusOr<std::shared_ptr<const DecodedLsmBlock>> LoadAndDecodeLsmBlock(
-    int fd, std::mutex& file_mu, const LsmRunBlockMeta& meta) {
-  // `meta.length` comes from an on-disk directory entry. Bound it before the
-  // allocation so a corrupt length cannot request gigabytes up front.
-  if (meta.length < (3 * sizeof(uint32_t)) ||
-      meta.length > kMaxDecodedBlockBytes) {
-    return Status::kCorrupt;
-  }
-  std::string raw(meta.length, '\0');
+  RETURN_IF_FAIL(flush(true));
+  return *count_out = total, *tomb_out = has_tomb, kOk;
+}
+StatusOr<BlockPtr> LoadAndDecodeLsmBlock(int fd, std::mutex& file_mu,
+                                         const LsmRunBlockMeta& meta) {
+  RETURN_IF_FAIL(Ok(meta.length >= 12 && meta.length <= kMaxBlockBytes));
+  string raw(meta.length, '\0');
   {
     std::scoped_lock lk(file_mu);
-    if (fd < 0) {
-      return Status::kCorrupt;
-    }
-    RETURN_IF_FAIL(PreadAllFd(fd, raw.data(), meta.length, meta.offset));
+    RETURN_IF_FAIL(Ok(fd >= 0));
+    RETURN_IF_FAIL(page_detail::PreadAllFd(fd, raw.data(), meta.length,
+                                           meta.offset, "LSM pread failed"));
   }
-  const size_t payload_size = raw.size() - sizeof(uint32_t);
-  uint32_t stored_crc = 0;
-  std::memcpy(&stored_crc, raw.data() + payload_size, sizeof(uint32_t));
-  if (stored_crc != Crc32C(raw.data(), payload_size)) {
-    return Status::kCorrupt;
-  }
-  size_t off = 0;
-  uint32_t magic = 0;
-  uint32_t count = 0;
-  if (!ConsumeLe(raw.data(), payload_size, &off, &magic) ||
-      (magic != kLsmDataBlockMagic && magic != kLsmDataBlockMagicV2) ||
-      !ConsumeLe(raw.data(), payload_size, &off, &count) ||
-      count != meta.entry_count) {
-    return Status::kCorrupt;
-  }
-  const bool v2 = magic == kLsmDataBlockMagicV2;
-  // v2: four varints of at least one byte each.
-  const size_t minimum_entry_bytes =
-      v2 ? 4 : sizeof(uint64_t) + sizeof(uint8_t) + (2 * sizeof(uint32_t));
-  if (count == 0 || count > kLsmBlockMaxEntries ||
-      count > (payload_size - off) / minimum_entry_bytes) {
-    return Status::kCorrupt;
-  }
+  string_view sv(raw), tail = sv.substr(sv.size() - 4);
+  sv.remove_suffix(4);
+  uint32_t crc = 0, magic = 0, count = 0;
+  RETURN_IF_FAIL(Ok(GetLe(&tail, &crc) && crc == Crc32C(sv.data(), sv.size()) &&
+                    GetLe(&sv, &magic, &count) &&
+                    (magic == kMagicV1 || magic == kMagicV2) &&
+                    count == meta.entry_count));
+  const bool v2 = magic == kMagicV2;
+  RETURN_IF_FAIL(Ok(count <= sv.size() / (v2 ? 4 : kV1EntryMin)));
   auto blk = std::make_shared<DecodedLsmBlock>();
   blk->entries.resize(count);
   size_t bytes = sizeof(DecodedLsmBlock) + (count * sizeof(LsmRunEntry));
-  size_t decoded_payload_bytes = 0;
-  if (v2) {
-    int64_t lsn = 0;
-    const char* const data = raw.data();
-    for (uint32_t i = 0; i < count; ++i) {
-      uint64_t shared = 0;
-      uint64_t suffix = 0;
-      uint64_t value_len = 0;
-      uint64_t packed = 0;
-      LsmRunEntry& entry = blk->entries[i];
-      if (!ConsumeVarint(data, payload_size, &off, &shared) ||
-          !ConsumeVarint(data, payload_size, &off, &suffix) ||
-          (i == 0 ? shared != 0 : shared > blk->entries[i - 1].key.size()) ||
-          suffix > payload_size - off || shared > kMaxDecodedBlockBytes ||
-          suffix > kMaxDecodedBlockBytes - shared ||
-          decoded_payload_bytes > kMaxDecodedBlockBytes - (shared + suffix)) {
-        return Status::kCorrupt;
-      }
-      if (i > 0) {
-        entry.key.assign(blk->entries[i - 1].key, 0, shared);
-      }
-      entry.key.append(data + off, suffix);
-      off += suffix;
-      decoded_payload_bytes += entry.key.size();
-      if (!ConsumeVarint(data, payload_size, &off, &value_len) ||
-          value_len > payload_size - off ||
-          value_len > kMaxDecodedBlockBytes - decoded_payload_bytes) {
-        return Status::kCorrupt;
-      }
-      entry.value.assign(data + off, value_len);
-      off += value_len;
-      decoded_payload_bytes += entry.value.size();
-      if (!ConsumeVarint(data, payload_size, &off, &packed)) {
-        return Status::kCorrupt;
-      }
-      const int64_t delta = UnZigZag(packed >> 1U);
-      // Keys must not descend inside a block (Find binary-searches).
-      if (__builtin_add_overflow(lsn, delta, &lsn) || lsn < 0 ||
-          (i > 0 && entry.key < blk->entries[i - 1].key)) {
-        return Status::kCorrupt;
-      }
-      entry.committed_lsn = static_cast<lsn_t>(lsn);
-      entry.deleted = (packed & 1U) != 0;
-      bytes += entry.key.size() + entry.value.size();
-    }
-    if (off != payload_size) {
-      return Status::kCorrupt;
-    }
-    blk->approx_bytes = bytes;
-    return std::shared_ptr<const DecodedLsmBlock>(std::move(blk));
-  }
+  int64_t lsn = 0;
   for (uint32_t i = 0; i < count; ++i) {
-    uint64_t elsn = 0;
-    uint8_t del = 0;
-    if (!ConsumeLe(raw.data(), payload_size, &off, &elsn) ||
-        !ConsumeLe(raw.data(), payload_size, &off, &del) ||
-        !ConsumeString(raw.data(), payload_size, &off, &blk->entries[i].key) ||
-        !ConsumeString(raw.data(), payload_size, &off,
-                       &blk->entries[i].value)) {
-      return Status::kCorrupt;
+    LsmRunEntry& e = blk->entries[i];
+    if (v2) {
+      uint64_t sh = 0, suf = 0, vlen = 0, packed = 0;
+      const string_view prev = i == 0 ? string_view{} : blk->entries[i - 1].key;
+      RETURN_IF_FAIL(Ok(GetVar(&sv, {&sh, &suf}) && sh <= prev.size() &&
+                        suf <= sv.size()));
+      e.key.assign(prev.substr(0, static_cast<size_t>(sh)));
+      e.key.append(sv.substr(0, static_cast<size_t>(suf)));
+      sv.remove_prefix(static_cast<size_t>(suf));
+      RETURN_IF_FAIL(Ok(GetVar(&sv, {&vlen}) && GetSlice(&sv, vlen, &e.value) &&
+                        GetVar(&sv, {&packed})));
+      const uint64_t u = packed >> 1U;
+      const auto delta =
+          static_cast<int64_t>(u >> 1U) ^ -static_cast<int64_t>(u & 1U);
+      RETURN_IF_FAIL(Ok(!__builtin_add_overflow(lsn, delta, &lsn) && lsn >= 0 &&
+                        (i == 0 || e.key >= prev)));
+      e.committed_lsn = static_cast<lsn_t>(lsn);
+      e.deleted = (packed & 1U) != 0;
+    } else {
+      uint64_t elsn = 0;
+      uint8_t del = 0;
+      RETURN_IF_FAIL(Ok(GetLe(&sv, &elsn, &del) && GetStr(&sv, &e.key) &&
+                        GetStr(&sv, &e.value)));
+      e.committed_lsn = elsn;
+      e.deleted = del != 0;
     }
-    const size_t entry_bytes =
-        blk->entries[i].key.size() + blk->entries[i].value.size();
-    if (entry_bytes > kMaxDecodedBlockBytes - decoded_payload_bytes) {
-      return Status::kCorrupt;
-    }
-    decoded_payload_bytes += entry_bytes;
-    blk->entries[i].committed_lsn = elsn;
-    blk->entries[i].deleted = (del != 0);
-    bytes += entry_bytes;
+    bytes += e.key.size() + e.value.size();
   }
-  if (off != payload_size) {
-    return Status::kCorrupt;
-  }
+  RETURN_IF_FAIL(Ok(sv.empty()));
   blk->approx_bytes = bytes;
-  return std::shared_ptr<const DecodedLsmBlock>(std::move(blk));
+  return BlockPtr(std::move(blk));
 }
-
 }  // namespace
 
 const EvictedPageDesc* EvictedPageTable::Find(page_id_t pid) const noexcept {
-  const page_id_t chunk_id = pid >> kChunkBits;
-  const auto it = chunks_.find(chunk_id);
-  if (it == chunks_.end() || it->second == nullptr) {
+  const auto it = chunks_.find(pid >> kChunkBits);
+  if (it == chunks_.end() || !it->second) {
     return nullptr;
   }
-  const EvictedPageDesc& slot = it->second->slots[pid & kChunkMask];
-  return slot.disk_offset != RowPage::kInvalidDiskOffset ? &slot : nullptr;
+  const auto& s = it->second->slots[pid & kChunkMask];
+  return s.disk_offset != kNoDisk ? &s : nullptr;
 }
-
 ssize_t EvictedPageTable::Set(page_id_t pid, const EvictedPageDesc& desc) {
-  const page_id_t chunk_id = pid >> kChunkBits;
-  const bool invalid = desc.disk_offset == RowPage::kInvalidDiskOffset;
-  auto it = chunks_.try_emplace(chunk_id, nullptr).first;
-  ssize_t delta = 0;
-  if (it->second == nullptr) {
-    if (invalid) {
-      // Nothing to invalidate and no chunk to hold an invalid descriptor.
-      // Allocating one would strand a 4 KiB chunk: the slot stays invalid so
-      // Erase returns {false, 0} and never reclaims it until Clear().
-      chunks_.erase(it);
-      return 0;
-    }
-    it->second = std::make_unique<Chunk>();
-    delta = static_cast<ssize_t>(sizeof(Chunk));
+  if (desc.disk_offset == kNoDisk) {
+    return Erase(pid).second;
   }
-  EvictedPageDesc& slot = it->second->slots[pid & kChunkMask];
-  const bool was_valid = slot.disk_offset != RowPage::kInvalidDiskOffset;
-  const bool now_valid = desc.disk_offset != RowPage::kInvalidDiskOffset;
-  if (!was_valid && now_valid) {
-    ++it->second->count;
+  auto& c = chunks_[pid >> kChunkBits];
+  ssize_t d = 0;
+  if (!c) {
+    c = std::make_unique<Chunk>();
+    d = static_cast<ssize_t>(sizeof(Chunk));
+  }
+  auto& s = c->slots[pid & kChunkMask];
+  if (s.disk_offset == kNoDisk) {
+    ++c->count;
     ++total_entries_;
-  } else if (was_valid && !now_valid) {
-    // T4184: invalidating an occupied slot through Set must undo the
-    // original insert's bookkeeping; without this, Count() overstates the
-    // live entries and Erase's count==0 chunk reclamation never fires,
-    // so chunks leak monotonically.
-    --it->second->count;
-    --total_entries_;
   }
-  slot = desc;
-  if (was_valid && !now_valid && it->second->count == 0) {
-    // Last live slot invalidated: reclaim the now-empty chunk here as well,
-    // mirroring Erase's count==0 path, so Bytes()/memory stay accurate.
-    chunks_.erase(it);
-    delta -= static_cast<ssize_t>(sizeof(Chunk));
-  }
-  return delta;
+  return s = desc, d;
 }
-
 std::pair<bool, ssize_t> EvictedPageTable::Erase(page_id_t pid) noexcept {
-  const page_id_t chunk_id = pid >> kChunkBits;
-  const auto it = chunks_.find(chunk_id);
-  if (it == chunks_.end() || it->second == nullptr) {
+  const auto it = chunks_.find(pid >> kChunkBits);
+  if (it == chunks_.end() || !it->second ||
+      it->second->slots[pid & kChunkMask].disk_offset == kNoDisk) {
     return {false, 0};
   }
-  EvictedPageDesc& slot = it->second->slots[pid & kChunkMask];
-  if (slot.disk_offset == RowPage::kInvalidDiskOffset) {
-    return {false, 0};
-  }
-  slot = EvictedPageDesc{};
-  if (total_entries_ > 0) {
-    --total_entries_;
-  }
-  if (it->second->count > 0) {
-    --it->second->count;
-  }
-  if (it->second->count == 0) {
-    chunks_.erase(it);
-    return {true, -static_cast<ssize_t>(sizeof(Chunk))};
+  auto& c = *it->second;
+  c.slots[pid & kChunkMask] = EvictedPageDesc{};
+  total_entries_ -= total_entries_ > 0 ? 1 : 0;
+  c.count -= c.count > 0 ? 1 : 0;
+  if (c.count == 0) {
+    return chunks_.erase(it),
+           std::pair{true, -static_cast<ssize_t>(sizeof(Chunk))};
   }
   return {true, 0};
 }
-
 void EvictedPageTable::NextBatchAfter(
-    page_id_t after_pid, size_t limit,
+    page_id_t after, size_t limit,
     std::vector<std::pair<page_id_t, EvictedPageDesc>>* out) const {
   out->clear();
-  if (limit == 0 || after_pid == std::numeric_limits<page_id_t>::max()) {
-    // Only max itself has no successor. Rejecting max-1 here would skip the
-    // descriptor at max (start_chunk/first_slot below handle max-1 without
-    // overflowing after_pid + 1), silently dropping it from checkpoint and
-    // eviction scans.
+  if (limit == 0 || after == kMaxPid) {
     return;
   }
-  const page_id_t start_chunk = (after_pid + 1) >> kChunkBits;
-  for (auto it = chunks_.lower_bound(start_chunk); it != chunks_.end(); ++it) {
-    if (it->second == nullptr || it->second->count == 0) {
+  for (auto it = chunks_.lower_bound((after + 1) >> kChunkBits);
+       it != chunks_.end(); ++it) {
+    const auto& c = it->second;
+    if (!c || c->count == 0) {
       continue;
     }
     const page_id_t base = it->first << kChunkBits;
-    const size_t first_slot =
-        base <= after_pid ? static_cast<size_t>((after_pid - base) + 1) : 0U;
-    for (size_t s = first_slot; s < kChunkSize; ++s) {
-      const EvictedPageDesc& slot = it->second->slots[s];
-      if (slot.disk_offset != RowPage::kInvalidDiskOffset) {
-        out->emplace_back(base | static_cast<page_id_t>(s), slot);
+    for (size_t s = base <= after ? (after - base) + 1 : 0U; s < kChunkSize;
+         ++s) {
+      if (const auto& sl = c->slots[s]; sl.disk_offset != kNoDisk) {
+        out->emplace_back(base | static_cast<page_id_t>(s), sl);
         if (out->size() >= limit) {
           return;
         }
@@ -594,387 +403,191 @@ void EvictedPageTable::NextBatchAfter(
     }
   }
 }
-
-void EvictedPageTable::Clear() noexcept {
-  chunks_.clear();
-  total_entries_ = 0;
-}
-
+void EvictedPageTable::Clear() noexcept { chunks_.clear(), total_entries_ = 0; }
 void BoundedFreeIdSet::Insert(page_id_t pid) {
-  if (pid == 0 || pid == std::numeric_limits<page_id_t>::max()) {
+  if (pid == 0 || pid == kMaxPid) {
     return;
   }
   auto next = by_lo_.upper_bound(pid);
-  bool merge_left = false;
-  std::map<page_id_t, page_id_t>::iterator prev;
+  page_id_t lo = pid, hi = pid;
   if (next != by_lo_.begin()) {
-    prev = std::prev(next);
+    auto prev = std::prev(next);
     if (prev->second >= pid) {
       return;
     }
-    merge_left = (prev->second + 1 == pid);
+    if (prev->second + 1 == pid) {
+      lo = prev->first;
+      by_lo_.erase(prev);
+    }
   }
-  const bool merge_right = (next != by_lo_.end() && pid + 1 == next->first);
-  if (merge_left && merge_right) {
-    prev->second = next->second;
+  if (next != by_lo_.end() && pid + 1 == next->first) {
+    hi = next->second;
     by_lo_.erase(next);
-  } else if (merge_left) {
-    prev->second = pid;
-  } else if (merge_right) {
-    const page_id_t hi = next->second;
-    by_lo_.erase(next);
-    by_lo_.emplace(pid, hi);
-  } else {
-    by_lo_.emplace(pid, pid);
   }
-  if (by_lo_.size() > kMaxRanges) {
-    by_lo_.erase(by_lo_.begin());
-  }
+  by_lo_.emplace(lo, hi);
+  TrimRanges(by_lo_);
 }
-
 void BoundedFreeIdSet::Erase(page_id_t pid) {
-  auto it = by_lo_.upper_bound(pid);
-  if (it == by_lo_.begin()) {
+  const auto it = FindCovering(by_lo_, pid);
+  if (it == by_lo_.end()) {
     return;
   }
-  --it;
-  if (pid > it->second) {
-    return;
-  }
-  const page_id_t lo = it->first;
   const page_id_t hi = it->second;
-  if (lo == pid && hi == pid) {
+  if (it->first == pid) {
     by_lo_.erase(it);
-  } else if (lo == pid) {
-    by_lo_.erase(it);
-    if (pid == std::numeric_limits<page_id_t>::max()) {
-      return;
-    }
-    by_lo_.emplace(pid + 1, hi);
-  } else if (hi == pid) {
-    it->second = pid - 1;
   } else {
     it->second = pid - 1;
-    if (pid == std::numeric_limits<page_id_t>::max()) {
-      return;
-    }
-    by_lo_.emplace(pid + 1, hi);
   }
-  // A middle split grows the range count by one; enforce the same bound as
-  // Insert/LoadRanges (drop the lowest range) so a checkpoint snapshot can
-  // never exceed kMaxRanges and be rejected as kCorrupt on the next load.
-  if (by_lo_.size() > kMaxRanges) {
-    by_lo_.erase(by_lo_.begin());
+  if (pid < hi) {
+    by_lo_.emplace(pid + 1, hi);
+    TrimRanges(by_lo_);
   }
 }
-
 bool BoundedFreeIdSet::TryPop(page_id_t* pid_out) noexcept {
   while (!by_lo_.empty()) {
     auto it = std::prev(by_lo_.end());
-    if (it->second == 0) {
-      // pid 0 is reserved/invalid; Insert and LoadRanges exclude it, but a
-      // malformed range can still reach here (e.g. a crafted checkpoint).
-      // Drop it instead of handing 0 to AllocateNewPage.
-      by_lo_.erase(it);
-      continue;
-    }
-    if (it->second == std::numeric_limits<page_id_t>::max()) {
-      // UINT64_MAX is the invalid-page sentinel; never hand it out.
-      if (it->first == it->second) {
-        by_lo_.erase(it);
-      } else {
-        --it->second;
-      }
-      continue;
-    }
-    *pid_out = it->second;
-    if (it->first == it->second) {
+    const page_id_t pid = it->second;
+    if (it->first == pid) {
       by_lo_.erase(it);
     } else {
       --it->second;
     }
-    return true;
+    if (pid != 0 && pid != kMaxPid) {
+      return *pid_out = pid, true;
+    }
   }
   return false;
 }
-
 bool BoundedFreeIdSet::Contains(page_id_t pid) const noexcept {
-  auto it = by_lo_.upper_bound(pid);
-  if (it == by_lo_.begin()) {
-    return false;
-  }
-  --it;
-  return pid >= it->first && pid <= it->second;
+  return FindCovering(by_lo_, pid) != by_lo_.end();
 }
-
 void BoundedFreeIdSet::LoadRanges(
     std::span<const std::pair<page_id_t, page_id_t>> ranges) {
   by_lo_.clear();
   for (const auto& [lo, hi] : ranges) {
-    if (lo != 0 && hi != std::numeric_limits<page_id_t>::max() && lo <= hi) {
+    if (lo != 0 && hi != kMaxPid && lo <= hi) {
       by_lo_.emplace(lo, hi);
-      if (by_lo_.size() > kMaxRanges) {
-        by_lo_.erase(by_lo_.begin());
-      }
+      TrimRanges(by_lo_);
     }
   }
 }
-
-const LsmRunEntry* DecodedLsmBlock::Find(std::string_view key) const noexcept {
-  auto it = std::lower_bound(
-      entries.begin(), entries.end(), key,
-      [](const LsmRunEntry& e, std::string_view k) { return e.key < k; });
-  if (it != entries.end() && it->key == key) {
-    return &*it;
-  }
-  return nullptr;
+const LsmRunEntry* DecodedLsmBlock::Find(string_view key) const noexcept {
+  const auto it = std::ranges::lower_bound(entries, key, {}, &LsmRunEntry::key);
+  return (it != entries.end() && it->key == key) ? &*it : nullptr;
 }
-
-namespace {
-std::atomic<uint64_t> g_sieve_lsm_hits{0};
-std::atomic<uint64_t> g_sieve_lsm_evictions{0};
-}  // namespace
-
-bool LsmBlockCache::SieveEnabled() noexcept {
-  const char* env = std::getenv("TINYLAMB_DISABLE_SIEVE_LSM_CACHE");
-  if (env == nullptr || env[0] == '\0') {
-    return true;
-  }
-  return !(env[0] == '1' || env[0] == 't' || env[0] == 'T');
-}
-
-uint64_t LsmBlockCache::SieveHits() noexcept {
-  return g_sieve_lsm_hits.load(std::memory_order_relaxed);
-}
-
-uint64_t LsmBlockCache::SieveEvictions() noexcept {
-  return g_sieve_lsm_evictions.load(std::memory_order_relaxed);
-}
-
-void LsmBlockCache::ResetSieveStats() noexcept {
-  g_sieve_lsm_hits.store(0, std::memory_order_relaxed);
-  g_sieve_lsm_evictions.store(0, std::memory_order_relaxed);
-}
-
 LsmBlockCache::~LsmBlockCache() { Clear(); }
-
-void LsmBlockCache::ReserveStorageBytes(size_t bytes, size_t* normal_out,
-                                        size_t* emergency_out) noexcept {
-  if (bytes == 0) {
-    return;
-  }
-  if (ProcessMemoryBudget::Global().TryReserve(MemoryPoolKind::kStorage, bytes,
-                                               /*respect_soft_limit=*/false)) {
-    *normal_out += bytes;
-    return;
-  }
-  // T1835: centrally capped; if both normal and emergency reservations are
-  // rejected, leave the entry untracked so eviction/clear never refunds
-  // bytes that were not reserved (which would subtract another owner's usage).
-  if (ProcessMemoryBudget::Global().ReserveEmergency(MemoryPoolKind::kStorage,
-                                                     bytes)) {
-    *emergency_out += bytes;
-  }
-}
-
-void LsmBlockCache::ReleaseStorageBytes(size_t normal_bytes,
-                                        size_t emergency_bytes) noexcept {
-  if (emergency_bytes > 0) {
-    ProcessMemoryBudget::Global().ReleaseEmergency(MemoryPoolKind::kStorage,
-                                                   emergency_bytes);
-  }
-  if (normal_bytes > 0) {
-    ProcessMemoryBudget::Global().Release(MemoryPoolKind::kStorage,
-                                          normal_bytes);
-  }
-}
-
-size_t LsmBlockCache::EvictOneLocked(bool use_sieve) noexcept {
-  if (queue_.empty()) {
-    return 0;
-  }
-  std::list<QueueNode>::iterator victim_it;
-  if (use_sieve) {
-    auto o = (hand_ == queue_.end()) ? std::prev(queue_.end()) : hand_;
-    while (o->visited) {
-      o->visited = false;
-      o = (o == queue_.begin()) ? std::prev(queue_.end()) : std::prev(o);
-    }
-    hand_ = (o == queue_.begin()) ? queue_.end() : std::prev(o);
-    victim_it = o;
-    g_sieve_lsm_evictions.fetch_add(1, std::memory_order_relaxed);
-  } else {
-    victim_it = std::prev(queue_.end());
-    if (hand_ == victim_it) {
-      hand_ = (victim_it == queue_.begin()) ? queue_.end() : std::prev(victim_it);
+void LsmBlockCache::ReserveStorageBytes(size_t bytes, size_t* norm,
+                                        size_t* em) noexcept {
+  if (bytes != 0) {
+    if (Budget::Global().TryReserve(kStorage, bytes, false)) {
+      *norm += bytes;
+    } else if (Budget::Global().ReserveEmergency(kStorage, bytes)) {
+      *em += bytes;
     }
   }
-  const CacheKey victim = victim_it->key;
-  queue_.erase(victim_it);
-  auto vit = map_.find(victim);
-  if (vit == map_.end()) {
-    return 0;
+}
+void LsmBlockCache::ReleaseStorageBytes(size_t norm, size_t em) noexcept {
+  if (em > 0) {
+    Budget::Global().ReleaseEmergency(kStorage, em);
   }
-  const size_t vb = vit->second.bytes;
-  const size_t norm_rel = std::min(vit->second.normal_bytes, normal_bytes_);
-  const size_t em_rel =
-      std::min(vit->second.emergency_bytes, emergency_bytes_);
-  map_.erase(vit);
-  cached_bytes_.fetch_sub(vb, std::memory_order_relaxed);
-  normal_bytes_ -= norm_rel;
-  emergency_bytes_ -= em_rel;
-  ReleaseStorageBytes(norm_rel, em_rel);
+  if (norm > 0) {
+    Budget::Global().Release(kStorage, norm);
+  }
+}
+size_t LsmBlockCache::EraseEntryLocked(
+    std::unordered_map<CacheKey, Entry, CacheKeyHash>::iterator it) noexcept {
+  const size_t vb = it->second.bytes,
+               norm = std::min(it->second.normal_bytes, normal_bytes_),
+               em = std::min(it->second.emergency_bytes, emergency_bytes_);
+  map_.erase(it);
+  cached_bytes_.fetch_sub(vb, kRel);
+  normal_bytes_ -= norm;
+  emergency_bytes_ -= em;
+  ReleaseStorageBytes(norm, em);
   return vb;
 }
-
-StatusOr<std::shared_ptr<const DecodedLsmBlock>> LsmBlockCache::GetOrLoad(
-    int fd, std::mutex& file_mu, uint64_t run_id, uint32_t block_idx,
-    const LsmRunBlockMeta& meta, size_t limit_bytes, bool populate_cache) try {
+StatusOr<BlockPtr> LsmBlockCache::GetOrLoad(int fd, std::mutex& file_mu,
+                                            uint64_t run_id, uint32_t block_idx,
+                                            const LsmRunBlockMeta& meta,
+                                            size_t limit_bytes,
+                                            bool populate_cache) try {
   const CacheKey key{.run_id = run_id, .block_idx = block_idx};
-  const bool use_sieve = SieveEnabled();
   {
     std::scoped_lock lk(mu_);
-    if (auto it = map_.find(key); it != map_.end()) {
-      if (use_sieve) {
-        if (!it->second.queue_it->visited) {
-          it->second.queue_it->visited = true;
-        }
-        g_sieve_lsm_hits.fetch_add(1, std::memory_order_relaxed);
-      } else {
-        if (hand_ == it->second.queue_it) {
-          hand_ = (it->second.queue_it == queue_.begin())
-                      ? queue_.end()
-                      : std::prev(it->second.queue_it);
-        }
-        queue_.splice(queue_.begin(), queue_, it->second.queue_it);
-      }
-      return it->second.block;
+    if (const auto it = map_.find(key); it != map_.end()) {
+      return lru_.splice(lru_.end(), lru_, it->second.lru_it), it->second.block;
     }
   }
-  ASSIGN_OR_RETURN(std::shared_ptr<const DecodedLsmBlock>, loaded,
-                   LoadAndDecodeLsmBlock(fd, file_mu, meta));
-  if (!populate_cache || limit_bytes == 0 ||
-      loaded->approx_bytes > limit_bytes) {
+  ASSIGN_OR_RETURN(BlockPtr, loaded, LoadAndDecodeLsmBlock(fd, file_mu, meta));
+  const size_t eb = loaded->approx_bytes;
+  if (!populate_cache || limit_bytes == 0 || eb > limit_bytes) {
     return loaded;
   }
-  const size_t entry_bytes = loaded->approx_bytes;
+  std::list<CacheKey> node{key};
   std::scoped_lock lk(mu_);
-  if (auto it = map_.find(key); it != map_.end()) {
-    if (use_sieve) {
-      it->second.queue_it->visited = true;
-      g_sieve_lsm_hits.fetch_add(1, std::memory_order_relaxed);
-    } else {
-      if (hand_ == it->second.queue_it) {
-        hand_ = (it->second.queue_it == queue_.begin())
-                    ? queue_.end()
-                    : std::prev(it->second.queue_it);
-      }
-      queue_.splice(queue_.begin(), queue_, it->second.queue_it);
+  if (const auto it = map_.find(key); it != map_.end()) {
+    return lru_.splice(lru_.end(), lru_, it->second.lru_it), it->second.block;
+  }
+  while (cached_bytes_.load(kRel) > limit_bytes - eb && !lru_.empty()) {
+    const auto v = lru_.front();
+    lru_.pop_front();
+    if (auto it = map_.find(v); it != map_.end()) {
+      EraseEntryLocked(it);
     }
-    return it->second.block;
   }
-  while (cached_bytes_.load(std::memory_order_relaxed) >
-             limit_bytes - entry_bytes &&
-         !queue_.empty()) {
-    EvictOneLocked(use_sieve);
-  }
-  queue_.emplace_front(key);
-  std::unordered_map<CacheKey, Entry, CacheKeyHash>::iterator inserted_it;
-  try {
-    const auto [it, inserted] =
-        map_.emplace(key, Entry{.block = loaded,
-                                .bytes = entry_bytes,
-                                .normal_bytes = 0,
-                                .emergency_bytes = 0,
-                                .queue_it = queue_.begin()});
-    if (!inserted) {
-      queue_.pop_front();
-      if (use_sieve) {
-        it->second.queue_it->visited = true;
-      } else {
-        queue_.splice(queue_.begin(), queue_, it->second.queue_it);
-      }
-      return it->second.block;
-    }
-    inserted_it = it;
-  } catch (...) {
-    queue_.pop_front();
-    throw;
-  }
-  // Publish accounting only after both cache containers own the entry.
-  size_t entry_normal = 0;
-  size_t entry_emergency = 0;
-  ReserveStorageBytes(entry_bytes, &entry_normal, &entry_emergency);
-  inserted_it->second.normal_bytes = entry_normal;
-  inserted_it->second.emergency_bytes = entry_emergency;
-  normal_bytes_ += entry_normal;
-  emergency_bytes_ += entry_emergency;
-  cached_bytes_.fetch_add(entry_bytes, std::memory_order_relaxed);
+  Entry& ent = map_.emplace(key, Entry{.block = loaded,
+                                       .bytes = eb,
+                                       .normal_bytes = 0,
+                                       .emergency_bytes = 0,
+                                       .lru_it = node.begin()})
+                   .first->second;
+  lru_.splice(lru_.end(), node);
+  ReserveStorageBytes(eb, &ent.normal_bytes, &ent.emergency_bytes);
+  normal_bytes_ += ent.normal_bytes;
+  emergency_bytes_ += ent.emergency_bytes;
+  cached_bytes_.fetch_add(eb, kRel);
   return loaded;
 } catch (...) {
   return StatusFromCurrentException("LSM block cache load failed");
 }
-
-size_t LsmBlockCache::EvictToTarget(size_t target_bytes,
+size_t LsmBlockCache::EvictToTarget(size_t target,
                                     bool try_lock_only) noexcept {
   std::unique_lock<std::mutex> lk(mu_, std::defer_lock);
-  if (try_lock_only) {
-    if (!lk.try_lock()) {
-      return 0;
-    }
-  } else {
-    lk.lock();
+  if (try_lock_only ? !lk.try_lock() : (lk.lock(), false)) {
+    return 0;
   }
-  const bool use_sieve = SieveEnabled();
   size_t freed = 0;
-  while (cached_bytes_.load(std::memory_order_relaxed) > target_bytes &&
-         !queue_.empty()) {
-    freed += EvictOneLocked(use_sieve);
+  while (cached_bytes_.load(kRel) > target && !lru_.empty()) {
+    const auto v = lru_.front();
+    lru_.pop_front();
+    if (auto it = map_.find(v); it != map_.end()) {
+      freed += EraseEntryLocked(it);
+    }
   }
   return freed;
 }
-
 void LsmBlockCache::InvalidateRun(uint64_t run_id) noexcept {
   std::scoped_lock lk(mu_);
-  for (auto it = queue_.begin(); it != queue_.end();) {
-    if (it->key.run_id == run_id) {
-      if (hand_ == it) {
-        hand_ = (it == queue_.begin()) ? queue_.end() : std::prev(it);
-      }
-      auto mit = map_.find(it->key);
-      if (mit != map_.end()) {
-        const size_t vb = mit->second.bytes;
-        const size_t norm_rel =
-            std::min(mit->second.normal_bytes, normal_bytes_);
-        const size_t em_rel =
-            std::min(mit->second.emergency_bytes, emergency_bytes_);
-        map_.erase(mit);
-        cached_bytes_.fetch_sub(vb, std::memory_order_relaxed);
-        normal_bytes_ -= norm_rel;
-        emergency_bytes_ -= em_rel;
-        ReleaseStorageBytes(norm_rel, em_rel);
-      }
-      it = queue_.erase(it);
-    } else {
-      ++it;
+  std::erase_if(lru_, [&](const CacheKey& k) {
+    if (k.run_id != run_id) {
+      return false;
     }
-  }
+    if (auto mit = map_.find(k); mit != map_.end()) {
+      EraseEntryLocked(mit);
+    }
+    return true;
+  });
 }
-
 void LsmBlockCache::Clear() noexcept {
   std::scoped_lock lk(mu_);
   cached_bytes_.exchange(0, std::memory_order_acq_rel);
-  const size_t norm = std::exchange(normal_bytes_, 0);
-  const size_t em = std::exchange(emergency_bytes_, 0);
   map_.clear();
-  queue_.clear();
-  hand_ = queue_.end();
-  ReleaseStorageBytes(norm, em);
+  lru_.clear();
+  ReleaseStorageBytes(std::exchange(normal_bytes_, 0),
+                      std::exchange(emergency_bytes_, 0));
 }
-
 LsmRunCursor::LsmRunCursor(int fd, std::mutex& file_mu, LsmBlockCache& cache,
-                           uint64_t run_id,
-                           std::span<const LsmRunBlockMeta> blocks,
+                           uint64_t run_id, MetaSpan blocks,
                            size_t cache_limit_bytes, bool populate_cache,
                            uint32_t first_block)
     : fd_(fd),
@@ -985,169 +598,142 @@ LsmRunCursor::LsmRunCursor(int fd, std::mutex& file_mu, LsmBlockCache& cache,
       first_block_(first_block),
       cache_limit_bytes_(cache_limit_bytes),
       populate_cache_(populate_cache) {}
-
+void LsmRunCursor::ResetPosition(size_t bidx) noexcept {
+  block_.reset();
+  block_idx_ = bidx;
+  entry_idx_ = 0;
+}
 Status LsmRunCursor::LoadBlock(size_t bidx) {
   if (bidx >= blocks_.size()) {
-    block_.reset();
-    block_idx_ = blocks_.size();
-    entry_idx_ = 0;
-    return Status::kSuccess;
+    return ResetPosition(blocks_.size()), kOk;
   }
   ASSIGN_OR_RETURN(
-      std::shared_ptr<const DecodedLsmBlock>, decoded,
+      BlockPtr, dec,
       cache_.GetOrLoad(fd_, file_mu_, run_id_,
                        first_block_ + static_cast<uint32_t>(bidx),
                        blocks_[bidx], cache_limit_bytes_, populate_cache_));
-  block_ = std::move(decoded);
+  block_ = std::move(dec);
   block_idx_ = bidx;
   entry_idx_ = 0;
-  return Status::kSuccess;
+  return kOk;
 }
-
 Status LsmRunCursor::SeekToFirst() { return LoadBlock(0); }
-
-Status LsmRunCursor::Seek(std::string_view key) {
-  auto it = std::lower_bound(blocks_.begin(), blocks_.end(), key,
-                             [](const LsmRunBlockMeta& b, std::string_view k) {
-                               return b.last_key < k;
-                             });
-  if (it == blocks_.end()) {
-    block_.reset();
-    block_idx_ = blocks_.size();
-    entry_idx_ = 0;
-    return Status::kSuccess;
+Status LsmRunCursor::SeekToLast() { return PrevNonEmptyFrom(blocks_.size()); }
+Status LsmRunCursor::PrevNonEmptyFrom(size_t bidx) {
+  while (bidx > 0) {
+    RETURN_IF_FAIL(LoadBlock(--bidx));
+    if (block_ != nullptr && !block_->entries.empty()) {
+      return entry_idx_ = block_->entries.size() - 1, kOk;
+    }
   }
-  const auto bidx = static_cast<size_t>(std::distance(blocks_.begin(), it));
+  return ResetPosition(0), kOk;
+}
+Status LsmRunCursor::Seek(string_view key) {
+  const size_t bidx = FindBlock(blocks_, key);
   RETURN_IF_FAIL(LoadBlock(bidx));
   if (block_ == nullptr) {
-    return Status::kSuccess;
+    return kOk;
   }
-  auto eit = std::lower_bound(
-      block_->entries.begin(), block_->entries.end(), key,
-      [](const LsmRunEntry& e, std::string_view k) { return e.key < k; });
-  entry_idx_ = static_cast<size_t>(std::distance(block_->entries.begin(), eit));
-  if (entry_idx_ >= block_->entries.size()) {
-    return LoadBlock(bidx + 1);
-  }
-  return Status::kSuccess;
+  const auto& es = block_->entries;
+  entry_idx_ = static_cast<size_t>(
+      std::ranges::lower_bound(es, key, {}, &LsmRunEntry::key) - es.begin());
+  return entry_idx_ >= es.size() ? LoadBlock(bidx + 1) : Status(kOk);
 }
-
+Status LsmRunCursor::SeekForPrev(string_view key) {
+  const size_t bidx = FindBlock(blocks_, key);
+  if (bidx == blocks_.size()) {
+    return PrevNonEmptyFrom(bidx);
+  }
+  RETURN_IF_FAIL(LoadBlock(bidx));
+  if (block_ != nullptr) {
+    const auto& es = block_->entries;
+    const auto eit = std::ranges::upper_bound(es, key, {}, &LsmRunEntry::key);
+    if (eit != es.begin()) {
+      return entry_idx_ = static_cast<size_t>(eit - es.begin()) - 1, kOk;
+    }
+  }
+  return PrevNonEmptyFrom(bidx);
+}
 Status LsmRunCursor::Next() {
   if (block_ == nullptr) {
-    return Status::kSuccess;
+    return kOk;
   }
-  ++entry_idx_;
-  if (entry_idx_ >= block_->entries.size()) {
-    return LoadBlock(block_idx_ + 1);
-  }
-  return Status::kSuccess;
+  return ++entry_idx_ >= block_->entries.size() ? LoadBlock(block_idx_ + 1)
+                                                : Status(kOk);
 }
-
+Status LsmRunCursor::Prev() {
+  if (block_ == nullptr) {
+    return kOk;
+  }
+  return entry_idx_ > 0 ? (--entry_idx_, Status(kOk))
+                        : PrevNonEmptyFrom(block_idx_);
+}
 Status WriteLsmRunStream(int fd, std::mutex& file_mu, uint64_t* append_offset,
                          const std::function<bool(LsmRunEntry*)>& next_entry,
-                         std::vector<LsmRunBlockMeta>* blocks_out,
-                         uint64_t* entry_count_out, bool* has_tombstones_out) {
-  // Initialize all outputs up front like MergeLsmSourcesToFd, so an early
-  // failure cannot leave stale metadata in caller-owned variables.
-  blocks_out->clear();
-  *entry_count_out = 0;
-  *has_tombstones_out = false;
-  LsmRunStreamWriter writer(fd, file_mu, append_offset, blocks_out);
-  LsmRunEntry entry;
-  while (next_entry(&entry)) {
-    RETURN_IF_FAIL(writer.Add(entry));
-  }
-  return writer.Finish(entry_count_out, has_tombstones_out);
+                         MetaVec* blocks_out, uint64_t* count_out,
+                         bool* has_tombstones_out) {
+  return WriteRunLoop(
+      fd, file_mu, append_offset, blocks_out, count_out, has_tombstones_out,
+      [&](LsmRunEntry* e, bool* more) { return *more = next_entry(e), kOk; });
 }
-
 Status MergeLsmSourcesToFd(
     int in_fd, std::mutex& in_file_mu, int out_fd, std::mutex& out_file_mu,
     uint64_t* out_append_offset, LsmBlockCache& cache,
     std::span<const LsmRunSpec> runs,
     const std::function<bool(LsmRunEntry*)>& next_mem_entry,
-    bool drop_tombstones, std::vector<LsmRunBlockMeta>* blocks_out,
-    uint64_t* entry_count_out, bool* has_tombstones_out) {
-  blocks_out->clear();
-  *entry_count_out = 0;
-  *has_tombstones_out = false;
-
+    bool drop_tombstones, MetaVec* blocks_out, uint64_t* count_out,
+    bool* has_tombstones_out) {
+  using Item = std::pair<string_view, size_t>;
+  auto cmp = [](const Item& a, const Item& b) {
+    return a.first != b.first ? a.first > b.first : a.second < b.second;
+  };
+  std::priority_queue<Item, std::vector<Item>, decltype(cmp)> pq(cmp);
   std::vector<LsmRunCursor> cursors;
   cursors.reserve(runs.size());
   for (const LsmRunSpec& r : runs) {
-    cursors.emplace_back(in_fd, in_file_mu, cache, r.run_id, r.blocks, 0,
-                         /*populate_cache=*/false);
+    cursors.emplace_back(r.fd >= 0 ? r.fd : in_fd, in_file_mu, cache, r.run_id,
+                         r.blocks, 0, false);
     RETURN_IF_FAIL(cursors.back().SeekToFirst());
+    if (cursors.back().Valid()) {
+      pq.emplace(cursors.back().Current().key, cursors.size() - 1);
+    }
   }
-
-  const size_t mem_source_id = runs.size();
+  const size_t mem_id = runs.size();
   LsmRunEntry mem_cur;
-  bool mem_valid = next_mem_entry ? next_mem_entry(&mem_cur) : false;
-
-  struct HeapItem {
-    std::string_view key;
-    size_t source_id{0};
-  };
-  // Min-heap by key ascending; on equal keys, HIGHEST source_id (newest) first.
-  auto cmp = [](const HeapItem& a, const HeapItem& b) {
-    const int c = a.key.compare(b.key);
-    if (c != 0) {
-      return c > 0;
-    }
-    return a.source_id < b.source_id;
-  };
-  std::priority_queue<HeapItem, std::vector<HeapItem>, decltype(cmp)> pq(cmp);
-
-  for (size_t i = 0; i < cursors.size(); ++i) {
-    if (cursors[i].Valid()) {
-      pq.push(HeapItem{.key = cursors[i].Current().key, .source_id = i});
-    }
-  }
-  if (mem_valid) {
-    pq.push(HeapItem{.key = mem_cur.key, .source_id = mem_source_id});
-  }
-
-  LsmRunStreamWriter writer(out_fd, out_file_mu, out_append_offset, blocks_out);
-
-  auto advance_source = [&](size_t src_id) -> Status {
-    if (src_id == mem_source_id) {
-      mem_valid = next_mem_entry(&mem_cur);
-      if (mem_valid) {
-        pq.push(HeapItem{.key = mem_cur.key, .source_id = mem_source_id});
+  auto adv = [&](size_t s) -> Status {
+    if (s == mem_id) {
+      if (next_mem_entry && next_mem_entry(&mem_cur)) {
+        pq.emplace(mem_cur.key, mem_id);
       }
-      return Status::kSuccess;
+      return kOk;
     }
-    RETURN_IF_FAIL(cursors[src_id].Next());
-    if (cursors[src_id].Valid()) {
-      pq.push(
-          HeapItem{.key = cursors[src_id].Current().key, .source_id = src_id});
+    RETURN_IF_FAIL(cursors[s].Next());
+    if (cursors[s].Valid()) {
+      pq.emplace(cursors[s].Current().key, s);
     }
-    return Status::kSuccess;
+    return kOk;
   };
-
-  while (!pq.empty()) {
-    const size_t winner_src = pq.top().source_id;
-    pq.pop();
-    LsmRunEntry winner_entry;
-    if (winner_src == mem_source_id) {
-      winner_entry = std::move(mem_cur);
-      mem_cur = LsmRunEntry{};
-    } else {
-      winner_entry = cursors[winner_src].Current();
-    }
-    // Drain all older duplicates for the same key and advance their cursors
-    // (all losers have source_id < winner_src <= mem_source_id).
-    while (!pq.empty() && pq.top().key == winner_entry.key) {
-      const size_t loser_src = pq.top().source_id;
+  RETURN_IF_FAIL(adv(mem_id));
+  auto pull = [&](LsmRunEntry* out, bool* more) -> Status {
+    while (!pq.empty()) {
+      const size_t win = pq.top().second;
       pq.pop();
-      RETURN_IF_FAIL(advance_source(loser_src));
+      *out =
+          win == mem_id ? std::exchange(mem_cur, {}) : cursors[win].Current();
+      while (!pq.empty() && pq.top().first == out->key) {
+        const size_t loser = pq.top().second;
+        pq.pop();
+        RETURN_IF_FAIL(adv(loser));
+      }
+      RETURN_IF_FAIL(adv(win));
+      if (!drop_tombstones || !out->deleted) {
+        return *more = true, kOk;
+      }
     }
-    RETURN_IF_FAIL(advance_source(winner_src));
-
-    if (!drop_tombstones || !winner_entry.deleted) {
-      RETURN_IF_FAIL(writer.Add(winner_entry));
-    }
-  }
-  return writer.Finish(entry_count_out, has_tombstones_out);
+    return *more = false, kOk;
+  };
+  return WriteRunLoop(out_fd, out_file_mu, out_append_offset, blocks_out,
+                      count_out, has_tombstones_out, pull);
 }
 
 }  // namespace tinylamb

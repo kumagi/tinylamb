@@ -1,22 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
-//
-// Created by kumagi on 22/05/04.
-//
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #include "page_storage.hpp"
 
@@ -43,101 +25,175 @@
 
 namespace tinylamb {
 namespace {
-// WAL segment size override for tests that exercise segment rollover or
-// recycling without writing tens of megabytes. 0 / unset keeps the default.
-size_t LogSegmentSizeFromEnv() {
-  const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_LOG_SEGMENT_BYTES");
-  if (env == nullptr || env[0] == '\0') {
-    return Logger::kDefaultLogSegmentSize;
-  }
-  // strtoull wraps a leading '-' to ULLONG_MAX; reject signs explicitly.
-  if (env[0] == '-' || env[0] == '+' ||
+
+std::optional<unsigned long long> ParseStrictUnsignedEnv(const char* name) {
+  const char* env = ::tinylamb::platform::GetEnv(name);
+  if (env == nullptr || env[0] == '\0' || env[0] == '-' || env[0] == '+' ||
       std::isspace(static_cast<unsigned char>(env[0])) != 0) {
-    return Logger::kDefaultLogSegmentSize;
+    return std::nullopt;
   }
   char* end = nullptr;
   errno = 0;
-  const unsigned long long bytes = std::strtoull(env, &end, 10);
-  if (end == env || *end != '\0' || errno == ERANGE ||
-      (sizeof(size_t) < sizeof(bytes) &&
-       bytes > static_cast<unsigned long long>(
-                   std::numeric_limits<size_t>::max()))) {
-    return Logger::kDefaultLogSegmentSize;
-  }
-  if (bytes < kPageSize || bytes > Logger::kMaxSegmentSize) {
-    return Logger::kDefaultLogSegmentSize;
-  }
-  return static_cast<size_t>(bytes);
+  const unsigned long long val = std::strtoull(env, &end, 10);
+  return (end != env && *end == '\0' && errno == 0) ? std::optional(val)
+                                                    : std::nullopt;
 }
+
+size_t LogSegmentSizeFromEnv() {
+  const auto bytes = ParseStrictUnsignedEnv("TINYLAMB_LOG_SEGMENT_BYTES");
+  if (!bytes.has_value() || *bytes < kPageSize ||
+      *bytes > Logger::kMaxSegmentSize ||
+      (sizeof(size_t) < sizeof(unsigned long long) &&
+       *bytes > static_cast<unsigned long long>(
+                    std::numeric_limits<size_t>::max()))) {
+    return Logger::kDefaultLogSegmentSize;
+  }
+  return static_cast<size_t>(*bytes);
+}
+
+size_t CheckpointSecondsFromEnv() {
+  const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_CHECKPOINT_SECONDS");
+  if (env == nullptr || env[0] == '\0') {
+    return 10;
+  }
+  const auto seconds = ParseStrictUnsignedEnv("TINYLAMB_CHECKPOINT_SECONDS");
+  if (!seconds.has_value()) {
+    LOG(WARN) << "invalid TINYLAMB_CHECKPOINT_SECONDS='" << env
+              << "'; using default 10s";
+    return 10;
+  }
+  constexpr unsigned long long kMaxCheckpointSeconds = 9'000'000'000ULL;
+  return static_cast<size_t>(std::min<unsigned long long>(
+      {*seconds, kMaxCheckpointSeconds, 1ULL << (sizeof(size_t) * 8 - 5)}));
+}
+
+bool AllDigits(std::string_view s) {
+  return !s.empty() &&
+         std::ranges::all_of(s, [](char c) { return c >= '0' && c <= '9'; });
+}
+
+bool ValidBackupTag(std::string_view s) {
+  if (s.empty()) {
+    return false;
+  }
+  size_t pos = 0;
+  while (pos < s.size()) {
+    const size_t dot = s.find('.', pos);
+    const std::string_view part = (dot == std::string_view::npos)
+                                      ? s.substr(pos)
+                                      : s.substr(pos, dot - pos);
+    if (!AllDigits(part)) {
+      return false;
+    }
+    if (dot == std::string_view::npos) {
+      return true;
+    }
+    pos = dot + 1;
+  }
+  return false;
+}
+
+struct TlcsRecoveryEntry {
+  std::shared_ptr<TlcsFile> file;
+  Schema schema;
+};
+
+Status CollectTlcsRecoveryEntries(const std::string& db_path,
+                                  std::vector<TlcsRecoveryEntry>& primary,
+                                  std::vector<TlcsRecoveryEntry>& backup) {
+  const std::filesystem::path p(db_path);
+  const std::filesystem::path dir =
+      p.parent_path().empty() ? std::filesystem::path(".") : p.parent_path();
+  const std::string prefix = p.filename().string() + ".tlcs.";
+  std::error_code ec;
+  std::filesystem::directory_iterator it(dir, ec);
+  if (ec) {
+    return StatusError(
+        StatusCode::kIOError,
+        "cannot enumerate TLCS recovery directory: " + ec.message());
+  }
+  for (const std::filesystem::directory_iterator end; it != end;) {
+    const std::filesystem::directory_entry& entry = *it;
+    const std::string fname = entry.path().filename().string();
+    if (fname.starts_with(prefix)) {
+      const std::string_view suffix =
+          std::string_view(fname).substr(prefix.size());
+      const bool is_primary = AllDigits(suffix);
+      bool is_backup = false;
+      if (!is_primary) {
+        if (const size_t bak_pos = suffix.find(".bak.");
+            bak_pos != std::string_view::npos) {
+          is_backup = AllDigits(suffix.substr(0, bak_pos)) &&
+                      ValidBackupTag(suffix.substr(bak_pos + 5));
+        }
+      }
+      if (is_primary || is_backup) {
+        Schema file_schema;
+        if (auto opened = TlcsFile::OpenWithStoredSchema(entry.path().string(),
+                                                         &file_schema);
+            opened.HasValue()) {
+          (is_primary ? primary : backup)
+              .push_back(TlcsRecoveryEntry{.file = opened.MoveValue(),
+                                           .schema = std::move(file_schema)});
+        } else {
+          LOG(LogLevel::kWarn)
+              << "recovery: cannot open TLCS file " << entry.path().string()
+              << ": " << opened.GetStatus();
+        }
+      }
+    }
+    it.increment(ec);
+    if (ec) {
+      return StatusError(
+          StatusCode::kIOError,
+          "cannot iterate TLCS recovery directory: " + ec.message());
+    }
+  }
+  return Status::kSuccess;
+}
+
+template <typename Fn>
+Status RunCheckpointCall(std::string_view action, Fn&& fn) {
+  try {
+    fn();
+    return Status::kSuccess;
+  } catch (const std::exception& ex) {
+    return StatusError(StatusCode::kIOError, std::string("CheckpointManager ") +
+                                                 std::string(action) +
+                                                 " failed: " + ex.what());
+  } catch (...) {
+    return StatusError(
+        StatusCode::kIOError,
+        std::string("CheckpointManager ") + std::string(action) + " failed");
+  }
+}
+
 }  // namespace
 
 StatusOr<std::unique_ptr<PageStorage>> PageStorage::Create(
     std::string_view dbname, size_t wal_sync_ms, bool preallocate_new_wal) {
   const std::string dbname_str(dbname);
-  const size_t requested_segment_size = LogSegmentSizeFromEnv();
-  // Pages live in RAM under PageManager; a non-zero capacity only installs a
-  // test buffer-pool byte limit (SetBufferPoolLimitBytesForTest). This path
-  // passes 0, so no test override is applied.
-  ASSIGN_OR_RETURN(std::unique_ptr<PageManager>, pm,
-                   PageManager::Create(dbname_str + ".db",
-                                       /*capacity=*/0, false));
+  ASSIGN_OR_RETURN(
+      std::unique_ptr<PageManager>, pm,
+      PageManager::Create(dbname_str + ".db", /*capacity=*/0, false));
   ASSIGN_OR_RETURN(
       std::unique_ptr<Logger>, logger,
-      Logger::Create(dbname_str + ".log", static_cast<size_t>(8 * 1024 * 1024),
-                     wal_sync_ms, requested_segment_size, preallocate_new_wal,
+      Logger::Create(dbname_str + ".log", size_t{8} << 20, wal_sync_ms,
+                     LogSegmentSizeFromEnv(), preallocate_new_wal,
                      RecoveryManager::TornTailTruncationAllowed()));
-  const size_t segment_size = logger->SegmentSize();
-  auto rm = std::make_unique<RecoveryManager>(dbname_str + ".log",
-                                              pm->GetPool(), segment_size);
+  auto rm = std::make_unique<RecoveryManager>(
+      dbname_str + ".log", pm->GetPool(), logger->SegmentSize());
   auto tm =
       std::make_unique<TransactionManager>(pm.get(), logger.get(), rm.get());
-  size_t checkpoint_interval = 10;
-  const char* ckpt_env =
-      ::tinylamb::platform::GetEnv("TINYLAMB_CHECKPOINT_SECONDS");
-  if (ckpt_env != nullptr && ckpt_env[0] != '\0') {
-    // strtoull wraps a leading '-' to ULLONG_MAX and accepts '+' and
-    // leading whitespace; reject signs/space explicitly like
-    // LogSegmentSizeFromEnv does.
-    const bool bad_sign =
-        ckpt_env[0] == '-' || ckpt_env[0] == '+' ||
-        std::isspace(static_cast<unsigned char>(ckpt_env[0])) != 0;
-    char* end = nullptr;
-    errno = 0;
-    const unsigned long long seconds =
-        bad_sign ? 0 : std::strtoull(ckpt_env, &end, 10);
-    // 0 is a valid value: CheckpointManager treats interval_seconds_ == 0 as
-    // "periodic checkpointing disabled", so let it through unchanged.
-    if (bad_sign || errno != 0 || end == ckpt_env || *end != '\0') {
-      LOG(WARN) << "invalid TINYLAMB_CHECKPOINT_SECONDS='" << ckpt_env
-                << "'; using default 10s";
-    } else {
-      // CheckpointManager waits with std::chrono::seconds; durations are
-      // nanoseconds internally, so cap at a value whose *1e9 stays inside
-      // int64 (~9.2e9 s). The size_t-width clamp still applies on 32-bit.
-      constexpr unsigned long long kMaxCheckpointSeconds = 9'000'000'000ULL;
-      checkpoint_interval = static_cast<size_t>(std::min<unsigned long long>(
-          {seconds,
-
-           kMaxCheckpointSeconds, 1ULL << (sizeof(size_t) * 8 - 5)}));
-    }
-  }
+  const size_t checkpoint_interval = CheckpointSecondsFromEnv();
   std::unique_ptr<CheckpointManager> cm;
-  try {
+  RETURN_IF_FAIL(RunCheckpointCall("init", [&] {
     cm = std::make_unique<CheckpointManager>(
         dbname_str, tm.get(), pm->GetPool(), checkpoint_interval);
-  } catch (const std::exception& ex) {
-    return StatusError(
-        StatusCode::kIOError,
-        std::string("CheckpointManager init failed: ") + ex.what());
-  } catch (...) {
-    return StatusError(StatusCode::kIOError, "CheckpointManager init failed");
-  }
+  }));
   auto storage = std::unique_ptr<PageStorage>(
       new PageStorage(dbname, std::move(logger), std::move(pm), std::move(rm),
                       std::move(tm), std::move(cm)));
-  // Recycling may only cut at record boundaries: a record straddling a
-  // segment boundary keeps its head in the older segment until it is gone
-  // from the WAL entirely.
   storage->logger_->SetRecycleBoundaryValidator(
       [rm_raw = storage->rm_.get()](lsn_t lsn) {
         LogRecord probe;
@@ -155,19 +211,12 @@ StatusOr<std::unique_ptr<PageStorage>> PageStorage::Create(
                                                  db_size_error.message());
   }
   if (db_size != 0) {
-    // `LogEnd()` folds a real I/O failure into 0, which would misdiagnose an
-    // unreadable WAL as corruption; consult the status-preserving variant
-    // and only claim corruption for a genuinely empty log (P642).
     ASSIGN_OR_RETURN(lsn_t, wal_end, storage->rm_->LogEndStatus());
     if (wal_end == 0) {
       return StatusError(StatusCode::kCorrupt,
                          "database file is nonempty but WAL is empty");
     }
   }
-  struct TlcsRecoveryEntry {
-    std::shared_ptr<TlcsFile> file;
-    Schema schema;
-  };
   bool tlcs_scanned = false;
   std::vector<TlcsRecoveryEntry> tlcs_entries;
   std::vector<TlcsRecoveryEntry> tlcs_backup_entries;
@@ -178,83 +227,12 @@ StatusOr<std::unique_ptr<PageStorage>> PageStorage::Create(
           slot_t expected_rows) -> StatusOr<std::vector<std::string>> {
         if (!tlcs_scanned) {
           tlcs_scanned = true;
-          const std::filesystem::path p(db_path);
-          const std::filesystem::path dir = p.parent_path().empty()
-                                                ? std::filesystem::path(".")
-                                                : p.parent_path();
-          const std::string prefix = p.filename().string() + ".tlcs.";
-          std::error_code ec;
-          std::filesystem::directory_iterator it(dir, ec);
-          if (ec) {
-            return StatusError(
-                StatusCode::kIOError,
-                "cannot enumerate TLCS recovery directory: " + ec.message());
-          }
-          const std::filesystem::directory_iterator end;
-          while (it != end) {
-            const std::filesystem::directory_entry& entry = *it;
-            const std::string fname = entry.path().filename().string();
-            if (!fname.starts_with(prefix)) {
-              it.increment(ec);
-              if (ec) {
-                return StatusError(
-                    StatusCode::kIOError,
-                    "cannot iterate TLCS recovery directory: " + ec.message());
-              }
-              continue;
-            }
-            const std::string suffix = fname.substr(prefix.size());
-            const auto all_digits = [](std::string_view s) {
-              return !s.empty() && std::ranges::all_of(s, [](char c) {
-                return c >= '0' && c <= '9';
-              });
-            };
-            bool is_primary = all_digits(suffix);
-            bool is_backup = false;
-            if (!is_primary) {
-              const size_t bak_pos = suffix.find(".bak.");
-              if (bak_pos != std::string::npos) {
-                is_backup =
-                    all_digits(std::string_view(suffix).substr(0, bak_pos)) &&
-                    all_digits(std::string_view(suffix).substr(bak_pos + 5));
-              }
-            }
-            if (!is_primary && !is_backup) {
-              it.increment(ec);
-              if (ec) {
-                return StatusError(
-                    StatusCode::kIOError,
-                    "cannot iterate TLCS recovery directory: " + ec.message());
-              }
-              continue;
-            }
-            Schema file_schema;
-            StatusOr<std::shared_ptr<TlcsFile>> opened =
-                TlcsFile::OpenWithStoredSchema(entry.path().string(),
-                                               &file_schema);
-            if (opened.HasValue()) {
-              auto& target = is_primary ? tlcs_entries : tlcs_backup_entries;
-              target.push_back(TlcsRecoveryEntry{
-                  .file = opened.MoveValue(),
-                  .schema = std::move(file_schema),
-              });
-            } else {
-              LOG(LogLevel::kWarn)
-                  << "recovery: cannot open TLCS file " << entry.path().string()
-                  << ": " << opened.GetStatus();
-            }
-            it.increment(ec);
-            if (ec) {
-              return StatusError(
-                  StatusCode::kIOError,
-                  "cannot iterate TLCS recovery directory: " + ec.message());
-            }
-          }
+          RETURN_IF_FAIL(CollectTlcsRecoveryEntries(db_path, tlcs_entries,
+                                                    tlcs_backup_entries));
         }
-        Status first_decode_error = Status::kSuccess;
         const auto try_hydrate_from =
             [&](const std::vector<TlcsRecoveryEntry>& pool)
-            -> std::optional<std::vector<std::string>> {
+            -> std::optional<StatusOr<std::vector<std::string>>> {
           for (const TlcsRecoveryEntry& item : pool) {
             const uint32_t bidx = item.file->FindBlockIndex(pid);
             if (bidx == LSTableStore::kInvalidBlockIndex) {
@@ -268,13 +246,7 @@ StatusOr<std::unique_ptr<PageStorage>> PageStorage::Create(
             Status st =
                 item.file->DecodeBlockEncodedRowsByPid(pid, item.schema, &rows);
             if (!st.ok()) {
-              LOG(LogLevel::kWarn)
-                  << "recovery: failed to decode stub page " << pid
-                  << " from TLCS file " << item.file->Path() << ": " << st;
-              if (first_decode_error.ok()) {
-                first_decode_error = st;
-              }
-              continue;
+              return st;
             }
             return rows;
           }
@@ -285,9 +257,6 @@ StatusOr<std::unique_ptr<PageStorage>> PageStorage::Create(
         }
         if (auto res = try_hydrate_from(tlcs_backup_entries); res.has_value()) {
           return std::move(*res);
-        }
-        if (!first_decode_error.ok()) {
-          return first_decode_error;
         }
         return StatusError(
             StatusCode::kNotExists,
@@ -302,22 +271,7 @@ StatusOr<std::unique_ptr<PageStorage>> PageStorage::Create(
     storage->pm_->GetPool()->DropAllPages();
     return recovered;
   }
-  storage->pm_->GetOutOfLineStore().SweepOrphanSegments();
   RETURN_IF_FAIL(PageManager::InitializeMetaPage());
-  // End-of-recovery checkpoint: anchor the replayed state durably before the
-  // first user transaction. Without this, the whole recovery window replays
-  // again on every restart until the first periodic checkpoint lands -- a
-  // crash 5 seconds after a long recovery re-pays the full pass, and the WAL
-  // the recovery needed cannot be recycled until a checkpoint publishes a new
-  // WAL. Failure is not fatal: the periodic checkpoint (when
-  // enabled) retries, and the recovered pages stay protected by the retained
-  // WAL either way. Presence of TINYLAMB_DISABLE_EOR_CHECKPOINT (any value)
-  // opts out (A/B tests).
-  // T4256: LogEnd() folded a transient I/O failure into 0, which silently
-  // skipped the end-of-recovery checkpoint below with no trace. Query the
-  // status-preserving variant: skipping stays non-fatal (the periodic
-  // checkpoint retries; the retained WAL still protects replayed pages),
-  // but the skip is now visible.
   const StatusOr<lsn_t> wal_end_or = storage->rm_->LogEndStatus();
   const lsn_t wal_end = wal_end_or.HasValue() ? wal_end_or.Value() : lsn_t{0};
   if (!wal_end_or.HasValue()) {
@@ -325,10 +279,6 @@ StatusOr<std::unique_ptr<PageStorage>> PageStorage::Create(
                          << ToString(wal_end_or.GetStatus())
                          << "); skipping end-of-recovery checkpoint";
   }
-  // If recovery's WAL replay anchor already reaches the end of the log and no
-  // torn tail was repaired, the persisted snapshot covers every committed
-  // record: a full .db serialization here would be a pure no-op that only
-  // rewrites the file and its fsync on every clean open.
   const bool snapshot_already_current =
       wal_end_or.HasValue() && storage->rm_->RecoveryAnchorLSN() >= wal_end &&
       !storage->rm_->RecoveryTornTailTruncated();
@@ -337,25 +287,13 @@ StatusOr<std::unique_ptr<PageStorage>> PageStorage::Create(
   if (wal_end > 0 && !snapshot_already_current &&
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_EOR_CHECKPOINT") ==
           nullptr) {
-    const StatusOr<lsn_t> anchored = storage->cm_->WriteCheckpoint();
-    if (!anchored.HasValue()) {
-      LOG(WARN)
-          << "Post-recovery checkpoint failed (WAL retained; no automatic "
-             "retry when the periodic worker is disabled): "
-          << anchored.GetStatus();
+    if (const StatusOr<lsn_t> anchored = storage->cm_->WriteCheckpoint();
+        !anchored.HasValue()) {
+      LOG(WARN) << "Post-recovery checkpoint failed: " << anchored.GetStatus();
     }
   }
   if (checkpoint_interval != 0) {
-    try {
-      storage->cm_->Start();
-    } catch (const std::exception& ex) {
-      return StatusError(
-          StatusCode::kIOError,
-          std::string("CheckpointManager start failed: ") + ex.what());
-    } catch (...) {
-      return StatusError(StatusCode::kIOError,
-                         "CheckpointManager start failed");
-    }
+    RETURN_IF_FAIL(RunCheckpointCall("start", [&] { storage->cm_->Start(); }));
   }
   return storage;
 }
@@ -374,17 +312,12 @@ PageStorage::PageStorage(std::string_view dbname,
       cm_(std::move(cm)) {}
 
 void PageStorage::DiscardAllUpdates() {
-  // Terminal crash-emulation hook: keep cm_ stopped after DropAllPages() so
-  // the worker cannot checkpoint an empty buffer pool over `<db>.db` before
-  // the caller destroys this PageStorage and reopens via Create().
   cm_->Stop();
   pm_->GetPool()->DropAllPages();
 }
 
 Transaction PageStorage::Begin() { return tm_->Begin(); }
-
 Transaction PageStorage::BeginReadOnly() { return tm_->Begin(true); }
-
 std::string PageStorage::DBName() const { return dbname_ + ".db"; }
 std::string PageStorage::LogName() const { return dbname_ + ".log"; }
 std::string PageStorage::MasterRecordName() const {
@@ -392,11 +325,10 @@ std::string PageStorage::MasterRecordName() const {
 }
 
 std::ostream& operator<<(std::ostream& o, const PageStorage& ps) {
-  o << "PageStorage(dbname=" << ps.dbname_ << ", logger=" << *ps.logger_
-    << ", page_manager=" << *ps.pm_ << ", recovery_manager=" << *ps.rm_
-    << ", transaction_manager=" << *ps.tm_ << ", checkpoint_manager=" << *ps.cm_
-    << ")";
-  return o;
+  return o << "PageStorage(dbname=" << ps.dbname_ << ", logger=" << *ps.logger_
+           << ", page_manager=" << *ps.pm_ << ", recovery_manager=" << *ps.rm_
+           << ", transaction_manager=" << *ps.tm_
+           << ", checkpoint_manager=" << *ps.cm_ << ")";
 }
 
 }  // namespace tinylamb

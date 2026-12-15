@@ -27,6 +27,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -36,25 +37,31 @@
 #include <mutex>
 #include <optional>
 #include <ranges>
+#include <set>
 #include <string>
 #include <system_error>
 #include <thread>
 #include <vector>
 
+#include "common/decoder.hpp"
+#include "common/encoder.hpp"
 #include "common/incarnation.hpp"
+#include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
 #include "common/random_string.hpp"
-#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
 #include "common/unwind_guard.hpp"
 #include "database/database.hpp"
 #include "database/database_files.hpp"
 #include "database/transaction_context.hpp"
+#include "index/index_scan_iterator.hpp"
+#include "index/lsm_index.hpp"
+#include "page/page_manager.hpp"
+#include "page/row_position.hpp"
 #include "query/sql_engine.hpp"
 #include "recovery/logger.hpp"
 #include "table/iterator.hpp"
-#include "table/tlcs_file.hpp"
 #include "table/tlcs_import.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
@@ -171,6 +178,9 @@ class DatabaseExtraTest : public ::testing::Test {
 
   void TearDown() override {
     if (db_ != nullptr) {
+      db_->SetBeforeCompactIndexCommitHookForTest({});
+      db_->SetBeforeCreateIndexCatalogCommitHookForTest({});
+      db_->SetBeforeDropTableDestroyHookForTest({});
       db_->DeleteAll();
       db_.reset();
     }
@@ -343,31 +353,18 @@ TEST_F(DatabaseExtraTest, CommittedRowsSurviveCrashDuringCheckpointStorm) {
       }
     });
   }
-  const ScopeExit stop_and_join_writers([&] {
-    stop.store(true, std::memory_order_relaxed);
-    for (std::thread& w : writers) {
-      if (w.joinable()) {
-        w.join();
-      }
-    }
-  });
   // Interleave checkpoints with the commit stream: each one snapshots the
   // active-transaction table while commits are in flight.
   SqlEngine engine(*db_);
-  Status checkpoint_status = Status::kSuccess;
   for (int i = 0; i < 200 && acknowledged.load(std::memory_order_relaxed) < 50;
        ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    checkpoint_status = db_->WriteCheckpoint().GetStatus();
-    if (checkpoint_status != Status::kSuccess) {
-      break;
-    }
+    ASSERT_SUCCESS(db_->WriteCheckpoint().GetStatus());
   }
   stop.store(true, std::memory_order_relaxed);
   for (std::thread& w : writers) {
     w.join();
   }
-  ASSERT_SUCCESS(checkpoint_status);
   // The storm must actually overlap at least one commit, otherwise the ATT
   // classification race this test targets was never stressed.  The exact count
   // is scheduling dependent: under loaded ctest -j / Debug or TSan builds the
@@ -1617,8 +1614,7 @@ TEST_F(DatabaseExtraTest, DropTempTableByPhysicalNameClearsLogicalCache) {
       db_->CreateTable(ctx, Schema(physical, {Column("id", ValueType::kInt64)}))
           .HasValue());
   TempTableRegistry(db_id)["temp_cached"] = physical;
-  const ScopeExit cleanup(
-      [&] { TempTableRegistry(db_id).erase("temp_cached"); });
+  const auto cleanup = [&]() { TempTableRegistry(db_id).erase("temp_cached"); };
 
   auto cached_tbl = ctx.GetTable("temp_cached");
   auto cached_stats = ctx.GetStats("temp_cached");
@@ -1629,6 +1625,7 @@ TEST_F(DatabaseExtraTest, DropTempTableByPhysicalNameClearsLogicalCache) {
   auto after_tbl = ctx.GetTable("temp_cached");
   auto after_exists = ctx.TableExists("temp_cached");
   auto after_stats = ctx.GetStats("temp_cached");
+  cleanup();
   ASSERT_SUCCESS(ctx.PreCommit());
 
   EXPECT_EQ(after_tbl.GetStatus(), Status::kNotExists);
@@ -1939,21 +1936,964 @@ TEST_F(DatabaseExtraTest, CollectOutOfLineGarbagePreservesTempTableValues) {
 }
 
 TEST_F(DatabaseExtraTest,
-       TlcsStubHydrationFallsBackToBackupOnPrimaryDecodeFailure) {
+       MintedTempNamesPreserveMoreThanSixtyFourAndSessionTempVisibleToWorker) {
+  std::vector<std::string> minted;
+  minted.reserve(100);
+  for (int i = 0; i < 100; ++i) {
+    minted.push_back(
+        MakeTempTablePhysicalName(777, "batch_temp_" + std::to_string(i)));
+  }
+
+  for (const std::string& name : minted) {
+    EXPECT_TRUE(ConsumeMintedTempTablePhysicalName(name));
+  }
+
+  const uint64_t prev_scope = TempTableSessionScope();
+  SetTempTableSessionScope(9001);
+  const uint64_t db_id = db_->CatalogInstanceId();
+  const std::string phys = MakeTempTablePhysicalName(9001, "worker_vis");
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_TRUE(
+        db_->CreateTable(ctx, Schema(phys, {Column("id", ValueType::kInt64)}))
+            .HasValue());
+    TempTableRegistry(db_id)["worker_vis"] = phys;
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext session_ctx = db_->BeginReadOnlyContext();
+  std::atomic<bool> worker_saw_table{false};
+  std::thread worker([&] {
+    // Worker thread has tl_temp_table_session_scope == 0, yet must resolve the
+    // session temp table captured on session_ctx.
+    EXPECT_EQ(TempTableSessionScope(), 0U);
+    auto tbl_or = session_ctx.GetTable("worker_vis");
+    worker_saw_table.store(tbl_or.HasValue() &&
+                           tbl_or.Value()->GetSchema().Name() == phys);
+  });
+  worker.join();
+  EXPECT_TRUE(worker_saw_table.load());
+
+  {
+    TransactionContext drop_ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->DropTable(drop_ctx, phys));
+    ASSERT_SUCCESS(drop_ctx.PreCommit());
+  }
+  ClearSessionTempTables();
+  SetTempTableSessionScope(prev_scope);
+}
+
+TEST_F(DatabaseExtraTest,
+       StreamFallbackExternalSortRebuildsHighDuplicityIndex) {
+  const Schema schema("dup_compact_tbl", {Column("id", ValueType::kInt64),
+                                          Column("grp", ValueType::kInt64),
+                                          Column("pad", ValueType::kVarChar)});
+  constexpr int64_t kRows = 6000;
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->CreateTable(ctx, schema));
+    ASSERT_SUCCESS(db_->CreateIndex(
+        ctx, "dup_compact_tbl",
+        IndexSchema("idx_grp", {1}, {0}, IndexMode::kNonUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl_idx,
+                          db_->GetTable(ctx, "dup_compact_tbl"));
+    const std::string pad(128, 'd');
+    for (int64_t i = 0; i < kRows; ++i) {
+      ASSERT_TRUE(tbl_idx
+                      .Insert(ctx.txn_, Row({Value(i), Value(i % 2),
+                                             Value(std::string(pad))}))
+                      .HasValue());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  // Tighten storage pool limit so staging in CompactTableToTlcs spills to the
+  // multi-run SpillStore external-merge stream_fallback path (X-16) and
+  // rebuilds the high-duplicity non-unique secondary index cleanly.
+  {
+    const auto prev_storage_limit =
+        ProcessMemoryBudget::Global().StoragePoolLimit();
+    ProcessMemoryBudget::Global().SetStoragePoolLimitForTest(size_t{32} * 1024);
+    TransactionContext ctx = db_->BeginContext();
+    const Status st = db_->CompactTableToTlcs(ctx, "dup_compact_tbl");
+    ProcessMemoryBudget::Global().SetStoragePoolLimitForTest(
+        prev_storage_limit);
+    ASSERT_SUCCESS(st);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ro, "dup_compact_tbl"));
+    ASSERT_EQ(tbl.IndexCount(), 1U);
+    Iterator it = tbl.BeginIndexScan(ro.txn_, tbl.GetIndex(0),
+                                     Value(int64_t{1}), Value(int64_t{1}));
+    size_t matched = 0;
+    while (it.IsValid()) {
+      EXPECT_EQ((*it)[1].value.int_value, 1);
+      ++matched;
+      ++it;
+    }
+    ASSERT_SUCCESS(it.GetStatus());
+    EXPECT_EQ(matched, static_cast<size_t>(kRows / 2));
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+}
+
+TEST_F(DatabaseExtraTest, ConcurrentGetTableAndCreateIndexSucceedSafely) {
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tbl,
+        db_->CreateTable(
+            ctx, Schema("conc_ddl_tbl", {Column("a", ValueType::kInt64),
+                                         Column("b", ValueType::kInt64)})));
+    for (int64_t i = 0; i < 400; ++i) {
+      ASSERT_TRUE(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(i * 3)})).HasValue());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  std::atomic<bool> stop{false};
+  std::atomic<bool> reader_failed{false};
+  std::thread reader([&] {
+    while (!stop.load(std::memory_order_relaxed)) {
+      TransactionContext rctx = db_->BeginReadOnlyContext();
+      auto tbl_or = db_->GetTable(rctx, "conc_ddl_tbl");
+      if (!tbl_or.HasValue()) {
+        reader_failed.store(true, std::memory_order_relaxed);
+        break;
+      }
+    }
+  });
+
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(
+        db_->CreateIndex(ctx, "conc_ddl_tbl",
+                         IndexSchema("idx_b", {1}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  stop.store(true, std::memory_order_relaxed);
+  reader.join();
+  EXPECT_FALSE(reader_failed.load());
+
+  {
+    TransactionContext verify = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(verify, "conc_ddl_tbl"));
+    EXPECT_EQ(tbl.IndexCount(), 1U);
+    ASSERT_SUCCESS(verify.PreCommit());
+  }
+}
+
+TEST_F(DatabaseExtraTest, CompactTableToTlcsPreservesCompositeIndexEntries) {
+  EXPECT_TRUE(Table::CompositeNonUniqueIndexWritesEnabled());
+  db_->SetSynchronousCommit(true);
+  const std::string colliding_tag = std::string(1, 'x') + std::string(14, '\0');
+  const std::string colliding_alt = std::string(1, 'y') + std::string(14, '\0');
+  EXPECT_EQ(Encode(Row({Value(std::string(colliding_tag))})).size(), 26U);
+
+  const Schema schema(
+      "tlcs_comp_idx",
+      {Column("id", ValueType::kInt64), Column("k", ValueType::kInt64),
+       Column("tag", ValueType::kVarChar), Column("pad", ValueType::kVarChar)});
+  RowPosition colliding_pos;
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_TRUE(db_->CreateTable(ctx, schema).HasValue());
+    ASSERT_SUCCESS(db_->CreateIndex(
+        ctx, "tlcs_comp_idx",
+        IndexSchema("idx_k_no_inc", {1}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(db_->CreateIndex(
+        ctx, "tlcs_comp_idx",
+        IndexSchema("idx_k_inc", {1}, {2}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(db_->CreateIndex(
+        ctx, "tlcs_comp_idx",
+        IndexSchema("idx_id_uniq", {0}, {2}, IndexMode::kUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ctx, "tlcs_comp_idx"));
+
+    {
+      const bool prev = Table::CompositeNonUniqueIndexWritesEnabled();
+      Table::SetCompositeNonUniqueIndexWritesForTest(false);
+      const UnwindGuard restore(
+          [prev] { Table::SetCompositeNonUniqueIndexWritesForTest(prev); });
+      ASSERT_TRUE(tbl.Insert(ctx.txn_, Row{Value(int64_t{0}), Value(int64_t{7}),
+                                           Value("leg"), Value("p")})
+                      .HasValue());
+    }
+
+    ASSIGN_OR_ASSERT_FAIL(
+        RowPosition, pos1,
+        tbl.Insert(ctx.txn_,
+                   Row{Value(int64_t{1}), Value(int64_t{7}),
+                       Value(std::string(colliding_tag)), Value("p")}));
+    colliding_pos = pos1;
+    ASSERT_TRUE(tbl.Insert(ctx.txn_, Row{Value(int64_t{2}), Value(int64_t{7}),
+                                         Value("t2"), Value("p")})
+                    .HasValue());
+    ASSERT_TRUE(tbl.Insert(ctx.txn_, Row{Value(int64_t{3}), Value(int64_t{9}),
+                                         Value("t3"), Value("p")})
+                    .HasValue());
+    ASSERT_TRUE(tbl.Insert(ctx.txn_, Row{Value(int64_t{4}), Value(int64_t{9}),
+                                         Value("t4"), Value("p")})
+                    .HasValue());
+    ASSERT_TRUE(
+        tbl.Insert(ctx.txn_, Row{Value(), Value(), Value("n1"), Value("p")})
+            .HasValue());
+    ASSERT_TRUE(
+        tbl.Insert(ctx.txn_, Row{Value(), Value(), Value("n2"), Value("p")})
+            .HasValue());
+    ASSERT_TRUE(tbl.Insert(ctx.txn_, Row{Value(int64_t{5}), Value(),
+                                         Value("n3"), Value("p")})
+                    .HasValue());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext aborted = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(aborted, "tlcs_comp_idx"));
+    ASSERT_TRUE(tbl.Update(aborted.txn_, colliding_pos,
+                           Row{Value(int64_t{1}), Value(int64_t{7}),
+                               Value(std::string(colliding_alt)), Value("p")})
+                    .HasValue());
+    ASSERT_SUCCESS(aborted.Abort());
+  }
+
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CompactTableToTlcs(ctx, "tlcs_comp_idx",
+                                           /*write_checkpoint=*/true,
+                                           /*refresh_statistics=*/false));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  auto verify_state = [&]() {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ro, "tlcs_comp_idx"));
+    ASSERT_EQ(tbl.IndexCount(), 3U);
+
+    {
+      LsmIndex raw(tbl.GetIndex(0).Root());
+      LsmIndexIterator it = raw.Begin(ro.txn_);
+      it.EnableStableLeafCache();
+      size_t count = 0;
+      for (; it.IsValid(); ++it) {
+        Row decoded_key;
+        std::string prefix;
+        bool is_composite = false;
+        RowPosition pos;
+        ASSERT_SUCCESS(IndexScanIterator::DecodeIndexKeyOrComposite(
+            it.KeyView(), 1, &decoded_key, &prefix, &is_composite, &pos));
+        EXPECT_TRUE(is_composite);
+        EXPECT_TRUE(it.Value().empty());
+        ++count;
+      }
+      EXPECT_EQ(it.GetStatus(), Status::kSuccess);
+      EXPECT_EQ(count, 8U);
+    }
+
+    {
+      LsmIndex raw(tbl.GetIndex(1).Root());
+      LsmIndexIterator it = raw.Begin(ro.txn_);
+      it.EnableStableLeafCache();
+      size_t count = 0;
+      for (; it.IsValid(); ++it) {
+        Row decoded_key;
+        std::string prefix;
+        bool is_composite = false;
+        RowPosition pos;
+        ASSERT_SUCCESS(IndexScanIterator::DecodeIndexKeyOrComposite(
+            it.KeyView(), 1, &decoded_key, &prefix, &is_composite, &pos));
+        EXPECT_TRUE(is_composite);
+        ASSIGN_OR_ASSERT_FAIL(Row, inc_row, Decode<Row>(it.Value()));
+        EXPECT_EQ(inc_row.Count(), 1U);
+        ++count;
+      }
+      EXPECT_EQ(it.GetStatus(), Status::kSuccess);
+      EXPECT_EQ(count, 8U);
+    }
+
+    {
+      LsmIndex raw(tbl.GetIndex(2).Root());
+      LsmIndexIterator it = raw.Begin(ro.txn_);
+      it.EnableStableLeafCache();
+      size_t null_composite = 0;
+      size_t non_null_single = 0;
+      for (; it.IsValid(); ++it) {
+        Row decoded_key;
+        std::string prefix;
+        bool is_composite = false;
+        RowPosition pos;
+        ASSERT_SUCCESS(IndexScanIterator::DecodeIndexKeyOrComposite(
+            it.KeyView(), 1, &decoded_key, &prefix, &is_composite, &pos));
+        if (decoded_key[0].IsNull()) {
+          EXPECT_TRUE(is_composite);
+          ++null_composite;
+        } else {
+          EXPECT_FALSE(is_composite);
+          ++non_null_single;
+        }
+      }
+      EXPECT_EQ(it.GetStatus(), Status::kSuccess);
+      EXPECT_EQ(null_composite, 2U);
+      EXPECT_EQ(non_null_single, 6U);
+    }
+
+    std::set<int64_t> k7_ids;
+    std::string id1_tag;
+    IndexScanIterator scan(tbl, tbl.GetIndex(1), ro.txn_, Value(int64_t{7}),
+                           Value(int64_t{7}), /*ascending=*/true);
+    for (; scan.IsValid(); ++scan) {
+      const int64_t id = (*scan)[0].AsInt64();
+      k7_ids.insert(id);
+      if (id == 1) {
+        id1_tag = std::string(scan.Include()[0].AsStringView());
+      }
+    }
+    EXPECT_EQ(scan.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(k7_ids, (std::set<int64_t>{0, 1, 2}));
+    EXPECT_EQ(id1_tag, colliding_tag);
+    ASSERT_SUCCESS(ro.PreCommit());
+  };
+
+  verify_state();
+
+  db_->EmulateCrash();
+  db_.reset();
+  db_ = Database::Create(prefix_).MoveValue();
+
+  verify_state();
+}
+
+TEST_F(DatabaseExtraTest,
+       CompactTableToTlcsStreamFallbackPreservesCompositeEntries) {
+  const Schema schema(
+      "tlcs_comp_stream",
+      {Column("id", ValueType::kInt64), Column("grp", ValueType::kInt64),
+       Column("tag", ValueType::kVarChar), Column("pad", ValueType::kVarChar)});
+  constexpr int64_t kRows = 3000;
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_TRUE(db_->CreateTable(ctx, schema).HasValue());
+    ASSERT_SUCCESS(db_->CreateIndex(
+        ctx, "tlcs_comp_stream",
+        IndexSchema("idx_grp_no_inc", {1}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(db_->CreateIndex(
+        ctx, "tlcs_comp_stream",
+        IndexSchema("idx_grp_inc", {1}, {2}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(db_->CreateIndex(
+        ctx, "tlcs_comp_stream",
+        IndexSchema("idx_id_uniq", {0}, {2}, IndexMode::kUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ctx, "tlcs_comp_stream"));
+    const std::string pad(128, 'p');
+    for (int64_t i = 0; i < kRows; ++i) {
+      const Value id = (i % 500 == 0) ? Value() : Value(i);
+      ASSERT_TRUE(tbl.Insert(ctx.txn_, Row{id, Value(i % 3),
+                                           Value("t" + std::to_string(i % 10)),
+                                           Value(std::string(pad))})
+                      .HasValue());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    const auto prev_storage_limit =
+        ProcessMemoryBudget::Global().StoragePoolLimit();
+    const UnwindGuard restore_limit([prev_storage_limit] {
+      ProcessMemoryBudget::Global().SetStoragePoolLimitForTest(
+          prev_storage_limit);
+    });
+    ProcessMemoryBudget::Global().SetStoragePoolLimitForTest(size_t{32} * 1024);
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CompactTableToTlcs(ctx, "tlcs_comp_stream"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ro, "tlcs_comp_stream"));
+    ASSERT_EQ(tbl.IndexCount(), 3U);
+
+    {
+      LsmIndex raw(tbl.GetIndex(0).Root());
+      LsmIndexIterator it = raw.Begin(ro.txn_);
+      it.EnableStableLeafCache();
+      size_t count = 0;
+      for (; it.IsValid(); ++it) {
+        Row decoded_key;
+        std::string prefix;
+        bool is_composite = false;
+        RowPosition pos;
+        ASSERT_SUCCESS(IndexScanIterator::DecodeIndexKeyOrComposite(
+            it.KeyView(), 1, &decoded_key, &prefix, &is_composite, &pos));
+        EXPECT_TRUE(is_composite);
+        EXPECT_TRUE(it.Value().empty());
+        ++count;
+      }
+      EXPECT_EQ(it.GetStatus(), Status::kSuccess);
+      EXPECT_EQ(count, static_cast<size_t>(kRows));
+    }
+
+    {
+      LsmIndex raw(tbl.GetIndex(1).Root());
+      LsmIndexIterator it = raw.Begin(ro.txn_);
+      it.EnableStableLeafCache();
+      size_t count = 0;
+      for (; it.IsValid(); ++it) {
+        Row decoded_key;
+        std::string prefix;
+        bool is_composite = false;
+        RowPosition pos;
+        ASSERT_SUCCESS(IndexScanIterator::DecodeIndexKeyOrComposite(
+            it.KeyView(), 1, &decoded_key, &prefix, &is_composite, &pos));
+        EXPECT_TRUE(is_composite);
+        ASSIGN_OR_ASSERT_FAIL(Row, inc_row, Decode<Row>(it.Value()));
+        EXPECT_EQ(inc_row.Count(), 1U);
+        ++count;
+      }
+      EXPECT_EQ(it.GetStatus(), Status::kSuccess);
+      EXPECT_EQ(count, static_cast<size_t>(kRows));
+    }
+
+    {
+      LsmIndex raw(tbl.GetIndex(2).Root());
+      LsmIndexIterator it = raw.Begin(ro.txn_);
+      it.EnableStableLeafCache();
+      size_t null_composite = 0;
+      size_t non_null_single = 0;
+      for (; it.IsValid(); ++it) {
+        Row decoded_key;
+        std::string prefix;
+        bool is_composite = false;
+        RowPosition pos;
+        ASSERT_SUCCESS(IndexScanIterator::DecodeIndexKeyOrComposite(
+            it.KeyView(), 1, &decoded_key, &prefix, &is_composite, &pos));
+        if (decoded_key[0].IsNull()) {
+          EXPECT_TRUE(is_composite);
+          ++null_composite;
+        } else {
+          EXPECT_FALSE(is_composite);
+          ++non_null_single;
+        }
+      }
+      EXPECT_EQ(it.GetStatus(), Status::kSuccess);
+      EXPECT_EQ(null_composite, 6U);
+      EXPECT_EQ(non_null_single, static_cast<size_t>(kRows - 6));
+    }
+
+    size_t matched = 0;
+    IndexScanIterator scan(tbl, tbl.GetIndex(1), ro.txn_, Value(int64_t{1}),
+                           Value(int64_t{1}), /*ascending=*/true);
+    for (; scan.IsValid(); ++scan) {
+      EXPECT_EQ((*scan)[1], Value(int64_t{1}));
+      ++matched;
+    }
+    EXPECT_EQ(scan.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(matched, static_cast<size_t>(kRows / 3));
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+}
+
+namespace {
+
+size_t CountTlcsSidecars(const std::string& tlcs_path, std::string_view infix) {
+  const std::filesystem::path p(tlcs_path);
+  const std::filesystem::path dir = p.has_parent_path() ? p.parent_path() : ".";
+  const std::string prefix = p.filename().string() + std::string(infix);
+  std::error_code ec;
+  size_t count = 0;
+  for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end;
+       it.increment(ec)) {
+    if (it->path().filename().string().starts_with(prefix)) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+std::vector<char> ReadBinaryFile(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  EXPECT_TRUE(in.good()) << path;
+  return std::vector<char>(std::istreambuf_iterator<char>(in),
+                           std::istreambuf_iterator<char>());
+}
+
+using ExpectedIndexedRows = std::map<int64_t, std::pair<int64_t, std::string>>;
+
+void InsertIndexedRowsRange(Database* db, std::string_view table_name,
+                            int64_t begin_id, int64_t end_id,
+                            ExpectedIndexedRows* expected_out) {
+  TransactionContext ctx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, table_name));
+  for (int64_t i = begin_id; i < end_id; ++i) {
+    const int64_t grp = i % 7;
+    std::string tag = "tag_" + std::to_string(i) + "_" +
+                      std::string(960, static_cast<char>('a' + (i % 26)));
+    ASSERT_TRUE(tbl.Insert(ctx.txn_,
+                           Row({Value(i), Value(grp), Value(std::string(tag))}))
+                    .HasValue());
+    expected_out->emplace(i, std::make_pair(grp, std::move(tag)));
+  }
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
+void SetupIndexedCompactTable(Database* db, std::string_view table_name,
+                              int64_t initial_rows,
+                              ExpectedIndexedRows* expected_out,
+                              page_id_t* first_pid_out) {
+  const Schema schema(table_name, {Column("id", ValueType::kInt64),
+                                   Column("grp", ValueType::kInt64),
+                                   Column("tag", ValueType::kVarChar)});
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+    *first_pid_out = tbl.FirstPageId();
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, table_name, IndexSchema("idx_id", {0}, {}, IndexMode::kUnique)));
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, table_name,
+        IndexSchema("idx_grp", {1}, {2}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  InsertIndexedRowsRange(db, table_name, 0, initial_rows, expected_out);
+}
+
+void EvictSomeTablePages(Database* db, std::string_view table_name,
+                         int64_t* next_id, ExpectedIndexedRows* expected_out) {
+  {
+    TransactionContext ctx = db->BeginReadOnlyContext();
+    PageManager* pm = ctx.txn_.GetPageManager();
+    ASSERT_NE(pm, nullptr);
+    pm->SetBufferPoolLimitBytesForTest(size_t{512} * 1024);
+    ASSERT_SUCCESS(pm->EvictColdPagesForTest(0));
+    ASSERT_GT(pm->EvictedPageCount(), 0U);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  const int64_t start_id = *next_id;
+  *next_id += 40;
+  InsertIndexedRowsRange(db, table_name, start_id, *next_id, expected_out);
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    PageManager* pm = ro.txn_.GetPageManager();
+    ASSERT_NE(pm, nullptr);
+    ASSERT_GT(pm->EvictedPageCount(), 0U);
+    ASSERT_GT(pm->ResidentBytes(), 0U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+}
+
+void VerifyIndexedTableMatches(Database* db, std::string_view table_name,
+                               const ExpectedIndexedRows& expected) {
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, table_name));
+  ASSERT_EQ(tbl.IndexCount(), 2U);
+  PageManager* pm = ro.txn_.GetPageManager();
+  ASSERT_NE(pm, nullptr);
+  EXPECT_EQ(pm->LsmUncommittedStateForTest(tbl.GetIndex(0).Root()), 0U);
+  EXPECT_EQ(pm->LsmUncommittedStateForTest(tbl.GetIndex(1).Root()), 0U);
+
+  ExpectedIndexedRows full_scan_rows;
+  {
+    Iterator it = tbl.BeginFullScan(ro.txn_);
+    while (it.IsValid()) {
+      const Row r = *it;
+      ASSERT_TRUE(r.IsValid());
+      const int64_t id = r[0].value.int_value;
+      const int64_t grp = r[1].value.int_value;
+      full_scan_rows.emplace(
+          id, std::make_pair(grp, std::string(r[2].value.varchar_value)));
+      ++it;
+    }
+    ASSERT_SUCCESS(it.GetStatus());
+  }
+  EXPECT_EQ(full_scan_rows, expected);
+
+  ASSERT_FALSE(expected.empty());
+  const int64_t first_key = expected.begin()->first;
+  const int64_t mid_key =
+      std::next(expected.begin(),
+                static_cast<std::ptrdiff_t>(expected.size() / 2))
+          ->first;
+  const int64_t last_key = expected.rbegin()->first;
+  for (const int64_t probe : {first_key, mid_key, last_key}) {
+    Iterator pk_it = tbl.BeginIndexScan(ro.txn_, tbl.GetIndex(0), Value(probe),
+                                        Value(probe));
+    ASSERT_TRUE(pk_it.IsValid()) << "missing unique key " << probe;
+    const Row r = *pk_it;
+    EXPECT_EQ(r[0].value.int_value, probe);
+    EXPECT_EQ(r[1].value.int_value, expected.at(probe).first);
+    EXPECT_EQ(r[2].value.varchar_value, expected.at(probe).second);
+    ++pk_it;
+    EXPECT_FALSE(pk_it.IsValid());
+    ASSERT_SUCCESS(pk_it.GetStatus());
+  }
+  {
+    Iterator missing_it = tbl.BeginIndexScan(
+        ro.txn_, tbl.GetIndex(0), Value(last_key + 100), Value(last_key + 100));
+    EXPECT_FALSE(missing_it.IsValid());
+    ASSERT_SUCCESS(missing_it.GetStatus());
+  }
+  {
+    const int64_t range_lo = first_key + 5;
+    const int64_t range_hi = std::min(last_key, range_lo + 15);
+    std::set<int64_t> expected_range;
+    for (const auto& [k, _] : expected) {
+      if (k >= range_lo && k <= range_hi) {
+        expected_range.insert(k);
+      }
+    }
+    std::set<int64_t> actual_range;
+    Iterator range_it = tbl.BeginIndexScan(ro.txn_, tbl.GetIndex(0),
+                                           Value(range_lo), Value(range_hi));
+    while (range_it.IsValid()) {
+      const Row r = *range_it;
+      actual_range.insert(r[0].value.int_value);
+      ++range_it;
+    }
+    ASSERT_SUCCESS(range_it.GetStatus());
+    EXPECT_EQ(actual_range, expected_range);
+  }
+
+  ExpectedIndexedRows expected_grp3;
+  for (const auto& [k, v] : expected) {
+    if (v.first == 3) {
+      expected_grp3.emplace(k, v);
+    }
+  }
+  ExpectedIndexedRows actual_grp3;
+  IndexScanIterator grp_it(tbl, tbl.GetIndex(1), ro.txn_, Value(int64_t{3}),
+                           Value(int64_t{3}), /*ascending=*/true);
+  for (; grp_it.IsValid(); ++grp_it) {
+    const Row r = *grp_it;
+    ASSERT_TRUE(r.IsValid());
+    const int64_t id = r[0].value.int_value;
+    const int64_t grp = r[1].value.int_value;
+    EXPECT_EQ(grp, 3);
+    const std::string tag(grp_it.Include()[0].AsStringView());
+    EXPECT_EQ(tag, std::string(r[2].value.varchar_value));
+    actual_grp3.emplace(id, std::make_pair(grp, tag));
+  }
+  ASSERT_SUCCESS(grp_it.GetStatus());
+  EXPECT_EQ(actual_grp3, expected_grp3);
+
+  ASSERT_SUCCESS(ro.PreCommit());
+}
+
+}  // namespace
+
+TEST_F(DatabaseExtraTest,
+       CompactTableToTlcsRetriesTransientIndexCommitConflict) {
+  db_->SetSynchronousCommit(true);
+  ExpectedIndexedRows expected;
+  page_id_t first_pid = 0;
+  int64_t next_id = 180;
+  SetupIndexedCompactTable(db_.get(), "tlcs_retry_idx", next_id, &expected,
+                           &first_pid);
+  EvictSomeTablePages(db_.get(), "tlcs_retry_idx", &next_id, &expected);
+
+  int hook_calls = 0;
+  const UnwindGuard clear_hook(
+      [&] { db_->SetBeforeCompactIndexCommitHookForTest({}); });
+  db_->SetBeforeCompactIndexCommitHookForTest([&]() -> Status {
+    if (hook_calls++ == 0) {
+      return Status::kConflicts;
+    }
+    return Status::kSuccess;
+  });
+
+  Status compact_st = Status::kUnknown;
+  {
+    TransactionContext ctx = db_->BeginContext();
+    compact_st = db_->CompactTableToTlcs(ctx, "tlcs_retry_idx");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  ASSERT_SUCCESS(compact_st);
+  EXPECT_EQ(hook_calls, 2);
+  const std::string tlcs_path =
+      prefix_ + ".db.tlcs." + std::to_string(first_pid);
+  EXPECT_TRUE(std::filesystem::exists(tlcs_path));
+  EXPECT_EQ(CountTlcsSidecars(tlcs_path, ".bak."), 0U);
+  EXPECT_EQ(CountTlcsSidecars(tlcs_path, ".tmp."), 0U);
+  {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ro, "tlcs_retry_idx"));
+    EXPECT_NE(tbl.GetBackingTlcsStore(), nullptr);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  VerifyIndexedTableMatches(db_.get(), "tlcs_retry_idx", expected);
+
+  db_->EmulateCrash();
+  db_.reset();
+  db_ = Database::Create(prefix_).MoveValue();
+
+  VerifyIndexedTableMatches(db_.get(), "tlcs_retry_idx", expected);
+}
+
+TEST_F(DatabaseExtraTest,
+       CompactTableToTlcsPermanentCommitFailureRollsBackInitialCompaction) {
+  db_->SetSynchronousCommit(true);
+  ExpectedIndexedRows expected;
+  page_id_t first_pid = 0;
+  int64_t next_id = 180;
+  SetupIndexedCompactTable(db_.get(), "tlcs_fail_init", next_id, &expected,
+                           &first_pid);
+  std::shared_ptr<TableIncarnation> incarnation;
+  {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ro, "tlcs_fail_init"));
+    incarnation = tbl.IncarnationState();
+    ASSERT_NE(incarnation, nullptr);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  const std::string tlcs_path =
+      prefix_ + ".db.tlcs." + std::to_string(first_pid);
+
+  const UnwindGuard clear_hook(
+      [&] { db_->SetBeforeCompactIndexCommitHookForTest({}); });
+
+  EvictSomeTablePages(db_.get(), "tlcs_fail_init", &next_id, &expected);
+  int io_calls = 0;
+  db_->SetBeforeCompactIndexCommitHookForTest([&]() -> Status {
+    ++io_calls;
+    return Status::kIOError;
+  });
+
+  Status io_st = Status::kUnknown;
+  {
+    TransactionContext ctx = db_->BeginContext();
+    io_st = db_->CompactTableToTlcs(ctx, "tlcs_fail_init");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  EXPECT_EQ(io_st, Status::kIOError);
+  EXPECT_EQ(io_calls, 1);
+  EXPECT_FALSE(std::filesystem::exists(tlcs_path));
+  EXPECT_EQ(CountTlcsSidecars(tlcs_path, ".bak."), 0U);
+  EXPECT_EQ(CountTlcsSidecars(tlcs_path, ".tmp."), 0U);
+  EXPECT_TRUE(db_->IsCurrentIncarnation("tlcs_fail_init", incarnation));
+  {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ro, "tlcs_fail_init"));
+    EXPECT_EQ(tbl.GetBackingTlcsStore(), nullptr);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  VerifyIndexedTableMatches(db_.get(), "tlcs_fail_init", expected);
+
+  EvictSomeTablePages(db_.get(), "tlcs_fail_init", &next_id, &expected);
+  int conflict_calls = 0;
+  db_->SetBeforeCompactIndexCommitHookForTest([&]() -> Status {
+    ++conflict_calls;
+    return Status::kConflicts;
+  });
+
+  Status conflict_st = Status::kUnknown;
+  {
+    TransactionContext ctx = db_->BeginContext();
+    conflict_st = db_->CompactTableToTlcs(ctx, "tlcs_fail_init");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  EXPECT_EQ(conflict_st, Status::kConflicts);
+  EXPECT_EQ(conflict_calls, 17);
+  EXPECT_FALSE(std::filesystem::exists(tlcs_path));
+  EXPECT_EQ(CountTlcsSidecars(tlcs_path, ".bak."), 0U);
+  EXPECT_EQ(CountTlcsSidecars(tlcs_path, ".tmp."), 0U);
+  EXPECT_TRUE(db_->IsCurrentIncarnation("tlcs_fail_init", incarnation));
+  {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ro, "tlcs_fail_init"));
+    EXPECT_EQ(tbl.GetBackingTlcsStore(), nullptr);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  VerifyIndexedTableMatches(db_.get(), "tlcs_fail_init", expected);
+
+  db_->SetBeforeCompactIndexCommitHookForTest({});
+  InsertIndexedRowsRange(db_.get(), "tlcs_fail_init", next_id, next_id + 10,
+                         &expected);
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CompactTableToTlcs(ctx, "tlcs_fail_init"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  EXPECT_TRUE(std::filesystem::exists(tlcs_path));
+  VerifyIndexedTableMatches(db_.get(), "tlcs_fail_init", expected);
+  db_->EmulateCrash();
+  db_.reset();
+  db_ = Database::Create(prefix_).MoveValue();
+  VerifyIndexedTableMatches(db_.get(), "tlcs_fail_init", expected);
+}
+
+TEST_F(DatabaseExtraTest,
+       CompactTableToTlcsPermanentCommitFailureRollsBackRecompaction) {
+  db_->SetSynchronousCommit(true);
+  ExpectedIndexedRows expected;
+  page_id_t first_pid = 0;
+  SetupIndexedCompactTable(db_.get(), "tlcs_fail_recompact", 180, &expected,
+                           &first_pid);
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CompactTableToTlcs(ctx, "tlcs_fail_recompact"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  const std::string tlcs_path =
+      prefix_ + ".db.tlcs." + std::to_string(first_pid);
+  ASSERT_TRUE(std::filesystem::exists(tlcs_path));
+  const std::vector<char> pre_tlcs_bytes = ReadBinaryFile(tlcs_path);
+
+  int64_t next_id = 360;
+  InsertIndexedRowsRange(db_.get(), "tlcs_fail_recompact", 180, next_id,
+                         &expected);
+  std::shared_ptr<TableIncarnation> incarnation;
+  {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ro, "tlcs_fail_recompact"));
+    incarnation = tbl.IncarnationState();
+    ASSERT_NE(incarnation, nullptr);
+    ASSERT_NE(tbl.GetBackingTlcsStore(), nullptr);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  const UnwindGuard clear_hook(
+      [&] { db_->SetBeforeCompactIndexCommitHookForTest({}); });
+
+  EvictSomeTablePages(db_.get(), "tlcs_fail_recompact", &next_id, &expected);
+  int io_calls = 0;
+  db_->SetBeforeCompactIndexCommitHookForTest([&]() -> Status {
+    ++io_calls;
+    return Status::kIOError;
+  });
+
+  Status io_st = Status::kUnknown;
+  {
+    TransactionContext ctx = db_->BeginContext();
+    io_st = db_->CompactTableToTlcs(ctx, "tlcs_fail_recompact");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  EXPECT_EQ(io_st, Status::kIOError);
+  EXPECT_EQ(io_calls, 1);
+  ASSERT_TRUE(std::filesystem::exists(tlcs_path));
+  EXPECT_EQ(ReadBinaryFile(tlcs_path), pre_tlcs_bytes);
+  EXPECT_EQ(CountTlcsSidecars(tlcs_path, ".bak."), 0U);
+  EXPECT_EQ(CountTlcsSidecars(tlcs_path, ".tmp."), 0U);
+  EXPECT_TRUE(db_->IsCurrentIncarnation("tlcs_fail_recompact", incarnation));
+  {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ro, "tlcs_fail_recompact"));
+    EXPECT_NE(tbl.GetBackingTlcsStore(), nullptr);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  VerifyIndexedTableMatches(db_.get(), "tlcs_fail_recompact", expected);
+
+  EvictSomeTablePages(db_.get(), "tlcs_fail_recompact", &next_id, &expected);
+  int conflict_calls = 0;
+  db_->SetBeforeCompactIndexCommitHookForTest([&]() -> Status {
+    ++conflict_calls;
+    return Status::kConflicts;
+  });
+
+  Status conflict_st = Status::kUnknown;
+  {
+    TransactionContext ctx = db_->BeginContext();
+    conflict_st = db_->CompactTableToTlcs(ctx, "tlcs_fail_recompact");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  EXPECT_EQ(conflict_st, Status::kConflicts);
+  EXPECT_EQ(conflict_calls, 17);
+  ASSERT_TRUE(std::filesystem::exists(tlcs_path));
+  EXPECT_EQ(ReadBinaryFile(tlcs_path), pre_tlcs_bytes);
+  EXPECT_EQ(CountTlcsSidecars(tlcs_path, ".bak."), 0U);
+  EXPECT_EQ(CountTlcsSidecars(tlcs_path, ".tmp."), 0U);
+  EXPECT_TRUE(db_->IsCurrentIncarnation("tlcs_fail_recompact", incarnation));
+  {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ro, "tlcs_fail_recompact"));
+    EXPECT_NE(tbl.GetBackingTlcsStore(), nullptr);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  VerifyIndexedTableMatches(db_.get(), "tlcs_fail_recompact", expected);
+
+  db_->SetBeforeCompactIndexCommitHookForTest({});
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CompactTableToTlcs(ctx, "tlcs_fail_recompact"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  EXPECT_NE(ReadBinaryFile(tlcs_path), pre_tlcs_bytes);
+  EXPECT_EQ(CountTlcsSidecars(tlcs_path, ".bak."), 0U);
+  EXPECT_EQ(CountTlcsSidecars(tlcs_path, ".tmp."), 0U);
+  VerifyIndexedTableMatches(db_.get(), "tlcs_fail_recompact", expected);
+  db_->EmulateCrash();
+  db_.reset();
+  db_ = Database::Create(prefix_).MoveValue();
+  VerifyIndexedTableMatches(db_.get(), "tlcs_fail_recompact", expected);
+}
+
+TEST_F(DatabaseExtraTest,
+       CompactTableToTlcsAttemptTagAvoidsLeftoverBackupCollision) {
+  ExpectedIndexedRows expected;
+  page_id_t first_pid = 0;
+  SetupIndexedCompactTable(db_.get(), "tlcs_tag_col", 10, &expected,
+                           &first_pid);
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CompactTableToTlcs(ctx, "tlcs_tag_col"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  const std::string tlcs_path =
+      prefix_ + ".db.tlcs." + std::to_string(first_pid);
+  const std::string pid_zero_bak =
+      tlcs_path + ".bak." + std::to_string(platform::GetPid()) + ".0";
+  const std::string pid_zero_tmp =
+      tlcs_path + ".tmp." + std::to_string(platform::GetPid()) + ".0";
+  {
+    std::ofstream f_bak(pid_zero_bak, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(f_bak.good());
+    f_bak << "leftover_bak";
+    std::ofstream f_tmp(pid_zero_tmp, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(f_tmp.good());
+    f_tmp << "leftover_tmp";
+  }
+  const UnwindGuard cleanup_leftovers([&] {
+    std::error_code ec;
+    std::filesystem::remove(pid_zero_bak, ec);
+    std::filesystem::remove(pid_zero_tmp, ec);
+  });
+  InsertIndexedRowsRange(db_.get(), "tlcs_tag_col", 10, 20, &expected);
+
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CompactTableToTlcs(ctx, "tlcs_tag_col"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  EXPECT_EQ(ReadBinaryFile(pid_zero_bak),
+            (std::vector<char>{'l', 'e', 'f', 't', 'o', 'v', 'e', 'r', '_', 'b',
+                               'a', 'k'}));
+  EXPECT_EQ(ReadBinaryFile(pid_zero_tmp),
+            (std::vector<char>{'l', 'e', 'f', 't', 'o', 'v', 'e', 'r', '_', 't',
+                               'm', 'p'}));
+  VerifyIndexedTableMatches(db_.get(), "tlcs_tag_col", expected);
+}
+
+TEST_F(DatabaseExtraTest, RecoveryHydratesColumnarStubFromDottedBackupTag) {
   SqlEngine engine(*db_);
   page_id_t first_pid = 0;
   {
     TransactionContext ctx = db_->BeginContext();
     ASSERT_TRUE(RunStatement(&engine, &ctx,
                              "CREATE TABLE tlcs_bak_hyd (id INT64, s STRING)"));
-    uint64_t rng = 0x123456789ABCDEF0ULL;
-    for (int i = 0; i < 300; ++i) {
-      std::string payload;
-      payload.reserve(400);
-      for (int j = 0; j < 400; ++j) {
-        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
-        payload.push_back(static_cast<char>('a' + ((rng >> 33U) % 26U)));
-      }
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ctx, "tlcs_bak_hyd"));
+    first_pid = tbl.FirstPageId();
+    const std::string payload(300, 'b');
+    for (int i = 0; i < 20; ++i) {
       ASSERT_TRUE(RunStatement(&engine, &ctx,
                                "INSERT INTO tlcs_bak_hyd VALUES (" +
                                    std::to_string(i) + ", '" + payload + "')"));
@@ -1962,106 +2902,704 @@ TEST_F(DatabaseExtraTest,
   }
   {
     TransactionContext ctx = db_->BeginContext();
-    ASSERT_SUCCESS(db_->CompactTableToTlcs(ctx, "tlcs_bak_hyd", true, true));
-    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ctx, "tlcs_bak_hyd"));
-    first_pid = tbl.FirstPageId();
+    ASSERT_SUCCESS(db_->CompactTableToTlcs(ctx, "tlcs_bak_hyd", true, false));
     ASSERT_SUCCESS(ctx.PreCommit());
   }
-  ASSERT_NE(first_pid, 0U);
   {
     TransactionContext ctx = db_->BeginContext();
-    ASSERT_TRUE(
-        RunStatement(&engine, &ctx,
-                     "UPDATE tlcs_bak_hyd SET s = 'updated_bak' WHERE id = 1"));
+    ASSERT_TRUE(RunStatement(
+        &engine, &ctx, "UPDATE tlcs_bak_hyd SET s = 'hydrated' WHERE id = 1"));
     ASSERT_SUCCESS(ctx.PreCommit());
-  }
-
-  const std::string primary_path =
-      prefix_ + ".db.tlcs." + std::to_string(first_pid);
-  const std::string backup_path = primary_path + ".bak.1";
-  ASSERT_TRUE(std::filesystem::exists(primary_path));
-  std::error_code copy_ec;
-  std::filesystem::copy_file(primary_path, backup_path,
-                             std::filesystem::copy_options::overwrite_existing,
-                             copy_ec);
-  ASSERT_FALSE(copy_ec) << copy_ec.message();
-  const UnwindGuard remove_backup([&] {
-    std::error_code ec;
-    std::filesystem::remove(backup_path, ec);
-  });
-
-  // Corrupt the entire primary TLCS block payload region [72, dir_offset)
-  // while leaving the 72-byte file header and trailing directory intact so
-  // OpenWithStoredSchema, FindBlockIndex, and BlockRowCount succeed while
-  // DecodeBlockEncodedRowsByPid fails.
-  {
-    std::fstream primary_io(primary_path,
-                            std::ios::in | std::ios::out | std::ios::binary);
-    ASSERT_TRUE(primary_io.good());
-    uint64_t dir_offset = 0;
-    primary_io.seekg(48);
-    primary_io.read(reinterpret_cast<char*>(&dir_offset), sizeof(dir_offset));
-    ASSERT_EQ(primary_io.gcount(),
-              static_cast<std::streamsize>(sizeof(dir_offset)));
-    ASSERT_GT(dir_offset, 2048U);
-    std::array<char, 256> bytes{};
-    bytes.fill(static_cast<char>(0xFF));
-    primary_io.seekp(72 + 512);
-    primary_io.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-    ASSERT_TRUE(primary_io.good());
-  }
-  {
-    Schema stored_schema;
-    auto opened_primary_or =
-        TlcsFile::OpenWithStoredSchema(primary_path, &stored_schema);
-    ASSERT_TRUE(opened_primary_or.HasValue()) << opened_primary_or.GetStatus();
-    auto opened_primary = opened_primary_or.MoveValue();
-    std::vector<std::string> decoded;
-    ASSERT_FALSE(
-        opened_primary
-            ->DecodeBlockEncodedRowsByPid(first_pid, stored_schema, &decoded)
-            .ok());
   }
 
   db_->EmulateCrash();
   db_.reset();
-  auto reopened = Database::Create(prefix_);
-  ASSERT_TRUE(reopened.HasValue()) << reopened.GetStatus();
-  db_ = reopened.MoveValue();
 
-  SqlEngine after(*db_);
-  TransactionContext ctx = db_->BeginReadOnlyContext();
-  std::vector<Row> rows;
-  ASSERT_TRUE(RunStatement(&after, &ctx,
-                           "SELECT s FROM tlcs_bak_hyd WHERE id = 1", &rows));
-  ASSERT_EQ(rows.size(), 1U);
-  EXPECT_EQ(rows[0][0].value.varchar_value, "updated_bak");
+  const std::string tlcs_path =
+      prefix_ + ".db.tlcs." + std::to_string(first_pid);
+  const std::string dotted_bak_path = tlcs_path + ".bak.42.987654321.0";
+  const UnwindGuard cleanup_bak([&] {
+    std::error_code ec;
+    std::filesystem::remove(dotted_bak_path, ec);
+  });
+  std::filesystem::rename(tlcs_path, dotted_bak_path);
+
+  db_ = Database::Create(prefix_).MoveValue();
+  ASSERT_NE(db_, nullptr);
+  SqlEngine verify_engine(*db_);
+  TransactionContext ro = db_->BeginContext();
+  std::vector<Row> updated_rows;
+  ASSERT_TRUE(RunStatement(&verify_engine, &ro,
+                           "SELECT s FROM tlcs_bak_hyd WHERE id = 1",
+                           &updated_rows));
+  ASSERT_EQ(updated_rows.size(), size_t{1});
+  EXPECT_EQ(updated_rows[0][0].AsStringView(), "hydrated");
+  ASSERT_SUCCESS(ro.PreCommit());
 }
 
-TEST_F(DatabaseExtraTest, CollectOutOfLineGarbageRejectsCyclicPageChain) {
-  page_id_t first_pid = 0;
+TEST_F(DatabaseExtraTest,
+       CreateIndexDoesNotStallUnrelatedDdlAndHandlesConflicts) {
   {
     TransactionContext ctx = db_->BeginContext();
     ASSIGN_OR_ASSERT_FAIL(
-        Table, tbl,
+        Table, main_tbl,
+        db_->CreateTable(ctx,
+                         Schema("ci_main", {Column("id", ValueType::kInt64),
+                                            Column("v", ValueType::kInt64)})));
+    for (int64_t i = 0; i < 64; ++i) {
+      ASSERT_TRUE(
+          main_tbl.Insert(ctx.txn_, Row({Value(i), Value(i * 10)})).HasValue());
+    }
+    ASSERT_TRUE(db_->CreateTable(ctx, Schema("ci_other",
+                                             {Column("id", ValueType::kInt64)}))
+                    .HasValue());
+    ASSERT_TRUE(db_->CreateTable(ctx, Schema("ci_drop",
+                                             {Column("id", ValueType::kInt64)}))
+                    .HasValue());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  struct Gate {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::atomic<bool> armed{true};
+    bool entered{false};
+    bool released{false};
+    bool timed_out{false};
+  };
+  auto gate = std::make_shared<Gate>();
+  const UnwindGuard cleanup_hook([db = db_.get()] {
+    db->SetBeforeCreateIndexCatalogCommitHookForTest({});
+  });
+  db_->SetBeforeCreateIndexCatalogCommitHookForTest([gate] {
+    if (!gate->armed.exchange(false, std::memory_order_acq_rel)) {
+      return;
+    }
+    std::unique_lock lk(gate->mu);
+    gate->entered = true;
+    gate->cv.notify_all();
+    gate->timed_out = !gate->cv.wait_for(lk, std::chrono::seconds(10),
+                                         [gate] { return gate->released; });
+  });
+
+  Status create_idx_status = Status::kUnknown;
+  Status create_idx_commit = Status::kUnknown;
+  std::thread idx_worker([&] {
+    TransactionContext ctx = db_->BeginContext();
+    create_idx_status = db_->CreateIndex(
+        ctx, "ci_main", IndexSchema("idx_v", {1}, {}, IndexMode::kNonUnique));
+    if (create_idx_status.ok()) {
+      create_idx_commit = ctx.PreCommit();
+    } else {
+      std::ignore = ctx.Abort();
+    }
+  });
+  const UnwindGuard release_and_join_idx([&] {
+    {
+      std::scoped_lock lk(gate->mu);
+      gate->released = true;
+      gate->cv.notify_all();
+    }
+    if (idx_worker.joinable()) {
+      idx_worker.join();
+    }
+  });
+
+  {
+    std::unique_lock lk(gate->mu);
+    ASSERT_TRUE(gate->cv.wait_for(lk, std::chrono::seconds(10),
+                                  [&] { return gate->entered; }));
+  }
+
+  // While CreateIndex is paused outside catalog_mu_, GetTable and DDL on
+  // unrelated tables must complete without stalling.
+  {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    ASSERT_TRUE(db_->GetTable(ro, "ci_other").HasValue());
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  {
+    TransactionContext ddl = db_->BeginContext();
+    ASSERT_TRUE(db_->CreateTable(ddl, Schema("ci_concurrent",
+                                             {Column("k", ValueType::kInt64)}))
+                    .HasValue());
+    ASSERT_SUCCESS(db_->DropTable(ddl, "ci_drop"));
+    ASSERT_SUCCESS(ddl.PreCommit());
+  }
+
+  {
+    std::scoped_lock lk(gate->mu);
+    gate->released = true;
+    gate->cv.notify_all();
+  }
+  idx_worker.join();
+  db_->SetBeforeCreateIndexCatalogCommitHookForTest({});
+
+  EXPECT_FALSE(gate->timed_out);
+  EXPECT_SUCCESS(create_idx_status);
+  EXPECT_SUCCESS(create_idx_commit);
+
+  // Duplicate index name is rejected cleanly without mutating the table.
+  {
+    TransactionContext dup_ctx = db_->BeginContext();
+    const Status dup_st =
+        db_->CreateIndex(dup_ctx, "ci_main",
+                         IndexSchema("IDX_V", {1}, {}, IndexMode::kNonUnique));
+    EXPECT_EQ(dup_st.GetCode(), StatusCode::kAlreadyExists);
+    EXPECT_FALSE(dup_ctx.txn_.IsCatalogDirty());
+    ASSERT_SUCCESS(dup_ctx.Abort());
+  }
+
+  // Concurrent metadata change on the SAME table between build and catalog
+  // validation unwinds the built index without leaving dirty catalog state.
+  auto conflict_gate = std::make_shared<Gate>();
+  const UnwindGuard cleanup_conflict([db = db_.get()] {
+    db->SetBeforeCreateIndexCatalogCommitHookForTest({});
+  });
+  db_->SetBeforeCreateIndexCatalogCommitHookForTest([conflict_gate] {
+    if (!conflict_gate->armed.exchange(false, std::memory_order_acq_rel)) {
+      return;
+    }
+    std::unique_lock lk(conflict_gate->mu);
+    conflict_gate->entered = true;
+    conflict_gate->cv.notify_all();
+    conflict_gate->timed_out = !conflict_gate->cv.wait_for(
+        lk, std::chrono::seconds(10),
+        [conflict_gate] { return conflict_gate->released; });
+  });
+
+  Status conflict_status = Status::kUnknown;
+  bool conflict_dirty = true;
+  std::thread conflict_worker([&] {
+    TransactionContext ctx = db_->BeginContext();
+    conflict_status = db_->CreateIndex(
+        ctx, "ci_main",
+        IndexSchema("idx_losing", {0}, {}, IndexMode::kNonUnique));
+    conflict_dirty = ctx.txn_.IsCatalogDirty();
+    EXPECT_SUCCESS(ctx.Abort());
+  });
+  const UnwindGuard release_and_join_conflict([&] {
+    {
+      std::scoped_lock lk(conflict_gate->mu);
+      conflict_gate->released = true;
+      conflict_gate->cv.notify_all();
+    }
+    if (conflict_worker.joinable()) {
+      conflict_worker.join();
+    }
+  });
+
+  {
+    std::unique_lock lk(conflict_gate->mu);
+    ASSERT_TRUE(conflict_gate->cv.wait_for(
+        lk, std::chrono::seconds(10), [&] { return conflict_gate->entered; }));
+  }
+  {
+    TransactionContext winner = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CreateIndex(
+        winner, "ci_main",
+        IndexSchema("idx_winner", {0}, {}, IndexMode::kUnique)));
+    ASSERT_SUCCESS(winner.PreCommit());
+  }
+  {
+    std::scoped_lock lk(conflict_gate->mu);
+    conflict_gate->released = true;
+    conflict_gate->cv.notify_all();
+  }
+  conflict_worker.join();
+  db_->SetBeforeCreateIndexCatalogCommitHookForTest({});
+
+  EXPECT_FALSE(conflict_gate->timed_out);
+  EXPECT_EQ(conflict_status.GetCode(), StatusCode::kConflicts);
+  EXPECT_FALSE(conflict_dirty);
+
+  {
+    TransactionContext verify = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, main_tbl, db_->GetTable(verify, "ci_main"));
+    EXPECT_EQ(main_tbl.IndexCount(), 2U);
+    EXPECT_TRUE(db_->GetTable(verify, "ci_concurrent").HasValue());
+    EXPECT_EQ(db_->GetTable(verify, "ci_drop").GetStatus(), Status::kNotExists);
+    Iterator it =
+        main_tbl.BeginIndexScan(verify.txn_, main_tbl.GetIndex(0),
+                                Value(int64_t{70}), Value(int64_t{70}));
+    ASSERT_TRUE(it.IsValid());
+    EXPECT_EQ((*it)[0], Value(int64_t{7}));
+    ++it;
+    EXPECT_FALSE(it.IsValid());
+    ASSERT_SUCCESS(it.GetStatus());
+    ASSERT_SUCCESS(verify.PreCommit());
+  }
+}
+
+TEST_F(DatabaseExtraTest,
+       DropTableDoesNotStallUnrelatedDdlDuringPhysicalTeardown) {
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, victim,
         db_->CreateTable(
-            ctx, Schema("ool_cycle_tbl", {Column("id", ValueType::kInt64)})));
-    first_pid = tbl.FirstPageId();
+            ctx, Schema("dt_victim", {Column("id", ValueType::kInt64),
+                                      Column("pad", ValueType::kVarChar)})));
+    ASSERT_SUCCESS(db_->CreateIndex(
+        ctx, "dt_victim",
+        IndexSchema("idx_dt_victim", {0}, {}, IndexMode::kUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, victim_idx, db_->GetTable(ctx, "dt_victim"));
+    const std::string payload(512, 'v');
+    for (int64_t i = 0; i < 40; ++i) {
+      ASSERT_TRUE(
+          victim_idx
+              .Insert(ctx.txn_, Row({Value(i), Value(std::string(payload))}))
+              .HasValue());
+    }
+    ASSERT_TRUE(db_->CreateTable(ctx, Schema("dt_other",
+                                             {Column("id", ValueType::kInt64)}))
+                    .HasValue());
+    ASSERT_TRUE(db_->CreateTable(ctx, Schema("dt_other_drop",
+                                             {Column("id", ValueType::kInt64)}))
+                    .HasValue());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  struct Gate {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::atomic<bool> armed{true};
+    bool entered{false};
+    bool released{false};
+    bool timed_out{false};
+  };
+  auto gate = std::make_shared<Gate>();
+  const UnwindGuard cleanup_hook(
+      [db = db_.get()] { db->SetBeforeDropTableDestroyHookForTest({}); });
+  db_->SetBeforeDropTableDestroyHookForTest([gate] {
+    if (!gate->armed.exchange(false, std::memory_order_acq_rel)) {
+      return;
+    }
+    std::unique_lock lk(gate->mu);
+    gate->entered = true;
+    gate->cv.notify_all();
+    gate->timed_out = !gate->cv.wait_for(lk, std::chrono::seconds(10),
+                                         [gate] { return gate->released; });
+  });
+
+  Status drop_status = Status::kUnknown;
+  Status drop_commit = Status::kUnknown;
+  std::thread drop_worker([&] {
+    TransactionContext ctx = db_->BeginContext();
+    drop_status = db_->DropTable(ctx, "dt_victim");
+    if (drop_status.ok()) {
+      drop_commit = ctx.PreCommit();
+    } else {
+      std::ignore = ctx.Abort();
+    }
+  });
+  const UnwindGuard release_and_join([&] {
+    {
+      std::scoped_lock lk(gate->mu);
+      gate->released = true;
+      gate->cv.notify_all();
+    }
+    if (drop_worker.joinable()) {
+      drop_worker.join();
+    }
+  });
+
+  {
+    std::unique_lock lk(gate->mu);
+    ASSERT_TRUE(gate->cv.wait_for(lk, std::chrono::seconds(10),
+                                  [&] { return gate->entered; }));
+  }
+
+  // DropTable has already released catalog_mu_ before destroying pages and
+  // indexes, so GetTable and DDL on unrelated tables proceed concurrently.
+  {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    ASSERT_TRUE(db_->GetTable(ro, "dt_other").HasValue());
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  {
+    TransactionContext ddl = db_->BeginContext();
+    ASSERT_TRUE(db_->CreateTable(ddl, Schema("dt_concurrent",
+                                             {Column("k", ValueType::kInt64)}))
+                    .HasValue());
+    ASSERT_SUCCESS(db_->DropTable(ddl, "dt_other_drop"));
+    ASSERT_SUCCESS(ddl.PreCommit());
+  }
+
+  {
+    std::scoped_lock lk(gate->mu);
+    gate->released = true;
+    gate->cv.notify_all();
+  }
+  drop_worker.join();
+  db_->SetBeforeDropTableDestroyHookForTest({});
+
+  EXPECT_FALSE(gate->timed_out);
+
+  EXPECT_SUCCESS(drop_status);
+  EXPECT_SUCCESS(drop_commit);
+
+  {
+    TransactionContext verify = db_->BeginReadOnlyContext();
+    EXPECT_EQ(db_->GetTable(verify, "dt_victim").GetStatus(),
+              Status::kNotExists);
+    EXPECT_EQ(db_->GetTable(verify, "dt_other_drop").GetStatus(),
+              Status::kNotExists);
+    EXPECT_TRUE(db_->GetTable(verify, "dt_other").HasValue());
+    EXPECT_TRUE(db_->GetTable(verify, "dt_concurrent").HasValue());
+    ASSERT_SUCCESS(verify.PreCommit());
+  }
+}
+
+TEST_F(DatabaseExtraTest,
+       DropTableMidDestroyFailureMarksTxnFailedAndPreventsCommit) {
+  // Case 1: Page-chain failure after the first row page was already destroyed.
+  RowPosition first_row_pos;
+  page_id_t second_pid = 0;
+  {
+    TransactionContext setup = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tbl,
+        db_->CreateTable(setup, Schema("dt_fail_page",
+                                       {Column("id", ValueType::kInt64),
+                                        Column("pad", ValueType::kVarChar)})));
+    const std::string big(1500, 'p');
+    for (int64_t i = 0; i < 40; ++i) {
+      ASSIGN_OR_ASSERT_FAIL(
+          RowPosition, pos,
+          tbl.Insert(setup.txn_, Row({Value(i), Value(std::string(big))})));
+      if (i == 0) {
+        first_row_pos = pos;
+      } else if (pos.page_id != first_row_pos.page_id && second_pid == 0) {
+        second_pid = pos.page_id;
+      }
+    }
+    ASSERT_NE(second_pid, 0U);
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  {
+    TransactionContext corrupt_ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        PageRef, second_page,
+        corrupt_ctx.txn_.GetPageManager()->GetPage(second_pid));
+    second_page->type_ = PageType::kUnknown;
+    second_page.PageUnlock();
+    ASSERT_SUCCESS(corrupt_ctx.Abort());
+  }
+
+  {
+    TransactionContext ctx = db_->BeginContext();
+    EXPECT_EQ(db_->DropTable(ctx, "dt_fail_page"), Status::kNotExists);
+    EXPECT_TRUE(ctx.txn_.IsFailed());
+    EXPECT_NE(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  {
+    TransactionContext verify = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(verify, "dt_fail_page"));
+    ASSIGN_OR_ASSERT_FAIL(Row, row0, tbl.Read(verify.txn_, first_row_pos));
+    EXPECT_EQ(row0[0], Value(int64_t{0}));
+    ASSERT_SUCCESS(verify.PreCommit());
+  }
+
+  // Case 2: Index destruction fails after row pages were already destroyed.
+  {
+    TransactionContext setup = db_->BeginContext();
+    ASSERT_TRUE(
+        db_->CreateTable(
+               setup, Schema("dt_fail_idx", {Column("id", ValueType::kInt64),
+                                             Column("v", ValueType::kInt64)}))
+            .HasValue());
+    ASSERT_SUCCESS(db_->CreateIndex(
+        setup, "dt_fail_idx",
+        IndexSchema("idx_fail_v", {1}, {}, IndexMode::kNonUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(setup, "dt_fail_idx"));
+    ASSERT_TRUE(
+        tbl.Insert(setup.txn_, Row({Value(int64_t{1}), Value(int64_t{10})}))
+            .HasValue());
+    ASSERT_TRUE(
+        tbl.Insert(setup.txn_, Row({Value(int64_t{2}), Value(int64_t{20})}))
+            .HasValue());
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  {
+    TransactionContext other = db_->BeginContext();
+    ASSERT_SUCCESS(db_->DropIndex(other, "idx_fail_v", "dt_fail_idx"));
+
+    TransactionContext dropper = db_->BeginContext();
+    EXPECT_EQ(db_->DropTable(dropper, "dt_fail_idx"), Status::kConflicts);
+    EXPECT_TRUE(dropper.txn_.IsFailed());
+    EXPECT_NE(dropper.PreCommit(), Status::kSuccess);
+
+    ASSERT_SUCCESS(other.Abort());
+  }
+
+  {
+    TransactionContext verify = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(verify, "dt_fail_idx"));
+    ASSERT_EQ(tbl.IndexCount(), 1U);
+    size_t count = 0;
+    for (Iterator it = tbl.BeginFullScan(verify.txn_); it.IsValid(); ++it) {
+      ++count;
+    }
+    EXPECT_EQ(count, 2U);
+    Iterator idx_it = tbl.BeginIndexScan(
+        verify.txn_, tbl.GetIndex(0), Value(int64_t{20}), Value(int64_t{20}));
+    ASSERT_TRUE(idx_it.IsValid());
+    EXPECT_EQ((*idx_it)[0], Value(int64_t{2}));
+    ++idx_it;
+    EXPECT_FALSE(idx_it.IsValid());
+    ASSERT_SUCCESS(idx_it.GetStatus());
+    ASSERT_SUCCESS(verify.PreCommit());
+  }
+}
+
+TEST_F(DatabaseExtraTest, ConcurrentGetTableUsesSharedTlcsFastPathSafely) {
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_TRUE(db_->CreateTable(ctx, Schema("tlcs_fast_plain",
+                                             {Column("k", ValueType::kInt64)}))
+                    .HasValue());
+    ASSERT_TRUE(
+        db_->CreateTable(
+               ctx, Schema("tlcs_fast_col", {Column("k", ValueType::kInt64),
+                                             Column("s", ValueType::kVarChar)}))
+            .HasValue());
+    ASSIGN_OR_ASSERT_FAIL(Table, col_tbl, db_->GetTable(ctx, "tlcs_fast_col"));
+    for (int64_t i = 0; i < 16; ++i) {
+      ASSERT_TRUE(
+          col_tbl
+              .Insert(ctx.txn_,
+                      Row({Value(i), Value("val_" + std::to_string(i))}))
+              .HasValue());
+    }
     ASSERT_SUCCESS(ctx.PreCommit());
   }
   {
     TransactionContext ctx = db_->BeginContext();
-    ASSIGN_OR_ASSERT_FAIL(
-        PageRef, ref,
-        ctx.txn_.GetPageManager()->GetPage(first_pid, /*shared=*/false));
-    ref->body.row_page.next_page_id_ = first_pid;
-    ref->body.row_page.committed_next_page_id_ = first_pid;
-    ASSERT_SUCCESS(ctx.Abort());
+    ASSERT_SUCCESS(db_->CompactTableToTlcs(ctx, "tlcs_fast_col", true, false));
+    ASSERT_SUCCESS(ctx.PreCommit());
   }
 
-  const auto gc_or = db_->CollectOutOfLineGarbage();
+  db_->EmulateCrash();
+  db_.reset();
+  db_ = Database::Create(prefix_).MoveValue();
 
-  EXPECT_EQ(gc_or.GetStatus().GetCode(), StatusCode::kCorrupt);
+  std::atomic<bool> failed{false};
+  std::vector<std::thread> readers;
+  readers.reserve(4);
+  for (int t = 0; t < 4; ++t) {
+    readers.emplace_back([&] {
+      for (int i = 0; i < 32; ++i) {
+        TransactionContext ro = db_->BeginReadOnlyContext();
+        auto plain = db_->GetTable(ro, "tlcs_fast_plain");
+        auto col = db_->GetTable(ro, "tlcs_fast_col");
+        if (!plain.HasValue() ||
+            plain.Value().GetBackingTlcsStore() != nullptr || !col.HasValue() ||
+            col.Value().GetBackingTlcsStore() == nullptr) {
+          failed.store(true, std::memory_order_relaxed);
+          break;
+        }
+        if (ro.PreCommit() != Status::kSuccess) {
+          failed.store(true, std::memory_order_relaxed);
+          break;
+        }
+      }
+    });
+  }
+  for (std::thread& r : readers) {
+    r.join();
+  }
+  EXPECT_FALSE(failed.load());
+}
+
+TEST_F(DatabaseExtraTest,
+       DropTableRollbackPreservesLiveTailAndSubsequentWrites) {
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(
+        db_->CreateTable(
+               ctx, Schema("drop_tail_tbl", {Column("k", ValueType::kInt64),
+                                             Column("v", ValueType::kVarChar)}))
+            .GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ctx, "drop_tail_tbl"));
+    for (int64_t i = 0; i < 100; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_,
+                     Row({Value(i), Value("payload_" + std::to_string(i))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext drop_ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->DropTable(drop_ctx, "drop_tail_tbl"));
+    ASSERT_SUCCESS(drop_ctx.Abort());
+  }
+
+  {
+    TransactionContext w2 = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(w2, "drop_tail_tbl"));
+    for (int64_t i = 100; i < 110; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(w2.txn_,
+                     Row({Value(i), Value("payload_" + std::to_string(i))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(w2.PreCommit());
+  }
+
+  db_->EmulateCrash();
+  db_.reset();
+  db_ = Database::Create(prefix_).MoveValue();
+
+  TransactionContext ro = db_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ro, "drop_tail_tbl"));
+  size_t count = 0;
+  for (Iterator it = tbl.BeginFullScan(ro.txn_); it.IsValid(); ++it) {
+    ++count;
+  }
+  EXPECT_EQ(count, 110U);
+  ASSERT_SUCCESS(ro.PreCommit());
+}
+
+TEST_F(DatabaseExtraTest, ThreadStatsCacheInvalidatesAcrossDdlAndStatsRefresh) {
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(
+        db_->CreateTable(
+               ctx, Schema("stats_cache_t", {Column("k", ValueType::kInt64)}))
+            .GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ctx, "stats_cache_t"));
+    for (int64_t i = 0; i < 10; ++i) {
+      ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(db_->RefreshStatistics(ctx, "stats_cache_t"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext ro1 = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, s1,
+                          db_->GetStatistics(ro1, "stats_cache_t"));
+    EXPECT_EQ(s1.Rows(), 10U);
+    ASSERT_SUCCESS(ro1.PreCommit());
+  }
+
+  TransactionContext old_ro = db_->BeginReadOnlyContext();
+  {
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, s_old_ctx,
+                          db_->GetStatistics(old_ro, "stats_cache_t"));
+    EXPECT_EQ(s_old_ctx.Rows(), 10U);
+    ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<TableStatistics>, old_cached,
+                                old_ro.GetStats("stats_cache_t"));
+    EXPECT_EQ(old_cached->Rows(), 10U);
+  }
+  {
+    TransactionContext w2 = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(w2, "stats_cache_t"));
+    for (int64_t i = 10; i < 50; ++i) {
+      ASSERT_SUCCESS(tbl.Insert(w2.txn_, Row({Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(db_->RefreshStatistics(w2, "stats_cache_t"));
+
+    // Uncommitted catalog mutations must stay invisible to readers and must
+    // not pollute the shared ThreadStatsCache.
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, s_w2,
+                          db_->GetStatistics(w2, "stats_cache_t"));
+    EXPECT_EQ(s_w2.Rows(), 50U);
+
+    TransactionContext pre_commit_ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, s_pre,
+                          db_->GetStatistics(pre_commit_ro, "stats_cache_t"));
+    EXPECT_EQ(s_pre.Rows(), 10U);
+    ASSERT_SUCCESS(pre_commit_ro.PreCommit());
+
+    ASSERT_SUCCESS(w2.PreCommit());
+  }
+
+  {
+    ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<TableStatistics>, old_still,
+                                old_ro.GetStats("stats_cache_t"));
+    EXPECT_EQ(old_still->Rows(), 10U);
+    ASSERT_SUCCESS(old_ro.PreCommit());
+  }
+  {
+    TransactionContext ro2 = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, s2,
+                          db_->GetStatistics(ro2, "stats_cache_t"));
+    EXPECT_EQ(s2.Rows(), 50U);
+    ASSERT_SUCCESS(ro2.PreCommit());
+  }
+
+  {
+    TransactionContext ddl = db_->BeginContext();
+    ASSERT_SUCCESS(db_->DropTable(ddl, "stats_cache_t"));
+    ASSERT_SUCCESS(
+        db_->CreateTable(
+               ddl, Schema("stats_cache_t", {Column("k", ValueType::kInt64)}))
+            .GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ddl, "stats_cache_t"));
+    for (int64_t i = 0; i < 3; ++i) {
+      ASSERT_SUCCESS(tbl.Insert(ddl.txn_, Row({Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(db_->RefreshStatistics(ddl, "stats_cache_t"));
+    ASSERT_SUCCESS(ddl.PreCommit());
+  }
+
+  TransactionContext ro3 = db_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(TableStatistics, s3,
+                        db_->GetStatistics(ro3, "stats_cache_t"));
+  EXPECT_EQ(s3.Rows(), 3U);
+  ASSERT_SUCCESS(ro3.PreCommit());
+}
+
+TEST_F(DatabaseExtraTest, LpBoundNormsPersistAcrossCheckpointReopen) {
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(
+        db_->CreateTable(ctx,
+                         Schema("lp_persist", {Column("k", ValueType::kInt64)}))
+            .GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ctx, "lp_persist"));
+    for (int i = 0; i < 150; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(int64_t{0})})).GetStatus());
+    }
+    for (int64_t i = 1; i <= 50; ++i) {
+      ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(db_->RefreshStatistics(ctx, "lp_persist"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  double expected_l2 = 0.0;
+  double expected_linf = 0.0;
+  {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, before,
+                          db_->GetStatistics(ro, "lp_persist"));
+    expected_l2 = before.Column(0).DegreeL2Norm();
+    expected_linf = before.Column(0).DegreeLinfNorm();
+    EXPECT_DOUBLE_EQ(expected_linf, 150.0);
+    EXPECT_GT(expected_l2, 150.0);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  ASSERT_SUCCESS(db_->WriteCheckpoint().GetStatus());
+  db_->EmulateCrash();
+  db_.reset();
+  db_ = Database::Create(prefix_).MoveValue();
+
+  TransactionContext ro = db_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(TableStatistics, after,
+                        db_->GetStatistics(ro, "lp_persist"));
+  EXPECT_DOUBLE_EQ(after.Column(0).DegreeL2Norm(), expected_l2);
+  EXPECT_DOUBLE_EQ(after.Column(0).DegreeLinfNorm(), expected_linf);
+  ASSERT_SUCCESS(ro.PreCommit());
 }
 
 }  // namespace tinylamb

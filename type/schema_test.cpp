@@ -29,10 +29,10 @@
 #include "common/encoder.hpp"
 #include "common/log_message.hpp"
 #include "common/test_util.hpp"
+#include "common/value_type.hpp"
 #include "constraint.hpp"
 #include "gtest/gtest.h"
 #include "value.hpp"
-#include "value_type.hpp"
 
 namespace tinylamb {
 

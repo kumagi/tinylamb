@@ -9,17 +9,18 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
+#include "common/hash.hpp"
 #include "executor/detail/flat_int_key_map.hpp"
-#include "executor/detail/grouped_output_sink.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/subquery_runtime.hpp"
-#include "expression/aggregate_expression.hpp"
 #include "expression/expression.hpp"
-#include "query/statement.hpp"
+#include "expression/statement.hpp"
 #include "type/schema.hpp"
 
 namespace tinylamb {
@@ -147,8 +148,8 @@ struct CompositeIntKeyHash {
   size_t operator()(const CompositeIntKey& key) const {
     size_t hash = key.count;
     for (uint8_t i = 0; i < key.count; ++i) {
-      hash ^= std::hash<int64_t>{}(key.parts[i]) + 0x9e3779b97f4a7c15ULL +
-              (hash << 6) + (hash >> 2);
+      hash = static_cast<size_t>(HashCombine64(
+          static_cast<uint64_t>(hash), std::hash<int64_t>{}(key.parts[i])));
     }
     return hash;
   }
@@ -169,8 +170,87 @@ bool HasMixedKeySignednessOrType(const Relation& left, const Relation& right,
 std::string EncodeJoinKey(const Row& row, const std::vector<slot_t>& columns,
                           const std::vector<int64_t>* offsets = nullptr);
 
+bool ColumnWithConstantBias(const Expression& expression, ColumnName* column,
+                            int64_t* bias);
+
+struct PackedJoinRanges {
+  std::array<int64_t, CompositeIntKey::kMaxParts> minima{};
+  std::array<uint64_t, CompositeIntKey::kMaxParts> spans{};
+  std::array<unsigned, CompositeIntKey::kMaxParts> shifts{};
+
+  [[nodiscard]] int64_t Encode(const Row& row,
+                               const std::vector<slot_t>& columns,
+                               const std::vector<int64_t>& offsets) const;
+};
+
+std::optional<PackedJoinRanges> BuildPackedJoinRanges(
+    const Relation& build, const std::vector<slot_t>& columns,
+    const std::vector<int64_t>& offsets);
+
+void AppendBigEndian(std::string* output, uint64_t value, size_t width);
+
+void AppendMemcomparableInteger(int64_t input, uint8_t prefix, bool flip_sign,
+                                std::string* output);
+
+struct BorrowedJoinKey {
+  const Row* row{nullptr};
+  const std::vector<slot_t>* columns{nullptr};
+  const std::vector<int64_t>* biases{nullptr};
+
+  bool operator==(const BorrowedJoinKey& other) const;
+};
+
+inline uint64_t MixEstimateHash64(uint64_t x) noexcept { return SplitMix64(x); }
+
+struct BorrowedJoinKeyHash {
+  size_t operator()(const BorrowedJoinKey& key) const;
+};
+
+bool CanBorrowJoinKeys(const Relation& a, const Relation& b,
+                       const std::vector<slot_t>& a_columns,
+                       const std::vector<slot_t>& b_columns,
+                       const std::vector<int64_t>& a_biases,
+                       const std::vector<int64_t>& b_biases);
+
+void AppendMemcomparableVarChar(std::string_view input, std::string* output);
+void AppendMemcomparableDouble(double d, std::string* output);
+void AppendMemcomparableValue(const Value& value, std::string* output);
+
+std::string EncodeJoinKeyInternal(const Row& row,
+                                  const std::vector<slot_t>& columns,
+                                  bool null_safe, bool fold_zero,
+                                  const std::vector<int64_t>* offsets);
+
+std::string EncodeNullSafeJoinKey(const Row& row,
+                                  const std::vector<slot_t>& columns);
+
+void EncodeNullSafeJoinKeyInto(const Row& row,
+                               const std::vector<slot_t>& columns,
+                               std::string* out);
+
+bool EligibleHashedEstimateSchema(const Schema& left_schema,
+                                  const std::vector<slot_t>& left_columns,
+                                  const Schema& right_schema,
+                                  const std::vector<slot_t>& right_columns);
+
+std::optional<int64_t> HashEstimateKeyTuple(
+    const Row& row, const std::vector<slot_t>& columns) noexcept;
+
 size_t EstimateJoinRows(const Relation& left, const Relation& right,
                         const std::vector<Expression>& predicates);
+
+inline size_t SaturatingAdd(size_t a, size_t b) noexcept {
+  const size_t max_v = std::numeric_limits<size_t>::max();
+  return a > max_v - b ? max_v : a + b;
+}
+
+inline size_t SaturatingMul(size_t a, size_t b) noexcept {
+  if (a == 0 || b == 0) {
+    return 0;
+  }
+  const size_t max_v = std::numeric_limits<size_t>::max();
+  return a > max_v / b ? max_v : a * b;
+}
 
 struct JoinKeyFrequencyMaps {
   bool single_int{false};
@@ -178,8 +258,15 @@ struct JoinKeyFrequencyMaps {
   bool hashed_key{false};
   bool hashed_fallback{false};
   bool sampling_failed{false};
+  bool correlated_hash{false};
   std::vector<slot_t> right_columns;
   size_t build_stride{1};
+  uint64_t hash_threshold{std::numeric_limits<uint64_t>::max()};
+  double hash_sample_rate{1.0};
+  size_t total_rows{0};
+  size_t sampled_rows{0};
+  size_t sampled_non_null_rows{0};
+  size_t distinct_keys_est{0};
   FlatIntKeyMap<size_t> single_int_frequencies;
   std::unordered_map<std::string, size_t> frequencies;
   std::unordered_map<CompositeIntKey, size_t, CompositeIntKeyHash>
@@ -224,70 +311,11 @@ StatusOr<Relation> InnerJoin(TransactionContext& context, Relation left,
 bool IsSubset(const std::unordered_set<size_t>& values,
               const std::unordered_set<size_t>& superset);
 
-// Statement-level description of a grouped aggregation that may be fused
-// into the statement's final join step: instead of materializing the joined
-// relation and grouping it afterwards, the probe loop feeds group keys and
-// aggregate inputs directly into accumulators and the join output never
-// exists.  Built by the statement layer (which owns alias/window/aggregation
-// classification); eligibility that needs the joined schema (bytecode
-// compilability) is re-checked at the join step.
-struct GroupedJoinFusionSpec {
-  GroupedOutputSink* output_sink{nullptr};
-  // GROUP BY expressions, evaluated against the joined schema.
-  std::vector<Expression> group_keys;
-  // Aggregate call sites collected from SELECT and HAVING (order matters: it
-  // mirrors the AggregateAccumulator layout the emit finishes).
-  std::vector<const AggregateExpression*> aggregates;
-  // Per-aggregate flags parallel to `aggregates`.
-  std::vector<bool> count_star;
-  // Select-list expressions evaluated per group against the representative
-  // row plus the finished aggregate results.
-  std::vector<Expression> select_items;
-  std::vector<std::string> select_names;
-  // A grouped predicate evaluated against the same finished aggregates as
-  // SELECT, before any output row or TopN candidate is emitted.
-  Expression having;
-  std::vector<SelectStatement::OrderByTerm> output_order;
-  // Statement-level eligibility decided by the caller (no DISTINCT/
-  // windows, mergeable aggregate kinds, no alias-resolution dependencies).
-  bool eligible{false};
-  // Partial totals reused by parent grouping sets must have an exact integer
-  // proof from the actual joined inputs, not floating reassociation.
-  bool require_exact_integer_totals{false};
-  // Set by BuildInput when the final join step actually fused.
-  bool fired{false};
-  // Optional post-HAVING filter over a projected SUM column.
-  bool post_having_active{false};
-  slot_t post_having_agg_slot{0};
-  BinaryOperation post_having_op{BinaryOperation::kGreaterThan};
-  bool post_having_is_self_sum_factor{false};
-  double post_having_constant_or_factor{0.0};
-  bool post_having_applied{false};
-  // Optional TopN bound (OFFSET + LIMIT) when ORDER BY is evaluated inline.
-  size_t topn_limit{0};
-  // Optional outer rollup over `(group_key, COUNT(...)) -> (count, COUNT(*))`.
-  bool rollup_count_distribution{false};
-  bool rollup_count_col_first{true};
-  bool rollup_distribution_applied{false};
-  std::vector<std::string> rollup_select_names;
-  // Emit a ColumnarTable directly when true (and output_sink is not active).
-  bool columnar_output{false};
-  // Lean proof: lean/TinylambOpt/PredicateAndRelationalLowering.lean
-  //   (fused_antijoin_groupby_sound)
-  // When true on a JoinType::kLeft final join, accumulate ONLY unmatched left
-  // rows (dropping matched pairs without materializing or aggregating them).
-  bool anti_unmatched_only{false};
-};
-
-struct PushedScanProjection;
-
-StatusOr<Relation> BuildInput(
-    TransactionContext& context, const SelectStatement& statement,
-    const Scope* outer, const CteMap& ctes, bool* where_fully_applied,
-    GroupedJoinFusionSpec* fusion = nullptr,
-    bool ignore_projection_star = false, bool columnar_output = false,
-    const PushedScanProjection* pushed_projection = nullptr,
-    bool* pushed_projection_applied = nullptr);
+StatusOr<Relation> BuildInput(TransactionContext& context,
+                              const SelectStatement& statement,
+                              const Scope* outer, const CteMap& ctes,
+                              bool* where_fully_applied,
+                              bool ignore_projection_star = false);
 
 size_t SpillPartitionOf(const std::string& key, size_t partitions);
 

@@ -111,7 +111,12 @@ ARRAY<STRUCT<id INT64, doubled INT64>>[{2, 40}, {3, 60}]
 ==
 
 [mode=explain]
-[plan_contains=Limit count=2 below Project]
+# Migrated to the Cascades route: derived table `d` lifts into the memo and
+# keeps the inner Limit below the outer Projection without SubqueryScan or Sort.
+[plan_contains=Projection: [d.id, (d.a * d.b) AS product]]
+[plan_contains=Limit: 2 offset 0]
+[plan_not_contains=SubqueryScan]
+[plan_not_contains=Sort]
 [name=limit_pushes_through_cardinality_preserving_projection]
 SELECT id, a * b AS product
 FROM (SELECT * FROM opt_metrics ORDER BY id LIMIT 2) d
@@ -121,8 +126,8 @@ ARRAY<STRUCT<id INT64, product INT64>>[{1, 20}, {2, 80}]
 ==
 
 [mode=explain]
-[plan_contains=Filter keep below Aggregate]
-[plan_not_contains=Filter keep above Aggregate]
+[plan_contains=Filter opt_metrics.keep below Aggregate]
+[plan_not_contains=Filter opt_metrics.keep above Aggregate]
 [name=filter_pushes_below_grouping_when_independent]
 SELECT b, SUM(a) AS total
 FROM (SELECT * FROM opt_metrics WHERE keep) d
