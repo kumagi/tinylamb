@@ -641,78 +641,41 @@ TEST(PostgresProtocolTest, ExtendedQueryParsersAndBinaryDataRows) {
   ASSERT_EQ(bound.Value().result_formats.size(), 1U);
   EXPECT_EQ(bound.Value().result_formats[0], 1U);
 
-  auto sql =
-      BindSqlParameters(parsed.Value().query, parsed.Value().param_types,
-                        bound.Value().param_formats, bound.Value().params);
-  ASSERT_TRUE(sql.HasValue());
-  EXPECT_EQ(sql.Value(), "SELECT 41 + 1");
+  auto dec1 = DecodeAndValidateBoundSqlParameters(
+      parsed.Value().query, parsed.Value().param_types,
+      bound.Value().param_formats, bound.Value().params);
+  ASSERT_TRUE(dec1.HasValue());
+  ASSERT_EQ(dec1.Value().size(), 1U);
+  EXPECT_EQ(dec1.Value()[0].value.int_value, 41);
 
   // SQL-standard doubled quotes inside string literals must not close the
-  // quote and cause $N inside the literal to be substituted.
+  // quote and cause $N inside the literal to be scanned as a bind parameter.
   {
     const std::vector<uint32_t> types = {20};
     const std::vector<uint16_t> fmts = {0};
     const std::vector<std::optional<std::string>> params = {std::string("99")};
 
-    auto single_doubled =
-        BindSqlParameters("SELECT 'it''s $1', $1", types, fmts, params);
-    ASSERT_TRUE(single_doubled.HasValue());
-    EXPECT_EQ(single_doubled.Value(), "SELECT 'it''s $1', 99");
+    for (const std::string_view q : {
+             std::string_view("SELECT 'it''s $2', $1"),
+             std::string_view(R"(SELECT "a""b $2", $1)"),
+             std::string_view(R"(SELECT "a\"b $2", $1)"),
+             std::string_view("SELECT '', $1"),
+             std::string_view("SELECT '''it's $2''', $1"),
+             std::string_view(R"(SELECT """a"b $2""", $1)"),
+             std::string_view(R"(SELECT r'''a\''' $2''', $1)"),
+             std::string_view("SELECT $$ $2 $$, $1"),
+             std::string_view("SELECT $tag$ $2 $tag$, $1"),
+             std::string_view("SELECT 1 # $2\n+ $1"),
+             std::string_view("SELECT 1 /* outer /* inner */ $2 */ + $1"),
+         }) {
+      auto res = DecodeAndValidateBoundSqlParameters(q, types, fmts, params);
+      ASSERT_TRUE(res.HasValue()) << q << ": " << res.GetStatus();
+      ASSERT_EQ(res.Value().size(), 1U);
+      EXPECT_EQ(res.Value()[0].value.int_value, 99) << q;
+    }
 
-    auto double_doubled =
-        BindSqlParameters(R"(SELECT "a""b $1", $1)", types, fmts, params);
-    ASSERT_TRUE(double_doubled.HasValue());
-    EXPECT_EQ(double_doubled.Value(), R"(SELECT "a""b $1", 99)");
-
-    auto backslash_double =
-        BindSqlParameters(R"(SELECT "a\"b $1", $1)", types, fmts, params);
-    ASSERT_TRUE(backslash_double.HasValue());
-    EXPECT_EQ(backslash_double.Value(), R"(SELECT "a\"b $1", 99)");
-
-    auto empty_then_param =
-        BindSqlParameters("SELECT '', $1", types, fmts, params);
-    ASSERT_TRUE(empty_then_param.HasValue());
-    EXPECT_EQ(empty_then_param.Value(), "SELECT '', 99");
-
-    auto triple_single =
-        BindSqlParameters("SELECT '''it's $1''', $1", types, fmts, params);
-    ASSERT_TRUE(triple_single.HasValue());
-    EXPECT_EQ(triple_single.Value(), "SELECT '''it's $1''', 99");
-
-    auto triple_double =
-        BindSqlParameters(R"(SELECT """a"b $1""", $1)", types, fmts, params);
-    ASSERT_TRUE(triple_double.HasValue());
-    EXPECT_EQ(triple_double.Value(), R"(SELECT """a"b $1""", 99)");
-
-    auto raw_escaped_triple =
-        BindSqlParameters(R"(SELECT r'''a\''' $1''', $1)", types, fmts, params);
-    ASSERT_TRUE(raw_escaped_triple.HasValue());
-    EXPECT_EQ(raw_escaped_triple.Value(), R"(SELECT r'''a\''' $1''', 99)");
-
-    // Dollar-quoted strings, GoogleSQL '#' line comments, nested block
-    // comments, and uint64 overflow parameter indices.
-    auto dollar_plain =
-        BindSqlParameters("SELECT $$ $1 $$, $1", types, fmts, params);
-    ASSERT_TRUE(dollar_plain.HasValue());
-    EXPECT_EQ(dollar_plain.Value(), "SELECT $$ $1 $$, 99");
-
-    auto dollar_tagged =
-        BindSqlParameters("SELECT $tag$ $1 $tag$, $1", types, fmts, params);
-    ASSERT_TRUE(dollar_tagged.HasValue());
-    EXPECT_EQ(dollar_tagged.Value(), "SELECT $tag$ $1 $tag$, 99");
-
-    auto hash_comment =
-        BindSqlParameters("SELECT 1 # $1\n+ $1", types, fmts, params);
-    ASSERT_TRUE(hash_comment.HasValue());
-    EXPECT_EQ(hash_comment.Value(), "SELECT 1 # $1\n+ 99");
-
-    auto nested_block = BindSqlParameters(
-        "SELECT 1 /* outer /* inner */ $1 */ + $1", types, fmts, params);
-    ASSERT_TRUE(nested_block.HasValue());
-    EXPECT_EQ(nested_block.Value(), "SELECT 1 /* outer /* inner */ $1 */ + 99");
-
-    auto overflow_idx =
-        BindSqlParameters("SELECT $18446744073709551617", types, fmts, params);
+    auto overflow_idx = DecodeAndValidateBoundSqlParameters(
+        "SELECT $18446744073709551617", types, fmts, params);
     EXPECT_FALSE(overflow_idx.HasValue());
   }
 
@@ -759,35 +722,48 @@ TEST(PostgresProtocolTest, ExtendedQueryParsersAndBinaryDataRows) {
   }
 }
 
-TEST(PostgresProtocolTest, BindSqlParametersExitsLineCommentOnCarriageReturn) {
+TEST(PostgresProtocolTest, BoundSqlParametersExitsLineCommentOnCarriageReturn) {
   const std::vector<uint32_t> types = {20};
   const std::vector<uint16_t> fmts = {0};
   const std::vector<std::optional<std::string>> params = {"42"};
-  const auto bound =
-      BindSqlParameters("-- comment with $1\rSELECT $1", types, fmts, params);
+  const auto bound = DecodeAndValidateBoundSqlParameters(
+      "-- comment with $2\rSELECT $1", types, fmts, params);
   ASSERT_TRUE(bound.HasValue());
-  EXPECT_EQ(bound.Value(), "-- comment with $1\rSELECT 42");
+  ASSERT_EQ(bound.Value().size(), 1U);
+  EXPECT_EQ(bound.Value()[0].value.int_value, 42);
+  EXPECT_FALSE(DecodeAndValidateBoundSqlParameters(
+                   "-- comment with $1\rSELECT $2", types, fmts, params)
+                   .HasValue());
 }
 
-TEST(PostgresProtocolTest, BindSqlParametersTextTypedLiteralsMatchBinary) {
+TEST(PostgresProtocolTest, BoundSqlParametersTextTypedLiteralsMatchBinary) {
   const std::vector<uint32_t> types = {20, 21, 23, 701, 701, 16, 16, 1082};
   const std::vector<uint16_t> fmts(types.size(), 0);
   const std::vector<std::optional<std::string>> params = {
       "+5", "+7", "+9", "+1.5", "NaN", "t", "false", "2024-01-01"};
 
-  const auto bound = BindSqlParameters("SELECT $1, $2, $3, $4, $5, $6, $7, $8",
-                                       types, fmts, params);
+  const auto bound = DecodeAndValidateBoundSqlParameters(
+      "SELECT $1, $2, $3, $4, $5, $6, $7, $8", types, fmts, params);
 
   ASSERT_TRUE(bound.HasValue());
-  EXPECT_EQ(bound.Value(),
-            "SELECT 5, 7, 9, 1.5, CAST('NaN' AS FLOAT64), TRUE, FALSE, "
-            "DATE '2024-01-01'");
+  ASSERT_EQ(bound.Value().size(), 8U);
+  EXPECT_EQ(bound.Value()[0].value.int_value, 5);
+  EXPECT_EQ(bound.Value()[1].value.int_value, 7);
+  EXPECT_EQ(bound.Value()[2].value.int_value, 9);
+  EXPECT_DOUBLE_EQ(bound.Value()[3].value.double_value, 1.5);
+  EXPECT_TRUE(std::isnan(bound.Value()[4].value.double_value));
+  EXPECT_EQ(bound.Value()[5].value.int_value, 1);
+  EXPECT_EQ(bound.Value()[6].value.int_value, 0);
+  EXPECT_EQ(bound.Value()[7].AsString(), "2024-01-01");
 }
 
-TEST(PostgresProtocolTest, BindSqlParametersRejectsInvalidTextBoolDateFloat) {
-  const auto bad_bool = BindSqlParameters("SELECT $1", {16}, {0}, {"maybe"});
-  const auto bad_date = BindSqlParameters("SELECT $1", {1082}, {0}, {"nope"});
-  const auto bad_float = BindSqlParameters("SELECT $1", {701}, {0}, {"1e999"});
+TEST(PostgresProtocolTest, BoundSqlParametersRejectsInvalidTextBoolDateFloat) {
+  const auto bad_bool =
+      DecodeAndValidateBoundSqlParameters("SELECT $1", {16}, {0}, {"maybe"});
+  const auto bad_date =
+      DecodeAndValidateBoundSqlParameters("SELECT $1", {1082}, {0}, {"nope"});
+  const auto bad_float =
+      DecodeAndValidateBoundSqlParameters("SELECT $1", {701}, {0}, {"1e999"});
 
   EXPECT_FALSE(bad_bool.HasValue());
   EXPECT_FALSE(bad_date.HasValue());
@@ -823,7 +799,8 @@ TEST(PostgresProtocolTest, BinaryDataRowRejectsUnsignedInt64Overflow) {
   EXPECT_EQ(rows_written, 0U);
 }
 
-TEST(PostgresProtocolTest, BindSqlParametersIntegralFloatPreservesFloat64Type) {
+TEST(PostgresProtocolTest,
+     BoundSqlParametersIntegralFloatPreservesFloat64Type) {
   const auto one_bits = std::bit_cast<uint64_t>(1.0);
   std::string bin_one(8, '\0');
   for (size_t i = 0; i < 8; ++i) {
@@ -835,11 +812,19 @@ TEST(PostgresProtocolTest, BindSqlParametersIntegralFloatPreservesFloat64Type) {
   const std::vector<std::optional<std::string>> params = {bin_one, "0", "-5",
                                                           "3.25", "1e2"};
 
-  const auto bound =
-      BindSqlParameters("SELECT $1, $2, $3, $4, $5", types, fmts, params);
+  const auto bound = DecodeAndValidateBoundSqlParameters(
+      "SELECT $1, $2, $3, $4, $5", types, fmts, params);
 
   ASSERT_TRUE(bound.HasValue());
-  EXPECT_EQ(bound.Value(), "SELECT 1.0, 0.0, -5.0, 3.25, 1e2");
+  ASSERT_EQ(bound.Value().size(), 5U);
+  for (size_t i = 0; i < 5; ++i) {
+    EXPECT_EQ(bound.Value()[i].type, ValueType::kDouble);
+  }
+  EXPECT_DOUBLE_EQ(bound.Value()[0].value.double_value, 1.0);
+  EXPECT_DOUBLE_EQ(bound.Value()[1].value.double_value, 0.0);
+  EXPECT_DOUBLE_EQ(bound.Value()[2].value.double_value, -5.0);
+  EXPECT_DOUBLE_EQ(bound.Value()[3].value.double_value, 3.25);
+  EXPECT_DOUBLE_EQ(bound.Value()[4].value.double_value, 100.0);
 }
 
 TEST(PostgresProtocolTest, ParseExecuteMessageRejectsNegativeMaxRows) {
@@ -863,24 +848,25 @@ TEST(PostgresProtocolTest, ParseExecuteMessageRejectsNegativeMaxRows) {
   EXPECT_EQ(res_valid.Value().max_rows, 42U);
 }
 
-TEST(PostgresProtocolTest, BindSqlParametersRejectsOutOfRangeTextIntegers) {
-  const auto big_pos =
-      BindSqlParameters("SELECT $1", {20}, {0}, {"9223372036854775808"});
-  const auto big_neg =
-      BindSqlParameters("SELECT $1", {20}, {0}, {"-9223372036854775809"});
-  const auto int4_huge =
-      BindSqlParameters("SELECT $1", {23}, {0}, {"99999999999999999999"});
-  const auto int2_huge =
-      BindSqlParameters("SELECT $1", {21}, {0}, {"99999999999999999999"});
-  const auto valid_max =
-      BindSqlParameters("SELECT $1", {20}, {0}, {"9223372036854775807"});
+TEST(PostgresProtocolTest, BoundSqlParametersRejectsOutOfRangeTextIntegers) {
+  const auto big_pos = DecodeAndValidateBoundSqlParameters(
+      "SELECT $1", {20}, {0}, {"9223372036854775808"});
+  const auto big_neg = DecodeAndValidateBoundSqlParameters(
+      "SELECT $1", {20}, {0}, {"-9223372036854775809"});
+  const auto int4_huge = DecodeAndValidateBoundSqlParameters(
+      "SELECT $1", {23}, {0}, {"99999999999999999999"});
+  const auto int2_huge = DecodeAndValidateBoundSqlParameters(
+      "SELECT $1", {21}, {0}, {"99999999999999999999"});
+  const auto valid_max = DecodeAndValidateBoundSqlParameters(
+      "SELECT $1", {20}, {0}, {"9223372036854775807"});
 
   EXPECT_FALSE(big_pos.HasValue());
   EXPECT_FALSE(big_neg.HasValue());
   EXPECT_FALSE(int4_huge.HasValue());
   EXPECT_FALSE(int2_huge.HasValue());
   ASSERT_TRUE(valid_max.HasValue());
-  EXPECT_EQ(valid_max.Value(), "SELECT 9223372036854775807");
+  EXPECT_EQ(valid_max.Value()[0].value.int_value,
+            std::numeric_limits<int64_t>::max());
 }
 
 TEST(PostgresProtocolTest, TryRowDescriptionRejectsColumnCountAboveUint16Max) {
@@ -893,17 +879,23 @@ TEST(PostgresProtocolTest, TryRowDescriptionRejectsColumnCountAboveUint16Max) {
   EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kInvalidArgument);
 }
 
-TEST(PostgresProtocolTest,
-     BindSqlParametersAvoidsCommentPasteSupportsBinaryFloat4AndRejectsGarbage) {
-  const auto neg_sub =
-      BindSqlParameters("SELECT 10-$1, -$1", {20}, {0}, {"-5"});
+TEST(
+    PostgresProtocolTest,
+    BoundSqlParametersAvoidsCommentPasteSupportsBinaryFloat4AndRejectsGarbage) {
+  const auto neg_sub = DecodeAndValidateBoundSqlParameters(
+      "SELECT 10-$1, -$1", {20}, {0}, {"-5"}, /*max_output_bytes=*/21);
   ASSERT_TRUE(neg_sub.HasValue()) << neg_sub.GetStatus();
-  EXPECT_EQ(neg_sub.Value(), "SELECT 10-(-5), -(-5)");
+  EXPECT_EQ(neg_sub.Value()[0].value.int_value, -5);
+  EXPECT_FALSE(DecodeAndValidateBoundSqlParameters("SELECT 10-$1, -$1", {20},
+                                                   {0}, {"-5"},
+                                                   /*max_output_bytes=*/20)
+                   .HasValue());
 
-  const auto trimmed = BindSqlParameters("SELECT $1, $2", {23, 701}, {0, 0},
-                                         {" 42 ", "\t1.5\n"});
+  const auto trimmed = DecodeAndValidateBoundSqlParameters(
+      "SELECT $1, $2", {23, 701}, {0, 0}, {" 42 ", "\t1.5\n"});
   ASSERT_TRUE(trimmed.HasValue()) << trimmed.GetStatus();
-  EXPECT_EQ(trimmed.Value(), "SELECT 42, 1.5");
+  EXPECT_EQ(trimmed.Value()[0].value.int_value, 42);
+  EXPECT_DOUBLE_EQ(trimmed.Value()[1].value.double_value, 1.5);
 
   const auto f32_bits = std::bit_cast<uint32_t>(2.5F);
   std::string bin_f4(4, '\0');
@@ -911,12 +903,15 @@ TEST(PostgresProtocolTest,
   bin_f4[1] = static_cast<char>((f32_bits >> 16U) & 0xFFU);
   bin_f4[2] = static_cast<char>((f32_bits >> 8U) & 0xFFU);
   bin_f4[3] = static_cast<char>(f32_bits & 0xFFU);
-  const auto f4_res = BindSqlParameters("SELECT $1", {700}, {1}, {bin_f4});
+  const auto f4_res =
+      DecodeAndValidateBoundSqlParameters("SELECT $1", {700}, {1}, {bin_f4});
   ASSERT_TRUE(f4_res.HasValue()) << f4_res.GetStatus();
-  EXPECT_EQ(f4_res.Value(), "SELECT 2.5");
+  EXPECT_DOUBLE_EQ(f4_res.Value()[0].value.double_value, 2.5);
 
-  const auto bad_int = BindSqlParameters("SELECT $1", {23}, {0}, {"abc"});
-  const auto bad_flt = BindSqlParameters("SELECT $1", {701}, {0}, {"xyz"});
+  const auto bad_int =
+      DecodeAndValidateBoundSqlParameters("SELECT $1", {23}, {0}, {"abc"});
+  const auto bad_flt =
+      DecodeAndValidateBoundSqlParameters("SELECT $1", {701}, {0}, {"xyz"});
   EXPECT_FALSE(bad_int.HasValue());
   EXPECT_EQ(bad_int.GetStatus().GetCode(), StatusCode::kInvalidArgument);
   EXPECT_FALSE(bad_flt.HasValue());
@@ -949,27 +944,38 @@ TEST(PostgresProtocolTest, BinaryParamsExtendedParsersAndChunkRowErrors) {
     return s;
   };
 
-  const auto bin_ok =
-      BindSqlParameters("SELECT `a\\`b`, $1, $2, $3, $4, $5, $6, $7",
-                        {20, 23, 21, 701, 1082, 16, 16}, {1, 1, 1, 1, 1, 1, 1},
-                        {be64(std::bit_cast<uint64_t>(int64_t{-42})), be32(123),
-                         be16(-7), be64(std::bit_cast<uint64_t>(3.5)), be32(0),
-                         std::string(1, '\x00'), std::string(1, '\x01')});
+  const auto bin_ok = DecodeAndValidateBoundSqlParameters(
+      "SELECT `a\\`b`, $1, $2, $3, $4, $5, $6, $7",
+      {20, 23, 21, 701, 1082, 16, 16}, {1, 1, 1, 1, 1, 1, 1},
+      {be64(std::bit_cast<uint64_t>(int64_t{-42})), be32(123), be16(-7),
+       be64(std::bit_cast<uint64_t>(3.5)), be32(0), std::string(1, '\x00'),
+       std::string(1, '\x01')});
   ASSERT_TRUE(bin_ok.HasValue()) << bin_ok.GetStatus();
-  EXPECT_NE(bin_ok.Value().find("-42"), std::string::npos);
-  EXPECT_NE(bin_ok.Value().find("DATE '2000-01-01'"), std::string::npos);
-  EXPECT_NE(bin_ok.Value().find("FALSE, TRUE"), std::string::npos);
+  ASSERT_EQ(bin_ok.Value().size(), 7U);
+  EXPECT_EQ(bin_ok.Value()[0].value.int_value, -42);
+  EXPECT_EQ(bin_ok.Value()[1].value.int_value, 123);
+  EXPECT_EQ(bin_ok.Value()[2].value.int_value, -7);
+  EXPECT_DOUBLE_EQ(bin_ok.Value()[3].value.double_value, 3.5);
+  EXPECT_EQ(bin_ok.Value()[4].AsString(), "2000-01-01");
+  EXPECT_EQ(bin_ok.Value()[5].value.int_value, 0);
+  EXPECT_EQ(bin_ok.Value()[6].value.int_value, 1);
 
-  EXPECT_FALSE(BindSqlParameters("SELECT $1", {1082}, {1},
-                                 {be32(std::numeric_limits<int32_t>::max())})
+  EXPECT_FALSE(
+      DecodeAndValidateBoundSqlParameters(
+          "SELECT $1", {1082}, {1}, {be32(std::numeric_limits<int32_t>::max())})
+          .HasValue());
+  EXPECT_FALSE(DecodeAndValidateBoundSqlParameters("SELECT $1", {1082}, {1},
+                                                   {be32(100000000)})
                    .HasValue());
-  EXPECT_FALSE(BindSqlParameters("SELECT $1", {1082}, {1}, {be32(100000000)})
+  EXPECT_FALSE(DecodeAndValidateBoundSqlParameters("SELECT $1", {16}, {1},
+                                                   {std::string(1, '\x02')})
                    .HasValue());
   EXPECT_FALSE(
-      BindSqlParameters("SELECT $1", {16}, {1}, {std::string(1, '\x02')})
+      DecodeAndValidateBoundSqlParameters("SELECT $1", {9999}, {1}, {"x"})
           .HasValue());
-  EXPECT_FALSE(BindSqlParameters("SELECT $1", {9999}, {1}, {"x"}).HasValue());
-  EXPECT_FALSE(BindSqlParameters("SELECT $1", {20}, {1}, {"short"}).HasValue());
+  EXPECT_FALSE(
+      DecodeAndValidateBoundSqlParameters("SELECT $1", {20}, {1}, {"short"})
+          .HasValue());
 
   std::string bad_parse = std::string("s\0SELECT 1\0", 11);
   AppendUint16(&bad_parse, 2);  // Missing 8 bytes of param OIDs.
@@ -1079,28 +1085,38 @@ TEST(PostgresProtocolTest, BinaryParamsExtendedParsersAndChunkRowErrors) {
   EXPECT_FALSE(ParseCloseMessage("Xname\0").HasValue());
   EXPECT_FALSE(ParseCloseMessage(std::string("Pname\0extra", 11)).HasValue());
 
-  EXPECT_EQ(BindSqlParameters("SELECT $1", {21}, {0}, {"40000"})
+  EXPECT_EQ(
+      DecodeAndValidateBoundSqlParameters("SELECT $1", {21}, {0}, {"40000"})
+          .GetStatus()
+          .GetCode(),
+      StatusCode::kInvalidArgument);
+  EXPECT_EQ(DecodeAndValidateBoundSqlParameters("SELECT $1", {23}, {0},
+                                                {"3000000000"})
                 .GetStatus()
                 .GetCode(),
             StatusCode::kInvalidArgument);
-  EXPECT_EQ(BindSqlParameters("SELECT $1", {23}, {0}, {"3000000000"})
+  EXPECT_EQ(DecodeAndValidateBoundSqlParameters("SELECT $1", {20}, {0},
+                                                {"999999999999999999999999"})
                 .GetStatus()
                 .GetCode(),
             StatusCode::kInvalidArgument);
   EXPECT_EQ(
-      BindSqlParameters("SELECT $1", {20}, {0}, {"999999999999999999999999"})
+      DecodeAndValidateBoundSqlParameters("SELECT $1", {20}, {0}, {"notnum"})
           .GetStatus()
           .GetCode(),
       StatusCode::kInvalidArgument);
-  EXPECT_EQ(BindSqlParameters("SELECT $1", {20}, {0}, {"notnum"})
-                .GetStatus()
-                .GetCode(),
-            StatusCode::kInvalidArgument);
-  EXPECT_EQ(BindSqlParameters("SELECT $1", {701}, {0}, {"+1.5"}).Value(),
-            "SELECT 1.5");
-  EXPECT_EQ(BindSqlParameters("SELECT $1", {701}, {0}, {"+.5"}).Value(),
-            "SELECT .5");
-  EXPECT_EQ(BindSqlParameters("SELECT $1", {25}, {0}, {std::string("a\0b", 3)})
+  EXPECT_DOUBLE_EQ(
+      DecodeAndValidateBoundSqlParameters("SELECT $1", {701}, {0}, {"+1.5"})
+          .Value()[0]
+          .value.double_value,
+      1.5);
+  EXPECT_DOUBLE_EQ(
+      DecodeAndValidateBoundSqlParameters("SELECT $1", {701}, {0}, {"+.5"})
+          .Value()[0]
+          .value.double_value,
+      0.5);
+  EXPECT_EQ(DecodeAndValidateBoundSqlParameters("SELECT $1", {25}, {0},
+                                                {std::string("a\0b", 3)})
                 .GetStatus()
                 .GetCode(),
             StatusCode::kInvalidArgument);
@@ -1135,16 +1151,22 @@ TEST(PostgresProtocolTest, BinaryParamsExtendedParsersAndChunkRowErrors) {
              std::bit_cast<uint64_t>(std::numeric_limits<double>::infinity()));
   append_u64(&bin_ninf,
              std::bit_cast<uint64_t>(-std::numeric_limits<double>::infinity()));
-  EXPECT_EQ(BindSqlParameters("$1,$2,$3", {701, 701, 701}, {1, 1, 1},
-                              {bin_nan, bin_inf, bin_ninf})
-                .Value(),
-            "CAST('NaN' AS FLOAT64),CAST('Infinity' AS FLOAT64),"
-            "CAST('-Infinity' AS FLOAT64)");
-  EXPECT_EQ(
-      BindSqlParameters("$1,$2,$3", {701, 701, 25}, {0, 0, 0},
-                        {"infinity", "-infinity", "a\\b"})
-          .Value(),
-      "CAST('Infinity' AS FLOAT64),CAST('-Infinity' AS FLOAT64),'a\\\\b'");
+  const auto bin_specials = DecodeAndValidateBoundSqlParameters(
+      "$1,$2,$3", {701, 701, 701}, {1, 1, 1}, {bin_nan, bin_inf, bin_ninf});
+  ASSERT_TRUE(bin_specials.HasValue());
+  EXPECT_TRUE(std::isnan(bin_specials.Value()[0].value.double_value));
+  EXPECT_TRUE(std::isinf(bin_specials.Value()[1].value.double_value) &&
+              bin_specials.Value()[1].value.double_value > 0);
+  EXPECT_TRUE(std::isinf(bin_specials.Value()[2].value.double_value) &&
+              bin_specials.Value()[2].value.double_value < 0);
+  const auto text_specials = DecodeAndValidateBoundSqlParameters(
+      "$1,$2,$3", {701, 701, 25}, {0, 0, 0}, {"infinity", "-infinity", "a\\b"});
+  ASSERT_TRUE(text_specials.HasValue());
+  EXPECT_TRUE(std::isinf(text_specials.Value()[0].value.double_value) &&
+              text_specials.Value()[0].value.double_value > 0);
+  EXPECT_TRUE(std::isinf(text_specials.Value()[1].value.double_value) &&
+              text_specials.Value()[1].value.double_value < 0);
+  EXPECT_EQ(text_specials.Value()[2].AsStringView(), "a\\b");
 
   EXPECT_FALSE(ParseParseMessage("no_nul").HasValue());
   EXPECT_FALSE(ParseParseMessage(std::string("s\0no_nul", 8)).HasValue());
@@ -1175,10 +1197,14 @@ TEST(PostgresProtocolTest, BinaryParamsExtendedParsersAndChunkRowErrors) {
   EXPECT_EQ(AppendDataRowFromChunk(&special_wire, ninf_chunk, 0, {0}),
             Status::kSuccess);
 
-  EXPECT_FALSE(BindSqlParameters("$1", {700}, {1}, {"12"}).HasValue());
-  EXPECT_FALSE(BindSqlParameters("$1", {21}, {1}, {"1"}).HasValue());
-  EXPECT_FALSE(BindSqlParameters("$1", {23}, {1}, {"12"}).HasValue());
-  EXPECT_FALSE(BindSqlParameters("$1", {1082}, {1}, {"12"}).HasValue());
+  EXPECT_FALSE(
+      DecodeAndValidateBoundSqlParameters("$1", {700}, {1}, {"12"}).HasValue());
+  EXPECT_FALSE(
+      DecodeAndValidateBoundSqlParameters("$1", {21}, {1}, {"1"}).HasValue());
+  EXPECT_FALSE(
+      DecodeAndValidateBoundSqlParameters("$1", {23}, {1}, {"12"}).HasValue());
+  EXPECT_FALSE(DecodeAndValidateBoundSqlParameters("$1", {1082}, {1}, {"12"})
+                   .HasValue());
   EXPECT_FALSE(ParseParseMessage(std::string("s\0q\0", 4)).HasValue());
   EXPECT_FALSE(ParseParseMessage(std::string("s\0q\0\x00\x01", 6)).HasValue());
   EXPECT_FALSE(ParseBindMessage(std::string("p\0no_nul", 8)).HasValue());
@@ -1195,20 +1221,25 @@ TEST(PostgresProtocolTest, BinaryParamsExtendedParsersAndChunkRowErrors) {
 }
 
 TEST(PostgresProtocolTest, BooleanBindAcceptsTrimmedUniquePrefixes) {
-  const auto ok_true = BindSqlParameters("$1", {16}, {0}, {"  tru  "});
-  const auto ok_yes = BindSqlParameters("$1", {16}, {0}, {"YE"});
-  const auto ok_false = BindSqlParameters("$1", {16}, {0}, {" fa "});
-  const auto ok_of = BindSqlParameters("$1", {16}, {0}, {"of"});
-  const auto bad_o = BindSqlParameters("$1", {16}, {0}, {"o"});
+  const auto ok_true =
+      DecodeAndValidateBoundSqlParameters("$1", {16}, {0}, {"  tru  "});
+  const auto ok_yes =
+      DecodeAndValidateBoundSqlParameters("$1", {16}, {0}, {"YE"});
+  const auto ok_false =
+      DecodeAndValidateBoundSqlParameters("$1", {16}, {0}, {" fa "});
+  const auto ok_of =
+      DecodeAndValidateBoundSqlParameters("$1", {16}, {0}, {"of"});
+  const auto bad_o =
+      DecodeAndValidateBoundSqlParameters("$1", {16}, {0}, {"o"});
 
   ASSERT_TRUE(ok_true.HasValue());
-  EXPECT_EQ(ok_true.Value(), "TRUE");
+  EXPECT_EQ(ok_true.Value()[0].value.int_value, 1);
   ASSERT_TRUE(ok_yes.HasValue());
-  EXPECT_EQ(ok_yes.Value(), "TRUE");
+  EXPECT_EQ(ok_yes.Value()[0].value.int_value, 1);
   ASSERT_TRUE(ok_false.HasValue());
-  EXPECT_EQ(ok_false.Value(), "FALSE");
+  EXPECT_EQ(ok_false.Value()[0].value.int_value, 0);
   ASSERT_TRUE(ok_of.HasValue());
-  EXPECT_EQ(ok_of.Value(), "FALSE");
+  EXPECT_EQ(ok_of.Value()[0].value.int_value, 0);
   EXPECT_FALSE(bad_o.HasValue());
 }
 
@@ -1216,7 +1247,8 @@ TEST(PostgresProtocolTest, BinaryDateBindRejectsYearZeroAndBelow) {
   std::string year_zero_bytes;
   AppendUint32(&year_zero_bytes, static_cast<uint32_t>(-730485));
 
-  const auto res = BindSqlParameters("$1", {1082}, {1}, {year_zero_bytes});
+  const auto res =
+      DecodeAndValidateBoundSqlParameters("$1", {1082}, {1}, {year_zero_bytes});
 
   EXPECT_FALSE(res.HasValue());
 }
@@ -1486,10 +1518,10 @@ TEST(PostgresProtocolTest, NumericOid1700EncodesPgBase10000Binary) {
   EXPECT_EQ(written, 4U);
   EXPECT_EQ(chunk_bin, bin_1_5 + bin_neg + bin_zero + bin_max38);
 
-  const auto bound = BindSqlParameters("SELECT $1", {kPgNumericTypeOid}, {1},
-                                       {expected_1_5_payload});
+  const auto bound = DecodeAndValidateBoundSqlParameters(
+      "SELECT $1", {kPgNumericTypeOid}, {1}, {expected_1_5_payload});
   ASSERT_TRUE(bound.HasValue());
-  EXPECT_EQ(bound.Value(), "SELECT NUMERIC '1.5'");
+  EXPECT_EQ(bound.Value()[0].value.numeric_value.ToString(), "1.5");
 }
 
 TEST(PostgresProtocolTest,
@@ -1571,48 +1603,53 @@ TEST(PostgresProtocolTest, InferSqlParameterTypesHandlesDmlWhereAndArithmetic) {
   EXPECT_EQ(unconstrained_oids, (std::vector<uint32_t>{0U}));
 }
 
-TEST(PostgresProtocolTest, BindSqlParametersHandlesByteaTextAndBinary) {
-  const auto hex_bound =
-      BindSqlParameters("SELECT $1", {17U}, {0}, {"\\xdeadbeef"});
+TEST(PostgresProtocolTest, BoundSqlParametersHandlesByteaTextAndBinary) {
+  const auto hex_bound = DecodeAndValidateBoundSqlParameters(
+      "SELECT $1", {17U}, {0}, {"\\xdeadbeef"});
   const auto esc_bound =
-      BindSqlParameters("SELECT $1", {17U}, {0}, {"ab\\\\c"});
-  const auto bin_bound =
-      BindSqlParameters("SELECT $1", {17U}, {1}, {std::string("\x00\xff", 2)});
-  const auto bad_hex = BindSqlParameters("SELECT $1", {17U}, {0}, {"\\xzz"});
+      DecodeAndValidateBoundSqlParameters("SELECT $1", {17U}, {0}, {"ab\\\\c"});
+  const auto bin_bound = DecodeAndValidateBoundSqlParameters(
+      "SELECT $1", {17U}, {1}, {std::string("\x00\xff", 2)});
+  const auto bad_hex =
+      DecodeAndValidateBoundSqlParameters("SELECT $1", {17U}, {0}, {"\\xzz"});
 
   ASSERT_TRUE(hex_bound.HasValue());
-  EXPECT_EQ(hex_bound.Value(), "SELECT b'\\xde\\xad\\xbe\\xef'");
+  EXPECT_EQ(hex_bound.Value()[0].value.varchar_value,
+            std::string("\xde\xad\xbe\xef", 4));
   ASSERT_TRUE(esc_bound.HasValue());
-  EXPECT_EQ(esc_bound.Value(), "SELECT b'\\x61\\x62\\x5c\\x63'");
+  EXPECT_EQ(esc_bound.Value()[0].value.varchar_value, "ab\\c");
   ASSERT_TRUE(bin_bound.HasValue());
-  EXPECT_EQ(bin_bound.Value(), "SELECT b'\\x00\\xff'");
+  EXPECT_EQ(bin_bound.Value()[0].value.varchar_value,
+            std::string("\x00\xff", 2));
   EXPECT_FALSE(bad_hex.HasValue());
 }
 
-TEST(PostgresProtocolTest, BindSqlParametersRejectsOutputExceedingMaxSize) {
+TEST(PostgresProtocolTest, BoundSqlParametersRejectsOutputExceedingMaxSize) {
   const std::string sql = "SELECT $1,$1,$1,$1,$1,$1,$1,$1,$1,$1";
   const std::vector<uint32_t> types = {25U};
   const std::vector<uint16_t> formats = {0U};
   const std::vector<std::optional<std::string>> params = {
       std::string(100, 'a')};
 
-  const auto rejected =
-      BindSqlParameters(sql, types, formats, params, /*max_output_bytes=*/512);
-  const auto allowed =
-      BindSqlParameters(sql, types, formats, params, /*max_output_bytes=*/2048);
-  const auto unlimited =
-      BindSqlParameters(sql, types, formats, params, /*max_output_bytes=*/0);
-  const auto oversized_raw = BindSqlParameters("SELECT 1234567890", {}, {}, {},
-                                               /*max_output_bytes=*/8);
+  const auto rejected = DecodeAndValidateBoundSqlParameters(
+      sql, types, formats, params, /*max_output_bytes=*/512);
+  const auto allowed = DecodeAndValidateBoundSqlParameters(
+      sql, types, formats, params, /*max_output_bytes=*/2048);
+  const auto unlimited = DecodeAndValidateBoundSqlParameters(
+      sql, types, formats, params, /*max_output_bytes=*/0);
+  const auto oversized_raw = DecodeAndValidateBoundSqlParameters(
+      "SELECT 1234567890", {}, {}, {}, /*max_output_bytes=*/8);
 
   ASSERT_FALSE(rejected.HasValue());
   EXPECT_EQ(rejected.GetStatus().GetCode(), StatusCode::kInvalidArgument);
   EXPECT_NE(rejected.GetStatus().GetMessage().find("exceeds maximum size"),
             std::string::npos);
   ASSERT_TRUE(allowed.HasValue());
-  EXPECT_GT(allowed.Value().size(), 1000U);
+  EXPECT_EQ(allowed.Value().size(), 1U);
+  EXPECT_EQ(allowed.Value()[0].AsStringView(), std::string(100, 'a'));
   ASSERT_TRUE(unlimited.HasValue());
-  EXPECT_EQ(unlimited.Value(), allowed.Value());
+  EXPECT_EQ(unlimited.Value().size(), 1U);
+  EXPECT_EQ(unlimited.Value()[0].AsStringView(), std::string(100, 'a'));
   ASSERT_FALSE(oversized_raw.HasValue());
   EXPECT_EQ(oversized_raw.GetStatus().GetCode(), StatusCode::kInvalidArgument);
 }
@@ -1661,14 +1698,21 @@ TEST(PostgresProtocolTest, FourQuoteRunDoesNotTriggerTripleQuoteMode) {
   EXPECT_EQ(split_triple.Value()[0], "SELECT '''a;b'''");
   EXPECT_EQ(split_triple.Value()[1], "SELECT 2");
 
-  const auto bound = BindSqlParameters("SELECT '''', $1;", {23U}, {0U}, {"42"});
+  const auto bound = DecodeAndValidateBoundSqlParameters("SELECT '''', $1;",
+                                                         {23U}, {0U}, {"42"});
   ASSERT_TRUE(bound.HasValue()) << bound.GetStatus();
-  EXPECT_EQ(bound.Value(), "SELECT '''', 42;");
+  EXPECT_EQ(bound.Value()[0].value.int_value, 42);
+  EXPECT_FALSE(DecodeAndValidateBoundSqlParameters("SELECT '''', $2;", {23U},
+                                                   {0U}, {"42"})
+                   .HasValue());
 
-  const auto bound_double =
-      BindSqlParameters(R"(SELECT """", $1;)", {23U}, {0U}, {"7"});
+  const auto bound_double = DecodeAndValidateBoundSqlParameters(
+      R"(SELECT """", $1;)", {23U}, {0U}, {"7"});
   ASSERT_TRUE(bound_double.HasValue()) << bound_double.GetStatus();
-  EXPECT_EQ(bound_double.Value(), R"(SELECT """", 7;)");
+  EXPECT_EQ(bound_double.Value()[0].value.int_value, 7);
+  EXPECT_FALSE(DecodeAndValidateBoundSqlParameters(R"(SELECT """", $2;)", {23U},
+                                                   {0U}, {"7"})
+                   .HasValue());
 }
 
 TEST(PostgresProtocolTest, Float4TextFormatUsesFloat32ShortestRepresentation) {
@@ -1796,11 +1840,11 @@ TEST(PostgresProtocolTest, ParseStartupPacketHandlesNullErrorOutParam) {
 }
 
 TEST(PostgresProtocolTest, TextDateBindParameterTrimsAsciiWhitespace) {
-  const auto bound =
-      BindSqlParameters("SELECT $1;", {1082U}, {0U}, {"  2020-01-15 \t"});
+  const auto bound = DecodeAndValidateBoundSqlParameters(
+      "SELECT $1;", {1082U}, {0U}, {"  2020-01-15 \t"});
 
   ASSERT_TRUE(bound.HasValue()) << bound.GetStatus();
-  EXPECT_EQ(bound.Value(), "SELECT DATE '2020-01-15';");
+  EXPECT_EQ(bound.Value()[0].AsString(), "2020-01-15");
 }
 
 TEST(PostgresProtocolTest, BinaryTimestampTimestamptzJsonAndJsonbParameters) {
@@ -1819,28 +1863,31 @@ TEST(PostgresProtocolTest, BinaryTimestampTimestamptzJsonAndJsonbParameters) {
   const std::string jsonb_bytes = std::string("\x01", 1) + R"({"a":1})";
   const std::string bad_jsonb_ver = std::string("\x02", 1) + R"({"a":1})";
 
-  const auto ts = BindSqlParameters("SELECT $1;", {1114U}, {1U}, {ts_bytes});
-  const auto tstz = BindSqlParameters("SELECT $1;", {1184U}, {1U}, {ts_bytes});
-  const auto ts_inf =
-      BindSqlParameters("SELECT $1;", {1114U}, {1U}, {inf_bytes});
-  const auto ts_short =
-      BindSqlParameters("SELECT $1;", {1184U}, {1U}, {std::string("1234")});
-  const auto js = BindSqlParameters("SELECT $1;", {114U}, {1U}, {json_bytes});
-  const auto jsb =
-      BindSqlParameters("SELECT $1;", {3802U}, {1U}, {jsonb_bytes});
-  const auto jsb_bad =
-      BindSqlParameters("SELECT $1;", {3802U}, {1U}, {bad_jsonb_ver});
+  const auto ts = DecodeAndValidateBoundSqlParameters("SELECT $1;", {1114U},
+                                                      {1U}, {ts_bytes});
+  const auto tstz = DecodeAndValidateBoundSqlParameters("SELECT $1;", {1184U},
+                                                        {1U}, {ts_bytes});
+  const auto ts_inf = DecodeAndValidateBoundSqlParameters("SELECT $1;", {1114U},
+                                                          {1U}, {inf_bytes});
+  const auto ts_short = DecodeAndValidateBoundSqlParameters(
+      "SELECT $1;", {1184U}, {1U}, {std::string("1234")});
+  const auto js = DecodeAndValidateBoundSqlParameters("SELECT $1;", {114U},
+                                                      {1U}, {json_bytes});
+  const auto jsb = DecodeAndValidateBoundSqlParameters("SELECT $1;", {3802U},
+                                                       {1U}, {jsonb_bytes});
+  const auto jsb_bad = DecodeAndValidateBoundSqlParameters(
+      "SELECT $1;", {3802U}, {1U}, {bad_jsonb_ver});
 
   ASSERT_TRUE(ts.HasValue()) << ts.GetStatus();
-  EXPECT_EQ(ts.Value(), "SELECT '2000-01-02 00:00:01.500000';");
+  EXPECT_EQ(ts.Value()[0].AsStringView(), "2000-01-02 00:00:01.500000");
   ASSERT_TRUE(tstz.HasValue()) << tstz.GetStatus();
-  EXPECT_EQ(tstz.Value(), "SELECT '2000-01-02 00:00:01.500000+00';");
+  EXPECT_EQ(tstz.Value()[0].AsStringView(), "2000-01-02 00:00:01.500000+00");
   EXPECT_FALSE(ts_inf.HasValue());
   EXPECT_FALSE(ts_short.HasValue());
   ASSERT_TRUE(js.HasValue()) << js.GetStatus();
-  EXPECT_EQ(js.Value(), R"(SELECT '{"k":"v"}';)");
+  EXPECT_EQ(js.Value()[0].AsStringView(), R"({"k":"v"})");
   ASSERT_TRUE(jsb.HasValue()) << jsb.GetStatus();
-  EXPECT_EQ(jsb.Value(), R"(SELECT '{"a":1}';)");
+  EXPECT_EQ(jsb.Value()[0].AsStringView(), R"({"a":1})");
   EXPECT_FALSE(jsb_bad.HasValue());
 }
 
@@ -1849,12 +1896,14 @@ TEST(PostgresProtocolTest, RejectsInvalidUtf8InBindParameters) {
   const std::string bad_2b("\xc3\x28", 2);
   const std::string bad_jsonb("\x01\xff", 2);
 
-  const auto text_fmt0 = BindSqlParameters("SELECT $1;", {25U}, {0U}, {bad_ff});
-  const auto text_fmt1 = BindSqlParameters("SELECT $1;", {25U}, {1U}, {bad_2b});
+  const auto text_fmt0 =
+      DecodeAndValidateBoundSqlParameters("SELECT $1;", {25U}, {0U}, {bad_ff});
+  const auto text_fmt1 =
+      DecodeAndValidateBoundSqlParameters("SELECT $1;", {25U}, {1U}, {bad_2b});
   const auto json_fmt1 =
-      BindSqlParameters("SELECT $1;", {114U}, {1U}, {bad_ff});
-  const auto jsonb_fmt1 =
-      BindSqlParameters("SELECT $1;", {3802U}, {1U}, {bad_jsonb});
+      DecodeAndValidateBoundSqlParameters("SELECT $1;", {114U}, {1U}, {bad_ff});
+  const auto jsonb_fmt1 = DecodeAndValidateBoundSqlParameters(
+      "SELECT $1;", {3802U}, {1U}, {bad_jsonb});
 
   EXPECT_FALSE(text_fmt0.HasValue());
   EXPECT_NE(text_fmt0.GetStatus().GetMessage().find("invalid byte sequence"),
@@ -1867,10 +1916,14 @@ TEST(PostgresProtocolTest, RejectsInvalidUtf8InBindParameters) {
 }
 
 TEST(PostgresProtocolTest, RejectsFloat4TextOverflow) {
-  const auto over1 = BindSqlParameters("SELECT $1;", {700U}, {0U}, {"1e40"});
-  const auto over2 = BindSqlParameters("SELECT $1;", {700U}, {0U}, {"3.5e38"});
-  const auto ok_f4 = BindSqlParameters("SELECT $1;", {700U}, {0U}, {"-3.4e38"});
-  const auto ok_f8 = BindSqlParameters("SELECT $1;", {701U}, {0U}, {"1e40"});
+  const auto over1 =
+      DecodeAndValidateBoundSqlParameters("SELECT $1;", {700U}, {0U}, {"1e40"});
+  const auto over2 = DecodeAndValidateBoundSqlParameters("SELECT $1;", {700U},
+                                                         {0U}, {"3.5e38"});
+  const auto ok_f4 = DecodeAndValidateBoundSqlParameters("SELECT $1;", {700U},
+                                                         {0U}, {"-3.4e38"});
+  const auto ok_f8 =
+      DecodeAndValidateBoundSqlParameters("SELECT $1;", {701U}, {0U}, {"1e40"});
 
   EXPECT_FALSE(over1.HasValue());
   EXPECT_NE(over1.GetStatus().GetMessage().find("out of range for type real"),
@@ -2061,14 +2114,16 @@ TEST(PostgresProtocolTest, ScramSha256RejectsBadProofAndUnsupportedFrames) {
   EXPECT_TRUE(ConstantTimeBytesEqual("abc", "abc"));
 }
 
-TEST(PostgresProtocolTest, DecodeSqlParametersProducesTypedValuesCleanly) {
+TEST(PostgresProtocolTest,
+     DecodeAndValidateBoundSqlParametersProducesTypedValuesCleanly) {
   const std::vector<uint32_t> oids = {20U, 701U, 16U, 1082U, 25U, 17U, 0U};
   const std::vector<uint16_t> fmts = {0U, 0U, 0U, 0U, 0U, 0U, 0U};
   const std::vector<std::optional<std::string>> params = {
       "42", "3.5", "true", "2026-04-12", "hello", "\\xdead", std::nullopt};
 
   const StatusOr<std::vector<Value>> decoded =
-      DecodeSqlParameters(oids, fmts, params);
+      DecodeAndValidateBoundSqlParameters("SELECT $1,$2,$3,$4,$5,$6,$7;", oids,
+                                          fmts, params);
 
   ASSERT_TRUE(decoded.HasValue()) << ToString(decoded.GetStatus());
   ASSERT_EQ(decoded.Value().size(), 7U);
@@ -2088,9 +2143,6 @@ TEST(PostgresProtocolTest, DecodeSqlParametersProducesTypedValuesCleanly) {
   EXPECT_FALSE(DecodeAndValidateBoundSqlParameters("SELECT $1,$1,$1;", {25U},
                                                    {0U}, {"abcdefgh"}, 16U)
                    .HasValue());
-  EXPECT_EQ(
-      BindSqlParameters("SELECT $1;", {1082U}, {0U}, {"2026-04-12"}).Value(),
-      "SELECT DATE '2026-04-12';");
 }
 
 }  // namespace tinylamb::pgwire

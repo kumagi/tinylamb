@@ -890,25 +890,6 @@ void AppendUint16(std::string* output, uint16_t value) {
 void AppendUint32(std::string* output, uint32_t value) {
   AppendBe<uint32_t>(output, value);
 }
-StatusOr<Value> DecodePgParamValue(uint32_t param_oid, uint16_t format_code,
-                                   const std::optional<std::string>& raw) {
-  return DecodePgParamInternal(param_oid, format_code, raw, nullptr);
-}
-StatusOr<std::vector<Value>> DecodeSqlParameters(
-    const std::vector<uint32_t>& param_types,
-    const std::vector<uint16_t>& param_formats,
-    const std::vector<std::optional<std::string>>& params) {
-  std::vector<Value> dec;
-  dec.reserve(params.size());
-  for (size_t i = 0; i < params.size(); ++i) {
-    ASSIGN_OR_RETURN(
-        Value, v,
-        DecodePgParamValue(i < param_types.size() ? param_types[i] : 0U,
-                           ResolveColumnFormat(param_formats, i), params[i]));
-    dec.push_back(std::move(v));
-  }
-  return dec;
-}
 
 StatusOr<ParseMessage> ParseParseMessage(std::string_view payload) {
   size_t cursor = 0;
@@ -994,29 +975,22 @@ StatusOr<CloseMessage> ParseCloseMessage(std::string_view payload) {
   return ParseTargetMessage<CloseMessage>(payload, "Close");
 }
 
-namespace {
-
-Status ProcessBoundSqlParameters(
+StatusOr<std::vector<Value>> DecodeAndValidateBoundSqlParameters(
     std::string_view sql, const std::vector<uint32_t>& param_types,
     const std::vector<uint16_t>& param_formats,
-    const std::vector<std::optional<std::string>>& params, size_t max_bytes,
-    std::string* out_sql, std::vector<Value>* out_values) {
+    const std::vector<std::optional<std::string>>& params,
+    size_t max_output_bytes) {
   auto exceeded = [] {
     return InvalidArg("bound SQL statement exceeds maximum size");
   };
-  if (max_bytes > 0 && sql.size() > max_bytes) {
+  if (max_output_bytes > 0 && sql.size() > max_output_bytes) {
     return exceeded();
   }
-  if (out_values != nullptr) {
-    out_values->clear();
-    out_values->reserve(params.size());
-  }
+  std::vector<Value> values;
   if (params.empty()) {
-    if (out_sql != nullptr) {
-      *out_sql = std::string(sql);
-    }
-    return Status::kSuccess;
+    return values;
   }
+  values.reserve(params.size());
   std::vector<std::string> rendered;
   rendered.reserve(params.size());
   for (size_t i = 0; i < params.size(); ++i) {
@@ -1026,31 +1000,21 @@ Status ProcessBoundSqlParameters(
         DecodePgParamInternal(i < param_types.size() ? param_types[i] : 0U,
                               ResolveColumnFormat(param_formats, i), params[i],
                               &lit));
-    if (out_values != nullptr) {
-      out_values->push_back(std::move(val));
-    }
+    values.push_back(std::move(val));
     rendered.push_back(std::move(lit));
   }
   size_t total = 0;
   char last = '\0';
-  if (out_sql != nullptr) {
-    out_sql->clear();
-    const size_t hint = sql.size() + std::min<size_t>(params.size() * 8, 65536);
-    out_sql->reserve(max_bytes > 0 ? std::min(hint, max_bytes) : hint);
-  }
   auto emit = [&](std::string_view s) {
     if (s.empty()) {
       return true;
     }
-    if (max_bytes > 0 &&
-        (s.size() > max_bytes || total > max_bytes - s.size())) {
+    if (max_output_bytes > 0 &&
+        (s.size() > max_output_bytes || total > max_output_bytes - s.size())) {
       return false;
     }
     total += s.size();
     last = s.back();
-    if (out_sql != nullptr) {
-      out_sql->append(s);
-    }
     return true;
   };
   for (size_t i = 0; i < sql.size();) {
@@ -1080,31 +1044,6 @@ Status ProcessBoundSqlParameters(
       return exceeded();
     }
   }
-  return Status::kSuccess;
-}
-
-}  // namespace
-
-StatusOr<std::string> BindSqlParameters(
-    std::string_view sql, const std::vector<uint32_t>& param_types,
-    const std::vector<uint16_t>& param_formats,
-    const std::vector<std::optional<std::string>>& params,
-    size_t max_output_bytes) {
-  std::string out;
-  RETURN_IF_FAIL(ProcessBoundSqlParameters(sql, param_types, param_formats,
-                                           params, max_output_bytes, &out,
-                                           nullptr));
-  return out;
-}
-StatusOr<std::vector<Value>> DecodeAndValidateBoundSqlParameters(
-    std::string_view sql, const std::vector<uint32_t>& param_types,
-    const std::vector<uint16_t>& param_formats,
-    const std::vector<std::optional<std::string>>& params,
-    size_t max_output_bytes) {
-  std::vector<Value> values;
-  RETURN_IF_FAIL(ProcessBoundSqlParameters(sql, param_types, param_formats,
-                                           params, max_output_bytes, nullptr,
-                                           &values));
   return values;
 }
 

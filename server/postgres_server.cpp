@@ -6310,17 +6310,6 @@ class PostgresServer::Impl {
     return cols;
   }
 
-  static StatusOr<std::string> BuildRowDescriptionWire(
-      const std::vector<std::string>& names, const Row& sample,
-      size_t fallback_count, const std::vector<ValueType>& declared_types,
-      const std::vector<uint16_t>& result_formats = {},
-      const std::vector<Column>& declared_columns = {}) {
-    return pgwire::TryRowDescription(
-        BuildColumnDescriptions(names, sample, fallback_count, declared_types,
-                                declared_columns),
-        result_formats);
-  }
-
   static Status EnsureStreamHeader(SelectStream* stream, const Row& sample_row,
                                    std::string* wire_out) {
     if (stream->header_sent) {

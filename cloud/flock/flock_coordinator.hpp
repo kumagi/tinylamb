@@ -35,7 +35,6 @@ class FlockCoordinator {
       const std::vector<std::string>& shard_tables,
       const std::vector<std::pair<std::string, std::string>>& key_shards = {});
   Status AttachDatabases(const std::vector<std::string>& rank_db_prefixes);
-  [[nodiscard]] const FlockPlanner::TableMap& Tables() const { return tables_; }
   [[nodiscard]] uint32_t WorldSize() const {
     return static_cast<uint32_t>(endpoints_.size());
   }

@@ -24,10 +24,6 @@ class FlockNodeService final : public proto::FlockNode::Service {
   explicit FlockNodeService(FlockTlsOptions tls_options)
       : tls_options_(std::move(tls_options)) {}
 
-  void SetTlsOptions(FlockTlsOptions tls_options) {
-    std::scoped_lock lk(state_mu_);
-    tls_options_ = std::move(tls_options);
-  }
   void SetShutdownCallback(std::function<void()> cb) {
     std::scoped_lock lk(state_mu_);
     shutdown_cb_ = std::move(cb);
