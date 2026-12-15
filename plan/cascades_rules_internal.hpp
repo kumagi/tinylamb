@@ -204,7 +204,7 @@ std::string GroupIdsTag(std::initializer_list<GroupId> ids);
 std::string GroupIdsTag(const std::vector<GroupId>& ids);
 std::shared_ptr<AggregateExpression> CloneAggregate(
     const AggregateExpression& source, bool distinct,
-    std::optional<Expression> child_override = std::nullopt);
+    const std::optional<Expression>& child_override = std::nullopt);
 bool TreeContainsWindowCall(const Expression& expression);
 Expression CanonicalizeConjuncts(const Expression& predicate);
 bool SelectionMayStrengthenSharedScans(const Memo& memo,
@@ -216,7 +216,6 @@ bool ColumnsProvenDifferentType(const Memo& memo, const ColumnName& left,
 bool ColumnHasNonBinaryCollation(const Memo& memo, const ColumnName& col);
 bool RelationHasNonBinaryCollation(const Memo& memo,
                                    const std::string& relation);
-bool IsSameTable(const std::string& t1, const std::string& t2);
 bool ColumnIsDeclaredNonNull(const Memo& memo, const std::string& relation,
                              const ColumnName& column);
 Expression QualifyScanConjunct(const Memo& memo, GroupId input,

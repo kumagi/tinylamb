@@ -269,16 +269,6 @@ StatusOr<std::optional<std::string>> FindReferencedParentKey(
         Status(const std::function<Status(const RowPosition& pos)>& emit)>&
         for_each_ignore_pos);
 
-// True when a non-null parent key is still referenced by a row of the child
-// table.  `ignore` holds positions already removed by the running statement
-// (NO ACTION is statement-end semantics: rows the statement itself deletes
-// do not keep the parent alive).  A failed child scan is an error, never a
-// "not referenced" verdict.
-StatusOr<bool> IsParentKeyReferenced(Table& child, Transaction& txn,
-                                     size_t child_offset,
-                                     const Value& parent_key,
-                                     const std::vector<RowPosition>& ignore);
-
 // Removes keys from `vacated_counts` that still exist in surviving rows of
 // `target` beyond the count being vacated (for non-unique referenced columns).
 Status CancelVacatedKeysByTableScan(

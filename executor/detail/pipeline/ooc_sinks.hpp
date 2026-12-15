@@ -229,12 +229,9 @@ class PipelineGroupTable {
       const std::vector<Value>& canonical_key);
   [[nodiscard]] StatusOr<size_t> FindOrCreate(Row key);
   [[nodiscard]] Status Accumulate(size_t group, const Row& row);
-  [[nodiscard]] Status AccumulateExcluding(size_t group, const Row& row,
-                                           size_t skip_index);
   [[nodiscard]] Status AccumulateExcludingMask(
       size_t group, const Row& row, const std::vector<uint8_t>& skip_mask);
   [[nodiscard]] StatusOr<Row> Finish(size_t group);
-  [[nodiscard]] Status Merge(const PipelineGroupTable& other);
   [[nodiscard]] size_t size() const { return keys_.size(); }
   [[nodiscard]] bool empty() const { return keys_.empty(); }
   [[nodiscard]] const Row& Key(size_t group) const {
@@ -928,24 +925,6 @@ class OocHashBuildSink final : public PipelineSink {
   Status OnSpillRequested(PipelineContext* ctx, size_t worker_id) override;
   StatusOr<std::shared_ptr<PipelineSource>> Finalize(
       PipelineContext* ctx) override;
-  [[nodiscard]] std::optional<JoinMemoryDemand> ConcurrentJoinMemoryDemand()
-      const noexcept override {
-    if (join_ctx_ == nullptr) {
-      return std::nullopt;
-    }
-    constexpr size_t kMinJoinBytes = size_t{64} << 10;
-    return JoinMemoryDemand{
-        .build_bytes = join_ctx_->spec.estimated_build_bytes,
-        .min_bytes = kMinJoinBytes,
-        .probe_weight =
-            std::max<size_t>(1, join_ctx_->spec.estimated_probe_rows),
-    };
-  }
-  void SetPlannedMemoryBudget(size_t bytes) noexcept override {
-    if (join_ctx_ != nullptr) {
-      join_ctx_->planned_budget_bytes = bytes;
-    }
-  }
   [[nodiscard]] std::string Describe() const override { return label_; }
 
  private:

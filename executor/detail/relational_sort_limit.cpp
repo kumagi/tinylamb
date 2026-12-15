@@ -764,7 +764,7 @@ StatusOr<ResolvedOrder> ResolveOrder(const Stmt& st, const Schema& s) {
 }
 
 StatusOr<bool> TryMaterialize(Relation* r) {
-  if (r->HasSpill() || r->HasVirtualNullRowsOnly()) {
+  if (r->HasSpill()) {
     return false;
   }
   RETURN_IF_FAIL(r->EnsureRowsMaterializedChecked());
@@ -1046,10 +1046,6 @@ StatusOr<Relation> LimitedRows(const Stmt& st, Relation&& in,
     if (!in.HasSpill()) {
       if (beg == 0 && cnt >= tot) {
         return std::move(in);
-      }
-      if (in.HasVirtualNullRowsOnly()) {
-        lim.SetVirtualNullRows(cnt);
-        return lim;
       }
       if (!in.HasSharedRowsOnly() && beg == 0) {
         in.rows.resize(cnt);

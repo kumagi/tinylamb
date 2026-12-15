@@ -198,9 +198,6 @@ class ParallelTableScanSource final : public PipelineSource {
   void SetCapturePositions(bool capture) noexcept {
     capture_positions_ = capture;
   }
-  [[nodiscard]] bool CapturePositions() const noexcept {
-    return capture_positions_;
-  }
 
  private:
   struct IntRuntimeFilterEntry {
@@ -383,7 +380,6 @@ class FilterOp final : public PipelineOperator {
   struct SharedCompiledFilter {
     bool always_true{false};
     bool always_false{false};
-    size_t conjunct_count{0};
     std::optional<BytecodeProgram> bytecode;
     std::vector<uint16_t> referenced_cols;
   };
@@ -506,7 +502,6 @@ class FusedFilterProjectOp final : public PipelineOperator {
   [[nodiscard]] const JitStageProgram* StageJitForTest() const noexcept {
     return stage_jit_.get();
   }
-  [[nodiscard]] uint64_t JitBatches() const noexcept { return jit_batches_; }
   void DumpExplain(std::ostream& out, int indent) const override;
   [[nodiscard]] bool IsParallelSafe() const noexcept override { return true; }
   [[nodiscard]] bool BlocksRuntimeFilterPushdown() const noexcept override {
@@ -545,7 +540,6 @@ class FusedFilterProjectOp final : public PipelineOperator {
   std::vector<std::vector<int64_t>> jit_out_values_;
   std::vector<std::vector<uint8_t>> jit_out_nulls_;
   std::vector<uint8_t> jit_any_nulls_;
-  uint64_t jit_batches_{0};
 };
 
 // Metadata-only pass-through preserving alias boundaries in EXPLAIN trees.

@@ -30,12 +30,12 @@
 #include "expression/table_sample_spec.hpp"
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
-#include "query/scoped_db_fuzzer_util.hpp"
 #include "query/googlesql_ast.hpp"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/join_reduction.hpp"
 #include "query/plan_cache.hpp"
+#include "query/scoped_db_fuzzer_util.hpp"
 #include "query/sql_engine.hpp"
 #include "query/sql_normalizer.hpp"
 #include "query/sql_oracle_fuzzer_checks.hpp"
@@ -921,18 +921,8 @@ TEST(QueryDirectCoverageTest,
              "TINYLAMB_DISABLE_DISTINCT_ON_TOP1",
              "TINYLAMB_DISABLE_OUTER_OR_BRANCHES",
              "TINYLAMB_DISABLE_OUTER_FETCH_TIES",
-             "TINYLAMB_DISABLE_OUTER_JOIN_COUNTS",
-             "TINYLAMB_DISABLE_WINDOW_DISTINCT_INVERSE",
-             "TINYLAMB_DISABLE_NTH_NON_NULL_FRAME",
-             "TINYLAMB_DISABLE_RANGE_DISTINCT_INDEX",
-             "TINYLAMB_DISABLE_QUANTIFIED_RANGE_SUMMARY",
-             "TINYLAMB_DISABLE_DEMAND_SCALAR",
-             "TINYLAMB_DISABLE_SKYLINE_ANTIJOIN",
-             "TINYLAMB_DISABLE_INTERVAL_COUNT_SWEEP",
              "TINYLAMB_DISABLE_PACKED_ORDER_KEY",
              "TINYLAMB_DISABLE_WINDOW_HALO",
-             "TINYLAMB_DISABLE_GROUPED_JOIN_FUSION",
-             "TINYLAMB_DISABLE_BLOCK_KLEENE",
          }) {
       guards.push_back(std::make_unique<ScopedEnvOverride>(name, "1"));
     }

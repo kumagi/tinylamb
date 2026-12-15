@@ -47,6 +47,27 @@ struct TempDirGuard {
   }
 };
 
+Status DrainStoreRows(SpillableStore& store, std::vector<Row>* rows,
+                      std::vector<RowPosition>* positions = nullptr) {
+  rows->clear();
+  if (positions != nullptr) {
+    positions->clear();
+  }
+  DataChunk chunk;
+  while (true) {
+    ASSIGN_OR_RETURN(bool, has, store.NextChunk(&chunk));
+    if (!has) {
+      return Status::kSuccess;
+    }
+    for (size_t i = 0; i < chunk.Size(); ++i) {
+      rows->push_back(chunk.RowAt(i));
+      if (positions != nullptr) {
+        positions->push_back(chunk.PositionAt(i));
+      }
+    }
+  }
+}
+
 TEST(ChunkCodecTest, RoundTripsTypedNullHeteroPositionsAndLargeStrings) {
   TempDirGuard dir("ooc_chunk_codec");
   SpillStore store(SpillStoreOptions{.temp_dir = dir.path});
@@ -331,19 +352,16 @@ TEST(SpillableStoreTest, RowLargerThanBudgetSpillsWithoutFullFrameDup) {
   ASSERT_EQ(sstore.Seal(), Status::kSuccess);
   EXPECT_TRUE(sstore.Spilled());
   ASSERT_EQ(sstore.ResetCursor(), Status::kSuccess);
+  std::vector<Row> drained_rows;
+  std::vector<RowPosition> drained_pos;
+  ASSERT_EQ(DrainStoreRows(sstore, &drained_rows, &drained_pos),
+            Status::kSuccess);
+  ASSERT_EQ(drained_rows.size(), 8U);
   for (int64_t i = 0; i < 8; ++i) {
-    Row row;
-    RowPosition pos;
-    auto has = sstore.NextRow(&row, &pos);
-    ASSERT_EQ(has.GetStatus().GetCode(), StatusCode::kSuccess);
-    ASSERT_TRUE(has.Value());
-    EXPECT_EQ(row, (Row{Value(i), Value(std::string(big))})) << "row=" << i;
-    EXPECT_EQ(pos, (RowPosition(2, static_cast<slot_t>(i))));
+    EXPECT_EQ(drained_rows[i], (Row{Value(i), Value(std::string(big))}))
+        << "row=" << i;
+    EXPECT_EQ(drained_pos[i], (RowPosition(2, static_cast<slot_t>(i))));
   }
-  Row row;
-  auto has = sstore.NextRow(&row);
-  ASSERT_EQ(has.GetStatus().GetCode(), StatusCode::kSuccess);
-  EXPECT_FALSE(has.Value());
 }
 
 TEST(SpillableStoreTest, InMemoryFastPathAvoidsDiskIo) {
@@ -365,20 +383,14 @@ TEST(SpillableStoreTest, InMemoryFastPathAvoidsDiskIo) {
 
   for (int pass = 0; pass < 2; ++pass) {
     ASSERT_EQ(sstore.ResetCursor(), Status::kSuccess);
-    int64_t idx = 0;
-    Row row;
-    RowPosition pos;
-    while (true) {
-      auto has = sstore.NextRow(&row, &pos);
-      ASSERT_EQ(has.GetStatus().GetCode(), StatusCode::kSuccess);
-      if (!has.Value()) {
-        break;
-      }
-      EXPECT_EQ(row[0].AsInt64(), idx);
-      EXPECT_EQ(pos, RowPosition(1, static_cast<slot_t>(idx)));
-      ++idx;
+    std::vector<Row> rows;
+    std::vector<RowPosition> positions;
+    ASSERT_EQ(DrainStoreRows(sstore, &rows, &positions), Status::kSuccess);
+    ASSERT_EQ(rows.size(), 500U);
+    for (int64_t idx = 0; idx < 500; ++idx) {
+      EXPECT_EQ(rows[idx][0].AsInt64(), idx);
+      EXPECT_EQ(positions[idx], RowPosition(1, static_cast<slot_t>(idx)));
     }
-    EXPECT_EQ(idx, 500);
   }
 }
 
@@ -407,20 +419,12 @@ TEST(SpillableStoreTest, FailedTransitionPreservesBufferedChunks) {
   ASSERT_EQ(sstore.AppendChunk(std::move(large_retry)), Status::kSuccess);
   ASSERT_TRUE(sstore.Spilled());
   ASSERT_EQ(sstore.Seal(), Status::kSuccess);
-  Row row;
-  for (int value : {1, 2}) {
-    const auto found = sstore.NextRow(&row);
-    ASSERT_TRUE(found.HasValue());
-    ASSERT_TRUE(found.Value());
-    EXPECT_EQ(row, Row({Value(value)}));
-  }
-  const auto retried = sstore.NextRow(&row);
-  ASSERT_TRUE(retried.HasValue());
-  ASSERT_TRUE(retried.Value());
-  EXPECT_EQ(row, Row({Value(std::string(8192, 'x'))}));
-  const auto ended = sstore.NextRow(&row);
-  ASSERT_TRUE(ended.HasValue());
-  EXPECT_FALSE(ended.Value());
+  std::vector<Row> rows;
+  ASSERT_EQ(DrainStoreRows(sstore, &rows), Status::kSuccess);
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(rows[0], Row({Value(1)}));
+  EXPECT_EQ(rows[1], Row({Value(2)}));
+  EXPECT_EQ(rows[2], Row({Value(std::string(8192, 'x'))}));
 }
 
 TEST(SpillableStoreTest, SpillsOverBudgetAndCleansUpOnReset) {
@@ -465,18 +469,12 @@ TEST(SpillableStoreTest, SpillsOverBudgetAndCleansUpOnReset) {
     // Multi-pass cursor over spilled stream.
     for (int pass = 0; pass < 2; ++pass) {
       ASSERT_EQ(sstore.ResetCursor(), Status::kSuccess);
-      int64_t count = 0;
-      Row r;
-      while (true) {
-        auto has = sstore.NextRow(&r);
-        ASSERT_EQ(has.GetStatus().GetCode(), StatusCode::kSuccess);
-        if (!has.Value()) {
-          break;
-        }
-        EXPECT_EQ(r[0].AsInt64(), count);
-        ++count;
+      std::vector<Row> rows;
+      ASSERT_EQ(DrainStoreRows(sstore, &rows), Status::kSuccess);
+      ASSERT_EQ(rows.size(), 2500U);
+      for (int64_t count = 0; count < 2500; ++count) {
+        EXPECT_EQ(rows[count][0].AsInt64(), count);
       }
-      EXPECT_EQ(count, 2500);
     }
   }
 
@@ -583,17 +581,15 @@ TEST(OocPrimitivesSorterTest, MultiPassExternalMergeUnderTightBudget) {
   EXPECT_GE(sorter.MergePasses(), 2U);
   EXPECT_LE(sorter.PeakMemoryBytes(), 280ULL << 10);
 
-  DataChunk chunk;
+  Row r;
   int64_t next_expected = 0;
   while (true) {
-    auto has = sorter.NextChunk(&chunk, 512);
+    auto has = sorter.NextRow(&r);
     ASSERT_EQ(has.GetStatus().GetCode(), StatusCode::kSuccess);
     if (!has.Value()) {
       break;
     }
-    for (size_t r = 0; r < chunk.Size(); ++r) {
-      EXPECT_EQ(chunk.RowAt(r)[0].AsInt64(), next_expected++);
-    }
+    EXPECT_EQ(r[0].AsInt64(), next_expected++);
   }
   EXPECT_EQ(next_expected, kRows);
   EXPECT_EQ(store.Stats().live_segments, 0U);
@@ -1178,15 +1174,9 @@ TEST(SpillableStoreTest, AppendRowStagingRespectsTightGrantAndMoveAppendWorks) {
     EXPECT_TRUE(sstore.Spilled());
 
     ASSERT_EQ(sstore.ResetCursor(), Status::kSuccess);
-    int64_t count = 0;
-    Row out;
-    StatusOr<bool> has = sstore.NextRow(&out);
-    while (has.HasValue() && has.Value()) {
-      ++count;
-      has = sstore.NextRow(&out);
-    }
-    ASSERT_EQ(has.GetStatus(), Status::kSuccess);
-    EXPECT_EQ(count, 17);
+    std::vector<Row> drained;
+    ASSERT_EQ(DrainStoreRows(sstore, &drained), Status::kSuccess);
+    EXPECT_EQ(drained.size(), 17U);
   }
   grant.ReleaseConsumed(60ULL << 10);
   EXPECT_EQ(grant.UsedBytes(), 0U);
@@ -1215,13 +1205,10 @@ TEST(SpillableStoreTest, FailedStagingFlushRetainsChargeAndRows) {
   ASSERT_EQ(st, Status::kIOError);
   EXPECT_EQ(grant.UsedBytes(), before);
   ASSERT_EQ(rows.Seal(), Status::kSuccess);
-  Row row;
-  const auto first = rows.NextRow(&row);
-  ASSERT_TRUE(first.HasValue() && first.Value());
-  EXPECT_EQ(row, expected);
-  const auto end = rows.NextRow(&row);
-  ASSERT_TRUE(end.HasValue());
-  EXPECT_FALSE(end.Value());
+  std::vector<Row> drained;
+  ASSERT_EQ(DrainStoreRows(rows, &drained), Status::kSuccess);
+  ASSERT_EQ(drained.size(), 1U);
+  EXPECT_EQ(drained[0], expected);
 }
 
 TEST(SpillableStoreTest, SpilledRowsChargeGrantOrFlushImmediately) {
@@ -1256,20 +1243,10 @@ TEST(SpillableStoreTest, SpilledRowsChargeGrantOrFlushImmediately) {
               Status::kSuccess);
     ASSERT_EQ(sstore.Seal(), Status::kSuccess);
     ASSERT_EQ(sstore.ResetCursor(), Status::kSuccess);
-    Row out;
-    auto row1 = sstore.NextRow(&out);
-    ASSERT_EQ(row1.GetStatus(), Status::kSuccess);
-    ASSERT_TRUE(row1.Value());
-    auto row2 = sstore.NextRow(&out);
-    ASSERT_EQ(row2.GetStatus(), Status::kSuccess);
-    ASSERT_TRUE(row2.Value());
-    auto row3 = sstore.NextRow(&out);
-    ASSERT_EQ(row3.GetStatus(), Status::kSuccess);
-    ASSERT_TRUE(row3.Value());
-    EXPECT_TRUE(out[0].AsStringView() == large);
-    auto end = sstore.NextRow(&out);
-    ASSERT_EQ(end.GetStatus(), Status::kSuccess);
-    EXPECT_FALSE(end.Value());
+    std::vector<Row> drained;
+    ASSERT_EQ(DrainStoreRows(sstore, &drained), Status::kSuccess);
+    ASSERT_EQ(drained.size(), 3U);
+    EXPECT_TRUE(drained[2][0].AsStringView() == large);
   }
   EXPECT_EQ(grant.UsedBytes(), 0U);
 }
@@ -1880,63 +1857,6 @@ TEST(OocPrimitivesSorterTest,
       break;
     }
     emitted.push_back(row[0].AsInt64());
-  }
-  budget.SetTestSpillIoFailCountdown(0);
-
-  EXPECT_TRUE(injected_hit);
-  ASSERT_EQ(emitted.size(), static_cast<size_t>(kRows));
-  for (int64_t i = 0; i < kRows; ++i) {
-    EXPECT_EQ(emitted[static_cast<size_t>(i)], i);
-  }
-}
-
-TEST(OocPrimitivesTest,
-     ExternalSorterNextChunkMidBatchErrorRetryPreservesRows) {
-  TempDirGuard dir("ooc_sorter_nextchunk_retry");
-  SpillStore store(SpillStoreOptions{.temp_dir = dir.path});
-  auto& budget = ProcessMemoryBudget::Global();
-  budget.ResetTestKnobs();
-
-  ExternalSorter sorter(ExternalSorter::Options{
-      .spill_store = &store,
-      .memory_budget_bytes = 24ULL << 10,
-      .keys = {OocSortKey{.column_index = 0, .ascending = true}},
-      .limit = std::nullopt,
-      .force_spill = true,
-  });
-  constexpr int64_t kRows = 160;
-  for (int64_t i = kRows - 1; i >= 0; --i) {
-    // Distinct per-row payload so columnar spill compression keeps multi-block
-    // spill reads active across NextRow().
-    std::string payload(512, static_cast<char>('a' + (i % 26)));
-    for (size_t j = 0; j < payload.size(); j += 17) {
-      payload[j] =
-          static_cast<char>('A' + ((i * 7 + static_cast<int64_t>(j)) % 26));
-    }
-    ASSERT_EQ(sorter.AddRow(Row({Value(i), Value(std::move(payload))})),
-              Status::kSuccess);
-  }
-  ASSERT_EQ(sorter.Finish(), Status::kSuccess);
-  ASSERT_TRUE(sorter.Spilled());
-
-  std::vector<int64_t> emitted;
-  bool injected_hit = false;
-  budget.SetTestSpillIoFailCountdown(2);
-  while (true) {
-    DataChunk chunk;
-    StatusOr<bool> st = sorter.NextChunk(&chunk, 32);
-    if (!st.HasValue()) {
-      ASSERT_EQ(st.GetStatus().GetCode(), StatusCode::kIOError);
-      injected_hit = true;
-      budget.SetTestSpillIoFailCountdown(0);
-      continue;
-    }
-    if (!st.Value()) {
-      break;
-    }
-    for (size_t i = 0; i < chunk.Size(); ++i) {
-      emitted.push_back(chunk.RowAt(i)[0].AsInt64());
-    }
   }
   budget.SetTestSpillIoFailCountdown(0);
 
@@ -2606,59 +2526,7 @@ TEST(ExternalSorterTest, ForceSpillCurrentRunFlushesBufferAndReleasesGrant) {
   EXPECT_EQ(expected, 401);
 }
 
-TEST(ExternalSorterTest, NextChunkReusesScratchAcrossBatchesAndReset) {
-  TempDirGuard dir("ooc_sorter_next_chunk_reuse");
-  SpillStoreOptions store_opts;
-  store_opts.temp_dir = dir.path;
-  store_opts.temp_dir_set = true;
-  SpillStore store(store_opts);
-
-  auto verify_pass = [&](bool force_spill, int64_t total_rows, size_t max_rows,
-                         int64_t offset) {
-    ExternalSorter::Options opts;
-    opts.spill_store = &store;
-    opts.memory_budget_bytes = force_spill ? (16ULL << 10) : (4ULL << 20);
-    opts.force_spill = force_spill;
-    opts.keys = {OocSortKey{.column_index = 0, .ascending = true}};
-    ExternalSorter sorter(opts);
-
-    for (int pass = 0; pass < 2; ++pass) {
-      const int64_t base = offset + static_cast<int64_t>(pass) * 10000;
-      for (int64_t i = total_rows - 1; i >= 0; --i) {
-        ASSERT_EQ(
-            sorter.AddRow(Row({Value(base + i), Value(std::string(32, 'x'))})),
-            Status::kSuccess);
-      }
-      ASSERT_EQ(sorter.Finish(), Status::kSuccess);
-
-      std::vector<int64_t> seen;
-      DataChunk chunk;
-      while (true) {
-        ASSIGN_OR_ASSERT_FAIL(bool, has, sorter.NextChunk(&chunk, max_rows));
-        if (!has) {
-          EXPECT_TRUE(chunk.Empty());
-          break;
-        }
-        for (size_t r = 0; r < chunk.Size(); ++r) {
-          seen.push_back(chunk.RowAt(r)[0].AsInt64());
-        }
-      }
-
-      ASSERT_EQ(seen.size(), static_cast<size_t>(total_rows));
-      for (int64_t i = 0; i < total_rows; ++i) {
-        EXPECT_EQ(seen[static_cast<size_t>(i)], base + i);
-      }
-      sorter.Reset();
-    }
-  };
-
-  verify_pass(/*force_spill=*/false, /*total_rows=*/2500, /*max_rows=*/128,
-              /*offset=*/0);
-  verify_pass(/*force_spill=*/true, /*total_rows=*/600, /*max_rows=*/64,
-              /*offset=*/500);
-}
-
-TEST(SpillableStoreTest, NextChunkMoveAndNextChunkViewManageGrantCharge) {
+TEST(SpillableStoreTest, NextChunkViewManagesGrantCharge) {
   TempDirGuard dir("ooc_store_move_view");
   SpillStoreOptions store_opts;
   store_opts.temp_dir = dir.path;
@@ -2698,20 +2566,7 @@ TEST(SpillableStoreTest, NextChunkMoveAndNextChunkViewManageGrantCharge) {
       view_rows += view_ptr->Size();
     }
     EXPECT_EQ(view_rows, 64U);
-
-    ASSERT_EQ(store.ResetCursor(), Status::kSuccess);
-    size_t move_rows = 0;
-    DataChunk moved;
-    while (true) {
-      ASSIGN_OR_ASSERT_FAIL(bool, has, store.NextChunkMove(&moved));
-      if (!has) {
-        break;
-      }
-      move_rows += moved.Size();
-    }
-    EXPECT_EQ(move_rows, 64U);
-    EXPECT_EQ(store.ResetCursor(),
-              force_spill ? Status::kSuccess : StatusCode::kInvalidArgument);
+    EXPECT_EQ(store.ResetCursor(), Status::kSuccess);
     store.Reset();
     EXPECT_EQ(grant.UsedBytes(), 0U);
   };

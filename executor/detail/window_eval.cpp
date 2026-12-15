@@ -214,11 +214,6 @@ Expression WalkWindowExpr(const Expression& expr, const ReplacementMap* map,
              : expr;
 }
 
-const WindowFunctionCallExpression* AsWindow(const Expression& expr) {
-  return (expr && expr->Type() == TypeTag::kWindowFunctionExp)
-             ? dynamic_cast<const WindowFunctionCallExpression*>(expr.get())
-             : nullptr;
-}
 void CollectWindows(const Expression& e, WindowNodeMap* out) {
   WalkWindowExpr(e, nullptr, out);
 }
@@ -1723,8 +1718,8 @@ void SortEncodedNumericPartition(WLayout& layout, WPart& part,
                                  vector<Row>& rows,
                                  const vector<uint64_t>& keys,
                                  const vector<uint8_t>& nulls, size_t slot,
-                                 optional<size_t> rank_bound, bool asc, bool nf,
-                                 bool need_ov, bool need_peer) {
+                                 bool asc, bool nf, bool need_ov,
+                                 bool need_peer) {
   span<size_t> ordered = layout.MutableOrdered(part);
   const size_t n = ordered.size();
   if (n <= 1) {
@@ -1773,28 +1768,6 @@ void SortEncodedNumericPartition(WLayout& layout, WPart& part,
     }
     return a.key != b.key ? a.key < b.key : a.row < b.row;
   };
-  if (rank_bound && *rank_bound < n) {
-    auto nth = items.begin() + static_cast<std::ptrdiff_t>(*rank_bound - 1);
-    std::nth_element(items.begin(), nth, items.end(), less);
-    const Item bound = *nth;
-    const auto end =
-        std::partition(items.begin(), items.end(), [&](const Item& x) {
-          if constexpr (kHasNull) {
-            if (x.nr != bound.nr) {
-              return x.nr < bound.nr;
-            }
-          }
-          return x.key <= bound.key;
-        });
-    const auto kept = static_cast<size_t>(end - items.begin());
-    items.resize(kept);
-    if (!layout.flat_ordered.empty()) {
-      part.flat_end = part.flat_begin + kept;
-    } else {
-      part.ordered.resize(kept);
-    }
-    ordered = layout.MutableOrdered(part);
-  }
   R::sort(items, less);
   for (size_t k = 0; k < items.size(); ++k) {
     ordered[k] = items[k].row;
@@ -2269,7 +2242,6 @@ Status PartitionWindowRows(const WExpr& window, const vector<Row>& rows,
 StatusOr<bool> TrySortNumericEncodedOrder(const WExpr& window,
                                           vector<Row>& rows,
                                           const WindowLayoutProof& p,
-                                          optional<size_t> rank_bound,
                                           bool need_ov, bool need_peer,
                                           WLayout& layout) {
   if ((!p.integer_order && !p.double_order) ||
@@ -2328,7 +2300,7 @@ StatusOr<bool> TrySortNumericEncodedOrder(const WExpr& window,
   RETURN_IF_FAIL(ForEachPartitionParallel(
       workers, layout.partitions.size(), [&](size_t /*w*/, size_t part_i) {
         sorter(layout, layout.partitions[part_i], rows, num_keys, num_nulls,
-               *p.integer_order_slot, rank_bound, asc, nf, need_ov, need_peer);
+               *p.integer_order_slot, asc, nf, need_ov, need_peer);
         return true;
       }));
   return true;
@@ -2351,7 +2323,6 @@ void FillPartitionOrderValues(const WExpr& window, const vector<Row>& rows,
 
 StatusOr<WLayout> BuildWindowOrderLayout(const WExpr& window, vector<Row>& rows,
                                          const WindowRuntime& runtime,
-                                         optional<size_t> rank_bound,
                                          bool need_order_values,
                                          bool need_peer_end) {
   double* layout_ms =
@@ -2376,7 +2347,7 @@ StatusOr<WLayout> BuildWindowOrderLayout(const WExpr& window, vector<Row>& rows,
 
   ASSIGN_OR_RETURN(
       bool, encoded_done,
-      TrySortNumericEncodedOrder(window, rows, p, rank_bound, need_order_values,
+      TrySortNumericEncodedOrder(window, rows, p, need_order_values,
                                  need_peer_end, layout));
   if (encoded_done) {
     return layout;
@@ -2889,252 +2860,6 @@ StatusOr<bool> EvalSingleWindowArg(const WindowFunctionCallExpression& window,
   return true;
 }
 
-StatusOr<bool> TryComputeSlidingDistinctRows(const WExpr& window,
-                                             const vector<Row>& rows,
-                                             span<const size_t> ordered,
-                                             const vector<size_t>& peer_end,
-                                             const WindowRuntime& runtime,
-                                             vector<Value>* out) {
-  if (::tinylamb::platform::EnvTruthy(
-          "TINYLAMB_DISABLE_WINDOW_DISTINCT_INVERSE")) {
-    return false;
-  }
-  const bool ties = window.exclusion == WFE::kTies;
-  const bool is_sum = window.function == "SUM";
-  if (!window.distinct || !HasNoInnerModifiers(window) ||
-      window.args.size() != 1 || !window.has_frame ||
-      window.frame_unit != WFU::kRows ||
-      (window.exclusion != WFE::kNone && window.exclusion != WFE::kCurrentRow &&
-       !ties) ||
-      (!is_sum && window.function != "COUNT") || (ties && is_sum) ||
-      !IsColumnOrLiteralWindowArg(window.args[0], runtime.schema)) {
-    return false;
-  }
-  int64_t soff = 0, eoff = 0;
-  if (!ParseSlidingRowsBounds(window, &soff, &eoff)) {
-    return false;
-  }
-  const size_t m = ordered.size();
-  if (m == 0) {
-    return true;
-  }
-  vector<size_t> peer_lo, peer_hi;
-  if (ties) {
-    if (!window.order_by.empty() && peer_end.size() != m) {
-      return false;
-    }
-    peer_lo.assign(m, size_t{0});
-    peer_hi.assign(m, m - 1);
-    for (size_t i = 0; !window.order_by.empty() && i < m;) {
-      const size_t e = peer_end[i];
-      if (e < i || e >= m) {
-        return false;
-      }
-      for (size_t q = i; q <= e; ++q) {
-        peer_lo[q] = i;
-        peer_hi[q] = e;
-      }
-      i = e + 1;
-    }
-  }
-  vector<Value> vals;
-  ASSIGN_OR_RETURN(bool, ok_vals,
-                   (EvalSingleWindowArg(
-                       window, rows, ordered, runtime, &vals, [&](Value& v) {
-                         if (is_sum && !v.IsNull() &&
-                             (v.type != VT::kInt64 || v.IsUnsigned())) {
-                           return false;
-                         }
-                         if (!is_sum) {
-                           v = CanonicalDistinctValue(v);
-                         }
-                         return true;
-                       })));
-  if (!ok_vals) {
-    return false;
-  }
-
-  struct DistinctCounter {
-    std::unordered_map<Value, size_t, DistinctValueHash, DistinctValueEqual>
-        counts;
-    size_t distinct{0};
-    I128 sum{0}, abs_sum{0};
-    bool track_sum{false};
-    void Reset() {
-      counts.clear();
-      distinct = 0;
-      sum = abs_sum = 0;
-    }
-    bool Step(const Value& v, int d) {
-      if (v.IsNull()) {
-        return true;
-      }
-      if (d > 0) {
-        if (++counts[v] == 1) {
-          ++distinct;
-          if (track_sum) {
-            const auto x = static_cast<I128>(v.value.int_value);
-            sum += x;
-            abs_sum += x < 0 ? -x : x;
-          }
-        }
-        return true;
-      }
-      auto it = counts.find(v);
-      if (it == counts.end()) {
-        return false;
-      }
-      if (--(it->second) == 0) {
-        if (track_sum) {
-          const auto x = static_cast<I128>(v.value.int_value);
-          sum -= x;
-          abs_sum -= x < 0 ? -x : x;
-        }
-        counts.erase(it);
-        --distinct;
-      }
-      return true;
-    }
-  };
-  DistinctCounter main_cnt, peer_cnt;
-  main_cnt.track_sum = is_sum;
-  main_cnt.counts.reserve(std::min<size_t>(m, 256));
-  bool cur_ok = false, peer_ok = false;
-  size_t clo = 1, chi = 0, aplo = m, plo = 1, phi = 0;
-  for (size_t k = 0; k < m; ++k) {
-    const auto [lo, hi] = ComputePhysicalRowsBounds(
-        k, m, window.frame_start.type, soff, window.frame_end.type, eoff);
-    if (!SlideFrameRange(
-            lo, hi, cur_ok, clo, chi, [&]() { main_cnt.Reset(); },
-            [&](size_t p) { main_cnt.Step(vals[p], 1); },
-            [&](size_t p) { return main_cnt.Step(vals[p], -1); })) {
-      return false;
-    }
-    if (ties) {
-      if (!cur_ok) {
-        (*out)[ordered[k]] = Value(int64_t{0});
-        continue;
-      }
-      if (peer_lo[k] != aplo) {
-        peer_cnt.Reset();
-        peer_ok = false;
-        aplo = peer_lo[k];
-      }
-      const size_t ilo = std::max(lo, peer_lo[k]),
-                   ihi = std::min(hi, peer_hi[k]);
-      SlideFrameRange(
-          ilo, ihi, peer_ok, plo, phi, [&]() { peer_cnt.Reset(); },
-          [&](size_t p) { peer_cnt.Step(vals[p], 1); },
-          [&](size_t p) { return peer_cnt.Step(vals[p], -1); });
-      size_t excl = 0;
-      bool keep_cur = false;
-      if (ilo <= ihi) {
-        for (const auto& [pv, pcnt] : peer_cnt.counts) {
-          const auto mit = main_cnt.counts.find(pv);
-          excl += static_cast<size_t>(mit != main_cnt.counts.end() &&
-                                      mit->second == pcnt);
-        }
-        if (lo <= k && k <= hi && !vals[k].IsNull()) {
-          const auto pit = peer_cnt.counts.find(vals[k]);
-          const auto mit = main_cnt.counts.find(vals[k]);
-          keep_cur = pit != peer_cnt.counts.end() &&
-                     mit != main_cnt.counts.end() && pit->second == mit->second;
-        }
-      }
-      (*out)[ordered[k]] = Value(static_cast<int64_t>(
-          main_cnt.distinct - excl + (keep_cur ? size_t{1} : size_t{0})));
-      continue;
-    }
-    const bool excl_k =
-        window.exclusion == WFE::kCurrentRow && cur_ok && lo <= k && k <= hi;
-    if (excl_k && !main_cnt.Step(vals[k], -1)) {
-      return false;
-    }
-    if (!is_sum) {
-      (*out)[ordered[k]] = Value(static_cast<int64_t>(main_cnt.distinct));
-    } else if (main_cnt.distinct == 0) {
-      (*out)[ordered[k]] = Value();
-    } else if (main_cnt.abs_sum > kMaxI64 || main_cnt.sum < kMinI64 ||
-               main_cnt.sum > kMaxI64) {
-      return false;
-    } else {
-      (*out)[ordered[k]] = Value(static_cast<int64_t>(main_cnt.sum));
-    }
-    if (excl_k) {
-      main_cnt.Step(vals[k], 1);
-    }
-  }
-  return true;
-}
-
-StatusOr<bool> TryComputeNthNonNullFrame(
-    const WExpr& window, const vector<Row>& rows, span<const size_t> ordered,
-    const WindowOrderValues& order_values, const vector<size_t>& peer_end,
-    const vector<size_t>& group_ends, const WindowRuntime& runtime,
-    vector<Value>* out) {
-  if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_NTH_NON_NULL_FRAME") ||
-      !window.ignore_nulls || window.where_filter ||
-      (window.exclusion != WFE::kNone &&
-       window.exclusion != WFE::kCurrentRow) ||
-      window.args.empty() ||
-      (window.function != "FIRST_VALUE" && window.function != "LAST_VALUE" &&
-       window.function != "NTH_VALUE") ||
-      (window.function == "NTH_VALUE" && window.args.size() < 2) ||
-      !IsColumnOrLiteralWindowArg(window.args[0], runtime.schema)) {
-    return false;
-  }
-  const size_t m = ordered.size();
-  if (m == 0) {
-    return true;
-  }
-  vector<size_t> ranks(1, 0);
-  ranks.reserve(m + 1);
-  vector<Value> non_nulls;
-  non_nulls.reserve(m);
-  for (size_t r : ordered) {
-    ASSIGN_OR_RETURN(Value, v, (runtime.EvalAt(window.args[0], rows, r)));
-    if (!v.IsNull()) {
-      non_nulls.push_back(std::move(v));
-    }
-    ranks.push_back(non_nulls.size());
-  }
-  for (size_t k = 0; k < m; ++k) {
-    ASSIGN_OR_RETURN(
-        FrameBounds, fb,
-        (WindowRuntime::ResolveFrame(window, rows, ordered, order_values, k,
-                                     peer_end, group_ends)));
-    const auto [lo, hi] = fb;
-    if (hi < lo || lo >= m) {
-      continue;
-    }
-    const size_t hi_excl = std::min(hi + 1, m);
-    const size_t a = ranks[lo], b = ranks[hi_excl], cut = ranks[k];
-    const bool rem = (window.exclusion == WFE::kCurrentRow) && lo <= k &&
-                     k < hi_excl && cut < ranks[k + 1];
-    const size_t avail = (b - a) - (rem ? size_t{1} : size_t{0});
-    uint64_t nth_u64 = 1;
-    if (window.function == "LAST_VALUE") {
-      if (avail == 0) {
-        continue;
-      }
-      nth_u64 = avail;
-    } else if (window.function == "NTH_VALUE") {
-      ASSIGN_OR_RETURN(
-          int64_t, nth,
-          (ParsePositiveNthArg(window.args[1], rows, ordered[k], runtime)));
-      nth_u64 = static_cast<uint64_t>(nth);
-    }
-    if (nth_u64 <= avail) {
-      const size_t pos = a + static_cast<size_t>(nth_u64 - 1);
-      const size_t target = (rem && cut <= pos) ? (pos + 1) : pos;
-      if (target < b) {
-        (*out)[ordered[k]] = non_nulls[target];
-      }
-    }
-  }
-  return true;
-}
-
 StatusOr<bool> TryComputeSlidingRetractableRows(const WExpr& window,
                                                 const vector<Row>& rows,
                                                 span<const size_t> ordered,
@@ -3265,96 +2990,6 @@ StatusOr<bool> TryComputeSlidingRetractableRows(const WExpr& window,
                                               : (etype == VT::kDate
                                                      ? Value::DateFromDays(ext)
                                                      : Value(ext)))));
-  }
-  return true;
-}
-
-StatusOr<bool> TryComputeRangeDistinctIndex(
-    const WExpr& window, const vector<Row>& rows, span<const size_t> ordered,
-    const WindowOrderValues& order_values, const vector<size_t>& peer_end,
-    const vector<size_t>& group_ends, const WindowRuntime& runtime,
-    vector<Value>* out) {
-  if (::tinylamb::platform::EnvTruthy(
-          "TINYLAMB_DISABLE_RANGE_DISTINCT_INDEX") ||
-      !window.distinct || window.function != "COUNT" ||
-      !HasNoInnerModifiers(window) || window.exclusion != WFE::kNone ||
-      window.args.size() != 1 ||
-      !IsColumnOrLiteralWindowArg(window.args[0], runtime.schema)) {
-    return false;
-  }
-  const size_t m = ordered.size();
-  if (m == 0) {
-    return true;
-  }
-  struct Node {
-    uint32_t c{0}, l{0}, r{0};
-  };
-  uint32_t depth = 1;
-  while ((size_t{1} << depth) < m) {
-    ++depth;
-  }
-  vector<Node> nodes(1);
-  nodes.reserve(1 + (2 * m * (depth + 1)));
-  auto upd = [&](auto&& self, uint32_t ni, size_t pos, bool on,
-                 uint32_t d) -> uint32_t {
-    if (d == 0) {
-      if (!on) {
-        return 0;
-      }
-      nodes.push_back({1, 0, 0});
-      return static_cast<uint32_t>(nodes.size() - 1);
-    }
-    const size_t half = size_t{1} << (d - 1);
-    uint32_t u = nodes[ni].l, v = nodes[ni].r;
-    if (pos < half) {
-      u = self(self, u, pos, on, d - 1);
-    } else {
-      v = self(self, v, pos - half, on, d - 1);
-    }
-    const uint32_t tot = nodes[u].c + nodes[v].c;
-    if (tot == 0) {
-      return 0;
-    }
-    nodes.push_back({tot, u, v});
-    return static_cast<uint32_t>(nodes.size() - 1);
-  };
-  auto query = [&](auto&& self, uint32_t ni, size_t lo,
-                   uint32_t d) -> uint32_t {
-    if (ni == 0 || lo == 0 || d == 0) {
-      return (ni != 0 && lo == 0) ? nodes[ni].c : 0;
-    }
-    const size_t half = size_t{1} << (d - 1);
-    return lo < half ? self(self, nodes[ni].l, lo, d - 1) + nodes[nodes[ni].r].c
-                     : self(self, nodes[ni].r, lo - half, d - 1);
-  };
-  vector<uint32_t> roots(1, 0);
-  roots.reserve(m + 1);
-  uint32_t tree = 0;
-  std::unordered_map<Value, size_t> prev;
-  prev.reserve(std::min<size_t>(m, 4096));
-  for (size_t i = 0; i < m; ++i) {
-    ASSIGN_OR_RETURN(Value, v,
-                     (runtime.EvalAt(window.args[0], rows, ordered[i])));
-    if (!v.IsNull()) {
-      auto [it, ins] = prev.emplace(CanonicalDistinctValue(v), i);
-      if (!ins) {
-        tree = upd(upd, tree, it->second, false, depth);
-        it->second = i;
-      }
-      tree = upd(upd, tree, i, true, depth);
-    }
-    roots.push_back(tree);
-  }
-  for (size_t k = 0; k < m; ++k) {
-    ASSIGN_OR_RETURN(
-        FrameBounds, fb,
-        (WindowRuntime::ResolveFrame(window, rows, ordered, order_values, k,
-                                     peer_end, group_ends)));
-    (*out)[ordered[k]] =
-        (fb.second < fb.first || fb.first >= m)
-            ? Value(int64_t{0})
-            : Value(static_cast<int64_t>(query(
-                  query, roots[std::min(fb.second + 1, m)], fb.first, depth)));
   }
   return true;
 }
@@ -3662,9 +3297,9 @@ Status ComputeOneWindowImpl(TransactionContext& context, const WExpr& window,
   if (layout == nullptr) {
     bool need_peer = true;
     const bool need_ov = WindowLayoutNeedsOrderValues(window, &need_peer);
-    ASSIGN_OR_RETURN(WLayout, built,
-                     BuildWindowOrderLayout(window, rows, runtime, std::nullopt,
-                                            need_ov, need_peer));
+    ASSIGN_OR_RETURN(
+        WLayout, built,
+        BuildWindowOrderLayout(window, rows, runtime, need_ov, need_peer));
     local_layout = std::move(built);
     layout = &local_layout;
   }
@@ -3747,13 +3382,6 @@ Status ComputeOneWindowImpl(TransactionContext& context, const WExpr& window,
       if (window.args.empty()) {
         return InvalidArg(fn + " requires at least one argument");
       }
-      ASSIGN_OR_RETURN(
-          bool, done,
-          TryComputeNthNonNullFrame(window, rows, ordered, ov, peer_end,
-                                    group_ends, runtime, out));
-      if (done) {
-        continue;
-      }
     } else {
       ASSIGN_OR_RETURN(
           bool, prefix_done,
@@ -3766,19 +3394,6 @@ Status ComputeOneWindowImpl(TransactionContext& context, const WExpr& window,
                        TryComputeSlidingRetractableRows(window, rows, ordered,
                                                         runtime, out));
       if (sliding_done) {
-        continue;
-      }
-      ASSIGN_OR_RETURN(bool, distinct_done,
-                       TryComputeSlidingDistinctRows(window, rows, ordered,
-                                                     peer_end, runtime, out));
-      if (distinct_done) {
-        continue;
-      }
-      ASSIGN_OR_RETURN(
-          bool, range_done,
-          TryComputeRangeDistinctIndex(window, rows, ordered, ov, peer_end,
-                                       group_ends, runtime, out));
-      if (range_done) {
         continue;
       }
       if (whole_fast_ok) {
@@ -4277,7 +3892,7 @@ Status RunCoEvalGroupTasks(const WLayout& layout, span<const CoEvalTask> tasks,
 Status RunLayoutCachedFallbackWindows(
     TransactionContext& context, span<const WExpr* const> win_nodes,
     vector<Row>& rows, const Schema& base_schema, const Scope* outer,
-    const CteMap& ctes, bool uniform_cell_types, optional<size_t> rank_bound,
+    const CteMap& ctes, bool uniform_cell_types,
     std::unordered_map<string, WLayout>& layouts,
     vector<vector<Value>>* computed, bool split_by_reqs = false) {
   computed->resize(win_nodes.size());
@@ -4299,9 +3914,9 @@ Status RunLayoutCachedFallbackWindows(
         need_peer = false;
         CollectLayoutRequirements(win_nodes, base_key, &need_vals, &need_peer);
       }
-      ASSIGN_OR_RETURN(WLayout, built,
-                       BuildWindowOrderLayout(*wn, rows, runtime, rank_bound,
-                                              need_vals, need_peer));
+      ASSIGN_OR_RETURN(
+          WLayout, built,
+          BuildWindowOrderLayout(*wn, rows, runtime, need_vals, need_peer));
       lit->second = std::move(built);
     }
     RETURN_IF_FAIL(ComputeOneWindowImpl(context, *wn, rows, base_schema, outer,
@@ -4325,8 +3940,8 @@ Status ComputeWindowColumns(
   if (!enable_coeval) {
     std::unordered_map<string, WLayout> layouts;
     return RunLayoutCachedFallbackWindows(context, windows, rows, schema, outer,
-                                          ctes, false, std::nullopt, layouts,
-                                          outputs, /*split_by_reqs=*/true);
+                                          ctes, false, layouts, outputs,
+                                          /*split_by_reqs=*/true);
   }
   const WindowRuntime runtime = MakeRuntime(context, outer, ctes, schema);
   for (const auto* w : windows) {
@@ -4373,7 +3988,7 @@ Status ComputeWindowColumns(
   for (const CoEvalGroup& grp : groups) {
     ASSIGN_OR_RETURN(
         WLayout, layout,
-        BuildWindowOrderLayout(*grp.representative, rows, runtime, std::nullopt,
+        BuildWindowOrderLayout(*grp.representative, rows, runtime,
                                grp.need_order_values, grp.need_peer_end));
     vector<CoEvalTask> tasks;
     vector<size_t> fallback_indices;
@@ -4402,80 +4017,6 @@ Status ComputeWindowColumns(
 }
 
 namespace {
-
-void MergeWorkerTypeSummaries(span<const vector<WindowColTypeSummary>> wtypes,
-                              vector<WindowColTypeSummary>& final_types) {
-  for (size_t w = 0; w < final_types.size(); ++w) {
-    for (const auto& wt : wtypes) {
-      final_types[w].MergeFrom(wt[w]);
-    }
-  }
-}
-
-Status TryRunFusedPrefixWindows(TransactionContext& context,
-                                span<const WExpr* const> win_nodes,
-                                vector<Row>& rows, const Schema& base_schema,
-                                const Scope* outer, const CteMap& ctes,
-                                bool uniform_cell_types,
-                                std::unordered_map<string, WLayout>& layouts,
-                                vector<WindowColTypeSummary>& final_types,
-                                bool* fused_done) {
-  *fused_done = false;
-  const size_t base_width = base_schema.ColumnCount(), wc = win_nodes.size(),
-               n = rows.size();
-  if (wc == 0 || n == 0) {
-    return Status::kSuccess;
-  }
-  const string first_lkey = WindowLayoutKey(*win_nodes[0]);
-  vector<size_t> prefix_slots(wc);
-  for (size_t w = 0; w < wc; ++w) {
-    optional<size_t> slot;
-    if (WindowLayoutKey(*win_nodes[w]) != first_lkey ||
-        !IsPrefixWindowEligible(*win_nodes[w], base_schema, &slot) || !slot) {
-      return Status::kSuccess;
-    }
-    prefix_slots[w] = *slot;
-  }
-  bool need_peer = false, need_ov = false;
-  CollectLayoutRequirements(win_nodes, first_lkey, &need_ov, &need_peer);
-  const WindowRuntime runtime =
-      MakeRuntime(context, outer, ctes, base_schema, uniform_cell_types);
-  ASSIGN_OR_RETURN(WLayout, built_layout,
-                   BuildWindowOrderLayout(*win_nodes[0], rows, runtime,
-                                          std::nullopt, need_ov, need_peer));
-  const size_t fused_workers =
-      ParallelPartitionWorkers(n, built_layout.partitions.size());
-  vector<vector<WindowColTypeSummary>> worker_types(
-      fused_workers, vector<WindowColTypeSummary>(wc));
-  bool handled = false;
-  RETURN_IF_FAIL(RunParallelPrefixWindows(
-      win_nodes, prefix_slots, built_layout, rows, base_schema,
-      uniform_cell_types, fused_workers,
-      [&](size_t worker, size_t w, size_t row_idx, Value&& val) {
-        worker_types[worker][w].Observe(val);
-        if (w == 0) {
-          rows[row_idx].values_.reserve(base_width + wc);
-        }
-        rows[row_idx].values_.push_back(std::move(val));
-      },
-      &handled));
-  if (!handled) {
-    const size_t aw = RowWorkers(n);
-    RETURN_IF_FAIL(RunParallelTasks(aw, [&](size_t worker) {
-      const size_t begin = n * worker / aw, end = n * (worker + 1) / aw;
-      for (size_t r = begin; r < end; ++r) {
-        if (rows[r].values_.size() > base_width) {
-          rows[r].values_.resize(base_width);
-        }
-      }
-    }));
-    layouts.emplace(first_lkey, std::move(built_layout));
-    return Status::kSuccess;
-  }
-  MergeWorkerTypeSummaries(worker_types, final_types);
-  *fused_done = true;
-  return Status::kSuccess;
-}
 
 Status FinalizeWindowedStatement(TransactionContext& context,
                                  const SelectStatement& statement,
@@ -4508,257 +4049,6 @@ Status FinalizeWindowedStatement(TransactionContext& context,
   return Status::kSuccess;
 }
 
-StatusOr<optional<size_t>> ExtractQualifyRankBound(
-    TransactionContext& context, const SelectStatement& statement,
-    const Schema& schema, const WindowNodeMap& windows) {
-  if (platform::EnvTruthy("TINYLAMB_DISABLE_RANK_BOUND") ||
-      windows.size() != 1 || !statement.Qualify()) {
-    return optional<size_t>{};
-  }
-  const auto* window = windows.begin()->first;
-  ASSIGN_OR_RETURN(Expression, qualify,
-                   ResolveQualifyExpr(statement, nullptr, schema));
-  if (window->function != "RANK" || !window->args.empty() ||
-      window->where_filter || window->distinct ||
-      !window->inner_order_by.empty() || window->inner_limit ||
-      window->has_frame || window->order_by.empty() ||
-      qualify->Type() != TypeTag::kBinaryExp) {
-    return optional<size_t>{};
-  }
-  const auto& pred = qualify->AsBinaryExpression();
-  if (AsWindow(pred.Left()) != window || !pred.Right() ||
-      pred.Right()->Type() != TypeTag::kConstantValue ||
-      (pred.Op() != BinaryOperation::kLessThanEquals &&
-       pred.Op() != BinaryOperation::kLessThan)) {
-    return optional<size_t>{};
-  }
-  const auto& val = pred.Right()->AsConstantValue().GetValue();
-  if (val.type != VT::kInt64 || val.IsUnsigned() || val.value.int_value <= 0) {
-    return optional<size_t>{};
-  }
-  const int64_t bound =
-      val.value.int_value - (pred.Op() == BinaryOperation::kLessThan ? 1 : 0);
-  if (bound <= 0 || !std::in_range<size_t>(bound)) {
-    return optional<size_t>{};
-  }
-  if (auto* stats = context.execution_runtime()) {
-    ++stats->rank_bounds;
-  }
-  return optional<size_t>(static_cast<size_t>(bound));
-}
-
-bool IsHaloExprSafe(const Expression& expr, const Schema& schema) {
-  if (!expr) {
-    return false;
-  }
-  if (expr->Type() == TypeTag::kWindowFunctionExp) {
-    return true;
-  }
-  if (expr->Type() == TypeTag::kColumnValue) {
-    return expr->AsColumnValue().GetColumnName().name != "*" &&
-           LocalColumnOffset(schema, expr->AsColumnValue().GetColumnName())
-               .has_value();
-  }
-  if (expr->Type() == TypeTag::kConstantValue) {
-    return dynamic_cast<const ParameterSlot*>(expr.get()) == nullptr;
-  }
-  if (expr->Type() != TypeTag::kBinaryExp) {
-    return false;
-  }
-  const auto op = expr->AsBinaryExpression().Op();
-  return op != BinaryOperation::kDivide && op != BinaryOperation::kModulo &&
-         op != BinaryOperation::kAdd && op != BinaryOperation::kSubtract &&
-         op != BinaryOperation::kMultiply &&
-         op != BinaryOperation::kShiftLeft &&
-         op != BinaryOperation::kShiftRight &&
-         IsHaloExprSafe(expr->AsBinaryExpression().Left(), schema) &&
-         IsHaloExprSafe(expr->AsBinaryExpression().Right(), schema);
-}
-
-bool ComputeWindowHaloBounds(const SelectStatement& statement,
-                             const Schema& schema, const WindowNodeMap& windows,
-                             vector<slot_t>* order_slots,
-                             vector<SortKeyOrder>* order_specs,
-                             size_t* max_preceding, size_t* max_following) {
-  WindowNodeMap order_windows;
-  for (const auto& term : statement.OrderBy()) {
-    CollectWindows(term.expression, &order_windows);
-  }
-  if (order_windows.empty()) {
-    return false;
-  }
-  order_slots->reserve(statement.OrderBy().size());
-  order_specs->reserve(statement.OrderBy().size());
-  for (const auto& term : statement.OrderBy()) {
-    if (!term.expression || term.expression->Type() != TypeTag::kColumnValue) {
-      return false;
-    }
-    const ColumnName& cn = term.expression->AsColumnValue().GetColumnName();
-    const auto off =
-        cn.name == "*" ? std::nullopt : LocalColumnOffset(schema, cn);
-    if (!off) {
-      return false;
-    }
-    if (cn.schema.empty()) {
-      for (const NamedExpression& proj : statement.SelectList()) {
-        if (!proj.name.empty() && IdentifierEquals(proj.name, cn.name)) {
-          optional<slot_t> po;
-          if (proj.expression &&
-              proj.expression->Type() == TypeTag::kColumnValue) {
-            po = LocalColumnOffset(
-                schema, proj.expression->AsColumnValue().GetColumnName());
-          }
-          if (po != off) {
-            return false;
-          }
-        }
-      }
-    }
-    order_slots->push_back(*off);
-    order_specs->emplace_back(term.ascending, term.nulls_first,
-                              CollationOfExpression(term.expression));
-  }
-  if (!R::all_of(statement.SelectList(), [&](const NamedExpression& item) {
-        return IsHaloExprSafe(item.expression, schema);
-      })) {
-    return false;
-  }
-  auto parse_bound = [](const WindowFrameBound& b, size_t* acc) {
-    if (b.type == WFBT::kCurrentRow) {
-      return true;
-    }
-    if (b.type == WFBT::kUnboundedPreceding ||
-        b.type == WFBT::kUnboundedFollowing) {
-      return false;
-    }
-    Status err = Status::kSuccess;
-    const int64_t off = ParseRowsOffset(b, &err, /*allow_unsigned=*/false);
-    if (err != Status::kSuccess) {
-      return false;
-    }
-    if (acc != nullptr) {
-      *acc = std::max(*acc, static_cast<size_t>(off));
-    }
-    return true;
-  };
-  for (const auto& [wp, wi] : windows) {
-    (void)wi;
-    if (wp == nullptr || !wp->partition_by.empty() || !wp->has_frame ||
-        wp->frame_unit != WFU::kRows || wp->exclusion != WFE::kNone ||
-        !HasNoInnerModifiers(*wp) || !IsPlainPrefixOp(wp->function) ||
-        wp->order_by.size() != order_slots->size()) {
-      return false;
-    }
-    for (const Expression& arg : wp->args) {
-      if (!IsColumnOrLiteralWindowArg(arg, &schema) &&
-          (!arg || arg->Type() != TypeTag::kColumnValue ||
-           arg->AsColumnValue().GetColumnName().name != "*")) {
-        return false;
-      }
-    }
-    for (size_t j = 0; j < order_slots->size(); ++j) {
-      const auto& wt = wp->order_by[j];
-      const auto& ot = statement.OrderBy()[j];
-      if (!wt.expression || wt.expression->Type() != TypeTag::kColumnValue) {
-        return false;
-      }
-      const auto wslot = LocalColumnOffset(
-          schema, wt.expression->AsColumnValue().GetColumnName());
-      if (!wslot || *wslot != (*order_slots)[j] ||
-          wt.ascending != ot.ascending ||
-          wt.nulls_first.value_or(wt.ascending) !=
-              ot.nulls_first.value_or(ot.ascending) ||
-          CollationOfExpression(wt.expression) !=
-              CollationOfExpression(ot.expression)) {
-        return false;
-      }
-    }
-    if (!parse_bound(wp->frame_start,
-                     wp->frame_start.type == WFBT::kOffsetPreceding
-                         ? max_preceding
-                         : nullptr) ||
-        !parse_bound(wp->frame_end, wp->frame_end.type == WFBT::kOffsetFollowing
-                                        ? max_following
-                                        : nullptr)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-Status TryApplyWindowHalo(TransactionContext& context,
-                          const SelectStatement& statement,
-                          const WindowNodeMap& windows, Relation* input,
-                          WindowedInput* result, bool allow_window_halo,
-                          bool has_rank_bound) {
-  if (platform::EnvTruthy("TINYLAMB_DISABLE_WINDOW_HALO") ||
-      !allow_window_halo || has_rank_bound || input->HasSpill() ||
-      !statement.HasLimit() || statement.Limit() == 0 || statement.WithTies() ||
-      statement.Qualify() || statement.Distinct() ||
-      statement.HasDistinctOn() || !statement.GroupBy().empty() ||
-      statement.Having() || statement.OrderBy().empty() ||
-      statement.Offset() > SIZE_MAX - statement.Limit()) {
-    return Status::kSuccess;
-  }
-  vector<slot_t> order_slots;
-  vector<SortKeyOrder> order_specs;
-  size_t max_prec = 0, max_fol = 0;
-  if (!ComputeWindowHaloBounds(statement, input->schema, windows, &order_slots,
-                               &order_specs, &max_prec, &max_fol)) {
-    return Status::kSuccess;
-  }
-  const size_t total_n = input->TotalRows();
-  if (total_n == 0 || statement.Offset() >= total_n) {
-    return Status::kSuccess;
-  }
-  RETURN_IF_FAIL(input->EnsureRowsMaterializedChecked());
-  const size_t halo_lo =
-      statement.Offset() > max_prec ? (statement.Offset() - max_prec) : 0;
-  const size_t out_end = statement.Offset() + statement.Limit();
-  const size_t halo_hi = std::min(
-      total_n, out_end <= SIZE_MAX - max_fol ? (out_end + max_fol) : SIZE_MAX);
-  if (halo_hi <= halo_lo || (halo_hi - halo_lo) >= total_n) {
-    return Status::kSuccess;
-  }
-  vector<size_t> idx(total_n);
-  std::iota(idx.begin(), idx.end(), 0);
-  const span<const Row> in_rows = input->InMemoryRows();
-  auto cmp = [&](size_t a, size_t b) {
-    for (size_t j = 0; j < order_specs.size(); ++j) {
-      if (const int c = order_specs[j].Compare(in_rows[a][order_slots[j]],
-                                               in_rows[b][order_slots[j]]);
-          c != 0) {
-        return c < 0;
-      }
-    }
-    return a < b;
-  };
-  if (halo_lo != 0) {
-    std::nth_element(idx.begin(),
-                     idx.begin() + static_cast<std::ptrdiff_t>(halo_lo),
-                     idx.end(), cmp);
-  }
-  std::partial_sort(idx.begin() + static_cast<std::ptrdiff_t>(halo_lo),
-                    idx.begin() + static_cast<std::ptrdiff_t>(halo_hi),
-                    idx.end(), cmp);
-  Relation halo(context.execution_runtime());
-  halo.schema = input->schema;
-  halo.uniform_cell_types = input->uniform_cell_types;
-  CopyExecutionStats(&halo, *input);
-  halo.rows.reserve(halo_hi - halo_lo);
-  for (size_t pos = halo_lo; pos < halo_hi; ++pos) {
-    if (input->HasSharedRowsOnly()) {
-      halo.AddRow(in_rows[idx[pos]]);
-    } else {
-      halo.AddRow(std::move(input->rows[idx[pos]]));
-    }
-  }
-  RETURN_IF_FAIL(halo.FinishSpill());
-  *input = std::move(halo);
-  result->statement->SetOffset(statement.Offset() - halo_lo);
-  return Status::kSuccess;
-}
-
 template <typename Fn>
 Status ForEachRowWithTimeout(Relation& rel, Fn&& fn) {
   Status err = Status::kSuccess;
@@ -4784,8 +4074,7 @@ Status ForEachRowWithTimeout(Relation& rel, Fn&& fn) {
 Status AppendComputedWindowsAndSummarize(
     span<const WExpr* const> win_nodes, vector<Row>& rows,
     const vector<vector<Value>>& computed, size_t base_width,
-    size_t append_workers, vector<WindowColTypeSummary>& final_types,
-    const vector<uint8_t>* retained = nullptr) {
+    size_t append_workers, vector<WindowColTypeSummary>& final_types) {
   const size_t wc = win_nodes.size();
   vector<vector<WindowColTypeSummary>> wtypes(append_workers,
                                               vector<WindowColTypeSummary>(wc));
@@ -4793,9 +4082,6 @@ Status AppendComputedWindowsAndSummarize(
     const size_t begin = rows.size() * worker / append_workers;
     const size_t end = rows.size() * (worker + 1) / append_workers;
     for (size_t r = begin; r < end; ++r) {
-      if (retained != nullptr && (*retained)[r] == 0) {
-        continue;
-      }
       rows[r].values_.reserve(base_width + wc);
       for (size_t w = 0; w < wc; ++w) {
         wtypes[worker][w].Observe(computed[w][r]);
@@ -4803,7 +4089,11 @@ Status AppendComputedWindowsAndSummarize(
       }
     }
   }));
-  MergeWorkerTypeSummaries(wtypes, final_types);
+  for (size_t w = 0; w < final_types.size(); ++w) {
+    for (const auto& wt : wtypes) {
+      final_types[w].MergeFrom(wt[w]);
+    }
+  }
   return Status::kSuccess;
 }
 
@@ -4910,7 +4200,7 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
                                      const SelectStatement& statement,
                                      Relation&& input, const Scope* outer,
                                      const CteMap& ctes,
-                                     bool allow_window_halo) {
+                                     bool /*allow_window_halo*/) {
   double* window_ms = context.execution_runtime() != nullptr
                           ? &context.execution_runtime()->window_ms
                           : nullptr;
@@ -4939,15 +4229,8 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
     (void)idx;
     RETURN_IF_FAIL(ValidateWindowFunctionCall(*wn));
   }
-
-  ASSIGN_OR_RETURN(
-      optional<size_t>, rank_bound,
-      ExtractQualifyRankBound(context, statement, input.schema, windows));
   RETURN_IF_FAIL(input.FinishSpill());
   RETURN_IF_FAIL(input.GetStatus());
-  RETURN_IF_FAIL(TryApplyWindowHalo(context, statement, windows, &input,
-                                    &result, allow_window_halo,
-                                    rank_bound.has_value()));
 
   ReplacementMap replacements;
   vector<const WExpr*> win_nodes;
@@ -4969,8 +4252,7 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
   const size_t win_count = win_nodes.size();
   vector<WindowColTypeSummary> final_types(win_count);
 
-  const vector<Expression>* shared_part =
-      rank_bound ? nullptr : FindSharedPartitionKey(win_nodes);
+  const vector<Expression>* shared_part = FindSharedPartitionKey(win_nodes);
   if (input.HasSpill() && shared_part != nullptr && !shared_part->empty()) {
     return RunPartitionedSpilledWindows(
         context, statement, std::move(input), outer, ctes, *shared_part,
@@ -4992,34 +4274,15 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
   }
 
   std::unordered_map<string, WLayout> layouts;
-  bool fused_direct_done = false;
-  if (!rank_bound && !input_had_spill && !rows.empty() && win_count > 0) {
-    RETURN_IF_FAIL(TryRunFusedPrefixWindows(
-        context, win_nodes, rows, base_schema, outer, ctes, input_uniform,
-        layouts, final_types, &fused_direct_done));
-  }
-
-  vector<uint8_t> retained;
-  if (!fused_direct_done) {
-    vector<vector<Value>> computed;
-    RETURN_IF_FAIL(RunLayoutCachedFallbackWindows(
-        context, win_nodes, rows, base_schema, outer, ctes, input_uniform,
-        rank_bound, layouts, &computed));
-    if (rank_bound) {
-      retained.resize(rows.size());
-      for (size_t r = 0; r < rows.size(); ++r) {
-        const auto& rk = computed.front()[r];
-        retained[r] = static_cast<uint8_t>(
-            !rk.IsNull() &&
-            std::cmp_less_equal(rk.value.int_value, *rank_bound));
-      }
-    }
-    RETURN_IF_FAIL(AppendComputedWindowsAndSummarize(
-        win_nodes, rows, computed, base_width, RowWorkers(rows.size()),
-        final_types, rank_bound ? &retained : nullptr));
-  }
+  vector<vector<Value>> computed;
+  RETURN_IF_FAIL(RunLayoutCachedFallbackWindows(
+      context, win_nodes, rows, base_schema, outer, ctes, input_uniform,
+      layouts, &computed));
+  RETURN_IF_FAIL(
+      AppendComputedWindowsAndSummarize(win_nodes, rows, computed, base_width,
+                                        RowWorkers(rows.size()), final_types));
   size_t extra_charge = 0;
-  if (!rank_bound && !input_had_spill) {
+  if (!input_had_spill) {
     for (const Row& row : rows) {
       for (size_t w = base_width; w < row.values_.size(); ++w) {
         extra_charge += EstimateValueBytes(row.values_[w]);
@@ -5027,7 +4290,7 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
     }
   }
   const bool reuse_input =
-      !rank_bound && !input_had_spill &&
+      !input_had_spill &&
       (extra_charge == 0 ||
        QueryMemoryBudget::Global().TryReserve(extra_charge));
   Relation extended(context.execution_runtime());
@@ -5038,10 +4301,8 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
     extended.schema = Schema("", extended_columns);
     CopyExecutionStats(&extended, input);
     input.ResetContents();
-    for (size_t r = 0; r < rows.size(); ++r) {
-      if (!rank_bound || retained[r] != 0) {
-        extended.AddRow(std::move(rows[r]));
-      }
+    for (Row& row : rows) {
+      extended.AddRow(std::move(row));
     }
     rows.clear();
     rows.shrink_to_fit();

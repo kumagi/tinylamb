@@ -785,26 +785,6 @@ struct SessionPlanLruState {
   }
 };
 
-inline size_t EvictDatabaseFromMap(
-    std::unordered_map<std::string, CompiledPlanPtr>& plans,
-    SessionPlanLruState& lru, const Database* db) noexcept {
-  if (db == nullptr) {
-    return 0;
-  }
-  lru.SyncIfMapCleared(plans);
-  size_t evicted = 0;
-  for (auto it = plans.begin(); it != plans.end();) {
-    if (it->second == nullptr || it->second->database == db) {
-      lru.Erase(it->first);
-      it = plans.erase(it);
-      ++evicted;
-    } else {
-      ++it;
-    }
-  }
-  return evicted;
-}
-
 }  // namespace plan_cache_detail
 
 inline thread_local plan_cache_detail::SessionPlanLruState
@@ -817,19 +797,9 @@ struct PreparedPlanSessionCache {
   plan_cache_detail::SessionPlanLruState lru_state;
   plan_cache_detail::VolatileFingerprintLru volatile_fingerprints;
 
-  [[nodiscard]] size_t CachedBytes() const noexcept {
-    return plans.empty() ? 0 : lru_state.cached_bytes;
-  }
   void SetMaxBytesForTest(size_t max_bytes) noexcept {
     lru_state.max_bytes =
         max_bytes == 0 ? kSessionCompiledPlanMaxBytes : max_bytes;
-  }
-  void ClearPlans() noexcept {
-    plans.clear();
-    lru_state.Clear();
-  }
-  size_t EvictDatabase(const Database* db) noexcept {
-    return plan_cache_detail::EvictDatabaseFromMap(plans, lru_state, db);
   }
 };
 
@@ -924,33 +894,18 @@ namespace plan_cache_detail {
     uint8_t bit;
     M mode;
   };
-  static constexpr std::array<Entry, 26> kToggles = {{
+  static constexpr std::array<Entry, 11> kToggles = {{
       {"TINYLAMB_DISABLE_QUALIFY_PUSHDOWN", 9, M::kOn},
       {"TINYLAMB_DISABLE_DISTINCT_ON_TOP1", 10, M::kStarts1},
       {"TINYLAMB_DISABLE_OUTER_OR_BRANCHES", 11, M::kStarts1},
       {"TINYLAMB_DISABLE_OUTER_FETCH_TIES", 12, M::kOn},
-      {"TINYLAMB_DISABLE_OUTER_JOIN_COUNTS", 13, M::kOn},
-      {"TINYLAMB_DISABLE_WINDOW_DISTINCT_INVERSE", 14, M::kStarts1},
-      {"TINYLAMB_DISABLE_NTH_NON_NULL_FRAME", 15, M::kOn},
-      {"TINYLAMB_DISABLE_RANGE_DISTINCT_INDEX", 16, M::kOn},
-      {"TINYLAMB_DISABLE_QUANTIFIED_RANGE_SUMMARY", 17, M::kOn},
-      {"TINYLAMB_DISABLE_DEMAND_SCALAR", 18, M::kOn},
-      {"TINYLAMB_DISABLE_SKYLINE_ANTIJOIN", 19, M::kOn},
-      {"TINYLAMB_DISABLE_INTERVAL_COUNT_SWEEP", 20, M::kOn},
       {"TINYLAMB_DISABLE_PACKED_ORDER_KEY", 21, M::kOn},
       {"TINYLAMB_DISABLE_WINDOW_HALO", 22, M::kOn},
-      {"TINYLAMB_DISABLE_GROUPED_JOIN_FUSION", 23, M::kSet},
-      {"TINYLAMB_DISABLE_BLOCK_KLEENE", 24, M::kStarts1},
       {"TINYLAMB_FUSE_SIBLING_AGG", 26, M::kEq0},
-      {"TINYLAMB_ENABLE_PER_SPLIT_PLAN", 27, M::kTruthy},
-      {"TINYLAMB_DISABLE_PER_SPLIT_PLAN", 28, M::kTruthy},
-      {"TINYLAMB_DISABLE_SPLIT_JOIN", 29, M::kTruthy},
       {"TINYLAMB_DISABLE_LPBOUND", 30, M::kTruthy},
-      {"TINYLAMB_ENABLE_SPLIT_JOIN", 31, M::kTruthy},
       {"TINYLAMB_SCALAR_FN_CASCADES", 32, M::kEq1},
       {"TINYLAMB_DISABLE_EAGER_CTE_COST_GUARD", 33, M::kSet},
       {"TINYLAMB_DISABLE_GROUPED_PIPELINE", 34, M::kOn},
-      {"TINYLAMB_ENABLE_GROUPED_PIPELINE", 35, M::kOn},
   }};
   for (const Entry& e : kToggles) {
     bool hit = false;
@@ -1121,11 +1076,6 @@ inline void ForgetThreadCompiledPlan(
       PlanCacheKeyWithSettings(fingerprint, opt_bits, memory_settings);
   lru.Erase(key);
   plans.erase(key);
-}
-
-inline size_t EvictDatabaseFromCurrentSession(const Database* db) noexcept {
-  return plan_cache_detail::EvictDatabaseFromMap(CurrentCompiledPlans(),
-                                                 CurrentCompiledPlansLru(), db);
 }
 
 namespace plan_cache_detail {

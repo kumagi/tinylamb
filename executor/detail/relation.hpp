@@ -55,9 +55,6 @@ struct Relation {
   // Immutable shared row buffer (CoW-detached in
   // EnsureRowsMaterializedChecked).
   std::shared_ptr<SharedRowBuffer> shared_rows;
-  // Constant-NULL virtual rows (used by count-only equijoins); disjoint from
-  // `rows`, `shared_rows`, and spill files.
-  size_t virtual_null_rows{0};
   // Spill generations oldest-first; `rows` holds any newer in-memory suffix.
   std::shared_ptr<SpillFile> spill;
   std::vector<std::shared_ptr<SpillFile>> extra_spills;
@@ -95,10 +92,6 @@ struct Relation {
     return !HasSpill() && rows.empty() && shared_rows != nullptr &&
            !shared_rows->rows.empty();
   }
-  [[nodiscard]] bool HasVirtualNullRowsOnly() const noexcept {
-    return !HasSpill() && rows.empty() && shared_rows == nullptr &&
-           virtual_null_rows > 0;
-  }
   [[nodiscard]] std::span<const Row> InMemoryRows() const noexcept {
     return HasSharedRowsOnly() ? std::span<const Row>(shared_rows->rows)
                                : std::span<const Row>(rows);
@@ -106,7 +99,6 @@ struct Relation {
 
   void FreezeSharedRows();
   void SetSharedRows(std::shared_ptr<SharedRowBuffer> buf, bool uniform_types);
-  void SetVirtualNullRows(size_t count);
   [[nodiscard]] Status EnsureRowsMaterializedChecked();
   [[nodiscard]] Status EnsureRowsMaterialized();
 
@@ -118,8 +110,7 @@ struct Relation {
 
   void AddRow(Row row);
   void AddRowWithKnownBytes(Row row, size_t bytes, size_t flush_granularity) {
-    if (spill_error_.ok() && virtual_null_rows == 0 && shared_rows == nullptr &&
-        !HasSpill() &&
+    if (spill_error_.ok() && shared_rows == nullptr && !HasSpill() &&
         (charged_bytes_ + bytes <= kMaxResidentRelationBytes ||
          charged_bytes_ + bytes <= MaxResidentRelationBytes()) &&
         QueryMemoryBudget::Global().CanReserve(bytes + pending_charge_) &&
@@ -150,7 +141,7 @@ struct Relation {
 
   template <typename Fn>
   bool ForEachMutableRow(Fn&& fn) {
-    if (virtual_null_rows > 0 || HasSharedRowsOnly() || HasSpill()) {
+    if (HasSharedRowsOnly() || HasSpill()) {
       return false;
     }
     for (Row& row : rows) {
@@ -193,14 +184,6 @@ struct Relation {
         first = std::move(st);
       }
     };
-    if (HasVirtualNullRowsOnly()) {
-      Row null_row(std::vector<Value>(schema.ColumnCount(), Value()));
-      while (seen < max_rows && seen < virtual_null_rows) {
-        visit(null_row);
-      }
-      latch(spill_error_);
-      return first;
-    }
     if (HasSharedRowsOnly()) {
       visit_span(shared_rows->rows);
       latch(spill_error_);
@@ -245,8 +228,7 @@ struct Relation {
   }
 
   [[nodiscard]] size_t TotalRows() const {
-    size_t total = rows.size() + virtual_null_rows +
-                   (shared_rows ? shared_rows->rows.size() : 0) +
+    size_t total = rows.size() + (shared_rows ? shared_rows->rows.size() : 0) +
                    (spill ? spill->Count() : 0) +
                    (spill_tail_ ? spill_tail_->Count() : 0);
     for (const auto& extra : extra_spills) {

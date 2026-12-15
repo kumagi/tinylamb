@@ -274,7 +274,6 @@ struct Binder {
   // UNNEST -> WHERE -> GROUP BY -> HAVING -> QUALIFY -> ORDER BY -> set ops.
   StatusOr<SelectPtr> BindSelect(const Stmt& select) {
     auto result = make_shared<Stmt>(select);
-    result->SetOrderedPrefixTrial(nullptr);
     result->ClearWithQueries();
     result->ClearUnionAll();
 

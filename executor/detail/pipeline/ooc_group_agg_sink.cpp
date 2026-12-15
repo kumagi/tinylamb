@@ -2297,17 +2297,7 @@ StatusOr<size_t> PipelineGroupTable::FindOrCreate(Row key) {
 }
 
 Status PipelineGroupTable::Accumulate(size_t group, const Row& row) {
-  return AccumulateExcluding(group, row, std::numeric_limits<size_t>::max());
-}
-
-Status PipelineGroupTable::AccumulateExcluding(size_t group, const Row& row,
-                                               size_t skip_index) {
-  std::vector<uint8_t> mask;
-  if (skip_index < AggregateCount()) {
-    mask.assign(AggregateCount(), 0);
-    mask[skip_index] = 1;
-  }
-  return AccumulateExcludingMask(group, row, mask);
+  return AccumulateExcludingMask(group, row, {});
 }
 
 Status PipelineGroupTable::AccumulateExcludingMask(
@@ -2398,33 +2388,6 @@ StatusOr<Row> PipelineGroupTable::Finish(size_t group) {
     values.push_back(std::move(finished));
   }
   return Row(std::move(values));
-}
-
-Status PipelineGroupTable::Merge(const PipelineGroupTable& other) {
-  RETURN_IF_FAIL(CheckAggregateList());
-  if (AggregateCount() != other.AggregateCount() ||
-      other.AggregateCount() != other.aggregates_->size()) {
-    return StatusError(SC::kInvalidArgument,
-                       "aggregate shapes differ during merge");
-  }
-  for (size_t group = 0; group < other.keys_.size(); ++group) {
-    const Row& other_key = other.Key(group);
-    auto [iterator, inserted] = index_.emplace(other_key, keys_.size());
-    if (inserted) {
-      keys_.push_back(&iterator->first);
-      AppendGroupStates();
-    }
-    const size_t target = iterator->second;
-    for (size_t i = 0; i < AggregateCount(); ++i) {
-      if ((*aggregates_)[i] == nullptr) {
-        continue;
-      }
-      ASSIGN_OR_RETURN(AggAcc*, target_state, StateFor(target, i));
-      ASSIGN_OR_RETURN(const AggAcc*, source_state, other.StateFor(group, i));
-      RETURN_IF_FAIL(target_state->Merge(*source_state));
-    }
-  }
-  return Status::kSuccess;
 }
 
 void PipelineGroupTable::Clear() {

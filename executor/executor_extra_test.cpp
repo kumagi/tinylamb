@@ -32,7 +32,6 @@
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/planning_heuristics.hpp"
-#include "executor/detail/polar_adaptive_router.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/subquery_runtime.hpp"
@@ -320,8 +319,6 @@ TEST(ScanFilterExecutorTest,
     // The comparison stays a live runtime predicate in some component
     // (simple / residual list / residual bytecode / prebuilt compare).
     EXPECT_FALSE(filter.simple.empty() && filter.residual.empty() &&
-                 filter.prebuilt_scalar_compare.empty() &&
-                 filter.prefix_in.empty() &&
                  filter.prebuilt_membership.empty() &&
                  !filter.residual_bytecode.has_value() &&
                  filter.disjunctive_branches.empty());
@@ -1352,36 +1349,6 @@ TEST(RelationalExtraSafetyTest, GroupedCteDistinctOnAndBranchForUpdateSafety) {
   db->DeleteAll();
 }
 
-TEST(ExecutorExtraTest, FullScanTryFoldTypedBatchesReleasesLockDuringCallback) {
-  const std::string name = "fs_fold_reentrant_" + RandomString();
-  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(name));
-  const Schema schema("t", {Column("id", ValueType::kInt64)});
-  {
-    TransactionContext tx = db->BeginContext();
-    ASSERT_SUCCESS(db->CreateTable(tx, schema).GetStatus());
-    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(tx, "t"));
-    ASSERT_SUCCESS(tbl.Insert(tx.txn_, Row({Value(int64_t{10})})).GetStatus());
-    ASSERT_SUCCESS(tx.PreCommit());
-  }
-  TransactionContext reader = db->BeginContext();
-  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(reader, "t"));
-  FullScan scan(reader.txn_, tbl);
-
-  size_t seen = 0;
-  auto folded = scan.TryFoldTypedBatches([&](size_t, const TypedCellBatch& b) {
-    seen += b.rows;
-    // Re-entering a state_mutex_-guarded method must not self-deadlock.
-    EXPECT_FALSE(scan.AttachRuntimeFilter(nullptr, 0, ValueType::kInt64));
-    return Status::kSuccess;
-  });
-
-  ASSERT_TRUE(folded.HasValue());
-  EXPECT_TRUE(folded.Value());
-  EXPECT_EQ(seen, 1U);
-  ASSERT_SUCCESS(reader.Abort());
-  db->DeleteAll();
-}
-
 TEST(ExecutorExtraTest,
      CollectAndCountTableRefsVisitSampleVectorSearchDistinctOn) {
   SelectStatement stmt;
@@ -1548,76 +1515,7 @@ TEST(ExecutorExtraTest, ExecutorLoopsPollStatementDeadline) {
   }
 }
 
-TEST(ExecSafetyTest, SelectionFusedBytecodeAndPolarCompatibility) {
-  const Schema schema(
-      "sel_safety",
-      {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
-       Column("c", ValueType::kInt64), Column("d", ValueType::kInt64),
-       Column("s", ValueType::kVarChar)});
-  std::vector<Row> rows;
-  std::vector<int64_t> expected_a;
-  constexpr size_t kTotalRows = kDefaultVectorSize * 10;
-  rows.reserve(kTotalRows);
-  for (size_t i = 0; i < kTotalRows; ++i) {
-    const auto v = static_cast<int64_t>(i);
-    const int64_t a = (i % 3 == 0) ? 1 : 0;
-    const int64_t b = (i % 5 == 0) ? 2 : 0;
-    const int64_t c = (i % 7 == 0) ? 3 : 0;
-    const int64_t d = (i % 2 == 0) ? 4 : 0;
-    const bool s_ok = (i % 11 != 0);
-    rows.push_back(Row(
-        {Value(a), Value(b), Value(c), Value(d), Value(s_ok ? "ok" : "no")}));
-    if (a == 1 && b == 2 && c == 3 && d == 4 && s_ok) {
-      expected_a.push_back(v);
-    }
-  }
-  const Expression pred = BinaryExpressionExp(
-      BinaryExpressionExp(
-          BinaryExpressionExp(
-              BinaryExpressionExp(
-                  BinaryExpressionExp(ColumnValueExp("a"),
-                                      BinaryOperation::kEquals,
-                                      ConstantValueExp(Value(int64_t{1}))),
-                  BinaryOperation::kAnd,
-                  BinaryExpressionExp(ColumnValueExp("b"),
-                                      BinaryOperation::kEquals,
-                                      ConstantValueExp(Value(int64_t{2})))),
-              BinaryOperation::kAnd,
-              BinaryExpressionExp(ColumnValueExp("c"), BinaryOperation::kEquals,
-                                  ConstantValueExp(Value(int64_t{3})))),
-          BinaryOperation::kAnd,
-          BinaryExpressionExp(ColumnValueExp("d"), BinaryOperation::kEquals,
-                              ConstantValueExp(Value(int64_t{4})))),
-      BinaryOperation::kAnd,
-      BinaryExpressionExp(ColumnValueExp("s"), BinaryOperation::kEquals,
-                          ConstantValueExp(Value("ok"))));
-  auto run_sel = [&](const char* polar_env, size_t* out_count,
-                     uint64_t* activations) {
-    ScopedEnvVar env("TINYLAMB_ENABLE_POLAR_ROUTER", polar_env);
-    ScopedEnvVar disable("TINYLAMB_DISABLE_POLAR_ROUTER", nullptr);
-    ResetPolarRouterActivationsForTest();
-    Selection sel(pred, schema, std::make_shared<ValuesExecutor>(rows));
-    DataChunk chunk;
-    *out_count = 0;
-    while (const size_t n = sel.NextBatch(&chunk)) {
-      *out_count += n;
-    }
-    EXPECT_EQ(sel.GetStatus(), Status::kSuccess);
-    *activations = PolarRouterActivationsForTest();
-  };
-
-  size_t fused_count = 0;
-  uint64_t fused_activations = 0;
-  size_t polar_count = 0;
-  uint64_t polar_activations = 0;
-  run_sel(nullptr, &fused_count, &fused_activations);
-  run_sel("1", &polar_count, &polar_activations);
-
-  EXPECT_EQ(fused_count, expected_a.size());
-  EXPECT_EQ(polar_count, expected_a.size());
-  EXPECT_EQ(fused_activations, 0U);
-  EXPECT_GT(polar_activations, 0U);
-
+TEST(ExecSafetyTest, SelectionToleratesConjunctErrorsAfterFailure) {
   const Schema err_schema("err_sel", {Column("a", ValueType::kInt64),
                                       Column("b", ValueType::kInt64)});
   const std::vector<Row> err_rows{Row({Value(int64_t{0}), Value(int64_t{0})}),

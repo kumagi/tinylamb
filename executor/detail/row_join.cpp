@@ -346,15 +346,6 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
       return run_hybrid();
     }
     ++result.in_memory_hash_joins;
-    if (build_side_mut->HasVirtualNullRowsOnly()) {
-      RETURN_IF_FAIL(build_side_mut->EnsureRowsMaterialized());
-      if (build_side_mut->HasSpill()) {
-        if (result.in_memory_hash_joins > 0) {
-          --result.in_memory_hash_joins;
-        }
-        return run_hybrid();
-      }
-    }
     const bool stream_is_left = !flip;
     const bool probe_outer_emit = flip ? want_right_nulls : want_left_nulls;
     const bool want_build_nulls = flip ? want_left_nulls : want_right_nulls;

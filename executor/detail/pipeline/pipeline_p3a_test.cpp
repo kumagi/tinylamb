@@ -53,10 +53,12 @@ namespace {
 using namespace pipeline_p3a_test;
 
 TEST(PipelineP3aTest, FusedSumLowersAndKeepsNullAndErrorSemantics) {
-  const auto kernel =
-      JitInt64Kernels::CompileFilterProjectSum(BinaryOperation::kGreaterThan);
   const Schema schema(
       "v", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  const std::array<JitStageAggSpec, 1> probe_specs{
+      {{.kind = JitStageAggKind::kCountStar, .expr = nullptr}}};
+  const auto kernel =
+      JitStageProgram::CompileFilterAggregate(nullptr, probe_specs, schema);
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("fused_sum_" + RandomString()));
   auto ctx = db->BeginReadOnlyContext();

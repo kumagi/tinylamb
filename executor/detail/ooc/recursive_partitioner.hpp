@@ -84,7 +84,6 @@ class RecursivePartitioner {
 
   [[nodiscard]] Status AddRow(const Row& row);
   [[nodiscard]] Status AddRow(Row&& row);
-  [[nodiscard]] Status AddChunk(const DataChunk& chunk);
   [[nodiscard]] Status Finalize(PartitionLeafSet* result_out);
   [[nodiscard]] static Status ReadLeafRows(
       SpillStore* store, const PartitionLeaf& leaf,

@@ -61,11 +61,6 @@ class FullScanPlan : public PlanBase {
   [[nodiscard]] const std::optional<std::vector<slot_t>>& Projection() const {
     return projection_;
   }
-  [[nodiscard]] bool CanNarrow() const {
-    return !lock_rows_ && peek_compares_.empty() &&
-           max_rows_ == std::numeric_limits<size_t>::max() &&
-           !ReportsClusteredOrder() && !projection_.has_value();
-  }
   [[nodiscard]] bool CanNarrowForProjection() const {
     return !lock_rows_ && max_rows_ == std::numeric_limits<size_t>::max() &&
            !ReportsClusteredOrder() && !projection_.has_value();

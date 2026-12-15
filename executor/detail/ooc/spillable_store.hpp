@@ -49,11 +49,8 @@ class SpillableStore {
   [[nodiscard]] Status Seal();
   [[nodiscard]] Status ResetCursor();
   [[nodiscard]] StatusOr<bool> NextChunk(DataChunk* chunk_out);
-  [[nodiscard]] StatusOr<bool> NextChunkMove(DataChunk* chunk_out);
   [[nodiscard]] StatusOr<bool> NextChunkView(const DataChunk** chunk_out,
                                              DataChunk* spill_scratch);
-  [[nodiscard]] StatusOr<bool> NextRow(Row* row_out,
-                                       RowPosition* pos_out = nullptr);
   void Reset() noexcept;
 
   [[nodiscard]] bool Spilled() const noexcept { return spilled_; }
@@ -103,7 +100,6 @@ class SpillableStore {
 
   bool spilled_{false};
   bool sealed_{false};
-  bool moved_consumed_{false};
   Status failure_status_{Status::kSuccess};
   std::unique_ptr<SpillSegmentWriter> writer_;
   SpillSegmentId segment_id_{kInvalidSpillSegmentId};
@@ -112,9 +108,6 @@ class SpillableStore {
   // Sequential read cursor state:
   std::unique_ptr<SpillSegmentReader> reader_;
   size_t mem_cursor_idx_{0};
-  DataChunk active_read_chunk_;
-  const DataChunk* active_read_view_{nullptr};
-  size_t active_read_row_{0};
 };
 
 }  // namespace tinylamb

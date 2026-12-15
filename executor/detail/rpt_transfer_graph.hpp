@@ -84,39 +84,5 @@ struct RptGraphSolveResult {
     const std::vector<RptGraphEdge>& edges,
     const RptGraphSolveOptions& options = {});
 
-// RPT+: dynamic execution-time selectivity feedback & filter reordering.
-
-struct RptRelationColumnar {
-  // Per-slot join key columns; columns[slot][row] gives the uint64_t join key.
-  std::vector<std::vector<uint64_t>> key_columns;
-  // Surviving row indices (initialized to 0..num_rows-1 if empty).
-  std::vector<uint32_t> active_rows;
-  size_t num_rows{0};
-};
-
-struct RptDynamicOptions {
-  // Sample window on destination rows to measure each filter's runtime pass
-  // rate before reordering / early-aborting ineffective filters.
-  size_t probe_sample_rows{2048};
-  // Filters whose observed pass rate exceeds this threshold are deactivated
-  // for the remaining rows of the destination table.
-  double max_useful_pass_rate{0.80};
-  // Toggle RPT+ dynamic adaptation vs. static RPT baseline.
-  bool enable_dynamic_adaptation{true};
-};
-
-struct RptDynamicResult {
-  std::vector<std::vector<uint32_t>> surviving_rows;
-  size_t filters_built{0};
-  size_t filters_aborted_unselective{0};
-  size_t filters_skipped_empty{0};
-  uint64_t probe_checks_performed{0};
-  uint64_t probe_checks_saved{0};
-};
-
-[[nodiscard]] RptDynamicResult ExecuteDynamicRpt(
-    const std::vector<RptRelationColumnar>& relations,
-    const RptGraphSolveResult& plan, const RptDynamicOptions& options = {});
-
 }  // namespace tinylamb
 #endif  // TINYLAMB_EXECUTOR_DETAIL_RPT_TRANSFER_GRAPH_HPP

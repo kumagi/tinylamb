@@ -308,7 +308,6 @@ SelectPtr SubstituteInSelect(const SelectStatement& select,
   }
   auto sub = [&](const Expr& e) { return SubstituteParameters(e, bindings); };
   auto result = std::make_shared<SelectStatement>(select);
-  result->SetOrderedPrefixTrial(nullptr);
   result->ClearUnionAll();
   result->ClearWithQueries();
 

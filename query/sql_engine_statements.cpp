@@ -2099,8 +2099,7 @@ ExecOr SqlEngine::ExecuteMerge(Txn& ctx, const MergeStatement& merge) {
     return Fail(&last_error_, SC::kMemoryLimitExceeded,
                 "MERGE source exceeds query memory budget");
   };
-  if (!src_rel.HasSpill() && src_rel.virtual_null_rows == 0 &&
-      !src_rel.shared_rows) {
+  if (!src_rel.HasSpill() && !src_rel.shared_rows) {
     src_rows = std::move(src_rel.rows);
     src_rel.ResetContents();
     for (const Row& r : src_rows) {

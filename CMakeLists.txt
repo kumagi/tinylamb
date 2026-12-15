@@ -442,7 +442,6 @@ tinylamb_add_layer(tinylamb_common
         common/diva_range_filter.cpp
         common/fulltext_analyzer.cpp
         common/regex_guard.cpp
-        common/dynamic_flat_filter.cpp
         common/sublime_sketch.cpp
         common/platform/cpu_affinity.cpp
         common/platform/event_poller.cpp
@@ -527,13 +526,9 @@ tinylamb_add_layer(tinylamb_index
 
 # Layer 5: table access (includes index_scan_iterator to avoid table<->index cycle).
 set(TINYLAMB_PAX_SOURCES
-        table/sorted_run/sorted_run.cpp
-        table/pax_chunk/pax_chunk.cpp
         table/pax_chunk/pax_chunk_codecs.cpp
         table/pax_chunk/pax_chunk_access.cpp
-        table/pax_chunk/pax_chunk_encode.cpp
-        table/pax_chunk/pax_chunk_scan.cpp
-        table/pax_chunk/pax_chunk_aggregate.cpp)
+        table/pax_chunk/pax_chunk_encode.cpp)
 option(TINYLAMB_ENABLE_PAX_AVX2
        "Compile PAX chunk sources with -mavx2 -mbmi2 on x86_64 (set OFF for portable pre-Haswell x86_64)"
        ON)
@@ -644,7 +639,6 @@ tinylamb_add_layer(tinylamb_executor
         executor/data_chunk.cpp
         executor/executor_base.cpp
         executor/selection.cpp
-        executor/detail/polar_adaptive_router.cpp
         executor/zigzag_join.cpp
         executor/insert.cpp
         executor/update.cpp
@@ -676,7 +670,6 @@ tinylamb_add_layer(tinylamb_executor
         executor/detail/explain_format.cpp
         executor/detail/work_table_index.cpp
         executor/detail/ooc/chunk_codec.cpp
-        executor/detail/ooc/join_memory_planner.cpp
         executor/detail/ooc/spillable_store.cpp
         executor/detail/ooc/external_sorter.cpp
         executor/detail/ooc/recursive_partitioner.cpp
@@ -707,7 +700,6 @@ tinylamb_add_layer(tinylamb_executor
         plan/cascades_aggregate_rules.cpp
         plan/cascades_search.cpp
         executor/detail/rpt_transfer_graph.cpp
-        executor/detail/vectorized_chunk_compactor.cpp
         plan/rpt_transfer_pass.cpp
         plan/limit_plan.cpp
         plan/sample_plan.cpp
@@ -1332,7 +1324,6 @@ add_simple_test(common/decoder_test.cpp)
 add_simple_test(common/serdes_test.cpp)
 add_simple_test(common/status_or_test.cpp)
 add_simple_test(common/string_util_test.cpp)
-add_simple_test(common/dynamic_flat_filter_test.cpp)
 add_simple_test(common/sublime_sketch_test.cpp)
 add_simple_test(common/fulltext_analyzer_test.cpp)
 add_simple_test(recovery/log_record_batch_test.cpp)
@@ -1401,35 +1392,24 @@ add_simple_test(executor/relational_regression_test_part1.cpp
         executor/relational_regression_test_part11.cpp
         executor/relational_regression_test_part12.cpp)
 add_simple_test(executor/data_chunk_test.cpp)
-add_simple_test(executor/polar_adaptive_router_test.cpp)
 add_simple_test(executor/window_spill_test.cpp)
 add_simple_test(executor/window_coeval_test.cpp)
 add_simple_test(executor/detail/flat_int_key_map_test.cpp)
 add_simple_test(executor/detail/work_table_index_test.cpp)
 add_simple_test(executor/detail/scan_filter_test.cpp)
 add_simple_test(executor/detail/planning_heuristics_test.cpp)
-add_simple_test(executor/vectorized_chunk_compactor_test.cpp)
 add_simple_test(expression/function_call_test.cpp)
 add_simple_test(expression/json_text_test.cpp)
 add_simple_test(query/join_reduction_test.cpp)
 add_simple_test(query/select_rewrites_test.cpp)
 add_simple_test(table/pax_chunk/pax_chunk_codecs_test.cpp)
-add_simple_test(table/sorted_run/sorted_run_test.cpp)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     target_compile_options(pax_chunk_codecs_test PRIVATE ${_pax_compile_opts})
 endif()
 add_simple_test(table/fuzz/pax_storage_fuzzer_test.cpp)
 target_sources(pax_storage_fuzzer_test PRIVATE
         table/fuzz/row_codec_fuzzer.cpp
-        table/fuzz/memcmp_fuzzer.cpp
-        table/fuzz/pax_mutate_fuzzer.cpp
-        table/fuzz/lsm_merge_fuzzer.cpp
-        table/fuzz/schema_fuzzer.cpp
-        table/fuzz/chunk_footer_fuzzer.cpp
-        table/fuzz/region_scheme_fuzzer.cpp
-        table/fuzz/nullmap_varchar_fuzzer.cpp
-        table/fuzz/footer_sections_fuzzer.cpp
-        table/fuzz/encode_agree_fuzzer.cpp)
+        table/fuzz/memcmp_fuzzer.cpp)
 target_compile_definitions(pax_storage_fuzzer_test PRIVATE TINYLAMB_FUZZ_NO_MAIN_SYMBOL=1)
 target_compile_options(pax_storage_fuzzer_test PRIVATE -UNDEBUG)
 add_simple_test(executor/spill_file_test.cpp)
@@ -1454,7 +1434,6 @@ add_simple_test(plan/aggregate_shape_test.cpp)
 add_simple_test(plan/window_shape_test.cpp)
 add_simple_test(plan/phase0_contract_test.cpp)
 add_simple_test(plan/rpt_transfer_pass_test.cpp)
-add_simple_test(executor/rpt_dynamic_execution_test.cpp)
 add_simple_test(plan/full_scan_plan_test.cpp)
 add_simple_test(plan/late_materialization_join_plan_test.cpp)
 add_simple_test(plan/plan_memo_oracle_test.cpp LIBS tinylamb::fuzz_lib)
@@ -1622,7 +1601,6 @@ if(TARGET tinylamb::flock)
     add_simple_test(cloud/flock/flock_cpp_test.cpp LIBS tinylamb::flock)
 endif()
 add_simple_test(executor/detail/ooc/ooc_primitives_test.cpp)
-add_simple_test(executor/detail/ooc/join_memory_planner_test.cpp)
 add_simple_test(executor/detail/pipeline/pipeline_p3a_test.cpp
         SOURCES executor/detail/pipeline/pipeline_p3a_test_part2.cpp)
 add_simple_test(executor/detail/pipeline/pipeline_p3b_test.cpp
@@ -1689,14 +1667,6 @@ add_fuzzer_test(type/collation_sort_codec_fuzzer.cpp)
 add_fuzzer_test(table/table_fuzzer.cpp)
 add_fuzzer_test(table/fuzz/row_codec_fuzzer.cpp)
 add_fuzzer_test(table/fuzz/memcmp_fuzzer.cpp)
-add_fuzzer_test(table/fuzz/pax_mutate_fuzzer.cpp)
-add_fuzzer_test(table/fuzz/lsm_merge_fuzzer.cpp)
-add_fuzzer_test(table/fuzz/schema_fuzzer.cpp)
-add_fuzzer_test(table/fuzz/chunk_footer_fuzzer.cpp)
-add_fuzzer_test(table/fuzz/region_scheme_fuzzer.cpp)
-add_fuzzer_test(table/fuzz/nullmap_varchar_fuzzer.cpp)
-add_fuzzer_test(table/fuzz/footer_sections_fuzzer.cpp)
-add_fuzzer_test(table/fuzz/encode_agree_fuzzer.cpp)
 add_fuzzer_test(table/fuzz/tlcs_compression_fuzzer.cpp)
 add_fuzzer_test(table/fuzz/tlcs_file_fuzzer.cpp)
 add_fuzzer_test(expression/expression_fuzzer.cpp)

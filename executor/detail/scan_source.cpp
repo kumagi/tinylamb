@@ -593,8 +593,7 @@ StatusOr<bool> TrySelectiveIndexSource(
   }
   const bool pure_range =
       !filter.simple.empty() && !filter.compile_decided_reject &&
-      filter.prefix_in.empty() && filter.prebuilt_membership.empty() &&
-      filter.prebuilt_scalar_compare.empty() &&
+      filter.prebuilt_membership.empty() &&
       filter.disjunctive_branches.empty() && !filter.needs_unsigned_tagging;
   const auto* exact = (runtime_filter != nullptr) && runtime_filter->enabled()
                           ? runtime_filter->group->ExactKeys()
@@ -788,9 +787,6 @@ StatusOr<bool> TrySelectiveIndexSource(
                               [&](const auto& p) {
                                 return MatchSimpleCompare(row, p);
                               }) &&
-                   rg::all_of(
-                       b.prefix_in,
-                       [&](const auto& p) { return MatchPrefixIn(row, p); }) &&
                    rg::all_of(b.prebuilt_membership, [&](const auto& p) {
                      return MatchPrebuiltMembership(row, p);
                    });
@@ -1060,8 +1056,7 @@ bool HasSelectiveIndexRange(Txn& context, const Table& table,
   const CompiledScanFilter filter =
       CompileScanFilter(predicates, filter_schema);
   if (filter.simple.empty() || filter.compile_decided_reject ||
-      !filter.prefix_in.empty() || !filter.prebuilt_membership.empty() ||
-      !filter.prebuilt_scalar_compare.empty() ||
+      !filter.prebuilt_membership.empty() ||
       !filter.disjunctive_branches.empty() || filter.needs_unsigned_tagging ||
       !filter.residual.empty()) {
     return false;
@@ -1087,378 +1082,24 @@ bool HasSelectiveIndexRange(Txn& context, const Table& table,
 
 namespace {
 
-void MaterializeSingleArenaRow(const BaseRelationArena& arena,
-                               const Schema& schema, size_t index, Row* row) {
-  const size_t stride = arena.stride;
-  const int64_t* cells = arena.cells.data() + (index * stride);
-  row->values_.resize(stride);
-  for (size_t c = 0; c < stride; ++c) {
-    Value& dst = row->values_[c];
-    if (arena.IsNull(index, c)) [[unlikely]] {
-      if (dst.type != VT::kNull) {
-        dst = Value();
-      }
-      continue;
-    }
-    const VT type = arena.slot_types.size() == stride
-                        ? arena.slot_types[c]
-                        : schema.GetColumn(c).Type();
-    if (type == VT::kVarChar) {
-      const SV sv = arena.Varchar(index, c);
-      dst.type = VT::kVarChar;
-      dst.owned_data.assign(sv);
-      dst.value.varchar_value = dst.owned_data;
-    } else if (type == VT::kDouble) {
-      dst.type = VT::kDouble;
-      dst.value.double_value = std::bit_cast<double>(cells[c]);
-    } else {
-      dst.type = type;
-      dst.value.int_value = cells[c];
-      if (type == VT::kInt64 && schema.ColumnCount() > c &&
-          schema.GetColumn(c).IsUnsigned()) [[unlikely]] {
-        dst.SetUnsigned();
-      }
-    }
-  }
-}
-
-Opt<bool> TryMatchSimpleCompareArena(const BaseRelationArena& arena, size_t row,
-                                     const SimpleComparePredicate& pred) {
-  const size_t stride = arena.stride;
-  if (pred.column >= stride || arena.slot_types.size() != stride) {
-    return std::nullopt;
-  }
-  const int64_t* row_cells = arena.cells.data() + (row * stride);
-  const VT lt = arena.slot_types[pred.column];
-  if (pred.column_payload) {
-    if (pred.right_column >= stride) {
-      return std::nullopt;
-    }
-    if (arena.IsNull(row, pred.column) ||
-        arena.IsNull(row, pred.right_column)) {
-      return false;
-    }
-    const VT rt = arena.slot_types[pred.right_column];
-    if ((lt == VT::kInt64 || lt == VT::kDate) &&
-        (rt == VT::kInt64 || rt == VT::kDate)) {
-      return ComparePositional(pred.op, row_cells[pred.column],
-                               row_cells[pred.right_column]);
-    }
-    if (lt == VT::kDouble && rt == VT::kDouble) {
-      return ComparePositional(
-          pred.op, std::bit_cast<double>(row_cells[pred.column]),
-          std::bit_cast<double>(row_cells[pred.right_column]));
-    }
-    if (lt == VT::kVarChar && rt == VT::kVarChar) {
-      const SV lhs = arena.Varchar(row, pred.column);
-      const SV rhs = arena.Varchar(row, pred.right_column);
-      if (LooksLikeTimestampText(lhs) && LooksLikeTimestampText(rhs)) {
-        return std::nullopt;
-      }
-      return ComparePositional(pred.op, lhs, rhs);
-    }
-    return std::nullopt;
-  }
-  if (arena.IsNull(row, pred.column) || pred.constant.IsNull()) {
-    return false;
-  }
-  if (pred.int_payload && !pred.constant.IsUnsigned() &&
-      (lt == VT::kInt64 || lt == VT::kDate)) {
-    return ComparePositional(pred.op, row_cells[pred.column],
-                             pred.int_constant);
-  }
-  if (pred.double_payload && lt == VT::kDouble) {
-    return ComparePositional(pred.op,
-                             std::bit_cast<double>(row_cells[pred.column]),
-                             pred.double_constant);
-  }
-  if (lt == VT::kVarChar && pred.constant.type == VT::kVarChar &&
-      !pred.constant.IsCaseInsensitive()) {
-    const SV l = arena.Varchar(row, pred.column);
-    const SV r = pred.constant.value.varchar_value;
-    if (pred.op == BO::kLike || pred.op == BO::kNotLike) {
-      const bool matched = FastLikeMatch(l, r);
-      return pred.op == BO::kLike ? matched : !matched;
-    }
-    if (pred.plain_string_payload) {
-      return ComparePositional(pred.op, l, r);
-    }
-  }
-  return std::nullopt;
-}
-
-}  // namespace
-
-bool TryFilterArenaCache(Txn& context, const BaseRelationArena& arena,
-                         const Schema& cached_schema,
-                         const CompiledScanFilter* filter,
-                         const Schema* filter_view, const Scope* outer,
-                         const CteMap& ctes,
-                         const ScanRuntimeFilter* runtime_filter,
-                         Relation* result, Status* error) {
-  if (arena.rows == 0 || arena.slot_types.size() != arena.stride) {
-    return false;
-  }
-  for (size_t c = 0; c < cached_schema.ColumnCount(); ++c) {
-    if (cached_schema.GetColumn(c).IsUnsigned()) {
-      return false;
-    }
-  }
-  if (filter != nullptr && filter->compile_decided_reject) {
-    return true;
-  }
-  const bool has_non_simple =
-      filter != nullptr &&
-      (filter->needs_unsigned_tagging || !filter->prefix_in.empty() ||
-       !filter->prebuilt_membership.empty() ||
-       !filter->prebuilt_scalar_compare.empty() || !filter->residual.empty() ||
-       !filter->disjunctive_branches.empty());
-  const WorkerScanFilterPrograms programs =
-      (filter != nullptr && has_non_simple && filter_view != nullptr)
-          ? CompileWorkerFilter(*filter, *filter_view)
-          : WorkerScanFilterPrograms{};
-  constexpr size_t kMinParallelFilterRows = 32768;
-  const size_t workers =
-      (!EnvOff("TINYLAMB_DISABLE_PARALLEL_RELATION_FILTER") &&
-       arena.rows >= kMinParallelFilterRows &&
-       (!has_non_simple || programs.complete))
-          ? ParallelWorkerCount(arena.rows / 8192)
-          : 1;
-
-  auto row_passes_precheck = [&](size_t r, size_t* key_rej,
-                                 size_t* key_null_rej,
-                                 bool* all_simple_decided) -> bool {
-    if (runtime_filter != nullptr && runtime_filter->enabled() &&
-        runtime_filter->column < arena.stride) {
-      const slot_t col = runtime_filter->column;
-      const bool is_null = arena.IsNull(r, col);
-      const int64_t val = is_null ? 0 : arena.cells[(r * arena.stride) + col];
-      if (runtime_filter->Reject(static_cast<int8_t>(arena.slot_types[col]),
-                                 is_null, val)) {
-        ++(*key_rej);
-        if (is_null) {
-          ++(*key_null_rej);
-        }
-        return false;
-      }
-    }
-    *all_simple_decided = true;
-    if (filter != nullptr) {
-      for (const SimpleComparePredicate& pred : filter->simple) {
-        const Opt<bool> verdict = TryMatchSimpleCompareArena(arena, r, pred);
-        if (!verdict.has_value()) {
-          *all_simple_decided = false;
-        } else if (!*verdict) {
-          return false;
-        }
-      }
-    }
-    return true;
-  };
-
-  if (workers > 1) {
-    Vec<Relation> shards(workers);
-    struct DeferredRow {
-      size_t preceding_rows;
-      Row row;
-    };
-    Vec<Vec<DeferredRow>> deferred(workers);
-    std::atomic<size_t> key_rejected{0}, key_null_rejected{0};
-    const size_t chunk_rows = (arena.rows + workers - 1) / workers;
-    const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
-    std::atomic<bool> timed_out{false};
-    const Status error_ex = RunParallelTasks(workers, [&](size_t w) {
-      Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
-      auto& local = shards[w];
-      size_t local_key_rej = 0, local_key_null_rej = 0, accepted_rows = 0;
-      const size_t begin = w * chunk_rows;
-      const size_t end = std::min(arena.rows, begin + chunk_rows);
-      Row row;
-      auto accept_row = [&]() {
-        ++accepted_rows;
-        local.AddRow(std::move(row));
-        row = Row();
-      };
-      auto defer_row = [&]() {
-        deferred[w].push_back({accepted_rows, std::move(row)});
-        row = Row();
-      };
-      for (size_t r = begin; r < end; ++r) {
-        if (((r - begin) & 4095U) == 0) {
-          if (timed_out.load(std::memory_order_relaxed)) {
-            return;
-          }
-          if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
-            timed_out.store(true, std::memory_order_relaxed);
-            return;
-          }
-        }
-        bool all_simple_decided = true;
-        if (!row_passes_precheck(r, &local_key_rej, &local_key_null_rej,
-                                 &all_simple_decided)) {
-          continue;
-        }
-        MaterializeSingleArenaRow(arena, cached_schema, r, &row);
-        if (!has_non_simple && all_simple_decided) {
-          accept_row();
-          continue;
-        }
-        if (filter != nullptr && filter_view != nullptr && programs.complete) {
-          const int verdict =
-              MatchScanFilterWorker(row, *filter_view, *filter, programs);
-          if (verdict == 1) {
-            accept_row();
-          } else if (verdict != 0) {
-            defer_row();
-          }
-        } else {
-          defer_row();
-        }
-      }
-      key_rejected.fetch_add(local_key_rej, std::memory_order_relaxed);
-      key_null_rejected.fetch_add(local_key_null_rej,
-                                  std::memory_order_relaxed);
-    });
-    const auto record_error = [&](Status status) {
-      if (error != nullptr && error->ok() && status != Status::kSuccess) {
-        *error = std::move(status);
-      }
-    };
-    if (timed_out.load(std::memory_order_relaxed)) {
-      record_error(Transaction::CheckThreadStatementTimeout());
-      return true;
-    }
-    if (error_ex != Status::kSuccess) {
-      record_error(error_ex);
-      return true;
-    }
-    for (size_t w = 0; w < workers; ++w) {
-      record_error(shards[w].FinishSpill());
-      if (deferred[w].empty() && !shards[w].HasSpill()) {
-        result->MergeInMemoryShard(std::move(shards[w]));
-      } else {
-        size_t accepted_rows = 0, deferred_index = 0;
-        const auto emit_deferred = [&] {
-          while (deferred_index < deferred[w].size() &&
-                 deferred[w][deferred_index].preceding_rows == accepted_rows) {
-            Row& row = deferred[w][deferred_index++].row;
-            Status deferred_error{Status::kSuccess};
-            if (filter == nullptr ||
-                MatchScanFilter(row, *filter_view, *filter, outer, context,
-                                ctes, &deferred_error)) {
-              result->AddRow(std::move(row));
-            }
-            record_error(std::move(deferred_error));
-          }
-        };
-        const auto emit_row = [&](auto&& row) {
-          emit_deferred();
-          result->AddRow(std::forward<decltype(row)>(row));
-          ++accepted_rows;
-        };
-        if (shards[w].HasSpill()) {
-          record_error(shards[w].ForEachRow(emit_row));
-        } else {
-          for (Row& row : shards[w].rows) {
-            emit_row(std::move(row));
-          }
-        }
-        emit_deferred();
-      }
-      deferred[w].clear();
-      record_error(shards[w].GetStatus());
-      shards[w].ResetContents();
-    }
-    if (RT* rt = context.execution_runtime()) {
-      rt->key_filter_rejected += key_rejected.load();
-      rt->key_filter_null_rejected += key_null_rejected.load();
-    }
-    return true;
-  }
-
-  size_t key_rej = 0, key_null_rej = 0;
-  for (size_t r = 0; r < arena.rows; ++r) {
-    if (error != nullptr && !error->ok()) {
-      break;
-    }
-    bool all_simple_decided = true;
-    if (!row_passes_precheck(r, &key_rej, &key_null_rej, &all_simple_decided)) {
-      continue;
-    }
-    Row row;
-    MaterializeSingleArenaRow(arena, cached_schema, r, &row);
-    if ((!has_non_simple && all_simple_decided) || filter == nullptr ||
-        MatchScanFilter(row, *filter_view, *filter, outer, context, ctes,
-                        error)) {
-      result->AddRow(std::move(row));
-    }
-  }
-  if (RT* rt = context.execution_runtime()) {
-    rt->key_filter_rejected += key_rej;
-    rt->key_filter_null_rejected += key_null_rej;
-  }
-  return true;
-}
-
-namespace {
-
-const BaseRelationArena* FindUnboxedArena(RT* runtime,
-                                          const Relation& cached_relation,
-                                          const Str& cache_key) {
-  if (runtime == nullptr || !cached_relation.rows.empty() ||
-      cached_relation.HasSpill() || cached_relation.HasSharedRowsOnly() ||
-      cached_relation.HasVirtualNullRowsOnly()) {
-    return nullptr;
-  }
-  const auto it = runtime->base_relation_arenas.find(cache_key);
-  return (it != runtime->base_relation_arenas.end() && it->second != nullptr &&
-          it->second->rows > 0 && it->second->published_rowsless &&
-          !it->second->rows_boxed)
-             ? it->second.get()
-             : nullptr;
-}
-
-Status EnsureCachedRelationRows(const BaseRelationArena* unboxed_arena,
-                                const Str& cache_key, Relation* cached_relation,
-                                RT* runtime) {
-  if (unboxed_arena != nullptr && unboxed_arena->rows >= 32768) {
-    return MaterializeCacheRowsParallel(cache_key, cached_relation, runtime);
-  }
-  MaterializeCacheRowsIfNeeded(cache_key, cached_relation, runtime);
-  return Status::kSuccess;
-}
-
 Status LoadFromCachedBase(Txn& context, const SelectSource& source,
                           const Scope* outer, const CteMap& ctes,
                           const Exprs* scan_predicates,
                           const ScanRuntimeFilter* int_runtime_filter,
-                          const Str& cache_key, const Str& load_qualifier,
-                          Relation* cached_entry, Relation* result) {
+                          const Str& load_qualifier, Relation* cached_entry,
+                          Relation* result) {
   RT* runtime = context.execution_runtime();
   Relation& cached_relation = *cached_entry;
   result->schema = cached_relation.schema;
   RETURN_IF_FAIL(cached_relation.FinishSpill());
   RETURN_IF_FAIL(cached_relation.GetStatus());
-  const BaseRelationArena* unboxed_arena =
-      FindUnboxedArena(runtime, cached_relation, cache_key);
   const bool rf_active =
       int_runtime_filter != nullptr && int_runtime_filter->enabled();
   if (scan_predicates == nullptr || scan_predicates->empty()) {
-    Status key_error{Status::kSuccess};
     if (cached_relation.HasSharedRowsOnly() && !rf_active) {
       result->SetSharedRows(cached_relation.shared_rows,
                             cached_relation.uniform_cell_types);
-    } else if (cached_relation.HasVirtualNullRowsOnly() && !rf_active) {
-      result->SetVirtualNullRows(cached_relation.virtual_null_rows);
-    } else if (unboxed_arena != nullptr && rf_active &&
-               TryFilterArenaCache(context, *unboxed_arena,
-                                   cached_relation.schema, nullptr, nullptr,
-                                   outer, ctes, int_runtime_filter, result,
-                                   &key_error)) {
-      RETURN_IF_FAIL(key_error);
     } else {
-      RETURN_IF_FAIL(EnsureCachedRelationRows(unboxed_arena, cache_key,
-                                              &cached_relation, runtime));
       RETURN_IF_FAIL(cached_relation.ForEachRow([&](const Row& row) {
         if (!RejectByRuntimeFilter(int_runtime_filter, row, runtime, true,
                                    true)) {
@@ -1472,57 +1113,42 @@ Status LoadFromCachedBase(Txn& context, const SelectSource& source,
   const auto filter_begin = std::chrono::steady_clock::now();
   const Exprs folded_scan_preds =
       FoldRowIndependentSubqueries(context, *scan_predicates, outer, ctes);
-  if (unboxed_arena != nullptr && unboxed_arena->rows_boxed) {
-    unboxed_arena = nullptr;
-  }
   const Exprs& effective_preds =
       folded_scan_preds.empty() ? *scan_predicates : folded_scan_preds;
   const Schema filter_view =
       QualifyIfNonEmpty(cached_relation.schema, load_qualifier);
-  const FilterCompileEnv compile_env{
-      .context = &context,
-      .outer = outer,
-      .ctes = &ctes,
-      .input_rows = unboxed_arena != nullptr ? unboxed_arena->rows
-                                             : cached_relation.TotalRows()};
+  const FilterCompileEnv compile_env{.context = &context,
+                                     .outer = outer,
+                                     .ctes = &ctes,
+                                     .input_rows = cached_relation.TotalRows()};
   const CompiledScanFilter scan_filter =
       CompileScanFilter(effective_preds, filter_view, &compile_env);
   Status eval_error{Status::kSuccess};
   const bool needs_snapshot = rg::any_of(*scan_predicates, [&](const Expr& p) {
     return ContainsReentrantQueryIn(p, source.table);
   });
-  if (!needs_snapshot && unboxed_arena != nullptr &&
-      TryFilterArenaCache(context, *unboxed_arena, cached_relation.schema,
-                          &scan_filter, &filter_view, outer, ctes,
-                          int_runtime_filter, result, &eval_error)) {
-    RETURN_IF_FAIL(eval_error);
+  auto emit_filtered = [&](const Relation& source_rel) -> Status {
+    Status iteration = source_rel.ForEachRow([&](const Row& row) {
+      if (!eval_error.ok() ||
+          RejectByRuntimeFilter(int_runtime_filter, row, runtime, true, true)) {
+        return;
+      }
+      if (MatchScanFilter(row, filter_view, scan_filter, outer, context, ctes,
+                          &eval_error)) {
+        result->AddRow(row);
+      }
+    });
+    return iteration != Status::kSuccess ? iteration : source_rel.GetStatus();
+  };
+  if (needs_snapshot) {
+    ASSIGN_OR_RETURN(Relation, snapshot, MaterializeRelation(cached_relation));
+    RETURN_IF_FAIL(snapshot.FinishSpill());
+    RETURN_IF_FAIL(snapshot.GetStatus());
+    RETURN_IF_FAIL(emit_filtered(snapshot));
   } else {
-    RETURN_IF_FAIL(EnsureCachedRelationRows(unboxed_arena, cache_key,
-                                            &cached_relation, runtime));
-    auto emit_filtered = [&](const Relation& source_rel) -> Status {
-      Status iteration = source_rel.ForEachRow([&](const Row& row) {
-        if (!eval_error.ok() || RejectByRuntimeFilter(int_runtime_filter, row,
-                                                      runtime, true, true)) {
-          return;
-        }
-        if (MatchScanFilter(row, filter_view, scan_filter, outer, context, ctes,
-                            &eval_error)) {
-          result->AddRow(row);
-        }
-      });
-      return iteration != Status::kSuccess ? iteration : source_rel.GetStatus();
-    };
-    if (needs_snapshot) {
-      ASSIGN_OR_RETURN(Relation, snapshot,
-                       MaterializeRelation(cached_relation));
-      RETURN_IF_FAIL(snapshot.FinishSpill());
-      RETURN_IF_FAIL(snapshot.GetStatus());
-      RETURN_IF_FAIL(emit_filtered(snapshot));
-    } else {
-      RETURN_IF_FAIL(emit_filtered(cached_relation));
-    }
-    RETURN_IF_FAIL(eval_error);
+    RETURN_IF_FAIL(emit_filtered(cached_relation));
   }
+  RETURN_IF_FAIL(eval_error);
   runtime->filter_ms += ElapsedMs(filter_begin);
   ++runtime->base_scan_cache_hits;
   return Status::kSuccess;
@@ -1656,17 +1282,10 @@ Status LoadBaseTableSource(Txn& context, const SelectSource& source,
       }
     }
     if (cached_entry && cached_entry->rows.empty() &&
-        !cached_entry->HasSpill() && !cached_entry->HasSharedRowsOnly() &&
-        !cached_entry->HasVirtualNullRowsOnly()) {
-      const auto arena_it = rt->base_relation_arenas.find(cache_key);
-      const bool has_arena = arena_it != rt->base_relation_arenas.end() &&
-                             arena_it->second != nullptr &&
-                             arena_it->second->rows > 0;
-      if (!has_arena) {
-        ++rt->base_scan_cache_hits;
-        cached_entry.reset();
-        reusable = false;
-      }
+        !cached_entry->HasSpill() && !cached_entry->HasSharedRowsOnly()) {
+      ++rt->base_scan_cache_hits;
+      cached_entry.reset();
+      reusable = false;
     } else if (!cached_entry && large_lstable) {
       rt->base_relations.emplace(cache_key, std::make_shared<Relation>(rt));
       reusable = false;
@@ -1678,7 +1297,7 @@ Status LoadBaseTableSource(Txn& context, const SelectSource& source,
       !reusable && scan_predicates != nullptr && !scan_predicates->empty();
   if (cached_entry) {
     return LoadFromCachedBase(context, source, outer, ctes, scan_predicates,
-                              int_runtime_filter, cache_key, load_qualifier,
+                              int_runtime_filter, load_qualifier,
                               cached_entry.get(), out);
   }
   ASSIGN_OR_RETURN(std::shared_ptr<Table>, table,

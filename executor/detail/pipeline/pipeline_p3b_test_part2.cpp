@@ -7651,10 +7651,6 @@ TEST(PipelineP3bTest, NextBatchReusesScratchAndSupportsDeferredExplain) {
   EXPECT_TRUE(pointer_reused);
   EXPECT_NE(exec.ExplainPipeline().find("Stage 0 (ScanFilterLimit)"),
             std::string::npos);
-
-  PipelineExecutor::SetTrackCompactedFlushesForTest(false);
-  const uint64_t before = PipelineExecutor::CompactedFlushCountForTest();
-  EXPECT_EQ(PipelineExecutor::CompactedFlushCountForTest(), before);
 }
 
 TEST(PipelineP3bTest, CheckCancelledHonorsThreadDeadlineWithNonNullTxn) {

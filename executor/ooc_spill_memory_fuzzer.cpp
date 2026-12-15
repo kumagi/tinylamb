@@ -464,17 +464,19 @@ void FuzzSpillableStore(Cursor& c, SpillStore& spill_store) {
       }
       uint64_t count = 0;
       uint64_t sum = 0;
-      Row row;
+      DataChunk chunk;
       while (true) {
-        StatusOr<bool> has = store.NextRow(&row);
+        StatusOr<bool> has = store.NextChunk(&chunk);
         if (!has.HasValue()) {
-          Fail("SpillableStore", "NextRow failed");
+          Fail("SpillableStore", "NextChunk failed");
         }
         if (!has.Value()) {
           break;
         }
-        sum += FingerprintRow(row);
-        ++count;
+        for (size_t i = 0; i < chunk.Size(); ++i) {
+          sum += FingerprintRow(chunk.RowAt(i));
+          ++count;
+        }
       }
       if (count != row_count || sum != expected_sum) {
         Fail("SpillableStore", "scan row count or multiset mismatch");

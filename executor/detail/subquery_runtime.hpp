@@ -82,27 +82,6 @@ struct TransparentStringEqual {
 };
 
 struct SharedBaseRelationCache {
-  struct DensePkEntry {
-    uint32_t nb{std::numeric_limits<uint32_t>::max()}, rin{0}, subgid{0};
-  };
-  struct CachedPkDict {
-    std::shared_ptr<const void> store_owner;
-    bool has_dense{false};
-    int64_t min_k{0}, max_k{0};
-    uint64_t span{0};
-    uint32_t subgid_count{0};
-    std::vector<DensePkEntry> remapped_dense;
-    std::vector<uint32_t> subgid;
-    std::vector<std::pair<uint32_t, uint32_t>> subgid_rep_loc;
-  };
-  struct CachedSplitRightDict {
-    uint32_t subgid_count{0};
-    std::vector<uint32_t> subgid, rep_idx;
-  };
-  using SplitRightDictPtr = std::shared_ptr<const CachedSplitRightDict>;
-  using DensePkPtr = std::shared_ptr<const std::vector<DensePkEntry>>;
-  using PkDictPtr = std::shared_ptr<const CachedPkDict>;
-
   SharedBaseRelationCache();
   ~SharedBaseRelationCache();
   SharedBaseRelationCache(const SharedBaseRelationCache&) = delete;
@@ -110,19 +89,9 @@ struct SharedBaseRelationCache {
   SharedBaseRelationCache(SharedBaseRelationCache&&) = delete;
   SharedBaseRelationCache& operator=(SharedBaseRelationCache&&) = delete;
 
-  bool AcquireSplitRightDictSlot(const std::string& key,
-                                 SplitRightDictPtr* out_hit);
-  void PublishSplitRightDict(const std::string& key, SplitRightDictPtr dict);
-  void AbandonSplitRightDict(const std::string& key);
   bool AcquireBaseSlot(const std::string& key, RelationPtr* out_hit);
   void PublishBase(const std::string& key, RelationPtr rel);
   void AbandonBase(const std::string& key);
-  bool AcquirePkDenseSlot(const std::string& key, DensePkPtr* out_hit);
-  void PublishPkDense(const std::string& key, DensePkPtr dense);
-  void AbandonPkDense(const std::string& key);
-  bool AcquirePkDictSlot(const std::string& key, PkDictPtr* out_hit);
-  void PublishPkDict(const std::string& key, PkDictPtr dict);
-  void AbandonPkDict(const std::string& key);
 
  private:
   struct Impl;
@@ -174,32 +143,6 @@ struct CorrelatedIndex {
   const Schema* cached_outer_schema{nullptr};
   std::array<slot_t, 2> cached_outer_slots{};
   bool cached_outer_slots_valid{false};
-
-  // Lean proof: lean/TinylambOpt/ResearchProofs/QuantifiedRangeSummary.lean
-  struct QuantifiedRangeSummaryEntry {
-    bool has_non_null{false}, has_null{false};
-    int64_t min_val{0}, max_val{0};
-  };
-  bool has_quantified_int_summaries{false};
-  ValueType quantified_value_type{ValueType::kInt64};
-  FlatIntKeyMap<QuantifiedRangeSummaryEntry> quantified_int_summaries;
-
-  // Lean proof: lean/TinylambOpt/ResearchProofs/DemandScalar.lean
-  struct DemandScalarHit {
-    Value value;
-    bool many{false};
-  };
-  bool has_demand_int_scalars{false};
-  FlatIntKeyMap<DemandScalarHit> demand_int_scalars;
-
-  // Lean proof: lean/TinylambOpt/ResearchProofs/IntervalCountSweep.lean
-  struct IntervalCheckpoint {
-    int64_t coord{0}, count{0};
-  };
-  bool has_interval_count_sweep{false};
-  ValueType interval_point_type{ValueType::kInt64};
-  ColumnName interval_outer_col;
-  std::vector<IntervalCheckpoint> interval_checkpoints;
 };
 
 inline std::string TableKeyFilterKey(const SelectSource& source) {
@@ -228,56 +171,8 @@ struct TableKeyFilter {
   }
 };
 
-struct BaseRelationArena {
-  size_t stride{0};
-  std::vector<ValueType> slot_types;
-  std::vector<int64_t> cells;
-  std::vector<std::vector<uint64_t>> null_bits;
-  struct VarcharRun {
-    std::vector<uint8_t> bytes;
-    std::vector<size_t> ends;
-
-    void AppendEnd(size_t prefix_bytes, size_t relative_end) {
-      ends.push_back(prefix_bytes + relative_end);
-    }
-  };
-  std::vector<VarcharRun> varchars;
-  size_t rows{0};
-  bool published_rowsless{false}, rows_boxed{false};
-
- private:
-  std::vector<size_t> varchar_ordinal_cache;
-  [[nodiscard]] size_t VarcharOrdinalSlow(size_t column) const;
-
- public:
-  void PrepareVarcharOrdinals();
-  [[nodiscard]] bool IsNull(size_t row, size_t column) const {
-    return ((null_bits[column][row >> 6] >> (row & 63)) & 1U) != 0U;
-  }
-  [[nodiscard]] size_t VarcharOrdinal(size_t column) const {
-    return (varchar_ordinal_cache.size() == slot_types.size() &&
-            column < varchar_ordinal_cache.size())
-               ? varchar_ordinal_cache[column]
-               : VarcharOrdinalSlow(column);
-  }
-  [[nodiscard]] std::string_view Varchar(size_t row, size_t column) const {
-    const VarcharRun& run = varchars[VarcharOrdinal(column)];
-    const size_t begin = row == 0 ? 0 : run.ends[row - 1];
-    return run.ends[row] == begin
-               ? std::string_view{}
-               : std::string_view{
-                     reinterpret_cast<const char*>(run.bytes.data()) + begin,
-                     run.ends[row] - begin};
-  }
-  void AppendRun(const int64_t* run_cells, const uint8_t* run_nulls,
-                 size_t run_rows);
-  void AppendTyped(const BaseRelationArena& run);
-};
-
 struct ExecutionRuntime {
   std::unordered_map<std::string, RelationPtr> base_relations;
-  std::unordered_map<std::string, std::shared_ptr<BaseRelationArena>>
-      base_relation_arenas;
   std::unordered_set<std::string> reusable_base_relations;
   std::unordered_map<std::string, std::vector<slot_t>> reusable_projections;
   std::unordered_map<std::string, TableKeyFilter> table_key_filters;
@@ -346,7 +241,7 @@ struct ExecutionRuntime {
   double scan_ms{0}, filter_ms{0}, join_ms{0}, project_ms{0}, sort_ms{0};
   double execute_ms{0}, boundary_ms{0}, build_input_ms{0}, window_ms{0};
   double window_layout_ms{0}, deferred_materialize_ms{0};
-  size_t window_input_rows{0}, rank_bounds{0}, topn_finish_uses{0};
+  size_t window_input_rows{0}, topn_finish_uses{0};
   size_t topn_finish_capacity{0}, topn_finish_input_rows{0};
   size_t base_scan_cache_hits{0}, aggregate_input_rows{0};
   size_t aggregate_groups{0}, aggregate_updates{0};
@@ -384,13 +279,6 @@ struct ExecutionRuntime {
 };
 
 double ElapsedMs(std::chrono::steady_clock::time_point begin);
-void MaterializeArenaRange(const BaseRelationArena& arena, const Schema& schema,
-                           size_t begin, size_t end, std::vector<Row>* rows);
-void MaterializeCacheRowsIfNeeded(const std::string& cache_key,
-                                  Relation* cached, ExecutionRuntime* runtime);
-[[nodiscard]] Status MaterializeCacheRowsParallel(const std::string& cache_key,
-                                                  Relation* cached,
-                                                  ExecutionRuntime* runtime);
 std::string UncorrelatedCacheKey(const SelectStatement& statement,
                                  const CteMap& ctes, bool exists_only);
 StatusOr<std::string> CorrelatedApplyCacheKey(const SelectStatement& statement,
@@ -475,20 +363,12 @@ std::shared_ptr<SelectStatement> ResolveGroupingAliases(
 Value ProjectSubqueryRow(const Row& row, bool as_struct,
                          const Schema* schema = nullptr);
 
-struct QuantifiedProbeSpec {
-  BinaryOperation op{BinaryOperation::kLessThan};
-  QuantifierMode mode{QuantifierMode::kAny};
-  Value test_value;
-};
-
 std::optional<Relation> ExecuteCorrelatedSingleSource(
     TransactionContext& context, const SelectStatement& statement,
     const Scope& outer, const CteMap& ctes, bool exists_only = false,
     std::optional<bool>* exists_answer = nullptr,
     std::optional<Value>* scalar_answer = nullptr,
-    Status* scalar_error = nullptr,
-    const QuantifiedProbeSpec* quantified_probe = nullptr,
-    std::optional<Value>* quantified_answer = nullptr);
+    Status* scalar_error = nullptr);
 const Relation* ExecuteCachedUncorrelated(TransactionContext& context,
                                           const SelectStatement& statement,
                                           const CteMap& inherited_ctes,

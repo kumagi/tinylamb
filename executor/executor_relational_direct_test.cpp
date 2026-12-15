@@ -1818,39 +1818,17 @@ TEST(ExecutorRelationalDirectTest,
     ASSERT_SUCCESS(wctx.PreCommit());
   }
 
-  // ValidityBitmap & SelectionVector full method coverage.
+  // ValidityBitmap & SelectionVector coverage.
   {
     ValidityBitmap vb1(70, false);
     vb1.SetBit(1);
     vb1.SetBit(2);
     vb1.SetBit(65);
-    ValidityBitmap vb2(70, false);
-    vb2.SetBit(2);
-    vb2.SetBit(3);
-    vb2.SetBit(65);
-    ValidityBitmap vb_and = vb1.BitwiseAnd(vb2);
-    ValidityBitmap vb_or = vb1.BitwiseOr(vb2);
-    ValidityBitmap vb_not = ~vb1;
-    vb_and &= vb1;
-    vb_or |= vb2;
-    EXPECT_TRUE(vb_not.Get(0));
-    std::vector<ValidityBitmap::RowRange> ranges;
-    vb_or.ToContiguousRanges(&ranges, 10);
-    EXPECT_FALSE(ranges.empty());
-    std::vector<uint32_t> src(70);
-    std::vector<uint32_t> dst(70);
-    for (uint32_t i = 0; i < 70; ++i) {
-      src[i] = i + 100;
-    }
-    EXPECT_EQ(vb_or.RankScatter(src.data(), dst.data()), vb_or.CountValid());
+    EXPECT_FALSE(vb1.AllValid());
+    EXPECT_FALSE(vb1.NoneValid());
     SelectionVector sv;
-    vb_or.ToSelectionVector(&sv);
-    SelectionVector out_sv;
-    sv.Filter(vb_and, &out_sv);
-    SelectionVector pred_sv;
-    sv.Filter([](uint32_t idx) { return (idx % 2) == 0; }, &pred_sv);
-    EXPECT_FALSE(out_sv.Empty());
-    EXPECT_FALSE(pred_sv.Empty());
+    vb1.ToSelectionVector(&sv);
+    EXPECT_EQ(sv.Size(), 3U);
   }
 }
 

@@ -1018,18 +1018,6 @@ TEST_F(RelationalRegressionTest,
   auto old = rs_->BeginReadOnlyContext();
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, fact,
                         old.GetTable("CachedFact"));
-  const auto morsels = fact->BuildScanMorsels(old.txn_);
-  std::shared_ptr<const Table::IntegerKeyCounts> counts;
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(3);
-  do {
-    counts = fact->TryReadIntegerKeyCounts(old.txn_, morsels, 0, 1, 2);
-    if (counts) {
-      break;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  } while (std::chrono::steady_clock::now() < deadline);
-  ASSERT_NE(counts, nullptr);
   const std::vector<Row> initial{
       Row({Value(0), Value(ones + twos), Value((3 * ones) + (5 * twos))})};
   EXPECT_EQ(read(old), initial);
@@ -1057,21 +1045,7 @@ TEST_F(RelationalRegressionTest,
     EXPECT_EQ(tinylamb::Status::kSuccess, fresh.Abort());
   }
   EXPECT_EQ(tinylamb::Status::kSuccess, old.Abort());
-  // Warm the exact histogram after the fact update, then add a positive
-  // duplicate dimension key. A cache hit counts it once per dimension row.
   {
-    auto warm = rs_->BeginReadOnlyContext();
-    std::shared_ptr<const Table::IntegerKeyCounts> warmed;
-    const auto until =
-        std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    do {
-      warmed = fact->TryReadIntegerKeyCounts(warm.txn_, morsels, 0, 1, 2);
-      if (warmed) {
-        break;
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    } while (std::chrono::steady_clock::now() < until);
-    ASSERT_NE(warmed, nullptr);
     RelationalRun(*rs_, "INSERT INTO CachedDim VALUES (2,0,4)");
     auto fresh = rs_->BeginReadOnlyContext();
     EXPECT_EQ(
@@ -1079,7 +1053,6 @@ TEST_F(RelationalRegressionTest,
         std::vector<Row>({Row({Value(0), Value(ones + (2 * twos) - 1),
                                Value((7 * (ones + 1)) + (9 * (twos - 1)))})}));
     EXPECT_EQ(tinylamb::Status::kSuccess, fresh.Abort());
-    EXPECT_EQ(tinylamb::Status::kSuccess, warm.Abort());
     RelationalRun(*rs_, "DELETE FROM CachedDim WHERE v=4");
   }
   // Columnar input must retain the canonical signed and duplicate-key folds.

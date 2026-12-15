@@ -150,23 +150,12 @@ struct CacheBucket {
 struct alignas(64) CacheShard {
   std::mutex mu;
   CacheBucket<RelationPtr> base;
-  CacheBucket<SBRC::DensePkPtr> pk_dense;
-  CacheBucket<SBRC::PkDictPtr> pk_dict;
-  CacheBucket<SBRC::SplitRightDictPtr> split_right;
 };
 
 size_t MaxBaseCacheBytes() noexcept {
   const auto& b = QueryMemoryBudget::Global();
   constexpr size_t kCap = size_t{256} << 20;
   return b.Unlimited() ? kCap : std::min<size_t>(kCap, b.Limit() / 8);
-}
-
-size_t MaxAuxCacheBytesPerShard() noexcept {
-  const auto& b = QueryMemoryBudget::Global();
-  constexpr size_t kCap = size_t{8} << 20;
-  return b.Unlimited() ? kCap
-                       : std::clamp<size_t>(b.Limit() / (8 * kCacheShards),
-                                            size_t{256} << 10, kCap);
 }
 
 StrSet& ActiveThreadKeys() {
@@ -193,22 +182,6 @@ bool TryCacheBounded(CI* idx, MapT& map, const Str& key, ValT val) {
   idx->cached_results_bytes += est;
   map.insert_or_assign(key, std::move(val));
   return true;
-}
-
-template <typename Pred>
-void AppendArenaNullBits(Vec<Vec<uint64_t>>& null_bits, size_t stride,
-                         size_t first_row, size_t run_rows, Pred&& is_null) {
-  const size_t words = ((first_row + run_rows - 1) >> 6) + 1;
-  for (size_t c = 0; c < stride; ++c) {
-    auto& bits = null_bits[c];
-    bits.resize(words, 0);
-    for (size_t r = 0; r < run_rows; ++r) {
-      if (is_null(c, r)) {
-        const size_t row = first_row + r;
-        bits[row >> 6] |= uint64_t{1} << (row & 63);
-      }
-    }
-  }
 }
 
 }  // namespace
@@ -359,12 +332,6 @@ struct SharedBaseRelationCache::Impl {
     }
   }
   template <auto Member, typename Ptr>
-  void FinishAux(const void* owner, const Str& key, Ptr entry, size_t payload) {
-    const size_t cap = MaxAuxCacheBytesPerShard();
-    const size_t est = entry == nullptr ? 0 : key.size() + 64 + payload;
-    Finish<Member>(owner, key, std::move(entry), est, cap, cap, true);
-  }
-  template <auto Member, typename Ptr>
   void Abandon(const void* owner, const Str& key, bool track = false) {
     Finish<Member>(owner, key, Ptr{}, 0, 0, 0, false, track);
   }
@@ -372,17 +339,6 @@ struct SharedBaseRelationCache::Impl {
 
 SBRC::SharedBaseRelationCache() : impl_(std::make_unique<Impl>()) {}
 SBRC::~SharedBaseRelationCache() = default;
-bool SBRC::AcquireSplitRightDictSlot(const Str& key,
-                                     SplitRightDictPtr* out_hit) {
-  return impl_->Acquire<&CacheShard::split_right>(this, key, out_hit);
-}
-void SBRC::PublishSplitRightDict(const Str& key, SplitRightDictPtr dict) {
-  const size_t n = dict ? (dict->subgid.size() + dict->rep_idx.size()) * 4 : 0;
-  impl_->FinishAux<&CacheShard::split_right>(this, key, std::move(dict), n);
-}
-void SBRC::AbandonSplitRightDict(const Str& key) {
-  impl_->Abandon<&CacheShard::split_right, SplitRightDictPtr>(this, key);
-}
 bool SBRC::AcquireBaseSlot(const Str& key, RelationPtr* out_hit) {
   return impl_->Acquire<&CacheShard::base>(this, key, out_hit, true);
 }
@@ -395,29 +351,6 @@ void SBRC::PublishBase(const Str& key, RelationPtr rel) {
 }
 void SBRC::AbandonBase(const Str& key) {
   impl_->Abandon<&CacheShard::base, RelationPtr>(this, key, true);
-}
-bool SBRC::AcquirePkDenseSlot(const Str& key, DensePkPtr* out_hit) {
-  return impl_->Acquire<&CacheShard::pk_dense>(this, key, out_hit);
-}
-void SBRC::PublishPkDense(const Str& key, DensePkPtr dense) {
-  const size_t n = dense ? dense->size() * sizeof(DensePkEntry) : 0;
-  impl_->FinishAux<&CacheShard::pk_dense>(this, key, std::move(dense), n);
-}
-void SBRC::AbandonPkDense(const Str& key) {
-  impl_->Abandon<&CacheShard::pk_dense, DensePkPtr>(this, key);
-}
-bool SBRC::AcquirePkDictSlot(const Str& key, PkDictPtr* out_hit) {
-  return impl_->Acquire<&CacheShard::pk_dict>(this, key, out_hit);
-}
-void SBRC::PublishPkDict(const Str& key, PkDictPtr dict) {
-  const size_t n =
-      dict ? (dict->remapped_dense.size() * sizeof(DensePkEntry)) +
-                 ((dict->subgid.size() + (dict->subgid_rep_loc.size() * 2)) * 4)
-           : 0;
-  impl_->FinishAux<&CacheShard::pk_dict>(this, key, std::move(dict), n);
-}
-void SBRC::AbandonPkDict(const Str& key) {
-  impl_->Abandon<&CacheShard::pk_dict, PkDictPtr>(this, key);
 }
 
 size_t CI::MaxCachedResultsBytes() noexcept {
@@ -433,53 +366,6 @@ bool CI::TryCacheResult(const Str& key, RelationPtr rel) {
 }
 bool CI::TryCacheExistsResult(const Str& key, bool matched) {
   return TryCacheBounded(this, cached_exists_results, key, matched);
-}
-
-void BaseRelationArena::PrepareVarcharOrdinals() {
-  if (varchar_ordinal_cache.size() == slot_types.size()) {
-    return;
-  }
-  varchar_ordinal_cache.assign(slot_types.size(), 0);
-  size_t ord = 0;
-  for (size_t i = 0; i < slot_types.size(); ++i) {
-    varchar_ordinal_cache[i] = ord;
-    ord += slot_types[i] == VT::kVarChar ? 1U : 0U;
-  }
-}
-size_t BaseRelationArena::VarcharOrdinalSlow(size_t column) const {
-  return static_cast<size_t>(std::count(
-      slot_types.begin(),
-      slot_types.begin() + static_cast<std::ptrdiff_t>(column), VT::kVarChar));
-}
-void BaseRelationArena::AppendRun(const int64_t* run_cells,
-                                  const uint8_t* run_nulls, size_t run_rows) {
-  if (run_rows == 0) {
-    return;
-  }
-  cells.insert(cells.end(), run_cells, run_cells + (run_rows * stride));
-  AppendArenaNullBits(
-      null_bits, stride, rows, run_rows,
-      [&](size_t c, size_t r) { return run_nulls[(r * stride) + c] != 0; });
-  rows += run_rows;
-}
-void BaseRelationArena::AppendTyped(const BaseRelationArena& run) {
-  if (run.rows == 0) {
-    return;
-  }
-  cells.insert(cells.end(), run.cells.begin(), run.cells.end());
-  AppendArenaNullBits(null_bits, stride, rows, run.rows,
-                      [&](size_t c, size_t r) { return run.IsNull(r, c); });
-  for (size_t v = 0; v < varchars.size(); ++v) {
-    VarcharRun& dst = varchars[v];
-    const VarcharRun& src = run.varchars[v];
-    const size_t base = dst.bytes.size();
-    dst.bytes.insert(dst.bytes.end(), src.bytes.begin(), src.bytes.end());
-    ReserveGeometric(dst.ends, src.ends.size());
-    for (const size_t end : src.ends) {
-      dst.AppendEnd(base, end);
-    }
-  }
-  rows += run.rows;
 }
 
 namespace {
@@ -541,9 +427,6 @@ bool IsSignedInt64Val(const Value& v) {
 }
 bool IsSignedIntOrDate(const Column& c) {
   return IsIntOrDate(c.Type()) && !c.IsUnsigned();
-}
-bool MatchesSignedPoint(const Value& v, VT t) {
-  return v.type == t && (t == VT::kDate || !v.IsUnsigned());
 }
 bool IsIntOrDateValueForCol(const Column& c, const Value& v) {
   return c.Type() == v.type &&
@@ -1942,8 +1825,8 @@ Opt<ScanRuntimeFilter> CorrelationDomainFilter(const Schema& source_schema,
   const Relation& outer = *runtime.correlated_outer_relation;
   const auto ooff = LocalColumnOffset(outer.schema, outer_column);
   if (!IsIntOrDate(type) || !ooff || *ooff >= outer.schema.ColumnCount() ||
-      outer.HasSpill() || outer.HasVirtualNullRowsOnly() ||
-      outer.TotalRows() == 0 || outer.TotalRows() > 2000000) {
+      outer.HasSpill() || outer.TotalRows() == 0 ||
+      outer.TotalRows() > 2000000) {
     return nullopt;
   }
   RuntimeFilterBuilder builder;
@@ -2068,193 +1951,19 @@ std::pair<const void*, uint64_t> MaybeStashBuildDomainFilter(
   return {nullptr, 0};
 }
 
-// Lean proof: lean/TinylambOpt/ResearchProofs/IntervalCountSweep.lean (sound)
-std::unique_ptr<CI> TryBuildIntervalCountSweep(Txn& ctx, const Stmt& stmt,
-                                               const Scope& outer,
-                                               const CteMap& ctes,
-                                               const RelationPtr& source_cte,
-                                               const Schema& peek_schema) {
-  if (stmt.Sources().size() != 1 || peek_schema.ColumnCount() == 0 ||
-      !stmt.WhereClause() || !IsSimpleScan(stmt) || !stmt.OrderBy().empty() ||
-      stmt.SelectList().size() != 1) {
-    return nullptr;
-  }
-  const Src& from = stmt.Sources()[0];
-  const Expr& sel = stmt.SelectList()[0].expression;
-  if (from.query || from.unnest || from.sample || from.join_condition ||
-      from.table.empty() || !sel || sel->Type() != TT::kAggregateExp) {
-    return nullptr;
-  }
-  const auto& agg = sel->AsAggregateExpression();
-  if (agg.GetType() != AT::kCount || agg.Distinct() || agg.HasWhereFilter() ||
-      agg.NeedsGroupContext() || agg.HasInnerGroupBy() ||
-      agg.Having() != AggregateHavingModifier::kNone) {
-    return nullptr;
-  }
-  if (const Expr& ch = agg.Child(); ch != nullptr) {
-    const auto* cn = AsCol(ch);
-    const bool ok = (cn != nullptr && cn->name == "*") ||
-                    (ch->Type() == TT::kConstantValue &&
-                     !ch->AsConstantValue().GetValue().IsNull());
-    if (!ok) {
-      return nullptr;
-    }
-  }
-  struct Bound {
-    Col local_col, outer_col;
-    bool strict{false};
-  };
-  Opt<Bound> lo_b, hi_b;
-  Exprs local_preds;
-  for (const Expr& pred : SplitConjuncts(stmt.WhereClause())) {
-    if (pred == nullptr) {
-      return nullptr;
-    }
-    const auto* bin = AsBin(pred);
-    const BO op = bin != nullptr ? bin->Op() : BO::kEquals;
-    const auto* lhs = bin != nullptr ? AsCol(bin->Left()) : nullptr;
-    const auto* rhs = bin != nullptr ? AsCol(bin->Right()) : nullptr;
-    if (lhs != nullptr && rhs != nullptr &&
-        OneOf(op, BO::kLessThan, BO::kLessThanEquals, BO::kGreaterThan,
-              BO::kGreaterThanEquals)) {
-      const bool ll = LocalColumnOffset(peek_schema, *lhs).has_value();
-      const bool rl = LocalColumnOffset(peek_schema, *rhs).has_value();
-      if (ll != rl) {
-        const bool is_lo = OneOf(op, BO::kLessThan, BO::kLessThanEquals) == ll;
-        auto& dst = is_lo ? lo_b : hi_b;
-        if (dst.has_value()) {
-          return nullptr;
-        }
-        dst = Bound{.local_col = ll ? *lhs : *rhs,
-                    .outer_col = ll ? *rhs : *lhs,
-                    .strict = OneOf(op, BO::kLessThan, BO::kGreaterThan)};
-        continue;
-      }
-    }
-    if (ContainsQuery(pred) || ContainsAggregate(pred) ||
-        HasOuterRef(pred, peek_schema)) {
-      return nullptr;
-    }
-    local_preds.push_back(pred);
-  }
-  if (!lo_b || !hi_b || !(lo_b->outer_col == hi_b->outer_col)) {
-    return nullptr;
-  }
-  const auto lp = LocalColumnOffset(peek_schema, lo_b->local_col);
-  const auto hp = LocalColumnOffset(peek_schema, hi_b->local_col);
-  if (!lp || !hp) {
-    return nullptr;
-  }
-  const Column& lm = peek_schema.GetColumn(*lp);
-  const Column& hm = peek_schema.GetColumn(*hp);
-  if (lm.Type() != hm.Type() || !IsSignedIntOrDate(lm) || hm.IsUnsigned()) {
-    return nullptr;
-  }
-  const VT ptype = lm.Type();
-  Vec<slot_t> proj =
-      source_cte ? Vec<slot_t>{} : RequiredColumns(stmt, peek_schema, true);
-  auto loaded =
-      LoadSource(ctx, from, &outer, ctes, proj.empty() ? nullptr : &proj);
-  if (!loaded.HasValue()) {
-    return nullptr;
-  }
-  Relation source = loaded.MoveValue();
-  const auto ls = LocalColumnOffset(source.schema, lo_b->local_col);
-  const auto hs = LocalColumnOffset(source.schema, hi_b->local_col);
-  if (!ls || !hs) {
-    return nullptr;
-  }
-  struct Event {
-    int64_t coord{0}, delta{0};
-  };
-  QueryMemoryCharge sweep_charge;
-  if (source.TotalRows() >
-          std::numeric_limits<size_t>::max() / (2 * sizeof(Event)) ||
-      !sweep_charge.TryAdd(source.TotalRows() * 2 * sizeof(Event))) {
-    return nullptr;
-  }
-  Vec<Event> events;
-  events.reserve(source.TotalRows() * 2);
-  const CompiledScanFilter filter =
-      CompileScanFilter(local_preds, source.schema);
-  Status ferr = Status::kSuccess;
-  constexpr int64_t kMaxI64 = std::numeric_limits<int64_t>::max();
-  const Status ist = source.ForEachRow([&](const Row& row) {
-    if (ferr != Status::kSuccess ||
-        !MatchScanFilter(row, source.schema, filter, nullptr, ctx, ctes,
-                         &ferr)) {
-      return;
-    }
-    const Value& lv = row[static_cast<slot_t>(*ls)];
-    const Value& hv = row[static_cast<slot_t>(*hs)];
-    if (lv.IsNull() || hv.IsNull()) {
-      return;
-    }
-    if (!MatchesSignedPoint(lv, ptype) || !MatchesSignedPoint(hv, ptype)) {
-      ferr = StatusError(StatusCode::kInvalidArgument,
-                         "Interval sweep column type mismatch");
-      return;
-    }
-    const int64_t lo = lv.value.int_value, hi = hv.value.int_value;
-    if (lo_b->strict && lo == kMaxI64) {
-      return;
-    }
-    const int64_t eff_lo = lo_b->strict ? lo + 1 : lo;
-    if (hi_b->strict ? (eff_lo >= hi) : (eff_lo > hi)) {
-      return;
-    }
-    events.push_back({eff_lo, 1});
-    if (hi_b->strict || hi < kMaxI64) {
-      events.push_back({hi_b->strict ? hi : hi + 1, -1});
-    }
-  });
-  source.ResetContents();
-  if (ist != Status::kSuccess || ferr != Status::kSuccess) {
-    return nullptr;
-  }
-  rg::sort(events, {}, &Event::coord);
-  auto out = std::make_unique<CI>();
-  out->source_cte = source_cte;
-  out->has_interval_count_sweep = true;
-  out->interval_point_type = ptype;
-  out->interval_outer_col = lo_b->outer_col;
-  out->interval_checkpoints.reserve(events.size());
-  int64_t running = 0;
-  for (size_t i = 0; i < events.size();) {
-    const int64_t c = events[i].coord;
-    while (i < events.size() && events[i].coord == c) {
-      running += events[i++].delta;
-    }
-    if (out->interval_checkpoints.empty()
-            ? (running != 0)
-            : (out->interval_checkpoints.back().count != running)) {
-      out->interval_checkpoints.push_back({c, running});
-    }
-  }
-  return out;
-}
-
 CI* LookupCachedCorrelationIndex(RT& rt, const Stmt& stmt,
-                                 const RelationPtr& source_cte,
-                                 const QuantifiedProbeSpec* qprobe,
-                                 const Opt<Value>* qans, const Opt<Value>* sans,
-                                 const Status* serr) {
+                                 const RelationPtr& source_cte) {
   const auto it = rt.correlated_indexes.find(&stmt);
   if (it == rt.correlated_indexes.end()) {
     return nullptr;
   }
   if (CacheEntryIsCurrent(stmt, rt)) {
     CI* c = it->second.get();
-    const bool kind_ok =
-        (!c->has_quantified_int_summaries ||
-         (qprobe != nullptr && qans != nullptr)) &&
-        (!c->has_demand_int_scalars || (sans != nullptr && serr != nullptr)) &&
-        (!c->has_interval_count_sweep || sans != nullptr);
     const bool dom_ok =
         c->outer_filter_serial == 0 ||
         (c->outer_filter_relation == rt.correlated_outer_relation &&
          c->outer_filter_serial == rt.correlated_outer_serial);
-    if (kind_ok && c->source_cte == source_cte && dom_ok) {
+    if (c->source_cte == source_cte && dom_ok) {
       return c;
     }
   }
@@ -2433,9 +2142,7 @@ bool TryBuildParallelPreaggGroups(
   if (workers <= 1 || !progs.complete) {
     return false;
   }
-  if ((source.HasVirtualNullRowsOnly() &&
-       !source.EnsureRowsMaterialized().ok()) ||
-      source.HasSpill() || source.InMemoryRows().size() < nrows) {
+  if (source.HasSpill() || source.InMemoryRows().size() < nrows) {
     *group_err = Status::kMemoryLimitExceeded;
     return true;
   }
@@ -3127,17 +2834,6 @@ bool HasOnlyCorrOuterRefs(const CI& idx) {
   });
 }
 
-Opt<size_t> SimpleSingleIntProjSlot(const Stmt& stmt, const Schema& schema,
-                                    bool simple_single_int, bool agg_only) {
-  if (!simple_single_int || agg_only || !stmt.OrderBy().empty() ||
-      stmt.SelectList().size() != 1) {
-    return nullopt;
-  }
-  const auto* cn = AsCol(stmt.SelectList()[0].expression);
-  return (cn != nullptr && cn->name != "*") ? LocalColumnOffset(schema, *cn)
-                                            : nullopt;
-}
-
 bool BuildGenericCorrelatedIndex(Txn& ctx, const CteMap& ctes, Relation& source,
                                  const Exprs& preds, Status* scalar_err,
                                  CI* created) {
@@ -3191,32 +2887,22 @@ struct OuterKeys {
   std::array<const Value*, 2> ptrs{};
   bool cached{false};
 
-  bool Load(const Scope& outer, CI& idx, size_t nkeys, bool interval = false) {
-    const auto col_at = [&](size_t i) -> const Col& {
-      return interval ? idx.interval_outer_col : idx.outer_columns[i];
-    };
+  bool Load(const Scope& outer, CI& idx, size_t nkeys) {
     if (outer.outer == nullptr && outer.row != nullptr &&
         outer.schema != nullptr) {
       if (idx.cached_outer_schema != outer.schema) {
         idx.cached_outer_schema = outer.schema;
         idx.cached_outer_slots_valid = true;
         for (size_t i = 0; i < nkeys; ++i) {
-          const auto off = LocalColumnOffset(*outer.schema, col_at(i));
+          const auto off =
+              LocalColumnOffset(*outer.schema, idx.outer_columns[i]);
           if (!off || *off >= outer.schema->ColumnCount()) {
             idx.cached_outer_slots_valid = false;
             break;
           }
           const Column& oc = outer.schema->GetColumn(*off);
-          const bool ok =
-              interval
-                  ? (oc.Type() == idx.interval_point_type &&
-                     (idx.interval_point_type == VT::kDate || !oc.IsUnsigned()))
-                  : (oc.Type() ==
-                         idx.schema.GetColumn(idx.local_columns[i]).Type() &&
-                     oc.IsUnsigned() ==
-                         idx.schema.GetColumn(idx.local_columns[i])
-                             .IsUnsigned());
-          if (!ok) {
+          const Column& lc = idx.schema.GetColumn(idx.local_columns[i]);
+          if (oc.Type() != lc.Type() || oc.IsUnsigned() != lc.IsUnsigned()) {
             idx.cached_outer_slots_valid = false;
             break;
           }
@@ -3230,7 +2916,7 @@ struct OuterKeys {
         ptrs[i] = &(*outer.row)[idx.cached_outer_slots[i]];
         continue;
       }
-      owned[i] = TryLookup(col_at(i), outer);
+      owned[i] = TryLookup(idx.outer_columns[i], outer);
       if (!owned[i].HasValue()) {
         return false;
       }
@@ -3259,94 +2945,6 @@ void TrackParamKey(SetT& set, const KeyT& key) {
   if (set.size() < CI::kMaxTrackedParamKeys) {
     set.insert(key);
   }
-}
-
-// Lean proof: lean/TinylambOpt/ResearchProofs/IntervalCountSweep.lean (sound)
-Opt<Relation> ProbeIntervalSweep(RT& rt, CI& idx, const Scope& outer,
-                                 Opt<Value>* scalar_ans) {
-  if (scalar_ans == nullptr) {
-    return nullopt;
-  }
-  OuterKeys ok;
-  if (!ok.Load(outer, idx, 1, true)) {
-    return nullopt;
-  }
-  const Value& probe = *ok.ptrs[0];
-  if (probe.IsNull()) {
-    *scalar_ans = Value(int64_t{0});
-    return Relation{};
-  }
-  if (!MatchesSignedPoint(probe, idx.interval_point_type)) {
-    return nullopt;
-  }
-  const auto& cps = idx.interval_checkpoints;
-  const auto it = rg::upper_bound(cps, probe.value.int_value, {},
-                                  &CI::IntervalCheckpoint::coord);
-  ++rt.correlated_result_cache_hits;
-  *scalar_ans = Value(it == cps.begin() ? 0 : std::prev(it)->count);
-  return Relation{};
-}
-
-Opt<Relation> ProbeQuantifiedOrDemand(RT& rt, CI& idx, const Scope& outer,
-                                      const QuantifiedProbeSpec* qprobe,
-                                      Opt<Value>* qans, Opt<Value>* sans,
-                                      Status* serr) {
-  OuterKeys ok;
-  if (!ok.Load(outer, idx, 1)) {
-    return nullopt;
-  }
-  const Value& v0 = *ok.ptrs[0];
-  const bool cached = ok.cached;
-  if (v0.IsNull()) {
-    idx.null_parameter_seen = true;
-    if (idx.has_quantified_int_summaries) {
-      *qans = Value(qprobe->mode == QuantifierMode::kAll);
-    } else {
-      *sans = Value();
-    }
-    return Relation{};
-  }
-  if (!cached &&
-      !IsIntOrDateValueForCol(idx.schema.GetColumn(idx.local_columns[0]), v0)) {
-    return nullopt;
-  }
-  if (idx.has_quantified_int_summaries) {
-    // Lean proof: lean/TinylambOpt/ResearchProofs/QuantifiedRangeSummary.lean
-    const auto* e = idx.quantified_int_summaries.Find(v0.value.int_value);
-    ++rt.correlated_result_cache_hits;
-    if (e == nullptr) {
-      *qans = Value(qprobe->mode == QuantifierMode::kAll);
-      return Relation{};
-    }
-    const Value& tv = qprobe->test_value;
-    if (!e->has_non_null || tv.IsNull()) {
-      *qans = Value();
-      return Relation{};
-    }
-    const BO op = qprobe->op;
-    const bool is_lt = OneOf(op, BO::kLessThan, BO::kLessThanEquals);
-    if (!MatchesSignedPoint(tv, idx.quantified_value_type) ||
-        (!is_lt && !OneOf(op, BO::kGreaterThan, BO::kGreaterThanEquals))) {
-      return nullopt;
-    }
-    const bool is_any = qprobe->mode == QuantifierMode::kAny;
-    const int64_t bound = (is_any == is_lt) ? e->max_val : e->min_val;
-    const bool decided = EvalIntCmp(op, tv.value.int_value, bound) == is_any;
-    *qans = decided ? Value(is_any) : (e->has_null ? Value() : Value(!is_any));
-    return Relation{};
-  }
-  // Lean proof: lean/TinylambOpt/ResearchProofs/DemandScalar.lean (sound)
-  const auto* hit = idx.demand_int_scalars.Find(v0.value.int_value);
-  ++rt.correlated_result_cache_hits;
-  if (hit == nullptr) {
-    *sans = Value();
-  } else if (hit->many) {
-    *serr = StatusError(StatusCode::kInvalidArgument,
-                        "Scalar subquery produced more than one row");
-  } else {
-    *sans = hit->value;
-  }
-  return Relation{};
 }
 
 enum class PreaggProbeStatus { kHandled, kFallback, kNextPath };
@@ -3466,26 +3064,14 @@ Opt<Relation> ProbeExistsResidualFastPath(Txn& ctx, const CteMap& ctes, CI& idx,
                      exists_ans, matched);
 }
 
-Opt<Relation> ProbeCorrelatedIndex(
-    Txn& ctx, const Stmt& stmt, const Scope& outer, const CteMap& ctes, CI& idx,
-    bool exists_only, Opt<bool>* exists_ans, Opt<Value>* scalar_ans,
-    Status* scalar_err, const QuantifiedProbeSpec* qprobe, Opt<Value>* qans) {
+Opt<Relation> ProbeCorrelatedIndex(Txn& ctx, const Stmt& stmt,
+                                   const Scope& outer, const CteMap& ctes,
+                                   CI& idx, bool exists_only,
+                                   Opt<bool>* exists_ans,
+                                   Opt<Value>* scalar_ans) {
   RT& rt = *ctx.execution_runtime();
   ++rt.correlated_index_probes;
-  if (idx.has_interval_count_sweep) {
-    return ProbeIntervalSweep(rt, idx, outer, scalar_ans);
-  }
   if (idx.local_columns.size() != idx.outer_columns.size()) {
-    return nullopt;
-  }
-  if ((idx.has_quantified_int_summaries && qprobe != nullptr &&
-       qans != nullptr) ||
-      (idx.has_demand_int_scalars && scalar_ans != nullptr &&
-       scalar_err != nullptr)) {
-    return ProbeQuantifiedOrDemand(rt, idx, outer, qprobe, qans, scalar_ans,
-                                   scalar_err);
-  }
-  if (idx.has_quantified_int_summaries || idx.has_demand_int_scalars) {
     return nullopt;
   }
   if ((idx.has_preagg_int_scalars || idx.has_preagg_str_scalars) &&
@@ -3553,7 +3139,7 @@ Opt<Relation> ProbeCorrelatedIndex(
         cit != idx.cached_results.end()) {
       ++rt.correlated_result_cache_hits;
       const Relation* cr = cit->second.get();
-      if (cr != nullptr && !cr->HasSpill() && !cr->HasVirtualNullRowsOnly()) {
+      if (cr != nullptr && !cr->HasSpill()) {
         const auto crows = cr->InMemoryRows();
         if (exists_only && exists_ans != nullptr) {
           *exists_ans = !crows.empty();
@@ -3627,8 +3213,7 @@ Opt<Relation> ProbeCorrelatedIndex(
 Opt<Relation> ExecuteCorrelatedSingleSource(
     Txn& context, const Stmt& statement, const Scope& outer, const CteMap& ctes,
     bool exists_only, Opt<bool>* exists_answer, Opt<Value>* scalar_answer,
-    Status* scalar_error, const QuantifiedProbeSpec* quantified_probe,
-    Opt<Value>* quantified_answer) {
+    Status* scalar_error) {
   RT* rt_ptr = context.execution_runtime();
   if (rt_ptr == nullptr) {
     return nullopt;
@@ -3648,13 +3233,10 @@ Opt<Relation> ExecuteCorrelatedSingleSource(
       source_cte = it->second;
     }
   }
-  CI* index = LookupCachedCorrelationIndex(rt, statement, source_cte,
-                                           quantified_probe, quantified_answer,
-                                           scalar_answer, scalar_error);
+  CI* index = LookupCachedCorrelationIndex(rt, statement, source_cte);
   const auto probe = [&](CI& idx) {
-    return ProbeCorrelatedIndex(
-        context, statement, outer, ctes, idx, exists_only, exists_answer,
-        scalar_answer, scalar_error, quantified_probe, quantified_answer);
+    return ProbeCorrelatedIndex(context, statement, outer, ctes, idx,
+                                exists_only, exists_answer, scalar_answer);
   };
   if (index != nullptr) {
     return probe(*index);
@@ -3710,14 +3292,6 @@ Opt<Relation> ExecuteCorrelatedSingleSource(
                             ? ExtractCorrEqs(key_preds, peek)
                             : Vec<CorrelatedEquality>{};
   if (single_src && peek.ColumnCount() > 0 && peek_eqs.empty()) {
-    if (scalar_answer != nullptr && !exists_only &&
-        quantified_probe == nullptr &&
-        !EnvOff("TINYLAMB_DISABLE_INTERVAL_COUNT_SWEEP")) {
-      if (auto sweep = TryBuildIntervalCountSweep(context, statement, outer,
-                                                  ctes, source_cte, peek)) {
-        return probe(*install(std::move(sweep)));
-      }
-    }
     rt.unindexable_queries.insert(&statement);
     return nullopt;
   }
@@ -3914,14 +3488,8 @@ Opt<Relation> ExecuteCorrelatedSingleSource(
   const bool simple_single_int = !gen_res && int_key &&
                                  IsSimpleScan(statement) &&
                                  HasOnlyCorrOuterRefs(*created);
-  const auto proj_slot = SimpleSingleIntProjSlot(statement, source.schema,
-                                                 simple_single_int, agg_only);
   const slot_t kcol = created->local_columns[0];
   Status err = Status::kSuccess;
-  const auto scan_local = [&](auto&& fn) {
-    return ForEachFilteredCorrRow(context, ctes, source, created.get(),
-                                  local_preds, &err, fn);
-  };
   if (agg_only && !gen_res) {
     if (!BuildPreaggregatedCorrelatedIndex(
             context, statement, ctes, source, local_preds, single_str_key,
@@ -3936,74 +3504,18 @@ Opt<Relation> ExecuteCorrelatedSingleSource(
       return nullopt;
     }
   } else if (exists_only && simple_single_int) {
-    if (!scan_local([&](const Row& r, BatchedMemoryCharge& b, Status* st) {
-          if (created->exists_keys.insert(IntegerJoinKey(r, kcol)).second &&
-              !b.TryAdd(32)) {
-            *st = Status::kMemoryLimitExceeded;
-          }
-        })) {
+    if (!ForEachFilteredCorrRow(
+            context, ctes, source, created.get(), local_preds, &err,
+            [&](const Row& r, BatchedMemoryCharge& b, Status* st) {
+              if (created->exists_keys.insert(IntegerJoinKey(r, kcol)).second &&
+                  !b.TryAdd(32)) {
+                *st = Status::kMemoryLimitExceeded;
+              }
+            })) {
       PropagateCancel(err, scalar_error);
       return nullopt;
     }
     created->exists_key_set = true;
-  } else if (quantified_probe != nullptr && quantified_answer != nullptr &&
-             !exists_only && proj_slot &&
-             !EnvOff("TINYLAMB_DISABLE_QUANTIFIED_RANGE_SUMMARY")) {
-    // Lean proof: lean/TinylambOpt/ResearchProofs/QuantifiedRangeSummary.lean
-    const Column& pc = source.schema.GetColumn(*proj_slot);
-    if (pc.Type() != VT::kDate && !IsSignedInt64(pc)) {
-      return nullopt;
-    }
-    const VT ptype = pc.Type();
-    bool type_ok = true;
-    if (!scan_local([&](const Row& r, BatchedMemoryCharge&, Status* st) {
-          if (!type_ok) {
-            return;
-          }
-          auto* e = created->quantified_int_summaries.TryEmplaceCharged(
-              IntegerJoinKey(r, kcol), created->build_charge);
-          if (e == nullptr) {
-            *st = Status::kMemoryLimitExceeded;
-            return;
-          }
-          const Value& pv = r[*proj_slot];
-          if (pv.IsNull()) {
-            e->has_null = true;
-          } else if (!MatchesSignedPoint(pv, ptype)) {
-            type_ok = false;
-          } else {
-            const int64_t v = pv.value.int_value;
-            e->min_val = e->has_non_null ? std::min(v, e->min_val) : v;
-            e->max_val = e->has_non_null ? std::max(v, e->max_val) : v;
-            e->has_non_null = true;
-          }
-        }) ||
-        !type_ok) {
-      return nullopt;
-    }
-    created->quantified_value_type = ptype;
-    created->has_quantified_int_summaries = true;
-  } else if (scalar_answer != nullptr && scalar_error != nullptr &&
-             !exists_only && quantified_probe == nullptr && proj_slot &&
-             !EnvOff("TINYLAMB_DISABLE_DEMAND_SCALAR")) {
-    // Lean proof: lean/TinylambOpt/ResearchProofs/DemandScalar.lean (sound)
-    if (!scan_local([&](const Row& r, BatchedMemoryCharge& b, Status* st) {
-          bool ins = false;
-          auto* hit = created->demand_int_scalars.TryEmplace(
-              IntegerJoinKey(r, kcol), &ins);
-          if (!ins) {
-            hit->many = true;
-            return;
-          }
-          hit->value = r[*proj_slot];
-          hit->many = false;
-          if (!b.TryAdd(64 + EstimateValueBytes(hit->value))) {
-            *st = Status::kMemoryLimitExceeded;
-          }
-        })) {
-      return nullopt;
-    }
-    created->has_demand_int_scalars = true;
   } else if (!BuildGenericCorrelatedIndex(context, ctes, source,
                                           gen_res ? build_preds : local_preds,
                                           scalar_error, created.get())) {
@@ -4094,20 +3606,6 @@ void CollectCorrelatedRefsExpr(
   for (const Expr& ch : ExpressionChildren(e)) {
     CollectCorrelatedRefsExpr(ch, inc_unqual, local_quals, out, collect_stmt);
   }
-}
-
-BaseRelationArena* ReadyArenaForBoxing(const Str& cache_key, Relation* cached,
-                                       RT* runtime) {
-  if (cached == nullptr || runtime == nullptr) {
-    return nullptr;
-  }
-  const auto it = runtime->base_relation_arenas.find(cache_key);
-  if (it == runtime->base_relation_arenas.end() || !it->second ||
-      it->second->rows_boxed || it->second->rows == 0 ||
-      !it->second->published_rowsless) {
-    return nullptr;
-  }
-  return it->second.get();
 }
 
 }  // namespace
@@ -4435,94 +3933,6 @@ const Relation* ExecuteCachedUncorrelated(Txn& context, const Stmt& statement,
       rt.uncorrelated_results.emplace(&statement, std::move(res)).first;
   rt.uncorrelated_results_by_fingerprint.emplace(skey, it->second);
   return it->second.get();
-}
-
-void MaterializeArenaRange(const BaseRelationArena& arena, const Schema& schema,
-                           size_t begin, size_t end, Vec<Row>* rows) {
-  const size_t stride = arena.stride;
-  const bool has_types = arena.slot_types.size() == stride;
-  for (size_t idx = begin; idx < end; ++idx) {
-    const int64_t* cells = arena.cells.data() + (idx * stride);
-    Row& row = (*rows)[idx];
-    row.values_.resize(stride);
-    for (size_t c = 0; c < stride; ++c) {
-      if (arena.IsNull(idx, c)) {
-        row.values_[c] = Value();
-        continue;
-      }
-      const VT t = has_types ? arena.slot_types[c] : schema.GetColumn(c).Type();
-      Value v;
-      if (t == VT::kVarChar) {
-        v = Value(Str(arena.Varchar(idx, c)));
-        if (c < schema.ColumnCount() && schema.GetColumn(c).IsInterval()) {
-          v.SetInterval();
-        }
-      } else if (t == VT::kDouble) {
-        v.type = VT::kDouble;
-        v.value.double_value = std::bit_cast<double>(cells[c]);
-      } else {
-        v.type = t;
-        v.value.int_value = cells[c];
-        if (t == VT::kInt64 && c < schema.ColumnCount() &&
-            schema.GetColumn(c).IsUnsigned()) {
-          v.SetUnsigned();
-        }
-      }
-      row.values_[c] = std::move(v);
-    }
-  }
-}
-
-void MaterializeCacheRowsIfNeeded(const Str& cache_key, Relation* cached,
-                                  RT* runtime) {
-  BaseRelationArena* a = ReadyArenaForBoxing(cache_key, cached, runtime);
-  if (a == nullptr) {
-    return;
-  }
-  a->PrepareVarcharOrdinals();
-  cached->rows.resize(a->rows);
-  MaterializeArenaRange(*a, cached->schema, 0, a->rows, &cached->rows);
-  a->rows_boxed = true;
-}
-
-Status MaterializeCacheRowsParallel(const Str& cache_key, Relation* cached,
-                                    RT* runtime) {
-  if (cached == nullptr || !cached->rows.empty()) {
-    return Status::kSuccess;
-  }
-  BaseRelationArena* a = ReadyArenaForBoxing(cache_key, cached, runtime);
-  if (a == nullptr) {
-    return Status::kSuccess;
-  }
-  a->PrepareVarcharOrdinals();
-  const size_t workers =
-      ParallelWorkerCount(std::numeric_limits<size_t>::max());
-  cached->rows.resize(a->rows);
-  const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
-  std::atomic<bool> timed_out{false};
-  const Status st = RunParallelTasks(workers, [&](size_t w) {
-    Transaction::ScopedThreadStatementDeadline guard(deadline_ns);
-    const size_t end = a->rows * (w + 1) / workers;
-    for (size_t pos = a->rows * w / workers; pos < end; pos += 4096) {
-      if (timed_out.load(std::memory_order_relaxed)) {
-        return;
-      }
-      if (!Transaction::CheckThreadStatementTimeout().ok()) {
-        timed_out.store(true, std::memory_order_relaxed);
-        return;
-      }
-      MaterializeArenaRange(*a, cached->schema, pos, std::min(end, pos + 4096),
-                            &cached->rows);
-    }
-  });
-  if (timed_out.load(std::memory_order_relaxed) || !st.ok()) {
-    cached->rows.clear();
-    return timed_out.load(std::memory_order_relaxed)
-               ? Transaction::CheckThreadStatementTimeout()
-               : st;
-  }
-  a->rows_boxed = true;
-  return Status::kSuccess;
 }
 
 void CollectStatementTableRefs(const Stmt& statement, const StrSet& shadowed,

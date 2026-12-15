@@ -3,8 +3,6 @@
 #include "selection.hpp"
 
 #include <algorithm>
-#include <array>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -159,12 +157,6 @@ bool TryPackBranchlessJitInputs(const DataChunk& input,
   return true;
 }
 
-double ElapsedNs(std::chrono::steady_clock::time_point t0) {
-  return std::chrono::duration<double, std::nano>(
-             std::chrono::steady_clock::now() - t0)
-      .count();
-}
-
 }  // namespace
 
 Selection::Selection(Expression exp, Schema schema, Executor src,
@@ -249,45 +241,20 @@ Selection::Selection(Expression exp, Schema schema, Executor src,
   // a function / LIKE conjunct is enough), compile the conjuncts that CAN be
   // lowered so NextBatch evaluates them batch-wise and pays the per-row AST
   // walk only for the conjuncts that need it and the rows that survive.
-  const bool enable_polar =
-      PolarRouterEnabled() && conjuncts_.size() >= 2 &&
-      conjuncts_.size() <= PolarAdaptiveRouter::kMaxPredicates;
-  if (BytecodeEnabled() && conjuncts_.size() >= 2 &&
-      (!bytecode_ || enable_polar)) {
+  if (BytecodeEnabled() && conjuncts_.size() >= 2 && !bytecode_) {
     conjunct_plans_.reserve(conjuncts_.size());
     bool any_compiled = false;
-    for (size_t c = 0; c < conjuncts_.size(); ++c) {
+    for (const Expression& conjunct : conjuncts_) {
       ConjunctPlan plan;
-      if (conjuncts_[c]) {
+      if (conjunct) {
         plan.program = BytecodeCompiler::Compile(
-            conjuncts_[c], schema_, BytecodeCompiler::Context::kFilter);
+            conjunct, schema_, BytecodeCompiler::Context::kFilter);
         any_compiled |= plan.program.has_value();
-        (plan.program ? polar_compiled_indices_ : polar_uncompiled_indices_)
-            .push_back(c);
       }
       conjunct_plans_.push_back(std::move(plan));
     }
     if (!any_compiled) {
       conjunct_plans_.clear();
-      polar_compiled_indices_.clear();
-    }
-  }
-  if (enable_polar) {
-    if (polar_compiled_indices_.size() >= 2 &&
-        polar_compiled_indices_.size() <= PolarAdaptiveRouter::kMaxPredicates) {
-      polar_compiled_router_.emplace(polar_compiled_indices_.size());
-    }
-    if (!bytecode_ && conjunct_plans_.empty()) {
-      polar_uncompiled_indices_.clear();
-      for (size_t c = 0; c < conjuncts_.size(); ++c) {
-        polar_uncompiled_indices_.push_back(c);
-      }
-    }
-    if (polar_uncompiled_indices_.size() >= 2 &&
-        polar_uncompiled_indices_.size() <=
-            PolarAdaptiveRouter::kMaxPredicates) {
-      polar_per_row_router_.emplace(polar_uncompiled_indices_.size());
-      polar_ordered_exprs_.reserve(polar_uncompiled_indices_.size());
     }
   }
 }
@@ -545,16 +512,6 @@ void Selection::AppendSelectedImpl(const DataChunk& input,
     if (!bytecode_) {
       return;
     }
-    if (polar_compiled_router_.has_value()) {
-      const size_t n_arms = polar_compiled_router_->NumArms();
-      const uint64_t router_batches = polar_compiled_router_->TotalBatches();
-      const size_t batch_idx = rows_seen_ / kDefaultVectorSize;
-      if (router_batches < n_arms ||
-          ((batch_idx & 7U) == 0 && batch_idx != 0 &&
-           router_batches < n_arms + (batch_idx >> 3))) {
-        return;
-      }
-    }
     if (StatusOr<ColumnVector> batch = bytecode_->TryEvaluateBatch(input);
         batch.HasValue()) {
       predicates.emplace(batch.MoveValue());
@@ -572,10 +529,8 @@ void Selection::AppendSelectedImpl(const DataChunk& input,
   } else {
     try_fused_bytecode();
   }
-  auto eval_per_row = [&](const std::vector<Expression>& exprs, bool polar,
-                          size_t arm, size_t in_rows, bool filter_existing) {
-    const auto t0 = polar ? std::chrono::steady_clock::now()
-                          : std::chrono::steady_clock::time_point{};
+  auto eval_per_row = [&](const std::vector<Expression>& exprs,
+                          bool filter_existing) {
     auto* target = filter_existing ? &scratch_indices_ : &selection_vector_;
     target->clear();
     const size_t n = filter_existing ? selection_vector_.size() : input.Size();
@@ -594,21 +549,10 @@ void Selection::AppendSelectedImpl(const DataChunk& input,
         target->push_back(idx);
       }
     }
-    if (polar) {
-      polar_per_row_router_->RecordFeedback(arm, in_rows, ElapsedNs(t0));
-      RecordPolarRouterActivation();
-    }
     if (filter_existing) {
       selection_vector_.swap(scratch_indices_);
     }
     return true;
-  };
-  auto build_polar_row_exprs = [&](size_t arm) {
-    polar_ordered_exprs_.clear();
-    for (size_t local_idx : polar_per_row_router_->ArmOrder(arm)) {
-      polar_ordered_exprs_.push_back(
-          conjuncts_[polar_uncompiled_indices_[local_idx]]);
-    }
   };
   auto filter_bool_col = [&](const ColumnVector& col,
                              std::vector<uint32_t>* out,
@@ -638,77 +582,27 @@ void Selection::AppendSelectedImpl(const DataChunk& input,
     for (uint32_t i = 0; i < input.Size(); ++i) {
       selection_vector_.push_back(i);
     }
-    std::vector<size_t> per_row;
+    std::vector<Expression> per_row;
     per_row.reserve(conjunct_plans_.size());
-    bool compiled_fallback_added = false;
-    auto eval_compiled_conjunct = [&](size_t c) {
+    for (size_t c = 0; c < conjunct_plans_.size() && !selection_vector_.empty();
+         ++c) {
       const std::optional<BytecodeProgram>& program =
           conjunct_plans_[c].program;
       if (!program) {
-        per_row.push_back(c);
-        return;
+        per_row.push_back(conjuncts_[c]);
+        continue;
       }
       StatusOr<ColumnVector> batch = program->TryEvaluateBatch(input);
       if (!batch.HasValue()) {
-        per_row.push_back(c);
-        compiled_fallback_added = true;
-        return;
+        per_row.push_back(conjuncts_[c]);
+        continue;
       }
       filter_bool_col(batch.Value(), &scratch_indices_, &selection_vector_);
       selection_vector_.swap(scratch_indices_);
-    };
-    if (polar_compiled_router_.has_value()) {
-      const size_t arm = polar_compiled_router_->SelectArm();
-      const auto& arm_order = polar_compiled_router_->ArmOrder(arm);
-      std::array<size_t, PolarAdaptiveRouter::kMaxPredicates> order_buf{};
-      const size_t order_len =
-          std::min(arm_order.size(), PolarAdaptiveRouter::kMaxPredicates);
-      std::copy_n(arm_order.begin(), order_len, order_buf.begin());
-      const uint64_t rb = polar_compiled_router_->TotalBatches();
-      const bool obs_all = (rb & 7U) == 0;
-      const bool obs_lead = !obs_all && rb < order_len;
-      const auto t0 = std::chrono::steady_clock::now();
-      for (size_t oi = 0; oi < order_len && !selection_vector_.empty(); ++oi) {
-        const size_t lidx = order_buf[oi];
-        const bool rec = obs_all || (obs_lead && oi == 0);
-        const size_t in_n = selection_vector_.size();
-        const auto pt0 = rec ? std::chrono::steady_clock::now()
-                             : std::chrono::steady_clock::time_point{};
-        eval_compiled_conjunct(polar_compiled_indices_[lidx]);
-        if (rec) {
-          polar_compiled_router_->RecordPredicateObservation(
-              lidx, in_n, selection_vector_.size(), ElapsedNs(pt0));
-        }
-      }
-      polar_compiled_router_->RecordFeedback(arm, input.Size(), ElapsedNs(t0));
-      RecordPolarRouterActivation();
-      for (size_t c : polar_uncompiled_indices_) {
-        per_row.push_back(c);
-      }
-    } else {
-      for (size_t c = 0;
-           c < conjunct_plans_.size() && !selection_vector_.empty(); ++c) {
-        eval_compiled_conjunct(c);
-      }
     }
-    if (!per_row.empty() && !selection_vector_.empty()) {
-      const bool use_polar = polar_per_row_router_.has_value() &&
-                             !compiled_fallback_added &&
-                             per_row.size() == polar_uncompiled_indices_.size();
-      size_t row_arm = 0;
-      if (use_polar) {
-        row_arm = polar_per_row_router_->SelectArm();
-        build_polar_row_exprs(row_arm);
-      } else {
-        polar_ordered_exprs_.clear();
-        for (size_t c : per_row) {
-          polar_ordered_exprs_.push_back(conjuncts_[c]);
-        }
-      }
-      if (!eval_per_row(polar_ordered_exprs_, use_polar, row_arm,
-                        selection_vector_.size(), true)) {
-        return;
-      }
+    if (!per_row.empty() && !selection_vector_.empty() &&
+        !eval_per_row(per_row, true)) {
+      return;
     }
     if (!selection_vector_.empty()) {
       gather_matching(selection_vector_.data(), selection_vector_.size());
@@ -717,14 +611,7 @@ void Selection::AppendSelectedImpl(const DataChunk& input,
   }
   if (predicates) {
     filter_bool_col(*predicates, &selection_vector_, nullptr);
-  } else if (polar_per_row_router_.has_value()) {
-    const size_t row_arm = polar_per_row_router_->SelectArm();
-    build_polar_row_exprs(row_arm);
-    if (!eval_per_row(polar_ordered_exprs_, true, row_arm, input.Size(),
-                      false)) {
-      return;
-    }
-  } else if (!eval_per_row(conjuncts_, false, 0, 0, false)) {
+  } else if (!eval_per_row(conjuncts_, false)) {
     return;
   }
   if (!selection_vector_.empty()) {

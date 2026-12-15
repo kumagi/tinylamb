@@ -397,10 +397,6 @@ size_t FullScan::NextBatch(DataChunk* destination, size_t max_rows) {
   bool first_batch = false;
   {
     std::scoped_lock lock(state_mutex_);
-    if (typed_folded_) {
-      destination->Reset();
-      return 0;
-    }
     first_batch = !started_;
     started_ = true;
   }
@@ -615,71 +611,6 @@ size_t FullScan::NextTypedBatch(DataChunk* destination, size_t max_rows) {
   return count;
 }
 
-StatusOr<bool> FullScan::TryFoldTypedBatches(
-    const std::function<Status(size_t, const TypedCellBatch&)>& consume) try {
-  {
-    std::scoped_lock lock(state_mutex_);
-    if (started_ || vector_range_filter_.has_value() ||
-        !varchar_runtime_filters_.empty() ||
-        !composite_runtime_filters_.empty()) {
-      return false;
-    }
-    for (size_t i = 0; i < output_schema_.ColumnCount(); ++i) {
-      const ValueType type = output_schema_.GetColumn(i).Type();
-      if (type != ValueType::kInt64 && type != ValueType::kDate &&
-          type != ValueType::kDouble) {
-        return false;
-      }
-    }
-    if (output_schema_.ColumnCount() == 0) {
-      return false;
-    }
-    started_ = true;
-    typed_folded_ = true;
-  }
-  TypedCellBatch batch;
-  while (emitted_ < max_rows_) {
-    if (const Status ts = CheckTimeouts(*txn_); ts != Status::kSuccess) {
-      FailWith(ts);
-      return ts;
-    }
-    const size_t limit = std::min(kDefaultVectorSize, max_rows_ - emitted_);
-    const size_t count = iter_.DecodeNextTypedBatch(&batch, limit);
-    iter_.DropPageLatch();
-    if (iter_.GetStatus() != Status::kSuccess) {
-      FailWith(iter_.GetStatus());
-      return iter_.GetStatus();
-    }
-    if (count == 0) {
-      if (iter_.IsValid()) {
-        const auto error = StatusError(StatusCode::kRuntimeError,
-                                       "typed scan stopped before exhaustion");
-        FailWith(error);
-        return error;
-      }
-      break;
-    }
-    emitted_ += count;
-    const Status status = consume(0, batch);
-    if (status != Status::kSuccess) {
-      FailWith(status);
-      return status;
-    }
-  }
-  return true;
-} catch (const std::bad_alloc&) {
-  const auto error = StatusError(StatusCode::kMemoryLimitExceeded,
-                                 "out of memory during typed scan fold");
-  FailWith(error);
-  return error;
-} catch (const std::exception& e) {
-  const auto error = StatusError(
-      StatusCode::kRuntimeError,
-      std::string("FullScan::TryFoldTypedBatches failed: ") + e.what());
-  FailWith(error);
-  return error;
-}
-
 std::optional<uint64_t> FullScan::TryExactUnfilteredRowCount() const {
   std::scoped_lock lock(state_mutex_);
   if (started_ || lock_rows_ || vector_range_filter_.has_value() ||
@@ -703,9 +634,7 @@ std::optional<uint64_t> FullScan::TryExactUnfilteredRowCount() const {
 
 void FullScan::Dump(std::ostream& o, int /*indent*/) const {
   o << "FullScan: " << table_->GetSchema().Name();
-  if (typed_folded_) {
-    o << " fused-typed-fold";
-  } else if (typed_batch_scan_) {
+  if (typed_batch_scan_) {
     o << " typed-batch";
   }
   if (max_rows_ != std::numeric_limits<size_t>::max()) {

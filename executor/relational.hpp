@@ -62,7 +62,6 @@ class RelationalExecutor : public ExecutorBase {
   size_t spill_file_idx_{0};
   std::optional<SpillFile::RowReader> spill_reader_;
   Schema output_schema_;
-  size_t virtual_null_rows_{0};
   size_t offset_{0};
   size_t total_row_count_{0};
   bool initialized_{false};

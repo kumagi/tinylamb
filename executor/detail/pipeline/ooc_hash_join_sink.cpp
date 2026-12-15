@@ -22,7 +22,6 @@
 #include <vector>
 
 #include "common/container_util.hpp"
-#include "common/dynamic_flat_filter.hpp"
 #include "common/hash.hpp"
 #include "common/join_hash.hpp"
 #include "common/memory_budget.hpp"
@@ -1581,7 +1580,6 @@ Status PublishDynamicFilters(const PipelineContext* ctx, OocHashJoinContext& jc,
         continue;
       }
       RuntimeFilterBuilder cb;
-      cb.EnableDynamicFlatOnOverflow(IsDynamicFlatFilterEnabled());
       cb.Reserve(jc.build_rows.size());
       ValueType ct = ValueType::kNull;
       bool ok = true;
@@ -2902,7 +2900,6 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
       DetectInt64KeyMode(ctx, jc.build_rows, bcols, jc.any_null_safe,
                          &jc.key_mode, &jc.int_key_type, &first_t));
   RuntimeFilterBuilder rf_builder;
-  rf_builder.EnableDynamicFlatOnOverflow(IsDynamicFlatFilterEnabled());
   const bool rf_kind_ok = spec.kind == JoinKind::kInner ||
                           (spec.kind == JoinKind::kSemi && !spec.build_left);
   const bool collect_rf = spec.dynamic_filter && !jc.any_null_safe &&

@@ -9,7 +9,6 @@
 
 #include "common/platform/process.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/detail/polar_adaptive_router.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/constant_value.hpp"
 #include "table/tlcs_file.hpp"
@@ -242,8 +241,7 @@ bool DispatchSimpleCmp(size_t n, bool has_nulls, IsNullFn&& is_null,
 bool HasOnlySimplePredicates(
     const relational_detail::CompiledScanFilter& f) noexcept {
   return f.residual.empty() && f.disjunctive_branches.empty() &&
-         f.prefix_in.empty() && f.prebuilt_membership.empty() &&
-         f.prebuilt_scalar_compare.empty() && !f.compile_decided_reject &&
+         f.prebuilt_membership.empty() && !f.compile_decided_reject &&
          !f.simple.empty();
 }
 
@@ -1956,9 +1954,6 @@ void ParallelTableScanSource::Explain(std::ostream& out, int indent) const {
 FilterOp::FilterOp(Expression predicate, Schema input_schema)
     : predicate_(std::move(predicate)), input_schema_(std::move(input_schema)) {
   auto compiled = std::make_shared<SharedCompiledFilter>();
-  if (predicate_) {
-    compiled->conjunct_count = SplitConjuncts(predicate_).size();
-  }
   if (predicate_ && predicate_->Type() == TypeTag::kConstantValue) {
     const Value& v = predicate_->AsConstantValue().GetValue();
     if (!v.IsNull() && v.Truthy()) {
@@ -2063,12 +2058,8 @@ FilterOp::QuickEval FilterOp::ClassifyBatch(size_t n, size_t col_count) {
     }
     return QuickEval::kAllPass;
   }
-  const bool use_polar =
-      PolarRouterEnabled() && compiled_->conjunct_count >= 2 &&
-      compiled_->conjunct_count <= PolarAdaptiveRouter::kMaxPredicates;
-  return (compiled_->bytecode && matching_width && !use_polar)
-             ? QuickEval::kBytecode
-             : QuickEval::kFallback;
+  return (compiled_->bytecode && matching_width) ? QuickEval::kBytecode
+                                                 : QuickEval::kFallback;
 }
 
 bool FilterOp::BuildSelectedColumnViews(const DataChunk& chunk,
@@ -2644,7 +2635,6 @@ bool FusedFilterProjectOp::TryProcessJit(const DataChunk& input,
       }
     }
   }
-  ++jit_batches_;
   return true;
 }
 

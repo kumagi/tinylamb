@@ -1081,35 +1081,8 @@ TEST_F(RelationalRegressionTest,
   EXPECT_EQ(run_direct(nullptr), run_direct("1"));
 }
 
-// Lean proof: lean/TinylambOpt/ResearchProofs/QuantifiedRangeSummary.lean
-// (sound)
 TEST_F(RelationalRegressionTest,
        QuantifiedRangeSummaryMatchesFallbackAllOpsAndNulls) {
-  struct ScopedEnv {  // NOLINT(cppcoreguidelines-special-member-functions):
-                      // scoped environment restore.
-    const char* name;
-    std::string prev;
-    bool had_prev{false};
-    ScopedEnv(const char* n, const char* val) : name(n) {
-      if (const char* cur = ::tinylamb::platform::GetEnv(name)) {
-        prev = cur;
-        had_prev = true;
-      }
-      if (val != nullptr) {
-        ::tinylamb::platform::SetEnv(name, val, 1);
-      } else {
-        ::tinylamb::platform::UnsetEnv(name);
-      }
-    }
-    ~ScopedEnv() {
-      if (had_prev) {
-        ::tinylamb::platform::SetEnv(name, prev.c_str(), 1);
-      } else {
-        ::tinylamb::platform::UnsetEnv(name);
-      }
-    }
-  };
-
   RelationalRun(*rs_, "CREATE TABLE qo (id INT64, k INT64, x INT64);");
   RelationalRun(*rs_, "CREATE TABLE qi (k INT64, y INT64);");
   RelationalRun(*rs_,
@@ -1138,18 +1111,9 @@ TEST_F(RelationalRegressionTest,
       "o.x >= ALL (SELECT i.y FROM qi i WHERE i.k = o.k) "
       "FROM qo o ORDER BY o.id;";
 
-  std::vector<Row> on_rows;
-  {
-    ScopedEnv guard("TINYLAMB_DISABLE_QUANTIFIED_RANGE_SUMMARY", nullptr);
-    on_rows = RelationalRun(*rs_, sql, /*force_relational=*/false);
-  }
-  std::vector<Row> off_rows;
-  {
-    ScopedEnv guard("TINYLAMB_DISABLE_QUANTIFIED_RANGE_SUMMARY", "1");
-    off_rows = RelationalRun(*rs_, sql, /*force_relational=*/false);
-  }
+  const std::vector<Row> on_rows =
+      RelationalRun(*rs_, sql, /*force_relational=*/false);
   ASSERT_EQ(on_rows.size(), 16U);
-  EXPECT_EQ(on_rows, off_rows);
   // Empty group (id=13 k=99 non-NULL x, id=14 k=99 NULL x, id=15/16 NULL k):
   // ANY is ALWAYS false (0), ALL is ALWAYS true (1).
   for (size_t idx : {12U, 13U, 14U, 15U}) {
@@ -1158,34 +1122,8 @@ TEST_F(RelationalRegressionTest,
   }
 }
 
-// Lean proof: lean/TinylambOpt/ResearchProofs/DemandScalar.lean (sound)
 TEST_F(RelationalRegressionTest,
        DemandScalarDefersUnusedMultiRowErrorAndErrorsOnActive) {
-  struct ScopedEnv {  // NOLINT(cppcoreguidelines-special-member-functions):
-                      // scoped environment restore.
-    const char* name;
-    std::string prev;
-    bool had_prev{false};
-    ScopedEnv(const char* n, const char* val) : name(n) {
-      if (const char* cur = ::tinylamb::platform::GetEnv(name)) {
-        prev = cur;
-        had_prev = true;
-      }
-      if (val != nullptr) {
-        ::tinylamb::platform::SetEnv(name, val, 1);
-      } else {
-        ::tinylamb::platform::UnsetEnv(name);
-      }
-    }
-    ~ScopedEnv() {
-      if (had_prev) {
-        ::tinylamb::platform::SetEnv(name, prev.c_str(), 1);
-      } else {
-        ::tinylamb::platform::UnsetEnv(name);
-      }
-    }
-  };
-
   RelationalRun(*rs_, "CREATE TABLE ds_outer (id INT64, k INT64);");
   RelationalRun(*rs_, "CREATE TABLE ds_inner (k INT64, val INT64);");
   RelationalRun(*rs_,
@@ -1199,18 +1137,9 @@ TEST_F(RelationalRegressionTest,
       "SELECT o.id, (SELECT i.val FROM ds_inner i WHERE i.k = o.k) "
       "FROM ds_outer o ORDER BY o.id;";
 
-  std::vector<Row> on_rows;
-  {
-    ScopedEnv guard("TINYLAMB_DISABLE_DEMAND_SCALAR", nullptr);
-    on_rows = RelationalRun(*rs_, sql, /*force_relational=*/false);
-  }
-  std::vector<Row> off_rows;
-  {
-    ScopedEnv guard("TINYLAMB_DISABLE_DEMAND_SCALAR", "1");
-    off_rows = RelationalRun(*rs_, sql, /*force_relational=*/false);
-  }
+  const std::vector<Row> on_rows =
+      RelationalRun(*rs_, sql, /*force_relational=*/false);
   ASSERT_EQ(on_rows.size(), 4U);
-  EXPECT_EQ(on_rows, off_rows);
   EXPECT_EQ(on_rows[0][1], Value(int64_t{100}));
   EXPECT_TRUE(on_rows[1][1].IsNull());
   EXPECT_TRUE(on_rows[2][1].IsNull());
@@ -1218,8 +1147,7 @@ TEST_F(RelationalRegressionTest,
 
   // Now activate key 99 (which has two matching rows in ds_inner): must fail.
   RelationalRun(*rs_, "INSERT INTO ds_outer VALUES (5, 99);");
-  for (const char* env_val : {static_cast<const char*>(nullptr), "1"}) {
-    ScopedEnv guard("TINYLAMB_DISABLE_DEMAND_SCALAR", env_val);
+  {
     TransactionContext ctx = rs_->BeginContext();
     SqlEngine engine(*rs_);
     StatusOr<Executor> prepared = engine.Prepare(ctx, sql);
@@ -1235,34 +1163,8 @@ TEST_F(RelationalRegressionTest,
   }
 }
 
-// Lean proof: lean/TinylambOpt/ResearchProofs/SkylineAntiJoin.lean (sound)
 TEST_F(RelationalRegressionTest,
        SkylineAntiJoinMatchesFallbackTiesNullsAndExtremes) {
-  struct ScopedEnv {  // NOLINT(cppcoreguidelines-special-member-functions):
-                      // scoped environment restore.
-    const char* name;
-    std::string prev;
-    bool had_prev{false};
-    ScopedEnv(const char* n, const char* val) : name(n) {
-      if (const char* cur = ::tinylamb::platform::GetEnv(name)) {
-        prev = cur;
-        had_prev = true;
-      }
-      if (val != nullptr) {
-        ::tinylamb::platform::SetEnv(name, val, 1);
-      } else {
-        ::tinylamb::platform::UnsetEnv(name);
-      }
-    }
-    ~ScopedEnv() {
-      if (had_prev) {
-        ::tinylamb::platform::SetEnv(name, prev.c_str(), 1);
-      } else {
-        ::tinylamb::platform::UnsetEnv(name);
-      }
-    }
-  };
-
   RelationalRun(*rs_, "CREATE TABLE sky_pts (id INT64, x INT64, y INT64);");
   RelationalRun(*rs_,
                 "INSERT INTO sky_pts VALUES "
@@ -1283,49 +1185,14 @@ TEST_F(RelationalRegressionTest,
       "                  WHERE a.x > b.x AND a.y > b.y) "
       "ORDER BY b.id;";
 
-  for (const std::string& sql : {min_sky, max_sky}) {
-    std::vector<Row> on_rows;
-    {
-      ScopedEnv guard("TINYLAMB_DISABLE_SKYLINE_ANTIJOIN", nullptr);
-      on_rows = RelationalRun(*rs_, sql, /*force_relational=*/false);
-    }
-    std::vector<Row> off_rows;
-    {
-      ScopedEnv guard("TINYLAMB_DISABLE_SKYLINE_ANTIJOIN", "1");
-      off_rows = RelationalRun(*rs_, sql, /*force_relational=*/false);
-    }
-    EXPECT_EQ(on_rows, off_rows) << sql;
-  }
+  EXPECT_EQ(RelationalRun(*rs_, min_sky, /*force_relational=*/false).size(),
+            10U);
+  EXPECT_EQ(RelationalRun(*rs_, max_sky, /*force_relational=*/false).size(),
+            9U);
 }
 
-// Lean proof: lean/TinylambOpt/ResearchProofs/IntervalCountSweep.lean (sound)
 TEST_F(RelationalRegressionTest,
        IntervalCountSweepMatchesFallbackBoundariesNullsAndClosedOpen) {
-  struct ScopedEnv {  // NOLINT(cppcoreguidelines-special-member-functions):
-                      // scoped environment restore.
-    const char* name;
-    std::string prev;
-    bool had_prev{false};
-    ScopedEnv(const char* n, const char* val) : name(n) {
-      if (const char* cur = ::tinylamb::platform::GetEnv(name)) {
-        prev = cur;
-        had_prev = true;
-      }
-      if (val != nullptr) {
-        ::tinylamb::platform::SetEnv(name, val, 1);
-      } else {
-        ::tinylamb::platform::UnsetEnv(name);
-      }
-    }
-    ~ScopedEnv() {
-      if (had_prev) {
-        ::tinylamb::platform::SetEnv(name, prev.c_str(), 1);
-      } else {
-        ::tinylamb::platform::UnsetEnv(name);
-      }
-    }
-  };
-
   RelationalRun(*rs_, "CREATE TABLE iv_segs (lo INT64, hi INT64, tag INT64);");
   RelationalRun(*rs_, "CREATE TABLE iv_pts (id INT64, t INT64);");
   RelationalRun(*rs_,
@@ -1356,18 +1223,9 @@ TEST_F(RelationalRegressionTest,
   };
 
   for (const std::string& sql : queries) {
-    std::vector<Row> on_rows;
-    {
-      ScopedEnv guard("TINYLAMB_DISABLE_INTERVAL_COUNT_SWEEP", nullptr);
-      on_rows = RelationalRun(*rs_, sql, /*force_relational=*/false);
-    }
-    std::vector<Row> off_rows;
-    {
-      ScopedEnv guard("TINYLAMB_DISABLE_INTERVAL_COUNT_SWEEP", "1");
-      off_rows = RelationalRun(*rs_, sql, /*force_relational=*/false);
-    }
+    const std::vector<Row> on_rows =
+        RelationalRun(*rs_, sql, /*force_relational=*/false);
     ASSERT_EQ(on_rows.size(), 10U) << sql;
-    EXPECT_EQ(on_rows, off_rows) << sql;
     // NULL point timestamp (id=10) must yield COUNT(*) = 0, never NULL.
     EXPECT_EQ(on_rows.back()[1], Value(int64_t{0})) << sql;
   }

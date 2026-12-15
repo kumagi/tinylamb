@@ -549,45 +549,9 @@ TEST(ValidityBitmapTest, BasicOperationsAndBitwiseOps) {
   bm.ClearBit(63);
   EXPECT_FALSE(bm.Get(63));
   EXPECT_EQ(bm.CountValid(), 3);
-
-  ValidityBitmap bm2(130, false);
-  bm2.SetBit(0);
-  bm2.SetBit(1);
-
-  ValidityBitmap and_res = bm.BitwiseAnd(bm2);
-  EXPECT_EQ(and_res.CountValid(), 1);
-  EXPECT_TRUE(and_res.Get(0));
-  EXPECT_FALSE(and_res.Get(1));
-
-  ValidityBitmap or_res = bm.BitwiseOr(bm2);
-  EXPECT_EQ(or_res.CountValid(), 4);
-  EXPECT_TRUE(or_res.Get(0));
-  EXPECT_TRUE(or_res.Get(1));
-  EXPECT_TRUE(or_res.Get(64));
-  EXPECT_TRUE(or_res.Get(129));
 }
 
-TEST(SelectionVectorTest, InPlaceFiltersPreserveOrderAndDuplicates) {
-  SelectionVector selection(std::vector<uint32_t>{7, 1, 2, 7, 99});
-  ValidityBitmap bitmap(8, false);
-  bitmap.SetBit(1);
-  bitmap.SetBit(7);
-
-  selection.Filter(bitmap, &selection);
-
-  ASSERT_EQ(selection.Size(), 3U);
-  EXPECT_EQ(selection[0], 7U);
-  EXPECT_EQ(selection[1], 1U);
-  EXPECT_EQ(selection[2], 7U);
-
-  selection.Filter([](uint32_t i) { return i > 1; }, &selection);
-
-  ASSERT_EQ(selection.Size(), 2U);
-  EXPECT_EQ(selection[0], 7U);
-  EXPECT_EQ(selection[1], 7U);
-}
-
-TEST(SelectionVectorTest, FilterAndToSelectionVector) {
+TEST(SelectionVectorTest, ToSelectionVector) {
   ValidityBitmap bm(10, false);
   bm.SetBit(1);
   bm.SetBit(3);
@@ -603,20 +567,6 @@ TEST(SelectionVectorTest, FilterAndToSelectionVector) {
   SelectionVector initial;
   initial.Initialize(10);
   EXPECT_EQ(initial.Size(), 10);
-
-  SelectionVector filtered;
-  initial.Filter(bm, &filtered);
-  ASSERT_EQ(filtered.Size(), 3);
-  EXPECT_EQ(filtered[0], 1);
-  EXPECT_EQ(filtered[1], 3);
-  EXPECT_EQ(filtered[2], 7);
-
-  SelectionVector sliced = initial.Slice(2, 4);
-  ASSERT_EQ(sliced.Size(), 4);
-  EXPECT_EQ(sliced[0], 2);
-  EXPECT_EQ(sliced[1], 3);
-  EXPECT_EQ(sliced[2], 4);
-  EXPECT_EQ(sliced[3], 5);
 }
 
 TEST(SimdComparisonKernelTest, IntegerDoubleStringComparison) {
@@ -791,9 +741,6 @@ TEST(DataChunkTest, BatchAppendsTreatNullValuesBufferAsNoOp) {
   ColumnVector strings(ValueType::kVarChar);
   strings.AppendStringViewBatch(nullptr, nullptr, 3);
   EXPECT_EQ(strings.Size(), 0U);
-  ColumnVector bools(ValueType::kInt64);
-  bools.AppendBoolBatch(nullptr, 3);
-  EXPECT_EQ(bools.Size(), 0U);
   // A real batch after the no-op still lands.
   const int64_t vals[2] = {7, 8};  // NOLINT(modernize-avoid-c-arrays)
   ints.AppendIntBatch(ValueType::kInt64, false, vals, nullptr, 2);
@@ -866,125 +813,6 @@ TEST(ZoneMapTest, NanRowsNoLongerDisableFiniteEnvelope) {
   nan_only.AddDouble(nan);
   EXPECT_TRUE(nan_only.MayMatch(BinaryOperation::kEquals, Value(1.0)));
   EXPECT_TRUE(nan_only.MayMatch(BinaryOperation::kGreaterThan, Value(1.0)));
-}
-
-TEST(ZoneMapTest, BlockKleenePrunesCompoundDisjunctionsNullsAndAllPass) {
-  const Schema schema(
-      "bk", {Column("x", ValueType::kInt64), Column("d", ValueType::kDouble)});
-
-  LSTablePageBlock blk;
-  blk.row_count = 100;
-  blk.columns.resize(2);
-  blk.columns[0].type = ValueType::kInt64;
-  blk.columns[0].has_null = false;
-  blk.columns[0].has_min_max = true;
-  blk.columns[0].min_int = 10;
-  blk.columns[0].max_int = 20;
-
-  blk.columns[1].type = ValueType::kDouble;
-  blk.columns[1].has_null = false;
-  blk.columns[1].has_double_min_max = true;
-  blk.columns[1].min_double = 1.0;
-  blk.columns[1].max_double = 5.0;
-
-  // `(x < 0 OR x > 100)` -> F or F = F -> CanSkip.
-  Expression disj_skip = BinaryExpressionExp(
-      BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kLessThan,
-                          ConstantValueExp(Value(0))),
-      BinaryOperation::kOr,
-      BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kGreaterThan,
-                          ConstantValueExp(Value(100))));
-  KleeneMask m = EvaluateBlockKleene(disj_skip, schema, blk);
-  EXPECT_EQ(m, kKleeneF);
-  EXPECT_TRUE(BlockKleeneCanSkip(m));
-  EXPECT_FALSE(BlockKleeneAllPass(m));
-
-  // `NOT (x < 0 OR x > 100)` -> T -> AllPass.
-  Expression not_disj = UnaryExpressionExp(disj_skip, UnaryOperation::kNot);
-  m = EvaluateBlockKleene(not_disj, schema, blk);
-  EXPECT_EQ(m, kKleeneT);
-  EXPECT_FALSE(BlockKleeneCanSkip(m));
-  EXPECT_TRUE(BlockKleeneAllPass(m));
-
-  // `(x IN (5, 25))` -> F -> CanSkip; `(x IN (5, 15))` -> TF.
-  Expression in_miss = InExpressionExp(
-      ColumnValueExp("x"),
-      {ConstantValueExp(Value(5)), ConstantValueExp(Value(25))});
-  EXPECT_TRUE(BlockKleeneCanSkip(EvaluateBlockKleene(in_miss, schema, blk)));
-
-  Expression in_hit = InExpressionExp(
-      ColumnValueExp("x"),
-      {ConstantValueExp(Value(5)), ConstantValueExp(Value(15))});
-  EXPECT_EQ(EvaluateBlockKleene(in_hit, schema, blk), kKleeneTF);
-
-  // `x IS NULL` on non-null block -> F -> CanSkip; `IS NOT NULL` -> T ->
-  // AllPass.
-  Expression x_is_null =
-      UnaryExpressionExp(ColumnValueExp("x"), UnaryOperation::kIsNull);
-  Expression x_is_not_null =
-      UnaryExpressionExp(ColumnValueExp("x"), UnaryOperation::kIsNotNull);
-  EXPECT_TRUE(BlockKleeneCanSkip(EvaluateBlockKleene(x_is_null, schema, blk)));
-  EXPECT_TRUE(
-      BlockKleeneAllPass(EvaluateBlockKleene(x_is_not_null, schema, blk)));
-
-  // All-NULL INT64 and DOUBLE blocks: comparisons yield only U -> CanSkip.
-  LSTablePageBlock all_null;
-  all_null.row_count = 50;
-  all_null.columns.resize(2);
-  all_null.columns[0].type = ValueType::kInt64;
-  all_null.columns[0].has_null = true;
-  all_null.columns[0].has_min_max = false;
-  all_null.columns[1].type = ValueType::kDouble;
-  all_null.columns[1].has_null = true;
-  all_null.columns[1].has_double_min_max = false;
-  all_null.columns[1].has_nan = false;
-
-  EXPECT_EQ(EvaluateBlockKleene(disj_skip, schema, all_null), kKleeneU);
-  EXPECT_TRUE(
-      BlockKleeneCanSkip(EvaluateBlockKleene(disj_skip, schema, all_null)));
-  EXPECT_TRUE(
-      BlockKleeneAllPass(EvaluateBlockKleene(x_is_null, schema, all_null)));
-  EXPECT_TRUE(BlockKleeneCanSkip(EvaluateBlockKleene(
-      BinaryExpressionExp(ColumnValueExp("d"), BinaryOperation::kEquals,
-                          ConstantValueExp(Value(2.0))),
-      schema, all_null)));
-
-  // NaN-bearing DOUBLE block: conservatively refuses AllPass and keeps T/F/U/E.
-  LSTablePageBlock nan_blk = blk;
-  nan_blk.columns[1].has_nan = true;
-  Expression d_eq_3 =
-      BinaryExpressionExp(ColumnValueExp("d"), BinaryOperation::kEquals,
-                          ConstantValueExp(Value(3.0)));
-  EXPECT_FALSE(
-      BlockKleeneCanSkip(EvaluateBlockKleene(d_eq_3, schema, nan_blk)));
-  EXPECT_FALSE(
-      BlockKleeneAllPass(EvaluateBlockKleene(d_eq_3, schema, nan_blk)));
-
-  // Error-propagating disjunction: `(x = 5) OR (1 / 0 = 1)`:
-  // Even though x in [10,20] makes `x = 5` F, the second arm has kKleeneE so
-  // BlockKleeneCanSkip MUST be false!
-  Expression boom_or = BinaryExpressionExp(
-      BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kEquals,
-                          ConstantValueExp(Value(5))),
-      BinaryOperation::kOr,
-      BinaryExpressionExp(BinaryExpressionExp(ConstantValueExp(Value(1)),
-                                              BinaryOperation::kDivide,
-                                              ConstantValueExp(Value(0))),
-                          BinaryOperation::kEquals,
-                          ConstantValueExp(Value(1))));
-  m = EvaluateBlockKleene(boom_or, schema, blk);
-  EXPECT_NE(m & kKleeneE, 0);
-  EXPECT_FALSE(BlockKleeneCanSkip(m));
-  EXPECT_FALSE(BlockKleeneAllPass(m));
-
-  // Partial projected block missing column 1 must conservatively return
-  // kKleeneAll without throwing out_of_range.
-  LSTablePageBlock proj_blk;
-  proj_blk.row_count = 10;
-  std::vector<size_t> proj_offsets = {0, SIZE_MAX};
-  proj_blk.columns.Project(proj_offsets, 1);
-  proj_blk.columns[0] = blk.columns[0];
-  EXPECT_EQ(EvaluateBlockKleene(d_eq_3, schema, proj_blk), kKleeneAll);
 }
 
 TEST(DataChunkTest, HasLayoutRejectsHeterogeneousColumns) {
@@ -1329,35 +1157,13 @@ TEST(SimdComparisonKernelTest, CompareStringPrefixAndEmbeddedNul) {
   }
 }
 
-TEST(ValidityBitmapTest, SimdBulkOpsSelectionAndRankScatter) {
+TEST(ValidityBitmapTest, ToSelectionVectorLargeBitmap) {
   constexpr size_t kN = 300;
   ValidityBitmap a(kN, false);
-  ValidityBitmap b(kN, false);
-  std::vector<uint32_t> src(kN);
   for (size_t i = 0; i < kN; ++i) {
-    src[i] = static_cast<uint32_t>((i * 3) + 7);
     if (i < 64 || (i % 3 == 0)) {
       a.SetBit(i);
     }
-    if ((i >= 64 && i < 128) || (i % 5 == 0)) {
-      b.SetBit(i);
-    }
-  }
-
-  ValidityBitmap and_bm = a.BitwiseAnd(b);
-  ValidityBitmap or_bm = a.BitwiseOr(b);
-  ValidityBitmap not_a = a.BitwiseNot();
-  ValidityBitmap a_and_eq = a;
-  a_and_eq &= b;
-  ValidityBitmap a_or_eq = a;
-  a_or_eq |= b;
-
-  for (size_t i = 0; i < kN; ++i) {
-    EXPECT_EQ(and_bm.Get(i), a.Get(i) && b.Get(i));
-    EXPECT_EQ(a_and_eq.Get(i), a.Get(i) && b.Get(i));
-    EXPECT_EQ(or_bm.Get(i), a.Get(i) || b.Get(i));
-    EXPECT_EQ(a_or_eq.Get(i), a.Get(i) || b.Get(i));
-    EXPECT_EQ(not_a.Get(i), !a.Get(i));
   }
 
   SelectionVector sel;
@@ -1368,13 +1174,6 @@ TEST(ValidityBitmapTest, SimdBulkOpsSelectionAndRankScatter) {
     if (a.Get(i)) {
       EXPECT_EQ(sel[pos++], static_cast<uint32_t>(i));
     }
-  }
-
-  std::vector<uint32_t> dst(kN, 0);
-  const size_t scattered = a.RankScatter(src.data(), dst.data());
-  ASSERT_EQ(scattered, a.CountValid());
-  for (size_t i = 0; i < scattered; ++i) {
-    EXPECT_EQ(dst[i], src[sel[i]]);
   }
 }
 
@@ -1780,25 +1579,19 @@ TEST(DataChunkTest, LazySelectionVectorComposeSliceAndMaterialize) {
   EXPECT_EQ(chunk.RowAt(3)[0], Value(int64_t{6}));
   EXPECT_EQ(chunk.PositionAt(3).slot, 6U);
 
-  const std::vector<uint32_t> subset = {2, 4, 6, 8, 10};
-  chunk.ApplySelectionInPlace(subset);
-  EXPECT_EQ(chunk.Size(), 5U);
-  EXPECT_EQ(chunk.RowAt(0)[0], Value(int64_t{4}));
-  EXPECT_EQ(chunk.RowAt(4)[0], Value(int64_t{20}));
-
   chunk.SliceInPlace(1, 3);
   EXPECT_TRUE(chunk.HasSelection());
   EXPECT_EQ(chunk.Size(), 3U);
-  EXPECT_EQ(chunk.RowAt(0)[0], Value(int64_t{8}));
-  EXPECT_EQ(chunk.RowAt(2)[0], Value(int64_t{16}));
+  EXPECT_EQ(chunk.RowAt(0)[0], Value(int64_t{2}));
+  EXPECT_EQ(chunk.RowAt(2)[0], Value(int64_t{6}));
 
   DataChunk copied;
   copied.AppendChunk(chunk);
   EXPECT_FALSE(copied.HasSelection());
   ASSERT_EQ(copied.Size(), 3U);
-  EXPECT_EQ(copied.RowAt(0)[0], Value(int64_t{8}));
-  EXPECT_EQ(copied.RowAt(1)[0], Value(int64_t{12}));
-  EXPECT_EQ(copied.RowAt(2)[0], Value(int64_t{16}));
+  EXPECT_EQ(copied.RowAt(0)[0], Value(int64_t{2}));
+  EXPECT_EQ(copied.RowAt(1)[0], Value(int64_t{4}));
+  EXPECT_EQ(copied.RowAt(2)[0], Value(int64_t{6}));
 
   DataChunk scratch;
   chunk.MaterializeSelection(&scratch);
@@ -1808,9 +1601,9 @@ TEST(DataChunkTest, LazySelectionVectorComposeSliceAndMaterialize) {
   EXPECT_EQ(chunk.PhysicalSize(), 3U);
   EXPECT_TRUE(chunk.HasNamedLayout(schema));
   EXPECT_EQ(chunk.ColumnAt(0).Size(), 3U);
-  EXPECT_EQ(chunk.RowAt(0)[0], Value(int64_t{8}));
-  EXPECT_EQ(chunk.RowAt(1)[1], Value("row_12"));
-  EXPECT_EQ(chunk.PositionAt(2).slot, 16U);
+  EXPECT_EQ(chunk.RowAt(0)[0], Value(int64_t{2}));
+  EXPECT_EQ(chunk.RowAt(1)[1], Value("row_4"));
+  EXPECT_EQ(chunk.PositionAt(2).slot, 6U);
 }
 
 TEST(DataChunkTest, ColumnVectorRecyclesBoundedHeapStringsAcrossReset) {

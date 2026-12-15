@@ -63,7 +63,6 @@ void ClearRelationRows(std::vector<Row>& rows) noexcept {
 void ClearResident(Relation& r) noexcept {
   ClearRelationRows(r.rows);
   r.shared_rows.reset();
-  r.virtual_null_rows = 0;
   r.ReleaseCharge();
 }
 
@@ -79,10 +78,6 @@ void AttachSpill(Relation& r, SpillPtr f, size_t* count) {
   } else {
     r.extra_spills.push_back(std::move(f));
   }
-}
-
-Row MakeNullRow(const Schema& s) {
-  return Row(std::vector<Value>(s.ColumnCount(), Value()));
 }
 
 template <typename WriteFn>
@@ -153,7 +148,6 @@ SharedRowBuffer::~SharedRowBuffer() noexcept {
 }
 
 void Relation::MoveScalarStateFrom(Relation& o) noexcept {
-  virtual_null_rows = std::exchange(o.virtual_null_rows, 0);
   charged_bytes_ = std::exchange(o.charged_bytes_, 0);
   pending_charge_ = std::exchange(o.pending_charge_, 0);
   local_spills_ = std::exchange(o.local_spills_, 0);
@@ -172,11 +166,10 @@ void Relation::MoveScalarStateFrom(Relation& o) noexcept {
 void Relation::LatchSpillError(const Status& st) { LatchErr(spill_error_, st); }
 
 Status Relation::MaterializeIfBacked() {
-  if (virtual_null_rows == 0 && !HasSharedRowsOnly()) {
+  if (!HasSharedRowsOnly()) {
     return Status::kSuccess;
   }
   const Status ms = EnsureRowsMaterializedChecked();
-  virtual_null_rows = 0;
   shared_rows.reset();
   return ms;
 }
@@ -215,8 +208,7 @@ Relation& Relation::operator=(Relation&& o) noexcept {
 Relation::~Relation() { ClearResident(*this); }
 
 void Relation::FreezeSharedRows() {
-  if (HasSpill() || virtual_null_rows > 0 || rows.empty() ||
-      shared_rows != nullptr) {
+  if (HasSpill() || rows.empty() || shared_rows != nullptr) {
     return;
   }
   if (!FlushPendingCharge()) {
@@ -241,13 +233,6 @@ void Relation::SetSharedRows(std::shared_ptr<SharedRowBuffer> buf,
   }
 }
 
-void Relation::SetVirtualNullRows(size_t count) {
-  ClearResident(*this);
-  virtual_null_rows = count;
-  uniform_cell_types = false;
-  peak_intermediate_rows = std::max(peak_intermediate_rows, count);
-}
-
 Status Relation::EnsureRowsMaterializedChecked() {
   if (HasSharedRowsOnly()) {
     auto buf = std::move(shared_rows);
@@ -263,45 +248,7 @@ Status Relation::EnsureRowsMaterializedChecked() {
   if (shared_rows != nullptr && shared_rows->rows.empty()) {
     shared_rows.reset();
   }
-  if (!HasVirtualNullRowsOnly()) {
-    return spill_error_;
-  }
-  const size_t n = std::exchange(virtual_null_rows, 0);
-  const Row null_row = MakeNullRow(schema);
-  const size_t row_bytes = EstimateRowBytes(null_row) + sizeof(RowPosition);
-  const size_t cap = std::min((row_bytes > 512 && !HasAmpleMemoryBudget())
-                                  ? kMaxResidentRelationBytes
-                                  : MaxResidentRelationBytes(),
-                              Budget().Remaining());
-  uniform_cell_types = false;
-  peak_intermediate_rows = std::max(peak_intermediate_rows, n);
-  if (row_bytes > 0 && n > cap / row_bytes) {
-    NoteRelationSpill(runtime_);
-    auto direct = WriteSpill([&](SpillFile& f) -> Status {
-      for (size_t i = 0; i < n; ++i) {
-        RETURN_IF_FAIL(f.Append(null_row));
-      }
-      return Status::kSuccess;
-    });
-    if (!direct.HasValue()) {
-      LatchSpillError(direct.GetStatus());
-      return direct.GetStatus();
-    }
-    ReleaseCharge();
-    spill = direct.MoveValue();
-    spilled_rows_ += n;
-    spill_tail_ = std::make_shared<SpillFile>();
-    return Status::kSuccess;
-  }
-  rows.assign(n, null_row);
-  ReleaseCharge();
-  charged_bytes_ = pending_charge_ = n * row_bytes;
-  if ((pending_charge_ >= ChargeFlushGranularity() && !FlushPendingCharge()) ||
-      (!HasSpill() && charged_bytes_ > MaxResidentRelationBytes())) {
-    EnsureSpill();
-    return spill_error_;
-  }
-  return Status::kSuccess;
+  return spill_error_;
 }
 
 Status Relation::EnsureRowsMaterialized() {
@@ -387,7 +334,7 @@ void Relation::AddRowSlowWithBytes(Row row, size_t bytes,
   if (!spill_error_.ok()) {
     return;
   }
-  if (virtual_null_rows > 0 || shared_rows != nullptr) {
+  if (shared_rows != nullptr) {
     if (!EnsureRowsMaterialized().ok()) {
       return;
     }
@@ -424,27 +371,14 @@ void Relation::AddRowSlowWithBytes(Row row, size_t bytes,
 
 Status Relation::MergeShardsInto(std::vector<Relation>& shards, Relation* out) {
   Status first{Status::kSuccess};
-  bool any_spilled = out->HasSpill(), any_shared = out->HasSharedRowsOnly(),
-       any_virtual = out->HasVirtualNullRowsOnly();
+  bool any_spilled = out->HasSpill();
   size_t in_mem = 0;
   for (Relation& s : shards) {
     LatchErr(first, s.FinishSpill());
     LatchErr(first, s.GetStatus());
     out->LatchSpillError(s.spill_error_);
     any_spilled |= s.HasSpill();
-    any_shared |= s.HasSharedRowsOnly();
-    any_virtual |= s.HasVirtualNullRowsOnly();
     in_mem += s.HasSpill() ? 0 : s.rows.size();
-  }
-  if (!any_spilled && !any_shared && any_virtual && in_mem == 0 &&
-      out->rows.empty()) {
-    size_t total = out->virtual_null_rows;
-    for (Relation& s : shards) {
-      total += s.virtual_null_rows;
-      s.ResetContents();
-    }
-    out->SetVirtualNullRows(total);
-    return first;
   }
   LatchErr(first, out->MaterializeIfBacked());
   any_spilled |= out->HasSpill();
@@ -560,23 +494,8 @@ Status Relation::AdoptSpilledShard(Relation&& shard) {
 
 void Relation::MergeInMemoryShard(Relation&& shard) {
   LatchSpillError(shard.spill_error_);
-  if (shard.HasVirtualNullRowsOnly()) {
-    const size_t n = shard.virtual_null_rows;
-    if (!HasSpill() && rows.empty() && !HasSharedRowsOnly()) {
-      SetVirtualNullRows(virtual_null_rows + n);
-    } else {
-      LatchSpillError(MaterializeIfBacked());
-      const Row null_row = MakeNullRow(schema);
-      for (size_t i = 0; i < n; ++i) {
-        AddRow(null_row);
-      }
-    }
-    shard.ResetContents();
-    return;
-  }
   if (shard.HasSharedRowsOnly()) {
-    if (!HasSpill() && rows.empty() && virtual_null_rows == 0 &&
-        !HasSharedRowsOnly()) {
+    if (!HasSpill() && rows.empty() && !HasSharedRowsOnly()) {
       SetSharedRows(std::move(shard.shared_rows), shard.uniform_cell_types);
     } else {
       LatchSpillError(MaterializeIfBacked());
@@ -691,10 +610,6 @@ StatusOr<Relation> MaterializeRelation(const Relation& source) {
   Relation out(source.runtime());
   out.schema = source.schema;
   out.using_columns = source.using_columns;
-  if (source.HasVirtualNullRowsOnly()) {
-    out.SetVirtualNullRows(source.virtual_null_rows);
-    return out;
-  }
   if (source.HasSharedRowsOnly()) {
     out.SetSharedRows(source.shared_rows, source.uniform_cell_types);
     return out;

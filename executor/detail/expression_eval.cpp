@@ -982,39 +982,21 @@ StatusOr<Value> TryEvaluateQuery(  // NOLINT(misc-no-recursion)
   const bool has_ctes = !q.Query()->WithQueries().empty();
   const bool want_sc = !q.Exists() && !q.Test() && !q.ArrayResult();
   const BO op = q.Op();
-  const bool is_rng = op == BO::kLessThan || op == BO::kLessThanEquals ||
-                      op == BO::kGreaterThan || op == BO::kGreaterThanEquals;
-  OptVal pre_test;
-  Opt<QuantifiedProbeSpec> qspec;
-  if (!has_ctes && !q.Exists() && q.Test() && !q.ArrayResult() &&
-      !q.Negated() &&
-      (q.Mode() == QuantifierMode::kAny || q.Mode() == QuantifierMode::kAll) &&
-      is_rng &&
-      !platform::EnvTruthy("TINYLAMB_DISABLE_QUANTIFIED_RANGE_SUMMARY")) {
-    ASSIGN_OR_RETURN(Value, tv, eval(q.Test()));
-    pre_test = std::move(tv);
-    qspec = QuantifiedProbeSpec{
-        .op = op, .mode = q.Mode(), .test_value = *pre_test};
-  }
   Opt<bool> exists_ans;
-  OptVal scalar_ans, quant_ans;
+  OptVal scalar_ans;
   Status scalar_err = Status::kSuccess;
   Opt<Relation> indexed =
       has_ctes ? std::nullopt
-               : ExecuteCorrelatedSingleSource(
-                     ctx, *q.Query(), scope, ctes, q.Exists(), &exists_ans,
-                     want_sc ? &scalar_ans : nullptr,
-                     want_sc ? &scalar_err : nullptr, qspec ? &*qspec : nullptr,
-                     qspec ? &quant_ans : nullptr);
+               : ExecuteCorrelatedSingleSource(ctx, *q.Query(), scope, ctes,
+                                               q.Exists(), &exists_ans,
+                                               want_sc ? &scalar_ans : nullptr,
+                                               want_sc ? &scalar_err : nullptr);
   RETURN_IF_FAIL(scalar_err);
   if (exists_ans) {
     return Value(q.Negated() ? !*exists_ans : *exists_ans);
   }
   if (scalar_ans) {
     return std::move(*scalar_ans);
-  }
-  if (quant_ans) {
-    return std::move(*quant_ans);
   }
 
   Opt<Relation> executed;
@@ -1092,13 +1074,7 @@ StatusOr<Value> TryEvaluateQuery(  // NOLINT(misc-no-recursion)
     return Value(q.Negated() ? !ex : ex);
   }
   if (q.Test()) {
-    Value test;
-    if (pre_test) {
-      test = std::move(*pre_test);
-    } else {
-      ASSIGN_OR_RETURN(Value, tv, eval(q.Test()));
-      test = std::move(tv);
-    }
+    ASSIGN_OR_RETURN(Value, test, eval(q.Test()));
     if (q.Mode() != QuantifierMode::kIn) {
       ASSIGN_OR_RETURN(std::vector<Value>, cands,
                        CollectProjected(*rel, as_struct, ss, false));

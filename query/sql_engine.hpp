@@ -157,9 +157,6 @@ class SqlEngine {
     return force_cascades_grouped_route_;
   }
   void SetBypassTemplateCache(bool v) { bypass_template_cache_ = v; }
-  [[nodiscard]] bool BypassTemplateCache() const {
-    return bypass_template_cache_;
-  }
   void SetCapturePipelineExplain(bool v) noexcept {
     capture_pipeline_explain_ = v;
   }
@@ -172,9 +169,6 @@ class SqlEngine {
 
   enum class ForUpdateWaitMode { kWait, kNoWait };
   void SetForUpdateWaitMode(ForUpdateWaitMode m) { for_update_wait_mode_ = m; }
-  [[nodiscard]] ForUpdateWaitMode ForUpdateWaitModeValue() const {
-    return for_update_wait_mode_;
-  }
 
  private:
   StatusOr<Executor> PrepareStatement(TransactionContext& ctx,

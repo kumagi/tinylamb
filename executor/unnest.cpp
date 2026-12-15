@@ -181,8 +181,7 @@ bool UnnestExecutor::NextRow(Row* dst, RowPosition* rp) {
       return FailWith(rel.GetStatus());
     }
     std::vector<Row> unnested;
-    if (rel.HasSpill() || rel.HasVirtualNullRowsOnly() ||
-        rel.HasSharedRowsOnly()) {
+    if (rel.HasSpill() || rel.HasSharedRowsOnly()) {
       if (const Status st = rel.FinishSpill(); st != Status::kSuccess) {
         return FailWith(st);
       }

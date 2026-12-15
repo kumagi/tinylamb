@@ -53,9 +53,6 @@ struct WindowedInput {
 // `$winN` columns appended to the input rows, and rewrites the statement so
 // those calls become plain column references.  Must run after WHERE filtering
 // and before projection (SQL: WHERE -> window -> QUALIFY -> ORDER BY).
-// `allow_window_halo` enables bounded input trimming for compatible TopN and
-// ROWS-window shapes; pass true only when WHERE has already been applied to
-// the input. The default false keeps the complete input.
 StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
                                      const SelectStatement& statement,
                                      Relation&& input, const Scope* outer,

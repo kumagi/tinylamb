@@ -36,7 +36,6 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/expression_eval.hpp"
-#include "executor/detail/timestamp_trunc_kernel.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
@@ -799,99 +798,6 @@ TEST_F(RelationalFunctionSweepTest, FixedCivilTimesMatchGeneralParser) {
       }
     }
   }
-}
-
-TEST_F(RelationalFunctionSweepTest, PackedUtcTruncationKeysMatchReference) {
-  using relational_detail::CompileUtcTimestampTrunc;
-  using relational_detail::FormatUtcTimestampTruncKey;
-  using relational_detail::TryUtcTimestampTruncKey;
-  const std::string previous = GetDefaultTimeZone();
-  struct Restore {  // NOLINT(cppcoreguidelines-special-member-functions): local
-                    // scope guard.
-    explicit Restore(std::string value) : zone(std::move(value)) {}
-    Restore(const Restore&) = delete;
-    Restore& operator=(const Restore&) = delete;
-    Restore(Restore&&) = delete;
-    Restore& operator=(Restore&&) = delete;
-    ~Restore() { SetDefaultTimeZone(zone); }
-    std::string zone;
-  } restore(previous);
-  SetDefaultTimeZone("UTC");
-  for (const char* unit : {"SECOND", "minutes", "HOUR", "day"}) {
-    const auto expression = FunctionCallExp(
-        "timestamp_trunc", {ColumnValueExp("s"), ColumnValueExp(unit),
-                            ConstantValueExp(Value("UTC"))});
-    const auto compiled =
-        CompileUtcTimestampTrunc(expression->AsFunctionCallExpression());
-    ASSERT_TRUE(compiled);
-    const auto literal = FunctionCallExp(
-        "timestamp_trunc",
-        {ColumnValueExp("s"), ConstantValueExp(Value(std::string(unit)))});
-    EXPECT_EQ(CompileUtcTimestampTrunc(literal->AsFunctionCallExpression()),
-              compiled);
-    int64_t last_key = 0;
-    std::string last_text;
-    for (const char* date :
-         {"0001-01-01", "1582-10-15", "1900-02-28", "1969-12-31", "1970-01-01",
-          "2000-02-29", "2024-02-29", "9999-12-31"}) {
-      for (const char* time : {"00:00:00", "12:34:56", "23:59:59"}) {
-        for (const char* separator : {" ", "T"}) {
-          for (const char* suffix : {"", "+00"}) {
-            std::string text = date;
-            text += separator;
-            text += time;
-            text += suffix;
-            SCOPED_TRACE(testing::Message() << text << " " << unit);
-            const auto key = TryUtcTimestampTruncKey(text, *compiled);
-            ASSERT_TRUE(key);
-            ASSIGN_OR_ASSERT_FAIL(Value, formatted,
-                                  FormatUtcTimestampTruncKey(*key));
-            const auto reference = Evaluate(
-                "timestamp_trunc", {Value(std::string(text)),
-                                    Value(std::string(unit)), Value("UTC")});
-            ASSERT_TRUE(reference);
-            EXPECT_EQ(formatted, *reference);
-            EXPECT_GE(*key, last_key);
-            EXPECT_GE(formatted.AsStringView(), std::string_view(last_text));
-            last_key = *key;
-            last_text = formatted.AsStringView();
-          }
-        }
-      }
-    }
-    for (const char* text :
-         {"", "2024-01-01", "2024-01-01 00:00:00+0000",
-          "2024-01-01 00:00:00-01", "2024-01-01 00:00:00.1+00",
-          "2024-01-01 00:00:60+00", " 2024-01-01 00:00:00+00 ",
-          "0000-01-01 00:00:00+00", "1900-02-29 00:00:00+00",
-          "2024-13-01 00:00:00+00", "2024-01-01 24:00:00+00",
-          "2024-01-01 00:60:00+00", "2024-01-01 00:00:61+00"}) {
-      EXPECT_FALSE(TryUtcTimestampTruncKey(text, *compiled)) << text;
-    }
-  }
-  for (const int64_t key :
-       {int64_t{0}, int64_t{20240230000000LL}, int64_t{20240101006000LL},
-        std::numeric_limits<int64_t>::min(),
-        std::numeric_limits<int64_t>::max()}) {
-    EXPECT_EQ(FormatUtcTimestampTruncKey(key).GetStatus(),
-              Status::kInvalidArgument);
-  }
-  for (const Value& unit : {Value(), Value("month"), Value(1)}) {
-    const auto call = FunctionCallExp(
-        "timestamp_trunc", {ColumnValueExp("s"), ConstantValueExp(unit)});
-    EXPECT_FALSE(CompileUtcTimestampTrunc(call->AsFunctionCallExpression()));
-  }
-  for (const Value& zone : {Value(), Value("+09:00"), Value("invalid_zone")}) {
-    const auto call = FunctionCallExp(
-        "timestamp_trunc", {ColumnValueExp("s"), ColumnValueExp("MINUTE"),
-                            ConstantValueExp(zone)});
-    EXPECT_FALSE(CompileUtcTimestampTrunc(call->AsFunctionCallExpression()));
-  }
-  SetDefaultTimeZone("+09:00");
-  const auto call = FunctionCallExp(
-      "timestamp_trunc", {ColumnValueExp("s"), ColumnValueExp("MINUTE"),
-                          ConstantValueExp(Value("UTC"))});
-  EXPECT_FALSE(CompileUtcTimestampTrunc(call->AsFunctionCallExpression()));
 }
 
 TEST_F(RelationalFunctionSweepTest, CivilTimeFractionsLeapSecondsAndErrors) {

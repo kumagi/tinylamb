@@ -134,10 +134,6 @@ bool HasDot(const CN& cn) {
 bool QualMatches(const CN& cn, SV q) {
   return q.empty() || IdentifierEquals(cn.schema, q);
 }
-bool IsPlainTableSource(const Src& s) {
-  return !s.query && !s.unnest && !s.sample && !s.join_condition &&
-         !s.table.empty();
-}
 bool IsPureScalar(const Expr& e) {
   return e && !ContainsQuery(e) && !ContainsAggregate(e) &&
          !ContainsParameterSlot(e);
@@ -984,8 +980,7 @@ StatusOr<bool> TryParallelGroupBy(ER* rt, const Stmt& stmt,
                                   Vec<GroupState>& groups,
                                   AggStates& aggregate_states) {
   const size_t total_rows = input.TotalRows();
-  if (input.HasSpill() || input.HasVirtualNullRowsOnly() ||
-      total_rows < kParallelGroupMinRows) {
+  if (input.HasSpill() || total_rows < kParallelGroupMinRows) {
     return false;
   }
   struct BoundVal {
@@ -1950,11 +1945,9 @@ StatusOr<Relation> Project(Txn& context, const Stmt& statement, Relation input,
     return true;
   };
   const bool stage_a_eligible = build_stage_a();
-  if (stage_a_eligible && !input.HasSpill() &&
-      (!input.HasVirtualNullRowsOnly() ||
-       QueryMemoryBudget::Global().CanReserve(input.TotalRows() * 160))) {
+  if (stage_a_eligible && !input.HasSpill()) {
     RETURN_IF_FAIL(input.EnsureRowsMaterialized());
-    if (!input.HasSpill() && !input.HasVirtualNullRowsOnly()) {
+    if (!input.HasSpill()) {
       const size_t n_rows = input.rows.size();
       const size_t cap = std::min(topn_capacity, n_rows);
       Vec<size_t> prog_keys;
@@ -2091,9 +2084,8 @@ StatusOr<Relation> Project(Txn& context, const Stmt& statement, Relation input,
       }
     }
   }
-  const bool resident_plain = plain_ungrouped && !has_order_by &&
-                              !input.HasSpill() &&
-                              !input.HasVirtualNullRowsOnly();
+  const bool resident_plain =
+      plain_ungrouped && !has_order_by && !input.HasSpill();
   // Resident, duplicate-free column-only projection: transfer row buffers in
   // place instead of allocating a second relation.
   if (resident_plain) {
@@ -3045,162 +3037,6 @@ bool OrderByResolvableOnSchema(const Vec<OrderTerm>& order_by,
   });
 }
 
-// Rewrites single-table 2D self-dominance NOT EXISTS anti-join into an
-// O(n log n) skyline sweep (Lean: SkylineAntiJoin.lean).
-StatusOr<bool> TryApplySkylineAntiJoin(const Stmt& stmt, const ExprVec& preds,
-                                       const Scope* outer, Relation* input) {
-  if (platform::EnvTruthy("TINYLAMB_DISABLE_SKYLINE_ANTIJOIN") ||
-      outer != nullptr || preds.size() != 1 || !preds[0] ||
-      stmt.Sources().size() != 1 || !IsPlainTableSource(stmt.Sources()[0])) {
-    return false;
-  }
-  const Src& outer_src = stmt.Sources()[0];
-  bool expect_neg = true;
-  Expr qe = preds[0];
-  if (qe->Type() == TT::kUnaryExp &&
-      qe->AsUnaryExpression().Op() == UnaryOperation::kNot) {
-    qe = qe->AsUnaryExpression().Child();
-    expect_neg = false;
-  }
-  if (!IsType(qe, TT::kQueryExp)) {
-    return false;
-  }
-  const auto& exists_q = qe->AsQueryExpression();
-  if (!exists_q.Exists() || exists_q.Negated() != expect_neg ||
-      exists_q.Test() || !exists_q.Query()) {
-    return false;
-  }
-  const Stmt& sub = *exists_q.Query();
-  if (sub.Sources().size() != 1 || !sub.WithQueries().empty() ||
-      !sub.UnionAll().empty() || sub.GetSetOperationTree() != nullptr ||
-      sub.Qualify() || HasWindowFunctions(sub) || !sub.GroupBy().empty() ||
-      sub.Having() || !sub.OrderBy().empty() || sub.HasLimit() ||
-      sub.Offset() != 0 || !sub.WhereClause()) {
-    return false;
-  }
-  const Src& inner_src = sub.Sources()[0];
-  if (!IsPlainTableSource(inner_src) || inner_src.table != outer_src.table ||
-      !rg::all_of(sub.SelectList(), [](const NE& it) {
-        return it.expression && OneOf(it.expression->Type(), TT::kConstantValue,
-                                      TT::kColumnValue);
-      })) {
-    return false;
-  }
-  const Str& outer_qual = SourceQual(outer_src);
-  const Str& inner_qual = SourceQual(inner_src);
-  if (outer_qual.empty() || inner_qual.empty() ||
-      IdentifierEquals(outer_qual, inner_qual)) {
-    return false;
-  }
-  const ExprVec sub_preds = SplitConjuncts(sub.WhereClause());
-  if (sub_preds.size() != 2) {
-    return false;
-  }
-  struct Dim {
-    size_t col{0};
-    bool inner_gt{false};
-  };
-  std::array<Dim, 2> dims;
-  for (size_t i = 0; i < 2; ++i) {
-    if (!IsType(sub_preds[i], TT::kBinaryExp)) {
-      return false;
-    }
-    const auto& bin = sub_preds[i]->AsBinaryExpression();
-    if (!OneOf(bin.Op(), BO::kLessThan, BO::kGreaterThan) ||
-        !IsType(bin.Left(), TT::kColumnValue) ||
-        !IsType(bin.Right(), TT::kColumnValue)) {
-      return false;
-    }
-    const CN& lhs = bin.Left()->AsColumnValue().GetColumnName();
-    const CN& rhs = bin.Right()->AsColumnValue().GetColumnName();
-    const bool lhs_in = IdentifierEquals(lhs.schema, inner_qual);
-    if (lhs_in == IdentifierEquals(rhs.schema, inner_qual)) {
-      return false;
-    }
-    const CN& in_col = lhs_in ? lhs : rhs;
-    const CN& out_col = lhs_in ? rhs : lhs;
-    if (!IdentifierEquals(out_col.schema, outer_qual) ||
-        !IdentifierEquals(in_col.name, out_col.name)) {
-      return false;
-    }
-    const auto off = LocalColumnOffset(input->schema, out_col);
-    if (!off || *off >= input->schema.ColumnCount() ||
-        !IsSignedIntOrDate(input->schema.GetColumn(*off))) {
-      return false;
-    }
-    dims[i] = {.col = *off,
-               .inner_gt = lhs_in == (bin.Op() == BO::kGreaterThan)};
-  }
-  if (dims[0].col == dims[1].col) {
-    return false;
-  }
-  RETURN_IF_FAIL(input->FinishSpill());
-  RETURN_IF_FAIL(input->EnsureRowsMaterialized());
-  if (input->HasSpill()) {
-    return false;
-  }
-  const size_t n = input->rows.size();
-  const VT xt = input->schema.GetColumn(dims[0].col).Type();
-  const VT yt = input->schema.GetColumn(dims[1].col).Type();
-  struct Pt {
-    int64_t x{0};
-    int64_t y{0};
-    size_t idx{0};
-  };
-  Vec<Pt> pts;
-  pts.reserve(n);
-  for (size_t i = 0; i < n; ++i) {
-    const Value& xv = input->rows[i][dims[0].col];
-    const Value& yv = input->rows[i][dims[1].col];
-    if (xv.IsNull() || yv.IsNull()) {
-      continue;
-    }
-    if (!IsSignedIntOrDateVal(xv, xt) || !IsSignedIntOrDateVal(yv, yt)) {
-      return false;
-    }
-    pts.push_back({xv.value.int_value, yv.value.int_value, i});
-  }
-  const bool x_gt = dims[0].inner_gt;
-  const bool y_gt = dims[1].inner_gt;
-  const auto y_better = [y_gt](int64_t a, int64_t b) {
-    return y_gt ? a > b : a < b;
-  };
-  rg::sort(pts, [x_gt](const Pt& a, const Pt& b) {
-    return x_gt ? a.x > b.x : a.x < b.x;
-  });
-  Vec<uint8_t> keep(n, 1);
-  bool has_y = false;
-  int64_t best_y = 0;
-  for (size_t i = 0; i < pts.size();) {
-    size_t end = i;
-    bool run_has = has_y;
-    int64_t run_best = best_y;
-    for (; end < pts.size() && pts[end].x == pts[i].x; ++end) {
-      if (has_y && y_better(best_y, pts[end].y)) {
-        keep[pts[end].idx] = 0;
-      }
-      if (!run_has || y_better(pts[end].y, run_best)) {
-        run_best = pts[end].y;
-        run_has = true;
-      }
-    }
-    has_y = run_has;
-    best_y = run_best;
-    i = end;
-  }
-  size_t out_idx = 0;
-  for (size_t ri = 0; ri < n; ++ri) {
-    if (keep[ri] != 0) {
-      if (out_idx != ri) {
-        input->rows[out_idx] = std::move(input->rows[ri]);
-      }
-      ++out_idx;
-    }
-  }
-  input->rows.resize(out_idx);
-  return true;
-}
-
 }  // namespace
 
 StatusOr<Relation> FinishQuery(Txn& context, const Stmt& statement,
@@ -3211,62 +3047,51 @@ StatusOr<Relation> FinishQuery(Txn& context, const Stmt& statement,
   if (apply_where && statement.WhereClause()) {
     const auto filter_begin = std::chrono::steady_clock::now();
     const ExprVec where_preds = SplitConjuncts(statement.WhereClause());
-    bool skyline_applied = false;
+    CompiledScanFilter compiled;
+    bool use_compiled = false;
     if (input.using_columns == nullptr) {
-      ASSIGN_OR_RETURN(
-          bool, applied,
-          TryApplySkylineAntiJoin(statement, where_preds, outer, &input));
-      skyline_applied = applied;
+      const FilterCompileEnv env{.context = &context,
+                                 .outer = outer,
+                                 .ctes = &ctes,
+                                 .input_rows = input.TotalRows(),
+                                 .prebuild_only_exists = false,
+                                 .input_relation = &input};
+      compiled = CompileScanFilter(where_preds, input.schema, &env);
+      use_compiled =
+          !compiled.simple.empty() || !compiled.prebuilt_membership.empty() ||
+          !compiled.disjunctive_branches.empty() ||
+          compiled.residual_bytecode.has_value() || !compiled.residual.empty();
     }
-    if (!skyline_applied) {
-      CompiledScanFilter compiled;
-      bool use_compiled = false;
-      if (input.using_columns == nullptr) {
-        const FilterCompileEnv env{.context = &context,
-                                   .outer = outer,
-                                   .ctes = &ctes,
-                                   .input_rows = input.TotalRows(),
-                                   .prebuild_only_exists = false,
-                                   .input_relation = &input};
-        compiled = CompileScanFilter(where_preds, input.schema, &env);
-        use_compiled = !compiled.simple.empty() ||
-                       !compiled.prebuilt_membership.empty() ||
-                       !compiled.prebuilt_scalar_compare.empty() ||
-                       !compiled.disjunctive_branches.empty() ||
-                       compiled.residual_bytecode.has_value() ||
-                       !compiled.residual.empty();
-      }
-      RETURN_IF_FAIL(input.FinishSpill());
-      Relation filtered = MakeEmptyLike(rt, input);
-      if (use_compiled) {
-        ScopedCorrelatedOuter correlated_outer(context, input);
-        ColumnLookupCache lookup_cache;
-        RETURN_IF_FAIL(ForEachRowStatus(input, [&](const Row& row) -> Status {
-          Status err{Status::kSuccess};
-          if (MatchScanFilter(row, input.schema, compiled, outer, context, ctes,
-                              &err, &lookup_cache)) {
-            filtered.AddRow(row);
-          }
-          return err;
-        }));
-      } else {
-        RETURN_IF_FAIL(ForEachRowStatus(input, [&](const Row& row) -> Status {
-          Scope scope{.row = &row,
-                      .schema = &input.schema,
-                      .outer = outer,
-                      .using_columns = input.using_columns.get()};
-          ASSIGN_OR_RETURN(Value, keep,
-                           TryEvaluate(statement.WhereClause(), scope, nullptr,
-                                       context, ctes));
-          if (Truthy(keep)) {
-            filtered.AddRow(row);
-          }
-          return Status::kSuccess;
-        }));
-      }
-      RETURN_IF_FAIL(filtered.FinishSpill());
-      input = std::move(filtered);
+    RETURN_IF_FAIL(input.FinishSpill());
+    Relation filtered = MakeEmptyLike(rt, input);
+    if (use_compiled) {
+      ScopedCorrelatedOuter correlated_outer(context, input);
+      ColumnLookupCache lookup_cache;
+      RETURN_IF_FAIL(ForEachRowStatus(input, [&](const Row& row) -> Status {
+        Status err{Status::kSuccess};
+        if (MatchScanFilter(row, input.schema, compiled, outer, context, ctes,
+                            &err, &lookup_cache)) {
+          filtered.AddRow(row);
+        }
+        return err;
+      }));
+    } else {
+      RETURN_IF_FAIL(ForEachRowStatus(input, [&](const Row& row) -> Status {
+        Scope scope{.row = &row,
+                    .schema = &input.schema,
+                    .outer = outer,
+                    .using_columns = input.using_columns.get()};
+        ASSIGN_OR_RETURN(Value, keep,
+                         TryEvaluate(statement.WhereClause(), scope, nullptr,
+                                     context, ctes));
+        if (Truthy(keep)) {
+          filtered.AddRow(row);
+        }
+        return Status::kSuccess;
+      }));
     }
+    RETURN_IF_FAIL(filtered.FinishSpill());
+    input = std::move(filtered);
     if (rt != nullptr) {
       rt->filter_ms += ElapsedMs(filter_begin);
     }

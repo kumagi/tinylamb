@@ -302,39 +302,6 @@ TEST_F(ExecutorTest, RelationalPrebuiltScalarCompareMatchesCorrelatedMin) {
   EXPECT_EQ(max_rows[0][0], Value(2));
 }
 
-TEST_F(ExecutorTest, TypedSerialFoldHonorsLimitsAndDeclinesAfterConsumption) {
-  auto reader = rs_->BeginReadOnlyContext();
-  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
-                        reader.GetTable(kTableName));
-  FullScan scan(reader.txn_, *table, 2, false, true, std::nullopt,
-                std::vector<slot_t>{0});
-  size_t count = 0;
-  auto folded =
-      scan.TryFoldTypedBatches([&](size_t, const TypedCellBatch& batch) {
-        count += batch.rows;
-        return Status::kSuccess;
-      });
-  ASSERT_TRUE(folded.HasValue());
-  EXPECT_TRUE(folded.Value());
-  EXPECT_EQ(count, 2U);
-  Row row;
-  EXPECT_FALSE(scan.Next(&row, nullptr));
-  FullScan consumed(reader.txn_, *table, 3, false, true, std::nullopt,
-                    std::vector<slot_t>{0});
-  ASSERT_TRUE(consumed.Next(&row, nullptr));
-  auto declined = consumed.TryFoldTypedBatches(
-      [](size_t, const TypedCellBatch&) { return Status::kSuccess; });
-  ASSERT_TRUE(declined.HasValue());
-  EXPECT_FALSE(declined.Value());
-  EXPECT_TRUE(consumed.Next(&row, nullptr));
-  FullScan unsupported(reader.txn_, *table);
-  auto no = unsupported.TryFoldTypedBatches(
-      [](size_t, const TypedCellBatch&) { return Status::kSuccess; });
-  ASSERT_TRUE(no.HasValue());
-  EXPECT_FALSE(no.Value());
-  EXPECT_TRUE(unsupported.Next(&row, nullptr));
-}
-
 TEST_F(ExecutorTest, TypedGroupingHandlesConstantsEmptyInputAndAverageCasts) {
   RelationalRun(*rs_, "CREATE TABLE ConstantGroups (k STRING, n INT64)");
   RelationalRun(*rs_,

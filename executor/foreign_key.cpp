@@ -1265,29 +1265,6 @@ StatusOr<std::optional<std::string>> FindReferencedParentKey(
   return std::optional<std::string>(std::nullopt);
 }
 
-StatusOr<bool> IsParentKeyReferenced(Table& child, Transaction& txn,
-                                     size_t child_offset,
-                                     const Value& parent_key,
-                                     const std::vector<RowPosition>& ignore) {
-  if (parent_key.IsNull()) {
-    return false;
-  }
-  ASSIGN_OR_RETURN(
-      std::optional<std::string>, ref,
-      FindReferencedParentKey(
-          child, txn, child_offset,
-          [&](const std::function<Status(const Value&)>& emit) -> Status {
-            return emit(parent_key);
-          },
-          [&](const std::function<Status(const RowPosition&)>& emit) -> Status {
-            for (const RowPosition& pos : ignore) {
-              RETURN_IF_FAIL(emit(pos));
-            }
-            return Status::kSuccess;
-          }));
-  return ref.has_value();
-}
-
 Status CancelVacatedKeysByTableScan(
     Table& target, Transaction& txn, size_t parent_offset,
     std::unordered_map<std::string, int64_t>* vacated_counts) {

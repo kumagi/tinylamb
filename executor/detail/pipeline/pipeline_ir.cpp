@@ -11,9 +11,7 @@
 #include "common/platform/process.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/ooc/alloc_safe.hpp"
-#include "executor/detail/ooc/chunk_codec.hpp"
 #include "executor/detail/pipeline/ooc_common.hpp"
-#include "executor/detail/vectorized_chunk_compactor.hpp"
 
 namespace tinylamb {
 
@@ -130,8 +128,6 @@ using SrcPtr = std::shared_ptr<PipelineSource>;
 using OpPtr = std::shared_ptr<PipelineOperator>;
 using OpVec = std::vector<OpPtr>;
 
-alignas(64) std::atomic<uint64_t> g_compacted_flushes{0};
-alignas(64) std::atomic<bool> g_track_compacted_flushes{false};
 thread_local const PipelineExecutor* tl_render_executor = nullptr;
 
 std::string PadIndent(int indent) {
@@ -265,103 +261,17 @@ Status ApplyOperatorChain(PipelineContext* ctx, const OpVec& ops,
   return Status::kSuccess;
 }
 
-class StageBatchConsumer {
- public:
-  StageBatchConsumer(PipelineContext* ctx, PipelineSink* sink, size_t worker_id,
-                     bool single_worker, bool enable_compaction)
-      : ctx_(ctx),
-        sink_(sink),
-        worker_id_(worker_id),
-        single_worker_(single_worker),
-        enable_compaction_(enable_compaction) {}
-
-  Status Emit(const DataChunk& chunk, bool compacted, uint64_t copy_ns) {
-    const auto t0 = enable_compaction_
-                        ? std::chrono::steady_clock::now()
-                        : std::chrono::steady_clock::time_point{};
-    RETURN_IF_FAIL(sink_->Consume(ctx_, worker_id_, chunk));
-    if (enable_compaction_) {
-      const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                          std::chrono::steady_clock::now() - t0)
-                          .count();
-      compactor_ctrl_.ObserveWindow(
-          static_cast<uint64_t>(std::max<int64_t>(1, dt)) + copy_ns,
-          chunk.Size());
-      if (compacted &&
-          g_track_compacted_flushes.load(std::memory_order_relaxed)) {
-        g_compacted_flushes.fetch_add(1, std::memory_order_relaxed);
-      }
-    }
-    if (ctx_->grant.SpillRequested()) {
-      RETURN_IF_FAIL(single_worker_
-                         ? sink_->OnSpillRequested(ctx_)
-                         : sink_->OnSpillRequested(ctx_, worker_id_));
-      (void)ctx_->grant.ReleaseUnusedGrantForReclaim();
-    }
-    return Status::kSuccess;
+Status ConsumeStageBatch(PipelineContext* ctx, PipelineSink* sink,
+                         size_t worker_id, bool single_worker,
+                         const DataChunk& chunk) {
+  RETURN_IF_FAIL(sink->Consume(ctx, worker_id, chunk));
+  if (ctx->grant.SpillRequested()) {
+    RETURN_IF_FAIL(single_worker ? sink->OnSpillRequested(ctx)
+                                 : sink->OnSpillRequested(ctx, worker_id));
+    (void)ctx->grant.ReleaseUnusedGrantForReclaim();
   }
-
-  Status Flush() {
-    if (compact_buf_.Empty()) {
-      return Status::kSuccess;
-    }
-    const Status st =
-        Emit(compact_buf_, compact_sources_ >= 2, pending_copy_ns_);
-    compact_buf_.Reset();
-    compact_sources_ = 0;
-    pending_copy_ns_ = 0;
-    return st;
-  }
-
-  Status Push(DataChunk* batch) {
-    if (!enable_compaction_) {
-      return Emit(*batch, false, 0);
-    }
-    constexpr size_t kMaxPassThroughRows = kDefaultVectorSize / 2;
-    constexpr size_t kMaxBufferedBytes = size_t{256} << 10;
-    const size_t threshold = compactor_ctrl_.CurrentThresholdRows();
-    if (threshold == 0) {
-      return Emit(*batch, false, 0);
-    }
-    auto should_flush = [&]() {
-      return compact_buf_.Size() >= threshold ||
-             EstimateChunkMemoryBytes(compact_buf_) >= kMaxBufferedBytes;
-    };
-    if (!compact_buf_.Empty() &&
-        (compact_buf_.Size() + batch->Size() > kDefaultVectorSize ||
-         EstimateChunkMemoryBytes(compact_buf_) >= kMaxBufferedBytes)) {
-      RETURN_IF_FAIL(Flush());
-    }
-    if (compact_buf_.Empty()) {
-      if (batch->Size() >= threshold || batch->Size() > kMaxPassThroughRows) {
-        return Emit(*batch, false, 0);
-      }
-      std::swap(compact_buf_, *batch);
-      compact_sources_ = 1;
-      pending_copy_ns_ = 0;
-    } else {
-      const auto ct0 = std::chrono::steady_clock::now();
-      compact_buf_.AppendChunk(*batch);
-      const auto cdt = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                           std::chrono::steady_clock::now() - ct0)
-                           .count();
-      pending_copy_ns_ += static_cast<uint64_t>(std::max<int64_t>(0, cdt));
-      ++compact_sources_;
-    }
-    return should_flush() ? Flush() : Status::kSuccess;
-  }
-
- private:
-  PipelineContext* ctx_;
-  PipelineSink* sink_;
-  size_t worker_id_;
-  bool single_worker_;
-  bool enable_compaction_;
-  DataChunk compact_buf_;
-  size_t compact_sources_{0};
-  uint64_t pending_copy_ns_{0};
-  AdaptiveCompactionController compactor_ctrl_{kDefaultVectorSize};
-};
+  return Status::kSuccess;
+}
 
 StatusOr<std::vector<OpVec>> BuildWorkerOpChains(PipelineContext* ctx,
                                                  const OpVec& ops, size_t dop) {
@@ -384,47 +294,6 @@ StatusOr<std::vector<OpVec>> BuildWorkerOpChains(PipelineContext* ctx,
     }
   }
   return worker_ops;
-}
-
-void PlanConcurrentJoinMemory(PipelineContext* ctx,
-                              std::vector<PipelineStage>* stages) {
-  if (ProcessMemoryBudget::Global().OpMemoryOverrideBytes() != 0 ||
-      ctx->grant.Unlimited() || !JoinMemoryPlannerEnabled()) {
-    return;
-  }
-  std::vector<PipelineStage*> join_stages;
-  std::vector<JoinMemoryDemand> demands;
-  size_t other_sinks = 0;
-  bool any_unknown = false;
-  for (PipelineStage& stage : *stages) {
-    if (stage.sink == nullptr) {
-      continue;
-    }
-    if (auto demand = stage.sink->ConcurrentJoinMemoryDemand();
-        demand.has_value()) {
-      any_unknown |= (demand->build_bytes == 0);
-      join_stages.push_back(&stage);
-      demands.push_back(*demand);
-    } else {
-      ++other_sinks;
-    }
-  }
-  if (join_stages.size() < 2 || any_unknown) {
-    return;
-  }
-  const size_t granted = ctx->grant.GrantedBytes();
-  const size_t total_sinks = join_stages.size() + other_sinks;
-  const size_t join_budget =
-      other_sinks == 0 ? granted : (granted / total_sinks) * join_stages.size();
-  if (join_budget == 0) {
-    return;
-  }
-  const JoinMemoryAllocation alloc =
-      AssignConcurrentJoinMemory(demands, join_budget);
-  for (size_t k = 0; k < join_stages.size() && k < alloc.assigned_bytes.size();
-       ++k) {
-    join_stages[k]->sink->SetPlannedMemoryBudget(alloc.assigned_bytes[k]);
-  }
 }
 
 size_t ComputeStageDop(PipelineContext* ctx, const PipelineStage& stage) {
@@ -691,18 +560,11 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
   const bool parallel_pull = dop > 1 && stage->source->SupportsParallelPull();
   RETURN_IF_FAIL(parallel_pull ? stage->source->OpenParallel(ctx_.get(), dop)
                                : stage->source->Open(ctx_.get()));
-  const bool has_selective_operator = std::ranges::any_of(
-      stage->operators,
-      [](const auto& op) { return op != nullptr && !op->IsRowPreserving(); });
-  const bool enable_compaction =
-      has_selective_operator && ChunkCompactionEnabled();
   if (dop == 1) {
     for (const auto& op : stage->operators) {
       RETURN_IF_FAIL(op->Open(ctx_.get()));
     }
     DataChunk batch;
-    StageBatchConsumer consumer(ctx_.get(), stage->sink.get(), 0,
-                                /*single_worker=*/true, enable_compaction);
     bool exhausted = false;
     while (!exhausted) {
       RETURN_IF_FAIL(ctx_->CheckCancelled());
@@ -712,7 +574,6 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
           next_or.GetStatus().GetCode() == StatusCode::kMemoryLimitExceeded) {
         // Cooperative intra-stage reclaim so a memory-bearing source can
         // allocate its next slice.
-        RETURN_IF_FAIL(consumer.Flush());
         RETURN_IF_FAIL(stage->sink->OnSpillRequested(ctx_.get()));
         (void)ctx_->grant.ReleaseUnusedGrantForReclaim();
         batch.Reset();
@@ -726,10 +587,10 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
       }
       RETURN_IF_FAIL(ApplyOperators(stage->operators, &batch, &exhausted));
       if (!batch.Empty()) {
-        RETURN_IF_FAIL(consumer.Push(&batch));
+        RETURN_IF_FAIL(ConsumeStageBatch(ctx_.get(), stage->sink.get(), 0,
+                                         /*single_worker=*/true, batch));
       }
     }
-    RETURN_IF_FAIL(consumer.Flush());
   } else {
     ASSIGN_OR_RETURN(std::vector<OpVec>, worker_ops,
                      BuildWorkerOpChains(ctx_.get(), stage->operators, dop));
@@ -743,8 +604,6 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
       OocQueryScope worker_ooc_scope(&ctx_->ooc_metrics);
       DataChunk batch;
       DataChunk scratch;
-      StageBatchConsumer consumer(ctx_.get(), stage->sink.get(), worker_id,
-                                  /*single_worker=*/false, enable_compaction);
       auto fail_worker = [&](const Status& st) {
         worker_statuses[worker_id] = st;
         stop.store(true, std::memory_order_release);
@@ -791,15 +650,13 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
                 stop.store(true, std::memory_order_release);
               }
               if (!batch.Empty()) {
-                if (const Status st = consumer.Push(&batch); !st.ok()) {
+                if (const Status st = ConsumeStageBatch(
+                        ctx_.get(), stage->sink.get(), worker_id,
+                        /*single_worker=*/false, batch);
+                    !st.ok()) {
                   fail_worker(st);
                   break;
                 }
-              }
-            }
-            if (worker_statuses[worker_id].ok()) {
-              if (const Status st = consumer.Flush(); !st.ok()) {
-                fail_worker(st);
               }
             }
             return Status::kSuccess;
@@ -884,8 +741,6 @@ Status PipelineExecutor::Initialize() {
       stage_descriptions_.resize(graph_.stages.size());
     }
   }
-
-  PlanConcurrentJoinMemory(ctx_.get(), &graph_.stages);
 
   for (size_t i = 0; i + 1 < graph_.stages.size(); ++i) {
     RETURN_IF_FAIL(ExecuteBlockingStage(&graph_.stages[i]));
@@ -1027,19 +882,6 @@ PipelineExecutionMetrics PipelineExecutor::Metrics() const {
     return ctx_->Snapshot();
   }
   return completed_metrics_;
-}
-
-uint64_t PipelineExecutor::CompactedFlushCountForTest() noexcept {
-  return g_compacted_flushes.load(std::memory_order_relaxed);
-}
-
-void PipelineExecutor::ResetCompactedFlushCountForTest() noexcept {
-  g_track_compacted_flushes.store(true, std::memory_order_relaxed);
-  g_compacted_flushes.store(0, std::memory_order_relaxed);
-}
-
-void PipelineExecutor::SetTrackCompactedFlushesForTest(bool enabled) noexcept {
-  g_track_compacted_flushes.store(enabled, std::memory_order_relaxed);
 }
 
 void PipelineExecutor::RenderStageTree(size_t stage_idx, std::ostream& out,

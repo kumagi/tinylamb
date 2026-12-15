@@ -463,15 +463,4 @@ Status ReduceResidentRows(Relation& left, const Relation& right,
   return FilterResidentRows(left, right.rows, inter, all, right.rows.empty());
 }
 
-bool TryConcatenateColumnarUnionAll(Relation& /*left*/, Relation& /*right*/) {
-  return false;
-}
-
-bool TryColumnarSetOperation(Relation& /*left*/, Relation& /*right*/,
-                             SetOperationKind /*op*/) {
-  return false;
-}
-
-bool TryColumnarMultiUnion(span<Relation*> /*inputs*/) { return false; }
-
 }  // namespace tinylamb::relational_detail

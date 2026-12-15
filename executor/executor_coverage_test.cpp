@@ -310,30 +310,16 @@ TEST(ExecutorCoverageTest, SimdComparisonAndValidityBitmapCoverAllOps) {
   EXPECT_TRUE(mask.Empty());
 
   ValidityBitmap a(kCount, false);
-  ValidityBitmap b(kCount, false);
   for (size_t i = 0; i < kCount; ++i) {
     if (i % 2 == 0) {
       a.SetBit(i);
     }
-    if (i % 3 == 0) {
-      b.SetBit(i);
-    }
   }
-  const ValidityBitmap both = a.BitwiseAnd(b);
-  const ValidityBitmap either = a.BitwiseOr(b);
-  const ValidityBitmap inv = ~a;
-  ValidityBitmap mut = a;
-  mut &= b;
-  mut |= a;
-  EXPECT_EQ(inv.CountValid(), kCount - a.CountValid());
-  EXPECT_FALSE(both.AllValid());
-  EXPECT_FALSE(either.NoneValid());
-  std::vector<ValidityBitmap::RowRange> ranges;
-  mut.ToContiguousRanges(&ranges, 10);
-  EXPECT_FALSE(ranges.empty());
+  EXPECT_FALSE(a.AllValid());
+  EXPECT_FALSE(a.NoneValid());
   SelectionVector sel;
-  either.ToSelectionVector(&sel);
-  EXPECT_EQ(sel.Size(), either.CountValid());
+  a.ToSelectionVector(&sel);
+  EXPECT_EQ(sel.Size(), a.CountValid());
 }
 
 TEST(ExecutorCoverageTest, ParallelAggBitwiseStatsAndTlcsDistinctFold) {
@@ -437,7 +423,7 @@ TEST(ExecutorCoverageTest, CompactedIndexOnlyFoldAndParallelBlockAgg) {
   db->DeleteAll();
 }
 
-TEST(ExecutorCoverageTest, ZoneMapAndBlockKleeneAndTrigramBloomFilters) {
+TEST(ExecutorCoverageTest, ZoneMapMergeAndRangeFilters) {
   ZoneMap zm_i;
   EXPECT_FALSE(zm_i.Initialized());
   EXPECT_TRUE(zm_i.MayMatch(BinaryOperation::kEquals, Value(int64_t{1})));
@@ -495,100 +481,6 @@ TEST(ExecutorCoverageTest, ZoneMapAndBlockKleeneAndTrigramBloomFilters) {
   EXPECT_TRUE(
       zm_rev_s.MayMatch(BinaryOperation::kEquals, Value(std::string("m"))));
   zm_s.Merge(zm_d);
-
-  Schema sch(
-      "zm_t",
-      {Column("i", ValueType::kInt64), Column("d", ValueType::kDouble),
-       Column("s", ValueType::kVarChar), Column("dt", ValueType::kDate)});
-  LSTablePageBlock blk;
-  blk.row_count = 4;
-  blk.columns.resize(4);
-  blk.columns[0].type = ValueType::kInt64;
-  blk.columns[0].has_min_max = true;
-  blk.columns[0].has_null = true;
-  blk.columns[0].min_int = 10;
-  blk.columns[0].max_int = 20;
-
-  blk.columns[1].type = ValueType::kDouble;
-  blk.columns[1].has_double_min_max = true;
-  blk.columns[1].min_double = 1.5;
-  blk.columns[1].max_double = 3.5;
-
-  blk.columns[2].type = ValueType::kVarChar;
-  blk.columns[2].has_null = true;
-
-  blk.columns[3].type = ValueType::kDate;
-  blk.columns[3].has_min_max = true;
-  blk.columns[3].min_int = 100;
-  blk.columns[3].max_int = 100;
-
-  Expression i_gt_25 =
-      BinaryExpressionExp(ColumnValueExp("i"), BinaryOperation::kGreaterThan,
-                          ConstantValueExp(Value(int64_t{25})));
-  EXPECT_TRUE(BlockKleeneCanSkip(EvaluateBlockKleene(i_gt_25, sch, blk)));
-
-  Expression d_gt_0 =
-      BinaryExpressionExp(ColumnValueExp("d"), BinaryOperation::kGreaterThan,
-                          ConstantValueExp(Value(0.5)));
-  EXPECT_TRUE(BlockKleeneAllPass(EvaluateBlockKleene(d_gt_0, sch, blk)));
-
-  Expression d_is_null =
-      UnaryExpressionExp(ColumnValueExp("d"), UnaryOperation::kIsNull);
-  EXPECT_EQ(EvaluateBlockKleene(d_is_null, sch, blk), kKleeneF);
-  Expression i_is_notnull =
-      UnaryExpressionExp(ColumnValueExp("i"), UnaryOperation::kIsNotNull);
-  EXPECT_EQ(EvaluateBlockKleene(i_is_notnull, sch, blk), kKleeneTF);
-
-  Expression bool_ops = BinaryExpressionExp(
-      UnaryExpressionExp(
-          UnaryExpressionExp(
-              BinaryExpressionExp(ColumnValueExp("i"),
-                                  BinaryOperation::kLessThan,
-                                  ConstantValueExp(Value(int64_t{5}))),
-              UnaryOperation::kNot),
-          UnaryOperation::kIsTrue),
-      BinaryOperation::kAnd,
-      BinaryExpressionExp(
-          UnaryExpressionExp(ConstantValueExp(Value(int64_t{0})),
-                             UnaryOperation::kIsFalse),
-          BinaryOperation::kOr,
-          InExpressionExp(ColumnValueExp("i"),
-                          {ConstantValueExp(Value(int64_t{1})),
-                           ConstantValueExp(Value(int64_t{99}))})));
-  EXPECT_NE(EvaluateBlockKleene(bool_ops, sch, blk), kKleeneNone);
-
-  Expression abs_pred = BinaryExpressionExp(
-      FunctionCallExp(
-          "ABS",
-          {BinaryExpressionExp(ColumnValueExp("i"), BinaryOperation::kSubtract,
-                               ConstantValueExp(Value(int64_t{100})))}),
-      BinaryOperation::kLessThanEquals, ConstantValueExp(Value(int64_t{5})));
-  EXPECT_TRUE(BlockKleeneCanSkip(EvaluateBlockKleene(abs_pred, sch, blk)));
-
-  Expression nan_cmp = BinaryExpressionExp(
-      ColumnValueExp("d"), BinaryOperation::kNotEquals,
-      ConstantValueExp(Value(std::numeric_limits<double>::quiet_NaN())));
-  EXPECT_EQ(EvaluateBlockKleene(nan_cmp, sch, blk), kKleeneT);
-
-  TrigramBlockSummary tri;
-  tri.AddString("ab");
-  tri.AddString("abcdefg");
-  tri.AddString("a_b");
-  EXPECT_FALSE(CanSkipLikeBlockByTrigrams("%bcd%", tri));
-  EXPECT_TRUE(CanSkipLikeBlockByTrigrams("%xyz%", tri));
-  EXPECT_FALSE(CanSkipLikeBlockByTrigrams("a\\_b%", tri, '\\'));
-
-  BlockBloomSignature b1;
-  b1.Init(4, 0x1234ULL);
-  b1.AddInt64(42);
-  b1.AddNull();
-  BlockBloomSignature b2;
-  b2.Init(4, 0x1234ULL);
-  b2.AddInt64(999);
-  b2.AddNull();
-  EXPECT_FALSE(CanSkipBlockByBloomIntersection(b1, b2, true));
-  b2.AddInt64(42);
-  EXPECT_FALSE(CanSkipBlockByBloomIntersection(b1, b2, false));
 }
 
 TEST(ExecutorCoverageTest, RelationalFastPathsAndTlcsCoverage) {

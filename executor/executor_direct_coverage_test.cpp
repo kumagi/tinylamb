@@ -1093,20 +1093,6 @@ TEST(ExecutorDirectCoverageTest, DirectPlanEmittersLoweringAndSpillCoverage) {
 
 TEST(ExecutorDirectCoverageTest,
      MorselTopNLSTableFoldPipelinePlansAndSetOpsCoverage) {
-  // 1. ColumnVector::AppendBoolBatch (null + unsigned paths).
-  {
-    ColumnVector bv(ValueType::kNull);
-    constexpr std::array<uint8_t, 8> bits = {0, 1, 0, 1, 1, 0, 1, 0};
-    bv.AppendBoolBatch(bits.data(), 8);
-    EXPECT_EQ(bv.Size(), 8U);
-
-    ColumnVector uvec(ValueType::kInt64);
-    uvec.SetUnsigned(true);
-    uvec.Append(Value(int64_t{1}).WithUnsigned());
-    uvec.AppendBoolBatch(bits.data(), 4);
-    EXPECT_EQ(uvec.Size(), 5U);
-  }
-
   const std::string db_name = "dir_morsel_" + RandomString();
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create(db_name));
@@ -1441,7 +1427,6 @@ TEST(ExecutorDirectCoverageTest,
 
   // 1. DataChunk / ColumnVector::AppendRange & AppendIntBatch coverage.
   {
-    constexpr std::array<uint8_t, 65> ones = {1, 0, 1, 0};
     ColumnVector c_int(ValueType::kInt64);
     ColumnVector src_int(ValueType::kInt64);
     std::vector<int64_t> ivals(66);
@@ -1508,8 +1493,7 @@ TEST(ExecutorDirectCoverageTest,
                        nullptr);
     het.AppendIntBatch(ValueType::kDate, false, ivals.data(), inulls.data(), 2,
                        nullptr);
-    het.AppendBoolBatch(ones.data(), 4);
-    EXPECT_EQ(het.Size(), 11U);
+    EXPECT_EQ(het.Size(), 7U);
   }
 
   // 3. Setup tables for:

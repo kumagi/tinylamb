@@ -138,10 +138,6 @@ bool IsInnerLikeSource(const Src& s, bool allow_any_join) {
          s.using_columns.empty() && !ContainsQuery(s.join_condition);
 }
 
-bool IsSignedIntOrDate(const Column& c) {
-  return c.Type() == VT::kDate || (c.Type() == VT::kInt64 && !c.IsUnsigned());
-}
-
 Opt<Stmt> GroupDistinctSetInput(const Stmt& s) {
   if (s.Sources().size() < 2 || !s.GroupBy().empty() ||
       s.SelectList().empty() || s.HasLimit() || s.Offset() != 0 ||
@@ -768,7 +764,6 @@ constexpr auto kRuntimeSizeCounters =
                                  &ER::search_index_postings,
                                  &ER::relation_spills,
                                  &ER::window_input_rows,
-                                 &ER::rank_bounds,
                                  &ER::scan_rows,
                                  &ER::scan_output_rows,
                                  &ER::scan_values_decoded,
@@ -803,9 +798,6 @@ void MergeWorkerRuntimeIntoParent(ER& worker, ER* parent) {
   };
   append_vec(parent->retained_scan_stores, worker.retained_scan_stores);
   append_vec(parent->retained_statements, worker.retained_statements);
-  for (auto& [k, arena] : worker.base_relation_arenas) {
-    parent->base_relation_arenas.emplace(k, std::move(arena));
-  }
   for (auto m : kRuntimeSizeCounters) {
     parent->*m += worker.*m;
   }
@@ -1733,12 +1725,10 @@ Sp<Stmt> TryRestrictGroupedCteByPeerEquijoinDomain(const Stmt& consumer,
     return nullptr;
   }
   const auto visit_peer_cells = [&](auto&& handle_value) -> bool {
-    return best_peer_rel->HasVirtualNullRowsOnly() ||
-           rg::all_of(best_peer_rel->InMemoryRows(), [&](const Row& row) {
-             return best_peer_slot >= row.Size() ||
-                    row[best_peer_slot].IsNull() ||
-                    handle_value(row[best_peer_slot]);
-           });
+    return rg::all_of(best_peer_rel->InMemoryRows(), [&](const Row& row) {
+      return best_peer_slot >= row.Size() || row[best_peer_slot].IsNull() ||
+             handle_value(row[best_peer_slot]);
+    });
   };
   const VT pvt = best_peer_rel->schema.GetColumn(best_peer_slot).Type();
   ExprVec in_items;
@@ -2071,50 +2061,15 @@ StatusOr<Sp<Relation>> EnsureReusableBaseCache(Txn& context, Table& table,
   if (auto cached = rt->base_relations.find(cache_key);
       cached != rt->base_relations.end()) {
     ++rt->base_scan_cache_hits;
-    MaterializeCacheRowsIfNeeded(cache_key, cached->second.get(), rt);
     return cached->second;
   }
   Relation cache_rel(rt);
   cache_rel.schema = scan_schema;
-  Sp<BaseRelationArena> arena;
-  if (!::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_AGG_ARENA") &&
-      scan_schema.ColumnCount() > 0) {
-    bool all_fixed = true;
-    for (slot_t i = 0; i < scan_schema.ColumnCount(); ++i) {
-      if (!IsSignedIntOrDate(scan_schema.GetColumn(i))) {
-        all_fixed = false;
-        break;
-      }
-    }
-    if (all_fixed) {
-      arena = std::make_shared<BaseRelationArena>();
-      arena->stride = scan_schema.ColumnCount();
-      arena->null_bits.resize(arena->stride);
-    }
-  }
-  Vec<int64_t> cell_buf;
-  Vec<uint8_t> null_buf;
-  if (arena != nullptr) {
-    cell_buf.resize(arena->stride);
-    null_buf.resize(arena->stride);
-  }
   Iterator it = BeginProjectedScan(table, context.txn_, projection, nullptr);
   while (it.IsValid()) {
     Row& row = *it;
     RETURN_IF_FAIL(it.GetStatus());
     RecordScanCounters(rt, table_schema, scan_schema);
-    if (arena != nullptr) {
-      if (row.values_.size() != arena->stride) {
-        arena.reset();
-      } else {
-        for (size_t c = 0; c < arena->stride; ++c) {
-          const Value& v = row.values_[c];
-          cell_buf[c] = v.value.int_value;
-          null_buf[c] = v.IsNull() ? 1 : 0;
-        }
-        arena->AppendRun(cell_buf.data(), null_buf.data(), 1);
-      }
-    }
     cache_rel.AddRow(std::move(row));
     ++it;
   }
@@ -2123,9 +2078,6 @@ StatusOr<Sp<Relation>> EnsureReusableBaseCache(Txn& context, Table& table,
   cache_rel.FreezeSharedRows();
   auto rel_ptr = std::make_shared<Relation>(std::move(cache_rel));
   rt->base_relations.emplace(cache_key, rel_ptr);
-  if (arena != nullptr && arena->rows == rel_ptr->InMemoryRows().size()) {
-    rt->base_relation_arenas.emplace(cache_key, std::move(arena));
-  }
   return rel_ptr;
 }
 
@@ -3003,22 +2955,11 @@ using ER = ExecutionRuntime;
 using Stmt = SelectStatement;
 using Expr = Expression;
 
-Status StreamRelationNextBatch(const Schema& output_schema,
-                               size_t* virtual_null_rows, Vec<Row>* rows,
-                               size_t* offset, Vec<Sp<SpillFile>>* spill_files,
+Status StreamRelationNextBatch(Vec<Row>* rows, size_t* offset,
+                               Vec<Sp<SpillFile>>* spill_files,
                                size_t* spill_file_idx,
                                Opt<SpillFile::RowReader>* spill_reader,
                                DataChunk* destination, size_t max_rows) {
-  if (*virtual_null_rows > 0) {
-    const size_t take =
-        std::min(*virtual_null_rows, max_rows - destination->Size());
-    Row null_row(Vec<Value>(output_schema.ColumnCount(), Value()));
-    for (size_t i = 0; i < take; ++i) {
-      destination->Append(null_row);
-    }
-    *virtual_null_rows -= take;
-    return Status::kSuccess;
-  }
   while (destination->Size() < max_rows && *offset < rows->size()) {
     destination->Append(std::move((*rows)[(*offset)++]));
   }
@@ -3048,24 +2989,19 @@ Status StreamRelationNextBatch(const Schema& output_schema,
 }
 
 Status AttachRelationResult(Relation& result, Schema* output_schema,
-                            size_t* total_rows, size_t* virtual_null_rows,
-                            Vec<Row>* rows, Vec<Sp<SpillFile>>* spill_files) {
+                            size_t* total_rows, Vec<Row>* rows,
+                            Vec<Sp<SpillFile>>* spill_files) {
   RETURN_IF_FAIL(result.FinishSpill());
   *output_schema = result.schema;
   *total_rows = result.TotalRows();
-  if (result.HasVirtualNullRowsOnly()) {
-    *virtual_null_rows = std::exchange(result.virtual_null_rows, 0);
-    return Status::kSuccess;
-  }
   return result.TakeRowAndSpillBacking(rows, spill_files);
 }
 
 template <typename InitFn, typename FailFn>
-size_t RunStreamBatch(InitFn&& init_fn, bool& initialized, const Schema& schema,
-                      size_t* vnull, Vec<Row>* rows, size_t* offset,
-                      Vec<Sp<SpillFile>>* spills, size_t* spill_idx,
-                      Opt<SpillFile::RowReader>* reader, DataChunk* dst,
-                      size_t max_rows, FailFn&& fail_fn) {
+size_t RunStreamBatch(InitFn&& init_fn, bool& initialized, Vec<Row>* rows,
+                      size_t* offset, Vec<Sp<SpillFile>>* spills,
+                      size_t* spill_idx, Opt<SpillFile::RowReader>* reader,
+                      DataChunk* dst, size_t max_rows, FailFn&& fail_fn) {
   if (!initialized) {
     const Status st = init_fn();
     initialized = true;
@@ -3074,8 +3010,8 @@ size_t RunStreamBatch(InitFn&& init_fn, bool& initialized, const Schema& schema,
       return 0;
     }
   }
-  const Status st = StreamRelationNextBatch(schema, vnull, rows, offset, spills,
-                                            spill_idx, reader, dst, max_rows);
+  const Status st = StreamRelationNextBatch(rows, offset, spills, spill_idx,
+                                            reader, dst, max_rows);
   if (st != Status::kSuccess) {
     fail_fn(st);
     return 0;
@@ -3105,10 +3041,9 @@ class GroupedFinishExecutor final : public ExecutorBase {
     if (max_rows == 0) {
       return 0;
     }
-    return RunStreamBatch([&] { return Initialize(); }, initialized_,
-                          output_schema_, &virtual_null_rows_, &rows_, &offset_,
-                          &spill_files_, &spill_file_idx_, &spill_reader_,
-                          destination, max_rows,
+    return RunStreamBatch([&] { return Initialize(); }, initialized_, &rows_,
+                          &offset_, &spill_files_, &spill_file_idx_,
+                          &spill_reader_, destination, max_rows,
                           [&](const Status& st) { FailWith(st); });
   }
   void Dump(std::ostream& output, int indent) const override {
@@ -3183,8 +3118,8 @@ class GroupedFinishExecutor final : public ExecutorBase {
     ASSIGN_OR_RETURN(Relation, result,
                      (FinishQuery(*context_, *statement_, std::move(input),
                                   nullptr, {}, false)));
-    return AttachRelationResult(result, &output_schema_, &total_rows_,
-                                &virtual_null_rows_, &rows_, &spill_files_);
+    return AttachRelationResult(result, &output_schema_, &total_rows_, &rows_,
+                                &spill_files_);
   }
   Txn* context_;
   Sp<PlanBase> core_plan_;
@@ -3196,7 +3131,6 @@ class GroupedFinishExecutor final : public ExecutorBase {
   size_t spill_file_idx_{0};
   Opt<SpillFile::RowReader> spill_reader_;
   Schema output_schema_;
-  size_t virtual_null_rows_{0};
   size_t offset_{0};
   size_t total_rows_{0};
   bool initialized_{false};
@@ -3249,11 +3183,9 @@ Status RelationalExecutor::Initialize() {
   spill_files_.clear();
   spill_file_idx_ = 0;
   spill_reader_.reset();
-  virtual_null_rows_ = 0;
   offset_ = 0;
-  RETURN_IF_FAIL(AttachRelationResult(result, &output_schema_,
-                                      &total_row_count_, &virtual_null_rows_,
-                                      &rows_, &spill_files_));
+  RETURN_IF_FAIL(AttachRelationResult(
+      result, &output_schema_, &total_row_count_, &rows_, &spill_files_));
   hash_joins_ = result.hash_joins;
   hybrid_hash_joins_ = result.hybrid_hash_joins;
   in_memory_hash_joins_ = result.in_memory_hash_joins;
@@ -3285,10 +3217,9 @@ size_t RelationalExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
   if (!GetStatus().ok() || max_rows == 0) {
     return 0;
   }
-  return RunStreamBatch([&] { return Initialize(); }, initialized_,
-                        output_schema_, &virtual_null_rows_, &rows_, &offset_,
-                        &spill_files_, &spill_file_idx_, &spill_reader_,
-                        destination, max_rows,
+  return RunStreamBatch([&] { return Initialize(); }, initialized_, &rows_,
+                        &offset_, &spill_files_, &spill_file_idx_,
+                        &spill_reader_, destination, max_rows,
                         [&](const Status& st) { FailWith(st); });
 }
 
@@ -3367,7 +3298,6 @@ void RelationalExecutor::Dump(std::ostream& output, int /*indent*/) const {
   kv("window_ms", rt.window_ms);
   kv("window_layout_ms", rt.window_layout_ms);
   kv("window_input_rows", rt.window_input_rows);
-  kv("rank_bounds", rt.rank_bounds);
   kv("deferred_materialize_ms", rt.deferred_materialize_ms);
   kv("scan_values_decoded", rt.scan_values_decoded);
   kv("scan_values_available", rt.scan_values_available);

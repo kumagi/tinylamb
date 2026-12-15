@@ -22,7 +22,6 @@
 namespace tinylamb {
 class Table;
 class Transaction;
-struct TypedCellBatch;
 struct Row;
 struct RowPosition;
 
@@ -49,10 +48,7 @@ class FullScan : public ExecutorBase {
   size_t NextBatch(DataChunk* destination,
                    size_t max_rows = kDefaultVectorSize) override;
   void Dump(std::ostream& o, int indent) const override;
-  StatusOr<bool> TryFoldTypedBatches(
-      const std::function<Status(size_t, const TypedCellBatch&)>& consume);
   [[nodiscard]] const Schema& OutputSchema() const { return output_schema_; }
-  [[nodiscard]] bool WasTypedFolded() const { return typed_folded_; }
   // Accepts a dynamic join filter published by the hash join this scan probes
   // for. `column` is an output-schema slot (translated through `projection_`
   // to a table-schema slot when projected) and the rejection happens inside
@@ -89,7 +85,6 @@ class FullScan : public ExecutorBase {
   // consumed rows, and installing a filter could only prune them retroactively.
   mutable std::mutex state_mutex_;
   bool started_{false};
-  bool typed_folded_{false};
   // Owns the group so the iterator's raw pointer stays valid for its lifetime.
   std::shared_ptr<const RuntimeFilterGroup> runtime_filter_;
   slot_t runtime_filter_column_{0};

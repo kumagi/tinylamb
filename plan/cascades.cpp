@@ -952,7 +952,7 @@ std::string PredicateTag(const OptExpr& p) {
 }
 std::shared_ptr<AggregateExpression> CloneAggregate(
     const AggregateExpression& s, bool distinct,
-    std::optional<Expr> child_override) {
+    const std::optional<Expr>& child_override) {
   auto c = std::make_shared<AggregateExpression>(
       s.GetType(), child_override.value_or(s.Child()), distinct);
   c->SetNullHandling(s.GetNullHandling());
@@ -1052,22 +1052,6 @@ bool RelationHasNonBinaryCollation(const Memo& m, const std::string& rel) {
     }
   }
   return false;
-}
-bool IsSameTable(const std::string& t1, const std::string& t2) {
-  if (t1 == t2 || t1.empty() || t2.empty()) {
-    return t1 == t2;
-  }
-  auto strip = [](std::string_view s) {
-    const size_t p = s.rfind('_');
-    if (p != std::string_view::npos && p + 1 < s.size() &&
-        rg::all_of(s.substr(p + 1),
-                   [](unsigned char c) { return std::isdigit(c) != 0; })) {
-      return s.substr(0, p);
-    }
-    return s;
-  };
-  const auto b1 = strip(t1);
-  return !b1.empty() && b1 == strip(t2);
 }
 bool ColumnIsDeclaredNonNull(const Memo& m, const std::string& rel,
                              const Col& col) {
@@ -1397,7 +1381,6 @@ bool Memo::CutConnected(uint64_t left_mask, uint64_t within) const {
   }
   return false;
 }
-bool Memo::JoinGraphDisconnected() const { return !JoinGraphConnected(); }
 bool Memo::JoinGraphConnected() const {
   uint64_t all = 0;
   for (const auto& [rel, idx] : relation_index_) {
@@ -1716,18 +1699,6 @@ bool Memo::AddExpression(GroupId g, LE expr) {
   }
   return r.Value();
 }
-StatusOr<const Group*> Memo::TryGet(GroupId g) const {
-  return g >= groups_.size()
-             ? StatusOr<const Group*>(StatusError(StatusCode::kInvalidArgument,
-                                                  "memo group out of range"))
-             : StatusOr<const Group*>(&groups_[g]);
-}
-StatusOr<Group*> Memo::TryGet(GroupId g) {
-  return g >= groups_.size()
-             ? StatusOr<Group*>(StatusError(StatusCode::kInvalidArgument,
-                                            "memo group out of range"))
-             : StatusOr<Group*>(&groups_[g]);
-}
 const Group& Memo::Get(GroupId g) const {
   if (g >= groups_.size()) {
     throw std::out_of_range("memo group out of range");
@@ -1770,11 +1741,6 @@ bool IsStrictOnRelations(const Expr& e, const StrVec& relations) {
 bool ExpressionRejectsNullsOnRelations(const Expr& e, const StrVec& relations) {
   return ExpressionRejectsNullsWhere(
       e, [&](const Col& c) { return Has(relations, c.schema); }, false);
-}
-bool IsStrictOnColumn(const Expr& e, const std::string& name) {
-  return IsNullStrictWhere(
-      e, [&](const Col& c) { return c.name == name || c.ToString() == name; },
-      false);
 }
 bool ExpressionRejectsNullsOnColumn(const Expr& e, const std::string& name) {
   return ExpressionRejectsNullsWhere(
@@ -1832,7 +1798,7 @@ void EnumerateJoinGroup(Memo& m, GroupId g, const LE& e) {
     gbit[i] = m.RelationMask({rels[i]});
   }
   if (!connected) {
-    const bool prune = !m.JoinGraphDisconnected();
+    const bool prune = m.JoinGraphConnected();
     const uint64_t lim = uint64_t{1} << n;
     for (uint64_t loc = 1, em = 0; loc + 1 < lim && em < 2048 && !hit_cap();
          loc += 2) {
@@ -2401,7 +2367,7 @@ void AddJoinAssociativity(const Bindings& b, Memo& m, GroupId g, const LE& e,
   }
   const Group& a = m.Get(b.at(la));
   const Group& c = m.Get(b.at(ra));
-  if (!m.JoinGraphDisconnected()) {
+  if (m.JoinGraphConnected()) {
     const uint64_t mask = a.relation_mask | c.relation_mask;
     if (mask != 0 && !m.InducedSubgraphConnected(mask)) {
       return;

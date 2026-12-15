@@ -819,8 +819,6 @@ void ExternalSorter::Reset() noexcept {
   final_streams_.clear();
   ClearAndRelease(&key_refresh_cells_);
   ClearAndRelease(&key_refresh_present_);
-  ClearAndRelease(&next_chunk_pushback_);
-  next_chunk_pushback_idx_ = 0;
   DropRunSegments();
   ClearAndRelease(&run_rows_);
   ClearAndRelease(&in_mem_order_);
@@ -1414,16 +1412,6 @@ StatusOr<bool> ExternalSorter::NextRow(Row* row_out) {
     return false;
   }
 
-  if (next_chunk_pushback_idx_ < next_chunk_pushback_.size()) {
-    *row_out = std::move(next_chunk_pushback_[next_chunk_pushback_idx_++]);
-    ++emitted_rows_;
-    if (next_chunk_pushback_idx_ == next_chunk_pushback_.size()) {
-      ClearAndRelease(&next_chunk_pushback_);
-      next_chunk_pushback_idx_ = 0;
-    }
-    return true;
-  }
-
   if (!spilled_) {
     const size_t n =
         in_mem_order_.empty() ? run_rows_.size() : in_mem_order_.size();
@@ -1485,79 +1473,6 @@ StatusOr<bool> ExternalSorter::NextRow(Row* row_out) {
     close_final();
   }
   return true;
-}
-
-StatusOr<bool> ExternalSorter::NextChunk(DataChunk* chunk_out,
-                                         size_t max_rows) {
-  if (chunk_out == nullptr || max_rows == 0) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "invalid arguments in ExternalSorter::NextChunk");
-  }
-  return RunAllocSafeWithRollback(
-      [&]() -> StatusOr<bool> {
-        chunk_out->Reset();
-        const bool reusing_pushback =
-            (next_chunk_pushback_idx_ == next_chunk_pushback_.size());
-        std::vector<Row> staged;
-        if (reusing_pushback) {
-          staged.swap(next_chunk_pushback_);
-          staged.clear();
-          next_chunk_pushback_idx_ = 0;
-        }
-        ScopeExit restore_scratch([&]() noexcept {
-          if (reusing_pushback) {
-            staged.clear();
-            next_chunk_pushback_.swap(staged);
-            next_chunk_pushback_idx_ = 0;
-          }
-        });
-        const size_t reserve_rows =
-            std::min<size_t>(max_rows, kDefaultVectorSize);
-        if (staged.capacity() < reserve_rows) {
-          staged.reserve(reserve_rows);
-        }
-        auto restore_to_pushback = [&]() {
-          const size_t restored = staged.size();
-          for (size_t j = next_chunk_pushback_idx_;
-               j < next_chunk_pushback_.size(); ++j) {
-            staged.push_back(std::move(next_chunk_pushback_[j]));
-          }
-          restore_scratch.Release();
-          next_chunk_pushback_ = std::move(staged);
-          next_chunk_pushback_idx_ = 0;
-          emitted_rows_ -= restored;
-          chunk_out->Reset();
-        };
-        Row row;
-        while (staged.size() < max_rows) {
-          StatusOr<bool> next = NextRow(&row);
-          if (!next.HasValue()) {
-            if (!staged.empty()) {
-              restore_to_pushback();
-            } else {
-              chunk_out->Reset();
-            }
-            return next.GetStatus();
-          }
-          if (!next.Value()) {
-            break;
-          }
-          staged.push_back(std::move(row));
-        }
-        RETURN_IF_FAIL(RunAllocSafeWithRollback(
-            [&]() -> Status {
-              for (const Row& r : staged) {
-                chunk_out->Append(r);
-              }
-              return Status::kSuccess;
-            },
-            restore_to_pushback,
-            "ExternalSorter NextChunk append out of memory",
-            StatusCode::kTooBigData));
-        return !chunk_out->Empty();
-      },
-      [&]() noexcept { chunk_out->Reset(); },
-      "ExternalSorter NextChunk out of memory", StatusCode::kTooBigData);
 }
 
 }  // namespace tinylamb

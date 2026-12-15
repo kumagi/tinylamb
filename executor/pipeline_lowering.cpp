@@ -21,7 +21,6 @@
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/pipeline/ooc_common.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
-#include "executor/detail/polar_adaptive_router.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/full_scan.hpp"
 #include "executor/index_only_scan.hpp"
@@ -2064,19 +2063,14 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
                  !EnvOff("TINYLAMB_DISABLE_WORKER_SCAN_FILTER") &&
                  !ContainsQuery(sel->Predicate()) && BytecodeEnabled()) {
         vector<Expression> conjuncts = SplitConjuncts(sel->Predicate());
-        const bool use_polar =
-            PolarRouterEnabled() && conjuncts.size() >= 2 &&
-            conjuncts.size() <= PolarAdaptiveRouter::kMaxPredicates;
-        if (!use_polar) {
-          auto filter = relational_detail::CompileScanFilter(
-              conjuncts, sel->Src()->GetSchema());
-          auto programs = relational_detail::CompileWorkerFilter(
-              filter, sel->Src()->GetSchema());
-          if (programs.complete) {
-            ptss->SetRowFilter(std::move(conjuncts), std::move(filter),
-                               std::move(programs));
-            enforced = true;
-          }
+        auto filter = relational_detail::CompileScanFilter(
+            conjuncts, sel->Src()->GetSchema());
+        auto programs = relational_detail::CompileWorkerFilter(
+            filter, sel->Src()->GetSchema());
+        if (programs.complete) {
+          ptss->SetRowFilter(std::move(conjuncts), std::move(filter),
+                             std::move(programs));
+          enforced = true;
         }
       }
     }

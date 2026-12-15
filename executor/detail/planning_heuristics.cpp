@@ -375,8 +375,7 @@ bool MapsToExactEqualityKey(const Schema& l, const Schema& r, const Expr& p,
 }
 
 StatusOr<bool> HasCollatedJoinColumn(const Relation& rel, size_t col) {
-  if (rel.schema.GetColumn(col).Type() != VT::kVarChar ||
-      rel.HasVirtualNullRowsOnly()) {
+  if (rel.schema.GetColumn(col).Type() != VT::kVarChar) {
     return false;
   }
   auto hit = [col](const Row& r) {
@@ -416,7 +415,7 @@ namespace {
 
 bool SideHasMixedKeyType(const Relation& rel, bool is_l,
                          const std::vector<EqualityKey>& keys) {
-  if (rel.HasSpill() || rel.HasVirtualNullRowsOnly()) {
+  if (rel.HasSpill()) {
     return false;
   }
   const auto rows = rel.InMemoryRows();
@@ -741,8 +740,7 @@ bool CanBorrowJoinKeys(const Relation& a, const Relation& b,
                        const std::vector<slot_t>& b_columns,
                        const std::vector<int64_t>& a_biases,
                        const std::vector<int64_t>& b_biases) {
-  if (a.HasSpill() || b.HasSpill() || a.HasVirtualNullRowsOnly() ||
-      b.HasVirtualNullRowsOnly() || a_columns.empty() ||
+  if (a.HasSpill() || b.HasSpill() || a_columns.empty() ||
       a_columns.size() != b_columns.size()) {
     return false;
   }
@@ -1068,10 +1066,6 @@ template <typename KeyFn>
 Status SampleEstimateKeys(const Relation& rel, const std::vector<slot_t>& cols,
                           size_t stride, size_t spill_lim, size_t* sampled,
                           size_t* nn, const bool* stop, KeyFn&& on_key) {
-  if (rel.HasVirtualNullRowsOnly()) {
-    *sampled += CeilDiv(rel.virtual_null_rows, std::max<size_t>(1, stride));
-    return Status::kSuccess;
-  }
   std::string buf;
   auto on_row = [&](const Row& r) {
     if (stop != nullptr && *stop) {
@@ -1739,7 +1733,7 @@ StatusOr<Relation> HybridHashJoin(
     const std::function<bool(const Row&)>& matches, bool left_join,
     size_t* join_comparisons, bool null_safe, bool right_join) {
   size_t build_est = 0;
-  if (right.HasSpill() || right.HasVirtualNullRowsOnly()) {
+  if (right.HasSpill()) {
     build_est = SaturatingMul(right.TotalRows(), 128);
   } else {
     for (const Row& r : right.InMemoryRows()) {

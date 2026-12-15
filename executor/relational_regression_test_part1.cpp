@@ -377,26 +377,6 @@ TEST_F(RelationalRegressionTest, StringColumnFiltersCompareTimestampInstants) {
       Row({Value("plain"), Value("plain")}), Row({Value("plain"), Value()})};
   source.rows = rows;
 
-  BaseRelationArena arena;
-  arena.stride = 2;
-  arena.slot_types = {ValueType::kVarChar, ValueType::kVarChar};
-  arena.null_bits.resize(2);
-  arena.varchars.resize(2);
-  for (const Row& row : rows) {
-    const std::array<int64_t, 2> cells{};
-    const std::array<uint8_t, 2> nulls{static_cast<uint8_t>(row[0].IsNull()),
-                                       static_cast<uint8_t>(row[1].IsNull())};
-    arena.AppendRun(cells.data(), nulls.data(), 1);
-    for (size_t column = 0; column < 2; ++column) {
-      auto& run = arena.varchars[column];
-      if (!row[column].IsNull()) {
-        const std::string_view value = row[column].value.varchar_value;
-        run.bytes.insert(run.bytes.end(), value.begin(), value.end());
-      }
-      run.ends.push_back(run.bytes.size());
-    }
-  }
-
   for (const BinaryOperation op :
        {BinaryOperation::kEquals, BinaryOperation::kLessThan}) {
     const auto filter = CompileScanFilter(
@@ -414,18 +394,6 @@ TEST_F(RelationalRegressionTest, StringColumnFiltersCompareTimestampInstants) {
         matched.push_back(row);
       }
     }
-    EXPECT_EQ(matched, expected);
-
-    Relation arena_result;
-    arena_result.schema = source.schema;
-    Status error{Status::kSuccess};
-    ASSERT_TRUE(TryFilterArenaCache(context, arena, source.schema, &filter,
-                                    &source.schema, nullptr, {}, nullptr,
-                                    &arena_result, &error));
-    ASSERT_SUCCESS(error);
-    matched.clear();
-    ASSERT_SUCCESS(arena_result.ForEachRow(
-        [&](const Row& row) { matched.push_back(row); }));
     EXPECT_EQ(matched, expected);
   }
 }
@@ -537,63 +505,6 @@ TEST_F(RelationalRegressionTest, BoundedTraversalEarlyExitLeavesTailWritable) {
     EXPECT_EQ(keys[i], static_cast<int64_t>(i));
   }
   EXPECT_EQ(keys.back(), 999);
-}
-
-TEST_F(RelationalRegressionTest, AuditArenaFilterPreservesRowOrder) {
-  auto context = rs_->BeginContext();
-  std::atomic<size_t> active{0};
-  ScopedQueryParallelismBudget budget(&active, 2);
-  struct RestoreBudget {
-    RestoreBudget() = default;
-    RestoreBudget(const RestoreBudget&) = delete;
-    RestoreBudget& operator=(const RestoreBudget&) = delete;
-    RestoreBudget(RestoreBudget&&) = delete;
-    RestoreBudget& operator=(RestoreBudget&&) = delete;
-    size_t limit = QueryMemoryBudget::Global().Limit();
-    ~RestoreBudget() { QueryMemoryBudget::Global().ResetForTest(limit); }
-  } restore;
-  for (bool spill_rows : {false, true}) {
-    QueryMemoryBudget::Global().ResetForTest(spill_rows ? 65536
-                                                        : restore.limit);
-    relational_detail::BaseRelationArena arena;
-    arena.stride = 2;
-    arena.slot_types = {ValueType::kInt64, ValueType::kInt64};
-    arena.null_bits.resize(2);
-    constexpr size_t kRows = 40000;
-    std::vector<int64_t> cells(kRows * 2);
-    std::vector<uint8_t> nulls(kRows * 2, 0);
-    for (size_t i = 0; i < kRows; ++i) {
-      cells[i * 2] = static_cast<int64_t>(i);
-      cells[(i * 2) + 1] = (i % 7 == 3) ? 0 : 1;
-    }
-    arena.AppendRun(cells.data(), nulls.data(), kRows);
-    const Schema schema(
-        "f", {Column("k", ValueType::kInt64), Column("d", ValueType::kInt64)});
-    relational_detail::CompiledScanFilter filter;
-    filter.disjunctive_branches.resize(2);
-    filter.disjunctive_branches[0].residual.push_back(BinaryExpressionExp(
-        ConstantValueExp(Value(1)), BinaryOperation::kDivide,
-        ColumnValueExp(ColumnName("d"))));
-    // Same deferred-row shape as AuditParallelFilterPreservesDeferredRowOrder:
-    // `1/d` errors on d == 0 rows, which the empty second OR branch masks;
-    // workers defer those rows and the merge must reinsert them in place.
-    relational_detail::Relation result;
-    result.schema = schema;
-    Status error{Status::kSuccess};
-    ASSERT_TRUE(relational_detail::TryFilterArenaCache(
-        context, arena, schema, &filter, &schema, nullptr, {}, nullptr, &result,
-        &error));
-    ASSERT_SUCCESS(error);
-    ASSERT_SUCCESS(result.FinishSpill());
-    if (spill_rows) {
-      EXPECT_TRUE(result.HasSpill());
-    }
-    size_t count = 0;
-    ASSERT_SUCCESS(result.ForEachRow([&](const Row& row) {
-      EXPECT_EQ(row[0].value.int_value, static_cast<int64_t>(count++));
-    }));
-    EXPECT_EQ(count, kRows);
-  }
 }
 
 TEST_F(RelationalRegressionTest,

@@ -17,8 +17,8 @@ Namespace `relational_detail`. Promotion to a real layer is an open item.
   It also owns the *grouped* key contract: `CanonicalDistinctValue` plus
   `GroupKeyEqual` / `GroupKeyTransparentHash` / `GroupKeyMap` (NULL is one
   group, NaN one peer, -0 folds, a case-insensitive key folds), shared by the
-  relational grouping loop and the physical grouped aggregation shapes
-  (`executor/grouped_aggregate.hpp`) so both agree on "the same group".
+  relational grouping loop and the pipeline grouped aggregation sink
+  (`OocGroupAggSink` in `pipeline/`) so both agree on "the same group".
 - `scan_filter.{hpp,cpp}` — `CompiledScanFilter` (+ residual bytecode):
   `Match/LoadSource/FilterRelation`. `LoadSource` takes an optional
   `ScanRuntimeFilter` (group + projected column + comparison domain), the

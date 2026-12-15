@@ -49,13 +49,9 @@ using relational_detail::FastLikeMatch;
 using relational_detail::FlatIntSet;
 using relational_detail::IsNonThrowingScanComparison;
 using relational_detail::MatchPrebuiltMembership;
-using relational_detail::MatchPrebuiltScalarCompare;
-using relational_detail::MatchPrefixIn;
 using relational_detail::MatchSimpleCompare;
 using relational_detail::PrebuiltMembershipPredicate;
-using relational_detail::PrebuiltScalarComparePredicate;
 using relational_detail::SimpleComparePredicate;
-using relational_detail::TryCompilePrefixIn;
 using relational_detail::TryCompileSimpleCompare;
 using relational_detail::TryDecideConstantConjunct;
 
@@ -576,34 +572,6 @@ TEST(ScanFilterTest, CoalesceComparisonDropsOnlyRejectingFallbacks) {
   EXPECT_TRUE(TryCompileSimpleCompare(a, schema));
 }
 
-TEST(ScanFilterTest, TryCompileAndMatchPrefixIn) {
-  const Schema schema = MakeTestSchema();
-  const Expression substr_call = FunctionCallExp(
-      "SUBSTR", {ColumnValueExp(ColumnName("code")), ConstantValueExp(Value(1)),
-                 ConstantValueExp(Value(2))});
-  const Expression in_expr = std::make_shared<InExpression>(
-      substr_call, std::vector<Expression>{ConstantValueExp(Value("13")),
-                                           ConstantValueExp(Value("31")),
-                                           ConstantValueExp(Value("23"))});
-
-  auto prefix_in = TryCompilePrefixIn(in_expr, schema);
-  if (!prefix_in.has_value()) {
-    ADD_FAILURE() << "expected value";
-    return;
-  }
-  EXPECT_EQ(prefix_in->column, 2U);
-  ASSERT_EQ(prefix_in->prefixes.size(), 3U);
-
-  EXPECT_TRUE(MatchPrefixIn(
-      Row({Value(1), Value(1.0), Value("31-555-1234"), Value(1)}), *prefix_in));
-  EXPECT_FALSE(MatchPrefixIn(
-      Row({Value(1), Value(1.0), Value("99-555-1234"), Value(1)}), *prefix_in));
-  EXPECT_FALSE(MatchPrefixIn(Row({Value(1), Value(1.0), Value("3"), Value(1)}),
-                             *prefix_in));  // shorter than prefix
-  EXPECT_FALSE(MatchPrefixIn(Row({Value(1), Value(1.0), Value(), Value(1)}),
-                             *prefix_in));
-}
-
 TEST(ScanFilterTest, MatchPrebuiltMembershipThreeValuedAndExistence) {
   auto set = std::make_shared<FlatIntSet>();
   set->Reserve(4);
@@ -823,28 +791,6 @@ TEST(ScanFilterTest, StringMembershipPreservesNullEmptyAndCollationSemantics) {
   EXPECT_TRUE(MatchPrebuiltMembership(Row({Value()}), pred));
 }
 
-TEST(ScanFilterTest, MatchPrebuiltScalarCompare) {
-  auto map = std::make_shared<std::unordered_map<int64_t, Value>>();
-  (*map)[1] = Value(100.0);
-  (*map)[2] = Value();  // NULL group aggregate result
-
-  PrebuiltScalarComparePredicate pred{
-      .column = 1,
-      .key_column = 0,
-      .op = BinaryOperation::kLessThan,
-      .key_type = ValueType::kInt64,
-      .values = map,
-  };
-  EXPECT_TRUE(MatchPrebuiltScalarCompare(Row({Value(1), Value(50.0)}), pred));
-  EXPECT_FALSE(MatchPrebuiltScalarCompare(Row({Value(1), Value(150.0)}), pred));
-  // Missing key -> false
-  EXPECT_FALSE(MatchPrebuiltScalarCompare(Row({Value(99), Value(50.0)}), pred));
-  // NULL group value -> false
-  EXPECT_FALSE(MatchPrebuiltScalarCompare(Row({Value(2), Value(50.0)}), pred));
-  // NULL probe value -> false
-  EXPECT_FALSE(MatchPrebuiltScalarCompare(Row({Value(1), Value()}), pred));
-}
-
 TEST(ScanFilterTest, EvaluateConjunctsTolerantSuppressesSiblingErrorsOnReject) {
   const Expression pass_expr = ConstantValueExp(Value(true));
   const Expression reject_expr = ConstantValueExp(Value(false));
@@ -1025,40 +971,6 @@ TEST(ScanFilterTest, UnsignedTaggingLimitedToReferencedColumns) {
   EXPECT_TRUE(unsigned_filter.needs_unsigned_tagging);
   ASSERT_EQ(unsigned_filter.unsigned_columns.size(), 1U);
   EXPECT_EQ(unsigned_filter.unsigned_columns[0], 1);
-}
-
-TEST(ScanFilterTest, NullPeeksFoldTestsCommonToEveryBranch) {
-  const Schema schema("test", {Column(ColumnName("a"), ValueType::kInt64),
-                               Column(ColumnName("b"), ValueType::kInt64)});
-  CompiledScanFilter filter;
-  const Expression is_null_a =
-      UnaryExpressionExp(ColumnValueExp("a"), UnaryOperation::kIsNull);
-  const Expression is_not_null_a =
-      UnaryExpressionExp(ColumnValueExp("a"), UnaryOperation::kIsNotNull);
-  filter.disjunctive_branches.push_back({{}, {}, {}, {is_null_a}});
-  filter.disjunctive_branches.push_back({{}, {}, {}, {is_null_a}});
-  const auto common = BuildNullPeeks(filter, schema, nullptr, schema);
-  ASSERT_EQ(common.size(), 1U);
-  EXPECT_EQ(common[0].column, 0);
-  EXPECT_TRUE(common[0].expect_null);
-  // A test kept by only one branch must not reject rows surviving via the
-  // other branch.
-  filter.disjunctive_branches[1].residual = {is_not_null_a};
-  EXPECT_TRUE(BuildNullPeeks(filter, schema, nullptr, schema).empty());
-  // An uncovered top-level residual keeps the previous size-equality
-  // contract: nothing is folded from the branches.
-  CompiledScanFilter partial;
-  partial.residual = {
-      is_not_null_a,
-      BinaryExpressionExp(ColumnValueExp("b"), BinaryOperation::kAdd,
-                          ConstantValueExp(Value(1)))};
-  const Expression like =
-      BinaryExpressionExp(ColumnValueExp("b"), BinaryOperation::kLike,
-                          ConstantValueExp(Value("%x%")));
-  partial.disjunctive_branches.push_back({{}, {}, {}, {is_null_a}});
-  partial.disjunctive_branches.push_back({{}, {}, {}, {is_null_a}});
-  const auto folded = BuildNullPeeks(partial, schema, nullptr, schema);
-  EXPECT_EQ(folded.size(), 1U);
 }
 
 TEST(ScanFilterTest, ManualNullBinaryChildrenStayOnResidualPath) {

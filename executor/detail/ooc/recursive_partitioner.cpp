@@ -616,17 +616,6 @@ Status RecursivePartitioner::AddRow(Row&& row) {
   return Status::kSuccess;
 }
 
-Status RecursivePartitioner::AddChunk(const DataChunk& chunk) {
-  return RunAllocSafe(
-      [&]() -> Status {
-        for (size_t r = 0; r < chunk.Size(); ++r) {
-          RETURN_IF_FAIL(AddRow(chunk.RowAt(r)));
-        }
-        return Status::kSuccess;
-      },
-      "RecursivePartitioner AddChunk out of memory", StatusCode::kTooBigData);
-}
-
 Status RecursivePartitioner::SplitOversizedPartition(
     const PendingPartition& part, uint32_t fanout_bits, size_t writer_buf,
     std::vector<PendingPartition>* children_out) {

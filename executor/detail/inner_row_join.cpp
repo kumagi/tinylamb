@@ -234,7 +234,7 @@ bool ValidateShiftedColumnDomain(const Relation& rel, size_t col,
   if (rel.HasSpill()) {
     return false;
   }
-  if (rel.HasVirtualNullRowsOnly() || (!has_arith && rel.uniform_cell_types)) {
+  if (!has_arith && rel.uniform_cell_types) {
     return true;
   }
   return std::ranges::all_of(rel.InMemoryRows(), [&](const Row& row) {
@@ -415,7 +415,6 @@ StatusOr<Relation> InnerJoin(TransactionContext& context, Relation left,
     RETURN_IF_FAIL(right.FinishSpill());
     const bool can_parallel_nlj =
         !left.HasSpill() && !right.HasSpill() &&
-        !left.HasVirtualNullRowsOnly() && !right.HasVirtualNullRowsOnly() &&
         compiled_residuals.has_value() && !compiled_residuals->empty() &&
         left.TotalRows() >= 64 &&
         left.TotalRows() * right.TotalRows() >= 65536 &&
@@ -565,22 +564,6 @@ StatusOr<Relation> InnerJoin(TransactionContext& context, Relation left,
       rt->inner_hash_left_builds += flip ? 1 : 0;
       rt->inner_hash_spilled_probe_rows +=
           probe_side.HasSpill() ? probe_side.TotalRows() : 0;
-    }
-    if (build_side_mut->HasVirtualNullRowsOnly()) {
-      RETURN_IF_FAIL(build_side_mut->EnsureRowsMaterialized());
-      if (build_side_mut->HasSpill()) {
-        if (result.in_memory_hash_joins > 0) {
-          --result.in_memory_hash_joins;
-        }
-        std::vector<slot_t> hl, hr;
-        for (size_t i = 0; i < left_columns.size(); ++i) {
-          if (left_key_offsets[i] == 0 && right_key_offsets[i] == 0) {
-            hl.push_back(left_columns[i]);
-            hr.push_back(right_columns[i]);
-          }
-        }
-        return run_hybrid(hl, hr);
-      }
     }
     const auto& build_columns = flip ? left_columns : right_columns;
     const auto& probe_columns = flip ? right_columns : left_columns;

@@ -43,10 +43,6 @@ class ColumnVector {
   // without per-row type dispatch.
   void AppendGatherFrom(const ColumnVector& source, const uint32_t* selection,
                         size_t count);
-  // Appends `count` non-null boolean cells from a 0/1 byte array (the JIT
-  // filter's output): all rows land in the int64 payload storage with an
-  // empty null bitmap region, skipping one Value construction per row.
-  void AppendBoolBatch(const uint8_t* bits, size_t count);
   void AppendNullBatch(size_t count, ZoneMap* zone_map = nullptr);
   void AppendIntBatch(ValueType type, bool is_unsigned, const int64_t* values,
                       const uint8_t* nulls, size_t count,
@@ -261,8 +257,6 @@ class DataChunk {
   }
   // Attaches physical row indices `[0, PhysicalSize())` lazily.
   void SetSelection(std::span<const uint32_t> physical_indices);
-  // Composes logical indices `[0, Size())` onto the active selection in place.
-  void ApplySelectionInPlace(std::span<const uint32_t> logical_indices);
   // Slices logical view to `[offset, offset + count)` without copying data.
   void SliceInPlace(size_t offset, size_t count);
   // Compacts chunk so HasSelection() == false; reuses `scratch` when given.

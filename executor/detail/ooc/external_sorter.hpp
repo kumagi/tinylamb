@@ -66,8 +66,6 @@ class ExternalSorter {
   [[nodiscard]] Status ForceSpillCurrentRun();
   [[nodiscard]] Status Finish();
   [[nodiscard]] StatusOr<bool> NextRow(Row* row_out);
-  [[nodiscard]] StatusOr<bool> NextChunk(DataChunk* chunk_out,
-                                         size_t max_rows = kDefaultVectorSize);
   void Reset() noexcept;
 
   [[nodiscard]] bool Spilled() const noexcept { return spilled_; }
@@ -147,8 +145,6 @@ class ExternalSorter {
   std::unique_ptr<LoserMerge> final_merge_;  // stream-idx loser tree
   std::vector<Value> key_refresh_cells_;
   std::vector<uint8_t> key_refresh_present_;
-  std::vector<Row> next_chunk_pushback_;
-  size_t next_chunk_pushback_idx_{0};
 
   size_t in_mem_cursor_{0};
   uint64_t total_rows_{0};

@@ -190,28 +190,16 @@ TEST(ExecutorDetailDirectPart4Test, OocSorterSpillStorePartitionerAndCodec) {
     ASSERT_SUCCESS(spill_buf.AppendRow(Row({Value(99), Value("tail")}),
                                        RowPosition(2, 0)));
     ASSERT_SUCCESS(spill_buf.ResetCursor());
-    Row r;
-    RowPosition pos;
-    size_t read_cnt = 0;
-    while (true) {
-      ASSIGN_OR_ASSERT_FAIL(bool, got, spill_buf.NextRow(&r, &pos));
-      if (!got) {
-        break;
-      }
-      ++read_cnt;
-    }
-    EXPECT_EQ(read_cnt, 61U);
-    ASSERT_SUCCESS(spill_buf.ResetCursor());
     DataChunk out_c;
-    size_t chunk_rows = 0;
+    size_t read_cnt = 0;
     while (true) {
       ASSIGN_OR_ASSERT_FAIL(bool, got, spill_buf.NextChunk(&out_c));
       if (!got) {
         break;
       }
-      chunk_rows += out_c.Size();
+      read_cnt += out_c.Size();
     }
-    EXPECT_EQ(chunk_rows, 61U);
+    EXPECT_EQ(read_cnt, 61U);
     EXPECT_TRUE(spill_buf.Spilled());
     spill_buf.Reset();
     EXPECT_TRUE(spill_buf.Empty());
@@ -244,14 +232,14 @@ TEST(ExecutorDetailDirectPart4Test, OocSorterSpillStorePartitionerAndCodec) {
     ASSERT_SUCCESS(sorter.Finish());
     EXPECT_TRUE(sorter.Spilled());
     EXPECT_GT(sorter.RunCount(), 1U);
-    DataChunk sorted_chunk;
+    Row sorted_row;
     size_t total_out = 0;
     while (true) {
-      ASSIGN_OR_ASSERT_FAIL(bool, got, sorter.NextChunk(&sorted_chunk, 16));
+      ASSIGN_OR_ASSERT_FAIL(bool, got, sorter.NextRow(&sorted_row));
       if (!got) {
         break;
       }
-      total_out += sorted_chunk.Size();
+      ++total_out;
     }
     EXPECT_EQ(total_out, 120U);
     sorter.Reset();

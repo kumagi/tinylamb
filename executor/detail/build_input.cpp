@@ -339,10 +339,6 @@ Status FeedIntRuntimeFilter(const Relation& rel, slot_t col, Builder& builder,
       builder.Observe(v.value.int_value);
     }
   };
-  if (rel.HasVirtualNullRowsOnly()) {
-    on_null();
-    return Status::kSuccess;
-  }
   return rel.ForEachRow([&](const Row& row) { on_val(row[col]); });
 }
 
@@ -869,71 +865,26 @@ Status PruneRelationColumns(Relation* rel, const SlotVec& live) {
   if (rel == nullptr || live.size() >= rel->schema.ColumnCount()) {
     return Status::kSuccess;
   }
-  if (!rel->HasVirtualNullRowsOnly()) {
-    if (rel->HasSharedRowsOnly()) {
-      RETURN_IF_FAIL(rel->EnsureRowsMaterialized());
-    }
-    const size_t nrows = rel->rows.size();
-    const size_t nw = ParallelWorkerCount(nrows / 8192);
-    // RequiredColumns is strictly ascending, so forward compaction is safe.
-    RETURN_IF_FAIL(RunParallelTasks(nw, [&](size_t w) {
-      const size_t end = nrows * (w + 1) / nw;
-      for (size_t r = nrows * w / nw; r < end; ++r) {
-        auto& vals = rel->rows[r].values_;
-        for (size_t c = 0; c < live.size(); ++c) {
-          if (c != live[c]) {
-            vals[c] = std::move(vals[live[c]]);
-          }
-        }
-        vals.resize(live.size());
-      }
-    }));
+  if (rel->HasSharedRowsOnly()) {
+    RETURN_IF_FAIL(rel->EnsureRowsMaterialized());
   }
-  rel->schema = ProjectSchema(rel->schema, live);
-  return Status::kSuccess;
-}
-
-bool SelectListOnlyCountsRows(const Stmt& stmt) {
-  return !stmt.SelectList().empty() &&
-         rg::all_of(stmt.SelectList(), [](const NE& it) {
-           return it.expression && In(it.expression->Type(), TT::kAggregateExp,
-                                      TT::kConstantValue);
-         });
-}
-
-template <bool kSingle, typename Fn>
-Status VisitNonNullIntKeys(const Relation& rel, std::span<const slot_t> cols,
-                           Fn&& fn) {
-  if (rel.HasVirtualNullRowsOnly()) {
-    return Status::kSuccess;
-  }
-  const size_t nkeys = cols.size();
-  size_t scanned = 0;
-  Status st = Status::kSuccess;
-  RETURN_IF_FAIL(rel.ForEachRow([&](const Row& row) -> bool {
-    if ((++scanned & 4095U) == 0) {
-      if (st = Transaction::CheckThreadStatementTimeout(); !st.ok()) {
-        return false;
-      }
-    }
-    if constexpr (kSingle) {
-      const Value& v = row[cols[0]];
-      return v.IsNull() || fn(v.value.int_value);
-    } else {
-      CompositeIntKey ck{};
-      ck.count = static_cast<uint8_t>(nkeys);
-      for (size_t k = 0; k < nkeys; ++k) {
-        const Value& v = row[cols[k]];
-        if (v.IsNull()) {
-          return true;
+  const size_t nrows = rel->rows.size();
+  const size_t nw = ParallelWorkerCount(nrows / 8192);
+  // RequiredColumns is strictly ascending, so forward compaction is safe.
+  RETURN_IF_FAIL(RunParallelTasks(nw, [&](size_t w) {
+    const size_t end = nrows * (w + 1) / nw;
+    for (size_t r = nrows * w / nw; r < end; ++r) {
+      auto& vals = rel->rows[r].values_;
+      for (size_t c = 0; c < live.size(); ++c) {
+        if (c != live[c]) {
+          vals[c] = std::move(vals[live[c]]);
         }
-        ck.parts[k] = v.value.int_value;
       }
-      return fn(ck);
+      vals.resize(live.size());
     }
   }));
-  RETURN_IF_FAIL(st);
-  return Transaction::CheckThreadStatementTimeout();
+  rel->schema = ProjectSchema(rel->schema, live);
+  return Status::kSuccess;
 }
 
 bool CanPruneStmtColumns(const Stmt& stmt, const char* disable_env) {
@@ -956,181 +907,6 @@ Status PruneColumnsForFuture(const Stmt& stmt, Vec<Src> rem_sources,
     live.push_back(0);
   }
   return PruneRelationColumns(result, live);
-}
-
-StatusOr<OptRel> TryBuildCountOnlyInnerEquijoin(
-    Txn& ctx, const Stmt& stmt, const Scope* outer, bool* where_fully_applied,
-    const Vec<Relation>& rels, const Vec<PI>& preds,
-    const Vec<ExprVec>& local_preds, const Vec<ExprVec>& post_exists_preds,
-    ExprVec* join_residual, Clock::time_point planning_begin,
-    double join_estimate_ms) {
-  if (outer != nullptr || rels.size() != 2 || !*where_fully_applied ||
-      rels[0].HasSpill() || rels[1].HasSpill() ||
-      rels[0].using_columns != nullptr || rels[1].using_columns != nullptr ||
-      stmt.Distinct() || stmt.HasDistinctOn() || stmt.ForUpdate() ||
-      stmt.AsStruct() || stmt.WithTies() || stmt.IsGroupByAll() ||
-      stmt.Qualify() != nullptr || StatementContainsVolatileFunction(stmt) ||
-      !SelectListOnlyCountsRows(stmt)) {
-    return OptRel{};
-  }
-  const Schema combined = rels[0].schema + rels[1].schema;
-  Stmt non_where(stmt);
-  non_where.SetSources({});
-  non_where.SetWhereClause(nullptr);
-  if (!RequiredColumns(non_where, combined, /*ignore_star=*/false).empty()) {
-    return OptRel{};
-  }
-  std::unordered_set<const ExpressionBase*> applied;
-  for (const ExprVec* list :
-       {local_preds.data(), &local_preds[1], post_exists_preds.data(),
-        &post_exists_preds[1]}) {
-    for (const Expr& e : *list) {
-      if (e) {
-        applied.insert(e.get());
-      }
-    }
-  }
-  ExprVec join_preds;
-  join_preds.reserve(preds.size());
-  for (const PI& p : preds) {
-    if (p.expression && applied.contains(p.expression.get())) {
-      continue;
-    }
-    if (!p.resolved || p.contains_query || p.sources.size() != 2 ||
-        !SafeToReduceEvaluationCountWithSchema(p.expression, combined)) {
-      return OptRel{};
-    }
-    join_preds.push_back(p.expression);
-  }
-  if (join_preds.empty()) {
-    return OptRel{};
-  }
-  const size_t bi = rels[0].TotalRows() <= rels[1].TotalRows() ? 0 : 1;
-  const Relation &build = rels[bi], &probe = rels[1 - bi];
-  const auto keys = EqualityKeys(build.schema, probe.schema, join_preds);
-  if (keys.empty() ||
-      !ResidualJoinPredicates(build.schema, probe.schema, join_preds).empty() ||
-      HasMixedKeySignednessOrType(build, probe, keys)) {
-    return OptRel{};
-  }
-  SlotVec bcols, pcols;
-  bcols.reserve(keys.size());
-  pcols.reserve(keys.size());
-  bool all_int = keys.size() <= CompositeIntKey::kMaxParts;
-  for (const EqualityKey& key : keys) {
-    ASSIGN_OR_RETURN(bool, collated,
-                     RequiresCollatedJoinComparison(build, probe, key));
-    if (collated || key.null_safe || key.left_offset != 0 ||
-        key.right_offset != 0 || key.left >= build.schema.ColumnCount() ||
-        key.right >= probe.schema.ColumnCount()) {
-      return OptRel{};
-    }
-    const Column &bc = build.schema.GetColumn(key.left),
-                 &pc = probe.schema.GetColumn(key.right);
-    if (bc.Type() == VT::kStruct || bc.Type() == VT::kArray ||
-        pc.Type() == VT::kStruct || pc.Type() == VT::kArray) {
-      return OptRel{};
-    }
-    all_int = all_int && SameSignedIntOrDate(bc, pc);
-    bcols.push_back(static_cast<slot_t>(key.left));
-    pcols.push_back(static_cast<slot_t>(key.right));
-  }
-  constexpr uint64_t kMaxFastCountRows = 10000000000ULL;
-  uint64_t match_count = 0;
-  bool bail = false;
-  auto add_hit = [&](uint64_t hit) {
-    if (match_count > kMaxFastCountRows - hit) {
-      bail = true;
-      return false;
-    }
-    match_count += hit;
-    return true;
-  };
-  const size_t brows = build.TotalRows();
-  if (all_int && keys.size() == 1) {
-    FlatIntKeyMap<uint64_t> counts;
-    QueryMemoryCharge charge;
-    RETURN_IF_FAIL(VisitNonNullIntKeys<true>(build, bcols, [&](int64_t k) {
-      bool ins = false;
-      uint64_t* ptr = counts.TryEmplaceCharged(k, charge, &ins);
-      if (ptr == nullptr) {
-        bail = true;
-        return false;
-      }
-      *ptr = ins ? 1ULL : (*ptr + 1ULL);
-      return true;
-    }));
-    if (!bail && !counts.Empty()) {
-      RETURN_IF_FAIL(VisitNonNullIntKeys<true>(probe, pcols, [&](int64_t k) {
-        const uint64_t* hit = counts.Find(k);
-        return hit == nullptr || add_hit(*hit);
-      }));
-    }
-  } else if (all_int) {
-    auto charge = TryReserveQueryMemory((brows * 80) + 256);
-    if (!charge) {
-      return OptRel{};
-    }
-    std::unordered_map<CompositeIntKey, uint64_t, CompositeIntKeyHash> counts;
-    counts.reserve(std::max<size_t>(brows, 16));
-    RETURN_IF_FAIL(VisitNonNullIntKeys<false>(build, bcols,
-                                              [&](const CompositeIntKey& ck) {
-                                                ++counts[ck];
-                                                return true;
-                                              }));
-    if (!counts.empty()) {
-      RETURN_IF_FAIL(VisitNonNullIntKeys<false>(
-          probe, pcols, [&](const CompositeIntKey& ck) {
-            const auto it = counts.find(ck);
-            return it == counts.end() || add_hit(it->second);
-          }));
-    }
-  } else {
-    QueryMemoryCharge charge;
-    if (brows > 262144 || !charge.TryAdd((brows * 16) + 256)) {
-      return OptRel{};
-    }
-    std::unordered_map<Str, uint64_t> counts;
-    counts.reserve(std::max<size_t>(brows, 16));
-    RETURN_IF_FAIL(build.ForEachRow([&](const Row& row) -> bool {
-      if (HasNullKey(row, bcols)) {
-        return true;
-      }
-      auto [it, ins] = counts.emplace(EncodeJoinKey(row, bcols), 1ULL);
-      if (!ins) {
-        ++it->second;
-      } else if (!charge.TryAdd(64 + it->first.size())) {
-        bail = true;
-        return false;
-      }
-      return true;
-    }));
-    RETURN_IF_FAIL(ctx.txn_.CheckThreadStatementTimeout());
-    if (!bail && !counts.empty()) {
-      RETURN_IF_FAIL(probe.ForEachRow([&](const Row& row) -> bool {
-        if (HasNullKey(row, pcols)) {
-          return true;
-        }
-        const auto it = counts.find(EncodeJoinKey(row, pcols));
-        return it == counts.end() || add_hit(it->second);
-      }));
-      RETURN_IF_FAIL(ctx.txn_.CheckThreadStatementTimeout());
-    }
-  }
-  if (bail) {
-    return OptRel{};
-  }
-  Relation out(ctx.execution_runtime());
-  out.schema = combined;
-  if (match_count > 0) {
-    out.SetVirtualNullRows(static_cast<size_t>(match_count));
-  }
-  ++out.hash_joins;
-  ++out.in_memory_hash_joins;
-  join_residual->clear();
-  *where_fully_applied = true;
-  RecordPlanningMs(ctx, planning_begin, join_estimate_ms);
-  return OptRel(std::move(out));
 }
 
 StatusOr<Relation> BuildOrderedJoinInputImpl(
@@ -1696,90 +1472,82 @@ StatusOr<OptRel> TryEarlyFilterCte(Txn& ctx, const Stmt& stmt, const Src& src,
   for (size_t k = 0; k < kept.size() && copy_full; ++k) {
     copy_full = kept[k] == static_cast<slot_t>(k);
   }
-  const bool vnull_fast =
-      early.empty() && !cte->HasSpill() && cte->HasVirtualNullRowsOnly();
-  if (!vnull_fast && early.empty() &&
-      (cte->HasSpill() ||
-       (kept.size() >= view.ColumnCount() &&
-        (cte->HasSharedRowsOnly() || cte->rows.size() < 16384)))) {
+  if (early.empty() && (cte->HasSpill() || (kept.size() >= view.ColumnCount() &&
+                                            (cte->HasSharedRowsOnly() ||
+                                             cte->rows.size() < 16384)))) {
     return OptRel{};
   }
   RETURN_IF_FAIL(cte->GetStatus());
   Relation out(ctx.execution_runtime());
   out.schema = ProjectSchema(view, kept);
-  if (vnull_fast) {
-    out.SetVirtualNullRows(cte->virtual_null_rows);
-  } else {
-    const FilterCompileEnv env{.context = &ctx,
-                               .outer = outer,
-                               .ctes = &ctes,
-                               .input_rows = cte->TotalRows()};
-    const auto filter = CompileScanFilter(early, view, &env);
-    const auto append_proj = [&](Relation& dst, const Row& row) {
-      if (copy_full) {
-        dst.AddRow(row);
+  const FilterCompileEnv env{.context = &ctx,
+                             .outer = outer,
+                             .ctes = &ctes,
+                             .input_rows = cte->TotalRows()};
+  const auto filter = CompileScanFilter(early, view, &env);
+  const auto append_proj = [&](Relation& dst, const Row& row) {
+    if (copy_full) {
+      dst.AddRow(row);
+      return;
+    }
+    Vec<Value> vals;
+    vals.reserve(kept.size());
+    for (const slot_t c : kept) {
+      vals.push_back(row[c]);
+    }
+    dst.AddRow(Row(std::move(vals)));
+  };
+  const bool no_filter = early.empty() && !filter.compile_decided_reject;
+  const std::span<const Row> cte_rows = cte->InMemoryRows();
+  const size_t nw = !cte->HasSpill() && !filter.needs_unsigned_tagging &&
+                            filter.simple.size() == early.size()
+                        ? ParallelWorkerCount(cte_rows.size() / 4096)
+                        : 1;
+  if (nw > 1) {
+    Vec<ER> rts(nw);
+    Vec<Relation> shards(nw);
+    RETURN_IF_FAIL(RunParallelTasks(nw, [&](size_t w) {
+      shards[w].set_runtime(&rts[w]);
+      if (filter.compile_decided_reject) {
         return;
       }
-      Vec<Value> vals;
-      vals.reserve(kept.size());
-      for (const slot_t c : kept) {
-        vals.push_back(row[c]);
+      const size_t begin = cte_rows.size() * w / nw;
+      const size_t end = cte_rows.size() * (w + 1) / nw;
+      if (no_filter) {
+        shards[w].rows.reserve(end - begin);
       }
-      dst.AddRow(Row(std::move(vals)));
-    };
-    const bool no_filter = early.empty() && !filter.compile_decided_reject;
-    const std::span<const Row> cte_rows = cte->InMemoryRows();
-    const size_t nw = !cte->HasSpill() && !cte->HasVirtualNullRowsOnly() &&
-                              !filter.needs_unsigned_tagging &&
-                              filter.simple.size() == early.size()
-                          ? ParallelWorkerCount(cte_rows.size() / 4096)
-                          : 1;
-    if (nw > 1) {
-      Vec<ER> rts(nw);
-      Vec<Relation> shards(nw);
-      RETURN_IF_FAIL(RunParallelTasks(nw, [&](size_t w) {
-        shards[w].set_runtime(&rts[w]);
-        if (filter.compile_decided_reject) {
-          return;
-        }
-        const size_t begin = cte_rows.size() * w / nw;
-        const size_t end = cte_rows.size() * (w + 1) / nw;
-        if (no_filter) {
-          shards[w].rows.reserve(end - begin);
-        }
-        for (size_t r = begin; r < end; ++r) {
-          if (no_filter || rg::all_of(filter.simple, [&](const auto& p) {
-                return MatchSimpleCompare(cte_rows[r], p);
-              })) {
-            append_proj(shards[w], cte_rows[r]);
-          }
-        }
-        shards[w].uniform_cell_types =
-            cte->uniform_cell_types && !shards[w].HasSpill();
-      }));
-      if (out.runtime() != nullptr) {
-        for (const auto& rt : rts) {
-          out.runtime()->relation_spills += rt.relation_spills;
+      for (size_t r = begin; r < end; ++r) {
+        if (no_filter || rg::all_of(filter.simple, [&](const auto& p) {
+              return MatchSimpleCompare(cte_rows[r], p);
+            })) {
+          append_proj(shards[w], cte_rows[r]);
         }
       }
-      RETURN_IF_FAIL(Relation::MergeShardsInto(shards, &out));
-    } else {
-      if (no_filter && !cte->HasSpill()) {
-        out.rows.reserve(cte_rows.size());
+      shards[w].uniform_cell_types =
+          cte->uniform_cell_types && !shards[w].HasSpill();
+    }));
+    if (out.runtime() != nullptr) {
+      for (const auto& rt : rts) {
+        out.runtime()->relation_spills += rt.relation_spills;
       }
-      Status err{Status::kSuccess};
-      ColumnLookupCache lookup;
-      RETURN_IF_FAIL(cte->ForEachRow([&](const Row& row) {
-        if (err.ok() && MatchScanFilter(row, view, filter, outer, ctx, ctes,
-                                        &err, &lookup)) {
-          append_proj(out, row);
-        }
-      }));
-      RETURN_IF_FAIL(err);
     }
-    if (!cte->HasSpill() && cte->uniform_cell_types && !out.HasSpill()) {
-      out.uniform_cell_types = true;
+    RETURN_IF_FAIL(Relation::MergeShardsInto(shards, &out));
+  } else {
+    if (no_filter && !cte->HasSpill()) {
+      out.rows.reserve(cte_rows.size());
     }
+    Status err{Status::kSuccess};
+    ColumnLookupCache lookup;
+    RETURN_IF_FAIL(cte->ForEachRow([&](const Row& row) {
+      if (err.ok() &&
+          MatchScanFilter(row, view, filter, outer, ctx, ctes, &err, &lookup)) {
+        append_proj(out, row);
+      }
+    }));
+    RETURN_IF_FAIL(err);
+  }
+  if (!cte->HasSpill() && cte->uniform_cell_types && !out.HasSpill()) {
+    out.uniform_cell_types = true;
   }
   RETURN_IF_FAIL(out.FinishSpill());
   RETURN_IF_FAIL(out.GetStatus());
@@ -2015,9 +1783,7 @@ StatusOr<Relation> BuildInput(Txn& context, const Stmt& statement,
     projections[i] =
         RequiredColumns(statement, relations[i].schema, ignore_projection_star);
     const uint64_t col_rows = tbl.Value()->BackingColumnarRowCount();
-    const auto* rt = context.execution_runtime();
-    const bool indep_col = col_rows > 131072 &&
-                           (rt == nullptr || rt->base_relation_arenas.empty());
+    const bool indep_col = col_rows > 131072;
     if (const SlotVec* shared =
             indep_col ? nullptr : ReusableProjection(context, src.table)) {
       SlotVec merged(projections[i]);
@@ -2961,17 +2727,6 @@ StatusOr<Relation> BuildInput(Txn& context, const Stmt& statement,
       }
     }
     propagate_small_domain(idx);
-  }
-  {
-    ASSIGN_OR_RETURN(
-        OptRel, count_only,
-        (TryBuildCountOnlyInnerEquijoin(
-            context, statement, outer, where_fully_applied, relations,
-            predicates, local_predicates, post_load_exists_predicates,
-            &join_residual, planning_begin, join_estimate_ms)));
-    if (count_only.has_value()) {
-      return std::move(*count_only);
-    }
   }
   // Pick the best starting table using greedy join simulation.
   const bool legacy_planner = platform::EnvTruthy("TINYLAMB_LEGACY_PLANNER");

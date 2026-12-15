@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <functional>
 #include <optional>
 #include <string>
@@ -46,7 +45,6 @@ struct SimpleComparePredicate {
   slot_t right_column{0};
 };
 
-// `substr(col, 1, k) IN (c1..cn)` compiled to an ASCII byte-prefix test.
 struct MembershipStringHash {
   using is_transparent = void;
   size_t operator()(std::string_view value) const noexcept {
@@ -55,26 +53,6 @@ struct MembershipStringHash {
 };
 using MembershipStringSet =
     std::unordered_set<std::string, MembershipStringHash, std::equal_to<>>;
-
-struct PrefixInPredicate {
-  slot_t column{0};
-  size_t prefix_len{0};
-  std::vector<std::string> prefixes;
-  std::vector<uint64_t> packed_table;
-  size_t packed_mask{0};
-  MembershipStringSet prefix_set;
-
-  static constexpr uint64_t kEmptySlot = ~uint64_t{0};
-
-  static uint64_t PackPrefix(std::string_view prefix) noexcept {
-    uint64_t v = 0;
-    std::memcpy(&v, prefix.data(), prefix.size());
-    return v;
-  }
-
-  void Finalize();
-  [[nodiscard]] bool Matches(std::string_view text) const noexcept;
-};
 
 struct PrebuiltMembershipPredicate {
   slot_t column{0};
@@ -93,14 +71,6 @@ struct PrebuiltMembershipPredicate {
   ValueType packed_pair_type2{ValueType::kNull};
 };
 
-struct PrebuiltScalarComparePredicate {
-  slot_t column{0};
-  slot_t key_column{0};
-  BinaryOperation op{BinaryOperation::kEquals};
-  ValueType key_type{ValueType::kNull};
-  std::shared_ptr<const std::unordered_map<int64_t, Value>> values;
-};
-
 struct FilterCompileEnv {
   TransactionContext* context{nullptr};
   const Scope* outer{nullptr};
@@ -112,14 +82,11 @@ struct FilterCompileEnv {
 
 struct CompiledScanFilter {
   std::vector<SimpleComparePredicate> simple;
-  std::vector<PrefixInPredicate> prefix_in;
   std::vector<PrebuiltMembershipPredicate> prebuilt_membership;
-  std::vector<PrebuiltScalarComparePredicate> prebuilt_scalar_compare;
   std::vector<Expression> residual;
   bool compile_decided_reject{false};
   struct DisjunctiveBranch {
     std::vector<SimpleComparePredicate> simple;
-    std::vector<PrefixInPredicate> prefix_in;
     std::vector<PrebuiltMembershipPredicate> prebuilt_membership;
     std::vector<Expression> residual;
   };
@@ -135,20 +102,11 @@ bool FastLikeMatch(std::string_view value, std::string_view pattern);
 bool MatchSimpleCompare(const Row& row, const SimpleComparePredicate& pred,
                         Status* error = nullptr);
 
-bool MatchPrefixIn(const Row& row, const PrefixInPredicate& pred);
-
-std::optional<PrefixInPredicate> TryCompilePrefixIn(const Expression& predicate,
-                                                    const Schema& schema);
-
 std::optional<Value> TryDecideConstantConjunct(const Expression& predicate);
 
 // Exact SQL 3VL membership verdict for a prebuilt IN / NOT IN set.
 bool MatchPrebuiltMembership(const Row& row,
                              const PrebuiltMembershipPredicate& pred);
-
-bool MatchPrebuiltScalarCompare(const Row& row,
-                                const PrebuiltScalarComparePredicate& pred,
-                                Status* error = nullptr);
 
 bool IsNonThrowingScanComparison(const Expression& predicate,
                                  const Schema& schema);
@@ -175,15 +133,6 @@ StatusOr<bool> EvaluateConjunctsTolerant(
     const std::vector<Expression>& conjuncts,
     const std::function<StatusOr<Value>(const Expression&)>& eval);
 
-struct NullPeekCompare {
-  slot_t column;
-  bool expect_null;
-};
-
-std::vector<NullPeekCompare> BuildNullPeeks(
-    const CompiledScanFilter& filter, const Schema& projected_schema,
-    const std::vector<slot_t>* projection, const Schema& full_schema);
-
 std::vector<IntegerPeekCompare> BuildIntegerPeeks(
     const CompiledScanFilter& filter, const std::vector<slot_t>* projection,
     const Schema& full_schema);
@@ -201,12 +150,6 @@ WorkerScanFilterPrograms CompileWorkerFilter(const CompiledScanFilter& filter,
 int MatchScanFilterWorker(const Row& row, const Schema& schema,
                           const CompiledScanFilter& filter,
                           const WorkerScanFilterPrograms& programs);
-
-bool TryFilterArenaCache(
-    TransactionContext& context, const BaseRelationArena& arena,
-    const Schema& cached_schema, const CompiledScanFilter* filter,
-    const Schema* filter_view, const Scope* outer, const CteMap& ctes,
-    const ScanRuntimeFilter* runtime_filter, Relation* result, Status* error);
 
 StatusOr<Relation> ApplyTableSample(TransactionContext& context,
                                     const SelectSource& source, Relation input);

@@ -82,9 +82,6 @@ bool HoistDuplicateDerivedTablesToCte(SelectStatement* select);
 namespace select_rewrite_detail {
 
 bool ExprAstEquals(const Expression& a, const Expression& b);
-inline std::string LoweredStarName(std::string_view text) {
-  return AsciiToLower(text);
-}
 bool SelectListHasStarOrModifiers(const SelectStatement& stmt);
 bool FlattenGroupedDerivedJoinCore(SelectStatement* outer);
 bool TpcdsExprHasParam(const Expression& expr);

@@ -666,32 +666,6 @@ void ColumnVector::AppendGatherFrom(const ColumnVector& source,
                     [selection](size_t i) { return selection[i]; });
 }
 
-void ColumnVector::AppendBoolBatch(const uint8_t* bits, size_t count) {
-  if (count == 0 || bits == nullptr) {
-    return;
-  }
-  if (heterogeneous_ ||
-      (type_ != ValueType::kNull && type_ != ValueType::kInt64) ||
-      (type_ == ValueType::kInt64 && unsigned_ && size_ > 0)) {
-    for (size_t i = 0; i < count; ++i) {
-      Append(Value(bits[i] != 0 ? int64_t{1} : int64_t{0}));
-    }
-    return;
-  }
-  if (type_ == ValueType::kNull) {
-    type_ = ValueType::kInt64;
-    unsigned_ = false;
-    MaterializeInferredStorage();
-  } else if (size_ == 0) {
-    unsigned_ = false;
-  }
-  ResizeBitmapForAppend(count);
-  ReserveGeometric(integers_, count);
-  for (size_t i = 0; i < count; ++i) {
-    integers_.push_back(bits[i] != 0 ? int64_t{1} : int64_t{0});
-  }
-}
-
 void ColumnVector::AppendNullBatch(size_t count, ZoneMap* zone_map) {
   if (count == 0) {
     return;
@@ -1204,34 +1178,6 @@ void DataChunk::SetSelection(std::span<const uint32_t> physical_indices) {
   }
   selection_.assign(physical_indices.begin(), physical_indices.end());
   has_selection_ = true;
-}
-
-void DataChunk::ApplySelectionInPlace(
-    std::span<const uint32_t> logical_indices) {
-  if (!has_selection_) {
-    SetSelection(logical_indices);
-    return;
-  }
-  const size_t cur = selection_.size();
-  bool inc = true;
-  for (size_t i = 0; i < logical_indices.size(); ++i) {
-    CHECK_MSG(logical_indices[i] < cur,
-              "DataChunk::ApplySelectionInPlace out of range");
-    inc = inc && (i == 0 || logical_indices[i] > logical_indices[i - 1]);
-  }
-  if (inc) {
-    for (size_t i = 0; i < logical_indices.size(); ++i) {
-      selection_[i] = selection_[logical_indices[i]];
-    }
-    selection_.resize(logical_indices.size());
-    return;
-  }
-  std::vector<uint32_t> composed;
-  composed.reserve(logical_indices.size());
-  for (uint32_t idx : logical_indices) {
-    composed.push_back(selection_[idx]);
-  }
-  selection_.swap(composed);
 }
 
 void DataChunk::SliceInPlace(size_t offset, size_t count) {

@@ -24,7 +24,6 @@
 #include "common/spill/spill_store.hpp"
 #include "common/status_or.hpp"
 #include "executor/data_chunk.hpp"
-#include "executor/detail/ooc/join_memory_planner.hpp"
 #include "executor/executor_base.hpp"
 #include "type/schema.hpp"
 
@@ -138,7 +137,6 @@ class PipelineSource {
       PipelineContext* /*ctx*/) {
     return std::nullopt;
   }
-  [[nodiscard]] virtual bool IsLegacy() const noexcept { return false; }
   [[nodiscard]] virtual bool RequiresBufferMemoryGrant() const noexcept {
     return false;
   }
@@ -247,11 +245,6 @@ class PipelineSink {
   TryConsumeExactRowCount(PipelineContext* /*ctx*/, uint64_t /*row_count*/) {
     return std::shared_ptr<PipelineSource>{};
   }
-  [[nodiscard]] virtual std::optional<JoinMemoryDemand>
-  ConcurrentJoinMemoryDemand() const noexcept {
-    return std::nullopt;
-  }
-  virtual void SetPlannedMemoryBudget(size_t /*bytes*/) noexcept {}
   [[nodiscard]] virtual size_t MinWorkerBudgetBytes() const noexcept {
     return size_t{64} << 10;
   }
@@ -397,7 +390,6 @@ class LegacySource final : public PipelineSource {
 
   StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
                            size_t max_rows) override;
-  [[nodiscard]] bool IsLegacy() const noexcept override { return true; }
   [[nodiscard]] std::string Describe() const override { return label_; }
   void DumpExplain(std::ostream& out, int indent) const override;
   void Explain(std::ostream& out, int indent) const override;
@@ -477,12 +469,6 @@ class PipelineExecutor final : public ExecutorBase {
   [[nodiscard]] const Schema& OutputSchema() const noexcept {
     return graph_.output_schema;
   }
-
-  // Observability counters for SIGMOD'25 adaptive data chunk compaction in
-  // ExecuteBlockingStage (used by E2E tests).
-  [[nodiscard]] static uint64_t CompactedFlushCountForTest() noexcept;
-  static void ResetCompactedFlushCountForTest() noexcept;
-  static void SetTrackCompactedFlushesForTest(bool enabled) noexcept;
 
  private:
   friend class DeferredPipelineSource;

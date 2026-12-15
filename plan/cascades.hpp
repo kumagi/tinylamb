@@ -212,8 +212,6 @@ class Memo {
                                                 LogicalExpression expression);
   bool AddExpression(GroupId group, LogicalExpression expression);
 
-  [[nodiscard]] StatusOr<const Group*> TryGet(GroupId group) const;
-  [[nodiscard]] StatusOr<Group*> TryGet(GroupId group);
   [[nodiscard]] const Group& Get(GroupId group) const;
   [[nodiscard]] Group& Get(GroupId group);
   [[nodiscard]] size_t GroupCount() const { return groups_.size(); }
@@ -237,8 +235,6 @@ class Memo {
   [[nodiscard]] bool JoinEnumerationClaimed(GroupId group) const {
     return group < join_enumerated_.size() && join_enumerated_[group] != 0;
   }
-  [[nodiscard]] bool HasConjuncts() const { return !conjuncts_.empty(); }
-  [[nodiscard]] bool JoinGraphDisconnected() const;
   [[nodiscard]] bool JoinGraphConnected() const;
   [[nodiscard]] bool HasColumnEqualityConjunct() const;
 
@@ -436,9 +432,6 @@ inline Pattern Window(Pattern ch = Any(), std::string c = {}) {
 inline Pattern Unnest(Pattern ch = Any(), std::string c = {}) {
   return detail::Op1(detail::LO::kUnnest, std::move(ch), std::move(c));
 }
-inline Pattern UnaryApply(Pattern ch = Any(), std::string c = {}) {
-  return detail::Op1(detail::LO::kApply, std::move(ch), std::move(c));
-}
 inline Pattern Sample(Pattern ch = Any(), std::string c = {}) {
   return detail::Op1(detail::LO::kSample, std::move(ch), std::move(c));
 }
@@ -454,14 +447,6 @@ inline Pattern OuterJoin(Pattern l = Any(), Pattern r = Any(),
 inline Pattern LeftOuterJoin(Pattern l = Any(), Pattern r = Any(),
                              std::string c = {}) {
   return detail::Outer(0, std::move(l), std::move(r), std::move(c));
-}
-inline Pattern RightOuterJoin(Pattern l = Any(), Pattern r = Any(),
-                              std::string c = {}) {
-  return detail::Outer(1, std::move(l), std::move(r), std::move(c));
-}
-inline Pattern FullOuterJoin(Pattern l = Any(), Pattern r = Any(),
-                             std::string c = {}) {
-  return detail::Outer(2, std::move(l), std::move(r), std::move(c));
 }
 inline Pattern CrossJoin(Pattern l = Any(), Pattern r = Any(),
                          std::string c = {}) {
@@ -799,8 +784,6 @@ bool IsStrictOnRelations(const Expression& expr,
 
 bool ExpressionRejectsNullsOnRelations(
     const Expression& expr, const std::vector<std::string>& relations);
-
-bool IsStrictOnColumn(const Expression& expr, const std::string& column_name);
 
 bool ExpressionRejectsNullsOnColumn(const Expression& expr,
                                     const std::string& column_name);

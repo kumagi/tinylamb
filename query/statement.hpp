@@ -650,12 +650,6 @@ class SelectStatement : public Statement {
   [[nodiscard]] const std::vector<std::string>& WithQueryOrder() const {
     return with_query_order_;
   }
-  void SetOrderedPrefixTrial(std::shared_ptr<const SelectStatement> trial) {
-    ordered_prefix_trial_ = std::move(trial);
-  }
-  const std::shared_ptr<const SelectStatement>& OrderedPrefixTrial() const {
-    return ordered_prefix_trial_;
-  }
   const Expression& Qualify() const { return qualify_; }
   void SetQualify(Expression v) { Set(qualify_, std::move(v), true); }
   void SetOrderBy(std::vector<OrderByTerm> v) { Set(order_by_, std::move(v)); }
@@ -1029,7 +1023,6 @@ class SelectStatement : public Statement {
       return next.fetch_add(1, std::memory_order_relaxed);
     }
   };
-  std::shared_ptr<const SelectStatement> ordered_prefix_trial_;
   RuntimeInstanceId runtime_id_;
 };
 
@@ -1117,9 +1110,6 @@ class InsertStatement : public Statement {
   void SetQuery(std::shared_ptr<SelectStatement> q) { query_ = std::move(q); }
   [[nodiscard]] InsertMode Mode() const { return mode_; }
   void SetMode(InsertMode mode) { mode_ = mode; }
-  [[nodiscard]] const OnConflictClause& OnConflict() const {
-    return on_conflict_;
-  }
   OnConflictClause& MutableOnConflict() { return on_conflict_; }
   void SetOnConflict(OnConflictClause c) { on_conflict_ = std::move(c); }
   [[nodiscard]] bool HasOnConflict() const {
