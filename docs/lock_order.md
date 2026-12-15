@@ -178,16 +178,9 @@ waiting on an outer one.
         `BlockShard::mu`).
 ```
 
-Timeout diagnostics (`RecordIntentWaitTimeout`) and reservation diagnostics
-(`DebugDumpAllIndexReservations`) also take the transaction table lock below
-a version/index reservation shard mutex. They follow the same direction as
+Timeout diagnostics (`RecordIntentWaitTimeout`) also take the transaction table lock below
+a version shard mutex. They follow the same direction as
 rule 6; the reverse acquisition remains forbidden.
-Index-undo reservation drain waits order
-`TransactionManager::reservation_drain_mu_` → index reservation shard mutex
-(`WaitForAllIndexReservationsDrain` holds `reservation_drain_mu_` while calling
-`HasForeignIndexReservations`, which locks each shard mutex; release-side
-notifications acquire `reservation_drain_mu_` alone, never while holding a
-shard mutex).
 
 ## Rules
 

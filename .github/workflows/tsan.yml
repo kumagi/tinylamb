@@ -25,7 +25,7 @@ jobs:
           # parallel scans/joins/aggregations, and OOC pipeline suites under
           # TSan with lock-order inversion detection enabled by default.
           ctest --test-dir build \
-            -R '^(Transaction|WriteIntentWait|CommitPublication|DurabilityBarrier|IndexReservation|QueueTable|FullScanMvccFastPath|PageManager|EvictedPageTable|RowPageWriteIntent|RowPageReservation|CheckpointManager|RecoveryManager|Logger|LsmIndex|IndexKeyHistory|IndexScanIterator|TableTest|TableIterator|MemoryBudget|ProcessMemoryAudit|QueryGrant|QueryMemory|QueryParallelismBudget|SpillStore|RuntimeFilter|ParallelWork|PlatformEnv|PlatformCpuAffinity|PlatformEventPoller|PlatformFileIo|PlatformSocket|ProcessAudit|HnswIndexTest|PipelineP3aTest|PipelineLoweringExtraTest)' \
+            -R '^(Transaction|WriteIntentWait|CommitPublication|DurabilityBarrier|QueueTable|FullScanMvccFastPath|PageManager|EvictedPageTable|RowPageWriteIntent|RowPageReservation|CheckpointManager|RecoveryManager|Logger|LsmIndex|IndexKeyHistory|IndexScanIterator|TableTest|TableIterator|MemoryBudget|ProcessMemoryAudit|QueryGrant|QueryMemory|QueryParallelismBudget|SpillStore|RuntimeFilter|ParallelWork|PlatformEnv|PlatformCpuAffinity|PlatformEventPoller|PlatformFileIo|PlatformSocket|ProcessAudit|HnswIndexTest|PipelineP3aTest|PipelineLoweringExtraTest)' \
             -j"$(nproc)" --output-on-failure --no-tests=error
 
       - name: clean root artifacts

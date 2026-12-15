@@ -38,9 +38,9 @@ value. NULL never jumps (three-valued logic evaluates the right operand
 through `EvaluateBinary`). Consequently `FALSE AND rhs` and `TRUE OR rhs`
 never evaluate `rhs`, so a division-by-zero or other error in `rhs` is
 suppressed on exactly the rows the AST suppresses it on. The VM runs under a
-program counter (previously a range-for) to support these jumps. The scalar JIT kernels (`CompileFilter`, `CompileProjection`, `CompileSum`, plus
-overflow-checked `CompileProjectionChecked` and `CompileSumChecked`) do not
-compile AND/OR (they are comparison/projection/sum only); `JitBranchlessProgram`
+program counter (previously a range-for) to support these jumps. The scalar JIT kernels (`CompileFilter`, `CompileProjection`, `CompileProjectionChecked`,
+and `CompileFilterHashProbe`) do not
+compile AND/OR (they are comparison/projection/hash-probe filter only); `JitBranchlessProgram`
 (table below) gates compilation via `ValidateForBranchlessJit`, which accepts
 AND/OR subtrees including fallible integer operations (`has_fallible_ops`) by
 emitting checked kernels that report guarded runtime errors and fall back to
@@ -133,7 +133,7 @@ bytecode programs:
 | INT64 filter (narrow) | `LoadColumn`, `LoadConstant`, `BinaryInt64` compare | `JitInt64Kernels::CompileFilter`; Selection derives `column`, `constant`, and `op` from bytecode (`selection.cpp`). Used only when the batch has **no NULLs** in that column (see `docs/jit_profile.md`). |
 | Branchless INT64 program | forward-jumping signed-INT64 DAG (`AND`/`OR`, `XOR`, `CASE`, `COALESCE`, `IN (...)`, `IS [NOT] NULL/TRUE/FALSE`, `IS [NOT] DISTINCT FROM`, `ABS`, unary `-`/`~`/`NOT`, `+`/`-`/`*`/`%`, range/constant div-mod, comparisons) | `JitBranchlessProgram::Compile`/`Filter`/`Evaluate` takes per-column 0/1 NULL bytes (`JitColumnInput::nulls`) and applies the same 3-valued logic as bytecode, so NULL-bearing batches are supported. Used by `Selection` (filtering) and `Projection` (INT64 result expressions). |
 | INT64 projection | linear `LoadColumn` + `BinaryInt64` multiply/add | Projection fast path |
-| SUM | aggregate over INT64 column | `JitInt64Kernels::CompileSum` / `CompileMaskedSum` / `CompileSumChecked` / `CompileFilterProjectSum` (`expression/jit.hpp`, `expression/jit.cpp`). Legacy `AggregationExecutor` / `ParallelAggregationExecutor` were retired in Wave 9b; `AggregationPlan` now lowers via `PipelineLowering` to `OocGroupAggSink` / `OocFusedFilterAggSink` (`executor/detail/pipeline/ooc_group_agg_sink.cpp`). |
+| SUM | aggregate over INT64 column | `JitStageProgram::CompileFilterAggregate` (`expression/jit.hpp`, `expression/jit.cpp`), lowered via `PipelineLowering` (`TryFuseFilterStageAggregate`) into `OocFusedFilterAggSink` (`executor/detail/pipeline/ooc_group_agg_sink.cpp`). Standalone `JitInt64Kernels::Compile{Sum,MaskedSum,SumChecked,FilterProjectSum}` and legacy `AggregationExecutor` / `ParallelAggregationExecutor` were retired in Waves 9b–9c. |
 
 Promotion rules (default: `JitDefaultThresholdRows()` = 65,536 rows, or early promotion at `JitEarlyPromotionRows()` = 16,384 rows on a full 1,024-row batch, overridable via `TINYLAMB_JIT_THRESHOLD_ROWS` / `TINYLAMB_JIT_EARLY_PROMOTION_ROWS`) live in executor
 code and `docs/jit_profile.md`. **New JIT shapes must be justified against an

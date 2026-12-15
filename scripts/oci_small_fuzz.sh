@@ -53,18 +53,10 @@ SMALL_FUZZ_TARGETS=(
   row_codec_fuzzer
   value_fuzzer
   date_interval_fuzzer
-  encode_agree_fuzzer
-  schema_fuzzer
-  lsm_merge_fuzzer
-  nullmap_varchar_fuzzer
-  region_scheme_fuzzer
   expression_fuzzer
   cast_fuzzer
   function_fuzzer
-  pax_mutate_fuzzer
   data_chunk_fuzzer
-  chunk_footer_fuzzer
-  footer_sections_fuzzer
   logger_fuzzer
   tlcs_compression_fuzzer
   zone_map_scan_filter_fuzzer

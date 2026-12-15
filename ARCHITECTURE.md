@@ -26,8 +26,7 @@ storage               page/ + recovery/(WAL) + transaction/
 index                 index/           (LSM-Tree; BPlusTree は互換エイリアス)
   ↓
 table                 table/           (Table, FullScanIterator, 統計,
-                                        memtable/, sorted_run/, pax_chunk/,
-                                        fragment/, workload/, lstable_bridge)
+                                        pax_chunk/, lstable_bridge, tlcs_file)
   ↓
 database              database/        (カタログ, Database, TransactionContext)
   ↓
@@ -72,12 +71,12 @@ tools                 tools/           (distcomp / regression utilities)
 | type | `type/` | `value.hpp`, `row.hpp`, `schema.hpp`, `date.hpp`, `row_block_codec.hpp` | 値・行・スキーマの表現, 行ブロック符号化 |
 | storage | `page/` `recovery/` `transaction/` | `page_manager.hpp`, `page_lsm_store.hpp`, `logger.hpp`(WAL), `transaction_manager.hpp` | RowPageブロックと退避/LSM管理, 先書きログ, MVCC分離レベルと大規模Txスピル |
 | index | `index/` | `lsm_index.hpp`, `hnsw_index.hpp`, `index.hpp`, `index_schema.hpp`, `index_scan_iterator.hpp` | LSM-Tree インデックス (`BPlusTree` は `LsmIndex` の互換エイリアス), HNSW ベクトル索引 |
-| table | `table/` | `table.hpp`, `full_scan_iterator.hpp`, `table_statistics.hpp`, `lstable_bridge.hpp`, `tlcs_file.hpp`, `pax_chunk/pax_chunk.hpp` | 行データアクセス, PAX カラムナ・永続 TLCS (`memtable/`, `sorted_run/`, `pax_chunk/`), 統計 |
+| table | `table/` | `table.hpp`, `full_scan_iterator.hpp`, `table_statistics.hpp`, `lstable_bridge.hpp`, `tlcs_file.hpp`, `pax_chunk/pax_chunk.hpp` | 行データアクセス, PAX ブロック符号化 (`pax_chunk/`)・永続 TLCS, 統計 |
 | database | `database/` | `database.hpp`, `catalog_reader.hpp`, `transaction_context.hpp` | カタログ, DDL, トランザクション文脈 |
 | expression | `expression/` | `expression.hpp`, `bytecode.hpp`, `jit.hpp` | 式評価 (AST 正本・bytecode はバッチ実行用 IR・JIT はその compiler, docs/expression_evaluation.md) |
 | relational | `executor/detail/` | `relation.hpp`, `scan_filter.hpp`, `subquery_runtime.hpp`, `ooc/`, `pipeline/` | 物理中間表現, OOC プリミティブ, パイプライン IR と OOC シンク |
 | plan | `plan/` | `optimizer.hpp`, `cascades.hpp`, `plan.hpp` | 論理→物理計画, rule sets |
-| executor | `executor/` | `pipeline_lowering.hpp`, `columnar_tlcs_scan_executor.hpp`, `hash_join.hpp`, `sort.hpp`, `data_chunk.hpp` | パイプライン低下・morsel 実行・物理演算子 |
+| executor | `executor/` | `pipeline_lowering.hpp`, `full_scan.hpp`, `lookup_join.hpp`, `data_chunk.hpp` | パイプライン低下・ストリーミング走査/結合/DML・物理演算子 |
 | sql | `query/` | `statement.hpp`, `sql_engine.hpp`, `googlesql_frontend.hpp` | SQL frontend と statement IR |
 | server | `server/` | `postgres_server.hpp`, `postgres_protocol.hpp` | wire protocol |
 | cloud | `cloud/` | `flock/flock_coordinator.hpp`, `flock/flock_node.hpp`, `import.cpp`, `checkpoint.cpp` | 分散 Flock gRPC・クラウド取り込み・チェックポイント補助 |

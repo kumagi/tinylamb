@@ -51,13 +51,13 @@ FROZEN_PATTERNS: tuple[str, ...] = (
 
 TEST_FILE_RE = re.compile(r"_test(?:_part\d+)?\.cpp$")
 
-# Exact per-file line-count ceilings locked after Wave 9b slimming (4 files).
+# Exact per-file line-count ceilings locked after Wave 9c slimming (4 files).
 # Never raise these values; shrink or delete entries as legacy code shrinks.
 DEFAULT_BASELINE: dict[str, int] = {
     "executor/relational_derived.cpp": 894,
     "executor/relational_factory.cpp": 744,
-    "executor/relational_projection.cpp": 3380,
-    "executor/relational_set_ops.cpp": 477,
+    "executor/relational_projection.cpp": 3205,
+    "executor/relational_set_ops.cpp": 466,
 }
 
 

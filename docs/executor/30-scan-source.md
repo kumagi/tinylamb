@@ -89,9 +89,9 @@
 
 期待計算量は `O(log N + M)` であるが、表行取得がランダム I/O になる場合は `M` の定数が大きい。出力は指定方向の索引キー順で、行位置を保存する。
 
-### 5.1 `ParallelIndexScan`：並列索引走査
+### 5.1 旧 `ParallelIndexScan` の位置づけ（Waves 9b–9c で削除済み）
 
-大規模な単一範囲の昇順索引走査（`EmitRowCount() >= kParallelIndexScanMinRows` = 8192、非ロック DML 以外、`LimitHint()` なし、かつ `TINYLAMB_DISABLE_PARALLEL_INDEX_SCAN` 未設定）では、`relational_factory.cpp` が直列 `IndexScan` の代わりに `ParallelIndexScan`（`executor/parallel_index_scan.*`）を配線する。要求キー範囲を `LsmIndex::ScanPartitionBoundaries` でモーセル分割し、最大 16 ワーカーで並列にヒープ読み取りを重ねつつ、チャンクをモーセル順で消費側へ引き渡すため、出力順序は直列 `IndexScan` と同じ索引キー昇順を保つ（`ParallelScan` と異なり順序保証を失わない）。残余述語はシングルスレッドの `Selection` を上位に載せて評価し、降順走査・複数点範囲・行ロック付き DML・LIMIT 付き形状は直列 `IndexScan` に留まる。
+旧並列索引走査 `ParallelIndexScan`（`executor/parallel_index_scan.*`、Wave 9b で削除済み）と `LsmIndex::ScanPartitionBoundaries`（Wave 9c で削除済み）は廃止された。現在の `IndexScanPlan::EmitExecutor`（`executor/relational_factory.cpp`）は直列の `IndexScan` を返し、`PipelineLowering` では `StreamingExecutorSource` として供給される（モーセル分割や並列読取は行わない）。
 
 ## 6. `IndexOnlyScan`：索引のみ走査
 

@@ -84,18 +84,11 @@ checkpoint is loaded, the anchor is `checkpoint_lsn`. Before scanning,
 `anchor_lsn < log_start`, or `anchor_lsn > on_disk` with `Status::kCorrupt`,
 and then starts WAL replay at `scan_start = std::max(anchor_lsn, log_start)`.
 
-## PAX chunk checksums
+## PAX chunk checksums（`table/pax_chunk/pax_chunk_scan.cpp` は Wave 9c で削除済み）
 
-PAX chunks (`table/pax_chunk/pax_chunk_scan.cpp`) write `format_version = 2` by
-default, which appends `crc_data` and `crc_footer` (8 bytes total) to the
-footer before `footer_size`. These use `Crc32cOf`, whose result is the raw
-Castagnoli register (initial `0xffffffff`, **no final XOR**), the complement
-of standard CRC-32C. Do not use the snapshot's `Crc32C` convention for these
-fields. When `TINYLAMB_NO_CRC` is set in the environment, the writer emits
-`format_version = 1`, which omits both CRC fields from the footer (8 bytes
-shorter); readers handle both `format_version = 1` and `2`.
-`Crc32CTest.AuditPaxChecksumUsesRawRegisterConvention` pins the known vector
-and incremental update behavior.
+旧 PAX チャンクコンテナ（`table/pax_chunk/pax_chunk_scan.cpp`、Wave 9c で削除済み）は既定で `format_version = 2` を書き出し、
+`crc_data` と `crc_footer`（計 8 バイト）を `footer_size` の直前に付与していた（英語原文: historical PAX chunks wrote `format_version = 2` by default, appending `crc_data` and `crc_footer`）。
+これらは `Crc32cOf`（初期値 `0xffffffff`、**最終 XOR なし**の生の Castagnoli レジスタ値、標準 CRC-32C のビット反転）を使っていた。スナップショット側の `Crc32C` 規約とは異なる点に注意（`TINYLAMB_NO_CRC` 設定時は `format_version = 1`）。`Crc32CTest.AuditPaxChecksumUsesRawRegisterConvention` が生のレジスタ規約を固定している。
 
 ## TLCS v3 columnar table file format (`table/tlcs_file.{hpp,cpp}`)
 

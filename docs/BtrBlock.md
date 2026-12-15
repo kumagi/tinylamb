@@ -102,7 +102,7 @@ node        = scheme:u8 | type:u8 | children:u8 | reserved_zero:u8
 
 - `ParseDirGroupBody` の既知タグ上限チェック、`ColumnPayloadSpansValid`（`LoadDirGroupFromFd` から呼ばれる encoding 別スイッチで `default` は `false` を返すストリーム範囲検証ゲート）、`Open` / `OpenWithStoredSchema` のバージョン検証。
 - `DecodeBlockColumnsWithOptions` の paged / mmap の両方、`PlanColumnDecode` と `DecodeSingleColumnBlockForCache` の resident 化、`DecodeColumnBlockFromFile`（`BuildResidentStoreInternal` および `BuildColumnCacheEntries` から呼ばれる常駐ストア／列キャッシュ用の読み口。未対応の encoding タグを素通りさせて未初期化バッファや生バイトとして扱わないよう明示的に検証・拒否する）、`DecodeSingleRowByBlockIndex` からの点読み。初版の点読みは1列ブロックの検証付き展開で正しさを確保する。
-- `TryGatherMmapFixedColumns` は対応していない木を通常デコードに返す。VARCHAR の `varchar_rows` は既存の厳密昇順 ordinals、lengths-only は末尾オフセットの契約を保つ。ローカル辞書を返す最適化を入れるまでは `dict_encoded=false` とし、通常の bytes + ends を埋める。[各読み口](../table/tlcs_file.hpp)
+- （注: 固定幅 mmap 直接収集用の `TryGatherMmapFixedColumns` は Wave 9c で削除され、mmap/paged 経路とも共通のデコード経路に一本化された。）VARCHAR の `varchar_rows` は既存の厳密昇順 ordinals、lengths-only は末尾オフセットの契約を保つ。[各読み口](../table/tlcs_file.hpp)
 - 必要なバッファは列・呼出し元ごとの scratch に持ち、ピークは子列、出力、保持中の従来候補も含めて計上する。選択中の候補を全件保持しない。キャッシュに残す辞書と展開済みデータは既存の columnar pool に計上し、reclaim 中の既存のロック順を守る。[メモリ管理](../common/memory_budget.hpp)・[ロック順](lock_order.md)
 
 **書式切替**。現行の `TLCS0001` はヘッダーの整数 version=3 が有効値。提案の新タグをファイルに出す段階で TLCS を次バージョン（現在基準で4）に上げる。ADR 0011 に従い、旧版を明示エラーで拒否し、比較用 DB は同じソースから再ロードする。A/B の両群は同じ新ヘッダーで作り、off では従来のコーデック集合を使う。仮ファイル破棄、stub 確定、rename 失敗時の回復、WAL の永続化順序は既存のコンパクション経路に任せる。たとえば既存ページ数に stub が収まる経路では、確定済みファイルの rename が成功してからページチェーンを置換する。この順序を新しい writer の中へ移さない。対応する書式変更で `page_format.md` と `wal_format.md` の記述を同期する。[ADR 0011](adr/0011-no-on-disk-compatibility.md)・[現行書式](page_format.md)・[公開処理](../database/database.cpp)
