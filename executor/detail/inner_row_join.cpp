@@ -21,10 +21,8 @@
 #include "common/query_parallelism.hpp"
 #include "common/status_or.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/detail/columnar_join.hpp"
 #include "executor/detail/columnar_table.hpp"
 #include "executor/detail/expression_eval.hpp"
-#include "executor/detail/planning_columnar_keys.hpp"
 #include "executor/detail/planning_heuristics.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/row_join_internal.hpp"
@@ -547,16 +545,6 @@ StatusOr<Relation> InnerJoin(TransactionContext& context, Relation left,
     ++result.nested_loop_joins;
     RETURN_IF_FAIL(left.FinishSpill());
     RETURN_IF_FAIL(right.FinishSpill());
-    ASSIGN_OR_RETURN(
-        std::optional<Relation>, cross_col,
-        TryColumnarCrossOrNullJoin(context, left, right, false, false,
-                                   result.schema, residual, nullptr, result));
-    if (cross_col.has_value()) {
-      if (context.execution_runtime() != nullptr) {
-        context.execution_runtime()->join_ms += ElapsedMs(join_begin);
-      }
-      return *std::move(cross_col);
-    }
     if (right.HasColumnarOnly() &&
         QueryMemoryBudget::Global().CanReserve(right.TotalRows() * 128)) {
       RETURN_IF_FAIL(right.EnsureRowsMaterialized());
@@ -765,18 +753,6 @@ StatusOr<Relation> InnerJoin(TransactionContext& context, Relation left,
       runtime->inner_hash_left_builds += flip ? 1 : 0;
       runtime->inner_hash_spilled_probe_rows +=
           probe_side.HasSpill() ? probe_side.TotalRows() : 0;
-    }
-    ASSIGN_OR_RETURN(
-        std::optional<Relation>, joined_col,
-        (TryColumnarHashJoin(context, left, right, flip, false, false,
-                             has_null_safe_key, false, left_columns,
-                             right_columns, left_key_offsets, right_key_offsets,
-                             residual, compiled_residuals, nullptr, result)));
-    if (joined_col.has_value()) {
-      if (context.execution_runtime() != nullptr) {
-        context.execution_runtime()->join_ms += ElapsedMs(join_begin);
-      }
-      return *std::move(joined_col);
     }
     if (build_side_mut->HasColumnarOnly()) {
       RETURN_IF_FAIL(build_side_mut->EnsureRowsMaterialized());

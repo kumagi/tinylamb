@@ -40,6 +40,7 @@
 #include "expression/in_expression.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/unary_expression.hpp"
+#include "plan/group_by_plan.hpp"
 #include "type/column.hpp"
 #include "type/type.hpp"
 
@@ -746,19 +747,71 @@ class GroupedAggregateReportingSink final : public PipelineSink {
   std::shared_ptr<OocGroupAggSink> inner_;
 };
 
-}  // namespace
+bool CanStreamGroupKeys(const std::vector<Expression>& group_keys,
+                        const Schema& core_schema) {
+  if (group_keys.empty()) {
+    return false;
+  }
+  for (const Expression& key : group_keys) {
+    if (!key || key->Type() != TypeTag::kColumnValue) {
+      return false;
+    }
+    const int off = core_schema.Offset(key->AsColumnValue().GetColumnName());
+    if (off < 0 || std::cmp_greater_equal(off, core_schema.ColumnCount())) {
+      return false;
+    }
+    const Column& col = core_schema.GetColumn(static_cast<size_t>(off));
+    if (col.IsInterval()) {
+      return false;
+    }
+    switch (col.Type()) {
+      case ValueType::kInt64:
+      case ValueType::kDate:
+      case ValueType::kVarChar:
+      case ValueType::kBytes:
+      case ValueType::kNumeric:
+        break;
+      default:
+        return false;
+    }
+  }
+  return true;
+}
 
-StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
-    const SelectStatement& select, const Plan& core_plan,
-    TransactionContext& ctx, std::function<std::string()> explain_text_producer,
+struct PreparedGroupedPlan {
+  std::vector<Expression> group_keys;
+  std::vector<Expression> agg_exprs;
+  Schema agg_schema;
+  Expression having_rewritten;
+  std::vector<NamedExpression> proj_items;
+  Schema effective_proj_schema;
+  std::vector<OocSortSink::KeySpec> order_keys;
+  std::vector<NamedExpression> strip_items;
+  std::optional<OocGroupAggSink::TopKHint> topk_hint;
+  Schema final_schema;
+  bool use_stream_agg{false};
+  bool distinct{false};
+  std::optional<size_t> opt_limit;
+  size_t offset{0};
+  bool has_limit{false};
+  size_t limit{0};
+};
+
+std::optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
+    const SelectStatement& select, const Schema& core_schema,
     const std::function<Expression(const Expression&)>& resolve_alias,
-    bool capture_explain) {
-  if (!core_plan || !select.WithQueries().empty() || select.WithTies() ||
+    const Schema* override_output_schema = nullptr,
+    const Plan& core_plan = nullptr) {
+  if (!select.WithQueries().empty() || select.WithTies() ||
       select.Qualify() != nullptr || select.HasDistinctOn() ||
       select.AsStruct() || select.IsGroupByAll() || select.ForUpdate() ||
       !select.UnionAll().empty() || select.GetSetOperationTree() != nullptr ||
       relational_detail::HasWindowFunctions(select)) {
-    return std::optional<PipelineGraph>(std::nullopt);
+    return std::nullopt;
+  }
+  if (override_output_schema != nullptr &&
+      override_output_schema->ColumnCount() != select.SelectList().size()) {
+    return std::nullopt;
   }
   if (select.Distinct() && !select.OrderBy().empty()) {
     // DISTINCT before Sort on the OOC lane picks a different survivor
@@ -766,15 +819,15 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
     // relational lane's first-occurrence fold (the hidden __ord_ payload of
     // the survivor decides the final sort position), inverting the row
     // order between lanes. Delegate the combination to the relational path.
-    return std::optional<PipelineGraph>(std::nullopt);
+    return std::nullopt;
   }
   for (const NamedExpression& item : select.SelectList()) {
     if (!item.expression || item.star_modifiers != nullptr) {
-      return std::optional<PipelineGraph>(std::nullopt);
+      return std::nullopt;
     }
     if (item.expression->Type() == TypeTag::kColumnValue &&
         item.expression->AsColumnValue().GetColumnName().name == "*") {
-      return std::optional<PipelineGraph>(std::nullopt);
+      return std::nullopt;
     }
     if (item.expression->Type() == TypeTag::kFunctionCallExp) {
       const auto& call = item.expression->AsFunctionCallExpression();
@@ -783,7 +836,7 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
           call.Args().size() == 1 && call.Args()[0] &&
           call.Args()[0]->Type() == TypeTag::kColumnValue &&
           call.Args()[0]->AsColumnValue().GetColumnName().name == "*") {
-        return std::optional<PipelineGraph>(std::nullopt);
+        return std::nullopt;
       }
     }
   }
@@ -792,7 +845,6 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
     return resolve_alias ? resolve_alias(e) : e;
   };
 
-  const Schema& core_schema = core_plan->GetSchema();
   GroupedRewriter rewriter{
       .core_schema = core_schema,
       .group_keys = {},
@@ -802,8 +854,6 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
       .agg_by_expr = {},
       .valid = true,
   };
-  // Expand SELECT-list output aliases in GROUP BY / HAVING / ORDER BY before
-  // rewriting, unless an alias name shadows an input column or grouped column.
   auto lower_name = [](const std::string& name) {
     std::string lowered = name;
     for (char& c : lowered) {
@@ -814,22 +864,12 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
   std::unordered_map<std::string, Expression> select_aliases;
   for (const NamedExpression& item : select.SelectList()) {
     if (!item.name.empty() && item.expression) {
-      // Aliases are case-insensitive, just like identifier resolution in the
-      // legacy lane. Duplicate aliases are invalid SQL; the general path
-      // reports the error, so decline the pipeline rather than silently
-      // picking one of the two expressions for GROUP BY/HAVING/ORDER BY.
       if (!select_aliases.emplace(lower_name(item.name), item.expression)
                .second) {
-        return std::optional<PipelineGraph>(std::nullopt);
+        return std::nullopt;
       }
     }
   }
-  // Expand aliases everywhere, not just at the root: HAVING s + 1 > 5 and
-  // ORDER BY f(s) reference the alias inside a larger expression. The depth
-  // cap counts alias hops only (expression nesting does not consume it), so
-  // a cyclic or over-deep alias chain sets alias_expand_overflow and the
-  // caller bails — a partially expanded expression would silently bind
-  // leftover aliases as columns.
   bool alias_expand_overflow = false;
   auto expand_aliases = [&](const auto& self, const Expression& e,
                             int alias_depth) -> Expression {
@@ -872,11 +912,11 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
     for (const Expression& g : select.GroupBy()) {
       Expression g_resolved = expand_aliases(expand_aliases, g, 0);
       if (alias_expand_overflow) {
-        return std::optional<PipelineGraph>(std::nullopt);
+        return std::nullopt;
       }
       rewriter.RegisterGroupKey(g_resolved);
       if (!rewriter.valid) {
-        return std::optional<PipelineGraph>(std::nullopt);
+        return std::nullopt;
       }
     }
   }
@@ -887,11 +927,16 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
     const NamedExpression& item = select.SelectList()[i];
     Expression rewritten = rewriter.Rewrite(item.expression);
     if (!rewriter.valid) {
-      return std::optional<PipelineGraph>(std::nullopt);
+      return std::nullopt;
     }
-    const std::string out_name =
-        item.name.empty() ? ("__tinylamb_sel_" + std::to_string(i)) : item.name;
-    proj_items.emplace_back(out_name, std::move(rewritten));
+    std::string out_name = item.name;
+    if (override_output_schema != nullptr && out_name.empty()) {
+      out_name = override_output_schema->GetColumn(i).Name().name;
+    }
+    if (out_name.empty()) {
+      out_name = "__tinylamb_sel_" + std::to_string(i);
+    }
+    proj_items.emplace_back(std::move(out_name), std::move(rewritten));
   }
 
   Expression having_rewritten;
@@ -899,15 +944,10 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
     having_rewritten =
         rewriter.Rewrite(expand_aliases(expand_aliases, select.Having(), 0));
     if (alias_expand_overflow || !rewriter.valid) {
-      return std::optional<PipelineGraph>(std::nullopt);
+      return std::nullopt;
     }
   }
 
-  // Reserve synthetic ORDER BY names against every user-visible projection
-  // name and GROUP BY expression text, case-insensitively because
-  // OocSortSink::Init resolves names through Schema::Offset (case-insensitive
-  // first match). A collision would make the KeySpec resolve to a grouped value
-  // instead of the synthesized sort value, silently sorting by the wrong key.
   auto ascii_lower = [](std::string_view sv) {
     std::string out(sv);
     for (char& ch : out) {
@@ -926,6 +966,8 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
   }
   std::vector<OocSortSink::KeySpec> order_keys;
   order_keys.reserve(select.OrderBy().size());
+  std::vector<Expression> order_rewritten_exprs;
+  order_rewritten_exprs.reserve(select.OrderBy().size());
   for (size_t i = 0; i < select.OrderBy().size(); ++i) {
     const auto& term = select.OrderBy()[i];
     Expression ord_source = term.expression;
@@ -938,7 +980,7 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
                   select.SelectList().size() ||
               !select.SelectList()[static_cast<size_t>(val.value.int_value - 1)]
                    .expression) {
-            return std::optional<PipelineGraph>(std::nullopt);
+            return std::nullopt;
           }
           ord_source = ReapplyCollation(
               select.SelectList()[static_cast<size_t>(val.value.int_value - 1)]
@@ -953,7 +995,7 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
                 select.SelectList().size() ||
             !select.SelectList()[static_cast<size_t>(collated->ordinal - 1)]
                  .expression) {
-          return std::optional<PipelineGraph>(std::nullopt);
+          return std::nullopt;
         }
         ord_source = ApplyCollationSpec(
             select.SelectList()[static_cast<size_t>(collated->ordinal - 1)]
@@ -964,11 +1006,8 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
     Expression ord_rewritten = rewriter.Rewrite(
         expand_aliases(expand_aliases, sub_alias(ord_source), 0));
     if (alias_expand_overflow || !rewriter.valid) {
-      return std::optional<PipelineGraph>(std::nullopt);
+      return std::nullopt;
     }
-    // The ORDER BY term may be a bare alias whose COLLATE wrapper only becomes
-    // visible after alias expansion, so read the collation from the rewritten
-    // expression first (keeping the original as a fallback).
     Collation ord_collation = CollationOfExpression(ord_rewritten);
     if (ord_collation == Collation::kNone) {
       ord_collation = CollationOfExpression(ord_source);
@@ -978,6 +1017,7 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
       col_name.push_back('_');
     }
     reserved_names.insert(ascii_lower(col_name));
+    order_rewritten_exprs.push_back(ord_rewritten);
     proj_items.emplace_back(col_name, std::move(ord_rewritten));
     order_keys.push_back(OocSortSink::KeySpec{
         .expression = MakeSynthCol(col_name),
@@ -988,11 +1028,79 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
   }
 
   if (rewriter.group_keys.empty() && rewriter.agg_exprs.empty()) {
-    return std::optional<PipelineGraph>(std::nullopt);
+    return std::nullopt;
   }
 
-  // Construct synthetic aggregate schema: [__tinylamb_grp_0..G-1,
-  // __tinylamb_agg_0..A-1].
+  // When the upstream core plan already delivers rows ordered by the group
+  // keys (ASC NULLS FIRST, matching collation) AND ORDER BY matches a leading
+  // prefix of those group keys, stream one group at a time through
+  // OocStreamGroupAggSource and elide the downstream OocSortSink.
+  bool use_stream_agg = false;
+  if (core_plan != nullptr && !select.Distinct() &&
+      !rewriter.group_keys.empty() && !order_keys.empty() &&
+      order_keys.size() <= rewriter.group_keys.size() &&
+      CanStreamGroupKeys(rewriter.group_keys, core_schema)) {
+    bool order_matches_prefix = true;
+    for (size_t i = 0; i < order_keys.size(); ++i) {
+      const Expression& ord_expr = order_rewritten_exprs[i];
+      if (!ord_expr || ord_expr->Type() != TypeTag::kColumnValue) {
+        order_matches_prefix = false;
+        break;
+      }
+      const std::string expected_col = "__tinylamb_grp_" + std::to_string(i);
+      const ColumnName& ord_col = ord_expr->AsColumnValue().GetColumnName();
+      if (!ord_col.schema.empty() || ord_col.name != expected_col ||
+          !order_keys[i].ascending) {
+        order_matches_prefix = false;
+        break;
+      }
+      const int gk_off = core_schema.Offset(
+          rewriter.group_keys[i]->AsColumnValue().GetColumnName());
+      const Column& gk_col = core_schema.GetColumn(static_cast<size_t>(gk_off));
+      if (!order_keys[i].nulls_first.value_or(true) && !gk_col.IsNotNull()) {
+        order_matches_prefix = false;
+        break;
+      }
+      const Collation gk_coll =
+          CollationOfOrdering({rewriter.group_keys[i]}, core_schema);
+      const Collation ord_coll = order_keys[i].collation;
+      const bool ord_coll_ok = (gk_coll == Collation::kCaseInsensitive)
+                                   ? (ord_coll == Collation::kCaseInsensitive ||
+                                      ord_coll == Collation::kNone)
+                                   : (ord_coll != Collation::kCaseInsensitive);
+      if (!ord_coll_ok) {
+        order_matches_prefix = false;
+        break;
+      }
+    }
+    if (order_matches_prefix) {
+      std::vector<Expression> canonical_keys;
+      canonical_keys.reserve(rewriter.group_keys.size());
+      for (const Expression& gk : rewriter.group_keys) {
+        const int off = core_schema.Offset(gk->AsColumnValue().GetColumnName());
+        canonical_keys.push_back(ColumnValueExp(
+            core_schema.GetColumn(static_cast<size_t>(off)).Name()));
+      }
+      const std::vector<bool> asc(canonical_keys.size(), true);
+      const std::vector<std::optional<bool>> nulls_first(canonical_keys.size(),
+                                                         true);
+      const Collation grp_coll =
+          CollationOfOrdering(canonical_keys, core_schema);
+      const Collation child_coll = core_plan->OrderCollation();
+      const bool coll_ok = (grp_coll == Collation::kCaseInsensitive)
+                               ? (child_coll == Collation::kCaseInsensitive)
+                               : (child_coll != Collation::kCaseInsensitive);
+      if (coll_ok && core_plan->IsOrderedBy(canonical_keys, asc, nulls_first)) {
+        use_stream_agg = true;
+        proj_items.erase(proj_items.begin() + static_cast<std::ptrdiff_t>(
+                                                  select.SelectList().size()),
+                         proj_items.end());
+        order_keys.clear();
+        order_rewritten_exprs.clear();
+      }
+    }
+  }
+
   std::vector<Column> agg_cols;
   agg_cols.reserve(rewriter.group_keys.size() + rewriter.agg_exprs.size());
   for (size_t i = 0; i < rewriter.group_keys.size(); ++i) {
@@ -1008,7 +1116,6 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
   }
   const Schema agg_schema("group_agg", std::move(agg_cols));
 
-  // Build schema for initial ProjectOp ([select items..., __ord_0..]).
   std::vector<Column> proj_cols;
   proj_cols.reserve(proj_items.size());
   for (const auto& item : proj_items) {
@@ -1024,9 +1131,6 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
     strip_items.reserve(select.SelectList().size());
     for (size_t i = 0; i < select.SelectList().size(); ++i) {
       final_cols.push_back(proj_schema.GetColumn(i));
-      // proj_schema already carries unique __tinylamb_sel_i names (or explicit
-      // aliases). The has_dup_sel_names branch below keeps those internal names
-      // through the final projection so colliding user aliases remain distinct.
       strip_items.emplace_back(proj_items[i].name,
                                MakeSynthCol(proj_items[i].name));
     }
@@ -1036,10 +1140,6 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
     }
   }
 
-  // If any two user select names collide (e.g. `SELECT a, a`), give the
-  // pre-sort/distinct ProjectOp unambiguous `__tinylamb_sel_i` names (unless we
-  // keep them unique all the way through!). Notice Column names on output rows
-  // are positional for clients; result_column_names_ already came from AST.
   bool has_dup_sel_names = false;
   if (!order_keys.empty() || select.Distinct()) {
     std::unordered_map<std::string, size_t> seen_names;
@@ -1069,79 +1169,247 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
     effective_proj_schema = Schema("group_proj", std::move(uniq_cols));
   }
 
+  const std::optional<size_t> opt_limit =
+      select.HasLimit() ? std::optional<size_t>(select.Limit()) : std::nullopt;
+  std::optional<OocGroupAggSink::TopKHint> topk_hint;
+  if (!rewriter.group_keys.empty() && !having_rewritten && !select.Distinct() &&
+      !select.WithTies() && !order_keys.empty() && opt_limit.has_value()) {
+    OocGroupAggSink::TopKHint candidate;
+    candidate.keep_count =
+        (*opt_limit <= std::numeric_limits<size_t>::max() - select.Offset())
+            ? (*opt_limit + select.Offset())
+            : std::numeric_limits<size_t>::max();
+    candidate.keys.reserve(order_keys.size());
+    bool hint_ok = true;
+    for (size_t i = 0; i < order_keys.size(); ++i) {
+      const Expression& ord_expr = order_rewritten_exprs[i];
+      if (!ord_expr || ord_expr->Type() != TypeTag::kColumnValue) {
+        hint_ok = false;
+        break;
+      }
+      const int off =
+          agg_schema.Offset(ord_expr->AsColumnValue().GetColumnName());
+      if (off < 0 || std::cmp_greater_equal(off, agg_schema.ColumnCount())) {
+        hint_ok = false;
+        break;
+      }
+      candidate.keys.push_back(OocGroupAggSink::TopKHintKey{
+          .agg_output_slot = static_cast<size_t>(off),
+          .ascending = order_keys[i].ascending,
+          .nulls_first =
+              order_keys[i].nulls_first.value_or(order_keys[i].ascending),
+          .collation = order_keys[i].collation,
+      });
+    }
+    if (hint_ok) {
+      topk_hint = std::move(candidate);
+    }
+  }
+
+  Schema final_schema = override_output_schema != nullptr
+                            ? *override_output_schema
+                            : Schema("group_out", std::move(final_cols));
+  return PreparedGroupedPlan{
+      .group_keys = std::move(rewriter.group_keys),
+      .agg_exprs = std::move(rewriter.agg_exprs),
+      .agg_schema = std::move(agg_schema),
+      .having_rewritten = std::move(having_rewritten),
+      .proj_items = std::move(proj_items),
+      .effective_proj_schema = std::move(effective_proj_schema),
+      .order_keys = std::move(order_keys),
+      .strip_items = std::move(strip_items),
+      .topk_hint = std::move(topk_hint),
+      .final_schema = std::move(final_schema),
+      .use_stream_agg = use_stream_agg,
+      .distinct = select.Distinct(),
+      .opt_limit = opt_limit,
+      .offset = select.Offset(),
+      .has_limit = select.HasLimit(),
+      .limit = select.Limit(),
+  };
+}
+
+Status EmitPreparedGroupedStages(PreparedGroupedPlan* prep,
+                                 const Schema& core_schema,
+                                 PipelineGraph* graph, LoweredStream* stream) {
+  if (auto* ptss =
+          dynamic_cast<ParallelTableScanSource*>(stream->source.get())) {
+    bool scan_ops_ok = true;
+    for (const auto& op : stream->operators) {
+      if (!op ||
+          (dynamic_cast<const FilterOp*>(op.get()) == nullptr &&
+           dynamic_cast<const ProjectOp*>(op.get()) == nullptr &&
+           dynamic_cast<const FusedFilterProjectOp*>(op.get()) == nullptr &&
+           dynamic_cast<const RenameOp*>(op.get()) == nullptr &&
+           dynamic_cast<const LimitOp*>(op.get()) == nullptr)) {
+        scan_ops_ok = false;
+        break;
+      }
+    }
+    if (scan_ops_ok) {
+      ptss->SetCapturePositions(false);
+    }
+  }
+
+  if (prep->use_stream_agg) {
+    stream->source = std::make_shared<OocStreamGroupAggSource>(
+        std::move(stream->source), std::move(stream->operators), core_schema,
+        std::move(prep->group_keys), std::move(prep->agg_exprs), Expression{},
+        prep->agg_schema, "StreamAggregate", /*explain_header=*/"",
+        /*require_ordered_input=*/true);
+    stream->operators.clear();
+    stream->schema = prep->agg_schema;
+    stream->scan_origin.reset();
+  } else {
+    auto inner_agg = std::make_shared<OocGroupAggSink>(
+        core_schema, std::move(prep->group_keys), std::move(prep->agg_exprs),
+        prep->agg_schema, "GroupAgg");
+    if (prep->topk_hint.has_value()) {
+      inner_agg->SetTopKHint(std::move(*prep->topk_hint));
+    }
+    if (!::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_FUSED_FILTER_AGG") &&
+        !stream->operators.empty()) {
+      if (const auto* filter_op =
+              dynamic_cast<const FilterOp*>(stream->operators.back().get());
+          filter_op != nullptr && filter_op->Predicate() != nullptr &&
+          !relational_detail::ContainsQuery(filter_op->Predicate())) {
+        const Schema& f_schema = filter_op->InputSchema();
+        bool schema_matches =
+            (f_schema.ColumnCount() == core_schema.ColumnCount());
+        for (size_t i = 0; schema_matches && i < f_schema.ColumnCount(); ++i) {
+          if (f_schema.GetColumn(i).Name() != core_schema.GetColumn(i).Name()) {
+            schema_matches = false;
+          }
+        }
+        if (schema_matches) {
+          inner_agg->SetInputFilter(filter_op->Predicate());
+          stream->operators.pop_back();
+        }
+      }
+    }
+    auto agg_sink =
+        std::make_shared<GroupedAggregateReportingSink>(std::move(inner_agg));
+    RETURN_IF_FAIL(PipelineLowering::BreakWithSink(
+        graph, stream, std::move(agg_sink), "GroupAgg", prep->agg_schema));
+  }
+
+  if (prep->having_rewritten) {
+    stream->operators.push_back(
+        std::make_shared<FilterOp>(prep->having_rewritten, prep->agg_schema));
+  }
+
+  stream->operators.push_back(std::make_shared<ProjectOp>(
+      std::move(prep->proj_items), prep->agg_schema));
+  if (prep->distinct) {
+    auto all_columns_distinct_sink = std::make_shared<OocDistinctSink>(
+        prep->effective_proj_schema, std::vector<slot_t>{}, "Distinct");
+    RETURN_IF_FAIL(PipelineLowering::BreakWithSink(
+        graph, stream, std::move(all_columns_distinct_sink), "Distinct",
+        prep->effective_proj_schema));
+  }
+  stream->schema = prep->effective_proj_schema;
+
+  if (!prep->order_keys.empty()) {
+    const std::string label = prep->opt_limit.has_value() ? "TopN" : "Sort";
+    auto sort_sink = std::make_shared<OocSortSink>(
+        std::move(prep->order_keys), stream->schema, prep->opt_limit,
+        prep->offset, label);
+    RETURN_IF_FAIL(PipelineLowering::BreakWithSink(
+        graph, stream, std::move(sort_sink), label, stream->schema));
+    stream->operators.push_back(std::make_shared<ProjectOp>(
+        std::move(prep->strip_items), prep->effective_proj_schema));
+  } else if (prep->opt_limit.has_value() || prep->offset > 0) {
+    stream->operators.push_back(
+        std::make_shared<LimitOp>(prep->limit, prep->offset, prep->has_limit));
+  }
+  stream->schema = prep->final_schema;
+  stream->scan_origin.reset();
+  return Status::kSuccess;
+}
+
+}  // namespace
+
+StatusOr<bool> TryLowerGroupedPlanNode(const Plan& plan,
+                                       TransactionContext& ctx,
+                                       const CustomPlanLowerer& custom_hook,
+                                       PipelineGraph* graph,
+                                       LoweredStream* out) {
+  if (!plan || plan->NodeKind() != PlanKind::kGroupBy || graph == nullptr ||
+      out == nullptr) {
+    return false;
+  }
+  const auto* gb = static_cast<const GroupByPlan*>(plan.get());
+  if (!gb->Child() || !gb->Statement()) {
+    return false;
+  }
+  const Schema& core_schema = gb->Child()->GetSchema();
+  const Schema& expected_schema = gb->GetSchema();
+  std::optional<PreparedGroupedPlan> prep =
+      TryPrepareGroupedPlan(*gb->Statement(), core_schema, /*resolve_alias=*/{},
+                            &expected_schema, gb->Child());
+  if (!prep.has_value()) {
+    return false;
+  }
+  LoweredStream child_stream;
+  RETURN_IF_FAIL(PipelineLowering::LowerNode(gb->Child(), ctx, custom_hook,
+                                             graph, &child_stream));
+  RETURN_IF_FAIL(
+      EmitPreparedGroupedStages(&*prep, core_schema, graph, &child_stream));
+  *out = std::move(child_stream);
+  return true;
+}
+
+CustomPlanLowerer MakeGroupedPlanLowerer(CustomPlanLowerer fallback) {
+  auto hook_box = std::make_shared<CustomPlanLowerer>();
+  std::weak_ptr<CustomPlanLowerer> weak_hook = hook_box;
+  *hook_box = [weak_hook, fallback = std::move(fallback)](
+                  const Plan& plan, TransactionContext& ctx,
+                  PipelineGraph* graph, LoweredStream* out) -> StatusOr<bool> {
+    const std::shared_ptr<CustomPlanLowerer> locked = weak_hook.lock();
+    const CustomPlanLowerer& self_hook = locked ? *locked : CustomPlanLowerer{};
+    ASSIGN_OR_RETURN(bool, handled,
+                     TryLowerGroupedPlanNode(plan, ctx, self_hook, graph, out));
+    if (handled) {
+      return true;
+    }
+    if (fallback) {
+      return fallback(plan, ctx, graph, out);
+    }
+    return false;
+  };
+  return
+      [hook_box](const Plan& plan, TransactionContext& ctx,
+                 PipelineGraph* graph, LoweredStream* out) -> StatusOr<bool> {
+        return (*hook_box)(plan, ctx, graph, out);
+      };
+}
+
+StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
+    const SelectStatement& select, const Plan& core_plan,
+    TransactionContext& ctx, std::function<std::string()> explain_text_producer,
+    const std::function<Expression(const Expression&)>& resolve_alias,
+    bool capture_explain) {
+  if (!core_plan) {
+    return std::optional<PipelineGraph>(std::nullopt);
+  }
+  const Schema& core_schema = core_plan->GetSchema();
+  std::optional<PreparedGroupedPlan> prep =
+      TryPrepareGroupedPlan(select, core_schema, resolve_alias,
+                            /*override_output_schema=*/nullptr, core_plan);
+  if (!prep.has_value()) {
+    return std::optional<PipelineGraph>(std::nullopt);
+  }
+
   PipelineGraph graph;
   graph.capture_explain = capture_explain;
   graph.plan_explain_producer = capture_explain
                                     ? std::move(explain_text_producer)
                                     : std::function<std::string()>{};
   LoweredStream stream;
+  RETURN_IF_FAIL(PipelineLowering::LowerRootStream(
+      core_plan, ctx, MakeGroupedPlanLowerer(), &graph, &stream));
   RETURN_IF_FAIL(
-      PipelineLowering::LowerRootStream(core_plan, ctx, {}, &graph, &stream));
-
-  auto inner_agg = std::make_shared<OocGroupAggSink>(
-      core_schema, std::move(rewriter.group_keys),
-      std::move(rewriter.agg_exprs), agg_schema, "GroupAgg");
-  if (!::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_FUSED_FILTER_AGG") &&
-      !stream.operators.empty()) {
-    if (const auto* filter_op =
-            dynamic_cast<const FilterOp*>(stream.operators.back().get());
-        filter_op != nullptr && filter_op->Predicate() != nullptr &&
-        !relational_detail::ContainsQuery(filter_op->Predicate())) {
-      const Schema& f_schema = filter_op->InputSchema();
-      bool schema_matches =
-          (f_schema.ColumnCount() == core_schema.ColumnCount());
-      for (size_t i = 0; schema_matches && i < f_schema.ColumnCount(); ++i) {
-        if (f_schema.GetColumn(i).Name() != core_schema.GetColumn(i).Name()) {
-          schema_matches = false;
-        }
-      }
-      if (schema_matches) {
-        inner_agg->SetInputFilter(filter_op->Predicate());
-        stream.operators.pop_back();
-      }
-    }
-  }
-  auto agg_sink =
-      std::make_shared<GroupedAggregateReportingSink>(std::move(inner_agg));
-  RETURN_IF_FAIL(PipelineLowering::BreakWithSink(
-      &graph, &stream, std::move(agg_sink), "GroupAgg", agg_schema));
-
-  if (having_rewritten) {
-    stream.operators.push_back(
-        std::make_shared<FilterOp>(having_rewritten, agg_schema));
-  }
-
-  // DISTINCT together with ORDER BY falls back to the relational lane at the
-  // top of this function, so order_keys is empty whenever Distinct() is set.
-  // There is no "visible-columns-only" OocDistinctSink shape here: projecting
-  // every produced column is exactly the DISTINCT semantics we need.
-  stream.operators.push_back(
-      std::make_shared<ProjectOp>(std::move(proj_items), agg_schema));
-  if (select.Distinct()) {
-    auto all_columns_distinct_sink = std::make_shared<OocDistinctSink>(
-        effective_proj_schema, std::vector<slot_t>{}, "Distinct");
-    RETURN_IF_FAIL(PipelineLowering::BreakWithSink(
-        &graph, &stream, std::move(all_columns_distinct_sink), "Distinct",
-        effective_proj_schema));
-  }
-  stream.schema = effective_proj_schema;
-
-  const std::optional<size_t> opt_limit =
-      select.HasLimit() ? std::optional<size_t>(select.Limit()) : std::nullopt;
-  if (!order_keys.empty()) {
-    const std::string label = opt_limit.has_value() ? "TopN" : "Sort";
-    auto sort_sink =
-        std::make_shared<OocSortSink>(std::move(order_keys), stream.schema,
-                                      opt_limit, select.Offset(), label);
-    RETURN_IF_FAIL(PipelineLowering::BreakWithSink(
-        &graph, &stream, std::move(sort_sink), label, stream.schema));
-    stream.operators.push_back(std::make_shared<ProjectOp>(
-        std::move(strip_items), effective_proj_schema));
-    stream.schema = Schema("group_out", std::move(final_cols));
-  } else if (opt_limit.has_value() || select.Offset() > 0) {
-    stream.operators.push_back(std::make_shared<LimitOp>(
-        select.Limit(), select.Offset(), select.HasLimit()));
-  }
+      EmitPreparedGroupedStages(&*prep, core_schema, &graph, &stream));
 
   const size_t root_id = graph.stages.size();
   graph.stages.push_back(PipelineStage{

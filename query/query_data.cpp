@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "plan/plan.hpp"
 #include "type/value.hpp"
 
 namespace {
@@ -984,6 +985,11 @@ Status QueryData::Rewrite(TransactionContext& ctx) {
       const auto recursive = lifted_ctes_.recursive.find(relation);
       if (recursive != lifted_ctes_.recursive.end()) {
         leaf_schema = &recursive->second.output_schema;
+      } else {
+        const auto derived = derived_plans_.find(relation);
+        if (derived != derived_plans_.end() && derived->second != nullptr) {
+          leaf_schema = &derived->second->GetSchema();
+        }
       }
     }
     if (leaf_schema != nullptr) {

@@ -973,61 +973,6 @@ TEST_F(RelationalRegressionTest,
   EXPECT_EQ(tinylamb::Status::kSuccess, context.Abort());
 }
 
-TEST_F(RelationalRegressionTest, ParallelScanPushesNullCoalesce) {
-  RelationalRun(*rs_, "CREATE TABLE CoalesceScan(a STRING, b STRING)");
-  {
-    auto ctx = rs_->BeginContext();
-    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
-                          ctx.GetTable("CoalesceScan"));
-    for (int i = 0; i < 9000; ++i) {
-      ASSERT_TRUE(
-          table
-              ->Insert(ctx.txn_, Row({i % 2 ? Value() : Value("first"),
-                                      i % 3 ? Value("second") : Value()}))
-              .HasValue());
-    }
-    ASSERT_SUCCESS(ctx.PreCommit());
-  }
-  auto ctx = rs_->BeginReadOnlyContext();
-  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
-                        ctx.GetTable("CoalesceScan"));
-  relational_detail::PushedScanProjection projection{
-      .expressions = {FunctionCallExp(
-          "coalesce", {ColumnValueExp("a"), ColumnValueExp("b")})},
-      .output_schema = Schema("out", {Column("v", ValueType::kVarChar)})};
-  relational_detail::Relation result;
-  Status error = Status::kSuccess;
-  bool applied = false;
-  ASSERT_TRUE(relational_detail::TryParallelTableScan(
-      ctx, *table, nullptr, nullptr, ValueType::kNull, std::nullopt, false,
-      nullptr, table->GetSchema(), nullptr, {}, &result, &error, nullptr, true,
-      &projection, &applied));
-  ASSERT_SUCCESS(error);
-  ASSERT_TRUE(applied);
-  // Column narrowing: the pushed projection must replace the scan's a/b
-  // payload with the single projected column, not merely append to it.
-  ASSERT_EQ(result.schema.ColumnCount(), 1U);
-  EXPECT_EQ(result.schema, projection.output_schema);
-  EXPECT_EQ(result.schema.Offset(ColumnName("a")), -1);
-  EXPECT_EQ(result.schema.Offset(ColumnName("b")), -1);
-  size_t first = 0, second = 0, nulls = 0;
-  ASSERT_SUCCESS(result.ForEachRow([&](const Row& row) {
-    EXPECT_EQ(row.values_.size(), 1U);
-    if (row[0].IsNull())
-      ++nulls;
-    else if (row[0] == Value("first"))
-      ++first;
-    else if (row[0] == Value("second"))
-      ++second;
-    else
-      ADD_FAILURE() << "unexpected value";
-  }));
-  EXPECT_EQ(first, 4500U);
-  EXPECT_EQ(second, 3000U);
-  EXPECT_EQ(nulls, 1500U);
-  EXPECT_EQ(tinylamb::Status::kSuccess, ctx.Abort());
-}
-
 TEST_F(RelationalRegressionTest, SelfSumHavingKeepsIntegerPrecision) {
   RelationalRun(*rs_, "CREATE TABLE HavingPrecision(k INT64, v INT64)");
   RelationalRun(

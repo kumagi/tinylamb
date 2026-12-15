@@ -168,12 +168,10 @@ DEFAULT_ALLOWLIST = (
     "plan/implementation_rules.cpp -> executor/hash_join_mode.hpp",
     # V3': statement IR が executor 層より上位にある問題。
     #      移行期間中の直参照を許容する。
-    # Expanded from wildcard 'executor/detail/* -> query/statement.hpp' (19 edges).
+    # Expanded from wildcard 'executor/detail/* -> query/statement.hpp' (13 edges).
     # Exact edges only: a wildcard silently allows future regressions.
     "executor/detail/build_input.cpp -> query/statement.hpp",
     "executor/detail/build_input_internal.hpp -> query/statement.hpp",
-    "executor/detail/build_input_joins.cpp -> query/statement.hpp",
-    "executor/detail/columnar_tlcs_fast_path.hpp -> query/statement.hpp",
     "executor/detail/explain_format.cpp -> query/statement.hpp",
     "executor/detail/expression_eval.cpp -> query/statement.hpp",
     "executor/detail/expression_eval.hpp -> query/statement.hpp",
@@ -183,10 +181,6 @@ DEFAULT_ALLOWLIST = (
     "executor/detail/scan_filter.cpp -> query/statement.hpp",
     "executor/detail/subquery_runtime.cpp -> query/statement.hpp",
     "executor/detail/subquery_runtime.hpp -> query/statement.hpp",
-    "executor/detail/typed_column_eval.cpp -> query/statement.hpp",
-    "executor/detail/typed_stream_aggregate.hpp -> query/statement.hpp",
-    "executor/detail/typed_stream_aggregate_internal.hpp -> query/statement.hpp",
-    "executor/detail/typed_stream_aggregate_partitioned.hpp -> query/statement.hpp",
     "executor/detail/window_eval.cpp -> query/statement.hpp",
     "executor/detail/window_eval.hpp -> query/statement.hpp",
     "executor/relational.cpp -> query/statement.hpp",
@@ -227,19 +221,15 @@ DEFAULT_ALLOWLIST = (
     "expression/bytecode.cpp -> executor/data_chunk.hpp",
 
     # relational(executor/detail) から executor 本体への上向き。A5 で解消予定。
-    # Expanded from wildcard 'executor/detail/* -> executor/*' (36 edges).
+    # Expanded from wildcard 'executor/detail/* -> executor/*' (28 edges).
     # Exact edges only: a wildcard silently allows future regressions.
-    "executor/detail/build_input_joins.cpp -> executor/query_memory.hpp",
     "executor/detail/columnar_table.hpp -> executor/query_memory.hpp",
-    "executor/detail/columnar_tlcs_fast_path.cpp -> executor/query_memory.hpp",
-    "executor/detail/columnar_tlcs_internal.hpp -> executor/query_memory.hpp",
     "executor/detail/explain_format.cpp -> executor/hash_join_mode.hpp",
     "executor/detail/explain_format.cpp -> executor/query_memory.hpp",
     "executor/detail/ooc/chunk_codec.hpp -> executor/data_chunk.hpp",
     "executor/detail/ooc/external_sorter.hpp -> executor/data_chunk.hpp",
     "executor/detail/ooc/recursive_partitioner.hpp -> executor/data_chunk.hpp",
     "executor/detail/ooc/spillable_store.hpp -> executor/data_chunk.hpp",
-    "executor/detail/parallel_table_scan.cpp -> executor/query_memory.hpp",
     "executor/detail/pipeline/ooc_join_cte_sources.cpp -> executor/data_chunk.hpp",
     "executor/detail/pipeline/ooc_setop_incsort_sink.cpp -> executor/data_chunk.hpp",
     "executor/detail/pipeline/ooc_window_sink.cpp -> executor/data_chunk.hpp",
@@ -260,10 +250,6 @@ DEFAULT_ALLOWLIST = (
     "executor/detail/relational_sort_limit.hpp -> executor/spill_file.hpp",
     "executor/detail/subquery_runtime.cpp -> executor/aggregation.hpp",
     "executor/detail/subquery_runtime.hpp -> executor/query_memory.hpp",
-    "executor/detail/typed_column_eval.cpp -> executor/aggregation.hpp",
-    "executor/detail/typed_stream_aggregate.cpp -> executor/aggregation.hpp",
-    "executor/detail/typed_stream_aggregate_internal.hpp -> executor/query_memory.hpp",
-    "executor/detail/typed_stream_aggregate_partitioned.cpp -> executor/query_memory.hpp",
     "executor/detail/window_eval.cpp -> executor/query_memory.hpp",
     # optimizer は query_data を使う (CMake 上 tinylamb_executor 所属)。
     # Expanded from wildcard 'plan/* -> query/query_data.hpp' (2 edges).

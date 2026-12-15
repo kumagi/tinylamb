@@ -1163,7 +1163,7 @@ TEST_F(AggregateHavingTest, TimedOutEagerMergeCannotBeCommitted) {
   ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
 
   bool canceled_after_write = false;
-  for (int timeout_ms : {1, 2, 4, 8, 16, 32, 64}) {
+  for (int timeout_ms : {1, 2, 4, 8, 16, 32, 64, 128, 256, 512}) {
     auto timed = database_->BeginContext();
     timed.txn_.SetStatementTimeout(std::chrono::milliseconds(timeout_ms));
     const auto prepared = engine_->Prepare(

@@ -693,26 +693,10 @@ tinylamb_add_layer(tinylamb_executor
         executor/detail/aggregate_accumulator.cpp
         executor/detail/scan_filter.cpp
         executor/detail/scan_source.cpp
-        executor/detail/parallel_scan_filter.cpp
-        executor/detail/parallel_table_scan.cpp
         executor/detail/planning_heuristics.cpp
         executor/detail/row_join.cpp
         executor/detail/inner_row_join.cpp
-        executor/detail/columnar_join.cpp
-        executor/detail/planning_columnar_keys.cpp
         executor/detail/build_input.cpp
-        executor/detail/relational_rpt_transfer.cpp
-        executor/detail/ordered_join_input.cpp
-        executor/detail/build_input_joins.cpp
-        executor/detail/typed_column_eval.cpp
-        executor/detail/typed_stream_aggregate.cpp
-        executor/detail/columnar_tlcs_fast_path.cpp
-        executor/detail/columnar_tlcs_block.cpp
-        executor/detail/columnar_tlcs_bindings.cpp
-        executor/detail/columnar_tlcs_predicates.cpp
-        executor/detail/columnar_tlcs_aggregate_state.cpp
-        executor/detail/typed_stream_aggregate_partitioned.cpp
-        executor/columnar_tlcs_scan_executor.cpp
         executor/detail/explain_format.cpp
         executor/detail/work_table_index.cpp
         executor/detail/ooc/chunk_codec.cpp
@@ -1453,7 +1437,6 @@ add_simple_test(executor/relational_regression_test_part1.cpp
         executor/relational_regression_test_part12.cpp)
 add_simple_test(common/sorted_distinct_runs_test.cpp)
 add_simple_test(executor/data_chunk_test.cpp)
-add_simple_test(executor/columnar_tlcs_fast_path_test.cpp)
 add_simple_test(executor/polar_adaptive_router_test.cpp)
 add_simple_test(executor/distinct_test.cpp)
 add_simple_test(executor/sort_collation_test.cpp)
@@ -1466,7 +1449,6 @@ add_simple_test(executor/detail/columnar_table_test.cpp)
 add_simple_test(executor/detail/work_table_index_test.cpp)
 add_simple_test(executor/detail/scan_filter_test.cpp)
 add_simple_test(executor/detail/planning_heuristics_test.cpp)
-add_simple_test(executor/detail/typed_stream_aggregate_test.cpp)
 add_simple_test(executor/vectorized_chunk_compactor_test.cpp)
 add_simple_test(executor/merge_append_test.cpp)
 add_simple_test(expression/function_call_test.cpp)

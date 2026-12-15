@@ -45,11 +45,9 @@
 #include "common/string_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/columnar_tlcs_scan_executor.hpp"
 #include "executor/constant_executor.hpp"
 #include "executor/data_chunk.hpp"
 #include "executor/delete.hpp"
-#include "executor/detail/columnar_tlcs_fast_path.hpp"
 #include "executor/detail/explain_format.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
@@ -58,7 +56,6 @@
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/search_predicate.hpp"
 #include "executor/detail/subquery_runtime.hpp"
-#include "executor/detail/typed_stream_aggregate.hpp"
 #include "executor/detail/window_eval.hpp"
 #include "executor/distinct.hpp"
 #include "executor/executor_base.hpp"
@@ -88,15 +85,20 @@
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "plan/cascades.hpp"
+#include "plan/distinct_plan.hpp"
 #include "plan/empty_plan.hpp"
 #include "plan/full_scan_plan.hpp"
 #include "plan/group_by_plan.hpp"
 #include "plan/implementation_rules.hpp"
 #include "plan/index_only_scan_plan.hpp"
+#include "plan/limit_plan.hpp"
 #include "plan/optimizer.hpp"
 #include "plan/plan.hpp"
 #include "plan/projection_plan.hpp"
+#include "plan/relation_rename_plan.hpp"
+#include "plan/selection_plan.hpp"
 #include "plan/set_operation_plan.hpp"
+#include "plan/sort_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "query/googlesql_ast.hpp"
 #include "query/googlesql_ast_visitor.hpp"
@@ -612,6 +614,51 @@ StatusOr<QueryResult> SqlEngine::Execute(TransactionContext& ctx,
       &cte_materialization_attempts_, [&]() { return Prepare(ctx, sql); });
 }
 
+PipelineContext::SubqueryExecuteFn SqlEngine::MakeSubqueryExecutor() const {
+  return [db = database_, allow_snapshot_proof = allow_snapshot_proof_scans_,
+          force_relational = force_relational_fallback_](
+             TransactionContext& sub_ctx, const SelectStatement& stmt,
+             const relational_detail::Scope* outer,
+             const relational_detail::CteMap& inherited_ctes)
+             -> StatusOr<relational_detail::Relation> {
+    if (outer != nullptr || !inherited_ctes.empty() || db == nullptr) {
+      return relational_detail::ExecuteQuery(sub_ctx, stmt, outer,
+                                             inherited_ctes);
+    }
+    SqlEngine sub_engine(*db);
+    sub_engine.allow_snapshot_proof_scans_ = allow_snapshot_proof;
+    sub_engine.SetForceRelationalFallback(force_relational);
+    ASSIGN_OR_RETURN(Executor, exec,
+                     sub_engine.PrepareStatement(
+                         sub_ctx, std::make_unique<SelectStatement>(stmt)));
+    const auto& names = sub_engine.result_column_names_;
+    const auto& types = sub_engine.result_column_types_;
+    const auto& col_defs = sub_engine.result_columns_;
+    std::vector<Column> cols;
+    cols.reserve(names.size());
+    for (size_t i = 0; i < names.size(); ++i) {
+      if (col_defs.size() == names.size()) {
+        Column c = col_defs[i];
+        c.Name() = ColumnName("", names[i]);
+        cols.push_back(std::move(c));
+      } else {
+        cols.emplace_back(names[i],
+                          i < types.size() ? types[i] : ValueType::kNull);
+      }
+    }
+    relational_detail::Relation rel;
+    rel.schema = Schema("", std::move(cols));
+    DataChunk batch;
+    while (exec->NextBatch(&batch) != 0) {
+      for (size_t r = 0; r < batch.Size(); ++r) {
+        rel.rows.push_back(batch.RowAt(r));
+      }
+    }
+    RETURN_IF_FAIL(exec->GetStatus());
+    return rel;
+  };
+}
+
 StatusOr<QueryResult> SqlEngine::ExecuteParameterized(
     TransactionContext& ctx, std::string_view sql_with_dollar_params,
     const std::vector<Value>& parameters) {
@@ -754,40 +801,23 @@ StatusOr<Executor> FinishPrepareWithTimeout(Transaction& txn,
 }
 
 bool ContainsQueryExpression(const Expression& expression) {
-  if (!expression) {
-    return false;
-  }
-  if (expression->Type() == TypeTag::kQueryExp) {
-    return true;
-  }
-  return std::ranges::any_of(
-      ExpressionChildren(expression),
-      [](const Expression& child) { return ContainsQueryExpression(child); });
+  return select_rewrite_detail::ContainsQueryExpression(expression);
 }
 
 // True when `expression` calls a registered SQL scalar UDF whose body itself
 // contains a subquery: the body only evaluates correctly through the
 // relational interpreter's scope chain.
-bool ContainsQueryUdfCall(  // NOLINT(misc-no-recursion)
-    const Expression& expression) {
-  if (!expression) {
-    return false;
-  }
-  if (expression->Type() == TypeTag::kFunctionCallExp) {
-    const auto& function = expression->AsFunctionCallExpression();
-    std::string lower_name = function.FuncName();
-    std::ranges::transform(lower_name, lower_name.begin(), [](unsigned char c) {
-      return static_cast<char>(std::tolower(c));
-    });
-    if (const std::optional<SqlScalarFunction> udf =
-            FindSqlScalarFunction(lower_name);
-        udf.has_value() && udf->body && ContainsQueryExpression(udf->body)) {
-      return true;
-    }
-  }
-  return std::ranges::any_of(
-      ExpressionChildren(expression),
-      [](const Expression& child) { return ContainsQueryUdfCall(child); });
+bool ContainsQueryUdfCall(const Expression& expression) {
+  return select_rewrite_detail::AnyExpressionNode(
+      expression, [](const Expression& node) {
+        if (node->Type() != TypeTag::kFunctionCallExp) {
+          return false;
+        }
+        const std::optional<SqlScalarFunction> udf = FindSqlScalarFunction(
+            AsciiToLower(node->AsFunctionCallExpression().FuncName()));
+        return udf.has_value() && udf->body &&
+               ContainsQueryExpression(udf->body);
+      });
 }
 
 // Subquery shapes only the relational interpreter's scope chain can evaluate:
@@ -795,22 +825,16 @@ bool ContainsQueryUdfCall(  // NOLINT(misc-no-recursion)
 // carrying their own WITH clauses need CTE materialization before projection.
 // The vectorized Projection path has no subquery evaluation context, so
 // statements carrying either must stay on the relational route.
-bool ContainsArrayQueryExpression(  // NOLINT(misc-no-recursion)
-    const Expression& expression) {
-  if (!expression) {
-    return false;
-  }
-  if (expression->Type() == TypeTag::kQueryExp) {
-    const auto& query = expression->AsQueryExpression();
-    if (query.ArrayResult() ||
-        (query.Query() != nullptr && !query.Query()->WithQueries().empty())) {
-      return true;
-    }
-  }
-  return std::ranges::any_of(ExpressionChildren(expression),
-                             [](const Expression& child) {
-                               return ContainsArrayQueryExpression(child);
-                             });
+bool ContainsArrayQueryExpression(const Expression& expression) {
+  return select_rewrite_detail::AnyExpressionNode(
+      expression, [](const Expression& node) {
+        if (node->Type() != TypeTag::kQueryExp) {
+          return false;
+        }
+        const auto& query = node->AsQueryExpression();
+        return query.ArrayResult() || (query.Query() != nullptr &&
+                                       !query.Query()->WithQueries().empty());
+      });
 }
 
 // The QueryData optimizer already has a sound decorrelator for simple
@@ -1087,17 +1111,22 @@ bool WhereUsesSearchIndex(const SelectStatement& select,
   return false;
 }
 
-bool PostRewriteNeedsRelational(const SelectStatement& select,
-                                const LiftedCtes* lifted = nullptr,
-                                bool include_grouping = true) {
+bool PostRewriteNeedsRelational(
+    const SelectStatement& select, const LiftedCtes* lifted = nullptr,
+    bool include_grouping = true,
+    const std::unordered_map<std::string, Plan>* derived_plans = nullptr) {
   // M6+1: a single RIGHT/FULL edge over two plain sources lowers like LEFT;
   // chains and any other single-source oddity stay relational.
   bool single_right_full_slice = false;
   if (select.Sources().size() == 2) {
     const SelectSource& first = select.Sources()[0];
     const SelectSource& second = select.Sources()[1];
-    const bool first_plain = first.query == nullptr && !first.unnest &&
-                             !first.is_lateral && first.using_columns.empty() &&
+    const bool first_derived = derived_plans != nullptr &&
+                               !first.alias.empty() &&
+                               derived_plans->contains(first.alias);
+    const bool first_plain = (first.query == nullptr || first_derived) &&
+                             !first.unnest && !first.is_lateral &&
+                             first.using_columns.empty() &&
                              !first.from_nested_join &&
                              (first.join_type == JoinType::kCross ||
                               first.join_type == JoinType::kInner) &&
@@ -1117,8 +1146,12 @@ bool PostRewriteNeedsRelational(const SelectStatement& select,
     // Plain LEFT joins are M6 territory (lowered with join-type payloads);
     // single RIGHT/FULL edges are M6+1 territory (same payloads, kinds 1/2);
     // every other join-level complexity stays relational.
-    if (source.query != nullptr || source.unnest || source.is_lateral ||
-        !source.using_columns.empty() || source.from_nested_join ||
+    const bool is_lifted_derived =
+        source.query != nullptr && derived_plans != nullptr &&
+        !source.alias.empty() && derived_plans->contains(source.alias);
+    if ((source.query != nullptr && !is_lifted_derived) || source.unnest ||
+        source.is_lateral || !source.using_columns.empty() ||
+        source.from_nested_join ||
         ((source.join_type == JoinType::kRight ||
           source.join_type == JoinType::kFull) &&
          !single_right_full_slice) ||
@@ -1847,10 +1880,6 @@ bool GroupedPipelineDisabled() noexcept {
   return ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_GROUPED_PIPELINE");
 }
 
-bool GroupedPipelineForced() noexcept {
-  return ::tinylamb::platform::EnvTruthy("TINYLAMB_ENABLE_GROUPED_PIPELINE");
-}
-
 bool OocGroupedPipelinePressureActive(
     bool force_cascades_grouped_route) noexcept {
   if (force_cascades_grouped_route) {
@@ -1878,46 +1907,7 @@ bool SingleTableSupportsDefaultGroupedPipeline(const SelectStatement& select,
     return false;
   }
   const std::shared_ptr<Table>& tbl = tbl_or.Value();
-  if (tbl->GetBackingTlcsStore() != nullptr) {
-    return false;
-  }
   const Schema& tbl_schema = tbl->GetSchema();
-  const auto& inc = tbl->IncarnationState();
-  if (inc != nullptr && inc->GetLSTableStoreRaw() != nullptr) {
-    const auto touches_varchar = [&](const Expression& expr) {
-      if (!expr) {
-        return false;
-      }
-      for (const ColumnName& col : expr->TouchedColumns()) {
-        int off = tbl_schema.Offset(col);
-        if (off < 0 && !col.schema.empty()) {
-          off = tbl_schema.Offset(ColumnName("", col.name));
-        }
-        if (off >= 0 && std::cmp_less(off, tbl_schema.ColumnCount()) &&
-            tbl_schema.GetColumn(static_cast<size_t>(off)).Type() ==
-                ValueType::kVarChar) {
-          return true;
-        }
-      }
-      return false;
-    };
-    for (const Expression& g : select.GroupBy()) {
-      if (touches_varchar(g)) {
-        return false;
-      }
-      if (g && g->Type() == TypeTag::kColumnValue) {
-        const ColumnName& col = g->AsColumnValue().GetColumnName();
-        if (col.schema.empty()) {
-          for (const NamedExpression& item : select.SelectList()) {
-            if (!item.name.empty() && IdentifierEquals(item.name, col.name) &&
-                touches_varchar(item.expression)) {
-              return false;
-            }
-          }
-        }
-      }
-    }
-  }
   if (check_order_by) {
     for (const SelectStatement::OrderByTerm& ord : select.OrderBy()) {
       if (!ord.expression) {
@@ -1949,6 +1939,28 @@ bool SingleTableSupportsDefaultGroupedPipeline(const SelectStatement& select,
   return true;
 }
 
+StatusOr<Executor> LowerOptimizedPlanToExecutor(
+    const Plan& plan, TransactionContext& ctx, bool capture_explain,
+    PipelineContext::SubqueryExecuteFn subquery_executor,
+    const std::string& fallback_reason = {},
+    CustomPlanLowerer custom_lowerer = {}) {
+  if (!fallback_reason.empty() && plan != nullptr) {
+    PlanExplainInfo info = plan->ExplainInfo();
+    info.fallback_reason = fallback_reason;
+    plan->SetExplainInfo(std::move(info));
+  }
+  if (PipelineEngineEnabled()) {
+    PipelineLoweringOptions opts;
+    opts.requested_dop = PipelineRequestedDopForPlan(plan);
+    opts.capture_explain = capture_explain;
+    opts.subquery_executor = std::move(subquery_executor);
+    opts.custom_plan_lowerer =
+        MakeGroupedPlanLowerer(std::move(custom_lowerer));
+    return PipelineLowering::LowerToExecutor(plan, ctx, opts);
+  }
+  return plan->EmitExecutor(ctx);
+}
+
 StatusOr<Executor> LowerSelectPlanExecutor(
     const Plan& plan, TransactionContext& ctx, bool distinct,
     const std::vector<Expression>& order_expressions,
@@ -1957,7 +1969,8 @@ StatusOr<Executor> LowerSelectPlanExecutor(
     const std::vector<OocSortSink::KeySpec>& sort_keys, bool has_limit,
     size_t limit, size_t offset, bool with_ties, size_t visible_columns,
     size_t final_select_size, bool keep_plan_explain_text = false,
-    bool capture_explain = false) {
+    bool capture_explain = false,
+    PipelineContext::SubqueryExecuteFn subquery_executor = {}) {
   if (std::ranges::any_of(order_expressions,
                           [](const Expression& expr) { return !expr; }) ||
       std::ranges::any_of(sort_keys,
@@ -1974,19 +1987,12 @@ StatusOr<Executor> LowerSelectPlanExecutor(
   const bool need_proj = visible_columns != final_select_size;
 
   if (PipelineEngineEnabled() && !(with_ties && need_limit)) {
-    ASSIGN_OR_RETURN(
-        Executor, direct_columnar,
-        TryCreateDirectColumnarScanOrTopNExecutor(
-            plan, ctx, need_distinct, order_expressions, order_ascending,
-            order_nulls_first, sort_keys, has_limit, limit, offset, with_ties,
-            visible_columns, final_select_size, keep_plan_explain_text));
-    if (direct_columnar != nullptr) {
-      return direct_columnar;
-    }
     PipelineLoweringOptions opts;
     opts.requested_dop = PipelineRequestedDopForPlan(plan);
     opts.keep_plan_explain_text = keep_plan_explain_text;
     opts.capture_explain = capture_explain;
+    opts.subquery_executor = std::move(subquery_executor);
+    opts.custom_plan_lowerer = MakeGroupedPlanLowerer();
     opts.apply_post_distinct = need_distinct;
     if (need_distinct && visible_columns != final_select_size) {
       // Hidden ORDER BY carriers ($order<i>) trail the visible select list;
@@ -2080,9 +2086,10 @@ StatusOr<Executor> LowerSelectPlanExecutor(
   return executor;
 }
 
-std::optional<Executor> ServeCompiledSelect(TransactionContext& ctx,
-                                            const CompiledPlan& compiled,
-                                            bool capture_explain = false) {
+std::optional<Executor> ServeCompiledSelect(
+    TransactionContext& ctx, const CompiledPlan& compiled,
+    bool capture_explain = false,
+    PipelineContext::SubqueryExecuteFn subquery_executor = {}) {
   // Mirrors the executor-construction tail of PrepareStatement(kSelect);
   // shape metadata was captured from an identical bound statement at fill.
   const CompiledPlan::SelectShape& shape = *compiled.select_shape;
@@ -2104,7 +2111,8 @@ std::optional<Executor> ServeCompiledSelect(TransactionContext& ctx,
       shape.order_ascending, shape.order_nulls_first, sort_keys,
       shape.has_limit, shape.limit, shape.offset, shape.with_ties,
       shape.visible_columns, shape.final_select_size,
-      /*keep_plan_explain_text=*/false, capture_explain);
+      /*keep_plan_explain_text=*/false, capture_explain,
+      std::move(subquery_executor));
   if (!exec_or.HasValue()) {
     return std::nullopt;
   }
@@ -3923,20 +3931,21 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelectStatement& select,
 
     PipelineLoweringOptions opts;
     opts.capture_explain = capture_pipeline_explain_;
-    opts.custom_plan_lowerer = [](const Plan& plan, TransactionContext& /*txn*/,
-                                  PipelineGraph* /*graph*/,
-                                  LoweredStream* out) -> StatusOr<bool> {
-      if (const auto* branch =
-              dynamic_cast<const PreparedSetOpBranchPlan*>(plan.get())) {
-        out->source = std::make_shared<StreamingExecutorSource>(
-            branch->GetExecutor(), "SetOpBranch");
-        out->operators.clear();
-        out->schema = branch->GetSchema();
-        out->scan_origin.reset();
-        return true;
-      }
-      return false;
-    };
+    opts.subquery_executor = MakeSubqueryExecutor();
+    opts.custom_plan_lowerer = MakeGroupedPlanLowerer(
+        [](const Plan& plan, TransactionContext& /*txn*/,
+           PipelineGraph* /*graph*/, LoweredStream* out) -> StatusOr<bool> {
+          if (const auto* branch =
+                  dynamic_cast<const PreparedSetOpBranchPlan*>(plan.get())) {
+            out->source = std::make_shared<StreamingExecutorSource>(
+                branch->GetExecutor(), "SetOpBranch");
+            out->operators.clear();
+            out->schema = branch->GetSchema();
+            out->scan_origin.reset();
+            return true;
+          }
+          return false;
+        });
 
     std::vector<TopNExecutor::Key> ties_keys;
     if (!select.OrderBy().empty()) {
@@ -4321,7 +4330,8 @@ namespace {
 // Empty means "do not share" (lifted CTE rows are data, not a plan key).
 std::string GroupingCoreFingerprint(const QueryData& core) {
   if (!core.lifted_ctes_.cells.empty() ||
-      !core.lifted_ctes_.recursive.empty()) {
+      !core.lifted_ctes_.recursive.empty() || !core.derived_plans_.empty() ||
+      !core.order_expressions_.empty()) {
     return {};
   }
   std::ostringstream out;
@@ -4394,9 +4404,392 @@ bool IsUniqueNotNullKey(const Column& col) {
          (ctype == Constraint::kUnique && col.IsNotNull());
 }
 
-Status ValidateGroupedSelectColumns(const SelectStatement& select,
-                                    TransactionContext& ctx,
-                                    const LiftedCtes* lifted) {
+bool IsSafeTrivialSingleRowAgg(const AggregateExpression& agg,
+                               const Schema& table_schema) {
+  const AggregationType kind = agg.GetType();
+  if (kind != AggregationType::kMin && kind != AggregationType::kMax &&
+      kind != AggregationType::kAnyValue) {
+    return false;
+  }
+  if (!agg.Child() || agg.HasWhereFilter() || agg.NeedsGroupContext() ||
+      agg.HasInnerGroupBy() || !agg.InnerOrderBy().empty() ||
+      agg.InnerLimit().has_value() ||
+      agg.Having() != AggregateHavingModifier::kNone ||
+      agg.SecondaryArg() != nullptr || !agg.TrailingArgs().empty() ||
+      relational_detail::ContainsAggregate(agg.Child()) ||
+      ContainsQueryExpression(agg.Child()) ||
+      ExpressionContainsWindow(agg.Child())) {
+    return false;
+  }
+  if (kind == AggregationType::kAnyValue) {
+    return true;
+  }
+  const Expression& child = agg.Child();
+  if (child->Type() == TypeTag::kArrayExp) {
+    return false;
+  }
+  if (child->Type() == TypeTag::kColumnValue) {
+    const ColumnName& col = child->AsColumnValue().GetColumnName();
+    const int off = table_schema.Offset(ColumnName("", col.name));
+    if (off < 0 || std::cmp_greater_equal(off, table_schema.ColumnCount())) {
+      return false;
+    }
+    const ValueType vt =
+        table_schema.GetColumn(static_cast<size_t>(off)).Type();
+    return vt != ValueType::kArray && vt != ValueType::kStruct &&
+           vt != ValueType::kNull;
+  }
+  if (child->Type() == TypeTag::kFunctionCallExp) {
+    const std::string lower =
+        AsciiToLower(child->AsFunctionCallExpression().FuncName());
+    if (lower == "struct" || lower == "named_struct" ||
+        lower == "__struct_json__" || lower == "array") {
+      return false;
+    }
+  }
+  try {
+    const Type rt = child->ResultType(table_schema);
+    switch (rt.GetType()) {
+      case TypeTag::kInteger:
+      case TypeTag::kBigInt:
+      case TypeTag::kDouble:
+      case TypeTag::kVarChar:
+      case TypeTag::kDate:
+      case TypeTag::kBytes:
+      case TypeTag::kNumeric:
+        return true;
+      default:
+        return false;
+    }
+  } catch (...) {
+    return false;
+  }
+}
+
+Expression RewriteTrivialSingleRowAggs(  // NOLINT(misc-no-recursion)
+    const Expression& expr, const Schema& qualified_schema, bool* saw_agg,
+    bool* ok) {
+  if (!*ok || !expr) {
+    return expr;
+  }
+  if (expr->Type() == TypeTag::kQueryExp ||
+      expr->Type() == TypeTag::kWindowFunctionExp) {
+    *ok = false;
+    return expr;
+  }
+  if (expr->Type() == TypeTag::kAggregateExp) {
+    const auto& agg = expr->AsAggregateExpression();
+    if (!IsSafeTrivialSingleRowAgg(agg, qualified_schema)) {
+      *ok = false;
+      return expr;
+    }
+    *saw_agg = true;
+    return agg.Child();
+  }
+  std::vector<Expression> children = ExpressionChildren(expr);
+  if (children.empty()) {
+    return expr;
+  }
+  bool changed = false;
+  for (Expression& child : children) {
+    Expression next =
+        RewriteTrivialSingleRowAggs(child, qualified_schema, saw_agg, ok);
+    if (!*ok) {
+      return expr;
+    }
+    if (next != child) {
+      changed = true;
+      child = std::move(next);
+    }
+  }
+  return changed ? WithExpressionChildren(expr, std::move(children)) : expr;
+}
+
+// Reduces single-table `GROUP BY <PK/UNIQUE NOT NULL>` whose aggregates are all
+// trivial single-row identities (MIN/MAX/ANY_VALUE without FILTER/HAVING/inner
+// modifiers) directly into a plain non-grouped projection so Cascades plans a
+// scan/projection with zero Aggregate operator.
+bool TryEliminatePrimaryKeyGroupBy(SelectStatement* select,
+                                   TransactionContext& ctx) {
+  if (select == nullptr || select->Sources().size() != 1 ||
+      select->GroupBy().empty() || select->IsGroupAll() ||
+      select->IsGroupByAll() || select->Having() != nullptr ||
+      select->Qualify() != nullptr || select->AsStruct() ||
+      select->HasDistinctOn() || select->WithTies() ||
+      !select->WithQueries().empty() || !select->UnionAll().empty() ||
+      select->GetSetOperationTree() != nullptr || select->ForUpdate() ||
+      relational_detail::HasWindowFunctions(*select)) {
+    return false;
+  }
+  const SelectSource& src = select->Sources().front();
+  if (src.table.empty() || src.query != nullptr || src.unnest ||
+      src.is_lateral || src.sample.has_value() || !src.using_columns.empty() ||
+      src.from_nested_join) {
+    return false;
+  }
+  StatusOr<std::shared_ptr<Table>> tbl_or = ctx.GetTable(src.table);
+  if (!tbl_or.HasValue() || !tbl_or.Value()) {
+    return false;
+  }
+  const Table& table = *tbl_or.Value();
+  const Schema& schema = table.GetSchema();
+  const std::string relation = src.alias.empty() ? src.table : src.alias;
+  const Schema qualified_schema = schema.WithName(relation);
+
+  std::unordered_set<slot_t> grouped_slots;
+  grouped_slots.reserve(select->GroupBy().size());
+  for (const Expression& key : select->GroupBy()) {
+    if (!key || key->Type() != TypeTag::kColumnValue) {
+      return false;
+    }
+    const ColumnName& col = key->AsColumnValue().GetColumnName();
+    if (!col.schema.empty() && !IdentifierEquals(col.schema, src.table) &&
+        (src.alias.empty() || !IdentifierEquals(col.schema, src.alias))) {
+      return false;
+    }
+    const int off = schema.Offset(ColumnName("", col.name));
+    if (off < 0 || std::cmp_greater_equal(off, schema.ColumnCount())) {
+      return false;
+    }
+    grouped_slots.insert(static_cast<slot_t>(off));
+  }
+
+  bool covers_unique_not_null_key = false;
+  for (size_t i = 0; i < table.IndexCount(); ++i) {
+    const Index& idx = table.GetIndex(i);
+    if (!idx.IsUnique() || idx.sc_.key_.empty()) {
+      continue;
+    }
+    const bool valid_key = std::ranges::all_of(idx.sc_.key_, [&](slot_t k) {
+      if (!grouped_slots.contains(k) ||
+          std::cmp_greater_equal(k, schema.ColumnCount())) {
+        return false;
+      }
+      const Column& c = schema.GetColumn(k);
+      return c.IsNotNull() && c.Type() != ValueType::kDouble;
+    });
+    if (valid_key) {
+      covers_unique_not_null_key = true;
+      break;
+    }
+  }
+  if (!covers_unique_not_null_key) {
+    return false;
+  }
+
+  bool saw_agg = false;
+  bool ok = true;
+  std::vector<NamedExpression> new_select;
+  new_select.reserve(select->SelectList().size());
+  for (const NamedExpression& item : select->SelectList()) {
+    if (!item.expression || item.star_modifiers != nullptr) {
+      return false;
+    }
+    if (item.expression->Type() == TypeTag::kColumnValue &&
+        item.expression->AsColumnValue().GetColumnName().name == "*") {
+      return false;
+    }
+    NamedExpression updated = item;
+    updated.expression = RewriteTrivialSingleRowAggs(
+        item.expression, qualified_schema, &saw_agg, &ok);
+    if (!ok) {
+      return false;
+    }
+    new_select.push_back(std::move(updated));
+  }
+
+  std::vector<SelectStatement::OrderByTerm> new_order;
+  new_order.reserve(select->OrderBy().size());
+  for (const SelectStatement::OrderByTerm& term : select->OrderBy()) {
+    SelectStatement::OrderByTerm updated = term;
+    updated.expression = RewriteTrivialSingleRowAggs(
+        term.expression, qualified_schema, &saw_agg, &ok);
+    if (!ok) {
+      return false;
+    }
+    new_order.push_back(std::move(updated));
+  }
+  if (!saw_agg) {
+    return false;
+  }
+
+  select->SetGroupBy({});
+  select->SetGroupByOrdinals({});
+  select->SetSelectList(std::move(new_select));
+  select->SetOrderBy(std::move(new_order));
+  return true;
+}
+
+bool PlanTreeHasSort(const Plan& plan) {  // NOLINT(misc-no-recursion)
+  if (!plan) {
+    return false;
+  }
+  switch (plan->NodeKind()) {
+    case PlanKind::kSort:
+    case PlanKind::kIncrementalSort:
+    case PlanKind::kTopN:
+      return true;
+    case PlanKind::kProjection:
+      return PlanTreeHasSort(
+          static_cast<const ProjectionPlan*>(plan.get())->GetSource());
+    case PlanKind::kSelection:
+      return PlanTreeHasSort(
+          static_cast<const SelectionPlan*>(plan.get())->Src());
+    case PlanKind::kRelationRename:
+      return PlanTreeHasSort(
+          static_cast<const RelationRenamePlan*>(plan.get())->GetSource());
+    case PlanKind::kLimit:
+      return PlanTreeHasSort(static_cast<const LimitPlan*>(plan.get())->Src());
+    case PlanKind::kDistinct:
+      return PlanTreeHasSort(
+          static_cast<const DistinctPlan*>(plan.get())->Child());
+    case PlanKind::kIndexScan:
+    case PlanKind::kIndexOnlyScan:
+    case PlanKind::kIndexSkipScan:
+    case PlanKind::kFullScan:
+    case PlanKind::kValues:
+    case PlanKind::kEmpty:
+    case PlanKind::kDummyScan:
+      return false;
+    default:
+      return true;
+  }
+}
+
+bool TryAttachIndexGroupOrderToCore(
+    const SelectStatement& select, TransactionContext& ctx,
+    const std::function<Expression(const Expression&)>& resolve_group_alias,
+    const std::function<Expression(const Expression&)>& resolve_order_alias,
+    QueryData* core) {
+  if (core == nullptr || core->from_.size() != 1 ||
+      !core->lifted_ctes_.cells.empty() ||
+      !core->lifted_ctes_.recursive.empty() || !core->derived_plans_.empty() ||
+      select.Sources().size() != 1 || select.GroupBy().empty() ||
+      select.IsGroupAll() || select.IsGroupByAll() || select.Distinct() ||
+      select.WithTies() || select.OrderBy().empty() ||
+      select.OrderBy().size() > select.GroupBy().size()) {
+    return false;
+  }
+  const SelectSource& src = select.Sources().front();
+  if (src.table.empty() || src.query != nullptr || src.unnest ||
+      src.is_lateral || src.sample.has_value() || !src.using_columns.empty() ||
+      src.from_nested_join) {
+    return false;
+  }
+  StatusOr<std::shared_ptr<Table>> tbl_or = ctx.GetTable(src.table);
+  if (!tbl_or.HasValue() || !tbl_or.Value()) {
+    return false;
+  }
+  const Table& table = *tbl_or.Value();
+  if (table.IndexCount() == 0) {
+    return false;
+  }
+  const Schema& tbl_schema = table.GetSchema();
+  const std::string& rel = core->from_.front();
+
+  auto resolve_slot = [&](const Expression& expr) -> std::optional<slot_t> {
+    if (!expr || expr->Type() != TypeTag::kColumnValue) {
+      return std::nullopt;
+    }
+    const ColumnName& col = expr->AsColumnValue().GetColumnName();
+    if (!col.schema.empty() && !IdentifierEquals(col.schema, src.table) &&
+        (src.alias.empty() || !IdentifierEquals(col.schema, src.alias))) {
+      return std::nullopt;
+    }
+    const int off = tbl_schema.Offset(ColumnName("", col.name));
+    if (off < 0 || std::cmp_greater_equal(off, tbl_schema.ColumnCount())) {
+      return std::nullopt;
+    }
+    return static_cast<slot_t>(off);
+  };
+
+  std::vector<slot_t> group_slots;
+  std::unordered_set<slot_t> seen_slots;
+  std::vector<Expression> group_order_exprs;
+  group_slots.reserve(select.GroupBy().size());
+  group_order_exprs.reserve(select.GroupBy().size());
+  for (const Expression& g : select.GroupBy()) {
+    const Expression resolved = resolve_group_alias(g);
+    const std::optional<slot_t> slot = resolve_slot(resolved);
+    if (!slot.has_value() || !seen_slots.insert(*slot).second) {
+      return false;
+    }
+    const Column& col = tbl_schema.GetColumn(*slot);
+    if (col.IsInterval()) {
+      return false;
+    }
+    switch (col.Type()) {
+      case ValueType::kInt64:
+      case ValueType::kDate:
+      case ValueType::kVarChar:
+      case ValueType::kBytes:
+      case ValueType::kNumeric:
+        break;
+      default:
+        return false;
+    }
+    group_slots.push_back(*slot);
+    group_order_exprs.push_back(
+        ColumnValueExp(ColumnName(rel, col.Name().name)));
+  }
+
+  bool has_matching_index = false;
+  for (size_t i = 0; i < table.IndexCount(); ++i) {
+    const Index& idx = table.GetIndex(i);
+    if (idx.sc_.key_.size() < group_slots.size()) {
+      continue;
+    }
+    bool prefix_ok = true;
+    for (size_t k = 0; k < group_slots.size(); ++k) {
+      if (idx.sc_.key_[k] != group_slots[k]) {
+        prefix_ok = false;
+        break;
+      }
+    }
+    if (prefix_ok) {
+      has_matching_index = true;
+      break;
+    }
+  }
+  if (!has_matching_index) {
+    return false;
+  }
+
+  for (size_t i = 0; i < select.OrderBy().size(); ++i) {
+    const SelectStatement::OrderByTerm& term = select.OrderBy()[i];
+    if (!term.ascending) {
+      return false;
+    }
+    const Expression resolved = resolve_order_alias(term.expression);
+    const std::optional<slot_t> slot = resolve_slot(resolved);
+    if (!slot.has_value() || *slot != group_slots[i]) {
+      return false;
+    }
+    const Column& col = tbl_schema.GetColumn(*slot);
+    if (!term.nulls_first.value_or(true) && !col.IsNotNull()) {
+      return false;
+    }
+    const Collation term_coll = CollationOfExpression(term.expression);
+    const auto col_coll = static_cast<Collation>(col.GetCollation());
+    const bool coll_ok = (col_coll == Collation::kCaseInsensitive)
+                             ? (term_coll == Collation::kCaseInsensitive ||
+                                term_coll == Collation::kNone)
+                             : (term_coll != Collation::kCaseInsensitive);
+    if (!coll_ok) {
+      return false;
+    }
+  }
+
+  core->order_expressions_ = std::move(group_order_exprs);
+  core->order_ascending_.assign(core->order_expressions_.size(), true);
+  core->order_nulls_first_.assign(core->order_expressions_.size(), true);
+  return true;
+}
+
+Status ValidateGroupedSelectColumns(
+    const SelectStatement& select, TransactionContext& ctx,
+    const LiftedCtes* lifted,
+    const std::unordered_map<std::string, Plan>* derived_plans = nullptr) {
   const bool grouped =
       !select.GroupBy().empty() || select.IsGroupAll() ||
       select.IsGroupByAll() ||
@@ -4417,14 +4810,21 @@ Status ValidateGroupedSelectColumns(const SelectStatement& select,
 
   std::vector<Column> combined_columns;
   for (const SelectSource& source : select.Sources()) {
-    if (source.table.empty() || source.query != nullptr || source.unnest ||
-        source.is_lateral || source.from_nested_join) {
-      return Status::kSuccess;
-    }
     const std::string qualifier =
         source.alias.empty() ? source.table : source.alias;
     const Schema* source_schema = nullptr;
     std::shared_ptr<Table> table_holder;
+    if (derived_plans != nullptr && !source.alias.empty()) {
+      if (const auto der = derived_plans->find(source.alias);
+          der != derived_plans->end() && der->second != nullptr) {
+        source_schema = &der->second->GetSchema();
+      }
+    }
+    if (source_schema == nullptr &&
+        (source.table.empty() || source.query != nullptr || source.unnest ||
+         source.is_lateral || source.from_nested_join)) {
+      return Status::kSuccess;
+    }
     if (lifted != nullptr) {
       if (const auto cell = lifted->cells.find(source.table);
           cell != lifted->cells.end() && cell->second != nullptr) {
@@ -4789,8 +5189,11 @@ Status ValidateGroupedSelectColumns(const SelectStatement& select,
 
 StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     const SelectStatement& select, TransactionContext& ctx,
-    const LiftedCtes* lifted) {
-  if (Status group_check = ValidateGroupedSelectColumns(select, ctx, lifted);
+    const LiftedCtes* lifted,
+    const std::unordered_map<std::string, Plan>* derived_plans,
+    Plan* derived_plan_out) {
+  if (Status group_check =
+          ValidateGroupedSelectColumns(select, ctx, lifted, derived_plans);
       !group_check.ok()) {
     last_error_ = group_check.GetMessage();
     return group_check;
@@ -4802,6 +5205,9 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
   QueryData core;
   if (lifted != nullptr) {
     core.lifted_ctes_ = *lifted;
+  }
+  if (derived_plans != nullptr) {
+    core.derived_plans_ = *derived_plans;
   }
   Expression where = select.WhereClause();
   std::unordered_set<std::string> seen_relations;
@@ -4864,7 +5270,13 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
       }
       const Schema* source_schema = nullptr;
       std::shared_ptr<Table> table_holder;
-      if (lifted != nullptr) {
+      if (derived_plans != nullptr && !source.alias.empty()) {
+        if (const auto der = derived_plans->find(source.alias);
+            der != derived_plans->end() && der->second != nullptr) {
+          source_schema = &der->second->GetSchema();
+        }
+      }
+      if (source_schema == nullptr && lifted != nullptr) {
         if (const auto cell = lifted->cells.find(source.table);
             cell != lifted->cells.end() && cell->second != nullptr) {
           source_schema = &cell->second->schema;
@@ -4926,7 +5338,13 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     for (const SelectSource& source : select.Sources()) {
       const Schema* source_schema = nullptr;
       std::shared_ptr<Table> table_holder;
-      if (lifted != nullptr) {
+      if (derived_plans != nullptr && !source.alias.empty()) {
+        if (const auto der = derived_plans->find(source.alias);
+            der != derived_plans->end() && der->second != nullptr) {
+          source_schema = &der->second->GetSchema();
+        }
+      }
+      if (source_schema == nullptr && lifted != nullptr) {
         if (const auto cell = lifted->cells.find(source.table);
             cell != lifted->cells.end() && cell->second != nullptr) {
           source_schema = &cell->second->schema;
@@ -5127,7 +5545,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
       OocGroupedPipelinePressureActive(explicit_cascades_route);
   const bool single_table_non_tlcs_default =
       PipelineEngineEnabled() && !force_relational_fallback_ &&
-      !GroupedPipelineDisabled() && GroupedPipelineForced() &&
+      !GroupedPipelineDisabled() && !grouped_route_relational &&
       SingleTableSupportsDefaultGroupedPipeline(select, ctx,
                                                 /*check_order_by=*/false);
   const bool grouped_pipeline_enabled =
@@ -5218,31 +5636,25 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
       last_error_ = "relational optimizer produced no plan";
       return StatusError(StatusCode::kUnknown, last_error_);
     }
-    if (!fallback_reason.empty()) {
-      PlanExplainInfo info = relational_plan->ExplainInfo();
-      info.fallback_reason = std::move(fallback_reason);
-      relational_plan->SetExplainInfo(std::move(info));
-    }
     // Sequenced: emit while the plan is alive, then hand both to the
     // explain wrapper so the plan tree outlives the executor.
-    if (PipelineEngineEnabled()) {
-      PipelineLoweringOptions opts;
-      opts.requested_dop = PipelineRequestedDopForPlan(relational_plan);
-      opts.capture_explain = capture_pipeline_explain_;
-      ASSIGN_OR_RETURN(
-          Executor, pipe_exec,
-          PipelineLowering::LowerToExecutor(relational_plan, ctx, opts));
-      return WithPlanExplain(std::move(pipe_exec), std::move(relational_plan),
-                             &result_column_types_, &result_columns_);
-    }
-    Executor executor = relational_plan->EmitExecutor(ctx);
-    return WithPlanExplain(std::move(executor), std::move(relational_plan),
+    ASSIGN_OR_RETURN(Executor, rel_exec,
+                     LowerOptimizedPlanToExecutor(
+                         relational_plan, ctx, capture_pipeline_explain_,
+                         MakeSubqueryExecutor(), fallback_reason));
+    return WithPlanExplain(std::move(rel_exec), std::move(relational_plan),
                            &result_column_types_, &result_columns_);
   };
   std::optional<size_t> finite_limit;
   if (select.HasLimit() && !select.WithTies() &&
       select.Offset() <= std::numeric_limits<size_t>::max() - select.Limit()) {
     finite_limit = select.Offset() + select.Limit();
+  }
+  if (grouped_pipeline_enabled && !depends_on_representative_row &&
+      derived_plan_out == nullptr && !shared_core) {
+    (void)TryAttachIndexGroupOrderToCore(select, ctx,
+                                         substitute_aliases_schema_first,
+                                         substitute_aliases, &core);
   }
   OptimizerOptions core_opt_options = OptimizerOptions::Default();
   core_opt_options.allow_snapshot_proof_scans = allow_snapshot_proof_scans_;
@@ -5252,10 +5664,19 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
       StatusOr<Plan> res =
           shared_core ? StatusOr<Plan>(shared_core)
                       : Optimizer::Optimize(core, ctx, core_opt_options);
+      if (!shared_core && !core.order_expressions_.empty() &&
+          (!res.HasValue() || PlanTreeHasSort(res.Value()))) {
+        QueryData unordered_core = core;
+        unordered_core.order_expressions_.clear();
+        unordered_core.order_ascending_.clear();
+        unordered_core.order_nulls_first_.clear();
+        res = Optimizer::Optimize(unordered_core, ctx, core_opt_options);
+      }
       if (!res.HasValue()) {
         WarnOnUnexpectedOptimizerFailure(res.GetStatus(),
                                          "Optimizer::Optimize");
       } else if (!shared_core && !core_fingerprint.empty() &&
+                 core.order_expressions_.empty() &&
                  shared_grouping_cores_.size() < 8 &&
                  GroupingCoreCovers(res.Value()->GetSchema(), core.select_)) {
         shared_grouping_cores_.push_back(SharedGroupingCore{
@@ -5310,6 +5731,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     if (!grouped_graph.has_value()) {
       return Executor{};
     }
+    grouped_graph->subquery_executor = MakeSubqueryExecutor();
     Plan explain_plan = target_plan;
     if (explain_plan == nullptr) {
       explain_plan = std::make_shared<GroupByPlan>(
@@ -5323,6 +5745,25 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     return WithPlanExplain(std::move(exec), std::move(explain_plan),
                            &result_column_types_, &result_columns_);
   };
+  if (derived_plan_out != nullptr) {
+    const StatusOr<Plan>& core_plan_or = optimize_core_once();
+    if (!core_plan_or.HasValue()) {
+      return Status::kNotImplemented;
+    }
+    Plan core_plan = core_plan_or.Value();
+    if (core.from_.size() == 1 && !select.GroupBy().empty() &&
+        !select.Having() && !select.Qualify() && select.OrderBy().empty() &&
+        !select.HasLimit() && !select.Distinct()) {
+      auto grouped = Optimizer::OptimizeGrouping(
+          core, core_plan, select.GroupBy(), select.SelectList(), ctx,
+          core_opt_options);
+      if (grouped.HasValue() && grouped.Value() != nullptr) {
+        *derived_plan_out = std::move(grouped.Value());
+        return Executor{};
+      }
+    }
+    return Status::kNotImplemented;
+  }
   bool tried_grouped_pipeline = false;
   if (grouped_pipeline_enabled && !depends_on_representative_row) {
     const StatusOr<Plan>& pipe_core = optimize_core_once();
@@ -5369,17 +5810,11 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
                                        "Optimizer::OptimizeGrouping");
     } else {
       Plan plan = std::move(grouped.Value());
-      if (PipelineEngineEnabled()) {
-        PipelineLoweringOptions opts;
-        opts.requested_dop = PipelineRequestedDopForPlan(plan);
-        opts.capture_explain = capture_pipeline_explain_;
-        ASSIGN_OR_RETURN(Executor, pipe_exec,
-                         PipelineLowering::LowerToExecutor(plan, ctx, opts));
-        return WithPlanExplain(std::move(pipe_exec), std::move(plan),
-                               &result_column_types_, &result_columns_);
-      }
-      Executor executor = plan->EmitExecutor(ctx);
-      return WithPlanExplain(std::move(executor), std::move(plan),
+      ASSIGN_OR_RETURN(
+          Executor, grouped_exec,
+          LowerOptimizedPlanToExecutor(plan, ctx, capture_pipeline_explain_,
+                                       MakeSubqueryExecutor()));
+      return WithPlanExplain(std::move(grouped_exec), std::move(plan),
                              &result_column_types_, &result_columns_);
     }
   }
@@ -5398,17 +5833,12 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
         return grouped_exec;
       }
     }
-    PipelineLoweringOptions finish_opts;
-    finish_opts.requested_dop = PipelineRequestedDopForPlan(finish);
-    finish_opts.capture_explain = capture_pipeline_explain_;
-    ASSIGN_OR_RETURN(
-        Executor, pipe_exec,
-        PipelineLowering::LowerToExecutor(finish, ctx, finish_opts));
-    return WithPlanExplain(std::move(pipe_exec), std::move(finish),
-                           &result_column_types_, &result_columns_);
   }
-  PlanBase& finish_ref = *finish;
-  return WithPlanExplain(finish_ref.EmitExecutor(ctx), std::move(finish),
+  ASSIGN_OR_RETURN(
+      Executor, finish_exec,
+      LowerOptimizedPlanToExecutor(finish, ctx, capture_pipeline_explain_,
+                                   MakeSubqueryExecutor()));
+  return WithPlanExplain(std::move(finish_exec), std::move(finish),
                          &result_column_types_, &result_columns_);
 }
 
@@ -6137,6 +6567,7 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelectStatement& select,
     PipelineLoweringOptions opts;
     opts.requested_dop = PipelineRequestedDopForPlan(explain_plan);
     opts.capture_explain = capture_pipeline_explain_;
+    opts.subquery_executor = MakeSubqueryExecutor();
     if (needs_hidden_order_columns) {
       const Schema& schema = best->plan->GetSchema();
       std::vector<Column> vis_cols;
@@ -6243,9 +6674,26 @@ StatusOr<Executor> SqlEngine::PrepareStatement(
   return Status::kNotImplemented;
 }
 
+Status SqlEngine::BuildSelectPlan(TransactionContext& ctx,
+                                  std::unique_ptr<SelectStatement> select,
+                                  Plan* plan_out) {
+  if (plan_out == nullptr) {
+    return Status::kInvalidArgument;
+  }
+  plan_out->reset();
+  return ExecuteSelectImpl(ctx, std::move(select), plan_out).GetStatus();
+}
+
 StatusOr<Executor> SqlEngine::ExecuteSelect(
     TransactionContext& ctx,
     std::unique_ptr<SelectStatement> select_statement) {
+  return ExecuteSelectImpl(ctx, std::move(select_statement),
+                           /*derived_plan_out=*/nullptr);
+}
+
+StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
+    TransactionContext& ctx, std::unique_ptr<SelectStatement> select_statement,
+    Plan* derived_plan_out) {
   if (select_statement->WithTies() && select_statement->OrderBy().empty()) {
     last_error_ = "FETCH/LIMIT WITH TIES requires an ORDER BY clause";
     return StatusError(StatusCode::kInvalidArgument, last_error_);
@@ -6265,91 +6713,51 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
     }
   }
   auto select = std::shared_ptr<SelectStatement>(std::move(select_statement));
-  auto expr_contains_vector_search = [](const auto& self_expr,
-                                        const auto& self_stmt,
+  auto expr_contains_vector_search = [](const auto& self_stmt,
                                         const Expression& expr) -> bool {
-    if (!expr) {
-      return false;
-    }
-    if (expr->Type() == TypeTag::kQueryExp) {
-      const auto& q = expr->AsQueryExpression();
-      if (q.Query() && self_stmt(self_stmt, *q.Query())) {
-        return true;
-      }
-      if (q.Test() && self_expr(self_expr, self_stmt, q.Test())) {
-        return true;
-      }
-      return false;
-    }
-    return std::ranges::any_of(ExpressionChildren(expr),
-                               [&](const Expression& ch) {
-                                 return self_expr(self_expr, self_stmt, ch);
-                               });
+    bool found = false;
+    select_rewrite_detail::VisitExpressionQueryNodes(
+        expr, [&](const SelectStatement* sub) {
+          if (!found && self_stmt(self_stmt, *sub)) {
+            found = true;
+          }
+        });
+    return found;
   };
   auto stmt_contains_vector_search = [&expr_contains_vector_search](
                                          const auto& self_stmt,
                                          const SelectStatement& stmt) -> bool {
     auto check_expr = [&](const Expression& e) -> bool {
-      return expr_contains_vector_search(expr_contains_vector_search, self_stmt,
-                                         e);
+      return expr_contains_vector_search(self_stmt, e);
     };
     for (const SelectSource& s : stmt.Sources()) {
-      if (s.vector_search.has_value()) {
-        return true;
-      }
-      if (s.query && self_stmt(self_stmt, *s.query)) {
-        return true;
-      }
-      if (check_expr(s.join_condition) || check_expr(s.unnest)) {
+      if (s.vector_search.has_value() || check_expr(s.join_condition) ||
+          check_expr(s.unnest)) {
         return true;
       }
     }
-    for (const auto& [cte_name, cte_query] : stmt.WithQueries()) {
-      if (cte_query && self_stmt(self_stmt, *cte_query)) {
-        return true;
-      }
+    bool found = false;
+    select_rewrite_detail::ForEachDirectChildStatement(
+        stmt, /*include_with=*/true, [&](const SelectStatement& child) {
+          if (!found && &child != &stmt && self_stmt(self_stmt, child)) {
+            found = true;
+          }
+        });
+    if (!found) {
+      select_rewrite_detail::VisitStatementClauses(
+          stmt, [&](const Expression& clause) {
+            if (!found && check_expr(clause)) {
+              found = true;
+            }
+          });
     }
-    for (const auto& branch : stmt.UnionAll()) {
-      if (branch && branch.get() != &stmt && self_stmt(self_stmt, *branch)) {
-        return true;
-      }
-    }
-    if (const auto& tree = stmt.GetSetOperationTree(); tree != nullptr) {
-      if (tree->first && tree->first.get() != &stmt &&
-          self_stmt(self_stmt, *tree->first)) {
-        return true;
-      }
-      for (const auto& branch : tree->branches) {
-        if (branch && branch.get() != &stmt && self_stmt(self_stmt, *branch)) {
-          return true;
-        }
-      }
-    }
-    if (check_expr(stmt.WhereClause()) || check_expr(stmt.Having()) ||
-        check_expr(stmt.Qualify())) {
-      return true;
-    }
-    for (const NamedExpression& item : stmt.SelectList()) {
-      if (check_expr(item.expression)) {
-        return true;
-      }
-    }
-    for (const Expression& g : stmt.GroupBy()) {
-      if (check_expr(g)) {
-        return true;
-      }
-    }
-    for (const Expression& d : stmt.DistinctOn()) {
-      if (check_expr(d)) {
-        return true;
-      }
-    }
-    return std::ranges::any_of(stmt.OrderBy(), [&](const auto& ord) {
-      return check_expr(ord.expression);
-    });
+    return found;
   };
   if (select->Sources().size() == 1 &&
       select->Sources().front().vector_search.has_value()) {
+    if (derived_plan_out != nullptr) {
+      return Status::kNotImplemented;
+    }
     const SelectSource& src = select->Sources().front();
     const bool has_aggregate =
         std::ranges::any_of(
@@ -6377,8 +6785,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
       return StatusError(StatusCode::kNotImplemented, last_error_);
     }
     auto check_expr = [&](const Expression& e) -> bool {
-      return expr_contains_vector_search(expr_contains_vector_search,
-                                         stmt_contains_vector_search, e);
+      return expr_contains_vector_search(stmt_contains_vector_search, e);
     };
     if (check_expr(select->WhereClause()) ||
         std::ranges::any_of(select->SelectList(),
@@ -7516,6 +7923,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
       [](const SelectSource& source) { return source.sample.has_value(); });
   const auto emit_relational =
       [&](std::string fallback_reason = {}) -> StatusOr<Executor> {
+    if (derived_plan_out != nullptr) {
+      return Status::kNotImplemented;
+    }
     if (for_update) {
       last_error_ =
           "SELECT ... FOR UPDATE cannot run on the relational route: this "
@@ -7572,24 +7982,11 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
       last_error_ = "relational optimizer produced no plan";
       return StatusError(StatusCode::kUnknown, last_error_);
     }
-    if (!fallback_reason.empty()) {
-      PlanExplainInfo info = relational_plan->ExplainInfo();
-      info.fallback_reason = std::move(fallback_reason);
-      relational_plan->SetExplainInfo(std::move(info));
-    }
-    if (PipelineEngineEnabled()) {
-      PipelineLoweringOptions opts;
-      opts.requested_dop = PipelineRequestedDopForPlan(relational_plan);
-      opts.capture_explain = capture_pipeline_explain_;
-      ASSIGN_OR_RETURN(
-          Executor, pipe_exec,
-          PipelineLowering::LowerToExecutor(relational_plan, ctx, opts));
-      return WithPlanExplain(std::move(pipe_exec), std::move(relational_plan),
-                             &result_column_types_, &result_columns_);
-    }
-    PlanBase& relational_ref = *relational_plan;
-    Executor emitted = relational_ref.EmitExecutor(ctx);
-    return WithPlanExplain(std::move(emitted), std::move(relational_plan),
+    ASSIGN_OR_RETURN(Executor, rel_exec,
+                     LowerOptimizedPlanToExecutor(
+                         relational_plan, ctx, capture_pipeline_explain_,
+                         MakeSubqueryExecutor(), fallback_reason));
+    return WithPlanExplain(std::move(rel_exec), std::move(relational_plan),
                            &result_column_types_, &result_columns_);
   };
   const bool sampled_relational_source =
@@ -7648,6 +8045,10 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
           table->GetSchema().WithName(relation), std::vector<Row>{});
       Plan plan = std::make_shared<EmptyPlan>(std::make_shared<ProjectionPlan>(
           std::move(input), std::move(query.select_)));
+      if (derived_plan_out != nullptr) {
+        *derived_plan_out = std::move(plan);
+        return Executor{};
+      }
       const Schema& output = plan->GetSchema();
       if (result_column_names_.size() != output.ColumnCount()) {
         result_column_names_.clear();
@@ -7802,12 +8203,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
                 item.expression->AsFunctionCallExpression().FuncName() ==
                     "__proto_new");
       });
-  const bool sources_plain =
-      std::all_of(select->Sources().begin(), select->Sources().end(),
-                  [](const SelectSource& source) {
-                    return source.query == nullptr && !source.unnest &&
-                           !source.is_lateral && !source.table.empty();
-                  });
   // M6: the grouped bridge folds every inner ON condition into WHERE,
   // which is exact only for inner joins. Outer joins keep their ON
   // predicates on the join itself as QueryData::OuterJoinEdge payloads
@@ -7861,6 +8256,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
   (void)MergeCompatibleUnionBranches(select.get(), ctx);
   if (!select->UnionAll().empty() && !has_value_table_operand &&
       select->WithQueries().empty() && sources_setop_safe) {
+    if (derived_plan_out != nullptr) {
+      return Status::kNotImplemented;
+    }
     bool has_non_positional_match = select->UnionByName();
     for (size_t i = 0;
          !has_non_positional_match && i < select->UnionAll().size(); ++i) {
@@ -7878,8 +8276,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
         }
       }
     }
-    if (has_non_positional_match ||
-        relational_detail::CanUseExactIntegerGroupingSets(ctx, *select)) {
+    if (has_non_positional_match) {
       return emit_relational();
     }
     return ExecuteSetOperation(*select, ctx);
@@ -7891,13 +8288,73 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
       !select->AsStruct() && WhereUsesSearchIndex(*select, ctx)) {
     return emit_relational();
   }
-  if (select->WithQueries().empty() && sources_plain) {
+  std::unordered_map<std::string, Plan> derived_plans;
+  if (!force_relational_fallback_ && select->WithQueries().empty() &&
+      select->UnionAll().empty() && select->GetSetOperationTree() == nullptr &&
+      !has_table_sample && !for_update && database_ != nullptr) {
+    for (const SelectSource& source : select->Sources()) {
+      if (source.query == nullptr || source.alias.empty() ||
+          !source.table.empty() || source.unnest || source.is_lateral ||
+          source.sample || !source.using_columns.empty() ||
+          source.from_nested_join) {
+        continue;
+      }
+      SqlEngine derived_engine(*database_);
+      derived_engine.allow_snapshot_proof_scans_ = allow_snapshot_proof_scans_;
+      Plan inner_plan;
+      auto copy = std::make_unique<SelectStatement>(*source.query);
+      const Status st =
+          derived_engine.BuildSelectPlan(ctx, std::move(copy), &inner_plan);
+      if (!st.ok() || inner_plan == nullptr) {
+        continue;
+      }
+      const Schema& schema = inner_plan->GetSchema();
+      if (schema.ColumnCount() == 0) {
+        continue;
+      }
+      std::unordered_set<std::string> seen_cols;
+      bool schema_ok = true;
+      for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+        const std::string& cname = schema.GetColumn(i).Name().name;
+        if (cname.empty() || !seen_cols.insert(AsciiToLower(cname)).second ||
+            (cname.rfind("$col", 0) == 0 &&
+             (i >= derived_engine.result_column_names_.size() ||
+              derived_engine.result_column_names_[i] != cname))) {
+          schema_ok = false;
+          break;
+        }
+      }
+      if (schema_ok) {
+        derived_plans.emplace(source.alias,
+                              std::make_shared<RelationRenamePlan>(
+                                  std::move(inner_plan), source.alias,
+                                  /*physical=*/""));
+      }
+    }
+    if (!derived_plans.empty()) {
+      clear_plan_cache_candidate();
+    }
+  }
+  const bool sources_effectively_plain = std::all_of(
+      select->Sources().begin(), select->Sources().end(),
+      [&](const SelectSource& source) {
+        const bool lifted_derived = source.query != nullptr &&
+                                    !source.alias.empty() &&
+                                    derived_plans.contains(source.alias);
+        return (source.query == nullptr || lifted_derived) && !source.unnest &&
+               !source.is_lateral && (!source.table.empty() || lifted_derived);
+      });
+  if (select->WithQueries().empty() && sources_effectively_plain) {
     if (Status group_check =
-            ValidateGroupedSelectColumns(*select, ctx, &lifted);
+            ValidateGroupedSelectColumns(*select, ctx, &lifted, &derived_plans);
         !group_check.ok()) {
       last_error_ = group_check.GetMessage();
       return group_check;
     }
+  }
+  if (!force_relational_fallback_ &&
+      TryEliminatePrimaryKeyGroupBy(select.get(), ctx)) {
+    clear_plan_cache_candidate();
   }
   // Self-joins expose the same base relation under two aliases.
   // GROUP BY / HAVING / aggregate statements: the Cascades-optimized
@@ -7934,10 +8391,15 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
         !select->Having() && select->OrderBy().empty() && !select->HasLimit() &&
         !select->Distinct() &&
         Optimizer::SupportsGrouping(select->GroupBy(), select->SelectList());
+    const char* route = ::tinylamb::platform::GetEnv("TINYLAMB_GROUPED_ROUTE");
+    const bool grouped_route_relational_only =
+        !force_cascades_grouped_route_ && route != nullptr &&
+        std::string_view(route) == "relational" &&
+        !OocGroupedPipelinePressureActive(false);
     const bool single_table_grouped_pipeline =
         PipelineEngineEnabled() && !GroupedPipelineDisabled() &&
-        (OocGroupedPipelinePressureActive(force_cascades_grouped_route_) ||
-         GroupedPipelineForced()) &&
+        (!grouped_route_relational_only ||
+         OocGroupedPipelinePressureActive(force_cascades_grouped_route_)) &&
         select->Sources().size() == 1 && !select->GroupBy().empty() &&
         !select->AsStruct() && !select->IsGroupByAll() &&
         SingleTableSupportsDefaultGroupedPipeline(*select, ctx,
@@ -7947,10 +8409,11 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
         CanDecorrelateWhereSources(*select);
     if (!force_relational_fallback_ && !has_table_sample &&
         (select->Sources().size() > 1 || simple_grouped_memo ||
-         single_table_grouped_pipeline) &&
+         single_table_grouped_pipeline || derived_plan_out != nullptr) &&
         has_grouping && !simple_count_star && !select->Qualify() &&
         !relational_detail::HasWindowFunctions(*select) &&
-        select->WithQueries().empty() && sources_plain && outer_bridge_slice &&
+        select->WithQueries().empty() && sources_effectively_plain &&
+        outer_bridge_slice &&
         // The bridge's requirement collector skips star columns; a
         // modifier star must expand through the generic path instead.
         std::ranges::none_of(select->SelectList(),
@@ -7958,12 +8421,14 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
                                return item.star_modifiers != nullptr;
                              }) &&
         (!PostRewriteNeedsRelational(*select, &lifted,
-                                     /*include_grouping=*/false) ||
+                                     /*include_grouping=*/false,
+                                     &derived_plans) ||
          can_decorrelate_subqueries || can_decorrelate_grouped_where) &&
         (!touches_query_expression(select->WhereClause()) ||
          can_decorrelate_grouped_where) &&
         !grouped_expressions_correlate) {
-      return ExecuteGroupedSelect(*select, ctx, &lifted);
+      return ExecuteGroupedSelect(*select, ctx, &lifted, &derived_plans,
+                                  derived_plan_out);
     }
   }
   const bool touches_query =
@@ -8011,6 +8476,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
       !recursive_join_needs_relational && !select_list_touches_query &&
       !select->Qualify() && !select->HasDistinctOn() && !select->WithTies() &&
       !relational_detail::HasWindowFunctions(*select)) {
+    if (derived_plan_out != nullptr) {
+      return Status::kNotImplemented;
+    }
     StatusOr<Executor> unnest_exec = ExecuteUnnestSelect(*select, ctx);
     if (unnest_exec.HasValue()) {
       return unnest_exec;
@@ -8027,7 +8495,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
   // to the cost-based planner; the optimizer's kNotImplemented fallback
   // still catches anything beyond its slices.
   if (force_relational_fallback_ ||
-      (PostRewriteNeedsRelational(*select, &lifted) &&
+      (PostRewriteNeedsRelational(*select, &lifted,
+                                  /*include_grouping=*/true, &derived_plans) &&
        !can_decorrelate_subqueries) ||
       select->Sources().empty() || has_unnest || has_lateral ||
       touches_array_subquery ||
@@ -8041,8 +8510,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
       return emit_relational();
     }
   }
-  if (PostRewriteNeedsRelational(*select, &lifted) && !simple_count_star &&
-      !can_decorrelate_subqueries) {
+  if (PostRewriteNeedsRelational(*select, &lifted,
+                                 /*include_grouping=*/true, &derived_plans) &&
+      !simple_count_star && !can_decorrelate_subqueries) {
     return emit_relational();
   }
 
@@ -8057,7 +8527,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
   if (multi_relation && has_aggregate && !has_table_sample &&
       (select->Qualify() != nullptr ||
        relational_detail::HasWindowFunctions(*select) ||
-       !select->WithQueries().empty() || !sources_plain ||
+       !select->WithQueries().empty() || !sources_effectively_plain ||
        !outer_bridge_slice || has_value_table_operand || select->AsStruct() ||
        select->HasDistinctOn() || select->WithTies() ||
        grouped_expressions_correlate ||
@@ -8068,144 +8538,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
                              return item.star_modifiers != nullptr;
                            }) ||
        PostRewriteNeedsRelational(*select, &lifted,
-                                  /*include_grouping=*/false))) {
+                                  /*include_grouping=*/false,
+                                  &derived_plans))) {
     return emit_relational();
-  }
-  // Computed scalar aggregates otherwise decode Rows into one parallel
-  // scan pool and hand them to a second pool evaluating the AST. The
-  // relational typed scan already compiles these numeric expressions
-  // once and folds while decoding, without either batch handoff.
-  // Large filtered floating-point aggregates use that same path even when
-  // the optional column cache is cold or evicted. Cache residency must not
-  // choose a persistent row-decoding plan for later warm executions.
-  const auto is_star_column = [](const Expression& expr) {
-    return expr && expr->Type() == TypeTag::kColumnValue &&
-           expr->AsColumnValue().GetColumnName().name == "*";
-  };
-  const auto& budget = ProcessMemoryBudget::Global();
-  if (!multi_relation && has_aggregate && !has_table_sample &&
-      select->Sources().size() == 1 && !select->Sources()[0].query &&
-      !select->Sources()[0].unnest && select->GroupBy().empty() &&
-      !select->Having() && !select->Qualify() && !select->Distinct() &&
-      !select->ForUpdate() && BytecodeEnabled() &&
-      budget.OpMemoryOverrideBytes() == 0 && !budget.AlwaysSpillEnabled()) {
-    std::vector<const AggregateExpression*> scalar_aggs;
-    auto check_scalar_agg_expr = [&](auto&& self,
-                                     const Expression& expr) -> bool {
-      if (!expr) {
-        return false;
-      }
-      switch (expr->Type()) {
-        case TypeTag::kConstantValue:
-          return true;
-        case TypeTag::kUnaryExp:
-          return self(self, expr->AsUnaryExpression().Child());
-        case TypeTag::kCastExp:
-          return self(self, expr->AsCastExpression().Child());
-        case TypeTag::kBinaryExp:
-          return self(self, expr->AsBinaryExpression().Left()) &&
-                 self(self, expr->AsBinaryExpression().Right());
-        case TypeTag::kAggregateExp: {
-          const auto& aggregate = expr->AsAggregateExpression();
-          const auto type = aggregate.GetType();
-          const bool supported_type =
-              type == AggregationType::kSum || type == AggregationType::kAvg ||
-              type == AggregationType::kMin || type == AggregationType::kMax ||
-              type == AggregationType::kCount;
-          const bool valid_child = (aggregate.Child() != nullptr &&
-                                    (!is_star_column(aggregate.Child()) ||
-                                     type == AggregationType::kCount)) ||
-                                   type == AggregationType::kCount;
-          const bool single_column_count_distinct =
-              aggregate.Distinct() && select->SelectList().size() == 1 &&
-              select->SelectList()[0].expression.get() == expr.get() &&
-              type == AggregationType::kCount && aggregate.Child() != nullptr &&
-              aggregate.Child()->Type() == TypeTag::kColumnValue &&
-              !is_star_column(aggregate.Child());
-          if ((aggregate.Distinct() &&
-               !single_column_count_distinct) ||  // NOLINT(readability-simplify-boolean-expr)
-              aggregate.HasWhereFilter() ||
-              aggregate.NeedsGroupContext() || !supported_type ||
-              !valid_child) {
-            return false;
-          }
-          scalar_aggs.push_back(&aggregate);
-          return true;
-        }
-        default:
-          return false;
-      }
-    };
-    const bool all_scalar_items_ok =
-        std::ranges::all_of(select->SelectList(), [&](const auto& item) {
-          return check_scalar_agg_expr(check_scalar_agg_expr, item.expression);
-        });
-    if (all_scalar_items_ok && !scalar_aggs.empty()) {
-      const auto table = ctx.GetTable(select->Sources()[0].table);
-      const auto stats = ctx.GetStats(select->Sources()[0].table);
-      const bool clean_tlcs =
-          table.HasValue() && relational_detail::ResolveCleanBackingTlcs(
-                                  *table.Value(), ctx) != nullptr;
-      const bool allow_simple_count_star =
-          !simple_count_star ||
-          (clean_tlcs && table.Value()->IndexCount() == 0 &&
-           table.Value()->BackingColumnarRowCount() >= 65536);
-      const bool large_table =
-          clean_tlcs ||
-          (table.HasValue() &&
-           table.Value()->BackingColumnarRowCount() >= 65536) ||
-          (stats.HasValue() && stats.Value()->Rows() >= 65536);
-      const bool has_computed_child = std::ranges::any_of(
-          scalar_aggs, [](const AggregateExpression* aggregate) {
-            return aggregate->Child() != nullptr &&
-                   aggregate->Child()->Type() != TypeTag::kColumnValue;
-          });
-      const bool has_post_agg_wrapper =
-          std::ranges::any_of(select->SelectList(), [](const auto& item) {
-            return item.expression &&
-                   item.expression->Type() != TypeTag::kAggregateExp;
-          });
-      const std::string& alias = select->Sources()[0].alias;
-      const bool has_selective_index =
-          select->WhereClause() != nullptr && table.HasValue() &&
-          stats.HasValue() &&
-          relational_detail::HasSelectiveIndexRange(
-              ctx, *table.Value(), *stats.Value(),
-              alias.empty() ? table.Value()->GetSchema()
-                            : relational_detail::QualifySchema(
-                                  table.Value()->GetSchema(), alias),
-              nullptr, SplitConjuncts(select->WhereClause()));
-      if (allow_simple_count_star && table.HasValue() && !has_selective_index &&
-          (has_computed_child || has_post_agg_wrapper || large_table)) {
-        const Schema schema = alias.empty()
-                                  ? table.Value()->GetSchema()
-                                  : relational_detail::QualifySchema(
-                                        table.Value()->GetSchema(), alias);
-        if ((!select->WhereClause() ||
-             BytecodeCompiler::Compile(select->WhereClause(), schema,
-                                       BytecodeCompiler::Context::kFilter)
-                 .has_value()) &&
-            std::ranges::all_of(
-                scalar_aggs, [&](const AggregateExpression* aggregate) {
-                  if (!aggregate->Child() ||
-                      is_star_column(aggregate->Child())) {
-                    return true;
-                  }
-                  const auto program =
-                      BytecodeCompiler::Compile(aggregate->Child(), schema);
-                  return program.has_value() &&
-                         (!select->WhereClause() ||
-                          program->ResultType() == ValueType::kInt64 ||
-                          large_table);
-                })) {
-          if (simple_count_star && clean_tlcs) {
-            plan_cache_fingerprint_.clear();
-            plan_cache_parameters_.clear();
-          }
-          return emit_relational();
-        }
-      }
-    }
   }
 
   // Post-projection ORDER BY scope: the adapter normalizes computed keys
@@ -8406,6 +8741,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
   }
   query.where_ = where ? where : ConstantValueExp(Value(true));
   query.lifted_ctes_ = lifted;
+  query.derived_plans_ = std::move(derived_plans);
   query.qualify_ = use_sql_slots ? slotted_qualify : select->Qualify();
   query.select_.reserve(select->SelectList().size());
   for (size_t item_index = 0; item_index < select->SelectList().size();
@@ -8482,34 +8818,35 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
                 column.schema != physical) {
               continue;
             }
-            // A derived source (subquery / UNNEST) has no catalog table and
-            // no lifted leaf schema here. Keep its `rel.*` wrapped so the
-            // relational interpreter can expand it from the derived
-            // relation's own schema; do not reject it as an unknown source.
-            const SelectSource* derived_source = nullptr;
-            for (const SelectSource& src : select->Sources()) {
-              if (src.alias == relation) {
-                derived_source = &src;
-                break;
-              }
-            }
-            if (derived_source != nullptr &&
-                (derived_source->query != nullptr ||
-                 derived_source->unnest != nullptr)) {
-              matched_relation = true;
-              expanded.push_back(item);
-              continue;
-            }
-            // Lifted CTE leaves (M4) expand from their leaf schemas,
-            // exactly like a base table's columns under this relation.
+            // Derived subquery plans, unnested relations, and lifted CTE
+            // leaves expand from their leaf schemas without catalog lookup.
             const Schema* leaf_schema = nullptr;
-            const auto cell = lifted.cells.find(relation);
-            if (cell != lifted.cells.end() && cell->second != nullptr) {
-              leaf_schema = &cell->second->schema;
+            if (const auto der = query.derived_plans_.find(relation);
+                der != query.derived_plans_.end() && der->second != nullptr) {
+              leaf_schema = &der->second->GetSchema();
             } else {
-              const auto rec = lifted.recursive.find(relation);
-              if (rec != lifted.recursive.end()) {
-                leaf_schema = &rec->second.output_schema;
+              const SelectSource* derived_source = nullptr;
+              for (const SelectSource& src : select->Sources()) {
+                if (src.alias == relation) {
+                  derived_source = &src;
+                  break;
+                }
+              }
+              if (derived_source != nullptr &&
+                  (derived_source->query != nullptr ||
+                   derived_source->unnest != nullptr)) {
+                matched_relation = true;
+                expanded.push_back(item);
+                continue;
+              }
+              const auto cell = lifted.cells.find(relation);
+              if (cell != lifted.cells.end() && cell->second != nullptr) {
+                leaf_schema = &cell->second->schema;
+              } else {
+                const auto rec = lifted.recursive.find(relation);
+                if (rec != lifted.recursive.end()) {
+                  leaf_schema = &rec->second.output_schema;
+                }
               }
             }
             if (leaf_schema != nullptr) {
@@ -8967,6 +9304,50 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
       select->Distinct() &&
       !ProjectionContainsUniqueKey(plan, query.select_, visible_columns) &&
       !plan->EnforcesDistinct();
+  if (derived_plan_out != nullptr) {
+    if ((select->WithTies() && (select->HasLimit() || select->Offset() != 0)) ||
+        (needs_distinct && visible_columns != query.select_.size())) {
+      return Status::kNotImplemented;
+    }
+    Plan result = std::move(plan);
+    if (needs_distinct) {
+      result = std::make_shared<DistinctPlan>(std::move(result));
+    }
+    const std::vector<Expression>& ordering_keys =
+        order_needs_projection_binding ? sort_expressions
+                                       : query.order_expressions_;
+    if (!select->OrderBy().empty() &&
+        !result->IsOrderedBy(ordering_keys, query.order_ascending_,
+                             query.order_nulls_first_)) {
+      std::vector<SortKey> keys;
+      keys.reserve(select->OrderBy().size());
+      for (size_t i = 0; i < select->OrderBy().size(); ++i) {
+        keys.push_back(SortKey{
+            .expression = sort_expressions[i],
+            .ascending = static_cast<bool>(sort_ascending[i]),
+            .nulls_first = select->OrderBy()[i].nulls_first,
+            .collation = CollationOfExpression(sort_expressions[i]),
+        });
+      }
+      result = std::make_shared<SortPlan>(std::move(result), std::move(keys));
+    }
+    if ((select->HasLimit() || select->Offset() != 0) &&
+        !result->EnforcesLimit(select->Limit(), select->Offset())) {
+      result = std::make_shared<LimitPlan>(std::move(result), select->Limit(),
+                                           select->Offset());
+    }
+    if (visible_columns != query.select_.size()) {
+      std::vector<NamedExpression> visible;
+      visible.reserve(visible_columns);
+      for (size_t i = 0; i < visible_columns; ++i) {
+        visible.emplace_back(result->GetSchema().GetColumn(i).Name());
+      }
+      result = std::make_shared<ProjectionPlan>(std::move(result),
+                                                std::move(visible));
+    }
+    *derived_plan_out = std::move(result);
+    return Executor{};
+  }
   Executor executor;
   bool skip_scan = false;
   if (needs_distinct) {
@@ -9061,7 +9442,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
         query.order_nulls_first_, post_sort_keys, select->HasLimit(),
         select->Limit(), select->Offset(), select->WithTies(), visible_columns,
         query.select_.size(), /*keep_plan_explain_text=*/false,
-        capture_pipeline_explain_);
+        capture_pipeline_explain_, MakeSubqueryExecutor());
     RETURN_IF_FAIL(pipe_or.GetStatus());
     executor = pipe_or.MoveValue();
   }
@@ -9097,7 +9478,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
   // metadata so identical-parameter repeats skip parse/bind/rewrite/
   // optimize entirely. Only optimizer-route statements reach this point.
   if (!plan_cache_fingerprint_.empty() && !multi_relation &&
-      !clustered_order_before && !AnyResolvedTableHasClusteredOrder(ctx)) {
+      query.derived_plans_.empty() && !clustered_order_before &&
+      !AnyResolvedTableHasClusteredOrder(ctx)) {
     auto shape = std::make_shared<CompiledPlan::SelectShape>();
     shape->column_names = result_column_names_;
     if (slotted_select.size() == select->SelectList().size()) {
@@ -9416,8 +9798,8 @@ std::optional<Executor> SqlEngine::ServeFromPlanCache(
   try {
     switch (compiled->kind) {
       case CompiledPlan::Kind::kSelect: {
-        std::optional<Executor> served =
-            ServeCompiledSelect(ctx, *compiled, capture_pipeline_explain_);
+        std::optional<Executor> served = ServeCompiledSelect(
+            ctx, *compiled, capture_pipeline_explain_, MakeSubqueryExecutor());
         if (!served) {
           return std::nullopt;
         }

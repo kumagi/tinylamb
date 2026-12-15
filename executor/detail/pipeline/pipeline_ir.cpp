@@ -433,26 +433,34 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
     stage_dop = QueryMemoryGrant::ComputeEffectiveDop(
         ctx_->permitted_dop, stage_budget, min_dop_bytes);
     if (stage_dop > 1) {
-      const std::optional<uint64_t> est_rows =
-          stage->source->EstimatedRowCount().has_value()
-              ? stage->source->EstimatedRowCount()
-              : (stage->estimated_input_rows.has_value()
-                     ? stage->estimated_input_rows
-                     : stage->source->TryExactUnfilteredRowCount(ctx_.get()));
-      if (est_rows.has_value()) {
-        constexpr uint64_t kRowsPerParallelWorker = 1024;
-        if (*est_rows <
-            static_cast<uint64_t>(stage_dop) * kRowsPerParallelWorker) {
-          stage_dop = std::max<size_t>(
-              1, static_cast<size_t>((*est_rows + kRowsPerParallelWorker - 1) /
-                                     kRowsPerParallelWorker));
-        }
+      const std::optional<size_t> max_w =
+          stage->source->MaxParallelWorkers(ctx_.get());
+      if (max_w.has_value()) {
+        stage_dop = std::min(stage_dop, std::max<size_t>(1, *max_w));
       }
       if (stage_dop > 1) {
-        if (const std::optional<size_t> max_w =
-                stage->source->MaxParallelWorkers(ctx_.get());
-            max_w.has_value()) {
-          stage_dop = std::min(stage_dop, std::max<size_t>(1, *max_w));
+        const std::optional<uint64_t> est_rows =
+            stage->source->EstimatedRowCount().has_value()
+                ? stage->source->EstimatedRowCount()
+                : (stage->estimated_input_rows.has_value()
+                       ? stage->estimated_input_rows
+                       : stage->source->TryExactUnfilteredRowCount(ctx_.get()));
+        if (est_rows.has_value()) {
+          // A `0`-row estimate on a parallel source with >1 morsels/chunks
+          // reflects missing/stale stats, not an empty input; keep `stage_dop`
+          // scaled by `max_w` rather than collapsing to `dop=1`.
+          const bool zero_est_with_parallel_work =
+              *est_rows == 0 && max_w.has_value() && *max_w > 1;
+          if (!zero_est_with_parallel_work) {
+            constexpr uint64_t kRowsPerParallelWorker = 1024;
+            if (*est_rows <
+                static_cast<uint64_t>(stage_dop) * kRowsPerParallelWorker) {
+              stage_dop = std::max<size_t>(
+                  1,
+                  static_cast<size_t>((*est_rows + kRowsPerParallelWorker - 1) /
+                                      kRowsPerParallelWorker));
+            }
+          }
         }
       }
     }
@@ -885,6 +893,7 @@ Status PipelineExecutor::Initialize() {
   // budget (too many workers -> each requesting the whole pool -> OOM, or
   // too few -> lost parallelism).
   ctx_ = std::make_unique<PipelineContext>(txn_, std::move(grant));
+  ctx_->subquery_executor = graph_.subquery_executor;
 
   const size_t min_dop_bytes = size_t{64} << 10;
   ctx_->permitted_dop = QueryMemoryGrant::ComputeEffectiveDop(

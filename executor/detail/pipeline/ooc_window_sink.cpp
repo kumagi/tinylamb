@@ -22,6 +22,7 @@
 
 #include "common/constants.hpp"
 #include "common/container_util.hpp"
+#include "common/hash.hpp"
 #include "common/memory_budget.hpp"
 #include "common/platform/extended_float.hpp"
 #include "common/platform/int128_conversion.hpp"
@@ -35,6 +36,7 @@
 #include "executor/detail/ooc/external_sorter.hpp"
 #include "executor/detail/ooc/spillable_store.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
+#include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/relational_sort_limit.hpp"
 #include "executor/detail/window_eval.hpp"
 #include "expression/binary_expression.hpp"
@@ -7004,22 +7006,185 @@ Status EvaluateWindowOutputsOnRows(
   return Status::kSuccess;
 }
 
+void PackRowSliceToDataChunk(const Schema& output_schema, std::span<Row> slice,
+                             DataChunk* out) {
+  const size_t count = slice.size();
+  out->Initialize(output_schema, count);
+  std::array<int64_t, kDefaultVectorSize> int_buf{};
+  std::array<double, kDefaultVectorSize> dbl_buf{};
+  std::array<uint8_t, kDefaultVectorSize> null_buf{};
+  const size_t ncols = output_schema.ColumnCount();
+  for (size_t c = 0; c < ncols; ++c) {
+    ColumnVector& dst = out->ColumnAt(c);
+    ZoneMap* zm = out->MutableZoneMapAt(c);
+    const ValueType dst_t = dst.Type();
+    if ((dst_t == ValueType::kInt64 && !dst.IsUnsigned()) ||
+        dst_t == ValueType::kDate) {
+      bool all_match = true;
+      bool any_valid = false;
+      bool any_null = false;
+      for (size_t i = 0; i < count; ++i) {
+        const Value& v = slice[i][c];
+        if (v.IsNull()) {
+          null_buf[i] = 1U;
+          int_buf[i] = 0;
+          any_null = true;
+        } else if (v.type == dst_t && !v.IsUnsigned()) {
+          null_buf[i] = 0U;
+          int_buf[i] = v.value.int_value;
+          any_valid = true;
+        } else {
+          all_match = false;
+          break;
+        }
+      }
+      if (all_match) {
+        if (!any_valid) {
+          dst.AppendNullBatch(count, zm);
+        } else {
+          dst.AppendIntBatch(dst_t, false, int_buf.data(),
+                             any_null ? null_buf.data() : nullptr, count, zm);
+        }
+        continue;
+      }
+    } else if (dst_t == ValueType::kDouble) {
+      bool all_match = true;
+      bool any_valid = false;
+      bool any_null = false;
+      for (size_t i = 0; i < count; ++i) {
+        const Value& v = slice[i][c];
+        if (v.IsNull()) {
+          null_buf[i] = 1U;
+          dbl_buf[i] = 0.0;
+          any_null = true;
+        } else if (v.type == ValueType::kDouble) {
+          null_buf[i] = 0U;
+          dbl_buf[i] = v.value.double_value;
+          any_valid = true;
+        } else {
+          all_match = false;
+          break;
+        }
+      }
+      if (all_match) {
+        if (!any_valid) {
+          dst.AppendNullBatch(count, zm);
+        } else {
+          dst.AppendDoubleBatch(
+              dbl_buf.data(), any_null ? null_buf.data() : nullptr, count, zm);
+        }
+        continue;
+      }
+    }
+    for (size_t i = 0; i < count; ++i) {
+      const Value& v = slice[i][c];
+      if (v.IsNull()) {
+        zm->AddNull();
+      } else {
+        zm->Add(v);
+      }
+      dst.Append(std::move(slice[i].values_[c]));
+    }
+  }
+  out->CommitBatchAppend(count);
+}
+
 }  // namespace
 
 struct OocWindowSink::RowNumberTopKState {
+  static constexpr uint64_t kDensePartSpan = 4096;
+  static constexpr uint32_t kEmptyPart = std::numeric_limits<uint32_t>::max();
+
+  enum class FastKey0Kind : uint8_t {
+    kNone = 0,
+    kNull = 1,
+    kInt64 = 2,
+    kDate = 3,
+    kDouble = 4,
+  };
+
   struct Entry {
     Row full_row;
     uint64_t seq{0};
     size_t row_bytes{0};
+    int64_t fast_i64{0};
+    double fast_f64{0.0};
+    FastKey0Kind fast_kind{FastKey0Kind::kNone};
   };
   struct PartHeap {
     std::vector<Entry> rows;
+  };
+  struct FlatInt64PartMap {
+    struct Entry {
+      int64_t key{0};
+      uint32_t part_idx{kEmptyPart};
+    };
+
+    [[nodiscard]] static uint64_t Mix(int64_t k) noexcept {
+      return SplitMix64Finalizer(static_cast<uint64_t>(k));
+    }
+
+    void Clear() noexcept {
+      std::vector<Entry>().swap(table);
+      count = 0;
+    }
+
+    void Reserve(size_t expected) {
+      size_t cap = 16;
+      const size_t target = (expected * 10) / 7 + 8;
+      while (cap < target) {
+        cap <<= 1;
+      }
+      if (cap > table.size()) {
+        Rehash(cap);
+      }
+    }
+
+    void Rehash(size_t new_cap) {
+      std::vector<Entry> next(new_cap);
+      const size_t mask = new_cap - 1;
+      for (const Entry& e : table) {
+        if (e.part_idx == kEmptyPart) {
+          continue;
+        }
+        size_t idx = static_cast<size_t>(Mix(e.key)) & mask;
+        while (next[idx].part_idx != kEmptyPart) {
+          idx = (idx + 1) & mask;
+        }
+        next[idx] = e;
+      }
+      table.swap(next);
+    }
+
+    [[nodiscard]] uint32_t FindOrInsert(int64_t key, uint32_t new_idx,
+                                        bool* inserted) {
+      if ((count + 1) * 10 >= table.size() * 7) {
+        Rehash(table.empty() ? 16 : table.size() * 2);
+      }
+      const size_t mask = table.size() - 1;
+      size_t idx = static_cast<size_t>(Mix(key)) & mask;
+      while (table[idx].part_idx != kEmptyPart) {
+        if (table[idx].key == key) {
+          *inserted = false;
+          return table[idx].part_idx;
+        }
+        idx = (idx + 1) & mask;
+      }
+      table[idx] = Entry{.key = key, .part_idx = new_idx};
+      ++count;
+      *inserted = true;
+      return new_idx;
+    }
+
+    std::vector<Entry> table;
+    size_t count{0};
   };
 
   size_t limit{0};
   size_t input_width{0};
   size_t base_cols{0};
   const SpecGroup* group{nullptr};
+  std::optional<slot_t> fast_key0_slot;
   std::vector<SortKeyOrder> order_specs;
   std::vector<Collation> part_collations;
   std::vector<uint8_t> part_direct_col;
@@ -7028,41 +7193,188 @@ struct OocWindowSink::RowNumberTopKState {
   ValueType int_part_type{ValueType::kNull};
   bool int_part_unsigned{false};
   PartHeap global_heap;
-  std::unordered_map<int64_t, size_t> int_part_map;
+  bool dense_part_active{false};
+  int64_t dense_part_base{0};
+  std::vector<uint32_t> dense_part_gids;
+  FlatInt64PartMap flat_int_part_map;
   std::optional<size_t> null_part_idx;
   relational_detail::GroupKeyMap generic_part_map;
   std::vector<PartHeap> part_heaps;
   std::vector<Value> part_key_scratch;
   size_t peak_kept_rows{0};
 
+  void StampFastKey0(Entry* e) const noexcept {
+    if (!fast_key0_slot.has_value() || *fast_key0_slot >= e->full_row.Count()) {
+      e->fast_kind = FastKey0Kind::kNone;
+      return;
+    }
+    const Value& kv = e->full_row[*fast_key0_slot];
+    if (kv.IsNull()) {
+      e->fast_kind = FastKey0Kind::kNull;
+    } else if (kv.type == ValueType::kInt64 && !kv.IsUnsigned()) {
+      e->fast_kind = FastKey0Kind::kInt64;
+      e->fast_i64 = kv.value.int_value;
+    } else if (kv.type == ValueType::kDate) {
+      e->fast_kind = FastKey0Kind::kDate;
+      e->fast_i64 = kv.value.int_value;
+    } else if (kv.type == ValueType::kDouble) {
+      e->fast_kind = FastKey0Kind::kDouble;
+      e->fast_f64 = kv.value.double_value;
+    } else {
+      e->fast_kind = FastKey0Kind::kNone;
+    }
+  }
+
   [[nodiscard]] bool EntryPrecedes(const Entry& a, const Entry& b) const {
-    for (size_t t = 0; t < order_specs.size(); ++t) {
-      const slot_t slot = group->order_slots[t];
-      const int c = order_specs[t].Compare(KeyAt(a.full_row, slot),
-                                           KeyAt(b.full_row, slot));
-      if (c != 0) {
-        return c < 0;
+    if (!order_specs.empty()) {
+      size_t start_t = 0;
+      if (a.fast_kind != FastKey0Kind::kNone &&
+          b.fast_kind != FastKey0Kind::kNone) {
+        const bool a_null = (a.fast_kind == FastKey0Kind::kNull);
+        const bool b_null = (b.fast_kind == FastKey0Kind::kNull);
+        if (a_null || b_null) {
+          if (a_null != b_null) {
+            return order_specs[0].NullsFirst() ? a_null : !a_null;
+          }
+          start_t = 1;
+        } else if (a.fast_kind == b.fast_kind &&
+                   (a.fast_kind == FastKey0Kind::kInt64 ||
+                    a.fast_kind == FastKey0Kind::kDate)) {
+          if (a.fast_i64 != b.fast_i64) {
+            const bool lt = a.fast_i64 < b.fast_i64;
+            return order_specs[0].Ascending() ? lt : !lt;
+          }
+          start_t = 1;
+        } else if (a.fast_kind == FastKey0Kind::kDouble &&
+                   b.fast_kind == FastKey0Kind::kDouble) {
+          const bool anan = std::isnan(a.fast_f64);
+          const bool bnan = std::isnan(b.fast_f64);
+          if (anan || bnan) {
+            if (anan != bnan) {
+              return order_specs[0].Ascending() ? anan : !anan;
+            }
+            start_t = 1;
+          } else if (a.fast_f64 != b.fast_f64) {
+            const bool lt = a.fast_f64 < b.fast_f64;
+            return order_specs[0].Ascending() ? lt : !lt;
+          } else {
+            start_t = 1;
+          }
+        }
+      }
+      for (size_t t = start_t; t < order_specs.size(); ++t) {
+        const slot_t slot = group->order_slots[t];
+        const int c = order_specs[t].Compare(KeyAt(a.full_row, slot),
+                                             KeyAt(b.full_row, slot));
+        if (c != 0) {
+          return c < 0;
+        }
       }
     }
     return a.seq < b.seq;
+  }
+
+  PartHeap* LookupOrCreateIntPart(int64_t kv, bool allow_dense) {
+    if (allow_dense && !dense_part_active && flat_int_part_map.count == 0) {
+      if (kv >= 0 && static_cast<uint64_t>(kv) < kDensePartSpan) {
+        dense_part_base = 0;
+      } else {
+        constexpr int64_t kQuarter = static_cast<int64_t>(kDensePartSpan / 4);
+        dense_part_base = (kv >= std::numeric_limits<int64_t>::min() + kQuarter)
+                              ? (kv - kQuarter)
+                              : kv;
+      }
+      dense_part_gids.assign(kDensePartSpan, kEmptyPart);
+      dense_part_active = true;
+    }
+    if (dense_part_active) {
+      if (kv >= dense_part_base) {
+        const uint64_t off =
+            static_cast<uint64_t>(kv) - static_cast<uint64_t>(dense_part_base);
+        if (off < kDensePartSpan) {
+          uint32_t& slot = dense_part_gids[static_cast<size_t>(off)];
+          if (slot == kEmptyPart) {
+            slot = static_cast<uint32_t>(part_heaps.size());
+            part_heaps.emplace_back();
+            if (limit > 0) {
+              part_heaps.back().rows.reserve(std::min<size_t>(limit, 16));
+            }
+          }
+          return &part_heaps[slot];
+        }
+      }
+      flat_int_part_map.Reserve(part_heaps.size() + 1);
+      bool dummy_inserted = false;
+      for (size_t i = 0; i < dense_part_gids.size(); ++i) {
+        if (dense_part_gids[i] != kEmptyPart) {
+          (void)flat_int_part_map.FindOrInsert(
+              dense_part_base + static_cast<int64_t>(i), dense_part_gids[i],
+              &dummy_inserted);
+        }
+      }
+      std::vector<uint32_t>().swap(dense_part_gids);
+      dense_part_active = false;
+      dense_part_base = 0;
+    }
+    bool inserted = false;
+    const uint32_t p_idx = flat_int_part_map.FindOrInsert(
+        kv, static_cast<uint32_t>(part_heaps.size()), &inserted);
+    if (inserted) {
+      part_heaps.emplace_back();
+      if (limit > 0) {
+        part_heaps.back().rows.reserve(std::min<size_t>(limit, 16));
+      }
+    }
+    return &part_heaps[p_idx];
   }
 
   void DemoteSingleIntToGeneric() {
     if (!single_int_part) {
       return;
     }
-    for (const auto& [kv, p_idx] : int_part_map) {
-      Value v = (int_part_type == ValueType::kDate) ? Value::DateFromDays(kv)
-                                                    : Value(kv);
-      generic_part_map.emplace(Row({std::move(v)}), p_idx);
+    if (dense_part_active) {
+      for (size_t i = 0; i < dense_part_gids.size(); ++i) {
+        if (dense_part_gids[i] != kEmptyPart) {
+          const int64_t kv = dense_part_base + static_cast<int64_t>(i);
+          Value v = (int_part_type == ValueType::kDate)
+                        ? Value::DateFromDays(kv)
+                        : Value(kv);
+          generic_part_map.emplace(Row({std::move(v)}), dense_part_gids[i]);
+        }
+      }
+      std::vector<uint32_t>().swap(dense_part_gids);
+      dense_part_active = false;
+      dense_part_base = 0;
     }
-    int_part_map.clear();
+    for (const auto& e : flat_int_part_map.table) {
+      if (e.part_idx == kEmptyPart) {
+        continue;
+      }
+      Value v = (int_part_type == ValueType::kDate) ? Value::DateFromDays(e.key)
+                                                    : Value(e.key);
+      generic_part_map.emplace(Row({std::move(v)}), e.part_idx);
+    }
+    flat_int_part_map.Clear();
     if (null_part_idx.has_value()) {
       generic_part_map.emplace(Row({Value()}), *null_part_idx);
       null_part_idx.reset();
     }
     single_int_part = false;
   }
+};
+
+struct OocWindowSink::RowNumberTopKWorker {
+  std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache;
+  size_t budget_bytes{0};
+  size_t in_mem_budget{0};
+  uint64_t next_seq{0};
+  uint64_t seq_step{1};
+  uint64_t input_rows{0};
+  size_t buffered_bytes{0};
+  bool ooc_mode{false};
+  bool spilled{false};
+  std::unique_ptr<RowNumberTopKState> topk_state;
+  std::unique_ptr<ExternalSorter> stage0_sorter;
 };
 
 OocWindowSink::OocWindowSink(Schema input_schema, Schema output_schema,
@@ -7171,7 +7483,35 @@ Status OocWindowSink::BuildGroups() {
   return Status::kSuccess;
 }
 
-Status OocWindowSink::Init(PipelineContext* ctx, size_t /*worker_count*/) {
+bool OocWindowSink::SupportsParallelConsume() const noexcept {
+  if (!row_number_limit_.has_value() || preserve_input_order_) {
+    return false;
+  }
+  for (const NamedExpression& item : outputs_) {
+    if (item.expression == nullptr ||
+        item.expression->Type() != TypeTag::kWindowFunctionExp) {
+      return false;
+    }
+    const auto& call = item.expression->AsWindowFunctionCallExpression();
+    for (const Expression& p : call.partition_by) {
+      if (relational_detail::ContainsQuery(p)) {
+        return false;
+      }
+    }
+    for (const WindowOrderTerm& o : call.order_by) {
+      if (relational_detail::ContainsQuery(o.expression)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+Status OocWindowSink::Init(PipelineContext* ctx, size_t worker_count) {
+  worker_count_ = std::max<size_t>(1, worker_count);
+  topk_workers_.clear();
+  parallel_topk_mode_ = false;
+  combined_ = false;
   consumer_guard_.emplace(&ctx->grant);
   budget_bytes_ = ctx->OperatorBudgetBytes();
   if (plan_memory_budget_bytes_ > 0) {
@@ -7205,6 +7545,39 @@ Status OocWindowSink::Init(PipelineContext* ctx, size_t /*worker_count*/) {
                            !row_number_limit_.has_value();
   row_number_topk_active_ = false;
   topk_state_.reset();
+  auto make_topk_state = [&]() -> std::unique_ptr<RowNumberTopKState> {
+    auto st = std::make_unique<RowNumberTopKState>();
+    st->limit = *row_number_limit_;
+    st->input_width = input_schema_.ColumnCount();
+    st->base_cols = st->input_width + outputs_.size();
+    st->group = &groups_[0];
+    st->order_specs.reserve(groups_[0].order_by.size());
+    for (const WindowOrderTerm& t : groups_[0].order_by) {
+      st->order_specs.emplace_back(t.ascending, t.nulls_first,
+                                   CollationOfExpression(t.expression));
+    }
+    if (!groups_[0].order_slots.empty() &&
+        groups_[0].order_slots[0] < st->input_width &&
+        !st->order_specs.empty() &&
+        st->order_specs[0].KeyCollation() == Collation::kNone) {
+      st->fast_key0_slot = groups_[0].order_slots[0];
+    }
+    st->part_collations.reserve(groups_[0].partition_by.size());
+    st->part_direct_col.reserve(groups_[0].partition_by.size());
+    for (size_t i = 0; i < groups_[0].partition_by.size(); ++i) {
+      st->part_collations.push_back(
+          CollationOfExpression(groups_[0].partition_by[i]));
+      st->part_direct_col.push_back(
+          groups_[0].partition_slots[i] < st->input_width ? 1U : 0U);
+    }
+    st->part_key_scratch.resize(groups_[0].partition_by.size());
+    st->unpartitioned = groups_[0].partition_by.empty();
+    st->single_int_part = !st->unpartitioned &&
+                          groups_[0].partition_by.size() == 1 &&
+                          st->part_direct_col[0] != 0 &&
+                          st->part_collations[0] == Collation::kNone;
+    return st;
+  };
   if (row_number_limit_.has_value() && groups_.size() == 1 &&
       !outputs_.empty()) {
     bool all_row_number = true;
@@ -7218,31 +7591,36 @@ Status OocWindowSink::Init(PipelineContext* ctx, size_t /*worker_count*/) {
     }
     if (all_row_number) {
       row_number_topk_active_ = true;
-      auto st = std::make_unique<RowNumberTopKState>();
-      st->limit = *row_number_limit_;
-      st->input_width = input_schema_.ColumnCount();
-      st->base_cols = st->input_width + outputs_.size();
-      st->group = &groups_[0];
-      st->order_specs.reserve(groups_[0].order_by.size());
-      for (const WindowOrderTerm& t : groups_[0].order_by) {
-        st->order_specs.emplace_back(t.ascending, t.nulls_first,
-                                     CollationOfExpression(t.expression));
+      if (worker_count_ > 1 && SupportsParallelConsume()) {
+        parallel_topk_mode_ = true;
+        const size_t per_worker_budget =
+            budget_bytes_ > 0 ? std::max<size_t>(size_t{16} << 10,
+                                                 budget_bytes_ / worker_count_)
+                              : 0;
+        const size_t per_worker_in_mem =
+            per_worker_budget > 0
+                ? std::max<size_t>(per_worker_budget / 2, size_t{8} << 10)
+                : 0;
+        const size_t per_worker_refill =
+            per_worker_budget > 0
+                ? std::min<size_t>(
+                      QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes,
+                      std::max<size_t>(size_t{16} << 10, per_worker_budget / 4))
+                : QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes;
+        topk_workers_.resize(worker_count_);
+        for (size_t wi = 0; wi < worker_count_; ++wi) {
+          auto w = std::make_unique<RowNumberTopKWorker>();
+          w->budget_bytes = per_worker_budget;
+          w->in_mem_budget = per_worker_in_mem;
+          w->next_seq = wi;
+          w->seq_step = worker_count_;
+          w->topk_state = make_topk_state();
+          w->grant_cache.emplace(&ctx->grant, per_worker_refill);
+          topk_workers_[wi] = std::move(w);
+        }
+      } else {
+        topk_state_ = make_topk_state();
       }
-      st->part_collations.reserve(groups_[0].partition_by.size());
-      st->part_direct_col.reserve(groups_[0].partition_by.size());
-      for (size_t i = 0; i < groups_[0].partition_by.size(); ++i) {
-        st->part_collations.push_back(
-            CollationOfExpression(groups_[0].partition_by[i]));
-        st->part_direct_col.push_back(
-            groups_[0].partition_slots[i] < st->input_width ? 1U : 0U);
-      }
-      st->part_key_scratch.resize(groups_[0].partition_by.size());
-      st->unpartitioned = groups_[0].partition_by.empty();
-      st->single_int_part = !st->unpartitioned &&
-                            groups_[0].partition_by.size() == 1 &&
-                            st->part_direct_col[0] != 0 &&
-                            st->part_collations[0] == Collation::kNone;
-      topk_state_ = std::move(st);
     }
   }
   ooc_mode_ = false;
@@ -7598,30 +7976,92 @@ Status OocWindowSink::TransitionTopKToOoc(PipelineContext* ctx) {
   return Status::kSuccess;
 }
 
-Status OocWindowSink::ConsumeRowNumberTopK(PipelineContext* ctx,
-                                           const DataChunk& input,
-                                           bool always_spill) {
+Status OocWindowSink::TransitionTopKWorkerToOoc(
+    PipelineContext* ctx, const Schema& input_schema, size_t num_outputs,
+    const SpecGroup& group, RowNumberTopKWorker* w,
+    const std::shared_ptr<std::atomic<bool>>& runtime_spilled) {
+  if (w->ooc_mode) {
+    return Status::kSuccess;
+  }
+  const size_t base_cols = input_schema.ColumnCount() + num_outputs;
+  ExternalSorter::Options opts;
+  opts.spill_store = &ctx->spill_store;
+  opts.memory_budget_bytes = w->budget_bytes;
+  opts.grant = &ctx->grant;
+  ASSIGN_OR_RETURN(std::vector<OocSortKey>, stage0_keys,
+                   MakeSorterKeysForGroup(base_cols, group));
+  opts.keys = std::move(stage0_keys);
+  opts.force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+  opts.register_consumer_guard = false;
+  auto local_sorter = std::make_unique<ExternalSorter>(std::move(opts));
+  if (w->topk_state != nullptr) {
+    auto drain_heap = [&](RowNumberTopKState::PartHeap& ph) -> Status {
+      for (auto& e : ph.rows) {
+        RETURN_IF_FAIL(ctx->CheckCancelled());
+        RETURN_IF_FAIL(local_sorter->AddRow(std::move(e.full_row)));
+      }
+      std::vector<RowNumberTopKState::Entry>().swap(ph.rows);
+      return Status::kSuccess;
+    };
+    if (w->topk_state->unpartitioned) {
+      RETURN_IF_FAIL(drain_heap(w->topk_state->global_heap));
+    } else {
+      for (auto& ph : w->topk_state->part_heaps) {
+        RETURN_IF_FAIL(drain_heap(ph));
+      }
+    }
+    w->topk_state.reset();
+  }
+  if (local_sorter->Spilled()) {
+    w->spilled = true;
+    runtime_spilled->store(true, std::memory_order_relaxed);
+  }
+  w->stage0_sorter = std::move(local_sorter);
+  w->buffered_bytes = 0;
+  if (w->grant_cache.has_value()) {
+    w->grant_cache->ReleaseAll();
+  }
+  w->ooc_mode = true;
+  return Status::kSuccess;
+}
+
+Status OocWindowSink::ConsumeRowNumberTopKState(
+    PipelineContext* ctx, const Schema& input_schema, size_t num_outputs,
+    const SpecGroup& grp, const DataChunk& input, bool always_spill,
+    RowNumberTopKState* st, uint64_t* next_seq, uint64_t seq_step,
+    size_t* buffered_bytes, size_t in_mem_budget,
+    std::optional<QueryMemoryGrant::LocalBatchCache>* grant_cache,
+    const std::function<Status()>& transition_to_ooc,
+    const std::function<ExternalSorter*()>& get_sorter,
+    const std::shared_ptr<std::atomic<bool>>& runtime_spilled,
+    bool* worker_spilled) {
+  auto append_keyed = [&](Row&& base_row, uint64_t seq,
+                          ExternalSorter* sorter) -> Status {
+    const size_t base_cols = input_schema.ColumnCount() + num_outputs;
+    return EncodeRowForGroup(ctx->txn, input_schema, std::move(base_row),
+                             base_cols, seq, grp, sorter);
+  };
   if (always_spill) {
-    RETURN_IF_FAIL(TransitionTopKToOoc(ctx));
+    RETURN_IF_FAIL(transition_to_ooc());
+    ExternalSorter* sorter = get_sorter();
     for (size_t r = 0; r < input.Size(); ++r) {
       if ((r & 4095U) == 0) {
         RETURN_IF_FAIL(ctx->CheckCancelled());
       }
-      RETURN_IF_FAIL(AppendKeyedRow(ctx, input.RowAt(r), next_seq_++,
-                                    groups_[0], stage0_sorter_.get()));
+      const uint64_t seq = *next_seq;
+      *next_seq += seq_step;
+      RETURN_IF_FAIL(append_keyed(input.RowAt(r), seq, sorter));
     }
-    if (stage0_sorter_->Spilled()) {
-      runtime_spilled_->store(true, std::memory_order_relaxed);
+    if (sorter->Spilled()) {
+      if (worker_spilled != nullptr) {
+        *worker_spilled = true;
+      }
+      runtime_spilled->store(true, std::memory_order_relaxed);
     }
     return Status::kSuccess;
   }
 
-  RowNumberTopKState* st = topk_state_.get();
-  const SpecGroup& grp = *st->group;
   const size_t n = input.Size();
-
-  // Check whether single INT64/DATE fast partition lookup stays valid on this
-  // chunk.
   const ColumnVector* fast_part_col = nullptr;
   bool fast_part_all_null = false;
   bool fast_part_has_nulls = false;
@@ -7674,13 +8114,53 @@ Status OocWindowSink::ConsumeRowNumberTopK(PipelineContext* ctx,
     }
   }
 
-  auto compare_col_cell_to_value = [](const ColumnVector& col, size_t phys_r,
-                                      const SortKeyOrder& ord,
-                                      const Value& rhs) -> int {
+  auto compare_col_cell_to_entry =
+      [&](const ColumnVector& col, size_t phys_r, size_t t_idx,
+          const RowNumberTopKState::Entry& rhs_entry) -> int {
+    const SortKeyOrder& ord = st->order_specs[t_idx];
     const bool lhs_null =
         (col.Type() == ValueType::kNull) || col.IsNull(phys_r);
-    if (lhs_null || rhs.IsNull()) {
-      if (lhs_null && rhs.IsNull()) {
+    if (t_idx == 0 &&
+        rhs_entry.fast_kind != RowNumberTopKState::FastKey0Kind::kNone) {
+      const bool rhs_null =
+          rhs_entry.fast_kind == RowNumberTopKState::FastKey0Kind::kNull;
+      if (lhs_null || rhs_null) {
+        if (lhs_null && rhs_null) {
+          return 0;
+        }
+        if (lhs_null) {
+          return ord.NullsFirst() ? -1 : 1;
+        }
+        return ord.NullsFirst() ? 1 : -1;
+      }
+      if ((col.Type() == ValueType::kInt64 && !col.IsUnsigned() &&
+           rhs_entry.fast_kind == RowNumberTopKState::FastKey0Kind::kInt64) ||
+          (col.Type() == ValueType::kDate &&
+           rhs_entry.fast_kind == RowNumberTopKState::FastKey0Kind::kDate)) {
+        const int64_t lv = col.IntegerData()[phys_r];
+        const int64_t rv = rhs_entry.fast_i64;
+        const int raw = (lv < rv) ? -1 : (lv > rv ? 1 : 0);
+        return ord.Ascending() ? raw : -raw;
+      }
+      if (col.Type() == ValueType::kDouble &&
+          rhs_entry.fast_kind == RowNumberTopKState::FastKey0Kind::kDouble) {
+        const double lv = col.DoubleData()[phys_r];
+        const double rv = rhs_entry.fast_f64;
+        const bool lnan = std::isnan(lv);
+        const bool rnan = std::isnan(rv);
+        int raw = 0;
+        if (lnan || rnan) {
+          raw = (lnan && rnan) ? 0 : (lnan ? -1 : 1);
+        } else {
+          raw = (lv < rv) ? -1 : (lv > rv ? 1 : 0);
+        }
+        return ord.Ascending() ? raw : -raw;
+      }
+    }
+    const Value& rhs = KeyAt(rhs_entry.full_row, grp.order_slots[t_idx]);
+    const bool rhs_null = rhs.IsNull();
+    if (lhs_null || rhs_null) {
+      if (lhs_null && rhs_null) {
         return 0;
       }
       if (lhs_null) {
@@ -7696,6 +8176,19 @@ Status OocWindowSink::ConsumeRowNumberTopK(PipelineContext* ctx,
       const int raw = (lv < rv) ? -1 : (lv > rv ? 1 : 0);
       return ord.Ascending() ? raw : -raw;
     }
+    if (col.Type() == ValueType::kDouble && rhs.type == ValueType::kDouble) {
+      const double lv = col.DoubleData()[phys_r];
+      const double rv = rhs.value.double_value;
+      const bool lnan = std::isnan(lv);
+      const bool rnan = std::isnan(rv);
+      int raw = 0;
+      if (lnan || rnan) {
+        raw = (lnan && rnan) ? 0 : (lnan ? -1 : 1);
+      } else {
+        raw = (lv < rv) ? -1 : (lv > rv ? 1 : 0);
+      }
+      return ord.Ascending() ? raw : -raw;
+    }
     return ord.Compare(col.ValueAt(phys_r), rhs);
   };
 
@@ -7703,13 +8196,16 @@ Status OocWindowSink::ConsumeRowNumberTopK(PipelineContext* ctx,
                          const RowNumberTopKState::Entry& b) {
     return st->EntryPrecedes(a, b);
   };
+  const bool allow_dense_part =
+      (in_mem_budget == 0 || in_mem_budget >= (size_t{64} << 10));
 
   for (size_t r = 0; r < n; ++r) {
     if ((r & 4095U) == 0) {
       RETURN_IF_FAIL(ctx->CheckCancelled());
     }
     const size_t phys_r = input.MapRowIndex(r);
-    const uint64_t seq = next_seq_++;
+    const uint64_t seq = *next_seq;
+    *next_seq += seq_step;
 
     RowNumberTopKState::PartHeap* ph = nullptr;
     if (st->unpartitioned) {
@@ -7728,16 +8224,8 @@ Status OocWindowSink::ConsumeRowNumberTopK(PipelineContext* ctx,
         }
         ph = &st->part_heaps[*st->null_part_idx];
       } else {
-        const int64_t kv = fast_part_col->IntegerData()[phys_r];
-        auto [it, inserted] =
-            st->int_part_map.emplace(kv, st->part_heaps.size());
-        if (inserted) {
-          st->part_heaps.emplace_back();
-          if (st->limit > 0) {
-            st->part_heaps.back().rows.reserve(std::min<size_t>(st->limit, 16));
-          }
-        }
-        ph = &st->part_heaps[it->second];
+        ph = st->LookupOrCreateIntPart(fast_part_col->IntegerData()[phys_r],
+                                       allow_dense_part);
       }
     } else {
       std::optional<Row> eval_row_cache;
@@ -7752,7 +8240,7 @@ Status OocWindowSink::ConsumeRowNumberTopK(PipelineContext* ctx,
           }
           ASSIGN_OR_RETURN(Value, ev,
                            EvalWindowExpr(grp.partition_by[i], *eval_row_cache,
-                                          input_schema_, ctx->txn));
+                                          input_schema, ctx->txn));
           pv = std::move(ev);
         }
         st->part_key_scratch[i] = relational_detail::CanonicalDistinctValue(
@@ -7776,9 +8264,8 @@ Status OocWindowSink::ConsumeRowNumberTopK(PipelineContext* ctx,
       const RowNumberTopKState::Entry& worst = ph->rows.front();
       bool beats = false;
       for (size_t t = 0; t < grp.order_slots.size(); ++t) {
-        const int c = compare_col_cell_to_value(
-            input.ColumnAt(grp.order_slots[t]), phys_r, st->order_specs[t],
-            KeyAt(worst.full_row, grp.order_slots[t]));
+        const int c = compare_col_cell_to_entry(
+            input.ColumnAt(grp.order_slots[t]), phys_r, t, worst);
         if (c != 0) {
           beats = (c < 0);
           break;
@@ -7794,7 +8281,7 @@ Status OocWindowSink::ConsumeRowNumberTopK(PipelineContext* ctx,
     full_row.values_.emplace_back(static_cast<int64_t>(seq));
     for (const Expression& key : grp.computed_keys) {
       ASSIGN_OR_RETURN(Value, value,
-                       EvalWindowExpr(key, full_row, input_schema_, ctx->txn));
+                       EvalWindowExpr(key, full_row, input_schema, ctx->txn));
       full_row.values_.push_back(
           ApplyKeyCollation(value, CollationOfExpression(key)));
     }
@@ -7809,26 +8296,37 @@ Status OocWindowSink::ConsumeRowNumberTopK(PipelineContext* ctx,
     const size_t rb = EstimateRowMemoryBytes(full_row);
     RowNumberTopKState::Entry cand{
         .full_row = std::move(full_row), .seq = seq, .row_bytes = rb};
+    st->StampFastKey0(&cand);
+
+    auto spill_remaining = [&]() -> Status {
+      RETURN_IF_FAIL(transition_to_ooc());
+      ExternalSorter* sorter = get_sorter();
+      RETURN_IF_FAIL(sorter->AddRow(std::move(cand.full_row)));
+      for (size_t rr = r + 1; rr < n; ++rr) {
+        if (((rr - r) & 4095U) == 0) {
+          RETURN_IF_FAIL(ctx->CheckCancelled());
+        }
+        const uint64_t rseq = *next_seq;
+        *next_seq += seq_step;
+        RETURN_IF_FAIL(append_keyed(input.RowAt(rr), rseq, sorter));
+      }
+      if (sorter->Spilled()) {
+        if (worker_spilled != nullptr) {
+          *worker_spilled = true;
+        }
+        runtime_spilled->store(true, std::memory_order_relaxed);
+      }
+      return Status::kSuccess;
+    };
+
     if (ph->rows.size() < st->limit) {
       const bool over =
-          WillAddExceed(buffered_bytes_, rb, in_mem_budget_) ||
-          (grant_cache_.has_value() && !grant_cache_->Reserve(rb));
+          WillAddExceed(*buffered_bytes, rb, in_mem_budget) ||
+          (grant_cache->has_value() && !(*grant_cache)->Reserve(rb));
       if (over) {
-        RETURN_IF_FAIL(TransitionTopKToOoc(ctx));
-        RETURN_IF_FAIL(stage0_sorter_->AddRow(std::move(cand.full_row)));
-        for (size_t rr = r + 1; rr < n; ++rr) {
-          if (((rr - r) & 4095U) == 0) {
-            RETURN_IF_FAIL(ctx->CheckCancelled());
-          }
-          RETURN_IF_FAIL(AppendKeyedRow(ctx, input.RowAt(rr), next_seq_++,
-                                        groups_[0], stage0_sorter_.get()));
-        }
-        if (stage0_sorter_->Spilled()) {
-          runtime_spilled_->store(true, std::memory_order_relaxed);
-        }
-        return Status::kSuccess;
+        return spill_remaining();
       }
-      buffered_bytes_ += rb;
+      *buffered_bytes += rb;
       ph->rows.push_back(std::move(cand));
       std::push_heap(ph->rows.begin(), ph->rows.end(), entry_less);
       ++st->peak_kept_rows;
@@ -7843,29 +8341,17 @@ Status OocWindowSink::ConsumeRowNumberTopK(PipelineContext* ctx,
     if (rb > old_rb) {
       const size_t delta = rb - old_rb;
       const bool over =
-          WillAddExceed(buffered_bytes_, delta, in_mem_budget_) ||
-          (grant_cache_.has_value() && !grant_cache_->Reserve(delta));
+          WillAddExceed(*buffered_bytes, delta, in_mem_budget) ||
+          (grant_cache->has_value() && !(*grant_cache)->Reserve(delta));
       if (over) {
-        RETURN_IF_FAIL(TransitionTopKToOoc(ctx));
-        RETURN_IF_FAIL(stage0_sorter_->AddRow(std::move(cand.full_row)));
-        for (size_t rr = r + 1; rr < n; ++rr) {
-          if (((rr - r) & 4095U) == 0) {
-            RETURN_IF_FAIL(ctx->CheckCancelled());
-          }
-          RETURN_IF_FAIL(AppendKeyedRow(ctx, input.RowAt(rr), next_seq_++,
-                                        groups_[0], stage0_sorter_.get()));
-        }
-        if (stage0_sorter_->Spilled()) {
-          runtime_spilled_->store(true, std::memory_order_relaxed);
-        }
-        return Status::kSuccess;
+        return spill_remaining();
       }
-      buffered_bytes_ += delta;
+      *buffered_bytes += delta;
     } else if (old_rb > rb) {
       const size_t delta = old_rb - rb;
-      buffered_bytes_ = buffered_bytes_ > delta ? buffered_bytes_ - delta : 0;
-      if (grant_cache_.has_value()) {
-        grant_cache_->Release(delta);
+      *buffered_bytes = *buffered_bytes > delta ? *buffered_bytes - delta : 0;
+      if (grant_cache->has_value()) {
+        (*grant_cache)->Release(delta);
       }
     }
     std::pop_heap(ph->rows.begin(), ph->rows.end(), entry_less);
@@ -7873,6 +8359,17 @@ Status OocWindowSink::ConsumeRowNumberTopK(PipelineContext* ctx,
     std::push_heap(ph->rows.begin(), ph->rows.end(), entry_less);
   }
   return Status::kSuccess;
+}
+
+Status OocWindowSink::ConsumeRowNumberTopK(PipelineContext* ctx,
+                                           const DataChunk& input,
+                                           bool always_spill) {
+  return ConsumeRowNumberTopKState(
+      ctx, input_schema_, outputs_.size(), groups_[0], input, always_spill,
+      topk_state_.get(), &next_seq_, /*seq_step=*/1, &buffered_bytes_,
+      in_mem_budget_, &grant_cache_,
+      [this, ctx]() { return TransitionTopKToOoc(ctx); },
+      [this]() { return stage0_sorter_.get(); }, runtime_spilled_, nullptr);
 }
 
 StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRowNumberTopK(
@@ -7885,9 +8382,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRowNumberTopK(
     if (grant_cache_.has_value()) {
       grant_cache_->ReleaseAll();
     }
-    return std::make_shared<WindowBufferedSource>(
-        output_schema_, std::vector<Row>{}, std::move(consumer_guard_),
-        std::move(grant_cache_), outputs_.size(), "Window");
+    return std::make_shared<ChunkVectorSource>(
+        std::vector<DataChunk>{}, "WindowOutput", std::move(consumer_guard_),
+        std::move(grant_cache_));
   }
 
   auto entry_less = [st](const RowNumberTopKState::Entry& a,
@@ -7910,9 +8407,37 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRowNumberTopK(
   RecordPeakRows(*runtime_peak_resident_rows_,
                  std::max(st->peak_kept_rows, total_rows));
   runtime_partitions_->store(active_parts, std::memory_order_relaxed);
+  if (total_rows == 0) {
+    topk_state_.reset();
+    row_number_topk_active_ = false;
+    buffered_bytes_ = 0;
+    if (grant_cache_.has_value()) {
+      grant_cache_->ReleaseAll();
+    }
+    return std::make_shared<ChunkVectorSource>(
+        std::vector<DataChunk>{}, "WindowOutput", std::move(consumer_guard_),
+        std::move(grant_cache_));
+  }
+
+  const bool emit_chunks = (output_schema_.ColumnCount() == st->base_cols);
+  std::vector<DataChunk> out_chunks;
+  std::vector<Row> chunk_row_buf;
+  if (emit_chunks && !preserve_input_order_) {
+    out_chunks.reserve((total_rows + kDefaultVectorSize - 1) /
+                       kDefaultVectorSize);
+    chunk_row_buf.reserve(std::min(total_rows, kDefaultVectorSize));
+  }
+  auto flush_chunk_buf = [&]() {
+    if (chunk_row_buf.empty()) {
+      return;
+    }
+    DataChunk dc;
+    PackRowSliceToDataChunk(output_schema_, chunk_row_buf, &dc);
+    out_chunks.push_back(std::move(dc));
+    chunk_row_buf.clear();
+  };
 
   std::vector<Row> out_rows;
-  out_rows.reserve(total_rows);
   struct SequencedRow {
     uint64_t seq;
     Row row;
@@ -7920,6 +8445,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRowNumberTopK(
   std::vector<SequencedRow> seq_rows;
   if (preserve_input_order_) {
     seq_rows.reserve(total_rows);
+  } else if (!emit_chunks) {
+    out_rows.reserve(total_rows);
   }
 
   auto emit_part = [&](RowNumberTopKState::PartHeap& ph) -> Status {
@@ -7937,6 +8464,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRowNumberTopK(
       if (preserve_input_order_) {
         seq_rows.push_back(
             SequencedRow{.seq = ph.rows[i].seq, .row = std::move(trimmed)});
+      } else if (emit_chunks) {
+        chunk_row_buf.push_back(std::move(trimmed));
+        if (chunk_row_buf.size() == kDefaultVectorSize) {
+          flush_chunk_buf();
+        }
       } else {
         out_rows.push_back(std::move(trimmed));
       }
@@ -7957,13 +8489,32 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRowNumberTopK(
               [](const SequencedRow& a, const SequencedRow& b) {
                 return a.seq < b.seq;
               });
-    for (auto& sr : seq_rows) {
-      out_rows.push_back(std::move(sr.row));
+    if (emit_chunks) {
+      out_chunks.reserve((seq_rows.size() + kDefaultVectorSize - 1) /
+                         kDefaultVectorSize);
+      chunk_row_buf.reserve(std::min(seq_rows.size(), kDefaultVectorSize));
+      for (auto& sr : seq_rows) {
+        chunk_row_buf.push_back(std::move(sr.row));
+        if (chunk_row_buf.size() == kDefaultVectorSize) {
+          flush_chunk_buf();
+        }
+      }
+    } else {
+      out_rows.reserve(seq_rows.size());
+      for (auto& sr : seq_rows) {
+        out_rows.push_back(std::move(sr.row));
+      }
     }
   }
   topk_state_.reset();
   row_number_topk_active_ = false;
   buffered_bytes_ = 0;
+  if (emit_chunks) {
+    flush_chunk_buf();
+    return std::make_shared<ChunkVectorSource>(
+        std::move(out_chunks), "WindowOutput", std::move(consumer_guard_),
+        std::move(grant_cache_));
+  }
   return std::make_shared<WindowBufferedSource>(
       output_schema_, std::move(out_rows), std::move(consumer_guard_),
       std::move(grant_cache_), outputs_.size(), "Window");
@@ -8008,7 +8559,34 @@ Status OocWindowSink::TransitionToOoc(PipelineContext* ctx) {
   return Status::kSuccess;
 }
 
+Status OocWindowSink::OnSpillRequested(PipelineContext* ctx, size_t worker_id) {
+  if (parallel_topk_mode_ && worker_id < topk_workers_.size()) {
+    RowNumberTopKWorker* w = topk_workers_[worker_id].get();
+    if (w != nullptr) {
+      if (!w->ooc_mode && w->topk_state != nullptr) {
+        RETURN_IF_FAIL(TransitionTopKWorkerToOoc(ctx, input_schema_,
+                                                 outputs_.size(), groups_[0], w,
+                                                 runtime_spilled_));
+      }
+      if (w->stage0_sorter != nullptr) {
+        RETURN_IF_FAIL(w->stage0_sorter->ForceSpillCurrentRun());
+      }
+      if (w->grant_cache.has_value()) {
+        w->grant_cache->FlushUnusedCache();
+      }
+    }
+    return Status::kSuccess;
+  }
+  return OnSpillRequested(ctx);
+}
+
 Status OocWindowSink::OnSpillRequested(PipelineContext* ctx) {
+  if (parallel_topk_mode_) {
+    for (size_t wi = 0; wi < topk_workers_.size(); ++wi) {
+      RETURN_IF_FAIL(OnSpillRequested(ctx, wi));
+    }
+    return Status::kSuccess;
+  }
   if (partition_stream_mode_) {
     if (cur_part_sorter_ != nullptr) {
       RETURN_IF_FAIL(cur_part_sorter_->ForceSpillCurrentRun());
@@ -8036,15 +8614,351 @@ Status OocWindowSink::OnSpillRequested(PipelineContext* ctx) {
   return Status::kSuccess;
 }
 
-Status OocWindowSink::Consume(PipelineContext* ctx, size_t /*worker_id*/,
+Status OocWindowSink::Combine(PipelineContext* ctx) {
+  if (combined_) {
+    return Status::kSuccess;
+  }
+  combined_ = true;
+  if (!parallel_topk_mode_ || topk_workers_.empty()) {
+    return Status::kSuccess;
+  }
+  const bool always_spill =
+      ProcessMemoryBudget::Global().AlwaysSpillEnabled() ||
+      (ctx != nullptr && ctx->grant.SpillRequested());
+  bool any_ooc = always_spill;
+  size_t max_worker_rows = 0;
+  size_t largest_wi = 0;
+  for (size_t wi = 0; wi < topk_workers_.size(); ++wi) {
+    const auto& w = topk_workers_[wi];
+    if (w == nullptr) {
+      continue;
+    }
+    input_rows_ += w->input_rows;
+    if (w->spilled || w->ooc_mode || w->stage0_sorter != nullptr) {
+      any_ooc = true;
+      if (w->spilled) {
+        runtime_spilled_->store(true, std::memory_order_relaxed);
+      }
+    } else if (w->topk_state != nullptr) {
+      size_t rows = w->topk_state->unpartitioned
+                        ? w->topk_state->global_heap.rows.size()
+                        : 0;
+      if (!w->topk_state->unpartitioned) {
+        for (const auto& ph : w->topk_state->part_heaps) {
+          rows += ph.rows.size();
+        }
+      }
+      if (rows >= max_worker_rows) {
+        max_worker_rows = rows;
+        largest_wi = wi;
+      }
+    }
+  }
+
+  auto drain_worker_into_sorter = [&](RowNumberTopKWorker* w,
+                                      ExternalSorter* dst) -> Status {
+    if (w == nullptr) {
+      return Status::kSuccess;
+    }
+    if (w->stage0_sorter != nullptr) {
+      RETURN_IF_FAIL(w->stage0_sorter->Finish());
+      if (w->stage0_sorter->Spilled()) {
+        runtime_spilled_->store(true, std::memory_order_relaxed);
+      }
+      Row r;
+      size_t iter = 0;
+      while (true) {
+        if ((iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(ctx->CheckCancelled());
+        }
+        ASSIGN_OR_RETURN(bool, got, w->stage0_sorter->NextRow(&r));
+        if (!got) {
+          break;
+        }
+        RETURN_IF_FAIL(dst->AddRow(std::move(r)));
+      }
+      w->stage0_sorter.reset();
+    }
+    if (w->topk_state != nullptr) {
+      auto drain_ph = [&](RowNumberTopKState::PartHeap& ph) -> Status {
+        for (auto& e : ph.rows) {
+          RETURN_IF_FAIL(ctx->CheckCancelled());
+          RETURN_IF_FAIL(dst->AddRow(std::move(e.full_row)));
+        }
+        std::vector<RowNumberTopKState::Entry>().swap(ph.rows);
+        return Status::kSuccess;
+      };
+      if (w->topk_state->unpartitioned) {
+        RETURN_IF_FAIL(drain_ph(w->topk_state->global_heap));
+      } else {
+        for (auto& ph : w->topk_state->part_heaps) {
+          RETURN_IF_FAIL(drain_ph(ph));
+        }
+      }
+      w->topk_state.reset();
+    }
+    if (w->grant_cache.has_value()) {
+      w->grant_cache->ReleaseAll();
+    }
+    return Status::kSuccess;
+  };
+
+  if (any_ooc) {
+    const size_t base_cols = input_schema_.ColumnCount() + outputs_.size();
+    ExternalSorter::Options opts;
+    opts.spill_store = &ctx->spill_store;
+    opts.memory_budget_bytes = budget_bytes_;
+    opts.grant = &ctx->grant;
+    ASSIGN_OR_RETURN(std::vector<OocSortKey>, stage0_keys,
+                     MakeSorterKeysForGroup(base_cols, groups_[0]));
+    opts.keys = std::move(stage0_keys);
+    opts.force_spill = always_spill;
+    opts.register_consumer_guard = false;
+    auto merged_sorter = std::make_unique<ExternalSorter>(std::move(opts));
+    for (auto& w : topk_workers_) {
+      RETURN_IF_FAIL(drain_worker_into_sorter(w.get(), merged_sorter.get()));
+      w.reset();
+    }
+    topk_workers_.clear();
+    if (merged_sorter->Spilled()) {
+      runtime_spilled_->store(true, std::memory_order_relaxed);
+    }
+    stage0_sorter_ = std::move(merged_sorter);
+    row_number_topk_active_ = false;
+    topk_state_.reset();
+    buffered_bytes_ = 0;
+    ooc_mode_ = true;
+    parallel_topk_mode_ = false;
+    return Status::kSuccess;
+  }
+
+  // Adopt largest active worker state as base, then merge remaining workers.
+  auto& base = topk_workers_[largest_wi];
+  topk_state_ = std::move(base->topk_state);
+  buffered_bytes_ = base->buffered_bytes;
+  if (grant_cache_.has_value()) {
+    grant_cache_->ReleaseAll();
+  }
+  grant_cache_ = std::move(base->grant_cache);
+  base.reset();
+
+  if (topk_state_ != nullptr) {
+    RowNumberTopKState* st = topk_state_.get();
+    const SpecGroup& grp = *st->group;
+    const bool allow_dense_part =
+        (in_mem_budget_ == 0 || in_mem_budget_ >= (size_t{64} << 10));
+    auto entry_less = [st](const RowNumberTopKState::Entry& a,
+                           const RowNumberTopKState::Entry& b) {
+      return st->EntryPrecedes(a, b);
+    };
+
+    for (size_t wi = 0; wi < topk_workers_.size(); ++wi) {
+      auto& w = topk_workers_[wi];
+      if (w == nullptr || w->topk_state == nullptr) {
+        continue;
+      }
+      if (w->grant_cache.has_value()) {
+        w->grant_cache->ReleaseAll();
+      }
+      if (st->limit == 0) {
+        w->topk_state.reset();
+        w.reset();
+        continue;
+      }
+      auto merge_part_heap = [&](RowNumberTopKState::PartHeap& src_ph,
+                                 size_t remaining_start_wi) -> Status {
+        for (size_t ei = 0; ei < src_ph.rows.size(); ++ei) {
+          if ((ei & 1023U) == 0) {
+            RETURN_IF_FAIL(ctx->CheckCancelled());
+          }
+          RowNumberTopKState::Entry& cand = src_ph.rows[ei];
+          for (size_t t = 0; t < st->order_specs.size(); ++t) {
+            RETURN_IF_FAIL(st->order_specs[t].Observe(
+                KeyAt(cand.full_row, grp.order_slots[t])));
+          }
+          RowNumberTopKState::PartHeap* dst_ph = nullptr;
+          if (st->unpartitioned) {
+            dst_ph = &st->global_heap;
+          } else if (st->single_int_part) {
+            const Value& pv = KeyAt(cand.full_row, grp.partition_slots[0]);
+            if (pv.IsNull()) {
+              if (!st->null_part_idx.has_value()) {
+                st->null_part_idx = st->part_heaps.size();
+                st->part_heaps.emplace_back();
+                st->part_heaps.back().rows.reserve(
+                    std::min<size_t>(st->limit, 16));
+              }
+              dst_ph = &st->part_heaps[*st->null_part_idx];
+            } else if (((pv.type == ValueType::kInt64 && !pv.IsUnsigned()) ||
+                        pv.type == ValueType::kDate) &&
+                       (st->int_part_type == ValueType::kNull ||
+                        st->int_part_type == pv.type)) {
+              if (st->int_part_type == ValueType::kNull) {
+                st->int_part_type = pv.type;
+                st->int_part_unsigned = false;
+              }
+              dst_ph = st->LookupOrCreateIntPart(pv.value.int_value,
+                                                 allow_dense_part);
+            } else {
+              st->DemoteSingleIntToGeneric();
+            }
+          }
+          if (dst_ph == nullptr) {
+            for (size_t i = 0; i < grp.partition_by.size(); ++i) {
+              st->part_key_scratch[i] =
+                  relational_detail::CanonicalDistinctValue(ApplyKeyCollation(
+                      KeyAt(cand.full_row, grp.partition_slots[i]),
+                      st->part_collations[i]));
+            }
+            auto found = st->generic_part_map.find(st->part_key_scratch);
+            if (found == st->generic_part_map.end()) {
+              const size_t idx = st->part_heaps.size();
+              st->generic_part_map.emplace(Row(st->part_key_scratch), idx);
+              st->part_heaps.emplace_back();
+              st->part_heaps.back().rows.reserve(
+                  std::min<size_t>(st->limit, 16));
+              dst_ph = &st->part_heaps[idx];
+            } else {
+              dst_ph = &st->part_heaps[found->second];
+            }
+          }
+
+          auto abort_to_ooc = [&]() -> Status {
+            RETURN_IF_FAIL(TransitionTopKToOoc(ctx));
+            RETURN_IF_FAIL(stage0_sorter_->AddRow(std::move(cand.full_row)));
+            for (size_t r_ei = ei + 1; r_ei < src_ph.rows.size(); ++r_ei) {
+              RETURN_IF_FAIL(ctx->CheckCancelled());
+              RETURN_IF_FAIL(stage0_sorter_->AddRow(
+                  std::move(src_ph.rows[r_ei].full_row)));
+            }
+            std::vector<RowNumberTopKState::Entry>().swap(src_ph.rows);
+            for (size_t rem_wi = remaining_start_wi;
+                 rem_wi < topk_workers_.size(); ++rem_wi) {
+              RETURN_IF_FAIL(drain_worker_into_sorter(
+                  topk_workers_[rem_wi].get(), stage0_sorter_.get()));
+              topk_workers_[rem_wi].reset();
+            }
+            topk_workers_.clear();
+            if (stage0_sorter_->Spilled()) {
+              runtime_spilled_->store(true, std::memory_order_relaxed);
+            }
+            parallel_topk_mode_ = false;
+            return Status::kSuccess;
+          };
+
+          const size_t rb = cand.row_bytes;
+          if (dst_ph->rows.size() < st->limit) {
+            const bool over =
+                WillAddExceed(buffered_bytes_, rb, in_mem_budget_) ||
+                (grant_cache_.has_value() && !grant_cache_->Reserve(rb));
+            if (over) {
+              return abort_to_ooc();
+            }
+            buffered_bytes_ += rb;
+            dst_ph->rows.push_back(std::move(cand));
+            std::push_heap(dst_ph->rows.begin(), dst_ph->rows.end(),
+                           entry_less);
+            ++st->peak_kept_rows;
+            continue;
+          }
+          const RowNumberTopKState::Entry& worst = dst_ph->rows.front();
+          if (!st->EntryPrecedes(cand, worst)) {
+            continue;
+          }
+          const size_t old_rb = worst.row_bytes;
+          if (rb > old_rb) {
+            const size_t delta = rb - old_rb;
+            const bool over =
+                WillAddExceed(buffered_bytes_, delta, in_mem_budget_) ||
+                (grant_cache_.has_value() && !grant_cache_->Reserve(delta));
+            if (over) {
+              return abort_to_ooc();
+            }
+            buffered_bytes_ += delta;
+          } else if (old_rb > rb) {
+            const size_t delta = old_rb - rb;
+            buffered_bytes_ =
+                buffered_bytes_ > delta ? buffered_bytes_ - delta : 0;
+            if (grant_cache_.has_value()) {
+              grant_cache_->Release(delta);
+            }
+          }
+          std::pop_heap(dst_ph->rows.begin(), dst_ph->rows.end(), entry_less);
+          dst_ph->rows.back() = std::move(cand);
+          std::push_heap(dst_ph->rows.begin(), dst_ph->rows.end(), entry_less);
+        }
+        std::vector<RowNumberTopKState::Entry>().swap(src_ph.rows);
+        return Status::kSuccess;
+      };
+
+      if (w->topk_state->unpartitioned) {
+        RETURN_IF_FAIL(merge_part_heap(w->topk_state->global_heap, wi));
+        if (ooc_mode_) {
+          return Status::kSuccess;
+        }
+      } else {
+        for (auto& src_ph : w->topk_state->part_heaps) {
+          RETURN_IF_FAIL(merge_part_heap(src_ph, wi));
+          if (ooc_mode_) {
+            return Status::kSuccess;
+          }
+        }
+      }
+      w->topk_state.reset();
+      w.reset();
+    }
+  }
+  topk_workers_.clear();
+  parallel_topk_mode_ = false;
+  return Status::kSuccess;
+}
+
+Status OocWindowSink::Consume(PipelineContext* ctx, size_t worker_id,
                               const DataChunk& input) {
   if (input.Empty()) {
     return Status::kSuccess;
   }
-  input_rows_ += input.Size();
   const bool always_spill =
       ProcessMemoryBudget::Global().AlwaysSpillEnabled() ||
       (ctx != nullptr && ctx->grant.SpillRequested());
+
+  if (parallel_topk_mode_) {
+    if (worker_id >= topk_workers_.size()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "window topk worker_id out of range");
+    }
+    RowNumberTopKWorker* w = topk_workers_[worker_id].get();
+    w->input_rows += input.Size();
+    if (!w->ooc_mode && w->topk_state != nullptr) {
+      return ConsumeRowNumberTopKState(
+          ctx, input_schema_, outputs_.size(), groups_[0], input, always_spill,
+          w->topk_state.get(), &w->next_seq, w->seq_step, &w->buffered_bytes,
+          w->in_mem_budget, &w->grant_cache,
+          [this, ctx, w]() {
+            return TransitionTopKWorkerToOoc(ctx, input_schema_,
+                                             outputs_.size(), groups_[0], w,
+                                             runtime_spilled_);
+          },
+          [w]() { return w->stage0_sorter.get(); }, runtime_spilled_,
+          &w->spilled);
+    }
+    for (size_t r = 0; r < input.Size(); ++r) {
+      if ((r & 4095U) == 0) {
+        RETURN_IF_FAIL(ctx->CheckCancelled());
+      }
+      const uint64_t seq = w->next_seq;
+      w->next_seq += w->seq_step;
+      RETURN_IF_FAIL(AppendKeyedRow(ctx, input.RowAt(r), seq, groups_[0],
+                                    w->stage0_sorter.get()));
+    }
+    if (w->stage0_sorter->Spilled()) {
+      w->spilled = true;
+      runtime_spilled_->store(true, std::memory_order_relaxed);
+    }
+    return Status::kSuccess;
+  }
+
+  input_rows_ += input.Size();
 
   if (!ooc_mode_ && row_number_topk_active_ && topk_state_ != nullptr) {
     return ConsumeRowNumberTopK(ctx, input, always_spill);
@@ -8196,6 +9110,9 @@ Status OocWindowSink::Consume(PipelineContext* ctx, size_t /*worker_id*/,
 
 StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::Finalize(
     PipelineContext* ctx) {
+  if (parallel_topk_mode_ && !combined_) {
+    RETURN_IF_FAIL(Combine(ctx));
+  }
   if (partition_stream_mode_) {
     if (stream_flush_failure_ != Status::kSuccess) {
       return stream_flush_failure_;
@@ -8390,11 +9307,20 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::Finalize(
 }
 
 bool OocWindowSink::Spilled() const noexcept {
-  return runtime_spilled_->load(std::memory_order_relaxed) ||
-         (stage0_sorter_ != nullptr && stage0_sorter_->Spilled()) ||
-         (cur_part_sorter_ != nullptr && cur_part_sorter_->Spilled()) ||
-         (streamed_output_store_ != nullptr &&
-          streamed_output_store_->Spilled());
+  if (runtime_spilled_->load(std::memory_order_relaxed) ||
+      (stage0_sorter_ != nullptr && stage0_sorter_->Spilled()) ||
+      (cur_part_sorter_ != nullptr && cur_part_sorter_->Spilled()) ||
+      (streamed_output_store_ != nullptr &&
+       streamed_output_store_->Spilled())) {
+    return true;
+  }
+  for (const auto& w : topk_workers_) {
+    if (w != nullptr && (w->spilled || (w->stage0_sorter != nullptr &&
+                                        w->stage0_sorter->Spilled()))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 std::string OocWindowSink::Describe() const {

@@ -165,16 +165,12 @@ waiting on an outer one.
       stays off the mutex) are acquired without holding `PageRef`, block-table
       locks, `VersionShard::mutex`, or pipeline `source_mu`.
     - Executor caches, pools, and operator instance locks (`executor/`):
-      - `DensePayloadPool::mu` (`executor/detail/build_input.cpp`) and
-        `CompactEpochBufferPool::mu`
-        (`executor/detail/typed_stream_aggregate_internal.hpp`)
-        protect scratch buffer pools registered under `ReclaimStage::kColumnar`;
-        reclaim hooks and callers acquire them non-blockingly with
-        `std::try_to_lock` (and callers never hold them across `TryReserveWithReclaim`).
-      - `profiles_mu` (`executor/detail/columnar_tlcs_fast_path.cpp`) and
-        `CorrelatedBaseCache::mu_` (`executor/detail/subquery_runtime.hpp`) are
-        short leaf locks for HAVING bucket capture hints and correlated
-        subquery base-relation caching, never held across storage/page locks.
+      - `SharedBaseRelationCache::Shard::mu`
+        (`executor/detail/subquery_runtime.hpp`, 16 independent shards):
+        short single-shard locks protecting shared base-relation caching and
+        in-flight singleflight condition-variable waits (`WaitChannel::cv`),
+        never nested across shards and never held across storage/page locks or
+        `TryReserveWithReclaim`.
       - Per-operator instance locks — `ExecutorBase::status_mu_` (sticky status
         across workers), `FullScan::state_mutex_` (`executor/full_scan.hpp`),
         `ParallelScan::deferred_mutex_` / `mutex_` (`executor/parallel_scan.hpp`),
@@ -304,7 +300,6 @@ and `lock-order` jobs.
   `BlockShard::mu`, `TableIncarnation::columnar_cache_->mu`,
   `TlcsFile::cache_mu_`, `TlcsFile::dir_cache_mu_`, `TlcsFile::resident_mu_`,
   `TlcsFile::stream_cache_shards_[i].mu`, `TlcsFile::varchar_bounds_mu_`,
-  `DensePayloadPool::mu`, `CompactEpochBufferPool::mu`,
   `JitCacheRegistry::mu_` / `SingleflightJitCache::mu_` /
   `SharedOrcJitEngine::link_mu_`). Inside a block-table
   lock or a `PageRef` latch, use non-reclaiming `TryReserve` (or

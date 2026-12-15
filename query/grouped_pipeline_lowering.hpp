@@ -9,6 +9,7 @@
 #include "common/status_or.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
+#include "executor/pipeline_lowering.hpp"
 #include "expression/expression.hpp"
 #include "plan/plan.hpp"
 #include "query/statement.hpp"
@@ -33,6 +34,23 @@ TryLowerGroupedStatementToPipeline(
     std::function<std::string()> explain_text_producer = {},
     const std::function<Expression(const Expression&)>& resolve_alias = {},
     bool capture_explain = false);
+
+// Attempts to lower a `PlanKind::kGroupBy` (`GroupByPlan`) node onto an
+// existing `PipelineGraph` + `LoweredStream` via recursive `LowerNode` using
+// `custom_hook` (so nested `GroupByPlan` children also lower cleanly).
+// Validates the wrapped `SelectStatement` against `Child()->GetSchema()`
+// before mutating `graph` or `out`; returns `false` leaving both untouched on
+// bailout.
+[[nodiscard]] StatusOr<bool> TryLowerGroupedPlanNode(
+    const Plan& plan, TransactionContext& ctx,
+    const CustomPlanLowerer& custom_hook, PipelineGraph* graph,
+    LoweredStream* out);
+
+// Returns a `CustomPlanLowerer` that lowers `PlanKind::kGroupBy` nodes (and
+// any nested `GroupByPlan` descendants) via `TryLowerGroupedPlanNode`,
+// chaining to `fallback` when provided.
+[[nodiscard]] CustomPlanLowerer MakeGroupedPlanLowerer(
+    CustomPlanLowerer fallback = {});
 
 }  // namespace tinylamb
 

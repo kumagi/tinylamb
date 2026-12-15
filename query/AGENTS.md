@@ -11,7 +11,7 @@ Entry points for CLI, server and benchmarks are `SqlEngine::Execute(ctx, sql)`
   (INTERSECT binds tighter), GROUP BY/HAVING and UNNEST/lateral queries.
   By default (`TINYLAMB_EXEC_ENGINE` unset or `!= legacy`), SELECT execution
   lowers plans through `executor/pipeline_lowering.hpp` (or
-  `grouped_pipeline_lowering.{hpp,cpp}` / `ColumnarTlcsScanExecutor`).
+  `grouped_pipeline_lowering.{hpp,cpp}`).
   Exposes `LastError`, `LastStatementType`, `LastDmlTable`,
   `ResultColumnNames`, `ThreadExecutionCount`, `RuntimeStats` and
   `CompliancePrimaryKeyMode`.

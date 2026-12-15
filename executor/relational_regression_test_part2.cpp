@@ -21,9 +21,9 @@
 namespace tinylamb {
 namespace {
 TEST_F(RelationalRegressionTest, TypedAggregateUsesResolvedOrderNodes) {
-  // The ORDER aggregate is intentionally a different AST object. The generic
-  // stream resolver already binds it to the SELECT aggregate; typed planning
-  // must use that resolved node too, including aggregates absent from SELECT.
+  // The ORDER aggregate is intentionally a different AST object. Both the
+  // relational path and unified OOC pipeline must bind it to the aggregate
+  // calculation, including aggregates absent from SELECT.
   for (const bool hidden : {false, true}) {
     for (const bool descending : {false, true}) {
       const auto count =
@@ -45,8 +45,6 @@ TEST_F(RelationalRegressionTest, TypedAggregateUsesResolvedOrderNodes) {
       statement.SetLimit(3);
       statement.SetOffset(2);
       auto context = rs_->BeginReadOnlyContext();
-      relational_detail::ExecutionRuntime runtime;
-      context.set_execution_runtime(&runtime);
       ASSIGN_OR_ASSERT_FAIL(
           relational_detail::Relation, result,
           relational_detail::ExecuteQuery(context, statement, nullptr, {}));
@@ -57,8 +55,17 @@ TEST_F(RelationalRegressionTest, TypedAggregateUsesResolvedOrderNodes) {
                                      : Row({Value(k), Value(20)}));
       }
       EXPECT_EQ(result.rows, expected);
-      EXPECT_EQ(runtime.typed_parallel_aggregations, 1U);
       ASSERT_SUCCESS(context.PreCommit());
+
+      const std::string sql =
+          std::string(hidden ? "SELECT k" : "SELECT k, COUNT(*)") +
+          " FROM AggTable GROUP BY k ORDER BY COUNT(*) " +
+          (descending ? "DESC" : "ASC") + ", k LIMIT 3 OFFSET 2";
+      EXPECT_EQ(RelationalRun(*rs_, sql), expected) << sql;
+      const std::string profile = ExplainAnalyze(*rs_, sql);
+      EXPECT_NE(profile.find("Aggregate"), std::string::npos) << profile;
+      EXPECT_NE(profile.find("legacy_source_ms=0"), std::string::npos)
+          << profile;
     }
   }
   EXPECT_EQ(RelationalRun(*rs_,
@@ -187,30 +194,6 @@ TEST_F(RelationalRegressionTest, WideIntegerCodesKeepGroupingAndDistinctSmall) {
 
 TEST_F(RelationalRegressionTest, WideIntegerCodesKeepGroupingAndDistinctLarge) {
   RunWideIntegerCodesKeepGroupingAndDistinct(*rs_, 65536);
-}
-
-TEST_F(RelationalRegressionTest, DateStringFiltersCompileOnce) {
-  const Schema schema("input", {Column("d", ValueType::kDate)});
-  const auto count = std::make_shared<AggregateExpression>(
-      AggregationType::kCount, ConstantValueExp(Value(1)));
-  const SelectStatement statement({NamedExpression("n", count)}, {}, nullptr);
-  for (const std::string literal : {"1970-01-16", "1970-1-16"}) {
-    const auto predicate = BinaryExpressionExp(
-        ColumnValueExp("d"), BinaryOperation::kGreaterThanEquals,
-        ConstantValueExp(Value(std::string(literal))));
-    const auto plan = relational_detail::PlanTypedAggregation(
-        statement, nullptr, schema, {count.get()}, {predicate});
-    ASSERT_TRUE(plan.eligible);
-    ASSERT_EQ(plan.filter_compares.size(), 1);
-    EXPECT_TRUE(plan.filter_programs.empty());
-    EXPECT_EQ(plan.filter_compares.front().int_constant, 15);
-  }
-  for (const std::string literal : {"1970-02-30", "1970-01-16suffix", ""}) {
-    EXPECT_FALSE(relational_detail::TryCompileTypedFilterCompare(
-        BinaryExpressionExp(ColumnValueExp("d"), BinaryOperation::kEquals,
-                            ConstantValueExp(Value(std::string(literal)))),
-        schema, true));
-  }
 }
 
 TEST_F(RelationalRegressionTest,
@@ -427,27 +410,7 @@ TEST_F(RelationalRegressionTest, DependentIntegerGroupKeysKeepErrorsAndNulls) {
   const auto key = ColumnValueExp("k");
   const auto dependent = BinaryExpressionExp(key, BinaryOperation::kSubtract,
                                              ConstantValueExp(Value(1)));
-  auto count = std::make_shared<AggregateExpression>(AggregationType::kCount,
-                                                     ColumnValueExp("*"));
-  SelectStatement statement(
-      {NamedExpression("k", key), NamedExpression("d", dependent),
-       NamedExpression("c", count)},
-      {}, nullptr);
-  statement.SetGroupBy({dependent, key});
   const Schema schema("input", {Column("k", ValueType::kInt64)});
-  const auto plan = relational_detail::PlanTypedAggregation(
-      statement, nullptr, schema, {count.get()}, {});
-  ASSERT_TRUE(plan.eligible);
-  ASSERT_EQ(plan.key_offsets.size(), 1U);
-  ASSERT_EQ(plan.dependent_key_programs.size(), 1U);
-  ASSERT_EQ(plan.dependent_key_inputs.size(), 1U);
-  ASSERT_EQ(plan.emit_items[1].dependent_key, size_t{0});
-  Column unsigned_key("k", ValueType::kInt64);
-  unsigned_key.SetUnsigned(true);
-  EXPECT_FALSE(relational_detail::PlanTypedAggregation(
-                   statement, nullptr, Schema("input", {unsigned_key}),
-                   {count.get()}, {})
-                   .eligible);
   RelationalRun(*rs_, "CREATE TABLE DependentKeys(k INT64,v INT64)");
   {
     auto setup = rs_->BeginContext();

@@ -347,22 +347,6 @@ std::vector<IntegerPeekCompare> BuildIntegerPeeks(
     const CompiledScanFilter& filter, const std::vector<slot_t>* projection,
     const Schema& full_schema);
 
-// `runtime_filter` is the dynamic join filter (common/runtime_filter.hpp) the
-// build side published for `key_column`; the scan rejects non-members before
-// row decode, both in the serial iterator and inside parallel workers (the
-// group is immutable once built, so sharing it across workers is safe).
-bool TryParallelTableScan(
-    TransactionContext& context, Table& table,
-    const std::vector<slot_t>* projection,
-    const RuntimeFilterGroup* runtime_filter, ValueType runtime_filter_type,
-    std::optional<slot_t> full_key_column, bool filter_during_scan,
-    const CompiledScanFilter* scan_filter, const Schema& result_schema,
-    const Scope* outer, const CteMap& ctes, Relation* result,
-    Status* error = nullptr, const ScanTupleFilter* tuple_filter = nullptr,
-    bool columnar_output = false,
-    const PushedScanProjection* pushed_projection = nullptr,
-    bool* pushed_projection_applied = nullptr);
-
 // Bytecode programs covering every non-simple component of a
 // CompiledScanFilter, so a scan worker can decide a row without touching the
 // TransactionContext.  `complete` is false when any needed program failed to
@@ -384,24 +368,7 @@ int MatchScanFilterWorker(const Row& row, const Schema& schema,
                           const CompiledScanFilter& filter,
                           const WorkerScanFilterPrograms& programs);
 
-// Filters `source` into `result` with worker threads applying the full
-// filter (simple compares plus the compiled worker programs; rows whose
-// programs raise are re-checked on the main thread).  Rows are partitioned
-// into contiguous index ranges and emitted in source order, with deferred
-// rows reinserted at their original position among accepted rows. If
-// movable_source is supplied, it must be &source and grants exclusive ownership
-// of its row buffers: accepted/deferred rows are moved, while cached/shared
-// relations use the default copying path. Returns false (touching nothing) when
-// the source is small, spilled, or the filter has no worker programs.
-bool TryParallelFilterRows(TransactionContext& context, const Relation& source,
-                           const CompiledScanFilter& filter,
-                           const Schema& match_schema, const Scope* outer,
-                           const CteMap& ctes,
-                           const ScanRuntimeFilter* runtime_filter,
-                           Relation* result, Status* error,
-                           Relation* movable_source = nullptr);
-
-// Arena-cache variant of TryParallelFilterRows: filters the typed
+// Arena-cache variant of row filtering: filters the typed
 // BaseRelationArena mirror of a cached base relation.  Same ordering
 // contract -- contiguous per-worker ranges merged in source order, with
 // deferred rows reinserted at their original position.  Returns true when

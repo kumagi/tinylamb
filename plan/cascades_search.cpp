@@ -726,23 +726,18 @@ void Memo::DeriveLogicalProperties(GroupId group_id) {
                 if (bin.Op() != BinaryOperation::kEquals) {
                   continue;
                 }
-                if (bin.Left()->Type() == TypeTag::kColumnValue) {
-                  const auto& col = bin.Left()->AsColumnValue().GetColumnName();
-                  if (!col.schema.empty() &&
-                      std::ranges::find(right_rels, col.schema) !=
-                          right_rels.end() &&
-                      binds_per_left_row(col, bin.Right())) {
-                    right_join_cols.insert(col.ToString());
-                  }
-                }
-                if (bin.Right()->Type() == TypeTag::kColumnValue) {
-                  const auto& col =
-                      bin.Right()->AsColumnValue().GetColumnName();
-                  if (!col.schema.empty() &&
-                      std::ranges::find(right_rels, col.schema) !=
-                          right_rels.end() &&
-                      binds_per_left_row(col, bin.Left())) {
-                    right_join_cols.insert(col.ToString());
+                for (int side = 0; side < 2; ++side) {
+                  const Expression& e = side == 0 ? bin.Left() : bin.Right();
+                  const Expression& other =
+                      side == 0 ? bin.Right() : bin.Left();
+                  if (e && e->Type() == TypeTag::kColumnValue) {
+                    const auto& col = e->AsColumnValue().GetColumnName();
+                    if (!col.schema.empty() &&
+                        std::ranges::find(right_rels, col.schema) !=
+                            right_rels.end() &&
+                        binds_per_left_row(col, other)) {
+                      right_join_cols.insert(col.ToString());
+                    }
                   }
                 }
               }
@@ -762,24 +757,7 @@ void Memo::DeriveLogicalProperties(GroupId group_id) {
         break;
       }
       case LogicalOperator::kSemiJoin:
-      case LogicalOperator::kAntiJoin: {
-        if (!expr.children.empty() && expr.children[0] < groups_.size()) {
-          const auto& left_props = groups_[expr.children[0]].logical_properties;
-          for (const auto& ck : left_props.candidate_keys) {
-            push_ck(ck);
-          }
-          for (const auto& nn : left_props.not_null_columns) {
-            props.not_null_columns.insert(nn);
-          }
-          for (const auto& ec : left_props.equivalence_classes) {
-            push_ec(ec);
-          }
-          if (left_props.max_1_row) {
-            props.max_1_row = true;
-          }
-        }
-        break;
-      }
+      case LogicalOperator::kAntiJoin:
       case LogicalOperator::kDistinct:
       case LogicalOperator::kSort:
       case LogicalOperator::kTopN:
@@ -1768,6 +1746,22 @@ std::optional<BestPlan> SearchEngine::Optimize(
   return Optimize(root, properties, implementation_rules, RuleContext::Empty());
 }
 
+namespace {
+void ClearOrdering(PhysicalProperties& props) {
+  props.ordering.clear();
+  props.sort_ascending.clear();
+  props.sort_nulls_first.clear();
+  props.collation.clear();
+}
+
+size_t CappedLimitHint(size_t offset, size_t count, size_t outer_hint) {
+  const size_t effective = std::min(count, outer_hint);
+  return offset > std::numeric_limits<size_t>::max() - effective
+             ? std::numeric_limits<size_t>::max()
+             : offset + effective;
+}
+}  // namespace
+
 std::vector<PhysicalProperties> SearchEngine::RequiredChildProperties(
     const LogicalExpression& expression, const PhysicalProperties& required) {
   switch (expression.operation) {
@@ -1775,6 +1769,7 @@ std::vector<PhysicalProperties> SearchEngine::RequiredChildProperties(
     case LogicalOperator::kValues:
     case LogicalOperator::kDummyScan:
     case LogicalOperator::kRelational:
+    case LogicalOperator::kDerivedPlan:
       return {};
     case LogicalOperator::kJoin:
     case LogicalOperator::kOuterJoin:
@@ -1813,17 +1808,11 @@ std::vector<PhysicalProperties> SearchEngine::RequiredChildProperties(
       // limit_count, outer_limit_hint) so an inner FullScan still delivers all
       // skipped offset rows.
       PhysicalProperties child = required;
-      if (expression.limit_count == 0) {
-        child.limit_hint = std::numeric_limits<size_t>::max();
-      } else {
-        const size_t effective_count =
-            std::min(expression.limit_count, required.limit_hint);
-        child.limit_hint =
-            expression.limit_offset >
-                    std::numeric_limits<size_t>::max() - effective_count
-                ? std::numeric_limits<size_t>::max()
-                : expression.limit_offset + effective_count;
-      }
+      child.limit_hint =
+          expression.limit_count == 0
+              ? std::numeric_limits<size_t>::max()
+              : CappedLimitHint(expression.limit_offset, expression.limit_count,
+                                required.limit_hint);
       return {child};
     }
     case LogicalOperator::kSelection:
@@ -1906,10 +1895,7 @@ std::vector<PhysicalProperties> SearchEngine::RequiredChildProperties(
           }
           if (ambiguous || match == nullptr) {
             translated.clear();
-            child.ordering.clear();
-            child.sort_ascending.clear();
-            child.sort_nulls_first.clear();
-            child.collation.clear();
+            ClearOrdering(child);
             break;
           }
           translated.push_back(
@@ -1936,10 +1922,7 @@ std::vector<PhysicalProperties> SearchEngine::RequiredChildProperties(
       // has to provide row positions when requested, but an ordering or
       // Top-K hint below the sort is not semantically required.
       PhysicalProperties child = required;
-      child.ordering.clear();
-      child.sort_ascending.clear();
-      child.sort_nulls_first.clear();
-      child.collation.clear();
+      ClearOrdering(child);
       child.limit_hint = std::numeric_limits<size_t>::max();
       return {child};
     }
@@ -1984,19 +1967,11 @@ std::vector<PhysicalProperties> SearchEngine::RequiredChildProperties(
           child.sort_nulls_first = expression.sort_nulls_first;
           child.collation = std::string(CollationName(resolved));
         } else {
-          child.ordering.clear();
-          child.sort_ascending.clear();
-          child.sort_nulls_first.clear();
-          child.collation.clear();
+          ClearOrdering(child);
         }
       }
-      const size_t effective_count =
-          std::min(expression.limit_count, required.limit_hint);
-      child.limit_hint =
-          expression.limit_offset >
-                  std::numeric_limits<size_t>::max() - effective_count
-              ? std::numeric_limits<size_t>::max()
-              : expression.limit_offset + effective_count;
+      child.limit_hint = CappedLimitHint(
+          expression.limit_offset, expression.limit_count, required.limit_hint);
       return {child};
     }
   }

@@ -25,14 +25,10 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/columnar_table.hpp"
-#include "executor/detail/columnar_tlcs_fast_path.hpp"
-#include "executor/detail/columnar_tlcs_internal.hpp"
-#include "executor/detail/planning_columnar_keys.hpp"
 #include "executor/detail/planning_heuristics.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/relational_sort_limit.hpp"
 #include "executor/detail/subquery_runtime.hpp"
-#include "executor/detail/typed_stream_aggregate.hpp"
 #include "executor/detail/window_eval.hpp"
 #include "executor/query_memory.hpp"
 #include "executor/relational.hpp"
@@ -1138,20 +1134,13 @@ TEST(ExecutorDetailDirectPart2Test, PlanningColumnarKeysAndRowJoinPaths) {
   using relational_detail::AppendMemcomparableVarChar;
   using relational_detail::BorrowedJoinKey;
   using relational_detail::BorrowedJoinKeyHash;
-  using relational_detail::BuildColumnarTableFromRows;
   using relational_detail::BuildPackedJoinRanges;
   using relational_detail::CanBorrowJoinKeys;
-  using relational_detail::ColumnarEncodeCompositeIntKey;
-  using relational_detail::ColumnarEncodeJoinKeyInternal;
-  using relational_detail::ColumnarHashEstimateKeyTuple;
-  using relational_detail::ColumnarHasNullOrNaN;
-  using relational_detail::ColumnarTable;
   using relational_detail::EligibleHashedEstimateSchema;
   using relational_detail::EncodeNullSafeJoinKeyInto;
   using relational_detail::HashEstimateKeyTuple;
   using relational_detail::Join;
   using relational_detail::Relation;
-  using relational_detail::TryColumnarEncodeJoinKeyNonNull;
 
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("pkeys_" + RandomString()));
@@ -1239,34 +1228,6 @@ TEST(ExecutorDetailDirectPart2Test, PlanningColumnarKeysAndRowJoinPaths) {
   AppendMemcomparableValue(u_val, &buf);
   EncodeNullSafeJoinKeyInto(left.rows[0], {0, 1, 2, 3}, &buf);
   EXPECT_FALSE(buf.empty());
-
-  ASSIGN_OR_ASSERT_FAIL(
-      std::shared_ptr<ColumnarTable>, col_tbl,
-      BuildColumnarTableFromRows(left_schema,
-                                 std::span<const Row>(left.rows).first(64)));
-  Value scratch;
-  std::string ckey;
-  EXPECT_TRUE(ColumnarHasNullOrNaN(col_tbl->chunks[0],
-                                   std::span<const slot_t>{cols}, 0, &scratch));
-  (void)ColumnarEncodeCompositeIntKey(
-      col_tbl->chunks[0], std::span<const slot_t>{cols}, 1, nullptr);
-  ColumnarEncodeJoinKeyInternal(col_tbl->chunks[0],
-                                std::span<const slot_t>{str_cols}, 1, true,
-                                nullptr, &scratch, &ckey);
-  EXPECT_TRUE(TryColumnarEncodeJoinKeyNonNull(
-      col_tbl->chunks[0], std::span<const slot_t>{str_cols}, 1, true, nullptr,
-      &scratch, &ckey));
-  EXPECT_FALSE(TryColumnarEncodeJoinKeyNonNull(
-      col_tbl->chunks[0], std::span<const slot_t>{str_cols}, 0, true, nullptr,
-      &scratch, &ckey));
-  EXPECT_FALSE(ColumnarHashEstimateKeyTuple(col_tbl->chunks[0],
-                                            std::span<const slot_t>{cols}, 0,
-                                            &scratch)
-                   .has_value());
-  EXPECT_TRUE(ColumnarHashEstimateKeyTuple(col_tbl->chunks[0],
-                                           std::span<const slot_t>{cols}, 1,
-                                           &scratch)
-                  .has_value());
 
   const Expression eq_cond = BinaryExpressionExp(
       ColumnValueExp(ColumnName("l", "id")), BinaryOperation::kEquals,

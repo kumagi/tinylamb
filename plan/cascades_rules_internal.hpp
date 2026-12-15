@@ -71,6 +71,32 @@ std::optional<ValueType> ResolveMemoColumnType(const Memo& memo,
 
 std::string PredicateTag(const std::optional<Expression>& predicate);
 
+void CopyChildGroupAlternatives(Memo& memo, GroupId dest, GroupId src);
+
+std::optional<std::vector<NamedExpression>> BranchOutputColumns(
+    const Memo& memo, const Group& branch);
+
+std::optional<std::vector<std::string>> UnionOutputColumnNames(
+    const Memo& memo, const LogicalExpression& union_expr);
+
+std::optional<Expression> RemapUnionExprToBranch(
+    const Expression& node, const std::vector<std::string>& union_col_names,
+    const std::vector<NamedExpression>& branch_cols, bool require_safe_eval,
+    const std::vector<NamedExpression>* allowed_agg_aliases = nullptr);
+
+void EmitSelectionPushThroughAggregation(
+    Memo& memo, GroupId group, const LogicalExpression& aggregation,
+    const std::vector<Expression>& pushed,
+    const std::vector<Expression>& residual);
+
+bool ClassifyOuterToAntiConjuncts(
+    const Memo& memo, const Expression& sel_predicate,
+    const LogicalExpression& outer_join, GroupId null_side_id,
+    const std::unordered_set<std::string>& kept_rels,
+    const std::unordered_set<std::string>& null_rels,
+    const std::unordered_set<std::string>* excluded_residual_rels,
+    std::vector<Expression>* residuals_out);
+
 void RegisterPredicateAndJoinRules(RuleSet& built);
 void RegisterAggregateAndDistinctRules(RuleSet& built);
 

@@ -27,7 +27,7 @@
 |---|---|---|
 | PAX チャンク | 行グループは1,024行。`EncodeColumnAdaptive`、`EncodeInnerI64`、`kFreq`、`kRleX`、`kDictX`、`kFsst`、`kFastPfor`、DOUBLE の `kAlp` 等がすでにある。整数内部列の選択は限定された葉のサイズ比較 | 圧縮プリミティブと比較ベースラインの供給元。新しい TLCS デコーダーからベンチ専用 API を呼ばず、共有できるビットパック等だけを table 内の共通実装に切り出す。PAX の scheme 番号、BE のフィールド、行数上限を TLCS に流用しない。[方式定義](../table/pax_chunk/pax_chunk.hpp)・[選択器](../table/pax_chunk/pax_chunk_encode.cpp) |
 | TLCS の書き込み | `WriteTlcsTempFile` → `BlockStaging` → `FlushStagedBlock`。列ごとに nullmap、データ、補助ストリームを置く。既定ライタのアクティブな符号化はテーブル共有の narrow 辞書（`kNarrowDict`）・`kFor`（フォールバック）と `kPaxNativeNumeric` (12) / `kPaxNativeVarChar` (13) であり、FOR / XOR / front dictionary / phrase table / Zstd 等は PaxNative 無効時・圧縮無効時・失敗時のレガシーフォールバックとして残っている | `FlushStagedBlock` の「選択前に書く」処理を分離し、列候補を確定してからファイルへ1回だけ書く。共有辞書の割当・凍結・集計は本番ブロックで一度だけ進め、サンプル試走から変更しない。[TLCS writer](../table/tlcs_file.cpp)・[既存コーデック](../table/tlcs_compression.hpp) |
-| TLCS の読み取り | `ColumnMeta` と DirGroup、mmap / paged I/O、resident cache、点取得、lengths-only、選択行読みが共存する。ファイル内の辞書と `dict_mask` は複数ブロックから参照される | 新しい木は1ブロック内で閉じる。木のローカル辞書を他ブロックと同じ code だと仮定しない。初期実装は既存 `DecodedColumnChunk` に値を渡す。[読み取り API](../table/tlcs_file.hpp)・[TLCS 実行経路](../executor/detail/columnar_tlcs_fast_path.cpp) |
+| TLCS の読み取り | `ColumnMeta` と DirGroup、mmap / paged I/O、resident cache、点取得、lengths-only、選択行読みが共存する。ファイル内の辞書と `dict_mask` は複数ブロックから参照される | 新しい木は1ブロック内で閉じる。木のローカル辞書を他ブロックと同じ code だと仮定しない。初期実装は既存 `DecodedColumnChunk` に値を渡す。[読み取り API](../table/tlcs_file.hpp)・[パイプラインスキャン](../executor/detail/pipeline/pipeline_ops.cpp) |
 | 行位置・永続化 | TLCS の各ブロックは stub のページIDと行番号に対応し、上限は `RowPage::kMaxColumnarRows = 32768`。コンパクションは仮ファイル、ディレクトリ確定、公開の順序を持つ | 論文の既定64,000行に合わせてページを束ねない。同じ PID、slot、レイアウト世代、MVCC 可視性で読めることを優先する。[行数上限](../page/row_page.hpp)・[コンパクション](../database/database.cpp)・[復旧契約](recovery_invariants.md) |
 
 ## 3. サンプル選択と再帰
@@ -118,7 +118,7 @@ node        = scheme:u8 | type:u8 | children:u8 | reserved_zero:u8
 | 文字列の一括展開 | FSST の符号列を連続して展開し、非圧縮長の前置和で境界を戻す。辞書文字列を借用できる将来の API では `(offset,length)` と辞書所有者を同じ寿命にする。lengths-only は長さの子で回答できる | バイナリの NUL・空文字・NULL、選択行の末尾オフセット、照合順序。memcmp で SQL の照合を置き換えない |
 | PDE のベクトル展開 | 4レーンごとに exp=23 のマスクを検査する。全レーン成功時は i32→f64 変換と `F[e]` の乗算、例外を含む組だけスカラー。scalar と SIMD を強制選択できる単体テストを作る | 特殊値・負ゼロ・丸め結果のビット完全一致。最後の1〜3行を余計に読まない |
 
-局所辞書で述語を評価する拡張では、まず辞書値ごとに**既存の型・照合順序で**述語を評価し、そのブロック内だけで code→判定表を使う。初出順 code の大小には SQL の順序の意味がない。NULL 位置は SQL の三値論理に戻す。MVCC の古いスナップショットに対する stub の直接読み、実行時フィルター、zone map のスキップ条件は既存の適格性判定に従う。[全走査の可視性](../table/full_scan_iterator.cpp)・[ブロック述語](../executor/detail/columnar_tlcs_predicates.cpp)
+局所辞書で述語を評価する拡張では、まず辞書値ごとに**既存の型・照合順序で**述語を評価し、そのブロック内だけで code→判定表を使う。初出順 code の大小には SQL の順序の意味がない。NULL 位置は SQL の三値論理に戻す。MVCC の古いスナップショットに対する stub の直接読み、実行時フィルター、zone map のスキップ条件は既存の適格性判定に従う。[全走査の可視性](../table/full_scan_iterator.cpp)・[パイプライン述語評価](../executor/detail/pipeline/pipeline_ops.cpp)
 
 ## 7. 実装順と完了判定
 

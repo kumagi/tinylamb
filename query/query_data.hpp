@@ -34,7 +34,9 @@
 #include "type/schema.hpp"
 
 namespace tinylamb {
+class PlanBase;
 class TransactionContext;
+using Plan = std::shared_ptr<PlanBase>;
 
 // An eagerly-materialized CTE (M4): the defining query was planned and
 // executed once during PrepareStatement (same transaction snapshot as the
@@ -153,6 +155,9 @@ struct QueryData {
         }
       }
     }
+    for (const auto& [alias, derived] : q.derived_plans_) {
+      o << "\nDERIVED " << alias << " rows=" << (derived ? 1 : 0);
+    }
     o << ";";
     return o;
   }
@@ -191,6 +196,10 @@ struct QueryData {
   // embedding eager cells must never enter the plan cache (rows are data);
   // the lifter disarms the fill site when it builds any.
   LiftedCtes lifted_ctes_;
+  // Optimized non-correlated derived subqueries (e.g., grouped or windowed
+  // subqueries) keyed by FROM relation alias. Treated as opaque leaves in the
+  // memo (like lifted CTEs) and never inserted into the compiled plan cache.
+  std::unordered_map<std::string, Plan> derived_plans_;
   // UPDATE/DELETE executors need the physical row position. An index-only
   // scan deliberately has no table row position and must not be selected.
   bool require_row_position_{false};

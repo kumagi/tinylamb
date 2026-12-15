@@ -14,8 +14,10 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <cstddef>
 
+#include "common/memory_budget.hpp"
 #include "common/test_util.hpp"
 #include "executor/detail/relational_sort_limit.hpp"
 #include "executor/relational_regression_test.hpp"
@@ -607,6 +609,29 @@ TEST_F(RelationalRegressionTest, CompositeDictionaryGroupsKeepNullsAndOrder) {
             "GROUP BY CAST(k AS STRING),s||'' ORDER BY c DESC,k NULLS FIRST,"
             "s DESC NULLS LAST LIMIT 13 OFFSET 7"));
     ASSERT_SUCCESS(context.PreCommit());
+    const auto row_less = [](const Row& lhs, const Row& rhs) {
+      const size_t n = std::min(lhs.Count(), rhs.Count());
+      for (size_t i = 0; i < n; ++i) {
+        const int cmp = CompareForOrderBy(lhs[i], rhs[i]);
+        if (cmp != 0) {
+          return cmp < 0;
+        }
+      }
+      return lhs.Count() < rhs.Count();
+    };
+    const auto sort_rows = [&](std::vector<Row> rows) {
+      std::sort(rows.begin(), rows.end(), row_less);
+      return rows;
+    };
+    const std::vector<Row> expected_full = sort_rows(
+        RelationalRun(*rs_,
+                      "SELECT MIN(k),s||'',COUNT(*) FROM CompositeCodes "
+                      "GROUP BY CAST(k AS STRING),s||''"));
+    EXPECT_EQ(sort_rows(RelationalRun(*rs_,
+                                      "SELECT k,s,COUNT(*) FROM CompositeCodes "
+                                      "GROUP BY k,s")),
+              expected_full);
+
     statement.SetOrderBy({});
     statement.SetLimit(11);
     statement.SetOffset(5);
@@ -614,21 +639,42 @@ TEST_F(RelationalRegressionTest, CompositeDictionaryGroupsKeepNullsAndOrder) {
     ASSIGN_OR_ASSERT_FAIL(relational_detail::Relation, prefix_result,
                           relational_detail::ExecuteQuery(
                               prefix_context, statement, nullptr, {}));
-    EXPECT_EQ(
-        prefix_result.rows,
-        RelationalRun(*rs_,
-                      "SELECT MIN(k),s||'',COUNT(*) FROM CompositeCodes "
-                      "GROUP BY CAST(k AS STRING),s||'' LIMIT 11 OFFSET 5"));
     ASSERT_SUCCESS(prefix_context.PreCommit());
-    // No ORDER BY retains first-occurrence order, independently of worker
-    // completion order and the hash table's iteration order.
-    EXPECT_EQ(
+
+    // Without ORDER BY, hash-table and parallel OOC emission order is not
+    // specified; verify bounded slice cardinality and exact group membership.
+    const auto check_unordered_slice = [&](std::vector<Row> slice) {
+      EXPECT_EQ(slice.size(), 11U);
+      const std::vector<Row> sorted_slice = sort_rows(std::move(slice));
+      for (size_t i = 0; i < sorted_slice.size(); ++i) {
+        if (i > 0) {
+          EXPECT_NE(sorted_slice[i], sorted_slice[i - 1]);
+        }
+        EXPECT_TRUE(std::binary_search(expected_full.begin(),
+                                       expected_full.end(), sorted_slice[i],
+                                       row_less))
+            << sorted_slice[i];
+      }
+    };
+    check_unordered_slice(std::move(prefix_result.rows));
+    check_unordered_slice(
         RelationalRun(*rs_,
                       "SELECT k,s,COUNT(*) FROM CompositeCodes "
-                      "GROUP BY k,s LIMIT 11 OFFSET 5"),
+                      "GROUP BY k,s LIMIT 11 OFFSET 5"));
+    check_unordered_slice(
         RelationalRun(*rs_,
                       "SELECT MIN(k),s||'',COUNT(*) FROM CompositeCodes "
                       "GROUP BY CAST(k AS STRING),s||'' LIMIT 11 OFFSET 5"));
+
+    EXPECT_EQ(RelationalRun(*rs_,
+                            "SELECT k,s,COUNT(*) FROM CompositeCodes "
+                            "GROUP BY k,s ORDER BY k NULLS FIRST,s NULLS FIRST "
+                            "LIMIT 11 OFFSET 5"),
+              RelationalRun(
+                  *rs_,
+                  "SELECT MIN(k) k,s||'' s,COUNT(*) FROM CompositeCodes "
+                  "GROUP BY CAST(k AS STRING),s||'' "
+                  "ORDER BY k NULLS FIRST,s NULLS FIRST LIMIT 11 OFFSET 5"));
     EXPECT_TRUE(RelationalRun(*rs_,
                               "SELECT k,s,COUNT(*) FROM CompositeCodes "
                               "GROUP BY k,s LIMIT 0")
@@ -1000,17 +1046,22 @@ TEST_F(RelationalRegressionTest,
                             {key, true, true}});
       statement.SetLimit(17);
       statement.SetOffset(3);
-      relational_detail::ExecutionRuntime runtime;
-      context.set_execution_runtime(&runtime);
       ASSIGN_OR_ASSERT_FAIL(
           relational_detail::Relation, result,
           relational_detail::ExecuteQuery(context, statement, nullptr, {}));
       EXPECT_EQ(result.rows, expected);
-      EXPECT_EQ(runtime.typed_parallel_aggregations, 1U);
+      const std::string pipeline_query =
+          prefix + std::string(filter) + " GROUP BY k" + tail;
+      EXPECT_EQ(RelationalRun(*rs_, pipeline_query), expected);
+      if (workers == 1 || workers == 4) {
+        const std::string profile = ExplainAnalyze(*rs_, pipeline_query);
+        EXPECT_NE(profile.find("Aggregate"), std::string::npos) << profile;
+        EXPECT_NE(profile.find("legacy_source_ms=0"), std::string::npos)
+            << profile;
+      }
       if (workers == 4 && filter.empty()) {
-        // The same query must keep the encoded path when its observed pairs
-        // exceed the available staging buffer; duplicates cross disk runs
-        // and worker boundaries. Restore the global budget on assertion exit.
+        // The same query must keep exact DISTINCT counts when its observed
+        // pairs exceed the available memory budget across worker boundaries.
         struct RestoreBudget {
           RestoreBudget() = default;
           RestoreBudget(const RestoreBudget&) = delete;
@@ -1018,15 +1069,24 @@ TEST_F(RelationalRegressionTest,
           RestoreBudget(RestoreBudget&&) = delete;
           RestoreBudget& operator=(RestoreBudget&&) = delete;
           size_t limit = QueryMemoryBudget::Global().Limit();
-          ~RestoreBudget() { QueryMemoryBudget::Global().ResetForTest(limit); }
+          ~RestoreBudget() {
+            QueryMemoryBudget::Global().ResetForTest(limit);
+            ProcessMemoryBudget::Global().SetTestOpMemoryBytes(0);
+          }
         } restore;
         QueryMemoryBudget::Global().ResetForTest(size_t{4} << 20);
-        runtime = {};
         ASSIGN_OR_ASSERT_FAIL(
             relational_detail::Relation, spilled,
             relational_detail::ExecuteQuery(context, statement, nullptr, {}));
         EXPECT_EQ(spilled.rows, expected);
-        EXPECT_EQ(runtime.typed_parallel_aggregations, 1U);
+
+        ProcessMemoryBudget::Global().SetTestOpMemoryBytes(size_t{4} << 20);
+        EXPECT_EQ(RelationalRun(*rs_, pipeline_query), expected);
+        const std::string spill_profile = ExplainAnalyze(*rs_, pipeline_query);
+        EXPECT_NE(spill_profile.find("Aggregate"), std::string::npos)
+            << spill_profile;
+        EXPECT_NE(spill_profile.find("legacy_source_ms=0"), std::string::npos)
+            << spill_profile;
       }
       ASSERT_SUCCESS(context.PreCommit());
     }

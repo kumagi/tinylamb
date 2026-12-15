@@ -14,6 +14,7 @@
 #include "common/memory_budget.hpp"
 #include "common/query_grant.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
@@ -27,6 +28,7 @@
 #include "expression/function_call_expression.hpp"
 #include "expression/named_expression.hpp"
 #include "plan/full_scan_plan.hpp"
+#include "plan/group_by_plan.hpp"
 #include "plan/product_plan.hpp"
 #include "plan/selection_plan.hpp"
 #include "plan/values_plan.hpp"
@@ -395,6 +397,154 @@ TEST(GroupedPipelineLoweringTest, LowersAvgOnNumericAsNumericTypeAndExecutes) {
   EXPECT_EQ(got[0][1], Value::Numeric(Numeric128::FromInt64(20)));
   EXPECT_EQ(ctx.Abort(), Status::kSuccess);
   db->DeleteAll();
+}
+
+TEST(GroupedPipelineLoweringTest, LowersNestedGroupByPlanAndHandlesBailout) {
+  const Schema base_schema("emp", {Column("dept", ValueType::kInt64),
+                                   Column("sal", ValueType::kInt64)});
+  std::vector<Row> rows;
+  for (int64_t i = 0; i < 30; ++i) {
+    rows.emplace_back(
+        std::vector<Value>{Value(i % 6), Value((i % 3 + 1) * 10)});
+  }
+  auto values = std::make_shared<ValuesPlan>(base_schema, std::move(rows));
+
+  SelectStatement inner_stmt(
+      {NamedExpression("dept", ColumnValueExp("dept")),
+       NamedExpression("tot", AggregateExpressionExp(AggregationType::kSum,
+                                                     ColumnValueExp("sal")))},
+      {"emp"}, Expression{});
+  inner_stmt.SetGroupBy({ColumnValueExp("dept")});
+  const Schema inner_out("inner_gb", {Column("dept", ValueType::kInt64),
+                                      Column("tot", ValueType::kInt64)});
+  auto inner_gb = std::make_shared<GroupByPlan>(
+      values, std::make_shared<SelectStatement>(inner_stmt), inner_out,
+      /*grouped=*/true);
+
+  SelectStatement outer_stmt(
+      {NamedExpression("tot", ColumnValueExp("tot")),
+       NamedExpression("cnt", AggregateExpressionExp(AggregationType::kCount,
+                                                     ColumnValueExp("*")))},
+      {"inner_gb"}, Expression{});
+  outer_stmt.SetGroupBy({ColumnValueExp("tot")});
+  outer_stmt.SetOrderBy(
+      {SelectStatement::OrderByTerm{.expression = ColumnValueExp("tot"),
+                                    .ascending = true,
+                                    .nulls_first = std::nullopt,
+                                    .ordinal_resolved = false,
+                                    .resolved_ordinal = 0}});
+  const Schema outer_out("outer_gb", {Column("tot", ValueType::kInt64),
+                                      Column("cnt", ValueType::kInt64)});
+  auto outer_gb = std::make_shared<GroupByPlan>(
+      inner_gb, std::make_shared<SelectStatement>(outer_stmt), outer_out,
+      /*grouped=*/true);
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("nested_gb_plan_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+  PipelineLoweringOptions opts;
+  opts.custom_plan_lowerer = MakeGroupedPlanLowerer();
+  opts.requested_dop = 4;
+
+  ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                        PipelineLowering::Lower(outer_gb, ctx, opts));
+  for (const PipelineStage& st : graph.stages) {
+    EXPECT_EQ(dynamic_cast<const LegacySource*>(st.source.get()), nullptr)
+        << st.name;
+  }
+  PipelineExecutor exec(&ctx, std::move(graph));
+  std::vector<Row> got;
+  DataChunk out;
+  while (exec.NextBatch(&out, 64) > 0) {
+    for (size_t i = 0; i < out.Size(); ++i) {
+      got.push_back(out.RowAt(i));
+    }
+    out.Reset();
+  }
+
+  ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(got.size(), 3U);
+  EXPECT_EQ(got[0][0].AsInt64(), 50);
+  EXPECT_EQ(got[0][1].AsInt64(), 2);
+  EXPECT_EQ(got[1][0].AsInt64(), 100);
+  EXPECT_EQ(got[1][1].AsInt64(), 2);
+  EXPECT_EQ(got[2][0].AsInt64(), 150);
+  EXPECT_EQ(got[2][1].AsInt64(), 2);
+
+  SelectStatement bail_stmt(
+      {NamedExpression("dept", ColumnValueExp("dept")),
+       NamedExpression("tot", AggregateExpressionExp(AggregationType::kSum,
+                                                     ColumnValueExp("sal")))},
+      {"emp"}, Expression{});
+  bail_stmt.SetGroupBy({ColumnValueExp("dept")});
+  bail_stmt.SetWithTies(true);
+  auto bail_gb = std::make_shared<GroupByPlan>(
+      values, std::make_shared<SelectStatement>(bail_stmt), inner_out,
+      /*grouped=*/true);
+  PipelineGraph untouched_graph;
+  untouched_graph.requested_dop = 7;
+  LoweredStream untouched_stream;
+  untouched_stream.schema = base_schema;
+  ASSIGN_OR_ASSERT_FAIL(
+      bool, handled,
+      TryLowerGroupedPlanNode(bail_gb, ctx, {}, &untouched_graph,
+                              &untouched_stream));
+  EXPECT_FALSE(handled);
+  EXPECT_TRUE(untouched_graph.stages.empty());
+  EXPECT_EQ(untouched_graph.requested_dop, 7U);
+  EXPECT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
+TEST(GroupedPipelineLoweringTest, GroupedSelectOrderLimitSetsTopKHint) {
+  const Schema schema(
+      "v", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  std::vector<Row> rows;
+  for (int64_t i = 0; i < 500; ++i) {
+    rows.emplace_back(std::vector<Value>{Value(i % 100), Value(i)});
+  }
+  const Plan core_plan = std::make_shared<ValuesPlan>(schema, std::move(rows));
+  SelectStatement select(
+      {NamedExpression("k", ColumnValueExp("k")),
+       NamedExpression("s", AggregateExpressionExp(AggregationType::kSum,
+                                                   ColumnValueExp("x")))},
+      {"v"}, Expression{});
+  select.SetGroupBy({ColumnValueExp("k")});
+  select.SetOrderBy(
+      {SelectStatement::OrderByTerm{.expression = ColumnValueExp("s"),
+                                    .ascending = false,
+                                    .nulls_first = std::nullopt,
+                                    .ordinal_resolved = false,
+                                    .resolved_ordinal = 0}});
+  select.SetLimit(4);
+  select.SetOffset(1);
+  ASSIGN_OR_ASSERT_FAIL(
+      std::unique_ptr<Database>, db,
+      Database::Create("grouped_topk_hint_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+
+  ASSIGN_OR_ASSERT_FAIL(
+      std::optional<PipelineGraph>, graph_opt,
+      TryLowerGroupedStatementToPipeline(select, core_plan, ctx));
+  ASSERT_TRUE(graph_opt.has_value());
+  PipelineExecutor exec(&ctx, std::move(*graph_opt));
+  std::vector<Row> got;
+  DataChunk out;
+  while (exec.NextBatch(&out, 64) > 0) {
+    for (size_t i = 0; i < out.Size(); ++i) {
+      got.push_back(out.RowAt(i));
+    }
+    out.Reset();
+  }
+
+  ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(got.size(), 4U);
+  EXPECT_EQ(got[0][0].AsInt64(), 98);
+  EXPECT_EQ(got[1][0].AsInt64(), 97);
+  EXPECT_EQ(got[2][0].AsInt64(), 96);
+  EXPECT_EQ(got[3][0].AsInt64(), 95);
+  EXPECT_EQ(ctx.Abort(), Status::kSuccess);
 }
 
 }  // namespace

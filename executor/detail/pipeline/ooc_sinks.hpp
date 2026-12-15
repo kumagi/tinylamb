@@ -357,6 +357,20 @@ class OocGroupAggSink final : public PipelineSink {
   [[nodiscard]] std::optional<size_t> OutputLimit() const noexcept {
     return output_limit_;
   }
+  struct TopKHintKey {
+    size_t agg_output_slot{0};  // 0..ng-1 = group key, ng..ng+na-1 = aggregate
+    bool ascending{true};
+    bool nulls_first{true};
+    Collation collation{Collation::kNone};
+  };
+  struct TopKHint {
+    std::vector<TopKHintKey> keys;
+    size_t keep_count{0};
+  };
+  void SetTopKHint(TopKHint hint) { topk_hint_ = std::move(hint); }
+  [[nodiscard]] const std::optional<TopKHint>& GetTopKHint() const noexcept {
+    return topk_hint_;
+  }
   [[nodiscard]] const Schema& InputSchema() const noexcept {
     return input_schema_;
   }
@@ -394,6 +408,17 @@ class OocGroupAggSink final : public PipelineSink {
   struct DirectAggSlot {
     bool is_count_star{false};
     std::optional<slot_t> child_slot;
+  };
+  struct CompactAggInputView {
+    AggregationType agg_type{AggregationType::kCount};
+    bool is_count_star{false};
+    bool is_physical_col{true};
+    bool all_null{false};
+    bool has_nulls{false};
+    ValueType col_type{ValueType::kNull};
+    const ColumnVector* col{nullptr};
+    const int64_t* i64{nullptr};
+    const double* f64{nullptr};
   };
   struct FlatInt64GroupMap {
     struct Entry {
@@ -501,6 +526,8 @@ class OocGroupAggSink final : public PipelineSink {
   void ChargeMemBytes(size_t delta) noexcept;
   void ReleaseMemBytes(size_t delta) noexcept;
   void ResetAllMemBytes() noexcept;
+  void FlushSharedMemDelta() noexcept;
+  [[nodiscard]] size_t ReadSharedMemBytes() const noexcept;
   [[nodiscard]] bool HasPendingGroups() const noexcept;
   [[nodiscard]] Status DemoteCompactToAggTable();
   [[nodiscard]] Status FlushCompactInto(RecursivePartitioner* target);
@@ -536,6 +563,7 @@ class OocGroupAggSink final : public PipelineSink {
   std::vector<uint32_t> input_filter_selected_;
   uint64_t filtered_input_rows_{0};
   std::optional<size_t> output_limit_;
+  std::optional<TopKHint> topk_hint_;
 
   std::vector<relational_detail::AggregateAccumulator::Shape> shapes_;
   std::vector<std::optional<slot_t>> group_key_slots_;
@@ -564,6 +592,9 @@ class OocGroupAggSink final : public PipelineSink {
 
   std::unique_ptr<PipelineGroupTable> agg_table_;
   std::unique_ptr<CompactState> compact_;
+  std::vector<ColumnVector> compact_eval_cols_;
+  std::vector<CompactAggInputView> compact_agg_views_;
+  std::vector<uint32_t> compact_phys_rows_;
   bool int64_key_index_active_{false};
   bool int64_key_is_unsigned_{false};
   ValueType int64_key_type_{ValueType::kNull};
@@ -573,8 +604,10 @@ class OocGroupAggSink final : public PipelineSink {
   std::vector<Row> raw_rows_;
   size_t mem_bytes_{0};
   size_t int64_index_bytes_{0};
+  static constexpr size_t kSharedMemFlushStepBytes = size_t{64} << 10;
   std::atomic<size_t> shared_worker_mem_bytes_{0};
   std::atomic<size_t>* shared_mem_counter_{nullptr};
+  int64_t pending_shared_mem_delta_{0};
   size_t parent_budget_bytes_{0};
   size_t last_reported_peak_bytes_{0};
   size_t flushed_groups_{0};
@@ -598,8 +631,24 @@ class OocGroupAggSink final : public PipelineSink {
 // `AggregateAccumulator` path on runtime mismatch or error/overflow.
 class OocFusedFilterAggSink final : public PipelineSink {
  public:
+  struct ColumnarAggInput {
+    AggregationType type{AggregationType::kCount};
+    bool is_count_star{false};
+    std::optional<slot_t> direct_slot;
+    std::optional<BytecodeProgram> eval_bytecode;
+  };
+
   OocFusedFilterAggSink(JitStageProgram stage_jit,
                         std::vector<JitStageAggKind> agg_kinds,
+                        std::shared_ptr<PipelineOperator> fallback_filter,
+                        std::shared_ptr<PipelineOperator> fallback_project,
+                        Schema raw_input_schema, Schema agg_input_schema,
+                        std::vector<Expression> agg_expressions,
+                        Expression having_predicate, Schema output_schema,
+                        std::string label = "FusedFilterAgg",
+                        std::string explain_header = "");
+  OocFusedFilterAggSink(std::optional<BytecodeProgram> pred_bytecode,
+                        std::vector<ColumnarAggInput> columnar_inputs,
                         std::shared_ptr<PipelineOperator> fallback_filter,
                         std::shared_ptr<PipelineOperator> fallback_project,
                         Schema raw_input_schema, Schema agg_input_schema,
@@ -636,21 +685,31 @@ class OocFusedFilterAggSink final : public PipelineSink {
     std::vector<JitStageAggState> jit_states;
     std::vector<relational_detail::AggregateAccumulator> fallback_accs;
     bool has_fallback_data{false};
+    bool has_columnar_data{false};
     std::shared_ptr<PipelineOperator> filter_op;
     std::shared_ptr<PipelineOperator> project_op;
     DataChunk selected_chunk;
     DataChunk projected_chunk;
+    std::vector<JitColumnInput> col_inputs;
     std::vector<std::vector<uint8_t>> unpacked_nulls;
+    std::vector<uint32_t> selected_rows;
+    std::vector<ColumnVector> eval_cols;
     uint64_t jit_batches{0};
+    uint64_t columnar_batches{0};
     uint64_t fallback_batches{0};
   };
 
   [[nodiscard]] bool TryConsumeJit(WorkerState* w, const DataChunk& input);
+  [[nodiscard]] bool TryConsumeColumnar(PipelineContext* ctx, WorkerState* w,
+                                        const DataChunk& input,
+                                        Status* fatal_status);
   [[nodiscard]] Status ConsumeFallback(PipelineContext* ctx, WorkerState* w,
                                        const DataChunk& input);
 
-  JitStageProgram stage_jit_;
+  std::optional<JitStageProgram> stage_jit_;
   std::vector<JitStageAggKind> agg_kinds_;
+  std::optional<BytecodeProgram> pred_bytecode_;
+  std::vector<ColumnarAggInput> columnar_inputs_;
   std::shared_ptr<PipelineOperator> fallback_filter_;
   std::shared_ptr<PipelineOperator> fallback_project_;
   Schema raw_input_schema_;
@@ -666,7 +725,9 @@ class OocFusedFilterAggSink final : public PipelineSink {
   bool combined_{false};
   std::vector<WorkerState> workers_;
   std::vector<JitStageAggState> merged_jit_;
+  std::vector<relational_detail::AggregateAccumulator> merged_accs_;
   uint64_t jit_batches_{0};
+  uint64_t columnar_batches_{0};
   uint64_t fallback_batches_{0};
 };
 
@@ -1499,13 +1560,16 @@ class OocWindowSink final : public PipelineSink {
     return runtime_streamed_partitions_->load(std::memory_order_relaxed);
   }
 
+  [[nodiscard]] bool SupportsParallelConsume() const noexcept override;
   [[nodiscard]] size_t MinWorkerBudgetBytes() const noexcept override {
     return size_t{256} << 10;
   }
   Status Init(PipelineContext* ctx, size_t worker_count) override;
   Status Consume(PipelineContext* ctx, size_t worker_id,
                  const DataChunk& input) override;
+  Status Combine(PipelineContext* ctx) override;
   Status OnSpillRequested(PipelineContext* ctx) override;
+  Status OnSpillRequested(PipelineContext* ctx, size_t worker_id) override;
   StatusOr<std::shared_ptr<PipelineSource>> Finalize(
       PipelineContext* ctx) override;
   [[nodiscard]] std::string Describe() const override;
@@ -1535,6 +1599,7 @@ class OocWindowSink final : public PipelineSink {
 
  private:
   struct RowNumberTopKState;
+  struct RowNumberTopKWorker;
 
   Status BuildGroups();
   Status AppendKeyedRow(PipelineContext* ctx, Row&& base_row, uint64_t seq,
@@ -1544,6 +1609,20 @@ class OocWindowSink final : public PipelineSink {
       std::vector<Row>* rows, size_t* bytes_counter,
       std::unique_ptr<ExternalSorter>* sorter_out);
   Status TransitionTopKToOoc(PipelineContext* ctx);
+  static Status TransitionTopKWorkerToOoc(
+      PipelineContext* ctx, const Schema& input_schema, size_t num_outputs,
+      const SpecGroup& group, RowNumberTopKWorker* w,
+      const std::shared_ptr<std::atomic<bool>>& runtime_spilled);
+  static Status ConsumeRowNumberTopKState(
+      PipelineContext* ctx, const Schema& input_schema, size_t num_outputs,
+      const SpecGroup& grp, const DataChunk& input, bool always_spill,
+      RowNumberTopKState* st, uint64_t* next_seq, uint64_t seq_step,
+      size_t* buffered_bytes, size_t in_mem_budget,
+      std::optional<QueryMemoryGrant::LocalBatchCache>* grant_cache,
+      const std::function<Status()>& transition_to_ooc,
+      const std::function<ExternalSorter*()>& get_sorter,
+      const std::shared_ptr<std::atomic<bool>>& runtime_spilled,
+      bool* worker_spilled);
   Status ConsumeRowNumberTopK(PipelineContext* ctx, const DataChunk& input,
                               bool always_spill);
   StatusOr<std::shared_ptr<PipelineSource>> FinalizeRowNumberTopK(
@@ -1586,6 +1665,10 @@ class OocWindowSink final : public PipelineSink {
   std::unique_ptr<SpillableStore> streamed_output_store_;
   Status stream_flush_failure_{Status::kSuccess};
   std::unique_ptr<RowNumberTopKState> topk_state_;
+  std::vector<std::unique_ptr<RowNumberTopKWorker>> topk_workers_;
+  bool parallel_topk_mode_{false};
+  bool combined_{false};
+  size_t worker_count_{1};
 
   std::shared_ptr<std::atomic<bool>> runtime_spilled_{
       std::make_shared<std::atomic<bool>>(false)};

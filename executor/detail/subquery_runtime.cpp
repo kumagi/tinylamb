@@ -2791,13 +2791,15 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
                   .expression->AsColumnValue()
                   .GetColumnName() == ColumnName("*");
       bool predicates_applied = false;
-      StatusOr<Relation> built =
-          BuildInput(context, statement, &outer, ctes, &predicates_applied,
-                     nullptr, exists_star);
+      StatusOr<Relation> built = BuildInput(context, statement, &outer, ctes,
+                                            &predicates_applied, exists_star);
       if (!built.HasValue()) {
         return std::nullopt;
       }
       source = built.MoveValue();
+      if (source.HasSpill()) {
+        return std::nullopt;
+      }
     }
     auto created = std::make_unique<CorrelatedIndex>();
     created->schema = source.schema;

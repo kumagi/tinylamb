@@ -73,24 +73,6 @@ using namespace select_rewrite_detail;
 
 namespace select_rewrite_detail {
 
-template <typename PredFn>
-bool AnyExpressionNode(  // NOLINT(misc-no-recursion)
-    const Expression& expr, const PredFn& pred, bool descend_query = true) {
-  if (!expr) {
-    return false;
-  }
-  if (pred(expr)) {
-    return true;
-  }
-  if (!descend_query && expr->Type() == TypeTag::kQueryExp) {
-    return false;
-  }
-  return std::ranges::any_of(
-      ExpressionChildren(expr), [&](const Expression& child) {
-        return AnyExpressionNode(child, pred, descend_query);
-      });
-}
-
 bool ContainsQueryExpression(const Expression& expression) {
   return AnyExpressionNode(expression, [](const Expression& e) {
     return e->Type() == TypeTag::kQueryExp;
@@ -98,11 +80,7 @@ bool ContainsQueryExpression(const Expression& expression) {
 }
 
 std::string LoweredStarName(std::string_view text) {
-  std::string lowered(text);
-  for (char& c : lowered) {
-    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  }
-  return lowered;
+  return AsciiToLower(text);
 }
 
 bool SelectListHasStarOrModifiers(const SelectStatement& stmt) {
@@ -318,25 +296,6 @@ std::string IntegerToName(T value) {
   return std::to_string(value);
 }
 
-template <typename Fn>
-void VisitStatementClauses(const SelectStatement& stmt, Fn&& visit_fn) {
-  visit_fn(stmt.WhereClause());
-  for (const NamedExpression& item : stmt.SelectList()) {
-    visit_fn(item.expression);
-  }
-  for (const Expression& expression : stmt.DistinctOn()) {
-    visit_fn(expression);
-  }
-  for (const Expression& expression : stmt.GroupBy()) {
-    visit_fn(expression);
-  }
-  visit_fn(stmt.Having());
-  visit_fn(stmt.Qualify());
-  for (const auto& term : stmt.OrderBy()) {
-    visit_fn(term.expression);
-  }
-}
-
 namespace {
 bool StmtOwnClausesHaveParam(  // NOLINT(misc-no-recursion)
     const SelectStatement& s) {
@@ -370,29 +329,16 @@ bool TpcdsStmtHasParam(  // NOLINT(misc-no-recursion)
   }
   for (const SelectSource& src : stmt.Sources()) {
     if (TpcdsExprHasParam(src.join_condition) ||
-        TpcdsExprHasParam(src.unnest) ||
-        (src.query != nullptr && TpcdsStmtHasParam(*src.query))) {
+        TpcdsExprHasParam(src.unnest)) {
       return true;
     }
   }
-  for (const auto& br : stmt.UnionAll()) {
-    if (br != nullptr && TpcdsStmtHasParam(*br)) {
-      return true;
-    }
-  }
-  if (const auto& tree = stmt.GetSetOperationTree(); tree != nullptr) {
-    if (tree->first != nullptr && TpcdsStmtHasParam(*tree->first)) {
-      return true;
-    }
-    for (const auto& br : tree->branches) {
-      if (br != nullptr && TpcdsStmtHasParam(*br)) {
-        return true;
-      }
-    }
-  }
-  return std::ranges::any_of(stmt.WithQueries(), [](const auto& entry) {
-    return entry.second != nullptr && TpcdsStmtHasParam(*entry.second);
-  });
+  bool found = false;
+  ForEachDirectChildStatement(stmt, /*include_with=*/true,
+                              [&](const SelectStatement& child) {
+                                found = found || TpcdsStmtHasParam(child);
+                              });
+  return found;
 }
 
 std::string ExplicitOrColumnOutputName(const NamedExpression& item) {
@@ -573,25 +519,6 @@ bool VisitSetOpLeavesAndSync(  // NOLINT(misc-no-recursion)
 // is recomputed with the visitor's own locality rule).
 namespace select_rewrite_detail {
 namespace {
-template <typename QueryFn>
-void VisitExpressionQueryNodes(  // NOLINT(misc-no-recursion)
-    const Expression& expression, QueryFn&& on_query) {
-  if (!expression) {
-    return;
-  }
-  if (expression->Type() == TypeTag::kQueryExp) {
-    const QueryExpression& query = expression->AsQueryExpression();
-    if (query.Query() != nullptr) {
-      on_query(query.Query().get());
-    }
-    VisitExpressionQueryNodes(query.Test(), on_query);
-    return;
-  }
-  for (const Expression& child : ExpressionChildren(expression)) {
-    VisitExpressionQueryNodes(child, on_query);
-  }
-}
-
 void CountCteReferencesInStatementImpl(  // NOLINT(misc-no-recursion)
     const SelectStatement& statement,
     const std::unordered_set<std::string>& names,
@@ -612,8 +539,7 @@ void CountCteReferencesInStatementImpl(  // NOLINT(misc-no-recursion)
   }
   const auto count_expr = [&](const Expression& expr) {
     VisitExpressionQueryNodes(expr, [&](const SelectStatement* q) {
-      CountCteReferencesInStatementImpl(*q, *active_names, counts,
-                                        /*is_root=*/false);
+      CountCteReferencesInStatementImpl(*q, *active_names, counts, false);
     });
   };
   if (!active_names->empty()) {
@@ -621,52 +547,27 @@ void CountCteReferencesInStatementImpl(  // NOLINT(misc-no-recursion)
       if (!source.table.empty() && active_names->contains(source.table)) {
         (*counts)[source.table]++;
       }
-      if (source.query != nullptr) {
-        CountCteReferencesInStatementImpl(*source.query, *active_names, counts,
-                                          /*is_root=*/false);
-      }
       count_expr(source.join_condition);
       count_expr(source.unnest);
     }
     VisitStatementClauses(statement, count_expr);
-    for (const auto& branch : statement.UnionAll()) {
-      if (branch != nullptr) {
-        CountCteReferencesInStatementImpl(*branch, *active_names, counts,
-                                          /*is_root=*/false);
-      }
-    }
-    if (const auto& tree = statement.GetSetOperationTree(); tree != nullptr) {
-      if (tree->first != nullptr) {
-        CountCteReferencesInStatementImpl(*tree->first, *active_names, counts,
-                                          /*is_root=*/false);
-      }
-      for (const auto& branch : tree->branches) {
-        if (branch != nullptr) {
-          CountCteReferencesInStatementImpl(*branch, *active_names, counts,
-                                            /*is_root=*/false);
-        }
-      }
-    }
+    ForEachDirectChildStatement(statement, /*include_with=*/false,
+                                [&](const SelectStatement& child) {
+                                  CountCteReferencesInStatementImpl(
+                                      child, *active_names, counts, false);
+                                });
   }
   for (const auto& [entry, body] : statement.WithQueries()) {
     if (body == nullptr) {
       continue;
     }
-    if (has_nested_with) {
-      // A non-recursive nested CTE is not visible inside its own definition, so
-      // a self-named reference inside its body still resolves to an outer CTE.
-      if (!statement.IsRecursiveWith(entry) && names.contains(entry)) {
-        std::unordered_set<std::string> body_names = unshadowed;
-        body_names.insert(entry);
-        CountCteReferencesInStatementImpl(*body, body_names, counts,
-                                          /*is_root=*/false);
-      } else if (!unshadowed.empty()) {
-        CountCteReferencesInStatementImpl(*body, unshadowed, counts,
-                                          /*is_root=*/false);
-      }
-    } else {
-      CountCteReferencesInStatementImpl(*body, names, counts,
-                                        /*is_root=*/false);
+    if (has_nested_with && !statement.IsRecursiveWith(entry) &&
+        names.contains(entry)) {
+      std::unordered_set<std::string> body_names = unshadowed;
+      body_names.insert(entry);
+      CountCteReferencesInStatementImpl(*body, body_names, counts, false);
+    } else if (!has_nested_with || !unshadowed.empty()) {
+      CountCteReferencesInStatementImpl(*body, *active_names, counts, false);
     }
   }
 }
@@ -720,22 +621,21 @@ CteReferenceSite FindSingleCteReference(  // NOLINT(misc-no-recursion)
             visit(source.query.get(), in_map, false);
           }
         }
-        const auto visit_expression = [&](const Expression& expression) {
+        VisitStatementClauses(*current, [&](const Expression& expression) {
           VisitExpressionQueryNodes(expression, [&](const SelectStatement* q) {
             visit(const_cast<SelectStatement*>(q), in_map, false);
           });
-        };
-        VisitStatementClauses(*current, visit_expression);
-        for (const auto& branch : current->UnionAll()) {
-          visit(branch.get(), in_map, false);
-        }
-        if (const auto& tree = current->GetSetOperationTree();
-            tree != nullptr) {
-          visit(tree->first.get(), in_map, false);
-          for (const auto& branch : tree->branches) {
-            visit(branch.get(), in_map, false);
-          }
-        }
+        });
+        ForEachDirectChildStatement(
+            *current, /*include_with=*/false,
+            [&](const SelectStatement& child) {
+              if (std::ranges::none_of(current->Sources(),
+                                       [&](const SelectSource& s) {
+                                         return s.query.get() == &child;
+                                       })) {
+                visit(const_cast<SelectStatement*>(&child), in_map, false);
+              }
+            });
         for (const auto& [entry, body] : current->WithQueries()) {
           (void)entry;
           // Bodies owned by a WITH map (at any depth) count as map bodies;
@@ -1082,22 +982,18 @@ bool InlineSingleUseGroupedCtes(SelectStatement* outer,
         continue;
       }
       const auto& body = *found->second;
+      bool clause_has_subquery = false;
+      VisitStatementClauses(body, [&](const Expression& expr) {
+        clause_has_subquery =
+            clause_has_subquery || ContainsQueryExpression(expr);
+      });
       if (body.GroupBy().empty() || body.IsGroupAll() || body.Having() ||
           body.HasLimit() || body.Offset() != 0 || body.Distinct() ||
           body.HasDistinctOn() || body.Qualify() ||
           !body.WithQueries().empty() || !body.UnionAll().empty() ||
           body.GetSetOperationTree() ||
           relational_detail::StatementContainsVolatileFunction(body) ||
-          ContainsQueryExpression(body.WhereClause()) ||
-          std::ranges::any_of(body.GroupBy(), ContainsQueryExpression) ||
-          std::ranges::any_of(body.OrderBy(),
-                              [](const auto& term) {
-                                return ContainsQueryExpression(term.expression);
-                              }) ||
-          std::ranges::any_of(body.SelectList(),
-                              [](const auto& item) {
-                                return ContainsQueryExpression(item.expression);
-                              }) ||
+          clause_has_subquery ||
           std::ranges::any_of(body.Sources(), [&](const auto& inner) {
             return inner.query || inner.unnest || inner.sample ||
                    inner.is_lateral || inner.from_nested_join ||
@@ -1206,30 +1102,16 @@ size_t CountNestedCteReferences(  // NOLINT(misc-no-recursion)
         source.table == name) {
       ++count;
     }
-    if (source.query != nullptr) {
-      count += CountNestedCteReferences(*source.query, name, true, true);
-    }
     CountNestedCteReferencesInExpression(source.join_condition, name, &count);
     CountNestedCteReferencesInExpression(source.unnest, name, &count);
   }
   VisitStatementClauses(statement, [&](const Expression& expr) {
     CountNestedCteReferencesInExpression(expr, name, &count);
   });
-  for (const auto& branch : statement.UnionAll()) {
-    if (branch != nullptr) {
-      count += CountNestedCteReferences(*branch, name, true, true);
-    }
-  }
-  if (const auto& tree = statement.GetSetOperationTree(); tree != nullptr) {
-    if (tree->first != nullptr) {
-      count += CountNestedCteReferences(*tree->first, name, true, true);
-    }
-    for (const auto& branch : tree->branches) {
-      if (branch != nullptr) {
-        count += CountNestedCteReferences(*branch, name, true, true);
-      }
-    }
-  }
+  ForEachDirectChildStatement(
+      statement, /*include_with=*/false, [&](const SelectStatement& child) {
+        count += CountNestedCteReferences(child, name, true, true);
+      });
   if (walk_with_queries) {
     for (const auto& [cte_name, cte_body] : statement.WithQueries()) {
       if (cte_body != nullptr &&
@@ -1367,44 +1249,24 @@ bool CteBodyTakesRestriction(SelectStatement& body,
     // Case (2): GROUP BY over a UNION [ALL|DISTINCT] derived table (Q75).
     if (!body.GroupBy().empty() &&
         (!inner.UnionAll().empty() || inner.GetSetOperationTree() != nullptr)) {
+      const auto& tree = inner.GetSetOperationTree();
+      const auto& kinds = tree ? tree->kinds : inner.SetOperationKinds();
+      const auto& rest = tree ? tree->branches : inner.UnionAll();
+      SelectStatement* first = tree ? tree->first.get() : &inner;
+      if (!first || rest.empty() || kinds.size() != rest.size() ||
+          std::ranges::any_of(kinds,
+                              [](SetOperationKind k) {
+                                return k != SetOperationKind::kUnionAll &&
+                                       k != SetOperationKind::kUnion;
+                              }) ||
+          std::ranges::any_of(rest, [](const auto& br) { return !br; })) {
+        return false;
+      }
       std::vector<SelectStatement*> branches;
-      if (const auto& tree = inner.GetSetOperationTree(); tree != nullptr) {
-        if (!tree->first || tree->branches.empty() ||
-            tree->kinds.size() != tree->branches.size()) {
-          return false;
-        }
-        for (SetOperationKind k : tree->kinds) {
-          if (k != SetOperationKind::kUnionAll &&
-              k != SetOperationKind::kUnion) {
-            return false;
-          }
-        }
-        branches.reserve(1 + tree->branches.size());
-        branches.push_back(tree->first.get());
-        for (const auto& br : tree->branches) {
-          if (!br) {
-            return false;
-          }
-          branches.push_back(br.get());
-        }
-      } else {
-        if (inner.SetOperationKinds().size() != inner.UnionAll().size()) {
-          return false;
-        }
-        for (SetOperationKind k : inner.SetOperationKinds()) {
-          if (k != SetOperationKind::kUnionAll &&
-              k != SetOperationKind::kUnion) {
-            return false;
-          }
-        }
-        branches.reserve(1 + inner.UnionAll().size());
-        branches.push_back(&inner);
-        for (const auto& br : inner.UnionAll()) {
-          if (!br) {
-            return false;
-          }
-          branches.push_back(br.get());
-        }
+      branches.reserve(1 + rest.size());
+      branches.push_back(first);
+      for (const auto& br : rest) {
+        branches.push_back(br.get());
       }
       std::unordered_set<std::string> body_gkeys;
       for (const Expression& key : body.GroupBy()) {
@@ -1997,10 +1859,7 @@ bool FlattenOneDerivedSource(SelectStatement* outer, size_t index,
 // this slice.
 namespace {
 bool ContainsStarReference(const Expression& expression) {
-  return AnyExpressionNode(expression, [](const Expression& current) {
-    return current->Type() == TypeTag::kColumnValue &&
-           current->AsColumnValue().GetColumnName().name == "*";
-  });
+  return AnyExpressionNode(expression, IsStarColumn);
 }
 
 bool UnionProjectionExpressionSafe(const Expression& expression) {
@@ -2029,12 +1888,8 @@ bool UnionBranchShapeOk(const SelectStatement& part, bool is_head) {
                    part.Offset() != 0 || !part.OrderBy().empty())) {
     return false;
   }
-  const SelectSource& source = part.Sources().front();
-  if (source.query != nullptr || source.unnest || source.is_lateral ||
-      source.sample || source.table.empty() || !source.using_columns.empty() ||
-      source.from_nested_join || source.join_condition ||
-      (source.join_type != JoinType::kCross &&
-       source.join_type != JoinType::kInner)) {
+  if (!IsPlainTableSource(part.Sources().front(), /*inner_or_cross_only=*/true,
+                          /*allow_join_condition=*/false)) {
     return false;
   }
   // A window call is evaluated over the whole query block, so merging the
@@ -2062,15 +1917,9 @@ ComputeExpandedUnionBranchSelectList(const SelectStatement* part,
   if (part == nullptr || part->Sources().size() != 1) {
     return std::nullopt;
   }
-  bool has_star = false;
-  for (const NamedExpression& item : part->SelectList()) {
-    if (item.expression && item.expression->Type() == TypeTag::kColumnValue &&
-        item.expression->AsColumnValue().GetColumnName().name == "*") {
-      has_star = true;
-      break;
-    }
-  }
-  if (!has_star) {
+  if (!std::ranges::any_of(part->SelectList(), [](const NamedExpression& item) {
+        return IsStarColumn(item.expression);
+      })) {
     return part->SelectList();
   }
   const SelectSource& source = part->Sources().front();
@@ -2078,38 +1927,36 @@ ComputeExpandedUnionBranchSelectList(const SelectStatement* part,
   if (!found.HasValue()) {
     return std::nullopt;
   }
-  const std::string relation =
-      source.alias.empty() ? source.table : source.alias;
+  const std::string relation = SourceEffectiveName(source);
   std::vector<NamedExpression> expanded;
   for (const NamedExpression& item : part->SelectList()) {
-    if (item.expression && item.expression->Type() == TypeTag::kColumnValue &&
-        item.expression->AsColumnValue().GetColumnName().name == "*") {
-      const ColumnName& star = item.expression->AsColumnValue().GetColumnName();
-      if (!star.schema.empty() && !IdentifierEquals(star.schema, relation) &&
-          !IdentifierEquals(star.schema, source.table)) {
+    if (!IsStarColumn(item.expression)) {
+      expanded.push_back(item);
+      continue;
+    }
+    const ColumnName& star = item.expression->AsColumnValue().GetColumnName();
+    if (!star.schema.empty() && !IdentifierEquals(star.schema, relation) &&
+        !IdentifierEquals(star.schema, source.table)) {
+      return std::nullopt;
+    }
+    if (item.star_modifiers) {
+      std::unordered_set<std::string> resolved_except;
+      std::unordered_set<std::string> resolved_replace;
+      ExpandStarWithModifiers(item, relation, found.Value()->GetSchema(),
+                              &expanded, &resolved_except, &resolved_replace);
+      if (resolved_except.size() !=
+              item.star_modifiers->except_columns.size() ||
+          resolved_replace.size() !=
+              item.star_modifiers->replace_items.size()) {
         return std::nullopt;
-      }
-      if (item.star_modifiers) {
-        std::unordered_set<std::string> resolved_except;
-        std::unordered_set<std::string> resolved_replace;
-        ExpandStarWithModifiers(item, relation, found.Value()->GetSchema(),
-                                &expanded, &resolved_except, &resolved_replace);
-        if (resolved_except.size() !=
-                item.star_modifiers->except_columns.size() ||
-            resolved_replace.size() !=
-                item.star_modifiers->replace_items.size()) {
-          return std::nullopt;
-        }
-        continue;
-      }
-      for (size_t i = 0; i < found.Value()->GetSchema().ColumnCount(); ++i) {
-        const std::string& col =
-            found.Value()->GetSchema().GetColumn(i).Name().name;
-        expanded.emplace_back(col, ColumnValueExp(ColumnName(relation, col)));
       }
       continue;
     }
-    expanded.push_back(item);
+    for (size_t i = 0; i < found.Value()->GetSchema().ColumnCount(); ++i) {
+      const std::string& col =
+          found.Value()->GetSchema().GetColumn(i).Name().name;
+      expanded.emplace_back(col, ColumnValueExp(ColumnName(relation, col)));
+    }
   }
   return expanded;
 }
@@ -2133,23 +1980,18 @@ void CollectEqualityConsts(
     if (conjunct->Type() == TypeTag::kBinaryExp &&
         conjunct->AsBinaryExpression().Op() == BinaryOperation::kEquals) {
       const auto& binary = conjunct->AsBinaryExpression();
-      const Expression* column_side = nullptr;
-      const Expression* const_side = nullptr;
-      if (binary.Left()->Type() == TypeTag::kColumnValue &&
-          binary.Right()->Type() == TypeTag::kConstantValue) {
-        column_side = &binary.Left();
-        const_side = &binary.Right();
-      } else if (binary.Right()->Type() == TypeTag::kColumnValue &&
-                 binary.Left()->Type() == TypeTag::kConstantValue) {
-        column_side = &binary.Right();
-        const_side = &binary.Left();
-      }
-      if (column_side != nullptr && const_side != nullptr) {
-        const ColumnName& column =
-            (*column_side)->AsColumnValue().GetColumnName();
-        const Value& constant = (*const_side)->AsConstantValue().GetValue();
+      const bool lr = binary.Left()->Type() == TypeTag::kColumnValue &&
+                      binary.Right()->Type() == TypeTag::kConstantValue;
+      const bool rl = !lr && binary.Right()->Type() == TypeTag::kColumnValue &&
+                      binary.Left()->Type() == TypeTag::kConstantValue;
+      if (lr || rl) {
+        const auto& col_e = lr ? binary.Left() : binary.Right();
+        const auto& val_e = lr ? binary.Right() : binary.Left();
+        const Value& constant = val_e->AsConstantValue().GetValue();
         if (!constant.IsNull()) {
-          out->emplace(LoweredStarName(column.name), constant);
+          out->emplace(
+              LoweredStarName(col_e->AsColumnValue().GetColumnName().name),
+              constant);
         }
       }
       continue;
@@ -2620,17 +2462,10 @@ bool DecorrelateOneLateralSource(SelectStatement* outer, size_t index,
       std::make_shared<SelectStatement>(*inner);
   bool appended_hidden_column = false;
   for (const Correlation& correlation : correlations) {
-    std::string lowered = correlation.inner_name;
-    for (char& c : lowered) {
-      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
+    const std::string lowered = LoweredStarName(correlation.inner_name);
     bool projected = false;
     for (const NamedExpression& item : new_inner->SelectList()) {
-      std::string item_lowered = item.name;
-      for (char& c : item_lowered) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-      }
-      if (item_lowered != lowered) {
+      if (LoweredStarName(item.name) != lowered) {
         continue;
       }
       if (!item.expression ||
@@ -3430,44 +3265,17 @@ size_t FuseSiblingDerivedAggregates(SelectStatement* outer) {
     }
     return current;
   };
-  std::optional<Expression> rebound_where = rebind_outer(outer->WhereClause());
-  if (!rebound_where.has_value()) {
+  auto rebound_where = rebind_outer(outer->WhereClause());
+  auto rebound_select =
+      TryMapNamedExprVector(outer->SelectList(), rebind_outer);
+  auto rebound_group = TryMapExprVector(outer->GroupBy(), rebind_outer);
+  auto rebound_having = rebind_outer(outer->Having());
+  auto rebound_qualify = rebind_outer(outer->Qualify());
+  auto rebound_distinct_on =
+      TryMapExprVector(outer->DistinctOn(), rebind_outer);
+  if (!rebound_where || !rebound_select || !rebound_group || !rebound_having ||
+      !rebound_qualify || !rebound_distinct_on) {
     return 0;
-  }
-  std::vector<Expression> rebound_select;
-  rebound_select.reserve(outer->SelectList().size());
-  for (const NamedExpression& item : outer->SelectList()) {
-    std::optional<Expression> rebound = rebind_outer(item.expression);
-    if (!rebound.has_value()) {
-      return 0;
-    }
-    rebound_select.push_back(std::move(*rebound));
-  }
-  std::vector<Expression> rebound_group;
-  rebound_group.reserve(outer->GroupBy().size());
-  for (const Expression& key : outer->GroupBy()) {
-    std::optional<Expression> rebound = rebind_outer(key);
-    if (!rebound.has_value()) {
-      return 0;
-    }
-    rebound_group.push_back(std::move(*rebound));
-  }
-  std::optional<Expression> rebound_having = rebind_outer(outer->Having());
-  if (!rebound_having.has_value()) {
-    return 0;
-  }
-  std::optional<Expression> rebound_qualify = rebind_outer(outer->Qualify());
-  if (!rebound_qualify.has_value()) {
-    return 0;
-  }
-  std::vector<Expression> rebound_distinct_on;
-  rebound_distinct_on.reserve(outer->DistinctOn().size());
-  for (const Expression& term : outer->DistinctOn()) {
-    std::optional<Expression> rebound = rebind_outer(term);
-    if (!rebound.has_value()) {
-      return 0;
-    }
-    rebound_distinct_on.push_back(std::move(*rebound));
   }
   std::vector<SelectStatement::OrderByTerm> rebound_order;
   rebound_order.reserve(outer->OrderBy().size());
@@ -3482,29 +3290,19 @@ size_t FuseSiblingDerivedAggregates(SelectStatement* outer) {
       // either; refuse instead of guessing.
       const bool references_member =
           std::ranges::any_of(members, [&term](const FuseMember& member) {
-            return !IdentifierEquals(member.alias, "") && [&] {
-              bool found = false;
-              const auto walk = [&](const auto& self,
-                                    const Expression& expression) -> void {
-                if (!expression || found) {
-                  return;
-                }
-                if (expression->Type() == TypeTag::kColumnValue) {
-                  const ColumnName& column =
-                      expression->AsColumnValue().GetColumnName();
-                  if (!column.schema.empty() &&
-                      IdentifierEquals(column.schema, member.alias)) {
-                    found = true;
-                  }
-                  return;
-                }
-                for (const Expression& child : ExpressionChildren(expression)) {
-                  self(self, child);
-                }
-              };
-              walk(walk, term.expression);
-              return found;
-            }();
+            return !IdentifierEquals(member.alias, "") &&
+                   AnyExpressionNode(
+                       term.expression,
+                       [&](const Expression& e) {
+                         if (e->Type() != TypeTag::kColumnValue) {
+                           return false;
+                         }
+                         const ColumnName& column =
+                             e->AsColumnValue().GetColumnName();
+                         return !column.schema.empty() &&
+                                IdentifierEquals(column.schema, member.alias);
+                       },
+                       /*descend_query=*/true);
           });
       if (references_member) {
         const NamedExpression* match = nullptr;
@@ -3562,18 +3360,12 @@ size_t FuseSiblingDerivedAggregates(SelectStatement* outer) {
                   : conjunct;
   }
   outer->SetWhereClause(where);
-  std::vector<NamedExpression> select_list;
-  select_list.reserve(outer->SelectList().size());
-  for (size_t i = 0; i < outer->SelectList().size(); ++i) {
-    select_list.emplace_back(outer->SelectList()[i].name,
-                             std::move(rebound_select[i]));
-  }
-  outer->SetSelectList(std::move(select_list));
-  outer->SetGroupBy(std::move(rebound_group));
-  outer->SetHaving(*rebound_having);
-  outer->SetQualify(*rebound_qualify);
-  if (!rebound_distinct_on.empty()) {
-    outer->SetDistinctOn(std::move(rebound_distinct_on));
+  outer->SetSelectList(std::move(*rebound_select));
+  outer->SetGroupBy(std::move(*rebound_group));
+  outer->SetHaving(std::move(*rebound_having));
+  outer->SetQualify(std::move(*rebound_qualify));
+  if (!rebound_distinct_on->empty()) {
+    outer->SetDistinctOn(std::move(*rebound_distinct_on));
   }
   outer->SetOrderBy(std::move(rebound_order));
   return 1;
@@ -3748,72 +3540,29 @@ bool FlattenGroupedDerivedJoinCore(SelectStatement* outer) {
         }
         return found->second;
       }
-      std::string lowered = column.name;
-      for (char& c : lowered) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-      }
-      const auto found = outputs.find(lowered);
+      const auto found = outputs.find(LoweredStarName(column.name));
       if (found == outputs.end()) {
         return std::nullopt;
       }
       return found->second;
     }
-    std::vector<Expression> children = ExpressionChildren(expression);
-    std::vector<Expression> substituted;
-    substituted.reserve(children.size());
-    for (const Expression& child : children) {
-      std::optional<Expression> mapped = substitute(child);
-      if (!mapped.has_value()) {
-        return std::nullopt;
-      }
-      substituted.push_back(std::move(*mapped));
+    auto substituted =
+        TryMapExprVector(ExpressionChildren(expression), substitute);
+    if (!substituted.has_value()) {
+      return std::nullopt;
     }
-    return WithExpressionChildren(expression, std::move(substituted));
+    return WithExpressionChildren(expression, std::move(*substituted));
   };
-  std::vector<NamedExpression> new_select;
-  new_select.reserve(outer->SelectList().size());
-  for (const NamedExpression& item : outer->SelectList()) {
-    std::optional<Expression> mapped = substitute(item.expression);
-    if (!mapped.has_value()) {
-      return false;
-    }
-    new_select.emplace_back(item.name, std::move(*mapped));
-  }
-  std::optional<Expression> new_where = substitute(outer->WhereClause());
-  std::optional<Expression> new_having = substitute(outer->Having());
-  std::optional<Expression> new_qualify = substitute(outer->Qualify());
-  if (!new_where.has_value() || !new_having.has_value() ||
-      !new_qualify.has_value()) {
+  auto new_select = TryMapNamedExprVector(outer->SelectList(), substitute);
+  auto new_where = substitute(outer->WhereClause());
+  auto new_having = substitute(outer->Having());
+  auto new_qualify = substitute(outer->Qualify());
+  auto new_group = TryMapExprVector(outer->GroupBy(), substitute);
+  auto new_order = TryMapOrderByVector(outer->OrderBy(), substitute);
+  auto new_distinct_on = TryMapExprVector(outer->DistinctOn(), substitute);
+  if (!new_select || !new_where || !new_having || !new_qualify || !new_group ||
+      !new_order || !new_distinct_on) {
     return false;
-  }
-  std::vector<Expression> new_group;
-  new_group.reserve(outer->GroupBy().size());
-  for (const Expression& expression : outer->GroupBy()) {
-    std::optional<Expression> mapped = substitute(expression);
-    if (!mapped.has_value()) {
-      return false;
-    }
-    new_group.push_back(std::move(*mapped));
-  }
-  std::vector<SelectStatement::OrderByTerm> new_order = outer->OrderBy();
-  for (SelectStatement::OrderByTerm& term : new_order) {
-    std::optional<Expression> mapped = substitute(term.expression);
-    if (!mapped.has_value()) {
-      return false;
-    }
-    term.expression = std::move(*mapped);
-  }
-  // DISTINCT ON resolves in the projection scope too: a reference to the
-  // derived output must be substituted before the derived source is spliced
-  // away, or it would bind to an unrelated base column (or nowhere).
-  std::vector<Expression> new_distinct_on;
-  new_distinct_on.reserve(outer->DistinctOn().size());
-  for (const Expression& key : outer->DistinctOn()) {
-    std::optional<Expression> mapped = substitute(key);
-    if (!mapped.has_value()) {
-      return false;
-    }
-    new_distinct_on.push_back(std::move(*mapped));
   }
   // Publish the inner join core as the outer FROM and merge the WHERE.
   Expression merged_where = std::move(*new_where);
@@ -3825,14 +3574,14 @@ bool FlattenGroupedDerivedJoinCore(SelectStatement* outer) {
   }
   outer->SetSources(inner->Sources());
   outer->SetWhereClause(std::move(merged_where));
-  outer->SetSelectList(std::move(new_select));
-  outer->SetGroupBy(std::move(new_group));
+  outer->SetSelectList(std::move(*new_select));
+  outer->SetGroupBy(std::move(*new_group));
   outer->SetHaving(std::move(*new_having));
   outer->SetQualify(std::move(*new_qualify));
-  if (!new_distinct_on.empty()) {
-    outer->SetDistinctOn(std::move(new_distinct_on));
+  if (!new_distinct_on->empty()) {
+    outer->SetDistinctOn(std::move(*new_distinct_on));
   }
-  outer->SetOrderBy(std::move(new_order));
+  outer->SetOrderBy(std::move(*new_order));
   return true;
 }
 
@@ -4224,19 +3973,15 @@ bool FlattenOneDerivedSource(SelectStatement* outer, size_t index,
   }
   // Substitute derived references across the outer statement. (Stars were
   // rejected above and need no handling here.)
-  std::vector<NamedExpression> new_select;
-  for (const NamedExpression& item : outer->SelectList()) {
-    std::optional<Expression> mapped =
-        SubstituteDerivedOutputs(item.expression, scope, base_column_names);
-    if (!mapped.has_value()) {
-      return false;
-    }
-    new_select.emplace_back(item.name, std::move(*mapped));
-  }
   const auto substitute_field = [&](const Expression& expression) {
     return SubstituteDerivedOutputs(expression, scope, base_column_names);
   };
-  std::optional<Expression> new_where = substitute_field(outer->WhereClause());
+  auto new_select =
+      TryMapNamedExprVector(outer->SelectList(), substitute_field);
+  auto new_where = substitute_field(outer->WhereClause());
+  if (!new_select || !new_where) {
+    return false;
+  }
   const auto is_outer_select_alias = [&](const std::string& name) {
     return std::ranges::any_of(
         outer->SelectList(), [&](const NamedExpression& item) {
@@ -4284,25 +4029,11 @@ bool FlattenOneDerivedSource(SelectStatement* outer, size_t index,
     }
     term.expression = std::move(*mapped);
   }
-  std::vector<Expression> new_group;
-  for (const Expression& expression : outer->GroupBy()) {
-    std::optional<Expression> mapped = substitute_field(expression);
-    if (!mapped.has_value()) {
-      return false;
-    }
-    new_group.push_back(std::move(*mapped));
-  }
-  std::vector<Expression> new_distinct_on;
-  new_distinct_on.reserve(outer->DistinctOn().size());
-  for (const Expression& expression : outer->DistinctOn()) {
-    std::optional<Expression> mapped = substitute_field(expression);
-    if (!mapped.has_value()) {
-      return false;
-    }
-    new_distinct_on.push_back(std::move(*mapped));
-  }
-  std::optional<Expression> new_having = substitute_field(outer->Having());
-  if (!new_where.has_value() || !new_having.has_value()) {
+  auto new_group = TryMapExprVector(outer->GroupBy(), substitute_field);
+  auto new_distinct_on =
+      TryMapExprVector(outer->DistinctOn(), substitute_field);
+  auto new_having = substitute_field(outer->Having());
+  if (!new_group || !new_distinct_on || !new_having) {
     return false;
   }
   // Merge the inner WHERE into the outer WHERE — or into the ON condition
@@ -4352,11 +4083,11 @@ bool FlattenOneDerivedSource(SelectStatement* outer, size_t index,
   sources[index].query = nullptr;
   outer->SetSources(std::move(sources));
   outer->SetWhereClause(std::move(merged_where));
-  outer->SetSelectList(std::move(new_select));
+  outer->SetSelectList(std::move(*new_select));
   outer->SetOrderBy(std::move(new_order));
-  outer->SetGroupBy(std::move(new_group));
-  if (!new_distinct_on.empty()) {
-    outer->SetDistinctOn(std::move(new_distinct_on));
+  outer->SetGroupBy(std::move(*new_group));
+  if (!new_distinct_on->empty()) {
+    outer->SetDistinctOn(std::move(*new_distinct_on));
   }
   outer->SetHaving(std::move(*new_having));
   return true;
@@ -4710,7 +4441,6 @@ bool ColumnIsPrimaryKey(const GroupingRelation& relation,
 }  // namespace select_rewrite_detail
 
 namespace select_rewrite_detail {
-namespace {
 Expression SubstituteSelectAliases(
     const Expression& expression,
     const std::unordered_map<std::string, Expression>& aliases,
@@ -4735,6 +4465,7 @@ Expression SubstituteSelectAliases(
         return e;
       });
 }
+namespace {
 
 std::unordered_map<std::string, Expression> CollectSelectAliases(
     const SelectStatement& select) {
@@ -4889,17 +4620,15 @@ bool ReduceGroupByFunctionalDependenciesOne(SelectStatement* select,
       return false;
     }
   }
-  if (!columns_are_functional(substitute_aliases(select->Having()))) {
+  auto check_aliased = [&](const Expression& expr) {
+    return columns_are_functional(substitute_aliases(expr));
+  };
+  if (!check_aliased(select->Having()) ||
+      (select->Qualify() && !check_aliased(select->Qualify())) ||
+      !std::ranges::all_of(select->OrderBy(), [&](const auto& order) {
+        return check_aliased(order.expression);
+      })) {
     return false;
-  }
-  if (select->Qualify() &&
-      !columns_are_functional(substitute_aliases(select->Qualify()))) {
-    return false;
-  }
-  for (const auto& order : select->OrderBy()) {
-    if (!columns_are_functional(substitute_aliases(order.expression))) {
-      return false;
-    }
   }
 
   select->SetGroupBy(std::move(reduced));
@@ -5283,26 +5012,8 @@ bool PushHavingExtremumBounds(SelectStatement* select,
     Expression rhs = bin.Right();
     if (lhs && rhs && lhs->Type() == TypeTag::kConstantValue &&
         rhs->Type() == TypeTag::kAggregateExp) {
-      switch (op) {
-        case BinaryOperation::kLessThan:
-          op = BinaryOperation::kGreaterThan;
-          std::swap(lhs, rhs);
-          break;
-        case BinaryOperation::kLessThanEquals:
-          op = BinaryOperation::kGreaterThanEquals;
-          std::swap(lhs, rhs);
-          break;
-        case BinaryOperation::kGreaterThan:
-          op = BinaryOperation::kLessThan;
-          std::swap(lhs, rhs);
-          break;
-        case BinaryOperation::kGreaterThanEquals:
-          op = BinaryOperation::kLessThanEquals;
-          std::swap(lhs, rhs);
-          break;
-        default:
-          break;
-      }
+      op = select_rewrite_detail::FlipComparisonOp(op).value_or(op);
+      std::swap(lhs, rhs);
     }
     if (!lhs || !rhs || lhs->Type() != TypeTag::kAggregateExp ||
         rhs->Type() != TypeTag::kConstantValue) {

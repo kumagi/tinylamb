@@ -555,6 +555,7 @@ struct PipelineGraph {
   // publishing any rows and leaves the ordinary stages ready to execute.
   std::function<StatusOr<std::shared_ptr<PipelineSource>>(PipelineContext&)>
       try_fused_root{};
+  PipelineContext::SubqueryExecuteFn subquery_executor{};
 };
 
 // Preferred grant a lowering may request for one pipeline, clamped to

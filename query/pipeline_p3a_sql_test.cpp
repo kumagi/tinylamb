@@ -567,7 +567,10 @@ TEST_F(PipelineP3aSqlTest,
       ProcessMemoryBudget::Global().SetTestOpMemoryBytes(0);
     }
 
-    EXPECT_EQ(default_analyze.find("GroupAgg"), std::string::npos)
+    EXPECT_NE(default_analyze.find("GroupAgg"), std::string::npos)
+        << q << "\n"
+        << default_analyze;
+    EXPECT_NE(default_analyze.find("legacy_source_ms=0"), std::string::npos)
         << q << "\n"
         << default_analyze;
     EXPECT_NE(tight_analyze.find("GroupAgg"), std::string::npos)
@@ -577,6 +580,66 @@ TEST_F(PipelineP3aSqlTest,
         << q << "\n"
         << tight_analyze;
     EXPECT_EQ(default_rows, tight_rows) << q;
+  }
+}
+
+TEST_F(PipelineP3aSqlTest,
+       DerivedGroupedSubqueryAndScalarAggExecuteWithoutLegacySource) {
+  OocKnobsResetGuard reset_knobs;
+  EnvVarGuard exec_guard("TINYLAMB_EXEC_ENGINE", nullptr);
+  EnvVarGuard route_guard("TINYLAMB_GROUPED_ROUTE", nullptr);
+  EnvVarGuard disable_guard("TINYLAMB_DISABLE_GROUPED_PIPELINE", nullptr);
+  EnvVarGuard enable_guard("TINYLAMB_ENABLE_GROUPED_PIPELINE", nullptr);
+  PopulateJoinAggDataset(this, /*fact_rows=*/2000, /*dim_rows=*/200);
+
+  const std::string scalar_q =
+      "SELECT COUNT(*) AS c, SUM(amount) AS s FROM fact WHERE amount >= 100;";
+  const std::string derived_grp_q =
+      "SELECT COUNT(*) AS n_groups, SUM(s1) AS total_s1, MAX(c) AS max_c "
+      "FROM (SELECT f_key, COUNT(*) AS c, SUM(amount) AS s1 "
+      "FROM fact GROUP BY f_key) g;";
+
+  for (const std::string& q : {scalar_q, derived_grp_q}) {
+    const std::string analyze = ExplainText("EXPLAIN ANALYZE " + q);
+    EXPECT_NE(analyze.find("Aggregate"), std::string::npos) << q << "\n"
+                                                            << analyze;
+    EXPECT_NE(analyze.find("legacy_source_ms=0"), std::string::npos)
+        << q << "\n"
+        << analyze;
+
+    const std::vector<Row> pipe_rows = MustRun(q);
+    engine_->SetForceRelationalFallback(true);
+    const std::vector<Row> rel_rows = MustRun(q);
+    engine_->SetForceRelationalFallback(false);
+    ASSERT_EQ(pipe_rows.size(), rel_rows.size()) << q;
+    for (size_t i = 0; i < pipe_rows.size(); ++i) {
+      EXPECT_EQ(SerializeRow(pipe_rows[i]), SerializeRow(rel_rows[i])) << q;
+    }
+  }
+}
+
+TEST_F(PipelineP3aSqlTest, DerivedWindowTopKExecutesWithoutLegacySource) {
+  OocKnobsResetGuard reset_knobs;
+  EnvVarGuard exec_guard("TINYLAMB_EXEC_ENGINE", nullptr);
+  PopulateJoinAggDataset(this, /*fact_rows=*/2000, /*dim_rows=*/200);
+
+  const std::string q =
+      "SELECT f_id, f_key, amount, rn FROM ("
+      "  SELECT f_id, f_key, amount, "
+      "         ROW_NUMBER() OVER (PARTITION BY f_key "
+      "                            ORDER BY amount DESC, f_id ASC) AS rn "
+      "  FROM fact WHERE amount >= 50"
+      ") w WHERE rn <= 3 ORDER BY f_key ASC, rn ASC;";
+  const std::string analyze = ExplainText("EXPLAIN ANALYZE " + q);
+  EXPECT_NE(analyze.find("legacy_source_ms=0"), std::string::npos) << analyze;
+
+  const std::vector<Row> pipe_rows = MustRun(q);
+  engine_->SetForceRelationalFallback(true);
+  const std::vector<Row> rel_rows = MustRun(q);
+  engine_->SetForceRelationalFallback(false);
+  ASSERT_EQ(pipe_rows.size(), rel_rows.size());
+  for (size_t i = 0; i < pipe_rows.size(); ++i) {
+    EXPECT_EQ(SerializeRow(pipe_rows[i]), SerializeRow(rel_rows[i]));
   }
 }
 

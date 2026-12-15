@@ -33,6 +33,7 @@
 #include "executor/values.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/cast_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/jit.hpp"
@@ -40,7 +41,9 @@
 #include "plan/aggregation_plan.hpp"
 #include "plan/full_scan_plan.hpp"
 #include "plan/projection_plan.hpp"
+#include "plan/relation_rename_plan.hpp"
 #include "plan/selection_plan.hpp"
+#include "plan/topn_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "type/row_block_codec.hpp"
 #include "type/schema.hpp"
@@ -1284,6 +1287,479 @@ TEST(PipelineP3aTest, CaptureExplainDefaultsFalseInPipelineLoweringOptions) {
   EXPECT_TRUE(enabled_graph.capture_explain);
   EXPECT_EQ(ctx.Abort(), Status::kSuccess);
   db->DeleteAll();
+}
+
+TEST(PipelineP3aTest, FusedColumnarFilterAggSupportsAvgDoubleDateAndOverflow) {
+  const Schema schema(
+      "t",
+      {Column("k", ValueType::kInt64), Column("d", ValueType::kDate),
+       Column("f", ValueType::kDouble), Column("flag", ValueType::kInt64)});
+  ASSIGN_OR_ASSERT_FAIL(
+      std::unique_ptr<Database>, db,
+      Database::Create("p3a_col_fused_agg_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+  std::vector<Row> rows;
+  rows.emplace_back(std::vector<Value>{Value(int64_t{10}),
+                                       Value::DateFromDays(100), Value(1.5),
+                                       Value(int64_t{1})});
+  rows.emplace_back(std::vector<Value>{Value(int64_t{20}),
+                                       Value::DateFromDays(200), Value(2.5),
+                                       Value(int64_t{1})});
+  rows.emplace_back(std::vector<Value>{Value(int64_t{999}),
+                                       Value::DateFromDays(50), Value(100.0),
+                                       Value(int64_t{0})});
+  rows.emplace_back(
+      std::vector<Value>{Value(), Value(), Value(), Value(int64_t{1})});
+
+  auto values = std::make_shared<ValuesPlan>(schema, std::move(rows));
+  auto sel = std::make_shared<SelectionPlan>(
+      values,
+      BinaryExpressionExp(ColumnValueExp("flag"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{0}))),
+      values->GetStats());
+  auto agg = std::make_shared<AggregationPlan>(
+      sel, std::vector<NamedExpression>{
+               {"avg_k", AggregateExpressionExp(
+                             AggregationType::kAvg,
+                             CastExpressionExp(ColumnValueExp("k"), "DOUBLE"))},
+               {"sum_f", AggregateExpressionExp(AggregationType::kSum,
+                                                ColumnValueExp("f"))},
+               {"min_d", AggregateExpressionExp(AggregationType::kMin,
+                                                ColumnValueExp("d"))},
+               {"cnt", AggregateExpressionExp(AggregationType::kCount,
+                                              ColumnValueExp("*"))}});
+  PipelineLoweringOptions opts;
+  opts.capture_explain = true;
+  opts.requested_dop = 4;
+  opts.subquery_executor =
+      [](TransactionContext&, const SelectStatement&,
+         const relational_detail::Scope*,
+         const std::unordered_map<
+             std::string, std::shared_ptr<relational_detail::Relation>>&)
+      -> StatusOr<relational_detail::Relation> {
+    return StatusError(StatusCode::kNotImplemented, "sentinel");
+  };
+
+  ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                        PipelineLowering::Lower(agg, ctx, opts));
+  ASSERT_TRUE(static_cast<bool>(graph.subquery_executor));
+  ASSERT_FALSE(graph.stages.empty());
+  EXPECT_EQ(graph.stages.front().name, "FusedFilterAgg");
+  PipelineExecutor exec(&ctx, std::move(graph));
+  const std::vector<Row> res = DrainExecutor(&exec);
+
+  ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(res.size(), 1U);
+  EXPECT_DOUBLE_EQ(res[0][0].AsDouble(), 15.0);
+  EXPECT_DOUBLE_EQ(res[0][1].AsDouble(), 4.0);
+  EXPECT_EQ(res[0][2], Value::DateFromDays(100));
+  EXPECT_EQ(res[0][3].AsInt64(), 3);
+  std::ostringstream explain;
+  exec.Dump(explain, 0);
+  EXPECT_NE(explain.str().find("columnar_batches="), std::string::npos)
+      << explain.str();
+  EXPECT_NE(explain.str().find("fallback_batches=0,"), std::string::npos)
+      << explain.str();
+
+  std::vector<Row> overflow_rows;
+  overflow_rows.emplace_back(std::vector<Value>{Value(int64_t{INT64_MAX}),
+                                                Value::DateFromDays(1),
+                                                Value(1.0), Value(int64_t{1})});
+  overflow_rows.emplace_back(std::vector<Value>{Value(int64_t{1}),
+                                                Value::DateFromDays(2),
+                                                Value(1.0), Value(int64_t{1})});
+  auto ov_values =
+      std::make_shared<ValuesPlan>(schema, std::move(overflow_rows));
+  auto ov_agg = std::make_shared<AggregationPlan>(
+      ov_values, std::vector<NamedExpression>{
+                     {"sum_k", AggregateExpressionExp(AggregationType::kSum,
+                                                      ColumnValueExp("k"))},
+                     {"min_d", AggregateExpressionExp(AggregationType::kMin,
+                                                      ColumnValueExp("d"))}});
+  ASSIGN_OR_ASSERT_FAIL(Executor, ov_exec,
+                        PipelineLowering::LowerToExecutor(ov_agg, ctx));
+  (void)DrainExecutor(ov_exec.get());
+  EXPECT_EQ(ov_exec->GetStatus(), StatusCode::kIsInfinity);
+  EXPECT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
+TEST(PipelineP3aTest, CompactGroupAggHandlesSelectionDenseAndTopKHint) {
+  const Schema in_schema(
+      "v", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  const Schema out_schema(
+      "out",
+      {Column("k", ValueType::kInt64), Column("avg_x", ValueType::kDouble),
+       Column("sum_x", ValueType::kInt64), Column("cnt", ValueType::kInt64)});
+  ASSIGN_OR_ASSERT_FAIL(
+      std::unique_ptr<Database>, db,
+      Database::Create("p3a_compact_sel_topk_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ro = db->BeginReadOnlyContext();
+
+  auto avg_expr = AggregateExpressionExp(
+      AggregationType::kAvg, CastExpressionExp(ColumnValueExp("x"), "DOUBLE"));
+  auto sum_expr =
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("x"));
+  auto cnt_expr =
+      AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("*"));
+  auto sink = std::make_shared<OocGroupAggSink>(
+      in_schema, std::vector<Expression>{ColumnValueExp("k")},
+      std::vector<Expression>{avg_expr, sum_expr, cnt_expr}, out_schema,
+      "GroupAgg");
+  PipelineContext pctx(&ro, QueryMemoryGrant(), 4);
+  ASSERT_EQ(sink->Init(&pctx, 2), Status::kSuccess);
+
+  DataChunk dense_sel_chunk(in_schema, 8);
+  for (int64_t i = 0; i < 6; ++i) {
+    dense_sel_chunk.Append(Row({Value(10 + (i % 3)), Value(i + 1)}));
+  }
+  const std::array<uint32_t, 4> sel_idx{5, 3, 1, 0};
+  dense_sel_chunk.SetSelection(sel_idx);
+  ASSERT_EQ(sink->Consume(&pctx, 0, dense_sel_chunk), Status::kSuccess);
+
+  DataChunk outlier_chunk(in_schema, 4);
+  outlier_chunk.Append(Row({Value(int64_t{50000}), Value(int64_t{42})}));
+  outlier_chunk.Append(Row({Value(), Value(int64_t{7})}));
+  ASSERT_EQ(sink->Consume(&pctx, 1, outlier_chunk), Status::kSuccess);
+  ASSERT_EQ(sink->Combine(&pctx), Status::kSuccess);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
+                        sink->Finalize(&pctx));
+  PipelineGraph res_g;
+  res_g.output_schema = out_schema;
+  res_g.stages.push_back(PipelineStage{.id = 0,
+                                       .name = "Out",
+                                       .source = out_src,
+                                       .operators = {},
+                                       .sink = nullptr,
+                                       .output_binding = nullptr});
+  PipelineExecutor out_exec(&ro, std::move(res_g));
+  const std::vector<Row> grouped_rows = DrainExecutor(&out_exec);
+
+  ASSERT_EQ(out_exec.GetStatus(), Status::kSuccess);
+  std::unordered_map<int64_t, int64_t> sums;
+  bool seen_null_key = false;
+  for (const Row& r : grouped_rows) {
+    if (r[0].IsNull()) {
+      seen_null_key = true;
+      EXPECT_EQ(r[2].AsInt64(), 7);
+      EXPECT_EQ(r[3].AsInt64(), 1);
+    } else {
+      sums[r[0].AsInt64()] = r[2].AsInt64();
+    }
+  }
+  EXPECT_TRUE(seen_null_key);
+  EXPECT_EQ(sums[10], 1 + 4);
+  EXPECT_EQ(sums[11], 2);
+  EXPECT_EQ(sums[12], 6);
+  EXPECT_EQ(sums[50000], 42);
+
+  std::vector<Row> hi_rows;
+  hi_rows.reserve(6000);
+  for (int64_t i = 0; i < 6000; ++i) {
+    hi_rows.emplace_back(std::vector<Value>{Value(i), Value(i * 10)});
+  }
+  auto hi_vals = std::make_shared<ValuesPlan>(in_schema, std::move(hi_rows));
+  AggregatePayload hi_payload;
+  hi_payload.group_keys = {{"k", ColumnValueExp("k")}};
+  hi_payload.aggregates = {{"s", AggregateExpressionExp(AggregationType::kSum,
+                                                        ColumnValueExp("x"))}};
+  auto hi_agg = std::make_shared<AggregationPlan>(
+      hi_vals, std::move(hi_payload), AggregationStrategy::kHash);
+  auto hi_topn = std::make_shared<TopNPlan>(
+      hi_agg,
+      std::vector<TopNKey>{{.expression = ColumnValueExp("s"),
+                            .ascending = false,
+                            .nulls_first = false}},
+      3, 1);
+  PipelineLoweringOptions topk_opts;
+  topk_opts.requested_dop = 4;
+  ASSIGN_OR_ASSERT_FAIL(PipelineGraph, topk_graph,
+                        PipelineLowering::Lower(hi_topn, ro, topk_opts));
+  std::shared_ptr<OocGroupAggSink> agg_sink;
+  for (const PipelineStage& st : topk_graph.stages) {
+    if (auto ga = std::dynamic_pointer_cast<OocGroupAggSink>(st.sink)) {
+      agg_sink = ga;
+    }
+  }
+  ASSERT_NE(agg_sink, nullptr);
+  ASSERT_TRUE(agg_sink->GetTopKHint().has_value());
+  EXPECT_EQ(agg_sink->GetTopKHint()->keep_count, 4U);
+  PipelineExecutor topk_exec(&ro, std::move(topk_graph));
+  const std::vector<Row> top3 = DrainExecutor(&topk_exec);
+
+  ASSERT_EQ(topk_exec.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(top3.size(), 3U);
+  EXPECT_EQ(top3[0][0].AsInt64(), 5998);
+  EXPECT_EQ(top3[1][0].AsInt64(), 5997);
+  EXPECT_EQ(top3[2][0].AsInt64(), 5996);
+
+  const Schema dbl_schema(
+      "dv", {Column("k", ValueType::kInt64), Column("d", ValueType::kDouble)});
+  std::vector<Row> ov_rows;
+  ov_rows.emplace_back(std::vector<Value>{Value(int64_t{1}), Value(1e308)});
+  ov_rows.emplace_back(std::vector<Value>{Value(int64_t{1}), Value(1e308)});
+  ov_rows.emplace_back(std::vector<Value>{Value(int64_t{999}), Value(1.0)});
+  auto ov_vals = std::make_shared<ValuesPlan>(dbl_schema, std::move(ov_rows));
+  AggregatePayload ov_payload;
+  ov_payload.group_keys = {{"k", ColumnValueExp("k")}};
+  ov_payload.aggregates = {{"s", AggregateExpressionExp(AggregationType::kSum,
+                                                        ColumnValueExp("d"))}};
+  auto ov_agg = std::make_shared<AggregationPlan>(
+      ov_vals, std::move(ov_payload), AggregationStrategy::kHash);
+  auto ov_topn = std::make_shared<TopNPlan>(
+      ov_agg,
+      std::vector<TopNKey>{{.expression = ColumnValueExp("k"),
+                            .ascending = false,
+                            .nulls_first = false}},
+      1, 0);
+  ASSIGN_OR_ASSERT_FAIL(Executor, ov_topn_exec,
+                        PipelineLowering::LowerToExecutor(ov_topn, ro));
+  (void)DrainExecutor(ov_topn_exec.get());
+  EXPECT_EQ(ov_topn_exec->GetStatus(), StatusCode::kIsInfinity);
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
+}
+
+TEST(PipelineP3aTest, ParallelTableScanSourceLsTableFastPathAndMvccFallback) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_ptss_lstable_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("d", ValueType::kDate),
+            Column("f", ValueType::kDouble), Column("s", ValueType::kVarChar)});
+  Table tbl;
+  std::optional<RowPosition> first_pos;
+  {
+    TransactionContext wctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, created, db->CreateTable(wctx, schema));
+    tbl = std::move(created);
+    for (int64_t i = 0; i < 600; ++i) {
+      const bool is_null = (i % 7 == 0);
+      Row r({Value(i), is_null ? Value() : Value::DateFromDays(1000 + i),
+             is_null ? Value() : Value(static_cast<double>(i) * 0.5),
+             is_null ? Value() : Value("s_" + std::to_string(i))});
+      ASSIGN_OR_ASSERT_FAIL(RowPosition, pos, tbl.Insert(wctx.txn_, r));
+      if (!first_pos.has_value()) {
+        first_pos = pos;
+      }
+    }
+    ASSERT_EQ(wctx.PreCommit(), Status::kSuccess);
+  }
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  TableStatistics ts(schema);
+  ASSERT_EQ(ts.Update(ro.txn_, tbl), Status::kSuccess);
+  auto scan = std::make_shared<FullScanPlan>(tbl, ts);
+  Expression pred = BinaryExpressionExp(ColumnValueExp("k"),
+                                        BinaryOperation::kGreaterThanEquals,
+                                        ConstantValueExp(Value(int64_t{100})));
+  auto sel = std::make_shared<SelectionPlan>(scan, pred, ts);
+  PipelineLoweringOptions opts;
+  opts.capture_explain = true;
+  opts.requested_dop = 4;
+  ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                        PipelineLowering::Lower(sel, ro, opts));
+  std::ostringstream explain_oss;
+  PipelineExecutor exec(&ro, std::move(graph));
+  exec.Dump(explain_oss, 0);
+  const std::vector<Row> rows = DrainExecutor(&exec);
+
+  ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+  EXPECT_NE(explain_oss.str().find("FullScan: t"), std::string::npos)
+      << explain_oss.str();
+  EXPECT_NE(explain_oss.str().find("Selection: ("), std::string::npos)
+      << explain_oss.str();
+  ASSERT_EQ(rows.size(), 500U);
+  int64_t sum_k = 0;
+  size_t null_cnt = 0;
+  for (const Row& r : rows) {
+    sum_k += r[0].AsInt64();
+    if (r[1].IsNull()) {
+      ++null_cnt;
+      EXPECT_TRUE(r[2].IsNull());
+      EXPECT_TRUE(r[3].IsNull());
+    }
+  }
+  EXPECT_EQ(sum_k, (100 + 599) * 500 / 2);
+  EXPECT_GT(null_cnt, 0U);
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
+
+  TransactionContext ro2 = db->BeginReadOnlyContext();
+  ParallelTableScanSource direct_src(&tbl, schema);
+  PipelineContext pctx2(&ro2, QueryMemoryGrant(), 1);
+  ASSERT_EQ(direct_src.OpenParallel(&pctx2, 1), Status::kSuccess);
+  DataChunk batch;
+  size_t scanned = 0;
+  ASSIGN_OR_ASSERT_FAIL(
+      bool, got_first,
+      direct_src.NextBatchParallel(&pctx2, 0, &batch, kDefaultVectorSize));
+  ASSERT_TRUE(got_first);
+  scanned += batch.Size();
+
+  ASSERT_TRUE(first_pos.has_value());
+  TransactionContext mut_ctx = db->BeginContext();
+  ASSERT_EQ(tbl.Update(mut_ctx.txn_, *first_pos,
+                       Row({Value(int64_t{999}), Value::DateFromDays(1),
+                            Value(1.5), Value("updated")}))
+                .GetStatus(),
+            Status::kSuccess);
+  ASSERT_EQ(mut_ctx.PreCommit(), Status::kSuccess);
+
+  while (true) {
+    ASSIGN_OR_ASSERT_FAIL(
+        bool, has_more,
+        direct_src.NextBatchParallel(&pctx2, 0, &batch, kDefaultVectorSize));
+    if (!has_more) {
+      break;
+    }
+    scanned += batch.Size();
+  }
+
+  EXPECT_EQ(scanned, 600U);
+  EXPECT_EQ(ro2.Abort(), Status::kSuccess);
+}
+
+TEST(PipelineP3aTest, VectorSourcesReleaseGrantAndStorageOnLastWorkerEof) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_vec_release_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  TransactionContext ro = db->BeginReadOnlyContext();
+  const Schema schema("s", {Column("a", ValueType::kInt64)});
+
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, chunk_grant,
+                        QueryMemoryCoordinator::Global().AcquireGrant(
+                            size_t{256} << 10, size_t{64} << 10));
+  auto c_guard = std::make_optional(chunk_grant.TrackActiveConsumer());
+  QueryMemoryGrant::LocalBatchCache c_cache(&chunk_grant, size_t{16} << 10);
+  ASSERT_TRUE(c_cache.Reserve(size_t{16} << 10));
+  std::vector<DataChunk> chunks;
+  for (int c = 0; c < 3; ++c) {
+    DataChunk dc(schema, 4);
+    for (int i = 0; i < 4; ++i) {
+      dc.Append(Row({Value(int64_t{c * 4 + i})}));
+    }
+    chunks.push_back(std::move(dc));
+  }
+  ChunkVectorSource chunk_src(std::move(chunks), "Chunks", std::move(c_guard),
+                              std::move(c_cache));
+  PipelineContext c_pctx(&ro, QueryMemoryGrant(), 2);
+  ASSERT_EQ(chunk_src.OpenParallel(&c_pctx, 2), Status::kSuccess);
+  DataChunk out;
+  while (true) {
+    ASSIGN_OR_ASSERT_FAIL(bool, ok,
+                          chunk_src.NextBatchParallel(&c_pctx, 0, &out, 4));
+    if (!ok) {
+      break;
+    }
+  }
+  const size_t active_before_last = chunk_grant.ActiveConsumerCount();
+  while (true) {
+    ASSIGN_OR_ASSERT_FAIL(bool, ok,
+                          chunk_src.NextBatchParallel(&c_pctx, 1, &out, 4));
+    if (!ok) {
+      break;
+    }
+  }
+
+  EXPECT_EQ(active_before_last, 1U);
+  EXPECT_EQ(chunk_grant.ActiveConsumerCount(), 0U);
+  EXPECT_EQ(chunk_grant.UsedBytes(), 0U);
+
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, row_grant,
+                        QueryMemoryCoordinator::Global().AcquireGrant(
+                            size_t{256} << 10, size_t{64} << 10));
+  auto r_guard = std::make_optional(row_grant.TrackActiveConsumer());
+  QueryMemoryGrant::LocalBatchCache r_cache(&row_grant, size_t{16} << 10);
+  ASSERT_TRUE(r_cache.Reserve(size_t{16} << 10));
+  std::vector<Row> rows;
+  rows.reserve(8);
+  for (int i = 0; i < 8; ++i) {
+    rows.emplace_back(std::vector<Value>{Value(int64_t{i})});
+  }
+  RowVectorSource row_src(std::move(rows), "Rows", std::move(r_guard),
+                          std::move(r_cache));
+  PipelineContext r_pctx(&ro, QueryMemoryGrant(), 2);
+  ASSERT_EQ(row_src.OpenParallel(&r_pctx, 2), Status::kSuccess);
+  while (true) {
+    ASSIGN_OR_ASSERT_FAIL(bool, ok,
+                          row_src.NextBatchParallel(&r_pctx, 0, &out, 4));
+    if (!ok) {
+      break;
+    }
+  }
+  const size_t row_active_before_last = row_grant.ActiveConsumerCount();
+  while (true) {
+    ASSIGN_OR_ASSERT_FAIL(bool, ok,
+                          row_src.NextBatchParallel(&r_pctx, 1, &out, 4));
+    if (!ok) {
+      break;
+    }
+  }
+
+  EXPECT_EQ(row_active_before_last, 1U);
+  EXPECT_EQ(row_grant.ActiveConsumerCount(), 0U);
+  EXPECT_EQ(row_grant.UsedBytes(), 0U);
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
+}
+
+TEST(PipelineP3aTest,
+     TryFuseFilterStageAggregateSkipsTrailingRenameOpAndFormatsExplain) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_rename_fuse_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  TransactionContext ro = db->BeginReadOnlyContext();
+  const Schema base_schema(
+      "t", {Column("hi_key", ValueType::kInt64), Column("c", ValueType::kInt64),
+            Column("s1", ValueType::kInt64)});
+  std::vector<Row> rows;
+  rows.reserve(100);
+  for (int64_t i = 0; i < 100; ++i) {
+    rows.emplace_back(
+        std::vector<Value>{Value(i), Value(i % 10 + 1), Value(i * 2)});
+  }
+  auto vals = std::make_shared<ValuesPlan>(base_schema, std::move(rows));
+  auto proj = std::make_shared<ProjectionPlan>(
+      vals, std::vector<NamedExpression>{{"hi_key", ColumnValueExp("hi_key")},
+                                         {"c", ColumnValueExp("c")},
+                                         {"s1", ColumnValueExp("s1")}});
+  auto rename = std::make_shared<RelationRenamePlan>(proj, "g", "t");
+  AggregatePayload payload;
+  payload.aggregates = {
+      {"cnt",
+       AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("*"))},
+      {"sum_s1",
+       AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("s1"))},
+      {"max_c",
+       AggregateExpressionExp(AggregationType::kMax, ColumnValueExp("c"))}};
+  auto agg = std::make_shared<AggregationPlan>(rename, std::move(payload),
+                                               AggregationStrategy::kHash);
+  PipelineLoweringOptions opts;
+  opts.capture_explain = true;
+
+  ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                        PipelineLowering::Lower(agg, ro, opts));
+  ASSERT_EQ(graph.stages.size(), 2U);
+  EXPECT_TRUE(graph.stages[0].operators.empty());
+  auto fused =
+      std::dynamic_pointer_cast<OocFusedFilterAggSink>(graph.stages[0].sink);
+  ASSERT_NE(fused, nullptr);
+  std::ostringstream oss;
+  PipelineExecutor exec(&ro, std::move(graph));
+  exec.Dump(oss, 0);
+  const std::vector<Row> out = DrainExecutor(&exec);
+
+  EXPECT_EQ(oss.str().find("-scalar"), std::string::npos) << oss.str();
+  EXPECT_TRUE(oss.str().find("Aggregate strategy=scalar (fused-jit)") !=
+                  std::string::npos ||
+              oss.str().find("Aggregate strategy=scalar (fused-columnar)") !=
+                  std::string::npos)
+      << oss.str();
+  ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(out.size(), 1U);
+  EXPECT_EQ(out[0][0].AsInt64(), 100);
+  EXPECT_EQ(out[0][1].AsInt64(), 9900);
+  EXPECT_EQ(out[0][2].AsInt64(), 10);
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
 }
 
 }  // namespace

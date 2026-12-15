@@ -331,14 +331,19 @@ TEST_F(AggSmallCov, SingleSumUsesCheckedTypedFoldPath) {
   const auto rows = TryRunSql(engine_.get(), context_.get(), sql);
   ASSERT_TRUE(rows.HasValue()) << rows.GetStatus().GetMessage();
   EXPECT_EQ(rows.Value()[0][0], Value(int64_t{2080}));
-  // A lone SUM over a scanned column folds through the checked typed path
-  // (fused-typed-fold), which is what makes the overflow below safe.
+  // A lone SUM over a scanned column folds through OocFusedFilterAggSink
+  // (fused-jit / fused-columnar) on the unified OOC pipeline, which is what
+  // makes the overflow below safe.
   const auto dump = DumpSql(engine_.get(), context_.get(), sql);
   if (!dump.has_value()) {
     FAIL() << "executor dump unavailable";
     return;
   }
-  EXPECT_NE(dump->find("fused-typed-fold"), std::string::npos) << *dump;
+  EXPECT_TRUE(dump->find("strategy=scalar (fused-jit)") != std::string::npos ||
+              dump->find("strategy=scalar (fused-columnar)") !=
+                  std::string::npos)
+      << *dump;
+  EXPECT_NE(dump->find("legacy_source_ms=0"), std::string::npos) << *dump;
   const auto overflow =
       TryRunSql(engine_.get(), context_.get(),
                 "SELECT SUM(v) FROM UNNEST([9223372036854775807, 1]) AS v");
@@ -633,9 +638,18 @@ TEST_F(AggBigCov, StatisticalAggregatesOnExpressionChildren) {
     FAIL() << "executor dump unavailable";
     return;
   }
-  EXPECT_NE(dump->find("aggregate_input_rows=10003"), std::string::npos)
+  EXPECT_NE(dump->find("GroupByFinish (rows=4, group_keys=1)"),
+            std::string::npos)
       << *dump;
-  EXPECT_NE(dump->find("aggregate_updates=20006"), std::string::npos) << *dump;
+
+  engine_->SetForceRelationalFallback(true);
+  const ScopeExit restore([&] { engine_->SetForceRelationalFallback(false); });
+  const auto rel_dump = DumpSql(engine_.get(), context_.get(), sql);
+  ASSERT_TRUE(rel_dump.has_value());
+  EXPECT_NE(rel_dump->find("aggregate_input_rows=10003"), std::string::npos)
+      << *rel_dump;
+  EXPECT_NE(rel_dump->find("aggregate_updates=20006"), std::string::npos)
+      << *rel_dump;
 }
 
 TEST_F(AggBigCov, ParallelSumOverflowRaises) {

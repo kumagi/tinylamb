@@ -40,7 +40,7 @@
 
 ## 3. `ChunkedScan`：モーセル単位の走査
 
-`ChunkedScan` というクラスは現行コードに存在しない。モーセル分配は `ParallelScan` と `executor/detail/parallel_table_scan.cpp` が担う。
+`ChunkedScan` というクラスは現行コードに存在しない。モーセル分配は `ParallelScan`（`executor/parallel_scan.*`）と統合パイプラインの `ParallelTableScanSource`（`executor/detail/pipeline/pipeline_ops.cpp`）が担う（旧 `executor/detail/parallel_table_scan.cpp` は Wave 8 で廃止済み）。
 
 ## 4. `ParallelScan`：並列表走査
 
@@ -198,6 +198,6 @@
 
 `RESERVOIR` は行を `(priority, ordinal, partition)` で管理し、パーティションハッシュは `CanonicalDistinctValue` 正規化済みの行値に対する FNV-1a で計算する。サンプルは非決定的であり、同一問い合わせの再実行で行集合は変わり得る。
 
-## 16. `ColumnarTlcsScanExecutor`：永続 TLCS カラムナ直接走査
+## 16. `ColumnarTlcsScanExecutor`（Wave 8 で廃止）
 
-`ColumnarTlcsScanExecutor`（`executor/columnar_tlcs_scan_executor.{hpp,cpp}`）は、永続 TLCS カラムナファイル（`table/tlcs_file.hpp`）上の単純走査・選択・射影・Top-N を、行オブジェクト化や一般 `ExecutorBase` 演算子木を経由せず列形式で直接処理する高速経路である。`FullScan` と同じく `NextBatch` を提供し、ディレクトリグループ単位のゾーンマップ・狭い辞書・`kFor` / `kRawDouble` / `kVarChar` 符号化を活用する（`TINYLAMB_DEBUG_TLCS` で診断トレース有効化）。
+旧 `executor/columnar_tlcs_scan_executor.{hpp,cpp}`（永続 TLCS ファイル上の直接走査・Top-N 経路）は Wave 8 で廃止され、現在は統合パイプラインの `ParallelTableScanSource`（`executor/detail/pipeline/pipeline_ops.cpp`、下層の `table/tlcs_file.hpp` を利用）が同等の役割を担う。

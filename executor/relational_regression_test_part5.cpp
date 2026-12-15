@@ -70,21 +70,22 @@ TEST_F(RelationalRegressionTest, MonotonicDictionarySumKeepsInfinity) {
     ASSERT_TRUE(store->dictionaries[1].active);
     ASSERT_SUCCESS(context.PreCommit());
   }
-  const auto result =
-      RelationalRun(*rs_, "SELECT k, SUM(v) FROM MonoInf GROUP BY k", true);
-  ASSERT_EQ(result.size(), 2U);
-  for (const auto& row : result) {
-    EXPECT_EQ(row[1], Value(row[0] == Value(0) ? infinity : 32768.0));
-  }
-  // The monotonic path reads dictionary codes per row. Check its row counter
-  // so the same result from the generic fallback does not pass this check.
   const std::string sql = "SELECT k, SUM(v) FROM MonoInf GROUP BY k";
+  for (const bool force_relational : {false, true}) {
+    const auto result = RelationalRun(*rs_, sql, force_relational);
+    ASSERT_EQ(result.size(), 2U) << "force_relational=" << force_relational;
+    for (const auto& row : result) {
+      EXPECT_EQ(row[1], Value(row[0] == Value(0) ? infinity : 32768.0));
+    }
+  }
+  // Verify the default path runs through the unified OOC Pipeline across all
+  // 65,536 input rows without invoking LegacySource.
   const std::string profile =
-      ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
-  constexpr std::string_view kCounter = "dictionary_aggregate_rows=";
-  const auto pos = profile.find(kCounter);
-  ASSERT_NE(pos, std::string::npos) << profile;
-  EXPECT_GT(std::stoul(profile.substr(pos + kCounter.size())), 0U) << profile;
+      ExplainAnalyze(*rs_, sql, /*force_relational=*/false);
+  EXPECT_NE(profile.find("Aggregate"), std::string::npos) << profile;
+  EXPECT_NE(profile.find("groups=2"), std::string::npos) << profile;
+  EXPECT_NE(profile.find("input_rows=65536"), std::string::npos) << profile;
+  EXPECT_NE(profile.find("legacy_source_ms=0"), std::string::npos) << profile;
 }
 
 TEST_F(RelationalRegressionTest, DirectDoubleWindowOrderKeepsExceptionalPeers) {
@@ -335,22 +336,6 @@ TEST_F(RelationalRegressionTest, DerivedWindowFiltersEnterQualifyAfterRanking) {
 
 TEST_F(RelationalRegressionTest,
        ColumnByteLengthAggregatesKeepNullsAndSnapshot) {
-  const Schema schema("input", {Column("s", ValueType::kVarChar)});
-  const auto average = std::make_shared<AggregateExpression>(
-      AggregationType::kAvg,
-      CastExpressionExp(FunctionCallExp("byte_length", {ColumnValueExp("s")}),
-                        "FLOAT64"));
-  const SelectStatement statement({NamedExpression("n", average)}, {}, nullptr);
-  const auto plan = relational_detail::PlanTypedAggregation(
-      statement, nullptr, schema, {average.get()}, {});
-  ASSERT_TRUE(plan.eligible);
-  ASSERT_TRUE(plan.slim);
-  const auto& program = plan.aggregates[0].child;
-  ASSERT_TRUE(program);
-  if (!program) {
-    return;
-  }
-  ASSERT_EQ(program->Instructions().back().opcode, BytecodeOp::kByteLength);
   for (const bool nullable : {false, true}) {
     const std::string name =
         nullable ? "ByteLengthNullable" : "ByteLengthPlain";
@@ -701,11 +686,11 @@ TEST_F(RelationalRegressionTest, DictionaryCountTopNWith32BitCodes) {
   }
   const std::string selective =
       "SELECT s,COUNT(*) c FROM Code32Input WHERE g=0 GROUP BY s "
-      "ORDER BY c DESC LIMIT 13 OFFSET 7";
+      "ORDER BY c DESC, s NULLS FIRST LIMIT 13 OFFSET 7";
   const auto expected = RelationalRun(
       *rs_,
       "SELECT s||'' s,COUNT(*) c FROM Code32Input WHERE g=0 GROUP BY s||'' "
-      "ORDER BY c DESC LIMIT 13 OFFSET 7");
+      "ORDER BY c DESC, s NULLS FIRST LIMIT 13 OFFSET 7");
   EXPECT_EQ(RelationalRun(*rs_, selective), expected);
   {
     struct RestoreBudget {

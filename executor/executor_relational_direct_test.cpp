@@ -23,7 +23,6 @@
 #include "database/transaction_context.hpp"
 #include "executor/aggregation.hpp"
 #include "executor/batch_nested_loop_join.hpp"
-#include "executor/columnar_tlcs_scan_executor.hpp"
 #include "executor/constant_executor.hpp"
 #include "executor/cross_join.hpp"
 #include "executor/data_chunk.hpp"
@@ -3773,52 +3772,7 @@ TEST(ExecutorRelationalDirectTest,
     RelationalExecutor ex_nl(ctx, q72_nolim);
     EXPECT_EQ(DrainExecutor(&ex_nl).size(), 3U);
     EXPECT_EQ(ex_nl.GetStatus(), Status::kSuccess);
-
-    // Compacted table for TryCreateDirectColumnarScanOrTopNExecutor chain.
-    ExecSql(eng, ctx, "CREATE TABLE tscan (a INT64, b INT64) USING LSTABLE");
-    ExecSql(eng, ctx, "INSERT INTO tscan VALUES (1, 10), (2, 20), (3, 30)");
     ASSERT_SUCCESS(ctx.PreCommit());
-    {
-      TransactionContext cctx = db->BeginContext();
-      ASSERT_SUCCESS(db->CompactTableToTlcs(cctx, "tscan"));
-      ASSERT_SUCCESS(cctx.PreCommit());
-    }
-    ASSERT_SUCCESS(db->WriteCheckpoint().GetStatus());
-  }
-
-  {
-    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
-                          Database::Create(db_name));
-    TransactionContext ro = db->BeginReadOnlyContext();
-    ASSIGN_OR_ASSERT_FAIL(Table, ts, db->GetTable(ro, "tscan"));
-    auto fs =
-        std::make_shared<FullScanPlan>(ts, TableStatistics(ts.GetSchema()));
-    auto sel = std::make_shared<SelectionPlan>(
-        fs,
-        BinaryExpressionExp(ColumnValueExp(ColumnName("tscan", "a")),
-                            BinaryOperation::kGreaterThanEquals,
-                            ConstantValueExp(Value(int64_t{1}))),
-        fs->GetStats());
-    auto srt = std::make_shared<SortPlan>(
-        sel, std::vector<SortKey>{
-                 SortKey{.expression = ColumnValueExp(ColumnName("tscan", "b")),
-                         .ascending = true,
-                         .nulls_first = std::nullopt,
-                         .collation = Collation::kNone}});
-    auto dir_ex = TryCreateDirectColumnarScanOrTopNExecutor(
-        srt, ro, false, {ColumnValueExp(ColumnName("tscan", "b"))}, {true},
-        {std::nullopt},
-        {OocSortSink::KeySpec{.expression = ColumnValueExp(ColumnName("", "b")),
-                              .ascending = true,
-                              .nulls_first = std::nullopt,
-                              .collation = Collation::kNone,
-                              .column_slot = 1}},
-        true, 2, 0, false, 2, 2, false);
-    ASSERT_TRUE(dir_ex.HasValue());
-    if (dir_ex.Value() != nullptr) {
-      EXPECT_EQ(DrainExecutor(dir_ex.Value().get()).size(), 2U);
-    }
-    ASSERT_SUCCESS(ro.PreCommit());
   }
 }
 

@@ -68,10 +68,13 @@ enum class LogicalOperator : uint8_t {
   // Opaque relational IR (outer/semi/anti joins, subqueries and CTEs). The
   // memo can cost/select it while its internal lowering remains specialized.
   kRelational,
+  // Pre-optimized derived subquery Plan leaf (e.g. grouped/windowed derived
+  // FROM source wrapped in RelationRenamePlan).
+  kDerivedPlan,
 };
 
 inline constexpr size_t kLogicalOperatorCount =
-    static_cast<size_t>(LogicalOperator::kRelational) + 1U;
+    static_cast<size_t>(LogicalOperator::kDerivedPlan) + 1U;
 
 // One logical expression inside a memo group. `predicate` carries the
 // Selection predicate or the Join condition; `target_list` carries the
@@ -107,6 +110,7 @@ struct LogicalExpression {
   // not a JoinKind enum value).
   uint8_t join_type{0};
   std::shared_ptr<const SelectStatement> relational_statement{};
+  Plan derived_plan{};
   Schema output_schema{};
 
   // Extended payload fields for Window / Grouping / Marker / Assertion:

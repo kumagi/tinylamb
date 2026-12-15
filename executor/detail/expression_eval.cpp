@@ -67,6 +67,7 @@
 #include "expression/binary_expression.hpp"
 #include "expression/case_expression.hpp"
 #include "expression/cast_expression.hpp"
+#include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
@@ -1440,6 +1441,17 @@ StatusOr<Value> TryEvaluate(  // NOLINT(misc-no-recursion)
       ASSIGN_OR_RETURN(
           Value, rhs,
           (TryEvaluate(value.Right(), scope, aggregates, context, ctes)));
+      if (HaveConflictingCollations(lhs, rhs)) {
+        for (const Scope* s = &scope;
+             s != nullptr && HaveConflictingCollations(lhs, rhs);
+             s = s->outer) {
+          if (s->schema != nullptr) {
+            ResolveComparisonOperandCollations(value.Left().get(),
+                                               value.Right().get(), *s->schema,
+                                               &lhs, &rhs);
+          }
+        }
+      }
       return TryBinary(value.Op(), lhs, rhs);
     }
     case TypeTag::kUnaryExp: {
@@ -1571,20 +1583,31 @@ StatusOr<Value> TryEvaluate(  // NOLINT(misc-no-recursion)
       for (const Expression& item : value.list_) {
         ASSIGN_OR_RETURN(Value, candidate,
                          (TryEvaluate(item, scope, aggregates, context, ctes)));
-
-        if (HaveConflictingCollations(test, candidate)) {
+        Value eff_test = test;
+        if (HaveConflictingCollations(eff_test, candidate)) {
+          for (const Scope* s = &scope;
+               s != nullptr && HaveConflictingCollations(eff_test, candidate);
+               s = s->outer) {
+            if (s->schema != nullptr) {
+              ResolveComparisonOperandCollations(value.child_.get(), item.get(),
+                                                 *s->schema, &eff_test,
+                                                 &candidate);
+            }
+          }
+        }
+        if (HaveConflictingCollations(eff_test, candidate)) {
           return StatusError(StatusCode::kInvalidArgument,
                              "Collation conflict between the IN operands");
         }
         saw_null = saw_null || candidate.IsNull();
-        if (!found && !test.IsNull() && !candidate.IsNull()) {
+        if (!found && !eff_test.IsNull() && !candidate.IsNull()) {
           // The AST reference (InExpression::TryMembership -> TryMatches)
           // PROPAGATES a failed comparison (e.g. STRING vs INT64); swallowing
           // it here diverged from the ground truth (fuzz-found: `"" IN
           // (col_i, col_i)` threw in the AST but evaluated to FALSE here).
           ASSIGN_OR_RETURN(
               Value, eq,
-              (TryBinary(BinaryOperation::kEquals, test, candidate)));
+              (TryBinary(BinaryOperation::kEquals, eff_test, candidate)));
           if (eq.IsNull()) {
             saw_null = true;
           } else if (eq.Truthy()) {

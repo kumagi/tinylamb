@@ -65,6 +65,7 @@ struct PipelineLoweringOptions {
   bool capture_explain{false};
   size_t requested_dop{1};
   CustomPlanLowerer custom_plan_lowerer{};
+  PipelineContext::SubqueryExecuteFn subquery_executor{};
 };
 
 // Recursively lowers a physical Plan into a topological DAG of PipelineStages

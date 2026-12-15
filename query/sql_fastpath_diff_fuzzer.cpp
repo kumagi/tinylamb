@@ -14,11 +14,9 @@
  * limitations under the License.
  */
 
-// Differential SQL fuzzer targeting the newest fast execution paths:
-//   - Columnar TLCS fast-path scan & aggregation (compacted .tlcs files)
-//   - Fused grouped join & analytics factorized join
-//   - Typed stream aggregate (dict / compact / direct / partitioned)
-//   - Pipeline lowering + bytecode/JIT vs legacy + relational fallback + AST
+// Differential SQL fuzzer targeting analytical fast execution paths:
+//   - Cascades + OOC pipeline lowering (grouped, join, window, sort)
+//   - Bytecode/JIT expression evaluation vs legacy + relational fallback + AST
 //
 // Builds identical fact/dim tables in two DBs (one compacted to TLCS, one
 // uncompacted row-page DB), runs rich analytical SQL queries on both with
@@ -387,8 +385,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     fail_setup("INSERT", "failed to populate seed tables");
   }
 
-  // Compact db_fast to TLCS so columnar_tlcs_fast_path + fused_grouped_join
-  // engage!
+  // Compact db_fast to TLCS so compacted-storage scan + OOC pipeline engage.
   if (const Status compact_st = db_fast->CompactAllTablesToTlcs();
       compact_st != Status::kSuccess) {
     fail_setup("CompactAllTablesToTlcs", compact_st.GetMessage());

@@ -51,17 +51,15 @@ FROZEN_PATTERNS: tuple[str, ...] = (
 
 TEST_FILE_RE = re.compile(r"_test(?:_part\d+)?\.cpp$")
 
-# Exact per-file line-count ceilings locked after Wave 7 slimming:
-# 7 files, 31,246 total lines. Never raise these values; shrink or delete
+# Exact per-file line-count ceilings locked after Wave 8 slimming:
+# 5 files, 18,647 total lines. Never raise these values; shrink or delete
 # entries as legacy code is consolidated.
 DEFAULT_BASELINE: dict[str, int] = {
-    "executor/detail/typed_stream_aggregate.cpp": 6371,
-    "executor/detail/typed_stream_aggregate_partitioned.cpp": 5899,
-    "executor/relational_derived.cpp": 1915,
+    "executor/relational_derived.cpp": 1914,
     "executor/relational_factory.cpp": 1978,
-    "executor/relational_projection.cpp": 6093,
+    "executor/relational_projection.cpp": 6054,
     "executor/relational_set_ops.cpp": 2702,
-    "query/select_rewrites.cpp": 6288,
+    "query/select_rewrites.cpp": 5999,
 }
 
 

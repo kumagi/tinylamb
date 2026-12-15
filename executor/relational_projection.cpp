@@ -40,7 +40,6 @@
 #include "executor/detail/relational_sort_limit.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/subquery_runtime.hpp"
-#include "executor/detail/typed_stream_aggregate.hpp"
 #include "executor/detail/window_eval.hpp"
 #include "executor/query_memory.hpp"
 #include "executor/relational.hpp"
@@ -70,6 +69,34 @@
 namespace tinylamb::relational_detail {
 
 namespace {
+
+bool HavingReferencesOnlyKeysAndAggregates(
+    const Expression& expression,  // NOLINT(misc-no-recursion)
+    const Schema& schema, const std::vector<slot_t>& key_offsets) {
+  if (!expression) {
+    return true;
+  }
+  switch (expression->Type()) {
+    case TypeTag::kColumnValue: {
+      const auto offset = LocalColumnOffset(
+          schema, expression->AsColumnValue().GetColumnName());
+      if (!offset) {
+        return false;
+      }
+      return std::find(key_offsets.begin(), key_offsets.end(),
+                       static_cast<slot_t>(*offset)) != key_offsets.end();
+    }
+    case TypeTag::kAggregateExp:
+      return true;
+    default:
+      break;
+  }
+  return std::ranges::all_of(ExpressionChildren(expression),
+                             [&](const Expression& child) {
+                               return HavingReferencesOnlyKeysAndAggregates(
+                                   child, schema, key_offsets);
+                             });
+}
 
 // A `relation.*` select item may reach the relational interpreter either bare
 // or wrapped by the AST visitor's __value_table_value / __proto_new proto
@@ -2222,11 +2249,7 @@ StatusOr<Relation> Project(TransactionContext& context,
         parallel_child_offsets.reserve(aggregate_expressions.size());
         parallel_count_star.reserve(aggregate_expressions.size());
         for (const AggregateExpression* aggregate : aggregate_expressions) {
-          // Positional evaluation alone does not make a partial state
-          // mergeable: unsupported states must retain
-          // the serial accumulator, just like physical grouped aggregation.
-          const AggregateAccumulator probe(aggregate, &input.schema);
-          if (!probe.CanMerge()) {
+          if (!AggregateAccumulator(aggregate, &input.schema).CanMerge()) {
             parallel_grouping = false;
             break;
           }
@@ -2234,8 +2257,6 @@ StatusOr<Relation> Project(TransactionContext& context,
           const bool distinct_count =
               aggregate->Distinct() &&
               aggregate->GetType() == AggregationType::kCount;
-          // The negated conjunction reads as "every attribute must be
-          // absent"; DeMorgan-expanding it only obscures the contract.
           if (aggregate->WhereFilter() ||
               (!count_star &&
                !(  // NOLINT(readability-simplify-boolean-expr)
@@ -2728,18 +2749,35 @@ StatusOr<Relation> Project(TransactionContext& context,
         }
       }
       if (!parallel_grouping) {
-        GroupKeyMap offsets;
-        Status iterated = input.ForEachRow([&](const Row& row) {
-          Status st_acc =
-              accumulate_row(row, &offsets, &groups, &aggregate_states);
-          if (st_acc != Status::kSuccess && agg_error == Status::kSuccess) {
-            agg_error = st_acc;
+        if (statement.GroupBy().empty() && !statement.IsGroupAll() &&
+            !statement.IsGroupByAll() && !aggregate_expressions.empty() &&
+            input.TotalRows() > 0 &&
+            std::ranges::all_of(
+                aggregate_expressions, [](const AggregateExpression* a) {
+                  return a && IsCountStar(*a) && !a->WhereFilter() &&
+                         !a->HasInnerGroupBy() &&
+                         a->Having() == AggregateHavingModifier::kNone;
+                })) {
+          GroupState g = make_group();
+          const auto n = static_cast<int64_t>(input.TotalRows());
+          for (size_t i = 0; i < aggregate_expressions.size(); ++i) {
+            aggregate_states[g.accumulator_offset + i].count = n;
           }
-        });
-        if (iterated != Status::kSuccess && agg_error == Status::kSuccess) {
-          agg_error = iterated;
+          groups.push_back(std::move(g));
+        } else {
+          GroupKeyMap offsets;
+          Status iterated = input.ForEachRow([&](const Row& row) {
+            Status st_acc =
+                accumulate_row(row, &offsets, &groups, &aggregate_states);
+            if (st_acc != Status::kSuccess && agg_error == Status::kSuccess) {
+              agg_error = st_acc;
+            }
+          });
+          if (iterated != Status::kSuccess && agg_error == Status::kSuccess) {
+            agg_error = iterated;
+          }
+          RETURN_IF_FAIL(agg_error);
         }
-        RETURN_IF_FAIL(agg_error);
       }
       if (input.TotalRows() == 0 &&
           (statement.GroupBy().empty() || statement.IsGroupAll())) {
@@ -5776,114 +5814,37 @@ StatusOr<Relation> FinishQuery(TransactionContext& context,
                               compiled.residual_bytecode.has_value() ||
                               !compiled.residual.empty();
       }
-      // Use compiled filter path when any fast-path is available:
-      // SimpleCompare, disjunctive branches, or bytecode-compiled residuals.
-      // The bytecode path avoids recursive expression tree traversal for
-      // residual predicates, which is the dominant cost for complex WHERE
-      // clauses like TPC-H Q20.
       if (use_compiled_filter) {
         RETURN_IF_FAIL(input.FinishSpill());
-        const bool finish_parallel_disabled = ::tinylamb::platform::EnvTruthy(
-            "TINYLAMB_DISABLE_FINISH_PARALLEL_FILTER");
-        bool handled_direct_columnar = false;
-        if (!finish_parallel_disabled && input.HasColumnarOnly() &&
-            !compiled.residual_bytecode.has_value() &&
-            !compiled.residual.empty()) {
-          Relation direct_out(context.execution_runtime());
-          direct_out.schema = input.schema;
-          CopyExecutionStats(&direct_out, input);
-          Status direct_err{Status::kSuccess};
-          if (relational_detail::TryParallelFilterRows(
-                  context, input, compiled, input.schema, outer, ctes, nullptr,
-                  &direct_out, &direct_err, &input)) {
-            RETURN_IF_FAIL(direct_err);
-            RETURN_IF_FAIL(direct_out.FinishSpill());
-            input = std::move(direct_out);
-            handled_direct_columnar = true;
-          }
-        }
-        if (!handled_direct_columnar) {
-          if (!compiled.residual_bytecode.has_value() &&
-              !compiled.residual.empty() &&
-              (!compiled.simple.empty() || !compiled.prefix_in.empty() ||
-               !compiled.prebuilt_membership.empty() ||
-               !compiled.prebuilt_scalar_compare.empty() ||
-               !compiled.disjunctive_branches.empty())) {
-            relational_detail::CompiledScanFilter non_residual = compiled;
-            non_residual.residual.clear();
-            Relation prefiltered(context.execution_runtime());
-            prefiltered.schema = input.schema;
-            CopyExecutionStats(&prefiltered, input);
-            Status pre_error{Status::kSuccess};
-            if (!relational_detail::TryParallelFilterRows(
-                    context, input, non_residual, input.schema, outer, ctes,
-                    nullptr, &prefiltered, &pre_error, &input)) {
-              relational_detail::ColumnLookupCache pre_lookup;
-              Status pre_iter = input.ForEachRow([&](const Row& row) {
-                if (!pre_error.ok()) {
-                  return;
-                }
-                if (relational_detail::MatchScanFilter(
-                        row, input.schema, non_residual, outer, context, ctes,
-                        &pre_error, &pre_lookup)) {
-                  prefiltered.AddRow(row);
-                }
-              });
-              RETURN_IF_FAIL(pre_iter);
+        Relation filtered(context.execution_runtime());
+        filtered.schema = input.schema;
+        CopyExecutionStats(&filtered, input);
+        Status eval_error{Status::kSuccess};
+        {
+          relational_detail::ScopedCorrelatedOuter correlated_outer(context,
+                                                                    input);
+          relational_detail::ColumnLookupCache lookup_cache;
+          RETURN_IF_FAIL(input.ForEachRow([&](const Row& row) {
+            if (!eval_error.ok()) {
+              return;
             }
-            RETURN_IF_FAIL(pre_error);
-            RETURN_IF_FAIL(prefiltered.FinishSpill());
-            input = std::move(prefiltered);
-          }
-          Relation filtered(context.execution_runtime());
-          filtered.schema = input.schema;
-          CopyExecutionStats(&filtered, input);
-          Status eval_error{Status::kSuccess};
-          bool filtered_in_parallel = false;
-          if (!finish_parallel_disabled) {
-            filtered_in_parallel = relational_detail::TryParallelFilterRows(
-                context, input, compiled, input.schema, outer, ctes, nullptr,
-                &filtered, &eval_error, &input);
-          }
-          if (filtered_in_parallel) {
-            RETURN_IF_FAIL(eval_error);
-          } else {
-            RETURN_IF_FAIL((([&]() -> Status {
-              // Register the filtered relation so a correlated-subquery build
-              // triggered by one of the predicates can prune its build scan to
-              // this pipeline's outer key domain.
-              relational_detail::ScopedCorrelatedOuter correlated_outer(context,
-                                                                        input);
-              relational_detail::ColumnLookupCache lookup_cache;
-              return input.ForEachRow([&](const Row& row) {
-                if (!eval_error.ok()) {
-                  return;
-                }
-                if (relational_detail::MatchScanFilter(
-                        row, input.schema, compiled, outer, context, ctes,
-                        &eval_error, &lookup_cache)) {
-                  filtered.AddRow(row);
-                }
-              });
-            })()));
-            RETURN_IF_FAIL(eval_error);
-          }
-          RETURN_IF_FAIL(filtered.FinishSpill());
-          input = std::move(filtered);
+            if (relational_detail::MatchScanFilter(
+                    row, input.schema, compiled, outer, context, ctes,
+                    &eval_error, &lookup_cache)) {
+              filtered.AddRow(row);
+            }
+          }));
         }
+        RETURN_IF_FAIL(eval_error);
+        RETURN_IF_FAIL(filtered.FinishSpill());
+        input = std::move(filtered);
       } else {
         Relation filtered(context.execution_runtime());
         filtered.schema = input.schema;
         filtered.using_columns = input.using_columns;
         CopyExecutionStats(&filtered, input);
         RETURN_IF_FAIL(input.FinishSpill());
-        // Use the non-throwing evaluation path: the per-row evaluation must not
-        // use the throwing Evaluate wrapper. An
-        // unresolvable qualified reference inside a subquery predicate
-        // (sql_oracle_fuzz find: `WHERE EXISTS (... d.parent ...)` over a
-        // 1-column subquery) came back as a Status from TryEvaluate, and the
-        // shim re-raised it as a C++ exception that escaped the whole
-        // executor boundary instead of surfacing through GetStatus.
+        // Non-throwing evaluation path keeps errors inside Status.
         Status filter_error{Status::kSuccess};
         RETURN_IF_FAIL(input.ForEachRow([&](const Row& row) {
           if (filter_error != Status::kSuccess) {

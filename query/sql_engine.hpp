@@ -19,6 +19,7 @@
 
 #include "common/status_or.hpp"
 #include "executor/data_chunk.hpp"
+#include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/executor_base.hpp"
 #include "plan/plan.hpp"
 #include "query/query_data.hpp"
@@ -279,6 +280,13 @@ class SqlEngine {
   // Query planning orchestration for SELECT queries (in query/sql_engine.cpp)
   StatusOr<Executor> ExecuteSelect(TransactionContext& ctx,
                                    std::unique_ptr<SelectStatement> select);
+  StatusOr<Executor> ExecuteSelectImpl(TransactionContext& ctx,
+                                       std::unique_ptr<SelectStatement> select,
+                                       Plan* derived_plan_out);
+  [[nodiscard]] Status BuildSelectPlan(TransactionContext& ctx,
+                                       std::unique_ptr<SelectStatement> select,
+                                       Plan* plan_out);
+  [[nodiscard]] PipelineContext::SubqueryExecuteFn MakeSubqueryExecutor() const;
 
   // Folds non-correlated `x IN (SELECT ...)` (and its negation) inside a
   // DML WHERE into a constant IN list by running the subquery once now.
@@ -324,11 +332,14 @@ class SqlEngine {
 
   // GROUP BY / HAVING / aggregate routing: optimizes the FROM + WHERE core
   // through Cascades and wraps it in a GroupByPlan finish node.
-  // `lifted` carries the lifted CTE layer (M4) into the core QueryData;
-  // null selects the legacy behavior.
-  StatusOr<Executor> ExecuteGroupedSelect(const SelectStatement& select,
-                                          TransactionContext& ctx,
-                                          const LiftedCtes* lifted = nullptr);
+  // `lifted` and `derived_plans` carry non-catalog leaf schemas into Core;
+  // when `derived_plan_out` is non-null, only a concrete physical Plan without
+  // relational fallback (via `OptimizeGrouping`) is built.
+  StatusOr<Executor> ExecuteGroupedSelect(
+      const SelectStatement& select, TransactionContext& ctx,
+      const LiftedCtes* lifted = nullptr,
+      const std::unordered_map<std::string, Plan>* derived_plans = nullptr,
+      Plan* derived_plan_out = nullptr);
 
   // Cascades routing for UNNEST queries: lowers UNNEST and lateral sources
   // into LogicalOperator::kUnnest over DummyScan/input plans.

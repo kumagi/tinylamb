@@ -261,7 +261,7 @@ TEST(PostgresServerTest, ExecutesQueriesOverTcpProtocol) {
     ASSERT_FALSE(explained.empty());
     EXPECT_NE(explained.find("QUERY PLAN"), std::string::npos);
     EXPECT_NE(explained.find("Planning Time:"), std::string::npos);
-    EXPECT_NE(explained.find("FullScan"), std::string::npos);
+    EXPECT_NE(explained.find("FullScan"), std::string::npos) << explained;
 
     ASSERT_TRUE(SendAll(client, std::string("X\0\0\0\4", 5)));
     close(client);

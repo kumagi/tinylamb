@@ -183,6 +183,12 @@ StatusOr<std::vector<NamedExpression>> ExpandSelect(
         if (rec->second.output_schema.ColumnCount() > 0) {
           lifted_schema = &rec->second.output_schema;
         }
+      } else if (const auto der = query.derived_plans_.find(relation);
+                 der != query.derived_plans_.end() && der->second != nullptr) {
+        is_lifted = true;
+        if (der->second->GetSchema().ColumnCount() > 0) {
+          lifted_schema = &der->second->GetSchema();
+        }
       }
       if (is_lifted) {
         if (lifted_schema == nullptr) {
@@ -243,14 +249,24 @@ StatusOr<std::vector<NamedExpression>> ExpandSelect(
   return expanded;
 }
 
-bool ContainsAggregate(const Expression& expression) {
-  if (!expression || expression->Type() == TypeTag::kQueryExp) {
+bool ContainsExprTag(  // NOLINT(misc-no-recursion)
+    const Expression& expression, TypeTag tag, bool stop_at_query) {
+  if (!expression ||
+      (stop_at_query && expression->Type() == TypeTag::kQueryExp)) {
     return false;
   }
-  if (expression->Type() == TypeTag::kAggregateExp) {
+  if (expression->Type() == tag) {
     return true;
   }
-  return std::ranges::any_of(ExpressionChildren(expression), ContainsAggregate);
+  return std::ranges::any_of(
+      ExpressionChildren(expression), [&](const Expression& child) {
+        return ContainsExprTag(child, tag, stop_at_query);
+      });
+}
+
+bool ContainsAggregate(const Expression& expression) {
+  return ContainsExprTag(expression, TypeTag::kAggregateExp,
+                         /*stop_at_query=*/true);
 }
 
 bool IsAggregate(const NamedExpression& expression) {
@@ -392,34 +408,45 @@ CrossColumnEqualityKey CrossColumnEqualityKeyFor(
   return {equality.left, equality.right};
 }
 
-std::optional<CrossColumnEquality> DirectCrossColumnEquality(
+bool TryResolveCrossRelEquality(
     const Expression& expression,
     const std::unordered_map<std::string, std::shared_ptr<Table>>& tables,
-    const std::unordered_set<std::string>& blocked_relations) {
+    std::string* left_rel, ColumnName* left_col, std::string* right_rel,
+    ColumnName* right_col) {
   if (!expression || expression->Type() != TypeTag::kBinaryExp) {
-    return std::nullopt;
+    return false;
   }
   const auto& binary = expression->AsBinaryExpression();
   if (binary.Op() != BinaryOperation::kEquals || !binary.Left() ||
       !binary.Right() || binary.Left()->Type() != TypeTag::kColumnValue ||
       binary.Right()->Type() != TypeTag::kColumnValue) {
-    return std::nullopt;
+    return false;
   }
-  CrossColumnEquality equality{
-      .left = binary.Left()->AsColumnValue().GetColumnName(),
-      .right = binary.Right()->AsColumnValue().GetColumnName(),
-      .left_relation = {},
-      .right_relation = {}};
-  std::unordered_set<std::string> left_relations =
-      ColumnRelations(equality.left, tables);
-  std::unordered_set<std::string> right_relations =
-      ColumnRelations(equality.right, tables);
-  if (left_relations.size() != 1 || right_relations.size() != 1) {
-    return std::nullopt;
+  const ColumnName& left = binary.Left()->AsColumnValue().GetColumnName();
+  const ColumnName& right = binary.Right()->AsColumnValue().GetColumnName();
+  const std::unordered_set<std::string> left_rels =
+      ColumnRelations(left, tables);
+  const std::unordered_set<std::string> right_rels =
+      ColumnRelations(right, tables);
+  if (left_rels.size() != 1 || right_rels.size() != 1 ||
+      *left_rels.begin() == *right_rels.begin()) {
+    return false;
   }
-  equality.left_relation = *left_relations.begin();
-  equality.right_relation = *right_relations.begin();
-  if (equality.left_relation == equality.right_relation ||
+  *left_rel = *left_rels.begin();
+  *left_col = left;
+  *right_rel = *right_rels.begin();
+  *right_col = right;
+  return true;
+}
+
+std::optional<CrossColumnEquality> DirectCrossColumnEquality(
+    const Expression& expression,
+    const std::unordered_map<std::string, std::shared_ptr<Table>>& tables,
+    const std::unordered_set<std::string>& blocked_relations) {
+  CrossColumnEquality equality;
+  if (!TryResolveCrossRelEquality(expression, tables, &equality.left_relation,
+                                  &equality.left, &equality.right_relation,
+                                  &equality.right) ||
       blocked_relations.contains(equality.left_relation) ||
       blocked_relations.contains(equality.right_relation)) {
     return std::nullopt;
@@ -626,8 +653,6 @@ RelationRef TouchedRelations(
 // CI-tagged VARCHARs Value::operator== is stricter (exact bytes), so a proof
 // may fail conservatively (an unnecessary join survives), never wrongly
 // succeed.
-using JoinKeySet = std::unordered_set<Value>;
-
 bool ValueMatchesItselfInEquiJoin(const Value& v) {
   switch (v.type) {
     case ValueType::kNull:
@@ -640,6 +665,51 @@ bool ValueMatchesItselfInEquiJoin(const Value& v) {
     default:
       return true;
   }
+}
+
+using JoinKeySet = std::unordered_set<Value>;
+
+bool SnapshotContainsKeys(const Table& outer_table, int outer_offset,
+                          const Table& inner_table, int inner_offset,
+                          Transaction& txn) {
+  JoinKeySet inner_values;
+  {
+    auto iterator = inner_table.BeginFullScan(
+        txn, TableScanOptions{.projection = std::vector<slot_t>{
+                                  static_cast<slot_t>(inner_offset)}});
+    size_t scanned = 0;
+    for (; iterator.IsValid(); ++iterator) {
+      if (++scanned > kMaxJoinEliminationProofRows) {
+        return false;
+      }
+      const Value& cell = (*iterator)[0];
+      if (ValueMatchesItselfInEquiJoin(cell)) {
+        inner_values.insert(cell);
+      }
+    }
+    if (!iterator.GetStatus().ok()) {
+      return false;
+    }
+  }
+  {
+    auto iterator = outer_table.BeginFullScan(
+        txn, TableScanOptions{.projection = std::vector<slot_t>{
+                                  static_cast<slot_t>(outer_offset)}});
+    size_t scanned = 0;
+    for (; iterator.IsValid(); ++iterator) {
+      if (++scanned > kMaxJoinEliminationProofRows) {
+        return false;
+      }
+      const Value& cell = (*iterator)[0];
+      if (!ValueMatchesItselfInEquiJoin(cell) || !inner_values.contains(cell)) {
+        return false;
+      }
+    }
+    if (!iterator.GetStatus().ok()) {
+      return false;
+    }
+  }
+  return true;
 }
 
 std::optional<QueryData> TryEliminateUnusedJoins(
@@ -731,41 +801,16 @@ std::optional<QueryData> TryEliminateUnusedJoins(
     if (!conjunct) {
       continue;
     }
-    bool is_edge = false;
-    if (conjunct->Type() == TypeTag::kBinaryExp &&
-        conjunct->AsBinaryExpression().Op() == BinaryOperation::kEquals &&
-        conjunct->AsBinaryExpression().Left() &&
-        conjunct->AsBinaryExpression().Right() &&
-        conjunct->AsBinaryExpression().Left()->Type() ==
-            TypeTag::kColumnValue &&
-        conjunct->AsBinaryExpression().Right()->Type() ==
-            TypeTag::kColumnValue) {
-      const ColumnName& left = conjunct->AsBinaryExpression()
-                                   .Left()
-                                   ->AsColumnValue()
-                                   .GetColumnName();
-      const ColumnName& right = conjunct->AsBinaryExpression()
-                                    .Right()
-                                    ->AsColumnValue()
-                                    .GetColumnName();
-      std::unordered_set<std::string> left_rels = ColumnRelations(left, tables);
-      std::unordered_set<std::string> right_rels =
-          ColumnRelations(right, tables);
-      if (left_rels.size() == 1 && right_rels.size() == 1 &&
-          *left_rels.begin() != *right_rels.begin()) {
-        JoinEdge edge;
-        edge.conjunct = conjunct;
-        edge.left_relation = *left_rels.begin();
-        edge.left_column = left;
-        edge.right_relation = *right_rels.begin();
-        edge.right_column = right;
-        ++edge_count[edge.left_relation];
-        ++edge_count[edge.right_relation];
-        edges.push_back(std::move(edge));
-        is_edge = true;
-      }
-    }
-    if (!is_edge) {
+    JoinEdge edge;
+    edge.conjunct = conjunct;
+    const bool is_edge = TryResolveCrossRelEquality(
+        conjunct, tables, &edge.left_relation, &edge.left_column,
+        &edge.right_relation, &edge.right_column);
+    if (is_edge) {
+      ++edge_count[edge.left_relation];
+      ++edge_count[edge.right_relation];
+      edges.push_back(std::move(edge));
+    } else {
       const RelationRef ref = TouchedRelations(conjunct, tables);
       if (!ref.ok) {
         return std::nullopt;
@@ -911,56 +956,8 @@ std::optional<QueryData> TryEliminateUnusedJoins(
           kept_rows > kMaxJoinEliminationProofRows - dim_rows) {
         continue;
       }
-      // (4b) containment proof in the current transaction snapshot: every
-      // kept-side key value must be non-NULL and present on the dim side.
-      JoinKeySet dim_values;
-      bool proof_failed = false;
-      {
-        auto iterator = dim_table->second->BeginFullScan(
-            ctx.txn_, TableScanOptions{.projection = std::vector<slot_t>{
-                                           static_cast<slot_t>(dim_offset)}});
-        size_t scanned = 0;
-        for (; iterator.IsValid(); ++iterator) {
-          if (++scanned > kMaxJoinEliminationProofRows) {
-            proof_failed = true;
-            break;
-          }
-          const Value& cell = (*iterator)[0];
-          if (ValueMatchesItselfInEquiJoin(cell)) {
-            dim_values.insert(cell);
-          }
-        }
-        // A failed page read ends the scan like EOF: an incomplete key set
-        // proves nothing.
-        if (!iterator.GetStatus().ok()) {
-          proof_failed = true;
-        }
-        if (!proof_failed) {
-          auto kept_iterator = kept_table->second->BeginFullScan(
-              ctx.txn_,
-              TableScanOptions{.projection = std::vector<slot_t>{
-                                   static_cast<slot_t>(kept_offset)}});
-          size_t kept_scanned = 0;
-          for (; kept_iterator.IsValid(); ++kept_iterator) {
-            if (++kept_scanned > kMaxJoinEliminationProofRows) {
-              proof_failed = true;
-              break;
-            }
-            const Value& cell = (*kept_iterator)[0];
-            if (!ValueMatchesItselfInEquiJoin(cell) ||
-                !dim_values.contains(cell)) {
-              // An unmatched, NULL, or NaN kept key means the join filters
-              // rows; removal would change the result.
-              proof_failed = true;
-              break;
-            }
-          }
-          if (!kept_iterator.GetStatus().ok()) {
-            proof_failed = true;
-          }
-        }
-      }
-      if (proof_failed) {
+      if (!SnapshotContainsKeys(*kept_table->second, kept_offset,
+                                *dim_table->second, dim_offset, ctx.txn_)) {
         continue;
       }
       if (used_snapshot_proof != nullptr) {
@@ -999,49 +996,6 @@ std::optional<QueryData> TryEliminateUnusedJoins(
 // planning never scans a large fact table just to push a TopN.
 // ---------------------------------------------------------------------------
 
-bool SnapshotContainsKeys(const Table& outer_table, int outer_offset,
-                          const Table& inner_table, int inner_offset,
-                          Transaction& txn) {
-  JoinKeySet inner_values;
-  {
-    auto iterator = inner_table.BeginFullScan(
-        txn, TableScanOptions{.projection = std::vector<slot_t>{
-                                  static_cast<slot_t>(inner_offset)}});
-    size_t scanned = 0;
-    for (; iterator.IsValid(); ++iterator) {
-      if (++scanned > kMaxJoinEliminationProofRows) {
-        return false;
-      }
-      const Value& cell = (*iterator)[0];
-      if (ValueMatchesItselfInEquiJoin(cell)) {
-        inner_values.insert(cell);
-      }
-    }
-    if (!iterator.GetStatus().ok()) {
-      return false;  // truncated scan: no proof
-    }
-  }
-  {
-    auto iterator = outer_table.BeginFullScan(
-        txn, TableScanOptions{.projection = std::vector<slot_t>{
-                                  static_cast<slot_t>(outer_offset)}});
-    size_t scanned = 0;
-    for (; iterator.IsValid(); ++iterator) {
-      if (++scanned > kMaxJoinEliminationProofRows) {
-        return false;
-      }
-      const Value& cell = (*iterator)[0];
-      if (!ValueMatchesItselfInEquiJoin(cell) || !inner_values.contains(cell)) {
-        return false;
-      }
-    }
-    if (!iterator.GetStatus().ok()) {
-      return false;
-    }
-  }
-  return true;
-}
-
 void MarkProvenOneToOneJoins(const QueryData& query, TransactionContext& ctx,
                              cascades::Memo& memo,
                              bool allow_snapshot_proof_scans) {
@@ -1075,32 +1029,12 @@ void MarkProvenOneToOneJoins(const QueryData& query, TransactionContext& ctx,
   const std::vector<Expression> where_conjuncts = SplitConjuncts(query.where_);
   edges.reserve(where_conjuncts.size());
   for (const Expression& conjunct : where_conjuncts) {
-    if (!conjunct || conjunct->Type() != TypeTag::kBinaryExp ||
-        conjunct->AsBinaryExpression().Op() != BinaryOperation::kEquals ||
-        !conjunct->AsBinaryExpression().Left() ||
-        !conjunct->AsBinaryExpression().Right() ||
-        conjunct->AsBinaryExpression().Left()->Type() !=
-            TypeTag::kColumnValue ||
-        conjunct->AsBinaryExpression().Right()->Type() !=
-            TypeTag::kColumnValue) {
-      continue;
+    Edge edge;
+    if (TryResolveCrossRelEquality(conjunct, tables, &edge.left_relation,
+                                   &edge.left_column, &edge.right_relation,
+                                   &edge.right_column)) {
+      edges.push_back(std::move(edge));
     }
-    const ColumnName& left =
-        conjunct->AsBinaryExpression().Left()->AsColumnValue().GetColumnName();
-    const ColumnName& right =
-        conjunct->AsBinaryExpression().Right()->AsColumnValue().GetColumnName();
-    const std::unordered_set<std::string> left_rels =
-        ColumnRelations(left, tables);
-    const std::unordered_set<std::string> right_rels =
-        ColumnRelations(right, tables);
-    if (left_rels.size() != 1 || right_rels.size() != 1 ||
-        *left_rels.begin() == *right_rels.begin()) {
-      continue;
-    }
-    edges.push_back(Edge{.left_relation = *left_rels.begin(),
-                         .left_column = left,
-                         .right_relation = *right_rels.begin(),
-                         .right_column = right});
   }
   if (edges.size() != 1) {
     return;
@@ -2271,29 +2205,31 @@ bool ComparisonPairIsContradictory(const SimpleComparison& left,
           upper->operation == BinaryOperation::kLessThan);
 }
 
+std::optional<SimpleComparison> NormalizeStaticComparison(
+    const Expression& conjunct, const Schema& input_schema) {
+  if (ContainsParameterSlot(conjunct)) {
+    return std::nullopt;
+  }
+  std::optional<SimpleComparison> cmp = ExtractSimpleComparison(conjunct);
+  if (!cmp ||
+      !ConstantMatchesExpressionDomain(cmp->key, cmp->constant, input_schema)) {
+    return std::nullopt;
+  }
+  auto norm =
+      NormalizeConstantForKeyCollation(cmp->key, cmp->constant, input_schema);
+  if (!norm) {
+    return std::nullopt;
+  }
+  cmp->constant = std::move(*norm);
+  return cmp;
+}
+
 void RemoveSubsumedBounds(std::vector<Expression>* conjuncts,
                           const Schema& input_schema) {
   std::vector<std::optional<SimpleComparison>> comparisons;
   comparisons.reserve(conjuncts->size());
   for (const Expression& conjunct : *conjuncts) {
-    if (ContainsParameterSlot(conjunct)) {
-      comparisons.emplace_back(std::nullopt);
-      continue;
-    }
-    std::optional<SimpleComparison> cmp = ExtractSimpleComparison(conjunct);
-    if (cmp && !ConstantMatchesExpressionDomain(cmp->key, cmp->constant,
-                                                input_schema)) {
-      cmp.reset();
-    }
-    if (cmp) {
-      if (auto norm = NormalizeConstantForKeyCollation(cmp->key, cmp->constant,
-                                                       input_schema)) {
-        cmp->constant = std::move(*norm);
-      } else {
-        cmp.reset();
-      }
-    }
-    comparisons.push_back(std::move(cmp));
+    comparisons.push_back(NormalizeStaticComparison(conjunct, input_schema));
   }
   std::vector<bool> keep(conjuncts->size(), true);
   // A bound that is a SQL parameter cannot be deleted: the next execution
@@ -2483,19 +2419,8 @@ Expression SimplifyFilterPredicate(const Expression& predicate,
   std::vector<SimpleComparison> comparisons;
   comparisons.reserve(conjuncts.size());
   for (const Expression& conjunct : conjuncts) {
-    if (ContainsParameterSlot(conjunct)) {
-      continue;
-    }
-    if (std::optional<SimpleComparison> comparison =
-            ExtractSimpleComparison(conjunct)) {
-      if (ConstantMatchesExpressionDomain(comparison->key, comparison->constant,
-                                          input_schema)) {
-        if (auto norm = NormalizeConstantForKeyCollation(
-                comparison->key, comparison->constant, input_schema)) {
-          comparison->constant = std::move(*norm);
-          comparisons.push_back(std::move(*comparison));
-        }
-      }
+    if (auto comparison = NormalizeStaticComparison(conjunct, input_schema)) {
+      comparisons.push_back(std::move(*comparison));
     }
   }
   for (size_t i = 0; i < comparisons.size(); ++i) {
@@ -2516,22 +2441,7 @@ Expression SimplifyFilterPredicate(const Expression& predicate,
         conjunct->AsBinaryExpression().Op() != BinaryOperation::kOr) {
       continue;
     }
-    std::vector<Expression> branches;
-    // OR chains are usually short; reserve a small run to avoid the first
-    // handful of geometric reallocations (long chains still grow normally).
-    branches.reserve(8);
-    std::vector<const Expression*> stack{&conjunct};
-    while (!stack.empty()) {
-      const Expression& node = *stack.back();
-      stack.pop_back();
-      if (node->Type() == TypeTag::kBinaryExp &&
-          node->AsBinaryExpression().Op() == BinaryOperation::kOr) {
-        stack.push_back(&node->AsBinaryExpression().Right());
-        stack.push_back(&node->AsBinaryExpression().Left());
-        continue;
-      }
-      branches.push_back(node);
-    }
+    const std::vector<Expression> branches = SplitOrDisjuncts(conjunct);
     bool all_false = !branches.empty();
     for (const Expression& branch : branches) {
       const Expression folded = SimplifyFilterPredicate(branch, input_schema);
@@ -2628,29 +2538,8 @@ bool ContainsQueryExpression(const Expression& expression) {
 // (never descending into subquery boundaries, whose windows belong to
 // another scope).
 bool ContainsWindowExpression(const Expression& expression) {
-  if (!expression) {
-    return false;
-  }
-  std::vector<Expression> stack{expression};
-  while (!stack.empty()) {
-    Expression current = std::move(stack.back());
-    stack.pop_back();
-    if (!current) {
-      continue;
-    }
-    if (current->Type() == TypeTag::kWindowFunctionExp) {
-      return true;
-    }
-    if (current->Type() == TypeTag::kQueryExp) {
-      continue;
-    }
-    for (const Expression& child : ExpressionChildren(current)) {
-      if (child) {
-        stack.push_back(child);
-      }
-    }
-  }
-  return false;
+  return ContainsExprTag(expression, TypeTag::kWindowFunctionExp,
+                         /*stop_at_query=*/true);
 }
 
 // Left-deep LEFT spine: edges are consecutive LEFT joins covering a suffix
@@ -2840,17 +2729,9 @@ std::optional<Expression> QualifyExpression(  // NOLINT(misc-no-recursion)
   return WithExpressionChildren(expression, std::move(qualified));
 }
 
-bool ContainsAggregateExp(
-    const Expression& expression) {  // NOLINT(misc-no-recursion)
-  if (!expression) {
-    return false;
-  }
-  if (expression->Type() == TypeTag::kAggregateExp) {
-    return true;
-  }
-  return std::ranges::any_of(
-      ExpressionChildren(expression),
-      [](const Expression& child) { return ContainsAggregateExp(child); });
+bool ContainsAggregateExp(const Expression& expression) {
+  return ContainsExprTag(expression, TypeTag::kAggregateExp,
+                         /*stop_at_query=*/false);
 }
 
 struct DecorrelationSpec {
@@ -3067,59 +2948,40 @@ std::optional<DecorrelationSpec> TryDecorrelate(const Expression& conjunct,
   const ScopeMaps inner_scope = BuildScopeMaps(schemas);
 
   bool have_key = false;
-  for (const Expression& extra : join_conditions) {
-    Expression outer_key;
-    Expression inner_key;
-    switch (ClassifySubqueryConjunct(extra, inner_scope, outer_scope,
-                                     &outer_key, &inner_key)) {
-      case ConjunctClass::kInnerOnly: {
-        auto qualified = QualifyExpression(extra, inner_scope, outer_scope);
-        if (!qualified) {
-          return std::nullopt;
+  const auto absorb_subquery_conjuncts =
+      [&](const std::vector<Expression>& list) -> bool {
+    for (const Expression& expr : list) {
+      Expression outer_key;
+      Expression inner_key;
+      switch (ClassifySubqueryConjunct(expr, inner_scope, outer_scope,
+                                       &outer_key, &inner_key)) {
+        case ConjunctClass::kInnerOnly: {
+          auto qualified = QualifyExpression(expr, inner_scope, outer_scope);
+          if (!qualified) {
+            return false;
+          }
+          spec.inner_conjuncts.push_back(std::move(*qualified));
+          break;
         }
-        spec.inner_conjuncts.push_back(std::move(*qualified));
-        break;
+        case ConjunctClass::kCrossEquality:
+          // NOT IN with extra correlated predicates has tuple-valued UNKNOWN
+          // semantics which the null-aware anti join does not model.
+          if (!exists_form && negated) {
+            return false;
+          }
+          spec.outer_keys.push_back(std::move(outer_key));
+          spec.inner_keys.push_back(std::move(inner_key));
+          have_key = true;
+          break;
+        case ConjunctClass::kReject:
+          return false;
       }
-      case ConjunctClass::kCrossEquality:
-        // NOT IN with extra correlated predicates has tuple-valued UNKNOWN
-        // semantics which the null-aware anti join does not model.  Keep that
-        // shape on the canonical evaluator; positive IN and EXISTS can use a
-        // composite semi/anti key safely.
-        if (!exists_form && negated) {
-          return std::nullopt;
-        }
-        spec.outer_keys.push_back(std::move(outer_key));
-        spec.inner_keys.push_back(std::move(inner_key));
-        have_key = true;
-        break;
-      case ConjunctClass::kReject:
-        return std::nullopt;
     }
-  }
-  for (const Expression& predicate : SplitConjuncts(sub.WhereClause())) {
-    Expression outer_key;
-    Expression inner_key;
-    switch (ClassifySubqueryConjunct(predicate, inner_scope, outer_scope,
-                                     &outer_key, &inner_key)) {
-      case ConjunctClass::kInnerOnly: {
-        auto qualified = QualifyExpression(predicate, inner_scope, outer_scope);
-        if (!qualified) {
-          return std::nullopt;
-        }
-        spec.inner_conjuncts.push_back(std::move(*qualified));
-        break;
-      }
-      case ConjunctClass::kCrossEquality:
-        if (!exists_form && negated) {
-          return std::nullopt;
-        }
-        spec.outer_keys.push_back(std::move(outer_key));
-        spec.inner_keys.push_back(std::move(inner_key));
-        have_key = true;
-        break;
-      case ConjunctClass::kReject:
-        return std::nullopt;
-    }
+    return true;
+  };
+  if (!absorb_subquery_conjuncts(join_conditions) ||
+      !absorb_subquery_conjuncts(SplitConjuncts(sub.WhereClause()))) {
+    return std::nullopt;
   }
 
   if (exists_form) {
@@ -3403,7 +3265,8 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
                          "duplicate relation identity: " + relation);
     }
     if (input_query.lifted_ctes_.cells.contains(relation) ||
-        input_query.lifted_ctes_.recursive.contains(relation)) {
+        input_query.lifted_ctes_.recursive.contains(relation) ||
+        input_query.derived_plans_.contains(relation)) {
       continue;
     }
     const auto aliased = input_query.aliases_.find(relation);
@@ -3462,6 +3325,11 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
         recursive_schema = Schema("", std::move(columns));
       }
       input_schema = input_schema + recursive_schema;
+      continue;
+    }
+    const auto der = input_query.derived_plans_.find(relation);
+    if (der != input_query.derived_plans_.end() && der->second != nullptr) {
+      input_schema = input_schema + der->second->GetSchema();
     }
   }
 
@@ -3745,16 +3613,29 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
                      (predicate_rewriter.TryRewrite(source_predicate)));
     predicate = std::move(rewritten);
   }
+  const auto simplify_boolean_predicate =
+      [&](const Expression& raw) -> StatusOr<Expression> {
+    if (!raw || ContainsWindowExpression(raw)) {
+      return raw;
+    }
+    const ExpressionRuleSet& rules =
+        ContainsNotOfOrderedDoubleComparison(raw, input_schema)
+            ? NotComparisonFreeRules()
+            : options.expression_rules;
+    ExpressionRewriter rewriter(rules);
+    rewriter.set_schema(&input_schema);
+    ASSIGN_OR_RETURN(Expression, rewritten, (rewriter.TryRewrite(raw)));
+    return SimplifyFilterPredicate(
+        RewriteTypedArithmetic(rewritten, input_schema), input_schema);
+  };
   for (NamedExpression& selected : expanded_select) {
     selected.expression =
         RewriteTypedArithmetic(selected.expression, input_schema);
   }
-  if (ContainsWindowExpression(predicate)) {
-    // Window-bearing predicates keep the relational path downstream; leave
-    // the predicate pristine (see the SELECT-list skip above).
-  } else {
-    predicate = SimplifyFilterPredicate(
-        RewriteTypedArithmetic(predicate, input_schema), input_schema);
+  if (!ContainsWindowExpression(predicate)) {
+    ASSIGN_OR_RETURN(Expression, simplified,
+                     simplify_boolean_predicate(predicate));
+    predicate = std::move(simplified);
   }
 
   // M6 outer slice: rewrite the ON condition through the same scalar pipeline
@@ -3768,24 +3649,9 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     for (const QueryData::OuterJoinEdge& edge : query.outer_joins_) {
       Expression rewritten_on;
       if (edge.on_condition) {
-        if (ContainsWindowExpression(edge.on_condition)) {
-          rewritten_on = edge.on_condition;
-        } else {
-          // Same NaN-unsoundness gate as the WHERE rewrite above: an ON
-          // clause decides match/no-match, so NOT() over an ordered double
-          // comparison must not flip to its (NaN-divergent) negation.
-          const ExpressionRuleSet& on_rules =
-              ContainsNotOfOrderedDoubleComparison(edge.on_condition,
-                                                   input_schema)
-                  ? NotComparisonFreeRules()
-                  : options.expression_rules;
-          ExpressionRewriter on_rewriter(on_rules);
-          on_rewriter.set_schema(&input_schema);
-          ASSIGN_OR_RETURN(Expression, rewritten,
-                           (on_rewriter.TryRewrite(edge.on_condition)));
-          rewritten_on = SimplifyFilterPredicate(
-              RewriteTypedArithmetic(rewritten, input_schema), input_schema);
-        }
+        ASSIGN_OR_RETURN(Expression, simplified_on,
+                         simplify_boolean_predicate(edge.on_condition));
+        rewritten_on = std::move(simplified_on);
       }
       outer_ons.push_back(std::move(rewritten_on));
     }
@@ -4069,6 +3935,11 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     (void)ref;
     opaque_relations.insert(alias);
   }
+  for (const auto& [alias, derived] : query.derived_plans_) {
+    if (derived != nullptr) {
+      opaque_relations.insert(alias);
+    }
+  }
   const auto touches_opaque =
       [&](const std::unordered_set<std::string>& relations) {
         return std::ranges::any_of(relations, [&](const std::string& relation) {
@@ -4097,9 +3968,15 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
         needs_root_selection = true;
         continue;
       }
-      if (touches_opaque(relations)) {
+      if (relations.size() == 1 && touches_opaque(relations)) {
         needs_root_selection = true;
         continue;
+      }
+      if (touches_opaque(relations)) {
+        // Multi-relation equi-join conjuncts spanning an opaque leaf enter
+        // `conjuncts` so `Memo` builds a `kJoin` (HashJoin) instead of a
+        // cross product, while retaining the root Selection safety net.
+        needs_root_selection = true;
       }
       if (relations.size() == 1 && touches_sampled(relations)) {
         needs_root_selection = true;
@@ -4266,6 +4143,12 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       relation_rows.emplace(alias, static_cast<double>(cell->Rows().size()));
     }
   }
+  for (const auto& [alias, derived] : query.derived_plans_) {
+    if (derived != nullptr) {
+      relation_rows.emplace(alias,
+                            static_cast<double>(derived->EmitRowCount()));
+    }
+  }
   memo.SetRelationRows(std::move(relation_rows));
 
   cascades::GroupId search_root = cascades::kInvalidGroup;
@@ -4356,6 +4239,18 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
                        .output_schema = ref.output_schema,
                        .cte_name = alias,
                        .depth_spec = ref.depth_spec});
+  }
+  for (const auto& [alias, derived] : query.derived_plans_) {
+    if (derived == nullptr || !memo.ContainsRelation({alias})) {
+      continue;
+    }
+    const cascades::GroupId singleton = memo.EnsureGroup({alias});
+    memo.AddExpression(singleton,
+                       cascades::LogicalExpression{
+                           .operation = cascades::LogicalOperator::kDerivedPlan,
+                           .table = alias,
+                           .derived_plan = derived,
+                           .output_schema = derived->GetSchema()});
   }
   // Publish table schemas (including unique constraints) so join-elimination
   // rules can prove key uniqueness instead of trusting column names.
@@ -4584,40 +4479,36 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
                            .children = {search_root}});
     search_root = distinct;
   }
-  if (!query.order_expressions_.empty() &&
-      query.order_expressions_.size() == query.order_ascending_.size() &&
-      query.limit_count_ != 0) {
-    const std::vector<Expression> sort_expressions =
+  const bool valid_order =
+      !query.order_expressions_.empty() &&
+      query.order_expressions_.size() == query.order_ascending_.size();
+  const auto make_order_target_list = [&]() {
+    std::vector<NamedExpression> keys;
+    const std::vector<Expression> normalized =
         NormalizeOrderingForOutput(effective_order, projection_items);
-    const cascades::GroupId topn = memo.EnsureDerivedGroup(query.from_, "topn");
-    std::vector<NamedExpression> topn_keys;
-    topn_keys.reserve(sort_expressions.size());
-    for (const Expression& expression : sort_expressions) {
-      topn_keys.emplace_back("", expression);
+    keys.reserve(normalized.size());
+    for (const Expression& expr : normalized) {
+      keys.emplace_back("", expr);
     }
+    return keys;
+  };
+  if (valid_order && query.limit_count_ != 0) {
+    const cascades::GroupId topn = memo.EnsureDerivedGroup(query.from_, "topn");
     memo.AddExpression(topn, cascades::LogicalExpression{
                                  .operation = cascades::LogicalOperator::kTopN,
                                  .children = {search_root},
-                                 .target_list = std::move(topn_keys),
+                                 .target_list = make_order_target_list(),
                                  .sort_ascending = query.order_ascending_,
                                  .sort_nulls_first = query.order_nulls_first_,
                                  .limit_count = query.limit_count_,
                                  .limit_offset = query.limit_offset_});
     search_root = topn;
-  } else if (decorrelations.empty() && !query.order_expressions_.empty() &&
-             query.order_expressions_.size() == query.order_ascending_.size()) {
-    const std::vector<Expression> sort_expressions =
-        NormalizeOrderingForOutput(effective_order, projection_items);
+  } else if (decorrelations.empty() && valid_order) {
     const cascades::GroupId sort = memo.EnsureDerivedGroup(query.from_, "sort");
-    std::vector<NamedExpression> sort_keys;
-    sort_keys.reserve(sort_expressions.size());
-    for (const Expression& expression : sort_expressions) {
-      sort_keys.emplace_back("", expression);
-    }
     memo.AddExpression(sort, cascades::LogicalExpression{
                                  .operation = cascades::LogicalOperator::kSort,
                                  .children = {search_root},
-                                 .target_list = std::move(sort_keys),
+                                 .target_list = make_order_target_list(),
                                  .sort_ascending = query.order_ascending_,
                                  .sort_nulls_first = query.order_nulls_first_});
     search_root = sort;

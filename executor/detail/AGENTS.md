@@ -70,10 +70,8 @@ Namespace `relational_detail`. Promotion to a real layer is an open item.
   `OocHashBuildSink`, `OocGroupAggSink`, `OocWindowSink`, `OocSetOpInputSink`,
   `IncrementalSortSource`, `OocMergeJoinSource`, `OocBandJoinSource`,
   `OocRecursiveCteSource`, `OocApplySource`, etc.).
-- `columnar_table.{hpp,cpp}`, `columnar_tlcs_fast_path.{hpp,cpp}`,
-  `radix_pack_helpers.hpp`, `typed_stream_aggregate*` — columnar intermediate
-  representation, TLCS fast path, radix/pack helpers, and remaining typed
-  stream aggregate kernels.
+- `columnar_table.{hpp,cpp}`, `radix_pack_helpers.hpp` — columnar
+  intermediate representation and radix/pack helpers.
 
 ## Layering notes
 

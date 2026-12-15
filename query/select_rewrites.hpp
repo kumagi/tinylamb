@@ -16,9 +16,14 @@
 #include <utility>
 #include <vector>
 
+#include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
+#include "expression/binary_expression.hpp"
+#include "expression/column_value.hpp"
+#include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/named_expression.hpp"
+#include "expression/parameter_slot.hpp"
 #include "query/join_reduction.hpp"
 #include "query/query_data.hpp"
 #include "query/statement.hpp"
@@ -241,6 +246,209 @@ void CountCteReferencesInStatement(  // NOLINT(misc-no-recursion)
 
 bool StatementQualifiesName(  // NOLINT(misc-no-recursion)
     const SelectStatement& statement, const std::string& name);
+
+bool DerivedExpressionIsImmutable(const Expression& expression);
+
+bool ContainsQueryExpression(const Expression& expression);
+
+Expression SubstituteSelectAliases(
+    const Expression& expression,
+    const std::unordered_map<std::string, Expression>& aliases,
+    bool stop_at_complex);
+
+inline bool IsStarColumn(const Expression& expr) {
+  return expr && expr->Type() == TypeTag::kColumnValue &&
+         expr->AsColumnValue().GetColumnName().name == "*";
+}
+
+inline bool IsNonParamConstant(const Expression& expr) {
+  return expr && expr->Type() == TypeTag::kConstantValue &&
+         dynamic_cast<const ParameterSlot*>(expr.get()) == nullptr;
+}
+
+inline std::string SourceEffectiveName(const SelectSource& src) {
+  return src.alias.empty() ? src.table : src.alias;
+}
+
+inline bool IsPlainTableSource(const SelectSource& src,
+                               bool inner_or_cross_only = false,
+                               bool allow_join_condition = true,
+                               bool allow_sample = false) {
+  if (src.table.empty() || src.query != nullptr || src.unnest != nullptr ||
+      src.is_lateral || src.from_nested_join || !src.using_columns.empty()) {
+    return false;
+  }
+  if (!allow_sample && src.sample.has_value()) {
+    return false;
+  }
+  if (!allow_join_condition && src.join_condition != nullptr) {
+    return false;
+  }
+  if (inner_or_cross_only && src.join_type != JoinType::kCross &&
+      src.join_type != JoinType::kInner) {
+    return false;
+  }
+  return true;
+}
+
+inline std::optional<BinaryOperation> FlipComparisonOp(
+    BinaryOperation op, bool allow_not_equals = true) noexcept {
+  switch (op) {
+    case BinaryOperation::kEquals:
+      return BinaryOperation::kEquals;
+    case BinaryOperation::kNotEquals:
+      return allow_not_equals ? std::optional<BinaryOperation>(op)
+                              : std::nullopt;
+    case BinaryOperation::kLessThan:
+      return BinaryOperation::kGreaterThan;
+    case BinaryOperation::kLessThanEquals:
+      return BinaryOperation::kGreaterThanEquals;
+    case BinaryOperation::kGreaterThan:
+      return BinaryOperation::kLessThan;
+    case BinaryOperation::kGreaterThanEquals:
+      return BinaryOperation::kLessThanEquals;
+    default:
+      return std::nullopt;
+  }
+}
+
+template <typename Pred>
+bool AnyExpressionNode(  // NOLINT(misc-no-recursion)
+    const Expression& expression, const Pred& pred, bool descend_query = true) {
+  if (!expression) {
+    return false;
+  }
+  if (pred(expression)) {
+    return true;
+  }
+  if (!descend_query && expression->Type() == TypeTag::kQueryExp) {
+    return false;
+  }
+  return std::ranges::any_of(
+      ExpressionChildren(expression), [&](const Expression& child) {
+        return AnyExpressionNode(child, pred, descend_query);
+      });
+}
+
+template <typename QueryFn>
+void VisitExpressionQueryNodes(  // NOLINT(misc-no-recursion)
+    const Expression& expression, QueryFn&& on_query) {
+  if (!expression) {
+    return;
+  }
+  if (expression->Type() == TypeTag::kQueryExp) {
+    const QueryExpression& query = expression->AsQueryExpression();
+    if (query.Query() != nullptr) {
+      on_query(query.Query().get());
+    }
+    VisitExpressionQueryNodes(query.Test(), on_query);
+    return;
+  }
+  for (const Expression& child : ExpressionChildren(expression)) {
+    VisitExpressionQueryNodes(child, on_query);
+  }
+}
+
+template <typename ExprFn>
+void VisitStatementClauses(const SelectStatement& statement, ExprFn&& fn) {
+  fn(statement.WhereClause());
+  for (const NamedExpression& item : statement.SelectList()) {
+    fn(item.expression);
+  }
+  for (const Expression& expr : statement.DistinctOn()) {
+    fn(expr);
+  }
+  for (const Expression& expr : statement.GroupBy()) {
+    fn(expr);
+  }
+  fn(statement.Having());
+  fn(statement.Qualify());
+  for (const SelectStatement::OrderByTerm& term : statement.OrderBy()) {
+    fn(term.expression);
+  }
+}
+
+template <typename StmtFn>
+void ForEachDirectChildStatement(const SelectStatement& statement,
+                                 bool include_with, StmtFn&& fn) {
+  for (const SelectSource& src : statement.Sources()) {
+    if (src.query != nullptr) {
+      fn(*src.query);
+    }
+  }
+  for (const auto& br : statement.UnionAll()) {
+    if (br != nullptr) {
+      fn(*br);
+    }
+  }
+  if (const auto& tree = statement.GetSetOperationTree(); tree != nullptr) {
+    if (tree->first != nullptr) {
+      fn(*tree->first);
+    }
+    for (const auto& br : tree->branches) {
+      if (br != nullptr) {
+        fn(*br);
+      }
+    }
+  }
+  if (include_with) {
+    for (const auto& [name, body] : statement.WithQueries()) {
+      (void)name;
+      if (body != nullptr) {
+        fn(*body);
+      }
+    }
+  }
+}
+
+template <typename Fn>
+std::optional<std::vector<Expression>> TryMapExprVector(
+    const std::vector<Expression>& items, Fn&& fn) {
+  std::vector<Expression> out;
+  out.reserve(items.size());
+  for (const Expression& item : items) {
+    std::optional<Expression> mapped = fn(item);
+    if (!mapped.has_value()) {
+      return std::nullopt;
+    }
+    out.push_back(std::move(*mapped));
+  }
+  return out;
+}
+
+template <typename Fn>
+std::optional<std::vector<NamedExpression>> TryMapNamedExprVector(
+    const std::vector<NamedExpression>& items, Fn&& fn) {
+  std::vector<NamedExpression> out;
+  out.reserve(items.size());
+  for (const NamedExpression& item : items) {
+    std::optional<Expression> mapped = fn(item.expression);
+    if (!mapped.has_value()) {
+      return std::nullopt;
+    }
+    NamedExpression copy = item;
+    copy.expression = std::move(*mapped);
+    out.push_back(std::move(copy));
+  }
+  return out;
+}
+
+template <typename Fn>
+std::optional<std::vector<SelectStatement::OrderByTerm>> TryMapOrderByVector(
+    const std::vector<SelectStatement::OrderByTerm>& items, Fn&& fn) {
+  std::vector<SelectStatement::OrderByTerm> out;
+  out.reserve(items.size());
+  for (const SelectStatement::OrderByTerm& term : items) {
+    std::optional<Expression> mapped = fn(term.expression);
+    if (!mapped.has_value()) {
+      return std::nullopt;
+    }
+    SelectStatement::OrderByTerm copy = term;
+    copy.expression = std::move(*mapped);
+    out.push_back(std::move(copy));
+  }
+  return out;
+}
 
 }  // namespace select_rewrite_detail
 

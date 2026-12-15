@@ -51,6 +51,7 @@
 #include "plan/limit_plan.hpp"
 #include "plan/product_plan.hpp"
 #include "plan/projection_plan.hpp"
+#include "plan/relation_rename_plan.hpp"
 #include "plan/sample_plan.hpp"
 #include "plan/selection_plan.hpp"
 #include "plan/sort_plan.hpp"
@@ -9601,6 +9602,128 @@ TEST(PipelineP3bTest, HashBuildMultiWorkerEmptyBuildMergeDoesNotCrash) {
   run_empty_build(0);
   run_empty_build(4096);
   EXPECT_EQ(setup.Abort(), Status::kSuccess);
+}
+
+TEST(PipelineP3bTest, ParallelRowNumberTopKSupportsRenameAndOocSpill) {
+  const std::string db_name = "p3b_par_win_topk_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit db_cleanup([&] { db->DeleteAll(); });
+  auto ro = db->BeginReadOnlyContext();
+  const Schema schema(
+      "t", {Column("p", ValueType::kInt64), Column("v", ValueType::kDouble)});
+
+  auto win_fn = std::make_shared<WindowFunctionCallExpression>();
+  win_fn->function = "ROW_NUMBER";
+  win_fn->partition_by = {ColumnValueExp("p")};
+  win_fn->order_by = {
+      WindowOrderTerm{.expression = ColumnValueExp("v"), .ascending = false}};
+
+  std::vector<Row> rows;
+  rows.reserve(6000);
+  for (int64_t i = 0; i < 6000; ++i) {
+    rows.emplace_back(
+        std::vector<Value>{Value(i % 100), Value(static_cast<double>(i))});
+  }
+  auto values = std::make_shared<ValuesPlan>(schema, std::move(rows));
+  WindowMemoryPolicy spill_policy;
+  spill_policy.memory_budget_bytes = kWindowDefaultMemoryBudgetBytes;
+  auto win = std::make_shared<WindowPlan>(
+      values, std::vector<NamedExpression>{{"$win0", win_fn}}, spill_policy);
+  auto proj = std::make_shared<ProjectionPlan>(
+      win, std::vector<NamedExpression>{{"p", ColumnValueExp("p")},
+                                        {"v", ColumnValueExp("v")},
+                                        {"rn", ColumnValueExp("$win0")}});
+  auto rename = std::make_shared<RelationRenamePlan>(
+      proj, "w",
+      proj->GetSchema().Name().empty() ? ""
+                                       : std::string(proj->GetSchema().Name()));
+  auto sel = std::make_shared<SelectionPlan>(
+      rename,
+      BinaryExpressionExp(ColumnValueExp("rn"),
+                          BinaryOperation::kLessThanEquals,
+                          ConstantValueExp(Value(int64_t{3}))),
+      rename->GetStats());
+
+  PipelineLoweringOptions opts;
+  opts.requested_dop = 4;
+  ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                        PipelineLowering::Lower(sel, ro, opts));
+  std::shared_ptr<OocWindowSink> win_sink;
+  for (const PipelineStage& st : graph.stages) {
+    if (auto ws = std::dynamic_pointer_cast<OocWindowSink>(st.sink)) {
+      win_sink = ws;
+    }
+  }
+  ASSERT_NE(win_sink, nullptr);
+  EXPECT_EQ(win_sink->RowNumberLimit(), std::optional<size_t>(3));
+  EXPECT_TRUE(win_sink->SupportsParallelConsume());
+
+  PipelineExecutor exec(&ro, std::move(graph));
+  const std::vector<Row> out = DrainExecutor(&exec);
+
+  ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(out.size(), 300U);
+  std::unordered_map<int64_t, std::vector<double>> per_part;
+  for (const Row& r : out) {
+    EXPECT_LE(r[2].AsInt64(), 3);
+    per_part[r[0].AsInt64()].push_back(r[1].AsDouble());
+  }
+  ASSERT_EQ(per_part.size(), 100U);
+  for (int64_t p = 0; p < 100; ++p) {
+    ASSERT_EQ(per_part[p].size(), 3U);
+    std::sort(per_part[p].begin(), per_part[p].end());
+    EXPECT_DOUBLE_EQ(per_part[p][0], static_cast<double>(5700 + p));
+    EXPECT_DOUBLE_EQ(per_part[p][1], static_cast<double>(5800 + p));
+    EXPECT_DOUBLE_EQ(per_part[p][2], static_cast<double>(5900 + p));
+  }
+
+  TestKnobsGuard tiny_budget(size_t{2048});
+  const Schema out_schema(
+      "wo", {Column("p", ValueType::kInt64), Column("v", ValueType::kDouble),
+             Column("rn", ValueType::kInt64)});
+  auto ooc_sink = std::make_shared<OocWindowSink>(
+      schema, out_schema, std::vector<NamedExpression>{{"rn", win_fn}},
+      /*preserve_input_order=*/false, /*spill_capable_plan=*/true,
+      size_t{2048});
+  ASSERT_TRUE(ooc_sink->TryEnableRowNumberLimit(0, 2));
+  PipelineContext ooc_pctx(&ro, QueryMemoryGrant(), 4);
+  ASSERT_EQ(ooc_sink->Init(&ooc_pctx, 4), Status::kSuccess);
+  for (size_t wi = 0; wi < 4; ++wi) {
+    DataChunk dc(schema, 200);
+    for (size_t j = 0; j < 200; ++j) {
+      const int64_t val = static_cast<int64_t>(wi * 200 + j);
+      dc.Append(Row({Value(val % 25), Value(static_cast<double>(val))}));
+    }
+    ASSERT_EQ(ooc_sink->Consume(&ooc_pctx, wi, dc), Status::kSuccess);
+    if (wi == 1) {
+      ASSERT_EQ(ooc_sink->OnSpillRequested(&ooc_pctx, wi), Status::kSuccess);
+    }
+  }
+  ASSERT_EQ(ooc_sink->Combine(&ooc_pctx), Status::kSuccess);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, ooc_src,
+                        ooc_sink->Finalize(&ooc_pctx));
+  EXPECT_TRUE(ooc_sink->Spilled());
+  PipelineGraph ooc_g;
+  ooc_g.output_schema = out_schema;
+  ooc_g.stages.push_back(PipelineStage{.id = 0,
+                                       .name = "OocWinOut",
+                                       .source = ooc_src,
+                                       .operators = {},
+                                       .sink = nullptr,
+                                       .output_binding = nullptr});
+  PipelineExecutor ooc_exec(&ro, std::move(ooc_g));
+  const std::vector<Row> ooc_out = DrainExecutor(&ooc_exec);
+
+  ASSERT_EQ(ooc_exec.GetStatus(), Status::kSuccess);
+  size_t matched = 0;
+  for (const Row& r : ooc_out) {
+    if (r[2].AsInt64() <= 2) {
+      ++matched;
+    }
+  }
+  EXPECT_EQ(matched, 50U);
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
 }
 
 }  // namespace

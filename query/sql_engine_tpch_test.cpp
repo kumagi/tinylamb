@@ -770,14 +770,13 @@ TEST_F(SqlEngineTpchTest, UsesHashJoinsWithoutMaterializingCartesianProducts) {
   ASSERT_EQ(left_rows.size(), 1U);
   EXPECT_EQ(left_rows[0][0], Value(static_cast<int64_t>(kRows)));
   left_join.Value()->Dump(left_join_plan, 0);
-  // orders contributes no columns and runtime-verified unique o_custkey lets
-  // unused_unique_left_join_elim_sound eliminate the LEFT JOIN with zero nested
-  // loops.
-  EXPECT_NE(left_join_plan.str().find("hash_joins=0"), std::string::npos)
+  // o_custkey is not a declared unique key, so after retiring columnar_join's
+  // runtime-uniqueness shortcut the LEFT JOIN runs via an in-memory hash join
+  // with zero nested loops.
+  EXPECT_NE(left_join_plan.str().find("in_memory_hash_joins=1"),
+            std::string::npos)
       << left_join_plan.str();
   EXPECT_NE(left_join_plan.str().find("nested_loop_joins=0"), std::string::npos)
-      << left_join_plan.str();
-  EXPECT_NE(left_join_plan.str().find("join_comparisons=0"), std::string::npos)
       << left_join_plan.str();
   EXPECT_EQ(context.PreCommit(), Status::kSuccess);
 }

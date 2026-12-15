@@ -73,7 +73,7 @@ class ChunkVectorSource final : public PipelineSource {
   }
   [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
       PipelineContext* /*ctx*/) override {
-    return std::max<size_t>(1, chunks_.size());
+    return total_rows_ == 0 ? size_t{1} : std::max<size_t>(1, chunks_.size());
   }
   [[nodiscard]] std::string Describe() const override { return label_; }
 
@@ -82,6 +82,7 @@ class ChunkVectorSource final : public PipelineSource {
     size_t next_chunk{0};
     size_t chunk_idx{std::numeric_limits<size_t>::max()};
     size_t row_in_chunk{0};
+    bool finished{false};
   };
 
   std::vector<DataChunk> chunks_;
@@ -89,6 +90,7 @@ class ChunkVectorSource final : public PipelineSource {
   size_t idx_{0};
   size_t row_in_chunk_{0};
   size_t parallel_worker_count_{1};
+  std::atomic<size_t> finished_workers_{0};
   std::vector<WorkerCursor> worker_cursors_;
   std::string label_;
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard_;
@@ -125,10 +127,13 @@ class RowVectorSource final : public PipelineSource {
   struct alignas(64) WorkerCursor {
     size_t next_row{0};
     size_t end_row{0};
+    bool finished{false};
   };
 
   std::vector<Row> rows_;
   size_t idx_{0};
+  size_t parallel_worker_count_{1};
+  std::atomic<size_t> finished_workers_{0};
   std::vector<WorkerCursor> worker_cursors_;
   std::string label_;
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard_;
@@ -189,11 +194,22 @@ class ParallelTableScanSource final : public PipelineSource {
   void SetRowFilter(std::vector<Expression> conjuncts,
                     relational_detail::CompiledScanFilter filter,
                     relational_detail::WorkerScanFilterPrograms programs);
+  void ClearRowFilter() noexcept;
   [[nodiscard]] bool HasRowFilter() const noexcept {
     return row_filter_ != nullptr;
   }
+  [[nodiscard]] const std::vector<Expression>& RowFilterConjuncts()
+      const noexcept {
+    return row_filter_conjuncts_;
+  }
   [[nodiscard]] bool ExplainAsParallel() const noexcept {
     return explain_as_parallel_;
+  }
+  void SetCapturePositions(bool capture) noexcept {
+    capture_positions_ = capture;
+  }
+  [[nodiscard]] bool CapturePositions() const noexcept {
+    return capture_positions_;
   }
 
  private:
@@ -205,6 +221,13 @@ class ParallelTableScanSource final : public PipelineSource {
   };
   struct alignas(64) WorkerState {
     size_t next_morsel{0};
+    size_t lstable_block_idx{0};
+    size_t lstable_block_next{0};
+    size_t lstable_block_end{0};
+    uint32_t lstable_row_cursor{0};
+    bool has_lstable_block{false};
+    bool lstable_started{false};
+    bool lstable_mvcc_fallback{false};
     std::optional<Iterator> iter;
     TypedCellBatch typed_batch;
     DataChunk typed_chunk;
@@ -228,6 +251,26 @@ class ParallelTableScanSource final : public PipelineSource {
   [[nodiscard]] bool RejectedByIntegerMembership(
       const Transaction& txn) const noexcept;
   [[nodiscard]] Status PrepareMorsels(PipelineContext* ctx);
+  void PrepareLSTableStore(Transaction& txn);
+  [[nodiscard]] bool CanUseLSTableFastPath(
+      const Transaction& txn) const noexcept;
+  [[nodiscard]] Status FilterChunkRows(const DataChunk& chunk,
+                                       WorkerState* w) const;
+  [[nodiscard]] Status AppendLSTableBlockSlice(const LSTablePageBlock& block,
+                                               uint32_t r0, size_t take,
+                                               DataChunk* dst) const;
+  [[nodiscard]] Status AppendLSTableBlockGather(
+      const LSTablePageBlock& block, uint32_t r0,
+      const std::vector<uint32_t>& rel_sel, DataChunk* dst) const;
+  [[nodiscard]] bool TryFilterLSTableBlockSimple(
+      const LSTablePageBlock& block, uint32_t r0, size_t take,
+      std::vector<uint32_t>* out_sel) const;
+  [[nodiscard]] std::optional<size_t> NextLSTableBlockForWorker(
+      WorkerState* w, size_t total_blocks) const noexcept;
+  [[nodiscard]] StatusOr<bool> NextBatchLSTableFast(PipelineContext* ctx,
+                                                    size_t worker_id,
+                                                    DataChunk* out,
+                                                    size_t max_rows);
   [[nodiscard]] StatusOr<bool> NextBatchWorker(PipelineContext* ctx,
                                                size_t worker_id, DataChunk* out,
                                                size_t max_rows);
@@ -238,9 +281,11 @@ class ParallelTableScanSource final : public PipelineSource {
   Schema output_schema_;
   std::optional<std::vector<slot_t>> projection_;
   std::vector<IntegerPeekCompare> peek_compares_;
+  size_t base_peek_compare_count_{0};
   size_t pages_per_morsel_{8};
   bool explain_as_parallel_{true};
   bool typed_decode_ok_{false};
+  bool capture_positions_{true};
   std::optional<uint64_t> estimated_rows_;
   std::string label_;
 
@@ -261,6 +306,10 @@ class ParallelTableScanSource final : public PipelineSource {
   bool morsels_built_{false};
   bool rejected_by_membership_{false};
   bool use_full_scan_tlcs_{false};
+  bool lstable_fast_path_{false};
+  std::atomic<size_t> next_lstable_block_{0};
+  uint64_t lstable_fast_generation_{0};
+  page_id_t lstable_fast_first_pid_{0};
   bool opened_{false};
   size_t active_workers_{1};
   std::vector<WorkerState> workers_;
@@ -348,6 +397,7 @@ class FilterOp final : public PipelineOperator {
   struct SharedCompiledFilter {
     bool always_true{false};
     bool always_false{false};
+    size_t conjunct_count{0};
     std::optional<BytecodeProgram> bytecode;
     std::vector<uint16_t> referenced_cols;
   };

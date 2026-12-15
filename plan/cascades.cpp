@@ -1860,6 +1860,8 @@ std::string LogicalOperatorName(LogicalOperator op) {
       return "sample";
     case LogicalOperator::kRelational:
       return "relational";
+    case LogicalOperator::kDerivedPlan:
+      return "derived_plan";
   }
   // An unrecognised enum value must still get a distinct fingerprint:
   // collapsing every bad value to "unknown" would put semantically different
@@ -1934,6 +1936,17 @@ std::string LogicalExpression::Fingerprint() const {
     out << "#relational:";
     if (relational_statement) {
       const std::string fp = relational_statement->Fingerprint();
+      out << fp.size() << ':' << fp;
+    } else {
+      out << "<null>";
+    }
+  }
+  if (operation == LogicalOperator::kDerivedPlan) {
+    out << "#derived:" << table << ':';
+    if (derived_plan) {
+      std::ostringstream dump;
+      derived_plan->Dump(dump, 0);
+      const std::string fp = dump.str();
       out << fp.size() << ':' << fp;
     } else {
       out << "<null>";
@@ -2557,6 +2570,11 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group,
       expression.grouping_sets.empty() && !expression.partition_by.empty()) {
     expression.grouping_sets = std::move(expression.partition_by);
   }
+  const auto has_exact_mask = [](const Group& g) {
+    return g.relation_mask != 0 &&
+           static_cast<size_t>(std::popcount(g.relation_mask)) ==
+               g.relations.size();
+  };
   const auto has_valid_group = [&](GroupId id) { return id < groups_.size(); };
   switch (expression.operation) {
     case LogicalOperator::kScan: {
@@ -2578,6 +2596,7 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group,
     case LogicalOperator::kValues:
     case LogicalOperator::kDummyScan:
     case LogicalOperator::kRelational:
+    case LogicalOperator::kDerivedPlan:
       break;
     case LogicalOperator::kJoin:
     case LogicalOperator::kOuterJoin:
@@ -2605,15 +2624,8 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group,
       }
       const Group& left = groups_[expression.children[0]];
       const Group& right = groups_[expression.children[1]];
-      const bool exact_masks =
-          left.relation_mask != 0 && right.relation_mask != 0 &&
-          target.relation_mask != 0 &&
-          static_cast<size_t>(std::popcount(left.relation_mask)) ==
-              left.relations.size() &&
-          static_cast<size_t>(std::popcount(right.relation_mask)) ==
-              right.relations.size() &&
-          static_cast<size_t>(std::popcount(target.relation_mask)) ==
-              target.relations.size();
+      const bool exact_masks = has_exact_mask(left) && has_exact_mask(right) &&
+                               has_exact_mask(target);
       if (exact_masks) {
         if ((left.relation_mask & right.relation_mask) != 0 ||
             (left.relation_mask | right.relation_mask) !=
@@ -2654,15 +2666,8 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group,
       }
       const Group& left = groups_[expression.children[0]];
       const Group& right = groups_[expression.children[1]];
-      const bool exact_masks =
-          left.relation_mask != 0 && right.relation_mask != 0 &&
-          target.relation_mask != 0 &&
-          static_cast<size_t>(std::popcount(left.relation_mask)) ==
-              left.relations.size() &&
-          static_cast<size_t>(std::popcount(right.relation_mask)) ==
-              right.relations.size() &&
-          static_cast<size_t>(std::popcount(target.relation_mask)) ==
-              target.relations.size();
+      const bool exact_masks = has_exact_mask(left) && has_exact_mask(right) &&
+                               has_exact_mask(target);
       bool mismatch = false;
       if (exact_masks) {
         mismatch =
@@ -2695,15 +2700,8 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group,
       }
       const Group& left = groups_[expression.children[0]];
       const Group& right = groups_[expression.children[1]];
-      const bool exact_masks =
-          left.relation_mask != 0 && right.relation_mask != 0 &&
-          target.relation_mask != 0 &&
-          static_cast<size_t>(std::popcount(left.relation_mask)) ==
-              left.relations.size() &&
-          static_cast<size_t>(std::popcount(right.relation_mask)) ==
-              right.relations.size() &&
-          static_cast<size_t>(std::popcount(target.relation_mask)) ==
-              target.relations.size();
+      const bool exact_masks = has_exact_mask(left) && has_exact_mask(right) &&
+                               has_exact_mask(target);
       const bool equivalent =
           exact_masks ? (left.relation_mask == target.relation_mask ||
                          (left.relation_mask | right.relation_mask) ==
@@ -2733,17 +2731,12 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group,
                              "set operation child group out of range");
         }
       }
-      bool exact_masks =
-          target.relation_mask != 0 &&
-          static_cast<size_t>(std::popcount(target.relation_mask)) ==
-              target.relations.size();
+      bool exact_masks = has_exact_mask(target);
       uint64_t combined_mask = 0;
       if (exact_masks) {
         for (const GroupId child : expression.children) {
           const Group& child_group = groups_[child];
-          if (child_group.relation_mask == 0 ||
-              static_cast<size_t>(std::popcount(child_group.relation_mask)) !=
-                  child_group.relations.size()) {
+          if (!has_exact_mask(child_group)) {
             exact_masks = false;
             break;
           }
@@ -2795,11 +2788,7 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group,
       const Group& child_group = groups_[expression.children[0]];
       const auto& child_rels = child_group.relations;
       const bool exact_masks =
-          child_group.relation_mask != 0 && target.relation_mask != 0 &&
-          static_cast<size_t>(std::popcount(child_group.relation_mask)) ==
-              child_rels.size() &&
-          static_cast<size_t>(std::popcount(target.relation_mask)) ==
-              target.relations.size();
+          has_exact_mask(child_group) && has_exact_mask(target);
       const bool same_relation_set =
           exact_masks
               ? (child_group.relation_mask == target.relation_mask)
@@ -3741,23 +3730,9 @@ Expression SubstituteUnmatchedGroupAggregates(  // NOLINT(misc-no-recursion)
       const Value& rv = bin.Right()->AsConstantValue().GetValue();
       if (!lv.IsNull() && !rv.IsNull() && lv.type == ValueType::kInt64 &&
           rv.type == ValueType::kInt64) {
-        const int64_t l = lv.value.int_value;
-        const int64_t r = rv.value.int_value;
-        switch (bin.Op()) {
-          case BinaryOperation::kEquals:
-            return ConstantValueExp(Value(l == r));
-          case BinaryOperation::kNotEquals:
-            return ConstantValueExp(Value(l != r));
-          case BinaryOperation::kLessThan:
-            return ConstantValueExp(Value(l < r));
-          case BinaryOperation::kLessThanEquals:
-            return ConstantValueExp(Value(l <= r));
-          case BinaryOperation::kGreaterThan:
-            return ConstantValueExp(Value(l > r));
-          case BinaryOperation::kGreaterThanEquals:
-            return ConstantValueExp(Value(l >= r));
-          default:
-            break;
+        const StatusOr<Value> eval = TryEvaluateBinary(bin.Op(), lv, rv);
+        if (eval.HasValue()) {
+          return ConstantValueExp(eval.Value());
         }
       }
     }
@@ -3954,6 +3929,137 @@ bool SafePlannerExpression(const Memo& memo, const Expression& expression) {
 
 }  // namespace rule_detail
 
+namespace {
+bool EmitWindowPrefixPlan(Memo& memo, GroupId group, GroupId window_group_id,
+                          const LogicalExpression& window,
+                          const LogicalExpression& limit_expr,
+                          const std::vector<std::string>& limited_rels,
+                          LogicalExpression limited_expr,
+                          GroupId extra_forbidden_group,
+                          const std::string& signature) {
+  const GroupId limited =
+      memo.EnsureDerivedGroup(limited_rels, "window-prefix-limit:" + signature);
+  if (limited == group || limited == extra_forbidden_group ||
+      limited == window_group_id) {
+    return false;
+  }
+  memo.AddExpression(limited, std::move(limited_expr));
+  const GroupId windowed = memo.EnsureDerivedGroup(
+      limited_rels, "window-prefix-window:" + signature);
+  if (windowed == group || windowed == window_group_id ||
+      windowed == extra_forbidden_group || windowed == limited) {
+    return false;
+  }
+  memo.AddExpression(windowed,
+                     LogicalExpression{.operation = LogicalOperator::kWindow,
+                                       .children = {limited},
+                                       .target_list = window.target_list,
+                                       .output_schema = window.output_schema,
+                                       .partition_by = window.partition_by});
+  memo.AddExpression(
+      group, LogicalExpression{.operation = LogicalOperator::kLimit,
+                               .children = {windowed},
+                               .limit_count = limit_expr.limit_count,
+                               .limit_offset = limit_expr.limit_offset});
+  return true;
+}
+
+void RunSemiJoinLeftRotate(const Bindings& bindings, Memo& memo, GroupId group,
+                           const LogicalExpression& expression,
+                           LogicalOperator outer_op, const char* inner_binding,
+                           const std::string& tag_prefix,
+                           bool check_semi_pred_safe) {
+  if (expression.operation != outer_op || expression.children.size() != 2) {
+    return;
+  }
+  const GroupId inner_semi_id = bindings.at(inner_binding);
+  const GroupId t_id = bindings.at("t");
+  for (const LogicalExpression& semi_expr :
+       memo.Get(inner_semi_id).expressions) {
+    if (semi_expr.operation != LogicalOperator::kSemiJoin ||
+        semi_expr.children.size() != 2 ||
+        (check_semi_pred_safe && semi_expr.predicate && *semi_expr.predicate &&
+         !SafeToReduceEvaluationCount(*semi_expr.predicate))) {
+      continue;
+    }
+    const GroupId r_id = semi_expr.children[0];
+    const GroupId s_id = semi_expr.children[1];
+    const auto& r_rels = memo.Get(r_id).relations;
+    const auto& t_rels = memo.Get(t_id).relations;
+    if (expression.predicate && *expression.predicate) {
+      bool touches_only_rt = true;
+      for (const auto& col : (*expression.predicate)->TouchedColumns()) {
+        if (std::ranges::find(r_rels, col.schema) == r_rels.end() &&
+            std::ranges::find(t_rels, col.schema) == t_rels.end()) {
+          touches_only_rt = false;
+          break;
+        }
+      }
+      if (!touches_only_rt) {
+        continue;
+      }
+    }
+    const GroupId rt_group = memo.EnsureDerivedGroup(
+        UnionRelations(r_rels, t_rels), tag_prefix + GroupIdsTag({r_id, t_id}) +
+                                            PredicateTag(expression.predicate));
+    if (rt_group == group || rt_group == r_id || rt_group == t_id) {
+      continue;
+    }
+    rule_detail::InheritBranchLocal(memo, rt_group, group);
+    memo.AddExpression(rt_group,
+                       LogicalExpression{.operation = outer_op,
+                                         .children = {r_id, t_id},
+                                         .predicate = expression.predicate});
+    memo.AddExpression(
+        group, LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                                 .children = {rt_group, s_id},
+                                 .predicate = semi_expr.predicate,
+                                 .target_list = expression.target_list,
+                                 .output_schema = expression.output_schema});
+  }
+}
+
+void AppendOrderTermsSignature(
+    const std::vector<NamedExpression>& targets,
+    const std::vector<bool>& ascending,
+    const std::vector<std::optional<bool>>& nulls_first, std::string* out) {
+  for (size_t j = 0; j < targets.size(); ++j) {
+    const std::string text = targets[j].expression->ToString();
+    AppendInteger(*out, text.size());
+    out->push_back(':');
+    out->append(text);
+    out->push_back(ascending[j] ? '+' : '-');
+    const std::optional<bool> nf =
+        j < nulls_first.size() ? nulls_first[j] : std::nullopt;
+    out->push_back(nf ? (*nf ? '1' : '0') : '?');
+  }
+}
+
+void AddJoinAssociativity(const Bindings& bindings, Memo& memo, GroupId group,
+                          const LogicalExpression& expression,
+                          const char* left_a, const char* right_a,
+                          const char* outer_b, bool left_outer) {
+  if (memo.JoinEnumerationClaimed(group) ||
+      !HasCanonicalStoredJoinPredicate(memo, expression.children[0],
+                                       expression.children[1], expression)) {
+    return;
+  }
+  const Group& a = memo.Get(bindings.at(left_a));
+  const Group& b = memo.Get(bindings.at(right_a));
+  if (!memo.JoinGraphDisconnected()) {
+    const uint64_t inner_mask = a.relation_mask | b.relation_mask;
+    if (inner_mask != 0 && !memo.InducedSubgraphConnected(inner_mask)) {
+      return;
+    }
+  }
+  const GroupId inner =
+      memo.EnsureGroup(UnionRelations(a.relations, b.relations));
+  const GroupId ob = bindings.at(outer_b);
+  memo.AddExpression(
+      group, left_outer ? memo.NewJoin(ob, inner) : memo.NewJoin(inner, ob));
+}
+}  // namespace
+
 const RuleSet& RuleSet::Default() {
   static const RuleSet rules = [] {
     using namespace dsl;
@@ -3998,23 +4104,8 @@ const RuleSet& RuleSet::Default() {
             Any("right")),
         [](const Bindings& bindings, Memo& memo, GroupId group,
            const LogicalExpression& expression) {
-          if (memo.JoinEnumerationClaimed(group) ||
-              !HasCanonicalStoredJoinPredicate(memo, expression.children[0],
-                                               expression.children[1],
-                                               expression)) {
-            return;
-          }
-          const Group& lr = memo.Get(bindings.at("lr"));
-          const Group& right = memo.Get(bindings.at("right"));
-          if (!memo.JoinGraphDisconnected()) {
-            const uint64_t inner_mask = lr.relation_mask | right.relation_mask;
-            if (inner_mask != 0 && !memo.InducedSubgraphConnected(inner_mask)) {
-              return;
-            }
-          }
-          const GroupId inner =
-              memo.EnsureGroup(UnionRelations(lr.relations, right.relations));
-          memo.AddExpression(group, memo.NewJoin(bindings.at("ll"), inner));
+          AddJoinAssociativity(bindings, memo, group, expression, "lr", "right",
+                               "ll", /*left_outer=*/true);
         },
         LogicalOperator::kJoin));
     // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
@@ -4025,23 +4116,8 @@ const RuleSet& RuleSet::Default() {
                                       {Any("rl"), Any("rr")}, "right")),
         [](const Bindings& bindings, Memo& memo, GroupId group,
            const LogicalExpression& expression) {
-          if (memo.JoinEnumerationClaimed(group) ||
-              !HasCanonicalStoredJoinPredicate(memo, expression.children[0],
-                                               expression.children[1],
-                                               expression)) {
-            return;
-          }
-          const Group& left = memo.Get(bindings.at("left"));
-          const Group& rl = memo.Get(bindings.at("rl"));
-          if (!memo.JoinGraphDisconnected()) {
-            const uint64_t inner_mask = left.relation_mask | rl.relation_mask;
-            if (inner_mask != 0 && !memo.InducedSubgraphConnected(inner_mask)) {
-              return;
-            }
-          }
-          const GroupId inner =
-              memo.EnsureGroup(UnionRelations(left.relations, rl.relations));
-          memo.AddExpression(group, memo.NewJoin(inner, bindings.at("rr")));
+          AddJoinAssociativity(bindings, memo, group, expression, "left", "rl",
+                               "rr", /*left_outer=*/false);
         },
         LogicalOperator::kJoin));
     // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
@@ -4269,47 +4345,15 @@ const RuleSet& RuleSet::Default() {
             if (positional_branches_ready) {
               for (const GroupId child : setop.children) {
                 const auto bo = branch_outputs(memo.Get(child));
-                bool ok = true;
-                auto remap_expr = [&](auto& self,  // NOLINT(misc-no-recursion)
-                                      const Expression& node) -> Expression {
-                  if (!ok || !node) {
-                    return node;
-                  }
-                  if (node->Type() == TypeTag::kColumnValue) {
-                    const ColumnName& col =
-                        node->AsColumnValue().GetColumnName();
-                    std::optional<size_t> pos;
-                    for (size_t i = 0; i < setop_col_names->size(); ++i) {
-                      if (IdentifierEquals((*setop_col_names)[i], col.name)) {
-                        if (pos.has_value()) {
-                          ok = false;  // Ambiguous output name.
-                          return node;
-                        }
-                        pos = i;
-                      }
-                    }
-                    if (!pos.has_value() || !(*bo)[*pos].expression) {
-                      ok = false;
-                      return node;
-                    }
-                    return (*bo)[*pos].expression;
-                  }
-                  std::vector<Expression> kids = ExpressionChildren(node);
-                  if (kids.empty()) {
-                    return node;
-                  }
-                  for (Expression& k : kids) {
-                    k = self(self, k);
-                  }
-                  return WithExpressionChildren(node, std::move(kids));
-                };
-                Expression remapped =
-                    remap_expr(remap_expr, *expression.predicate);
-                if (!ok) {
+                std::optional<Expression> remapped =
+                    rule_detail::RemapUnionExprToBranch(
+                        *expression.predicate, *setop_col_names, *bo,
+                        /*require_safe_eval=*/false);
+                if (!remapped) {
                   pushable = false;
                   break;
                 }
-                branch_predicates.push_back(std::move(remapped));
+                branch_predicates.push_back(std::move(*remapped));
               }
             } else {
               // Fallback for multi-relation branches sharing relation sets
@@ -4437,61 +4481,8 @@ const RuleSet& RuleSet::Default() {
                 setop.children.empty()) {
               continue;
             }
-            const auto& schemas = memo.GetTableSchemas();
-            const auto branch_cols = [&](const Group& branch)
-                -> std::optional<std::vector<NamedExpression>> {
-              for (const auto& bexpr : branch.expressions) {
-                if (!bexpr.target_list.empty()) {
-                  return bexpr.target_list;
-                }
-                if (bexpr.output_schema.ColumnCount() > 0) {
-                  std::vector<NamedExpression> cols;
-                  cols.reserve(bexpr.output_schema.ColumnCount());
-                  for (size_t i = 0; i < bexpr.output_schema.ColumnCount();
-                       ++i) {
-                    const ColumnName cn =
-                        bexpr.output_schema.GetColumn(i).Name();
-                    cols.emplace_back(cn.name, ColumnValueExp(cn));
-                  }
-                  return cols;
-                }
-              }
-              if (branch.relations.size() == 1) {
-                const auto found = schemas.find(branch.relations.front());
-                if (found != schemas.end()) {
-                  std::vector<NamedExpression> cols;
-                  cols.reserve(found->second.ColumnCount());
-                  for (size_t i = 0; i < found->second.ColumnCount(); ++i) {
-                    ColumnName cn = found->second.GetColumn(i).Name();
-                    if (cn.schema.empty()) {
-                      cn.schema = branch.relations.front();
-                    }
-                    cols.emplace_back(cn.name, ColumnValueExp(cn));
-                  }
-                  return cols;
-                }
-              }
-              return std::nullopt;
-            };
-            std::optional<std::vector<std::string>> out_names;
-            if (setop.output_schema.ColumnCount() > 0) {
-              out_names.emplace();
-              for (size_t i = 0; i < setop.output_schema.ColumnCount(); ++i) {
-                out_names->push_back(
-                    setop.output_schema.GetColumn(i).Name().name);
-              }
-            } else if (!setop.target_list.empty()) {
-              out_names.emplace();
-              for (const auto& t : setop.target_list) {
-                out_names->push_back(t.name);
-              }
-            } else if (const auto b0 =
-                           branch_cols(memo.Get(setop.children[0]))) {
-              out_names.emplace();
-              for (const auto& t : *b0) {
-                out_names->push_back(t.name);
-              }
-            }
+            const std::optional<std::vector<std::string>> out_names =
+                rule_detail::UnionOutputColumnNames(memo, setop);
 
             std::vector<GroupId> projected_children;
             projected_children.reserve(setop.children.size());
@@ -4500,53 +4491,24 @@ const RuleSet& RuleSet::Default() {
               std::vector<NamedExpression> child_targets =
                   expression.target_list;
               if (out_names.has_value()) {
-                const auto bo = branch_cols(memo.Get(child));
+                const auto bo =
+                    rule_detail::BranchOutputColumns(memo, memo.Get(child));
                 if (!bo.has_value() || bo->size() != out_names->size()) {
                   cycle = true;
                   break;
                 }
-                bool ok = true;
-                auto remap = [&](auto& self,  // NOLINT(misc-no-recursion)
-                                 const Expression& node) -> Expression {
-                  if (!ok || !node) {
-                    return node;
-                  }
-                  if (node->Type() == TypeTag::kColumnValue) {
-                    const ColumnName& col =
-                        node->AsColumnValue().GetColumnName();
-                    std::optional<size_t> pos;
-                    for (size_t i = 0; i < out_names->size(); ++i) {
-                      if (IdentifierEquals((*out_names)[i], col.name)) {
-                        if (pos.has_value()) {
-                          ok = false;
-                          return node;
-                        }
-                        pos = i;
-                      }
-                    }
-                    if (!pos.has_value() || !(*bo)[*pos].expression) {
-                      ok = false;
-                      return node;
-                    }
-                    return (*bo)[*pos].expression;
-                  }
-                  std::vector<Expression> kids = ExpressionChildren(node);
-                  if (kids.empty()) {
-                    return node;
-                  }
-                  for (Expression& k : kids) {
-                    k = self(self, k);
-                  }
-                  return WithExpressionChildren(node, std::move(kids));
-                };
                 for (NamedExpression& target : child_targets) {
-                  target.expression = remap(remap, target.expression);
-                  if (!ok) {
+                  std::optional<Expression> remapped =
+                      rule_detail::RemapUnionExprToBranch(
+                          target.expression, *out_names, *bo,
+                          /*require_safe_eval=*/false);
+                  if (!remapped) {
+                    cycle = true;
                     break;
                   }
+                  target.expression = std::move(*remapped);
                 }
-                if (!ok) {
-                  cycle = true;
+                if (cycle) {
                   break;
                 }
               }
@@ -5118,54 +5080,8 @@ const RuleSet& RuleSet::Default() {
             if (pushed.empty()) {
               continue;
             }
-            const GroupId filtered = memo.EnsureDerivedGroup(
-                memo.Get(input).relations,
-                "sel-below-agg:" + GroupIdsTag({input}) +
-                    CombineConjuncts(pushed)->ToString());
-            if (filtered == group || filtered == input) {
-              continue;
-            }
-            InheritBranchLocal(memo, filtered, group);
-            memo.AddExpression(
-                filtered,
-                LogicalExpression{.operation = LogicalOperator::kSelection,
-                                  .children = {input},
-                                  .predicate = CombineConjuncts(pushed)});
-            if (residual.empty()) {
-              memo.AddExpression(
-                  group, LogicalExpression{
-                             .operation = LogicalOperator::kAggregation,
-                             .children = {filtered},
-                             .predicate = aggregation.predicate,
-                             .target_list = aggregation.target_list,
-                             .output_schema = aggregation.output_schema,
-                             .partition_by = aggregation.partition_by,
-                             .grouping_sets = aggregation.grouping_sets});
-              continue;
-            }
-            const GroupId new_agg = memo.EnsureDerivedGroup(
-                memo.Get(group).relations,
-                "agg-after-sel-push:" + GroupIdsTag({filtered}) +
-                    TargetListFingerprint(aggregation.target_list) + "#" +
-                    CombineConjuncts(residual)->ToString());
-            if (new_agg == group || new_agg == filtered) {
-              continue;
-            }
-            InheritBranchLocal(memo, new_agg, group);
-            memo.AddExpression(
-                new_agg,
-                LogicalExpression{.operation = LogicalOperator::kAggregation,
-                                  .children = {filtered},
-                                  .predicate = aggregation.predicate,
-                                  .target_list = aggregation.target_list,
-                                  .output_schema = aggregation.output_schema,
-                                  .partition_by = aggregation.partition_by,
-                                  .grouping_sets = aggregation.grouping_sets});
-            memo.AddExpression(
-                group,
-                LogicalExpression{.operation = LogicalOperator::kSelection,
-                                  .children = {new_agg},
-                                  .predicate = CombineConjuncts(residual)});
+            rule_detail::EmitSelectionPushThroughAggregation(
+                memo, group, aggregation, pushed, residual);
           }
         },
         LogicalOperator::kSelection));
@@ -5318,40 +5234,7 @@ const RuleSet& RuleSet::Default() {
             return;
           }
           const GroupId input = bindings.at("input");
-          const Group& input_group = memo.Get(input);
-          // The copied alternatives implement against this group's filter
-          // (implementation_rules reads memo.Get(group).filter), so a scan
-          // filter that lived only on the input group must move with them —
-          // the same contract push_selection_into_scan and
-          // pk_unique_distinct_elimination follow. A non-null filter implies
-          // a single-relation input, and this unary Selection preserves the
-          // relation set, so the destination is single-relation as well.
-          bool filter_merged = !input_group.filter;
-          if (input != group && input_group.filter &&
-              memo.Get(group).relations.size() == 1) {
-            // The predicate may be branch-local (a set-op branch / OR arm).
-            // Mark the destination before moving it, otherwise a later rule
-            // would treat this group's filter as global and merge it into a
-            // scan shared with the other branches.
-            InheritBranchLocal(memo, group, input);
-            filter_merged = memo.MergeScanFilter(group, input_group.filter);
-          }
-          for (const LogicalExpression& child : input_group.expressions) {
-            if (child.operation == LogicalOperator::kScan && !filter_merged) {
-              continue;
-            }
-            bool refs_group = false;
-            for (GroupId c : child.children) {
-              if (c == group) {
-                refs_group = true;
-                break;
-              }
-            }
-            if (refs_group) {
-              continue;
-            }
-            memo.AddExpression(group, child);
-          }
+          rule_detail::CopyChildGroupAlternatives(memo, group, input);
         },
         LogicalOperator::kSelection));
     // INTERSECT with an empty branch is empty regardless of the other
@@ -5453,86 +5336,38 @@ const RuleSet& RuleSet::Default() {
           if (expression.children.size() < 2) {
             return;
           }
+          const bool is_union_op =
+              expression.operation == LogicalOperator::kUnionAll ||
+              expression.operation == LogicalOperator::kUnion;
+          const bool is_except_op =
+              expression.operation == LogicalOperator::kExcept ||
+              expression.operation == LogicalOperator::kExceptAll;
+          if (!is_union_op && !is_except_op) {
+            return;
+          }
           const bool has_empty =
               std::ranges::any_of(expression.children, is_empty);
           if (!has_empty) {
             return;
           }
 
-          if (expression.operation == LogicalOperator::kUnionAll) {
-            std::vector<GroupId> survivors;
-            survivors.reserve(expression.children.size());
-            for (GroupId child : expression.children) {
-              if (!is_empty(child)) {
-                survivors.push_back(child);
-              }
-            }
-            if (survivors.empty()) {
-              // Every branch is empty: the union itself is empty (this is
-              // how an all-empty GROUPING SETS / multi-branch plan folds).
-              const GroupId base = memo.EnsureGroup(memo.Get(group).relations);
-              if (base != group) {
-                memo.AddExpression(
-                    group,
-                    LogicalExpression{.operation = LogicalOperator::kEmpty,
-                                      .children = {base}});
-              }
+          if (is_except_op) {
+            if (!is_empty(expression.children.back()) ||
+                memo.Get(expression.children.front()).relations !=
+                    memo.Get(group).relations) {
               return;
             }
-            std::vector<std::string> survivor_relations;
-            for (GroupId child : survivors) {
-              survivor_relations =
-                  UnionRelations(survivor_relations, memo.Get(child).relations);
-            }
-            if (survivor_relations != memo.Get(group).relations) {
-              return;
-            }
-            if (survivors.size() == 1) {
-              copy_child(survivors.front());
-            } else if (survivors.size() >= 2) {
+            if (expression.operation == LogicalOperator::kExceptAll) {
+              copy_child(expression.children.front());
+            } else {
               memo.AddExpression(
                   group,
-                  LogicalExpression{.operation = LogicalOperator::kUnionAll,
-                                    .children = std::move(survivors)});
+                  LogicalExpression{.operation = LogicalOperator::kDistinct,
+                                    .children = {expression.children.front()}});
             }
             return;
           }
 
-          if (expression.operation != LogicalOperator::kUnion &&
-              expression.operation != LogicalOperator::kExceptAll &&
-              expression.operation != LogicalOperator::kExcept) {
-            return;
-          }
-
-          if (expression.operation == LogicalOperator::kExceptAll) {
-            if (!is_empty(expression.children.back())) {
-              return;
-            }
-            if (memo.Get(expression.children.front()).relations !=
-                memo.Get(group).relations) {
-              return;
-            }
-            copy_child(expression.children.front());
-            return;
-          }
-
-          if (expression.operation == LogicalOperator::kExcept) {
-            if (!is_empty(expression.children.back())) {
-              return;
-            }
-            if (memo.Get(expression.children.front()).relations !=
-                memo.Get(group).relations) {
-              return;
-            }
-            memo.AddExpression(
-                group,
-                LogicalExpression{.operation = LogicalOperator::kDistinct,
-                                  .children = {expression.children.front()}});
-            return;
-          }
-
-          // UNION DISTINCT: an empty branch can be removed, but the result
-          // still needs duplicate elimination.
           std::vector<GroupId> survivors;
           survivors.reserve(expression.children.size());
           for (GroupId child : expression.children) {
@@ -5541,7 +5376,6 @@ const RuleSet& RuleSet::Default() {
             }
           }
           if (survivors.empty()) {
-            // Distinct union of empty branches is empty.
             const GroupId base = memo.EnsureGroup(memo.Get(group).relations);
             if (base != group) {
               memo.AddExpression(
@@ -5556,6 +5390,17 @@ const RuleSet& RuleSet::Default() {
                 UnionRelations(survivor_relations, memo.Get(child).relations);
           }
           if (survivor_relations != memo.Get(group).relations) {
+            return;
+          }
+          if (expression.operation == LogicalOperator::kUnionAll) {
+            if (survivors.size() == 1) {
+              copy_child(survivors.front());
+            } else if (survivors.size() >= 2) {
+              memo.AddExpression(
+                  group,
+                  LogicalExpression{.operation = LogicalOperator::kUnionAll,
+                                    .children = std::move(survivors)});
+            }
             return;
           }
           if (survivors.size() == 1) {
@@ -6168,42 +6013,14 @@ const RuleSet& RuleSet::Default() {
             // Check overflow before creating a derived group: otherwise a
             // rejected conversion leaves an empty group keyed by this limit
             // signature in the memo on every attempt.
-            const GroupId limited =
-                memo.EnsureDerivedGroup(memo.Get(input_id).relations,
-                                        "window-prefix-limit:" + signature);
-            if (limited == group || limited == input_id) {
-              continue;
-            }
-            memo.AddExpression(
-                limited, LogicalExpression{.operation = LogicalOperator::kLimit,
-                                           .children = {input_id},
-                                           .limit_count = prefix_rows,
-                                           .limit_offset = 0});
-            const GroupId windowed =
-                memo.EnsureDerivedGroup(memo.Get(input_id).relations,
-                                        "window-prefix-window:" + signature);
-            // The new window must not fold back into the source window group
-            // nor into the prefix/limit group it is built on: a chained rule
-            // may already have claimed this signature. Otherwise a Window
-            // alternative gets added to the original group ("one group, one
-            // meaning") and the search can diverge.
-            if (windowed == group || windowed == window_group_id ||
-                windowed == input_id || windowed == limited) {
-              continue;
-            }
-            memo.AddExpression(
-                windowed,
-                LogicalExpression{.operation = LogicalOperator::kWindow,
-                                  .children = {limited},
-                                  .target_list = window.target_list,
-                                  .output_schema = window.output_schema,
-                                  .partition_by = window.partition_by});
-            memo.AddExpression(
-                group,
+            EmitWindowPrefixPlan(
+                memo, group, window_group_id, window, expression,
+                memo.Get(input_id).relations,
                 LogicalExpression{.operation = LogicalOperator::kLimit,
-                                  .children = {windowed},
-                                  .limit_count = expression.limit_count,
-                                  .limit_offset = expression.limit_offset});
+                                  .children = {input_id},
+                                  .limit_count = prefix_rows,
+                                  .limit_offset = 0},
+                input_id, signature);
           }
         },
         LogicalOperator::kLimit));
@@ -6289,45 +6106,19 @@ const RuleSet& RuleSet::Default() {
             }
             // Refuse overflow before creating a derived group so a failed
             // conversion does not leave an empty group behind.
-            const GroupId limited =
-                memo.EnsureDerivedGroup(memo.Get(window_group_id).relations,
-                                        "window-prefix-limit:" + signature);
-            if (limited == group || limited == window_group_id ||
-                limited == sort_group_id) {
-              continue;
-            }
-            memo.AddExpression(
-                limited, LogicalExpression{
-                             .operation = LogicalOperator::kTopN,
-                             .children = sort_node->children,
-                             .target_list = sort_node->target_list,
-                             .sort_ascending = sort_node->sort_ascending,
-                             .sort_nulls_first = sort_node->sort_nulls_first,
-                             .limit_count = prefix_rows,
-                             .limit_offset = 0,
-                             .with_ties = false});
-            const GroupId windowed =
-                memo.EnsureDerivedGroup(memo.Get(window_group_id).relations,
-                                        "window-prefix-window:" + signature);
-            // Same collision guard as the unordered rule: the rewritten
-            // window must stay distinct from every group it derives from.
-            if (windowed == group || windowed == window_group_id ||
-                windowed == sort_group_id || windowed == limited) {
-              continue;
-            }
-            memo.AddExpression(
-                windowed,
-                LogicalExpression{.operation = LogicalOperator::kWindow,
-                                  .children = {limited},
-                                  .target_list = window.target_list,
-                                  .output_schema = window.output_schema,
-                                  .partition_by = window.partition_by});
-            memo.AddExpression(
-                group,
-                LogicalExpression{.operation = LogicalOperator::kLimit,
-                                  .children = {windowed},
-                                  .limit_count = expression.limit_count,
-                                  .limit_offset = expression.limit_offset});
+            EmitWindowPrefixPlan(
+                memo, group, window_group_id, window, expression,
+                memo.Get(window_group_id).relations,
+                LogicalExpression{
+                    .operation = LogicalOperator::kTopN,
+                    .children = sort_node->children,
+                    .target_list = sort_node->target_list,
+                    .sort_ascending = sort_node->sort_ascending,
+                    .sort_nulls_first = sort_node->sort_nulls_first,
+                    .limit_count = prefix_rows,
+                    .limit_offset = 0,
+                    .with_ties = false},
+                sort_group_id, signature);
           }
         },
         LogicalOperator::kLimit));
@@ -6975,63 +6766,11 @@ const RuleSet& RuleSet::Default() {
             const std::unordered_set<std::string> right_rels(
                 right_rels_vec.begin(), right_rels_vec.end());
 
-            size_t null_checks = 0;
-            bool convertible = true;
             std::vector<Expression> left_residuals;
-            for (const Expression& conjunct : SplitConjuncts(sel_predicate)) {
-              if (!conjunct) {
-                convertible = false;
-                break;
-              }
-              if (conjunct->Type() == TypeTag::kUnaryExp &&
-                  conjunct->AsUnaryExpression().Op() ==
-                      UnaryOperation::kIsNull) {
-                const Expression& child = conjunct->AsUnaryExpression().Child();
-                if (child && child->Type() == TypeTag::kColumnValue) {
-                  const ColumnName& col =
-                      child->AsColumnValue().GetColumnName();
-                  if (!col.schema.empty() && right_rels.contains(col.schema)) {
-                    const auto& right_group = memo.Get(right_id);
-                    const bool not_null_in_match =
-                        right_group.logical_properties.IsNotNull(
-                            col.ToString()) ||
-                        (right_group.relations.size() == 1 &&
-                         ColumnIsDeclaredNonNull(memo, col.schema, col)) ||
-                        (join_expr.predicate && *join_expr.predicate &&
-                         ExpressionRejectsNullsWhere(
-                             *join_expr.predicate,
-                             [&](const ColumnName& c) {
-                               return c.schema == col.schema &&
-                                      c.name == col.name;
-                             },
-                             /*bare_column_rejects_null=*/false));
-                    if (not_null_in_match) {
-                      ++null_checks;
-                      continue;
-                    }
-                  }
-                }
-              }
-              // Non-null-test conjunct: allowed as a preserved left-side
-              // residual when pure, query/aggregate/window-free, and strictly
-              // referencing left_rels.
-              if (ContainsAggregate(conjunct) ||
-                  TreeContainsWindowCall(conjunct) ||
-                  !SafeToReduceEvaluationCount(conjunct)) {
-                convertible = false;
-                break;
-              }
-              const auto touched = conjunct->TouchedColumns();
-              if (touched.empty() ||
-                  !std::ranges::all_of(touched, [&](const ColumnName& c) {
-                    return !c.schema.empty() && left_rels.contains(c.schema);
-                  })) {
-                convertible = false;
-                break;
-              }
-              left_residuals.push_back(conjunct);
-            }
-            if (!convertible || null_checks == 0) {
+            if (!rule_detail::ClassifyOuterToAntiConjuncts(
+                    memo, sel_predicate, join_expr, right_id, left_rels,
+                    right_rels, /*excluded_residual_rels=*/nullptr,
+                    &left_residuals)) {
               continue;
             }
             const std::vector<NamedExpression>& anti_targets =
@@ -7397,61 +7136,10 @@ const RuleSet& RuleSet::Default() {
         "semi_join_inner_join_reorder", Join(Any("semi_child"), Any("t")),
         [](const Bindings& bindings, Memo& memo, GroupId group,
            const LogicalExpression& expression) {
-          if (expression.operation != LogicalOperator::kJoin ||
-              expression.children.size() != 2) {
-            return;
-          }
-          const GroupId semi_child_id = bindings.at("semi_child");
-          const GroupId t_id = bindings.at("t");
-          const Group& semi_child_group = memo.Get(semi_child_id);
-          for (const LogicalExpression& semi_expr :
-               semi_child_group.expressions) {
-            if (semi_expr.operation != LogicalOperator::kSemiJoin ||
-                semi_expr.children.size() != 2 ||
-                (semi_expr.predicate && *semi_expr.predicate &&
-                 !SafeToReduceEvaluationCount(*semi_expr.predicate))) {
-              continue;
-            }
-            const GroupId r_id = semi_expr.children[0];
-            const GroupId s_id = semi_expr.children[1];
-            const auto& r_rels = memo.Get(r_id).relations;
-            const auto& t_rels = memo.Get(t_id).relations;
-
-            if (expression.predicate && *expression.predicate) {
-              bool touches_only_rt = true;
-              for (const auto& col :
-                   (*expression.predicate)->TouchedColumns()) {
-                if (std::ranges::find(r_rels, col.schema) == r_rels.end() &&
-                    std::ranges::find(t_rels, col.schema) == t_rels.end()) {
-                  touches_only_rt = false;
-                  break;
-                }
-              }
-              if (!touches_only_rt) {
-                continue;
-              }
-            }
-
-            const GroupId rt_group = memo.EnsureDerivedGroup(
-                UnionRelations(r_rels, t_rels),
-                "semi_inner_reorder_rt:" + GroupIdsTag({r_id, t_id}) +
-                    PredicateTag(expression.predicate));
-            if (rt_group == group || rt_group == r_id || rt_group == t_id) {
-              continue;
-            }
-            InheritBranchLocal(memo, rt_group, group);
-            memo.AddExpression(
-                rt_group, LogicalExpression{.operation = LogicalOperator::kJoin,
-                                            .children = {r_id, t_id},
-                                            .predicate = expression.predicate});
-            memo.AddExpression(
-                group,
-                LogicalExpression{.operation = LogicalOperator::kSemiJoin,
-                                  .children = {rt_group, s_id},
-                                  .predicate = semi_expr.predicate,
-                                  .target_list = expression.target_list,
-                                  .output_schema = expression.output_schema});
-          }
+          RunSemiJoinLeftRotate(bindings, memo, group, expression,
+                                LogicalOperator::kJoin, "semi_child",
+                                "semi_inner_reorder_rt:",
+                                /*check_semi_pred_safe=*/true);
         },
         LogicalOperator::kJoin));
 
@@ -7463,60 +7151,10 @@ const RuleSet& RuleSet::Default() {
         "semi_join_commutativity", SemiJoin(Any("inner_semi"), Any("t")),
         [](const Bindings& bindings, Memo& memo, GroupId group,
            const LogicalExpression& expression) {
-          if (expression.operation != LogicalOperator::kSemiJoin ||
-              expression.children.size() != 2) {
-            return;
-          }
-          const GroupId inner_semi_id = bindings.at("inner_semi");
-          const GroupId t_id = bindings.at("t");
-          const Group& inner_semi_group = memo.Get(inner_semi_id);
-          for (const LogicalExpression& semi_expr :
-               inner_semi_group.expressions) {
-            if (semi_expr.operation != LogicalOperator::kSemiJoin ||
-                semi_expr.children.size() != 2) {
-              continue;
-            }
-            const GroupId r_id = semi_expr.children[0];
-            const GroupId s_id = semi_expr.children[1];
-            const auto& r_rels = memo.Get(r_id).relations;
-            const auto& t_rels = memo.Get(t_id).relations;
-
-            if (expression.predicate && *expression.predicate) {
-              bool touches_only_rt = true;
-              for (const auto& col :
-                   (*expression.predicate)->TouchedColumns()) {
-                if (std::ranges::find(r_rels, col.schema) == r_rels.end() &&
-                    std::ranges::find(t_rels, col.schema) == t_rels.end()) {
-                  touches_only_rt = false;
-                  break;
-                }
-              }
-              if (!touches_only_rt) {
-                continue;
-              }
-            }
-
-            const GroupId rt_group = memo.EnsureDerivedGroup(
-                UnionRelations(r_rels, t_rels),
-                "semi_comm_rt:" + GroupIdsTag({r_id, t_id}) +
-                    PredicateTag(expression.predicate));
-            if (rt_group == group || rt_group == r_id || rt_group == t_id) {
-              continue;
-            }
-            InheritBranchLocal(memo, rt_group, group);
-            memo.AddExpression(
-                rt_group,
-                LogicalExpression{.operation = LogicalOperator::kSemiJoin,
-                                  .children = {r_id, t_id},
-                                  .predicate = expression.predicate});
-            memo.AddExpression(
-                group,
-                LogicalExpression{.operation = LogicalOperator::kSemiJoin,
-                                  .children = {rt_group, s_id},
-                                  .predicate = semi_expr.predicate,
-                                  .target_list = expression.target_list,
-                                  .output_schema = expression.output_schema});
-          }
+          RunSemiJoinLeftRotate(bindings, memo, group, expression,
+                                LogicalOperator::kSemiJoin, "inner_semi",
+                                "semi_comm_rt:",
+                                /*check_semi_pred_safe=*/false);
         },
         LogicalOperator::kSemiJoin));
 
@@ -8377,17 +8015,8 @@ const RuleSet& RuleSet::Default() {
             sig.push_back(':');
             AppendInteger(sig, halo_count);
             sig.push_back('|');
-            for (size_t j = 0; j < topn_targets.size(); ++j) {
-              const std::string text = topn_targets[j].expression->ToString();
-              AppendInteger(sig, text.size());
-              sig.push_back(':');
-              sig.append(text);
-              sig.push_back(topn_ascending[j] ? '+' : '-');
-              const std::optional<bool> nf = j < topn_nulls_first.size()
-                                                 ? topn_nulls_first[j]
-                                                 : std::nullopt;
-              sig.push_back(nf ? (*nf ? '1' : '0') : '?');
-            }
+            AppendOrderTermsSignature(topn_targets, topn_ascending,
+                                      topn_nulls_first, &sig);
 
             const GroupId halo_topn_group =
                 memo.EnsureDerivedGroup(relations, "window-halo-topn:" + sig);
@@ -8600,19 +8229,9 @@ const RuleSet& RuleSet::Default() {
             sig.push_back('/');
             sig.append(pred_str);
             sig.push_back('|');
-            for (size_t j = 0; j < outer_template.target_list.size(); ++j) {
-              const std::string key_str =
-                  outer_template.target_list[j].expression->ToString();
-              AppendInteger(sig, key_str.size());
-              sig.push_back(':');
-              sig.append(key_str);
-              sig.push_back(outer_template.sort_ascending[j] ? '+' : '-');
-              const std::optional<bool> nf =
-                  j < outer_template.sort_nulls_first.size()
-                      ? outer_template.sort_nulls_first[j]
-                      : std::nullopt;
-              sig.push_back(nf ? (*nf ? '1' : '0') : '?');
-            }
+            AppendOrderTermsSignature(outer_template.target_list,
+                                      outer_template.sort_ascending,
+                                      outer_template.sort_nulls_first, &sig);
 
             const GroupId topn_left_group = memo.EnsureDerivedGroup(
                 left_rels, "ojoin_topn_ties_left:" + sig);

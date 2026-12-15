@@ -27,8 +27,6 @@ CMake target `tinylamb_executor` also covers `plan/`, `executor/detail/`, and
   `TINYLAMB_EXEC_ENGINE` is unset or `!= legacy`): lowers physical `Plan` trees
   into a topological `PipelineGraph` DAG of streaming sources and OOC spillable
   sinks (`executor/detail/pipeline/`), returning a pullable root executor.
-- `columnar_tlcs_scan_executor.{hpp,cpp}` — direct columnar TLCS scan / Top-N
-  fast path.
 - `foreign_key.{hpp,cpp}` — foreign-key constraint enforcement (including
   OOC `ExternalSorter` verification for bulk DML).
 - Scans: `full_scan`, `parallel_scan`, `index_scan`,
@@ -190,7 +188,7 @@ Test: `./build/executor_test` (`executor_test_part*.cpp`),
 `data_chunk_test`, `distinct_test`, `merge_append_test`, `sort_collation_test`,
 `sort_shape_executor_test`, `grouped_aggregate_test`,
 `late_materialization_join_test`, `hash_semi_reduction_test`,
-`multi_index_covering_scan_test`, `columnar_tlcs_fast_path_test`,
+`multi_index_covering_scan_test`,
 `query_memory_test`, `spill_file_test`, `window_spill_test`,
 `ooc_primitives_test`, `pipeline_p3a_test`, `pipeline_p3b_test`,
 `executor_extra_test`.

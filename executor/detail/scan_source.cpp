@@ -1415,8 +1415,7 @@ bool TryFilterArenaCache(
   if (workers > 1) {
     std::vector<Relation> shards(workers);
     // Deferred rows record how many accepted rows precede them so the merge
-    // below can reinsert them at their source position -- the same protocol
-    // TryParallelFilterRows uses.
+    // below can reinsert them at their source position.
     struct DeferredRow {
       size_t preceding_rows;
       Row row;
@@ -1607,8 +1606,8 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
     int_runtime_filter = nullptr;
     tuple_filter = nullptr;
     columnar_output = false;
-    pushed_projection = nullptr;
   }
+  (void)pushed_projection;
   // Fold row-independent subqueries to constants before filter compilation:
   // the folded compares join the typed SimpleCompare path, and query-free
   // predicates skip the contextual per-row filter and the cached-relation
@@ -1800,46 +1799,39 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
             MaterializeCacheRowsIfNeeded(cache_key, &cached_relation,
                                          context.execution_runtime());
           }
-          const CompiledScanFilter pass_through;
-          if (TryParallelFilterRows(context, cached_relation, pass_through,
-                                    cached_relation.schema, outer, ctes,
-                                    int_runtime_filter, &result, &key_error)) {
-            RETURN_IF_FAIL(key_error);
-          } else {
-            Status iteration = cached_relation.ForEachRow([&](const Row& row) {
-              if (int_runtime_filter != nullptr &&
-                  int_runtime_filter->enabled() &&
-                  int_runtime_filter->column < row.Count()) {
-                const Value& key = row[int_runtime_filter->column];
-                if (int_runtime_filter->Reject(static_cast<int8_t>(key.type),
-                                               key.IsNull(),
-                                               key.value.int_value)) {
+          Status iteration = cached_relation.ForEachRow([&](const Row& row) {
+            if (int_runtime_filter != nullptr &&
+                int_runtime_filter->enabled() &&
+                int_runtime_filter->column < row.Count()) {
+              const Value& key = row[int_runtime_filter->column];
+              if (int_runtime_filter->Reject(static_cast<int8_t>(key.type),
+                                             key.IsNull(),
+                                             key.value.int_value)) {
+                if (context.execution_runtime() != nullptr) {
+                  ++context.execution_runtime()->key_filter_rejected;
+                  if (key.IsNull()) {
+                    ++context.execution_runtime()->key_filter_null_rejected;
+                  }
+                }
+                return;
+              }
+              for (const ScanRuntimeFilter& ext : int_runtime_filter->extra) {
+                if (!ext.enabled() || ext.column >= row.Count()) {
+                  continue;
+                }
+                const Value& ek = row[ext.column];
+                if (ext.Reject(static_cast<int8_t>(ek.type), ek.IsNull(),
+                               ek.value.int_value)) {
                   if (context.execution_runtime() != nullptr) {
                     ++context.execution_runtime()->key_filter_rejected;
-                    if (key.IsNull()) {
-                      ++context.execution_runtime()->key_filter_null_rejected;
-                    }
                   }
                   return;
                 }
-                for (const ScanRuntimeFilter& ext : int_runtime_filter->extra) {
-                  if (!ext.enabled() || ext.column >= row.Count()) {
-                    continue;
-                  }
-                  const Value& ek = row[ext.column];
-                  if (ext.Reject(static_cast<int8_t>(ek.type), ek.IsNull(),
-                                 ek.value.int_value)) {
-                    if (context.execution_runtime() != nullptr) {
-                      ++context.execution_runtime()->key_filter_rejected;
-                    }
-                    return;
-                  }
-                }
               }
-              result.AddRow(row);
-            });
-            RETURN_IF_FAIL(iteration);
-          }
+            }
+            result.AddRow(row);
+          });
+          RETURN_IF_FAIL(iteration);
         }
       } else {
         const auto filter_begin = std::chrono::steady_clock::now();
@@ -1880,11 +1872,6 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
                                          context.execution_runtime());
           }
           auto emit_filtered = [&](const Relation& source_rel) -> Status {
-            if (TryParallelFilterRows(
-                    context, source_rel, scan_filter, filter_view, outer, ctes,
-                    int_runtime_filter, &result, &eval_error)) {
-              return eval_error;
-            }
             Status iteration = source_rel.ForEachRow([&](const Row& row) {
               if (!eval_error.ok()) {
                 return;
@@ -2129,8 +2116,6 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
                                         ? int_runtime_filter->type
                                         : ValueType::kNull;
       Status eval_error{Status::kSuccess};
-      const bool keyed_parallel_disabled = ::tinylamb::platform::EnvTruthy(
-          "TINYLAMB_DISABLE_PARALLEL_KEYED_SCAN");
       bool indexed_ok = false;
       if (!reusable && filter_during_scan && int_runtime_filter == nullptr &&
           tuple_filter == nullptr) {
@@ -2213,35 +2198,7 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
           }
         }
       }
-      bool has_unsigned_view = false;
-      for (size_t i = 0; i < table_schema.ColumnCount(); ++i) {
-        if (table_schema.GetColumn(i).IsUnsigned()) {
-          has_unsigned_view = true;
-          break;
-        }
-      }
-      if (!has_unsigned_view) {
-        for (size_t i = 0; i < filter_view.ColumnCount(); ++i) {
-          if (filter_view.GetColumn(i).IsUnsigned()) {
-            has_unsigned_view = true;
-            break;
-          }
-        }
-      }
-      const bool allow_scan_columnar = columnar_output &&
-                                       keyed_cache_key.empty() &&
-                                       !source.sample && !has_unsigned_view;
-      const PushedScanProjection* scan_pushed_proj =
-          (allow_scan_columnar && !reusable) ? pushed_projection : nullptr;
-      const bool parallel_ok =
-          indexed_ok ||
-          ((filter_group == nullptr || !keyed_parallel_disabled) &&
-           TryParallelTableScan(
-               context, *table.Value(), projection, filter_group, filter_type,
-               full_key_column, effective_filter_during_scan,
-               effective_filter_during_scan ? &scan_filter : nullptr,
-               filter_view, outer, ctes, &result, &eval_error, tuple_filter,
-               allow_scan_columnar, scan_pushed_proj, &pushed_proj_applied));
+      const bool parallel_ok = indexed_ok;
       RETURN_IF_FAIL(eval_error);
       bool handled_by_split_vector = false;
       if (!parallel_ok && effective_filter_during_scan &&
@@ -2380,7 +2337,6 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
         if (filter_during_scan) {
           context.execution_runtime()->filter_ms += ElapsedMs(filter_begin);
         }
-        bool filtered_from_cached = false;
         if (reusable && int_runtime_filter == nullptr) {
           if (result.HasColumnarOnly()) {
             auto cached = std::make_shared<Relation>(nullptr);
@@ -2402,44 +2358,9 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
               shared_cache->PublishBase(cache_key, cached);
               shared_base_guard.active = false;
             }
-            result = Relation(context.execution_runtime());
-            result.schema = cached->schema;
-            if (scan_predicates != nullptr && !scan_predicates->empty()) {
-              const Schema saved_schema = cached->schema;
-              const Schema view = filter_view_of(saved_schema);
-              const FilterCompileEnv compile_env{
-                  .context = &context, .outer = outer, .ctes = &ctes};
-              const CompiledScanFilter fill_filter =
-                  CompileScanFilter(*scan_predicates, view, &compile_env);
-              Status filter_error{Status::kSuccess};
-              if (TryParallelFilterRows(context, *cached, fill_filter, view,
-                                        outer, ctes, nullptr, &result,
-                                        &filter_error, nullptr)) {
-                RETURN_IF_FAIL(filter_error);
-                RETURN_IF_FAIL(result.FinishSpill());
-                RETURN_IF_FAIL(result.GetStatus());
-                result.schema = saved_schema;
-                filtered_from_cached = true;
-              }
-            }
-            if (!filtered_from_cached) {
-              bool copied_parallel = false;
-              if (!cached->HasSpill() && cached->rows.size() >= 16384) {
-                const CompiledScanFilter pass_through;
-                Status copy_error{Status::kSuccess};
-                if (TryParallelFilterRows(context, *cached, pass_through,
-                                          cached->schema, outer, ctes, nullptr,
-                                          &result, &copy_error)) {
-                  RETURN_IF_FAIL(copy_error);
-                  copied_parallel = true;
-                }
-              }
-              if (!copied_parallel) {
-                ASSIGN_OR_RETURN(Relation, cached_copy,
-                                 MaterializeRelation(*cached));
-                result = std::move(cached_copy);
-              }
-            }
+            ASSIGN_OR_RETURN(Relation, cached_copy,
+                             MaterializeRelation(*cached));
+            result = std::move(cached_copy);
           }
         } else if (!keyed_cache_key.empty() && !result.HasSpill() &&
                    !result.HasColumnarOnly() &&
@@ -2459,31 +2380,14 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
             slot = std::move(cached);
           }
         }
-        if (reusable && !filtered_from_cached && scan_predicates != nullptr &&
+        if (reusable && scan_predicates != nullptr &&
             !scan_predicates->empty()) {
           // Evaluate this alias's predicates against the alias-qualified view;
           // the stored schema stays neutral for cache sharing across aliases.
           const Schema saved_schema = result.schema;
-          const Schema view = filter_view_of(saved_schema);
-          result.schema = view;
-          const FilterCompileEnv compile_env{
-              .context = &context, .outer = outer, .ctes = &ctes};
-          const CompiledScanFilter fill_filter =
-              CompileScanFilter(*scan_predicates, view, &compile_env);
-          Relation filtered(context.execution_runtime());
-          filtered.schema = saved_schema;
-          Status filter_error{Status::kSuccess};
-          if (TryParallelFilterRows(context, result, fill_filter, view, outer,
-                                    ctes, nullptr, &filtered, &filter_error,
-                                    &result)) {
-            RETURN_IF_FAIL(filter_error);
-            RETURN_IF_FAIL(filtered.FinishSpill());
-            RETURN_IF_FAIL(filtered.GetStatus());
-            result = std::move(filtered);
-          } else {
-            RETURN_IF_FAIL(FilterRelation(context, &result, *scan_predicates,
-                                          outer, ctes));
-          }
+          result.schema = filter_view_of(saved_schema);
+          RETURN_IF_FAIL(
+              FilterRelation(context, &result, *scan_predicates, outer, ctes));
           result.schema = saved_schema;
         }
       }
@@ -2774,56 +2678,6 @@ Status FilterRelation(TransactionContext& context, Relation* relation,
     }
     return Status::kSuccess;
   }
-  const CompiledScanFilter* serial_filter = &scan_filter;
-  CompiledScanFilter residual_only;
-  if (scan_filter.residual.empty() || scan_filter.residual_bytecode) {
-    Relation filtered(context.execution_runtime());
-    filtered.schema = relation->schema;
-    CopyExecutionStats(&filtered, *relation);
-    Status par_error{Status::kSuccess};
-    if (TryParallelFilterRows(context, *relation, scan_filter, relation->schema,
-                              outer, ctes, nullptr, &filtered, &par_error,
-                              relation)) {
-      RETURN_IF_FAIL(par_error);
-      RETURN_IF_FAIL(filtered.FinishSpill());
-      RETURN_IF_FAIL(filtered.GetStatus());
-      *relation = std::move(filtered);
-      if (context.execution_runtime() != nullptr) {
-        context.execution_runtime()->filter_ms += ElapsedMs(filter_begin);
-      }
-      return Status::kSuccess;
-    }
-  } else if (!scan_filter.simple.empty() || !scan_filter.prefix_in.empty() ||
-             !scan_filter.prebuilt_membership.empty() ||
-             !scan_filter.prebuilt_scalar_compare.empty() ||
-             !scan_filter.disjunctive_branches.empty()) {
-    CompiledScanFilter non_residual = scan_filter;
-    non_residual.residual.clear();
-    Relation prefiltered(context.execution_runtime());
-    prefiltered.schema = relation->schema;
-    CopyExecutionStats(&prefiltered, *relation);
-    Status pre_error{Status::kSuccess};
-    if (TryParallelFilterRows(context, *relation, non_residual,
-                              relation->schema, outer, ctes, nullptr,
-                              &prefiltered, &pre_error, relation)) {
-      RETURN_IF_FAIL(pre_error);
-      RETURN_IF_FAIL(prefiltered.FinishSpill());
-      RETURN_IF_FAIL(prefiltered.GetStatus());
-      *relation = std::move(prefiltered);
-      if (relation->TotalRows() == 0) {
-        if (context.execution_runtime() != nullptr) {
-          context.execution_runtime()->filter_ms += ElapsedMs(filter_begin);
-        }
-        return Status::kSuccess;
-      }
-      // Compiled conjuncts already passed cleanly in the parallel prefilter;
-      // evaluate only the remaining residual predicates in the serial pass.
-      residual_only.residual = scan_filter.residual;
-      residual_only.needs_unsigned_tagging = scan_filter.needs_unsigned_tagging;
-      residual_only.unsigned_columns = scan_filter.unsigned_columns;
-      serial_filter = &residual_only;
-    }
-  }
   RETURN_IF_FAIL(relation->EnsureRowsMaterialized());
   Relation filtered(context.execution_runtime());
   filtered.schema = relation->schema;
@@ -2841,7 +2695,7 @@ Status FilterRelation(TransactionContext& context, Relation* relation,
       if (!eval_error.ok()) {
         return;
       }
-      if (MatchScanFilter(row, relation->schema, *serial_filter, outer, context,
+      if (MatchScanFilter(row, relation->schema, scan_filter, outer, context,
                           ctes, &eval_error, &lookup_cache)) {
         filtered.AddRow(row);
       }

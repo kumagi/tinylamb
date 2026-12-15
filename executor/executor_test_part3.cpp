@@ -195,12 +195,19 @@ TEST_F(ExecutorTest, RelationalAggregateSumEmptyAndDouble) {
 TEST_F(ExecutorTest, RelationalExplainResultOnlyAndDerivedAlias) {
   const std::string result_only =
       RelationalExplain(*rs_, "SELECT INTERVAL 3 DAY;");
+
   EXPECT_NE(result_only.find("Result rows~1"), std::string::npos)
       << result_only;
 
   const std::string aliased = RelationalExplain(
       *rs_, "SELECT * FROM (SELECT * FROM SampleTable) AS d;");
-  EXPECT_NE(aliased.find("SubqueryScan AS d"), std::string::npos) << aliased;
+
+  EXPECT_NE(aliased.find("Rename: d"), std::string::npos) << aliased;
+  EXPECT_EQ(aliased.find("SubqueryScan"), std::string::npos) << aliased;
+  EXPECT_EQ(
+      RelationalRun(*rs_, "SELECT * FROM (SELECT * FROM SampleTable) AS d;")
+          .size(),
+      4U);
 }
 
 TEST_F(ExecutorTest, RelationalExplainWithClauseCteScan) {
@@ -217,12 +224,19 @@ TEST_F(ExecutorTest, RelationalExplainWithClauseCteScan) {
 }
 
 TEST_F(ExecutorTest, RelationalExplainNestedLoopUnknownRows) {
-  const std::string plan = RelationalExplain(
-      *rs_,
-      "SELECT * FROM (SELECT * FROM SampleTable) AS a JOIN SampleTable AS "
-      "b ON a.key > b.key;");
-  EXPECT_NE(plan.find("NestedLoopJoin"), std::string::npos) << plan;
-  EXPECT_NE(plan.find("rows~unknown"), std::string::npos) << plan;
+  constexpr const char* kSql =
+      "SELECT * FROM (SELECT * FROM SampleTable) AS a JOIN SampleTable AS b "
+      "ON a.key > b.key;";
+
+  const std::string plan = RelationalExplain(*rs_, kSql);
+  const std::string analyze = RelationalExplain(*rs_, kSql, /*analyze=*/true);
+  const auto rows = RelationalRun(*rs_, kSql);
+
+  EXPECT_NE(plan.find("BandJoin (comparison=>, kind=0)"), std::string::npos)
+      << plan;
+  EXPECT_NE(plan.find("Rename: a"), std::string::npos) << plan;
+  EXPECT_NE(analyze.find("legacy_source_ms=0"), std::string::npos) << analyze;
+  EXPECT_EQ(rows.size(), 6U);
 }
 
 // T1794: pins that the QueryMemory annotation tracks the ACTIVE lane.
