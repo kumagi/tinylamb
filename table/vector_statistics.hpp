@@ -42,14 +42,6 @@ struct VectorColumnStatistics {
 
   [[nodiscard]] size_t SerializedBytes() const noexcept;
 
-  // Learns up to `k` unit-sphere centroids via e-means within `byte_budget`,
-  // then computes cluster counts, max radii, and distance histograms.
-  [[nodiscard]] static StatusOr<VectorColumnStatistics> Build(
-      uint16_t dim,
-      const std::vector<std::optional<std::string_view>>& payloads,
-      size_t byte_budget = kDefaultByteBudget, uint64_t seed = 42,
-      size_t max_sample_rows = 4096);
-
   // Two-pass streaming builder: BuildCentroidsFromSample -> AccumulateRow ->
   // AccumulateHistogramRow (when centroids non-empty).
   [[nodiscard]] static StatusOr<VectorColumnStatistics>

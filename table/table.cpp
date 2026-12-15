@@ -2234,27 +2234,10 @@ Status Table::Delete(Transaction& txn, RowPosition pos) {
 
 namespace {
 
-// Ceiling for the gate-free escalation below: once the in-gate drain budget
-// expired, the RMW re-runs without the write gate so reservation owners can
-// finish; this bounds how long one statement parks there before surfacing a
-// retryable conflict.
-constexpr std::chrono::milliseconds kIndexEscalationDrainBudget{2500};
-constexpr int kMaxIndexEscalations = 4;
-
 template <typename GuardedOp>
 Status RunIndexOpWithDrainEscalation(Transaction& txn, const Index& idx,
                                      bool handle_wait_pos, GuardedOp&& op) {
-  const bool drain_retry_disabled =
-      (TransactionManager::ReservationBisectMode() == 5);
-  for (int escalation = 0;; ++escalation) {
-    if (!drain_retry_disabled && txn.HasForeignIndexReservations()) {
-      const Status drained =
-          txn.WaitAllIndexReservationsDrain(std::chrono::milliseconds(250));
-      if (!drained.ok() &&
-          (drained.GetCode() != StatusCode::kConflicts || txn.IsWounded())) {
-        return drained;
-      }
-    }
+  for (;;) {
     RowPosition wait_pos;
     auto index_write_guard = txn.AcquireIndexWriteGuard(idx.Root());
     Status status = op(&wait_pos);
@@ -2263,22 +2246,11 @@ Status RunIndexOpWithDrainEscalation(Transaction& txn, const Index& idx,
         wait_pos.IsValid()) {
       const Status waited = txn.WaitForRowWriteIntent(wait_pos);
       if (waited == Status::kSuccess) {
-        --escalation;
         continue;
       }
       return waited == Status::kDuplicates ? Status::kDuplicates : waited;
     }
-    const bool drain_exhausted = txn.ConsumeIndexReservationDrainExhausted();
-    if (status == Status::kSuccess || drain_retry_disabled ||
-        !drain_exhausted || escalation >= kMaxIndexEscalations) {
-      return status;
-    }
-    const Status drained =
-        txn.WaitAllIndexReservationsDrain(kIndexEscalationDrainBudget);
-    if (drained != Status::kSuccess) {
-      return StatusError(StatusCode::kConflicts,
-                         "index-undo reservation drain timed out; retry");
-    }
+    return status;
   }
 }
 
@@ -2938,185 +2910,6 @@ std::vector<Table::ScanMorsel> Table::BuildScanMorsels(
     RefillCleanPageDirectory(std::move(dir));
   }
   return morsels;
-}
-
-std::shared_ptr<const Table::IntegerKeyCounts> Table::TryReadIntegerKeyCounts(
-    Transaction& txn, const std::vector<ScanMorsel>& morsels, slot_t column,
-    int64_t minimum, size_t span) const {
-  return ReadIntegerKeyCounts(txn, morsels, column, minimum, span, false);
-}
-
-std::shared_ptr<const Table::IntegerKeyCounts>
-Table::FindCachedIntegerKeyCounts(Transaction& txn, slot_t column,
-                                  int64_t minimum, size_t span) const {
-  return ReadIntegerKeyCounts(txn, {}, column, minimum, span, true);
-}
-
-std::shared_ptr<const Table::IntegerKeyCounts> Table::ReadIntegerKeyCounts(
-    Transaction& txn, const std::vector<ScanMorsel>& morsels, slot_t column,
-    int64_t minimum, size_t span, bool cached_pages_only) const {
-  // This is an exact physical projection, never an optimizer estimate. Just
-  // like FullScanIterator's physical path, every page must have no MVCC
-  // chains while its content latch is held. A stable layout generation
-  // rejects a mutation crossing the pass; page LSNs also cover runtime undo.
-  constexpr size_t kCacheBytes = size_t{1024} * 1024;
-  if (!txn.IsReadOnly() || txn.IsFailed() || !incarnation_state_ || span == 0 ||
-      span > 65536 ||
-      static_cast<platform::Int128>(minimum) + span - 1 >
-          std::numeric_limits<int64_t>::max() ||
-      column >= schema_.ColumnCount() ||
-      schema_.GetColumn(column).Type() != ValueType::kInt64 ||
-      schema_.GetColumn(column).IsUnsigned()) {
-    return nullptr;
-  }
-  auto lease = AcquireLease(txn.ID());
-  if (!lease.HasValue()) {
-    return nullptr;
-  }
-  size_t pages = 0;
-  for (const auto& morsel : morsels) {
-    if (morsel.size() >
-        (kCacheBytes / sizeof(std::pair<page_id_t, lsn_t>)) - pages) {
-      return nullptr;
-    }
-    pages += morsel.size();
-  }
-  if ((pages * sizeof(std::pair<page_id_t, lsn_t>)) +
-          (span * sizeof(uint64_t)) >
-      kCacheBytes) {
-    return nullptr;
-  }
-  struct Cache {
-    std::weak_ptr<TableIncarnation> owner;
-    uint64_t generation{};
-    page_id_t head{};
-    slot_t column{};
-    int64_t minimum{};
-    size_t span{};
-    std::vector<std::pair<page_id_t, lsn_t>> stamps;
-    std::shared_ptr<const IntegerKeyCounts> counts;
-  };
-  // One entry per caller thread. Replacing a table/domain drops the old
-  // entry; no SQL text, dimension payload, or query result is retained.
-  static thread_local Cache cache;
-  const uint64_t generation = LayoutGeneration();
-  const bool matching =
-      cache.counts && cache.owner.lock() == incarnation_state_ &&
-      cache.generation == generation && cache.head == first_pid_ &&
-      cache.column == column && cache.minimum == minimum && cache.span == span;
-  auto validate_page = [&](page_id_t pid, page_id_t* expected, bool reject_stub,
-                           lsn_t* lsn_out,
-                           std::optional<PageRef>* page_out) -> bool {
-    if (pid != *expected) {
-      return false;
-    }
-    auto ref = txn.GetPageManager()->GetPage(pid, true);
-    if (!ref.HasValue() || ref.Value().IsNull() ||
-        ref.Value()->Type() != PageType::kRowPage ||
-        txn.HasPageVersionChains(pid)) {
-      return false;
-    }
-    const Page& page = *ref.Value();
-    if (reject_stub && page.body.row_page.IsColumnarStub()) {
-      return false;
-    }
-    *expected = page.body.row_page.next_page_id_;
-    *lsn_out = page.PageLSN();
-    if (page_out != nullptr) {
-      page_out->emplace(ref.MoveValue());
-    }
-    return true;
-  };
-  if (cached_pages_only) {
-    if (!matching) {
-      return nullptr;
-    }
-    page_id_t expected = first_pid_;
-    for (const auto& [pid, lsn] : cache.stamps) {
-      lsn_t page_lsn = 0;
-      if (!validate_page(pid, &expected, false, &page_lsn, nullptr)) {
-        return nullptr;
-      }
-      if (page_lsn != lsn) {
-        cache.counts.reset();
-        return nullptr;
-      }
-    }
-    return (expected == 0 && generation == LayoutGeneration() &&
-            !txn.IsFailed())
-               ? cache.counts
-               : nullptr;
-  }
-  const bool hit = matching && cache.stamps.size() == pages;
-  auto counts = hit ? nullptr : std::make_shared<IntegerKeyCounts>();
-  std::vector<std::pair<page_id_t, lsn_t>> stamps;
-  if (!hit) {
-    counts->counts.assign(span, 0);
-    stamps.reserve(pages);
-  }
-  size_t index = 0;
-  page_id_t expected_page = first_pid_;
-  Row row;
-  const std::vector<slot_t> projection{column};
-  for (const auto& morsel : morsels) {
-    for (page_id_t pid : morsel) {
-      lsn_t page_lsn = 0;
-      std::optional<PageRef> ref;
-      if (!validate_page(pid, &expected_page, true, &page_lsn, &ref)) {
-        return nullptr;
-      }
-      if (hit) {
-        if (cache.stamps[index++] != std::pair{pid, page_lsn}) {
-          cache.counts.reset();
-          return nullptr;
-        }
-        continue;
-      }
-      if (!ref.has_value()) {
-        return nullptr;
-      }
-      stamps.emplace_back(pid, page_lsn);
-      const RowPage& rows = (*ref)->body.row_page;
-      for (slot_t slot = 0; slot < rows.RowMax(); ++slot) {
-        const std::string_view image = rows.GetRow(slot);
-        if (image.empty()) {
-          continue;
-        }
-        const auto decoded = row.TryDeserializeProjected(
-            image.data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
-            schema_, projection);
-        if (!decoded.HasValue() || decoded.Value() > image.size() ||
-            row.Count() != 1) {
-          return nullptr;
-        }
-        ++counts->rows;
-        if (!row[0].IsNull()) {
-          const uint64_t offset =
-              static_cast<uint64_t>(row[0].value.int_value) -
-              static_cast<uint64_t>(minimum);
-          if (offset < span) {
-            ++counts->counts[offset];
-          }
-        }
-      }
-    }
-  }
-  if (expected_page != 0 || generation == 0 ||
-      generation != LayoutGeneration() || txn.IsFailed()) {
-    return nullptr;
-  }
-  if (hit) {
-    return cache.counts;
-  }
-  cache = {.owner = incarnation_state_,
-           .generation = generation,
-           .head = first_pid_,
-           .column = column,
-           .minimum = minimum,
-           .span = span,
-           .stamps = std::move(stamps),
-           .counts = counts};
-  return counts;
 }
 
 Iterator Table::BeginIndexScan(Transaction& txn, const Index& index,

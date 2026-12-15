@@ -1980,7 +1980,7 @@ TEST(TlcsFileTest, EvictReclaimDropsResidentMmapAndSkipsOversizedMap) {
   const auto fsize = static_cast<size_t>(std::filesystem::file_size(tlcs_path));
   ASSERT_GT(fsize, 0U);
 
-  const std::array<slot_t, 2> proj = {0, 1};
+  const std::vector<slot_t> proj = {0, 1};
   const std::array<uint32_t, 3> sample_rows = {0, 17, 500};
 
   // When fsize <= budget.Limit() / 2, Open opens resident_mmap_; Evict clears
@@ -1991,19 +1991,20 @@ TEST(TlcsFileTest, EvictReclaimDropsResidentMmapAndSkipsOversizedMap) {
   {
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
                           TlcsFile::Open(tlcs_path, schema));
-    TlcsFile::DecodedBlock gather_blk;
-    ASSERT_TRUE(tlcs->TryGatherMmapFixedColumns(0, proj, sample_rows, schema,
-                                                &gather_blk));
-    EXPECT_EQ(gather_blk.columns[0].int_cells[1], 17);
-    EXPECT_EQ(gather_blk.columns[1].int_cells[1], (17 * 7) ^ 0x5555);
-
     EXPECT_TRUE(tlcs->HasResidentMmapForTest());
+    TlcsFile::DecodedBlock gather_blk;
+    std::vector<uint8_t> scratch;
+    ASSERT_SUCCESS(tlcs->DecodeBlockColumnsWithOptions(
+        0, proj, schema, &gather_blk, /*materialize_dict_ints=*/true, &scratch,
+        {}, /*read_projected_streams_directly=*/true, sample_rows));
+    EXPECT_EQ(gather_blk.Column(0).int_cells[17], 17);
+    EXPECT_EQ(gather_blk.Column(1).int_cells[500], (500 * 7) ^ 0x5555);
+
     EXPECT_GT(tlcs->EvictDecodedCacheForTest(size_t{1} << 40), 0U);
     EXPECT_FALSE(tlcs->HasResidentMmapForTest());
 
     budget.SetTestAlwaysSpill(true);
-    EXPECT_FALSE(tlcs->TryGatherMmapFixedColumns(0, proj, sample_rows, schema,
-                                                 &gather_blk));
+    std::ignore = tlcs->BuildLazyColumnCacheEntries(schema, 1, proj);
     EXPECT_FALSE(tlcs->HasResidentMmapForTest());
     budget.SetTestAlwaysSpill(false);
 
@@ -2012,9 +2013,9 @@ TEST(TlcsFileTest, EvictReclaimDropsResidentMmapAndSkipsOversizedMap) {
     EXPECT_EQ(pread_blk.columns[0].int_cells[17], 17);
     EXPECT_EQ(pread_blk.columns[1].int_cells[500], (500 * 7) ^ 0x5555);
 
-    // Once pressure clears, TryGatherMmapFixedColumns lazily re-maps.
-    ASSERT_TRUE(tlcs->TryGatherMmapFixedColumns(0, proj, sample_rows, schema,
-                                                &gather_blk));
+    // Once pressure clears, BuildLazyColumnCacheEntries lazily re-maps.
+    const auto entries = tlcs->BuildLazyColumnCacheEntries(schema, 1, proj);
+    ASSERT_EQ(entries.size(), proj.size());
     EXPECT_TRUE(tlcs->HasResidentMmapForTest());
   }
 
@@ -2028,9 +2029,9 @@ TEST(TlcsFileTest, EvictReclaimDropsResidentMmapAndSkipsOversizedMap) {
   {
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
                           TlcsFile::Open(tlcs_path, schema));
-    TlcsFile::DecodedBlock gather_blk;
-    EXPECT_FALSE(tlcs->TryGatherMmapFixedColumns(0, proj, sample_rows, schema,
-                                                 &gather_blk));
+    EXPECT_FALSE(tlcs->HasResidentMmapForTest());
+    std::ignore = tlcs->BuildLazyColumnCacheEntries(schema, 1, proj);
+    EXPECT_FALSE(tlcs->HasResidentMmapForTest());
     TlcsFile::DecodedBlock pread_blk;
     ASSERT_SUCCESS(tlcs->DecodeBlockColumns(0, proj, schema, &pread_blk));
     EXPECT_EQ(pread_blk.columns[0].int_cells[500], 500);
@@ -2044,9 +2045,9 @@ TEST(TlcsFileTest, EvictReclaimDropsResidentMmapAndSkipsOversizedMap) {
                         /*check_rss_pressure=*/false);
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
                           TlcsFile::Open(tlcs_path, schema));
-    TlcsFile::DecodedBlock gather_blk;
-    EXPECT_FALSE(tlcs->TryGatherMmapFixedColumns(0, proj, sample_rows, schema,
-                                                 &gather_blk));
+    EXPECT_FALSE(tlcs->HasResidentMmapForTest());
+    std::ignore = tlcs->BuildLazyColumnCacheEntries(schema, 1, proj);
+    EXPECT_FALSE(tlcs->HasResidentMmapForTest());
     TlcsFile::DecodedBlock pread_blk;
     ASSERT_SUCCESS(tlcs->DecodeBlockColumns(0, proj, schema, &pread_blk));
     EXPECT_EQ(pread_blk.columns[0].int_cells[17], 17);
@@ -2417,46 +2418,49 @@ TEST(
     EXPECT_EQ(store->blocks[3].columns[0].max_int, kRows - 1);
     EXPECT_TRUE(store->blocks[0].columns[1].has_null);
 
-    LSTableStore::LazyBlockScratch scratch;
-    const LSTablePageBlock* mat3 = store->MaterializeBlockView(3, &scratch);
-    ASSERT_NE(mat3, nullptr);
+    std::vector<std::unique_ptr<LSTableLazyDecodedBlock>> transient;
+    std::array<const LSTableColumnBlock*, 4> cols3{};
     for (slot_t c = 0; c < 4; ++c) {
+      cols3[c] = store->ResolveBlockColumn(3, c, &transient);
+      ASSERT_NE(cols3[c], nullptr);
       EXPECT_EQ(store->column_owners[c]->LazyDecodedBlockCount(), 1U);
     }
     const size_t row_base3 = 98304;
-    ASSERT_EQ(mat3->row_count, static_cast<uint32_t>(kRows - row_base3));
-    for (uint32_t r = 0; r < mat3->row_count; ++r) {
+    ASSERT_EQ(store->blocks[3].row_count,
+              static_cast<uint32_t>(kRows - row_base3));
+    for (uint32_t r = 0; r < store->blocks[3].row_count; ++r) {
       const auto g = static_cast<int64_t>(row_base3 + r);
-      EXPECT_FALSE(mat3->columns[0].IsNull(r));
-      EXPECT_EQ(mat3->columns[0].IntAt(r), g);
+      EXPECT_FALSE(cols3[0]->IsNull(r));
+      EXPECT_EQ(cols3[0]->IntAt(r), g);
       if (g % 7 == 0) {
-        EXPECT_TRUE(mat3->columns[1].IsNull(r));
+        EXPECT_TRUE(cols3[1]->IsNull(r));
       } else {
-        EXPECT_FALSE(mat3->columns[1].IsNull(r));
-        EXPECT_EQ(mat3->columns[1].VarcharAt(r), "t_" + std::to_string(g % 5));
+        EXPECT_FALSE(cols3[1]->IsNull(r));
+        EXPECT_EQ(cols3[1]->VarcharAt(r), "t_" + std::to_string(g % 5));
       }
-      EXPECT_FALSE(mat3->columns[2].IsNull(r));
-      EXPECT_EQ(mat3->columns[2].VarcharAt(r), "payload_" + std::to_string(g));
+      EXPECT_FALSE(cols3[2]->IsNull(r));
+      EXPECT_EQ(cols3[2]->VarcharAt(r), "payload_" + std::to_string(g));
       if (g % 13 == 0) {
-        EXPECT_TRUE(mat3->columns[3].IsNull(r));
+        EXPECT_TRUE(cols3[3]->IsNull(r));
       } else {
-        EXPECT_FALSE(mat3->columns[3].IsNull(r));
-        EXPECT_DOUBLE_EQ(std::bit_cast<double>(mat3->columns[3].int_cells[r]),
+        EXPECT_FALSE(cols3[3]->IsNull(r));
+        EXPECT_DOUBLE_EQ(std::bit_cast<double>(cols3[3]->int_cells[r]),
                          static_cast<double>(g) * 0.25);
       }
     }
 
-    const std::array<slot_t, 2> only_02{0, 2};
-    const LSTablePageBlock* mat1 =
-        store->MaterializeBlockView(1, &scratch, only_02);
-    ASSERT_NE(mat1, nullptr);
+    const LSTableColumnBlock* c1_0 =
+        store->ResolveBlockColumn(1, 0, &transient);
+    const LSTableColumnBlock* c1_2 =
+        store->ResolveBlockColumn(1, 2, &transient);
+    ASSERT_NE(c1_0, nullptr);
+    ASSERT_NE(c1_2, nullptr);
     EXPECT_EQ(store->column_owners[0]->LazyDecodedBlockCount(), 2U);
     EXPECT_EQ(store->column_owners[1]->LazyDecodedBlockCount(), 1U);
     EXPECT_EQ(store->column_owners[2]->LazyDecodedBlockCount(), 2U);
     EXPECT_EQ(store->column_owners[3]->LazyDecodedBlockCount(), 1U);
-    EXPECT_EQ(mat1->columns[0].IntAt(5), 32768 + 5);
-    EXPECT_EQ(mat1->columns[2].VarcharAt(5),
-              "payload_" + std::to_string(32768 + 5));
+    EXPECT_EQ(c1_0->IntAt(5), 32768 + 5);
+    EXPECT_EQ(c1_2->VarcharAt(5), "payload_" + std::to_string(32768 + 5));
   }
   db->DeleteAll();
 }
@@ -2508,9 +2512,9 @@ TEST(TlcsFileTest, DenseGetOrBuildUpgradesLazyCachedColumnsAndReusesBlocks) {
     EXPECT_TRUE(lazy_store->is_block_lazy);
     ASSERT_EQ(lazy_store->blocks.size(), 3U);
 
-    LSTableStore::LazyBlockScratch scratch;
-    ASSERT_NE(lazy_store->MaterializeBlockView(1, &scratch), nullptr);
+    std::vector<std::unique_ptr<LSTableLazyDecodedBlock>> transient;
     for (slot_t c = 0; c < 4; ++c) {
+      ASSERT_NE(lazy_store->ResolveBlockColumn(1, c, &transient), nullptr);
       EXPECT_EQ(lazy_store->column_owners[c]->LazyDecodedBlockCount(), 1U);
     }
 
@@ -2591,30 +2595,39 @@ TEST(TlcsFileTest,
     auto& budget = ProcessMemoryBudget::Global();
     budget.SetColumnarPoolLimitForTest(budget.ColumnarUsed() + 64);
 
-    LSTableStore::LazyBlockScratch scratch;
+    std::vector<std::unique_ptr<LSTableLazyDecodedBlock>> transient;
+    bool memory_limited = false;
     budget.SetTestMemoryFailCountdown(1);
 
-    EXPECT_EQ(lazy_store->MaterializeBlockView(0, &scratch), nullptr);
-    EXPECT_TRUE(scratch.memory_limited);
-    EXPECT_EQ(lazy_store->MaterializeBlockView(kRows, &scratch), nullptr);
-    EXPECT_FALSE(scratch.memory_limited);
+    EXPECT_EQ(lazy_store->ResolveBlockColumn(0, 0, &transient, &memory_limited),
+              nullptr);
+    EXPECT_TRUE(memory_limited);
+    memory_limited = false;
+    EXPECT_EQ(
+        lazy_store->ResolveBlockColumn(kRows, 0, &transient, &memory_limited),
+        nullptr);
+    EXPECT_FALSE(memory_limited);
 
-    const LSTablePageBlock* mat0 =
-        lazy_store->MaterializeBlockView(0, &scratch);
+    const LSTableColumnBlock* mat0 =
+        lazy_store->ResolveBlockColumn(0, 0, &transient, &memory_limited);
     ASSERT_NE(mat0, nullptr);
-    EXPECT_FALSE(scratch.memory_limited);
-    EXPECT_FALSE(scratch.transient.empty());
-    for (const auto& t : scratch.transient) {
+    EXPECT_FALSE(memory_limited);
+    const LSTableColumnBlock* mat1 =
+        lazy_store->ResolveBlockColumn(0, 1, &transient, &memory_limited);
+    ASSERT_NE(mat1, nullptr);
+    EXPECT_FALSE(memory_limited);
+    EXPECT_FALSE(transient.empty());
+    for (const auto& t : transient) {
       ASSERT_NE(t->memory_charge, nullptr);
       EXPECT_GT(t->memory_charge->Bytes(), 0U);
     }
     EXPECT_EQ(lazy_store->column_owners[0]->LazyDecodedBlockCount(), 0U);
     EXPECT_EQ(lazy_store->column_owners[1]->LazyDecodedBlockCount(), 0U);
-    ASSERT_EQ(mat0->row_count, 32768U);
-    EXPECT_EQ(mat0->columns[0].IntAt(0), 0);
-    EXPECT_EQ(mat0->columns[0].IntAt(12345), 12345);
-    EXPECT_EQ(mat0->columns[1].VarcharAt(12345), "row_12345");
-    scratch.transient.clear();
+    ASSERT_EQ(lazy_store->blocks[0].row_count, 32768U);
+    EXPECT_EQ(mat0->IntAt(0), 0);
+    EXPECT_EQ(mat0->IntAt(12345), 12345);
+    EXPECT_EQ(mat1->VarcharAt(12345), "row_12345");
+    transient.clear();
   }
   db->DeleteAll();
 }
@@ -2919,11 +2932,6 @@ TEST(TlcsFileTest, SparseVarcharForWidthsAndPointRowDecodePaths) {
       }));
   EXPECT_GT(cb_rows, 0U);
 
-  TlcsFile::DecodedBlock gathered;
-  const std::vector<slot_t> fixed_cols = {0, 1, 2, 3, 4, 5};
-  (void)tlcs->TryGatherMmapFixedColumns(0, fixed_cols, sparse_rows, schema,
-                                        &gathered);
-  EXPECT_TRUE(tlcs->GetOrComputeIntFrequencies(1, schema, true).HasValue());
   EXPECT_TRUE(tlcs->GetOrComputeVarcharBlockBounds(7, schema).HasValue());
   EXPECT_GE(tlcs->EvictDecodedCacheForTest(size_t{1} << 20), 0U);
 
@@ -3302,11 +3310,6 @@ TEST(TlcsFileTest,
         EXPECT_EQ(
             std::max(decoded.columns.size(), decoded.cached_columns.size()),
             6U);
-
-        const std::vector<slot_t> fixed_cols = {3, 5};
-        TlcsFile::DecodedBlock gathered;
-        std::ignore = tlcs->TryGatherMmapFixedColumns(b, fixed_cols, row_sub,
-                                                      schema, &gathered);
       }
 
       const std::vector<uint8_t> len_only = {0, 1, 1, 0, 0, 0};
@@ -4661,27 +4664,6 @@ TEST(TlcsFileTest,
   ASSERT_NE(view, nullptr);
   ASSERT_NE(view->memory_charge, nullptr);
   EXPECT_GT(view->memory_charge->Bytes(), 0U);
-
-  // Verify MaterializeBlockView clears stale slots and unrequested columns on
-  // scratch reuse.
-  auto mutable_view = std::const_pointer_cast<LSTableStore>(view);
-  mutable_view->is_block_lazy = true;
-  LSTableStore::LazyBlockScratch scratch;
-  const LSTablePageBlock* b0 = mutable_view->MaterializeBlockView(0, &scratch);
-  ASSERT_NE(b0, nullptr);
-  EXPECT_FALSE(b0->identity_slots);
-  EXPECT_EQ(b0->slots, (std::vector<slot_t>{5, 7}));
-  EXPECT_EQ(b0->columns[1].type, ValueType::kVarChar);
-
-  const std::array<slot_t, 1> only_col0 = {0};
-  const LSTablePageBlock* b1 =
-      mutable_view->MaterializeBlockView(1, &scratch, only_col0);
-  ASSERT_NE(b1, nullptr);
-  EXPECT_TRUE(b1->identity_slots);
-  EXPECT_TRUE(b1->slots.empty());
-  EXPECT_EQ(b1->columns[0].IntAt(0), 30);
-  EXPECT_EQ(b1->columns[1].type, ValueType::kNull);
-  EXPECT_EQ(b1->columns[1].dict, nullptr);
 }
 
 TEST(TlcsFileTest,

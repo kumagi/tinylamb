@@ -171,10 +171,6 @@ class LsmIndex {
                                                    std::string_view key,
                                                    bool ascending = true);
 
-  [[nodiscard]] StatusOr<std::vector<std::string>> ScanPartitionBoundaries(
-      Transaction& txn, std::string_view begin = "", std::string_view end = "",
-      size_t leaves_per_partition = 4) const;
-
   Status Destroy(Transaction& txn) const;
   void Dump(std::ostream& o, int indent = 0) const;
 

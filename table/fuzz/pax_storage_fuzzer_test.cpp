@@ -14,26 +14,19 @@
  * limitations under the License.
  */
 
-// Deterministic seed-corpus replay suite for the 10 table/fuzz/ storage
-// harnesses (row_codec, memcmp, pax_mutate, lsm_merge,
-// schema, chunk_footer, region_scheme, nullmap_varchar, footer_sections,
-// encode_agree). Generates the structured seed corpus in-memory and drives
-// each harness entry point directly under ctest.
+// Deterministic seed-corpus replay suite for the retained table/fuzz/ storage
+// harnesses (row_codec, memcmp). Generates the structured seed corpus in-memory
+// and drives each harness entry point directly under ctest.
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include "common/platform/process.hpp"
 #include "gtest/gtest.h"
-#include "table/fuzz/chunk_common_fuzzer_util.hpp"
 #include "table/fuzz/helpers_fuzzer_util.hpp"
-#include "table/fuzz/scheme_cases_fuzzer_util.hpp"
-#include "table/fuzz/str_cases_fuzzer_util.hpp"
 
 namespace tinylamb::fuzz {
 
@@ -70,18 +63,6 @@ class ScopedForceScheme {
 
  private:
   std::optional<std::string> previous_;
-};
-
-struct Rng {
-  uint64_t s;
-  explicit Rng(uint64_t seed) : s(seed == 0 ? 0x9E3779B97F4A7C15ULL : seed) {}
-  uint32_t Next() {
-    s ^= s << 13;
-    s ^= s >> 7;
-    s ^= s << 17;
-    return static_cast<uint32_t>(s >> 32);
-  }
-  uint32_t Below(uint32_t n) { return n == 0 ? 0 : Next() % n; }
 };
 
 std::vector<std::vector<uint8_t>> MakeRowCodecSeeds() {
@@ -145,126 +126,6 @@ TEST(PaxStorageFuzzerTest, MemcmpSeeds) {
                                   all_int64_min_interval.size()));
 }
 
-TEST(PaxStorageFuzzerTest, PaxMutateSeeds) {
-  Rng rng(0xA5A5C0DEU);
-  for (int i = 0; i < 24; ++i) {
-    std::vector<uint8_t> seed;
-    const size_t mask_len = 1 + rng.Below(48);
-    seed.reserve(mask_len + 9);
-    for (size_t k = 0; k < mask_len; ++k) {
-      seed.push_back(static_cast<uint8_t>(rng.Next() & 0xFFU));
-    }
-    const auto col = static_cast<uint8_t>(rng.Below(4));
-    const int64_t probe = static_cast<int64_t>(rng.Next()) * 1000;
-    seed.push_back(col);
-    const auto* p = reinterpret_cast<const uint8_t*>(&probe);
-    seed.insert(seed.end(), p, p + 8);
-    EXPECT_EQ(0, FuzzPaxMutateOneInput(seed.data(), seed.size()));
-  }
-  for (int variant = 0; variant < 2; ++variant) {
-    std::vector<uint8_t> seed(64, variant == 0 ? 0x00 : 0xFF);
-    const int64_t probe = variant == 0 ? 0 : -1;
-    seed.erase(seed.end() - 9, seed.end());
-    seed.push_back(0);  // col
-    const auto* p = reinterpret_cast<const uint8_t*>(&probe);
-    seed.insert(seed.end(), p, p + 8);
-    EXPECT_EQ(0, FuzzPaxMutateOneInput(seed.data(), seed.size()));
-  }
-}
-
-TEST(PaxStorageFuzzerTest, LsmMergeSeeds) {
-  Rng rng(0xBEEF0001U);
-  for (int nruns = 1; nruns <= 4; ++nruns) {
-    for (int variant = 0; variant < 6; ++variant) {
-      std::vector<uint8_t> seed;
-      // T4271: the fuzzer reads the 0x10 bit of data[0] as
-      // "reverse-run-merge path"; nruns-1 (0..3) never set it, so the
-      // deterministic corpus never exercised that path. Alternate it by
-      // variant (the reverse of one run is a no-op, keep those plain).
-      seed.push_back(static_cast<uint8_t>(
-          (nruns - 1) |
-          (((variant & 1) != 0)
-               ? 0x10
-               : 0)));  // NOLINT(readability-implicit-bool-conversion)
-      seed.push_back(static_cast<uint8_t>(variant));
-      for (int r = 0; r < nruns; ++r) {
-        const int n_keys = 1 + static_cast<int>(rng.Below(16));
-        seed.push_back(static_cast<uint8_t>(n_keys));
-        for (int k = 0; k < n_keys; ++k) {
-          int64_t id = 0;
-          switch (variant) {
-            case 0:
-              id = k;
-              break;
-            case 1:
-              id = (k % 7 == 3) ? -k : k;
-              break;
-            case 2:
-              id = 3;
-              break;
-            case 3:
-              id = 0x7FFFFFFFFFFFFFFFLL;
-              break;
-            case 4:
-              id = -k - 1;
-              break;
-            default:
-              id = static_cast<int64_t>(rng.Next());
-              break;
-          }
-          const auto* p = reinterpret_cast<const uint8_t*>(&id);
-          seed.insert(seed.end(), p, p + 8);
-        }
-      }
-      EXPECT_EQ(0, FuzzLsmMergeOneInput(seed.data(), seed.size()));
-    }
-  }
-}
-
-TEST(PaxStorageFuzzerTest, SchemaSeeds) {
-  Rng meta(0x5343U);
-  for (int i = 0; i < 12; ++i) {
-    for (const size_t sz : {size_t{64}, size_t{88}, size_t{160}}) {
-      std::vector<uint8_t> seed(sz, 0);
-      const uint64_t v = (static_cast<uint64_t>(meta.Next()) << 32) |
-                         static_cast<uint64_t>(meta.Next());
-      for (int b = 0; b < 8; ++b) {
-        seed[static_cast<size_t>(b)] =
-            static_cast<uint8_t>((v >> (8 * b)) & 0xFFU);
-      }
-      EXPECT_EQ(0, FuzzSchemaOneInput(seed.data(), seed.size()));
-    }
-  }
-}
-
-TEST(PaxStorageFuzzerTest, ChunkFooterSeeds) {
-  Rng rng(0x5EEDF00DU);
-  for (uint8_t target = 0; target < 7; ++target) {
-    for (uint8_t shape = 0; shape < 16; ++shape) {
-      for (int resign = 0; resign < 2; ++resign) {
-        std::vector<uint8_t> seed;
-        seed.push_back(shape);
-        seed.push_back(target);
-        seed.push_back(
-            static_cast<uint8_t>((static_cast<uint32_t>(resign) & 0x1U) |
-                                 ((static_cast<uint32_t>(shape) & 0x3U) << 1)));
-        seed.push_back(static_cast<uint8_t>(1U + rng.Below(6)));
-        for (int k = 0; k < 4; ++k) {
-          const uint32_t roll = rng.Next();
-          seed.push_back(static_cast<uint8_t>(roll));
-          seed.push_back(static_cast<uint8_t>(roll >> 8));
-          seed.push_back(static_cast<uint8_t>(roll >> 16));
-          seed.push_back(static_cast<uint8_t>(roll >> 24));
-        }
-        const auto probe = static_cast<int64_t>(rng.Next());
-        const auto* p = reinterpret_cast<const uint8_t*>(&probe);
-        seed.insert(seed.end(), p, p + 8);
-        EXPECT_EQ(0, FuzzChunkFooterOneInput(seed.data(), seed.size()));
-      }
-    }
-  }
-}
-
 TEST(PaxStorageFuzzerTest, ForceSchemeRestoresPreviousValue) {
   ScopedForceScheme outer("ORIGINAL");
   {
@@ -274,141 +135,6 @@ TEST(PaxStorageFuzzerTest, ForceSchemeRestoresPreviousValue) {
   }
   EXPECT_STREQ(::tinylamb::platform::GetEnv("TINYLAMB_FORCE_SCHEME"),
                "ORIGINAL");
-}
-
-TEST(PaxStorageFuzzerTest, EmptyRegionCountFoldReturnsCorrupt) {
-  const std::array<char, 8> empty{};
-  const auto bad = PaxChunk::ByteSliceNullAwareCount(
-      empty.data(), PaxChunk::Scheme::kPlain, 0, 8, nullptr,
-      PaxChunk::CompareOp::kEq, /*lit=*/2, empty.data());
-
-  ASSERT_FALSE(bad.HasValue());
-  EXPECT_EQ(bad.GetStatus().GetCode(), StatusCode::kCorrupt);
-}
-
-TEST(PaxStorageFuzzerTest, RegionSchemeSeeds) {
-  Rng rng(0xC0FFEE01U);
-  for (uint8_t kase = 0; kase < kSchemeCaseCount; ++kase) {
-    for (int resign = 0; resign < 2; ++resign) {
-      std::vector<uint8_t> seed;
-      seed.push_back(kase);
-      seed.push_back(static_cast<uint8_t>(rng.Below(5)));
-      seed.push_back(
-          static_cast<uint8_t>((static_cast<uint32_t>(resign) & 0x1U) |
-                               ((static_cast<uint32_t>(kase) & 0x3U) << 1)));
-      seed.push_back(static_cast<uint8_t>(1U + rng.Below(6)));
-      for (int k = 0; k < 4; ++k) {
-        const uint32_t roll = rng.Next();
-        seed.push_back(static_cast<uint8_t>(roll));
-        seed.push_back(static_cast<uint8_t>(roll >> 8));
-        seed.push_back(static_cast<uint8_t>(roll >> 16));
-        seed.push_back(static_cast<uint8_t>(roll >> 24));
-      }
-      const int64_t probe = static_cast<int64_t>(rng.Next()) % 4096;
-      const auto* p = reinterpret_cast<const uint8_t*>(&probe);
-      seed.insert(seed.end(), p, p + 8);
-      EXPECT_EQ(0, FuzzRegionSchemeOneInput(seed.data(), seed.size()));
-    }
-  }
-}
-
-TEST(PaxStorageFuzzerTest, NullmapVarcharSeeds) {
-  Rng rng(0xA0B0C0D0U);
-  for (uint8_t kase = 0; kase < kStrCaseCount; ++kase) {
-    for (uint8_t shape = 0; shape < 16; ++shape) {
-      for (int resign = 0; resign < 2; ++resign) {
-        std::vector<uint8_t> seed;
-        seed.push_back(kase);
-        seed.push_back(shape);
-        seed.push_back(
-            static_cast<uint8_t>((static_cast<uint32_t>(resign) & 0x1U) |
-                                 ((static_cast<uint32_t>(shape) & 0x3U) << 1)));
-        seed.push_back(static_cast<uint8_t>(1U + rng.Below(6)));
-        for (int k = 0; k < 4; ++k) {
-          const uint32_t roll = rng.Next();
-          seed.push_back(static_cast<uint8_t>(roll));
-          seed.push_back(static_cast<uint8_t>(roll >> 8));
-          seed.push_back(static_cast<uint8_t>(roll >> 16));
-          seed.push_back(static_cast<uint8_t>(roll >> 24));
-        }
-        const int64_t probe = static_cast<int64_t>(rng.Next()) % 4096;
-        const auto* p = reinterpret_cast<const uint8_t*>(&probe);
-        seed.insert(seed.end(), p, p + 8);
-        EXPECT_EQ(0, FuzzNullmapVarcharOneInput(seed.data(), seed.size()));
-      }
-    }
-  }
-}
-
-TEST(PaxStorageFuzzerTest, FooterSectionsSeeds) {
-  constexpr int kModes = 4;
-  for (const uint8_t shape : {0, 8, 15, 16, 32, 48}) {
-    const size_t section_count = FooterSectionCountForSeed(shape);
-    ASSERT_GT(section_count, 0U);
-    ASSERT_LE(section_count, 256U);
-    for (size_t sec = 0; sec < section_count; ++sec) {
-      for (int mode = 0; mode < kModes; ++mode) {
-        std::vector<uint8_t> seed(32, 0);
-        seed[0] = shape;
-        seed[1] = static_cast<uint8_t>(sec);
-        seed[2] = static_cast<uint8_t>(1 + (sec % 7));
-        seed[3] = static_cast<uint8_t>((sec * 3) % 64);
-        seed[4] = static_cast<uint8_t>(mode);
-        for (size_t k = 5; k < 8; ++k) {
-          seed[k] = static_cast<uint8_t>(sec + k);
-        }
-        const uint64_t probe = (static_cast<uint64_t>(sec) * 1000003ULL) +
-                               (static_cast<uint64_t>(mode) * 7919ULL);
-        for (int k = 0; k < 8; ++k) {
-          seed[24 + static_cast<size_t>(k)] =
-              static_cast<uint8_t>((probe >> (8 * k)) & 0xFFU);
-        }
-        EXPECT_EQ(0, FuzzFooterSectionsOneInput(seed.data(), seed.size()));
-      }
-    }
-  }
-}
-
-TEST(PaxStorageFuzzerTest, EncodeAgreeSeeds) {
-  Rng rng(0x5A0B1E00U);
-  const size_t force_choices = EncodeAgreeForceChoiceCount();
-  ASSERT_GT(force_choices, 0U);
-  ASSERT_LE(force_choices, 256U);
-  for (size_t force = 0; force < force_choices; ++force) {
-    for (const uint8_t count_idx :
-         {uint8_t{0}, uint8_t{3}, uint8_t{8}, uint8_t{14}, uint8_t{17}}) {
-      for (const uint8_t shape :
-           {uint8_t{0}, uint8_t{3}, uint8_t{8}, uint8_t{16}}) {
-        std::vector<uint8_t> seed;
-        seed.push_back(static_cast<uint8_t>(force));
-        seed.push_back(shape);
-        seed.push_back(count_idx);
-        for (int k = 0; k < 5; ++k) {
-          const uint32_t r = rng.Next();
-          seed.push_back(static_cast<uint8_t>(r));
-          seed.push_back(static_cast<uint8_t>(r >> 8));
-          seed.push_back(static_cast<uint8_t>(r >> 16));
-          seed.push_back(static_cast<uint8_t>(r >> 24));
-        }
-        const int64_t probe = static_cast<int64_t>(rng.Next()) % 4096;
-        const auto* p = reinterpret_cast<const uint8_t*>(&probe);
-        seed.insert(seed.end(), p, p + 8);
-        EXPECT_EQ(0, FuzzEncodeAgreeOneInput(seed.data(), seed.size()));
-      }
-    }
-  }
-}
-
-TEST(PaxStorageFuzzerTest, ChunkFooterCorruptVarcharSchemeDoesNotThrow) {
-  // Regression for chunk_footer_fuzzer crash where DecodeVarcharColumnRgInto
-  // called MoveString() on a null Value returned by VarcharRegionAt for an
-  // unknown/corrupt encoding scheme.
-  static constexpr std::array<uint8_t, 25> kCrashInput = {
-      0x0a, 0x25, 0x21, 0x32, 0x32, 0x34, 0x34, 0x10, 0x00,
-      0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x34,
-      0x37, 0x35, 0x38, 0x00, 0x09, 0x14, 0x32};
-
-  EXPECT_EQ(0, FuzzChunkFooterOneInput(kCrashInput.data(), kCrashInput.size()));
 }
 
 }  // namespace

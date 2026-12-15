@@ -52,24 +52,22 @@ and removed).
   `degree_linf_norm_` via `kTlcsStatsNormsMagic` on top of v4 optional
   `VectorColumnStatistics`); v4/v3/v2 remain decodable cleanly
   (`TINYLAMB_DISABLE_SUBLIME_SKETCH` disables Sublime Sketch collection).
-- `lstable_bridge.{hpp,cpp}`, `tlcs_file.{hpp,cpp}`, `sorted_run/`,
-  `pax_chunk/`, `fuzz/` — native `tinylamb`
-  LSM/PAX columnar storage components (`LSTableStore` reserved under
-  `MemoryPoolKind::kColumnar`, `TlcsFile` `kFormatVersion = 3` persistent
+- `lstable_bridge.{hpp,cpp}`, `tlcs_file.{hpp,cpp}`, `pax_chunk/`, `fuzz/` —
+  native `tinylamb` LSM/PAX columnar storage components (`LSTableStore` reserved
+  under `MemoryPoolKind::kColumnar`, `TlcsFile` `kFormatVersion = 3` persistent
   columnar files with `DirGroupMeta` directory groups, mmap `MmapReadContext`
   / paged `Pread` + bounded LRU cache, `DecodeBlockColumnsWithOptions`
   defaulting `allow_zero_copy_cache = true` — callers should read via
-  `.Column(i)` rather than direct `.columns[i]`, `SkipList`,
-  `SortedRun`, `PaxChunk` with 11 core codecs `kPlain` (0)..`kChimp128`
-  (10), `kPaxSchemeCount == 11`, after retiring 25 dominated codecs), plus
-  persistent `.hnsw.<first_pid>.<hex_lower_name>` HNSW vector index sidecars
-  (`table/table.cpp`, `database/database_files.cpp`), and 12 libFuzzer storage
-  harnesses (`row_codec_fuzzer`, `memcmp_fuzzer`, `pax_mutate_fuzzer`,
-  `lsm_merge_fuzzer`, `schema_fuzzer`, `chunk_footer_fuzzer`,
-  `region_scheme_fuzzer`, `nullmap_varchar_fuzzer`, `footer_sections_fuzzer`,
-  `encode_agree_fuzzer`, `tlcs_compression_fuzzer`, `tlcs_file_fuzzer`; the
-  first 10 are replayed in the GTest harness `pax_storage_fuzzer_test`). All
-  reside in `namespace tinylamb` and use
+  `.Column(i)` rather than direct `.columns[i]`; `PaxChunk::Scheme` 11 core
+  codecs `kPlain` (0)..`kChimp128` (10), `kPaxSchemeCount == 11`, and
+  `PaxNative*` block codecs used by `TlcsFile`; standalone `SortedRun`, the
+  `PaxChunk` container, `TryReadIntegerKeyCounts`, `FindCachedIntegerKeyCounts`,
+  and the 8 container-only fuzzers were retired in Wave 9c), plus persistent
+  `.hnsw.<first_pid>.<hex_lower_name>` HNSW vector index sidecars
+  (`table/table.cpp`, `database/database_files.cpp`), and 4 libFuzzer storage
+  harnesses (`row_codec_fuzzer`, `memcmp_fuzzer`, `tlcs_compression_fuzzer`,
+  `tlcs_file_fuzzer`; `row_codec_fuzzer` and `memcmp_fuzzer` are replayed in
+  `pax_storage_fuzzer_test`). All reside in `namespace tinylamb` and use
   `common/` and `type/` directly.
   `TlcsFile`'s `cache_mu_`, `dir_cache_mu_`, `resident_mu_`,
   `varchar_bounds_mu_` and `cache_reclaim_bridge_->mu` are independent leaf
@@ -113,20 +111,3 @@ collected statistic. These estimators do not change the serialized format.
 `ClusteringStrength()` derives direction-independent range-I/O locality from the
 stored adjacency fraction. Keep it separate from `Correlation() == 1`, the
 ascending-order proof used by FullScanPlan with the layout-generation gate.
-
-`TryReadIntegerKeyCounts` is a bounded exact physical projection for unfiltered
-integer join keys, independent of SQL text and dimension values. One entry
-(up to 1 MiB) per caller thread stores a dense-domain histogram and page LSNs.
-Every call holds a table lease, checks the complete row-page chain, and under
-each page latch requires no MVCC chains and unchanged LSNs; a stable layout
-generation brackets the pass. Old snapshots, pending writes, runtime undo,
-unpublished tails, different domains and incarnations must never reuse a
-stale histogram. Failure to prove visibility/freshness returns null so the
-caller uses the ordinary snapshot scan. This is not optimizer statistics.
-
-`FindCachedIntegerKeyCounts` uses the saved page list for that same validation
-instead of first building another morsel list. It follows/checks every current
-next-page link, requires the chain to finish at zero, checks PageLSN and MVCC
-under each latch, and checks layout generation before/after. It returns null
-on a miss and cannot build a histogram. This avoids a duplicate page-pool walk
-without treating the saved page list alone as a freshness proof.

@@ -20,19 +20,6 @@ size_t CountRuns(const std::vector<int64_t>& vals) {
   return runs;
 }
 
-uint64_t HistogramBin(int64_t v, int64_t mn, int64_t mx, uint64_t B) {
-  const uint64_t span = static_cast<uint64_t>(mx) - static_cast<uint64_t>(mn);
-  if (span == 0) {
-    return 0;
-  }
-  using U128 = platform::UInt128;
-  const U128 num =
-      static_cast<U128>(static_cast<uint64_t>(v) - static_cast<uint64_t>(mn)) *
-      B;
-  return std::min(static_cast<uint64_t>(num / (static_cast<U128>(span) + 1)),
-                  B - 1);
-}
-
 double Chimp128Double(uint64_t bits) { return std::bit_cast<double>(bits); }
 uint64_t Chimp128Bits(double value) { return std::bit_cast<uint64_t>(value); }
 
@@ -183,25 +170,6 @@ bool DecodeChimp128Block(const Chimp128Block& block, uint64_t* output) {
   return br.bitpos == block.code_bits &&
          (tail_mask == 0 ||
           (static_cast<uint8_t>(block.stream[sbytes - 1]) & tail_mask) == 0);
-}
-
-bool Chimp128MetadataMatches(const Chimp128Region& region) {
-  std::array<uint64_t, kChimp128BlockRows> decoded{};
-  for (uint32_t bi = 0; bi < region.block_count; ++bi) {
-    const Chimp128Block& b = region.blocks[bi];
-    uint64_t mn = 0, mx = 0, sum_bits = 0;
-    bool has_num = false, num_meta = false;
-    if (!DecodeChimp128Block(b, decoded.data())) {
-      return false;
-    }
-    ComputeChimp128BlockMetadata(decoded.data(), b.rows, &mn, &mx, &sum_bits,
-                                 &has_num, &num_meta);
-    if (sum_bits != b.sum || num_meta != b.numeric_metadata ||
-        (num_meta && (!has_num || mn != b.minimum || mx != b.maximum))) {
-      return false;
-    }
-  }
-  return true;
 }
 
 double AlpFactorOf(int exp) {

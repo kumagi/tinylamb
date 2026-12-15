@@ -187,53 +187,6 @@ TEST_F(LsmIndexTest, UnboundedKeyAndValueSizes) {
   ASSERT_SUCCESS(txn.PreCommit());
 }
 
-TEST_F(LsmIndexTest, MemTableFlushAndCompactionWithPartitionBoundaries) {
-  Transaction txn = tm_->Begin();
-  ASSIGN_OR_ASSERT_FAIL(LsmIndex, idx, LsmIndex::Open(txn));
-
-  // Insert 5000 keys to trigger MemTable flushes into immutable sorted runs.
-  for (int i = 0; i < 5000; ++i) {
-    std::array<char, 16> buf{};
-    ASSERT_GT(std::snprintf(buf.data(), buf.size(), "key_%05d", i), 0);
-    ASSERT_SUCCESS(idx.Insert(txn, buf.data(), "val_" + std::to_string(i)));
-  }
-
-  ASSIGN_OR_ASSERT_FAIL(std::vector<std::string>, boundaries,
-                        idx.ScanPartitionBoundaries(txn, "", "", 1));
-  EXPECT_GE(boundaries.size(), 4U);
-  for (size_t i = 1; i < boundaries.size(); ++i) {
-    EXPECT_LT(boundaries[i - 1], boundaries[i]);
-  }
-
-  ASSERT_SUCCESS(txn.PreCommit());
-}
-
-TEST_F(LsmIndexTest, PartitionBoundariesPropagateScanFailure) {
-  pm_->SetBufferPoolLimitBytesForTest(1U << 20);
-  auto writer = tm_->Begin();
-  ASSIGN_OR_ASSERT_FAIL(LsmIndex, idx, LsmIndex::Open(writer));
-  for (int i = 0; i < 1000; ++i) {
-    ASSERT_SUCCESS(
-        idx.Insert(writer, "key" + std::to_string(i), std::string(256, 'x')));
-  }
-  ASSERT_SUCCESS(writer.PreCommit());
-  pm_->FlushLsmBuffersForTest(idx.Root());
-  bool truncated_lsm = false;
-  for (const auto& entry : std::filesystem::directory_iterator(".")) {
-    const std::string fname = entry.path().filename().string();
-    if (fname.starts_with(prefix_ + ".db.lsm.")) {
-      std::filesystem::resize_file(entry.path(), 0);
-      truncated_lsm = true;
-    }
-  }
-  ASSERT_TRUE(truncated_lsm);
-
-  auto reader = tm_->Begin();
-  auto boundaries = idx.ScanPartitionBoundaries(reader, "", "", 1);
-  EXPECT_EQ(boundaries.GetStatus(), Status::kCorrupt);
-  ASSERT_SUCCESS(reader.Abort());
-}
-
 TEST_F(LsmIndexTest, AbortRevertsUncommittedMutations) {
   page_id_t root = 0;
   {
@@ -384,28 +337,6 @@ TEST_F(LsmIndexTest, IndexAndIndexSchemaMetadataOperations) {
   // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
   oss_bad_mode << static_cast<IndexMode>(99);
   EXPECT_EQ(oss_bad_mode.str(), "Invalid(99)");
-}
-
-TEST_F(LsmIndexTest,
-       ScanPartitionBoundariesHandlesHugeLeavesPerPartitionWithoutTrap) {
-  auto txn = tm_->Begin();
-  ASSIGN_OR_ASSERT_FAIL(LsmIndex, index, LsmIndex::Open(txn));
-
-  const size_t wrap_leaves = size_t{1} << 57;
-  ASSIGN_OR_ASSERT_FAIL(
-      std::vector<std::string>, empty_bounds,
-      index.ScanPartitionBoundaries(txn, "", "", wrap_leaves));
-  EXPECT_TRUE(empty_bounds.empty());
-
-  ASSERT_SUCCESS(index.Insert(txn, "a", "1"));
-  ASSERT_SUCCESS(index.Insert(txn, "b", "2"));
-
-  ASSIGN_OR_ASSERT_FAIL(
-      std::vector<std::string>, nonempty_bounds,
-      index.ScanPartitionBoundaries(txn, "", "", wrap_leaves));
-  EXPECT_TRUE(nonempty_bounds.empty());
-
-  ASSERT_SUCCESS(txn.PreCommit());
 }
 
 TEST_F(LsmIndexTest, MovedFromLsmIndexIteratorIsInvalid) {

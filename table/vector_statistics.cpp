@@ -285,52 +285,6 @@ Status VectorColumnStatistics::AccumulateHistogramRow(
   return Status::kSuccess;
 }
 
-StatusOr<VectorColumnStatistics> VectorColumnStatistics::Build(
-    uint16_t dim, const std::vector<std::optional<std::string_view>>& payloads,
-    size_t byte_budget, uint64_t seed, size_t max_sample_rows) {
-  RETURN_IF_FAIL(ValidateVectorDim(dim));
-  VectorColumnStatistics stats;
-  stats.dim = dim;
-  const size_t max_k = MaxCentroidsForBudget(byte_budget, dim);
-  if (max_k > 0 && max_sample_rows > 0 && !payloads.empty()) {
-    std::mt19937_64 rng(seed);
-    std::vector<std::vector<float>> samples;
-    samples.reserve(std::min(payloads.size(), max_sample_rows));
-    std::vector<float> tmp;
-    uint64_t seen = 0;
-    for (const auto& opt : payloads) {
-      if (!opt.has_value()) {
-        continue;
-      }
-      std::vector<float> u;
-      ASSIGN_OR_RETURN(bool, nz,
-                       DecodeAndNormalize(dim, *opt, &tmp, &u, kBuildDimErr));
-      if (!nz) {
-        continue;
-      }
-      if (samples.size() < max_sample_rows) {
-        samples.push_back(std::move(u));
-      } else if (const uint64_t j =
-                     std::uniform_int_distribution<uint64_t>(0, seen)(rng);
-                 j < max_sample_rows) {
-        samples[static_cast<size_t>(j)] = std::move(u);
-      }
-      ++seen;
-    }
-    PopulateCentroids(dim, samples, max_k, &rng, &stats);
-  }
-
-  for (const auto& opt : payloads) {
-    RETURN_IF_FAIL(stats.AccumulateRow(opt));
-  }
-  if (!stats.centroids.empty()) {
-    for (const auto& opt : payloads) {
-      RETURN_IF_FAIL(stats.AccumulateHistogramRow(opt));
-    }
-  }
-  return stats;
-}
-
 double VectorColumnStatistics::EstimateCosineRangeSelectivity(
     std::span<const float> query, double cosine_threshold) const {
   if (total_rows == 0 || query.size() != dim || std::isnan(cosine_threshold) ||

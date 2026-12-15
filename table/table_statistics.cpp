@@ -1690,28 +1690,6 @@ double ColumnStats::DegreeLinfNorm() const {
                                                                      : 0.0;
 }
 
-double ColumnStats::EstimateLpJoinUpperBound(const ColumnStats& other,
-                                             bool null_safe) const {
-  const double l1_l = Dbl(non_null_count_), l1_r = Dbl(other.non_null_count_);
-  const double null_pairs =
-      null_safe ? Dbl(null_count_) * Dbl(other.null_count_) : 0.0;
-  if (l1_l == 0.0 || l1_r == 0.0) {
-    return null_pairs;
-  }
-  double bound = l1_l * l1_r;
-  if (const double linf_r = other.DegreeLinfNorm(); linf_r > 0.0) {
-    bound = std::min(bound, l1_l * linf_r);
-  }
-  if (const double linf_l = DegreeLinfNorm(); linf_l > 0.0) {
-    bound = std::min(bound, linf_l * l1_r);
-  }
-  if (const double l2_l = DegreeL2Norm(), l2_r = other.DegreeL2Norm();
-      l2_l > 0.0 && l2_r > 0.0) {
-    bound = std::min(bound, l2_l * l2_r);
-  }
-  return bound + null_pairs;
-}
-
 double TableStatistics::EstimateDistinctRows(
     const std::vector<size_t>& columns) const {
   if (row_count_ == 0) {

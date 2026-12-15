@@ -33,7 +33,6 @@
 #include "common/platform/int128_conversion.hpp"
 #include "common/status_or.hpp"
 #include "table/pax_chunk/pax_chunk.hpp"
-#include "table/sorted_run/sorted_run.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -198,39 +197,6 @@ constexpr size_t kMaxModeKeys = 4096;
 constexpr size_t kMaxIdxDistinct = 64;
 
 inline uint64_t XorMix64(uint64_t h) { return Fmix64(h); }
-inline uint64_t XorHash64(int64_t v, uint32_t seed) {
-  return XorMix64(static_cast<uint64_t>(v) +
-                  (static_cast<uint64_t>(seed) * 0x9E3779B97F4A7C15ULL));
-}
-inline uint64_t XorRotL(uint64_t x, int r) {
-  return (x << r) | (x >> (64 - r));
-}
-inline bool XorCellMatches(const XorCell& cell, int64_t value) noexcept {
-  const size_t m = cell.table.size();
-  const uint64_t h = XorHash64(value, cell.seed);
-  return m != 0 && static_cast<uint8_t>(cell.table[h % m] ^
-                                        cell.table[XorRotL(h, 21) % m] ^
-                                        cell.table[XorRotL(h, 42) % m]) ==
-                       static_cast<uint8_t>(h & 0xFFU);
-}
-
-class FastMod64 {
- public:
-  explicit FastMod64(uint64_t m)
-      : divisor_(m), reciprocal_(m <= 1 ? 0 : (~0ULL / m)) {}
-  uint32_t operator()(uint64_t n) const {
-    if (divisor_ <= 1) {
-      return 0;
-    }
-    const auto q = static_cast<uint64_t>(
-        (static_cast<platform::UInt128>(reciprocal_) * n) >> 64);
-    const uint64_t r = n - (q * divisor_);
-    return static_cast<uint32_t>(r >= divisor_ ? r - divisor_ : r);
-  }
-
- private:
-  uint64_t divisor_, reciprocal_;
-};
 
 class FlatMapI64 {
  public:
@@ -477,56 +443,6 @@ struct AdaptiveEnv {
   bool force_plain, no_new_schemes;
   const char* forced_scheme;
 };
-
-inline bool TestMsbBit(const uint8_t* bmp, uint32_t row) noexcept {
-  return ((static_cast<unsigned>(bmp[row >> 3]) >> (7U - (row & 7U))) & 1U) !=
-         0;
-}
-
-inline void SetLsbBit(uint64_t* bits, uint32_t row) noexcept {
-  bits[row >> 6] |= uint64_t{1} << (row & 63U);
-}
-
-inline bool FooterArraysValid(const PaxChunk::Footer& f) noexcept {
-  const size_t cells = static_cast<size_t>(f.row_group_count) * f.column_count;
-  return f.row_counts.size() >= f.row_group_count &&
-         f.column_offsets.size() >= cells &&
-         f.encodings.size() >= f.column_offsets.size() &&
-         f.params.size() >= f.column_offsets.size();
-}
-
-inline size_t ChunkDataEnd(const PaxChunk::Footer& f,
-                           const std::vector<char>& data) noexcept {
-  return data.size() > static_cast<size_t>(f.footer_size) + 4
-             ? data.size() - f.footer_size - 4
-             : 0;
-}
-
-TINYLAMB_ALWAYS_INLINE bool ResolveCellRegionSpan(
-    const PaxChunk::Footer& f, size_t off_idx, size_t data_end,
-    const std::vector<char>& data, const char** region_out,
-    const char** region_end_out) noexcept {
-  if (off_idx >= f.column_offsets.size() || off_idx >= f.encodings.size() ||
-      off_idx >= f.params.size()) {
-    return false;
-  }
-  const size_t off = f.column_offsets[off_idx];
-  if (off > data_end) {
-    return false;
-  }
-  const char* region = data.data() + off;
-  const char* region_end = nullptr;
-  if (off_idx + 1 < f.column_offsets.size() &&
-      f.column_offsets[off_idx + 1] <= data_end) {
-    const size_t succ = f.column_offsets[off_idx + 1];
-    region_end = (succ > off) ? data.data() + succ : region;
-  } else {
-    region_end = (data_end > 0) ? data.data() + data_end : region;
-  }
-  *region_out = region;
-  *region_end_out = region_end;
-  return true;
-}
 
 struct ParsedDictHeader {
   uint16_t ncodes = 0;
@@ -782,7 +698,6 @@ inline bool WalkRleRuns(const char* region, const char* reg_end, uint32_t runs,
 }
 
 size_t CountRuns(const std::vector<int64_t>& vals);
-uint64_t HistogramBin(int64_t v, int64_t mn, int64_t mx, uint64_t B);
 double Chimp128Double(uint64_t bits);
 uint64_t Chimp128Bits(double value);
 void ComputeChimp128BlockMetadata(const uint64_t* rows, uint32_t count,
@@ -792,17 +707,12 @@ void ComputeChimp128BlockMetadata(const uint64_t* rows, uint32_t count,
 bool ParseChimp128Region(const char* region, uint32_t n, uint32_t param,
                          const char* end, Chimp128Region* out);
 bool DecodeChimp128Block(const Chimp128Block& block, uint64_t* output);
-bool Chimp128MetadataMatches(const Chimp128Region& region);
 double AlpFactorOf(int exp);
 bool InnerSchemeOk(uint8_t s);
 int64_t Int64AtBitWeave(const char* r, uint32_t unused0, uint32_t unused1,
                         uint32_t idx, const char* region_end);
-int64_t Int64AtFast(const char* r, Scheme s, uint32_t param, uint32_t n,
-                    uint32_t idx, const char* region_end);
 int64_t Int64RegionAt(const char* r, Scheme s, uint32_t param, uint32_t n,
                       uint32_t idx, const char* region_end);
-bool CellIsNull(const PaxChunk::Footer& f, uint32_t g, uint32_t c,
-                uint32_t local);
 bool DecodeInnerI64All(const char* r, uint8_t scheme, uint32_t param,
                        uint32_t cnt, const char* end, int64_t* out);
 bool DecodeCascadeI64All(const char* region, Scheme s, uint32_t param,
@@ -810,10 +720,7 @@ bool DecodeCascadeI64All(const char* region, Scheme s, uint32_t param,
 void DecodeInt64RegionFast(const char* region, const char* region_end, Scheme s,
                            uint32_t prm, uint32_t rc, int64_t* out);
 Value VarcharRegionAt(const char* r, Scheme s, uint32_t param, uint32_t n,
-                      uint32_t idx, const char* region_end,
-                      const FsstDecodeView* fsst_view = nullptr);
-bool RegionLowerBound(const char* r, Scheme s, uint32_t param, uint32_t n,
-                      int64_t key, uint32_t* pos, const char* region_end);
+                      uint32_t idx, const char* region_end);
 EncodedCol EncConstI64(int64_t v);
 EncodedCol EncRleI64(const std::vector<int64_t>& vals,
                      size_t budget = kNoEncodeBudget);
@@ -831,9 +738,6 @@ EncodedCol EncBitWeaveI64(const std::vector<int64_t>& vals,
                           size_t budget = kNoEncodeBudget);
 EncodedCol EncChimp128F64(const std::vector<uint64_t>& bits);
 EncodedCol EncAlpF64(const std::vector<uint64_t>& bits);
-void BuildCellsInto(const SortedRun::Entry& e, const std::vector<char>& blob,
-                    const Schema& sc, const std::vector<ValueType>& col_types,
-                    size_t row_idx, RgCells* out);
 void ProfileRowGroup(std::span<const Row> group_rows, const Schema& sc,
                      std::vector<RgColumnProfile>& prof,
                      std::vector<FlatMapI64>& col_freq,

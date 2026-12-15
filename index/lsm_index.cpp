@@ -502,29 +502,6 @@ LsmIndexIterator LsmIndex::BeginNonUniqueKey(Transaction& txn,
                ascending);
 }
 
-StatusOr<std::vector<std::string>> LsmIndex::ScanPartitionBoundaries(
-    Transaction& txn, std::string_view begin, std::string_view end,
-    size_t leaves_per_partition) const {
-  constexpr size_t kKeysPerVirtualLeaf = 128;
-  const size_t clamped_leaves =
-      std::min(std::max<size_t>(1, leaves_per_partition),
-               std::numeric_limits<size_t>::max() / kKeysPerVirtualLeaf);
-  const size_t step = clamped_leaves * kKeysPerVirtualLeaf;
-  auto cursor = txn.GetPageManager()->OpenLsmScanCursor(root_, begin, end, &txn,
-                                                        /*ascending=*/true);
-  std::vector<std::string> boundaries;
-  std::pair<std::string, std::string> entry;
-  for (size_t index = 0; cursor->Next(&entry); ++index) {
-    if (index >= step && (index % step) == 0 &&
-        (begin.empty() || entry.first > begin) &&
-        (boundaries.empty() || entry.first > boundaries.back())) {
-      boundaries.push_back(std::move(entry.first));
-    }
-  }
-  RETURN_IF_FAIL(cursor->status());
-  return boundaries;
-}
-
 Status LsmIndex::Destroy(Transaction& txn) const {
   return txn.GetPageManager()->LsmDestroy(txn, root_);
 }

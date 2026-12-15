@@ -148,12 +148,6 @@ struct SimdBackend {
   static Vec32 Slli32(Vec32 v) noexcept {
     return vshlq_n_u32(v, S);
   }
-  static Vec32 Srl32(Vec32 v, unsigned s) noexcept {
-    return vshlq_u32(v, vdupq_n_s32(-static_cast<int32_t>(s)));
-  }
-  static Vec32 Sll32(Vec32 v, unsigned s) noexcept {
-    return vshlq_u32(v, vdupq_n_s32(static_cast<int32_t>(s)));
-  }
   static Vec32 And32(Vec32 a, Vec32 b) noexcept { return vandq_u32(a, b); }
   static Vec32 Or32(Vec32 a, Vec32 b) noexcept { return vorrq_u32(a, b); }
   static Vec64 Extract64(const uint8_t* w0, const uint8_t* w1, unsigned off,
@@ -194,21 +188,6 @@ struct SimdBackend {
       out_p[1] = static_cast<int64_t>(base_u + (t[1] * stride));
     }
   }
-  static void FilterAppend(Vec32 v, uint32_t ulo, uint32_t uhi,
-                           uint32_t row_base, uint32_t* out_rows,
-                           size_t& out_n) noexcept {
-    const Vec32 cmp =
-        vandq_u32(vcgeq_u32(v, Set32(ulo)), vcleq_u32(v, Set32(uhi)));
-    if (vmaxvq_u32(cmp) != 0U) {
-      alignas(16) uint32_t m[4];
-      vst1q_u32(m, cmp);
-      for (uint32_t k = 0; k < 4U; ++k) {
-        if (m[k] != 0U) {
-          out_rows[out_n++] = row_base + k;
-        }
-      }
-    }
-  }
 };
 #elif TINYLAMB_FASTLANES_AVX512 || TINYLAMB_FASTLANES_AVX2
 struct SimdBackend {
@@ -229,18 +208,6 @@ struct SimdBackend {
   }
   static Vec CvtHi(Vec v) noexcept {
     return _mm512_cvtepu32_epi64(_mm512_extracti64x4_epi64(v, 1));
-  }
-  static void FilterAppend(Vec v, uint32_t ulo, uint32_t uhi, uint32_t row_base,
-                           uint32_t* out_rows, size_t& out_n) noexcept {
-    const __mmask16 km = _mm512_cmp_epu32_mask(_mm512_sub_epi32(v, Set32(ulo)),
-                                               Set32(uhi - ulo), _MM_CMPINT_LE);
-    if (km != 0U) {
-      const Vec vlanes = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
-                                           12, 13, 14, 15);
-      _mm512_mask_compressstoreu_epi32(
-          out_rows + out_n, km, _mm512_add_epi32(Set32(row_base), vlanes));
-      out_n += static_cast<size_t>(std::popcount(static_cast<uint32_t>(km)));
-    }
   }
 #else
 #define TL_MM(fn) _mm256_##fn
@@ -264,21 +231,6 @@ struct SimdBackend {
   static Vec CvtHi(Vec v) noexcept {
     return _mm256_cvtepu32_epi64(_mm256_extracti128_si256(v, 1));
   }
-  static void FilterAppend(Vec v, uint32_t ulo, uint32_t uhi, uint32_t row_base,
-                           uint32_t* out_rows, size_t& out_n) noexcept {
-    const Vec vsign = Set32(0x80000000U);
-    const Vec gt = _mm256_cmpgt_epi32(
-        _mm256_xor_si256(_mm256_sub_epi32(v, Set32(ulo)), vsign),
-        Set32((uhi - ulo) ^ 0x80000000U));
-    uint32_t m =
-        (~static_cast<uint32_t>(_mm256_movemask_ps(_mm256_castsi256_ps(gt)))) &
-        0xFFU;
-    while (m != 0U) {
-      const auto bit = static_cast<uint32_t>(std::countr_zero(m));
-      m &= m - 1U;
-      out_rows[out_n++] = row_base + bit;
-    }
-  }
 #endif
   using Vec32 = Vec;
   using Vec64 = Vec;
@@ -293,12 +245,6 @@ struct SimdBackend {
   template <unsigned S>
   static Vec Slli32(Vec v) noexcept {
     return TL_MM(slli_epi32)(v, S);
-  }
-  static Vec Srl32(Vec v, unsigned s) noexcept {
-    return TL_MM(srl_epi32)(v, _mm_cvtsi32_si128(static_cast<int>(s)));
-  }
-  static Vec Sll32(Vec v, unsigned s) noexcept {
-    return TL_MM(sll_epi32)(v, _mm_cvtsi32_si128(static_cast<int>(s)));
   }
   static Vec And32(Vec a, Vec b) noexcept { return TL_AND(a, b); }
   static Vec Or32(Vec a, Vec b) noexcept { return TL_OR(a, b); }
@@ -353,24 +299,6 @@ struct SimdBackend {
 #undef TL_MM
 #undef TL_AND
 #undef TL_OR
-};
-#else
-struct SimdBackend {
-  using Vec32 = uint32_t;
-  static constexpr uint32_t kLanes32 = 1U;
-  static Vec32 Load32(const uint8_t* p) noexcept { return LoadLe<uint32_t>(p); }
-  static Vec32 Set32(uint32_t x) noexcept { return x; }
-  static Vec32 Srl32(Vec32 v, unsigned s) noexcept { return v >> s; }
-  static Vec32 Sll32(Vec32 v, unsigned s) noexcept { return v << s; }
-  static Vec32 And32(Vec32 a, Vec32 b) noexcept { return a & b; }
-  static Vec32 Or32(Vec32 a, Vec32 b) noexcept { return a | b; }
-  static void FilterAppend(Vec32 v, uint32_t ulo, uint32_t uhi,
-                           uint32_t row_base, uint32_t* out_rows,
-                           size_t& out_n) noexcept {
-    if (v >= ulo && v <= uhi) {
-      out_rows[out_n++] = row_base;
-    }
-  }
 };
 #endif
 
@@ -501,38 +429,6 @@ uint64_t UnpackOneFromTile1024(const uint8_t* tile_src, unsigned bw,
   }
   return bw <= 32U ? UnpackOneImpl<uint32_t, 32U>(tile_src, bw, local_idx)
                    : UnpackOneImpl<uint64_t, 16U>(tile_src, bw, local_idx);
-}
-
-size_t FilterRangeTile1024U32(const uint8_t* tile_src, unsigned bw,
-                              uint32_t ulo, uint32_t uhi, uint32_t base_row,
-                              uint32_t* out_rows) noexcept {
-  if (bw == 0 || bw > 32U || ulo > uhi) {
-    return 0;
-  }
-  const auto vmask = SimdBackend::Set32(BitMask<uint32_t>(bw));
-  size_t out_n = 0;
-  for (uint32_t step = 0; step < 32U; ++step) {
-    const uint32_t bit_pos = step * bw;
-    const unsigned off = bit_pos & 31U;
-    const uint8_t* w0 = tile_src + (static_cast<size_t>(bit_pos >> 5U) * 128U);
-    const uint32_t row_base = base_row + (step * 32U);
-    const bool split = (off + bw > 32U);
-    for (uint32_t g = 0; g < 32U; g += SimdBackend::kLanes32) {
-      const size_t boff = size_t{g} * 4U;
-      auto v = SimdBackend::Load32(w0 + boff);
-      if (bw != 32U) {
-        v = SimdBackend::Srl32(v, off);
-        if (split) {
-          v = SimdBackend::Or32(
-              v, SimdBackend::Sll32(SimdBackend::Load32(w0 + 128U + boff),
-                                    32U - off));
-        }
-        v = SimdBackend::And32(v, vmask);
-      }
-      SimdBackend::FilterAppend(v, ulo, uhi, row_base + g, out_rows, out_n);
-    }
-  }
-  return out_n;
 }
 
 }  // namespace tinylamb::fastlanes

@@ -296,7 +296,6 @@ class FullScanIterator : public IteratorBase {
   [[nodiscard]] bool EnsureStubBlockColumns(
       uint32_t block_idx, page_id_t pid, std::span<const slot_t> columns,
       std::span<const uint32_t> surviving_rows = {}) const;
-  [[nodiscard]] bool StubRowMatches(uint32_t row) const noexcept;
   void EnsureStubRowMaterialized() const;
   size_t DecodeStubBlockBatch(TypedCellBatch* batch, size_t count_offset,
                               size_t max_rows);

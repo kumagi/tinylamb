@@ -367,16 +367,6 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
     return col < dict_kinds_.size() ? dict_kinds_[col] : TlcsDictKind::kNone;
   }
 
-  struct IntFrequencies {
-    std::optional<int64_t> first_value;
-    std::vector<uint64_t> counts;
-  };
-  // Exact non-NULL counts indexed by dictionary code or by value minus
-  // first_value. The summary belongs to this immutable file.
-  [[nodiscard]] StatusOr<std::shared_ptr<const IntFrequencies>>
-  GetOrComputeIntFrequencies(slot_t col, const Schema& schema,
-                             bool allow_dense_range) const;
-
   [[nodiscard]] uint32_t FindBlockIndex(page_id_t pid) const noexcept;
 
   [[nodiscard]] bool BlockMatchesZoneMaps(
@@ -418,18 +408,6 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
       std::span<const uint32_t> varchar_rows = {},
       bool allow_zero_copy_cache = true,
       MmapReadContext* read_ctx = nullptr) const;
-
-  // Sparse O(|rows|) direct gather from resident mmap for fixed-width numeric
-  // encodings (kFor, kRawDouble, non-varchar kNarrowDict). Returns true on
-  // success (populating `out->columns[i]` with `rows.size()` dense entries),
-  // or false if mmap is unavailable or any requested column requires full
-  // block decode.
-  // Lean proof: lean/TinylambOpt/VectorizedJoinAndPruning.lean
-  //   (gather_decode_commutes)
-  [[nodiscard]] bool TryGatherMmapFixedColumns(
-      uint32_t block_idx, std::span<const slot_t> column_ids,
-      std::span<const uint32_t> rows, const Schema& schema, DecodedBlock* out,
-      std::vector<uint8_t>* io_scratch = nullptr) const;
 
   [[nodiscard]] uint32_t DirGroupCount() const noexcept {
     return static_cast<uint32_t>(dir_groups_.size());
@@ -688,8 +666,6 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   mutable std::list<uint32_t> encoded_cache_lru_;
   mutable std::unordered_map<uint32_t, CachedEncodedBlock> encoded_cache_map_;
   mutable size_t encoded_cache_bytes_{0};
-  mutable std::unordered_map<slot_t, std::shared_ptr<const IntFrequencies>>
-      int_frequencies_;
 
   mutable std::mutex varchar_bounds_mu_;
   mutable std::unordered_map<
@@ -791,16 +767,6 @@ struct PendingTlcsCommit {
                                       const std::vector<page_id_t>& stub_pids,
                                       uint64_t final_layout_generation,
                                       const std::string& final_path);
-
-// Convenience helper for tests/callers: streams `table` into `final_path`
-// without touching `PageManager`, borrowing a unique prefix of `old_pids` as
-// synthetic block ids. Because blocks pack up to `kMaxColumnarRows` across
-// chain pages (and pages are not stub-replaced), block ids are unique keys
-// only, not a 1:1 page-to-block content mapping.
-[[nodiscard]] Status WriteTableToTlcsReadOnly(Transaction& txn,
-                                              const Table& table,
-                                              const TlcsFile* existing_tlcs,
-                                              const std::string& final_path);
 
 // Parses TINYLAMB_TLCS_ZSTD_LEVEL ("1".."19"); returns the default (3) for
 // null, empty, signed, whitespace-padded, non-numeric, or out-of-range strings.

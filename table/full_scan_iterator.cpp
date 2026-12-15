@@ -2889,14 +2889,6 @@ void FullScanIterator::ComputeStubBlockMatches(uint32_t start_row) {
   }
 }
 
-bool FullScanIterator::StubRowMatches(uint32_t row) const noexcept {
-  if (stub_cache_ == nullptr) {
-    return false;
-  }
-  return MatchColumnarRow(
-      row, [&](slot_t col_idx) { return stub_cache_->ColumnPtr(col_idx); });
-}
-
 void FullScanIterator::EnsureStubRowMaterialized() const {
   if (stub_row_materialized_ ||
       stub_block_idx_ == LSTableStore::kInvalidBlockIndex) {

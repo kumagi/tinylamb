@@ -220,18 +220,6 @@ TempTableRegistryMap& TempTableRegistry(uint64_t db_instance_id) {
       });
 }
 
-const TempTableRegistryMap* FindTempTableRegistry(uint64_t db_instance_id) {
-  return WithSessionScope(
-      tl_temp_table_session_scope, /*create_zero=*/false,
-      [db_instance_id](DbTempTableMap* db_maps) -> const TempTableRegistryMap* {
-        if (db_maps == nullptr) {
-          return nullptr;
-        }
-        const auto db_it = db_maps->find(db_instance_id);
-        return db_it == db_maps->end() ? nullptr : &db_it->second;
-      });
-}
-
 TempTableRegistryMap SnapshotSessionTempTables(uint64_t session_id,
                                                uint64_t db_instance_id) {
   return WithSessionScope(

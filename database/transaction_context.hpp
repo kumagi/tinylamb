@@ -74,7 +74,6 @@ std::string MakeTempTablePhysicalName(uint64_t session_id,
                                       std::string_view logical_name);
 bool ConsumeMintedTempTablePhysicalName(std::string_view physical_name);
 TempTableRegistryMap& TempTableRegistry(uint64_t db_instance_id);
-const TempTableRegistryMap* FindTempTableRegistry(uint64_t db_instance_id);
 TempTableRegistryMap SnapshotSessionTempTables(uint64_t db_instance_id);
 TempTableRegistryMap SnapshotSessionTempTables(uint64_t session_id,
                                                uint64_t db_instance_id);

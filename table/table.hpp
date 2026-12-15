@@ -207,20 +207,6 @@ class Table {
   [[nodiscard]] std::vector<ScanMorsel> BuildScanMorsels(
       Transaction& txn, size_t pages_per_morsel = 8,
       Status* status_out = nullptr) const;
-  struct IntegerKeyCounts {
-    std::vector<uint64_t> counts;
-    uint64_t rows{0};
-  };
-  // Exact bounded integer-domain counts over unfiltered row pages. Returns
-  // null when MVCC/page freshness cannot be proved; callers then scan normally.
-  [[nodiscard]] std::shared_ptr<const IntegerKeyCounts> TryReadIntegerKeyCounts(
-      Transaction& txn, const std::vector<ScanMorsel>& morsels, slot_t column,
-      int64_t minimum, size_t span) const;
-  // Revalidate an existing histogram using its saved complete page chain;
-  // never builds a new one and never skips the page/MVCC freshness checks.
-  [[nodiscard]] std::shared_ptr<const IntegerKeyCounts>
-  FindCachedIntegerKeyCounts(Transaction& txn, slot_t column, int64_t minimum,
-                             size_t span) const;
   Iterator BeginIndexScan(Transaction& txn, const Index& index,
                           const Value& begin = Value(),
                           const Value& end = Value(),
@@ -345,9 +331,6 @@ class Table {
                                            std::string* out) const;
 
  private:
-  [[nodiscard]] std::shared_ptr<const IntegerKeyCounts> ReadIntegerKeyCounts(
-      Transaction& txn, const std::vector<ScanMorsel>& morsels, slot_t column,
-      int64_t minimum, size_t span, bool cached_pages_only) const;
   [[nodiscard]] Status CheckRowConstraints(const Row& row) const;
   // Update() minus search-index maintenance, which Update() applies to the
   // row's final position afterwards.

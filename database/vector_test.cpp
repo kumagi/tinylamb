@@ -296,10 +296,16 @@ TEST(VectorStatisticsTest, BudgetedEMeansBuildSerializeAndSelectivity) {
   rows.emplace_back(std::nullopt);
   rows.emplace_back(std::nullopt);
 
-  auto stats_or = VectorColumnStatistics::Build(
-      kDim, rows, VectorColumnStatistics::kDefaultByteBudget, 42);
+  auto stats_or = VectorColumnStatistics::BuildCentroidsFromSample(
+      kDim, storage, VectorColumnStatistics::kDefaultByteBudget, 42);
   ASSERT_TRUE(stats_or.HasValue()) << stats_or.GetStatus();
-  const auto& stats = stats_or.Value();
+  VectorColumnStatistics& stats = stats_or.Value();
+  for (const auto& r : rows) {
+    ASSERT_EQ(stats.AccumulateRow(r), Status::kSuccess);
+  }
+  for (const auto& r : rows) {
+    ASSERT_EQ(stats.AccumulateHistogramRow(r), Status::kSuccess);
+  }
 
   EXPECT_LE(stats.SerializedBytes(),
             VectorColumnStatistics::kDefaultByteBudget);
@@ -916,16 +922,26 @@ TEST(VectorStatisticsTest, ZeroSampleCapAndFp32UnderflowZeroCount) {
   std::string unit = MakePayload({1.0F, 0.0F});
   std::vector<std::optional<std::string_view>> rows = {tiny, unit};
 
-  auto zero_cap = VectorColumnStatistics::Build(
-      2, rows, VectorColumnStatistics::kDefaultByteBudget, 42, 0);
+  auto zero_cap = VectorColumnStatistics::BuildCentroidsFromSample(
+      2, {}, VectorColumnStatistics::kDefaultByteBudget, 42);
   ASSERT_TRUE(zero_cap.HasValue()) << zero_cap.GetStatus();
+  for (const auto& r : rows) {
+    ASSERT_EQ(zero_cap.Value().AccumulateRow(r), Status::kSuccess);
+  }
   EXPECT_EQ(zero_cap.Value().total_rows, 2);
   EXPECT_EQ(zero_cap.Value().zero_count, 1);
   EXPECT_TRUE(zero_cap.Value().centroids.empty());
 
-  auto stats = VectorColumnStatistics::Build(
-      2, rows, VectorColumnStatistics::kDefaultByteBudget, 42, 16);
+  const std::vector<std::string> samples = {tiny, unit};
+  auto stats = VectorColumnStatistics::BuildCentroidsFromSample(
+      2, samples, VectorColumnStatistics::kDefaultByteBudget, 42);
   ASSERT_TRUE(stats.HasValue()) << stats.GetStatus();
+  for (const auto& r : rows) {
+    ASSERT_EQ(stats.Value().AccumulateRow(r), Status::kSuccess);
+  }
+  for (const auto& r : rows) {
+    ASSERT_EQ(stats.Value().AccumulateHistogramRow(r), Status::kSuccess);
+  }
   EXPECT_EQ(stats.Value().zero_count, 1);
   std::vector<float> opp = {-1.0F, 0.0F};
   EXPECT_DOUBLE_EQ(stats.Value().EstimateCosineRangeSelectivity(opp, 0.01),

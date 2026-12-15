@@ -150,9 +150,17 @@ TEST(VectorColumnStatisticsTest,
   std::string v2;
   ASSERT_SUCCESS(EncodeVectorPayload(std::vector<float>{1.0F, 0.0F}, &v1));
   ASSERT_SUCCESS(EncodeVectorPayload(std::vector<float>{0.0F, 1.0F}, &v2));
+  std::vector<std::string> sample = {v1, v2};
   std::vector<std::optional<std::string_view>> payloads = {v1, v2};
-  ASSIGN_OR_ASSERT_FAIL(VectorColumnStatistics, stats,
-                        VectorColumnStatistics::Build(2, payloads));
+  ASSIGN_OR_ASSERT_FAIL(
+      VectorColumnStatistics, stats,
+      VectorColumnStatistics::BuildCentroidsFromSample(2, sample));
+  for (const auto& p : payloads) {
+    ASSERT_SUCCESS(stats.AccumulateRow(p));
+  }
+  for (const auto& p : payloads) {
+    ASSERT_SUCCESS(stats.AccumulateHistogramRow(p));
+  }
   std::string blob;
   ASSERT_SUCCESS(stats.Serialize(&blob));
   ASSERT_GT(blob.size(), VectorColumnStatistics::kHeaderBytes);
@@ -225,11 +233,17 @@ TEST(VectorColumnStatisticsTest, BuildStreamsWithBoundedSampleAndExactCounts) {
     payloads.emplace_back(s);
   }
 
+  std::vector<std::string> sample(encoded.begin(), encoded.begin() + 10);
   ASSIGN_OR_ASSERT_FAIL(
       VectorColumnStatistics, stats,
-      VectorColumnStatistics::Build(2, payloads,
-                                    VectorColumnStatistics::kDefaultByteBudget,
-                                    /*seed=*/7, /*max_sample_rows=*/10));
+      VectorColumnStatistics::BuildCentroidsFromSample(
+          2, sample, VectorColumnStatistics::kDefaultByteBudget, /*seed=*/7));
+  for (const auto& p : payloads) {
+    ASSERT_SUCCESS(stats.AccumulateRow(p));
+  }
+  for (const auto& p : payloads) {
+    ASSERT_SUCCESS(stats.AccumulateHistogramRow(p));
+  }
 
   EXPECT_EQ(stats.total_rows, 62U);
   EXPECT_EQ(stats.null_count, 1U);
@@ -321,12 +335,6 @@ TEST(LpBoundStatisticsTest, NormsAndHolderJoinUpperBound) {
   EXPECT_DOUBLE_EQ(pk_stats[0].DegreeLinfNorm(), 1.0);
   EXPECT_NEAR(pk_stats[0].DegreeL2Norm(), std::sqrt(500.0), 1e-6);
 
-  // FK-PK join: L1_fk * Linf_pk = 1000 * 1 = 1000 (exact upper bound, far
-  // tighter than L2_fk * L2_pk ~= 11,191 or cross = 500,000).
-  EXPECT_DOUBLE_EQ(fk_stats[0].EstimateLpJoinUpperBound(pk_stats[0]), 1000.0);
-
-  // Skewed many-to-many join: L2_fk * L2_skew2 beats L1 * Linf when both
-  // sides have moderate max degree but concentrated mass.
   Schema m2m_schema("m2m", {Column("k", ValueType::kInt64)});
   StreamingStatsCollector m2m_col(m2m_schema);
   // 200 distinct keys each appearing 5 times: L1 = 1000, Linf = 5, L2 =
@@ -338,9 +346,9 @@ TEST(LpBoundStatisticsTest, NormsAndHolderJoinUpperBound) {
     }
   }
   const auto m2m_stats = m2m_col.FinishStats();
-  // L1*Linf = 1000*5 = 5000, L2*L2 = 5000 (exact!), cross = 1,000,000.
-  EXPECT_NEAR(m2m_stats[0].EstimateLpJoinUpperBound(m2m_stats[0]), 5000.0,
-              1e-6);
+  ASSERT_EQ(m2m_stats.size(), 1U);
+  EXPECT_DOUBLE_EQ(m2m_stats[0].DegreeLinfNorm(), 5.0);
+  EXPECT_NEAR(m2m_stats[0].DegreeL2Norm(), std::sqrt(5000.0), 1e-6);
 }
 
 TEST(LpBoundStatisticsTest, LargePopulationKillswitchAndLinfNoInflation) {

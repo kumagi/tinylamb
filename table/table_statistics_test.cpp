@@ -1790,11 +1790,8 @@ TEST(LpBoundScalingTest,
       ValueType::kInt64, 1000, 0, 500, {}, {}, {}, {{Value(1), 500}}, 0.0);
 
   EXPECT_DOUBLE_EQ(unmeasured.DegreeL2Norm(), 0.0);
-  EXPECT_DOUBLE_EQ(unmeasured.EstimateLpJoinUpperBound(unmeasured), 1000000.0);
   EXPECT_DOUBLE_EQ(with_mcv_only.DegreeL2Norm(), 0.0);
   EXPECT_DOUBLE_EQ(with_mcv_only.DegreeLinfNorm(), 500.0);
-  EXPECT_DOUBLE_EQ(with_mcv_only.EstimateLpJoinUpperBound(with_mcv_only),
-                   500000.0);
 
   const Schema schema("skew_tbl", {Column("k", ValueType::kInt64)});
   StreamingStatsCollector collector(schema);
@@ -1820,14 +1817,8 @@ TEST(LpBoundScalingTest,
 
   EXPECT_DOUBLE_EQ(card_down.Column(0).DegreeL2Norm(), 0.0);
   EXPECT_DOUBLE_EQ(card_down.Column(0).DegreeLinfNorm(), 500.0);
-  EXPECT_DOUBLE_EQ(
-      card_down.Column(0).EstimateLpJoinUpperBound(card_down.Column(0)),
-      250000.0);
   EXPECT_DOUBLE_EQ(rows_down.Column(0).DegreeL2Norm(), 0.0);
   EXPECT_DOUBLE_EQ(rows_down.Column(0).DegreeLinfNorm(), 500.0);
-  EXPECT_DOUBLE_EQ(
-      rows_down.Column(0).EstimateLpJoinUpperBound(rows_down.Column(0)),
-      250000.0);
   EXPECT_DOUBLE_EQ(card_same.Column(0).DegreeL2Norm(), orig_l2);
   EXPECT_DOUBLE_EQ(rows_same.Column(0).DegreeL2Norm(), orig_l2);
   EXPECT_DOUBLE_EQ(card_up.Column(0).DegreeL2Norm(), orig_l2 * 2.0);

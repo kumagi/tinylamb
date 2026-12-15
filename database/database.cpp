@@ -3385,10 +3385,6 @@ Status RebuildIndexesFromTlcs(Transaction& index_txn, const Table& tbl,
   if (num_indexes == 0) {
     return Status::kSuccess;
   }
-  if (index_txn.HasForeignIndexReservations()) {
-    RETURN_IF_FAIL(index_txn.WaitAllIndexReservationsDrain(
-        std::chrono::milliseconds(250)));
-  }
   std::vector<page_id_t> index_roots;
   index_roots.reserve(num_indexes);
   for (size_t i = 0; i < num_indexes; ++i) {

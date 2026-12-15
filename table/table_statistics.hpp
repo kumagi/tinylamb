@@ -101,13 +101,9 @@ class ColumnStats {
   [[nodiscard]] double EstimateEqual(const Value& value) const;
   [[nodiscard]] double EstimateJoinMatches(const ColumnStats& other,
                                            bool null_safe = false) const;
-  // LpBound (SIGMOD 2025) Holder-inequality equijoin cardinality upper bound:
-  // min(||d_L||_1 * ||d_R||_inf, ||d_L||_inf * ||d_R||_1, ||d_L||_2 *
-  // ||d_R||_2).
+  // LpBound (SIGMOD 2025) degree norms.
   [[nodiscard]] double DegreeL2Norm() const;
   [[nodiscard]] double DegreeLinfNorm() const;
-  [[nodiscard]] double EstimateLpJoinUpperBound(const ColumnStats& other,
-                                                bool null_safe = false) const;
   [[nodiscard]] double EstimateRange(const std::optional<Value>& lower,
                                      bool lower_inclusive,
                                      const std::optional<Value>& upper,

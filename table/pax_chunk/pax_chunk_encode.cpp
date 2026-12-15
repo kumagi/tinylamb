@@ -5,7 +5,6 @@
 
 #include "common/platform/process.hpp"
 #include "common/scope_exit.hpp"
-#include "table/pax_chunk/codec_block_benchmark.hpp"
 #include "table/pax_chunk/pax_chunk_internal.hpp"
 
 namespace tinylamb::pax_detail {
@@ -805,41 +804,6 @@ EC EncAlpF64(const Vec<u64>& bits) {
   e.buf.insert(e.buf.end(), inner.buf.begin(), inner.buf.end());
   return e;
 }
-void BuildCellsInto(const SortedRun::Entry& e, const Vec<char>& blob,
-                    const Schema& sc, const Vec<ValueType>& col_types,
-                    sz row_idx, RgCells* out) {
-  if (e.IsDeleted() || e.row_offset_ >= blob.size()) {
-    return;
-  }
-  const char* cur = blob.data() + e.row_offset_;
-  sz avail = blob.size() - e.row_offset_;
-  auto take = [&](sz k, const char* msg) {
-    if (avail < k) {
-      throw std::runtime_error(msg);
-    }
-    avail -= k;
-    return std::exchange(cur, cur + k);
-  };
-  u16 raw = 0;
-  DeserializeSlot(take(2, "truncated row header"), &raw);
-  const bool has_map = (raw & slot_t{0x8000}) != 0;
-  const auto count = As<u16>(raw & ~slot_t{0x8000});
-  if (count != sc.ColumnCount()) {
-    throw std::runtime_error("column count mismatch");
-  }
-  const char* nm =
-      has_map ? take((sz{count} + 7) / 8, "truncated row nullmap") : nullptr;
-  for (u16 c = 0; c < count; ++c) {
-    if (has_map && (nm[c >> 3] & As<char>(1U << (c & 7))) != 0) {
-      out->types[c][row_idx] = As<u8>(kNull);
-      out->payload[c][row_idx] = 0;
-      continue;
-    }
-    out->types[c][row_idx] = As<u8>(col_types[c]);
-    DeserializeU64(take(8, "row exceeds available bytes"),
-                   &out->payload[c][row_idx]);
-  }
-}
 void ProfileRowGroup(Span<const Row> group_rows, const Schema& sc,
                      Vec<RgColumnProfile>& prof, Vec<FlatMapI64>& col_freq,
                      Vec<i64>& col_mode_val, Vec<u64>& col_mode_cnt,
@@ -1100,76 +1064,6 @@ EC EncodeNumByScheme(Scheme s, Span<const u64> raw, bool is_double,
 }  // namespace tinylamb::pax_detail
 
 namespace tinylamb {
-namespace codec_benchmark {
-namespace {
-using OptBlk = std::optional<EncodedBlock>;
-OptBlk Wrap(EncodedCol e, u32 n, ValueKind kind) {
-  if (e.buf.empty()) {
-    return std::nullopt;
-  }
-  return EncodedBlock{.bytes = std::move(e.buf),
-                      .scheme = e.scheme,
-                      .param = e.param,
-                      .row_count = n,
-                      .kind = kind};
-}
-}  // namespace
-OptBlk EncodeInt64Block(Scheme scheme, Span<const i64> values) {
-  return Wrap(
-      EncodeNumByScheme(
-          scheme, {reinterpret_cast<const u64*>(values.data()), values.size()},
-          false, true),
-      As<u32>(values.size()), ValueKind::kInt64);
-}
-OptBlk EncodeDoubleBitsBlock(Scheme scheme, Span<const u64> values) {
-  return Wrap(EncodeNumByScheme(scheme, values, true, false),
-              As<u32>(values.size()), ValueKind::kDoubleBits);
-}
-OptBlk EncodeVarcharBlock(Scheme scheme, Span<const Str> values) {
-  const sz n = values.size();
-  if (n == 0 || n > UINT32_MAX ||
-      (n > UINT16_MAX && scheme != kPlain && scheme != kConst)) {
-    return std::nullopt;
-  }
-  Vec<Sv> views(values.begin(), values.end());
-  return Wrap(EncodeVarcharByScheme(scheme, views), As<u32>(n),
-              ValueKind::kVarchar);
-}
-void DecodeInt64All(const EncodedBlock& block, Span<i64> output) {
-  const u32 n = block.row_count;
-  if (block.kind == ValueKind::kVarchar || output.size() < n || n == 0 ||
-      block.bytes.empty()) {
-    return;
-  }
-  const char* const reg = block.bytes.data();
-  const size_t avail = block.bytes.size();
-  const char* const end = reg + avail;
-  if (block.scheme == kRle) {
-    const auto runs = As<u32>(
-        avail >= 4 ? std::min<size_t>(block.param, (avail - 4) / 12) : 0);
-    u32 row = 0;
-    WalkRleRuns(
-        reg, end, runs, n,
-        [&](i64 v, u32 a, u32 b) {
-          std::fill(output.data() + a, output.data() + b, v);
-        },
-        &row);
-    std::fill(output.data() + row, output.data() + n, 0);
-    return;
-  }
-  if (block.scheme == kDeltaFp) {
-    const size_t hdr =
-        8 +
-        (((size_t{n} + kDeltaCheckpointEvery - 1) / kDeltaCheckpointEvery) * 8);
-    if (block.param > 64 || hdr > avail ||
-        PackB(n - 1, block.param) > avail - hdr) {
-      std::fill_n(output.data(), n, 0);
-      return;
-    }
-  }
-  DecodeInt64RegionFast(reg, end, block.scheme, block.param, n, output.data());
-}
-}  // namespace codec_benchmark
 
 namespace {
 constexpr u32 kProbeInterval = 32;

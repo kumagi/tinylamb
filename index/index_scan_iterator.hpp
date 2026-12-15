@@ -78,9 +78,6 @@ class IndexScanIterator : public IteratorBase {
   // Index-only fast path: serves key+INCLUDE when the index doesn't retain
   // deleted entries and the row page has no version chains.
   [[nodiscard]] bool TryReadIndexOnly(Row* dst) const;
-  static StatusOr<std::vector<Row>> PartitionBoundaries(
-      const Index& index, Transaction& txn, const std::vector<Value>& begin_key,
-      const std::vector<Value>& end_key, size_t leaves_per_partition);
   static bool EncodedKeyMayOverlap(const Index& index,
                                    std::string_view encoded_key,
                                    const std::vector<Value>& begin_key,

@@ -304,29 +304,6 @@ RowPosition IndexScanIterator::Position() const {
   return IsValid() ? pos_ : RowPosition{};
 }
 
-StatusOr<std::vector<Row>> IndexScanIterator::PartitionBoundaries(
-    const Index& index, Transaction& txn, const std::vector<Value>& begin_key,
-    const std::vector<Value>& end_key, size_t leaves_per_partition) {
-  BPlusTree tree(index.Root());
-  ASSIGN_OR_RETURN(std::vector<std::string>, encoded,
-                   tree.ScanPartitionBoundaries(
-                       txn, EncodeParts(index, begin_key),
-                       EncodeEndParts(index, end_key), leaves_per_partition));
-  std::vector<Row> boundaries;
-  boundaries.reserve(encoded.size());
-  for (std::string& key : encoded) {
-    Row row;
-    bool is_composite = false;
-    RowPosition unused_pos;
-    RETURN_IF_FAIL(DecodeIndexKeyOrComposite(
-        key, index.sc_.key_.size(), &row, nullptr, &is_composite, &unused_pos));
-    if (boundaries.empty() || boundaries.back() != row) {
-      boundaries.push_back(std::move(row));
-    }
-  }
-  return boundaries;
-}
-
 bool IndexScanIterator::EncodedKeyMayOverlap(
     const Index& index, std::string_view key,
     const std::vector<Value>& begin_key, const std::vector<Value>& end_key) {

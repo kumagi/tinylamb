@@ -57,16 +57,6 @@ inline Schema MakeSchemaFromByte(uint8_t b) {
 // Entry points for deterministic smoke testing and libFuzzer harnesses.
 int FuzzRowCodecOneInput(const uint8_t* data, size_t size);
 int FuzzMemcmpOneInput(const uint8_t* data, size_t size);
-int FuzzPaxMutateOneInput(const uint8_t* data, size_t size);
-int FuzzLsmMergeOneInput(const uint8_t* data, size_t size);
-int FuzzSchemaOneInput(const uint8_t* data, size_t size);
-int FuzzChunkFooterOneInput(const uint8_t* data, size_t size);
-int FuzzRegionSchemeOneInput(const uint8_t* data, size_t size);
-int FuzzNullmapVarcharOneInput(const uint8_t* data, size_t size);
-size_t FooterSectionCountForSeed(uint8_t shape);
-int FuzzFooterSectionsOneInput(const uint8_t* data, size_t size);
-size_t EncodeAgreeForceChoiceCount();
-int FuzzEncodeAgreeOneInput(const uint8_t* data, size_t size);
 
 }  // namespace tinylamb::fuzz
 
