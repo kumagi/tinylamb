@@ -83,8 +83,8 @@ TEST_LITERAL_RE = re.compile(
 ENV_LITERAL_RE = re.compile(r"""["'](TINYLAMB_[A-Z0-9_]+)["']""")
 DOC_ENV_TOKEN_RE = re.compile(r"\bTINYLAMB_[A-Z0-9_]+\b")
 
-# Exact per-(relative_path, category) upper bounds locked in after Wave 2
-# paydown (236/110 -> 106/62 -> 41/22 -> 25/12; quadratic_reserve=0,
+# Exact per-(relative_path, category) upper bounds locked in after Wave 9a
+# paydown (236/110 -> 106/62 -> 41/22 -> 25/12 -> 23/12; quadratic_reserve=0,
 # raw_hwconc=0, test_literal=0). Pay remaining entries down toward 0; never
 # raise them.
 DEFAULT_ALLOWLIST: dict[tuple[str, str], int] = {
@@ -97,7 +97,7 @@ DEFAULT_ALLOWLIST: dict[tuple[str, str], int] = {
     ("recovery/logger.cpp", "raw_thread"): 1,
     ("recovery/logger.hpp", "raw_thread"): 1,
     ("server/postgres_server.cpp", "raw_thread"): 4,
-    ("server/postgres_server_main.cpp", "raw_thread"): 3,
+    ("server/postgres_server_main.cpp", "raw_thread"): 1,
     ("transaction/transaction_manager.cpp", "raw_thread"): 2,
     ("transaction/transaction_manager.hpp", "raw_thread"): 3,
 }

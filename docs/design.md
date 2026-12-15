@@ -334,8 +334,7 @@ join実行基盤、D5〜D7は最適化経路の意味論、D9〜D11は形式・�
   spillした入力をresident部分だけで処理せず、すべてのpartitionを再処理する。
 - 理由: 大規模入力を強制的にメモリへ戻して失敗させるのではなく、メモリ予算内で
   正しい結果を返す。現在のin-memory fallbackによる静かな行欠落を許さない。
-- 実装範囲: `executor/hash_join.cpp`、`executor/detail/planning_heuristics.cpp`、
-  `executor/spill_file.cpp`、join kindごとのpartition状態と回帰テスト。
+- 実装範囲: `executor/detail/pipeline/ooc_hash_join_sink.cpp`（旧 `executor/hash_join.cpp` は Wave 9a で廃止済み）、`executor/detail/planning_heuristics.cpp`、`executor/spill_file.cpp`、join kindごとのpartition状態と回帰テスト。
 
 ### 守る不変条件
 

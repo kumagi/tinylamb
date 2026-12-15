@@ -293,8 +293,7 @@ unsigned は拒否）を持つ区間結合を、右キーの整列済み配列�
   `RowPosition` を引き継ぎ、right/full outer の非一致右行（右埋め行）では
   右側の `RowPosition` を引き継ぐ。
 
-実装規則は `plan/band_join_plan.cpp`、実行器は
-`executor/band_join.cpp`、回帰は `executor/band_join_test.cpp` にある。
+実装規則は `plan/band_join_plan.cpp`、実行器は `executor/detail/pipeline/ooc_join_cte_sources.cpp`（`OocBandJoinSource`；旧 `executor/band_join.cpp` は Wave 9a で廃止）、回帰は `executor/band_join_test.cpp` と `executor/detail/pipeline/pipeline_p3b_test_part2.cpp` にある。
 索引の stale read を検出した場合の fallback は factory 側で決める。
 
 ## 13. `ZigZagJoin`

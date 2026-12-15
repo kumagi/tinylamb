@@ -75,7 +75,7 @@ hash・sort・aggregate には、読み出す圧縮バイトとメモリに保�
 
 ### 6. Public BI の高価な式は、評価回数をどこまで減らせるかで選ぶ
 
-過去の MLB 比較では、186,593 行に suffix CASE を評価した SQL が 44.376 ms、先に 144 個の入力キー組へまとめた等価 SQL が 0.624 ms だった。現行ツリーには既に `PreGroupBeforeExpressionGroupBy` があり、単表・高価な文字列式・限られた COUNT 形などを認識する。次の対象は「式の入力キーの組 NDV × 評価単価」と追加集約・マージ費用の比較、および SUM/AVG など分解可能な状態への適用範囲である。低 NDV とほぼ全行ユニークの両端で、生の SQL に対する自動選択を比較する。揮発式、エラー評価順、照合順序、NULL、浮動小数の再集約は個別の適用条件にする。[手書き SQL の比較](../../benchmark/comparison/reports/cloud-bi/README.md)・[現在の書き換え](../../query/select_rewrites.cpp)（注: 当時参照していた `query/select_grouped_rewrites.cpp` は Wave 7 で削除済み）
+過去の MLB 比較では、186,593 行に suffix CASE を評価した SQL が 44.376 ms、先に 144 個の入力キー組へまとめた等価 SQL が 0.624 ms だった。現行ツリーには既に `PreGroupBeforeExpressionGroupBy` があり、単表・高価な文字列式・限られた COUNT 形などを認識する。次の対象は「式の入力キーの組 NDV × 評価単価」と追加集約・マージ費用の比較、および SUM/AVG など分解可能な状態への適用範囲である。低 NDV とほぼ全行ユニークの両端で、生の SQL に対する自動選択を比較する。揮発式、エラー評価順、照合順序、NULL、浮動小数の再集約は個別の適用条件にする。[手書き SQL の比較](../../benchmark/comparison/reports/cloud-bi/README.md)・[SQL 正規化](../../query/sql_normalizer.cpp)（注: 当時参照していた `query/select_grouped_rewrites.cpp` / `query/select_rewrites.cpp` は Waves 7–9a で整理・削除済み）
 
 ### 7. 多数表の探索予算は、選択率を改善した後に調整する
 

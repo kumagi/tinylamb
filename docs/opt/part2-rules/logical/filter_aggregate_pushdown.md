@@ -79,7 +79,7 @@ graph TD
 
 `target_list` には元の target がそのまま残るのではなく、FILTER 句を注入した集約式に置き換えた `new_targets` が設定されます。HAVING 述語（`.predicate`）や `output_schema` / `partition_by` / `grouping_sets` も元の Aggregation から保持されます。
 
-物理実行層（`executor/parallel_aggregation.cpp` 等）では、`WhereFilter` を持つ集約関数は行ごとに述語を評価する汎用実行パスを選択する契約となっており、高速型専用スキャン（Row Count Fast Path 等）の誤適用による過剰カウントを防止する安全機構が組み込まれています。
+物理実行層（`executor/detail/pipeline/ooc_group_agg_sink.cpp` の `OocGroupAggSink` / `OocFusedFilterAggSink` 等；旧 `executor/parallel_aggregation.cpp` は Wave 9a で廃止）では、`WhereFilter` を持つ集約関数は行ごとに述語を評価する汎用実行パスを選択する契約となっており、高速型専用スキャン（Row Count Fast Path 等）の誤適用による過剰カウントを防止する安全機構が組み込まれています。
 
 ## 最適化効果
 
