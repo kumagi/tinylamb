@@ -44,7 +44,9 @@
 #include "executor/executor_base.hpp"
 #include "query/sql_engine.hpp"
 #include "recovery/recovery_manager.hpp"
+#include "server/cli_util.hpp"
 #include "server/postgres_protocol.hpp"
+#include "server/sql_scanner.hpp"
 #include "type/row.hpp"
 
 namespace {
@@ -244,53 +246,16 @@ TxnControlKind ClassifyTransactionControl(std::string_view sql) {
   std::vector<std::string> tokens;
   size_t i = 0;
   while (i < sql.size()) {
-    while (i < sql.size() &&
-           std::isspace(static_cast<unsigned char>(sql[i])) != 0) {
-      ++i;
-    }
+    static_cast<void>(tinylamb::pgwire::SkipSqlTrivia(sql, &i));
     if (i >= sql.size()) {
       break;
-    }
-    if (sql[i] == '-' && i + 1 < sql.size() && sql[i + 1] == '-') {
-      i += 2;
-      while (i < sql.size() && sql[i] != '\n' && sql[i] != '\r') {
-        ++i;
-      }
-      continue;
-    }
-    if (sql[i] == '#') {
-      ++i;
-      while (i < sql.size() && sql[i] != '\n' && sql[i] != '\r') {
-        ++i;
-      }
-      continue;
-    }
-    if (sql[i] == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
-      i += 2;
-      int depth = 1;
-      while (i + 1 < sql.size() && depth > 0) {
-        if (sql[i] == '/' && sql[i + 1] == '*') {
-          ++depth;
-          i += 2;
-        } else if (sql[i] == '*' && sql[i + 1] == '/') {
-          --depth;
-          i += 2;
-        } else {
-          ++i;
-        }
-      }
-      if (depth > 0) {
-        i = sql.size();
-      }
-      continue;
     }
     if (std::isalpha(static_cast<unsigned char>(sql[i])) != 0) {
       std::string word;
       while (i < sql.size() &&
              (std::isalnum(static_cast<unsigned char>(sql[i])) != 0 ||
               sql[i] == '_')) {
-        word.push_back(static_cast<char>(
-            std::toupper(static_cast<unsigned char>(sql[i]))));
+        word.push_back(tinylamb::AsciiToUpper(sql[i]));
         ++i;
       }
       tokens.push_back(std::move(word));
@@ -346,83 +311,9 @@ TxnControlKind ClassifyTransactionControl(std::string_view sql) {
   return TxnControlKind::kNone;
 }
 
-struct StdioSanitizationResult {
-  bool ok = true;
-  bool stdout_initially_closed = false;
-  bool have_stdout_identity = false;
-#ifndef _WIN32
-  dev_t stdout_dev = 0;
-  ino_t stdout_ino = 0;
-#endif
-};
-
-// If any of fd 0/1/2 is closed at startup (e.g. `tinylamb db >&-`), the next
-// open() (such as Database::Create opening `<db>.db`) would inherit that lowest
-// free descriptor and cause std::cout / std::cerr or child processes to write
-// directly into the database file. Bind closed standard descriptors to
-// /dev/null before opening any files, and snapshot stdout's (dev, ino) so we
-// can verify before emitting results that fd 1 still refers to the same target.
-StdioSanitizationResult SanitizeStandardFds() {
-  StdioSanitizationResult result;
-#ifndef _WIN32
-  for (const int fd : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}) {
-    if (::fcntl(fd, F_GETFD) == -1 && errno == EBADF) {
-      if (fd == STDOUT_FILENO) {
-        result.stdout_initially_closed = true;
-      }
-      const int flags = (fd == STDIN_FILENO) ? O_RDONLY : O_WRONLY;
-      int null_fd = -1;
-      do {
-        null_fd = ::open("/dev/null", flags);
-      } while (null_fd < 0 && errno == EINTR);
-      if (null_fd < 0) {
-        result.ok = false;
-        return result;
-      }
-      if (null_fd != fd) {
-        int dup_rc = -1;
-        do {
-          dup_rc = ::dup2(null_fd, fd);
-        } while (dup_rc < 0 && errno == EINTR);
-        ::close(null_fd);
-        if (dup_rc < 0) {
-          result.ok = false;
-          return result;
-        }
-      }
-    }
-  }
-  if (!result.stdout_initially_closed) {
-    struct stat st{};
-    if (::fstat(STDOUT_FILENO, &st) == 0) {
-      result.have_stdout_identity = true;
-      result.stdout_dev = st.st_dev;
-      result.stdout_ino = st.st_ino;
-    }
-  }
-#endif
-  return result;
-}
-
-bool StdoutIdentityMatches(const StdioSanitizationResult& initial) {
-#ifndef _WIN32
-  if (initial.stdout_initially_closed) {
-    return false;
-  }
-  if (!initial.have_stdout_identity) {
-    return true;
-  }
-  struct stat current{};
-  if (::fstat(STDOUT_FILENO, &current) != 0) {
-    return false;
-  }
-  return current.st_dev == initial.stdout_dev &&
-         current.st_ino == initial.stdout_ino;
-#else
-  (void)initial;
-  return true;
-#endif
-}
+using tinylamb::cli::SanitizeStandardFds;
+using tinylamb::cli::StdioSanitizationResult;
+using tinylamb::cli::StdoutIdentityMatches;
 
 // Buffers pre-commit transaction output in memory up to
 // kCliMaxPendingOutputMemoryBytes (16 MiB), then spills transparently to an
@@ -672,14 +563,7 @@ int main(int argc, char** argv) {
     return 128 + g_interrupt_signal.load(std::memory_order_seq_cst);
   }
 
-  // Normalize a trailing ".db" suffix so passing "fresh.db" opens fresh.db +
-  // fresh.log rather than silently creating fresh.db.db + fresh.db.log.
-  std::string db_prefix = args[0];
-  if (db_prefix.size() > 3 && db_prefix.ends_with(".db") &&
-      db_prefix[db_prefix.size() - 4] != '/' &&
-      db_prefix[db_prefix.size() - 4] != '\\') {
-    db_prefix.resize(db_prefix.size() - 3);
-  }
+  const std::string db_prefix = tinylamb::cli::NormalizeDatabasePrefix(args[0]);
 
   // Same WAL geometry as the server entry point (T2853): a new database
   // preallocates its first WAL segment no matter which binary created it.

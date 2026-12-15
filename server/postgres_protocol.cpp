@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "common/string_util.hpp"
+#include "server/sql_scanner.hpp"
 #include "type/date.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
@@ -45,17 +46,6 @@ void AppendSanitizedCString(std::string* output, std::string_view value) {
   std::replace(output->begin() + static_cast<std::ptrdiff_t>(pos),
                output->end(), '\0', ' ');
   output->push_back('\0');
-}
-
-// A run of 4 or 5 consecutive quotes (e.g. `''''` or `""""`) is a
-// doubled-quote single-quoted literal / identifier, not a triple-quoted
-// opener; 3 or 6+ starts a triple-quoted literal (matching sql_template.cpp).
-bool IsTripleQuoteStart(std::string_view sql, size_t pos, char quote) {
-  size_t run = 0;
-  while (pos + run < sql.size() && sql[pos + run] == quote) {
-    ++run;
-  }
-  return run == 3 || run >= 6;
 }
 
 constexpr size_t kMaxPgMessagePayloadBytes =
@@ -351,18 +341,6 @@ std::string FormatFloat64SqlLiteral(double d) {
     literal.append(".0");
   }
   return literal;
-}
-
-std::string_view TrimAsciiWhitespace(std::string_view sv) {
-  while (!sv.empty() &&
-         std::isspace(static_cast<unsigned char>(sv.front())) != 0) {
-    sv.remove_prefix(1);
-  }
-  while (!sv.empty() &&
-         std::isspace(static_cast<unsigned char>(sv.back())) != 0) {
-    sv.remove_suffix(1);
-  }
-  return sv;
 }
 
 std::string FormatBytesSqlLiteral(std::string_view raw_bytes) {
@@ -666,7 +644,7 @@ StatusOr<Value> DecodePgParamInternal(uint32_t param_oid, uint16_t format_code,
   // falling through to SQL string literal quoting.
   if (format_code == 0 &&
       (param_oid == 20 || param_oid == 21 || param_oid == 23)) {
-    std::string_view sv = TrimAsciiWhitespace(bytes);
+    std::string_view sv = TrimSqlAscii(bytes);
     if (sv.size() >= 2 && sv[0] == '+' &&
         std::isdigit(static_cast<unsigned char>(sv[1])) != 0) {
       sv.remove_prefix(1);
@@ -703,13 +681,8 @@ StatusOr<Value> DecodePgParamInternal(uint32_t param_oid, uint16_t format_code,
                            std::string(type_name) + ": \"" + bytes + "\"");
   }
   if (format_code == 0 && (param_oid == 700 || param_oid == 701)) {
-    std::string_view trimmed = TrimAsciiWhitespace(bytes);
-    std::string lower;
-    lower.reserve(trimmed.size());
-    for (const char ch : trimmed) {
-      lower.push_back(
-          static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
-    }
+    const std::string_view trimmed = TrimSqlAscii(bytes);
+    const std::string lower = AsciiToLower(trimmed);
     if (lower == "nan" || lower == "+nan" || lower == "-nan") {
       return finish(Value(std::numeric_limits<double>::quiet_NaN()),
                     [] { return std::string("CAST('NaN' AS FLOAT64)"); });
@@ -763,13 +736,7 @@ StatusOr<Value> DecodePgParamInternal(uint32_t param_oid, uint16_t format_code,
                            "\"");
   }
   if (format_code == 0 && param_oid == 16) {  // bool
-    const std::string_view trimmed = TrimAsciiWhitespace(bytes);
-    std::string lower;
-    lower.reserve(trimmed.size());
-    for (const char ch : trimmed) {
-      lower.push_back(
-          static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
-    }
+    const std::string lower = AsciiToLower(TrimSqlAscii(bytes));
     // PostgreSQL §8.6: accept trimmed, case-insensitive unique prefixes of
     // true/yes/on/1 and false/no/off/0 ("o" alone is ambiguous).
     const auto is_prefix_of = [&](std::string_view word) {
@@ -788,7 +755,7 @@ StatusOr<Value> DecodePgParamInternal(uint32_t param_oid, uint16_t format_code,
         "invalid input syntax for type boolean: \"" + bytes + "\"");
   }
   if (format_code == 0 && param_oid == 1082) {  // date
-    const StatusOr<int64_t> days = TryParseDateDays(TrimAsciiWhitespace(bytes));
+    const StatusOr<int64_t> days = TryParseDateDays(TrimSqlAscii(bytes));
     if (!days.HasValue()) {
       return StatusError(
           StatusCode::kInvalidArgument,
@@ -807,8 +774,7 @@ StatusOr<Value> DecodePgParamInternal(uint32_t param_oid, uint16_t format_code,
     return Value::Bytes(std::move(decoded));
   }
   if (format_code == 0 && param_oid == kPgNumericTypeOid) {  // numeric
-    ASSIGN_OR_RETURN(Numeric128, num,
-                     Numeric128::Parse(TrimAsciiWhitespace(bytes)));
+    ASSIGN_OR_RETURN(Numeric128, num, Numeric128::Parse(TrimSqlAscii(bytes)));
     return finish(Value::Numeric(num),
                   [&] { return "NUMERIC '" + num.ToString() + "'"; });
   }
@@ -1262,237 +1228,24 @@ Status ProcessBoundSqlParameters(
     }
     return true;
   };
-  bool single_quote = false;
-  bool double_quote = false;
-  bool backtick_quote = false;
-  char triple_quote = '\0';
-  bool line_comment = false;
-  int block_comment_depth = 0;
-  bool dollar_quote = false;
-  std::string dollar_tag;
-  for (size_t i = 0; i < sql.size(); ++i) {
+  size_t i = 0;
+  while (i < sql.size()) {
+    const size_t span_start = i;
+    if (SkipSqlLiteralOrComment(sql, &i, /*allow_triple=*/true)) {
+      if (!append_str(sql.substr(span_start, i - span_start))) {
+        return exceeded_limit();
+      }
+      continue;
+    }
     const char ch = sql[i];
-    if (line_comment) {
-      if (!append_char(ch)) {
-        return exceeded_limit();
-      }
-      if (ch == '\n' || ch == '\r') {
-        line_comment = false;
-      }
-      continue;
-    }
-    if (block_comment_depth > 0) {
-      if (!append_char(ch)) {
-        return exceeded_limit();
-      }
-      if (ch == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
-        if (!append_char('*')) {
-          return exceeded_limit();
-        }
-        ++i;
-        ++block_comment_depth;
-      } else if (ch == '*' && i + 1 < sql.size() && sql[i + 1] == '/') {
-        if (!append_char('/')) {
-          return exceeded_limit();
-        }
-        ++i;
-        --block_comment_depth;
-      }
-      continue;
-    }
-    if (dollar_quote) {
-      if (sql.substr(i, dollar_tag.size()) == dollar_tag) {
-        if (!append_str(dollar_tag)) {
-          return exceeded_limit();
-        }
-        i += dollar_tag.size() - 1;
-        dollar_quote = false;
-        dollar_tag.clear();
-        continue;
-      }
-      if (!append_char(ch)) {
-        return exceeded_limit();
-      }
-      continue;
-    }
-    if (triple_quote != '\0') {
-      if (ch == '\\' && i + 1 < sql.size()) {
-        if (!append_char(ch) || !append_char(sql[++i])) {
-          return exceeded_limit();
-        }
-        continue;
-      }
-      if (ch == triple_quote && i + 2 < sql.size() &&
-          sql[i + 1] == triple_quote && sql[i + 2] == triple_quote) {
-        if (!append_str(sql.substr(i, 3))) {
-          return exceeded_limit();
-        }
-        i += 2;
-        triple_quote = '\0';
-        continue;
-      }
-      if (!append_char(ch)) {
-        return exceeded_limit();
-      }
-      continue;
-    }
-    if (single_quote) {
-      if (!append_char(ch)) {
-        return exceeded_limit();
-      }
-      if (ch == '\\' && i + 1 < sql.size()) {
-        if (!append_char(sql[++i])) {
-          return exceeded_limit();
-        }
-      } else if (ch == '\'') {
-        if (i + 1 < sql.size() && sql[i + 1] == '\'') {
-          if (!append_char(sql[++i])) {
-            return exceeded_limit();
-          }
-        } else {
-          single_quote = false;
-        }
-      }
-      continue;
-    }
-    if (double_quote) {
-      if (!append_char(ch)) {
-        return exceeded_limit();
-      }
-      if (ch == '\\' && i + 1 < sql.size()) {
-        if (!append_char(sql[++i])) {
-          return exceeded_limit();
-        }
-      } else if (ch == '"') {
-        if (i + 1 < sql.size() && sql[i + 1] == '"') {
-          if (!append_char(sql[++i])) {
-            return exceeded_limit();
-          }
-        } else {
-          double_quote = false;
-        }
-      }
-      continue;
-    }
-    if (backtick_quote) {
-      if (!append_char(ch)) {
-        return exceeded_limit();
-      }
-      if (ch == '\\' && i + 1 < sql.size()) {
-        if (!append_char(sql[++i])) {
-          return exceeded_limit();
-        }
-      } else if (ch == '`') {
-        backtick_quote = false;
-      }
-      continue;
-    }
-    if (ch == '-' && i + 1 < sql.size() && sql[i + 1] == '-') {
-      if (!append_str("--")) {
-        return exceeded_limit();
-      }
-      ++i;
-      line_comment = true;
-      continue;
-    }
-    if (ch == '#') {
-      if (!append_char(ch)) {
-        return exceeded_limit();
-      }
-      line_comment = true;
-      continue;
-    }
-    if (ch == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
-      if (!append_str("/*")) {
-        return exceeded_limit();
-      }
-      ++i;
-      block_comment_depth = 1;
-      continue;
-    }
-    if (ch == '\'') {
-      if (IsTripleQuoteStart(sql, i, '\'')) {
-        triple_quote = '\'';
-        if (!append_str("'''")) {
-          return exceeded_limit();
-        }
-        i += 2;
-        continue;
-      }
-      if (!append_char(ch)) {
-        return exceeded_limit();
-      }
-      single_quote = true;
-      continue;
-    }
-    if (ch == '"') {
-      if (IsTripleQuoteStart(sql, i, '"')) {
-        triple_quote = '"';
-        if (!append_str(R"(""")")) {
-          return exceeded_limit();
-        }
-        i += 2;
-        continue;
-      }
-      if (!append_char(ch)) {
-        return exceeded_limit();
-      }
-      double_quote = true;
-      continue;
-    }
-    if (ch == '`') {
-      if (!append_char(ch)) {
-        return exceeded_limit();
-      }
-      backtick_quote = true;
-      continue;
-    }
     if (ch == '$') {
-      // Check for dollar-quoted string: $$ or $tag$ (where tag starts with
-      // [A-Za-z_] and continues with [A-Za-z0-9_]*).
-      if (i + 1 < sql.size() && sql[i + 1] == '$') {
-        dollar_tag = "$$";
-        dollar_quote = true;
-        if (!append_str("$$")) {
-          return exceeded_limit();
-        }
-        ++i;
-        continue;
-      }
-      if (i + 1 < sql.size() &&
-          (std::isalpha(static_cast<unsigned char>(sql[i + 1])) != 0 ||
-           sql[i + 1] == '_')) {
-        size_t j = i + 2;
-        while (j < sql.size() &&
-               (std::isalnum(static_cast<unsigned char>(sql[j])) != 0 ||
-                sql[j] == '_')) {
-          ++j;
-        }
-        if (j < sql.size() && sql[j] == '$') {
-          dollar_tag.assign(sql.substr(i, j - i + 1));
-          dollar_quote = true;
-          if (!append_str(dollar_tag)) {
-            return exceeded_limit();
-          }
-          i = j;
-          continue;
-        }
-      }
-      if (i + 1 < sql.size() &&
-          std::isdigit(static_cast<unsigned char>(sql[i + 1])) != 0) {
-        size_t j = i + 1;
-        size_t idx = 0;
-        bool overflow = false;
-        while (j < sql.size() &&
-               std::isdigit(static_cast<unsigned char>(sql[j])) != 0) {
-          const auto digit = static_cast<size_t>(sql[j] - '0');
-          if (idx > (std::numeric_limits<size_t>::max() - digit) / 10) {
-            overflow = true;
-          } else {
-            idx = (idx * 10) + digit;
-          }
-          ++j;
-        }
+      size_t j = 0;
+      size_t idx = 0;
+      bool overflow = false;
+      if (TryParseBindParamDigits(sql, i, std::numeric_limits<size_t>::max(),
+                                  /*allow_zero=*/true,
+                                  /*require_ident_boundary=*/false, &idx, &j,
+                                  &overflow)) {
         if (overflow || idx == 0 || idx > rendered.size()) {
           return StatusError(StatusCode::kInvalidArgument,
                              "bind parameter index out of range");
@@ -1506,18 +1259,17 @@ Status ProcessBoundSqlParameters(
               !append_char(')')) {
             return exceeded_limit();
           }
-        } else {
-          if (!append_str(param_sql)) {
-            return exceeded_limit();
-          }
+        } else if (!append_str(param_sql)) {
+          return exceeded_limit();
         }
-        i = j - 1;
+        i = j;
         continue;
       }
     }
     if (!append_char(ch)) {
       return exceeded_limit();
     }
+    ++i;
   }
   return Status::kSuccess;
 }
@@ -1601,101 +1353,19 @@ struct SqlTok {
   bool quoted{false};
 };
 
-std::string AsciiToUpper(std::string_view sv) {
-  std::string out;
-  out.reserve(sv.size());
-  for (char ch : sv) {
-    out.push_back(
-        static_cast<char>(std::toupper(static_cast<unsigned char>(ch))));
-  }
-  return out;
-}
-
-std::string AsciiToLower(std::string_view sv) {
-  std::string out;
-  out.reserve(sv.size());
-  for (char ch : sv) {
-    out.push_back(
-        static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
-  }
-  return out;
-}
-
-bool IsIdentStartChar(char ch) {
-  return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_';
-}
-
-bool IsIdentContChar(char ch) {
-  return IsIdentStartChar(ch) || (ch >= '0' && ch <= '9');
-}
-
 std::vector<SqlTok> TokenizeSqlForParamInference(std::string_view sql) {
   std::vector<SqlTok> tokens;
   const size_t n = sql.size();
   size_t i = 0;
   while (i < n) {
+    static_cast<void>(SkipSqlTrivia(sql, &i));
+    if (i >= n) {
+      break;
+    }
     const char ch = sql[i];
-    if (std::isspace(static_cast<unsigned char>(ch)) != 0) {
-      ++i;
-      continue;
-    }
-    // Line comments: -- or #
-    if ((ch == '-' && i + 1 < n && sql[i + 1] == '-') || ch == '#') {
-      i += (ch == '#') ? 1 : 2;
-      while (i < n && sql[i] != '\n' && sql[i] != '\r') {
-        ++i;
-      }
-      continue;
-    }
-    // Nested block comments: /* ... */
-    if (ch == '/' && i + 1 < n && sql[i + 1] == '*') {
-      int depth = 1;
-      i += 2;
-      while (i < n && depth > 0) {
-        if (sql[i] == '/' && i + 1 < n && sql[i + 1] == '*') {
-          ++depth;
-          i += 2;
-        } else if (sql[i] == '*' && i + 1 < n && sql[i + 1] == '/') {
-          --depth;
-          i += 2;
-        } else {
-          ++i;
-        }
-      }
-      continue;
-    }
     // Single-quoted string (including '''...''')
     if (ch == '\'') {
-      if (IsTripleQuoteStart(sql, i, '\'')) {
-        i += 3;
-        while (i < n) {
-          if (sql[i] == '\\' && i + 1 < n) {
-            i += 2;
-          } else if (sql[i] == '\'' && i + 2 < n && sql[i + 1] == '\'' &&
-                     sql[i + 2] == '\'') {
-            i += 3;
-            break;
-          } else {
-            ++i;
-          }
-        }
-      } else {
-        ++i;
-        while (i < n) {
-          if (sql[i] == '\\' && i + 1 < n) {
-            i += 2;
-          } else if (sql[i] == '\'') {
-            if (i + 1 < n && sql[i + 1] == '\'') {
-              i += 2;
-            } else {
-              ++i;
-              break;
-            }
-          } else {
-            ++i;
-          }
-        }
-      }
+      static_cast<void>(SkipSqlQuoted(sql, &i, /*allow_triple=*/true));
       tokens.push_back(SqlTok{.kind = SqlTokKind::kStringLit});
       continue;
     }
@@ -1731,47 +1401,21 @@ std::vector<SqlTok> TokenizeSqlForParamInference(std::string_view sql) {
     }
     // Dollar-quoted string or $N bind parameter
     if (ch == '$') {
-      if (i + 1 < n &&
-          std::isdigit(static_cast<unsigned char>(sql[i + 1])) != 0) {
-        size_t j = i + 1;
-        size_t idx = 0;
-        bool overflow = false;
-        while (j < n && std::isdigit(static_cast<unsigned char>(sql[j])) != 0) {
-          const auto digit = static_cast<size_t>(sql[j] - '0');
-          if (idx > (std::numeric_limits<size_t>::max() - digit) / 10U) {
-            overflow = true;
-          } else {
-            idx = (idx * 10U) + digit;
-          }
-          ++j;
-        }
-        if (j == n || !IsIdentContChar(sql[j])) {
-          SqlTok tok;
-          tok.kind = SqlTokKind::kParam;
-          tok.param_index = overflow ? 0 : idx;
-          tokens.push_back(std::move(tok));
-          i = j;
-          continue;
-        }
+      size_t j = 0;
+      size_t idx = 0;
+      bool overflow = false;
+      if (TryParseBindParamDigits(sql, i, std::numeric_limits<size_t>::max(),
+                                  /*allow_zero=*/true,
+                                  /*require_ident_boundary=*/true, &idx, &j,
+                                  &overflow)) {
+        tokens.push_back(SqlTok{.kind = SqlTokKind::kParam,
+                                .param_index = overflow ? 0 : idx});
+        i = j;
+        continue;
       }
-      // Dollar-quoted string: $tag$...$tag$
-      size_t j = i + 1;
-      if (j < n && (sql[j] == '$' || IsIdentStartChar(sql[j]))) {
-        while (j < n && sql[j] != '$' && IsIdentContChar(sql[j])) {
-          ++j;
-        }
-        if (j < n && sql[j] == '$') {
-          const std::string_view tag = sql.substr(i, j - i + 1);
-          i = j + 1;
-          const size_t end = sql.find(tag, i);
-          if (end == std::string_view::npos) {
-            i = n;
-          } else {
-            i = end + tag.size();
-          }
-          tokens.push_back(SqlTok{.kind = SqlTokKind::kStringLit});
-          continue;
-        }
+      if (TrySkipDollarQuotedString(sql, &i)) {
+        tokens.push_back(SqlTok{.kind = SqlTokKind::kStringLit});
+        continue;
       }
       tokens.push_back(SqlTok{.kind = SqlTokKind::kOther, .text = "$"});
       ++i;
@@ -1786,22 +1430,7 @@ std::vector<SqlTok> TokenizeSqlForParamInference(std::string_view sql) {
       const bool is_bytes =
           (ch == 'b' || ch == 'B' || sql[i + 1] == 'b' || sql[i + 1] == 'B');
       i += (sql[i + 1] == '\'') ? 1 : 2;
-      // Consume the quoted string
-      ++i;
-      while (i < n) {
-        if (sql[i] == '\\' && i + 1 < n) {
-          i += 2;
-        } else if (sql[i] == '\'') {
-          if (i + 1 < n && sql[i + 1] == '\'') {
-            i += 2;
-          } else {
-            ++i;
-            break;
-          }
-        } else {
-          ++i;
-        }
-      }
+      static_cast<void>(SkipSqlQuoted(sql, &i, /*allow_triple=*/false));
       tokens.push_back(SqlTok{.kind = is_bytes ? SqlTokKind::kBytesLit
                                                : SqlTokKind::kStringLit});
       continue;
@@ -1839,10 +1468,10 @@ std::vector<SqlTok> TokenizeSqlForParamInference(std::string_view sql) {
       continue;
     }
     // Unquoted identifier or keyword
-    if (IsIdentStartChar(ch)) {
+    if (IsSqlWordStart(ch)) {
       const size_t start = i;
       ++i;
-      while (i < n && IsIdentContChar(sql[i])) {
+      while (i < n && IsSqlWordCont(sql[i])) {
         ++i;
       }
       SqlTok tok;
@@ -3671,30 +3300,15 @@ StatusOr<std::vector<SqlStatement>> SplitSqlStatementsWithPositions(
         continue;
       }
       if (current_char == '$') {
-        // Dollar-quoted string ($tag$...$tag$, tag optional): a ';' inside
-        // it must not split statements.  Scan the optional identifier tag
-        // and require the closing '$' of the opener; otherwise the '$' is a
-        // placeholder and stays ordinary text.
-        size_t j = i + 1;
-        // PostgreSQL dollar-quote tags follow unquoted-identifier rules:
-        // the first character cannot be a digit ($1$ is a placeholder).
-        if (j < sql.size() &&
-            std::isdigit(static_cast<unsigned char>(sql[j])) != 0) {
-          Append(current_char);
-          continue;
-        }
-        while (j < sql.size() &&
-               (std::isalnum(static_cast<unsigned char>(sql[j])) != 0 ||
-                sql[j] == '_')) {
-          ++j;
-        }
-        if (j < sql.size() && sql[j] == '$') {
-          dollar_tag = std::string(sql.substr(i, j - i + 1));
+        const std::string_view tag =
+            TryParseDollarQuoteTag(sql, i, /*allow_non_ascii_tag=*/false);
+        if (!tag.empty()) {
+          dollar_tag.assign(tag);
           dollar_quote = true;
           for (const char tag_char : dollar_tag) {
             Append(tag_char);
           }
-          i = j;
+          i += dollar_tag.size() - 1;
           continue;
         }
       }

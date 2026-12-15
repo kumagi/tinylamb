@@ -14,11 +14,13 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -309,6 +311,106 @@ inline void TuneTcpSocket(int fd) {
   // Rely on TCP keepalive (30s idle + 3x10s probes) rather than SO_RCVTIMEO /
   // SO_SNDTIMEO so idle persistent worker connections and slow TUs (>300s) are
   // not torn down spuriously while dead peers still fail within ~60s.
+}
+
+template <typename T>
+inline bool ParseSignedArg(const char* text, T min_val, T max_val, T* out) {
+  if (text == nullptr || *text == '\0') {
+    return false;
+  }
+  errno = 0;
+  char* end = nullptr;
+  const long long value = std::strtoll(text, &end, 10);
+  if (errno != 0 || end == text || *end != '\0' ||
+      value < static_cast<long long>(min_val) ||
+      value > static_cast<long long>(max_val)) {
+    return false;
+  }
+  *out = static_cast<T>(value);
+  return true;
+}
+
+template <typename T>
+inline bool ParseUnsignedArg(const char* text, T min_val, T max_val, T* out) {
+  if (text == nullptr || *text == '\0' || *text == '+' || *text == '-') {
+    return false;
+  }
+  errno = 0;
+  char* end = nullptr;
+  const unsigned long long value = std::strtoull(text, &end, 10);
+  if (errno != 0 || end == text || *end != '\0' ||
+      value < static_cast<unsigned long long>(min_val) ||
+      value > static_cast<unsigned long long>(max_val)) {
+    return false;
+  }
+  *out = static_cast<T>(value);
+  return true;
+}
+
+inline bool IsJoinedOutputArg(std::string_view arg) {
+  if (arg.size() <= 2 || !arg.starts_with("-o") || arg.starts_with("-opt-") ||
+      arg.find('=') != std::string_view::npos) {
+    return false;
+  }
+  const std::string_view path = arg.substr(2);
+  if (path.find('/') != std::string_view::npos) {
+    return true;
+  }
+  constexpr std::array<std::string_view, 6> kObjSuffixes = {
+      ".o", ".obj", ".lo", ".os", ".pch", ".gch"};
+  return std::any_of(kObjSuffixes.begin(), kObjSuffixes.end(),
+                     [path](std::string_view s) { return path.ends_with(s); });
+}
+
+template <typename ClientThreadList>
+inline void ReapClientThreads(ClientThreadList& client_threads) {
+  size_t out = 0;
+  for (size_t i = 0; i < client_threads.size(); ++i) {
+    if (client_threads[i].done->load(std::memory_order_acquire)) {
+      if (client_threads[i].thread.joinable()) {
+        client_threads[i].thread.join();
+      }
+    } else {
+      if (out != i) {
+        client_threads[out] = std::move(client_threads[i]);
+      }
+      ++out;
+    }
+  }
+  client_threads.resize(out);
+}
+
+template <typename ClientThreadList>
+inline void JoinClientThreads(ClientThreadList& client_threads) {
+  for (auto& entry : client_threads) {
+    if (entry.thread.joinable()) {
+      entry.thread.join();
+    }
+  }
+}
+
+template <typename ReapFn>
+inline bool HandleAcceptError(int err, bool stop_requested,
+                              ReapFn&& reap_finished, int* exit_code) {
+  if (err == EINTR) {
+    return !stop_requested;
+  }
+  if (err == EAGAIN || err == EWOULDBLOCK || err == ECONNABORTED ||
+      err == EPROTO) {
+    reap_finished();
+    return true;
+  }
+  if (err == EMFILE || err == ENFILE || err == ENOMEM || err == ENOBUFS) {
+    errno = err;
+    std::perror("accept (transient, retrying)");
+    reap_finished();
+    (void)::poll(nullptr, 0, 50);
+    return true;
+  }
+  errno = err;
+  std::perror("accept");
+  *exit_code = 1;
+  return false;
 }
 
 }  // namespace distcomp

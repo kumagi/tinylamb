@@ -17,12 +17,11 @@
 
 #include "common/platform/os.hpp"
 #include "common/platform/process.hpp"
+#include "server/cli_util.hpp"
 #include "server/postgres_server.hpp"
 
 #ifdef TINYLAMB_OS_POSIX
-#include <fcntl.h>
 #include <pthread.h>
-#include <unistd.h>
 #endif
 
 namespace {
@@ -120,38 +119,10 @@ bool ParseUnsigned(std::string_view input, unsigned long* result) {
   return true;
 }
 
-bool SanitizeStandardFds() {
-#ifdef TINYLAMB_OS_POSIX
-  for (const int fd : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}) {
-    if (::fcntl(fd, F_GETFD) == -1 && errno == EBADF) {
-      const int flags = (fd == STDIN_FILENO) ? O_RDONLY : O_WRONLY;
-      int null_fd = -1;
-      do {
-        null_fd = ::open("/dev/null", flags);
-      } while (null_fd < 0 && errno == EINTR);
-      if (null_fd < 0) {
-        return false;
-      }
-      if (null_fd != fd) {
-        int dup_rc = -1;
-        do {
-          dup_rc = ::dup2(null_fd, fd);
-        } while (dup_rc < 0 && errno == EINTR);
-        ::close(null_fd);
-        if (dup_rc < 0) {
-          return false;
-        }
-      }
-    }
-  }
-#endif
-  return true;
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (!SanitizeStandardFds()) {
+  if (!tinylamb::cli::SanitizeStandardFds().ok) {
     std::cerr << "failed to sanitize closed standard file descriptors\n";
     return 1;
   }

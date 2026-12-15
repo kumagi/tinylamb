@@ -90,24 +90,6 @@ def data_row_frame(result, row_index=0):
     return frame(b"D", values)
 
 
-def result_frames(result):
-    if result.status == pq.ExecStatus.FATAL_ERROR:
-        return error(
-            result.error_message.decode(errors="replace"),
-            (result.error_field(pq.DiagnosticField.SQLSTATE) or b"XX000").decode(),
-        )
-    if result.status == pq.ExecStatus.EMPTY_QUERY:
-        return frame(b"I")
-    if result.status not in (pq.ExecStatus.COMMAND_OK, pq.ExecStatus.TUPLES_OK):
-        raise ValueError("unsupported query result")
-    output = bytearray()
-    if result.nfields:
-        output += row_desc_frame(result)
-        for r in range(result.ntuples):
-            output += data_row_frame(result, r)
-    return bytes(output) + frame(b"C", result.command_status + b"\0")
-
-
 class Session:
     def __init__(self, branch, route):
         self.route = route

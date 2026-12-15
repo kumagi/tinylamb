@@ -88,38 +88,6 @@ struct TempFileGuard {
       : path_o(std::move(o)), path_d(std::move(d)) {}
 };
 
-// std::stoi throws on malformed input and silently wraps values outside the
-// uint16_t range (--port -1 used to listen on 65535). Fail closed instead.
-bool ParsePort(const char* text, uint16_t* port) {
-  if (text == nullptr || *text == '\0' || *text == '+' || *text == '-') {
-    return false;
-  }
-  errno = 0;
-  char* end = nullptr;
-  const unsigned long value = std::strtoul(text, &end, 10);
-  if (errno != 0 || end == text || *end != '\0' || value == 0 ||
-      value > std::numeric_limits<uint16_t>::max()) {
-    return false;
-  }
-  *port = static_cast<uint16_t>(value);
-  return true;
-}
-
-bool ParsePositiveU32(const char* text, uint32_t* out) {
-  if (text == nullptr || *text == '\0' || *text == '+' || *text == '-') {
-    return false;
-  }
-  errno = 0;
-  char* end = nullptr;
-  const unsigned long value = std::strtoul(text, &end, 10);
-  if (errno != 0 || end == text || *end != '\0' || value == 0 ||
-      value > std::numeric_limits<uint32_t>::max()) {
-    return false;
-  }
-  *out = static_cast<uint32_t>(value);
-  return true;
-}
-
 // Async-signal-safe stderr helpers for pre-exec child failure diagnostics.
 void WriteAllStderr(const char* data, size_t len) noexcept {
   size_t off = 0;
@@ -348,20 +316,7 @@ std::optional<distcomp::JobResult> ExecuteCompileJob(
       argv[i + 1] = tmp_o;
       has_o = true;
       ++i;
-    } else if (argv[i].starts_with("-o") && argv[i].size() > 2 &&
-               !argv[i].starts_with("-opt-") &&
-               argv[i].find('=') == std::string::npos &&
-               ([](const std::string& path) {
-                 auto ends_with = [&](const char* suffix) {
-                   const size_t n = std::strlen(suffix);
-                   return path.size() >= n &&
-                          path.compare(path.size() - n, n, suffix) == 0;
-                 };
-                 return path.find('/') != std::string::npos ||
-                        ends_with(".o") || ends_with(".obj") ||
-                        ends_with(".lo") || ends_with(".os") ||
-                        ends_with(".pch") || ends_with(".gch");
-               })(argv[i].substr(2))) {
+    } else if (distcomp::IsJoinedOutputArg(argv[i])) {
       orig_o = argv[i].substr(2);
       argv[i] = "-o" + tmp_o;
       has_o = true;
@@ -774,7 +729,9 @@ int main(int argc, char** argv) {
   if (const char* timeout_env =
           ::tinylamb::platform::GetEnv("DISTCOMP_JOB_TIMEOUT_SEC");
       (timeout_env != nullptr) && (*timeout_env != 0)) {
-    if (!ParsePositiveU32(timeout_env, &job_timeout_sec)) {
+    if (!distcomp::ParseUnsignedArg<uint32_t>(
+            timeout_env, 1, std::numeric_limits<uint32_t>::max(),
+            &job_timeout_sec)) {
       std::cerr << "Invalid DISTCOMP_JOB_TIMEOUT_SEC: " << timeout_env << "\n";
       return 1;
     }
@@ -790,7 +747,8 @@ int main(int argc, char** argv) {
         return 1;
       }
       const char* value = argv[++i];
-      if (!ParsePort(value, &port)) {
+      if (!distcomp::ParseUnsignedArg<uint16_t>(
+              value, 1, std::numeric_limits<uint16_t>::max(), &port)) {
         std::cerr << "Invalid port: " << value << "\n";
         return 1;
       }
@@ -806,7 +764,9 @@ int main(int argc, char** argv) {
         return 1;
       }
       const char* value = argv[++i];
-      if (!ParsePositiveU32(value, &job_timeout_sec)) {
+      if (!distcomp::ParseUnsignedArg<uint32_t>(
+              value, 1, std::numeric_limits<uint32_t>::max(),
+              &job_timeout_sec)) {
         std::cerr << "Invalid --job-timeout: " << value << "\n";
         return 1;
       }
@@ -884,50 +844,18 @@ int main(int argc, char** argv) {
     std::thread thread;
   };
   std::vector<ClientThread> client_threads;
-  auto reap_finished = [&]() {
-    size_t out = 0;
-    for (size_t i = 0; i < client_threads.size(); ++i) {
-      if (client_threads[i].done->load(std::memory_order_acquire)) {
-        if (client_threads[i].thread.joinable()) {
-          client_threads[i].thread.join();
-        }
-      } else {
-        if (out != i) {
-          client_threads[out] = std::move(client_threads[i]);
-        }
-        ++out;
-      }
-    }
-    client_threads.resize(out);
-  };
+  auto reap_finished = [&]() { distcomp::ReapClientThreads(client_threads); };
 
   int exit_code = 0;
   while (!g_stop_requested.load(std::memory_order_acquire)) {
     ScopedFd cfd(::accept4(srv.fd, nullptr, nullptr, SOCK_CLOEXEC));
     if (cfd.fd < 0) {
-      const int err = errno;
-      if (err == EINTR) {
-        if (g_stop_requested.load(std::memory_order_acquire)) {
-          break;
-        }
-        continue;
+      if (!distcomp::HandleAcceptError(
+              errno, g_stop_requested.load(std::memory_order_acquire),
+              reap_finished, &exit_code)) {
+        break;
       }
-      if (err == EAGAIN || err == EWOULDBLOCK || err == ECONNABORTED ||
-          err == EPROTO) {
-        reap_finished();
-        continue;
-      }
-      if (err == EMFILE || err == ENFILE || err == ENOMEM || err == ENOBUFS) {
-        errno = err;
-        std::perror("accept (transient, retrying)");
-        reap_finished();
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        continue;
-      }
-      errno = err;
-      std::perror("accept");
-      exit_code = 1;
-      break;
+      continue;
     }
     reap_finished();
     // Account for connections before authentication, including idle ones.
@@ -960,10 +888,6 @@ int main(int argc, char** argv) {
   }
   srv.Reset();
   // Join active compile handlers before ShmDirGuard removes shm_root.
-  for (ClientThread& entry : client_threads) {
-    if (entry.thread.joinable()) {
-      entry.thread.join();
-    }
-  }
+  distcomp::JoinClientThreads(client_threads);
   return exit_code;
 }

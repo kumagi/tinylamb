@@ -36,23 +36,6 @@ namespace {
 
 bool IsClientAlive(int ufd);
 
-// std::stoi throws on malformed input and wraps values outside the target
-// range. Command-line parsing must fail closed with a diagnostic instead.
-bool ParseIntArg(const char* text, int* out) {
-  if (text == nullptr || *text == '\0') {
-    return false;
-  }
-  errno = 0;
-  char* end = nullptr;
-  const long value = std::strtol(text, &end, 10);
-  if (errno != 0 || end == text || *end != '\0' || value < INT_MIN ||
-      value > INT_MAX) {
-    return false;
-  }
-  *out = static_cast<int>(value);
-  return true;
-}
-
 std::atomic<bool> g_stop_requested{false};
 
 void WaitClientClose(int fd) {
@@ -479,23 +462,6 @@ bool WriteFileAtomic(const std::string& path, const std::string& bytes) {
   return true;
 }
 
-bool HasSuffix(const std::string& s, const char* suffix) {
-  const size_t n = std::strlen(suffix);
-  return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
-}
-
-bool IsJoinedOutputArg(const std::string& a) {
-  if (a.size() <= 2 || !a.starts_with("-o") || a.starts_with("-opt-") ||
-      a.find('=') != std::string::npos) {
-    return false;
-  }
-  const std::string path = a.substr(2);
-  return path.find('/') != std::string::npos || HasSuffix(path, ".o") ||
-         HasSuffix(path, ".obj") || HasSuffix(path, ".lo") ||
-         HasSuffix(path, ".os") || HasSuffix(path, ".pch") ||
-         HasSuffix(path, ".gch");
-}
-
 bool IsDistributableCompile(const std::vector<std::string>& argv,
                             std::string& o_path, std::string& d_path) {
   bool has_c = false;
@@ -521,7 +487,7 @@ bool IsDistributableCompile(const std::vector<std::string>& argv,
       return false;
     } else if (a == "-o" && i + 1 < argv.size()) {
       o_path = argv[++i];
-    } else if (IsJoinedOutputArg(a)) {
+    } else if (distcomp::IsJoinedOutputArg(a)) {
       o_path = a.substr(2);
     } else if (a == "-MF" && i + 1 < argv.size()) {
       d_path = argv[++i];
@@ -904,24 +870,21 @@ int main(int argc, char** argv) {
     } else if (a == "--remote-ip" && i + 1 < argc) {
       remote_ip = argv[++i];
     } else if (a == "--remote-port" && i + 1 < argc) {
-      int parsed = 0;
-      if (!ParseIntArg(argv[++i], &parsed) || parsed < 0 || parsed > 65535) {
+      if (!distcomp::ParseSignedArg<uint16_t>(argv[++i], 0, 65535,
+                                              &remote_port)) {
         (void)std::fprintf(stderr, "distcomp_coord: invalid --remote-port\n");
         return 2;
       }
-      remote_port = static_cast<uint16_t>(parsed);
     } else if (a == "--local-jobs" && i + 1 < argc) {
       constexpr int kMaxJobs = 4096;
-      if (!ParseIntArg(argv[++i], &local_cap) || local_cap < 0 ||
-          local_cap > kMaxJobs) {
+      if (!distcomp::ParseSignedArg<int>(argv[++i], 0, kMaxJobs, &local_cap)) {
         (void)std::fprintf(
             stderr, "distcomp_coord: invalid --local-jobs (0..%d)\n", kMaxJobs);
         return 2;
       }
     } else if (a == "--remote-jobs" && i + 1 < argc) {
       constexpr int kMaxJobs = 4096;
-      if (!ParseIntArg(argv[++i], &remote_cap) || remote_cap < 0 ||
-          remote_cap > kMaxJobs) {
+      if (!distcomp::ParseSignedArg<int>(argv[++i], 0, kMaxJobs, &remote_cap)) {
         (void)std::fprintf(stderr,
                            "distcomp_coord: invalid --remote-jobs (0..%d)\n",
                            kMaxJobs);
@@ -1013,50 +976,18 @@ int main(int argc, char** argv) {
     std::thread thread;
   };
   std::vector<ClientThread> client_threads;
-  auto reap_finished = [&]() {
-    size_t out = 0;
-    for (size_t i = 0; i < client_threads.size(); ++i) {
-      if (client_threads[i].done->load(std::memory_order_acquire)) {
-        if (client_threads[i].thread.joinable()) {
-          client_threads[i].thread.join();
-        }
-      } else {
-        if (out != i) {
-          client_threads[out] = std::move(client_threads[i]);
-        }
-        ++out;
-      }
-    }
-    client_threads.resize(out);
-  };
+  auto reap_finished = [&]() { distcomp::ReapClientThreads(client_threads); };
 
   int exit_code = 0;
   while (!g_stop_requested.load(std::memory_order_acquire)) {
     distcomp::ScopedFd cfd(::accept4(srv.fd, nullptr, nullptr, SOCK_CLOEXEC));
     if (cfd.fd < 0) {
-      const int err = errno;
-      if (err == EINTR) {
-        if (g_stop_requested.load(std::memory_order_acquire)) {
-          break;
-        }
-        continue;
+      if (!distcomp::HandleAcceptError(
+              errno, g_stop_requested.load(std::memory_order_acquire),
+              reap_finished, &exit_code)) {
+        break;
       }
-      if (err == EAGAIN || err == EWOULDBLOCK || err == ECONNABORTED ||
-          err == EPROTO) {
-        reap_finished();
-        continue;
-      }
-      if (err == EMFILE || err == ENFILE || err == ENOMEM || err == ENOBUFS) {
-        errno = err;
-        std::perror("accept (transient, retrying)");
-        reap_finished();
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        continue;
-      }
-      errno = err;
-      std::perror("accept");
-      exit_code = 1;
-      break;
+      continue;
     }
     struct ucred cred{};
     socklen_t cred_len = sizeof(cred);
@@ -1089,11 +1020,7 @@ int main(int argc, char** argv) {
   srv.Reset();
   // HandleLocalClient keeps a reference to coord and may still emit trace
   // events. Join every accepted request before either object leaves scope.
-  for (ClientThread& entry : client_threads) {
-    if (entry.thread.joinable()) {
-      entry.thread.join();
-    }
-  }
+  distcomp::JoinClientThreads(client_threads);
   CloseTrace();
   return exit_code;
 }
