@@ -42,10 +42,6 @@ struct RowDecodeLimits {
 [[nodiscard]] Status EncodeRowBlock(std::span<const Row> rows,
                                     std::string* dst);
 
-[[nodiscard]] Status DecodeRowBlock(std::string_view* src,
-                                    std::vector<Row>* rows_out,
-                                    RowDecodeLimits limits = {});
-
 // Streaming cursor over an EncodeRowBlock frame (frame must outlive cursor).
 class RowBlockCursor {
  public:

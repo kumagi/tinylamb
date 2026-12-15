@@ -351,27 +351,20 @@ StatusOr<bool> ReadStreamHdr(SpillSegmentReader* r, uint32_t* rows,
   return true;
 }
 
-template <bool IsStream>
-StatusOr<bool> DecodeBlock(std::string_view* span, SpillSegmentReader* r,
-                           std::vector<Row>* out, RowDecodeLimits lim,
-                           const char* op) {
-  if ((IsStream ? r == nullptr : span == nullptr) || out == nullptr) {
+StatusOr<bool> DecodeBlock(SpillSegmentReader* r, std::vector<Row>* out,
+                           RowDecodeLimits lim, const char* op) {
+  if (r == nullptr || out == nullptr) {
     return StatusError(SC::kInvalidArgument, std::string("null arg in ") + op);
   }
   const size_t saved = out->size();
   auto res = CatchOom(op, [&]() -> StatusOr<bool> {
     uint32_t n = 0, bytes = 0;
-    std::string_view payload;
-    if constexpr (IsStream) {
-      ASSIGN_OR_RETURN(bool, has, ReadStreamHdr(r, &n, &bytes));
-      if (!has) {
-        return false;
-      }
-    } else {
-      RETURN_IF_FAIL(ReadSpanHdr(span, &n, &payload));
+    ASSIGN_OR_RETURN(bool, has, ReadStreamHdr(r, &n, &bytes));
+    if (!has) {
+      return false;
     }
     uint64_t rem = bytes;
-    ByteSource<IsStream> src{.span = &payload, .reader = r, .rem = &rem};
+    ByteSource<true> src{.reader = r, .rem = &rem};
     DecodeBudget b{.limit = lim.max_memory_bytes};
     ReserveCapped(out, n, b);
     for (uint32_t i = 0; i < n; ++i) {
@@ -500,12 +493,6 @@ StatusOr<bool> RowBlockCursor::Next(Row& out, RowDecodeLimits limits) {
   return true;
 }
 
-Status DecodeRowBlock(std::string_view* src, std::vector<Row>* rows_out,
-                      RowDecodeLimits limits) {
-  return DecodeBlock<false>(src, nullptr, rows_out, limits, "DecodeRowBlock")
-      .GetStatus();
-}
-
 Status WriteRowBlock(SpillSegmentWriter* writer, std::span<const Row> rows,
                      std::string* scratch_buffer) {
   if (writer == nullptr) {
@@ -527,7 +514,7 @@ StatusOr<bool> ReadRowBlock(SpillSegmentReader* reader,
   if (scratch_buffer != nullptr) {
     scratch_buffer->clear();
   }
-  return DecodeBlock<true>(nullptr, reader, rows_out, limits, "ReadRowBlock");
+  return DecodeBlock(reader, rows_out, limits, "ReadRowBlock");
 }
 
 RowBlockStreamReader::RowBlockStreamReader(SpillSegmentReader* reader,

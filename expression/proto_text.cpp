@@ -1110,17 +1110,6 @@ bool TryProtoTextGetField(SV text, SV key, Value* out) {
   return ExcShimUnwrap(TryReadProtoTextField(text, key, out),
                        "TryProtoTextGetField");
 }
-OptStr ProtoTextSetField(SV text, const std::vector<std::string>& path,
-                         const Value& new_value, const std::string& type_name) {
-  return ExcShimUnwrap(TryProtoTextSetField(text, path, new_value, type_name),
-                       "ProtoTextSetField");
-}
-std::string ConstructProtoText(
-    const std::string& type_name,
-    const std::vector<std::pair<std::string, Value>>& fields) {
-  return ExcShimUnwrap(TryConstructProtoText(type_name, fields),
-                       "ConstructProtoText");
-}
 void ValidateEnumFieldValue(const std::string& type_name,
                             const std::string& field_name, const Value& value) {
   if (const Status s = TryValidateEnumFieldValue(type_name, field_name, value);
@@ -1559,10 +1548,6 @@ bool IsKnownEnumTypeName(const std::string& type_name) {
          std::ranges::any_of(Enums(), [&](const EnumSchema& e) {
            return low == PkgMsg(AsciiToLower(e.short_name));
          });
-}
-std::string AppendProtoTypeMarker(const std::string& payload,
-                                  const std::string& type_name) {
-  return "# tinylamb-proto-type=" + AsciiToLower(type_name) + "\n" + payload;
 }
 std::string ExtractProtoTypeMarker(SV text) {
   constexpr SV kMarker = "# tinylamb-proto-type=";

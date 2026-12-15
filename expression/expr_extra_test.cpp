@@ -321,25 +321,6 @@ TEST(ExprExtraTest, QueryUdfArrayCaseAndBinaryBugfixes) {
   ASSERT_TRUE(q_ci.HasValue());
   EXPECT_EQ(q_ci.Value(), Value(true));
 
-  SqlScalarFunction fn;
-  fn.name = "test_udf";
-  fn.params = {"a", "b"};
-  fn.defaults = {nullptr,
-                 BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kAdd,
-                                     ConstantValueExp(Value(10)))};
-  const auto bound = BindSqlUdfArguments(fn, {Value(int64_t{5})});
-  ASSERT_TRUE(bound.HasValue());
-  EXPECT_EQ(bound.Value().row.values_[1], Value(int64_t{15}));
-  EXPECT_FALSE(BindSqlUdfArguments(fn, {}).HasValue());
-
-  SqlScalarFunction dup_fn;
-  dup_fn.name = "dup_param_udf";
-  dup_fn.params = {"x", "x"};
-  dup_fn.body = ColumnValueExp("x");
-  EXPECT_FALSE(
-      BindSqlUdfArguments(dup_fn, {Value(int64_t{1}), Value(int64_t{2})})
-          .HasValue());
-
   const ArrayExpression mixed_num(
       {ConstantValueExp(Value(int64_t{1})), ConstantValueExp(Value(2.5))}, "");
   const Value arr_val = mixed_num.Evaluate(Row({}), Schema());
@@ -1351,36 +1332,6 @@ TEST(ExprExtraTest, PlainBraceStringsCompareByBytesAndRejectStructMismatch) {
   EXPECT_FALSE(st_lt_text.HasValue());
   EXPECT_FALSE(st_bad_brace.HasValue());
   EXPECT_FALSE(st_like.HasValue());
-}
-
-TEST(ExprExtraTest, SqlScalarUdfReusesSchemaCacheAndHandlesReplace) {
-  SqlScalarFunction v1;
-  v1.name = "cached_add_one_test";
-  v1.params = {"x"};
-  v1.body = BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kAdd,
-                                ConstantValueExp(Value(int64_t{1})));
-  RegisterSqlScalarFunction(v1);
-
-  const FunctionCallExpression call("cached_add_one_test",
-                                    {ColumnValueExp("v")});
-  const Schema schema("t", {Column("v", ValueType::kInt64)});
-  ASSIGN_OR_ASSERT_FAIL(Value, r1,
-                        call.TryEvaluate(Row({Value(int64_t{41})}), schema));
-  ASSIGN_OR_ASSERT_FAIL(Value, r2,
-                        call.TryEvaluate(Row({Value(int64_t{99})}), schema));
-  EXPECT_EQ(r1, Value(int64_t{42}));
-  EXPECT_EQ(r2, Value(int64_t{100}));
-
-  SqlScalarFunction v2;
-  v2.name = "cached_add_one_test";
-  v2.params = {"x"};
-  v2.body = BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kAdd,
-                                ConstantValueExp(Value(int64_t{2})));
-  RegisterSqlScalarFunction(v2);
-
-  ASSIGN_OR_ASSERT_FAIL(Value, r3,
-                        call.TryEvaluate(Row({Value(int64_t{41})}), schema));
-  EXPECT_EQ(r3, Value(int64_t{43}));
 }
 
 }  // namespace tinylamb

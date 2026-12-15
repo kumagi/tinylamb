@@ -28,6 +28,7 @@
 #include "common/constants.hpp"
 #include "common/join_hash.hpp"
 #include "common/log_message.hpp"
+#include "common/platform/int128_conversion.hpp"
 #include "common/platform/process.hpp"
 #include "expression/bytecode.hpp"
 #include "expression/jit_runtime.hpp"
@@ -420,50 +421,6 @@ void UnpackNullBitmapToBytes(span<const uint64_t> bitmap, size_t count,
     }
   }
 }
-// Lean: BranchlessJitCodegen (zonemap_prefix_sum_masked_sound).
-bool JitInt64Kernels::CanUseUncheckedSum(int64_t running_total,
-                                         int64_t min_value, int64_t max_value,
-                                         size_t count) noexcept {
-  if (min_value > max_value) {
-    return false;
-  }
-  const i128 c = static_cast<i128>(count);
-  return CanUseUncheckedSumWithEnvelope(
-      running_total, c * (min_value < 0 ? i128{min_value} : 0),
-      c * (max_value > 0 ? i128{max_value} : 0));
-}
-bool JitInt64Kernels::CanUseUncheckedSumWithEnvelope(int64_t running_total,
-                                                     i128 prefix_min,
-                                                     i128 prefix_max) noexcept {
-  return prefix_min <= prefix_max &&
-         FitsI64(i128{running_total} + prefix_min) &&
-         FitsI64(i128{running_total} + prefix_max);
-}
-bool JitInt64Kernels::CanUseUncheckedSumForInitialRange(int64_t init_lo,
-                                                        int64_t init_hi,
-                                                        int64_t min_value,
-                                                        int64_t max_value,
-                                                        size_t count) noexcept {
-  return init_lo <= init_hi &&
-         CanUseUncheckedSum(init_lo, min_value, max_value, count) &&
-         CanUseUncheckedSum(init_hi, min_value, max_value, count);
-}
-// Lean: FusedAggregateJit (affine_endpoints_bound, guarded_fused_sum).
-bool JitInt64Kernels::CanUseFilterProjectSum(int64_t min_value,
-                                             int64_t max_value,
-                                             int64_t multiplier, int64_t addend,
-                                             int64_t initial,
-                                             size_t count) noexcept {
-  if (min_value > max_value) {
-    return false;
-  }
-  const auto [lo, hi] =
-      std::minmax({i128{min_value} * multiplier, i128{max_value} * multiplier});
-  return FitsI64(lo) && FitsI64(hi) && FitsI64(lo + addend) &&
-         FitsI64(hi + addend) &&
-         CanUseUncheckedSum(initial, static_cast<int64_t>(lo + addend),
-                            static_cast<int64_t>(hi + addend), count);
-}
 struct JitInt64Kernels::Impl {
   static OptK Wrap(shared_ptr<Impl> p) {
     return p ? OptK(JitInt64Kernels(std::move(p))) : std::nullopt;
@@ -473,11 +430,7 @@ struct JitInt64Kernels::Impl {
 #endif
   FilterFn filter{nullptr};
   ProjectionFn projection{nullptr};
-  SumFn sum{nullptr};
-  MaskedSumFn masked_sum{nullptr};
-  FilterProjectSumFn filter_project_sum{nullptr};
   FilterHashProbeFn filter_hash_probe{nullptr};
-  SumCheckedFn sum_checked{nullptr};
   ProjectionCheckedFn projection_checked{nullptr};
   double compile_ms{0};
 };
@@ -597,43 +550,6 @@ OptK CompileProjT(uint8_t kind, const char* sym, bool checked) {
     RetV(u);
   });
 }
-template <auto Slot>
-OptK CompileSumT(uint8_t kind, const char* sym, bool masked, bool checked) {
-  return CompileInt64Kernel(KKey(kind), sym, Slot, [&](IrUnit& u) {
-    vector<Ty*> pt =
-        masked ? vector<Ty*>{u.ptr, u.ptr, u.i64} : vector<Ty*>{u.ptr, u.i64};
-    vector<unsigned> na = masked ? vector<unsigned>{0, 1} : vector<unsigned>{0};
-    if (checked) {
-      na.push_back(static_cast<unsigned>(pt.size()));
-      pt.push_back(u.ptr);
-    }
-    auto* fn = u.CreateFn(u.i64, pt, sym, LFn::ExternalLinkage, na);
-    u.Entry(fn);
-    Val *in = fn->getArg(0), *nulls = masked ? fn->getArg(1) : nullptr,
-        *cnt = fn->getArg(masked ? 2 : 1);
-    vector<Val*> inits{u.I64(0)};
-    if (checked) {
-      inits.push_back(BFalse(u));
-    }
-    auto body = [&](Val* i, const auto& acc) -> vector<Val*> {
-      Val* v = u.LoadAt(u.i64, in, i);
-      if (masked) {
-        v = u.Sel(u.Ne(u.LoadAt(u.i8, nulls, i), I8(u, 0)), u.I64(0), v);
-      }
-      if (!checked) {
-        return {u.Add(acc[0], v)};
-      }
-      auto [sv, so] = EmitOvf(u, Intr::sadd_with_overflow, acc[0], v);
-      return {sv, u.Or(acc[1], so)};
-    };
-    auto res =
-        u.ForLoop(fn, u.I64(0), cnt, u.I64(1), inits, nullptr, "s", body);
-    if (checked) {
-      u.Store(u.Z8(res[1]), fn->getArg(masked ? 3 : 2));
-    }
-    Ret(u, res[0]);
-  });
-}
 void BuildFilterHashProbe(IrUnit& u, llvm::CmpInst::Predicate pred) {
   auto* fn = u.CreateFn(
       u.i64,
@@ -724,12 +640,8 @@ bool JitInt64Kernels::Available() noexcept {
 #ifndef TINYLAMB_HAS_LLVM
 OptK JitInt64Kernels::CompileFilter(BO) { return std::nullopt; }
 OptK JitInt64Kernels::CompileProjection() { return std::nullopt; }
-OptK JitInt64Kernels::CompileSum() { return std::nullopt; }
-OptK JitInt64Kernels::CompileMaskedSum() { return std::nullopt; }
-OptK JitInt64Kernels::CompileFilterProjectSum(BO, bool) { return std::nullopt; }
 OptK JitInt64Kernels::CompileFilterHashProbe(BO) { return std::nullopt; }
 OptK JitInt64Kernels::CompileProjectionChecked() { return std::nullopt; }
-OptK JitInt64Kernels::CompileSumChecked() { return std::nullopt; }
 #else
 OptK JitInt64Kernels::CompileFilter(BO op) {
   const auto pred = CmpPred(op);
@@ -756,53 +668,9 @@ OptK JitInt64Kernels::CompileFilter(BO op) {
 OptK JitInt64Kernels::CompileProjection() {
   return CompileProjT<&Impl::projection>(1, "tinylamb_project", false);
 }
-OptK JitInt64Kernels::CompileSum() {
-  return CompileSumT<&Impl::sum>(2, "tinylamb_sum", false, false);
-}
-// Lean: BranchlessJitCodegen (zonemap_prefix_sum_masked_sound).
-OptK JitInt64Kernels::CompileMaskedSum() {
-  return CompileSumT<&Impl::masked_sum>(3, "tinylamb_masked_sum", true, false);
-}
 OptK JitInt64Kernels::CompileProjectionChecked() {
   return CompileProjT<&Impl::projection_checked>(6, "tinylamb_project_checked",
                                                  true);
-}
-OptK JitInt64Kernels::CompileSumChecked() {
-  return CompileSumT<&Impl::sum_checked>(7, "tinylamb_sum_checked", false,
-                                         true);
-}
-// Lean: FusedAggregateJit (fused_matches_materialized, guarded_fused_sum).
-OptK JitInt64Kernels::CompileFilterProjectSum(BO op, bool skip_rejected_loads) {
-  const auto pred = CmpPred(op);
-  if (!pred) {
-    return std::nullopt;
-  }
-  return CompileInt64Kernel(
-      KKey(4, static_cast<uint8_t>(op), skip_rejected_loads ? 1 : 0),
-      "tinylamb_filter_project_sum", &Impl::filter_project_sum,
-      [pr = *pred, skip = skip_rejected_loads](IrUnit& u) {
-        auto* fn = u.CreateFn(
-            u.i64, {u.ptr, u.ptr, u.i64, u.i64, u.i64, u.i64, u.i64, u.ptr},
-            "tinylamb_filter_project_sum", LFn::ExternalLinkage, {7});
-        u.Entry(fn);
-        Val* z = u.I64(0);
-        auto body = [&](Val* i, const auto& acc) -> vector<Val*> {
-          Val* pass = u.b.CreateICmp(pr, u.LoadAt(u.i64, fn->getArg(0), i),
-                                     fn->getArg(3));
-          auto proj = [&] {
-            Val* v = u.LoadAt(u.i64, fn->getArg(1), i);
-            return u.Add(u.Mul(v, fn->getArg(4)), fn->getArg(5));
-          };
-          Val* c = skip ? u.IfElse(pass, "acc", proj, [&] { return z; })
-                        : u.Sel(pass, proj(), z);
-          return {u.Add(acc[0], c), u.Add(acc[1], u.Z64(pass))};
-        };
-        auto res = u.ForLoop(fn, z, fn->getArg(2), u.I64(1), {fn->getArg(6), z},
-                             nullptr, "fps", body);
-        u.Store(res[1], fn->getArg(7));
-        Ret(u, res[0]);
-      },
-      skip_rejected_loads ? "fused_sum_conditional_load" : "fused_sum_masked");
 }
 // Lean model: TinylambOpt.FilterHashProbe.
 OptK JitInt64Kernels::CompileFilterHashProbe(BO op) {
@@ -832,27 +700,6 @@ void JitInt64Kernels::Project(const int64_t* input, int64_t* output,
   impl_->projection(input, output, U64(count), multiplier, addend);
 }
 TINYLAMB_JIT_CALL_BOUNDARY
-int64_t JitInt64Kernels::Sum(const int64_t* input, size_t count) const {
-  CHECK_MSG(impl_ && impl_->sum, "not a sum kernel");
-  return impl_->sum(input, U64(count));
-}
-TINYLAMB_JIT_CALL_BOUNDARY
-int64_t JitInt64Kernels::MaskedSum(const int64_t* input, const uint8_t* nulls,
-                                   size_t count) const {
-  CHECK_MSG(impl_ && impl_->masked_sum, "not a masked sum kernel");
-  return impl_->masked_sum(input, nulls, U64(count));
-}
-TINYLAMB_JIT_CALL_BOUNDARY
-int64_t JitInt64Kernels::FilterProjectSum(const int64_t* filter,
-                                          const int64_t* input, size_t count,
-                                          int64_t constant, int64_t multiplier,
-                                          int64_t addend, int64_t initial,
-                                          uint64_t* selected) const {
-  CHECK_MSG(impl_ && impl_->filter_project_sum, "not a fused sum kernel");
-  return impl_->filter_project_sum(filter, input, count, constant, multiplier,
-                                   addend, initial, selected);
-}
-TINYLAMB_JIT_CALL_BOUNDARY
 size_t JitInt64Kernels::FilterHashProbe(const int64_t* filter,
                                         const int64_t* keys, size_t count,
                                         int64_t constant, const size_t* heads,
@@ -875,15 +722,6 @@ void JitInt64Kernels::ProjectChecked(const int64_t* input, int64_t* output,
                             &ao);
   SetOpt(multiply_overflowed, mo != 0);
   SetOpt(add_overflowed, ao != 0);
-}
-TINYLAMB_JIT_CALL_BOUNDARY
-int64_t JitInt64Kernels::SumChecked(const int64_t* input, size_t count,
-                                    bool* overflowed) const {
-  CHECK_MSG(impl_ && impl_->sum_checked, "not a checked sum kernel");
-  uint8_t of = 0;
-  const int64_t total = impl_->sum_checked(input, U64(count), &of);
-  SetOpt(overflowed, of != 0);
-  return total;
 }
 double JitInt64Kernels::CompileMilliseconds() const {
   return impl_ ? impl_->compile_ms : 0.0;
@@ -2290,47 +2128,6 @@ bool JitBranchlessProgram::Filter(span<const ColIn> columns, size_t count,
                            return se == 0;
                          });
 }
-TINYLAMB_JIT_CALL_BOUNDARY
-bool JitBranchlessProgram::FilterFirstMatch(span<const ColIn> columns,
-                                            size_t count, size_t* out_match_row,
-                                            bool* out_used_unchecked) const {
-  bool any_nulls = false, empty = false;
-  const auto fn = out_match_row != nullptr
-                      ? PrepareBranchlessExec<Impl::FilterFn>(
-                            *this, impl_.get(), columns, count, {}, true,
-                            &any_nulls, out_used_unchecked, &empty)
-                      : nullptr;
-  if (empty || fn == nullptr) {
-    if (empty) {
-      *out_match_row = 0;
-    }
-    return empty;
-  }
-  array<ColDesc, kMaxJitCols> descs{};
-  const int64_t* pool = bound_consts_.empty() ? nullptr : bound_consts_.data();
-  constexpr size_t kBallotLanes = 64;
-  array<uint8_t, kBallotLanes> keep{};
-  // Lean: PredicateBallots_All (LimitBeforeFault, TrapBallot, MaskedTruth).
-  for (size_t off = 0; off < count; off += kBallotLanes) {
-    const size_t n = std::min(count - off, kBallotLanes);
-    FillColDescs(impl_->spec.column_encodings, columns, off, any_nulls,
-                 descs.data());
-    uint8_t se = 0;
-    fn(descs.data(), U64(n), pool, keep.data(), &se);
-    if (se != 0) {
-      return false;
-    }
-    for (size_t i = 0; i < n; ++i) {
-      if (keep[i] != 0) {
-        *out_match_row = off + i;
-        return true;
-      }
-    }
-  }
-  *out_match_row = count;
-  return true;
-}
-
 // Stage-Wide Fused LLVM ORC JIT Module (`JitStageProgram`).
 static_assert(sizeof(AggState) == 40 && offsetof(AggState, value) == 0 &&
               offsetof(AggState, count) == 8 &&

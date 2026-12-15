@@ -17,6 +17,24 @@
 namespace tinylamb {
 namespace {
 
+Status CursorDecodeAll(std::string_view frame, std::vector<Row>* out,
+                       RowDecodeLimits limits = {}) {
+  RowBlockCursor cursor;
+  RETURN_IF_FAIL(cursor.Open(frame));
+  std::vector<Row> decoded;
+  while (true) {
+    Row row;
+    ASSIGN_OR_RETURN(bool, has, cursor.Next(row, limits));
+    if (!has) {
+      for (Row& r : decoded) {
+        out->push_back(std::move(r));
+      }
+      return Status::kSuccess;
+    }
+    decoded.push_back(std::move(row));
+  }
+}
+
 TEST(RowBlockCodecTest, CursorReusesOutputAndChecksFrameBoundaries) {
   std::vector<Row> rows{Row{Value(4), Value("stored")},
                         Row{Value(), Value("other")}};
@@ -66,10 +84,8 @@ TEST(RowBlockCodecTest, RoundTripsAllValueVariantsIncludingLargeStrings) {
   std::string encoded;
   ASSERT_EQ(EncodeRowBlock(rows, &encoded), Status::kSuccess);
 
-  std::string_view sv(encoded);
   std::vector<Row> decoded;
-  ASSERT_EQ(DecodeRowBlock(&sv, &decoded), Status::kSuccess);
-  EXPECT_TRUE(sv.empty());
+  ASSERT_EQ(CursorDecodeAll(encoded, &decoded), Status::kSuccess);
   ASSERT_EQ(decoded.size(), rows.size());
   EXPECT_EQ(decoded[0], rows[0]);
   EXPECT_EQ(decoded[0][0].Collation(), 2);
@@ -186,9 +202,8 @@ TEST(RowBlockCodecTest, RejectsCorruptTruncatedStream) {
   const std::string full = encoded;
   for (size_t keep = 1; keep < full.size(); ++keep) {
     encoded = full.substr(0, keep);
-    std::string_view sv(encoded);
     std::vector<Row> out;
-    const Status st = DecodeRowBlock(&sv, &out);
+    const Status st = CursorDecodeAll(encoded, &out);
     EXPECT_EQ(st.GetCode(), StatusCode::kCorrupt) << "truncated to " << keep;
     EXPECT_TRUE(out.empty()) << "truncated to " << keep;
   }
@@ -202,21 +217,19 @@ TEST(RowBlockCodecTest, RejectsTrailingPayloadWithoutAppendingRows) {
   const auto payload_size = static_cast<uint32_t>(encoded.size() - 8);
   std::memcpy(encoded.data() + sizeof(uint32_t), &payload_size,
               sizeof(payload_size));
-  std::string_view data(encoded);
   std::vector<Row> output{Row({Value(14)})};
-  EXPECT_EQ(DecodeRowBlock(&data, &output).GetCode(), StatusCode::kCorrupt);
+  EXPECT_EQ(CursorDecodeAll(encoded, &output).GetCode(), StatusCode::kCorrupt);
   EXPECT_EQ(output, (std::vector<Row>{Row({Value(14)})}));
 }
 
 TEST(RowBlockCodecTest, RejectsHugeRowCountAndOversizedPayloadWithoutOom) {
-  // 1) DecodeRowBlock: row_count exceeds minimum possible rows for payload.
+  // 1) RowBlockCursor: row_count exceeds minimum possible rows for payload.
   {
     std::array<uint32_t, 3> raw = {0xffffffffU, 4U, 0U};
     std::string buf(reinterpret_cast<const char*>(raw.data()),
                     raw.size() * sizeof(uint32_t));
-    std::string_view sv(buf);
     std::vector<Row> out;
-    const Status st = DecodeRowBlock(&sv, &out);
+    const Status st = CursorDecodeAll(buf, &out);
     EXPECT_EQ(st.GetCode(), StatusCode::kCorrupt);
   }
 
@@ -275,7 +288,6 @@ TEST(RowBlockCodecTest, MemoryEstimationAndSpillArgumentValidation) {
   std::string dst;
   EXPECT_EQ(EncodeSpillValue(v, nullptr).GetCode(),
             StatusCode::kInvalidArgument);
-  std::string_view src;
   EXPECT_EQ(DecodeSpillValue(nullptr).GetStatus().GetCode(),
             StatusCode::kInvalidArgument);
   EXPECT_EQ(EncodeSpillRow(Row(), nullptr).GetCode(),
@@ -285,10 +297,6 @@ TEST(RowBlockCodecTest, MemoryEstimationAndSpillArgumentValidation) {
   EXPECT_EQ(EncodeRowBlock({}, nullptr).GetCode(),
             StatusCode::kInvalidArgument);
   std::vector<Row> rows;
-  EXPECT_EQ(DecodeRowBlock(nullptr, &rows).GetCode(),
-            StatusCode::kInvalidArgument);
-  EXPECT_EQ(DecodeRowBlock(&src, nullptr).GetCode(),
-            StatusCode::kInvalidArgument);
   EXPECT_EQ(WriteRowBlock(nullptr, {}).GetCode(), StatusCode::kInvalidArgument);
   EXPECT_EQ(ReadRowBlock(nullptr, &rows).GetStatus().GetCode(),
             StatusCode::kInvalidArgument);
@@ -403,18 +411,9 @@ TEST(RowBlockCodecTest, EnforcesMemoryBudgetAndDistinguishesCorruption) {
   std::string encoded_many;
   ASSERT_EQ(EncodeRowBlock(many_empty, &encoded_many), Status::kSuccess);
   {
-    std::string_view sv(encoded_many);
     std::vector<Row> out;
-    ASSERT_EQ(DecodeRowBlock(&sv, &out), Status::kSuccess);
+    ASSERT_EQ(CursorDecodeAll(encoded_many, &out), Status::kSuccess);
     EXPECT_EQ(out.size(), many_empty.size());
-  }
-  {
-    std::string_view sv(encoded_many);
-    std::vector<Row> out{Row({Value(int64_t{99})})};
-    const Status st =
-        DecodeRowBlock(&sv, &out, RowDecodeLimits{.max_memory_bytes = 4096});
-    EXPECT_EQ(st.GetCode(), StatusCode::kMemoryLimitExceeded);
-    EXPECT_EQ(out, (std::vector<Row>{Row({Value(int64_t{99})})}));
   }
 
   // 3) ReadRowBlock and RowBlockStreamReader enforce budget per block / row

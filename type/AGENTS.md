@@ -43,8 +43,8 @@ serializes through here; depends only on `common/`.
   (catalog function signatures), `date.*`, `interval.*`.
 - `row_block_codec.{hpp,cpp}` — self-describing arbitrary-length `Row` / `Value`
   serialization (`EncodeSpillValue`/`DecodeSpillValue`, `EncodeSpillRow`/
-  `DecodeSpillRow`, `EncodeRowBlock`/`DecodeRowBlock`, `WriteRowBlock`/
-  `ReadRowBlock`) used by the executor OOC sinks (`external_sorter`,
+  `DecodeSpillRow`, `EncodeRowBlock`, `WriteRowBlock`/`ReadRowBlock`, and
+  `RowBlockCursor` / `RowBlockStreamReader`) used by the executor OOC sinks (`external_sorter`,
   `spillable_store`, `ooc_*_sink`, `chunk_codec`, `recursive_partitioner`) and
   by `update.cpp` / `foreign_key.cpp` (`RowPosition` persistence is handled
   separately via fixed-size encoding in `executor/detail/ooc/chunk_codec.cpp`).

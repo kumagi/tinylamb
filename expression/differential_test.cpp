@@ -1280,24 +1280,6 @@ TEST(DifferentialTest, EvaluateDetailPath_NumericEdgeCases_MatchesCanonical) {
 TEST(DifferentialTest, CheckedJitKernels_OverflowMatchesAstThrow) {
   // Fixed: the wrapping JIT kernels returned wrapped values where the AST
   // throws. The checked kernels must report overflow on the same inputs.
-  const auto sum = JitInt64Kernels::CompileSumChecked();
-  if (!sum.has_value()) {
-    GTEST_SKIP() << "JIT CompileSumChecked() unavailable; checked SUM overflow "
-                    "differential not verified";
-  }
-  {
-    const std::array<int64_t, 2> inputs{std::numeric_limits<int64_t>::max(),
-                                        int64_t{1}};
-    bool overflowed = false;
-    (void)sum->SumChecked(inputs.data(), inputs.size(), &overflowed);
-    EXPECT_TRUE(overflowed);
-  }
-  {
-    const std::array<int64_t, 2> inputs{int64_t{1}, int64_t{2}};
-    bool overflowed = true;
-    (void)sum->SumChecked(inputs.data(), inputs.size(), &overflowed);
-    EXPECT_FALSE(overflowed);
-  }
   const auto proj = JitInt64Kernels::CompileProjectionChecked();
   if (!proj.has_value()) {
     GTEST_SKIP() << "JIT CompileProjectionChecked() unavailable; checked "

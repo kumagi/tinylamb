@@ -105,22 +105,6 @@ TEST(FunctionCallAuditTest, EmptyDateArithmeticHasInvalidResultType) {
   }
 }
 
-TEST(FunctionCallAuditTest, UdfOnlyPadsOptionalTrailingParameters) {
-  SqlScalarFunction function;
-  function.name = "audit_udf";
-  function.params = {"optional", "required"};
-  function.defaults = {ConstantValueExp(Value(1)), nullptr};
-  EXPECT_EQ(function.RequiredArgs(), 2U);
-  EXPECT_FALSE(BindSqlUdfArguments(function, {Value(4)}).HasValue());
-  EXPECT_TRUE(BindSqlUdfArguments(function, {Value(4), Value(5)}).HasValue());
-  function.defaults = {nullptr, ConstantValueExp(Value(9))};
-  auto binding = BindSqlUdfArguments(function, {Value(4)});
-  ASSERT_TRUE(binding.HasValue());
-  EXPECT_EQ(binding.Value().row, Row({Value(4), Value(9)}));
-  function.defaults.clear();
-  EXPECT_FALSE(BindSqlUdfArguments(function, {Value(4)}).HasValue());
-}
-
 TEST(FunctionCallAuditTest, ChrRejectsNonIntegerArguments) {
   for (const Value& value :
        {Value(65.5), Value("65"), Value::DateFromDays(65)}) {

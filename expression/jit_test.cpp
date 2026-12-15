@@ -59,47 +59,6 @@ TEST(JitTest, BranchlessProgramsSurviveCacheEviction) {
   }
 }
 
-TEST(JitTest, FusedFilterProjectSumPreservesIncomingTotalAndCardinality) {
-  for (bool conditional_load : {false, true}) {
-    auto kernel = JitInt64Kernels::CompileFilterProjectSum(
-        BinaryOperation::kGreaterThan, conditional_load);
-    if (!kernel) {
-      GTEST_SKIP() << "LLVM JIT unavailable";
-    }
-    std::array<int64_t, 1031> keys{};
-    std::array<int64_t, 1031> values{};
-    int64_t expected = -19;
-    uint64_t expected_count = 0;
-    for (size_t row = 0; row < keys.size(); ++row) {
-      keys[row] = static_cast<int64_t>(row % 4);
-      values[row] = static_cast<int64_t>(row % 19) - 9;
-      if (keys[row] > 1) {
-        expected += (values[row] * -3) + 5;
-        ++expected_count;
-      }
-    }
-    uint64_t selected = 0;
-    EXPECT_EQ(kernel->FilterProjectSum(keys.data(), values.data(), keys.size(),
-                                       1, -3, 5, -19, &selected),
-              expected);
-    EXPECT_EQ(selected, expected_count);
-    EXPECT_EQ(kernel->FilterProjectSum(keys.data(), values.data(), keys.size(),
-                                       3, -3, 5, -19, &selected),
-              -19);
-    EXPECT_EQ(selected, 0U);
-  }
-}
-
-TEST(JitTest, FusedSumRequiresSafeMultiplyAddAndRunningPrefixes) {
-  EXPECT_TRUE(JitInt64Kernels::CanUseFilterProjectSum(-9, 9, -3, 5, -19, 1031));
-  EXPECT_FALSE(JitInt64Kernels::CanUseFilterProjectSum(INT64_MAX, INT64_MAX, 2,
-                                                       -INT64_MAX, 0, 1));
-  EXPECT_FALSE(JitInt64Kernels::CanUseFilterProjectSum(INT64_MAX, INT64_MAX, 1,
-                                                       1, 0, 1));
-  EXPECT_FALSE(
-      JitInt64Kernels::CanUseFilterProjectSum(-1, 1, 1, 0, INT64_MAX, 2));
-}
-
 TEST(JitTest, JitInt64Kernels_WhenCompiled_MatchScalarResults) {
   std::vector<int64_t> input(4096);
   std::iota(input.begin(), input.end(), int64_t{-2048});
@@ -111,8 +70,7 @@ TEST(JitTest, JitInt64Kernels_WhenCompiled_MatchScalarResults) {
   auto filter =
       JitInt64Kernels::CompileFilter(BinaryOperation::kGreaterThanEquals);
   auto projection = JitInt64Kernels::CompileProjection();
-  auto sum = JitInt64Kernels::CompileSum();
-  if (!filter.has_value() || !projection.has_value() || !sum.has_value()) {
+  if (!filter.has_value() || !projection.has_value()) {
     GTEST_FAIL() << "failed";
     return;
   }
@@ -125,8 +83,6 @@ TEST(JitTest, JitInt64Kernels_WhenCompiled_MatchScalarResults) {
     EXPECT_EQ(selected[index], input[index] >= 17);
     EXPECT_EQ(projected[index], (input[index] * 3) + 7);
   }
-  EXPECT_EQ(sum->Sum(input.data(), input.size()),
-            std::accumulate(input.begin(), input.end(), int64_t{0}));
   EXPECT_GT(filter->CompileMilliseconds(), 0.0);
 }
 
@@ -136,15 +92,11 @@ TEST(JitTest, OptimizedKernelsHandleUnalignedTailsAndChangedInputs) {
   }
   auto filter = JitInt64Kernels::CompileFilter(BinaryOperation::kGreaterThan);
   auto projection = JitInt64Kernels::CompileProjection();
-  auto sum = JitInt64Kernels::CompileSum();
   if (!(filter.has_value())) {
     FAIL() << "Expected a value for filter";
   }
   if (!(projection.has_value())) {
     FAIL() << "Expected a value for projection";
-  }
-  if (!(sum.has_value())) {
-    FAIL() << "Expected a value for sum";
   }
 
   for (size_t count : {0U, 1U, 7U, 8U, 15U, 16U, 31U, 32U, 63U, 65U, 1023U}) {
@@ -157,10 +109,7 @@ TEST(JitTest, OptimizedKernelsHandleUnalignedTailsAndChangedInputs) {
 
       filter->Filter(input.data() + 1, selected.data() + 1, count, generation);
       projection->Project(input.data() + 1, output.data() + 1, count, -3, 5);
-      const int64_t total = sum->Sum(input.data() + 1, count);
 
-      EXPECT_EQ(total, std::accumulate(input.begin() + 1, input.end() - 1,
-                                       int64_t{0}));
       for (size_t i = 1; i <= count; ++i) {
         EXPECT_EQ(selected[i], input[i] > generation);
         EXPECT_EQ(output[i], (input[i] * -3) + 5);
@@ -177,11 +126,7 @@ TEST(JitTest, OptimizedCheckedKernelsPreserveIntermediateOverflow) {
   if (!JitInt64Kernels::Available()) {
     GTEST_SKIP() << "LLVM JIT unavailable";
   }
-  auto sum = JitInt64Kernels::CompileSumChecked();
   auto projection = JitInt64Kernels::CompileProjectionChecked();
-  if (!(sum.has_value())) {
-    FAIL() << "Expected a value for sum";
-  }
   if (!(projection.has_value())) {
     FAIL() << "Expected a value for projection";
   }
@@ -193,12 +138,6 @@ TEST(JitTest, OptimizedCheckedKernelsPreserveIntermediateOverflow) {
     input[0] = max;
     input[1] = 1;
     input[2] = -1;
-    bool overflow = false;
-
-    std::ignore = sum->SumChecked(input.data(), count, &overflow);
-
-    // The final sum fits, but adding the first two values overflows.
-    EXPECT_TRUE(overflow);
 
     bool multiply = false, add = false;
     projection->ProjectChecked(input.data(), output.data(), count, 2, 0,
@@ -211,11 +150,6 @@ TEST(JitTest, OptimizedCheckedKernelsPreserveIntermediateOverflow) {
                                &multiply, &add);
     EXPECT_FALSE(multiply);
     EXPECT_TRUE(add);
-
-    std::fill(input.begin(), input.end(), 1);
-    EXPECT_EQ(sum->SumChecked(input.data(), count, &overflow),
-              static_cast<int64_t>(count));
-    EXPECT_FALSE(overflow);
   }
 }
 
@@ -325,8 +259,7 @@ TEST(JitTest, JitKernel_WhenInvokingWrongAccessor_ThrowsLogicError) {
   }
   auto filter = JitInt64Kernels::CompileFilter(BinaryOperation::kLessThan);
   auto projection = JitInt64Kernels::CompileProjection();
-  auto sum = JitInt64Kernels::CompileSum();
-  if (!filter.has_value() || !projection.has_value() || !sum.has_value()) {
+  if (!filter.has_value() || !projection.has_value()) {
     GTEST_FAIL() << "failed";
     return;
   }
@@ -337,26 +270,15 @@ TEST(JitTest, JitKernel_WhenInvokingWrongAccessor_ThrowsLogicError) {
   EXPECT_DEATH(
       projection->Filter(input.data(), selected.data(), input.size(), 0),
       "not a filter kernel");
-  EXPECT_DEATH(sum->Filter(input.data(), selected.data(), input.size(), 0),
-               "not a filter kernel");
-  EXPECT_DEATH(std::ignore = filter->Sum(input.data(), input.size()),
-               "not a sum kernel");
-  EXPECT_DEATH(sum->Project(input.data(), output.data(), input.size(), 1, 1),
+  EXPECT_DEATH(filter->Project(input.data(), output.data(), input.size(), 1, 1),
                "not a projection kernel");
 }
 
-//     (LimitBeforeFault, Conjunction.MaskedTruth, Conjunction.NullOutput)
 //   lean/TinylambOpt/ResearchProofs/JitFrontiers/VectorMemory/
 //     (ForwardCopy.DisjointDistance)
-TEST(JitTest, JitFrontiersBallotFirstMatchAndDisjointGuard) {
-  // 2. PredicateBallots.LimitBeforeFault & VectorMemory.DisjointDistance:
+TEST(JitTest, JitFrontiersDisjointOutputGuard) {
   const Schema schema(
       "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
-  // (a > 0) AND ((b % a) = 0): row 70 matches before a later row 150 divides
-  // by zero (in a later 64-lane slice -> LimitBeforeFault returns 70 without
-  // faulting!); if row 10 divides by zero before row 20 matches (same 64-lane
-  // slice), FilterFirstMatch bails out (returns false) so scalar handles exact
-  // earliest event.
   auto pred = BinaryExpressionExp(
       BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kGreaterThan,
                           ConstantValueExp(Value(int64_t{0}))),
@@ -377,20 +299,9 @@ TEST(JitTest, JitFrontiersBallotFirstMatchAndDisjointGuard) {
   }
 
   std::vector<int64_t> a_vals(200, 3);
-  std::vector<int64_t> b_vals(200, 1);  // 1 % 3 != 0
-  a_vals[70] = 5;
-  b_vals[70] = 15;  // match at row 70!
-  a_vals[150] = 0;  // would fault if reached, but short-circuited by a > 0
+  std::vector<int64_t> b_vals(200, 1);
   const std::array<JitColumnInput, 2> cols{
       {{.values = a_vals.data()}, {.values = b_vals.data()}}};
-  size_t match_row = 0;
-  ASSERT_TRUE(prog->FilterFirstMatch(cols, a_vals.size(), &match_row));
-  EXPECT_EQ(match_row, 70U);
-
-  // No-match case returns count.
-  b_vals[70] = 16;
-  ASSERT_TRUE(prog->FilterFirstMatch(cols, a_vals.size(), &match_row));
-  EXPECT_EQ(match_row, a_vals.size());
 
   // VectorMemory.DisjointDistance: aliasing out_values with an input column
   // must be rejected cleanly instead of violating LLVM `noalias`.
@@ -470,17 +381,6 @@ TEST(JitTest, JitFrontiersRelationalDeadEdgePrefixEnvelopeAndPackedKeys) {
                                                    .min_value = 42,
                                                    .max_value = 42}}};
   EXPECT_FALSE(prog->ProveOverflowFree(cols_mixed));
-
-  // 2. PrefixKernels.SignedSum.PeakEnvelope & TwoEntryChecks:
-  constexpr int64_t kMaxI64 = std::numeric_limits<int64_t>::max();
-  EXPECT_TRUE(
-      JitInt64Kernels::CanUseUncheckedSumWithEnvelope(kMaxI64 - 10, -5, 10));
-  EXPECT_FALSE(
-      JitInt64Kernels::CanUseUncheckedSumWithEnvelope(kMaxI64 - 10, -5, 11));
-  EXPECT_TRUE(JitInt64Kernels::CanUseUncheckedSumForInitialRange(-100, 100, -50,
-                                                                 50, 1000));
-  EXPECT_FALSE(JitInt64Kernels::CanUseUncheckedSumForInitialRange(
-      -100, kMaxI64 - 5, -50, 50, 1000));
 }
 
 TEST(JitTest, BranchlessWrapsInt64MinWithoutPoisonAndRejectsDoubleInRange) {
@@ -518,10 +418,9 @@ TEST(JitTest, BranchlessWrapsInt64MinWithoutPoisonAndRejectsDoubleInRange) {
 }
 
 TEST(JitTest, KernelFilterHashProbeCoversBranches) {
-  auto masked_sum = JitInt64Kernels::CompileMaskedSum();
   auto kernels =
       JitInt64Kernels::CompileFilterHashProbe(BinaryOperation::kGreaterThan);
-  if (!masked_sum || !kernels) {
+  if (!kernels) {
     GTEST_SKIP() << "LLVM JIT unavailable";
   }
   const std::vector<int64_t> vals = {10, 20, 30, 40, 5, 6, 7, 8, 9, 10};
@@ -928,7 +827,6 @@ TEST(JitTest, BranchlessCompressedMixedEncodingNullsOverflowAndDivByZero) {
   ASSERT_TRUE(jit->Evaluate(inputs, kRows, out_vals.data(), out_nulls.data(),
                             &any_null));
 
-  size_t expected_first_match = kRows;
   for (size_t i = 0; i < kRows; ++i) {
     const Row row({
         for_nulls[i] != 0
@@ -943,14 +841,8 @@ TEST(JitTest, BranchlessCompressedMixedEncodingNullsOverflowAndDivByZero) {
     EXPECT_EQ(out_nulls[i] != 0, ast.IsNull()) << "row=" << i;
     if (!ast.IsNull()) {
       EXPECT_EQ(out_vals[i], ast.value.int_value) << "row=" << i;
-      if (ast.Truthy() && expected_first_match == kRows) {
-        expected_first_match = i;
-      }
     }
   }
-  size_t first_match = 0;
-  ASSERT_TRUE(jit->FilterFirstMatch(inputs, kRows, &first_match));
-  EXPECT_EQ(first_match, expected_first_match);
 
   // Overflow parity: INT64_MAX + 1 via kConstant + kForBitPack must fail.
   const Expression add_expr =

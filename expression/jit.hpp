@@ -13,7 +13,6 @@
 
 #include "common/constants.hpp"
 #include "common/hash.hpp"
-#include "common/platform/int128_conversion.hpp"
 #include "expression/expression.hpp"
 
 namespace tinylamb {
@@ -72,60 +71,21 @@ class JitInt64Kernels {
   using FilterFn = void (*)(const int64_t*, uint8_t*, uint64_t, int64_t);
   using ProjectionFn = void (*)(const int64_t*, int64_t*, uint64_t, int64_t,
                                 int64_t);
-  using SumFn = int64_t (*)(const int64_t*, uint64_t);
-  using MaskedSumFn = int64_t (*)(const int64_t*, const uint8_t*, uint64_t);
-  using FilterProjectSumFn = int64_t (*)(const int64_t*, const int64_t*,
-                                         uint64_t, int64_t, int64_t, int64_t,
-                                         int64_t, uint64_t*);
   using FilterHashProbeFn = size_t (*)(const int64_t*, const int64_t*, size_t,
                                        int64_t, const size_t*, const int64_t*,
                                        size_t, uint64_t*, size_t*, size_t*);
-  // Overflow-checked variants: the trailing out-params report whether any
+  // Overflow-checked variant: the trailing out-params report whether any
   // lane wrapped, so callers can throw exactly like the AST evaluator
   // instead of silently returning wrapped values.
-  using SumCheckedFn = int64_t (*)(const int64_t*, uint64_t, uint8_t*);
   using ProjectionCheckedFn = void (*)(const int64_t*, int64_t*, uint64_t,
                                        int64_t, int64_t, uint8_t*, uint8_t*);
 
   [[nodiscard]] static bool Available() noexcept;
   static std::optional<JitInt64Kernels> CompileFilter(BinaryOperation op);
   static std::optional<JitInt64Kernels> CompileProjection();
-  static std::optional<JitInt64Kernels> CompileSum();
-  static std::optional<JitInt64Kernels> CompileMaskedSum();
-  static std::optional<JitInt64Kernels> CompileFilterProjectSum(
-      BinaryOperation op, bool skip_rejected_loads = false);
   static std::optional<JitInt64Kernels> CompileFilterHashProbe(
       BinaryOperation op);
   static std::optional<JitInt64Kernels> CompileProjectionChecked();
-  static std::optional<JitInt64Kernels> CompileSumChecked();
-
-  // Lean proof: lean/TinylambOpt/BranchlessJitCodegen.lean
-  //   (zonemap_prefix_sum_masked_sound)
-  //   lean/TinylambOpt/ResearchProofs/JitFrontiers/PrefixKernels/
-  //     (Goal_SignedSum_PeakEnvelope, Goal_SignedSum_TwoEntryChecks,
-  //      Goal_SignedSum_UncheckedFold, Goal_SignedSum_JoinCertificates)
-  // Returns true iff `running_total + prefix_sum` is guaranteed to remain in
-  // `[INT64_MIN, INT64_MAX]` at EVERY intermediate row of a `count`-row batch
-  // whose non-null values lie in `[min_value, max_value]`.
-  [[nodiscard]] static bool CanUseUncheckedSum(int64_t running_total,
-                                               int64_t min_value,
-                                               int64_t max_value,
-                                               size_t count) noexcept;
-
-  // Tighter prefix-envelope certificate
-  // (`PrefixKernels.SignedSum.PeakEnvelope`): exact necessary-and-sufficient
-  // guard when a block's prefix-sum extrema
-  // `[prefix_min, prefix_max]` are known.
-  [[nodiscard]] static bool CanUseUncheckedSumWithEnvelope(
-      int64_t running_total, platform::Int128 prefix_min,
-      platform::Int128 prefix_max) noexcept;
-
-  // Interval-entry certificate (`PrefixKernels.SignedSum.TwoEntryChecks`):
-  // checking only the two endpoints `[init_lo, init_hi]` certifies every
-  // incoming accumulator `s` in `[init_lo, init_hi]`.
-  [[nodiscard]] static bool CanUseUncheckedSumForInitialRange(
-      int64_t init_lo, int64_t init_hi, int64_t min_value, int64_t max_value,
-      size_t count) noexcept;
 
   JitInt64Kernels(JitInt64Kernels&&) noexcept;
   JitInt64Kernels& operator=(JitInt64Kernels&&) noexcept;
@@ -137,16 +97,6 @@ class JitInt64Kernels {
               int64_t constant) const;
   void Project(const int64_t* input, int64_t* output, size_t count,
                int64_t multiplier, int64_t addend) const;
-  [[nodiscard]] int64_t Sum(const int64_t* input, size_t count) const;
-  [[nodiscard]] int64_t MaskedSum(const int64_t* input, const uint8_t* nulls,
-                                  size_t count) const;
-  // Non-null signed columns. The caller proves the affine intermediates
-  // and running SUM prefixes fit INT64 before calling this unchecked loop.
-  [[nodiscard]] int64_t FilterProjectSum(const int64_t* filter,
-                                         const int64_t* input, size_t count,
-                                         int64_t constant, int64_t multiplier,
-                                         int64_t addend, int64_t initial,
-                                         uint64_t* selected) const;
   // Cursor starts at zero and retains the block end and its pending mask.
   // Return the first matching chain head and its row, or SIZE_MAX on
   // exhaustion. count must fit in the upper 56 bits of the cursor.
@@ -157,14 +107,9 @@ class JitInt64Kernels {
                                        const int64_t* slot_keys,
                                        size_t slot_mask, uint64_t* cursor,
                                        size_t* row, size_t* accepted) const;
-  [[nodiscard]] static bool CanUseFilterProjectSum(
-      int64_t min_value, int64_t max_value, int64_t multiplier, int64_t addend,
-      int64_t initial, size_t count) noexcept;
   void ProjectChecked(const int64_t* input, int64_t* output, size_t count,
                       int64_t multiplier, int64_t addend,
                       bool* multiply_overflowed, bool* add_overflowed) const;
-  [[nodiscard]] int64_t SumChecked(const int64_t* input, size_t count,
-                                   bool* overflowed) const;
   [[nodiscard]] double CompileMilliseconds() const;
 
  private:
@@ -243,14 +188,6 @@ class JitBranchlessProgram {
   [[nodiscard]] bool Filter(std::span<const JitColumnInput> columns,
                             size_t count, uint8_t* out_keep,
                             bool* out_used_unchecked = nullptr) const;
-
-  // Earliest-match predicate path (`LIMIT 1` / `EXISTS`), stopping at first
-  // hit. Lean proof:
-  //   lean/TinylambOpt/ResearchProofs/JitFrontiers/PredicateBallots_All.lean
-  //     (Conjunction/Disjunction/Coalesce: LimitBeforeFault, TrapBallot)
-  [[nodiscard]] bool FilterFirstMatch(std::span<const JitColumnInput> columns,
-                                      size_t count, size_t* out_match_row,
-                                      bool* out_used_unchecked = nullptr) const;
 
   struct FastComposeStats {
     size_t stencil_hits{0};

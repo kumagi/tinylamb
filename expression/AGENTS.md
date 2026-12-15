@@ -22,8 +22,9 @@ values identical to AST values — it is not a divergence from the reference.
   one file pair per operator:
   `binary/unary/aggregate/case/in/function_call/query/interval/array/cast/lambda/window/named/column_value`,
   plus `in_expression.{hpp,cpp}` (`shared_ptr<const CompiledInConstantSet>` with
-  bitset sparsity guard) and `sql_udf.{hpp,cpp}` (`TryEvaluateSqlScalarFunction`
-  cached binding).
+  bitset sparsity guard) and `sql_udf.{hpp,cpp}` (`FindSqlScalarFunction` /
+  `TryEvaluateSqlScalarFunction` stubs; runtime UDF registry was retired in
+  Wave 9c).
 - `bytecode.{hpp,cpp}` — stack VM (`kLoadColumn/kLoadConstant/
   kBinaryInt64/Double/Varchar/Date/Numeric/kUnary…/kInInt64Set/kJumpIfFalse/
   kJumpIfTrue/kJump`).
@@ -31,9 +32,8 @@ values identical to AST values — it is not a divergence from the reference.
   unsupported shapes return `nullopt`/false and fall back to AST
   (env var `TINYLAMB_DISABLE_BYTECODE` to disable).
 - `jit.{hpp,cpp}` — optional LLVM ORC (`TINYLAMB_HAS_LLVM`), covering narrow
-  non-NULL INT64 kernels (`JitInt64Kernels`: `Filter`/`Project`/`Sum`/
-  `MaskedSum`/`FilterProjectSum`/`FilterHashProbe` + `CanUse*` overflow guards
-  and `ProjectionChecked`/`SumChecked` overflow-checked variants flagging
+  non-NULL INT64 kernels (`JitInt64Kernels`: `Filter`/`Project`/
+  `ProjectionChecked`/`FilterHashProbe`, where `ProjectionChecked` flags
   wrapped lanes for AST-identical overflow errors), `JitBranchlessProgram`
   (predicated straight-line INT64 DAG lowering with
   `ProveOverflowFree`/`Evaluate`/`Filter`), and `JitStageProgram`

@@ -9,8 +9,6 @@
 #include <vector>
 
 #include "expression/expression.hpp"
-#include "type/row.hpp"
-#include "type/schema.hpp"
 #include "type/value.hpp"
 
 namespace tinylamb {
@@ -21,30 +19,10 @@ struct SqlScalarFunction {
   // Parallel to `params`; null entries are required parameters.
   std::vector<Expression> defaults;
   Expression body;
-
-  [[nodiscard]] size_t RequiredArgs() const {
-    size_t required = 0;
-    for (size_t i = 0; i < params.size(); ++i) {
-      if (i >= defaults.size() || !defaults[i]) {
-        required = i + 1;
-      }
-    }
-    return required;
-  }
 };
 
-void RegisterSqlScalarFunction(SqlScalarFunction function);
 [[nodiscard]] std::optional<SqlScalarFunction> FindSqlScalarFunction(
     std::string_view lower_name);
-
-struct SqlUdfBinding {
-  Row row;
-  Schema schema;
-};
-
-[[nodiscard]] StatusOr<SqlUdfBinding> BindSqlUdfArguments(
-    const SqlScalarFunction& function, std::vector<Value> arguments,
-    EvaluationContext* context = nullptr);
 
 [[nodiscard]] std::optional<StatusOr<Value>> TryEvaluateSqlScalarFunction(
     std::string_view lower_name, std::span<const Value> arguments,

@@ -215,26 +215,6 @@ int main(int argc, char** argv) try {
   PrintRow("Filter ((a>=250&b<200)|c=42)", rows, ast_ms, bc_ms, jit_ms,
            jit->CompileMilliseconds());
 
-  std::optional<JitInt64Kernels> sum_k = JitInt64Kernels::CompileSum();
-  if (sum_k) {
-    uint64_t expected_sum = 0;
-    for (int64_t v : a) {
-      expected_sum += static_cast<uint64_t>(v);
-    }
-    auto run_jit_sum = [&]() -> uint64_t {
-      return static_cast<uint64_t>(sum_k->Sum(a.data(), rows));
-    };
-    const double sum_ms = MeasureMedianMs(run_jit_sum, 20, expected_sum, sink);
-    std::cout << "JitInt64Kernels::Sum         | " << std::setw(8) << rows
-              << " |       - |       - | " << std::fixed << std::setprecision(3)
-              << std::setw(7) << sum_ms << " |      - |     - | "
-              << std::setprecision(1) << std::setw(7)
-              << ((static_cast<double>(rows) / 1e6) /
-                  (std::max(1e-6, sum_ms) / 1e3))
-              << " | " << std::setprecision(2) << std::setw(6)
-              << sum_k->CompileMilliseconds() << "\n";
-  }
-
   std::cerr << "checksum=" << sink << "\n";
   return 0;
 } catch (const std::exception& e) {

@@ -40,14 +40,8 @@ bool ProtoTextHasField(std::string_view text, std::string_view key);
 [[nodiscard]] StatusOr<std::optional<std::string>> TryProtoTextSetField(
     std::string_view text, const std::vector<std::string>& path,
     const Value& new_value, const std::string& type_name);
-std::optional<std::string> ProtoTextSetField(
-    std::string_view text, const std::vector<std::string>& path,
-    const Value& new_value, const std::string& type_name);
 
 [[nodiscard]] StatusOr<std::string> TryConstructProtoText(
-    const std::string& type_name,
-    const std::vector<std::pair<std::string, Value>>& fields);
-std::string ConstructProtoText(
     const std::string& type_name,
     const std::vector<std::pair<std::string, Value>>& fields);
 
@@ -67,8 +61,6 @@ bool TryProtoTextGetField(std::string_view text, std::string_view key,
 [[nodiscard]] StatusOr<bool> TryProtoTextGetFieldPath(
     std::string_view text, const std::vector<std::string>& path, Value* out);
 
-std::string AppendProtoTypeMarker(const std::string& payload,
-                                  const std::string& type_name);
 std::string ExtractProtoTypeMarker(std::string_view text);
 std::string InferProtoTypeName(std::string_view payload,
                                const std::vector<std::string>& hint_fields);
