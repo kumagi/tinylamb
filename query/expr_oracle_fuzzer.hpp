@@ -9,14 +9,14 @@
 #include <string_view>
 #include <vector>
 
-#include "expression/expr_simplify_oracle.hpp"
+#include "expression/expr_simplify_fuzzer_oracle.hpp"
 
 namespace tinylamb {
 
 // Expression-oracle fuzzing of scalar simplification and evaluation.
 //
 // Each iteration derives a deterministic seed, generates one complex scalar
-// expression (expression/expr_simplify_oracle.hpp), and checks three
+// expression (expression/expr_simplify_fuzzer_oracle.hpp), and checks three
 // identities:
 //
 //   (a) rewrite equivalence: the Expression tree evaluates identically

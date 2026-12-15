@@ -101,7 +101,7 @@ python3 scripts/check_tlaplus.py           # must exit 0
   - Always invoke tests with `-j` (`ctest --test-dir <dir> --output-on-failure -j$(nproc)`, adding `-R <regex>` when filtering). Avoid serial full-suite runs.
 
 - Throwaway `.db`/`.log` files: every test binary links
-  `database/test_workspace_cleanup_env.cpp`, a gtest environment that
+  `database/workspace_cleanup_test_env.cpp`, a gtest environment that
   removes database artifacts newly created in the working directory at
   exit (pre-existing files are untouched; `TINYLAMB_KEEP_TEST_DATABASES=1`
   keeps the run's files for post-mortem). Benchmarks, fuzzers and servers
@@ -109,7 +109,7 @@ python3 scripts/check_tlaplus.py           # must exit 0
   `python3 scripts/clean_root_artifacts.py [--dry-run] [--fuzz-artifacts] [--include-temp [--temp-min-age SECONDS]]`
   (by default sweeps only the repo root; CI runs it without `--include-temp`
   after ctest/tsan/fuzz jobs). Fuzz harnesses must open databases through
-  `query/fuzz_scoped_db.hpp` (`ScopedDb`), which deletes its files per
+  `query/scoped_db_fuzzer_util.hpp` (`ScopedDb`), which deletes its files per
   iteration — the disk-quota guard that keeps long sweeps from turning
   `Database::Create` failures into bogus crashes.
 
@@ -164,7 +164,7 @@ python3 scripts/check_tlaplus.py           # must exit 0
   (`--retire-bug-id` retires every record of a bug_id); it logs to
   `retired.jsonl`. Never `rm` files there by hand.
 - Out-of-Core bug hunting: `sql_ooc_fuzzer` (`query/sql_ooc_fuzzer.*`,
-  `query/sql_ooc_query_gen.*`) shrinks the memory knobs so a few MiB of data
+  `query/sql_ooc_fuzzer_query_gen.*`) shrinks the memory knobs so a few MiB of data
   is many times the buffer pool, then holds the engine to exact results with
   a C++ mirror, a budget-invariance oracle (the same random query with the
   knobs relaxed vs. tiny budgets / always-spill / early-closed cursors),

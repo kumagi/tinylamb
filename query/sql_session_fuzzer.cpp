@@ -29,7 +29,7 @@
 #include "index/index_schema.hpp"
 #include "page/page_manager.hpp"
 #include "page/page_ref.hpp"
-#include "query/fuzz_scoped_db.hpp"
+#include "query/scoped_db_fuzzer_util.hpp"
 #include "query/sql_engine.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"

@@ -30,10 +30,10 @@
 
 #include "common/platform/process.hpp"
 #include "gtest/gtest.h"
-#include "table/fuzz/fuzz_chunk_common.hpp"
-#include "table/fuzz/fuzz_helpers.hpp"
-#include "table/fuzz/fuzz_scheme_cases.hpp"
-#include "table/fuzz/fuzz_str_cases.hpp"
+#include "table/fuzz/chunk_common_fuzzer_util.hpp"
+#include "table/fuzz/helpers_fuzzer_util.hpp"
+#include "table/fuzz/scheme_cases_fuzzer_util.hpp"
+#include "table/fuzz/str_cases_fuzzer_util.hpp"
 
 namespace tinylamb::fuzz {
 

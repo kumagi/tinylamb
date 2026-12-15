@@ -28,7 +28,7 @@
 
 #include "common/platform/process.hpp"
 #include "common/constants.hpp"
-#include "table/fuzz/fuzz_helpers.hpp"
+#include "table/fuzz/helpers_fuzzer_util.hpp"
 #include "table/memtable/memtable.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"

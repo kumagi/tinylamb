@@ -48,7 +48,7 @@
 
 #include "common/platform/endian.hpp"
 #include "common/status_or.hpp"
-#include "table/fuzz/fuzz_helpers.hpp"
+#include "table/fuzz/helpers_fuzzer_util.hpp"
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"

@@ -28,8 +28,8 @@
 #include <vector>
 
 #include "common/platform/endian.hpp"
-#include "table/fuzz/fuzz_chunk_common.hpp"
-#include "table/fuzz/fuzz_helpers.hpp"
+#include "table/fuzz/chunk_common_fuzzer_util.hpp"
+#include "table/fuzz/helpers_fuzzer_util.hpp"
 #include "table/pax_chunk/pax_chunk.hpp"
 #include "table/sorted_run/sorted_run.hpp"
 #include "type/column.hpp"

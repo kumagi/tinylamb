@@ -33,7 +33,7 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "index/index_schema.hpp"
-#include "query/fuzz_scoped_db.hpp"
+#include "query/scoped_db_fuzzer_util.hpp"
 #include "table/iterator.hpp"
 #include "table/table.hpp"
 #include "type/column.hpp"

@@ -91,7 +91,6 @@ DEFAULT_ALLOWLIST: dict[tuple[str, str], int] = {
     ("cloud/flock/flock_exchange.cpp", "raw_thread"): 1,
     ("cloud/flock/flock_node.cpp", "raw_thread"): 1,
     ("query/googlesql_frontend.cpp", "raw_thread"): 4,
-    ("query/sql_ooc_fuzz_main.cpp", "raw_thread"): 2,
     ("recovery/checkpoint_manager.cpp", "raw_thread"): 2,
     ("recovery/checkpoint_manager.hpp", "raw_thread"): 1,
     ("recovery/logger.cpp", "raw_thread"): 1,

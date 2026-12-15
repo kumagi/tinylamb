@@ -227,7 +227,7 @@ docs/opt/
 - Rule の切替実験: `OptimizerOptions` で特定 Rule を Remove するとプランが
   どう変わるか(`docs/cascades_optimizer.md` のサンプル参照)。
 - ファザー: `plan/rule_fuzzer.cpp`(Rule 適用の健全性)、
-  `plan/plan_memo_oracle.cpp`(Memo の不変条件)。第1部の「どう検証しているか」
+  `plan/plan_memo_fuzzer_oracle.cpp`(Memo の不変条件)。第1部の「どう検証しているか」
   で紹介する。
 
 ## 11. Rule インベントリ(網羅リスト / 分類は暫定)

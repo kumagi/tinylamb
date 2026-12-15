@@ -18,7 +18,7 @@
 #include <vector>
 
 #include "common/string_util.hpp"
-#include "query/googlesql_compliance_file.hpp"
+#include "query/googlesql_compliance_file_test_util.hpp"
 #include "type/column_name.hpp"
 
 #ifdef TINYLAMB_GOOGLESQL_COMPLIANCE_RUN

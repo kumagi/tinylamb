@@ -1,5 +1,5 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#include "expression/expr_simplify_oracle.hpp"
+#include "expression/expr_simplify_fuzzer_oracle.hpp"
 
 #include <cstdint>
 #include <limits>

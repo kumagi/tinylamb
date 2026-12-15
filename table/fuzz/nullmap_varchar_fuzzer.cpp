@@ -27,9 +27,9 @@
 
 #include "common/constants.hpp"
 #include "common/platform/process.hpp"
-#include "table/fuzz/fuzz_chunk_common.hpp"
-#include "table/fuzz/fuzz_helpers.hpp"
-#include "table/fuzz/fuzz_str_cases.hpp"
+#include "table/fuzz/chunk_common_fuzzer_util.hpp"
+#include "table/fuzz/helpers_fuzzer_util.hpp"
+#include "table/fuzz/str_cases_fuzzer_util.hpp"
 #include "table/pax_chunk/pax_chunk.hpp"
 #include "type/schema.hpp"
 

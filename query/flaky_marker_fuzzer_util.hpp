@@ -11,7 +11,7 @@ namespace tinylamb {
 // trace replays clean: the finding is flaky/nondeterministic and must not be
 // persisted as a permanently green regression.  This lives in its own
 // dependency-free header so light headers (e.g. sql_ooc_fuzzer.hpp) can share
-// the exact literal without pulling in the heavy fuzz_scoped_db.hpp.
+// the exact literal without pulling in the heavy scoped_db_fuzzer_util.hpp.
 inline constexpr std::string_view kFlakyVerifyMarker =
     "[tinylamb-fuzz-replay-held-flaky]";
 

@@ -32,7 +32,7 @@
 #include <vector>
 
 #include "common/status_or.hpp"
-#include "table/fuzz/fuzz_helpers.hpp"
+#include "table/fuzz/helpers_fuzzer_util.hpp"
 #include "type/column.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"

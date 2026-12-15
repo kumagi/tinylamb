@@ -1,6 +1,6 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
-#include "query/sql_oracle_checks.hpp"
+#include "query/sql_oracle_fuzzer_checks.hpp"
 
 #include <algorithm>
 #include <array>
@@ -23,7 +23,7 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/query_memory.hpp"
-#include "query/fuzz_scoped_db.hpp"
+#include "query/scoped_db_fuzzer_util.hpp"
 #include "query/plan_cache.hpp"
 #include "query/sql_engine.hpp"
 #include "type/row.hpp"

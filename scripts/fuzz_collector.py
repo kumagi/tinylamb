@@ -279,11 +279,11 @@ def parse_crash_log(crash_log: str) -> tuple[str, str, list[str], str]:
   # one, so a bare abort/exit(1) with no recognized death reason would be
   # silently skipped by the collector. An unclassified log stays a CRASH.
 
-  # Prefer the first engine frame outside fuzz_scoped_db.hpp signal bridge
+  # Prefer the first engine frame outside scoped_db_fuzzer_util.hpp signal bridge
   frames = [
       m
       for m in STACK_FRAME_RE.finditer(crash_log)
-      if "fuzz_scoped_db.hpp" not in m.group(2)
+      if "fuzz_scoped_db.hpp" not in m.group(2) and "scoped_db_fuzzer_util.hpp" not in m.group(2)
   ]
   frame_match = frames[0] if frames else STACK_FRAME_RE.search(crash_log)
   sum_match = SUMMARY_FRAME_RE.search(crash_log)

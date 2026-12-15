@@ -1,5 +1,5 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#include "query/googlesql_compliance_file.hpp"
+#include "query/googlesql_compliance_file_test_util.hpp"
 
 #include <algorithm>
 #include <array>

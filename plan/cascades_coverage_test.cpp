@@ -1,6 +1,6 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
-// Seeded sweeps over the plan memo oracle (plan/plan_memo_oracle.cpp):
+// Seeded sweeps over the plan memo oracle (plan/plan_memo_fuzzer_oracle.cpp):
 // complex-memo generation with varied configurations, invariant checking of
 // fresh and explored memos, and the join-graph shrinker's contract.
 
@@ -11,7 +11,7 @@
 #include <string>
 
 #include "plan/cascades.hpp"
-#include "plan/plan_memo_oracle.hpp"
+#include "plan/plan_memo_fuzzer_oracle.hpp"
 
 namespace tinylamb {
 

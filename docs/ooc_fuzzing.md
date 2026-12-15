@@ -9,8 +9,8 @@ private spill of uncommitted pages, recovery under a tiny pool.
 | Piece | Where |
 |---|---|
 | Session interpreter, mirror, oracles, generator | `query/sql_ooc_fuzzer.{hpp,cpp}` |
-| Random query generator for the budget-invariance oracle | `query/sql_ooc_query_gen.{hpp,cpp}` |
-| One-session-per-process driver | `query/sql_ooc_fuzz_main.cpp` (target `sql_ooc_fuzz`, `EXCLUDE_FROM_ALL`) |
+| Random query generator for the budget-invariance oracle | `query/sql_ooc_fuzzer_query_gen.{hpp,cpp}` |
+| One-session-per-process driver | `query/sql_ooc_fuzzer_main.cpp` (target `sql_ooc_fuzz`, `EXCLUDE_FROM_ALL`) |
 | Campaigns, buckets, minimization | `scripts/ooc_fuzz.py` (`scripts/ooc_fuzz_test.py`) |
 | Continuous campaign on `ssh oci` | `scripts/oci_fuzz.sh`, worker 5 of `scripts/remote_fuzz_supervisor.sh`, `scripts/fuzz_collector.py` |
 | ctest units (60 s each) | `query/sql_ooc_fuzzer_test.cpp` |

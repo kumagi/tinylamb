@@ -48,13 +48,13 @@ def exclude_patterns(build_dir: str) -> list[str]:
         "*/generated/*",
         "*/tools/*",
         "*/.freebuff/*",
-        "*/query/sql_oracle_checks.cpp",
-        "*/query/sql_ooc_query_gen.cpp",
-        "*/query/fuzz_scoped_db.hpp",
-        "*/query/googlesql_compliance_file.cpp",
-        "*/expression/expr_simplify_oracle.cpp",
-        "*/plan/plan_memo_oracle.cpp",
-        "*/database/test_workspace_cleanup_env.cpp",
+        "*/query/sql_oracle_fuzzer_checks.cpp",
+        "*/query/sql_ooc_fuzzer_query_gen.cpp",
+        "*/query/scoped_db_fuzzer_util.hpp",
+        "*/query/googlesql_compliance_file_test_util.cpp",
+        "*/expression/expr_simplify_fuzzer_oracle.cpp",
+        "*/plan/plan_memo_fuzzer_oracle.cpp",
+        "*/database/workspace_cleanup_test_env.cpp",
     ]
 
 

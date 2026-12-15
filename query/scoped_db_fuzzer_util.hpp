@@ -25,7 +25,7 @@
 #include "common/status_or.hpp"
 #include "database/database.hpp"
 #include "index/index_schema.hpp"
-#include "query/fuzz_flaky_marker.hpp"
+#include "query/flaky_marker_fuzzer_util.hpp"
 #include "table/table.hpp"
 #include "type/column_name.hpp"
 #include "type/schema.hpp"

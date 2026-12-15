@@ -30,9 +30,9 @@
 #include "common/status_or.hpp"
 #include "database/database.hpp"
 #include "executor/query_memory.hpp"
-#include "query/fuzz_scoped_db.hpp"
+#include "query/scoped_db_fuzzer_util.hpp"
 #include "query/sql_engine.hpp"
-#include "query/sql_oracle_checks.hpp"
+#include "query/sql_oracle_fuzzer_checks.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
 

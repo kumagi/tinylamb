@@ -12,7 +12,7 @@
 #include "common/random_string.hpp"
 #include "common/unwind_guard.hpp"
 #include "gtest/gtest.h"
-#include "query/fuzz_scoped_db.hpp"
+#include "query/scoped_db_fuzzer_util.hpp"
 
 namespace tinylamb {
 

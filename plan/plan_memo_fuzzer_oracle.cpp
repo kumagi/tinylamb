@@ -1,5 +1,5 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#include "plan/plan_memo_oracle.hpp"
+#include "plan/plan_memo_fuzzer_oracle.hpp"
 
 #include <algorithm>
 #include <exception>

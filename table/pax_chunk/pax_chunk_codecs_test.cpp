@@ -30,7 +30,7 @@
 
 #include "common/platform/process.hpp"
 #include "common/test_util.hpp"
-#include "table/fuzz/fuzz_chunk_common.hpp"
+#include "table/fuzz/chunk_common_fuzzer_util.hpp"
 #include "table/pax_chunk/codec_block_benchmark.hpp"
 #include "table/pax_chunk/pax_chunk_internal.hpp"
 

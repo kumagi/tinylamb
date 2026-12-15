@@ -202,7 +202,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 
 | Variable | Meaning |
 | --- | --- |
-| `TINYLAMB_KEEP_TEST_DATABASES` | Keep the run's database artifacts for post-mortem only when the value is exactly `1`, `true`, `yes`, or `on` (case-sensitive; see `database/test_workspace_cleanup_env.cpp`). Other values, including `0`/`false`, keep cleanup enabled. |
+| `TINYLAMB_KEEP_TEST_DATABASES` | Keep the run's database artifacts for post-mortem only when the value is exactly `1`, `true`, `yes`, or `on` (case-sensitive; see `database/workspace_cleanup_test_env.cpp`). Other values, including `0`/`false`, keep cleanup enabled. |
 | `TINYLAMB_ORACLE_REGRESSION_DIR` | Directory of `*.test` files replayed by `SqlOracleFuzzer.ReplayCommittedRegressionFiles`. |
 | `TINYLAMB_SESSION_REGRESSION_DIR` | Session-trace regression directory (wired to `query/testdata/session_regressions/`). |
 | `TINYLAMB_OOC_REGRESSION_DIR` | OOC fuzzer regression directory (wired to `query/testdata/ooc_regressions/`). |

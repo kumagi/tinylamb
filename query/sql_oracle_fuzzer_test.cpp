@@ -21,7 +21,7 @@
 #include "common/test_util.hpp"
 #include "database/transaction_context.hpp"
 #include "gtest/gtest.h"
-#include "query/fuzz_scoped_db.hpp"
+#include "query/scoped_db_fuzzer_util.hpp"
 #include "query/sql_engine.hpp"
 #include "type/row.hpp"
 

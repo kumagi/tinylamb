@@ -814,18 +814,18 @@ add_library(tinylamb_fuzz_lib
         STATIC
         EXCLUDE_FROM_ALL
         query/sql_oracle_fuzzer.cpp
-        query/sql_oracle_checks.cpp
+        query/sql_oracle_fuzzer_checks.cpp
         query/sql_join_fuzzer.cpp
         query/sql_aggregate_fuzzer.cpp
         query/sql_plan_cache_fuzzer.cpp
         query/sql_session_fuzzer.cpp
         query/sql_ooc_fuzzer.cpp
-        query/sql_ooc_query_gen.cpp
+        query/sql_ooc_fuzzer_query_gen.cpp
         query/expr_oracle_fuzzer.cpp
         query/griffin_fuzzer.cpp
         query/sql_diff_oracle_fuzzer.cpp
-        expression/expr_simplify_oracle.cpp
-        plan/plan_memo_oracle.cpp
+        expression/expr_simplify_fuzzer_oracle.cpp
+        plan/plan_memo_fuzzer_oracle.cpp
 )
 add_library(tinylamb::fuzz_lib ALIAS tinylamb_fuzz_lib)
 target_compile_features(tinylamb_fuzz_lib PUBLIC cxx_std_20)
@@ -1132,7 +1132,7 @@ target_link_libraries(tinylamb_ooc_baseline_measure PRIVATE tinylamb::sql)
 
 # One-session-per-process driver of the OOC session fuzzer (crash / hang
 # capture, trace minimization); scripts/ooc_fuzz.py runs campaigns of it.
-add_executable(sql_ooc_fuzz EXCLUDE_FROM_ALL query/sql_ooc_fuzz_main.cpp)
+add_executable(sql_ooc_fuzz EXCLUDE_FROM_ALL query/sql_ooc_fuzzer_main.cpp)
 tinylamb_apply_options(sql_ooc_fuzz)
 target_link_libraries(sql_ooc_fuzz PRIVATE tinylamb::fuzz_lib)
 
@@ -1194,7 +1194,7 @@ if(BUILD_TESTING)
 
     # Link the registration object into each test executable so its GTest
     # environment is installed even when no symbols in the TU are referenced.
-    add_library(tinylamb_test_workspace OBJECT database/test_workspace_cleanup_env.cpp)
+    add_library(tinylamb_test_workspace OBJECT database/workspace_cleanup_test_env.cpp)
     tinylamb_apply_options(tinylamb_test_workspace)
     target_include_directories(tinylamb_test_workspace PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(tinylamb_test_workspace PRIVATE GTest::gtest)
@@ -1529,7 +1529,7 @@ add_simple_test(query/sql_diff_oracle_fuzzer_test.cpp LIBS tinylamb::fuzz_lib)
 add_simple_test(query/griffin_fuzzer_test.cpp LIBS tinylamb::fuzz_lib)
 add_simple_test(expression/expr_simplify_oracle_test.cpp LIBS tinylamb::fuzz_lib)
 target_sources(googlesql_compliance_test PRIVATE
-        query/googlesql_compliance_file.cpp)
+        query/googlesql_compliance_file_test_util.cpp)
 target_compile_definitions(googlesql_compliance_test PRIVATE
         TINYLAMB_GOOGLESQL_COMPLIANCE_DIR="${CMAKE_SOURCE_DIR}/query/testdata/googlesql_compliance")
 if(TINYLAMB_ENABLE_GOOGLESQL)

@@ -1,6 +1,6 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
-#include "query/sql_ooc_query_gen.hpp"
+#include "query/sql_ooc_fuzzer_query_gen.hpp"
 
 #include <algorithm>
 #include <cmath>
