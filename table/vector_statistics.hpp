@@ -39,6 +39,7 @@ struct VectorCentroidStats {
   uint64_t count{0};          // exact full-snapshot assigned row count
   double max_euclid_dist{0.0};
   std::array<uint64_t, kHistogramBins> hist_bins{};
+  bool operator==(const VectorCentroidStats&) const = default;
 };
 
 struct VectorColumnStatistics {
@@ -91,6 +92,7 @@ struct VectorColumnStatistics {
   [[nodiscard]] Status Serialize(std::string* out) const;
   [[nodiscard]] static StatusOr<VectorColumnStatistics> Deserialize(
       std::string_view data);
+  bool operator==(const VectorColumnStatistics&) const = default;
 };
 
 }  // namespace tinylamb

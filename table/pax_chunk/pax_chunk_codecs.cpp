@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <utility>
@@ -25,130 +26,166 @@
 
 namespace tinylamb::pax_detail {
 
-uint64_t EncodeZigZag64(uint64_t value) {
-  return (value << 1) ^ (0ULL - (value >> 63));
+uint64_t EncodeZigZag64(uint64_t v) { return (v << 1) ^ (0ULL - (v >> 63)); }
+uint64_t DecodeZigZag64(uint64_t v) { return (v >> 1) ^ (0ULL - (v & 1ULL)); }
+
+uint8_t ReverseByte(uint8_t v) {
+  v = static_cast<uint8_t>(((v & 0x55U) << 1U) | ((v & 0xAAU) >> 1U));
+  v = static_cast<uint8_t>(((v & 0x33U) << 2U) | ((v & 0xCCU) >> 2U));
+  return static_cast<uint8_t>((v << 4U) | (v >> 4U));
 }
 
-uint64_t DecodeZigZag64(uint64_t value) {
-  return (value >> 1) ^ (0ULL - (value & 1ULL));
-}
-
-uint8_t ReverseByte(uint8_t value) {
-  value =
-      static_cast<uint8_t>(((value & 0x55U) << 1U) | ((value & 0xAAU) >> 1U));
-  value =
-      static_cast<uint8_t>(((value & 0x33U) << 2U) | ((value & 0xCCU) >> 2U));
-  return static_cast<uint8_t>((value << 4U) | (value >> 4U));
-}
-
-// Number of maximal equal-value runs in a value array. Used to price the RLE
-// family (12 B/run) before building the run table, so a run-saturated column
-// is rejected without materialising it.
 size_t CountRuns(const std::vector<int64_t>& vals) {
-  if (vals.empty()) {
-    return 0;
-  }
-  size_t runs = 1;
+  size_t runs = vals.empty() ? 0 : 1;
   for (size_t i = 1; i < vals.size(); ++i) {
     runs += static_cast<size_t>(vals[i] != vals[i - 1]);
   }
   return runs;
 }
 
-// Equi-width histogram bin index. Safe across the full i64 range: uses u64
-// for the span (avoids signed overflow UB when mn/mx straddle INT64_MIN/MAX)
-// and __uint128 for the bin multiply (avoids wrapping when diff*B > 2^64).
 uint64_t HistogramBin(int64_t v, int64_t mn, int64_t mx, uint64_t B) {
-  const auto mn_u = static_cast<uint64_t>(mn);
-  const auto mx_u = static_cast<uint64_t>(mx);
-  const auto v_u = static_cast<uint64_t>(v);
-  const uint64_t span = mx_u - mn_u;
+  const uint64_t span = static_cast<uint64_t>(mx) - static_cast<uint64_t>(mn);
   if (span == 0) {
     return 0;
   }
-  // Denominator widened to 128-bit: a column spanning the full i64 domain
-  // ([INT64_MIN, INT64_MAX]) yields span == UINT64_MAX, so span + 1 would
-  // wrap to 0 and divide by zero.
-  const platform::UInt128 num = static_cast<platform::UInt128>(v_u - mn_u) * B;
-  auto idx =
-      static_cast<uint64_t>(num / (static_cast<platform::UInt128>(span) + 1));
-  if (idx >= B) {
-    idx = B - 1;
-  }
-  return idx;
+  using U128 = platform::UInt128;
+  const U128 num =
+      static_cast<U128>(static_cast<uint64_t>(v) - static_cast<uint64_t>(mn)) *
+      B;
+  return std::min(static_cast<uint64_t>(num / (static_cast<U128>(span) + 1)),
+                  B - 1);
 }
 
-double Chimp128Double(uint64_t bits) {
-  double value = NAN;
-  std::memcpy(&value, &bits, sizeof(value));
-  return value;
-}
-
-uint64_t Chimp128Bits(double value) {
-  uint64_t bits = 0;
-  std::memcpy(&bits, &value, sizeof(bits));
-  return bits;
-}
+double Chimp128Double(uint64_t bits) { return std::bit_cast<double>(bits); }
+uint64_t Chimp128Bits(double value) { return std::bit_cast<uint64_t>(value); }
 
 uint64_t Chimp128CanonicalBits(double value) {
-  if (std::isnan(value)) {
-    return UINT64_C(0x7ff8000000000000);
+  return std::isnan(value) ? UINT64_C(0x7ff8000000000000) : Chimp128Bits(value);
+}
+
+void ComputeChimp128BlockMetadata(const uint64_t* rows, uint32_t count,
+                                  uint64_t* min_out, uint64_t* max_out,
+                                  uint64_t* sum_bits_out, bool* has_numeric_out,
+                                  bool* numeric_meta_out) {
+  double sum = Chimp128Double(rows[0]);
+  bool has_num = false, num_meta = true;
+  uint64_t mn = 0, mx = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    const double val = Chimp128Double(rows[i]);
+    if (i != 0) {
+      sum += val;
+    }
+    if (std::isnan(val)) {
+      num_meta = false;
+    } else if (!has_num) {
+      mn = mx = rows[i];
+      has_num = true;
+    } else {
+      mn = val < Chimp128Double(mn) ? rows[i] : mn;
+      mx = val > Chimp128Double(mx) ? rows[i] : mx;
+    }
   }
-  return Chimp128Bits(value);
+  *min_out = mn;
+  *max_out = mx;
+  *sum_bits_out = Chimp128CanonicalBits(sum);
+  *has_numeric_out = has_num;
+  *numeric_meta_out = num_meta;
 }
 
 bool ParseChimp128Region(const char* region, uint32_t n, uint32_t param,
                          const char* end, Chimp128Region* out) {
+  const uint32_t blocks = (n + kChimp128BlockRows - 1) / kChimp128BlockRows;
   if (region == nullptr || end == nullptr || end < region || out == nullptr ||
       n == 0 || n > PaxChunk::kRowGroupSize ||
-      static_cast<size_t>(end - region) < 4) {
-    return false;
-  }
-  const uint32_t blocks = (n + kChimp128BlockRows - 1) / kChimp128BlockRows;
-  if (static_cast<uint8_t>(region[0]) != 1 || region[1] != 0 ||
+      static_cast<size_t>(end - region) < 4 ||
+      static_cast<uint8_t>(region[0]) != 1 || region[1] != 0 ||
       ReadBE16(region + 2) != blocks || param != blocks ||
       blocks > kChimp128MaxBlocks) {
     return false;
   }
-  const char* cursor = region + 4;
+  const char* cur = region + 4;
   Chimp128Region parsed;
   parsed.n = n;
   parsed.block_count = blocks;
-  for (uint32_t block_index = 0; block_index < blocks; ++block_index) {
-    if (std::cmp_less(end - cursor, kChimp128BlockMetadataBytes)) {
+  for (uint32_t bi = 0; bi < blocks; ++bi) {
+    if (std::cmp_less(end - cur, kChimp128BlockMetadataBytes)) {
       return false;
     }
-    Chimp128Block& block = parsed.blocks[block_index];
-    const uint32_t expected_rows =
-        std::min(kChimp128BlockRows, n - (block_index * kChimp128BlockRows));
-    const auto flags = static_cast<uint8_t>(cursor[1]);
-    block.rows = static_cast<uint8_t>(cursor[0]);
-    block.code_bits = ReadBE32(cursor + 2);
-    block.first = ReadBE64(cursor + 6);
-    block.minimum = ReadBE64(cursor + 14);
-    block.maximum = ReadBE64(cursor + 22);
-    block.sum = ReadBE64(cursor + 30);
-    block.numeric_metadata = (flags & 1U) != 0;
-    if (block.rows != expected_rows || (flags & ~1U) != 0 ||
-        (block.code_bits < expected_rows - 1) ||
-        block.code_bits > static_cast<uint64_t>(expected_rows - 1) * 78) {
+    Chimp128Block& b = parsed.blocks[bi];
+    const uint32_t exp_rows =
+        std::min(kChimp128BlockRows, n - (bi * kChimp128BlockRows));
+    const auto flags = static_cast<uint8_t>(cur[1]);
+    b.rows = static_cast<uint8_t>(cur[0]);
+    b.code_bits = ReadBE32(cur + 2);
+    b.first = ReadBE64(cur + 6);
+    b.minimum = ReadBE64(cur + 14);
+    b.maximum = ReadBE64(cur + 22);
+    b.sum = ReadBE64(cur + 30);
+    b.numeric_metadata = (flags & 1U) != 0;
+    const size_t sbytes = (static_cast<size_t>(b.code_bits) + 7) / 8;
+    if (b.rows != exp_rows || (flags & ~1U) != 0 ||
+        b.code_bits < exp_rows - 1 ||
+        b.code_bits > static_cast<uint64_t>(exp_rows - 1) * 78 ||
+        sbytes > static_cast<size_t>(end - cur) - kChimp128BlockMetadataBytes) {
       return false;
     }
-    const size_t stream_bytes = (static_cast<size_t>(block.code_bits) + 7) / 8;
-    if (stream_bytes >
-        static_cast<size_t>(end - cursor) - kChimp128BlockMetadataBytes) {
-      return false;
-    }
-    block.stream = cursor + kChimp128BlockMetadataBytes;
-    cursor = block.stream + stream_bytes;
+    b.stream = cur + kChimp128BlockMetadataBytes;
+    cur = b.stream + sbytes;
   }
-  if (cursor != end) {
+  if (cur != end) {
     return false;
   }
-  parsed.encoded_size = static_cast<size_t>(cursor - region);
+  parsed.encoded_size = static_cast<size_t>(cur - region);
   *out = parsed;
   return true;
 }
+
+namespace {
+
+struct CachedBitReader {
+  const uint8_t* p = nullptr;
+  uint64_t limit = 0, bytes = 0, pos = 0, cstart = 0, cend = 0, cache = 0;
+
+  CachedBitReader(const char* base, uint64_t bits)
+      : p(reinterpret_cast<const uint8_t*>(base)),
+        limit(bits),
+        bytes((bits + 7) / 8) {}
+
+  bool Refill() {
+    const uint64_t byte = pos >> 3;
+    if (byte >= bytes) {
+      return false;
+    }
+    const size_t load = std::min<uint64_t>(bytes - byte, 8);
+    uint64_t word = 0;
+    std::memcpy(&word, p + byte, load);
+    cache = be64toh(word);
+    cstart = pos & ~7ULL;
+    cend = cstart + std::min<uint64_t>(load * 8, limit - cstart);
+    return true;
+  }
+
+  bool Read(int w, uint64_t* out) {
+    if (w <= 0 || static_cast<uint64_t>(w) > limit - pos) {
+      return false;
+    }
+    if (pos + static_cast<uint64_t>(w) > cend) {
+      if (!Refill()) {
+        return false;
+      }
+      if (w > 64 - static_cast<int>(pos - cstart)) {
+        *out = ReadBitsSlow(p, static_cast<size_t>(bytes), pos, w);
+        return true;
+      }
+    }
+    const uint64_t v = cache >> (64 - static_cast<int>(pos - cstart) - w);
+    pos += static_cast<uint64_t>(w);
+    *out = w >= 64 ? v : v & ((uint64_t{1} << w) - 1);
+    return true;
+  }
+};
+
+}  // namespace
 
 bool DecodeChimp128Block(const Chimp128Block& block, uint64_t* output) {
   if (output == nullptr || block.stream == nullptr || block.rows == 0 ||
@@ -156,138 +193,84 @@ bool DecodeChimp128Block(const Chimp128Block& block, uint64_t* output) {
       block.code_bits > static_cast<uint64_t>(block.rows - 1) * 78) {
     return false;
   }
-  const size_t stream_bytes = (static_cast<size_t>(block.code_bits) + 7) / 8;
-  std::array<uint64_t, kChimp128BlockRows> history{};
-  CachedBitReader reader(block.stream, block.code_bits);
-  uint64_t previous = block.first;
-  history[0] = previous;
-  output[0] = previous;
-  uint32_t head = 1;
-  int previous_lz = 0;
-  int previous_tz = 64;
-  bool window_valid = false;
-  for (uint32_t local = 1; local < block.rows; ++local) {
-    if (reader.pos >= block.code_bits) {
+  std::array<uint64_t, kChimp128BlockRows> hist{};
+  CachedBitReader br(block.stream, block.code_bits);
+  uint64_t prev = (hist[0] = output[0] = block.first);
+  int prev_lz = 0, prev_tz = 64;
+  bool win_valid = false;
+  for (uint32_t loc = 1; loc < block.rows; ++loc) {
+    uint64_t cur = prev, b0 = 0, b1 = 0, b2 = 0, center = 0;
+    if (!br.Read(1, &b0)) {
       return false;
     }
-    uint64_t current = previous;
-    if (reader.get1() != 0) {
-      if (reader.pos >= block.code_bits) {
+    if (b0 != 0) {
+      if (!br.Read(1, &b1)) {
         return false;
       }
-      if (reader.get1() == 0) {
-        if (!window_valid) {
+      if (b1 == 0) {
+        const int w = 64 - prev_lz - prev_tz;
+        if (!win_valid || w <= 0 || w > 64 || !br.Read(w, &center)) {
           return false;
         }
-        const int width = 64 - previous_lz - previous_tz;
-        if (width <= 0 || width > 64 ||
-            static_cast<uint64_t>(width) > block.code_bits - reader.pos) {
-          return false;
-        }
-        const uint64_t center = reader.get(width);
-        current ^= width == 64 ? center : center << previous_tz;
+        cur ^= w == 64 ? center : center << prev_tz;
       } else {
-        if (reader.pos >= block.code_bits) {
+        if (!br.Read(1, &b2)) {
           return false;
         }
-        bool history_reference = reader.get1() != 0;
-        uint64_t reference = previous;
-        if (history_reference) {
-          if (7 > block.code_bits - reader.pos) {
+        uint64_t ref = prev, age = 0, lz = 0, tz = 0;
+        if (b2 != 0) {
+          if (!br.Read(7, &age) || age >= loc) {
             return false;
           }
-          const auto age = static_cast<uint32_t>(reader.get(7));
-          if (age >= local) {
-            return false;
-          }
-          reference = history[(head - 1 - age) & 127U];
+          ref = hist[(loc - 1 - static_cast<uint32_t>(age)) & 127U];
         }
-        if (11 > block.code_bits - reader.pos) {
+        if (!br.Read(5, &lz) || !br.Read(6, &tz) || lz > 31 || tz > 63 ||
+            lz + tz >= 64) {
           return false;
         }
-        const int lz = static_cast<int>(reader.get(5));
-        const int tz = static_cast<int>(reader.get(6));
-        if (lz > 31 || tz > 63 || lz + tz >= 64) {
+        const int w = 64 - static_cast<int>(lz + tz);
+        if (!br.Read(w, &center)) {
           return false;
         }
-        const int width = 64 - lz - tz;
-        if (static_cast<uint64_t>(width) > block.code_bits - reader.pos) {
-          return false;
-        }
-        const uint64_t center = reader.get(width);
-        current = reference ^ (width == 64 ? center : center << tz);
-        if (!history_reference) {
-          previous_lz = lz;
-          previous_tz = tz;
-          window_valid = true;
+        cur = ref ^ (w == 64 ? center : center << tz);
+        if (b2 == 0) {
+          prev_lz = static_cast<int>(lz);
+          prev_tz = static_cast<int>(tz);
+          win_valid = true;
         }
       }
     }
-    history[head & 127U] = current;
-    ++head;
-    output[local] = current;
-    previous = current;
+    hist[loc & 127U] = output[loc] = prev = cur;
   }
-  if (reader.pos != block.code_bits) {
-    return false;
-  }
-  if (block.code_bits % 8 != 0) {
-    const uint32_t padding = 8 - (block.code_bits % 8);
-    const auto mask = static_cast<uint8_t>((1U << padding) - 1U);
-    if ((static_cast<uint8_t>(block.stream[stream_bytes - 1]) & mask) != 0) {
-      return false;
-    }
-  }
-  return true;
+  const size_t sbytes = (static_cast<size_t>(block.code_bits) + 7) / 8;
+  const uint8_t tail_mask =
+      block.code_bits % 8 == 0
+          ? 0U
+          : static_cast<uint8_t>((1U << (8 - (block.code_bits % 8))) - 1U);
+  return br.pos == block.code_bits &&
+         (tail_mask == 0 ||
+          (static_cast<uint8_t>(block.stream[sbytes - 1]) & tail_mask) == 0);
 }
 
 bool Chimp128MetadataMatches(const Chimp128Region& region) {
   std::array<uint64_t, kChimp128BlockRows> decoded{};
-  for (uint32_t block_index = 0; block_index < region.block_count;
-       ++block_index) {
-    const Chimp128Block& block = region.blocks[block_index];
-    if (!DecodeChimp128Block(block, decoded.data())) {
+  for (uint32_t bi = 0; bi < region.block_count; ++bi) {
+    const Chimp128Block& b = region.blocks[bi];
+    uint64_t mn = 0, mx = 0, sum_bits = 0;
+    bool has_num = false, num_meta = false;
+    if (!DecodeChimp128Block(b, decoded.data())) {
       return false;
     }
-    double sum = Chimp128Double(block.first);
-    bool has_numeric = false;
-    bool numeric_metadata = true;
-    uint64_t minimum = 0;
-    uint64_t maximum = 0;
-    for (uint32_t row = 0; row < block.rows; ++row) {
-      const double value = Chimp128Double(decoded[row]);
-      sum += row == 0 ? 0.0 : value;
-      if (std::isnan(value)) {
-        numeric_metadata = false;
-        continue;
-      }
-      if (!has_numeric) {
-        minimum = decoded[row];
-        maximum = decoded[row];
-        has_numeric = true;
-      } else {
-        if (value < Chimp128Double(minimum)) {
-          minimum = decoded[row];
-        }
-        if (value > Chimp128Double(maximum)) {
-          maximum = decoded[row];
-        }
-      }
-    }
-    if (Chimp128CanonicalBits(sum) != block.sum ||
-        numeric_metadata != block.numeric_metadata ||
-        (numeric_metadata && (!has_numeric || minimum != block.minimum ||
-                              maximum != block.maximum))) {
+    ComputeChimp128BlockMetadata(decoded.data(), b.rows, &mn, &mx, &sum_bits,
+                                 &has_num, &num_meta);
+    if (sum_bits != b.sum || num_meta != b.numeric_metadata ||
+        (num_meta && (!has_num || mn != b.minimum || mx != b.maximum))) {
       return false;
     }
   }
   return true;
 }
 
-// ALP (scheme 8) decimal factors 10^0..10^18. Every value here is exactly
-// representable as a double (5^e < 2^53 for e <= 22), so the encode-side
-// verify and the decode-side reconstruct division are deterministic IEEE754
-// ops that reproduce the original bits bit-for-bit.
 double AlpFactorOf(int exp) {
   static constexpr std::array<double, 19> kFactor = {
       1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8, 1e9,
@@ -295,21 +278,11 @@ double AlpFactorOf(int exp) {
   return kFactor[static_cast<size_t>(exp)];
 }
 
-// Inner-scheme allowlist for ALP's mantissa region.
-// Leaf schemes only: excludes ALP itself (and varchar/double-only encodings),
-// so Int64RegionAt's recursive inner calls can never re-enter ALP.
 bool InnerSchemeOk(uint8_t s) {
-  switch (static_cast<Scheme>(s)) {
-    case Scheme::kPlain:
-    case Scheme::kConst:
-    case Scheme::kRle:
-    case Scheme::kForBp:
-    case Scheme::kDict:
-    case Scheme::kBitWeave:
-      return true;
-    default:
-      return false;
-  }
+  using S = Scheme;
+  const auto v = static_cast<S>(s);
+  return v == S::kPlain || v == S::kConst || v == S::kRle || v == S::kForBp ||
+         v == S::kDict || v == S::kBitWeave;
 }
 
 }  // namespace tinylamb::pax_detail

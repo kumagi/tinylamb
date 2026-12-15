@@ -62,6 +62,20 @@ std::string EncodeNonUniquePrefix(std::string_view key) {
   return out;
 }
 
+void AppendRowPosition(std::string& out, RowPosition pos) {
+  std::array<char, RowPosition::Size()> pos_buf{};
+  SerializePID(pos_buf.data(), pos.page_id);
+  SerializeSlot(pos_buf.data() + sizeof(page_id_t), pos.slot);
+  out.append(pos_buf.data(), pos_buf.size());
+}
+
+void DecodeRowPosition(const char* p, RowPosition* pos_out) {
+  if (pos_out != nullptr) {
+    DeserializePID(p, &pos_out->page_id);
+    DeserializeSlot(p + sizeof(page_id_t), &pos_out->slot);
+  }
+}
+
 }  // namespace
 
 void LsmIndexIterator::Clear() {
@@ -105,20 +119,23 @@ LsmIndexIterator& LsmIndexIterator::operator=(
   if (this == &other) {
     return *this;
   }
-  stable_leaf_cache_ = other.stable_leaf_cache_;
-  idx_ = other.idx_;
-  tree_ = other.tree_;
-  txn_ = other.txn_;
-  begin_ = std::move(other.begin_);
-  end_ = std::move(other.end_);
-  ascending_ = other.ascending_;
-  window_ = std::move(other.window_);
-  window_base_ = other.window_base_;
-  window_bytes_ = other.window_bytes_;
-  scan_cursor_ = std::move(other.scan_cursor_);
-  valid_ = other.valid_;
-  status_ = std::move(other.status_);
-  other.Clear();
+  const auto move_fields = [&](LsmIndexIterator& src) {
+    stable_leaf_cache_ = src.stable_leaf_cache_;
+    idx_ = src.idx_;
+    tree_ = src.tree_;
+    txn_ = src.txn_;
+    begin_ = std::move(src.begin_);
+    end_ = std::move(src.end_);
+    ascending_ = src.ascending_;
+    window_ = std::move(src.window_);
+    window_base_ = src.window_base_;
+    window_bytes_ = src.window_bytes_;
+    scan_cursor_ = std::move(src.scan_cursor_);
+    valid_ = src.valid_;
+    status_ = std::move(src.status_);
+    src.Clear();
+  };
+  move_fields(other);
   return *this;
 }
 
@@ -128,12 +145,7 @@ LsmIndexIterator::LsmIndexIterator(LsmIndex* tree, Transaction* txn,
     // OpenLsmScanCursor produces a transaction-filtered snapshot into the
     // bounded sliding window without pinning pages or leaves; resolve_head
     // callers (IndexScanIterator) call DisableStableLeafCache() explicitly.
-    : stable_leaf_cache_(true),
-      tree_(tree),
-      txn_(txn),
-      begin_(begin),
-      end_(end),
-      ascending_(ascending) {
+    : tree_(tree), txn_(txn), begin_(begin), end_(end), ascending_(ascending) {
   if (tree_ == nullptr || txn_ == nullptr ||
       txn_->GetPageManager() == nullptr) {
     valid_ = false;
@@ -305,11 +317,17 @@ void LsmIndexIterator::StepBackwardInScanDirection() {
   if (!IsValid()) {
     return;
   }
-  if (scan_cursor_ != nullptr && status_ == Status::kSuccess) {
-    const Status cursor_status = scan_cursor_->status();
-    if (cursor_status != Status::kSuccess) {
-      status_ = cursor_status;
+  const auto fail_step = [&](const Status& st) {
+    if (st != Status::kSuccess) {
+      status_ = st;
       valid_ = false;
+      return true;
+    }
+    return false;
+  };
+  if (scan_cursor_ != nullptr && status_ == Status::kSuccess) {
+    fail_step(scan_cursor_->status());
+    if (status_ != Status::kSuccess) {
       return;
     }
   }
@@ -321,9 +339,6 @@ void LsmIndexIterator::StepBackwardInScanDirection() {
     --idx_;
     return;
   }
-  // Rare fallback: caller retreated further back than the bounded sliding
-  // window. Locate the exact predecessor of `window_.front().first` within
-  // [begin_, end_] without materializing the full range.
   if (tree_ == nullptr || txn_ == nullptr ||
       txn_->GetPageManager() == nullptr || window_.empty()) {
     valid_ = false;
@@ -334,26 +349,20 @@ void LsmIndexIterator::StepBackwardInScanDirection() {
   std::pair<std::string, std::string> prev_entry;
   bool found = false;
   if (ascending_) {
-    auto rev = pm->OpenLsmScanCursor(tree_->Root(), begin_, end_, txn_,
-                                     /*ascending=*/false);
+    auto rev = pm->OpenLsmScanCursor(tree_->Root(), begin_, end_, txn_, false);
     found = rev->SeekBefore(cur_key, &prev_entry);
-    if (rev->status() != Status::kSuccess) {
-      status_ = rev->status();
-      valid_ = false;
+    if (fail_step(rev->status())) {
       return;
     }
   } else {
-    auto fwd = pm->OpenLsmScanCursor(tree_->Root(), cur_key, end_, txn_,
-                                     /*ascending=*/true);
+    auto fwd = pm->OpenLsmScanCursor(tree_->Root(), cur_key, end_, txn_, true);
     while (fwd->Next(&prev_entry)) {
       if (prev_entry.first > cur_key) {
         found = true;
         break;
       }
     }
-    if (fwd->status() != Status::kSuccess) {
-      status_ = fwd->status();
-      valid_ = false;
+    if (fail_step(fwd->status())) {
       return;
     }
   }
@@ -469,10 +478,7 @@ LsmIndexIterator LsmIndex::Begin(Transaction& txn, std::string_view begin,
 std::string LsmIndex::EncodeNonUniqueKey(std::string_view key,
                                          RowPosition pos) {
   std::string out = EncodeNonUniquePrefix(key);
-  std::array<char, RowPosition::Size()> pos_buf{};
-  SerializePID(pos_buf.data(), pos.page_id);
-  SerializeSlot(pos_buf.data() + sizeof(page_id_t), pos.slot);
-  out.append(pos_buf.data(), pos_buf.size());
+  AppendRowPosition(out, pos);
   return out;
 }
 
@@ -505,8 +511,7 @@ bool LsmIndex::DecodeNonUniqueKey(std::string_view composite_key,
       }
       return false;
     }
-    decoded.push_back(composite_key[i]);
-    ++i;
+    decoded.push_back(composite_key[i++]);
   }
   if (!terminated) {
     return false;
@@ -514,11 +519,7 @@ bool LsmIndex::DecodeNonUniqueKey(std::string_view composite_key,
   if (key_out != nullptr) {
     *key_out = std::move(decoded);
   }
-  if (pos_out != nullptr) {
-    const char* p = composite_key.data() + body_len;
-    DeserializePID(p, &pos_out->page_id);
-    DeserializeSlot(p + sizeof(page_id_t), &pos_out->slot);
-  }
+  DecodeRowPosition(composite_key.data() + body_len, pos_out);
   return true;
 }
 
@@ -538,10 +539,7 @@ std::string LsmIndex::EncodeSqlCompositeKey(std::string_view memcomparable_key,
   out.reserve(memcomparable_key.size() + 1 + RowPosition::Size());
   out.append(memcomparable_key);
   out.push_back(static_cast<char>(kSqlCompositePosTag));
-  std::array<char, RowPosition::Size()> pos_buf{};
-  SerializePID(pos_buf.data(), pos.page_id);
-  SerializeSlot(pos_buf.data() + sizeof(page_id_t), pos.slot);
-  out.append(pos_buf.data(), pos_buf.size());
+  AppendRowPosition(out, pos);
   return out;
 }
 
@@ -551,11 +549,7 @@ bool LsmIndex::DecodeSqlCompositePos(std::string_view trailing_bytes,
       static_cast<uint8_t>(trailing_bytes[0]) != kSqlCompositePosTag) {
     return false;
   }
-  if (pos_out != nullptr) {
-    const char* p = trailing_bytes.data() + 1;
-    DeserializePID(p, &pos_out->page_id);
-    DeserializeSlot(p + sizeof(page_id_t), &pos_out->slot);
-  }
+  DecodeRowPosition(trailing_bytes.data() + 1, pos_out);
   return true;
 }
 

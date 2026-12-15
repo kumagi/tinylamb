@@ -30,9 +30,7 @@
 
 namespace tinylamb {
 
-// Bump-pointer arena: nodes come from large chunks, so inserting N entries
-// costs O(N/chunk) allocations instead of O(N) mallocs, and consecutive
-// inserts land close together in cache.
+// 16-byte-aligned bump-pointer arena backed by 256 KiB chunks.
 class SkipArena final {
  public:
   SkipArena() = default;
@@ -40,23 +38,15 @@ class SkipArena final {
   SkipArena& operator=(const SkipArena&) = delete;
   SkipArena(SkipArena&&) = delete;
   SkipArena& operator=(SkipArena&&) = delete;
-
   ~SkipArena() { FreeAll(); }
 
   void* Allocate(size_t bytes) {
-    // Guard the round-up itself: SIZE_MAX-14..SIZE_MAX would wrap to 0 and
-    // hand out the same pointer twice.
     if (bytes > std::numeric_limits<size_t>::max() - 15U) {
       return nullptr;
     }
-    bytes = (bytes + 15U) & ~size_t{15};  // 16B alignment
+    bytes = (bytes + 15U) & ~size_t{15};
     if (remaining_ < bytes) {
-      const size_t cap = bytes > kChunkSize ? bytes : kChunkSize;
-      // The chunk owns its bytes: emplace_back either succeeds (vector<char>'s
-      // move steals the allocation, so `chunks_.back().data()` owns it) or
-      // throws with the outer vector unchanged. Reallocation moves the other
-      // chunks too, but only cursor_ points into them and it is refreshed
-      // from the newly appended chunk right below.
+      const size_t cap = std::max(bytes, kChunkSize);
       chunks_.emplace_back(cap);
       cursor_ = chunks_.back().data();
       remaining_ = cap;
@@ -73,7 +63,6 @@ class SkipArena final {
     remaining_ = 0;
   }
 
-  // O(1) exchange of chunk ownership (SkipList::Swap).
   void Swap(SkipArena& other) noexcept {
     std::swap(chunks_, other.chunks_);
     std::swap(cursor_, other.cursor_);
@@ -81,19 +70,14 @@ class SkipArena final {
   }
 
  private:
-  static constexpr size_t kChunkSize = size_t{1} << 18;  // 256 KiB
+  static constexpr size_t kChunkSize = size_t{1} << 18;
   std::vector<std::vector<char>> chunks_;
   char* cursor_{nullptr};
   size_t remaining_{0};
 };
 
-// Ordered map keyed by memcomparable byte strings, tuned for write-heavy
-// memtable duty: one arena allocation per entry (key bytes stored inline),
-// probabilistic balancing, and O(log n) search with cache-friendly but
-// non-atomic reads. Values are RowEntries (row payload + tombstone flag).
-// Reads are NOT lock-free: MemTable's per-shard mutex must be held (see Find).
-//
-// Not thread-safe by itself: MemTable serializes access.
+// Arena-backed ordered map keyed by memcomparable byte strings. Not
+// thread-safe (not lock-free); caller must hold MemTable's per-shard lock.
 class SkipList final {
  public:
   static constexpr int kMaxLevel = 16;
@@ -105,29 +89,18 @@ class SkipList final {
   SkipList& operator=(SkipList&&) = delete;
   ~SkipList() { Clear(); }
 
-  // Insert `entry` under `key`, replacing any existing value. Returns true
-  // when the key is new.
+  // Inserts or replaces `key`; returns true when `key` is new.
   bool Upsert(std::string_view key, RowEntry&& entry);
-
-  // Pointer to the live entry for `key`, or nullptr. Valid only until the
-  // next Upsert/Clear/Swap on this list: MemTable::Sync swaps and clears
-  // sealed lists, so a pointer retained across Sync dangles. Copy the
-  // RowEntry out under the shard lock instead of retaining the pointer.
-  // Reads are NOT lock-free (plain loads, non-atomic size_): MemTable's
-  // per-shard mutex must be held despite the cache-friendly layout.
+  // Returns live entry or nullptr; invalidated by Upsert/Clear/Swap.
   [[nodiscard]] const RowEntry* Find(std::string_view key) const;
 
-  // Scoped mutable access to the live entry for `key` (same locking rules as
-  // const Find) without exposing a raw mutable pointer into the arena.
-  // MemTable uses it to STEAL an entry's value into a replacement's
-  // `older_versions` chain before Upsert overwrites the node (issue 2525).
+  // Scoped mutable access under the same locking rules as Find (issue 2525).
   template <typename Fn>
   bool VisitMutable(std::string_view key, Fn&& fn) {
     const RowEntry* found = Find(key);
     if (found == nullptr) {
       return false;
     }
-    // Safe: *this is non-const and the reference does not outlive this call.
     fn(*const_cast<RowEntry*>(found));
     return true;
   }
@@ -135,23 +108,15 @@ class SkipList final {
   [[nodiscard]] bool Contains(std::string_view key) const {
     return Find(key) != nullptr;
   }
-
   [[nodiscard]] size_t Size() const { return size_; }
   [[nodiscard]] bool Empty() const { return size_ == 0; }
-
-  // Destroys all entries and releases arena memory. Never allocates so
-  // ~SkipList() and MemTable::Sync cleanup cannot fail or leave dangling
-  // pointers; the sentinel is lazily re-created on the next Upsert.
+  // Destroys all entries and frees arena memory without allocating.
   void Clear() noexcept;
 
-  // O(1) exchange of contents (used by MemTable::Sync to seal the active
-  // list without moving any node).
   void Swap(SkipList& other) noexcept {
     arena_.Swap(other.arena_);
     std::swap(head_, other.head_);
-    for (size_t level = 0; level < kMaxLevel; ++level) {
-      std::swap(tail_[level], other.tail_[level]);
-    }
+    tail_.swap(other.tail_);
     std::swap(rng_, other.rng_);
     std::swap(size_, other.size_);
     std::swap(max_height_, other.max_height_);
@@ -159,7 +124,6 @@ class SkipList final {
 
   struct ConstIterator {
     const void* node{nullptr};
-
     [[nodiscard]] bool Valid() const { return node != nullptr; }
     void Next();
     [[nodiscard]] std::string_view Key() const;
@@ -170,20 +134,12 @@ class SkipList final {
 
  private:
   struct Node;
-  // Defined in skiplist.cpp: RowEntry + key_len + height + inline key bytes
-  // trailing after `height` next pointers, single arena block.
-  Node* head_{nullptr};  // kMaxLevel-height sentinel, never carries data
+  Node* head_{nullptr};
   std::array<Node*, kMaxLevel> tail_{};
 
   [[nodiscard]] int PickHeight();
   Node* NewNode(std::string_view key, RowEntry&& entry, int height);
   void InitHead();
-  // Node-key form of CompareNodePrepared fused with the caller's PreparedKey:
-  // identical result, but the fixed9 comparison reads the node's cached
-  // big-endian header word (word0/tail9) instead of memcpy+bswap-ing the
-  // key bytes off their own cache line on every descent step. The prepared
-  // key travels as its four fields so this private member's signature never
-  // names the file-local key type.
   static int CompareNodePrepared(const Node& n, std::string_view original,
                                  uint64_t word, uint8_t tail, bool fixed9);
 

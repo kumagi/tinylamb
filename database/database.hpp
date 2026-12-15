@@ -22,7 +22,6 @@
 #include <cstdlib>
 #include <functional>
 #include <limits>
-#include <list>
 #include <mutex>
 #include <optional>
 #include <ostream>
@@ -345,8 +344,16 @@ class Database final : public CatalogReader {
   void BumpCatalogEpoch() noexcept override { BumpSchemaEpoch(); }
 
  private:
-  Status EnsureNoViewOrMatViewCollision(TransactionContext& ctx,
-                                        std::string_view name);
+  Status CheckRelationAbsent(TransactionContext& ctx, std::string_view name,
+                             bool check_ctx_table, bool check_committed_table,
+                             bool check_view, bool check_matview);
+  void EraseMatchingIncarnation(
+      std::string_view canonical,
+      const std::shared_ptr<TableIncarnation>& incarnation);
+  Status CheckNoForeignKeyReferencesImpl(
+      Transaction& scan_txn, std::string_view action,
+      std::string_view canonical, std::optional<std::string_view> column_filter,
+      std::optional<txn_id_t> skip_dropped_by_txn);
   Status CheckNoForeignKeyReferences(
       TransactionContext& ctx, std::string_view action,
       std::string_view canonical,
@@ -360,6 +367,24 @@ class Database final : public CatalogReader {
       uint64_t pre_build_incarnation, size_t added_indexes, size_t added_search,
       size_t added_vector, std::string_view retry_ctx,
       std::optional<std::string_view> dup_check_name = std::nullopt);
+  StatusOr<bool> HasTableCaseInsensitive(Transaction& txn,
+                                         std::string_view name,
+                                         bool check_direct_read);
+  static void UpdateCtxTableCache(TransactionContext& ctx,
+                                  std::string_view canonical, Table tbl);
+  void RecordTlcsProbed(page_id_t first_pid,
+                        const std::shared_ptr<TableIncarnation>& incarnation);
+  Status FinalizeIndexCatalogUpdate(
+      TransactionContext& ctx, Table& tbl, const std::string& canonical,
+      uint64_t before_schema_epoch, uint64_t pre_build_incarnation,
+      const std::shared_ptr<TableIncarnation>& incarnation,
+      size_t added_regular, size_t added_search, size_t added_vector,
+      std::string_view retry_ctx,
+      std::optional<std::string_view> dup_check_name,
+      bool check_incarnation_live, bool* catalog_updated_out,
+      const std::function<void()>& after_catalog_update);
+  void PersistVectorArtifactsForTable(const std::string& name,
+                                      const Table& tbl);
   Status CompactTableImpl(TransactionContext& ctx, std::string_view schema_name,
                           bool write_checkpoint, bool refresh_statistics,
                           bool non_blocking_quiescence,
@@ -421,54 +446,12 @@ class Database final : public CatalogReader {
   mutable std::shared_mutex tlcs_attach_mu_;
   std::unordered_set<page_id_t> tlcs_probed_pids_;
 
-  struct CaseInsensitiveHash {
-    using is_transparent = void;
-    [[nodiscard]] size_t operator()(std::string_view sv) const noexcept {
-      size_t h = 14695981039346656037ULL;
-      for (unsigned char c : sv) {
-        if (c >= 'A' && c <= 'Z') {
-          c = static_cast<unsigned char>(c - 'A' + 'a');
-        }
-        h ^= c;
-        h *= 1099511628211ULL;
-      }
-      return h;
-    }
-  };
-  struct CaseInsensitiveEqual {
-    using is_transparent = void;
-    [[nodiscard]] bool operator()(std::string_view a,
-                                  std::string_view b) const noexcept {
-      if (a.size() != b.size()) {
-        return false;
-      }
-      for (size_t i = 0; i < a.size(); ++i) {
-        auto ca = static_cast<unsigned char>(a[i]);
-        auto cb = static_cast<unsigned char>(b[i]);
-        if (ca >= 'A' && ca <= 'Z') {
-          ca = static_cast<unsigned char>(ca - 'A' + 'a');
-        }
-        if (cb >= 'A' && cb <= 'Z') {
-          cb = static_cast<unsigned char>(cb - 'A' + 'a');
-        }
-        if (ca != cb) {
-          return false;
-        }
-      }
-      return true;
-    }
-  };
-  struct SharedTableCacheEntry {
-    Table table;
-    std::list<std::string>::iterator lru_it;
-  };
   mutable std::shared_mutex shared_table_cache_mu_;
   uint64_t shared_table_cache_epoch_{0};
   uint64_t shared_table_cache_commit_ts_{0};
-  std::list<std::string> shared_table_cache_lru_;
-  std::unordered_map<std::string, SharedTableCacheEntry, CaseInsensitiveHash,
-                     CaseInsensitiveEqual>
-      shared_table_cache_;
+  detail::BoundedLruCache<Table, detail::CaseInsensitiveHash,
+                          detail::CaseInsensitiveEqual>
+      shared_table_cache_{512};
 
   StatusOr<std::string> ReadTableCatalogEntry(TransactionContext& ctx,
                                               std::string_view name);
@@ -478,7 +461,7 @@ class Database final : public CatalogReader {
   // TransactionManager advances LastCatalogCommitTimestamp() and SchemaEpoch()
   // atomically right before PublishCommit() makes the commit visible to new
   // snapshots (and before any TransactionFinishHook runs).
-  void MarkCatalogMutated(TransactionContext& ctx);
+  static void MarkCatalogMutated(TransactionContext& ctx);
 
   // Compiled-plan invalidation epoch; see SchemaEpoch()/BumpSchemaEpoch().
   // Starts from a process-global counter so two Database instances never

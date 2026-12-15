@@ -143,6 +143,9 @@ class HnswIndex {
   [[nodiscard]] double DistanceToNode(std::span<const float> query,
                                       uint32_t node_id,
                                       HnswSearchStats* stats) const;
+  void GreedyDescend(std::span<const float> query, uint32_t from_level,
+                     uint32_t to_level, uint32_t& curr, double& curr_dist,
+                     HnswSearchStats* stats) const;
   [[nodiscard]] std::vector<std::pair<double, uint32_t>> SearchLayer(
       std::span<const float> query, uint32_t entry_id, size_t ef,
       uint32_t layer, VisitedTable* visited, HnswSearchStats* stats) const;
@@ -150,6 +153,7 @@ class HnswIndex {
       std::vector<std::pair<double, uint32_t>> candidates,
       size_t max_links) const;
   [[nodiscard]] size_t ComputeGraphBytes() const noexcept;
+  [[nodiscard]] Status PrepareGraphStorage(size_t count);
   [[nodiscard]] Status EnsureGraphBytes(size_t required_bytes);
   [[nodiscard]] Status ReconcileMemoryCharge();
 

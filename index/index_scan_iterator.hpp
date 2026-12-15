@@ -159,6 +159,7 @@ class IndexScanIterator : public IteratorBase {
   // DISTINCT consumer; invisible candidates must still advance row by row.
   void AdvanceToNextKey();
   void SetDistinctKeysMode(bool enable) { distinct_keys_mode_ = enable; }
+  IteratorBase& StepDirection(bool forward);
   void UpdateIteratorState(bool step_backward = false,
                            bool list_already_reloaded = false);
   bool ReloadResolveHeadValueList();

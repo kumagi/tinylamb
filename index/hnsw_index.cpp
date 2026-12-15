@@ -74,11 +74,62 @@ size_t EstimateIndexedPosBytes(size_t count) noexcept {
   return cap * kMaxSlotAndCtrlBytes;
 }
 
+Status AdjustScratchCharge(ProcessMemoryCharge& charge, size_t needed,
+                           const char* msg) {
+  const size_t cur = charge.Bytes();
+  if (needed > cur) {
+    if (!charge.TryAddWithReclaim(needed - cur)) {
+      return StatusError(StatusCode::kMemoryLimitExceeded, msg);
+    }
+  } else if (cur > needed) {
+    charge.Release(cur - needed);
+  }
+  return Status::kSuccess;
+}
+
 }  // namespace
 
+Status HnswIndex::PrepareGraphStorage(size_t count) {
+  const size_t map_est_bytes = EstimateIndexedPosBytes(count);
+  if (count > std::numeric_limits<size_t>::max() / sizeof(Node) ||
+      map_est_bytes > std::numeric_limits<size_t>::max() -
+                          (count * sizeof(Node)) - sizeof(HnswIndex)) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "HNSW graph reservation overflow");
+  }
+  RETURN_IF_FAIL(EnsureGraphBytes(sizeof(HnswIndex) + (count * sizeof(Node)) +
+                                  map_est_bytes));
+  nodes_.reserve(count);
+  indexed_positions_.reserve(count);
+  return ReconcileMemoryCharge();
+}
+
+void HnswIndex::GreedyDescend(std::span<const float> query, uint32_t from_level,
+                              uint32_t to_level, uint32_t& curr,
+                              double& curr_dist, HnswSearchStats* stats) const {
+  for (uint32_t l = from_level; l > to_level; --l) {
+    bool improved = true;
+    while (improved) {
+      improved = false;
+      if (l < nodes_[curr].neighbors.size()) {
+        for (const uint32_t nbr : nodes_[curr].neighbors[l]) {
+          if (stats != nullptr) {
+            ++stats->nodes_visited;
+          }
+          const double d = DistanceToNode(query, nbr, stats);
+          if (d < curr_dist) {
+            curr_dist = d;
+            curr = nbr;
+            improved = true;
+          }
+        }
+      }
+    }
+  }
+}
+
 size_t HnswIndex::ComputeGraphBytes() const noexcept {
-  size_t total = sizeof(HnswIndex);
-  total += nodes_.capacity() * sizeof(Node);
+  size_t total = sizeof(HnswIndex) + (nodes_.capacity() * sizeof(Node));
   for (const Node& node : nodes_) {
     total += node.vec.capacity() * sizeof(float);
     total += node.neighbors.capacity() * sizeof(std::vector<uint32_t>);
@@ -86,16 +137,13 @@ size_t HnswIndex::ComputeGraphBytes() const noexcept {
       total += layer.capacity() * sizeof(uint32_t);
     }
   }
-  total += indexed_positions_.MemoryBytes();
-  return total;
+  return total + indexed_positions_.MemoryBytes();
 }
 
 Status HnswIndex::EnsureGraphBytes(size_t required_bytes) {
   const size_t current = memory_charge_.Bytes();
-  if (required_bytes <= current) {
-    return Status::kSuccess;
-  }
-  if (!memory_charge_.TryAddWithReclaim(required_bytes - current)) {
+  if (required_bytes > current &&
+      !memory_charge_.TryAddWithReclaim(required_bytes - current)) {
     return StatusError(StatusCode::kMemoryLimitExceeded,
                        "storage memory budget exceeded by HNSW graph");
   }
@@ -103,17 +151,8 @@ Status HnswIndex::EnsureGraphBytes(size_t required_bytes) {
 }
 
 Status HnswIndex::ReconcileMemoryCharge() {
-  const size_t actual = ComputeGraphBytes();
-  const size_t charged = memory_charge_.Bytes();
-  if (actual > charged) {
-    if (!memory_charge_.TryAddWithReclaim(actual - charged)) {
-      return StatusError(StatusCode::kMemoryLimitExceeded,
-                         "storage memory budget exceeded by HNSW graph");
-    }
-  } else if (charged > actual) {
-    memory_charge_.Release(charged - actual);
-  }
-  return Status::kSuccess;
+  return AdjustScratchCharge(memory_charge_, ComputeGraphBytes(),
+                             "storage memory budget exceeded by HNSW graph");
 }
 
 double HnswIndex::DistanceToNode(std::span<const float> query, uint32_t node_id,
@@ -122,10 +161,7 @@ double HnswIndex::DistanceToNode(std::span<const float> query, uint32_t node_id,
     ++stats->distance_computations;
   }
   auto d = VectorCosineDistanceRaw(query, nodes_[node_id].vec);
-  if (!d.HasValue() || std::isnan(d.Value())) {
-    return 2.0;
-  }
-  return d.Value();
+  return (!d.HasValue() || std::isnan(d.Value())) ? 2.0 : d.Value();
 }
 
 std::vector<std::pair<double, uint32_t>> HnswIndex::SearchLayer(
@@ -324,11 +360,11 @@ StatusOr<std::shared_ptr<HnswIndex>> HnswIndex::Build(
     if (workers > 1) {
       const size_t chunk = (rows.size() + workers - 1) / workers;
       const size_t tasks = (rows.size() + chunk - 1) / chunk;
-      RunParallelTasks(tasks, [&](size_t task_idx) {
+      RETURN_IF_FAIL(RunParallelTasks(tasks, [&](size_t task_idx) {
         const size_t begin = task_idx * chunk;
         const size_t end = std::min(rows.size(), begin + chunk);
         decode_range(begin, end);
-      });
+      }));
     } else {
       decode_range(0, rows.size());
     }
@@ -351,34 +387,13 @@ StatusOr<std::shared_ptr<HnswIndex>> HnswIndex::Build(
       return idx;
     }
 
-    const size_t needed_scratch =
+    RETURN_IF_FAIL(AdjustScratchCharge(
+        scratch_charge,
         (rows.size() * sizeof(DecodedRow)) +
-        (valid_count * (vec_bytes + sizeof(uint32_t)));
-    if (needed_scratch > scratch_charge.Bytes()) {
-      if (!scratch_charge.TryAddWithReclaim(needed_scratch -
-                                            scratch_charge.Bytes())) {
-        return StatusError(
-            StatusCode::kMemoryLimitExceeded,
-            "storage memory budget exceeded reserving HNSW scratch");
-      }
-    } else if (scratch_charge.Bytes() > needed_scratch) {
-      scratch_charge.Release(scratch_charge.Bytes() - needed_scratch);
-    }
+            (valid_count * (vec_bytes + sizeof(uint32_t))),
+        "storage memory budget exceeded reserving HNSW scratch"));
 
-    const size_t map_est_bytes = EstimateIndexedPosBytes(valid_count);
-    if (valid_count > std::numeric_limits<size_t>::max() / sizeof(Node) ||
-        map_est_bytes > std::numeric_limits<size_t>::max() -
-                            (valid_count * sizeof(Node)) - sizeof(HnswIndex)) {
-      return StatusError(StatusCode::kMemoryLimitExceeded,
-                         "HNSW graph reservation overflow");
-    }
-    const size_t init_graph_bytes =
-        sizeof(HnswIndex) + (valid_count * sizeof(Node)) + map_est_bytes;
-    RETURN_IF_FAIL(idx->EnsureGraphBytes(init_graph_bytes));
-
-    idx->nodes_.reserve(valid_count);
-    idx->indexed_positions_.reserve(valid_count);
-    RETURN_IF_FAIL(idx->ReconcileMemoryCharge());
+    RETURN_IF_FAIL(idx->PrepareGraphStorage(valid_count));
     size_t graph_bytes_est = idx->memory_charge_.Bytes();
 
     const auto m_max = static_cast<size_t>(params.m);
@@ -436,25 +451,8 @@ StatusOr<std::shared_ptr<HnswIndex>> HnswIndex::Build(
       uint32_t curr = idx->entry_point_;
       double curr_dist =
           idx->DistanceToNode(idx->nodes_[new_id].vec, curr, nullptr);
-
-      // Greedy descent on upper layers above `level`.
-      for (uint32_t l = idx->max_level_; l > level; --l) {
-        bool improved = true;
-        while (improved) {
-          improved = false;
-          if (l < idx->nodes_[curr].neighbors.size()) {
-            for (const uint32_t nbr : idx->nodes_[curr].neighbors[l]) {
-              const double d =
-                  idx->DistanceToNode(idx->nodes_[new_id].vec, nbr, nullptr);
-              if (d < curr_dist) {
-                curr_dist = d;
-                curr = nbr;
-                improved = true;
-              }
-            }
-          }
-        }
-      }
+      idx->GreedyDescend(idx->nodes_[new_id].vec, idx->max_level_, level, curr,
+                         curr_dist, nullptr);
 
       // Beam search + bidirectional link insertion on layers min(level,
       // max_level)..0.
@@ -554,29 +552,11 @@ Status HnswIndex::Search(std::string_view query_payload, size_t k,
     if (stats != nullptr) {
       ++stats->nodes_visited;
     }
-    for (uint32_t l = max_level_; l > 0; --l) {
-      bool improved = true;
-      while (improved) {
-        improved = false;
-        if (l < nodes_[curr].neighbors.size()) {
-          for (const uint32_t nbr : nodes_[curr].neighbors[l]) {
-            if (stats != nullptr) {
-              ++stats->nodes_visited;
-            }
-            const double d = DistanceToNode(query, nbr, stats);
-            if (d < curr_dist) {
-              curr_dist = d;
-              curr = nbr;
-              improved = true;
-            }
-          }
-        }
-      }
-    }
+    GreedyDescend(query, max_level_, 0, curr, curr_dist, stats);
 
     // Expand beam width up to 4x if visibility filtering discards too many
     // nodes.
-    auto ef = std::max<size_t>({k, ef_search, params_.ef_search});
+    auto ef = std::max({k, ef_search, static_cast<size_t>(params_.ef_search)});
     const size_t base_ef = std::max(ef, k);
     const size_t max_ef = base_ef > std::numeric_limits<size_t>::max() / 4
                               ? nodes_.size()
@@ -688,21 +668,7 @@ StatusOr<std::shared_ptr<HnswIndex>> HnswIndex::Deserialize(
     idx->entry_point_ = entry;
     idx->max_level_ = max_lvl;
 
-    const size_t map_est_bytes = EstimateIndexedPosBytes(count);
-    const size_t nodes_bytes = static_cast<size_t>(count) * sizeof(Node);
-    if (static_cast<size_t>(count) >
-            std::numeric_limits<size_t>::max() / sizeof(Node) ||
-        map_est_bytes > std::numeric_limits<size_t>::max() - nodes_bytes -
-                            sizeof(HnswIndex)) {
-      return StatusError(StatusCode::kMemoryLimitExceeded,
-                         "HNSW graph reservation overflow");
-    }
-    RETURN_IF_FAIL(
-        idx->EnsureGraphBytes(sizeof(HnswIndex) + nodes_bytes + map_est_bytes));
-
-    idx->nodes_.reserve(count);
-    idx->indexed_positions_.reserve(count);
-    RETURN_IF_FAIL(idx->ReconcileMemoryCharge());
+    RETURN_IF_FAIL(idx->PrepareGraphStorage(count));
     size_t tracked_bytes = idx->memory_charge_.Bytes();
 
     for (uint32_t i = 0; i < count; ++i) {

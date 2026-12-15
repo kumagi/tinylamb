@@ -36,12 +36,8 @@ using LikeToken = FsstLikePattern::LikeToken;
 constexpr uint32_t kMinRowsForCompressedDfa = 32;
 
 bool ContainsNonAscii(std::string_view sv) noexcept {
-  for (unsigned char c : sv) {
-    if (c >= 0x80U) {
-      return true;
-    }
-  }
-  return false;
+  return std::ranges::any_of(
+      sv, [](char c) { return static_cast<uint8_t>(c) >= 0x80U; });
 }
 
 std::vector<LikeToken> TokenizeLikePattern(std::string_view pattern,
@@ -49,59 +45,50 @@ std::vector<LikeToken> TokenizeLikePattern(std::string_view pattern,
                                            bool* has_underscore_out = nullptr) {
   std::vector<LikeToken> tokens;
   tokens.reserve(pattern.size());
-  bool has_underscore = false;
+  bool has_us = false;
   for (size_t i = 0; i < pattern.size(); ++i) {
     const char ch = pattern[i];
-    if (escape_char.has_value() && ch == *escape_char &&
-        i + 1 < pattern.size()) {
-      ++i;
+    if (escape_char && ch == *escape_char && i + 1 < pattern.size()) {
       tokens.push_back(
-          {LikeTokKind::kLiteral, static_cast<uint8_t>(pattern[i])});
-      continue;
-    }
-    if (ch == '%') {
+          {LikeTokKind::kLiteral, static_cast<uint8_t>(pattern[++i])});
+    } else if (ch == '%') {
       if (tokens.empty() || tokens.back().kind != LikeTokKind::kPercent) {
         tokens.push_back({LikeTokKind::kPercent, 0});
       }
     } else if (ch == '_') {
-      has_underscore = true;
+      has_us = true;
       tokens.push_back({LikeTokKind::kUnderscore, 0});
     } else {
       tokens.push_back({LikeTokKind::kLiteral, static_cast<uint8_t>(ch)});
     }
   }
   if (has_underscore_out != nullptr) {
-    *has_underscore_out = has_underscore;
+    *has_underscore_out = has_us;
   }
   return tokens;
 }
 
 bool MatchTokensUtf8(std::string_view text,
                      std::span<const LikeToken> tokens) noexcept {
-  size_t ti = 0;
-  size_t pi = 0;
-  size_t star_pi = std::string_view::npos;
-  size_t star_ti = 0;
-
+  auto step = [&](size_t i) {
+    return i + std::min(Utf8SequenceLength(static_cast<unsigned char>(text[i])),
+                        text.size() - i);
+  };
+  size_t ti = 0, pi = 0, star_pi = std::string_view::npos, star_ti = 0;
   while (ti < text.size()) {
     if (pi < tokens.size() && tokens[pi].kind == LikeTokKind::kUnderscore) {
-      ti += std::min(Utf8SequenceLength(static_cast<unsigned char>(text[ti])),
-                     text.size() - ti);
+      ti = step(ti);
       ++pi;
     } else if (pi < tokens.size() && tokens[pi].kind == LikeTokKind::kLiteral &&
                tokens[pi].byte == static_cast<uint8_t>(text[ti])) {
       ++ti;
       ++pi;
     } else if (pi < tokens.size() && tokens[pi].kind == LikeTokKind::kPercent) {
-      star_pi = pi;
+      star_pi = pi++;
       star_ti = ti;
-      ++pi;
     } else if (star_pi != std::string_view::npos) {
       pi = star_pi + 1;
-      star_ti += std::min(
-          Utf8SequenceLength(static_cast<unsigned char>(text[star_ti])),
-          text.size() - star_ti);
-      ti = star_ti;
+      ti = (star_ti = step(star_ti));
     } else {
       return false;
     }
@@ -112,157 +99,140 @@ bool MatchTokensUtf8(std::string_view text,
   return pi == tokens.size();
 }
 
-bool DecodeFsstSlice(const char* stream, uint32_t begin, uint32_t end,
-                     uint16_t nsym,
-                     const std::array<std::string_view, 256>& sym,
-                     std::string* out) {
-  out->clear();
-  const auto* cp = reinterpret_cast<const uint8_t*>(stream + begin);
-  const auto* cend = reinterpret_cast<const uint8_t*>(stream + end);
-  while (cp < cend) {
-    const uint8_t code = *cp++;
-    if (code == 0) {
-      if (cp >= cend) {
-        return false;
+// Returns -1 on strict corruption, else 0/1 match result.
+int EvalFsstRow(const FsstLikePattern& pat, const uint8_t* sym_trans,
+                bool use_dfa, bool strict, uint16_t nsym,
+                const std::array<std::string_view, 256>& symbols,
+                const char* stream, uint32_t begin, uint32_t end,
+                std::string* scratch) {
+  auto eval_plain = [&](bool check_slice) -> int {
+    if (!pax_detail::DecodeFsstStreamSlice(stream, begin, end, nsym, symbols,
+                                           SIZE_MAX, check_slice, check_slice,
+                                           scratch)) {
+      return -1;
+    }
+    return static_cast<int>(pat.MatchPlain(*scratch));
+  };
+  if (!use_dfa) {
+    return eval_plain(strict);
+  }
+  uint8_t state = pat.StartState();
+  const uint8_t thresh = pat.TerminalThreshold();
+  if (!strict && state >= thresh) {
+    return static_cast<int>(pat.IsAccepting(state));
+  }
+  const uint8_t* bt = pat.ByteTrans();
+  const bool check_utf8 = pat.HasUnderscore();
+  bool saw_non_ascii = false;
+  for (uint32_t pos = begin; pos < end;) {
+    const auto code = static_cast<uint8_t>(stream[pos++]);
+    if (strict && code > nsym) {
+      return -1;
+    }
+    const size_t base = static_cast<size_t>(state) << 8;
+    if (code != 0) {
+      state = sym_trans[base | code];
+    } else {
+      if (pos >= end) {
+        return strict ? -1 : static_cast<int>(pat.IsAccepting(state));
       }
-      out->push_back(static_cast<char>(*cp++));
-    } else if (code <= nsym) {
-      out->append(sym[code - 1].data(), sym[code - 1].size());
+      const auto lit = static_cast<uint8_t>(stream[pos++]);
+      if (check_utf8 && lit >= 0x80U) {
+        if (!strict) {
+          return eval_plain(false);
+        }
+        saw_non_ascii = true;
+      }
+      state = bt[base | lit];
+    }
+    if (!strict && state >= thresh && !check_utf8) {
+      break;
     }
   }
-  return true;
+  return saw_non_ascii ? eval_plain(false)
+                       : static_cast<int>(pat.IsAccepting(state));
 }
 
 }  // namespace
 
 bool PlainLikeMatch(std::string_view text, std::string_view pattern,
                     std::optional<char> escape_char) {
-  const std::vector<LikeToken> tokens =
-      TokenizeLikePattern(pattern, escape_char);
-  return MatchTokensUtf8(text, tokens);
+  return MatchTokensUtf8(text, TokenizeLikePattern(pattern, escape_char));
 }
 
 FsstLikePattern::FsstLikePattern(std::string_view pattern,
                                  std::optional<char> escape_char)
     : raw_pattern_(pattern),
       escape_char_(escape_char),
-      has_underscore_(false),
       tokens_(TokenizeLikePattern(pattern, escape_char, &has_underscore_)) {
   if (tokens_.size() > kMaxTokens) {
     return;
   }
-
-  uint64_t percent_mask = 0;
-  uint64_t underscore_mask = 0;
+  uint64_t pct_mask = 0, us_mask = 0;
   std::array<uint64_t, 256> lit_mask{};
   for (size_t i = 0; i < tokens_.size(); ++i) {
     const uint64_t bit = uint64_t{1} << i;
     if (tokens_[i].kind == LikeTokKind::kPercent) {
-      percent_mask |= bit;
+      pct_mask |= bit;
     } else if (tokens_[i].kind == LikeTokKind::kUnderscore) {
-      underscore_mask |= bit;
+      us_mask |= bit;
     } else {
       lit_mask[tokens_[i].byte] |= bit;
     }
   }
-  const uint64_t accept_bit = uint64_t{1} << tokens_.size();
-
-  auto eps_closure = [percent_mask](uint64_t mask) noexcept -> uint64_t {
-    for (;;) {
-      const uint64_t next = mask | ((mask & percent_mask) << 1);
-      if (next == mask) {
-        return mask;
-      }
-      mask = next;
+  auto eps = [pct_mask](uint64_t m) noexcept {
+    for (uint64_t nxt = 0; (nxt = m | ((m & pct_mask) << 1)) != m;) {
+      m = nxt;
     }
+    return m;
   };
-
-  std::unordered_map<uint64_t, uint8_t> mask_to_state;
-  std::vector<uint64_t> state_masks;
-  std::vector<uint8_t> raw_trans;
-  state_masks.reserve(tokens_.size() + 2);
-  raw_trans.reserve((tokens_.size() + 2) * 256);
-
-  const uint64_t start_mask = eps_closure(uint64_t{1});
-  mask_to_state.emplace(start_mask, uint8_t{0});
-  state_masks.push_back(start_mask);
-
-  for (size_t s = 0; s < state_masks.size(); ++s) {
-    const uint64_t mask = state_masks[s];
-    const size_t row_off = s * 256;
-    raw_trans.resize(row_off + 256);
-    const uint64_t stay = mask & percent_mask;
-    const uint64_t wild_step = (mask & underscore_mask) << 1;
-
+  const uint64_t start_mask = eps(uint64_t{1});
+  std::unordered_map<uint64_t, uint8_t> to_state{{start_mask, 0}};
+  std::vector<uint64_t> masks{start_mask};
+  std::vector<uint8_t> raw;
+  masks.reserve(tokens_.size() + 2);
+  raw.reserve((tokens_.size() + 2) * 256);
+  for (size_t s = 0; s < masks.size(); ++s) {
+    const uint64_t m = masks[s], stay = m & pct_mask, wild = (m & us_mask) << 1;
+    const size_t off = s * 256;
+    raw.resize(off + 256);
     for (size_t b = 0; b < 256; ++b) {
-      const uint64_t next_mask =
-          eps_closure(stay | wild_step | ((mask & lit_mask[b]) << 1));
-      auto it = mask_to_state.find(next_mask);
-      if (it == mask_to_state.end()) {
-        if (state_masks.size() >= kMaxStates) {
-          return;  // Fallback to PlainLikeMatch for huge DFAs.
+      const uint64_t nm = eps(stay | wild | ((m & lit_mask[b]) << 1));
+      auto [it, inserted] =
+          to_state.try_emplace(nm, static_cast<uint8_t>(masks.size()));
+      if (inserted) {
+        if (masks.size() >= kMaxStates) {
+          return;
         }
-        const auto next_id = static_cast<uint8_t>(state_masks.size());
-        mask_to_state.emplace(next_mask, next_id);
-        state_masks.push_back(next_mask);
-        raw_trans[row_off + b] = next_id;
-      } else {
-        raw_trans[row_off + b] = it->second;
+        masks.push_back(nm);
       }
+      raw[off + b] = it->second;
     }
   }
-
-  // Partition states into non-sink [0..terminal_threshold) and sink states
-  // [terminal_threshold..num_states) so the inner loop can short-circuit both
-  // accept-sinks and dead-sinks with a single comparison.
-  const size_t nstates = state_masks.size();
-  std::vector<uint8_t> non_sink;
-  std::vector<uint8_t> sink;
-  non_sink.reserve(nstates);
-  sink.reserve(2);
-  for (size_t s = 0; s < nstates; ++s) {
-    bool is_sink = true;
-    const uint8_t* row = raw_trans.data() + (s * 256);
-    for (size_t b = 0; b < 256; ++b) {
-      if (row[b] != s) {
-        is_sink = false;
-        break;
-      }
-    }
-    if (is_sink) {
-      sink.push_back(static_cast<uint8_t>(s));
-    } else {
-      non_sink.push_back(static_cast<uint8_t>(s));
-    }
-  }
-
+  const size_t nstates = masks.size();
   std::array<uint8_t, 256> remap{};
-  uint8_t next_id = 0;
-  for (uint8_t old_s : non_sink) {
-    remap[old_s] = next_id++;
+  uint8_t next_id = 0, sink_id = static_cast<uint8_t>(nstates);
+  for (size_t s = 0; s < nstates; ++s) {
+    const uint8_t* row = raw.data() + (s * 256);
+    const bool is_sink =
+        std::all_of(row, row + 256, [s](uint8_t d) { return d == s; });
+    remap[s] = is_sink ? --sink_id : next_id++;
   }
   terminal_threshold_ = next_id;
-  for (uint8_t old_s : sink) {
-    remap[old_s] = next_id++;
-  }
-
   num_states_ = static_cast<uint16_t>(nstates);
   start_state_ = remap[0];
   is_accept_.fill(0);
   byte_trans_.assign(nstates * 256, 0);
-
-  for (size_t old_s = 0; old_s < nstates; ++old_s) {
-    const uint8_t new_s = remap[old_s];
-    if ((state_masks[old_s] & accept_bit) != 0) {
-      is_accept_[new_s] = 1;
-    }
-    const uint8_t* src_row = raw_trans.data() + (old_s * 256);
-    uint8_t* dst_row = byte_trans_.data() + (static_cast<size_t>(new_s) * 256);
+  const uint64_t accept_bit = uint64_t{1} << tokens_.size();
+  for (size_t s = 0; s < nstates; ++s) {
+    const uint8_t ns = remap[s];
+    is_accept_[ns] = static_cast<uint8_t>((masks[s] & accept_bit) != 0);
+    const uint8_t* src = raw.data() + (s * 256);
+    uint8_t* dst = byte_trans_.data() + (static_cast<size_t>(ns) * 256);
     for (size_t b = 0; b < 256; ++b) {
-      dst_row[b] = remap[src_row[b]];
+      dst[b] = remap[src[b]];
     }
   }
-
   compiled_ = true;
 }
 
@@ -271,16 +241,12 @@ bool FsstLikePattern::MatchPlain(std::string_view text) const {
     return MatchTokensUtf8(text, tokens_);
   }
   uint8_t state = start_state_;
-  const uint8_t thresh = terminal_threshold_;
-  const uint8_t* trans = byte_trans_.data();
-  if (state >= thresh) {
-    return is_accept_[state] != 0;
-  }
   for (char ch : text) {
-    state = trans[(static_cast<size_t>(state) << 8) | static_cast<uint8_t>(ch)];
-    if (state >= thresh) {
+    if (state >= terminal_threshold_) {
       break;
     }
+    state = byte_trans_[(static_cast<size_t>(state) << 8) |
+                        static_cast<uint8_t>(ch)];
   }
   return is_accept_[state] != 0;
 }
@@ -288,80 +254,40 @@ bool FsstLikePattern::MatchPlain(std::string_view text) const {
 bool FsstLikeRegionMatcher::Bind(const FsstLikePattern& pattern,
                                  const char* region, uint32_t row_count,
                                  const char* region_end) {
-  valid_ = false;
-  use_compressed_dfa_ = false;
+  valid_ = use_compressed_dfa_ = false;
   pattern_ = &pattern;
   row_count_ = row_count;
-  otable_ = nullptr;
-  stream_ = nullptr;
-  stream_len_ = 0;
-  nsym_ = 0;
-  symbols_.fill(std::string_view{});
-
-  if (region == nullptr || region_end == nullptr || region_end < region) {
+  otable_ = stream_ = nullptr;
+  stream_len_ = nsym_ = 0;
+  symbols_.fill({});
+  pax_detail::ParsedFsstRegion parsed;
+  if (!pax_detail::ParseFsstRegionHeader(region, region_end, row_count, 255,
+                                         &parsed)) {
     return false;
   }
-  const auto region_len = static_cast<size_t>(region_end - region);
-  if (region_len < 6) {
-    return false;
-  }
-  const uint16_t nsym = pax_detail::ReadBE16(region);
-  const uint32_t tsl = pax_detail::ReadBE32(region + 2);
-  if (nsym > 255) {
-    return false;
-  }
-  size_t pos = 6;
-  for (uint16_t c = 0; c < nsym; ++c) {
-    if (pos >= region_len) {
-      return false;
-    }
-    const auto slen = static_cast<uint8_t>(region[pos++]);
-    if (slen > region_len - pos) {
-      return false;
-    }
-    symbols_[c] = std::string_view(region + pos, slen);
-    pos += slen;
-  }
-  const size_t table_bytes = static_cast<size_t>(row_count) * 4;
-  if (table_bytes > region_len - pos) {
-    return false;
-  }
-  otable_ = region + pos;
-  pos += table_bytes;
-  if (tsl > region_len - pos) {
-    return false;
-  }
-  stream_ = region + pos;
-  stream_len_ = tsl;
-  nsym_ = nsym;
+  symbols_ = parsed.symbols;
+  otable_ = parsed.offsets;
+  stream_ = parsed.stream;
+  stream_len_ = parsed.stream_len;
+  nsym_ = parsed.symbol_count;
   valid_ = true;
-
   if (!pattern.IsCompiled() || pattern.NumStates() == 0 ||
-      row_count < kMinRowsForCompressedDfa) {
+      row_count < kMinRowsForCompressedDfa ||
+      (pattern.HasUnderscore() &&
+       std::any_of(symbols_.begin(), symbols_.begin() + nsym_,
+                   ContainsNonAscii))) {
     return true;
   }
-  if (pattern.HasUnderscore()) {
-    for (uint16_t c = 0; c < nsym; ++c) {
-      if (ContainsNonAscii(symbols_[c])) {
-        return true;
-      }
-    }
-  }
-
   const size_t nstates = pattern.NumStates();
-  const uint8_t* byte_trans = pattern.ByteTrans();
+  const uint8_t* bt = pattern.ByteTrans();
   sym_trans_.resize(nstates * 256);
-
   for (size_t s = 0; s < nstates; ++s) {
     uint8_t* row = sym_trans_.data() + (s * 256);
-    // Default out-of-range codes (> nsym) to identity, matching
-    // VarcharRegionAtFsstFallback which skips codes > nsym.
     std::fill(row, row + 256, static_cast<uint8_t>(s));
-    for (uint16_t c = 0; c < nsym; ++c) {
+    for (uint16_t c = 0; c < nsym_; ++c) {
       auto cur = static_cast<uint8_t>(s);
       for (char ch : symbols_[c]) {
-        cur = byte_trans[(static_cast<size_t>(cur) << 8) |
-                         static_cast<uint8_t>(ch)];
+        cur = bt[(static_cast<size_t>(cur) << 8) | static_cast<uint8_t>(ch)];
       }
       row[c + 1] = cur;
     }
@@ -374,78 +300,23 @@ bool FsstLikeRegionMatcher::MatchMask(std::span<uint8_t> out) const {
   if (!valid_ || out.size() != row_count_) {
     return false;
   }
-  if (!use_compressed_dfa_) {
-    std::string decoded;
-    uint32_t pos = 0;
-    for (uint32_t i = 0; i < row_count_; ++i) {
-      const char* offset = otable_ + (static_cast<size_t>(i) * 4);
-      if (pax_detail::ReadBE32(offset) != pos) {
-        return false;
-      }
-      const uint32_t end =
-          i + 1 < row_count_ ? pax_detail::ReadBE32(offset + 4) : stream_len_;
-      if (end < pos || end > stream_len_) {
-        return false;
-      }
-      decoded.clear();
-      while (pos < end) {
-        const auto code = static_cast<uint8_t>(stream_[pos++]);
-        if (code == 0) {
-          if (pos == end) {
-            return false;
-          }
-          decoded.push_back(stream_[pos++]);
-        } else if (code <= nsym_) {
-          decoded.append(symbols_[code - 1].data(), symbols_[code - 1].size());
-        } else {
-          return false;
-        }
-      }
-      out[i] = static_cast<uint8_t>(pattern_->MatchPlain(decoded));
-    }
-    return true;
-  }
-  const bool check_utf8 = pattern_->HasUnderscore();
-  std::string utf8_fallback;
+  std::string scratch;
   uint32_t pos = 0;
   for (uint32_t i = 0; i < row_count_; ++i) {
-    const char* offset = otable_ + (static_cast<size_t>(i) * 4);
-    if (pax_detail::ReadBE32(offset) != pos) {
-      return false;
-    }
+    const char* off = otable_ + (static_cast<size_t>(i) * 4);
     const uint32_t end =
-        i + 1 < row_count_ ? pax_detail::ReadBE32(offset + 4) : stream_len_;
-    if (end < pos || end > stream_len_) {
+        i + 1 < row_count_ ? pax_detail::ReadBE32(off + 4) : stream_len_;
+    if (pax_detail::ReadBE32(off) != pos || end < pos || end > stream_len_) {
       return false;
     }
-    const uint32_t row_begin = pos;
-    uint8_t state = pattern_->StartState();
-    bool saw_non_ascii_escape = false;
-    while (pos < end) {
-      const auto code = static_cast<uint8_t>(stream_[pos++]);
-      if (code > nsym_) {
-        return false;
-      }
-      const size_t base = static_cast<size_t>(state) << 8;
-      if (code != 0) {
-        state = sym_trans_[base | code];
-      } else {
-        if (pos == end) {
-          return false;
-        }
-        const auto lit = static_cast<uint8_t>(stream_[pos++]);
-        if (check_utf8 && lit >= 0x80U) {
-          saw_non_ascii_escape = true;
-        }
-        state = pattern_->ByteTrans()[base | lit];
-      }
+    const int res =
+        EvalFsstRow(*pattern_, sym_trans_.data(), use_compressed_dfa_, true,
+                    nsym_, symbols_, stream_, pos, end, &scratch);
+    if (res < 0) {
+      return false;
     }
-    if (saw_non_ascii_escape) {
-      DecodeFsstSlice(stream_, row_begin, end, nsym_, symbols_, &utf8_fallback);
-      out[i] = static_cast<uint8_t>(pattern_->MatchPlain(utf8_fallback));
-    } else {
-      out[i] = static_cast<uint8_t>(pattern_->IsAccepting(state));
-    }
+    out[i] = static_cast<uint8_t>(res);
+    pos = end;
   }
   return true;
 }
@@ -454,51 +325,14 @@ bool FsstLikeRegionMatcher::MatchRow(uint32_t idx) const {
   if (!valid_ || idx >= row_count_) {
     return false;
   }
-  const uint32_t code_off =
-      pax_detail::ReadBE32(otable_ + (static_cast<size_t>(idx) * 4));
-  const uint32_t next_off =
-      (idx + 1 < row_count_)
-          ? pax_detail::ReadBE32(otable_ + (static_cast<size_t>(idx + 1) * 4))
-          : stream_len_;
-  if (code_off > next_off || next_off > stream_len_) {
-    return pattern_->MatchPlain(std::string_view{});
+  uint32_t begin = 0, end = 0;
+  if (!pax_detail::ReadFsstRowSpan(otable_, stream_len_, row_count_, idx,
+                                   &begin, &end)) {
+    return pattern_->MatchPlain({});
   }
-  std::string decoded;
-  if (!use_compressed_dfa_) {
-    DecodeFsstSlice(stream_, code_off, next_off, nsym_, symbols_, &decoded);
-    return pattern_->MatchPlain(decoded);
-  }
-
-  uint8_t state = pattern_->StartState();
-  const uint8_t thresh = pattern_->TerminalThreshold();
-  if (state >= thresh) {
-    return pattern_->IsAccepting(state);
-  }
-  const uint8_t* sym_trans = sym_trans_.data();
-  const uint8_t* byte_trans = pattern_->ByteTrans();
-  const auto* cp = reinterpret_cast<const uint8_t*>(stream_ + code_off);
-  const auto* end = reinterpret_cast<const uint8_t*>(stream_ + next_off);
-  const bool check_utf8 = pattern_->HasUnderscore();
-  while (cp < end) {
-    const uint8_t code = *cp++;
-    if (code != 0) {
-      state = sym_trans[(static_cast<size_t>(state) << 8) | code];
-    } else {
-      if (cp >= end) {
-        break;
-      }
-      const uint8_t lit = *cp++;
-      if (check_utf8 && lit >= 0x80U) {
-        DecodeFsstSlice(stream_, code_off, next_off, nsym_, symbols_, &decoded);
-        return pattern_->MatchPlain(decoded);
-      }
-      state = byte_trans[(static_cast<size_t>(state) << 8) | lit];
-    }
-    if (state >= thresh && !check_utf8) {
-      break;
-    }
-  }
-  return pattern_->IsAccepting(state);
+  std::string scratch;
+  return EvalFsstRow(*pattern_, sym_trans_.data(), use_compressed_dfa_, false,
+                     nsym_, symbols_, stream_, begin, end, &scratch) > 0;
 }
 
 uint64_t FsstLikeRegionMatcher::CountMatches() const {
@@ -509,70 +343,19 @@ uint64_t FsstLikeRegionMatcher::CountMatches() const {
       pattern_->StartState() >= pattern_->TerminalThreshold()) {
     return pattern_->IsAccepting(pattern_->StartState()) ? row_count_ : 0;
   }
-  if (!use_compressed_dfa_) {
-    uint64_t count = 0;
-    for (uint32_t i = 0; i < row_count_; ++i) {
-      if (MatchRow(i)) {
-        ++count;
-      }
-    }
-    return count;
-  }
-
-  const uint8_t start_state = pattern_->StartState();
-  const uint8_t thresh = pattern_->TerminalThreshold();
-  const uint8_t* sym_trans = sym_trans_.data();
-  const uint8_t* byte_trans = pattern_->ByteTrans();
-  const bool empty_accepts = pattern_->IsAccepting(start_state);
-
+  const bool empty_ok = pattern_->MatchPlain({});
+  std::string scratch;
   uint64_t count = 0;
-  uint32_t code_off = pax_detail::ReadBE32(otable_);
-  const bool check_utf8 = pattern_->HasUnderscore();
-  std::string utf8_fallback;
   for (uint32_t i = 0; i < row_count_; ++i) {
-    const uint32_t next_off =
-        (i + 1 < row_count_)
-            ? pax_detail::ReadBE32(otable_ + (static_cast<size_t>(i + 1) * 4))
-            : stream_len_;
-    if (code_off > next_off || next_off > stream_len_) {
-      if (empty_accepts) {
-        ++count;
-      }
-      code_off = next_off;
-      continue;
-    }
-    uint8_t state = start_state;
-    const auto* cp = reinterpret_cast<const uint8_t*>(stream_ + code_off);
-    const auto* end = reinterpret_cast<const uint8_t*>(stream_ + next_off);
-    bool fell_back = false;
-    while (cp < end) {
-      const uint8_t code = *cp++;
-      if (code != 0) {
-        state = sym_trans[(static_cast<size_t>(state) << 8) | code];
-      } else {
-        if (cp >= end) {
-          break;
-        }
-        const uint8_t lit = *cp++;
-        if (check_utf8 && lit >= 0x80U) {
-          DecodeFsstSlice(stream_, code_off, next_off, nsym_, symbols_,
-                          &utf8_fallback);
-          if (pattern_->MatchPlain(utf8_fallback)) {
-            ++count;
-          }
-          fell_back = true;
-          break;
-        }
-        state = byte_trans[(static_cast<size_t>(state) << 8) | lit];
-      }
-      if (state >= thresh && !check_utf8) {
-        break;
-      }
-    }
-    if (!fell_back && pattern_->IsAccepting(state)) {
-      ++count;
-    }
-    code_off = next_off;
+    uint32_t begin = 0, end = 0;
+    const bool hit =
+        pax_detail::ReadFsstRowSpan(otable_, stream_len_, row_count_, i, &begin,
+                                    &end)
+            ? EvalFsstRow(*pattern_, sym_trans_.data(), use_compressed_dfa_,
+                          false, nsym_, symbols_, stream_, begin, end,
+                          &scratch) > 0
+            : empty_ok;
+    count += static_cast<uint64_t>(hit);
   }
   return count;
 }
@@ -583,19 +366,24 @@ PaxSelectionVector FsstLikeRegionMatcher::MatchSelection() const {
     return sv;
   }
   sv.bits.assign((static_cast<size_t>(row_count_) + 63U) / 64U, 0ULL);
-  if (use_compressed_dfa_ &&
-      pattern_->StartState() >= pattern_->TerminalThreshold()) {
-    if (pattern_->IsAccepting(pattern_->StartState())) {
-      for (uint32_t i = 0; i < row_count_; ++i) {
-        sv.bits[i >> 6] |= uint64_t{1} << (i & 63U);
-      }
-      sv.count = row_count_;
-    }
-    return sv;
-  }
+  const bool const_dfa =
+      use_compressed_dfa_ &&
+      pattern_->StartState() >= pattern_->TerminalThreshold();
+  const bool empty_ok = pattern_->MatchPlain({});
+  std::string scratch;
   for (uint32_t i = 0; i < row_count_; ++i) {
-    if (MatchRow(i)) {
-      sv.bits[i >> 6] |= uint64_t{1} << (i & 63U);
+    uint32_t begin = 0, end = 0;
+    const bool hit =
+        const_dfa
+            ? pattern_->IsAccepting(pattern_->StartState())
+            : (pax_detail::ReadFsstRowSpan(otable_, stream_len_, row_count_, i,
+                                           &begin, &end)
+                   ? EvalFsstRow(*pattern_, sym_trans_.data(),
+                                 use_compressed_dfa_, false, nsym_, symbols_,
+                                 stream_, begin, end, &scratch) > 0
+                   : empty_ok);
+    if (hit) {
+      pax_detail::SetLsbBit(sv.bits.data(), i);
       ++sv.count;
     }
   }

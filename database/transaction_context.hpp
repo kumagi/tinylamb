@@ -19,6 +19,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -329,6 +330,93 @@ class TransactionContext {
   EvaluationContext* evaluation_context_{nullptr};
   relational_detail::ExecutionRuntime* execution_runtime_{nullptr};
 };
+
+namespace detail {
+
+struct CaseInsensitiveHash {
+  using is_transparent = void;
+  [[nodiscard]] size_t operator()(std::string_view sv) const noexcept {
+    size_t h = 14695981039346656037ULL;
+    for (unsigned char c : sv) {
+      if (c >= 'A' && c <= 'Z') {
+        c = static_cast<unsigned char>(c - 'A' + 'a');
+      }
+      h ^= c;
+      h *= 1099511628211ULL;
+    }
+    return h;
+  }
+};
+
+struct CaseInsensitiveEqual {
+  using is_transparent = void;
+  [[nodiscard]] bool operator()(std::string_view a,
+                                std::string_view b) const noexcept {
+    return IdentifierEquals(a, b);
+  }
+};
+
+template <typename Value, typename Hash = std::hash<std::string>,
+          typename Equal = std::equal_to<std::string>>
+class BoundedLruCache {
+ public:
+  explicit BoundedLruCache(size_t max_entries) : max_entries_(max_entries) {}
+  void Clear() {
+    entries_.clear();
+    lru_.clear();
+  }
+  template <typename KeyLookup>
+  const Value* Peek(const KeyLookup& key) const {
+    const auto it = entries_.find(key);
+    return it == entries_.end() ? nullptr : &it->second.value;
+  }
+  template <typename KeyLookup>
+  const Value* Get(const KeyLookup& key) {
+    const auto it = entries_.find(key);
+    if (it == entries_.end()) {
+      return nullptr;
+    }
+    Touch(it->second.lru_it);
+    return &it->second.value;
+  }
+  template <typename KeyLookup>
+  void Put(const KeyLookup& key, Value value) {
+    if (const auto it = entries_.find(key); it != entries_.end()) {
+      it->second.value = std::move(value);
+      Touch(it->second.lru_it);
+      return;
+    }
+    while (entries_.size() >= max_entries_ && !lru_.empty()) {
+      entries_.erase(lru_.front());
+      lru_.pop_front();
+    }
+    lru_.emplace_back(key);
+    entries_.emplace(lru_.back(),
+                     Entry{std::move(value), std::prev(lru_.end())});
+  }
+  template <typename KeyLookup>
+  void PutIfAbsent(const KeyLookup& key, Value value) {
+    if (!entries_.contains(key)) {
+      Put(key, std::move(value));
+    }
+  }
+
+ private:
+  struct Entry {
+    Value value;
+    std::list<std::string>::iterator lru_it;
+  };
+  void Touch(std::list<std::string>::iterator it) {
+    if (std::next(it) != lru_.end()) {
+      lru_.splice(lru_.end(), lru_, it);
+    }
+  }
+  size_t max_entries_;
+  std::list<std::string> lru_;
+  std::unordered_map<std::string, Entry, Hash, Equal> entries_;
+};
+
+}  // namespace detail
 
 }  // namespace tinylamb
 

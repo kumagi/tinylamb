@@ -45,29 +45,47 @@ namespace tinylamb {
 namespace {
 // WAL segment size override for tests that exercise segment rollover or
 // recycling without writing tens of megabytes. 0 / unset keeps the default.
-size_t LogSegmentSizeFromEnv() {
-  const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_LOG_SEGMENT_BYTES");
-  if (env == nullptr || env[0] == '\0') {
-    return Logger::kDefaultLogSegmentSize;
-  }
-  // strtoull wraps a leading '-' to ULLONG_MAX; reject signs explicitly.
-  if (env[0] == '-' || env[0] == '+' ||
+std::optional<unsigned long long> ParseStrictUnsignedEnv(const char* name) {
+  const char* env = ::tinylamb::platform::GetEnv(name);
+  if (env == nullptr || env[0] == '\0' || env[0] == '-' || env[0] == '+' ||
       std::isspace(static_cast<unsigned char>(env[0])) != 0) {
-    return Logger::kDefaultLogSegmentSize;
+    return std::nullopt;
   }
   char* end = nullptr;
   errno = 0;
-  const unsigned long long bytes = std::strtoull(env, &end, 10);
-  if (end == env || *end != '\0' || errno == ERANGE ||
-      (sizeof(size_t) < sizeof(bytes) &&
-       bytes > static_cast<unsigned long long>(
-                   std::numeric_limits<size_t>::max()))) {
+  const unsigned long long val = std::strtoull(env, &end, 10);
+  if (end == env || *end != '\0' || errno != 0) {
+    return std::nullopt;
+  }
+  return val;
+}
+
+size_t LogSegmentSizeFromEnv() {
+  const auto bytes = ParseStrictUnsignedEnv("TINYLAMB_LOG_SEGMENT_BYTES");
+  if (!bytes.has_value() || *bytes < kPageSize ||
+      *bytes > Logger::kMaxSegmentSize ||
+      (sizeof(size_t) < sizeof(unsigned long long) &&
+       *bytes > static_cast<unsigned long long>(
+                    std::numeric_limits<size_t>::max()))) {
     return Logger::kDefaultLogSegmentSize;
   }
-  if (bytes < kPageSize || bytes > Logger::kMaxSegmentSize) {
-    return Logger::kDefaultLogSegmentSize;
+  return static_cast<size_t>(*bytes);
+}
+
+size_t CheckpointSecondsFromEnv() {
+  const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_CHECKPOINT_SECONDS");
+  if (env == nullptr || env[0] == '\0') {
+    return 10;
   }
-  return static_cast<size_t>(bytes);
+  const auto seconds = ParseStrictUnsignedEnv("TINYLAMB_CHECKPOINT_SECONDS");
+  if (!seconds.has_value()) {
+    LOG(WARN) << "invalid TINYLAMB_CHECKPOINT_SECONDS='" << env
+              << "'; using default 10s";
+    return 10;
+  }
+  constexpr unsigned long long kMaxCheckpointSeconds = 9'000'000'000ULL;
+  return static_cast<size_t>(std::min<unsigned long long>(
+      {*seconds, kMaxCheckpointSeconds, 1ULL << (sizeof(size_t) * 8 - 5)}));
 }
 }  // namespace
 
@@ -75,9 +93,6 @@ StatusOr<std::unique_ptr<PageStorage>> PageStorage::Create(
     std::string_view dbname, size_t wal_sync_ms, bool preallocate_new_wal) {
   const std::string dbname_str(dbname);
   const size_t requested_segment_size = LogSegmentSizeFromEnv();
-  // Pages live in RAM under PageManager; a non-zero capacity only installs a
-  // test buffer-pool byte limit (SetBufferPoolLimitBytesForTest). This path
-  // passes 0, so no test override is applied.
   ASSIGN_OR_RETURN(std::unique_ptr<PageManager>, pm,
                    PageManager::Create(dbname_str + ".db",
                                        /*capacity=*/0, false));
@@ -91,36 +106,7 @@ StatusOr<std::unique_ptr<PageStorage>> PageStorage::Create(
                                               pm->GetPool(), segment_size);
   auto tm =
       std::make_unique<TransactionManager>(pm.get(), logger.get(), rm.get());
-  size_t checkpoint_interval = 10;
-  const char* ckpt_env =
-      ::tinylamb::platform::GetEnv("TINYLAMB_CHECKPOINT_SECONDS");
-  if (ckpt_env != nullptr && ckpt_env[0] != '\0') {
-    // strtoull wraps a leading '-' to ULLONG_MAX and accepts '+' and
-    // leading whitespace; reject signs/space explicitly like
-    // LogSegmentSizeFromEnv does.
-    const bool bad_sign =
-        ckpt_env[0] == '-' || ckpt_env[0] == '+' ||
-        std::isspace(static_cast<unsigned char>(ckpt_env[0])) != 0;
-    char* end = nullptr;
-    errno = 0;
-    const unsigned long long seconds =
-        bad_sign ? 0 : std::strtoull(ckpt_env, &end, 10);
-    // 0 is a valid value: CheckpointManager treats interval_seconds_ == 0 as
-    // "periodic checkpointing disabled", so let it through unchanged.
-    if (bad_sign || errno != 0 || end == ckpt_env || *end != '\0') {
-      LOG(WARN) << "invalid TINYLAMB_CHECKPOINT_SECONDS='" << ckpt_env
-                << "'; using default 10s";
-    } else {
-      // CheckpointManager waits with std::chrono::seconds; durations are
-      // nanoseconds internally, so cap at a value whose *1e9 stays inside
-      // int64 (~9.2e9 s). The size_t-width clamp still applies on 32-bit.
-      constexpr unsigned long long kMaxCheckpointSeconds = 9'000'000'000ULL;
-      checkpoint_interval = static_cast<size_t>(std::min<unsigned long long>(
-          {seconds,
-
-           kMaxCheckpointSeconds, 1ULL << (sizeof(size_t) * 8 - 5)}));
-    }
-  }
+  const size_t checkpoint_interval = CheckpointSecondsFromEnv();
   std::unique_ptr<CheckpointManager> cm;
   try {
     cm = std::make_unique<CheckpointManager>(

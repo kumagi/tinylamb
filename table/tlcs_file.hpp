@@ -221,6 +221,7 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
       return has_null && row < nulls.size() && nulls[row] != 0;
     }
 
+    // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
     [[nodiscard]] bool HasRawIntCells() const noexcept { return true; }
 
     [[nodiscard]] int64_t IntAt(size_t row) const noexcept {
@@ -701,6 +702,7 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   struct alignas(64) EagerDirSlot {
     mutable std::atomic<std::shared_ptr<const DirGroup>> group;
   };
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays)
   mutable std::unique_ptr<EagerDirSlot[]> eager_dir_groups_;
 #else
   mutable std::shared_mutex eager_dir_mu_;
@@ -802,6 +804,7 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   void SubStreamCacheBytes(size_t delta) const noexcept;
   [[nodiscard]] static size_t EstimateDecodedChunkBytes(
       const DecodedColumnChunk& chunk) noexcept;
+  struct Helper;
 };
 
 // Staged streaming `.tlcs` write state returned by `WriteTlcsTempFile` so the

@@ -81,6 +81,7 @@ struct SharedSessionTempRegistries {
 };
 
 SharedSessionTempRegistries& SharedSessionRegistries() {
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
   static auto* state = new SharedSessionTempRegistries();
   return *state;
 }
@@ -95,6 +96,7 @@ struct MintedTempNameStore {
 };
 
 MintedTempNameStore& MintedTempNames() {
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
   static auto* store = new MintedTempNameStore();
   return *store;
 }
@@ -220,54 +222,51 @@ TempTableRegistryMap& TempTableRegistry(uint64_t db_instance_id) {
   return (*db_map_ptr)[db_instance_id];
 }
 
-const TempTableRegistryMap* FindTempTableRegistry(uint64_t db_instance_id) {
-  const uint64_t scope = tl_temp_table_session_scope;
-  if (scope == 0) {
-    const auto& zero_reg = ThreadLocalZeroScopeSlot();
-    if (zero_reg == nullptr) {
-      return nullptr;
-    }
-    std::scoped_lock lk(zero_reg->mu);
-    const auto db_it = zero_reg->db_maps.find(db_instance_id);
-    if (db_it == zero_reg->db_maps.end()) {
-      return nullptr;
-    }
-    return &db_it->second;
-  }
-  auto& shared = SharedSessionRegistries();
-  std::shared_lock lk(shared.mu);
-  const auto sess_it = shared.by_session.find(scope);
-  if (sess_it == shared.by_session.end() || sess_it->second == nullptr) {
-    return nullptr;
-  }
-  const auto db_it = sess_it->second->find(db_instance_id);
-  if (db_it == sess_it->second->end()) {
-    return nullptr;
-  }
-  return &db_it->second;
-}
+namespace {
 
-TempTableRegistryMap SnapshotSessionTempTables(uint64_t session_id,
-                                               uint64_t db_instance_id) {
+template <typename Fn>
+auto WithSessionScope(uint64_t session_id, bool create_zero, Fn&& fn) {
   if (session_id == 0) {
-    const auto& zero_reg = ThreadLocalZeroScopeSlot();
-    if (zero_reg == nullptr) {
-      return {};
+    auto reg = create_zero ? EnsureThreadLocalZeroScopeRegistry()
+                           : ThreadLocalZeroScopeSlot();
+    if (reg == nullptr) {
+      return fn(static_cast<DbTempTableMap*>(nullptr));
     }
-    std::scoped_lock lk(zero_reg->mu);
-    const auto db_it = zero_reg->db_maps.find(db_instance_id);
-    return db_it == zero_reg->db_maps.end() ? TempTableRegistryMap{}
-                                            : db_it->second;
+    std::scoped_lock lk(reg->mu);
+    return fn(&reg->db_maps);
   }
   auto& shared = SharedSessionRegistries();
   std::shared_lock lk(shared.mu);
   const auto sess_it = shared.by_session.find(session_id);
-  if (sess_it == shared.by_session.end() || sess_it->second == nullptr) {
-    return {};
-  }
-  const auto db_it = sess_it->second->find(db_instance_id);
-  return db_it == sess_it->second->end() ? TempTableRegistryMap{}
-                                         : db_it->second;
+  return fn(sess_it == shared.by_session.end() ? nullptr
+                                               : sess_it->second.get());
+}
+
+}  // namespace
+
+const TempTableRegistryMap* FindTempTableRegistry(uint64_t db_instance_id) {
+  return WithSessionScope(
+      tl_temp_table_session_scope, /*create_zero=*/false,
+      [db_instance_id](DbTempTableMap* db_maps) -> const TempTableRegistryMap* {
+        if (db_maps == nullptr) {
+          return nullptr;
+        }
+        const auto db_it = db_maps->find(db_instance_id);
+        return db_it == db_maps->end() ? nullptr : &db_it->second;
+      });
+}
+
+TempTableRegistryMap SnapshotSessionTempTables(uint64_t session_id,
+                                               uint64_t db_instance_id) {
+  return WithSessionScope(
+      session_id, /*create_zero=*/false,
+      [db_instance_id](DbTempTableMap* db_maps) -> TempTableRegistryMap {
+        if (db_maps == nullptr) {
+          return {};
+        }
+        const auto db_it = db_maps->find(db_instance_id);
+        return db_it == db_maps->end() ? TempTableRegistryMap{} : db_it->second;
+      });
 }
 
 TempTableRegistryMap SnapshotSessionTempTables(uint64_t db_instance_id) {
@@ -277,20 +276,13 @@ TempTableRegistryMap SnapshotSessionTempTables(uint64_t db_instance_id) {
 std::optional<std::string> ResolveSessionTempTable(
     uint64_t session_id, uint64_t db_instance_id,
     std::string_view logical_name) {
-  if (session_id == 0) {
-    const auto& zero_reg = ThreadLocalZeroScopeSlot();
-    if (zero_reg == nullptr) {
-      return std::nullopt;
-    }
-    return ResolveZeroScopeTempTable(*zero_reg, db_instance_id, logical_name);
-  }
-  auto& shared = SharedSessionRegistries();
-  std::shared_lock lk(shared.mu);
-  const auto sess_it = shared.by_session.find(session_id);
-  if (sess_it == shared.by_session.end() || sess_it->second == nullptr) {
-    return std::nullopt;
-  }
-  return LookupInDbMap(*sess_it->second, db_instance_id, logical_name);
+  return WithSessionScope(
+      session_id, /*create_zero=*/false,
+      [db_instance_id, logical_name](DbTempTableMap* db_maps) {
+        return db_maps == nullptr
+                   ? std::nullopt
+                   : LookupInDbMap(*db_maps, db_instance_id, logical_name);
+      });
 }
 
 std::optional<std::string> ResolveSessionTempTable(
@@ -356,68 +348,48 @@ bool EraseSessionTempTable(uint64_t db_instance_id,
 }
 
 bool HasAnySessionTempTables() noexcept {
-  const uint64_t scope = tl_temp_table_session_scope;
-  if (scope == 0) {
-    const auto& zero_reg = ThreadLocalZeroScopeSlot();
-    if (zero_reg == nullptr) {
-      return false;
-    }
-    std::scoped_lock lk(zero_reg->mu);
-    return std::ranges::any_of(zero_reg->db_maps, [](const auto& entry) {
-      return !entry.second.empty();
-    });
-  }
-  auto& shared = SharedSessionRegistries();
-  std::shared_lock lk(shared.mu);
-  const auto sess_it = shared.by_session.find(scope);
-  if (sess_it == shared.by_session.end() || sess_it->second == nullptr) {
-    return false;
-  }
-  return std::ranges::any_of(*sess_it->second, [](const auto& entry) {
-    return !entry.second.empty();
-  });
+  return WithSessionScope(tl_temp_table_session_scope, /*create_zero=*/false,
+                          [](DbTempTableMap* db_maps) {
+                            return db_maps != nullptr &&
+                                   std::ranges::any_of(
+                                       *db_maps, [](const auto& entry) {
+                                         return !entry.second.empty();
+                                       });
+                          });
 }
 
 std::vector<std::string> CollectAndClearSessionTempTables(
     uint64_t db_instance_id) {
   std::vector<std::string> physical_names;
-  const uint64_t scope = tl_temp_table_session_scope;
-  if (scope == 0) {
-    const auto& zero_reg = ThreadLocalZeroScopeSlot();
-    if (zero_reg == nullptr) {
-      return physical_names;
-    }
-    std::scoped_lock lk(zero_reg->mu);
-    const auto db_it = zero_reg->db_maps.find(db_instance_id);
-    if (db_it == zero_reg->db_maps.end()) {
-      return physical_names;
+  auto collect_and_erase = [&](DbTempTableMap& db_maps) {
+    const auto db_it = db_maps.find(db_instance_id);
+    if (db_it == db_maps.end()) {
+      return;
     }
     physical_names.reserve(db_it->second.size());
     for (const auto& [logical, physical] : db_it->second) {
       (void)logical;
       physical_names.push_back(physical);
     }
-    zero_reg->db_maps.erase(db_it);
+    db_maps.erase(db_it);
+  };
+  const uint64_t scope = tl_temp_table_session_scope;
+  if (scope == 0) {
+    if (const auto& zero_reg = ThreadLocalZeroScopeSlot();
+        zero_reg != nullptr) {
+      std::scoped_lock lk(zero_reg->mu);
+      collect_and_erase(zero_reg->db_maps);
+    }
     return physical_names;
   }
   auto& shared = SharedSessionRegistries();
   std::unique_lock lk(shared.mu);
-  const auto sess_it = shared.by_session.find(scope);
-  if (sess_it == shared.by_session.end() || sess_it->second == nullptr) {
-    return physical_names;
-  }
-  const auto db_it = sess_it->second->find(db_instance_id);
-  if (db_it == sess_it->second->end()) {
-    return physical_names;
-  }
-  physical_names.reserve(db_it->second.size());
-  for (const auto& [logical, physical] : db_it->second) {
-    (void)logical;
-    physical_names.push_back(physical);
-  }
-  sess_it->second->erase(db_it);
-  if (sess_it->second->empty()) {
-    shared.by_session.erase(sess_it);
+  if (const auto sess_it = shared.by_session.find(scope);
+      sess_it != shared.by_session.end() && sess_it->second != nullptr) {
+    collect_and_erase(*sess_it->second);
+    if (sess_it->second->empty()) {
+      shared.by_session.erase(sess_it);
+    }
   }
   return physical_names;
 }
@@ -559,53 +531,36 @@ StatusOr<std::shared_ptr<TableStatistics>> TransactionContext::GetStats(
     return Status::kNotExists;
   }
   const std::string& thread_cache_key = cache_key;
-  constexpr size_t kMaxEntries = 256;
   struct ThreadStatsCache {
-    struct Entry {
-      std::shared_ptr<TableStatistics> stats;
-      std::list<std::string>::iterator lru_it;
-    };
     CatalogReader* owner{nullptr};
     uint64_t owner_id{0};
     uint64_t epoch{0};
     uint64_t catalog_commit_ts{0};
     uint64_t snapshot{0};
     bool tracks_commit_ts{false};
-    std::list<std::string> lru;
-    std::unordered_map<std::string, Entry> entries;
+    detail::BoundedLruCache<std::shared_ptr<TableStatistics>> lru{256};
 
-    void Reset(CatalogReader* new_owner, uint64_t new_owner_id,
-               uint64_t new_epoch, uint64_t new_commit_ts,
-               uint64_t new_snapshot, bool new_tracks_commit_ts) {
-      owner = new_owner;
-      owner_id = new_owner_id;
-      epoch = new_epoch;
-      catalog_commit_ts = new_commit_ts;
-      snapshot = new_snapshot;
-      tracks_commit_ts = new_tracks_commit_ts;
-      entries.clear();
-      lru.clear();
-    }
-
-    void Put(const std::string& key,
-             const std::shared_ptr<TableStatistics>& value) {
-      if (const auto it = entries.find(key); it != entries.end()) {
-        it->second.stats = value;
-        if (std::next(it->second.lru_it) != lru.end()) {
-          lru.splice(lru.end(), lru, it->second.lru_it);
-        }
-        return;
+    bool Sync(CatalogReader* new_owner, uint64_t new_owner_id,
+              uint64_t new_epoch, uint64_t new_commit_ts, uint64_t new_snapshot,
+              bool new_tracks_commit_ts) {
+      const bool matches =
+          owner == new_owner && owner_id == new_owner_id &&
+          epoch == new_epoch && tracks_commit_ts == new_tracks_commit_ts &&
+          (new_tracks_commit_ts ? catalog_commit_ts == new_commit_ts
+                                : snapshot == new_snapshot);
+      if (!matches) {
+        owner = new_owner;
+        owner_id = new_owner_id;
+        epoch = new_epoch;
+        catalog_commit_ts = new_commit_ts;
+        snapshot = new_snapshot;
+        tracks_commit_ts = new_tracks_commit_ts;
+        lru.Clear();
       }
-      while (entries.size() >= kMaxEntries && !lru.empty()) {
-        entries.erase(lru.front());
-        lru.pop_front();
-      }
-      lru.push_back(key);
-      entries.emplace(key,
-                      Entry{.stats = value, .lru_it = std::prev(lru.end())});
+      return matches;
     }
   };
-  thread_local ThreadStatsCache cache;
+  static thread_local ThreadStatsCache cache;
   const bool catalog_dirty = txn_.IsCatalogDirty();
   const uint64_t owner_id = catalog_->CatalogInstanceId();
   const uint64_t epoch = catalog_->CatalogEpoch();
@@ -614,30 +569,17 @@ StatusOr<std::shared_ptr<TableStatistics>> TransactionContext::GetStats(
   const uint64_t snapshot = txn_.SnapshotTimestamp();
   const bool cache_eligible =
       !catalog_dirty && (!tracks_commit_ts || snapshot >= catalog_commit_ts);
-  auto cache_matches = [&]() noexcept {
-    return cache.owner == catalog_ && cache.owner_id == owner_id &&
-           cache.epoch == epoch && cache.tracks_commit_ts == tracks_commit_ts &&
-           (tracks_commit_ts ? cache.catalog_commit_ts == catalog_commit_ts
-                             : cache.snapshot == snapshot);
-  };
   if (cache_eligible) {
     // Only clean transactions whose snapshot is at or after the latest
     // committed catalog/statistics timestamp may read or populate the
     // epoch-keyed thread-local cache (DB-07); CatalogReader mocks that do
     // not track commit timestamps stay keyed by snapshot timestamp. Bounded
     // LRU eviction prevents unbounded growth across temporary/dropped tables.
-    if (!cache_matches()) {
-      cache.Reset(catalog_, owner_id, epoch, catalog_commit_ts, snapshot,
-                  tracks_commit_ts);
-    }
-    if (const auto cached = cache.entries.find(thread_cache_key);
-        cached != cache.entries.end()) {
-      if (std::next(cached->second.lru_it) != cache.lru.end()) {
-        cache.lru.splice(cache.lru.end(), cache.lru, cached->second.lru_it);
-      }
+    cache.Sync(catalog_, owner_id, epoch, catalog_commit_ts, snapshot,
+               tracks_commit_ts);
+    if (const auto* cached = cache.lru.Get(thread_cache_key)) {
       std::scoped_lock lock(cache_mutex_);
-      auto result = stats_.emplace(cache_key, cached->second.stats);
-      return result.first->second;
+      return stats_.emplace(cache_key, *cached).first->second;
     }
   }
   ASSIGN_OR_RETURN(TableStatistics, tbl,
@@ -645,11 +587,9 @@ StatusOr<std::shared_ptr<TableStatistics>> TransactionContext::GetStats(
   auto shared = std::make_shared<TableStatistics>(std::move(tbl));
   if (cache_eligible && catalog_->CatalogEpoch() == epoch &&
       catalog_->LastCatalogCommitTimestamp() == catalog_commit_ts) {
-    if (!cache_matches()) {
-      cache.Reset(catalog_, owner_id, epoch, catalog_commit_ts, snapshot,
-                  tracks_commit_ts);
-    }
-    cache.Put(thread_cache_key, shared);
+    cache.Sync(catalog_, owner_id, epoch, catalog_commit_ts, snapshot,
+               tracks_commit_ts);
+    cache.lru.Put(thread_cache_key, shared);
   }
   std::scoped_lock lock(cache_mutex_);
   auto result = stats_.emplace(cache_key, std::move(shared));

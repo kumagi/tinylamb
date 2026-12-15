@@ -155,13 +155,10 @@ struct LSTableColumnDictionary {
   }
 
   [[nodiscard]] size_t DictionaryCodeCount() const noexcept {
-    if (active) {
-      return NarrowCodes().size();
-    }
-    const auto wc = WideCodes();
-    return packed_code_bits != 0  ? packed_code_count
-           : wide_code_bytes != 0 ? wc.size() / wide_code_bytes
-                                  : 0;
+    return active                  ? NarrowCodes().size()
+           : packed_code_bits != 0 ? packed_code_count
+           : wide_code_bytes != 0  ? WideCodes().size() / wide_code_bytes
+                                   : 0;
   }
 
   [[nodiscard]] uint32_t DictionaryCodeAt(size_t row) const noexcept {
@@ -277,25 +274,16 @@ struct LSTableColumnBlock {
     if (!int_cells.empty()) {
       return int_cells[row];
     }
-    switch (for_width) {
-      case 0:
-        return for_base;
-      case 1:
-        return static_cast<int64_t>(static_cast<uint64_t>(for_base) +
-                                    for_bytes[row]);
-      case 2: {
-        uint16_t v = 0;
-        std::memcpy(&v, for_bytes.data() + (row * 2), sizeof(v));
-        return static_cast<int64_t>(static_cast<uint64_t>(for_base) + v);
-      }
-      case 4: {
-        uint32_t v = 0;
-        std::memcpy(&v, for_bytes.data() + (row * 4), sizeof(v));
-        return static_cast<int64_t>(static_cast<uint64_t>(for_base) + v);
-      }
-      default:
-        return 0;
-    }
+    const auto load = [&]<typename T>() noexcept {
+      T v = 0;
+      std::memcpy(&v, for_bytes.data() + (row * sizeof(T)), sizeof(T));
+      return static_cast<int64_t>(static_cast<uint64_t>(for_base) + v);
+    };
+    return for_width == 0   ? for_base
+           : for_width == 1 ? load.template operator()<uint8_t>()
+           : for_width == 2 ? load.template operator()<uint16_t>()
+           : for_width == 4 ? load.template operator()<uint32_t>()
+                            : 0;
   }
 
   void MaterializeIntSlice(size_t r0, size_t count,
@@ -305,64 +293,40 @@ struct LSTableColumnBlock {
       return;
     }
     const auto base_u = static_cast<uint64_t>(for_base);
-    switch (for_width) {
-      case 0:
-        for (size_t i = 0; i < count; ++i) {
-          dst[i] = for_base;
-        }
-        return;
-      case 1: {
-        const uint8_t* __restrict src = for_bytes.data() + r0;
-        for (size_t i = 0; i < count; ++i) {
-          dst[i] = static_cast<int64_t>(base_u + src[i]);
-        }
-        return;
+    const auto unpack = [&]<typename T>() noexcept {
+      const auto* __restrict src = for_bytes.data() + (r0 * sizeof(T));
+      for (size_t i = 0; i < count; ++i) {
+        T offset = 0;
+        std::memcpy(&offset, src + (i * sizeof(T)), sizeof(T));
+        dst[i] = static_cast<int64_t>(base_u + offset);
       }
-      case 2: {
-        const auto* __restrict src = for_bytes.data() + (r0 * sizeof(uint16_t));
-        for (size_t i = 0; i < count; ++i) {
-          uint16_t offset = 0;
-          std::memcpy(&offset, src + (i * sizeof(offset)), sizeof(offset));
-          dst[i] = static_cast<int64_t>(base_u + offset);
-        }
-        return;
+    };
+    if (for_width == 0) {
+      for (size_t i = 0; i < count; ++i) {
+        dst[i] = for_base;
       }
-      case 4: {
-        const auto* __restrict src = for_bytes.data() + (r0 * sizeof(uint32_t));
-        for (size_t i = 0; i < count; ++i) {
-          uint32_t offset = 0;
-          std::memcpy(&offset, src + (i * sizeof(offset)), sizeof(offset));
-          dst[i] = static_cast<int64_t>(base_u + offset);
-        }
-        return;
-      }
-      default:
-        std::memset(dst, 0, count * sizeof(int64_t));
-        return;
+    } else if (for_width == 1) {
+      unpack.template operator()<uint8_t>();
+    } else if (for_width == 2) {
+      unpack.template operator()<uint16_t>();
+    } else if (for_width == 4) {
+      unpack.template operator()<uint32_t>();
+    } else {
+      std::memset(dst, 0, count * sizeof(int64_t));
     }
   }
 
   [[nodiscard]] std::string_view VarcharAt(size_t row) const noexcept {
     if (dict != nullptr && dict->active) {
-      if (is_const_code) {
-        return const_code < dict->StringEntryCount()
-                   ? dict->StringEntryAt(const_code)
-                   : std::string_view{};
-      }
-      if (row >= dict_codes.size()) {
+      if (!is_const_code && row >= dict_codes.size()) {
         return {};
       }
-      const uint8_t code = dict_codes[row];
-      if (code < dict->StringEntryCount()) {
-        return dict->StringEntryAt(code);
-      }
-      return {};
+      return dict->StringEntryAt(is_const_code ? const_code : dict_codes[row]);
     }
     if (dict != nullptr &&
         (dict->packed_code_bits != 0 || dict->wide_code_bytes != 0)) {
-      const uint32_t code = is_const_code ? const_code : DictionaryCodeAt(row);
-      return code < dict->StringEntryCount() ? dict->StringEntryAt(code)
-                                             : std::string_view{};
+      return dict->StringEntryAt(is_const_code ? const_code
+                                               : DictionaryCodeAt(row));
     }
     const std::span<const uint32_t> ends = VarcharEnds();
     const std::span<const uint8_t> bytes = VarcharBytes();
@@ -371,10 +335,11 @@ struct LSTableColumnBlock {
     }
     const uint32_t begin = row == 0 ? 0U : ends[row - 1];
     const uint32_t end = ends[row];
-    if (end < begin || end > bytes.size()) {
-      return {};
-    }
-    return {reinterpret_cast<const char*>(bytes.data()) + begin, end - begin};
+    return (end < begin || end > bytes.size())
+               ? std::string_view{}
+               : std::string_view(
+                     reinterpret_cast<const char*>(bytes.data()) + begin,
+                     end - begin);
   }
 
   [[nodiscard]] uint32_t DictionaryCodeAt(size_t row) const noexcept {
@@ -655,20 +620,16 @@ struct LSTableStore {
       return idx < blocks.size() ? &blocks[idx] : nullptr;
     }
     const auto it = page_to_block.find(pid);
-    if (it == page_to_block.end() || it->second >= blocks.size()) {
-      return nullptr;
-    }
-    return &blocks[it->second];
+    return (it != page_to_block.end() && it->second < blocks.size())
+               ? &blocks[it->second]
+               : nullptr;
   }
 
   [[nodiscard]] static bool SupportsSchema(const Schema& schema) noexcept;
 
   [[nodiscard]] bool MayContainInteger(slot_t column, int64_t value) const {
-    if (column >= integer_membership.size()) {
-      return true;
-    }
-    const auto& membership = integer_membership[column];
-    return !membership || !membership->Reject(value);
+    return column >= integer_membership.size() || !integer_membership[column] ||
+           !integer_membership[column]->Reject(value);
   }
 
   // Returns counts of LSTable-native PaxChunk::Scheme sub-regions across all

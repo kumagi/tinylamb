@@ -34,12 +34,7 @@
 
 namespace tinylamb {
 
-// A serialized buffer of row payloads plus a sorted array of
-// (key_offset, row_offset) pointer-entries. Sorting moves only pointers, not
-// row data, so write amplification stays at O(N log 16) pointer moves (the
-// fixed 16-way merge) plus one
-// final sequential write of the row buffer. The final merge step reads this
-// pointer array in order to emit a PAX chunk.
+// Serialized row-payload blob plus sorted (key_offset, row_offset) index.
 class SortedRun final {
  public:
   struct Entry {
@@ -55,10 +50,7 @@ class SortedRun final {
     [[nodiscard]] std::string BuildKey(const std::vector<char>& blob) const;
     [[nodiscard]] Row BuildRow(const std::vector<char>& blob,
                                const Schema& sc) const;
-    // Deserialize the payload into *out, reusing its cell buffer (no
-    // per-row allocation once *out holds a row of the same shape). Returns
-    // false -- leaving *out untouched -- for tombstones and offsets past
-    // the blob, mirroring BuildRow's guards.
+    // Deserializes into *out (reusing capacity); false on tombstone/OOB/error.
     bool BuildRowInto(const std::vector<char>& blob, const Schema& sc,
                       Row* out) const;
     [[nodiscard]] bool IsDeleted() const { return is_deleted_; }
@@ -75,16 +67,10 @@ class SortedRun final {
     Iterator(const Iterator&) = default;
     Iterator& operator=(Iterator&&) = default;
     Iterator& operator=(const Iterator&) = default;
-    // Key()/Value() require IsValid(): reading an exhausted/default iterator
-    // is a caller error and CHECK-fails. They never return an "end" sentinel;
-    // an empty key or row is data at a valid position, so callers must use
-    // IsValid() (not the returned value) as the loop/termination condition.
+    // Key()/Value()/GetEntry() require IsValid() (CHECK-fail otherwise).
     [[nodiscard]] std::string Key() const;
     [[nodiscard]] Row Value() const;
     [[nodiscard]] Entry GetEntry() const {
-      // Same precondition as Key()/Value(): an exhausted or parentless
-      // iterator is a caller error; fail loudly instead of dereferencing
-      // parent_ or letting SortedRun::GetEntry's out_of_range escape.
       CHECK_MSG(IsValid(), "SortedRun::Iterator::GetEntry on invalid iterator");
       return parent_->GetEntry(offset_);
     }
@@ -95,24 +81,12 @@ class SortedRun final {
       ++offset_;
       return *this;
     }
-    bool operator==(const Iterator& rhs) const {
-      return offset_ == rhs.offset_ && parent_ == rhs.parent_ &&
-             schema_ == rhs.schema_;
-    }
-    bool operator!=(const Iterator& rhs) const { return !operator==(rhs); }
+    bool operator==(const Iterator&) const = default;
     [[nodiscard]] size_t Generation() const {
-      // An invalid iterator (no parent, or past the end) has no run to
-      // report a generation for; use the same sentinel as the other
-      // guarded accessors instead of dereferencing parent_.
       return IsValid() ? parent_->generation_ : 0;
     }
     [[nodiscard]] bool IsDeleted() const {
-      // An exhausted iterator has no entry; treat it as a non-deleted
-      // sentinel instead of throwing from GetEntry's bounds check.
-      if (!IsValid()) {
-        return false;
-      }
-      return parent_->GetEntry(offset_).IsDeleted();
+      return IsValid() && parent_->GetEntry(offset_).IsDeleted();
     }
 
    private:
@@ -125,9 +99,6 @@ class SortedRun final {
   SortedRun(std::vector<char> blob, std::vector<Entry> index, size_t gen)
       : blob_(std::move(blob)), index_(std::move(index)), generation_(gen) {
 #ifndef NDEBUG
-    // LowerBound/Find binary-search index_, so an out-of-order entry would
-    // silently return wrong rows. Catch malformed runs in debug builds;
-    // production readers stay O(log n) and rely on the writer contract.
     for (size_t i = 1; i < index_.size(); ++i) {
       CHECK_MSG(index_[i - 1].BuildKey(blob_) <= index_[i].BuildKey(blob_),
                 "SortedRun index is not sorted");
@@ -142,13 +113,9 @@ class SortedRun final {
 
   [[nodiscard]] StatusOr<Row> Find(std::string_view key,
                                    const Schema& sc) const;
-  // Three-state point lookup for LSM traversal: kSuccess (row_out filled),
-  // kDeleted (tombstone present here; stop searching older layers),
-  // kNotExists (absent from this run; keep searching).
+  // Three-state lookup: kSuccess, kDeleted (tombstone), or kNotExists.
   [[nodiscard]] Status Lookup(std::string_view key, const Schema& sc,
                               Row* row_out) const;
-  // Index of the first entry whose key is >= probe (Size() if none).
-  // Binary search over the pointer array comparing memcomparable bytes.
   [[nodiscard]] size_t LowerBound(std::string_view key) const;
   [[nodiscard]] size_t Size() const { return index_.size(); }
   [[nodiscard]] size_t Generation() const { return generation_; }

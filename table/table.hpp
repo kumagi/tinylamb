@@ -433,6 +433,7 @@ class Table {
   friend class Database;
   friend class FullScanIterator;
   friend class IndexScanIterator;
+  friend struct TableInternal;
   friend struct TableTestPeer;
 
   void SetIncarnationState(std::shared_ptr<TableIncarnation> state) {

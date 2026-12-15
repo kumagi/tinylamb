@@ -7,13 +7,16 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "common/crc32c.hpp"
@@ -24,74 +27,61 @@
 #endif
 
 namespace tinylamb::tlcs_compression {
-
 namespace {
 
-inline void AppendU32Le(std::vector<uint8_t>* out, uint32_t v) {
-  out->push_back(static_cast<uint8_t>(v & 0xFFU));
-  out->push_back(static_cast<uint8_t>((v >> 8U) & 0xFFU));
-  out->push_back(static_cast<uint8_t>((v >> 16U) & 0xFFU));
-  out->push_back(static_cast<uint8_t>((v >> 24U) & 0xFFU));
+using U8Span = std::span<const uint8_t>;
+using U32Span = std::span<const uint32_t>;
+constexpr size_t kTlsTrimBytes = size_t{256} << 10U;
+constexpr size_t kMaxFrontDictBytes = 64ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kMaxTemporalVal = 99999999999999ULL;
+
+void Unused(const auto& /*unused*/...) noexcept {}
+
+template <typename T>
+T LoadLe(const uint8_t* p) noexcept {
+  T v = 0;
+  if constexpr (std::endian::native == std::endian::little) {
+    std::memcpy(&v, p, sizeof(T));
+  } else {
+    for (unsigned i = 0; i < sizeof(T); ++i) {
+      v |= static_cast<T>(p[i]) << (i * 8U);
+    }
+  }
+  return v;
 }
 
-inline void AppendU64Le(std::vector<uint8_t>* out, uint64_t v) {
-  for (unsigned shift = 0; shift < 64U; shift += 8U) {
-    out->push_back(static_cast<uint8_t>((v >> shift) & 0xFFULL));
+template <typename T>
+void AppendLe(std::vector<uint8_t>* out, T v) {
+  for (unsigned i = 0; i < sizeof(T); ++i) {
+    out->push_back(static_cast<uint8_t>(v >> (i * 8U)));
   }
 }
 
-inline bool ReadU32Le(std::span<const uint8_t> in, size_t* pos, uint32_t* out) {
-  if (*pos + 4 > in.size()) {
-    return false;
-  }
-  uint32_t v = static_cast<uint32_t>(in[*pos]) |
-               (static_cast<uint32_t>(in[*pos + 1]) << 8U) |
-               (static_cast<uint32_t>(in[*pos + 2]) << 16U) |
-               (static_cast<uint32_t>(in[*pos + 3]) << 24U);
-  *pos += 4;
-  *out = v;
-  return true;
+template <typename T>
+bool ReadLe(U8Span in, size_t* pos, T* out) noexcept {
+  return *pos + sizeof(T) <= in.size() &&
+         (*out = LoadLe<T>(in.data() + *pos), *pos += sizeof(T), true);
 }
 
-inline bool ReadU64Le(std::span<const uint8_t> in, size_t* pos, uint64_t* out) {
-  if (*pos + 8 > in.size()) {
-    return false;
-  }
-  uint64_t v = 0;
-  for (unsigned i = 0; i < 8U; ++i) {
-    v |= static_cast<uint64_t>(in[*pos + i]) << (i * 8U);
-  }
-  *pos += 8;
-  *out = v;
-  return true;
-}
-
-inline void AppendVarU32(std::vector<uint8_t>* out, uint32_t v) {
-  while (v >= 0x80U) {
+void AppendVarU32(std::vector<uint8_t>* out, uint32_t v) {
+  for (; v >= 0x80U; v >>= 7U) {
     out->push_back(static_cast<uint8_t>((v & 0x7FU) | 0x80U));
-    v >>= 7U;
   }
   out->push_back(static_cast<uint8_t>(v));
 }
 
-inline bool ReadVarU32(std::span<const uint8_t> in, size_t* pos,
-                       uint32_t* out) {
-  uint32_t result = 0;
-  unsigned shift = 0;
-  for (int i = 0; i < 5; ++i) {
-    if (*pos >= in.size()) {
-      return false;
-    }
+bool ReadVarU32(U8Span in, size_t* pos, uint32_t* out) noexcept {
+  uint32_t r = 0;
+  for (unsigned s = 0; s < 35U && *pos < in.size(); s += 7U) {
     const uint8_t b = in[(*pos)++];
-    if (i == 4 && (b & 0xF0U) != 0) {
+    if (s == 28U && (b & 0xF0U) != 0) {
       return false;
     }
-    result |= static_cast<uint32_t>(b & 0x7FU) << shift;
+    r |= static_cast<uint32_t>(b & 0x7FU) << s;
     if ((b & 0x80U) == 0) {
-      *out = result;
+      *out = r;
       return true;
     }
-    shift += 7U;
   }
   return false;
 }
@@ -99,321 +89,525 @@ inline bool ReadVarU32(std::span<const uint8_t> in, size_t* pos,
 class BitWriter {
  public:
   explicit BitWriter(std::vector<uint8_t>* out) : out_(out) {}
-
-  void WriteBits(uint64_t value, unsigned bit_count) {
-    if (bit_count == 0) {
+  void WriteBits(uint64_t val, unsigned nb) {
+    if (nb == 0) {
       return;
     }
-    if (bit_count < 64U) {
-      value &= (uint64_t{1} << bit_count) - 1ULL;
-    }
-    if (bits_in_buf_ >= 64U) {
-      FlushBytes(8U);
-      buf_ = 0ULL;
-      bits_in_buf_ = 0;
-    }
-    // Emit in up to two chunks if accumulator would overflow 64 bits.
-    if (bits_in_buf_ + bit_count > 64U) {
-      const unsigned lo = 64U - bits_in_buf_;
-      buf_ |= (value << bits_in_buf_);
-      FlushBytes(8U);
-      buf_ = (lo < 64U) ? (value >> lo) : 0ULL;
-      bits_in_buf_ = bit_count - lo;
-    } else {
-      buf_ |= (value << bits_in_buf_);
-      bits_in_buf_ += bit_count;
-      if (bits_in_buf_ == 64U) {
-        FlushBytes(8U);
-        buf_ = 0ULL;
-        bits_in_buf_ = 0;
-      }
+    const uint64_t m = (nb >= 64U) ? val : (val & ((uint64_t{1} << nb) - 1ULL));
+    buf_ |= (m << n_);
+    n_ += nb;
+    if (n_ >= 64U) {
+      AppendLe(out_, buf_);
+      const unsigned spill = n_ - 64U;
+      n_ = spill;
+      buf_ = (spill > 0) ? (m >> (nb - spill)) : 0ULL;
     }
   }
-
   void Finish() {
-    while (bits_in_buf_ > 0) {
-      out_->push_back(static_cast<uint8_t>(buf_ & 0xFFULL));
-      buf_ >>= 8U;
-      bits_in_buf_ = bits_in_buf_ >= 8U ? bits_in_buf_ - 8U : 0U;
+    for (unsigned i = 0; i < ((n_ + 7U) >> 3U); ++i) {
+      out_->push_back(static_cast<uint8_t>(buf_ >> (i * 8U)));
     }
+    buf_ = n_ = 0;
   }
 
  private:
-  void FlushBytes(unsigned count) {
-    for (unsigned i = 0; i < count; ++i) {
-      out_->push_back(static_cast<uint8_t>((buf_ >> (i * 8U)) & 0xFFULL));
-    }
-  }
-
   std::vector<uint8_t>* out_;
   uint64_t buf_{0};
-  unsigned bits_in_buf_{0};
-};
-
-struct RawByteScratch {
-  // NOLINTNEXTLINE(modernize-avoid-c-arrays): runtime-sized uninitialized buf.
-  std::unique_ptr<uint8_t[]> data;
-  size_t capacity{0};
-  ProcessMemoryCharge memory_charge{MemoryPoolKind::kColumnar};
-
-  void Ensure(size_t need, size_t max_growth_cap = 0) {
-    if (need > capacity) {
-      size_t new_cap = std::max(need, capacity * 2U);
-      if (max_growth_cap > 0 && need <= max_growth_cap) {
-        new_cap = std::min(new_cap, max_growth_cap);
-      }
-      // NOLINTNEXTLINE(modernize-avoid-c-arrays): runtime-sized uninit buf.
-      data = std::make_unique_for_overwrite<uint8_t[]>(new_cap);
-      capacity = new_cap;
-    }
-  }
-
-  [[nodiscard]] bool EnsureBudgeted(size_t need,
-                                    size_t charge_threshold) noexcept {
-    if (need > capacity) {
-      size_t new_cap = std::max(need, capacity * 2U);
-      if (need <= charge_threshold) {
-        new_cap = std::min(new_cap, charge_threshold);
-      }
-      const size_t target_charge = new_cap > charge_threshold ? new_cap : 0;
-      const size_t prev_charge = memory_charge.Bytes();
-      if (target_charge > prev_charge &&
-          !memory_charge.TryAddWithReclaim(target_charge - prev_charge)) {
-        return false;
-      }
-      try {
-        // NOLINTNEXTLINE(modernize-avoid-c-arrays): runtime-sized uninit buf.
-        data = std::make_unique_for_overwrite<uint8_t[]>(new_cap);
-        capacity = new_cap;
-      } catch (...) {
-        if (target_charge > prev_charge) {
-          memory_charge.Release(target_charge - prev_charge);
-        }
-        return false;
-      }
-      if (target_charge < prev_charge) {
-        memory_charge.Release(prev_charge - target_charge);
-      }
-    }
-    return true;
-  }
-
-  void TrimIfLarge(size_t max_cap = size_t{256} << 10U) {
-    if (capacity > max_cap) {
-      data.reset();
-      capacity = 0;
-      memory_charge.ReleaseAll();
-    }
-  }
-};
-
-constexpr size_t kTlsVectorMaxRetainedBytes = size_t{256} << 10U;
-
-template <typename Vec>
-struct ScopedTlsVectorTrim {
-  Vec& vec;
-  size_t max_bytes{kTlsVectorMaxRetainedBytes};
-  ~ScopedTlsVectorTrim() noexcept {
-    if (vec.capacity() * sizeof(typename Vec::value_type) > max_bytes) {
-      Vec().swap(vec);
-    }
-  }
+  unsigned n_{0};
 };
 
 class BitReader {
  public:
-  BitReader(std::span<const uint8_t> in, size_t byte_pos)
-      : data_(in.data()), size_(in.size()), byte_pos_(byte_pos) {}
-
-  void Refill() noexcept {
-    if constexpr (std::endian::native == std::endian::little) {
-      if (byte_pos_ + 8U <= size_) {
-        uint64_t word = 0;
-        std::memcpy(&word, data_ + byte_pos_, sizeof(word));
-        const unsigned empty_bytes = (64U - bits_in_buf_) >> 3U;
-        buf_ |= (word << bits_in_buf_);
-        byte_pos_ += empty_bytes;
-        bits_in_buf_ += empty_bytes << 3U;
-        return;
-      }
+  BitReader(U8Span in, size_t pos)
+      : data_(in.data()), size_(in.size()), pos_(pos) {}
+  void Ensure(unsigned n) noexcept {
+    if (nb_ < n && std::endian::native == std::endian::little &&
+        pos_ + 8U <= size_) {
+      const unsigned k = (64U - nb_) >> 3U;
+      buf_ |= (LoadLe<uint64_t>(data_ + pos_) << nb_);
+      pos_ += k;
+      nb_ += k << 3U;
+      return;
     }
-    while (bits_in_buf_ <= 56U && byte_pos_ < size_) {
-      buf_ |= static_cast<uint64_t>(data_[byte_pos_++]) << bits_in_buf_;
-      bits_in_buf_ += 8U;
+    for (; nb_ < n && nb_ <= 56U && pos_ < size_; nb_ += 8U) {
+      buf_ |= static_cast<uint64_t>(data_[pos_++]) << nb_;
     }
   }
-
-  // Fast path for `0 < bit_count <= 32` when caller already verified total
-  // payload length is sufficient for all reads.
-  uint32_t ReadBits32Unchecked(unsigned bit_count, uint64_t mask) noexcept {
-    if (bits_in_buf_ < bit_count) {
-      Refill();
-    }
-    const auto v = static_cast<uint32_t>(buf_ & mask);
-    buf_ >>= bit_count;
-    bits_in_buf_ -= bit_count;
+  uint64_t ReadFast56(unsigned n, uint64_t mask) noexcept {
+    Ensure(n);
+    const uint64_t v = buf_ & mask;
+    buf_ >>= n;
+    nb_ -= n;
     return v;
   }
-
-  bool ReadBits(unsigned bit_count, uint64_t* out) {
-    if (bit_count == 0) {
-      *out = 0;
-      return true;
-    }
-    if (bit_count > 64U) {
-      return false;
-    }
-    if (bit_count <= 56U) {
-      if (bits_in_buf_ < bit_count) {
-        Refill();
-        if (bits_in_buf_ < bit_count) {
-          return false;
-        }
+  bool ReadBits(unsigned n, uint64_t* out) noexcept {
+    uint64_t v = 0;
+    for (unsigned s = 0, k = 0; n > 0 && n <= 64U; s += k, n -= k) {
+      k = std::min(n, 56U);
+      Ensure(k);
+      if (nb_ < k) {
+        return false;
       }
-      const uint64_t mask = (uint64_t{1} << bit_count) - 1ULL;
-      *out = buf_ & mask;
-      buf_ >>= bit_count;
-      bits_in_buf_ -= bit_count;
-      return true;
+      v |= ReadFast56(k, (uint64_t{1} << k) - 1ULL) << s;
     }
-    uint64_t lo = 0;
-    uint64_t hi = 0;
-    if (!ReadBits(32U, &lo) || !ReadBits(bit_count - 32U, &hi)) {
-      return false;
-    }
-    *out = lo | (hi << 32U);
-    return true;
+    *out = v;
+    return n == 0;
   }
 
  private:
-  const uint8_t* data_{nullptr};
-  size_t size_{0};
-  size_t byte_pos_{0};
+  const uint8_t* data_;
+  size_t size_, pos_;
   uint64_t buf_{0};
-  unsigned bits_in_buf_{0};
+  unsigned nb_{0};
 };
 
-// Parse exact 22-byte ASCII `YYYY-MM-DD HH:MM:SS+00` into 14-digit decimal
-// integer `YYYYMMDDHHMMSS` (< 2^47).
-inline bool ParseTemporalAscii22(std::string_view sv, uint64_t* packed_out) {
-  if (sv.size() != kTemporalTextAsciiBytes) {
-    return false;
+struct TlsTrim {
+  template <typename T>
+  void operator()(T* v) const noexcept {
+    if (v->capacity() * sizeof(typename T::value_type) > kTlsTrimBytes) {
+      T().swap(*v);
+    }
   }
-  if (sv[4] != '-' || sv[7] != '-' || sv[10] != ' ' || sv[13] != ':' ||
-      sv[16] != ':' || sv[19] != '+' || sv[20] != '0' || sv[21] != '0') {
-    return false;
-  }
-  static constexpr std::array<size_t, 14> kDigitIdx = {
-      0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18};
-  uint64_t acc = 0;
-  for (size_t idx : kDigitIdx) {
-    const auto ch = static_cast<unsigned char>(sv[idx]);
-    if (ch < '0' || ch > '9') {
+};
+
+bool ValidSelected(U32Span sel, uint32_t n) noexcept {
+  return std::ranges::adjacent_find(sel, std::greater_equal<>{}) == sel.end() &&
+         (sel.empty() || sel.back() < n);
+}
+
+bool ValidEnds(size_t bsz, U32Span ends, uint32_t n) noexcept {
+  uint32_t prev = 0;
+  for (uint32_t e : ends) {
+    if (e < prev || e > bsz) {
       return false;
     }
-    acc = (acc * 10ULL) + static_cast<uint64_t>(ch - '0');
+    prev = e;
   }
-  *packed_out = acc;
+  return ends.size() == n;
+}
+
+bool TooBig(std::vector<uint8_t>* out, size_t limit) noexcept {
+  if (out->size() >= limit) {
+    out->clear();
+    return true;
+  }
+  return false;
+}
+
+bool ReadCompactNullsImpl(U8Span enc, uint32_t n, U32Span rows, bool gather,
+                          std::vector<uint8_t>* out_v, uint8_t* out_p) {
+  if (gather && std::ranges::any_of(rows, [n](uint32_t r) { return r >= n; })) {
+    return false;
+  }
+  const size_t cnt_out = gather ? rows.size() : n;
+  uint8_t* const dst = gather ? out_p : (out_v->resize(n), out_v->data());
+  if (enc.size() == n) {
+    for (size_t j = 0; j < cnt_out; ++j) {
+      dst[j] = enc[gather ? rows[j] : j];
+    }
+    return true;
+  }
+  if (enc.empty() || enc.size() > n) {
+    return false;
+  }
+  size_t pos = 1;
+  uint32_t cnt = 0;
+  if (enc[0] == 0x01U) {
+    if (enc.size() != 1U + ((static_cast<size_t>(n) + 7U) / 8U)) {
+      return false;
+    }
+    for (size_t j = 0; j < cnt_out; ++j) {
+      const uint32_t r = gather ? rows[j] : static_cast<uint32_t>(j);
+      dst[j] = (enc[1U + (r >> 3U)] >> (r & 7U)) & 1U;
+    }
+    return true;
+  }
+  if ((enc[0] != 0x02U && enc[0] != 0x03U) || !ReadLe(enc, &pos, &cnt) ||
+      enc.size() != 5U + (static_cast<size_t>(cnt) * 4U)) {
+    return false;
+  }
+  const uint8_t dv = (enc[0] == 0x02U) ? 0U : 1U, mv = 1U - dv;
+  const uint8_t* const base = enc.data() + pos;
+  auto u32 = [base](uint32_t i) {
+    return LoadLe<uint32_t>(base + (size_t{i} * 4U));
+  };
+  std::fill_n(dst, cnt_out, dv);
+  for (uint32_t i = 0, prev = 0; i < cnt; ++i) {
+    const uint32_t v = u32(i);
+    if (v >= n || (gather && i > 0 && v <= prev)) {
+      return false;
+    }
+    prev = v;
+    if (!gather) {
+      dst[v] = mv;
+    }
+  }
+  for (size_t j = 0; gather && j < cnt_out; ++j) {
+    if (std::ranges::binary_search(std::views::iota(0U, cnt), rows[j], {},
+                                   u32)) {
+      dst[j] = mv;
+    }
+  }
   return true;
 }
 
-inline void FormatTemporalAscii22(uint64_t packed, char* dst) noexcept {
-  // Format 14-digit `YYYYMMDDHHMMSS` into `YYYY-MM-DD HH:MM:SS+00` using a
-  // 2-digit lookup table (replaces 14 64-bit divisions with fast 32-bit ops).
-  static constexpr std::array<char, 201> kDigits200 = {
-      "0001020304050607080910111213141516171819"
-      "2021222324252627282930313233343536373839"
-      "4041424344454647484950515253545556575859"
-      "6061626364656667686970717273747576777879"
-      "8081828384858687888990919293949596979899"};
-  const auto date = static_cast<uint32_t>(packed / 1000000ULL);
-  const auto hms = static_cast<uint32_t>(
-      packed - (static_cast<uint64_t>(date) * 1000000ULL));
-  const uint32_t yyyy = date / 10000U;
-  const uint32_t mmdd = date - (yyyy * 10000U);
-  const uint32_t yy_hi = yyyy / 100U;
-  const uint32_t yy_lo = yyyy - (yy_hi * 100U);
-  const uint32_t mo = mmdd / 100U;
-  const uint32_t dd = mmdd - (mo * 100U);
-  const uint32_t hh = hms / 10000U;
-  const uint32_t mmss = hms - (hh * 10000U);
-  const uint32_t mi = mmss / 100U;
-  const uint32_t ss = mmss - (mi * 100U);
-  const auto copy2 = [&](size_t dst_off, uint32_t v) noexcept {
-    std::memcpy(dst + dst_off,
-                kDigits200.data() + (static_cast<size_t>(v) * 2U), 2U);
-  };
-  copy2(0U, yy_hi);
-  copy2(2U, yy_lo);
-  dst[4] = '-';
-  copy2(5U, mo);
-  dst[7] = '-';
-  copy2(8U, dd);
-  dst[10] = ' ';
-  copy2(11U, hh);
-  dst[13] = ':';
-  copy2(14U, mi);
-  dst[16] = ':';
-  copy2(17U, ss);
-  dst[19] = '+';
-  dst[20] = '0';
-  dst[21] = '0';
+bool ParseTemporalAscii22(std::string_view sv, uint64_t* out) noexcept {
+  if (sv.size() != 22U || sv[4] != '-' || sv[7] != '-' || sv[10] != ' ' ||
+      sv[13] != ':' || sv[16] != ':' || sv.substr(19) != "+00") {
+    return false;
+  }
+  uint64_t acc = 0;
+  for (uint8_t i : {0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18}) {
+    const auto c = static_cast<unsigned char>(sv[i]);
+    if (c < '0' || c > '9') {
+      return false;
+    }
+    acc = (acc * 10ULL) + (c - '0');
+  }
+  *out = acc;
+  return true;
+}
+
+void FormatTemporalAscii22(uint64_t packed, char* d) noexcept {
+  static constexpr std::string_view kD =
+      "0001020304050607080910111213141516171819202122232425262728293031323334"
+      "3536373839404142434445464748495051525354555657585960616263646566676869"
+      "707172737475767778798081828384858687888990919293949596979899";
+  static constexpr std::string_view kT = "0000-00-00 00:00:00+00";
+  static constexpr std::array<uint8_t, 7> kO{0, 2, 5, 8, 11, 14, 17};
+  const auto dt = static_cast<uint32_t>(packed / 1000000ULL),
+             hm = static_cast<uint32_t>(packed % 1000000ULL);
+  const std::array<uint32_t, 7> p{
+      dt / 1000000U, (dt / 10000U) % 100U, (dt / 100U) % 100U, dt % 100U,
+      hm / 10000U,   (hm / 100U) % 100U,   hm % 100U};
+  std::memcpy(d, kT.data(), kT.size());
+  for (int i = 0; i < 7; ++i) {
+    std::memcpy(d + kO[i], kD.data() + (static_cast<size_t>(p[i]) * 2U), 2U);
+  }
+}
+
+bool ReadTemporal48(const uint8_t* s, uint64_t* v) noexcept {
+  *v = LoadLe<uint32_t>(s) |
+       (static_cast<uint64_t>(LoadLe<uint16_t>(s + 4U)) << 32U);
+  return *v <= kMaxTemporalVal;
+}
+
+template <typename ByteT>
+bool DecodeTemporalTextImpl(U8Span enc, const uint8_t* nulls, uint32_t n,
+                            std::vector<ByteT>* bytes_out,
+                            std::vector<uint32_t>* ends_out, bool len_only) {
+  if (enc.size() != static_cast<size_t>(n) * 6U) {
+    return false;
+  }
+  ends_out->resize(n);
+  bytes_out->resize(len_only ? 0U : static_cast<size_t>(n) * 22U);
+  char* const dst =
+      len_only ? nullptr : reinterpret_cast<char*>(bytes_out->data());
+  uint32_t w = 0;
+  uint64_t prev = UINT64_MAX;
+  for (uint32_t r = 0; r < n; (*ends_out)[r++] = w) {
+    if (nulls != nullptr && nulls[r] != 0) {
+      continue;
+    }
+    uint64_t v = 0;
+    if (!ReadTemporal48(enc.data() + (static_cast<size_t>(r) * 6U), &v)) {
+      bytes_out->clear();
+      return false;
+    }
+    if (!len_only) {
+      if (v == prev && w >= 22U) {
+        std::memcpy(dst + w, dst + w - 22U, 22U);
+      } else {
+        FormatTemporalAscii22(v, dst + w);
+        prev = v;
+      }
+    }
+    w += 22U;
+  }
+  if (!len_only) {
+    bytes_out->resize(w);
+  }
+  return true;
+}
+
+template <typename ByteT>
+bool DecodeVarCharFrontDictImpl(U8Span enc, const uint8_t* nulls, uint32_t n,
+                                std::vector<ByteT>* bytes_out,
+                                std::vector<uint32_t>* ends_out, bool len_only,
+                                U32Span sel) {
+  thread_local std::vector<uint32_t> dends;
+  thread_local std::vector<uint8_t> dbytes;
+  const std::unique_ptr<std::vector<uint32_t>, TlsTrim> g1(&dends);
+  const std::unique_ptr<std::vector<uint8_t>, TlsTrim> g2(&dbytes);
+  const bool has_sel = !len_only && !sel.empty();
+  size_t pos = 0;
+  uint32_t ds = 0;
+  if ((has_sel && !ValidSelected(sel, n)) || !ReadLe(enc, &pos, &ds) ||
+      pos >= enc.size() || ds == 0 || ds > n) {
+    return false;
+  }
+  const unsigned bw = enc[pos++];
+  if (bw != (ds <= 1 ? 0U : static_cast<unsigned>(std::bit_width(ds - 1))) ||
+      bw > 32U) {
+    return false;
+  }
+  dends.assign(static_cast<size_t>(ds) + 1U, 0U);
+  dbytes.clear();
+  size_t dtot = 0;
+  for (uint32_t i = 0, plen = 0, lcp = 0, sfx = 0; i < ds; ++i) {
+    if (!ReadVarU32(enc, &pos, &lcp) || !ReadVarU32(enc, &pos, &sfx) ||
+        (i == 0 && lcp != 0) || (i > 0 && (lcp > plen || sfx == 0)) ||
+        sfx > enc.size() - pos ||
+        static_cast<size_t>(lcp) + sfx > kMaxFrontDictBytes - dtot) {
+      return false;
+    }
+    plen = lcp + sfx;
+    if (!len_only && plen > 0) {
+      dbytes.resize(dtot + plen);
+      std::copy_n(dbytes.data() + (lcp ? dends[i - 1] : 0U), lcp,
+                  dbytes.data() + dtot);
+      std::copy_n(enc.data() + pos, sfx, dbytes.data() + dtot + lcp);
+    }
+    pos += sfx;
+    dends[i + 1U] = static_cast<uint32_t>(dtot += plen);
+  }
+  if (enc.size() - pos != (static_cast<size_t>(n) * bw + 7ULL) / 8ULL) {
+    return false;
+  }
+  ends_out->resize(n);
+  bytes_out->clear();
+  if (!len_only) {
+    bytes_out->reserve(dtot);
+  }
+  BitReader reader(enc, pos);
+  const uint64_t mask = bw > 0 ? ((uint64_t{1} << bw) - 1ULL) : 0ULL;
+  uint64_t tot = 0;
+  for (uint32_t r = 0, si = 0; r < n;
+       (*ends_out)[r++] = static_cast<uint32_t>(tot)) {
+    const uint32_t id =
+        bw > 0 ? static_cast<uint32_t>(reader.ReadFast56(bw, mask)) : 0U;
+    const bool non_null = (nulls == nullptr || nulls[r] == 0);
+    const bool hit = has_sel && si < sel.size() && sel[si] == r;
+    if (hit) {
+      ++si;
+    }
+    const bool take = non_null && (!has_sel || hit);
+    const uint32_t l = take ? dends[id + 1U] - dends[id] : 0U;
+    tot += l;
+    if ((non_null && id >= ds) || tot > kMaxFrontDictBytes) {
+      bytes_out->clear();
+      return false;
+    }
+    if (!len_only && l > 0) {
+      bytes_out->insert(bytes_out->end(), dbytes.data() + dends[id],
+                        dbytes.data() + dends[id + 1U]);
+    }
+  }
+  return true;
+}
+
+struct BitPackedHeader {
+  unsigned bw{0};
+  uint64_t stride{0};
+  size_t pos{1}, tb{0}, tiles_b{0}, rem_b{0};
+  uint32_t ft{0}, tr{0}, rem_r{0};
+};
+
+bool ParseBitPackedHeader(U8Span enc, uint32_t n, BitPackedHeader* h) noexcept {
+  if (enc.size() < 9U) {
+    return false;
+  }
+  h->bw = enc[0] & 0x7FU;
+  if (h->bw == 0 || h->bw >= 64U || !ReadLe(enc, &h->pos, &h->stride) ||
+      h->stride == 0) {
+    return false;
+  }
+  h->ft = ((enc[0] & fastlanes::kHeaderFastLanesFlag) != 0U)
+              ? (n / fastlanes::kTileSize)
+              : 0U;
+  h->tr = h->ft * fastlanes::kTileSize;
+  h->rem_r = n - h->tr;
+  h->tb = fastlanes::TileByteSize(h->bw);
+  h->tiles_b = static_cast<size_t>(h->ft) * h->tb;
+  h->rem_b = (static_cast<size_t>(h->rem_r) * h->bw + 7ULL) / 8ULL;
+  return enc.size() - h->pos == h->tiles_b + h->rem_b;
+}
+
+template <typename ByteT>
+bool DecodeVarCharPhraseTableImpl(U8Span enc, const uint8_t* nulls, uint32_t n,
+                                  std::vector<ByteT>* bytes_out,
+                                  std::vector<uint32_t>* ends_out,
+                                  bool len_only) {
+  if (enc.empty()) {
+    return false;
+  }
+  size_t pos = 0;
+  const uint8_t np = enc[pos++];
+  std::array<std::string_view, 256> phrases{};
+  for (uint8_t i = 0; i < np; ++i) {
+    if (pos >= enc.size() || enc[pos] == 0 ||
+        enc[pos] > enc.size() - pos - 1U) {
+      return false;
+    }
+    const uint8_t pl = enc[pos++];
+    phrases[i] = {reinterpret_cast<const char*>(enc.data() + pos), pl};
+    pos += pl;
+  }
+  bytes_out->clear();
+  if (!len_only) {
+    bytes_out->reserve(enc.size() * 2U);
+  }
+  ends_out->resize(n);
+  uint64_t tot = 0;
+  for (uint32_t r = 0; r < n; (*ends_out)[r++] = static_cast<uint32_t>(tot)) {
+    uint32_t el = 0;
+    if (!ReadVarU32(enc, &pos, &el) || el > enc.size() - pos) {
+      return false;
+    }
+    const size_t rend = pos + el;
+    if (nulls != nullptr && nulls[r] != 0) {
+      pos = rend;
+      continue;
+    }
+    while (pos < rend) {
+      const uint8_t tok = enc[pos++];
+      std::string_view sv;
+      if (tok == 0xFFU && pos < rend) {
+        sv = {reinterpret_cast<const char*>(&enc[pos++]), 1U};
+      } else if (tok != 0xFFU && tok < np) {
+        sv = phrases[tok];
+      }
+      if (sv.empty() || tot + sv.size() > UINT32_MAX) {
+        return false;
+      }
+      if (!len_only) {
+        bytes_out->insert(bytes_out->end(), sv.begin(), sv.end());
+      }
+      tot += sv.size();
+    }
+  }
+  return pos == enc.size();
+}
+
+#ifdef TINYLAMB_HAS_ZSTD
+template <typename Ctx, size_t (*Free)(Ctx*)>
+struct ZDel {
+  void operator()(Ctx* p) const noexcept { Free(p); }
+};
+template <typename Ctx, Ctx* (*Create)(), size_t (*Free)(Ctx*)>
+Ctx* GetTlZCtx() noexcept {
+  static thread_local std::unique_ptr<Ctx, ZDel<Ctx, Free>> tl(Create());
+  return tl.get();
+}
+constexpr size_t kZstdHdr = 10U;
+#endif
+
+template <typename AllocFn>
+bool DecompressZstdFrameImpl(U8Span enc, uint8_t* tag_out, uint8_t* subtag_out,
+                             AllocFn alloc_dst) {
+#ifdef TINYLAMB_HAS_ZSTD
+  if (enc.size() <= kZstdHdr) {
+    return false;
+  }
+  const auto olen = LoadLe<uint32_t>(enc.data() + 2U);
+  const auto crc = LoadLe<uint32_t>(enc.data() + 6U);
+  const U8Span z = enc.subspan(kZstdHdr);
+  if (olen == 0 || olen > (256U << 20U) ||
+      ZSTD_getFrameContentSize(z.data(), z.size()) != olen) {
+    return false;
+  }
+  uint8_t* dst = alloc_dst(olen);
+  if (dst == nullptr) {
+    return false;
+  }
+  auto* d = GetTlZCtx<ZSTD_DCtx, ZSTD_createDCtx, ZSTD_freeDCtx>();
+  const size_t ds = d != nullptr
+                        ? ZSTD_decompressDCtx(d, dst, olen, z.data(), z.size())
+                        : ZSTD_decompress(dst, olen, z.data(), z.size());
+  if (ZSTD_isError(ds) != 0 || ds != olen || Crc32C(dst, olen) != crc) {
+    return false;
+  }
+  if (tag_out != nullptr) {
+    *tag_out = enc[0];
+  }
+  if (subtag_out != nullptr) {
+    *subtag_out = enc[1];
+  }
+  return true;
+#else
+  Unused(enc, tag_out, subtag_out, alloc_dst);
+  return false;
+#endif
+}
+
+template <typename ByteT>
+bool DecodeZstdVarCharUnpackedImpl(U8Span packed, const uint8_t* nulls,
+                                   uint32_t n, std::vector<ByteT>* bytes_out,
+                                   std::vector<uint32_t>* ends_out,
+                                   bool len_only, U32Span sel) {
+  const bool has_sel = !len_only && !sel.empty();
+  if (has_sel && !ValidSelected(sel, n)) {
+    bytes_out->clear();
+    return false;
+  }
+  ends_out->resize(n);
+  bytes_out->resize((!len_only && !has_sel) ? packed.size() : 0U);
+  size_t pos = 0, si = 0;
+  uint32_t w = 0;
+  for (uint32_t r = 0; r < n; (*ends_out)[r++] = w) {
+    uint32_t len = 0;
+    if (!ReadVarU32(packed, &pos, &len) || len > packed.size() - pos) {
+      bytes_out->clear();
+      return false;
+    }
+    const bool hit = has_sel && si < sel.size() && sel[si] == r;
+    if (hit) {
+      ++si;
+    }
+    if ((nulls == nullptr || nulls[r] == 0) && (!has_sel || hit) && len > 0) {
+      if (!len_only) {
+        if (has_sel) {
+          bytes_out->resize(w + len);
+        }
+        std::memcpy(bytes_out->data() + w, packed.data() + pos, len);
+      }
+      w += len;
+    }
+    pos += len;
+  }
+  if (!len_only && !has_sel) {
+    bytes_out->resize(w);
+  }
+  return pos == packed.size();
 }
 
 }  // namespace
 
-// ============================================================================
-// 1. Compact Nullmap
-// ============================================================================
-
 bool TryEncodeCompactNulls(std::span<const uint8_t> nulls,
                            std::vector<uint8_t>* out) {
   out->clear();
-  const size_t n = nulls.size();
-  if (n <= 2) {
+  const size_t n = nulls.size(),
+               ncnt = static_cast<size_t>(std::ranges::count_if(
+                   nulls, [](uint8_t v) { return v != 0; })),
+               bb = 1U + ((n + 7U) / 8U), sn = 5U + (ncnt * 4U),
+               sv = 5U + ((n - ncnt) * 4U), best = std::min({bb, sn, sv});
+  if (n <= 2 || best >= n) {
     return false;
   }
-  size_t null_cnt = 0;
-  for (uint8_t v : nulls) {
-    null_cnt += (v != 0 ? 1U : 0U);
+  const bool bm = (best == bb), sn_mode = (best == sn);
+  out->reserve(best);
+  out->assign(bm ? bb : 0U, 0U);
+  if (bm) {
+    (*out)[0] = 0x01U;
+  } else {
+    out->push_back(sn_mode ? 0x02U : 0x03U);
+    AppendLe(out, static_cast<uint32_t>(sn_mode ? ncnt : n - ncnt));
   }
-  const size_t non_null_cnt = n - null_cnt;
-  const size_t bitmap_bytes = 1U + ((n + 7U) / 8U);
-  const size_t sparse_null_bytes = 5U + (null_cnt * sizeof(uint32_t));
-  const size_t sparse_nonnull_bytes = 5U + (non_null_cnt * sizeof(uint32_t));
-
-  const size_t best =
-      std::min({bitmap_bytes, sparse_null_bytes, sparse_nonnull_bytes});
-  if (best >= n) {
-    return false;
-  }
-  if (best == sparse_null_bytes) {
-    out->reserve(sparse_null_bytes);
-    out->push_back(0x02U);
-    AppendU32Le(out, static_cast<uint32_t>(null_cnt));
-    for (uint32_t i = 0; i < static_cast<uint32_t>(n); ++i) {
-      if (nulls[i] != 0) {
-        AppendU32Le(out, i);
-      }
-    }
-    return true;
-  }
-  if (best == sparse_nonnull_bytes) {
-    out->reserve(sparse_nonnull_bytes);
-    out->push_back(0x03U);
-    AppendU32Le(out, static_cast<uint32_t>(non_null_cnt));
-    for (uint32_t i = 0; i < static_cast<uint32_t>(n); ++i) {
-      if (nulls[i] == 0) {
-        AppendU32Le(out, i);
-      }
-    }
-    return true;
-  }
-  out->assign(bitmap_bytes, 0U);
-  (*out)[0] = 0x01U;
-  for (size_t i = 0; i < n; ++i) {
-    if (nulls[i] != 0) {
+  for (uint32_t i = 0; i < static_cast<uint32_t>(n); ++i) {
+    if (bm && nulls[i] != 0) {
       (*out)[1U + (i >> 3U)] |= static_cast<uint8_t>(1U << (i & 7U));
+    } else if (!bm && (nulls[i] != 0) == sn_mode) {
+      AppendLe(out, i);
     }
   }
   return true;
@@ -421,261 +615,43 @@ bool TryEncodeCompactNulls(std::span<const uint8_t> nulls,
 
 bool DecodeCompactNulls(std::span<const uint8_t> encoded, uint32_t n,
                         std::vector<uint8_t>* out) {
-  if (encoded.size() == n) {
-    out->assign(encoded.begin(), encoded.end());
-    return true;
-  }
-  if (encoded.empty() || encoded.size() > n) {
-    return false;
-  }
-  const uint8_t tag = encoded[0];
-  if (tag == 0x01U) {
-    const size_t expected = 1U + ((static_cast<size_t>(n) + 7U) / 8U);
-    if (encoded.size() != expected) {
-      return false;
-    }
-    out->assign(n, 0U);
-    for (uint32_t i = 0; i < n; ++i) {
-      (*out)[i] = ((encoded[1U + (i >> 3U)] >> (i & 7U)) & 1U) != 0 ? 1U : 0U;
-    }
-    return true;
-  }
-  if (tag == 0x02U || tag == 0x03U) {
-    size_t pos = 1;
-    uint32_t cnt = 0;
-    if (!ReadU32Le(encoded, &pos, &cnt)) {
-      return false;
-    }
-    if (encoded.size() != 5U + (static_cast<size_t>(cnt) * sizeof(uint32_t))) {
-      return false;
-    }
-    const uint8_t default_val = (tag == 0x02U) ? 0U : 1U;
-    const uint8_t mark_val = (tag == 0x02U) ? 1U : 0U;
-    out->assign(n, default_val);
-    for (uint32_t k = 0; k < cnt; ++k) {
-      uint32_t idx = 0;
-      if (!ReadU32Le(encoded, &pos, &idx) || idx >= n) {
-        return false;
-      }
-      (*out)[idx] = mark_val;
-    }
-    return true;
-  }
-  return false;
+  return ReadCompactNullsImpl(encoded, n, {}, false, out, nullptr);
 }
 
 bool GatherCompactNulls(std::span<const uint8_t> encoded, uint32_t n,
                         std::span<const uint32_t> rows, uint8_t* out) {
-  if (encoded.size() == n) {
-    for (size_t j = 0; j < rows.size(); ++j) {
-      if (rows[j] >= n) {
-        return false;
-      }
-      out[j] = encoded[rows[j]];
-    }
-    return true;
-  }
-  if (encoded.empty() || encoded.size() > n) {
-    return false;
-  }
-  const uint8_t tag = encoded[0];
-  if (tag == 0x01U) {
-    const size_t expected = 1U + ((static_cast<size_t>(n) + 7U) / 8U);
-    if (encoded.size() != expected) {
-      return false;
-    }
-    for (size_t j = 0; j < rows.size(); ++j) {
-      const uint32_t r = rows[j];
-      if (r >= n) {
-        return false;
-      }
-      out[j] = ((encoded[1U + (r >> 3U)] >> (r & 7U)) & 1U) != 0 ? 1U : 0U;
-    }
-    return true;
-  }
-  if (tag == 0x02U || tag == 0x03U) {
-    size_t pos = 1;
-    uint32_t cnt = 0;
-    if (!ReadU32Le(encoded, &pos, &cnt)) {
-      return false;
-    }
-    if (encoded.size() != 5U + (static_cast<size_t>(cnt) * sizeof(uint32_t))) {
-      return false;
-    }
-    const uint8_t default_val = (tag == 0x02U) ? 0U : 1U;
-    const uint8_t mark_val = (tag == 0x02U) ? 1U : 0U;
-    const uint8_t* const base = encoded.data() + pos;
-    auto read_at = [base](uint32_t idx) noexcept -> uint32_t {
-      const uint8_t* p = base + (static_cast<size_t>(idx) * sizeof(uint32_t));
-      return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8U) |
-             (static_cast<uint32_t>(p[2]) << 16U) |
-             (static_cast<uint32_t>(p[3]) << 24U);
-    };
-    for (uint32_t i = 0; i < cnt; ++i) {
-      const uint32_t v = read_at(i);
-      if (v >= n || (i > 0 && v <= read_at(i - 1))) {
-        return false;
-      }
-    }
-    for (size_t j = 0; j < rows.size(); ++j) {
-      const uint32_t r = rows[j];
-      if (r >= n) {
-        return false;
-      }
-      // TryEncodeCompactNulls writes marked positions in strictly ascending
-      // order; binary search locates `r` in O(log cnt) without allocation.
-      uint32_t lo = 0;
-      uint32_t hi = cnt;
-      bool found = false;
-      while (lo < hi) {
-        const uint32_t mid = lo + ((hi - lo) >> 1U);
-        const uint32_t mv = read_at(mid);
-        if (mv < r) {
-          lo = mid + 1U;
-        } else if (mv > r) {
-          hi = mid;
-        } else {
-          found = true;
-          break;
-        }
-      }
-      out[j] = found ? mark_val : default_val;
-    }
-    return true;
-  }
-  return false;
+  return ReadCompactNullsImpl(encoded, n, rows, true, nullptr, out);
 }
-
-// ============================================================================
-// 2. TemporalText 47-bit Timestamp Packing
-// ============================================================================
 
 bool TryEncodeTemporalText(std::span<const char> bytes,
                            std::span<const uint32_t> ends, const uint8_t* nulls,
                            uint32_t n, std::vector<uint8_t>* out) {
   out->clear();
-  if (n == 0 || ends.size() != n) {
+  const size_t psz = static_cast<size_t>(n) * 6U;
+  if (n == 0 || psz >= bytes.size() + (static_cast<size_t>(n) * 4ULL) ||
+      !ValidEnds(bytes.size(), ends, n)) {
     return false;
   }
-  // Must strictly save bytes compared to raw kVarChar (bytes + 4*n ends).
-  const size_t packed_size = static_cast<size_t>(n) * kTemporalTextPackedBytes;
-  const size_t raw_size = bytes.size() + (static_cast<size_t>(n) * 4ULL);
-  if (packed_size >= raw_size) {
-    return false;
-  }
-  out->resize(packed_size);
-  uint32_t prev_end = 0;
-  for (uint32_t r = 0; r < n; ++r) {
-    const uint32_t cur_end = ends[r];
-    if (cur_end < prev_end || cur_end > bytes.size()) {
+  out->resize(psz);
+  for (uint32_t r = 0, pe = 0; r < n; pe = ends[r++]) {
+    uint64_t v = 0;
+    if ((nulls == nullptr || nulls[r] == 0) &&
+        !ParseTemporalAscii22({bytes.data() + pe, ends[r] - pe}, &v)) {
       out->clear();
       return false;
     }
-    uint64_t val = 0;
-    if (nulls == nullptr || nulls[r] == 0) {
-      const std::string_view sv(bytes.data() + prev_end, cur_end - prev_end);
-      if (!ParseTemporalAscii22(sv, &val)) {
-        out->clear();
-        return false;
-      }
+    uint8_t* d = out->data() + (static_cast<size_t>(r) * 6U);
+    for (size_t b = 0; b < 6U; ++b) {
+      d[b] = static_cast<uint8_t>(v >> (b * 8U));
     }
-    uint8_t* dst =
-        out->data() + (static_cast<size_t>(r) * kTemporalTextPackedBytes);
-    for (size_t b = 0; b < kTemporalTextPackedBytes; ++b) {
-      dst[b] = static_cast<uint8_t>((val >> (b * 8U)) & 0xFFULL);
-    }
-    prev_end = cur_end;
   }
   return true;
 }
-
-namespace {
-
-inline uint64_t ReadTemporalPackedAt(const uint8_t* src,
-                                     bool allow_wide_le) noexcept {
-  uint64_t val = 0;
-  if constexpr (std::endian::native == std::endian::little) {
-    if (allow_wide_le) {
-      std::memcpy(&val, src, sizeof(val));
-      return val & 0x0000FFFFFFFFFFFFULL;
-    }
-    std::memcpy(&val, src, kTemporalTextPackedBytes);
-    return val;
-  }
-  for (size_t b = 0; b < kTemporalTextPackedBytes; ++b) {
-    val |= static_cast<uint64_t>(src[b]) << (b * 8U);
-  }
-  return val;
-}
-
-template <typename ByteT>
-bool DecodeTemporalTextImpl(std::span<const uint8_t> encoded,
-                            const uint8_t* nulls, uint32_t n,
-                            std::vector<ByteT>* bytes_out,
-                            std::vector<uint32_t>* ends_out,
-                            bool lengths_only) {
-  if (encoded.size() != static_cast<size_t>(n) * kTemporalTextPackedBytes) {
-    return false;
-  }
-  ends_out->resize(n);
-  if (lengths_only) {
-    bytes_out->clear();
-    uint32_t total = 0;
-    for (uint32_t r = 0; r < n; ++r) {
-      if (nulls != nullptr && nulls[r] != 0) {
-        (*ends_out)[r] = total;
-        continue;
-      }
-      const uint64_t val = ReadTemporalPackedAt(
-          encoded.data() + (static_cast<size_t>(r) * kTemporalTextPackedBytes),
-          r + 1U < n);
-      if (val > 99999999999999ULL) {
-        return false;
-      }
-      total += static_cast<uint32_t>(kTemporalTextAsciiBytes);
-      (*ends_out)[r] = total;
-    }
-    return true;
-  }
-  bytes_out->resize(static_cast<size_t>(n) * kTemporalTextAsciiBytes);
-  char* dst = reinterpret_cast<char*>(bytes_out->data());
-  uint32_t* const ends_dst = ends_out->data();
-  const uint8_t* const enc_ptr = encoded.data();
-  uint32_t written = 0;
-  uint64_t prev_val = UINT64_MAX;
-  for (uint32_t r = 0; r < n; ++r) {
-    if (nulls != nullptr && nulls[r] != 0) {
-      ends_dst[r] = written;
-      continue;
-    }
-    const uint64_t val = ReadTemporalPackedAt(
-        enc_ptr + (static_cast<size_t>(r) * kTemporalTextPackedBytes),
-        r + 1U < n);
-    if (val > 99999999999999ULL) {
-      bytes_out->clear();
-      return false;
-    }
-    if (val == prev_val && written >= kTemporalTextAsciiBytes) {
-      std::memcpy(dst + written, dst + written - kTemporalTextAsciiBytes,
-                  kTemporalTextAsciiBytes);
-    } else {
-      FormatTemporalAscii22(val, dst + written);
-      prev_val = val;
-    }
-    written += static_cast<uint32_t>(kTemporalTextAsciiBytes);
-    ends_dst[r] = written;
-  }
-  bytes_out->resize(written);
-  return true;
-}
-
-}  // namespace
 
 bool DecodeTemporalText(std::span<const uint8_t> encoded, const uint8_t* nulls,
                         uint32_t n, std::vector<char>* bytes_out,
                         std::vector<uint32_t>* ends_out) {
-  return DecodeTemporalTextImpl(encoded, nulls, n, bytes_out, ends_out,
-                                /*lengths_only=*/false);
+  return DecodeTemporalTextImpl(encoded, nulls, n, bytes_out, ends_out, false);
 }
 
 bool DecodeTemporalTextBytes(std::span<const uint8_t> encoded,
@@ -689,12 +665,10 @@ bool DecodeTemporalTextBytes(std::span<const uint8_t> encoded,
 
 bool DecodeTemporalTextRow(std::span<const uint8_t> encoded, uint32_t row,
                            std::string* out) {
-  const size_t off = static_cast<size_t>(row) * kTemporalTextPackedBytes;
-  if (off + kTemporalTextPackedBytes > encoded.size()) {
-    return false;
-  }
-  const uint64_t val = ReadTemporalPackedAt(encoded.data() + off, false);
-  if (val > 99999999999999ULL) {
+  const size_t off = static_cast<size_t>(row) * 6U;
+  uint64_t val = 0;
+  if (off + 6U > encoded.size() ||
+      !ReadTemporal48(encoded.data() + off, &val)) {
     return false;
   }
   out->resize(kTemporalTextAsciiBytes);
@@ -702,407 +676,75 @@ bool DecodeTemporalTextRow(std::span<const uint8_t> encoded, uint32_t row,
   return true;
 }
 
-// ============================================================================
-// 3. Sorted Front-Coded Block Dictionary + Bit-Packed IDs
-// ============================================================================
-
-constexpr size_t kMaxFrontDictDecodedBytes = 64ULL * 1024ULL * 1024ULL;
-
 bool TryEncodeVarCharFrontDict(std::span<const char> bytes,
                                std::span<const uint32_t> ends,
                                const uint8_t* nulls, uint32_t n,
                                std::vector<uint8_t>* out) {
   out->clear();
-  if (n < 16 || ends.size() != n || bytes.size() > kMaxFrontDictDecodedBytes) {
+  if (n < 16 || bytes.size() > kMaxFrontDictBytes ||
+      !ValidEnds(bytes.size(), ends, n)) {
     return false;
   }
-  const size_t raw_total = bytes.size() + (static_cast<size_t>(n) * 4ULL);
-  std::unordered_map<std::string_view, uint32_t> unique_map;
-  unique_map.reserve(std::min<size_t>(n, 4096));
+  const size_t raw_tot = bytes.size() + (static_cast<size_t>(n) * 4ULL);
+  std::unordered_map<std::string_view, uint32_t> umap;
   std::vector<std::string_view> dict;
-  dict.reserve(std::min<size_t>(n, 4096));
-
-  uint32_t prev_end = 0;
-  for (uint32_t r = 0; r < n; ++r) {
-    const uint32_t cur_end = ends[r];
-    if (cur_end < prev_end || cur_end > bytes.size()) {
-      return false;
-    }
+  const size_t cap = std::min<size_t>(n, 4096);
+  umap.reserve(cap);
+  dict.reserve(cap);
+  for (uint32_t r = 0, pe = 0; r < n; pe = ends[r++]) {
     if (nulls == nullptr || nulls[r] == 0) {
-      const std::string_view sv(bytes.data() + prev_end, cur_end - prev_end);
-      if (unique_map.emplace(sv, 0U).second) {
+      if (const std::string_view sv(bytes.data() + pe, ends[r] - pe);
+          umap.emplace(sv, 0U).second) {
         dict.push_back(sv);
       }
     }
-    prev_end = cur_end;
   }
   if (dict.empty()) {
     return false;
   }
   std::ranges::sort(dict);
   for (uint32_t i = 0; i < static_cast<uint32_t>(dict.size()); ++i) {
-    unique_map[dict[i]] = i;
+    umap[dict[i]] = i;
   }
-
   const unsigned bw =
       dict.size() <= 1 ? 0U
                        : static_cast<unsigned>(std::bit_width(dict.size() - 1));
-  const size_t packed_id_bytes = (static_cast<size_t>(n) * bw + 7ULL) / 8ULL;
-
-  // Header: [u32 dict_size][u8 bit_width][front-coded dict...][packed IDs...]
-  out->reserve(5U + packed_id_bytes + (bytes.size() / 2));
-  AppendU32Le(out, static_cast<uint32_t>(dict.size()));
+  const size_t id_bytes = (static_cast<size_t>(n) * bw + 7ULL) / 8ULL;
+  out->reserve(5U + id_bytes + (bytes.size() / 2));
+  AppendLe(out, static_cast<uint32_t>(dict.size()));
   out->push_back(static_cast<uint8_t>(bw));
-
-  std::string_view prev_str;
+  std::string_view prev;
   for (const std::string_view cur : dict) {
-    size_t lcp = 0;
-    const size_t max_lcp = std::min(prev_str.size(), cur.size());
-    while (lcp < max_lcp && prev_str[lcp] == cur[lcp]) {
-      ++lcp;
-    }
-    const size_t suffix_len = cur.size() - lcp;
+    const auto lcp = static_cast<size_t>(std::ranges::mismatch(prev, cur).in1 -
+                                         prev.begin());
     AppendVarU32(out, static_cast<uint32_t>(lcp));
-    AppendVarU32(out, static_cast<uint32_t>(suffix_len));
-    if (suffix_len > 0) {
-      const auto* p = reinterpret_cast<const uint8_t*>(cur.data() + lcp);
-      out->insert(out->end(), p, p + suffix_len);
-    }
-    if (out->size() + packed_id_bytes >= raw_total) {
+    AppendVarU32(out, static_cast<uint32_t>(cur.size() - lcp));
+    out->insert(out->end(), cur.data() + lcp, cur.data() + cur.size());
+    if (out->size() + id_bytes >= raw_tot) {
       out->clear();
       return false;
     }
-    prev_str = cur;
+    prev = cur;
   }
-
   if (bw > 0) {
     BitWriter writer(out);
-    prev_end = 0;
-    for (uint32_t r = 0; r < n; ++r) {
-      const uint32_t cur_end = ends[r];
-      uint32_t id = 0;
-      if (nulls == nullptr || nulls[r] == 0) {
-        const std::string_view sv(bytes.data() + prev_end, cur_end - prev_end);
-        id = unique_map[sv];
-      }
-      writer.WriteBits(id, bw);
-      prev_end = cur_end;
+    for (uint32_t r = 0, pe = 0; r < n; pe = ends[r++]) {
+      writer.WriteBits((nulls == nullptr || nulls[r] == 0)
+                           ? umap[{bytes.data() + pe, ends[r] - pe}]
+                           : 0U,
+                       bw);
     }
     writer.Finish();
   }
-
-  if (out->size() >= raw_total) {
-    out->clear();
-    return false;
-  }
-  return true;
+  return !TooBig(out, raw_tot);
 }
-
-namespace {
-
-inline bool ReadVarU32Fast(std::span<const uint8_t> in, size_t* pos,
-                           uint32_t* out) noexcept {
-  if (*pos < in.size() && in[*pos] < 0x80U) {
-    *out = in[(*pos)++];
-    return true;
-  }
-  return ReadVarU32(in, pos, out);
-}
-
-inline bool ValidateSortedSelectedRows(std::span<const uint32_t> selected_rows,
-                                       uint32_t n) noexcept {
-  for (size_t si = 0; si < selected_rows.size(); ++si) {
-    if (selected_rows[si] >= n ||
-        (si > 0 && selected_rows[si] <= selected_rows[si - 1])) {
-      return false;
-    }
-  }
-  return true;
-}
-
-bool ValidateFrontDictHeader(std::span<const uint8_t> encoded, uint32_t n,
-                             uint32_t* dict_size_out, unsigned* bw_out,
-                             size_t* entries_start_out, size_t* payload_pos_out,
-                             size_t* total_dict_bytes_out,
-                             std::vector<uint32_t>* dict_lens_out) {
-  size_t pos = 0;
-  uint32_t dict_size = 0;
-  if (!ReadU32Le(encoded, &pos, &dict_size) || pos >= encoded.size() ||
-      dict_size == 0 || dict_size > n) {
-    return false;
-  }
-  const unsigned bw = encoded[pos++];
-  const unsigned expected_bw =
-      dict_size <= 1 ? 0U
-                     : static_cast<unsigned>(std::bit_width(dict_size - 1));
-  if (bw != expected_bw || bw > 32U) {
-    return false;
-  }
-  const size_t entries_start = pos;
-  const size_t enc_size = encoded.size();
-  // Validate the front-coded dictionary and bound its expanded size BEFORE
-  // allocating scratch storage so a crafted LCP chain cannot force a multi-GiB
-  // allocation from a small payload.
-  if (dict_lens_out != nullptr) {
-    dict_lens_out->resize(dict_size);
-  }
-  size_t total_dict_bytes = 0;
-  uint32_t scan_prev_len = 0;
-  for (uint32_t i = 0; i < dict_size; ++i) {
-    uint32_t lcp = 0;
-    uint32_t suffix_len = 0;
-    if (!ReadVarU32Fast(encoded, &pos, &lcp) ||
-        !ReadVarU32Fast(encoded, &pos, &suffix_len)) {
-      return false;
-    }
-    if ((i == 0 && lcp != 0) ||
-        (i > 0 && (lcp > scan_prev_len || suffix_len == 0)) ||
-        suffix_len > enc_size - pos) {
-      return false;
-    }
-    const size_t cur_len = static_cast<size_t>(lcp) + suffix_len;
-    if (cur_len > kMaxFrontDictDecodedBytes - total_dict_bytes) {
-      return false;
-    }
-    pos += suffix_len;
-    scan_prev_len = static_cast<uint32_t>(cur_len);
-    total_dict_bytes += cur_len;
-    if (dict_lens_out != nullptr) {
-      (*dict_lens_out)[i] = static_cast<uint32_t>(cur_len);
-    }
-  }
-  const size_t expected_id_bytes = (static_cast<size_t>(n) * bw + 7ULL) / 8ULL;
-  if (enc_size - pos != expected_id_bytes) {
-    return false;
-  }
-  *dict_size_out = dict_size;
-  *bw_out = bw;
-  *entries_start_out = entries_start;
-  *payload_pos_out = pos;
-  *total_dict_bytes_out = total_dict_bytes;
-  return true;
-}
-
-bool DecodeFrontDictHeader(std::span<const uint8_t> encoded, uint32_t n,
-                           uint32_t* dict_size_out, unsigned* bw_out,
-                           size_t* pos_out, RawByteScratch* dict_bytes,
-                           size_t* dict_bytes_len_out,
-                           std::vector<uint32_t>* dict_ends) {
-  uint32_t dict_size = 0;
-  unsigned bw = 0;
-  size_t entries_start = 0;
-  size_t pos = 0;
-  size_t total_dict_bytes = 0;
-  if (!ValidateFrontDictHeader(encoded, n, &dict_size, &bw, &entries_start,
-                               &pos, &total_dict_bytes, nullptr)) {
-    return false;
-  }
-  const uint8_t* const enc_ptr = encoded.data();
-  dict_ends->resize(dict_size);
-  if (total_dict_bytes > 0) {
-    dict_bytes->Ensure(total_dict_bytes);
-  }
-  size_t copy_pos = entries_start;
-  size_t written = 0;
-  uint32_t prev_begin = 0;
-  for (uint32_t i = 0; i < dict_size; ++i) {
-    uint32_t lcp = 0;
-    uint32_t suffix_len = 0;
-    (void)ReadVarU32Fast(encoded, &copy_pos, &lcp);
-    (void)ReadVarU32Fast(encoded, &copy_pos, &suffix_len);
-    const size_t cur_len = static_cast<size_t>(lcp) + suffix_len;
-    uint8_t* const dst = dict_bytes->data.get() + written;
-    if (lcp > 0) {
-      std::memcpy(dst, dict_bytes->data.get() + prev_begin, lcp);
-    }
-    if (suffix_len > 0) {
-      std::memcpy(dst + lcp, enc_ptr + copy_pos, suffix_len);
-      copy_pos += suffix_len;
-    }
-    prev_begin = static_cast<uint32_t>(written);
-    written += cur_len;
-    (*dict_ends)[i] = static_cast<uint32_t>(written);
-  }
-  *dict_size_out = dict_size;
-  *bw_out = bw;
-  *pos_out = pos;
-  *dict_bytes_len_out = written;
-  return true;
-}
-
-template <typename ByteT>
-bool DecodeVarCharFrontDictImpl(std::span<const uint8_t> encoded,
-                                const uint8_t* nulls, uint32_t n,
-                                std::vector<ByteT>* bytes_out,
-                                std::vector<uint32_t>* ends_out,
-                                bool lengths_only,
-                                std::span<const uint32_t> selected_rows) {
-  if (lengths_only) {
-    thread_local std::vector<uint32_t> dict_lens;
-    const ScopedTlsVectorTrim trim_dict_lens{dict_lens};
-    uint32_t dict_size = 0;
-    unsigned bw = 0;
-    size_t entries_start = 0;
-    size_t pos = 0;
-    size_t total_dict_bytes = 0;
-    if (!ValidateFrontDictHeader(encoded, n, &dict_size, &bw, &entries_start,
-                                 &pos, &total_dict_bytes, &dict_lens)) {
-      return false;
-    }
-    bytes_out->clear();
-    ends_out->resize(n);
-    uint32_t* const ends_dst = ends_out->data();
-    const uint32_t* const dlens = dict_lens.data();
-    BitReader reader(encoded, pos);
-    const uint64_t mask = bw > 0 ? ((uint64_t{1} << bw) - 1ULL) : 0ULL;
-    uint64_t total = 0;
-    for (uint32_t r = 0; r < n; ++r) {
-      const uint32_t id = bw > 0 ? reader.ReadBits32Unchecked(bw, mask) : 0U;
-      if (nulls != nullptr && nulls[r] != 0) {
-        ends_dst[r] = static_cast<uint32_t>(total);
-        continue;
-      }
-      if (id >= dict_size) {
-        return false;
-      }
-      total += dlens[id];
-      if (total > kMaxFrontDictDecodedBytes) {
-        return false;
-      }
-      ends_dst[r] = static_cast<uint32_t>(total);
-    }
-    return true;
-  }
-
-  thread_local RawByteScratch dict_bytes;
-  thread_local std::vector<uint32_t> dict_ends;
-  thread_local std::vector<uint32_t> row_ids;
-  const ScopedTlsVectorTrim trim_dict_ends{dict_ends};
-  const ScopedTlsVectorTrim trim_row_ids{row_ids};
-  uint32_t dict_size = 0;
-  unsigned bw = 0;
-  size_t pos = 0;
-  size_t dict_bytes_len = 0;
-  if (!DecodeFrontDictHeader(encoded, n, &dict_size, &bw, &pos, &dict_bytes,
-                             &dict_bytes_len, &dict_ends)) {
-    dict_bytes.TrimIfLarge();
-    return false;
-  }
-
-  const uint32_t* const dends = dict_ends.data();
-  const uint8_t* const dict_data = dict_bytes.data.get();
-  const uint64_t mask = bw > 0 ? ((uint64_t{1} << bw) - 1ULL) : 0ULL;
-  BitReader reader(encoded, pos);
-
-  if (!selected_rows.empty()) {
-    if (!ValidateSortedSelectedRows(selected_rows, n)) {
-      dict_bytes.TrimIfLarge();
-      return false;
-    }
-    row_ids.resize(selected_rows.size());
-    size_t sel_idx = 0;
-    uint64_t total_bytes = 0;
-    for (uint32_t r = 0; r < n; ++r) {
-      const uint32_t id = bw > 0 ? reader.ReadBits32Unchecked(bw, mask) : 0U;
-      if (sel_idx < selected_rows.size() && selected_rows[sel_idx] == r) {
-        if (nulls != nullptr && nulls[r] != 0) {
-          row_ids[sel_idx] = UINT32_MAX;
-        } else {
-          if (id >= dict_size) {
-            dict_bytes.TrimIfLarge();
-            return false;
-          }
-          row_ids[sel_idx] = id;
-          const uint32_t d_begin = id == 0 ? 0U : dends[id - 1];
-          total_bytes += dends[id] - d_begin;
-        }
-        ++sel_idx;
-      } else if ((nulls == nullptr || nulls[r] == 0) && id >= dict_size) {
-        dict_bytes.TrimIfLarge();
-        return false;
-      }
-    }
-    if (total_bytes > kMaxFrontDictDecodedBytes) {
-      dict_bytes.TrimIfLarge();
-      return false;
-    }
-    bytes_out->resize(static_cast<size_t>(total_bytes));
-    ends_out->resize(n);
-    ByteT* dst = bytes_out->data();
-    uint32_t packed = 0;
-    uint32_t next_row = 0;
-    for (size_t si = 0; si < selected_rows.size(); ++si) {
-      const uint32_t row = selected_rows[si];
-      std::fill_n(ends_out->begin() + next_row, row - next_row, packed);
-      const uint32_t uid = row_ids[si];
-      if (uid != UINT32_MAX) {
-        const uint32_t d_begin = uid == 0 ? 0U : dends[uid - 1];
-        const uint32_t len = dends[uid] - d_begin;
-        if (len > 0) {
-          std::memcpy(dst + packed, dict_data + d_begin, len);
-          packed += len;
-        }
-      }
-      (*ends_out)[row] = packed;
-      next_row = row + 1;
-    }
-    std::fill(ends_out->begin() + next_row, ends_out->end(), packed);
-    dict_bytes.TrimIfLarge();
-    return true;
-  }
-
-  row_ids.resize(n);
-  ends_out->resize(n);
-  uint32_t* const ends_dst = ends_out->data();
-  uint32_t* const ids_dst = row_ids.data();
-  uint64_t total_bytes = 0;
-  for (uint32_t r = 0; r < n; ++r) {
-    const uint32_t id = bw > 0 ? reader.ReadBits32Unchecked(bw, mask) : 0U;
-    if (nulls != nullptr && nulls[r] != 0) {
-      ids_dst[r] = UINT32_MAX;
-      ends_dst[r] = static_cast<uint32_t>(total_bytes);
-      continue;
-    }
-    if (id >= dict_size) {
-      dict_bytes.TrimIfLarge();
-      return false;
-    }
-    ids_dst[r] = id;
-    const uint32_t d_begin = id == 0 ? 0U : dends[id - 1];
-    total_bytes += dends[id] - d_begin;
-    if (total_bytes > kMaxFrontDictDecodedBytes) {
-      dict_bytes.TrimIfLarge();
-      return false;
-    }
-    ends_dst[r] = static_cast<uint32_t>(total_bytes);
-  }
-
-  bytes_out->resize(static_cast<size_t>(total_bytes));
-  ByteT* dst = bytes_out->data();
-  for (uint32_t r = 0; r < n; ++r) {
-    const uint32_t uid = ids_dst[r];
-    if (uid == UINT32_MAX) {
-      continue;
-    }
-    const uint32_t d_begin = uid == 0 ? 0U : dends[uid - 1];
-    const uint32_t len = dends[uid] - d_begin;
-    if (len > 0) {
-      std::memcpy(dst, dict_data + d_begin, len);
-      dst += len;
-    }
-  }
-  dict_bytes.TrimIfLarge();
-  return true;
-}
-
-}  // namespace
 
 bool DecodeVarCharFrontDict(std::span<const uint8_t> encoded,
                             const uint8_t* nulls, uint32_t n,
                             std::vector<char>* bytes_out,
                             std::vector<uint32_t>* ends_out) {
   return DecodeVarCharFrontDictImpl(encoded, nulls, n, bytes_out, ends_out,
-                                    /*lengths_only=*/false, {});
+                                    false, {});
 }
 
 bool DecodeVarCharFrontDictBytes(std::span<const uint8_t> encoded,
@@ -1115,339 +757,120 @@ bool DecodeVarCharFrontDictBytes(std::span<const uint8_t> encoded,
                                     lengths_only, selected_rows);
 }
 
-// ============================================================================
-// 4. Bit-Packed Strided Frame-of-Reference
-// ============================================================================
-
 bool TryEncodeBitPackedFor(std::span<const int64_t> ints, const uint8_t* nulls,
                            uint32_t n, int64_t min_int, int64_t max_int,
                            uint64_t byte_aligned_size,
                            std::vector<uint8_t>* out) {
   out->clear();
-  if (n < 16 || ints.size() != n) {
-    return false;
-  }
   const auto base_u = static_cast<uint64_t>(min_int);
   const uint64_t span = static_cast<uint64_t>(max_int) - base_u;
-  if (span == 0) {
-    return false;  // Handled by zero-width kFor.
+  if (n < 16 || ints.size() != n || span == 0) {
+    return false;
   }
   uint64_t stride = 0;
-  for (uint32_t r = 0; r < n; ++r) {
-    if (nulls != nullptr && nulls[r] != 0) {
-      continue;
-    }
-    const uint64_t d = static_cast<uint64_t>(ints[r]) - base_u;
-    if (d != 0) {
-      stride = (stride == 0) ? d : std::gcd(stride, d);
-      if (stride == 1ULL) {
-        break;
-      }
+  for (uint32_t r = 0; r < n && stride != 1ULL; ++r) {
+    if (const uint64_t d = (nulls != nullptr && nulls[r] != 0)
+                               ? 0ULL
+                               : static_cast<uint64_t>(ints[r]) - base_u;
+        d != 0) {
+      stride = stride != 0ULL ? std::gcd(stride, d) : d;
     }
   }
-  if (stride == 0) {
-    stride = 1ULL;
-  }
-  const uint64_t scaled_max = span / stride;
-  const auto bw = static_cast<unsigned>(std::bit_width(scaled_max));
-  if (bw == 0 || bw >= 64U) {
+  stride = stride != 0ULL ? stride : 1ULL;
+  const auto bw = static_cast<unsigned>(std::bit_width(span / stride));
+  const bool fl = n >= fastlanes::kTileSize && fastlanes::IsFastLanesEnabled();
+  const uint32_t ft = fl ? (n / fastlanes::kTileSize) : 0U,
+                 tr = ft * fastlanes::kTileSize;
+  const size_t tb = fastlanes::TileByteSize(bw),
+               total = 9U + (static_cast<size_t>(ft) * tb) +
+                       ((static_cast<size_t>(n - tr) * bw + 7ULL) / 8ULL);
+  if (bw == 0 || bw >= 64U || total >= byte_aligned_size) {
     return false;
   }
-  // Header: [u8 flags|bw][u64 le stride] = 9 bytes + packed bits.
-  // When n >= 1024 and FastLanes is enabled, set bit 7 (0x80) and encode full
-  // 1024-value tiles in VLDB'25 FastLanes transposed SIMD layout (128 * bw
-  // bytes per tile) followed by any < 1024 remainder packed with BitWriter.
-  const bool use_fastlanes =
-      n >= fastlanes::kTileSize && fastlanes::IsFastLanesEnabled();
-  const uint32_t full_tiles = use_fastlanes ? (n / fastlanes::kTileSize) : 0U;
-  const uint32_t rem_rows = use_fastlanes ? (n % fastlanes::kTileSize) : n;
-  const size_t tile_bytes = fastlanes::TileByteSize(bw);
-  const size_t rem_bytes = (static_cast<size_t>(rem_rows) * bw + 7ULL) / 8ULL;
-  const size_t total_size =
-      9U + (static_cast<size_t>(full_tiles) * tile_bytes) + rem_bytes;
-  if (total_size >= byte_aligned_size) {
-    return false;
-  }
-  out->reserve(total_size);
-  out->push_back(static_cast<uint8_t>(
-      bw | (use_fastlanes ? fastlanes::kHeaderFastLanesFlag : 0U)));
-  AppendU64Le(out, stride);
-  if (use_fastlanes) {
+  out->reserve(total);
+  out->push_back(
+      static_cast<uint8_t>(bw | (fl ? fastlanes::kHeaderFastLanesFlag : 0U)));
+  AppendLe(out, stride);
+  auto q_at = [&](uint32_t r) noexcept {
+    return (nulls && nulls[r])
+               ? 0ULL
+               : ((static_cast<uint64_t>(ints[r]) - base_u) / stride);
+  };
+  for (uint32_t t = 0; t < ft; ++t) {
     std::array<uint64_t, fastlanes::kTileSize> qbuf{};
-    for (uint32_t t = 0; t < full_tiles; ++t) {
-      const uint32_t base_r = t * fastlanes::kTileSize;
-      for (uint32_t i = 0; i < fastlanes::kTileSize; ++i) {
-        const uint32_t r = base_r + i;
-        qbuf[i] = (nulls == nullptr || nulls[r] == 0)
-                      ? ((static_cast<uint64_t>(ints[r]) - base_u) / stride)
-                      : 0ULL;
-      }
-      const size_t dst_off = out->size();
-      out->resize(dst_off + tile_bytes);
-      fastlanes::PackTile1024U64(qbuf.data(), bw, out->data() + dst_off);
+    for (uint32_t i = 0; i < fastlanes::kTileSize; ++i) {
+      qbuf[i] = q_at((t * fastlanes::kTileSize) + i);
     }
-    if (rem_rows > 0) {
-      BitWriter writer(out);
-      const uint32_t tail_base = full_tiles * fastlanes::kTileSize;
-      for (uint32_t i = 0; i < rem_rows; ++i) {
-        const uint32_t r = tail_base + i;
-        const uint64_t q =
-            (nulls == nullptr || nulls[r] == 0)
-                ? ((static_cast<uint64_t>(ints[r]) - base_u) / stride)
-                : 0ULL;
-        writer.WriteBits(q, bw);
-      }
-      writer.Finish();
-    }
-    return out->size() == total_size;
+    out->resize(out->size() + tb);
+    fastlanes::PackTile1024U64(qbuf.data(), bw, out->data() + out->size() - tb);
   }
   BitWriter writer(out);
-  for (uint32_t r = 0; r < n; ++r) {
-    uint64_t q = 0;
-    if (nulls == nullptr || nulls[r] == 0) {
-      q = (static_cast<uint64_t>(ints[r]) - base_u) / stride;
-    }
-    writer.WriteBits(q, bw);
+  for (uint32_t r = tr; r < n; ++r) {
+    writer.WriteBits(q_at(r), bw);
   }
   writer.Finish();
-  return out->size() == total_size;
+  return out->size() == total;
 }
-
-namespace {
-
-template <bool kUnitStride>
-inline void UnpackBitPackedForFast56(const uint8_t* payload,
-                                     size_t payload_size, uint32_t n,
-                                     unsigned bw, uint64_t base_u,
-                                     uint64_t stride, int64_t* out) noexcept {
-  const uint64_t mask = (uint64_t{1} << bw) - 1ULL;
-  uint64_t buf = 0;
-  unsigned bits_in_buf = 0;
-  size_t bp = 0;
-  auto refill = [&]() noexcept {
-    if constexpr (std::endian::native == std::endian::little) {
-      if (bp + 8U <= payload_size) {
-        uint64_t word = 0;
-        std::memcpy(&word, payload + bp, sizeof(word));
-        const unsigned empty_bytes = (64U - bits_in_buf) >> 3U;
-        buf |= (word << bits_in_buf);
-        bp += empty_bytes;
-        bits_in_buf += empty_bytes << 3U;
-        return;
-      }
-    }
-    while (bits_in_buf <= 56U && bp < payload_size) {
-      buf |= static_cast<uint64_t>(payload[bp++]) << bits_in_buf;
-      bits_in_buf += 8U;
-    }
-  };
-  for (uint32_t r = 0; r < n; ++r) {
-    if (bits_in_buf < bw) {
-      refill();
-    }
-    const uint64_t q = buf & mask;
-    buf >>= bw;
-    bits_in_buf -= bw;
-    if constexpr (kUnitStride) {
-      out[r] = static_cast<int64_t>(base_u + q);
-    } else {
-      out[r] = static_cast<int64_t>(base_u + (q * stride));
-    }
-  }
-}
-
-}  // namespace
-
-namespace {
-
-bool DecodeUnpackedForRange(std::span<const uint8_t> encoded,
-                            size_t payload_pos, size_t payload_bytes,
-                            uint32_t count, unsigned bw, uint64_t base_u,
-                            uint64_t stride, int64_t* out) {
-  if (bw <= 56U) {
-    const uint8_t* const payload = encoded.data() + payload_pos;
-    if (stride == 1ULL) {
-      UnpackBitPackedForFast56<true>(payload, payload_bytes, count, bw, base_u,
-                                     1ULL, out);
-    } else {
-      UnpackBitPackedForFast56<false>(payload, payload_bytes, count, bw, base_u,
-                                      stride, out);
-    }
-    return true;
-  }
-  BitReader reader(encoded, payload_pos);
-  for (uint32_t i = 0; i < count; ++i) {
-    uint64_t q = 0;
-    if (!reader.ReadBits(bw, &q)) {
-      return false;
-    }
-    out[i] = static_cast<int64_t>(base_u + (q * stride));
-  }
-  return true;
-}
-
-bool UnpackBitsScalar(const uint8_t* payload, size_t payload_size,
-                      size_t bit_pos, unsigned bw, uint64_t* out) noexcept {
-  size_t byte_pos = bit_pos >> 3U;
-  auto bit_off = static_cast<unsigned>(bit_pos & 7U);
-  uint64_t q = 0;
-  unsigned filled = 0;
-  while (filled < bw) {
-    if (byte_pos >= payload_size) {
-      return false;
-    }
-    const unsigned avail = 8U - bit_off;
-    const unsigned take = std::min(avail, bw - filled);
-    const uint64_t take_mask = (uint64_t{1} << take) - 1ULL;
-    const uint64_t bits =
-        (static_cast<uint64_t>(payload[byte_pos++]) >> bit_off) & take_mask;
-    q |= (bits << filled);
-    filled += take;
-    bit_off = 0;
-  }
-  *out = q;
-  return true;
-}
-
-}  // namespace
 
 bool DecodeBitPackedFor(std::span<const uint8_t> encoded, uint32_t n,
                         int64_t min_int, int64_t* out) {
-  if (encoded.size() < 9U) {
-    return false;
-  }
-  const bool is_fastlanes = (encoded[0] & fastlanes::kHeaderFastLanesFlag) != 0;
-  const unsigned bw = encoded[0] & 0x7FU;
-  if (bw == 0 || bw >= 64U) {
-    return false;
-  }
-  size_t pos = 1;
-  uint64_t stride = 0;
-  if (!ReadU64Le(encoded, &pos, &stride) || stride == 0) {
+  BitPackedHeader h;
+  if (!ParseBitPackedHeader(encoded, n, &h)) {
     return false;
   }
   const auto base_u = static_cast<uint64_t>(min_int);
-
-  if (is_fastlanes) {
-    const uint32_t full_tiles = n / fastlanes::kTileSize;
-    const uint32_t rem_rows = n % fastlanes::kTileSize;
-    const size_t tile_bytes = fastlanes::TileByteSize(bw);
-    const size_t tiles_total_bytes =
-        static_cast<size_t>(full_tiles) * tile_bytes;
-    const size_t rem_bytes = (static_cast<size_t>(rem_rows) * bw + 7ULL) / 8ULL;
-    if (encoded.size() - pos != tiles_total_bytes + rem_bytes) {
+  for (uint32_t t = 0; t < h.ft; ++t) {
+    fastlanes::UnpackTile1024ForI64(
+        encoded.data() + h.pos + (static_cast<size_t>(t) * h.tb), h.bw, base_u,
+        h.stride, out + (static_cast<size_t>(t) * fastlanes::kTileSize));
+  }
+  BitReader reader(encoded, h.pos + h.tiles_b);
+  for (uint32_t i = 0; i < h.rem_r; ++i) {
+    uint64_t q = 0;
+    if (!reader.ReadBits(h.bw, &q)) {
       return false;
     }
-    const uint8_t* tile_ptr = encoded.data() + pos;
-    for (uint32_t t = 0; t < full_tiles; ++t) {
-      fastlanes::UnpackTile1024ForI64(
-          tile_ptr + (static_cast<size_t>(t) * tile_bytes), bw, base_u, stride,
-          out + (static_cast<size_t>(t) * fastlanes::kTileSize));
-    }
-    if (rem_rows > 0 &&
-        !DecodeUnpackedForRange(
-            encoded, pos + tiles_total_bytes, rem_bytes, rem_rows, bw, base_u,
-            stride,
-            out + (static_cast<size_t>(full_tiles) * fastlanes::kTileSize))) {
-      return false;
-    }
-    return true;
+    out[h.tr + i] = static_cast<int64_t>(base_u + (q * h.stride));
   }
-  const size_t expected_payload = (static_cast<size_t>(n) * bw + 7ULL) / 8ULL;
-  if (encoded.size() - pos != expected_payload) {
-    return false;
-  }
-  return DecodeUnpackedForRange(encoded, pos, expected_payload, n, bw, base_u,
-                                stride, out);
+  return true;
 }
 
 bool GatherBitPackedFor(std::span<const uint8_t> encoded, uint32_t n,
                         int64_t min_int, std::span<const uint32_t> rows,
                         int64_t* out) {
-  if (encoded.size() < 9U) {
-    return false;
-  }
-  const bool is_fastlanes = (encoded[0] & fastlanes::kHeaderFastLanesFlag) != 0;
-  const unsigned bw = encoded[0] & 0x7FU;
-  if (bw == 0 || bw >= 64U) {
-    return false;
-  }
-  size_t pos = 1;
-  uint64_t stride = 0;
-  if (!ReadU64Le(encoded, &pos, &stride) || stride == 0) {
+  BitPackedHeader h;
+  if (!ParseBitPackedHeader(encoded, n, &h)) {
     return false;
   }
   const auto base_u = static_cast<uint64_t>(min_int);
-  const uint64_t value_mask = (uint64_t{1} << bw) - 1ULL;
-  if (is_fastlanes) {
-    const uint32_t full_tiles = n / fastlanes::kTileSize;
-    const uint32_t tiled_rows = full_tiles * fastlanes::kTileSize;
-    const uint32_t rem_rows = n - tiled_rows;
-    const size_t tile_bytes = fastlanes::TileByteSize(bw);
-    const size_t tiles_total_bytes =
-        static_cast<size_t>(full_tiles) * tile_bytes;
-    const size_t rem_bytes = (static_cast<size_t>(rem_rows) * bw + 7ULL) / 8ULL;
-    if (encoded.size() - pos != tiles_total_bytes + rem_bytes) {
-      return false;
-    }
-    const uint8_t* const tiles_base = encoded.data() + pos;
-    const uint8_t* const tail_base = tiles_base + tiles_total_bytes;
-    for (size_t j = 0; j < rows.size(); ++j) {
-      const uint32_t r = rows[j];
-      if (r >= n) {
-        return false;
-      }
-      uint64_t q = 0;
-      if (r < tiled_rows) {
-        const uint32_t tile_idx = r / fastlanes::kTileSize;
-        const uint32_t local_idx = r % fastlanes::kTileSize;
-        q = fastlanes::UnpackOneFromTile1024(
-            tiles_base + (static_cast<size_t>(tile_idx) * tile_bytes), bw,
-            local_idx);
-      } else if (!UnpackBitsScalar(tail_base, rem_bytes,
-                                   static_cast<size_t>(r - tiled_rows) * bw, bw,
-                                   &q)) {
-        return false;
-      }
-      out[j] = static_cast<int64_t>(base_u + (q * stride));
-    }
-    return true;
-  }
-  const size_t expected_payload = (static_cast<size_t>(n) * bw + 7ULL) / 8ULL;
-  if (encoded.size() - pos != expected_payload) {
-    return false;
-  }
-  const uint8_t* const payload = encoded.data() + pos;
+  const uint8_t* const tiles = encoded.data() + h.pos;
+  const uint8_t* const tail = tiles + h.tiles_b;
   for (size_t j = 0; j < rows.size(); ++j) {
     const uint32_t r = rows[j];
     if (r >= n) {
       return false;
     }
-    const size_t bit_pos = static_cast<size_t>(r) * bw;
     uint64_t q = 0;
-    bool unpacked = false;
-    if constexpr (std::endian::native == std::endian::little) {
-      const size_t byte_pos = bit_pos >> 3U;
-      const auto bit_off = static_cast<unsigned>(bit_pos & 7U);
-      if (bit_off + bw <= 64U && byte_pos + 8U <= expected_payload) {
-        uint64_t word = 0;
-        std::memcpy(&word, payload + byte_pos, sizeof(word));
-        q = (word >> bit_off) & value_mask;
-        unpacked = true;
+    if (r < h.tr) {
+      q = fastlanes::UnpackOneFromTile1024(
+          tiles + (static_cast<size_t>(r / fastlanes::kTileSize) * h.tb), h.bw,
+          r % fastlanes::kTileSize);
+    } else {
+      const size_t bpos = static_cast<size_t>(r - h.tr) * h.bw, bp = bpos >> 3U;
+      if (bp >= h.rem_b) {
+        return false;
+      }
+      BitReader tr({tail + bp, h.rem_b - bp}, 0);
+      uint64_t skip = 0;
+      if (!tr.ReadBits(static_cast<unsigned>(bpos & 7U), &skip) ||
+          !tr.ReadBits(h.bw, &q)) {
+        return false;
       }
     }
-    if (!unpacked &&
-        !UnpackBitsScalar(payload, expected_payload, bit_pos, bw, &q)) {
-      return false;
-    }
-    out[j] = static_cast<int64_t>(base_u + (q * stride));
+    out[j] = static_cast<int64_t>(base_u + (q * h.stride));
   }
   return true;
 }
-
-// ============================================================================
-// 5. Bit-Exact XOR-Chain Compressed IEEE-754 Doubles
-// ============================================================================
 
 bool TryEncodeXorDouble(std::span<const int64_t> bits, uint32_t n,
                         std::vector<uint8_t>* out) {
@@ -1455,51 +878,37 @@ bool TryEncodeXorDouble(std::span<const int64_t> bits, uint32_t n,
   if (n < 8 || bits.size() != n) {
     return false;
   }
-  const size_t raw_size = static_cast<size_t>(n) * sizeof(uint64_t);
-  out->reserve(raw_size / 2);
-  BitWriter writer(out);
+  const size_t rsz = static_cast<size_t>(n) * 8U;
+  out->reserve(rsz / 2);
   auto prev = static_cast<uint64_t>(bits[0]);
-  writer.WriteBits(prev, 64U);
-  unsigned prev_leading = 64U;
-  unsigned prev_trailing = 0U;
-
-  for (uint32_t r = 1; r < n; ++r) {
-    const auto cur = static_cast<uint64_t>(bits[r]);
-    const uint64_t x = prev ^ cur;
+  AppendLe(out, prev);
+  BitWriter w(out);
+  for (uint32_t r = 1, pl = 64U, pt = 0U; r < n;
+       prev = static_cast<uint64_t>(bits[r++])) {
+    const uint64_t x = prev ^ static_cast<uint64_t>(bits[r]);
     if (x == 0ULL) {
-      writer.WriteBits(0ULL, 1U);
+      w.WriteBits(0ULL, 1U);
     } else {
-      const auto leading = static_cast<unsigned>(std::countl_zero(x));
-      const auto trailing = static_cast<unsigned>(std::countr_zero(x));
-      if (prev_leading <= leading && prev_trailing <= trailing &&
-          prev_leading < 64U) {
-        // Control bits `10`: reuse previous meaningful window.
-        writer.WriteBits(0b01ULL, 2U);  // bit 0 = 1, bit 1 = 0
-        const unsigned sig_bits = 64U - prev_leading - prev_trailing;
-        writer.WriteBits(x >> prev_trailing, sig_bits);
+      const auto l = static_cast<unsigned>(std::countl_zero(x)),
+                 t = static_cast<unsigned>(std::countr_zero(x));
+      const unsigned sig = 64U - l - t;
+      if (pl <= l && pt <= t && pl < 64U) {
+        w.WriteBits(0b01ULL, 2U);
+        w.WriteBits(x >> pt, 64U - pl - pt);
       } else {
-        // Control bits `11`: 6-bit leading + 6-bit (sig_bits - 1) + payload.
-        writer.WriteBits(0b11ULL, 2U);
-        const unsigned sig_bits = 64U - leading - trailing;
-        writer.WriteBits(leading, 6U);
-        writer.WriteBits(sig_bits - 1U, 6U);
-        writer.WriteBits(x >> trailing, sig_bits);
-        prev_leading = leading;
-        prev_trailing = trailing;
+        w.WriteBits(0b11ULL | (uint64_t{l} << 2U) | (uint64_t{sig - 1U} << 8U),
+                    14U);
+        w.WriteBits(x >> t, sig);
+        pl = l;
+        pt = t;
       }
     }
-    if (out->size() + 16U >= raw_size) {
-      out->clear();
+    if (TooBig(out, rsz - 16U)) {
       return false;
     }
-    prev = cur;
   }
-  writer.Finish();
-  if (out->size() >= raw_size) {
-    out->clear();
-    return false;
-  }
-  return true;
+  w.Finish();
+  return !TooBig(out, rsz);
 }
 
 bool DecodeXorDouble(std::span<const uint8_t> encoded, uint32_t n,
@@ -1507,382 +916,142 @@ bool DecodeXorDouble(std::span<const uint8_t> encoded, uint32_t n,
   if (n == 0) {
     return true;
   }
-  if (encoded.size() < 8U) {
+  size_t pos = 0;
+  uint64_t prev = 0;
+  if (!ReadLe(encoded, &pos, &prev)) {
     return false;
   }
-  const uint8_t* const data = encoded.data();
-  const size_t size = encoded.size();
-  uint64_t prev = 0;
-  if constexpr (std::endian::native == std::endian::little) {
-    std::memcpy(&prev, data, sizeof(prev));
-  } else {
-    for (size_t b = 0; b < 8U; ++b) {
-      prev |= static_cast<uint64_t>(data[b]) << (b * 8U);
-    }
-  }
   out[0] = static_cast<int64_t>(prev);
-  unsigned prev_leading = 64U;
-  unsigned prev_trailing = 0U;
-
-  // Register-local 64-bit bit-buffer eliminates 1-5 non-inlined BitReader
-  // calls per double on TPC-H Q01/Q06/Q19/Q20.
-  uint64_t buf = 0;
-  unsigned bits_in_buf = 0;
-  size_t bp = 8U;
-  auto refill = [&]() noexcept {
-    if constexpr (std::endian::native == std::endian::little) {
-      if (bp + 8U <= size) {
-        uint64_t word = 0;
-        std::memcpy(&word, data + bp, sizeof(word));
-        const unsigned empty_bytes = (64U - bits_in_buf) >> 3U;
-        buf |= (word << bits_in_buf);
-        bp += empty_bytes;
-        bits_in_buf += empty_bytes << 3U;
-        return;
-      }
-    }
-    while (bits_in_buf <= 56U && bp < size) {
-      buf |= static_cast<uint64_t>(data[bp++]) << bits_in_buf;
-      bits_in_buf += 8U;
-    }
-  };
-  auto read_sig = [&](unsigned sig_bits, uint64_t* sig_out) noexcept -> bool {
-    if (sig_bits <= 56U) {
-      if (bits_in_buf < sig_bits) {
-        refill();
-        if (bits_in_buf < sig_bits) {
-          return false;
-        }
-      }
-      const uint64_t mask = (uint64_t{1} << sig_bits) - 1ULL;
-      *sig_out = buf & mask;
-      buf >>= sig_bits;
-      bits_in_buf -= sig_bits;
-      return true;
-    }
-    if (bits_in_buf < 32U) {
-      refill();
-      if (bits_in_buf < 32U) {
-        return false;
-      }
-    }
-    const uint64_t lo = buf & 0xFFFFFFFFULL;
-    buf >>= 32U;
-    bits_in_buf -= 32U;
-    const unsigned hi_bits = sig_bits - 32U;
-    if (bits_in_buf < hi_bits) {
-      refill();
-      if (bits_in_buf < hi_bits) {
-        return false;
-      }
-    }
-    const uint64_t hi_mask =
-        hi_bits == 32U ? 0xFFFFFFFFULL : ((uint64_t{1} << hi_bits) - 1ULL);
-    const uint64_t hi = buf & hi_mask;
-    buf >>= hi_bits;
-    bits_in_buf -= hi_bits;
-    *sig_out = lo | (hi << 32U);
-    return true;
-  };
-
-  for (uint32_t r = 1; r < n; ++r) {
-    if (bits_in_buf < 14U) {
-      refill();
-    }
-    if (bits_in_buf == 0U) {
+  BitReader reader(encoded, pos);
+  for (uint32_t r = 1, pl = 64U, pt = 0U; r < n;
+       out[r++] = static_cast<int64_t>(prev)) {
+    reader.Ensure(14U);
+    uint64_t tag = 0, hdr = 0, sig = 0;
+    if (!reader.ReadBits(1U, &tag)) {
       return false;
     }
-    const uint64_t bit0 = buf & 1ULL;
-    buf >>= 1U;
-    --bits_in_buf;
-    if (bit0 == 0ULL) {
-      out[r] = static_cast<int64_t>(prev);
+    if (tag == 0ULL) {
       continue;
     }
-    if (bits_in_buf == 0U) {
+    if (!reader.ReadBits(1U, &tag)) {
       return false;
     }
-    const uint64_t bit1 = buf & 1ULL;
-    buf >>= 1U;
-    --bits_in_buf;
-    uint64_t x = 0;
-    if (bit1 == 0ULL) {
-      if (prev_leading >= 64U || prev_leading + prev_trailing >= 64U) {
+    if (tag != 0ULL) {
+      if (!reader.ReadBits(12U, &hdr)) {
         return false;
       }
-      const unsigned sig_bits = 64U - prev_leading - prev_trailing;
-      uint64_t sig = 0;
-      if (!read_sig(sig_bits, &sig)) {
+      pl = static_cast<unsigned>(hdr & 0x3FULL);
+      const auto sb = static_cast<unsigned>(((hdr >> 6U) & 0x3FULL) + 1U);
+      if (pl + sb > 64U) {
         return false;
       }
-      x = sig << prev_trailing;
-    } else {
-      if (bits_in_buf < 12U) {
-        refill();
-        if (bits_in_buf < 12U) {
-          return false;
-        }
-      }
-      const auto lead = static_cast<unsigned>(buf & 0x3FULL);
-      const auto sig_bits = static_cast<unsigned>(((buf >> 6U) & 0x3FULL) + 1U);
-      buf >>= 12U;
-      bits_in_buf -= 12U;
-      if (lead + sig_bits > 64U) {
-        return false;
-      }
-      const unsigned trailing = 64U - lead - sig_bits;
-      uint64_t sig = 0;
-      if (!read_sig(sig_bits, &sig)) {
-        return false;
-      }
-      x = sig << trailing;
-      prev_leading = lead;
-      prev_trailing = trailing;
+      pt = 64U - pl - sb;
+    } else if (pl >= 64U || pl + pt >= 64U) {
+      return false;
     }
-    prev ^= x;
-    out[r] = static_cast<int64_t>(prev);
+    if (!reader.ReadBits(64U - pl - pt, &sig)) {
+      return false;
+    }
+    prev ^= (sig << pt);
   }
   return true;
 }
-
-// ============================================================================
-// 6. Phrase Table Compression (Compression/PhraseTables.lean)
-// ============================================================================
 
 bool TryEncodeVarCharPhraseTable(std::span<const char> bytes,
                                  std::span<const uint32_t> ends,
                                  const uint8_t* nulls, uint32_t n,
                                  std::vector<uint8_t>* out) {
   out->clear();
-  if (n < 16 || ends.size() != n || bytes.size() < 256) {
+  if (n < 16 || bytes.size() < 256 || !ValidEnds(bytes.size(), ends, n)) {
     return false;
   }
-  const size_t raw_total = bytes.size() + (static_cast<size_t>(n) * 4ULL);
-
-  // Sample up to 512 non-null rows to build a 2..8-byte phrase histogram.
+  const size_t raw_tot = bytes.size() + (static_cast<size_t>(n) * 4ULL);
   std::unordered_map<std::string_view, uint32_t> freq;
   freq.reserve(4096);
   const uint32_t step = std::max<uint32_t>(1U, n / 512U);
   for (uint32_t r = 0; r < n; r += step) {
-    if (nulls != nullptr && nulls[r] != 0) {
-      continue;
-    }
-    const uint32_t begin = (r == 0) ? 0U : ends[r - 1];
-    const uint32_t end = ends[r];
-    if (end < begin || end > bytes.size()) {
-      return false;
-    }
-    const uint32_t len = end - begin;
-    const uint32_t cap = std::min<uint32_t>(len, 128U);
-    for (uint32_t pos = 0; pos + 2U <= cap; ++pos) {
-      for (uint32_t plen :
-           {uint32_t{2}, uint32_t{3}, uint32_t{4}, uint32_t{6}, uint32_t{8}}) {
-        if (pos + plen <= cap) {
-          ++freq[std::string_view(bytes.data() + begin + pos, plen)];
+    if (nulls == nullptr || nulls[r] == 0) {
+      const uint32_t beg = r != 0U ? ends[r - 1] : 0U;
+      const std::string_view sv(bytes.data() + beg,
+                                std::min<uint32_t>(ends[r] - beg, 128U));
+      for (size_t p = 0; p + 2U <= sv.size(); ++p) {
+        for (size_t pl : {2U, 3U, 4U, 6U, 8U}) {
+          if (p + pl <= sv.size()) {
+            ++freq[sv.substr(p, pl)];
+          }
         }
       }
     }
   }
-  if (freq.empty()) {
-    return false;
-  }
-  struct Cand {
-    std::string_view sv;
-    int64_t gain{0};
-  };
-  std::vector<Cand> cands;
+  std::vector<std::pair<int64_t, std::string_view>> cands;
   cands.reserve(freq.size());
-  for (const auto& [sv, cnt] : freq) {
-    if (cnt < 3U) {
-      continue;
-    }
-    const int64_t gain =
-        (static_cast<int64_t>(cnt) * static_cast<int64_t>(sv.size() - 1U) *
-         static_cast<int64_t>(step)) -
-        static_cast<int64_t>(sv.size() + 1U);
-    if (gain > 16) {
-      cands.push_back(Cand{.sv = sv, .gain = gain});
+  for (const auto& [sv, c] : freq) {
+    const auto sl = static_cast<int64_t>(sv.size());
+    const int64_t g = (static_cast<int64_t>(c) * (sl - 1) * step) - (sl + 1);
+    if (c >= 3U && g > 16) {
+      cands.emplace_back(g, sv);
     }
   }
   if (cands.empty()) {
     return false;
   }
-  if (cands.size() > 255U) {
-    std::nth_element(
-        cands.begin(), cands.begin() + 255, cands.end(),
-        [](const Cand& a, const Cand& b) { return a.gain > b.gain; });
-    cands.resize(255U);
-  }
-  std::ranges::sort(cands, [](const Cand& a, const Cand& b) {
-    return a.sv.size() > b.sv.size();
-  });
-
-  // Lookup table indexed by first byte -> list of (symbol_id, sv).
-  std::array<std::vector<std::pair<uint8_t, std::string_view>>, 256> by_first;
-  for (size_t i = 0; i < cands.size(); ++i) {
-    const auto b0 = static_cast<uint8_t>(cands[i].sv[0]);
-    by_first[b0].emplace_back(static_cast<uint8_t>(i), cands[i].sv);
-  }
-
-  // Header: [u8 num_phrases][for each: u8 len, bytes...]
+  const size_t keep = std::min<size_t>(cands.size(), 255U);
+  std::partial_sort(cands.begin(), cands.begin() + static_cast<ptrdiff_t>(keep),
+                    cands.end(), std::greater<>{});
+  cands.resize(keep);
+  std::array<std::vector<uint8_t>, 256> by_first;
   out->reserve((bytes.size() / 2) + 256);
-  out->push_back(static_cast<uint8_t>(cands.size()));
-  for (const Cand& c : cands) {
-    out->push_back(static_cast<uint8_t>(c.sv.size()));
-    const auto* p = reinterpret_cast<const uint8_t*>(c.sv.data());
-    out->insert(out->end(), p, p + c.sv.size());
+  out->push_back(static_cast<uint8_t>(keep));
+  for (size_t i = 0; i < keep; ++i) {
+    const std::string_view sv = cands[i].second;
+    by_first[static_cast<uint8_t>(sv[0])].push_back(static_cast<uint8_t>(i));
+    out->push_back(static_cast<uint8_t>(sv.size()));
+    out->insert(out->end(), sv.begin(), sv.end());
   }
-
-  // Exact DP shortest parse (`PhraseTables.sound_OptimalParse`) per row.
-  std::vector<uint32_t> dp_cost;
-  std::vector<uint16_t> dp_choice;  // 0..254 = phrase id, 255 = literal byte
-  std::vector<uint8_t> row_buf;
-  uint32_t prev_end = 0;
-  for (uint32_t r = 0; r < n; ++r) {
-    const uint32_t cur_end = ends[r];
-    if (cur_end < prev_end || cur_end > bytes.size()) {
-      out->clear();
-      return false;
-    }
+  std::vector<uint64_t> dp;
+  for (uint32_t r = 0, pe = 0; r < n; pe = ends[r++]) {
     if (nulls != nullptr && nulls[r] != 0) {
       AppendVarU32(out, 0U);
-      prev_end = cur_end;
       continue;
     }
-    const std::string_view sv(bytes.data() + prev_end, cur_end - prev_end);
+    const std::string_view sv(bytes.data() + pe, ends[r] - pe);
     const size_t len = sv.size();
-    dp_cost.assign(len + 1U, UINT32_MAX);
-    dp_choice.assign(len + 1U, 255U);
-    dp_cost[len] = 0U;
+    dp.assign(len + 1U, UINT64_MAX);
+    dp[len] = 255U;
     for (size_t i = len; i-- > 0;) {
-      // Option 1: literal escape (0xFF + byte) = 2 bytes.
-      uint32_t best = dp_cost[i + 1U] + 2U;
-      uint16_t choice = 255U;
-      const auto b0 = static_cast<uint8_t>(sv[i]);
-      for (const auto& [sym, psv] : by_first[b0]) {
-        const size_t plen = psv.size();
-        if (i + plen <= len && sv.substr(i, plen) == psv) {
-          const uint32_t cost = dp_cost[i + plen] + 1U;
-          if (cost < best) {
-            best = cost;
-            choice = sym;
-          }
+      uint64_t best = (((dp[i + 1U] >> 16U) + 2ULL) << 16U) | 255U;
+      for (uint8_t sym : by_first[static_cast<uint8_t>(sv[i])]) {
+        if (const std::string_view p = cands[sym].second;
+            i + p.size() <= len && sv.substr(i, p.size()) == p) {
+          best = std::min<uint64_t>(
+              best, (((dp[i + p.size()] >> 16U) + 1ULL) << 16U) | sym);
         }
       }
-      dp_cost[i] = best;
-      dp_choice[i] = choice;
+      dp[i] = best;
     }
-    row_buf.clear();
-    row_buf.reserve(dp_cost[0]);
+    AppendVarU32(out, static_cast<uint32_t>(dp[0] >> 16U));
     for (size_t i = 0; i < len;) {
-      const uint16_t ch = dp_choice[i];
-      if (ch == 255U) {
-        row_buf.push_back(0xFFU);
-        row_buf.push_back(static_cast<uint8_t>(sv[i]));
-        ++i;
+      if (const auto ch = static_cast<uint16_t>(dp[i] & 0xFFFFU); ch == 255U) {
+        out->push_back(0xFFU);
+        out->push_back(static_cast<uint8_t>(sv[i++]));
       } else {
-        row_buf.push_back(static_cast<uint8_t>(ch));
-        i += cands[ch].sv.size();
+        out->push_back(static_cast<uint8_t>(ch));
+        i += cands[ch].second.size();
       }
     }
-    AppendVarU32(out, static_cast<uint32_t>(row_buf.size()));
-    out->insert(out->end(), row_buf.begin(), row_buf.end());
-    if (out->size() >= raw_total) {
-      out->clear();
+    if (TooBig(out, raw_tot)) {
       return false;
     }
-    prev_end = cur_end;
   }
-  return out->size() < raw_total;
+  return !TooBig(out, raw_tot);
 }
-
-namespace {
-
-template <typename ByteT>
-bool DecodeVarCharPhraseTableImpl(std::span<const uint8_t> encoded,
-                                  const uint8_t* nulls, uint32_t n,
-                                  std::vector<ByteT>* bytes_out,
-                                  std::vector<uint32_t>* ends_out,
-                                  bool lengths_only) {
-  if (encoded.empty()) {
-    return false;
-  }
-  size_t pos = 0;
-  const uint8_t num_phrases = encoded[pos++];
-  std::array<std::string_view, 256> phrases{};
-  for (uint8_t i = 0; i < num_phrases; ++i) {
-    if (pos >= encoded.size()) {
-      return false;
-    }
-    const uint8_t plen = encoded[pos++];
-    if (plen == 0 || plen > encoded.size() - pos) {
-      return false;
-    }
-    phrases[i] = std::string_view(
-        reinterpret_cast<const char*>(encoded.data() + pos), plen);
-    pos += plen;
-  }
-  bytes_out->clear();
-  if (!lengths_only) {
-    bytes_out->reserve(encoded.size() * 2U);
-  }
-  ends_out->resize(n);
-  uint64_t total = 0;
-  for (uint32_t r = 0; r < n; ++r) {
-    uint32_t enc_len = 0;
-    if (!ReadVarU32(encoded, &pos, &enc_len) ||
-        enc_len > encoded.size() - pos) {
-      return false;
-    }
-    const size_t row_end = pos + enc_len;
-    if (nulls != nullptr && nulls[r] != 0) {
-      pos = row_end;
-      (*ends_out)[r] = static_cast<uint32_t>(total);
-      continue;
-    }
-    while (pos < row_end) {
-      const uint8_t tok = encoded[pos++];
-      if (tok == 0xFFU) {
-        if (pos >= row_end) {
-          return false;
-        }
-        const uint8_t lit = encoded[pos++];
-        if (total >= std::numeric_limits<uint32_t>::max()) {
-          return false;
-        }
-        if (!lengths_only) {
-          bytes_out->push_back(static_cast<ByteT>(lit));
-        }
-        ++total;
-      } else {
-        if (tok >= num_phrases) {
-          return false;
-        }
-        const std::string_view sv = phrases[tok];
-        if (total + sv.size() > std::numeric_limits<uint32_t>::max()) {
-          return false;
-        }
-        if (!lengths_only) {
-          const size_t cur = bytes_out->size();
-          bytes_out->resize(cur + sv.size());
-          std::memcpy(bytes_out->data() + cur, sv.data(), sv.size());
-        }
-        total += sv.size();
-      }
-    }
-    (*ends_out)[r] = static_cast<uint32_t>(total);
-  }
-  return pos == encoded.size();
-}
-
-}  // namespace
 
 bool DecodeVarCharPhraseTable(std::span<const uint8_t> encoded,
                               const uint8_t* nulls, uint32_t n,
                               std::vector<char>* bytes_out,
                               std::vector<uint32_t>* ends_out) {
   return DecodeVarCharPhraseTableImpl(encoded, nulls, n, bytes_out, ends_out,
-                                      /*lengths_only=*/false);
+                                      false);
 }
 
 bool DecodeVarCharPhraseTableBytes(std::span<const uint8_t> encoded,
@@ -1894,10 +1063,6 @@ bool DecodeVarCharPhraseTableBytes(std::span<const uint8_t> encoded,
                                       lengths_only);
 }
 
-// ============================================================================
-// 7. Zstandard Per-Block Frame Container (Compression/Container.lean)
-// ============================================================================
-
 bool HasZstdSupport() noexcept {
 #ifdef TINYLAMB_HAS_ZSTD
   return true;
@@ -1906,236 +1071,95 @@ bool HasZstdSupport() noexcept {
 #endif
 }
 
-#ifdef TINYLAMB_HAS_ZSTD
-namespace {
-
-struct ThreadLocalZstdCCtx {
-  ZSTD_CCtx* ctx{nullptr};
-  ThreadLocalZstdCCtx() = default;
-  ThreadLocalZstdCCtx(const ThreadLocalZstdCCtx&) = delete;
-  ThreadLocalZstdCCtx& operator=(const ThreadLocalZstdCCtx&) = delete;
-  ThreadLocalZstdCCtx(ThreadLocalZstdCCtx&&) = delete;
-  ThreadLocalZstdCCtx& operator=(ThreadLocalZstdCCtx&&) = delete;
-  ~ThreadLocalZstdCCtx() {
-    if (ctx != nullptr) {
-      ZSTD_freeCCtx(ctx);
-    }
-  }
-  ZSTD_CCtx* Get() noexcept {
-    if (ctx == nullptr) {
-      ctx = ZSTD_createCCtx();
-    }
-    return ctx;
-  }
-};
-
-struct ThreadLocalZstdDCtx {
-  ZSTD_DCtx* ctx{nullptr};
-  ThreadLocalZstdDCtx() = default;
-  ThreadLocalZstdDCtx(const ThreadLocalZstdDCtx&) = delete;
-  ThreadLocalZstdDCtx& operator=(const ThreadLocalZstdDCtx&) = delete;
-  ThreadLocalZstdDCtx(ThreadLocalZstdDCtx&&) = delete;
-  ThreadLocalZstdDCtx& operator=(ThreadLocalZstdDCtx&&) = delete;
-  ~ThreadLocalZstdDCtx() {
-    if (ctx != nullptr) {
-      ZSTD_freeDCtx(ctx);
-    }
-  }
-  ZSTD_DCtx* Get() noexcept {
-    if (ctx == nullptr) {
-      ctx = ZSTD_createDCtx();
-    }
-    return ctx;
-  }
-};
-
-}  // namespace
-#endif
-
 bool TryCompressZstdFrame(std::span<const uint8_t> payload, uint8_t inner_tag,
                           uint8_t inner_subtag, int level,
                           std::vector<uint8_t>* out) {
   out->clear();
 #ifdef TINYLAMB_HAS_ZSTD
-  constexpr size_t kMaxZstdUncompressedBytes = 256ULL * 1024ULL * 1024ULL;
-  if (payload.size() < 32U || payload.size() > kMaxZstdUncompressedBytes) {
+  if (payload.size() < 32U || payload.size() > (256ULL << 20U)) {
     return false;
   }
   const size_t bound = ZSTD_compressBound(payload.size());
-  // 10-byte header: [u8 inner_tag][u8 inner_subtag][u32 orig_len][u32 crc32c]
-  constexpr size_t kHdr = 10U;
-  out->resize(kHdr + bound);
-  thread_local ThreadLocalZstdCCtx tl_cctx;
-  ZSTD_CCtx* cctx = tl_cctx.Get();
-  const size_t csize =
-      cctx != nullptr ? ZSTD_compressCCtx(cctx, out->data() + kHdr, bound,
-                                          payload.data(), payload.size(), level)
-                      : ZSTD_compress(out->data() + kHdr, bound, payload.data(),
-                                      payload.size(), level);
-  if (ZSTD_isError(csize) != 0 || kHdr + csize >= payload.size()) {
+  out->resize(kZstdHdr + bound);
+  auto* c = GetTlZCtx<ZSTD_CCtx, ZSTD_createCCtx, ZSTD_freeCCtx>();
+  uint8_t* const dst = out->data() + kZstdHdr;
+  const size_t cs =
+      c != nullptr
+          ? ZSTD_compressCCtx(c, dst, bound, payload.data(), payload.size(),
+                              level)
+          : ZSTD_compress(dst, bound, payload.data(), payload.size(), level);
+  if (ZSTD_isError(cs) != 0 || kZstdHdr + cs >= payload.size()) {
     out->clear();
     return false;
   }
   (*out)[0] = inner_tag;
   (*out)[1] = inner_subtag;
-  const auto orig_len = static_cast<uint32_t>(payload.size());
+  const auto olen = static_cast<uint32_t>(payload.size());
   const uint32_t crc = Crc32C(payload.data(), payload.size());
-  std::memcpy(out->data() + 2U, &orig_len, 4U);
+  std::memcpy(out->data() + 2U, &olen, 4U);
   std::memcpy(out->data() + 6U, &crc, 4U);
-  out->resize(kHdr + csize);
+  out->resize(kZstdHdr + cs);
   return true;
 #else
-  (void)payload;
-  (void)inner_tag;
-  (void)inner_subtag;
-  (void)level;
+  Unused(payload, inner_tag, inner_subtag, level);
   return false;
 #endif
 }
-
-#ifdef TINYLAMB_HAS_ZSTD
-namespace {
-
-constexpr size_t kZstdFrameHdr = 10U;
-
-bool ParseZstdFrameHeader(std::span<const uint8_t> encoded,
-                          uint8_t* inner_tag_out, uint8_t* inner_subtag_out,
-                          uint32_t* orig_len_out, uint32_t* expected_crc_out) {
-  if (encoded.size() <= kZstdFrameHdr) {
-    return false;
-  }
-  const uint8_t inner_tag = encoded[0];
-  const uint8_t inner_subtag = encoded[1];
-  uint32_t orig_len = 0;
-  uint32_t expected_crc = 0;
-  std::memcpy(&orig_len, encoded.data() + 2U, 4U);
-  std::memcpy(&expected_crc, encoded.data() + 6U, 4U);
-  if (orig_len == 0 || orig_len > (256U << 20U)) {
-    return false;
-  }
-  const unsigned long long frame_size = ZSTD_getFrameContentSize(
-      encoded.data() + kZstdFrameHdr, encoded.size() - kZstdFrameHdr);
-  if (frame_size == ZSTD_CONTENTSIZE_ERROR ||
-      frame_size == ZSTD_CONTENTSIZE_UNKNOWN || frame_size != orig_len) {
-    return false;
-  }
-  *inner_tag_out = inner_tag;
-  *inner_subtag_out = inner_subtag;
-  *orig_len_out = orig_len;
-  *expected_crc_out = expected_crc;
-  return true;
-}
-
-bool DecompressZstdPayloadInto(std::span<const uint8_t> encoded,
-                               uint32_t orig_len, uint32_t expected_crc,
-                               uint8_t* dst) {
-  thread_local ThreadLocalZstdDCtx tl_dctx;
-  ZSTD_DCtx* dctx = tl_dctx.Get();
-  const size_t dsize =
-      dctx != nullptr
-          ? ZSTD_decompressDCtx(dctx, dst, orig_len,
-                                encoded.data() + kZstdFrameHdr,
-                                encoded.size() - kZstdFrameHdr)
-          : ZSTD_decompress(dst, orig_len, encoded.data() + kZstdFrameHdr,
-                            encoded.size() - kZstdFrameHdr);
-  if (ZSTD_isError(dsize) != 0 || dsize != orig_len) {
-    return false;
-  }
-  return Crc32C(dst, orig_len) == expected_crc;
-}
-
-}  // namespace
-#endif
 
 bool DecompressZstdFrameScoped(std::span<const uint8_t> encoded,
                                uint8_t* inner_tag_out,
                                uint8_t* inner_subtag_out,
                                ZstdDecodedFrame* frame_out) {
-  frame_out->payload = {};
-  frame_out->owned_buf.reset();
-  frame_out->memory_charge.ReleaseAll();
-#ifdef TINYLAMB_HAS_ZSTD
-  uint8_t inner_tag = 0;
-  uint8_t inner_subtag = 0;
-  uint32_t orig_len = 0;
-  uint32_t expected_crc = 0;
-  if (!ParseZstdFrameHeader(encoded, &inner_tag, &inner_subtag, &orig_len,
-                            &expected_crc)) {
-    return false;
-  }
-  uint8_t* dst = nullptr;
-  if (orig_len <= kMaxRetainedZstdScratchBytes) {
-    thread_local RawByteScratch tl_small_buf;
-    tl_small_buf.Ensure(orig_len, kMaxRetainedZstdScratchBytes);
-    dst = tl_small_buf.data.get();
-  } else {
-    if (!frame_out->memory_charge.TryAddWithReclaim(orig_len)) {
-      return false;
-    }
-    try {
-      // The buffer is dynamically sized and the decompressor overwrites it.
-      // NOLINTNEXTLINE(modernize-avoid-c-arrays)
-      frame_out->owned_buf =
-          std::make_unique_for_overwrite<uint8_t[]>(orig_len);
-    } catch (...) {
-      frame_out->memory_charge.ReleaseAll();
-      return false;
-    }
-    dst = frame_out->owned_buf.get();
-  }
-  if (!DecompressZstdPayloadInto(encoded, orig_len, expected_crc, dst)) {
+  auto reset = [frame_out]() noexcept {
+    frame_out->payload = {};
     frame_out->owned_buf.reset();
     frame_out->memory_charge.ReleaseAll();
-    return false;
+  };
+  reset();
+  auto alloc = [frame_out](uint32_t olen) -> uint8_t* {
+    if (olen <= kMaxRetainedZstdScratchBytes) {
+      static thread_local std::vector<uint8_t> tl;
+      if (olen > tl.size()) {
+        tl.resize(std::min(kMaxRetainedZstdScratchBytes,
+                           std::max<size_t>(olen, tl.size() * 2U)));
+      }
+      frame_out->payload = {tl.data(), olen};
+      return tl.data();
+    }
+    if (!frame_out->memory_charge.TryAddWithReclaim(olen)) {
+      return nullptr;
+    }
+    try {
+      // NOLINTNEXTLINE(modernize-avoid-c-arrays)
+      frame_out->owned_buf = std::make_unique_for_overwrite<uint8_t[]>(olen);
+    } catch (...) {
+      frame_out->memory_charge.ReleaseAll();
+      return nullptr;
+    }
+    frame_out->payload = {frame_out->owned_buf.get(), olen};
+    return frame_out->owned_buf.get();
+  };
+  if (DecompressZstdFrameImpl(encoded, inner_tag_out, inner_subtag_out,
+                              alloc)) {
+    return true;
   }
-  if (inner_tag_out != nullptr) {
-    *inner_tag_out = inner_tag;
-  }
-  if (inner_subtag_out != nullptr) {
-    *inner_subtag_out = inner_subtag;
-  }
-  frame_out->payload = std::span<const uint8_t>(dst, orig_len);
-  return true;
-#else
-  (void)encoded;
-  (void)inner_tag_out;
-  (void)inner_subtag_out;
+  reset();
   return false;
-#endif
 }
 
 bool DecompressZstdFrame(std::span<const uint8_t> encoded,
                          uint8_t* inner_tag_out, uint8_t* inner_subtag_out,
                          std::vector<uint8_t>* payload_out) {
   payload_out->clear();
-#ifdef TINYLAMB_HAS_ZSTD
-  uint8_t inner_tag = 0;
-  uint8_t inner_subtag = 0;
-  uint32_t orig_len = 0;
-  uint32_t expected_crc = 0;
-  if (!ParseZstdFrameHeader(encoded, &inner_tag, &inner_subtag, &orig_len,
-                            &expected_crc)) {
-    return false;
-  }
-  payload_out->resize(orig_len);
-  if (!DecompressZstdPayloadInto(encoded, orig_len, expected_crc,
-                                 payload_out->data())) {
+  const bool ok = DecompressZstdFrameImpl(
+      encoded, inner_tag_out, inner_subtag_out, [payload_out](uint32_t n) {
+        payload_out->resize(n);
+        return payload_out->data();
+      });
+  if (!ok) {
     payload_out->clear();
-    return false;
   }
-  if (inner_tag_out != nullptr) {
-    *inner_tag_out = inner_tag;
-  }
-  if (inner_subtag_out != nullptr) {
-    *inner_subtag_out = inner_subtag;
-  }
-  return true;
-#else
-  (void)encoded;
-  (void)inner_tag_out;
-  (void)inner_subtag_out;
-  return false;
-#endif
+  return ok;
 }
 
 bool TryEncodeZstdVarChar(std::span<const char> bytes,
@@ -2143,145 +1167,27 @@ bool TryEncodeZstdVarChar(std::span<const char> bytes,
                           uint32_t n, size_t max_bytes, int level,
                           std::vector<uint8_t>* out) {
   out->clear();
-#ifdef TINYLAMB_HAS_ZSTD
-  if (n == 0 || ends.size() != n) {
+  if (!HasZstdSupport() || n == 0 || !ValidEnds(bytes.size(), ends, n)) {
     return false;
   }
   std::vector<uint8_t> packed;
   packed.reserve(bytes.size() + (static_cast<size_t>(n) * 2U));
-  uint32_t prev_end = 0;
-  for (uint32_t r = 0; r < n; ++r) {
-    const uint32_t cur_end = ends[r];
-    if (cur_end < prev_end || cur_end > bytes.size()) {
-      return false;
-    }
-    const uint32_t len =
-        (nulls != nullptr && nulls[r] != 0) ? 0U : (cur_end - prev_end);
-    AppendVarU32(&packed, len);
-    if (len > 0) {
-      const auto* p = reinterpret_cast<const uint8_t*>(bytes.data() + prev_end);
-      packed.insert(packed.end(), p, p + len);
-    }
-    prev_end = cur_end;
+  for (uint32_t r = 0, pe = 0; r < n; pe = ends[r++]) {
+    const uint32_t l = (nulls != nullptr && nulls[r] != 0) ? 0U : ends[r] - pe;
+    AppendVarU32(&packed, l);
+    packed.insert(packed.end(), bytes.data() + pe, bytes.data() + pe + l);
   }
-  if (!TryCompressZstdFrame(packed, /*inner_tag=*/0U, /*inner_subtag=*/0U,
-                            level, out)) {
-    return false;
-  }
-  if (out->size() >= max_bytes) {
-    out->clear();
-    return false;
-  }
-  return true;
-#else
-  (void)bytes;
-  (void)ends;
-  (void)nulls;
-  (void)n;
-  (void)max_bytes;
-  (void)level;
-  return false;
-#endif
+  return TryCompressZstdFrame(packed, 0U, 0U, level, out) &&
+         !TooBig(out, max_bytes);
 }
-
-namespace {
-
-template <typename ByteT>
-bool DecodeZstdVarCharUnpackedImpl(std::span<const uint8_t> packed,
-                                   const uint8_t* nulls, uint32_t n,
-                                   std::vector<ByteT>* bytes_out,
-                                   std::vector<uint32_t>* ends_out,
-                                   bool lengths_only,
-                                   std::span<const uint32_t> selected_rows) {
-  ends_out->resize(n);
-  uint32_t* const ends_dst = ends_out->data();
-  const uint8_t* const base = packed.data();
-  const size_t packed_size = packed.size();
-  size_t pos = 0;
-
-  if (lengths_only) {
-    bytes_out->clear();
-    uint32_t total = 0;
-    for (uint32_t r = 0; r < n; ++r) {
-      uint32_t len = 0;
-      if (!ReadVarU32Fast(packed, &pos, &len) || len > packed_size - pos) {
-        return false;
-      }
-      if (nulls == nullptr || nulls[r] == 0) {
-        total += len;
-      }
-      pos += len;
-      ends_dst[r] = total;
-    }
-    return pos == packed_size;
-  }
-
-  if (!selected_rows.empty()) {
-    if (!ValidateSortedSelectedRows(selected_rows, n)) {
-      bytes_out->clear();
-      return false;
-    }
-    bytes_out->clear();
-    size_t sel_idx = 0;
-    uint32_t written = 0;
-    for (uint32_t r = 0; r < n; ++r) {
-      uint32_t len = 0;
-      if (!ReadVarU32Fast(packed, &pos, &len) || len > packed_size - pos) {
-        bytes_out->clear();
-        return false;
-      }
-      if (sel_idx < selected_rows.size() && selected_rows[sel_idx] == r) {
-        if ((nulls == nullptr || nulls[r] == 0) && len > 0) {
-          const size_t cur = bytes_out->size();
-          bytes_out->resize(cur + len);
-          std::memcpy(bytes_out->data() + cur, base + pos, len);
-          written += len;
-        }
-        ++sel_idx;
-      }
-      pos += len;
-      ends_dst[r] = written;
-    }
-    return pos == packed_size;
-  }
-
-  // Decoded bytes are always <= packed.size() (each row has >= 1 varint byte).
-  bytes_out->resize(packed_size);
-  ByteT* dst = bytes_out->data();
-  uint32_t written = 0;
-  for (uint32_t r = 0; r < n; ++r) {
-    uint32_t len = 0;
-    if (!ReadVarU32Fast(packed, &pos, &len) || len > packed_size - pos) {
-      bytes_out->clear();
-      return false;
-    }
-    if (nulls == nullptr || nulls[r] == 0) {
-      if (len > 0) {
-        std::memcpy(dst + written, base + pos, len);
-        written += len;
-      }
-    }
-    pos += len;
-    ends_dst[r] = written;
-  }
-  bytes_out->resize(written);
-  return pos == packed_size;
-}
-
-}  // namespace
 
 bool DecodeZstdVarChar(std::span<const uint8_t> encoded, const uint8_t* nulls,
                        uint32_t n, std::vector<char>* bytes_out,
                        std::vector<uint32_t>* ends_out) {
-  uint8_t tag = 0;
-  uint8_t subtag = 0;
   ZstdDecodedFrame frame;
-  if (!DecompressZstdFrameScoped(encoded, &tag, &subtag, &frame)) {
-    return false;
-  }
-  return DecodeZstdVarCharUnpackedImpl(frame.payload, nulls, n, bytes_out,
-                                       ends_out,
-                                       /*lengths_only=*/false, {});
+  return DecompressZstdFrameScoped(encoded, nullptr, nullptr, &frame) &&
+         DecodeZstdVarCharUnpackedImpl(frame.payload, nulls, n, bytes_out,
+                                       ends_out, false, {});
 }
 
 bool DecodeZstdVarCharUnpackedBytes(std::span<const uint8_t> packed,

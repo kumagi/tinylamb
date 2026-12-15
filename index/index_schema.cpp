@@ -165,23 +165,21 @@ Decoder& operator>>(Decoder& e, IndexSchema& idx) {
 }
 
 std::ostream& operator<<(std::ostream& o, const IndexSchema& rhs) {
-  o << rhs.name_ << " => [ Column: {";
-  for (size_t i = 0; i < rhs.key_.size(); ++i) {
-    if (0 < i) {
-      o << ", ";
-    }
-    o << rhs.key_[i];
-  }
-  o << "}";
-  if (!rhs.include_.empty()) {
-    o << " Include: {";
-    for (size_t i = 0; i < rhs.include_.size(); ++i) {
+  auto print_slots = [&](std::string_view label,
+                         const std::vector<slot_t>& slots) {
+    o << label << "{";
+    for (size_t i = 0; i < slots.size(); ++i) {
       if (0 < i) {
         o << ", ";
       }
-      o << rhs.include_[i];
+      o << slots[i];
     }
     o << "}";
+  };
+  o << rhs.name_ << " => [ ";
+  print_slots("Column: ", rhs.key_);
+  if (!rhs.include_.empty()) {
+    print_slots(" Include: ", rhs.include_);
   }
   o << " " << rhs.mode_ << "]";
   return o;
