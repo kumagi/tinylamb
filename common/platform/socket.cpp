@@ -20,9 +20,11 @@
 
 #ifdef TINYLAMB_OS_WINDOWS
 #include <algorithm>
+#include <array>
 #include <climits>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 
 #include "common/log_message.hpp"
 #else
@@ -52,44 +54,43 @@ void EnsureWinsockInitialized() {
 }
 
 int TranslateWsaError(int wsa_err) {
-  switch (wsa_err) {
-    case 0:
-      return 0;
-    case WSAEWOULDBLOCK:
-      return EAGAIN;
-    case WSAEINTR:
-      return EINTR;
-    case WSAECONNRESET:
-      return ECONNRESET;
-    case WSAECONNABORTED:
-      return ECONNABORTED;
-    case WSAENOTCONN:
-      return ENOTCONN;
-    case WSAESHUTDOWN:
-      return EPIPE;
-    case WSAETIMEDOUT:
-      return ETIMEDOUT;
-    case WSAEINVAL:
-      return EINVAL;
-    case WSAEMFILE:
-      return EMFILE;
-    case WSAENOBUFS:
-      return ENOBUFS;
-    case WSAEADDRINUSE:
-      return EADDRINUSE;
-    case WSAEADDRNOTAVAIL:
-      return EADDRNOTAVAIL;
-    case WSAECONNREFUSED:
-      return ECONNREFUSED;
-    case WSAEBADF:
-    case WSAENOTSOCK:
-      return EBADF;
-    default:
-      return EIO;
+  if (wsa_err == 0) {
+    return 0;
   }
+  static constexpr std::array<std::pair<int, int>, 15> kMap{
+      {{WSAEWOULDBLOCK, EAGAIN},
+       {WSAEINTR, EINTR},
+       {WSAECONNRESET, ECONNRESET},
+       {WSAECONNABORTED, ECONNABORTED},
+       {WSAENOTCONN, ENOTCONN},
+       {WSAESHUTDOWN, EPIPE},
+       {WSAETIMEDOUT, ETIMEDOUT},
+       {WSAEINVAL, EINVAL},
+       {WSAEMFILE, EMFILE},
+       {WSAENOBUFS, ENOBUFS},
+       {WSAEADDRINUSE, EADDRINUSE},
+       {WSAEADDRNOTAVAIL, EADDRNOTAVAIL},
+       {WSAECONNREFUSED, ECONNREFUSED},
+       {WSAEBADF, EBADF},
+       {WSAENOTSOCK, EBADF}}};
+  for (const auto& [wsa, posix] : kMap) {
+    if (wsa == wsa_err) {
+      return posix;
+    }
+  }
+  return EIO;
 }
 
 void SetErrnoFromWsa() { errno = TranslateWsaError(::WSAGetLastError()); }
+
+int WsaFail() {
+  SetErrnoFromWsa();
+  return -1;
+}
+
+int CapWinLen(size_t size) {
+  return static_cast<int>(std::min<size_t>(size, INT_MAX));
+}
 
 std::mutex& SocketFlagsMutex() {
   static std::mutex mu;
@@ -97,47 +98,38 @@ std::mutex& SocketFlagsMutex() {
 }
 
 // Keyed by the lossless SocketFd (signed, pointer-sized on Win64), never by a
-// truncated `int`. Two distinct SOCKET handles can share the same low 32 bits;
-// using int here would collide them and make CloseSocket erase/close the wrong
-// entry.
+// truncated `int` to avoid low-32-bit handle collisions.
 std::unordered_map<SocketFd, FdFlags>& SocketFlagsMap() {
   static std::unordered_map<SocketFd, FdFlags> map;
   return map;
 }
 
+SocketFd AbortWinSocket(SOCKET s) {
+  SetErrnoFromWsa();
+  const int saved = errno;
+  {
+    std::scoped_lock lock(SocketFlagsMutex());
+    ::closesocket(s);
+    SocketFlagsMap().erase(static_cast<SocketFd>(s));
+  }
+  errno = saved;
+  return -1;
+}
+
 SocketFd ApplyWinSocketFlags(SOCKET s, FdFlags flags) {
   if (s == INVALID_SOCKET) {
-    SetErrnoFromWsa();
-    return -1;
+    return WsaFail();
   }
   const HANDLE handle = reinterpret_cast<HANDLE>(s);
   if (!::SetHandleInformation(handle, HANDLE_FLAG_INHERIT,
                               flags.close_on_exec ? 0 : HANDLE_FLAG_INHERIT)) {
-    SetErrnoFromWsa();
-    const int saved = errno;
-    {
-      std::scoped_lock lock(SocketFlagsMutex());
-      ::closesocket(s);
-      SocketFlagsMap().erase(static_cast<SocketFd>(s));
-    }
-    errno = saved;
-    return -1;
+    return AbortWinSocket(s);
   }
   u_long nonbio = flags.nonblocking ? 1UL : 0UL;
   if (::ioctlsocket(s, FIONBIO, &nonbio) != 0) {
-    SetErrnoFromWsa();
-    const int saved = errno;
-    {
-      std::scoped_lock lock(SocketFlagsMutex());
-      ::closesocket(s);
-      SocketFlagsMap().erase(static_cast<SocketFd>(s));
-    }
-    errno = saved;
-    return -1;
+    return AbortWinSocket(s);
   }
   // Keep every bit of the native SOCKET handle (UINT_PTR / 64-bit on Win64).
-  // static_cast<int>(s) used to truncate it, yielding a negative or aliased
-  // fd that could identify a different socket on close/poll.
   const SocketFd fd = static_cast<SocketFd>(s);
   {
     std::scoped_lock lock(SocketFlagsMutex());
@@ -145,6 +137,23 @@ SocketFd ApplyWinSocketFlags(SOCKET s, FdFlags flags) {
   }
   return fd;
 }
+
+struct ScopedWinSocket {
+  SocketFd fd{kInvalidSocketFd};
+  explicit ScopedWinSocket(SocketFd s) : fd(s) {}
+  ScopedWinSocket(const ScopedWinSocket&) = delete;
+  ScopedWinSocket& operator=(const ScopedWinSocket&) = delete;
+  ScopedWinSocket(ScopedWinSocket&&) = delete;
+  ScopedWinSocket& operator=(ScopedWinSocket&&) = delete;
+  ~ScopedWinSocket() {
+    if (IsValidSocketFd(fd)) {
+      const int saved = errno;
+      CloseSocket(fd);
+      errno = saved;
+    }
+  }
+  SocketFd Release() { return std::exchange(fd, kInvalidSocketFd); }
+};
 
 const bool kAutoInitWinsock = []() {
   EnsureWinsockInitialized();
@@ -157,94 +166,64 @@ void EnsureSocketSubsystemInitialized() { EnsureWinsockInitialized(); }
 
 SocketFd OpenSocket(int domain, int type, int protocol, FdFlags flags) {
   EnsureWinsockInitialized();
-  const SOCKET s = ::socket(domain, type, protocol);
-  return ApplyWinSocketFlags(s, flags);
+  return ApplyWinSocketFlags(::socket(domain, type, protocol), flags);
 }
 
 SocketFd AcceptSocket(SocketFd listener, FdFlags flags) {
   EnsureWinsockInitialized();
-  const SOCKET accepted =
-      ::accept(static_cast<SOCKET>(listener), nullptr, nullptr);
-  return ApplyWinSocketFlags(accepted, flags);
+  return ApplyWinSocketFlags(
+      ::accept(static_cast<SOCKET>(listener), nullptr, nullptr), flags);
 }
 
 int OpenPipe(std::array<SocketFd, 2>& fds, FdFlags flags) {
   EnsureWinsockInitialized();
-  const SocketFd listener = OpenSocket(
-      AF_INET, SOCK_STREAM, 0, {.nonblocking = false, .close_on_exec = true});
-  if (!IsValidSocketFd(listener)) return -1;
+  ScopedWinSocket listener(OpenSocket(
+      AF_INET, SOCK_STREAM, 0, {.nonblocking = false, .close_on_exec = true}));
+  if (!IsValidSocketFd(listener.fd)) {
+    return -1;
+  }
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
   addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  addr.sin_port = 0;
   socklen_t addr_len = sizeof(addr);
-  if (::bind(static_cast<SOCKET>(listener), reinterpret_cast<sockaddr*>(&addr),
-             sizeof(addr)) != 0 ||
-      ::listen(static_cast<SOCKET>(listener), 1) != 0 ||
-      ::getsockname(static_cast<SOCKET>(listener),
-                    reinterpret_cast<sockaddr*>(&addr), &addr_len) != 0) {
-    SetErrnoFromWsa();
-    const int saved = errno;
-    CloseSocket(listener);
-    errno = saved;
-    return -1;
+  auto* sa = reinterpret_cast<sockaddr*>(&addr);
+  const auto lsock = static_cast<SOCKET>(listener.fd);
+  if (::bind(lsock, sa, sizeof(addr)) != 0 || ::listen(lsock, 1) != 0 ||
+      ::getsockname(lsock, sa, &addr_len) != 0) {
+    return WsaFail();
   }
-  const SocketFd write_end =
+  ScopedWinSocket write_end(
       OpenSocket(AF_INET, SOCK_STREAM, 0,
-                 {.nonblocking = false, .close_on_exec = flags.close_on_exec});
-  if (!IsValidSocketFd(write_end)) {
-    const int saved = errno;
-    CloseSocket(listener);
-    errno = saved;
+                 {.nonblocking = false, .close_on_exec = flags.close_on_exec}));
+  if (!IsValidSocketFd(write_end.fd)) {
     return -1;
   }
-  // A blocking Winsock connect() has no guaranteed bound. If loopback is down
-  // or firewalled, Waker::Open() would hang forever, so give it a deadline.
+  // Give loopback connect() a deadline so firewalled loopback cannot hang.
   constexpr int kConnectTimeoutMs = 5000;
-  if (SetSocketTimeout(write_end, SO_SNDTIMEO, kConnectTimeoutMs) < 0) {
-    const int saved = errno;
-    CloseSocket(write_end);
-    CloseSocket(listener);
-    errno = saved;
+  if (SetSocketTimeout(write_end.fd, SO_SNDTIMEO, kConnectTimeoutMs) < 0) {
     return -1;
   }
-  if (::connect(static_cast<SOCKET>(write_end),
-                reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-    SetErrnoFromWsa();
-    const int saved = errno;
-    CloseSocket(write_end);
-    CloseSocket(listener);
-    errno = saved;
+  if (::connect(static_cast<SOCKET>(write_end.fd), sa, sizeof(addr)) != 0) {
+    return WsaFail();
+  }
+  (void)SetSocketTimeout(write_end.fd, SO_SNDTIMEO, 0);
+  ScopedWinSocket read_end(AcceptSocket(listener.fd, flags));
+  if (!IsValidSocketFd(read_end.fd)) {
     return -1;
   }
-  // Waker traffic is tiny; it must not inherit the connect deadline.
-  (void)SetSocketTimeout(write_end, SO_SNDTIMEO, 0);
-  const SocketFd read_end = AcceptSocket(listener, flags);
-  CloseSocket(listener);
-  if (!IsValidSocketFd(read_end)) {
-    const int saved = errno;
-    CloseSocket(write_end);
-    errno = saved;
-    return -1;
-  }
+  (void)CloseSocket(listener.Release());
+  // ApplyWinSocketFlags closes write_end itself on failure, so release first.
+  const SocketFd raw_write = write_end.Release();
   if (!IsValidSocketFd(
-          ApplyWinSocketFlags(static_cast<SOCKET>(write_end), flags))) {
-    const int saved = errno;
-    CloseSocket(read_end);
-    errno = saved;
+          ApplyWinSocketFlags(static_cast<SOCKET>(raw_write), flags))) {
     return -1;
   }
-  const int nodelay = 1;
-  if (SetSocketOptInt(read_end, IPPROTO_TCP, TCP_NODELAY, nodelay) < 0 ||
-      SetSocketOptInt(write_end, IPPROTO_TCP, TCP_NODELAY, nodelay) < 0) {
-    const int saved = errno;
-    CloseSocket(read_end);
-    CloseSocket(write_end);
-    errno = saved;
+  write_end.fd = raw_write;
+  if (SetSocketOptInt(read_end.fd, IPPROTO_TCP, TCP_NODELAY, 1) < 0 ||
+      SetSocketOptInt(write_end.fd, IPPROTO_TCP, TCP_NODELAY, 1) < 0) {
     return -1;
   }
-  fds[0] = read_end;
-  fds[1] = write_end;
+  fds = {read_end.Release(), write_end.Release()};
   return 0;
 }
 
@@ -253,74 +232,45 @@ int CloseSocket(SocketFd fd) {
     errno = EBADF;
     return -1;
   }
-  // Hold SocketFlagsMutex() across closesocket + erase so a concurrent
-  // OpenSocket/AcceptSocket that reuses the handle value cannot insert its new
-  // flags before this close removes the old entry.
+  // Hold SocketFlagsMutex() across closesocket + erase to prevent handle-reuse
+  // races against concurrent OpenSocket/AcceptSocket calls.
   std::scoped_lock lock(SocketFlagsMutex());
   if (::closesocket(static_cast<SOCKET>(fd)) != 0) {
-    SetErrnoFromWsa();
-    return -1;
+    return WsaFail();
   }
   SocketFlagsMap().erase(fd);
   return 0;
 }
 
 ssize_t RecvSocket(SocketFd fd, void* data, size_t size, int flags) {
-  // Winsock's length parameter is an int; cap instead of narrowing so a
-  // >INT_MAX buffer cannot wrap into a negative / short read.
-  const int capped = static_cast<int>(std::min<size_t>(size, INT_MAX));
-  const int got =
-      ::recv(static_cast<SOCKET>(fd), static_cast<char*>(data), capped, flags);
-  if (got == SOCKET_ERROR) {
-    SetErrnoFromWsa();
-    return -1;
-  }
-  return got;
+  const int got = ::recv(static_cast<SOCKET>(fd), static_cast<char*>(data),
+                         CapWinLen(size), flags);
+  return got == SOCKET_ERROR ? WsaFail() : got;
 }
 
 ssize_t SendNoSignal(SocketFd fd, const void* data, size_t size,
                      int extra_flags) {
-  // Winsock's length parameter is an int; cap instead of narrowing so a
-  // >INT_MAX buffer cannot wrap into a negative / short send (the POSIX
-  // branch passes size_t through unchanged). Pass extra_flags through as-is:
-  // MSG_DONTWAIT is 0 on Windows, so there is nothing to strip, and keeping
-  // it preserves the same contract on both platforms.
-  const int capped = static_cast<int>(std::min<size_t>(size, INT_MAX));
   const int sent =
-      ::send(static_cast<SOCKET>(fd), static_cast<const char*>(data), capped,
-             kSendNoSignal | extra_flags);
-  if (sent == SOCKET_ERROR) {
-    SetErrnoFromWsa();
-    return -1;
-  }
-  return sent;
+      ::send(static_cast<SOCKET>(fd), static_cast<const char*>(data),
+             CapWinLen(size), kSendNoSignal | extra_flags);
+  return sent == SOCKET_ERROR ? WsaFail() : sent;
 }
 
 int ShutdownSocket(SocketFd fd, int how) {
-  if (::shutdown(static_cast<SOCKET>(fd), how) != 0) {
-    SetErrnoFromWsa();
-    return -1;
-  }
-  return 0;
+  return ::shutdown(static_cast<SOCKET>(fd), how) != 0 ? WsaFail() : 0;
 }
 
 int PollSockets(pollfd* fds, size_t nfds, int timeout_ms) {
   EnsureWinsockInitialized();
   const int rc = ::WSAPoll(fds, static_cast<ULONG>(nfds), timeout_ms);
-  if (rc == SOCKET_ERROR) {
-    SetErrnoFromWsa();
-    return -1;
-  }
-  return rc;
+  return rc == SOCKET_ERROR ? WsaFail() : rc;
 }
 
 int SetSocketOptInt(SocketFd fd, int level, int optname, int value) {
-  if (::setsockopt(static_cast<SOCKET>(fd), level, optname,
-                   reinterpret_cast<const char*>(&value), sizeof(value)) != 0) {
-    SetErrnoFromWsa();
-    return -1;
-  }
-  return 0;
+  return ::setsockopt(static_cast<SOCKET>(fd), level, optname,
+                      reinterpret_cast<const char*>(&value), sizeof(value)) != 0
+             ? WsaFail()
+             : 0;
 }
 
 int SetSocketTimeout(SocketFd fd, int optname, int timeout_ms) {
@@ -330,12 +280,10 @@ int SetSocketTimeout(SocketFd fd, int optname, int timeout_ms) {
   }
   // Winsock treats DWORD 0 as "no timeout" (infinite wait), not "no wait".
   const DWORD val = static_cast<DWORD>(timeout_ms);
-  if (::setsockopt(static_cast<SOCKET>(fd), SOL_SOCKET, optname,
-                   reinterpret_cast<const char*>(&val), sizeof(val)) != 0) {
-    SetErrnoFromWsa();
-    return -1;
-  }
-  return 0;
+  return ::setsockopt(static_cast<SOCKET>(fd), SOL_SOCKET, optname,
+                      reinterpret_cast<const char*>(&val), sizeof(val)) != 0
+             ? WsaFail()
+             : 0;
 }
 
 bool IsCloseOnExec(SocketFd fd) {
@@ -359,39 +307,49 @@ bool IsNonBlocking(SocketFd fd) {
 
 namespace {
 
-#ifndef __linux__
+bool HasFcntlBit(SocketFd fd, int cmd, int bit) {
+  const int flags = ::fcntl(fd, cmd);
+  return flags != -1 && (flags & bit) != 0;
+}
+
+#ifdef __linux__
+int FlagBits(FdFlags flags, int nonblock_bit, int cloexec_bit) {
+  return (flags.nonblocking ? nonblock_bit : 0) |
+         (flags.close_on_exec ? cloexec_bit : 0);
+}
+#else
+bool SetFcntlBit(int fd, int get_cmd, int set_cmd, int bit) {
+  const int cur = ::fcntl(fd, get_cmd);
+  return cur >= 0 && ::fcntl(fd, set_cmd, cur | bit) == 0;
+}
+
 // Applies `flags` to an already-created descriptor. On failure closes `fd`
 // (preserving errno) and returns -1.
 int ApplyFlags(int fd, FdFlags flags) {
-  if (flags.close_on_exec) {
-    const int fd_flags = ::fcntl(fd, F_GETFD);
-    if (fd_flags < 0 || ::fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC) != 0) {
-      const int saved = errno;
-      ::close(fd);
-      errno = saved;
-      return -1;
-    }
+  if (fd < 0) {
+    return -1;
   }
-  if (flags.nonblocking) {
-    const int status = ::fcntl(fd, F_GETFL);
-    if (status < 0 || ::fcntl(fd, F_SETFL, status | O_NONBLOCK) != 0) {
-      const int saved = errno;
-      ::close(fd);
-      errno = saved;
-      return -1;
-    }
+  const bool ok =
+      (!flags.close_on_exec || SetFcntlBit(fd, F_GETFD, F_SETFD, FD_CLOEXEC)) &&
+      (!flags.nonblocking || SetFcntlBit(fd, F_GETFL, F_SETFL, O_NONBLOCK));
+  if (!ok) {
+    const int saved = errno;
+    ::close(fd);
+    errno = saved;
+    return -1;
   }
   return fd;
 }
 #endif
 
-void DisableSigPipe(int fd) {
+int FinishSocket(int fd) {
 #ifdef SO_NOSIGPIPE
-  const int enabled = 1;
-  (void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
-#else
-  (void)fd;
+  if (fd >= 0) {
+    const int enabled = 1;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
+  }
 #endif
+  return fd;
 }
 
 }  // namespace
@@ -400,72 +358,43 @@ void EnsureSocketSubsystemInitialized() {}
 
 SocketFd OpenSocket(int domain, int type, int protocol, FdFlags flags) {
 #ifdef __linux__
-  if (flags.nonblocking) {
-    type |= SOCK_NONBLOCK;
-  }
-  if (flags.close_on_exec) {
-    type |= SOCK_CLOEXEC;
-  }
-  const int fd = ::socket(domain, type, protocol);
+  return FinishSocket(::socket(
+      domain, type | FlagBits(flags, SOCK_NONBLOCK, SOCK_CLOEXEC), protocol));
 #else
-  const int created = ::socket(domain, type, protocol);
-  const int fd = created < 0 ? -1 : ApplyFlags(created, flags);
+  return FinishSocket(ApplyFlags(::socket(domain, type, protocol), flags));
 #endif
-  if (fd >= 0) {
-    DisableSigPipe(fd);
-  }
-  return fd;
 }
 
 SocketFd AcceptSocket(SocketFd listener, FdFlags flags) {
 #ifdef __linux__
-  int accept_flags = 0;
-  if (flags.nonblocking) {
-    accept_flags |= SOCK_NONBLOCK;
-  }
-  if (flags.close_on_exec) {
-    accept_flags |= SOCK_CLOEXEC;
-  }
-  const int fd = ::accept4(listener, nullptr, nullptr, accept_flags);
+  return FinishSocket(::accept4(listener, nullptr, nullptr,
+                                FlagBits(flags, SOCK_NONBLOCK, SOCK_CLOEXEC)));
 #else
-  // BSD accept(2) inherits O_NONBLOCK from the listener; normalize to the
-  // requested state either way.
-  const int accepted = ::accept(listener, nullptr, nullptr);
-  int fd = accepted < 0 ? -1 : ApplyFlags(accepted, flags);
+  // BSD accept(2) inherits O_NONBLOCK from the listener; normalize either way.
+  const int fd = ApplyFlags(::accept(listener, nullptr, nullptr), flags);
   if (fd >= 0 && !flags.nonblocking) {
-    const int status = ::fcntl(fd, F_GETFL);
-    if (status >= 0) (void)::fcntl(fd, F_SETFL, status & ~O_NONBLOCK);
+    if (const int status = ::fcntl(fd, F_GETFL); status >= 0) {
+      (void)::fcntl(fd, F_SETFL, status & ~O_NONBLOCK);
+    }
   }
+  return FinishSocket(fd);
 #endif
-  if (fd >= 0) {
-    DisableSigPipe(fd);
-  }
-  return fd;
 }
 
 int OpenPipe(std::array<SocketFd, 2>& fds, FdFlags flags) {
 #ifdef __linux__
-  int pipe_flags = 0;
-  if (flags.nonblocking) {
-    pipe_flags |= O_NONBLOCK;
-  }
-  if (flags.close_on_exec) {
-    pipe_flags |= O_CLOEXEC;
-  }
-  return ::pipe2(fds.data(), pipe_flags);
+  return ::pipe2(fds.data(), FlagBits(flags, O_NONBLOCK, O_CLOEXEC));
 #else
-  if (::pipe(fds.data()) != 0) return -1;
-  if (ApplyFlags(fds[0], flags) < 0) {
-    const int saved = errno;
-    ::close(fds[1]);
-    errno = saved;
+  if (::pipe(fds.data()) != 0) {
     return -1;
   }
-  if (ApplyFlags(fds[1], flags) < 0) {
-    const int saved = errno;
-    ::close(fds[0]);
-    errno = saved;
-    return -1;
+  for (int i = 0; i < 2; ++i) {
+    if (ApplyFlags(fds[i], flags) < 0) {
+      const int saved = errno;
+      ::close(fds[1 - i]);
+      errno = saved;
+      return -1;
+    }
   }
   return 0;
 #endif
@@ -492,25 +421,17 @@ int SetSocketTimeout(SocketFd fd, int optname, int timeout_ms) {
     errno = EINVAL;
     return -1;
   }
-  // timeval{0, 0} means "no timeout" (infinite wait), matching Winsock's
-  // DWORD 0. Reject negative values above instead of clamping them into an
-  // accidental infinite wait.
+  // timeval{0, 0} means "no timeout" (infinite wait), matching Winsock's DWORD
+  // 0.
   timeval tv{};
   tv.tv_sec = timeout_ms / 1000;
   tv.tv_usec = static_cast<decltype(tv.tv_usec)>(timeout_ms % 1000) * 1000;
   return ::setsockopt(fd, SOL_SOCKET, optname, &tv, sizeof(tv));
 }
 
-bool IsCloseOnExec(SocketFd fd) {
-  const int flags = ::fcntl(fd, F_GETFD);
-  // fcntl returns -1 on a bad fd; -1 & FD_CLOEXEC would masquerade as set.
-  return flags != -1 && (flags & FD_CLOEXEC) != 0;
-}
+bool IsCloseOnExec(SocketFd fd) { return HasFcntlBit(fd, F_GETFD, FD_CLOEXEC); }
 
-bool IsNonBlocking(SocketFd fd) {
-  const int flags = ::fcntl(fd, F_GETFL);
-  return flags != -1 && (flags & O_NONBLOCK) != 0;
-}
+bool IsNonBlocking(SocketFd fd) { return HasFcntlBit(fd, F_GETFL, O_NONBLOCK); }
 
 ssize_t SendNoSignal(SocketFd fd, const void* data, size_t size,
                      int extra_flags) {

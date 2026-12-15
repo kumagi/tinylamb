@@ -2,17 +2,18 @@
 #ifndef TINYLAMB_DIGEST_HPP
 #define TINYLAMB_DIGEST_HPP
 
-// Self-contained MD5 / SHA-1 / SHA-256 / SHA-512 implementations backing the
-// GoogleSQL hashing functions (MD5(), SHA1(), SHA256(), SHA512()).  Raw
-// digests are returned as byte strings; TO_HEX() performs the encoding.
+// Self-contained MD5 / SHA-1 / SHA-256 / SHA-512 / FarmHash64 digests.
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 
 namespace tinylamb::digest {
 
@@ -33,14 +34,6 @@ inline std::string ToHex(std::string_view raw) {
 
 namespace detail {
 
-template <size_t BlockSize, size_t LengthOffset>
-std::string_view Padding(size_t buffered) {
-  static constexpr std::array<char, BlockSize> padding{'\x80'};
-  const size_t size =
-      ((BlockSize + LengthOffset - buffered - 1) % BlockSize) + 1;
-  return {padding.data(), size};
-}
-
 struct Sha512BitLength {
   uint64_t high{0};
   uint64_t low{0};
@@ -52,12 +45,36 @@ struct Sha512BitLength {
   }
 };
 
-template <typename Derived, size_t BlockSize>
+template <std::endian Endian, typename T>
+inline T Fetch(const char* p) noexcept {
+  T r = 0;
+  std::memcpy(&r, p, sizeof(r));
+  if constexpr (std::endian::native != Endian) {
+    if constexpr (sizeof(T) == 8) {
+      r = __builtin_bswap64(r);
+    } else {
+      r = __builtin_bswap32(r);
+    }
+  }
+  return r;
+}
+
+template <typename Derived, size_t BlockSize, bool BigEndian, typename Word,
+          size_t Words, bool IsSha512 = false>
 class BlockDigestMixin {
  public:
+  void Init() {
+    h_ = Derived::kInitH;
+    len_ = {};
+    buffer_.clear();
+  }
+
   void Update(std::string_view data) {
-    auto& self = static_cast<Derived&>(*this);
-    self.AddBytes(data.size());
+    if constexpr (IsSha512) {
+      len_.AddBytes(data.size());
+    } else {
+      len_ += data.size();
+    }
     size_t pos = 0;
     if (!buffer_.empty()) {
       const size_t take =
@@ -65,48 +82,55 @@ class BlockDigestMixin {
       buffer_.append(data.substr(0, take));
       pos = take;
       if (buffer_.size() == BlockSize) {
-        self.Block(buffer_.data());
+        static_cast<Derived&>(*this).Block(buffer_.data());
         buffer_.clear();
       }
     }
     while (pos + BlockSize <= data.size()) {
-      self.Block(data.data() + pos);
+      static_cast<Derived&>(*this).Block(data.data() + pos);
       pos += BlockSize;
     }
     buffer_.append(data.substr(pos));
   }
 
-  // Snapshot the digest without consuming the accumulated input.
   [[nodiscard]] std::string Finalize() const {
-    Derived snapshot = static_cast<const Derived&>(*this);
-    return snapshot.FinalizeInPlace();
+    Derived snap = static_cast<const Derived&>(*this);
+    const auto len = snap.len_;
+    static constexpr std::array<char, BlockSize> kPad{'\x80'};
+    const size_t pad_bytes =
+        ((BlockSize + (BlockSize - sizeof(uint64_t) * (IsSha512 ? 2 : 1)) -
+          snap.buffer_.size() - 1) %
+         BlockSize) +
+        1;
+    snap.Update({kPad.data(), pad_bytes});
+    auto append_word = [&](uint64_t val) {
+      for (size_t i = 0; i < sizeof(uint64_t); ++i) {
+        const size_t shift = (BigEndian ? (sizeof(uint64_t) - 1 - i) : i) * 8;
+        snap.buffer_.push_back(static_cast<char>((val >> shift) & 0xFF));
+      }
+    };
+    if constexpr (IsSha512) {
+      append_word(len.high);
+      append_word(len.low);
+    } else {
+      append_word(len * 8);
+    }
+    snap.Block(snap.buffer_.data());
+    snap.buffer_.clear();
+    std::string out(Words * sizeof(Word), '\0');
+    for (size_t w = 0; w < Words; ++w) {
+      for (size_t i = 0; i < sizeof(Word); ++i) {
+        const size_t shift = (BigEndian ? (sizeof(Word) - 1 - i) : i) * 8;
+        out[(w * sizeof(Word)) + i] =
+            static_cast<char>((snap.h_[w] >> shift) & 0xFF);
+      }
+    }
+    return out;
   }
 
  protected:
-  template <typename Word, size_t Words>
-  void EncodeWordsBe(const std::array<Word, Words>& state, std::string* out) {
-    out->resize(Words * sizeof(Word));
-    for (size_t w = 0; w < Words; ++w) {
-      for (size_t i = 0; i < sizeof(Word); ++i) {
-        (*out)[(w * sizeof(Word)) + i] = static_cast<char>(
-            (state[w] >> ((sizeof(Word) - 1 - i) * 8)) & 0xFF);
-      }
-    }
-  }
-
-  static uint32_t LoadBe32(const char* p) noexcept {
-    return (static_cast<uint32_t>(static_cast<uint8_t>(p[0])) << 24) |
-           (static_cast<uint32_t>(static_cast<uint8_t>(p[1])) << 16) |
-           (static_cast<uint32_t>(static_cast<uint8_t>(p[2])) << 8) |
-           static_cast<uint32_t>(static_cast<uint8_t>(p[3]));
-  }
-
-  void AppendBe64(uint64_t val) {
-    for (int i = 7; i >= 0; --i) {
-      buffer_.push_back(static_cast<char>((val >> (8 * i)) & 0xFF));
-    }
-  }
-
+  std::array<Word, Words> h_{Derived::kInitH};
+  std::conditional_t<IsSha512, Sha512BitLength, uint64_t> len_{};
   std::string buffer_;
 };
 
@@ -117,43 +141,50 @@ inline std::string OneShotDigest(std::string_view data) {
   return h.Finalize();
 }
 
+template <typename Word, size_t Rounds, int R0, int R1, int S0, int R2, int R3,
+          int S1, int A0, int A1, int A2, int E0, int E1, int E2>
+inline void Sha2Block(std::array<Word, 8>& state,
+                      const std::array<Word, Rounds>& kK, const char* p) {
+  std::array<Word, Rounds> w{};
+  for (size_t i = 0; i < 16; ++i) {
+    w[i] = Fetch<std::endian::big, Word>(p + (i * sizeof(Word)));
+  }
+  for (size_t i = 16; i < Rounds; ++i) {
+    const Word s0 =
+        std::rotr(w[i - 15], R0) ^ std::rotr(w[i - 15], R1) ^ (w[i - 15] >> S0);
+    const Word s1 =
+        std::rotr(w[i - 2], R2) ^ std::rotr(w[i - 2], R3) ^ (w[i - 2] >> S1);
+    w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+  }
+  auto [a, b, c, d, e, f, g, h] = state;
+  for (size_t i = 0; i < Rounds; ++i) {
+    const Word se = std::rotr(e, E0) ^ std::rotr(e, E1) ^ std::rotr(e, E2);
+    const Word ch = (e & f) ^ (~e & g);
+    const Word t1 = h + se + ch + kK[i] + w[i];
+    const Word sa = std::rotr(a, A0) ^ std::rotr(a, A1) ^ std::rotr(a, A2);
+    const Word maj = (a & b) ^ (a & c) ^ (b & c);
+    h = g;
+    g = f;
+    f = e;
+    e = d + t1;
+    d = c;
+    c = b;
+    b = a;
+    a = t1 + sa + maj;
+  }
+  const std::array<Word, 8> delta = {a, b, c, d, e, f, g, h};
+  for (size_t i = 0; i < 8; ++i) {
+    state[i] += delta[i];
+  }
+}
+
 }  // namespace detail
 
-// ---------------------------------------------------------------- MD5 ----
-class Md5 : public detail::BlockDigestMixin<Md5, 64> {
- public:
-  Md5() { Init(); }
-  void Init() {
-    a_ = 0x67452301;
-    b_ = 0xefcdab89;
-    c_ = 0x98badcfe;
-    d_ = 0x10325476;
-    total_ = 0;
-    buffer_.clear();
-  }
-
+class Md5 : public detail::BlockDigestMixin<Md5, 64, false, uint32_t, 4> {
  private:
-  friend class detail::BlockDigestMixin<Md5, 64>;
-  void AddBytes(uint64_t bytes) noexcept { total_ += bytes; }
-  std::string FinalizeInPlace() {
-    const uint64_t bits = total_ * 8;
-    Update(detail::Padding<64, 56>(buffer_.size()));
-    for (int i = 0; i < 8; ++i) {
-      buffer_.push_back(static_cast<char>((bits >> (8 * i)) & 0xFF));
-    }
-    Block(buffer_.data());
-    buffer_.clear();
-    std::string out(16, '\0');
-    for (int i = 0; i < 4; ++i) {
-      const auto k = static_cast<size_t>(i);
-      out[k] = static_cast<char>((a_ >> (8 * i)) & 0xFF);
-      out[4 + k] = static_cast<char>((b_ >> (8 * i)) & 0xFF);
-      out[8 + k] = static_cast<char>((c_ >> (8 * i)) & 0xFF);
-      out[12 + k] = static_cast<char>((d_ >> (8 * i)) & 0xFF);
-    }
-    return out;
-  }
-  static uint32_t Rotl(uint32_t v, int s) { return (v << s) | (v >> (32 - s)); }
+  friend detail::BlockDigestMixin<Md5, 64, false, uint32_t, 4>;
+  static constexpr std::array<uint32_t, 4> kInitH = {0x67452301, 0xefcdab89,
+                                                     0x98badcfe, 0x10325476};
   void Block(const char* p) {
     static constexpr std::array<uint32_t, 64> kK = {
         0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a,
@@ -174,13 +205,9 @@ class Md5 : public detail::BlockDigestMixin<Md5, 64> {
         6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21};
     std::array<uint32_t, 16> m{};
     for (size_t i = 0; i < 16; ++i) {
-      m[i] =
-          static_cast<uint8_t>(p[i * 4]) |
-          (static_cast<uint32_t>(static_cast<uint8_t>(p[(i * 4) + 1])) << 8) |
-          (static_cast<uint32_t>(static_cast<uint8_t>(p[(i * 4) + 2])) << 16) |
-          (static_cast<uint32_t>(static_cast<uint8_t>(p[(i * 4) + 3])) << 24);
+      m[i] = detail::Fetch<std::endian::little, uint32_t>(p + (i * 4));
     }
-    uint32_t a = a_, b = b_, c = c_, d = d_;
+    auto [a, b, c, d] = h_;
     for (size_t i = 0; i < 64; ++i) {
       uint32_t f = 0;
       size_t g = 0;
@@ -200,55 +227,30 @@ class Md5 : public detail::BlockDigestMixin<Md5, 64> {
       const uint32_t tmp = d;
       d = c;
       c = b;
-      b = b + Rotl(a + f + kK[i] + m[g], kS[i]);
+      b = b + std::rotl(a + f + kK[i] + m[g], kS[i]);
       a = tmp;
     }
-    a_ += a;
-    b_ += b;
-    c_ += c;
-    d_ += d;
+    h_[0] += a;
+    h_[1] += b;
+    h_[2] += c;
+    h_[3] += d;
   }
-  uint32_t a_{}, b_{}, c_{}, d_{};
-  uint64_t total_{0};
 };
 
-inline std::string Md5Digest(std::string_view data) {
-  return detail::OneShotDigest<Md5>(data);
-}
-
-// --------------------------------------------------------------- SHA1 ----
-class Sha1 : public detail::BlockDigestMixin<Sha1, 64> {
- public:
-  Sha1() { Init(); }
-  void Init() {
-    h_ = {0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0};
-    total_ = 0;
-    buffer_.clear();
-  }
-
+class Sha1 : public detail::BlockDigestMixin<Sha1, 64, true, uint32_t, 5> {
  private:
-  friend class detail::BlockDigestMixin<Sha1, 64>;
-  void AddBytes(uint64_t bytes) noexcept { total_ += bytes; }
-  std::string FinalizeInPlace() {
-    const uint64_t bits = total_ * 8;
-    Update(detail::Padding<64, 56>(buffer_.size()));
-    AppendBe64(bits);
-    Block(buffer_.data());
-    buffer_.clear();
-    std::string out;
-    EncodeWordsBe(h_, &out);
-    return out;
-  }
-  static uint32_t Rotl(uint32_t v, int s) { return (v << s) | (v >> (32 - s)); }
+  friend detail::BlockDigestMixin<Sha1, 64, true, uint32_t, 5>;
+  static constexpr std::array<uint32_t, 5> kInitH = {
+      0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0};
   void Block(const char* p) {
     std::array<uint32_t, 80> w{};
     for (size_t i = 0; i < 16; ++i) {
-      w[i] = LoadBe32(p + (i * 4));
+      w[i] = detail::Fetch<std::endian::big, uint32_t>(p + (i * 4));
     }
     for (size_t i = 16; i < 80; ++i) {
-      w[i] = Rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+      w[i] = std::rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
     }
-    uint32_t a = h_[0], b = h_[1], c = h_[2], d = h_[3], e = h_[4];
+    auto [a, b, c, d, e] = h_;
     for (size_t i = 0; i < 80; ++i) {
       uint32_t f = 0, k = 0;
       if (i < 20) {
@@ -264,10 +266,10 @@ class Sha1 : public detail::BlockDigestMixin<Sha1, 64> {
         f = b ^ c ^ d;
         k = 0xCA62C1D6;
       }
-      const uint32_t tmp = Rotl(a, 5) + f + e + k + w[i];
+      const uint32_t tmp = std::rotl(a, 5) + f + e + k + w[i];
       e = d;
       d = c;
-      c = Rotl(b, 30);
+      c = std::rotl(b, 30);
       b = a;
       a = tmp;
     }
@@ -277,39 +279,14 @@ class Sha1 : public detail::BlockDigestMixin<Sha1, 64> {
     h_[3] += d;
     h_[4] += e;
   }
-  std::array<uint32_t, 5> h_{};
-  uint64_t total_{0};
 };
 
-inline std::string Sha1Digest(std::string_view data) {
-  return detail::OneShotDigest<Sha1>(data);
-}
-
-// ------------------------------------------------------------- SHA256 ----
-class Sha256 : public detail::BlockDigestMixin<Sha256, 64> {
- public:
-  Sha256() { Init(); }
-  void Init() {
-    h_ = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-          0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
-    total_ = 0;
-    buffer_.clear();
-  }
-
+class Sha256 : public detail::BlockDigestMixin<Sha256, 64, true, uint32_t, 8> {
  private:
-  friend class detail::BlockDigestMixin<Sha256, 64>;
-  void AddBytes(uint64_t bytes) noexcept { total_ += bytes; }
-  std::string FinalizeInPlace() {
-    const uint64_t bits = total_ * 8;
-    Update(detail::Padding<64, 56>(buffer_.size()));
-    AppendBe64(bits);
-    Block(buffer_.data());
-    buffer_.clear();
-    std::string out;
-    EncodeWordsBe(h_, &out);
-    return out;
-  }
-  static uint32_t Rotr(uint32_t v, int s) { return (v >> s) | (v << (32 - s)); }
+  friend detail::BlockDigestMixin<Sha256, 64, true, uint32_t, 8>;
+  static constexpr std::array<uint32_t, 8> kInitH = {
+      0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+      0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
   void Block(const char* p) {
     static constexpr std::array<uint32_t, 64> kK = {
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
@@ -323,79 +300,19 @@ class Sha256 : public detail::BlockDigestMixin<Sha256, 64> {
         0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
         0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
         0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
-    std::array<uint32_t, 64> w{};
-    for (size_t i = 0; i < 16; ++i) {
-      w[i] = LoadBe32(p + (i * 4));
-    }
-    for (size_t i = 16; i < 64; ++i) {
-      const uint32_t s0 =
-          Rotr(w[i - 15], 7) ^ Rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
-      const uint32_t s1 =
-          Rotr(w[i - 2], 17) ^ Rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
-      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-    }
-    uint32_t a = h_[0], b = h_[1], c = h_[2], d = h_[3];
-    uint32_t e = h_[4], f = h_[5], g = h_[6], h = h_[7];
-    for (size_t i = 0; i < 64; ++i) {
-      const uint32_t s1 = Rotr(e, 6) ^ Rotr(e, 11) ^ Rotr(e, 25);
-      const uint32_t ch = (e & f) ^ (~e & g);
-      const uint32_t t1 = h + s1 + ch + kK[i] + w[i];
-      const uint32_t s0 = Rotr(a, 2) ^ Rotr(a, 13) ^ Rotr(a, 22);
-      const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-      const uint32_t t2 = s0 + maj;
-      h = g;
-      g = f;
-      f = e;
-      e = d + t1;
-      d = c;
-      c = b;
-      b = a;
-      a = t1 + t2;
-    }
-    h_[0] += a;
-    h_[1] += b;
-    h_[2] += c;
-    h_[3] += d;
-    h_[4] += e;
-    h_[5] += f;
-    h_[6] += g;
-    h_[7] += h;
+    detail::Sha2Block<uint32_t, 64, 7, 18, 3, 17, 19, 10, 2, 13, 22, 6, 11, 25>(
+        h_, kK, p);
   }
-  std::array<uint32_t, 8> h_{};
-  uint64_t total_{0};
 };
 
-inline std::string Sha256Digest(std::string_view data) {
-  return detail::OneShotDigest<Sha256>(data);
-}
-
-// ------------------------------------------------------------- SHA512 ----
-class Sha512 : public detail::BlockDigestMixin<Sha512, 128> {
- public:
-  Sha512() { Init(); }
-  void Init() {
-    h_ = {0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL, 0x3c6ef372fe94f82bULL,
-          0xa54ff53a5f1d36f1ULL, 0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL,
-          0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL};
-    bit_length_ = {};
-    buffer_.clear();
-  }
-
+class Sha512
+    : public detail::BlockDigestMixin<Sha512, 128, true, uint64_t, 8, true> {
  private:
-  friend class detail::BlockDigestMixin<Sha512, 128>;
-  void AddBytes(uint64_t bytes) noexcept { bit_length_.AddBytes(bytes); }
-  std::string FinalizeInPlace() {
-    const detail::Sha512BitLength message_length = bit_length_;
-    Update(detail::Padding<128, 112>(buffer_.size()));
-    AppendBe64(message_length.high);
-    AppendBe64(message_length.low);
-    Block(buffer_.data());
-    buffer_.clear();
-    std::string out;
-    EncodeWordsBe(h_, &out);
-    return out;
-  }
-  static uint64_t Rotr(uint64_t v, int s) { return (v >> s) | (v << (64 - s)); }
+  friend detail::BlockDigestMixin<Sha512, 128, true, uint64_t, 8, true>;
+  static constexpr std::array<uint64_t, 8> kInitH = {
+      0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL, 0x3c6ef372fe94f82bULL,
+      0xa54ff53a5f1d36f1ULL, 0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL,
+      0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL};
   void Block(const char* p) {
     static constexpr std::array<uint64_t, 80> kK = {
         0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL, 0xb5c0fbcfec4d3b2fULL,
@@ -425,225 +342,123 @@ class Sha512 : public detail::BlockDigestMixin<Sha512, 128> {
         0x28db77f523047d84ULL, 0x32caab7b40c72493ULL, 0x3c9ebe0a15c9bebcULL,
         0x431d67c49c100d4cULL, 0x4cc5d4becb3e42b6ULL, 0x597f299cfc657e2aULL,
         0x5fcb6fab3ad6faecULL, 0x6c44198c4a475817ULL};
-    std::array<uint64_t, 80> w{};
-    for (size_t i = 0; i < 16; ++i) {
-      w[i] = 0;
-      for (size_t j = 0; j < 8; ++j) {
-        w[i] = (w[i] << 8) | static_cast<uint8_t>(p[(i * 8) + j]);
-      }
-    }
-    for (size_t i = 16; i < 80; ++i) {
-      const uint64_t s0 =
-          Rotr(w[i - 15], 1) ^ Rotr(w[i - 15], 8) ^ (w[i - 15] >> 7);
-      const uint64_t s1 =
-          Rotr(w[i - 2], 19) ^ Rotr(w[i - 2], 61) ^ (w[i - 2] >> 6);
-      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-    }
-    uint64_t a = h_[0], b = h_[1], c = h_[2], d = h_[3];
-    uint64_t e = h_[4], f = h_[5], g = h_[6], h = h_[7];
-    for (size_t i = 0; i < 80; ++i) {
-      const uint64_t s1 = Rotr(e, 14) ^ Rotr(e, 18) ^ Rotr(e, 41);
-      const uint64_t ch = (e & f) ^ (~e & g);
-      const uint64_t t1 = h + s1 + ch + kK[i] + w[i];
-      const uint64_t s0 = Rotr(a, 28) ^ Rotr(a, 34) ^ Rotr(a, 39);
-      const uint64_t maj = (a & b) ^ (a & c) ^ (b & c);
-      const uint64_t t2 = s0 + maj;
-      h = g;
-      g = f;
-      f = e;
-      e = d + t1;
-      d = c;
-      c = b;
-      b = a;
-      a = t1 + t2;
-    }
-    h_[0] += a;
-    h_[1] += b;
-    h_[2] += c;
-    h_[3] += d;
-    h_[4] += e;
-    h_[5] += f;
-    h_[6] += g;
-    h_[7] += h;
+    detail::Sha2Block<uint64_t, 80, 1, 8, 7, 19, 61, 6, 28, 34, 39, 14, 18, 41>(
+        h_, kK, p);
   }
-  std::array<uint64_t, 8> h_{};
-  detail::Sha512BitLength bit_length_;
 };
 
-inline std::string Sha512Digest(std::string_view data) {
-  return detail::OneShotDigest<Sha512>(data);
+inline std::string Md5Digest(std::string_view d) {
+  return detail::OneShotDigest<Md5>(d);
+}
+inline std::string Sha1Digest(std::string_view d) {
+  return detail::OneShotDigest<Sha1>(d);
+}
+inline std::string Sha256Digest(std::string_view d) {
+  return detail::OneShotDigest<Sha256>(d);
+}
+inline std::string Sha512Digest(std::string_view d) {
+  return detail::OneShotDigest<Sha512>(d);
 }
 
-// ---------------------------------------------------- FarmHash64 (Fingerprint)
-// Bit-exact port of FarmHash's `farmhashna::Hash64`, the function behind
-// GoogleSQL FARM_FINGERPRINT (Fingerprint64 in the reference library).
-// Algorithm by Google (github.com/google/farmhash); re-typed here so the
-// engine keeps its self-contained dependency stance. Byte order matches the
-// reference: 64/32-bit reads are little-endian words of the input bytes.
-
-inline uint64_t Fetch64Little(const char* p) {
-  uint64_t result = 0;
-  std::memcpy(&result, p, sizeof(result));
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-  result = __builtin_bswap64(result);
-#endif
-  return result;
-}
-
-inline uint32_t Fetch32Little(const char* p) {
-  uint32_t result = 0;
-  std::memcpy(&result, p, sizeof(result));
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-  result = __builtin_bswap32(result);
-#endif
-  return result;
-}
-
-inline uint64_t FarmRotate(uint64_t val, int shift) {
-  return shift == 0 ? val : ((val >> shift) | (val << (64 - shift)));
-}
-
+// Bit-exact port of FarmHash `farmhashna::Hash64` (GoogleSQL FARM_FINGERPRINT).
 inline uint64_t FarmShiftMix(uint64_t val) { return val ^ (val >> 47); }
 
 inline uint64_t FarmHashLen16(uint64_t u, uint64_t v, uint64_t mul) {
-  uint64_t a = (u ^ v) * mul;
-  a ^= (a >> 47);
-  uint64_t b = (v ^ a) * mul;
-  b ^= (b >> 47);
-  b *= mul;
-  return b;
-}
-
-inline uint64_t FarmHashLen0to16(const char* s, size_t len) {
-  constexpr uint64_t k0 = 0xc3a5c85c97cb3127ULL;
-  constexpr uint64_t k2 = 0x9ae16a3b2f90404fULL;
-  if (len >= 8) {
-    const uint64_t mul = k2 + (len * 2);
-    const uint64_t a = Fetch64Little(s) + k2;
-    const uint64_t b = Fetch64Little(s + len - 8);
-    const uint64_t c = (FarmRotate(b, 37) * mul) + a;
-    const uint64_t d = (FarmRotate(a, 25) + b) * mul;
-    return FarmHashLen16(c, d, mul);
-  }
-  if (len >= 4) {
-    const uint64_t mul = k2 + (len * 2);
-    const uint64_t a = Fetch32Little(s);
-    return FarmHashLen16(len + (a << 3), Fetch32Little(s + len - 4), mul);
-  }
-  if (len > 0) {
-    const auto a = static_cast<uint8_t>(s[0]);
-    const auto b = static_cast<uint8_t>(s[len >> 1]);
-    const auto c = static_cast<uint8_t>(s[len - 1]);
-    const uint32_t y =
-        static_cast<uint32_t>(a) + (static_cast<uint32_t>(b) << 8);
-    const uint32_t z =
-        static_cast<uint32_t>(len) + (static_cast<uint32_t>(c) << 2);
-    return FarmShiftMix((y * k2) ^ (z * k0)) * k2;
-  }
-  return k2;
-}
-
-inline uint64_t FarmHashLen17to32(const char* s, size_t len) {
-  constexpr uint64_t k1 = 0xb492b66fbe98f273ULL;
-  constexpr uint64_t k2 = 0x9ae16a3b2f90404fULL;
-  const uint64_t mul = k2 + (len * 2);
-  const uint64_t a = Fetch64Little(s) * k1;
-  const uint64_t b = Fetch64Little(s + 8);
-  const uint64_t c = Fetch64Little(s + len - 8) * mul;
-  const uint64_t d = Fetch64Little(s + len - 16) * k2;
-  return FarmHashLen16(FarmRotate(a + b, 43) + FarmRotate(c, 30) + d,
-                       a + FarmRotate(b + k2, 18) + c, mul);
-}
-
-// Quick-and-dirty 16-byte hash used inside the long-input loop.
-inline std::pair<uint64_t, uint64_t> FarmWeakHashLen32WithSeeds(
-    uint64_t w, uint64_t x, uint64_t y, uint64_t z, uint64_t a, uint64_t b) {
-  a += w;
-  b = FarmRotate(b + a + z, 21);
-  const uint64_t c = a;
-  a += x;
-  a += y;
-  b += FarmRotate(a, 44);
-  return {a + z, b + c};
+  const uint64_t a = FarmShiftMix((u ^ v) * mul);
+  return FarmShiftMix((v ^ a) * mul) * mul;
 }
 
 inline std::pair<uint64_t, uint64_t> FarmWeakHashLen32WithSeeds(const char* s,
                                                                 uint64_t a,
                                                                 uint64_t b) {
-  return FarmWeakHashLen32WithSeeds(Fetch64Little(s), Fetch64Little(s + 8),
-                                    Fetch64Little(s + 16),
-                                    Fetch64Little(s + 24), a, b);
+  auto u64 = [s](size_t off) {
+    return detail::Fetch<std::endian::little, uint64_t>(s + off);
+  };
+  a += u64(0);
+  b = std::rotr(b + a + u64(24), 21);
+  const uint64_t c = a;
+  a += u64(8) + u64(16);
+  b += std::rotr(a, 44);
+  return {a + u64(24), b + c};
 }
 
-inline uint64_t FarmHashLen33to64(const char* s, size_t len) {
-  constexpr uint64_t k2 = 0x9ae16a3b2f90404fULL;
-  const uint64_t mul = k2 + (len * 2);
-  const uint64_t a = Fetch64Little(s) * k2;
-  const uint64_t b = Fetch64Little(s + 8);
-  const uint64_t c = Fetch64Little(s + len - 8) * mul;
-  const uint64_t d = Fetch64Little(s + len - 16) * k2;
-  const uint64_t y = FarmRotate(a + b, 43) + FarmRotate(c, 30) + d;
-  const uint64_t z = FarmHashLen16(y, a + FarmRotate(b + k2, 18) + c, mul);
-  const uint64_t e = Fetch64Little(s + 16) * mul;
-  const uint64_t f = Fetch64Little(s + 24);
-  const uint64_t g = (y + Fetch64Little(s + len - 32)) * mul;
-  const uint64_t h = (z + Fetch64Little(s + len - 24)) * mul;
-  return FarmHashLen16(FarmRotate(e + f, 43) + FarmRotate(g, 30) + h,
-                       e + FarmRotate(f + a, 18) + g, mul);
-}
-
-// Fingerprint64: 0..32 bytes take the short paths, 33..64 the medium one and
-// anything longer walks 64-byte blocks keeping v/w/x/y/z state.
 inline uint64_t FarmFingerprint64(std::string_view data) {
   constexpr uint64_t k0 = 0xc3a5c85c97cb3127ULL;
   constexpr uint64_t k1 = 0xb492b66fbe98f273ULL;
   constexpr uint64_t k2 = 0x9ae16a3b2f90404fULL;
   const char* s = data.data();
   const size_t len = data.size();
+  const uint64_t mul = k2 + (len * 2);
+  auto u64 = [](const char* p) {
+    return detail::Fetch<std::endian::little, uint64_t>(p);
+  };
+  auto u32 = [](const char* p) {
+    return detail::Fetch<std::endian::little, uint32_t>(p);
+  };
+  if (len <= 16) {
+    if (len >= 8) {
+      const uint64_t a = u64(s) + k2, b = u64(s + len - 8);
+      return FarmHashLen16((std::rotr(b, 37) * mul) + a,
+                           (std::rotr(a, 25) + b) * mul, mul);
+    }
+    if (len >= 4) {
+      return FarmHashLen16(len + (uint64_t{u32(s)} << 3), u32(s + len - 4),
+                           mul);
+    }
+    if (len > 0) {
+      const uint32_t y = static_cast<uint8_t>(s[0]) +
+                         (uint32_t{static_cast<uint8_t>(s[len >> 1])} << 8);
+      const uint32_t z = static_cast<uint32_t>(len) +
+                         (uint32_t{static_cast<uint8_t>(s[len - 1])} << 2);
+      return FarmShiftMix((y * k2) ^ (z * k0)) * k2;
+    }
+    return k2;
+  }
+  auto mix32 = [mul](uint64_t a, uint64_t b, uint64_t c, uint64_t d,
+                     uint64_t s1) {
+    return FarmHashLen16(std::rotr(a + b, 43) + std::rotr(c, 30) + d,
+                         a + std::rotr(b + s1, 18) + c, mul);
+  };
   if (len <= 32) {
-    return len <= 16 ? FarmHashLen0to16(s, len) : FarmHashLen17to32(s, len);
+    return mix32(u64(s) * k1, u64(s + 8), u64(s + len - 8) * mul,
+                 u64(s + len - 16) * k2, k2);
   }
   if (len <= 64) {
-    return FarmHashLen33to64(s, len);
+    const uint64_t a = u64(s) * k2, b = u64(s + 8);
+    const uint64_t c = u64(s + len - 8) * mul, d = u64(s + len - 16) * k2;
+    const uint64_t y = std::rotr(a + b, 43) + std::rotr(c, 30) + d;
+    const uint64_t z = FarmHashLen16(y, a + std::rotr(b + k2, 18) + c, mul);
+    return mix32(u64(s + 16) * mul, u64(s + 24), (y + u64(s + len - 32)) * mul,
+                 (z + u64(s + len - 24)) * mul, a);
   }
   const uint64_t seed = 81;
-  uint64_t x = seed;
-  uint64_t y = (seed * k1) + 113;
+  uint64_t x = (seed * k2) + u64(s), y = (seed * k1) + 113;
   uint64_t z = FarmShiftMix((y * k2) + 113) * k2;
-  std::pair<uint64_t, uint64_t> v{0, 0};
-  std::pair<uint64_t, uint64_t> w{0, 0};
-  x = (x * k2) + Fetch64Little(s);
-  const char* end = s + (((len - 1) / 64) * 64);
-  const char* last64 = end + ((len - 1) & 63) - 63;
-  do {
-    x = FarmRotate(x + y + v.first + Fetch64Little(s + 8), 37) * k1;
-    y = FarmRotate(y + v.second + Fetch64Little(s + 48), 42) * k1;
-    x ^= w.second;
-    y += v.first + Fetch64Little(s + 40);
-    z = FarmRotate(z + w.first, 33) * k1;
-    v = FarmWeakHashLen32WithSeeds(s, v.second * k1, x + w.first);
-    w = FarmWeakHashLen32WithSeeds(s + 32, z + w.second,
-                                   y + Fetch64Little(s + 16));
+  std::pair<uint64_t, uint64_t> v{0, 0}, w{0, 0};
+  const char* const end = s + (((len - 1) / 64) * 64);
+  const char* const last64 = end + ((len - 1) & 63) - 63;
+  auto step = [&](const char* p, uint64_t m, uint64_t scale) {
+    x = std::rotr(x + y + v.first + u64(p + 8), 37) * m;
+    y = std::rotr(y + v.second + u64(p + 48), 42) * m;
+    x ^= w.second * scale;
+    y += (v.first * scale) + u64(p + 40);
+    z = std::rotr(z + w.first, 33) * m;
+    v = FarmWeakHashLen32WithSeeds(p, v.second * m, x + w.first);
+    w = FarmWeakHashLen32WithSeeds(p + 32, z + w.second, y + u64(p + 16));
     std::swap(z, x);
+  };
+  do {
+    step(s, k1, 1);
     s += 64;
   } while (s != end);
-  const uint64_t mul = k1 + ((z & 0xff) << 1);
-  s = last64;
+  const uint64_t lmul = k1 + ((z & 0xff) << 1);
   w.first += ((len - 1) & 63);
   v.first += w.first;
   w.first += v.first;
-  x = FarmRotate(x + y + v.first + Fetch64Little(s + 8), 37) * mul;
-  y = FarmRotate(y + v.second + Fetch64Little(s + 48), 42) * mul;
-  x ^= w.second * 9;
-  y += (v.first * 9) + Fetch64Little(s + 40);
-  z = FarmRotate(z + w.first, 33) * mul;
-  v = FarmWeakHashLen32WithSeeds(s, v.second * mul, x + w.first);
-  w = FarmWeakHashLen32WithSeeds(s + 32, z + w.second,
-                                 y + Fetch64Little(s + 16));
-  std::swap(z, x);
+  step(last64, lmul, 9);
   return FarmHashLen16(
-      (FarmHashLen16(v.first, w.first, mul) + (FarmShiftMix(y) * k0)) + z,
-      FarmHashLen16(v.second, w.second, mul) + x, mul);
+      (FarmHashLen16(v.first, w.first, lmul) + (FarmShiftMix(y) * k0)) + z,
+      FarmHashLen16(v.second, w.second, lmul) + x, lmul);
 }
 
 }  // namespace tinylamb::digest

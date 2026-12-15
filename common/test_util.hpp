@@ -1,27 +1,10 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #ifndef TINYLAMB_TEST_UTIL_HPP
 #define TINYLAMB_TEST_UTIL_HPP
 
 #include <algorithm>
-#include <cerrno>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <filesystem>
 #include <locale>
 #include <random>
@@ -35,19 +18,15 @@
 #include "common/log_message.hpp"
 #include "common/platform/process.hpp"
 #include "gtest/gtest.h"
-#include "serdes.hpp"
 
 namespace tinylamb {
-class Transaction;  // forward declaration for DumpLogTxn helper
+class Transaction;
 
-// Fixed seeds keep generated test cases reproducible across runs.
 template <typename Engine = std::mt19937>
 Engine SeededTestRng(typename Engine::result_type seed) {
   return Engine(seed);
 }
 
-// CTest runs each case in its own process. Restore the locale even when an
-// assertion returns early from a case.
 class ScopedTestLocale {
  public:
   explicit ScopedTestLocale(const char* name) {
@@ -60,8 +39,6 @@ class ScopedTestLocale {
   }
   ScopedTestLocale(const ScopedTestLocale&) = delete;
   ScopedTestLocale& operator=(const ScopedTestLocale&) = delete;
-  ScopedTestLocale(ScopedTestLocale&&) = delete;
-  ScopedTestLocale& operator=(ScopedTestLocale&&) = delete;
   ~ScopedTestLocale() {
     if (active_) {
       std::locale::global(previous_);
@@ -74,25 +51,21 @@ class ScopedTestLocale {
   bool active_{false};
 };
 
-// Removes the WAL file `log_path` plus every segment file the segmented
-// logger may have created next to it (`<log_path>.<20-digit index>`).
-// Tests that open a Logger directly (bypassing Database, whose cleanup env
-// sweeps automatically) must call this from their TearDown or segment files
-// leak into the working directory.
+// Removes WAL `log_path` plus all `<log_path>.<digits>` segments.
 inline void RemoveLogAndSegments(const std::string& log_path) {
   std::ignore = std::remove(log_path.c_str());
   std::ignore = std::remove((log_path + ".meta").c_str());
   std::ignore = std::remove((log_path + ".meta.tmp").c_str());
   const std::filesystem::path base(log_path);
-  const std::filesystem::path directory =
+  const std::filesystem::path dir =
       base.has_parent_path() ? base.parent_path() : std::filesystem::path(".");
   const std::string prefix = base.filename().string() + ".";
   std::error_code ec;
-  std::filesystem::directory_iterator it(directory, ec);
+  std::filesystem::directory_iterator it(dir, ec);
   if (ec) {
     return;
   }
-  for (const std::filesystem::directory_entry& entry : it) {
+  for (const auto& entry : it) {
     const std::string name = entry.path().filename().string();
     if (!name.starts_with(prefix)) {
       continue;
@@ -106,15 +79,10 @@ inline void RemoveLogAndSegments(const std::string& log_path) {
   }
 }
 
-// RAII guard for process environment variables in tests: saves the value `key`
-// held on construction (or its absence), applies `value` (`nullptr` unsets),
-// and restores the saved state on destruction — including on ASSERT failures.
-// `Set` changes the live value mid-scope without touching the saved prior
-// state, for tests that toggle a variable on and off.
 class ScopedEnvVar {
  public:
   ScopedEnvVar(const char* key, const char* value) : key_(key) {
-    if (const char* prev = ::tinylamb::platform::GetEnv(key)) {
+    if (const char* prev = platform::GetEnv(key)) {
       had_prev_ = true;
       prev_ = prev;
     }
@@ -122,20 +90,18 @@ class ScopedEnvVar {
   }
   ScopedEnvVar(const ScopedEnvVar&) = delete;
   ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
-  ScopedEnvVar(ScopedEnvVar&&) = delete;
-  ScopedEnvVar& operator=(ScopedEnvVar&&) = delete;
   ~ScopedEnvVar() {
     if (had_prev_) {
-      ::tinylamb::platform::SetEnv(key_.c_str(), prev_.c_str(), 1);
+      platform::SetEnv(key_.c_str(), prev_.c_str(), 1);
     } else {
-      ::tinylamb::platform::UnsetEnv(key_.c_str());
+      platform::UnsetEnv(key_.c_str());
     }
   }
   void Set(const char* value) {
     if (value != nullptr) {
-      ::tinylamb::platform::SetEnv(key_.c_str(), value, 1);
+      platform::SetEnv(key_.c_str(), value, 1);
     } else {
-      ::tinylamb::platform::UnsetEnv(key_.c_str());
+      platform::UnsetEnv(key_.c_str());
     }
   }
 
@@ -144,6 +110,7 @@ class ScopedEnvVar {
   bool had_prev_{false};
   std::string prev_;
 };
+
 }  // namespace tinylamb
 
 #define ASSERT_SUCCESS(x) ASSERT_EQ(Status::kSuccess, x)
@@ -156,7 +123,6 @@ void SerializeDeserializeTest(const T& c) {
   std::stringstream ss;
   tinylamb::Encoder arc(ss);
   arc << c;
-
   tinylamb::Decoder ext(ss);
   T another;
   ext >> another;
@@ -170,9 +136,6 @@ void DumpLog(const T& obj, int indent = 0) {
   LOG(INFO) << oss.str();
 }
 
-// Variant for objects whose Dump signature takes a Transaction& (e.g.
-// BPlusTree, Database). Routes the dump through LOG(INFO) instead of raw
-// std::ostream.
 template <typename T>
 void DumpLogTxn(const T& obj, tinylamb::Transaction& txn, int indent = 0) {
   std::ostringstream oss;

@@ -1,10 +1,10 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #ifndef TINYLAMB_COMMON_LITERAL_LIKE_PATTERN_HPP
 #define TINYLAMB_COMMON_LITERAL_LIKE_PATTERN_HPP
+
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cstdlib>
 #include <cstring>
 #include <optional>
 #include <string>
@@ -16,14 +16,13 @@
 
 namespace tinylamb {
 
-// Runtime toggle for benchmarking / regression verification of fast LIKE paths.
 // Lean proofs:
 //   - lean/TinylambOpt/LikeSegmentChain.lean (anchored_chain_iff)
 //   - lean/TinylambOpt/LikeUnderscore.lean (raw_like_fast_sound)
 //   - lean/TinylambOpt/LikeShiftAnd.lean (shiftAnd_iff)
 inline std::atomic<bool>& FastLikeDisabledFlag() noexcept {
   static std::atomic<bool> flag =
-      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_FAST_LIKE");
+      platform::EnvTruthy("TINYLAMB_DISABLE_FAST_LIKE");
   return flag;
 }
 
@@ -33,13 +32,10 @@ inline void SetFastLikeDisabledForTest(bool disabled) noexcept {
 
 inline void ReloadFastLikeDisabledFromEnv() noexcept {
   FastLikeDisabledFlag().store(
-      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_FAST_LIKE"),
+      platform::EnvTruthy("TINYLAMB_DISABLE_FAST_LIKE"),
       std::memory_order_relaxed);
 }
 
-// Returns true when `pattern` ends with an unpaired escape backslash (`\`).
-// In UTF-8, 0x5C cannot appear as part of a multi-byte sequence, so counting
-// trailing backslashes is exact for both STRING and BYTES patterns.
 inline bool HasTrailingUnescapedBackslash(std::string_view pattern) noexcept {
   size_t trailing = 0;
   while (trailing < pattern.size() &&
@@ -49,10 +45,6 @@ inline bool HasTrailingUnescapedBackslash(std::string_view pattern) noexcept {
   return (trailing % 2) == 1;
 }
 
-// Returns true when `pattern` contains an unescaped `_` wildcard.
-// Matches EscapedLikeMatchUtf8's escape rule: a `\` escapes the immediately
-// following byte, so `\_` is a literal underscore whereas `\\_` has an
-// unescaped `_` wildcard.
 inline bool HasUnescapedLikeUnderscore(std::string_view pattern) noexcept {
   for (size_t i = 0; i < pattern.size(); ++i) {
     if (pattern[i] == '\\') {
@@ -106,15 +98,10 @@ inline bool EscapedLikeMatchUtf8(std::string_view value,
   return p == pattern.size();
 }
 
-// Compiled LIKE matcher integrating:
-// 1. Multi-segment anchored chain search (LikeSegmentChain.lean:
-//    anchored_chain_iff)
-// 2. ASCII 1-byte '_' fast path with whole-row UTF-8 fallback
-//    (LikeUnderscore.lean: raw_like_fast_sound)
-// 3. Bit-parallel Shift-And search for <=64-byte literal/'_' interior segments
-//    with per-row reset (LikeShiftAnd.lean: shiftAnd_iff)
+// Compiled LIKE matcher (LikeSegmentChain.lean / LikeUnderscore.lean /
+// LikeShiftAnd.lean): pure literal chain + ASCII Shift-And with UTF-8 fallback.
 struct CompiledLikePattern {
-  static constexpr size_t kShiftAndAlphabetSize = 128;
+  static constexpr size_t kAlphabet = 128;
 
   struct Token {
     uint8_t byte{0};
@@ -124,7 +111,7 @@ struct CompiledLikePattern {
     std::vector<Token> tokens;
     bool use_shift_and{false};
     uint64_t accept_bit{0};
-    std::array<uint64_t, kShiftAndAlphabetSize> sa_mask{};
+    std::array<uint64_t, kAlphabet> sa_mask{};
   };
 
   std::string source;
@@ -133,21 +120,16 @@ struct CompiledLikePattern {
   bool has_underscore{false};
   bool head_anchor{false};
   bool tail_anchor{false};
-
-  // Pure literal chain segments (used when !has_underscore && !fallback_only).
   std::string head_literal;
   std::string tail_literal;
   std::vector<std::string> interior_literals;
-
-  // Mixed literal/'_' segments (used when has_underscore && !fallback_only).
   std::vector<Token> head_wild;
   std::vector<Token> tail_wild;
   std::vector<WildSegment> interior_wild;
 
   [[nodiscard]] static bool IsAllAscii(std::string_view v) noexcept {
-    return std::ranges::all_of(v, [](char ch) {
-      return static_cast<uint8_t>(ch) < kShiftAndAlphabetSize;
-    });
+    return std::ranges::all_of(
+        v, [](char ch) { return static_cast<uint8_t>(ch) < kAlphabet; });
   }
 
   [[nodiscard]] static bool MatchWildAt(
@@ -160,11 +142,19 @@ struct CompiledLikePattern {
     return true;
   }
 
+  static std::string TokensToString(const std::vector<Token>& toks) {
+    std::string s;
+    s.reserve(toks.size());
+    for (const Token& t : toks) {
+      s.push_back(static_cast<char>(t.byte));
+    }
+    return s;
+  }
+
   static WildSegment BuildWildSegment(std::vector<Token> tokens) {
     WildSegment seg;
     seg.tokens = std::move(tokens);
-    const size_t len = seg.tokens.size();
-    if (len >= 1 && len <= 64) {
+    if (const size_t len = seg.tokens.size(); len >= 1 && len <= 64) {
       seg.use_shift_and = true;
       seg.accept_bit = uint64_t{1} << (len - 1);
       for (size_t j = 0; j < len; ++j) {
@@ -185,111 +175,79 @@ struct CompiledLikePattern {
     CompiledLikePattern out;
     out.source.assign(pattern.data(), pattern.size());
 
-    std::vector<std::vector<Token>> segments;
-    segments.emplace_back();
-    bool saw_percent = false;
-    bool leading_percent = false;
-    bool prev_was_percent = false;
-
+    std::vector<std::vector<Token>> segs(1);
+    bool saw_pct = false, lead_pct = false, prev_pct = false;
     for (size_t i = 0; i < pattern.size(); ++i) {
       const char ch = pattern[i];
       if (ch == '%') {
-        if (!saw_percent && segments.back().empty()) {
-          leading_percent = true;
+        if (!saw_pct && segs.back().empty()) {
+          lead_pct = true;
         }
-        saw_percent = true;
-        if (!segments.back().empty()) {
-          segments.emplace_back();
+        saw_pct = true;
+        if (!segs.back().empty()) {
+          segs.emplace_back();
         }
-        prev_was_percent = true;
+        prev_pct = true;
         continue;
       }
-      prev_was_percent = false;
+      prev_pct = false;
       if (ch == '_') {
         out.has_underscore = true;
-        segments.back().push_back(Token{.byte = 0, .is_wild = true});
+        segs.back().push_back({0, true});
         continue;
       }
-      auto b = static_cast<uint8_t>(ch);
-      if (ch == '\\' && i + 1 < pattern.size()) {
-        ++i;
-        b = static_cast<uint8_t>(pattern[i]);
-      }
-      if (b >= kShiftAndAlphabetSize) {
+      auto b = static_cast<uint8_t>(
+          (ch == '\\' && i + 1 < pattern.size()) ? pattern[++i] : ch);
+      if (b >= kAlphabet) {
         out.fallback_only = true;
         return out;
       }
-      segments.back().push_back(Token{.byte = b, .is_wild = false});
+      segs.back().push_back({b, false});
     }
 
-    out.has_any_percent = saw_percent;
-    const bool trailing_percent = prev_was_percent;
-    if (segments.back().empty() && segments.size() > 1) {
-      segments.pop_back();
+    out.has_any_percent = saw_pct;
+    if (segs.back().empty() && segs.size() > 1) {
+      segs.pop_back();
     }
-    if (!saw_percent) {
-      // Single unsplit pattern (possibly empty).
+    if (!saw_pct) {
       if (!out.has_underscore) {
-        out.head_literal.reserve(segments[0].size());
-        for (const Token& t : segments[0]) {
-          out.head_literal.push_back(static_cast<char>(t.byte));
-        }
+        out.head_literal = TokensToString(segs[0]);
       } else {
-        out.head_wild = std::move(segments[0]);
+        out.head_wild = std::move(segs[0]);
       }
       return out;
     }
-
-    // Remove empty placeholder when pattern consists solely of '%' runs.
-    if (segments.size() == 1 && segments[0].empty()) {
-      segments.clear();
-    }
-    if (segments.empty()) {
+    if (segs.size() == 1 && segs[0].empty()) {
       return out;
     }
 
-    size_t lo = 0;
-    size_t hi = segments.size();
-    out.head_anchor = !leading_percent;
-    out.tail_anchor = !trailing_percent;
-
-    if (!out.has_underscore) {
-      auto to_string = [](const std::vector<Token>& toks) {
-        std::string s;
-        s.reserve(toks.size());
-        for (const Token& t : toks) {
-          s.push_back(static_cast<char>(t.byte));
-        }
-        return s;
-      };
+    size_t lo = 0, hi = segs.size();
+    out.head_anchor = !lead_pct;
+    out.tail_anchor = !prev_pct;
+    auto pop_anchors = [&](auto& head_dst, auto& tail_dst, auto conv) {
       if (out.head_anchor) {
-        out.head_literal = to_string(segments[lo++]);
+        head_dst = conv(segs[lo++]);
       }
       if (out.tail_anchor) {
         if (lo < hi) {
-          out.tail_literal = to_string(segments[--hi]);
+          tail_dst = conv(segs[--hi]);
         } else {
           out.tail_anchor = false;
         }
       }
+    };
+    if (!out.has_underscore) {
+      pop_anchors(out.head_literal, out.tail_literal, TokensToString);
       out.interior_literals.reserve(hi - lo);
       for (size_t k = lo; k < hi; ++k) {
-        out.interior_literals.push_back(to_string(segments[k]));
+        out.interior_literals.push_back(TokensToString(segs[k]));
       }
     } else {
-      if (out.head_anchor) {
-        out.head_wild = std::move(segments[lo++]);
-      }
-      if (out.tail_anchor) {
-        if (lo < hi) {
-          out.tail_wild = std::move(segments[--hi]);
-        } else {
-          out.tail_anchor = false;
-        }
-      }
+      auto move_toks = [](std::vector<Token>& t) { return std::move(t); };
+      pop_anchors(out.head_wild, out.tail_wild, move_toks);
       out.interior_wild.reserve(hi - lo);
       for (size_t k = lo; k < hi; ++k) {
-        out.interior_wild.push_back(BuildWildSegment(std::move(segments[k])));
+        out.interior_wild.push_back(BuildWildSegment(std::move(segs[k])));
       }
     }
     return out;
@@ -298,39 +256,40 @@ struct CompiledLikePattern {
   [[nodiscard]] bool Matches(std::string_view value) const {
     if (fallback_only || !IsAllAscii(value)) {
       // Lean proof: lean/TinylambOpt/LikeUnderscore.lean (raw_like_fast_sound)
-      // Fallback restarts from the row head on any non-ASCII byte so '_' and
-      // '%' never split multi-byte UTF-8 code points.
       return EscapedLikeMatchUtf8(value, source);
     }
-
     const size_t n = value.size();
     if (!has_any_percent) {
-      if (!has_underscore) {
-        return value == head_literal;
-      }
-      return n == head_wild.size() &&
-             MatchWildAt(value.substr(0, head_wild.size()), head_wild);
+      return has_underscore
+                 ? (n == head_wild.size() && MatchWildAt(value, head_wild))
+                 : value == head_literal;
     }
-
-    size_t pos = 0;
-    size_t end = n;
-    if (!has_underscore) {
-      // Lean proof: lean/TinylambOpt/LikeSegmentChain.lean
-      //   (anchored_chain_iff)
+    size_t pos = 0, end = n;
+    auto match_ends = [&](size_t hlen, auto&& hmatch, size_t tlen,
+                          auto&& tmatch) -> bool {
       if (head_anchor) {
-        if (end - pos < head_literal.size() ||
-            !value.starts_with(head_literal)) {
+        if (end - pos < hlen || !hmatch(value.substr(0, hlen))) {
           return false;
         }
-        pos += head_literal.size();
+        pos += hlen;
       }
       if (tail_anchor) {
-        if (end - pos < tail_literal.size() ||
-            std::memcmp(value.data() + end - tail_literal.size(),
-                        tail_literal.data(), tail_literal.size()) != 0) {
+        if (end - pos < tlen || !tmatch(value.substr(end - tlen, tlen))) {
           return false;
         }
-        end -= tail_literal.size();
+        end -= tlen;
+      }
+      return true;
+    };
+
+    if (!has_underscore) {
+      // Lean proof: lean/TinylambOpt/LikeSegmentChain.lean (anchored_chain_iff)
+      if (!match_ends(
+              head_literal.size(),
+              [&](std::string_view v) { return v == head_literal; },
+              tail_literal.size(),
+              [&](std::string_view v) { return v == tail_literal; })) {
+        return false;
       }
       for (const std::string& seg : interior_literals) {
         if (end - pos < seg.size()) {
@@ -345,47 +304,33 @@ struct CompiledLikePattern {
       return true;
     }
 
-    if (head_anchor) {
-      if (end - pos < head_wild.size() ||
-          !MatchWildAt(value.substr(0, head_wild.size()), head_wild)) {
-        return false;
-      }
-      pos += head_wild.size();
-    }
-    if (tail_anchor) {
-      if (end - pos < tail_wild.size() ||
-          !MatchWildAt(value.substr(end - tail_wild.size(), tail_wild.size()),
-                       tail_wild)) {
-        return false;
-      }
-      end -= tail_wild.size();
+    if (!match_ends(
+            head_wild.size(),
+            [&](std::string_view v) { return MatchWildAt(v, head_wild); },
+            tail_wild.size(),
+            [&](std::string_view v) { return MatchWildAt(v, tail_wild); })) {
+      return false;
     }
     for (const WildSegment& seg : interior_wild) {
       const size_t slen = seg.tokens.size();
       if (end - pos < slen) {
         return false;
       }
+      bool matched = false;
       if (seg.use_shift_and) {
         // Lean proof: lean/TinylambOpt/LikeShiftAnd.lean
         //   (like_shift_and_sound, shift_and_contains)
-        // Fresh state = 0 per segment per row (never carried across rows).
         uint64_t state = 0;
-        const uint64_t accept = seg.accept_bit;
-        bool matched = false;
         for (size_t i = pos; i < end; ++i) {
           state = ((state << 1U) | uint64_t{1}) &
                   seg.sa_mask[static_cast<unsigned char>(value[i])];
-          if ((state & accept) != 0) {
+          if ((state & seg.accept_bit) != 0) {
             pos = i + 1;
             matched = true;
             break;
           }
         }
-        if (!matched) {
-          return false;
-        }
       } else {
-        bool matched = false;
         for (size_t s = pos; s + slen <= end; ++s) {
           if (MatchWildAt(value.substr(s, slen), seg.tokens)) {
             pos = s + slen;
@@ -393,17 +338,16 @@ struct CompiledLikePattern {
             break;
           }
         }
-        if (!matched) {
-          return false;
-        }
+      }
+      if (!matched) {
+        return false;
       }
     }
     return true;
   }
 };
 
-// Escape-aware LIKE matcher using a bounded per-thread MRU cache of
-// CompiledLikePattern, with fallback to EscapedLikeMatchUtf8.
+// Bounded per-thread MRU cache of CompiledLikePattern.
 inline bool EscapedLikeMatch(std::string_view value, std::string_view pattern) {
   if (FastLikeDisabledFlag().load(std::memory_order_relaxed)) {
     return EscapedLikeMatchUtf8(value, pattern);
@@ -422,29 +366,17 @@ inline bool EscapedLikeMatch(std::string_view value, std::string_view pattern) {
       return slot.compiled.Matches(value);
     }
   }
-  size_t victim = 0;
-  for (size_t i = 0; i < cache.size(); ++i) {
-    if (!cache[i].valid) {
-      victim = i;
-      break;
-    }
-    if (cache[i].stamp < cache[victim].stamp) {
-      victim = i;
-    }
-  }
+  auto* victim = std::ranges::min_element(cache, {}, [](const CacheSlot& s) {
+    return s.valid ? s.stamp : uint64_t{0};
+  });
   if (pattern.size() <= 4096) {
-    cache[victim].compiled = CompiledLikePattern::Compile(pattern);
-    cache[victim].stamp = ++clock;
-    cache[victim].valid = true;
-    return cache[victim].compiled.Matches(value);
+    *victim = {CompiledLikePattern::Compile(pattern), ++clock, true};
+    return victim->compiled.Matches(value);
   }
   return CompiledLikePattern::Compile(pattern).Matches(value);
 }
 
-// A borrowed, non-escaping byte LIKE pattern with a single literal and
-// optional leading/trailing '%' (both may be present: Kind::kContains). The
-// caller handles SQL NULL/collation and keeps the original pattern alive.
-// Interior wildcards retain the general evaluator.
+// Borrowed non-escaping byte LIKE pattern: exact / prefix / suffix / contains.
 struct LiteralLikePattern {
   enum class Kind { kExact, kPrefix, kSuffix, kContains };
   Kind kind;
@@ -454,16 +386,12 @@ struct LiteralLikePattern {
     if (pattern.find('\\') != std::string_view::npos) {
       return std::nullopt;
     }
-    // Strip all consecutive wildcards at each end; %%abc%% is the same
-    // pattern as %abc% and must still be treated as a pure substring match.
     const bool leading = pattern.starts_with('%');
     const bool trailing = pattern.ends_with('%');
-    while (pattern.starts_with('%')) {
-      pattern.remove_prefix(1);
-    }
-    while (pattern.ends_with('%')) {
-      pattern.remove_suffix(1);
-    }
+    const size_t lo = pattern.find_first_not_of('%');
+    pattern = lo == std::string_view::npos
+                  ? std::string_view{}
+                  : pattern.substr(lo, pattern.find_last_not_of('%') - lo + 1);
     if (pattern.find_first_of("%_") != std::string_view::npos) {
       return std::nullopt;
     }
@@ -487,5 +415,6 @@ struct LiteralLikePattern {
     return false;
   }
 };
+
 }  // namespace tinylamb
-#endif
+#endif  // TINYLAMB_COMMON_LITERAL_LIKE_PATTERN_HPP

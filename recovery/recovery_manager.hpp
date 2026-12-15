@@ -51,9 +51,7 @@ class RecoveryManager {
   RecoveryManager(const RecoveryManager&) = delete;
   RecoveryManager& operator=(const RecoveryManager&) = delete;
 
-  // Process-wide default applied to newly constructed managers (set by the
-  // --force CLI flag before any manager exists). Individual instances may
-  // override it without affecting other databases in the same process.
+  // Process-wide default (set by --force) and per-instance override.
   static void SetTornTailTruncationAllowed(bool allowed) {
     default_torn_tail_truncation_allowed_.store(allowed,
                                                 std::memory_order_relaxed);
@@ -87,9 +85,7 @@ class RecoveryManager {
     kRecord,
     kPaddingSkip,
     kUnavailable,
-    // T4225: framing/CRC-destroyed record (vs merely "not readable yet"):
-    // lets the reread walker name corruption instead of flattening both.
-    kCorrupt,
+    kCorrupt,  // T4225: framing/CRC damage (distinct from unreadable/EOF)
   };
 
   bool ReadLog(lsn_t lsn, LogRecord* dst) const;
@@ -100,11 +96,8 @@ class RecoveryManager {
       const std::function<void(lsn_t, LogRecord&, size_t)>& on_record,
       lsn_t* failed_lsn_out = nullptr,
       const Logger* fallback_logger = nullptr) const;
-  // Reads only the WAL records starting at the ascending offsets in `lsns`
-  // (all < `end_lsn`), skipping gaps between sparse records without decoding
-  // or CRC-verifying unrelated interleaved transactions. Invokes `on_record`
-  // as `(rec_lsn, record, serialized_bytes)`; returning false stops early with
-  // WalScanStep::kRecord.
+  // Reads only ascending offsets in `lsns` (< `end_lsn`); returning false from
+  // `on_record` stops early with WalScanStep::kRecord.
   [[nodiscard]] WalScanStep ReadWalRecordsAtLsns(
       std::span<const lsn_t> lsns, lsn_t end_lsn,
       const std::function<bool(lsn_t, LogRecord&, size_t)>& on_record,
@@ -117,23 +110,11 @@ class RecoveryManager {
       const Logger* fallback_logger = nullptr) const;
   [[nodiscard]] uint8_t DebugReadStatusFor(lsn_t lsn) const;
 
-  // Lossy convenience wrapper: returns 0 both for an empty WAL and for an
-  // unreadable one. Callers that must distinguish the two (recovery, tests,
-  // metrics) must use LogStartStatus() instead.
+  // Lossy wrapper: returns 0 for both an empty WAL and an unreadable one.
   [[nodiscard]] lsn_t LogStart() const;
-  // An unreadable WAL is distinct from an empty WAL. Both LogEnd() and
-  // LogEndStatus() return StatusOr<lsn_t>: callers must check HasValue() /
-  // GetStatus() (there is no longer a 0-on-I/O-failure variant). Do not feed
-  // the result to an lsn_t parameter or compare it as an integer without
-  // unwrapping first -- Value() on a failed StatusOr aborts.
   [[nodiscard]] StatusOr<lsn_t> LogEnd() const;
   [[nodiscard]] StatusOr<lsn_t> LogEndStatus() const;
-  // Same contract as LogEnd(): an unreadable WAL or missing successor segment
-  // returns an error StatusOr rather than collapsing to 0.
   [[nodiscard]] StatusOr<lsn_t> ValidLogEnd(lsn_t from) const;
-  // Set by RecoverFrom: the LSN from which WAL was replayed, and whether a
-  // torn tail had to be truncated. Used to skip a no-op end-of-recovery
-  // checkpoint when the persisted snapshot already covers the whole WAL.
   [[nodiscard]] lsn_t RecoveryAnchorLSN() const noexcept {
     return recovery_anchor_lsn_;
   }
@@ -147,28 +128,7 @@ class RecoveryManager {
   }
 
  private:
-  enum class TailDamage : uint8_t { kNone, kTornRecord, kZeroTail, kSuspect };
-  enum class ReadAtStatus : uint8_t {
-    kComplete,
-    kTruncated,
-    kShort,
-    kEof,
-    kUnavailable,
-  };
-  struct ReadAtResult {
-    size_t bytes = 0;
-    ReadAtStatus status = ReadAtStatus::kUnavailable;
-  };
-  enum class LogReadStatus : uint8_t {
-    kComplete,
-    kShort,
-    kEof,
-    kCorrupt,
-    kUnavailable,
-  };
-  struct LogReadResult {
-    LogReadStatus status = LogReadStatus::kUnavailable;
-  };
+  friend struct RecoveryDetail;
   struct ReadFd {
     explicit ReadFd(int descriptor) : fd(descriptor) {}
     ~ReadFd();
@@ -178,54 +138,17 @@ class RecoveryManager {
     ReadFd& operator=(ReadFd&&) = delete;
     int fd;
   };
-
-  struct DiscardedTailSummary {
-    size_t record_count{0};
-    size_t committed_txns{0};
-    lsn_t first_record_lsn{0};
-    lsn_t last_record_end_lsn{0};
-  };
-
-  class BufferedWalReader;
   struct CachedReadFd {
     std::shared_ptr<ReadFd> fd;
     std::list<size_t>::iterator lru_it;
   };
-  void ClearSegmentFdCache() const;
-  enum class SegmentStopReason : uint8_t {
-    kReachedSegEnd,
-    kDamaged,
-    kPaddingMissingSucc,
-    kUnavailable,
-  };
-  static Status SegmentStopError(SegmentStopReason reason, lsn_t at);
-  Status ReplayCommittedWalRange(
-      lsn_t from, lsn_t limit_lsn, lsn_t filesize,
-      const std::function<bool(txn_id_t)>& is_committed,
-      std::optional<BufferedWalReader>* reader_opt,
-      lsn_t* end_out = nullptr) const;
-
-  [[nodiscard]] TailDamage ClassifyTailDamage(lsn_t valid_end,
-                                              lsn_t on_disk) const;
-  [[nodiscard]] DiscardedTailSummary ScanDiscardedTail(lsn_t valid_end,
-                                                       lsn_t on_disk) const;
-  [[nodiscard]] ReadAtResult ReadAtDetailed(lsn_t lsn, char* dst,
-                                            size_t len) const;
-  [[nodiscard]] std::optional<lsn_t> PreRollPaddingEnd(
-      lsn_t lsn, bool* missing_successor = nullptr) const;
-  [[nodiscard]] std::shared_ptr<ReadFd> SegmentFdFor(lsn_t lsn) const;
-  [[nodiscard]] LogReadResult ReadLogDetailed(lsn_t lsn, LogRecord* dst) const;
-  [[nodiscard]] StatusOr<lsn_t> LogStartStatus() const;
-  [[nodiscard]] StatusOr<lsn_t> ValidLogEndStatus(lsn_t from) const;
 
   inline static std::atomic<bool> default_torn_tail_truncation_allowed_{false};
   std::atomic<bool> torn_tail_truncation_allowed_{false};
-
   std::string log_name_;
   size_t segment_size_;
   bool fixed_size_segments_{false};
-  // The constructor cannot return a Status; a failed segment-format lookup
-  // must be surfaced by RecoverFrom rather than fail-open as "variable size".
+  // Deferred to RecoverFrom so format lookup failures never fail-open.
   Status format_status_{Status::kSuccess};
   mutable std::list<size_t> read_fd_lru_;
   mutable std::unordered_map<size_t, CachedReadFd> segment_fds_;

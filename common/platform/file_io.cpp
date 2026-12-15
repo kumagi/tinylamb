@@ -19,6 +19,7 @@
 #include <fcntl.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <climits>
@@ -27,9 +28,10 @@
 #include <limits>
 #include <string>
 #include <system_error>
-#include <vector>
+#include <utility>
 
 #include "common/platform/os.hpp"
+#include "common/scope_exit.hpp"
 
 #ifdef TINYLAMB_OS_WINDOWS
 #ifndef WIN32_LEAN_AND_MEAN
@@ -52,117 +54,176 @@ namespace tinylamb::platform {
 #ifdef TINYLAMB_OS_WINDOWS
 namespace {
 
+constexpr DWORD kShareAll =
+    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
 int MapWin32ErrorToErrno(DWORD err) {
-  switch (err) {
-    case ERROR_FILE_NOT_FOUND:
-    case ERROR_PATH_NOT_FOUND:
-      return ENOENT;
-    case ERROR_ACCESS_DENIED:
-    case ERROR_SHARING_VIOLATION:
-      return EACCES;
-    case ERROR_LOCK_VIOLATION:
-      return EWOULDBLOCK;
-    case ERROR_FILE_EXISTS:
-    case ERROR_ALREADY_EXISTS:
-      return EEXIST;
-    case ERROR_TOO_MANY_OPEN_FILES:
-      return EMFILE;
-    case ERROR_INVALID_HANDLE:
-      return EBADF;
-    case ERROR_DISK_FULL:
-    case ERROR_HANDLE_DISK_FULL:
-      return ENOSPC;
-    case ERROR_INVALID_PARAMETER:
-      return EINVAL;
-    default:
-      return EIO;
+  static constexpr std::array<std::pair<DWORD, int>, 12> kMap{
+      {{ERROR_FILE_NOT_FOUND, ENOENT},
+       {ERROR_PATH_NOT_FOUND, ENOENT},
+       {ERROR_ACCESS_DENIED, EACCES},
+       {ERROR_SHARING_VIOLATION, EACCES},
+       {ERROR_LOCK_VIOLATION, EWOULDBLOCK},
+       {ERROR_FILE_EXISTS, EEXIST},
+       {ERROR_ALREADY_EXISTS, EEXIST},
+       {ERROR_TOO_MANY_OPEN_FILES, EMFILE},
+       {ERROR_INVALID_HANDLE, EBADF},
+       {ERROR_DISK_FULL, ENOSPC},
+       {ERROR_HANDLE_DISK_FULL, ENOSPC},
+       {ERROR_INVALID_PARAMETER, EINVAL}}};
+  for (const auto& [win_err, posix_err] : kMap) {
+    if (win_err == err) {
+      return posix_err;
+    }
   }
+  return EIO;
 }
 
-constexpr DWORD kLockByteLow = 0x00000000U;
-constexpr DWORD kLockByteHigh = 0x7fffffffU;
+int WinFail(DWORD err) {
+  errno = MapWin32ErrorToErrno(err);
+  return -1;
+}
 
-}  // namespace
-#endif
-
-int OpenFile(const std::filesystem::path& path, OpenFlags flags, int mode) {
-#ifdef TINYLAMB_OS_WINDOWS
-  (void)mode;
-  const bool writable = flags.mode == OpenMode::kReadWrite;
-  const DWORD desired_access =
-      writable ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ;
-  const DWORD share_mode =
-      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+SECURITY_ATTRIBUTES PrivateSecurityAttrs() {
   SECURITY_ATTRIBUTES sa{};
   sa.nLength = sizeof(sa);
-  sa.lpSecurityDescriptor = nullptr;
   sa.bInheritHandle = FALSE;
+  return sa;
+}
 
-  DWORD creation = OPEN_EXISTING;
-  if (flags.create && flags.truncate) {
-    creation = CREATE_ALWAYS;
-  } else if (flags.create) {
-    creation = OPEN_ALWAYS;
-  } else if (flags.truncate) {
-    creation = TRUNCATE_EXISTING;
+HANDLE WinHandleFromFd(int fd) {
+  const intptr_t raw = ::_get_osfhandle(fd);
+  if (raw == -1) {
+    errno = EBADF;
+    return INVALID_HANDLE_VALUE;
   }
+  return reinterpret_cast<HANDLE>(raw);
+}
 
-  HANDLE h = ::CreateFileW(path.c_str(), desired_access, share_mode, &sa,
-                           creation, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (h == INVALID_HANDLE_VALUE) {
-    errno = MapWin32ErrorToErrno(::GetLastError());
-    return -1;
-  }
-  int crt_flags = _O_BINARY | _O_NOINHERIT;
-  if (!writable) {
-    crt_flags |= _O_RDONLY;
-  }
-  if (flags.append) {
-    crt_flags |= _O_APPEND;
-  }
+OVERLAPPED MakeOverlapped(uint64_t offset) {
+  OVERLAPPED ov{};
+  ov.Offset = static_cast<DWORD>(offset & 0xffffffffULL);
+  ov.OffsetHigh = static_cast<DWORD>(offset >> 32);
+  return ov;
+}
+
+int WrapOsfHandle(HANDLE h, int crt_flags) {
   const int fd = ::_open_osfhandle(reinterpret_cast<intptr_t>(h), crt_flags);
   if (fd < 0) {
     ::CloseHandle(h);
     errno = EMFILE;
+  }
+  return fd;
+}
+
+ssize_t WinPositionalIo(int fd, bool is_write, void* read_buf,
+                        const void* write_buf, size_t count, int64_t offset) {
+  if (offset < 0) {
+    errno = EINVAL;
     return -1;
   }
-  return fd;
-#else
-  int os_flags = O_CLOEXEC;
-  os_flags |= (flags.mode == OpenMode::kReadWrite) ? O_RDWR : O_RDONLY;
-  if (flags.create) {
-    os_flags |= O_CREAT;
+  HANDLE h = WinHandleFromFd(fd);
+  if (h == INVALID_HANDLE_VALUE) {
+    return -1;
   }
-  if (flags.append) {
-    os_flags |= O_APPEND;
+  OVERLAPPED ov = MakeOverlapped(static_cast<uint64_t>(offset));
+  const auto chunk = static_cast<DWORD>(
+      std::min<size_t>(count, static_cast<size_t>(0x7fffffffU)));
+  DWORD transferred = 0;
+  if (is_write) {
+    if (!::WriteFile(h, write_buf, chunk, &transferred, &ov)) {
+      const DWORD err = ::GetLastError();
+      errno = (err == ERROR_ACCESS_DENIED) ? EBADF : MapWin32ErrorToErrno(err);
+      return -1;
+    }
+  } else if (!::ReadFile(h, read_buf, chunk, &transferred, &ov)) {
+    const DWORD err = ::GetLastError();
+    return err == ERROR_HANDLE_EOF ? 0 : WinFail(err);
   }
-  if (flags.truncate) {
-    os_flags |= O_TRUNC;
-  }
-  int fd = -1;
-  do {
-    fd = ::open(path.c_str(), os_flags, mode);
-  } while (fd < 0 && errno == EINTR);
-  return fd;
-#endif
+  return static_cast<ssize_t>(transferred);
 }
 
-int CloseFile(int fd) {
-#ifdef TINYLAMB_OS_WINDOWS
-  return ::_close(fd);
-#else
-  return ::close(fd);
-#endif
+int FlushAndClose(HANDLE h) {
+  if (h == INVALID_HANDLE_VALUE) {
+    return WinFail(::GetLastError());
+  }
+  const BOOL ok = ::FlushFileBuffers(h);
+  const DWORD err = ok ? 0 : ::GetLastError();
+  ::CloseHandle(h);
+  return ok ? 0 : WinFail(err);
 }
+
+int WinLockOp(int fd, bool lock) {
+  HANDLE h = WinHandleFromFd(fd);
+  if (h == INVALID_HANDLE_VALUE) {
+    return -1;
+  }
+  OVERLAPPED ov = MakeOverlapped(uint64_t{0x7fffffffU} << 32);
+  const BOOL ok =
+      lock
+          ? ::LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                         0, 1, 0, &ov)
+          : ::UnlockFileEx(h, 0, 1, 0, &ov);
+  return ok ? 0 : WinFail(::GetLastError());
+}
+
+}  // namespace
+#else
+namespace {
+
+template <typename Fn>
+auto RetryEintr(Fn&& fn) {
+  for (;;) {
+    const auto rc = fn();
+    if (rc >= 0 || errno != EINTR) {
+      return rc;
+    }
+  }
+}
+
+}  // namespace
+#endif
+
+namespace {
+
+template <typename StepFn>
+int TransferAll(size_t count, bool eof_is_error, size_t* done_out,
+                StepFn&& step) {
+  size_t done = 0;
+  int rc = 0;
+  while (done < count) {
+    const ssize_t n = step(done, count - done);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      rc = -1;
+      break;
+    }
+    if (n == 0) {
+      if (eof_is_error) {
+        errno = EIO;
+        rc = -1;
+      } else {
+        rc = 1;
+      }
+      break;
+    }
+    done += static_cast<size_t>(n);
+  }
+  if (done_out != nullptr) {
+    *done_out = done;
+  }
+  return rc;
+}
+
+}  // namespace
 
 void ReleaseFile(int fd) {
-  if (fd < 0) {
-    return;
+  // Do not retry EINTR: on Linux ::close already releases the descriptor.
+  if (fd >= 0) {
+    (void)CloseFile(fd);
   }
-  // Do not retry on EINTR: on Linux ::close releases the descriptor even when
-  // returning EINTR, so retrying risks closing a descriptor reused by another
-  // thread; on Windows _close owns releasing the OS handle as well.
-  (void)CloseFile(fd);
 }
 
 int OpenUnlinkedTempFile(const std::filesystem::path& dir) {
@@ -177,66 +238,46 @@ int OpenUnlinkedTempFile(const std::filesystem::path& dir) {
 #ifdef TINYLAMB_OS_WINDOWS
   static std::atomic<uint64_t> counter{0};
   const DWORD pid = ::GetCurrentProcessId();
-  // CREATE_NEW fails with ERROR_FILE_EXISTS when a crashed predecessor left
-  // a DELETE_ON_CLOSE file behind and the PID/seq pair repeats. mkstemp
-  // randomizes and retries on POSIX; mirror that with a bounded retry.
+  SECURITY_ATTRIBUTES sa = PrivateSecurityAttrs();
   HANDLE h = INVALID_HANDLE_VALUE;
   for (int attempt = 0; attempt < 64; ++attempt) {
     const uint64_t seq = counter.fetch_add(1, std::memory_order_relaxed);
     const std::filesystem::path tmp_path =
         target_dir / ("tinylamb_tmp_" + std::to_string(pid) + "_" +
                       std::to_string(seq) + ".tmp");
-    SECURITY_ATTRIBUTES sa{};
-    sa.nLength = sizeof(sa);
-    sa.lpSecurityDescriptor = nullptr;
-    sa.bInheritHandle = FALSE;
-    h = ::CreateFileW(
-        tmp_path.c_str(), GENERIC_READ | GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &sa, CREATE_NEW,
-        FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    h = ::CreateFileW(tmp_path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                      &sa, CREATE_NEW,
+                      FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
+                      nullptr);
     if (h != INVALID_HANDLE_VALUE) {
       break;
     }
     const DWORD err = ::GetLastError();
     if (err != ERROR_FILE_EXISTS || attempt == 63) {
-      errno = MapWin32ErrorToErrno(err);
-      return -1;
+      return WinFail(err);
     }
   }
-  const int fd = ::_open_osfhandle(reinterpret_cast<intptr_t>(h),
-                                   _O_BINARY | _O_NOINHERIT);
-  if (fd < 0) {
-    ::CloseHandle(h);
-    errno = EMFILE;
-    return -1;
-  }
-  return fd;
+  return WrapOsfHandle(h, _O_BINARY | _O_NOINHERIT);
 #else
 #if defined(__linux__) && defined(O_TMPFILE)
-  int tmp_fd = -1;
-  do {
-    tmp_fd = ::open(target_dir.c_str(), O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
-  } while (tmp_fd < 0 && errno == EINTR);
+  const int tmp_fd = RetryEintr([&] {
+    return ::open(target_dir.c_str(), O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+  });
   if (tmp_fd >= 0) {
     return tmp_fd;
   }
-  // T2629: keep the true failure reason of the O_TMPFILE path; a fallback
-  // that fails for its own unrelated reason must not mask e.g. fd exhaustion.
+  // Keep the true failure reason if mkstemp fallback also fails.
   const int tmpfile_errno = errno;
 #endif
   std::string tmpl;
-  int fd = -1;
-  do {
+  const int fd = RetryEintr([&] {
     tmpl = (target_dir / "tinylamb_tmp_XXXXXX").string();
 #ifdef __linux__
-    // Apply O_CLOEXEC atomically so a concurrent platform::RunProcess
-    // (posix_spawn) in another thread cannot inherit the unlinked temp fd
-    // between open and fcntl(F_SETFD).
-    fd = ::mkostemp(tmpl.data(), O_CLOEXEC);
+    return ::mkostemp(tmpl.data(), O_CLOEXEC);
 #else
-    fd = ::mkstemp(tmpl.data());
+    return ::mkstemp(tmpl.data());
 #endif
-  } while (fd < 0 && errno == EINTR);
+  });
   if (fd < 0) {
 #if defined(__linux__) && defined(O_TMPFILE)
     if (tmpfile_errno != EOPNOTSUPP && tmpfile_errno != EISDIR &&
@@ -248,9 +289,6 @@ int OpenUnlinkedTempFile(const std::filesystem::path& dir) {
     return -1;
   }
 #ifndef __linux__
-  // T2623: the header promises a non-inheritable descriptor (the O_TMPFILE
-  // path passes O_CLOEXEC, Windows passes _O_NOINHERIT); a failed
-  // F_SETFD must fail the call, not leak an inheritable temp fd.
   const int fd_flags = ::fcntl(fd, F_GETFD);
   if (fd_flags < 0 || ::fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC) != 0) {
     const int saved = errno;
@@ -263,8 +301,6 @@ int OpenUnlinkedTempFile(const std::filesystem::path& dir) {
   if (::unlink(tmpl.c_str()) != 0) {
     const int saved = errno;
     (void)::close(fd);
-    // The directory may have changed since unlink ran. A second removal by
-    // name could delete a different entry.
     errno = saved != 0 ? saved : EIO;
     return -1;
   }
@@ -290,384 +326,203 @@ std::FILE* FdOpenStream(int fd, const char* mode) {
   return file;
 }
 
-int Dup2(int oldfd, int newfd) {
 #ifdef TINYLAMB_OS_WINDOWS
-  return ::_dup2(oldfd, newfd) == 0 ? newfd : -1;
-#else
-  return ::dup2(oldfd, newfd);
-#endif
+
+int OpenFile(const std::filesystem::path& path, OpenFlags flags, int /*mode*/) {
+  const bool writable = flags.mode == OpenMode::kReadWrite;
+  SECURITY_ATTRIBUTES sa = PrivateSecurityAttrs();
+  const DWORD creation =
+      flags.create ? (flags.truncate ? CREATE_ALWAYS : OPEN_ALWAYS)
+                   : (flags.truncate ? TRUNCATE_EXISTING : OPEN_EXISTING);
+  HANDLE h = ::CreateFileW(
+      path.c_str(), writable ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ,
+      kShareAll, &sa, creation, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) {
+    return WinFail(::GetLastError());
+  }
+  return WrapOsfHandle(h, _O_BINARY | _O_NOINHERIT |
+                              (writable ? 0 : _O_RDONLY) |
+                              (flags.append ? _O_APPEND : 0));
 }
 
-int Dup(int fd) {
-#ifdef TINYLAMB_OS_WINDOWS
-  return ::_dup(fd);
-#else
-  return ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
-#endif
+int CloseFile(int fd) { return ::_close(fd); }
+int Dup2(int oldfd, int newfd) {
+  return ::_dup2(oldfd, newfd) == 0 ? newfd : -1;
 }
+int Dup(int fd) { return ::_dup(fd); }
+int ClearAppend(int /*fd*/) { return 0; }
+int TryLockExclusive(int fd) { return WinLockOp(fd, /*lock=*/true); }
+int UnlockFile(int fd) { return WinLockOp(fd, /*lock=*/false); }
 
 ssize_t Write(int fd, const void* buf, size_t count) {
-#ifdef TINYLAMB_OS_WINDOWS
-  // _write takes an unsigned int byte count. Loop so a bulk write larger than
-  // INT_MAX is not silently truncated to its first chunk (POSIX ::write gets
-  // the full size_t count in one call).
+  // _write takes unsigned int; loop so writes > INT_MAX are not truncated.
   const auto* bytes = static_cast<const unsigned char*>(buf);
   size_t written = 0;
   while (written < count) {
     const auto capped = static_cast<unsigned int>(
         std::min<size_t>(count - written, static_cast<size_t>(INT_MAX)));
     const int r = ::_write(fd, bytes + written, capped);
-    if (r < 0) {
-      if (errno == EACCES) {
+    if (r <= 0) {
+      if (r == 0) {
+        errno = EIO;
+      } else if (errno == EACCES) {
         errno = EBADF;
       }
-      // Match POSIX: report partial progress rather than discarding it.
       return written == 0 ? -1 : static_cast<ssize_t>(written);
-    }
-    if (r == 0) {
-      // No progress: avoid spinning forever on a short write. POSIX
-      // ::write never returns 0 for count > 0, so callers do not guard a
-      // bare 0 return — report partial progress when there is any, else
-      // fail with EIO instead of returning 0 with a stale errno.
-      if (written > 0) {
-        break;
-      }
-      errno = EIO;
-      return -1;
     }
     written += static_cast<size_t>(r);
   }
   return static_cast<ssize_t>(written);
-#else
-  return ::write(fd, buf, count);
-#endif
 }
 
 ssize_t Pread(int fd, void* buf, size_t count, int64_t offset) {
-#ifdef TINYLAMB_OS_WINDOWS
-  if (offset < 0) {
-    errno = EINVAL;
-    return -1;
-  }
-  const intptr_t raw = ::_get_osfhandle(fd);
-  if (raw == -1) {
-    errno = EBADF;
-    return -1;
-  }
-  auto* h = reinterpret_cast<HANDLE>(raw);
-  OVERLAPPED ov{};
-  const auto uoff = static_cast<uint64_t>(offset);
-  ov.Offset = static_cast<DWORD>(uoff & 0xffffffffULL);
-  ov.OffsetHigh = static_cast<DWORD>(uoff >> 32);
-  const auto chunk = static_cast<DWORD>(
-      std::min<size_t>(count, static_cast<size_t>(0x7fffffffU)));
-  DWORD bytes_read = 0;
-  if (!::ReadFile(h, buf, chunk, &bytes_read, &ov)) {
-    const DWORD err = ::GetLastError();
-    if (err == ERROR_HANDLE_EOF) {
-      return 0;
-    }
-    errno = MapWin32ErrorToErrno(err);
-    return -1;
-  }
-  return static_cast<ssize_t>(bytes_read);
-#else
-  return ::pread(fd, buf, count, static_cast<off_t>(offset));
-#endif
+  return WinPositionalIo(fd, /*is_write=*/false, buf, nullptr, count, offset);
 }
 
 ssize_t Pwrite(int fd, const void* buf, size_t count, int64_t offset) {
-#ifdef TINYLAMB_OS_WINDOWS
-  if (offset < 0) {
-    errno = EINVAL;
-    return -1;
-  }
-  const intptr_t raw = ::_get_osfhandle(fd);
-  if (raw == -1) {
-    errno = EBADF;
-    return -1;
-  }
-  auto* h = reinterpret_cast<HANDLE>(raw);
-  OVERLAPPED ov{};
-  const auto uoff = static_cast<uint64_t>(offset);
-  ov.Offset = static_cast<DWORD>(uoff & 0xffffffffULL);
-  ov.OffsetHigh = static_cast<DWORD>(uoff >> 32);
-  const auto chunk = static_cast<DWORD>(
-      std::min<size_t>(count, static_cast<size_t>(0x7fffffffU)));
-  DWORD bytes_written = 0;
-  if (!::WriteFile(h, buf, chunk, &bytes_written, &ov)) {
-    const DWORD err = ::GetLastError();
-    errno = (err == ERROR_ACCESS_DENIED) ? EBADF : MapWin32ErrorToErrno(err);
-    return -1;
-  }
-  return static_cast<ssize_t>(bytes_written);
-#else
-  return ::pwrite(fd, buf, count, static_cast<off_t>(offset));
-#endif
-}
-
-int WriteAll(int fd, const void* buf, size_t count) {
-  const auto* p = static_cast<const char*>(buf);
-  size_t done = 0;
-  while (done < count) {
-    const ssize_t n = Write(fd, p + done, count - done);
-    if (n <= 0) {
-      if (n < 0 && errno == EINTR) {
-        continue;
-      }
-      if (n == 0) {
-        errno = EIO;
-      }
-      return -1;
-    }
-    done += static_cast<size_t>(n);
-  }
-  return 0;
-}
-
-int PreadAll(int fd, void* buf, size_t count, int64_t offset) {
-  auto* p = static_cast<char*>(buf);
-  size_t done = 0;
-  while (done < count) {
-    const ssize_t n =
-        Pread(fd, p + done, count - done, offset + static_cast<int64_t>(done));
-    if (n == 0) {
-      return 1;
-    }
-    if (n < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      return -1;
-    }
-    done += static_cast<size_t>(n);
-  }
-  return 0;
-}
-
-int PwriteAll(int fd, const void* buf, size_t count, int64_t offset,
-              size_t* written_out) {
-  const auto* p = static_cast<const char*>(buf);
-  size_t done = 0;
-  while (done < count) {
-    const ssize_t n =
-        Pwrite(fd, p + done, count - done, offset + static_cast<int64_t>(done));
-    if (n <= 0) {
-      if (n < 0 && errno == EINTR) {
-        continue;
-      }
-      if (n == 0) {
-        errno = EIO;
-      }
-      if (written_out != nullptr) {
-        *written_out = done;
-      }
-      return -1;
-    }
-    done += static_cast<size_t>(n);
-  }
-  if (written_out != nullptr) {
-    *written_out = done;
-  }
-  return 0;
-}
-
-int ClearAppend(int fd) {
-#ifdef TINYLAMB_OS_WINDOWS
-  (void)fd;
-  return 0;
-#else
-  const int flags = ::fcntl(fd, F_GETFL);
-  return flags < 0 ? -1 : ::fcntl(fd, F_SETFL, flags & ~O_APPEND);
-#endif
+  return WinPositionalIo(fd, /*is_write=*/true, nullptr, buf, count, offset);
 }
 
 int Truncate(int fd, int64_t length) {
-#ifdef TINYLAMB_OS_WINDOWS
-  const errno_t err = ::_chsize_s(fd, length);
-  if (err != 0) {
+  if (const errno_t err = ::_chsize_s(fd, length); err != 0) {
     errno = err;
     return -1;
   }
   return 0;
-#else
-  return ::ftruncate(fd, static_cast<off_t>(length));
-#endif
 }
 
 int FileSize(int fd, int64_t* size_out) {
-#ifdef TINYLAMB_OS_WINDOWS
-  const intptr_t raw = ::_get_osfhandle(fd);
-  if (raw == -1) {
-    errno = EBADF;
+  HANDLE h = WinHandleFromFd(fd);
+  if (h == INVALID_HANDLE_VALUE) {
     return -1;
   }
   LARGE_INTEGER li{};
-  if (!::GetFileSizeEx(reinterpret_cast<HANDLE>(raw), &li)) {
-    errno = MapWin32ErrorToErrno(::GetLastError());
-    return -1;
+  if (!::GetFileSizeEx(h, &li)) {
+    return WinFail(::GetLastError());
   }
   *size_out = static_cast<int64_t>(li.QuadPart);
   return 0;
-#else
+}
+
+int SyncDirectory(const std::filesystem::path& dir) {
+  return FlushAndClose(::CreateFileW(dir.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                     kShareAll, nullptr, OPEN_EXISTING,
+                                     FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+}
+
+int DataSync(int fd) {
+  HANDLE h = WinHandleFromFd(fd);
+  if (h == INVALID_HANDLE_VALUE) {
+    return -1;
+  }
+  if (::FlushFileBuffers(h)) {
+    return 0;
+  }
+  const DWORD err = ::GetLastError();
+  if (err != ERROR_ACCESS_DENIED) {
+    return WinFail(err);
+  }
+  // Reopen the same file object with write access for FlushFileBuffers.
+  return FlushAndClose(::ReOpenFile(h, GENERIC_WRITE, kShareAll, 0));
+}
+
+#else  // POSIX
+
+int OpenFile(const std::filesystem::path& path, OpenFlags flags, int mode) {
+  const int os_flags =
+      O_CLOEXEC | (flags.mode == OpenMode::kReadWrite ? O_RDWR : O_RDONLY) |
+      (flags.create ? O_CREAT : 0) | (flags.append ? O_APPEND : 0) |
+      (flags.truncate ? O_TRUNC : 0);
+  return RetryEintr([&] { return ::open(path.c_str(), os_flags, mode); });
+}
+
+int CloseFile(int fd) { return ::close(fd); }
+int Dup2(int oldfd, int newfd) { return ::dup2(oldfd, newfd); }
+int Dup(int fd) { return ::fcntl(fd, F_DUPFD_CLOEXEC, 0); }
+int TryLockExclusive(int fd) { return ::flock(fd, LOCK_EX | LOCK_NB); }
+int UnlockFile(int fd) { return ::flock(fd, LOCK_UN); }
+
+ssize_t Write(int fd, const void* buf, size_t count) {
+  return ::write(fd, buf, count);
+}
+
+ssize_t Pread(int fd, void* buf, size_t count, int64_t offset) {
+  return ::pread(fd, buf, count, static_cast<off_t>(offset));
+}
+
+ssize_t Pwrite(int fd, const void* buf, size_t count, int64_t offset) {
+  return ::pwrite(fd, buf, count, static_cast<off_t>(offset));
+}
+
+int ClearAppend(int fd) {
+  const int flags = ::fcntl(fd, F_GETFL);
+  return flags < 0 ? -1 : ::fcntl(fd, F_SETFL, flags & ~O_APPEND);
+}
+
+int Truncate(int fd, int64_t length) {
+  return ::ftruncate(fd, static_cast<off_t>(length));
+}
+
+int FileSize(int fd, int64_t* size_out) {
   struct stat st{};
   if (::fstat(fd, &st) != 0) {
     return -1;
   }
   *size_out = static_cast<int64_t>(st.st_size);
   return 0;
-#endif
-}
-
-int TryLockExclusive(int fd) {
-#ifdef TINYLAMB_OS_WINDOWS
-  const intptr_t raw = ::_get_osfhandle(fd);
-  if (raw == -1) {
-    errno = EBADF;
-    return -1;
-  }
-  OVERLAPPED ov{};
-  ov.Offset = kLockByteLow;
-  ov.OffsetHigh = kLockByteHigh;
-  if (!::LockFileEx(reinterpret_cast<HANDLE>(raw),
-                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1,
-                    0, &ov)) {
-    errno = MapWin32ErrorToErrno(::GetLastError());
-    return -1;
-  }
-  return 0;
-#else
-  return ::flock(fd, LOCK_EX | LOCK_NB);
-#endif
-}
-
-int UnlockFile(int fd) {
-#ifdef TINYLAMB_OS_WINDOWS
-  const intptr_t raw = ::_get_osfhandle(fd);
-  if (raw == -1) {
-    errno = EBADF;
-    return -1;
-  }
-  OVERLAPPED ov{};
-  ov.Offset = kLockByteLow;
-  ov.OffsetHigh = kLockByteHigh;
-  if (!::UnlockFileEx(reinterpret_cast<HANDLE>(raw), 0, 1, 0, &ov)) {
-    errno = MapWin32ErrorToErrno(::GetLastError());
-    return -1;
-  }
-  return 0;
-#else
-  return ::flock(fd, LOCK_UN);
-#endif
 }
 
 int SyncDirectory(const std::filesystem::path& dir) {
-#ifdef TINYLAMB_OS_WINDOWS
-  // Flush the directory entry itself so a rename is durable across a power
-  // loss. FILE_FLAG_BACKUP_SEMANTICS is required to open a directory handle,
-  // and FlushFileBuffers requires write access on the handle.
-  HANDLE h = ::CreateFileW(
-      dir.c_str(), GENERIC_READ | GENERIC_WRITE,
-      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-  if (h == INVALID_HANDLE_VALUE) {
-    errno = MapWin32ErrorToErrno(::GetLastError());
-    return -1;
-  }
-  const BOOL ok = ::FlushFileBuffers(h);
-  const DWORD err = ok ? 0 : ::GetLastError();
-  ::CloseHandle(h);
-  if (!ok) {
-    errno = MapWin32ErrorToErrno(err);
-    return -1;
-  }
-  return 0;
-#else
   const int dir_fd = ::open(dir.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY);
   if (dir_fd < 0) {
     return -1;
   }
-  int rc = 0;
-  int saved = 0;
-  do {
-    rc = ::fsync(dir_fd);
-    saved = errno;
-  } while (rc != 0 && saved == EINTR);
+  const int rc = RetryEintr([&] { return ::fsync(dir_fd); });
+  const int saved = errno;
   const int close_rc = ::close(dir_fd);
   if (rc != 0) {
     errno = saved;
     return -1;
   }
-  if (close_rc != 0) {
-    return -1;
-  }
-  return 0;
-#endif
+  return close_rc == 0 ? 0 : -1;
 }
 
 int DataSync(int fd) {
-#ifdef TINYLAMB_OS_WINDOWS
-  const intptr_t raw = ::_get_osfhandle(fd);
-  if (raw == -1) {
-    errno = EBADF;
-    return -1;
-  }
-  if (!::FlushFileBuffers(reinterpret_cast<HANDLE>(raw))) {
-    const DWORD err = ::GetLastError();
-    if (err == ERROR_ACCESS_DENIED) {
-      // FlushFileBuffers needs write access. Reopen the same file object so
-      // a path change cannot redirect the durability barrier.
-      const HANDLE writable = ::ReOpenFile(
-          reinterpret_cast<HANDLE>(raw), GENERIC_WRITE,
-          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
-      if (writable == INVALID_HANDLE_VALUE) {
-        errno = MapWin32ErrorToErrno(::GetLastError());
-        return -1;
-      }
-      const BOOL flushed = ::FlushFileBuffers(writable);
-      const DWORD flush_err = flushed ? 0 : ::GetLastError();
-      ::CloseHandle(writable);
-      if (flushed) {
-        return 0;
-      }
-      errno = MapWin32ErrorToErrno(flush_err);
-      return -1;
-    }
-    errno = MapWin32ErrorToErrno(err);
-    return -1;
-  }
-  return 0;
-#elif defined(__APPLE__)
-  int rc = 0;
-  do {
-    rc = ::fcntl(fd, F_FULLFSYNC);
-  } while (rc < 0 && errno == EINTR);
+#ifdef __APPLE__
+  int rc = RetryEintr([&] { return ::fcntl(fd, F_FULLFSYNC); });
   if (rc < 0 && (errno == ENOTSUP || errno == EINVAL || errno == ENOTTY)) {
-    // Some file systems (e.g. network or FUSE mounts) do not implement
-    // F_FULLFSYNC; plain fsync is the strongest barrier they offer.
-    do {
-      rc = ::fsync(fd);
-    } while (rc < 0 && errno == EINTR);
+    rc = RetryEintr([&] { return ::fsync(fd); });
   }
   return rc;
 #else
-  int rc = 0;
-  do {
-    rc = ::fdatasync(fd);
-  } while (rc < 0 && errno == EINTR);
-  return rc;
+  return RetryEintr([&] { return ::fdatasync(fd); });
 #endif
 }
 
-void AdviseDontNeed(int fd, int64_t offset, int64_t length) {
-#ifdef __linux__
-  (void)::posix_fadvise(fd, static_cast<off_t>(offset),
-                        static_cast<off_t>(length), POSIX_FADV_DONTNEED);
-#else
-  (void)fd;
-  (void)offset;
-  (void)length;
-#endif
+#endif  // TINYLAMB_OS_WINDOWS
+
+int WriteAll(int fd, const void* buf, size_t count) {
+  const auto* p = static_cast<const char*>(buf);
+  return TransferAll(
+      count, /*eof_is_error=*/true, nullptr,
+      [&](size_t done, size_t rem) { return Write(fd, p + done, rem); });
+}
+
+int PreadAll(int fd, void* buf, size_t count, int64_t offset) {
+  auto* p = static_cast<char*>(buf);
+  return TransferAll(
+      count, /*eof_is_error=*/false, nullptr, [&](size_t done, size_t rem) {
+        return Pread(fd, p + done, rem, offset + static_cast<int64_t>(done));
+      });
+}
+
+int PwriteAll(int fd, const void* buf, size_t count, int64_t offset,
+              size_t* written_out) {
+  const auto* p = static_cast<const char*>(buf);
+  return TransferAll(
+      count, /*eof_is_error=*/true, written_out, [&](size_t done, size_t rem) {
+        return Pwrite(fd, p + done, rem, offset + static_cast<int64_t>(done));
+      });
 }
 
 void SyncFileRangeWrite(int fd, int64_t offset, int64_t length) noexcept {
@@ -675,19 +530,18 @@ void SyncFileRangeWrite(int fd, int64_t offset, int64_t length) noexcept {
     return;
   }
 #if defined(TINYLAMB_OS_LINUX) && defined(SYNC_FILE_RANGE_WRITE)
-  // POSIX_FADV_DONTNEED is a no-op on dirty pages on Linux; initiate
-  // asynchronous writeback without waiting (no SYNC_FILE_RANGE_WAIT_AFTER) so
-  // the hint can reclaim the pages once writeback completes.
+  // POSIX_FADV_DONTNEED ignores dirty pages on Linux; kick off async writeback.
   (void)::sync_file_range(fd, offset, length, SYNC_FILE_RANGE_WRITE);
-#else
-  (void)fd;
-  (void)offset;
-  (void)length;
 #endif
 }
 
-int Preallocate(int fd, int64_t size) {
 #ifdef __linux__
+void AdviseDontNeed(int fd, int64_t offset, int64_t length) {
+  (void)::posix_fadvise(fd, static_cast<off_t>(offset),
+                        static_cast<off_t>(length), POSIX_FADV_DONTNEED);
+}
+
+int Preallocate(int fd, int64_t size) {
   int allocated = 0;
   for (int retries = 0; retries < 8; ++retries) {
     allocated = ::posix_fallocate(fd, 0, static_cast<off_t>(size));
@@ -695,22 +549,19 @@ int Preallocate(int fd, int64_t size) {
       break;
     }
   }
-  // Only "filesystem does not support fallocate" is benign. EINVAL means an
-  // invalid size/offset request and must surface as an error.
+  // Only "unsupported by filesystem" is benign; EINVAL must surface.
   if (allocated != 0 && allocated != EOPNOTSUPP && allocated != ENOSYS) {
     errno = allocated;
     return -1;
   }
   return 0;
-#else
-  // macOS has fcntl(F_PREALLOCATE), but it reserves blocks without extending
-  // the file and is unsupported on several file systems; callers already
-  // materialize the range with explicit writes, so treat it as unsupported.
-  (void)fd;
-  (void)size;
-  return 0;
-#endif
 }
+#else
+void AdviseDontNeed(int /*fd*/, int64_t /*offset*/, int64_t /*length*/) {}
+// macOS F_PREALLOCATE does not extend the file and is widely unsupported;
+// callers materialize the range with explicit writes.
+int Preallocate(int /*fd*/, int64_t /*size*/) { return 0; }
+#endif
 
 namespace {
 constexpr uint8_t kEmptyMapByte = 0;
@@ -741,35 +592,16 @@ void AdviseMemoryRange(const uint8_t* base, size_t map_size, size_t offset,
 #endif
 }  // namespace
 
-MemoryMap::MemoryMap(MemoryMap&& other) noexcept
-    : data_(other.data_),
-      size_(other.size_),
-      valid_(other.valid_)
-#ifdef TINYLAMB_OS_WINDOWS
-      ,
-      mapping_handle_(other.mapping_handle_)
-#endif
-{
-  other.data_ = nullptr;
-  other.size_ = 0;
-  other.valid_ = false;
-#ifdef TINYLAMB_OS_WINDOWS
-  other.mapping_handle_ = nullptr;
-#endif
-}
+MemoryMap::MemoryMap(MemoryMap&& other) noexcept { *this = std::move(other); }
 
 MemoryMap& MemoryMap::operator=(MemoryMap&& other) noexcept {
   if (this != &other) {
     Close();
-    data_ = other.data_;
-    size_ = other.size_;
-    valid_ = other.valid_;
-    other.data_ = nullptr;
-    other.size_ = 0;
-    other.valid_ = false;
+    data_ = std::exchange(other.data_, nullptr);
+    size_ = std::exchange(other.size_, 0);
+    valid_ = std::exchange(other.valid_, false);
 #ifdef TINYLAMB_OS_WINDOWS
-    mapping_handle_ = other.mapping_handle_;
-    other.mapping_handle_ = nullptr;
+    mapping_handle_ = std::exchange(other.mapping_handle_, nullptr);
 #endif
   }
   return *this;
@@ -783,21 +615,28 @@ int MemoryMap::Open(const std::filesystem::path& path) {
   if (fd < 0) {
     return -1;
   }
-  int64_t file_size = 0;
-  if (FileSize(fd, &file_size) != 0 || file_size < 0) {
+  ScopeExit close_fd([fd] {
     const int saved = errno;
     (void)CloseFile(fd);
-    errno = saved != 0 ? saved : EIO;
+    errno = saved;
+  });
+  int64_t file_size = 0;
+  if (FileSize(fd, &file_size) != 0) {
+    if (errno == 0) {
+      errno = EIO;
+    }
+    return -1;
+  }
+  if (file_size < 0) {
+    errno = EIO;
     return -1;
   }
   if (static_cast<uint64_t>(file_size) >
       static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-    (void)CloseFile(fd);
     errno = EOVERFLOW;
     return -1;
   }
   if (file_size == 0) {
-    (void)CloseFile(fd);
     data_ = &kEmptyMapByte;
     size_ = 0;
     valid_ = true;
@@ -805,46 +644,33 @@ int MemoryMap::Open(const std::filesystem::path& path) {
   }
   const auto map_size = static_cast<size_t>(file_size);
 #ifdef TINYLAMB_OS_WINDOWS
-  const intptr_t raw = ::_get_osfhandle(fd);
-  if (raw == -1) {
-    (void)CloseFile(fd);
-    errno = EBADF;
+  HANDLE h = WinHandleFromFd(fd);
+  if (h == INVALID_HANDLE_VALUE) {
     return -1;
   }
-  HANDLE mapping = ::CreateFileMappingW(reinterpret_cast<HANDLE>(raw), nullptr,
-                                        PAGE_READONLY, 0, 0, nullptr);
+  HANDLE mapping =
+      ::CreateFileMappingW(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
   if (mapping == nullptr) {
-    const DWORD err = ::GetLastError();
-    (void)CloseFile(fd);
-    errno = MapWin32ErrorToErrno(err);
-    return -1;
+    return WinFail(::GetLastError());
   }
   void* view = ::MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, map_size);
-  const DWORD view_err = view == nullptr ? ::GetLastError() : 0;
-  (void)CloseFile(fd);
   if (view == nullptr) {
+    const DWORD view_err = ::GetLastError();
     ::CloseHandle(mapping);
-    errno = MapWin32ErrorToErrno(view_err);
-    return -1;
+    return WinFail(view_err);
   }
   mapping_handle_ = mapping;
   data_ = static_cast<const uint8_t*>(view);
-  size_ = map_size;
-  valid_ = true;
-  return 0;
 #else
   void* addr = ::mmap(nullptr, map_size, PROT_READ, MAP_PRIVATE, fd, 0);
-  const int saved = errno;
-  (void)CloseFile(fd);
   if (addr == MAP_FAILED) {
-    errno = saved;
     return -1;
   }
   data_ = static_cast<const uint8_t*>(addr);
+#endif
   size_ = map_size;
   valid_ = true;
   return 0;
-#endif
 }
 
 void MemoryMap::Close() noexcept {
@@ -868,40 +694,23 @@ void MemoryMap::Close() noexcept {
   valid_ = false;
 }
 
+#ifdef TINYLAMB_OS_WINDOWS
+void MemoryMap::AdviseSequential(size_t /*offset*/,
+                                 size_t /*length*/) const noexcept {}
+void MemoryMap::AdviseWillNeed(size_t /*offset*/,
+                               size_t /*length*/) const noexcept {}
+void MemoryMap::AdviseRandom(size_t /*offset*/,
+                             size_t /*length*/) const noexcept {}
+#else
 void MemoryMap::AdviseSequential(size_t offset, size_t length) const noexcept {
-  if (!valid_) {
-    return;
-  }
-#ifdef TINYLAMB_OS_WINDOWS
-  (void)offset;
-  (void)length;
-#else
   AdviseMemoryRange(data_, size_, offset, length, MADV_SEQUENTIAL);
-#endif
 }
-
 void MemoryMap::AdviseWillNeed(size_t offset, size_t length) const noexcept {
-  if (!valid_) {
-    return;
-  }
-#ifdef TINYLAMB_OS_WINDOWS
-  (void)offset;
-  (void)length;
-#else
   AdviseMemoryRange(data_, size_, offset, length, MADV_WILLNEED);
-#endif
 }
-
 void MemoryMap::AdviseRandom(size_t offset, size_t length) const noexcept {
-  if (!valid_) {
-    return;
-  }
-#ifdef TINYLAMB_OS_WINDOWS
-  (void)offset;
-  (void)length;
-#else
   AdviseMemoryRange(data_, size_, offset, length, MADV_RANDOM);
-#endif
 }
+#endif
 
 }  // namespace tinylamb::platform

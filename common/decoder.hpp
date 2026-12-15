@@ -1,32 +1,17 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #ifndef TINYLAMB_DECODER_HPP
 #define TINYLAMB_DECODER_HPP
 
 #include <cstdint>
 #include <ios>
 #include <istream>
-#include <memory>
 #include <new>
 #include <stdexcept>
 #include <streambuf>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "common/constants.hpp"
@@ -54,8 +39,6 @@ class Decoder {
     return ReadVector(vec, kMaxSerializedVectorElements);
   }
 
-  // max_elements is a per-call tighter bound; serialized vectors also obey
-  // the global format limit, which callers cannot raise.
   template <typename T>
   Decoder& ReadVector(std::vector<T>& vec, uint64_t max_elements) {
     uint64_t size = 0;
@@ -67,66 +50,46 @@ class Decoder {
     }
     try {
       vec.resize(static_cast<size_t>(size));
-      if constexpr (std::is_same_v<T, bool>) {
-        for (uint64_t i = 0; i < size; ++i) {
+      for (uint64_t i = 0; i < size; ++i) {
+        if constexpr (std::is_same_v<T, bool>) {
           bool elem = false;
           *this >> elem;
           vec[i] = elem;
-        }
-      } else {
-        for (uint64_t i = 0; i < size; ++i) {
+        } else {
           *this >> vec[i];
         }
       }
     } catch (const std::bad_alloc&) {
-      // A corrupt length (or a large element type/nested allocation) can make
-      // decode fail; surface it as a stream failure at the Status boundary.
       vec.clear();
-      is_->setstate(std::ios::failbit);
-      return *this;
+      Fail();
     } catch (const std::length_error&) {
       vec.clear();
-      is_->setstate(std::ios::failbit);
-      return *this;
+      Fail();
     }
     return *this;
   }
 
   template <typename T, typename U>
   Decoder& operator>>(std::pair<T, U>& p) {
-    *this >> p.first >> p.second;
-    return *this;
+    return *this >> p.first >> p.second;
   }
 
-  // Sticky failure signal for decode helpers that must reject a value after
-  // it has already been read (unknown discriminants, torn payloads).
   void Fail() { is_->setstate(std::ios::failbit); }
   [[nodiscard]] bool Failed() const { return is_->fail(); }
-  // True when no more bytes remain. Lets decoders read optional trailing
-  // fields written by newer encoders without tripping failbit on old
-  // payloads (e.g. ColumnStats::correlation_).
   [[nodiscard]] bool AtEnd() {
-    // A failed stream makes peek() return EOF via the sentry too. Reporting
-    // that as "clean end" would let a truncated record be accepted as an old
-    // payload with fewer optional trailing fields.
-    if (is_->fail()) {
-      return false;
-    }
-    return is_->peek() == std::char_traits<char>::eof();
+    return !is_->fail() && is_->peek() == std::char_traits<char>::eof();
   }
 
  private:
+  template <typename T, size_t (*Fn)(const char*, T*)>
+  Decoder& ReadScalar(T& val);
+
   std::istream* is_;
 };
 
 namespace detail {
 
-// Non-owning get area over a caller-owned byte range so Decode() can parse
-// in place: the previous std::string copy plus std::stringstream double-
-// copied every payload (index-key decode runs per entry on scan hot paths).
-// The default underflow() reports EOF once the area is consumed, which is
-// exactly the failbit behavior the istream-based Decoder relies on, and
-// peek()-at-end keeps AtEnd()'s optional-trailing-field contract intact.
+// Non-owning get area over caller-owned bytes for zero-copy Decode().
 class StringViewBuffer final : public std::streambuf {
  public:
   explicit StringViewBuffer(std::string_view src) {
@@ -140,11 +103,6 @@ class StringViewBuffer final : public std::streambuf {
 
 }  // namespace detail
 
-// Decode an object from its in-memory encoded form. Returns a Corrupt status
-// when decoding fails or bytes remain, so callers never receive a partial
-// object or silently accept a malformed trailing payload. T must be default
-// constructible and provide `Decoder& operator>>(Decoder&, T&)`. |src| must
-// outlive the call (it always does: decoding completes before Decode returns).
 template <typename T>
 StatusOr<T> Decode(std::string_view src) {
   try {

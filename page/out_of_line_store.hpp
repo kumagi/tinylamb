@@ -341,23 +341,6 @@ class OutOfLineStore {
       const;
   [[nodiscard]] Status SyncDirtySegmentsAndDir(
       const std::unordered_set<uint64_t>& dirty_segments) const;
-  struct VolatileMapsDrop {
-    std::unordered_map<OutOfLineValueId, std::shared_ptr<const MemValueEntry>,
-                       OutOfLineValueIdHash>
-        committed_mem;
-    std::unordered_map<
-        txn_id_t,
-        std::unordered_map<OutOfLineValueId, std::shared_ptr<MemValueEntry>,
-                           OutOfLineValueIdHash>>
-        pending_by_txn;
-    std::unordered_map<txn_id_t, std::shared_ptr<PendingSpillFile>>
-        pending_spill_by_txn;
-    std::unordered_map<txn_id_t,
-                       std::unordered_map<OutOfLineValueId, RecoveryPending,
-                                          OutOfLineValueIdHash>>
-        recovery_staging;
-  };
-  VolatileMapsDrop DetachVolatileMapsLocked();
 
   std::string db_name_;
   std::atomic<size_t> segment_capacity_{kDefaultSegmentCapacity};
@@ -401,6 +384,10 @@ class OutOfLineStore {
                      std::unordered_map<OutOfLineValueId, RecoveryPending,
                                         OutOfLineValueIdHash>>
       recovery_staging_;
+  void DrainMutableMapsOutsideLock(
+      decltype(committed_mem_)* cm_out, decltype(pending_by_txn_)* pt_out,
+      decltype(pending_spill_by_txn_)* ps_out,
+      decltype(recovery_staging_)* rs_out) noexcept;
   mutable std::vector<std::weak_ptr<const OutOfLineGenerationPin>> active_pins_;
 
   // I/O accounting counters.

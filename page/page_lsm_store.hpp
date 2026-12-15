@@ -21,6 +21,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <list>
 #include <map>
@@ -40,6 +41,59 @@
 #include "page/row_page.hpp"
 
 namespace tinylamb {
+
+namespace page_detail {
+
+struct UniqueFd {
+  int fd{-1};
+  explicit UniqueFd(int f = -1) noexcept : fd(f) {}
+  UniqueFd(const UniqueFd&) = delete;
+  UniqueFd& operator=(const UniqueFd&) = delete;
+  UniqueFd(UniqueFd&& o) noexcept : fd(std::exchange(o.fd, -1)) {}
+  UniqueFd& operator=(UniqueFd&& o) noexcept {
+    if (this != &o) {
+      Reset(o.Release());
+    }
+    return *this;
+  }
+  ~UniqueFd() { Reset(); }
+  int Release() noexcept { return std::exchange(fd, -1); }
+  void Reset(int next = -1) noexcept;
+};
+
+template <typename T>
+inline void AppendLe(std::string* dst, const T& v) {
+  dst->append(reinterpret_cast<const char*>(&v), sizeof(T));
+}
+
+template <typename T>
+inline bool ConsumeLe(const char* data, size_t size, size_t* off, T* out) {
+  if (*off + sizeof(T) > size) {
+    return false;
+  }
+  std::memcpy(out, data + *off, sizeof(T));
+  *off += sizeof(T);
+  return true;
+}
+
+template <typename T>
+inline bool ConsumeViewLe(std::string_view* src, T* out) noexcept {
+  if (src->size() < sizeof(T)) {
+    return false;
+  }
+  std::memcpy(out, src->data(), sizeof(T));
+  src->remove_prefix(sizeof(T));
+  return true;
+}
+
+Status PwriteAllFd(int fd, const void* data, size_t len, uint64_t offset,
+                   const char* err_ctx = "pwrite failed",
+                   StatusCode enospc_code = StatusCode::kIOError);
+Status PreadAllFd(int fd, void* dst, size_t len, uint64_t offset,
+                  const char* err_ctx = "pread failed",
+                  Status eof_status = Status::kCorrupt);
+
+}  // namespace page_detail
 
 // Compact 16-byte descriptor for a non-resident committed RowPage whose payload
 // resides in `<db>.blocks.<generation>`.
@@ -214,6 +268,8 @@ class LsmBlockCache {
                                   size_t* emergency_out) noexcept;
   static void ReleaseStorageBytes(size_t normal_bytes,
                                   size_t emergency_bytes) noexcept;
+  size_t EraseEntryLocked(
+      std::unordered_map<CacheKey, Entry, CacheKeyHash>::iterator it) noexcept;
 
   mutable std::mutex mu_;
   std::list<CacheKey> lru_;
@@ -258,6 +314,7 @@ class LsmRunCursor {
  private:
   Status LoadBlock(size_t bidx);
   Status PrevNonEmptyFrom(size_t bidx);
+  void ResetPosition(size_t bidx) noexcept;
 
   int fd_;
   std::mutex& file_mu_;

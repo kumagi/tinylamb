@@ -12,13 +12,16 @@
 
 namespace tinylamb {
 namespace {
+
 constexpr size_t kBufferValues = 4096;
+
 struct Reader {
   std::FILE* file{nullptr};
   uint64_t remaining{0};
   std::array<uint64_t, kBufferValues> buffer{};
   size_t offset{0};
   size_t size{0};
+
   StatusOr<std::optional<uint64_t>> Next() {
     if (offset == size) {
       if (remaining == 0) {
@@ -34,38 +37,43 @@ struct Reader {
     return std::optional<uint64_t>(buffer[offset++]);
   }
 };
+
 Status Rewind(std::FILE* file) {
-  if (file == nullptr) {
-    return StatusError(StatusCode::kIOError, "distinct run rewind failed");
-  }
-  if (std::fflush(file) != 0 || std::fseek(file, 0, SEEK_SET) != 0) {
+  if (file == nullptr || std::fflush(file) != 0 ||
+      std::fseek(file, 0, SEEK_SET) != 0) {
     return StatusError(StatusCode::kIOError, "distinct run rewind failed");
   }
   return Status::kSuccess;
 }
 
-// Spill placement follows TINYLAMB_TEMP via
-// ProcessMemoryBudget::ResolveTempDirectory() instead of std::tmpfile()'s
-// fixed P_tmpdir (note: SpillStore honors TINYLAMB_TEMP_DIR independently).
-// The unlinked fd keeps tmpfile()'s auto-delete contract.
 std::FILE* OpenRunFile() {
-  const int fd = platform::OpenUnlinkedTempFile(
-      ProcessMemoryBudget::ResolveTempDirectory());
-  return platform::FdOpenStream(fd, "w+b");
+  return platform::FdOpenStream(
+      platform::OpenUnlinkedTempFile(
+          ProcessMemoryBudget::ResolveTempDirectory()),
+      "w+b");
 }
+
+Status CurrentExceptionStatus(const char* oom_msg, const char* fallback_msg) {
+  try {
+    throw;
+  } catch (const std::bad_alloc&) {
+    return StatusError(StatusCode::kMemoryLimitExceeded, oom_msg);
+  } catch (const std::exception& error) {
+    return StatusError(StatusCode::kRuntimeError, error.what());
+  } catch (...) {
+    return StatusError(StatusCode::kRuntimeError, fallback_msg);
+  }
+}
+
 }  // namespace
 
 Status SortedDistinctRuns::Add(std::span<const uint64_t> sorted) try {
   if (sorted.empty()) {
     return Status::kSuccess;
   }
-  // Merge relies on 2-pointer union + adjacent-dup elimination; an unsorted
-  // input silently breaks COUNT(DISTINCT) correctness.
-  for (size_t i = 1; i < sorted.size(); ++i) {
-    if (sorted[i] < sorted[i - 1]) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "SortedDistinctRuns::Add requires a sorted span");
-    }
+  if (!std::is_sorted(sorted.begin(), sorted.end())) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "SortedDistinctRuns::Add requires a sorted span");
   }
   Run run{.file = File(OpenRunFile()), .count = sorted.size()};
   if (!run.file || std::fwrite(sorted.data(), sizeof(uint64_t), sorted.size(),
@@ -73,13 +81,9 @@ Status SortedDistinctRuns::Add(std::span<const uint64_t> sorted) try {
     return StatusError(StatusCode::kIOError, "distinct run write failed");
   }
   return Insert(std::move(run), 0);
-} catch (const std::bad_alloc&) {
-  return StatusError(StatusCode::kMemoryLimitExceeded,
-                     "distinct run out of memory");
-} catch (const std::exception& error) {
-  return StatusError(StatusCode::kRuntimeError, error.what());
 } catch (...) {
-  return StatusError(StatusCode::kRuntimeError, "distinct run failed");
+  return CurrentExceptionStatus("distinct run out of memory",
+                                "distinct run failed");
 }
 
 StatusOr<SortedDistinctRuns::Run> SortedDistinctRuns::Merge(const Run& left,
@@ -106,9 +110,9 @@ StatusOr<SortedDistinctRuns::Run> SortedDistinctRuns::Merge(const Run& left,
   std::array<uint64_t, kBufferValues> buffer{};
   size_t used = 0;
   std::optional<uint64_t> previous;
-  const auto flush = [&]() -> Status {
+  auto flush = [&]() -> Status {
     if (used == 0) {
-      return Status::kSuccess;  // no buffered values; skip the zero-byte write
+      return Status::kSuccess;
     }
     if (std::fwrite(buffer.data(), sizeof(uint64_t), used, output.file.get()) !=
         used) {
@@ -137,22 +141,20 @@ StatusOr<SortedDistinctRuns::Run> SortedDistinctRuns::Merge(const Run& left,
 }
 
 Status SortedDistinctRuns::Insert(Run run, size_t level) {
-  const size_t start_level = level;
+  const size_t start = level;
   while (level < levels_.size()) {
-    const std::optional<Run>& existing = levels_[level];
-    if (!existing.has_value()) {
+    const auto& cur = levels_[level];
+    if (!cur.has_value()) {
       break;
     }
-    // Stage merged carries without mutating `levels_` so an error partway
-    // through never destroys already-committed runs in lower levels.
-    ASSIGN_OR_RETURN(Run, merged, Merge(run, *existing));
+    ASSIGN_OR_RETURN(Run, merged, Merge(run, *cur));
     run = std::move(merged);
     ++level;
   }
   if (level >= levels_.size()) {
     levels_.resize(level + 1);
   }
-  for (size_t i = start_level; i < level; ++i) {
+  for (size_t i = start; i < level; ++i) {
     levels_[i].reset();
   }
   levels_[level] = std::move(run);
@@ -171,8 +173,6 @@ Status SortedDistinctRuns::Absorb(SortedDistinctRuns&& other) try {
       return borrowed != nullptr || owned.has_value();
     }
   };
-  // Each level holds either an original run or a newly merged temporary.
-  // Original files are untouched until every merge has succeeded.
   const size_t max_levels = std::max(levels_.size(), other.levels_.size());
   std::vector<StagedRun> staged;
   if (max_levels >= staged.max_size()) {
@@ -180,22 +180,21 @@ Status SortedDistinctRuns::Absorb(SortedDistinctRuns&& other) try {
   }
   staged.resize(max_levels + 1);
   for (size_t i = 0; i < levels_.size(); ++i) {
-    auto& level = levels_[i];
-    if (level.has_value()) {
-      staged[i].borrowed = &level.value();
+    if (auto& cur = levels_[i]; cur.has_value()) {
+      staged[i].borrowed = &*cur;
     }
   }
   for (size_t i = 0; i < other.levels_.size(); ++i) {
-    auto& other_level = other.levels_[i];
-    if (!other_level.has_value()) {
+    auto& src = other.levels_[i];
+    if (!src.has_value()) {
       continue;
     }
-    Run* borrowed = &other_level.value();
+    Run* borrowed = &*src;
     std::optional<Run> carry;
     size_t level = i;
     while (level < staged.size() && staged[level].HasValue()) {
-      const Run& incoming = carry ? *carry : *borrowed;
-      ASSIGN_OR_RETURN(Run, merged, Merge(staged[level].Get(), incoming));
+      ASSIGN_OR_RETURN(Run, merged,
+                       Merge(staged[level].Get(), carry ? *carry : *borrowed));
       staged[level].borrowed = nullptr;
       staged[level].owned.reset();
       carry = std::move(merged);
@@ -225,52 +224,36 @@ Status SortedDistinctRuns::Absorb(SortedDistinctRuns&& other) try {
   levels_ = std::move(result);
   other.levels_.clear();
   return Status::kSuccess;
-} catch (const std::bad_alloc&) {
-  return StatusError(StatusCode::kMemoryLimitExceeded,
-                     "distinct absorb out of memory");
-} catch (const std::exception& error) {
-  return StatusError(StatusCode::kRuntimeError, error.what());
 } catch (...) {
-  return StatusError(StatusCode::kRuntimeError, "distinct absorb failed");
+  return CurrentExceptionStatus("distinct absorb out of memory",
+                                "distinct absorb failed");
 }
 
 Status SortedDistinctRuns::ForEach(
     const std::function<void(uint64_t)>& consume) {
-  // Keep ownership of the merged run inside `levels_[0]` throughout iteration
-  // so every failure path -- I/O error, `consume` throwing, or `bad_alloc` --
-  // preserves the distinct values without allocating on the error path.
   Status status = Status::kSuccess;
   try {
-    // Keep every input owned by levels_ until all merges succeed. A failed
-    // merge then leaves the original runs intact for a retry.
     std::optional<Run> merged_run;
     size_t first_level = levels_.size();
     const Run* first_run = nullptr;
     for (size_t i = 0; i < levels_.size(); ++i) {
-      auto& level = levels_[i];
-      if (!level.has_value()) {
+      const auto& cur = levels_[i];
+      if (!cur.has_value()) {
         continue;
       }
       if (first_level == levels_.size()) {
         first_level = i;
-        first_run = &level.value();
+        first_run = &*cur;
         continue;
       }
-      const Run* left = first_run;
-      if (merged_run.has_value()) {
-        left = &merged_run.value();
-      }
-      ASSIGN_OR_RETURN(Run, merged, Merge(*left, level.value()));
+      ASSIGN_OR_RETURN(Run, merged,
+                       Merge(merged_run ? *merged_run : *first_run, *cur));
       merged_run = std::move(merged);
     }
     if (!merged_run && first_level == levels_.size()) {
       levels_.clear();
       return Status::kSuccess;
     }
-    // `levels_` has at least one element here (either `merged_run` merged two
-    // of them or `first_level < levels_.size()`). Moving the single surviving
-    // run into `levels_[0]` and shrinking via `resize(1)` never allocates and
-    // keeps ownership in `levels_` until iteration completes cleanly.
     std::optional<Run> chosen =
         merged_run ? std::move(merged_run) : std::move(levels_[first_level]);
     if (!chosen.has_value()) {
@@ -299,14 +282,9 @@ Status SortedDistinctRuns::ForEach(
         }
       }
     }
-  } catch (const std::bad_alloc&) {
-    status = StatusError(StatusCode::kMemoryLimitExceeded,
-                         "distinct iteration out of memory");
-  } catch (const std::exception& error) {
-    status = StatusError(StatusCode::kRuntimeError, error.what());
   } catch (...) {
-    status =
-        StatusError(StatusCode::kRuntimeError, "distinct iteration failed");
+    status = CurrentExceptionStatus("distinct iteration out of memory",
+                                    "distinct iteration failed");
   }
   if (status == Status::kSuccess) {
     levels_.clear();
@@ -324,4 +302,5 @@ Status SortedDistinctRuns::MergeSelfForTest() {
   }
   return StatusError(StatusCode::kNotExists, "no run available for self-merge");
 }
+
 }  // namespace tinylamb

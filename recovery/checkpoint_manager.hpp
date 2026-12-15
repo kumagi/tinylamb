@@ -46,7 +46,7 @@ class CheckpointManager {
 
   CheckpointManager(std::string_view path, TransactionManager* tm,
                     PageManager* pm, size_t interval = 5);
-  ~CheckpointManager();
+  ~CheckpointManager() { Stop(); }
 
   // T3687: Start() is restart-safe.  Before the first Stop() it just arms
   // the worker predicate; after Stop() (which joins the worker thread out
@@ -111,39 +111,27 @@ class CheckpointManager {
   size_t interval_seconds_;
   std::mutex checkpoint_mu_;
   std::mutex worker_wait_mu_;
-  // Serializes Start()/Stop() as a whole. Callback registration must happen
-  // outside worker_wait_mu_ (the compaction thread holds compaction_cb_mu_
-  // while calling into RequestCompaction), so a separate lock is needed to
-  // stop a concurrent Stop() from clearing a callback Start() just installed
-  // -- or Start() re-installing one Stop() just cleared.
+  // Serializes Start()/Stop() outside worker_wait_mu_ so SetCompactionCallback
+  // runs before worker_wait_mu_ (compaction_cb_mu_ -> worker_wait_mu_).
   std::mutex lifecycle_mu_;
   std::condition_variable worker_wait_cv_;
-  // WAL retention warning support (`TINYLAMB_WAL_RETENTION_WARN_BYTES`).
   static uint64_t DefaultWalRetentionWarnBytes() noexcept;
-  void MaybeWarnWalRetention(uint64_t retained_bytes, txn_id_t oldest_txn,
-                             lsn_t oldest_first_lsn, lsn_t replay_anchor_lsn,
-                             lsn_t lowest_retained_lsn, lsn_t durable_lsn);
+  void SetCallback(bool on);
+  lsn_t CaptureReplayFrontier(txn_id_t* oldest_txn_out,
+                              lsn_t* snap_lsn_out) const;
   std::atomic<uint64_t> wal_retention_warn_bytes_override_{
       std::numeric_limits<uint64_t>::max()};
   std::atomic<int64_t> last_wal_retention_warn_ms_{0};
   std::atomic<uint64_t> wal_retention_warn_count_{0};
-  // T4262: bytes of retained (durable, un-recycled) WAL that make the
-  // worker's periodic watchdog pass run a checkpoint without a compaction
-  // request; 0 selects the default (half the retention-warning threshold).
+  // Bytes of retained WAL that trigger a periodic watchdog checkpoint (0 =
+  // half of DefaultWalRetentionWarnBytes()).
   std::atomic<uint64_t> wal_lag_checkpoint_bytes_override_{0};
-  // Bumped by every RequestCompaction so the worker can tell "the request
-  // I am about to clear is still the one I consumed" from a request that
-  // arrived while the checkpoint was running.
+  // Distinguishes consumed vs newly arrived RequestCompaction calls.
   uint64_t request_generation_ = 0;
   std::atomic<uint64_t> worker_checkpoints_{0};
-  // Durable frontier and replay anchor recorded by the last successful
-  // WriteCheckpoint(), used by the periodic WAL-lag watchdog to avoid
-  // repeating full checkpoints while retained WAL is pinned or unrecyclable
-  // and neither frontier has made progress.
+  // Frontiers recorded by last WriteCheckpoint to skip idle watchdog cycles.
   std::atomic<lsn_t> last_checkpoint_snap_lsn_{0};
   std::atomic<lsn_t> last_checkpoint_replay_lsn_{0};
-  // One-shot diagnostic for a logger-less manager: the worker cannot measure
-  // WAL lag in that configuration, so warn once instead of staying silent.
   std::atomic<bool> no_logger_warned_{false};
   std::thread checkpoint_worker_;
 };

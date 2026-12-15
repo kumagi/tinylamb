@@ -29,16 +29,10 @@ struct GcVersionStamp {
 [[nodiscard]] inline bool IsGcChainWakeupDue(
     std::span<const GcVersionStamp> live_oldest_first, bool pending,
     uint64_t snap, uint64_t durable) noexcept {
-  if (live_oldest_first.size() >= 2 && live_oldest_first[1].ts <= snap) {
-    return true;
-  }
-  if (!pending && !live_oldest_first.empty()) {
-    const GcVersionStamp& last = live_oldest_first.back();
-    if (last.ts <= snap && last.lsn <= durable) {
-      return true;
-    }
-  }
-  return false;
+  return (live_oldest_first.size() >= 2 && live_oldest_first[1].ts <= snap) ||
+         (!pending && !live_oldest_first.empty() &&
+          live_oldest_first.back().ts <= snap &&
+          live_oldest_first.back().lsn <= durable);
 }
 
 // Aggregate wakeup fence across all chains retained by a full GC sweep.
@@ -46,11 +40,8 @@ struct GcSweepWakeupFence {
   uint64_t min_second_ts{std::numeric_limits<uint64_t>::max()};
   uint64_t min_tail_ts{std::numeric_limits<uint64_t>::max()};
   uint64_t min_tail_lsn{std::numeric_limits<uint64_t>::max()};
-  bool has_second{false};
-  bool has_unpinned_tail{false};
+  bool has_second{false}, has_unpinned_tail{false};
 
-  // O(1) observation using only the second version's timestamp (if the chain
-  // has >= 2 versions) and the tail version stamp (if non-empty).
   void ObserveEndpoints(std::optional<uint64_t> second_ts,
                         std::optional<GcVersionStamp> tail,
                         bool pending) noexcept {
@@ -64,31 +55,21 @@ struct GcSweepWakeupFence {
       min_tail_lsn = std::min(tail->lsn, min_tail_lsn);
     }
   }
-
   void Observe(std::span<const GcVersionStamp> live_oldest_first,
                bool pending) noexcept {
-    std::optional<uint64_t> second_ts;
-    if (live_oldest_first.size() >= 2) {
-      second_ts = live_oldest_first[1].ts;
-    }
-    std::optional<GcVersionStamp> tail;
-    if (!live_oldest_first.empty()) {
-      tail = live_oldest_first.back();
-    }
-    ObserveEndpoints(second_ts, tail, pending);
+    ObserveEndpoints(live_oldest_first.size() >= 2
+                         ? std::optional<uint64_t>(live_oldest_first[1].ts)
+                         : std::nullopt,
+                     live_oldest_first.empty() ? std::nullopt
+                                               : std::optional<GcVersionStamp>(
+                                                     live_oldest_first.back()),
+                     pending);
   }
-
-  // Conservative necessary condition: if this returns false at `(snap,
-  // durable)`, no observed chain can release any entry (`GcWakeup.Goal`).
   [[nodiscard]] bool MayReleaseAt(uint64_t snap,
                                   uint64_t durable) const noexcept {
-    if (has_second && min_second_ts <= snap) {
-      return true;
-    }
-    if (has_unpinned_tail && min_tail_ts <= snap && min_tail_lsn <= durable) {
-      return true;
-    }
-    return false;
+    return (has_second && min_second_ts <= snap) ||
+           (has_unpinned_tail && min_tail_ts <= snap &&
+            min_tail_lsn <= durable);
   }
 };
 

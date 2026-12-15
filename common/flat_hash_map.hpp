@@ -17,7 +17,6 @@
 #include "common/hash.hpp"
 
 namespace tinylamb {
-
 namespace detail {
 
 template <typename K>
@@ -45,10 +44,8 @@ concept TransparentPair = requires {
 
 }  // namespace detail
 
-// Open-addressing hash map with 1-byte H2 metadata tags and linear probing.
-// Memory layout: ctrl_[cap] + slots_[cap], max load 75% (occupied +
-// tombstones). Note: insertions and rehashes invalidate pointers, references,
-// and iterators.
+// Open-addressing hash map: 1-byte H2 tags, linear probing, max 75% load.
+// Insertions and rehashes invalidate pointers, references, and iterators.
 template <typename Key, typename Value,
           typename Hash = detail::DefaultFlatHash<Key>,
           typename KeyEqual = std::equal_to<Key>>
@@ -75,13 +72,10 @@ class FlatHashMap {
   static constexpr bool IsOccupied(uint8_t tag) noexcept {
     return (tag & 0x80U) != 0;
   }
-
   static constexpr uint8_t H2(uint64_t h) noexcept {
     return static_cast<uint8_t>((h >> 57) | 0x80U);
   }
 
-  // Raw uninitialized slot union so `const Key` pairs can live in-place
-  // without reinterpret_cast or std::launder.
   union Slot {
     Slot() noexcept {}
     ~Slot() {}
@@ -100,28 +94,23 @@ class FlatHashMap {
         std::conditional_t<IsConst, const value_type&, value_type&>;
 
     IteratorImpl() noexcept = default;
-
-    // Allow implicit conversion from iterator to const_iterator.
     template <bool WasConst>
       requires(IsConst && !WasConst)
-    IteratorImpl(const IteratorImpl<WasConst>& other) noexcept
-        : map_(other.map_), idx_(other.idx_) {}
+    IteratorImpl(const IteratorImpl<WasConst>& o) noexcept
+        : map_(o.map_), idx_(o.idx_) {}
 
     reference operator*() const noexcept { return map_->slots_[idx_].kv; }
     pointer operator->() const noexcept { return &map_->slots_[idx_].kv; }
-
     IteratorImpl& operator++() noexcept {
       ++idx_;
       SkipEmpty();
       return *this;
     }
-
     IteratorImpl operator++(int) noexcept {
       IteratorImpl tmp = *this;
       ++(*this);
       return tmp;
     }
-
     friend bool operator==(const IteratorImpl& a,
                            const IteratorImpl& b) noexcept {
       return a.map_ == b.map_ && a.idx_ == b.idx_;
@@ -135,12 +124,9 @@ class FlatHashMap {
     IteratorImpl(MapPtr map, size_type idx) noexcept : map_(map), idx_(idx) {
       SkipEmpty();
     }
-
     void SkipEmpty() noexcept {
-      if (map_ == nullptr) {
-        return;
-      }
-      while (idx_ < map_->capacity_ && !IsOccupied(map_->ctrl_[idx_])) {
+      while (map_ != nullptr && idx_ < map_->capacity_ &&
+             !IsOccupied(map_->ctrl_[idx_])) {
         ++idx_;
       }
     }
@@ -154,7 +140,6 @@ class FlatHashMap {
   using const_iterator = IteratorImpl<true>;
 
   FlatHashMap() = default;
-
   explicit FlatHashMap(size_type initial_capacity, Hash hash = Hash(),
                        KeyEqual equal = KeyEqual())
       : hash_(std::move(hash)), equal_(std::move(equal)) {
@@ -162,7 +147,6 @@ class FlatHashMap {
       reserve(initial_capacity);
     }
   }
-
   FlatHashMap(std::initializer_list<value_type> init,
               size_type initial_capacity = 0, Hash hash = Hash(),
               KeyEqual equal = KeyEqual())
@@ -172,72 +156,58 @@ class FlatHashMap {
       emplace(item.first, item.second);
     }
   }
-
-  FlatHashMap(const FlatHashMap& other)
-      : hash_(other.hash_), equal_(other.equal_) {
-    if (other.size_ == 0) {
+  FlatHashMap(const FlatHashMap& o) : hash_(o.hash_), equal_(o.equal_) {
+    if (o.size_ == 0) {
       return;
     }
-    RehashTo(CapacityForCount(other.size_));
-    for (size_type i = 0; i < other.capacity_; ++i) {
-      if (IsOccupied(other.ctrl_[i])) {
-        const auto& kv = other.slots_[i].kv;
-        InsertUniqueUnchecked(kv.first, kv.second);
+    RehashTo(CapacityForCount(o.size_));
+    for (size_type i = 0; i < o.capacity_; ++i) {
+      if (IsOccupied(o.ctrl_[i])) {
+        PlaceUnique(ctrl_.get(), slots_.get(), capacity_ - 1,
+                    o.slots_[i].kv.first, o.slots_[i].kv.second);
       }
     }
+    size_ = o.size_;
   }
-
-  FlatHashMap(FlatHashMap&& other) noexcept
-      : ctrl_(std::move(other.ctrl_)),
-        slots_(std::move(other.slots_)),
-        capacity_(other.capacity_),
-        size_(other.size_),
-        tombstones_(other.tombstones_),
-        hash_(std::move(other.hash_)),
-        equal_(std::move(other.equal_)) {
-    other.capacity_ = 0;
-    other.size_ = 0;
-    other.tombstones_ = 0;
-  }
-
-  FlatHashMap& operator=(const FlatHashMap& other) {
-    if (this == &other) {
-      return *this;
+  FlatHashMap(FlatHashMap&& o) noexcept
+      : ctrl_(std::move(o.ctrl_)),
+        slots_(std::move(o.slots_)),
+        capacity_(std::exchange(o.capacity_, 0)),
+        size_(std::exchange(o.size_, 0)),
+        tombstones_(std::exchange(o.tombstones_, 0)),
+        hash_(std::move(o.hash_)),
+        equal_(std::move(o.equal_)) {}
+  FlatHashMap& operator=(const FlatHashMap& o) {
+    if (this != &o) {
+      FlatHashMap tmp(o);
+      swap(tmp);
     }
-    FlatHashMap tmp(other);
-    swap(tmp);
     return *this;
   }
-
-  FlatHashMap& operator=(FlatHashMap&& other) noexcept {
-    if (this == &other) {
-      return *this;
+  FlatHashMap& operator=(FlatHashMap&& o) noexcept {
+    if (this != &o) {
+      DestroyOccupied();
+      ctrl_ = std::move(o.ctrl_);
+      slots_ = std::move(o.slots_);
+      capacity_ = std::exchange(o.capacity_, 0);
+      size_ = std::exchange(o.size_, 0);
+      tombstones_ = std::exchange(o.tombstones_, 0);
+      hash_ = std::move(o.hash_);
+      equal_ = std::move(o.equal_);
     }
-    DestroyOccupied();
-    ctrl_ = std::move(other.ctrl_);
-    slots_ = std::move(other.slots_);
-    capacity_ = other.capacity_;
-    size_ = other.size_;
-    tombstones_ = other.tombstones_;
-    hash_ = std::move(other.hash_);
-    equal_ = std::move(other.equal_);
-    other.capacity_ = 0;
-    other.size_ = 0;
-    other.tombstones_ = 0;
     return *this;
   }
-
   ~FlatHashMap() { DestroyOccupied(); }
 
-  void swap(FlatHashMap& other) noexcept {
+  void swap(FlatHashMap& o) noexcept {
     using std::swap;
-    swap(ctrl_, other.ctrl_);
-    swap(slots_, other.slots_);
-    swap(capacity_, other.capacity_);
-    swap(size_, other.size_);
-    swap(tombstones_, other.tombstones_);
-    swap(hash_, other.hash_);
-    swap(equal_, other.equal_);
+    swap(ctrl_, o.ctrl_);
+    swap(slots_, o.slots_);
+    swap(capacity_, o.capacity_);
+    swap(size_, o.size_);
+    swap(tombstones_, o.tombstones_);
+    swap(hash_, o.hash_);
+    swap(equal_, o.equal_);
   }
 
   iterator begin() noexcept { return iterator(this, 0); }
@@ -252,95 +222,69 @@ class FlatHashMap {
   [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
   [[nodiscard]] size_type size() const noexcept { return size_; }
   [[nodiscard]] size_type capacity() const noexcept { return capacity_; }
-
   [[nodiscard]] size_type MemoryBytes() const noexcept {
-    if (capacity_ == 0) {
-      return 0;
-    }
     return capacity_ * (sizeof(uint8_t) + sizeof(Slot));
   }
 
   void clear() noexcept {
-    if (capacity_ == 0) {
-      return;
+    if (capacity_ != 0) {
+      DestroyOccupied();
+      std::fill_n(ctrl_.get(), capacity_, kEmpty);
+      size_ = 0;
+      tombstones_ = 0;
     }
-    DestroyOccupied();
-    std::fill_n(ctrl_.get(), capacity_, kEmpty);
-    size_ = 0;
-    tombstones_ = 0;
   }
-
   void reserve(size_type count) {
-    if (count == 0) {
-      return;
-    }
-    const size_type want = CapacityForCount(count);
-    if (want > capacity_) {
-      RehashTo(want);
+    if (count > 0) {
+      if (const size_type want = CapacityForCount(count); want > capacity_) {
+        RehashTo(want);
+      }
     }
   }
-
   void shrink_to_fit() {
     if (size_ == 0) {
       DestroyOccupied();
       ctrl_.reset();
       slots_.reset();
-      capacity_ = 0;
-      tombstones_ = 0;
+      capacity_ = size_ = tombstones_ = 0;
       return;
     }
-    const size_type min_cap = CapacityForCount(size_);
-    if (min_cap < capacity_ || tombstones_ > 0) {
+    if (const size_type min_cap = CapacityForCount(size_);
+        min_cap < capacity_ || tombstones_ > 0) {
       RehashTo(min_cap);
     }
   }
 
-  iterator find(const key_type& key) noexcept {
-    const size_type idx = FindSlot(key);
-    return idx == kNpos ? end() : iterator(this, idx);
-  }
-
+  iterator find(const key_type& key) noexcept { return FindIter(this, key); }
   const_iterator find(const key_type& key) const noexcept {
-    const size_type idx = FindSlot(key);
-    return idx == kNpos ? end() : const_iterator(this, idx);
+    return FindIter(this, key);
   }
-
   template <typename K>
     requires detail::TransparentPair<Hash, KeyEqual>
   iterator find(const K& key) noexcept {
-    const size_type idx = FindSlot(key);
-    return idx == kNpos ? end() : iterator(this, idx);
+    return FindIter(this, key);
   }
-
   template <typename K>
     requires detail::TransparentPair<Hash, KeyEqual>
   const_iterator find(const K& key) const noexcept {
-    const size_type idx = FindSlot(key);
-    return idx == kNpos ? end() : const_iterator(this, idx);
+    return FindIter(this, key);
   }
 
   [[nodiscard]] bool contains(const key_type& key) const noexcept {
     return FindSlot(key) != kNpos;
   }
-
   template <typename K>
     requires detail::TransparentPair<Hash, KeyEqual>
   [[nodiscard]] bool contains(const K& key) const noexcept {
     return FindSlot(key) != kNpos;
   }
-
   [[nodiscard]] size_type count(const key_type& key) const noexcept {
     return contains(key) ? 1 : 0;
   }
 
   mapped_type& at(const key_type& key) {
-    const size_type idx = FindSlot(key);
-    if (idx == kNpos) {
-      throw std::out_of_range("FlatHashMap::at: key not found");
-    }
-    return slots_[idx].kv.second;
+    return const_cast<mapped_type&>(std::as_const(*this).at(key));
   }
-
   const mapped_type& at(const key_type& key) const {
     const size_type idx = FindSlot(key);
     if (idx == kNpos) {
@@ -352,7 +296,6 @@ class FlatHashMap {
   mapped_type& operator[](const key_type& key) {
     return try_emplace(key).first->second;
   }
-
   mapped_type& operator[](key_type&& key) {
     return try_emplace(std::move(key)).first->second;
   }
@@ -361,88 +304,49 @@ class FlatHashMap {
   std::pair<iterator, bool> try_emplace(const key_type& key, Args&&... args) {
     return TryEmplaceImpl(key, std::forward<Args>(args)...);
   }
-
   template <typename... Args>
   std::pair<iterator, bool> try_emplace(key_type&& key, Args&&... args) {
     return TryEmplaceImpl(std::move(key), std::forward<Args>(args)...);
   }
-
   std::pair<iterator, bool> insert(const value_type& kv) {
     return try_emplace(kv.first, kv.second);
   }
-
   std::pair<iterator, bool> insert(value_type&& kv) {
     return try_emplace(std::move(const_cast<Key&>(kv.first)),
                        std::move(kv.second));
   }
-
   template <typename K, typename V>
   std::pair<iterator, bool> emplace(K&& key, V&& value) {
     return try_emplace(std::forward<K>(key), std::forward<V>(value));
   }
-
   template <typename P>
   std::pair<iterator, bool> emplace(P&& pair_arg) {
     return try_emplace(std::forward<P>(pair_arg).first,
                        std::forward<P>(pair_arg).second);
   }
-
   template <typename M>
   std::pair<iterator, bool> insert_or_assign(const key_type& key, M&& obj) {
-    auto [it, inserted] = try_emplace(key, std::forward<M>(obj));
-    if (!inserted) {
-      it->second = std::forward<M>(obj);
-    }
-    return {it, inserted};
+    return InsertOrAssignImpl(key, std::forward<M>(obj));
   }
-
   template <typename M>
   std::pair<iterator, bool> insert_or_assign(key_type&& key, M&& obj) {
-    auto [it, inserted] = try_emplace(std::move(key), std::forward<M>(obj));
-    if (!inserted) {
-      it->second = std::forward<M>(obj);
-    }
-    return {it, inserted};
+    return InsertOrAssignImpl(std::move(key), std::forward<M>(obj));
   }
 
   iterator erase(const_iterator pos) noexcept {
     const size_type idx = pos.idx_;
     if (idx < capacity_ && IsOccupied(ctrl_[idx])) {
-      std::destroy_at(&slots_[idx].kv);
-      ctrl_[idx] = kTombstone;
-      --size_;
-      ++tombstones_;
+      EraseSlot(idx);
       return iterator(this, idx + 1);
     }
     return end();
   }
-
   iterator erase(iterator pos) noexcept { return erase(const_iterator(pos)); }
-
-  size_type erase(const key_type& key) noexcept {
-    const size_type idx = FindSlot(key);
-    if (idx == kNpos) {
-      return 0;
-    }
-    std::destroy_at(&slots_[idx].kv);
-    ctrl_[idx] = kTombstone;
-    --size_;
-    ++tombstones_;
-    return 1;
-  }
-
+  size_type erase(const key_type& key) noexcept { return EraseKey(key); }
   template <typename K>
     requires detail::TransparentPair<Hash, KeyEqual>
   size_type erase(const K& key) noexcept {
-    const size_type idx = FindSlot(key);
-    if (idx == kNpos) {
-      return 0;
-    }
-    std::destroy_at(&slots_[idx].kv);
-    ctrl_[idx] = kTombstone;
-    --size_;
-    ++tombstones_;
-    return 1;
+    return EraseKey(key);
   }
 
   friend bool operator==(const FlatHashMap& a, const FlatHashMap& b) {
@@ -460,13 +364,45 @@ class FlatHashMap {
 
  private:
   static size_type CapacityForCount(size_type count) noexcept {
-    // Choose smallest power-of-2 capacity >= kMinCapacity with count <= 75%.
     constexpr size_type kMaxCap = size_type{1} << (sizeof(size_type) * 8 - 1);
     if (count > (kMaxCap / 4) * 3) {
       return kMaxCap;
     }
-    const size_type min_slots = (count * 4 + 2) / 3;
-    return std::bit_ceil(std::max(kMinCapacity, min_slots));
+    return std::bit_ceil(std::max(kMinCapacity, (count * 4 + 2) / 3));
+  }
+
+  template <typename Self, typename K>
+  static auto FindIter(Self* self, const K& key) noexcept {
+    const size_type idx = self->FindSlot(key);
+    using Iter =
+        std::conditional_t<std::is_const_v<Self>, const_iterator, iterator>;
+    return idx == kNpos ? self->end() : Iter(self, idx);
+  }
+
+  template <typename K, typename M>
+  std::pair<iterator, bool> InsertOrAssignImpl(K&& key, M&& obj) {
+    auto [it, inserted] =
+        try_emplace(std::forward<K>(key), std::forward<M>(obj));
+    if (!inserted) {
+      it->second = std::forward<M>(obj);
+    }
+    return {it, inserted};
+  }
+
+  void EraseSlot(size_type idx) noexcept {
+    std::destroy_at(&slots_[idx].kv);
+    ctrl_[idx] = kTombstone;
+    --size_;
+    ++tombstones_;
+  }
+  template <typename K>
+  size_type EraseKey(const K& key) noexcept {
+    const size_type idx = FindSlot(key);
+    if (idx == kNpos) {
+      return 0;
+    }
+    EraseSlot(idx);
+    return 1;
   }
 
   template <typename K>
@@ -491,43 +427,33 @@ class FlatHashMap {
     return kNpos;
   }
 
-  void MaybeGrowForInsert() {
-    if (capacity_ == 0) {
-      RehashTo(kMinCapacity);
-      return;
+  template <typename K, typename V>
+  void PlaceUnique(uint8_t* ctrl, Slot* slots, size_type mask, K&& key,
+                   V&& val) const {
+    const uint64_t h = static_cast<uint64_t>(hash_(key));
+    size_type idx = static_cast<size_type>(h) & mask;
+    while (ctrl[idx] != kEmpty) {
+      idx = (idx + 1) & mask;
     }
-    // Keep at least 25% empty slots so probing always terminates on kEmpty.
-    if ((size_ + tombstones_ + 1) * 4 > capacity_ * 3) {
-      const size_type next_cap =
-          (size_ * 2 >= capacity_) ? capacity_ * 2 : capacity_;
-      RehashTo(next_cap);
-    }
+    std::construct_at(&slots[idx].kv, std::forward<K>(key),
+                      std::forward<V>(val));
+    ctrl[idx] = H2(h);
   }
 
   void RehashTo(size_type new_cap) {
     auto new_ctrl = std::make_unique<uint8_t[]>(new_cap);
     std::fill_n(new_ctrl.get(), new_cap, kEmpty);
     auto new_slots = std::make_unique<Slot[]>(new_cap);
-
     const size_type new_mask = new_cap - 1;
     for (size_type i = 0; i < capacity_; ++i) {
-      if (!IsOccupied(ctrl_[i])) {
-        continue;
+      if (IsOccupied(ctrl_[i])) {
+        auto& old_kv = slots_[i].kv;
+        PlaceUnique(new_ctrl.get(), new_slots.get(), new_mask,
+                    std::move(const_cast<Key&>(old_kv.first)),
+                    std::move(old_kv.second));
+        std::destroy_at(&old_kv);
       }
-      auto& old_kv = slots_[i].kv;
-      const uint64_t h = static_cast<uint64_t>(hash_(old_kv.first));
-      const uint8_t tag = H2(h);
-      size_type idx = static_cast<size_type>(h) & new_mask;
-      while (new_ctrl[idx] != kEmpty) {
-        idx = (idx + 1) & new_mask;
-      }
-      std::construct_at(&new_slots[idx].kv,
-                        std::move(const_cast<Key&>(old_kv.first)),
-                        std::move(old_kv.second));
-      new_ctrl[idx] = tag;
-      std::destroy_at(&old_kv);
     }
-
     ctrl_ = std::move(new_ctrl);
     slots_ = std::move(new_slots);
     capacity_ = new_cap;
@@ -536,49 +462,37 @@ class FlatHashMap {
 
   template <typename K, typename... Args>
   std::pair<iterator, bool> TryEmplaceImpl(K&& key, Args&&... args) {
-    MaybeGrowForInsert();
+    if (capacity_ == 0) {
+      RehashTo(kMinCapacity);
+    } else if ((size_ + tombstones_ + 1) * 4 > capacity_ * 3) {
+      RehashTo((size_ * 2 >= capacity_) ? capacity_ * 2 : capacity_);
+    }
     const uint64_t h = static_cast<uint64_t>(hash_(key));
     const uint8_t tag = H2(h);
     const size_type mask = capacity_ - 1;
     size_type idx = static_cast<size_type>(h) & mask;
-    size_type first_tombstone = kNpos;
+    size_type first_tomb = kNpos;
     for (;;) {
       const uint8_t ctrl = ctrl_[idx];
       if (ctrl == tag && equal_(slots_[idx].kv.first, key)) {
         return {iterator(this, idx), false};
       }
-      if (ctrl == kTombstone && first_tombstone == kNpos) {
-        first_tombstone = idx;
+      if (ctrl == kTombstone && first_tomb == kNpos) {
+        first_tomb = idx;
       } else if (ctrl == kEmpty) {
-        const size_type dst = first_tombstone != kNpos ? first_tombstone : idx;
-        const bool was_tomb = (ctrl_[dst] == kTombstone);
+        const size_type dst = first_tomb != kNpos ? first_tomb : idx;
+        if (ctrl_[dst] == kTombstone) {
+          --tombstones_;
+        }
         std::construct_at(&slots_[dst].kv, std::piecewise_construct,
                           std::forward_as_tuple(std::forward<K>(key)),
                           std::forward_as_tuple(std::forward<Args>(args)...));
-        if (was_tomb) {
-          --tombstones_;
-        }
         ctrl_[dst] = tag;
         ++size_;
         return {iterator(this, dst), true};
       }
       idx = (idx + 1) & mask;
     }
-  }
-
-  template <typename K, typename V>
-  void InsertUniqueUnchecked(K&& key, V&& value) {
-    const uint64_t h = static_cast<uint64_t>(hash_(key));
-    const uint8_t tag = H2(h);
-    const size_type mask = capacity_ - 1;
-    size_type idx = static_cast<size_type>(h) & mask;
-    while (ctrl_[idx] != kEmpty) {
-      idx = (idx + 1) & mask;
-    }
-    std::construct_at(&slots_[idx].kv, std::forward<K>(key),
-                      std::forward<V>(value));
-    ctrl_[idx] = tag;
-    ++size_;
   }
 
   void DestroyOccupied() noexcept {

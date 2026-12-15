@@ -90,22 +90,16 @@ struct LsmSortedRun {
   // tombstone-priority compaction policy yet); do not trust it for decisions
   // until a reader is wired up and verified.
   bool has_tombstones{false};
-  std::vector<LsmRunBlockMeta> blocks;
-  std::shared_ptr<const ManagedLsmFile> file;
+  std::vector<LsmRunBlockMeta> blocks{};
+  std::shared_ptr<const ManagedLsmFile> file{};
 
-  [[nodiscard]] uint64_t DiskBytes() const noexcept {
-    uint64_t total = 0;
-    for (const LsmRunBlockMeta& bm : blocks) {
-      total += bm.length;
-    }
-    return total;
-  }
+  [[nodiscard]] uint64_t DiskBytes() const noexcept;
 };
 
 // Per-tree state for an LSM-Tree index or catalog.
 struct LsmTreeState {
   struct MemEntry {
-    std::string value;
+    std::string value{};
     bool deleted{false};
     uint64_t generation{0};
     // WAL LSN of the mutation that created this uncommitted entry. Kept for
@@ -119,7 +113,7 @@ struct LsmTreeState {
     std::vector<txn_id_t> uncommitted_owners{};
   };
   struct CommittedEntry {
-    std::string value;
+    std::string value{};
     bool deleted{false};
     lsn_t committed_lsn{0};
   };
@@ -175,29 +169,9 @@ struct LsmTreeState {
     return key.size() + m.value.size() +
            (m.uncommitted_owners.capacity() * sizeof(txn_id_t)) + 96;
   }
-  static size_t RunBytes(const LsmSortedRun& r) noexcept {
-    size_t bytes =
-        sizeof(LsmSortedRun) + (r.blocks.size() * sizeof(LsmRunBlockMeta));
-    for (const LsmRunBlockMeta& bm : r.blocks) {
-      bytes += bm.last_key.size() + bm.FilterBytes();
-    }
-    return bytes;
-  }
+  static size_t RunBytes(const LsmSortedRun& r) noexcept;
 
-  void SetCommittedEntryLocked(std::string key, CommittedEntry entry) {
-    ++next_generation;  // lookup-visible (P3834/386)
-    ++committed_mutations_since_flush;
-    dirty_since_checkpoint = true;
-    auto [it, inserted] =
-        committed_mem.try_emplace(std::move(key), std::move(entry));
-    if (inserted) {
-      committed_mem_bytes += CommittedEntryBytes(it->first, it->second);
-    } else {
-      committed_mem_bytes -= CommittedEntryBytes(it->first, it->second);
-      it->second = std::move(entry);
-      committed_mem_bytes += CommittedEntryBytes(it->first, it->second);
-    }
-  }
+  void SetCommittedEntryLocked(std::string key, CommittedEntry entry);
 
   template <typename Fn>
   void MutateMemtableEntryLocked(std::string_view key, Fn&& fn) {
@@ -227,82 +201,17 @@ struct LsmTreeState {
     }
   }
 
-  void MoveCommittedToImmutableLocked() noexcept {
-    ++next_generation;  // flush move + run-gen allocation (P3834/386)
-    immutable_mem = std::move(committed_mem);
-    immutable_mem_bytes = committed_mem_bytes;
-    immutable_mutations_since_flush = committed_mutations_since_flush;
-    committed_mem.clear();
-    committed_mem_bytes = 0;
-    committed_mutations_since_flush = 0;
-  }
-
-  void ClearImmutableLocked() noexcept {
-    ++next_generation;  // entries leave the queried maps (P3834/386)
-    immutable_mem.clear();
-    immutable_mem_bytes = 0;
-    immutable_mutations_since_flush = 0;
-  }
-
-  void RestoreImmutableToCommittedLocked() {
-    for (auto& [k, c] : immutable_mem) {
-      // Newer committed entries win: an existing key is not overwritten by
-      // an older immutable snapshot during rollback.
-      auto [it, inserted] = committed_mem.try_emplace(k, std::move(c));
-      if (inserted) {
-        committed_mem_bytes += CommittedEntryBytes(it->first, it->second);
-      }
-    }
-    committed_mutations_since_flush += immutable_mutations_since_flush;
-    ClearImmutableLocked();
-  }
-
-  void AppendRunLocked(LsmSortedRun run) {
-    const size_t bytes = RunBytes(run);
-    runs.push_back(std::move(run));
-    runs_bytes += bytes;
-    dirty_since_checkpoint = true;
-  }
-
+  void MoveCommittedToImmutableLocked() noexcept;
+  void ClearImmutableLocked() noexcept;
+  void RestoreImmutableToCommittedLocked();
+  void AppendRunLocked(LsmSortedRun run);
   void ReplaceRunRangeLocked(size_t start_idx, size_t count,
-                             std::optional<LsmSortedRun> replacement) {
-    if (start_idx > runs.size() || count > runs.size() - start_idx) {
-      LOG(FATAL) << "LSM replacement exceeds run range";
-    }
-    for (size_t i = start_idx; i < start_idx + count; ++i) {
-      runs_bytes -= RunBytes(runs[i]);
-    }
-    const auto erase_begin = runs.begin() + static_cast<ptrdiff_t>(start_idx);
-    const auto erase_end = erase_begin + static_cast<ptrdiff_t>(count);
-    runs.erase(erase_begin, erase_end);
-    if (replacement.has_value() && !replacement->blocks.empty()) {
-      const size_t bytes = RunBytes(*replacement);
-      runs.insert(runs.begin() + static_cast<ptrdiff_t>(start_idx),
-                  std::move(*replacement));
-      runs_bytes += bytes;
-    }
-    dirty_since_checkpoint = true;
-  }
-
+                             std::optional<LsmSortedRun> replacement);
   void ReplaceRunPrefixLocked(size_t prefix_count,
                               std::optional<LsmSortedRun> replacement) {
     ReplaceRunRangeLocked(0, prefix_count, std::move(replacement));
   }
-
-  void ClearAllEntriesLocked() noexcept {
-    ++next_generation;  // everything leaves the queried maps (P3834/386)
-    memtable.clear();
-    memtable_bytes = 0;
-    committed_mem.clear();
-    committed_mem_bytes = 0;
-    committed_mutations_since_flush = 0;
-    immutable_mem.clear();
-    immutable_mem_bytes = 0;
-    immutable_mutations_since_flush = 0;
-    runs.clear();
-    runs_bytes = 0;
-    dirty_since_checkpoint = true;
-  }
+  void ClearAllEntriesLocked() noexcept;
 
   [[nodiscard]] size_t EstimateCommittedMemBytesLocked() const noexcept {
     return committed_mem_bytes;
@@ -334,9 +243,6 @@ class PageManager {
 
   StatusOr<PageRef> AllocateNewPage(Transaction& txn, PageType new_page_type);
   Status DestroyPage(Transaction& txn, Page* target);
-  StatusOr<std::vector<page_id_t>> InstallColumnarStubChain(
-      page_id_t first_pid, const std::vector<uint32_t>& block_row_counts,
-      lsn_t commit_lsn);
   std::vector<page_id_t> ReserveFreshPageIds(size_t count);
   StatusOr<std::vector<page_id_t>> ReplaceTableChainWithColumnarStubs(
       page_id_t first_pid, const std::vector<page_id_t>& old_pids,
@@ -362,6 +268,8 @@ class PageManager {
 
    private:
     friend class PageManager;
+    void Reset() noexcept;
+    void MoveFrom(ColumnarStubInstallGuard&& o) noexcept;
     PageManager* pm_{nullptr};
     std::unique_lock<std::shared_mutex> stub_install_lk_{};
     page_id_t first_pid_{0};
@@ -619,13 +527,82 @@ class PageManager {
 
   LsmTreeState* GetOrCreateTreeLocked(page_id_t tree_id) const;
   LsmTreeState* FindTreeLocked(page_id_t tree_id) const;
+  LsmTreeState* GetOrCreateTree(page_id_t tree_id) const;
+  LsmTreeState* FindTree(page_id_t tree_id) const;
+  StatusOr<page_id_t> PopOrAllocFreePidLocked(
+      const std::unordered_set<page_id_t>* exclude_pids,
+      bool check_resident_blocks, bool* recycled_out,
+      std::vector<page_id_t>* skipped_free_ids);
+  void ReinsertFreeIdsLocked(std::span<const page_id_t> pids);
+  void InitCommittedAllocPageLocked(Page& page, lsn_t lsn, bool preserve_owner);
+  static void ApplyCommittedRowPageLinkLocked(Page& page, bool is_next,
+                                              page_id_t target_pid, lsn_t lsn,
+                                              bool update_live);
+  static bool RunWindowMatches(const std::vector<LsmSortedRun>& live,
+                               size_t start_idx,
+                               const std::vector<LsmSortedRun>& snap) noexcept;
+  uint64_t TakeUncommittedSpillLocked(page_id_t pid);
+  void FinishUncommittedLsmOpLocked(LsmTreeState& tree);
+  void AcquireLsmAppendWindow(uint64_t* append_start,
+                              std::shared_ptr<const ManagedLsmFile>* run_file);
+  void TruncateLsmTailSafe(
+      uint64_t append_start,
+      const std::shared_ptr<const ManagedLsmFile>& file_hint);
 
   Status ReserveTableTailImpl(txn_id_t owner, page_id_t first_page,
                               page_id_t expected, const Transaction* watcher);
   Status WaitForTableTailPageImpl(txn_id_t viewer, page_id_t first_page,
                                   page_id_t page_id,
                                   const Transaction* watcher);
+  template <typename PollFn>
+  Status WaitForTableTailConditionLocked(std::unique_lock<std::mutex>& lock,
+                                         page_id_t first_page,
+                                         const Transaction* watcher,
+                                         const char* wait_phase,
+                                         bool* waited_out, PollFn&& poll_fn);
+  struct LockedPageGuard;
+  StatusOr<bool> AcquireLockedPage(page_id_t pid, bool track_max_pid,
+                                   bool retry_io, LockedPageGuard* out);
   void ClearTransientStateForCheckpointLoadLocked(bool close_files) noexcept;
+  struct CheckpointContext;
+  class CheckpointWriter;
+  class CheckpointReader;
+  struct EvictionDirtyCandidate;
+  struct BlockShard;
+  void DrainDeferredEvictionPids(bool try_locks_only);
+  static void RequeueEvictionLocked(BlockShard& shard, Page& p);
+  void FinalizeEvictLocked(
+      BlockShard& shard,
+      FlatHashMap<page_id_t, std::shared_ptr<Page>>::iterator cur_it,
+      page_id_t pid, Page& page, RowPage& rp, const EvictedPageDesc& desc);
+  Status TryFlushEvictionBatch(size_t target_bytes, bool try_locks_only,
+                               bool allow_uncommitted, bool* make_progress);
+  void ApplyDiskBlockFixupLocked(page_id_t pid, uint64_t new_off,
+                                 uint32_t new_len, uint32_t new_gen,
+                                 bool has_src_desc,
+                                 const EvictedPageDesc& src_desc,
+                                 bool has_src_seq, uint64_t src_seq,
+                                 bool clear_dirty_on_seq,
+                                 std::unordered_set<uint64_t>* pinned_gens);
+  Status ReadEvictedBlockRaw(const EvictedPageDesc& desc, std::string* dst);
+  void ScanCheckpointState(CheckpointContext* ctx);
+  Status PrepareCheckpointLsmTrees(CheckpointContext* ctx);
+  Status FlushCompactedBlocksBuf(CheckpointContext* ctx);
+  Status AppendInlineCheckpointPage(CheckpointWriter* writer, page_id_t pid,
+                                    page_id_t prev_pid, page_id_t next_pid,
+                                    lsn_t link_lsn, lsn_t* max_lsn_io);
+  Status StreamCheckpointPages(CheckpointContext* ctx,
+                               CheckpointWriter* writer);
+  void CleanupUncommittedCheckpoint(CheckpointContext* ctx) noexcept;
+  void InstallCheckpointLsmAndBlocks(CheckpointContext* ctx, int dir_sync_rc,
+                                     Status* fixup_status);
+  Status LoadCheckpointChunk(CheckpointReader* reader, uint32_t chunk_count,
+                             bool has_blocks_file, uint64_t blocks_file_size,
+                             uint32_t block_file_gen_u32);
+  Status LoadCheckpointTrees(
+      CheckpointReader* reader, bool has_lsm_file, uint64_t ckpt_lsm_gen,
+      std::unordered_map<uint64_t, uint64_t>* lsm_gen_sizes,
+      std::unordered_set<uint64_t>* loaded_lsm_gens);
 
   [[nodiscard]] size_t EffectiveBufferPoolLimit() const noexcept;
   [[nodiscard]] size_t EffectiveLsmWriteBufferLimit() const noexcept;
@@ -678,8 +655,9 @@ class PageManager {
   void AccountPageMemoryLocked(Page& p) noexcept;
   void ReleasePageMemoryOnEraseLocked(Page& p) noexcept;
   void AccountEvictedDirDeltaLocked(ssize_t bytes_delta) noexcept;
+  void EraseEvictedDescLocked(page_id_t pid) noexcept;
   void ReleaseAllAccountedMemory() noexcept;
-  void NotePageTouchedLocked(BlockShard& shard, Page& p);
+  static void NotePageTouchedLocked(BlockShard& shard, Page& p);
   void CloseBlocksFileLocked();
   void CloseLsmFileLocked();
   void CleanupStaleBlocksFiles(uint64_t keep_generation) const;
