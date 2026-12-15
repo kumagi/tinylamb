@@ -14,6 +14,7 @@
 #include <optional>
 #include <ostream>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -29,7 +30,13 @@
 
 namespace tinylamb {
 
+class SelectStatement;
 class TransactionContext;
+
+namespace relational_detail {
+struct Relation;
+struct Scope;
+}  // namespace relational_detail
 
 struct PipelineExecutionMetrics {
   double legacy_source_ms{0.0};
@@ -47,6 +54,12 @@ struct PipelineExecutionMetrics {
 // SpillStore, one admitted QueryMemoryGrant, DOP, and per-query OOC telemetry).
 class PipelineContext {
  public:
+  using SubqueryExecuteFn = std::function<StatusOr<relational_detail::Relation>(
+      TransactionContext&, const SelectStatement&,
+      const relational_detail::Scope*,
+      const std::unordered_map<std::string,
+                               std::shared_ptr<relational_detail::Relation>>&)>;
+
   PipelineContext(TransactionContext* txn_in, QueryMemoryGrant grant_in,
                   size_t dop_in = 1, SpillStoreOptions spill_options = {});
   ~PipelineContext() = default;
@@ -71,6 +84,10 @@ class PipelineContext {
   size_t permitted_dop{1};
   OocQueryMetrics ooc_metrics;
   std::atomic<uint64_t> legacy_source_ns{0};
+  // Optional subquery/recursive-CTE branch executor injected by upper layers
+  // (e.g. SqlEngine). When unset, pipeline CTE/Apply sources fall back to
+  // relational_detail::ExecuteQuery.
+  SubqueryExecuteFn subquery_executor;
 };
 
 // Pull-based chunk producer starting a pipeline (scan, upstream sink output,

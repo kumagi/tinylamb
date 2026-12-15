@@ -259,12 +259,12 @@ struct ExtractedJoinKey {
 
 ExtractedJoinKey ExtractJoinKey(
     const Row& row, const std::vector<slot_t>& cols,
-    JoinHashIndex::KeyMode mode, ValueType int_type, std::string* byte_out,
-    const std::vector<bool>* null_safe, bool any_null_safe,
-    const std::vector<uint8_t>* force_ci_cols = nullptr,
+    PipelineJoinHashIndex::KeyMode mode, ValueType int_type,
+    std::string* byte_out, const std::vector<bool>* null_safe,
+    bool any_null_safe, const std::vector<uint8_t>* force_ci_cols = nullptr,
     bool force_all_varchar_ci = false) {
   ExtractedJoinKey res;
-  if (mode == JoinHashIndex::KeyMode::kInt64 && !any_null_safe &&
+  if (mode == PipelineJoinHashIndex::KeyMode::kInt64 && !any_null_safe &&
       cols.size() == 1) {
     const slot_t col = cols[0];
     if (col >= row.Count() || row[col].IsNull()) {
@@ -346,9 +346,10 @@ uint64_t PartitionHashForRow(const Row& row, const std::vector<slot_t>& cols,
                              const std::vector<bool>* null_safe,
                              bool any_null_safe, std::string* scratch,
                              bool* has_non_safe_null = nullptr) {
-  const ExtractedJoinKey k = ExtractJoinKey(
-      row, cols, JoinHashIndex::KeyMode::kBytes, ValueType::kNull, scratch,
-      null_safe, any_null_safe, nullptr, /*force_all_varchar_ci=*/true);
+  const ExtractedJoinKey k =
+      ExtractJoinKey(row, cols, PipelineJoinHashIndex::KeyMode::kBytes,
+                     ValueType::kNull, scratch, null_safe, any_null_safe,
+                     nullptr, /*force_all_varchar_ci=*/true);
   if (has_non_safe_null != nullptr && k.has_non_safe_null) {
     *has_non_safe_null = true;
   }
@@ -647,7 +648,7 @@ Status MarkBit(std::vector<uint8_t>* bits, uint64_t idx) {
 }
 
 Status StepActiveProbeRow(
-    const OocHashJoinSpec& spec, const JoinHashIndex& index,
+    const OocHashJoinSpec& spec, const PipelineJoinHashIndex& index,
     const std::vector<Row>& build_rows,
     const std::vector<RowPosition>& build_positions,
     std::vector<uint8_t>* build_matched, bool chunked_skew_mode,
@@ -655,7 +656,8 @@ Status StepActiveProbeRow(
     OocAdaptiveHashProbeSource::ActiveProbeRowState* state, DataChunk* out,
     size_t max_rows) {
   size_t chain_iter = 0;
-  while (state->next_entry != JoinHashIndex::kNil && out->Size() < max_rows) {
+  while (state->next_entry != PipelineJoinHashIndex::kNil &&
+         out->Size() < max_rows) {
     if ((chain_iter++ & 4095U) == 0) {
       RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     }
@@ -685,18 +687,18 @@ Status StepActiveProbeRow(
           RETURN_IF_FAIL(MarkBit(probe_matched_bits, state->gidx));
           EmitJoinTuple(spec, state->row, state->pos, brow, out);
         }
-        state->next_entry = JoinHashIndex::kNil;
+        state->next_entry = PipelineJoinHashIndex::kNil;
         break;
       }
       RETURN_IF_FAIL(MarkBit(probe_matched_bits, state->gidx));
     }
     if (IsAntiJoinKind(spec.kind) || IsNullAwareAntiJoinKind(spec.kind)) {
-      state->next_entry = JoinHashIndex::kNil;
+      state->next_entry = PipelineJoinHashIndex::kNil;
       break;
     }
     if (spec.kind == JoinKind::kSemi) {
       EmitJoinTuple(spec, state->row, state->pos, brow, out);
-      state->next_entry = JoinHashIndex::kNil;
+      state->next_entry = PipelineJoinHashIndex::kNil;
       break;
     }
     const RowPosition emit_pos =
@@ -708,7 +710,7 @@ Status StepActiveProbeRow(
     }
   }
 
-  if (state->next_entry != JoinHashIndex::kNil) {
+  if (state->next_entry != PipelineJoinHashIndex::kNil) {
     return Status::kSuccess;
   }
 
@@ -733,7 +735,7 @@ bool CanProbeInt64Batch(const OocHashJoinContext& join_ctx,
                         const std::vector<slot_t>& probe_cols) {
   if (!join_ctx.build_chunk.has_value() || join_ctx.build_chunk->Empty() ||
       join_ctx.build_chunk->HasSelection() ||
-      join_ctx.key_mode != JoinHashIndex::KeyMode::kInt64 ||
+      join_ctx.key_mode != PipelineJoinHashIndex::KeyMode::kInt64 ||
       join_ctx.any_null_safe || join_ctx.spec.residual_predicate != nullptr) {
     return false;
   }
@@ -800,19 +802,17 @@ bool CanProbeInt64Batch(const OocHashJoinContext& join_ctx,
   return true;
 }
 
-void ProbeInt64Batch(const OocHashJoinSpec& spec, const JoinHashIndex& index,
-                     const DataChunk& build_chunk, const DataChunk& probe_chunk,
-                     slot_t probe_key_col_idx, size_t max_rows,
-                     bool check_runtime_filter,
-                     const RuntimeFilterGroup* runtime_filter,
-                     bool count_small_build_rf, size_t* probe_row_cursor,
-                     size_t* chain_cursor, std::vector<uint32_t>* probe_sel,
-                     std::vector<uint32_t>* build_sel, DataChunk* out,
-                     uint64_t* actual_probe_rows_out = nullptr,
-                     uint64_t* df_probe_rows_out = nullptr,
-                     uint64_t* df_null_rejected_out = nullptr,
-                     uint64_t* df_rejected_out = nullptr,
-                     uint64_t* join_matches_out = nullptr) {
+void ProbeInt64Batch(
+    const OocHashJoinSpec& spec, const PipelineJoinHashIndex& index,
+    const DataChunk& build_chunk, const DataChunk& probe_chunk,
+    slot_t probe_key_col_idx, size_t max_rows, bool check_runtime_filter,
+    const RuntimeFilterGroup* runtime_filter, bool count_small_build_rf,
+    size_t* probe_row_cursor, size_t* chain_cursor,
+    std::vector<uint32_t>* probe_sel, std::vector<uint32_t>* build_sel,
+    DataChunk* out, uint64_t* actual_probe_rows_out = nullptr,
+    uint64_t* df_probe_rows_out = nullptr,
+    uint64_t* df_null_rejected_out = nullptr,
+    uint64_t* df_rejected_out = nullptr, uint64_t* join_matches_out = nullptr) {
   if (*probe_row_cursor >= probe_chunk.Size() || out->Size() >= max_rows) {
     return;
   }
@@ -824,7 +824,7 @@ void ProbeInt64Batch(const OocHashJoinSpec& spec, const JoinHashIndex& index,
   probe_sel->reserve(reserve_est);
   build_sel->reserve(reserve_est);
 
-  const JoinHashIndex::Int64Slots slots = index.ViewInt64Slots();
+  const PipelineJoinHashIndex::Int64Slots slots = index.ViewInt64Slots();
   const ColumnVector& key_col = probe_chunk.ColumnAt(probe_key_col_idx);
   const int64_t* keys = key_col.IntegerData().data();
   const auto& nulls = key_col.NullBitmap();
@@ -840,7 +840,7 @@ void ProbeInt64Batch(const OocHashJoinSpec& spec, const JoinHashIndex& index,
   while (*probe_row_cursor < n && probe_sel->size() < cap) {
     const size_t r = *probe_row_cursor;
     size_t entry = *chain_cursor;
-    if (entry == JoinHashIndex::kNil) {
+    if (entry == PipelineJoinHashIndex::kNil) {
       ++actual_probe;
       const size_t nw = r >> 6;
       const bool is_null = has_nulls && (nw < nulls.size() &&
@@ -868,12 +868,12 @@ void ProbeInt64Batch(const OocHashJoinSpec& spec, const JoinHashIndex& index,
       const int64_t k = keys[r];
       const uint64_t h = HashInt64Key(k);
       size_t bucket = static_cast<size_t>(h) & slots.mask;
-      while (slots.heads[bucket] != JoinHashIndex::kNil &&
+      while (slots.heads[bucket] != PipelineJoinHashIndex::kNil &&
              slots.keys[bucket] != k) {
         bucket = (bucket + 1) & slots.mask;
       }
       entry = slots.heads[bucket];
-      if (entry == JoinHashIndex::kNil) {
+      if (entry == PipelineJoinHashIndex::kNil) {
         if (count_small_build_rf) {
           ++df_rej;
         }
@@ -885,18 +885,18 @@ void ProbeInt64Batch(const OocHashJoinSpec& spec, const JoinHashIndex& index,
     if (is_semi) {
       probe_sel->push_back(static_cast<uint32_t>(r));
       build_sel->push_back(static_cast<uint32_t>(index.RowIndex(entry)));
-      *chain_cursor = JoinHashIndex::kNil;
+      *chain_cursor = PipelineJoinHashIndex::kNil;
       ++(*probe_row_cursor);
       continue;
     }
 
-    while (entry != JoinHashIndex::kNil && probe_sel->size() < cap) {
+    while (entry != PipelineJoinHashIndex::kNil && probe_sel->size() < cap) {
       probe_sel->push_back(static_cast<uint32_t>(r));
       build_sel->push_back(static_cast<uint32_t>(index.RowIndex(entry)));
       entry = index.ChainNext(entry);
     }
-    if (entry == JoinHashIndex::kNil) {
-      *chain_cursor = JoinHashIndex::kNil;
+    if (entry == PipelineJoinHashIndex::kNil) {
+      *chain_cursor = PipelineJoinHashIndex::kNil;
       ++(*probe_row_cursor);
     } else {
       *chain_cursor = entry;
@@ -1071,6 +1071,167 @@ Status AppendToGraceBuckets(
 
 }  // namespace
 
+size_t PipelineJoinHashIndex::AllocatedBytes() const {
+  return (slots_.capacity() * sizeof(size_t)) +
+         (slot_int_keys_.capacity() * sizeof(int64_t)) +
+         (slot_byte_keys_.capacity() * sizeof(std::pair<size_t, size_t>)) +
+         (entries_.capacity() * sizeof(Entry)) + arena_.capacity();
+}
+
+void PipelineJoinHashIndex::Init(KeyMode mode, size_t expected_entries) {
+  mode_ = mode;
+  entries_.clear();
+  arena_.clear();
+  size_t slots = 16;
+  while (slots * 7 < expected_entries * 10) {
+    slots <<= 1;
+  }
+  slots_.assign(slots, kNil);
+  if (mode_ == KeyMode::kInt64) {
+    slot_int_keys_.assign(slots, 0);
+    slot_byte_keys_.clear();
+    slot_byte_keys_.shrink_to_fit();
+  } else {
+    slot_int_keys_.clear();
+    slot_int_keys_.shrink_to_fit();
+    slot_byte_keys_.assign(slots, {0, 0});
+  }
+  mask_ = slots - 1;
+  occupied_slots_ = 0;
+  entries_.reserve(expected_entries);
+}
+
+uint64_t PipelineJoinHashIndex::HashInt64(int64_t key) {
+  return HashInt64Key(key);
+}
+
+uint64_t PipelineJoinHashIndex::HashBytes(std::string_view key) {
+  return HashBytesKey(key);
+}
+
+void PipelineJoinHashIndex::StoreSlotKey(size_t slot, int64_t int_key,
+                                         std::string_view byte_key) {
+  if (mode_ == KeyMode::kInt64) {
+    slot_int_keys_[slot] = int_key;
+    return;
+  }
+  const size_t off = arena_.size();
+  arena_.append(byte_key);
+  slot_byte_keys_[slot] = {off, byte_key.size()};
+}
+
+bool PipelineJoinHashIndex::SlotKeyEquals(size_t slot, int64_t int_key,
+                                          std::string_view byte_key) const {
+  if (mode_ == KeyMode::kInt64) {
+    return slot_int_keys_[slot] == int_key;
+  }
+  const auto& span = slot_byte_keys_[slot];
+  return std::string_view(arena_.data() + span.first, span.second) == byte_key;
+}
+
+void PipelineJoinHashIndex::Insert(uint64_t hash, int64_t int_key,
+                                   std::string_view byte_key,
+                                   size_t row_index) {
+  if (occupied_slots_ * 10 >= slots_.size() * 7) {
+    Grow();
+  }
+  size_t idx = hash & mask_;
+  for (;;) {
+    const size_t head = slots_[idx];
+    if (head == kNil) {
+      StoreSlotKey(idx, int_key, byte_key);
+      ++occupied_slots_;
+      slots_[idx] = entries_.size();
+      entries_.push_back(Entry{.row = row_index, .next = kNil});
+      return;
+    }
+    if (SlotKeyEquals(idx, int_key, byte_key)) {
+      entries_.push_back(Entry{.row = row_index, .next = slots_[idx]});
+      slots_[idx] = entries_.size() - 1;
+      return;
+    }
+    idx = (idx + 1) & mask_;
+  }
+}
+
+size_t PipelineJoinHashIndex::Find(uint64_t hash, int64_t int_key,
+                                   std::string_view byte_key) const {
+  size_t idx = hash & mask_;
+#if defined(__GNUC__) || defined(__clang__)
+  __builtin_prefetch(&slots_[(idx + 2) & mask_], 0, 1);
+#endif
+  for (;;) {
+    const size_t head = slots_[idx];
+    if (head == kNil) [[likely]] {
+      return kNil;
+    }
+    if (SlotKeyEquals(idx, int_key, byte_key)) [[likely]] {
+      return head;
+    }
+    idx = (idx + 1) & mask_;
+  }
+}
+
+size_t PipelineJoinHashIndex::ChainNext(size_t entry) const {
+  return entries_[entry].next;
+}
+
+size_t PipelineJoinHashIndex::RowIndex(size_t entry) const {
+  return entries_[entry].row;
+}
+
+PipelineJoinHashIndex::Int64Slots PipelineJoinHashIndex::ViewInt64Slots()
+    const {
+  return {.heads = slots_.data(), .keys = slot_int_keys_.data(), .mask = mask_};
+}
+
+void PipelineJoinHashIndex::PrefetchInt64(uint64_t hash) const {
+#if defined(__GNUC__) || defined(__clang__)
+  const size_t slot = hash & mask_;
+  __builtin_prefetch(&slots_[slot], 0, 1);
+  __builtin_prefetch(&slot_int_keys_[slot], 0, 1);
+#else
+  (void)hash;
+#endif
+}
+
+void PipelineJoinHashIndex::Grow() {
+  const size_t new_count = slots_.size() * 2;
+  const size_t new_mask = new_count - 1;
+  std::vector<size_t> new_slots(new_count, kNil);
+  std::vector<int64_t> new_int_keys;
+  decltype(slot_byte_keys_) new_byte_keys;
+  if (mode_ == KeyMode::kInt64) {
+    new_int_keys.resize(new_count);
+  } else {
+    new_byte_keys.resize(new_count);
+  }
+  for (size_t old = 0; old <= mask_; ++old) {
+    if (slots_[old] == kNil) {
+      continue;
+    }
+    const uint64_t hash = mode_ == KeyMode::kInt64
+                              ? HashInt64Key(slot_int_keys_[old])
+                              : HashBytesKey(std::string_view(
+                                    arena_.data() + slot_byte_keys_[old].first,
+                                    slot_byte_keys_[old].second));
+    size_t idx = hash & new_mask;
+    while (new_slots[idx] != kNil) {
+      idx = (idx + 1) & new_mask;
+    }
+    if (mode_ == KeyMode::kInt64) {
+      new_int_keys[idx] = slot_int_keys_[old];
+    } else {
+      new_byte_keys[idx] = slot_byte_keys_[old];
+    }
+    new_slots[idx] = slots_[old];
+  }
+  slots_ = std::move(new_slots);
+  slot_int_keys_ = std::move(new_int_keys);
+  slot_byte_keys_ = std::move(new_byte_keys);
+  mask_ = new_mask;
+}
+
 void OocHashJoinContext::SetBuildOpsExplain(
     const std::vector<std::shared_ptr<PipelineOperator>>& ops) {
   build_ops_explain.clear();
@@ -1110,7 +1271,7 @@ void OocHashJoinContext::ReleaseResidentMemory() noexcept {
   std::vector<Row>().swap(build_rows);
   std::vector<RowPosition>().swap(build_positions);
   std::vector<uint8_t>().swap(build_matched);
-  hash_index = JoinHashIndex();
+  hash_index = PipelineJoinHashIndex();
   hybrid_p0_resident = false;
   resident_grant_cache.reset();
   resident_guard.reset();
@@ -1157,7 +1318,8 @@ Status OocSemiProbeIntakeSink::Init(PipelineContext* ctx,
       join_ctx_->spec.key_null_safe, [](bool safe) { return safe; });
   consumer_guard_.emplace(&ctx->grant);
   budget_bytes_ = ctx->OperatorBudgetBytes();
-  max_domain_keys_ = HashJoin::SemiReductionMaxDomainKeysForTest();
+  max_domain_keys_ =
+      join_ctx_->spec.semi_reduction_max_domain_keys.value_or(size_t{1} << 20);
   const size_t refill =
       budget_bytes_ > 0
           ? std::min<size_t>(
@@ -1181,8 +1343,8 @@ Status OocSemiProbeIntakeSink::Init(PipelineContext* ctx,
 
   join_ctx_->semi_domain_grant_cache.reset();
   join_ctx_->semi_domain_guard.reset();
-  domain_ = std::make_unique<JoinHashIndex>();
-  domain_->Init(JoinHashIndex::KeyMode::kBytes, 0);
+  domain_ = std::make_unique<PipelineJoinHashIndex>();
+  domain_->Init(PipelineJoinHashIndex::KeyMode::kBytes, 0);
   domain_bytes_ = 0;
   domain_keys_ = 0;
   domain_capped_ = false;
@@ -1215,13 +1377,13 @@ Status OocSemiProbeIntakeSink::Consume(PipelineContext* ctx,
     // Over-approximate VARCHAR keys via case folding so an uncollated build key
     // matching a CI probe key still hits semi_probe_domain.
     const ExtractedJoinKey k = ExtractJoinKey(
-        row, probe_cols, JoinHashIndex::KeyMode::kBytes, ValueType::kInt64,
-        &key_scratch_, ns, join_ctx_->any_null_safe, nullptr,
+        row, probe_cols, PipelineJoinHashIndex::KeyMode::kBytes,
+        ValueType::kInt64, &key_scratch_, ns, join_ctx_->any_null_safe, nullptr,
         /*force_all_varchar_ci=*/true);
     if (!k.valid) {
       continue;
     }
-    if (domain_->Find(k.hash, 0, key_scratch_) != JoinHashIndex::kNil) {
+    if (domain_->Find(k.hash, 0, key_scratch_) != PipelineJoinHashIndex::kNil) {
       continue;
     }
     const size_t est = key_scratch_.size() + 48;
@@ -2202,15 +2364,16 @@ Status OocHashBuildSink::Consume(PipelineContext* ctx, size_t worker_id,
       bool dedup_exact = !join_ctx_->semi_probe_domain;
       if (join_ctx_->semi_probe_domain != nullptr) {
         const ExtractedJoinKey domain_sk = ExtractJoinKey(
-            row, build_cols, JoinHashIndex::KeyMode::kBytes, ValueType::kInt64,
-            &key_scratch_, ns, join_ctx_->any_null_safe, nullptr,
+            row, build_cols, PipelineJoinHashIndex::KeyMode::kBytes,
+            ValueType::kInt64, &key_scratch_, ns, join_ctx_->any_null_safe,
+            nullptr,
             /*force_all_varchar_ci=*/true);
         if (!domain_sk.valid) {
           continue;
         }
         const size_t entry =
             join_ctx_->semi_probe_domain->Find(domain_sk.hash, 0, key_scratch_);
-        if (entry == JoinHashIndex::kNil) {
+        if (entry == PipelineJoinHashIndex::kNil) {
           continue;
         }
         // The folded domain is a conservative membership filter. A single
@@ -2229,17 +2392,17 @@ Status OocHashBuildSink::Consume(PipelineContext* ctx, size_t worker_id,
       }
       if (dedup_exact && !semi_seen_capped_) {
         if (!semi_seen_keys_) {
-          semi_seen_keys_ = std::make_unique<JoinHashIndex>();
-          semi_seen_keys_->Init(JoinHashIndex::KeyMode::kBytes, 0);
+          semi_seen_keys_ = std::make_unique<PipelineJoinHashIndex>();
+          semi_seen_keys_->Init(PipelineJoinHashIndex::KeyMode::kBytes, 0);
         }
         const ExtractedJoinKey sk = ExtractJoinKey(
-            row, build_cols, JoinHashIndex::KeyMode::kBytes, ValueType::kInt64,
-            &key_scratch_, ns, join_ctx_->any_null_safe);
+            row, build_cols, PipelineJoinHashIndex::KeyMode::kBytes,
+            ValueType::kInt64, &key_scratch_, ns, join_ctx_->any_null_safe);
         if (!sk.valid) {
           continue;
         }
         if (semi_seen_keys_->Find(sk.hash, 0, key_scratch_) !=
-            JoinHashIndex::kNil) {
+            PipelineJoinHashIndex::kNil) {
           ++join_ctx_->semi_duplicate_keys_pruned;
           continue;
         }
@@ -2447,13 +2610,13 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
           }
         }
         if (all_same_int && first_t != ValueType::kNull) {
-          join_ctx_->key_mode = JoinHashIndex::KeyMode::kInt64;
+          join_ctx_->key_mode = PipelineJoinHashIndex::KeyMode::kInt64;
           join_ctx_->int_key_type = first_t;
         } else {
-          join_ctx_->key_mode = JoinHashIndex::KeyMode::kBytes;
+          join_ctx_->key_mode = PipelineJoinHashIndex::KeyMode::kBytes;
         }
       } else {
-        join_ctx_->key_mode = JoinHashIndex::KeyMode::kBytes;
+        join_ctx_->key_mode = PipelineJoinHashIndex::KeyMode::kBytes;
       }
       join_ctx_->hash_index.Init(join_ctx_->key_mode,
                                  join_ctx_->build_rows.size());
@@ -2495,7 +2658,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
   }
 
   // In-memory fast path: index `join_ctx_->build_rows` directly using
-  // `JoinHashIndex` and optionally publish a RuntimeFilterGroup.
+  // `PipelineJoinHashIndex` and optionally publish a RuntimeFilterGroup.
   join_ctx_->spilled = false;
   bool all_same_int = true;
   ValueType first_t = ValueType::kNull;
@@ -2529,14 +2692,14 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     }
     if (!join_ctx_->build_rows.empty() && all_same_int &&
         first_t != ValueType::kNull) {
-      join_ctx_->key_mode = JoinHashIndex::KeyMode::kInt64;
+      join_ctx_->key_mode = PipelineJoinHashIndex::KeyMode::kInt64;
       join_ctx_->int_key_type = first_t;
     } else {
-      join_ctx_->key_mode = JoinHashIndex::KeyMode::kBytes;
+      join_ctx_->key_mode = PipelineJoinHashIndex::KeyMode::kBytes;
     }
   } else {
     all_same_int = false;
-    join_ctx_->key_mode = JoinHashIndex::KeyMode::kBytes;
+    join_ctx_->key_mode = PipelineJoinHashIndex::KeyMode::kBytes;
   }
 
   join_ctx_->hash_index.Init(join_ctx_->key_mode, join_ctx_->build_rows.size());
@@ -2575,7 +2738,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     if (k.valid) {
       if (small_build_rf &&
           join_ctx_->hash_index.Find(k.hash, k.int_key, key_scratch_) ==
-              JoinHashIndex::kNil) {
+              PipelineJoinHashIndex::kNil) {
         ++small_build_distinct_keys;
       }
       join_ctx_->hash_index.Insert(k.hash, k.int_key, key_scratch_, idx);
@@ -3649,7 +3812,7 @@ void OocTransferFilterBuildSink::DumpExplain(std::ostream& out,
 }
 
 FilteredHashProbe::Mode FilteredHashProbe::ChooseMode(
-    const JoinHashIndex& index, const int64_t* filter, size_t count,
+    const PipelineJoinHashIndex& index, const int64_t* filter, size_t count,
     BinaryOperation op, int64_t constant) {
   const auto estimate = [&](auto compare) {
     // Read a few consecutive values from each quarter so we also see
@@ -3701,9 +3864,9 @@ FilteredHashProbe::Mode FilteredHashProbe::ChooseMode(
 }
 
 void FilteredHashProbe::Start(Mode mode, const JitInt64Kernels& kernel,
-                              const JoinHashIndex& index, const int64_t* filter,
-                              const int64_t* keys, size_t count,
-                              int64_t constant) {
+                              const PipelineJoinHashIndex& index,
+                              const int64_t* filter, const int64_t* keys,
+                              size_t count, int64_t constant) {
   mode_ = mode;
   kernel_ = &kernel;
   index_ = &index;
@@ -3722,7 +3885,7 @@ void FilteredHashProbe::Start(Mode mode, const JitInt64Kernels& kernel,
   candidates_.clear();
   for (size_t row = 0; row < count; ++row) {
     if (mask_[row] != 0) {
-      candidates_.push_back({row, JoinHashIndex::HashInt64(keys[row])});
+      candidates_.push_back({row, PipelineJoinHashIndex::HashInt64(keys[row])});
     }
   }
 }
@@ -3742,13 +3905,13 @@ size_t FilteredHashProbe::Next(size_t* row, size_t* accepted) {
     const Candidate& candidate = candidates_[next_++];
     ++*accepted;
     const size_t head = index_->Find(candidate.hash, keys_[candidate.row], {});
-    if (head != JoinHashIndex::kNil) {
+    if (head != PipelineJoinHashIndex::kNil) {
       *row = candidate.row;
       return head;
     }
   }
   *row = count_;
-  return JoinHashIndex::kNil;
+  return PipelineJoinHashIndex::kNil;
 }
 
 // --- OocAdaptiveHashProbeSource & Grace Partition Cursor ---
@@ -3797,7 +3960,7 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
   size_t pending_build_row{0};
   uint64_t pending_chunk_disk_offset{0};
   size_t pending_chunk_disk_row{0};
-  JoinHashIndex slice_index;
+  PipelineJoinHashIndex slice_index;
   QueryMemoryGrant::LocalBatchCache* grant_cache{nullptr};
   bool any_null_safe{false};
   bool build_has_null_key{false};
@@ -3806,7 +3969,8 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
   bool loading_build_slice{false};
   uint64_t next_build_offset{0};
   size_t pending_build_skip_rows{0};
-  JoinHashIndex::KeyMode key_mode{JoinHashIndex::KeyMode::kBytes};
+  PipelineJoinHashIndex::KeyMode key_mode{
+      PipelineJoinHashIndex::KeyMode::kBytes};
   ValueType int_key_type{ValueType::kInt64};
   bool probe_pass_eof{false};
   bool draining_unmatched_build{false};
@@ -3819,7 +3983,7 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
     slice_build_rows.clear();
     slice_build_positions.clear();
     slice_build_matched.clear();
-    slice_index = JoinHashIndex();
+    slice_index = PipelineJoinHashIndex();
     if (grant_cache != nullptr) {
       grant_cache->ReleaseAll();
     }
@@ -3838,7 +4002,7 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
     std::vector<Row>().swap(slice_build_rows);
     std::vector<RowPosition>().swap(slice_build_positions);
     std::vector<uint8_t>().swap(slice_build_matched);
-    slice_index = JoinHashIndex();
+    slice_index = PipelineJoinHashIndex();
     if (grant_cache != nullptr) {
       grant_cache->ReleaseAll();
     }
@@ -4029,7 +4193,7 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
     const std::vector<bool>* ns =
         any_null_safe ? &spec->key_null_safe : nullptr;
 
-    key_mode = JoinHashIndex::KeyMode::kBytes;
+    key_mode = PipelineJoinHashIndex::KeyMode::kBytes;
     if (build_cols.size() == 1 && !any_null_safe) {
       bool all_same = true;
       ValueType ft = ValueType::kNull;
@@ -4055,7 +4219,7 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
         }
       }
       if (all_same && ft != ValueType::kNull) {
-        key_mode = JoinHashIndex::KeyMode::kInt64;
+        key_mode = PipelineJoinHashIndex::KeyMode::kInt64;
         int_key_type = ft;
       }
     }
@@ -4187,7 +4351,7 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
               // NULL probe keys yield UNKNOWN under NOT IN when build != empty,
               // whereas unmatchable NaN yields false -> true -> emit row.
               const ExtractedJoinKey probe_key = ExtractJoinKey(
-                  prow, probe_cols, JoinHashIndex::KeyMode::kBytes,
+                  prow, probe_cols, PipelineJoinHashIndex::KeyMode::kBytes,
                   ValueType::kNull, &key_scratch, ns, any_null_safe);
               if (probe_key.has_non_safe_null && build_total_rows > 0) {
                 continue;
@@ -4321,7 +4485,8 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
               promoted_ci = true;
             }
           }
-          if (promoted_ci && key_mode == JoinHashIndex::KeyMode::kBytes) {
+          if (promoted_ci &&
+              key_mode == PipelineJoinHashIndex::KeyMode::kBytes) {
             const std::vector<slot_t>& build_cols =
                 spec->build_left ? spec->left_cols : spec->right_cols;
             slice_index.Init(key_mode, slice_build_rows.size());
@@ -4347,7 +4512,7 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
           probe_state.has_non_safe_null = pk.has_non_safe_null;
           probe_state.next_entry =
               pk.valid ? slice_index.Find(pk.hash, pk.int_key, key_scratch)
-                       : JoinHashIndex::kNil;
+                       : PipelineJoinHashIndex::kNil;
         }
 
         RETURN_IF_FAIL(StepActiveProbeRow(
@@ -4389,7 +4554,7 @@ struct alignas(64) OocAdaptiveHashProbeSource::ParallelProbeWorkerState {
   DataChunk active_probe_chunk;
   DataChunk scratch_chunk;
   size_t active_probe_row{0};
-  size_t batch_chain_cursor{JoinHashIndex::kNil};
+  size_t batch_chain_cursor{PipelineJoinHashIndex::kNil};
   std::vector<uint32_t> probe_match_indices;
   std::vector<uint32_t> build_match_indices;
   bool probe_eof{false};
@@ -4522,13 +4687,13 @@ void OocAdaptiveHashProbeSource::EnableFilteredProbe() {
   }
   const auto& key_col = schema.GetColumn(keys[0]);
   const bool int_or_date_key =
-      state.key_mode == JoinHashIndex::KeyMode::kInt64 &&
+      state.key_mode == PipelineJoinHashIndex::KeyMode::kInt64 &&
       (state.int_key_type == ValueType::kInt64 ||
        state.int_key_type == ValueType::kDate) &&
       !key_col.IsUnsigned() && key_col.Type() == state.int_key_type;
-  const bool varchar_key = state.key_mode == JoinHashIndex::KeyMode::kBytes &&
-                           key_col.Type() == ValueType::kVarChar &&
-                           state.build_key_ci.size() == 1;
+  const bool varchar_key =
+      state.key_mode == PipelineJoinHashIndex::KeyMode::kBytes &&
+      key_col.Type() == ValueType::kVarChar && state.build_key_ci.size() == 1;
   if (!int_or_date_key && !varchar_key) {
     return;
   }
@@ -4663,7 +4828,7 @@ bool OocAdaptiveHashProbeSource::StartFilteredProbe(const DataChunk& batch) {
       !batch.ZoneMapAt(pred.column).MayMatch(pred.operation, filter_const)) {
     return false;
   }
-  if (join_ctx_->key_mode == JoinHashIndex::KeyMode::kBytes) {
+  if (join_ctx_->key_mode == PipelineJoinHashIndex::KeyMode::kBytes) {
     const ColumnVector& key_col = batch.ColumnAt(pred.key);
     if (key_col.Type() != ValueType::kVarChar || key_col.IsHeterogeneous() ||
         key_col.HasMixedCollation() ||
@@ -5477,7 +5642,7 @@ bool OocAdaptiveHashProbeSource::SupportsParallelPull() const noexcept {
   }
   // If key_mode is kBytes and any probe key column could be a VARCHAR not yet
   // promoted to CI, keep serial so runtime CI rebuild stays single-threaded.
-  if (join_ctx_->key_mode == JoinHashIndex::KeyMode::kBytes &&
+  if (join_ctx_->key_mode == PipelineJoinHashIndex::KeyMode::kBytes &&
       !join_ctx_->build_rows.empty()) {
     const Schema& pschema =
         spec.build_left ? spec.right_schema : spec.left_schema;
@@ -5638,7 +5803,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::NextBatchParallel(
           }
         }
         pw.active_probe_row = 0;
-        pw.batch_chain_cursor = JoinHashIndex::kNil;
+        pw.batch_chain_cursor = PipelineJoinHashIndex::kNil;
       }
       if (pw.probe_eof && pw.active_probe_row >= pw.active_probe_chunk.Size()) {
         break;
@@ -5671,7 +5836,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::NextBatchParallel(
       pw.probe_state.next_entry =
           (pk.valid && !join_ctx_->build_rows.empty())
               ? join_ctx_->hash_index.Find(pk.hash, pk.int_key, pw.key_scratch)
-              : JoinHashIndex::kNil;
+              : PipelineJoinHashIndex::kNil;
     }
     if (!pw.probe_state.active) {
       break;
@@ -5785,8 +5950,8 @@ StatusOr<bool> OocAdaptiveHashProbeSource::NextBatch(PipelineContext* ctx,
                   promoted_ci = true;
                 }
               }
-              if (promoted_ci &&
-                  join_ctx_->key_mode == JoinHashIndex::KeyMode::kBytes) {
+              if (promoted_ci && join_ctx_->key_mode ==
+                                     PipelineJoinHashIndex::KeyMode::kBytes) {
                 const std::vector<slot_t>& build_cols =
                     spec.build_left ? spec.left_cols : spec.right_cols;
                 join_ctx_->hash_index.Init(join_ctx_->key_mode,
@@ -5820,7 +5985,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::NextBatch(PipelineContext* ctx,
                   (pk.valid && !join_ctx_->build_rows.empty())
                       ? join_ctx_->hash_index.Find(pk.hash, pk.int_key,
                                                    key_scratch_)
-                      : JoinHashIndex::kNil;
+                      : PipelineJoinHashIndex::kNil;
               break;
             }
             const size_t rb =
@@ -5928,7 +6093,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::NextBatch(PipelineContext* ctx,
           break;
         }
         active_probe_row_ = 0;
-        batch_chain_cursor_ = JoinHashIndex::kNil;
+        batch_chain_cursor_ = PipelineJoinHashIndex::kNil;
       }
       if (probe_eof_ && active_probe_row_ >= active_probe_chunk_.Size()) {
         if (ShouldKeepBuildOnlyUnmatched(spec.kind, spec.build_left)) {
@@ -5941,8 +6106,8 @@ StatusOr<bool> OocAdaptiveHashProbeSource::NextBatch(PipelineContext* ctx,
       if (filtered_probe_active_) {
         size_t row = 0;
         size_t accepted = 0;
-        size_t head = JoinHashIndex::kNil;
-        if (join_ctx_->key_mode == JoinHashIndex::KeyMode::kBytes) {
+        size_t head = PipelineJoinHashIndex::kNil;
+        if (join_ctx_->key_mode == PipelineJoinHashIndex::KeyMode::kBytes) {
           const auto& pred = *filtered_probe_predicate_;
           const int64_t* filter_vals =
               active_probe_chunk_.ColumnAt(pred.column).IntegerData().data();
@@ -5969,7 +6134,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::NextBatch(PipelineContext* ctx,
                                              force_ci);
             const uint64_t h = HashBytesKey(key_scratch_);
             const size_t found = join_ctx_->hash_index.Find(h, 0, key_scratch_);
-            if (found != JoinHashIndex::kNil) {
+            if (found != PipelineJoinHashIndex::kNil) {
               row = r;
               head = found;
               break;
@@ -5984,9 +6149,10 @@ StatusOr<bool> OocAdaptiveHashProbeSource::NextBatch(PipelineContext* ctx,
           // valid build keys. An empty lookup is also a filter rejection.
           join_ctx_->dynamic_filter_probe_rows += accepted;
           join_ctx_->dynamic_filter_rejected +=
-              accepted - static_cast<size_t>(head != JoinHashIndex::kNil);
+              accepted -
+              static_cast<size_t>(head != PipelineJoinHashIndex::kNil);
         }
-        if (head == JoinHashIndex::kNil) {
+        if (head == PipelineJoinHashIndex::kNil) {
           active_probe_row_ = active_probe_chunk_.Size();
           continue;
         }
@@ -6076,7 +6242,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::NextBatch(PipelineContext* ctx,
         }
       }
       if (promoted_ci &&
-          join_ctx_->key_mode == JoinHashIndex::KeyMode::kBytes &&
+          join_ctx_->key_mode == PipelineJoinHashIndex::KeyMode::kBytes &&
           !join_ctx_->build_rows.empty()) {
         const std::vector<slot_t>& build_cols =
             spec.build_left ? spec.left_cols : spec.right_cols;
@@ -6108,16 +6274,16 @@ StatusOr<bool> OocAdaptiveHashProbeSource::NextBatch(PipelineContext* ctx,
       active_probe_state_.next_entry =
           (pk.valid && !join_ctx_->build_rows.empty())
               ? join_ctx_->hash_index.Find(pk.hash, pk.int_key, key_scratch_)
-              : JoinHashIndex::kNil;
+              : PipelineJoinHashIndex::kNil;
       if (join_ctx_->small_build_runtime_filter &&
           !join_ctx_->dynamic_filter_published &&
           join_ctx_->runtime_filter == nullptr &&
           spec.kind == JoinKind::kInner &&
-          active_probe_state_.next_entry == JoinHashIndex::kNil) {
+          active_probe_state_.next_entry == PipelineJoinHashIndex::kNil) {
         if (!pk.valid && pk.has_non_safe_null) {
           ++join_ctx_->dynamic_filter_null_rejected;
-        } else if (!pk.valid ||
-                   active_probe_state_.next_entry == JoinHashIndex::kNil) {
+        } else if (!pk.valid || active_probe_state_.next_entry ==
+                                    PipelineJoinHashIndex::kNil) {
           ++join_ctx_->dynamic_filter_rejected;
         }
       }
@@ -6632,7 +6798,7 @@ bool OocFusedHashProbeAggSink::RebuildChainCounts(PipelineContext* ctx,
     }
     const size_t head =
         join_ctx_->hash_index.Find(bk.hash, bk.int_key, *key_scratch);
-    if (head != JoinHashIndex::kNil) {
+    if (head != PipelineJoinHashIndex::kNil) {
       uint32_t& cnt =
           chain_len_by_head_row_[join_ctx_->hash_index.RowIndex(head)];
       if (cnt == std::numeric_limits<uint32_t>::max()) {
@@ -6663,7 +6829,7 @@ Status OocFusedHashProbeAggSink::ConsumeFastScalar(PipelineContext* ctx,
       single_col_direct ? &input.ColumnAt(probe_cols[0]) : nullptr;
   const bool direct_varchar_key =
       single_col_direct &&
-      join_ctx_->key_mode == JoinHashIndex::KeyMode::kBytes &&
+      join_ctx_->key_mode == PipelineJoinHashIndex::KeyMode::kBytes &&
       key_col->Type() == ValueType::kVarChar && !key_col->IsHeterogeneous() &&
       !key_col->HasMixedCollation() &&
       key_col->StringData().size() >= input.Size();
@@ -6673,7 +6839,7 @@ Status OocFusedHashProbeAggSink::ConsumeFastScalar(PipelineContext* ctx,
        key_col->ColumnCollation() == Collation::kCaseInsensitive);
   const bool direct_int_key =
       single_col_direct &&
-      join_ctx_->key_mode == JoinHashIndex::KeyMode::kInt64 &&
+      join_ctx_->key_mode == PipelineJoinHashIndex::KeyMode::kInt64 &&
       key_col->Type() == join_ctx_->int_key_type && !key_col->IsUnsigned() &&
       !key_col->IsHeterogeneous() &&
       key_col->IntegerData().size() >= input.Size();
@@ -6703,7 +6869,7 @@ Status OocFusedHashProbeAggSink::ConsumeFastScalar(PipelineContext* ctx,
       ++w->actual_probe_rows;
     }
 
-    size_t head = JoinHashIndex::kNil;
+    size_t head = PipelineJoinHashIndex::kNil;
     bool pk_valid = false;
     bool pk_null = false;
     if (!join_ctx_->build_rows.empty()) {
@@ -6744,7 +6910,7 @@ Status OocFusedHashProbeAggSink::ConsumeFastScalar(PipelineContext* ctx,
     if (join_ctx_->small_build_runtime_filter &&
         !join_ctx_->dynamic_filter_published &&
         join_ctx_->runtime_filter == nullptr && spec.kind == JoinKind::kInner &&
-        head == JoinHashIndex::kNil) {
+        head == PipelineJoinHashIndex::kNil) {
       if (!pk_valid && pk_null) {
         ++w->dynamic_filter_null_rejected;
       } else {
@@ -6753,7 +6919,7 @@ Status OocFusedHashProbeAggSink::ConsumeFastScalar(PipelineContext* ctx,
     }
 
     uint64_t mult = 0;
-    if (head != JoinHashIndex::kNil) {
+    if (head != PipelineJoinHashIndex::kNil) {
       mult = chain_len_by_head_row_[join_ctx_->hash_index.RowIndex(head)];
     } else if (is_left_outer) {
       mult = 1;
@@ -6868,7 +7034,7 @@ Status OocFusedHashProbeAggSink::ConsumeInMemory(PipelineContext* ctx,
   // OOC-09: only acquire `ci_index_mu_` when a VARCHAR probe key can still
   // promote `join_ctx_->build_key_ci` at runtime.
   const bool may_promote_ci =
-      join_ctx_->key_mode == JoinHashIndex::KeyMode::kBytes &&
+      join_ctx_->key_mode == PipelineJoinHashIndex::KeyMode::kBytes &&
       !join_ctx_->build_rows.empty() && has_possible_varchar_probe_key_ &&
       !all_varchar_keys_ci_.load(std::memory_order_acquire);
   const bool need_ci_lock = worker_count_ > 1 && may_promote_ci;
@@ -7002,7 +7168,7 @@ Status OocFusedHashProbeAggSink::ConsumeInMemory(PipelineContext* ctx,
                                 join_ctx_->runtime_filter == nullptr &&
                                 spec.kind == JoinKind::kInner;
     size_t row_cursor = 0;
-    size_t chain_cursor = JoinHashIndex::kNil;
+    size_t chain_cursor = PipelineJoinHashIndex::kNil;
     while (row_cursor < input.Size()) {
       RETURN_IF_FAIL(CheckJoinCancel(ctx));
       ProbeInt64Batch(
@@ -7057,11 +7223,11 @@ Status OocFusedHashProbeAggSink::ConsumeInMemory(PipelineContext* ctx,
     w->probe_state.next_entry =
         (pk.valid && !join_ctx_->build_rows.empty())
             ? join_ctx_->hash_index.Find(pk.hash, pk.int_key, w->key_scratch)
-            : JoinHashIndex::kNil;
+            : PipelineJoinHashIndex::kNil;
     if (join_ctx_->small_build_runtime_filter &&
         !join_ctx_->dynamic_filter_published &&
         join_ctx_->runtime_filter == nullptr && spec.kind == JoinKind::kInner &&
-        w->probe_state.next_entry == JoinHashIndex::kNil) {
+        w->probe_state.next_entry == PipelineJoinHashIndex::kNil) {
       if (!pk.valid && pk.has_non_safe_null) {
         ++w->dynamic_filter_null_rejected;
       } else {
@@ -7122,7 +7288,7 @@ Status OocFusedHashProbeAggSink::ConsumeSpilled(PipelineContext* ctx,
         }
       }
       if (promoted_ci &&
-          join_ctx_->key_mode == JoinHashIndex::KeyMode::kBytes) {
+          join_ctx_->key_mode == PipelineJoinHashIndex::KeyMode::kBytes) {
         const std::vector<slot_t>& build_cols =
             spec.build_left ? spec.left_cols : spec.right_cols;
         join_ctx_->hash_index.Init(join_ctx_->key_mode,
@@ -7154,7 +7320,7 @@ Status OocFusedHashProbeAggSink::ConsumeSpilled(PipelineContext* ctx,
       w->probe_state.next_entry =
           (pk.valid && !join_ctx_->build_rows.empty())
               ? join_ctx_->hash_index.Find(pk.hash, pk.int_key, w->key_scratch)
-              : JoinHashIndex::kNil;
+              : PipelineJoinHashIndex::kNil;
       while (w->probe_state.active) {
         RETURN_IF_FAIL(StepActiveProbeRow(
             spec, join_ctx_->hash_index, join_ctx_->build_rows,

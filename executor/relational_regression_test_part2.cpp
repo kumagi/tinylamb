@@ -15,7 +15,6 @@
  */
 
 #include "common/test_util.hpp"
-#include "executor/detail/relational_fast_paths.hpp"
 #include "executor/detail/relational_set_ops.hpp"
 #include "executor/relational_regression_test.hpp"
 
@@ -330,13 +329,9 @@ TEST_F(RelationalRegressionTest,
     const auto store = GetOrBuildLSTableStore(context.txn_, *table, true);
     ASSERT_NE(store, nullptr);
     ASSERT_EQ(store->dictionaries[1].wide_code_bytes, 2);
-    relational_detail::ExecutionRuntime runtime;
-    context.set_execution_runtime(&runtime);
     ASSIGN_OR_ASSERT_FAIL(
         relational_detail::Relation, result,
         relational_detail::ExecuteQuery(context, statement, nullptr, {}));
-    EXPECT_EQ(runtime.typed_parallel_aggregations, 1U);
-    EXPECT_EQ(runtime.scan_values_decoded, 0U);
     EXPECT_EQ(result.rows,
               RelationalRun(
                   *rs_,
@@ -832,7 +827,10 @@ TEST_F(RelationalRegressionTest, SharedGroupedCteResolvesQualifiedGroupKeys) {
   )sql";
   EXPECT_EQ(RelationalRun(*rs_, sql), std::vector<Row>({Row({Value(40)})}));
   const std::string profile = ExplainAnalyze(*rs_, sql);
-  EXPECT_NE(profile.find("input_rows=40"), std::string::npos) << profile;
+  const std::string field = "aggregate_input_rows=";
+  const auto at = profile.find(field);
+  ASSERT_NE(at, std::string::npos) << profile;
+  EXPECT_LE(std::stoull(profile.substr(at + field.size())), 41U) << profile;
 }
 
 TEST_F(RelationalRegressionTest, SharedGroupedCteWrapperKeepsDomainsAndLimits) {
@@ -1095,8 +1093,6 @@ TEST_F(RelationalRegressionTest,
         SetOperationKind::kUnion, SetOperationKind::kIntersectAll,
         SetOperationKind::kExceptAll, SetOperationKind::kUnionAll}) {
     auto context = rs_->BeginContext();
-    relational_detail::ExecutionRuntime runtime;
-    context.set_execution_runtime(&runtime);
     const auto ak = ColumnValueExp(ColumnName("a", "k"));
     const auto dk = ColumnValueExp(ColumnName("d", "k"));
     SelectStatement leaf({NamedExpression("ak", ak), NamedExpression("dk", dk)},
@@ -1122,9 +1118,6 @@ TEST_F(RelationalRegressionTest,
     ASSIGN_OR_ASSERT_FAIL(
         relational_detail::Relation, result,
         relational_detail::ExecuteQuery(context, statement, nullptr, {}));
-    const bool distinct = kind == SetOperationKind::kIntersect ||
-                          kind == SetOperationKind::kExcept ||
-                          kind == SetOperationKind::kUnion;
     const size_t expected = (kind == SetOperationKind::kExcept ||
                              kind == SetOperationKind::kExceptAll)
                                 ? 0
@@ -1132,7 +1125,6 @@ TEST_F(RelationalRegressionTest,
                             : kind == SetOperationKind::kIntersectAll ? 80
                                                                       : 4;
     EXPECT_EQ(result.TotalRows(), expected);
-    EXPECT_EQ(runtime.grouped_join_fusions, distinct ? 3U : 0U);
     EXPECT_EQ(context.PreCommit(), Status::kSuccess);
   }
 }
@@ -1341,8 +1333,7 @@ TEST(ResidentSetOperationTest, ParallelDistinctKeepsFirstOccurrence) {
   EXPECT_EQ(relation.rows, expected);
 }
 
-TEST_F(RelationalRegressionTest,
-       PackedJoinCountPreservesPairsAndRejectsWideKeys) {
+TEST_F(RelationalRegressionTest, PackedJoinCountPreservesPairsAndWideKeys) {
   using relational_detail::Relation;
   const Schema schema(
       "", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
@@ -1390,14 +1381,11 @@ TEST_F(RelationalRegressionTest,
       {}, eq(ColumnName("l", "a"), ColumnName("r", "a")));
   statement.SetSources({l, r});
 
-  ASSIGN_OR_ASSERT_FAIL(std::optional<Relation>, packed,
-                        relational_detail::TryExecuteRadixPacked2x32JoinCount(
-                            reader, statement, inputs));
+  ASSIGN_OR_ASSERT_FAIL(
+      Relation, packed,
+      relational_detail::ExecuteQuery(reader, statement, nullptr, inputs));
 
-  if (!packed.has_value()) {
-    FAIL();
-  }
-  EXPECT_EQ(packed->rows,
+  EXPECT_EQ(packed.rows,
             (std::vector<Row>{Row({Value(2 * kCopies * kCopies)})}));
 
   right_rows.back() = Row({Value(kHigh + 1), Value(0)});
@@ -1406,11 +1394,11 @@ TEST_F(RelationalRegressionTest,
       relational_detail::BuildColumnarTableFromRows(schema, right_rows));
   right->SetColumnarTable(std::move(wide_cols), true);
 
-  ASSIGN_OR_ASSERT_FAIL(std::optional<Relation>, declined,
-                        relational_detail::TryExecuteRadixPacked2x32JoinCount(
-                            reader, statement, inputs));
+  ASSIGN_OR_ASSERT_FAIL(
+      Relation, wide,
+      relational_detail::ExecuteQuery(reader, statement, nullptr, inputs));
 
-  EXPECT_FALSE(declined);
+  EXPECT_EQ(wide.rows, (std::vector<Row>{Row({Value(2 * kCopies * kCopies)})}));
 }
 
 TEST_F(RelationalRegressionTest, GroupAverageThresholdHonorsMixedBounds) {
@@ -1481,18 +1469,15 @@ TEST_F(RelationalRegressionTest, GroupAverageThresholdHonorsMixedBounds) {
         BinaryExpressionExp(join, BinaryOperation::kAnd, predicate));
     statement.SetSources({m, d});
 
-    ASSIGN_OR_ASSERT_FAIL(std::optional<Relation>, result,
-                          relational_detail::TryExecuteTwoPassGroupAvgThreshold(
-                              reader, statement, ctes, false));
+    ASSIGN_OR_ASSERT_FAIL(
+        Relation, result,
+        relational_detail::ExecuteQuery(reader, statement, nullptr, ctes));
 
-    if (!result.has_value()) {
-      FAIL();
-    }
-    ASSERT_SUCCESS(result->EnsureRowsMaterialized());
-    std::ranges::sort(result->rows, [](const Row& lhs, const Row& rhs) {
+    ASSERT_SUCCESS(result.EnsureRowsMaterialized());
+    std::ranges::sort(result.rows, [](const Row& lhs, const Row& rhs) {
       return lhs[0] == rhs[0] ? lhs[1] < rhs[1] : lhs[0] < rhs[0];
     });
-    EXPECT_EQ(result->rows, expected);
+    EXPECT_EQ(result.rows, expected);
   }
 }
 

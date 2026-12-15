@@ -43,7 +43,6 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/expression_eval.hpp"
-#include "executor/detail/fused_grouped_join.hpp"
 #include "executor/detail/grouped_numeric_hash.hpp"
 #include "executor/detail/planning_heuristics.hpp"
 #include "executor/detail/relation.hpp"

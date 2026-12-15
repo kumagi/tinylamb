@@ -2032,11 +2032,6 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
     }
   }
   if (outer == nullptr && output_sink == nullptr) {
-    const size_t n_src = statement.Sources().size();
-    const size_t n_group = statement.GroupBy().size();
-    const bool no_with = statement.WithQueries().empty();
-    const bool no_union_setop = statement.UnionAll().empty() &&
-                                statement.GetSetOperationTree() == nullptr;
     if (const auto& prefix = statement.OrderedPrefixTrial();
         prefix && statement.HasLimit() &&
         prefix->Limit() == statement.Limit() &&
@@ -2046,32 +2041,6 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
                                     nullptr, columnar_output));
       if (trial.TotalRows() == statement.Limit()) {
         return trial;
-      }
-    }
-    if (no_with && no_union_setop && n_group == 0 && statement.HasLimit() &&
-        !statement.OrderBy().empty()) {
-      ASSIGN_OR_RETURN(
-          std::optional<Relation>, banded,
-          TryExecutePartitionBandedOrderByLimit(
-              context, statement, inherited_ctes, columnar_output));
-      if (banded) {
-        return std::move(*banded);
-      }
-      if (n_src >= 2) {
-        ASSIGN_OR_RETURN(
-            std::optional<Relation>, lex_prefix,
-            TryExecuteLexicographicDimPrefixTopK(
-                context, statement, inherited_ctes, columnar_output));
-        if (lex_prefix) {
-          return std::move(*lex_prefix);
-        }
-        ASSIGN_OR_RETURN(
-            std::optional<Relation>, rollup_prefix,
-            TryExecuteRollupPartitionPrefixTopK(
-                context, statement, inherited_ctes, columnar_output));
-        if (rollup_prefix) {
-          return std::move(*rollup_prefix);
-        }
       }
     }
   }
@@ -2088,194 +2057,6 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
     if (optimized) {
       return ExecuteQuery(context, *optimized, outer, inherited_ctes,
                           output_sink, columnar_output);
-    }
-  }
-  if (outer == nullptr && output_sink == nullptr) {
-    const size_t n_src = statement.Sources().size();
-    const size_t n_group = statement.GroupBy().size();
-    const size_t n_sel = statement.SelectList().size();
-    const bool no_with = statement.WithQueries().empty();
-    const bool no_union_setop = statement.UnionAll().empty() &&
-                                statement.GetSetOperationTree() == nullptr;
-    const bool has_where = statement.WhereClause() != nullptr;
-    const bool has_limit = statement.HasLimit();
-    if (no_with && no_union_setop && n_src == 1 && n_group == 0 && !has_where &&
-        n_sel > 0) {
-      ASSIGN_OR_RETURN(std::optional<Relation>, null_counts,
-                       TryExecuteColumnarNullMaskScalarCounts(
-                           context, statement, inherited_ctes));
-      if (null_counts) {
-        return std::move(*null_counts);
-      }
-    }
-    if (no_with && no_union_setop && n_src >= 2 && n_src <= 16 &&
-        n_group == 0 && !has_where) {
-      ASSIGN_OR_RETURN(std::optional<Relation>, multi_buckets,
-                       TryExecuteMultiBucketScalarCrossJoin(context, statement,
-                                                            inherited_ctes));
-      if (multi_buckets) {
-        return std::move(*multi_buckets);
-      }
-    }
-    if (no_with && no_union_setop && n_src == 11 && n_group == 3 &&
-        n_sel == 6) {
-      ASSIGN_OR_RETURN(std::optional<Relation>, promo_ret_thresh,
-                       TryExecutePromoReturnThresholdCounts(context, statement,
-                                                            inherited_ctes));
-      if (promo_ret_thresh) {
-        return std::move(*promo_ret_thresh);
-      }
-    }
-    if (no_with && no_union_setop && n_src == 6 && n_group == 2 && n_sel == 3 &&
-        !has_limit) {
-      ASSIGN_OR_RETURN(
-          std::optional<Relation>, margin,
-          TryExecuteYearlyMargin(context, statement, inherited_ctes));
-      if (margin) {
-        return std::move(*margin);
-      }
-    }
-    if (no_with && no_union_setop && n_src == 8 && n_group == 1 && n_sel == 2 &&
-        !has_limit) {
-      ASSIGN_OR_RETURN(
-          std::optional<Relation>, mkt_share,
-          TryExecuteMarketShareYearRoutes(context, statement, inherited_ctes));
-      if (mkt_share) {
-        return std::move(*mkt_share);
-      }
-    }
-    if (no_with && no_union_setop && n_src == 1 && n_group == 0 && has_limit &&
-        statement.OrderBy().size() == 1) {
-      ASSIGN_OR_RETURN(
-          std::optional<Relation>, ord_fetch,
-          TryExecuteOrderedFetchTopN(context, statement, inherited_ctes));
-      if (ord_fetch) {
-        return std::move(*ord_fetch);
-      }
-    }
-    if (no_with && no_union_setop && n_src == 1 && n_group == 0 && !has_where &&
-        n_sel == 1) {
-      ASSIGN_OR_RETURN(std::optional<Relation>, surr_isect,
-                       TryExecuteSurrogateIntersectCount(context, statement,
-                                                         inherited_ctes));
-      if (surr_isect) {
-        return std::move(*surr_isect);
-      }
-    }
-    if (!no_with && no_union_setop && n_group == 0 && has_where && n_src >= 4 &&
-        (n_src % 2) == 0 && n_src <= 8 && n_sel > 0) {
-      ASSIGN_OR_RETURN(
-          std::optional<Relation>, surr_pivot,
-          TryExecuteSurrogateChannelPivot(context, statement, inherited_ctes));
-      if (surr_pivot) {
-        return std::move(*surr_pivot);
-      }
-    }
-    if (no_with && no_union_setop && has_where && n_src >= 2) {
-      ASSIGN_OR_RETURN(
-          std::optional<Relation>, two_pass_avg,
-          TryExecuteTwoPassGroupAvgThreshold(context, statement, inherited_ctes,
-                                             columnar_output));
-      if (two_pass_avg) {
-        return std::move(*two_pass_avg);
-      }
-    }
-    if (no_with && no_union_setop && n_src == 6 && n_group == 3 && n_sel == 4 &&
-        !has_limit) {
-      ASSIGN_OR_RETURN(
-          std::optional<Relation>, dir_buckets,
-          TryExecuteDirectionBuckets(context, statement, inherited_ctes));
-      if (dir_buckets) {
-        return std::move(*dir_buckets);
-      }
-    }
-    if (no_with && no_union_setop && n_src == 1 && n_group == 1 && n_sel == 2 &&
-        !has_limit && has_where) {
-      ASSIGN_OR_RETURN(
-          std::optional<Relation>, retire_exists,
-          TryExecuteRetireWitnessExists(context, statement, inherited_ctes));
-      if (retire_exists) {
-        return std::move(*retire_exists);
-      }
-    }
-    if (no_with && no_union_setop && n_src == 6 && n_group == 1 && n_sel == 2 &&
-        has_where) {
-      ASSIGN_OR_RETURN(std::optional<Relation>, distinct_witness_pair,
-                       TryExecuteDistinctWitnessPairCount(context, statement,
-                                                          inherited_ctes));
-      if (distinct_witness_pair) {
-        return std::move(*distinct_witness_pair);
-      }
-    }
-    if (no_with && no_union_setop && n_src == 1 && n_group == 1 && n_sel == 2 &&
-        !has_limit && !has_where) {
-      ASSIGN_OR_RETURN(
-          std::optional<Relation>, rebucket_hist,
-          TryExecuteRebucketLeftJoinHist(context, statement, inherited_ctes));
-      if (rebucket_hist) {
-        return std::move(*rebucket_hist);
-      }
-    }
-    if (no_with && no_union_setop && n_src == 3 && n_group == 3 && n_sel == 4 &&
-        has_limit && has_where) {
-      ASSIGN_OR_RETURN(
-          std::optional<Relation>, rev_runs,
-          TryExecuteContiguousRevenueRuns(context, statement, inherited_ctes));
-      if (rev_runs) {
-        return std::move(*rev_runs);
-      }
-    }
-    if (no_with && no_union_setop && n_src == 2 && n_group == 0 && n_sel == 1) {
-      ASSIGN_OR_RETURN(std::optional<Relation>, radix_cnt,
-                       TryExecuteRadixPacked2x32JoinCount(context, statement,
-                                                          inherited_ctes));
-      if (radix_cnt) {
-        return std::move(*radix_cnt);
-      }
-    }
-    if (no_with && no_union_setop && n_src == 2 && n_group == 0 && !has_where &&
-        n_sel > 0) {
-      ASSIGN_OR_RETURN(std::optional<Relation>, posting_band_agg,
-                       TryExecutePostingBandJoinScalarAgg(context, statement,
-                                                          inherited_ctes));
-      if (posting_band_agg) {
-        return std::move(*posting_band_agg);
-      }
-    }
-    if (no_with && no_union_setop && n_src == 2 && n_group == 0 && !has_where &&
-        !has_limit) {
-      ASSIGN_OR_RETURN(std::optional<Relation>, weighted_sum,
-                       TryExecuteFactLeftJoinWeightedSum(context, statement,
-                                                         inherited_ctes));
-      if (weighted_sum) {
-        return std::move(*weighted_sum);
-      }
-    }
-    if (no_with && no_union_setop && n_src == 1 && n_group == 0 && has_where &&
-        !has_limit && n_sel >= 1 && n_sel <= 4) {
-      ASSIGN_OR_RETURN(std::optional<Relation>, mem_scalar_agg,
-                       TryExecuteSingleTableMembershipScalarAgg(
-                           context, statement, inherited_ctes));
-      if (mem_scalar_agg) {
-        return std::move(*mem_scalar_agg);
-      }
-    }
-    if (n_src >= 2 && n_src <= 8) {
-      ASSIGN_OR_RETURN(
-          std::optional<Relation>, pushed,
-          TryPushGroupedCteJoins(context, statement, inherited_ctes));
-      if (pushed) {
-        return std::move(*pushed);
-      }
-    }
-    if (no_with && no_union_setop && n_src == 1 && n_group == 0 && !has_where &&
-        n_sel == 1) {
-      ASSIGN_OR_RETURN(std::optional<Relation>, qcount,
-                       TryExecuteQuotientGidDistinctSetOpCount(
-                           context, statement, inherited_ctes));
-      if (qcount) {
-        return std::move(*qcount);
-      }
     }
   }
   CteMap ctes = inherited_ctes;
@@ -2714,116 +2495,26 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
         needed.emplace_back("", key);
       }
     }
-    std::vector<SelectStatement> exact_sets;
-    bool surrogate_pre_agg_used = false;
     if (share) {
       SelectStatement scan(head);
       scan.SetSelectList(std::move(needed));
-      std::vector<const SelectStatement*> sets{&head};
-      for (const auto& branch : statement.UnionAll()) {
-        sets.push_back(branch.get());
+      ASSIGN_OR_RETURN(Relation, input,
+                       (BuildInput(context, scan, nullptr, ctes,
+                                   &shared_where_applied, nullptr,
+                                   /*ignore_projection_star=*/false,
+                                   /*columnar_output=*/true)));
+      if (!shared_where_applied && scan.WhereClause()) {
+        RETURN_IF_FAIL(FilterRelation(context, &input,
+                                      SplitConjuncts(scan.WhereClause()),
+                                      nullptr, ctes));
+        shared_where_applied = true;
       }
-      auto partial = PlanExactIntegerGroupingSets(sets);
-      std::optional<Relation> surrogate_input;
-      if (partial) {
-        ASSIGN_OR_RETURN(std::optional<Relation>, maybe_surrogate,
-                         (TrySurrogatePreAggExactGroupingInput(
-                             context, head, *partial, ctes)));
-        if (maybe_surrogate.has_value()) {
-          surrogate_input.emplace(std::move(*maybe_surrogate));
-          shared_where_applied = true;
-          exact_sets = std::move(partial->sets);
-          surrogate_pre_agg_used = true;
-        }
+      RETURN_IF_FAIL(input.FinishSpill());
+      RETURN_IF_FAIL(input.GetStatus());
+      if (input.HasColumnarOnly()) {
+        RETURN_IF_FAIL(input.EnsureRowsMaterialized());
       }
-      if (surrogate_input.has_value()) {
-        RETURN_IF_FAIL(surrogate_input->FinishSpill());
-        RETURN_IF_FAIL(surrogate_input->GetStatus());
-        shared_input.emplace(std::move(*surrogate_input));
-      } else {
-        GroupedJoinFusionSpec partial_fusion;
-        if (partial) {
-          partial_fusion = BuildGroupedJoinFusionSpec(partial->partial);
-          if (std::ranges::any_of(partial->partial.Sources(),
-                                  [](const SelectSource& s) {
-                                    return !s.using_columns.empty();
-                                  })) {
-            partial_fusion.eligible = false;
-          }
-          partial_fusion.require_exact_integer_totals =
-              !partial->allow_float_sums;
-          const auto* runtime = context.execution_runtime();
-          partial_fusion.columnar_output =
-              runtime != nullptr && runtime->grouping_rank_limit.has_value();
-        }
-        ASSIGN_OR_RETURN(
-            Relation, input,
-            (BuildInput(context, partial ? partial->partial : scan, nullptr,
-                        ctes, &shared_where_applied,
-                        partial ? &partial_fusion : nullptr,
-                        /*ignore_projection_star=*/false,
-                        /*columnar_output=*/!partial.has_value())));
-        if (partial && partial_fusion.fired) {
-          std::vector<Column> columns;
-          for (size_t i = 0; i < input.schema.ColumnCount(); ++i) {
-            columns.push_back(input.schema.GetColumn(i));
-            if (i < head.GroupBy().size()) {
-              columns.back().Name() =
-                  head.GroupBy()[i]->AsColumnValue().GetColumnName();
-            }
-          }
-          input.schema = Schema("", std::move(columns));
-          exact_sets = std::move(partial->sets);
-        }
-        if (!shared_where_applied && scan.WhereClause()) {
-          RETURN_IF_FAIL(FilterRelation(context, &input,
-                                        SplitConjuncts(scan.WhereClause()),
-                                        nullptr, ctes));
-          shared_where_applied = true;
-        }
-        RETURN_IF_FAIL(input.FinishSpill());
-        RETURN_IF_FAIL(input.GetStatus());
-        shared_input.emplace(std::move(input));
-      }
-    }
-    std::optional<std::vector<Relation>> grouped_sets;
-    size_t grouped_set_index = 0;
-    // An empty shared input still owes the grand-total row of every
-    // keyless set (GROUPING SETS ((a),()) over no rows -> one NULL total);
-    // the compacted path builds groups from input rows only, so leave empty
-    // inputs to the per-set evaluation below, which aggregates () correctly.
-    if (shared_input && shared_where_applied && shared_input->TotalRows() > 0) {
-      std::vector<const SelectStatement*> sets{&head};
-      for (const auto& branch : statement.UnionAll()) {
-        sets.push_back(branch.get());
-      }
-      if (!exact_sets.empty()) {
-        sets.clear();
-        for (const auto& set : exact_sets) {
-          sets.push_back(&set);
-        }
-      }
-      ASSIGN_OR_RETURN(std::optional<std::vector<Relation>>, computed,
-                       (TryCompactGroupingSets(
-                           context, sets, *shared_input,
-                           !exact_sets.empty() && !surrogate_pre_agg_used)));
-      grouped_sets = std::move(computed);
-      if (!grouped_sets && shared_input->HasColumnarOnly()) {
-        RETURN_IF_FAIL(shared_input->EnsureRowsMaterialized());
-      }
-    }
-    bool normalized_grouped_sets = false;
-    if (grouped_sets) {
-      // Every term here is UNION ALL over the same grouping input. Resolve
-      // common numeric types once, instead of rescanning the growing prefix
-      // after every ROLLUP level. All rows are still inspected before moving.
-      std::vector<Relation*> terms;
-      terms.reserve(grouped_sets->size());
-      for (auto& relation : *grouped_sets) {
-        RETURN_IF_FAIL(relation.EnsureRowsMaterialized());
-        terms.push_back(&relation);
-      }
-      normalized_grouped_sets = NormalizeMovableSetRelations(terms);
+      shared_input.emplace(std::move(input));
     }
     const bool distinct_inputs =
         statement.SetOperationKinds().size() == statement.UnionAll().size() &&
@@ -2856,7 +2547,6 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
                                      m.columns.empty();
                             }) &&
         branches_are_repeatable();
-    size_t shared_term_index = 0;
     std::deque<SelectStatement> union_grouped_owned;
     std::vector<const SelectStatement*> unshared_ptrs;
     std::optional<std::vector<Relation>> union_parallel_terms;
@@ -2888,15 +2578,10 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
 
     size_t union_parallel_index = 0;
     auto run_shared_term =
-        [&](const SelectStatement& original_part) -> StatusOr<Relation> {
+        [&](const SelectStatement& part) -> StatusOr<Relation> {
       const size_t term_idx = union_parallel_index++;
       if (union_parallel_terms.has_value()) {
         return std::move((*union_parallel_terms)[term_idx]);
-      }
-      const SelectStatement& part =
-          exact_sets.empty() ? original_part : exact_sets[shared_term_index++];
-      if (grouped_sets) {
-        return std::move((*grouped_sets)[grouped_set_index++]);
       }
       if (!shared_input) {
         if (!unshared_ptrs.empty() && term_idx < unshared_ptrs.size()) {
@@ -2914,19 +2599,6 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
       }
       auto resolved = ResolveGroupingAliases(part, shared_input->schema);
       const auto& effective = resolved ? *resolved : part;
-      if (shared_where_applied) {
-        std::vector<const AggregateExpression*> aggregates;
-        std::unordered_set<const AggregateExpression*> seen;
-        for (const auto& item : effective.SelectList()) {
-          CollectAggregates(item.expression, &aggregates, &seen);
-        }
-        ASSIGN_OR_RETURN(std::optional<Relation>, compact,
-                         (TryCompactRelationAggregate(
-                             context, effective, *shared_input, aggregates)));
-        if (compact) {
-          return std::move(*compact);
-        }
-      }
       shared_input->FreezeSharedRows();
       ASSIGN_OR_RETURN(Relation, input, MaterializeRelation(*shared_input));
       if (HasWindowFunctions(effective)) {
@@ -2954,8 +2626,7 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
       RETURN_IF_FAIL(right.EnsureRowsMaterialized());
       if ((operation == SetOperationKind::kUnionAll ||
            operation == SetOperationKind::kUnion) &&
-          ((normalized_grouped_sets && !left.HasSpill() && !right.HasSpill()) ||
-           NormalizeMovableSetInputs(left, right))) {
+          NormalizeMovableSetInputs(left, right)) {
         auto charge = operation == SetOperationKind::kUnion
                           ? ResidentSetCharge(left, right)
                           : std::nullopt;
@@ -4309,40 +3980,6 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
       }
     }
 
-    if (!having_expr) {
-      ASSIGN_OR_RETURN(
-          std::optional<Relation>, dictionary_result,
-          TryDictionaryExpressionAggregate(
-              context, typed_statement, *table.Value(), projection,
-              qualified_schema, aggregate_expressions, scan_predicates, ctes));
-      if (dictionary_result) {
-        RETURN_IF_FAIL(dictionary_result->FinishSpill());
-        return LimitedRows(statement, std::move(*dictionary_result), &context,
-                           outer, &ctes);
-      }
-    }
-
-    bool dictionary_rows_folded = false;
-    if (!reusable) {
-      ASSIGN_OR_RETURN(
-          bool, folded,
-          TryFoldDictionaryAggregateRows(
-              context, stmt, *table.Value(), projection, qualified_schema,
-              aggregate_expressions, scan_predicates,
-              [&](const Row& row, int64_t repetitions) -> Status {
-                Status filter_status{Status::kSuccess};
-                if (!MatchScanFilter(row, qualified_schema, scan_filter, outer,
-                                     context, ctes, &filter_status)) {
-                  return filter_status;
-                }
-                return accumulate_row(row, repetitions);
-              },
-              [&](const Row& row, int64_t repetitions, const Value& key,
-                  const std::vector<AggregateAccumulator>& states) {
-                return accumulate_row(row, repetitions, &key, &states);
-              }));
-      dictionary_rows_folded = folded;
-    }
     if (reusable) {
       const std::string cache_key = BaseRelationCacheKey(
           source.table, projection.empty() ? nullptr : &projection);
@@ -4469,7 +4106,7 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
         scan_accumulate_error = scan_iterated;
       }
       RETURN_IF_FAIL(scan_accumulate_error);
-    } else if (!dictionary_rows_folded) {
+    } else {
       bool handled_by_split_vector = false;
       if (statement.WhereClause() != nullptr &&
           !::tinylamb::platform::EnvTruthy(

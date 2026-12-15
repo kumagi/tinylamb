@@ -58,35 +58,12 @@ StatusOr<std::optional<Relation>> TryRunDirectTwoKeyBoundedIntAggregate(
     const PartitionedColumnarAggRequest& req,
     const KeyProjectionMap* precomputed_km = nullptr);
 
-// Compressed-domain 2-key VARCHAR (`kNarrowDict` / `kPaxNativeVarChar` x
-// `kTemplate` scheme 64) grouped DOUBLE SUM/AVG with optional `kArith` range
-// filter and `kAlp` mantissa accumulation (e.g. CostBench COST_Q4).
-StatusOr<std::optional<Relation>> TryRunTwoKeyTemplateDoubleAggregate(
-    const PartitionedColumnarAggRequest& req);
-
-// Compressed-domain single-key VARCHAR (`kTemplate` scheme 64, 1 digit plane)
-// grouped COUNT(*)/SUM(INT64)/SUM(DOUBLE)/AVG(DOUBLE) (e.g. BigBench B1).
-StatusOr<std::optional<Relation>> TryRunSingleKeyTemplateAggregate(
-    const PartitionedColumnarAggRequest& req);
-
 // Lean proof:
 // lean/TinylambOpt/ResearchProofs/MultiBlockLocalDictTwoStageAggregate.lean
 // (sound)
 StatusOr<std::optional<Relation>> TryRunSingleVarCharLocalDictAggregate(
     const PartitionedColumnarAggRequest& req,
     const KeyProjectionMap* precomputed_km = nullptr);
-
-// Wrapper around `TryRunQuotientBucketHeavyHittersTopK` that builds the
-// `KeyProjectionMap` when invoked directly from `columnar_tlcs_fast_path.cpp`
-// for medium-sized (`>= 16` blocks) `GROUP BY ... ORDER BY COUNT(*) DESC
-// LIMIT K` queries (e.g. ClickBench SF=1 / SF=10 Q19/Q34/Q35/Q37).
-StatusOr<std::optional<Relation>> TryRunQuotientBucketHeavyHittersTopKRequest(
-    const PartitionedColumnarAggRequest& req);
-
-// PVLDB 2024 "Zippy" single-pass L1-resident exact Top-K aggregation for
-// single integer/date keys with `COUNT(*)` or non-negative `SUM(INT64)`.
-StatusOr<std::optional<Relation>> TryRunZippyTopKAggregateRequest(
-    const PartitionedColumnarAggRequest& req);
 
 }  // namespace tinylamb::relational_detail
 

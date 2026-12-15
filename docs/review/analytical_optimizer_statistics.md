@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | スキャンと述語 | 述語のスキャンへの移動、推移的述語、範囲・被覆・bitmap・skip scan。列ごとの NULL 数、NDV（異なる値の数）、最大 16 バケットのヒストグラム、頻出値と上下端値、物理順との相関 | 別列の AND は原則として選択率の積。同じ列の不等式同士も一般の AND 推定では小さい方を採る。索引の上下限を組み立てる経路と一般推定で同じ範囲の評価が異なり得る。[統計収集・述語推定](../../table/table_statistics.cpp)・[アクセスパスの生成](../../plan/implementation_rules.cpp) |
 | 結合順・方式 | 結合列の頻出値を左右で照合し、残りを NDV で見積もる。結合列挙、hash・merge・index join、semi/anti join、実行時フィルタがある | フィルタ後の一般統計は全列を同じ割合で縮める。`ProductPlan` の出力などが使う `ScaleCardinality` は列ごとのヒストグラムと頻出値を落とす。最初の結合では見える偏りが、次の結合では見えにくい。[結合推定](../../plan/implementation_rules.cpp)・[結合後の統計](../../plan/product_plan.cpp)・[統計の縮約](../../table/table_statistics.cpp) |
-| 集約・順序 | eager aggregation、集約の UNION 越し移動、DISTINCT の除去、順序を利用する集約・incremental sort・Top-N。実行器には有界整数キーの直接配列もある | 複数列のグループ数は単列 NDV の指数バックオフ。SQL 書き換え、Cascades の物理候補、実行時の専用カーネルにはそれぞれ別の適用条件がある。[集約ルール](../../plan/cascades_aggregate_rules.cpp)・[グループ数推定](../../table/table_statistics.cpp)・[直接配列の適用条件](../../executor/detail/typed_stream_aggregate_direct.cpp) |
+| 集約・順序 | eager aggregation、集約の UNION 越し移動、DISTINCT の除去、順序を利用する集約・incremental sort・Top-N。実行器には有界整数キーの直接配列もある | 複数列のグループ数は単列 NDV の指数バックオフ。SQL 書き換え、Cascades の物理候補、実行時の専用カーネルにはそれぞれ別の適用条件がある。[集約ルール](../../plan/cascades_aggregate_rules.cpp)・[グループ数推定](../../table/table_statistics.cpp)・[分割集約の適用条件](../../executor/detail/typed_stream_aggregate_partitioned.cpp)（注: 当時の `executor/detail/typed_stream_aggregate_direct.cpp` は Wave 7 で削除済み） |
 | 実行量・メモリ | in-memory/hybrid hash、外部ソート、メモリ予算、OOC のスピル計測。ストレージ層は読み取りバイト、復号行数、残余述語を見積もれる | 通常の full scan 候補の基礎費用は `16 + AccessRowCount()`。hash build は推定行数 × 128 B、sort と集約の予算換算には 64 B の定数がある。射影幅、可変長、集約状態、圧縮の違いで候補の順位が逆転し得る。[物理コスト](../../plan/implementation_rules.cpp)・[hash](../../executor/hash_join_mode.hpp)・[sort](../../plan/sort_plan.hpp)・[集約](../../plan/aggregation_plan.hpp) |
 
 ## 改善順
@@ -55,7 +55,7 @@ ORDER BY n DESC
 
 正しい単列 NDV を現行の `EstimateDistinctRows` の式に渡しても `400 × √100 = 4,000`。両クエリでほぼ 10 倍過小となる。これは推定式単体の比較で、当該実行が 4,000 を採用したという観測ではない。他方、`id2` が `id1` に従属する表なら、同じ単列 NDV でも組数は 400 にできる。単純な積への置き換えも不十分である。[推定式](../../table/table_statistics.cpp)
 
-まずワークロードで反復するキー組に限定して組 NDV と NULL パターンを採る。H4 では述語通過後の組数も小さい行標本で見積もる。直接配列の費用には整数キーの値域の積、hash の費用には占有組数、並列時には worker ごとの状態と最終マージを計上する。H2 向けの直接配列と COUNT 順の処理はすでにあり、その入口には一般フィルタの制限もある。H4 でフィルタ付き直接配列を候補にする場合、採否は実カーネルと比較する。密な本番 fixture、同じ NDV で値域だけ広い fixture、関数従属の fixture で勝者が切り替わるか検証する。[既存の集約カーネル](../../executor/detail/typed_stream_aggregate_direct.cpp)
+まずワークロードで反復するキー組に限定して組 NDV と NULL パターンを採る。H4 では述語通過後の組数も小さい行標本で見積もる。直接配列の費用には整数キーの値域の積、hash の費用には占有組数、並列時には worker ごとの状態と最終マージを計上する。H2 向けの直接配列と COUNT 順の処理はすでにあり、その入口には一般フィルタの制限もある。H4 でフィルタ付き直接配列を候補にする場合、採否は実カーネルと比較する。密な本番 fixture、同じ NDV で値域だけ広い fixture、関数従属の fixture で勝者が切り替わるか検証する。[既存の分割集約カーネル](../../executor/detail/typed_stream_aggregate_partitioned.cpp)（注: 当時参照していた `executor/detail/typed_stream_aggregate_direct.cpp` は Wave 7 で削除済み）
 
 ### 4. JOB・CEB ではフィルタ後の結合キー分布を伝える
 
@@ -75,7 +75,7 @@ hash・sort・aggregate には、読み出す圧縮バイトとメモリに保�
 
 ### 6. Public BI の高価な式は、評価回数をどこまで減らせるかで選ぶ
 
-過去の MLB 比較では、186,593 行に suffix CASE を評価した SQL が 44.376 ms、先に 144 個の入力キー組へまとめた等価 SQL が 0.624 ms だった。現行ツリーには既に `PreGroupBeforeExpressionGroupBy` があり、単表・高価な文字列式・限られた COUNT 形などを認識する。次の対象は「式の入力キーの組 NDV × 評価単価」と追加集約・マージ費用の比較、および SUM/AVG など分解可能な状態への適用範囲である。低 NDV とほぼ全行ユニークの両端で、生の SQL に対する自動選択を比較する。揮発式、エラー評価順、照合順序、NULL、浮動小数の再集約は個別の適用条件にする。[手書き SQL の比較](../../benchmark/comparison/reports/cloud-bi/README.md)・[現在の書き換え](../../query/select_grouped_rewrites.cpp)
+過去の MLB 比較では、186,593 行に suffix CASE を評価した SQL が 44.376 ms、先に 144 個の入力キー組へまとめた等価 SQL が 0.624 ms だった。現行ツリーには既に `PreGroupBeforeExpressionGroupBy` があり、単表・高価な文字列式・限られた COUNT 形などを認識する。次の対象は「式の入力キーの組 NDV × 評価単価」と追加集約・マージ費用の比較、および SUM/AVG など分解可能な状態への適用範囲である。低 NDV とほぼ全行ユニークの両端で、生の SQL に対する自動選択を比較する。揮発式、エラー評価順、照合順序、NULL、浮動小数の再集約は個別の適用条件にする。[手書き SQL の比較](../../benchmark/comparison/reports/cloud-bi/README.md)・[現在の書き換え](../../query/select_rewrites.cpp)（注: 当時参照していた `query/select_grouped_rewrites.cpp` は Wave 7 で削除済み）
 
 ### 7. 多数表の探索予算は、選択率を改善した後に調整する
 

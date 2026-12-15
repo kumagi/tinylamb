@@ -158,7 +158,7 @@ SUM の状態併合は共通集約器の検査を通し、整数範囲や有限�
 
 ## 9. `DictionaryBatchAggregation`
 
-`DictionaryBatchAggregation` というクラスは現行コードに存在しない。辞書符号を使う型付き集約は `executor/detail/typed_stream_aggregate_dict.cpp` の `TryDictionaryAggregate` / `TryCompositeDictionaryAggregate` / `TryFoldDictionaryAggregateRows` が実装する（汎用の型付き集約本体は `executor/detail/typed_stream_aggregate.cpp`）。
+`DictionaryBatchAggregation` というクラスは現行コードに存在しない（旧 `executor/detail/typed_stream_aggregate_dict.cpp` も Wave 7 で廃止済み）。型付きストリーム集約の現行経路は `executor/detail/typed_stream_aggregate.cpp` と `executor/detail/typed_stream_aggregate_partitioned.cpp`（および統合パイプライン側の `executor/detail/pipeline/ooc_group_agg_sink.cpp` の `OocGroupAggSink`）が実装する。
 
 ## 10. `GroupedAggregate` の三方式
 

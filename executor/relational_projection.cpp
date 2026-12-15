@@ -1157,21 +1157,6 @@ StatusOr<Relation> Project(TransactionContext& context,
       }
     }
     if (compact_allowed) {
-      const auto& stat_stmt = compact_stmt ? *compact_stmt : statement;
-      ASSIGN_OR_RETURN(
-          std::optional<Relation>, statistics,
-          TryCompactStatisticalAggregate(context, stat_stmt, input,
-                                         aggregate_expressions, ctes));
-      if (statistics) {
-        if (!sort_stmt) {
-          return std::move(*statistics);
-        }
-        if (statistics->schema.ColumnCount() == statement.SelectList().size()) {
-          RETURN_IF_FAIL(
-              ApplyOrderBy(context, *sort_stmt, &(*statistics), outer, ctes));
-          return std::move(*statistics);
-        }
-      }
       std::optional<SelectStatement> folded_having_statement;
       if (having_expr && statement.Having() &&
           having_expr.get() != statement.Having().get()) {
@@ -1790,20 +1775,6 @@ StatusOr<Relation> Project(TransactionContext& context,
               }
             }
           }
-        }
-      }
-
-      ASSIGN_OR_RETURN(std::optional<Relation>, compact,
-                       TryCompactRelationAggregate(context, compact_arg, input,
-                                                   aggregate_expressions));
-      if (compact) {
-        if (!sort_stmt) {
-          return std::move(*compact);
-        }
-        if (compact->schema.ColumnCount() == statement.SelectList().size()) {
-          RETURN_IF_FAIL(
-              ApplyOrderBy(context, *sort_stmt, &(*compact), outer, ctes));
-          return std::move(*compact);
         }
       }
     }

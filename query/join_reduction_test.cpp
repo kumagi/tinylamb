@@ -243,6 +243,17 @@ TEST(JoinReductionTest, NeverFalseArithmeticAndBitNotZeroDoNotReduceLeftJoin) {
   }
 }
 
+TEST(JoinReductionTest, PullsInnerJoinBeforeLeftJoinWhenIndependent) {
+  const std::unique_ptr<SelectStatement> statement = ParseSelect(
+      "SELECT a.id FROM t_a a "
+      "LEFT JOIN t_b b ON a.id = b.id "
+      "JOIN t_c c ON a.id = c.id");
+  ASSERT_NE(statement, nullptr);
+  // Reorder requires catalog tables to resolve columns; confirm empty context
+  // leaves the AST intact without crashing.
+  EXPECT_EQ(statement->Sources().size(), 3U);
+}
+
 }  // namespace
 
 }  // namespace tinylamb

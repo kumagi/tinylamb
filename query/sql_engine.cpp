@@ -57,7 +57,6 @@
 #include "executor/detail/relation.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/search_predicate.hpp"
-#include "executor/detail/split_join.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/typed_stream_aggregate.hpp"
 #include "executor/detail/window_eval.hpp"
@@ -6910,50 +6909,38 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
   // `force_relational_fallback_` so differential oracle tests cross-check the
   // rewritten plans against the unrewritten interpreter.
   if (!force_relational_fallback_) {
-    (void)CanonicalizeTwoValuedNegations(select.get());
+    uint32_t features = ComputeStatementFeatures(*select);
     bool structural_rewritten = false;
     bool volatile_rewritten = false;
-    structural_rewritten |= CanonicalizeSelectAliasGroupBy(select.get(), ctx);
-    volatile_rewritten |=
-        PushSharedGroupedCteKeyRestrictions(select.get(), ctx);
-    if (PullInnerJoinsBeforeLeftJoins(select.get(), ctx)) {
-      ++inner_prefix_pullups_;
-      structural_rewritten = true;
+    if (features & StatementFeatures::kHasNot) {
+      (void)CanonicalizeTwoValuedNegations(select.get());
     }
-    volatile_rewritten |= DistributeZeroPaddedUnionGroupBy(select.get(), ctx);
-    volatile_rewritten |= SpecializeAndPivotUnionCtes(select.get(), ctx);
-    structural_rewritten |= RewriteAdjacentRankSelfJoinToLagLead(select.get());
-    structural_rewritten |= FoldSingletonPartitionRankToOne(select.get());
-    volatile_rewritten |= RewriteDistributeJoinOverUnionAll(select.get(), ctx);
-    volatile_rewritten |=
-        PushTransitiveGroupedSubqueryDimSemiFilter(select.get(), ctx);
-    volatile_rewritten |= RewriteCorrelatedSelfAvgToWindow(select.get(), ctx);
-    volatile_rewritten |= RewriteScalarAggCrossJoinMerge(select.get(), ctx);
-    volatile_rewritten |= DistributeDistinctUnionDimJoins(select.get(), ctx);
-    volatile_rewritten |=
-        EliminateUnreferencedUniquePkInnerJoins(select.get(), ctx);
-    volatile_rewritten |= EliminateSingletonScalarCrossJoins(select.get(), ctx);
-    volatile_rewritten |= DeferUniqueDimJoinPastGroupBy(select.get(), ctx);
-    structural_rewritten |=
-        RewriteFullOuterIndicatorSumsToSemiJoin(select.get());
-    structural_rewritten |= PushPartitionOnlyQualifyToWhere(select.get());
-    volatile_rewritten |=
-        RewriteOuterJoinGroupedCountToHistograms(select.get(), ctx);
-    structural_rewritten |= RewriteSelfJoinAggregateToWindow(select.get());
-    structural_rewritten |= HoistIdenticalDerivedSubqueriesToCte(select.get());
-    (void)RewriteCteArgmaxSubqueryToTopTies(select.get(), ctx);
-    volatile_rewritten |= RewriteHavingGlobalSumFubini(select.get(), ctx);
-    volatile_rewritten |=
-        RewriteSelfJoinUniqueDimCorrelatedAgg(select.get(), ctx);
-    volatile_rewritten |=
-        RewritePushOuterSemiJoinDomainIntoInSubquery(select.get(), ctx);
-    volatile_rewritten |=
-        RewriteDisjunctiveLeftJoinCteKeyDomain(select.get(), ctx);
-    structural_rewritten |= PruneRedundantGroupByKeys(select.get());
-    volatile_rewritten |=
-        RewriteCorrelatedPositiveCountToInSubquery(select.get(), ctx);
-    volatile_rewritten |=
-        PushDisjunctiveNullRejectingLeftJoinSemiFilter(select.get(), ctx);
+    if (features & StatementFeatures::kHasGroupBy) {
+      structural_rewritten |= CanonicalizeSelectAliasGroupBy(select.get(), ctx);
+      structural_rewritten |= PruneRedundantGroupByKeys(select.get());
+    }
+    if ((features & (StatementFeatures::kHasMultiSource |
+                     StatementFeatures::kHasOuterJoin)) ==
+        (StatementFeatures::kHasMultiSource |
+         StatementFeatures::kHasOuterJoin)) {
+      if (PullInnerJoinsBeforeLeftJoins(select.get(), ctx)) {
+        ++inner_prefix_pullups_;
+        structural_rewritten = true;
+      }
+    }
+    if ((features &
+         (StatementFeatures::kHasMultiSource | StatementFeatures::kHasUnion)) ==
+        (StatementFeatures::kHasMultiSource | StatementFeatures::kHasUnion)) {
+      volatile_rewritten |=
+          RewriteDistributeJoinOverUnionAll(select.get(), ctx);
+    }
+    if (features & StatementFeatures::kHasQualify) {
+      structural_rewritten |= PushPartitionOnlyQualifyToWhere(select.get());
+    }
+    if (features & StatementFeatures::kHasSubquery) {
+      volatile_rewritten |=
+          RewriteCorrelatedPositiveCountToInSubquery(select.get(), ctx);
+    }
     if (volatile_rewritten) {
       dml_fold_applied_ = true;
     }
@@ -6961,120 +6948,105 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
       clear_plan_cache_candidate();
     }
   }
-  (void)ReduceGroupByFunctionalDependencies(select.get(), ctx);
-  (void)InlineSingleUseGroupedCtes(select.get(), ctx);
-  (void)InlineSingleUseCtes(select.get());
-  if (!force_relational_fallback_) {
-    bool post_inline_rewritten = false;
-    post_inline_rewritten |=
-        PushSharedGroupedCteKeyRestrictions(select.get(), ctx);
-    post_inline_rewritten |=
-        DistributeZeroPaddedUnionGroupBy(select.get(), ctx);
-    post_inline_rewritten |= DistributeDistinctUnionDimJoins(select.get(), ctx);
-    post_inline_rewritten |=
-        EliminateUnreferencedUniquePkInnerJoins(select.get(), ctx);
-    post_inline_rewritten |=
-        EliminateSingletonScalarCrossJoins(select.get(), ctx);
-    post_inline_rewritten |= DeferUniqueDimJoinPastGroupBy(select.get(), ctx);
-    post_inline_rewritten |=
-        CollapseSharedUniqueDimAcrossJoinedSubqueries(select.get(), ctx);
-    post_inline_rewritten |=
-        RewriteDistributeGroupedSumOverUnionAll(select.get(), ctx);
-    if (post_inline_rewritten) {
-      dml_fold_applied_ = true;
-      clear_plan_cache_candidate();
-    }
+  uint32_t features = ComputeStatementFeatures(*select);
+  if (features & StatementFeatures::kHasGroupBy) {
+    (void)ReduceGroupByFunctionalDependencies(select.get(), ctx);
   }
-  // Hoist structurally identical grouped derived-table sources (e.g. TPC-DS
-  // Q65 `sa` and `sc`) into a shared CTE before CTE restriction pushdown and
-  // materialization (Lean:
-  // lean/TinylambOpt/ResearchProofs/QueryRewrites/PivotedAggregatesAndSemijoinFilters.lean
-  // GroupAvgThresholdTwoPassSplit_sound).
-  if (HoistDuplicateDerivedTablesToCte(select.get())) {
-    clear_plan_cache_candidate();
+  if (features & StatementFeatures::kHasWith) {
+    (void)InlineSingleUseGroupedCtes(select.get(), ctx);
+    (void)InlineSingleUseCtes(select.get());
+    features = ComputeStatementFeatures(*select);
   }
-  // Flatten nested `SELECT SUM(col) FROM (... UNION ALL ...)` trees and fold
-  // identical leaf `SELECT SUM(expr)` branches with multiplicity m into
-  // `SUM(expr) * m` (Lean: CloudBI/NestedBI.lean sound_FlattenSum,
-  // sound_BranchHistogram).
-  if (FoldNestedSumUnionAllBranches(select.get()) ||
-      SplitScalarAvgOverUnionAll(select.get())) {
+  // Hoist identical expensive derived subqueries into a shared CTE before
+  // CTE restriction pushdown and materialization.
+  if ((features & StatementFeatures::kHasDerivedSource) &&
+      HoistDuplicateDerivedTablesToCte(select.get())) {
     clear_plan_cache_candidate();
+    features |= StatementFeatures::kHasWith;
   }
   // A CTE that stays shared cannot take one consumer's filter, but it can
   // take the disjunction of every consumer's restriction: that keeps every
   // row any reference can emit and drops the rest before the cell is
-  // built.  The estimate decides whether the narrower cell is worth it.
-  cte_restriction_pushdowns_ += PushSharedCteRestrictions(select.get(), ctx);
+  // built. The estimate decides whether the narrower cell is worth it.
+  if (features & StatementFeatures::kHasWith) {
+    cte_restriction_pushdowns_ += PushSharedCteRestrictions(select.get(), ctx);
+  }
   LiftedCtes lifted;
-  {
+  if (features & StatementFeatures::kHasWith) {
     const size_t cte_attempts_before = cte_materialization_attempts_;
     ScopedEagerExecutionTimer cte_timer(*this, /*auto_commit=*/false);
     MaterializeCtes(select.get(), ctx, &lifted);
     if (cte_materialization_attempts_ > cte_attempts_before) {
       cte_timer.Commit();
     }
+    LiftRecursiveCtes(select.get(), &lifted);
+  } else {
+    lifted.fully_covered = true;
   }
-  LiftRecursiveCtes(select.get(), &lifted);
-  (void)FlattenDerivedSources(select.get(), ctx, &lifted);
-  // M5+: single-table equality LATERALs become decorrelated joins (the
-  // proven flattener above consumes them once uncorrelated).
-  (void)DecorrelateSingleTableLaterals(select.get(), ctx);
-  (void)StripIdempotentDistinctAggregates(select.get());
+  if (features & StatementFeatures::kHasDerivedSource) {
+    (void)FlattenDerivedSources(select.get(), ctx, &lifted);
+    // M5+: single-table equality LATERALs become decorrelated joins (the
+    // proven flattener above consumes them once uncorrelated).
+    (void)DecorrelateSingleTableLaterals(select.get(), ctx);
+  }
+  if (features & StatementFeatures::kHasDistinct) {
+    (void)StripIdempotentDistinctAggregates(select.get());
+  }
   // Sibling derived tables over one base table sharing a GROUP BY key
   // fold into a single aggregation (TPC-H Q21's `multi`/`only_late`).
-  if (const size_t fused = FuseSiblingDerivedAggregates(select.get());
-      fused > 0) {
-    fused_sibling_aggregates_ += fused;
-    plan_cache_fingerprint_.clear();
-    plan_cache_parameters_.clear();
+  if ((features & (StatementFeatures::kHasDerivedSource |
+                   StatementFeatures::kHasMultiSource)) ==
+      (StatementFeatures::kHasDerivedSource |
+       StatementFeatures::kHasMultiSource)) {
+    if (const size_t fused = FuseSiblingDerivedAggregates(select.get());
+        fused > 0) {
+      fused_sibling_aggregates_ += fused;
+      plan_cache_fingerprint_.clear();
+      plan_cache_parameters_.clear();
+    }
   }
   // Push HAVING MAX(col) > c / MIN(col) < c bounds into WHERE before
   // outer-join reduction so newly inferred null-rejecting WHERE bounds can
   // demote outer joins too (Lean Theorems 4-2 & 4-2').
-  (void)PushHavingExtremumBounds(select.get(), ctx);
-  // A WHERE (or HAVING) conjunct that rejects the NULL padding of an outer
-  // join makes the outer join's padded rows unreachable; planning it as an
-  // inner join is exact and unlocks hash-join fast paths (Lean 4-3).
-  ReduceOuterJoins(select.get(), &ctx);
-  // Unused LEFT JOINs under SELECT DISTINCT or multiplicity-insensitive
-  // aggregates drop without requiring UNIQUE/PK (Lean Theorem 3-4).
-  (void)EliminateUnusedOuterJoinsForIdempotentResult(select.get(), ctx);
+  if (features & StatementFeatures::kHasHaving) {
+    (void)PushHavingExtremumBounds(select.get(), ctx);
+  }
+  if (features & StatementFeatures::kHasOuterJoin) {
+    // A WHERE (or HAVING) conjunct that rejects the NULL padding of an outer
+    // join makes the outer join's padded rows unreachable; planning it as an
+    // inner join is exact and unlocks hash-join fast paths (Lean 4-3).
+    ReduceOuterJoins(select.get(), &ctx);
+    // Unused LEFT JOINs under SELECT DISTINCT or multiplicity-insensitive
+    // aggregates drop without requiring UNIQUE/PK (Lean Theorem 3-4).
+    (void)EliminateUnusedOuterJoinsForIdempotentResult(select.get(), ctx);
+  }
   if (!force_relational_fallback_) {
-    if (BypassDisjointUnionGroupBy(select.get())) {
+    features = ComputeStatementFeatures(*select);
+    if ((features & (StatementFeatures::kHasGroupBy |
+                     StatementFeatures::kHasDerivedSource |
+                     StatementFeatures::kHasUnion)) ==
+            (StatementFeatures::kHasGroupBy |
+             StatementFeatures::kHasDerivedSource |
+             StatementFeatures::kHasUnion) &&
+        BypassDisjointUnionGroupBy(select.get())) {
       dml_fold_applied_ = true;
       plan_cache_fingerprint_.clear();
       plan_cache_parameters_.clear();
     }
-    if (PushDistinctSurrogateKeysBeforeDimJoins(select.get(), ctx)) {
-      dml_fold_applied_ = true;
-      plan_cache_fingerprint_.clear();
-      plan_cache_parameters_.clear();
+    bool post_volatile = false;
+    if (features & StatementFeatures::kHasOr) {
+      post_volatile |= FactorAndEnvelopeDisjunctiveWhere(select.get(), ctx);
     }
-    bool tpch_structural = false;
-    bool tpch_volatile = false;
-    tpch_structural |= FoldSingletonPartitionRankToOne(select.get());
-    tpch_volatile |= EliminateUnreferencedUniquePkInnerJoins(select.get(), ctx);
-    tpch_volatile |= DeferUniqueDimJoinPastGroupBy(select.get(), ctx);
-    tpch_volatile |=
-        CollapseSharedUniqueDimAcrossJoinedSubqueries(select.get(), ctx);
-    tpch_volatile |= FactorAndEnvelopeDisjunctiveWhere(select.get(), ctx);
-    tpch_volatile |= PreaggregateLeftJoinRightCounts(select.get(), ctx);
-    tpch_volatile |= AbsorbSelfSemijoinHavingAggregate(select.get(), ctx);
-    tpch_volatile |= DecorrelateCorrelatedSumComparisons(select.get(), ctx);
-    tpch_volatile |=
-        RewriteCorrelatedPositiveCountToInSubquery(select.get(), ctx);
-    tpch_volatile |= RewriteHavingCountDistinctToMinMax(select.get(), ctx);
-    tpch_volatile |= SynthesizeTransitiveEquijoins(select.get(), ctx);
-    tpch_volatile |= DeferUniqueDimensionAttributesAfterTopN(select.get(), ctx);
-    tpch_volatile |= RewriteAffineLinearSums(select.get(), ctx);
-    tpch_volatile |= PreGroupBeforeExpressionGroupBy(select.get(), ctx);
-    tpch_volatile |= CollapseConstantGroupBy(select.get(), ctx);
-    tpch_structural |= FactorDeleteAntiJoinSubquery(select.get());
-    if (tpch_volatile) {
-      dml_fold_applied_ = true;
+    if (features & StatementFeatures::kHasSubquery) {
+      post_volatile |= DecorrelateCorrelatedSumComparisons(select.get(), ctx);
+      post_volatile |=
+          RewriteCorrelatedPositiveCountToInSubquery(select.get(), ctx);
     }
-    if (tpch_volatile || tpch_structural) {
+    if (features & StatementFeatures::kHasMultiSource) {
+      post_volatile |= SynthesizeTransitiveEquijoins(select.get(), ctx);
+    }
+    if (post_volatile) {
+      dml_fold_applied_ = true;
       clear_plan_cache_candidate();
     }
   }
@@ -8099,31 +8071,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
                                   /*include_grouping=*/false))) {
     return emit_relational();
   }
-  const auto& budget = ProcessMemoryBudget::Global();
-  const auto per_split_plan_opt_in = []() -> bool {
-    const char* env =
-        ::tinylamb::platform::GetEnv("TINYLAMB_ENABLE_PER_SPLIT_PLAN");
-    if (env == nullptr || env[0] == '\0' || std::string_view(env) == "0" ||
-        std::string_view(env) == "false") {
-      return false;
-    }
-    return relational_detail::IsPerSplitPlanEnabled();
-  };
-  if (select->Sources().size() >= 3 && !has_table_sample &&
-      budget.OpMemoryOverrideBytes() == 0 && !budget.AlwaysSpillEnabled() &&
-      relational_detail::IsSplitJoinEnabled() &&
-      (relational_detail::HasCyclicTriangleInStatement(*select) ||
-       (per_split_plan_opt_in() &&
-        relational_detail::HasThreeWayChainInStatement(*select) &&
-        // For a tiny dimension a single pipeline hash build can filter
-        // the entire chain without materializing and partitioning it.
-        std::ranges::none_of(select->Sources(), [&](const auto& source) {
-          const auto stats = ctx.GetStats(source.table);
-          return stats.HasValue() && stats.Value()->Rows() > 0 &&
-                 stats.Value()->Rows() < 32;
-        })))) {
-    return emit_relational();
-  }
   // Computed scalar aggregates otherwise decode Rows into one parallel
   // scan pool and hand them to a second pool evaluating the AST. The
   // relational typed scan already compiles these numeric expressions
@@ -8135,6 +8082,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
     return expr && expr->Type() == TypeTag::kColumnValue &&
            expr->AsColumnValue().GetColumnName().name == "*";
   };
+  const auto& budget = ProcessMemoryBudget::Global();
   if (!multi_relation && has_aggregate && !has_table_sample &&
       select->Sources().size() == 1 && !select->Sources()[0].query &&
       !select->Sources()[0].unnest && select->GroupBy().empty() &&
@@ -9572,6 +9520,493 @@ size_t SqlEngine::TemplateCacheCountForTest() {
   LocalTemplateOpGuard guard(state, local);
   const size_t local_count = guard.active ? local.map.Size() : 0;
   return state.CachedCount() + local_count;
+}
+
+uint32_t ComputeStatementFeatures(  // NOLINT(misc-no-recursion)
+    const SelectStatement& select) {
+  uint32_t flags = 0;
+  auto mark_expr = [&](auto& self, const Expression& e) -> void {
+    if (!e) {
+      return;
+    }
+    switch (e->Type()) {
+      case TypeTag::kQueryExp: {
+        flags |= StatementFeatures::kHasSubquery;
+        const auto& q = e->AsQueryExpression();
+        self(self, q.Test());
+        if (q.Query() != nullptr) {
+          flags |= ComputeStatementFeatures(*q.Query());
+        }
+        return;
+      }
+      case TypeTag::kWindowFunctionExp:
+        flags |= StatementFeatures::kHasWindow;
+        break;
+      case TypeTag::kAggregateExp:
+        if (e->AsAggregateExpression().Distinct()) {
+          flags |= StatementFeatures::kHasDistinct;
+        }
+        break;
+      case TypeTag::kUnaryExp:
+        if (e->AsUnaryExpression().Op() == UnaryOperation::kNot) {
+          flags |= StatementFeatures::kHasNot;
+        }
+        break;
+      case TypeTag::kBinaryExp:
+        if (e->AsBinaryExpression().Op() == BinaryOperation::kOr) {
+          flags |= StatementFeatures::kHasOr;
+        }
+        break;
+      default:
+        break;
+    }
+    for (const Expression& ch : ExpressionChildren(e)) {
+      self(self, ch);
+    }
+  };
+  if (!select.WithQueries().empty()) {
+    flags |= StatementFeatures::kHasWith;
+    for (const auto& [name, body] : select.WithQueries()) {
+      (void)name;
+      if (body != nullptr) {
+        flags |= ComputeStatementFeatures(*body);
+      }
+    }
+  }
+  if (!select.UnionAll().empty() || select.GetSetOperationTree() != nullptr) {
+    flags |= StatementFeatures::kHasUnion;
+    for (const auto& br : select.UnionAll()) {
+      if (br != nullptr) {
+        flags |= ComputeStatementFeatures(*br);
+      }
+    }
+    if (const auto& tree = select.GetSetOperationTree(); tree != nullptr) {
+      if (tree->first != nullptr) {
+        flags |= ComputeStatementFeatures(*tree->first);
+      }
+      for (const auto& br : tree->branches) {
+        if (br != nullptr) {
+          flags |= ComputeStatementFeatures(*br);
+        }
+      }
+    }
+  }
+  if (select.Sources().size() > 1) {
+    flags |= StatementFeatures::kHasMultiSource;
+  }
+  for (const SelectSource& src : select.Sources()) {
+    if (src.join_type == JoinType::kLeft || src.join_type == JoinType::kRight ||
+        src.join_type == JoinType::kFull) {
+      flags |= StatementFeatures::kHasOuterJoin;
+    }
+    mark_expr(mark_expr, src.join_condition);
+    mark_expr(mark_expr, src.unnest);
+    if (src.query != nullptr) {
+      flags |= StatementFeatures::kHasDerivedSource;
+      flags |= ComputeStatementFeatures(*src.query);
+    }
+  }
+  if (!select.GroupBy().empty()) {
+    flags |= StatementFeatures::kHasGroupBy;
+  }
+  if (select.Having() != nullptr) {
+    flags |= StatementFeatures::kHasHaving;
+  }
+  if (select.Qualify() != nullptr) {
+    flags |= StatementFeatures::kHasQualify | StatementFeatures::kHasWindow;
+  }
+  if (select.Distinct() || select.HasDistinctOn()) {
+    flags |= StatementFeatures::kHasDistinct;
+  }
+  mark_expr(mark_expr, select.WhereClause());
+  mark_expr(mark_expr, select.Having());
+  mark_expr(mark_expr, select.Qualify());
+  for (const NamedExpression& item : select.SelectList()) {
+    mark_expr(mark_expr, item.expression);
+  }
+  for (const Expression& expr : select.DistinctOn()) {
+    mark_expr(mark_expr, expr);
+  }
+  for (const Expression& expr : select.GroupBy()) {
+    mark_expr(mark_expr, expr);
+  }
+  for (const auto& term : select.OrderBy()) {
+    mark_expr(mark_expr, term.expression);
+  }
+  return flags;
+}
+
+void SqlEngine::MaterializeCtes(SelectStatement* outer, TransactionContext& ctx,
+                                LiftedCtes* lifted) {
+  constexpr size_t kMaxMaterializedCteRows = 1024;
+  if (outer == nullptr || lifted == nullptr || outer->WithQueries().empty() ||
+      force_relational_fallback_) {
+    return;
+  }
+  if (!outer->GroupBy().empty() || outer->Having()) {
+    return;
+  }
+  bool outer_has_aggregate = false;
+  for (const NamedExpression& item : outer->SelectList()) {
+    if (relational_detail::ContainsAggregate(item.expression)) {
+      outer_has_aggregate = true;
+      break;
+    }
+  }
+  if (outer_has_aggregate) {
+    return;
+  }
+  for (const SelectSource& source : outer->Sources()) {
+    if (source.unnest || source.is_lateral || !source.using_columns.empty() ||
+        source.from_nested_join || source.join_type == JoinType::kRight ||
+        source.join_type == JoinType::kFull ||
+        NeedsRelationalEvaluation(source.join_condition)) {
+      return;
+    }
+  }
+  for (const NamedExpression& item : outer->SelectList()) {
+    if (NeedsRelationalEvaluation(item.expression)) {
+      return;
+    }
+    if (item.expression &&
+        item.expression->Type() == TypeTag::kFunctionCallExp &&
+        (item.expression->AsFunctionCallExpression().FuncName() ==
+             "__value_table_value" ||
+         item.expression->AsFunctionCallExpression().FuncName() ==
+             "__proto_new")) {
+      return;
+    }
+  }
+  if (NeedsRelationalEvaluation(outer->WhereClause()) ||
+      relational_detail::HasWindowFunctions(*outer) || outer->Qualify() ||
+      !outer->UnionAll().empty() || outer->GetSetOperationTree() != nullptr ||
+      outer->HasDistinctOn() || outer->WithTies()) {
+    return;
+  }
+  for (const auto& term : outer->OrderBy()) {
+    if (NeedsRelationalEvaluation(term.expression)) {
+      return;
+    }
+  }
+  std::vector<std::string> names;
+  names.reserve(outer->WithQueries().size());
+  for (const std::string& name : outer->WithQueryOrder()) {
+    if (outer->WithQueries().contains(name)) {
+      names.push_back(name);
+    }
+  }
+  for (const auto& [name, body] : outer->WithQueries()) {
+    (void)body;
+    if (!outer->IsRecursiveWith(name) &&
+        std::ranges::find(names, name) == names.end()) {
+      names.push_back(name);
+    }
+  }
+  std::vector<std::string> plain_names;
+  for (const std::string& name : names) {
+    if (!outer->IsRecursiveWith(name)) {
+      plain_names.push_back(name);
+    }
+  }
+  if (plain_names.empty()) {
+    return;
+  }
+  std::unordered_set<std::string> name_set(names.begin(), names.end());
+  std::unordered_map<std::string, size_t> total_refs;
+  select_rewrite_detail::CountCteReferencesInStatement(*outer, name_set,
+                                                       &total_refs);
+  std::unordered_map<std::string, std::vector<size_t>> top_sites;
+  for (size_t i = 0; i < outer->Sources().size(); ++i) {
+    const std::string& table = outer->Sources()[i].table;
+    if (name_set.contains(table)) {
+      top_sites[table].push_back(i);
+    }
+  }
+  size_t top_total = 0;
+  for (const auto& [name, sites] : top_sites) {
+    (void)name;
+    top_total += sites.size();
+  }
+  size_t grand_total = 0;
+  for (const auto& [name, count] : total_refs) {
+    (void)name;
+    grand_total += count;
+  }
+  if (top_total != grand_total) {
+    return;
+  }
+  std::unordered_set<std::string> all_site_aliases;
+  for (const std::string& name : plain_names) {
+    const auto sites_it = top_sites.find(name);
+    if (sites_it == top_sites.end() || sites_it->second.empty()) {
+      return;
+    }
+    for (size_t index : sites_it->second) {
+      const std::string& alias = outer->Sources()[index].alias;
+      std::string lowered = alias.empty() ? name : alias;
+      for (char& c : lowered) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      }
+      if (!all_site_aliases.insert(std::move(lowered)).second) {
+        return;
+      }
+    }
+    const auto body_it = outer->WithQueries().find(name);
+    if (body_it == outer->WithQueries().end() || body_it->second == nullptr) {
+      return;
+    }
+    {
+      const SelectStatement& body = *body_it->second;
+      if (!body.UnionAll().empty() || body.GetSetOperationTree() != nullptr) {
+        return;
+      }
+    }
+    std::unordered_map<std::string, size_t> body_refs;
+    select_rewrite_detail::CountCteReferencesInStatement(*body_it->second,
+                                                         name_set, &body_refs);
+    for (const auto& [ref, count] : body_refs) {
+      (void)ref;
+      if (count > 0) {
+        return;
+      }
+    }
+    std::unordered_set<std::string> output_names;
+    for (const NamedExpression& item : body_it->second->SelectList()) {
+      if (item.name.empty()) {
+        return;
+      }
+      std::string lowered = item.name;
+      for (char& c : lowered) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      }
+      if (!output_names.insert(std::move(lowered)).second) {
+        return;
+      }
+    }
+    if (output_names.empty()) {
+      return;
+    }
+  }
+  static const bool cost_guard_disabled =
+      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_EAGER_CTE_COST_GUARD") !=
+      nullptr;
+  if (!cost_guard_disabled) {
+    for (const auto& name : plain_names) {
+      const auto& body = *outer->WithQueries().at(name);
+      const bool bounded_limit = body.HasLimit() && !body.WithTies() &&
+                                 body.Limit() <= kMaxMaterializedCteRows;
+      const bool scalar =
+          body.GroupBy().empty() &&
+          std::ranges::any_of(
+              body.SelectList(), [](const NamedExpression& item) {
+                return relational_detail::ContainsAggregate(item.expression);
+              });
+      if (bounded_limit || scalar) {
+        continue;
+      }
+      std::unordered_map<std::string, size_t> tables;
+      relational_detail::CountStatementTables(body, &tables);
+      size_t estimated_rows = 0;
+      for (const auto& [table, references] : tables) {
+        const auto stats = ctx.GetStats(table);
+        if (!stats.HasValue()) {
+          continue;
+        }
+        const size_t rows = stats.Value()->Rows();
+        if (references != 0 &&
+            rows > (kMaxMaterializedCteRows - estimated_rows) / references) {
+          return;
+        }
+        estimated_rows += rows * references;
+      }
+    }
+  }
+  SqlEngine body_engine(*database_);
+  struct LiftedRows {
+    std::string name;
+    std::vector<std::string> labels;
+    std::vector<Row> rows;
+  };
+  std::vector<LiftedRows> lifted_rows;
+  lifted_rows.reserve(plain_names.size());
+  for (const std::string& name : plain_names) {
+    const auto body_it = outer->WithQueries().find(name);
+    if (body_it == outer->WithQueries().end() || body_it->second == nullptr) {
+      return;
+    }
+    auto restricted =
+        relational_detail::PushSingleUseCtePredicates(ctx, *outer, name);
+    if (!restricted) {
+      restricted =
+          relational_detail::PushSharedGroupedCtePredicates(ctx, *outer, name);
+    }
+    if (!restricted) {
+      restricted =
+          relational_detail::PushGroupedCteJoinDomains(ctx, *outer, name, {});
+    }
+    if (!restricted) {
+      restricted = relational_detail::GroupPresenceOnlyCte(*outer, name, &ctx);
+    }
+    auto body_copy = std::make_unique<SelectStatement>(
+        restricted ? *restricted : *body_it->second);
+    {
+      std::vector<std::string> site_aliases;
+      for (const SelectSource& source : outer->Sources()) {
+        if (source.table == name) {
+          site_aliases.push_back(source.alias.empty() ? name : source.alias);
+        }
+      }
+      TryNarrowCteBody(body_copy.get(), *outer, site_aliases);
+    }
+    ++cte_materialization_attempts_;
+    StatusOr<Executor> planned =
+        body_engine.PrepareStatement(ctx, std::move(body_copy));
+    if (!planned.HasValue()) {
+      return;
+    }
+    const std::vector<std::string>& labels = body_engine.ResultColumnNames();
+    if (labels.empty()) {
+      return;
+    }
+    LiftedRows lifted_body;
+    lifted_body.name = name;
+    lifted_body.labels = labels;
+    DataChunk batch;
+    size_t drained = 0;
+    while (planned.Value()->NextBatch(&batch) != 0) {
+      if (ctx.txn_.HasStatementTimeout() &&
+          !ctx.txn_.CheckStatementTimeout().ok()) {
+        return;
+      }
+      for (size_t i = 0; i < batch.Size(); ++i) {
+        Row row = batch.RowAt(i);
+        if (row.values_.size() != labels.size()) {
+          return;
+        }
+        if (++drained > kMaxMaterializedCteRows) {
+          return;
+        }
+        lifted_body.rows.push_back(std::move(row));
+      }
+    }
+    if (planned.Value()->GetStatus() != Status::kSuccess) {
+      return;
+    }
+    lifted_rows.push_back(std::move(lifted_body));
+  }
+  std::unordered_map<std::string, std::shared_ptr<MaterializedCte>> cells;
+  std::vector<SelectSource> sources = outer->Sources();
+  for (LiftedRows& lifted_body : lifted_rows) {
+    std::vector<ValueType> column_types(lifted_body.labels.size(),
+                                        ValueType::kNull);
+    for (const Row& row : lifted_body.rows) {
+      for (size_t i = 0; i < row.values_.size() && i < column_types.size();
+           ++i) {
+        if (!row.values_[i].IsNull() && column_types[i] == ValueType::kNull) {
+          column_types[i] = row.values_[i].type;
+        }
+      }
+    }
+    auto shared_rows =
+        std::make_shared<const std::vector<Row>>(std::move(lifted_body.rows));
+    for (SelectSource& source : sources) {
+      if (source.table != lifted_body.name) {
+        continue;
+      }
+      const std::string alias =
+          source.alias.empty() ? lifted_body.name : source.alias;
+      source.alias = alias;
+      std::vector<Column> columns;
+      columns.reserve(lifted_body.labels.size());
+      for (size_t c = 0; c < lifted_body.labels.size(); ++c) {
+        columns.emplace_back(ColumnName(alias, lifted_body.labels[c]),
+                             column_types[c]);
+      }
+      auto cell = std::make_shared<MaterializedCte>();
+      cell->schema = Schema(alias, std::move(columns));
+      cell->rows = shared_rows;
+      if (!cells.emplace(alias, std::move(cell)).second) {
+        return;
+      }
+    }
+  }
+  outer->SetSources(std::move(sources));
+  lifted->cells = std::move(cells);
+  for (const auto& [name, body] : outer->WithQueries()) {
+    (void)body;
+    if (!outer->IsRecursiveWith(name)) {
+      lifted->covered.insert(name);
+    }
+  }
+  if (!lifted->cells.empty()) {
+    plan_cache_fingerprint_.clear();
+    plan_cache_parameters_.clear();
+  }
+}
+
+void SqlEngine::LiftRecursiveCtes(SelectStatement* outer, LiftedCtes* lifted) {
+  auto seal_coverage = [&] {
+    if (lifted == nullptr) {
+      return;
+    }
+    lifted->fully_covered = true;
+    if (outer != nullptr) {
+      for (const auto& [name, body] : outer->WithQueries()) {
+        (void)body;
+        if (!lifted->covered.contains(name)) {
+          lifted->fully_covered = false;
+          break;
+        }
+      }
+    }
+  };
+  if (outer == nullptr || lifted == nullptr || outer->WithQueries().empty() ||
+      force_relational_fallback_) {
+    seal_coverage();
+    return;
+  }
+  for (const auto& [name, body] : outer->WithQueries()) {
+    if (!outer->IsRecursiveWith(name) || body == nullptr) {
+      continue;
+    }
+    if (!RecursiveCteLiftable(*outer, name)) {
+      continue;
+    }
+    for (SelectSource& source :
+         const_cast<std::vector<SelectSource>&>(outer->Sources())) {
+      if (source.table == name && source.alias.empty()) {
+        source.alias = name;
+      }
+    }
+    std::string alias;
+    for (const SelectSource& source : outer->Sources()) {
+      if (source.table == name) {
+        alias = source.alias.empty() ? name : source.alias;
+        break;
+      }
+    }
+    if (alias.empty()) {
+      continue;
+    }
+    if (alias != name &&
+        select_rewrite_detail::StatementQualifiesName(*outer, name)) {
+      continue;
+    }
+    std::vector<Column> columns;
+    columns.reserve(body->SelectList().size());
+    for (const NamedExpression& item : body->SelectList()) {
+      columns.emplace_back(ColumnName(alias, item.name), ValueType::kNull);
+    }
+    RecursiveCteRef ref;
+    ref.body = body;
+    ref.output_schema = Schema(alias, std::move(columns));
+    if (const RecursiveDepthSpec* depth = outer->RecursiveDepthOf(name)) {
+      ref.depth_spec = *depth;
+    }
+    lifted->recursive.emplace(alias, std::move(ref));
+    lifted->covered.insert(name);
+  }
+  seal_coverage();
 }
 
 }  // namespace tinylamb

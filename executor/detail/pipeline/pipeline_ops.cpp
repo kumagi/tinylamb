@@ -182,7 +182,12 @@ StatusOr<bool> ChunkVectorSource::NextBatch(PipelineContext* /*ctx*/,
     row_in_chunk_ = 0;
   }
   if (idx_ >= chunks_.size()) {
-    chunks_.clear();
+    std::vector<DataChunk>().swap(chunks_);
+    if (grant_cache_.has_value()) {
+      grant_cache_->ReleaseAll();
+      grant_cache_.reset();
+    }
+    guard_.reset();
     return false;
   }
   DataChunk& cur = chunks_[idx_];
@@ -190,7 +195,12 @@ StatusOr<bool> ChunkVectorSource::NextBatch(PipelineContext* /*ctx*/,
     *out = std::move(cur);
     ++idx_;
     if (idx_ >= chunks_.size()) {
-      chunks_.clear();
+      std::vector<DataChunk>().swap(chunks_);
+      if (grant_cache_.has_value()) {
+        grant_cache_->ReleaseAll();
+        grant_cache_.reset();
+      }
+      guard_.reset();
     }
     return true;
   }
@@ -209,7 +219,12 @@ StatusOr<bool> ChunkVectorSource::NextBatch(PipelineContext* /*ctx*/,
     ++idx_;
     row_in_chunk_ = 0;
     if (idx_ >= chunks_.size()) {
-      chunks_.clear();
+      std::vector<DataChunk>().swap(chunks_);
+      if (grant_cache_.has_value()) {
+        grant_cache_->ReleaseAll();
+        grant_cache_.reset();
+      }
+      guard_.reset();
     }
   }
   return true;

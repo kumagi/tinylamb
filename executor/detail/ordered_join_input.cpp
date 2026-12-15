@@ -35,9 +35,9 @@
 #include "executor/detail/columnar_tlcs_fast_path.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/flat_int_key_map.hpp"
-#include "executor/detail/fused_grouped_join.hpp"
 #include "executor/detail/planning_heuristics.hpp"
 #include "executor/detail/relation.hpp"
+#include "executor/detail/row_join_internal.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/scan_tuple_filter.hpp"
 #include "executor/detail/subquery_runtime.hpp"
@@ -1022,12 +1022,6 @@ StatusOr<Relation> BuildOrderedJoinInput(
   const auto prune_consumed_columns = [&]() -> Status {
     if (!can_prune_columns || available.size() == relations.size() ||
         result.HasSpill() || result.using_columns) {
-      return Status::kSuccess;
-    }
-    // A final fused join/aggregate reads cells in place and emits groups;
-    // it does not construct the wide joined rows this pass would avoid.
-    if (fusion != nullptr && fusion->eligible &&
-        available.size() + 1 == relations.size()) {
       return Status::kSuccess;
     }
     SelectStatement future(statement);
@@ -3792,66 +3786,6 @@ StatusOr<Relation> BuildOrderedJoinInput(
         source.join_condition = CombineConjuncts(applicable);
       }
     }
-    // Final ordered-join step of a fusable grouped statement with an empty
-    // WHERE (or, for a trailing LEFT JOIN, where every remaining unplaced
-    // WHERE conjunct is a null-rejecting `right.col IS NULL` anti-join test —
-    // Lean proof: lean/TinylambOpt/PredicateAndRelationalLowering.lean
-    //   (fused_antijoin_groupby_sound))
-    // Lean proof: lean/TinylambOpt/RollupAndJoinFilterRewrites.lean
-    //   (eager_channel_preagg_before_left_join_sound,
-    //    eager_channel_preagg_requires_unique_dimension):
-    // the join feeds the aggregation directly and never materializes.
-    bool can_fuse_anti_left = false;
-    std::vector<size_t> anti_where_indices;
-    anti_where_indices.reserve(ordered_predicates.size());
-    if (fusion != nullptr && fusion->eligible &&
-        available.size() == relations.size() && !all_where_placed() &&
-        source.join_type == JoinType::kLeft && last_null_extension[i] == i &&
-        source.using_columns.empty() && source.join_condition) {
-      std::vector<slot_t> is_null_cols;
-      is_null_cols.reserve(ordered_predicates.size());
-      bool all_unplaced_are_right_is_null = true;
-      for (size_t p = 0; p < ordered_predicates.size(); ++p) {
-        if (predicate_placed[p]) {
-          continue;
-        }
-        const PredicateInfo& predicate = ordered_predicates[p];
-        if (p >= where_predicate_count || !placeable(predicate) ||
-            predicate.sources.size() != 1 || !predicate.sources.contains(i) ||
-            !predicate.expression ||
-            predicate.expression->Type() != TypeTag::kUnaryExp) {
-          all_unplaced_are_right_is_null = false;
-          break;
-        }
-        const auto& unary = predicate.expression->AsUnaryExpression();
-        if (unary.Op() != UnaryOperation::kIsNull || !unary.Child() ||
-            unary.Child()->Type() != TypeTag::kColumnValue) {
-          all_unplaced_are_right_is_null = false;
-          break;
-        }
-        const auto col =
-            LocalColumnOffset(relations[i].schema,
-                              unary.Child()->AsColumnValue().GetColumnName());
-        if (!col.has_value()) {
-          all_unplaced_are_right_is_null = false;
-          break;
-        }
-        is_null_cols.push_back(static_cast<slot_t>(*col));
-        anti_where_indices.push_back(p);
-      }
-      if (all_unplaced_are_right_is_null && !is_null_cols.empty()) {
-        const auto eq_keys =
-            EqualityKeys(result.schema, relations[i].schema,
-                         SplitConjuncts(source.join_condition));
-        can_fuse_anti_left =
-            std::ranges::any_of(eq_keys, [&](const EqualityKey& eq) {
-              return !eq.null_safe &&
-                     std::ranges::find(is_null_cols,
-                                       static_cast<slot_t>(eq.right)) !=
-                         is_null_cols.end();
-            });
-      }
-    }
     // Lean proof: lean/TinylambOpt/PredicateAndRelationalLowering.lean
     // (unused_unique_left_join_elim_sound)
     if (can_prune_columns && !result.HasSpill() && !result.using_columns &&
@@ -3979,21 +3913,6 @@ StatusOr<Relation> BuildOrderedJoinInput(
           }
           if (unique_right) {
             relations[i] = Relation(context.execution_runtime());
-            if (fusion != nullptr && fusion->eligible &&
-                available.size() == relations.size() && all_where_placed()) {
-              Relation absorbed_dummy(context.execution_runtime());
-              absorbed_dummy.rows.emplace_back();
-              ASSIGN_OR_RETURN(
-                  std::optional<Relation>, fused,
-                  (TryFusedGroupedJoin(context, result, absorbed_dummy, {},
-                                       JoinType::kInner, outer, ctes, fusion)));
-              if (fused.has_value()) {
-                result = std::move(*fused);
-                fusion->fired = true;
-                *where_fully_applied = true;
-                return result;
-              }
-            }
             RETURN_IF_FAIL(prune_consumed_columns());
             continue;
           }
@@ -4105,54 +4024,6 @@ StatusOr<Relation> BuildOrderedJoinInput(
       loaded[src_idx] = true;
       return Status::kSuccess;
     };
-    if (fusion != nullptr && fusion->eligible &&
-        available.size() == relations.size() &&
-        (all_where_placed() || can_fuse_anti_left) &&
-        (source.join_type == JoinType::kLeft ||
-         (source.join_type == JoinType::kFull &&
-          source.using_columns.empty()) ||
-         source.join_type == JoinType::kCross ||
-         source.join_type == JoinType::kInner)) {
-      if (!loaded[i] && deferred_order_rows[i] != 0) {
-        RETURN_IF_FAIL(load_deferred_source(i));
-      }
-      std::vector<Expression> fusion_predicates;
-      if (source.join_condition) {
-        for (const Expression& conjunct :
-             SplitConjuncts(source.join_condition)) {
-          if (source.join_type == JoinType::kLeft &&
-              IsNonThrowingScanFilter(conjunct, relations[i].schema)) {
-            const std::vector<PredicateInfo> analyzed =
-                AnalyzePredicates(conjunct, relations);
-            if (analyzed.size() == 1 && analyzed[0].resolved &&
-                !analyzed[0].contains_query &&
-                analyzed[0].sources.size() == 1 &&
-                analyzed[0].sources.contains(i)) {
-              continue;
-            }
-          }
-          fusion_predicates.push_back(conjunct);
-        }
-      }
-      const JoinType fused_type = source.join_type == JoinType::kCross
-                                      ? JoinType::kInner
-                                      : source.join_type;
-      fusion->anti_unmatched_only = can_fuse_anti_left;
-      ASSIGN_OR_RETURN(
-          std::optional<Relation>, fused,
-          (TryFusedGroupedJoin(context, result, relations[i], fusion_predicates,
-                               fused_type, outer, ctes, fusion)));
-      if (fused.has_value()) {
-        for (const size_t idx : anti_where_indices) {
-          predicate_placed[idx] = true;
-        }
-        result = std::move(*fused);
-        fusion->fired = true;
-        *where_fully_applied = true;
-        return result;
-      }
-      fusion->anti_unmatched_only = false;
-    }
     std::optional<Relation> unmatched;
     if (source.join_type == JoinType::kLeft && last_null_extension[i] == i) {
       for (size_t p = 0; p < where_predicate_count; ++p) {

@@ -37,12 +37,12 @@
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/detail/analytics_factorized_join.hpp"
 #include "executor/detail/columnar_table.hpp"
 #include "executor/detail/columnar_tlcs_internal.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/flat_int_key_map.hpp"
 #include "executor/detail/planning_heuristics.hpp"
+#include "executor/detail/radix_pack_helpers.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/timestamp_trunc_kernel.hpp"
 #include "executor/detail/typed_stream_aggregate_internal.hpp"
@@ -4252,50 +4252,10 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
         ProcessMemoryBudget::Global().AlwaysSpillEnabled()) {
       return TryRunPartitionedColumnarTlcsAggregate(part_req);
     }
-    if (!is_group_all && !plan_any_distinct && key_specs.size() == 2 &&
-        key_specs[0].kind == ColKeyKind::kColVarChar &&
-        key_specs[1].kind == ColKeyKind::kColVarChar) {
-      ASSIGN_OR_RETURN(std::optional<Relation>, tpl_res,
-                       TryRunTwoKeyTemplateDoubleAggregate(part_req));
-      if (tpl_res) {
-        return tpl_res;
-      }
-    }
-    if (!is_group_all && !plan_any_distinct && key_specs.size() == 1 &&
-        key_specs[0].kind == ColKeyKind::kColVarChar) {
-      ASSIGN_OR_RETURN(std::optional<Relation>, tpl1_res,
-                       TryRunSingleKeyTemplateAggregate(part_req));
-      if (tpl1_res) {
-        return tpl1_res;
-      }
-    }
     if (force_partitioned) {
       return TryRunPartitionedColumnarTlcsAggregate(part_req);
     }
     if (!is_group_all && !plan_any_distinct) {
-      if (!plan_order.empty() && stmt.HasLimit() && plan_having.empty() &&
-          preds.contains_prechecks.empty() && plan_agg_specs.size() == 1 &&
-          (plan_agg_specs[0].kind == ColAggKind::kCountStar ||
-           plan_agg_specs[0].kind == ColAggKind::kSumInt64) &&
-          key_specs.size() == 1 &&
-          (key_specs[0].kind == ColKeyKind::kColInt64 ||
-           key_specs[0].kind == ColKeyKind::kColDate)) {
-        ASSIGN_OR_RETURN(std::optional<Relation>, zippy_res,
-                         TryRunZippyTopKAggregateRequest(part_req));
-        if (zippy_res) {
-          return zippy_res;
-        }
-      }
-      if (!plan_order.empty() && stmt.HasLimit() && plan_having.empty() &&
-          preds.contains_prechecks.empty() && plan_agg_specs.size() == 1 &&
-          plan_agg_specs[0].kind == ColAggKind::kCountStar &&
-          candidate_blocks.size() >= 8) {
-        ASSIGN_OR_RETURN(std::optional<Relation>, hh_res,
-                         TryRunQuotientBucketHeavyHittersTopKRequest(part_req));
-        if (hh_res) {
-          return hh_res;
-        }
-      }
       if (key_specs.size() == 2) {
         ASSIGN_OR_RETURN(std::optional<Relation>, two_key_res,
                          TryRunDirectTwoKeyBoundedIntAggregate(part_req));

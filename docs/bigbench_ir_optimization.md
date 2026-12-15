@@ -7,6 +7,8 @@
   - `expression/jit.cpp` の `OptimizeAndCompileModule` は `TINYLAMB_JIT_DUMP_DIR` 指定時に `<dump_tag>-<seq>.ll` と `.o` をダンプする。
   - 調査時点（`74ce9a35`）の `expression/pax_jit.cpp` の `CompileModuleO3` は IR ダンプに未対応だったため、当時の実行経路はソースコードでも確認した。後述の P0 で `TINYLAMB_JIT_DUMP_DIR` による `.ll` と `.o` の出力に対応した。
 
+> **注記（Wave 7 以降のアーカイブ扱い）**: 本ドキュメントは `74ce9a35` 時点の調査・実装記録である。記載の `executor/detail/typed_stream_aggregate_dict.cpp`・`executor/detail/typed_stream_aggregate_direct.cpp`・`executor/detail/analytics_factorized_join.{hpp,cpp}` および対応 JIT カーネルは Wave 7 で廃止・削除された。
+
 ## SF=100 ベースライン比較（参考）
 
 | Query | TL Compact (ms) | DuckDB Compact (ms) | 比率 (TL/DuckDB) | TL Insert (ms) | DuckDB Insert (ms) |
@@ -34,7 +36,7 @@ ORDER BY total DESC
 - **SF=1 `EXPLAIN ANALYZE` 要約**:
   - `dictionary_aggregations=1`, `dictionary_aggregate_rows=150000`, `aggregate_groups=19646`
   - `aggregate_ms=1.149 ms`, `execute_ms=2.773 ms`, `scan_values_decoded=0`
-- **実行パス**: `executor/detail/typed_stream_aggregate_dict.cpp` の `TryDictionaryAggregate`（C++ 静的コード）で完結している。
+- **実行パス**: `executor/detail/typed_stream_aggregate_dict.cpp` の `TryDictionaryAggregate`（C++ 静的コード、Wave 7 で廃止済み）で完結している。
   - SF=1（`domain = 19,647 < 65,536`）では `!use_shared_atomic` 経路：ワーカー毎の `PagedDomainAccumulator<GroupSlot>`（256 エントリ/ページ、16B `GroupSlot{count, first}`）と別配列 `PagedDomainAccumulator<int64_t>` (`sums`) に加算し、並列マージ → `RadixSortIndicesByUint64Key` → シリアルに `Row(std::vector<Value>)` を構築。
   - SF=100（`domain ≈ 1,964,521 >= 65,536` かつ `workers > 1`）では `use_shared_atomic` 経路に入り、各行で以下を実行している：
     1. `has_enc_filters` の実行時分岐（フィルタなしでもループ内で判定）
@@ -95,7 +97,7 @@ ORDER BY r DESC
   - `[fusion] try: eligible=1 join_type=1 left_rows=150000`（直後の `[fusion] join_keys=` が出ない＝`TryCollapsedRightGroupedJoin` で即リターン）
   - `grouped_join_fusions=1`, `hash_joins=1`, `join_comparisons=1,476,707`（SF=100 では `409,921,364`）, `peak_intermediate_rows=5`
   - `scan_rows=161,826`, `scan_values_decoded=473,652`
-- **実行パス**: `executor/detail/analytics_factorized_join.cpp` の `TryCollapsedRightGroupedJoin`（C++ 静的コード）。
+- **実行パス**: `executor/detail/analytics_factorized_join.cpp` の `TryCollapsedRightGroupedJoin`（C++ 静的コード、Wave 7 で廃止済み）。
   - **Phase A（build 側 `rankings` の縮約）**: `k.page_url` で重複を集約し `collapsed_cnt[sid]`（多重度 `weight`）を構築。`n_build_aggs == 0`。`TryParseCanonicalPageUrl` により `page-<N>` 形式なら `page_url_slots[page_id]` 配列に格納。
   - **辞書事前解決**: probe 側（`uservisits.dest_url`）が全チャンク同一の `LSTableColumnDictionary` を共有していれば `probe_dict_to_sid[code]` を並列構築する（Compact/TLCS はヒットするが、Insert ロード時はチャンク毎に辞書が分かれると未ヒットとなり全 1,500 万行で文字列パース/ハッシュが走り、SF=100 で Compact 332 ms vs Insert 1,168 ms と 3.5 倍差がつく要因になる）。
   - **Phase B（probe 側 `uservisits` の走査と集約）**:
@@ -455,20 +457,20 @@ B3 で拡張する `TrySmallDimStarDirectTlcsAggregate` / `PaxCompressedJit` の
 - **内容**: `TINYLAMB_JIT_DUMP_DIR` 指定時に、O3 最適化後の LLVM-IR (`.ll`) および ARM64 オブジェクトファイル (`.o`) を `<tag>-<seq>.ll` / `.o` としてダンプする機能を追加。これにより `pax_dict_disj_scalar_agg`・`pax_star_join_agg` の生成 IR を直接検証可能になった。
 
 ### P1: B4 向け OR 辞書フィルタ融合スカラ集約 JIT（Insert / Compact 両対応）
-- **変更箇所**: `expression/pax_jit.hpp`, `expression/pax_jit.cpp`, `expression/pax_jit_test.cpp`, `executor/detail/typed_stream_aggregate_dict.cpp`, `executor/detail/typed_stream_aggregate.cpp`
+- **変更箇所**: `expression/pax_jit.hpp`, `expression/pax_jit.cpp`, `expression/pax_jit_test.cpp`, `executor/detail/typed_stream_aggregate_dict.cpp`, `executor/detail/typed_stream_aggregate.cpp`（注: `typed_stream_aggregate_dict.cpp` は Wave 7 で削除済み）
 - **内容**:
   - `PaxCompressedJit::FusedDictDisjScalarAggChunk` を新設し、複数述語の `OR`（`LIKE`・等値等）を辞書事前評価ビットセットへ変換して 1 パスで `COUNT(*)` / `SUM(ad_revenue)` を集計する O3 LLVM-JIT カーネルを実装（`kNarrowDictI64`・`MatchPaxNativeVarCharBlock` を含む）。
   - `COALESCE(SUM(...), 0)` などの post-agg 式をスキャン集約から分離評価できるようにし、`TryDirectDictDisjScalarAggregate` を Insert (`LSTableStore`) および Compact (TLCS default / paged) の両経路へ接続。
 
 ### P2: B3・B5 向け Star Join + GROUP BY 融合 JIT（Compact / Insert 両対応）
-- **変更箇所**: `expression/pax_jit.hpp`, `expression/pax_jit.cpp`, `expression/pax_jit_test.cpp`, `executor/detail/analytics_factorized_join.hpp`, `executor/detail/analytics_factorized_join.cpp`, `executor/detail/build_input.cpp`
+- **変更箇所**: `expression/pax_jit.hpp`, `expression/pax_jit.cpp`, `expression/pax_jit_test.cpp`, `executor/detail/analytics_factorized_join.hpp`, `executor/detail/analytics_factorized_join.cpp`, `executor/detail/build_input.cpp`（注: `analytics_factorized_join.*` は Wave 7 で削除済み）
 - **内容**:
   - `CompressedColRef::Kind::kFlatI64` および `Star2DimAggSpec` の 1 次元対応（`has_dim1`）・ファクト列 GROUP BY キー対応（`has_fact_gkey`, `fact_gkey_same_as_local_range`, `fact_gkey_col/min/span/stride`）・`sum_needs_i128` を追加し、融合カーネル `GetStarJoinAggKernel` (`pax_star_join_agg`) を実装。
   - `TrySmallDimStarDirectTlcsAggregate` と `TrySmallDimStarDirectLsStoreAggregate` を共通実装 `TrySmallDimStarDirectAggregateImpl` へ統合し、`active_cnt >= 2`（1〜5 次元）・INT64/DATE ファクト列 GROUP BY キー・ブロック単位 ZoneMap プルーニングに対応。
   - `build_input.cpp` で統計未生成（`stats->Rows() == 0`）時の `LSTableStore` / `BackingColumnarRowCount` フォールバックとスター中心ファクトの後回しロード順を整備し、Compact (TLCS default / paged) と Insert (`LSTableStore`) の両方で B3・B5 が直接 `pax_star_join_agg` を発火することを確認。
 
 ### P3: B1 向け Radix Partitioning + 非アトミック AoS 辞書集約 JIT（Insert 経路）
-- **変更箇所**: `expression/pax_jit.hpp`, `expression/pax_jit.cpp`, `expression/pax_jit_test.cpp`, `executor/detail/typed_stream_aggregate_dict.cpp`
+- **変更箇所**: `expression/pax_jit.hpp`, `expression/pax_jit.cpp`, `expression/pax_jit_test.cpp`, `executor/detail/typed_stream_aggregate_dict.cpp`（注: `typed_stream_aggregate_dict.cpp` は Wave 7 で削除済み）
 - **内容**:
   - 16B AoS スロット `DictGroupAggSlot{sum, count}` と 4 つの O3 LLVM-JIT カーネル（`DictGroupAggDirectChunk`, `DictRadixCountChunk`, `DictRadixScatterChunk`, `DictGroupAggPartitionChunk`）を追加。`code_bytes ∈ {1, 2, 4}`・`has_val`・`has_allowed` を定数展開し、`noalias readonly` / `noalias` 属性と 16 行先読み `@llvm.prefetch.p0` を発行（`atomicrmw` 0 件）。
   - `TryDictionaryAggregate` に 2 段階の JIT 経路を接続：
@@ -476,7 +478,7 @@ B3 で拡張する `TrySmallDimStarDirectTlcsAggregate` / `PaxCompressedJit` の
     - **小〜中ドメイン（`domain < 65536`）**: 2 本の `PagedDomainAccumulator` の代わりにフラット AoS 配列＋`DictGroupAggDirectChunk` で 1 パス集約。
 
 ### P4: B2 向け `CollapsedProbeAgg` 事前融合＋低基数 GROUP BY 直接配列化＋プリフェッチ JIT（Insert / Compact 両対応）
-- **変更箇所**: `expression/pax_jit.hpp`, `expression/pax_jit.cpp`, `expression/pax_jit_test.cpp`, `executor/detail/analytics_factorized_join.cpp`
+- **変更箇所**: `expression/pax_jit.hpp`, `expression/pax_jit.cpp`, `expression/pax_jit_test.cpp`, `executor/detail/analytics_factorized_join.cpp`（注: `analytics_factorized_join.cpp` は Wave 7 で削除済み）
 - **内容**:
   - 64B キャッシュライン境界の `CollapsedProbeAggSlot`（`count_star`, `agg_count`, `sum_i128`, `pos_i128`, `neg_i128`）と、O3 LLVM-JIT カーネル `GetCollapsedProbeAggKernel` / `CollapsedProbeAggChunk`（`pax_collapsed_probe_agg`）を新設。全入力ポインタに `noalias readonly`・出力 `slots` に `noalias` を付与し、`dict_weights[join_codes[i + prefetch_dist]]` の `@llvm.prefetch.p0`、`weight == 0` 早期スキップ、低基数 GROUP BY 直接配列化（複数辞書時は `group_remap`）、FoR/Flat/Dict/Const 値デコード、分岐なし `@llvm.smax.i128` / `@llvm.smin.i128` 桁溢れ検知累積を実装。
   - `TryCollapsedRightGroupedJoin` に接続し、Insert（単一/複数チャンク辞書それぞれの `dict_weights` 並列事前融合）および Compact/TLCS（`kFlat` VarChar 結合キーを L1 常駐 `flat_sids` 経由で `collapsed_cnt` へ接続）の両経路で `pax_collapsed_probe_agg` が発火するよう統合（`TINYLAMB_DISABLE_COLLAPSED_PROBE_JIT=1` で A/B 比較可）。

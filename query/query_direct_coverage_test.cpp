@@ -998,23 +998,6 @@ TEST(QueryDirectCoverageTest,
 
   TransactionContext ro = db->BeginReadOnlyContext();
   {
-    auto inner = std::make_shared<SelectStatement>();
-    inner->SetSources({SelectSource("gp_t", "g")});
-    inner->SetSelectList({
-        NamedExpression(
-            "c1", BinaryExpressionExp(Col("g", "k"), BinaryOperation::kAdd,
-                                      ConstantValueExp(Value(1)))),
-        NamedExpression("", ColumnValueExp("*")),
-    });
-    SelectStatement outer;
-    outer.SetSources(
-        {SelectSource("", "sq1", inner, JoinType::kCross, nullptr)});
-    outer.SetSelectList({NamedExpression("c1", Col("sq1", "c1")),
-                         NamedExpression("id", Col("sq1", "id"))});
-    (void)DeferUniqueDimJoinPastGroupBy(&outer, ro);
-  }
-
-  {
     auto& budget = ProcessMemoryBudget::Global();
     const size_t prev_op = budget.OpMemoryOverrideBytes();
     budget.SetTestOpMemoryBytes(1024ULL * 1024ULL);

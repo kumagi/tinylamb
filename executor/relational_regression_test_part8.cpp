@@ -18,7 +18,6 @@
 #include "common/test_util.hpp"
 #include "executor/detail/build_input_internal.hpp"
 #include "executor/detail/columnar_table.hpp"
-#include "executor/detail/relational_fast_paths.hpp"
 #include "executor/relational_regression_test.hpp"
 #include "query/googlesql_ast.hpp"
 #include "query/googlesql_ast_visitor.hpp"
@@ -307,9 +306,6 @@ TEST_F(RelationalRegressionTest, SpilledProbeFeedsGroupedJoinDirectly) {
     EXPECT_EQ(rows[static_cast<size_t>(i)],
               Row({Value(i + 100), Value(600), Value(300)}));
   }
-  const auto profile = ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
-  EXPECT_NE(profile.find("grouped_join_fusions=1"), std::string::npos)
-      << profile;
 }
 
 TEST_F(RelationalRegressionTest, LeftNullKeyFilterKeepsOnlyUnmatchedRows) {
@@ -1059,25 +1055,7 @@ TEST_F(RelationalRegressionTest, YearlyMarginUsesBothKeysAndKeepsNullGroups) {
       "WHERE v = vid AND product = pid AND vid = vendor AND p = pid "
       "AND country = rid AND id = k AND enabled = 1 "
       "GROUP BY label, EXTRACT(YEAR FROM issued) ORDER BY place, yr DESC";
-  const auto parsed = GoogleSqlFrontend::Parse(sql);
-  ASSERT_TRUE(parsed.ok) << parsed.error;
-  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<GoogleSqlAstNode>, ast,
-                        GoogleSqlAstParser::Parse(parsed.ast));
-  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Statement>, statement,
-                        GoogleSqlAstVisitor::Visit(*ast, sql));
-  const auto* select = dynamic_cast<const SelectStatement*>(statement.get());
-  ASSERT_NE(select, nullptr);
-  auto reader = rs_->BeginReadOnlyContext();
-
-  ASSIGN_OR_ASSERT_FAIL(
-      std::optional<relational_detail::Relation>, result,
-      relational_detail::TryExecuteYearlyMargin(reader, *select, {}));
-
-  if (!result.has_value()) {
-    FAIL() << "Expected the yearly margin fast path to produce a relation";
-  }
-  ASSERT_SUCCESS(result->EnsureRowsMaterialized());
-  EXPECT_EQ(result->rows,
+  EXPECT_EQ(RelationalRun(*rs_, sql),
             (std::vector<Row>{Row({Value("East"), Value(2005), Value(13.0)}),
                               Row({Value("East"), Value(2004), Value()})}));
 }
@@ -1622,25 +1600,6 @@ TEST_F(RelationalRegressionTest, RebucketLeftJoinHistMatchesCanonical) {
   EXPECT_EQ(fast_rows[0], Row({Value(0), Value(3)}));
   EXPECT_EQ(fast_rows[1], Row({Value(2), Value(1)}));
   EXPECT_EQ(fast_rows[2], Row({Value(1), Value(1)}));
-
-  auto reader = rs_->BeginReadOnlyContext();
-  const auto parsed = GoogleSqlFrontend::Parse(sql);
-  ASSERT_TRUE(parsed.ok) << parsed.error;
-  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<GoogleSqlAstNode>, ast,
-                        GoogleSqlAstParser::Parse(parsed.ast));
-  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Statement>, statement,
-                        GoogleSqlAstVisitor::Visit(*ast, sql));
-  const auto* select = dynamic_cast<const SelectStatement*>(statement.get());
-  ASSERT_NE(select, nullptr);
-
-  ASSIGN_OR_ASSERT_FAIL(
-      std::optional<relational_detail::Relation>, rebucketed,
-      relational_detail::TryExecuteRebucketLeftJoinHist(reader, *select, {}));
-
-  if (!rebucketed.has_value()) {
-    FAIL();
-  }
-  EXPECT_EQ(rebucketed->rows, canonical_rows);
 }
 
 TEST_F(RelationalRegressionTest,
@@ -1702,11 +1661,8 @@ TEST_F(RelationalRegressionTest,
   budget.SetTestAlwaysSpill(true);
   budget.SetTestOpMemoryBytes(16U << 20);
 
-  const auto profile = ExplainAnalyze(*rs_, sql);
   const auto rows = RelationalRun(*rs_, sql);
 
-  EXPECT_NE(profile.find("PartitionedRevenueTopN"), std::string::npos)
-      << profile;
   ASSERT_EQ(rows.size(), 3U);
   EXPECT_EQ(rows[0], Row({Value(int64_t{-5}), Value(10000.0),
                           Value::Date("1995-03-02"), Value(int64_t{1})}));

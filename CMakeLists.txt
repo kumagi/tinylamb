@@ -679,20 +679,8 @@ tinylamb_add_layer(tinylamb_executor
         executor/window.cpp
         executor/relational.cpp
         executor/relational_derived.cpp
-        executor/relational_grouped_cte_joins.cpp
-        executor/relational_quotient_set_counts.cpp
         executor/relational_set_ops.cpp
         executor/relational_projection.cpp
-        executor/relational_ordered_limits.cpp
-        executor/relational_scalar_counts.cpp
-        executor/relational_preaggregation.cpp
-        executor/relational_return_counts.cpp
-        executor/relational_market_share.cpp
-        executor/relational_ordered_fetch.cpp
-        executor/relational_intersect_counts.cpp
-        executor/relational_group_thresholds.cpp
-        executor/relational_witness_counts.cpp
-        executor/relational_revenue_runs.cpp
         executor/relational_factory.cpp
         executor/pipeline_lowering.cpp
         executor/detail/columnar_table.cpp
@@ -700,7 +688,6 @@ tinylamb_add_layer(tinylamb_executor
         executor/detail/relational_sort_limit.cpp
         executor/detail/subquery_runtime.cpp
         executor/detail/window_eval.cpp
-        executor/detail/window_eval_columnar.cpp
         executor/detail/expression_eval.cpp
         executor/detail/function_eval.cpp
         executor/detail/aggregate_accumulator.cpp
@@ -715,35 +702,16 @@ tinylamb_add_layer(tinylamb_executor
         executor/detail/planning_columnar_keys.cpp
         executor/detail/build_input.cpp
         executor/detail/relational_rpt_transfer.cpp
-        executor/detail/split_join.cpp
         executor/detail/ordered_join_input.cpp
         executor/detail/build_input_joins.cpp
-        executor/detail/analytics_factorized_join.cpp
-        executor/detail/fused_grouped_join_program.cpp
-        executor/detail/fused_dense_split.cpp
-        executor/detail/fused_group_emit.cpp
-        executor/detail/fused_dense_aggregates.cpp
-        executor/detail/fused_group_probe.cpp
-        executor/detail/fused_raw_aggregates.cpp
-        executor/detail/fused_compact_radix.cpp
-        executor/detail/fused_group_key_layout.cpp
-        executor/detail/fused_group_dictionary.cpp
-        executor/detail/fused_varchar_groups.cpp
-        executor/detail/fused_grouped_join.cpp
-        executor/detail/fused_grouped_join_stream.cpp
         executor/detail/typed_column_eval.cpp
         executor/detail/typed_stream_aggregate.cpp
-        executor/detail/typed_stream_aggregate_direct.cpp
-        executor/detail/typed_stream_aggregate_compact.cpp
-        executor/detail/typed_stream_aggregate_dict.cpp
         executor/detail/columnar_tlcs_fast_path.cpp
         executor/detail/columnar_tlcs_block.cpp
         executor/detail/columnar_tlcs_bindings.cpp
         executor/detail/columnar_tlcs_predicates.cpp
         executor/detail/columnar_tlcs_aggregate_state.cpp
         executor/detail/typed_stream_aggregate_partitioned.cpp
-        executor/detail/partitioned_aggregate_topk.cpp
-        executor/detail/zippy_topk_agg.cpp
         executor/columnar_tlcs_scan_executor.cpp
         executor/detail/explain_format.cpp
         executor/detail/work_table_index.cpp
@@ -787,7 +755,6 @@ tinylamb_add_layer(tinylamb_executor
         plan/cascades_aggregate_rules.cpp
         plan/cascades_search.cpp
         executor/detail/rpt_transfer_graph.cpp
-        executor/detail/factorized_ftree.cpp
         executor/detail/vectorized_chunk_compactor.cpp
         plan/rpt_transfer_pass.cpp
         plan/limit_plan.cpp
@@ -864,9 +831,6 @@ add_library(tinylamb_sql
         query/sql_engine_statements.cpp
         query/grouped_pipeline_lowering.cpp
         query/select_rewrites.cpp
-        query/select_set_and_join_rewrites.cpp
-        query/select_grouped_rewrites.cpp
-        query/tpch_select_rewrites.cpp
         query/join_reduction.cpp
 )
 add_library(tinylamb::sql ALIAS tinylamb_sql)
@@ -1490,7 +1454,6 @@ add_simple_test(executor/relational_regression_test_part1.cpp
 add_simple_test(common/sorted_distinct_runs_test.cpp)
 add_simple_test(executor/data_chunk_test.cpp)
 add_simple_test(executor/columnar_tlcs_fast_path_test.cpp)
-add_simple_test(executor/zippy_topk_agg_test.cpp)
 add_simple_test(executor/polar_adaptive_router_test.cpp)
 add_simple_test(executor/distinct_test.cpp)
 add_simple_test(executor/sort_collation_test.cpp)
@@ -1504,9 +1467,6 @@ add_simple_test(executor/detail/work_table_index_test.cpp)
 add_simple_test(executor/detail/scan_filter_test.cpp)
 add_simple_test(executor/detail/planning_heuristics_test.cpp)
 add_simple_test(executor/detail/typed_stream_aggregate_test.cpp)
-add_simple_test(executor/detail/fused_grouped_join_test.cpp)
-add_simple_test(executor/detail/analytics_factorized_join_test.cpp)
-add_simple_test(executor/factorized_ftree_test.cpp)
 add_simple_test(executor/vectorized_chunk_compactor_test.cpp)
 add_simple_test(executor/merge_append_test.cpp)
 add_simple_test(expression/function_call_test.cpp)
@@ -1671,7 +1631,6 @@ add_simple_test(executor/dynamic_filter_join_test.cpp)
 add_simple_test(executor/fast_compose_token_hash_test.cpp)
 add_simple_test(executor/hash_semi_reduction_test.cpp)
 add_simple_test(executor/generalized_unnest_test.cpp)
-add_simple_test(executor/split_join_test.cpp)
 add_simple_test(executor/multi_index_covering_scan_test.cpp)
 
 add_simple_test(executor/zigzag_join_test.cpp)

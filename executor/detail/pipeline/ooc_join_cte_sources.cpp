@@ -3666,6 +3666,20 @@ void OocLazyCrossJoinSource::DumpExplain(std::ostream& out, int indent) const {
 
 // --- 4. OocRecursiveCteSource ---
 
+namespace {
+
+StatusOr<relational_detail::Relation> ExecuteSubqueryWithContext(
+    PipelineContext* ctx, TransactionContext& txn,
+    const SelectStatement& statement, const relational_detail::Scope* outer,
+    const relational_detail::CteMap& inherited_ctes) {
+  if (ctx != nullptr && ctx->subquery_executor) {
+    return ctx->subquery_executor(txn, statement, outer, inherited_ctes);
+  }
+  return relational_detail::ExecuteQuery(txn, statement, outer, inherited_ctes);
+}
+
+}  // namespace
+
 OocRecursiveCteSource::OocRecursiveCteSource(
     std::string cte_name, std::shared_ptr<const SelectStatement> body,
     std::optional<RecursiveDepthSpec> depth_spec, Schema output_schema)
@@ -3711,7 +3725,7 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
     // rows inserted into the recursive work table count toward kMaxRows.
     ASSIGN_OR_RETURN(
         relational_detail::Relation, executed,
-        relational_detail::ExecuteQuery(*ctx->txn, *body_, nullptr, {}));
+        ExecuteSubqueryWithContext(ctx, *ctx->txn, *body_, nullptr, {}));
     Status store_st = Status::kSuccess;
     size_t row_iter = 0;
     RETURN_IF_FAIL(executed.ForEachRow([&](const Row& r) {
@@ -3823,7 +3837,7 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
   }
   ASSIGN_OR_RETURN(
       relational_detail::Relation, anchor_res,
-      relational_detail::ExecuteQuery(*ctx->txn, anchor, nullptr, {}));
+      ExecuteSubqueryWithContext(ctx, *ctx->txn, anchor, nullptr, {}));
   RETURN_IF_FAIL(anchor_res.FinishSpill());
 
   const bool track_depth = depth_spec_.has_value();
@@ -4272,7 +4286,7 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
       break;
     }
     StatusOr<relational_detail::Relation> branch_or =
-        relational_detail::ExecuteQuery(*ctx->txn, *branch_stmt, nullptr, {});
+        ExecuteSubqueryWithContext(ctx, *ctx->txn, *branch_stmt, nullptr, {});
     if (!branch_or.HasValue()) {
       anchor_st = branch_or.GetStatus();
       break;
@@ -4535,8 +4549,8 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
         continue;
       }
       StatusOr<relational_detail::Relation> branch_or =
-          relational_detail::ExecuteQuery(*ctx->txn, *branch_stmt, nullptr,
-                                          loop_ctes);
+          ExecuteSubqueryWithContext(ctx, *ctx->txn, *branch_stmt, nullptr,
+                                     loop_ctes);
       if (!branch_or.HasValue()) {
         cleanup_reached();
         return branch_or.GetStatus();
@@ -4923,8 +4937,8 @@ StatusOr<bool> OocApplySource::NextBatch(PipelineContext* ctx, DataChunk* out,
                                          .schema = &outer_schema_,
                                          .outer = nullptr};
           ASSIGN_OR_RETURN(relational_detail::Relation, rel,
-                           relational_detail::ExecuteQuery(*txn_, *inner_query_,
-                                                           &scope, {}));
+                           ExecuteSubqueryWithContext(ctx, *txn_, *inner_query_,
+                                                      &scope, {}));
           if (inner_schema_.ColumnCount() == 0) {
             inner_schema_ = inner_alias_.empty()
                                 ? rel.schema

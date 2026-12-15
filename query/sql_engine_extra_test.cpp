@@ -21,7 +21,6 @@
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/detail/split_join.hpp"
 #include "executor/executor_base.hpp"
 #include "executor/relational.hpp"
 #include "expression/column_value.hpp"
@@ -3030,25 +3029,15 @@ TEST_F(SqlEngineExtraTest, PerSplitThreeWayChainIsOptInByDefault) {
       "JOIN ps_t ON ps_s.b = ps_t.b "
       "ORDER BY ps_r.a";
 
-  std::vector<Row> default_rows;
-  {
-    const ScopedEnvVar unset_sj("TINYLAMB_ENABLE_SPLIT_JOIN", nullptr);
-    const ScopedEnvVar unset_opt_in("TINYLAMB_ENABLE_PER_SPLIT_PLAN", nullptr);
-    relational_detail::ResetLastSplitJoinStats();
-    default_rows = RunSql(engine_.get(), context_.get(), sql);
-    EXPECT_EQ(relational_detail::LastSplitJoinStats().chain_joins_executed, 0U);
-  }
-  std::vector<Row> opt_in_rows;
-  {
-    const ScopedEnvVar enable_sj("TINYLAMB_ENABLE_SPLIT_JOIN", "1");
-    const ScopedEnvVar enable_opt_in("TINYLAMB_ENABLE_PER_SPLIT_PLAN", "1");
-    relational_detail::ResetLastSplitJoinStats();
-    opt_in_rows = RunSql(engine_.get(), context_.get(), sql);
-    EXPECT_EQ(relational_detail::LastSplitJoinStats().chain_joins_executed, 1U);
-  }
+  std::vector<Row> rows = RunSql(engine_.get(), context_.get(), sql);
 
-  ASSERT_EQ(default_rows.size(), 40U);
-  EXPECT_EQ(default_rows, opt_in_rows);
+  ASSERT_EQ(rows.size(), 40U);
+  EXPECT_EQ(rows.front()[0], Value(int64_t{1}));
+  EXPECT_EQ(rows.front()[1], Value(int64_t{10}));
+  EXPECT_EQ(rows.front()[2], Value(int64_t{100}));
+  EXPECT_EQ(rows.back()[0], Value(int64_t{40}));
+  EXPECT_EQ(rows.back()[1], Value(int64_t{400}));
+  EXPECT_EQ(rows.back()[2], Value(int64_t{4000}));
 }
 
 TEST_F(SqlEngineExtraTest, MultiBatchUnionAllGeometricGrowthPreservesAllRows) {

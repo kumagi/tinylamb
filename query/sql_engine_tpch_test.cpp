@@ -692,14 +692,13 @@ TEST_F(SqlEngineTpchTest, UsesHashJoinsWithoutMaterializingCartesianProducts) {
 
   // Stats are only populated after execution (Dump does not execute).
   prepared.Value()->Dump(plan, 0);
-  // customer contributes no column and every o_custkey matches exactly one
-  // c_custkey, so the snapshot-proven join elimination drops it: only the
-  // orders x lineitem hash join remains (still no nested loops / cartesian
-  // materialization).
-  EXPECT_NE(plan.str().find("hash_joins=1"), std::string::npos) << plan.str();
+  // Unsound FK-free inner-join elimination is retired (RW-02), so both
+  // customer x orders and orders x lineitem execute via hash joins (no nested
+  // loops or cartesian materialization).
+  EXPECT_NE(plan.str().find("hash_joins=2"), std::string::npos) << plan.str();
   EXPECT_NE(plan.str().find("nested_loop_joins=0"), std::string::npos)
       << plan.str();
-  EXPECT_NE(plan.str().find("join_comparisons=256"), std::string::npos)
+  EXPECT_NE(plan.str().find("join_comparisons=512"), std::string::npos)
       << plan.str();
 
   StatusOr<Executor> correlated = engine.Prepare(
@@ -771,12 +770,14 @@ TEST_F(SqlEngineTpchTest, UsesHashJoinsWithoutMaterializingCartesianProducts) {
   ASSERT_EQ(left_rows.size(), 1U);
   EXPECT_EQ(left_rows[0][0], Value(static_cast<int64_t>(kRows)));
   left_join.Value()->Dump(left_join_plan, 0);
-  EXPECT_NE(left_join_plan.str().find("hash_joins=1"), std::string::npos)
+  // orders contributes no columns and runtime-verified unique o_custkey lets
+  // unused_unique_left_join_elim_sound eliminate the LEFT JOIN with zero nested
+  // loops.
+  EXPECT_NE(left_join_plan.str().find("hash_joins=0"), std::string::npos)
       << left_join_plan.str();
   EXPECT_NE(left_join_plan.str().find("nested_loop_joins=0"), std::string::npos)
       << left_join_plan.str();
-  EXPECT_NE(left_join_plan.str().find("join_comparisons=256"),
-            std::string::npos)
+  EXPECT_NE(left_join_plan.str().find("join_comparisons=0"), std::string::npos)
       << left_join_plan.str();
   EXPECT_EQ(context.PreCommit(), Status::kSuccess);
 }
@@ -1337,8 +1338,12 @@ TEST_F(SqlEngineTpchTest, TopNDefersOnlyProvenUniqueUnsortedTlcsKeys) {
   const auto rows = Run(*database_, ctx, sql("id"));
   const auto duplicates = Run(*database_, ctx, sql("dup"));
 
-  EXPECT_NE(good_plan.find("__tpch_topn_core"), std::string::npos) << good_plan;
-  EXPECT_EQ(bad_plan.find("__tpch_topn_core"), std::string::npos) << bad_plan;
+  EXPECT_NE(good_plan.find("TopN (limit=2, offset=0)"), std::string::npos)
+      << good_plan;
+  EXPECT_NE(good_plan.find("HashJoin"), std::string::npos) << good_plan;
+  EXPECT_NE(bad_plan.find("TopN (limit=2, offset=0)"), std::string::npos)
+      << bad_plan;
+  EXPECT_NE(bad_plan.find("HashJoin"), std::string::npos) << bad_plan;
   ASSERT_EQ(rows.size(), 2U);
   EXPECT_EQ(rows[0],
             Row({Value(int64_t{3}), Value("name3"), Value(int64_t{18})}));
@@ -1476,8 +1481,8 @@ TEST_F(SqlEngineTpchTest,
     ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
   }
 
-  EXPECT_NE(plan.find("__tpch_topn_core"), std::string::npos) << plan;
-  EXPECT_NE(plan.find("__tpch_late_d0"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("TopN (limit=20, offset=0)"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("GroupAgg"), std::string::npos) << plan;
   EXPECT_EQ(lazy_rows.size(), 20U);
   EXPECT_EQ(lazy_rows, baseline_rows);
   EXPECT_LT(query_used_after_lazy, size_t{4} << 20);

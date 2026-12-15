@@ -33,7 +33,6 @@
 #include "database/transaction_context.hpp"
 #include "executor/columnar_tlcs_scan_executor.hpp"
 #include "executor/detail/columnar_tlcs_internal.hpp"
-#include "executor/detail/partitioned_aggregate_internal.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/typed_stream_aggregate.hpp"
@@ -1420,131 +1419,6 @@ OutputSlotBinding MakeSlotBinding(OutputSlotBinding::Kind kind, size_t index) {
   b.kind = kind;
   b.index = index;
   return b;
-}
-
-void RunKeyFiberLimitTest(
-    Database& database,
-    const std::function<void(const Schema&, std::span<const Row>)>& load,
-    bool nullable) {
-  constexpr int64_t kBlockRows = RowPage::kMaxColumnarRows;
-  constexpr int64_t kTailRows = 64;
-  constexpr int64_t kBlock0Repeats = 9;
-  const Schema schema("fibers", {Column("k", ValueType::kInt64),
-                                 Column("tag", ValueType::kVarChar),
-                                 Column("weight", ValueType::kDouble)});
-  const auto key = ColumnValueExp("k");
-  const auto tag = ColumnValueExp("tag");
-  const auto count = AggregateExpressionExp(AggregationType::kCount, nullptr);
-  const auto sum =
-      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("weight"));
-  SelectStatement stmt;
-  stmt.SetSelectList({{"k", key}, {"tag", tag}, {"n", count}, {"total", sum}});
-  stmt.SetGroupBy({key, tag});
-  stmt.SetOffset(2);
-  stmt.SetLimit(5);
-  const std::vector<ColGroupKeySpec> keys{
-      MakeKeySpec(ColKeyKind::kColInt64, 0, "k"),
-      MakeKeySpec(ColKeyKind::kColVarChar, 1, "tag")};
-  const std::vector<ColAggSpec> aggs{
-      MakeAggSpec(&count->AsAggregateExpression(), ColAggKind::kCountStar, 0),
-      MakeAggSpec(&sum->AsAggregateExpression(), ColAggKind::kSumDouble, 2)};
-  const std::vector<OutputSlotBinding> emits{
-      MakeSlotBinding(OutputSlotBinding::Kind::kKey, 0),
-      MakeSlotBinding(OutputSlotBinding::Kind::kKey, 1),
-      MakeSlotBinding(OutputSlotBinding::Kind::kAgg, 0),
-      MakeSlotBinding(OutputSlotBinding::Kind::kAgg, 1)};
-  const auto keep = BinaryExpressionExp(ColumnValueExp("weight"),
-                                        BinaryOperation::kGreaterThan,
-                                        ConstantValueExp(Value(0.0)));
-  const std::array<slot_t, 3> slots{0, 1, 2};
-  std::atomic<size_t> active{0};
-  const ScopedQueryParallelismBudget parallelism(&active, 3);
-  const Schema input(
-      nullable ? "fibers_null" : "fibers_not_null",
-      {schema.GetColumn(0), schema.GetColumn(1), schema.GetColumn(2)});
-  std::vector<Row> rows;
-  rows.reserve(kBlockRows + kTailRows);
-  for (int64_t r = 0; r < kBlockRows; ++r) {
-    const int64_t k = r % 32;
-    rows.push_back(Row({nullable && k == 0 ? Value() : Value(k),
-                        r % 3 == 0 ? Value() : Value("x"),
-                        r % 7 == 0 ? Value(-1.0) : Value(1.5)}));
-  }
-  for (int64_t r = 0; r < kTailRows; ++r) {
-    const int64_t k = 100 + (r % 16);
-    rows.push_back(Row({Value(k), r % 3 == 0 ? Value() : Value("x"),
-                        r % 7 == 0 ? Value(-1.0) : Value(1.5)}));
-  }
-  ASSERT_NO_FATAL_FAILURE(load(input, rows));
-  auto reader = database.BeginReadOnlyContext();
-  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
-                        reader.GetTable(input.Name()));
-  const auto tlcs = table->GetBackingTlcsStore();
-  ASSERT_NE(tlcs, nullptr);
-  ASSERT_EQ(tlcs->BlockCount(), 2U);
-  ColumnarPredicateSet preds;
-  ASSERT_TRUE(relational_detail::CompilePredicatesFromExpressions(
-      {keep}, {}, *tlcs, schema, slots, schema, &preds));
-  const std::vector<uint32_t> blocks{0, 0, 0, 0, 0, 0, 0, 0, 1, 0};
-  const PartitionedColumnarAggRequest req{
-      .stmt = stmt,
-      .tlcs = tlcs,
-      .qualified_schema = schema,
-      .table_schema = schema,
-      .preds = preds,
-      .candidate_blocks = blocks,
-      .key_specs = keys,
-      .agg_specs = aggs,
-      .positional_having = {},
-      .emit_bindings = emits,
-      .order_bindings = {},
-      .fold_cache_key = "",
-      .scan_begin = std::chrono::steady_clock::now()};
-  ASSIGN_OR_ASSERT_FAIL(
-      relational_detail::KeyProjectionMap, projection,
-      relational_detail::BuildKeyProjectionMap(*tlcs, blocks, keys));
-
-  ASSIGN_OR_ASSERT_FAIL(
-      std::optional<Relation>, result,
-      relational_detail::partitioned_detail::
-          TryRunKeyFiberUnorderedLimitAggregate(req, projection));
-
-  if (!result.has_value()) {
-    FAIL();
-  }
-  ASSERT_SUCCESS(result->EnsureRowsMaterialized());
-  ASSERT_EQ(result->rows.size(), stmt.Offset() + stmt.Limit());
-  const auto block0 = std::span<const Row>(rows).first(kBlockRows);
-  for (size_t i = 0; i < result->rows.size(); ++i) {
-    const auto& row = result->rows[i];
-    EXPECT_TRUE(row[0].IsNull() ? nullable : row[0].AsInt64() < 32);
-    const int64_t matching =
-        kBlock0Repeats *
-        static_cast<int64_t>(std::ranges::count_if(block0, [&](const Row& src) {
-          return row[0] == src[0] && row[1] == src[1] &&
-                 src[2].AsDouble() > 0.0;
-        }));
-    EXPECT_EQ(row[2], Value(matching));
-    EXPECT_EQ(row[3], Value(static_cast<double>(matching) * 1.5));
-    for (size_t j = 0; j < i; ++j) {
-      EXPECT_TRUE(row[0] != result->rows[j][0] || row[1] != result->rows[j][1]);
-    }
-  }
-}
-
-TEST_F(TlcsRowsTest, KeyFiberLimitCountsMatchesAcrossAllCandidateBlocks) {
-  RunKeyFiberLimitTest(
-      *database_,
-      [this](const Schema& s, std::span<const Row> r) { Load(s, r); },
-      /*nullable=*/false);
-}
-
-TEST_F(TlcsRowsTest,
-       KeyFiberLimitCountsMatchesAcrossAllCandidateBlocksNullable) {
-  RunKeyFiberLimitTest(
-      *database_,
-      [this](const Schema& s, std::span<const Row> r) { Load(s, r); },
-      /*nullable=*/true);
 }
 
 TEST(ColumnarTlcsFastPathTest, UnboundedFilteredScanStreams) {
@@ -3606,14 +3480,12 @@ TEST(ColumnarTlcsFastPathTest,
         .dir_ms = 0.0,
         .any_scalar_distinct = false};
     ScopedQueryParallelismBudget single_worker(&one_outstanding, 1);
-    TlcsFile::ResetDecodeCallsForTest();
     ASSIGN_OR_ASSERT_FAIL(std::optional<Relation>, res_desc,
                           TryRunPartitionedColumnarTlcsAggregate(req));
     if (!res_desc.has_value()) {
       ADD_FAILURE() << "expected optional value";
       return;
     }
-    EXPECT_EQ(TlcsFile::DecodeCallsForTest(), 8U + blocks_129.size());
     ASSERT_EQ(res_desc->rows.size(),
               5U);  // NOLINT(bugprone-unchecked-optional-access)
     for (size_t r = 0; r < 5; ++r) {
@@ -3745,7 +3617,6 @@ TEST(ColumnarTlcsFastPathTest,
         .fold_cache_key = "",
         .scan_begin = std::chrono::steady_clock::now()};
     ScopedQueryParallelismBudget single_worker(&one_outstanding, 1);
-    TlcsFile::ResetDecodeCallsForTest();
     ASSIGN_OR_ASSERT_FAIL(std::optional<Relation>, result,
                           TryRunPartitionedColumnarTlcsAggregate(req));
     if (!result) {
@@ -3756,7 +3627,6 @@ TEST(ColumnarTlcsFastPathTest,
     ASSERT_EQ(result->rows.size(), 2U);
     EXPECT_EQ(result->rows[1][0].AsStringView(), "mmm_mid_1");
     EXPECT_EQ(result->rows[1][1].AsInt64(), 120 * 1639);
-    EXPECT_EQ(TlcsFile::DecodeCallsForTest(), 8U + (2 * blocks.size()));
   }
 
   tlcs.reset();

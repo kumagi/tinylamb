@@ -37,6 +37,7 @@
 #include "expression/bytecode.hpp"
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
+#include "expression/constant_value.hpp"
 #include "expression/jit.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
@@ -1416,6 +1417,117 @@ std::shared_ptr<PipelineSink> TryFuseFilterStageAggregate(
       agg_owners, plan.Having(), out_schema, "FusedFilterAgg", plan.ToString());
 }
 
+void TryPushSelectionRowNumberLimit(const SelectionPlan& sel,
+                                    const PipelineGraph& graph,
+                                    const LoweredStream& stream) {
+  if (sel.Src() == nullptr || sel.Predicate() == nullptr) {
+    return;
+  }
+  const auto* deferred =
+      dynamic_cast<const DeferredPipelineSource*>(stream.source.get());
+  if (deferred == nullptr) {
+    return;
+  }
+  const auto stage_id = deferred->UpstreamStageId();
+  if (!stage_id.has_value() || *stage_id >= graph.stages.size()) {
+    return;
+  }
+  auto* win_sink =
+      dynamic_cast<OocWindowSink*>(graph.stages[*stage_id].sink.get());
+  if (win_sink == nullptr) {
+    return;
+  }
+  const Schema& sel_src_schema = sel.Src()->GetSchema();
+  const size_t win_input_cols = win_sink->InputSchema().ColumnCount();
+  for (const Expression& conjunct : SplitConjuncts(sel.Predicate())) {
+    if (!conjunct || conjunct->Type() != TypeTag::kBinaryExp) {
+      continue;
+    }
+    const auto& bin = conjunct->AsBinaryExpression();
+    const Expression& lhs = bin.Left();
+    const Expression& rhs = bin.Right();
+    const BinaryOperation op = bin.Op();
+    const ColumnValue* col_expr = nullptr;
+    int64_t bound_val = 0;
+    bool col_on_left = true;
+    auto read_signed_const = [](const Expression& e, int64_t* out) {
+      if (!e || e->Type() != TypeTag::kConstantValue) {
+        return false;
+      }
+      const Value& v = e->AsConstantValue().GetValue();
+      if (v.type != ValueType::kInt64 || v.IsUnsigned()) {
+        return false;
+      }
+      *out = v.value.int_value;
+      return true;
+    };
+    if (lhs && lhs->Type() == TypeTag::kColumnValue &&
+        read_signed_const(rhs, &bound_val)) {
+      col_expr = &lhs->AsColumnValue();
+      col_on_left = true;
+    } else if (rhs && rhs->Type() == TypeTag::kColumnValue &&
+               read_signed_const(lhs, &bound_val)) {
+      col_expr = &rhs->AsColumnValue();
+      col_on_left = false;
+    } else {
+      continue;
+    }
+    std::optional<size_t> upper;
+    if ((col_on_left && op == BinaryOperation::kLessThanEquals) ||
+        (!col_on_left && op == BinaryOperation::kGreaterThanEquals)) {
+      upper = bound_val < 0 ? size_t{0} : static_cast<size_t>(bound_val);
+    } else if ((col_on_left && op == BinaryOperation::kLessThan) ||
+               (!col_on_left && op == BinaryOperation::kGreaterThan)) {
+      upper = bound_val <= 1 ? size_t{0} : static_cast<size_t>(bound_val - 1);
+    } else if (op == BinaryOperation::kEquals) {
+      upper = bound_val < 1 ? size_t{0} : static_cast<size_t>(bound_val);
+    }
+    if (!upper.has_value()) {
+      continue;
+    }
+    const int start_off = sel_src_schema.Offset(col_expr->GetColumnName());
+    if (start_off < 0 ||
+        static_cast<size_t>(start_off) >= sel_src_schema.ColumnCount()) {
+      continue;
+    }
+    size_t col_idx = static_cast<size_t>(start_off);
+    bool traceable = true;
+    for (size_t oi = stream.operators.size(); oi > 0; --oi) {
+      const PipelineOperator* op_ptr = stream.operators[oi - 1].get();
+      if (dynamic_cast<const FilterOp*>(op_ptr) != nullptr) {
+        continue;
+      }
+      if (const auto* proj = dynamic_cast<const ProjectOp*>(op_ptr)) {
+        if (col_idx >= proj->Expressions().size()) {
+          traceable = false;
+          break;
+        }
+        const Expression& pe = proj->Expressions()[col_idx].expression;
+        if (!pe || pe->Type() != TypeTag::kColumnValue) {
+          traceable = false;
+          break;
+        }
+        const int next_off =
+            proj->InputSchema().Offset(pe->AsColumnValue().GetColumnName());
+        if (next_off < 0 || static_cast<size_t>(next_off) >=
+                                proj->InputSchema().ColumnCount()) {
+          traceable = false;
+          break;
+        }
+        col_idx = static_cast<size_t>(next_off);
+        continue;
+      }
+      traceable = false;
+      break;
+    }
+    if (!traceable || col_idx < win_input_cols) {
+      continue;
+    }
+    const size_t win_idx = col_idx - win_input_cols;
+    (void)win_sink->TryEnableRowNumberLimit(win_idx, *upper);
+  }
+}
+
 }  // namespace
 
 Status PipelineLowering::BreakWithSink(PipelineGraph* graph,
@@ -1760,6 +1872,9 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
           }
         }
       }
+    }
+    if (!enforced && sel->Predicate() != nullptr) {
+      TryPushSelectionRowNumberLimit(*sel, *graph, *out);
     }
     if (!enforced) {
       out->operators.push_back(std::make_shared<FilterOp>(
@@ -2388,6 +2503,10 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
       spec.kind = prod->Kind();
       spec.key_null_safe = prod->KeyNullSafe();
       spec.semi_reduction = prod->PrefersSemiReduction();
+      if (spec.semi_reduction) {
+        spec.semi_reduction_max_domain_keys =
+            HashJoin::SemiReductionMaxDomainKeysForTest();
+      }
       const bool any_null_safe =
           std::ranges::any_of(spec.key_null_safe, [](bool s) { return s; });
       spec.dynamic_filter = prod->PrefersDynamicFilter() &&

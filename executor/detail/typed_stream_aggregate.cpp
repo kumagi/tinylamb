@@ -11,7 +11,6 @@
 #include "common/platform/range_selection.hpp"
 #include "common/regex_guard.hpp"
 #include "executor/aggregation.hpp"
-#include "executor/detail/analytics_factorized_join.hpp"
 #include "executor/detail/columnar_tlcs_fast_path.hpp"
 #include "executor/detail/planning_heuristics.hpp"
 #include "executor/detail/scan_filter.hpp"
@@ -34,6 +33,50 @@
 #include "table/table.hpp"
 
 namespace tinylamb::relational_detail {
+
+namespace {
+
+std::shared_ptr<const LSTableStore> SnapshotColumnStore(
+    TransactionContext& context, const Table& table,
+    const std::vector<slot_t>& projection, size_t column_count,
+    bool allow_lazy_build) {
+  std::vector<slot_t> needed = projection;
+  if (projection.empty()) {
+    needed.reserve(std::max<size_t>(1, column_count));
+    for (size_t c = 0; c < column_count; ++c) {
+      needed.push_back(static_cast<slot_t>(c));
+    }
+    if (needed.empty() && table.GetSchema().ColumnCount() > 0) {
+      needed.push_back(0);
+    }
+  }
+  std::shared_ptr<const LSTableStore> store =
+      GetOrBuildLSTableStore(context.txn_, table, allow_lazy_build, &needed);
+  if (store != nullptr &&
+      store->layout_generation == table.LayoutGeneration() &&
+      store->first_pid == table.FirstPageId()) {
+    bool valid = true;
+    if (store->uncommitted_owner_txn != 0) {
+      valid = (store->uncommitted_owner_txn == context.txn_.ID());
+    } else if (!context.txn_.IsReadOnly() && !context.txn_.WriteSetEmpty()) {
+      valid = false;
+    } else if (context.txn_.HasAnyPageVersionChains()) {
+      for (const page_id_t pid : store->page_ids) {
+        if (context.txn_.HasPageVersionChains(pid) ||
+            store->FindBlock(pid) == nullptr) {
+          valid = false;
+          break;
+        }
+      }
+    }
+    if (valid) {
+      return store;
+    }
+  }
+  return nullptr;
+}
+
+}  // namespace
 
 StatusOr<Relation> RunTypedParallelStreamAggregate(
     TransactionContext& context, const SelectStatement& stmt,
@@ -141,29 +184,6 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
   const bool folded_having = same_query_reuse && stmt.Having() &&
                              ContainsQuery(stmt.Having()) && having_expr &&
                              !ContainsQuery(having_expr);
-  // A scalar CTE can leave a grouped SUM(product) with a constant
-  // HAVING bound. Evaluate it in the block scan, before building a cache
-  // of the entire projection or spilling every group for the final filter.
-  if (!direct_lstable_store && !cached_relation && !fill_cache &&
-      stream_runtime_filter == nullptr &&
-      stream_prebuilt_membership == nullptr && plan.key_offsets.size() == 1 &&
-      having_expr && table.BackingColumnarRowCount() > 16384) {
-    const auto bound = TryCompilePositionalHaving(having_expr, plan.aggregates);
-    if (bound && bound->op == BinaryOperation::kGreaterThan &&
-        bound->has_constant && bound->constant.type == ValueType::kDouble &&
-        bound->agg_index < plan.aggregates.size() &&
-        plan.aggregates[bound->agg_index].aggregate != nullptr) {
-      ASSIGN_OR_RETURN(
-          std::optional<Relation>, grouped,
-          TryGroupedProductHaving(context, table,
-                                  ResolveCleanBackingTlcs(table, context), stmt,
-                                  *plan.aggregates[bound->agg_index].aggregate,
-                                  bound->constant.value.double_value));
-      if (grouped) {
-        return std::move(*grouped);
-      }
-    }
-  }
   bool tried_columnar_tlcs = false;
   if (direct_lstable_store == nullptr && cached_relation == nullptr &&
       !fill_cache && (!same_query_reuse || folded_having) &&
@@ -250,22 +270,6 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
       (!plan.slim || plan.aggregates.size() <= 8);
   if (use_direct_lstable && !having_expr && stream_runtime_filter == nullptr &&
       stream_prebuilt_membership == nullptr) {
-    if (!reusable) {
-      ASSIGN_OR_RETURN(
-          std::optional<Relation>, unique_result,
-          TryUniqueGroupLimit(*direct_lstable_store, plan, stmt, projection,
-                              qualified_schema, runtime));
-      if (unique_result) {
-        return std::move(*unique_result);
-      }
-    }
-    ASSIGN_OR_RETURN(std::optional<Relation>, dict_disj_scalar_result,
-                     TryDirectDictDisjScalarAggregate(
-                         *direct_lstable_store, plan, stmt, projection,
-                         qualified_schema, runtime));
-    if (dict_disj_scalar_result) {
-      return std::move(*dict_disj_scalar_result);
-    }
     // Already decoded strings are cheaper to compare in place. For a lazy
     // column let TLCS evaluate LIKE before materializing the first block.
     const auto lazy_like = [&]() {
@@ -296,29 +300,6 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
               ParallelWorkerCount(std::numeric_limits<size_t>::max()),
               columnar_tlcs_result->rows.size());
         return std::move(*columnar_tlcs_result);
-      }
-    }
-    ASSIGN_OR_RETURN(
-        std::optional<Relation>, dictionary_result,
-        TryDictionaryAggregate(*direct_lstable_store, plan, stmt, projection,
-                               qualified_schema, runtime));
-    if (dictionary_result) {
-      return std::move(*dictionary_result);
-    }
-    ASSIGN_OR_RETURN(
-        std::optional<Relation>, composite_result,
-        TryCompositeDictionaryAggregate(*direct_lstable_store, plan, stmt,
-                                        projection, qualified_schema, runtime));
-    if (composite_result) {
-      return std::move(*composite_result);
-    }
-    if (!reusable) {
-      ASSIGN_OR_RETURN(
-          std::optional<Relation>, partitioned_result,
-          TryPartitionedNumericTopN(*direct_lstable_store, plan, stmt,
-                                    projection, qualified_schema, runtime));
-      if (partitioned_result) {
-        return std::move(*partitioned_result);
       }
     }
   }
@@ -393,51 +374,6 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
             plan.slim_kinds,
             [](SlimAggKind k) { return k == SlimAggKind::kSumInt64; }) &&
         !sum_int64_overflow_free()));
-  if (direct_lstable_store != nullptr && cached_relation == nullptr &&
-      !fill_cache && stream_runtime_filter == nullptr &&
-      stream_prebuilt_membership == nullptr &&
-      (plan.filter_programs.empty() || plan.only_null_filter_programs)) {
-    std::vector<slot_t> fast_proj_to_full(qualified_schema.ColumnCount());
-    std::vector<ValueType> fast_proj_types(qualified_schema.ColumnCount());
-    std::vector<uint8_t> fast_proj_unsigned(qualified_schema.ColumnCount(), 0);
-    for (slot_t c = 0; c < qualified_schema.ColumnCount(); ++c) {
-      fast_proj_to_full[c] = projection.empty() ? c : projection[c];
-      fast_proj_types[c] = qualified_schema.GetColumn(c).Type();
-      fast_proj_unsigned[c] =
-          qualified_schema.GetColumn(c).IsUnsigned() ? 1 : 0;
-    }
-    size_t early_workers =
-        std::max<size_t>(1, ParallelWorkerCount(std::max<size_t>(
-                                1, direct_lstable_store->blocks.size())));
-    if (force_serial_slim) {
-      early_workers = 1;
-    }
-    ASSIGN_OR_RETURN(
-        std::optional<Relation>, scalar_fast_result,
-        TryRunDirectLSTableScalarFast(
-            *direct_lstable_store, plan, stmt, having_expr, fast_proj_to_full,
-            fast_proj_types, fast_proj_unsigned, qualified_schema, table_schema,
-            direct_children, stream_runtime_filter, stream_prebuilt_membership,
-            early_workers, runtime, publish_lstable_marker, fold_cache_key,
-            scan_begin));
-    if (scalar_fast_result) {
-      phase("lstable-scalar-fast", early_workers, 1);
-      return std::move(*scalar_fast_result);
-    }
-    ASSIGN_OR_RETURN(
-        std::optional<Relation>, bounded_fast_result,
-        TryRunDirectLSTableBoundedIntFast(
-            *direct_lstable_store, plan, stmt, having_expr, context, ctes,
-            fast_proj_to_full, fast_proj_types, fast_proj_unsigned,
-            qualified_schema, table_schema, direct_children,
-            stream_runtime_filter, stream_prebuilt_membership, early_workers,
-            runtime, publish_lstable_marker, fold_cache_key, scan_begin));
-    if (bounded_fast_result) {
-      phase("lstable-bounded-int-fast", early_workers,
-            bounded_fast_result->rows.size());
-      return std::move(*bounded_fast_result);
-    }
-  }
   if (!tried_columnar_tlcs && cached_relation == nullptr && !fill_cache &&
       stream_runtime_filter == nullptr &&
       stream_prebuilt_membership == nullptr) {

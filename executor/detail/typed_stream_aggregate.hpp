@@ -609,50 +609,6 @@ TypedAggregationPlan PlanTypedAggregation(
     const std::vector<Expression>& scan_predicates,
     bool allow_composite_select = false);
 
-StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
-    TransactionContext& context,
-    const std::vector<const SelectStatement*>& sets, Relation& input,
-    bool finest_keys_unique = false);
-
-StatusOr<std::optional<Relation>> TryCompactRelationAggregate(
-    TransactionContext& context, const SelectStatement& statement,
-    const Relation& input,
-    const std::vector<const AggregateExpression*>& aggregates);
-
-StatusOr<std::optional<Relation>> TryCompactStatisticalAggregate(
-    TransactionContext& context, const SelectStatement& statement,
-    const Relation& input,
-    const std::vector<const AggregateExpression*>& aggregates,
-    const CteMap& ctes);
-
-// Partial COUNT(*) by physical dictionary code, followed by one scalar key
-// evaluation per observed value and canonical regrouping. No shared scan-cache
-// publication: reusable sources read the validated snapshot independently.
-// Callers must decline HAVING; LIMIT is optional for inner aggregate stages.
-StatusOr<std::optional<Relation>> TryDictionaryExpressionAggregate(
-    TransactionContext& context, const SelectStatement& statement,
-    const Table& table, const std::vector<slot_t>& projection,
-    const Schema& qualified_schema,
-    const std::vector<const AggregateExpression*>& aggregates,
-    const std::vector<Expression>& predicates, const CteMap& ctes);
-
-// Fold a single VARCHAR input into first-occurrence-ordered values and
-// multiplicities. Shared dictionaries avoid repeated scalar work; otherwise
-// bounded waves read the column directly. COUNT, MIN/MAX and proven-exact
-// BYTE_LENGTH averages permit parallel partial states. Workers evaluate only
-// allowlisted pure AST expressions, after filtering; callbacks run serially
-// in encounter order. The ordinary callback must apply the original filter.
-StatusOr<bool> TryFoldDictionaryAggregateRows(
-    TransactionContext& context, const SelectStatement& statement,
-    const Table& table, const std::vector<slot_t>& projection,
-    const Schema& schema,
-    const std::vector<const AggregateExpression*>& aggregates,
-    const std::vector<Expression>& predicates,
-    const std::function<Status(const Row&, int64_t)>& consume,
-    const std::function<Status(const Row&, int64_t, const Value&,
-                               const std::vector<AggregateAccumulator>&)>&
-        prepared_consume = {});
-
 StatusOr<Relation> RunTypedParallelStreamAggregate(
     TransactionContext& context, const SelectStatement& stmt,
     const Expression& having_expr, const Table& table,

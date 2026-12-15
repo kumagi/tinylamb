@@ -168,7 +168,7 @@ DEFAULT_ALLOWLIST = (
     "plan/implementation_rules.cpp -> executor/hash_join_mode.hpp",
     # V3': statement IR が executor 層より上位にある問題。
     #      移行期間中の直参照を許容する。
-    # Expanded from wildcard 'executor/detail/* -> query/statement.hpp' (21 edges).
+    # Expanded from wildcard 'executor/detail/* -> query/statement.hpp' (19 edges).
     # Exact edges only: a wildcard silently allows future regressions.
     "executor/detail/build_input.cpp -> query/statement.hpp",
     "executor/detail/build_input_internal.hpp -> query/statement.hpp",
@@ -177,8 +177,6 @@ DEFAULT_ALLOWLIST = (
     "executor/detail/explain_format.cpp -> query/statement.hpp",
     "executor/detail/expression_eval.cpp -> query/statement.hpp",
     "executor/detail/expression_eval.hpp -> query/statement.hpp",
-    "executor/detail/fused_grouped_join.hpp -> query/statement.hpp",
-    "executor/detail/fused_grouped_join_stream.cpp -> query/statement.hpp",
     "executor/detail/pipeline/ooc_join_cte_sources.cpp -> query/statement.hpp",
     "executor/detail/planning_heuristics.hpp -> query/statement.hpp",
     "executor/detail/relational_sort_limit.cpp -> query/statement.hpp",
@@ -229,7 +227,7 @@ DEFAULT_ALLOWLIST = (
     "expression/bytecode.cpp -> executor/data_chunk.hpp",
 
     # relational(executor/detail) から executor 本体への上向き。A5 で解消予定。
-    # Expanded from wildcard 'executor/detail/* -> executor/*' (39 edges).
+    # Expanded from wildcard 'executor/detail/* -> executor/*' (36 edges).
     # Exact edges only: a wildcard silently allows future regressions.
     "executor/detail/build_input_joins.cpp -> executor/query_memory.hpp",
     "executor/detail/columnar_table.hpp -> executor/query_memory.hpp",
@@ -237,7 +235,6 @@ DEFAULT_ALLOWLIST = (
     "executor/detail/columnar_tlcs_internal.hpp -> executor/query_memory.hpp",
     "executor/detail/explain_format.cpp -> executor/hash_join_mode.hpp",
     "executor/detail/explain_format.cpp -> executor/query_memory.hpp",
-    "executor/detail/fused_grouped_join.cpp -> executor/query_memory.hpp",
     "executor/detail/ooc/chunk_codec.hpp -> executor/data_chunk.hpp",
     "executor/detail/ooc/external_sorter.hpp -> executor/data_chunk.hpp",
     "executor/detail/ooc/recursive_partitioner.hpp -> executor/data_chunk.hpp",
@@ -245,8 +242,6 @@ DEFAULT_ALLOWLIST = (
     "executor/detail/parallel_table_scan.cpp -> executor/query_memory.hpp",
     "executor/detail/pipeline/ooc_join_cte_sources.cpp -> executor/data_chunk.hpp",
     "executor/detail/pipeline/ooc_setop_incsort_sink.cpp -> executor/data_chunk.hpp",
-    "executor/detail/pipeline/ooc_sinks.hpp -> executor/grouped_aggregate.hpp",
-    "executor/detail/pipeline/ooc_sinks.hpp -> executor/hash_join.hpp",
     "executor/detail/pipeline/ooc_window_sink.cpp -> executor/data_chunk.hpp",
     "executor/detail/pipeline/pipeline_ir.hpp -> executor/data_chunk.hpp",
     "executor/detail/pipeline/pipeline_ir.hpp -> executor/executor_base.hpp",

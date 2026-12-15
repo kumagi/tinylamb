@@ -137,9 +137,8 @@ waiting on an outer one.
      holds `variant_mu_[idx]` across `OptimizeAndCompileModule` (including
      `TryReserveWithReclaim(kColumnar, ...)` outside `link_mu_`). It is never
      acquired inside `SingleflightJitCache::mu_` or any reclaim hook.
-   - `TpdeArm64Arena::mu_` (macOS ARM64 direct emitter in `expression/jit.cpp`)
-     and `RegistryMutex()` (`std::shared_mutex` in `expression/sql_udf.cpp`)
-     are leaf locks; they never call into storage/page/transaction layers or
+   - `RegistryMutex()` (`std::shared_mutex` in `expression/sql_udf.cpp`) is a
+     leaf lock; it never calls into storage/page/transaction layers or
      `TryReserveWithReclaim` while held.
 10. Executor, pipeline, and shared work-stealing pool (`common/parallel_work.cpp`,
     `executor/detail/pipeline/`, `executor/detail/relation.*`):
@@ -166,9 +165,9 @@ waiting on an outer one.
       stays off the mutex) are acquired without holding `PageRef`, block-table
       locks, `VersionShard::mutex`, or pipeline `source_mu`.
     - Executor caches, pools, and operator instance locks (`executor/`):
-      - `DensePayloadPool::mu` (`executor/detail/build_input.cpp`),
-        `DirectEpochBufferPool::mu` (`executor/detail/typed_stream_aggregate_direct.cpp`),
-        and `CompactEpochBufferPool::mu` (`executor/detail/typed_stream_aggregate_partitioned.cpp`)
+      - `DensePayloadPool::mu` (`executor/detail/build_input.cpp`) and
+        `CompactEpochBufferPool::mu`
+        (`executor/detail/typed_stream_aggregate_internal.hpp`)
         protect scratch buffer pools registered under `ReclaimStage::kColumnar`;
         reclaim hooks and callers acquire them non-blockingly with
         `std::try_to_lock` (and callers never hold them across `TryReserveWithReclaim`).
@@ -305,10 +304,9 @@ and `lock-order` jobs.
   `BlockShard::mu`, `TableIncarnation::columnar_cache_->mu`,
   `TlcsFile::cache_mu_`, `TlcsFile::dir_cache_mu_`, `TlcsFile::resident_mu_`,
   `TlcsFile::stream_cache_shards_[i].mu`, `TlcsFile::varchar_bounds_mu_`,
-  `DensePayloadPool::mu`, `DirectEpochBufferPool::mu`,
-  `CompactEpochBufferPool::mu`, `JitCacheRegistry::mu_` /
-  `SingleflightJitCache::mu_` / `SharedOrcJitEngine::link_mu_` /
-  `TpdeArm64Arena::mu_`). Inside a block-table
+  `DensePayloadPool::mu`, `CompactEpochBufferPool::mu`,
+  `JitCacheRegistry::mu_` / `SingleflightJitCache::mu_` /
+  `SharedOrcJitEngine::link_mu_`). Inside a block-table
   lock or a `PageRef` latch, use non-reclaiming `TryReserve` (or
   `ReserveEmergency` for unavoidable small metadata).
   (`JitBranchlessProgram::Impl::variant_mu_[idx]` is an exception held across

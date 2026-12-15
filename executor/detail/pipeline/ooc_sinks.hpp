@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -14,6 +15,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -29,8 +31,6 @@
 #include "executor/detail/ooc/recursive_partitioner.hpp"
 #include "executor/detail/ooc/spillable_store.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
-#include "executor/grouped_aggregate.hpp"
-#include "executor/hash_join.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/bytecode.hpp"
 #include "expression/expression.hpp"
@@ -240,6 +240,73 @@ class OocDistinctSink final : public PipelineSink {
 };
 
 // --- 3. OOC Grouped Aggregation Sink ---
+
+// Pipeline-owned grouped-aggregation state table: maps canonicalized group keys
+// to stable chunked accumulator blocks. Defined in ooc_group_agg_sink.cpp so
+// executor/detail/pipeline never pulls Layer-10 executor/grouped_aggregate.hpp.
+class PipelineGroupTable {
+ public:
+  PipelineGroupTable(const Schema* input_schema,
+                     const std::vector<const AggregateExpression*>* aggregates)
+      : input_schema_(input_schema), aggregates_(aggregates) {}
+  PipelineGroupTable(const PipelineGroupTable&) = delete;
+  PipelineGroupTable& operator=(const PipelineGroupTable&) = delete;
+  PipelineGroupTable(PipelineGroupTable&&) = delete;
+  PipelineGroupTable& operator=(PipelineGroupTable&&) = delete;
+  ~PipelineGroupTable() = default;
+
+  [[nodiscard]] StatusOr<size_t> FindOrCreate(
+      const std::vector<Value>& canonical_key);
+  [[nodiscard]] StatusOr<size_t> FindOrCreate(Row key);
+  [[nodiscard]] Status Accumulate(size_t group, const Row& row);
+  [[nodiscard]] Status AccumulateExcluding(size_t group, const Row& row,
+                                           size_t skip_index);
+  [[nodiscard]] Status AccumulateExcludingMask(
+      size_t group, const Row& row, const std::vector<uint8_t>& skip_mask);
+  [[nodiscard]] StatusOr<Row> Finish(size_t group);
+  [[nodiscard]] Status Merge(const PipelineGroupTable& other);
+
+  [[nodiscard]] size_t size() const { return keys_.size(); }
+  [[nodiscard]] bool empty() const { return keys_.empty(); }
+  [[nodiscard]] const Row& Key(size_t group) const {
+    const Row* key = keys_.at(group);
+    assert(key != nullptr);
+    return *key;
+  }
+  [[nodiscard]] size_t AggregateCount() const {
+    return keys_.empty() ? aggregates_->size() : aggregate_count_;
+  }
+  [[nodiscard]] StatusOr<relational_detail::AggregateAccumulator*> StateFor(
+      size_t group, size_t index);
+  [[nodiscard]] StatusOr<const relational_detail::AggregateAccumulator*>
+  StateFor(size_t group, size_t index) const;
+  void Clear();
+
+ private:
+  [[nodiscard]] Status CheckAggregateList();
+  void AppendGroupStates();
+  [[nodiscard]] StatusOr<size_t> StateIndex(size_t group, size_t index) const;
+  template <typename... Args>
+  void EmplaceState(Args&&... args) {
+    if (states_.empty() || states_.back()->size() == kStateBlockElements) {
+      auto block = std::make_unique<
+          std::vector<relational_detail::AggregateAccumulator>>();
+      block->reserve(kStateBlockElements);
+      states_.push_back(std::move(block));
+    }
+    states_.back()->emplace_back(std::forward<Args>(args)...);
+  }
+
+  const Schema* input_schema_;
+  const std::vector<const AggregateExpression*>* aggregates_;
+  size_t aggregate_count_{0};
+  relational_detail::GroupKeyMap index_{};
+  std::vector<const Row*> keys_;
+  static constexpr size_t kStateBlockElements = 512;
+  std::vector<
+      std::unique_ptr<std::vector<relational_detail::AggregateAccumulator>>>
+      states_;
+};
 
 class OocGroupAggSink final : public PipelineSink {
  public:
@@ -495,7 +562,7 @@ class OocGroupAggSink final : public PipelineSink {
   uint64_t total_input_rows_{0};
   std::shared_ptr<std::atomic<size_t>> output_groups_;
 
-  std::unique_ptr<AggregateGroupTable> agg_table_;
+  std::unique_ptr<PipelineGroupTable> agg_table_;
   std::unique_ptr<CompactState> compact_;
   bool int64_key_index_active_{false};
   bool int64_key_is_unsigned_{false};
@@ -653,7 +720,7 @@ class OocStreamGroupAggSource final : public PipelineSource {
   std::string explain_header_;
   bool require_ordered_input_{false};
 
-  std::unique_ptr<AggregateGroupTable> active_table_;
+  std::unique_ptr<PipelineGroupTable> active_table_;
   Row active_key_;
   bool have_active_group_{false};
   DataChunk in_chunk_;
@@ -669,6 +736,55 @@ class OocStreamGroupAggSource final : public PipelineSource {
 // --- 4. OOC Adaptive Grace Hash Join (`OocHashBuildSink` + the OOC hash-join
 // probe source)
 // ---
+
+// Pipeline-owned open-addressing join hash index (multiplicative hash + linear
+// probing, load factor <= 0.7) with per-key entry chains. Defined in
+// ooc_hash_join_sink.cpp so executor/detail/pipeline does not depend on
+// Layer-10 executor/hash_join.hpp.
+class PipelineJoinHashIndex {
+ public:
+  static constexpr size_t kNil = ~size_t{0};
+  enum class KeyMode : uint8_t { kInt64, kBytes };
+  struct Int64Slots {
+    const size_t* heads;
+    const int64_t* keys;
+    size_t mask;
+  };
+
+  void Init(KeyMode mode, size_t expected_entries);
+  void Insert(uint64_t hash, int64_t int_key, std::string_view byte_key,
+              size_t row_index);
+  [[nodiscard]] size_t Find(uint64_t hash, int64_t int_key,
+                            std::string_view byte_key) const;
+  [[nodiscard]] size_t ChainNext(size_t entry) const;
+  [[nodiscard]] size_t RowIndex(size_t entry) const;
+  [[nodiscard]] Int64Slots ViewInt64Slots() const;
+  void PrefetchInt64(uint64_t hash) const;
+  [[nodiscard]] size_t AllocatedBytes() const;
+
+  [[nodiscard]] static uint64_t HashInt64(int64_t key);
+  [[nodiscard]] static uint64_t HashBytes(std::string_view key);
+
+ private:
+  struct Entry {
+    size_t row;
+    size_t next;
+  };
+
+  void StoreSlotKey(size_t slot, int64_t int_key, std::string_view byte_key);
+  [[nodiscard]] bool SlotKeyEquals(size_t slot, int64_t int_key,
+                                   std::string_view byte_key) const;
+  void Grow();
+
+  KeyMode mode_{KeyMode::kBytes};
+  std::vector<size_t> slots_;
+  size_t mask_{0};
+  size_t occupied_slots_{0};
+  std::vector<Entry> entries_;
+  std::vector<int64_t> slot_int_keys_;
+  std::string arena_;
+  std::vector<std::pair<size_t, size_t>> slot_byte_keys_;
+};
 
 struct OocHashJoinSpec {
   std::vector<slot_t> left_cols;
@@ -695,6 +811,7 @@ struct OocHashJoinSpec {
   std::vector<RuntimeFilterBinding> runtime_filter_bindings;
   size_t estimated_build_bytes{0};
   size_t estimated_probe_rows{1};
+  std::optional<size_t> semi_reduction_max_domain_keys;
 };
 
 struct OocBuildSpillBucket {
@@ -724,7 +841,7 @@ struct OocHashJoinContext {
   size_t semi_build_rows_kept{0};
   size_t semi_duplicate_keys_pruned{0};
   std::unique_ptr<SpillableStore> reduced_probe_store;
-  std::unique_ptr<JoinHashIndex> semi_probe_domain;
+  std::unique_ptr<PipelineJoinHashIndex> semi_probe_domain;
 
   // Dynamic-filter runtime state.
   size_t dynamic_filter_keys{0};
@@ -774,7 +891,7 @@ struct OocHashJoinContext {
   std::string dynamic_filter_description;
 
   // In-memory fast-path build state (`!spilled`):
-  JoinHashIndex hash_index;
+  PipelineJoinHashIndex hash_index;
   std::optional<DataChunk> build_chunk;
   OocHashJoinSpec spec;
   uint32_t root_fanout_bits{4};
@@ -794,7 +911,8 @@ struct OocHashJoinContext {
   bool dynamic_filter_published{false};
   bool small_build_runtime_filter{false};
   mutable bool probe_opened{false};
-  JoinHashIndex::KeyMode key_mode{JoinHashIndex::KeyMode::kBytes};
+  PipelineJoinHashIndex::KeyMode key_mode{
+      PipelineJoinHashIndex::KeyMode::kBytes};
   ValueType int_key_type{ValueType::kInt64};
   // Held from Build through Probe EOF when build stays in memory so probe-side
   // operators see accurate ActiveConsumerCount and resident hash/row charges.
@@ -845,7 +963,7 @@ class OocSemiProbeIntakeSink final : public PipelineSink {
   size_t last_reported_peak_bytes_{0};
   size_t domain_keys_{0};
   bool domain_capped_{false};
-  std::unique_ptr<JoinHashIndex> domain_;
+  std::unique_ptr<PipelineJoinHashIndex> domain_;
   std::string key_scratch_;
 };
 
@@ -952,7 +1070,7 @@ class OocHashBuildSink final : public PipelineSink {
   std::unique_ptr<QueryMemoryGrant::LocalBatchCache> spill_grant_cache_;
   std::string key_scratch_;
   std::string codec_scratch_;
-  std::unique_ptr<JoinHashIndex> semi_seen_keys_;
+  std::unique_ptr<PipelineJoinHashIndex> semi_seen_keys_;
   size_t semi_seen_bytes_{0};
   bool semi_seen_capped_{false};
 };
@@ -1065,13 +1183,13 @@ class FilteredHashProbe {
  public:
   enum class Mode { kDirect, kCompact };
 
-  [[nodiscard]] static Mode ChooseMode(const JoinHashIndex& index,
+  [[nodiscard]] static Mode ChooseMode(const PipelineJoinHashIndex& index,
                                        const int64_t* filter, size_t count,
                                        BinaryOperation op, int64_t constant);
   // Both columns are contiguous, non-NULL signed INT64 vectors. Their
   // storage and the resident hash index must outlive the cursor.
   void Start(Mode mode, const JitInt64Kernels& kernel,
-             const JoinHashIndex& index, const int64_t* filter,
+             const PipelineJoinHashIndex& index, const int64_t* filter,
              const int64_t* keys, size_t count, int64_t constant);
   [[nodiscard]] size_t Next(size_t* row, size_t* accepted);
 
@@ -1081,8 +1199,8 @@ class FilteredHashProbe {
     uint64_t hash;
   };
   const JitInt64Kernels* kernel_{nullptr};
-  const JoinHashIndex* index_{nullptr};
-  JoinHashIndex::Int64Slots slots_{};
+  const PipelineJoinHashIndex* index_{nullptr};
+  PipelineJoinHashIndex::Int64Slots slots_{};
   const int64_t* filter_{nullptr};
   const int64_t* keys_{nullptr};
   size_t count_{0};
@@ -1108,7 +1226,7 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
     bool matched_any{false};
     bool has_non_safe_null{false};
     uint64_t gidx{0};
-    size_t next_entry{JoinHashIndex::kNil};
+    size_t next_entry{PipelineJoinHashIndex::kNil};
     Row row;
     RowPosition pos;
 
@@ -1117,7 +1235,7 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
       matched_any = false;
       has_non_safe_null = false;
       gidx = 0;
-      next_entry = JoinHashIndex::kNil;
+      next_entry = PipelineJoinHashIndex::kNil;
       row = Row();
       pos = RowPosition();
     }
@@ -1191,7 +1309,7 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   // Streaming in-memory probe state:
   DataChunk active_probe_chunk_;
   size_t active_probe_row_{0};
-  size_t batch_chain_cursor_{JoinHashIndex::kNil};
+  size_t batch_chain_cursor_{PipelineJoinHashIndex::kNil};
   std::vector<uint32_t> probe_match_indices_;
   std::vector<uint32_t> build_match_indices_;
   ActiveProbeRowState active_probe_state_;
@@ -1349,12 +1467,27 @@ class OocFusedHashProbeAggSink final : public PipelineSink {
 //   accumulators + bounded-memory sliding frame cursors) within `B_op`.
 class OocWindowSink final : public PipelineSink {
  public:
-  OocWindowSink(Schema input_schema, Schema output_schema,
-                std::vector<NamedExpression> outputs,
-                bool preserve_input_order = false,
-                bool spill_capable_plan = false,
-                size_t plan_memory_budget_bytes = 0,
-                bool input_partition_ordered = false);
+  explicit OocWindowSink(Schema input_schema, Schema output_schema,
+                         std::vector<NamedExpression> outputs,
+                         bool preserve_input_order = false,
+                         bool spill_capable_plan = false,
+                         size_t plan_memory_budget_bytes = 0,
+                         bool input_partition_ordered = false);
+  ~OocWindowSink() override;
+
+  [[nodiscard]] const Schema& InputSchema() const noexcept {
+    return input_schema_;
+  }
+  [[nodiscard]] const Schema& OutputSchema() const noexcept {
+    return output_schema_;
+  }
+  [[nodiscard]] const std::vector<NamedExpression>& Outputs() const noexcept {
+    return outputs_;
+  }
+  [[nodiscard]] bool TryEnableRowNumberLimit(size_t win_idx, size_t limit);
+  [[nodiscard]] std::optional<size_t> RowNumberLimit() const noexcept {
+    return row_number_limit_;
+  }
 
   void SetInputPartitionOrdered(bool ordered) noexcept {
     input_partition_ordered_ = ordered;
@@ -1401,6 +1534,8 @@ class OocWindowSink final : public PipelineSink {
   };
 
  private:
+  struct RowNumberTopKState;
+
   Status BuildGroups();
   Status AppendKeyedRow(PipelineContext* ctx, Row&& base_row, uint64_t seq,
                         const SpecGroup& group, ExternalSorter* sorter) const;
@@ -1408,6 +1543,11 @@ class OocWindowSink final : public PipelineSink {
       PipelineContext* ctx, size_t budget_bytes, bool force_spill,
       std::vector<Row>* rows, size_t* bytes_counter,
       std::unique_ptr<ExternalSorter>* sorter_out);
+  Status TransitionTopKToOoc(PipelineContext* ctx);
+  Status ConsumeRowNumberTopK(PipelineContext* ctx, const DataChunk& input,
+                              bool always_spill);
+  StatusOr<std::shared_ptr<PipelineSource>> FinalizeRowNumberTopK(
+      PipelineContext* ctx);
   Status TransitionToOoc(PipelineContext* ctx);
   Status FlushCurrentStreamPartition(PipelineContext* ctx);
 
@@ -1418,7 +1558,9 @@ class OocWindowSink final : public PipelineSink {
   bool spill_capable_plan_{false};
   size_t plan_memory_budget_bytes_{0};
   bool input_partition_ordered_{false};
+  std::optional<size_t> row_number_limit_;
   bool partition_stream_mode_{false};
+  bool row_number_topk_active_{false};
 
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
@@ -1443,6 +1585,7 @@ class OocWindowSink final : public PipelineSink {
   std::unique_ptr<ExternalSorter> cur_part_sorter_;
   std::unique_ptr<SpillableStore> streamed_output_store_;
   Status stream_flush_failure_{Status::kSuccess};
+  std::unique_ptr<RowNumberTopKState> topk_state_;
 
   std::shared_ptr<std::atomic<bool>> runtime_spilled_{
       std::make_shared<std::atomic<bool>>(false)};

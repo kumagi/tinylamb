@@ -43,9 +43,15 @@ class EmptyPipelineSource final : public PipelineSource {
 
 class ChunkVectorSource final : public PipelineSource {
  public:
-  explicit ChunkVectorSource(std::vector<DataChunk> chunks,
-                             std::string label = "ChunkVector")
-      : chunks_(std::move(chunks)), label_(std::move(label)) {
+  explicit ChunkVectorSource(
+      std::vector<DataChunk> chunks, std::string label = "ChunkVector",
+      std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard = std::nullopt,
+      std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache =
+          std::nullopt)
+      : chunks_(std::move(chunks)),
+        label_(std::move(label)),
+        guard_(std::move(guard)),
+        grant_cache_(std::move(grant_cache)) {
     uint64_t rows = 0;
     for (const DataChunk& c : chunks_) {
       rows += c.Size();
@@ -85,6 +91,8 @@ class ChunkVectorSource final : public PipelineSource {
   size_t parallel_worker_count_{1};
   std::vector<WorkerCursor> worker_cursors_;
   std::string label_;
+  std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard_;
+  std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
 };
 
 class RowVectorSource final : public PipelineSource {

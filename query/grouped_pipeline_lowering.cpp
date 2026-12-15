@@ -28,7 +28,6 @@
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/window_eval.hpp"
 #include "executor/pipeline_lowering.hpp"
-#include "executor/relational_revenue_runs.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/array_expression.hpp"
 #include "expression/binary_expression.hpp"
@@ -1195,10 +1194,6 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
           requested, budget.OpMemoryOverrideBytes(), graph.min_grant_bytes);
     }
     graph.requested_dop = std::max<size_t>(1, requested);
-  }
-  if (select.Sources().size() == 3 && select.GroupBy().size() == 3 &&
-      select.HasLimit() && select.SelectList().size() == 4) {
-    relational_detail::PlanPartitionedRevenueTopN(ctx, select, graph);
   }
   return std::optional<PipelineGraph>(std::move(graph));
 }

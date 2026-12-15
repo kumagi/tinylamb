@@ -46,9 +46,9 @@ Namespace `relational_detail`. Promotion to a real layer is an open item.
   dependency order and cycles during SQL preparation; `ExecuteQuery` resolves
   the list at runtime and repeats the cycle check as a backstop for hand-built
   statements.
-- `window_eval.*`, `window_eval_columnar.cpp`, `window_eval_internal.hpp`,
-  `explain_format.*` — window evaluation (including the columnar path),
-  EXPLAIN rendering. Run `window_spill_test` for window spill changes.
+- `window_eval.*`, `window_eval_internal.hpp`, `explain_format.*` — window
+  evaluation (including the columnar path), EXPLAIN rendering. Run
+  `window_spill_test` for window spill changes.
 - `work_table_index.{hpp,cpp}` — `WorkTableIndex`, the hash index over a
   recursive CTE's working table. `ExecuteRecursiveCte` used to answer "did an
   earlier round already produce this row?" (UNION DISTINCT recursion) with a
@@ -71,9 +71,9 @@ Namespace `relational_detail`. Promotion to a real layer is an open item.
   `IncrementalSortSource`, `OocMergeJoinSource`, `OocBandJoinSource`,
   `OocRecursiveCteSource`, `OocApplySource`, etc.).
 - `columnar_table.{hpp,cpp}`, `columnar_tlcs_fast_path.{hpp,cpp}`,
-  `fused_grouped_join*`, `typed_stream_aggregate*` — columnar intermediate
-  representation, TLCS fast path, and specialized grouped aggregation/join
-  kernels.
+  `radix_pack_helpers.hpp`, `typed_stream_aggregate*` — columnar intermediate
+  representation, TLCS fast path, radix/pack helpers, and remaining typed
+  stream aggregate kernels.
 
 ## Layering notes
 

@@ -75,13 +75,4 @@ Relation FinalizePartitionedRelation(
     std::vector<std::unique_ptr<QueryMemoryCharge>>* survivor_charges =
         nullptr);
 
-StatusOr<std::optional<Relation>> TryRunKeyFiberUnorderedLimitAggregate(
-    const PartitionedColumnarAggRequest& req, const KeyProjectionMap& km);
-
-StatusOr<std::optional<Relation>> TryRunQuotientBucketHeavyHittersTopK(
-    const PartitionedColumnarAggRequest& req, const KeyProjectionMap& km);
-
-StatusOr<std::optional<Relation>> TryRunZippyTopKAggregate(
-    const PartitionedColumnarAggRequest& req, const KeyProjectionMap& km);
-
 }  // namespace tinylamb::relational_detail::partitioned_detail

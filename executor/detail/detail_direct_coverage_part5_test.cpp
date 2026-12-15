@@ -34,7 +34,6 @@
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/ooc/external_sorter.hpp"
 #include "executor/detail/ooc/recursive_partitioner.hpp"
-#include "executor/detail/partitioned_aggregate_internal.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/planning_heuristics.hpp"
 #include "executor/detail/relation.hpp"
@@ -1927,7 +1926,7 @@ TEST(ExecutorDetailDirectPart5Test,
   // Exercise FilteredHashProbe::ChooseMode across all BinaryOperations and
   // selectivity/transition regimes.
   {
-    JoinHashIndex empty_idx;
+    PipelineJoinHashIndex empty_idx;
     std::vector<int64_t> sparse(128, 0);
     sparse[0] = 5;
     std::vector<int64_t> alt(128, 0);
@@ -3466,28 +3465,13 @@ TEST(ExecutorDetailDirectPart5Test,
   ASSERT_SUCCESS(ro.PreCommit());
 }
 
-TEST(ExecutorDetailDirectPart5Test,
-     DirectParallelTableScanPostFilterAndTopKQuotientCoverage) {
-  using relational_detail::BuildKeyProjectionMap;
-  using relational_detail::ColAggKind;
-  using relational_detail::ColAggSpec;
-  using relational_detail::ColGroupKeySpec;
-  using relational_detail::ColKeyKind;
-  using relational_detail::ColumnarOrderBinding;
-  using relational_detail::ColumnarPredicateSet;
+TEST(ExecutorDetailDirectPart5Test, DirectParallelTableScanPostFilterCoverage) {
   using relational_detail::CompiledScanFilter;
-  using relational_detail::CompilePredicatesFromExpressions;
   using relational_detail::CompileScanFilter;
   using relational_detail::CteMap;
   using relational_detail::FilterCompileEnv;
-  using relational_detail::KeyProjectionMap;
-  using relational_detail::OutputSlotBinding;
-  using relational_detail::PartitionedColumnarAggRequest;
   using relational_detail::Relation;
   using relational_detail::TryParallelTableScan;
-  using relational_detail::UtcTimestampTruncUnit;
-  using relational_detail::partitioned_detail::
-      TryRunQuotientBucketHeavyHittersTopK;
 
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("p5_pts_topk_" + RandomString()));
@@ -3497,16 +3481,9 @@ TEST(ExecutorDetailDirectPart5Test,
        Column("d", ValueType::kDouble), Column("tag", ValueType::kVarChar),
        Column("extra", ValueType::kVarChar),
        Column("unused", ValueType::kInt64)});
-  const Schema topk_schema(
-      "tk", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64),
-             Column("ts_str", ValueType::kVarChar),
-             Column("tag", ValueType::kVarChar),
-             Column("tag_raw", ValueType::kVarChar),
-             Column("w", ValueType::kDouble)});
   {
     TransactionContext w = db->BeginContext();
     ASSERT_SUCCESS(db->CreateTable(w, pts_schema).GetStatus());
-    ASSERT_SUCCESS(db->CreateTable(w, topk_schema).GetStatus());
     ASSERT_SUCCESS(
         db->CreateTable(
               w, Schema("f3", {Column("id", ValueType::kInt64,
@@ -3528,7 +3505,6 @@ TEST(ExecutorDetailDirectPart5Test,
                                Column("payload", ValueType::kVarChar)}))
             .GetStatus());
     ASSIGN_OR_ASSERT_FAIL(Table, pts, db->GetTable(w, "pts"));
-    ASSIGN_OR_ASSERT_FAIL(Table, tk, db->GetTable(w, "tk"));
     ASSIGN_OR_ASSERT_FAIL(Table, f3, db->GetTable(w, "f3"));
     ASSIGN_OR_ASSERT_FAIL(Table, m3, db->GetTable(w, "m3"));
     ASSIGN_OR_ASSERT_FAIL(Table, s3, db->GetTable(w, "s3"));
@@ -3543,21 +3519,6 @@ TEST(ExecutorDetailDirectPart5Test,
                                          : "xyz_val_" + std::to_string(i % 8)),
                       Value("extra_" + std::to_string(i % 15)), Value(i * 2)}))
               .GetStatus());
-    }
-    for (int64_t i = 0; i < 1600; ++i) {
-      std::string timestamp = std::format("2024-05-01 {:02}:{:02}:{:02}",
-                                          (i / 60) % 24, i % 60, (i * 7) % 60);
-      Value tag =
-          (i % 31 == 0) ? Value() : Value("dict_" + std::to_string(i % 12));
-      Value tag_raw =
-          (i % 37 == 0)
-              ? Value()
-              : Value((i % 29 == 0) ? "" : "raw_" + std::to_string(i % 350));
-      ASSERT_SUCCESS(tk.Insert(w.txn_, Row({Value(i), Value(i * 3),
-                                            Value(std::move(timestamp)),
-                                            std::move(tag), std::move(tag_raw),
-                                            Value(i % 5 == 0 ? -1.0 : 2.0)}))
-                         .GetStatus());
     }
     for (int64_t k = 1; k <= 32; ++k) {
       ASSERT_SUCCESS(
@@ -3582,7 +3543,6 @@ TEST(ExecutorDetailDirectPart5Test,
   {
     TransactionContext c = db->BeginContext();
     ASSERT_SUCCESS(db->CompactTableToTlcs(c, "pts", false, false));
-    ASSERT_SUCCESS(db->CompactTableToTlcs(c, "tk", false, false));
     ASSERT_SUCCESS(db->CompactTableToTlcs(c, "f3", false, false));
     ASSERT_SUCCESS(c.PreCommit());
   }
@@ -3612,138 +3572,7 @@ TEST(ExecutorDetailDirectPart5Test,
     ASSERT_SUCCESS(err);
   }
 
-  // 2. TryRunQuotientBucketHeavyHittersTopK: single varchar (dict + raw +
-  // null),
-  //    near_unique (with & without preds), and 3-key UTC date_part_jit.
-  {
-    ASSIGN_OR_ASSERT_FAIL(Table, tk_tbl, db->GetTable(ro, "tk"));
-    const auto tlcs = tk_tbl.GetBackingTlcsStore();
-    ASSERT_NE(tlcs, nullptr);
-
-    const auto make_slot = [](OutputSlotBinding::Kind kind, size_t idx) {
-      OutputSlotBinding b;
-      b.kind = kind;
-      b.index = idx;
-      return b;
-    };
-    const auto k1_exp = ColumnValueExp("k1");
-    const auto k2_exp = ColumnValueExp("k2");
-    const auto ts_exp = ColumnValueExp("ts_str");
-    const auto tag_exp = ColumnValueExp("tag");
-    const auto tag_raw_exp = ColumnValueExp("tag_raw");
-    const auto count_exp =
-        AggregateExpressionExp(AggregationType::kCount, nullptr);
-
-    const Expression pred_exp =
-        BinaryExpressionExp(ColumnValueExp("w"), BinaryOperation::kGreaterThan,
-                            ConstantValueExp(Value(0.0)));
-    const std::array<slot_t, 6> slots{0, 1, 2, 3, 4, 5};
-    ColumnarPredicateSet preds;
-    ASSERT_TRUE(CompilePredicatesFromExpressions(
-        {pred_exp}, {}, *tlcs, topk_schema, slots, topk_schema, &preds));
-    ColAggSpec count_spec;
-    count_spec.expr = &count_exp->AsAggregateExpression();
-    count_spec.kind = ColAggKind::kCountStar;
-    const std::vector<ColAggSpec> aggs{count_spec};
-    const std::vector<ColumnarOrderBinding> order_bindings{ColumnarOrderBinding{
-        .binding = make_slot(OutputSlotBinding::Kind::kAgg, 0),
-        .order = SortKeyOrder(false, false, Collation::kNone)}};
-
-    auto run_topk = [&](const std::vector<ColGroupKeySpec>& ks,
-                        const std::vector<uint32_t>& blocks,
-                        const ColumnarPredicateSet& pset,
-                        const SelectStatement& stmt,
-                        const std::vector<OutputSlotBinding>& emits) {
-      ASSIGN_OR_ASSERT_FAIL(KeyProjectionMap, km,
-                            BuildKeyProjectionMap(*tlcs, blocks, ks));
-      const PartitionedColumnarAggRequest req{
-          .stmt = stmt,
-          .tlcs = tlcs,
-          .qualified_schema = topk_schema,
-          .table_schema = topk_schema,
-          .preds = pset,
-          .candidate_blocks = blocks,
-          .key_specs = ks,
-          .agg_specs = aggs,
-          .positional_having = {},
-          .emit_bindings = emits,
-          .order_bindings = order_bindings,
-          .fold_cache_key = "",
-          .scan_begin = std::chrono::steady_clock::now()};
-      auto res = TryRunQuotientBucketHeavyHittersTopK(req, km);
-      ASSERT_TRUE(res.HasValue());
-    };
-
-    const std::vector<uint32_t> blk20(20, 0);
-    const std::vector<uint32_t> blk512(512, 0);
-
-    // (a) Single dict VarChar key & single raw VarChar key.
-    for (int col : {3, 4}) {
-      for (bool with_preds : {false, true}) {
-        SelectStatement stmt;
-        stmt.SetLimit(5);
-        stmt.SetSelectList(
-            {{col == 3 ? "tag" : "tag_raw", col == 3 ? tag_exp : tag_raw_exp},
-             {"c", count_exp}});
-        stmt.SetGroupBy({col == 3 ? tag_exp : tag_raw_exp});
-        std::vector<ColGroupKeySpec> ks(1);
-        ks[0].kind = ColKeyKind::kColVarChar;
-        ks[0].full_col = static_cast<slot_t>(col);
-        ks[0].original_expr_str = (col == 3) ? "tag" : "tag_raw";
-        run_topk(ks, blk20, with_preds ? preds : ColumnarPredicateSet{}, stmt,
-                 {make_slot(OutputSlotBinding::Kind::kKey, 0),
-                  make_slot(OutputSlotBinding::Kind::kAgg, 0)});
-      }
-    }
-
-    // (b) near_unique numeric pair with >= 512 blocks (unfiltered & filtered).
-    for (bool with_preds : {false, true}) {
-      SelectStatement stmt;
-      stmt.SetLimit(5);
-      stmt.SetSelectList({{"k1", k1_exp}, {"k2", k2_exp}, {"c", count_exp}});
-      stmt.SetGroupBy({k1_exp, k2_exp});
-      std::vector<ColGroupKeySpec> ks(2);
-      ks[0].kind = ColKeyKind::kColInt64;
-      ks[0].full_col = 0;
-      ks[0].original_expr_str = "k1";
-      ks[1].kind = ColKeyKind::kColInt64;
-      ks[1].full_col = 1;
-      ks[1].original_expr_str = "k2";
-      run_topk(ks, blk512, with_preds ? preds : ColumnarPredicateSet{}, stmt,
-               {make_slot(OutputSlotBinding::Kind::kKey, 0),
-                make_slot(OutputSlotBinding::Kind::kKey, 1),
-                make_slot(OutputSlotBinding::Kind::kAgg, 0)});
-    }
-
-    // (c) 3-key UTC extract + date_part_jit with >= 512 blocks.
-    {
-      SelectStatement stmt;
-      stmt.SetLimit(5);
-      stmt.SetSelectList({{"k1", k1_exp},
-                          {"ts", ts_exp},
-                          {"tag", tag_raw_exp},
-                          {"c", count_exp}});
-      stmt.SetGroupBy({k1_exp, ts_exp, tag_raw_exp});
-      std::vector<ColGroupKeySpec> ks(3);
-      ks[0].kind = ColKeyKind::kColInt64;
-      ks[0].full_col = 0;
-      ks[0].original_expr_str = "k1";
-      ks[1].kind = ColKeyKind::kUtcTimestampExtract;
-      ks[1].full_col = 2;
-      ks[1].trunc_unit = UtcTimestampTruncUnit::kHour;
-      ks[1].original_expr_str = "EXTRACT(HOUR FROM ts_str)";
-      ks[2].kind = ColKeyKind::kColVarChar;
-      ks[2].full_col = 4;
-      ks[2].original_expr_str = "tag_raw";
-      run_topk(ks, blk512, ColumnarPredicateSet{}, stmt,
-               {make_slot(OutputSlotBinding::Kind::kKey, 0),
-                make_slot(OutputSlotBinding::Kind::kKey, 1),
-                make_slot(OutputSlotBinding::Kind::kKey, 2),
-                make_slot(OutputSlotBinding::Kind::kAgg, 0)});
-    }
-  }
-
-  // 3. Star join dimension payload append & replace (`build_input.cpp`).
+  // 2. Star join dimension payload append & replace (`build_input.cpp`).
   for (std::string_view sql : {
            "SELECT f.id, m.mv, s.payload "
            "FROM f3 f JOIN m3 m ON f.mk = m.pk "
@@ -3760,24 +3589,12 @@ TEST(ExecutorDetailDirectPart5Test,
 
 TEST(ExecutorDetailDirectPart5Test,
      ParallelTableScanDirectTlcsStreamAndEdgePathsCoverage) {
-  using relational_detail::BuildKeyProjectionMap;
-  using relational_detail::ColAggKind;
-  using relational_detail::ColAggSpec;
-  using relational_detail::ColGroupKeySpec;
-  using relational_detail::ColKeyKind;
-  using relational_detail::ColumnarOrderBinding;
-  using relational_detail::ColumnarPredicateSet;
   using relational_detail::CompiledScanFilter;
   using relational_detail::CompileScanFilter;
   using relational_detail::CteMap;
   using relational_detail::FilterCompileEnv;
-  using relational_detail::KeyProjectionMap;
-  using relational_detail::OutputSlotBinding;
-  using relational_detail::PartitionedColumnarAggRequest;
   using relational_detail::Relation;
   using relational_detail::TryParallelTableScan;
-  using relational_detail::partitioned_detail::
-      TryRunQuotientBucketHeavyHittersTopK;
 
   const std::string db_name = "p5_pts_iv_" + RandomString();
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
@@ -3788,15 +3605,11 @@ TEST(ExecutorDetailDirectPart5Test,
        Column("d", ValueType::kDouble), Column("dt", ValueType::kDate),
        Column("tag", ValueType::kVarChar), Column("extra", ValueType::kVarChar),
        Column("unused", ValueType::kInt64)});
-  const Schema nu_sc("tknu", {Column("k1", ValueType::kInt64),
-                              Column("k2", ValueType::kInt64)});
 
   {
     TransactionContext w = db->BeginContext();
     ASSERT_SUCCESS(db->CreateTable(w, proj_sc).GetStatus());
-    ASSERT_SUCCESS(db->CreateTable(w, nu_sc).GetStatus());
     ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(w, "ptiv"));
-    ASSIGN_OR_ASSERT_FAIL(Table, nutbl, db->GetTable(w, "tknu"));
 
     for (int64_t i = 0; i < 16384; ++i) {
       Value v_id = (i % 41 == 0) ? Value() : Value(i % 40);
@@ -3819,16 +3632,7 @@ TEST(ExecutorDetailDirectPart5Test,
                                              Value(i * 3)}))
                          .GetStatus());
     }
-    for (int64_t i = 0; i < 16500; ++i) {
-      ASSERT_SUCCESS(
-          nutbl.Insert(w.txn_, Row({Value(i), Value(i * 3)})).GetStatus());
-    }
     ASSERT_SUCCESS(w.PreCommit());
-  }
-  {
-    TransactionContext c = db->BeginContext();
-    ASSERT_SUCCESS(db->CompactTableToTlcs(c, "tknu", false, false));
-    ASSERT_SUCCESS(c.PreCommit());
   }
 
   SqlEngine engine(*db);
@@ -3990,64 +3794,7 @@ TEST(ExecutorDetailDirectPart5Test,
     }
   }
 
-  // 2. near_unique TopK quotient sieve across 8 distinct TLCS blocks.
-  {
-    ASSIGN_OR_ASSERT_FAIL(Table, nutbl, db->GetTable(ro, "tknu"));
-    const auto tlcs = nutbl.GetBackingTlcsStore();
-    ASSERT_NE(tlcs, nullptr);
-    const uint32_t nb = tlcs->BlockCount();
-    std::vector<uint32_t> blocks(512, 0);
-    for (size_t i = 0; i < 512; ++i) {
-      blocks[i] = static_cast<uint32_t>((i / 64) % nb);
-    }
-    const auto k1_exp = ColumnValueExp("k1");
-    const auto k2_exp = ColumnValueExp("k2");
-    const auto count_exp =
-        AggregateExpressionExp(AggregationType::kCount, nullptr);
-    SelectStatement stmt;
-    stmt.SetLimit(5);
-    stmt.SetSelectList({{"k1", k1_exp}, {"k2", k2_exp}, {"c", count_exp}});
-    stmt.SetGroupBy({k1_exp, k2_exp});
-    std::vector<ColGroupKeySpec> ks(2);
-    ks[0].kind = ColKeyKind::kColInt64;
-    ks[0].full_col = 0;
-    ks[0].original_expr_str = "k1";
-    ks[1].kind = ColKeyKind::kColInt64;
-    ks[1].full_col = 1;
-    ks[1].original_expr_str = "k2";
-    ColAggSpec count_spec;
-    count_spec.expr = &count_exp->AsAggregateExpression();
-    count_spec.kind = ColAggKind::kCountStar;
-    OutputSlotBinding b0, b1, b2;
-    b0.kind = OutputSlotBinding::Kind::kKey;
-    b0.index = 0;
-    b1.kind = OutputSlotBinding::Kind::kKey;
-    b1.index = 1;
-    b2.kind = OutputSlotBinding::Kind::kAgg;
-    b2.index = 0;
-    const std::vector<ColumnarOrderBinding> ob{ColumnarOrderBinding{
-        .binding = b2, .order = SortKeyOrder(false, false, Collation::kNone)}};
-    ASSIGN_OR_ASSERT_FAIL(KeyProjectionMap, km,
-                          BuildKeyProjectionMap(*tlcs, blocks, ks));
-    const PartitionedColumnarAggRequest req{
-        .stmt = stmt,
-        .tlcs = tlcs,
-        .qualified_schema = nu_sc,
-        .table_schema = nu_sc,
-        .preds = {},
-        .candidate_blocks = blocks,
-        .key_specs = ks,
-        .agg_specs = {count_spec},
-        .positional_having = {},
-        .emit_bindings = {b0, b1, b2},
-        .order_bindings = ob,
-        .fold_cache_key = "",
-        .scan_begin = std::chrono::steady_clock::now()};
-    auto res = TryRunQuotientBucketHeavyHittersTopK(req, km);
-    ASSERT_TRUE(res.HasValue());
-  }
-
-  // 3. OOC Window Sink: RANGE kOffsetPreceding/Following with DOUBLE NaN,
+  // 2. OOC Window Sink: RANGE kOffsetPreceding/Following with DOUBLE NaN,
   //    0 offset, INTERVAL 0 DAY, and invalid VARCHAR order key error.
   for (std::string_view sql : {
            "SELECT SUM(k) OVER (ORDER BY d RANGE BETWEEN 5.0 PRECEDING AND "

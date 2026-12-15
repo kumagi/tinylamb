@@ -20,9 +20,9 @@
 #include "common/platform/process.hpp"
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/detail/analytics_factorized_join.hpp"
 #include "executor/detail/columnar_table.hpp"
 #include "executor/detail/expression_eval.hpp"
+#include "executor/detail/radix_pack_helpers.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/subquery_runtime.hpp"
@@ -183,6 +183,53 @@ Column ProjectionExpressionColumn(std::string_view name,
       result.SetInterval(constant.IsInterval());
       result.SetTextDomain(expression->AsConstantValue().GetTextDomain());
       return result;
+    }
+  }
+  if (expression->Type() == TypeTag::kAggregateExp) {
+    const auto& agg = expression->AsAggregateExpression();
+    switch (agg.GetType()) {
+      case AggregationType::kCount:
+      case AggregationType::kCountIf:
+      case AggregationType::kApproxCountDistinct:
+      case AggregationType::kBitAnd:
+      case AggregationType::kBitOr:
+      case AggregationType::kBitXor:
+      case AggregationType::kLogicalAnd:
+      case AggregationType::kLogicalOr:
+        return Column(name, ValueType::kInt64);
+      case AggregationType::kStringAgg:
+        return Column(name, ValueType::kVarChar);
+      case AggregationType::kArrayAgg:
+        return Column(name, ValueType::kArray);
+      case AggregationType::kMin:
+      case AggregationType::kMax:
+      case AggregationType::kAnyValue:
+        if (agg.Child()) {
+          return ProjectionExpressionColumn(name, agg.Child(), schema);
+        }
+        break;
+      case AggregationType::kSum:
+        if (agg.Child()) {
+          Column child_col =
+              ProjectionExpressionColumn(name, agg.Child(), schema);
+          if (child_col.Type() == ValueType::kInt64 ||
+              child_col.Type() == ValueType::kDouble ||
+              child_col.Type() == ValueType::kNumeric) {
+            return child_col;
+          }
+        }
+        break;
+      case AggregationType::kAvg:
+        if (agg.Child()) {
+          Column child_col =
+              ProjectionExpressionColumn(name, agg.Child(), schema);
+          if (child_col.Type() == ValueType::kNumeric) {
+            return child_col;
+          }
+        }
+        return Column(name, ValueType::kDouble);
+      default:
+        break;
     }
   }
   return Column(name, ValueType::kNull);

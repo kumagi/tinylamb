@@ -63,35 +63,6 @@ namespace tinylamb::relational_detail {
            aggregate.Child()->AsColumnValue().GetColumnName().name == "*"));
 }
 
-[[nodiscard]] size_t ParseDictPartitionMinDomain(std::string_view text);
-
-StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
-    const LSTableStore& store, const TypedAggregationPlan& plan,
-    const SelectStatement& stmt, const Expression& having_expr,
-    const std::vector<slot_t>& proj_to_full,
-    const std::vector<ValueType>& proj_types,
-    const std::vector<uint8_t>& proj_unsigned, const Schema& qualified_schema,
-    const Schema& table_schema, bool direct_children,
-    const RuntimeFilterGroup* stream_runtime_filter,
-    const PrebuiltMembershipPredicate* stream_prebuilt_membership,
-    size_t worker_count, ExecutionRuntime* runtime, bool publish_lstable_marker,
-    const std::string& fold_cache_key,
-    std::chrono::steady_clock::time_point scan_begin);
-
-StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
-    const LSTableStore& store, const TypedAggregationPlan& plan,
-    const SelectStatement& stmt, const Expression& having_expr,
-    TransactionContext& context, const CteMap& ctes,
-    const std::vector<slot_t>& proj_to_full,
-    const std::vector<ValueType>& proj_types,
-    const std::vector<uint8_t>& proj_unsigned, const Schema& qualified_schema,
-    const Schema& table_schema, bool direct_children,
-    const RuntimeFilterGroup* stream_runtime_filter,
-    const PrebuiltMembershipPredicate* stream_prebuilt_membership,
-    size_t worker_count, ExecutionRuntime* runtime, bool publish_lstable_marker,
-    const std::string& fold_cache_key,
-    std::chrono::steady_clock::time_point scan_begin);
-
 inline void NeumaierAdd(double& sum, double& comp, double value) noexcept {
   const double next = sum + value;
   if (std::isfinite(next)) {
@@ -2320,48 +2291,6 @@ inline StatusOr<std::vector<Value>> EvaluateDependentKeys(
   }
   return results;
 }
-
-struct DictionaryCaseInput {
-  std::vector<TypedFilterCompare> conditions;
-  Value otherwise;
-};
-
-std::shared_ptr<const LSTableStore> SnapshotColumnStore(
-    TransactionContext& context, const Table& table,
-    const std::vector<slot_t>& projection, size_t column_count,
-    bool allow_lazy_build = true);
-
-StatusOr<std::optional<Relation>> TryUniqueGroupLimit(
-    const LSTableStore& store, const TypedAggregationPlan& plan,
-    const SelectStatement& statement, const std::vector<slot_t>& projection,
-    const Schema& schema, ExecutionRuntime* runtime);
-
-StatusOr<std::optional<Relation>> TryPartitionedNumericTopN(
-    const LSTableStore& store, const TypedAggregationPlan& plan,
-    const SelectStatement& statement, const std::vector<slot_t>& projection,
-    const Schema& schema, ExecutionRuntime* runtime);
-
-StatusOr<std::optional<Relation>> TryDirectDictDisjScalarAggregate(
-    const LSTableStore& store, const TypedAggregationPlan& plan,
-    const SelectStatement& statement, const std::vector<slot_t>& projection,
-    const Schema& schema, ExecutionRuntime* runtime);
-
-StatusOr<std::optional<Relation>> TryDictionaryAggregate(
-    const LSTableStore& store, const TypedAggregationPlan& plan,
-    const SelectStatement& statement, const std::vector<slot_t>& projection,
-    const Schema& schema, ExecutionRuntime* runtime,
-    const std::function<StatusOr<Value>(size_t)>* transform_key = nullptr,
-    const UtcTimestampTruncUnit* temporal_unit = nullptr);
-
-StatusOr<std::optional<Relation>> TryCompositeDictionaryAggregate(
-    const LSTableStore& store, const TypedAggregationPlan& plan,
-    const SelectStatement& statement, const std::vector<slot_t>& projection,
-    const Schema& schema, ExecutionRuntime* runtime,
-    const std::vector<std::function<StatusOr<Value>(size_t)>>* transforms =
-        nullptr,
-    const std::vector<std::optional<DictionaryCaseInput>>* cases = nullptr,
-    const std::vector<std::optional<UtcTimestampTruncUnit>>* extracts = nullptr,
-    bool require_selective = false);
 
 inline uint32_t ReadDictionaryCode(const LSTableColumnDictionary& dictionary,
                                    size_t row) noexcept {

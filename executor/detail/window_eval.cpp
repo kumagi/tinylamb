@@ -20,6 +20,7 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -6575,14 +6576,49 @@ Status ComputeWindowColumns(
   return Status::kSuccess;
 }
 
-Status TryRunFusedPrefixWindows(
+namespace {
+
+struct ColumnarWindowOutputCol {
+  bool is_fixed{false};
+  ValueType fixed_type{ValueType::kNull};
+  bool fixed_can_null{false};
+  size_t charged_bytes{0};
+  std::vector<int64_t> ints;
+  std::vector<double> doubles;
+  std::vector<uint8_t> nulls;
+  std::vector<Value> values;
+
+  void StoreAt(size_t row_idx, Value&& val) {
+    if (!is_fixed) {
+      values[row_idx] = std::move(val);
+      return;
+    }
+    if (val.IsNull()) {
+      if (fixed_can_null) {
+        nulls[row_idx] = 1;
+      }
+      return;
+    }
+    if (fixed_can_null) {
+      nulls[row_idx] = 0;
+    }
+    if (fixed_type == ValueType::kDouble) {
+      doubles[row_idx] = val.value.double_value;
+    } else {
+      ints[row_idx] = val.value.int_value;
+    }
+  }
+};
+
+template <typename PrepareFn, typename EmitFn, typename ResetFn>
+Status TryRunFusedPrefixWindowsWithEmit(
     TransactionContext& context,
     std::span<const WindowFunctionCallExpression* const> win_nodes,
     std::vector<Row>& rows, const Schema& base_schema, const Scope* outer,
     const CteMap& ctes, bool uniform_cell_types,
     std::unordered_map<std::string, WindowOrderLayout>& layouts,
-    std::vector<WindowColTypeSummary>& final_types,
-    std::vector<std::vector<Value>>* computed, bool* fused_done,
+    std::vector<WindowColTypeSummary>& final_types, PrepareFn&& prepare_outputs,
+    EmitFn&& emit_output, ResetFn&& reset_outputs, bool* fused_done,
     QueryMemoryCharge* working_charge) {
   *fused_done = false;
   const size_t win_count = win_nodes.size();
@@ -6617,13 +6653,7 @@ Status TryRunFusedPrefixWindows(
       WindowOrderLayout, built_layout,
       (BuildWindowOrderLayout(*win_nodes[0], rows, runtime, std::nullopt,
                               need_order_values, need_peer_end)));
-  if (computed != nullptr) {
-    computed->resize(win_count);
-    for (size_t w = 0; w < win_count; ++w) {
-      (*computed)[w].resize(n);
-    }
-  }
-  const size_t base_width = base_schema.ColumnCount();
+  prepare_outputs(win_count, n);
   const size_t fused_workers =
       (n < 1024 || built_layout.partitions.size() <= 1)
           ? 1
@@ -6660,15 +6690,7 @@ Status TryRunFusedPrefixWindows(
             *win_nodes[w], rows, *prefix_slots[w], ordered, partition.peer_end,
             base_schema, uniform_cell_types, [&](size_t row_idx, Value&& val) {
               summary.Observe(val);
-              if (computed != nullptr) {
-                (*computed)[w][row_idx] = std::move(val);
-              } else {
-                auto& vals = rows[row_idx].values_;
-                if (w == 0) {
-                  vals.reserve(base_width + win_count);
-                }
-                vals.push_back(std::move(val));
-              }
+              emit_output(w, row_idx, std::move(val));
             });
         if (!eval_result.HasValue()) {
           if (p < error_partitions[w][worker]) {
@@ -6688,23 +6710,7 @@ Status TryRunFusedPrefixWindows(
     RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   }
   if (any_unhandled.load(std::memory_order_relaxed)) {
-    if (computed != nullptr) {
-      for (size_t w = 0; w < win_count; ++w) {
-        (*computed)[w].clear();
-      }
-    } else {
-      const size_t append_workers =
-          n < 4096 ? 1 : ParallelWorkerCount(n / 2048);
-      RETURN_IF_FAIL(RunParallelTasks(append_workers, [&](size_t worker) {
-        const size_t begin = n * worker / append_workers;
-        const size_t end = n * (worker + 1) / append_workers;
-        for (size_t r = begin; r < end; ++r) {
-          if (rows[r].values_.size() > base_width) {
-            rows[r].values_.resize(base_width);
-          }
-        }
-      }));
-    }
+    RETURN_IF_FAIL(reset_outputs());
     layouts.emplace(first_layout_key, std::move(built_layout));
     return Status::kSuccess;
   }
@@ -6720,6 +6726,64 @@ Status TryRunFusedPrefixWindows(
   }
   *fused_done = true;
   return Status::kSuccess;
+}
+
+}  // namespace
+
+Status TryRunFusedPrefixWindows(
+    TransactionContext& context,
+    std::span<const WindowFunctionCallExpression* const> win_nodes,
+    std::vector<Row>& rows, const Schema& base_schema, const Scope* outer,
+    const CteMap& ctes, bool uniform_cell_types,
+    std::unordered_map<std::string, WindowOrderLayout>& layouts,
+    std::vector<WindowColTypeSummary>& final_types,
+    std::vector<std::vector<Value>>* computed, bool* fused_done,
+    QueryMemoryCharge* working_charge) {
+  const size_t base_width = base_schema.ColumnCount();
+  const size_t win_count = win_nodes.size();
+  const size_t n = rows.size();
+  return TryRunFusedPrefixWindowsWithEmit(
+      context, win_nodes, rows, base_schema, outer, ctes, uniform_cell_types,
+      layouts, final_types,
+      [&](size_t wc, size_t row_count) {
+        if (computed != nullptr) {
+          computed->resize(wc);
+          for (size_t w = 0; w < wc; ++w) {
+            (*computed)[w].resize(row_count);
+          }
+        }
+      },
+      [&](size_t w, size_t row_idx, Value&& val) {
+        if (computed != nullptr) {
+          (*computed)[w][row_idx] = std::move(val);
+        } else {
+          auto& vals = rows[row_idx].values_;
+          if (w == 0) {
+            vals.reserve(base_width + win_count);
+          }
+          vals.push_back(std::move(val));
+        }
+      },
+      [&]() -> Status {
+        if (computed != nullptr) {
+          for (size_t w = 0; w < win_count; ++w) {
+            (*computed)[w].clear();
+          }
+          return Status::kSuccess;
+        }
+        const size_t append_workers =
+            n < 4096 ? 1 : ParallelWorkerCount(n / 2048);
+        return RunParallelTasks(append_workers, [&](size_t worker) {
+          const size_t begin = n * worker / append_workers;
+          const size_t end = n * (worker + 1) / append_workers;
+          for (size_t r = begin; r < end; ++r) {
+            if (rows[r].values_.size() > base_width) {
+              rows[r].values_.resize(base_width);
+            }
+          }
+        });
+      },
+      fused_done, working_charge);
 }
 
 namespace {
@@ -7512,6 +7576,807 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
                                            replacements, windows.size(),
                                            std::move(window_output), &result));
   return result;
+}
+
+namespace {
+
+Status AssembleColumnarWindowOutput(
+    Relation&& input, std::span<const size_t> kept_slots,
+    std::vector<Column> extended_columns, bool propagated_uniform,
+    const std::function<void(size_t chunk_idx, size_t row_off,
+                             size_t chunk_rows, ColumnarChunk* dst_chunk)>&
+        append_win_cols,
+    Relation* out, QueryMemoryCharge* win_output_charge = nullptr) {
+  const bool can_move_src =
+      input.columnar != nullptr && input.columnar.use_count() == 1;
+  const auto& src_table = *input.columnar;
+  ColumnarTable* mut_src_table =
+      can_move_src ? const_cast<ColumnarTable*>(input.columnar.get()) : nullptr;
+  const bool reuse_src_charge = can_move_src &&
+                                mut_src_table->memory_charge != nullptr &&
+                                mut_src_table->memory_charge.use_count() == 1;
+  const bool keepalive_src_charge =
+      !can_move_src && src_table.memory_charge != nullptr;
+  auto out_table = std::make_shared<ColumnarTable>();
+  if (can_move_src) {
+    out_table->keepalives = std::move(mut_src_table->keepalives);
+  } else {
+    out_table->keepalives.reserve(src_table.keepalives.size() + 1);
+    for (const auto& owner : src_table.keepalives) {
+      if (owner != nullptr) {
+        out_table->keepalives.push_back(owner);
+      }
+    }
+    out_table->AppendKeepalive(input.columnar);
+  }
+  const auto nonempty_chunks = static_cast<size_t>(std::ranges::count_if(
+      src_table.chunks,
+      [](const ColumnarChunk& chunk) { return chunk.rows != 0; }));
+  out_table->chunks.reserve(nonempty_chunks);
+
+  std::vector<size_t> ref_counts;
+  // kept_slots indexes chunk columns directly below; a slot at or past a
+  // chunk's width would be an out-of-bounds read/write, so reject ragged
+  // input up front instead of guarding each use.
+  for (const ColumnarChunk& chunk : src_table.chunks) {
+    if (chunk.rows == 0) {
+      continue;
+    }
+    for (const size_t s : kept_slots) {
+      if (s >= chunk.columns.size()) {
+        return StatusError(StatusCode::kCorrupt,
+                           "window kept slot exceeds chunk column count");
+      }
+    }
+  }
+  size_t row_off = 0;
+  size_t added_win_bytes = 0;
+  for (size_t ci = 0; ci < src_table.chunks.size(); ++ci) {
+    const ColumnarChunk& src_chunk = src_table.chunks[ci];
+    if (src_chunk.rows == 0) {
+      continue;
+    }
+    ColumnarChunk dst_chunk;
+    dst_chunk.rows = src_chunk.rows;
+    dst_chunk.columns.resize(extended_columns.size());
+    if (can_move_src) {
+      ColumnarChunk& mut_chunk = mut_src_table->chunks[ci];
+      dst_chunk.string_arena = std::move(mut_chunk.string_arena);
+      dst_chunk.keepalives = std::move(mut_chunk.keepalives);
+      ref_counts.assign(mut_chunk.columns.size(), 0);
+      for (size_t s : kept_slots) {
+        if (s < ref_counts.size()) {
+          ++ref_counts[s];
+        }
+      }
+      for (size_t k = 0; k < kept_slots.size(); ++k) {
+        const size_t s = kept_slots[k];
+        dst_chunk.RetainColumnOwners(mut_chunk.columns[s]);
+        if (--ref_counts[s] == 0) {
+          dst_chunk.columns[k] = std::move(mut_chunk.columns[s]);
+        } else {
+          dst_chunk.columns[k] = mut_chunk.columns[s];
+        }
+      }
+    } else {
+      for (size_t k = 0; k < kept_slots.size(); ++k) {
+        dst_chunk.columns[k] = src_chunk.columns[kept_slots[k]];
+      }
+    }
+    append_win_cols(ci, row_off, src_chunk.rows, &dst_chunk);
+    if (keepalive_src_charge) {
+      added_win_bytes = SaturatingAddWindowBytes(
+          added_win_bytes, dst_chunk.string_arena != nullptr
+                               ? dst_chunk.string_arena->allocated_bytes
+                               : 0);
+      for (size_t wc = kept_slots.size(); wc < dst_chunk.columns.size(); ++wc) {
+        added_win_bytes = SaturatingAddWindowBytes(
+            added_win_bytes, dst_chunk.columns[wc].EstimatedBytes());
+      }
+    }
+    row_off += src_chunk.rows;
+    out_table->total_rows += dst_chunk.rows;
+    out_table->chunks.push_back(std::move(dst_chunk));
+  }
+
+  CopyExecutionStats(out, input);
+  out->schema = Schema(input.schema.Name(), std::move(extended_columns));
+
+  const size_t pre_win_bytes =
+      win_output_charge != nullptr ? win_output_charge->DetachBytes() : 0;
+  std::shared_ptr<QueryMemoryCharge> out_charge;
+  if (reuse_src_charge) {
+    const size_t out_est = out_table->EstimatedBytes();
+    const size_t src_bytes = mut_src_table->memory_charge->Bytes();
+    const size_t combined = SaturatingAddWindowBytes(src_bytes, pre_win_bytes);
+    if (out_est > combined) {
+      if (!mut_src_table->memory_charge->TryAdd(out_est - combined)) {
+        if (pre_win_bytes > 0) {
+          QueryMemoryBudget::Global().Release(pre_win_bytes);
+        }
+        input.ResetContents();
+        return StatusError(
+            StatusCode::kMemoryLimitExceeded,
+            "columnar window output exceeded query memory budget");
+      }
+      mut_src_table->memory_charge->Adopt(pre_win_bytes);
+    } else {
+      mut_src_table->memory_charge->Adopt(pre_win_bytes);
+      if (combined > out_est) {
+        mut_src_table->memory_charge->Release(combined - out_est);
+      }
+    }
+    out_charge = std::move(mut_src_table->memory_charge);
+    input.ResetContents();
+  } else if (keepalive_src_charge) {
+    // src_table remains alive via out_table->keepalives with its own
+    // memory_charge covering the shared kept columns; charge only the newly
+    // materialized window columns here.
+    input.ResetContents();
+    out_charge = std::make_shared<QueryMemoryCharge>();
+    out_charge->Adopt(pre_win_bytes);
+    if (added_win_bytes > pre_win_bytes) {
+      if (!out_charge->TryAdd(added_win_bytes - pre_win_bytes)) {
+        return StatusError(
+            StatusCode::kMemoryLimitExceeded,
+            "columnar window output exceeded query memory budget");
+      }
+    } else if (pre_win_bytes > added_win_bytes) {
+      out_charge->Release(pre_win_bytes - added_win_bytes);
+    }
+  } else {
+    const size_t out_est = out_table->EstimatedBytes();
+    // Drop input's own Relation charge before claiming out_est so transferring
+    // base columns does not double-charge under tight budgets.
+    input.ResetContents();
+    out_charge = std::make_shared<QueryMemoryCharge>();
+    out_charge->Adopt(pre_win_bytes);
+    if (out_est > pre_win_bytes) {
+      if (!out_charge->TryAdd(out_est - pre_win_bytes)) {
+        return StatusError(
+            StatusCode::kMemoryLimitExceeded,
+            "columnar window output exceeded query memory budget");
+      }
+    } else if (pre_win_bytes > out_est) {
+      out_charge->Release(pre_win_bytes - out_est);
+    }
+  }
+  out_table->memory_charge = std::move(out_charge);
+  out->SetColumnarTable(std::move(out_table), propagated_uniform);
+  return Status::kSuccess;
+}
+
+void CollectWindowReferencedCols(const Expression& expr, const Schema& schema,
+                                 std::vector<uint8_t>* used, bool* need_all) {
+  if (!expr || *need_all) {
+    return;
+  }
+  switch (expr->Type()) {
+    case TypeTag::kColumnValue: {
+      const auto slot =
+          LocalColumnOffset(schema, expr->AsColumnValue().GetColumnName());
+      if (slot.has_value() && *slot < used->size()) {
+        (*used)[*slot] = 1;
+      } else {
+        *need_all = true;
+      }
+      return;
+    }
+    case TypeTag::kQueryExp:
+    case TypeTag::kAggregateExp:
+      *need_all = true;
+      return;
+    default: {
+      for (const Expression& child : ExpressionChildren(expr)) {
+        CollectWindowReferencedCols(child, schema, used, need_all);
+      }
+      return;
+    }
+  }
+}
+
+bool HasDuplicateColumnNamesCaseInsensitive(const Schema& schema) {
+  std::vector<std::string> lower_names;
+  lower_names.reserve(schema.ColumnCount());
+  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+    std::string s = schema.GetColumn(i).Name().name;
+    for (char& ch : s) {
+      ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    lower_names.push_back(std::move(s));
+  }
+  std::sort(lower_names.begin(), lower_names.end());
+  for (size_t i = 1; i < lower_names.size(); ++i) {
+    if (lower_names[i] == lower_names[i - 1]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ValidateColumnarColumnShape(const ColumnarColumn& col, size_t chunk_rows,
+                                 int depth = 0) {
+  if (chunk_rows == 0) {
+    return true;
+  }
+  switch (col.encoding) {
+    case ColumnarColumn::Encoding::kFlat:
+      if (!col.is_uniform) {
+        return col.fallback.size() >= chunk_rows;
+      }
+      if (col.type == ValueType::kNull) {
+        return true;
+      }
+      if (col.has_null && col.nulls.size() < chunk_rows) {
+        return false;
+      }
+      switch (col.type) {
+        case ValueType::kInt64:
+        case ValueType::kDate:
+          return col.ints.size() >= chunk_rows;
+        case ValueType::kDouble:
+          return col.doubles.size() >= chunk_rows;
+        case ValueType::kVarChar:
+          return col.strings.size() >= chunk_rows;
+        case ValueType::kArray:
+        case ValueType::kStruct:
+        case ValueType::kNumeric:
+          return col.fallback.size() >= chunk_rows;
+        default:
+          return false;
+      }
+    case ColumnarColumn::Encoding::kConstant:
+      return true;
+    case ColumnarColumn::Encoding::kDictionary:
+      return col.borrowed_dict_u8 != nullptr
+                 ? col.borrowed_count >= chunk_rows
+                 : col.dict_codes.size() >= chunk_rows;
+    case ColumnarColumn::Encoding::kFrameOfReference:
+      if (col.has_null && col.borrowed_nulls != nullptr &&
+          col.borrowed_count < chunk_rows) {
+        return false;
+      }
+      if (col.for_width == 0) {
+        return true;
+      }
+      return (col.for_width == 1 || col.for_width == 2 || col.for_width == 4 ||
+              col.for_width == 8) &&
+             col.for_bytes != nullptr && col.borrowed_count >= chunk_rows;
+    case ColumnarColumn::Encoding::kGathered: {
+      if (depth >= 8 || col.gather_index == nullptr ||
+          col.gather_index->src_chunks.size() < chunk_rows ||
+          col.gather_index->src_rows.size() < chunk_rows) {
+        return false;
+      }
+      const auto& gi = *col.gather_index;
+      if (gi.source_table == nullptr) {
+        return true;
+      }
+      const size_t n_src_chunks = gi.source_table->chunks.size();
+      std::vector<uint8_t> validated_leaf(n_src_chunks, 0);
+      for (size_t r = 0; r < chunk_rows; ++r) {
+        const uint32_t sr = gi.src_rows[r];
+        if (sr == ChunkGatherIndex::kNullRow) {
+          continue;
+        }
+        const uint32_t sc = gi.src_chunks[r];
+        if (sc >= n_src_chunks) {
+          return false;
+        }
+        const ColumnarChunk& leaf_ch = gi.source_table->chunks[sc];
+        if (sr >= leaf_ch.rows || col.gather_col >= leaf_ch.columns.size()) {
+          return false;
+        }
+        if (validated_leaf[sc] == 0) {
+          if (!ValidateColumnarColumnShape(leaf_ch.columns[col.gather_col],
+                                           leaf_ch.rows, depth + 1)) {
+            return false;
+          }
+          validated_leaf[sc] = 1;
+        }
+      }
+      return true;
+    }
+    default:
+      return false;
+  }
+}
+
+Status ValidateColumnarWindowInput(const ColumnarTable& table,
+                                   std::span<const size_t> kept_slots,
+                                   size_t base_width, bool need_all,
+                                   std::span<const uint8_t> used) {
+  size_t total_chunk_rows = 0;
+  for (const ColumnarChunk& ch : table.chunks) {
+    if (ch.rows > std::numeric_limits<size_t>::max() - total_chunk_rows) {
+      return StatusError(StatusCode::kCorrupt,
+                         "window columnar chunk row count overflow");
+    }
+    total_chunk_rows += ch.rows;
+    if (ch.rows == 0) {
+      continue;
+    }
+    for (const size_t s : kept_slots) {
+      if (s >= ch.columns.size() ||
+          !ValidateColumnarColumnShape(ch.columns[s], ch.rows)) {
+        return StatusError(StatusCode::kCorrupt,
+                           "window kept slot columnar data is corrupt");
+      }
+    }
+    for (size_t c = 0; c < base_width; ++c) {
+      if ((need_all || used[c] != 0) &&
+          (c >= ch.columns.size() ||
+           !ValidateColumnarColumnShape(ch.columns[c], ch.rows))) {
+        return StatusError(StatusCode::kCorrupt,
+                           "window referenced columnar data is corrupt");
+      }
+    }
+  }
+  if (total_chunk_rows != table.total_rows) {
+    return StatusError(StatusCode::kCorrupt,
+                       "window columnar total_rows mismatch");
+  }
+  return Status::kSuccess;
+}
+
+bool TryGetFixedPrefixWindowColType(const WindowFunctionCallExpression& win,
+                                    const Schema& schema,
+                                    bool uniform_cell_types,
+                                    ValueType* out_type, bool* can_null) {
+  std::optional<size_t> slot;
+  if (!IsPrefixWindowEligible(win, schema, &slot)) {
+    return false;
+  }
+  const PrefixOp op = ClassifyPrefixOp(win.function);
+  if (op == PrefixOp::kCount) {
+    *out_type = ValueType::kInt64;
+    *can_null = false;
+    return true;
+  }
+  if (!uniform_cell_types || !slot.has_value() ||
+      *slot >= schema.ColumnCount()) {
+    return false;
+  }
+  const Column& col = schema.GetColumn(*slot);
+  if (col.IsUnsigned() || col.IsInterval()) {
+    return false;
+  }
+  const ValueType vt = col.Type();
+  if (vt == ValueType::kInt64) {
+    if (op == PrefixOp::kSum || op == PrefixOp::kMin || op == PrefixOp::kMax) {
+      *out_type = ValueType::kInt64;
+      *can_null = true;
+      return true;
+    }
+    if (op == PrefixOp::kAvg) {
+      *out_type = ValueType::kDouble;
+      *can_null = true;
+      return true;
+    }
+    return false;
+  }
+  if (vt == ValueType::kDate &&
+      (op == PrefixOp::kMin || op == PrefixOp::kMax)) {
+    *out_type = ValueType::kDate;
+    *can_null = true;
+    return true;
+  }
+  if (vt == ValueType::kDouble) {
+    *out_type = ValueType::kDouble;
+    *can_null = true;
+    return true;
+  }
+  return false;
+}
+
+StatusOr<Relation> RunGeneralColumnarWindows(
+    TransactionContext& context, Relation&& input,
+    std::span<const WindowFunctionCallExpression* const> win_nodes,
+    std::span<const std::string> win_names, const Scope* outer,
+    const CteMap& ctes, std::span<const size_t> kept_slots) {
+  const ColumnarTable& table = *input.columnar;
+  const size_t n = table.total_rows;
+  const size_t win_count = win_nodes.size();
+  const Schema& base_schema = input.schema;
+  const size_t base_width = base_schema.ColumnCount();
+
+  std::vector<uint8_t> used(base_width, 0);
+  bool need_all = (outer != nullptr);
+  for (const WindowFunctionCallExpression* win : win_nodes) {
+    for (const Expression& p : win->partition_by) {
+      CollectWindowReferencedCols(p, base_schema, &used, &need_all);
+    }
+    for (const WindowOrderTerm& o : win->order_by) {
+      CollectWindowReferencedCols(o.expression, base_schema, &used, &need_all);
+    }
+    for (const Expression& a : win->args) {
+      CollectWindowReferencedCols(a, base_schema, &used, &need_all);
+    }
+    CollectWindowReferencedCols(win->where_filter, base_schema, &used,
+                                &need_all);
+    for (const WindowOrderTerm& io : win->inner_order_by) {
+      CollectWindowReferencedCols(io.expression, base_schema, &used, &need_all);
+    }
+    if (need_all) {
+      break;
+    }
+  }
+
+  RETURN_IF_FAIL(ValidateColumnarWindowInput(table, kept_slots, base_width,
+                                             need_all, used));
+
+  std::vector<size_t> eval_src_cols;
+  eval_src_cols.reserve(base_width);
+  bool compact_schema =
+      !need_all && !HasDuplicateColumnNamesCaseInsensitive(base_schema);
+  if (compact_schema) {
+    for (size_t c = 0; c < base_width; ++c) {
+      if (used[c] != 0) {
+        eval_src_cols.push_back(c);
+      }
+    }
+    if (eval_src_cols.size() == base_width) {
+      compact_schema = false;
+    }
+  }
+
+  std::vector<Column> eval_cols;
+  const size_t row_width = compact_schema ? eval_src_cols.size() : base_width;
+  if (compact_schema) {
+    eval_cols.reserve(row_width);
+    for (size_t c : eval_src_cols) {
+      eval_cols.push_back(base_schema.GetColumn(c));
+    }
+  } else {
+    eval_cols.reserve(base_width);
+    for (size_t c = 0; c < base_width; ++c) {
+      eval_cols.push_back(base_schema.GetColumn(c));
+    }
+  }
+  const Schema eval_schema(base_schema.Name(), std::move(eval_cols));
+
+  QueryMemoryCharge working_charge;
+  QueryMemoryCharge output_charge;
+  if (n > 0) {
+    size_t per_row_bytes = sizeof(Row);
+    size_t vals_per_row = 0;
+    if (!CheckedMulBytes(row_width, sizeof(Value), &vals_per_row) ||
+        vals_per_row > std::numeric_limits<size_t>::max() - per_row_bytes) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "window row materialization exceeded memory budget");
+    }
+    per_row_bytes += vals_per_row;
+    RETURN_IF_FAIL(TryChargeWindowArray(&working_charge, n, per_row_bytes,
+                                        "window row materialization"));
+  }
+  std::vector<Row> eval_rows(n);
+  std::vector<size_t> chunk_offsets(table.chunks.size(), 0);
+  size_t off_acc = 0;
+  for (size_t ci = 0; ci < table.chunks.size(); ++ci) {
+    chunk_offsets[ci] = off_acc;
+    off_acc += table.chunks[ci].rows;
+  }
+
+  const size_t mat_workers =
+      n < 2048
+          ? 1
+          : ParallelWorkerCount(table.chunks.size() > 1
+                                    ? std::min(table.chunks.size(), n / 1024)
+                                    : (n / 1024));
+  if (table.chunks.size() == 1 && mat_workers > 1) {
+    const ColumnarChunk& ch = table.chunks[0];
+    RETURN_IF_FAIL(RunParallelTasks(mat_workers, [&](size_t worker) {
+      const size_t begin = n * worker / mat_workers;
+      const size_t end = n * (worker + 1) / mat_workers;
+      for (size_t r = begin; r < end; ++r) {
+        auto& vals = eval_rows[r].values_;
+        vals.resize(row_width);
+        if (compact_schema) {
+          for (size_t dc = 0; dc < row_width; ++dc) {
+            ch.columns[eval_src_cols[dc]].WriteValueInto(r, &vals[dc]);
+          }
+        } else {
+          for (size_t c = 0; c < base_width; ++c) {
+            if (need_all || used[c] != 0) {
+              ch.columns[c].WriteValueInto(r, &vals[c]);
+            }
+          }
+        }
+      }
+    }));
+  } else {
+    const size_t chunk_workers = std::min(mat_workers, table.chunks.size());
+    RETURN_IF_FAIL(RunParallelTasks(chunk_workers, [&](size_t worker) {
+      for (size_t ci = worker; ci < table.chunks.size(); ci += chunk_workers) {
+        const ColumnarChunk& ch = table.chunks[ci];
+        const size_t off = chunk_offsets[ci];
+        for (size_t r = 0; r < ch.rows; ++r) {
+          auto& vals = eval_rows[off + r].values_;
+          vals.resize(row_width);
+          if (compact_schema) {
+            for (size_t dc = 0; dc < row_width; ++dc) {
+              ch.columns[eval_src_cols[dc]].WriteValueInto(r, &vals[dc]);
+            }
+          } else {
+            for (size_t c = 0; c < base_width; ++c) {
+              if (need_all || used[c] != 0) {
+                ch.columns[c].WriteValueInto(r, &vals[c]);
+              }
+            }
+          }
+        }
+      }
+    }));
+  }
+
+  std::vector<ColumnarWindowOutputCol> outputs(win_count);
+  std::vector<WindowColTypeSummary> final_types(win_count);
+  std::unordered_map<std::string, WindowOrderLayout> layouts;
+  bool fused_done = false;
+
+  if (win_count > 0) {
+    static_assert(sizeof(int64_t) == sizeof(double));
+    for (size_t w = 0; w < win_count; ++w) {
+      ColumnarWindowOutputCol& out_col = outputs[w];
+      if (TryGetFixedPrefixWindowColType(
+              *win_nodes[w], eval_schema, input.uniform_cell_types,
+              &out_col.fixed_type, &out_col.fixed_can_null)) {
+        out_col.is_fixed = true;
+        const size_t per_row =
+            sizeof(int64_t) + (out_col.fixed_can_null ? size_t{1} : size_t{0});
+        if (n > 0) {
+          RETURN_IF_FAIL(TryChargeWindowArray(&output_charge, n, per_row,
+                                              "window output values"));
+          out_col.charged_bytes = n * per_row;
+          if (out_col.fixed_type == ValueType::kDouble) {
+            out_col.doubles.resize(n);
+          } else {
+            out_col.ints.resize(n);
+          }
+          if (out_col.fixed_can_null) {
+            out_col.nulls.assign(n, 0);
+          }
+        }
+      } else if (n > 0) {
+        RETURN_IF_FAIL(TryChargeWindowArray(&output_charge, n, sizeof(Value),
+                                            "window output values"));
+        out_col.charged_bytes = n * sizeof(Value);
+        out_col.values.resize(n);
+      }
+    }
+    RETURN_IF_FAIL(TryRunFusedPrefixWindowsWithEmit(
+        context, win_nodes, eval_rows, eval_schema, outer, ctes,
+        input.uniform_cell_types, layouts, final_types,
+        [](size_t /*wc*/, size_t /*row_count*/) {},
+        [&](size_t w, size_t row_idx, Value&& val) {
+          outputs[w].StoreAt(row_idx, std::move(val));
+        },
+        [&]() -> Status {
+          for (ColumnarWindowOutputCol& out_col : outputs) {
+            if (out_col.fixed_can_null) {
+              std::fill(out_col.nulls.begin(), out_col.nulls.end(), uint8_t{0});
+            }
+          }
+          return Status::kSuccess;
+        },
+        &fused_done, &working_charge));
+  }
+
+  if (!fused_done) {
+    std::vector<Value> scratch_out;
+    for (size_t w = 0; w < win_count; ++w) {
+      const WindowFunctionCallExpression* wn = win_nodes[w];
+      const std::string layout_key = WindowLayoutKey(*wn);
+      auto [layout_it, inserted] = layouts.try_emplace(layout_key);
+      if (inserted) {
+        RETURN_IF_FAIL(TryChargeWindowArray(
+            &working_charge, n, sizeof(size_t) * 2, "window order layout"));
+        bool need_peer_end = false;
+        bool need_order_values = false;
+        for (const auto* other_wn : win_nodes) {
+          if (WindowLayoutKey(*other_wn) == layout_key) {
+            bool wp = true;
+            const bool wv = WindowLayoutNeedsOrderValues(*other_wn, &wp);
+            need_order_values = need_order_values || wv;
+            need_peer_end = need_peer_end || wp;
+          }
+        }
+        WindowRuntime runtime{.context = context,
+                              .outer = outer,
+                              .ctes = &ctes,
+                              .schema = &eval_schema,
+                              .uniform_cell_types = input.uniform_cell_types};
+        ASSIGN_OR_RETURN(
+            WindowOrderLayout, built_layout,
+            (BuildWindowOrderLayout(*wn, eval_rows, runtime, std::nullopt,
+                                    need_order_values, need_peer_end)));
+        layout_it->second = std::move(built_layout);
+      }
+      ColumnarWindowOutputCol& out_col = outputs[w];
+      if (out_col.is_fixed) {
+        if (n > 0 && scratch_out.empty()) {
+          RETURN_IF_FAIL(TryChargeWindowArray(&working_charge, n, sizeof(Value),
+                                              "window output scratch"));
+          scratch_out.resize(n);
+        }
+        RETURN_IF_FAIL(ComputeOneWindowImpl(
+            context, *wn, eval_rows, eval_schema, outer, ctes, &scratch_out,
+            &layout_it->second, input.uniform_cell_types));
+        for (const Value& v : scratch_out) {
+          final_types[w].Observe(v);
+        }
+        if (!final_types[w].mixed &&
+            (!final_types[w].seen_non_null ||
+             final_types[w].type == out_col.fixed_type)) {
+          for (size_t r = 0; r < n; ++r) {
+            out_col.StoreAt(r, std::move(scratch_out[r]));
+          }
+        } else {
+          std::vector<int64_t>().swap(out_col.ints);
+          std::vector<double>().swap(out_col.doubles);
+          std::vector<uint8_t>().swap(out_col.nulls);
+          if (n > 0) {
+            size_t full_bytes = 0;
+            if (!CheckedMulBytes(n, sizeof(Value), &full_bytes)) {
+              return StatusError(StatusCode::kMemoryLimitExceeded,
+                                 "window output values exceeded memory budget");
+            }
+            if (full_bytes > out_col.charged_bytes &&
+                !output_charge.TryAdd(full_bytes - out_col.charged_bytes)) {
+              return StatusError(StatusCode::kMemoryLimitExceeded,
+                                 "window output values exceeded memory budget");
+            }
+            out_col.charged_bytes = full_bytes;
+          }
+          out_col.is_fixed = false;
+          out_col.values = std::move(scratch_out);
+          scratch_out.clear();
+          scratch_out.shrink_to_fit();
+        }
+      } else {
+        RETURN_IF_FAIL(ComputeOneWindowImpl(
+            context, *wn, eval_rows, eval_schema, outer, ctes, &out_col.values,
+            &layout_it->second, input.uniform_cell_types));
+        for (const Value& v : out_col.values) {
+          final_types[w].Observe(v);
+        }
+      }
+    }
+  }
+
+  std::vector<Row>().swap(eval_rows);
+  layouts.clear();
+  working_charge.ReleaseAll();
+
+  const size_t kept_width = kept_slots.size();
+  std::vector<Column> extended_columns;
+  extended_columns.reserve(kept_width + win_count);
+  for (size_t slot : kept_slots) {
+    extended_columns.push_back(base_schema.GetColumn(slot));
+  }
+  bool propagated_uniform = input.uniform_cell_types;
+  for (size_t w = 0; w < win_count; ++w) {
+    extended_columns.emplace_back(win_names[w], ValueType::kNull);
+    final_types[w].ApplyToColumn(&extended_columns.back(), &propagated_uniform);
+  }
+
+  Relation out;
+  RETURN_IF_FAIL(AssembleColumnarWindowOutput(
+      std::move(input), kept_slots, std::move(extended_columns),
+      propagated_uniform,
+      [&](size_t /*ci*/, size_t row_off, size_t chunk_rows,
+          ColumnarChunk* dst_chunk) {
+        ChunkStringArena* arena = nullptr;
+        for (size_t w = 0; w < win_count; ++w) {
+          ColumnarColumn& dst = dst_chunk->columns[kept_width + w];
+          const WindowColTypeSummary& summary = final_types[w];
+          if (summary.mixed) {
+            dst.InitFallback(summary.first_type, chunk_rows);
+          } else if (summary.seen_non_null) {
+            dst.Init(summary.type, summary.is_unsigned, summary.is_interval,
+                     chunk_rows);
+          } else {
+            dst.SetConstantNull(ValueType::kNull, false, false, chunk_rows);
+            continue;
+          }
+          if (!summary.mixed && outputs[w].is_fixed) {
+            const bool chunk_has_null =
+                outputs[w].fixed_can_null &&
+                std::memchr(outputs[w].nulls.data() + row_off, 1, chunk_rows) !=
+                    nullptr;
+            if (chunk_has_null) {
+              dst.has_null = true;
+              dst.nulls.assign(outputs[w].nulls.data() + row_off,
+                               outputs[w].nulls.data() + row_off + chunk_rows);
+            }
+            if (summary.type == ValueType::kDouble) {
+              dst.doubles.assign(
+                  outputs[w].doubles.data() + row_off,
+                  outputs[w].doubles.data() + row_off + chunk_rows);
+            } else {
+              dst.ints.assign(outputs[w].ints.data() + row_off,
+                              outputs[w].ints.data() + row_off + chunk_rows);
+            }
+            continue;
+          }
+          for (size_t r = 0; r < chunk_rows; ++r) {
+            Value v = std::move(outputs[w].values[row_off + r]);
+            if (!v.IsNull() && v.type == ValueType::kVarChar) {
+              if (arena == nullptr) {
+                arena = dst_chunk->EnsureArena();
+              }
+              if (!dst.is_uniform) {
+                v.value.varchar_value = arena->Store(v.value.varchar_value);
+              }
+            }
+            dst.AppendValue(v, arena, r);
+          }
+        }
+      },
+      &out, &output_charge));
+  return out;
+}
+
+}  // namespace
+
+StatusOr<Relation> ExtendColumnarRelationWithWindowsImpl(
+    TransactionContext& context, Relation&& input,
+    std::span<const WindowFunctionCallExpression* const> win_nodes,
+    std::span<const std::string> win_names, const Scope* outer,
+    const CteMap& ctes, std::optional<std::span<const size_t>> keep_base_slots,
+    bool record_window_timer) {
+  double* window_ms = nullptr;
+  if (record_window_timer) {
+    if (auto* runtime_stats = context.execution_runtime()) {
+      window_ms = &runtime_stats->window_ms;
+      runtime_stats->window_input_rows +=
+          input.HasColumnarOnly() ? input.columnar->total_rows : 0;
+    }
+  }
+  PhaseTimer window_timer(window_ms);
+
+  const Schema& base_schema = input.schema;
+  const size_t base_width = base_schema.ColumnCount();
+  std::vector<size_t> default_slots;
+  std::span<const size_t> kept_slots;
+  if (keep_base_slots.has_value()) {
+    kept_slots = *keep_base_slots;
+  } else {
+    default_slots.resize(base_width);
+    std::iota(default_slots.begin(), default_slots.end(), 0);
+    kept_slots = default_slots;
+  }
+
+  RETURN_IF_FAIL(input.FinishSpill());
+  RETURN_IF_FAIL(input.GetStatus());
+  if (!input.HasColumnarOnly()) {
+    std::vector<Column> extended_columns;
+    extended_columns.reserve(kept_slots.size() + win_names.size());
+    for (size_t s : kept_slots) {
+      extended_columns.push_back(base_schema.GetColumn(s));
+    }
+    for (const auto& name : win_names) {
+      extended_columns.emplace_back(name, ValueType::kNull);
+    }
+    Relation empty(context.execution_runtime());
+    empty.schema = Schema(base_schema.Name(), std::move(extended_columns));
+    CopyExecutionStats(&empty, input);
+    return empty;
+  }
+
+  return RunGeneralColumnarWindows(context, std::move(input), win_nodes,
+                                   win_names, outer, ctes, kept_slots);
+}
+
+StatusOr<Relation> ExtendColumnarRelationWithWindows(
+    TransactionContext& context, Relation&& input,
+    std::span<const WindowFunctionCallExpression* const> win_nodes,
+    std::span<const std::string> win_names, const Scope* outer,
+    const CteMap& ctes,
+    std::optional<std::span<const size_t>> keep_base_slots) {
+  return ExtendColumnarRelationWithWindowsImpl(
+      context, std::move(input), win_nodes, win_names, outer, ctes,
+      keep_base_slots, /*record_window_timer=*/true);
 }
 
 }  // namespace tinylamb::relational_detail

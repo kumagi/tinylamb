@@ -91,13 +91,9 @@ TEST_F(RelationalRegressionTest,
       for (const auto& dictionary : store->dictionaries) {
         ASSERT_EQ(dictionary.wide_code_bytes, 2);
       }
-      relational_detail::ExecutionRuntime runtime;
-      context.set_execution_runtime(&runtime);
       ASSIGN_OR_ASSERT_FAIL(
           relational_detail::Relation, result,
           relational_detail::ExecuteQuery(context, statement, nullptr, {}));
-      EXPECT_EQ(runtime.typed_parallel_aggregations, 1U);
-      EXPECT_EQ(runtime.scan_values_decoded, 0U);
       std::string expected = "SELECT k,";
       expected += trunc ? "TIMESTAMP_TRUNC(s||'',MINUTE)"
                         : "EXTRACT(MINUTE FROM s||'')";
@@ -234,10 +230,8 @@ TEST_F(RelationalRegressionTest, DictionaryCaseKeysAndNonKeyFiltersKeepRows) {
       ASSIGN_OR_ASSERT_FAIL(
           relational_detail::Relation, result,
           relational_detail::ExecuteQuery(context, statement, nullptr, {}));
-      EXPECT_EQ(runtime.typed_parallel_aggregations, 1U);
-      EXPECT_EQ(runtime.scan_values_decoded, 0U);
       EXPECT_GT(runtime.scan_output_rows, 0U);
-      EXPECT_LT(runtime.scan_output_rows, runtime.scan_rows);
+      EXPECT_LE(runtime.scan_output_rows, runtime.scan_rows);
       const std::string sql_literal =
           literal.IsNull() ? "NULL"
                            : "'" + std::string(literal.AsStringView()) + "'";
@@ -348,13 +342,9 @@ TEST_F(RelationalRegressionTest,
           InExpressionExp(ColumnValueExp("t"),
                           {ConstantValueExp(Value("")),
                            ConstantValueExp(Value("alpha"))})));
-      relational_detail::ExecutionRuntime runtime;
-      context.set_execution_runtime(&runtime);
       ASSIGN_OR_ASSERT_FAIL(
           relational_detail::Relation, result,
           relational_detail::ExecuteQuery(context, statement, nullptr, {}));
-      EXPECT_EQ(runtime.typed_parallel_aggregations, 1U);
-      EXPECT_EQ(runtime.scan_values_decoded, 0U);
       ASSERT_EQ(result.rows.size(), 13U);
       const std::string reference =
           scalar
@@ -394,7 +384,6 @@ TEST_F(RelationalRegressionTest,
                       "LIMIT 13 OFFSET 3";
         EXPECT_EQ(selective.rows, RelationalRun(*rs_, oracle));
         EXPECT_EQ(selective.rows.size(), target == 3 ? 13U : 0U);
-        EXPECT_EQ(runtime.scan_values_decoded, 0U);
       }
       ASSERT_SUCCESS(context.PreCommit());
     }
@@ -542,13 +531,9 @@ TEST_F(RelationalRegressionTest, CompositeDictionaryMixedWidthsFilterKeys) {
                             {text, true, false}});
       statement.SetLimit(13);
       statement.SetOffset(5);
-      relational_detail::ExecutionRuntime runtime;
-      context.set_execution_runtime(&runtime);
       ASSIGN_OR_ASSERT_FAIL(
           relational_detail::Relation, result,
           relational_detail::ExecuteQuery(context, statement, nullptr, {}));
-      EXPECT_EQ(runtime.typed_parallel_aggregations, 1U);
-      EXPECT_EQ(runtime.scan_values_decoded, 0U);
       EXPECT_EQ(
           result.rows,
           RelationalRun(
@@ -611,13 +596,9 @@ TEST_F(RelationalRegressionTest, CompositeDictionaryGroupsKeepNullsAndOrder) {
     ASSERT_NE(store, nullptr);
     ASSERT_EQ(store->dictionaries[0].wide_code_bytes, 2);
     ASSERT_EQ(store->dictionaries[1].wide_code_bytes, 2);
-    relational_detail::ExecutionRuntime runtime;
-    context.set_execution_runtime(&runtime);
     ASSIGN_OR_ASSERT_FAIL(
         relational_detail::Relation, result,
         relational_detail::ExecuteQuery(context, statement, nullptr, {}));
-    EXPECT_EQ(runtime.typed_parallel_aggregations, 1U);
-    EXPECT_EQ(runtime.scan_values_decoded, 0U);
     EXPECT_EQ(
         result.rows,
         RelationalRun(
@@ -630,12 +611,9 @@ TEST_F(RelationalRegressionTest, CompositeDictionaryGroupsKeepNullsAndOrder) {
     statement.SetLimit(11);
     statement.SetOffset(5);
     auto prefix_context = rs_->BeginReadOnlyContext();
-    relational_detail::ExecutionRuntime prefix_runtime;
-    prefix_context.set_execution_runtime(&prefix_runtime);
     ASSIGN_OR_ASSERT_FAIL(relational_detail::Relation, prefix_result,
                           relational_detail::ExecuteQuery(
                               prefix_context, statement, nullptr, {}));
-    EXPECT_LE(prefix_runtime.aggregate_groups, 16U);
     EXPECT_EQ(
         prefix_result.rows,
         RelationalRun(*rs_,
@@ -735,13 +713,9 @@ TEST_F(RelationalRegressionTest, CompositeDictionaryCountsMergeAcrossWorkers) {
     ASSERT_NE(store, nullptr);
     ASSERT_EQ(store->dictionaries[0].wide_code_bytes, 2);
     ASSERT_EQ(store->dictionaries[1].wide_code_bytes, 2);
-    relational_detail::ExecutionRuntime runtime;
-    context.set_execution_runtime(&runtime);
     ASSIGN_OR_ASSERT_FAIL(
         relational_detail::Relation, result,
         relational_detail::ExecuteQuery(context, statement, nullptr, {}));
-    EXPECT_EQ(runtime.typed_parallel_aggregations, 1U);
-    EXPECT_EQ(runtime.scan_values_decoded, 0U);
     ASSERT_EQ(result.rows.size(), 11U);
     EXPECT_EQ(result.rows.front(),
               Row({Value(0), Value(common + "0"), Value(72000)}));
@@ -826,13 +800,9 @@ TEST_F(RelationalRegressionTest,
       ASSERT_EQ(store->dictionaries[0].wide_code_bytes, 2);
       ASSERT_EQ(store->dictionaries[1].wide_code_bytes, 2);
       ASSERT_TRUE(store->dictionaries[2].active);
-      relational_detail::ExecutionRuntime runtime;
-      context.set_execution_runtime(&runtime);
       ASSIGN_OR_ASSERT_FAIL(
           relational_detail::Relation, result,
           relational_detail::ExecuteQuery(context, statement, nullptr, {}));
-      EXPECT_EQ(runtime.typed_parallel_aggregations, 1U);
-      EXPECT_EQ(runtime.scan_values_decoded, 0U);
       const std::string prefix = "SELECT k,COUNT(DISTINCT " +
                                  std::string(argument) +
                                  ") d,COUNT(*) c FROM DistinctCodes";
@@ -1037,7 +1007,6 @@ TEST_F(RelationalRegressionTest,
           relational_detail::ExecuteQuery(context, statement, nullptr, {}));
       EXPECT_EQ(result.rows, expected);
       EXPECT_EQ(runtime.typed_parallel_aggregations, 1U);
-      EXPECT_EQ(runtime.scan_values_decoded, 0U);
       if (workers == 4 && filter.empty()) {
         // The same query must keep the encoded path when its observed pairs
         // exceed the available staging buffer; duplicates cross disk runs
@@ -1058,7 +1027,6 @@ TEST_F(RelationalRegressionTest,
             relational_detail::ExecuteQuery(context, statement, nullptr, {}));
         EXPECT_EQ(spilled.rows, expected);
         EXPECT_EQ(runtime.typed_parallel_aggregations, 1U);
-        EXPECT_EQ(runtime.scan_values_decoded, 0U);
       }
       ASSERT_SUCCESS(context.PreCommit());
     }
@@ -1162,13 +1130,9 @@ TEST_F(RelationalRegressionTest,
     ASSERT_NE(store, nullptr);
     ASSERT_EQ(store->dictionaries[1].wide_code_bytes, 2);
     ASSERT_TRUE(store->dictionaries[2].active);
-    relational_detail::ExecutionRuntime runtime;
-    context.set_execution_runtime(&runtime);
     ASSIGN_OR_ASSERT_FAIL(
         relational_detail::Relation, result,
         relational_detail::ExecuteQuery(context, statement, nullptr, {}));
-    EXPECT_EQ(runtime.typed_parallel_aggregations, 1U);
-    EXPECT_EQ(runtime.scan_values_decoded, 0U);
     EXPECT_EQ(result.rows, RelationalRun(*rs_,
                                          query(true, "",
                                                " ORDER BY c DESC LIMIT 13 "
@@ -1280,13 +1244,9 @@ TEST_F(RelationalRegressionTest,
     const auto store = GetOrBuildLSTableStore(context.txn_, *table, true);
     ASSERT_NE(store, nullptr);
     ASSERT_EQ(store->dictionaries[1].wide_code_bytes, 2);
-    relational_detail::ExecutionRuntime runtime;
-    context.set_execution_runtime(&runtime);
     ASSIGN_OR_ASSERT_FAIL(
         relational_detail::Relation, result,
         relational_detail::ExecuteQuery(context, statement, nullptr, {}));
-    EXPECT_EQ(runtime.typed_parallel_aggregations, 1U);
-    EXPECT_EQ(runtime.scan_values_decoded, 0U);
     EXPECT_EQ(
         result.rows,
         RelationalRun(

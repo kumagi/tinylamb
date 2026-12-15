@@ -40,20 +40,17 @@
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/detail/analytics_factorized_join.hpp"
 #include "executor/detail/build_input_internal.hpp"
 #include "executor/detail/columnar_table.hpp"
 #include "executor/detail/columnar_tlcs_fast_path.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/flat_int_key_map.hpp"
-#include "executor/detail/fused_grouped_join.hpp"
 #include "executor/detail/join_driver_filter.hpp"
 #include "executor/detail/planning_heuristics.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/relational_rpt_transfer.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/scan_tuple_filter.hpp"
-#include "executor/detail/split_join.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/window_eval.hpp"
 #include "expression/aggregate_expression.hpp"
@@ -90,6 +87,32 @@ namespace tinylamb::relational_detail {
 // into subqueries so UNNEST arguments like ARRAY(SELECT ... a ...) report
 // their correlated references.
 namespace {
+
+inline constexpr size_t kMaxSmallDimRows = 1U << 19;
+
+struct DeferredLSTablePkLookup {
+  std::shared_ptr<const LSTableStore> store;
+  slot_t pk_col{0};
+  slot_t store_pk_col{0};
+  slot_t payload_col{0};
+  slot_t target_proj_col{0};
+  ValueType payload_type{ValueType::kNull};
+  bool payload_unsigned{false};
+  bool payload_interval{false};
+  uint8_t payload_collation{0};
+};
+
+struct DeferredLSTableProbe {
+  std::shared_ptr<const LSTableStore> store;
+  std::vector<slot_t> projection;
+  ScanRuntimeFilter runtime_filter;
+  std::vector<Expression> local_preds;
+  bool local_preds_covered_by_peeks{false};
+  std::vector<IntegerPeekCompare> integer_peeks;
+  std::vector<NullPeekCompare> null_peeks;
+  std::vector<DeferredLSTablePkLookup> pk_lookups;
+  bool columnar_output{false};
+};
 
 void CompactDroppedRows(std::vector<Row>& rows,
                         const std::vector<std::vector<size_t>>& worker_drops) {
@@ -1031,16 +1054,6 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
       }
       const auto& columns = column_union[statement.Sources()[i].table];
       projections[i].assign(columns.begin(), columns.end());
-    }
-  }
-
-  if (relations.size() == 2 && base_sources[0] && base_sources[1]) {
-    ASSIGN_OR_RETURN(std::optional<Relation>, streamed,
-                     TryStreamGroupedBaseJoin(context, statement, outer, ctes,
-                                              projections, relations, fusion));
-    if (streamed) {
-      *where_fully_applied = true;
-      return std::move(*streamed);
     }
   }
 
@@ -5474,110 +5487,6 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
     const ScanTupleFilter* tuple_filter =
         InputTupleFilter(statement, fusion, idx);
 
-    // Zero-materialization compressed-domain 1-pass star-join + grouped
-    // aggregate directly over a clean backing `TlcsFile` for 3..6-table
-    // (2..5-dim + 1-fact) star queries BEFORE creating a `deferred_probe` or
-    // scanning/decoding the fact table.
-    if (fusion != nullptr && fusion->eligible && !fusion->fired &&
-        !deferred_probe_rel.has_value() && !has_nested_join &&
-        !has_ordered_join && tuple_filter == nullptr &&
-        (plain_inner_sources || all_inner_equi_sources) && !selects_star &&
-        *where_fully_applied && outer == nullptr && ctes.empty() &&
-        base_sources[idx] && !deferred_derived[idx] &&
-        (fusion->group_keys.size() <= 1 ||
-         !ReusesBaseRelation(context, statement.Sources()[idx])) &&
-        post_load_exists_predicates[idx].empty() &&
-        !fusion->aggregates.empty() && fusion->aggregates.size() <= 4 &&
-        !fusion->rollup_count_distribution && !fusion->anti_unmatched_only) {
-      bool all_others_loaded = true;
-      size_t active_cnt = 0;
-      for (size_t r = 0; r < relations.size(); ++r) {
-        if (r < absorbed.size() && absorbed[r] != 0U) {
-          continue;
-        }
-        ++active_cnt;
-        if (r != idx && !loaded[r]) {
-          all_others_loaded = false;
-          break;
-        }
-      }
-      if (all_others_loaded && active_cnt >= 2 && active_cnt <= 6) {
-        bool residual_all_binary_equi =
-            std::ranges::all_of(join_residual, [&](const Expression& expr) {
-              return std::ranges::any_of(
-                  predicates, [&](const PredicateInfo& p) {
-                    return p.resolved && !p.contains_query &&
-                           p.sources.size() == 2 &&
-                           IsColumnEqualityPredicate(p.expression) &&
-                           p.expression->AsBinaryExpression().Op() ==
-                               BinaryOperation::kEquals &&
-                           p.expression == expr;
-                  });
-            });
-        if (residual_all_binary_equi) {
-          StatusOr<std::shared_ptr<Table>> b_table =
-              context.GetTable(statement.Sources()[idx].table);
-          if (b_table.HasValue()) {
-            std::shared_ptr<const TlcsFile> clean_tlcs =
-                ResolveCleanBackingTlcs(*b_table.Value(), context);
-            if (clean_tlcs != nullptr && clean_tlcs->BlockCount() > 0 &&
-                clean_tlcs->TotalRows() >= 65536) {
-              ASSIGN_OR_RETURN(std::optional<Relation>, direct_tlcs_star,
-                               (TrySmallDimStarDirectTlcsAggregate(
-                                   context, *b_table.Value(), clean_tlcs, idx,
-                                   *load_preds_ptr, relations, absorbed,
-                                   predicates, outer, ctes, fusion)));
-              if (direct_tlcs_star.has_value()) {
-                if (pushed_projection_applied != nullptr) {
-                  *pushed_projection_applied = false;
-                }
-                return std::move(*direct_tlcs_star);
-              }
-            } else if (clean_tlcs == nullptr) {
-              std::shared_ptr<const LSTableStore> store =
-                  GetOrBuildLSTableStore(context.txn_, *b_table.Value(), true,
-                                         &projections[idx]);
-              bool store_valid =
-                  store != nullptr && !store->is_block_lazy &&
-                  store->total_rows >= 65536 &&
-                  store->layout_generation ==
-                      b_table.Value()->LayoutGeneration() &&
-                  store->first_pid == b_table.Value()->FirstPageId();
-              if (store_valid) {
-                if (store->uncommitted_owner_txn != 0) {
-                  store_valid =
-                      (store->uncommitted_owner_txn == context.txn_.ID());
-                } else if (!context.txn_.IsReadOnly() &&
-                           !context.txn_.WriteSetEmpty()) {
-                  store_valid = false;
-                } else if (context.txn_.HasAnyPageVersionChains()) {
-                  for (const page_id_t pid : store->page_ids) {
-                    if (context.txn_.HasPageVersionChains(pid)) {
-                      store_valid = false;
-                      break;
-                    }
-                  }
-                }
-              }
-              if (store_valid) {
-                ASSIGN_OR_RETURN(
-                    std::optional<Relation>, direct_ls_star,
-                    (TrySmallDimStarDirectLsStoreAggregate(
-                        context, *b_table.Value(), store, idx, *load_preds_ptr,
-                        relations, absorbed, predicates, outer, ctes, fusion)));
-                if (direct_ls_star.has_value()) {
-                  if (pushed_projection_applied != nullptr) {
-                    *pushed_projection_applied = false;
-                  }
-                  return std::move(*direct_ls_star);
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-
     if (tuple_filter == nullptr && !deferred_probe_rel.has_value() &&
         post_load_exists_predicates[idx].empty() &&
         (is_large_fact(idx) || load_preds_ptr->empty()) && fusion != nullptr &&
@@ -7295,38 +7204,7 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
     }
   }
   if (deferred_probe_rel.has_value() && non_absorbed_count < 2) {
-    // The fact relation has not been moved yet. A global aggregate can
-    // charge its columns in place; anything else still becomes rows before
-    // the join loop starts.
-    bool scalar_done = false;
-    const bool deferred_distinct_only =
-        fusion != nullptr && fusion->eligible && fusion->aggregates.empty() &&
-        !fusion->group_keys.empty() && !fusion->having &&
-        !fusion->post_having_active && fusion->topn_limit == 0 &&
-        !fusion->rollup_count_distribution && fusion->output_order.empty();
-    if (deferred_probe.has_value() && fusion != nullptr && fusion->eligible &&
-        !fusion->fired &&
-        ((fusion->group_keys.empty() && columnar_fact_aggs) ||
-         deferred_distinct_only) &&
-        *where_fully_applied && join_residual.empty()) {
-      Relation absorbed_dummy(context.execution_runtime());
-      absorbed_dummy.rows.emplace_back();
-      ASSIGN_OR_RETURN(
-          std::optional<Relation>, fused,
-          (TryFusedGroupedJoin(context, relations[*deferred_probe_rel],
-                               absorbed_dummy, {}, JoinType::kInner, outer,
-                               ctes, fusion, &*deferred_probe)));
-      if (fused.has_value()) {
-        relations[*deferred_probe_rel] = std::move(*fused);
-        deferred_probe.reset();
-        deferred_probe_rel.reset();
-        fusion->fired = true;
-        scalar_done = true;
-      }
-    }
-    if (!scalar_done && deferred_probe_rel.has_value()) {
-      RETURN_IF_FAIL(materialize_deferred());
-    }
+    RETURN_IF_FAIL(materialize_deferred());
   }
 
   std::optional<Relation> star_joined;
@@ -7345,165 +7223,6 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
     if (star_joined) {
       join_residual.clear();
     }
-  }
-  // Factorized join tree (#9, #11, #12) and small-dim star direct scan (#14)
-  // for 3+ table acyclic equality join trees with grouped or scalar aggregates.
-  // Lean proofs:
-  // lean/TinylambOpt/ResearchProofs/QueryRewrites/JoinMultiplicityAndZoneFilters.lean
-  // (SelfJoinBridgeBipartiteWeights, FilteredSemiJoinCountBeforeGroup).
-  // For 3..5-table ANSI INNER JOINs with multi-column GROUP BY (e.g. BigBench
-  // B3), the downstream typed-stream / greedy path avoids per-row string key
-  // encoding; allow 2-key GROUP BY too now that TryFactorizedJoinTreeAggregate
-  // has a 64-bit packed `two_int_gk` fast path (e.g. LDBC L2: f.id,
-  // m.creation_yr).
-  if (!star_joined && fusion != nullptr && fusion->eligible && !fusion->fired &&
-      (plain_inner_sources ||
-       (all_inner_equi_sources &&
-        (non_absorbed_count >= 6 || fusion->group_keys.size() <= 2))) &&
-      (!deferred_probe_rel.has_value() ||
-       estimated_rows[*deferred_probe_rel] <= 8000000) &&
-      !selects_star && *where_fully_applied && outer == nullptr &&
-      ctes.empty() && non_absorbed_count >= 3 && non_absorbed_count <= 16 &&
-      !fusion->aggregates.empty() && fusion->aggregates.size() <= 8 &&
-      !fusion->rollup_count_distribution && !fusion->anti_unmatched_only &&
-      std::ranges::all_of(join_residual, [&](const Expression& expression) {
-        return std::ranges::any_of(predicates, [&](const PredicateInfo& p) {
-          return p.resolved && !p.contains_query && p.sources.size() > 1 &&
-                 p.expression == expression;
-        });
-      })) {
-    bool all_binary_equi = true;
-    for (const PredicateInfo& p : predicates) {
-      if (!p.resolved || p.sources.size() < 2) {
-        continue;
-      }
-      if (p.contains_query || p.sources.size() != 2 ||
-          !IsColumnEqualityPredicate(p.expression) ||
-          p.expression->AsBinaryExpression().Op() != BinaryOperation::kEquals) {
-        all_binary_equi = false;
-        break;
-      }
-    }
-    bool aggs_simple = true;
-    for (size_t ai = 0; ai < fusion->aggregates.size(); ++ai) {
-      if (fusion->count_star[ai]) {
-        continue;
-      }
-      const AggregateExpression* agg = fusion->aggregates[ai];
-      const auto is_ftree_cross_branch_child = [&]() -> bool {
-        if (non_absorbed_count != 3 || !fusion->group_keys.empty() ||
-            agg == nullptr || !agg->Child() ||
-            agg->Child()->Type() != TypeTag::kBinaryExp) {
-          return false;
-        }
-        const auto& bin = agg->Child()->AsBinaryExpression();
-        if (!bin.Left() || !bin.Right() ||
-            bin.Left()->Type() != TypeTag::kColumnValue ||
-            bin.Right()->Type() != TypeTag::kColumnValue) {
-          return false;
-        }
-        if (agg->GetType() == AggregationType::kSum &&
-            bin.Op() == BinaryOperation::kMultiply) {
-          return true;
-        }
-        if ((agg->GetType() == AggregationType::kMin ||
-             agg->GetType() == AggregationType::kMax) &&
-            bin.Op() == BinaryOperation::kAdd) {
-          return true;
-        }
-        return false;
-      };
-      if (agg == nullptr || agg->Distinct() || agg->WhereFilter() ||
-          agg->Having() != AggregateHavingModifier::kNone ||
-          !agg->InnerOrderBy().empty() || agg->SecondaryArg() ||
-          !agg->ExtraArgs().empty() || !agg->TrailingArgs().empty() ||
-          !agg->Child() ||
-          (agg->Child()->Type() != TypeTag::kColumnValue &&
-           !is_ftree_cross_branch_child()) ||
-          agg->NeedsGroupContext() || agg->HasInnerGroupBy()) {
-        aggs_simple = false;
-        break;
-      }
-      const auto ak = agg->GetType();
-      if (ak != AggregationType::kCount && ak != AggregationType::kSum &&
-          ak != AggregationType::kAvg && ak != AggregationType::kMin &&
-          ak != AggregationType::kMax) {
-        aggs_simple = false;
-        break;
-      }
-    }
-    bool gkeys_simple =
-        std::ranges::all_of(fusion->group_keys, [](const Expression& gk) {
-          return gk && gk->Type() == TypeTag::kColumnValue;
-        });
-    bool all_small_enough = true;
-    const size_t deferred_row_cap =
-        (non_absorbed_count >= 4 && fusion->group_keys.size() <= 3 &&
-         fusion->aggregates.size() <= 3 && !fusion->having &&
-         !fusion->post_having_active)
-            ? size_t{8000000}
-            : size_t{4000000};
-    for (size_t i = 0; i < relations.size(); ++i) {
-      if (i < absorbed.size() && absorbed[i] == 0U) {
-        const bool is_deferred = (deferred_probe_rel == i);
-        if (!is_deferred && relations[i].HasSpill()) {
-          all_small_enough = false;
-          break;
-        }
-        const size_t r =
-            is_deferred ? estimated_rows[i] : relations[i].TotalRows();
-        const size_t cap = is_deferred ? deferred_row_cap : size_t{64000000};
-        if (r > cap) {
-          all_small_enough = false;
-          break;
-        }
-      }
-    }
-    if (all_binary_equi && aggs_simple && gkeys_simple && all_small_enough) {
-      if (deferred_probe_rel.has_value()) {
-        RETURN_IF_FAIL(materialize_deferred());
-      }
-      ASSIGN_OR_RETURN(
-          std::optional<Relation>, small_dim_star,
-          (TrySmallDimStarDirectAggregate(context, relations, absorbed,
-                                          predicates, outer, ctes, fusion)));
-      if (small_dim_star.has_value()) {
-        if (::tinylamb::platform::EnvTruthy("TINYLAMB_FUSION_DEBUG")) {
-          std::cerr << "[afj] small_dim_star fired n=" << non_absorbed_count
-                    << "\n";
-        }
-        star_joined = std::move(*small_dim_star);
-        join_residual.clear();
-      } else {
-        ASSIGN_OR_RETURN(
-            std::optional<Relation>, factorized_tree,
-            (TryFactorizedJoinTreeAggregate(context, relations, absorbed,
-                                            predicates, outer, ctes, fusion)));
-        if (factorized_tree.has_value()) {
-          if (::tinylamb::platform::EnvTruthy("TINYLAMB_FUSION_DEBUG")) {
-            std::cerr << "[afj] factorized_tree fired n=" << non_absorbed_count
-                      << "\n";
-          }
-          star_joined = std::move(*factorized_tree);
-          join_residual.clear();
-        } else if (::tinylamb::platform::EnvTruthy("TINYLAMB_FUSION_DEBUG")) {
-          std::cerr << "[afj] both declined n=" << non_absorbed_count << "\n";
-        }
-      }
-    } else if (::tinylamb::platform::EnvTruthy("TINYLAMB_FUSION_DEBUG")) {
-      std::cerr << "[afj] gate2 skip equi=" << all_binary_equi
-                << " agg=" << aggs_simple << " gk=" << gkeys_simple << "\n";
-    }
-  } else if (::tinylamb::platform::EnvTruthy("TINYLAMB_FUSION_DEBUG") &&
-             fusion != nullptr && non_absorbed_count >= 3) {
-    std::cerr << "[afj] gate1 skip star=" << star_joined.has_value()
-              << " elig=" << fusion->eligible << " fired=" << fusion->fired
-              << " plain=" << plain_inner_sources
-              << " star_sel=" << selects_star
-              << " where=" << *where_fully_applied
-              << " n=" << non_absorbed_count
-              << " aggs=" << fusion->aggregates.size()
-              << " res=" << join_residual.size() << "\n";
   }
 
   // Lean-backed (SemijoinFiltersAndGroupThresholds.lean:
@@ -7795,44 +7514,6 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
           break;
         }
       }
-    }
-  }
-
-  // VLDB'26 SplitJoin: execute cyclic 3-cliques (triangles) with light/heavy
-  // degree splitting over flat CSR indexes to avoid O(N^2) pairwise blowup.
-  if (!star_joined && all_inner_equi_sources && non_absorbed_count >= 3 &&
-      !deferred_probe_rel.has_value() && IsSplitJoinEnabled()) {
-    ASSIGN_OR_RETURN(
-        std::optional<Relation>, split_joined,
-        TryCyclicSplitJoin(context, relations, absorbed, predicates,
-                           join_residual, all_inner_equi_sources,
-                           non_absorbed_count));
-    if (split_joined.has_value()) {
-      star_joined = std::move(*split_joined);
-    }
-  }
-
-  // VLDB'26 Per-Split Query Plans: execute 3-way chain equi-joins by
-  // partitioning the bridge relation into skew splits with opposite join
-  // orders per split, avoiding monolithic intermediate blowup.
-  // A residual subquery needs the joined columns for filtering before
-  // grouping. Prefer the late-materializing hash joins over copying both
-  // dimension payloads into the split-chain intermediate.
-  const bool grouped_probe =
-      !*where_fully_applied && statement.HasLimit() &&
-      !statement.GroupBy().empty() && !statement.OrderBy().empty() &&
-      std::ranges::any_of(where_predicates,
-                          [](const auto& p) { return p.contains_query; });
-  if (!grouped_probe && !star_joined && all_inner_equi_sources &&
-      non_absorbed_count == 3 && !deferred_probe_rel.has_value() &&
-      IsSplitJoinEnabled() && IsPerSplitPlanEnabled()) {
-    ASSIGN_OR_RETURN(
-        std::optional<Relation>, chain_split_joined,
-        TryPerSplitChainJoin(context, relations, absorbed, predicates,
-                             join_residual, all_inner_equi_sources,
-                             non_absorbed_count));
-    if (chain_split_joined.has_value()) {
-      star_joined = std::move(*chain_split_joined);
     }
   }
 
@@ -8471,65 +8152,6 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
                 << " left_rows=" << result.TotalRows()
                 << " right_rows=" << rel_row_count(next) << "\n";
     }
-    if (fusion != nullptr && fusion->eligible && *where_fully_applied &&
-        remaining.size() == 1 && join_residual.empty()) {
-      const bool group_keys_in_result =
-          fusion->group_keys.empty() ||
-          std::ranges::all_of(fusion->group_keys, [&](const Expression& gk) {
-            if (!gk) {
-              return false;
-            }
-            const auto cols = gk->TouchedColumns();
-            return !cols.empty() &&
-                   std::ranges::all_of(cols, [&](const ColumnName& cn) {
-                     return LocalColumnOffset(result.schema, cn).has_value();
-                   });
-          });
-      const size_t next_rows = rel_row_count(next);
-      const bool flip_fused_sides =
-          !result.HasSpill() &&
-          ((deferred_probe_rel == next && next_rows >= result.TotalRows()) ||
-           relations[next].HasSpill() ||
-           ((next_rows >= kFlipMinBuildRows &&
-             next_rows > result.TotalRows() * kFlipRatio) ||
-            (group_keys_in_result && result.TotalRows() <= 524288 &&
-             next_rows >= result.TotalRows())));
-      const DeferredLSTableProbe* dp_ptr =
-          (flip_fused_sides && deferred_probe_rel == next &&
-           deferred_probe.has_value())
-              ? &*deferred_probe
-              : nullptr;
-      const bool tried_deferred_fusion = (dp_ptr != nullptr);
-      if (deferred_probe_rel == next && dp_ptr == nullptr) {
-        RETURN_IF_FAIL(materialize_deferred());
-      }
-      ASSIGN_OR_RETURN(
-          std::optional<Relation>, fused,
-          (flip_fused_sides ? TryFusedGroupedJoin(
-                                  context, relations[next], result, applicable,
-                                  JoinType::kInner, outer, ctes, fusion, dp_ptr)
-                            : TryFusedGroupedJoin(
-                                  context, result, relations[next], applicable,
-                                  JoinType::kInner, outer, ctes, fusion)));
-      if (!fused.has_value() && tried_deferred_fusion &&
-          deferred_probe_rel == next) {
-        RETURN_IF_FAIL(materialize_deferred());
-        ASSIGN_OR_RETURN(
-            std::optional<Relation>, retry_fused,
-            (TryFusedGroupedJoin(context, relations[next], result, applicable,
-                                 JoinType::kInner, outer, ctes, fusion)));
-        fused = std::move(retry_fused);
-      }
-      if (fused.has_value()) {
-        deferred_probe.reset();
-        deferred_probe_rel.reset();
-        result = std::move(*fused);
-        fusion->fired = true;
-        joined.insert(next);
-        remaining.erase(next);
-        break;
-      }
-    }
     if (deferred_probe_rel == next) {
       RETURN_IF_FAIL(materialize_deferred());
     }
@@ -8629,20 +8251,6 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
   }
   if (deferred_probe_rel.has_value()) {
     RETURN_IF_FAIL(materialize_deferred());
-  }
-  if (remaining.empty() && fusion != nullptr && fusion->eligible &&
-      !fusion->fired && *where_fully_applied && join_residual.empty() &&
-      relations.size() >= 2) {
-    Relation absorbed_dummy(context.execution_runtime());
-    absorbed_dummy.rows.emplace_back();
-    ASSIGN_OR_RETURN(
-        std::optional<Relation>, fused,
-        (TryFusedGroupedJoin(context, result, absorbed_dummy, {},
-                             JoinType::kInner, outer, ctes, fusion)));
-    if (fused.has_value()) {
-      result = std::move(*fused);
-      fusion->fired = true;
-    }
   }
   if (!join_residual.empty()) {
     // Subquery-bearing or constant-only ON conjuncts never made it into a

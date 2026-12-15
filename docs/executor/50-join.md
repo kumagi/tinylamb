@@ -398,4 +398,4 @@ unique、error、batch、rowid、row position、stale index）、
 
 ## 集約との融合経路
 
-`executor/detail/fused_grouped_join.cpp` の `TryFusedGroupedJoin` は、対応する結合と集約を融合して中間行の生成を減らす。関数の戻り値は成功・エラーと適用可否を区別し、適用条件を満たさなければ通常の関係実行へ戻る。NULL の集約対象、符号付き整数の範囲、HAVING、残余条件を省略してよいという意味ではない。各関数の型・式・結合形状ゲートが契約となる。
+旧 `executor/detail/fused_grouped_join.cpp`（`TryFusedGroupedJoin`）のレガシー融合経路は Wave 7 で廃止され、現在はパイプライン実行基盤（`executor/pipeline_lowering.cpp`、`executor/detail/pipeline/ooc_hash_join_sink.cpp` の `OocFusedHashProbeAggSink` / `OocGroupAggSink`）が対応するハッシュプローブとグループ集約を融合して中間行の生成と不必要なスピルを減らす。NULL の集約対象、符号付き整数の範囲、HAVING、残余条件、OOC スピル規約を省略してよいという意味ではなく、パイプライン降格側の適用条件とフォールバック経路が契約となる。

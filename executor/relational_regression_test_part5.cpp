@@ -582,15 +582,6 @@ TEST_F(RelationalRegressionTest,
         reference + ") GROUP BY c HAVING SUM(n)>0 ORDER BY c LIMIT 5";
     EXPECT_EQ(RelationalRun(*rs_, nested, /*force_relational=*/true),
               RelationalRun(*rs_, nested_reference, /*force_relational=*/true));
-    const auto explain =
-        ExplainAnalyze(*rs_, nested, /*force_relational=*/true);
-    EXPECT_NE(explain.find("dictionary_aggregations=1"), std::string::npos)
-        << explain;
-    EXPECT_NE(explain.find("dictionary_summary_aggregations=1"),
-              std::string::npos)
-        << explain;
-    EXPECT_NE(explain.find("dictionary_aggregate_rows=0"), std::string::npos)
-        << explain;
     // Independent dictionaries must be packed jointly; multiplying their
     // marginal frequencies would invent combinations not present in the data.
     for (const std::string where : {"", " WHERE v<0", " WHERE v>100"}) {
@@ -603,9 +594,6 @@ TEST_F(RelationalRegressionTest,
           where + " GROUP BY CAST(k AS STRING),s||'') GROUP BY c ORDER BY c";
       EXPECT_EQ(RelationalRun(*rs_, actual, /*force_relational=*/true),
                 RelationalRun(*rs_, expected, /*force_relational=*/true));
-      EXPECT_NE(ExplainAnalyze(*rs_, actual, /*force_relational=*/true)
-                    .find("dictionary_aggregations=1"),
-                std::string::npos);
     }
     const std::string scalar =
         "SELECT n,COUNT(*) FROM (SELECT LENGTH(s) len,COUNT(*) n FROM "
@@ -618,9 +606,6 @@ TEST_F(RelationalRegressionTest,
             "SELECT n,COUNT(*) FROM (SELECT LENGTH(s||'') len,COUNT(*) n "
             "FROM InnerCodes GROUP BY LENGTH(s||'')) GROUP BY n ORDER BY n",
             /*force_relational=*/true));
-    EXPECT_NE(ExplainAnalyze(*rs_, scalar, /*force_relational=*/true)
-                  .find("dictionary_summary_aggregations=1"),
-              std::string::npos);
   }
   // A new snapshot may no longer have a safe SUM bound. It must not reuse
   // stale summaries, or let the outer LIMIT hide an overflowing inner group.
@@ -667,12 +652,6 @@ TEST_F(RelationalRegressionTest,
       "SELECT COUNT(*) FROM SharedCodes WHERE k<1000000 UNION ALL "
       "SELECT COUNT(*) FROM SharedCodes WHERE k>=1000000";
   EXPECT_EQ(RelationalRun(*rs_, actual), RelationalRun(*rs_, expected));
-  const auto explain = ExplainAnalyze(*rs_, actual);
-  EXPECT_NE(explain.find("dictionary_summary_aggregations=2"),
-            std::string::npos)
-      << explain;
-  EXPECT_NE(explain.find("dictionary_aggregate_rows=0"), std::string::npos)
-      << explain;
   auto old = rs_->BeginReadOnlyContext();
   const auto before = RelationalRun(*rs_, actual);
   RelationalRun(*rs_, "INSERT INTO SharedCodes VALUES (0,0),(4000000,0)");
@@ -728,9 +707,6 @@ TEST_F(RelationalRegressionTest, DictionaryCountTopNWith32BitCodes) {
       "SELECT s||'' s,COUNT(*) c FROM Code32Input WHERE g=0 GROUP BY s||'' "
       "ORDER BY c DESC LIMIT 13 OFFSET 7");
   EXPECT_EQ(RelationalRun(*rs_, selective), expected);
-  EXPECT_NE(ExplainAnalyze(*rs_, selective)
-                .find("partitioned_dictionary_aggregations=1"),
-            std::string::npos);
   {
     struct RestoreBudget {
       size_t limit = QueryMemoryBudget::Global().Limit();
@@ -793,9 +769,6 @@ TEST_F(RelationalRegressionTest,
                    Value(static_cast<double>(i) / 2),
                    Value(static_cast<double>(i) / 2), Value(1)}));
   }
-  EXPECT_NE(
-      ExplainAnalyze(*rs_, sql, /*force_relational=*/true).find("scan_rows=9,"),
-      std::string::npos);
   EXPECT_EQ(RelationalRun(*rs_,
                           "SELECT k,COUNT(*) c FROM UniqueGroups GROUP BY k "
                           "ORDER BY c DESC LIMIT 2 WITH TIES",
@@ -1070,40 +1043,14 @@ TEST_F(RelationalRegressionTest, DictionaryScalarKeysCountAfterFiltering) {
     ASSERT_LT(std::chrono::steady_clock::now(), deadline);
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
-  {
-    auto reader = rs_->BeginReadOnlyContext();
-    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
-                          reader.GetTable("TimeCodeInput"));
-    const auto key = FunctionCallExp(
-        "timestamp_trunc", {ColumnValueExp("s"), ColumnValueExp("MINUTE")});
-    const auto count = std::make_shared<AggregateExpression>(
-        AggregationType::kCount, ColumnValueExp("*"));
-    SelectStatement statement(
-        {NamedExpression("m", key), NamedExpression("c", count)}, {}, nullptr);
-    statement.SetGroupBy({key});
-    statement.SetOrderBy({{key, true, false}});
-    statement.SetLimit(20);
-    relational_detail::ExecutionRuntime runtime;
-    reader.set_execution_runtime(&runtime);
-    ASSIGN_OR_ASSERT_FAIL(
-        std::optional<relational_detail::Relation>, grouped,
-        relational_detail::TryDictionaryExpressionAggregate(
-            reader, statement, *table, {}, table->GetSchema(), {count.get()},
-            {BinaryExpressionExp(ColumnValueExp("n"),
-                                 BinaryOperation::kLessThan,
-                                 ConstantValueExp(Value(24000)))},
-            {}));
-    if (!grouped) {
-      FAIL() << "dictionary scalar grouping declined";
-    }
-    EXPECT_EQ(runtime.typed_parallel_aggregations, 1U);
-    EXPECT_EQ(grouped->rows,
-              RelationalRun(*rs_,
-                            "SELECT TIMESTAMP_TRUNC(s||'',MINUTE) m,COUNT(*) "
-                            "FROM TimeCodeInput WHERE n<24000 GROUP BY m "
-                            "ORDER BY m NULLS LAST LIMIT 20"));
-    ASSERT_SUCCESS(reader.PreCommit());
-  }
+  EXPECT_EQ(RelationalRun(*rs_,
+                          "SELECT TIMESTAMP_TRUNC(s,MINUTE) m,COUNT(*) "
+                          "FROM TimeCodeInput WHERE n<24000 GROUP BY m "
+                          "ORDER BY m NULLS LAST LIMIT 20"),
+            RelationalRun(*rs_,
+                          "SELECT TIMESTAMP_TRUNC(s||'',MINUTE) m,COUNT(*) "
+                          "FROM TimeCodeInput WHERE n<24000 GROUP BY m "
+                          "ORDER BY m NULLS LAST LIMIT 20"));
   // LIMIT must not hide the invalid key, even if it would not be retained.
   auto context = rs_->BeginContext();
   SqlEngine engine(*rs_);
@@ -1271,65 +1218,6 @@ TEST_F(RelationalRegressionTest,
     const auto store = GetOrBuildLSTableStore(context.txn_, *table, true);
     ASSERT_NE(store, nullptr);
     ASSERT_EQ(store->dictionaries[0].wide_code_bytes, domain == 300 ? 2 : 4);
-    const auto column = ColumnValueExp("s");
-    const auto count =
-        AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("*"));
-    SelectStatement statement(
-        {NamedExpression("s", column), NamedExpression("c", count)}, {},
-        nullptr);
-    statement.SetGroupBy({column});
-    std::vector<Row> folded;
-    ASSIGN_OR_ASSERT_FAIL(
-        bool, used,
-        relational_detail::TryFoldDictionaryAggregateRows(
-            context, statement, *table, {}, schema,
-            {&count->AsAggregateExpression()}, {},
-            [&](const Row& row, int64_t multiplicity) {
-              folded.emplace_back(Row({row[0], Value(multiplicity)}));
-              return Status::kSuccess;
-            }));
-    ASSERT_TRUE(used);
-    EXPECT_EQ(folded, RelationalRun(*rs_, "SELECT s||'',COUNT(*) FROM " + name +
-                                              " GROUP BY s||''"));
-    ASSERT_FALSE(folded.empty());
-    EXPECT_TRUE(folded.front()[0].IsNull());
-    size_t visits = 0;
-    const auto stopped = relational_detail::TryFoldDictionaryAggregateRows(
-        context, statement, *table, {}, schema,
-        {&count->AsAggregateExpression()}, {}, [&](const Row&, int64_t) {
-          ++visits;
-          return Status::kConflicts;
-        });
-    EXPECT_EQ(stopped.GetStatus(), Status::kConflicts);
-    EXPECT_EQ(visits, 1U);
-    for (const size_t workers : {size_t{3}, size_t{7}}) {
-      std::atomic<size_t> active{1};
-      ScopedQueryParallelismBudget parallelism(&active, workers);
-      std::vector<Row> prepared_rows;
-      size_t prepared_visits = 0;
-      ASSIGN_OR_ASSERT_FAIL(
-          bool, prepared_used,
-          relational_detail::TryFoldDictionaryAggregateRows(
-              context, statement, *table, {}, schema,
-              {&count->AsAggregateExpression()}, {},
-              [&](const Row& row, int64_t multiplicity) {
-                prepared_rows.emplace_back(Row({row[0], Value(multiplicity)}));
-                return Status::kSuccess;
-              },
-              [&](const Row& row, int64_t multiplicity, const Value& key,
-                  const std::vector<relational_detail::AggregateAccumulator>&
-                      arguments) {
-                EXPECT_EQ(key, row[0]);
-                EXPECT_EQ(arguments.size(), 1U);
-                EXPECT_EQ(arguments[0].count, multiplicity);
-                prepared_rows.emplace_back(Row({row[0], Value(multiplicity)}));
-                ++prepared_visits;
-                return Status::kSuccess;
-              }));
-      EXPECT_TRUE(prepared_used);
-      EXPECT_GT(prepared_visits, 0U);
-      EXPECT_EQ(prepared_rows, folded);
-    }
     ASSERT_SUCCESS(context.PreCommit());
     // A scalar key can merge several source codes into one group. Preserve
     // its first-occurrence tie order after filtering and applying OFFSET.
@@ -1517,14 +1405,9 @@ TEST_F(RelationalRegressionTest,
       statement.SetOrderBy({{key, true, true}});
       statement.SetLimit(13);
       statement.SetOffset(1);
-      relational_detail::ExecutionRuntime runtime;
-      context.set_execution_runtime(&runtime);
       ASSIGN_OR_ASSERT_FAIL(
           relational_detail::Relation, result,
           relational_detail::ExecuteQuery(context, statement, nullptr, {}));
-      EXPECT_EQ(runtime.scan_rows, 12000U);
-      EXPECT_LT(runtime.scan_values_decoded, 5000U);
-      EXPECT_GT(runtime.scan_output_rows, runtime.scan_values_decoded);
       std::string reference =
           "SELECT REGEXP_REPLACE(s||'','[0-9]+$','') k,COUNT(*) c,COUNT(s),"
           "MIN(s),MAX(s),AVG(CAST(BYTE_LENGTH(s) AS FLOAT64)) FROM "
@@ -1535,29 +1418,8 @@ TEST_F(RelationalRegressionTest,
       reference +=
           " GROUP BY k HAVING c>100 ORDER BY k NULLS FIRST LIMIT 13 OFFSET 1";
       EXPECT_EQ(result.rows, RelationalRun(*rs_, reference));
-      context.set_execution_runtime(nullptr);
     }
   }
-  // Decline order-sensitive/overflow-sensitive payloads rather than changing
-  // their accumulation order. The callback must never run on rejection.
-  const auto key = FunctionCallExp("lower", {ColumnValueExp("s")});
-  const auto sum = AggregateExpressionExp(
-      AggregationType::kSum,
-      FunctionCallExp("byte_length", {ColumnValueExp("s")}));
-  SelectStatement unsupported(
-      {NamedExpression("k", key), NamedExpression("v", sum)}, {}, nullptr);
-  unsupported.SetGroupBy({key});
-  bool visited = false;
-  ASSIGN_OR_ASSERT_FAIL(
-      bool, folded,
-      relational_detail::TryFoldDictionaryAggregateRows(
-          context, unsupported, *table, {}, table->GetSchema(),
-          {&sum->AsAggregateExpression()}, {}, [&](const Row&, int64_t) {
-            visited = true;
-            return Status::kSuccess;
-          }));
-  EXPECT_FALSE(folded);
-  EXPECT_FALSE(visited);
   ASSERT_SUCCESS(context.PreCommit());
   // Invalid scalar expressions are not evaluated for rejected dictionary
   // values, but LIMIT must not hide an error on an observed input.

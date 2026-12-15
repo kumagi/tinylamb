@@ -51,47 +51,17 @@ FROZEN_PATTERNS: tuple[str, ...] = (
 
 TEST_FILE_RE = re.compile(r"_test(?:_part\d+)?\.cpp$")
 
-# Exact per-file line-count ceilings locked after Wave 2 paydown:
-# 37 files, 124,780 total lines. Never raise these values; shrink or delete
+# Exact per-file line-count ceilings locked after Wave 7 slimming:
+# 7 files, 31,246 total lines. Never raise these values; shrink or delete
 # entries as legacy code is consolidated.
 DEFAULT_BASELINE: dict[str, int] = {
-    "executor/detail/fused_compact_radix.cpp": 972,
-    "executor/detail/fused_dense_aggregates.cpp": 714,
-    "executor/detail/fused_dense_split.cpp": 919,
-    "executor/detail/fused_group_dictionary.cpp": 413,
-    "executor/detail/fused_group_emit.cpp": 2442,
-    "executor/detail/fused_group_key_layout.cpp": 2125,
-    "executor/detail/fused_group_probe.cpp": 4978,
-    "executor/detail/fused_grouped_join.cpp": 9396,
-    "executor/detail/fused_grouped_join_program.cpp": 702,
-    "executor/detail/fused_grouped_join_stream.cpp": 4611,
-    "executor/detail/fused_raw_aggregates.cpp": 853,
-    "executor/detail/fused_varchar_groups.cpp": 815,
-    "executor/detail/typed_stream_aggregate.cpp": 6435,
-    "executor/detail/typed_stream_aggregate_compact.cpp": 7719,
-    "executor/detail/typed_stream_aggregate_dict.cpp": 4567,
-    "executor/detail/typed_stream_aggregate_direct.cpp": 5623,
-    "executor/detail/typed_stream_aggregate_partitioned.cpp": 6913,
+    "executor/detail/typed_stream_aggregate.cpp": 6371,
+    "executor/detail/typed_stream_aggregate_partitioned.cpp": 5899,
     "executor/relational_derived.cpp": 1915,
     "executor/relational_factory.cpp": 1978,
-    "executor/relational_group_thresholds.cpp": 1445,
-    "executor/relational_grouped_cte_joins.cpp": 3886,
-    "executor/relational_intersect_counts.cpp": 1158,
-    "executor/relational_market_share.cpp": 2106,
-    "executor/relational_ordered_fetch.cpp": 826,
-    "executor/relational_ordered_limits.cpp": 1821,
-    "executor/relational_preaggregation.cpp": 2150,
-    "executor/relational_projection.cpp": 6122,
-    "executor/relational_quotient_set_counts.cpp": 1150,
-    "executor/relational_return_counts.cpp": 2308,
-    "executor/relational_revenue_runs.cpp": 1741,
-    "executor/relational_scalar_counts.cpp": 2452,
+    "executor/relational_projection.cpp": 6093,
     "executor/relational_set_ops.cpp": 2702,
-    "executor/relational_witness_counts.cpp": 2759,
-    "query/select_grouped_rewrites.cpp": 6121,
-    "query/select_rewrites.cpp": 6350,
-    "query/select_set_and_join_rewrites.cpp": 5914,
-    "query/tpch_select_rewrites.cpp": 9679,
+    "query/select_rewrites.cpp": 6288,
 }
 
 

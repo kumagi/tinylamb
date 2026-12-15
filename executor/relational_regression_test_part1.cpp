@@ -1466,9 +1466,6 @@ TEST_F(RelationalRegressionTest,
   for (size_t i = 0; i < rows.size(); ++i) {
     EXPECT_EQ(rows[i], Row({Value(i), Value(20), Value(4)}));
   }
-  EXPECT_NE(ExplainAnalyze(*rs_, sql, /*force_relational=*/true)
-                .find("grouped_join_fusions=1"),
-            std::string::npos);
   EXPECT_EQ(
       RelationalRun(*rs_, R"sql(
     SELECT c.m,COUNT(*),SUM(a.v),MAX(c.m) FROM AggTable a,
@@ -1543,9 +1540,6 @@ TEST_F(RelationalRegressionTest, GroupedWindowFusesJoinBeforeWindowEvaluation) {
   ASSERT_EQ(rows.size(), 2U);
   EXPECT_EQ(rows[0], Row({Value(2), Value(40), Value(20)}));
   EXPECT_EQ(rows[1], Row({Value(40), Value(40), Value(20)}));
-  EXPECT_NE(ExplainAnalyze(*rs_, sql, /*force_relational=*/true)
-                .find("grouped_join_fusions=1"),
-            std::string::npos);
   const auto reused = RelationalRun(
       *rs_,
       "SELECT a.k, SUM(b.v) AS subtotal, SUM(SUM(b.v)) OVER "
@@ -1603,9 +1597,6 @@ TEST_F(RelationalRegressionTest, FusedConstantOutputsKeepNullsAndTopN) {
                                    Value(42), Value(20), Value(20)}),
                               Row({Value(40), Value("channel"), Value(),
                                    Value(42), Value(), Value(0)})}));
-  EXPECT_NE(ExplainAnalyze(*rs_, sql, /*force_relational=*/true)
-                .find("grouped_join_fusions=1"),
-            std::string::npos);
   EXPECT_EQ(RelationalRun(*rs_, "SELECT 'count' AS tag,k.k,COUNT(a.v)" + from +
                                     "GROUP BY k.k ORDER BY tag,k.k LIMIT 1"),
             std::vector<Row>({Row({Value("count"), Value(1), Value(20)})}));
@@ -1635,9 +1626,6 @@ TEST_F(RelationalRegressionTest, FullJoinNullAggregatesKeepMultiplicity) {
   EXPECT_EQ(RelationalRun(*rs_, select + from),
             std::vector<Row>({Row({Value(1), Value(1), Value(4), Value(8),
                                    Value(4), Value(30), Value(3)})}));
-  EXPECT_NE(ExplainAnalyze(*rs_, select + from, /*force_relational=*/true)
-                .find("grouped_join_fusions=1"),
-            std::string::npos);
   // A rejected ON pair leaves BOTH input rows eligible for null extension.
   EXPECT_EQ(RelationalRun(*rs_, select + from + " AND l.v>r.v"),
             std::vector<Row>({Row({Value(3), Value(3), Value(0), Value(8),
@@ -1902,29 +1890,13 @@ TEST_F(RelationalRegressionTest,
                                        Value(3), Value(-3), Value(5)}),
                                   Row({Value::DateFromDays(19007), Value("k7"),
                                        Value(3), Value(4), Value(5)})};
-  const auto counter = [](const std::string& explain, std::string_view name) {
-    const auto at = explain.find(name);
-    if (at == std::string::npos) {
-      return size_t{0};
-    }
-    return static_cast<size_t>(std::stoull(explain.substr(at + name.size())));
-  };
-
   EXPECT_EQ(RelationalRun(*rs_, sql, /*force_relational=*/true), expected);
-  const auto explain = ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
-  EXPECT_GE(counter(explain, "transfer_scan_tested="), 6146U) << explain;
-  EXPECT_GT(counter(explain, "transfer_scan_rejected="), 6000U) << explain;
-  EXPECT_EQ(counter(explain, "transfer_seed_rows="), 6146U) << explain;
 
   // Without a null-rejecting WHERE, unmatched LEFT rows (including 'K7' and
   // NULL dt) must be preserved and transfer must not prune the scan.
   EXPECT_EQ(
       RelationalRun(*rs_, prefix + tail, /*force_relational=*/true).size(),
       2051U);
-  EXPECT_EQ(
-      counter(ExplainAnalyze(*rs_, prefix + tail, /*force_relational=*/true),
-              "transfer_scan_tested="),
-      0U);
 }
 
 }  // namespace

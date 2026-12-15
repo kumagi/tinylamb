@@ -46,7 +46,6 @@
 #include "executor/detail/columnar_table.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/flat_int_key_map.hpp"
-#include "executor/detail/fused_grouped_join.hpp"
 #include "executor/detail/planning_columnar_keys.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/scan_filter.hpp"
