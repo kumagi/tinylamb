@@ -2542,8 +2542,8 @@ bool FullScanIterator::AdvanceFromStubPage() {
   return FullScanInternal::AdvanceChain(*this, predecessor, saved_next);
 }
 
-bool FullScanIterator::StubBlockAllRowsMatch(
-    const TlcsFile& tlcs, uint32_t block_idx) const noexcept {
+bool FullScanIterator::StubBlockAllRowsMatch(const TlcsFile& tlcs,
+                                             uint32_t block_idx) const {
   if (!FullScanInternal::HasNoRowFilters(*this)) {
     return false;
   }
@@ -2972,12 +2972,19 @@ size_t FullScanIterator::DecodeStubBlockBatch(TypedCellBatch* batch,
                               stub_match_rows_)) {
     return fail_stub();
   }
-  const bool kept_has_null = std::ranges::any_of(
-      typed_keep_slots_,
-      [&](slot_t c) { return stub_cache_->ColumnPtr(c)->has_null; });
+  bool kept_has_null = false;
+  for (const slot_t c : typed_keep_slots_) {
+    const auto* col = stub_cache_->ColumnPtr(c);
+    if (col == nullptr) {
+      return fail_stub();
+    }
+    kept_has_null = kept_has_null || col->has_null;
+  }
+  static const TlcsFile::DecodedColumnChunk kEmptyChunk{};
   auto resolve = [&](slot_t c) {
+    const auto* col = stub_cache_->ColumnPtr(c);
     return ColWrapper<TlcsFile::DecodedColumnChunk>{
-        .col = *stub_cache_->ColumnPtr(c)};
+        .col = col != nullptr ? *col : kEmptyChunk};
   };
   const auto next_match_slot = [&]() -> slot_t {
     return static_cast<slot_t>(stub_match_cursor_ < stub_match_rows_.size()

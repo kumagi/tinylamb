@@ -357,7 +357,7 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
       uint32_t idx, MmapReadContext* read_ctx = nullptr) const;
   [[nodiscard]] bool BlockAllRowsMatchPeek(
       uint32_t block_idx,
-      const std::vector<IntegerPeekCompare>& peek_compares) const noexcept;
+      const std::vector<IntegerPeekCompare>& peek_compares) const;
   [[nodiscard]] const LSTableColumnDictionary& Dictionary(
       slot_t col) const noexcept {
     static const LSTableColumnDictionary empty;
@@ -367,7 +367,7 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
     return col < dict_kinds_.size() ? dict_kinds_[col] : TlcsDictKind::kNone;
   }
 
-  [[nodiscard]] uint32_t FindBlockIndex(page_id_t pid) const noexcept;
+  [[nodiscard]] uint32_t FindBlockIndex(page_id_t pid) const;
 
   [[nodiscard]] bool BlockMatchesZoneMaps(
       uint32_t block_idx, const std::vector<IntegerPeekCompare>* peek_compares,
@@ -376,14 +376,13 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
       const std::vector<VarcharPeekCompare>* varchar_peeks = nullptr,
       const Schema* schema = nullptr,
       std::span<const std::pair<slot_t, const RuntimeFilterGroup*>>
-          extra_runtime_filters = {}) const noexcept;
+          extra_runtime_filters = {}) const;
 
   // Reads the integer/date zone-map [min_out, max_out] for `(block_idx, col)`.
   // Returns false if the block is empty, out of range, non-integer, or lacks
   // min/max statistics (or if the directory group failed to load).
   [[nodiscard]] bool BlockIntBounds(uint32_t block_idx, slot_t col,
-                                    int64_t* min_out,
-                                    int64_t* max_out) const noexcept;
+                                    int64_t* min_out, int64_t* max_out) const;
 
   // Streaming decode of only `column_ids` for `block_idx` into caller-owned
   // reusable buffers (`out`, optional `io_scratch`). Safe to call concurrently

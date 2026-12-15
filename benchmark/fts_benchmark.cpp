@@ -289,13 +289,18 @@ int main(int argc, char** argv) try {
   struct DbCleanupGuard {
     tinylamb::Database* db = nullptr;
     bool keep = false;
+    DbCleanupGuard(tinylamb::Database* d, bool k) : db(d), keep(k) {}
+    DbCleanupGuard(const DbCleanupGuard&) = delete;
+    DbCleanupGuard& operator=(const DbCleanupGuard&) = delete;
+    DbCleanupGuard(DbCleanupGuard&&) = delete;
+    DbCleanupGuard& operator=(DbCleanupGuard&&) = delete;
     ~DbCleanupGuard() {
       if (db != nullptr && !keep) {
         db->DeleteAll();
       }
     }
   };
-  const DbCleanupGuard db_cleanup{database.get(), options.keep};
+  const DbCleanupGuard db_cleanup(database.get(), options.keep);
   tinylamb::SqlEngine engine(*database);
   {
     tinylamb::TransactionContext ctx = database->BeginContext();

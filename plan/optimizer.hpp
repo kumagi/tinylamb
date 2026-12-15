@@ -48,9 +48,9 @@ class Optimizer {
 
   static StatusOr<Plan> Optimize(const QueryData& query,
                                  TransactionContext& ctx);
-  static StatusOr<Plan> Optimize(const QueryData& query,
+  static StatusOr<Plan> Optimize(const QueryData& input_query,
                                  TransactionContext& ctx,
-                                 const OptimizerOptions& options);
+                                 const OptimizerOptions& opts);
   // Syntactic admission shared by SQL routing and the grouped memo bridge.
   static bool SupportsGrouping(const std::vector<Expression>& keys,
                                const std::vector<NamedExpression>& outputs);

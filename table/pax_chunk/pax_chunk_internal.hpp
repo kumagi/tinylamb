@@ -95,7 +95,7 @@ TINYLAMB_ALWAYS_INLINE void AppendI64(std::vector<char>& buf, int64_t v) {
   AppendBE(buf, static_cast<uint64_t>(v));
 }
 
-inline bool ReadBE(const char* p, auto* out) = delete;
+bool ReadBE(const char* p, auto* out) = delete;
 template <class T>
 inline T ReadBE(const char* p) {
   T v{};
@@ -468,7 +468,7 @@ inline bool ParseDictHeader(const char* region, const char* region_end,
   const int cw = BitsNeeded(ncodes - 1U);
   const size_t code_bytes =
       ((static_cast<size_t>(n) * static_cast<size_t>(cw)) + 7U) / 8U;
-  if (static_cast<size_t>(region_end - (region + 2)) < code_bytes) {
+  if (std::cmp_less(region_end - (region + 2), code_bytes)) {
     return false;
   }
   const char* dict = region + 2 + code_bytes;
@@ -512,7 +512,7 @@ inline bool ParseFsstRegionHeader(const char* region, const char* region_end,
                                   uint32_t n, uint16_t max_nsym,
                                   ParsedFsstRegion* out) noexcept {
   if (region == nullptr || region_end == nullptr || region_end < region ||
-      static_cast<size_t>(region_end - region) < 6U) {
+      std::cmp_less(region_end - region, 6U)) {
     return false;
   }
   out->symbol_count = ReadBE16(region);
@@ -533,7 +533,7 @@ inline bool ParseFsstRegionHeader(const char* region, const char* region_end,
     cursor += slen;
   }
   const size_t table_bytes = static_cast<size_t>(n) * 4U;
-  if (static_cast<size_t>(region_end - cursor) < table_bytes ||
+  if (std::cmp_less(region_end - cursor, table_bytes) ||
       static_cast<size_t>(region_end - cursor) - table_bytes <
           out->stream_len) {
     return false;
@@ -676,7 +676,7 @@ template <typename Fn>
 inline bool WalkRleRuns(const char* region, const char* reg_end, uint32_t runs,
                         uint32_t rc, Fn&& fn, uint32_t* pos_out = nullptr) {
   if (region == nullptr || reg_end == nullptr || reg_end < region ||
-      static_cast<size_t>(reg_end - region) < 4U ||
+      std::cmp_less(reg_end - region, 4U) ||
       static_cast<size_t>(runs) >
           (static_cast<size_t>(reg_end - region) - 4U) / 12U) {
     return false;

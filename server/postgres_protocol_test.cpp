@@ -2006,8 +2006,9 @@ TEST(PostgresProtocolTest,
   EXPECT_EQ(low_written, 0U);
 }
 
+namespace {
 std::string ToHex(std::span<const uint8_t> bytes) {
-  static constexpr char kHex[] = "0123456789abcdef";
+  static constexpr std::string_view kHex = "0123456789abcdef";
   std::string out;
   out.reserve(bytes.size() * 2);
   for (const uint8_t b : bytes) {
@@ -2016,6 +2017,7 @@ std::string ToHex(std::span<const uint8_t> bytes) {
   }
   return out;
 }
+}  // namespace
 
 TEST(PostgresProtocolTest, CryptoPrimitivesMatchNistAndRfcVectors) {
   const auto sha_empty = Sha256("");
@@ -2046,7 +2048,10 @@ TEST(PostgresProtocolTest, CryptoPrimitivesMatchNistAndRfcVectors) {
 TEST(PostgresProtocolTest, Base64AndScramSha256MatchRfc7677Vector) {
   const std::optional<std::vector<uint8_t>> salt =
       Base64Decode("W22ZaJ0SNY7soEsUEjb6gQ==");
-  ASSERT_TRUE(salt.has_value());
+  if (!salt.has_value()) {
+    FAIL() << "salt decode failed";
+    return;
+  }
   const std::string client_first = "n,,n=user,r=rOprNGfwEbeRWgbNEkqO";
   std::string initial_payload = "SCRAM-SHA-256";
   initial_payload.push_back('\0');
@@ -2076,7 +2081,10 @@ TEST(PostgresProtocolTest, Base64AndScramSha256MatchRfc7677Vector) {
 TEST(PostgresProtocolTest, ScramSha256RejectsBadProofAndUnsupportedFrames) {
   const std::optional<std::vector<uint8_t>> salt =
       Base64Decode("W22ZaJ0SNY7soEsUEjb6gQ==");
-  ASSERT_TRUE(salt.has_value());
+  if (!salt.has_value()) {
+    FAIL() << "salt decode failed";
+    return;
+  }
   const std::string sasl_msg = AuthenticationSASL({"SCRAM-SHA-256"});
   EXPECT_EQ(sasl_msg[0], 'R');
   EXPECT_NE(sasl_msg.find("SCRAM-SHA-256"), std::string::npos);

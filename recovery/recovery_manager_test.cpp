@@ -1427,7 +1427,8 @@ TEST_F(RecoveryManagerTest,
   constexpr int kRowsPerPage = 4;
   const std::string payload_pad(800, 'p');
   std::vector<page_id_t> committed_pids;
-  committed_pids.reserve(kCommittedTxns * kPagesPerTxn);
+  committed_pids.reserve(static_cast<size_t>(kCommittedTxns) *
+                         static_cast<size_t>(kPagesPerTxn));
   page_id_t loser_pid = 0;
   lsn_t clean_end = 0;
 
@@ -1502,7 +1503,8 @@ TEST_F(RecoveryManagerTest,
     Transaction verify = tm.Begin();
     for (int t = 0; t < kCommittedTxns; ++t) {
       const page_id_t first_pid =
-          committed_pids[static_cast<size_t>(t * kPagesPerTxn)];
+          committed_pids[static_cast<size_t>(t) *
+                         static_cast<size_t>(kPagesPerTxn)];
       ASSIGN_OR_ASSERT_FAIL(PageRef, page, pm->GetPage(first_pid));
       ASSIGN_OR_ASSERT_FAIL(std::string_view, first_row, page->Read(verify, 0));
       EXPECT_TRUE(first_row.starts_with("t" + std::to_string(t) + "_p0_r0_"));
@@ -1975,11 +1977,16 @@ TEST_F(RecoveryManagerTest,
   const std::string db_path = prefix_ + "-p2-multi.db";
   struct DbCleanup {
     std::string path;
+    explicit DbCleanup(std::string p) : path(std::move(p)) {}
+    DbCleanup(const DbCleanup&) = delete;
+    DbCleanup& operator=(const DbCleanup&) = delete;
+    DbCleanup(DbCleanup&&) = delete;
+    DbCleanup& operator=(DbCleanup&&) = delete;
     ~DbCleanup() {
       std::error_code ec;
       std::filesystem::remove(path, ec);
     }
-  } db_cleanup{db_path};
+  } db_cleanup(db_path);
   constexpr size_t kSeg = 256;
   constexpr page_id_t kPid = 1;
   const std::string row_ok(40, 'k');

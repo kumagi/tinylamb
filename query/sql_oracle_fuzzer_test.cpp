@@ -181,11 +181,12 @@ TEST_P(SqlOracleSeededTest, SeededIterationsHoldOracles) {
   RunSeededOracleRange(seed, seed + 1);
 }
 
-INSTANTIATE_TEST_SUITE_P(SeedShards, SqlOracleSeededTest,
-                         ::testing::Range(uint32_t{1}, uint32_t{64}),
-                         [](const ::testing::TestParamInfo<uint32_t>& info) {
-                           return "Shard" + std::to_string(info.param);
-                         });
+INSTANTIATE_TEST_SUITE_P(
+    SeedShards, SqlOracleSeededTest,
+    ::testing::Range(uint32_t{1}, uint32_t{64}),
+    [](const ::testing::TestParamInfo<uint32_t>& param_info) {
+      return "Shard" + std::to_string(param_info.param);
+    });
 
 // Single-seed shards cannot guarantee all three ordinal shapes in a single
 // shard; run seeds until every shape is observed and verified (capped at 16)
@@ -314,7 +315,7 @@ TEST(SqlOracleFuzzer, PlanFeedbackBanditObservesDistinctPlans) {
   TransactionContext ctx = db.BeginContext();
   OracleSession session;
   SqlEngine engine(db);
-  for (const std::string& explain_sql :
+  for (const char* explain_sql :
        {"EXPLAIN SELECT u FROM t_fb WHERE a = 10;",
         "EXPLAIN SELECT a, COUNT(*) FROM t_fb GROUP BY a;"}) {
     const int flavour = session.SelectFlavour(3);

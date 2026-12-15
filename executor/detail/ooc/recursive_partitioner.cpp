@@ -397,7 +397,7 @@ Status RecursivePartitioner::WriteRowToBucket(BucketWriter* bucket, Row&& row,
       RETURN_IF_FAIL(FlushBucket(bucket, scratch, writer_buf));
       RETURN_IF_FAIL(
           FlushBucketWriterIfNeeded(bucket, flush_writer_if_unreserved));
-      if (grant_cache_->Reserve(est_bytes)) {
+      if (grant_cache_.has_value() && grant_cache_->Reserve(est_bytes)) {
         row_reserved = est_bytes;
       }
     }

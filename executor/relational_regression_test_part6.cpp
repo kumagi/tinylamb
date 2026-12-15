@@ -1050,8 +1050,10 @@ TEST_F(RelationalRegressionTest,
           relational_detail::Relation, result,
           relational_detail::ExecuteQuery(context, statement, nullptr, {}));
       EXPECT_EQ(result.rows, expected);
-      const std::string pipeline_query =
-          prefix + std::string(filter) + " GROUP BY k" + tail;
+      std::string pipeline_query = prefix;
+      pipeline_query += filter;
+      pipeline_query += " GROUP BY k";
+      pipeline_query += tail;
       EXPECT_EQ(RelationalRun(*rs_, pipeline_query), expected);
       if (workers == 1 || workers == 4) {
         const std::string profile = ExplainAnalyze(*rs_, pipeline_query);

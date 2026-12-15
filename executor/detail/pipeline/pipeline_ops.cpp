@@ -625,8 +625,8 @@ Status RowVectorSource::OpenParallel(PipelineContext* /*ctx*/,
   worker_cursors_.assign(wcount, WorkerCursor{});
   for (size_t w = 0; w < wcount; ++w) {
     worker_cursors_[w] = WorkerCursor{
-        .next_row = start_idx + (rem * w) / wcount,
-        .end_row = start_idx + (rem * (w + 1)) / wcount,
+        .next_row = start_idx + ((rem * w) / wcount),
+        .end_row = start_idx + ((rem * (w + 1)) / wcount),
     };
   }
   return Status::kSuccess;
@@ -1157,9 +1157,9 @@ Status ParallelTableScanSource::FillTypedBatch(Iterator* iter,
     return Status::kSuccess;
   }
   out->Reset(output_schema_, count);
-  std::array<int64_t, kDefaultVectorSize> ints;
-  std::array<double, kDefaultVectorSize> doubles;
-  std::array<uint8_t, kDefaultVectorSize> nulls;
+  std::array<int64_t, kDefaultVectorSize> ints{};
+  std::array<double, kDefaultVectorSize> doubles{};
+  std::array<uint8_t, kDefaultVectorSize> nulls{};
   std::array<std::string_view, kDefaultVectorSize> strings;
   size_t variable_slot = 0;
   for (size_t col = 0; col < batch->stride; ++col) {
@@ -1283,8 +1283,8 @@ Status ParallelTableScanSource::AppendLSTableBlockRows(
   }
   const size_t base_pos = dst->Size();
   const size_t col_count = output_schema_.ColumnCount();
-  std::array<int64_t, kDefaultVectorSize> ints;
-  std::array<double, kDefaultVectorSize> doubles;
+  std::array<int64_t, kDefaultVectorSize> ints{};
+  std::array<double, kDefaultVectorSize> doubles{};
   std::array<std::string_view, kDefaultVectorSize> strings;
   std::array<uint8_t, kDefaultVectorSize> gathered_nulls{};
   for (size_t oc = 0; oc < col_count; ++oc) {
@@ -1427,7 +1427,7 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
     }
   }
   out_sel->clear();
-  std::array<int64_t, kDefaultVectorSize> tmp_ints;
+  std::array<int64_t, kDefaultVectorSize> tmp_ints{};
   for (size_t pi = 0; pi < row_filter_->simple.size(); ++pi) {
     const auto& p = row_filter_->simple[pi];
     const LSTableColumnBlock& cb = block.columns[TableColumnSlot(p.column)];
@@ -1744,10 +1744,15 @@ StatusOr<bool> ParallelTableScanSource::NextBatchWorker(PipelineContext* ctx,
   ScanBatchedRejectCounts varchar_rejected;
   ScanBatchedRejectCounts composite_rejected;
   struct RejectFlushGuard {
-    ScanBatchedRejectCounts& vc;
-    ScanBatchedRejectCounts& cc;
-    const std::vector<VarcharRuntimeFilterEntry>& vf;
-    const std::vector<CompositeRuntimeFilterEntry>& cf;
+    RejectFlushGuard(ScanBatchedRejectCounts& vc_in,
+                     ScanBatchedRejectCounts& cc_in,
+                     const std::vector<VarcharRuntimeFilterEntry>& vf_in,
+                     const std::vector<CompositeRuntimeFilterEntry>& cf_in)
+        : vc(vc_in), cc(cc_in), vf(vf_in), cf(cf_in) {}
+    RejectFlushGuard(const RejectFlushGuard&) = delete;
+    RejectFlushGuard& operator=(const RejectFlushGuard&) = delete;
+    RejectFlushGuard(RejectFlushGuard&&) = delete;
+    RejectFlushGuard& operator=(RejectFlushGuard&&) = delete;
     ~RejectFlushGuard() {
       if (!vf.empty()) {
         vc.Flush(vf);
@@ -1756,8 +1761,12 @@ StatusOr<bool> ParallelTableScanSource::NextBatchWorker(PipelineContext* ctx,
         cc.Flush(cf);
       }
     }
-  } reject_flush_guard{varchar_rejected, composite_rejected,
-                       varchar_runtime_filters_, composite_runtime_filters_};
+    ScanBatchedRejectCounts& vc;
+    ScanBatchedRejectCounts& cc;
+    const std::vector<VarcharRuntimeFilterEntry>& vf;
+    const std::vector<CompositeRuntimeFilterEntry>& cf;
+  } reject_flush_guard(varchar_rejected, composite_rejected,
+                       varchar_runtime_filters_, composite_runtime_filters_);
 
   auto retire_invalid_iter = [&]() -> Status {
     const Status st = w.iter->GetStatus();
@@ -2418,6 +2427,10 @@ Status ProjectOp::Process(PipelineContext* /*ctx*/, const DataChunk& input,
     cols.reserve(compiled_->bytecodes.size());
     sources.reserve(compiled_->bytecodes.size());
     for (const std::optional<BytecodeProgram>& program : compiled_->bytecodes) {
+      if (!program.has_value()) {
+        return StatusError(StatusCode::kRuntimeError,
+                           "missing bytecode program in projection");
+      }
       ASSIGN_OR_RETURN(ColumnVector, col, program->TryEvaluateBatch(input));
       cols.push_back(std::move(col));
       sources.push_back(&cols.back());

@@ -1484,9 +1484,10 @@ TEST_F(
   constexpr page_id_t kForeignTree = 88022;
   constexpr int kPutCount = 2150;
   auto make_key = [](const char* pfx, int i) {
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "%s_%05d", pfx, i);
-    return std::string(buf);
+    std::array<char, 32> buf{};
+    const int n = std::snprintf(buf.data(), buf.size(), "%s_%05d", pfx, i);
+    return n > 0 ? std::string(buf.data(), static_cast<size_t>(n))
+                 : std::string();
   };
 
   Transaction txn = tm_->Begin();
@@ -1549,7 +1550,8 @@ TEST_F(
   Transaction moved_assign;
   moved_assign = std::move(moved_ctor);
   EXPECT_TRUE(moved_assign.HasPendingWalStateForTest());
-  EXPECT_FALSE(txn.HasPendingWalStateForTest());
+  EXPECT_FALSE(
+      txn.HasPendingWalStateForTest());  // NOLINT(bugprone-use-after-move)
 
   const std::string k0 = make_key("k", 0);
   const std::string k10 = make_key("k", 10);
@@ -1633,6 +1635,11 @@ TEST_F(TransactionP6aTest,
        WalRereadPendingWalStateDegradedFallbackStillSucceeds) {
   tm_->SetWalRereadThresholdBytesForTest(128);
   struct ResetGuard {
+    ResetGuard() = default;
+    ResetGuard(const ResetGuard&) = delete;
+    ResetGuard& operator=(const ResetGuard&) = delete;
+    ResetGuard(ResetGuard&&) = delete;
+    ResetGuard& operator=(ResetGuard&&) = delete;
     ~ResetGuard() { ProcessMemoryBudget::Global().ResetTestKnobs(); }
   } reset_guard;
 
@@ -2299,8 +2306,8 @@ TEST_F(TransactionTest,
     uint64_t spilled_now = 0;
     bool initial_now = false;
     Status err = Status::kSuccess;
-    ASSERT_TRUE(ws.TryInsert(rp, store, /*max_in_memory_entries=*/16,
-                             &spilled_now, &initial_now, &err))
+    ASSERT_TRUE(ws.TryInsert(rp, store, /*max_entries=*/16, &spilled_now,
+                             &initial_now, &err))
         << err;
     total_spilled_bytes += spilled_now;
     if (initial_now) {

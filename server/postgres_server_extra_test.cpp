@@ -6428,7 +6428,7 @@ TEST(PostgresServerExtraTest, SuspendedPortalBufferEnforcesPerConnectionCap) {
     overflow_opts.port = 0;
     overflow_opts.read_worker_threads = 0;
     overflow_opts.max_connections =
-        std::numeric_limits<size_t>::max() / 1024U + 1U;
+        (std::numeric_limits<size_t>::max() / 1024U) + 1U;
     PostgresServer bad_server(overflow_path, overflow_opts);
     std::string listen_err;
     EXPECT_FALSE(bad_server.Listen(&listen_err));
@@ -7035,7 +7035,7 @@ TEST(PostgresServerExtraTest,
           if (j > 0) {
             ins += ", ";
           }
-          ins += "(" + std::to_string(batch * 30 + j) + ", '" + pad + "')";
+          ins += "(" + std::to_string((batch * 30) + j) + ", '" + pad + "')";
         }
         ins += ";";
         ASSERT_TRUE(SendAll(setup.get(), QueryMessage(ins)));
@@ -7257,7 +7257,7 @@ TEST(PostgresServerExtraTest,
           if (j > 0) {
             ins += ", ";
           }
-          ins += "(" + std::to_string(b * 100 + j + 1) + ", '" + pad + "')";
+          ins += "(" + std::to_string((b * 100) + j + 1) + ", '" + pad + "')";
         }
         ins += ";";
         ASSERT_TRUE(SendAll(setup.get(), QueryMessage(ins)));
@@ -7367,6 +7367,7 @@ TEST(PostgresServerExtraTest,
   }
 }
 
+namespace {
 std::string MakeScramClientProof(std::string_view password,
                                  std::string_view client_first_bare,
                                  std::string_view server_first,
@@ -7394,9 +7395,12 @@ std::string MakeScramClientProof(std::string_view password,
   const std::string_view i_str = parse_attr(server_first, 'i');
   const std::optional<std::vector<uint8_t>> salt = pgwire::Base64Decode(s_b64);
   EXPECT_TRUE(salt.has_value());
+  if (!salt.has_value()) {
+    return {};
+  }
   uint32_t iterations = 0;
   for (const char c : i_str) {
-    iterations = iterations * 10U + static_cast<uint32_t>(c - '0');
+    iterations = (iterations * 10U) + static_cast<uint32_t>(c - '0');
   }
   const std::array<uint8_t, 32> salted =
       pgwire::Pbkdf2HmacSha256(password, *salt, iterations);
@@ -7424,7 +7428,7 @@ std::string MakeScramClientProof(std::string_view password,
   return without_proof + ",p=" + pgwire::Base64Encode(proof);
 }
 
-bool ReadPgFrame(std::function<ssize_t(char*, size_t)> reader,
+bool ReadPgFrame(const std::function<ssize_t(char*, size_t)>& reader,
                  std::string* buffer, char* type_out, std::string* body_out) {
   while (true) {
     if (buffer->size() >= 5) {
@@ -7451,6 +7455,7 @@ std::string MakePgFrontendFrame(char type, std::string_view payload) {
   msg.append(payload);
   return msg;
 }
+}  // namespace
 
 TEST(PostgresServerExtraTest, ScramSha256AuthHandshakeBadProofLockoutAndQuery) {
   const std::string path = "postgres_server_scram-" + RandomString();
@@ -7627,6 +7632,11 @@ TEST(PostgresServerExtraTest, RemoteNonTlsFailClosedGuardAndOptIn) {
 TEST(PostgresServerExtraTest, TlsUpgradeEncryptedScramAndRequireTls) {
   struct TempFileGuard {
     std::string path;
+    explicit TempFileGuard(std::string p) : path(std::move(p)) {}
+    TempFileGuard(const TempFileGuard&) = delete;
+    TempFileGuard& operator=(const TempFileGuard&) = delete;
+    TempFileGuard(TempFileGuard&&) = delete;
+    TempFileGuard& operator=(TempFileGuard&&) = delete;
     ~TempFileGuard() {
       if (!path.empty()) {
         std::error_code ec;
@@ -7636,8 +7646,8 @@ TEST(PostgresServerExtraTest, TlsUpgradeEncryptedScramAndRequireTls) {
   };
   const std::filesystem::path dir = std::filesystem::temp_directory_path();
   const std::string tag = RandomString();
-  TempFileGuard cert_file{(dir / ("tl_cert_" + tag + ".pem")).string()};
-  TempFileGuard key_file{(dir / ("tl_key_" + tag + ".pem")).string()};
+  const TempFileGuard cert_file((dir / ("tl_cert_" + tag + ".pem")).string());
+  const TempFileGuard key_file((dir / ("tl_key_" + tag + ".pem")).string());
 
   {
     std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> kctx(
@@ -7665,17 +7675,17 @@ TEST(PostgresServerExtraTest, TlsUpgradeEncryptedScramAndRequireTls) {
     X509_set_issuer_name(x509.get(), name);
     ASSERT_GT(X509_sign(x509.get(), pkey.get(), EVP_sha256()), 0);
 
-    FILE* fp_cert = std::fopen(cert_file.path.c_str(), "wb");
-    ASSERT_NE(fp_cert, nullptr);
-    EXPECT_EQ(PEM_write_X509(fp_cert, x509.get()), 1);
-    std::fclose(fp_cert);
+    std::unique_ptr<BIO, decltype(&BIO_free_all)> bio_cert(
+        BIO_new_file(cert_file.path.c_str(), "wb"), BIO_free_all);
+    ASSERT_NE(bio_cert, nullptr);
+    EXPECT_EQ(PEM_write_bio_X509(bio_cert.get(), x509.get()), 1);
 
-    FILE* fp_key = std::fopen(key_file.path.c_str(), "wb");
-    ASSERT_NE(fp_key, nullptr);
-    EXPECT_EQ(PEM_write_PrivateKey(fp_key, pkey.get(), nullptr, nullptr, 0,
-                                   nullptr, nullptr),
+    std::unique_ptr<BIO, decltype(&BIO_free_all)> bio_key(
+        BIO_new_file(key_file.path.c_str(), "wb"), BIO_free_all);
+    ASSERT_NE(bio_key, nullptr);
+    EXPECT_EQ(PEM_write_bio_PrivateKey(bio_key.get(), pkey.get(), nullptr,
+                                       nullptr, 0, nullptr, nullptr),
               1);
-    std::fclose(fp_key);
   }
 
   const std::string path = "postgres_server_tls-" + tag;

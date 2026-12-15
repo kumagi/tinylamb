@@ -39,6 +39,8 @@ class ScopedTestLocale {
   }
   ScopedTestLocale(const ScopedTestLocale&) = delete;
   ScopedTestLocale& operator=(const ScopedTestLocale&) = delete;
+  ScopedTestLocale(ScopedTestLocale&&) = delete;
+  ScopedTestLocale& operator=(ScopedTestLocale&&) = delete;
   ~ScopedTestLocale() {
     if (active_) {
       std::locale::global(previous_);
@@ -90,6 +92,8 @@ class ScopedEnvVar {
   }
   ScopedEnvVar(const ScopedEnvVar&) = delete;
   ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+  ScopedEnvVar(ScopedEnvVar&&) = delete;
+  ScopedEnvVar& operator=(ScopedEnvVar&&) = delete;
   ~ScopedEnvVar() {
     if (had_prev_) {
       platform::SetEnv(key_.c_str(), prev_.c_str(), 1);

@@ -55,9 +55,11 @@ struct NeumaierSum {
 [[nodiscard]] inline double FinalizeWindowInt128Avg(platform::Int128 total,
                                                     int64_t count) noexcept {
   using EF = platform::ExtendedFloat;
-  return static_cast<double>(static_cast<EF>(total / count) +
-                             static_cast<EF>(total % count) /
-                                 static_cast<EF>(count));
+  const platform::Int128 quotient = total / count;
+  const platform::Int128 remainder = total % count;
+  return static_cast<double>(
+      static_cast<EF>(quotient) +
+      (static_cast<EF>(remainder) / static_cast<EF>(count)));
 }
 
 [[nodiscard]] inline StatusOr<Numeric128> WindowInt128ToNumeric(
@@ -110,6 +112,8 @@ struct PhaseTimer {
   }
   PhaseTimer(const PhaseTimer&) = delete;
   PhaseTimer& operator=(const PhaseTimer&) = delete;
+  PhaseTimer(PhaseTimer&&) = delete;
+  PhaseTimer& operator=(PhaseTimer&&) = delete;
 };
 
 struct WindowOrderValues {

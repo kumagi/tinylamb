@@ -366,7 +366,7 @@ class SortedOutputSource final : public PipelineSource {
           Close();
           break;
         }
-      } else if (allow_ties && emitted_ + 1 == *limit_) {
+      } else if (allow_ties && limit_.has_value() && emitted_ + 1 == *limit_) {
         tie_anchor_ = row;
         has_tie_anchor_ = true;
       }
@@ -1190,8 +1190,10 @@ Status OocSortSink::FallBackToRowSort(PipelineContext* ctx) {
     for (DataChunk& buffered : columnar_batches_) {
       RETURN_IF_FAIL(CheckOocCancel(ctx));
       DataChunk batch = std::move(buffered);
-      columnar_memory_->Release(BufferedChunkBytes(batch));
-      columnar_memory_->FlushUnusedCache();
+      if (columnar_memory_.has_value()) {
+        columnar_memory_->Release(BufferedChunkBytes(batch));
+        columnar_memory_->FlushUnusedCache();
+      }
       RETURN_IF_FAIL(workers_[0].sorter->AddChunk(batch));
       workers_[0].input_rows += batch.Size();
     }

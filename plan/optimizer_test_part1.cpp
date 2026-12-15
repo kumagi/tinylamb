@@ -2854,13 +2854,15 @@ TEST_F(OptimizerTest, HashJoinPreservesPushedSingleSideResidualSelectivity) {
   const Expression equi = BinaryExpressionExp(
       ColumnValueExp(ColumnName("Sc4", "c1")), BinaryOperation::kEquals,
       ColumnValueExp(ColumnName("Sc2", "d1")));
-  const Expression left_pred = BinaryExpressionExp(
+  const Expression sc4_pred = BinaryExpressionExp(
       ColumnValueExp(ColumnName("Sc4", "c2")), BinaryOperation::kEquals,
       ConstantValueExp(Value(std::string("0"))));
-  const Expression right_pred = BinaryExpressionExp(
+  const Expression sc2_pred = BinaryExpressionExp(
       ColumnValueExp(ColumnName("Sc2", "d3")), BinaryOperation::kEquals,
       ConstantValueExp(Value(std::string("d3-0"))));
   std::vector<Column> join_cols;
+  join_cols.reserve(left->GetSchema().ColumnCount() +
+                    right->GetSchema().ColumnCount());
   for (size_t i = 0; i < left->GetSchema().ColumnCount(); ++i) {
     join_cols.push_back(left->GetSchema().GetColumn(i));
   }
@@ -2887,17 +2889,20 @@ TEST_F(OptimizerTest, HashJoinPreservesPushedSingleSideResidualSelectivity) {
 
   const auto unfiltered = apply_in_memory(equi);
   const auto left_only = apply_in_memory(
-      BinaryExpressionExp(equi, BinaryOperation::kAnd, left_pred));
+      BinaryExpressionExp(equi, BinaryOperation::kAnd, sc4_pred));
   const auto right_only = apply_in_memory(
-      BinaryExpressionExp(equi, BinaryOperation::kAnd, right_pred));
+      BinaryExpressionExp(equi, BinaryOperation::kAnd, sc2_pred));
   const auto both = apply_in_memory(BinaryExpressionExp(
-      BinaryExpressionExp(equi, BinaryOperation::kAnd, left_pred),
-      BinaryOperation::kAnd, right_pred));
+      BinaryExpressionExp(equi, BinaryOperation::kAnd, sc4_pred),
+      BinaryOperation::kAnd, sc2_pred));
 
   ASSERT_TRUE(unfiltered.has_value());
   ASSERT_TRUE(left_only.has_value());
   ASSERT_TRUE(right_only.has_value());
   ASSERT_TRUE(both.has_value());
+  if (!unfiltered || !left_only || !right_only || !both) {
+    return;
+  }
   EXPECT_NE(std::dynamic_pointer_cast<SelectionPlan>(left_only->first->Left()),
             nullptr);
   EXPECT_EQ(std::dynamic_pointer_cast<SelectionPlan>(left_only->first->Right()),

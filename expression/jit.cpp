@@ -1164,14 +1164,16 @@ struct JitBranchlessProgram::Impl {
     return (nullable ? 1U : 0U) | (filter_only ? 2U : 0U) |
            ((!checked && fallible) ? 4U : 0U);
   }
-  ValidatedProgram spec;
-  array<std::atomic<void*>, 8> variant_fns_{};
 #ifdef TINYLAMB_HAS_LLVM
-  array<shared_ptr<const jit_detail::CompiledModuleHandle>, 8> variant_handles_;
   alignas(64) array<std::mutex, 8> variant_mu_;
 #endif
   std::atomic<uint64_t> compile_ns_{0};
   std::atomic<size_t> compiled_variants_{0}, charged_bytes_{4096};
+  array<std::atomic<void*>, 8> variant_fns_{};
+#ifdef TINYLAMB_HAS_LLVM
+  array<shared_ptr<const jit_detail::CompiledModuleHandle>, 8> variant_handles_;
+#endif
+  ValidatedProgram spec;
   [[nodiscard]] void* EnsureVariant(bool nullable_cols, bool filter_only,
                                     bool checked);
 };

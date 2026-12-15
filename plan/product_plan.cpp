@@ -118,7 +118,7 @@ std::string_view KindLabel(JoinKind k, bool no_keys, bool is_idx,
            {kLeftOuter, "Left Outer Join "},
            {kRightOuter, "Right Outer Join "},
            {kFullOuter, "Full Outer Join "}});
-  const auto it = std::ranges::find(
+  const auto* const it = std::ranges::find(
       kNames, k, &std::pair<JoinKind, std::string_view>::first);
   if (it != kNames.end()) {
     return it->second;
@@ -199,23 +199,25 @@ std::string ProductPlan::LookupProbeText() const {
   return text + "} ";
 }
 
-std::optional<LookupSeek> DeriveLookupSeek(const Index& idx, const Schema& rsc,
-                                           const Cols& rcols,
-                                           const Cols& lcols) {
-  if (rcols.size() != lcols.size()) {
+std::optional<LookupSeek> DeriveLookupSeek(const Index& index,
+                                           const Schema& right_schema,
+                                           const Cols& right_columns,
+                                           const Cols& left_columns) {
+  if (right_columns.size() != left_columns.size()) {
     return std::nullopt;
   }
   LookupSeek seek;
-  for (const slot_t off : idx.sc_.key_) {
-    if (off >= rsc.ColumnCount()) {
+  for (const slot_t off : index.sc_.key_) {
+    if (off >= right_schema.ColumnCount()) {
       break;
     }
-    const ColumnName& kc = rsc.GetColumn(off).Name();
-    const auto it = std::ranges::find(rcols, kc);
-    if (it == rcols.end()) {
+    const ColumnName& kc = right_schema.GetColumn(off).Name();
+    const auto it = std::ranges::find(right_columns, kc);
+    if (it == right_columns.end()) {
       break;
     }
-    seek.left_columns.push_back(lcols[static_cast<size_t>(it - rcols.begin())]);
+    seek.left_columns.push_back(
+        left_columns[static_cast<size_t>(it - right_columns.begin())]);
     seek.right_columns.push_back(kc);
   }
   return seek.right_columns.empty() ? std::nullopt : std::optional(seek);
@@ -229,89 +231,103 @@ void ProductPlan::DeriveLookupSeek() {
           : std::nullopt;
 }
 
-bool ProductPlan::SetLookupRange(size_t off, ColumnName lcol, ColumnName rcol,
-                                 BinaryOperation op) {
+bool ProductPlan::SetLookupRange(size_t range_key_offset,
+                                 ColumnName left_column,
+                                 ColumnName right_column,
+                                 BinaryOperation operation) {
   if (!lookup_seek_ || right_tbl_ == nullptr || right_idx_ == nullptr ||
-      off >= right_idx_->sc_.key_.size()) {
+      range_key_offset >= right_idx_->sc_.key_.size()) {
     return false;
   }
   auto& lk = *lookup_seek_;
   const bool ext = lk.range_position.has_value();
-  if (ext ? (off != *lk.range_position ||
+  if (ext ? (range_key_offset != *lk.range_position ||
              lk.second_range_left_column.has_value())
-          : (off != lk.right_columns.size())) {
+          : (range_key_offset != lk.right_columns.size())) {
     return false;
   }
   const Schema& phys = right_tbl_->GetSchema();
-  const Column* r = ResolveCol(phys, rcol);
-  const Column* l = ResolveCol(left_src_->GetSchema(), lcol);
+  const Column* r = ResolveCol(phys, right_column);
+  const Column* l = ResolveCol(left_src_->GetSchema(), left_column);
   if (r == nullptr || l == nullptr ||
-      r->Name() != phys.GetColumn(right_idx_->sc_.key_[off]).Name() ||
+      r->Name() !=
+          phys.GetColumn(right_idx_->sc_.key_[range_key_offset]).Name() ||
       l->Type() != r->Type() || !SupportsLookupRangeType(r->Type()) ||
       l->IsUnsigned() || r->IsUnsigned()) {
     return false;
   }
   if (ext) {
-    if (IsLowerLookupRange(op) == IsLowerLookupRange(lk.range_operation)) {
+    if (IsLowerLookupRange(operation) ==
+        IsLowerLookupRange(lk.range_operation)) {
       return false;
     }
-    lk.second_range_left_column = std::move(lcol);
-    lk.second_range_operation = op;
+    lk.second_range_left_column = std::move(left_column);
+    lk.second_range_operation = operation;
     return true;
   }
-  lk.left_columns.push_back(std::move(lcol));
-  lk.right_columns.push_back(std::move(rcol));
+  lk.left_columns.push_back(std::move(left_column));
+  lk.right_columns.push_back(std::move(right_column));
   lk.range_position = lk.left_columns.size() - 1;
-  lk.range_operation = op;
+  lk.range_operation = operation;
   return true;
 }
 
-size_t EstimatedJoinRowCount(JoinKind k, size_t l, size_t r, OptSize m_opt) {
+size_t EstimatedJoinRowCount(JoinKind kind, size_t left_rows, size_t right_rows,
+                             OptSize match_rows) {
   using enum JoinKind;
-  const size_t m = m_opt.value_or(SatMul(l, r));
-  if (k == kSemi || k == kLeftOuter || k == kRightOuter) {
-    return k == kSemi ? std::min(l, m) : std::max(k == kLeftOuter ? l : r, m);
+  const size_t m = match_rows.value_or(SatMul(left_rows, right_rows));
+  if (kind == kSemi || kind == kLeftOuter || kind == kRightOuter) {
+    return kind == kSemi
+               ? std::min(left_rows, m)
+               : std::max(kind == kLeftOuter ? left_rows : right_rows, m);
   }
-  if (k == kAnti || k == kNullAwareAnti) {
-    return l;
+  if (kind == kAnti || kind == kNullAwareAnti) {
+    return left_rows;
   }
-  return k == kFullOuter
-             ? SatAdd(m, SatAdd(l - std::min(l, m), r - std::min(r, m)))
+  return kind == kFullOuter
+             ? SatAdd(m, SatAdd(left_rows - std::min(left_rows, m),
+                                right_rows - std::min(right_rows, m)))
              : m;
 }
 
-ProductPlan::ProductPlan(Plan l, Cols lc, Plan r, Cols rc)
-    : ProductPlan(std::move(l), std::move(lc), std::move(r), std::move(rc),
+ProductPlan::ProductPlan(Plan left_src, Cols left_cols, Plan right_src,
+                         Cols right_cols)
+    : ProductPlan(std::move(left_src), std::move(left_cols),
+                  std::move(right_src), std::move(right_cols),
                   HashJoinMode::kInMemory, JoinKind::kInner, std::nullopt) {}
 
-ProductPlan::ProductPlan(Plan l, Cols lc, Plan r, Cols rc, HashJoinMode m,
-                         OptSize est)
-    : ProductPlan(std::move(l), std::move(lc), std::move(r), std::move(rc), m,
-                  JoinKind::kInner, est) {}
+ProductPlan::ProductPlan(Plan left_src, Cols left_cols, Plan right_src,
+                         Cols right_cols, HashJoinMode hash_mode,
+                         OptSize estimated_rows)
+    : ProductPlan(std::move(left_src), std::move(left_cols),
+                  std::move(right_src), std::move(right_cols), hash_mode,
+                  JoinKind::kInner, estimated_rows) {}
 
-ProductPlan::ProductPlan(Plan l, Cols lc, Plan r, Cols rc, HashJoinMode m,
-                         JoinKind k, OptSize est)
-    : left_src_(std::move(l)),
-      right_src_(std::move(r)),
-      left_cols_(std::move(lc)),
-      right_cols_(std::move(rc)),
+ProductPlan::ProductPlan(Plan left_src, Cols left_cols, Plan right_src,
+                         Cols right_cols, HashJoinMode hash_mode, JoinKind kind,
+                         OptSize estimated_rows)
+    : left_src_(std::move(left_src)),
+      right_src_(std::move(right_src)),
+      left_cols_(std::move(left_cols)),
+      right_cols_(std::move(right_cols)),
       right_tbl_(nullptr),
       right_idx_(nullptr),
       right_ts_(nullptr),
-      hash_mode_(m),
-      kind_(k),
+      hash_mode_(hash_mode),
+      kind_(kind),
       output_schema_(IsSemiOrAnti(kind_)
                          ? left_src_->GetSchema()
                          : left_src_->GetSchema() + right_src_->GetSchema()),
-      stats_(
-          JoinStats(left_src_->GetStats(), right_src_->GetStats(), kind_,
-                    EstimatedJoinRowCount(kind_, left_src_->EmitRowCount(),
-                                          right_src_->EmitRowCount(), est))) {}
+      stats_(JoinStats(
+          left_src_->GetStats(), right_src_->GetStats(), kind_,
+          EstimatedJoinRowCount(kind_, left_src_->EmitRowCount(),
+                                right_src_->EmitRowCount(), estimated_rows))) {}
 
-ProductPlan::ProductPlan(Plan l, Cols lc, Plan r, Cols rc, JoinKind k,
-                         OptSize est)
-    : ProductPlan(std::move(l), std::move(lc), std::move(r), std::move(rc),
-                  HashJoinMode::kInMemory, k, est) {}
+ProductPlan::ProductPlan(Plan left_src, Cols left_cols, Plan right_src,
+                         Cols right_cols, JoinKind kind, OptSize estimated_rows)
+    : ProductPlan(std::move(left_src), std::move(left_cols),
+                  std::move(right_src), std::move(right_cols),
+                  HashJoinMode::kInMemory, kind, estimated_rows) {}
 
 bool IsSemiJoinKind(JoinKind k) { return k == JoinKind::kSemi; }
 bool IsAntiJoinKind(JoinKind k) { return k == JoinKind::kAnti; }
@@ -328,8 +344,8 @@ JoinKind LeftOuterJoinKind() { return JoinKind::kLeftOuter; }
 JoinKind RightOuterJoinKind() { return JoinKind::kRightOuter; }
 JoinKind FullOuterJoinKind() { return JoinKind::kFullOuter; }
 
-double JoinKeyDomainEstimate(const Plan& plan, const ColumnName& col) {
-  const int off = plan ? plan->GetSchema().Offset(col) : -1;
+double JoinKeyDomainEstimate(const Plan& plan, const ColumnName& column) {
+  const int off = plan ? plan->GetSchema().Offset(column) : -1;
   if (off < 0 || static_cast<size_t>(off) >= plan->GetStats().Columns()) {
     return 0.0;
   }
@@ -337,13 +353,13 @@ double JoinKeyDomainEstimate(const Plan& plan, const ColumnName& col) {
       plan->GetStats().Column(static_cast<size_t>(off)).Distinct());
 }
 
-double JoinKeyDomainEstimate(const Plan& plan, const Cols& cols) {
-  if (!plan || cols.empty() || plan->GetStats().Rows() == 0) {
+double JoinKeyDomainEstimate(const Plan& plan, const Cols& columns) {
+  if (!plan || columns.empty() || plan->GetStats().Rows() == 0) {
     return 0.0;
   }
   const auto rows = static_cast<double>(plan->GetStats().Rows());
   double dom = 1.0;
-  for (const ColumnName& c : cols) {
+  for (const ColumnName& c : columns) {
     const double comp = JoinKeyDomainEstimate(plan, c);
     if (comp < 1.0) {
       return 0.0;
@@ -356,66 +372,80 @@ double JoinKeyDomainEstimate(const Plan& plan, const Cols& cols) {
   return dom;
 }
 
-double SemiReductionKeptRows(double pr, double br, double pd, double bd) {
-  const double d = pd >= 1.0 ? pd : pr;
-  return bd >= 1.0 ? br * std::min(1.0, d / bd) : std::min(br, d);
+double SemiReductionKeptRows(double probe_rows, double build_rows,
+                             double probe_domain, double build_domain) {
+  const double d = probe_domain >= 1.0 ? probe_domain : probe_rows;
+  return build_domain >= 1.0 ? build_rows * std::min(1.0, d / build_domain)
+                             : std::min(build_rows, d);
 }
 
-bool SemiReductionIsProfitable(double pr, double br, double pd, double bd) {
-  const double kept = SemiReductionKeptRows(pr, br, pd, bd);
-  return pr >= 1.0 && br > pr && kept * 2.0 <= br && (br - kept) >= 64.0;
+bool SemiReductionIsProfitable(double probe_rows, double build_rows,
+                               double probe_domain, double build_domain) {
+  const double kept =
+      SemiReductionKeptRows(probe_rows, build_rows, probe_domain, build_domain);
+  return probe_rows >= 1.0 && build_rows > probe_rows &&
+         kept * 2.0 <= build_rows && (build_rows - kept) >= 64.0;
 }
 
-bool SemiReductionProfitable(const Plan& probe, const Cols& pk,
-                             const Plan& build, const Cols& bk) {
+bool SemiReductionProfitable(const Plan& probe, const Cols& probe_keys,
+                             const Plan& build, const Cols& build_keys) {
   return probe && build &&
          SemiReductionIsProfitable(static_cast<double>(probe->EmitRowCount()),
                                    static_cast<double>(build->EmitRowCount()),
-                                   JoinKeyDomainEstimate(probe, pk),
-                                   JoinKeyDomainEstimate(build, bk));
+                                   JoinKeyDomainEstimate(probe, probe_keys),
+                                   JoinKeyDomainEstimate(build, build_keys));
 }
 
-ProductPlan::ProductPlan(Plan l, Cols lc, const Table& rtbl, const Index& idx,
-                         Cols rc, const TableStatistics& rts, OptSize est)
-    : ProductPlan(l, std::move(lc), rtbl, idx, std::move(rc), rts,
-                  l->GetSchema() + rtbl.GetSchema(), est) {}
+ProductPlan::ProductPlan(const Plan& left_src, Cols left_cols,
+                         const Table& right_tbl, const Index& idx,
+                         Cols right_cols, const TableStatistics& right_ts,
+                         OptSize estimated_rows)
+    : ProductPlan(left_src, std::move(left_cols), right_tbl, idx,
+                  std::move(right_cols), right_ts,
+                  left_src->GetSchema() + right_tbl.GetSchema(),
+                  estimated_rows) {}
 
-ProductPlan::ProductPlan(Plan l, Cols lc, const Table& rtbl, const Index& idx,
-                         Cols rc, const TableStatistics& rts, Schema out_sc,
-                         OptSize est)
-    : left_src_(std::move(l)),
-      left_cols_(std::move(lc)),
-      right_cols_(std::move(rc)),
-      right_tbl_(&rtbl),
+ProductPlan::ProductPlan(Plan left_src, Cols left_cols, const Table& right_tbl,
+                         const Index& idx, Cols right_cols,
+                         const TableStatistics& right_ts,
+                         Schema declared_output, OptSize estimated_rows)
+    : left_src_(std::move(left_src)),
+      left_cols_(std::move(left_cols)),
+      right_cols_(std::move(right_cols)),
+      right_tbl_(&right_tbl),
       right_idx_(&idx),
-      right_ts_(&rts),
+      right_ts_(&right_ts),
       hash_mode_(HashJoinMode::kInMemory),
-      output_schema_(std::move(out_sc)),
-      stats_(JoinStats(left_src_->GetStats(), *right_ts_, kind_,
-                       EstimatedJoinRowCount(kind_, left_src_->EmitRowCount(),
-                                             right_ts_->Rows(), est))) {
+      output_schema_(std::move(declared_output)),
+      stats_(
+          JoinStats(left_src_->GetStats(), *right_ts_, kind_,
+                    EstimatedJoinRowCount(kind_, left_src_->EmitRowCount(),
+                                          right_ts_->Rows(), estimated_rows))) {
   DeriveLookupSeek();
 }
 
-ProductPlan::ProductPlan(Plan l, Plan r)
-    : ProductPlan(std::move(l), std::move(r), JoinKind::kInner, std::nullopt) {}
+ProductPlan::ProductPlan(Plan left_src, Plan right_src)
+    : ProductPlan(std::move(left_src), std::move(right_src), JoinKind::kInner,
+                  std::nullopt) {}
 
-ProductPlan::ProductPlan(Plan l, Plan r, JoinKind k, OptSize est)
-    : left_src_(std::move(l)),
-      right_src_(std::move(r)),
+ProductPlan::ProductPlan(Plan left_src, Plan right_src, JoinKind kind,
+                         OptSize estimated_rows)
+    : left_src_(std::move(left_src)),
+      right_src_(std::move(right_src)),
       right_tbl_(nullptr),
       right_idx_(nullptr),
       right_ts_(nullptr),
       hash_mode_(HashJoinMode::kInMemory),
-      kind_(k),
-      output_schema_(IsSemiOrAnti(k)
+      kind_(kind),
+      output_schema_(IsSemiOrAnti(kind)
                          ? left_src_->GetSchema()
                          : left_src_->GetSchema() + right_src_->GetSchema()),
-      stats_((IsOuter(k) || IsSemiOrAnti(k) || est.has_value())
+      stats_((IsOuter(kind) || IsSemiOrAnti(kind) || estimated_rows.has_value())
                  ? JoinStats(
                        left_src_->GetStats(), right_src_->GetStats(), kind_,
                        EstimatedJoinRowCount(kind_, left_src_->EmitRowCount(),
-                                             right_src_->EmitRowCount(), est))
+                                             right_src_->EmitRowCount(),
+                                             estimated_rows))
                  : CrossStats(left_src_->GetStats(), right_src_->GetStats())) {}
 
 const Schema& ProductPlan::GetSchema() const { return output_schema_; }
@@ -452,11 +482,13 @@ bool ProductPlan::BuildLeft() const noexcept {
                           : BuildWeight(left_src_) < BuildWeight(right_src_));
 }
 
-bool ProductPlan::IsOrderedBy(const Exprs&, const Bools&) const {
+bool ProductPlan::IsOrderedBy(const Exprs& /*expressions*/,
+                              const Bools& /*ascending*/) const {
   return false;
 }
-bool ProductPlan::IsOrderedBy(const Exprs&, const Bools&,
-                              const OptBools&) const {
+bool ProductPlan::IsOrderedBy(const Exprs& /*expressions*/,
+                              const Bools& /*ascending*/,
+                              const OptBools& /*nulls_first*/) const {
   return false;
 }
 
@@ -483,11 +515,11 @@ bool ProductPlan::ContainsParameterSlots() const {
          ContainsParameterSlot(residual_note_);
 }
 
-bool ProductPlan::InstallParameterSlots(const std::vector<Value>& params,
+bool ProductPlan::InstallParameterSlots(const std::vector<Value>& parameters,
                                         size_t* cursor, Exprs* slots) {
-  return left_src_->InstallParameterSlots(params, cursor, slots) &&
+  return left_src_->InstallParameterSlots(parameters, cursor, slots) &&
          (!right_src_ ||
-          right_src_->InstallParameterSlots(params, cursor, slots)) &&
+          right_src_->InstallParameterSlots(parameters, cursor, slots)) &&
          CollectParameterSlots(&residual_note_, slots);
 }
 

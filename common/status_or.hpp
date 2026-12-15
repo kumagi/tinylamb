@@ -124,7 +124,7 @@ class StatusOr {
       : status_(Status::kSuccess),
         value_(std::in_place, std::move(v)) {}  // NOLINT
   template <typename U>
-    requires(std::is_convertible_v<U&&, T> &&
+    requires(std::is_convertible_v<U &&, T> &&
              !std::is_same_v<std::decay_t<U>, StatusOr<T>> &&
              !std::is_same_v<std::decay_t<U>, T> &&
              !std::is_same_v<std::decay_t<U>, Status> &&
@@ -142,15 +142,24 @@ class StatusOr {
   }
   [[nodiscard]] T& Value() {
     CheckValid();
+    if (UNLIKELY(!value_.has_value())) {
+      detail::StatusOrNoValue(status_);
+    }
     return *value_;
   }
   [[nodiscard]] T&& MoveValue() {
     CheckValid();
+    if (UNLIKELY(!value_.has_value())) {
+      detail::StatusOrNoValue(status_);
+    }
     consumed_ = true;
     return std::move(*value_);
   }
   [[nodiscard]] const T& Value() const {
     CheckValid();
+    if (UNLIKELY(!value_.has_value())) {
+      detail::StatusOrNoValue(status_);
+    }
     return *value_;
   }
   [[nodiscard]] Status GetStatus() const { return status_; }

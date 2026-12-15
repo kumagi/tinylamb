@@ -644,7 +644,10 @@ TEST_F(AggBigCov, StatisticalAggregatesOnExpressionChildren) {
   engine_->SetForceRelationalFallback(true);
   const ScopeExit restore([&] { engine_->SetForceRelationalFallback(false); });
   const auto rel_dump = DumpSql(engine_.get(), context_.get(), sql);
-  ASSERT_TRUE(rel_dump.has_value());
+  if (!rel_dump.has_value()) {
+    FAIL() << "relational dump unavailable";
+    return;
+  }
   EXPECT_NE(rel_dump->find("aggregate_input_rows=10003"), std::string::npos)
       << *rel_dump;
   EXPECT_NE(rel_dump->find("aggregate_updates=20006"), std::string::npos)

@@ -151,7 +151,7 @@ struct Relation {
   }
 
   template <typename Fn>
-  Status ForEachRow(Fn&& fn) const {
+  [[nodiscard]] Status ForEachRow(Fn&& fn) const {
     return ForEachRowBounded(std::numeric_limits<size_t>::max(),
                              std::forward<Fn>(fn));
   }

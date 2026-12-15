@@ -85,20 +85,14 @@ bool NeedsGroupAggCanonicalization(const Value& value, size_t depth = 0) {
     return false;
   }
   if (value.type == VT::kStruct) {
-    for (const auto& [_, field] : value.StructFields()) {
-      if (NeedsGroupAggCanonicalization(field, depth + 1)) {
-        return true;
-      }
-    }
-    return false;
+    return std::ranges::any_of(value.StructFields(), [depth](const auto& kv) {
+      return NeedsGroupAggCanonicalization(kv.second, depth + 1);
+    });
   }
   if (value.type == VT::kArray) {
-    for (const Value& elem : value.ArrayElements()) {
-      if (NeedsGroupAggCanonicalization(elem, depth + 1)) {
-        return true;
-      }
-    }
-    return false;
+    return std::ranges::any_of(value.ArrayElements(), [depth](const Value& e) {
+      return NeedsGroupAggCanonicalization(e, depth + 1);
+    });
   }
   if (value.type == VT::kVarChar && !value.IsInterval() && !value.IsJson() &&
       CollationOf(value) == Collation::kCaseInsensitive) {
@@ -789,12 +783,13 @@ std::optional<int> ResolveDirectAggChildOffset(const AggregateExpression* agg,
     return off >= 0 ? std::optional<int>(off) : std::nullopt;
   }
   if (agg->GetType() == AT::kAvg && child->Type() == TypeTag::kCastExp) {
-    const auto* cast = static_cast<const CastExpression*>(child);
-    if (cast->TargetValueType() == VT::kDouble && cast->Child() != nullptr &&
+    const auto* cast = dynamic_cast<const CastExpression*>(child);
+    if (cast != nullptr && cast->TargetValueType() == VT::kDouble &&
+        cast->Child() != nullptr &&
         cast->Child()->Type() == TypeTag::kColumnValue) {
       const int off =
           input_schema.Offset(cast->Child()->AsColumnValue().GetColumnName());
-      if (off >= 0 && static_cast<size_t>(off) < input_schema.ColumnCount()) {
+      if (off >= 0 && std::cmp_less(off, input_schema.ColumnCount())) {
         const Column& col_def =
             input_schema.GetColumn(static_cast<size_t>(off));
         const ValueType vt = col_def.Type();
@@ -2453,11 +2448,10 @@ struct OocGroupAggSink::CompactState {
     if (ng != 1 || num_groups != 0 || dense_active || !buckets.empty()) {
       return false;
     }
-    if (first_valid_key >= 0 &&
-        static_cast<uint64_t>(first_valid_key) < kMaxDenseSpan) {
+    if (first_valid_key >= 0 && std::cmp_less(first_valid_key, kMaxDenseSpan)) {
       dense_base = 0;
     } else {
-      constexpr int64_t kQuarter = static_cast<int64_t>(kMaxDenseSpan / 4);
+      constexpr auto kQuarter = static_cast<int64_t>(kMaxDenseSpan / 4);
       if (first_valid_key >= std::numeric_limits<int64_t>::min() + kQuarter) {
         dense_base = first_valid_key - kQuarter;
       } else {
@@ -2497,8 +2491,8 @@ struct OocGroupAggSink::CompactState {
     if (null_mask != 0U) {
       dense_null_gid = gid;
     } else {
-      const size_t off = static_cast<size_t>(static_cast<uint64_t>(key) -
-                                             static_cast<uint64_t>(dense_base));
+      const auto off = static_cast<size_t>(static_cast<uint64_t>(key) -
+                                           static_cast<uint64_t>(dense_base));
       dense_gids[off] = gid;
     }
     return gid;
@@ -2519,7 +2513,7 @@ struct OocGroupAggSink::CompactState {
 
   [[nodiscard]] static size_t HashCapacityForGroups(size_t expected) noexcept {
     size_t cap = 16;
-    const size_t target = (expected * 10) / 7 + 8;
+    const size_t target = ((expected * 10) / 7) + 8;
     while (cap < target) {
       cap <<= 1;
     }
@@ -2670,9 +2664,9 @@ struct OocGroupAggSink::CompactState {
 
   [[nodiscard]] Value KeyValueAt(size_t g, size_t k) const {
     if ((key_nulls[g] & (1U << k)) != 0U) {
-      return Value();
+      return {};
     }
-    const int64_t raw = keys[g * ng + k];
+    const int64_t raw = keys[(g * ng) + k];
     return key_types[k] == VT::kDate ? Value::DateFromDays(raw) : Value(raw);
   }
 
@@ -3034,12 +3028,12 @@ struct OocGroupAggSink::CompactState {
           continue;
         }
         bool any_valid = false;
-        const uint8_t mask = static_cast<uint8_t>(1U << k);
+        const auto mask = static_cast<uint8_t>(1U << k);
         for (size_t i = 0; i < count; ++i) {
           const size_t g = gids[base + i];
           const bool is_null = (key_nulls[g] & mask) != 0U;
           null_buf[i] = is_null ? 1U : 0U;
-          int_buf[i] = is_null ? 0 : keys[g * ng + k];
+          int_buf[i] = is_null ? 0 : keys[(g * ng) + k];
           any_valid |= !is_null;
         }
         if (!any_valid) {
@@ -3078,7 +3072,7 @@ struct OocGroupAggSink::CompactState {
           case AT::kCount: {
             for (size_t i = 0; i < count; ++i) {
               int_buf[i] =
-                  slots[static_cast<size_t>(gids[base + i]) * na + a].count;
+                  slots[(static_cast<size_t>(gids[base + i]) * na) + a].count;
             }
             RETURN_IF_FAIL(
                 EmitIntBatchOrRows(dst, VT::kInt64, int_buf.data(), nullptr,
@@ -3094,7 +3088,7 @@ struct OocGroupAggSink::CompactState {
             bool any_valid = false;
             for (size_t i = 0; i < count; ++i) {
               const CompactAggSlot& s =
-                  slots[static_cast<size_t>(gids[base + i]) * na + a];
+                  slots[(static_cast<size_t>(gids[base + i]) * na) + a];
               null_buf[i] = s.count == 0 ? 1U : 0U;
               dbl_buf[i] =
                   s.count == 0 ? 0.0 : s.f64 / static_cast<double>(s.count);
@@ -3232,7 +3226,7 @@ struct OocGroupAggSink::CompactState {
     for (const TopKHintKey& tk : topk.keys) {
       const size_t s = tk.agg_output_slot;
       if (s < ng) {
-        const uint8_t mask = static_cast<uint8_t>(1U << s);
+        const auto mask = static_cast<uint8_t>(1U << s);
         const bool a_null = (key_nulls[ga] & mask) != 0U;
         const bool b_null = (key_nulls[gb] & mask) != 0U;
         if (a_null || b_null) {
@@ -3243,8 +3237,8 @@ struct OocGroupAggSink::CompactState {
           continue;
         }
         if (const int c =
-                cmp_i64(keys[static_cast<size_t>(ga) * ng + s],
-                        keys[static_cast<size_t>(gb) * ng + s], tk.ascending);
+                cmp_i64(keys[(static_cast<size_t>(ga) * ng) + s],
+                        keys[(static_cast<size_t>(gb) * ng) + s], tk.ascending);
             c != 0) {
           return c;
         }
@@ -3255,10 +3249,10 @@ struct OocGroupAggSink::CompactState {
       if (agg == nullptr) {
         continue;
       }
-      const CompactAggSlot& sa = slots[static_cast<size_t>(ga) * na + a];
-      const CompactAggSlot& sb = slots[static_cast<size_t>(gb) * na + a];
-      const uint8_t ma = slot_meta[static_cast<size_t>(ga) * na + a];
-      const uint8_t mb = slot_meta[static_cast<size_t>(gb) * na + a];
+      const CompactAggSlot& sa = slots[(static_cast<size_t>(ga) * na) + a];
+      const CompactAggSlot& sb = slots[(static_cast<size_t>(gb) * na) + a];
+      const uint8_t ma = slot_meta[(static_cast<size_t>(ga) * na) + a];
+      const uint8_t mb = slot_meta[(static_cast<size_t>(gb) * na) + a];
       switch (agg->GetType()) {
         case AT::kCount:
           if (const int c = cmp_i64(sa.count, sb.count, tk.ascending); c != 0) {
@@ -3343,7 +3337,7 @@ struct OocGroupAggSink::CompactState {
           if ((g & 4095U) == 0) {
             RETURN_IF_FAIL(CheckOocCancel(ctx));
           }
-          const size_t idx = g * na + a;
+          const size_t idx = (g * na) + a;
           const uint8_t meta = slot_meta[idx];
           if ((meta & kKindMask) == kKindDouble && slots[idx].count > 0 &&
               (meta & kFlagInfSeen) == 0U && std::isinf(slots[idx].f64)) {
@@ -3373,7 +3367,7 @@ struct OocGroupAggSink::CompactState {
       heap.push_back(g);
     }
     std::make_heap(heap.begin(), heap.end(), heap_cmp);
-    for (uint32_t g = static_cast<uint32_t>(k);
+    for (auto g = static_cast<uint32_t>(k);
          g < static_cast<uint32_t>(num_groups); ++g) {
       if ((g & 4095U) == 0) {
         RETURN_IF_FAIL(CheckOocCancel(ctx));
@@ -3460,12 +3454,10 @@ void OocGroupAggSink::FlushSharedMemDelta() noexcept {
         static_cast<size_t>(pending_shared_mem_delta_),
         std::memory_order_relaxed);
   } else {
-    const uint64_t abs_delta =
-        static_cast<uint64_t>(-pending_shared_mem_delta_);
+    const auto abs_delta = static_cast<uint64_t>(-pending_shared_mem_delta_);
     size_t cur = shared_mem_counter_->load(std::memory_order_relaxed);
     while (cur > 0) {
-      const size_t step =
-          static_cast<size_t>(std::min<uint64_t>(cur, abs_delta));
+      const auto step = static_cast<size_t>(std::min<uint64_t>(cur, abs_delta));
       if (shared_mem_counter_->compare_exchange_weak(
               cur, cur - step, std::memory_order_relaxed,
               std::memory_order_relaxed)) {
@@ -3485,7 +3477,7 @@ size_t OocGroupAggSink::ReadSharedMemBytes() const noexcept {
     return SaturatingAddBytes(base,
                               static_cast<size_t>(pending_shared_mem_delta_));
   }
-  const size_t sub = static_cast<size_t>(-pending_shared_mem_delta_);
+  const auto sub = static_cast<size_t>(-pending_shared_mem_delta_);
   return base > sub ? (base - sub) : 0;
 }
 
@@ -3498,12 +3490,12 @@ void OocGroupAggSink::ChargeMemBytes(size_t delta) noexcept {
       delta, static_cast<uint64_t>(std::numeric_limits<int64_t>::max())));
   const int64_t room =
       std::numeric_limits<int64_t>::max() - pending_shared_mem_delta_;
-  if (static_cast<int64_t>(clamped) > room) {
+  if (std::cmp_greater(clamped, room)) {
     FlushSharedMemDelta();
   }
   pending_shared_mem_delta_ += static_cast<int64_t>(clamped);
-  if (pending_shared_mem_delta_ >=
-      static_cast<int64_t>(kSharedMemFlushStepBytes)) {
+  if (std::cmp_greater_equal(pending_shared_mem_delta_,
+                             kSharedMemFlushStepBytes)) {
     FlushSharedMemDelta();
   }
 }
@@ -3518,7 +3510,7 @@ void OocGroupAggSink::ReleaseMemBytes(size_t delta) noexcept {
       actual, static_cast<uint64_t>(std::numeric_limits<int64_t>::max())));
   const int64_t room =
       pending_shared_mem_delta_ - std::numeric_limits<int64_t>::min();
-  if (static_cast<int64_t>(clamped) > room) {
+  if (std::cmp_greater(clamped, room)) {
     FlushSharedMemDelta();
   }
   pending_shared_mem_delta_ -= static_cast<int64_t>(clamped);
@@ -3840,9 +3832,9 @@ Status OocGroupAggSink::EnsurePartitioner(PipelineContext* ctx) {
 
 Status OocGroupAggSink::OnSpillRequested(PipelineContext* ctx) {
   if (!workers_.empty()) {
-    for (size_t wi = 0; wi < workers_.size(); ++wi) {
-      if (workers_[wi] != nullptr) {
-        RETURN_IF_FAIL(workers_[wi]->OnSpillRequested(ctx));
+    for (const auto& worker : workers_) {
+      if (worker != nullptr) {
+        RETURN_IF_FAIL(worker->OnSpillRequested(ctx));
       }
     }
     if (grant_cache_.has_value()) {
@@ -3981,8 +3973,8 @@ Status OocGroupAggSink::DemoteCompactToAggTable() {
         continue;
       }
       ASSIGN_OR_RETURN(AggAcc*, dst, agg_table_->StateFor(gid, a));
-      const CompactState::CompactAggSlot& slot = compact_->slots[g * na + a];
-      const uint8_t meta = compact_->slot_meta[g * na + a];
+      const CompactState::CompactAggSlot& slot = compact_->slots[(g * na) + a];
+      const uint8_t meta = compact_->slot_meta[(g * na) + a];
       const uint8_t kind = meta & CompactState::kKindMask;
       dst->count = slot.count;
       switch (aggregates_[a]->GetType()) {
@@ -5916,7 +5908,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                 if (local_batches[s].empty()) {
                   return Status::kSuccess;
                 }
-                std::lock_guard<std::mutex> lock(shard_mu[s]);
+                std::scoped_lock lock(shard_mu[s]);
                 for (Row& r : local_batches[s]) {
                   RETURN_IF_FAIL(shard_parts[s]->AddRow(std::move(r)));
                 }

@@ -666,6 +666,7 @@ bool TruncSubDay(CT* ct, SV unit) {
   ct->minute = u == TU::kHour ? 0 : ct->minute;
   ct->second = u <= TU::kMinute ? 0 : ct->second;
   const int64_t div = u <= TU::kSecond ? kSecNs : UnitNs(u);
+  RET_IF(div <= 0, false);
   ct->ns = (ct->ns / div) * div;
   return true;
 }

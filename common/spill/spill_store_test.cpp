@@ -133,7 +133,7 @@ TEST(SpillStoreTest, TenThousandSegmentsMaintainConstantOpenFds) {
   for (int i = 0; i < 64; ++i) {
     auto id_or = single_stripe.AllocateSegment();
     ASSERT_TRUE(id_or.HasValue());
-    const uint64_t val = static_cast<uint64_t>(i);
+    const auto val = static_cast<uint64_t>(i);
     ASSERT_EQ(single_stripe.Append(id_or.Value(), &val, sizeof(val)),
               Status::kSuccess);
   }
@@ -1151,6 +1151,15 @@ TEST(SpillStoreTest, TempDirPrecedenceUnifiesWithProcessMemoryBudget) {
   const std::filesystem::path bad_dir = blocker / "nested";
 
   struct EnvState {
+    EnvState(bool had_td, std::string td, bool had_t, std::string t)
+        : had_temp_dir(had_td),
+          temp_dir(std::move(td)),
+          had_temp(had_t),
+          temp(std::move(t)) {}
+    EnvState(const EnvState&) = delete;
+    EnvState& operator=(const EnvState&) = delete;
+    EnvState(EnvState&&) = delete;
+    EnvState& operator=(EnvState&&) = delete;
     bool had_temp_dir{false};
     std::string temp_dir;
     bool had_temp{false};
@@ -1172,12 +1181,10 @@ TEST(SpillStoreTest, TempDirPrecedenceUnifiesWithProcessMemoryBudget) {
   };
   const char* saved_temp_dir = platform::GetEnv("TINYLAMB_TEMP_DIR");
   const char* saved_temp = platform::GetEnv("TINYLAMB_TEMP");
-  EnvState restore{
-      .had_temp_dir = saved_temp_dir != nullptr,
-      .temp_dir = saved_temp_dir != nullptr ? saved_temp_dir : "",
-      .had_temp = saved_temp != nullptr,
-      .temp = saved_temp != nullptr ? saved_temp : "",
-  };
+  EnvState restore(saved_temp_dir != nullptr,
+                   saved_temp_dir != nullptr ? saved_temp_dir : "",
+                   saved_temp != nullptr,
+                   saved_temp != nullptr ? saved_temp : "");
   (void)restore;
 
   const auto try_append = [](SpillStore& store) {

@@ -2094,7 +2094,7 @@ TEST_F(PlanTest, IndexScanPlanPendingOrdinaryKeyReplacementPreservesSnapshot) {
   Schema left_schema("left", {Column("search_key", ValueType::kInt64)});
   Plan left = std::make_shared<ValuesPlan>(left_schema,
                                            std::vector<Row>{Row({Value(10)})});
-  ProductPlan index_join_plan(std::move(left), {ColumnName("left.search_key")},
+  ProductPlan index_join_plan(left, {ColumnName("left.search_key")},
                               *reader_table, reader_table->GetIndex(0),
                               {reader_table->GetSchema().GetColumn(1).Name()},
                               *stats);

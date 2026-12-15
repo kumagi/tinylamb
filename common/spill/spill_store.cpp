@@ -172,6 +172,7 @@ SpillStore::SpillStore(SpillStoreOptions options)
     : options_(std::move(options)),
       stripe_count_(
           std::clamp<size_t>(options_.stripe_count, 1, kMaxStripeCount)),
+      // NOLINTNEXTLINE(modernize-avoid-c-arrays)
       stripes_(std::make_unique<Stripe[]>(stripe_count_)) {
   alive_anchor_->store = this;
 }

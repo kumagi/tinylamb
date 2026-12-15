@@ -191,10 +191,13 @@ void OocQueryMetrics::RecordReclaim(size_t bytes) noexcept {
 }
 
 OocTelemetrySnapshot OocQueryMetrics::Snapshot() const noexcept {
-  return {op_peak_bytes.load(kAcq),  spill_bytes.load(kAcq),
-          spill_ops.load(kAcq),      max_partition_depth.load(kAcq),
-          skew_fallbacks.load(kAcq), reclaim_calls.load(kAcq),
-          reclaim_bytes.load(kAcq)};
+  return {.op_peak_bytes = op_peak_bytes.load(kAcq),
+          .spill_bytes = spill_bytes.load(kAcq),
+          .spill_ops = spill_ops.load(kAcq),
+          .max_partition_depth = max_partition_depth.load(kAcq),
+          .skew_fallbacks = skew_fallbacks.load(kAcq),
+          .reclaim_calls = reclaim_calls.load(kAcq),
+          .reclaim_bytes = reclaim_bytes.load(kAcq)};
 }
 
 OocQueryScope::OocQueryScope(OocQueryMetrics* metrics) noexcept
@@ -276,14 +279,14 @@ ProcessMemoryBudget::ComputeConfigFromEnv() noexcept {
     return cap > 0 ? std::min(fl, cap) : fl;
   };
   return {
-      lim,
-      storage_lim,
-      columnar_lim,
-      cap_floor(pcts[0], storage_lim),
-      cap_floor(pcts[1], columnar_lim),
-      PercentOf(soft, pcts[2]),
-      PercentOf(soft, pcts[3]),
-      DefaultEmergencyLimit(lim),
+      .limit = lim,
+      .storage_limit = storage_lim,
+      .columnar_limit = columnar_lim,
+      .storage_floor = cap_floor(pcts[0], storage_lim),
+      .columnar_floor = cap_floor(pcts[1], columnar_lim),
+      .query_floor = PercentOf(soft, pcts[2]),
+      .tx_floor = PercentOf(soft, pcts[3]),
+      .emergency_limit = DefaultEmergencyLimit(lim),
   };
 }
 

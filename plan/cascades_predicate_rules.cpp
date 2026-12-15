@@ -133,7 +133,11 @@ void RewriteSelConjuncts(Memo& m, GId g, GId in_id, const Expr& pred,
   for (const Expr& conj : SplitConjuncts(pred)) {
     OptExpr r = fn(conj);
     changed = changed || r.has_value();
-    out.push_back(r ? std::move(*r) : conj);
+    if (r) {
+      out.push_back(std::move(*r));
+    } else {
+      out.push_back(conj);
+    }
   }
   if (changed) {
     m.AddExpression(g, MakeLE(Op::kSelection, {in_id}, Canon(out)));
@@ -198,10 +202,12 @@ std::optional<TypedConstBin> MatchTypedConstBin(const Expr& e, Tag tag,
   }
   const bool l = b.Left()->Type() == tag && IsConst(b.Right());
   const bool r = !l && b.Right()->Type() == tag && IsConst(b.Left());
-  return (l || r) ? std::optional(TypedConstBin{l ? &b.Left() : &b.Right(),
-                                                l ? &b.Right() : &b.Left(),
-                                                b.Op(), l})
-                  : std::nullopt;
+  return (l || r)
+             ? std::optional(TypedConstBin{.side = l ? &b.Left() : &b.Right(),
+                                           .cside = l ? &b.Right() : &b.Left(),
+                                           .raw_op = b.Op(),
+                                           .on_left = l})
+             : std::nullopt;
 }
 struct ColConstCmp {
   Col col;
@@ -211,9 +217,10 @@ struct ColConstCmp {
 std::optional<ColConstCmp> MatchColConstCmp(const Expr& e,
                                             bool reject_param = true) {
   const auto h = MatchTypedConstBin(e, Tag::kColumnValue, reject_param);
-  return h ? std::optional(
-                 ColConstCmp{ColOf(*h->side), ValOf(*h->cside),
-                             h->on_left ? h->raw_op : MirrorCmp(h->raw_op)})
+  return h ? std::optional(ColConstCmp{
+                 .col = ColOf(*h->side),
+                 .val = ValOf(*h->cside),
+                 .op = h->on_left ? h->raw_op : MirrorCmp(h->raw_op)})
            : std::nullopt;
 }
 size_t CollectEquiJoinCols(const std::vector<Expr>& conjs, const Str& lrel,
@@ -517,7 +524,7 @@ std::optional<VT> SafeExtType(const Memo& m, const Expr& e, size_t depth = 0) {
     return nm == "abs" ? opt(all_is(VT::kDouble), VT::kDouble)
                        : opt(all_is(VT::kVarChar), VT::kInt64);
   }
-  if (!((nm == "coalesce" && na > 0) || (nm == "ifnull" && na == 2))) {
+  if ((nm != "coalesce" || na == 0) && (nm != "ifnull" || na != 2)) {
     return std::nullopt;
   }
   VT common = VT::kNull;
@@ -718,7 +725,7 @@ bool ClassifyOuterToAntiConjuncts(
           (ng.logical_properties.IsNotNull(col.ToString()) ||
            (ng.relations.size() == 1 &&
             ColumnIsDeclaredNonNull(memo, col.schema, col)) ||
-           (HasPred(outer_join) &&
+           (outer_join.predicate.has_value() && *outer_join.predicate &&
             ExpressionRejectsNullsWhere(
                 *outer_join.predicate, [&](const Col& c) { return c == col; },
                 false)))) {
@@ -746,7 +753,9 @@ bool ClassifyOuterToAntiConjuncts(
 namespace {
 
 std::vector<Expr> SplitPred(const LE& e) {
-  return HasPred(e) ? SplitConjuncts(*e.predicate) : std::vector<Expr>{};
+  return (e.predicate.has_value() && *e.predicate)
+             ? SplitConjuncts(*e.predicate)
+             : std::vector<Expr>{};
 }
 Expr NormalizeNot(const Expr& e) {
   auto is_not = [](const Expr& x) {
@@ -785,14 +794,17 @@ Expr NormalizeNot(const Expr& e) {
   return e;
 }
 
-void PushNot(const Bindings&, Memo& m, GId g, const LE& expr) {
-  Expr norm = HasPred(expr) ? NormalizeNot(*expr.predicate) : Expr{};
+void PushNot(const Bindings& /*bd*/, Memo& m, GId g, const LE& expr) {
+  if (!expr.predicate.has_value() || !*expr.predicate) {
+    return;
+  }
+  Expr norm = NormalizeNot(*expr.predicate);
   if (norm && norm->ToString() != (*expr.predicate)->ToString()) {
     m.AddExpression(g, MakeLE(Op::kSelection, expr.children, std::move(norm)));
   }
 }
 
-void NoOpWinElim(const Bindings&, Memo& m, GId g, const LE& expr) {
+void NoOpWinElim(const Bindings& /*bd*/, Memo& m, GId g, const LE& expr) {
   if (expr.children.size() != 1 || expr.children[0] == g) {
     return;
   }
@@ -852,8 +864,8 @@ void ProbeTag(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   const GId pid = bd.at("probe");
   const StrVec& prels = m.Get(pid).relations;
   constexpr SV pfx = IsDynamic ? "bloom_probe:" : "semi_reduce_probe:";
-  if (!HasPred(expr) || pid == g || Tagged(m, pid, pfx) ||
-      m.Get(pid).sample_barrier ||
+  if (!expr.predicate.has_value() || !*expr.predicate || pid == g ||
+      Tagged(m, pid, pfx) || m.Get(pid).sample_barrier ||
       (IsDynamic ? (grp.relations.size() < 2 || prels.empty())
                  : (grp.relations.size() != 2 || prels.size() != 1 ||
                     grp.tag.find("semi_reduce") != Str::npos))) {
@@ -890,7 +902,7 @@ void ProbeTag(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   }
 }
 
-void JoinPredTrans(const Bindings&, Memo& m, GId g, const LE& expr) {
+void JoinPredTrans(const Bindings& /*bd*/, Memo& m, GId g, const LE& expr) {
   auto conjs = SplitPred(expr);
   std::vector<std::pair<Col, Col>> eqs;
   for (const Expr& c : conjs) {
@@ -936,7 +948,7 @@ void JoinPredTrans(const Bindings&, Memo& m, GId g, const LE& expr) {
   }
 }
 
-void RedundantJoinPred(const Bindings&, Memo& m, GId g, const LE& expr) {
+void RedundantJoinPred(const Bindings& /*bd*/, Memo& m, GId g, const LE& expr) {
   const auto conjs = SplitPred(expr);
   if (conjs.size() < 3) {
     return;
@@ -1003,7 +1015,8 @@ bool FreeOfDataDepErrors(const Expr& e) {
 
 void UnPush(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   const GId ug = bd.at("unnest");
-  if (ug == g || !HasPred(expr) || !FreeOfDataDepErrors(*expr.predicate) ||
+  if (ug == g || !expr.predicate.has_value() || !*expr.predicate ||
+      !FreeOfDataDepErrors(*expr.predicate) ||
       !SafeToReduceEvaluationCount(*expr.predicate)) {
     return;
   }
@@ -1036,10 +1049,11 @@ void UnPush(const Bindings& bd, Memo& m, GId g, const LE& expr) {
 void ConstUnnestToVals(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   const GId in_id = bd.at("input");
   const auto& in_ex = m.Get(in_id).expressions;
-  if (in_id == g || in_ex.empty() || !HasPred(expr) ||
-      ContainsParameterSlot(*expr.predicate) || HasOp(m, g, Op::kValues) ||
-      !rg::all_of(in_ex,
-                  [](const LE& l) { return l.operation == Op::kDummyScan; })) {
+  if (in_id == g || in_ex.empty() || !expr.predicate.has_value() ||
+      !*expr.predicate || ContainsParameterSlot(*expr.predicate) ||
+      HasOp(m, g, Op::kValues) || !rg::all_of(in_ex, [](const LE& l) {
+        return l.operation == Op::kDummyScan;
+      })) {
     return;
   }
   const Expr& pred = *expr.predicate;
@@ -1096,7 +1110,8 @@ void ConstUnnestToVals(const Bindings& bd, Memo& m, GId g, const LE& expr) {
 
 void RecTermPredPush(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   const GId cid = bd.at("cte");
-  if (cid == g || !HasPred(expr) || ContainsParameterSlot(*expr.predicate)) {
+  if (cid == g || !expr.predicate.has_value() || !*expr.predicate ||
+      ContainsParameterSlot(*expr.predicate)) {
     return;
   }
   const auto conjs = SplitConjuncts(*expr.predicate);
@@ -1144,7 +1159,8 @@ void RecTermPredPush(const Bindings& bd, Memo& m, GId g, const LE& expr) {
 
 void InListToSemiJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   const GId cid = bd.at("child");
-  if (cid == g || !HasPred(expr) || ContainsParameterSlot(*expr.predicate)) {
+  if (cid == g || !expr.predicate.has_value() || !*expr.predicate ||
+      ContainsParameterSlot(*expr.predicate)) {
     return;
   }
   std::vector<Value> vals;
@@ -1203,7 +1219,7 @@ void InListToSemiJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
                 expr.target_list, expr.output_schema));
 }
 
-void FdFilterReduction(const Bindings&, Memo& m, GId g, const LE& expr) {
+void FdFilterReduction(const Bindings& /*bd*/, Memo& m, GId g, const LE& expr) {
   const auto conjs = SplitPred(expr);
   if (conjs.size() < 2) {
     return;
@@ -1252,7 +1268,8 @@ void FiltAgg(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   }
   for (const LE& sel : m.Get(sid).expressions) {
     if (sel.operation != Op::kSelection || sel.children.empty() ||
-        !HasPred(sel) || OneOf(sel.children[0], g, sid) ||
+        !sel.predicate.has_value() || !*sel.predicate ||
+        OneOf(sel.children[0], g, sid) ||
         !SafeToReduceEvaluationCount(*sel.predicate)) {
       continue;
     }
@@ -1385,7 +1402,7 @@ void AggUnionTranspose(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   }
 }
 
-void PkUniqueDistElim(const Bindings& bd, Memo& m, GId g, const LE&) {
+void PkUniqueDistElim(const Bindings& bd, Memo& m, GId g, const LE& /*expr*/) {
   const GId in_id = bd.at("input");
   if (in_id == g) {
     return;
@@ -1429,7 +1446,7 @@ void PkUniqueDistElim(const Bindings& bd, Memo& m, GId g, const LE&) {
 
 void NotNullElim(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   const GId in_id = bd.at("input");
-  if (in_id == g || !HasPred(expr)) {
+  if (in_id == g || !expr.predicate.has_value() || !*expr.predicate) {
     return;
   }
   const auto& lp = m.Get(in_id).logical_properties;
@@ -1447,7 +1464,7 @@ void NotNullElim(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   }
 }
 
-void JoinDummy(const Bindings& bd, Memo& m, GId g, const LE&) {
+void JoinDummy(const Bindings& bd, Memo& m, GId g, const LE& /*expr*/) {
   const GId l = bd.at("left"), r = bd.at("right");
   const bool ld = HasOp(m, l, Op::kDummyScan);
   const GId surv = ld ? r : l;
@@ -1483,7 +1500,7 @@ void CountStarNotNull(const Bindings& bd, Memo& m, GId g, const LE& expr) {
 }
 
 void OrToUnion(const Bindings& bd, Memo& m, GId g, const LE& expr) {
-  if (!HasPred(expr)) {
+  if (!expr.predicate.has_value() || !*expr.predicate) {
     return;
   }
   const auto disj = relational_detail::SplitDisjuncts(*expr.predicate);
@@ -1559,21 +1576,22 @@ void OrToUnion(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   m.AddExpression(g, MakeLE(Op::kUnionAll, std::move(branches)));
 }
 
-void DistEagerOverJoin(const Bindings& bd, Memo& m, GId g, const LE&) {
+void DistEagerOverJoin(const Bindings& bd, Memo& m, GId g, const LE& /*expr*/) {
   const GId in_id = bd.at("input");
   ForEachSingleRelJoinSide(
       m, in_id, true, false,
       [&](const LE& j, int s, GId pid, GId oid, const Str& pr, const Str& or_) {
+        const auto has_non_binary_col = [](const LE& pe) {
+          for (size_t i = 0; i < pe.output_schema.ColumnCount(); ++i) {
+            if (pe.output_schema.GetColumn(i).GetCollation() != 0) {
+              return true;
+            }
+          }
+          return false;
+        };
         const bool coll =
             RelationHasNonBinaryCollation(m, pr) ||
-            rg::any_of(m.Get(pid).expressions, [](const LE& pe) {
-              for (size_t i = 0; i < pe.output_schema.ColumnCount(); ++i) {
-                if (pe.output_schema.GetColumn(i).GetCollation() != 0) {
-                  return true;
-                }
-              }
-              return false;
-            });
+            rg::any_of(m.Get(pid).expressions, has_non_binary_col);
         if (coll || HasOp(m, pid, Op::kDistinct)) {
           return;
         }
@@ -1705,7 +1723,7 @@ void SplitWindow(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   }
 }
 
-void ValuesFoldUnion(const Bindings&, Memo& m, GId g, const LE& expr) {
+void ValuesFoldUnion(const Bindings& /*bd*/, Memo& m, GId g, const LE& expr) {
   if (expr.children.size() < 2) {
     return;
   }
@@ -1758,7 +1776,8 @@ void CastPushOnCmp(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   const StrVec& rels = m.Get(in_id).relations;
   const auto& sc = m.GetTableSchemas();
   const auto sit = rels.size() == 1 ? sc.find(rels[0]) : sc.end();
-  if (in_id == g || !HasPred(expr) || sit == sc.end() || rels[0].empty()) {
+  if (in_id == g || !expr.predicate.has_value() || !*expr.predicate ||
+      sit == sc.end() || rels[0].empty()) {
     return;
   }
   const Str& rel = rels[0];
@@ -1816,8 +1835,8 @@ void CastPushOnCmp(const Bindings& bd, Memo& m, GId g, const LE& expr) {
 }
 
 void ExtractYearSarg(const Bindings& bd, Memo& m, GId g, const LE& expr) {
-  if (!SelectionMayStrengthenSharedScans(m, g) || !HasPred(expr) ||
-      bd.at("input") == g || m.GetTableSchemas().empty() ||
+  if (!SelectionMayStrengthenSharedScans(m, g) || !expr.predicate.has_value() ||
+      !*expr.predicate || bd.at("input") == g || m.GetTableSchemas().empty() ||
       m.Get(g).relations.size() != 1) {
     return;
   }
@@ -1865,7 +1884,8 @@ void ExtractYearSarg(const Bindings& bd, Memo& m, GId g, const LE& expr) {
 
 void CmpSelfPreds(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   const GId in_id = bd.at("input");
-  if (in_id == g || !HasPred(expr) || m.GetTableSchemas().empty()) {
+  if (in_id == g || !expr.predicate.has_value() || !*expr.predicate ||
+      m.GetTableSchemas().empty()) {
     return;
   }
   RewriteSelConjuncts(
@@ -1883,7 +1903,7 @@ void CmpSelfPreds(const Bindings& bd, Memo& m, GId g, const LE& expr) {
         const Column* cm = LookupMemoCol(m, cn);
         if (cm == nullptr ||
             (!OneOf(cm->Type(), VT::kInt64, VT::kDate, VT::kVarChar) &&
-             !(cm->Type() == VT::kBytes && !cm->IsVector()))) {
+             (cm->Type() != VT::kBytes || cm->IsVector()))) {
           return std::nullopt;
         }
         const Expr col = ColumnValueExp(cn);
@@ -1898,7 +1918,7 @@ void CmpSelfPreds(const Bindings& bd, Memo& m, GId g, const LE& expr) {
 }
 
 void PushExtSelThruAgg(const Bindings& bd, Memo& m, GId g, const LE& expr) {
-  if (!HasPred(expr)) {
+  if (!expr.predicate.has_value() || !*expr.predicate) {
     return;
   }
   const auto conjs = SplitConjuncts(*expr.predicate);

@@ -7449,8 +7449,7 @@ TEST(PipelineP3bTest,
     std::string kl = "k" + std::to_string(i);
     rows.push_back(
         Row({Value(std::move(k)).WithCollation(2), Value(int64_t{1000 + i})}));
-    rows.push_back(
-        Row({Value(std::move(kl)).WithCollation(2), Value(int64_t{i})}));
+    rows.push_back(Row({Value(std::move(kl)).WithCollation(2), Value(i)}));
   }
 
   Status st = Status::kSuccess;
@@ -8552,7 +8551,7 @@ TEST(PipelineP3bTest, ParallelTableScanRowFilterTypedBatchParity) {
         if (id % 11 == 0) {
           ins += "(" + std::to_string(id) + ", NULL, 'n')";
         } else {
-          const int64_t v = id * 5 + 3;
+          const int64_t v = (id * 5) + 3;
           ins += "(" + std::to_string(id) + ", " + std::to_string(v) + ", 'r" +
                  std::to_string(id % 7) + "')";
           if (id > 100 && (v % 3) == 0) {
@@ -9043,7 +9042,9 @@ TEST(PipelineP3bTest, CrossJoinParallelBuildAndParallelProbeWithWeakExplain) {
                         Column("rpad", ValueType::kVarChar)});
   const Schema out_s = ls + rs;
   std::vector<Row> left_rows;
+  left_rows.reserve(4);
   std::vector<Row> right_rows;
+  right_rows.reserve(4096);
   for (int64_t i = 0; i < 4; ++i) {
     left_rows.push_back(Row({Value(i), Value(std::string(32, 'l'))}));
   }
@@ -9184,8 +9185,9 @@ TEST(PipelineP3bTest, WindowSinkSlidingMinMaxBudgetAndParallelPull) {
                         coord.AcquireGrant(4ULL << 20, 256ULL << 10));
   PipelineContext pctx(&sliding_txn, std::move(grant), 4);
   OocWindowSink sink(in_schema, out_schema, outputs,
-                     /*preserve_input_order=*/false, /*spill_capable=*/true,
-                     /*memory_budget_bytes=*/size_t{2} << 20);
+                     /*preserve_input_order=*/false,
+                     /*spill_capable_plan=*/true,
+                     /*plan_memory_budget_bytes=*/size_t{2} << 20);
   EXPECT_GE(sink.MinWorkerBudgetBytes(), size_t{256} << 10);
   ASSERT_EQ(sink.Init(&pctx, 2), Status::kSuccess);
   DataChunk chunk0(in_schema, 60);
@@ -9265,7 +9267,7 @@ TEST(PipelineP3bTest, MergeJoinRightBitsetAndCancelBudget) {
     }
     total += chunk.Size();
   }
-  EXPECT_EQ(total, 128U * 128U + 1U);
+  EXPECT_EQ(total, (128U * 128U) + 1U);
 
   ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, cancel_grant,
                         coord.AcquireGrant(1ULL << 20, 256ULL << 10));
@@ -9724,7 +9726,7 @@ TEST(PipelineP3bTest, ParallelRowNumberTopKSupportsRenameAndOocSpill) {
   for (size_t wi = 0; wi < 4; ++wi) {
     DataChunk dc(schema, 200);
     for (size_t j = 0; j < 200; ++j) {
-      const int64_t val = static_cast<int64_t>(wi * 200 + j);
+      const auto val = static_cast<int64_t>((wi * 200) + j);
       dc.Append(Row({Value(val % 25), Value(static_cast<double>(val))}));
     }
     ASSERT_EQ(ooc_sink->Consume(&ooc_pctx, wi, dc), Status::kSuccess);

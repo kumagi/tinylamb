@@ -960,7 +960,7 @@ TEST_F(CascadesRulesCoverageTest,
   auto u64_val = [](uint64_t v) {
     return Value(std::bit_cast<int64_t>(v)).WithUnsigned();
   };
-  constexpr uint64_t kI64Max =
+  constexpr auto kI64Max =
       static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
   constexpr uint64_t kHighBit = uint64_t{1} << 63;
   constexpr uint64_t kU64Max = std::numeric_limits<uint64_t>::max();
@@ -1089,7 +1089,7 @@ TEST_F(CascadesRulesCoverageTest,
   auto u64_val = [](uint64_t v) {
     return Value(std::bit_cast<int64_t>(v)).WithUnsigned();
   };
-  constexpr uint64_t kI64Max =
+  constexpr auto kI64Max =
       static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
   constexpr uint64_t kHighBit = uint64_t{1} << 63;
   constexpr uint64_t kU64Max = std::numeric_limits<uint64_t>::max();
@@ -1416,6 +1416,7 @@ TEST_F(CascadesRulesCoverageTest, FullScanCostRespondsToTlcsAndParallelDop) {
 
   auto large_stats = std::make_shared<TableStatistics>(row_stats);
   std::vector<ColumnStats> cols;
+  cols.reserve(row_stats.Columns());
   for (size_t c = 0; c < row_stats.Columns(); ++c) {
     cols.push_back(row_stats.Column(c));
   }

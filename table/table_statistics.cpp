@@ -312,13 +312,13 @@ class ColumnCollector {
  public:
   explicit ColumnCollector(ValueType type, uint64_t seed_salt = 0,
                            uint8_t collation = 0)
-      : type_(type),
+      : rng_(kStatisticsMagic ^ 0x9E3779B97F4A7C15ULL ^ seed_salt),
+        type_(type),
         collation_(type == ValueType::kVarChar
                        ? static_cast<uint8_t>(CollationOf(collation))
                        : uint8_t{0}),
         sketch_disabled_(
-            platform::EnvTruthy("TINYLAMB_DISABLE_SUBLIME_SKETCH")),
-        rng_(kStatisticsMagic ^ 0x9E3779B97F4A7C15ULL ^ seed_salt) {}
+            platform::EnvTruthy("TINYLAMB_DISABLE_SUBLIME_SKETCH")) {}
 
   void AddNull() { ++null_count_; }
 
@@ -728,26 +728,26 @@ class ColumnCollector {
     }
   }
 
-  ValueType type_;
-  uint8_t collation_{0};
   size_t null_count_{0};
   size_t non_null_count_{0};
-  bool any_truncated_{false};
-  HllSketch hll_;
-  std::vector<Value> sample_;
-  std::optional<SublimeSketch> sketch_;
-  std::vector<SublimeSketch> extra_sketches_;
-  bool sketch_disabled_{false};
-  std::vector<ValueFrequency> lowest_;
-  std::vector<ValueFrequency> highest_;
-  Value first_;
-  bool has_first_{false};
-  Value prev_;
-  bool has_prev_{false};
   size_t ordered_pairs_{0};
   size_t total_pairs_{0};
+  std::vector<Value> sample_;
+  std::vector<SublimeSketch> extra_sketches_;
+  std::vector<ValueFrequency> lowest_;
+  std::vector<ValueFrequency> highest_;
+  HllSketch hll_;
+  Value first_;
+  Value prev_;
+  std::optional<SublimeSketch> sketch_;
   std::mt19937_64 rng_{// NOLINT(cert-msc32-c,cert-msc51-cpp)
                        kStatisticsMagic ^ 0x9E3779B97F4A7C15ULL};
+  ValueType type_;
+  uint8_t collation_{0};
+  bool any_truncated_{false};
+  bool sketch_disabled_{false};
+  bool has_first_{false};
+  bool has_prev_{false};
 };
 
 long double Position(const Value& value) {
@@ -2182,9 +2182,20 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
             })) {
           streaming_stats[ci].reset();
         } else if (pass == 0) {
-          VectorColumnStatistics merged = std::move(*states[0].stats[ci]);
+          auto& first_opt = states[0].stats[ci];
+          if (!first_opt.has_value()) {
+            streaming_stats[ci].reset();
+            continue;
+          }
+          VectorColumnStatistics merged = std::move(*first_opt);
+          bool all_present = true;
           for (size_t w = 1; w < nworkers; ++w) {
-            const auto& src = *states[w].stats[ci];
+            const auto& src_opt = states[w].stats[ci];
+            if (!src_opt.has_value()) {
+              all_present = false;
+              break;
+            }
+            const auto& src = *src_opt;
             merged.total_rows += src.total_rows;
             merged.null_count += src.null_count;
             merged.zero_count += src.zero_count;
@@ -2195,11 +2206,23 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
                            src.centroids[c].max_euclid_dist);
             }
           }
-          streaming_stats[ci] = std::move(merged);
+          if (all_present) {
+            streaming_stats[ci] = std::move(merged);
+          } else {
+            streaming_stats[ci].reset();
+          }
         } else {
-          VectorColumnStatistics& dst = *streaming_stats[ci];
+          auto& dst_opt = streaming_stats[ci];
+          if (!dst_opt.has_value()) {
+            continue;
+          }
+          VectorColumnStatistics& dst = *dst_opt;
           for (const auto& st : states) {
-            const auto& src = *st.stats[ci];
+            const auto& src_opt = st.stats[ci];
+            if (!src_opt.has_value()) {
+              continue;
+            }
+            const auto& src = *src_opt;
             for (size_t c = 0; c < dst.centroids.size(); ++c) {
               for (size_t b = 0; b < VectorCentroidStats::kHistogramBins; ++b) {
                 dst.centroids[c].hist_bins[b] += src.centroids[c].hist_bins[b];
@@ -2210,8 +2233,8 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
       }
     }
     for (const size_t ci : streaming_cols) {
-      if (streaming_stats[ci]) {
-        rebuilt[ci].vector_stats_ = std::move(*streaming_stats[ci]);
+      if (auto& stat = streaming_stats[ci]; stat.has_value()) {
+        rebuilt[ci].vector_stats_ = std::move(*stat);
       }
     }
   }

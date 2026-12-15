@@ -27,20 +27,21 @@ class FlockNodeService final : public proto::FlockNode::Service {
     shutdown_cb_ = std::move(cb);
   }
 
-  grpc::Status LoadDatabase(grpc::ServerContext*,
-                            const proto::LoadDatabaseRequest*,
-                            proto::LoadDatabaseResponse*) override;
-  grpc::Status SetTopology(grpc::ServerContext*,
-                           const proto::SetTopologyRequest*,
-                           proto::SetTopologyResponse*) override;
-  grpc::Status ExecuteQuery(grpc::ServerContext*,
-                            const proto::ExecuteQueryRequest*,
-                            proto::ExecuteQueryResponse*) override;
-  grpc::Status ExchangeStream(grpc::ServerContext*,
-                              grpc::ServerReader<proto::ExchangePacket>*,
-                              proto::ExchangeAck*) override;
-  grpc::Status Shutdown(grpc::ServerContext*, const proto::ShutdownRequest*,
-                        proto::ShutdownResponse*) override;
+  grpc::Status LoadDatabase(grpc::ServerContext* context,
+                            const proto::LoadDatabaseRequest* request,
+                            proto::LoadDatabaseResponse* response) override;
+  grpc::Status SetTopology(grpc::ServerContext* context,
+                           const proto::SetTopologyRequest* request,
+                           proto::SetTopologyResponse* response) override;
+  grpc::Status ExecuteQuery(grpc::ServerContext* context,
+                            const proto::ExecuteQueryRequest* request,
+                            proto::ExecuteQueryResponse* response) override;
+  grpc::Status ExchangeStream(grpc::ServerContext* context,
+                              grpc::ServerReader<proto::ExchangePacket>* reader,
+                              proto::ExchangeAck* response) override;
+  grpc::Status Shutdown(grpc::ServerContext* context,
+                        const proto::ShutdownRequest* request,
+                        proto::ShutdownResponse* response) override;
 
   struct NodeState {
     uint32_t rank{0}, world_size{1};
@@ -65,6 +66,8 @@ class FlockNodeServer {
   explicit FlockNodeServer(FlockTlsOptions tls_options);
   FlockNodeServer(const FlockNodeServer&) = delete;
   FlockNodeServer& operator=(const FlockNodeServer&) = delete;
+  FlockNodeServer(FlockNodeServer&&) = delete;
+  FlockNodeServer& operator=(FlockNodeServer&&) = delete;
   ~FlockNodeServer();
 
   std::string Start(const std::string& listen_addr);

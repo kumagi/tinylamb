@@ -747,7 +747,9 @@ StatusOr<Value> ComputeWindowNumericSumOrAvg(const string& fn,
       const I128 next =
           (sum_u64 ? static_cast<I128>(u_tot) : static_cast<I128>(i_tot)) +
           as_i128(v);
-      if (next < 0 || next > std::numeric_limits<uint64_t>::max()) {
+      constexpr I128 kMaxU64 =
+          static_cast<I128>(std::numeric_limits<uint64_t>::max());
+      if (next < 0 || next > kMaxU64) {
         return InfError("uint64 overflow in SUM");
       }
       sum_u64 = true;

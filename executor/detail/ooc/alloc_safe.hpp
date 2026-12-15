@@ -19,7 +19,7 @@ template <typename Fn, typename OnFail>
 auto RunAllocSafeWithRollback(
     Fn&& fn, OnFail&& on_alloc_fail, const char* oom_msg = "out of memory",
     StatusCode length_code = StatusCode::kMemoryLimitExceeded,
-    const char* length_msg = nullptr) noexcept {
+    const char* length_msg = nullptr) {
   using RawRet = std::decay_t<decltype(fn())>;
   using Ret = std::conditional_t<
       std::is_void_v<RawRet>, Status,
@@ -44,7 +44,7 @@ auto RunAllocSafeWithRollback(
 template <typename Fn>
 auto RunAllocSafe(Fn&& fn, const char* oom_msg = "out of memory",
                   StatusCode length_code = StatusCode::kMemoryLimitExceeded,
-                  const char* length_msg = nullptr) noexcept {
+                  const char* length_msg = nullptr) {
   return RunAllocSafeWithRollback(
       std::forward<Fn>(fn), []() noexcept {}, oom_msg, length_code, length_msg);
 }

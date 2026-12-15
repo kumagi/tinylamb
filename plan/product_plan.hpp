@@ -49,7 +49,7 @@ class ProductPlan final : public PlanBase {
   ProductPlan(Plan left_src, std::vector<ColumnName> left_cols, Plan right_src,
               std::vector<ColumnName> right_cols, JoinKind kind,
               std::optional<size_t> estimated_rows = std::nullopt);
-  ProductPlan(Plan left_src, std::vector<ColumnName> left_cols,
+  ProductPlan(const Plan& left_src, std::vector<ColumnName> left_cols,
               const Table& right_tbl, const Index& idx,
               std::vector<ColumnName> right_cols,
               const TableStatistics& right_ts,

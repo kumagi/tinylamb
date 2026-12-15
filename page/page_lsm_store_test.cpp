@@ -220,9 +220,9 @@ TEST(LsmRunWriterTest, CorruptPrefixCompressedBlockIsRejected) {
 TEST(LsmRunWriterTest, ExtremeLsnDeltasRoundTripWithoutOverflow) {
   TempRunFile run;
   ASSERT_GE(run.fd, 0);
-  constexpr lsn_t kMaxI64 =
+  constexpr auto kMaxI64 =
       static_cast<lsn_t>(std::numeric_limits<int64_t>::max());
-  constexpr lsn_t kMinI64 =
+  constexpr auto kMinI64 =
       static_cast<lsn_t>(std::numeric_limits<int64_t>::min());
   constexpr lsn_t kMaxU64 = std::numeric_limits<lsn_t>::max();
   constexpr lsn_t kMaxV2Delta = (uint64_t{1} << 62U) - 1;

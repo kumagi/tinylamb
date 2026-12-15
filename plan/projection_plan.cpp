@@ -36,8 +36,8 @@ ValueType StaticResultValueType(const Expression& expr, const Schema& sc) {
         return StaticResultValueType(fn.Args()[0], sc);
       }
     }
-    const auto it = std::ranges::find(kMap, expr->ResultType(sc).GetType(),
-                                      &std::pair<TT, VT>::first);
+    const auto* const it = std::ranges::find(
+        kMap, expr->ResultType(sc).GetType(), &std::pair<TT, VT>::first);
     return it != kMap.end() ? it->second : VT::kNull;
   } catch (const std::exception&) {
     return VT::kNull;
@@ -84,15 +84,18 @@ TableStatistics ProjectedStats(const TableStatistics& src, const Schema& src_sc,
 
 }  // namespace
 
-ProjectionPlan::ProjectionPlan(Plan src, std::vector<NamedExpression> cols)
+ProjectionPlan::ProjectionPlan(Plan src,
+                               std::vector<NamedExpression> project_columns)
     : src_(std::move(src)),
-      columns_(std::move(cols)),
+      columns_(std::move(project_columns)),
       output_schema_(CalcSchema()),
       stats_(ProjectedStats(src_->GetStats(), src_->GetSchema(), columns_,
                             output_schema_)) {}
-ProjectionPlan::ProjectionPlan(Plan src, const std::vector<ColumnName>& cols)
+ProjectionPlan::ProjectionPlan(Plan src,
+                               const std::vector<ColumnName>& project_columns)
     : ProjectionPlan(std::move(src),
-                     std::vector<NamedExpression>(cols.begin(), cols.end())) {}
+                     std::vector<NamedExpression>(project_columns.begin(),
+                                                  project_columns.end())) {}
 
 Schema ProjectionPlan::CalcSchema() const {
   const Schema& orig = src_->GetSchema();
@@ -124,13 +127,15 @@ const Schema& ProjectionPlan::GetSchema() const { return output_schema_; }
 size_t ProjectionPlan::AccessRowCount() const { return src_->AccessRowCount(); }
 size_t ProjectionPlan::EmitRowCount() const { return src_->EmitRowCount(); }
 
-bool ProjectionPlan::IsOrderedBy(const Exprs& e, const Bools& a) const {
-  return IsOrderedBy(e, a, {});
+bool ProjectionPlan::IsOrderedBy(const Exprs& expressions,
+                                 const Bools& ascending) const {
+  return IsOrderedBy(expressions, ascending, {});
 }
-bool ProjectionPlan::IsOrderedBy(const Exprs& exprs, const Bools& asc,
-                                 const OptBools& nf) const {
-  if (exprs.size() != asc.size() ||
-      (!nf.empty() && nf.size() != exprs.size())) {
+bool ProjectionPlan::IsOrderedBy(const Exprs& expressions,
+                                 const Bools& ascending,
+                                 const OptBools& nulls_first) const {
+  if (expressions.size() != ascending.size() ||
+      (!nulls_first.empty() && nulls_first.size() != expressions.size())) {
     return false;
   }
   const std::string_view src_rel = src_->GetSchema().Name();
@@ -142,8 +147,8 @@ bool ProjectionPlan::IsOrderedBy(const Exprs& exprs, const Bools& asc,
                  : (fb && !src_rel.empty() && src_rel == req.schema)));
   };
   Exprs child_exprs;
-  child_exprs.reserve(exprs.size());
-  for (const Expression& expr : exprs) {
+  child_exprs.reserve(expressions.size());
+  for (const Expression& expr : expressions) {
     if (!expr || expr->Type() != TypeTag::kColumnValue) {
       return false;
     }
@@ -179,8 +184,9 @@ bool ProjectionPlan::IsOrderedBy(const Exprs& exprs, const Bools& asc,
     }
     child_exprs.push_back(std::move(translated));
   }
-  return nf.empty() ? src_->IsOrderedBy(child_exprs, asc)
-                    : src_->IsOrderedBy(child_exprs, asc, nf);
+  return nulls_first.empty()
+             ? src_->IsOrderedBy(child_exprs, ascending)
+             : src_->IsOrderedBy(child_exprs, ascending, nulls_first);
 }
 
 void ProjectionPlan::Dump(std::ostream& o, int indent) const {
@@ -205,13 +211,13 @@ bool ProjectionPlan::ContainsParameterSlots() const {
            return ContainsParameterSlot(c.expression);
          });
 }
-bool ProjectionPlan::InstallParameterSlots(const std::vector<Value>& params,
+bool ProjectionPlan::InstallParameterSlots(const std::vector<Value>& parameters,
                                            size_t* cursor, Exprs* slots) {
   const auto collect = [&](auto& c) {
     return CollectParameterSlots(&c.expression, slots);
   };
   return std::ranges::all_of(columns_, collect) &&
-         src_->InstallParameterSlots(params, cursor, slots);
+         src_->InstallParameterSlots(parameters, cursor, slots);
 }
 
 }  // namespace tinylamb

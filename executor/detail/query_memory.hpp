@@ -20,7 +20,8 @@ namespace tinylamb {
 // Config: TINYLAMB_QUERY_MEMORY_BYTES
 //   - unset: default 8 GiB, clamped to the process-level memory limit
 //   - "0": disable the query-specific cap, still bounded by the process limit
-class QueryMemoryBudget {
+// Intentional alignas(64) cache-line isolation for hot atomic `used_`.
+class QueryMemoryBudget {  // NOLINT(clang-analyzer-optin.performance.Padding)
  public:
   static QueryMemoryBudget& Global();
 
@@ -50,8 +51,8 @@ class QueryMemoryBudget {
   std::atomic<size_t> limit_;
   // 80% of limit_, precomputed: CanReserve runs once per buffered row.
   std::atomic<size_t> soft_{0};
+  std::atomic<bool> test_isolated_{false};
   alignas(64) std::atomic<size_t> used_{0};
-  alignas(64) std::atomic<bool> test_isolated_{false};
   static constexpr size_t kSoftFractionNum = 4;
   static constexpr size_t kSoftFractionDen = 5;  // spill at 80%
 };

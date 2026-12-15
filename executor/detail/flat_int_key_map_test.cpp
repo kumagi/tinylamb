@@ -258,7 +258,8 @@ TEST(FlatIntSetTest, ConcurrentHashModeInsertPublishesAllMembers) {
     workers.emplace_back([&, w] {
       for (int i = 0; i < kKeysPerWorker; ++i) {
         const int64_t key =
-            (static_cast<int64_t>(w) + (kWorkers * i)) * 100003LL;
+            (static_cast<int64_t>(w) + (static_cast<int64_t>(kWorkers) * i)) *
+            100003LL;
         set.Insert(key);
         set.Insert(key);
       }

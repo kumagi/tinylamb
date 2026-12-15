@@ -112,7 +112,7 @@ class PeerSender {
              std::string channel, uint32_t src_rank)
       : attempt_(attempt), channel_(std::move(channel)), src_rank_(src_rank) {
     SetRpcDeadline(&ctx_);
-    if (stub) {
+    if (stub != nullptr) {
       writer_ = stub->ExchangeStream(&ctx_, &ack_);
     }
   }
@@ -198,7 +198,7 @@ void FlockExchange::FailBox(uint64_t attempt, const std::string& channel,
 std::shared_ptr<FlockExchange::ChannelBox> FlockExchange::GetOrCreateBox(
     uint64_t attempt, const std::string& channel) {
   std::scoped_lock lk(boxes_mu_);
-  auto& box = boxes_[ChannelKey{attempt, channel}];
+  auto& box = boxes_[ChannelKey{.attempt = attempt, .channel = channel}];
   if (!box) {
     box = std::make_shared<ChannelBox>();
     if (shutting_down_) {
@@ -211,7 +211,7 @@ std::shared_ptr<FlockExchange::ChannelBox> FlockExchange::GetOrCreateBox(
 
 void FlockExchange::EraseBox(uint64_t attempt, const std::string& channel) {
   std::scoped_lock lk(boxes_mu_);
-  boxes_.erase(ChannelKey{attempt, channel});
+  boxes_.erase(ChannelKey{.attempt = attempt, .channel = channel});
 }
 
 Status FlockExchange::OnIncomingPacket(proto::ExchangePacket packet) {
@@ -446,20 +446,21 @@ StatusOr<ExchangeCounters> FlockExchange::ExchangeBlocks(
 }
 
 Status FlockExchange::RunControlExchange(
-    uint64_t attempt, const std::string& channel, bool gather_to_0, uint64_t n,
-    const PacketFn& on_packet,
+    uint64_t attempt, const std::string& channel, bool gather_to_0,
+    uint64_t local_count, const PacketFn& on_packet,
     const std::function<Status(proto::ExchangePacket&, uint64_t*)>& make_pkt,
     ExchangeCounters* counters) {
   const bool recv = !gather_to_0 || rank_ == 0;
   const bool sends = !gather_to_0 || rank_ != 0;
   if (counters != nullptr) {
-    counters->mapped_rows += gather_to_0 ? n : n * world_size_;
+    counters->mapped_rows +=
+        gather_to_0 ? local_count : local_count * world_size_;
     if (recv) {
-      counters->local_rows += n;
-      counters->received_rows += n;
+      counters->local_rows += local_count;
+      counters->received_rows += local_count;
     }
-    counters->cross_rows +=
-        gather_to_0 ? (rank_ == 0 ? 0 : n) : n * (world_size_ - 1);
+    counters->cross_rows += gather_to_0 ? (rank_ == 0 ? 0 : local_count)
+                                        : local_count * (world_size_ - 1);
   }
   if (world_size_ == 1) {
     return Status::kSuccess;
@@ -479,7 +480,7 @@ Status FlockExchange::RunControlExchange(
           proto::ExchangePacket copy = pkt;
           RETURN_IF_FAIL(sender.WritePkt(copy, bytes, "control write failed"));
         }
-        ASSIGN_OR_RETURN(uint64_t, sent, sender.Finish(n));
+        ASSIGN_OR_RETURN(uint64_t, sent, sender.Finish(local_count));
         sent_bytes += sent;
       }
     }

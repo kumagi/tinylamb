@@ -44,6 +44,8 @@ class FlockExchange {
   ~FlockExchange();
   FlockExchange(const FlockExchange&) = delete;
   FlockExchange& operator=(const FlockExchange&) = delete;
+  FlockExchange(FlockExchange&&) = delete;
+  FlockExchange& operator=(FlockExchange&&) = delete;
 
   [[nodiscard]] uint32_t Rank() const { return rank_; }
   [[nodiscard]] uint32_t WorldSize() const { return world_size_; }

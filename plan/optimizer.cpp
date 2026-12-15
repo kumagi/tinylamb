@@ -180,7 +180,7 @@ GroupId WrapUnary(cascades::Memo& memo, const Strs& rels, const Str& tag,
   return g;
 }
 bool ContainsTag(const Expr& e, TT tag, bool stop_q) {
-  return e && !(stop_q && e->Type() == TT::kQueryExp) &&
+  return e && (!stop_q || e->Type() != TT::kQueryExp) &&
          (e->Type() == tag ||
           rg::any_of(ExpressionChildren(e), [&](const Expr& ch) {
             return ContainsTag(ch, tag, stop_q);
@@ -314,7 +314,10 @@ Opt<CrossEq> TryResolveCrossEq(const Expr& e, const Tables& tables) {
   const StrSet lr = ColumnRelations(lc, tables),
                rr = ColumnRelations(rc, tables);
   return (lr.size() == 1 && rr.size() == 1 && *lr.begin() != *rr.begin())
-             ? Opt<CrossEq>(CrossEq{lc, rc, *lr.begin(), *rr.begin()})
+             ? Opt<CrossEq>(CrossEq{.left = lc,
+                                    .right = rc,
+                                    .left_rel = *lr.begin(),
+                                    .right_rel = *rr.begin()})
              : nullopt;
 }
 
@@ -364,8 +367,9 @@ Opt<std::pair<VT, uint8_t>> ResolveMeta(const Expr& e, const Tables& tables) {
   const Column* c = (it != tables.end() && it->second)
                         ? FindBareCol(*it->second, ColOf(e).name)
                         : nullptr;
-  return c ? Opt<std::pair<VT, uint8_t>>({c->Type(), c->GetCollation()})
-           : nullopt;
+  return c != nullptr
+             ? Opt<std::pair<VT, uint8_t>>({c->Type(), c->GetCollation()})
+             : nullopt;
 }
 
 bool PredCannotThrow(const Expr& e, const Tables& tables, bool outer_on) {
@@ -547,7 +551,8 @@ bool CheckUniqueJoinPair(const Table& dt, const Str& dn, const Table& kt,
                          int* k_off = nullptr, const Column** k_out = nullptr) {
   const Column* dc = FindBareCol(dt, dn, d_off);
   const Column* kc = FindBareCol(kt, kn, k_off);
-  if (!dc || !kc || dc->GetCollation() != kc->GetCollation() ||
+  if (dc == nullptr || kc == nullptr ||
+      dc->GetCollation() != kc->GetCollation() ||
       CollationOf(dc->GetCollation()) == Collation::kCaseInsensitive ||
       !IsUniqueOrPk(*dc)) {
     return false;
@@ -678,7 +683,11 @@ void MarkProvenOneToOneJoins(const QueryData& q, TransactionContext& ctx,
   Cols nn_cols;
   for (const Expr& c : conjs) {
     if (IsBin(c, BO::kEquals)) {
-      if (edge || !(edge = TryResolveCrossEq(c, tables))) {
+      if (edge) {
+        return;
+      }
+      edge = TryResolveCrossEq(c, tables);
+      if (!edge) {
         return;
       }
     } else if (IsUn(c, UO::kIsNotNull) && IsCol(UnOf(c).Child())) {
@@ -706,7 +715,8 @@ void MarkProvenOneToOneJoins(const QueryData& q, TransactionContext& ctx,
     int o_off = 0, i_off = 0;
     const Column* oc = FindBareCol(ot, on, &o_off);
     const Column* ic = FindBareCol(it, in, &i_off);
-    if (!oc || !ic || !IsUniqueOrPk(*ic) || !ic->IsNotNull()) {
+    if (oc == nullptr || ic == nullptr || !IsUniqueOrPk(*ic) ||
+        !ic->IsNotNull()) {
       continue;
     }
     const ProofKind pk =
@@ -821,9 +831,10 @@ bool SafeNoThrow(const Expr& e) {
 
 Schema BuildRelSchema(const Schema& src, const Str& rel, bool qualify,
                       const QueryData* q) {
-  const auto s =
-      q ? q->samples_.find(rel) : decltype(q->samples_)::const_iterator{};
-  const bool wt = q && s != q->samples_.end() && s->second.with_weight;
+  const auto s = q != nullptr ? q->samples_.find(rel)
+                              : decltype(q->samples_)::const_iterator{};
+  const bool wt =
+      q != nullptr && s != q->samples_.end() && s->second.with_weight;
   if (!qualify && !wt) {
     return src;
   }
@@ -839,7 +850,7 @@ Schema BuildRelSchema(const Schema& src, const Str& rel, bool qualify,
   if (wt) {
     cols.emplace_back(Col(rel, s->second.weight_alias), VT::kDouble);
   }
-  return Schema(qualify ? rel : "", std::move(cols));
+  return {qualify ? rel : "", std::move(cols)};
 }
 
 Opt<TT> TryTypeTag(const Expr& e, const Schema& sc, bool allow_empty = false) {
@@ -986,7 +997,8 @@ Opt<SimpleCmp> ExtractSimpleCmp(const Expr& e, bool mirror_eq = false) {
   const Expr& key = rhs_c ? b.Left() : b.Right();
   const Expr& val = rhs_c ? b.Right() : b.Left();
   return (SafeNoThrow(key) && !ValOf(val).IsNull())
-             ? Opt<SimpleCmp>(SimpleCmp{key, b.Op(), ValOf(val)})
+             ? Opt<SimpleCmp>(
+                   SimpleCmp{.key = key, .op = b.Op(), .val = ValOf(val)})
              : nullopt;
 }
 
@@ -996,7 +1008,8 @@ Opt<SimpleCmp> NormStaticCmp(const Expr& e, const Schema& sc) {
     return nullopt;
   }
   auto norm = NormConstCollation(cmp->key, cmp->val, sc);
-  return norm ? Opt<SimpleCmp>(SimpleCmp{cmp->key, cmp->op, std::move(*norm)})
+  return norm ? Opt<SimpleCmp>(SimpleCmp{
+                    .key = cmp->key, .op = cmp->op, .val = std::move(*norm)})
               : nullopt;
 }
 
@@ -1033,7 +1046,7 @@ bool PropagateEqConsts(Exprs* conjs, const Schema& sc) {
     const auto lt = TryTypeTag(b.Left(), sc), rt = TryTypeTag(b.Right(), sc);
     const auto lc = EffectiveCollation(b.Left(), sc);
     const auto rc = EffectiveCollation(b.Right(), sc);
-    return !(lt && rt && *lt != *rt) && lc && rc &&
+    return (!lt || !rt || *lt == *rt) && lc && rc &&
            (*lc == Collation::kCaseInsensitive) ==
                (*rc == Collation::kCaseInsensitive);
   };
@@ -1193,12 +1206,18 @@ Expr SimplifyFilter(const Expr& pred, const Schema& sc) {
   }
   std::vector<bool> keep(conjs.size(), true);
   for (size_t i = 0; i < cmps.size(); ++i) {
-    for (size_t j = i + 1; cmps[i] && j < cmps.size(); ++j) {
-      if (!cmps[j] || !SamePrintedExpression(cmps[i]->key, cmps[j]->key)) {
+    if (!cmps[i].has_value()) {
+      continue;
+    }
+    const SimpleCmp& l = *cmps[i];
+    for (size_t j = i + 1; j < cmps.size(); ++j) {
+      if (!cmps[j].has_value()) {
         continue;
       }
-      const SimpleCmp& l = *cmps[i];
       const SimpleCmp& r = *cmps[j];
+      if (!SamePrintedExpression(l.key, r.key)) {
+        continue;
+      }
       if (CmpContradicts(l, r)) {
         return False();
       }
@@ -1270,14 +1289,16 @@ bool LeftDeepLeftJoinSpine(const QueryData& q) {
     return false;
   }
   size_t expect = q.outer_joins_.front().right_index;
-  return expect > 0 && expect < q.from_.size() &&
-         rg::all_of(
-             q.outer_joins_,
-             [&](const auto& e) {
-               return e.join_kind == 0 && e.right_index == expect++ &&
-                      e.on_condition;
-             }) &&
-         expect == q.from_.size();
+  if (expect == 0 || expect >= q.from_.size()) {
+    return false;
+  }
+  for (const auto& e : q.outer_joins_) {
+    if (e.join_kind != 0 || e.right_index != expect || !e.on_condition) {
+      return false;
+    }
+    ++expect;
+  }
+  return expect == q.from_.size();
 }
 
 bool SupportsOuterSlice(const QueryData& q, bool has_agg, const Expr& pred,
@@ -1517,17 +1538,20 @@ GroupId BuildOuterChain(cascades::Memo& memo, const QueryData& q,
   const auto pc =
       static_cast<std::ptrdiff_t>(q.outer_joins_.front().right_index);
   Strs cov(q.from_.begin(), q.from_.begin() + pc);
-  GroupId acc = leaves ? leaves->at(cov.front()) : memo.EnsureGroup(cov);
+  GroupId acc =
+      leaves != nullptr ? leaves->at(cov.front()) : memo.EnsureGroup(cov);
   for (size_t i = 0; i < q.outer_joins_.size(); ++i) {
     const auto& e = q.outer_joins_[i];
     const Str& rn = q.from_[e.right_index];
     cov.push_back(rn);
-    const GroupId r = leaves ? leaves->at(rn) : memo.EnsureGroup({rn});
-    const Str tag = leaves ? "sample_outer_join|" + std::to_string(acc) + "|" +
-                                 std::to_string(r) + "|" +
-                                 std::to_string(static_cast<int>(e.join_kind)) +
-                                 "|" + LenTag(ExprText(ons[i]))
-                           : Str("outer_join");
+    const GroupId r =
+        leaves != nullptr ? leaves->at(rn) : memo.EnsureGroup({rn});
+    const Str tag = leaves != nullptr
+                        ? "sample_outer_join|" + std::to_string(acc) + "|" +
+                              std::to_string(r) + "|" +
+                              std::to_string(static_cast<int>(e.join_kind)) +
+                              "|" + LenTag(ExprText(ons[i]))
+                        : Str("outer_join");
     const GroupId o = memo.EnsureDerivedGroup(cov, tag);
     memo.AddExpression(
         o, cascades::Memo::NewOuterJoin(acc, r, ons[i], e.join_kind));
@@ -1721,7 +1745,7 @@ StatusOr<Plan> Optimizer::OptimizeGrouping(const QueryData& core,
     }
     const AT at = o.expression->AsAggregateExpression().GetType();
     if (rg::any_of(o.expression->TouchedColumns(), [&](const Col& c) {
-          return !(at == AT::kCount && c.name == "*") && in_sc.Offset(c) < 0;
+          return (at != AT::kCount || c.name != "*") && in_sc.Offset(c) < 0;
         })) {
       return Status::kNotImplemented;
     }
@@ -1758,8 +1782,12 @@ StatusOr<Plan> Optimizer::OptimizeRelational(
   }
   Plan plan = std::make_shared<RelationalPlan>(std::move(statement),
                                                std::move(output_schema));
-  plan->SetExplainInfo(
-      {"relational_ir", "Relational", "none", "none", "relational_ir", ""});
+  plan->SetExplainInfo({.rule_name = "relational_ir",
+                        .physical_operator = "Relational",
+                        .required_properties = "none",
+                        .provided_properties = "none",
+                        .applied_rules = "relational_ir",
+                        .fallback_reason = ""});
   return plan;
 }
 
@@ -2276,7 +2304,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     wrap(topn ? "topn" : "sort", std::move(ord));
   }
   if ((q.limit_count_ != 0 || q.limit_offset_ != 0) &&
-      !(valid_ord && q.limit_count_ != 0)) {
+      (!valid_ord || q.limit_count_ == 0)) {
     wrap("limit", {.operation = Op::kLimit,
                    .limit_count = q.limit_count_,
                    .limit_offset = q.limit_offset_});
@@ -2432,6 +2460,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     const Exprs es = NormalizeOrdering(eff_order, items);
     const Schema& ssc = best->plan->GetSchema();
     std::vector<SortKey> keys;
+    keys.reserve(es.size());
     for (size_t i = 0; i < es.size(); ++i) {
       keys.push_back(
           {es[i], q.order_ascending_[i],

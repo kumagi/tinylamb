@@ -70,15 +70,15 @@ class PipelineContext {
   [[nodiscard]] Status CheckCancelled() const noexcept;
   [[nodiscard]] PipelineExecutionMetrics Snapshot() const noexcept;
 
-  TransactionContext* txn{nullptr};
+  OocQueryMetrics ooc_metrics;
   SpillStore spill_store;
-  QueryMemoryGrant grant;
+  TransactionContext* txn{nullptr};
   size_t effective_dop{1};
   size_t permitted_dop{1};
-  OocQueryMetrics ooc_metrics;
   std::atomic<uint64_t> legacy_source_ns{0};
   // Optional subquery/CTE executor injected by upper layers (e.g. SqlEngine).
   SubqueryExecuteFn subquery_executor;
+  QueryMemoryGrant grant;
 };
 
 // Pull-based chunk producer starting a pipeline.

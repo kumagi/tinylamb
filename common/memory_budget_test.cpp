@@ -785,7 +785,7 @@ TEST(MemoryBudgetTest, ExplicitLargeLimitScalesPoolsAndEliminatesDeadMemory) {
       restore("TINYLAMB_BUFFER_POOL_BYTES", bp);
       restore("TINYLAMB_COLUMNAR_CACHE_BYTES", col);
     }
-  } restore_env{saved_limit, saved_bp, saved_col};
+  } restore_env{.limit = saved_limit, .bp = saved_bp, .col = saved_col};
 
   constexpr size_t kLimit64GiB = size_t{64} << 30;
   ASSERT_EQ(platform::SetEnv("TINYLAMB_MEMORY_LIMIT_BYTES",

@@ -472,7 +472,7 @@ StatusOr<Numeric128> Numeric128::Divide(const Numeric128& lhs,
   auto [quot, rem] = DivMod256(
       MulU128To256(AbsU128(lhs), Pow10(std::min<int>(shift, kMaxPrecision))),
       den);
-  if (shift > kMaxPrecision) {
+  if (std::cmp_greater(shift, kMaxPrecision)) {
     const u128 factor = Pow10(shift - kMaxPrecision);
     if (quot.hi != 0 || quot.lo > (kMaxUnscaledBound - 1) / factor) {
       return NumericOverflow("division");

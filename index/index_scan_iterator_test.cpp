@@ -1295,6 +1295,8 @@ TEST_F(IndexScanIteratorTest, CompactPositionDecoderRejectsTruncatedPayloads) {
     explicit RestoreCompositeFlag(bool p) : prev(p) {}
     RestoreCompositeFlag(const RestoreCompositeFlag&) = delete;
     RestoreCompositeFlag& operator=(const RestoreCompositeFlag&) = delete;
+    RestoreCompositeFlag(RestoreCompositeFlag&&) = delete;
+    RestoreCompositeFlag& operator=(RestoreCompositeFlag&&) = delete;
     ~RestoreCompositeFlag() {
       Table::SetCompositeNonUniqueIndexWritesForTest(prev);
     }

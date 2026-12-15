@@ -492,14 +492,15 @@ TEST(OocPrimitivesSorterTest, InMemoryFastPathAndTopNBoundedHeap) {
   ExternalSorter sorter(ExternalSorter::Options{
       .spill_store = &store,
       .memory_budget_bytes = 4ULL << 20,
-      .keys = {
-          OocSortKey{.column_index = 0,
-                     .ascending = true,
-                     .nulls_first = false,
-                     .collation = Collation::kCaseInsensitive},
-          OocSortKey{
-              .column_index = 1, .ascending = false, .nulls_first = true},
-      },
+      .keys =
+          {
+              OocSortKey{.column_index = 0,
+                         .ascending = true,
+                         .nulls_first = false,
+                         .collation = Collation::kCaseInsensitive},
+              OocSortKey{
+                  .column_index = 1, .ascending = false, .nulls_first = true},
+          },
       .limit = std::nullopt,
   });
 
@@ -1413,10 +1414,12 @@ TEST(OocPrimitivesSorterTest, MissingColumnAndPresentNullCompareAsEqualPeers) {
   ExternalSorter sorter(ExternalSorter::Options{
       .spill_store = &store,
       .memory_budget_bytes = 256ULL,
-      .keys = {
-          OocSortKey{.column_index = 1, .ascending = true, .nulls_first = true},
-          OocSortKey{.column_index = 0, .ascending = true},
-      },
+      .keys =
+          {
+              OocSortKey{
+                  .column_index = 1, .ascending = true, .nulls_first = true},
+              OocSortKey{.column_index = 0, .ascending = true},
+          },
       .limit = std::nullopt,
       .force_spill = true,
   });
@@ -2343,7 +2346,7 @@ TEST(RecursivePartitionerTest, SpillWithTightSharedGrantBoundsWriterBuffers) {
           .force_spill = true,
       },
       [](const Row& r) {
-        const uint64_t v = static_cast<uint64_t>(r[0].AsInt64());
+        const auto v = static_cast<uint64_t>(r[0].AsInt64());
         return ((v & 0x3ULL) << 62) | (((v >> 2) & 0x3ULL) << 60);
       });
   constexpr int64_t kRows = 160;
@@ -2412,6 +2415,7 @@ TEST(ExternalSorterTest,
 
     std::vector<Row> expected = input;
     std::vector<SortKeyOrder> orders;
+    orders.reserve(keys.size());
     for (const OocSortKey& k : keys) {
       orders.push_back(MakeSortKeyOrder(k));
     }
@@ -2466,7 +2470,7 @@ TEST(ExternalSorterTest,
                                               "prefix_01_gamma",
                                               std::string("a\0b", 3),
                                               "a",
-                                              "a\0",
+                                              std::string("a\0", 2),
                                               "short",
                                               "zzzzzzzz_long_suffix"};
   for (int i = 0; i < 200; ++i) {

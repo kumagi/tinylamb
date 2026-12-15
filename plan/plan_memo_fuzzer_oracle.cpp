@@ -109,8 +109,10 @@ ExploreStats RunExplore(Builder&& build, const cascades::RuleSet& rules,
   cascades::SearchEngine search(std::move(memo), rules);
   search.Explore(root);
   const auto& m = search.GetMemo();
-  return {m.ExpressionCount(root), m.GroupCount(), m.Degraded(),
-          check ? CheckMemoInvariants(m, false) : std::string{}};
+  return {.roots = m.ExpressionCount(root),
+          .groups = m.GroupCount(),
+          .degraded = m.Degraded(),
+          .err = check ? CheckMemoInvariants(m, false) : std::string{}};
 }
 
 template <typename Builder>
@@ -190,7 +192,10 @@ std::string CheckMemoInvariants(const cascades::Memo& memo,
     std::unordered_set<std::string> fps;
     for (const LE& e : g.expressions) {
       if (const std::string fp = e.Fingerprint(); !fps.insert(fp).second) {
-        return gid + " has duplicate expression fingerprint: " + fp;
+        std::string msg = gid;
+        msg += " has duplicate expression fingerprint: ";
+        msg += fp;
+        return msg;
       }
       for (cascades::GroupId ch : e.children) {
         if (ch >= memo.GroupCount()) {
@@ -232,8 +237,12 @@ std::string CheckMemoInvariants(const cascades::Memo& memo,
           } else if (check_conjunct_attachment && e.operation == Op::kJoin) {
             const std::string want = PredText(memo.JoinConditionFor(lg, rg));
             if (PredText(e.predicate) != want) {
-              return tag + " condition diverges: got " + PredText(e.predicate) +
-                     " want " + want;
+              std::string msg = tag;
+              msg += " condition diverges: got ";
+              msg += PredText(e.predicate);
+              msg += " want ";
+              msg += want;
+              return msg;
             }
           }
           break;
@@ -249,8 +258,13 @@ std::string CheckMemoInvariants(const cascades::Memo& memo,
     if (check_conjunct_attachment && g.relations.size() == 1 && g.tag.empty()) {
       const std::string want = PredText(memo.ScanFilterFor(g));
       if (PredText(g.filter) != want) {
-        return "scan filter in " + gid + " diverges: got " +
-               PredText(g.filter) + " want " + want;
+        std::string msg = "scan filter in ";
+        msg += gid;
+        msg += " diverges: got ";
+        msg += PredText(g.filter);
+        msg += " want ";
+        msg += want;
+        return msg;
       }
     }
   }
@@ -370,11 +384,11 @@ GeneratedComplexMemo GenerateComplexMemo(std::mt19937& rng,
         case 2:
           push("aggregation",
                {.operation = Op::kAggregation,
-                .target_list = {
-                    NamedExpression(c0),
-                    NamedExpression(
-                        "cnt", AggregateExpressionExp(AggregationType::kCount,
-                                                      ColumnValueExp(c1)))},
+                .target_list = {NamedExpression(c0),
+                                NamedExpression("cnt",
+                                                AggregateExpressionExp(
+                                                    AggregationType::kCount,
+                                                    ColumnValueExp(c1)))},
                 .grouping_sets = {ColumnValueExp(c0)}});
           break;
         case 3:

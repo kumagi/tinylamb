@@ -63,10 +63,14 @@ std::shared_ptr<PipelineSink> LowerGroupAggSink(TransactionContext* ctx,
   const Plan core_plan =
       std::make_shared<ValuesPlan>(schema, std::vector<Row>{});
   auto graph_or = TryLowerGroupedStatementToPipeline(select, core_plan, *ctx);
-  if (!graph_or.HasValue() || !graph_or.Value().has_value()) {
+  if (!graph_or.HasValue()) {
     return nullptr;
   }
-  for (const PipelineStage& stage : graph_or.Value()->stages) {
+  const auto& graph_opt = graph_or.Value();
+  if (!graph_opt.has_value()) {
+    return nullptr;
+  }
+  for (const PipelineStage& stage : graph_opt->stages) {
     if (stage.name == "GroupAgg" && stage.sink != nullptr) {
       return stage.sink;
     }
@@ -232,10 +236,16 @@ TEST(GroupedPipelineLoweringTest, CaptureExplainFlagPropagatesToGraph) {
                             select, core_plan, ctx,
                             []() { return std::string("plan"); }, {}, true));
 
-  ASSERT_TRUE(default_graph.has_value());
+  if (!default_graph.has_value()) {
+    FAIL() << "default_graph missing";
+    return;
+  }
   EXPECT_FALSE(default_graph->capture_explain);
   EXPECT_FALSE(static_cast<bool>(default_graph->plan_explain_producer));
-  ASSERT_TRUE(enabled_graph.has_value());
+  if (!enabled_graph.has_value()) {
+    FAIL() << "enabled_graph missing";
+    return;
+  }
   EXPECT_TRUE(enabled_graph->capture_explain);
   EXPECT_TRUE(static_cast<bool>(enabled_graph->plan_explain_producer));
 
@@ -316,7 +326,10 @@ TEST(GroupedPipelineLoweringTest,
       std::optional<PipelineGraph>, graph_opt,
       TryLowerGroupedStatementToPipeline(select, join_plan, ctx, {}, {}, true));
 
-  ASSERT_TRUE(graph_opt.has_value());
+  if (!graph_opt.has_value()) {
+    FAIL() << "graph_opt missing";
+    return;
+  }
   PipelineGraph graph = std::move(*graph_opt);
   EXPECT_EQ(graph.output_schema.GetColumn(1).Type(), ValueType::kBytes);
   EXPECT_EQ(graph.output_schema.GetColumn(2).Type(), ValueType::kNumeric);
@@ -378,7 +391,10 @@ TEST(GroupedPipelineLoweringTest, LowersAvgOnNumericAsNumericTypeAndExecutes) {
   ASSIGN_OR_ASSERT_FAIL(
       std::optional<PipelineGraph>, graph_opt,
       TryLowerGroupedStatementToPipeline(select, core_plan, ctx));
-  ASSERT_TRUE(graph_opt.has_value());
+  if (!graph_opt.has_value()) {
+    FAIL() << "graph_opt missing";
+    return;
+  }
   EXPECT_EQ(graph_opt->output_schema.GetColumn(1).Type(), ValueType::kNumeric);
   PipelineExecutor exec(&ctx, std::move(*graph_opt));
   DataChunk out;
@@ -403,6 +419,7 @@ TEST(GroupedPipelineLoweringTest, LowersNestedGroupByPlanAndHandlesBailout) {
   const Schema base_schema("emp", {Column("dept", ValueType::kInt64),
                                    Column("sal", ValueType::kInt64)});
   std::vector<Row> rows;
+  rows.reserve(30);
   for (int64_t i = 0; i < 30; ++i) {
     rows.emplace_back(
         std::vector<Value>{Value(i % 6), Value((i % 3 + 1) * 10)});
@@ -500,6 +517,7 @@ TEST(GroupedPipelineLoweringTest, GroupedSelectOrderLimitSetsTopKHint) {
   const Schema schema(
       "v", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
   std::vector<Row> rows;
+  rows.reserve(500);
   for (int64_t i = 0; i < 500; ++i) {
     rows.emplace_back(std::vector<Value>{Value(i % 100), Value(i)});
   }
@@ -527,7 +545,10 @@ TEST(GroupedPipelineLoweringTest, GroupedSelectOrderLimitSetsTopKHint) {
   ASSIGN_OR_ASSERT_FAIL(
       std::optional<PipelineGraph>, graph_opt,
       TryLowerGroupedStatementToPipeline(select, core_plan, ctx));
-  ASSERT_TRUE(graph_opt.has_value());
+  if (!graph_opt.has_value()) {
+    FAIL() << "graph_opt missing";
+    return;
+  }
   PipelineExecutor exec(&ctx, std::move(*graph_opt));
   std::vector<Row> got;
   DataChunk out;

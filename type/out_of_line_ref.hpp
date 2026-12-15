@@ -35,7 +35,7 @@ struct OutOfLineValueId {
     if (raw.size() != kByteSize || out == nullptr) {
       return false;
     }
-    std::memcpy(out->bytes.data(), raw.data(), kByteSize);
+    std::memcpy(out->bytes.data(), raw.data(), raw.size());
     return true;
   }
   [[nodiscard]] std::string ToHex() const {

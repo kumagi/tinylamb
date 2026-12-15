@@ -67,7 +67,9 @@ inline bool ConsumeViewLe(std::string_view* src, T* out) noexcept {
   if (src->size() < sizeof(T)) {
     return false;
   }
-  std::memcpy(out, src->data(), sizeof(T));
+  std::memcpy(out,
+              src->data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
+              sizeof(T));
   src->remove_prefix(sizeof(T));
   return true;
 }

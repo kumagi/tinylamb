@@ -570,6 +570,8 @@ class ScopedQueryMemoryLimit {
 
   ScopedQueryMemoryLimit(const ScopedQueryMemoryLimit&) = delete;
   ScopedQueryMemoryLimit& operator=(const ScopedQueryMemoryLimit&) = delete;
+  ScopedQueryMemoryLimit(ScopedQueryMemoryLimit&&) = delete;
+  ScopedQueryMemoryLimit& operator=(ScopedQueryMemoryLimit&&) = delete;
 
  private:
   size_t prev_limit_;
@@ -730,8 +732,7 @@ TEST_F(FlockCppTest, TlsValidationAndLoopbackPolicy) {
   EXPECT_FALSE(remote_default_node.LastError().empty());
 
   FlockCoordinator remote_default_coord({"10.0.0.5:50051"});
-  Status coord_status =
-      remote_default_coord.ExecuteSql("SELECT 1").GetStatus();
+  Status coord_status = remote_default_coord.ExecuteSql("SELECT 1").GetStatus();
   EXPECT_FALSE(coord_status.ok());
 }
 

@@ -6,15 +6,14 @@
 
 #ifndef _WIN32
 #include <fcntl.h>
-#include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
-extern char** environ;
 #endif
 
 #include <algorithm>
 #include <array>
+#include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -541,10 +540,10 @@ TEST_F(CliMainTest, ZeroArgcExitsCleanlyWithoutUnderflow) {
       ::posix_spawn_file_actions_adddup2(&actions, devnull, STDOUT_FILENO), 0);
   ASSERT_EQ(
       ::posix_spawn_file_actions_adddup2(&actions, devnull, STDERR_FILENO), 0);
-  char* empty_argv[] = {nullptr};
+  std::array<char*, 1> empty_argv{nullptr};
   pid_t pid = -1;
-  const int rc =
-      ::posix_spawn(&pid, exe.c_str(), &actions, nullptr, empty_argv, environ);
+  const int rc = ::posix_spawn(&pid, exe.c_str(), &actions, nullptr,
+                               empty_argv.data(), environ);
   ::posix_spawn_file_actions_destroy(&actions);
   ::close(devnull);
   ASSERT_EQ(rc, 0);
@@ -609,8 +608,8 @@ TEST_F(CliMainTest, SigintCancelsStreamingQueryInFlight) {
     // chunk arrives while NextBatch is still in flight.
     in << "SELECT a.k, b.k, c.v FROM s a, s b, s c;\n";
   }
-  int out_pipe[2]{-1, -1};
-  ASSERT_EQ(::pipe(out_pipe), 0);
+  std::array<int, 2> out_pipe{-1, -1};
+  ASSERT_EQ(::pipe(out_pipe.data()), 0);
   int in_fd = ::open(input.c_str(), O_RDONLY);
   ASSERT_GE(in_fd, 0);
   int err_fd = ::open(stderr_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
@@ -631,10 +630,10 @@ TEST_F(CliMainTest, SigintCancelsStreamingQueryInFlight) {
 
   std::string exe_str = exe.string();
   std::string db_str = (dir_ / "db").string();
-  char* argv_exec[] = {exe_str.data(), db_str.data(), nullptr};
+  std::array<char*, 3> argv_exec{exe_str.data(), db_str.data(), nullptr};
   pid_t pid = -1;
   const int rc = ::posix_spawn(&pid, exe_str.c_str(), &actions, nullptr,
-                               argv_exec, environ);
+                               argv_exec.data(), environ);
   ::posix_spawn_file_actions_destroy(&actions);
   ::close(out_pipe[1]);
   ::close(in_fd);

@@ -276,15 +276,17 @@ TEST(FlatHashMapTest, CopyMoveUniquePtrAndDifferentialVsStd) {
   EXPECT_EQ(copied, dut);
   FlatHashMap<uint64_t, uint64_t> moved(std::move(copied));
   EXPECT_EQ(moved, dut);
-  EXPECT_TRUE(copied.empty());
+  EXPECT_TRUE(copied.empty());  // NOLINT(bugprone-use-after-move)
 }
+
+namespace {
 
 void ExpectSameOptionalDouble(std::optional<double> actual,
                               std::optional<double> expected, double val,
                               int64_t digits, bool truncate) {
   ASSERT_EQ(actual.has_value(), expected.has_value())
       << "val=" << val << " digits=" << digits << " truncate=" << truncate;
-  if (!actual.has_value()) {
+  if (!actual.has_value() || !expected.has_value()) {
     return;
   }
   if (std::isnan(*expected)) {
@@ -297,6 +299,8 @@ void ExpectSameOptionalDouble(std::optional<double> actual,
       << "val=" << val << " digits=" << digits << " truncate=" << truncate
       << " actual=" << *actual << " expected=" << *expected;
 }
+
+}  // namespace
 
 TEST(MathUtilsTest, ScaleRoundDoubleFastPathMatchesExactOnEdgeCases) {
   constexpr double denorm = std::numeric_limits<double>::denorm_min();
@@ -422,12 +426,12 @@ TEST(MathUtilsTest, ScaleRoundDoubleFastPathMatchesExactDifferentialRandom) {
     const uint64_t sign_bit = (rng & 1U) << 63U;
     const uint64_t mantissa = (rng >> 12U) & ((uint64_t{1} << 52U) - 1U);
     rng = SplitMix64(rng);
-    const int64_t digits = static_cast<int64_t>((rng % 16U) + 1U);
-    const int64_t digits_wide = static_cast<int64_t>((rng % 22U) + 1U);
+    const auto digits = static_cast<int64_t>((rng % 16U) + 1U);
+    const auto digits_wide = static_cast<int64_t>((rng % 22U) + 1U);
     const int exp = static_cast<int>((rng >> 16U) % 90U) - 45;
     const uint64_t bits =
         sign_bit | (static_cast<uint64_t>(exp + 1023) << 52U) | mantissa;
-    const double val = std::bit_cast<double>(bits);
+    const auto val = std::bit_cast<double>(bits);
     const int64_t d = (i % 5 == 0) ? digits_wide : digits;
     const bool truncate = ((rng >> 32U) & 1U) != 0U;
 

@@ -455,7 +455,7 @@ TEST_F(FullScanClusteredOrderTest,
       std::vector<Value> vals;
       vals.reserve(20);
       for (int c = 0; c < 20; ++c) {
-        vals.emplace_back(int64_t{r + c * 100});
+        vals.emplace_back(int64_t{r + (c * 100)});
       }
       ASSERT_SUCCESS(wide.Insert(ctx.txn_, Row(std::move(vals))).GetStatus());
     }
@@ -496,9 +496,13 @@ TEST_F(FullScanClusteredOrderTest,
                                     DefaultImplementationRules(), rctx);
 
   ASSERT_TRUE(best.has_value());
-  ASSERT_NE(best->plan, nullptr);
+  if (!best) {
+    return;
+  }
+  const Plan& best_plan = best->plan;
+  ASSERT_NE(best_plan, nullptr);
   const FullScanPlan* leaf = nullptr;
-  const PlanBase* cur = best->plan.get();
+  const PlanBase* cur = best_plan.get();
   while (cur != nullptr) {
     if (const auto* fs = dynamic_cast<const FullScanPlan*>(cur)) {
       leaf = fs;
@@ -512,12 +516,16 @@ TEST_F(FullScanClusteredOrderTest,
       break;
     }
   }
-  ASSERT_NE(leaf, nullptr) << best->plan->ToString();
-  ASSERT_TRUE(leaf->Projection().has_value()) << best->plan->ToString();
-  EXPECT_EQ(leaf->Projection()->size(), 3U) << best->plan->ToString();
-  EXPECT_FALSE(leaf->PeekCompares().empty()) << best->plan->ToString();
+  ASSERT_NE(leaf, nullptr) << best_plan->ToString();
+  const auto& proj = leaf->Projection();
+  ASSERT_TRUE(proj.has_value()) << best_plan->ToString();
+  if (!proj) {
+    return;
+  }
+  EXPECT_EQ(proj->size(), 3U) << best_plan->ToString();
+  EXPECT_FALSE(leaf->PeekCompares().empty()) << best_plan->ToString();
 
-  Executor exec = best->plan->EmitExecutor(ctx);
+  Executor exec = best_plan->EmitExecutor(ctx);
   ASSERT_EQ(exec->GetStatus(), Status::kSuccess);
   std::vector<Row> rows;
   Row row;

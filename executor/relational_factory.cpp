@@ -609,7 +609,7 @@ Executor LateMaterializationJoinPlan::EmitExecutor(
   const Schema& right_physical = RightTable()->GetSchema();
   CHECK_MSG(GetSchema().ColumnCount() > Left()->GetSchema().ColumnCount(),
             "LateMaterializationJoinPlan requires a right payload schema");
-  CHECK_MSG(RightProjection().size() ==
+  CHECK_MSG(static_cast<int>(RightProjection().size()) ==
                 GetSchema().ColumnCount() - Left()->GetSchema().ColumnCount(),
             "LateMaterializationJoinPlan payload width mismatch");
   if (Identity() == LateMaterializationIdentity::kRowId) {

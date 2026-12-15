@@ -38,6 +38,8 @@ class RuntimeFilter {
   RuntimeFilter() = default;
   RuntimeFilter(const RuntimeFilter&) = delete;
   RuntimeFilter& operator=(const RuntimeFilter&) = delete;
+  RuntimeFilter(RuntimeFilter&&) = delete;
+  RuntimeFilter& operator=(RuntimeFilter&&) = delete;
   virtual ~RuntimeFilter() = default;
 
   [[nodiscard]] virtual RuntimeFilterKind Kind() const = 0;
@@ -175,7 +177,8 @@ class RejectAllRuntimeFilter final : public RuntimeFilter {
 
 // Thread-safe immutable conjunctive (AND) filter group with optional RPT+
 // dynamic probe-sample selectivity bypass.
-class RuntimeFilterGroup final {
+class
+    RuntimeFilterGroup final {  // NOLINT(clang-analyzer-optin.performance.Padding)
  public:
   static constexpr uint64_t kMaxDenseSpan = 134'217'728ULL;
   enum class AdaptiveMode : uint8_t {
@@ -195,6 +198,8 @@ class RuntimeFilterGroup final {
   ~RuntimeFilterGroup();
   RuntimeFilterGroup(const RuntimeFilterGroup&) = delete;
   RuntimeFilterGroup& operator=(const RuntimeFilterGroup&) = delete;
+  RuntimeFilterGroup(RuntimeFilterGroup&&) = delete;
+  RuntimeFilterGroup& operator=(RuntimeFilterGroup&&) = delete;
 
   [[nodiscard]] bool empty() const {
     return parts_.empty() && !has_string_filter_;

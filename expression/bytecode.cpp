@@ -3183,7 +3183,7 @@ inline bool ResolveJumpTarget(size_t* pc, int32_t offset,
                               size_t code_size) noexcept {
   const int64_t target =
       static_cast<int64_t>(*pc) + static_cast<int64_t>(offset);
-  if (offset <= 0 || target < 1 || static_cast<size_t>(target) > code_size) {
+  if (offset <= 0 || target < 1 || std::cmp_greater(target, code_size)) {
     return false;
   }
   *pc = static_cast<size_t>(target) - 1;

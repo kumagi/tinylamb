@@ -879,12 +879,17 @@ TEST_F(WindowSpillTest,
 TEST_F(WindowSpillTest, ApplyWindowsStreamsSpilledInputByPartitionBuckets) {
   auto& budget = ProcessMemoryBudget::Global();
   struct Guard {
-    ProcessMemoryBudget& proc_budget;
+    explicit Guard(ProcessMemoryBudget& b) : proc_budget(b) {}
+    Guard(const Guard&) = delete;
+    Guard& operator=(const Guard&) = delete;
+    Guard(Guard&&) = delete;
+    Guard& operator=(Guard&&) = delete;
     ~Guard() {
       proc_budget.ResetTestKnobs();
       QueryMemoryBudget::Global().ResetForTest(0);
     }
-  } guard{budget};
+    ProcessMemoryBudget& proc_budget;
+  } guard(budget);
 
   const Schema schema(
       "apply_spill",

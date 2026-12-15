@@ -116,7 +116,8 @@ OptExpr TransformExpr(const Expr& e, const auto& map_col,
 void ForEachHavingAgg(const Bindings& bd, Memo& m, GId g, const LE& expr,
                       SV agg_tag, SV child_tag, bool with_keys, auto&& fn) {
   const GId agg_id = bd.at("agg");
-  if (!HasPred(expr) || agg_id == g || Tagged(m, agg_id, agg_tag)) {
+  if (!expr.predicate.has_value() || !*expr.predicate || agg_id == g ||
+      Tagged(m, agg_id, agg_tag)) {
     return;
   }
   const Bld b{m, g};
@@ -180,7 +181,7 @@ void DistinctIdemAgg(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   rg::for_each(out.target_list, [&](NE& t) {
     t.expression = StripRedundantDistinctInExpr(t.expression, &changed);
   });
-  if (HasPred(out)) {
+  if (out.predicate.has_value() && *out.predicate) {
     out.predicate = StripRedundantDistinctInExpr(*out.predicate, &changed);
   }
   if (changed) {
@@ -207,7 +208,7 @@ void JoinToSemiIdemAgg(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   rg::for_each(expr.grouping_sets, visit);
   rg::for_each(expr.partition_by, visit);
   rg::for_each(expr.target_list, visit, &NE::expression);
-  if (HasPred(expr)) {
+  if (expr.predicate.has_value() && *expr.predicate) {
     visit(*expr.predicate);
   }
   if (!ok || aggs.empty() || schemas.empty() ||
@@ -540,7 +541,7 @@ void DisjointUnionAggBypass(const Bindings& bd, Memo& m, GId g,
 
 void OuterToAntiThru(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   const GId in_id = bd.at("input");
-  if (!HasPred(expr) ||
+  if (!expr.predicate.has_value() || !*expr.predicate ||
       (expr.output_schema.ColumnCount() > 0 && expr.target_list.empty()) ||
       in_id == g || Tagged(m, in_id, "outer_to_anti_base:") ||
       Tagged(m, in_id, "outer_to_anti_base_thru:")) {

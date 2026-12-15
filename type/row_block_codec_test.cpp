@@ -528,6 +528,10 @@ TEST(RowBlockCodecTest, LargeVarCharAndBytesMoveWithoutRetainedMutableRef) {
   std::filesystem::create_directories(dir, ec);
   struct Guard {
     explicit Guard(std::filesystem::path dir_path) : d(std::move(dir_path)) {}
+    Guard(const Guard&) = delete;
+    Guard& operator=(const Guard&) = delete;
+    Guard(Guard&&) = delete;
+    Guard& operator=(Guard&&) = delete;
     ~Guard() {
       std::error_code e;
       std::filesystem::remove_all(d, e);

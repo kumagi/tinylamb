@@ -1666,9 +1666,10 @@ bool IsPrebuildableExistsTree(  // NOLINT(misc-no-recursion)
       if ((bin.Op() == BO::kEquals || bin.Op() == BO::kNotEquals) &&
           bin.Left() && bin.Right() && bin.Left()->Type() == TT::kColumnValue &&
           bin.Right()->Type() == TT::kColumnValue) {
-        const auto &ln = ColName(bin.Left()), &rn = ColName(bin.Right());
-        const bool ll = LocalColumnOffset(lschema, ln).has_value();
-        if (ll != LocalColumnOffset(lschema, rn).has_value()) {
+        const auto &lhs_name = ColName(bin.Left()),
+                   &rhs_name = ColName(bin.Right());
+        const bool ll = LocalColumnOffset(lschema, lhs_name).has_value();
+        if (ll != LocalColumnOffset(lschema, rhs_name).has_value()) {
           const bool neq = bin.Op() == BO::kNotEquals;
           Expr* dl = neq ? &lw : !lk1 ? &lk1 : allow_pair ? &lk2 : nullptr;
           CN* dc = neq ? &ow : !lk1 ? &ok1 : &ok2;
@@ -1676,7 +1677,7 @@ bool IsPrebuildableExistsTree(  // NOLINT(misc-no-recursion)
             return false;
           }
           *dl = ll ? bin.Left() : bin.Right();
-          *dc = ll ? rn : ln;
+          *dc = ll ? rhs_name : lhs_name;
           continue;
         }
       }
@@ -2549,9 +2550,10 @@ StatusOr<Relation> BuildInput(Txn& context, const Stmt& statement,
         const auto m =
             MatchEqColumns(relations[idx].schema, relations[other].schema,
                            pred.expression, EqMatchMode::kDisjoint);
-        const auto nit = m && !m->b_name.Empty()
-                             ? key_class_node.find({other, m->b_name})
-                             : key_class_node.end();
+        if (!m.has_value() || m->b_name.Empty()) {
+          return;
+        }
+        const auto nit = key_class_node.find({other, m->b_name});
         if (nit == key_class_node.end()) {
           return;
         }

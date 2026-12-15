@@ -1084,15 +1084,19 @@ Result ParseRawSubprocess(string_view sql, bool allow_zygote = true,
     if (out_fd >= 0 && (fds[0].revents & (POLLIN | kErrMask)) != 0) {
       if ((fds[0].revents & POLLNVAL) != 0) {
         out_fd = -1;
-      } else if (const ssize_t n = ::read(out_fd, buf.data(), buf.size());
-                 n > 0) {
-        output.append(buf.data(), static_cast<size_t>(n));
-        if (output.size() > kMaxChildOutputBytes) {
-          truncated = true;
+      } else {
+        // out_fd is O_NONBLOCK and poll() reported readiness.
+        // NOLINTNEXTLINE(clang-analyzer-unix.BlockInCriticalSection)
+        const ssize_t n = ::read(out_fd, buf.data(), buf.size());
+        if (n > 0) {
+          output.append(buf.data(), static_cast<size_t>(n));
+          if (output.size() > kMaxChildOutputBytes) {
+            truncated = true;
+            CloseFd(out_fd);
+          }
+        } else if (n == 0 || !IsTransient(errno)) {
           CloseFd(out_fd);
         }
-      } else if (n == 0 || !IsTransient(errno)) {
-        CloseFd(out_fd);
       }
     }
     if (in_fd >= 0 && written < sql.size() &&

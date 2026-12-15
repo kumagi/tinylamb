@@ -2,6 +2,7 @@
 #include "type/column.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -86,7 +87,7 @@ bool Column::IntegerValueFits(const Value& value) const {
             static_cast<uint64_t>(n) < (uint64_t{1} << integer_bits_));
   }
   const uint64_t max = (uint64_t{1} << (integer_bits_ - 1)) - 1;
-  return value.IsUnsigned() ? static_cast<uint64_t>(n) <= max
+  return value.IsUnsigned() ? std::bit_cast<uint64_t>(n) <= max
                             : (n >= -static_cast<int64_t>(max) - 1 &&
                                std::cmp_less_equal(n, max));
 }

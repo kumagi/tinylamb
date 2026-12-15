@@ -1355,7 +1355,7 @@ TEST_F(AggregateShapeTest, EachShapeEmitsItsOwnOperator) {
     EXPECT_EQ(hash_out[static_cast<size_t>(k)][0], Value(k));
     EXPECT_EQ(hash_out[static_cast<size_t>(k)][1], Value(int64_t{8}));
     EXPECT_EQ(hash_out[static_cast<size_t>(k)][2],
-              Value(static_cast<double>(8 * k + 112)));
+              Value(static_cast<double>((8 * k) + 112)));
   }
 }
 

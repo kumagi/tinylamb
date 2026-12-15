@@ -1021,7 +1021,7 @@ Status EncodeAndWriteColumn(BufferedSeqWriter& w, WriterColBuf& col, uint32_t n,
   const std::span<const char> chars(
       reinterpret_cast<const char*>(col.vbytes.data()), col.vbytes.size());
   best_enc = Enc::kVarChar;
-  best_sz = col.vbytes.size() + uint64_t{n} * 4;
+  best_sz = col.vbytes.size() + (uint64_t{n} * 4);
   if (opts.forced != Enc::kVarChar && !opts.disable_comp) {
     auto try_zstd_wrap = [&](Enc inner) {
       std::vector<uint8_t> ztmp;
@@ -2077,8 +2077,7 @@ bool GatherSingleNumericRow(const StreamReader& r, const Meta& m,
              .ok()) {
       return false;
     }
-    const uint32_t z = 0;
-    GatherFor(d, fb, fw, {&z, 1}, out);
+    *out = LoadForCell(d.data(), fw, static_cast<uint64_t>(fb), 0);
     return true;
   }
   if (m.encoding == Enc::kNarrowDict) {
@@ -3201,7 +3200,7 @@ bool TlcsFile::TryBuildPidIndex() const noexcept {
   return true;
 }
 
-uint32_t TlcsFile::FindBlockIndex(page_id_t pid) const noexcept {
+uint32_t TlcsFile::FindBlockIndex(page_id_t pid) const {
   {
     std::shared_lock lk(dir_cache_mu_);
     if (!flat_page_to_block_.empty() || !page_to_block_.empty()) {
@@ -3270,7 +3269,7 @@ StatusOr<uint32_t> TlcsFile::BlockRowCount(uint32_t idx,
   return blk->row_count;
 }
 bool TlcsFile::BlockIntBounds(uint32_t block_idx, slot_t col, int64_t* min_out,
-                              int64_t* max_out) const noexcept {
+                              int64_t* max_out) const {
   const BlkDir* blk = nullptr;
   auto dg = Helper::ResolveBlock(this, block_idx, nullptr, &blk);
   if (col >= column_count_ || !dg.HasValue()) {
@@ -3291,7 +3290,7 @@ bool TlcsFile::BlockIntBounds(uint32_t block_idx, slot_t col, int64_t* min_out,
 
 bool TlcsFile::BlockAllRowsMatchPeek(
     uint32_t block_idx,
-    const std::vector<IntegerPeekCompare>& peek_compares) const noexcept {
+    const std::vector<IntegerPeekCompare>& peek_compares) const {
   const BlkDir* blk = nullptr;
   auto dg = Helper::ResolveBlock(this, block_idx, nullptr, &blk);
   if (peek_compares.empty() || !dg.HasValue()) {
@@ -3442,7 +3441,7 @@ bool TlcsFile::BlockMatchesZoneMaps(
     std::optional<slot_t> runtime_filter_column,
     const std::vector<VarcharPeekCompare>* varchar_peeks, const Schema* schema,
     std::span<const std::pair<slot_t, const RuntimeFilterGroup*>>
-        extra_runtime_filters) const noexcept {
+        extra_runtime_filters) const {
   const BlkDir* blk_p = nullptr;
   auto dg = Helper::ResolveBlock(this, block_idx, nullptr, &blk_p);
   if (block_idx >= block_count_) {
@@ -4346,7 +4345,7 @@ BlockStorageLayout InspectBlockLayout(const Meta& m, uint32_t rc, bool um,
         m.encoding == Enc::kTemporalText
             ? uint64_t{rc} * tlcs_compression::kTemporalTextAsciiBytes
             : std::max<uint64_t>(m.data_size, uint64_t{rc} * 16);
-    r.vc_heap = str_est + uint64_t{rc} * sizeof(uint32_t);
+    r.vc_heap = str_est + (uint64_t{rc} * sizeof(uint32_t));
   }
   return r;
 }

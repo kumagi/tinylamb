@@ -259,7 +259,7 @@ class Value {
   }
   // NOLINTNEXTLINE(performance-noexcept-move-constructor)
   [[gnu::always_inline]] Value(Value&& o) noexcept
-      : value(o.value), type(o.type) {
+      : value(std::move(o.value)), type(o.type) {
     if (TINYLAMB_VALUE_SCALAR(type)) [[likely]] {
       collation_ = o.collation_;
       o.type = ValueType::kNull;
@@ -321,7 +321,7 @@ class Value {
   void SetTextPayload(ValueType t, S&& s) {
     if constexpr (std::is_same_v<std::decay_t<S>, std::string> &&
                   !std::is_lvalue_reference_v<S>) {
-      owned_data = std::move(s);
+      owned_data = std::forward<S>(s);
     } else {
       owned_data.assign(s);
     }
@@ -654,6 +654,11 @@ class Value {
       uint64_t lo;
     };
     struct NumericValueProxy {
+      NumericValueProxy() = default;
+      NumericValueProxy(const NumericValueProxy&) = default;
+      NumericValueProxy(NumericValueProxy&&) = default;
+      ~NumericValueProxy() = default;
+
       [[nodiscard]] const ValueStorage* Owner() const noexcept;
       [[nodiscard]] ValueStorage* Owner() noexcept;
 
@@ -673,6 +678,15 @@ class Value {
         return *this;
       }
       NumericValueProxy& operator=(const NumericValueProxy& o) noexcept {
+        if (this == &o) {
+          return *this;
+        }
+        return (*this = o.Load());
+      }
+      NumericValueProxy& operator=(NumericValueProxy&& o) noexcept {
+        if (this == &o) {
+          return *this;
+        }
         return (*this = o.Load());
       }
 
@@ -769,17 +783,33 @@ class Value {
     };
     uint8_t numeric_scale{0};
 
-    constexpr ValueStorage() noexcept : numeric_bits{0, 0}, numeric_scale(0) {}
+    constexpr ValueStorage() noexcept : numeric_bits{.hi = 0, .lo = 0} {}
     // Copy only the 17 active bytes so packed type/collation stay intact.
-    ValueStorage(const ValueStorage& o) noexcept {
+    ValueStorage(const ValueStorage& o) noexcept : numeric_bits{} {
+      std::memcpy(&numeric_bits, &o.numeric_bits, sizeof(NumericBits));
+      numeric_scale = o.numeric_scale;
+    }
+    ValueStorage(ValueStorage&& o) noexcept : numeric_bits{} {
       std::memcpy(&numeric_bits, &o.numeric_bits, sizeof(NumericBits));
       numeric_scale = o.numeric_scale;
     }
     ValueStorage& operator=(const ValueStorage& o) noexcept {
+      if (this == &o) {
+        return *this;
+      }
       std::memcpy(&numeric_bits, &o.numeric_bits, sizeof(NumericBits));
       numeric_scale = o.numeric_scale;
       return *this;
     }
+    ValueStorage& operator=(ValueStorage&& o) noexcept {
+      if (this == &o) {
+        return *this;
+      }
+      std::memcpy(&numeric_bits, &o.numeric_bits, sizeof(NumericBits));
+      numeric_scale = o.numeric_scale;
+      return *this;
+    }
+    ~ValueStorage() = default;
   };
 
   [[no_unique_address]] ValueStorage value{};

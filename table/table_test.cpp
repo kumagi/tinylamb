@@ -2512,6 +2512,9 @@ struct ScopedCompositeNonUniqueWrites {
       delete;
   ScopedCompositeNonUniqueWrites& operator=(
       const ScopedCompositeNonUniqueWrites&) = delete;
+  ScopedCompositeNonUniqueWrites(ScopedCompositeNonUniqueWrites&&) = delete;
+  ScopedCompositeNonUniqueWrites& operator=(ScopedCompositeNonUniqueWrites&&) =
+      delete;
   ~ScopedCompositeNonUniqueWrites() {
     Table::SetCompositeNonUniqueIndexWritesForTest(prev);
   }
@@ -3024,6 +3027,10 @@ class ScopedColumnarLimit {
   explicit ScopedColumnarLimit(size_t limit) noexcept {
     ProcessMemoryBudget::Global().SetColumnarPoolLimitForTest(limit);
   }
+  ScopedColumnarLimit(const ScopedColumnarLimit&) = delete;
+  ScopedColumnarLimit& operator=(const ScopedColumnarLimit&) = delete;
+  ScopedColumnarLimit(ScopedColumnarLimit&&) = delete;
+  ScopedColumnarLimit& operator=(ScopedColumnarLimit&&) = delete;
   ~ScopedColumnarLimit() {
     ProcessMemoryBudget::Global().SetColumnarPoolLimitForTest(0);
   }
@@ -3211,6 +3218,11 @@ TEST_F(TableTest, CollectSearchCandidatesRespectsTightStorageMemoryBudget) {
     const size_t prev_limit = ProcessMemoryBudget::Global().StoragePoolLimit();
     struct ResetStorageLimit {
       size_t prev;
+      explicit ResetStorageLimit(size_t p) : prev(p) {}
+      ResetStorageLimit(const ResetStorageLimit&) = delete;
+      ResetStorageLimit& operator=(const ResetStorageLimit&) = delete;
+      ResetStorageLimit(ResetStorageLimit&&) = delete;
+      ResetStorageLimit& operator=(ResetStorageLimit&&) = delete;
       ~ResetStorageLimit() {
         ProcessMemoryBudget::Global().SetStoragePoolLimitForTest(prev);
       }

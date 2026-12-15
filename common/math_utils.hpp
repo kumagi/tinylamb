@@ -147,8 +147,8 @@ struct ExactDecimalBigUInt {
     for (size_t i = 0; i < size; ++i) {
       const uint64_t rhs = (i < other.size ? other.limbs[i] : 0U) + borrow;
       borrow = limbs[i] < rhs ? 1U : 0U;
-      limbs[i] = static_cast<uint32_t>((borrow ? (uint64_t{1} << 32U) : 0U) +
-                                       limbs[i] - rhs);
+      limbs[i] = static_cast<uint32_t>(
+          (borrow != 0 ? (uint64_t{1} << 32U) : 0U) + limbs[i] - rhs);
     }
     TrimTrailingZeros(*this);
   }
@@ -172,7 +172,7 @@ inline std::optional<double> TryScaleRoundDoubleFast(double val, int64_t digits,
   if (abs_scaled >= kMaxFastScaled) {
     return std::nullopt;
   }
-  const double i = static_cast<double>(static_cast<int64_t>(abs_scaled));
+  const auto i = static_cast<double>(static_cast<int64_t>(abs_scaled));
   const double frac = abs_scaled - i;
   const double margin =
       (2.0 * std::numeric_limits<double>::epsilon()) * abs_scaled;

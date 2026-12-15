@@ -1485,8 +1485,11 @@ TEST(PipelineP3aTest, CompactGroupAggHandlesSelectionDenseAndTopKHint) {
     }
   }
   ASSERT_NE(agg_sink, nullptr);
-  ASSERT_TRUE(agg_sink->GetTopKHint().has_value());
-  EXPECT_EQ(agg_sink->GetTopKHint()->keep_count, 4U);
+  const auto topk_hint = agg_sink->GetTopKHint();
+  ASSERT_TRUE(topk_hint.has_value());
+  if (topk_hint.has_value()) {
+    EXPECT_EQ(topk_hint->keep_count, 4U);
+  }
   PipelineExecutor topk_exec(&ro, std::move(topk_graph));
   const std::vector<Row> top3 = DrainExecutor(&topk_exec);
 
@@ -1599,6 +1602,9 @@ TEST(PipelineP3aTest, ParallelTableScanSourceLsTableFastPathAndMvccFallback) {
   scanned += batch.Size();
 
   ASSERT_TRUE(first_pos.has_value());
+  if (!first_pos.has_value()) {
+    return;
+  }
   TransactionContext mut_ctx = db->BeginContext();
   ASSERT_EQ(tbl.Update(mut_ctx.txn_, *first_pos,
                        Row({Value(int64_t{999}), Value::DateFromDays(1),
@@ -1638,7 +1644,7 @@ TEST(PipelineP3aTest, VectorSourcesReleaseGrantAndStorageOnLastWorkerEof) {
   for (int c = 0; c < 3; ++c) {
     DataChunk dc(schema, 4);
     for (int i = 0; i < 4; ++i) {
-      dc.Append(Row({Value(int64_t{c * 4 + i})}));
+      dc.Append(Row({Value(int64_t{(c * 4) + i})}));
     }
     chunks.push_back(std::move(dc));
   }
@@ -1717,7 +1723,7 @@ TEST(PipelineP3aTest,
   rows.reserve(100);
   for (int64_t i = 0; i < 100; ++i) {
     rows.emplace_back(
-        std::vector<Value>{Value(i), Value(i % 10 + 1), Value(i * 2)});
+        std::vector<Value>{Value(i), Value((i % 10) + 1), Value(i * 2)});
   }
   auto vals = std::make_shared<ValuesPlan>(base_schema, std::move(rows));
   auto proj = std::make_shared<ProjectionPlan>(

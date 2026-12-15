@@ -107,15 +107,16 @@ struct HashJoinIndex {
     const auto idx = static_cast<int32_t>(rows.size());
     next.push_back(-1);
     if (it == buckets.end()) {
-      buckets.emplace(row[key_col], Bucket{idx, idx, 1});
+      buckets.emplace(row[key_col],
+                      Bucket{.head = idx, .tail = idx, .count = 1});
     } else {
       next[static_cast<size_t>(it->second.tail)] = idx;
       it->second.tail = idx;
       it->second.count++;
     }
     rows.push_back(std::move(row));
-    return mem.Add(pb, buckets.MemoryBytes() + rows.capacity() * sizeof(Row) +
-                           next.capacity() * sizeof(int32_t));
+    return mem.Add(pb, buckets.MemoryBytes() + (rows.capacity() * sizeof(Row)) +
+                           (next.capacity() * sizeof(int32_t)));
   }
 };
 
@@ -258,7 +259,7 @@ Status ExecCountThresholdTopK(const State& st, uint64_t att,
           RETURN_IF_FAIL(RequireCols(r, 2));
           lmap.insert_or_assign(r[0], r[1].AsInt64());
           RETURN_IF_FAIL(
-              mem.Add(EstimateValueBytes(r[0]) * 2 + 24, lmap.MemoryBytes()));
+              mem.Add((EstimateValueBytes(r[0]) * 2) + 24, lmap.MemoryBytes()));
         }
         return Status::kSuccess;
       }));
@@ -287,7 +288,8 @@ Status ExecCountThresholdTopK(const State& st, uint64_t att,
     max_kth = std::max(max_kth, r[0].AsInt64());
   }
   const int64_t cutoff = std::max<int64_t>(
-      1, (max_kth / st.world_size) + (max_kth % st.world_size != 0));
+      1, (max_kth / st.world_size) +
+             static_cast<int64_t>(max_kth % st.world_size != 0));
   std::vector<Row> lcands;
   for (const auto& [k, cnt] : lmap) {
     if (cnt >= cutoff) {
@@ -306,7 +308,7 @@ Status ExecCountThresholdTopK(const State& st, uint64_t att,
       cands.push_back(r[0]);
       RETURN_IF_FAIL(mem.Add(EstimateValueBytes(r[0]) * 2,
                              lmap.MemoryBytes() + seen.MemoryBytes() +
-                                 cands.capacity() * sizeof(Value)));
+                                 (cands.capacity() * sizeof(Value))));
     }
   }
   std::sort(cands.begin(), cands.end(), [](const Value& a, const Value& b) {
@@ -456,7 +458,10 @@ Status ExecShardedTransfer(const State& st, uint64_t att,
       RETURN_IF_FAIL(Require(cit != tp.columns().end(), "no cols"));
       Rel rel;
       for (const auto& col : cit->second.items()) {
-        rel.keys.push_back(alias + "." + col);
+        std::string key = alias;
+        key += '.';
+        key += col;
+        rel.keys.push_back(std::move(key));
       }
       ASSIGN_OR_RETURN(QueryResult, res, engine.Execute(ctx, sql));
       for (Row r; res.Next(&r);) {
@@ -481,22 +486,30 @@ Status ExecShardedTransfer(const State& st, uint64_t att,
       const auto& dc = pass == 0 ? e.parent_col() : e.child_col();
       auto sit = rels.find(sa), dit = rels.find(da);
       RETURN_IF_FAIL(Require(sit != rels.end() && dit != rels.end(), "alias"));
-      ASSIGN_OR_RETURN(size_t, sp, col_idx(sit->second, sa + "." + sc));
+      std::string src_key = sa;
+      src_key += '.';
+      src_key += sc;
+      ASSIGN_OR_RETURN(size_t, sp, col_idx(sit->second, src_key));
       FlockDomainFilter local_dom;
       for (const auto& r : sit->second.rows) {
         if (!r[sp].IsNull()) {
           local_dom.Add(r[sp].AsInt64());
         }
       }
+      std::string dst_key = da;
+      dst_key += '.';
+      dst_key += dc;
+      std::string chan = "xfer/";
+      chan += (pass == 0 ? "forward" : "reverse");
+      chan += '/';
+      chan += src_key;
+      chan += "->";
+      chan += dst_key;
       ASSIGN_OR_RETURN(
           FlockDomainFilter, gdom,
-          st.exchange->BroadcastDomainFilter(
-              att,
-              "xfer/" + std::string(pass == 0 ? "forward" : "reverse") + "/" +
-                  sa + "." + sc + "->" + da + "." + dc,
-              local_dom, &c));
+          st.exchange->BroadcastDomainFilter(att, chan, local_dom, &c));
       auto& dst = dit->second;
-      ASSIGN_OR_RETURN(size_t, dp, col_idx(dst, da + "." + dc));
+      ASSIGN_OR_RETURN(size_t, dp, col_idx(dst, dst_key));
       std::erase_if(dst.rows, [&](const Row& r) {
         return r[dp].IsNull() || !gdom.Contains(r[dp].AsInt64());
       });
@@ -602,11 +615,15 @@ Status ExecShardedTransfer(const State& st, uint64_t att,
 
 FlockNodeService::NodeState FlockNodeService::SnapshotState() {
   std::scoped_lock lk(state_mu_);
-  return {rank_, world_size_, db_, exchange_};
+  return NodeState{.rank = rank_,
+                   .world_size = world_size_,
+                   .db = db_,
+                   .exchange = exchange_};
 }
 
 grpc::Status FlockNodeService::LoadDatabase(
-    grpc::ServerContext*, const proto::LoadDatabaseRequest* request,
+    [[maybe_unused]] grpc::ServerContext* context,
+    const proto::LoadDatabaseRequest* request,
     proto::LoadDatabaseResponse* response) {
   std::shared_ptr<FlockExchange> prev_ex;
   const Status st = [&]() -> Status {
@@ -656,7 +673,8 @@ grpc::Status FlockNodeService::LoadDatabase(
 }
 
 grpc::Status FlockNodeService::SetTopology(
-    grpc::ServerContext*, const proto::SetTopologyRequest* request,
+    [[maybe_unused]] grpc::ServerContext* context,
+    const proto::SetTopologyRequest* request,
     proto::SetTopologyResponse* response) {
   auto ex = SnapshotState().exchange;
   return FinishFlockResponse(ex ? ex->SetTopology({request->endpoints().begin(),
@@ -666,17 +684,21 @@ grpc::Status FlockNodeService::SetTopology(
 }
 
 grpc::Status FlockNodeService::ExchangeStream(
-    grpc::ServerContext*, grpc::ServerReader<proto::ExchangePacket>* reader,
+    [[maybe_unused]] grpc::ServerContext* context,
+    grpc::ServerReader<proto::ExchangePacket>* reader,
     proto::ExchangeAck* response) {
   auto ex = SnapshotState().exchange;
   if (!ex) {
     return FinishFlockResponse(IoErr("no ex"), response);
   }
-  proto::ExchangePacket pkt;
   uint64_t count = 0, attempt = 0;
   bool has_stream = false, saw_end = false;
   std::string chan;
-  while (reader->Read(&pkt)) {
+  for (;;) {
+    proto::ExchangePacket pkt;
+    if (!reader->Read(&pkt)) {
+      break;
+    }
     if (!has_stream) {
       has_stream = true;
       attempt = pkt.attempt();
@@ -698,9 +720,10 @@ grpc::Status FlockNodeService::ExchangeStream(
   return FinishFlockResponse(Status::kSuccess, response);
 }
 
-grpc::Status FlockNodeService::Shutdown(grpc::ServerContext*,
-                                        const proto::ShutdownRequest*,
-                                        proto::ShutdownResponse* response) {
+grpc::Status FlockNodeService::Shutdown(
+    [[maybe_unused]] grpc::ServerContext* context,
+    [[maybe_unused]] const proto::ShutdownRequest* request,
+    proto::ShutdownResponse* response) {
   response->set_ok(true);
   if (auto cb = [&] {
         std::scoped_lock lk(state_mu_);
@@ -712,7 +735,8 @@ grpc::Status FlockNodeService::Shutdown(grpc::ServerContext*,
 }
 
 grpc::Status FlockNodeService::ExecuteQuery(
-    grpc::ServerContext*, const proto::ExecuteQueryRequest* request,
+    [[maybe_unused]] grpc::ServerContext* context,
+    const proto::ExecuteQueryRequest* request,
     proto::ExecuteQueryResponse* response) {
   response->set_attempt(request->attempt());
   const NodeState st = SnapshotState();

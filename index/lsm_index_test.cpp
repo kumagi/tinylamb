@@ -445,8 +445,9 @@ TEST_F(LsmIndexTest,
   constexpr int kTotalKeys = 4000;
   auto make_key = [](int i) {
     std::array<char, 16> buf{};
-    std::snprintf(buf.data(), buf.size(), "k_%05d", i);
-    return std::string(buf.data());
+    const int n = std::snprintf(buf.data(), buf.size(), "k_%05d", i);
+    return n > 0 ? std::string(buf.data(), static_cast<size_t>(n))
+                 : std::string();
   };
 
   page_id_t root = 0;
@@ -713,6 +714,10 @@ class ScopedStorageLimit {
   explicit ScopedStorageLimit(size_t limit) noexcept {
     ProcessMemoryBudget::Global().SetStoragePoolLimitForTest(limit);
   }
+  ScopedStorageLimit(const ScopedStorageLimit&) = delete;
+  ScopedStorageLimit& operator=(const ScopedStorageLimit&) = delete;
+  ScopedStorageLimit(ScopedStorageLimit&&) = delete;
+  ScopedStorageLimit& operator=(ScopedStorageLimit&&) = delete;
   ~ScopedStorageLimit() {
     ProcessMemoryBudget::Global().SetStoragePoolLimitForTest(0);
   }
@@ -728,7 +733,7 @@ std::vector<std::pair<RowPosition, std::string>> MakeTestHnswRows(
     vec[0] = std::cos(angle);
     vec[1] = std::sin(angle);
     for (uint16_t d = 2; d < dim; ++d) {
-      vec[d] = 0.1F * static_cast<float>((i + d) % 7 + 1);
+      vec[d] = 0.1F * static_cast<float>(((i + d) % 7) + 1);
     }
     std::string payload;
     EXPECT_EQ(EncodeVectorPayload(vec, &payload), Status::kSuccess);
@@ -851,11 +856,11 @@ TEST(HnswIndexTest, ParallelBuildDeterminismAndConcurrentSearchSafety) {
   constexpr size_t kQueries = 16;
   std::vector<Status> statuses(kQueries, Status::kSuccess);
   std::vector<std::vector<HnswHit>> all_hits(kQueries);
-  RunParallelTasks(kQueries, [&](size_t q) {
+  ASSERT_SUCCESS(RunParallelTasks(kQueries, [&](size_t q) {
     const size_t target_idx = (q * 19) % kRows;
     statuses[q] = g1->Search(rows[target_idx].second, /*k=*/3, /*ef_search=*/32,
                              nullptr, &all_hits[q]);
-  });
+  }));
 
   for (size_t q = 0; q < kQueries; ++q) {
     ASSERT_SUCCESS(statuses[q]);

@@ -119,21 +119,23 @@ slot_t FullScanPlan::ClusteredColumn() const {
              : kNoClusteredColumn;
 }
 
-bool FullScanPlan::IsOrderedBy(const Exprs& exprs, const Bools& asc) const {
+bool FullScanPlan::IsOrderedBy(const Exprs& expressions,
+                               const Bools& ascending) const {
   if (!EmitsChainOrderedScan() || projection_.has_value() ||
-      exprs.size() != 1 || asc.size() != 1 || !asc.front() || !exprs.front() ||
-      exprs.front()->Type() != TypeTag::kColumnValue) {
+      expressions.size() != 1 || ascending.size() != 1 || !ascending.front() ||
+      !expressions.front() ||
+      expressions.front()->Type() != TypeTag::kColumnValue) {
     return false;
   }
-  const int off =
-      table_.GetSchema().Offset(exprs.front()->AsColumnValue().GetColumnName());
+  const int off = table_.GetSchema().Offset(
+      expressions.front()->AsColumnValue().GetColumnName());
   return off >= 0 &&
          ColumnIsClustered(table_, stats_, static_cast<slot_t>(off));
 }
 
-bool FullScanPlan::IsOrderedBy(const Exprs& exprs, const Bools& asc,
+bool FullScanPlan::IsOrderedBy(const Exprs& expressions, const Bools& ascending,
                                const OptBools& /*nulls_first*/) const {
-  return IsOrderedBy(exprs, asc);
+  return IsOrderedBy(expressions, ascending);
 }
 
 void FullScanPlan::Dump(std::ostream& o, int indent) const {

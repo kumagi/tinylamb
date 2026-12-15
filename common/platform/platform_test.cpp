@@ -1352,6 +1352,11 @@ TEST(PlatformProcessTest, EnvTruthyParsesFalseValuesCaseInsensitively) {
   const std::string name = "TINYLAMB_ENV_TRUTHY_TEST_" +
                            std::to_string(GetPid()) + "_" + RandomString();
   struct Cleanup {
+    explicit Cleanup(const std::string& k) : key(k) {}
+    Cleanup(const Cleanup&) = delete;
+    Cleanup& operator=(const Cleanup&) = delete;
+    Cleanup(Cleanup&&) = delete;
+    Cleanup& operator=(Cleanup&&) = delete;
     const std::string& key;
     ~Cleanup() { (void)UnsetEnv(key.c_str()); }
   } cleanup{name};

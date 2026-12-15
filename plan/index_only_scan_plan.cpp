@@ -98,34 +98,39 @@ size_t IndexOnlyScanPlan::EmitRowCount() const {
   return IsUniquePoint(index_, begin_key_, end_key_) ? 1 : stats_.Rows();
 }
 
-bool IndexOnlyScanPlan::IsOrderedBy(const Exprs& e, const Bools& a) const {
-  return IsOrderedBy(e, a, {});
+bool IndexOnlyScanPlan::IsOrderedBy(const Exprs& expressions,
+                                    const Bools& ascending) const {
+  return IsOrderedBy(expressions, ascending, {});
 }
 
-bool IndexOnlyScanPlan::IsOrderedBy(const Exprs& exprs, const Bools& asc,
-                                    const OptBools& nf) const {
-  if (exprs.empty() || exprs.size() != asc.size()) {
+bool IndexOnlyScanPlan::IsOrderedBy(const Exprs& expressions,
+                                    const Bools& ascending,
+                                    const OptBools& nulls_first) const {
+  if (expressions.empty() || expressions.size() != ascending.size()) {
     return false;
   }
   const Schema& sc = table_.GetSchema();
   const std::string_view rel = sc.Name();
-  const size_t skip =
-      plan_detail::IndexPinnedSkip(sc, index_, begin_key_, end_key_, exprs);
-  if (skip == exprs.size()) {
+  const size_t skip = plan_detail::IndexPinnedSkip(sc, index_, begin_key_,
+                                                   end_key_, expressions);
+  if (skip == expressions.size()) {
     return true;
   }
-  const size_t rem = exprs.size() - skip;
+  const size_t rem = expressions.size() - skip;
   if (provided_order_.empty() || rem > provided_order_.size()) {
     return false;
   }
   for (size_t i = 0; i < rem; ++i) {
     const size_t j = skip + i;
-    const bool rnf = j < nf.size() ? nf[j].value_or(asc[j]) : asc[j];
+    const bool rnf = j < nulls_first.size()
+                         ? nulls_first[j].value_or(ascending[j])
+                         : ascending[j];
     const int off = sc.Offset(provided_order_[i]);
-    if (rnf != ascending_ || asc[j] != ascending_ || !exprs[j] ||
-        exprs[j]->Type() != TypeTag::kColumnValue ||
-        !plan_detail::IndexColMatches(exprs[j]->AsColumnValue().GetColumnName(),
-                                      provided_order_[i], rel) ||
+    if (rnf != ascending_ || ascending[j] != ascending_ || !expressions[j] ||
+        expressions[j]->Type() != TypeTag::kColumnValue ||
+        !plan_detail::IndexColMatches(
+            expressions[j]->AsColumnValue().GetColumnName(), provided_order_[i],
+            rel) ||
         (off >= 0 && IsComp(sc.GetColumn(off).Type()))) {
       return false;
     }

@@ -146,12 +146,12 @@ std::vector<ColumnOrigin> CollectComponent(
       for (size_t c = 0; c < schema.ColumnCount(); ++c) {
         const Column& col = schema.GetColumn(c);
         if (IsTransferableKeyType(col)) {
-          origins[c] = {idx,
-                        static_cast<slot_t>(c),
-                        col.Type(),
-                        col.GetCollation(),
-                        col.GetTextDomain(),
-                        true};
+          origins[c] = {.leaf_idx = idx,
+                        .leaf_slot = static_cast<slot_t>(c),
+                        .type = col.Type(),
+                        .collation = col.GetCollation(),
+                        .text_domain = col.GetTextDomain(),
+                        .valid = true};
         }
       }
       if (single_leaf_out != nullptr) {
@@ -308,9 +308,12 @@ void EmitTransferEdges(const JoinComponent& comp, const RptTransferOptions& opt,
   }
   RptGraphSolveResult solved = SolveRptTransferGraph(
       comp.nodes, comp.edges,
-      {opt.max_standalone_src_rows, opt.min_reduction_ratio,
-       opt.max_edges_per_component, opt.enable_backward,
-       opt.max_backward_src_rows, opt.min_backward_dst_rows});
+      {.max_standalone_src_rows = opt.max_standalone_src_rows,
+       .min_reduction_ratio = opt.min_reduction_ratio,
+       .max_edges_per_component = opt.max_edges_per_component,
+       .enable_backward = opt.enable_backward,
+       .max_backward_src_rows = opt.max_backward_src_rows,
+       .min_backward_dst_rows = opt.min_backward_dst_rows});
   out->edges_pruned_unselective += solved.edges_pruned_unselective;
   out->forward_edges += solved.forward_edges;
   out->backward_edges += solved.backward_edges;

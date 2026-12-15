@@ -181,7 +181,6 @@ class SpillFile {
   bool writing_{false};
   bool finished_{false};
   bool has_positions_{false};
-  bool file_created_{false};
 };
 
 }  // namespace tinylamb

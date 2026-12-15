@@ -3093,7 +3093,9 @@ TEST(BytecodeTest, FastRowThreeOpArithmeticMatchesAstAndEdgeCases) {
     const Expression col_col =
         BinaryExpressionExp(ColumnValueExp("a"), op, ColumnValueExp("b"));
     const auto prog_col_col = BytecodeCompiler::Compile(col_col, int_schema);
-    ASSERT_TRUE(prog_col_col.has_value());
+    if (!prog_col_col.has_value()) {
+      FAIL() << "col_col failed to compile";
+    }
     ASSERT_EQ(prog_col_col->Instructions().size(), 3U);
 
     for (const auto& [lhs, rhs] : int_pairs) {
@@ -3147,7 +3149,9 @@ TEST(BytecodeTest, FastRowThreeOpArithmeticMatchesAstAndEdgeCases) {
     const Expression col_col =
         BinaryExpressionExp(ColumnValueExp("a"), op, ColumnValueExp("b"));
     const auto prog = BytecodeCompiler::Compile(col_col, dbl_schema);
-    ASSERT_TRUE(prog.has_value());
+    if (!prog.has_value()) {
+      FAIL() << "dbl col_col failed to compile";
+    }
     ASSERT_EQ(prog->Instructions().size(), 3U);
 
     for (const auto& [lhs, rhs] : dbl_pairs) {
@@ -3188,7 +3192,9 @@ TEST(BytecodeTest, FastRowThreeOpArithmeticMatchesAstAndEdgeCases) {
     const Expression expr =
         BinaryExpressionExp(ColumnValueExp("i"), op, ColumnValueExp("d"));
     const auto prog = BytecodeCompiler::Compile(expr, mixed_schema);
-    ASSERT_TRUE(prog.has_value());
+    if (!prog.has_value()) {
+      FAIL() << "mixed expr failed to compile";
+    }
     ASSERT_EQ(prog->Instructions().size(), 3U);
     for (const Row& row :
          {Row({Value(int64_t{5}), Value(2.0)}),
@@ -3546,16 +3552,18 @@ TEST(BytecodeTest, RoundAndTruncDoubleAndInt64MatchAstBitForBit) {
   const auto k_r2 = ScalarExpressionCacheKey({r2}, dbl_schema);
   const auto k_r3 = ScalarExpressionCacheKey({r3}, dbl_schema);
   const auto k_t2 = ScalarExpressionCacheKey({t2}, dbl_schema);
-  ASSERT_TRUE(k_r2.has_value());
-  ASSERT_TRUE(k_r3.has_value());
-  ASSERT_TRUE(k_t2.has_value());
+  if (!k_r2.has_value() || !k_r3.has_value() || !k_t2.has_value()) {
+    FAIL() << "cache key missing";
+  }
   EXPECT_NE(*k_r2, *k_r3);
   EXPECT_NE(*k_r2, *k_t2);
   const auto cached_null = BytecodeCompiler::CompileRowCached(
       FunctionCallExp("round",
                       {ConstantValueExp(Value()), ConstantValueExp(Value(2))}),
       dbl_schema);
-  ASSERT_TRUE(cached_null.has_value());
+  if (!cached_null.has_value()) {
+    FAIL() << "cached_null failed to compile";
+  }
   Value cached_out;
   Status cached_err;
   ASSERT_EQ(cached_null->TryEvaluateRowFast(Row(), &cached_out, &cached_err),
@@ -3564,7 +3572,9 @@ TEST(BytecodeTest, RoundAndTruncDoubleAndInt64MatchAstBitForBit) {
 
   // Columnar fast path with selection vector and NULLs.
   const auto round2_prog = BytecodeCompiler::Compile(r2, dbl_schema);
-  ASSERT_TRUE(round2_prog.has_value());
+  if (!round2_prog.has_value()) {
+    FAIL() << "round2_prog failed to compile";
+  }
   const std::vector<double> col_vals{1.005, 0.0, 2.675, -0.0, kNan};
   const std::vector<uint8_t> col_nulls{0, 1, 0, 0, 0};
   const std::vector<uint32_t> sel{4, 3, 2, 1, 0};
@@ -3715,7 +3725,9 @@ TEST(BytecodeTest, NumericOperationsMatchAstAndCache) {
 
   for (const Expression& expr : exprs) {
     const auto prog = BytecodeCompiler::CompileRowCached(expr, schema);
-    ASSERT_TRUE(prog.has_value()) << expr->ToString();
+    if (!prog.has_value()) {
+      FAIL() << expr->ToString();
+    }
     for (const Row& row : rows) {
       const StatusOr<Value> expected = expr->TryEvaluate(row, schema);
       const StatusOr<Value> actual = TryEvaluateRowAuto(*prog, row);
@@ -3746,7 +3758,9 @@ TEST(BytecodeTest, InInt64SetUsesDedicatedOpcodeAndFastPath) {
   for (const Expression& expr : {dense_in, sparse_in}) {
     const auto prog = BytecodeCompiler::CompileRowCached(
         expr, schema, BytecodeCompiler::Context::kFilter);
-    ASSERT_TRUE(prog.has_value());
+    if (!prog.has_value()) {
+      FAIL() << "IN expr failed to compile";
+    }
     EXPECT_TRUE(std::ranges::any_of(prog->Instructions(), [](const auto& ins) {
       return ins.opcode == BytecodeOp::kInInt64Set;
     }));
@@ -3807,8 +3821,9 @@ TEST(BytecodeTest, ExplicitCollationOverridesImplicitSchemaCollation) {
       BytecodeCompiler::Compile(expr, schema);
   const std::optional<BytecodeProgram> cached =
       BytecodeCompiler::CompileRowCached(expr, schema);
-  ASSERT_TRUE(compiled.has_value());
-  ASSERT_TRUE(cached.has_value());
+  if (!compiled.has_value() || !cached.has_value()) {
+    FAIL() << "collation expr failed to compile";
+  }
   const Row alice_row({Value("Alice").WithCollation(2)});
   const Row upper_row({Value("ALICE").WithCollation(2)});
   const Row null_row({Value()});

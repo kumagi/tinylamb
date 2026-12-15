@@ -248,8 +248,8 @@ std::string FormatOrderKeys(const std::vector<Key>& keys) {
     out += keys[i].expression ? keys[i].expression->ToString()
                               : "<missing expression>";
     out += keys[i].ascending ? " ASC" : " DESC";
-    if (keys[i].nulls_first.has_value()) {
-      out += *keys[i].nulls_first ? " NULLS FIRST" : " NULLS LAST";
+    if (const std::optional<bool>& nf = keys[i].nulls_first; nf.has_value()) {
+      out += *nf ? " NULLS FIRST" : " NULLS LAST";
     }
   }
   return out;

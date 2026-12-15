@@ -2355,7 +2355,7 @@ Schema ResolveGroupSchema(const Memo& m, GroupId c) {
     col.Name() = Col(rels[0], col.Name().name);
     cols.push_back(std::move(col));
   }
-  return Schema("", std::move(cols));
+  return {"", std::move(cols)};
 }
 
 void AddJoinAssociativity(const Bindings& b, Memo& m, GroupId g, const LE& e,
@@ -3029,9 +3029,10 @@ void RulePushProjThroughAgg(const Bindings& b, Memo& m, GroupId g,
     for (const NE& t : agg.target_list) {
       collect(t.expression);
     }
-    if (agg.predicate && *agg.predicate) {
-      collect(*agg.predicate);
-      tag += "|having=" + (*agg.predicate)->ToString();
+    if (const auto& pred = agg.predicate; pred.has_value() && *pred) {
+      const Expr& having = *pred;
+      collect(having);
+      tag += "|having=" + having->ToString();
     }
     if (needed.empty()) {
       continue;
@@ -3830,10 +3831,11 @@ void RulePushTopNTiesThroughLeftJoin(const Bindings& b, Memo& m, GroupId g,
   const Bld bld{m, g};
   for (const LE& oj : in_exprs) {
     if (oj.operation != LO::kOuterJoin || oj.join_type != 0 ||
-        oj.children.size() != 2 || !HasPred(oj) ||
-        !IsPureJoinSideExpr(*oj.predicate)) {
+        oj.children.size() != 2 || !oj.predicate.has_value() ||
+        !*oj.predicate || !IsPureJoinSideExpr(*oj.predicate)) {
       continue;
     }
+    const Expr& oj_pred = *oj.predicate;
     const GroupId lid = oj.children[0], rid = oj.children[1];
     if (m.Get(lid).tag.starts_with("ojoin_topn_ties_left:") ||
         rg::any_of(m.Get(lid).expressions, [&](const LE& le) {
@@ -3859,7 +3861,7 @@ void RulePushTopNTiesThroughLeftJoin(const Bindings& b, Memo& m, GroupId g,
     }
     std::string sig = std::to_string(total) + ":" + std::to_string(lid) + ":" +
                       std::to_string(rid) + ":";
-    AppendLen(sig, (*oj.predicate)->ToString(), '/');
+    AppendLen(sig, oj_pred->ToString(), '/');
     sig.push_back('|');
     AppendOrderSig(e.target_list, e.sort_ascending, e.sort_nulls_first, &sig);
     const GroupId tl = bld.Derive(lr, "ojoin_topn_ties_left:" + sig,

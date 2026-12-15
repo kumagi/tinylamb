@@ -337,11 +337,12 @@ TEST(CascadesTest, AggregateUnionTranspose) {
       LogicalExpression{
           .operation = LogicalOperator::kAggregation,
           .children = {union_all},
-          .target_list = {
-              NamedExpression("min_val",
+          .target_list = {NamedExpression(
+                              "min_val",
                               AggregateExpressionExp(AggregationType::kMin,
                                                      ColumnValueExp("val"))),
-              NamedExpression("cnt_total",
+                          NamedExpression(
+                              "cnt_total",
                               AggregateExpressionExp(AggregationType::kCount,
                                                      ColumnValueExp("cnt")))},
           .output_schema =
@@ -705,11 +706,11 @@ TEST(CascadesTest, PushSelectionThroughAggregationFiltersGroupingKeys) {
       LogicalExpression{
           .operation = LogicalOperator::kAggregation,
           .children = {scan},
-          .target_list = {
-              NamedExpression("k", ColumnValueExp("a.x")),
-              NamedExpression(
-                  "s", AggregateExpressionExp(AggregationType::kSum,
-                                              ColumnValueExp("a.y"), false))},
+          .target_list = {NamedExpression("k", ColumnValueExp("a.x")),
+                          NamedExpression(
+                              "s", AggregateExpressionExp(AggregationType::kSum,
+                                                          ColumnValueExp("a.y"),
+                                                          false))},
           .grouping_sets = {ColumnValueExp("a.x")}}));
   const GroupId root = memo.EnsureDerivedGroup({"a"}, "filter");
   ASSERT_TRUE(memo.AddExpression(
@@ -1003,15 +1004,16 @@ TEST(CascadesTest, InnerJoinToSemiJoinForIdempotentAggsAndRefusesSum) {
                               ColumnValueExp("r.id"))});
     const GroupId agg_group = memo.EnsureDerivedGroup({"l", "r"}, "agg");
     memo.AddExpression(
-        agg_group, LogicalExpression{
-                       .operation = LogicalOperator::kAggregation,
-                       .children = {join_group},
-                       .target_list = {
-                           NamedExpression("k", ColumnValueExp("l.dept")),
-                           NamedExpression("a", AggregateExpressionExp(
-                                                    type, ColumnValueExp("l.v"),
-                                                    distinct))},
-                       .grouping_sets = {ColumnValueExp("l.dept")}});
+        agg_group,
+        LogicalExpression{
+            .operation = LogicalOperator::kAggregation,
+            .children = {join_group},
+            .target_list = {NamedExpression("k", ColumnValueExp("l.dept")),
+                            NamedExpression(
+                                "a",
+                                AggregateExpressionExp(
+                                    type, ColumnValueExp("l.v"), distinct))},
+            .grouping_sets = {ColumnValueExp("l.dept")}});
     SearchEngine search(std::move(memo), RuleSet::Default());
     search.Explore(agg_group);
     return std::ranges::any_of(
@@ -1187,13 +1189,13 @@ static bool OffersEagerAggregation(AggregationType aggregate,
       LogicalExpression{
           .operation = LogicalOperator::kAggregation,
           .children = {join_root},
-          .target_list = {
-              NamedExpression("region", ColumnValueExp(grouping_column)),
-              NamedExpression("measure",
-                              AggregateExpressionExp(
-                                  aggregate, ColumnValueExp("sales.amt"))),
-              NamedExpression("n", AggregateExpressionExp(
-                                       AggregationType::kCount, nullptr))},
+          .target_list =
+              {NamedExpression("region", ColumnValueExp(grouping_column)),
+               NamedExpression("measure",
+                               AggregateExpressionExp(
+                                   aggregate, ColumnValueExp("sales.amt"))),
+               NamedExpression("n", AggregateExpressionExp(
+                                        AggregationType::kCount, nullptr))},
           .grouping_sets = {ColumnValueExp(grouping_column)}});
 
   SearchEngine search(std::move(memo), RuleSet::Default());
@@ -1837,16 +1839,17 @@ TEST(CascadesTest, PushProjectionThroughAggregationKeepsHavingColumns) {
                              ColumnValueExp(ColumnName("t", "secret")), false),
       BinaryOperation::kGreaterThan, ConstantValueExp(Value(10)));
   memo.AddExpression(
-      agg, LogicalExpression{
-               .operation = LogicalOperator::kAggregation,
-               .children = {scan},
-               .predicate = having,
-               .target_list = {
-                   NamedExpression("g", ColumnValueExp(ColumnName("t", "g"))),
-                   NamedExpression(
-                       "cnt", AggregateExpressionExp(AggregationType::kCount,
+      agg,
+      LogicalExpression{
+          .operation = LogicalOperator::kAggregation,
+          .children = {scan},
+          .predicate = having,
+          .target_list = {NamedExpression("g",
+                                          ColumnValueExp(ColumnName("t", "g"))),
+                          NamedExpression("cnt", AggregateExpressionExp(
+                                                     AggregationType::kCount,
                                                      nullptr, false))},
-               .grouping_sets = {ColumnValueExp(ColumnName("t", "g"))}});
+          .grouping_sets = {ColumnValueExp(ColumnName("t", "g"))}});
   const GroupId outer_proj = memo.EnsureDerivedGroup({"t"}, "outer_proj_g");
   memo.AddExpression(
       outer_proj,
@@ -2048,13 +2051,13 @@ TEST(CascadesTest, TpcdsDisjointUnionGroupByBypassAndNullTagGuard) {
             .predicate = BinaryExpressionExp(
                 ColumnValueExp(ColumnName("", "avg_v")),
                 BinaryOperation::kGreaterThan, ConstantValueExp(Value(10))),
-            .target_list = {
-                NamedExpression("ch", ColumnValueExp(ColumnName("", "ch"))),
-                NamedExpression("k", ColumnValueExp(ColumnName("", "k"))),
-                NamedExpression(
-                    "avg_v", AggregateExpressionExp(
-                                 AggregationType::kAvg,
-                                 ColumnValueExp(ColumnName("", "v")), false))},
+            .target_list =
+                {NamedExpression("ch", ColumnValueExp(ColumnName("", "ch"))),
+                 NamedExpression("k", ColumnValueExp(ColumnName("", "k"))),
+                 NamedExpression(
+                     "avg_v", AggregateExpressionExp(
+                                  AggregationType::kAvg,
+                                  ColumnValueExp(ColumnName("", "v")), false))},
             .grouping_sets = {ColumnValueExp(ColumnName("", "ch")),
                               ColumnValueExp(ColumnName("", "k"))}});
 
@@ -2106,12 +2109,12 @@ TEST(CascadesTest, TpcdsDisjointUnionGroupByBypassAndNullTagGuard) {
         LogicalExpression{
             .operation = LogicalOperator::kAggregation,
             .children = {u},
-            .target_list = {
-                NamedExpression("ch", ColumnValueExp(ColumnName("", "ch"))),
-                NamedExpression(
-                    "avg_v", AggregateExpressionExp(
-                                 AggregationType::kAvg,
-                                 ColumnValueExp(ColumnName("", "v")), false))},
+            .target_list =
+                {NamedExpression("ch", ColumnValueExp(ColumnName("", "ch"))),
+                 NamedExpression(
+                     "avg_v", AggregateExpressionExp(
+                                  AggregationType::kAvg,
+                                  ColumnValueExp(ColumnName("", "v")), false))},
             .grouping_sets = {ColumnValueExp(ColumnName("", "ch"))}});
 
     SearchEngine search(std::move(memo), RuleSet::Default());
@@ -2194,14 +2197,14 @@ TEST(CascadesTest,
         LogicalExpression{
             .operation = LogicalOperator::kAggregation,
             .children = {gb_scan},
-            .target_list = {
-                NamedExpression("g",
-                                ColumnValueExp(ColumnName("sales_2", "g"))),
-                NamedExpression(
-                    "avg_v",
-                    AggregateExpressionExp(
-                        AggregationType::kAvg,
-                        ColumnValueExp(ColumnName("sales_2", "v")), false))},
+            .target_list = {NamedExpression("g", ColumnValueExp(ColumnName(
+                                                     "sales_2", "g"))),
+                            NamedExpression(
+                                "avg_v",
+                                AggregateExpressionExp(
+                                    AggregationType::kAvg,
+                                    ColumnValueExp(ColumnName("sales_2", "v")),
+                                    false))},
             .grouping_sets = {ColumnValueExp(ColumnName("sales_2", "g"))}});
     const GroupId j =
         memo.EnsureDerivedGroup({"sales_1", "sales_2"}, "sb_join");
@@ -2270,14 +2273,14 @@ TEST(CascadesTest,
         LogicalExpression{
             .operation = LogicalOperator::kAggregation,
             .children = {gb_scan},
-            .target_list = {
-                NamedExpression("g",
-                                ColumnValueExp(ColumnName("orders_1", "g"))),
-                NamedExpression(
-                    "avg_v",
-                    AggregateExpressionExp(
-                        AggregationType::kAvg,
-                        ColumnValueExp(ColumnName("orders_1", "v")), false))},
+            .target_list = {NamedExpression("g", ColumnValueExp(ColumnName(
+                                                     "orders_1", "g"))),
+                            NamedExpression(
+                                "avg_v",
+                                AggregateExpressionExp(
+                                    AggregationType::kAvg,
+                                    ColumnValueExp(ColumnName("orders_1", "v")),
+                                    false))},
             .grouping_sets = {ColumnValueExp(ColumnName("orders_1", "g"))}});
     const GroupId j =
         memo.EnsureDerivedGroup({"orders", "orders_1"}, "distinct_selfjoin");
@@ -2763,6 +2766,9 @@ TEST(CascadesTest,
   ASSERT_TRUE(best_zero.has_value());
   ASSERT_TRUE(best_false.has_value());
   ASSERT_TRUE(best_disabled.has_value());
+  if (!best_unset || !best_zero || !best_false || !best_disabled) {
+    return;
+  }
   EXPECT_DOUBLE_EQ(best_zero->estimated_rows, best_unset->estimated_rows);
   EXPECT_DOUBLE_EQ(best_false->estimated_rows, best_unset->estimated_rows);
   // Must not collapse to the false scaled-L2 bound (~15,625) when MCVs were
@@ -2851,6 +2857,9 @@ TEST(CascadesTest,
 
   ASSERT_TRUE(single_best.has_value());
   ASSERT_TRUE(comp_best.has_value());
+  if (!single_best || !comp_best) {
+    return;
+  }
   EXPECT_LT(comp_best->estimated_rows, single_best->estimated_rows * 0.5);
   EXPECT_GT(comp_best->estimated_rows, 5000.0);
 
@@ -2879,6 +2888,9 @@ TEST(CascadesTest,
     const auto uniq_best = optimize_join(uniq_b, uniq_stats_b, comp_pred);
 
     ASSERT_TRUE(uniq_best.has_value());
+    if (!uniq_best) {
+      return;
+    }
     EXPECT_GE(uniq_best->estimated_rows, 999.0);
     EXPECT_LE(uniq_best->estimated_rows, 5000.0);
     ASSERT_SUCCESS(ctx.PreCommit());
@@ -2974,6 +2986,9 @@ TEST(CascadesTest, SignedUnsignedEquiJoinProducesValidPhysicalPlan) {
                         tinylamb::DefaultImplementationRules(), ctx);
 
     ASSERT_TRUE(best.has_value()) << "op=" << static_cast<int>(op);
+    if (!best) {
+      return;
+    }
     ASSERT_NE(best->plan, nullptr) << "op=" << static_cast<int>(op);
   }
 }

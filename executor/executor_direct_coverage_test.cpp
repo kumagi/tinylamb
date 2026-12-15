@@ -1895,14 +1895,19 @@ TEST(ExecutorDirectCoverageTest,
   ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
   auto db = db_or.MoveValue();
   struct Cleanup {
-    Database* d;
+    explicit Cleanup(Database* db_ptr) : d(db_ptr) {}
+    Cleanup(const Cleanup&) = delete;
+    Cleanup& operator=(const Cleanup&) = delete;
+    Cleanup(Cleanup&&) = delete;
+    Cleanup& operator=(Cleanup&&) = delete;
     ~Cleanup() {
       ForeignKeyCounts::SetBudgetBytesForTest(0);
       if (d != nullptr) {
         d->DeleteAll();
       }
     }
-  } cleanup{.d = db.get()};
+    Database* d;
+  } cleanup(db.get());
 
   {
     TransactionContext ctx = db->BeginContext();
@@ -1995,13 +2000,18 @@ TEST(ExecutorDirectCoverageTest,
   ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
   auto db = db_or.MoveValue();
   struct Cleanup {
-    Database* d;
+    explicit Cleanup(Database* db_ptr) : d(db_ptr) {}
+    Cleanup(const Cleanup&) = delete;
+    Cleanup& operator=(const Cleanup&) = delete;
+    Cleanup(Cleanup&&) = delete;
+    Cleanup& operator=(Cleanup&&) = delete;
     ~Cleanup() {
       if (d != nullptr) {
         d->DeleteAll();
       }
     }
-  } cleanup{.d = db.get()};
+    Database* d;
+  } cleanup(db.get());
 
   {
     TransactionContext ctx = db->BeginContext();

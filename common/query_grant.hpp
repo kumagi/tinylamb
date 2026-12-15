@@ -176,6 +176,8 @@ class QueryMemoryCoordinator {
       ProcessMemoryBudget* budget = &ProcessMemoryBudget::Global());
   QueryMemoryCoordinator(const QueryMemoryCoordinator&) = delete;
   QueryMemoryCoordinator& operator=(const QueryMemoryCoordinator&) = delete;
+  QueryMemoryCoordinator(QueryMemoryCoordinator&&) = delete;
+  QueryMemoryCoordinator& operator=(QueryMemoryCoordinator&&) = delete;
   ~QueryMemoryCoordinator();
 
   [[nodiscard]] size_t MaxGrantFromEnv() const noexcept;

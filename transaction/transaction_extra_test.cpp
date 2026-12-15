@@ -1344,7 +1344,8 @@ TEST(TransactionExtraTest, DeadlockDetectorAndBatchedCommitWakeWaitersCleanly) {
         waiter_started.store(true, std::memory_order_release);
         if (w.AddWriteSet(target_rp, "h")) {
           waiter_ok.store(true, std::memory_order_release);
-          (void)tm.Abort(w);
+          const Status ignored = tm.Abort(w);
+          (void)ignored;
         }
       });
       while (!waiter_started.load(std::memory_order_acquire)) {
@@ -1370,17 +1371,21 @@ TEST(TransactionExtraTest, DeadlockDetectorAndBatchedCommitWakeWaitersCleanly) {
     std::thread th1([&] {
       if (t1.AddWriteSet(rp_b)) {
         t1_got_b.store(true, std::memory_order_release);
-        (void)tm.Abort(t1);
+        const Status ignored = tm.Abort(t1);
+        (void)ignored;
       } else {
-        (void)tm.Abort(t1);
+        const Status ignored = tm.Abort(t1);
+        (void)ignored;
       }
     });
     std::thread th2([&] {
       if (t2.AddWriteSet(rp_a)) {
         t2_got_a.store(true, std::memory_order_release);
-        (void)tm.Abort(t2);
+        const Status ignored = tm.Abort(t2);
+        (void)ignored;
       } else {
-        (void)tm.Abort(t2);
+        const Status ignored = tm.Abort(t2);
+        (void)ignored;
       }
     });
     th1.join();

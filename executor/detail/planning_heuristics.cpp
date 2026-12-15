@@ -1171,7 +1171,7 @@ void BuildJoinKeyFrequencyMaps(const Relation& right,
                               : static_cast<uint64_t>(rate * Dbl(kMaxSafe));
       m->hash_sample_rate =
           Dbl(m->hash_threshold) / Dbl(std::numeric_limits<uint64_t>::max());
-      cap = kCorrelatedHashMapTarget + kCorrelatedHashMapTarget / 4;
+      cap = kCorrelatedHashMapTarget + (kCorrelatedHashMapTarget / 4);
     } else {
       m->build_stride = sp ? CeilDiv(tot, kSpillSampleTarget)
                            : MakeOddStride(tot, kLargeStrideSampleTarget);

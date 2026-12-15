@@ -93,11 +93,11 @@ static constexpr auto kMoSeq = std::memory_order_seq_cst;
 namespace {
 
 bool FillCsprngBytes(uint8_t* dst, size_t len) noexcept {
-#if defined(TINYLAMB_OS_MACOS)
+#ifdef TINYLAMB_OS_MACOS
   ::arc4random_buf(dst, len);
   return true;
 #else
-#if defined(TINYLAMB_OS_POSIX)
+#ifdef TINYLAMB_OS_POSIX
   auto read_loop = [&](auto&& fn) -> bool {
     size_t pos = 0;
     while (pos < len) {
@@ -2493,11 +2493,11 @@ class PostgresServer::Impl {
     size_t bytes = chunk.Size() * sizeof(RowPosition);
     for (size_t col = 0; col < chunk.ColumnCount(); ++col) {
       const ColumnVector& cv = chunk.ColumnAt(col);
-      bytes += cv.NullBitmap().capacity() * sizeof(uint64_t) +
-               cv.IntegerData().capacity() * sizeof(int64_t) +
-               cv.DoubleData().capacity() * sizeof(double) +
-               cv.StringData().capacity() * sizeof(std::string) +
-               cv.NestedData().capacity() * sizeof(Value) + 64;
+      bytes += (cv.NullBitmap().capacity() * sizeof(uint64_t)) +
+               (cv.IntegerData().capacity() * sizeof(int64_t)) +
+               (cv.DoubleData().capacity() * sizeof(double)) +
+               (cv.StringData().capacity() * sizeof(std::string)) +
+               (cv.NestedData().capacity() * sizeof(Value)) + 64;
       for (const std::string& s : cv.StringData()) {
         bytes += s.capacity();
       }
@@ -6715,7 +6715,6 @@ class PostgresServer::Impl {
     if (std::string commit_err = FinalizeReadOnlyContext(
             &c, *ctx, ok, defer_on_.load(kMoAcq) ? &dep : nullptr);
         !commit_err.empty()) {
-      ok = false;
       Queue(c, commit_err);
     }
     Status dur_st;

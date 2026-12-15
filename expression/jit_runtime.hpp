@@ -358,6 +358,7 @@ class CompiledModuleHandle {
 };
 
 // Shared host LLJIT: parallel O3/MC codegen, locked link per ResourceTracker.
+// NOLINTNEXTLINE(clang-analyzer-optin.performance.Padding)
 class SharedOrcJitEngine {
  public:
   static SharedOrcJitEngine& Global();

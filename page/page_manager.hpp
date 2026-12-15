@@ -189,7 +189,7 @@ struct LsmTreeState {
 // LSM Block & Tree Storage Manager.
 // Manages unbounded row blocks for tables and LSM-Trees for indexes/catalogs,
 // along with fuzzy checkpointing and commit-filtered fuzzy recovery.
-class PageManager {
+class PageManager {  // NOLINT(clang-analyzer-optin.performance.Padding)
  public:
   static constexpr uint32_t kFuzzyCheckpointVersion = 5;
 
@@ -566,6 +566,7 @@ class PageManager {
     AllBlockShardsLock& operator=(const AllBlockShardsLock&) = delete;
     AllBlockShardsLock(AllBlockShardsLock&&) = delete;
     AllBlockShardsLock& operator=(AllBlockShardsLock&&) = delete;
+    ~AllBlockShardsLock() = default;
   };
 
   [[nodiscard]] static constexpr size_t BlockShardIndex(

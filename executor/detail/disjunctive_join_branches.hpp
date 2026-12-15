@@ -92,19 +92,28 @@ inline ScalarLeafType InspectScalarLeaf(const Expression& expr,
     if (col.IsInterval() || !IsSupportedScalarType(col.Type())) {
       return {};
     }
-    return {true, false, col.Type(), col.IsUnsigned()};
+    return {.valid = true,
+            .is_null_literal = false,
+            .type = col.Type(),
+            .is_unsigned = col.IsUnsigned()};
   }
   if (expr->Type() == TypeTag::kConstantValue &&
       dynamic_cast<const ParameterSlot*>(expr.get()) == nullptr) {
     const Value& v = expr->AsConstantValue().GetValue();
     if (v.IsNull()) {
-      return {true, true, ValueType::kNull, false};
+      return {.valid = true,
+              .is_null_literal = true,
+              .type = ValueType::kNull,
+              .is_unsigned = false};
     }
     if (v.IsCaseInsensitive() || v.IsInterval() ||
         !IsSupportedScalarType(v.type)) {
       return {};
     }
-    return {true, false, v.type, v.IsUnsigned()};
+    return {.valid = true,
+            .is_null_literal = false,
+            .type = v.type,
+            .is_unsigned = v.IsUnsigned()};
   }
   return {};
 }

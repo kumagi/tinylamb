@@ -79,6 +79,13 @@ inline void AppendNulls(std::ostringstream& s, bool asc,
   s << asc << ':' << (nf.has_value() ? (*nf ? '1' : '0') : 'n') << ';';
 }
 
+inline void DumpOptionalSample(const std::optional<TableSampleSpec>& sample,
+                               std::ostream& o) {
+  if (sample.has_value()) {
+    sample->Dump(o);
+  }
+}
+
 }  // namespace stmt_detail
 
 struct RecursiveDepthSpec {
@@ -829,9 +836,7 @@ class SelectStatement : public Statement {
       for (const std::string& col : src.using_columns) {
         str(col);
       }
-      if (src.sample) {
-        src.sample->Dump(s);
-      }
+      stmt_detail::DumpOptionalSample(src.sample, s);
       s << ';';
     }
     s << "where;";

@@ -62,6 +62,10 @@ inline T Fetch(const char* p) noexcept {
 template <typename Derived, size_t BlockSize, bool BigEndian, typename Word,
           size_t Words, bool IsSha512 = false>
 class BlockDigestMixin {
+ private:
+  BlockDigestMixin() = default;
+  friend Derived;
+
  public:
   void Init() {
     h_ = Derived::kInitH;
@@ -109,7 +113,7 @@ class BlockDigestMixin {
       }
     };
     const size_t tail = snap.buffer_.size();
-    snap.buffer_.resize(tail + sizeof(uint64_t) * (IsSha512 ? 2 : 1));
+    snap.buffer_.resize(tail + (sizeof(uint64_t) * (IsSha512 ? 2 : 1)));
     if constexpr (IsSha512) {
       put_word(snap.buffer_, tail, len.high);
       put_word(snap.buffer_, tail + 8, len.low);

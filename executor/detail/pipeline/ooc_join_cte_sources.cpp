@@ -2243,7 +2243,7 @@ StatusOr<bool> OocCrossJoinProbeSource::NextBatchParallel(PipelineContext* ctx,
                                                           DataChunk* out,
                                                           size_t max_rows) {
   if (parallel_serial_fallback_) {
-    std::lock_guard<std::mutex> lk(parallel_fallback_mu_);
+    std::scoped_lock lk(parallel_fallback_mu_);
     return NextBatch(ctx, out, max_rows);
   }
   out->Reset(cross_ctx_->output_schema, max_rows);

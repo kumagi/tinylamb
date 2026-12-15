@@ -416,12 +416,12 @@ bool TryParseBrace(std::string_view pat, size_t& pos, int& lo_out, int& hi_out,
     const char* s = p;
     uint64_t val = 0;
     while (p < end && *p >= '0' && *p <= '9') {
-      if (val <= static_cast<uint64_t>(max_value)) {
+      if (std::cmp_less_equal(val, max_value)) {
         val = (val * 10) + static_cast<uint64_t>(*p - '0');
       }
       ++p;
     }
-    if (p == s || (strict && val > static_cast<uint64_t>(max_value))) {
+    if (p == s || (strict && std::cmp_greater(val, max_value))) {
       return false;
     }
     out = static_cast<int>(std::min<uint64_t>(val, max_value));
@@ -626,8 +626,12 @@ class LinearPrefixVM {
           const bool ok = ParseSeq(true, steps, base);
           --depth;
           char q = '\0';
-          if (!ok || pos >= n || pat[pos++] != ')' || !ConsumeQuant(q) ||
-              (!non_cap && q != '\0') || (non_cap && q != '\0' && q != '?')) {
+          if (!ok || pos >= n || pat[pos] != ')') {
+            return false;
+          }
+          ++pos;
+          if (!ConsumeQuant(q) || (!non_cap && q != '\0') ||
+              (non_cap && q != '\0' && q != '?')) {
             return false;
           }
           if (!non_cap) {
@@ -765,7 +769,8 @@ std::optional<std::string> LinearPattern(std::string_view pattern) {
       continue;
     }
     if (c == '\\') {
-      if (++i == pattern.size() || IsAsciiAlnum(pattern[i])) {
+      ++i;
+      if (i == pattern.size() || IsAsciiAlnum(pattern[i])) {
         return std::nullopt;
       }
       result.append({'\\', pattern[i]});
@@ -1066,7 +1071,12 @@ struct ContainsCompiler {
   Frag EmptyFrag(std::vector<std::string> lits = {}) {
     const auto s = NewState();
     const uint8_t id = s.value_or(0);
-    return {id, id, s.has_value(), false, false, std::move(lits)};
+    return {.entry = id,
+            .exit = id,
+            .nfa_ok = s.has_value(),
+            .is_anchor = false,
+            .pure_lit = false,
+            .lits = std::move(lits)};
   }
   Frag Abort() {
     aborted = true;
@@ -1088,13 +1098,17 @@ struct ContainsCompiler {
         ok = false;
       }
     }
-    return {first.value_or(0), cur.value_or(0), ok, false, true,
-            {std::move(s)}};
+    return {.entry = first.value_or(0),
+            .exit = cur.value_or(0),
+            .nfa_ok = ok,
+            .is_anchor = false,
+            .pure_lit = true,
+            .lits = {std::move(s)}};
   }
   Frag EmitCharSet(const CharSet& cs) {
     const auto u = NewState(), v = NewState();
     if (!u || !v) {
-      return {0, 0, false};
+      return {.entry = 0, .exit = 0, .nfa_ok = false};
     }
     for (size_t b = 0; b < 128; ++b) {
       if (cs.test(b)) {
@@ -1102,7 +1116,7 @@ struct ContainsCompiler {
       }
     }
     consume_target[*u] = *v;
-    return {*u, *v};
+    return {.entry = *u, .exit = *v};
   }
   void Link(Frag& cur, const Frag& next) noexcept {
     if (!cur.nfa_ok || !next.nfa_ok) {
@@ -1116,13 +1130,23 @@ struct ContainsCompiler {
                   std::vector<std::string> lits) {
     const auto e = NewState(), x = NewState();
     if (!sub.nfa_ok || !e || !x) {
-      return {0, 0, false, false, false, std::move(lits)};
+      return {.entry = 0,
+              .exit = 0,
+              .nfa_ok = false,
+              .is_anchor = false,
+              .pure_lit = false,
+              .lits = std::move(lits)};
     }
     eps_adj[*e] |=
         (uint64_t{1} << sub.entry) | (skip ? (uint64_t{1} << *x) : 0);
     eps_adj[sub.exit] |=
         (uint64_t{1} << *x) | (loop ? (uint64_t{1} << sub.entry) : 0);
-    return {*e, *x, true, false, false, std::move(lits)};
+    return {.entry = *e,
+            .exit = *x,
+            .nfa_ok = true,
+            .is_anchor = false,
+            .pure_lit = false,
+            .lits = std::move(lits)};
   }
 
   static bool IsQuantStart(char c) noexcept {
@@ -1157,7 +1181,12 @@ struct ContainsCompiler {
         return std::ranges::find(rhs.lits, lit) == rhs.lits.end();
       });
     }
-    return {e.value_or(0), x.value_or(0), ok, false, false, std::move(common)};
+    return {.entry = e.value_or(0),
+            .exit = x.value_or(0),
+            .nfa_ok = ok,
+            .is_anchor = false,
+            .pure_lit = false,
+            .lits = std::move(common)};
   }
 
   Frag ParseConcat() {
@@ -1259,9 +1288,10 @@ struct ContainsCompiler {
       ++depth;
       Frag inner = ParseAlt();
       --depth;
-      if (aborted || pos >= pat.size() || pat[pos++] != ')') {
+      if (aborted || pos >= pat.size() || pat[pos] != ')') {
         return Abort();
       }
+      ++pos;
       return inner;
     }
     if (c == '[') {
@@ -1462,7 +1492,7 @@ StatusOr<std::regex> CompileCheckedPatternImpl(PatternCacheStateBase& state,
     const std::string compiled_pattern = transform(pattern, &flags);
     std::regex compiled;
     {
-      std::lock_guard<std::mutex> lock(RegexCompileMutex());
+      std::scoped_lock lock(RegexCompileMutex());
       // Warm up classic ctype narrow/widen tables to avoid libstdc++ races.
       static const bool warmed = [] {
         const auto& ct =

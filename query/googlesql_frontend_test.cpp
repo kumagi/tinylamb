@@ -771,7 +771,8 @@ TEST(GoogleSqlFrontendTest, SilentZygoteIsNotAcceptedAsParse) {
         }
         close(fds[0]);
         const char status = 0;
-        (void)write(client, &status, 1);
+        const ssize_t written = write(client, &status, 1);
+        (void)written;
       }
     }
     close(client);
@@ -1577,8 +1578,11 @@ TEST(GoogleSqlFrontendTest, DistinctOnDepthCapRejectsExcessiveNesting) {
       0);
   std::string sql = "SELECT 1";
   for (int i = 0; i < 36; ++i) {
-    sql =
-        "SELECT DISTINCT ON (a) a FROM (" + sql + ") AS t" + std::to_string(i);
+    std::string next = "SELECT DISTINCT ON (a) a FROM (";
+    next += sql;
+    next += ") AS t";
+    next += std::to_string(i);
+    sql = std::move(next);
   }
 
   const GoogleSqlParseResult result = GoogleSqlFrontend::Parse(sql);

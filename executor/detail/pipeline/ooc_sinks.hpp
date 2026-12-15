@@ -198,7 +198,7 @@ class OocDistinctSink final : public PipelineSink {
     std::optional<PartitionLeafSet> combined_leaves;
     Status partition_key_status{Status::kSuccess};
   };
-  void EnsureWorkerInitialized(PipelineContext* ctx, WorkerState* w);
+  static void EnsureWorkerInitialized(PipelineContext* ctx, WorkerState* w);
   [[nodiscard]] Status TransitionWorkerToSpill(PipelineContext* ctx,
                                                WorkerState* w);
   [[nodiscard]] StatusOr<Row> ExtractKey(const Row& row) const;
@@ -404,7 +404,7 @@ class OocGroupAggSink final : public PipelineSink {
     }
     void Reserve(size_t expected) {
       size_t cap = 16;
-      const size_t target = (expected * 10) / 7 + 8;
+      const size_t target = ((expected * 10) / 7) + 8;
       while (cap < target) {
         cap <<= 1;
       }
@@ -966,7 +966,6 @@ class OocHashBuildSink final : public PipelineSink {
   size_t budget_bytes_{0};
   size_t worker_count_{1};
   size_t mem_bytes_{0};
-  size_t int64_index_bytes_{0};
   size_t last_reported_peak_bytes_{0};
   bool spilled_{false};
   bool hybrid_p0_active_{false};
@@ -993,6 +992,11 @@ class OocTransferFilterBuildSink final : public PipelineSink {
                              std::vector<slot_t> dst_key_slots,
                              std::vector<ValueType> key_types,
                              std::string label = "RptTransferBuild");
+  OocTransferFilterBuildSink(const OocTransferFilterBuildSink&) = delete;
+  OocTransferFilterBuildSink& operator=(const OocTransferFilterBuildSink&) =
+      delete;
+  OocTransferFilterBuildSink(OocTransferFilterBuildSink&&) = delete;
+  OocTransferFilterBuildSink& operator=(OocTransferFilterBuildSink&&) = delete;
   ~OocTransferFilterBuildSink() override;
   void AddTarget(std::shared_ptr<PipelineSource> target);
   [[nodiscard]] bool SupportsParallelConsume() const noexcept override {
@@ -1059,8 +1063,9 @@ class OocTransferFilterBuildSink final : public PipelineSink {
     std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache;
   };
   void EnsureWorkerInitialized(PipelineContext* ctx, WorkerState* w);
-  void SpillWorkerExactSets(WorkerState* w) noexcept;
-  [[nodiscard]] bool ReserveWorkerBytes(WorkerState* w, size_t add_bytes);
+  static void SpillWorkerExactSets(WorkerState* w) noexcept;
+  [[nodiscard]] static bool ReserveWorkerBytes(WorkerState* w,
+                                               size_t add_bytes);
   std::vector<slot_t> src_key_slots_;
   std::vector<slot_t> dst_key_slots_;
   std::vector<ValueType> key_types_;
@@ -1322,6 +1327,10 @@ class OocWindowSink final : public PipelineSink {
                          bool spill_capable_plan = false,
                          size_t plan_memory_budget_bytes = 0,
                          bool input_partition_ordered = false);
+  OocWindowSink(const OocWindowSink&) = delete;
+  OocWindowSink& operator=(const OocWindowSink&) = delete;
+  OocWindowSink(OocWindowSink&&) = delete;
+  OocWindowSink& operator=(OocWindowSink&&) = delete;
   ~OocWindowSink() override;
   [[nodiscard]] const Schema& InputSchema() const noexcept {
     return input_schema_;
@@ -1552,7 +1561,6 @@ class OocSetOpCoordinator {
   size_t budget_bytes_{0};
   size_t in_mem_budget_{0};
   size_t mem_bytes_{0};
-  size_t int64_index_bytes_{0};
   bool spilled_{false};
   bool type_widened_after_spill_{false};
   std::vector<std::vector<Row>> in_mem_rows_;
@@ -1564,7 +1572,7 @@ class OocSetOpInputSink final : public PipelineSink {
  public:
   OocSetOpInputSink(std::shared_ptr<OocSetOpCoordinator> coord,
                     size_t source_idx, bool is_final,
-                    std::shared_ptr<PipelineSource> explain_src);
+                    const std::shared_ptr<PipelineSource>& explain_src);
   [[nodiscard]] bool SupportsParallelConsume() const noexcept override {
     return true;
   }
@@ -1774,6 +1782,10 @@ class OocMergeJoinSource final : public PipelineSource {
                      std::vector<slot_t> right_cols, JoinKind kind,
                      size_t left_width, size_t right_width, Expression residual,
                      Schema residual_schema, Schema output_schema);
+  OocMergeJoinSource(const OocMergeJoinSource&) = delete;
+  OocMergeJoinSource& operator=(const OocMergeJoinSource&) = delete;
+  OocMergeJoinSource(OocMergeJoinSource&&) = delete;
+  OocMergeJoinSource& operator=(OocMergeJoinSource&&) = delete;
   ~OocMergeJoinSource() override;
   Status Open(PipelineContext* ctx) override;
   StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
@@ -2115,6 +2127,10 @@ class OocRecursiveCteSource final : public PipelineSource {
                         std::shared_ptr<const SelectStatement> body,
                         std::optional<RecursiveDepthSpec> depth_spec,
                         Schema output_schema);
+  OocRecursiveCteSource(const OocRecursiveCteSource&) = delete;
+  OocRecursiveCteSource& operator=(const OocRecursiveCteSource&) = delete;
+  OocRecursiveCteSource(OocRecursiveCteSource&&) = delete;
+  OocRecursiveCteSource& operator=(OocRecursiveCteSource&&) = delete;
   ~OocRecursiveCteSource() override;
   Status Open(PipelineContext* ctx) override;
   StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
@@ -2146,6 +2162,10 @@ class OocApplySource final : public PipelineSource {
                  std::shared_ptr<const SelectStatement> inner_query,
                  std::string inner_alias, Expression predicate, JoinKind kind,
                  Schema output_schema);
+  OocApplySource(const OocApplySource&) = delete;
+  OocApplySource& operator=(const OocApplySource&) = delete;
+  OocApplySource(OocApplySource&&) = delete;
+  OocApplySource& operator=(OocApplySource&&) = delete;
   ~OocApplySource() override;
   Status Open(PipelineContext* ctx) override;
   StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,

@@ -2817,7 +2817,7 @@ class OocSession {
     // spill, each up to SpillStore::kDefaultStripeCount stripes) plus replaced
     // TLCS images; statement-scoped spill stores must not pile up on top.
     constexpr int kFdSlack =
-        static_cast<int>(SpillStore::kDefaultStripeCount) * 3 + 12;
+        (static_cast<int>(SpillStore::kDefaultStripeCount) * 3) + 12;
     if (fds > fd_baseline_ + kFdSlack) {
       return "unlinked temp files pile up: " + std::to_string(fds) +
              " descriptors of deleted files are open after op `" +

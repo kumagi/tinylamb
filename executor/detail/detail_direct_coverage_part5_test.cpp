@@ -2830,8 +2830,8 @@ TEST(ExecutorDetailDirectPart5Test,
     for (size_t i = 0; i < count; ++i) {
       const double dv = (i % 29 == 0)
                             ? 0.0
-                            : (1.0e6 + static_cast<double>(i % 97) * 0.1 +
-                               static_cast<double>(i % 13) * 1.0e-5);
+                            : (1.0e6 + (static_cast<double>(i % 97) * 0.1) +
+                               (static_cast<double>(i % 13) * 1.0e-5));
       rows.emplace_back(std::vector<Value>{
           Value(static_cast<int64_t>(i % 41)),
           Value("cat_" + std::to_string(i % 11)),

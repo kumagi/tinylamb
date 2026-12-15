@@ -61,7 +61,7 @@ struct IntervalValue {
     });
   }
   [[nodiscard]] StatusOr<IntervalValue> TryMultiply(int64_t k) const {
-    return Apply3(*this, IntervalValue{k, k, k},
+    return Apply3(*this, IntervalValue{.months = k, .days = k, .nanos = k},
                   [](int64_t a, int64_t b, int64_t* r) {
                     return __builtin_mul_overflow(a, b, r);
                   });

@@ -18,11 +18,10 @@ namespace tinylamb {
 PipelineContext::PipelineContext(TransactionContext* txn_in,
                                  QueryMemoryGrant grant_in, size_t dop_in,
                                  SpillStoreOptions spill_options)
-    : txn(txn_in),
-      spill_store(std::move(spill_options)),
-      grant(std::move(grant_in)),
-
-      permitted_dop(std::max<size_t>(1, dop_in)) {}
+    : spill_store(std::move(spill_options)),
+      txn(txn_in),
+      permitted_dop(std::max<size_t>(1, dop_in)),
+      grant(std::move(grant_in)) {}
 
 size_t PipelineContext::OperatorBudgetBytes(size_t b_min) const noexcept {
   const size_t override_bytes =
@@ -515,13 +514,18 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
                        "blocking pipeline stage missing source or sink");
   }
   struct StageCleanupGuard {
-    PipelineStage* stage{nullptr};
+    explicit StageCleanupGuard(PipelineStage* s) : stage(s) {}
+    StageCleanupGuard(const StageCleanupGuard&) = delete;
+    StageCleanupGuard& operator=(const StageCleanupGuard&) = delete;
+    StageCleanupGuard(StageCleanupGuard&&) = delete;
+    StageCleanupGuard& operator=(StageCleanupGuard&&) = delete;
     ~StageCleanupGuard() {
       stage->operators.clear();
       stage->source.reset();
       stage->sink.reset();
     }
-  } cleanup_guard{stage};
+    PipelineStage* stage{nullptr};
+  } cleanup_guard(stage);
   auto capture_stage_explain = [&]() {
     if (!graph_.capture_explain) {
       return;

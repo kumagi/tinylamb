@@ -1178,9 +1178,11 @@ ExprOr VisitFunction(const AstNode& node) {
           return AstStatus("aggregate OFFSET is not supported");
         }
       }
-      const AstNode* ln = c.Child("Limit");
+      const AstNode* limit_node = c.Child("Limit");
       const AstNode* lc =
-          ln != nullptr ? FirstChildExcept(*ln, {"Location", "Hint"}) : nullptr;
+          limit_node != nullptr
+              ? FirstChildExcept(*limit_node, {"Location", "Hint"})
+              : nullptr;
       if (lc != nullptr && lc->kind == "IntLiteral") {
         ASSIGN_OR_RETURN(uint64_t, lv, ParseUnsignedLiteral(*lc));
         ilim = ClampLimit(lv);
@@ -1522,7 +1524,7 @@ std::optional<string> NormalizeTimestampTextImpl(const string& text) {
     const size_t rem = buf.size() - static_cast<size_t>(len);
     const int fl = std::snprintf(buf.data() + len, rem, ".%0*ld", w,
                                  static_cast<long>(nanos / div));
-    if (fl < 0 || static_cast<size_t>(fl) >= rem) {
+    if (fl < 0 || std::cmp_greater_equal(fl, rem)) {
       return std::nullopt;
     }
     len += fl;

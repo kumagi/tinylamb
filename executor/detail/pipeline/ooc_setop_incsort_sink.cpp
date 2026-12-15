@@ -584,7 +584,9 @@ class OocSetOpOutputSource final : public PipelineSource {
       if (use_skew) {
         RETURN_IF_FAIL(OpenSkewLeaf(ctx, leaf));
       }
-      leaves_->DropLeaf(leaf_idx_++);
+      if (leaves_.has_value()) {
+        leaves_->DropLeaf(leaf_idx_++);
+      }
     }
     return !out->Empty();
   }
@@ -1101,7 +1103,7 @@ Status OocSetOpCoordinator::ConsumeFromSource(PipelineContext* ctx,
     return Status::kSuccess;
   }
   RETURN_IF_FAIL(CheckOocCancel(ctx));
-  std::lock_guard<std::mutex> lock(mu_);
+  std::scoped_lock lock(mu_);
   if (!initialized_) {
     initialized_ = true;
     consumer_guard_.emplace(&ctx->grant);
@@ -1240,7 +1242,7 @@ void OocSetOpCoordinator::DumpExplain(std::ostream& out, int indent) const {
 
 OocSetOpInputSink::OocSetOpInputSink(
     std::shared_ptr<OocSetOpCoordinator> coord, size_t source_idx,
-    bool is_final, std::shared_ptr<PipelineSource> explain_src)
+    bool is_final, const std::shared_ptr<PipelineSource>& explain_src)
     : coord_(std::move(coord)),
       source_idx_(source_idx),
       is_final_(is_final),
@@ -1262,7 +1264,7 @@ Status OocSetOpInputSink::Consume(PipelineContext* ctx, size_t /*worker_id*/,
 }
 
 Status OocSetOpCoordinator::OnSpillRequested(PipelineContext* ctx) {
-  std::lock_guard<std::mutex> lock(mu_);
+  std::scoped_lock lock(mu_);
   if (!initialized_) {
     return Status::kSuccess;
   }

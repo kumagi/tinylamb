@@ -808,6 +808,11 @@ TEST_F(SqlEngineExtraTest, StructProtoTemplateGateIsWordAndQuoteAware) {
 
 TEST_F(SqlEngineExtraTest, TemplateCacheRetainsARecentlyUsedLocalEntry) {
   struct TemplateCleanup {
+    TemplateCleanup() = default;
+    TemplateCleanup(const TemplateCleanup&) = delete;
+    TemplateCleanup& operator=(const TemplateCleanup&) = delete;
+    TemplateCleanup(TemplateCleanup&&) = delete;
+    TemplateCleanup& operator=(TemplateCleanup&&) = delete;
     ~TemplateCleanup() { SqlEngine::ClearTemplateCacheForTest(); }
   } cleanup;
   SqlEngine::ClearTemplateCacheForTest();
@@ -3333,12 +3338,18 @@ TEST_F(SqlEngineExtraTest,
   struct Cleanup {
     ProcessMemoryBudget& budget;
     size_t saved_limit;
+    Cleanup(ProcessMemoryBudget& b, size_t limit)
+        : budget(b), saved_limit(limit) {}
+    Cleanup(const Cleanup&) = delete;
+    Cleanup& operator=(const Cleanup&) = delete;
+    Cleanup(Cleanup&&) = delete;
+    Cleanup& operator=(Cleanup&&) = delete;
     ~Cleanup() {
       SqlEngine::ClearTemplateCacheForTest();
       PreparedPlanCache::Instance().Clear();
       budget.SetColumnarPoolLimitForTest(saved_limit);
     }
-  } cleanup{budget, saved_columnar_limit};
+  } cleanup(budget, saved_columnar_limit);
 
   ASSERT_SUCCESS(context_->PreCommit());
   *context_ = database_->BeginContext();

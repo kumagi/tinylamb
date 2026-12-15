@@ -85,7 +85,7 @@ enum class TransactionStatus : uint_fast8_t;
 struct LogRecord;
 struct RowPosition;
 
-class TransactionManager {
+class TransactionManager {  // NOLINT(clang-analyzer-optin.performance.Padding)
  public:
   // Non-copyable; held via smart pointer and raw back-pointers.
   TransactionManager(const TransactionManager&) = delete;
@@ -353,7 +353,7 @@ class TransactionManager {
     uint64_t seq{0};
     std::string inline_data;
     SpilledPayloadRef spill;
-    size_t InlineBytes() const noexcept {
+    [[nodiscard]] size_t InlineBytes() const noexcept {
       return (!spilled && has_value) ? inline_data.size() : 0;
     }
   };

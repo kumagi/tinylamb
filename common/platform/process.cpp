@@ -113,10 +113,11 @@ const std::optional<std::string>* LookupEnvCached(const char* name) {
   if (it == tl_env_cache.end()) {
     it = tl_env_cache
              .emplace(std::string(key),
-                      CachedEnvEntry{snap_gen, std::move(fetched)})
+                      CachedEnvEntry{.generation = snap_gen,
+                                     .value = std::move(fetched)})
              .first;
   } else {
-    it->second = {snap_gen, std::move(fetched)};
+    it->second = {.generation = snap_gen, .value = std::move(fetched)};
   }
   return &it->second.value;
 }

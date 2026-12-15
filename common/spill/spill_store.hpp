@@ -46,7 +46,7 @@ struct SpillStoreStats {
 };
 
 // Block-multiplexed temporary storage manager (ADR 0005, CMN-02 multi-stripe).
-class SpillStore {
+class SpillStore {  // NOLINT(clang-analyzer-optin.performance.Padding)
  public:
   static constexpr size_t kBlockSize = 64ULL * 1024ULL;
   static constexpr size_t kDefaultStripeCount = 8;
@@ -163,7 +163,7 @@ class SpillStore {
 
   SpillStoreOptions options_;
   size_t stripe_count_{kDefaultStripeCount};
-  std::unique_ptr<Stripe[]> stripes_;
+  std::unique_ptr<Stripe[]> stripes_;  // NOLINT(modernize-avoid-c-arrays)
 
   alignas(64) std::atomic<SpillSegmentId> next_segment_id_{1};
   alignas(64) mutable std::atomic<uint64_t> total_accounted_blocks_{0};

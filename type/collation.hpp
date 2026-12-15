@@ -119,6 +119,8 @@ class ScopedComplianceEnumRanks {
   ScopedComplianceEnumRanks(const ScopedComplianceEnumRanks&) = delete;
   ScopedComplianceEnumRanks& operator=(const ScopedComplianceEnumRanks&) =
       delete;
+  ScopedComplianceEnumRanks(ScopedComplianceEnumRanks&&) = delete;
+  ScopedComplianceEnumRanks& operator=(ScopedComplianceEnumRanks&&) = delete;
 
  private:
   const void* previous_{nullptr};

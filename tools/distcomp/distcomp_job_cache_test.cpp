@@ -70,8 +70,8 @@ void TestProtocolU64RoundTrip() {
   CHECK(!distcomp::ReadU64(tp, tp + truncated.size(), extra));
 
   // RecvFrame enforces custom / pre-auth frame byte limits before allocating.
-  int sp[2] = {-1, -1};
-  CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+  std::array<int, 2> sp{-1, -1};
+  CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sp.data()) == 0);
   distcomp::ScopedFd read_fd(sp[0]);
   distcomp::ScopedFd write_fd(sp[1]);
   const uint32_t oversized_net = htonl(distcomp::kMaxPreAuthFrameBytes + 1U);

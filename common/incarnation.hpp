@@ -49,6 +49,8 @@ class TableIncarnation {
   ~TableIncarnation() { reclaim_hook_.Reset(); }
   TableIncarnation(const TableIncarnation&) = delete;
   TableIncarnation& operator=(const TableIncarnation&) = delete;
+  TableIncarnation(TableIncarnation&&) = delete;
+  TableIncarnation& operator=(TableIncarnation&&) = delete;
 
   bool Acquire(txn_id_t owner) {
     std::scoped_lock lock(mu_);
@@ -255,9 +257,12 @@ class TableIncarnation {
     }
     auto& slot = cache_->cols[col];
     old = std::move(slot.entry);
-    slot = {gen, cache_->clock, bytes, std::move(entry),
-            dynamic_bytes != nullptr ? std::move(dynamic_bytes)
-                                     : std::move(slot.dyn_bytes)};
+    slot = {.gen = gen,
+            .last_used = cache_->clock,
+            .bytes = bytes,
+            .entry = std::move(entry),
+            .dyn_bytes = dynamic_bytes != nullptr ? std::move(dynamic_bytes)
+                                                  : std::move(slot.dyn_bytes)};
   }
   [[nodiscard]] RawPtr GetCachedViewRaw(
       uint64_t gen, const std::vector<uint32_t>& projection) const {

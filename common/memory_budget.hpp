@@ -77,6 +77,8 @@ class OocQueryScope {
   explicit OocQueryScope(OocQueryMetrics* metrics) noexcept;
   OocQueryScope(const OocQueryScope&) = delete;
   OocQueryScope& operator=(const OocQueryScope&) = delete;
+  OocQueryScope(OocQueryScope&&) = delete;
+  OocQueryScope& operator=(OocQueryScope&&) = delete;
   ~OocQueryScope();
 
   [[nodiscard]] static OocQueryMetrics* Current() noexcept;
@@ -96,6 +98,8 @@ class InheritedOocQueryScope {
   explicit InheritedOocQueryScope(OocQueryScope* parent_head) noexcept;
   InheritedOocQueryScope(const InheritedOocQueryScope&) = delete;
   InheritedOocQueryScope& operator=(const InheritedOocQueryScope&) = delete;
+  InheritedOocQueryScope(InheritedOocQueryScope&&) = delete;
+  InheritedOocQueryScope& operator=(InheritedOocQueryScope&&) = delete;
   ~InheritedOocQueryScope();
 
  private:
@@ -104,7 +108,7 @@ class InheritedOocQueryScope {
 
 // Coordinates process-wide tracked RAM across buffer pool, columnar caches,
 // and query execution operators.
-class ProcessMemoryBudget {
+class ProcessMemoryBudget {  // NOLINT(clang-analyzer-optin.performance.Padding)
  public:
   static constexpr size_t kDefaultLimitBytes = size_t{16} << 30;  // 16 GiB
   static ProcessMemoryBudget& Global();
@@ -251,6 +255,8 @@ class ProcessMemoryBudget {
     }
     ScopedReleaseWait(const ScopedReleaseWait&) = delete;
     ScopedReleaseWait& operator=(const ScopedReleaseWait&) = delete;
+    ScopedReleaseWait(ScopedReleaseWait&&) = delete;
+    ScopedReleaseWait& operator=(ScopedReleaseWait&&) = delete;
     ~ScopedReleaseWait() {
       if (budget_ != nullptr) {
         budget_->EndReleaseWait();

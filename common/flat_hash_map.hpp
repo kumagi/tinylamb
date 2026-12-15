@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <bit>
 #include <concepts>
 #include <cstddef>
@@ -76,6 +77,10 @@ class FlatHashMap {
   }
   union Slot {
     Slot() noexcept {}
+    Slot(const Slot&) = delete;
+    Slot& operator=(const Slot&) = delete;
+    Slot(Slot&&) = delete;
+    Slot& operator=(Slot&&) = delete;
     ~Slot() {}
     value_type kv;
   };
@@ -200,12 +205,14 @@ class FlatHashMap {
 
   iterator begin() noexcept { return iterator(this, 0); }
   iterator end() noexcept { return iterator(this, capacity_); }
-  const_iterator begin() const noexcept { return const_iterator(this, 0); }
-  const_iterator end() const noexcept {
+  [[nodiscard]] const_iterator begin() const noexcept {
+    return const_iterator(this, 0);
+  }
+  [[nodiscard]] const_iterator end() const noexcept {
     return const_iterator(this, capacity_);
   }
-  const_iterator cbegin() const noexcept { return begin(); }
-  const_iterator cend() const noexcept { return end(); }
+  [[nodiscard]] const_iterator cbegin() const noexcept { return begin(); }
+  [[nodiscard]] const_iterator cend() const noexcept { return end(); }
 
   [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
   [[nodiscard]] size_type size() const noexcept { return size_; }
@@ -241,7 +248,7 @@ class FlatHashMap {
   }
 
   iterator find(const key_type& key) noexcept { return FindIter(this, key); }
-  const_iterator find(const key_type& key) const noexcept {
+  [[nodiscard]] const_iterator find(const key_type& key) const noexcept {
     return FindIter(this, key);
   }
   template <typename K>
@@ -251,7 +258,7 @@ class FlatHashMap {
   }
   template <typename K>
     requires detail::TransparentPair<Hash, KeyEqual>
-  const_iterator find(const K& key) const noexcept {
+  [[nodiscard]] const_iterator find(const K& key) const noexcept {
     return FindIter(this, key);
   }
 
@@ -270,7 +277,7 @@ class FlatHashMap {
   mapped_type& at(const key_type& key) {
     return const_cast<mapped_type&>(std::as_const(*this).at(key));
   }
-  const mapped_type& at(const key_type& key) const {
+  [[nodiscard]] const mapped_type& at(const key_type& key) const {
     const size_type idx = FindSlot(key);
     if (idx == kNpos) {
       throw std::out_of_range("FlatHashMap::at: key not found");
@@ -338,13 +345,10 @@ class FlatHashMap {
     if (a.size_ != b.size_) {
       return false;
     }
-    for (const auto& [k, v] : a) {
-      const auto it = b.find(k);
-      if (it == b.end() || !(it->second == v)) {
-        return false;
-      }
-    }
-    return true;
+    return std::ranges::all_of(a, [&b](const auto& kv) {
+      const auto it = b.find(kv.first);
+      return it != b.end() && it->second == kv.second;
+    });
   }
 
  private:
@@ -391,11 +395,11 @@ class FlatHashMap {
   }
 
   template <typename K>
-  size_type FindSlot(const K& key) const noexcept {
+  [[nodiscard]] size_type FindSlot(const K& key) const noexcept {
     if (size_ == 0 || capacity_ == 0) {
       return kNpos;
     }
-    const uint64_t h = static_cast<uint64_t>(hash_(key));
+    const auto h = static_cast<uint64_t>(hash_(key));
     const uint8_t tag = H2(h);
     const size_type mask = capacity_ - 1;
     size_type idx = static_cast<size_type>(h) & mask;
@@ -415,7 +419,7 @@ class FlatHashMap {
   template <typename K, typename V>
   void PlaceUnique(uint8_t* ctrl, Slot* slots, size_type mask, K&& key,
                    V&& val) const {
-    const uint64_t h = static_cast<uint64_t>(hash_(key));
+    const auto h = static_cast<uint64_t>(hash_(key));
     size_type idx = static_cast<size_type>(h) & mask;
     while (ctrl[idx] != kEmpty) {
       idx = (idx + 1) & mask;
@@ -426,8 +430,10 @@ class FlatHashMap {
   }
 
   void RehashTo(size_type new_cap) {
+    // NOLINTNEXTLINE(modernize-avoid-c-arrays)
     auto new_ctrl = std::make_unique<uint8_t[]>(new_cap);
     std::fill_n(new_ctrl.get(), new_cap, kEmpty);
+    // NOLINTNEXTLINE(modernize-avoid-c-arrays)
     auto new_slots = std::make_unique<Slot[]>(new_cap);
     const size_type new_mask = new_cap - 1;
     for (size_type i = 0; i < capacity_; ++i) {
@@ -452,7 +458,7 @@ class FlatHashMap {
     } else if ((size_ + tombstones_ + 1) * 4 > capacity_ * 3) {
       RehashTo((size_ * 2 >= capacity_) ? capacity_ * 2 : capacity_);
     }
-    const uint64_t h = static_cast<uint64_t>(hash_(key));
+    const auto h = static_cast<uint64_t>(hash_(key));
     const uint8_t tag = H2(h);
     const size_type mask = capacity_ - 1;
     size_type idx = static_cast<size_type>(h) & mask;
@@ -488,8 +494,8 @@ class FlatHashMap {
     }
   }
 
-  std::unique_ptr<uint8_t[]> ctrl_;
-  std::unique_ptr<Slot[]> slots_;
+  std::unique_ptr<uint8_t[]> ctrl_;  // NOLINT(modernize-avoid-c-arrays)
+  std::unique_ptr<Slot[]> slots_;    // NOLINT(modernize-avoid-c-arrays)
   size_type capacity_{0};
   size_type size_{0};
   size_type tombstones_{0};

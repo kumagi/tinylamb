@@ -1976,8 +1976,12 @@ TEST_F(OptimizerTest, LimitOverSortAndProductBuildLeftContracts) {
                                       cascades::RuleContext::Empty());
 
   ASSERT_EQ(alts.size(), 1U);
-  ASSERT_TRUE(alts[0].child_cost_override.has_value());
-  EXPECT_DOUBLE_EQ(*alts[0].child_cost_override, 42.0);
+  const auto& child_cost = alts[0].child_cost_override;
+  ASSERT_TRUE(child_cost.has_value());
+  if (!child_cost) {
+    return;
+  }
+  EXPECT_DOUBLE_EQ(*child_cost, 42.0);
   EXPECT_GT(alts[0].local_cost, 1024.0);
   EXPECT_EQ(alts[0].plan->NodeKind(), PlanKind::kTopN);
   EXPECT_EQ(small_scan->NodeKind(), PlanKind::kFullScan);

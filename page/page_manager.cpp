@@ -2689,7 +2689,6 @@ StatusOr<PageRef> PageManager::AllocateNewPage(Transaction& txn,
   bool created_slot = false;
   Vec<page_id_t> skipped_free_ids;
   while (true) {
-    pid = 0;
     recycled = false;
     {
       std::scoped_lock meta_lk(blocks_meta_mu_);
@@ -4341,8 +4340,12 @@ Status PageManager::ApplyTransactionAbortRecord(txn_id_t txn_id,
   }
   auto acquire_resident = [&](bool skip_evicted, LockedPageGuard* g,
                               bool* ok) -> Status {
-    ASSIGN_OR_RETURN(bool, found,
-                     AcquireLockedPage(r.pid, false, /*retry_io=*/false, g));
+    const StatusOr<bool> found_or =
+        AcquireLockedPage(r.pid, false, /*retry_io=*/false, g);
+    if (!found_or.HasValue()) {
+      return found_or.GetStatus();
+    }
+    const bool found = found_or.Value();
     *ok = found && (!skip_evicted || !g->page_sp->IsEvicted());
     return kOk;
   };
@@ -4675,43 +4678,43 @@ struct PageManager::CheckpointContext {
   lsn_t replay_start_lsn{0};
   txn_id_t persisted_max_txn{0};
   page_id_t max_pid_snap{10};
-  Vec<std::pair<page_id_t, page_id_t>> free_ranges_snap{};
   size_t total_inline_bytes{0};
-  bool any_evicted{false};
   lsn_t max_dirty_lsn{0};
   lsn_t streamed_dirty_lsn{0};
   lsn_t unflushed_compacted_lsn{0};
   uint64_t live_clean_disk_bytes{0};
   size_t dirty_count{0};
-  bool streamed_dirty_write{false};
-  bool has_open_blocks_file{false};
   uint64_t current_gen{0};
   uint64_t current_blocks_size{0};
-  bool use_disk_blocks{false};
-  bool compacted_blocks{false};
   uint64_t target_blocks_gen{0};
-  bool use_lsm_disk{false};
   uint64_t current_lsm_gen{0};
   uint64_t target_lsm_gen{0};
-  int compacted_lsm_fd{-1};
-  std::mutex compacted_lsm_mu{};
   uint64_t compacted_lsm_offset{0};
-  Vec<std::pair<page_id_t, LsmTreeState*>> raw_trees{};
-  Vec<TreeCkptState> tree_ckpts{};
   size_t lsm_trees_rewritten{0};
   size_t lsm_trees_skipped{0};
-  int compacted_fd{-1};
-  std::string compacted_io_buf{};
   uint64_t compacted_write_off{0};
-  std::string tmp_path{};
-  int tmp_fd{-1};
-  bool checkpoint_committed{false};
-  Vec<DiskFixup> disk_fixups{};
   std::unique_ptr<SpillStore> fixup_spill{};
   SpillSegmentId fixup_spill_seg{kInvalidSpillSegmentId};
   uint64_t spilled_fixup_count{0};
   size_t peak_fixup_entries{0};
+  Vec<std::pair<page_id_t, page_id_t>> free_ranges_snap{};
+  Vec<std::pair<page_id_t, LsmTreeState*>> raw_trees{};
+  Vec<TreeCkptState> tree_ckpts{};
+  Vec<DiskFixup> disk_fixups{};
+  std::string compacted_io_buf{};
+  std::string tmp_path{};
   std::string fixup_io_buf{};
+  std::mutex compacted_lsm_mu{};
+  int compacted_lsm_fd{-1};
+  int compacted_fd{-1};
+  int tmp_fd{-1};
+  bool any_evicted{false};
+  bool streamed_dirty_write{false};
+  bool has_open_blocks_file{false};
+  bool use_disk_blocks{false};
+  bool compacted_blocks{false};
+  bool use_lsm_disk{false};
+  bool checkpoint_committed{false};
   static void EncodeFixupBatch(std::span<const DiskFixup> fixups,
                                std::string* out) {
     out->clear();

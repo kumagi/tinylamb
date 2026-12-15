@@ -1381,7 +1381,7 @@ void AppendHulls(const vector<ExprVec>& all, RelSpan rels, auto&& push) {
       hi_a.Merge(hi, -1);
     }
     auto emit = [&](const HullAcc& a, const HullAcc& o, BO inc, BO exc) {
-      if (a.all && (a.diff || o.all)) {
+      if (a.all && a.val.has_value() && (a.diff || o.all)) {
         push(BinExp(rels[cand.rel].ColExpr(cand.slot), a.val->inc ? inc : exc,
                     ConstantValueExp(a.val->v)));
       }

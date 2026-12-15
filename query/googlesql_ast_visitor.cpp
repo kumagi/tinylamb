@@ -740,8 +740,8 @@ Status ApplyWrapperLimitOffset(const Node& lo, SelectStatement* s) {
   if (HasWithTies(lo)) {
     s->SetWithTies(true);
   }
-  if (const Node* ln = lo.Child("Limit")) {
-    if (const Node* c = FirstChildExcept(*ln, {"Location", "Hint"});
+  if (const Node* limit_node = lo.Child("Limit")) {
+    if (const Node* c = FirstChildExcept(*limit_node, {"Location", "Hint"});
         c != nullptr && c->kind != "LimitAll") {
       ASSIGN_OR_RETURN(size_t, lim, ParseWrapperBound(*c, "LIMIT", false));
       s->SetLimit(lim);
@@ -1272,11 +1272,12 @@ StatusOr<SelectSource> VisitTableSource(const Node& node, JoinType join_type,
     return AstErr("unsupported table source " + node.kind);
   }
 
-  RETURN_IF_FAIL(SetFrom(apply_pivot_or_unpivot(std::move(source)), &source));
+  ASSIGN_OR_RETURN(SelectSource, updated,
+                   apply_pivot_or_unpivot(std::move(source)));
   if (const Node* sample = node.Child("SampleClause")) {
-    RETURN_IF_FAIL(SetFrom(VisitTableSample(*sample), &source.sample));
+    RETURN_IF_FAIL(SetFrom(VisitTableSample(*sample), &updated.sample));
   }
-  return source;
+  return updated;
 }
 
 Status AppendSources(const Node& node, JoinType incoming, Expression condition,
@@ -1502,8 +1503,9 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
       ASSIGN_OR_RETURN(
           const Node*, lo,
           ReqChildAst(p, "LimitOffset", "pipe LIMIT without a clause"));
-      if (const Node* ln = lo->Child("Limit")) {
-        if (const Node* sub = FirstChildExcept(*ln, {"Location", "Hint"});
+      if (const Node* limit_node = lo->Child("Limit")) {
+        if (const Node* sub =
+                FirstChildExcept(*limit_node, {"Location", "Hint"});
             sub != nullptr && sub->kind != "LimitAll") {
           ASSIGN_OR_RETURN(size_t, lim,
                            ParseWrapperBound(*sub, "pipe LIMIT", false, false));
@@ -2201,7 +2203,7 @@ Status VisitGroupByClause(const Node& group, SelectStatement* stmt,
     const size_t total = size_t{1} << keys.size();
     for (size_t pop = keys.size() + 1; pop-- > 0;) {
       for (size_t mask = total; mask-- > 0;) {
-        if (static_cast<size_t>(__builtin_popcountll(mask)) != pop) {
+        if (std::cmp_not_equal(__builtin_popcountll(mask), pop)) {
           continue;
         }
         ExprVec set;
@@ -2580,8 +2582,8 @@ StatusOr<SelectPtr> VisitQuery(const Node& query) {
       return AstStatus(string(cl) +
                        " requires an integer literal in this engine");
     };
-    if (const Node* ln = lo->Child("Limit")) {
-      for (const auto& c : ln->children) {
+    if (const Node* limit_node = lo->Child("Limit")) {
+      for (const auto& c : limit_node->children) {
         if (IsTriviaOrHint(c->kind)) {
           continue;
         }

@@ -662,6 +662,9 @@ void ColumnVector::AppendSlice(const ColumnVector& source, size_t offset,
 
 void ColumnVector::AppendGatherFrom(const ColumnVector& source,
                                     const uint32_t* selection, size_t count) {
+  if (count == 0 || selection == nullptr) {
+    return;
+  }
   AppendIndexedFrom(source, 0, count, selection,
                     [selection](size_t i) { return selection[i]; });
 }

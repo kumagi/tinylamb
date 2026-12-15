@@ -28,11 +28,11 @@ namespace tinylamb::flock {
 
 inline constexpr int kMaxGrpcMessageBytes = 64 * 1024 * 1024;
 inline constexpr std::chrono::seconds kFlockRpcTimeout{300};
-inline Status Inv(std::string m) {
-  return StatusError(StatusCode::kInvalidArgument, std::move(m));
+inline Status Inv(const std::string& m) {
+  return StatusError(StatusCode::kInvalidArgument, m);
 }
-inline Status IoErr(std::string m) {
-  return StatusError(StatusCode::kIOError, std::move(m));
+inline Status IoErr(const std::string& m) {
+  return StatusError(StatusCode::kIOError, m);
 }
 inline Status Require(bool ok, const char* m) {
   return ok ? Status::kSuccess : Inv(m);
@@ -62,8 +62,7 @@ inline StatusOr<std::unique_ptr<proto::FlockNode::Stub>> NewFlockStub(
   args.SetMaxSendMessageSize(kMaxGrpcMessageBytes);
   using Creds = std::shared_ptr<grpc::ChannelCredentials>;
   ASSIGN_OR_RETURN(Creds, creds, BuildFlockChannelCredentials(ep, tls, &args));
-  return proto::FlockNode::NewStub(
-      grpc::CreateCustomChannel(ep, std::move(creds), args));
+  return proto::FlockNode::NewStub(grpc::CreateCustomChannel(ep, creds, args));
 }
 
 inline StatusCode MapGrpcErrorCode(const grpc::Status& st,
@@ -208,8 +207,11 @@ class FlockDomainFilter {
 
   void Add(int64_t key) {
     if (is_bloom_) {
-      ProbeBloom(key, bloom_.data(), nullptr);
-    } else if (exact_.insert(key); exact_.size() > kExactLimit) {
+      InsertBloom(key);
+      return;
+    }
+    exact_.insert(key);
+    if (exact_.size() > kExactLimit) {
       Promote();
     }
   }
@@ -218,14 +220,13 @@ class FlockDomainFilter {
       is_bloom_ = true;
       bloom_.assign(kBloomBytes, 0);
       for (int64_t k : exact_) {
-        ProbeBloom(k, bloom_.data(), nullptr);
+        InsertBloom(k);
       }
       exact_.clear();
     }
   }
   [[nodiscard]] bool Contains(int64_t key) const {
-    return is_bloom_ ? ProbeBloom(key, nullptr, bloom_.data())
-                     : exact_.contains(key);
+    return is_bloom_ ? QueryBloom(key) : exact_.contains(key);
   }
   [[nodiscard]] bool IsBloom() const { return is_bloom_; }
 
@@ -261,14 +262,28 @@ class FlockDomainFilter {
   }
 
  private:
-  static bool ProbeBloom(int64_t key, uint8_t* mut, const uint8_t* rd) {
-    uint64_t h = SplitMix64(static_cast<uint64_t>(key)), s = SplitMix64(h) | 1;
+  void InsertBloom(int64_t key) {
+    if (bloom_.size() < kBloomBytes) {
+      return;
+    }
+    uint64_t h = SplitMix64(static_cast<uint64_t>(key));
+    const uint64_t s = SplitMix64(h) | 1;
     for (int i = 0; i < 5; ++i, h += s) {
-      const size_t b = static_cast<size_t>(h % kBloomBits);
+      const auto b = static_cast<size_t>(h % kBloomBits);
       const auto m = static_cast<uint8_t>(1U << (b & 7));
-      if (mut != nullptr) {
-        mut[b >> 3] |= m;
-      } else if ((rd[b >> 3] & m) == 0) {
+      bloom_[b >> 3] |= m;
+    }
+  }
+  [[nodiscard]] bool QueryBloom(int64_t key) const {
+    if (bloom_.size() < kBloomBytes) {
+      return false;
+    }
+    uint64_t h = SplitMix64(static_cast<uint64_t>(key));
+    const uint64_t s = SplitMix64(h) | 1;
+    for (int i = 0; i < 5; ++i, h += s) {
+      const auto b = static_cast<size_t>(h % kBloomBits);
+      const auto m = static_cast<uint8_t>(1U << (b & 7));
+      if ((bloom_[b >> 3] & m) == 0) {
         return false;
       }
     }

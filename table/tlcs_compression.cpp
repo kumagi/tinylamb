@@ -93,14 +93,16 @@ class BitWriter {
     if (nb == 0) {
       return;
     }
-    const uint64_t m = (nb >= 64U) ? val : (val & ((uint64_t{1} << nb) - 1ULL));
+    nb = std::min(nb, 64U);
+    const uint64_t m = (nb == 64U) ? val : (val & ((uint64_t{1} << nb) - 1ULL));
     buf_ |= (m << n_);
     n_ += nb;
     if (n_ >= 64U) {
       AppendLe(out_, buf_);
       const unsigned spill = n_ - 64U;
       n_ = spill;
-      buf_ = (spill > 0) ? (m >> (nb - spill)) : 0ULL;
+      const unsigned shift = nb - spill;
+      buf_ = (spill > 0 && shift < 64U) ? (m >> shift) : 0ULL;
     }
   }
   void Finish() {

@@ -1196,12 +1196,12 @@ StatusOr<SelectSource> ExpandPivotSource(SelectSource base, const Node& pivot) {
   StrSet out_names;
   const string lower_pivot = Lower(pivot_col);
   for (const NamedExpression& named : base.query->SelectList()) {
-    const string ln = Lower(named.name);
-    if (ln != lower_pivot && !agg_cols.contains(ln)) {
+    const string lower_name = Lower(named.name);
+    if (lower_name != lower_pivot && !agg_cols.contains(lower_name)) {
       projections.emplace_back(named.name,
                                ColumnValueExp(ColumnName(named.name)));
       group_by.push_back(ColumnValueExp(ColumnName(named.name)));
-      out_names.insert(ln);
+      out_names.insert(lower_name);
     }
   }
 
@@ -1339,11 +1339,11 @@ StatusOr<SelectSource> ExpandUnpivotSource(const SelectSource& base,
     }
     ASSIGN_OR_RETURN(string, in_col, Path(*list->children[0]));
     string label = in_col;
-    if (const Node* ln = item->Child("UnpivotInItemLabel")) {
-      if (const Node* sn = ln->Child("StringLiteral")) {
+    if (const Node* label_node = item->Child("UnpivotInItemLabel")) {
+      if (const Node* sn = label_node->Child("StringLiteral")) {
         RETURN_IF_FAIL(SetFrom(DecodeString(*sn), &label));
-      } else if (!ln->children.empty()) {
-        label = ln->children[0]->detail;
+      } else if (!label_node->children.empty()) {
+        label = label_node->children[0]->detail;
       }
     }
     NamedVec sel;

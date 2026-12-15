@@ -103,6 +103,10 @@ TEST(PlanCacheOptTogglesTest, RuntimeOptimizerEnvVarsAffectToggleBits) {
         ::tinylamb::platform::UnsetEnv(n);
       }
     }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+    ScopedEnv(ScopedEnv&&) = delete;
+    ScopedEnv& operator=(ScopedEnv&&) = delete;
     ~ScopedEnv() {
       if (prev.has_value()) {
         ::tinylamb::platform::SetEnv(name.c_str(), prev->c_str(), 1);

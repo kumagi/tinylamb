@@ -217,7 +217,7 @@ void InvokeInto(const std::function<void(size_t)>& task, size_t index,
   }
 }
 
-struct TaskBatch {
+struct TaskBatch {  // NOLINT(clang-analyzer-optin.performance.Padding)
   static constexpr size_t kInlineWorkerSlots = 64;
 
   TaskBatch(const std::function<void(size_t)>& task_fn, size_t task_count)
@@ -439,7 +439,8 @@ class TaskScheduler {
   }
 
  private:
-  struct alignas(64) Worker {
+  struct alignas(64)
+      Worker {  // NOLINT(clang-analyzer-optin.performance.Padding)
     alignas(64) std::mutex mu;
     std::condition_variable cv;
     WorkerDeque deque;

@@ -2169,7 +2169,7 @@ CompiledScanFilter CompileScanFilter(const Exprs& predicates,
   CacheShard& shard = cache->shards[shard_idx];
   const uint64_t gen = ::tinylamb::platform::EnvGeneration();
   {
-    std::lock_guard<std::mutex> lk(shard.mu);
+    std::scoped_lock lk(shard.mu);
     if (shard.env_gen != gen || proc_budget.UnderMemoryPressure()) {
       shard.Clear(cache->total_charged);
       shard.env_gen = gen;
@@ -2218,7 +2218,7 @@ CompiledScanFilter CompileScanFilter(const Exprs& predicates,
   if (bytes > limit) {
     return filter;
   }
-  std::lock_guard<std::mutex> lk(shard.mu);
+  std::scoped_lock lk(shard.mu);
   if (shard.env_gen != gen || proc_budget.UnderMemoryPressure()) {
     shard.Clear(cache->total_charged);
     shard.env_gen = gen;

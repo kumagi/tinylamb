@@ -234,12 +234,12 @@ bool AggregationPlan::ContainsParameterSlots() const {
          std::ranges::any_of(aggregates_, has);
 }
 
-bool AggregationPlan::InstallParameterSlots(const std::vector<Value>& params,
-                                            size_t* cursor, Exprs* slots) {
+bool AggregationPlan::InstallParameterSlots(
+    const std::vector<Value>& parameters, size_t* cursor, Exprs* slots) {
   const auto col = [&](NamedExpression& x) {
     return CollectParameterSlots(&x.expression, slots);
   };
-  return child_->InstallParameterSlots(params, cursor, slots) &&
+  return child_->InstallParameterSlots(parameters, cursor, slots) &&
          std::ranges::all_of(group_keys_, col) &&
          std::ranges::all_of(aggregates_, col) &&
          (!having_ || CollectParameterSlots(&having_, slots));
@@ -267,23 +267,31 @@ std::string SortAggregatePlan::MemorySuffix() const {
          ", window=" + std::to_string(MergeWindowRows()) + ")";
 }
 
-bool SortAggregatePlan::IsOrderedBy(const Exprs& e, const Bools& a) const {
-  return DeliversAscendingNullsFirst(GroupKeys(), GetSchema(), e, a, nullptr);
+bool SortAggregatePlan::IsOrderedBy(const Exprs& expressions,
+                                    const Bools& ascending) const {
+  return DeliversAscendingNullsFirst(GroupKeys(), GetSchema(), expressions,
+                                     ascending, nullptr);
 }
-bool SortAggregatePlan::IsOrderedBy(const Exprs& e, const Bools& a,
-                                    const OptBools& nf) const {
-  return DeliversAscendingNullsFirst(GroupKeys(), GetSchema(), e, a, &nf);
+bool SortAggregatePlan::IsOrderedBy(const Exprs& expressions,
+                                    const Bools& ascending,
+                                    const OptBools& nulls_first) const {
+  return DeliversAscendingNullsFirst(GroupKeys(), GetSchema(), expressions,
+                                     ascending, &nulls_first);
 }
 
 std::string StreamAggregatePlan::MemorySuffix() const {
   return " (streaming, groups=1)";
 }
-bool StreamAggregatePlan::IsOrderedBy(const Exprs& e, const Bools& a) const {
-  return DeliversAscendingNullsFirst(GroupKeys(), GetSchema(), e, a, nullptr);
+bool StreamAggregatePlan::IsOrderedBy(const Exprs& expressions,
+                                      const Bools& ascending) const {
+  return DeliversAscendingNullsFirst(GroupKeys(), GetSchema(), expressions,
+                                     ascending, nullptr);
 }
-bool StreamAggregatePlan::IsOrderedBy(const Exprs& e, const Bools& a,
-                                      const OptBools& nf) const {
-  return DeliversAscendingNullsFirst(GroupKeys(), GetSchema(), e, a, &nf);
+bool StreamAggregatePlan::IsOrderedBy(const Exprs& expressions,
+                                      const Bools& ascending,
+                                      const OptBools& nulls_first) const {
+  return DeliversAscendingNullsFirst(GroupKeys(), GetSchema(), expressions,
+                                     ascending, &nulls_first);
 }
 
 }  // namespace tinylamb

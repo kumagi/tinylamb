@@ -23,7 +23,7 @@
 namespace tinylamb::cascades::rule_detail {
 
 template <typename T, typename... Ts>
-constexpr bool OneOf(T v, Ts... xs) {
+constexpr bool OneOf(const T& v, const Ts&... xs) {
   return ((v == xs) || ...);
 }
 template <typename R, typename T>
@@ -265,10 +265,10 @@ inline Expression Canon(const auto& v) {
 struct RuleBuilder {
   Memo& m;
   GroupId g;
-  GroupId Derive(const std::vector<std::string>& rels, std::string_view tag,
-                 LogicalExpression e,
-                 std::initializer_list<GroupId> forbid = {},
-                 bool inherit = false) const {
+  [[nodiscard]] GroupId Derive(const std::vector<std::string>& rels,
+                               std::string_view tag, LogicalExpression e,
+                               std::initializer_list<GroupId> forbid = {},
+                               bool inherit = false) const {
     const GroupId id = Has(e.children, kInvalidGroup)
                            ? kInvalidGroup
                            : m.EnsureDerivedGroup(rels, tag);
@@ -281,22 +281,24 @@ struct RuleBuilder {
     m.AddExpression(id, std::move(e));
     return id;
   }
-  GroupId DeriveSel(const std::vector<std::string>& rels, std::string_view pfx,
-                    GroupId c, const Expression& p,
-                    std::initializer_list<GroupId> forbid = {},
-                    bool inherit = false) const {
+  [[nodiscard]] GroupId DeriveSel(const std::vector<std::string>& rels,
+                                  std::string_view pfx, GroupId c,
+                                  const Expression& p,
+                                  std::initializer_list<GroupId> forbid = {},
+                                  bool inherit = false) const {
     return Derive(rels, std::string(pfx) + GroupIdsTag({c}) + p->ToString(),
                   MakeLE(LogicalOperator::kSelection, {c}, p), forbid, inherit);
   }
-  GroupId DeriveSel(std::string_view pfx, GroupId c,
-                    const Expression& p) const {
+  [[nodiscard]] GroupId DeriveSel(std::string_view pfx, GroupId c,
+                                  const Expression& p) const {
     return DeriveSel(m.Get(c).relations, pfx, c, p, {c}, /*inherit=*/true);
   }
-  GroupId DeriveBin(const std::vector<std::string>& rels, std::string_view pfx,
-                    LogicalOperator op, GroupId l, GroupId r,
-                    const std::optional<Expression>& pred,
-                    std::initializer_list<GroupId> forbid = {},
-                    bool inherit = true) const {
+  [[nodiscard]] GroupId DeriveBin(const std::vector<std::string>& rels,
+                                  std::string_view pfx, LogicalOperator op,
+                                  GroupId l, GroupId r,
+                                  const std::optional<Expression>& pred,
+                                  std::initializer_list<GroupId> forbid = {},
+                                  bool inherit = true) const {
     return Derive(rels,
                   std::string(pfx) + GroupIdsTag({l, r}) + PredicateTag(pred),
                   MakeBin(op, l, r, pred), forbid, inherit);

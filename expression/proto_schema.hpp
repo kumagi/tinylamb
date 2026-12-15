@@ -85,6 +85,9 @@ class ScopedComplianceEnumOrdering {
   ScopedComplianceEnumOrdering(const ScopedComplianceEnumOrdering&) = delete;
   ScopedComplianceEnumOrdering& operator=(const ScopedComplianceEnumOrdering&) =
       delete;
+  ScopedComplianceEnumOrdering(ScopedComplianceEnumOrdering&&) = delete;
+  ScopedComplianceEnumOrdering& operator=(ScopedComplianceEnumOrdering&&) =
+      delete;
 
  private:
   std::unique_ptr<ScopedComplianceEnumRanks> scope_;

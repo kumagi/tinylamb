@@ -379,9 +379,9 @@ TEST(DetailDirectCoverageTest, GroupedLowCardOrderedAggregateScalesWorkers) {
            "CREATE TABLE fact_null (lo_key INT64, val1 INT64) USING LSTABLE");
     ASSIGN_OR_ASSERT_FAIL(Table, ft, db->GetTable(ctx, "fact"));
     for (size_t i = 0; i < kFactRows; ++i) {
-      const int64_t k = static_cast<int64_t>((i * 7 + (i / 1024)) % 16);
+      const auto k = static_cast<int64_t>((i * 7 + (i / 1024)) % 16);
       const int64_t v1 = 900 + static_cast<int64_t>(i % 500);
-      const double v2 = static_cast<double>((i % 251) + 1) * 0.125 + 1e-7;
+      const double v2 = (static_cast<double>((i % 251) + 1) * 0.125) + 1e-7;
       ASSERT_SUCCESS(ft.Insert(ctx.txn_, Row({Value(k), Value(v1), Value(v2)}))
                          .GetStatus());
       if (v1 >= 1000) {
@@ -397,7 +397,7 @@ TEST(DetailDirectCoverageTest, GroupedLowCardOrderedAggregateScalesWorkers) {
           (i % 7 == 0)
               ? std::nullopt
               : std::optional<int64_t>(static_cast<int64_t>(i % 9) - 3);
-      const int64_t v1 = static_cast<int64_t>((i % 100) + 1);
+      const auto v1 = static_cast<int64_t>((i % 100) + 1);
       ASSERT_SUCCESS(
           nt.Insert(ctx.txn_, Row({k ? Value(*k) : Value(), Value(v1)}))
               .GetStatus());
@@ -456,7 +456,7 @@ TEST(DetailDirectCoverageTest, GroupedLowCardOrderedAggregateScalesWorkers) {
   ASSERT_EQ(rows_desc_4t.size(), expected_cnt_sum.size());
   ASSERT_EQ(rows_limit_4t.size(), 12U);
   for (size_t idx = 0; idx < rows_4t_a.size(); ++idx) {
-    const int64_t expected_k = static_cast<int64_t>(idx);
+    const auto expected_k = static_cast<int64_t>(idx);
     const auto [exp_cnt, exp_sum] = expected_cnt_sum.at(expected_k);
     const double exp_avg =
         expected_dbl_sum.at(expected_k) / static_cast<double>(exp_cnt);
@@ -507,7 +507,7 @@ TEST(DetailDirectCoverageTest, GroupedLowCardOrderedAggregateScalesWorkers) {
        }) {
     std::vector<std::optional<int64_t>> expected_order;
     if (nulls_first) {
-      expected_order.push_back(std::nullopt);
+      expected_order.emplace_back(std::nullopt);
     }
     if (asc) {
       for (int64_t k = -3; k <= 5; ++k) {
@@ -519,7 +519,7 @@ TEST(DetailDirectCoverageTest, GroupedLowCardOrderedAggregateScalesWorkers) {
       }
     }
     if (!nulls_first) {
-      expected_order.push_back(std::nullopt);
+      expected_order.emplace_back(std::nullopt);
     }
 
     TransactionContext ro = db->BeginReadOnlyContext();
@@ -569,13 +569,13 @@ TEST(DetailDirectCoverageTest, ParallelSumInt64OverflowFreeVsOrderSensitive) {
     ASSIGN_OR_ASSERT_FAIL(Table, ms, db->GetTable(ctx, "t_mixed_safe"));
     ASSIGN_OR_ASSERT_FAIL(Table, ss, db->GetTable(ctx, "t_same_sign_ov"));
     for (size_t i = 0; i < kLargeRows; ++i) {
-      const int64_t k = static_cast<int64_t>(i % 8);
+      const auto k = static_cast<int64_t>(i % 8);
       const int64_t v =
           ((i % 2 == 0) ? 1 : -1) * static_cast<int64_t>(1000 + (i % 500));
       ASSERT_SUCCESS(
           ms.Insert(ctx.txn_, Row({Value(k), Value(v)})).GetStatus());
       expected_mixed_safe[k] += v;
-      int64_t sv = static_cast<int64_t>(i % 100);
+      auto sv = static_cast<int64_t>(i % 100);
       if (k == 3 && i == 3) {
         sv = kMaxInt - 10;
       } else if (k == 3 && i == kLargeRows - 5) {

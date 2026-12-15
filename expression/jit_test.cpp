@@ -1626,19 +1626,22 @@ TEST(JitTest, SharedLlvmSingleflightParallelCompileAndBudgetReclaim) {
       jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
 
   for (size_t wid = 0; wid < kWorkers; ++wid) {
-    EXPECT_EQ(shared_out[wid], static_cast<int64_t>((wid + 1) * 19 + 5));
-    int64_t expected_distinct = static_cast<int64_t>(wid + 1);
+    EXPECT_EQ(shared_out[wid], static_cast<int64_t>(((wid + 1) * 19) + 5));
+    auto expected_distinct = static_cast<int64_t>(wid + 1);
     for (size_t k = 0; k <= wid; ++k) {
       expected_distinct += static_cast<int64_t>(101 + k);
     }
     EXPECT_EQ(distinct_out[wid], expected_distinct);
-    ASSERT_TRUE(held_progs[wid].has_value());
+    auto& held = held_progs[wid];
+    if (!held.has_value()) {
+      FAIL() << "held_progs[" << wid << "] missing";
+    }
     const std::array<int64_t, 1> a{static_cast<int64_t>(wid + 1)};
     const std::array<JitColumnInput, 1> a_col{{{.values = a.data()}}};
     int64_t v = 0;
     uint8_t n = 0;
     bool any_null = false;
-    EXPECT_TRUE(held_progs[wid]->Evaluate(a_col, 1, &v, &n, &any_null));
+    EXPECT_TRUE(held->Evaluate(a_col, 1, &v, &n, &any_null));
     EXPECT_EQ(v, expected_distinct);
   }
   for (auto& prog : held_progs) {
@@ -1745,15 +1748,17 @@ TEST(JitTest, BranchlessParameterizesInRangeDivAndModConstants) {
     GTEST_SKIP() << "LLVM JIT unavailable";
   }
   auto in2 = JitBranchlessProgram::Compile(make_in_range_bc(100, 110), schema);
-  ASSERT_TRUE(in2.has_value());
+  if (!in2.has_value()) {
+    FAIL() << "in2 failed to compile";
+  }
   auto div1 = JitBranchlessProgram::Compile(make_divmod_bc(true, 7), schema);
   auto div2 = JitBranchlessProgram::Compile(make_divmod_bc(true, -13), schema);
   auto mod1 = JitBranchlessProgram::Compile(make_divmod_bc(false, 7), schema);
   auto mod2 = JitBranchlessProgram::Compile(make_divmod_bc(false, 11), schema);
-  ASSERT_TRUE(div1.has_value());
-  ASSERT_TRUE(div2.has_value());
-  ASSERT_TRUE(mod1.has_value());
-  ASSERT_TRUE(mod2.has_value());
+  if (!div1.has_value() || !div2.has_value() || !mod1.has_value() ||
+      !mod2.has_value()) {
+    FAIL() << "div/mod failed to compile";
+  }
 
   const auto stats = JitBranchlessProgram::GetFastComposeStats();
   EXPECT_EQ(stats.stencil_misses, 3U);
@@ -1852,15 +1857,19 @@ TEST(JitTest, StageCachePreservesPerQueryReferencedColumns) {
   const auto pred2_bc = BytecodeCompiler::Compile(pred2, schema2);
   const auto v1_bc = BytecodeCompiler::Compile(outs1[0], schema1);
   const auto v2_bc = BytecodeCompiler::Compile(outs2[0], schema2);
-  ASSERT_TRUE(pred1_bc.has_value() && pred2_bc.has_value() &&
-              v1_bc.has_value() && v2_bc.has_value());
+  if (!pred1_bc.has_value() || !pred2_bc.has_value() || !v1_bc.has_value() ||
+      !v2_bc.has_value()) {
+    FAIL() << "bytecode compilation failed";
+  }
   const std::array<JitStageAggSpec, 1> agg1{
       {{.kind = JitStageAggKind::kSumInt64, .expr = &*v1_bc}}};
   const std::array<JitStageAggSpec, 1> agg2{
       {{.kind = JitStageAggKind::kSumInt64, .expr = &*v2_bc}}};
   auto fa1 = JitStageProgram::CompileFilterAggregate(&*pred1_bc, agg1, schema1);
   auto fa2 = JitStageProgram::CompileFilterAggregate(&*pred2_bc, agg2, schema2);
-  ASSERT_TRUE(fa1.has_value() && fa2.has_value());
+  if (!fa1.has_value() || !fa2.has_value()) {
+    FAIL() << "CompileFilterAggregate failed";
+  }
 
   EXPECT_EQ(fa1->ReferencedColumns(), (std::vector<uint16_t>{0, 3}));
   EXPECT_EQ(fa2->ReferencedColumns(), (std::vector<uint16_t>{1, 2}));

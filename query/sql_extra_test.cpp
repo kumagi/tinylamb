@@ -1696,6 +1696,8 @@ TEST_F(SqlUdfTest, ExplainGroupedPipelineReportsRealStagesAndRoute) {
     }
     ScopedExecEngineReset(const ScopedExecEngineReset&) = delete;
     ScopedExecEngineReset& operator=(const ScopedExecEngineReset&) = delete;
+    ScopedExecEngineReset(ScopedExecEngineReset&&) = delete;
+    ScopedExecEngineReset& operator=(ScopedExecEngineReset&&) = delete;
     ~ScopedExecEngineReset() {
       if (prev.has_value()) {
         ::tinylamb::platform::SetEnv("TINYLAMB_EXEC_ENGINE", prev->c_str(), 1);

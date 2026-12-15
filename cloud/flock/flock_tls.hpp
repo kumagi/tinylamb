@@ -25,7 +25,8 @@ struct FlockTlsOptions {
 
 namespace detail {
 [[nodiscard]] inline bool IsDigits(std::string_view s) noexcept {
-  return !s.empty() && s.find_first_not_of("0123456789") == s.npos;
+  return !s.empty() &&
+         s.find_first_not_of("0123456789") == std::string_view::npos;
 }
 [[nodiscard]] inline std::string_view ExtractHost(
     std::string_view ep) noexcept {
@@ -37,7 +38,7 @@ namespace detail {
   }
   if (ep.front() == '[') {
     const size_t c = ep.find(']');
-    if (c == ep.npos) {
+    if (c == std::string_view::npos) {
       return {};
     }
     const auto r = ep.substr(c + 1);
@@ -46,9 +47,9 @@ namespace detail {
                : std::string_view{};
   }
   const size_t f = ep.find(':'), l = ep.rfind(':');
-  return (f == ep.npos || f != l)     ? ep
-         : IsDigits(ep.substr(l + 1)) ? ep.substr(0, f)
-                                      : std::string_view{};
+  return (f == std::string_view::npos || f != l) ? ep
+         : IsDigits(ep.substr(l + 1))            ? ep.substr(0, f)
+                                                 : std::string_view{};
 }
 
 [[nodiscard]] inline bool IsLoopbackDottedQuad(std::string_view h) noexcept {
@@ -159,7 +160,9 @@ BuildFlockChannelCredentials(const std::string& ep, const FlockTlsOptions& tls,
       args->SetSslTargetNameOverride(tls.server_name_override);
     }
     auto c = grpc::SslCredentials(
-        {std::move(p[0]), std::move(p[2]), std::move(p[1])});
+        grpc::SslCredentialsOptions{.pem_root_certs = std::move(p[0]),
+                                    .pem_private_key = std::move(p[2]),
+                                    .pem_cert_chain = std::move(p[1])});
     return c ? StatusOr<std::shared_ptr<grpc::ChannelCredentials>>(std::move(c))
              : StatusError(StatusCode::kInvalidArgument, "bad client TLS");
   }

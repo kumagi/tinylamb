@@ -364,7 +364,9 @@ inline bool EscapedLikeMatch(std::string_view value, std::string_view pattern) {
     return s.valid ? s.stamp : uint64_t{0};
   });
   if (pattern.size() <= 4096) {
-    *victim = {CompiledLikePattern::Compile(pattern), ++clock, true};
+    *victim = {.compiled = CompiledLikePattern::Compile(pattern),
+               .stamp = ++clock,
+               .valid = true};
     return victim->compiled.Matches(value);
   }
   return CompiledLikePattern::Compile(pattern).Matches(value);

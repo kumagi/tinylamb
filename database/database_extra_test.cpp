@@ -2416,8 +2416,7 @@ size_t CountTlcsSidecars(const std::string& tlcs_path, std::string_view infix) {
 std::vector<char> ReadBinaryFile(const std::string& path) {
   std::ifstream in(path, std::ios::binary);
   EXPECT_TRUE(in.good()) << path;
-  return std::vector<char>(std::istreambuf_iterator<char>(in),
-                           std::istreambuf_iterator<char>());
+  return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
 }
 
 using ExpectedIndexedRows = std::map<int64_t, std::pair<int64_t, std::string>>;
@@ -2566,7 +2565,7 @@ void VerifyIndexedTableMatches(Database* db, std::string_view table_name,
   IndexScanIterator grp_it(tbl, tbl.GetIndex(1), ro.txn_, Value(int64_t{3}),
                            Value(int64_t{3}), /*ascending=*/true);
   for (; grp_it.IsValid(); ++grp_it) {
-    const Row r = *grp_it;
+    const Row& r = *grp_it;
     ASSERT_TRUE(r.IsValid());
     const int64_t id = r[0].value.int_value;
     const int64_t grp = r[1].value.int_value;

@@ -73,7 +73,8 @@ bool AffineCol(const Expr& e, const CN& tgt, int64_t* mult) {
   }
   const auto& b = e->AsBinaryExpression();
   const Value* rhs = b.Op() == BO::kMultiply ? BoundConst(b.Right()) : nullptr;
-  return rhs && rhs->type == VT::kInt64 && AffineCol(b.Left(), tgt, mult) &&
+  return rhs != nullptr && rhs->type == VT::kInt64 &&
+         AffineCol(b.Left(), tgt, mult) &&
          !__builtin_mul_overflow(*mult, rhs->value.int_value, mult);
 }
 
@@ -157,7 +158,7 @@ namespace plan_detail {
 bool IndexKeyPinned(const Vals& lo, const Vals& hi, size_t k) {
   return k < lo.size() && k < hi.size() && !lo[k].IsNull() && !hi[k].IsNull() &&
          lo[k] == hi[k] &&
-         !(lo[k].type == VT::kDouble && std::isnan(lo[k].value.double_value));
+         (lo[k].type != VT::kDouble || !std::isnan(lo[k].value.double_value));
 }
 
 bool IndexPrefixPinned(const Vals& lo, const Vals& hi, size_t n) {
@@ -330,11 +331,11 @@ FilterRangeMap ExtractFilterBounds(const Expr& pred, const Schema& sc,
     if (!conj) {
       continue;
     }
-    if (disjs && conj->Type() == TT::kBinaryExp &&
+    if (disjs != nullptr && conj->Type() == TT::kBinaryExp &&
         conj->AsBinaryExpression().Op() == BO::kOr) {
       disjs->push_back(conj);
     }
-    if (pts_out && conj->Type() == TT::kInExp) {
+    if (pts_out != nullptr && conj->Type() == TT::kInExp) {
       const auto& in = conj->AsInExpression();
       const int off = in.list_.empty() ? -1 : coff(in.child_);
       if (off < 0 ||
@@ -349,7 +350,7 @@ FilterRangeMap ExtractFilterBounds(const Expr& pred, const Schema& sc,
       bool ok = true;
       for (const Expr& item : in.list_) {
         const Value* pt = BoundConst(item);
-        if (!pt || pt->IsNull()) {
+        if (pt == nullptr || pt->IsNull()) {
           continue;
         }
         const auto b = BoundForCol(col, *pt);
@@ -383,7 +384,8 @@ FilterRangeMap ExtractFilterBounds(const Expr& pred, const Schema& sc,
     if (bin.Op() == BO::kLike && BoundConst(bin.Right()) != nullptr) {
       const int off = coff(bin.Left());
       const Value* pat = BoundConst(bin.Right());
-      if (off < 0 || !pat || pat->IsNull() || pat->type != VT::kVarChar) {
+      if (off < 0 || pat == nullptr || pat->IsNull() ||
+          pat->type != VT::kVarChar) {
         continue;
       }
       const Column& col = sc.GetColumn(ToSz(off));
@@ -406,7 +408,7 @@ FilterRangeMap ExtractFilterBounds(const Expr& pred, const Schema& sc,
     const bool on_r = IsCol(bin.Left()) && rc != nullptr;
     const Value* c =
         on_r ? rc : (IsCol(bin.Right()) ? BoundConst(bin.Left()) : nullptr);
-    const int off = c ? coff(on_r ? bin.Left() : bin.Right()) : -1;
+    const int off = c != nullptr ? coff(on_r ? bin.Left() : bin.Right()) : -1;
     if (const auto b = (off >= 0 && !c->IsNull())
                            ? BoundForCol(sc.GetColumn(ToSz(off)), *c)
                            : std::nullopt) {
@@ -469,7 +471,14 @@ std::vector<KeyRange> BuildIndexPointRanges(
       }
       return {};
     }
-    eq_vals.push_back(*it->second.min);
+    const std::optional<Value>& min_val = it->second.min;
+    if (!min_val.has_value()) {
+      if (eq_prefix_out != nullptr) {
+        *eq_prefix_out = std::move(eq_vals);
+      }
+      return {};
+    }
+    eq_vals.push_back(*min_val);
   }
   if (eq_prefix_out != nullptr) {
     *eq_prefix_out = eq_vals;
@@ -499,36 +508,38 @@ std::vector<KeyRange> BuildIndexPointRanges(
 
 }  // namespace plan_detail
 
-IndexScanPlan::IndexScanPlan(const Table& tbl, const Index& idx,
-                             const TableStatistics& ts, Vals beg, Vals end,
-                             bool asc, Expr where, Cols ord, bool lock,
-                             bool wait, size_t lim)
-    : table_(tbl),
-      index_(idx),
-      stats_(beg.empty() && end.empty()
+IndexScanPlan::IndexScanPlan(const Table& table, const Index& index,
+                             const TableStatistics& ts, Vals begin_key,
+                             Vals end_key, bool ascending, Expr where,
+                             Cols provided_order, bool lock_rows,
+                             bool wait_for_write_intent, size_t limit_hint)
+    : table_(table),
+      index_(index),
+      stats_(begin_key.empty() && end_key.empty()
                  ? ts
-                 : plan_detail::IndexRangeStats(ts, idx, beg, end)),
-      begin_key_(std::move(beg)),
-      end_key_(std::move(end)),
-      ascending_(asc),
-      lock_rows_(lock),
-      wait_for_write_intent_(wait),
-      limit_hint_(lim),
+                 : plan_detail::IndexRangeStats(ts, index, begin_key, end_key)),
+      begin_key_(std::move(begin_key)),
+      end_key_(std::move(end_key)),
+      ascending_(ascending),
+      lock_rows_(lock_rows),
+      wait_for_write_intent_(wait_for_write_intent),
+      limit_hint_(limit_hint),
       where_(std::move(where)),
-      provided_order_(std::move(ord)) {}
-IndexScanPlan::IndexScanPlan(const Table& tbl, const Index& idx,
+      provided_order_(std::move(provided_order)) {}
+IndexScanPlan::IndexScanPlan(const Table& table, const Index& index,
                              const TableStatistics& ts,
-                             std::vector<KeyRange> rs, bool asc, Expr where,
-                             Cols ord, bool lock, bool wait)
-    : table_(tbl),
-      index_(idx),
-      stats_(ts.ScaleCardinality(PointUnionRows(ts, idx, rs))),
-      point_ranges_(std::move(rs)),
-      ascending_(asc),
-      lock_rows_(lock),
-      wait_for_write_intent_(wait),
+                             std::vector<KeyRange> ranges, bool ascending,
+                             Expr where, Cols provided_order, bool lock_rows,
+                             bool wait_for_write_intent)
+    : table_(table),
+      index_(index),
+      stats_(ts.ScaleCardinality(PointUnionRows(ts, index, ranges))),
+      point_ranges_(std::move(ranges)),
+      ascending_(ascending),
+      lock_rows_(lock_rows),
+      wait_for_write_intent_(wait_for_write_intent),
       where_(std::move(where)),
-      provided_order_(std::move(ord)) {}
+      provided_order_(std::move(provided_order)) {}
 
 const Schema& IndexScanPlan::GetSchema() const { return table_.GetSchema(); }
 size_t IndexScanPlan::AccessRowCount() const { return EmitRowCount(); }
@@ -579,14 +590,14 @@ bool IndexScanPlan::DoubleKeyOrderIsSound() const noexcept {
           std::isfinite(lo.front().value.value.double_value));
 }
 
-bool IndexScanPlan::VarCharKeyOrderIsSound(size_t n) const noexcept {
+bool IndexScanPlan::VarCharKeyOrderIsSound(size_t expr_count) const noexcept {
   const auto& ks = index_.sc_.key_;
-  if (provided_order_.empty() || ks.empty() || n == 0) {
+  if (provided_order_.empty() || ks.empty() || expr_count == 0) {
     return true;
   }
   const Schema& sc = table_.GetSchema();
   const bool enums = HasComplianceEnumRanks();
-  const size_t lim = std::min(n, provided_order_.size());
+  const size_t lim = std::min(expr_count, provided_order_.size());
   if (!rg::all_of(std::views::iota(size_t{1}, lim), [&](size_t i) {
         const size_t p =
             plan_detail::FindIndexKeyPos(sc, index_, provided_order_[i]);
@@ -615,22 +626,25 @@ bool IndexScanPlan::VarCharKeyOrderIsSound(size_t n) const noexcept {
              : ok(begin_key_, end_key_);
 }
 
-bool IndexScanPlan::IsOrderedBy(const Exprs& e, const Bools& a) const {
-  return IsOrderedBy(e, a, {});
+bool IndexScanPlan::IsOrderedBy(const Exprs& expressions,
+                                const Bools& ascending) const {
+  return IsOrderedBy(expressions, ascending, {});
 }
-bool IndexScanPlan::IsOrderedBy(const Exprs& exprs, const Bools& asc,
-                                const OptBools& nf) const {
-  if (exprs.empty() || exprs.size() != asc.size()) {
+bool IndexScanPlan::IsOrderedBy(const Exprs& expressions,
+                                const Bools& ascending,
+                                const OptBools& nulls_first) const {
+  if (expressions.empty() || expressions.size() != ascending.size()) {
     return false;
   }
   const Schema& sc = table_.GetSchema();
   const size_t skip = point_ranges_.empty()
                           ? plan_detail::IndexPinnedSkip(sc, index_, begin_key_,
-                                                         end_key_, exprs)
+                                                         end_key_, expressions)
                           : 0;
-  const size_t rem = exprs.size() - skip;
+  const size_t rem = expressions.size() - skip;
   return rem == 0 ||
-         (OrderMatches(provided_order_, ascending_, exprs, asc, nf, skip, sc) &&
+         (OrderMatches(provided_order_, ascending_, expressions, ascending,
+                       nulls_first, skip, sc) &&
           DoubleKeyOrderIsSound() && VarCharKeyOrderIsSound(rem) &&
           rg::none_of(std::views::iota(size_t{0}, rem), [&](size_t i) {
             const int off = sc.Offset(provided_order_[i]);
@@ -669,25 +683,26 @@ std::string IndexSkipScanPlan::ToString() const { return "IndexSkipScan"; }
 bool IndexScanPlan::ContainsParameterSlots() const {
   return ContainsParameterSlot(where_);
 }
-bool IndexScanPlan::InstallParameterSlots(const Vals&, size_t*, Exprs* slots) {
+bool IndexScanPlan::InstallParameterSlots(const Vals& /*parameters*/,
+                                          size_t* /*cursor*/, Exprs* slots) {
   return CollectParameterSlots(&where_, slots);
 }
 
-ReboundIndexKeys ReboundIndexKeysFromPredicate(const Expr& pred,
-                                               const Schema& sc,
-                                               const Index& idx,
+ReboundIndexKeys ReboundIndexKeysFromPredicate(const Expr& predicate,
+                                               const Schema& schema,
+                                               const Index& index,
                                                bool want_points) {
   ReboundIndexKeys keys;
-  if (!pred) {
+  if (!predicate) {
     return keys;
   }
   std::unordered_map<slot_t, Vals> pts_map;
   const auto ranges = plan_detail::ExtractFilterBounds(
-      pred, sc, want_points ? &pts_map : nullptr);
-  const auto& ks = idx.sc_.key_;
+      predicate, schema, want_points ? &pts_map : nullptr);
+  const auto& ks = index.sc_.key_;
   if (want_points) {
     keys.point_ranges =
-        plan_detail::BuildIndexPointRanges(idx, ranges, pts_map, false);
+        plan_detail::BuildIndexPointRanges(index, ranges, pts_map, false);
     return keys;
   }
   for (const slot_t s : ks) {

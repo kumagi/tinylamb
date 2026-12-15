@@ -3267,9 +3267,9 @@ TEST_F(PageManagerTest, OutOfLineFdCacheLruBoundsInvalidationAndDirSync) {
     uint32_t crc = 0;
     ASSIGN_OR_ASSERT_FAIL(
         OutOfLineValueId, id,
-        store.StagePendingValue(static_cast<txn_id_t>(i + 1), payload, 1024,
+        store.StagePendingValue(static_cast<txn_id_t>(i) + 1, payload, 1024,
                                 &chunks, &crc));
-    store.CommitTxn(static_cast<txn_id_t>(i + 1));
+    store.CommitTxn(static_cast<txn_id_t>(i) + 1);
     ids.push_back(id);
     payloads.push_back(std::move(payload));
   }
@@ -3357,7 +3357,9 @@ TEST_F(PageManagerTest, ShardedBlocksConcurrentAccessAndCheckpoint) {
           break;
         }
       }
-      (void)rtxn.PreCommit();
+      if (rtxn.PreCommit() != Status::kSuccess) {
+        failed.store(true, std::memory_order_relaxed);
+      }
     });
   }
   for (int ck = 0; ck < 4; ++ck) {
@@ -3983,6 +3985,7 @@ TEST_F(PageManagerTest,
         pm_->BeginColumnarStubReplacement(p1, {p1}, {2, 3, 4},
                                           logger_->BufferedLSN() + 10));
     PageManager::ColumnarStubInstallGuard moved(std::move(guard));
+    // NOLINTNEXTLINE(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
     EXPECT_FALSE(guard.Active());
     ASSERT_TRUE(moved.Active());
     ASSERT_EQ(moved.InstalledPids().size(), 3U);
@@ -4125,6 +4128,12 @@ TEST_F(PageManagerTest, OutOfLineSpilledPendingValuesPackCoalescedAndVerify) {
   struct Cleanup {
     std::string prefix;
     bool prev_always_spill{false};
+    Cleanup(std::string p, bool prev)
+        : prefix(std::move(p)), prev_always_spill(prev) {}
+    Cleanup(const Cleanup&) = delete;
+    Cleanup& operator=(const Cleanup&) = delete;
+    Cleanup(Cleanup&&) = delete;
+    Cleanup& operator=(Cleanup&&) = delete;
     ~Cleanup() {
       ProcessMemoryBudget::Global().SetTestAlwaysSpill(prev_always_spill);
       std::error_code ec;
@@ -4134,7 +4143,7 @@ TEST_F(PageManagerTest, OutOfLineSpilledPendingValuesPackCoalescedAndVerify) {
         }
       }
     }
-  } cleanup{base, ProcessMemoryBudget::Global().AlwaysSpillEnabled()};
+  } cleanup(base, ProcessMemoryBudget::Global().AlwaysSpillEnabled());
   ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);
   OutOfLineStore store(base);
   store.SetSegmentCapacity(8192);
@@ -4146,9 +4155,9 @@ TEST_F(PageManagerTest, OutOfLineSpilledPendingValuesPackCoalescedAndVerify) {
     uint32_t crc = 0;
     ASSIGN_OR_ASSERT_FAIL(
         OutOfLineValueId, id,
-        store.StagePendingValue(static_cast<txn_id_t>(i + 1), payload, 1024,
+        store.StagePendingValue(static_cast<txn_id_t>(i) + 1, payload, 1024,
                                 &chunks, &crc));
-    store.CommitTxn(static_cast<txn_id_t>(i + 1));
+    store.CommitTxn(static_cast<txn_id_t>(i) + 1);
     ids.push_back(id);
     payloads.push_back(std::move(payload));
   }
@@ -4172,6 +4181,11 @@ TEST_F(PageManagerTest, OutOfLineCompactForGcAllowsConcurrentReadersAndVerify) {
   const std::string base = "ool_gc_concurrent_" + RandomString();
   struct Cleanup {
     std::string prefix;
+    explicit Cleanup(std::string p) : prefix(std::move(p)) {}
+    Cleanup(const Cleanup&) = delete;
+    Cleanup& operator=(const Cleanup&) = delete;
+    Cleanup(Cleanup&&) = delete;
+    Cleanup& operator=(Cleanup&&) = delete;
     ~Cleanup() {
       std::error_code ec;
       for (const auto& entry : std::filesystem::directory_iterator(".", ec)) {
@@ -4180,7 +4194,7 @@ TEST_F(PageManagerTest, OutOfLineCompactForGcAllowsConcurrentReadersAndVerify) {
         }
       }
     }
-  } cleanup{base};
+  } cleanup(base);
   OutOfLineStore store(base);
   store.SetSegmentCapacity(4096);
   std::vector<OutOfLineValueId> ids;
@@ -4190,9 +4204,9 @@ TEST_F(PageManagerTest, OutOfLineCompactForGcAllowsConcurrentReadersAndVerify) {
     uint32_t chunks = 0;
     uint32_t crc = 0;
     ASSIGN_OR_ASSERT_FAIL(OutOfLineValueId, id,
-                          store.StagePendingValue(static_cast<txn_id_t>(i + 1),
+                          store.StagePendingValue(static_cast<txn_id_t>(i) + 1,
                                                   payload, 800, &chunks, &crc));
-    store.CommitTxn(static_cast<txn_id_t>(i + 1));
+    store.CommitTxn(static_cast<txn_id_t>(i) + 1);
     ids.push_back(id);
     payloads.push_back(std::move(payload));
   }
@@ -4203,6 +4217,7 @@ TEST_F(PageManagerTest, OutOfLineCompactForGcAllowsConcurrentReadersAndVerify) {
   std::atomic<bool> stop{false};
   std::atomic<int> failures{0};
   std::vector<std::thread> readers;
+  readers.reserve(2);
   for (int r = 0; r < 2; ++r) {
     readers.emplace_back([&, r] {
       const size_t target_idx = r == 0 ? 0 : 7;
@@ -4243,10 +4258,11 @@ TEST_F(PageManagerTest,
   {
     Transaction seed = tm_->Begin();
     for (int i = 0; i < 40; ++i) {
-      char buf[16];
-      std::snprintf(buf, sizeof(buf), "k_%03d", i);
+      std::array<char, 16> buf{};
+      const int n = std::snprintf(buf.data(), buf.size(), "k_%03d", i);
+      ASSERT_GT(n, 0);
       ASSERT_SUCCESS(
-          pm_->LsmInsert(seed, kTree, buf, "v_" + std::to_string(i)));
+          pm_->LsmInsert(seed, kTree, buf.data(), "v_" + std::to_string(i)));
     }
     ASSERT_SUCCESS(seed.PreCommit());
   }

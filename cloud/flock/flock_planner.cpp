@@ -211,16 +211,16 @@ std::string FormatSqlExpr(const Expression& expr) {
     case TypeTag::kUnaryExp: {
       const auto& u = expr->AsUnaryExpression();
       using U = UnaryOperation;
-      static constexpr std::tuple<U, const char*, const char*> kOps[]{
-          {U::kIsNull, "(", " IS NULL)"},
-          {U::kIsNotNull, "(", " IS NOT NULL)"},
-          {U::kIsTrue, "(", " IS TRUE)"},
-          {U::kIsNotTrue, "(", " IS NOT TRUE)"},
-          {U::kIsFalse, "(", " IS FALSE)"},
-          {U::kIsNotFalse, "(", " IS NOT FALSE)"},
-          {U::kNot, "(NOT ", ")"},
-          {U::kMinus, "(-", ")"},
-          {U::kBitwiseNot, "(~", ")"}};
+      static constexpr std::array<std::tuple<U, const char*, const char*>, 9>
+          kOps{{{U::kIsNull, "(", " IS NULL)"},
+                {U::kIsNotNull, "(", " IS NOT NULL)"},
+                {U::kIsTrue, "(", " IS TRUE)"},
+                {U::kIsNotTrue, "(", " IS NOT TRUE)"},
+                {U::kIsFalse, "(", " IS FALSE)"},
+                {U::kIsNotFalse, "(", " IS NOT FALSE)"},
+                {U::kNot, "(NOT ", ")"},
+                {U::kMinus, "(-", ")"},
+                {U::kBitwiseNot, "(~", ")"}}};
       for (const auto& [op, pre, suf] : kOps) {
         if (u.Op() == op) {
           return std::string(pre) + FormatSqlExpr(u.Child()) + suf;
@@ -290,7 +290,7 @@ bool HasColumn(const proto::TableMeta& m, const std::string& col,
   if (it == m.columns().end()) {
     return false;
   }
-  if (canon) {
+  if (canon != nullptr) {
     *canon = *it;
   }
   return true;
@@ -336,7 +336,10 @@ StatusOr<ResolvedCol> ResolveCol(const ColumnName& cn,
       continue;
     }
     if (std::string canon; HasColumn(*scope[i].meta, cn.name, &canon)) {
-      out = {i, scope[i].alias, scope[i].meta->name(), std::move(canon)};
+      out = ResolvedCol{.scope_idx = i,
+                        .alias = scope[i].alias,
+                        .table = scope[i].meta->name(),
+                        .col = std::move(canon)};
       ++matches;
     }
   }
@@ -431,7 +434,7 @@ struct RefScanner {
       if (!src.table.empty() && !src.query) {
         if (auto it = tables.find(AsciiToLower(src.table));
             it != tables.end() &&
-            (!drive_meta || it->second.rows() > drive_meta->rows())) {
+            (drive_meta == nullptr || it->second.rows() > drive_meta->rows())) {
           drive_src = &src;
           drive_meta = &it->second;
         }
@@ -532,7 +535,7 @@ bool TryCompilePartialAggregate(const std::string& sql,
                      : kind == A::kMax ? "MAX"
                                        : nullptr;
     const bool is_star = IsCountStar(expr);
-    if (!fn || agg.Distinct() || agg.NeedsGroupContext() ||
+    if (fn == nullptr || agg.Distinct() || agg.NeedsGroupContext() ||
         agg.HasWhereFilter() || (!is_star && !resolve(agg.Child(), &rc))) {
       return false;
     }
@@ -796,8 +799,8 @@ StatusOr<proto::QueryPlan> FlockPlanner::CompileJoinPlan(
   jp->set_probe_types(types[probe_idx]);
   jp->set_strategy(bcast ? "broadcast" : "shuffle");
   jp->set_count_only(count_only);
-  jp->set_estimated_build_bytes(bytes[build_idx] +
-                                (96 + 32 * cols[build_idx].size()) * bm.rows());
+  jp->set_estimated_build_bytes(
+      bytes[build_idx] + ((96 + (32 * cols[build_idx].size())) * bm.rows()));
   jp->set_build_rows(bm.rows());
   jp->set_probe_rows(pm.rows());
   for (const auto& [side, col] : proj_refs) {

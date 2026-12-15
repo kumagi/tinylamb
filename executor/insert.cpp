@@ -546,21 +546,19 @@ class InsertRunner {
       : target(target_in),
         txn(txn_in),
         src(src_in),
-        mode(mode_in),
-        enforce_pk(enforce_pk_in),
         assert_rows_modified(assert_rows_in),
         fk_checks(fk_checks_in),
         ref_checks(ref_checks_in),
         upsert_offsets(upsert_offsets_in),
         on_conflict(on_conflict_in),
         returning_projs(returning_projs_in),
-        returning_rows(returning_rows_in) {}
+        returning_rows(returning_rows_in),
+        mode(mode_in),
+        enforce_pk(enforce_pk_in) {}
 
   Table* target;
   Transaction* txn;
   ExecutorBase* src;
-  InsertExecutionMode mode;
-  bool enforce_pk;
   int64_t assert_rows_modified;
   const std::vector<ForeignKeyCheck>& fk_checks;
   const std::vector<ReferencedByCheck>& ref_checks;
@@ -569,25 +567,27 @@ class InsertRunner {
   const std::vector<NamedExpression>& returning_projs;
   std::vector<Row>& returning_rows;
 
-  std::string target_name;
-  std::vector<size_t> key_offsets;
   QueryMemoryCharge pk_charge;
-  UniqueKeyTracker pk_tracker;
-  bool track_batch_keys{false};
-  std::unordered_set<std::string> batch_keys;
-  std::vector<ForeignKeyCounts> fk_counts;
-  bool has_self_ref_fk{false};
-  std::vector<Row> mat_rows;
   QueryMemoryCharge mat_charge;
-  bool use_mat_rows{false};
-  bool has_on_conflict{false};
-  Schema target_qual_schema;
-  Schema excluded_qual_schema;
-  std::vector<UniqueKeyTracker> conflict_trackers;
-  std::vector<const Index*> non_target_unique;
-  bool pk_covered{false};
   uint64_t step_count{0};
   int64_t insertion_count{0};
+  std::vector<size_t> key_offsets;
+  std::vector<ForeignKeyCounts> fk_counts;
+  std::vector<Row> mat_rows;
+  std::vector<UniqueKeyTracker> conflict_trackers;
+  std::vector<const Index*> non_target_unique;
+  std::string target_name;
+  std::unordered_set<std::string> batch_keys;
+  Schema target_qual_schema;
+  Schema excluded_qual_schema;
+  UniqueKeyTracker pk_tracker;
+  InsertExecutionMode mode;
+  bool enforce_pk;
+  bool track_batch_keys{false};
+  bool has_self_ref_fk{false};
+  bool use_mat_rows{false};
+  bool has_on_conflict{false};
+  bool pk_covered{false};
   bool wrote_any{false};
 
   bool IsSelf(const Table* other) const {

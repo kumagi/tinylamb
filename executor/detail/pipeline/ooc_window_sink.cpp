@@ -280,6 +280,10 @@ class SegmentRowWriter {
     }
   }
 
+  SegmentRowWriter(const SegmentRowWriter&) = delete;
+  SegmentRowWriter& operator=(const SegmentRowWriter&) = delete;
+  SegmentRowWriter(SegmentRowWriter&&) = delete;
+  SegmentRowWriter& operator=(SegmentRowWriter&&) = delete;
   ~SegmentRowWriter() {
     if (cache_.has_value()) {
       cache_->ReleaseAll();
@@ -312,7 +316,7 @@ class SegmentRowWriter {
     const size_t row_bytes = EstimateRowMemoryBytes(row);
     bool reserved = false;
     RETURN_IF_FAIL(EnsureCapacityForRow(row_bytes, &reserved));
-    const Status st = RunAllocSafeWithRollback(
+    Status st = RunAllocSafeWithRollback(
         [&]() -> Status {
           pending_.push_back(std::forward<R>(row));
           return Status::kSuccess;
@@ -348,7 +352,9 @@ class SegmentRowWriter {
       }
       if (!pending_.empty()) {
         RETURN_IF_FAIL(FlushBlock());
-        *reserved_out = cache_->Reserve(row_bytes);
+        if (cache_.has_value()) {
+          *reserved_out = cache_->Reserve(row_bytes);
+        }
       }
     }
     return Status::kSuccess;
@@ -1815,8 +1821,9 @@ class StreamingWindowAggState {
                                static_cast<uint64_t>(v.value.int_value))
                          : static_cast<platform::Int128>(v.value.int_value);
       const platform::Int128 next = prior + input;
-      if (next < 0 || next > static_cast<platform::Int128>(
-                                 std::numeric_limits<uint64_t>::max())) {
+      constexpr auto kMaxU64 =
+          static_cast<platform::Int128>(std::numeric_limits<uint64_t>::max());
+      if (next < 0 || next > kMaxU64) {
         return StatusError(SC::kIsInfinity, "uint64 overflow in SUM");
       }
       s_.sum_is_uint64 = true;
@@ -1861,6 +1868,10 @@ class SlidingMinMax {
                 "Sliding window MIN/MAX state exceeds operator memory budget",
         } {}
 
+  SlidingMinMax(const SlidingMinMax&) = delete;
+  SlidingMinMax& operator=(const SlidingMinMax&) = delete;
+  SlidingMinMax(SlidingMinMax&&) = delete;
+  SlidingMinMax& operator=(SlidingMinMax&&) = delete;
   ~SlidingMinMax() { Reset(); }
 
   void Reset() noexcept {
@@ -3256,8 +3267,8 @@ class SkewCallStream {
                                   .collation = Collation::kNone}});
   }
 
-  [[nodiscard]] StatusOr<int64_t> ValidateLagLeadOffsetVal(const Value& ov,
-                                                           bool is_lead) const {
+  [[nodiscard]] static StatusOr<int64_t> ValidateLagLeadOffsetVal(
+      const Value& ov, bool is_lead) {
     return ValidateIntOffsetValue(
         ov,
         is_lead ? "The offset to the function LEAD must not be null"
@@ -4201,12 +4212,11 @@ class SkewCallStream {
           row_vals.reserve((distinct ? 3 : 2) + call_.inner_order_by.size());
           if (distinct) {
             row_vals.push_back(relational_detail::CanonicalDistinctValue(val));
+            row_vals.emplace_back(seq++);
+            row_vals.push_back(std::move(val));
           } else {
             row_vals.push_back(std::move(val));
-          }
-          row_vals.emplace_back(seq++);
-          if (distinct) {
-            row_vals.push_back(std::move(val));
+            row_vals.emplace_back(seq++);
           }
           RETURN_IF_FAIL(append_order_keys(r, &row_vals));
           return sorter1.AddRow(Row(std::move(row_vals)));
@@ -4825,6 +4835,10 @@ class WindowBufferedSource final : public PipelineSource {
         num_outputs_(num_outputs),
         label_(std::move(label)) {}
 
+  WindowBufferedSource(const WindowBufferedSource&) = delete;
+  WindowBufferedSource& operator=(const WindowBufferedSource&) = delete;
+  WindowBufferedSource(WindowBufferedSource&&) = delete;
+  WindowBufferedSource& operator=(WindowBufferedSource&&) = delete;
   ~WindowBufferedSource() override {
     std::vector<Row>().swap(rows_);
     if (grant_cache_.has_value()) {
@@ -4846,8 +4860,8 @@ class WindowBufferedSource final : public PipelineSource {
     worker_cursors_.assign(wcount, WorkerCursor{});
     for (size_t w = 0; w < wcount; ++w) {
       worker_cursors_[w] = WorkerCursor{
-          .next_row = start_idx + (rem * w) / wcount,
-          .end_row = start_idx + (rem * (w + 1)) / wcount,
+          .next_row = start_idx + ((rem * w) / wcount),
+          .end_row = start_idx + ((rem * (w + 1)) / wcount),
       };
     }
     return Status::kSuccess;
@@ -5142,7 +5156,11 @@ StatusOr<std::unique_ptr<SkewCallStream>> OpenSkewLastCallStream(
     const OocWindowSink::SpecGroup& group, size_t budget_bytes,
     SpillSegmentId* active_seg_out) {
   *active_seg_out = raw_seg;
-  QueryMemoryGrant* grant_ptr = ctx != nullptr ? &ctx->grant : nullptr;
+  if (ctx == nullptr) {
+    return StatusError(SC::kInvalidArgument,
+                       "missing pipeline context in skew");
+  }
+  QueryMemoryGrant* grant_ptr = &ctx->grant;
   if (group.calls.empty()) {
     return StatusError(SC::kUnknown, "empty spec group in skew");
   }
@@ -5452,7 +5470,7 @@ Status DrainSortedGroupIntoSorter(
     PipelineContext& ctx, const Schema& input_schema, size_t input_width,
     size_t base_width, ExternalSorter* src_sorter,
     const OocWindowSink::SpecGroup& cur_group, size_t budget_bytes,
-    std::shared_ptr<std::atomic<bool>> runtime_spilled,
+    const std::shared_ptr<std::atomic<bool>>& runtime_spilled,
     const std::shared_ptr<std::atomic<uint64_t>>& runtime_partitions,
     const std::shared_ptr<std::atomic<size_t>>& runtime_peak_resident_rows,
     const std::optional<OocWindowSink::SpecGroup>& next_group,
@@ -5709,7 +5727,7 @@ struct OocWindowSink::RowNumberTopKState {
 
     void Reserve(size_t expected) {
       size_t cap = 16;
-      const size_t target = (expected * 10) / 7 + 8;
+      const size_t target = ((expected * 10) / 7) + 8;
       while (cap < target) {
         cap <<= 1;
       }
@@ -5946,10 +5964,10 @@ struct OocWindowSink::RowNumberTopKState {
 
   PartHeap* LookupOrCreateIntPart(int64_t kv, bool allow_dense) {
     if (allow_dense && !dense_part_active && flat_int_part_map.count == 0) {
-      if (kv >= 0 && static_cast<uint64_t>(kv) < kDensePartSpan) {
+      if (kv >= 0 && std::cmp_less(kv, kDensePartSpan)) {
         dense_part_base = 0;
       } else {
-        constexpr int64_t kQuarter = static_cast<int64_t>(kDensePartSpan / 4);
+        constexpr auto kQuarter = static_cast<int64_t>(kDensePartSpan / 4);
         dense_part_base = (kv >= std::numeric_limits<int64_t>::min() + kQuarter)
                               ? (kv - kQuarter)
                               : kv;
@@ -6240,7 +6258,7 @@ Status OocWindowSink::Init(PipelineContext* ctx, size_t worker_count) {
     st->limit = *row_number_limit_;
     st->input_width = input_schema_.ColumnCount();
     st->base_cols = st->input_width + outputs_.size();
-    st->group = &groups_[0];
+    st->group = groups_.data();
     st->order_specs.reserve(groups_[0].order_by.size());
     for (const WindowOrderTerm& t : groups_[0].order_by) {
       st->order_specs.emplace_back(t.ascending, t.nulls_first,
@@ -6588,13 +6606,13 @@ Status OocWindowSink::ConsumeRowNumberTopKState(
       const ValueType vt = col.Type();
       const bool int_like =
           ((vt == VT::kInt64 && !col.IsUnsigned()) || vt == VT::kDate);
-      if (col.IsHeterogeneous() || col.Size() != input.PhysicalSize()) {
-        st->DemoteSingleIntToGeneric();
-      } else if (vt == VT::kNull) {
+      const bool usable_col =
+          !col.IsHeterogeneous() && col.Size() == input.PhysicalSize();
+      if (usable_col && vt == VT::kNull) {
         fast_part_col = &col;
         fast_part_all_null = true;
         fast_part_has_nulls = true;
-      } else if (int_like &&
+      } else if (usable_col && int_like &&
                  (st->int_part_type == VT::kNull || st->int_part_type == vt)) {
         if (st->int_part_type == VT::kNull) {
           st->int_part_type = vt;

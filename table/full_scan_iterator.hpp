@@ -57,17 +57,17 @@ struct VarcharPeekCompare {
                     : (left <=> right);
   switch (op) {
     case BinaryOperation::kEquals:
-      return ord == 0;
+      return ord == std::strong_ordering::equal;
     case BinaryOperation::kNotEquals:
-      return ord != 0;
+      return ord != std::strong_ordering::equal;
     case BinaryOperation::kLessThan:
-      return ord < 0;
+      return ord == std::strong_ordering::less;
     case BinaryOperation::kLessThanEquals:
-      return ord <= 0;
+      return ord != std::strong_ordering::greater;
     case BinaryOperation::kGreaterThan:
-      return ord > 0;
+      return ord == std::strong_ordering::greater;
     case BinaryOperation::kGreaterThanEquals:
-      return ord >= 0;
+      return ord != std::strong_ordering::less;
     default:
       return false;
   }
@@ -290,7 +290,7 @@ class FullScanIterator : public IteratorBase {
   [[nodiscard]] bool TryEnterStubPage();
   [[nodiscard]] bool AdvanceFromStubPage();
   [[nodiscard]] bool StubBlockAllRowsMatch(const TlcsFile& tlcs,
-                                           uint32_t block_idx) const noexcept;
+                                           uint32_t block_idx) const;
   void GatherStubFilterCols(bool include_keep_cols,
                             std::vector<slot_t>* out) const;
   [[nodiscard]] bool EnsureStubBlockColumns(

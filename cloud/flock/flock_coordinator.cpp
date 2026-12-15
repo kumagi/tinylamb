@@ -165,19 +165,18 @@ StatusOr<QueryResult> FlockCoordinator::ExecutePlan(
     rpcs[r].rdr =
         stubs_[r]->PrepareAsyncExecuteQuery(&rpcs[r].ctx, rpcs[r].req, &cq);
     rpcs[r].rdr->StartCall();
-    rpcs[r].rdr->Finish(&rpcs[r].resp, &rpcs[r].grpc_st,
-                        reinterpret_cast<void*>(static_cast<uintptr_t>(r) + 1));
+    rpcs[r].rdr->Finish(&rpcs[r].resp, &rpcs[r].grpc_st, &rpcs[r]);
   }
 
   Status first_err = Status::kSuccess;
   void* tag = nullptr;
   bool cq_ok = false;
   for (uint32_t done = 0; done < n && cq.Next(&tag, &cq_ok); ++done) {
-    const auto idx =
-        static_cast<uint32_t>(reinterpret_cast<uintptr_t>(tag) - 1);
-    if (idx >= n) {
+    const auto* rpc = static_cast<const PendingRpc*>(tag);
+    if (rpc < rpcs.data() || rpc >= rpcs.data() + n) {
       continue;
     }
+    const auto idx = static_cast<uint32_t>(rpc - rpcs.data());
     rpcs[idx].done = true;
     if (first_err.ok() && (!rpcs[idx].grpc_st.ok() || !rpcs[idx].resp.ok())) {
       first_err =

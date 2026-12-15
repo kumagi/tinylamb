@@ -198,7 +198,7 @@ double ComputeFullScanLocalCost(const Table& tbl, const TS& st,
   const double wscale = std::clamp(std::sqrt(ToD(tb) / 32.0), 1.0, 4.0);
   const double ratio = std::clamp(ToD(rb) / ToD(tb), 0.1, 1.0);
   const auto tlcs = tbl.GetBackingTlcsStore();
-  const double pfac = tlcs ? (0.15 + 0.85 * ratio) : (0.4 + 0.6 * ratio);
+  const double pfac = tlcs ? (0.15 + (0.85 * ratio)) : (0.4 + (0.6 * ratio));
   double tfac = tlcs ? 0.5 : 1.0;
   const uint32_t blks = tlcs ? tlcs->BlockCount() : 0;
   if (const auto& peeks = base.PeekCompares(); blks > 0 && !peeks.empty()) {
@@ -221,14 +221,14 @@ double ComputeFullScanLocalCost(const Table& tbl, const TS& st,
   }
   const double dfac =
       dop <= 1 ? 1.0 : std::max(0.75, 1.0 / (1.0 + 0.08 * ToD(dop - 1)));
-  return 16.0 + ToD(access_rows) * wscale * pfac * tfac * dfac;
+  return 16.0 + (ToD(access_rows) * wscale * pfac * tfac * dfac);
 }
 
 bool ScanProjectionEnabled() {
   const char* raw = platform::GetEnv("TINYLAMB_SCAN_PROJECTION");
-  const std::string_view v(raw ? raw : "");
-  return !raw || (v != "0" && !IdentifierEquals(v, "false") &&
-                  !IdentifierEquals(v, "off"));
+  const std::string_view v(raw != nullptr ? raw : "");
+  return raw == nullptr || (v != "0" && !IdentifierEquals(v, "false") &&
+                            !IdentifierEquals(v, "off"));
 }
 bool JoinCardinalityDebug() {
   static const bool on =
@@ -542,7 +542,9 @@ std::optional<std::vector<Vals>> DisjunctiveIndexPrefixes(const Expr& filter,
 }
 
 BitmapIndexRange MakeBitmapRange(const Index& idx, const FilterRange& r) {
-  return {&idx, r.min ? Vals{*r.min} : Vals{}, r.max ? Vals{*r.max} : Vals{}};
+  return {.index = &idx,
+          .begin_key = r.min ? Vals{*r.min} : Vals{},
+          .end_key = r.max ? Vals{*r.max} : Vals{}};
 }
 const FilterRange* LeadingKeyRange(const Index& idx,
                                    const FilterRangeMap& ranges) {
@@ -557,7 +559,7 @@ std::vector<BitmapIndexRange> CollectLeadingBitmapRanges(
     SlotSet* seen_out) {
   std::vector<BitmapIndexRange> out;
   SlotSet local_seen;
-  SlotSet& seen = seen_out ? *seen_out : local_seen;
+  SlotSet& seen = seen_out != nullptr ? *seen_out : local_seen;
   for (size_t i = 0; i < tbl.IndexCount(); ++i) {
     const Index& idx = tbl.GetIndex(i);
     if (covering_only &&
@@ -686,10 +688,10 @@ Alt BuildFullScanAlt(const Table& tbl, const TS& st, const Expr& filter,
                      const NEs& fb_sel, double fsel, const std::string& rel,
                      const PP& req, const RC& ctx) {
   const Schema& sc = tbl.GetSchema();
-  const size_t lim =
-      (!filter && ctx.query && CanShortCircuitUnorderedLimit(*ctx.query, req))
-          ? req.limit_hint
-          : kNoLimit;
+  const size_t lim = (!filter && ctx.query != nullptr &&
+                      CanShortCircuitUnorderedLimit(*ctx.query, req))
+                         ? req.limit_hint
+                         : kNoLimit;
   relational_detail::CompiledScanFilter pf;
   for (const Expr& conj : filter ? SplitConjuncts(filter) : Exprs{}) {
     if (!ContainsParameterSlot(conj)) {
@@ -797,7 +799,8 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
                                           scan_pred, RowEstimate(br_rows),
                                           RowEstimate(acc + br_rows));
     out.push_back(MkAlt(fin(std::move(bm), true),
-                        std::max(1.0, acc * 0.25 + br_rows * 0.25), br_rows));
+                        std::max(1.0, (acc * 0.25) + (br_rows * 0.25)),
+                        br_rows));
   };
   const auto push_pts = [&](const Index& idx, std::vector<KeyRange> rs,
                             std::optional<double> er) {
@@ -813,7 +816,7 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
       !req.ordering.empty() &&
       (!req.sort_ascending.empty()
            ? !req.sort_ascending.front()
-           : (ctx.query &&
+           : (ctx.query != nullptr &&
               ctx.query->order_ascending_.size() >= req.ordering.size() &&
               !ctx.query->order_ascending_.front()));
   std::unordered_map<slot_t, Vals> pt_sets;
@@ -955,7 +958,7 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
       }
     }
     for (const bool asc : {true, false}) {
-      if (!asc && !(wants_desc && !pord.empty())) {
+      if (!asc && (!wants_desc || pord.empty())) {
         break;
       }
       Plan p = BuildIndexScan(tbl, idx, st, beg, end, asc, scan_pred, fb_sel,
@@ -1064,10 +1067,11 @@ LpShape AnalyzeLpSubtree(const Plan& root) {
     if (k == PlanKind::kFullScan || k == PlanKind::kIndexScan ||
         k == PlanKind::kIndexOnlyScan || k == PlanKind::kBitmapScan ||
         k == PlanKind::kMultiIndexCoveringScan) {
-      return {true, sh.filtered || k != PlanKind::kFullScan};
+      return {.unexpanded = true,
+              .filtered = sh.filtered || k != PlanKind::kFullScan};
     }
   }
-  return {false, true};
+  return {.unexpanded = false, .filtered = true};
 }
 
 double SoundLinfUpper(const ColumnStats& col, double l1, const LpShape& sh,
@@ -1131,7 +1135,7 @@ double JoinCardinality(const BP& left, const BP& right, const ColPairs& eqs,
   for (size_t k = 0; k < eqs.size(); ++k) {
     const auto* l = FindColStats(left.plan, eqs[k].first);
     const auto* r = FindColStats(right.plan, eqs[k].second);
-    if (!l || !r) {
+    if (l == nullptr || r == nullptr) {
       continue;
     }
     const double pop = ToD(l->NonNullCount() + l->NullCount()) *
@@ -1163,7 +1167,7 @@ double JoinCardinality(const BP& left, const BP& right, const ColPairs& eqs,
     for (size_t k = 0; k < eqs.size(); ++k) {
       const auto* l = FindColStats(left.plan, eqs[k].first);
       const auto* r = FindColStats(right.plan, eqs[k].second);
-      if (!l || !r || l->Unmeasured() || r->Unmeasured()) {
+      if (l == nullptr || r == nullptr || l->Unmeasured() || r->Unmeasured()) {
         continue;
       }
       const double lt = ToD(l->NonNullCount() + l->NullCount());
@@ -1238,7 +1242,7 @@ bool SamePhysicalJoinType(const Schema& lsc, const CN& l, const Schema& rsc,
                           const CN& r) {
   const Column* lc = FindCol(lsc, l);
   const Column* rc = FindCol(rsc, r);
-  return lc && rc && lc->Type() == rc->Type() &&
+  return lc != nullptr && rc != nullptr && lc->Type() == rc->Type() &&
          lc->IsUnsigned() == rc->IsUnsigned() &&
          lc->IsInterval() == rc->IsInterval() &&
          lc->IsVector() == rc->IsVector();
@@ -1247,7 +1251,7 @@ bool MergeJoinCollationCompatible(const Schema& lsc, const CN& l,
                                   const Schema& rsc, const CN& r) {
   const Column* lc = FindCol(lsc, l);
   const Column* rc = FindCol(rsc, r);
-  return lc && rc &&
+  return lc != nullptr && rc != nullptr &&
          (CollationOf(lc->GetCollation()) == Collation::kCaseInsensitive) ==
              (CollationOf(rc->GetCollation()) == Collation::kCaseInsensitive);
 }
@@ -1266,7 +1270,7 @@ bool IsBandCmp(BO op) {
          op == BO::kGreaterThan || op == BO::kGreaterThanEquals;
 }
 bool IsSignedIntOrDate(const Column* col) {
-  return col && !col->IsUnsigned() &&
+  return col != nullptr && !col->IsUnsigned() &&
          (col->Type() == VT::kInt64 || col->Type() == VT::kDate);
 }
 
@@ -1357,8 +1361,8 @@ bool EnsureOrderedInput(Plan* plan, double rows, const Exprs& ord,
   std::vector<SortKey> keys;
   keys.reserve(ord.size());
   for (size_t i = 0; i < ord.size(); ++i) {
-    keys.push_back(
-        {ord[i], true, std::nullopt, colls ? (*colls)[i] : Collation::kNone});
+    keys.push_back({ord[i], true, std::nullopt,
+                    colls != nullptr ? (*colls)[i] : Collation::kNone});
   }
   const SortMemoryPolicy m = MakeSortMem((*plan)->GetSchema(), ctx);
   *plan = MakeSortPlan(std::move(*plan), std::move(keys), rows, m);
@@ -1406,7 +1410,7 @@ double DynamicFilterSurvivalRate(const Plan& build, const Cols& bcols,
   for (size_t i = 0; i < std::min(bcols.size(), pcols.size()); ++i) {
     const auto* bc = FindColStats(build, bcols[i]);
     const auto* pc = FindColStats(probe, pcols[i]);
-    if (!bc || !pc || pc->Unmeasured()) {
+    if (bc == nullptr || pc == nullptr || pc->Unmeasured()) {
       continue;
     }
     const double tot = ToD(pc->NonNullCount() + pc->NullCount());
@@ -1858,8 +1862,8 @@ Alts LateMaterializationAlternative(const Memo& memo, GroupId rgrp,
                                     const BP& right, const PP& req,
                                     const RC& ctx) {
   const Table* rtbl = right.plan ? right.plan->ScanSource() : nullptr;
-  if (!cond || !*cond || req.require_row_position || !left.plan || !rtbl ||
-      !IsDirectBaseScanGroup(memo, rgrp, false)) {
+  if (!cond || !*cond || req.require_row_position || !left.plan ||
+      rtbl == nullptr || !IsDirectBaseScanGroup(memo, rgrp, false)) {
     return {};
   }
   const Schema& lsc = left.plan->GetSchema();
@@ -1923,7 +1927,7 @@ Alts LateMaterializationAlternative(const Memo& memo, GroupId rgrp,
   const double lr = left.estimated_rows;
   const double rr = inf ? std::max(right.estimated_rows, ToD(rst->Rows()))
                         : right.estimated_rows;
-  if (!(rr <= 0.0 || lr >= rr * 4.0) && rsc.ColumnCount() < 6) {
+  if (rr > 0.0 && lr < rr * 4.0 && rsc.ColumnCount() < 6) {
     return {};
   }
   std::vector<slot_t> rproj;
@@ -2009,7 +2013,7 @@ Alts ZigZagJoinAlternative(const OptExpr& cond, const BP& left,
   }
   const Column* lcol = FindCol(lsc, lc);
   const Column* rcol = FindCol(rsc, rc);
-  if (!lcol || !rcol || lcol->Type() != VT::kInt64 ||
+  if (lcol == nullptr || rcol == nullptr || lcol->Type() != VT::kInt64 ||
       rcol->Type() != VT::kInt64 || lcol->IsUnsigned() || rcol->IsUnsigned() ||
       !IsOrderedIndexPlan(left.plan, lc) ||
       !IsOrderedIndexPlan(right.plan, rc)) {
@@ -2165,7 +2169,10 @@ std::optional<SortShapeInput> PrepareSortShape(const LE& le, const PP& req,
   if (ch.size() != 1 || le.target_list.size() != le.sort_ascending.size()) {
     return std::nullopt;
   }
-  SortShapeInput in{ch[0].plan, {}, ch[0].estimated_rows, false};
+  SortShapeInput in{.child = ch[0].plan,
+                    .keys = {},
+                    .rows = ch[0].estimated_rows,
+                    .elided = false};
   const Schema& sc = in.child->GetSchema();
   Exprs exprs;
   for (size_t i = 0; i < le.target_list.size(); ++i) {
@@ -2281,7 +2288,7 @@ StatusOr<Plan> OptimizeMinMaxIndex(const QueryData& query,
   const int slot = ColOff(agg.Child(), tbl.GetSchema());
   const Column* tc =
       slot >= 0 ? &tbl.GetSchema().GetColumn(ToSz(slot)) : nullptr;
-  if (!tc || !tc->IsNotNull() ||
+  if (tc == nullptr || !tc->IsNotNull() ||
       (tc->Type() != VT::kDate && tc->Type() != VT::kInt64)) {
     return Status::kNotImplemented;
   }
@@ -2388,7 +2395,7 @@ std::optional<VT> ResolveAntiColType(const CN& col,
     }
   }
   try_name(col.schema);
-  if (!res && ctx.query) {
+  if (!res && ctx.query != nullptr) {
     const QueryData& q = *ctx.query;
     if (const auto it = q.aliases_.find(col.schema); it != q.aliases_.end()) {
       try_name(it->second);
@@ -2488,7 +2495,7 @@ bool TryFoldAntiTargets(const Memo& memo, const LE& le, const Schema& csc,
     return !req_anti;
   }
   bool ok = true;
-  if (keys && !rg::all_of(*keys, [&](Expr& k) {
+  if (keys != nullptr && !rg::all_of(*keys, [&](Expr& k) {
         k = FoldAntiColsToNull(k, csc, info, memo, ctx, &ok);
         return ok;
       })) {
@@ -2526,7 +2533,8 @@ Plan TryNarrowScanForProjection(const Plan& root, const NEs& targets) {
       break;
     }
   }
-  if (!scan || !scan->CanNarrowForProjection() || !ScanProjectionEnabled()) {
+  if (scan == nullptr || !scan->CanNarrowForProjection() ||
+      !ScanProjectionEnabled()) {
     return root;
   }
   const Schema& sc = scan->GetSchema();
@@ -2576,12 +2584,12 @@ Plan MaybeCountStarHeapScan(Plan in, const NEs& aggs, const RC& ctx) {
   }
   const auto* pr = dynamic_cast<const ProjectionPlan*>(in.get());
   const bool unwrap =
-      pr && rg::all_of(pr->Columns(), [&](const NE& it) {
+      pr != nullptr && rg::all_of(pr->Columns(), [&](const NE& it) {
         return ColOff(it.expression, pr->GetSource()->GetSchema()) >= 0;
       });
   const Plan sp = unwrap ? pr->GetSource() : in;
   const auto* cov = dynamic_cast<const IndexOnlyScanPlan*>(sp.get());
-  if (!cov || !cov->BeginKey().empty() || !cov->EndKey().empty() ||
+  if (cov == nullptr || !cov->BeginKey().empty() || !cov->EndKey().empty() ||
       !IsConstTrue(cov->ScanPredicate())) {
     return in;
   }
@@ -2628,7 +2636,7 @@ Alts ImplSelection(const RuleArgs& a) {
     ip = ren->GetSource();
   }
   if (const auto* sel = dynamic_cast<const SelectionPlan*>(ip.get());
-      sel && !ContainsVolatileCall(pred) &&
+      sel != nullptr && !ContainsVolatileCall(pred) &&
       !ContainsVolatileCall(sel->Predicate()) &&
       SameFilterIgnoringQualifier(sel->Predicate(), pred, ip->GetSchema(),
                                   ch.plan->GetSchema())) {
@@ -2764,9 +2772,9 @@ Alts ImplTopN(const RuleArgs& a) {
 }
 Alts ImplSkipScanDistinct(const RuleArgs& a) {
   const auto* proj = dynamic_cast<const ProjectionPlan*>(a.ch[0].plan.get());
-  const Plan sp = proj ? proj->GetSource() : a.ch[0].plan;
+  const Plan sp = proj != nullptr ? proj->GetSource() : a.ch[0].plan;
   const auto* ios = dynamic_cast<const IndexOnlyScanPlan*>(sp.get());
-  if (a.req.require_row_position || !ios) {
+  if (a.req.require_row_position || ios == nullptr) {
     return {};
   }
   const Index& idx = ios->GetIndex();
@@ -2775,8 +2783,8 @@ Alts ImplSkipScanDistinct(const RuleArgs& a) {
       idx.sc_.key_.size() != 1 || !ios->BeginKey().empty() ||
       !ios->EndKey().empty() || sc.ColumnCount() != 1 ||
       (ios->ScanPredicate() && !IsConstTrue(ios->ScanPredicate())) ||
-      (proj && (proj->Columns().size() != 1 ||
-                ColOff(proj->Columns()[0].expression, sc) != 0))) {
+      (proj != nullptr && (proj->Columns().size() != 1 ||
+                           ColOff(proj->Columns()[0].expression, sc) != 0))) {
     return {};
   }
   const CN dcol = sc.GetColumn(0).Name();
@@ -2785,7 +2793,7 @@ Alts ImplSkipScanDistinct(const RuleArgs& a) {
   if (off < 0 || idx.sc_.key_.front() != ToSlot(off)) {
     return {};
   }
-  const std::string name = (proj && !proj->Columns()[0].name.empty())
+  const std::string name = (proj != nullptr && !proj->Columns()[0].name.empty())
                                ? proj->Columns()[0].name
                                : dcol.name;
   NEs items{NE(name, ColumnValueExp(dcol))};
@@ -2793,7 +2801,7 @@ Alts ImplSkipScanDistinct(const RuleArgs& a) {
   rows = (!std::isfinite(rows) || rows < 0.0) ? 0.0 : rows;
   return One(make_shared<SkipScanDistinctPlan>(
                  *tbl, idx, ios->GetStats(), ios->IsAscending(),
-                 std::move(items), proj ? proj->GetSchema() : sc),
+                 std::move(items), proj != nullptr ? proj->GetSchema() : sc),
              rows, rows);
 }
 Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
@@ -2809,7 +2817,7 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
     if (a.req.sort_ascending.size() == asc.size()) {
       asc = a.req.sort_ascending;
     } else if (const auto* q = a.ctx.query;
-               q && q->order_ascending_.size() == asc.size() &&
+               q != nullptr && q->order_ascending_.size() == asc.size() &&
                q->order_expressions_.size() == oexprs.size() &&
                rg::all_of(std::views::iota(size_t{0}, oexprs.size()),
                           [&](size_t i) {
@@ -2842,11 +2850,12 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
   using SO = SetOperationKind;
   const bool is_u = op == SO::kUnionAll || op == SO::kUnion;
   const bool is_i = op == SO::kIntersect || op == SO::kIntersectAll;
-  const double out =
+  const double op_cost = in_rows;
+  const double out_rows =
       is_u ? in_rows : (is_i ? min_rows : a.ch.front().estimated_rows);
   return One(
       make_shared<SetOperationPlan>(std::move(plans), op, std::move(okeys)),
-      in_rows, out);
+      op_cost, out_rows);
 }
 Alts ImplLimit(const RuleArgs& a) {
   const BP& ch = a.ch[0];
@@ -2860,7 +2869,7 @@ Alts ImplLimit(const RuleArgs& a) {
     return {};
   }
   if (const auto* q = a.ctx.query;
-      q && !q->order_expressions_.empty() && !sort) {
+      q != nullptr && !q->order_expressions_.empty() && !sort) {
     PP exp;
     exp.collation = std::string(CollationName(
         CollationOfOrdering(q->order_expressions_, ch.plan->GetSchema())));
@@ -2913,7 +2922,9 @@ Alts ImplRecCte(const RuleArgs& a) {
   const LE& le = a.le;
   auto ds = le.depth_spec;
   if (!ds && le.depth_limit > 0) {
-    ds = RecursiveDepthSpec{"depth", 0, static_cast<int64_t>(le.depth_limit)};
+    ds = RecursiveDepthSpec{.column = "depth",
+                            .lower = 0,
+                            .upper = static_cast<int64_t>(le.depth_limit)};
   }
   Plan p = a.ch.size() == 2
                ? make_shared<RecursiveCtePlan>(
@@ -3078,9 +3089,13 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
       }
       Plan s = make_shared<SamplePlan>(
           a.ch[0].plan,
-          TableSampleSpec{le.sample_method, le.sample_unit, le.sample_size,
-                          le.sample_seed, le.partition_by,
-                          le.sample_with_weight, le.sample_weight_alias});
+          TableSampleSpec{.method = le.sample_method,
+                          .unit = le.sample_unit,
+                          .size = le.sample_size,
+                          .repeatable_seed = le.sample_seed,
+                          .partition_by = le.partition_by,
+                          .with_weight = le.sample_with_weight,
+                          .weight_alias = le.sample_weight_alias});
       const double out = ToD(s->EmitRowCount());
       return One(std::move(s), a.ch[0].estimated_rows, out);
     });

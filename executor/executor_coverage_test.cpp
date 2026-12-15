@@ -2308,6 +2308,8 @@ TEST(ExecutorCoverageTest, SkipScanDistinctHandlesCompositeAndMixedEntries) {
         explicit RestoreFlag(bool p) : prev(p) {}
         RestoreFlag(const RestoreFlag&) = delete;
         RestoreFlag& operator=(const RestoreFlag&) = delete;
+        RestoreFlag(RestoreFlag&&) = delete;
+        RestoreFlag& operator=(RestoreFlag&&) = delete;
         ~RestoreFlag() { Table::SetCompositeNonUniqueIndexWritesForTest(prev); }
       } restore(Table::CompositeNonUniqueIndexWritesEnabled());
       Table::SetCompositeNonUniqueIndexWritesForTest(false);
