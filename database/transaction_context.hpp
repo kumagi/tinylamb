@@ -1,18 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_TRANSACTION_CONTEXT_HPP
 #define TINYLAMB_TRANSACTION_CONTEXT_HPP
@@ -25,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -32,36 +19,22 @@
 #include "common/string_util.hpp"
 #include "database/catalog_reader.hpp"
 #include "transaction/transaction.hpp"
-// #include "transaction/transaction_manager.hpp"
 
 namespace tinylamb {
 
 // Physical catalog prefix for session-scoped TEMP TABLEs (#38288).
-// User-supplied table names with this prefix are rejected by DDL, and
-// Database::Create() sweeps any leftover entries on startup/recovery.
 inline constexpr std::string_view kTempTablePhysicalPrefix = "__tinylamb_temp_";
 
 inline bool IsTempTablePhysicalName(std::string_view name) noexcept {
-  if (name.size() < kTempTablePhysicalPrefix.size()) {
-    return false;
-  }
-  for (size_t i = 0; i < kTempTablePhysicalPrefix.size(); ++i) {
-    auto c = static_cast<unsigned char>(name[i]);
-    if (c >= 'A' && c <= 'Z') {
-      c = static_cast<unsigned char>(c - 'A' + 'a');
-    }
-    if (static_cast<char>(c) != kTempTablePhysicalPrefix[i]) {
-      return false;
-    }
-  }
-  return true;
+  return name.size() >= kTempTablePhysicalPrefix.size() &&
+         IdentifierEquals(name.substr(0, kTempTablePhysicalPrefix.size()),
+                          kTempTablePhysicalPrefix);
 }
 
 using TempTableRegistryMap = std::unordered_map<std::string, std::string>;
 
 uint64_t TempTableSessionScope() noexcept;
 void SetTempTableSessionScope(uint64_t session_id) noexcept;
-
 uint64_t ActiveTempTableDatabaseId() noexcept;
 void SetActiveTempTableDatabaseId(uint64_t db_instance_id) noexcept;
 
@@ -100,8 +73,6 @@ bool EraseZeroScopeTempTable(const std::shared_ptr<ZeroScopeRegistry>& registry,
 std::string MakeTempTablePhysicalName(uint64_t session_id,
                                       std::string_view logical_name);
 bool ConsumeMintedTempTablePhysicalName(std::string_view physical_name);
-// Legacy compatibility shims kept for database_extra_test; prefer the
-// mutex-protected value-returning/mutating helpers below.
 TempTableRegistryMap& TempTableRegistry(uint64_t db_instance_id);
 const TempTableRegistryMap* FindTempTableRegistry(uint64_t db_instance_id);
 TempTableRegistryMap SnapshotSessionTempTables(uint64_t db_instance_id);
@@ -133,8 +104,7 @@ class TableStatistics;
 namespace relational_detail {
 struct ExecutionRuntime;
 }
-// expression/evaluation_context.hpp; forward declared so the database layer
-// keeps no include edge towards the expression layer.
+// Forward-declared so database/ keeps no include edge to expression/.
 class EvaluationContext;
 
 class TransactionContext {
@@ -165,13 +135,9 @@ class TransactionContext {
         catalog_alive_(std::move(o.catalog_alive_)),
         temp_session_scope_(std::exchange(o.temp_session_scope_, 0)),
         zero_scope_registry_(std::move(o.zero_scope_registry_)),
-        evaluation_context_(o.evaluation_context_),
-        execution_runtime_(o.execution_runtime_) {
+        evaluation_context_(std::exchange(o.evaluation_context_, nullptr)),
+        execution_runtime_(std::exchange(o.execution_runtime_, nullptr)) {
     o.catalog_alive_.reset();
-    o.evaluation_context_ = nullptr;
-    o.execution_runtime_ = nullptr;
-    // A moved-from map is valid but its contents are unspecified; clear it so
-    // this handle cannot observe stale snapshot-bound Table/Stats pointers.
     o.tables_.clear();
     o.stats_.clear();
   }
@@ -189,28 +155,16 @@ class TransactionContext {
     temp_session_scope_ = std::exchange(o.temp_session_scope_, 0);
     zero_scope_registry_ = std::move(o.zero_scope_registry_);
     o.catalog_alive_.reset();
-    // Caches belong to the old context; the moved-in txn must not reuse them.
-    // Clear the source too so a moved-from handle cannot observe stale
-    // snapshot-bound Table/Stats shared_ptrs (the move ctor moves them).
     tables_.clear();
     stats_.clear();
     o.tables_.clear();
     o.stats_.clear();
-    evaluation_context_ = o.evaluation_context_;
-    execution_runtime_ = o.execution_runtime_;
-    o.evaluation_context_ = nullptr;
-    o.execution_runtime_ = nullptr;
+    evaluation_context_ = std::exchange(o.evaluation_context_, nullptr);
+    execution_runtime_ = std::exchange(o.execution_runtime_, nullptr);
     return *this;
   }
   CatalogReader* GetCatalog() const { return catalog_; }
-  // Guards tables_/stats_; DDL-side cache mutation must take this lock too
-  // (GetTable/GetStats already do) or it races parallel readers on the same
-  // context.
   std::mutex& CacheMutex() const { return cache_mutex_; }
-  // Drops both cached images for `name` under cache_mutex_. Cache keys are
-  // always the lowercased resolved catalog (physical) name inserted by
-  // GetTable/GetStats, so erasing both AsciiToLower(name) and any active
-  // session temp physical name covers both logical and physical callers.
   void EraseCachedRelation(std::string_view name);
   StatusOr<bool> TableExists(std::string_view name);
   StatusOr<std::shared_ptr<Table>> GetTable(std::string_view table_name);
@@ -218,38 +172,20 @@ class TransactionContext {
       std::string_view table_name);
 
   Status PreCommit() {
-    const bool catalog_dirty = txn_.IsCatalogDirty();
-    const bool manager_attached = txn_.IsManagerAttached();
-    Status status = txn_.PreCommit();
-    if (status != Status::kSuccess) {
-      InvalidateAfterAbort(catalog_dirty, manager_attached);
-    }
-    return status;
+    return FinishWithInvalidation([&] { return txn_.PreCommit(); },
+                                  /*always_invalidate=*/false);
   }
   StatusOr<lsn_t> PrepareCommitForDurableReply() {
-    const bool catalog_dirty = txn_.IsCatalogDirty();
-    const bool manager_attached = txn_.IsManagerAttached();
-    StatusOr<lsn_t> result = txn_.PrepareCommitForDurableReply();
-    if (!result.HasValue()) {
-      InvalidateAfterAbort(catalog_dirty, manager_attached);
-    }
-    return result;
+    return FinishWithInvalidation(
+        [&] { return txn_.PrepareCommitForDurableReply(); },
+        /*always_invalidate=*/false);
   }
   Status Abort() {
-    const bool catalog_dirty = txn_.IsCatalogDirty();
-    const bool manager_attached = txn_.IsManagerAttached();
-    Status status = txn_.Abort();
-    InvalidateAfterAbort(catalog_dirty, manager_attached);
-    return status;
+    return FinishWithInvalidation([&] { return txn_.Abort(); },
+                                  /*always_invalidate=*/true);
   }
-  // True once the underlying transaction committed or aborted.
   [[nodiscard]] bool IsFinished() const { return txn_.IsFinished(); }
 
-  // A1/S3 implementation hook: upper layers (query/) attach the
-  // EvaluationContext that carries subquery execution and function
-  // registration for this transaction.  Non-owning; the owner must outlive
-  // the context.  Expression nodes only ever see the abstract
-  // EvaluationContext interface, never this type.
   void set_evaluation_context(EvaluationContext* context) {
     evaluation_context_ = context;
   }
@@ -299,18 +235,32 @@ class TransactionContext {
   std::unordered_map<std::string, std::shared_ptr<TableStatistics>> stats_;
 
  private:
+  template <typename Fn>
+  std::invoke_result_t<Fn> FinishWithInvalidation(Fn&& fn,
+                                                  bool always_invalidate) {
+    const bool catalog_dirty = txn_.IsCatalogDirty();
+    const bool manager_attached = txn_.IsManagerAttached();
+    auto res = fn();
+    bool ok = false;
+    if constexpr (std::is_same_v<decltype(res), Status>) {
+      ok = (res == Status::kSuccess);
+    } else {
+      ok = res.HasValue();
+    }
+    if (always_invalidate || !ok) {
+      InvalidateAfterAbort(catalog_dirty, manager_attached);
+    }
+    return res;
+  }
   void InvalidateAfterAbort(bool catalog_dirty, bool manager_attached) {
     {
       std::scoped_lock lock(cache_mutex_);
       tables_.clear();
       stats_.clear();
     }
-    // T485: the rollback revives (or drops) uncommitted catalog entries,
-    // but the epoch counter never unwinds -- without the bump, a stamp
-    // taken from the transaction-local view would keep claiming that
-    // vanished state. Skip when the TransactionManager has already detached
-    // this transaction during Database teardown/crash-reopen, because the raw
-    // catalog_ pointer is no longer live.
+    // Bump epoch on rollback so vanished uncommitted catalog state isn't
+    // reused; skip when detached during Database teardown (raw catalog_ may be
+    // dead).
     if (catalog_dirty && manager_attached && catalog_ != nullptr &&
         !catalog_alive_.expired()) {
       catalog_->BumpCatalogEpoch();
@@ -318,6 +268,8 @@ class TransactionContext {
   }
   std::optional<std::string> ResolveTempTableName(
       std::string_view logical_name) const;
+  std::string_view ResolvePhysicalName(
+      std::string_view name, std::optional<std::string>* storage) const;
   static bool LookupThreadRuntimeOverride(
       const TransactionContext* owner,
       relational_detail::ExecutionRuntime** out);
@@ -341,8 +293,7 @@ struct CaseInsensitiveHash {
       if (c >= 'A' && c <= 'Z') {
         c = static_cast<unsigned char>(c - 'A' + 'a');
       }
-      h ^= c;
-      h *= 1099511628211ULL;
+      h = (h ^ c) * 1099511628211ULL;
     }
     return h;
   }

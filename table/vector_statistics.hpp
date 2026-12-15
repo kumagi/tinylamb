@@ -1,19 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #ifndef TINYLAMB_TABLE_VECTOR_STATISTICS_HPP
 #define TINYLAMB_TABLE_VECTOR_STATISTICS_HPP
 
@@ -57,24 +42,16 @@ struct VectorColumnStatistics {
 
   [[nodiscard]] size_t SerializedBytes() const noexcept;
 
-  // Learns up to `k` unit-sphere centroids via e-means within `byte_budget`
-  // (accounting for header + centroid FP32 + counters + 8-bin histograms),
-  // fixes FP32 centroids, then assigns ALL rows to compute exact cluster
-  // counts, max Euclidean radii, and distance histograms.
+  // Learns up to `k` unit-sphere centroids via e-means within `byte_budget`,
+  // then computes cluster counts, max radii, and distance histograms.
   [[nodiscard]] static StatusOr<VectorColumnStatistics> Build(
       uint16_t dim,
       const std::vector<std::optional<std::string_view>>& payloads,
       size_t byte_budget = kDefaultByteBudget, uint64_t seed = 42,
       size_t max_sample_rows = 4096);
 
-  // Streaming two-pass builder (O(dim) per-row memory after bounded sampling):
-  // 1. `BuildCentroidsFromSample` learns fixed FP32 unit-sphere centroids
-  //    within `byte_budget` from a bounded reservoir of non-null payloads.
-  // 2. `AccumulateRow` streams all rows to compute exact `total_rows`,
-  //    `null_count`, `zero_count`, per-centroid `count`, and `max_euclid_dist`.
-  // 3. `AccumulateHistogramRow` streams all rows once more (when centroids are
-  //    non-empty) to populate exact 8-bin distance histograms using the
-  //    finalized `max_euclid_dist`.
+  // Two-pass streaming builder: BuildCentroidsFromSample -> AccumulateRow ->
+  // AccumulateHistogramRow (when centroids non-empty).
   [[nodiscard]] static StatusOr<VectorColumnStatistics>
   BuildCentroidsFromSample(uint16_t dim,
                            const std::vector<std::string>& sample_payloads,

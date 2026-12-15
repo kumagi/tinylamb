@@ -1,18 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #include <algorithm>
 #include <array>
@@ -25,15 +11,6 @@
 #include "table/pax_chunk/pax_chunk_internal.hpp"
 
 namespace tinylamb::pax_detail {
-
-uint64_t EncodeZigZag64(uint64_t v) { return (v << 1) ^ (0ULL - (v >> 63)); }
-uint64_t DecodeZigZag64(uint64_t v) { return (v >> 1) ^ (0ULL - (v & 1ULL)); }
-
-uint8_t ReverseByte(uint8_t v) {
-  v = static_cast<uint8_t>(((v & 0x55U) << 1U) | ((v & 0xAAU) >> 1U));
-  v = static_cast<uint8_t>(((v & 0x33U) << 2U) | ((v & 0xCCU) >> 2U));
-  return static_cast<uint8_t>((v << 4U) | (v >> 4U));
-}
 
 size_t CountRuns(const std::vector<int64_t>& vals) {
   size_t runs = vals.empty() ? 0 : 1;
@@ -59,10 +36,6 @@ uint64_t HistogramBin(int64_t v, int64_t mn, int64_t mx, uint64_t B) {
 double Chimp128Double(uint64_t bits) { return std::bit_cast<double>(bits); }
 uint64_t Chimp128Bits(double value) { return std::bit_cast<uint64_t>(value); }
 
-uint64_t Chimp128CanonicalBits(double value) {
-  return std::isnan(value) ? UINT64_C(0x7ff8000000000000) : Chimp128Bits(value);
-}
-
 void ComputeChimp128BlockMetadata(const uint64_t* rows, uint32_t count,
                                   uint64_t* min_out, uint64_t* max_out,
                                   uint64_t* sum_bits_out, bool* has_numeric_out,
@@ -87,7 +60,8 @@ void ComputeChimp128BlockMetadata(const uint64_t* rows, uint32_t count,
   }
   *min_out = mn;
   *max_out = mx;
-  *sum_bits_out = Chimp128CanonicalBits(sum);
+  *sum_bits_out =
+      std::isnan(sum) ? UINT64_C(0x7ff8000000000000) : Chimp128Bits(sum);
   *has_numeric_out = has_num;
   *numeric_meta_out = num_meta;
 }
@@ -135,57 +109,9 @@ bool ParseChimp128Region(const char* region, uint32_t n, uint32_t param,
   if (cur != end) {
     return false;
   }
-  parsed.encoded_size = static_cast<size_t>(cur - region);
   *out = parsed;
   return true;
 }
-
-namespace {
-
-struct CachedBitReader {
-  const uint8_t* p = nullptr;
-  uint64_t limit = 0, bytes = 0, pos = 0, cstart = 0, cend = 0, cache = 0;
-
-  CachedBitReader(const char* base, uint64_t bits)
-      : p(reinterpret_cast<const uint8_t*>(base)),
-        limit(bits),
-        bytes((bits + 7) / 8) {}
-
-  bool Refill() {
-    const uint64_t byte = pos >> 3;
-    if (byte >= bytes) {
-      return false;
-    }
-    const size_t load = std::min<uint64_t>(bytes - byte, 8);
-    uint64_t word = 0;
-    std::memcpy(&word, p + byte, load);
-    cache = be64toh(word);
-    cstart = pos & ~7ULL;
-    cend = cstart + std::min<uint64_t>(load * 8, limit - cstart);
-    return true;
-  }
-
-  bool Read(int w, uint64_t* out) {
-    if (w <= 0 || static_cast<uint64_t>(w) > limit - pos) {
-      return false;
-    }
-    if (pos + static_cast<uint64_t>(w) > cend) {
-      if (!Refill()) {
-        return false;
-      }
-      if (w > 64 - static_cast<int>(pos - cstart)) {
-        *out = ReadBitsSlow(p, static_cast<size_t>(bytes), pos, w);
-        return true;
-      }
-    }
-    const uint64_t v = cache >> (64 - static_cast<int>(pos - cstart) - w);
-    pos += static_cast<uint64_t>(w);
-    *out = w >= 64 ? v : v & ((uint64_t{1} << w) - 1);
-    return true;
-  }
-};
-
-}  // namespace
 
 bool DecodeChimp128Block(const Chimp128Block& block, uint64_t* output) {
   if (output == nullptr || block.stream == nullptr || block.rows == 0 ||
@@ -193,43 +119,51 @@ bool DecodeChimp128Block(const Chimp128Block& block, uint64_t* output) {
       block.code_bits > static_cast<uint64_t>(block.rows - 1) * 78) {
     return false;
   }
+  const size_t sbytes = (static_cast<size_t>(block.code_bits) + 7) / 8;
   std::array<uint64_t, kChimp128BlockRows> hist{};
-  CachedBitReader br(block.stream, block.code_bits);
+  WordBitReader br(block.stream, block.stream + sbytes);
+  auto read_bits = [&](int w, uint64_t* out) {
+    if (w <= 0 || static_cast<uint64_t>(w) > block.code_bits - br.bitpos) {
+      return false;
+    }
+    *out = br.get(w);
+    return true;
+  };
   uint64_t prev = (hist[0] = output[0] = block.first);
   int prev_lz = 0, prev_tz = 64;
   bool win_valid = false;
   for (uint32_t loc = 1; loc < block.rows; ++loc) {
     uint64_t cur = prev, b0 = 0, b1 = 0, b2 = 0, center = 0;
-    if (!br.Read(1, &b0)) {
+    if (!read_bits(1, &b0)) {
       return false;
     }
     if (b0 != 0) {
-      if (!br.Read(1, &b1)) {
+      if (!read_bits(1, &b1)) {
         return false;
       }
       if (b1 == 0) {
         const int w = 64 - prev_lz - prev_tz;
-        if (!win_valid || w <= 0 || w > 64 || !br.Read(w, &center)) {
+        if (!win_valid || w <= 0 || w > 64 || !read_bits(w, &center)) {
           return false;
         }
         cur ^= w == 64 ? center : center << prev_tz;
       } else {
-        if (!br.Read(1, &b2)) {
+        if (!read_bits(1, &b2)) {
           return false;
         }
         uint64_t ref = prev, age = 0, lz = 0, tz = 0;
         if (b2 != 0) {
-          if (!br.Read(7, &age) || age >= loc) {
+          if (!read_bits(7, &age) || age >= loc) {
             return false;
           }
           ref = hist[(loc - 1 - static_cast<uint32_t>(age)) & 127U];
         }
-        if (!br.Read(5, &lz) || !br.Read(6, &tz) || lz > 31 || tz > 63 ||
+        if (!read_bits(5, &lz) || !read_bits(6, &tz) || lz > 31 || tz > 63 ||
             lz + tz >= 64) {
           return false;
         }
         const int w = 64 - static_cast<int>(lz + tz);
-        if (!br.Read(w, &center)) {
+        if (!read_bits(w, &center)) {
           return false;
         }
         cur = ref ^ (w == 64 ? center : center << tz);
@@ -242,12 +176,11 @@ bool DecodeChimp128Block(const Chimp128Block& block, uint64_t* output) {
     }
     hist[loc & 127U] = output[loc] = prev = cur;
   }
-  const size_t sbytes = (static_cast<size_t>(block.code_bits) + 7) / 8;
   const uint8_t tail_mask =
       block.code_bits % 8 == 0
           ? 0U
           : static_cast<uint8_t>((1U << (8 - (block.code_bits % 8))) - 1U);
-  return br.pos == block.code_bits &&
+  return br.bitpos == block.code_bits &&
          (tail_mask == 0 ||
           (static_cast<uint8_t>(block.stream[sbytes - 1]) & tail_mask) == 0);
 }

@@ -1,19 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "table/full_scan_iterator.hpp"
 
 #include <algorithm>
@@ -1607,8 +1592,7 @@ void FullScanIterator::AddVarcharRuntimeFilter(const RuntimeFilterGroup* group,
       schema.GetColumn(column).Type() != ValueType::kVarChar) {
     return;
   }
-  varchar_runtime_filters_.push_back(
-      ExtraRuntimeFilter{.group = group, .column = column});
+  varchar_runtime_filters_.push_back({.group = group, .column = column});
   RefreshLSTableStoreForFilterColumns();
   if (EnforcesVarcharRuntimeFilters()) {
     ReseekWithRuntimeFilters();
@@ -1769,12 +1753,10 @@ void FullScanIterator::RefreshLSTableStoreForFilterColumns() {
       store->layout_generation != lstable_store_->layout_generation ||
       store->first_pid != lstable_store_->first_pid ||
       store->blocks.size() != lstable_store_->blocks.size() ||
-      !AllRequiredLSTableColumnsPresent(*store)) {
-    return;
-  }
-  if (pages_.has_value() && std::ranges::any_of(*pages_, [&](page_id_t pid) {
-        return store->FindBlock(pid) == nullptr;
-      })) {
+      !AllRequiredLSTableColumnsPresent(*store) ||
+      (pages_.has_value() && std::ranges::any_of(*pages_, [&](page_id_t pid) {
+         return store->FindBlock(pid) == nullptr;
+       }))) {
     return;
   }
   lstable_store_ = std::move(store);

@@ -1,18 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #include "index/lsm_index.hpp"
 
@@ -41,12 +27,7 @@ namespace tinylamb {
 namespace {
 
 std::string EncodeNonUniquePrefix(std::string_view key) {
-  size_t zeros = 0;
-  for (const char c : key) {
-    if (c == '\0') {
-      ++zeros;
-    }
-  }
+  const size_t zeros = static_cast<size_t>(std::ranges::count(key, '\0'));
   std::string out;
   out.reserve(key.size() + zeros + 2);
   for (const char c : key) {
@@ -90,80 +71,49 @@ void LsmIndexIterator::Clear() {
   begin_.clear();
   end_.clear();
   ascending_ = true;
-  // A cleared iterator must return to the same state as a default-constructed
-  // one; leaving the tree/txn bound would let a later misuse read through a
-  // stale transaction after the cursor was reset.
+  // Clear tree_/txn_ so a reset iterator cannot read through a stale txn.
   tree_ = nullptr;
   txn_ = nullptr;
 }
 
 LsmIndexIterator::~LsmIndexIterator() = default;
-LsmIndexIterator::LsmIndexIterator(LsmIndexIterator&& other) noexcept
-    : stable_leaf_cache_(other.stable_leaf_cache_),
-      idx_(other.idx_),
-      tree_(other.tree_),
-      txn_(other.txn_),
-      begin_(std::move(other.begin_)),
-      end_(std::move(other.end_)),
-      ascending_(other.ascending_),
-      window_(std::move(other.window_)),
-      window_base_(other.window_base_),
-      window_bytes_(other.window_bytes_),
-      scan_cursor_(std::move(other.scan_cursor_)),
-      valid_(other.valid_),
-      status_(std::move(other.status_)) {
-  other.Clear();
+
+LsmIndexIterator::LsmIndexIterator(LsmIndexIterator&& other) noexcept {
+  *this = std::move(other);
 }
+
 LsmIndexIterator& LsmIndexIterator::operator=(
     LsmIndexIterator&& other) noexcept {
-  if (this == &other) {
-    return *this;
+  if (this != &other) {
+    stable_leaf_cache_ = other.stable_leaf_cache_;
+    idx_ = other.idx_;
+    tree_ = other.tree_;
+    txn_ = other.txn_;
+    begin_ = std::move(other.begin_);
+    end_ = std::move(other.end_);
+    ascending_ = other.ascending_;
+    window_ = std::move(other.window_);
+    window_base_ = other.window_base_;
+    window_bytes_ = other.window_bytes_;
+    scan_cursor_ = std::move(other.scan_cursor_);
+    valid_ = other.valid_;
+    status_ = std::move(other.status_);
+    other.Clear();
   }
-  const auto move_fields = [&](LsmIndexIterator& src) {
-    stable_leaf_cache_ = src.stable_leaf_cache_;
-    idx_ = src.idx_;
-    tree_ = src.tree_;
-    txn_ = src.txn_;
-    begin_ = std::move(src.begin_);
-    end_ = std::move(src.end_);
-    ascending_ = src.ascending_;
-    window_ = std::move(src.window_);
-    window_base_ = src.window_base_;
-    window_bytes_ = src.window_bytes_;
-    scan_cursor_ = std::move(src.scan_cursor_);
-    valid_ = src.valid_;
-    status_ = std::move(src.status_);
-    src.Clear();
-  };
-  move_fields(other);
   return *this;
 }
 
 LsmIndexIterator::LsmIndexIterator(LsmIndex* tree, Transaction* txn,
                                    std::string_view begin, std::string_view end,
                                    bool ascending)
-    // OpenLsmScanCursor produces a transaction-filtered snapshot into the
-    // bounded sliding window without pinning pages or leaves; resolve_head
-    // callers (IndexScanIterator) call DisableStableLeafCache() explicitly.
     : tree_(tree), txn_(txn), begin_(begin), end_(end), ascending_(ascending) {
   if (tree_ == nullptr || txn_ == nullptr ||
       txn_->GetPageManager() == nullptr) {
-    valid_ = false;
     return;
   }
-  PageManager* pm = txn_->GetPageManager();
-  // Both ascending and descending scans stream lazily through PageManager's
-  // bounded-memory LsmScanCursor (~32 KiB per SSTable run) and keep only a
-  // bounded sliding window in RAM, so early-terminating scans (LIMIT pushdown,
-  // DESC LIMIT 1) never materialize O(N) entries.
-  scan_cursor_ =
-      pm->OpenLsmScanCursor(tree_->Root(), begin_, end_, txn_, ascending_);
-  if (PullNext()) {
-    valid_ = true;
-    idx_ = 0;
-    return;
-  }
-  valid_ = false;
+  scan_cursor_ = txn_->GetPageManager()->OpenLsmScanCursor(
+      tree_->Root(), begin_, end_, txn_, ascending_);
+  valid_ = PullNext();
 }
 
 const std::pair<std::string, std::string>* LsmIndexIterator::EntryAt(
@@ -187,12 +137,9 @@ bool LsmIndexIterator::PullNext() {
     }
     return false;
   }
-  const size_t entry_bytes = entry.first.size() + entry.second.size();
+  window_bytes_ += entry.first.size() + entry.second.size();
   window_.push_back(std::move(entry));
-  window_bytes_ += entry_bytes;
-  // Evict oldest entries once the window exceeds the entry or byte cap,
-  // preserving the current entry plus at least one predecessor so a single
-  // backward step stays O(1) without reopening a cursor.
+  // Keep at least one predecessor so a single backward step stays O(1).
   while (
       window_.size() > 2 &&
       (window_.size() > kMaxWindowEntries || window_bytes_ > kMaxWindowBytes) &&
@@ -208,14 +155,10 @@ bool LsmIndexIterator::PullNext() {
 }
 
 std::string_view LsmIndexIterator::KeyView() const {
-  // A lazy cursor may have failed while previous entries are still buffered
-  // (e.g. after backward step). Never hand back one of those stale keys as if
-  // it were current -- Key() must agree with GetStatus()/Value(), so report no
-  // key once the cursor has recorded an error.
-  if (status_ != Status::kSuccess) {
+  if (status_ != Status::kSuccess || !valid_) {
     return {};
   }
-  const auto* e = valid_ ? EntryAt(idx_) : nullptr;
+  const auto* e = EntryAt(idx_);
   return e != nullptr ? std::string_view(e->first) : std::string_view{};
 }
 
@@ -223,10 +166,7 @@ std::string LsmIndexIterator::Key() const { return std::string(KeyView()); }
 
 bool LsmIndexIterator::DecodeCompositeKey(std::string* key_out,
                                           RowPosition* pos_out) const {
-  if (!IsValid()) {
-    return false;
-  }
-  return LsmIndex::DecodeNonUniqueKey(KeyView(), key_out, pos_out);
+  return IsValid() && LsmIndex::DecodeNonUniqueKey(KeyView(), key_out, pos_out);
 }
 
 bool LsmIndexIterator::TryReadLiveValue(std::string* out,
@@ -237,14 +177,10 @@ bool LsmIndexIterator::TryReadLiveValue(std::string* out,
   if (out != nullptr) {
     out->clear();
   }
-  // Mirror Key(): a lazy cursor may have failed while older entries are still
-  // buffered. Returning one of those while Key() reports no key would hand
-  // callers an inconsistent (empty key, non-empty value) entry and hide the
-  // error, so once status_ is set both accessors report no data.
-  if (status_ != Status::kSuccess) {
+  if (status_ != Status::kSuccess || !valid_) {
     return false;
   }
-  const auto* e = valid_ ? EntryAt(idx_) : nullptr;
+  const auto* e = EntryAt(idx_);
   if (e == nullptr) {
     return false;
   }
@@ -259,16 +195,11 @@ bool LsmIndexIterator::TryReadLiveValue(std::string* out,
       return true;
     }
     if (live.GetStatus() == Status::kNotExists) {
-      // The key vanished between cursor creation and this live re-read. Do not
-      // leak a fake payload to generic callers; signal *vanished so
-      // resolve-head index scans can advance past the deleted entry cleanly.
       if (vanished != nullptr) {
         *vanished = true;
       }
       return false;
     }
-    // A real read failure (I/O error, corruption, ...) must reach GetStatus()
-    // instead of silently falling through to the stale snapshot value.
     status_ = live.GetStatus();
     return false;
   }
@@ -280,34 +211,22 @@ bool LsmIndexIterator::TryReadLiveValue(std::string* out,
 
 std::string LsmIndexIterator::Value() const {
   std::string out;
-  if (!TryReadLiveValue(&out, nullptr)) {
-    return {};
-  }
-  return out;
+  return TryReadLiveValue(&out, nullptr) ? out : std::string{};
 }
 
 void LsmIndexIterator::StepForwardInScanDirection() {
-  // IsValid() also checks the sticky cursor status; do not advance past an
-  // entry once an error has been recorded.
   if (!IsValid()) {
     return;
   }
   ++idx_;
   if (idx_ < EntryCount()) {
-    // Revisiting an already-pulled entry after a backward step. The cursor can
-    // fail while such buffered entries remain (PullNext has not been called
-    // again yet), so surface that error now instead of letting GetStatus()
-    // keep reporting a clean exhaustion.
-    if (scan_cursor_ != nullptr && status_ == Status::kSuccess) {
-      const Status cursor_status = scan_cursor_->status();
-      if (cursor_status != Status::kSuccess) {
-        status_ = cursor_status;
-      }
+    if (scan_cursor_ != nullptr && status_ == Status::kSuccess &&
+        scan_cursor_->status() != Status::kSuccess) {
+      status_ = scan_cursor_->status();
     }
     return;
   }
   if (scan_cursor_ != nullptr && PullNext()) {
-    // The pulled entry now sits at logical position idx_.
     return;
   }
   valid_ = false;
@@ -325,11 +244,9 @@ void LsmIndexIterator::StepBackwardInScanDirection() {
     }
     return false;
   };
-  if (scan_cursor_ != nullptr && status_ == Status::kSuccess) {
-    fail_step(scan_cursor_->status());
-    if (status_ != Status::kSuccess) {
-      return;
-    }
+  if (scan_cursor_ != nullptr && status_ == Status::kSuccess &&
+      fail_step(scan_cursor_->status())) {
+    return;
   }
   if (idx_ == 0) {
     valid_ = false;
@@ -370,9 +287,8 @@ void LsmIndexIterator::StepBackwardInScanDirection() {
     valid_ = false;
     return;
   }
-  const size_t entry_bytes = prev_entry.first.size() + prev_entry.second.size();
+  window_bytes_ += prev_entry.first.size() + prev_entry.second.size();
   window_.push_front(std::move(prev_entry));
-  window_bytes_ += entry_bytes;
   --window_base_;
   --idx_;
 }
@@ -412,17 +328,15 @@ bool LsmIndexIterator::SeekBefore(std::string_view key) {
   window_bytes_ = entry.first.size() + entry.second.size();
   window_.push_back(std::move(entry));
   valid_ = true;
-  idx_ = 0;
   return true;
 }
 
 std::ostream& operator<<(std::ostream& o, const LsmIndexIterator& it) {
   if (!it.IsValid()) {
-    o << "<invalid LsmIndexIterator>";
-  } else {
-    o << "LsmIndexIterator(idx=" << it.idx_ << "/" << it.EntryCount() << ")";
+    return o << "<invalid LsmIndexIterator>";
   }
-  return o;
+  return o << "LsmIndexIterator(idx=" << it.idx_ << "/" << it.EntryCount()
+           << ")";
 }
 
 StatusOr<LsmIndex> LsmIndex::Open(Transaction& txn, page_id_t root) {
@@ -456,9 +370,6 @@ StatusOr<std::string> LsmIndex::Read(Transaction& txn,
 
 StatusOr<std::string> LsmIndex::ReadVisible(Transaction& txn,
                                             std::string_view key) const {
-  // Use the streaming cursor so even `key == ""` (where an empty `end` bound is
-  // unbounded above) inspects at most one entry in O(1) memory instead of
-  // materializing the entire LSM tree.
   auto cursor = txn.GetPageManager()->OpenLsmScanCursor(root_, key, key, &txn,
                                                         /*ascending=*/true);
   std::pair<std::string, std::string> entry;
@@ -504,14 +415,14 @@ bool LsmIndex::DecodeNonUniqueKey(std::string_view composite_key,
         terminated = true;
         break;
       }
-      if (composite_key[i + 1] == '\x01') {
-        decoded.push_back('\0');
-        i += 2;
-        continue;
+      if (composite_key[i + 1] != '\x01') {
+        return false;
       }
-      return false;
+      decoded.push_back('\0');
+      i += 2;
+    } else {
+      decoded.push_back(composite_key[i++]);
     }
-    decoded.push_back(composite_key[i++]);
   }
   if (!terminated) {
     return false;
@@ -580,11 +491,8 @@ LsmIndexIterator LsmIndex::BeginNonUnique(Transaction& txn,
                                           std::string_view begin,
                                           std::string_view end,
                                           bool ascending) {
-  const std::string raw_begin =
-      begin.empty() ? std::string{} : NonUniqueRangeBegin(begin);
-  const std::string raw_end =
-      end.empty() ? std::string{} : NonUniqueRangeEnd(end);
-  return Begin(txn, raw_begin, raw_end, ascending);
+  return Begin(txn, begin.empty() ? std::string{} : NonUniqueRangeBegin(begin),
+               end.empty() ? std::string{} : NonUniqueRangeEnd(end), ascending);
 }
 
 LsmIndexIterator LsmIndex::BeginNonUniqueKey(Transaction& txn,
@@ -602,22 +510,16 @@ StatusOr<std::vector<std::string>> LsmIndex::ScanPartitionBoundaries(
       std::min(std::max<size_t>(1, leaves_per_partition),
                std::numeric_limits<size_t>::max() / kKeysPerVirtualLeaf);
   const size_t step = clamped_leaves * kKeysPerVirtualLeaf;
-  // Stream through the bounded-memory cursor instead of materializing all O(N)
-  // keys and values via LsmScanRange.
   auto cursor = txn.GetPageManager()->OpenLsmScanCursor(root_, begin, end, &txn,
                                                         /*ascending=*/true);
   std::vector<std::string> boundaries;
   std::pair<std::string, std::string> entry;
-  size_t index = 0;
-  while (cursor->Next(&entry)) {
-    if (index >= step && (index % step) == 0) {
-      if (begin.empty() || entry.first > begin) {
-        if (boundaries.empty() || entry.first > boundaries.back()) {
-          boundaries.push_back(std::move(entry.first));
-        }
-      }
+  for (size_t index = 0; cursor->Next(&entry); ++index) {
+    if (index >= step && (index % step) == 0 &&
+        (begin.empty() || entry.first > begin) &&
+        (boundaries.empty() || entry.first > boundaries.back())) {
+      boundaries.push_back(std::move(entry.first));
     }
-    ++index;
   }
   RETURN_IF_FAIL(cursor->status());
   return boundaries;

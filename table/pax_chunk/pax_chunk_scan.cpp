@@ -1,18 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #include <algorithm>
 #include <bit>
@@ -29,141 +15,6 @@
 
 namespace tinylamb {
 
-namespace {
-
-bool ParseSmallDict8(const char* region, uint32_t n, uint32_t param,
-                     const char* end, ParsedDictHeader* d) {
-  return ParseDictHeader(region, end, n, 8, d) && d->ncodes <= 1024 &&
-         param == d->ncodes;
-}
-
-bool DictCodeHistogramImpl(const char* region, uint32_t n, uint32_t param,
-                           const char* end, std::vector<uint64_t>* freq,
-                           ParsedDictHeader* dict_out) {
-  ParsedDictHeader d;
-  if (freq == nullptr || !ParseSmallDict8(region, n, param, end, &d)) {
-    return false;
-  }
-  if (dict_out != nullptr) {
-    *dict_out = d;
-  }
-  freq->assign(static_cast<size_t>(d.ncodes) + 1, 0);
-  const auto cw32 = static_cast<uint32_t>(d.cw);
-  const bool b_exp = DictPassByteExpandable(cw32);
-  const uint32_t pb = b_exp ? (8U / cw32) : 1U, mask = (1U << cw32) - 1U;
-  const auto* src = reinterpret_cast<const uint8_t*>(d.codes);
-  WordBitReader br(d.codes, d.dict);
-  for (uint32_t i = 0; i < n; ++i) {
-    const uint64_t c =
-        b_exp ? ((src[i / pb] >> (8U - cw32 * ((i % pb) + 1U))) & mask)
-              : br.get(d.cw);
-    ++(*freq)[c < d.ncodes ? c : d.ncodes];
-  }
-  return true;
-}
-
-template <typename Fn>
-uint64_t ForEachOpDictMatch(const ParsedDictHeader& d, uint32_t n, uint64_t lo,
-                            uint64_t span, bool clamp_pass, Fn&& on_hit) {
-  WordBitReader br(d.codes, d.dict);
-  const bool exact = (1ULL << d.cw) == d.ncodes;
-  uint64_t cnt = 0;
-  for (uint32_t i = 0; i < n; ++i) {
-    const uint64_t c = br.get(d.cw);
-    const bool in_dom = exact || c < d.ncodes;
-    if (in_dom ? (c - lo < span) : clamp_pass) {
-      ++cnt;
-      on_hit(i, c, in_dom);
-    }
-  }
-  return cnt;
-}
-
-}  // namespace
-
-bool DictCodeHistogram(const char* region, uint32_t n, uint32_t param,
-                       const char* region_end,
-                       std::vector<uint64_t>* freq_out) {
-  return DictCodeHistogramImpl(region, n, param, region_end, freq_out, nullptr);
-}
-
-bool DictColumnSum(const char* region, uint32_t n, uint32_t param,
-                   const char* region_end, int64_t* sum_out) {
-  std::vector<uint64_t> freq;
-  ParsedDictHeader d;
-  if (sum_out == nullptr ||
-      !DictCodeHistogramImpl(region, n, param, region_end, &freq, &d)) {
-    return false;
-  }
-  platform::Int128 sum = 0;
-  for (uint16_t k = 0; k < d.ncodes; ++k) {
-    sum += static_cast<platform::Int128>(d.ValueAt(k)) *
-           static_cast<platform::Int128>(freq[k]);
-  }
-  if (!FitsInI64(sum)) {
-    return false;
-  }
-  *sum_out = static_cast<int64_t>(sum);
-  return true;
-}
-
-void OpDictWindowForValue(const char* region, uint32_t n, uint32_t param,
-                          PaxChunk::CompareOp op, int64_t lit, uint64_t* lo,
-                          uint64_t* span, bool* clamp_pass) {
-  const int cw = BitsNeeded(param > 0 ? param - 1 : 0);
-  const char* dict =
-      region + 2 + ((static_cast<size_t>(n) * static_cast<size_t>(cw) + 7) / 8);
-  auto at = [&](uint64_t d) {
-    return static_cast<int64_t>(ReadBE64(dict + (d * 8)));
-  };
-  const auto bnd = [&](bool upper) {
-    uint16_t a = 0, b = static_cast<uint16_t>(param);
-    while (a < b) {
-      const auto m = static_cast<uint16_t>(a + ((b - a) / 2));
-      if (upper ? (at(m) <= lit) : (at(m) < lit)) {
-        a = static_cast<uint16_t>(m + 1);
-      } else {
-        b = m;
-      }
-    }
-    return uint64_t{a};
-  };
-  using Op = PaxChunk::CompareOp;
-  const uint64_t wlo = (op == Op::kEq || op == Op::kGe) ? bnd(false)
-                       : (op == Op::kGt)                ? bnd(true)
-                                                        : 0;
-  const uint64_t whi = (op == Op::kEq)
-                           ? ((wlo < param && at(wlo) == lit) ? wlo + 1 : wlo)
-                       : (op == Op::kLt || op == Op::kLe) ? bnd(op == Op::kLe)
-                                                          : param;
-  *lo = wlo;
-  *span = whi - wlo;
-  *clamp_pass = EvalCompareOp(op, int64_t{0}, lit);
-}
-
-bool OpDictRegionCountSum(const char* region, uint32_t n, uint32_t param,
-                          const char* region_end, PaxChunk::CompareOp op,
-                          int64_t lit, uint64_t* count_out, int64_t* sum_out) {
-  ParsedDictHeader d;
-  if (count_out == nullptr ||
-      !ParseSmallDict8(region, n, param, region_end, &d)) {
-    return false;
-  }
-  uint64_t lo = 0, span = 0, sum = 0;
-  bool clamp_pass = false;
-  OpDictWindowForValue(region, n, param, op, lit, &lo, &span, &clamp_pass);
-  *count_out = ForEachOpDictMatch(d, n, lo, span, clamp_pass,
-                                  [&](uint32_t, uint64_t c, bool in_dom) {
-                                    if (in_dom && sum_out != nullptr) {
-                                      sum += ReadBE64(d.dict + (c * 8));
-                                    }
-                                  });
-  if (sum_out != nullptr) {
-    *sum_out = static_cast<int64_t>(sum);
-  }
-  return true;
-}
-
 namespace codec_benchmark {
 
 bool OpDictRangeFold(const EncodedBlock& block, int64_t low, int64_t high,
@@ -174,26 +25,42 @@ bool OpDictRangeFold(const EncodedBlock& block, int64_t low, int64_t high,
   const uint32_t n = block.row_count;
   if (count_out == nullptr || block.kind != ValueKind::kInt64 ||
       block.scheme != Scheme::kOpDict ||
-      !ParseSmallDict8(reg, n, block.param, reg + block.bytes.size(), &d) ||
+      !ParseDictHeader(reg, reg + block.bytes.size(), n, 8, &d) ||
+      d.ncodes > 1024 || block.param != d.ncodes ||
       (!output_mask.empty() &&
        static_cast<uint64_t>(row_offset) + n > output_mask.size() * 64ULL)) {
     return false;
   }
-  uint64_t lo_c = 0, hi_c = 0, ig = 0;
-  bool ic = false;
-  if (low < high) {
-    OpDictWindowForValue(reg, n, block.param, PaxChunk::CompareOp::kGe, low,
-                         &lo_c, &ig, &ic);
-    OpDictWindowForValue(reg, n, block.param, PaxChunk::CompareOp::kLt, high,
-                         &ig, &hi_c, &ic);
+  auto lb = [&](int64_t lit) {
+    uint16_t a = 0, b = d.ncodes;
+    while (a < b) {
+      const auto m = static_cast<uint16_t>(a + ((b - a) / 2));
+      if (d.ValueAt(m) < lit) {
+        a = static_cast<uint16_t>(m + 1);
+      } else {
+        b = m;
+      }
+    }
+    return uint64_t{a};
+  };
+  const uint64_t lo = low < high ? lb(low) : 0;
+  const uint64_t hi = low < high ? lb(high) : 0;
+  const uint64_t span = hi > lo ? hi - lo : 0;
+  const bool clamp_pass = low <= 0 && 0 < high;
+  const bool exact = (1ULL << d.cw) == d.ncodes;
+  WordBitReader br(d.codes, d.dict);
+  uint64_t cnt = 0;
+  for (uint32_t row = 0; row < n; ++row) {
+    const uint64_t c = br.get(d.cw);
+    const bool in_dom = exact || c < d.ncodes;
+    if (in_dom ? (c - lo < span) : clamp_pass) {
+      ++cnt;
+      if (!output_mask.empty()) {
+        SetLsbBit(output_mask.data(), row_offset + row);
+      }
+    }
   }
-  *count_out = ForEachOpDictMatch(
-      d, n, lo_c, hi_c > lo_c ? hi_c - lo_c : 0, low <= 0 && 0 < high,
-      [&](uint32_t row, uint64_t, bool) {
-        if (!output_mask.empty()) {
-          SetLsbBit(output_mask.data(), row_offset + row);
-        }
-      });
+  *count_out = cnt;
   return true;
 }
 
@@ -212,11 +79,19 @@ StatusOr<uint32_t> PaxChunk::ByteSliceNullAwareCount(const char* region,
     return StatusError(StatusCode::kCorrupt,
                        "ByteSliceNullAwareCount received null or empty region");
   }
+  auto cmp = [&](int64_t lhs) {
+    using Op = CompareOp;
+    return op == Op::kEq   ? lhs == lit
+           : op == Op::kLe ? lhs <= lit
+           : op == Op::kLt ? lhs < lit
+           : op == Op::kGe ? lhs >= lit
+                           : (op == Op::kGt && lhs > lit);
+  };
   uint32_t count = 0;
   for (uint32_t i = 0; i < n; ++i) {
     if (null_bmp == nullptr || !TestMsbBit(null_bmp, i)) {
-      count += static_cast<uint32_t>(EvalCompareOp(
-          op, Int64RegionAt(region, s, param, n, i, region_end), lit));
+      count += static_cast<uint32_t>(
+          cmp(Int64RegionAt(region, s, param, n, i, region_end)));
     }
   }
   return count;
@@ -290,8 +165,7 @@ struct XorBuildScratch {
 };
 
 uint32_t HashIndexSlot(int64_t k, uint32_t mask) {
-  auto h = static_cast<uint64_t>(k);
-  h ^= h >> 33;
+  auto h = static_cast<uint64_t>(k) ^ (static_cast<uint64_t>(k) >> 33);
   h *= 0xFF51AFD7ED558CCDULL;
   return static_cast<uint32_t>((h ^ (h >> 33)) & mask);
 }
@@ -385,12 +259,9 @@ void BuildRgXorCells(const std::vector<RgColumnProfile>& prof, uint32_t rg_idx,
   auto& [keys, hash, bk, kl, order, start, fill, stk, peel, refs, done] = *xs;
   for (slot_t c = 0; c < f->column_count; ++c) {
     bool covered = !prof[c].is_i64;
-    for (size_t i = f->inv_index.size(); !covered && i > 0;) {
-      --i;
-      if (f->inv_index[i].group < rg_idx) {
-        break;
-      }
-      covered = f->inv_index[i].group == rg_idx && f->inv_index[i].column == c;
+    for (size_t i = f->inv_index.size();
+         !covered && i > 0 && f->inv_index[i - 1].group == rg_idx; --i) {
+      covered = f->inv_index[i - 1].column == c;
     }
     keys.clear();
     if (!covered) {
@@ -598,7 +469,7 @@ void SerializeFooterAndStats(
     const std::vector<int64_t>& col_mode_val,
     const std::vector<uint64_t>& col_mode_cnt, PaxChunk::Footer* f,
     std::vector<char>* data, size_t* footer_start_out) {
-  constexpr int B = PaxChunk::Footer::ColumnStats::HIST_BINS;
+  constexpr int B = PaxChunk::Footer::kHistBins;
   f->col_modes.assign(f->column_count, 0);
   f->col_mode_counts.assign(f->column_count, 0);
   f->col_hists.assign(static_cast<size_t>(f->column_count) * B, 0);
@@ -621,27 +492,14 @@ void SerializeFooterAndStats(
     }
   }
   auto& out = *data;
-  auto wr = [&](auto... vs) {
-    auto one = [&](auto v) {
-      if constexpr (sizeof(v) == 1) {
-        out.push_back(static_cast<char>(v));
-      } else if constexpr (sizeof(v) == 2) {
-        AppendBE16(out, static_cast<uint16_t>(v));
-      } else if constexpr (sizeof(v) == 4) {
-        AppendBE32(out, static_cast<uint32_t>(v));
-      } else {
-        AppendBE64(out, static_cast<uint64_t>(v));
-      }
-    };
-    (one(vs), ...);
-  };
+  auto wr = [&](auto... vs) { (AppendBE(out, vs), ...); };
   auto wr_vec = [&](const auto&... vecs) {
     auto one = [&](const auto& v) {
       if constexpr (sizeof(*v.begin()) == 1) {
         AppendRange(out, v);
       } else {
         for (const auto& x : v) {
-          wr(x);
+          AppendBE(out, x);
         }
       }
     };
@@ -828,9 +686,8 @@ StatusOr<PaxChunk> PaxChunk::BuildFromSortedRun(const SortedRun& run,
   const bool no_inv = EnvSet("TINYLAMB_NO_INV_IDX"),
              no_xor = EnvSet("TINYLAMB_NO_XOR8");
   const AdaptiveEnv env{
-      .force_plain = ForcePlain(),
+      .force_plain = EnvSet("TINYLAMB_FORCE_PLAIN"),
       .no_new_schemes = EnvSet("TINYLAMB_NO_NEW_SCHEMES"),
-      .no_inv_idx = no_inv,
       .forced_scheme = platform::GetEnv("TINYLAMB_FORCE_SCHEME")};
   const size_t rsv =
       (run.Size() * static_cast<size_t>(cc) * 8) + (64 << 10) +
@@ -855,21 +712,18 @@ StatusOr<PaxChunk> PaxChunk::BuildFromSortedRun(const SortedRun& run,
     group_rows.reserve(kRowGroupSize);
   }
   bool pgm_usable = (kvt == ValueType::kInt64);
-  std::vector<int64_t> pgm_keys;
+  std::vector<int64_t> pgm_keys, col_mode_val(cc, 0);
   pgm_keys.reserve(pgm_usable ? std::max<size_t>(run.Size(), kRowGroupSize)
                               : kRowGroupSize);
-  std::vector<FlatMapI64> col_freq;
-  col_freq.reserve(cc);
-  for (slot_t c = 0; c < cc; ++c) {
-    col_freq.emplace_back(kMaxModeKeys);
-  }
+  std::vector<FlatMapI64> col_freq(cc);
   std::vector<std::vector<ModeFrontEntry>> mode_front(
       cc, std::vector<ModeFrontEntry>(kModeFrontSize));
-  std::vector<int64_t> col_mode_val(cc, 0);
   std::vector<uint64_t> col_mode_cnt(cc, 0);
   std::vector<RgColumnProfile> prof;
   XorBuildScratch xor_scratch;
   size_t group_fill = 0, total_rows = 0;
+  const std::span<const Row> empty_rows;
+  const RgCells* soa_ptr = use_soa ? &soa : nullptr;
   for (SortedRun::Iterator it = run.Begin(sc); it.IsValid();) {
     if (!it.IsDeleted()) {
       if (use_soa) {
@@ -892,11 +746,11 @@ StatusOr<PaxChunk> PaxChunk::BuildFromSortedRun(const SortedRun& run,
       continue;
     }
     soa.n = group_fill;
-    const std::span<const Row> live =
-        use_soa ? std::span<const Row>{}
-                : std::span<const Row>(group_rows.data(), group_fill);
+    const auto live = use_soa
+                          ? empty_rows
+                          : std::span<const Row>(group_rows.data(), group_fill);
     ProfileRowGroup(live, sc, prof, col_freq, col_mode_val, col_mode_cnt,
-                    pgm_keys, pgm_usable, use_soa ? &soa : nullptr, mode_front);
+                    pgm_keys, pgm_usable, soa_ptr, mode_front);
     if (!f.col_stats_present) {
       f.col_stats_present = f.all_zm_present = f.bloom_present =
           f.rg_sums_present = f.hll_present = true;
@@ -912,8 +766,7 @@ StatusOr<PaxChunk> PaxChunk::BuildFromSortedRun(const SortedRun& run,
                            "PAX chunk exceeds uint32 data offset limit");
       }
       f.column_offsets.push_back(static_cast<uint32_t>(data.size()));
-      EncodedCol enc = EncodeColumnAdaptive(c, sc, live, prof[c], env,
-                                            use_soa ? &soa : nullptr);
+      EncodedCol enc = EncodeColumnAdaptive(c, sc, live, prof[c], env, soa_ptr);
       f.encodings.push_back(static_cast<uint8_t>(enc.scheme));
       f.params.push_back(enc.param);
       AppendRange(data, enc.buf);
@@ -962,9 +815,7 @@ StatusOr<PaxChunk> PaxChunk::BuildFromSortedRun(const SortedRun& run,
   }
   f.footer_size = static_cast<uint32_t>(data.size() - footer_start);
   AppendBE32(data, f.footer_size);
-  PaxChunk chunk{std::move(data), std::move(f)};
-  chunk.chimp128_metadata_trusted_ = true;
-  return chunk;
+  return PaxChunk{std::move(data), std::move(f)};
 } catch (const std::exception& error) {
   return StatusError(StatusCode::kCorrupt,
                      std::string("PAX construction failed: ") + error.what());
@@ -988,7 +839,6 @@ void PaxChunk::BuildNullBitmapSummary() {
   f.null_summary_valid = f.null_any = false;
   f.null_uniform_groups = 0;
   f.null_uniform_stride = 0;
-  null_rg_offsets_.clear();
   if (!f.null_present) {
     f.null_summary_valid = true;
     return;
@@ -999,9 +849,7 @@ void PaxChunk::BuildNullBitmapSummary() {
   uint64_t total = 0, first = 0;
   uint32_t uniform = 0;
   bool same = true;
-  null_rg_offsets_.resize(f.row_group_count);
   for (uint32_t g = 0; g < f.row_group_count; ++g) {
-    null_rg_offsets_[g] = total;
     const uint64_t stride =
         static_cast<uint64_t>(f.column_count) * ((f.row_counts[g] + 7ULL) / 8);
     total += stride;
@@ -1009,7 +857,6 @@ void PaxChunk::BuildNullBitmapSummary() {
     uniform += static_cast<uint32_t>(same);
   }
   if (total != f.null_bitmaps.size()) {
-    null_rg_offsets_.clear();
     return;
   }
   f.null_uniform_groups = uniform;
@@ -1104,6 +951,17 @@ void SetSlotIntOrDouble(ValueType vt, int64_t raw, Value* slot) {
   }
 }
 
+Status ReadVarcharInto(const char* reg, Scheme s, uint32_t prm, uint32_t rc,
+                       uint32_t local, const char* end,
+                       const FsstDecodeView* fsst, Value* slot) {
+  Value tv = VarcharRegionAt(reg, s, prm, rc, local, end, fsst);
+  if (tv.IsNull()) {
+    return Status::kCorruption;
+  }
+  slot->SetString(tv.MoveString());
+  return Status::kSuccess;
+}
+
 Status ReadDirectRowCell(const PaxChunk& chunk, uint32_t g, slot_t c,
                          uint32_t local, ValueType vt, bool is_null,
                          std::span<const int64_t> decoded,
@@ -1139,15 +997,9 @@ Status ReadDirectRowCell(const PaxChunk& chunk, uint32_t g, slot_t c,
         slot);
     return Status::kSuccess;
   }
-  const FsstDecodeView fsst =
-      (vt == ValueType::kVarChar) ? chunk.FsstViewAt(oi) : FsstDecodeView{};
-  Value tv =
-      VarcharRegionAt(reg, s, f.params[oi], f.row_counts[g], local, end, &fsst);
-  if (tv.IsNull()) {
-    return Status::kCorruption;
-  }
-  slot->SetString(tv.MoveString());
-  return Status::kSuccess;
+  const FsstDecodeView fsst = chunk.FsstViewAt(oi);
+  return ReadVarcharInto(reg, s, f.params[oi], f.row_counts[g], local, end,
+                         &fsst, slot);
 }
 
 void MaybeFillSeqCaches(const PaxChunk& chunk, uint32_t g, const Schema& sc,
@@ -1171,20 +1023,21 @@ void MaybeFillSeqCaches(const PaxChunk& chunk, uint32_t g, const Schema& sc,
       }
       const size_t oi = (static_cast<size_t>(g) * cc) + c;
       const char *reg = nullptr, *end = nullptr;
-      ok = ResolveCellRegionSpan(f, oi, de, chunk.Data(), &reg, &end);
-      if (!ok) {
+      if (!ResolveCellRegionSpan(f, oi, de, chunk.Data(), &reg, &end)) {
+        ok = false;
         break;
       }
       cache->by_col[c].resize(rc);
       const auto s = static_cast<Scheme>(f.encodings[oi]);
       const FsstDecodeView fsst = chunk.FsstViewAt(oi);
-      for (uint32_t i = 0; i < rc && ok; ++i) {
+      for (uint32_t i = 0; i < rc; ++i) {
         if (!CellIsNull(f, g, c, i)) {
           Value tv = VarcharRegionAt(reg, s, f.params[oi], rc, i, end, &fsst);
-          ok = (tv.type == ValueType::kVarChar);
-          if (ok) {
-            cache->by_col[c][i] = tv.MoveString();
+          if (tv.type != ValueType::kVarChar) {
+            ok = false;
+            break;
           }
+          cache->by_col[c][i] = tv.MoveString();
         }
       }
     }
@@ -1198,8 +1051,7 @@ void MaybeFillSeqCaches(const PaxChunk& chunk, uint32_t g, const Schema& sc,
     const uint16_t rc = cache->seq_rc;
     for (size_t c = 0;
          rc != 0 && c < std::min<size_t>(cache->seq_cols.size(), cc); ++c) {
-      auto& cur = cache->seq_cols[c];
-      if (cur.kind == 2) {
+      if (auto& cur = cache->seq_cols[c]; cur.kind == 2) {
         auto& vals = cache->int_by_col[c];
         vals.resize(rc);
         try {
@@ -1237,12 +1089,9 @@ Status ReadSeqRow(const PaxChunk::VarcharGroupCache& cache, uint16_t cc,
     } else if (cache.valid && loc < cache.by_col[c].size()) {
       slot.CopyFromStringView(cache.by_col[c][loc]);
     } else {
-      Value tv = VarcharRegionAt(cur.region, cur.scheme, cur.prm, cache.seq_rc,
-                                 loc, cur.region_end, &cur.fsst);
-      if (tv.IsNull()) {
-        return Status::kCorruption;
-      }
-      slot.SetString(tv.MoveString());
+      RETURN_IF_FAIL(ReadVarcharInto(cur.region, cur.scheme, cur.prm,
+                                     cache.seq_rc, loc, cur.region_end,
+                                     &cur.fsst, &slot));
     }
   }
   return Status::kSuccess;
@@ -1421,7 +1270,6 @@ Status PaxChunk::ResolveSeqCursors(uint32_t g, const Schema& sc,
     cur.kind = is_num ? uint8_t{2} : uint8_t{3};
     cur.scheme = static_cast<Scheme>(f.encodings[oi]);
     cur.prm = f.params[oi];
-    cur.off_idx = oi;
     if (!is_num) {
       cur.fsst = FsstViewAt(oi);
     }
@@ -1452,20 +1300,8 @@ StatusOr<Value> PaxChunk::ReadColumnValue(size_t global_row_index,
     return Status::kCorruption;
   }
   uint32_t g = 0, local = 0;
-  const int res = ResolveRowGroup(global_row_index, &g, &local);
-  if (res == 2) {
-    return Status::kNotExists;
-  }
-  if (res != 0) {
-    size_t cum = 0;
-    for (; g < f.row_group_count && global_row_index >= cum + f.row_counts[g];
-         ++g) {
-      cum += f.row_counts[g];
-    }
-    if (g >= f.row_group_count) {
-      return Status::kNotExists;
-    }
-    local = static_cast<uint32_t>(global_row_index - cum);
+  if (const int res = ResolveRowGroup(global_row_index, &g, &local); res != 0) {
+    return res == 1 ? Status::kCorruption : Status::kNotExists;
   }
   const ValueType vt = sc.GetColumn(col_idx).Type();
   const bool is_null = f.null_present && CellIsNull(f, g, col_idx, local);
@@ -1478,26 +1314,16 @@ StatusOr<Value> PaxChunk::ReadColumnValue(size_t global_row_index,
   return out;
 }
 
-Value PaxChunk::ReadVarcharCellRg(slot_t col, uint32_t g,
-                                  uint32_t local) const {
-  const auto& f = footer_;
-  Value out;
-  if (g >= f.row_group_count || col >= f.column_count ||
-      g >= f.row_counts.size() || local >= f.row_counts[g] ||
-      ReadDirectRowCell(*this, g, col, local, ValueType::kVarChar,
-                        f.null_present && CellIsNull(f, g, col, local), {},
-                        nullptr, &out) != Status::kSuccess) {
-    return {};
-  }
-  return out;
-}
-
 namespace {
 
 bool IsKeyLookupValid(const PaxChunk::Footer& f, const Schema& sc) {
-  return f.key_column_index < f.column_count &&
-         IsSignedInt64PushdownColumn(sc, f.key_column_index) &&
-         f.key_column_type == static_cast<uint8_t>(ValueType::kInt64);
+  if (f.key_column_index >= f.column_count ||
+      f.key_column_index >= sc.ColumnCount() ||
+      f.key_column_type != static_cast<uint8_t>(ValueType::kInt64)) {
+    return false;
+  }
+  const Column& col = sc.GetColumn(f.key_column_index);
+  return col.Type() == ValueType::kInt64 && !col.IsUnsigned();
 }
 
 bool ReadIntKeyAt(const PaxChunk& chunk, size_t row, slot_t kci,
@@ -1565,15 +1391,15 @@ Status LocateKeyViaZoneMapOrScan(const PaxChunk::Footer& f,
     g1 = g0 + 1;
     cum = SumGroupRows(f, g0);
   }
+  const size_t de = ChunkDataEnd(f, data);
   for (uint32_t g = g0; g < g1; cum += f.row_counts[g++]) {
     const uint32_t rc = f.row_counts[g];
     const size_t oi = (static_cast<size_t>(g) * f.column_count) + kci;
-    const char* reg = RegionStartAt(f, g, kci, data, 0);
-    if (reg == nullptr) {
+    const char *reg = nullptr, *end = nullptr;
+    if (de == 0 || !ResolveCellRegionSpan(f, oi, de, data, &reg, &end)) {
       return Status::kCorruption;
     }
     const auto s = static_cast<Scheme>(f.encodings[oi]);
-    const char* end = RegionEndAt(f, g, kci, data);
     uint32_t local = 0;
     if (!RegionLowerBound(reg, s, f.params[oi], rc, key, &local, end)) {
       continue;
@@ -1588,14 +1414,6 @@ Status LocateKeyViaZoneMapOrScan(const PaxChunk::Footer& f,
     }
   }
   return Status::kNotExists;
-}
-
-bool ExtStatsColOk(const PaxChunk::Footer& f, slot_t col, const Schema& sc) {
-  constexpr size_t B = PaxChunk::Footer::ColumnStats::HIST_BINS;
-  return f.ext_stats_present && col < f.column_count &&
-         IsSignedInt64PushdownColumn(sc, col) && col < f.col_mins.size() &&
-         col < f.col_maxs.size() &&
-         f.col_hists.size() >= (static_cast<size_t>(col) + 1) * B;
 }
 
 }  // namespace
@@ -1636,183 +1454,6 @@ StatusOr<Row> PaxChunk::ReadRowByKey(int64_t key_value,
   size_t row_index = 0;
   RETURN_IF_FAIL(PointLookup(key_value, sc, &row_index));
   return ReadRow(row_index, sc);
-}
-
-bool PaxChunk::RGOverlapsCol(int32_t g, slot_t col, int64_t lo,
-                             int64_t hi) const {
-  const auto& f = footer_;
-  const size_t zi = (static_cast<size_t>(g) * f.column_count) + col;
-  return !f.all_zm_present || zi >= f.all_zone_mins.size() ||
-         zi >= f.all_zone_maxs.size() ||
-         (RgColHasNull(f, static_cast<uint32_t>(g), col) && lo <= 0 &&
-          0 <= hi) ||
-         (f.all_zone_mins[zi] <= hi && f.all_zone_maxs[zi] >= lo);
-}
-
-Status PaxChunk::ColumnStats(slot_t col_idx, const Schema& sc,
-                             Footer::ColumnStats* out) const {
-  const auto& f = footer_;
-  if (!f.col_stats_present || col_idx >= f.column_count ||
-      !IsSignedInt64PushdownColumn(sc, col_idx) ||
-      col_idx >= f.col_counts.size() || col_idx >= f.col_sum_valid.size() ||
-      col_idx >= f.col_sums.size() || f.col_sum_valid[col_idx] == 0U) {
-    return Status::kNotImplemented;
-  }
-  out->count = f.col_counts[col_idx];
-  out->sum = f.col_sums[col_idx];
-  constexpr size_t B = Footer::ColumnStats::HIST_BINS;
-  if (ExtStatsColOk(f, col_idx, sc) && col_idx < f.col_nulls.size() &&
-      col_idx < f.col_modes.size() && col_idx < f.col_mode_counts.size()) {
-    out->min = f.col_mins[col_idx];
-    out->max = f.col_maxs[col_idx];
-    out->null_count = f.col_nulls[col_idx];
-    out->mode_value = f.col_modes[col_idx];
-    out->mode_count = f.col_mode_counts[col_idx];
-    std::copy_n(
-        f.col_hists.begin() + static_cast<ptrdiff_t>(col_idx * size_t{B}), B,
-        out->hist_counts.begin());
-  }
-  return Status::kSuccess;
-}
-
-Status PaxChunk::CountNonNull(slot_t col_idx, const Schema& sc,
-                              uint64_t* out) const {
-  const auto& f = footer_;
-  if (!f.col_stats_present || !f.ext_stats_present ||
-      col_idx >= f.column_count || !IsSignedInt64PushdownColumn(sc, col_idx) ||
-      col_idx >= f.col_counts.size() || col_idx >= f.col_nulls.size()) {
-    return Status::kNotImplemented;
-  }
-  *out = f.col_counts[col_idx] -
-         std::min(f.col_nulls[col_idx], f.col_counts[col_idx]);
-  return Status::kSuccess;
-}
-
-Status PaxChunk::CountEqualFromStats(slot_t col_idx, const Schema& sc,
-                                     int64_t lit, uint64_t* count_out,
-                                     bool* exact_out) const {
-  const auto& f = footer_;
-  constexpr size_t B = Footer::ColumnStats::HIST_BINS;
-  if (!ExtStatsColOk(f, col_idx, sc) || col_idx >= f.col_modes.size() ||
-      col_idx >= f.col_mode_counts.size()) {
-    return Status::kNotImplemented;
-  }
-  *exact_out = (lit == f.col_modes[col_idx]);
-  if (*exact_out) {
-    *count_out = f.col_mode_counts[col_idx];
-  } else {
-    const int64_t mn = f.col_mins[col_idx], mx = f.col_maxs[col_idx];
-    *count_out = (mx < mn || lit < mn || lit > mx)
-                     ? 0
-                     : f.col_hists[(static_cast<size_t>(col_idx) * B) +
-                                   HistogramBin(lit, mn, mx, B)];
-  }
-  return Status::kSuccess;
-}
-
-Status PaxChunk::CountRangeFromStats(slot_t col_idx, const Schema& sc,
-                                     int64_t lo, int64_t hi,
-                                     uint64_t* count_out) const {
-  const auto& f = footer_;
-  constexpr uint64_t B = Footer::ColumnStats::HIST_BINS;
-  if (!ExtStatsColOk(f, col_idx, sc) || lo > hi) {
-    return Status::kNotImplemented;
-  }
-  const int64_t mn = f.col_mins[col_idx], mx = f.col_maxs[col_idx];
-  if (mx < mn || hi < mn || lo > mx) {
-    *count_out = 0;
-    return Status::kSuccess;
-  }
-  const uint64_t bl = HistogramBin(std::max(lo, mn), mn, mx, B),
-                 bh = std::min<uint64_t>(
-                     HistogramBin(std::min(hi, mx), mn, mx, B), B - 1);
-  const auto base = f.col_hists.begin() +
-                    static_cast<ptrdiff_t>(static_cast<size_t>(col_idx) * B);
-  *count_out =
-      std::accumulate(base + static_cast<ptrdiff_t>(bl),
-                      base + static_cast<ptrdiff_t>(bh + 1), uint64_t{0});
-  return Status::kSuccess;
-}
-
-bool MetadataRangeAggregate(const std::vector<const PaxChunk*>& chunks,
-                            const Schema& sc, int64_t lo, int64_t hi,
-                            slot_t col, int64_t* sum_out, uint64_t* count_out,
-                            uint64_t max_gen) {
-  if (lo > hi || col >= sc.ColumnCount() ||
-      sc.GetColumn(col).Type() != ValueType::kInt64) {
-    return false;
-  }
-  using platform::Int128;
-  struct Contrib {
-    int64_t lo, hi, sum;
-    uint64_t count;
-  };
-  std::vector<Contrib> contribs;
-  for (const PaxChunk* c : chunks) {
-    if (c == nullptr || (max_gen != UINT64_MAX && c->Generation() > max_gen)) {
-      continue;
-    }
-    const auto& f = c->GetFooter();
-    const slot_t kci = f.key_column_index;
-    if (kci >= sc.ColumnCount() || f.row_counts.size() < f.row_group_count ||
-        !f.zone_map_present || f.group_min_keys.size() < f.row_group_count ||
-        f.group_min_keys.empty() ||
-        f.group_max_keys.size() != f.group_min_keys.size() ||
-        sc.GetColumn(kci).Type() != ValueType::kInt64) {
-      return false;
-    }
-    const int64_t c_lo = f.group_min_keys.front(),
-                  c_hi = f.group_max_keys.back();
-    if (c_hi < lo || c_lo > hi) {
-      continue;
-    }
-    if (c_lo < lo || c_hi > hi || col >= f.column_count ||
-        col >= f.col_sum_valid.size() || f.col_sum_valid[col] == 0U ||
-        (f.ext_stats_present && kci < f.col_nulls.size() &&
-         f.col_nulls[kci] > 0)) {
-      return false;
-    }
-    Int128 s = 0;
-    if (f.col_stats_present && col < f.col_sums.size()) {
-      s = f.col_sums[col];
-    } else if (f.rg_sums_present) {
-      for (size_t g = 0; g < f.row_group_count; ++g) {
-        const size_t zi = (g * f.column_count) + col;
-        if (zi >= f.rg_sums.size()) {
-          return false;
-        }
-        s += f.rg_sums[zi];
-      }
-    } else {
-      return false;
-    }
-    for (uint32_t g = 0; f.null_present && g < f.row_group_count; ++g) {
-      if (RgColHasNull(f, g, kci)) {
-        return false;
-      }
-    }
-    if (!FitsInI64(s)) {
-      return false;
-    }
-    contribs.push_back({c_lo, c_hi, static_cast<int64_t>(s),
-                        SumGroupRows(f, f.row_group_count)});
-  }
-  std::ranges::sort(contribs, {}, &Contrib::lo);
-  Int128 total_sum = 0;
-  uint64_t total_cnt = 0;
-  for (size_t i = 0; i < contribs.size(); ++i) {
-    if (i > 0 && contribs[i - 1].hi >= contribs[i].lo) {
-      return false;
-    }
-    total_sum += contribs[i].sum;
-    total_cnt += contribs[i].count;
-  }
-  if (!FitsInI64(total_sum)) {
-    return false;
-  }
-  *sum_out = static_cast<int64_t>(total_sum);
-  *count_out = total_cnt;
-  return true;
 }
 
 Status PaxChunk::HashLookup(int64_t key_value, size_t* row_index_out) const {
@@ -1857,14 +1498,6 @@ Status PaxChunk::LowerBoundIndex(int64_t key_value, const Schema& sc,
   }
   return LocateKeyViaZoneMapOrScan(footer_, data_, kci, key_value, false,
                                    index_out);
-}
-
-std::ostream& operator<<(std::ostream& o, const PaxChunk& c) {
-  return o << "PaxChunk{ data=" << c.data_.size()
-           << " bytes, row_groups=" << c.footer_.row_group_count
-           << " columns=" << c.footer_.column_count
-           << " total_rows=" << c.TotalRowCount()
-           << " schema_version=" << c.footer_.schema_version << " }";
 }
 
 namespace {
@@ -1991,8 +1624,7 @@ bool ValidateDeserializedFooterMetadata(const PaxChunk& chunk) {
     uint64_t nulls = 0;
   };
   auto scan_rg = [&](uint32_t g, slot_t c, bool need_sum) {
-    RgScan s;
-    s.rc = f.row_counts[g];
+    RgScan s{.rc = f.row_counts[g]};
     buf.resize(s.rc);
     if (s.rc > 0) {
       chunk.DecodeInt64ColumnRg(c, g, buf.data());
@@ -2088,12 +1720,11 @@ bool ValidateDeserializedFooterMetadata(const PaxChunk& chunk) {
   }
   auto check_sec_hdr = [&](size_t ci, const auto& vec) -> int64_t {
     const auto& cur = vec[ci];
-    if ((ci > 0 && std::pair(vec[ci - 1].group, vec[ci - 1].column) >=
-                       std::pair(cur.group, cur.column)) ||
-        is_fsst(cur.group, cur.column)) {
-      return -1;
-    }
-    return scan_rg(cur.group, cur.column, false).rc;
+    return ((ci > 0 && std::pair(vec[ci - 1].group, vec[ci - 1].column) >=
+                           std::pair(cur.group, cur.column)) ||
+            is_fsst(cur.group, cur.column))
+               ? -1
+               : static_cast<int64_t>(scan_rg(cur.group, cur.column, false).rc);
   };
   for (size_t ci = 0; f.inv_idx_present && ci < f.inv_index.size(); ++ci) {
     const int64_t rc = check_sec_hdr(ci, f.inv_index);
@@ -2181,29 +1812,23 @@ struct FooterCursor {
   }
   bool OptHdr(bool* flag, uint64_t bytes, int st, bool trail = false) {
     if (!ok || (trail && p >= end)) {
-      return ok;
+      return false;
     }
     if (p >= end || static_cast<uint8_t>(base[p]) > 1) {
       return Fail(st, p);
     }
     *flag = (U8() != 0);
-    if (!*flag) {
-      return true;
-    }
-    return Need(bytes) || Fail(st, p);
+    return *flag && (Need(bytes) || Fail(st, p));
   }
   template <typename... Vs>
   bool OptRows(bool* flag, uint64_t n, int st, Vs&... vs) {
-    if (!OptHdr(flag, n * (sizeof(typename Vs::value_type) + ...), st)) {
-      return false;
-    }
-    if (*flag) {
+    if (OptHdr(flag, n * (sizeof(typename Vs::value_type) + ...), st)) {
       (vs.resize(static_cast<size_t>(n)), ...);
       for (size_t i = 0; i < n; ++i) {
         ((vs[i] = Be<typename Vs::value_type>()), ...);
       }
     }
-    return true;
+    return ok;
   }
 };
 
@@ -2249,18 +1874,17 @@ bool ParseInvPosting(FooterCursor& c, uint16_t rc, InvertedPosting* out) {
 
 bool ParseFooterSections(FooterCursor& c, PaxChunk::Footer& f, uint64_t cells) {
   const uint64_t cc64 = f.column_count;
-  constexpr size_t B = PaxChunk::Footer::ColumnStats::HIST_BINS;
+  constexpr size_t B = PaxChunk::Footer::kHistBins;
   if (!c.OptRows(&f.col_stats_present, cc64, 72, f.col_sum_valid, f.col_counts,
                  f.col_sums) ||
       !c.OptRows(&f.all_zm_present, cells, 72, f.all_zone_mins,
                  f.all_zone_maxs) ||
       !c.OptRows(&f.bloom_present, cells, 72, f.rg_blooms) ||
       !c.OptRows(&f.rg_sums_present, cells, 72, f.rg_sums) ||
-      !c.OptRows(&f.hll_present, cells * 64, 72, f.hll_sketches) ||
-      !c.OptHdr(&f.hash_idx_present, 1, 999)) {
+      !c.OptRows(&f.hll_present, cells * 64, 72, f.hll_sketches)) {
     return false;
   }
-  if (f.hash_idx_present) {
+  if (c.OptHdr(&f.hash_idx_present, 1, 999)) {
     f.hash_idx_log2 = c.U8();
     const size_t hsz =
         f.hash_idx_log2 <= 31 ? (size_t{1} << f.hash_idx_log2) : 0;
@@ -2276,10 +1900,7 @@ bool ParseFooterSections(FooterCursor& c, PaxChunk::Footer& f, uint64_t cells) {
       r = le32toh(c.Le<uint32_t>());
     }
   }
-  if (!c.OptHdr(&f.null_present, 0, 999)) {
-    return false;
-  }
-  if (f.null_present) {
+  if (c.OptHdr(&f.null_present, 0, 999)) {
     uint64_t nbytes = 0;
     for (uint16_t rc : f.row_counts) {
       const uint64_t cb = (static_cast<uint64_t>(rc) + 7U) / 8U;
@@ -2290,10 +1911,7 @@ bool ParseFooterSections(FooterCursor& c, PaxChunk::Footer& f, uint64_t cells) {
     }
     c.Vec(f.null_bitmaps, static_cast<size_t>(nbytes));
   }
-  if (!c.OptHdr(&f.ext_stats_present, cc64 * ((5 + B) * 8), 999)) {
-    return false;
-  }
-  if (f.ext_stats_present) {
+  if (c.OptHdr(&f.ext_stats_present, cc64 * ((5 + B) * 8), 999)) {
     for (slot_t col = 0; col < f.column_count; ++col) {
       c.Push(f.col_mins, f.col_maxs, f.col_nulls, f.col_modes,
              f.col_mode_counts);
@@ -2311,10 +1929,7 @@ bool ParseFooterSections(FooterCursor& c, PaxChunk::Footer& f, uint64_t cells) {
     return (cell.group < f.row_group_count && cell.column < f.column_count) ||
            c.Fail(999, err_base + 1);
   };
-  if (!c.OptHdr(&f.inv_idx_present, 4, 999, true)) {
-    return false;
-  }
-  if (f.inv_idx_present) {
+  if (c.OptHdr(&f.inv_idx_present, 4, 999, true)) {
     const uint32_t ncell = c.U32();
     if (ncell > cells) {
       return c.Fail(999, 4872);
@@ -2333,10 +1948,7 @@ bool ParseFooterSections(FooterCursor& c, PaxChunk::Footer& f, uint64_t cells) {
       }
     }
   }
-  if (!c.OptHdr(&f.xor_present, 4, 999, true)) {
-    return false;
-  }
-  if (f.xor_present) {
+  if (c.OptHdr(&f.xor_present, 4, 999, true)) {
     const uint32_t ncell = c.U32();
     if (ncell > cells) {
       return c.Fail(999, 4892);
@@ -2354,10 +1966,7 @@ bool ParseFooterSections(FooterCursor& c, PaxChunk::Footer& f, uint64_t cells) {
       c.Vec(cell.table, m);
     }
   }
-  if (!c.OptHdr(&f.pgm_present, 8, 999, true)) {
-    return false;
-  }
-  if (f.pgm_present) {
+  if (c.OptHdr(&f.pgm_present, 8, 999, true)) {
     f.pgm_eps = c.U32();
     const uint32_t nseg = c.U32();
     if (f.pgm_eps > 65536 || nseg == 0 || nseg > f.row_group_count * 1024 ||
@@ -2378,7 +1987,7 @@ bool ParseFooterSections(FooterCursor& c, PaxChunk::Footer& f, uint64_t cells) {
       }
     }
   }
-  return true;
+  return c.ok;
 }
 
 }  // namespace
@@ -2458,7 +2067,6 @@ StatusOr<PaxChunk> PaxChunk::Deserialize(std::vector<char> bytes) {
     return Status::kCorruption;
   }
   PaxChunk chunk(std::move(bytes), std::move(f));
-  chunk.chimp128_metadata_trusted_ = true;
   if (!ValidateDeserializedFooterMetadata(chunk)) {
     return Status::kCorruption;
   }

@@ -18,15 +18,17 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
-#include "table/memtable/memtable.hpp"
+#include "common/platform/endian.hpp"
 #include "type/column.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -39,27 +41,28 @@ namespace {
 SortedRun BuildRunFromOps(const Schema& sc,
                           const std::vector<std::pair<Row, bool>>& ops,
                           size_t gen) {
-  MemTable mem(sc);
+  std::map<std::string, std::pair<Row, bool>> ordered;
   for (const auto& [row, del] : ops) {
-    if (del) {
-      EXPECT_EQ(mem.Delete(row.EncodeKeyMemcomparableFormat(sc)),
-                Status::kSuccess);
-    } else {
-      EXPECT_EQ(mem.Put(row), Status::kSuccess);
-    }
+    ordered.insert_or_assign(row.EncodeKeyMemcomparableFormat(sc),
+                             std::pair<Row, bool>{del ? Row{} : row, del});
   }
   std::vector<char> blob;
-  std::vector<uint32_t> key_run;
-  std::vector<uint32_t> row_run;
-  std::vector<uint8_t> del_run;
-  size_t mem_gen = 0;
-  EXPECT_EQ(mem.Sync(&blob, &key_run, &row_run, &mem_gen, &del_run),
-            Status::kSuccess);
   std::vector<SortedRun::Entry> index;
-  index.reserve(key_run.size());
-  for (size_t i = 0; i < key_run.size(); ++i) {
-    index.emplace_back(key_run[i], row_run[i],
-                       i < del_run.size() && del_run[i] != 0);
+  index.reserve(ordered.size());
+  for (const auto& [key, entry] : ordered) {
+    const auto key_off = static_cast<uint32_t>(blob.size());
+    const uint32_t be_len = htobe32(static_cast<uint32_t>(key.size()));
+    std::array<char, sizeof(be_len)> len_bytes{};
+    std::memcpy(len_bytes.data(), &be_len, sizeof(be_len));
+    blob.insert(blob.end(), len_bytes.begin(), len_bytes.end());
+    blob.insert(blob.end(), key.begin(), key.end());
+    const auto row_off = static_cast<uint32_t>(blob.size());
+    if (!entry.second) {
+      std::vector<char> buf(entry.first.Size());
+      entry.first.Serialize(buf.data());
+      blob.insert(blob.end(), buf.begin(), buf.end());
+    }
+    index.emplace_back(key_off, row_off, entry.second);
   }
   return {std::move(blob), std::move(index), gen};
 }

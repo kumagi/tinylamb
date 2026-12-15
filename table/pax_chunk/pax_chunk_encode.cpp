@@ -1,18 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #include <tuple>
 #include <unordered_map>
@@ -36,14 +22,6 @@ using Sv = std::string_view;
 using Str = std::string;
 using EC = EncodedCol;
 using platform::GetEnv;
-using std::fill;
-using std::fill_n;
-using std::max;
-using std::memcpy;
-using std::memset;
-using std::min;
-using std::pair;
-using std::tie;
 template <class T>
 using Vec = std::vector<T>;
 template <class T>
@@ -58,7 +36,7 @@ constexpr sz PackB(sz n, sz w) noexcept { return (n * w + 7) / 8; }
 template <class T>
 inline void PutBE(char* p, T v) noexcept {
   const T be = sizeof(T) == 4 ? As<T>(htobe32(v)) : As<T>(htobe64(v));
-  memcpy(p, &be, sizeof(T));
+  std::memcpy(p, &be, sizeof(T));
 }
 inline EC MakeEC(Scheme s, u32 p = 0, Vec<char> b = {}) {
   return {.buf = std::move(b), .scheme = s, .param = p};
@@ -77,12 +55,12 @@ bool AllEq(const R& r) {
   return !r.empty() && std::all_of(r.begin() + 1, r.end(),
                                    [&](const auto& x) { return x == r[0]; });
 }
-inline pair<i64, int> MinMaxBits(const Vec<i64>& v) {
+inline std::pair<i64, int> MinMaxBits(const Vec<i64>& v) {
   const auto [lo, hi] = std::minmax_element(v.begin(), v.end());
-  return {*lo, max(1, BitsNeeded(As<u64>(*hi) - As<u64>(*lo)))};
+  return {*lo, std::max(1, BitsNeeded(As<u64>(*hi) - As<u64>(*lo)))};
 }
 inline bool DistinctAtMost(const Vec<i64>& v, sz limit) {
-  FlatMapI64 seen(min(v.size(), limit + 1));
+  FlatMapI64 seen(std::min(v.size(), limit + 1));
   for (i64 x : v) {
     (void)seen.UpsertSlot(As<u64>(x));
     if (seen.size() > limit) {
@@ -153,7 +131,7 @@ EC EncPlainStr(Span<const Sv> sv, sz total = 0) {
     PutBE(wp, len);
     wp += 4;
     if (len != 0) {
-      memcpy(wp, s.data(), len);
+      std::memcpy(wp, s.data(), len);
       wp += len;
     }
   }
@@ -172,7 +150,7 @@ EC EncDictStr(Span<const Sv> sv) {
     return {};
   }
   Vec<Sv> dict;
-  dict.reserve(min<sz>(sv.size(), 256));
+  dict.reserve(std::min<sz>(sv.size(), 256));
   std::unordered_map<Sv, u16> code;
   Vec<u64> codes;
   codes.reserve(sv.size());
@@ -194,7 +172,7 @@ inline u64 FsstKey(u64 raw, sz l) noexcept {
 }
 inline u64 LoadU64(const char* p, sz l) noexcept {
   u64 raw = 0;
-  memcpy(&raw, p, l);
+  std::memcpy(&raw, p, l);
   return raw;
 }
 inline void EmitFsst(Vec<u8>& out, u8 code, u8 lit) {
@@ -209,7 +187,7 @@ struct FsstSym {
   FsstSym(u64 k, u64 s, u32 l) noexcept : key(k), score(s), len(l) {}
 };
 bool FsstBetter(const FsstSym& a, const FsstSym& b) noexcept {
-  return tie(a.score, a.len, a.key) > tie(b.score, b.len, b.key);
+  return std::tie(a.score, a.len, a.key) > std::tie(b.score, b.len, b.key);
 }
 struct FsstLookup {
   Vec<FsstSym> top;
@@ -246,14 +224,14 @@ struct FsstLookup {
       if (s.len == 1) {
         len1[s.key & 0xFFU] = code;
       } else {
-        by_len[s.len - 2].InsertNew(s.key, code);
+        *by_len[s.len - 2].UpsertSlot(s.key) = code;
         mask |= As<u8>(1U << (s.len - 2));
       }
     }
     return true;
   }
   u8 Match(const char* p, sz pos, sz n, u64* ko, u8* lo) const {
-    const sz ml = mask != 0 ? min<sz>(8, n - pos) : 0;
+    const sz ml = mask != 0 ? std::min<sz>(8, n - pos) : 0;
     const u64 raw = ml >= 2 ? LoadU64(p + pos, ml) : 0;
     for (sz l = ml; l >= 2; --l) {
       const u64 key = FsstKey(raw, l);
@@ -273,7 +251,7 @@ Vec<Sv> BuildFsstSample(Span<const Sv> sv) {
     total += s.size();
   }
   Vec<Sv> out;
-  out.reserve(total <= kBudget ? sv.size() : min<sz>(sv.size(), 1024));
+  out.reserve(total <= kBudget ? sv.size() : std::min<sz>(sv.size(), 1024));
   auto add = [&](sz stride) {
     for (sz i = 0; i < sv.size() && (total <= kBudget || bytes < kBudget);
          i += stride) {
@@ -283,7 +261,7 @@ Vec<Sv> BuildFsstSample(Span<const Sv> sv) {
       }
     }
   };
-  add(total <= kBudget ? 1 : max<sz>(1, total / kBudget));
+  add(total <= kBudget ? 1 : std::max<sz>(1, total / kBudget));
   if (out.empty() && total != 0) {
     add(1);
   }
@@ -301,7 +279,7 @@ bool TrainFsstTable(Span<const Sv> sv, bool opt, FsstLookup* tbl) {
     Arr<FlatMapI64, 7> fbl;
     for (Sv s : sv) {
       for (sz pos = 0; pos + 2 <= s.size(); ++pos) {
-        const sz ml = min<sz>(8, s.size() - pos);
+        const sz ml = std::min<sz>(8, s.size() - pos);
         const u64 raw = LoadU64(s.data() + pos, ml);
         for (sz l = 2; l <= ml; ++l) {
           ++*fbl[l - 2].UpsertSlot(FsstKey(raw, l));
@@ -315,7 +293,7 @@ bool TrainFsstTable(Span<const Sv> sv, bool opt, FsstLookup* tbl) {
   if (sample.empty()) {
     return false;
   }
-  Vec<pair<u64, u8>> toks;
+  Vec<std::pair<u64, u8>> toks;
   toks.reserve(256);
   for (int gen = 0; gen < 3; ++gen) {
     Arr<u64, 256> freq1{};
@@ -379,18 +357,19 @@ void EncodeFsstOptRow(const FsstLookup& tbl, Sv s, FsstDp& dp, Vec<u8>& out) {
     const u8 c1 = tbl.len1[As<u8>(p[pos])];
     u32 bc = (c1 != 0 ? 1U : 2U) + dp.cost[pos + 1];
     u8 bl = c1 != 0 ? 1U : 0U, bcode = c1;
-    const sz ml = tbl.mask != 0 ? min<sz>(8, n - pos) : 0;
+    const sz ml = tbl.mask != 0 ? std::min<sz>(8, n - pos) : 0;
     const u64 raw = ml >= 2 ? LoadU64(p + pos, ml) : 0;
     for (sz l = 2; l <= ml; ++l) {
       if (const u64* c =
               tbl.Has(l) ? tbl.by_len[l - 2].Find(FsstKey(raw, l)) : nullptr) {
         if (const u32 cc = 1U + dp.cost[pos + l];
             cc < bc || (cc == bc && l > bl)) {
-          tie(bc, bl, bcode) = std::tuple{cc, As<u8>(l), As<u8>(*c)};
+          std::tie(bc, bl, bcode) = std::tuple{cc, As<u8>(l), As<u8>(*c)};
         }
       }
     }
-    tie(dp.cost[pos], dp.len[pos], dp.code[pos]) = std::tuple{bc, bl, bcode};
+    std::tie(dp.cost[pos], dp.len[pos], dp.code[pos]) =
+        std::tuple{bc, bl, bcode};
   }
   for (sz pos = 0; pos < n;) {
     EmitFsst(out, dp.code[pos], As<u8>(p[pos]));
@@ -414,14 +393,9 @@ EC EncFsstStrSpan(Span<const Sv> sv) {
   ends.reserve(sv.size());
   thread_local FsstDp dp;
   const ScopeExit dp_guard([&] {
-    auto trim = [](auto& v) {
-      if (v.capacity() * sizeof(v[0]) > (sz{256} << 10)) {
-        std::decay_t<decltype(v)>().swap(v);
-      }
-    };
-    trim(dp.cost);
-    trim(dp.len);
-    trim(dp.code);
+    if (dp.cost.capacity() * sizeof(u32) > (sz{256} << 10)) {
+      dp = {};
+    }
   });
   for (Sv s : sv) {
     if (opt) {
@@ -466,7 +440,7 @@ void BuildPostingsCsr(RgColumnProfile& P, u32 n) {
   csr.rows.resize(n);
   csr.key_count = P.xorset.size();
   constexpr sz kMask = (4 * kMaxIdxDistinct) - 1;
-  Arr<pair<u64, u32>, 4 * kMaxIdxDistinct> tab{};
+  Arr<std::pair<u64, u32>, 4 * kMaxIdxDistinct> tab{};
   auto probe = [&](u64 key) {
     sz j = XorMix64(key) & kMask;
     while (tab[j].second != 0 && tab[j].first != key) {
@@ -492,19 +466,20 @@ bool ParseForcedSchemeName(const char* fv, Scheme* out) {
   if (fv == nullptr) {
     return false;
   }
-  static constexpr Arr<pair<Sv, Scheme>, 13> kMap = {{{"CONST", kConst},
-                                                      {"RLE", kRle},
-                                                      {"FORBP", kForBp},
-                                                      {"FOR_BP", kForBp},
-                                                      {"FORBA", kForBp},
-                                                      {"DICT", kDict},
-                                                      {"OPDICT", kOpDict},
-                                                      {"DELTAFP", kDeltaFp},
-                                                      {"PLAIN", kPlain},
-                                                      {"BITWEAVE", kBitWeave},
-                                                      {"FSST", kFsst},
-                                                      {"ALP", kAlp},
-                                                      {"CHIMP128", kChimp128}}};
+  static constexpr Arr<std::pair<Sv, Scheme>, 13> kMap = {
+      {{"CONST", kConst},
+       {"RLE", kRle},
+       {"FORBP", kForBp},
+       {"FOR_BP", kForBp},
+       {"FORBA", kForBp},
+       {"DICT", kDict},
+       {"OPDICT", kOpDict},
+       {"DELTAFP", kDeltaFp},
+       {"PLAIN", kPlain},
+       {"BITWEAVE", kBitWeave},
+       {"FSST", kFsst},
+       {"ALP", kAlp},
+       {"CHIMP128", kChimp128}}};
   const auto* const it =
       std::ranges::find_if(kMap, [&](const auto& p) { return p.first == fv; });
   if (it == kMap.end()) {
@@ -587,9 +562,13 @@ EC EncodeInt64ByScheme(Scheme s, const Vec<i64>& vals, bool all_same, int kd,
          : s == kBitWeave ? EncBitWeaveI64(vals)
                           : EC{};
 }
+double SchemeDecodeCost(Scheme s) {
+  static constexpr Arr<double, kPaxSchemeCount> kCost = {
+      1.00, 1.00, 3.00, 1.01, 1.30, 4.00, 1.04, 2.00, 1.20, 1.30, 3.00};
+  return As<sz>(s) < kCost.size() ? kCost[As<sz>(s)] : 16.0;
+}
 }  // namespace
 
-bool ForcePlain() { return GetEnv("TINYLAMB_FORCE_PLAIN") != nullptr; }
 EC EncConstI64(i64 v) {
   EC e = MakeEC(kConst);
   AppendI64(e.buf, v);
@@ -639,19 +618,19 @@ EC EncDictI64(const Vec<i64>& vals, sz budget, int known_distinct) {
   static thread_local FlatMapI64 code(0);
   static thread_local Vec<u64> codes;
   dict.clear();
-  dict.reserve(As<sz>(max(known_distinct, 0)));
+  dict.reserve(As<sz>(std::max(known_distinct, 0)));
   code.ResetFor(vals.size());
   codes.clear();
   codes.reserve(vals.size());
   for (i64 v : vals) {
-    if (const u64* found = code.Find(v)) {
+    if (const u64* found = code.Find(As<u64>(v))) {
       codes.push_back(*found);
       continue;
     }
     if (I64DictB(vals.size(), dict.size() + 1) > budget) {
       return {};
     }
-    code.InsertNew(v, dict.size());
+    *code.UpsertSlot(As<u64>(v)) = dict.size();
     codes.push_back(dict.size());
     dict.push_back(v);
   }
@@ -675,9 +654,9 @@ EC EncDeltaFp(const Vec<i64>& vals, sz budget) {
     }
     const u64 d = As<u64>(vals[i]) - As<u64>(vals[i - 1]);
     deltas.push_back(d);
-    maxd = max(maxd, d);
+    maxd = std::max(maxd, d);
   }
-  const int w = max(1, BitsNeeded(maxd));
+  const int w = std::max(1, BitsNeeded(maxd));
   const sz cks =
       (vals.size() + kDeltaCheckpointEvery - 1) / kDeltaCheckpointEvery;
   if (8 + (8 * cks) + PackB(deltas.size(), As<sz>(w)) > budget) {
@@ -694,7 +673,6 @@ EC EncDeltaFp(const Vec<i64>& vals, sz budget) {
 EC EncOpDictStr(const Vec<Sv>& sv) {
   return sv.empty() ? EC{} : EncOpDict<Sv>(sv, 256);
 }
-EC EncFsstStr(const Vec<Sv>& sv) { return EncFsstStrSpan(sv); }
 EC EncBitWeaveI64(const Vec<i64>& vals, sz budget) {
   if (vals.empty()) {
     return {};
@@ -722,11 +700,12 @@ EC EncChimp128F64(const Vec<u64>& bits) {
   EC e = MakeEC(kChimp128, blocks, {1, 0});
   AppendBE16(e.buf, As<u16>(blocks));
   auto lz_tz = [](u64 x) {
-    return pair{min(std::countl_zero(x), 31), std::countr_zero(x)};
+    return std::pair{std::min(std::countl_zero(x), 31), std::countr_zero(x)};
   };
   for (u32 bi = 0; bi < blocks; ++bi) {
     const u32 start = bi * kChimp128BlockRows;
-    const auto rows = As<u32>(min<sz>(kChimp128BlockRows, bits.size() - start));
+    const auto rows =
+        As<u32>(std::min<sz>(kChimp128BlockRows, bits.size() - start));
     u64 mn = 0, mx = 0, sum_bits = 0;
     bool has_num = false, num_meta = false;
     ComputeChimp128BlockMetadata(bits.data() + start, rows, &mn, &mx, &sum_bits,
@@ -760,14 +739,14 @@ EC EncChimp128F64(const Vec<u64>& bits) {
         for (u32 age = 1; age < local; ++age) {
           if (const u64 cand = cur ^ hist[(head - 1 - age) & 127U]; cand != 0) {
             if (const auto [clz, ctz] = lz_tz(cand); 64 - clz - ctz < bw) {
-              tie(bw, blz, btz, bx, bage) =
+              std::tie(bw, blz, btz, bx, bage) =
                   std::tuple{64 - clz - ctz, clz, ctz, cand, age};
             }
           }
         }
         if (bage == 0) {
           w.put(0b110, 3);
-          tie(plz, ptz, wok) = std::tuple{blz, btz, true};
+          std::tie(plz, ptz, wok) = std::tuple{blz, btz, true};
         } else {
           w.put(0b111, 3);
           w.put(bage, 7);
@@ -792,7 +771,7 @@ EC EncAlpF64(const Vec<u64>& bits) {
   sz best_b = SIZE_MAX;
   int best_exp = 0;
   Vec<i64> best_m, mant(n);
-  Vec<pair<u16, u64>> best_e, exc;
+  Vec<std::pair<u16, u64>> best_e, exc;
   for (int exp = 0; exp <= 18; ++exp) {
     const double f = AlpFactorOf(exp), lim = 9.0e18 / f;
     exc.clear();
@@ -809,7 +788,8 @@ EC EncAlpF64(const Vec<u64>& bits) {
     }
     const int w = MinMaxBits(mant).second;
     if (const sz b = 13 + (exc.size() * 10) + PackB(n, As<sz>(w)); b < best_b) {
-      tie(best_b, best_exp, best_m, best_e) = std::tuple{b, exp, mant, exc};
+      std::tie(best_b, best_exp, best_m, best_e) =
+          std::tuple{b, exp, mant, exc};
     }
   }
   EC inner = EncBitWeaveI64(best_m);
@@ -895,8 +875,8 @@ void ProfileRowGroup(Span<const Row> group_rows, const Schema& sc,
     auto push_val = [&](u32 i, i64 x) {
       P.mono = P.mono && (i == 0 || x >= prev);
       prev = x;
-      P.emin = min(P.emin, x);
-      P.emax = max(P.emax, x);
+      P.emin = std::min(P.emin, x);
+      P.emax = std::max(P.emax, x);
       P.vals[i] = x;
       P.ubits[i] = As<u64>(x);
     };
@@ -906,14 +886,30 @@ void ProfileRowGroup(Span<const Row> group_rows, const Schema& sc,
         pgm_keys.clear();
       }
     };
+    auto row_cell = [&](u32 i, bool& is_null, bool& ci64, i64& raw) {
+      if (pay != nullptr) {
+        is_null = typ[i] == kNT;
+        ci64 = typ[i] == kIT;
+        raw = is_null ? 0 : As<i64>(pay[i]);
+      } else {
+        const Value& v = group_rows[i][c];
+        is_null = v.type == kNull;
+        ci64 = v.type == kInt64;
+        raw = ci64 ? v.AsInt64()
+                   : (v.type == kDouble && P.is_double
+                          ? std::bit_cast<i64>(v.AsDouble())
+                          : i64{0});
+      }
+    };
     if (P.is_i64) {
       auto& fm = col_freq[c];
       ModeFrontEntry* front = mode_front[c].data();
       u64 mcnt = col_mode_cnt[c];
       i64 mval = col_mode_val[c];
       for (u32 i = 0; i < n; ++i) {
-        const bool is_null =
-            pay != nullptr ? typ[i] == kNT : group_rows[i][c].type == kNull;
+        bool is_null = false, ci64 = false;
+        i64 sv = 0;
+        row_cell(i, is_null, ci64, sv);
         if (is_null) {
           mark_null(i);
           ++P.null_count;
@@ -922,15 +918,13 @@ void ProfileRowGroup(Span<const Row> group_rows, const Schema& sc,
           drop_pgm();
           continue;
         }
-        if (pay != nullptr && typ[i] != kIT) {
+        if (!ci64) {
           Value::ThrowAsInt64();
         }
-        const i64 sv =
-            pay != nullptr ? As<i64>(pay[i]) : group_rows[i][c].AsInt64();
         push_val(i, sv);
         P.sum_overflow |= __builtin_add_overflow(P.sum, sv, &P.sum);
-        P.mn = min(P.mn, sv);
-        P.mx = max(P.mx, sv);
+        P.mn = std::min(P.mn, sv);
+        P.mx = std::max(P.mx, sv);
         const u64 sv_u = As<u64>(sv), mixed = XorMix64(sv_u);
         P.bloom |= 1ULL << (mixed & 63);
         ModeFrontEntry& fe =
@@ -947,23 +941,21 @@ void ProfileRowGroup(Span<const Row> group_rows, const Schema& sc,
                          ? fm.UpsertSlotPrehashed(sv_u, mixed)
                          : fm.FindPrehashed(sv_u, mixed);
           seen = hit != nullptr ? ++*hit : 0;
-          fe.key = sv;
-          fe.count = fe.synced = seen;
-          fe.hash = mixed;
-          fe.in_fm = As<u32>(hit != nullptr);
+          fe = {.key = sv, .count = seen, .synced = seen, .hash = mixed};
         }
         if (seen > mcnt) {
-          tie(mcnt, mval) = pair{seen, sv};
+          std::tie(mcnt, mval) = std::pair{seen, sv};
         }
         u8& hr = P.hll[mixed >> 58];
-        hr = max(hr, As<u8>((mixed << 6) != 0 ? std::countl_zero(mixed << 6) + 1
-                                              : 63));
+        hr = std::max(
+            hr,
+            As<u8>((mixed << 6) != 0 ? std::countl_zero(mixed << 6) + 1 : 63));
         ++*P.xorset.UpsertSlotPrehashed(sv_u, mixed);
       }
       if (do_pgm) {
         pgm_keys.insert(pgm_keys.end(), P.vals.data(), P.vals.data() + n);
       }
-      tie(P.cmin, P.cmax, col_mode_cnt[c], col_mode_val[c]) =
+      std::tie(P.cmin, P.cmax, col_mode_cnt[c], col_mode_val[c]) =
           std::tuple{P.mn, P.mx, mcnt, mval};
       if (P.xorset.size() > kMaxIdxDistinct) {
         P.postings_big = true;
@@ -975,24 +967,12 @@ void ProfileRowGroup(Span<const Row> group_rows, const Schema& sc,
     for (u32 i = 0; i < n; ++i) {
       bool is_null = false, ci64 = false;
       i64 eraw = 0;
-      if (pay != nullptr) {
-        is_null = typ[i] == kNT;
-        ci64 = typ[i] == kIT;
-        eraw = is_null ? 0 : As<i64>(pay[i]);
-      } else {
-        const Value& v = group_rows[i][c];
-        is_null = v.type == kNull;
-        ci64 = v.type == kInt64;
-        eraw = ci64 ? v.AsInt64()
-                    : (v.type == kDouble && P.is_double
-                           ? std::bit_cast<i64>(v.AsDouble())
-                           : i64{0});
-      }
+      row_cell(i, is_null, ci64, eraw);
       if (is_null) {
         mark_null(i);
       } else {
-        P.mn = min<i64>(0, P.mn);
-        P.mx = max<i64>(0, P.mx);
+        P.mn = std::min<i64>(0, P.mn);
+        P.mx = std::max<i64>(0, P.mx);
         P.bloom |= zbloom;
       }
       if (P.is_double) {
@@ -1010,35 +990,16 @@ void ProfileRowGroup(Span<const Row> group_rows, const Schema& sc,
     }
   }
 }
-double SchemeDecodeCostInternal(Scheme s) {
-  static constexpr Arr<double, kPaxSchemeCount> kCost = {
-      1.00, 1.00, 3.00, 1.01, 1.30, 4.00, 1.04, 2.00, 1.20, 1.30, 3.00};
-  return As<sz>(s) < kCost.size() ? kCost[As<sz>(s)] : 16.0;
-}
 EC EncodeColumnAdaptive(slot_t col_idx, const Schema& sc, Span<const Row> rows,
                         const RgColumnProfile& prof, const AdaptiveEnv& env,
-                        const RgCells* cells) {
+                        const RgCells* /*cells*/) {
   const ValueType vt = sc.GetColumn(col_idx).Type();
   const bool no_new = env.no_new_schemes;
-  if (env.force_plain && cells != nullptr) {
-    return EncPlainU64({cells->payload[col_idx].data(), prof.vals.size()});
-  }
   if (vt == kVarChar || vt == kNull) {
     return EncodeVarcharAdaptive(CollectStringViews(rows, col_idx), env);
   }
   if (env.force_plain) {
-    EC best = MakeEC(kPlain);
-    best.buf.resize(rows.size() * 8);
-    char* wp = best.buf.data();
-    for (const auto& rw : rows) {
-      const Value& v = rw[col_idx];
-      PutBE(wp, v.type == kInt64
-                    ? As<u64>(v.AsInt64())
-                    : (v.type == kDouble ? std::bit_cast<u64>(v.AsDouble())
-                                         : u64{0}));
-      wp += 8;
-    }
-    return best;
+    return EncPlainU64(prof.ubits);
   }
   const bool is_dbl = vt == kDouble;
   const auto& vals = prof.vals;
@@ -1073,9 +1034,7 @@ EC EncodeColumnAdaptive(slot_t col_idx, const Schema& sc, Span<const Row> rows,
   const AccessHint hint = sc.GetColumn(col_idx).Hint();
   double best_c = As<double>(best.buf.size()), prune_c = best_c;
   bool prune_best = true;
-  auto mult = [&](Scheme s) {
-    return SchemeDecodeCostInternal(s) * HintMult(hint, s);
-  };
+  auto mult = [&](Scheme s) { return SchemeDecodeCost(s) * HintMult(hint, s); };
   auto budget = [&](Scheme s) -> sz {
     const double m = mult(s), lim = m > 0.0 ? prune_c / m : 0.0;
     return (!(m > 0.0) || !(lim < As<double>(SIZE_MAX))) ? kNoEncodeBudget
@@ -1097,7 +1056,7 @@ EC EncodeColumnAdaptive(slot_t col_idx, const Schema& sc, Span<const Row> rows,
                            ? prune_c
                            : As<double>(bw.buf.size()) * mult(kBitWeave);
       c < prune_c) {
-    tie(prune_c, prune_best) = pair{c, false};
+    std::tie(prune_c, prune_best) = std::pair{c, false};
   }
   consider(all_same ? EncConstI64(vals[0]) : EC{});
   consider(EncRleI64(vals, budget(kRle)));
@@ -1107,9 +1066,8 @@ EC EncodeColumnAdaptive(slot_t col_idx, const Schema& sc, Span<const Row> rows,
                                 : EC{});
   }
   consider(!is_dbl && prof.mono ? EncDeltaFp(vals, budget(kDeltaFp)) : EC{});
-  if (!no_new && !is_dbl) {
-    consider(!bw.buf.empty() ? std::move(bw)
-                             : EncBitWeaveI64(vals, budget(kBitWeave)));
+  if (!no_new && !is_dbl && !bw.buf.empty()) {
+    consider(std::move(bw));
   }
   consider(EncForBA(vals, budget(kForBp)));
   if (!no_new && is_dbl && vals.size() > 1) {
@@ -1135,7 +1093,7 @@ EC EncodeNumByScheme(Scheme s, Span<const u64> raw, bool is_double,
     return s == kChimp128 ? EncChimp128F64(in) : EncAlpF64(in);
   }
   Vec<i64> in(n);
-  memcpy(in.data(), raw.data(), n * sizeof(i64));
+  std::memcpy(in.data(), raw.data(), n * sizeof(i64));
   return EncodeInt64ByScheme(s, in, s == kConst && AllEq(in), -1, UINT16_MAX);
 }
 }  // namespace
@@ -1187,16 +1145,16 @@ void DecodeInt64All(const EncodedBlock& block, Span<i64> output) {
   const size_t avail = block.bytes.size();
   const char* const end = reg + avail;
   if (block.scheme == kRle) {
-    const auto runs =
-        As<u32>(avail >= 4 ? min<size_t>(block.param, (avail - 4) / 12) : 0);
+    const auto runs = As<u32>(
+        avail >= 4 ? std::min<size_t>(block.param, (avail - 4) / 12) : 0);
     u32 row = 0;
     WalkRleRuns(
         reg, end, runs, n,
         [&](i64 v, u32 a, u32 b) {
-          fill(output.data() + a, output.data() + b, v);
+          std::fill(output.data() + a, output.data() + b, v);
         },
         &row);
-    fill(output.data() + row, output.data() + n, 0);
+    std::fill(output.data() + row, output.data() + n, 0);
     return;
   }
   if (block.scheme == kDeltaFp) {
@@ -1205,7 +1163,7 @@ void DecodeInt64All(const EncodedBlock& block, Span<i64> output) {
         (((size_t{n} + kDeltaCheckpointEvery - 1) / kDeltaCheckpointEvery) * 8);
     if (block.param > 64 || hdr > avail ||
         PackB(n - 1, block.param) > avail - hdr) {
-      fill_n(output.data(), n, 0);
+      std::fill_n(output.data(), n, 0);
       return;
     }
   }
@@ -1248,9 +1206,8 @@ inline void AppendRaw(Vec<u8>* out, const void* p, size_t n) {
   }
 }
 AdaptiveEnv NativeEnv() {
-  return {.force_plain = ForcePlain(),
+  return {.force_plain = GetEnv("TINYLAMB_FORCE_PLAIN") != nullptr,
           .no_new_schemes = GetEnv("TINYLAMB_NO_NEW_SCHEMES") != nullptr,
-          .no_inv_idx = true,
           .forced_scheme = GetEnv("TINYLAMB_FORCE_SCHEME")};
 }
 template <class HintFn, class AdaptFn>
@@ -1286,7 +1243,7 @@ bool ReadLe(Span<const u8> raw, size_t* pos, T* out) noexcept {
     return false;
   }
   T v{};
-  memcpy(&v, raw.data() + *pos, sizeof(T));
+  std::memcpy(&v, raw.data() + *pos, sizeof(T));
   *pos += sizeof(T);
   if constexpr (sizeof(T) == 2) {
     v = le16toh(v);
@@ -1311,9 +1268,6 @@ struct PaxSubView {
   Scheme scheme = kPlain;
   u32 param = 0, row_count = 0;
   const char *region = nullptr, *region_end = nullptr;
-  PaxSubView() = default;
-  PaxSubView(Scheme s, u32 p, u32 r, const char* b, const char* e) noexcept
-      : scheme(s), param(p), row_count(r), region(b), region_end(e) {}
 };
 bool ReadHdr(Span<const u8> raw, size_t* pos, PaxWireHeader* out) noexcept {
   u8 ver = 0, vt = 0;
@@ -1336,7 +1290,11 @@ bool ReadSub(Span<const u8> raw, size_t* pos, u32 max_rows,
     return false;
   }
   const auto* p = reinterpret_cast<const char*>(raw.data() + *pos);
-  *out = {As<Scheme>(sraw), out->param, out->row_count, p, p + blen};
+  *out = {.scheme = As<Scheme>(sraw),
+          .param = out->param,
+          .row_count = out->row_count,
+          .region = p,
+          .region_end = p + blen};
   *pos += blen;
   return true;
 }
@@ -1346,7 +1304,11 @@ bool ForEachBlockSub(const PaxNativeBlock& blk, u32 expected, Fn&& fn) {
   for (const auto& s : blk.subs) {
     const char* p = s.bytes.data();
     if (s.row_count > expected - base ||
-        !fn(PaxSubView{s.scheme, s.param, s.row_count, p, p + s.bytes.size()},
+        !fn(PaxSubView{.scheme = s.scheme,
+                       .param = s.param,
+                       .row_count = s.row_count,
+                       .region = p,
+                       .region_end = p + s.bytes.size()},
             base)) {
       return false;
     }
@@ -1543,7 +1505,7 @@ PaxNativeBlock BuildPaxNativeBlock(ValueType pt, u32 total, Fn&& enc_fn) {
   const AdaptiveEnv env = NativeEnv();
   out.subs.reserve((total + kRgRows - 1) / kRgRows);
   for (u32 base = 0; base < total; base += kRgRows) {
-    const u32 cn = min(kRgRows, total - base);
+    const u32 cn = std::min(kRgRows, total - base);
     EncodedCol enc = enc_fn(base, cn, env);
     RecordScheme(enc.scheme);
     out.subs.push_back({.scheme = enc.scheme,
@@ -1552,32 +1514,6 @@ PaxNativeBlock BuildPaxNativeBlock(ValueType pt, u32 total, Fn&& enc_fn) {
                         .bytes = std::move(enc.buf)});
   }
   return out;
-}
-inline u64 MaskLimit(u32 wi, u32 n) noexcept {
-  const u32 wlen = min<u32>(64U, n - (wi * 64U));
-  return wlen == 64U ? ~0ULL : ((u64{1} << wlen) - 1ULL);
-}
-template <class Fn>
-bool MatchSparse(u32 n, u32 nwords, bool and_mode, u64* mask_words,
-                 u32* alive_out, Fn&& match_row) {
-  u32 alive = 0;
-  for (u32 wi = 0; wi < nwords; ++wi) {
-    const u64 full = MaskLimit(wi, n);
-    u64 in_w = and_mode ? (mask_words[wi] & full) : full, out_w = 0;
-    while (in_w != 0) {
-      const auto bi = As<u32>(std::countr_zero(in_w));
-      in_w &= in_w - 1;
-      bool matched = false;
-      if (!match_row((wi * 64U) + bi, &matched)) {
-        return false;
-      }
-      out_w |= u64{matched} << bi;
-    }
-    mask_words[wi] = out_w;
-    alive += As<u32>(std::popcount(out_w));
-  }
-  *alive_out = alive;
-  return true;
 }
 }  // namespace
 
@@ -1631,7 +1567,7 @@ PaxNativeBlock EncodePaxNativeVarcharBlock(Span<const u8> bytes,
                                            Span<const u8> nulls, u32 n,
                                            PaxColumnSchemeHint* hint) {
   Vec<Sv> sv;
-  sv.reserve(min(n, kRgRows));
+  sv.reserve(std::min(n, kRgRows));
   return BuildPaxNativeBlock(
       kVarChar, n, [&](u32 base, u32 cn, const AdaptiveEnv& env) {
         sv.clear();
@@ -1748,7 +1684,7 @@ bool GatherPaxNativeNumericBytes(Span<const u8> raw, u32 expected_rows,
         const auto blen = As<size_t>(s.region_end - s.region);
         const size_t ri_end = NextRowEnd(rows, ri, rend), hit = ri_end - ri;
         if (s.scheme == kConst && blen >= 8) {
-          fill_n(dst + ri, hit, As<i64>(ReadBE64(s.region)));
+          std::fill_n(dst + ri, hit, As<i64>(ReadBE64(s.region)));
           AddOpt(point_rows_out, hit);
         } else if (IsPaxSubRegionFastRandomAccess(s.region, blen, s.scheme,
                                                   s.row_count, As<u32>(hit))) {
@@ -1812,7 +1748,7 @@ bool DecodePaxNativeVarcharBytes(Span<const u8> raw, const u8* nulls,
   u32 cur = 0;
   sz ri = 0;
   auto emit_sv = [&](u32 r, u32& next_r, Sv sv) {
-    fill_n(ends_out->begin() + next_r, r - next_r, cur);
+    std::fill_n(ends_out->begin() + next_r, r - next_r, cur);
     if (nulls == nullptr || nulls[r] == 0) {
       AppendRaw(bytes_out, sv.data(), sv.size());
       cur += As<u32>(sv.size());
@@ -1829,7 +1765,7 @@ bool DecodePaxNativeVarcharBytes(Span<const u8> raw, const u8* nulls,
         }
         const u32 rend = base + s.row_count;
         if (ri >= selected_rows.size() || selected_rows[ri] >= rend) {
-          fill_n(ends_out->begin() + base, s.row_count, cur);
+          std::fill_n(ends_out->begin() + base, s.row_count, cur);
           return true;
         }
         if (!IsStrScheme(s.scheme)) {
@@ -1868,7 +1804,7 @@ bool DecodePaxNativeVarcharBytes(Span<const u8> raw, const u8* nulls,
             emit_sv(r, next_r, sv);
           }
         }
-        fill_n(ends_out->begin() + next_r, rend - next_r, cur);
+        std::fill_n(ends_out->begin() + next_r, rend - next_r, cur);
         ri = ri_end;
         return true;
       });
@@ -1913,15 +1849,19 @@ bool GatherPaxSubRegionNumeric(const char* region, size_t region_len,
     return false;
   }
   const char* end = region + region_len;
+  auto emit = [&](auto&& fn) {
+    for (u32 r : row_indices) {
+      *dst++ = fn(r);
+    }
+    return true;
+  };
   if (scheme == kConst) {
-    fill_n(dst, row_indices.size(), As<i64>(ReadBE64(region)));
+    std::fill_n(dst, row_indices.size(), As<i64>(ReadBE64(region)));
     return true;
   }
   if (scheme == kPlain) {
-    for (u32 r : row_indices) {
-      *dst++ = As<i64>(ReadBE64(region + (size_t{r} * 8)));
-    }
-    return true;
+    return emit(
+        [&](u32 r) { return As<i64>(ReadBE64(region + (size_t{r} * 8))); });
   }
   if (scheme == kAlp) {
     const double f = AlpFactorOf(alp.exp);
@@ -1929,7 +1869,7 @@ bool GatherPaxSubRegionNumeric(const char* region, size_t region_len,
                           ? AlpDecodeMantissa(As<i64>(ReadBE64(alp.inner)), f)
                           : 0;
     u32 ek = 0, prev_r = 0;
-    for (u32 r : row_indices) {
+    return emit([&](u32 r) {
       if (r < prev_r) {
         ek = 0;
       }
@@ -1938,170 +1878,34 @@ bool GatherPaxSubRegionNumeric(const char* region, size_t region_len,
         ++ek;
       }
       const char* ep = alp.exc + (size_t{ek} * 10);
-      *dst++ =
-          (ek < alp.nexc && ReadBE16(ep) == r)
-              ? As<i64>(ReadBE64(ep + 2))
-              : (alp.backend == kConst
-                     ? cbits
-                     : AlpDecodeMantissa(
-                           Int64RegionAt(alp.inner, alp.backend, 0, n, r, end),
-                           f));
-    }
-    return true;
+      return (ek < alp.nexc && ReadBE16(ep) == r)
+                 ? As<i64>(ReadBE64(ep + 2))
+                 : (alp.backend == kConst
+                        ? cbits
+                        : AlpDecodeMantissa(
+                              Int64RegionAt(alp.inner, alp.backend, 0, n, r,
+                                            end),
+                              f));
+    });
   }
   if (scheme == kForBp) {
     const u64 base = ReadBE64(region);
-    for (u32 r : row_indices) {
+    return emit([&](u32 r) {
       const char* p = region + 8 + (size_t{r} * param);
-      *dst++ =
-          As<i64>(base + ReadForByteOffset(p, param, As<size_t>(end - p) >= 8));
-    }
-    return true;
+      return As<i64>(base +
+                     ReadForByteOffset(p, param, As<size_t>(end - p) >= 8));
+    });
   }
   if (scheme == kBitWeave) {
     const u64 base = ReadBE64(region);
     const int w = As<u8>(region[8]);
-    for (u32 r : row_indices) {
-      *dst++ = As<i64>(base + UnpackBitAt(region + 9, u64{r} * w, w));
-    }
-    return true;
-  }
-  for (u32 r : row_indices) {
-    *dst++ = d.ValueAt(UnpackBitAt(d.codes, u64{r} * d.cw, d.cw));
-  }
-  return true;
-}
-bool DecodePaxSubRegionNumeric(const char* region, size_t region_len,
-                               Scheme scheme, u32 param, u32 n, i64* dst) {
-  return n == 0 ||
-         (region != nullptr && dst != nullptr &&
-          DecodeNumSub({scheme, param, n, region, region + region_len}, dst));
-}
-bool MatchPaxSubRegionVarcharIn(const char* region, size_t region_len,
-                                Scheme scheme, u32 /*param*/, u32 n,
-                                const Str* needles, size_t num_needles,
-                                bool and_mode, u64* mask_words, u32* alive_out,
-                                u64* decompressed_bytes_out) {
-  SetOpt(decompressed_bytes_out, 0);
-  if (alive_out == nullptr) {
-    return false;
-  }
-  *alive_out = 0;
-  if (n == 0) {
-    return true;
-  }
-  if (region == nullptr || mask_words == nullptr || !IsStrScheme(scheme)) {
-    return false;
-  }
-  const u32 nwords = (n + 63) / 64;
-  auto clear_mask = [&]() {
-    memset(mask_words, 0, nwords * sizeof(u64));
-    return true;
-  };
-  if (num_needles == 0 || needles == nullptr) {
-    return clear_mask();
-  }
-  if (and_mode && std::none_of(mask_words, mask_words + nwords,
-                               [](u64 w) { return w != 0; })) {
-    return true;
-  }
-  size_t min_l = needles[0].size(), max_l = min_l;
-  for (size_t k = 1; k < num_needles; ++k) {
-    min_l = min(min_l, needles[k].size());
-    max_l = max(max_l, needles[k].size());
-  }
-  auto matches = [&](Sv sv) noexcept {
-    return sv.size() >= min_l && sv.size() <= max_l &&
-           std::any_of(needles, needles + num_needles,
-                       [&](const Str& nd) { return sv == nd; });
-  };
-  const char* end = region + region_len;
-  if (scheme == kConst) {
-    Sv sv;
-    if (!ReadConstVarchar(region, end, &sv)) {
-      return false;
-    }
-    if (!matches(sv)) {
-      return clear_mask();
-    }
-    for (u32 wi = 0; wi < nwords; ++wi) {
-      const u64 full = MaskLimit(wi, n);
-      mask_words[wi] = and_mode ? (mask_words[wi] & full) : full;
-    }
-    *alive_out = As<u32>(PopcountWords(mask_words, nwords));
-    return true;
-  }
-  if (scheme == kPlain) {
-    if (!and_mode) {
-      clear_mask();
-    }
-    u64 decoded = 0;
-    const bool ok = ForEachPlainVarchar(region, end, n, [&](u32 i, Sv sv) {
-      u64& w = mask_words[i >> 6];
-      const u64 bit = u64{1} << (i & 63U);
-      if (!and_mode || (w & bit) != 0) {
-        decoded += sv.size();
-        w = matches(sv) ? (w | bit) : (w & ~bit);
-      }
+    return emit([&](u32 r) {
+      return As<i64>(base + UnpackBitAt(region + 9, u64{r} * w, w));
     });
-    if (!ok) {
-      return false;
-    }
-    if (and_mode) {
-      mask_words[nwords - 1] &= MaskLimit(nwords - 1, n);
-    }
-    SetOpt(decompressed_bytes_out, decoded);
-    *alive_out = As<u32>(PopcountWords(mask_words, nwords));
-    return true;
   }
-  if (scheme == kFsst) {
-    ParsedFsstRegion fsst;
-    if (!ParseFsstRegionHeader(region, end, n, 256, &fsst)) {
-      return false;
-    }
-    Str scratch;
-    scratch.reserve(min<size_t>(max_l + 8, 256));
-    u64 decoded = 0;
-    const bool ok = MatchSparse(
-        n, nwords, and_mode, mask_words, alive_out, [&](u32 row, bool* m) {
-          bool too_long = false;
-          if (!DecodeFsstRowChecked(fsst, row, n, max_l, &scratch, &too_long)) {
-            return false;
-          }
-          decoded += scratch.size();
-          *m = !too_long && matches(scratch);
-          return true;
-        });
-    if (ok) {
-      SetOpt(decompressed_bytes_out, decoded);
-    }
-    return ok;
-  }
-  ParsedDictHeader d;
-  Vec<Sv> dict;
-  if (!ReadVarcharDict(region, end, n, &d, &dict)) {
-    return false;
-  }
-  Vec<u8> cm(d.ncodes, 0);
-  bool any_m = false;
-  u64 dict_b = 0;
-  for (u16 c = 0; c < d.ncodes; ++c) {
-    dict_b += dict[c].size();
-    const bool hit = matches(dict[c]);
-    cm[c] = hit ? u8{1} : u8{0};
-    any_m |= hit;
-  }
-  SetOpt(decompressed_bytes_out, dict_b);
-  const bool empty_m = matches({});
-  if (!any_m && !empty_m) {
-    return clear_mask();
-  }
-  return MatchSparse(
-      n, nwords, and_mode, mask_words, alive_out, [&](u32 row, bool* m) {
-        const u64 c = UnpackBitAt(d.codes, u64{row} * d.cw, d.cw);
-        *m = c < d.ncodes ? cm[c] != 0 : empty_m;
-        return true;
-      });
+  return emit([&](u32 r) {
+    return d.ValueAt(UnpackBitAt(d.codes, u64{r} * d.cw, d.cw));
+  });
 }
 Arr<u64, kPaxSchemeCount> GetPaxNativeSchemeHistogram() noexcept {
   Arr<u64, kPaxSchemeCount> snap{};

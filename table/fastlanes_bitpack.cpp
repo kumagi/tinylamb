@@ -314,7 +314,7 @@ struct SimdBackend {
     return TL_AND(r, vmask);
   }
   template <bool kUnit>
-  static void Emit32(Vec v, Vec vbase, uint64_t,
+  static void Emit32(Vec v, Vec vbase, uint64_t /*base_u*/,
                      [[maybe_unused]] uint64_t stride,
                      int64_t* out_p) noexcept {
     const Vec lo = CvtLo(v), hi = CvtHi(v);
@@ -413,7 +413,7 @@ void UnpackTile1024U32Simd(const uint8_t* __restrict src, uint64_t base_u,
 template <bool kUnitStride, size_t... BWs>
 void DispatchUnpackU32Table(const uint8_t* src, unsigned bw, uint64_t base_u,
                             uint64_t stride, int64_t* dst,
-                            std::index_sequence<BWs...>) noexcept {
+                            std::index_sequence<BWs...> /*seq*/) noexcept {
   using Fn = void (*)(const uint8_t*, uint64_t, uint64_t, int64_t*) noexcept;
   static constexpr std::array<Fn, sizeof...(BWs)> kTable = {
       &UnpackTile1024U32Simd<static_cast<unsigned>(BWs + 1U), kUnitStride>...};
@@ -444,9 +444,7 @@ void UnpackTile1024U64Simd(const uint8_t* __restrict src, unsigned bw,
 }  // namespace
 
 bool IsFastLanesEnabled() {
-  const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FASTLANES");
-  return env == nullptr || env[0] == '\0' || std::string_view(env) == "0" ||
-         std::string_view(env) == "false";
+  return !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_FASTLANES");
 }
 
 void PackTile1024U64(const uint64_t* src, unsigned bw, uint8_t* dst) noexcept {

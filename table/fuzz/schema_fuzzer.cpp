@@ -16,8 +16,7 @@
 
 // Schema-level fuzzer: derives adversarial schemas and datasets from the
 // input bytes and drives the full storage pipeline (sorted run -> PAX chunk
-// -> validation -> row round-trip -> point lookups -> multi-run merge ->
-// memtable flush).
+// -> validation -> row round-trip -> point lookups -> multi-run merge).
 #include <algorithm>
 #include <array>
 #include <cfloat>
@@ -37,7 +36,6 @@
 #include "common/platform/endian.hpp"
 #include "table/fuzz/chunk_common_fuzzer_util.hpp"
 #include "table/fuzz/helpers_fuzzer_util.hpp"
-#include "table/memtable/memtable.hpp"
 #include "table/pax_chunk/pax_chunk.hpp"
 #include "table/sorted_run/sorted_run.hpp"
 #include "type/column.hpp"
@@ -449,45 +447,6 @@ int FuzzSchemaOneInput(const uint8_t* data, size_t size) {
       }
       if (merged.Value().TotalRowCount() != distinct) {
         FAIL("merge row count != distinct keys");
-      }
-    }
-
-    {
-      MemTable mt(sc);
-      std::unordered_set<std::string> unique;
-      for (auto& [k, r] : pairs) {
-        if (mt.Put(r) != Status::kSuccess) {
-          FAIL("memtable insert failed on generated row");
-        }
-        unique.insert(k);
-      }
-      std::vector<char> blob;
-      std::vector<uint32_t> kr;
-      std::vector<uint32_t> rr;
-      std::vector<uint8_t> del;
-      size_t gen = 0;
-      if (mt.Sync(&blob, &kr, &rr, &gen, &del) != Status::kSuccess) {
-        FAIL("memtable sync failed");
-      }
-      SortedRun flushed = BuildRun({}, sc, 0);
-      {
-        std::vector<char> b2 = blob;
-        std::vector<SortedRun::Entry> idx;
-        idx.reserve(kr.size());
-        for (size_t i = 0; i < kr.size(); ++i) {
-          idx.emplace_back(kr[i], rr[i], del[i] != 0);
-        }
-        flushed = SortedRun(std::move(b2), std::move(idx), gen);
-      }
-      std::vector<const SortedRun*> one = {&flushed};
-      auto merged = MergeAllSortedRuns(one, sc);
-      if (merged.GetStatus() != Status::kSuccess ||
-          PaxChunk::ValidateChunkBytes(merged.Value().Data()) !=
-              Status::kSuccess) {
-        FAIL("flushed-run merge invalid");
-      }
-      if (merged.Value().TotalRowCount() != unique.size()) {
-        FAIL("flushed row count != unique keys");
       }
     }
   } catch (const std::exception& e) {

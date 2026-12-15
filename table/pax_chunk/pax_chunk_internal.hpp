@@ -1,18 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_PAX_CHUNK_INTERNAL_HPP
 #define TINYLAMB_PAX_CHUNK_INTERNAL_HPP
@@ -73,7 +59,6 @@ TINYLAMB_ALWAYS_INLINE char* BufTail(std::vector<char>& buf, size_t n) {
     buf.reserve(new_size + spare);
   }
   if (n <= 8) {
-    // Avoid memset PLT call overhead on 2-8 byte header writes.
     for (size_t i = 0; i < n; ++i) {
       buf.push_back(static_cast<char>(0));
     }
@@ -83,47 +68,53 @@ TINYLAMB_ALWAYS_INLINE char* BufTail(std::vector<char>& buf, size_t n) {
   return buf.data() + old;
 }
 
-TINYLAMB_ALWAYS_INLINE void AppendBE32(std::vector<char>& buf, uint32_t v) {
-  const uint32_t be = htobe32(v);
-  std::memcpy(BufTail(buf, sizeof(be)), &be, sizeof(be));
-}
-
-TINYLAMB_ALWAYS_INLINE void AppendBE16(std::vector<char>& buf, uint16_t v) {
-  const uint16_t be = htobe16(v);
-  std::memcpy(BufTail(buf, sizeof(be)), &be, sizeof(be));
-}
-
-TINYLAMB_ALWAYS_INLINE void AppendBE64(std::vector<char>& buf, uint64_t v) {
-  const uint64_t be = htobe64(v);
-  std::memcpy(BufTail(buf, sizeof(be)), &be, sizeof(be));
-}
-
-TINYLAMB_ALWAYS_INLINE void AppendI64(std::vector<char>& buf, int64_t v) {
-  AppendBE64(buf, static_cast<uint64_t>(v));
-}
-
-inline uint32_t ReadBE32(const char* p) {
-  uint32_t v{};
-  std::memcpy(&v, p, sizeof(uint32_t));
-  return be32toh(v);
-}
-
-inline uint16_t ReadBE16(const char* p) {
-  uint16_t v{};
-  std::memcpy(&v, p, sizeof(uint16_t));
-  return be16toh(v);
-}
-
-inline uint64_t ReadBE64(const char* p) {
-  if (p == nullptr) {
-    return 0;
+template <class T>
+TINYLAMB_ALWAYS_INLINE void AppendBE(std::vector<char>& buf, T v) {
+  if constexpr (sizeof(T) == 1) {
+    buf.push_back(static_cast<char>(v));
+  } else if constexpr (sizeof(T) == 2) {
+    const uint16_t raw = htobe16(static_cast<uint16_t>(v));
+    std::memcpy(BufTail(buf, 2), &raw, 2);
+  } else if constexpr (sizeof(T) == 4) {
+    const uint32_t raw = htobe32(static_cast<uint32_t>(v));
+    std::memcpy(BufTail(buf, 4), &raw, 4);
+  } else {
+    const uint64_t raw = htobe64(static_cast<uint64_t>(v));
+    std::memcpy(BufTail(buf, 8), &raw, 8);
   }
-  uint64_t v{};
-  std::memcpy(&v, p, sizeof(uint64_t));
-  return be64toh(v);
+}
+TINYLAMB_ALWAYS_INLINE void AppendBE16(std::vector<char>& buf, uint16_t v) {
+  AppendBE(buf, v);
+}
+TINYLAMB_ALWAYS_INLINE void AppendBE32(std::vector<char>& buf, uint32_t v) {
+  AppendBE(buf, v);
+}
+TINYLAMB_ALWAYS_INLINE void AppendBE64(std::vector<char>& buf, uint64_t v) {
+  AppendBE(buf, v);
+}
+TINYLAMB_ALWAYS_INLINE void AppendI64(std::vector<char>& buf, int64_t v) {
+  AppendBE(buf, static_cast<uint64_t>(v));
 }
 
-// Caller must verify width <= 8 and available bytes cover the offset.
+inline bool ReadBE(const char* p, auto* out) = delete;
+template <class T>
+inline T ReadBE(const char* p) {
+  T v{};
+  std::memcpy(&v, p, sizeof(T));
+  if constexpr (sizeof(T) == 2) {
+    return be16toh(v);
+  } else if constexpr (sizeof(T) == 4) {
+    return be32toh(v);
+  } else {
+    return be64toh(v);
+  }
+}
+inline uint16_t ReadBE16(const char* p) { return ReadBE<uint16_t>(p); }
+inline uint32_t ReadBE32(const char* p) { return ReadBE<uint32_t>(p); }
+inline uint64_t ReadBE64(const char* p) {
+  return p == nullptr ? 0 : ReadBE<uint64_t>(p);
+}
+
 inline uint64_t ReadForByteOffset(const char* p, uint32_t width,
                                   bool can_read_word) {
   if (can_read_word) {
@@ -243,33 +234,26 @@ class FastMod64 {
 
 class FlatMapI64 {
  public:
-  explicit FlatMapI64(size_t max_entries = 64) : max_entries_(max_entries) {}
+  explicit FlatMapI64(size_t /*max_entries*/ = 64) {}
   ~FlatMapI64() = default;
   FlatMapI64(const FlatMapI64&) = delete;
   FlatMapI64& operator=(const FlatMapI64&) = delete;
   FlatMapI64(FlatMapI64&&) = default;
   FlatMapI64& operator=(FlatMapI64&&) = default;
 
-  uint64_t* Find(uint64_t k) { return FindPrehashed(k, XorMix64(k)); }
-  uint64_t* Find(int64_t k) { return Find(static_cast<uint64_t>(k)); }
   [[nodiscard]] const uint64_t* Find(uint64_t k) const {
-    return ProbeVal(k, XorMix64(k));
-  }
-  [[nodiscard]] const uint64_t* Find(int64_t k) const {
-    return Find(static_cast<uint64_t>(k));
+    if (used_.empty()) {
+      return nullptr;
+    }
+    const size_t i = Probe(used_, slots_, k, XorMix64(k));
+    return used_[i] != 0 ? &slots_[i].val : nullptr;
   }
   uint64_t* FindPrehashed(uint64_t k, uint64_t h) {
-    return const_cast<uint64_t*>(ProbeVal(k, h));
-  }
-  void InsertNew(uint64_t k, uint64_t v) {
-    EnsureSlots();
-    const size_t i = Probe(used_, slots_, k, XorMix64(k));
-    used_[i] = 1;
-    slots_[i] = {.key = k, .val = v};
-    ++count_;
-  }
-  void InsertNew(int64_t k, uint64_t v) {
-    InsertNew(static_cast<uint64_t>(k), v);
+    if (used_.empty()) {
+      return nullptr;
+    }
+    const size_t i = Probe(used_, slots_, k, h);
+    return used_[i] != 0 ? &slots_[i].val : nullptr;
   }
   uint64_t* UpsertSlotPrehashed(uint64_t k, uint64_t h) {
     if (used_.empty() || (count_ + 1) * 2 > used_.size()) {
@@ -300,11 +284,6 @@ class FlatMapI64 {
       Reset();
     }
   }
-  void EnsureSlots() {
-    if (used_.empty()) {
-      ResetFor(max_entries_);
-    }
-  }
   template <class Fn>
   void ForEach(Fn&& fn) const {
     for (size_t i = 0; i < used_.size(); ++i) {
@@ -330,13 +309,6 @@ class FlatMapI64 {
     }
     return i;
   }
-  [[nodiscard]] const uint64_t* ProbeVal(uint64_t k, uint64_t h) const {
-    if (used_.empty()) {
-      return nullptr;
-    }
-    const size_t i = Probe(used_, slots_, k, h);
-    return used_[i] != 0 ? &slots_[i].val : nullptr;
-  }
   void Grow() {
     const size_t next = used_.empty() ? CapFor(512) : used_.size() * 2;
     std::vector<Slot> ns(next);
@@ -353,7 +325,7 @@ class FlatMapI64 {
   }
   std::vector<Slot> slots_;
   std::vector<uint8_t> used_;
-  size_t max_entries_ = 0, count_ = 0;
+  size_t count_ = 0;
 };
 
 using Scheme = PaxChunk::Scheme;
@@ -363,14 +335,17 @@ struct BitWriter {
   std::vector<char> buf;
   uint64_t acc{0};
   int cnt{0};
+  void flush(int nbytes) {
+    for (int i = nbytes - 1; i >= 0; --i) {
+      buf.push_back(static_cast<char>((acc >> (i * 8)) & 0xFF));
+    }
+    acc = 0;
+    cnt = 0;
+  }
   void put1(int bit) {
     acc = (acc << 1) | (bit & 1);
     if (++cnt == 64) {
-      for (int i = 7; i >= 0; --i) {
-        buf.push_back(static_cast<char>((acc >> (i * 8)) & 0xFF));
-      }
-      acc = 0;
-      cnt = 0;
+      flush(8);
     }
   }
   void put(uint64_t v, int w) {
@@ -379,15 +354,10 @@ struct BitWriter {
     }
   }
   void finish() {
-    // Pad to the next byte boundary (not 64-bit) to avoid 7-byte tails.
     while (cnt % 8 != 0) {
       put1(0);
     }
-    for (int k = cnt / 8; k >= 1; --k) {
-      buf.push_back(static_cast<char>((acc >> ((k - 1) * 8)) & 0xFF));
-    }
-    acc = 0;
-    cnt = 0;
+    flush(cnt / 8);
   }
 };
 
@@ -399,8 +369,8 @@ inline uint64_t ReadBitsSlow(const uint8_t* p, size_t bytes, uint64_t& pos,
     if (p == nullptr || byte >= bytes) {
       return v;
     }
-    const int avail = 8 - static_cast<int>(pos & 7),
-              take = w < avail ? w : avail;
+    const int avail = 8 - static_cast<int>(pos & 7);
+    const int take = w < avail ? w : avail;
     v = (v << take) | ((static_cast<uint64_t>(p[byte]) >> (avail - take)) &
                        ((uint64_t{1} << take) - 1));
     pos += static_cast<unsigned>(take);
@@ -442,19 +412,13 @@ constexpr uint32_t kChimp128MaxBlocks = PaxChunk::kRowGroupSize / 128;
 constexpr size_t kChimp128BlockMetadataBytes = 38;
 struct Chimp128Block {
   const char* stream{nullptr};
-  uint32_t rows{0};
-  uint32_t code_bits{0};
-  uint64_t first{0};
-  uint64_t minimum{0};
-  uint64_t maximum{0};
-  uint64_t sum{0};
+  uint32_t rows{0}, code_bits{0};
+  uint64_t first{0}, minimum{0}, maximum{0}, sum{0};
   bool numeric_metadata{false};
 };
 struct Chimp128Region {
   std::array<Chimp128Block, kChimp128MaxBlocks> blocks{};
-  uint32_t n{0};
-  uint32_t block_count{0};
-  size_t encoded_size{0};
+  uint32_t n{0}, block_count{0};
 };
 struct EncodedCol {
   std::vector<char> buf;
@@ -464,34 +428,22 @@ struct EncodedCol {
 
 struct RgColumnProfile {
   ValueType type = ValueType::kNull;
-  bool is_i64 = false;
-  bool is_double = false;
-  bool mono = true;
-  bool has_null = false;
-  bool postings_big = false;
-  bool typed_clean = true;
+  bool is_i64 = false, is_double = false, mono = true, has_null = false,
+       postings_big = false, typed_clean = true, sum_overflow = false;
   std::vector<int64_t> vals;
   std::vector<uint64_t> ubits;
-  int64_t emin = INT64_MAX, emax = INT64_MIN;
-  FlatMapI64 distinct{PaxChunk::kRowGroupSize};
+  int64_t emin = INT64_MAX, emax = INT64_MIN, sum = 0, mn = INT64_MAX,
+          mx = INT64_MIN, cmin = INT64_MAX, cmax = INT64_MIN;
+  FlatMapI64 distinct, xorset;
   std::vector<uint8_t> null_bmp;
-  uint64_t count = 0;
-  int64_t sum = 0;
-  bool sum_overflow = false;
-  int64_t mn = INT64_MAX, mx = INT64_MIN;
-  uint64_t bloom = 0;
-  uint64_t null_count = 0;
-  int64_t cmin = INT64_MAX, cmax = INT64_MIN;
+  uint64_t count = 0, bloom = 0, null_count = 0;
   std::array<uint8_t, 64> hll = {};
   struct PostingsCsr {
     std::array<int64_t, kMaxIdxDistinct> keys = {};
     std::array<uint32_t, kMaxIdxDistinct + 1> offsets = {};
     std::vector<uint16_t> rows;
     size_t key_count = 0;
-    void Clear() { key_count = 0; }
-  };
-  PostingsCsr postings;
-  FlatMapI64 xorset{PaxChunk::kRowGroupSize};
+  } postings;
 
   void Reset() {
     type = ValueType::kNull;
@@ -505,16 +457,13 @@ struct RgColumnProfile {
     count = bloom = null_count = 0;
     sum = 0;
     hll.fill(0);
-    postings.Clear();
+    postings.key_count = 0;
   }
 };
 
 struct ModeFrontEntry {
   int64_t key = 0;
-  uint64_t count = 0;
-  uint64_t synced = 0;
-  uint64_t hash = 0;
-  uint32_t in_fm = 0;
+  uint64_t count = 0, synced = 0, hash = 0;
 };
 constexpr size_t kModeFrontBits = 10;
 constexpr size_t kModeFrontSize = size_t{1} << kModeFrontBits;
@@ -525,28 +474,9 @@ struct RgCells {
   size_t n = 0;
 };
 struct AdaptiveEnv {
-  bool force_plain;
-  bool no_new_schemes;
-  bool no_inv_idx;
+  bool force_plain, no_new_schemes;
   const char* forced_scheme;
 };
-
-template <typename Op, typename T>
-inline bool EvalCompareOp(Op op, const T& lhs, const T& rhs) {
-  switch (op) {
-    case Op::kEq:
-      return lhs == rhs;
-    case Op::kLe:
-      return lhs <= rhs;
-    case Op::kLt:
-      return lhs < rhs;
-    case Op::kGe:
-      return lhs >= rhs;
-    case Op::kGt:
-      return lhs > rhs;
-  }
-  return false;
-}
 
 inline bool TestMsbBit(const uint8_t* bmp, uint32_t row) noexcept {
   return ((static_cast<unsigned>(bmp[row >> 3]) >> (7U - (row & 7U))) & 1U) !=
@@ -555,42 +485,6 @@ inline bool TestMsbBit(const uint8_t* bmp, uint32_t row) noexcept {
 
 inline void SetLsbBit(uint64_t* bits, uint32_t row) noexcept {
   bits[row >> 6] |= uint64_t{1} << (row & 63U);
-}
-
-inline uint64_t BitsPopcountRange(const uint64_t* bits, uint32_t start,
-                                  uint32_t end) noexcept {
-  if (start >= end) {
-    return 0;
-  }
-  uint64_t cnt = 0;
-  uint32_t i = start;
-  if ((i & 63U) != 0) {
-    const uint32_t head_end = std::min(end, (i | 63U) + 1U);
-    uint64_t w = bits[i >> 6] >> (i & 63U);
-    const uint32_t nb = head_end - i;
-    if (nb < 64U) {
-      w &= (uint64_t{1} << nb) - 1ULL;
-    }
-    cnt += static_cast<uint64_t>(std::popcount(w));
-    i = head_end;
-  }
-  while (i + 64 <= end) {
-    cnt += static_cast<uint64_t>(std::popcount(bits[i >> 6]));
-    i += 64;
-  }
-  if (i < end) {
-    cnt += static_cast<uint64_t>(
-        std::popcount(bits[i >> 6] & ((uint64_t{1} << (end - i)) - 1ULL)));
-  }
-  return cnt;
-}
-
-inline uint64_t PopcountWords(const uint64_t* words, size_t nwords) noexcept {
-  uint64_t total = 0;
-  for (size_t i = 0; i < nwords; ++i) {
-    total += static_cast<uint64_t>(std::popcount(words[i]));
-  }
-  return total;
 }
 
 inline bool FooterArraysValid(const PaxChunk::Footer& f) noexcept {
@@ -634,66 +528,10 @@ TINYLAMB_ALWAYS_INLINE bool ResolveCellRegionSpan(
   return true;
 }
 
-class I64RgBuf {
- public:
-  explicit I64RgBuf(uint32_t rc)
-      : use_heap_(rc > PaxChunk::kRowGroupSize), heap_(use_heap_ ? rc : 0) {}
-  int64_t* data() noexcept { return use_heap_ ? heap_.data() : stack_.data(); }
-  [[nodiscard]] const int64_t* data() const noexcept {
-    return use_heap_ ? heap_.data() : stack_.data();
-  }
-
- private:
-  bool use_heap_;
-  std::array<int64_t, PaxChunk::kRowGroupSize> stack_{};
-  std::vector<int64_t> heap_;
-};
-
-inline bool FitsInI64(platform::Int128 v) noexcept {
-  return v >= static_cast<platform::Int128>(
-                  std::numeric_limits<int64_t>::min()) &&
-         v <=
-             static_cast<platform::Int128>(std::numeric_limits<int64_t>::max());
-}
-
-inline bool CheckedAddI128(platform::Int128 lhs, platform::Int128 rhs,
-                           platform::Int128* out) noexcept {
-  constexpr platform::Int128 kMin =
-      std::numeric_limits<platform::Int128>::min();
-  constexpr platform::Int128 kMax =
-      std::numeric_limits<platform::Int128>::max();
-  if ((rhs > 0 && lhs > kMax - rhs) || (rhs < 0 && lhs < kMin - rhs)) {
-    return false;
-  }
-  *out = lhs + rhs;
-  return true;
-}
-
-inline bool CheckedMulI128(platform::Int128 lhs, platform::Int128 rhs,
-                           platform::Int128* out) noexcept {
-  constexpr platform::Int128 kMin =
-      std::numeric_limits<platform::Int128>::min();
-  constexpr platform::Int128 kMax =
-      std::numeric_limits<platform::Int128>::max();
-  if (lhs == 0 || rhs == 0) {
-    *out = 0;
-    return true;
-  }
-  if ((lhs > 0 && rhs > 0 && lhs > kMax / rhs) ||
-      (lhs > 0 && rhs < 0 && rhs < kMin / lhs) ||
-      (lhs < 0 && rhs > 0 && lhs < kMin / rhs) ||
-      (lhs < 0 && rhs < 0 && lhs < kMax / rhs)) {
-    return false;
-  }
-  *out = lhs * rhs;
-  return true;
-}
-
 struct ParsedDictHeader {
   uint16_t ncodes = 0;
   int cw = 0;
-  const char* codes = nullptr;
-  const char* dict = nullptr;
+  const char *codes = nullptr, *dict = nullptr;
   [[nodiscard]] int64_t ValueAt(uint64_t code) const {
     return code < ncodes ? static_cast<int64_t>(ReadBE64(dict + (code * 8)))
                          : 0;
@@ -751,8 +589,7 @@ struct ParsedFsstRegion {
   uint16_t symbol_count{0};
   uint32_t stream_len{0};
   std::array<std::string_view, 256> symbols{};
-  const char* offsets{nullptr};
-  const char* stream{nullptr};
+  const char *offsets{nullptr}, *stream{nullptr};
 };
 
 inline bool ParseFsstRegionHeader(const char* region, const char* region_end,
@@ -833,11 +670,9 @@ inline bool DecodeFsstStreamSlice(const char* stream, uint32_t begin,
 struct ParsedAlpHeader {
   int exp = 0;
   Scheme backend = Scheme::kPlain;
-  uint32_t nexc = 0;
-  const char* exc = nullptr;
-  const char* inner = nullptr;
+  uint32_t nexc = 0, inner_param = 0;
+  const char *exc = nullptr, *inner = nullptr;
   size_t inner_len = 0;
-  uint32_t inner_param = 0;
 };
 
 inline bool ParseAlpHeader(const char* region, size_t len, uint32_t n,
@@ -865,10 +700,10 @@ inline bool ParseAlpHeader(const char* region, size_t len, uint32_t n,
   *out = {.exp = exp,
           .backend = backend,
           .nexc = nexc,
+          .inner_param = inner_param,
           .exc = region + 4,
           .inner = inner,
-          .inner_len = inner_len,
-          .inner_param = inner_param};
+          .inner_len = inner_len};
   return true;
 }
 
@@ -946,70 +781,10 @@ inline bool WalkRleRuns(const char* region, const char* reg_end, uint32_t runs,
   return true;
 }
 
-inline bool DictPassByteExpandable(uint32_t cw) {
-  return cw == 1 || cw == 2 || cw == 4;
-}
-
-template <typename Fn>
-inline void DictByteSelectedFold(const uint8_t* src, uint32_t n, uint32_t cw,
-                                 uint16_t ncodes, const uint64_t* sel_bits,
-                                 Fn&& emit) {
-  const uint32_t pb = 8U / cw, mask = (1U << cw) - 1U;
-  for (uint32_t base = 0; base < n; base += 64) {
-    const uint32_t take = std::min<uint32_t>(n - base, 64);
-    const uint64_t sel_word = sel_bits[base >> 6];
-    for (uint32_t j = 0; j < take; ++j) {
-      if (((sel_word >> j) & 1ULL) == 0) {
-        continue;
-      }
-      const uint32_t code = (static_cast<uint32_t>(src[(base + j) / pb]) >>
-                             (8U - cw * ((j % pb) + 1U))) &
-                            mask;
-      emit(base + j, code < ncodes ? code : static_cast<uint32_t>(ncodes));
-    }
-  }
-}
-
-template <typename Fn>
-void DictSelectedCodeFold(const char* region, uint32_t n, uint32_t cw,
-                          uint16_t ncodes, const uint64_t* sel_bits, Fn emit) {
-  if (DictPassByteExpandable(cw)) {
-    DictByteSelectedFold(reinterpret_cast<const uint8_t*>(region) + 2, n, cw,
-                         ncodes, sel_bits, emit);
-    return;
-  }
-  WordBitReader br(region + 2, region + 2 +
-                                   static_cast<ptrdiff_t>(
-                                       (static_cast<size_t>(n) * cw + 7) / 8));
-  for (uint32_t base = 0; base < n; base += 64) {
-    const uint32_t take = std::min<uint32_t>(n - base, 64);
-    const uint64_t sel_word = sel_bits[base >> 6];
-    for (uint32_t j = 0; j < take; ++j) {
-      const auto code = static_cast<uint32_t>(br.get(static_cast<int>(cw)));
-      if (((sel_word >> j) & 1ULL) != 0) {
-        emit(base + j, code < ncodes ? code : static_cast<uint32_t>(ncodes));
-      }
-    }
-  }
-}
-
-template <uint32_t kPerByte>
-inline void DictSelectedCodeHistogramRun(const uint8_t* src, uint32_t n,
-                                         uint16_t ncodes,
-                                         const uint64_t* sel_bits,
-                                         uint64_t* freq) {
-  DictByteSelectedFold(src, n, 8U / kPerByte, ncodes, sel_bits,
-                       [&](uint32_t, uint32_t code) { ++freq[code]; });
-}
-
-uint64_t EncodeZigZag64(uint64_t value);
-uint64_t DecodeZigZag64(uint64_t value);
-uint8_t ReverseByte(uint8_t value);
 size_t CountRuns(const std::vector<int64_t>& vals);
 uint64_t HistogramBin(int64_t v, int64_t mn, int64_t mx, uint64_t B);
 double Chimp128Double(uint64_t bits);
 uint64_t Chimp128Bits(double value);
-uint64_t Chimp128CanonicalBits(double value);
 void ComputeChimp128BlockMetadata(const uint64_t* rows, uint32_t count,
                                   uint64_t* min_out, uint64_t* max_out,
                                   uint64_t* sum_bits_out, bool* has_numeric_out,
@@ -1020,12 +795,6 @@ bool DecodeChimp128Block(const Chimp128Block& block, uint64_t* output);
 bool Chimp128MetadataMatches(const Chimp128Region& region);
 double AlpFactorOf(int exp);
 bool InnerSchemeOk(uint8_t s);
-int64_t Int64AtPlain(const char* r, uint32_t unused0, uint32_t unused1,
-                     uint32_t idx, const char* region_end);
-int64_t Int64AtConst(const char* r, uint32_t unused0, uint32_t unused1,
-                     uint32_t unused2, const char* region_end);
-int64_t Int64AtForBp(const char* r, uint32_t param, uint32_t unused1,
-                     uint32_t idx, const char* region_end);
 int64_t Int64AtBitWeave(const char* r, uint32_t unused0, uint32_t unused1,
                         uint32_t idx, const char* region_end);
 int64_t Int64AtFast(const char* r, Scheme s, uint32_t param, uint32_t n,
@@ -1034,31 +803,17 @@ int64_t Int64RegionAt(const char* r, Scheme s, uint32_t param, uint32_t n,
                       uint32_t idx, const char* region_end);
 bool CellIsNull(const PaxChunk::Footer& f, uint32_t g, uint32_t c,
                 uint32_t local);
-bool RgColHasNull(const PaxChunk::Footer& f, uint32_t g, uint32_t c);
-const uint8_t* RgColNullBits(const PaxChunk::Footer& f, uint32_t g, uint32_t c,
-                             bool* truncated = nullptr);
-const char* RegionEndAt(const PaxChunk::Footer& f, uint32_t g, uint32_t col,
-                        const std::vector<char>& data);
 bool DecodeInnerI64All(const char* r, uint8_t scheme, uint32_t param,
                        uint32_t cnt, const char* end, int64_t* out);
 bool DecodeCascadeI64All(const char* region, Scheme s, uint32_t param,
                          uint32_t n, const char* region_end, int64_t* out);
 void DecodeInt64RegionFast(const char* region, const char* region_end, Scheme s,
                            uint32_t prm, uint32_t rc, int64_t* out);
-const char* RegionStartAt(const PaxChunk::Footer& f, uint32_t g, uint32_t col,
-                          const std::vector<char>& data, size_t need_bytes);
-uint64_t SelPopcountRange(const PaxSelectionVector& sel, uint32_t start,
-                          uint32_t end);
-uint64_t SelNonNullCount(const PaxSelectionVector& sel, const uint8_t* nulls,
-                         uint32_t start, uint32_t end);
-Value VarcharRegionAtFsstFallback(const char* r, uint32_t n, uint32_t idx,
-                                  const char* region_end);
 Value VarcharRegionAt(const char* r, Scheme s, uint32_t param, uint32_t n,
                       uint32_t idx, const char* region_end,
                       const FsstDecodeView* fsst_view = nullptr);
 bool RegionLowerBound(const char* r, Scheme s, uint32_t param, uint32_t n,
                       int64_t key, uint32_t* pos, const char* region_end);
-bool ForcePlain();
 EncodedCol EncConstI64(int64_t v);
 EncodedCol EncRleI64(const std::vector<int64_t>& vals,
                      size_t budget = kNoEncodeBudget);
@@ -1072,7 +827,6 @@ EncodedCol EncOpDictI64(const std::vector<int64_t>& vals,
 EncodedCol EncDeltaFp(const std::vector<int64_t>& vals,
                       size_t budget = kNoEncodeBudget);
 EncodedCol EncOpDictStr(const std::vector<std::string_view>& sv);
-EncodedCol EncFsstStr(const std::vector<std::string_view>& sv);
 EncodedCol EncBitWeaveI64(const std::vector<int64_t>& vals,
                           size_t budget = kNoEncodeBudget);
 EncodedCol EncChimp128F64(const std::vector<uint64_t>& bits);
@@ -1088,7 +842,6 @@ void ProfileRowGroup(std::span<const Row> group_rows, const Schema& sc,
                      std::vector<int64_t>& pgm_keys, bool& pgm_usable,
                      const RgCells* cells,
                      std::vector<std::vector<ModeFrontEntry>>& mode_front);
-double SchemeDecodeCostInternal(PaxChunk::Scheme s);
 EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
                                 std::span<const Row> rows,
                                 const RgColumnProfile& prof,
@@ -1098,22 +851,6 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
 }  // namespace pax_detail
 
 using namespace pax_detail;
-
-inline bool IsSignedInt64PushdownColumn(const Schema& sc, slot_t column) {
-  if (column >= sc.ColumnCount()) {
-    return false;
-  }
-  const Column& c = sc.GetColumn(column);
-  return c.Type() == ValueType::kInt64 && !c.IsUnsigned();
-}
-
-void OpDictWindowForValue(const char* region, uint32_t n, uint32_t param,
-                          PaxChunk::CompareOp op, int64_t lit, uint64_t* lo,
-                          uint64_t* span, bool* clamp_pass);
-
-[[nodiscard]] bool TryAccumulateScaledSum(int64_t coefficient,
-                                          platform::Int128 subtotal,
-                                          platform::Int128* total);
 
 }  // namespace tinylamb
 

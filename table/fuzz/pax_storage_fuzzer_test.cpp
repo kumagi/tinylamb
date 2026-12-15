@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-// Deterministic seed-corpus replay suite for the 11 table/fuzz/ storage
-// harnesses (row_codec, memcmp, pax_mutate, lsm_merge, memtable_model,
+// Deterministic seed-corpus replay suite for the 10 table/fuzz/ storage
+// harnesses (row_codec, memcmp, pax_mutate, lsm_merge,
 // schema, chunk_footer, region_scheme, nullmap_varchar, footer_sections,
 // encode_agree). Generates the structured seed corpus in-memory and drives
 // each harness entry point directly under ctest.
@@ -217,22 +217,6 @@ TEST(PaxStorageFuzzerTest, LsmMergeSeeds) {
         }
       }
       EXPECT_EQ(0, FuzzLsmMergeOneInput(seed.data(), seed.size()));
-    }
-  }
-}
-
-TEST(PaxStorageFuzzerTest, MemtableModelSeeds) {
-  Rng meta(0x4D54U);
-  for (int i = 0; i < 12; ++i) {
-    for (const size_t sz : {size_t{32}, size_t{56}, size_t{128}}) {
-      std::vector<uint8_t> seed(sz, 0);
-      const uint64_t v = (static_cast<uint64_t>(meta.Next()) << 32) |
-                         static_cast<uint64_t>(meta.Next());
-      for (int b = 0; b < 8; ++b) {
-        seed[static_cast<size_t>(b)] =
-            static_cast<uint8_t>((v >> (8 * b)) & 0xFFU);
-      }
-      EXPECT_EQ(0, FuzzMemtableModelOneInput(seed.data(), seed.size()));
     }
   }
 }

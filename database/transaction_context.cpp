@@ -1,29 +1,10 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
-//
-// Created by kumagi on 22/05/09.
-//
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #include "database/transaction_context.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <deque>
-#include <list>
 #include <memory>
 #include <mutex>
 #include <ostream>
@@ -54,10 +35,6 @@ thread_local relational_detail::ExecutionRuntime* tl_runtime_ptr = nullptr;
 thread_local uint64_t tl_temp_table_session_scope = 0;
 thread_local uint64_t tl_active_temp_table_db_id = 0;
 
-// Thread-local shared registry for embedded/test sessions (session_id == 0).
-// Held in a shared_ptr so TransactionContext and TransactionFinishHook capture
-// the creating thread's map and access/mutate it safely under mu across
-// threads.
 std::shared_ptr<ZeroScopeRegistry>& ThreadLocalZeroScopeSlot() noexcept {
   static thread_local std::shared_ptr<ZeroScopeRegistry> registry;
   return registry;
@@ -71,10 +48,6 @@ std::shared_ptr<ZeroScopeRegistry> EnsureThreadLocalZeroScopeRegistry() {
   return reg;
 }
 
-// DB-06: Process-wide mutex-protected registry for explicit sessions
-// (session_id != 0) so parallel query workers and cross-thread session
-// teardown resolve and clean up temp tables consistently without leaking
-// thread_local maps.
 struct SharedSessionTempRegistries {
   std::shared_mutex mu;
   std::unordered_map<uint64_t, std::unique_ptr<DbTempTableMap>> by_session;
@@ -86,8 +59,6 @@ SharedSessionTempRegistries& SharedSessionRegistries() {
   return *state;
 }
 
-// DB-06: Bounded FIFO set (cap 4096) for minted temp table physical names so
-// creating >64 temp tables never wipes active minted entries.
 struct MintedTempNameStore {
   static constexpr size_t kMaxMintedNames = 4096;
   std::mutex mu;
@@ -109,11 +80,57 @@ std::optional<std::string> LookupInDbMap(const DbTempTableMap& db_maps,
     return std::nullopt;
   }
   const auto it = db_it->second.find(AsciiToLower(logical_name));
-  if (it == db_it->second.end()) {
-    return std::nullopt;
-  }
-  return it->second;
+  return it == db_it->second.end() ? std::nullopt : std::optional(it->second);
 }
+
+bool EraseFromDbMap(DbTempTableMap& db_maps, uint64_t db_instance_id,
+                    std::string_view logical_name) {
+  const auto db_it = db_maps.find(db_instance_id);
+  if (db_it == db_maps.end()) {
+    return false;
+  }
+  const bool erased = db_it->second.erase(AsciiToLower(logical_name)) > 0;
+  if (erased && db_it->second.empty()) {
+    db_maps.erase(db_it);
+  }
+  return erased;
+}
+
+template <typename Fn>
+decltype(auto) WithSessionScope(uint64_t session_id, bool create_zero,
+                                Fn&& fn) {
+  if (session_id == 0) {
+    auto reg = create_zero ? EnsureThreadLocalZeroScopeRegistry()
+                           : ThreadLocalZeroScopeSlot();
+    if (reg == nullptr) {
+      return fn(static_cast<DbTempTableMap*>(nullptr));
+    }
+    std::scoped_lock lk(reg->mu);
+    return fn(&reg->db_maps);
+  }
+  auto& shared = SharedSessionRegistries();
+  std::shared_lock lk(shared.mu);
+  const auto sess_it = shared.by_session.find(session_id);
+  return fn(sess_it == shared.by_session.end() ? nullptr
+                                               : sess_it->second.get());
+}
+
+template <typename Fn>
+decltype(auto) WithMutableSessionScope(uint64_t session_id, Fn&& fn) {
+  if (session_id == 0) {
+    auto reg = EnsureThreadLocalZeroScopeRegistry();
+    std::scoped_lock lk(reg->mu);
+    return fn(reg->db_maps);
+  }
+  auto& shared = SharedSessionRegistries();
+  std::unique_lock lk(shared.mu);
+  auto& db_map_ptr = shared.by_session[session_id];
+  if (db_map_ptr == nullptr) {
+    db_map_ptr = std::make_unique<DbTempTableMap>();
+  }
+  return fn(*db_map_ptr);
+}
+
 }  // namespace
 
 std::shared_ptr<ZeroScopeRegistry> CaptureZeroScopeTempRegistry() {
@@ -146,29 +163,18 @@ bool EraseZeroScopeTempTable(const std::shared_ptr<ZeroScopeRegistry>& registry,
     return false;
   }
   std::scoped_lock lk(registry->mu);
-  const auto db_it = registry->db_maps.find(db_instance_id);
-  if (db_it == registry->db_maps.end()) {
-    return false;
-  }
-  const bool erased = db_it->second.erase(AsciiToLower(logical_name)) > 0;
-  if (erased && db_it->second.empty()) {
-    registry->db_maps.erase(db_it);
-  }
-  return erased;
+  return EraseFromDbMap(registry->db_maps, db_instance_id, logical_name);
 }
 
 uint64_t TempTableSessionScope() noexcept {
   return tl_temp_table_session_scope;
 }
-
 void SetTempTableSessionScope(uint64_t session_id) noexcept {
   tl_temp_table_session_scope = session_id;
 }
-
 uint64_t ActiveTempTableDatabaseId() noexcept {
   return tl_active_temp_table_db_id;
 }
-
 void SetActiveTempTableDatabaseId(uint64_t db_instance_id) noexcept {
   tl_active_temp_table_db_id = db_instance_id;
 }
@@ -207,42 +213,12 @@ bool ConsumeMintedTempTablePhysicalName(std::string_view physical_name) {
 }
 
 TempTableRegistryMap& TempTableRegistry(uint64_t db_instance_id) {
-  const uint64_t scope = tl_temp_table_session_scope;
-  if (scope == 0) {
-    auto zero_reg = EnsureThreadLocalZeroScopeRegistry();
-    std::scoped_lock lk(zero_reg->mu);
-    return zero_reg->db_maps[db_instance_id];
-  }
-  auto& shared = SharedSessionRegistries();
-  std::unique_lock lk(shared.mu);
-  auto& db_map_ptr = shared.by_session[scope];
-  if (db_map_ptr == nullptr) {
-    db_map_ptr = std::make_unique<DbTempTableMap>();
-  }
-  return (*db_map_ptr)[db_instance_id];
+  return WithMutableSessionScope(
+      tl_temp_table_session_scope,
+      [db_instance_id](DbTempTableMap& db_maps) -> TempTableRegistryMap& {
+        return db_maps[db_instance_id];
+      });
 }
-
-namespace {
-
-template <typename Fn>
-auto WithSessionScope(uint64_t session_id, bool create_zero, Fn&& fn) {
-  if (session_id == 0) {
-    auto reg = create_zero ? EnsureThreadLocalZeroScopeRegistry()
-                           : ThreadLocalZeroScopeSlot();
-    if (reg == nullptr) {
-      return fn(static_cast<DbTempTableMap*>(nullptr));
-    }
-    std::scoped_lock lk(reg->mu);
-    return fn(&reg->db_maps);
-  }
-  auto& shared = SharedSessionRegistries();
-  std::shared_lock lk(shared.mu);
-  const auto sess_it = shared.by_session.find(session_id);
-  return fn(sess_it == shared.by_session.end() ? nullptr
-                                               : sess_it->second.get());
-}
-
-}  // namespace
 
 const TempTableRegistryMap* FindTempTableRegistry(uint64_t db_instance_id) {
   return WithSessionScope(
@@ -294,19 +270,10 @@ std::optional<std::string> ResolveSessionTempTable(
 void SetSessionTempTable(uint64_t session_id, uint64_t db_instance_id,
                          std::string_view logical_name,
                          std::string_view physical_name) {
-  if (session_id == 0) {
-    SetZeroScopeTempTable(EnsureThreadLocalZeroScopeRegistry(), db_instance_id,
-                          logical_name, physical_name);
-    return;
-  }
-  auto& shared = SharedSessionRegistries();
-  std::unique_lock lk(shared.mu);
-  auto& db_map_ptr = shared.by_session[session_id];
-  if (db_map_ptr == nullptr) {
-    db_map_ptr = std::make_unique<DbTempTableMap>();
-  }
-  (*db_map_ptr)[db_instance_id][AsciiToLower(logical_name)] =
-      std::string(physical_name);
+  WithMutableSessionScope(session_id, [&](DbTempTableMap& db_maps) {
+    db_maps[db_instance_id][AsciiToLower(logical_name)] =
+        std::string(physical_name);
+  });
 }
 
 void SetSessionTempTable(uint64_t db_instance_id, std::string_view logical_name,
@@ -327,16 +294,10 @@ bool EraseSessionTempTable(uint64_t session_id, uint64_t db_instance_id,
   if (sess_it == shared.by_session.end() || sess_it->second == nullptr) {
     return false;
   }
-  const auto db_it = sess_it->second->find(db_instance_id);
-  if (db_it == sess_it->second->end()) {
-    return false;
-  }
-  const bool erased = db_it->second.erase(AsciiToLower(logical_name)) > 0;
-  if (erased && db_it->second.empty()) {
-    sess_it->second->erase(db_it);
-    if (sess_it->second->empty()) {
-      shared.by_session.erase(sess_it);
-    }
+  const bool erased =
+      EraseFromDbMap(*sess_it->second, db_instance_id, logical_name);
+  if (erased && sess_it->second->empty()) {
+    shared.by_session.erase(sess_it);
   }
   return erased;
 }
@@ -397,8 +358,8 @@ std::vector<std::string> CollectAndClearSessionTempTables(
 void ClearSessionTempTables() {
   const uint64_t scope = tl_temp_table_session_scope;
   if (scope == 0) {
-    const auto& zero_reg = ThreadLocalZeroScopeSlot();
-    if (zero_reg != nullptr) {
+    if (const auto& zero_reg = ThreadLocalZeroScopeSlot();
+        zero_reg != nullptr) {
       std::scoped_lock lk(zero_reg->mu);
       zero_reg->db_maps.clear();
     }
@@ -445,8 +406,8 @@ std::optional<std::string> TransactionContext::ResolveTempTableName(
   if (temp_session_scope_ != 0) {
     return ResolveSessionTempTable(temp_session_scope_, db_id, logical_name);
   }
-  const uint64_t thread_scope = TempTableSessionScope();
-  if (thread_scope != 0) {
+  if (const uint64_t thread_scope = TempTableSessionScope();
+      thread_scope != 0) {
     return ResolveSessionTempTable(thread_scope, db_id, logical_name);
   }
   if (zero_scope_registry_ != nullptr) {
@@ -456,6 +417,12 @@ std::optional<std::string> TransactionContext::ResolveTempTableName(
   return ResolveSessionTempTable(0, db_id, logical_name);
 }
 
+std::string_view TransactionContext::ResolvePhysicalName(
+    std::string_view name, std::optional<std::string>* storage) const {
+  *storage = ResolveTempTableName(name);
+  return storage->has_value() ? std::string_view(**storage) : name;
+}
+
 void TransactionContext::EraseCachedRelation(std::string_view name) {
   const std::optional<std::string> resolved_temp = ResolveTempTableName(name);
   std::scoped_lock lock(cache_mutex_);
@@ -463,8 +430,8 @@ void TransactionContext::EraseCachedRelation(std::string_view name) {
   tables_.erase(key);
   stats_.erase(key);
   if (resolved_temp.has_value()) {
-    const std::string physical_key = AsciiToLower(*resolved_temp);
-    if (physical_key != key) {
+    if (const std::string physical_key = AsciiToLower(*resolved_temp);
+        physical_key != key) {
       tables_.erase(physical_key);
       stats_.erase(physical_key);
     }
@@ -472,32 +439,26 @@ void TransactionContext::EraseCachedRelation(std::string_view name) {
 }
 
 StatusOr<bool> TransactionContext::TableExists(std::string_view name) {
-  const std::optional<std::string> resolved_temp = ResolveTempTableName(name);
-  const std::string_view physical =
-      resolved_temp.has_value() ? std::string_view(*resolved_temp) : name;
+  std::optional<std::string> buf;
+  const std::string_view physical = ResolvePhysicalName(name, &buf);
   {
     std::scoped_lock lock(cache_mutex_);
     if (tables_.contains(AsciiToLower(physical))) {
       return true;
     }
   }
-  if (catalog_ == nullptr) {
-    return false;
-  }
-  return catalog_->TableExists(*this, physical);
+  return catalog_ == nullptr ? StatusOr<bool>(false)
+                             : catalog_->TableExists(*this, physical);
 }
 
 StatusOr<std::shared_ptr<Table>> TransactionContext::GetTable(
     std::string_view table_name) {
-  const std::optional<std::string> resolved_temp =
-      ResolveTempTableName(table_name);
-  const std::string_view physical =
-      resolved_temp.has_value() ? std::string_view(*resolved_temp) : table_name;
+  std::optional<std::string> buf;
+  const std::string_view physical = ResolvePhysicalName(table_name, &buf);
   const std::string cache_key = AsciiToLower(physical);
   {
     std::scoped_lock lock(cache_mutex_);
-    auto it = tables_.find(cache_key);
-    if (it != tables_.end()) {
+    if (const auto it = tables_.find(cache_key); it != tables_.end()) {
       return it->second;
     }
   }
@@ -507,30 +468,23 @@ StatusOr<std::shared_ptr<Table>> TransactionContext::GetTable(
   ASSIGN_OR_RETURN(Table, tbl, catalog_->GetTable(*this, physical));
   auto shared = std::make_shared<Table>(std::move(tbl));
   std::scoped_lock lock(cache_mutex_);
-  auto result = tables_.emplace(cache_key, std::move(shared));
-  return result.first->second;
+  return tables_.emplace(cache_key, std::move(shared)).first->second;
 }
 
 StatusOr<std::shared_ptr<TableStatistics>> TransactionContext::GetStats(
     std::string_view table_name) {
-  // Use the same resolved physical key as GetTable so callers can join the two
-  // caches and physical-name DDL invalidations drop temp-table entries too.
-  const std::optional<std::string> resolved_temp =
-      ResolveTempTableName(table_name);
-  const std::string_view physical =
-      resolved_temp.has_value() ? std::string_view(*resolved_temp) : table_name;
+  std::optional<std::string> buf;
+  const std::string_view physical = ResolvePhysicalName(table_name, &buf);
   const std::string cache_key = AsciiToLower(physical);
   {
     std::scoped_lock lock(cache_mutex_);
-    auto it = stats_.find(cache_key);
-    if (it != stats_.end()) {
+    if (const auto it = stats_.find(cache_key); it != stats_.end()) {
       return it->second;
     }
   }
   if (catalog_ == nullptr) {
     return Status::kNotExists;
   }
-  const std::string& thread_cache_key = cache_key;
   struct ThreadStatsCache {
     CatalogReader* owner{nullptr};
     uint64_t owner_id{0};
@@ -540,7 +494,7 @@ StatusOr<std::shared_ptr<TableStatistics>> TransactionContext::GetStats(
     bool tracks_commit_ts{false};
     detail::BoundedLruCache<std::shared_ptr<TableStatistics>> lru{256};
 
-    bool Sync(CatalogReader* new_owner, uint64_t new_owner_id,
+    void Sync(CatalogReader* new_owner, uint64_t new_owner_id,
               uint64_t new_epoch, uint64_t new_commit_ts, uint64_t new_snapshot,
               bool new_tracks_commit_ts) {
       const bool matches =
@@ -557,7 +511,6 @@ StatusOr<std::shared_ptr<TableStatistics>> TransactionContext::GetStats(
         tracks_commit_ts = new_tracks_commit_ts;
         lru.Clear();
       }
-      return matches;
     }
   };
   static thread_local ThreadStatsCache cache;
@@ -570,14 +523,9 @@ StatusOr<std::shared_ptr<TableStatistics>> TransactionContext::GetStats(
   const bool cache_eligible =
       !catalog_dirty && (!tracks_commit_ts || snapshot >= catalog_commit_ts);
   if (cache_eligible) {
-    // Only clean transactions whose snapshot is at or after the latest
-    // committed catalog/statistics timestamp may read or populate the
-    // epoch-keyed thread-local cache (DB-07); CatalogReader mocks that do
-    // not track commit timestamps stay keyed by snapshot timestamp. Bounded
-    // LRU eviction prevents unbounded growth across temporary/dropped tables.
     cache.Sync(catalog_, owner_id, epoch, catalog_commit_ts, snapshot,
                tracks_commit_ts);
-    if (const auto* cached = cache.lru.Get(thread_cache_key)) {
+    if (const auto* cached = cache.lru.Get(cache_key)) {
       std::scoped_lock lock(cache_mutex_);
       return stats_.emplace(cache_key, *cached).first->second;
     }
@@ -589,11 +537,10 @@ StatusOr<std::shared_ptr<TableStatistics>> TransactionContext::GetStats(
       catalog_->LastCatalogCommitTimestamp() == catalog_commit_ts) {
     cache.Sync(catalog_, owner_id, epoch, catalog_commit_ts, snapshot,
                tracks_commit_ts);
-    cache.lru.Put(thread_cache_key, shared);
+    cache.lru.Put(cache_key, shared);
   }
   std::scoped_lock lock(cache_mutex_);
-  auto result = stats_.emplace(cache_key, std::move(shared));
-  return result.first->second;
+  return stats_.emplace(cache_key, std::move(shared)).first->second;
 }
 
 std::ostream& operator<<(std::ostream& o, const TransactionContext& ctx) {
@@ -606,7 +553,6 @@ std::ostream& operator<<(std::ostream& o, const TransactionContext& ctx) {
   for (const auto& [name, s] : ctx.stats_) {
     o << name << ": " << s << ", ";
   }
-  o << "])";
-  return o;
+  return o << "])";
 }
 }  // namespace tinylamb

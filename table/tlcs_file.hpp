@@ -1,18 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_TABLE_TLCS_FILE_HPP
 #define TINYLAMB_TABLE_TLCS_FILE_HPP
@@ -54,21 +40,7 @@ class Transaction;
 struct IntegerPeekCompare;
 struct VarcharPeekCompare;
 
-// On-disk v3 TLCS column encoding tags (stable wire format — do not renumber).
-// Default writer reachability (with PaxNative enabled, the default):
-//   - Active default writer tags: kNarrowDict (1), kFor (2, all-NULL /
-//     fallback), and kPaxNativeNumeric (12). VARCHAR/BYTES compression
-//     prefers kTemporalText (5) or its kZstdVarChar (10) wrapper if smaller
-//     than raw. Other candidates include kVarCharFrontDict (6), kZstdVarChar,
-//     kPaxNativeVarChar (13), kVarCharPhraseTable (9, non-Zstd builds),
-//     and raw kVarChar (4).
-//   - Legacy / fallback numeric writer tags (emitted when
-//     TINYLAMB_DISABLE_PAX_NATIVE_ENCODING=1,
-//     TINYLAMB_DISABLE_TLCS_COMPRESSION=1, or PaxNative serialization fails):
-//     kRawDouble (3), kBitPackedFor (7), kXorDouble (8), kZstdNumeric (11).
-//   - kConstNull (0): legacy v3 reader-compatible tag and default ColumnMeta
-//     sentinel; the writer encodes all-NULL INT64/DATE blocks as kFor with
-//     for_width=0, while the v3 reader retains full kConstNull decoding.
+// On-disk v3 TLCS column encoding tags (stable wire format; do not renumber).
 enum class TlcsColumnEncoding : uint8_t {
   kConstNull = 0,
   kNarrowDict = 1,
@@ -91,14 +63,8 @@ enum class TlcsColumnEncoding : uint8_t {
   kZstdVarChar = 10,
   // Lean: Compression/Container.lean (CRC32C-verified Zstd numeric frame).
   kZstdNumeric = 11,
-  // LSTable-native 67-scheme adaptive PAX block (INT64/DATE/DOUBLE).
   kPaxNativeNumeric = 12,
-  // LSTable-native 67-scheme adaptive PAX block (VARCHAR).
   kPaxNativeVarChar = 13,
-  // Reserved (removed opt-in encoders; do not reuse tags):
-  //   14 = kAlpDouble
-  //   15 = kOnPair16
-  //   16 = kFastLanesFor
 };
 
 enum class TlcsDictKind : uint8_t {
@@ -108,28 +74,8 @@ enum class TlcsDictKind : uint8_t {
 };
 
 // Persistent columnar file reader/directory (`<db>.tlcs.<first_pid>`).
-// Keeps resident metadata and independently budgeted bounded caches in memory:
-// block zone maps, small (<=254 entry) dictionaries, directory groups
-// (`DirCacheLimitBytes()`), point-read decoded/encoded caches
-// (`PointReadCacheLimitBytes()`), varchar bounds cache, and per-column integer
-// frequency histograms. Memory-mapping uses three tiers governed by
-// `mmap_cap = min(EffectiveColumnarPoolMaxBytes() / 2,
-// env_limit.value_or(kDefaultResidentMmapLimitBytes))` where
-// `EffectiveColumnarPoolMaxBytes() = min(ColumnarPoolLimit(),
-// EffectivePoolMaxBytes(kColumnar))` and `env_limit` is parsed on each `Open`
-// from `TINYLAMB_TLCS_MMAP_LIMIT_BYTES`:
-//   1. Eager resident (`fsize <= min(mmap_cap, kEagerResidentFileBytes)`, 64
-//   MiB
-//      by default; `mmap_cap` when `TINYLAMB_TLCS_MMAP_LIMIT_BYTES` is set):
-//      maps the file and exposes a resident `LSTableStore`
-//      (`is_persistent_tlcs = true`).
-//   2. Mmap-only paged (`resident_cap < fsize <= map_only_cap`, where
-//      `map_only_cap = max(mmap_cap, budget.Limit() / 2)` when no env override
-//      is set): maps the file read-only (`resident_mmap_`) while keeping
-//      `IsPaged() == true` and serving column reads through the paged caches.
-//   3. Pure paged (`fsize > map_only_cap` or `AlwaysSpill` enabled): uses
-//      projected `platform::Pread` calls with bounded LRU caches for directory
-//      groups and point lookups.
+// Keeps metadata + bounded caches in memory with three mmap tiers (eager
+// resident <=64 MiB default, mmap-only paged <=map_only_cap, or Pread paged).
 class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
  public:
   static constexpr uint64_t kDefaultResidentMmapLimitBytes = uint64_t{1}
@@ -525,20 +471,10 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   GetCachedVarcharBlockBounds(slot_t col_idx) const noexcept;
   [[nodiscard]] StatusOr<std::shared_ptr<const std::vector<VarcharBlockBound>>>
   GetOrComputeVarcharBlockBounds(slot_t col_idx, const Schema& schema) const;
-  // Sound byte-order zone-map pruning over a single block's VarcharBlockBound
-  // for binary-collated, non-interval, non-timestamp VARCHAR comparisons
-  // (`=`, `!=`, `<`, `<=`, `>`, `>=`) and literal-prefix `LIKE`.
-  // Returns false only when NO row in the block can satisfy `col <op>
-  // constant`.
   [[nodiscard]] static bool VarcharBoundMayMatch(
       const VarcharBlockBound& bound, BinaryOperation op,
       std::string_view constant) noexcept;
 
-  // Bounded-cache lookup helpers for stub RowPage point reads, stub full scans,
-  // and lazy page hydration on UPDATE/DELETE.
-  // Point-read a single row without unpacking the whole block. Only the bytes
-  // for the requested row are fetched from each column segment; block row
-  // counts are variable up to the format limit.
   [[nodiscard]] Status DecodeSingleRowByBlockIndex(uint32_t block_idx,
                                                    uint32_t row_idx,
                                                    const Schema& schema,
@@ -548,9 +484,8 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
                                            Row* out) const;
   [[nodiscard]] Status ReadRowByPid(page_id_t pid, slot_t slot,
                                     const Schema& schema, Row* out) const;
-  // #1111: resolves a stub row's encoded image from TlcsFile's cached
-  // per-block images without copying the whole block's rows per call.
-  // Returns kNotExists when the pid has no block or the slot is out of range.
+  // Resolves a stub row's encoded image via cached per-block images; returns
+  // kNotExists when pid/slot is out of range.
   [[nodiscard]] StatusOr<std::shared_ptr<const std::vector<std::string>>>
   GetCachedEncodedBlockByPid(page_id_t pid, const Schema& schema) const;
 
@@ -563,16 +498,10 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
       const Schema& schema,
       const std::function<Status(page_id_t pid, slot_t slot, const Row& row)>&
           fn) const;
-  // Single-block variant of ForEachBlockRow used by whole-block consumers
-  // like tlcs compaction: fills each Row straight from the decoded block
-  // instead of round-tripping through the encoded-image cache
-  // (DecodeBlockEncodedRowsByPid + Row::TryDeserialize).
   [[nodiscard]] Status ForEachBlockRowByPid(
       page_id_t pid, const Schema& schema,
       const std::function<Status(slot_t slot, const Row& row)>& fn) const;
 
-  // Attempts to build a partial projected resident LSTableStore from this file
-  // when `effective_max_bytes` permits (or returns nullptr when too large).
   [[nodiscard]] std::shared_ptr<const LSTableStore> BuildProjectedResidentStore(
       const Schema& schema, const std::vector<slot_t>* projection,
       uint64_t effective_max_bytes, bool* capacity_rejected = nullptr) const;

@@ -1,19 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #ifndef TINYLAMB_LSTABLE_BRIDGE_HPP
 #define TINYLAMB_LSTABLE_BRIDGE_HPP
 
@@ -429,7 +414,6 @@ struct LSTableBlockLayout {
   std::vector<page_id_t> page_ids;
   std::vector<uint32_t> flat_page_to_block;
   std::unordered_map<page_id_t, size_t> page_to_block;
-  std::shared_ptr<const PaxChunk> pax_chunk;
   std::shared_ptr<const platform::MemoryMap> backing_mmap;
   std::string owned_column_stats;
   std::string_view serialized_column_stats;
@@ -584,7 +568,6 @@ struct LSTableStore {
   // The SQL schema had a UINT* column. lstable_schema re-creates columns as
   // plain INT64 (no unsigned flag), so consumers check this flag instead.
   bool has_unsigned_column{false};
-  std::shared_ptr<const PaxChunk> pax_chunk;
   bool is_persistent_tlcs{false};
   std::shared_ptr<const platform::MemoryMap> backing_mmap;
   std::shared_ptr<ProcessMemoryCharge> memory_charge;

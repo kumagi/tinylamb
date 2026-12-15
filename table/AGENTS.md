@@ -52,24 +52,24 @@ and removed).
   `degree_linf_norm_` via `kTlcsStatsNormsMagic` on top of v4 optional
   `VectorColumnStatistics`); v4/v3/v2 remain decodable cleanly
   (`TINYLAMB_DISABLE_SUBLIME_SKETCH` disables Sublime Sketch collection).
-- `lstable_bridge.{hpp,cpp}`, `tlcs_file.{hpp,cpp}`, `memtable/`, `sorted_run/`,
+- `lstable_bridge.{hpp,cpp}`, `tlcs_file.{hpp,cpp}`, `sorted_run/`,
   `pax_chunk/`, `fuzz/` — native `tinylamb`
   LSM/PAX columnar storage components (`LSTableStore` reserved under
   `MemoryPoolKind::kColumnar`, `TlcsFile` `kFormatVersion = 3` persistent
   columnar files with `DirGroupMeta` directory groups, mmap `MmapReadContext`
   / paged `Pread` + bounded LRU cache, `DecodeBlockColumnsWithOptions`
   defaulting `allow_zero_copy_cache = true` — callers should read via
-  `.Column(i)` rather than direct `.columns[i]`, `MemTable`, `SkipList`,
+  `.Column(i)` rather than direct `.columns[i]`, `SkipList`,
   `SortedRun`, `PaxChunk` with 11 core codecs `kPlain` (0)..`kChimp128`
   (10), `kPaxSchemeCount == 11`, after retiring 25 dominated codecs), plus
   persistent `.hnsw.<first_pid>.<hex_lower_name>` HNSW vector index sidecars
-  (`table/table.cpp`, `database/database_files.cpp`), and 13 libFuzzer storage
+  (`table/table.cpp`, `database/database_files.cpp`), and 12 libFuzzer storage
   harnesses (`row_codec_fuzzer`, `memcmp_fuzzer`, `pax_mutate_fuzzer`,
-  `lsm_merge_fuzzer`, `memtable_model_fuzzer`, `schema_fuzzer`,
-  `chunk_footer_fuzzer`, `region_scheme_fuzzer`, `nullmap_varchar_fuzzer`,
-  `footer_sections_fuzzer`, `encode_agree_fuzzer`, `tlcs_compression_fuzzer`,
-  `tlcs_file_fuzzer`; the first 11 are replayed in the GTest harness
-  `pax_storage_fuzzer_test`). All reside in `namespace tinylamb` and use
+  `lsm_merge_fuzzer`, `schema_fuzzer`, `chunk_footer_fuzzer`,
+  `region_scheme_fuzzer`, `nullmap_varchar_fuzzer`, `footer_sections_fuzzer`,
+  `encode_agree_fuzzer`, `tlcs_compression_fuzzer`, `tlcs_file_fuzzer`; the
+  first 10 are replayed in the GTest harness `pax_storage_fuzzer_test`). All
+  reside in `namespace tinylamb` and use
   `common/` and `type/` directly.
   `TlcsFile`'s `cache_mu_`, `dir_cache_mu_`, `resident_mu_`,
   `varchar_bounds_mu_` and `cache_reclaim_bridge_->mu` are independent leaf

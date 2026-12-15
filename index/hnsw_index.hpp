@@ -1,18 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_INDEX_HNSW_INDEX_HPP
 #define TINYLAMB_INDEX_HNSW_INDEX_HPP
@@ -40,7 +26,6 @@ struct HnswParams {
   uint16_t ef_construction{64};
   uint16_t ef_search{32};
   uint64_t seed{42};
-
   bool operator==(const HnswParams&) const = default;
 };
 
@@ -57,10 +42,9 @@ struct HnswSearchStats {
   bool used_full_scan_fallback{false};
 };
 
-// Immutable in-memory HNSW graph generation over exact FP32 cosine distance
-// (docs/vector.md). NULL and zero-norm vectors are excluded from the graph.
-// Invisible/deleted nodes remain traversable for graph connectivity during the
-// generation's lifetime while being filtered out from returned results.
+// Immutable in-memory HNSW graph over FP32 cosine distance (docs/vector.md).
+// Invisible/deleted nodes stay traversable for connectivity while filtered out
+// of returned results.
 class HnswIndex {
  public:
   static constexpr uint32_t kFormatMagic = 0x57534E48U;  // "HNSW"
@@ -80,9 +64,6 @@ class HnswIndex {
       const std::vector<std::pair<RowPosition, std::string>>& rows,
       const HnswParams& params = {});
 
-  // Approximate top-k search using exact FP32 cosine distance.
-  // `is_visible(pos)` filters candidates; invisible nodes are still traversed
-  // to preserve graph reachability, and the search beam expands if needed.
   [[nodiscard]] Status Search(
       std::string_view query_payload, size_t k, size_t ef_search,
       const std::function<bool(RowPosition)>& is_visible,
@@ -107,7 +88,7 @@ class HnswIndex {
   struct Node {
     RowPosition pos{};
     std::vector<float> vec;
-    std::vector<std::vector<uint32_t>> neighbors;  // per layer 0..level
+    std::vector<std::vector<uint32_t>> neighbors;
   };
 
   struct RowPositionHash {
@@ -130,14 +111,10 @@ class HnswIndex {
         current_stamp = 1;
       }
     }
-
-    [[nodiscard]] bool IsVisited(uint32_t node_id) const noexcept {
-      return stamps[node_id] == current_stamp;
+    [[nodiscard]] bool IsVisited(uint32_t id) const noexcept {
+      return stamps[id] == current_stamp;
     }
-
-    void MarkVisited(uint32_t node_id) noexcept {
-      stamps[node_id] = current_stamp;
-    }
+    void MarkVisited(uint32_t id) noexcept { stamps[id] = current_stamp; }
   };
 
   [[nodiscard]] double DistanceToNode(std::span<const float> query,

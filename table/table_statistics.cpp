@@ -1,18 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #include "table/table_statistics.hpp"
 
@@ -1894,7 +1880,8 @@ ColumnStats ColumnStats::FromRawParts(
     size_t distinct_count, std::vector<HistogramBucket> histogram,
     std::vector<ValueFrequency> lowest_values,
     std::vector<ValueFrequency> highest_values,
-    std::vector<ValueFrequency> most_common_values, double correlation) {
+    std::vector<ValueFrequency> most_common_values, double correlation,
+    double degree_l2_norm, double degree_linf_norm) {
   ColumnStats stats(type);
   stats.non_null_count_ = non_null_count;
   stats.null_count_ = null_count;
@@ -1905,6 +1892,10 @@ ColumnStats ColumnStats::FromRawParts(
   stats.most_common_values_ = std::move(most_common_values);
   stats.correlation_ =
       std::isfinite(correlation) ? std::clamp(correlation, 0.0, 1.0) : 0.0;
+  stats.degree_l2_norm_ =
+      std::isfinite(degree_l2_norm) ? std::max(0.0, degree_l2_norm) : 0.0;
+  stats.degree_linf_norm_ =
+      std::isfinite(degree_linf_norm) ? std::max(0.0, degree_linf_norm) : 0.0;
   for (auto* v : {&stats.lowest_values_, &stats.highest_values_,
                   &stats.most_common_values_}) {
     CompactFrequencies(v);
@@ -2125,13 +2116,11 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
   std::vector<std::optional<VectorColumnStatistics>> streaming_stats(col_count);
   for (size_t i = 0; i < col_count; ++i) {
     CollectedColumn c = workers[0].collectors[i].Finish();
-    const double l2 = c.degree_l2_norm, linf = c.degree_linf_norm;
     ColumnStats stats = ColumnStats::FromRawParts(
         schema.GetColumn(i).Type(), c.non_null_count, c.null_count,
         c.distinct_count, std::move(c.histogram), std::move(c.lowest),
-        std::move(c.highest), std::move(c.most_common), c.correlation);
-    stats.degree_l2_norm_ = l2;
-    stats.degree_linf_norm_ = linf;
+        std::move(c.highest), std::move(c.most_common), c.correlation,
+        c.degree_l2_norm, c.degree_linf_norm);
     if (is_vector_col[i] && workers[0].scanned_rows > 0) {
       VectorReservoir& res = *workers[0].vector_reservoirs[i];
       if (auto vs_or = VectorColumnStatistics::BuildCentroidsFromSample(
@@ -2821,14 +2810,11 @@ std::vector<ColumnStats> StreamingStatsCollector::FinishStats() const {
   out.reserve(impl_->collectors.size());
   for (size_t i = 0; i < impl_->collectors.size(); ++i) {
     CollectedColumn c = impl_->collectors[i].Finish();
-    const double l2 = c.degree_l2_norm, linf = c.degree_linf_norm;
-    ColumnStats cs = ColumnStats::FromRawParts(
+    out.push_back(ColumnStats::FromRawParts(
         impl_->types[i], c.non_null_count, c.null_count, c.distinct_count,
         std::move(c.histogram), std::move(c.lowest), std::move(c.highest),
-        std::move(c.most_common), c.correlation);
-    cs.degree_l2_norm_ = l2;
-    cs.degree_linf_norm_ = linf;
-    out.push_back(std::move(cs));
+        std::move(c.most_common), c.correlation, c.degree_l2_norm,
+        c.degree_linf_norm));
   }
   return out;
 }

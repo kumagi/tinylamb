@@ -971,7 +971,6 @@ TEST_F(FullScanIteratorTest,
   EXPECT_FALSE(projected->HasColumn(1));
   EXPECT_TRUE(projected->HasColumn(2));
   EXPECT_EQ(table.GetLSTableStore(), nullptr);
-  EXPECT_EQ(projected->pax_chunk, nullptr);
   int64_t i = 0;
   for (const auto& block : projected->blocks) {
     EXPECT_EQ(block.columns.Stored().size(), 2U);

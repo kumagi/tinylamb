@@ -1,18 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #include "table/tlcs_file.hpp"
 
@@ -360,10 +346,8 @@ class BufferedSeqWriter {
 };
 
 uint64_t HashU64(uint64_t z) noexcept {
-  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-  z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-  z ^= z >> 31;
-  return z == 0 ? 1ULL : z;
+  const uint64_t h = SplitMix64Finalizer(z);
+  return h == 0 ? 1ULL : h;
 }
 uint64_t HashSv(std::string_view sv) noexcept {
   uint64_t h = 0xcbf29ce484222325ULL;
@@ -410,7 +394,8 @@ class OnlineColumnDict {
       if (!has_prev || key != prev_k) {
         const uint64_t h = HashU64(static_cast<uint64_t>(key));
         if (!LookupOrInsert(
-                h, [&](uint8_t c) { return int_entries_[c] == key; },
+                int_entries_, h,
+                [&](uint8_t c) { return int_entries_[c] == key; },
                 [&] { int_entries_.push_back(key); }, saved, &prev_c)) {
           return false;
         }
@@ -451,7 +436,8 @@ class OnlineColumnDict {
       if (!has_prev || sv != prev_k) {
         const uint64_t h = HashSv(sv);
         if (!LookupOrInsert(
-                h, [&](uint8_t c) { return str_entries_[c] == sv; },
+                str_entries_, h,
+                [&](uint8_t c) { return str_entries_[c] == sv; },
                 [&] { str_entries_.emplace_back(sv); }, saved, &prev_c)) {
           return false;
         }
@@ -531,23 +517,15 @@ class OnlineColumnDict {
     return false;
   }
 
-  template <typename EqFn, typename PushFn>
-  bool LookupOrInsert(uint64_t h, EqFn&& eq, PushFn&& push, size_t saved,
-                      uint8_t* code_out) {
+  template <typename Vec, typename EqFn, typename PushFn>
+  bool LookupOrInsert(Vec& entries, uint64_t h, EqFn&& eq, PushFn&& push,
+                      size_t saved, uint8_t* code_out) {
     for (size_t s = static_cast<size_t>(h) & 511U;; s = (s + 1) & 511U) {
       if (slots_[s].hash == 0) {
-        const size_t sz =
-            IsByteStringType(type_) ? str_entries_.size() : int_entries_.size();
-        if (sz >= LSTableColumnDictionary::kMaxEntries) {
-          if (IsByteStringType(type_)) {
-            str_entries_.resize(saved);
-          } else {
-            int_entries_.resize(saved);
-          }
-          overflowed_ = true;
-          return false;
+        if (entries.size() >= LSTableColumnDictionary::kMaxEntries) {
+          return Rollback(entries, saved);
         }
-        *code_out = static_cast<uint8_t>(sz);
+        *code_out = static_cast<uint8_t>(entries.size());
         slots_[s] = {.hash = h, .code = *code_out};
         push();
         return true;
@@ -1758,6 +1736,47 @@ void CopyMetaCommon(const Meta& m, const LSTableColumnDictionary* dict,
   t->dict = dict;
 }
 
+bool ReadNarrowDictCode(const StreamReader& sr, const Meta& m, uint32_t row,
+                        slot_t col, uint8_t* code_out) {
+  auto code = static_cast<uint8_t>(m.const_code);
+  if (!m.is_const_code || m.data_size != 0) {
+    U8Span d;
+    if (!sr.Read(m.data_offset + row, 1, col, nullptr, &d).ok() || d.empty()) {
+      return false;
+    }
+    code = d[0];
+  }
+  *code_out = code;
+  return true;
+}
+
+template <typename Lru, typename Map, typename StopFn, typename OnValFn>
+void DrainLru(Lru& lru, Map& map, size_t& tracked, size_t& freed, StopFn&& stop,
+              OnValFn&& on_val) {
+  while (!lru.empty() && !stop()) {
+    const auto k = lru.back();
+    lru.pop_back();
+    if (const auto it = map.find(k); it != map.end()) {
+      const size_t vb = it->second.bytes;
+      tracked = tracked >= vb ? tracked - vb : 0;
+      freed += vb;
+      on_val(it->second);
+      map.erase(it);
+    }
+  }
+}
+
+void AttachPaxNativeView(const Meta& m, U8Span d_span, LSTableColumnBlock* dc) {
+  if (m.encoding != Enc::kPaxNativeNumeric &&
+      m.encoding != Enc::kPaxNativeVarChar) {
+    return;
+  }
+  dc->pax_native_bytes = d_span;
+  if (d_span.size() >= 9) {
+    dc->pax_scheme = static_cast<PaxChunk::Scheme>(d_span[8]);
+  }
+}
+
 bool TryGatherNumericSpan(const Meta& m, uint32_t n, U8Span d, U32Span sel,
                           int64_t* out) {
   if (m.encoding == Enc::kFor || m.encoding == Enc::kRawDouble) {
@@ -1859,13 +1878,8 @@ Status DecodeFullColumnCore(const StreamReader& reader,
       opt.dc->dict_codes = {dst, n};
     }
   };
-  if (opt.dc != nullptr && mmap_ok && opt.selected_rows.empty() &&
-      (m.encoding == Enc::kPaxNativeNumeric ||
-       m.encoding == Enc::kPaxNativeVarChar)) {
-    opt.dc->pax_native_bytes = d_span;
-    if (d_span.size() >= 9) {
-      opt.dc->pax_scheme = static_cast<PaxChunk::Scheme>(d_span[8]);
-    }
+  if (opt.dc != nullptr && mmap_ok && opt.selected_rows.empty()) {
+    AttachPaxNativeView(m, d_span, opt.dc);
   }
   if (IsIntLikeType(m.type) || m.type == ValueType::kDouble) {
     if (m.encoding == Enc::kNarrowDict && opt.dc != nullptr &&
@@ -2068,15 +2082,9 @@ bool GatherSingleNumericRow(const StreamReader& r, const Meta& m,
     return true;
   }
   if (m.encoding == Enc::kNarrowDict) {
-    if (dict == nullptr) {
+    uint8_t code = 0;
+    if (dict == nullptr || !ReadNarrowDictCode(r, m, row, col, &code)) {
       return false;
-    }
-    auto code = static_cast<uint8_t>(m.const_code);
-    if (!m.is_const_code || m.data_size != 0) {
-      if (!r.Read(m.data_offset + row, 1, col, nullptr, &d).ok() || d.empty()) {
-        return false;
-      }
-      code = d[0];
     }
     ExpandDictInts({&code, 1}, *dict, m.type, 1, out);
     return true;
@@ -2541,21 +2549,18 @@ struct TlcsFile::Helper {
         if (try_only ? !lk.try_lock() : (lk.lock(), false)) {
           return;
         }
-        while (f->stream_cache_bytes_.load(std::memory_order_relaxed) + cb >
-                   cache_cap &&
-               !s.lru.empty()) {
-          const uint64_t ek = s.lru.back();
-          s.lru.pop_back();
-          if (const auto eit = s.map.find(ek); eit != s.map.end()) {
-            s.bytes =
-                s.bytes >= eit->second.bytes ? s.bytes - eit->second.bytes : 0;
-            evicted_b += eit->second.bytes;
-            f->stream_cache_bytes_.fetch_sub(eit->second.bytes,
-                                             std::memory_order_relaxed);
-            evicted.push_back(std::move(eit->second));
-            s.map.erase(eit);
-          }
-        }
+        DrainLru(
+            s.lru, s.map, s.bytes, evicted_b,
+            [&] {
+              return f->stream_cache_bytes_.load(std::memory_order_relaxed) +
+                         cb <=
+                     cache_cap;
+            },
+            [&](StreamCacheEntry& e) {
+              f->stream_cache_bytes_.fetch_sub(e.bytes,
+                                               std::memory_order_relaxed);
+              evicted.push_back(std::move(e));
+            });
       };
       evict_shard(sh, false);
       for (size_t probe = 1;
@@ -2854,26 +2859,15 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
     return 0;
   }
   size_t freed = 0;
-  auto drain = [](auto& lru, auto& map, size_t& tracked, size_t& acc,
-                  size_t cap) {
-    while (!lru.empty() && acc < cap) {
-      const auto k = lru.back();
-      lru.pop_back();
-      if (const auto it = map.find(k); it != map.end()) {
-        tracked = tracked >= it->second.bytes ? tracked - it->second.bytes : 0;
-        acc += it->second.bytes;
-        map.erase(it);
-      }
-    }
-  };
   {
     std::unique_lock lk(cache_mu_, std::try_to_lock);
     if (lk.owns_lock() && (cache_bytes_ > 0 || encoded_cache_bytes_ > 0)) {
       size_t cf = 0;
+      const auto stop = [&] { return cf >= target_bytes; };
       try {
-        drain(cache_lru_, cache_map_, cache_bytes_, cf, target_bytes);
-        drain(encoded_cache_lru_, encoded_cache_map_, encoded_cache_bytes_, cf,
-              target_bytes);
+        DrainLru(cache_lru_, cache_map_, cache_bytes_, cf, stop, [](auto&) {});
+        DrainLru(encoded_cache_lru_, encoded_cache_map_, encoded_cache_bytes_,
+                 cf, stop, [](auto&) {});
       } catch (const std::bad_alloc&) {
         // Best-effort cache reclaim under allocation failure; keep any freed
         // bytes accounted below.
@@ -2886,32 +2880,23 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
     }
   }
   if (freed < target_bytes) {
-    std::vector<DirGrpPtr> dropped_eager;
-    std::vector<DirGrpPtr> dropped_cached;
+    std::vector<DirGrpPtr> dropped_eager, dropped_cached;
     std::vector<uint32_t> dropped_flat;
     std::unordered_map<page_id_t, uint32_t> dropped_map;
     size_t dir_freed = 0;
     {
       std::unique_lock lk(dir_cache_mu_, std::try_to_lock);
       if (lk.owns_lock()) {
-        while (freed + dir_freed < target_bytes && !dir_cache_lru_.empty()) {
-          const uint32_t gidx = dir_cache_lru_.back();
-          dir_cache_lru_.pop_back();
-          if (const auto it = dir_cache_map_.find(gidx);
-              it != dir_cache_map_.end()) {
-            const size_t vb = it->second.bytes;
-            dir_freed += vb;
-            dir_cache_bytes_ =
-                dir_cache_bytes_ >= vb ? dir_cache_bytes_ - vb : 0;
-            auto gptr = std::move(it->second.group);
-            dir_cache_map_.erase(it);
-            try {
-              dropped_cached.push_back(std::move(gptr));
-            } catch (const std::bad_alloc&) {
-              gptr.reset();
-            }
-          }
-        }
+        DrainLru(
+            dir_cache_lru_, dir_cache_map_, dir_cache_bytes_, dir_freed,
+            [&] { return freed + dir_freed >= target_bytes; },
+            [&](auto& e) {
+              try {
+                dropped_cached.push_back(std::move(e.group));
+              } catch (const std::bad_alloc&) {
+                e.group.reset();
+              }
+            });
         const bool has_eager =
             eager_dir_group_count_ > 0 &&
             !eager_dir_evicted_.load(std::memory_order_acquire);
@@ -2968,22 +2953,17 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
         if (!lk.owns_lock() || sh.bytes == 0) {
           continue;
         }
-        while (freed + sf < target_bytes && !sh.lru.empty()) {
-          const uint64_t ek = sh.lru.back();
-          sh.lru.pop_back();
-          if (const auto it = sh.map.find(ek); it != sh.map.end()) {
-            const size_t vb = it->second.bytes;
-            sh.bytes = sh.bytes >= vb ? sh.bytes - vb : 0;
-            stream_cache_bytes_.fetch_sub(vb, std::memory_order_relaxed);
-            sf += vb;
-            try {
-              dropped.push_back(std::move(it->second.chunk));
-            } catch (const std::bad_alloc&) {
-              it->second.chunk.reset();
-            }
-            sh.map.erase(it);
-          }
-        }
+        DrainLru(
+            sh.lru, sh.map, sh.bytes, sf,
+            [&] { return freed + sf >= target_bytes; },
+            [&](StreamCacheEntry& e) {
+              stream_cache_bytes_.fetch_sub(e.bytes, std::memory_order_relaxed);
+              try {
+                dropped.push_back(std::move(e.chunk));
+              } catch (const std::bad_alloc&) {
+                e.chunk.reset();
+              }
+            });
       }
       dropped.clear();
     }
@@ -3159,15 +3139,9 @@ StatusOr<DirGrpPtr> TlcsFile::GetDirGroup(uint32_t g) const {
     {
       std::unique_lock lk(dir_cache_mu_);
       if (!dir_cache_map_.contains(g)) {
-        while (dir_cache_bytes_ + est > cap && !dir_cache_lru_.empty()) {
-          const uint32_t old = dir_cache_lru_.back();
-          dir_cache_lru_.pop_back();
-          if (auto it = dir_cache_map_.find(old); it != dir_cache_map_.end()) {
-            evicted += it->second.bytes;
-            dir_cache_bytes_ -= it->second.bytes;
-            dir_cache_map_.erase(it);
-          }
-        }
+        DrainLru(
+            dir_cache_lru_, dir_cache_map_, dir_cache_bytes_, evicted,
+            [&] { return dir_cache_bytes_ + est <= cap; }, [](auto&) {});
         dir_cache_lru_.push_front(g);
         dir_cache_map_.try_emplace(g, dg, est, dir_cache_lru_.begin());
         dir_cache_bytes_ += est;
@@ -3355,41 +3329,11 @@ bool TlcsFile::BlockAllRowsMatchPeek(
 bool TlcsFile::VarcharBoundMayMatch(const VarcharBlockBound& bound,
                                     BinaryOperation op,
                                     std::string_view constant) noexcept try {
-  if (op == BinaryOperation::kLike) {
-    std::string prefix;
-    bool has_wildcard = false;
-    if (!ExtractLikeLiteralPrefix(constant, &prefix, &has_wildcard)) {
-      return true;
-    }
-    if (bound.is_const_null) {
-      return false;
-    }
-    if (!bound.has_min_max) {
-      return true;
-    }
-    const std::string_view min_sv(bound.min_prefix.data(), bound.min_len);
-    const std::string_view max_sv(bound.max_prefix.data(), bound.max_len);
-    const auto min_gt = [&](std::string_view c) noexcept {
-      return bound.min_truncated ? (min_sv >= c) : (min_sv > c);
-    };
-    const auto min_ge = [&](std::string_view c) noexcept {
-      return min_sv >= c;
-    };
-    const auto max_lt = [&](std::string_view c) noexcept {
-      return bound.max_truncated ? (max_sv < c && !c.starts_with(max_sv))
-                                 : (max_sv < c);
-    };
-    if (!has_wildcard) {
-      return !min_gt(prefix) && !max_lt(prefix);
-    }
-    if (prefix.empty()) {
-      return true;
-    }
-    if (max_lt(prefix)) {
-      return false;
-    }
-    std::string upper;
-    return !ComputePrefixUpperBound(prefix, &upper) || !min_ge(upper);
+  std::string prefix;
+  bool has_wildcard = false;
+  if (op == BinaryOperation::kLike &&
+      !ExtractLikeLiteralPrefix(constant, &prefix, &has_wildcard)) {
+    return true;
   }
   if (bound.is_const_null) {
     return false;
@@ -3411,6 +3355,19 @@ bool TlcsFile::VarcharBoundMayMatch(const VarcharBlockBound& bound,
     return bound.max_truncated ? (max_sv < c && !c.starts_with(max_sv))
                                : (max_sv <= c);
   };
+  if (op == BinaryOperation::kLike) {
+    if (!has_wildcard) {
+      return !min_gt(prefix) && !max_lt(prefix);
+    }
+    if (prefix.empty()) {
+      return true;
+    }
+    if (max_lt(prefix)) {
+      return false;
+    }
+    std::string upper;
+    return !ComputePrefixUpperBound(prefix, &upper) || !min_ge(upper);
+  }
   switch (op) {
     case BinaryOperation::kEquals:
       return !min_gt(constant) && !max_lt(constant);
@@ -4257,13 +4214,9 @@ Status DecodeSingleRowCell(const StreamReader& sr, const Meta& m,
         sr.Read(m.data_offset + beg, end - beg, c, nullptr, &str_sp));
     sv = {reinterpret_cast<const char*>(str_sp.data()), str_sp.size()};
   } else if (m.encoding == Enc::kNarrowDict) {
-    auto code = static_cast<uint8_t>(m.const_code);
-    if (!m.is_const_code || m.data_size != 0) {
-      U8Span cd;
-      RETURN_IF_FAIL(sr.Read(m.data_offset + row_idx, 1, c, nullptr, &cd));
-      code = cd[0];
-    }
-    RETURN_IF_FAIL(Require(code < dict->StringEntryCount(),
+    uint8_t code = 0;
+    RETURN_IF_FAIL(Require(ReadNarrowDictCode(sr, m, row_idx, c, &code) &&
+                               code < dict->StringEntryCount(),
                            "tlcs point decode varchar dict code"));
     sv = dict->StringEntryAt(code);
   } else {
@@ -4331,10 +4284,9 @@ Status TlcsFile::ReadRowByBlockIndex(uint32_t block_idx, uint32_t row_idx,
 Status TlcsFile::ReadRowByPid(page_id_t pid, slot_t slot, const Schema& schema,
                               Row* out) const {
   const uint32_t bi = FindBlockIndex(pid);
-  if (bi == LSTableStore::kInvalidBlockIndex) {
-    return StatusError(StatusCode::kNotExists, "tlcs pid not found");
-  }
-  return ReadRowByBlockIndex(bi, slot, schema, out);
+  return bi == LSTableStore::kInvalidBlockIndex
+             ? StatusError(StatusCode::kNotExists, "tlcs pid not found")
+             : ReadRowByBlockIndex(bi, slot, schema, out);
 }
 
 StatusOr<std::shared_ptr<const std::vector<std::string>>>
@@ -4691,9 +4643,6 @@ std::shared_ptr<const LSTableBlockLayout> TlcsFile::BuildBlockLayout(
   layout->lstable_schema = schema;
   layout->is_persistent_tlcs = true;
   layout->backing_mmap = SnapshotResidentMmap();
-  layout->lstable_schema = schema;
-  layout->is_persistent_tlcs = true;
-  layout->backing_mmap = SnapshotResidentMmap();
   layout->has_unsigned_column =
       std::ranges::any_of(col_unsigned_, [](uint8_t u) { return u != 0; });
   layout->owned_column_stats = serialized_column_stats_;
@@ -4741,9 +4690,16 @@ bool TryInitDictSummary(uint64_t total_rows, LSTableColumnDictionary* dict,
   return true;
 }
 
-void RecordBlockDictCounts(const Meta& m, uint32_t rc, size_t row_off,
-                           const uint8_t* codes,
+void RecordNarrowDictBlock(const Meta& m, TlcsDictKind dict_kind, uint32_t rc,
+                           size_t row_off, const uint8_t* codes,
+                           LSTableColumnBlock* dc,
                            LSTableColumnDictionary* dict) {
+  if (m.encoding != Enc::kNarrowDict ||
+      dict_kind != TlcsDictKind::kCompleteNarrow) {
+    return;
+  }
+  dc->wide_code_begin = row_off;
+  dc->wide_code_count = rc;
   if (dict == nullptr || dict->code_counts.empty() || codes == nullptr) {
     return;
   }
@@ -4930,13 +4886,8 @@ TlcsFile::BuildColumnCacheEntries(
           ok = false;
           break;
         }
-        if (blk.columns[col].encoding == Enc::kNarrowDict &&
-            dict_kinds_[col] == TlcsDictKind::kCompleteNarrow) {
-          dc.wide_code_begin = row_off;
-          dc.wide_code_count = blk.row_count;
-          RecordBlockDictCounts(blk.columns[col], blk.row_count, row_off, blk_c,
-                                &entry->dictionary);
-        }
+        RecordNarrowDictBlock(blk.columns[col], dict_kinds_[col], blk.row_count,
+                              row_off, blk_c, &dc, &entry->dictionary);
         row_off += blk.row_count;
       }
       if (!ok) {
@@ -5017,17 +4968,12 @@ TlcsFile::BuildLazyColumnCacheEntries(
                     dict_kinds_[col] == TlcsDictKind::kCompleteNarrow
                 ? &entry->dictionary
                 : nullptr);
-        if (um &&
-            (m.encoding == Enc::kPaxNativeNumeric ||
-             m.encoding == Enc::kPaxNativeVarChar) &&
-            m.data_size > 0 && m.data_offset <= file_size_ &&
+        if (um && m.data_size > 0 && m.data_offset <= file_size_ &&
             m.data_size <= file_size_ - m.data_offset) {
-          dc.pax_native_bytes =
-              std::span<const uint8_t>(mp->Data() + m.data_offset, m.data_size);
-          if (m.data_size >= 9) {
-            dc.pax_scheme =
-                static_cast<PaxChunk::Scheme>(dc.pax_native_bytes[8]);
-          }
+          AttachPaxNativeView(
+              m,
+              std::span<const uint8_t>(mp->Data() + m.data_offset, m.data_size),
+              &dc);
         }
         ls->block_meta[bi++] = {
             .data_offset = m.data_offset,
@@ -5247,13 +5193,9 @@ std::shared_ptr<LSTableStore> TlcsFile::BuildResidentStoreInternal(
                  .ok()) {
           return nullptr;
         }
-        if (blk.columns[c].encoding == Enc::kNarrowDict &&
-            dict_kinds_[c] == TlcsDictKind::kCompleteNarrow) {
-          pb.columns[c].wide_code_begin = row_off;
-          pb.columns[c].wide_code_count = blk.row_count;
-          RecordBlockDictCounts(blk.columns[c], blk.row_count, row_off, ext_c,
-                                &store->dictionaries[c]);
-        }
+        RecordNarrowDictBlock(blk.columns[c], dict_kinds_[c], blk.row_count,
+                              row_off, ext_c, &pb.columns[c],
+                              &store->dictionaries[c]);
       }
       row_off += blk.row_count;
     }

@@ -1,19 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #ifndef TINYLAMB_FULL_SCAN_ITERATOR_HPP
 #define TINYLAMB_FULL_SCAN_ITERATOR_HPP
 #include <compare>
@@ -88,10 +73,8 @@ struct VarcharPeekCompare {
   }
 }
 
-// Schema-typed row batch decoded from page images: fixed-width payloads in
-// `cells` (DOUBLE bit-cast as int64), VARCHAR/BYTES in per-slot byte arenas
-// with cumulative per-row end offsets (no trailing sentinel; do not index
-// ends[rows]), and one null byte per cell.
+// Schema-typed row batch decoded from page images (no trailing sentinel on
+// ends; one null byte per cell).
 struct TypedCellBatch {
   size_t stride{0};
   std::vector<ValueType> slot_types;
@@ -147,10 +130,8 @@ struct TypedCellBatch {
   }
 };
 
-// Full scan over a table's row-page chain or explicit page list. Read-only
-// txns may read chain-free pages physically (PhysicalReadEligible); otherwise
-// rows go through Transaction::ReadVersion. table_, txn_, and all borrowed
-// filter/peek pointers must outlive the iterator. Not thread-safe per cursor.
+// Full scan over a table's row-page chain or explicit page list. Callers
+// guarantee table_, txn_, and borrowed filter/peek pointers outlive iterator.
 class FullScanIterator : public IteratorBase {
  public:
   FullScanIterator(const FullScanIterator&) = delete;

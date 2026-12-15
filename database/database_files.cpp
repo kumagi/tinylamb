@@ -2,10 +2,8 @@
 #include "database/database_files.hpp"
 
 #include <algorithm>
-#include <cstdio>
 #include <mutex>
 #include <system_error>
-#include <tuple>
 #include <unordered_set>
 
 #include "common/log_message.hpp"
@@ -20,6 +18,10 @@ std::unordered_set<std::string> created_databases;
 bool AllDigits(std::string_view s) {
   return !s.empty() &&
          std::ranges::all_of(s, [](char c) { return c >= '0' && c <= '9'; });
+}
+
+std::filesystem::path ParentOrDot(const std::filesystem::path& p) {
+  return p.parent_path().empty() ? std::filesystem::path(".") : p.parent_path();
 }
 
 bool RemoveFileLogged(const std::filesystem::path& path, std::string_view tag) {
@@ -96,31 +98,27 @@ void UnregisterCreated(std::string_view dbname) {
 }
 
 bool RemoveWalSegmentFiles(const std::filesystem::path& wal_base) {
-  const std::filesystem::path directory = wal_base.has_parent_path()
-                                              ? wal_base.parent_path()
-                                              : std::filesystem::path(".");
   const std::string prefix = wal_base.filename().string() + ".";
   return RemoveMatchingFilesInDir(
-      directory, 3, "RemoveWalSegmentFiles", [&](std::string_view fname) {
+      ParentOrDot(wal_base), 3, "RemoveWalSegmentFiles",
+      [&](std::string_view fname) {
         return fname.starts_with(prefix) &&
                AllDigits(fname.substr(prefix.size()));
       });
 }
 
 bool RemoveCompanionStorageFiles(const std::string& db_file_path) {
-  bool all_ok = true;
-  all_ok &=
+  bool all_ok =
       RemoveFileLogged(db_file_path + ".blocks", "RemoveCompanionStorageFiles");
   all_ok &=
       RemoveFileLogged(db_file_path + ".lsm", "RemoveCompanionStorageFiles");
   const std::filesystem::path p(db_file_path);
-  const std::filesystem::path parent =
-      p.parent_path().empty() ? std::filesystem::path(".") : p.parent_path();
   const std::string stem = p.filename().string();
-  const bool scan_ok = RemoveMatchingFilesInDir(
-      parent, 3, "RemoveCompanionStorageFiles", [&](std::string_view fname) {
-        return IsCompanionFilenameForStem(fname, stem);
-      });
+  const bool scan_ok =
+      RemoveMatchingFilesInDir(ParentOrDot(p), 3, "RemoveCompanionStorageFiles",
+                               [&](std::string_view fname) {
+                                 return IsCompanionFilenameForStem(fname, stem);
+                               });
   return all_ok && scan_ok;
 }
 }  // namespace database_files
@@ -152,14 +150,12 @@ void Database::RemoveCreatedDatabaseFiles(
                                  "RemoveCreatedDatabaseFiles");
     }
     const std::filesystem::path base_p(name);
-    const std::filesystem::path parent = base_p.parent_path().empty()
-                                             ? std::filesystem::path(".")
-                                             : base_p.parent_path();
     const std::string stem = base_p.filename().string();
     const std::string db_stem = stem + ".db";
     const std::string wal_prefix = stem + ".log.";
     all_ok &= RemoveMatchingFilesInDir(
-        parent, 1, "RemoveCreatedDatabaseFiles", [&](std::string_view fname) {
+        ParentOrDot(base_p), 1, "RemoveCreatedDatabaseFiles",
+        [&](std::string_view fname) {
           const bool is_wal = fname.starts_with(wal_prefix) &&
                               AllDigits(fname.substr(wal_prefix.size()));
           return is_wal || IsCompanionFilenameForStem(fname, db_stem) ||
@@ -171,9 +167,7 @@ void Database::RemoveCreatedDatabaseFiles(
   }
   if (!failed_names.empty()) {
     const std::scoped_lock lock(created_databases_mutex);
-    for (const std::string& name : failed_names) {
-      created_databases.insert(name);
-    }
+    created_databases.insert(failed_names.begin(), failed_names.end());
   }
 }
 

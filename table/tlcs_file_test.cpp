@@ -44,7 +44,6 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/full_scan.hpp"
-#include "expression/pax_jit.hpp"
 #include "index/index_schema.hpp"
 #include "query/sql_engine.hpp"
 #include "table/full_scan_iterator.hpp"
@@ -3637,10 +3636,8 @@ TEST(TlcsFileTest, ColdCacheDoesNotRebuildFullPaxChunkOnPartialNativeTable) {
   }
 
   // All columns are strictly NOT NULL so native/projection checks pass. With
-  // TINYLAMB_DISABLE_PAX_NATIVE_ENCODING=1 on a heap-backed table, `all_native`
-  // fails and `TryGetCachedFullPaxChunk()` misses without triggering any
-  // implicit full `PaxChunk` rebuild.
-  ScopedEnvVar min_rows_guard("TINYLAMB_PAX_JIT_MIN_ROWS", "64");
+  // TINYLAMB_DISABLE_PAX_NATIVE_ENCODING=1 on a heap-backed table, no
+  // full `PaxChunk` materialization occurs.
   ScopedEnvVar disable_native_guard("TINYLAMB_DISABLE_PAX_NATIVE_ENCODING",
                                     "1");
 
@@ -3721,8 +3718,8 @@ TEST(TlcsFileTest, ColdCacheDoesNotRebuildFullPaxChunkOnPartialNativeTable) {
     EXPECT_NEAR(rows[0][0].AsDouble(), expected_sum, 1e-6);
   };
 
-  // Cold and warm SQL scans and aggregates perform zero
-  // compressed JIT decompression, and zero unused payload materialization.
+  // Cold and warm SQL scans and aggregates perform zero unused payload
+  // materialization.
   run_scan();
   run_scan();
 
@@ -3731,15 +3728,10 @@ TEST(TlcsFileTest, ColdCacheDoesNotRebuildFullPaxChunkOnPartialNativeTable) {
   const size_t columnar_before_cold_agg = budget.ColumnarUsed();
   const size_t query_before_cold_agg = budget.QueryUsed();
   FullScanIterator::ResetMaterializeTelemetry();
-  PaxCompressedJit::ResetDecompressionTelemetry();
   run_agg();
-  const auto decomp_after_cold_agg =
-      PaxCompressedJit::GetDecompressionTelemetry();
   const auto mat_after_cold_agg = FullScanIterator::GetMaterializeTelemetry();
   const size_t columnar_peak_cold_agg = budget.ColumnarPeak();
   const size_t query_peak_cold_agg = budget.QueryPeak();
-  EXPECT_EQ(decomp_after_cold_agg.totals.decompressed_rows, 0U);
-  EXPECT_EQ(decomp_after_cold_agg.totals.decompressed_bytes, 0U);
   EXPECT_EQ(mat_after_cold_agg.materialized_varchar_bytes, 0U);
   // Peak transient memory during cold SQL execution must stay far below the
   // actual inserted payload bytes (`total_payload_bytes`), catching temporary
@@ -3858,10 +3850,6 @@ TEST(TlcsFileTest, ColdFirstSqlAggregateDoesNotTouchUnusedPayloadColumn) {
 }
 
 TEST(TlcsFileTest, SparseDoubleAggSqlUsesPointGatherForRandomAccessScheme) {
-  if (!PaxCompressedJit::IsAvailable()) {
-    GTEST_SKIP() << "LLVM JIT not available";
-  }
-
   const std::string prefix = "tlcs_sparse_double_agg_" + RandomString();
   constexpr int64_t kRows = 1024;
   std::vector<double> vals(kRows);
@@ -3893,84 +3881,30 @@ TEST(TlcsFileTest, SparseDoubleAggSqlUsesPointGatherForRandomAccessScheme) {
     create_and_load("t_chimp", "CHIMP128");
   }
 
-  ScopedEnvVar env_guard("TINYLAMB_PAX_JIT_MIN_ROWS", "64");
-
   std::unique_ptr<Database> reopened = Database::Create(prefix).MoveValue();
   SqlEngine engine(*reopened);
 
-  auto eval_native_grid_agg = [&](const std::string& tname, int64_t alive,
-                                  PaxChunk::Scheme expected_scheme,
-                                  double expected_sum,
-                                  PaxJitSchemeOpCounters* out) {
+  auto verify_scheme = [&](const std::string& tname,
+                           PaxChunk::Scheme expected_scheme) {
     TransactionContext rctx = reopened->BeginReadOnlyContext();
     ASSIGN_OR_ASSERT_FAIL(Table, tbl, reopened->GetTable(rctx, tname));
     std::shared_ptr<const LSTableStore> store =
         BuildLSTableStore(rctx.txn_, tbl);
     ASSERT_NE(store, nullptr);
     ASSERT_FALSE(store->blocks.empty());
-
-    const size_t nblocks = store->blocks.size();
-    std::vector<uint32_t> block_rows(nblocks, 0);
-    std::vector<PaxNativeColBlockRef> grid_cols(nblocks * 2U);
-    for (size_t bi = 0; bi < nblocks; ++bi) {
-      const auto& blk = store->blocks[bi];
-      block_rows[bi] = blk.row_count;
-      for (slot_t c = 0; c < 2U; ++c) {
-        ASSERT_TRUE(blk.columns.Contains(c));
-        const auto& col = blk.columns[c];
-        auto& ref = grid_cols[(bi * 2U) + c];
-        ref.raw_bytes = col.pax_native_bytes;
-        ref.owned_block = col.pax_native.get();
-        ref.has_null = col.has_null;
-        ref.has_min_max = col.has_min_max;
-        ref.has_double_min_max = col.has_double_min_max && !col.has_nan;
-        ref.min_int = col.min_int;
-        ref.max_int = col.max_int;
-        ref.min_double = col.min_double;
-        ref.max_double = col.max_double;
-        if (c == 1U) {
-          PaxNativeBlock decoded;
-          if (!col.pax_native_bytes.empty()) {
-            ASSERT_TRUE(
-                DeserializePaxNativeBlock(col.pax_native_bytes, &decoded));
-          } else {
-            ASSERT_NE(col.pax_native, nullptr);
-            decoded = *col.pax_native;
-          }
-          ASSERT_FALSE(decoded.subs.empty());
-          EXPECT_EQ(decoded.subs[0].scheme, expected_scheme);
-        }
-      }
+    const auto& col = store->blocks[0].columns[1U];
+    PaxNativeBlock decoded;
+    if (!col.pax_native_bytes.empty()) {
+      ASSERT_TRUE(DeserializePaxNativeBlock(col.pax_native_bytes, &decoded));
+    } else {
+      ASSERT_NE(col.pax_native, nullptr);
+      decoded = *col.pax_native;
     }
-
-    const PaxNativeGrid grid{.block_count = static_cast<uint32_t>(nblocks),
-                             .col_count = 2U,
-                             .block_rows = block_rows.data(),
-                             .cols = grid_cols.data()};
-    const std::array<PaxIntRangePred, 1> int_preds = {{
-        {.col = 0,
-         .has_lo = true,
-         .lo_inclusive = true,
-         .lo = 0,
-         .has_hi = true,
-         .hi_inclusive = false,
-         .hi = alive},
-    }};
-    const PaxDoubleAggSpec agg_spec{.shape = PaxDoubleAggShape::kSingleCol,
-                                    .col0 = 1};
-
-    PaxCompressedJit::ResetDecompressionTelemetry();
-    const auto agg_res = PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
-        grid, int_preds, {}, {}, agg_spec, 1);
-
-    ASSERT_TRUE(agg_res.status.ok()) << agg_res.status;
-    EXPECT_EQ(agg_res.count, static_cast<uint64_t>(alive));
-    EXPECT_NEAR(agg_res.sum, expected_sum, 1e-6);
-    *out =
-        PaxCompressedJit::GetDecompressionTelemetry()
-            .by_scheme_op[static_cast<size_t>(expected_scheme)]
-                         [static_cast<size_t>(PaxJitOpKind::kFusedDoubleAgg)];
+    ASSERT_FALSE(decoded.subs.empty());
+    EXPECT_EQ(decoded.subs[0].scheme, expected_scheme);
   };
+  verify_scheme("t_plain", PaxChunk::Scheme::kPlain);
+  verify_scheme("t_chimp", PaxChunk::Scheme::kChimp128);
 
   for (const int64_t alive : {int64_t{1}, int64_t{16}, int64_t{256}, kRows}) {
     double expected = 0.0;
@@ -4000,26 +3934,6 @@ TEST(TlcsFileTest, SparseDoubleAggSqlUsesPointGatherForRandomAccessScheme) {
       ASSERT_EQ(rows.size(), 1U);
       EXPECT_NEAR(rows[0][0].AsDouble(), expected, 1e-6) << "alive=" << alive;
     }
-
-    PaxJitSchemeOpCounters plain_agg_op{};
-    PaxJitSchemeOpCounters chimp_agg_op{};
-    eval_native_grid_agg("t_plain", alive, PaxChunk::Scheme::kPlain, expected,
-                         &plain_agg_op);
-    eval_native_grid_agg("t_chimp", alive, PaxChunk::Scheme::kChimp128,
-                         expected, &chimp_agg_op);
-
-    if (alive * 4 < kRows) {
-      EXPECT_EQ(plain_agg_op.decompressed_rows, static_cast<uint64_t>(alive))
-          << "alive=" << alive;
-      EXPECT_EQ(plain_agg_op.decompressed_bytes,
-                static_cast<uint64_t>(alive) * sizeof(double))
-          << "alive=" << alive;
-    } else {
-      EXPECT_EQ(plain_agg_op.decompressed_rows, static_cast<uint64_t>(kRows))
-          << "alive=" << alive;
-    }
-    EXPECT_EQ(chimp_agg_op.decompressed_rows, static_cast<uint64_t>(kRows))
-        << "alive=" << alive;
   }
 
   reopened->DeleteAll();

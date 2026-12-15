@@ -1,18 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #include <algorithm>
 #include <array>
@@ -22,75 +8,6 @@
 #include "table/pax_chunk/pax_chunk_internal.hpp"
 
 namespace tinylamb::pax_detail {
-
-int64_t Int64AtPlain(const char* r, uint32_t /*u*/, uint32_t /*u2*/,
-                     uint32_t idx, const char* end) {
-  const size_t off = static_cast<size_t>(idx) * 8;
-  return (end != nullptr && r + off + 8 > end)
-             ? 0
-             : static_cast<int64_t>(ReadBE64(r + off));
-}
-
-int64_t Int64AtConst(const char* r, uint32_t /*u*/, uint32_t /*u2*/,
-                     uint32_t /*u3*/, const char* end) {
-  return (end != nullptr && r + 8 > end) ? 0
-                                         : static_cast<int64_t>(ReadBE64(r));
-}
-
-int64_t Int64AtForBp(const char* r, uint32_t param, uint32_t /*u*/,
-                     uint32_t idx, const char* end) {
-  if (param == 0 || param > 8 ||
-      (end != nullptr &&
-       (end - r < 8 || idx >= static_cast<size_t>(end - r - 8) / param))) {
-    return 0;
-  }
-  const char* vp = r + 8 + (static_cast<size_t>(idx) * param);
-  return static_cast<int64_t>(
-      ReadBE64(r) +
-      ReadForByteOffset(vp, param, end != nullptr && end - vp >= 8));
-}
-
-int64_t Int64AtBitWeave(const char* r, uint32_t /*u*/, uint32_t /*u2*/,
-                        uint32_t idx, const char* end) {
-  if (end != nullptr && r + 9 > end) {
-    return 0;
-  }
-  const int w = static_cast<uint8_t>(r[8]);
-  const uint64_t bo = static_cast<uint64_t>(idx) * static_cast<uint64_t>(w);
-  if (w == 0 || w > 64 ||
-      (end != nullptr &&
-       r + 9 + ((bo + static_cast<uint64_t>(w) + 7) / 8) > end)) {
-    return 0;
-  }
-  const char* vp = r + 9 + (bo >> 3);
-  const auto sh = static_cast<uint32_t>(bo & 7);
-  const uint64_t off =
-      (sh + static_cast<uint32_t>(w) <= 64 && end != nullptr && vp + 8 <= end)
-          ? ((ReadBE64(vp) >> (64 - sh - static_cast<uint32_t>(w))) &
-             (w == 64 ? ~0ULL : ((1ULL << w) - 1)))
-          : UnpackBitAt(r + 9, bo, w);
-  return static_cast<int64_t>(ReadBE64(r) + off);
-}
-
-int64_t Int64AtFast(const char* r, Scheme s, uint32_t param, uint32_t n,
-                    uint32_t idx, const char* end) {
-  if (UNLIKELY(n == 0 || idx >= n)) {
-    return 0;
-  }
-  switch (s) {
-    case Scheme::kBitWeave:
-      return Int64AtBitWeave(r, param, n, idx, end);
-    case Scheme::kPlain:
-      return Int64AtPlain(r, param, n, idx, end);
-    case Scheme::kForBp:
-      return Int64AtForBp(r, param, n, idx, end);
-    case Scheme::kConst:
-      return Int64AtConst(r, param, n, idx, end);
-    default:
-      return Int64RegionAt(r, s, param, n, idx, end);
-  }
-}
-
 namespace {
 
 bool ParseI64DictAllowUnbounded(const char* r, const char* end, uint32_t n,
@@ -154,15 +71,6 @@ bool ComputeNullCellOffset(const PaxChunk::Footer& f, uint32_t g, uint32_t c,
   return true;
 }
 
-bool ResolveCellIndex(const PaxChunk::Footer& f, uint32_t g, uint32_t col,
-                      const std::vector<char>& data, size_t* oi,
-                      size_t* data_end) noexcept {
-  *oi = (static_cast<size_t>(g) * f.column_count) + col;
-  *data_end = ChunkDataEnd(f, data);
-  return col < f.column_count && *data_end != 0 &&
-         *oi < f.column_offsets.size();
-}
-
 template <typename ResolveSym>
 Value DecodeFsstRowWithOffsets(const char* otable, const char* stream,
                                uint32_t tsl, uint32_t n, uint32_t idx,
@@ -191,20 +99,76 @@ Value DecodeFsstRowWithOffsets(const char* otable, const char* stream,
   return Value(std::move(out));
 }
 
+Value VarcharRegionAtFsstFallback(const char* r, uint32_t n, uint32_t idx,
+                                  const char* end) {
+  ParsedFsstRegion fsst;
+  uint32_t off = 0, next = 0;
+  std::string out;
+  if (idx >= n || !ParseFsstRegionHeader(r, end, n, 256, &fsst) ||
+      !ReadFsstRowSpan(fsst.offsets, fsst.stream_len, n, idx, &off, &next)) {
+    return Value(std::string());
+  }
+  DecodeFsstStreamSlice(fsst.stream, off, next, fsst.symbol_count, fsst.symbols,
+                        static_cast<size_t>(-1), false, false, &out);
+  return Value(std::move(out));
+}
+
 }  // namespace
+
+int64_t Int64AtBitWeave(const char* r, uint32_t /*u*/, uint32_t /*u2*/,
+                        uint32_t idx, const char* end) {
+  if (end != nullptr && r + 9 > end) {
+    return 0;
+  }
+  const int w = static_cast<uint8_t>(r[8]);
+  const uint64_t bo = static_cast<uint64_t>(idx) * static_cast<uint64_t>(w);
+  if (w == 0 || w > 64 ||
+      (end != nullptr &&
+       r + 9 + ((bo + static_cast<uint64_t>(w) + 7) / 8) > end)) {
+    return 0;
+  }
+  const char* vp = r + 9 + (bo >> 3);
+  const auto sh = static_cast<uint32_t>(bo & 7);
+  const uint64_t off =
+      (sh + static_cast<uint32_t>(w) <= 64 && end != nullptr && vp + 8 <= end)
+          ? ((ReadBE64(vp) >> (64 - sh - static_cast<uint32_t>(w))) &
+             (w == 64 ? ~0ULL : ((1ULL << w) - 1)))
+          : UnpackBitAt(r + 9, bo, w);
+  return static_cast<int64_t>(ReadBE64(r) + off);
+}
+
+int64_t Int64AtFast(const char* r, Scheme s, uint32_t param, uint32_t n,
+                    uint32_t idx, const char* end) {
+  return Int64RegionAt(r, s, param, n, idx, end);
+}
 
 int64_t Int64RegionAt(const char* r, Scheme s, uint32_t param, uint32_t n,
                       uint32_t idx, const char* end) {
-  if (n == 0 || idx >= n) {
+  if (UNLIKELY(n == 0 || idx >= n)) {
     return 0;
   }
   switch (s) {
-    case Scheme::kPlain:
-      return Int64AtPlain(r, param, n, idx, end);
+    case Scheme::kPlain: {
+      const size_t off = static_cast<size_t>(idx) * 8;
+      return (end != nullptr && r + off + 8 > end)
+                 ? 0
+                 : static_cast<int64_t>(ReadBE64(r + off));
+    }
     case Scheme::kConst:
-      return Int64AtConst(r, param, n, idx, end);
-    case Scheme::kForBp:
-      return Int64AtForBp(r, param, n, idx, end);
+      return (end != nullptr && r + 8 > end)
+                 ? 0
+                 : static_cast<int64_t>(ReadBE64(r));
+    case Scheme::kForBp: {
+      if (param == 0 || param > 8 ||
+          (end != nullptr &&
+           (end - r < 8 || idx >= static_cast<size_t>(end - r - 8) / param))) {
+        return 0;
+      }
+      const char* vp = r + 8 + (static_cast<size_t>(idx) * param);
+      return static_cast<int64_t>(
+          ReadBE64(r) +
+          ReadForByteOffset(vp, param, end != nullptr && end - vp >= 8));
+    }
     case Scheme::kBitWeave:
       return Int64AtBitWeave(r, param, n, idx, end);
     case Scheme::kRle: {
@@ -296,63 +260,6 @@ bool CellIsNull(const PaxChunk::Footer& f, uint32_t g, uint32_t c,
          TestMsbBit(f.null_bitmaps.data() + off, local);
 }
 
-bool RgColHasNull(const PaxChunk::Footer& f, uint32_t g, uint32_t c) {
-  if (!f.null_present || (f.null_summary_valid && !f.null_any)) {
-    return false;
-  }
-  size_t off = 0, bytes = 0;
-  if (!ComputeNullCellOffset(f, g, c, &off, &bytes)) {
-    return c >= f.column_count || g >= f.row_group_count ||
-           g >= f.row_counts.size();
-  }
-  return off + bytes > f.null_bitmaps.size() ||
-         std::any_of(
-             f.null_bitmaps.begin() + static_cast<ptrdiff_t>(off),
-             f.null_bitmaps.begin() + static_cast<ptrdiff_t>(off + bytes),
-             [](uint8_t b) { return b != 0; });
-}
-
-const uint8_t* RgColNullBits(const PaxChunk::Footer& f, uint32_t g, uint32_t c,
-                             bool* truncated) {
-  if (truncated != nullptr) {
-    *truncated = false;
-  }
-  if (!f.null_present || (f.null_summary_valid && !f.null_any)) {
-    return nullptr;
-  }
-  size_t off = 0, bytes = 0;
-  if (!ComputeNullCellOffset(f, g, c, &off, &bytes) ||
-      off + bytes > f.null_bitmaps.size()) {
-    if (truncated != nullptr) {
-      *truncated = true;
-    }
-    return nullptr;
-  }
-  return f.null_bitmaps.data() + off;
-}
-
-const char* RegionStartAt(const PaxChunk::Footer& f, uint32_t g, uint32_t col,
-                          const std::vector<char>& data, size_t need_bytes) {
-  size_t oi = 0, de = 0;
-  if (!ResolveCellIndex(f, g, col, data, &oi, &de)) {
-    return nullptr;
-  }
-  const size_t off = f.column_offsets[oi];
-  return (off <= de && de - off >= need_bytes) ? data.data() + off : nullptr;
-}
-
-const char* RegionEndAt(const PaxChunk::Footer& f, uint32_t g, uint32_t col,
-                        const std::vector<char>& data) {
-  size_t oi = 0, de = 0;
-  if (!ResolveCellIndex(f, g, col, data, &oi, &de)) {
-    return nullptr;
-  }
-  return data.data() +
-         ((oi + 1 < f.column_offsets.size() && f.column_offsets[oi + 1] <= de)
-              ? f.column_offsets[oi + 1]
-              : de);
-}
-
 bool DecodeInnerI64All(const char* r, uint8_t scheme, uint32_t param,
                        uint32_t cnt, const char* end, int64_t* out) {
   if (!InnerSchemeOk(scheme)) {
@@ -400,37 +307,6 @@ bool DecodeCascadeI64All(const char* region, Scheme s, uint32_t param,
     }
   }
   return true;
-}
-
-uint64_t SelPopcountRange(const PaxSelectionVector& sel, uint32_t start,
-                          uint32_t end) {
-  return BitsPopcountRange(sel.bits.data(), start, end);
-}
-
-uint64_t SelNonNullCount(const PaxSelectionVector& sel, const uint8_t* nulls,
-                         uint32_t start, uint32_t end) {
-  if (nulls == nullptr) {
-    return SelPopcountRange(sel, start, end);
-  }
-  uint64_t cnt = 0;
-  for (uint32_t i = start; i < end; ++i) {
-    cnt += static_cast<uint64_t>(((sel.bits[i >> 6] >> (i & 63)) & 1ULL) != 0 &&
-                                 !TestMsbBit(nulls, i));
-  }
-  return cnt;
-}
-
-Value VarcharRegionAtFsstFallback(const char* r, uint32_t n, uint32_t idx,
-                                  const char* end) {
-  ParsedFsstRegion fsst;
-  if (idx >= n || !ParseFsstRegionHeader(r, end, n, 256, &fsst)) {
-    return Value(std::string());
-  }
-  return DecodeFsstRowWithOffsets(fsst.offsets, fsst.stream, fsst.stream_len, n,
-                                  idx, fsst.symbol_count,
-                                  [&](int si, std::string* out) {
-                                    return out->append(fsst.symbols[si]), true;
-                                  });
 }
 
 Value VarcharRegionAt(const char* r, Scheme s, uint32_t /*param*/, uint32_t n,

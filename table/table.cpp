@@ -1,19 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "table/table.hpp"
 
 #include <algorithm>
@@ -104,6 +89,35 @@ Status FailTxn(Transaction& txn, Status st) {
   txn.MarkFailed();
   return st;
 }
+template <typename T, typename Getter>
+std::shared_ptr<const T> IncGetPtr(const std::shared_ptr<TableIncarnation>& inc,
+                                   Getter getter) {
+  return inc == nullptr ? nullptr
+                        : std::static_pointer_cast<const T>(((*inc).*getter)());
+}
+
+}  // namespace
+
+Status Table::ValidateSingleColIndex(const IndexSchema& idx, ValueType req_type,
+                                     bool require_vector,
+                                     std::string_view label,
+                                     std::string_view type_err) const {
+  if (idx.key_.size() != 1 || !idx.include_.empty()) {
+    return InvArg("a " + std::string(label) +
+                  " index covers exactly one column");
+  }
+  if (idx.key_[0] >= schema_.ColumnCount()) {
+    return InvArg(std::string(label) + " index column out of range");
+  }
+  const Column& col = schema_.GetColumn(idx.key_[0]);
+  if (require_vector ? !col.IsVector() : col.Type() != req_type) {
+    return InvArg(std::string(type_err));
+  }
+  return CheckIndexNameAvailable(idx.name_);
+}
+
+namespace {
+
 template <typename T>
 Status TakeInto(StatusOr<T>&& src, T* dst) {
   if (!src.HasValue()) {
@@ -688,7 +702,6 @@ struct TableInternal {
       *gen_out = rebuild_gen;
       return std::shared_ptr<const HnswIndex>(std::move(built));
     };
-
     if (t.incarnation_state_ == nullptr || !txn.WriteSetEmpty() ||
         txn.HasCommitsAfterSnapshot()) {
       RETURN_IF_FAIL(TakeInto(build_local(built_generation), &graph));
@@ -710,8 +723,8 @@ struct TableInternal {
         if (try_cached(&graph)) {
           return graph;
         }
-        auto it = shard.entries.find(flight_key);
-        if (it != shard.entries.end() && it->second != nullptr &&
+        if (auto it = shard.entries.find(flight_key);
+            it != shard.entries.end() && it->second != nullptr &&
             it->second->in_flight) {
           active_flight = it->second;
           const uint64_t wait_gen = t.LayoutGeneration();
@@ -1236,17 +1249,12 @@ Status Table::CreateIndex(Transaction& txn, const IndexSchema& idx) {
 }
 
 Status Table::CreateSearchIndex(Transaction& txn, const IndexSchema& idx) {
-  if (idx.mode_ != IndexMode::kSearchBigram || idx.key_.size() != 1 ||
-      !idx.include_.empty()) {
+  if (idx.mode_ != IndexMode::kSearchBigram) {
     return InvArg("a search index covers exactly one column");
   }
-  if (idx.key_[0] >= schema_.ColumnCount()) {
-    return InvArg("search index column out of range");
-  }
-  if (schema_.GetColumn(idx.key_[0]).Type() != ValueType::kVarChar) {
-    return InvArg("a search index requires a STRING column");
-  }
-  RETURN_IF_FAIL(CheckIndexNameAvailable(idx.name_));
+  RETURN_IF_FAIL(
+      ValidateSingleColIndex(idx, ValueType::kVarChar, false, "search",
+                             "a search index requires a STRING column"));
   std::optional<TableLease> lease;
   ASSIGN_OR_RETURN(uint64_t, generation,
                    TableInternal::BeginBuildEpoch(*this, txn, &lease));
@@ -1294,23 +1302,15 @@ const VectorIndexEntry* Table::FindVectorIndexForColumn(slot_t col) const {
 
 Status Table::CreateVectorIndex(Transaction& txn, const IndexSchema& idx,
                                 const HnswParams& params) {
-  if (idx.key_.size() != 1 || !idx.include_.empty()) {
-    return InvArg("a vector index covers exactly one column");
-  }
-  if (idx.key_[0] >= schema_.ColumnCount()) {
-    return InvArg("vector index column out of range");
-  }
-  const Column& col = schema_.GetColumn(idx.key_[0]);
-  if (!col.IsVector()) {
-    return InvArg("a vector index requires a VECTOR column");
-  }
-  RETURN_IF_FAIL(CheckIndexNameAvailable(idx.name_));
+  RETURN_IF_FAIL(
+      ValidateSingleColIndex(idx, ValueType::kBytes, true, "vector",
+                             "a vector index requires a VECTOR column"));
   std::optional<TableLease> lease;
   ASSIGN_OR_RETURN(
       uint64_t, generation,
       TableInternal::BeginBuildEpoch(*this, txn, &lease,
                                      /*enable_vector_delta=*/true));
-  const uint16_t dim = col.VectorDimension();
+  const uint16_t dim = schema_.GetColumn(idx.key_[0]).VectorDimension();
   std::vector<std::pair<RowPosition, std::string>> rows;
   ProcessMemoryCharge rows_charge(MemoryPoolKind::kStorage);
   RETURN_IF_FAIL(
@@ -2092,8 +2092,7 @@ StatusOr<RowPosition> Table::UpdateWithoutSearch(Transaction& txn,
     return contextualize(s, "in-place row write");
   }
 
-  // Reserve relocation target BEFORE deleting original row so failures leave
-  // original intact.
+  // Reserve relocation target BEFORE deleting original row.
   page.PageUnlock();
   auto reloc_or =
       TableInternal::InsertIntoTail(*this, txn, serialized_row, false);
@@ -2586,28 +2585,27 @@ Iterator Table::BeginMorselScan(
   return Iterator(owned.release());
 }
 
-#define TL_INC_GET_PTR(Method, Type, RawMethod)       \
-  std::shared_ptr<const Type> Table::Method() const { \
-    if (incarnation_state_ == nullptr) {              \
-      return nullptr;                                 \
-    }                                                 \
-    return std::static_pointer_cast<const Type>(      \
-        incarnation_state_->RawMethod());             \
-  }
-TL_INC_GET_PTR(GetLSTableStore, LSTableStore, GetLSTableStoreRaw)
-TL_INC_GET_PTR(GetProjectedLSTableStore, LSTableStore,
-               GetProjectedLSTableStoreRaw)
-TL_INC_GET_PTR(GetBackingTlcsStore, TlcsFile, GetBackingTlcsStoreRaw)
-TL_INC_GET_PTR(GetCleanPageDirectory, TablePageDirectory,
-               GetCleanPageDirectoryRaw)
-
-#undef TL_INC_GET_PTR
+std::shared_ptr<const LSTableStore> Table::GetLSTableStore() const {
+  return IncGetPtr<LSTableStore>(incarnation_state_,
+                                 &TableIncarnation::GetLSTableStoreRaw);
+}
+std::shared_ptr<const LSTableStore> Table::GetProjectedLSTableStore() const {
+  return IncGetPtr<LSTableStore>(
+      incarnation_state_, &TableIncarnation::GetProjectedLSTableStoreRaw);
+}
+std::shared_ptr<const TlcsFile> Table::GetBackingTlcsStore() const {
+  return IncGetPtr<TlcsFile>(incarnation_state_,
+                             &TableIncarnation::GetBackingTlcsStoreRaw);
+}
+std::shared_ptr<const TablePageDirectory> Table::GetCleanPageDirectory() const {
+  return IncGetPtr<TablePageDirectory>(
+      incarnation_state_, &TableIncarnation::GetCleanPageDirectoryRaw);
+}
 
 // NOLINTNEXTLINE(readability-make-member-function-const)
 void Table::SetLSTableStore(std::shared_ptr<const LSTableStore> store) {
   RefillLSTableStore(std::move(store));
 }
-
 void Table::RefillLSTableStore(
     std::shared_ptr<const LSTableStore> store) const {
   if (incarnation_state_ != nullptr) {
@@ -2620,7 +2618,6 @@ void Table::SetProjectedLSTableStore(
     std::shared_ptr<const LSTableStore> store) {
   RefillProjectedLSTableStore(std::move(store));
 }
-
 void Table::RefillProjectedLSTableStore(
     std::shared_ptr<const LSTableStore> store) const {
   if (incarnation_state_ != nullptr) {
@@ -2633,7 +2630,6 @@ void Table::SetCleanPageDirectory(
     std::shared_ptr<const TablePageDirectory> dir) {
   RefillCleanPageDirectory(std::move(dir));
 }
-
 void Table::RefillCleanPageDirectory(
     std::shared_ptr<const TablePageDirectory> dir) const {
   if (incarnation_state_ != nullptr) {
@@ -2697,19 +2693,16 @@ bool Table::LSTableColumnRejected(slot_t col, uint64_t generation) const {
   return incarnation_state_ != nullptr &&
          incarnation_state_->ColumnRejected(col, generation);
 }
-
 void Table::NoteLSTableColumnRejected(slot_t col, uint64_t generation) const {
   if (incarnation_state_ != nullptr) {
     incarnation_state_->RejectColumn(col, generation);
   }
 }
-
 size_t Table::EvictIdleColumnarHeadroom(size_t target_bytes) const {
   return incarnation_state_ == nullptr
              ? size_t{0}
              : incarnation_state_->EvictIdleColumnsForHeadroom(target_bytes);
 }
-
 size_t Table::CachedColumnCountForTest() const {
   return incarnation_state_ == nullptr
              ? size_t{0}
@@ -2720,7 +2713,6 @@ size_t Table::CachedColumnCountForTest() const {
 void Table::SetBackingTLCSStore(std::shared_ptr<const TlcsFile> store) {
   RefillBackingTLCSStore(std::move(store));
 }
-
 void Table::RefillBackingTLCSStore(
     std::shared_ptr<const TlcsFile> store) const {
   if (incarnation_state_ == nullptr) {

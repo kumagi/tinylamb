@@ -240,11 +240,11 @@ std::vector<PostingList> QueryLists(std::string_view query) {
   return lists;
 }
 
-}  // namespace
-
 std::string SearchPostingKey(std::string_view gram, const RowPosition& pos) {
   return GramPart(gram) + EncodePosition(pos);
 }
+
+}  // namespace
 
 Status AddSearchPostings(Transaction& txn, const Index& index, const Row& row,
                          const RowPosition& pos) {
@@ -264,7 +264,7 @@ Status AddSearchPostings(Transaction& txn, const Index& index, const Row& row,
   const std::vector<std::string> prefixes = MakeGramPrefixes(
       fulltext::BodyBigrams(text.value.varchar_value), kGramTag, false);
   static const bool single_put =
-      platform::GetEnv("TINYLAMB_SEARCH_INDEX_SINGLE_PUT") != nullptr;
+      platform::EnvTruthy("TINYLAMB_SEARCH_INDEX_SINGLE_PUT");
   if (!single_put) {
     return InsertPrefixBatches(txn.GetPageManager(), txn, index.Root(), suffix,
                                prefixes);

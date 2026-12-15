@@ -1,18 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 // Null-bitmap and VARCHAR-region corruption fuzz.
 #include <array>
@@ -355,13 +341,6 @@ int FuzzNullmapVarcharOneInput(const uint8_t* data, size_t size) {
 
   HammerChunk(chunk, sc, probe);
   RunNullAwareKernels(chunk, chunk.GetFooter(), probe);
-
-  for (slot_t col = 0; col < sc.ColumnCount(); ++col) {
-    (void)VarcharFilterCount(chunk, col, StrScanOp::kEq, "name-7", &sc);
-    (void)VarcharFilterCount(chunk, col, StrScanOp::kLt, "name-30", &sc);
-    (void)VarcharRangeCount(chunk, col, std::nullopt, "name-30", &sc);
-    (void)VarcharRangeCount(chunk, col, "name-1", "name-40", &sc);
-  }
 
   PaxChunkScanIterator it(&chunk, sc);
   size_t seen = 0;

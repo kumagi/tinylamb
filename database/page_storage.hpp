@@ -1,22 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
-//
-// Created by kumagi on 22/05/04.
-//
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_PAGE_STORAGE_HPP
 #define TINYLAMB_PAGE_STORAGE_HPP
@@ -30,14 +12,9 @@
 
 namespace tinylamb {
 
-// Members are destroyed in reverse declaration order, so checkpoint,
-// transaction, and recovery managers release their dependencies before the
-// page manager and logger are destroyed.
 // NOLINTNEXTLINE(clang-analyzer-optin.performance.Padding)
 class PageStorage {
  public:
-  // Opens the WAL + page files and runs recovery. Construction failures that
-  // previously escaped as exceptions surface as Status.
   static StatusOr<std::unique_ptr<PageStorage>> Create(
       std::string_view dbname, size_t wal_sync_ms = 1,
       bool preallocate_new_wal = false);
@@ -59,11 +36,8 @@ class PageStorage {
     return snapshot_was_current_at_open_;
   }
 
-  // Terminal crash-emulation teardown: stops the background checkpoint worker
-  // and drops every in-memory page without flushing. The checkpoint worker is
-  // intentionally left stopped so it cannot write an empty snapshot over
-  // `<db>.db` or race with file deletion before this instance is destroyed.
-  // Callers must destroy this PageStorage and reopen via Create() to recover.
+  // Stops the checkpoint worker and drops all in-memory pages without flushing;
+  // callers must destroy this PageStorage and reopen via Create() to recover.
   void DiscardAllUpdates();
 
   friend std::ostream& operator<<(std::ostream& o, const PageStorage& ps);
@@ -71,16 +45,6 @@ class PageStorage {
  private:
   friend class Database;
 
-  // Construction follows declaration order; destruction reverses it. Both
-  // directions are LOAD-BEARING -- do not reorder these members:
-  //  * logger_ is constructed before rm_: RecoveryManager replays the WAL
-  //    file, so Logger must have created/opened it first (page_storage.cpp
-  //    relies on this at startup).
-  //  * tm_/cm_ hold raw pointers into pm_/logger_/rm_.
-  //  * cm_ is declared LAST on purpose: ~CheckpointManager() joins its
-  //    background worker, which keeps dereferencing tm_/pm_/logger_ until
-  //    that join completes. Any other order risks use-after-free at
-  //    shutdown or a failed startup.
   PageStorage(std::string_view dbname, std::unique_ptr<Logger> logger,
               std::unique_ptr<PageManager> pm,
               std::unique_ptr<RecoveryManager> rm,
@@ -88,10 +52,12 @@ class PageStorage {
               std::unique_ptr<CheckpointManager> cm);
 
   std::string dbname_;
+  // Load-bearing member order (destroyed in reverse):
+  // - logger_ precedes rm_ (WAL must exist before RecoveryManager replays it).
+  // - cm_ is LAST so ~CheckpointManager() joins its worker before
+  // tm_/pm_/logger_ die.
   std::unique_ptr<Logger> logger_;
   std::unique_ptr<PageManager> pm_;
-  // rm_/tm_/cm_ keep raw pointers into logger_/pm_, so they must be
-  // constructed after them and destroyed before them (declaration order).
   std::unique_ptr<RecoveryManager> rm_;
   std::unique_ptr<TransactionManager> tm_;
   std::unique_ptr<CheckpointManager> cm_;

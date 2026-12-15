@@ -1,18 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 // Shared building blocks for the storage-facing fuzz harnesses.
 //
@@ -628,93 +614,7 @@ inline void HammerChunk(const PaxChunk& chunk, const Schema& sc,
   // NOLINTNEXTLINE(bugprone-unused-return-value): fuzz probe checks crashes.
   (void)chunk.HashLookup(key_probe, &idx);
 
-  for (slot_t c = 0; c < ncols; ++c) {
-    PaxChunk::Footer::ColumnStats st;
-    // NOLINTNEXTLINE(bugprone-unused-return-value): fuzz probe checks crashes.
-    (void)chunk.ColumnStats(c, sc, &st);
-    uint64_t u = 0;
-    bool ex = false;
-    // NOLINTNEXTLINE(bugprone-unused-return-value): fuzz probe checks crashes.
-    (void)chunk.CountNonNull(c, sc, &u);
-    // NOLINTNEXTLINE(bugprone-unused-return-value): fuzz probe checks crashes.
-    (void)chunk.CountEqualFromStats(c, sc, key_probe, &u, &ex);
-    // NOLINTNEXTLINE(bugprone-unused-return-value): fuzz probe checks crashes.
-    (void)chunk.CountRangeFromStats(c, sc, INT64_MIN, INT64_MAX, &u);
-    int64_t mn = 0;
-    int64_t mx = 0;
-    // NOLINTNEXTLINE(bugprone-unused-return-value): fuzz probe checks crashes.
-    (void)chunk.ColumnMinMax(c, &mn, &mx);
-    int64_t sum = 0;
-    uint64_t cnt = 0;
-    (void)FastColumnSum(chunk, c, &sum, &cnt);
-    (void)ApproxCountDistinct(chunk, c);
-    (void)XorRgMask(chunk, c, key_probe);
-  }
   (void)PgmPredict(chunk.GetFooter(), key_probe, static_cast<uint64_t>(total));
-
-  static const std::array kOps = {ScanOp::kEq, ScanOp::kLe, ScanOp::kLt,
-                                  ScanOp::kGe, ScanOp::kGt};
-  const std::array<int64_t, 6> lits = {0,         1,         key_probe,
-                                       INT64_MIN, INT64_MAX, -1};
-  for (slot_t c = 0; c < ncols; ++c) {
-    for (ScanOp op : kOps) {
-      (void)VectorizedScanColumn(chunk, c, op, key_probe, false, 0, 1, &sc);
-    }
-    for (int64_t lit : lits) {
-      (void)VectorizedScanColumn(chunk, c, ScanOp::kEq, lit, false, 0, 1, &sc);
-    }
-    const std::vector<int64_t> list{key_probe, 0, 1, key_probe};
-    (void)VectorizedScanColumnInList(chunk, c, list, false, 0, &sc);
-    if (c + 1 < ncols) {
-      (void)GroupBySumColumn(chunk, c, c + 1, &sc);
-    }
-    (void)TopKColumn(chunk, c, 8, false, &sc);
-    (void)TopKColumn(chunk, c, 8, true, &sc);
-  }
-
-  for (ScanOp op : kOps) {
-    AggPlan plan;
-    plan.count_only = true;
-    plan.preds.push_back(Predicate{.col = 0, .op = op, .lit = key_probe});
-    if (ncols > 1) {
-      AggTerm t;
-      t.coeff = 3;
-      t.cols = {1, 2};
-      plan.terms.push_back(t);
-    }
-    (void)PaxChunk::ScanAggregate(chunk, plan, false, 0, 1, &sc);
-
-    for (AggOp aop : {AggOp::kSum, AggOp::kMin, AggOp::kMax, AggOp::kCount,
-                      AggOp::kApproxDistinct}) {
-      ReducePlan rp;
-      rp.op = aop;
-      rp.col = static_cast<slot_t>(ncols > 1 ? 1 : 0);
-      rp.preds.push_back(Predicate{.col = 0, .op = op, .lit = key_probe});
-      (void)ReduceColumn(chunk, rp, false, 0, 1, &sc);
-    }
-  }
-
-  for (slot_t c = 0; c < ncols; ++c) {
-    uint64_t cnt = 0;
-    (void)InvertedEqCount(chunk, c, key_probe, &cnt);
-    const std::array<int64_t, 3> vals = {key_probe, 0, 1};
-    (void)InvertedInCount(chunk, c, vals.data(), vals.size(), &cnt);
-    if (c + 1 < ncols) {
-      (void)InvertedAndCount(chunk, c, key_probe, c + 1, 0, &cnt);
-    }
-  }
-
-  static const std::array kStrOps = {StrScanOp::kEq, StrScanOp::kNe,
-                                     StrScanOp::kLt, StrScanOp::kLe,
-                                     StrScanOp::kGt, StrScanOp::kGe};
-  for (slot_t c = 0; c < ncols; ++c) {
-    for (StrScanOp op : kStrOps) {
-      (void)VarcharFilterCount(chunk, c, op, "name-7", &sc);
-    }
-    (void)VarcharRangeCount(chunk, c, std::nullopt, "name-7", &sc);
-    (void)VarcharRangeCount(chunk, c, "name-1", std::nullopt, &sc);
-    (void)VarcharRangeCount(chunk, c, "name-1", "name-30", &sc);
-  }
 
   const PaxChunk::Footer& f = chunk.GetFooter();
   size_t throws = 0;
@@ -732,14 +632,7 @@ inline void HammerChunk(const PaxChunk& chunk, const Schema& sc,
       } catch (const std::exception&) {
         ++throws;
       }
-      std::vector<Predicate> preds{
-          Predicate{.col = 0, .op = ScanOp::kLe, .lit = key_probe}};
-      (void)BuildSelectionVector(chunk, preds, g);
     }
-    uint64_t cnt = 0;
-    double dsum = 0;
-    (void)Chimp128ColumnCountSum(chunk, 0, PaxChunk::CompareOp::kLe, 1.0, &cnt,
-                                 &dsum, &sc);
   }
   static_cast<void>(throws);
 }

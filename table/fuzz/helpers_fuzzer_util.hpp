@@ -60,7 +60,6 @@ int FuzzMemcmpOneInput(const uint8_t* data, size_t size);
 int FuzzPaxMutateOneInput(const uint8_t* data, size_t size);
 int FuzzLsmMergeOneInput(const uint8_t* data, size_t size);
 int FuzzSchemaOneInput(const uint8_t* data, size_t size);
-int FuzzMemtableModelOneInput(const uint8_t* data, size_t size);
 int FuzzChunkFooterOneInput(const uint8_t* data, size_t size);
 int FuzzRegionSchemeOneInput(const uint8_t* data, size_t size);
 int FuzzNullmapVarcharOneInput(const uint8_t* data, size_t size);
