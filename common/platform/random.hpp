@@ -1,18 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_COMMON_PLATFORM_RANDOM_HPP
 #define TINYLAMB_COMMON_PLATFORM_RANDOM_HPP
@@ -24,13 +10,7 @@
 
 namespace tinylamb::platform {
 
-// Reproducible random draws. The engines (std::mt19937, std::mt19937_64) are
-// fully specified by the standard, but std::uniform_int_distribution and
-// std::shuffle are not: libstdc++ and libc++ turn the same engine output into
-// different values. Seeded fuzzers, pinned regression traces and workload
-// generators must produce the same cases on every platform, so they draw
-// through these functions, which reproduce libstdc++ (GCC >= 11) bit for bit;
-// Linux sequences are therefore unchanged.
+// Reproducible libstdc++ (GCC >= 11) UniformInt and Shuffle across stdlibs.
 
 namespace random_detail {
 
@@ -129,8 +109,7 @@ uint64_t UniformOffset(Engine& engine, uint64_t urange) {
 
 }  // namespace random_detail
 
-// Equivalent to std::uniform_int_distribution<Int>(lo, hi)(engine) under
-// libstdc++. Requires lo <= hi.
+// Equivalent to std::uniform_int_distribution<Int>(lo, hi)(engine) (lo <= hi).
 template <typename Int, typename Engine>
 Int UniformInt(Engine& engine, Int lo, Int hi) {
   static_assert(std::is_integral_v<Int> && sizeof(Int) <= sizeof(uint64_t));
@@ -142,8 +121,7 @@ Int UniformInt(Engine& engine, Int lo, Int hi) {
                                                 static_cast<Unsigned>(lo)));
 }
 
-// Equivalent to std::shuffle(first, last, engine) under libstdc++, including
-// its "two positions per draw" optimization.
+// Equivalent to std::shuffle(first, last, engine) under libstdc++.
 template <typename RandomIt, typename Engine>
 void Shuffle(RandomIt first, RandomIt last, Engine& engine) {
   if (first == last) {

@@ -64,8 +64,7 @@ class FlatHashMap {
   using const_pointer = const value_type*;
 
  private:
-  static constexpr uint8_t kEmpty = 0x00;
-  static constexpr uint8_t kTombstone = 0x01;
+  static constexpr uint8_t kEmpty = 0x00, kTombstone = 0x01;
   static constexpr size_type kMinCapacity = 16;
   static constexpr size_type kNpos = std::numeric_limits<size_type>::max();
 
@@ -75,7 +74,6 @@ class FlatHashMap {
   static constexpr uint8_t H2(uint64_t h) noexcept {
     return static_cast<uint8_t>((h >> 57) | 0x80U);
   }
-
   union Slot {
     Slot() noexcept {}
     ~Slot() {}
@@ -107,7 +105,7 @@ class FlatHashMap {
       return *this;
     }
     IteratorImpl operator++(int) noexcept {
-      IteratorImpl tmp = *this;
+      auto tmp = *this;
       ++(*this);
       return tmp;
     }
@@ -120,7 +118,6 @@ class FlatHashMap {
     friend class FlatHashMap;
     using MapPtr =
         std::conditional_t<IsConst, const FlatHashMap*, FlatHashMap*>;
-
     IteratorImpl(MapPtr map, size_type idx) noexcept : map_(map), idx_(idx) {
       SkipEmpty();
     }
@@ -130,7 +127,6 @@ class FlatHashMap {
         ++idx_;
       }
     }
-
     MapPtr map_{nullptr};
     size_type idx_{0};
   };
@@ -143,9 +139,7 @@ class FlatHashMap {
   explicit FlatHashMap(size_type initial_capacity, Hash hash = Hash(),
                        KeyEqual equal = KeyEqual())
       : hash_(std::move(hash)), equal_(std::move(equal)) {
-    if (initial_capacity > 0) {
-      reserve(initial_capacity);
-    }
+    reserve(initial_capacity);
   }
   FlatHashMap(std::initializer_list<value_type> init,
               size_type initial_capacity = 0, Hash hash = Hash(),
@@ -186,14 +180,8 @@ class FlatHashMap {
   }
   FlatHashMap& operator=(FlatHashMap&& o) noexcept {
     if (this != &o) {
-      DestroyOccupied();
-      ctrl_ = std::move(o.ctrl_);
-      slots_ = std::move(o.slots_);
-      capacity_ = std::exchange(o.capacity_, 0);
-      size_ = std::exchange(o.size_, 0);
-      tombstones_ = std::exchange(o.tombstones_, 0);
-      hash_ = std::move(o.hash_);
-      equal_ = std::move(o.equal_);
+      FlatHashMap tmp(std::move(o));
+      swap(tmp);
     }
     return *this;
   }
@@ -230,8 +218,7 @@ class FlatHashMap {
     if (capacity_ != 0) {
       DestroyOccupied();
       std::fill_n(ctrl_.get(), capacity_, kEmpty);
-      size_ = 0;
-      tombstones_ = 0;
+      size_ = tombstones_ = 0;
     }
   }
   void reserve(size_type count) {
@@ -247,10 +234,8 @@ class FlatHashMap {
       ctrl_.reset();
       slots_.reset();
       capacity_ = size_ = tombstones_ = 0;
-      return;
-    }
-    if (const size_type min_cap = CapacityForCount(size_);
-        min_cap < capacity_ || tombstones_ > 0) {
+    } else if (const size_type min_cap = CapacityForCount(size_);
+               min_cap < capacity_ || tombstones_ > 0) {
       RehashTo(min_cap);
     }
   }

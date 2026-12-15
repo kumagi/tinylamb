@@ -1,18 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_CHECKPOINT_MANAGER_HPP
 #define TINYLAMB_CHECKPOINT_MANAGER_HPP
@@ -48,14 +34,7 @@ class CheckpointManager {
                     PageManager* pm, size_t interval = 5);
   ~CheckpointManager() { Stop(); }
 
-  // T3687: Start() is restart-safe.  Before the first Stop() it just arms
-  // the worker predicate; after Stop() (which joins the worker thread out
-  // of existence) it re-arms stop_, re-registers the PageManager
-  // compaction callback and spawns a fresh worker, so a manager that was
-  // stopped -- e.g. around EmulateCrash -- becomes fully functional again
-  // instead of silently staying dead.  With interval 0 the worker exits
-  // immediately by design and Start() only logs a diagnostic.
-  void Start();
+  void Start();  // Restart-safe after Stop().
   void Stop();
   void RequestCompaction();
 
@@ -68,9 +47,6 @@ class CheckpointManager {
     last_wal_retention_warn_ms_.store(0, std::memory_order_release);
     wal_retention_warn_count_.store(0, std::memory_order_release);
   }
-  // T4262: override for the WAL-lag checkpoint trigger used by the worker's
-  // periodic (every interval_seconds_) watchdog pass.  Default is half the
-  // retention-warning threshold.
   void SetWalLagCheckpointBytesForTest(uint64_t bytes) noexcept {
     wal_lag_checkpoint_bytes_override_.store(bytes, std::memory_order_release);
   }
@@ -86,9 +62,6 @@ class CheckpointManager {
   [[nodiscard]] uint64_t WalRetentionWarnCountForTest() const noexcept {
     return wal_retention_warn_count_.load(std::memory_order_acquire);
   }
-  // Number of checkpoints the background worker has completed successfully.
-  // Lets tests observe that the interval watchdog (T4262) and the
-  // Stop()->Start() restart (T3687) actually put the worker back to work.
   [[nodiscard]] uint64_t WorkerCheckpointsForTest() const noexcept {
     return worker_checkpoints_.load(std::memory_order_acquire);
   }

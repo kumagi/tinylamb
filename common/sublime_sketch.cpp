@@ -95,9 +95,8 @@ uint64_t SublimeSketch::RecordTailOverflow(uint64_t key, uint16_t min_val,
     tail_overflow_.emplace(key, next);
     return next;
   }
-  tail_overflow_fallback_ = SaturatingAddU64(
-      std::max<uint64_t>(tail_overflow_fallback_, min_val), delta);
-  return tail_overflow_fallback_;
+  return tail_overflow_fallback_ = SaturatingAddU64(
+             std::max<uint64_t>(tail_overflow_fallback_, min_val), delta);
 }
 
 uint64_t SublimeSketch::UpdateTailConservative(uint64_t key, uint64_t hash,

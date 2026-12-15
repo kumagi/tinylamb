@@ -1,18 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #include "common/platform/process.hpp"
 
@@ -107,8 +93,7 @@ const std::optional<std::string>* LookupEnvCached(const char* name) {
   if (name == nullptr) {
     return nullptr;
   }
-  // Per-thread node-stable cache: hits avoid ProcessEnvironmentMutex(), while
-  // unordered_map node stability keeps returned const char* pointers valid.
+  // Per-thread node-stable cache avoids ProcessEnvironmentMutex() on hits.
   thread_local ThreadEnvCache tl_env_cache;
   const uint64_t cur_gen = g_env_generation.load(std::memory_order_acquire);
   const std::string_view key(name);
@@ -121,20 +106,17 @@ const std::optional<std::string>* LookupEnvCached(const char* name) {
   {
     std::scoped_lock lock(ProcessEnvironmentMutex());
     snap_gen = g_env_generation.load(std::memory_order_relaxed);
-    const char* raw = std::getenv(name);  // NOLINT(concurrency-mt-unsafe)
-    if (raw != nullptr) {
+    if (const char* raw = std::getenv(name)) {  // NOLINT(concurrency-mt-unsafe)
       fetched.emplace(raw);
     }
   }
   if (it == tl_env_cache.end()) {
     it = tl_env_cache
              .emplace(std::string(key),
-                      CachedEnvEntry{.generation = snap_gen,
-                                     .value = std::move(fetched)})
+                      CachedEnvEntry{snap_gen, std::move(fetched)})
              .first;
   } else {
-    it->second.generation = snap_gen;
-    it->second.value = std::move(fetched);
+    it->second = {snap_gen, std::move(fetched)};
   }
   return &it->second.value;
 }
@@ -202,10 +184,7 @@ std::filesystem::path CurrentExecutablePath() {
   std::filesystem::path resolved = std::filesystem::canonical(buffer, ec);
   return ec ? std::filesystem::path(buffer) : resolved;
 #else
-  // T625: readlink(2) does not NUL-terminate and reports the length used;
-  // a fixed buffer truncated longer install paths SILENTLY (len == size-1
-  // on the old code, and the truncated path then broke relative resource
-  // resolution). Grow until the result no longer fills the buffer.
+  // Grow buffer until readlink(2) does not truncate (T625).
   std::vector<char> self(512);
   for (;;) {
     const ssize_t len = ::readlink("/proc/self/exe", self.data(), self.size());

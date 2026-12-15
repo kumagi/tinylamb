@@ -1,18 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_OUT_OF_LINE_STORE_HPP
 #define TINYLAMB_OUT_OF_LINE_STORE_HPP
@@ -127,60 +113,33 @@ class OutOfLineStore {
     return dir_sync_count_.load(std::memory_order_relaxed);
   }
 
-  // Computes effective chunk size clamped to logger record/segment limits.
   [[nodiscard]] uint32_t EffectiveChunkSize(size_t max_wal_payload) const;
 
   // --- Transaction lifecycle (pending -> committed -> packed) ---
 
-  // Generates a unique 128-bit ID (re-rolling on collision) and stores the
-  // chunked payload as unpublished pending state owned by `txn_id`.
-  // Outputs the chunk_size, chunk_count, and whole_crc32c for WAL emission.
   [[nodiscard]] StatusOr<OutOfLineValueId> StagePendingValue(
       txn_id_t txn_id, std::string_view payload, uint32_t chunk_size,
       uint32_t* out_chunk_count, uint32_t* out_whole_crc32c);
-
-  // Records WAL payload bytes written for a value (I/O accounting).
   void RecordWalPayloadBytes(uint64_t bytes) noexcept {
     wal_payload_bytes_.fetch_add(bytes, std::memory_order_relaxed);
   }
-
-  // Promotes all unpublished values of `txn_id` to committed visibility.
-  // Called during PreCommit BEFORE row versions become visible to other txns.
   void CommitTxn(txn_id_t txn_id);
-
-  // Discards all unpublished values of `txn_id` after row rollback.
   void AbortTxn(txn_id_t txn_id);
 
-  // --- Read API (storage-layer entry points) ---
+  // --- Read API ---
 
-  // Pins the current committed disk generation so its segments cannot be
-  // unlinked while the pin is held.
   [[nodiscard]] std::shared_ptr<const OutOfLineGenerationPin> AcquirePin();
-
-  // Returns logical byte length of `id` visible to `txn_id` (0 = committed
-  // only).
   [[nodiscard]] StatusOr<uint64_t> LogicalLength(
       txn_id_t txn_id, const OutOfLineValueId& id) const;
-
-  // Reads `[offset, offset + count)` of `id`, verifying only overlapping
-  // chunks. Validates `offset <= length` and `count <= length - offset`.
   [[nodiscard]] StatusOr<std::string> ReadRange(txn_id_t txn_id,
                                                 const OutOfLineValueId& id,
                                                 uint64_t offset,
                                                 uint64_t count) const;
-
-  // Reads the entire logical value and verifies its length matches
-  // `expected_length`.
   [[nodiscard]] StatusOr<std::string> ReadFull(txn_id_t txn_id,
                                                const OutOfLineValueId& id,
                                                uint64_t expected_length) const;
-
-  // Returns true if `id` is currently committed (disk or memory) with matching
-  // logical length.
   [[nodiscard]] bool HasCommittedValue(const OutOfLineValueId& id,
                                        uint64_t expected_length) const;
-
-  // Full integrity verification of all committed values and chunks.
   [[nodiscard]] Status VerifyAll() const;
 
   // --- Recovery staging (single-threaded Pass 2) ---
@@ -196,43 +155,20 @@ class OutOfLineStore {
 
   // --- Checkpoint pack & directory persistence ---
 
-  // Packs all committed-in-memory values into append-only `<db>.blob.<seg>`
-  // segments and DataSyncs every modified segment. Safe to call during fuzzy
-  // checkpoint after WAL durability is confirmed.
   [[nodiscard]] Status PackCommittedToSegments();
-
-  // Serializes the persisted segment manifest + value directory for embedding
-  // in `<db>.db`.
   [[nodiscard]] Status SerializeDirectory(std::string* out) const;
-
-  // Loads the persisted segment manifest + value directory from `<db>.db` and
-  // validates that every referenced segment exists with at least its committed
-  // prefix length. Sweeps unreferenced, unpinned `<db>.blob.<id>` files.
   [[nodiscard]] Status LoadDirectory(std::string_view data);
-
-  // Unlinks `<db>.blob.<id>` files on disk that are neither referenced by the
-  // current directory manifest nor pinned by any active reader. Safe to call
-  // during single-threaded startup/open (including when no checkpoint exists).
   void SweepOrphanSegments();
-
-  // Drops all in-memory state (used by crash emulation / DiscardAllUpdates).
   void ResetInMemory();
 
   // --- Quiescent Mark & Selective Segment Compaction GC ---
 
-  // Returns the monotonic commit epoch counter. Callers running a mark scan
-  // capture this watermark BEFORE scanning so values committed during the scan
-  // (commit_epoch > gc_cutoff_epoch) are never erased by CompactForGc.
+  // Callers running a mark scan capture this before scanning so values with
+  // commit_epoch > gc_cutoff_epoch are never erased by CompactForGc.
   [[nodiscard]] uint64_t CurrentCommitEpoch() const;
 
-  // Marks `live_ids`, drops dead entries from the directory (preserving entries
-  // with `commit_epoch > gc_cutoff_epoch` or chunks residing in pinned
-  // segments), drops empty sealed unpinned segments (L == 0), selectively
-  // compacts low-liveness sealed unpinned segments (0 < L <= S/4, ascending
-  // L/(S-L)) up to `move_budget_bytes`, and inherits high-liveness segments
-  // (L > S/4).
-  // Caller MUST publish a full checkpoint before calling
-  // `UnlinkReclaimableSegments(result.reclaimable_segment_ids)`.
+  // Caller must publish a full checkpoint before calling
+  // UnlinkReclaimableSegments(result.reclaimable_segment_ids).
   [[nodiscard]] StatusOr<OutOfLineGcResult> CompactForGc(
       const std::unordered_set<OutOfLineValueId, OutOfLineValueIdHash>&
           live_ids,
@@ -240,8 +176,6 @@ class OutOfLineStore {
       const std::unordered_set<uint64_t>& extra_pinned_segments = {},
       uint64_t gc_cutoff_epoch = std::numeric_limits<uint64_t>::max());
 
-  // Unlinks segments that are no longer referenced by the current directory
-  // or any live generation pin.
   void UnlinkReclaimableSegments(const std::vector<uint64_t>& segment_ids);
 
   // --- Inspection & stats ---

@@ -124,7 +124,7 @@ class BloomRuntimeFilter final : public RuntimeFilter {
   size_t bit_count_;
   size_t distinct_keys_;
   size_t nominal_bit_count_{0};
-  size_t mask_;
+  size_t mask_{0};
   bool disabled_{false};
 };
 
@@ -192,8 +192,7 @@ class RejectAllRuntimeFilter final : public RuntimeFilter {
   [[nodiscard]] RuntimeFilterKind Kind() const override {
     return RuntimeFilterKind::kRejectAll;
   }
-  [[nodiscard]] bool Reject(int64_t key) const override {
-    (void)key;
+  [[nodiscard]] bool Reject([[maybe_unused]] int64_t key) const override {
     return true;
   }
   [[nodiscard]] size_t DistinctKeys() const override { return 0; }
@@ -240,7 +239,7 @@ class RuntimeFilterGroup final {
       return true;
     }
     const uint8_t amode = adaptive_mode_.load(std::memory_order_acquire);
-    if (amode == static_cast<uint8_t>(AdaptiveMode::kBypassed)) {
+    if (amode == Mode(AdaptiveMode::kBypassed)) {
       RecordBypassSavedProbe();
       return false;
     }
@@ -265,7 +264,7 @@ class RuntimeFilterGroup final {
         }
       }
     }
-    if (amode == static_cast<uint8_t>(AdaptiveMode::kSampling)) [[unlikely]] {
+    if (amode == Mode(AdaptiveMode::kSampling)) [[unlikely]] {
       RecordSampleOutcome(rejected);
     }
     return rejected;
@@ -351,10 +350,22 @@ class RuntimeFilterGroup final {
     uint64_t group_id{0};
     uint64_t pending{0};
   };
+  static constexpr uint8_t Mode(AdaptiveMode m) noexcept {
+    return static_cast<uint8_t>(m);
+  }
   template <typename Slot, size_t N>
   static std::array<Slot, N>& ThreadSlots() noexcept {
     thread_local std::array<Slot, N> slots{};
     return slots;
+  }
+  template <typename Slot, size_t N>
+  const Slot* ActiveSlot() const noexcept {
+    const uint64_t gid = bypass_group_id_.load(std::memory_order_acquire);
+    if (gid == 0) {
+      return nullptr;
+    }
+    const auto& slot = ThreadSlots<Slot, N>()[gid & (N - 1)];
+    return slot.group_id == gid ? &slot : nullptr;
   }
   void RecordSampleOutcome(bool rejected) const noexcept {
     const uint64_t gid = bypass_group_id_.load(std::memory_order_acquire);
@@ -525,7 +536,6 @@ class RuntimeFilterBuilder {
       const std::vector<int64_t>& keys, size_t max_exact_keys = kMaxExactKeys);
 
  private:
-  void MaybeInitOverflowDff();
   bool ObserveOverflowKey(int64_t key);
 
   size_t max_tracked_keys_{kMaxTrackedKeys};

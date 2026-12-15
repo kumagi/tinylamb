@@ -1,18 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #include "page/page_ref.hpp"
 
@@ -35,12 +21,8 @@ struct HeldSharedPageLatch {
   uint32_t refcount{0};
 };
 
-// Track shared page latches held on the current thread so nested or
-// overlapping shared PageRefs for the same page reuse one underlying
-// std::shared_lock rather than recursively calling lock_shared() on the same
-// std::shared_mutex (UB in C++ and a fatal CHECK in TSan's deadlock detector).
-// Storing the shared_lock in TLS also keeps the latch held until the last
-// overlapping PageRef releases it even on non-LIFO release order.
+// Per-thread shared latch table so nested/overlapping shared PageRefs reuse
+// one std::shared_lock safely across non-LIFO release orders.
 thread_local std::vector<HeldSharedPageLatch> tls_held_shared_page_latches;
 
 void AcquireTlsSharedPageLatch(std::shared_mutex* page_lock) {

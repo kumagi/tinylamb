@@ -30,13 +30,8 @@ inline int64_t SaturatingDoubleToInt64(double d) {
     return 0;
   }
   constexpr double kTwo63 = 9223372036854775808.0;
-  if (d >= kTwo63) {
-    return INT64_MAX;
-  }
-  if (d < -kTwo63) {
-    return INT64_MIN;
-  }
-  return static_cast<int64_t>(d);
+  return d >= kTwo63 ? INT64_MAX
+                     : (d < -kTwo63 ? INT64_MIN : static_cast<int64_t>(d));
 }
 
 inline int64_t SaturatingUnsignedToInt64(uint64_t value) {
@@ -117,6 +112,11 @@ struct ExactDecimalBigUInt {
     size += wsh + (top != 0 ? 1U : 0U);
   }
 
+  static void TrimTrailingZeros(ExactDecimalBigUInt& x) noexcept {
+    while (x.size > 0 && x.limbs[x.size - 1] == 0) {
+      --x.size;
+    }
+  }
   void ShiftRight1() noexcept {
     uint32_t carry = 0;
     for (size_t i = size; i-- > 0;) {
@@ -124,17 +124,13 @@ struct ExactDecimalBigUInt {
       limbs[i] = (limbs[i] >> 1U) | (carry << 31U);
       carry = next_carry;
     }
-    while (size > 0 && limbs[size - 1] == 0) {
-      --size;
-    }
+    TrimTrailingZeros(*this);
   }
-
   [[nodiscard]] int BitLength() const noexcept {
     return size == 0 ? 0
                      : static_cast<int>((size - 1) * 32U) +
                            (32 - std::countl_zero(limbs[size - 1]));
   }
-
   [[nodiscard]] int Compare(const ExactDecimalBigUInt& other) const noexcept {
     if (size != other.size) {
       return size < other.size ? -1 : 1;
@@ -146,7 +142,6 @@ struct ExactDecimalBigUInt {
     }
     return 0;
   }
-
   void Sub(const ExactDecimalBigUInt& other) noexcept {
     uint64_t borrow = 0;
     for (size_t i = 0; i < size; ++i) {
@@ -155,9 +150,7 @@ struct ExactDecimalBigUInt {
       limbs[i] = static_cast<uint32_t>((borrow ? (uint64_t{1} << 32U) : 0U) +
                                        limbs[i] - rhs);
     }
-    while (size > 0 && limbs[size - 1] == 0) {
-      --size;
-    }
+    TrimTrailingZeros(*this);
   }
 };
 
@@ -196,25 +189,19 @@ inline std::optional<double> TryScaleRoundDoubleFast(double val, int64_t digits,
 
 inline std::optional<double> ScaleRoundDoubleExact(double val, int64_t digits,
                                                    bool truncate) {
-  if (!std::isfinite(val) || val == 0.0) {
+  if (!std::isfinite(val) || val == 0.0 || digits > 324) {
     return val;
   }
   if (digits == 0) {
     return truncate ? std::trunc(val) : std::round(val);
   }
-  if (digits <= -309) {
-    return std::copysign(0.0, val);
-  }
-  if (digits > 324) {
-    return val;
-  }
   const double abs_val = std::abs(val);
   constexpr double kTwo52 = 4503599627370496.0;
+  if (digits <= -309 || (digits < 0 && abs_val < 0.5)) {
+    return std::copysign(0.0, val);
+  }
   if (digits > 0 && abs_val >= kTwo52) {
     return val;
-  }
-  if (digits < 0 && abs_val < 0.5) {
-    return std::copysign(0.0, val);
   }
   // If 10^-digits < 0.5 * ULP_down(val), rounding leaves `val` unchanged.
   const double d_down = abs_val - std::nextafter(abs_val, 0.0);

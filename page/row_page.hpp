@@ -1,18 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_ROW_PAGE_HPP
 #define TINYLAMB_ROW_PAGE_HPP
@@ -35,11 +21,6 @@ namespace tinylamb {
 class Transaction;
 
 // Contiguous packed storage for variable-length row images within a RowPage.
-// Uses a single flat byte buffer + 4-byte end offsets per slot instead of
-// per-row heap-allocated std::string objects. Trade-off: a same-length update
-// is O(1) memcpy, but changing a row's length shifts all later bytes and
-// rewrites all later end offsets (O(page rows)); prefer same-size in-place
-// updates on hot rows.
 struct PackedSlots {
   std::string blob;
   std::vector<uint32_t> ends;
@@ -108,10 +89,7 @@ struct PackedSlots {
     }
     const uint32_t start = slot == 0 ? 0 : ends[slot - 1];
     const uint32_t old_end = ends[slot];
-    // Defense in depth: DecodeCommittedBlockRecord and DecodeUncommittedOverlay
-    // both reject non-monotone or out-of-range ends[] with kCorrupt, and this
-    // clamp guards direct callers against wrapping old_len toward 4 GiB or
-    // pushing replace()/memcpy() past blob.size().
+    // Clamp against direct callers passing unvalidated slot ends.
     const uint32_t old_len = old_end >= start ? old_end - start : 0;
     const size_t pos =
         start <= blob.size() ? static_cast<size_t>(start) : blob.size();
@@ -135,24 +113,19 @@ struct PackedSlots {
   }
 };
 
-// Unbounded in-memory/LSM row block.
-// Each block holds up to kMaxSlotsPerBlock logical row slots before rolling
-// over to a new block (for parallel morsel scan partitioning), while each slot
-// stores packed row images with copy-on-write clean snapshots and disk
-// eviction support.
+// Unbounded row block holding up to kMaxSlotsPerBlock slots with CoW clean
+// snapshots and disk eviction support.
 class RowPage {
  public:
   static constexpr slot_t kMaxSlotsPerBlock = 4096;
   static constexpr uint32_t kMaxColumnarRows = 32768;
   static constexpr size_t kSlotEntryBytes = 4;
-  // Reserve 24 bytes at the end of the page body for the fixed packed-slot
-  // serialization header overhead (per-slot end offsets are accounted in
-  // UsedBytes()).
+  // Reserve 24 bytes for fixed packed-slot serialization header overhead.
   static constexpr size_t kBlockBudgetBytes = kPageBodySize - 24;
   static constexpr uint64_t kInvalidDiskOffset =
       std::numeric_limits<uint64_t>::max();
 
-  void Initialize() {
+  void ClearLiveState(bool bump_seq = true) {
     prev_page_id_ = 0;
     next_page_id_ = 0;
     row_count_ = 0;
@@ -160,32 +133,15 @@ class RowPage {
     live_packed_.Clear(/*release=*/true);
     live_clean_ref_.reset();
     std::vector<size_t>().swap(hole_sizes_);
-    committed_allocated_ = false;
-    committed_prev_page_id_ = 0;
-    committed_next_page_id_ = 0;
-    committed_link_lsn_ = 0;
-    committed_columnar_row_count_ = 0;
-    committed_packed_.Clear(/*release=*/true);
-    committed_clean_ref_.reset();
-    std::vector<lsn_t>().swap(committed_lsns_);
-    committed_max_lsn_ = 0;
-    ++committed_seq_;
-    evicted_ = false;
-    disk_dirty_ = false;
-    disk_offset_ = kInvalidDiskOffset;
-    disk_length_ = 0;
-    disk_file_gen_ = 0;
+    if (bump_seq) {
+      ++live_seq_;
+    }
   }
 
-  void ClearLiveState() {
-    prev_page_id_ = 0;
-    next_page_id_ = 0;
-    row_count_ = 0;
-    columnar_row_count_ = 0;
-    live_packed_.Clear(/*release=*/true);
-    live_clean_ref_.reset();
-    std::vector<size_t>().swap(hole_sizes_);
-    ++live_seq_;
+  void Initialize() {
+    ClearLiveState(/*bump_seq=*/false);
+    ClearCommittedState(0);
+    committed_max_lsn_ = 0;
   }
 
   [[nodiscard]] const PackedSlots& LivePacked() const noexcept {
@@ -404,8 +360,6 @@ class RowPage {
     return !LivePacked().EmptySlot(slot);
   }
   [[nodiscard]] bool ShouldPreallocateNextBlock() const {
-    // Keep an 8-slot headroom (~0.2% of kMaxSlotsPerBlock) so the next block
-    // is ready before a full scan rolls over to a new page.
     return (IsColumnarStub() || FreeSize() < 1024 ||
             LivePacked().size() + 8 >= kMaxSlotsPerBlock) &&
            next_page_id_ == 0;

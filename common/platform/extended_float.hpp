@@ -1,18 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_COMMON_PLATFORM_EXTENDED_FLOAT_HPP
 #define TINYLAMB_COMMON_PLATFORM_EXTENDED_FLOAT_HPP
@@ -28,28 +14,13 @@
 
 namespace tinylamb::platform {
 
-// T622 (P584): SoftExtended is built on GCC/Clang extensions -- unsigned
-// __int128, __builtin_clzll and __extension__ below -- none of which MSVC's
-// cl.exe provides (and its `long double` is a plain double, so it could not
-// stand in for the widened accumulator either).  Windows builds therefore go
-// through Clang (clang-cl) or GCC (MinGW-w64); fail with one clear message
-// instead of a cascade of extension parse errors.
+// T622: requires GCC/Clang 128-bit integers; MSVC cl.exe is unsupported.
 #if !defined(__SIZEOF_INT128__) || __SIZEOF_INT128__ < 16
-#error \
-    "common/platform/extended_float.hpp requires 128-bit integers (unsigned __int128): build with GCC or Clang (clang-cl / MinGW-w64); MSVC cl.exe is not supported."
+#error "common/platform/extended_float.hpp requires unsigned __int128."
 #endif
 
-// Accumulator type wider than double, for sums whose intermediates exceed
-// double's exponent range (Σx² of 1e304-scale inputs) or need more than 53
-// significand bits (exact int64 differences).
-//
-// The engine was written against x86-64's `long double` (x87 double-extended:
-// 64-bit significand, 15-bit exponent). AArch64 Linux's binary128 is wider
-// still. Apple's arm64 ABI makes `long double` a plain double, which turns
-// e.g. STDDEV over ±2.2e304 into inf. There `ExtendedFloat` is SoftExtended,
-// a software double-extended: every operation is rounded to a 64-bit
-// significand, nearest-even, exactly like x87 at its default precision, so
-// results match x86-64 Linux bit for bit.
+// Software x87 double-extended (64-bit significand, nearest-even) for platforms
+// where `long double` is plain double (e.g. Apple arm64).
 class SoftExtended {
   __extension__ using uint128_t = unsigned __int128;
 
@@ -71,16 +42,9 @@ class SoftExtended {
     }
   }
 
-  // bool follows the C++ arithmetic conversion of the `long double` this
-  // class replaces: any non-zero value (including NaN/Inf and subnormals)
-  // is true, only signed zero is false. It is deliberately NOT a truncating
-  // integral conversion -- `static_cast<bool>(-0.5)` must be true.
   explicit operator bool() const { return Sign() != 0; }
   explicit operator double() const { return ToDouble(); }
   explicit operator float() const { return static_cast<float>(ToDouble()); }
-  // Truncates toward zero exactly, saturating finite overflow to the target
-  // integer range. Non-finite inputs map to zero. bool is handled above by
-  // the dedicated conversion, not by this truncation rule.
   template <typename T>
   explicit operator T() const
     requires(std::is_integral_v<T> && !std::is_same_v<T, bool>)
@@ -98,15 +62,14 @@ class SoftExtended {
       if constexpr (std::is_signed_v<T>) {
         const uint64_t limit =
             static_cast<uint64_t>(std::numeric_limits<T>::max()) + 1;
-        if (magnitude >= limit) {
-          return std::numeric_limits<T>::lowest();
-        }
-        return static_cast<T>(-static_cast<int64_t>(magnitude));
+        return magnitude >= limit
+                   ? std::numeric_limits<T>::lowest()
+                   : static_cast<T>(-static_cast<int64_t>(magnitude));
       }
       return T{0};
     }
-    const uint64_t limit = std::numeric_limits<T>::max();
-    return static_cast<T>(std::min(magnitude, limit));
+    return static_cast<T>(
+        std::min<uint64_t>(magnitude, std::numeric_limits<T>::max()));
   }
 
   friend SoftExtended operator+(SoftExtended a, SoftExtended b) {
@@ -167,11 +130,24 @@ class SoftExtended {
     r.negative_ = negative;
     return r;
   }
-
   template <typename UInt>
   static bool ShouldRoundUp(UInt dropped, UInt half, bool sticky,
                             uint64_t lsb) {
     return dropped > half || (dropped == half && (sticky || (lsb & 1U) != 0));
+  }
+  static SoftExtended CheckSpecialAddSub(SoftExtended a, SoftExtended b) {
+    if (a.kind_ == Kind::kNaN || b.kind_ == Kind::kNaN) {
+      return Make(Kind::kNaN, false);
+    }
+    if (a.kind_ == Kind::kInf || b.kind_ == Kind::kInf) {
+      return (a.kind_ == Kind::kInf && b.kind_ == Kind::kInf &&
+              a.negative_ != b.negative_)
+                 ? Make(Kind::kNaN, true)
+                 : (a.kind_ == Kind::kInf ? a : b);
+    }
+    return (a.kind_ == Kind::kZero && b.kind_ == Kind::kZero)
+               ? Make(Kind::kZero, a.negative_ && b.negative_)
+               : (a.kind_ == Kind::kZero ? b : a);
   }
 
   void FromMagnitude(bool negative, uint64_t magnitude) {
@@ -249,21 +225,8 @@ class SoftExtended {
     if (subtract) {
       b.negative_ = !b.negative_;
     }
-    if (a.kind_ == Kind::kNaN || b.kind_ == Kind::kNaN) {
-      return Make(Kind::kNaN, false);
-    }
-    if (a.kind_ == Kind::kInf || b.kind_ == Kind::kInf) {
-      if (a.kind_ == Kind::kInf && b.kind_ == Kind::kInf &&
-          a.negative_ != b.negative_) {
-        return Make(Kind::kNaN, true);
-      }
-      return a.kind_ == Kind::kInf ? a : b;
-    }
-    if (a.kind_ == Kind::kZero || b.kind_ == Kind::kZero) {
-      if (a.kind_ == Kind::kZero && b.kind_ == Kind::kZero) {
-        return Make(Kind::kZero, a.negative_ && b.negative_);
-      }
-      return a.kind_ == Kind::kZero ? b : a;
+    if (a.kind_ != Kind::kFinite || b.kind_ != Kind::kFinite) {
+      return CheckSpecialAddSub(a, b);
     }
     if (a.exponent_ < b.exponent_) {
       std::swap(a, b);

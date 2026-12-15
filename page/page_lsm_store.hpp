@@ -1,18 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_PAGE_LSM_STORE_HPP
 #define TINYLAMB_PAGE_LSM_STORE_HPP
@@ -347,40 +333,17 @@ Status MergeLsmSourcesToFd(
     bool drop_tombstones, std::vector<LsmRunBlockMeta>* blocks_out,
     uint64_t* entry_count_out, bool* has_tombstones_out);
 
-// Ascending, lazy view over one LSM-Tree's visible entries inside an
-// inclusive [begin, end] key range. At open time, the implementation snapshots
-// the in-range slice of the bounded in-memory overlays (`committed_mem`,
-// `immutable_mem`, `memtable`) and run metadata once under the tree latch (so
-// the latch is released before Next() and later writes by other transactions
-// cannot leak into the scan), resolves MVCC/transaction-local visibility for
-// the snapshotted memtable entries up front, and then yields resolved live
-// (key, value) pairs one at a time via a heap merge across the memory
-// snapshots and lazy disk-run cursors (~32 KiB per run), so callers that stop
-// early (e.g. LIMIT pushdown) never read or materialize on-disk SSTable blocks
-// beyond what they consume (the bounded in-memory overlay slice is still
-// copied at open time).
-//
-// An ascending cursor yields strictly ascending unique keys, tombstones
-// hidden, newest-source-wins value resolution, inclusive bounds (empty `end`
-// means unbounded above). On I/O or decode failure Next() returns false and
-// status() reports the error; entries already emitted stay valid.
+// Lazy ascending/descending view over an LSM tree's visible entries in
+// [begin, end] (empty end = unbounded above).
 class LsmScanCursor {  // NOLINT(cppcoreguidelines-special-member-functions):
                        // scope-owned cleanup.
-
  public:
   LsmScanCursor() = default;
   virtual ~LsmScanCursor() = default;
 
-  // Advances to the next live entry. On success `out` receives an owned copy
-  // of the resolved (key, value) pair and true is returned. Returns false at
-  // end-of-range or on error (see status()).
   virtual bool Next(std::pair<std::string, std::string>* out) = 0;
 
-  // Descending cursors only: repositions to the greatest live entry strictly
-  // below `key` within the cursor's [begin, end] range, writes it to `*out`,
-  // and returns true (leaving subsequent Next() calls to continue descending
-  // below that entry). Returns false if no live entry exists below `key`, on
-  // ascending cursors, or on error (see status()).
+  // Descending cursors only: seeks to greatest live entry strictly < `key`.
   virtual bool SeekBefore(std::string_view key,
                           std::pair<std::string, std::string>* out) {
     (void)key;
@@ -388,8 +351,6 @@ class LsmScanCursor {  // NOLINT(cppcoreguidelines-special-member-functions):
     return false;
   }
 
-  // Status of the scan: kSuccess while healthy (including clean
-  // end-of-range), or the first error encountered.
   [[nodiscard]] virtual Status status() const = 0;
 };
 

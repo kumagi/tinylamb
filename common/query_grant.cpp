@@ -156,12 +156,9 @@ QueryMemoryGrant::LocalBatchCache::LocalBatchCache(QueryMemoryGrant* grant,
 }
 
 QueryMemoryGrant::LocalBatchCache::LocalBatchCache(
-    LocalBatchCache&& other) noexcept
-    : grant_(std::exchange(other.grant_, nullptr)),
-      alive_(std::move(other.alive_)),
-      refill_bytes_(other.refill_bytes_),
-      cached_bytes_(std::exchange(other.cached_bytes_, 0)),
-      held_bytes_(std::exchange(other.held_bytes_, 0)) {}
+    LocalBatchCache&& other) noexcept {
+  *this = std::move(other);
+}
 
 QueryMemoryGrant::LocalBatchCache& QueryMemoryGrant::LocalBatchCache::operator=(
     LocalBatchCache&& other) noexcept {

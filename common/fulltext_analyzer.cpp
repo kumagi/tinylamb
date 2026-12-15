@@ -117,24 +117,31 @@ size_t SeparatorLength(std::string_view text, size_t pos) {
 
 std::string FoldAscii(std::string_view text) { return AsciiToLower(text); }
 
-std::vector<std::string> SplitTerms(std::string_view query) {
-  const std::string folded = FoldAscii(query);
-  std::vector<std::string> terms;
+namespace {
+template <typename OnSegment>
+void ForEachSegment(std::string_view text, OnSegment&& fn) {
   size_t begin = 0, pos = 0;
-  while (pos < folded.size()) {
-    if (const size_t sep = SeparatorLength(folded, pos); sep != 0) {
-      if (pos > begin) {
-        terms.emplace_back(folded.substr(begin, pos - begin));
-      }
+  while (pos < text.size()) {
+    if (const size_t sep = SeparatorLength(text, pos); sep != 0) {
+      fn(text.substr(begin, pos - begin));
       pos += sep;
       begin = pos;
     } else {
-      pos += UnitLength(folded, pos);
+      pos += UnitLength(text, pos);
     }
   }
-  if (pos > begin) {
-    terms.emplace_back(folded.substr(begin, pos - begin));
-  }
+  fn(text.substr(begin, pos - begin));
+}
+}  // namespace
+
+std::vector<std::string> SplitTerms(std::string_view query) {
+  const std::string folded = FoldAscii(query);
+  std::vector<std::string> terms;
+  ForEachSegment(folded, [&](std::string_view seg) {
+    if (!seg.empty()) {
+      terms.emplace_back(seg);
+    }
+  });
   return terms;
 }
 
@@ -187,19 +194,9 @@ bool MatchesAllTerms(std::string_view body, std::string_view query) {
 std::vector<std::string> BodyBigrams(std::string_view body) {
   const std::string folded = FoldAscii(body);
   std::vector<std::string> bigrams;
-  size_t begin = 0, pos = 0;
-  while (pos < folded.size()) {
-    if (const size_t sep = SeparatorLength(folded, pos); sep > 0) {
-      EmitSegmentBigrams(std::string_view(folded).substr(begin, pos - begin),
-                         true, bigrams);
-      pos += sep;
-      begin = pos;
-    } else {
-      pos += UnitLength(folded, pos);
-    }
-  }
-  EmitSegmentBigrams(std::string_view(folded).substr(begin, pos - begin), true,
-                     bigrams);
+  ForEachSegment(folded, [&](std::string_view seg) {
+    EmitSegmentBigrams(seg, true, bigrams);
+  });
   std::ranges::sort(bigrams);
   const auto dup = std::ranges::unique(bigrams);
   bigrams.erase(dup.begin(), dup.end());

@@ -1,18 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #include "recovery/recovery_manager.hpp"
 
@@ -125,7 +111,6 @@ class CompactTxnBitmap {
  public:
   static constexpr txn_id_t kMask = (txn_id_t{1} << 16) - 1;
   using Chunk = std::array<uint64_t, 1024>;
-
   Status Insert(txn_id_t txn) {
     try {
       auto& slot = chunks_[txn >> 16];
@@ -141,7 +126,6 @@ class CompactTxnBitmap {
       return StatusFromCurrentException("CompactTxnBitmap insert");
     }
   }
-
   [[nodiscard]] bool Contains(txn_id_t txn) const noexcept {
     const auto it = chunks_.find(txn >> 16);
     if (it == chunks_.end() || it->second == nullptr) {
@@ -338,14 +322,12 @@ void TrackMaxOwner(txn_id_t& dst, const LogRecord& r) {
 struct RecoveryDetail {
   using ReadFd = RecoveryManager::ReadFd;
   using CachedReadFd = RecoveryManager::CachedReadFd;
-
   static void ClearSegmentFdCache(const RecoveryManager& rm) {
     std::unordered_map<size_t, CachedReadFd> drained;
     std::scoped_lock lock(rm.read_fd_mutex_);
     drained.swap(rm.segment_fds_);
     rm.read_fd_lru_.clear();
   }
-
   static StatusOr<size_t> FixedLogicalSize(const RecoveryManager& rm, int fd,
                                            size_t seg) {
     const bool allow = rm.TornTailTruncationAllowedForInstance();
@@ -354,7 +336,6 @@ struct RecoveryDetail {
                : Logger::SegmentLogicalSizeFromFd(fd, seg, rm.segment_size_,
                                                   true, allow);
   }
-
   static std::shared_ptr<ReadFd> SegmentFdFor(const RecoveryManager& rm,
                                               lsn_t lsn) {
     const size_t idx = Logger::SegmentIndex(lsn, rm.segment_size_);
@@ -418,7 +399,6 @@ struct RecoveryDetail {
     }
     return fd;
   }
-
   static std::shared_ptr<ReadFd> OpenSegmentOrBase(const RecoveryManager& rm,
                                                    lsn_t lsn, size_t seg_idx,
                                                    bool* unmigrated,
@@ -438,7 +418,6 @@ struct RecoveryDetail {
     }
     return (fd && platform::FileSize(fd->fd, fsz_out) == 0) ? fd : nullptr;
   }
-
   static StatusOr<lsn_t> LogStartStatus(const RecoveryManager& rm) {
     RETURN_IF_FAIL(rm.format_status_);
     bool any = false;
@@ -450,7 +429,6 @@ struct RecoveryDetail {
     const auto ss = static_cast<lsn_t>(rm.segment_size_);
     return (scanned != 0 && ss > kMaxLsn / scanned) ? kMaxLsn : scanned * ss;
   }
-
   static ReadAtResult ReadAtDetailed(
       const RecoveryManager& rm, lsn_t lsn, char* dst, size_t len,
       const Logger* ring_override = nullptr,
@@ -530,7 +508,6 @@ struct RecoveryDetail {
     }
     return {.bytes = done, .status = RA::kComplete};
   }
-
   template <class FixedFn, class ZeroFn>
   static std::optional<lsn_t> PreRollPaddingEndWith(const RecoveryManager& rm,
                                                     lsn_t lsn, bool* missing,
@@ -569,7 +546,6 @@ struct RecoveryDetail {
     }
     return std::nullopt;
   }
-
   static std::optional<lsn_t> PreRollPaddingEnd(const RecoveryManager& rm,
                                                 lsn_t lsn,
                                                 bool* missing = nullptr) {
@@ -598,7 +574,6 @@ struct RecoveryDetail {
     static constexpr size_t kBackwardReadAheadBytes = size_t{256} << 10;
     static constexpr size_t kMaxReadAheadBytes = size_t{2} << 20;
     static constexpr size_t kMaxParallelReadAheadTotalBytes = size_t{32} << 20;
-
     static BufferedWalReader ForForwardScan(const RecoveryManager& rm,
                                             lsn_t first_lsn, lsn_t end_lsn,
                                             const Logger* fallback_logger) {
@@ -613,7 +588,6 @@ struct RecoveryDetail {
               : kMinReadAheadBytes;
       return {rm, end_lsn, bytes, dl, ring};
     }
-
     BufferedWalReader(const RecoveryManager& rm, lsn_t logical_end,
                       size_t target_bytes,
                       std::optional<lsn_t> dl_override = std::nullopt,
@@ -634,7 +608,6 @@ struct RecoveryDetail {
         buf_.resize(kMinReadAheadBytes);
       }
     }
-
     [[nodiscard]] LR ReadRecord(lsn_t lsn, LogRecord* dst,
                                 bool backward = false) {
       if (rm_.format_status_ != Status::kSuccess) {
@@ -685,7 +658,6 @@ struct RecoveryDetail {
           },
           lsn, &overflow_buf_, dst);
     }
-
     [[nodiscard]] std::optional<lsn_t> PreRollPaddingEnd(
         lsn_t lsn, bool* missing = nullptr) {
       if (lsn >= disk_limit_) {
@@ -729,7 +701,6 @@ struct RecoveryDetail {
       return lsn >= buf_start_ && lsn <= buf_start_ + buf_len_ &&
              (buf_start_ + buf_len_ - lsn) >= need;
     }
-
     bool BindSegment(size_t seg_idx, lsn_t lsn) {
       if (has_seg_ && seg_idx_ == seg_idx) {
         return true;
@@ -755,7 +726,6 @@ struct RecoveryDetail {
                                                 disk_limit_));
       return true;
     }
-
     RA FillWindow(lsn_t lsn, bool backward = false) {
       if (rm_.segment_size_ == 0 && backward) {
         buf_len_ = 0;
@@ -813,7 +783,6 @@ struct RecoveryDetail {
       buf_len_ = done;
       return RA::kComplete;
     }
-
     const RecoveryManager& rm_;
     const Logger* ring_logger_{nullptr};
     lsn_t logical_end_{0}, disk_limit_{0};
@@ -830,7 +799,6 @@ struct RecoveryDetail {
     SR reason{SR::kReachedSegEnd};
     LR last_read{LR::kComplete};
   };
-
   template <class Fn>
   static ScanOutcome ScanWalRange(BufferedWalReader& rdr, lsn_t start,
                                   lsn_t limit, LogRecord& rec, Fn&& on_rec) {
@@ -869,7 +837,6 @@ struct RecoveryDetail {
     return {
         .end = off, .reason = SR::kReachedSegEnd, .last_read = LR::kComplete};
   }
-
   static LR ReadLogDetailed(const RecoveryManager& rm, lsn_t lsn,
                             LogRecord* dst) {
     std::string buf;
@@ -879,7 +846,6 @@ struct RecoveryDetail {
         },
         lsn, &buf, dst);
   }
-
   static Status ReplayCommittedWalRange(const RecoveryManager& rm, lsn_t from,
                                         lsn_t limit, lsn_t filesize,
                                         const CompactTxnBitmap& committed,
@@ -908,7 +874,6 @@ struct RecoveryDetail {
     }
     return Status::kSuccess;
   }
-
   static TD ClassifyTailDamage(const RecoveryManager& rm, lsn_t valid_end,
                                lsn_t on_disk) {
     if (valid_end >= on_disk || rm.fixed_size_segments_) {
@@ -958,7 +923,6 @@ struct RecoveryDetail {
     }
     return TD::kTornRecord;
   }
-
   static DiscardedTailSummary ScanDiscardedTail(const RecoveryManager& rm,
                                                 lsn_t valid_end,
                                                 lsn_t on_disk) {
@@ -1019,7 +983,6 @@ struct RecoveryDetail {
     }
     return s;
   }
-
   template <class SegRes, class ScanSeg, class OnFinishSeg, class FixupMid>
   static Status RunBatchedSegments(const RecoveryManager& rm, size_t first_seg,
                                    size_t num_segs, size_t batch_segs,
@@ -1104,7 +1067,6 @@ struct RecoveryDetail {
     }
     return Status::kSuccess;
   }
-
   // Lean proof:
   // lean/TinylambOpt/ResearchProofs/RestartRaces/Goal_Recovery_DestroySummary.lean
   static Status RunPass1(const RecoveryManager& rm, lsn_t scan_start,
@@ -1211,7 +1173,6 @@ struct RecoveryDetail {
           return Status::kSuccess;
         });
   }
-
   static Status RunPass2(const RecoveryManager& rm, lsn_t scan_start,
                          lsn_t filesize, size_t single_buf,
                          const CompactTxnBitmap& committed) {
@@ -1554,7 +1515,6 @@ Status RecoveryManager::RecoverFrom(lsn_t checkpoint_lsn,
     }
     const lsn_t scan_start = std::max(anchor, log_start);
     recovery_anchor_lsn_ = scan_start;
-
     CompactTxnBitmap committed_txns;
     RecoveryMetaCharge destroy_meta{"destroy-floor bookkeeping"};
     DestroyMap global_destroy_max;

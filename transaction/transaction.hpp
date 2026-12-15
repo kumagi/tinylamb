@@ -1,19 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #ifndef TINYLAMB_TRANSACTION_HPP
 #define TINYLAMB_TRANSACTION_HPP
 
@@ -67,9 +52,9 @@ class TransactionWriteSet final {
   [[nodiscard]] bool contains(const value_type& value) const;
   [[nodiscard]] bool IsDiskSpilled() const noexcept { return disk_spilled_; }
   bool TryInsert(const value_type& value,
-                 const std::shared_ptr<SpillStore>& spill_store,
-                 size_t max_in_memory_entries, uint64_t* spilled_bytes_out,
-                 bool* initial_spill_out, Status* error_out = nullptr);
+                 const std::shared_ptr<SpillStore>& store, size_t max_entries,
+                 uint64_t* spilled_bytes, bool* initial_spill,
+                 Status* error_out = nullptr);
   size_type erase(const value_type& value);
   size_type erase_if(const std::function<bool(const RowPosition&)>& predicate);
   Status ForEach(const std::function<Status(const RowPosition&)>& fn);
@@ -82,16 +67,15 @@ class TransactionWriteSet final {
   static constexpr size_t kEntryChargeBytes = 40, kSpillBufferBytes = 8192,
                           kSpillTailCapacity = 1024;
   void MoveFrom(TransactionWriteSet&& o) noexcept;
-  Status FlushTailToWriter(uint64_t* spilled_bytes_out);
   struct Less {
     bool operator()(const RowPosition& a, const RowPosition& b) const noexcept {
       return a.page_id != b.page_id ? a.page_id < b.page_id : a.slot < b.slot;
     }
   };
-  std::vector<RowPosition> small_{}, spill_tail_{};
-  std::unordered_set<RowPosition> spill_{};
-  std::shared_ptr<SpillStore> spill_store_{};
-  std::unique_ptr<SpillSegmentWriter> segment_writer_{};
+  std::vector<RowPosition> small_, spill_tail_;
+  std::unordered_set<RowPosition> spill_;
+  std::shared_ptr<SpillStore> spill_store_;
+  std::unique_ptr<SpillSegmentWriter> segment_writer_;
   uint64_t spill_segment_id_{0};
   ProcessMemoryCharge mem_charge_{MemoryPoolKind::kTx, 0, false};
   size_t total_count_{0};
@@ -129,34 +113,32 @@ class Transaction final {
   Transaction& operator=(Transaction&& o) noexcept;
 
   void SetStatus(TransactionStatus status) {
-    status_.store(status, std::memory_order_relaxed);
+    status_.store(status, detail::kRlx);
   }
   void AddFinishHook(std::shared_ptr<TransactionFinishHook> hook);
   void FinalizeFinishHooks() noexcept;
   bool IsFinished() const {
-    const TransactionStatus s = status_.load(std::memory_order_relaxed);
+    const auto s = status_.load(detail::kRlx);
     return s == TransactionStatus::kCommitted ||
            s == TransactionStatus::kAborted;
   }
   [[nodiscard]] bool IsManagerAttached() const noexcept {
     return tm_ != nullptr;
   }
-  lsn_t PrevLSN() const { return prev_lsn_.load(std::memory_order_relaxed); }
-  lsn_t FirstLSN() const { return first_lsn_.load(std::memory_order_relaxed); }
+  lsn_t PrevLSN() const { return prev_lsn_.load(detail::kRlx); }
+  lsn_t FirstLSN() const { return first_lsn_.load(detail::kRlx); }
   [[nodiscard]] bool HasLogRecord() const {
-    return has_log_.load(std::memory_order_acquire);
+    return has_log_.load(detail::kAcq);
   }
   // End LSN (start + bytes) of latest WAL record; use for page stamps.
-  lsn_t PrevRecordEndLSN() const {
-    return prev_end_lsn_.load(std::memory_order_relaxed);
-  }
+  lsn_t PrevRecordEndLSN() const { return prev_end_lsn_.load(detail::kRlx); }
 
   // D4: running max of observed committed version durable LSNs.
   void RecordDurabilityDependence(lsn_t durable_lsn) const {
     detail::AtomicFetchMax(durability_dependence_, durable_lsn);
   }
   [[nodiscard]] lsn_t DurabilityDependence() const {
-    return durability_dependence_.load(std::memory_order_acquire);
+    return durability_dependence_.load(detail::kAcq);
   }
 
   bool AddReadSet(const RowPosition& rp);
@@ -164,10 +146,9 @@ class Transaction final {
     return AddWriteSetImpl(rp, true, std::nullopt);
   }
   [[nodiscard]] bool HasWriteSet(const RowPosition& rp) const {
-    if (write_set_.IsDiskSpilled() && tm_ != nullptr) {
-      return tm_->HoldsWriteIntent(*this, rp);
-    }
-    return write_set_.contains(rp);
+    return (write_set_.IsDiskSpilled() && tm_ != nullptr)
+               ? tm_->HoldsWriteIntent(*this, rp)
+               : write_set_.contains(rp);
   }
   [[nodiscard]] bool IsWalRereadMode() const noexcept {
     return wal_reread_mode_;
@@ -208,13 +189,11 @@ class Transaction final {
                               std::optional<std::string_view> before,
                               std::optional<std::string_view> after);
   bool CancelStagedVersion(const RowPosition& rp);
-  void MarkFailed() noexcept { failed_.store(true, std::memory_order_release); }
+  void MarkFailed() noexcept { failed_.store(true, detail::kRel); }
   [[nodiscard]] bool IsFailed() const noexcept {
-    return failed_.load(std::memory_order_acquire);
+    return failed_.load(detail::kAcq);
   }
-  void InvalidateVersionReadCache() {
-    write_epoch_.fetch_add(1, std::memory_order_release);
-  }
+  void InvalidateVersionReadCache() { write_epoch_.fetch_add(1, detail::kRel); }
 
   static void SetDefaultStatementTimeoutForTest(
       std::chrono::milliseconds timeout) noexcept;
@@ -222,21 +201,21 @@ class Transaction final {
   DefaultStatementTimeout() noexcept;
   void SetStatementTimeout(std::chrono::milliseconds timeout) noexcept;
   [[nodiscard]] std::chrono::milliseconds StatementTimeout() const noexcept {
-    const int64_t ms = statement_timeout_ms_.load(std::memory_order_acquire);
+    const int64_t ms = statement_timeout_ms_.load(detail::kAcq);
     return ms >= 0 ? std::chrono::milliseconds(ms) : DefaultStatementTimeout();
   }
   void BeginStatementTimer() noexcept;
   [[nodiscard]] bool HasStatementTimeout() const noexcept {
-    return statement_deadline_ns_.load(std::memory_order_acquire) != 0;
+    return statement_deadline_ns_.load(detail::kAcq) != 0;
   }
   [[nodiscard]] int64_t StatementDeadlineNs() const noexcept {
-    return statement_deadline_ns_.load(std::memory_order_acquire);
+    return statement_deadline_ns_.load(detail::kAcq);
   }
   [[nodiscard]] Status CheckStatementTimeout() const noexcept;
   // Async-signal-safe cancellation trigger.
   void Cancel() noexcept;
   [[nodiscard]] bool IsCanceled() const noexcept {
-    return canceled_.load(std::memory_order_acquire);
+    return canceled_.load(detail::kAcq);
   }
   [[nodiscard]] std::shared_ptr<const std::atomic<bool>>
   CancelSignal() noexcept;
@@ -347,10 +326,10 @@ class Transaction final {
                : tm_->WaitForAllIndexReservationsDrain(txn_id_, limit, this);
   }
   void NoteIndexReservationDrainExhausted() const noexcept {
-    index_drain_exhausted_.fetch_add(1, std::memory_order_relaxed);
+    index_drain_exhausted_.fetch_add(1, detail::kRlx);
   }
   bool ConsumeIndexReservationDrainExhausted() const noexcept {
-    return index_drain_exhausted_.exchange(0, std::memory_order_relaxed) != 0;
+    return index_drain_exhausted_.exchange(0, detail::kRlx) != 0;
   }
   void MarkIndexKeysChanged(
       page_id_t index_root,
@@ -363,28 +342,26 @@ class Transaction final {
                : std::optional<std::vector<std::string>>(std::in_place);
   }
   [[nodiscard]] bool IsReadOnly() const { return read_only_; }
-  void Wound() noexcept { wounded_.store(true, std::memory_order_release); }
+  void Wound() noexcept { wounded_.store(true, detail::kRel); }
   [[nodiscard]] bool IsWounded() const noexcept {
-    return wounded_.load(std::memory_order_acquire);
+    return wounded_.load(detail::kAcq);
   }
   void MarkAbortStarted() noexcept;
   [[nodiscard]] bool IsAbortStarted() const noexcept {
-    return abort_started_ns_.load(std::memory_order_acquire) != 0;
+    return abort_started_ns_.load(detail::kAcq) != 0;
   }
   [[nodiscard]] int64_t AbortStartedNs() const noexcept {
-    return abort_started_ns_.load(std::memory_order_acquire);
+    return abort_started_ns_.load(detail::kAcq);
   }
-  void MarkCatalogDirty() noexcept {
-    catalog_dirty_.store(true, std::memory_order_release);
-  }
+  void MarkCatalogDirty() noexcept { catalog_dirty_.store(true, detail::kRel); }
   [[nodiscard]] bool IsCatalogDirty() const noexcept {
-    return catalog_dirty_.load(std::memory_order_acquire);
+    return catalog_dirty_.load(detail::kAcq);
   }
   void DebugSetPhase(const char* phase) const noexcept {
-    debug_phase_.store(phase, std::memory_order_relaxed);
+    debug_phase_.store(phase, detail::kRlx);
   }
   void DebugSetTid(int64_t tid) noexcept {
-    debug_tid_.store(tid, std::memory_order_relaxed);
+    debug_tid_.store(tid, detail::kRlx);
   }
   [[nodiscard]] bool NoWaitForConflicts() const {
     return tm_ != nullptr && tm_->GetDeadlockPolicy() ==
@@ -421,57 +398,54 @@ class Transaction final {
   Status Abort();
 
   StatusOr<lsn_t> AppendLog(const LogRecord& lr);
-  StatusOr<lsn_t> AppendLog(LogRecord&& lr) {
-    return AppendLogImpl(std::move(lr));
-  }
+  StatusOr<lsn_t> AppendLog(LogRecord&& record);
 
   StatusOr<lsn_t> InsertLog(page_id_t pid, slot_t slot, std::string_view redo) {
     return AppendLog(
-        LogRecord::InsertingLogRecord(prev_lsn_, txn_id_, pid, slot, redo));
+        LogRecord::InsertingLogRecord(0, txn_id_, pid, slot, redo));
   }
   StatusOr<OutOfLineValueId> WriteOutOfLineValue(std::string_view payload);
   [[nodiscard]] TxnOutOfLineResolver MakeOutOfLineResolver() const;
   [[nodiscard]] OutOfLineStore* OutOfLineStorePtr() const noexcept;
   StatusOr<lsn_t> UpdateLog(page_id_t pid, slot_t slot, std::string_view redo,
                             std::string_view undo) {
-    return AppendLog(LogRecord::UpdatingLogRecord(prev_lsn_, txn_id_, pid, slot,
-                                                  redo, undo));
+    return AppendLog(
+        LogRecord::UpdatingLogRecord(0, txn_id_, pid, slot, redo, undo));
   }
   StatusOr<lsn_t> AppendPhysicalUpdateCompensation(page_id_t pid, slot_t slot,
                                                    std::string_view redo) {
-    return AppendLog(LogRecord::CompensateUpdatingLogRecord(prev_lsn_, txn_id_,
-                                                            pid, slot, redo));
+    return AppendLog(
+        LogRecord::CompensateUpdatingLogRecord(0, txn_id_, pid, slot, redo));
   }
   StatusOr<lsn_t> DeleteLog(page_id_t pid, slot_t slot, std::string_view undo) {
-    return AppendLog(
-        LogRecord::DeletingLogRecord(prev_lsn_, txn_id_, pid, slot, undo));
+    return AppendLog(LogRecord::DeletingLogRecord(0, txn_id_, pid, slot, undo));
   }
   StatusOr<lsn_t> SetRowPageNextLog(page_id_t pid, page_id_t redo,
                                     page_id_t undo) {
-    return AppendLog(LogRecord::SetRowPageNextLogRecord(prev_lsn_, txn_id_, pid,
-                                                        redo, undo));
+    return AppendLog(
+        LogRecord::SetRowPageNextLogRecord(0, txn_id_, pid, redo, undo));
   }
   StatusOr<lsn_t> SetRowPagePrevLog(page_id_t pid, page_id_t redo,
                                     page_id_t undo) {
-    return AppendLog(LogRecord::SetRowPagePrevLogRecord(prev_lsn_, txn_id_, pid,
-                                                        redo, undo));
+    return AppendLog(
+        LogRecord::SetRowPagePrevLogRecord(0, txn_id_, pid, redo, undo));
   }
   StatusOr<lsn_t> LsmPutLog(page_id_t root, std::string_view key,
                             std::string_view value,
                             std::string_view prev_value = {},
                             bool had_prev = false) {
-    return AppendLog(LogRecord::LsmPutLogRecord(prev_lsn_, txn_id_, root, key,
-                                                value, prev_value, had_prev));
+    return AppendLog(LogRecord::LsmPutLogRecord(0, txn_id_, root, key, value,
+                                                prev_value, had_prev));
   }
   StatusOr<lsn_t> LsmPutBatchLog(page_id_t root, std::string_view suffix,
                                  const std::vector<std::string>& prefixes);
   StatusOr<lsn_t> LsmDeleteLog(page_id_t root, std::string_view key,
                                std::string_view prev_value = {}) {
-    return AppendLog(LogRecord::LsmDeleteLogRecord(prev_lsn_, txn_id_, root,
-                                                   key, prev_value));
+    return AppendLog(
+        LogRecord::LsmDeleteLogRecord(0, txn_id_, root, key, prev_value));
   }
   StatusOr<lsn_t> LsmDestroyLog(page_id_t root) {
-    return AppendLog(LogRecord::LsmDestroyLogRecord(prev_lsn_, txn_id_, root));
+    return AppendLog(LogRecord::LsmDestroyLogRecord(0, txn_id_, root));
   }
 
   bool FindPendingLsmWrite(page_id_t root, std::string_view key,
@@ -489,14 +463,13 @@ class Transaction final {
                : tm_->ReserveIndexUndoBytes(*this, pid, bytes);
   }
   StatusOr<lsn_t> AllocatePageLog(page_id_t page_id, PageType new_page_type) {
-    return AppendLog(LogRecord::AllocatePageLogRecord(prev_lsn_, txn_id_,
-                                                      page_id, new_page_type));
+    return AppendLog(
+        LogRecord::AllocatePageLogRecord(0, txn_id_, page_id, new_page_type));
   }
   StatusOr<lsn_t> DestroyPageLog(
       page_id_t page_id, PageType /*old_page_type*/ = PageType::kUnknown,
       std::string_view /*old_page_body*/ = {}) {
-    return AppendLog(
-        LogRecord::DestroyPageLogRecord(prev_lsn_, txn_id_, page_id));
+    return AppendLog(LogRecord::DestroyPageLogRecord(0, txn_id_, page_id));
   }
 
   [[nodiscard]] Status CommitWait() const;
@@ -554,13 +527,10 @@ class Transaction final {
   };
   VersionCacheShard& ThreadShard();
   [[nodiscard]] static uint64_t NextShardEpoch() noexcept;
-  [[nodiscard]] bool CacheEntryCurrent(uint64_t entry_epoch) const {
-    return entry_epoch == write_epoch_.load(std::memory_order_acquire);
-  }
 
  public:
   [[nodiscard]] uint64_t WriteEpoch() const {
-    return write_epoch_.load(std::memory_order_acquire);
+    return write_epoch_.load(detail::kAcq);
   }
   [[nodiscard]] size_t VersionReadCacheBytesForTest();
   [[nodiscard]] bool HasPendingWalStateForTest() const noexcept;
@@ -580,9 +550,9 @@ class Transaction final {
   mutable std::atomic<const char*> debug_phase_{nullptr};
   std::atomic<int64_t> debug_tid_{0}, statement_timeout_ms_{-1},
       statement_deadline_ns_{0};
-  std::vector<page_id_t> recycled_page_allocations_{}, mutated_index_roots_{};
-  std::vector<std::pair<page_id_t, uint64_t>> index_undo_reservations_{};
-  std::vector<LogRecord> staged_records_{};
+  std::vector<page_id_t> recycled_page_allocations_, mutated_index_roots_;
+  std::vector<std::pair<page_id_t, uint64_t>> index_undo_reservations_;
+  std::vector<LogRecord> staged_records_;
   ProcessMemoryCharge staged_charge_{MemoryPoolKind::kTx, 0, /*forced=*/false};
 
   static constexpr size_t kPendingLsmBlockSlots = 256, kMaxPendingLsmRuns = 16;
@@ -598,7 +568,6 @@ class Transaction final {
     std::shared_ptr<SpillStore> store;
     SpillStore::LifetimeTokenHandle store_alive;
     SpillSegmentId segment_id{kInvalidSpillSegmentId};
-
     SpilledSegmentHandle(std::shared_ptr<SpillStore> s, SpillSegmentId id);
     SpilledSegmentHandle(const SpilledSegmentHandle&) = delete;
     SpilledSegmentHandle& operator=(const SpilledSegmentHandle&) = delete;
@@ -626,7 +595,6 @@ class Transaction final {
       std::vector<lsn_t>().swap(own_lsns_inline);
       std::vector<PendingLsmSlot>().swap(lsm_inline);
     }
-
     bool degraded{false};
     size_t own_lsn_inline_cap{64}, lsm_inline_cap{128},
         spill_writer_buf_bytes{512};
@@ -663,55 +631,39 @@ class Transaction final {
     std::vector<std::string_view> batch_prefixes_scratch_;
   };
 
-  [[nodiscard]] static constexpr bool IsWalPayloadType(LogType type) noexcept {
+  static constexpr bool IsWalPayloadType(LogType type) noexcept {
     return type != LogType::kBegin && type != LogType::kCommit &&
            type != LogType::kAbort && type != LogType::kBeginCheckpoint &&
            type != LogType::kEndCheckpoint && type != LogType::kValueChunk &&
            type != LogType::kValueSeal;
   }
-  [[nodiscard]] static uint64_t HashPendingLsmKey(
-      page_id_t root, std::string_view key) noexcept;
-  [[nodiscard]] static uint64_t HashPendingLsmSplitKey(
-      page_id_t root, std::string_view prefix,
-      std::string_view suffix) noexcept;
-  static void AppendRecordToPendingWalStateLocked(PendingWalState* pws,
-                                                  const LogRecord& record,
-                                                  lsn_t rec_lsn);
-  [[nodiscard]] static size_t ComputePendingWalResidentBytesLocked(
-      const PendingWalState& pws) noexcept;
-  static StatusOr<SpilledLsmRun> CompactPendingLsmRuns(
-      const std::shared_ptr<SpillStore>& store,
-      const std::vector<SpilledLsmRun>& runs,
-      const std::vector<PendingLsmSlot>& sorted_tail, size_t writer_buf_bytes);
+  static uint64_t HashPendingLsmKey(page_id_t root,
+                                    std::string_view key) noexcept;
   static bool MatchPendingLsmWrite(const LogRecord& rec, page_id_t root,
                                    std::string_view key, std::string* value,
                                    bool* deleted);
-  static bool CollectMultiHashRunLsns(const SpilledLsmRun& run,
-                                      std::span<const uint64_t> hashes,
-                                      std::vector<PendingLsmSlot>* read_buf,
-                                      std::vector<lsn_t>* out);
-  void FlushPendingWalStateOutsideLock(bool need_own_flush, bool need_lsm_flush,
-                                       size_t wanted_charge_bytes) noexcept;
-  StatusOr<lsn_t> AppendLogImpl(LogRecord&& record);
+  void FlushPendingWalStateOutsideLock(bool need_own, bool need_lsm,
+                                       size_t wanted) noexcept;
+  bool TryFlushPendingWalState(bool need_own, bool need_lsm, size_t wanted);
 
-  std::unique_ptr<PendingWalState> pending_wal_state_{};
-  std::mutex finish_hooks_mu_{};
+  std::unique_ptr<PendingWalState> pending_wal_state_;
+  std::mutex finish_hooks_mu_;
   std::vector<std::shared_ptr<TransactionFinishHook>> finish_hooks_;
-  std::string serialization_scratch_{};
+  std::string serialization_scratch_;
   // Never moved: active_transactions_ may briefly point to a moved-from txn.
-  mutable std::mutex chain_mu_{};
-  std::unordered_set<RowPosition> read_set_{};
+  mutable std::mutex chain_mu_;
+  std::unordered_set<RowPosition> read_set_;
   struct LayoutGenerationCheck {
     std::shared_ptr<TableIncarnation> incarnation;
     uint64_t expected_generation{0};
   };
-  std::vector<std::weak_ptr<TableIncarnation>> mutated_incarnations_{};
-  std::vector<LayoutGenerationCheck> layout_generation_checks_{};
-  std::vector<std::shared_ptr<TableIncarnation>> live_incarnation_checks_{};
+  std::vector<std::weak_ptr<TableIncarnation>> mutated_incarnations_;
+  std::vector<LayoutGenerationCheck> layout_generation_checks_;
+  std::vector<std::shared_ptr<TableIncarnation>> live_incarnation_checks_;
   std::unordered_map<std::thread::id, std::unique_ptr<VersionCacheShard>>
-      version_read_caches_{};
-  TransactionWriteSet write_set_{};
-  std::shared_ptr<SpillStore> write_set_spill_store_{};
+      version_read_caches_;
+  TransactionWriteSet write_set_;
+  std::shared_ptr<SpillStore> write_set_spill_store_;
   mutable std::atomic<uint32_t> index_drain_exhausted_{0};
   bool wal_reread_mode_{false}, read_only_{false};
   std::atomic<bool> has_log_{false}, finish_hooks_finalized_{false},

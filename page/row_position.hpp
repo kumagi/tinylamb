@@ -1,18 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_ROW_POSITION_HPP
 #define TINYLAMB_ROW_POSITION_HPP
@@ -33,13 +19,9 @@ struct RowPosition {
   RowPosition() = default;
   RowPosition(page_id_t pid, slot_t sl) : page_id(pid), slot(sl) {}
 
-  // The page where the row exists.
   page_id_t page_id = ~0LLU;
-
-  // n-th row in the page.  Written via static_cast: the naive `~slot_t{0}`
-  // promotes to int and every TU including this header warned about the
-  // narrowing conversion back to slot_t under -Wsign-conversion.
-  slot_t slot = static_cast<slot_t>(~0);
+  slot_t slot =
+      static_cast<slot_t>(~0);  // Avoids int-narrowing under -Wsign-conversion.
 
   [[nodiscard]] bool IsValid() const {
     return page_id != ~0LLU && slot != static_cast<slot_t>(~0);

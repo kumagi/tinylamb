@@ -1,18 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #include "common/platform/time_format.hpp"
 
@@ -376,18 +362,9 @@ const char* PortableStrptime(const char* rp, const char* fmt, struct tm* out,
   static constexpr std::array<const char*, 2> kAmPm = {"AM", "PM"};
   struct IntSpec {
     char spec;
-    int max_digits;
-    int min_val;
-    int max_val;
+    int max_digits, min_val, max_val;
     int std::tm::* field;
     int offset;
-    constexpr IntSpec(char s, int md, int lo, int hi, int std::tm::* f, int off)
-        : spec(s),
-          max_digits(md),
-          min_val(lo),
-          max_val(hi),
-          field(f),
-          offset(off) {}
   };
   static constexpr std::array<IntSpec, 13> kIntSpecs{
       {{'Y', 4, -9999, 9999, &std::tm::tm_year, -1900},
@@ -422,8 +399,7 @@ const char* PortableStrptime(const char* rp, const char* fmt, struct tm* out,
       ++fp;
     }
     if (const char* sub = SubFormatForSpec(*fp); sub != nullptr) {
-      rp = PortableStrptime(rp, sub, out, &state);
-      if (rp == nullptr) {
+      if ((rp = PortableStrptime(rp, sub, out, &state)) == nullptr) {
         return nullptr;
       }
       continue;
@@ -432,8 +408,8 @@ const char* PortableStrptime(const char* rp, const char* fmt, struct tm* out,
     for (const IntSpec& s : kIntSpecs) {
       if (s.spec == *fp) {
         int val = 0;
-        rp = ParseIntField(rp, s.max_digits, s.min_val, s.max_val, &val);
-        if (rp == nullptr) {
+        if ((rp = ParseIntField(rp, s.max_digits, s.min_val, s.max_val,
+                                &val)) == nullptr) {
           return nullptr;
         }
         if (s.field != nullptr) {
@@ -446,6 +422,9 @@ const char* PortableStrptime(const char* rp, const char* fmt, struct tm* out,
     if (handled_int) {
       continue;
     }
+    auto parse_int = [&](int md, int lo, int hi, int& val) {
+      return (rp = ParseIntField(rp, md, lo, hi, &val)) != nullptr;
+    };
     switch (*fp) {
       case '%':
         if (*rp++ != '%') {
@@ -457,8 +436,7 @@ const char* PortableStrptime(const char* rp, const char* fmt, struct tm* out,
         SkipSpaces(rp);
         break;
       case 'z':
-        rp = ParseOffset(rp, out);
-        if (rp == nullptr) {
+        if ((rp = ParseOffset(rp, out)) == nullptr) {
           return nullptr;
         }
         break;
@@ -468,8 +446,7 @@ const char* PortableStrptime(const char* rp, const char* fmt, struct tm* out,
       case 'y':
       case 'C': {
         int v = 0;
-        rp = ParseIntField(rp, 2, 0, 99, &v);
-        if (rp == nullptr) {
+        if (!parse_int(2, 0, 99, v)) {
           return nullptr;
         }
         if (*fp == 'y') {
@@ -503,8 +480,7 @@ const char* PortableStrptime(const char* rp, const char* fmt, struct tm* out,
       case 'l': {
         const bool twelve = (*fp == 'I' || *fp == 'l');
         int h = 0;
-        rp = ParseIntField(rp, 2, twelve ? 1 : 0, twelve ? 12 : 23, &h);
-        if (rp == nullptr) {
+        if (!parse_int(2, twelve ? 1 : 0, twelve ? 12 : 23, h)) {
           return nullptr;
         }
         out->tm_hour = (twelve && h == 12) ? 0 : h;
@@ -541,8 +517,7 @@ const char* PortableStrptime(const char* rp, const char* fmt, struct tm* out,
       }
       case 'u': {
         int u = 0;
-        rp = ParseIntField(rp, 1, 1, 7, &u);
-        if (rp == nullptr) {
+        if (!parse_int(1, 1, 7, u)) {
           return nullptr;
         }
         out->tm_wday = u % 7;

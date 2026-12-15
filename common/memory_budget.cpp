@@ -191,15 +191,10 @@ void OocQueryMetrics::RecordReclaim(size_t bytes) noexcept {
 }
 
 OocTelemetrySnapshot OocQueryMetrics::Snapshot() const noexcept {
-  return {
-      .op_peak_bytes = op_peak_bytes.load(kAcq),
-      .spill_bytes = spill_bytes.load(kAcq),
-      .spill_ops = spill_ops.load(kAcq),
-      .max_partition_depth = max_partition_depth.load(kAcq),
-      .skew_fallbacks = skew_fallbacks.load(kAcq),
-      .reclaim_calls = reclaim_calls.load(kAcq),
-      .reclaim_bytes = reclaim_bytes.load(kAcq),
-  };
+  return {op_peak_bytes.load(kAcq),  spill_bytes.load(kAcq),
+          spill_ops.load(kAcq),      max_partition_depth.load(kAcq),
+          skew_fallbacks.load(kAcq), reclaim_calls.load(kAcq),
+          reclaim_bytes.load(kAcq)};
 }
 
 OocQueryScope::OocQueryScope(OocQueryMetrics* metrics) noexcept
@@ -281,14 +276,14 @@ ProcessMemoryBudget::ComputeConfigFromEnv() noexcept {
     return cap > 0 ? std::min(fl, cap) : fl;
   };
   return {
-      .limit = lim,
-      .storage_limit = storage_lim,
-      .columnar_limit = columnar_lim,
-      .storage_floor = cap_floor(pcts[0], storage_lim),
-      .columnar_floor = cap_floor(pcts[1], columnar_lim),
-      .query_floor = PercentOf(soft, pcts[2]),
-      .tx_floor = PercentOf(soft, pcts[3]),
-      .emergency_limit = DefaultEmergencyLimit(lim),
+      lim,
+      storage_lim,
+      columnar_lim,
+      cap_floor(pcts[0], storage_lim),
+      cap_floor(pcts[1], columnar_lim),
+      PercentOf(soft, pcts[2]),
+      PercentOf(soft, pcts[3]),
+      DefaultEmergencyLimit(lim),
   };
 }
 
@@ -415,30 +410,21 @@ void ProcessMemoryBudget::ResetPeaks() noexcept {
 }
 
 void ProcessMemoryBudget::RecordOperatorPeakBytes(size_t bytes) noexcept {
-  NotifyTelemetry(telemetry_, [bytes](OocQueryMetrics& m) {
-    m.RecordOperatorPeakBytes(bytes);
-  });
+  NotifyTelemetry(telemetry_,
+                  [bytes](auto& m) { m.RecordOperatorPeakBytes(bytes); });
 }
-
 void ProcessMemoryBudget::RecordSpillBytes(size_t bytes) noexcept {
-  NotifyTelemetry(telemetry_,
-                  [bytes](OocQueryMetrics& m) { m.RecordSpillBytes(bytes); });
+  NotifyTelemetry(telemetry_, [bytes](auto& m) { m.RecordSpillBytes(bytes); });
 }
-
 void ProcessMemoryBudget::RecordPartitionDepth(uint32_t depth) noexcept {
-  NotifyTelemetry(telemetry_, [depth](OocQueryMetrics& m) {
-    m.RecordPartitionDepth(depth);
-  });
+  NotifyTelemetry(telemetry_,
+                  [depth](auto& m) { m.RecordPartitionDepth(depth); });
 }
-
 void ProcessMemoryBudget::RecordSkewFallback() noexcept {
-  NotifyTelemetry(telemetry_,
-                  [](OocQueryMetrics& m) { m.RecordSkewFallback(); });
+  NotifyTelemetry(telemetry_, [](auto& m) { m.RecordSkewFallback(); });
 }
-
 void ProcessMemoryBudget::RecordReclaim(size_t bytes) noexcept {
-  NotifyTelemetry(telemetry_,
-                  [bytes](OocQueryMetrics& m) { m.RecordReclaim(bytes); });
+  NotifyTelemetry(telemetry_, [bytes](auto& m) { m.RecordReclaim(bytes); });
 }
 
 OocTelemetrySnapshot ProcessMemoryBudget::TelemetrySnapshot() const noexcept {
@@ -450,8 +436,7 @@ uint64_t ProcessMemoryBudget::SampledRssBytes(
   if (!check_rss_pressure_.load(kAcq)) {
     return 0;
   }
-  static thread_local uint64_t tl_epoch = 0;
-  static thread_local uint64_t tl_tick = 0;
+  static thread_local uint64_t tl_epoch = 0, tl_tick = 0;
   const uint64_t epoch = rss_sample_epoch_.load(kAcq);
   if (tl_epoch != epoch) [[unlikely]] {
     tl_epoch = epoch;
@@ -459,13 +444,13 @@ uint64_t ProcessMemoryBudget::SampledRssBytes(
   }
   const uint64_t tick = tl_tick++;
   const uint64_t cached = last_rss_bytes_.load(kAcq);
-  bool need_refresh = force_refresh || cached == 0 || (tick & 255ULL) == 0;
-  int64_t now_ns = 0;
   auto read_ns = [] {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
   };
+  int64_t now_ns = 0;
+  bool need_refresh = force_refresh || cached == 0 || (tick & 255ULL) == 0;
   if (!need_refresh) {
     now_ns = read_ns();
     need_refresh = (now_ns - last_rss_ns_.load(kRlx)) >= 2'000'000LL;
@@ -772,14 +757,15 @@ bool ProcessMemoryBudget::TryReserveWithReclaim(MemoryPoolKind pool,
   size_t target = std::max(bytes, p_need);
   if (const size_t soft = SoftLimit(); soft > 0) {
     const size_t u = total_used_.load(kAcq);
-    const size_t prot = SumOtherPoolFloors(pool, true);
     target = std::max(
-        target, SatAdd(SatSub(u, soft) + SatSub(prot, SatSub(soft, u)), bytes));
+        target, SatAdd(SatSub(u, soft) + SatSub(SumOtherPoolFloors(pool, true),
+                                                SatSub(soft, u)),
+                       bytes));
   }
   if (check_rss_pressure_.load(kAcq)) {
     const size_t rss_soft = RssWarnLimit();
-    const uint64_t rss = rss_soft > 0 ? CachedRssBytes() : 0;
-    if (rss > rss_soft) {
+    if (const uint64_t rss = rss_soft > 0 ? CachedRssBytes() : 0;
+        rss > rss_soft) {
       target =
           std::max(target, SatAdd(static_cast<size_t>(rss - rss_soft), bytes));
     }

@@ -235,22 +235,19 @@ inline constexpr char kDefaultTrimCutset[] =
   size_t multi_count = 0;
   std::vector<std::string_view> overflow;
   for (size_t i = 0; i < cutset.size();) {
-    const size_t len =
+    const size_t lo =
         std::min(Utf8SequenceLength(static_cast<unsigned char>(cutset[i])),
                  cutset.size() - i);
-    const std::string_view pt = cutset.substr(i, len);
+    const std::string_view pt = cutset.substr(i, lo);
     if (pt.size() == 1) {
       const auto b = static_cast<unsigned char>(pt[0]);
       single_bits[b >> 6] |= uint64_t{1} << (b & 63U);
     } else if (multi_count < multi_points.size()) {
       multi_points[multi_count++] = pt;
     } else {
-      if (overflow.empty()) {
-        overflow.reserve(16);
-      }
       overflow.push_back(pt);
     }
-    i += len;
+    i += lo;
   }
   const auto in_cutset = [&](std::string_view pt) -> bool {
     if (pt.size() == 1) {

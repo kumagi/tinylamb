@@ -29,6 +29,12 @@ void IncSat(size_t& target, size_t delta) noexcept {
   target += std::min(delta, std::numeric_limits<size_t>::max() - target);
 }
 
+void SortUniqueKeys(std::vector<int64_t>& keys) {
+  std::ranges::sort(keys);
+  const auto last = std::ranges::unique(keys);
+  keys.erase(last.begin(), last.end());
+}
+
 bool SetDenseBit(std::vector<uint64_t>& bits, int64_t lo,
                  int64_t key) noexcept {
   const auto off = static_cast<uint64_t>(key) - static_cast<uint64_t>(lo);
@@ -162,9 +168,7 @@ ExactSetRuntimeFilter::ExactSetRuntimeFilter(
     bool skip_hash_table)
     : keys_(std::move(sorted_distinct_keys)) {
   if (!already_sorted_unique) {
-    std::ranges::sort(keys_);
-    const auto last = std::ranges::unique(keys_);
-    keys_.erase(last.begin(), last.end());
+    SortUniqueKeys(keys_);
   }
   const size_t max_slots = std::bit_floor(table_.max_size());
   if (skip_hash_table || keys_.empty() ||
@@ -233,16 +237,18 @@ size_t BloomRuntimeFilter::BitsForKeys(size_t distinct_keys) {
 }
 
 void BloomRuntimeFilter::ValidateOrDisable(bool clear_owned) {
-  if (!std::has_single_bit(bit_count_) || bits_view_.size() * 64 < bit_count_) {
-    if (clear_owned) {
-      std::vector<uint64_t>().swap(bits_);
-    }
-    bits_view_ = {};
-    bit_count_ = 0;
-    nominal_bit_count_ = 0;
-    mask_ = 0;
-    disabled_ = true;
+  if (std::has_single_bit(bit_count_) && bits_view_.size() * 64 >= bit_count_) {
+    mask_ = bit_count_ - 1;
+    return;
   }
+  if (clear_owned) {
+    std::vector<uint64_t>().swap(bits_);
+  }
+  bits_view_ = {};
+  bit_count_ = 0;
+  nominal_bit_count_ = 0;
+  mask_ = 0;
+  disabled_ = true;
 }
 
 BloomRuntimeFilter::BloomRuntimeFilter(std::vector<uint64_t> bits,
@@ -252,8 +258,7 @@ BloomRuntimeFilter::BloomRuntimeFilter(std::vector<uint64_t> bits,
       bits_view_(bits_),
       bit_count_(bit_count),
       distinct_keys_(distinct_keys),
-      nominal_bit_count_(nominal_bit_count),
-      mask_(bit_count > 0 ? bit_count - 1 : 0) {
+      nominal_bit_count_(nominal_bit_count) {
   ValidateOrDisable(true);
 }
 
@@ -263,8 +268,7 @@ BloomRuntimeFilter::BloomRuntimeFilter(std::span<const uint64_t> borrowed_bits,
     : bits_view_(borrowed_bits),
       bit_count_(bit_count),
       distinct_keys_(distinct_keys),
-      nominal_bit_count_(nominal_bit_count),
-      mask_(bit_count > 0 ? bit_count - 1 : 0) {
+      nominal_bit_count_(nominal_bit_count) {
   ValidateOrDisable(false);
 }
 
@@ -350,50 +354,38 @@ void RuntimeFilterGroup::AnalyzeParts(bool collect_bloom_and_dff,
   const BlockedBloomRuntimeFilter* single_blocked = nullptr;
   const DynamicFlatRuntimeFilter* single_dff = nullptr;
   for (const auto& part : parts_) {
-    switch (part->Kind()) {
-      case RuntimeFilterKind::kRejectAll:
-        reject_all_ = true;
-        ++non_minmax;
-        break;
-      case RuntimeFilterKind::kMinMax:
-        if (update_bounds) {
-          const auto& mm = dynamic_cast<const MinMaxRuntimeFilter&>(*part);
-          IntersectBounds(mm.Lo(), mm.Hi());
-        }
-        break;
-      case RuntimeFilterKind::kExactSet: {
-        ++non_minmax;
-        const auto& keys =
-            dynamic_cast<const ExactSetRuntimeFilter&>(*part).Keys();
-        if (exact_keys_ == nullptr || keys.size() < exact_keys_->size()) {
-          exact_keys_ = &keys;
-        }
-        if (update_bounds) {
-          keys.empty() ? (void)(reject_all_ = true)
-                       : IntersectBounds(keys.front(), keys.back());
-        }
-        break;
+    const auto kind = part->Kind();
+    if (kind != RuntimeFilterKind::kMinMax) {
+      ++non_minmax;
+    }
+    if (kind == RuntimeFilterKind::kRejectAll) {
+      reject_all_ = true;
+    } else if (kind == RuntimeFilterKind::kMinMax && update_bounds) {
+      const auto& mm = dynamic_cast<const MinMaxRuntimeFilter&>(*part);
+      IntersectBounds(mm.Lo(), mm.Hi());
+    } else if (kind == RuntimeFilterKind::kExactSet) {
+      const auto& keys =
+          dynamic_cast<const ExactSetRuntimeFilter&>(*part).Keys();
+      if (exact_keys_ == nullptr || keys.size() < exact_keys_->size()) {
+        exact_keys_ = &keys;
       }
-      case RuntimeFilterKind::kBloom:
-        ++non_minmax;
-        if (collect_bloom_and_dff) {
-          if (const auto* bb =
-                  dynamic_cast<const BlockedBloomRuntimeFilter*>(part.get());
-              bb != nullptr && !bb->disabled() && !bb->Blocks().empty()) {
-            single_blocked = bb;
-          }
-        }
-        break;
-      case RuntimeFilterKind::kDynamicFlat:
-        ++non_minmax;
-        if (collect_bloom_and_dff) {
-          if (const auto* df =
-                  dynamic_cast<const DynamicFlatRuntimeFilter*>(part.get());
-              df != nullptr && df->RawFilter() != nullptr) {
-            single_dff = df;
-          }
-        }
-        break;
+      if (update_bounds) {
+        keys.empty() ? (void)(reject_all_ = true)
+                     : IntersectBounds(keys.front(), keys.back());
+      }
+    } else if (kind == RuntimeFilterKind::kBloom && collect_bloom_and_dff) {
+      if (const auto* bb =
+              dynamic_cast<const BlockedBloomRuntimeFilter*>(part.get());
+          bb != nullptr && !bb->disabled() && !bb->Blocks().empty()) {
+        single_blocked = bb;
+      }
+    } else if (kind == RuntimeFilterKind::kDynamicFlat &&
+               collect_bloom_and_dff) {
+      if (const auto* df =
+              dynamic_cast<const DynamicFlatRuntimeFilter*>(part.get());
+          df != nullptr && df->RawFilter() != nullptr) {
+        single_dff = df;
+      }
     }
   }
   if (!collect_bloom_and_dff || reject_all_ || non_minmax != 1) {
@@ -490,13 +482,8 @@ void RuntimeFilterGroup::EnableDynamicBypass(
 
 uint64_t RuntimeFilterGroup::DynamicBypassSavedProbes() const noexcept {
   uint64_t total = adaptive_bypass_saved_.load(kRlx);
-  if (const uint64_t gid = bypass_group_id_.load(kAcq); gid != 0) {
-    const auto& slot =
-        ThreadSlots<ThreadBypassSlot,
-                    kThreadBypassSlots>()[gid & (kThreadBypassSlots - 1)];
-    if (slot.group_id == gid) {
-      total += slot.pending;
-    }
+  if (const auto* slot = ActiveSlot<ThreadBypassSlot, kThreadBypassSlots>()) {
+    total += slot->pending;
   }
   return total;
 }
@@ -504,14 +491,9 @@ uint64_t RuntimeFilterGroup::DynamicBypassSavedProbes() const noexcept {
 double RuntimeFilterGroup::ObservedPassRate() const noexcept {
   uint64_t p = adaptive_probed_.load(kRlx);
   uint64_t pass = adaptive_passed_.load(kRlx);
-  if (const uint64_t gid = bypass_group_id_.load(kAcq); gid != 0) {
-    const auto& slot =
-        ThreadSlots<ThreadSampleSlot,
-                    kThreadSampleSlots>()[gid & (kThreadSampleSlots - 1)];
-    if (slot.group_id == gid) {
-      p += slot.probed;
-      pass += slot.passed;
-    }
+  if (const auto* slot = ActiveSlot<ThreadSampleSlot, kThreadSampleSlots>()) {
+    p += slot->probed;
+    pass += slot->passed;
   }
   return p == 0 ? -1.0 : static_cast<double>(pass) / static_cast<double>(p);
 }
@@ -658,46 +640,37 @@ std::string RuntimeFilterGroup::Describe() const {
          " bytes=" + std::to_string(MemoryBytes());
 }
 
-void RuntimeFilterBuilder::MaybeInitOverflowDff() {
-  if (overflow_dff_ != nullptr || overflow_dff_saturated_) {
-    return;
-  }
-  size_t max_bytes = DynamicFlatFilter::kDefaultMaxMemoryBytes;
-  if (const size_t proc_limit = ProcessMemoryBudget::Global().Limit();
-      proc_limit > 0) {
-    max_bytes = std::min<size_t>(max_bytes, proc_limit / 32);
-  }
-  if (!IsDynamicFlatFilterEnabled() || max_bytes < 4096) {
-    overflow_dff_saturated_ = true;
-    return;
-  }
-  overflow_dff_ = std::make_shared<DynamicFlatFilter>(
-      std::max<size_t>(max_tracked_keys_, 4096), max_bytes, true);
-  for (const int64_t prev : keys_) {
-    overflow_dff_->Insert(static_cast<uint64_t>(prev));
-    if (overflow_dff_->Saturated()) {
-      overflow_dff_saturated_ = true;
-      overflow_dff_.reset();
-      return;
-    }
-  }
-}
-
 bool RuntimeFilterBuilder::ObserveOverflowKey(int64_t key) {
   if (!enable_dynamic_flat_on_overflow_ || overflow_dff_saturated_) {
     return false;
   }
-  MaybeInitOverflowDff();
   if (overflow_dff_ == nullptr) {
-    return false;
+    size_t max_bytes = DynamicFlatFilter::kDefaultMaxMemoryBytes;
+    if (const size_t pl = ProcessMemoryBudget::Global().Limit(); pl > 0) {
+      max_bytes = std::min(max_bytes, pl / 32);
+    }
+    if (!IsDynamicFlatFilterEnabled() || max_bytes < 4096) {
+      overflow_dff_saturated_ = true;
+      return false;
+    }
+    overflow_dff_ = std::make_shared<DynamicFlatFilter>(
+        std::max<size_t>(max_tracked_keys_, 4096), max_bytes, true);
+    for (const int64_t prev : keys_) {
+      overflow_dff_->Insert(static_cast<uint64_t>(prev));
+      if (overflow_dff_->Saturated()) {
+        overflow_dff_saturated_ = true;
+        overflow_dff_.reset();
+        return false;
+      }
+    }
   }
   overflow_dff_->Insert(static_cast<uint64_t>(key));
-  if (overflow_dff_->Saturated()) {
-    overflow_dff_saturated_ = true;
-    overflow_dff_.reset();
-    return false;
+  if (!overflow_dff_->Saturated()) {
+    return true;
   }
-  return true;
+  overflow_dff_saturated_ = true;
+  overflow_dff_.reset();
+  return false;
 }
 
 void RuntimeFilterBuilder::Observe(int64_t key) {
@@ -787,9 +760,7 @@ std::shared_ptr<const RuntimeFilterGroup> RuntimeFilterBuilder::Build(
     return std::make_shared<const RuntimeFilterGroup>(std::move(parts));
   }
   std::vector<int64_t> distinct = keys_;
-  std::ranges::sort(distinct);
-  const auto last = std::ranges::unique(distinct);
-  distinct.erase(last.begin(), last.end());
+  SortUniqueKeys(distinct);
   if (distinct.size() <= max_exact_keys) {
     parts.push_back(
         std::make_unique<ExactSetRuntimeFilter>(std::move(distinct), true));

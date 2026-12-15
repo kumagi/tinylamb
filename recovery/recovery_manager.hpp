@@ -1,18 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_RECOVERY_MANAGER_HPP
 #define TINYLAMB_RECOVERY_MANAGER_HPP
@@ -96,8 +82,7 @@ class RecoveryManager {
       const std::function<void(lsn_t, LogRecord&, size_t)>& on_record,
       lsn_t* failed_lsn_out = nullptr,
       const Logger* fallback_logger = nullptr) const;
-  // Reads only ascending offsets in `lsns` (< `end_lsn`); returning false from
-  // `on_record` stops early with WalScanStep::kRecord.
+  // Reads only ascending offsets in `lsns` (< `end_lsn`); false stops early.
   [[nodiscard]] WalScanStep ReadWalRecordsAtLsns(
       std::span<const lsn_t> lsns, lsn_t end_lsn,
       const std::function<bool(lsn_t, LogRecord&, size_t)>& on_record,

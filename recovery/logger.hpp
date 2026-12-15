@@ -1,18 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_LOGGER_HPP
 #define TINYLAMB_LOGGER_HPP
@@ -50,8 +36,7 @@ class Logger final {
     uint64_t nanoseconds;
   };
   [[nodiscard]] SyncStats GetSyncStats() const {
-    // Seqlock: a single flush worker publishes count+ns as a pair; retry if a
-    // sync landed between the two loads so the ratio stays coherent.
+    // Seqlock pairs count+ns from the flush worker.
     for (;;) {
       const uint64_t before = sync_seq_.load(std::memory_order_acquire);
       if ((before & 1U) != 0) {
@@ -60,9 +45,6 @@ class Logger final {
       const SyncStats snapshot{// NOLINT(modernize-use-designated-initializers)
                                sync_count_.load(std::memory_order_relaxed),
                                sync_ns_.load(std::memory_order_relaxed)};
-      // Acquire fence pairs with the writer's release fence after the odd
-      // sequence bump, preventing the relaxed data loads from reordering past
-      // the closing sequence check on weakly ordered CPUs.
       std::atomic_thread_fence(std::memory_order_acquire);
       if (sync_seq_.load(std::memory_order_relaxed) == before) {
         return snapshot;
@@ -72,8 +54,8 @@ class Logger final {
 
   static constexpr size_t kMaxRecordSize =
       (size_t{16} << 20) - (size_t{64} << 10);
-  // WAL segment files: index 0 is `<logfile>`, others `<logfile>.<20-digit>`.
-  // Authoritative `segment_size` lives in `<logfile>.meta` once numbered.
+  // Segments: index 0 is `<logfile>`, others `<logfile>.<20-digit>`; size in
+  // `<logfile>.meta`.
   static constexpr size_t kDefaultLogSegmentSize = size_t{16} << 20;
   static constexpr size_t kDefaultReadAheadBytes = size_t{1} << 20;
   static constexpr uint64_t kMaxSegmentSize = uint64_t{1} << 40;  // 1 TiB
@@ -166,12 +148,9 @@ class Logger final {
     return dst_;
   }
 
-  // True once the worker thread gave up after a write error (e.g. ENOSPC,
-  // EIO). Every subsequent AddLog/WaitForDurable/Finish returns a failure.
   [[nodiscard]] bool Failed() const {
     return failed_.load(std::memory_order_acquire);
   }
-  // errno captured at the failing write; valid only when Failed().
   [[nodiscard]] int ErrorNumber() const {
     return error_number_.load(std::memory_order_acquire);
   }

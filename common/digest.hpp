@@ -77,8 +77,7 @@ class BlockDigestMixin {
     }
     size_t pos = 0;
     if (!buffer_.empty()) {
-      const size_t take =
-          std::min<size_t>(BlockSize - buffer_.size(), data.size());
+      const size_t take = std::min(BlockSize - buffer_.size(), data.size());
       buffer_.append(data.substr(0, take));
       pos = take;
       if (buffer_.size() == BlockSize) {
@@ -103,27 +102,25 @@ class BlockDigestMixin {
          BlockSize) +
         1;
     snap.Update({kPad.data(), pad_bytes});
-    auto append_word = [&](uint64_t val) {
-      for (size_t i = 0; i < sizeof(uint64_t); ++i) {
-        const size_t shift = (BigEndian ? (sizeof(uint64_t) - 1 - i) : i) * 8;
-        snap.buffer_.push_back(static_cast<char>((val >> shift) & 0xFF));
+    auto put_word = [&](auto& dst, size_t off, auto val) {
+      for (size_t i = 0; i < sizeof(val); ++i) {
+        const size_t sh = (BigEndian ? (sizeof(val) - 1 - i) : i) * 8;
+        dst[off + i] = static_cast<char>((val >> sh) & 0xFF);
       }
     };
+    const size_t tail = snap.buffer_.size();
+    snap.buffer_.resize(tail + sizeof(uint64_t) * (IsSha512 ? 2 : 1));
     if constexpr (IsSha512) {
-      append_word(len.high);
-      append_word(len.low);
+      put_word(snap.buffer_, tail, len.high);
+      put_word(snap.buffer_, tail + 8, len.low);
     } else {
-      append_word(len * 8);
+      put_word(snap.buffer_, tail, len * 8);
     }
     snap.Block(snap.buffer_.data());
     snap.buffer_.clear();
     std::string out(Words * sizeof(Word), '\0');
     for (size_t w = 0; w < Words; ++w) {
-      for (size_t i = 0; i < sizeof(Word); ++i) {
-        const size_t shift = (BigEndian ? (sizeof(Word) - 1 - i) : i) * 8;
-        out[(w * sizeof(Word)) + i] =
-            static_cast<char>((snap.h_[w] >> shift) & 0xFF);
-      }
+      put_word(out, w * sizeof(Word), snap.h_[w]);
     }
     return out;
   }

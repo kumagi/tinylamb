@@ -1,18 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_PAGE_HPP
 #define TINYLAMB_PAGE_HPP
@@ -47,17 +33,8 @@ class Page {
     recovery_lsn_ = 0;
     evicted_.store(false, std::memory_order_release);
     referenced_.store(false, std::memory_order_relaxed);
-    // A reused Page object must not inherit the previous generation's
-    // eviction state, nor a stale exclusive latch owner. Recovery and abort
-    // paths call PageInit without a PageRef, so a leftover thread id would
-    // make IsExclusivelyOwnedByCurrentThread() spuriously true and cause
-    // lock_page_if_needed to skip the content latch (data race).
-    // Note: accounted_*_bytes_ are owned by PageManager's ledger and are
-    // intentionally NOT reset here — resetting them without releasing the
-    // prior reservation would leak resident_bytes_ and ProcessMemoryBudget
-    // kStorage accounting. Fresh Pages default-initialize them to 0, and
-    // PageManager reconciles in-place re-initializations via
-    // AccountPageMemoryLocked().
+    // Must not inherit stale eviction/latch state. Keep accounted_*_bytes_
+    // (managed by PageManager's ledger).
     ClearExclusiveOwner();
     in_eviction_queue_ = false;
     body.row_page.Initialize();
@@ -91,21 +68,12 @@ class Page {
   }
   [[nodiscard]] page_id_t PageID() const { return page_id_; }
   [[nodiscard]] lsn_t PageLSN() const { return page_lsn_; }
-  // LSN fields are read by checkpoint liveness snapshots (max_dirty_lsn).
-  // Callers must hold the owning PageRef's latch while using these setters;
-  // the fields are deliberately plain (not atomic) and are not
-  // self-synchronized.
+  // Caller must hold PageRef latch while using setters.
   void SetPageLSN(lsn_t new_lsn) { page_lsn_ = new_lsn; }
   void SetRecLSN(lsn_t new_lsn) {
-    if (recovery_lsn_ == 0) {
-      recovery_lsn_ = new_lsn;
-    } else {
-      recovery_lsn_ = std::min(recovery_lsn_, new_lsn);
-    }
+    recovery_lsn_ =
+        recovery_lsn_ == 0 ? new_lsn : std::min(recovery_lsn_, new_lsn);
   }
-  // recLSN is monotonic (SetRecLSN keeps the minimum); no reset accessor.
-  // Note: integrity CRCs live on the serialized block (page_manager.cpp), not
-  // on the in-memory Page; there is no page-level SetChecksum API.
   [[nodiscard]] bool IsValid() const { return Type() == PageType::kRowPage; }
   [[nodiscard]] std::shared_mutex* Latch() const { return &latch_; }
   void SetExclusiveOwner(std::thread::id id) const {

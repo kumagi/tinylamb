@@ -31,21 +31,12 @@
 #include "common/platform/process.hpp"
 #include "common/query_parallelism.hpp"
 #include "common/statement_deadline.hpp"
+#include "common/string_util.hpp"
 #include "common/unwind_guard.hpp"
 
 namespace tinylamb {
 namespace parallel_work_detail {
 namespace {
-
-std::string_view TrimAscii(std::string_view text, bool first_line) noexcept {
-  if (first_line) {
-    text = text.substr(0, text.find('\n'));
-  }
-  const size_t lo = text.find_first_not_of(" \t\r");
-  return lo == std::string_view::npos
-             ? std::string_view{}
-             : text.substr(lo, text.find_last_not_of(" \t\r") - lo + 1);
-}
 
 template <typename T>
 bool ParsePositiveInt(std::string_view sv, T& out) noexcept {
@@ -62,24 +53,21 @@ size_t CeilQuotaToCpus(uint64_t quota, uint64_t period) noexcept {
   }
   const uint64_t whole = quota / period;
   const uint64_t cpus =
-      whole +
-      (quota % period != 0 && whole < std::numeric_limits<uint64_t>::max() ? 1
-                                                                           : 0);
-  return cpus == 0 ? 1
-                   : static_cast<size_t>(std::min<uint64_t>(
-                         cpus, std::numeric_limits<size_t>::max()));
+      whole + (quota % period != 0 && whole < UINT64_MAX ? 1ULL : 0ULL);
+  return std::max<size_t>(1, static_cast<size_t>(std::min<uint64_t>(
+                                 cpus, std::numeric_limits<size_t>::max())));
 }
 
 }  // namespace
 
 size_t ParseCgroupV2CpuMax(std::string_view text) noexcept {
-  const std::string_view line = TrimAscii(text, true);
+  const auto line = TrimAsciiWhitespace(text.substr(0, text.find('\n')));
   const size_t sep = std::min(line.size(), line.find_first_of(" \t"));
-  const std::string_view quota_sv = line.substr(0, sep);
+  const auto quota_sv = line.substr(0, sep);
   uint64_t quota = 0;
   uint64_t period = 0;
   return quota_sv != "max" && ParsePositiveInt(quota_sv, quota) &&
-                 ParsePositiveInt(TrimAscii(line.substr(sep), false), period)
+                 ParsePositiveInt(TrimAsciiWhitespace(line.substr(sep)), period)
              ? CeilQuotaToCpus(quota, period)
              : 0;
 }
@@ -88,8 +76,12 @@ size_t ParseCgroupV1CpuQuota(std::string_view quota_text,
                              std::string_view period_text) noexcept {
   int64_t quota = 0;
   int64_t period = 0;
-  return (ParsePositiveInt(TrimAscii(quota_text, true), quota) &&
-          ParsePositiveInt(TrimAscii(period_text, true), period))
+  return ParsePositiveInt(
+             TrimAsciiWhitespace(quota_text.substr(0, quota_text.find('\n'))),
+             quota) &&
+                 ParsePositiveInt(TrimAsciiWhitespace(period_text.substr(
+                                      0, period_text.find('\n'))),
+                                  period)
              ? CeilQuotaToCpus(static_cast<uint64_t>(quota),
                                static_cast<uint64_t>(period))
              : 0;
@@ -198,7 +190,7 @@ size_t ConfiguredMaxThreads() noexcept {
     if (const char* raw = platform::GetEnv("TINYLAMB_MAX_THREADS");
         raw != nullptr && raw[0] != '\0') {
       if (size_t parsed = 0; parallel_work_detail::ParsePositiveInt(
-              parallel_work_detail::TrimAscii(raw, false), parsed)) {
+              TrimAsciiWhitespace(raw), parsed)) {
         val = std::min<size_t>(parsed, kHardMaxPoolWorkers);
       }
     }

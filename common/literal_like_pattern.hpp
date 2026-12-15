@@ -180,14 +180,11 @@ struct CompiledLikePattern {
     for (size_t i = 0; i < pattern.size(); ++i) {
       const char ch = pattern[i];
       if (ch == '%') {
-        if (!saw_pct && segs.back().empty()) {
-          lead_pct = true;
-        }
-        saw_pct = true;
+        lead_pct |= (!saw_pct && segs.back().empty());
+        saw_pct = prev_pct = true;
         if (!segs.back().empty()) {
           segs.emplace_back();
         }
-        prev_pct = true;
         continue;
       }
       prev_pct = false;
@@ -210,11 +207,8 @@ struct CompiledLikePattern {
       segs.pop_back();
     }
     if (!saw_pct) {
-      if (!out.has_underscore) {
-        out.head_literal = TokensToString(segs[0]);
-      } else {
-        out.head_wild = std::move(segs[0]);
-      }
+      out.has_underscore ? (void)(out.head_wild = std::move(segs[0]))
+                         : (void)(out.head_literal = TokensToString(segs[0]));
       return out;
     }
     if (segs.size() == 1 && segs[0].empty()) {
@@ -243,8 +237,8 @@ struct CompiledLikePattern {
         out.interior_literals.push_back(TokensToString(segs[k]));
       }
     } else {
-      auto move_toks = [](std::vector<Token>& t) { return std::move(t); };
-      pop_anchors(out.head_wild, out.tail_wild, move_toks);
+      pop_anchors(out.head_wild, out.tail_wild,
+                  [](std::vector<Token>& t) { return std::move(t); });
       out.interior_wild.reserve(hi - lo);
       for (size_t k = lo; k < hi; ++k) {
         out.interior_wild.push_back(BuildWildSegment(std::move(segs[k])));

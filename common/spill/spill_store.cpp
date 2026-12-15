@@ -40,14 +40,15 @@ constexpr uint64_t BlockFloor(uint64_t bytes) noexcept {
 Status InvalidArg(const char* msg) {
   return StatusError(StatusCode::kInvalidArgument, msg);
 }
-
 Status NotFound() {
   return StatusError(StatusCode::kNotExists, "spill segment not found");
 }
-
 Status TempLimitExceeded() {
   return StatusError(StatusCode::kNoSpace,
                      "spill store temporary space limit exceeded");
+}
+Status MemExceeded(const char* msg) {
+  return StatusError(StatusCode::kMemoryLimitExceeded, msg);
 }
 
 void AdviseBlockRun(int fd, uint32_t start, uint64_t count,
@@ -101,12 +102,7 @@ void AppendIoRun(std::vector<IoRun>& plan, uint32_t blk, size_t off_in_blk,
       return;
     }
   }
-  plan.push_back(IoRun{.start_block = blk,
-                       .num_blocks = 1U,
-                       .completed_blocks = done,
-                       .offset_in_first_block = off_in_blk,
-                       .total_len = len,
-                       .buf_offset = buf_off});
+  plan.push_back({blk, 1U, done, off_in_blk, len, buf_off});
 }
 
 void UpdateAtomicMax(std::atomic<uint64_t>& target, uint64_t value) noexcept {
@@ -150,26 +146,24 @@ std::filesystem::path ResolveTempDir(const SpillStoreOptions& options) {
 
 template <typename StoreT>
 struct PinnedSpillStore {
-  // Declared before `lock` so the shared lock unlocks while `anchor` is live.
   std::shared_ptr<const SpillStore::LifetimeAnchor> anchor;
   std::shared_lock<std::shared_mutex> lock;
   StoreT* store{nullptr};
-
   explicit operator bool() const noexcept { return store != nullptr; }
 };
 
 template <typename StoreT>
 PinnedSpillStore<StoreT> PinSpillStore(
-    StoreT* store, const SpillStore::LifetimeTokenHandle& token) {
-  auto anchor = store != nullptr ? token.lock() : nullptr;
+    StoreT* store, const SpillStore::LifetimeTokenHandle& tok) {
+  auto anchor = store != nullptr ? tok.lock() : nullptr;
   if (!anchor) {
     return {};
   }
   std::shared_lock<std::shared_mutex> lock(anchor->mu);
-  if (anchor->store != store) {
-    return {};
-  }
-  return {.anchor = std::move(anchor), .lock = std::move(lock), .store = store};
+  return anchor->store == store
+             ? PinnedSpillStore<StoreT>{std::move(anchor), std::move(lock),
+                                        store}
+             : PinnedSpillStore<StoreT>{};
 }
 
 }  // namespace
@@ -402,10 +396,25 @@ void SpillStore::RecordStripePhysicalExtentLocked(
   }
 }
 
+void SpillStore::ReclaimIfDrainedLocked(Stripe& stripe,
+                                        SegmentMap::iterator& it,
+                                        bool erase) const noexcept {
+  SegmentState& seg = it->second;
+  if (seg.pending_drop && !seg.write_in_progress && seg.active_reads == 0) {
+    ReturnBlocksLocked(stripe, seg.blocks);
+    it = stripe.segments.erase(it);
+    if (!erase) {
+      return;
+    }
+  } else if (erase) {
+    ++it;
+  }
+}
+
 void SpillStore::FinishSegmentIoLocked(Stripe& stripe, SpillSegmentId id,
                                        bool is_write,
                                        bool force_truncate) const noexcept {
-  bool erased = false;
+  const size_t before = stripe.segments.size();
   if (auto it = stripe.segments.find(id); it != stripe.segments.end()) {
     SegmentState& seg = it->second;
     if (is_write) {
@@ -413,13 +422,9 @@ void SpillStore::FinishSegmentIoLocked(Stripe& stripe, SpillSegmentId id,
     } else {
       --seg.active_reads;
     }
-    if (seg.pending_drop && !seg.write_in_progress && seg.active_reads == 0) {
-      ReturnBlocksLocked(stripe, seg.blocks);
-      stripe.segments.erase(it);
-      erased = true;
-    }
+    ReclaimIfDrainedLocked(stripe, it, false);
   }
-  if (erased || force_truncate) {
+  if (stripe.segments.size() != before || force_truncate) {
     MaybeTruncateWhenEmptyLocked(stripe);
   }
   --(is_write ? stripe.active_writes_total : stripe.active_reads_total);
@@ -450,8 +455,7 @@ StatusOr<SpillSegmentId> SpillStore::AllocateSegment() {
                          "spill segment id already in use");
     }
   } catch (const std::bad_alloc&) {
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "spill segment metadata allocation failed");
+    return MemExceeded("spill segment metadata allocation failed");
   } catch (const std::length_error&) {
     return StatusError(StatusCode::kNoSpace,
                        "spill segment table exceeded maximum capacity");
@@ -472,9 +476,9 @@ void SpillStore::DropSegment(SpillSegmentId id) noexcept {
     return;
   }
   MarkDroppedLocked(stripe, it->second);
-  if (!it->second.write_in_progress && it->second.active_reads == 0) {
-    ReturnBlocksLocked(stripe, it->second.blocks);
-    stripe.segments.erase(it);
+  const size_t before = stripe.segments.size();
+  ReclaimIfDrainedLocked(stripe, it, false);
+  if (stripe.segments.size() != before) {
     MaybeTruncateWhenEmptyLocked(stripe);
   }
 }
@@ -544,8 +548,7 @@ Status SpillStore::Append(SpillSegmentId id, const void* data, size_t len) {
       plan.reserve(needed + 1);
       ReserveGeometric(seg->blocks, needed);
     } catch (const std::bad_alloc&) {
-      return StatusError(StatusCode::kMemoryLimitExceeded,
-                         "spill store append plan allocation failed");
+      return MemExceeded("spill store append plan allocation failed");
     }
     RETURN_IF_FAIL(ReserveAccountedBlocks(needed, limit_blocks));
 
@@ -644,8 +647,7 @@ Status SpillStore::Append(SpillSegmentId id, const void* data, size_t len) {
       FinishSegmentIoLocked(stripe, id, /*is_write=*/true,
                             /*force_truncate=*/true);
       if (oom) {
-        return StatusError(StatusCode::kMemoryLimitExceeded,
-                           "out of memory recording spill blocks");
+        return MemExceeded("out of memory recording spill blocks");
       }
       return io_status == Status::kSuccess
                  ? StatusError(StatusCode::kNotExists,
@@ -706,11 +708,9 @@ Status SpillStore::Read(SpillSegmentId id, uint64_t offset, void* dst,
         dst_off += take;
       }
     } catch (const std::bad_alloc&) {
-      return StatusError(StatusCode::kMemoryLimitExceeded,
-                         "out of memory building spill read plan");
+      return MemExceeded("out of memory building spill read plan");
     } catch (const std::length_error&) {
-      return StatusError(StatusCode::kMemoryLimitExceeded,
-                         "spill read plan exceeds capacity");
+      return MemExceeded("spill read plan exceeds capacity");
     }
     // Pin blocks against DropSegment/Clear reuse and truncation while unlocked.
     ++seg->active_reads;
@@ -819,12 +819,7 @@ void SpillStore::Clear() noexcept {
     std::scoped_lock lk(stripe.mu);
     for (auto it = stripe.segments.begin(); it != stripe.segments.end();) {
       MarkDroppedLocked(stripe, it->second);
-      if (it->second.write_in_progress || it->second.active_reads > 0) {
-        ++it;
-        continue;
-      }
-      ReturnBlocksLocked(stripe, it->second.blocks);
-      it = stripe.segments.erase(it);
+      ReclaimIfDrainedLocked(stripe, it, true);
     }
     MaybeTruncateWhenEmptyLocked(stripe);
   }
@@ -907,10 +902,9 @@ Status SpillSegmentWriter::EnsureOpen() {
     return Status::kSuccess;
   }
   auto pinned = PinSpillStore(store_, store_alive_);
-  if (!pinned) {
-    return InvalidArg("SpillSegmentWriter has null or expired SpillStore");
-  }
-  return EnsureOpenPinned(*pinned.store);
+  return pinned
+             ? EnsureOpenPinned(*pinned.store)
+             : InvalidArg("SpillSegmentWriter has null or expired SpillStore");
 }
 
 Status SpillSegmentWriter::Write(const void* data, size_t len) {
@@ -937,8 +931,7 @@ Status SpillSegmentWriter::Write(const void* data, size_t len) {
     try {
       buffer_.insert(buffer_.end(), src, src + take);
     } catch (const std::bad_alloc&) {
-      return StatusError(StatusCode::kMemoryLimitExceeded,
-                         "spill write buffer allocation failed");
+      return MemExceeded("spill write buffer allocation failed");
     }
     src += take;
     rem -= take;
@@ -1061,8 +1054,7 @@ Status SpillSegmentReader::Refill() {
   try {
     buffer_.resize(to_read);
   } catch (const std::bad_alloc&) {
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "spill read buffer allocation failed");
+    return MemExceeded("spill read buffer allocation failed");
   }
   RETURN_IF_FAIL(pinned.store->Read(id_, cursor_, buffer_.data(), to_read));
   AdviseCompleted(*pinned.store);

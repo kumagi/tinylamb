@@ -28,13 +28,13 @@ enum header `type/value_type.hpp`, allowlisted).
   destruction), 64 KiB blocks, free-block reuse, `TINYLAMB_TEMP_LIMIT_BYTES`
   cap (`kNoSpace`). See ADR 0005.
 - `incarnation.hpp`, `late_materialization.hpp`, `query_parallelism.hpp`,
-  `parallel_work.{hpp,cpp}`, `sorted_distinct_runs.{hpp,cpp}` — per-table
-  incarnation state, parallel task execution, and external sorted distinct helpers.
+  `parallel_work.{hpp,cpp}` — per-table incarnation state and parallel task
+  execution helpers.
 - `encoder.hpp`/`decoder.hpp`, `serdes.{hpp,cpp}` — streaming `<<`/`>>` +
   primitives, big-endian fixed. Persistence base for WAL, pages, index keys.
 - `log_message.hpp` — `LOG(INFO/WARN/FATAL)` with file:line:func.
 - `crc32c.hpp` — WAL/page checksums.
-- `join_kind.hpp`, `set_operation.hpp`, `byte_stream.hpp`.
+- `join_kind.hpp`, `set_operation.hpp`, `byte_stream_fuzzer_util.hpp`.
 - `runtime_filter.{hpp,cpp}` — sound runtime ("dynamic") join filters over one
   INT64/DATE key domain: `ExactSetRuntimeFilter` (information passing),
   `MinMaxRuntimeFilter` (SIP range half), `BloomRuntimeFilter` (SIP membership
@@ -90,6 +90,5 @@ of every layer — learn them first and the rest reads faster.
 Tests: `./build/log_message_test`, `crc32c_test`, `decoder_test`,
 `serdes_test`, `runtime_filter_test`, `memory_budget_test`, `query_grant_test`,
 `spill_store_test`, `ooc_scale_baseline_test` (label `scale`),
-`sorted_distinct_runs_test`, `parallel_work_test`, `status_or_test`,
-`string_util_test`, `util_extra_test`, `regex_guard_test`, and
-`platform_test` (including `range_selection_test` where available).
+`parallel_work_test`, `status_or_test`, `string_util_test`, `util_extra_test`,
+`regex_guard_test`, and `platform_test`.

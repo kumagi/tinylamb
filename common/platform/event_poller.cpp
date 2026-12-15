@@ -1,18 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #include "common/platform/event_poller.hpp"
 
@@ -174,8 +160,6 @@ uint32_t TranslateWinRevents(SocketFd fd, SHORT rev, uint32_t req) {
       bits |= kPollError;
     }
   }
-  // Never drop non-zero revents: returning 0 would disguise readiness as
-  // timeout.
   return bits == 0U ? kPollError : bits;
 }
 
@@ -511,9 +495,9 @@ void Waker::Wake() const {
     return;
   }
 #ifdef __linux__
-  const uint64_t one = 1;
+  uint64_t one = 1;
 #else
-  const char one = 1;
+  char one = 1;
 #endif
   ssize_t written = 0;
   do {
@@ -530,25 +514,28 @@ void Waker::Drain() const {
     return;
   }
 #ifdef __linux__
-  uint64_t ignored = 0;
-  ssize_t got = 0;
-  do {
-    got = ::read(read_fd_, &ignored, sizeof(ignored));
-  } while (got < 0 && errno == EINTR);
+  uint64_t buf = 0;
 #else
-  std::array<char, 256> buffer{};
+  std::array<char, 256> buf{};
+#endif
   for (;;) {
 #ifdef TINYLAMB_OS_WINDOWS
-    const ssize_t got = RecvSocket(read_fd_, buffer.data(), buffer.size());
+    const ssize_t got = RecvSocket(read_fd_, buf.data(), buf.size());
+#elif defined(__linux__)
+    const ssize_t got = ::read(read_fd_, &buf, sizeof(buf));
 #else
-    const ssize_t got = ::read(read_fd_, buffer.data(), buffer.size());
+    const ssize_t got = ::read(read_fd_, buf.data(), buf.size());
 #endif
-    if (got > 0 || (got < 0 && errno == EINTR)) {
+    if (got < 0 && errno == EINTR) {
       continue;
     }
+#ifndef __linux__
+    if (got > 0) {
+      continue;
+    }
+#endif
     break;
   }
-#endif
 }
 
 }  // namespace tinylamb::platform

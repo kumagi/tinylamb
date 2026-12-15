@@ -1,18 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #include "common/platform/file_io.hpp"
 
@@ -71,9 +57,9 @@ int MapWin32ErrorToErrno(DWORD err) {
        {ERROR_DISK_FULL, ENOSPC},
        {ERROR_HANDLE_DISK_FULL, ENOSPC},
        {ERROR_INVALID_PARAMETER, EINVAL}}};
-  for (const auto& [win_err, posix_err] : kMap) {
-    if (win_err == err) {
-      return posix_err;
+  for (const auto& [w, p] : kMap) {
+    if (w == err) {
+      return p;
     }
   }
   return EIO;
@@ -85,10 +71,9 @@ int WinFail(DWORD err) {
 }
 
 SECURITY_ATTRIBUTES PrivateSecurityAttrs() {
-  SECURITY_ATTRIBUTES sa{};
-  sa.nLength = sizeof(sa);
-  sa.bInheritHandle = FALSE;
-  return sa;
+  return {.nLength = sizeof(SECURITY_ATTRIBUTES),
+          .lpSecurityDescriptor = nullptr,
+          .bInheritHandle = FALSE};
 }
 
 HANDLE WinHandleFromFd(int fd) {
@@ -579,11 +564,7 @@ void AdviseMemoryRange(const uint8_t* base, size_t map_size, size_t offset,
                         : static_cast<size_t>(4096);
   }();
   const size_t aligned_offset = offset - (offset % page_size);
-  // clamped_len already ends at or before map_size, so extending the start
-  // down to the page boundary keeps the advised range inside the mapping:
-  // aligned_offset + aligned_len == offset + clamped_len <= map_size.
-  const size_t aligned_end = offset + clamped_len;
-  const size_t aligned_len = aligned_end - aligned_offset;
+  const size_t aligned_len = (offset + clamped_len) - aligned_offset;
   // POSIX madvise takes non-const void* even for read-only mappings.
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
   (void)::madvise(const_cast<uint8_t*>(base + aligned_offset), aligned_len,
@@ -622,18 +603,13 @@ int MemoryMap::Open(const std::filesystem::path& path) {
   });
   int64_t file_size = 0;
   if (FileSize(fd, &file_size) != 0) {
-    if (errno == 0) {
-      errno = EIO;
-    }
+    errno = errno == 0 ? EIO : errno;
     return -1;
   }
-  if (file_size < 0) {
-    errno = EIO;
-    return -1;
-  }
-  if (static_cast<uint64_t>(file_size) >
-      static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-    errno = EOVERFLOW;
+  if (file_size < 0 ||
+      static_cast<uint64_t>(file_size) >
+          static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+    errno = file_size < 0 ? EIO : EOVERFLOW;
     return -1;
   }
   if (file_size == 0) {

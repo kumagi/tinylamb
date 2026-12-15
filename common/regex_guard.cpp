@@ -34,49 +34,55 @@ void AddSat(size_t& total, size_t extra) noexcept {
   total = extra > kMax - total ? kMax : total + extra;
 }
 
-size_t EstimateEntryBytes(size_t base_size, size_t str_bytes,
+size_t EstimateEntryBytes(size_t base, size_t str_bytes,
                           size_t nfa_len) noexcept {
   constexpr size_t kMax = std::numeric_limits<size_t>::max();
-  size_t bytes = base_size + (size_t{1} << 10);
+  size_t bytes = base + (size_t{1} << 10);
   AddSat(bytes, str_bytes);
   AddSat(bytes, nfa_len > kMax / 16 ? kMax : nfa_len * 16);
   return bytes;
 }
 
+template <typename Entry>
+regex_guard_detail::TlsLruCacheState<Entry>& TlsCache() {
+  static thread_local regex_guard_detail::TlsLruCacheState<Entry> state;
+  return state;
+}
+
 template <typename Entry, typename Pred>
-Entry* FindTlsLruEntry(regex_guard_detail::TlsLruCacheState<Entry>& state,
+Entry* FindTlsLruEntry(regex_guard_detail::TlsLruCacheState<Entry>& st,
                        Pred&& pred) {
-  for (Entry& entry : state.entries) {
-    if (pred(entry)) {
-      entry.stamp = ++state.clock;
-      return &entry;
+  for (Entry& e : st.entries) {
+    if (pred(e)) {
+      e.stamp = ++st.clock;
+      return &e;
     }
   }
   return nullptr;
 }
 
 template <typename Entry, typename EntryFactory>
-Entry* InsertTlsLruEntry(regex_guard_detail::TlsLruCacheState<Entry>& state,
+Entry* InsertTlsLruEntry(regex_guard_detail::TlsLruCacheState<Entry>& st,
                          size_t bytes, EntryFactory&& make_entry) {
   if (bytes > kRegexTlsCacheMaxBytes || kRegexTlsCacheMaxEntries == 0) {
     return nullptr;
   }
-  while (!state.entries.empty() &&
-         (state.entries.size() >= kRegexTlsCacheMaxEntries ||
-          state.used_bytes + bytes > kRegexTlsCacheMaxBytes)) {
+  while (!st.entries.empty() &&
+         (st.entries.size() >= kRegexTlsCacheMaxEntries ||
+          st.used_bytes + bytes > kRegexTlsCacheMaxBytes)) {
     auto it = std::min_element(
-        state.entries.begin(), state.entries.end(),
+        st.entries.begin(), st.entries.end(),
         [](const auto& a, const auto& b) { return a.stamp < b.stamp; });
-    state.used_bytes -= it->bytes;
-    *it = std::move(state.entries.back());
-    state.entries.pop_back();
+    st.used_bytes -= it->bytes;
+    *it = std::move(st.entries.back());
+    st.entries.pop_back();
   }
   Entry entry = make_entry();
   entry.bytes = bytes;
-  entry.stamp = ++state.clock;
-  state.entries.push_back(std::move(entry));
-  state.used_bytes += bytes;
-  return &state.entries.back();
+  entry.stamp = ++st.clock;
+  st.entries.push_back(std::move(entry));
+  st.used_bytes += bytes;
+  return &st.entries.back();
 }
 
 uint8_t UByte(char c) noexcept { return static_cast<uint8_t>(c); }
@@ -115,21 +121,21 @@ char ControlEscapeChar(char e) noexcept {
 
 CharSet EscapeCharSet(char e) noexcept {
   CharSet set;
-  const bool neg = (e == 'D' || e == 'W' || e == 'S');
-  const char k = neg ? static_cast<char>(e + 32) : e;
+  const char k =
+      (e == 'D' || e == 'W' || e == 'S') ? static_cast<char>(e + 32) : e;
+  if (k == 'd' || k == 'w') {
+    AddRange(set, '0', '9');
+  }
+  if (k == 'w') {
+    AddRange(set, 'a', 'z');
+    AddRange(set, 'A', 'Z');
+    set.set('_');
+  } else if (k == 's') {
+    set.set(' ');
+    AddRange(set, '\t', '\r');
+  }
   if (k == 'd' || k == 'w' || k == 's') {
-    if (k == 'd' || k == 'w') {
-      AddRange(set, '0', '9');
-    }
-    if (k == 'w') {
-      AddRange(set, 'a', 'z');
-      AddRange(set, 'A', 'Z');
-      set.set('_');
-    } else if (k == 's') {
-      set.set(' ');
-      AddRange(set, '\t', '\r');
-    }
-    return neg ? ~set : set;
+    return k == e ? set : ~set;
   }
   const char ctrl = ControlEscapeChar(e);
   set.set(ctrl != '\0' ? UByte(ctrl) : UByte(e));
@@ -364,10 +370,7 @@ bool ParseBracketCharClass(std::string_view pat, size_t& pos,
 }
 
 struct Re2FlagState {
-  bool ignore_case = false;
-  bool dotall = false;
-  bool multiline = false;
-  bool ungreedy = false;
+  bool ignore_case = false, dotall = false, multiline = false, ungreedy = false;
 };
 
 bool IsRe2FlagChar(char c) noexcept {
@@ -401,42 +404,53 @@ bool TryParseRe2FlagHeader(std::string_view pat, size_t pos,
   return false;
 }
 
-bool TryParseBraceQuantifier(std::string_view pat, size_t& pos, int& min_rep,
-                             int& max_rep, int max_value) noexcept {
+bool TryParseBrace(std::string_view pat, size_t& pos, int& lo_out, int& hi_out,
+                   int max_value, bool strict,
+                   bool* has_comma = nullptr) noexcept {
   if (pos >= pat.size() || pat[pos] != '{') {
     return false;
   }
+  const char* p = pat.data() + pos + 1;
   const char* const end = pat.data() + pat.size();
-  auto parse_num = [&](const char*& p, int& out) -> bool {
+  auto scan_digits = [&](int& out) -> bool {
+    const char* s = p;
     uint64_t val = 0;
-    const auto [ptr, ec] = std::from_chars(p, end, val);
-    if (ec != std::errc() || val > static_cast<uint64_t>(max_value)) {
+    while (p < end && *p >= '0' && *p <= '9') {
+      if (val <= static_cast<uint64_t>(max_value)) {
+        val = (val * 10) + static_cast<uint64_t>(*p - '0');
+      }
+      ++p;
+    }
+    if (p == s || (strict && val > static_cast<uint64_t>(max_value))) {
       return false;
     }
-    p = ptr;
-    out = static_cast<int>(val);
+    out = static_cast<int>(std::min<uint64_t>(val, max_value));
     return true;
   };
-  const char* p = pat.data() + pos + 1;
   int lo = 0;
-  if (!parse_num(p, lo)) {
+  if (!scan_digits(lo)) {
     return false;
   }
   int hi = lo;
+  bool comma = false;
   if (p < end && *p == ',') {
+    comma = true;
     ++p;
     if (p < end && *p == '}') {
       hi = -1;
-    } else if (!parse_num(p, hi)) {
+    } else if (!scan_digits(hi)) {
       return false;
     }
   }
-  if (p >= end || *p != '}' || (hi != -1 && hi < lo)) {
+  if (p >= end || *p != '}' || (strict && hi != -1 && hi < lo)) {
     return false;
   }
   pos = static_cast<size_t>(p - pat.data()) + 1;
-  min_rep = lo;
-  max_rep = hi;
+  lo_out = lo;
+  hi_out = hi;
+  if (has_comma != nullptr) {
+    *has_comma = comma;
+  }
   return true;
 }
 
@@ -451,8 +465,7 @@ bool TryConsumeRegexQuantifier(std::string_view pat, size_t& pos, int max_brace,
     ++pos;
     lo = (q == '+') ? 1 : 0;
     hi = (q == '?') ? 1 : -1;
-  } else if (!saw_brace ||
-             !TryParseBraceQuantifier(pat, pos, lo, hi, max_brace)) {
+  } else if (!saw_brace || !TryParseBrace(pat, pos, lo, hi, max_brace, true)) {
     return false;
   }
   if (pos < pat.size() && pat[pos] == '?') {
@@ -488,32 +501,14 @@ struct RewritePiece {
 class LinearPrefixVM {
  public:
   enum class Kind : uint8_t { kLit, kClass, kCapStart, kCapEnd };
-
   struct Step {
     Kind kind = Kind::kLit;
-    uint8_t min_rep = 1;
-    uint8_t max_rep = 1;  // 255 = unbounded
+    uint8_t min_rep = 1, max_rep = 1;  // max_rep == 255 => unbounded
     int excluded_byte = -1;
     uint8_t capture_id = 0;
     std::string literal{};
     CharSet charset{};
   };
-
-  static void AppendLitStep(std::vector<Step>& out, std::string lit, bool opt,
-                            size_t merge_floor = 0) {
-    if (!opt && out.size() > merge_floor && out.back().kind == Kind::kLit &&
-        out.back().min_rep == 1) {
-      out.back().literal += lit;
-      return;
-    }
-    out.push_back({Kind::kLit,
-                   static_cast<uint8_t>(opt ? 0 : 1),
-                   1,
-                   -1,
-                   0,
-                   std::move(lit),
-                   {}});
-  }
 
   static std::optional<LinearPrefixVM> TryCompile(std::string_view pattern,
                                                   size_t expected_marks) {
@@ -570,12 +565,9 @@ class LinearPrefixVM {
  private:
   struct Parser {
     std::string_view pat;
-    size_t pos = 0;
+    size_t pos = 0, opt_count = 0, depth = 0;
     uint8_t next_capture = 1;
-    size_t opt_count = 0;
-    bool saw_end_anchor = false;
-    bool accept_prefix = false;
-    size_t depth = 0;
+    bool saw_end_anchor = false, accept_prefix = false;
 
     static bool IsQuant(char c) noexcept {
       return std::string_view("?*+{}").find(c) != std::string_view::npos;
@@ -594,13 +586,9 @@ class LinearPrefixVM {
         }
       }
       opt_count += (q == '?') ? 1 : 0;
-      steps.push_back({Kind::kClass,
-                       static_cast<uint8_t>((q == '?' || q == '*') ? 0 : 1),
-                       static_cast<uint8_t>((q == '+' || q == '*') ? 255 : 1),
-                       excluded,
-                       0,
-                       {},
-                       cs});
+      const uint8_t mn = (q == '?' || q == '*') ? 0 : 1;
+      const uint8_t mx = (q == '+' || q == '*') ? 255 : 1;
+      steps.push_back({Kind::kClass, mn, mx, excluded, 0, {}, cs});
     }
     bool ParseSeq(bool end_on_rparen, std::vector<Step>& steps,
                   size_t merge_floor) {
@@ -638,12 +626,8 @@ class LinearPrefixVM {
           const bool ok = ParseSeq(true, steps, base);
           --depth;
           char q = '\0';
-          if (!ok || pos >= n || pat[pos] != ')') {
-            return false;
-          }
-          ++pos;
-          if (!ConsumeQuant(q) || (!non_cap && q != '\0') ||
-              (non_cap && q != '\0' && q != '?')) {
+          if (!ok || pos >= n || pat[pos++] != ')' || !ConsumeQuant(q) ||
+              (!non_cap && q != '\0') || (non_cap && q != '\0' && q != '?')) {
             return false;
           }
           if (!non_cap) {
@@ -655,13 +639,6 @@ class LinearPrefixVM {
             }
             steps.back().min_rep = 0;
             ++opt_count;
-          } else if (base > merge_floor && steps.size() > base &&
-                     steps[base - 1].kind == Kind::kLit &&
-                     steps[base - 1].min_rep == 1 &&
-                     steps[base].kind == Kind::kLit &&
-                     steps[base].min_rep == 1) {
-            steps[base - 1].literal += steps[base].literal;
-            steps.erase(steps.begin() + static_cast<ptrdiff_t>(base));
           }
           continue;
         }
@@ -686,11 +663,15 @@ class LinearPrefixVM {
         if (!ConsumeQuant(q)) {
           return false;
         }
-        if (q == '+' || q == '*') {
+        if (steps.size() > merge_floor && steps.back().kind == Kind::kLit &&
+            steps.back().min_rep == 1 && q != '?') {
+          steps.back().literal.push_back(lit);
+        } else if (q == '+' || q == '*') {
           cs.set(UByte(lit));
           PushClass(steps, cs, q);
         } else {
-          AppendLitStep(steps, std::string(1, lit), q == '?', merge_floor);
+          steps.push_back(
+              {Kind::kLit, uint8_t(q == '?' ? 0 : 1), 1, -1, 0, {lit}, {}});
           opt_count += (q == '?') ? 1 : 0;
         }
       }
@@ -987,26 +968,19 @@ StatusOr<ReplacementProgram> CompileReplacement(std::string_view pattern,
   };
 }
 
-struct ReplacementCacheState {
-  struct Entry {
-    std::string pattern;
-    std::string replacement;
-    bool byte_mode = false;
-    ReplacementProgram program;
-    size_t bytes = 0;
-    uint64_t stamp = 0;
-  };
-  using State = regex_guard_detail::TlsLruCacheState<Entry>;
-  static State& ThreadLocal() {
-    static thread_local State state;
-    return state;
-  }
+struct ReplacementCacheEntry {
+  std::string pattern;
+  std::string replacement;
+  bool byte_mode = false;
+  ReplacementProgram program;
+  size_t bytes = 0;
+  uint64_t stamp = 0;
 };
 
 StatusOr<ReplacementProgram*> LookupOrCompileReplacement(
     std::string_view pattern, std::string_view replacement, bool byte_mode,
     std::optional<ReplacementProgram>* temporary) {
-  auto& state = ReplacementCacheState::ThreadLocal();
+  auto& state = TlsCache<ReplacementCacheEntry>();
   if (auto* hit = FindTlsLruEntry(state, [&](const auto& e) {
         return e.pattern == pattern && e.replacement == replacement &&
                e.byte_mode == byte_mode;
@@ -1017,7 +991,7 @@ StatusOr<ReplacementProgram*> LookupOrCompileReplacement(
                    CompileReplacement(pattern, replacement, byte_mode));
   ++g_replacement_full_compiles;
   size_t bytes = EstimateEntryBytes(
-      sizeof(ReplacementCacheState::Entry),
+      sizeof(ReplacementCacheEntry),
       pattern.size() + replacement.size() + compiled.format.size(),
       compiled.compiled.has_value() ? pattern.size() : 0);
   for (const RewritePiece& p : compiled.rewrite_pieces) {
@@ -1029,13 +1003,10 @@ StatusOr<ReplacementProgram*> LookupOrCompileReplacement(
   }
 #endif
   if (auto* cached = InsertTlsLruEntry(state, bytes, [&] {
-        return ReplacementCacheState::Entry{
-            .pattern = std::string(pattern),
-            .replacement = std::string(replacement),
-            .byte_mode = byte_mode,
-            .program = std::move(compiled),
-            .bytes = 0,
-            .stamp = 0};
+        return ReplacementCacheEntry{.pattern = std::string(pattern),
+                                     .replacement = std::string(replacement),
+                                     .byte_mode = byte_mode,
+                                     .program = std::move(compiled)};
       })) {
     return &cached->program;
   }
@@ -1048,8 +1019,7 @@ StatusOr<ReplacementProgram*> LookupOrCompileReplacement(
 //     lean/TinylambOpt/ThompsonSearch.lean (compiled_search_iff)
 struct BitsetThompsonNfa {
   static constexpr size_t kMaxStates = 64;
-  uint64_t start_mask{0};
-  uint64_t accept_mask{0};
+  uint64_t start_mask{0}, accept_mask{0};
   bool start_can_accept{false};
   std::array<uint64_t, 128> byte_consume_mask{};
   std::array<uint64_t, kMaxStates> after_consume{};
@@ -1077,29 +1047,15 @@ struct BitsetThompsonNfa {
 
 struct ContainsCompiler {
   std::string_view pat;
-  size_t pos = 0;
-  size_t depth = 0;
+  size_t pos = 0, depth = 0, num_states = 0;
   bool aborted = false;
-  size_t num_states = 0;
   std::array<uint64_t, 64> eps_adj{};
   std::array<uint8_t, 64> consume_target{};
   std::array<uint64_t, 128> byte_consume_mask{};
 
   struct Frag {
-    Frag() = default;
-    Frag(uint8_t en, uint8_t ex, bool ok = true, bool anchor = false,
-         bool pure = false, std::vector<std::string> l = {})
-        : entry(en),
-          exit(ex),
-          nfa_ok(ok),
-          is_anchor(anchor),
-          pure_lit(pure),
-          lits(std::move(l)) {}
-    uint8_t entry = 0;
-    uint8_t exit = 0;
-    bool nfa_ok = true;
-    bool is_anchor = false;
-    bool pure_lit = false;
+    uint8_t entry = 0, exit = 0;
+    bool nfa_ok = true, is_anchor = false, pure_lit = false;
     std::vector<std::string> lits{};
   };
 
@@ -1109,8 +1065,8 @@ struct ContainsCompiler {
   }
   Frag EmptyFrag(std::vector<std::string> lits = {}) {
     const auto s = NewState();
-    return s ? Frag{*s, *s, true, false, false, std::move(lits)}
-             : Frag{0, 0, false, false, false, std::move(lits)};
+    const uint8_t id = s.value_or(0);
+    return {id, id, s.has_value(), false, false, std::move(lits)};
   }
   Frag Abort() {
     aborted = true;
@@ -1121,19 +1077,19 @@ struct ContainsCompiler {
       return EmptyFrag();
     }
     const auto first = NewState();
-    uint8_t cur = first.value_or(0);
+    auto cur = first;
     bool ok = first.has_value();
     for (size_t i = 0; ok && i < s.size(); ++i) {
-      const auto next = NewState();
-      if (!next) {
-        ok = false;
+      if (const auto next = NewState()) {
+        byte_consume_mask[UByte(s[i])] |= uint64_t{1} << *cur;
+        consume_target[*cur] = *next;
+        cur = next;
       } else {
-        byte_consume_mask[UByte(s[i])] |= uint64_t{1} << cur;
-        consume_target[cur] = *next;
-        cur = *next;
+        ok = false;
       }
     }
-    return {first.value_or(0), cur, ok, false, true, {std::move(s)}};
+    return {first.value_or(0), cur.value_or(0), ok, false, true,
+            {std::move(s)}};
   }
   Frag EmitCharSet(const CharSet& cs) {
     const auto u = NewState(), v = NewState();
@@ -1146,7 +1102,7 @@ struct ContainsCompiler {
       }
     }
     consume_target[*u] = *v;
-    return {*u, *v, true};
+    return {*u, *v};
   }
   void Link(Frag& cur, const Frag& next) noexcept {
     if (!cur.nfa_ok || !next.nfa_ok) {
@@ -1249,7 +1205,6 @@ struct ContainsCompiler {
   Frag ParsePiece() {
     const size_t atom_start = pos;
     Frag atom = ParseAtom();
-    const size_t atom_end = pos;
     if (aborted || pos >= pat.size() || !IsQuantStart(pat[pos])) {
       return atom;
     }
@@ -1264,39 +1219,26 @@ struct ContainsCompiler {
     std::vector<std::string> lits =
         (lo >= 1) ? std::move(atom.lits) : std::vector<std::string>{};
     if (!saw_brace) {
-      if (pos < pat.size() && IsQuantStart(pat[pos])) {
-        return Abort();
-      }
-      return WrapRepeat(atom, lo == 0, hi < 0, std::move(lits));
+      return (pos < pat.size() && IsQuantStart(pat[pos]))
+                 ? Abort()
+                 : WrapRepeat(atom, lo == 0, hi < 0, std::move(lits));
     }
     if (((hi >= 0) ? hi : lo + 1) > 8 || !atom.nfa_ok) {
-      return {0, 0, false, false, false, std::move(lits)};
+      return {.nfa_ok = false, .lits = std::move(lits)};
     }
     if (lo == 0 && hi == 0) {
       return EmptyFrag(std::move(lits));
     }
     const size_t saved_pos = pos;
-    auto copy = [&](bool first) {
-      if (first) {
-        return atom;
-      }
-      const auto full = pat;
-      pat = full.substr(0, atom_end);
-      pos = atom_start;
-      Frag sub = ParseAtom();
-      pat = full;
-      return sub;
+    auto atom_or_copy = [&](bool first) {
+      return first ? atom : (pos = atom_start, ParseAtom());
     };
     Frag cur = EmptyFrag();
     for (int i = 0; cur.nfa_ok && i < lo; ++i) {
-      Link(cur, copy(i == 0));
+      Link(cur, atom_or_copy(i == 0));
     }
-    if (cur.nfa_ok && hi < 0) {
-      Link(cur, WrapRepeat(copy(lo == 0), true, true, {}));
-    } else {
-      for (int i = lo; cur.nfa_ok && i < hi; ++i) {
-        Link(cur, WrapRepeat(copy(i == 0), true, false, {}));
-      }
+    for (int i = lo; cur.nfa_ok && (hi < 0 ? i == lo : i < hi); ++i) {
+      Link(cur, WrapRepeat(atom_or_copy(i == 0), true, hi < 0, {}));
     }
     pos = saved_pos;
     cur.lits = std::move(lits);
@@ -1317,10 +1259,9 @@ struct ContainsCompiler {
       ++depth;
       Frag inner = ParseAlt();
       --depth;
-      if (aborted || pos >= pat.size() || pat[pos] != ')') {
+      if (aborted || pos >= pat.size() || pat[pos++] != ')') {
         return Abort();
       }
-      ++pos;
       return inner;
     }
     if (c == '[') {
@@ -1340,7 +1281,7 @@ struct ContainsCompiler {
     }
     if (c == '^' || c == '$') {
       ++pos;
-      return {0, 0, false, true};
+      return {.nfa_ok = false, .is_anchor = true};
     }
     if (c == '\\') {
       if (++pos >= pat.size()) {
@@ -1405,22 +1346,10 @@ struct ContainsProgram {
   uint64_t stamp{0};
 };
 
-struct ContainsCacheState {
-  using State = regex_guard_detail::TlsLruCacheState<ContainsProgram>;
-  static State& ThreadLocal() {
-    static thread_local State state;
-    return state;
-  }
-};
-
 ContainsProgram BuildContainsProgram(std::string_view pattern,
                                      std::regex compiled_regex) {
   ContainsProgram prog{.pattern = std::string(pattern),
-                       .regex = std::move(compiled_regex),
-                       .mandatory_literal = {},
-                       .nfa = std::nullopt,
-                       .bytes = 0,
-                       .stamp = 0};
+                       .regex = std::move(compiled_regex)};
   ContainsCompiler cc{.pat = pattern};
   const auto root = cc.ParseAlt();
   if (!cc.aborted && cc.pos == pattern.size()) {
@@ -1553,8 +1482,7 @@ StatusOr<std::regex> CompileCheckedPatternImpl(PatternCacheStateBase& state,
                            pattern.size() + compiled_pattern.size(),
                            compiled_pattern.size()),
         [&] {
-          return PatternCacheEntry{
-              .pattern = pattern, .compiled = compiled, .bytes = 0, .stamp = 0};
+          return PatternCacheEntry{.pattern = pattern, .compiled = compiled};
         });
     return compiled;
   } catch (const std::bad_alloc&) {
@@ -1700,8 +1628,7 @@ bool RegexPatternHasNestedRepetition(std::string_view pattern) {
   struct Branch {
     int64_t len = 0;
     CharSet first;
-    bool nullable = true;
-    bool ambiguous = false;
+    bool nullable = true, ambiguous = false;
   };
   struct Frame {
     std::vector<Branch> branches;
@@ -1710,8 +1637,7 @@ bool RegexPatternHasNestedRepetition(std::string_view pattern) {
   };
   std::vector<Frame> groups;
   Branch pending;
-  bool pending_var = false;
-  bool elem_quantified = false;
+  bool pending_var = false, elem_quantified = false;
 
   const auto reset_pending = [&](int64_t len = 0, CharSet first = CharSet{},
                                  bool nullable = true, bool var = false,
@@ -1727,12 +1653,10 @@ bool RegexPatternHasNestedRepetition(std::string_view pattern) {
     if (!groups.empty()) {
       Frame& f = groups.back();
       int64_t combined = 0;
-      if (f.cur.len == kVar || pending.len == kVar ||
-          __builtin_add_overflow(f.cur.len, pending.len, &combined)) {
-        f.cur.len = kVar;
-      } else {
-        f.cur.len = combined;
-      }
+      f.cur.len = (f.cur.len == kVar || pending.len == kVar ||
+                   __builtin_add_overflow(f.cur.len, pending.len, &combined))
+                      ? kVar
+                      : combined;
       if (!f.first_done) {
         f.cur.first |= pending.first;
         f.first_done = !pending.nullable;
@@ -1756,17 +1680,13 @@ bool RegexPatternHasNestedRepetition(std::string_view pattern) {
         flush();
         reset_pending(kVar, CharSet().set(), true, true, true);
         i += 2;
-        continue;
-      }
-      const bool wb =
-          i + 1 < n && (pattern[i + 1] == 'b' || pattern[i + 1] == 'B');
-      CharSet first;
-      if (wb) {
+      } else if (i + 1 < n &&
+                 (pattern[i + 1] == 'b' || pattern[i + 1] == 'B')) {
         i += 2;
+        note_atom(0, CharSet{}, true);
       } else {
-        first = ConsumeEscapeCharSet(pattern, i, false);
+        note_atom(1, ConsumeEscapeCharSet(pattern, i, false), false);
       }
-      note_atom(wb ? 0 : 1, first, wb);
       continue;
     }
     if (c == '[') {
@@ -1789,12 +1709,8 @@ bool RegexPatternHasNestedRepetition(std::string_view pattern) {
           if (i < n && (pattern[i] == '=' || pattern[i] == '!')) {
             ++i;
           } else {
-            while (i < n && pattern[i] != '>') {
-              ++i;
-            }
-            if (i < n) {
-              ++i;
-            }
+            const size_t gt = pattern.find('>', i);
+            i = gt == std::string_view::npos ? n : gt + 1;
           }
         }
       }
@@ -1803,9 +1719,7 @@ bool RegexPatternHasNestedRepetition(std::string_view pattern) {
     if (c == ')') {
       int64_t len = 0;
       CharSet first;
-      bool nullable = true;
-      bool var_elem = false;
-      bool ambiguous = false;
+      bool nullable = true, var_elem = false, ambiguous = false;
       if (!groups.empty()) {
         nullable = false;
         flush();
@@ -1815,8 +1729,7 @@ bool RegexPatternHasNestedRepetition(std::string_view pattern) {
         bool var = false;
         for (const Branch& br : f.branches) {
           if (br.len == kVar) {
-            var = true;
-            var_elem = true;
+            var = var_elem = true;
           } else if (br.len != f.branches[0].len) {
             var = true;
           }
@@ -1833,10 +1746,9 @@ bool RegexPatternHasNestedRepetition(std::string_view pattern) {
     if (c == '|') {
       flush();
       if (!groups.empty()) {
-        Frame& f = groups.back();
-        f.branches.push_back(f.cur);
-        f.cur = Branch{};
-        f.first_done = false;
+        groups.back().branches.push_back(groups.back().cur);
+        groups.back().cur = Branch{};
+        groups.back().first_done = false;
       }
       elem_quantified = false;
       ++i;
@@ -1848,58 +1760,34 @@ bool RegexPatternHasNestedRepetition(std::string_view pattern) {
       continue;
     }
 
-    bool unbounded = false;
-    bool exact = false;
-    bool can_be_empty = false;
+    bool unbounded = false, exact = false, can_be_empty = false;
     int64_t repeat = 0;
-    size_t qlen = 0;
+    size_t next_i = i;
     if (c == '*' || c == '+') {
       unbounded = true;
       can_be_empty = (c == '*');
-      qlen = 1;
+      next_i = i + 1;
     } else if (c == '?') {
       if (elem_quantified) {
         ++i;
         continue;
       }
       can_be_empty = true;
-      qlen = 1;
+      next_i = i + 1;
     } else if (c == '{') {
-      size_t j = i + 1;
-      while (j < n && pattern[j] >= '0' && pattern[j] <= '9') {
-        ++j;
-      }
-      if (j > i + 1) {
-        int64_t lo = 0;
-        for (size_t d = i + 1; d < j && lo <= (1 << 20); ++d) {
-          lo = (lo * 10) + (pattern[d] - '0');
-        }
-        if (j < n && pattern[j] == '}') {
-          exact = true;
-          repeat = lo;
-          can_be_empty = (lo == 0);
-          qlen = j - i + 1;
-        } else if (j < n && pattern[j] == ',') {
-          size_t k = j + 1;
-          while (k < n && pattern[k] >= '0' && pattern[k] <= '9') {
-            ++k;
-          }
-          if (k < n && pattern[k] == '}') {
-            unbounded = (k == j + 1);
-            can_be_empty = (lo == 0);
-            qlen = k - i + 1;
-          }
-        }
+      int lo = 0, hi = 0;
+      bool has_comma = false;
+      if (TryParseBrace(pattern, next_i, lo, hi, 1 << 20, false, &has_comma)) {
+        exact = !has_comma;
+        repeat = lo;
+        unbounded = (hi < 0);
+        can_be_empty = (lo == 0);
       }
     }
-    if (qlen == 0) {
+    if (next_i == i) {
       ++i;
       CharSet first;
-      if (c == '.') {
-        first.set();
-      } else {
-        first.set(UByte(c));
-      }
+      c == '.' ? (void)first.set() : (void)first.set(UByte(c));
       note_atom(1, first, false);
       continue;
     }
@@ -1908,16 +1796,14 @@ bool RegexPatternHasNestedRepetition(std::string_view pattern) {
       return true;
     }
     int64_t repeated_len = 0;
-    if (!exact || pending.len == kVar ||
-        __builtin_mul_overflow(pending.len, repeat, &repeated_len)) {
-      pending.len = kVar;
-    } else {
-      pending.len = repeated_len;
-    }
+    pending.len = (!exact || pending.len == kVar ||
+                   __builtin_mul_overflow(pending.len, repeat, &repeated_len))
+                      ? kVar
+                      : repeated_len;
     pending_var = (pending.len == kVar);
     pending.nullable = can_be_empty || pending.nullable;
     elem_quantified = true;
-    i += qlen;
+    i = next_i;
   }
   return false;
 }
@@ -1941,7 +1827,7 @@ StatusOr<bool> CheckedRegexContains(std::string_view input,
                      CompileCheckedUtf8Regex(std::string(pattern)));
     return std::regex_search(input.begin(), input.end(), re);
   }
-  auto& state = ContainsCacheState::ThreadLocal();
+  auto& state = TlsCache<ContainsProgram>();
   if (const auto* hit = FindTlsLruEntry(
           state, [&](const auto& slot) { return slot.pattern == pattern; })) {
     return ExecuteContainsProgram(*hit, input);
@@ -2117,8 +2003,8 @@ RegexTlsCacheSnapshot CurrentThreadRegexCacheStatsForTest() noexcept {
       &regex_guard_detail::BytePatternTransform>::ThreadLocal();
   const auto& utf8_st = regex_guard_detail::PatternCacheState<
       &regex_guard_detail::Utf8PatternTransform>::ThreadLocal();
-  const auto& rep_st = ReplacementCacheState::ThreadLocal();
-  const auto& con_st = ContainsCacheState::ThreadLocal();
+  const auto& rep_st = TlsCache<ReplacementCacheEntry>();
+  const auto& con_st = TlsCache<ContainsProgram>();
   return {
       .byte_pattern = {.entries = byte_st.entries.size(),
                        .bytes = byte_st.used_bytes},

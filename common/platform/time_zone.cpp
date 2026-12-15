@@ -1,18 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #include "common/platform/time_zone.hpp"
 
@@ -82,12 +68,11 @@ bool WalkZoneComponents(std::string_view name, OnPart&& on_part) {
   if (name.empty() || name.front() == '/' || name.back() == '/') {
     return false;
   }
-  size_t begin = 0;
-  while (begin <= name.size()) {
+  for (size_t begin = 0; begin <= name.size();) {
     const size_t slash = name.find('/', begin);
-    const std::string_view part = name.substr(
-        begin, slash == std::string_view::npos ? std::string_view::npos
-                                               : slash - begin);
+    const std::string_view part =
+        name.substr(begin, slash == std::string_view::npos ? name.size() - begin
+                                                           : slash - begin);
     if (part.empty() || part == "." || part == ".." ||
         part.find('\0') != std::string_view::npos || !on_part(part)) {
       return false;
@@ -105,8 +90,6 @@ ZonePtr LookupZoneCached(std::string_view name, LoadFn&& load) {
   static std::mutex mu;
   static std::unordered_map<std::string, ZonePtr, ZoneNameHash, std::equal_to<>>
       cache;
-  constexpr size_t kMaxUnknownZones = 1024;
-  constexpr size_t kMaxUnknownZoneNameBytes = 128;
   static std::unordered_set<std::string, ZoneNameHash, std::equal_to<>> unknown;
   {
     std::scoped_lock lock(mu);
@@ -120,9 +103,9 @@ ZonePtr LookupZoneCached(std::string_view name, LoadFn&& load) {
   // Never hold `mu` across filesystem/CoreFoundation zone loading.
   ZonePtr loaded = load(name);
   if (loaded == nullptr) {
-    if (name.size() <= kMaxUnknownZoneNameBytes) {
+    if (name.size() <= 128) {
       std::scoped_lock lock(mu);
-      if (unknown.size() >= kMaxUnknownZones) {
+      if (unknown.size() >= 1024) {
         unknown.clear();
       }
       unknown.emplace(name);
@@ -229,19 +212,13 @@ int YearFromUtcSeconds(int64_t utc_sec) noexcept {
 struct PosixTransitionRule {
   enum class Kind : uint8_t { kJulianNoLeap, kJulianZeroBased, kMonthWeekDay };
   Kind kind{Kind::kMonthWeekDay};
-  int month{1};
-  int week{1};
-  int weekday{0};
-  int julian{0};
-  int time_sec{7200};
+  int month{1}, week{1}, weekday{0}, julian{0}, time_sec{7200};
 };
 
 struct PosixTzRule {
-  int std_utoff{0};
-  int dst_utoff{0};
+  int std_utoff{0}, dst_utoff{0};
   bool has_dst{false};
-  PosixTransitionRule start;
-  PosixTransitionRule end;
+  PosixTransitionRule start, end;
 };
 
 struct TzifZone {
@@ -442,30 +419,24 @@ T ReadBe(const uint8_t* p) noexcept {
 
 struct TzifHeader {
   uint8_t version{0};
-  uint32_t isutcnt{0};
-  uint32_t isstdcnt{0};
-  uint32_t leapcnt{0};
-  uint32_t timecnt{0};
-  uint32_t typecnt{0};
-  uint32_t charcnt{0};
+  uint32_t isutcnt{0}, isstdcnt{0}, leapcnt{0}, timecnt{0}, typecnt{0},
+      charcnt{0};
 };
 
 bool ParseTzifHeader(const std::vector<uint8_t>& data, size_t offset,
                      TzifHeader& out) noexcept {
-  if (offset > data.size() || data.size() - offset < 44) {
+  if (offset > data.size() || data.size() - offset < 44 ||
+      std::memcmp(data.data() + offset, "TZif", 4) != 0) {
     return false;
   }
   const uint8_t* p = data.data() + offset;
-  if (std::memcmp(p, "TZif", 4) != 0) {
-    return false;
-  }
-  out.version = p[4];
-  out.isutcnt = ReadBe<uint32_t>(p + 20);
-  out.isstdcnt = ReadBe<uint32_t>(p + 24);
-  out.leapcnt = ReadBe<uint32_t>(p + 28);
-  out.timecnt = ReadBe<uint32_t>(p + 32);
-  out.typecnt = ReadBe<uint32_t>(p + 36);
-  out.charcnt = ReadBe<uint32_t>(p + 40);
+  out = {.version = p[4],
+         .isutcnt = ReadBe<uint32_t>(p + 20),
+         .isstdcnt = ReadBe<uint32_t>(p + 24),
+         .leapcnt = ReadBe<uint32_t>(p + 28),
+         .timecnt = ReadBe<uint32_t>(p + 32),
+         .typecnt = ReadBe<uint32_t>(p + 36),
+         .charcnt = ReadBe<uint32_t>(p + 40)};
   return out.typecnt >= 1;
 }
 
@@ -643,8 +614,7 @@ std::shared_ptr<const TzifZone> LoadTzifZone(std::string_view name) {
   if (!IsValidZoneName(name)) {
     return nullptr;
   }
-  std::string path = "/usr/share/zoneinfo/";
-  path.append(name);
+  std::string path = std::string("/usr/share/zoneinfo/").append(name);
   std::error_code ec;
   if (!std::filesystem::is_regular_file(path, ec) || ec) {
     const std::string_view alias = ResolveLegacyZoneAlias(name);

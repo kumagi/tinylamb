@@ -22,6 +22,7 @@
 #include "common/hash.hpp"
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
+#include "common/string_util.hpp"
 
 namespace tinylamb {
 
@@ -146,25 +147,19 @@ class TableIncarnation {
         push(v.store);
       }
       cache_->views.clear();
-      for (auto& [c, s] : cache_->cols) {
-        push(s.entry);
-      }
-      cache_->cols.clear();
+      ClearMapEntriesLocked(cache_->cols, dropped,
+                            [](auto& s) -> RawPtr& { return s.entry; });
       cache_->rej_cols.clear();
       cache_->rej_gen = 0;
     }
     {
       std::scoped_lock lock(vec_mu_);
-      for (auto& [n, e] : vec_graphs_) {
-        push(e.graph);
-      }
-      vec_graphs_.clear();
+      ClearMapEntriesLocked(vec_graphs_, dropped,
+                            [](auto& e) -> RawPtr& { return e.graph; });
       vec_deltas_.clear();
       vec_overflow_gen_ = 0;
-      for (auto& [c, r] : split_vec_readers_) {
-        push(r);
-      }
-      split_vec_readers_.clear();
+      ClearMapEntriesLocked(split_vec_readers_, dropped,
+                            [](RawPtr& r) -> RawPtr& { return r; });
     }
   }
 
@@ -223,9 +218,8 @@ class TableIncarnation {
     }
     if (best != nullptr) {
       TouchCache();
-      return best->store;
     }
-    return nullptr;
+    return best != nullptr ? best->store : nullptr;
   }
   void SetProjectedLSTableStoreRaw(RawPtr store) {
     std::vector<RawPtr> dropped;
@@ -254,25 +248,16 @@ class TableIncarnation {
     RawPtr old;
     std::scoped_lock lock(cache_->mu);
     TouchCache();
-    const uint64_t tick = cache_->clock;
     if (!entry) {
       EraseMapSlotLocked(cache_->cols, col, old,
                          [](auto& s) -> RawPtr& { return s.entry; });
       return;
     }
-    auto [it, inserted] = cache_->cols.try_emplace(
-        col, Cache::ColSlot{gen, tick, bytes, std::move(entry),
-                            std::move(dynamic_bytes)});
-    if (!inserted) {
-      old = std::move(it->second.entry);
-      it->second.gen = gen;
-      it->second.last_used = tick;
-      it->second.bytes = bytes;
-      it->second.entry = std::move(entry);
-      if (dynamic_bytes != nullptr) {
-        it->second.dyn_bytes = std::move(dynamic_bytes);
-      }
-    }
+    auto& slot = cache_->cols[col];
+    old = std::move(slot.entry);
+    slot = {gen, cache_->clock, bytes, std::move(entry),
+            dynamic_bytes != nullptr ? std::move(dynamic_bytes)
+                                     : std::move(slot.dyn_bytes)};
   }
   [[nodiscard]] RawPtr GetCachedViewRaw(
       uint64_t gen, const std::vector<uint32_t>& projection) const {
@@ -493,12 +478,9 @@ class TableIncarnation {
                          [](RawPtr& p) -> RawPtr& { return p; });
       return;
     }
-    auto [it, inserted] =
-        split_vec_readers_.try_emplace(col, std::move(reader));
-    if (!inserted) {
-      old = std::move(it->second);
-      it->second = std::move(reader);
-    }
+    RawPtr& slot = split_vec_readers_[col];
+    old = std::move(slot);
+    slot = std::move(reader);
   }
 
  private:
@@ -529,6 +511,17 @@ class TableIncarnation {
     std::unordered_set<uint32_t> rej_cols;
   };
 
+  template <typename Map, typename GetPtr>
+  static void ClearMapEntriesLocked(Map& m, std::vector<RawPtr>& dropped,
+                                    GetPtr&& ptr_of) {
+    for (auto& [k, v] : m) {
+      if (RawPtr& p = ptr_of(v)) {
+        dropped.push_back(std::move(p));
+      }
+    }
+    m.clear();
+  }
+
   template <typename Map, typename Key, typename GetPtr>
   static void EraseMapSlotLocked(Map& m, const Key& k, RawPtr& old,
                                  GetPtr&& ptr_of) {
@@ -546,22 +539,15 @@ class TableIncarnation {
     constexpr auto kMaxMs = static_cast<unsigned long long>(
         std::chrono::duration_cast<Ms>(Clock::duration::max()).count());
     const char* env = platform::GetEnv("TINYLAMB_DDL_QUIESCENCE_TIMEOUT_MS");
-    if (env == nullptr || *env == '\0') {
-      return kDefault;
-    }
-    std::string_view sv(env);
-    const size_t first = sv.find_first_not_of(" \t\n\v\f\r");
-    if (first == std::string_view::npos) {
-      return kDefault;
-    }
-    sv = sv.substr(first, sv.find_last_not_of(" \t\n\v\f\r") - first + 1);
+    auto sv = env != nullptr ? TrimAsciiWhitespace(env) : std::string_view{};
     if (!sv.empty() && sv.front() == '+') {
       sv.remove_prefix(1);
     }
     unsigned long long ms = 0;
-    const char* end = sv.data() + sv.size();
-    auto [ptr, ec] = std::from_chars(sv.data(), end, ms);
-    return (!sv.empty() && ec == std::errc{} && ptr == end && ms <= kMaxMs)
+    const auto [ptr, ec] =
+        std::from_chars(sv.data(), sv.data() + sv.size(), ms);
+    return (!sv.empty() && ec == std::errc{} && ptr == sv.data() + sv.size() &&
+            ms <= kMaxMs)
                ? std::chrono::duration_cast<typename Clock::duration>(Ms(ms))
                : kDefault;
   }
@@ -684,20 +670,24 @@ class TableIncarnation {
       std::sort(cands.begin(), cands.end(),
                 [](const auto& a, const auto& b) { return a.used < b.used; });
       size_t batch = 0;
+      auto erase_slot = [&](auto it) {
+        if (it->second.entry && it->second.entry.use_count() == 1) {
+          dropped.push_back(std::move(it->second.entry));
+          st.cols.erase(it);
+          return true;
+        }
+        if (!it->second.entry) {
+          st.cols.erase(it);
+        }
+        return false;
+      };
       for (const Cand& c : cands) {
         if (batch >= need) {
           break;
         }
-        auto it = st.cols.find(c.col);
-        if (it == st.cols.end()) {
-          continue;
-        }
-        if (it->second.entry && it->second.entry.use_count() == 1) {
-          dropped.push_back(std::move(it->second.entry));
+        if (auto it = st.cols.find(c.col);
+            it != st.cols.end() && erase_slot(it)) {
           batch += c.bytes;
-          st.cols.erase(it);
-        } else if (!it->second.entry) {
-          st.cols.erase(it);
         }
       }
       DropIdleLayoutLocked(st, dropped);
@@ -767,9 +757,7 @@ class TableLease {
   TableLease() = default;
   TableLease(const TableLease&) = delete;
   TableLease& operator=(const TableLease&) = delete;
-  TableLease(TableLease&& o) noexcept
-      : inc_(std::move(o.inc_)),
-        owner_(std::exchange(o.owner_, kInvalidOwner)) {}
+  TableLease(TableLease&& o) noexcept { *this = std::move(o); }
   TableLease& operator=(TableLease&& o) noexcept {
     if (this != &o) {
       Release();
@@ -799,5 +787,4 @@ class TableLease {
 };
 
 }  // namespace tinylamb
-
 #endif  // TINYLAMB_INCARNATION_HPP

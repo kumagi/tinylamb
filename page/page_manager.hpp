@@ -1,18 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_PAGE_MANAGER_HPP
 #define TINYLAMB_PAGE_MANAGER_HPP
@@ -63,10 +49,8 @@ enum class TableTailResolution : uint8_t {
   kPoison,
 };
 
-// Ref-counted owner of an open `<db>.lsm.<gen>` file descriptor. Each
-// LsmSortedRun holds a shared_ptr to the exact file its block offsets point
-// into, so checkpoint fd rotation never pairs old run metadata with a newly
-// compacted file or closes a file while a reader is still accessing it.
+// Ref-counted `<db>.lsm.<gen>` fd owner so checkpoint rotation never
+// invalidates live run block offsets.
 struct ManagedLsmFile {
   ManagedLsmFile() = default;
   ManagedLsmFile(int fd_in, uint64_t gen_in) : fd(fd_in), generation(gen_in) {}
@@ -79,17 +63,13 @@ struct ManagedLsmFile {
   uint64_t generation{0};
 };
 
-// Immutable disk-backed sorted run in an LSM-Tree index (payload lives in
-// `<db>.lsm.<gen>`; RAM retains only sparse block fence metadata).
+// Immutable disk-backed sorted run in an LSM-Tree index.
 struct LsmSortedRun {
   using Entry = LsmRunEntry;
   uint64_t generation{0};
   uint64_t run_id{0};
   uint64_t entry_count{0};
-  // Computed by the stream writer but currently unused by readers (no
-  // tombstone-priority compaction policy yet); do not trust it for decisions
-  // until a reader is wired up and verified.
-  bool has_tombstones{false};
+  bool has_tombstones{false};  // Recorded by stream writer; unused by readers.
   std::vector<LsmRunBlockMeta> blocks{};
   std::shared_ptr<const ManagedLsmFile> file{};
 
@@ -102,14 +82,7 @@ struct LsmTreeState {
     std::string value{};
     bool deleted{false};
     uint64_t generation{0};
-    // WAL LSN of the mutation that created this uncommitted entry. Kept for
-    // diagnostics so a memtable entry can be correlated with its log record;
-    // committed_lsn is still assigned from the commit record at promotion.
-    lsn_t write_lsn{0};
-    // T4580: a single "latest uncommitted txn" scalar was removed here --
-    // it was written at five sites, maintained by the reclaim helpers'
-    // out-parameter, and read nowhere. uncommitted_owners is the sole
-    // visibility bookkeeping (see has_foreign_uncommitted below it).
+    lsn_t write_lsn{0};  // Uncommitted mutation LSN (diagnostics).
     std::vector<txn_id_t> uncommitted_owners{};
   };
   struct CommittedEntry {
@@ -119,13 +92,8 @@ struct LsmTreeState {
   };
 
   mutable std::shared_mutex mutex;
-  // Version allocator AND revalidation epoch: every transition that can
-  // change what LsmLookupLiveLocked returns for any key (memtable mutation,
-  // commit promotion, rollback erase, flush move, clear-all, destroyed
-  // flips) bumps it.  The LsmInsert/LsmUpdate/LsmDelete two-phase writers
-  // capture it under the shared probe latch and re-run the probe when it
-  // moved (P3834/386).  All bumps happen under `mutex`.
-  uint64_t next_generation{1};
+  uint64_t next_generation{
+      1};  // Bumped under `mutex` on lookup-visible changes.
   uint64_t destroy_epoch{0};
   size_t active_uncommitted_ops{0};
   bool destroyed{false};
@@ -207,10 +175,6 @@ struct LsmTreeState {
   void AppendRunLocked(LsmSortedRun run);
   void ReplaceRunRangeLocked(size_t start_idx, size_t count,
                              std::optional<LsmSortedRun> replacement);
-  void ReplaceRunPrefixLocked(size_t prefix_count,
-                              std::optional<LsmSortedRun> replacement) {
-    ReplaceRunRangeLocked(0, prefix_count, std::move(replacement));
-  }
   void ClearAllEntriesLocked() noexcept;
 
   [[nodiscard]] size_t EstimateCommittedMemBytesLocked() const noexcept {
@@ -255,35 +219,39 @@ class PageManager {
     ColumnarStubInstallGuard(const ColumnarStubInstallGuard&) = delete;
     ColumnarStubInstallGuard& operator=(const ColumnarStubInstallGuard&) =
         delete;
-    ColumnarStubInstallGuard(ColumnarStubInstallGuard&& o) noexcept;
+    ColumnarStubInstallGuard(ColumnarStubInstallGuard&& o) noexcept
+        : s_(std::move(o.s_)) {
+      o.s_ = {};
+    }
     ColumnarStubInstallGuard& operator=(ColumnarStubInstallGuard&& o) noexcept;
     ~ColumnarStubInstallGuard();
 
-    [[nodiscard]] bool Active() const noexcept { return active_; }
+    [[nodiscard]] bool Active() const noexcept { return s_.active; }
     [[nodiscard]] const std::vector<page_id_t>& InstalledPids() const noexcept {
-      return installed_pids_;
+      return s_.installed_pids;
     }
     void Commit() noexcept;
     Status Rollback() noexcept;
 
    private:
     friend class PageManager;
-    void Reset() noexcept;
-    void MoveFrom(ColumnarStubInstallGuard&& o) noexcept;
-    PageManager* pm_{nullptr};
-    std::unique_lock<std::shared_mutex> stub_install_lk_{};
-    page_id_t first_pid_{0};
-    lsn_t commit_lsn_{0};
-    bool has_prev_table_tail_{false};
-    page_id_t prev_table_tail_{0};
-    std::vector<page_id_t> old_pids_;
-    std::vector<std::shared_ptr<Page>> old_pages_;
-    std::vector<std::pair<page_id_t, EvictedPageDesc>> evicted_descs_;
-    std::vector<page_id_t> installed_pids_;
-    std::vector<page_id_t> added_pids_;
-    std::vector<page_id_t> retired_old_pids_;
-    std::vector<std::pair<page_id_t, uint64_t>> retired_overlays_;
-    bool active_{false};
+    struct State {
+      PageManager* pm{nullptr};
+      std::unique_lock<std::shared_mutex> stub_install_lk{};
+      page_id_t first_pid{0};
+      lsn_t commit_lsn{0};
+      bool has_prev_table_tail{false};
+      page_id_t prev_table_tail{0};
+      std::vector<page_id_t> old_pids;
+      std::vector<std::shared_ptr<Page>> old_pages;
+      std::vector<std::pair<page_id_t, EvictedPageDesc>> evicted_descs;
+      std::vector<page_id_t> installed_pids;
+      std::vector<page_id_t> added_pids;
+      std::vector<page_id_t> retired_old_pids;
+      std::vector<std::pair<page_id_t, uint64_t>> retired_overlays;
+      bool active{false};
+    };
+    State s_;
   };
 
   StatusOr<ColumnarStubInstallGuard> BeginColumnarStubReplacement(
@@ -310,12 +278,7 @@ class PageManager {
                               page_id_t page_id);
   Status LinkReservedTableTail(txn_id_t owner, page_id_t first_page,
                                page_id_t predecessor, page_id_t successor);
-  // Snapshot readers only: true when |page_id| is an unpublished tail page
-  // of |first_page| owned by another transaction that has not committed.
-  // Everything on (and after) such a page is that owner's uncommitted
-  // growth, invisible to |viewer|'s snapshot, so a scan ends the chain there
-  // instead of blocking on the owner (who may stay open for minutes).
-  // Writers that must append past the tail keep using WaitForTableTailPage.
+  // Wait-free snapshot stop when tail page is another txn's unpublished growth.
   [[nodiscard]] bool TailPageInvisibleToSnapshot(const Transaction& viewer,
                                                  page_id_t first_page,
                                                  page_id_t page_id);
@@ -333,18 +296,7 @@ class PageManager {
   // LSM-Tree Index operations (arbitrary key and value sizes).
   Status LsmInsert(Transaction& txn, page_id_t tree_id, std::string_view key,
                    std::string_view value);
-  // Puts the empty-valued keys prefixes[i] + suffix under ONE kLsmPutBatch
-  // WAL record (`prefixes` sorted, unique, at most
-  // LogRecord::kMaxLsmBatchKeys). Keys already live in memory (this
-  // transaction's or committed) are skipped; a key only a sorted run holds is
-  // written again, which is an idempotent overwrite for an empty value. A key
-  // owned only by other running transactions is a conflict (its owner may
-  // still abort and take it away). A tree written through this call must hold
-  // only empty values and see no per-key update/delete (search-index posting
-  // trees): its commit (ApplyLsmPutBatchCommit) trusts that a sorted run
-  // never holds a different value for the key.
-  // `*inserted` (optional) receives the number of keys written; zero writes
-  // no WAL.
+  // Puts empty-valued `prefixes[i] + suffix` under one kLsmPutBatch WAL record.
   Status LsmInsertBatch(Transaction& txn, page_id_t tree_id,
                         std::string_view suffix,
                         const std::vector<std::string>& prefixes,
@@ -360,26 +312,10 @@ class PageManager {
                                        std::optional<std::string_view> value);
   StatusOr<std::string> LsmRead(page_id_t tree_id, std::string_view key,
                                 const Transaction* reader = nullptr) const;
-  // Lazy ascending or descending range scan: takes a one-shot visibility
-  // snapshot at open time, then yields resolved live (key, value) pairs on
-  // demand so early-terminating consumers (LIMIT pushdown, DESC LIMIT 1) never
-  // materialize the whole range. The returned cursor owns a duplicated LSM
-  // file descriptor, so it stays readable across LSM file-generation
-  // rotation; `reader` provides MVCC/transaction-local visibility filtering.
   std::unique_ptr<LsmScanCursor> OpenLsmScanCursor(
       page_id_t tree_id, std::string_view begin, std::string_view end,
       const Transaction* reader = nullptr, bool ascending = true) const;
-  // Approximate entry count of [begin, end] (inclusive; empty `end` means
-  // unbounded above) without decoding a run block. Memory overlays are
-  // counted entry by entry; each disk run adds the entry counts of the blocks
-  // the range overlaps, counting a block the range may only partly cover
-  // (the first and the last one) as half. Tombstones, versions shadowed by a
-  // newer source and other transactions' uncommitted keys are counted too,
-  // so this ranks ranges by size; it is not a visible-row count. Counting
-  // stops once the total reaches `cap`.
-  // Moves whenever a page is allocated or destroyed or a row page's next
-  // link is set or undone, after the change: a cache of a table's page chain
-  // built between two equal reads of it is still exact (Table::ChainOrdinals).
+  // Bumps after any page alloc/destroy or row-page next link mutation/undo.
   [[nodiscard]] uint64_t RowChainEpoch() const noexcept {
     return row_chain_epoch_.load(std::memory_order_acquire);
   }
@@ -420,9 +356,7 @@ class PageManager {
 
   // Fuzzy checkpoint & fuzzy crash recovery.
   Status WriteFuzzyCheckpoint(lsn_t replay_start_lsn);
-  // Startup/recovery only: callers must ensure quiescence (no active PageRef
-  // or LSM scan/tree handles) before calling LoadFuzzyCheckpoint. Returns
-  // StatusCode::kConflicts if any resident page still has an external PageRef.
+  // Requires quiescence (returns kConflicts if any PageRef is still live).
   Status LoadFuzzyCheckpoint(lsn_t* replay_start_lsn_out,
                              bool* loaded_out = nullptr);
   Status ReplayCommittedRecord(lsn_t lsn, const LogRecord& record);
@@ -604,6 +538,10 @@ class PageManager {
       std::unordered_map<uint64_t, uint64_t>* lsm_gen_sizes,
       std::unordered_set<uint64_t>* loaded_lsm_gens);
 
+  Status LsmProbeAndWrite(Transaction& txn, page_id_t tree_id,
+                          std::string_view key,
+                          std::optional<std::string_view> val, bool is_insert);
+  void MaybeFlushAndEvict(bool any_lsm, page_id_t tree_id);
   [[nodiscard]] size_t EffectiveBufferPoolLimit() const noexcept;
   [[nodiscard]] size_t EffectiveLsmWriteBufferLimit() const noexcept;
   [[nodiscard]] size_t EffectiveLsmBlockCacheLimit() const noexcept;
@@ -671,7 +609,6 @@ class PageManager {
   StatusOr<std::shared_ptr<Page>> EnsureEvictedPageResident(
       page_id_t pid, const EvictedPageDesc& desc);
   Status EnsurePidResident(page_id_t pid);
-  [[nodiscard]] bool IsRecoveryDestroyFloorCandidate(page_id_t pid) const;
   [[nodiscard]] bool ShouldSkipRecoveryByDestroyFloorLocked(page_id_t pid,
                                                             lsn_t lsn) const;
   Status EnsureRecoveryStubHydrated(page_id_t pid, lsn_t lsn, bool* skip_out);
@@ -680,12 +617,8 @@ class PageManager {
   Status EvictBatch(size_t target_bytes, bool try_locks_only = false);
   StatusOr<page_id_t> AllocateNextPageIdLocked();
   Status WaitForDurableLSN(lsn_t lsn);
-  // WAL-before-data for committed images. A commit is reflected into page /
-  // LSM committed state before its kCommit is durable, and committed slot
-  // LSNs name the update records, not the commit. Every blocks-file write and
-  // every snapshot therefore also waits for the newest commit end reflected
-  // so far, read after the image was captured (tlaplus/TxSpill.tla,
-  // CheckpointManagerTest.SnapshotDoesNotPersistCommitWhoseCommitRecordIsNotDurable).
+  // WAL-before-data barrier for reflected commits (see
+  // docs/recovery_invariants.md).
   void NoteCommitReflected(lsn_t commit_end) noexcept;
   [[nodiscard]] lsn_t ReflectedCommitDurableTarget() const noexcept {
     return max_reflected_commit_end_.load(std::memory_order_acquire);
@@ -727,16 +660,7 @@ class PageManager {
                                bool drop_tombstones);
   void MaybeFlushLsmWriteBuffers(page_id_t hint_tree_id);
 
-  // LSM file rotation barrier (checkpoint safety).  A flush or compaction
-  // stream appends to `lsm_fd_` across many blocks, dropping and re-taking
-  // `lsm_file_mu_` between blocks; checkpoint rotation swaps that fd and
-  // deletes the old generation file.  Without serialization a run streamed
-  // into the old file ends up with block offsets that no longer resolve
-  // against the live fd (wrong bytes or IO failure).  Every writer that
-  // streams into the LSM file holds `LsmStreamGuard` from before its first
-  // tree-latch acquisition until its run registration completes; rotation
-  // sets `lsm_rotating_`, waits for the user count to drain, then swaps.
-  // Latch order is always stream guard -> tree mutex (never the reverse).
+  // LSM file rotation barrier (stream guard -> tree mutex lock order).
   class LsmStreamGuard {
    public:
     explicit LsmStreamGuard(PageManager* pm) : pm_(pm) {
@@ -763,11 +687,7 @@ class PageManager {
     }
     lsm_stream_cv_.notify_all();
   }
-  // Checkpoint-side counterpart of `LsmStreamGuard`: held from before the
-  // per-tree run snapshot until the new generation's fd swap, run-list
-  // replacement and stale-file removal are done.  While held, no flush or
-  // compaction can stream into or register against the old fd, so every run
-  // still referenced after the swap lives in exactly one (open) file.
+  // Blocks new streams until checkpoint fd swap & stale-file cleanup finish.
   class LsmRotationGuard {
    public:
     explicit LsmRotationGuard(PageManager* pm) : pm_(pm) {
@@ -802,9 +722,7 @@ class PageManager {
   //     -> blocks_meta_mu_ -> trees_mu_ -> blocks_file_mu_ -> lsm_file_mu_
   mutable std::array<BlockShard, kNumBlockShards> block_shards_;
 
-  // Protects global page-ID allocator, evicted descriptor table, uncommitted
-  // spill map, and pending-destroy / recovery-floor metadata. Never acquired on
-  // resident GetPage hits.
+  // Never acquired on resident GetPage hits.
   mutable std::mutex blocks_meta_mu_;
   EvictedPageTable evicted_pages_;
   size_t evicted_dir_emergency_bytes_{0};
@@ -818,9 +736,6 @@ class PageManager {
 
   mutable std::mutex eviction_mu_;
   size_t eviction_shard_cursor_{0};
-  // Pages popped from a shard's eviction_fifo whose requeue missed
-  // shard.mu.try_lock() under try_locks_only=true; drained on the next
-  // EvictBatch so they cannot be permanently orphaned from eviction.
   std::unordered_set<page_id_t> deferred_eviction_pids_;
   alignas(64) std::atomic<size_t> resident_bytes_{0};
   alignas(64) std::atomic<uint64_t> row_chain_epoch_{0};
@@ -828,11 +743,6 @@ class PageManager {
   std::atomic<size_t> resident_untracked_bytes_{0};
   std::atomic<size_t> test_buffer_pool_limit_bytes_{0};
   std::atomic<size_t> evicted_page_count_{0};
-  // Last row page touched by ReplayCommittedRecord: skip redundant per-record
-  // evictions while consecutive WAL records mutate the same page (avoids
-  // fdatasync + full-page decode thrashing under tiny buffer pools), bounded by
-  // same_page_replay_streak_ and a hard headroom cap so long same-page runs
-  // cannot blow past the buffer pool budget.
   page_id_t last_replay_pid_{0};
   uint32_t same_page_replay_streak_{0};
   std::shared_ptr<SpillStore> uncommitted_spill_store_;
@@ -876,12 +786,8 @@ class PageManager {
       retained_block_files_;
 
   mutable std::mutex lsm_file_mu_;
-  // Readers (LsmLookup*Locked, MergeLsmSourcesToFd argument capture) may load
-  // this while holding only a tree latch; checkpoint swaps it under
-  // lsm_file_mu_. Keep it atomic so those loads are not a data race. The
-  // LsmRotationGuard barrier (lsm_rotating_ / lsm_stream_users_) delays
-  // rotating/closing the old fd until active append/stream users have finished.
-  mutable std::atomic<int> lsm_fd_{-1};
+  mutable std::atomic<int> lsm_fd_{
+      -1};  // Loaded under tree latch; swapped under lsm_file_mu_.
   mutable std::shared_ptr<const ManagedLsmFile> active_lsm_file_;
   mutable std::unordered_map<uint64_t, std::shared_ptr<const ManagedLsmFile>>
       retained_lsm_files_;
@@ -916,10 +822,8 @@ class PageManager {
   std::function<Status(lsn_t)> durable_waiter_;
   mutable std::mutex stub_hydrator_mu_;
   ColumnarStubHydrator stub_hydrator_;
-  // Serializes fuzzy-checkpoint block emission (shared) against atomic
-  // table-chain stub installation (exclusive) so a checkpoint never captures a
-  // mixed row-page/columnar-stub snapshot of the same table chain. Acquired
-  // strictly before Page::Latch() and blocks_mu_.
+  // Shared by checkpoint emission, exclusive by columnar-stub swap (<
+  // Page::Latch()).
   mutable std::shared_mutex stub_install_mu_;
   std::unordered_map<page_id_t, lsn_t> recovery_destroy_floors_;
 

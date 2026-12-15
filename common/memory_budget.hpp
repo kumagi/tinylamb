@@ -34,8 +34,7 @@ enum class MemoryPoolKind : uint8_t {
   return idx < kNames.size() ? kNames[idx] : "unknown";
 }
 
-// Reclaim order mandated by ADR 0003: columnar caches -> clean buffer pages
-// -> reclaimable query operators. Hooks must use try_lock and never block.
+// Reclaim order (ADR 0003); hooks must use try_lock and never block.
 enum class ReclaimStage : uint8_t {
   kColumnar = 0,
   kCleanStorage = 1,
@@ -56,7 +55,6 @@ struct OocTelemetrySnapshot {
   uint64_t reclaim_bytes{0};
 };
 
-// Thread-safe per-query OOC telemetry collector.
 struct OocQueryMetrics {
   alignas(64) std::atomic<size_t> op_peak_bytes{0};
   alignas(64) std::atomic<uint64_t> spill_bytes{0};
@@ -104,8 +102,8 @@ class InheritedOocQueryScope {
   OocQueryScope* prev_scope_{nullptr};
 };
 
-// Coordinates process-wide tracked RAM across buffer pool storage, columnar
-// caches, and query execution operators under a single hard/soft cap.
+// Coordinates process-wide tracked RAM across buffer pool, columnar caches,
+// and query execution operators.
 class ProcessMemoryBudget {
  public:
   static constexpr size_t kDefaultLimitBytes = size_t{16} << 30;  // 16 GiB
@@ -270,8 +268,6 @@ class ProcessMemoryBudget {
   [[nodiscard]] bool UnderMemoryPressure() const noexcept;
   [[nodiscard]] uint64_t SampledRssBytes(
       bool force_refresh = false) const noexcept;
-  // T1965: pure-read view of the last SampledRssBytes() value (never
-  // refreshes).
   [[nodiscard]] uint64_t CachedRssBytes() const noexcept {
     return check_rss_pressure_.load(std::memory_order_acquire)
                ? last_rss_bytes_.load(std::memory_order_acquire)
